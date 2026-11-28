@@ -843,7 +843,8 @@ static int unix_packet_peer(struct unix_socket *socket, const void *address,
             : -LINUX_ENOTCONN;
     }
     struct unix_address target={0};
-    int result=syscall_unix_address(vfs_system_namespace(),sched_current_task(),
+    struct task *task=sched_current_task();
+    int result=syscall_unix_address(task_lookup_namespace(task),task,
         (uintptr_t)address,length,false,&target);
     if(result)return result;
     if(!target.length)return -RELIEFOS_EINVAL;
@@ -2819,7 +2820,7 @@ static int64_t unix_socket_dispatch(uint64_t number, uint64_t a0, uint64_t a1,
     if (number == __NR_bind) {
         struct unix_address target={0};
         if(socket->path_len)return -RELIEFOS_EINVAL;
-        int ret=syscall_unix_address(vfs_system_namespace(),task,a1,(uint32_t)a2,true,&target);
+        int ret=syscall_unix_address(task_lookup_namespace(task), task,a1,(uint32_t)a2,true,&target);
         if(ret)return ret;
         if(!target.length){unix_autobind(socket);return 0;}
         if(!vfs_path_node(&target.object) && unix_find_path(target.path,target.length,NULL))
@@ -2869,7 +2870,7 @@ static int64_t unix_socket_dispatch(uint64_t number, uint64_t a0, uint64_t a1,
         struct unix_address target={0};
         struct unix_socket *listener,*server;
         if(socket->state!=UNIX_SOCKET_OPEN)return -RELIEFOS_EISCONN;
-        int ret=syscall_unix_address(vfs_system_namespace(),task,a1,(uint32_t)a2,false,&target);
+        int ret=syscall_unix_address(task_lookup_namespace(task), task,a1,(uint32_t)a2,false,&target);
         if (ret == -RELIEFOS_EAGAIN) return KERNEL_SYSCALL_UNIX_CONNECT_IO_WAIT;
         if(ret)return ret;
         if(!target.length)return -RELIEFOS_EINVAL;

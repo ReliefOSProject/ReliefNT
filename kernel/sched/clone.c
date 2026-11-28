@@ -56,8 +56,8 @@ static int task_promote_shared(struct task *task, uint64_t flags)
         fs->umask = *sched_task_umask(task);
         for (unsigned i = 0; i < sizeof(fs->cwd); ++i) fs->cwd[i] = sched_task_cwd(task)[i];
         task_copy_identity_text(fs->root_dir, sizeof(fs->root_dir), sched_task_root(task));
-        /* Transfer the two owned paths to the shared state, without a second
-         * self-reference or a stale inline owner after CLONE_FS promotion. */
+        /* Transfer the owned graph and both paths, without an extra reference
+         * or a stale inline owner after CLONE_FS promotion. */
         fs->paths=task->fs_paths;
         task->fs_paths=(struct task_fs_paths){0};
         fs->references = 1;

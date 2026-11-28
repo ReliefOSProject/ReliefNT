@@ -66,8 +66,12 @@ static int mount_unmount(struct vfs_namespace *ns,struct task *task,uint64_t tar
         flags&UMOUNT_NOFOLLOW ? 0 : VFS_LOOKUP_FOLLOW,&found);
     if(!rc && !(flags&MNT_DETACH))rc=vfs_path_sync(&found.path,true,false);
     if(!rc) {
+        /* Dropping the redundant path references may drop the scope's graph
+         * too. Hold our own graph reference until the detach is complete. */
+        vfs_namespace_get(ns);
         task_lookup_scope_cancel(task);
         rc=flags&MNT_DETACH ? vfs_mount_unmount_lazy(ns,&found.path) : vfs_mount_unmount(ns,&found.path);
+        vfs_namespace_put(ns);
     }
     vfs_path_put(&found.path);return rc;
 }

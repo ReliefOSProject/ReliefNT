@@ -40,7 +40,9 @@ bool elf64_load_address_space(struct address_space *as, const void *image, size_
                               struct elf_image_info *out);
 /**
  * @brief Map an executable and PT_INTERP from retained filesystem objects.
- * @param task Staged task owning its MM and actual root/cwd, required.
+ * @param task Staged task owning the new MM, required.
+ * @param lookup_task Task providing the graph, credentials and retry scope:
+ * the real exec caller, or the unpublished task for a delayed launch.
  * @param image Borrowed main executable path retaining its provider.
  * @param out Receives successful entry/auxiliary-vector metadata.
  * @return Zero or negative executable/provider/permission errno. Caller rolls
@@ -48,6 +50,6 @@ bool elf64_load_address_space(struct address_space *as, const void *image, size_
  * provider source. Execution/loader ownership is required; no graph/module
  * lock spans I/O. Interpreter operands survive active syscall retries.
  */
-int elf64_map_task_image(struct task *task, const struct vfs_path *image,
+int elf64_map_task_image(struct task *task, struct task *lookup_task, const struct vfs_path *image,
                           struct elf_image_info *out);
 #endif

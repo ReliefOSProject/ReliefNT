@@ -28,11 +28,11 @@ void vfs_walk_cancel(struct vfs_walk **state)
     struct vfs_walk *walk=*state;*state=NULL;
     kernel_free(walk->pending);kernel_free(walk->replacement);
     vfs_path_put(&walk->child);vfs_path_put(&walk->current);vfs_path_put(&walk->root);
-    kernel_free(walk);
+    vfs_namespace_put(walk->ns);kernel_free(walk);
 }
 
 /** @brief Own cursor text and paths before the first backend search/lookup.
- * @param ns Borrowed execution-owned namespace.
+ * @param ns Borrowed execution-owned namespace; retained by the walk.
  * @param root Retained absolute lookup boundary, including detached roots.
  * @param start Retained cwd or dirfd; relative access survives lazy detach.
  * @param name Borrowed pathname. @param flags Validated lookup mode.
@@ -50,9 +50,10 @@ static int vfs_walk_new(struct vfs_namespace *ns,const struct vfs_path *root,
     if(!length)return -ENOENT;
     struct vfs_walk *walk=kernel_malloc(sizeof(*walk));
     if(!walk){return -ENOMEM;}
-    *walk=(struct vfs_walk){.ns=ns,.flags=flags};
+    *walk=(struct vfs_walk){.flags=flags};
     walk->pending=kernel_malloc(VFS_PATH_MAX);
     if(!walk->pending){kernel_free(walk);return -ENOMEM;}
+    walk->ns=vfs_namespace_get(ns);
     __builtin_memcpy(walk->pending,name,length+1);
     vfs_path_get(root,&walk->root);vfs_path_get(name[0]=='/' ? root : start,&walk->current);
     *state=walk;return 0;
@@ -67,7 +68,7 @@ int vfs_path_resolve_resume(struct vfs_namespace *ns,const struct vfs_path *root
     *result=(struct vfs_lookup_result){0};
     unsigned flags=policy ? policy->flags : VFS_LOOKUP_FOLLOW;
     int rc=flags&~(VFS_LOOKUP_FOLLOW|VFS_LOOKUP_PARENT|VFS_LOOKUP_MISSING|VFS_LOOKUP_STAT) ? -EINVAL : 0;
-    if(!rc && *state && ((*state)->ns!=ns || (*state)->flags!=flags))rc=-EINVAL;
+    if(!rc && *state && (*state)->flags!=flags)rc=-EINVAL;
     if(!rc && !*state)rc=vfs_walk_new(ns,root,start,name,flags,state);
     if(rc){vfs_walk_cancel(state);return rc;}
     struct vfs_walk *walk=*state;bool done=false;
@@ -122,7 +123,7 @@ int vfs_path_resolve_resume(struct vfs_namespace *ns,const struct vfs_path *root
                 result->trailing=walk->pending[walk->after]!=0;result->missing=true;rc=0;done=true;break;
             }
             if(rc)break;
-            vfs_follow_mounts(ns,&walk->child);
+            vfs_follow_mounts(walk->ns,&walk->child);
             if(walk->child.dentry->node.type==RELIEFOS_FS_TYPE_SYMLINK &&
                (walk->pending[walk->after] || flags&VFS_LOOKUP_FOLLOW)) {
                 if(++walk->links>VFS_SYMLINK_MAX){rc=-ELOOP;break;}

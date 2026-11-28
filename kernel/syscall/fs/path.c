@@ -42,7 +42,7 @@ static bool object_open_walk_scope(struct task *task,struct task_lookup_path *sa
 #endif
 
 /** @brief Resolve a retained operand or capture its input before retryable I/O.
- * @param ns Borrowed shared namespace under execution ownership.
+ * @param ns Initial namespace under execution ownership; a scope can retain it.
  * @param task Borrowed calling task and its stable credentials.
  * @param dirfd Directory descriptor or AT_FDCWD, ignored by absolute input.
  * @param raw Borrowed kernel input; NULL only when saved already owns its copy.
@@ -52,9 +52,9 @@ static bool object_open_walk_scope(struct task *task,struct task_lookup_path *sa
  * @param saved Optional task-owned retry operand; populated before VFS I/O.
  * @param out Empty result owning one path on success.
  * @return Zero or negative errno with empty output on failure. A populated
- * saved operand retains names and root/start paths across EAGAIN, independently
- * of later CLONE_FS changes, fd close/reuse or caller memory changes. No graph,
- * scheduler or module-table lock may span the walker/provider callbacks.
+ * saved operand retains names and root/start paths with the scope's graph
+ * across EAGAIN, independently of CLONE_FS path changes, fd close/reuse or
+ * user memory changes. No graph, scheduler or module lock spans callbacks.
  */
 static int object_lookup_run(struct vfs_namespace *ns,struct task *task,int32_t dirfd,
                                 const char *raw,bool allow_empty,bool real_ids,uint32_t lookup_flags,
@@ -63,6 +63,7 @@ static int object_lookup_run(struct vfs_namespace *ns,struct task *task,int32_t 
     if(!out)return -RELIEFOS_EINVAL;
     *out=(struct vfs_lookup_result){0};
     if(!task || lookup_flags&~(VFS_LOOKUP_FOLLOW|VFS_LOOKUP_PARENT|VFS_LOOKUP_MISSING|VFS_LOOKUP_STAT))return -RELIEFOS_EINVAL;
+    if(saved && task->lookup_scope.ns)ns=task->lookup_scope.ns;
     if(!ns || !ns->root)return -RELIEFOS_ENODEV;
     const struct vfs_path *root,*start;
     if(saved && saved->name) {
@@ -109,6 +110,7 @@ static int object_lookup_run(struct vfs_namespace *ns,struct task *task,int32_t 
             char *copy=kernel_malloc(length+1);
             if(!copy){return -RELIEFOS_ENOMEM;}
             __builtin_memcpy(copy,raw,length+1);
+            if(!task->lookup_scope.ns)task->lookup_scope.ns=vfs_namespace_get(ns);
             if(!pinned_import) {
                 vfs_path_get(root,&saved->root);vfs_path_get(start,&saved->start);
             }
@@ -159,7 +161,7 @@ static int object_lookup_run(struct vfs_namespace *ns,struct task *task,int32_t 
 }
 
 /** @brief Resolve a kernel-owned at-path against stable task/OFD objects.
- * @param ns Shared namespace under execution ownership.
+ * @param ns Initial namespace under execution ownership; a scope can retain it.
  * @param task Borrowed current task with initialized root/cwd paths.
  * @param dirfd Directory descriptor or AT_FDCWD; absolute input ignores it.
  * @param raw Borrowed NUL-terminated input, bounded by VFS_PATH_MAX.
@@ -168,8 +170,8 @@ static int object_lookup_run(struct vfs_namespace *ns,struct task *task,int32_t 
  * @param lookup_flags VFS_LOOKUP_FOLLOW/PARENT/MISSING bits.
  * @param out Empty result receiving one owned path or creation parent.
  * @return Zero or negative errno with empty output on failure. An active
- * syscall scope owns a copy and both directory references across I/O retries;
- * unscoped trusted calls retain only the returned path. No text-prefix route
+ * syscall scope owns the graph, copied name and directory references across I/O
+ * retries; unscoped trusted calls retain only the returned path. No text-prefix route
  * or diagnostic name is consulted; no graph lock spans backend callbacks.
  */
 int resolve_kernel_object_at_flags(struct vfs_namespace *ns,struct task *task,int32_t dirfd,
@@ -183,7 +185,7 @@ int resolve_kernel_object_at_flags(struct vfs_namespace *ns,struct task *task,in
 }
 
 /** @brief Copy user text once per syscall operand and resolve retained objects.
- * @param ns Borrowed shared namespace under execution ownership.
+ * @param ns Initial namespace under execution ownership; a scope can retain it.
  * @param task Borrowed current task with root/cwd and serialized descriptor state.
  * @param dirfd Directory descriptor or AT_FDCWD, ignored for absolute input.
  * @param user_ptr User pathname address, checked including terminating NUL.
@@ -191,8 +193,8 @@ int resolve_kernel_object_at_flags(struct vfs_namespace *ns,struct task *task,in
  * @param real_ids Use real credentials for directory search.
  * @param lookup_flags VFS_LOOKUP_FOLLOW/PARENT/MISSING policy.
  * @param out Empty output receiving one owned path or a creation parent.
- * @return Zero or negative errno. An active retry scope owns the checked copy
- * and original roots/dirfd until final syscall cleanup, never a user pointer.
+ * @return Zero or negative errno. An active retry scope owns the checked copy,
+ * graph and original root/start until syscall cleanup, never a user pointer.
  * On EAGAIN a retry uses that copy even if user memory was changed/unmapped.
  * Unscoped copies and all per-call temporaries are released before return.
  */

@@ -804,7 +804,8 @@ static int elf64_map_one(struct task *task, struct vfs_exec_source *source,
 
 /**
  * @brief Map ELF LOADs and resolve PT_INTERP through actual task paths.
- * @param task Staged or unpublished task with owned MM/root/cwd state.
+ * @param task Staged or unpublished task owning the new MM.
+ * @param lookup_task Real exec syscall owner or the unpublished launch task.
  * @param image_path Borrowed main executable retaining its actual provider.
  * @param out Receives metadata only after every image is mapped successfully.
  * @return Zero or negative executable/provider/permission errno. Failure leaves
@@ -813,7 +814,7 @@ static int elf64_map_one(struct task *task, struct vfs_exec_source *source,
  * syscall operands retain interpreter lookup/guards across EAGAIN; no graph or
  * module lock spans I/O. No diagnostic path or legacy text router is consulted.
  */
-int elf64_map_task_image(struct task *task, const struct vfs_path *image_path,
+int elf64_map_task_image(struct task *task, struct task *lookup_task, const struct vfs_path *image_path,
                           struct elf_image_info *out)
 {
     const void *image,*interp_image;
@@ -825,7 +826,7 @@ int elf64_map_task_image(struct task *task, const struct vfs_path *image_path,
     uint64_t main_bias=0,interp_bias;
     bool entry_found=false;
     int ret;
-    if(!task || !image_path || !out)return -22;
+    if(!task || !lookup_task || !image_path || !out)return -22;
     ret=vfs_exec_source_open(image_path,&main_source);
     if(ret)return ret;
     const struct storage_node *node=vfs_exec_source_node(main_source);
@@ -850,18 +851,16 @@ int elf64_map_task_image(struct task *task, const struct vfs_path *image_path,
     if(!main_info.interp[0]) {
         main_info.interpreter_entry=main_info.entry;*out=main_info;goto done;
     }
-    /* A staged exec task has no syscall scope. The actual caller retains the
-     * same pre-commit root/cwd plus entered components on I/O retries. */
-    struct task *caller=sched_current_task();
-    if(!caller || caller->kind!=TASK_KIND_USER)caller=task;
-    ret=resolve_kernel_object_at_flags(vfs_path_namespace(image_path),caller,LINUX_AT_FDCWD,
+    /* The executable may be a detached or inherited FD. Its attachment is
+     * not the lookup graph for the program's PT_INTERP path. */
+    ret=resolve_kernel_object_at_flags(task_lookup_namespace(lookup_task),lookup_task,LINUX_AT_FDCWD,
         main_info.interp,false,false,VFS_LOOKUP_FOLLOW,&interpreter);
     if(ret)goto done;
     ret=fs_permissions_check_path(task,&interpreter.path,FS_ACCESS_EXEC,false);
     if(ret)goto done;
     if(fs_permissions_check_path(task,&interpreter.path,FS_ACCESS_READ,false)<0)
         sched_task_mm(task)->nondumpable=true;
-    ret=task_lookup_exec_guard(caller,&interpreter.path,&temporary);
+    ret=task_lookup_exec_guard(lookup_task,&interpreter.path,&temporary);
     if(ret)goto done;
     ret=vfs_exec_source_open(&interpreter.path,&interp_source);
     if(ret)goto done;

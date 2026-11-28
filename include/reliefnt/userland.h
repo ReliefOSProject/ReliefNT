@@ -41,7 +41,8 @@ void userland_process_exit(uint64_t code);
  * @param data Packed NUL-terminated argument and environment strings.
  * @param data_len Number of valid data bytes.
  * @return Zero on success, or negative errno with the old image intact.
- * Caller owns execution; temporary MM/root/cwd references retire on failure.
+ * Caller owns execution; temporary MM and filesystem state retire on failure.
+ * Interpreter lookup uses the original task and its syscall retry scope.
  * Diagnostic names never reopen the image or authorize metadata callbacks.
  */
 int userland_exec_current_path(const struct vfs_path *image,const char *execfn,

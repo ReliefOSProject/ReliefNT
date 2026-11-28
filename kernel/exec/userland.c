@@ -555,7 +555,7 @@ static int userland_prepare_exec_credentials(struct task *next, const struct tas
 
 /** @brief Map a pre-bound image and prepare the new MM's native entry stack.
  * @param task Prepared/unstarted task retaining its actual executable path.
- * @param old Previous credential source, or NULL for first launch.
+ * @param old Exec syscall owner and previous credentials, or NULL for launch.
  * @param execfn Original AT_EXECFN string, or NULL for the diagnostic default.
  * @return Zero or negative load/metadata/entropy/stack errno. Caller owns the
  * execution transaction and loader serialization; pathname diagnostics never
@@ -563,7 +563,7 @@ static int userland_prepare_exec_credentials(struct task *next, const struct tas
  * after final credentials are set. Failed staging keeps all arguments, paths
  * and MM references cleanup-owned before any started-task publication.
  */
-static int userland_load_task_image_locked(struct task *task, const struct task *old, const char *execfn)
+static int userland_load_task_image_locked(struct task *task, struct task *old, const char *execfn)
 {
     struct elf_image_info loaded;
 
@@ -601,7 +601,7 @@ static int userland_load_task_image_locked(struct task *task, const struct task 
             if(!ret)sched_task_mm(task)->executable_denied_write=true;
         }
         if (ret < 0) return ret;
-        ret = elf64_map_task_image(task, image, &loaded);
+        ret = elf64_map_task_image(task, old ? old : task, image, &loaded);
         if (ret < 0) {
             console_error("[reliefnt] failed to map executable %s\n", task->name);
             return ret;
@@ -693,7 +693,7 @@ static int userland_image_search(void *context,const struct vfs_path *directory)
 {return fs_permissions_check_path(context,directory,FS_ACCESS_EXEC,false);}
 
 /** @brief Bind an unpublished task to its actual authorized executable inode.
- * @param task New task with owned root/cwd, stable under execution ownership.
+ * @param task New task with owned graph/root/cwd under execution ownership.
  * @param path Borrowed kernel pathname, needed only through this resolution.
  * @return Zero or lookup/type/DAC errno with the old binding intact on error.
  * Rebinding is only for an unstarted task before its MM acquired an inode.
@@ -705,7 +705,7 @@ static int userland_bind_pending_image(struct task *task,const char *path)
     if(!task || !path || sched_task_mm(task)->executable_inode)return -22;
     struct vfs_lookup_result found={0};const struct task_fs_paths *paths=sched_task_paths(task);
     struct vfs_lookup_policy policy={.flags=VFS_LOOKUP_FOLLOW,.search=userland_image_search,.context=task};
-    int rc=vfs_path_resolve(vfs_system_namespace(),&paths->root,&paths->cwd,path,&policy,&found);
+    int rc=vfs_path_resolve(paths->ns,&paths->root,&paths->cwd,path,&policy,&found);
     if(!rc && vfs_path_node(&found.path)->type!=RELIEFOS_FS_TYPE_FILE)rc=-13;
     if(!rc)rc=fs_permissions_check_path(task,&found.path,FS_ACCESS_EXEC,false);
     if(!rc) {
@@ -729,9 +729,9 @@ static int userland_bind_pending_image(struct task *task,const char *path)
  * @param stdout_fd Parent output descriptor, or negative for default setup.
  * @param stderr_fd Parent error descriptor, or negative for default setup.
  * @param make_ready Nonzero to publish after all references/parameters attach.
- * @return PID or negative errno. Requires the published shared namespace;
- * initializes fresh root/cwd before publication without resetting inherited
- * objects. Runnable publication checks the current cgroup PID quota.
+ * @return PID or negative errno. Uses inherited filesystem state or initializes
+ * a fresh graph/root/cwd from the published boot namespace before binding the
+ * image. Runnable publication checks the current cgroup PID quota.
  * Execution-owned task context; no scheduler lock spans backend I/O.
  */
 static int64_t spawn_pending_image_ex(const char *path, const char *task_name,
@@ -740,12 +740,10 @@ static int64_t spawn_pending_image_ex(const char *path, const char *task_name,
                                       int stdin_fd, int stdout_fd, int stderr_fd,
                                       int make_ready)
 {
-    struct vfs_namespace *namespace=vfs_system_namespace();
-    if(!namespace)return -19;
     int64_t prepared = sched_create_user_task(task_name, 0, USER_STACK_TOP, parent, flags);
     if (prepared < 0) return prepared;
     uint32_t pid = (uint32_t)prepared;
-    int fs_ret=sched_task_fs_start(sched_find(pid),namespace);
+    int fs_ret=sched_task_fs_start(sched_find(pid),vfs_system_namespace());
     if(fs_ret<0){sched_exit(pid,127);return fs_ret;}
     sched_set_task_path(pid, path);
     fs_ret=userland_bind_pending_image(sched_find(pid),path);
@@ -1249,7 +1247,9 @@ int userland_exec_continue(struct task *task)
  * @param envp Kernel-owned envp pointers into data.
  * @param data Packed argument/environment storage copied from user memory.
  * @param data_len Number of valid data bytes.
- * @return Zero after committing the new image, or a negative errno-style value with no change.
+ * @return Zero after committing the new image, or a negative errno with the
+ * old image intact. The prepared task owns an independent filesystem state;
+ * interpreter lookup uses the caller's graph and active retry scope.
  */
 int userland_exec_current_path(const struct vfs_path *image,const char *execfn,
                                uint32_t argc, char *const argv[],
@@ -1280,7 +1280,7 @@ int userland_exec_current_path(const struct vfs_path *image,const char *execfn,
     const char *leaf=vfs_path_name(image);
     task_name_from_path(leaf && leaf[0] ? leaf : execfn,task_name,sizeof(task_name));
     char display[RELIEFOS_FS_PATH_LEN];
-    if(vfs_path_format_link(vfs_path_namespace(image),&sched_task_paths(task)->root,image,display,sizeof(display)))
+    if(vfs_path_format_link(task_lookup_namespace(task),&sched_task_paths(task)->root,image,display,sizeof(display)))
         copy_text(display,sizeof(display),execfn);
     prepared = kernel_malloc(sizeof(*prepared));
     if (!prepared) return -12;

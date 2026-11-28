@@ -74,7 +74,9 @@ int syscall_fs_owns(uint64_t number)
 int64_t syscall_fs_dispatch(uint64_t number, uint64_t a0, uint64_t a1,
                             uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
 {
-    if (number >= __NR_setxattr && number <= __NR_fremovexattr)
-        return syscall_xattr(vfs_system_namespace(), sched_current_task(), number, a0, a1, a2, a3, a4);
+    if (number >= __NR_setxattr && number <= __NR_fremovexattr) {
+        struct task *task = sched_current_task();
+        return syscall_xattr(task_lookup_namespace(task), task, number, a0, a1, a2, a3, a4);
+    }
     return syscall_dispatch_regs_legacy(number, a0, a1, a2, a3, a4, a5);
 }

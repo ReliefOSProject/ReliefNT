@@ -111,6 +111,7 @@ int main(int argc,char **argv)
         return 0;
     }
     struct vfs_namespace ns={.root=(void *)1};
+    current.fs_paths.ns=&ns;
     current.fs_paths.root=(struct vfs_path){.mount=(void *)1,.dentry=(void *)1};
     current.fs_paths.cwd=current.fs_paths.root;
     char *text=(char *)memory+4092;

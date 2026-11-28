@@ -3721,15 +3721,19 @@ static void runtime_bind_remount(struct vfs_namespace *ns,const struct vfs_path 
     puts("PASS bind remount: local policy, shared readonly, and stateless writer until final OFD put");
 }
 
-/** @brief Check real deferred-script rewriting, final DAC and OOM ownership.
- * @param fs Borrowed initial memory filesystem with no published namespace.
- * @return None. Uses actual namei/inodes/script parser, retires every task
- * argument and path on success/error, and leaves no global namespace behind.
+/** @brief Resolve pending scripts and their interpreters in a noninitial task graph.
+ * @param fs Borrowed memory filesystem with no global namespace published.
+ * Uses actual namei/inodes/script parser, tests final DAC, and retires every
+ * task argument and path on success or allocation failure.
  */
 static void pending_script_launch(struct tmpfs_super *fs)
 {
-    assert(!vfs_system_bootstrap(initial_volume,&g_volumes[0],NULL,0));
-    struct vfs_namespace *ns=vfs_system_namespace();struct vfs_path root={0},script={0},interpreter={0};
+    struct vfs_namespace graph={0},*ns=&graph;
+    struct vfs_mount *base=NULL;
+    assert(!vfs_system_namespace());
+    assert(!initial_volume(&g_volumes[0],&base));
+    assert(!vfs_namespace_init(ns,base));vfs_mount_put(base);
+    struct vfs_path root={0},script={0},interpreter={0};
     assert(!vfs_namespace_root(ns,&root));
     struct reliefos_permissions mode={0755,1000,1000};
     assert(!vfs_path_create_node(&root,"init-script",LINUX_S_IFREG,&mode,NULL,&script));

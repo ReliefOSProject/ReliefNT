@@ -148,7 +148,7 @@ static int swap_open_path(const char *path,struct swap_backing *backing)
 {
     struct task *task=sched_current_task();
     struct vfs_lookup_result found={0};
-    int rc=resolve_kernel_object_at_flags(vfs_system_namespace(),task,LINUX_AT_FDCWD,
+    int rc=resolve_kernel_object_at_flags(task_lookup_namespace(task), task,LINUX_AT_FDCWD,
                                          path,false,false,VFS_LOOKUP_FOLLOW,&found);
     if (rc) return rc;
     backing->path=found.path;

@@ -33,6 +33,12 @@ bool user_range_ok(uint64_t address,uint64_t bytes)
     return (address>=timestamp_input && bytes<=timestamp_bytes && address-timestamp_input<=timestamp_bytes-bytes) ||
         (address>=timestamp_name && bytes<=timestamp_name_bytes && address-timestamp_name<=timestamp_name_bytes-bytes);
 }
+/** @brief Check fixture input without accessing host memory.
+ * @param address First byte. @param bytes Length of the range.
+ * @return Zero for an empty or readable range, otherwise negative EFAULT.
+ */
+int user_range_readable(uint64_t address,uint64_t bytes)
+{return !bytes || user_range_ok(address,bytes) ? 0 : -RELIEFOS_EFAULT;}
 size_t user_strlen(const char *text,size_t maximum)
 {for(size_t i=0;i<maximum;++i){if(!user_range_ok((uintptr_t)text+i,1))return maximum;if(!text[i])return i;}return maximum;}
 /* RAM-only provider waits below have no physical command or registered queue. */
@@ -83,8 +89,7 @@ int main(void)
     struct vfs_namespace *ns=vfs_system_namespace();assert(ns);
     struct task *task=calloc(1,sizeof(*task));assert(task);
     task->pid=51;task->euid=task->fsuid=1000;task->egid=task->fsgid=1000;
-    assert(!vfs_namespace_root(ns,&task->fs_paths.root));
-    vfs_path_get(&task->fs_paths.root,&task->fs_paths.cwd);
+    assert(!sched_task_fs_start(task,ns));
     struct vfs_path path={0};
     assert(!vfs_path_lookup(ns,&task->fs_paths.root,&task->fs_paths.cwd,"original",0,&path));
     struct task_file *file=&task->files[0];

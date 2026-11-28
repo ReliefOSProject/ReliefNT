@@ -528,6 +528,33 @@ int vfs_namespace_snapshot(struct vfs_namespace *dest,const struct vfs_namespace
     return 0;
 }
 
+/** @brief Retire and free a heap-owned graph when its last reference is gone.
+ * @param ns Managed namespace with zero remaining references, execution-owned.
+ * Mounts and backends may outlive it through ordinary paths and deferred puts.
+ */
+static void vfs_namespace_release_snapshot(struct vfs_namespace *ns)
+{
+    vfs_namespace_retire(ns);kernel_free(ns);
+}
+
+/** @brief Prepare a managed snapshot without exposing a partially copied graph.
+ * @param source Borrowed live source graph. @param root Optional owned root slot.
+ * @param cwd Optional owned cwd slot. @param out Required owned graph output.
+ * @return Zero or negative errno; publication transfers one graph reference.
+ * Paths are unchanged on failure. Requires VFS execution ownership.
+ */
+int vfs_namespace_clone(const struct vfs_namespace *source,struct vfs_path *root,
+                        struct vfs_path *cwd,struct vfs_namespace **out)
+{
+    if(!out)return -EINVAL;*out=NULL;
+    struct vfs_namespace *ns=kernel_malloc(sizeof(*ns));if(!ns)return -ENOMEM;
+    *ns=(struct vfs_namespace){0};
+    int rc=vfs_namespace_snapshot(ns,source,root,cwd);
+    if(rc){kernel_free(ns);return rc;}
+    ns->release=vfs_namespace_release_snapshot;
+    *out=vfs_namespace_get(ns);return 0;
+}
+
 /** @brief Test whether one connected dentry lies inside a directory view.
  * @param dentry Borrowed candidate. @param root Borrowed directory boundary.
  * @return True for the boundary itself or a descendant connected to it.
@@ -1031,9 +1058,15 @@ void vfs_namespace_retire(struct vfs_namespace *ns)
     vfs_release_detached_mounts(mounts);
 }
 
+/** @brief Destroy an externally owned graph only if no paths or users remain.
+ * @param ns Boot/fixture storage with stable address, under execution ownership.
+ * @return Zero, EINVAL for invalid storage, EBUSY for live references, or the
+ * provider's preflight error. Failure leaves the entire graph attached.
+ */
 int vfs_namespace_destroy(struct vfs_namespace *ns)
 {
     if(!ns)return -EINVAL;
+    if(ns->references)return -EBUSY;
     /* Preflight the entire graph so a busy child cannot cause partial detach. */
     for(struct vfs_mount *mount=ns->mounts;mount;mount=mount->next) {
         uint64_t expected=1;

@@ -366,6 +366,38 @@ static void assert_proc_mount_row(const char *table,const struct vfs_path *mount
     assert(strstr(table,expected));
 }
 
+/** @brief Open a foreign task's graph and read it after that task is reaped.
+ * @param ns Reader's live graph with a proc attachment at /else.
+ * @param root Reader's retained root.
+ */
+static void test_foreign_proc_mount_view(struct vfs_namespace *ns,const struct vfs_path *root)
+{
+    struct task_fs_paths *paths=&foreign.fs_paths;
+    assert(!paths->ns && !expose_foreign);
+    vfs_path_get(root,&paths->root);vfs_path_get(root,&paths->cwd);
+    assert(!vfs_namespace_clone(ns,&paths->root,&paths->cwd,&paths->ns));
+    struct vfs_path target_mount={0},target_root={0},view={0};
+    vfs_path_get(&paths->root,&target_root);
+    assert(!vfs_path_lookup(paths->ns,&target_root,&target_root,"/else",0,&target_mount));
+    expose_foreign=true;
+    char name[64],text[512];uint32_t got=0;
+    snprintf(name,sizeof(name),"/else/%u/mountinfo",foreign.pid);
+    assert(!vfs_path_lookup(ns,root,root,name,VFS_LOOKUP_FOLLOW,&view));
+    struct vfs_open_file *opened=NULL;
+    assert(!vfs_file_open(&view,0,&opened) && opened);
+    vfs_path_put(&view);
+    expose_foreign=false;sched_task_identity_detach(&foreign);
+    vfs_path_put(&paths->root);vfs_path_put(&paths->cwd);
+    vfs_namespace_put(paths->ns);*paths=(struct task_fs_paths){0};
+    assert(sched_task_namespace(&current)==ns && !sched_find(foreign.pid));
+    assert(!vfs_file_read(opened,0,text,sizeof(text)-1,&got));text[got]=0;
+    assert_proc_mount_row(text,&target_mount,&target_root,"/else");
+    vfs_file_close(opened);
+    assert(!vfs_path_namespace(&target_root) && !vfs_path_namespace(&target_mount));
+    vfs_path_put(&target_mount);vfs_path_put(&target_root);
+    assert(vfs_reclaim_mounts(2)==2 && !vfs_reclaim_pending());
+}
+
 static void test_proc_mount_objects(void)
 {
     static const struct vfs_backend_ops ops={.lookup=proc_path_lookup,.retain=proc_path_retain,
@@ -391,6 +423,7 @@ static void test_proc_mount_objects(void)
     *file=(struct task_file){.used=1,.node={.type=RELIEFOS_FS_TYPE_FILE,.first_cluster=17}};
     strcpy(file->path,"/memfd:held (deleted)");
     assert(!vfs_path_anonymous(root.mount,&file->node,&file->path_ref));
+    current.fs_paths.ns=vfs_namespace_get(&ns);
     vfs_path_get(&root,&current.fs_paths.root);vfs_path_get(&destination,&current.fs_paths.cwd);
     struct vfs_path mounts_view={0};char mount_text[512];
     assert(!vfs_path_lookup(&ns,&root,&root,"/procdir/self/mountinfo",VFS_LOOKUP_FOLLOW,&mounts_view));
@@ -440,6 +473,7 @@ static void test_proc_mount_objects(void)
     assert(!vfs_path_lookup(&ns,&root,&root,"/procdir/42",VFS_LOOKUP_FOLLOW,&old_process));
     assert(!vfs_path_lookup(&ns,&root,&old_process,"status",VFS_LOOKUP_FOLLOW,&old_status));
     assert(!vfs_mount_move(&ns,&mounted,&destination));
+    test_foreign_proc_mount_view(&ns,&root);
     assert(!vfs_path_read(&mounts_view,0,mount_text,sizeof(mount_text)-1,&got));mount_text[got]=0;
     assert_proc_mount_row(mount_text,&mounted,&root,"/else");assert(!strstr(mount_text,"/procdir"));
     assert(!vfs_file_read(old_view,0,mount_text,sizeof(mount_text)-1,&got));mount_text[got]=0;
@@ -474,10 +508,11 @@ static void test_proc_mount_objects(void)
     vfs_path_put(&file->path_ref);*file=(struct task_file){0};
     vfs_path_put(&sched_task_mm(&current)->executable_path);
     vfs_path_put(&current.fs_paths.root);vfs_path_put(&current.fs_paths.cwd);
+    vfs_namespace_put(current.fs_paths.ns);current.fs_paths.ns=NULL;
     vfs_path_put(&mounted);vfs_path_put(&destination);vfs_path_put(&point);vfs_path_put(&root);
     assert(!vfs_namespace_destroy(&ns) && !proc_path_pins);
     sched_task_identity_detach(&current);
-    puts("PASS real proc mount: moved attachment, held-node read/readdir, FD/root/cwd magic links and dead PID identity isolation");
+    puts("PASS real proc mount: moved attachments, magic links and target graph retained across PID exit");
 }
 static void test_proc_mount_failures(void)
 {

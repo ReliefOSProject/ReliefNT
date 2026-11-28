@@ -445,7 +445,7 @@ struct proc_open_view {
  * @param flags Sanitized status flags, borrowed and unchanged.
  * @param out Required owned output; legacy stateless files return NULL.
  * @return Zero or negative errno with empty output on failure. Mount views
- * retain a root path; generated leaves and diagnostic readers capture bytes,
+ * retain the target's graph and root; generated leaves and diagnostics capture bytes,
  * while inotify controls retain a static key and read the current policy.
  * Namespace ownership outlives its retained paths; final release drops this
  * path even after task exit. Execution-owned, without graph locks across
@@ -531,10 +531,11 @@ int proc_file_open(const char *name,uint32_t flags,void **out)
         return 0;
     }
     struct task *task=NULL;int view=proc_mount_view(name,&task);if(!view)return 0;
-    const struct vfs_path *root=&sched_task_paths(task)->root;
-    struct vfs_namespace *ns=vfs_path_namespace(root);if(!ns)return -RELIEFOS_ENOENT;
+    const struct task_fs_paths *paths=sched_task_paths(task);
+    if(!paths->ns || !vfs_path_node(&paths->root))return -RELIEFOS_ENOENT;
     struct proc_open_view *state=kernel_malloc(sizeof(*state));if(!state)return -RELIEFOS_ENOMEM;
-    *state=(struct proc_open_view){.ns=ns,.mountinfo=view==2};vfs_path_get(root,&state->root);*out=state;return 0;
+    *state=(struct proc_open_view){.ns=vfs_namespace_get(paths->ns),.mountinfo=view==2};
+    vfs_path_get(&paths->root,&state->root);*out=state;return 0;
 }
 
 /** @brief Read a captured mount view, live control or diagnostic snapshot.
@@ -584,8 +585,8 @@ int proc_file_read(void *value,uint64_t offset,void *buffer,uint32_t capacity,ui
 
 /** @brief Release an open view after the final shared OFD reference.
  * @param value Owned optional captured state; NULL is ignored.
- * @return None. Root/provider release can perform I/O; caller holds execution
- * ownership without a graph, scheduler or module-table spinlock.
+ * Drops the retained viewing root and graph, even if the target already exited.
+ * Caller holds execution ownership without a graph, scheduler or module lock.
  */
 void proc_file_close(void *value)
 {
@@ -597,7 +598,7 @@ void proc_file_close(void *value)
 #endif
     kernel_free(state->text);
     vfs_path_put(&state->root);
-    kernel_free(state);
+    vfs_namespace_put(state->ns);kernel_free(state);
 }
 
 /** @brief Map scheduler states to Linux proc characters, never expose private enums. */
@@ -1089,10 +1090,9 @@ int proc_read(const char *path, uint64_t offset, void *buffer, uint32_t length,
     struct task *mount_task=NULL;
     int view=proc_mount_view(path,&mount_task);
     if(view) {
-        const struct vfs_path *root=&sched_task_paths(mount_task)->root;
-        struct vfs_namespace *ns=vfs_path_namespace(root);
-        if(!ns)return -RELIEFOS_ENOENT;
-        return vfs_read_mount_table(ns,root,view==2,offset,buffer,length,out_read);
+        const struct task_fs_paths *paths=sched_task_paths(mount_task);
+        if(!paths->ns || !vfs_path_node(&paths->root))return -RELIEFOS_ENOENT;
+        return vfs_read_mount_table(paths->ns,&paths->root,view==2,offset,buffer,length,out_read);
     }
     char content[PROCFS_CONTENT_MAX];
     uint32_t len = 0;

@@ -102,7 +102,7 @@ static void lookup_path_release(struct task_lookup_path *path)
     vfs_path_put(&path->root);vfs_path_put(&path->start);
 }
 
-/** @brief Cancel task-owned path snapshots before any final backend release.
+/** @brief Cancel task-owned lookup snapshots and release the retained graph.
  * @param task Owner under execution ownership, nullable.
  * An empty scope performs no work. Detaches the entire list first so nested
  * cleanup cannot release it twice. Removes a parked wait and drains owned
@@ -138,6 +138,7 @@ void task_lookup_scope_cancel(struct task *task)
         struct task_lookup_extra *entry=old.extra;old.extra=entry->next;
         lookup_path_release(&entry->path);kernel_free(entry);
     }
+    vfs_namespace_put(old.ns);
 }
 
 /** @brief Match a retry's original registers or start a fresh lookup scope.
@@ -270,8 +271,8 @@ int task_lookup_exec_guard(struct task *task,const struct vfs_path *path,
  * @param task Current scoped open caller. @param saved Its first lookup slot.
  * @param user_ptr Original pathname operand. @param kind Expected import kind.
  * @return True only for open or openat(AT_FDCWD) before any pathname copy,
- * lookup, provider callback or side effect. Existing paths remain task-owned
- * across waits and are released by common lookup cancellation.
+ * lookup, provider callback or side effect. The graph and paths are scope-owned
+ * across waits and released by common lookup cancellation.
  */
 static bool open_import_pin_paths(struct task *task,struct task_lookup_path *saved,
                                   uint64_t user_ptr,uint32_t kind)
@@ -290,7 +291,8 @@ static bool open_import_pin_paths(struct task *task,struct task_lookup_path *sav
     if(saved->root.mount || saved->start.mount)
         return saved->flags==kind && saved->root.mount && saved->start.mount;
     struct task_fs_paths *paths=sched_task_paths(task);
-    if(!vfs_path_node(&paths->root) || !vfs_path_node(&paths->cwd))return false;
+    if(!paths->ns || !vfs_path_node(&paths->root) || !vfs_path_node(&paths->cwd))return false;
+    scope->ns=vfs_namespace_get(paths->ns);
     vfs_path_get(&paths->root,&saved->root);vfs_path_get(&paths->cwd,&saved->start);
     saved->flags=kind;saved->dirfd=LINUX_AT_FDCWD;
     return saved->root.mount && saved->start.mount;

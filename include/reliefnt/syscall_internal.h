@@ -43,7 +43,7 @@ bool syscall_resume_parked(struct task *task);
  * @param task Current task under sole outer execution ownership.
  * @param frame Original syscall registers, borrowed only for this call.
  * @return Zero to retry, a blocked marker, or terminal ENOMEM. The scoped
- * root/cwd references remain owned through waits and cancellation.
+ * graph and root/cwd references remain owned through waits and cancellation.
  */
 int64_t syscall_open_path_reclaim(struct task *task, const struct trap_frame *frame);
 /** @brief Reclaim before a scalar regular read's unsubmitted output slice.
@@ -105,7 +105,7 @@ int task_transfer_prepare_interrupt(struct task *task);
  * @param task Current task under execution ownership, nullable.
  * @param frame Borrowed current syscall registers, required with a task.
  * Matching number/arguments reset the operand cursor while retaining copied
- * names and exact root/dirfd objects. A different call retires former operands.
+ * names, the graph and exact root/dirfd objects. A different call retires them.
  * Non-path calls allocate/pin nothing. No scheduler/module lock may span final
  * retirement callbacks; this function performs no new filesystem I/O.
  */
@@ -163,7 +163,7 @@ _Static_assert(METADATA_RESULT_STATFS < SOCKET_BATCH_META_KIND &&
  * @param state Owned private scope, nullable; no stale MM pointer is followed.
  */
 void task_process_vm_scope_release(void *state);
-/** @brief Retire all copied lookup inputs and held directory objects once.
+/** @brief Retire copied lookup inputs, held paths and the graph once.
  * @param task Owner under execution ownership, nullable; empty scopes are cheap.
  * Detaches state before releasing references, so signals, changed calls, exit
  * and final syscall return share one cleanup. Final backend puts may perform
@@ -171,7 +171,7 @@ void task_process_vm_scope_release(void *state);
  */
 void task_lookup_scope_cancel(struct task *task);
 /** @brief Resolve a kernel-owned at-path using actual task root/cwd/OFD objects.
- * @param ns Shared live namespace under execution ownership.
+ * @param ns Initial live namespace under execution ownership; retained by a scope.
  * @param task Borrowed current task with initialized root/cwd references.
  * @param dirfd Linux descriptor or AT_FDCWD, ignored for absolute input.
  * @param raw Borrowed NUL-terminated kernel input, bounded by VFS_PATH_MAX.
@@ -184,8 +184,8 @@ void task_lookup_scope_cancel(struct task *task);
  * the unresolved component and trailing-slash state.
  * @return Zero or negative errno with no references transferred on error.
  * Directory search checks run before consuming components, including dot-dot.
- * An active syscall scope owns an independent input/root/dirfd snapshot across
- * EAGAIN, retiring it through task_release_syscall_file on final return/cancel.
+ * An active syscall scope owns the graph and a snapshot of the input, root and
+ * starting path across EAGAIN; final return or cancellation releases them.
  * No pathname display cache or global text-prefix routing participates.
  */
 int resolve_kernel_object_at_flags(struct vfs_namespace *ns,struct task *task,int32_t dirfd,
@@ -306,6 +306,18 @@ void task_file_put(struct task_file *description);
 struct task_file *task_file_for_io(struct task *task, int fd);
 
 #include <reliefnt/sched.h>
+
+/** @brief Borrow the graph for current or resumed syscall pathname operations.
+ * @param task Execution-owned caller, or NULL.
+ * @return The retained scope graph, or the caller's filesystem graph before
+ * its first captured operand. A caller that cancels the scope must first pin
+ * the graph if it still needs it. No I/O or reference transfer occurs here.
+ */
+static inline struct vfs_namespace *task_lookup_namespace(const struct task *task)
+{
+    if(task && task->lookup_scope.ns)return task->lookup_scope.ns;
+    return sched_task_namespace(task);
+}
 
 /**
  * @brief Transfer regular-file or genuine block-node data, retaining progress across retries.

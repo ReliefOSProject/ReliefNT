@@ -49,10 +49,10 @@ void task_clear_identity(struct task *task)
 }
 
 /**
- * @brief Inherit identity and independent held root/cwd paths from a parent.
+ * @brief Inherit identity and independent filesystem references from a parent.
  * @param task New task with private filesystem state under execution ownership.
  * @param parent Stable source task; NULL leaves the destination unchanged.
- * Retains group and mount/dentry references, without allocating or resolving
+ * Retains group, namespace and mount/dentry references without allocating or resolving
  * cached path strings. Caller serializes task publication with scheduler_lock.
  */
 void task_copy_identity_from_parent(struct task *task, const struct task *parent)

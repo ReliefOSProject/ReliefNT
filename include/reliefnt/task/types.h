@@ -339,6 +339,7 @@ struct task_fd_table_state {
 };
 
 struct task_fs_paths {
+    struct vfs_namespace *ns; /* Owned independently of root/cwd attachment membership. */
     struct vfs_path root,cwd;
 };
 
@@ -518,6 +519,7 @@ struct task_lookup_extra;
 struct task_lookup_scope {
     struct task_lookup_path paths[2];
     struct task_lookup_extra *extra;
+    struct vfs_namespace *ns; /* Owned from the first retained pathname operand. */
     uint64_t number,args[6];
     uint64_t ioctl_deadline_us; /* Absolute deadline of a suspended driver wait. */
     uint64_t ioctl_target_sequence;

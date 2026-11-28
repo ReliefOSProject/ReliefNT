@@ -552,20 +552,21 @@ int64_t syscall_dispatch_regs_legacy(uint64_t number, uint64_t a0, uint64_t a1, 
         return syscall_fallocate_object(sched_current_task(), (int32_t)a0, (uint32_t)a1, a2, a3);
     if (number == LINUX_SYS_SYNC_FILE_RANGE)
         return syscall_legacy_filesystem(number, a0, a1, a2, a3, a4, a5);
+    struct task *actor = sched_current_task();
     if (number == LINUX_SYS_SYNC)
-        return syscall_sync_object(vfs_system_namespace(), sched_current_task(), number, (int32_t)a0);
+        return syscall_sync_object(vfs_system_namespace(), actor, number, (int32_t)a0);
     if (number == LINUX_SYS_SYNCFS)
-        return syscall_sync_object(vfs_system_namespace(), sched_current_task(), number, (int32_t)a0);
+        return syscall_sync_object(task_lookup_namespace(actor), actor, number, (int32_t)a0);
     if (number == LINUX_SYS_FCHMODAT || number == LINUX_SYS_FCHMODAT2 ||
         number == LINUX_SYS_FCHOWNAT || number == LINUX_SYS_FACCESSAT ||
         number == LINUX_SYS_FACCESSAT2)
-        return syscall_permissions(vfs_system_namespace(), sched_current_task(), number, a0, a1, a2, a3, a4);
+        return syscall_permissions(task_lookup_namespace(actor), actor, number, a0, a1, a2, a3, a4);
     if (number == LINUX_SYS_GETGROUPS || number == LINUX_SYS_SETGROUPS)
         return syscall_legacy_filesystem(number, a0, a1, a2, a3, a4, a5);
     if (number == LINUX_SYS_CHMOD || number == LINUX_SYS_CHOWN || number == LINUX_SYS_LCHOWN)
-        return syscall_permissions(vfs_system_namespace(), sched_current_task(), number, a0, a1, a2, a3, a4);
+        return syscall_permissions(task_lookup_namespace(actor), actor, number, a0, a1, a2, a3, a4);
     if (number == LINUX_SYS_FCHMOD || number == LINUX_SYS_FCHOWN)
-        return syscall_permissions(vfs_system_namespace(), sched_current_task(), number, a0, a1, a2, a3, a4);
+        return syscall_permissions(task_lookup_namespace(actor), actor, number, a0, a1, a2, a3, a4);
     if (number == LINUX_SYS_WRITE)
         return syscall_legacy_io(number, a0, a1, a2, a3, a4, a5);
     if (number == LINUX_SYS_READ)
@@ -583,15 +584,15 @@ int64_t syscall_dispatch_regs_legacy(uint64_t number, uint64_t a0, uint64_t a1, 
         uint32_t type=mode&LINUX_S_IFMT;if(!type)type=LINUX_S_IFREG;
         if(type!=LINUX_S_IFREG && type!=LINUX_S_IFIFO && type!=LINUX_S_IFSOCK)
             return type==LINUX_S_IFCHR || type==LINUX_S_IFBLK ? -RELIEFOS_EOPNOTSUPP : -RELIEFOS_EINVAL;
-        return syscall_create_object(vfs_system_namespace(),sched_current_task(),
+        return syscall_create_object(task_lookup_namespace(actor), actor,
             number==__NR_mknodat ? (int32_t)a0 : LINUX_AT_FDCWD,
             number==__NR_mknodat ? a1 : a0,type,mode,NULL);
     }
     if (number == LINUX_SYS_CREAT)
-        return syscall_open_object(vfs_system_namespace(), sched_current_task(), LINUX_AT_FDCWD,
+        return syscall_open_object(task_lookup_namespace(actor), actor, LINUX_AT_FDCWD,
                                    a0, LINUX_O_CREAT | LINUX_O_WRONLY | LINUX_O_TRUNC, a1);
     if (number == LINUX_SYS_OPEN || number == LINUX_SYS_OPENAT)
-        return syscall_open_object(vfs_system_namespace(), sched_current_task(),
+        return syscall_open_object(task_lookup_namespace(actor), actor,
                     number == LINUX_SYS_OPENAT ? (int32_t)a0 : LINUX_AT_FDCWD,
                     number == LINUX_SYS_OPENAT ? a1 : a0,
                     number == LINUX_SYS_OPENAT ? a2 : a1,
@@ -603,7 +604,7 @@ int64_t syscall_dispatch_regs_legacy(uint64_t number, uint64_t a0, uint64_t a1, 
     if (number == LINUX_SYS_CLOSE)
         return syscall_legacy_descriptors(number, a0, a1, a2, a3, a4, a5);
     if (number == LINUX_SYS_FTRUNCATE)
-        return syscall_truncate_object(vfs_system_namespace(), sched_current_task(), number, a0, a1);
+        return syscall_truncate_object(task_lookup_namespace(actor), actor, number, a0, a1);
     if (number == LINUX_SYS_DUP3)
         return syscall_legacy_descriptors(number, a0, a1, a2, a3, a4, a5);
     if (number == LINUX_SYS_DUP || number == LINUX_SYS_DUP2 || number == LINUX_SYS_FCNTL)
@@ -611,42 +612,42 @@ int64_t syscall_dispatch_regs_legacy(uint64_t number, uint64_t a0, uint64_t a1, 
     if (number == LINUX_SYS_FLOCK)
         return syscall_legacy_descriptors(number, a0, a1, a2, a3, a4, a5);
     if (number == LINUX_SYS_STATFS || number == LINUX_SYS_FSTATFS)
-        return syscall_metadata(vfs_system_namespace(), sched_current_task(), number, a0, a1, a2, a3, a4);
+        return syscall_metadata(task_lookup_namespace(actor), actor, number, a0, a1, a2, a3, a4);
     if (number == LINUX_SYS_STAT || number == LINUX_SYS_LSTAT || number == LINUX_SYS_NEWFSTATAT)
-        return syscall_metadata(vfs_system_namespace(), sched_current_task(), number, a0, a1, a2, a3, a4);
+        return syscall_metadata(task_lookup_namespace(actor), actor, number, a0, a1, a2, a3, a4);
     if (number == LINUX_SYS_STATX)
-        return syscall_metadata(vfs_system_namespace(), sched_current_task(), number, a0, a1, a2, a3, a4);
+        return syscall_metadata(task_lookup_namespace(actor), actor, number, a0, a1, a2, a3, a4);
     if (number == LINUX_SYS_SENDFILE)
         return syscall_legacy_io(number, a0, a1, a2, a3, a4, a5);
     if (number == LINUX_SYS_COPY_FILE_RANGE)
         return syscall_legacy_io(number, a0, a1, a2, a3, a4, a5);
     if (number == LINUX_SYS_FSTAT)
-        return syscall_metadata(vfs_system_namespace(), sched_current_task(), number, a0, a1, a2, a3, a4);
+        return syscall_metadata(task_lookup_namespace(actor), actor, number, a0, a1, a2, a3, a4);
     if (number == LINUX_SYS_ACCESS)
-        return syscall_permissions(vfs_system_namespace(), sched_current_task(), number, a0, a1, a2, a3, a4);
+        return syscall_permissions(task_lookup_namespace(actor), actor, number, a0, a1, a2, a3, a4);
     if (number == LINUX_SYS_SYMLINK || number == LINUX_SYS_SYMLINKAT)
-        return syscall_symlink_object(vfs_system_namespace(),sched_current_task(),a0,
+        return syscall_symlink_object(task_lookup_namespace(actor), actor,a0,
             number==LINUX_SYS_SYMLINKAT ? (int32_t)a1 : LINUX_AT_FDCWD,
             number==LINUX_SYS_SYMLINKAT ? a2 : a1);
     if (number == LINUX_SYS_LINK || number == LINUX_SYS_LINKAT)
-        return syscall_link_object(vfs_system_namespace(),sched_current_task(),
+        return syscall_link_object(task_lookup_namespace(actor), actor,
             number==LINUX_SYS_LINK ? LINUX_AT_FDCWD : (int32_t)a0,
             number==LINUX_SYS_LINK ? a0 : a1,
             number==LINUX_SYS_LINK ? LINUX_AT_FDCWD : (int32_t)a2,
             number==LINUX_SYS_LINK ? a1 : a3,
             number==LINUX_SYS_LINKAT ? (uint32_t)a4 : 0);
     if (number == LINUX_SYS_READLINK || number == LINUX_SYS_READLINKAT)
-        return syscall_readlink_object(vfs_system_namespace(), sched_current_task(),
+        return syscall_readlink_object(task_lookup_namespace(actor), actor,
             number == LINUX_SYS_READLINKAT ? (int32_t)a0 : LINUX_AT_FDCWD,
             number == LINUX_SYS_READLINKAT ? a1 : a0,
             number == LINUX_SYS_READLINKAT ? a2 : a1,
             (int32_t)(number == LINUX_SYS_READLINKAT ? a3 : a2), number == LINUX_SYS_READLINKAT);
     if (number == LINUX_SYS_FCHDIR)
-        return syscall_directory(vfs_system_namespace(), sched_current_task(), number, a0, a1);
+        return syscall_directory(task_lookup_namespace(actor), actor, number, a0, a1);
     if (number == LINUX_SYS_TRUNCATE)
-        return syscall_truncate_object(vfs_system_namespace(), sched_current_task(), number, a0, a1);
+        return syscall_truncate_object(task_lookup_namespace(actor), actor, number, a0, a1);
     if (number == LINUX_SYS_FSYNC || number == LINUX_SYS_FDATASYNC)
-        return syscall_sync_object(vfs_system_namespace(), sched_current_task(), number, (int32_t)a0);
+        return syscall_sync_object(task_lookup_namespace(actor), actor, number, (int32_t)a0);
     if (number == LINUX_SYS_UMASK)
         return syscall_legacy_filesystem(number, a0, a1, a2, a3, a4, a5);
     if (number == LINUX_SYS_PREAD64 || number == LINUX_SYS_PWRITE64)
@@ -666,23 +667,23 @@ int64_t syscall_dispatch_regs_legacy(uint64_t number, uint64_t a0, uint64_t a1, 
     if (number == LINUX_SYS_LSEEK)
         return syscall_legacy_io(number, a0, a1, a2, a3, a4, a5);
     if (number == LINUX_SYS_GETCWD)
-        return syscall_directory(vfs_system_namespace(), sched_current_task(), number, a0, a1);
+        return syscall_directory(task_lookup_namespace(actor), actor, number, a0, a1);
     if (number == LINUX_SYS_CHDIR || number == LINUX_SYS_CHROOT)
-        return syscall_directory(vfs_system_namespace(), sched_current_task(), number, a0, a1);
+        return syscall_directory(task_lookup_namespace(actor), actor, number, a0, a1);
     if (number == LINUX_SYS_MKDIR || number == LINUX_SYS_MKDIRAT)
-        return syscall_create_object(vfs_system_namespace(),sched_current_task(),
+        return syscall_create_object(task_lookup_namespace(actor), actor,
             number==LINUX_SYS_MKDIRAT ? (int32_t)a0 : LINUX_AT_FDCWD,
             number==LINUX_SYS_MKDIRAT ? a1 : a0,LINUX_S_IFDIR,
             (uint32_t)(number==LINUX_SYS_MKDIRAT ? a2 : a1),NULL);
     if (number == LINUX_SYS_UNLINK || number == LINUX_SYS_RMDIR || number == LINUX_SYS_UNLINKAT) {
         if(number==LINUX_SYS_UNLINKAT && ((uint32_t)a2&~LINUX_AT_REMOVEDIR))return -RELIEFOS_EINVAL;
-        return syscall_remove_object(vfs_system_namespace(),sched_current_task(),
+        return syscall_remove_object(task_lookup_namespace(actor), actor,
             number==LINUX_SYS_UNLINKAT ? (int32_t)a0 : LINUX_AT_FDCWD,
             number==LINUX_SYS_UNLINKAT ? a1 : a0,
             number==LINUX_SYS_RMDIR || (number==LINUX_SYS_UNLINKAT && ((uint32_t)a2&LINUX_AT_REMOVEDIR)));
     }
     if (number == LINUX_SYS_RENAME || number == LINUX_SYS_RENAMEAT || number == LINUX_SYS_RENAMEAT2)
-        return syscall_rename_object(vfs_system_namespace(),sched_current_task(),
+        return syscall_rename_object(task_lookup_namespace(actor), actor,
             number==LINUX_SYS_RENAME ? LINUX_AT_FDCWD : (int32_t)a0,
             number==LINUX_SYS_RENAME ? a0 : a1,
             number==LINUX_SYS_RENAME ? LINUX_AT_FDCWD : (int32_t)a2,

@@ -189,12 +189,39 @@ bool vfs_path_same_inode(const struct vfs_path *left,const struct vfs_path *righ
 bool vfs_path_same_filesystem(const struct vfs_path *left,const struct vfs_path *right);
 /** @brief Borrow the shared namespace containing an owned path.
  * @param path Borrowed retained path, nullable; serialized task context.
- * @return Namespace or NULL for an invalid path or detached mount. The
- * caller must retain its path and may not persist the bare pointer. No I/O,
+ * @return Attachment membership, or NULL for an invalid or detached path.
+ * A path does not keep its graph alive; callers must not persist this pointer
+ * without taking a separate graph reference under execution ownership. No I/O,
  * graph traversal, locking or ownership transfer occurs.
  */
 struct vfs_namespace *vfs_path_namespace(const struct vfs_path *path);
-struct vfs_namespace {struct vfs_mount *root,*mounts;uint64_t next_peer_id;};
+/** @brief Mount graph plus its execution-owned lifetime, independent of paths. */
+struct vfs_namespace {
+    struct vfs_mount *root,*mounts;
+    uint64_t next_peer_id,references;
+    /* Only managed snapshots have a finalizer; boot/fixture storage is external. */
+    void (*release)(struct vfs_namespace *ns);
+};
+
+/** @brief Retain a live graph while holding VFS execution ownership.
+ * @param ns Borrowed namespace whose owner guarantees liveness, or NULL.
+ * @return An owned graph reference, or NULL. Does not pin a specific path.
+ */
+static inline struct vfs_namespace *vfs_namespace_get(struct vfs_namespace *ns)
+{
+    if(ns)++ns->references;
+    return ns;
+}
+
+/** @brief Drop one retained graph reference under VFS execution ownership.
+ * @param ns Owned reference, or NULL. The last managed reference retires
+ * the entire graph locally and frees it; caller-owned graphs are not freed.
+ * No scheduler or module lock may span a final put.
+ */
+static inline void vfs_namespace_put(struct vfs_namespace *ns)
+{
+    if(ns && !--ns->references && ns->release)ns->release(ns);
+}
 /** @brief Assign immutable diagnostic identity before publishing a mount.
  * @param mount Owned detached mount, required; attachment returns EBUSY.
  * @param source Nonempty kernel source label, copied with PATH_MAX bounds.
@@ -207,7 +234,8 @@ struct vfs_namespace {struct vfs_mount *root,*mounts;uint64_t next_peer_id;};
 int vfs_mount_describe(struct vfs_mount *mount,const char *source,const char *filesystem,uint64_t device);
 /** @brief Render proc mounts/mountinfo from the actual referenced mount graph.
  * @param ns Borrowed execution-owned namespace, required.
- * @param root Retained viewing root; mounts outside it are omitted.
+ * @param root Retained viewing root; mounts outside it are omitted. A lazily
+ * detached root has no rows; an unrelated live or unpublished root is EXDEV.
  * @param mountinfo True for mountinfo, false for mntent format.
  * @param offset Byte offset into this live view.
  * @param buffer Destination, nullable only for zero capacity.
@@ -450,7 +478,8 @@ int vfs_path_resolve(struct vfs_namespace *ns,const struct vfs_path *root,
                        const struct vfs_path *start,const char *name,
                        const struct vfs_lookup_policy *policy,struct vfs_lookup_result *out);
 /** @brief Resolve or resume the same component walk across pre-I/O EAGAIN.
- * @param ns Shared namespace under execution ownership.
+ * @param ns Initial namespace, borrowed and retained by a new walk.
+ * An existing walk ignores this argument and uses its own graph.
  * @param root Initial held task root, borrowed and retained by a new walk.
  * @param start Initial held cwd/dirfd, borrowed and retained as current position.
  * @param name Initial copied input; a resumed walk uses its own pending text.
@@ -469,7 +498,7 @@ int vfs_path_resolve_resume(struct vfs_namespace *ns,const struct vfs_path *root
                               const struct vfs_path *start,const char *name,
                               const struct vfs_lookup_policy *policy,struct vfs_walk **state,
                               struct vfs_lookup_result *out);
-/** @brief Cancel one pending walk and release every retained object and buffer.
+/** @brief Cancel one pending walk and release its graph, paths and buffers.
  * @param state Owned walk pointer, nullable; cleared before backend final puts.
  * Serialized task context without scheduler, graph or module-table locks.
  * Providers may perform I/O during final release; no caller input is retained.
@@ -535,6 +564,16 @@ int vfs_namespace_init(struct vfs_namespace *ns,struct vfs_mount *root);
  */
 int vfs_namespace_snapshot(struct vfs_namespace *dest,const struct vfs_namespace *source,
                            struct vfs_path *root,struct vfs_path *cwd);
+/** @brief Allocate and snapshot a graph whose lifetime is reference-counted.
+ * @param source Borrowed live source, serialized under VFS execution ownership.
+ * @param root Optional owned root to rebind by attachment/dentry identity.
+ * @param cwd Optional owned cwd to rebind by attachment/dentry identity.
+ * @param out Receives one owned namespace reference, NULL on failure.
+ * @return Zero or negative errno with both path slots unchanged on error.
+ * Release the result with vfs_namespace_put(), not retire or destroy.
+ */
+int vfs_namespace_clone(const struct vfs_namespace *source,struct vfs_path *root,
+                        struct vfs_path *cwd,struct vfs_namespace **out);
 /** @brief Disconnect all mounts for last-owner namespace teardown.
  * @param ns Caller-owned namespace with no remaining graph users, or NULL.
  * Serialized VFS execution. Clears ns without propagating, checking busy

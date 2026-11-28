@@ -140,7 +140,7 @@ static const struct vfs_mount *mount_successor(const struct vfs_namespace *ns,
 
 /** @brief Stream visible mounts with every visible parent before its children.
  * @param ns Required execution-owned namespace; graph mutation is serialized.
- * @param root Retained viewing root; attachments outside it are omitted.
+ * @param root Retained viewing root; a lazily detached root renders no rows.
  * @param mountinfo True for mountinfo, false for escaped mntent records.
  * @param offset Byte offset into this live graph view.
  * @param buffer Output storage, nullable only when capacity is zero.
@@ -156,7 +156,9 @@ int vfs_read_mount_table(const struct vfs_namespace *ns,const struct vfs_path *r
 {
     if(read)*read=0;
     if(!ns || !ns->root || !vfs_path_valid(root) || (!buffer && capacity))return -EINVAL;
-    if(root->mount->ns!=ns)return -EXDEV;
+    /* A held viewing root can be lazily detached. None of this graph's
+     * mounts are reachable below that root, so the listing is empty. */
+    if(root->mount->ns!=ns)return root->mount->lazy_detached ? 0 : -EXDEV;
     if(!capacity)return 0;
     char *workspace=kernel_malloc(2*VFS_PATH_MAX);if(!workspace)return -ENOMEM;
     struct mount_text text={.offset=offset,.bytes=buffer,.capacity=capacity};

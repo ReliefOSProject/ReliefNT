@@ -98,8 +98,10 @@ int64_t syscall_legacy_filesystem(uint64_t number, uint64_t a0, uint64_t a1, uin
         return old;
     }
 
-    if(number==LINUX_SYS_MOUNT || number==LINUX_SYS_UMOUNT2)
-        return syscall_mount_control(vfs_system_namespace(),sched_current_task(),number,a0,a1,a2,a3,a4);
+    if(number==LINUX_SYS_MOUNT || number==LINUX_SYS_UMOUNT2) {
+        struct task *task=sched_current_task();
+        return syscall_mount_control(task_lookup_namespace(task),task,number,a0,a1,a2,a3,a4);
+    }
 
     return -RELIEFOS_ENOSYS;
 }

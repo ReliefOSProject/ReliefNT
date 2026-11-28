@@ -196,18 +196,27 @@ static inline struct task_fs_paths *sched_task_paths(const struct task *task)
     return task->shared_fs ? &task->shared_fs->paths : (struct task_fs_paths *)&task->fs_paths;
 }
 
-/** @brief Initialize a new unpublished task's root/cwd from the shared namespace.
+/** @brief Borrow the task's graph without inferring membership from its paths.
+ * @param task Stable task under execution ownership, or NULL.
+ * @return Its filesystem state's namespace or NULL, without taking a reference.
+ */
+static inline struct vfs_namespace *sched_task_namespace(const struct task *task)
+{
+    return task ? sched_task_paths(task)->ns : NULL;
+}
+
+/** @brief Initialize an unpublished task's graph and root/cwd.
  * @param task Fresh filesystem state under execution ownership.
- * @param ns Published shared namespace; borrowed for this call.
+ * @param ns Published fallback namespace, retained unless state was inherited.
  * @return Zero, ENODEV before namespace publication, or EINVAL for partial
  * state. Fully initialized inherited state is preserved. No allocation/I/O;
  * may run while the scheduler excludes publication of the new task.
  */
 int sched_task_fs_start(struct task *task,struct vfs_namespace *ns);
 
-/** @brief Copy independent root/cwd references when creating an unshared task.
+/** @brief Copy independent graph and path references when creating an unshared task.
  * @param task New task with private filesystem state under execution ownership.
- * @param parent Stable source task whose root/cwd references are borrowed.
+ * @param parent Stable source task whose graph and path references are borrowed.
  * No allocation; new pins are acquired before any old destination pins drop.
  */
 void sched_task_fs_inherit(struct task *task,const struct task *parent);
@@ -219,10 +228,10 @@ void sched_task_fs_inherit(struct task *task,const struct task *parent);
  */
 bool sched_task_fs_shared_outside_group(const struct task *task);
 
-/** @brief Retire task root/cwd pins or its one shared CLONE_FS reference.
+/** @brief Retire task graph/path pins or its one shared CLONE_FS reference.
  * @param task Quiescent task under execution ownership; nullable.
  * Clears ownership before final backend release, which may perform I/O.
- * Only the final shared holder releases the underlying paths and state.
+ * Only the final shared holder releases the underlying graph, paths and state.
  */
 void sched_task_fs_release(struct task *task);
 

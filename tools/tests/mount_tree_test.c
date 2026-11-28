@@ -397,6 +397,57 @@ static void namespace_snapshot_objects(struct module *owner)
     puts("PASS mount namespace snapshot: covered task paths, independent policy and IDs, atomic rollback and deferred retirement");
 }
 
+/** @brief Pause a walk before resolving a component.
+ * @param context Pointer to the fixture's paused flag.
+ * @param path Directory in the retained graph.
+ * @return EAGAIN while paused, otherwise zero.
+ */
+static int pause_namespace_walk(void *context,const struct vfs_path *path)
+{
+    assert(vfs_path_namespace(path));return *(const bool *)context ? -EAGAIN : 0;
+}
+
+/** @brief A suspended walk is a graph owner, but ordinary paths are not. */
+static void managed_namespace_walks(void)
+{
+    struct vfs_namespace base={0};struct vfs_mount *mount=mount_new(&a,NULL);
+    assert(!vfs_namespace_init(&base,mount));vfs_mount_put(mount);
+    struct vfs_path root={0};assert(!vfs_namespace_root(&base,&root));
+    struct vfs_path point=find(&base,&root,&root,"mnt",2);
+    mount=mount_new(&b,NULL);assert(!vfs_mount_attach(&base,mount,&point));vfs_mount_put(mount);
+    vfs_path_put(&point);
+
+    for(unsigned cancel=0;cancel<2;++cancel) {
+        struct vfs_path copy_root={0};vfs_path_get(&root,&copy_root);
+        struct vfs_namespace *copy=NULL;
+        assert(!vfs_namespace_clone(&base,&copy_root,NULL,&copy));
+        struct vfs_path copy_mount=find(copy,&copy_root,&copy_root,"mnt",1);
+        struct vfs_lookup_result found={0};struct vfs_walk *walk=NULL;
+        bool paused=true;
+        struct vfs_lookup_policy policy={.search=pause_namespace_walk,.context=&paused};
+        assert(vfs_path_resolve_resume(copy,&copy_root,&copy_root,"/mnt/new",&policy,&walk,&found)==-EAGAIN);
+        assert(walk && !found.path.mount);
+        vfs_namespace_put(copy); /* The walk now holds the only graph reference. */
+        assert(vfs_path_namespace(&copy_root)==copy);
+        char text[64];uint32_t got=123;
+        assert(vfs_read_mount_table(&base,&copy_root,true,0,text,sizeof(text),&got)==-EXDEV && !got);
+        if(cancel)vfs_walk_cancel(&walk);
+        else {
+            paused=false;
+            assert(!vfs_path_resolve_resume(&base,&root,&root,"/file",&policy,&walk,&found));
+            assert(found.path.mount==copy_mount.mount && vfs_path_node(&found.path)->first_cluster==2);
+            vfs_path_put(&found.path);
+        }
+        assert(!walk && !vfs_path_namespace(&copy_root) && !vfs_path_namespace(&copy_mount));
+        got=123;
+        assert(!vfs_read_mount_table(&base,&copy_root,true,0,text,sizeof(text),&got) && !got);
+        vfs_path_put(&copy_mount);vfs_path_put(&copy_root);
+    }
+    assert(vfs_reclaim_mounts(8)==4 && !vfs_reclaim_pending());
+    vfs_path_put(&root);assert(!vfs_namespace_destroy(&base));
+    puts("PASS pending walk retains its original graph; resume and cancel retire it independently of path pins");
+}
+
 static unsigned pseudo_lookup_calls;
 static int owned_pseudo_lookup(const char *name,struct storage_node *out)
 {
@@ -592,6 +643,7 @@ int main(void)
 {
     bound_directory_objects();
     mount_table_objects();
+    managed_namespace_walks();
     magic_link_objects();
     renamed_paths();
     struct module owner={0};strcpy(owner.name,"test_fs");

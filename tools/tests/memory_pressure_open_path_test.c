@@ -113,7 +113,7 @@ static int64_t pressure_fixture_open(struct task *task,uint64_t nr,uint64_t a,ui
     int32_t dirfd=nr==LINUX_SYS_OPEN ? LINUX_AT_FDCWD : (int32_t)a;
     uint64_t pathname=nr==LINUX_SYS_OPEN ? a : b;
     struct vfs_lookup_result result={0};
-    int rc=resolve_user_object_at_flags(&fixture_ns,task,dirfd,pathname,false,false,
+    int rc=resolve_user_object_at_flags(task_lookup_namespace(task),task,dirfd,pathname,false,false,
                                         VFS_LOOKUP_FOLLOW,&result);
     if(rc)return rc;
     vfs_path_put(&result.path);return 42;
@@ -160,6 +160,7 @@ int main(void)
     assert(!vfs_path_lookup_child(&old_root,"new-cwd",&new_cwd));
     vfs_mount_put(mount); /* The namespace now owns its retained mount. */
     struct task_fs_paths *paths=sched_task_paths(task);
+    paths->ns=vfs_namespace_get(&fixture_ns);
     vfs_path_get(&old_root,&paths->root);vfs_path_get(&old_cwd,&paths->cwd);
     expected_root=old_root;expected_cwd=old_cwd;track_lookup=true;
     fixture_volume=(struct storage_volume){.fs_ops=&fixture_fs_ops,.filesystem=STORAGE_FILESYSTEM_EXT4,
@@ -171,13 +172,14 @@ int main(void)
     pressure_regular_contend_writes=true;unsigned attempts=0;
     invoke_open_one(&frame,&attempts);
     assert(frame.rax==LINUX_SYS_OPEN && task->waiting_queue && import_denials && !lookup_calls);
+    assert(task->lookup_scope.ns==&fixture_ns && fixture_ns.references==2);
     assert(vfs_path_equal(&task->lookup_scope.paths[0].root,&old_root) &&
            vfs_path_equal(&task->lookup_scope.paths[0].start,&old_cwd));
     vfs_path_put(&paths->root);vfs_path_put(&paths->cwd);
     vfs_path_get(&new_root,&paths->root);vfs_path_get(&new_cwd,&paths->cwd);
     pressure_regular_contend_writes=false;
     assert(invoke_open(&frame,&attempts)==42 && lookup_calls==2 && gate_writes>=2);
-    assert(!task->lookup_scope.armed && !task->waiting_queue);
+    assert(!task->lookup_scope.armed && !task->waiting_queue && fixture_ns.references==1);
 
     /* Fail the real walker's pending allocation before any search/backend.
      * Retain the captured name and identities across a pressure wait, then
@@ -278,6 +280,7 @@ int main(void)
 
     restore_victims(task,victims,8);
     vfs_path_put(&paths->root);vfs_path_put(&paths->cwd);
+    assert(fixture_ns.references==1);vfs_namespace_put(paths->ns);paths->ns=NULL;
     vfs_path_put(&old_root);vfs_path_put(&old_cwd);
     vfs_path_put(&new_root);vfs_path_put(&new_cwd);
     assert(!vfs_namespace_destroy(&fixture_ns));

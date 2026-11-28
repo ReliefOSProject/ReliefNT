@@ -225,7 +225,8 @@ static void clone_pending_operands(struct task *parent,struct task *child,struct
     char *name=kernel_malloc(32);assert(name);strcpy(name,"original-owned-operand");
     parent->vector_io=vector;parent->syscall_file=&borrowed_mapping;
     parent->regular_io.active=true;parent->regular_io.done=1;
-    parent->lookup_scope=(struct task_lookup_scope){.armed=true,.number=__NR_openat,.cursor=1};
+    parent->lookup_scope=(struct task_lookup_scope){.armed=true,.number=__NR_openat,.cursor=1,
+        .ns=vfs_namespace_get(ns)};
     struct task_lookup_path *operand=&parent->lookup_scope.paths[0];operand->name=name;operand->complete=true;
     vfs_path_get(&parent->fs_paths.root,&operand->root);vfs_path_get(&parent->fs_paths.cwd,&operand->start);
     vfs_path_get(&parent->fs_paths.root,&operand->result.path);assert(ns->root->references==6);
@@ -238,13 +239,14 @@ static void clone_pending_operands(struct task *parent,struct task *child,struct
         int64_t pid=sched_clone_current(&parent->frame,flags,0,0,0,0);
         shm_physical_budget=-1;shm_fail_heap=-1;
         assert(!child->vector_io && !child->syscall_file && !child->regular_io.active && !child->regular_io.done);
-        assert(!child->lookup_scope.armed && !child->lookup_scope.paths[0].name && !child->lookup_scope.paths[0].root.mount &&
+        assert(!child->lookup_scope.armed && !child->lookup_scope.ns &&
+            !child->lookup_scope.paths[0].name && !child->lookup_scope.paths[0].root.mount &&
             !child->lookup_scope.paths[0].start.mount && !child->lookup_scope.paths[0].result.path.mount);
         assert(parent->vector_io==vector && vector->completed==3 && parent->syscall_file==&borrowed_mapping &&
             parent->regular_io.active && parent->regular_io.done==1 && borrowed_mapping.references==1);
         assert(parent->lookup_scope.armed && operand->name==name && !strcmp(name,"original-owned-operand") &&
             operand->root.mount==ns->root && operand->start.mount==ns->root && operand->result.path.mount==ns->root);
-        if(mode<2)assert(pid==-LINUX_ENOMEM && ns->root->references==6);
+        if(mode<2)assert(pid==-LINUX_ENOMEM && ns->root->references==6 && ns->references==2);
         else {
             assert(pid>0 && child->pid==(uint32_t)pid && child->state==TASK_READY);
             for (uint32_t i = 0; i < sched_task_vma_capacity(child); ++i) {
@@ -254,9 +256,11 @@ static void clone_pending_operands(struct task *parent,struct task *child,struct
             }
             assert(!mm_lock_flags(sched_task_as(child)));
             assert(mm_lock_flags(sched_task_as(parent)) == (LINUX_MCL_FUTURE | LINUX_MCL_ONFAULT));
-            assert(sched_task_paths(child)->root.mount==ns->root && sched_task_paths(child)->cwd.mount==ns->root);
+            assert(sched_task_namespace(child)==ns && sched_task_paths(child)->root.mount==ns->root &&
+                sched_task_paths(child)->cwd.mount==ns->root);
             if(mode==3)assert(child->shared_fs==parent->shared_fs && parent->shared_fs->references==2 && ns->root->references==6);
             else assert(!child->shared_fs && ns->root->references==8);
+            assert(ns->references==(mode==3 ? 2 : 3));
             syscall_release_task_files(child);address_space_destroy(sched_task_as(child));sched_task_vma_release(child);
             sched_task_fs_release(child);task_groups_release(child);
             kernel_free(child->exec_argv);kernel_free(child->exec_envp);kernel_free(child->exec_data);
@@ -264,21 +268,23 @@ static void clone_pending_operands(struct task *parent,struct task *child,struct
             task_zero(child);child->state=TASK_EXITED;child->running_cpu=SCHED_CPU_NONE;child->flags=TASK_FLAG_RESOURCES_RELEASED;
             if (parent->shared_fs) {
                 sched_task_fs_release(parent);
+                parent->fs_paths.ns=vfs_namespace_get(ns);
                 vfs_path_get(&operand->root, &parent->fs_paths.root);
                 vfs_path_get(&operand->start, &parent->fs_paths.cwd);
             }
-            assert(ns->root->references == 6);
+            assert(ns->root->references==6 && ns->references==2);
         }
         empty_clone_boundary=false;assert(live_pages()==pages_before && shm_heap_live==heap_before);
     }
     vfs_path_put(&operand->root);vfs_path_put(&operand->start);vfs_path_put(&operand->result.path);
+    vfs_namespace_put(parent->lookup_scope.ns);
     kernel_free(name);kernel_free(vector);parent->lookup_scope=(struct task_lookup_scope){0};
     parent->vector_io=NULL;parent->syscall_file=NULL;parent->regular_io.active=false;parent->regular_io.done=0;
     locked->flags &= ~(TASK_VMA_FLAG_LOCKED | TASK_VMA_FLAG_LOCKONFAULT);
     *sched_task_vma_at(parent, SCHED_TASK_VMA_MAX) = (struct task_vma){0};
     mm_context_set_lock_flags(sched_task_as(parent), 0);
-    assert(ns->root->references==3);
-    puts("PASS actual fork/CLONE_FS and page/SHM OOM keep pending operand/vector ownership only in parent");
+    assert(ns->root->references==3 && ns->references==1);
+    puts("PASS actual fork/CLONE_FS: graph and path ownership, rollback, and no inherited pending operands");
 }
 
 #ifdef TASK8_CLONE_TID_TEST
@@ -367,8 +373,7 @@ int main(void)
     struct storage_node root_node={.type=RELIEFOS_FS_TYPE_DIR,.first_cluster=1};
     assert(!vfs_mount_new(&fs_ops,NULL,NULL,&root_node,&root_mount));
     assert(!vfs_namespace_init(&namespace,root_mount));vfs_mount_put(root_mount);
-    assert(!vfs_namespace_root(&namespace,&parent->fs_paths.root));
-    vfs_path_get(&parent->fs_paths.root,&parent->fs_paths.cwd);
+    assert(!sched_task_fs_start(parent,&namespace));
     assert(namespace.root->references==3 && fs_backend_pins==1);
     clone_pending_operands(parent,child,&namespace);
     /* Exec stages scalar credentials independently of root/cwd ownership.
@@ -376,10 +381,10 @@ int main(void)
      * live task's FS pins when prepared credentials are committed. */
     struct task staged_exec={0};staged_exec.credentials=parent->credentials;
     sched_task_fs_inherit(&staged_exec,parent);
-    assert(namespace.root->references==5);
+    assert(sched_task_namespace(&staged_exec)==&namespace && namespace.references==2 && namespace.root->references==5);
     parent->credentials=staged_exec.credentials;
     sched_task_fs_release(&staged_exec);
-    assert(namespace.root->references==3 && parent->fs_paths.root.mount==namespace.root &&
+    assert(namespace.references==1 && namespace.root->references==3 && parent->fs_paths.root.mount==namespace.root &&
         parent->fs_paths.cwd.mount==namespace.root);
 
     parent->vmas[SCHED_TASK_VMA_MAX-1]=(struct task_vma){.used=1,
@@ -393,7 +398,7 @@ int main(void)
     assert(!child->fs_paths.root.mount && !child->fs_paths.cwd.mount && !child->shared_fs);
     assert(!task_promote_shared(parent,CLONE_FS));
     assert(parent->shared_fs && parent->shared_fs->references==1);
-    assert(!parent->fs_paths.root.mount && !parent->fs_paths.cwd.mount);
+    assert(!parent->fs_paths.ns && !parent->fs_paths.root.mount && !parent->fs_paths.cwd.mount);
     struct task fs_sibling={.shared_fs=parent->shared_fs};++fs_sibling.shared_fs->references;
     assert(!sched_prepare_exec_current(parent));
     assert(parent->shared_fs == fs_sibling.shared_fs);
@@ -402,18 +407,18 @@ int main(void)
     assert(fs_sibling.shared_fs->references == 2 && namespace.root->references == 3);
     sched_task_fs_release(parent);
     assert(fs_sibling.shared_fs->references==1 && namespace.root->references==3);
-    assert(sched_task_paths(&fs_sibling)->root.mount==namespace.root);
+    assert(sched_task_namespace(&fs_sibling)==&namespace && namespace.references==1 &&
+           sched_task_paths(&fs_sibling)->root.mount==namespace.root);
     sched_task_fs_release(&fs_sibling);
-    assert(namespace.root->references==1);
+    assert(namespace.root->references==1 && !namespace.references);
     /* Exec by the last CLONE_FS holder preserves root/cwd and umask. */
-    assert(!vfs_namespace_root(&namespace,&parent->fs_paths.root));
-    vfs_path_get(&parent->fs_paths.root,&parent->fs_paths.cwd);
+    assert(!sched_task_fs_start(parent,&namespace));
     task_copy_cwd(parent,"/kept");
     task_copy_identity_text(parent->root_dir,sizeof(parent->root_dir),"/private");
     parent->umask=0027;
     assert(!task_promote_shared(parent,CLONE_FS));
     assert(!sched_prepare_exec_current(parent));
-    assert(namespace.root->references == 3);
+    assert(namespace.root->references==3 && namespace.references==1);
     assert(!strcmp(sched_task_cwd(parent), "/kept") &&
            !strcmp(sched_task_root(parent), "/private") && *sched_task_umask(parent) == 0027);
     sched_task_fs_release(parent);

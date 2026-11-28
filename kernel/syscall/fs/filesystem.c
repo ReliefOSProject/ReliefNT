@@ -82,9 +82,9 @@ int64_t syscall_update_path_times(struct task *task, int32_t dirfd, uint64_t pat
         if (flags) return -RELIEFOS_EINVAL;
         struct task_file *file = task_file_for_io(task, dirfd);
         if (!file || (file->flags & TASK_FILE_FLAG_PATH)) return -RELIEFOS_EBADF;
-        ret=resolve_kernel_object_at_flags(vfs_system_namespace(),task,dirfd,"",true,false,0,&found);
+        ret=resolve_kernel_object_at_flags(task_lookup_namespace(task), task,dirfd,"",true,false,0,&found);
     } else {
-        ret=resolve_user_object_at_flags(vfs_system_namespace(),task,dirfd,path_ptr,
+        ret=resolve_user_object_at_flags(task_lookup_namespace(task), task,dirfd,path_ptr,
             (flags&LINUX_AT_EMPTY_PATH)!=0,false,flags&LINUX_AT_SYMLINK_NOFOLLOW ? 0 : VFS_LOOKUP_FOLLOW,&found);
     }
     if (ret < 0) return ret;

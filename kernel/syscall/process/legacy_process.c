@@ -87,7 +87,7 @@ int64_t syscall_legacy_process(uint64_t number, uint64_t a0, uint64_t a1, uint64
         int32_t dirfd=at ? (int32_t)a0 : LINUX_AT_FDCWD;
         struct task_user_text raw={0};struct vfs_lookup_result found={0};
         int rc=task_lookup_user_text(task,at ? a1 : a0,VFS_PATH_MAX,false,&raw);if(rc)return rc;
-        rc=resolve_kernel_object_at_flags(vfs_system_namespace(),task,dirfd,raw.text,
+        rc=resolve_kernel_object_at_flags(task_lookup_namespace(task), task,dirfd,raw.text,
             (flags&LINUX_AT_EMPTY_PATH)!=0,false,flags&LINUX_AT_SYMLINK_NOFOLLOW ? 0 : VFS_LOOKUP_FOLLOW,&found);
         if(!rc && vfs_path_node(&found.path)->type==RELIEFOS_FS_TYPE_SYMLINK)rc=-LINUX_ELOOP;
         char *execfn=NULL;
