@@ -682,9 +682,19 @@ void vfork_parent_exit_locked(struct task *parent);
  */
 void sched_vfork_child_done(struct task *child);
 
-int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flags,
-                           uint64_t stack, uint64_t parent_tid,
-                           uint64_t child_tid, uint64_t tls);
+/** @brief Prepare independent paths in a new managed mount namespace.
+ * @param task Source task whose filesystem state is borrowed.
+ * @param out Empty output that owns the new namespace, root and cwd on success.
+ * @return Zero or the original VFS error, leaving the source and output intact.
+ * Requires execution ownership without scheduler_lock; rollback can put mounts.
+ */
+int sched_task_fs_snapshot(const struct task *task, struct task_fs_paths *out);
+
+/** @brief Detach and release owned namespace and path references.
+ * @param paths Owned state to clear before final provider puts.
+ * Requires execution ownership without scheduler_lock if state is not empty.
+ */
+void sched_task_fs_paths_put(struct task_fs_paths *paths);
 
 int64_t sched_fork_current(const struct trap_frame *frame);
 

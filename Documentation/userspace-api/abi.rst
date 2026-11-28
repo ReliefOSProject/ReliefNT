@@ -37,6 +37,22 @@ fork、vfork、clone 复制调用任务的选择，exec 保留选择。已经存
 ``sysname`` 改为 Linux，其余字段、全局 UTS 状态及 procfs 均不改变。
 使用标准 libc prctl 包装或原始系统调用均可；不改变 personality 数值语义。
 
+创建挂载命名空间
+================
+
+``unshare(CLONE_NEWNS)`` 为调用任务复制挂载树并隐含 ``CLONE_FS``；显式同时
+传入两位也是有效的。``unshare(CLONE_FS)`` 只取消 root、cwd 和 umask 的共享，
+不复制挂载树。零标志不改变状态。不支持的标志（包括 64 位参数的未知高位）
+返回 ``EINVAL``，不会部分应用请求。
+
+``clone()`` 和 ``clone3()`` 的 ``CLONE_NEWNS`` 只为子任务复制挂载树，不能与
+``CLONE_FS`` 同用，否则返回 ``EINVAL``。上述创建挂载命名空间的操作均要求
+有效的 ``CAP_SYS_ADMIN``，没有该能力时返回 ``EPERM``。
+
+新旧挂载树共享文件内容。root 和 cwd 保留原目录身份，既有打开文件不会被重新
+绑定。共享挂载仍可传播事件；可用 ``MS_REC | MS_PRIVATE`` 使子树停止传播。
+目前不支持通过 ``setns()`` 加入既有挂载命名空间。参见 :doc:`../core-api/mount-namespaces`。
+
 目录 bind mount
 ===============
 

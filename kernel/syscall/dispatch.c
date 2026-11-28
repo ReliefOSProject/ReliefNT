@@ -141,6 +141,8 @@ static int64_t syscall_dispatch_normalized_inner(const struct syscall_frame *fra
     }
 
     switch (frame->number) {
+    case LINUX_SYS_UNSHARE:
+        return syscall_unshare(sched_current_task(), frame->args[0]);
     case __NR_pidfd_open:
     case __NR_pidfd_send_signal:
         return syscall_dispatch_regs(sched_current_task(), frame->number,
@@ -784,6 +786,7 @@ int64_t syscall_dispatch_regs(struct task *task, uint64_t number, uint64_t a0, u
                                      uint64_t a2, uint64_t a3, uint64_t a4,
                                      uint64_t a5)
 {
+    if (number == LINUX_SYS_UNSHARE) return syscall_unshare(task, a0);
     if (number == __NR_pidfd_open) return syscall_pidfd_open(task, (int32_t)a0, (uint32_t)a1);
     if (number == __NR_pidfd_send_signal)
         return syscall_pidfd_send_signal(task, (int32_t)a0, (int32_t)a1, a2, (uint32_t)a3);

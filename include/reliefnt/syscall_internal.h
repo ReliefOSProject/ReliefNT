@@ -13,6 +13,14 @@ struct trap_frame;
 struct task_lookup_path;
 struct storage_inode_ref;
 
+/** @brief Unshare filesystem state through either Linux syscall dispatcher.
+ * @param task Current execution-owned task, required.
+ * @param flags Full native unsigned long flag word, without truncation.
+ * @return Zero, EINVAL for unsupported flags, EPERM without effective
+ * CAP_SYS_ADMIN for CLONE_NEWNS, or the original snapshot error.
+ */
+int64_t syscall_unshare(struct task *task, uint64_t flags);
+
 /* Entry-private marker for a retryable mmap file-metadata operation. */
 #define KERNEL_MMAP_FILE_IO_RETRY (-4098LL)
 /* A competing task owns storage; no swap I/O was queued or accepted. */

@@ -228,6 +228,15 @@ void sched_task_fs_inherit(struct task *task,const struct task *parent);
  */
 bool sched_task_fs_shared_outside_group(const struct task *task);
 
+/** @brief Detach the caller's CLONE_FS state, optionally cloning its mount graph.
+ * @param task Live calling task under execution ownership; required.
+ * @param new_namespace True for CLONE_NEWNS (caller checks CAP_SYS_ADMIN).
+ * @return Zero or the original VFS error with the caller and peers unchanged.
+ * Called without scheduler_lock. Installs new path and scalar state before
+ * putting old references, which may retire the old mount graph.
+ */
+int sched_task_fs_unshare(struct task *task, bool new_namespace);
+
 /** @brief Retire task graph/path pins or its one shared CLONE_FS reference.
  * @param task Quiescent task under execution ownership; nullable.
  * Clears ownership before final backend release, which may perform I/O.
@@ -279,7 +288,7 @@ static inline struct kernel_sigqueue *sched_task_process_signal_queue(struct tas
         &task->process_signal_queue;
 }
 
-/** @brief Validate supported clone flags and TLS before accessing TID operands.
+/** @brief Validate clone flags, namespace privilege and TLS before TID access.
  * @param flags Linux clone flags and optional exit signal. @param tls TLS base.
  * @return Zero or the scheduler's original validation errno; no locks or I/O.
  */
@@ -294,6 +303,7 @@ int sched_clone_validate_flags(uint64_t flags,uint64_t tls);
  * @return Child PID or negative errno; rollback releases only child ownership.
  * Execution transaction required; takes scheduler_lock. CLONE_FS shares the
  * actual root/cwd owner; ordinary fork retains independent path references.
+ * CLONE_NEWNS prepares a distinct graph before reserving a task ID.
  */
 int64_t sched_clone_current(const struct trap_frame *frame, uint64_t flags,
                            uint64_t stack, uint64_t parent_tid,

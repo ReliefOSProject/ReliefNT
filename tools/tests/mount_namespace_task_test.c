@@ -1,0 +1,228 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/** @file
+ * @brief Namespace creation through real scheduler, VFS and clone front ends.
+ */
+#define TASK8_CLONE_TID_TEST 1
+#define RELIEFNT_TEST_HEAP_ALLOC_GATE namespace_heap_admit
+#include "sysv_shm_test.c"
+
+static int mount_budget = -1;
+static unsigned mount_allocations, charges;
+static const struct task *unpublished_child;
+
+/** @brief Fail the second snapshot attachment, after staging the first one. */
+bool namespace_heap_admit(uint64_t size)
+{
+    if (size != sizeof(struct vfs_mount) || mount_budget < 0) return true;
+    assert(!scheduler_lock.state && unpublished_child && !unpublished_child->pid);
+    ++mount_allocations;
+    return mount_budget-- > 0;
+}
+
+/** @brief Count child publication charges without linking the cgroup backend. */
+void cgroup2_fork_commit(struct task *child, const struct task *parent)
+{
+    assert(child && child->pid && parent == sched_current_task() && scheduler_lock.state);
+    ++charges;
+}
+
+struct clone_operands {
+    struct clone_args args;
+    uint32_t parent_tid, child_tid;
+};
+
+/** @brief Call the legacy clone frontend or decode a real clone3 argument block. */
+static int64_t clone_namespace(struct task *parent, struct clone_operands *user,
+                               bool versioned, uint64_t flags)
+{
+    user->args = (struct clone_args){.flags = flags, .exit_signal = 17,
+        .parent_tid = (uintptr_t)&user->parent_tid, .child_tid = (uintptr_t)&user->child_tid};
+    return versioned ? syscall_clone3(&parent->frame, (uintptr_t)&user->args, sizeof(user->args))
+        : syscall_clone_prepared(&parent->frame, flags | 17, 0,
+                                 user->args.parent_tid, user->args.child_tid, 0);
+}
+
+/** @brief Check distinct mount identities without replaying the diagnostic names. */
+static void assert_snapshot(const struct task *copy, const struct task *source)
+{
+    const struct task_fs_paths *paths = sched_task_paths(copy), *old = sched_task_paths(source);
+    assert(paths->ns && paths->ns != old->ns && paths->ns->references == 1);
+    assert(paths->root.mount == paths->ns->root && paths->root.mount != old->root.mount);
+    assert(paths->root.dentry == old->root.dentry && paths->cwd.dentry == old->cwd.dentry);
+    assert(paths->cwd.mount != old->cwd.mount && paths->cwd.mount->ns == paths->ns);
+    assert(paths->cwd.mount->point.mount == paths->root.mount);
+    assert(!strcmp(sched_task_root(copy), "/cached-root") &&
+           !strcmp(sched_task_cwd(copy), "/cached-cwd") && *sched_task_umask(copy) == 0027);
+}
+
+/** @brief Reap the successful fixture child with no external resources. */
+static void retire_child(struct task *child)
+{
+    sched_task_fs_release(child);
+    address_space_destroy(sched_task_as(child));
+    sched_task_vma_release(child);
+    syscall_release_task_files(child);
+    task_groups_release(child);
+    kernel_free(child->exec_argv);
+    kernel_free(child->exec_envp);
+    kernel_free(child->exec_data);
+    sched_task_identity_detach(child);
+    task_zero(child);
+    child->state = TASK_EXITED;
+    child->running_cpu = SCHED_CPU_NONE;
+    child->flags = TASK_FLAG_RESOURCES_RELEASED;
+    vfs_reclaim_mounts(16);
+}
+
+/** @brief Check unshare's capability, failure atomicity and implicit CLONE_FS. */
+static void check_unshare(struct task *task, const struct task *unpublished)
+{
+    uint64_t capability = task->cap_effective;
+    task->cap_effective = 0;
+    assert(syscall_unshare(task, CLONE_NEWNS) == -LINUX_EPERM);
+    task->cap_effective = capability;
+    assert(syscall_unshare(task, CLONE_NEWNS | (1ULL << 40)) == -LINUX_EINVAL);
+    assert(syscall_unshare(task, CLONE_NEWNS | CLONE_NEWNET) == -LINUX_EINVAL);
+    assert(!task_promote_shared(task, CLONE_FS));
+    struct task sibling = {.shared_fs = task->shared_fs};
+    ++sibling.shared_fs->references;
+    struct vfs_namespace *old = sched_task_namespace(task);
+    struct vfs_path root = sched_task_paths(task)->root, cwd = sched_task_paths(task)->cwd;
+
+    assert(!syscall_unshare(task, 0) && task->shared_fs == sibling.shared_fs);
+    assert(!syscall_unshare(task, CLONE_FS) && !task->shared_fs && sched_task_namespace(task) == old);
+    assert(vfs_path_equal(&task->fs_paths.root, &root) && vfs_path_equal(&task->fs_paths.cwd, &cwd));
+    sched_task_fs_release(&sibling);
+    assert(!task_promote_shared(task, CLONE_FS));
+    sibling.shared_fs = task->shared_fs;
+    ++sibling.shared_fs->references;
+
+    uint64_t mount_id = next_mount_id;
+    unsigned root_refs = root.mount->references, cwd_refs = cwd.mount->references;
+    unpublished_child = unpublished;
+    mount_budget = 1;
+    mount_allocations = 0;
+    assert(syscall_unshare(task, CLONE_NEWNS) == -LINUX_ENOMEM);
+    mount_budget = -1;
+    assert(mount_allocations == 2 && next_mount_id == mount_id);
+    assert(task->shared_fs == sibling.shared_fs && task->shared_fs->references == 2);
+    assert(old->references == 1 && root.mount->references == root_refs && cwd.mount->references == cwd_refs);
+    assert(vfs_path_equal(&task->shared_fs->paths.root, &root) &&
+           vfs_path_equal(&task->shared_fs->paths.cwd, &cwd));
+
+    assert(!syscall_unshare(task, CLONE_NEWNS | CLONE_FS));
+    assert(!task->shared_fs && sibling.shared_fs->references == 1);
+    assert(sched_task_namespace(&sibling) == old && old->references == 1);
+    assert(vfs_path_equal(&sibling.shared_fs->paths.root, &root) &&
+           vfs_path_equal(&sibling.shared_fs->paths.cwd, &cwd));
+    assert_snapshot(task, &sibling);
+    sched_task_fs_release(&sibling);
+}
+
+int main(void)
+{
+    struct sched_task_object parent_object = {0}, child_object = {0};
+    struct task *parent = &parent_object.task, *child = &child_object.task;
+    struct task *entries[] = {parent, child};
+    task_zero(parent);
+    task_zero(child);
+    parent->pid = parent->tgid = 801;
+    parent->kind = TASK_KIND_USER;
+    parent->state = TASK_RUNNING;
+    parent->running_cpu = 0;
+    task_init_limits(parent);
+    child->state = TASK_EXITED;
+    child->running_cpu = SCHED_CPU_NONE;
+    child->flags = TASK_FLAG_RESOURCES_RELEASED;
+    tasks = entries;
+    task_count = task_capacity = 2;
+    current_pid[0] = parent->pid;
+    current_task[0] = parent;
+    empty_clone_boundary = true;
+    nx_enabled = true;
+
+    uint64_t irq;
+    kernel_execution_lock_irqsave(&irq);
+    assert(address_space_create(sched_task_as(parent)));
+    uint64_t physical = mm_alloc_page();
+    struct clone_operands *user = mm_phys_to_virt(physical);
+    assert(user && address_space_map_user_page(sched_task_as(parent), (uintptr_t)user,
+                                               physical, RELIEFNT_PAGE_WRITABLE));
+    struct vfs_namespace ns = {0};
+    struct vfs_mount *root, *volume;
+    struct storage_node node = {.type = RELIEFOS_FS_TYPE_DIR, .first_cluster = 1};
+    assert(!vfs_mount_new(&fs_ops, NULL, NULL, &node, &root));
+    assert(!vfs_namespace_init(&ns, root));
+    vfs_mount_put(root);
+    assert(!sched_task_fs_start(parent, &ns));
+    struct vfs_path jail = {0}, point = {0};
+    node.first_cluster = 2;
+    assert(!vfs_bind_child(&parent->fs_paths.root, "jail", &node, &jail));
+    node.first_cluster = 3;
+    assert(!vfs_bind_child(&jail, "work", &node, &point));
+    node.first_cluster = 4;
+    assert(!vfs_mount_new(&fs_ops, NULL, NULL, &node, &volume));
+    assert(!vfs_mount_attach(&ns, volume, &point));
+    vfs_path_put(&point);
+    vfs_path_put(&parent->fs_paths.root);
+    parent->fs_paths.root = jail;
+    vfs_path_put(&parent->fs_paths.cwd);
+    vfs_path_get(&(struct vfs_path){volume, volume->root}, &parent->fs_paths.cwd);
+    vfs_mount_put(volume);
+    task_copy_cwd(parent, "/cached-cwd");
+    task_copy_identity_text(parent->root_dir, sizeof(parent->root_dir), "/cached-root");
+    parent->umask = 0027;
+
+    /* Effective capability is required, even for UID 0 with permitted SYS_ADMIN. */
+    uint64_t capability = 1ULL << CAP_SYS_ADMIN;
+    parent->cap_permitted = capability;
+    parent->cap_effective = capability;
+    for (unsigned versioned = 0; versioned < 2; ++versioned) {
+        parent->cap_effective = 0;
+        assert(clone_namespace(parent, user, versioned, CLONE_NEWNS) == -LINUX_EPERM);
+        parent->cap_effective = capability;
+        assert(clone_namespace(parent, user, versioned, CLONE_NEWNS | CLONE_FS) == -LINUX_EINVAL);
+        assert(!sched_clone_validate_flags(CLONE_NEWNS | CLONE_THREAD | CLONE_SIGHAND | CLONE_VM, 0));
+
+        uint64_t mount_id = next_mount_id, before = proc_created;
+        unsigned pages_before = live_pages(), root_refs = root->references, refs = volume->references;
+        unsigned pins = fs_backend_pins, old_charges = charges;
+        user->parent_tid = user->child_tid = 0x44444444;
+        unpublished_child = child;
+        mount_budget = 1;
+        mount_allocations = 0;
+        uint64_t flags = CLONE_NEWNS | CLONE_PARENT_SETTID | CLONE_CHILD_SETTID;
+        assert(clone_namespace(parent, user, versioned, flags) == -LINUX_ENOMEM);
+        mount_budget = -1;
+        assert(mount_allocations == 2 && next_mount_id == mount_id);
+        assert(!child->pid && child->state == TASK_EXITED && !child->identity_token);
+        assert(proc_created == before && charges == old_charges);
+        assert(user->parent_tid == 0x44444444 && user->child_tid == 0x44444444);
+        assert(ns.references == 1 && root->references == root_refs && volume->references == refs);
+        assert(fs_backend_pins == pins && live_pages() == pages_before);
+
+        int64_t pid = clone_namespace(parent, user, versioned, flags);
+        assert(pid > 0 && child->pid == (uint32_t)pid && child->state == TASK_READY);
+        assert(user->parent_tid == (uint32_t)pid && user->child_tid == 0x44444444);
+        uint64_t tid = address_space_user_page_phys(sched_task_as(child), (uintptr_t)&user->child_tid);
+        assert(tid && tid != physical);
+        assert(((struct clone_operands *)mm_phys_to_virt(tid))->child_tid == (uint32_t)pid);
+        assert(proc_created == before + 1 && charges == old_charges + 1);
+        assert_snapshot(child, parent);
+        retire_child(child);
+        assert(ns.references == 1 && root->references == root_refs && volume->references == refs);
+    }
+    check_unshare(parent, child);
+    sched_task_fs_release(parent);
+    vfs_reclaim_mounts(16);
+    assert(!vfs_namespace_destroy(&ns) && !fs_backend_pins);
+    address_space_destroy(sched_task_as(parent));
+    assert(!live_pages() && !writable_aliases && !vfs_reclaim_pending());
+    current_task[0] = NULL;
+    current_pid[0] = 0;
+    tasks = NULL;
+    task_count = task_capacity = 0;
+    kernel_execution_unlock_irqrestore(irq);
+    puts("PASS mount namespace creation, exact root/cwd rebinding and late rollback");
+    return 0;
+}

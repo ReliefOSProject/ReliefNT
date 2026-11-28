@@ -277,6 +277,7 @@ struct storage_node;
 #define LINUX_SYS_TIMES __NR_times
 #define LINUX_SYS_CLONE __NR_clone
 #define LINUX_SYS_CLONE3 __NR_clone3
+#define LINUX_SYS_UNSHARE __NR_unshare
 
 /* Open-status flags are declared by <reliefos/fs.h>, which is included by the
  * storage and descriptor interfaces. Keep only the descriptor flag here. */

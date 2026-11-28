@@ -1,6 +1,7 @@
 /* Focused unpublished fork COW allocation failures: real scheduler, PTEs and
  * swap slots; modeled PMM admission and storage, with real swap eviction. */
 #define TASK12_FORK_RECLAIM_FIXTURE 1
+#define RELIEFNT_TEST_HEAP_ALLOC_GATE task12_fork_heap_admit
 #define TASK8_FIX3_DEVICE_FORK 1
 #define PAGING_PROTECTION_CUSTOM_FREE_MEMORY 1
 #include "task8_clone_tid_real_test.c"

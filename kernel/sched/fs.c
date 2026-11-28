@@ -20,6 +20,29 @@ int sched_task_fs_start(struct task *task,struct vfs_namespace *ns)
     paths->root=initial;vfs_path_get(&initial,&paths->cwd);return 0;
 }
 
+/** @brief Release path and namespace ownership after detaching the state.
+ * @param paths Owned state, possibly empty. Final puts may invoke providers.
+ */
+void sched_task_fs_paths_put(struct task_fs_paths *paths)
+{
+    struct task_fs_paths old = *paths;
+    *paths = (struct task_fs_paths){0};
+    vfs_path_put(&old.root);
+    vfs_path_put(&old.cwd);
+    vfs_namespace_put(old.ns);
+}
+
+/** @brief Retain existing filesystem paths without copying their graph.
+ * @param source Borrowed filesystem state. @return Independent owned handles.
+ */
+static struct task_fs_paths task_fs_paths_get(const struct task_fs_paths *source)
+{
+    struct task_fs_paths paths = {.ns = vfs_namespace_get(source->ns)};
+    vfs_path_get(&source->root, &paths.root);
+    vfs_path_get(&source->cwd, &paths.cwd);
+    return paths;
+}
+
 /** @brief Retain a graph and exact root/cwd, including covered or detached paths.
  * @param task New task with private filesystem state; execution-owned.
  * @param parent Stable source task, borrowed, including shared CLONE_FS state.
@@ -28,11 +51,68 @@ int sched_task_fs_start(struct task *task,struct vfs_namespace *ns)
  */
 void sched_task_fs_inherit(struct task *task,const struct task *parent)
 {
-    struct task_fs_paths next={0},*source=sched_task_paths(parent),*target=sched_task_paths(task);
-    next.ns=vfs_namespace_get(source->ns);
-    vfs_path_get(&source->root,&next.root);vfs_path_get(&source->cwd,&next.cwd);
-    struct task_fs_paths old=*target;*target=next;
-    vfs_path_put(&old.root);vfs_path_put(&old.cwd);vfs_namespace_put(old.ns);
+    struct task_fs_paths next = task_fs_paths_get(sched_task_paths(parent));
+    struct task_fs_paths *target = sched_task_paths(task), old = *target;
+    *target = next;
+    sched_task_fs_paths_put(&old);
+}
+
+/** @brief Stage a new mount namespace while retaining the exact source paths.
+ * @param task Borrowed source, including any CLONE_FS shared state.
+ * @param out Empty destination for the owned cloned state.
+ * @return Zero or negative errno. On failure all tentative references are put.
+ */
+int sched_task_fs_snapshot(const struct task *task, struct task_fs_paths *out)
+{
+    const struct task_fs_paths *source = sched_task_paths(task);
+    if (!source->ns) return -LINUX_ENODEV;
+    struct task_fs_paths paths = {0};
+    vfs_path_get(&source->root, &paths.root);
+    vfs_path_get(&source->cwd, &paths.cwd);
+    int rc = vfs_namespace_clone(source->ns, &paths.root, &paths.cwd, &paths.ns);
+    if (rc) sched_task_fs_paths_put(&paths);
+    else *out = paths;
+    return rc;
+}
+
+/** @brief Drop one shared filesystem-state reference, including its final pins.
+ * @param shared Detached shared state owned by this reference, or NULL.
+ */
+static void task_shared_fs_put(struct task_fs_state *shared)
+{
+    if (!shared || __atomic_sub_fetch(&shared->references, 1, __ATOMIC_SEQ_CST)) return;
+    sched_task_fs_paths_put(&shared->paths);
+    kernel_free(shared);
+}
+
+/** @brief Replace only the calling task's filesystem state after preparation.
+ * @param task Execution-owned caller with validated flags and capability.
+ * @param new_namespace Snapshot the mount graph as well as separating CLONE_FS.
+ * @return Zero or negative errno; failures leave every old owner unchanged.
+ */
+int sched_task_fs_unshare(struct task *task, bool new_namespace)
+{
+    struct task_fs_state *shared = task->shared_fs;
+    struct task_fs_paths next = {0};
+    if (new_namespace) {
+        int rc = sched_task_fs_snapshot(task, &next);
+        if (rc) return rc;
+    } else {
+        if (!shared) return 0;
+        next = task_fs_paths_get(&shared->paths);
+    }
+
+    if (shared) {
+        task->umask = shared->umask;
+        __builtin_memcpy(task->cwd, shared->cwd, sizeof(task->cwd));
+        __builtin_memcpy(task->root_dir, shared->root_dir, sizeof(task->root_dir));
+    }
+    struct task_fs_paths old = task->fs_paths;
+    task->fs_paths = next;
+    task->shared_fs = NULL;
+    sched_task_fs_paths_put(&old);
+    task_shared_fs_put(shared);
+    return 0;
 }
 
 /** @brief Check whether a separate process can change a task's CLONE_FS state.
@@ -62,10 +142,8 @@ bool sched_task_fs_shared_outside_group(const struct task *task)
 void sched_task_fs_release(struct task *task)
 {
     if(!task)return;
-    struct task_fs_state *shared=task->shared_fs;task->shared_fs=NULL;
-    if(shared && __atomic_sub_fetch(&shared->references,1,__ATOMIC_SEQ_CST))return;
-    struct task_fs_paths *paths=shared ? &shared->paths : &task->fs_paths;
-    struct task_fs_paths old=*paths;*paths=(struct task_fs_paths){0};
-    vfs_path_put(&old.root);vfs_path_put(&old.cwd);vfs_namespace_put(old.ns);
-    if(shared)kernel_free(shared);
+    struct task_fs_state *shared = task->shared_fs;
+    task->shared_fs = NULL;
+    if (shared) task_shared_fs_put(shared);
+    else sched_task_fs_paths_put(&task->fs_paths);
 }
