@@ -21,6 +21,15 @@ struct storage_inode_ref;
  */
 int64_t syscall_unshare(struct task *task, uint64_t flags);
 
+/** @brief Join the mount namespace pinned by a normal nsfs descriptor.
+ * @param task Live caller under exclusive kernel execution ownership.
+ * @param fd Native descriptor number, already reduced to 32 bits.
+ * @param type Zero or CLONE_NEWNS, already reduced to 32 bits.
+ * @return Zero, EBADF for an invalid/O_PATH FD, EINVAL for an unsupported
+ * type, FD or shared filesystem state, or EPERM for missing capabilities.
+ */
+int64_t syscall_setns(struct task *task, int32_t fd, uint32_t type);
+
 /* Entry-private marker for a retryable mmap file-metadata operation. */
 #define KERNEL_MMAP_FILE_IO_RETRY (-4098LL)
 /* A competing task owns storage; no swap I/O was queued or accepted. */

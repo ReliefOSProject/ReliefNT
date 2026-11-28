@@ -237,6 +237,14 @@ bool sched_task_fs_shared_outside_group(const struct task *task);
  */
 int sched_task_fs_unshare(struct task *task, bool new_namespace);
 
+/** @brief Install a borrowed mount graph at its current visible root.
+ * @param task Live caller under execution ownership, outside scheduler_lock.
+ * @param ns Borrowed live target graph, retained before the old pins retire.
+ * @return Zero, EINVAL if CLONE_FS has multiple holders, or the VFS root error.
+ * Root and cwd become the new visible root; umask and descriptors stay intact.
+ */
+int sched_task_fs_join_namespace(struct task *task, struct vfs_namespace *ns);
+
 /** @brief Retire task graph/path pins or its one shared CLONE_FS reference.
  * @param task Quiescent task under execution ownership; nullable.
  * Clears ownership before final backend release, which may perform I/O.

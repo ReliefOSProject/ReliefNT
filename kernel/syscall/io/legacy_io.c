@@ -26,6 +26,7 @@ static bool positional_address_valid(uint64_t address,uint64_t count)
  * @param a5 Sixth native ABI argument.
  * @return Original result, negative errno, or internal blocking/retry status.
  * @note The caller retains the kernel execution transaction and descriptor pins.
+ * Positional namespace-handle I/O fails before any user buffer access.
  */
 int64_t syscall_legacy_io(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
 {
@@ -58,6 +59,8 @@ int64_t syscall_legacy_io(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2
         if ((int64_t)a3 < 0) return -RELIEFOS_EINVAL;
         if (file && (file->flags & TASK_FILE_FLAG_PIPE)) return -LINUX_ESPIPE;
         if (!file || (file->flags & TASK_FILE_FLAG_PATH)) return -RELIEFOS_EBADF;
+        if (file->node.flags & STORAGE_NODE_FLAG_NSFS)
+            return number == LINUX_SYS_PWRITE64 ? -LINUX_EBADF : -LINUX_EINVAL;
         if (file->flags & TASK_FILE_FLAG_DEV_BLOCK) {
             bool writing = number == LINUX_SYS_PWRITE64;
             if (writing ? !file_can_write(file) : !file_can_read(file)) return -RELIEFOS_EBADF;

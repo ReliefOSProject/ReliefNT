@@ -110,6 +110,7 @@ static int scalar_prepare_user(struct task *task,const struct task_file *file,
  * @param a2 Requested byte count; null writes accept up to Linux MAX_RW_COUNT.
  * @return Accepted byte count, negative errno, or internal blocking/retry result.
  * Null writes discard the full capped request without accessing its bytes.
+ * Namespace handles are never writable, even for empty requests.
  * Ordinary writes use the actual OFD provider independently of display text;
  * network datagrams use the staged socket send path as one complete message;
  * entry owns its lifetime through waits under execution ownership, without
@@ -122,6 +123,7 @@ int64_t syscall_io_write(uint64_t a0, uint64_t a1, uint64_t a2)
     int pty_stream;
     struct task_file *signal_file = task_file_for_io(task, (int32_t)a0);
     if (signal_file && (signal_file->flags & TASK_FILE_FLAG_PATH)) return -RELIEFOS_EBADF;
+    if (signal_file && (signal_file->node.flags & STORAGE_NODE_FLAG_NSFS)) return -LINUX_EBADF;
     if (signal_file && (signal_file->kind == TASK_FILE_KIND_SIGNALFD ||
                         signal_file->kind == TASK_FILE_KIND_PIDFD)) return -LINUX_EINVAL;
     if (signal_file && signal_file->kind == TASK_FILE_KIND_INOTIFY) return -LINUX_EBADF;
@@ -264,7 +266,8 @@ int64_t syscall_io_write(uint64_t a0, uint64_t a1, uint64_t a2)
  * @param a2 Requested byte count, subject to each backend's existing limits.
  * @param phase Optional in/out packet phase shared across readv segments.
  * @return Byte count, negative errno (including EISDIR for directories), or
- * internal retry. Ordinary reads use the actual OFD provider/open capture;
+ * internal retry. Namespace handles reject even empty reads before buffer
+ * validation. Ordinary reads use the actual OFD provider/open capture;
  * diagnostic paths never select an inode. Entry owns the OFD through waits,
  * under execution ownership without graph/module locks across callbacks.
  */
@@ -278,6 +281,7 @@ int64_t syscall_io_read_iter(uint64_t a0, uint64_t a1, uint64_t a2, enum pty_rea
     int pty_stream;
     file = task_file_for_io(task, (int32_t)a0);
     if (file && (file->flags & TASK_FILE_FLAG_PATH)) return -RELIEFOS_EBADF;
+    if (file && (file->node.flags & STORAGE_NODE_FLAG_NSFS)) return -LINUX_EINVAL;
     if (file && file->kind == TASK_FILE_KIND_PIDFD) return -LINUX_EINVAL;
     if (file && file->kind == TASK_FILE_KIND_SIGNALFD) return task_signalfd_read(task, file, a1, a2);
     if (file && file->kind == TASK_FILE_KIND_INOTIFY)

@@ -35,7 +35,9 @@ int kernel_signal_queue_task(struct task *task,int signal_number)
 #include <reliefnt/deferred.h>
 #include <reliefnt/fsnotify.h>
 #include <reliefnt/fsnotify_vfs.h>
+#include <reliefnt/nsfs.h>
 #include <reliefnt/pty.h>
+#include <reliefnt/pseudo_fs.h>
 #include <reliefnt/console.h>
 #include <reliefnt/permissions.h>
 #include <reliefnt/procfs.h>
@@ -46,6 +48,8 @@ int kernel_signal_queue_task(struct task *task,int signal_number)
 #include "../../kernel/exec/runtime.h"
 #include "../../kernel/exec/pending.h"
 #include <reliefnt/kernel_file.h>
+#include <linux/nsfs.h>
+#include <linux/sched.h>
 #include <linux/socket.h>
 #include "../../fs/vfs/mount_internal.h"
 #include "../../fs/operations.h"
@@ -237,7 +241,6 @@ void task_epoll_remove_pty_description(struct task_pty_description *description)
  * @param id Internal session being detached. */
 void sched_clear_controlling_pty(uint32_t id)
 { if (devpts_actor && devpts_actor->controlling_pty_id == id) devpts_actor->controlling_pty_id = 0; }
-struct reliefos_flock_entry reliefos_flocks[RELIEFOS_FLOCK_MAX];
 /** @brief Model the empty advisory-lock and epoll registries in this fixture.
  * @param owner Borrowed open description with no registered watches or locks. */
 void syscall_flock_release_owner(struct task_file *owner) { (void)owner; }
@@ -3782,6 +3785,115 @@ static void pending_script_launch(struct tmpfs_super *fs)
     puts("PASS pending /init scripts share execve parsing, one optional argument, final script/interpreter DAC and complete OOM ownership");
 }
 
+static struct vfs_namespace *namespace_handle_target;
+
+/** @brief Model a proc magic link and its searchable parent directory. */
+static int namespace_handle_lookup(const char *name, struct storage_node *node)
+{
+    bool root = !strcmp(name, "/handles");
+    if (!root && strcmp(name, "/handles/mnt")) return -ENOENT;
+    *node = (struct storage_node){.type = root ? RELIEFOS_FS_TYPE_DIR : RELIEFOS_FS_TYPE_SYMLINK,
+        .flags = STORAGE_NODE_FLAG_PROC | (root ? 0 : STORAGE_NODE_FLAG_MAGIC_LINK)};
+    return 0;
+}
+
+/** @brief Resolve the fixture magic link to a real anonymous nsfs inode. */
+static int namespace_handle_follow(const char *name, struct vfs_path *out)
+{
+    assert(!strcmp(name, "/handles/mnt"));
+    return nsfs_create_path(namespace_handle_target, out);
+}
+
+/** @brief Open a retained nsfs handle through real pathname, DAC and FD logic. */
+static void runtime_namespace_handle_open(struct vfs_namespace *ns, const struct vfs_path *root)
+{
+    static const struct vfs_pseudo_provider provider = {
+        .root = "/handles", .lookup = namespace_handle_lookup, .follow = namespace_handle_follow,
+        .permissions = fs_virtual_permissions};
+    struct reliefos_permissions mode = {0755, 1000, 1000};
+    struct vfs_path point = {0}, top = {0};
+    struct vfs_mount *mount = NULL;
+    assert(!vfs_path_create_node(root, "namespace-handles", LINUX_S_IFDIR, &mode, NULL, &point));
+    assert(!vfs_pseudo_mount_new(&provider, &mount));
+    assert(!vfs_mount_attach(ns, mount, &point));
+    vfs_mount_put(mount);
+    assert(!vfs_path_lookup(ns, root, root, "/namespace-handles", VFS_LOOKUP_FOLLOW, &top));
+    assert(top.mount == mount);
+
+    struct task actor = {.pid = 905, .fsuid = 1000, .fsgid = 1000};
+    sched_task_limits(&actor)->nofile.rlim_cur = 32;
+    vfs_path_get(root, &actor.fs_paths.root);
+    vfs_path_get(root, &actor.fs_paths.cwd);
+    char name[] = "/namespace-handles/mnt";
+    lookup_user_base = (uintptr_t)name;
+    lookup_user_bytes = sizeof(name);
+    namespace_handle_target = ns;
+    unsigned refs = ns->references;
+    int fd = syscall_open_object(ns, &actor, LINUX_AT_FDCWD, (uintptr_t)name, LINUX_O_RDONLY | LINUX_O_CLOEXEC, 0);
+    int pathfd = syscall_open_object(ns, &actor, LINUX_AT_FDCWD, (uintptr_t)name,
+                                     LINUX_O_PATH | LINUX_O_RDWR | LINUX_O_TRUNC, 0);
+    assert(fd >= 0 && pathfd >= 0 && fd != pathfd);
+    struct task_file *handle = task_file_for_fd(&actor, fd);
+    assert(nsfs_path_namespace(&handle->path_ref) == ns);
+    assert(nsfs_path_namespace(&task_file_for_fd(&actor, pathfd)->path_ref) == ns);
+    assert(task_fd_descriptor_flags(&actor, fd) == RELIEFOS_FD_CLOEXEC);
+    assert(task_file_for_fd(&actor, pathfd)->flags & TASK_FILE_FLAG_PATH);
+
+    const uint64_t reads[] = {LINUX_SYS_READ, LINUX_SYS_PREAD64, LINUX_SYS_READV, LINUX_SYS_PREADV, LINUX_SYS_PREADV2};
+    const uint64_t writes[] = {LINUX_SYS_WRITE, LINUX_SYS_PWRITE64, LINUX_SYS_WRITEV, LINUX_SYS_PWRITEV, LINUX_SYS_PWRITEV2};
+    assert(!cgroup_tasks[0]);
+    cgroup_tasks[0] = &actor;
+    for (unsigned i = 0; i < sizeof(reads) / sizeof(reads[0]); ++i) {
+        assert(syscall_legacy_io(reads[i], fd, 0, 0, 0, 0, 0) == -EINVAL);
+        assert(syscall_legacy_io(reads[i], pathfd, 0, 0, 0, 0, 0) == -EBADF);
+        assert(syscall_legacy_io(writes[i], fd, 0, 0, 0, 0, 0) == -EBADF);
+        assert(syscall_legacy_io(writes[i], pathfd, 0, 0, 0, 0, 0) == -EBADF);
+    }
+    actor.syscall_fd = fd;
+    actor.syscall_file = handle;
+    actor.syscall_file_number = LINUX_SYS_LSEEK;
+    assert(syscall_legacy_io(LINUX_SYS_LSEEK, fd, 0, RELIEFOS_SEEK_SET, 0, 0, 0) == -ESPIPE);
+    assert(syscall_legacy_io(LINUX_SYS_LSEEK, fd, 0, 6, 0, 0, 0) == -EINVAL);
+    assert(!handle->offset && !handle->io_owner);
+    actor.syscall_file = NULL;
+    assert(syscall_legacy_io(LINUX_SYS_LSEEK, pathfd, 0, RELIEFOS_SEEK_SET, 0, 0, 0) == -EBADF);
+    cgroup_tasks[0] = NULL;
+
+    int64_t result = 0;
+    assert(syscall_ioctl_front(&actor, fd, NS_GET_NSTYPE, UINT64_MAX, &result) && result == CLONE_NEWNS);
+    assert(syscall_ioctl_front(&actor, fd, NSIO << 8 | 0xff, 0, &result) && result == -ENOTTY);
+    assert(syscall_ioctl_front(&actor, fd, FIONREAD, UINT64_MAX, &result) && result == -EFAULT);
+    int32_t value = 1;
+    lookup_user_base = (uintptr_t)&value;
+    lookup_user_bytes = sizeof(value);
+    assert(syscall_ioctl_front(&actor, fd, FIONBIO, (uintptr_t)&value, &result) && !result);
+    assert(handle->flags & LINUX_O_NONBLOCK);
+    assert(syscall_ioctl_front(&actor, fd, FIONREAD, (uintptr_t)&value, &result) && !result && !value);
+    assert(syscall_ioctl_front(&actor, fd, FIONCLEX, UINT64_MAX, &result) && !result);
+    assert(!task_fd_descriptor_flags(&actor, fd));
+    assert(syscall_ioctl_front(&actor, pathfd, NS_GET_NSTYPE, 0, &result) && result == -EBADF);
+
+    lookup_user_base = (uintptr_t)name;
+    lookup_user_bytes = sizeof(name);
+    const uint32_t denied[] = {LINUX_O_WRONLY, LINUX_O_RDWR, LINUX_O_RDONLY | LINUX_O_TRUNC};
+    unsigned opened_refs = ns->references;
+    for (unsigned i = 0; i < sizeof(denied) / sizeof(denied[0]); ++i)
+        assert(syscall_open_object(ns, &actor, LINUX_AT_FDCWD, (uintptr_t)name, denied[i], 0) == -EPERM);
+    assert(ns->references == opened_refs);
+    task_discard_file_fd(&actor, pathfd);
+    task_discard_file_fd(&actor, fd);
+    assert(ns->references == refs);
+
+    namespace_handle_target = NULL;
+    lookup_user_base = lookup_user_bytes = 0;
+    sched_task_fs_release(&actor);
+    assert(!vfs_mount_unmount(ns, &top));
+    vfs_path_put(&top);
+    assert(!vfs_path_remove(ns, &point, true));
+    vfs_path_put(&point);
+    puts("PASS nsfs descriptors: open, I/O, seek, ioctl and graph release");
+}
+
 int main(int argc,char **argv)
 {
     storage_fixture_register_filesystems();
@@ -3812,6 +3924,7 @@ int main(int argc,char **argv)
     assert(!vfs_namespace_init(&ns,mount));vfs_mount_put(mount);
     struct vfs_path root={0},old_dir={0},old_file={0},top={0},file={0};
     assert(!vfs_namespace_root(&ns,&root));
+    runtime_namespace_handle_open(&ns, &root);
     real_mount_description(&ns,&root,"tmpfs","rw");
     /* A registered storage codec without the audited epoch capability must
      * remain live even when it uses the common native VFS adapter. */

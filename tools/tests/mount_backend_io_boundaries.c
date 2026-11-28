@@ -1,0 +1,53 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/** @file
+ * @brief Trap unrelated provider calls from the mount backend's FD tests.
+ * The namespace handle has no data plane. Its front ends must answer before
+ * reaching socket/terminal providers, file page staging or user page aliases.
+ */
+#include "../../kernel/syscall/internal.h"
+#include <reliefnt/paging.h>
+#include <reliefnt/serial.h>
+#include <stdlib.h>
+
+#define UNREACHED(type, name, args) type name args { abort(); }
+UNREACHED(int64_t, syscall_socket_dispatch,
+          (uint64_t n, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f))
+UNREACHED(int, task_pipe_read, (struct task_file *f, void *b, uint32_t n))
+UNREACHED(int, task_pipe_write, (struct task_file *f, const void *b, uint32_t n))
+UNREACHED(int, task_socket_read, (struct task_file *f, void *b, uint32_t n))
+UNREACHED(int, task_socket_write, (struct task_file *f, const void *b, uint32_t n))
+UNREACHED(int, task_socket_vector,
+          (struct task_file *f, const struct iovec *v, uint32_t n, uint64_t total, bool write))
+UNREACHED(int, task_inet_read, (struct task_file *f, void *b, uint32_t n))
+UNREACHED(int, task_inet_write, (struct task_file *f, const void *b, uint32_t n))
+UNREACHED(int64_t, task_inet_vector_user,
+          (struct task *t, struct task_file *f, uint64_t v, uint32_t n, bool write))
+UNREACHED(int64_t, task_signalfd_read, (struct task *t, struct task_file *f, uint64_t a, uint64_t n))
+UNREACHED(int64_t, task_signalfd_readv,
+          (struct task *t, struct task_file *f, uint64_t a, uint64_t n, uint32_t flags))
+UNREACHED(int, sched_signal_user_task, (uint32_t pid, int sig))
+UNREACHED(void, task_timerfd_update, (struct task_timerfd *timer))
+UNREACHED(int, task_shm_read, (struct task_file *f, void *b, uint32_t n))
+UNREACHED(int, task_shm_write, (struct task_file *f, const void *b, uint32_t n))
+UNREACHED(int, kernel_random_fill, (void *b, size_t n))
+UNREACHED(void, task_evdev_bind_vt, (struct task *t, struct task_file *f))
+UNREACHED(int, input_evdev_read_vt,
+          (uint32_t kind, uint64_t *cursor, void *b, uint32_t n, uint64_t grab, uint32_t vt))
+UNREACHED(int, input_evdev_write, (uint32_t kind, const void *b, uint32_t n))
+UNREACHED(int, serial_tx_user, (const void *b, size_t n))
+UNREACHED(void, console_serial_write_len, (const char *b, size_t n))
+UNREACHED(void, console_write_len, (const char *b, size_t n))
+UNREACHED(int, user_copy_to_task, (struct task *t, uint64_t a, const void *b, uint64_t n))
+UNREACHED(uint64_t, address_space_user_page_phys, (const struct address_space *as, uint64_t address))
+UNREACHED(uint64_t, address_space_user_page_flags, (const struct address_space *as, uint64_t address))
+UNREACHED(uint32_t, mm_page_refcount, (uint64_t phys))
+UNREACHED(void, mm_retain_page, (uint64_t phys))
+UNREACHED(int, page_cache_retain, (uint64_t phys))
+UNREACHED(void, page_cache_release, (uint64_t phys))
+UNREACHED(bool, paging_kernel_direct_cache_flags, (uint64_t phys, uint64_t *flags))
+UNREACHED(void *, paging_kernel_direct_map, (uint64_t phys))
+UNREACHED(void *, paging_ioremap_device_page, (uint64_t phys, uint64_t cache_bits))
+#undef UNREACHED
+
+/** @brief Supply a deterministic clock for the regular engine's zero-length path. */
+uint64_t time_work_counter_us(void) { return 0; }

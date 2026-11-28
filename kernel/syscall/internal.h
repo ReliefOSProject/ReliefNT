@@ -101,6 +101,18 @@ struct task_timerfd {
     uint64_t expirations;
 };
 
+/** @brief Resolve an ioctl FD, then handle generic and owned provider requests.
+ * @param task Descriptor owner under syscall execution ownership.
+ * @param fd Normalized 32-bit Linux descriptor number.
+ * @param cmd Normalized 32-bit Linux request.
+ * @param argument Raw third argument, interpreted only by the selected handler.
+ * @param result Required output when the request is handled or rejected.
+ * @return True with a result, or false to continue to legacy device dispatch.
+ * O_PATH is rejected before generic requests, which precede provider ioctls.
+ */
+bool syscall_ioctl_front(struct task *task, uint32_t fd, uint32_t cmd,
+                        uint64_t argument, int64_t *result);
+
 /**
  * @brief One Linux epoll registration, keyed by descriptor and OFD identity.
  * @note An empty interest mask still observes unconditional POLLERR/POLLHUP.

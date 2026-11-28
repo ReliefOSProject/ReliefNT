@@ -84,7 +84,8 @@ static int transfer_offset(struct task *task,uint64_t address,uint64_t *position
  * @param args Six kernel-owned native argument values, required.
  * @return Zero or negative fd/access/type/allocation/input errno. Failure
  * retires every acquired pin; no provider callback runs before both OFDs are
- * retained. Matching retries use original objects after close/fd reuse.
+ * retained. Namespace handles are not sendfile sources, even for count zero.
+ * Matching retries use original objects after close/fd reuse.
  */
 static int transfer_begin(struct task *task,bool range,const uint64_t args[6])
 {
@@ -108,6 +109,7 @@ static int transfer_begin(struct task *task,bool range,const uint64_t args[6])
     if(range && (input->node.type==RELIEFOS_FS_TYPE_DIR || output->node.type==RELIEFOS_FS_TYPE_DIR))return -EISDIR;
     if(!file_can_read(input) || !file_can_write(output))return -EBADF;
     if(input->node.type!=RELIEFOS_FS_TYPE_FILE || (input->node.flags&STORAGE_NODE_FLAG_PROC))return -EINVAL;
+    if(!range && (input->node.flags&STORAGE_NODE_FLAG_NSFS))return -EINVAL;
     if(range && output->node.type!=RELIEFOS_FS_TYPE_FILE)return -EINVAL;
     if(!range && output->node.type!=RELIEFOS_FS_TYPE_FILE &&
        !(output->flags&(TASK_FILE_FLAG_PIPE|TASK_FILE_FLAG_SOCKET_UNIX|TASK_FILE_FLAG_SOCKET_INET)))return -EINVAL;

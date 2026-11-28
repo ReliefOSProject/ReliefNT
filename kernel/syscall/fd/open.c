@@ -81,7 +81,8 @@ static int open_inode_path(struct task *task,const struct vfs_path *path,uint32_
  * @return Descriptor, negative errno or FIFO blocking sentinel. Existing
  * O_CREAT files keep their metadata; dangling links create at their actual
  * target, O_EXCL never follows the final link, and O_PATH avoids inode/device
- * open side effects. A writable regular OFD holds a writer charge on its
+ * open side effects. Namespace handles reject write access and truncation
+ * before DAC. A writable regular OFD holds a writer charge on its
  * selected attachment until the last reference retires.
  */
 int64_t syscall_open_object(struct vfs_namespace *ns,struct task *task,int32_t dirfd,
@@ -124,6 +125,8 @@ int64_t syscall_open_object(struct vfs_namespace *ns,struct task *task,int32_t d
     if(!rc && (flags&LINUX_O_DIRECTORY) && node->type!=RELIEFOS_FS_TYPE_DIR)rc=-RELIEFOS_ENOTDIR;
     if(!rc && !(flags&TASK_FILE_FLAG_PATH) && node->type==RELIEFOS_FS_TYPE_SYMLINK)rc=-LINUX_ELOOP;
     if(!rc && !(flags&TASK_FILE_FLAG_PATH)) {
+        if((node->flags&STORAGE_NODE_FLAG_NSFS) &&
+           (flags&(LINUX_O_ACCMODE|LINUX_O_TRUNC)))rc=-LINUX_EPERM;
         if(node->type==RELIEFOS_FS_TYPE_DIR && (flags&LINUX_O_ACCMODE)!=LINUX_O_RDONLY)rc=-RELIEFOS_EISDIR;
         uint32_t access=(flags&LINUX_O_ACCMODE)==LINUX_O_RDONLY ? FS_ACCESS_READ :
             (flags&LINUX_O_ACCMODE)==LINUX_O_WRONLY ? FS_ACCESS_WRITE : FS_ACCESS_READ|FS_ACCESS_WRITE;

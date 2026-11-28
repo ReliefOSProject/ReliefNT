@@ -77,6 +77,11 @@ int main(void)
     current.limits.fsize=(struct linux_rlimit64){LINUX_RLIM_INFINITY,LINUX_RLIM_INFINITY};
     source = (struct task_file){.node.type = RELIEFOS_FS_TYPE_FILE};
     destination = (struct task_file){.node.type = RELIEFOS_FS_TYPE_FILE};
+    source.node.flags = STORAGE_NODE_FLAG_NSFS;
+    assert(syscall_sendfile(4, 3, 0, 0) == -EINVAL);
+    assert(syscall_sendfile(4, 3, 0, 1) == -EINVAL);
+    assert(!current.transfer_io && !refs && !allocations && !reads && !writes);
+    source.node.flags = 0;
     int64_t from = 1, to = 2;
     blocked = (uintptr_t)&from; contended = true;
     assert(syscall_copy_file_range(3, (uintptr_t)&from, 4, (uintptr_t)&to, 3, 0) ==

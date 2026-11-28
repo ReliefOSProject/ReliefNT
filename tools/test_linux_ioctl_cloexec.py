@@ -37,11 +37,13 @@ def test_kernel_dispatch_contract() -> None:
     sched_h = read("include/reliefnt/task/types.h") + read("include/reliefnt/sched.h")
     # The generic requests must be resolved before any category/device routing.
     dispatch = syscall_c.rindex("int64_t syscall_dispatch_regs(")
-    generic = syscall_c.index("syscall_ioctl_descriptor_flags(sched_current_task(), a0")
+    front = syscall_c.rindex("bool syscall_ioctl_front(")
+    generic = syscall_c.index("syscall_ioctl_descriptor_flags(task, fd, cmd)", front)
     owned = syscall_c.index("if (syscall_fs_owns(number))", dispatch)
-    assert dispatch < generic < owned, "FIOCLEX/FIONCLEX must precede device dispatch"
-    path_rule = syscall_c.index("syscall_ioctl_resolve_fd(sched_current_task(), a0)")
-    assert dispatch < path_rule < generic, "the O_PATH rule must run before generic ioctls"
+    front_call = syscall_c.index("syscall_ioctl_front(sched_current_task()", dispatch)
+    assert dispatch < front_call < owned, "generic ioctl admission must precede device dispatch"
+    path_rule = syscall_c.index("syscall_ioctl_resolve_fd(task, fd)", front)
+    assert front < path_rule < generic, "the O_PATH rule must run before generic ioctls"
     # Unknown requests keep the Linux generic error instead of ENOSYS.
     assert "return -RELIEFOS_ENOTTY;\n    }\n\n    return -RELIEFOS_ENOSYS;" in syscall_c
     # The signalfd branch must no longer carry a private implementation: the
@@ -50,8 +52,9 @@ def test_kernel_dispatch_contract() -> None:
     socket_dispatch = syscall_c.index("if (file && (file->flags & TASK_FILE_FLAG_SOCKET_UNIX))", signalfd)
     signalfd_block = syscall_c[signalfd:socket_dispatch]
     assert "FIOCLEX" not in signalfd_block and "FIONCLEX" not in signalfd_block
-    nonblock = syscall_c.index("return syscall_ioctl_nonblock(sched_current_task()", dispatch)
-    assert path_rule < nonblock < owned, "FIONBIO must use the shared generic VFS path"
+    nonblock = syscall_c.index("syscall_ioctl_nonblock(task, (int32_t)fd, argument)", front)
+    character = syscall_c.index("character_file_ioctl(", front)
+    assert path_rule < nonblock < character, "FIONBIO must precede provider requests"
     # fcntl(F_GETFD/F_SETFD) shares one storage with ioctl(FIOCLEX/FIONCLEX).
     assert "return task_fd_descriptor_flags(task, (int)a0);" in syscall_c
     assert "task_fd_set_descriptor_flags(task, (int)a0, (uint32_t)a2)" in syscall_c

@@ -115,6 +115,27 @@ int sched_task_fs_unshare(struct task *task, bool new_namespace)
     return 0;
 }
 
+/** @brief Replace the caller's graph and paths after pinning the target root.
+ * @param task Live caller under execution ownership outside scheduler_lock.
+ * @param ns Borrowed target graph.
+ * @return Zero or negative errno without changing paths on failure.
+ */
+int sched_task_fs_join_namespace(struct task *task, struct vfs_namespace *ns)
+{
+    if (task->shared_fs && task->shared_fs->references != 1) return -LINUX_EINVAL;
+    struct task_fs_paths next = {.ns = vfs_namespace_get(ns)};
+    int rc = vfs_namespace_root(next.ns, &next.root);
+    if (rc) { sched_task_fs_paths_put(&next); return rc; }
+    vfs_path_get(&next.root, &next.cwd);
+
+    struct task_fs_paths *paths = sched_task_paths(task), old = *paths;
+    *paths = next;
+    task_copy_identity_text(sched_task_root_dir(task), sizeof(task->root_dir), "/");
+    task_copy_cwd(task, "/");
+    sched_task_fs_paths_put(&old);
+    return 0;
+}
+
 /** @brief Check whether a separate process can change a task's CLONE_FS state.
  * @param task Current task under exclusive execution ownership; required.
  * @return True if any filesystem-state reference is held outside the task's

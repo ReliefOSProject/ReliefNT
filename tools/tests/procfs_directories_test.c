@@ -548,12 +548,110 @@ static void test_proc_mount_failures(void)
     puts("PASS real proc mount allocation failures: context, inode keys, weak cache and PID references reclaimed");
 }
 
+/** @brief Exercise namespace links and persistent paths using the real proc provider. */
+static void test_proc_mount_namespace_handles(void)
+{
+    unsigned before = proc_allocations;
+    struct vfs_namespace ns = {0};
+    struct vfs_path root = {0};
+    struct vfs_mount *mount = NULL;
+    assert(!proc_create_vfs_mount(&mount) && !vfs_namespace_init(&ns, mount));
+    vfs_mount_put(mount);
+    assert(!vfs_namespace_root(&ns, &root));
+    current.fs_paths.ns = vfs_namespace_get(&ns);
+    expose_foreign = true;
+    assert(!vfs_namespace_clone(&ns, NULL, NULL, &foreign.fs_paths.ns));
+    struct vfs_namespace *old = foreign.fs_paths.ns;
+    uint32_t old_euid = foreign.euid, old_egid = foreign.egid;
+    foreign.euid = foreign.egid = 2000;
+    uint64_t old_caps = current.cap_effective;
+    current.cap_effective = 0;
+
+    uint64_t cursor = 0;
+    struct reliefos_dir_entry entry;
+    assert(proc_readdir("/proc/43/ns", &cursor, &entry) == 1);
+    assert(entry.type == RELIEFOS_FS_TYPE_SYMLINK && !strcmp(entry.name, "mnt"));
+    assert(!proc_readdir("/proc/43/ns", &cursor, &entry));
+    cursor = 0;
+    bool listed = false;
+    while (proc_readdir("/proc/43", &cursor, &entry) == 1)
+        if (!strcmp(entry.name, "ns")) listed = entry.type == RELIEFOS_FS_TYPE_DIR;
+    assert(listed);
+
+    struct vfs_path dir = {0}, link = {0}, handle = {0}, fresh = {0};
+    struct linux_stat_abi st;
+    struct linux_statfs_abi fs;
+    assert(!vfs_path_lookup(&ns, &root, &root, "43/ns", 0, &dir));
+    assert(!vfs_path_stat(&dir, &st) && st.st_mode == (LINUX_S_IFDIR | 0511));
+    assert(st.st_uid == 2000 && st.st_gid == 2000);
+    assert(!vfs_path_lookup(&ns, &root, &root, "43/ns/mnt", 0, &link));
+    assert(!vfs_path_stat(&link, &st) && st.st_mode == (LINUX_S_IFLNK | 0777));
+    assert(vfs_path_lookup(&ns, &root, &root, "43/ns/mnt", VFS_LOOKUP_FOLLOW, &handle) == -EACCES);
+    char label[32] = {0}, expected[32];
+    size_t length;
+    assert(vfs_path_readlink(&link, label, sizeof(label), &length) == -EACCES);
+    current.cap_effective = 1ULL << CAP_SYS_PTRACE;
+    assert(!vfs_path_lookup(&ns, &root, &root, "43/ns/mnt", VFS_LOOKUP_FOLLOW, &handle));
+    assert(!vfs_path_stat(&handle, &st) && st.st_ino && st.st_mode == (LINUX_S_IFREG | 0444));
+    assert(!vfs_path_statfs(&handle, &fs) && fs.f_type == 0x6e736673);
+    uint64_t ino = st.st_ino, device = st.st_dev;
+    snprintf(expected, sizeof(expected), "mnt:[%" PRIu64 "]", ino);
+    proc_allocation_budget = 0;
+    int count = proc_readlink("/proc/43/ns/mnt", label, sizeof(label));
+    proc_allocation_budget = -1;
+    assert(count == (int)strlen(expected) && !memcmp(label, expected, count));
+    assert(proc_readlink("/proc/43/ns/mnt", label, 5) == 5 && !memcmp(label, "mnt:[", 5));
+    assert(old->references == 2);
+
+    /* A live proc link follows the current graph, unlike an already held handle. */
+    foreign.fs_paths.ns = vfs_namespace_get(&ns);
+    vfs_namespace_put(old);
+    assert(old->references == 1);
+    assert(!vfs_path_lookup(&ns, &root, &root, "43/ns/mnt", VFS_LOOKUP_FOLLOW, &fresh));
+    assert(!vfs_path_stat(&fresh, &st) && st.st_dev == device && st.st_ino != ino);
+    uint64_t current_ino = st.st_ino;
+    vfs_path_put(&fresh);
+    for (unsigned i = 0; i < 3; ++i) {
+        const char *const aliases[] = {"self/ns/mnt", "thread-self/ns/mnt", "42/task/42/ns/mnt"};
+        assert(!vfs_path_lookup(&ns, &root, &root, aliases[i], VFS_LOOKUP_FOLLOW, &fresh));
+        assert(!vfs_path_stat(&fresh, &st) && st.st_ino == current_ino);
+        vfs_path_put(&fresh);
+    }
+
+    sched_task_identity_detach(&foreign); /* Retire the identity, reusing PID 43. */
+    assert(vfs_path_readlink(&link, label, sizeof(label), &length) == -ENOENT);
+    assert(!vfs_path_lookup(&ns, &root, &root, "43/ns/mnt", VFS_LOOKUP_FOLLOW, &fresh));
+    assert(!vfs_path_stat(&fresh, &st) && st.st_ino == current_ino);
+    vfs_path_put(&fresh);
+    assert(!vfs_path_stat(&handle, &st) && st.st_ino == ino);
+    assert(!vfs_path_format_link(&ns, &root, &handle, label, sizeof(label)) && !strcmp(label, expected));
+    vfs_path_put(&handle);
+    vfs_path_put(&link);
+    vfs_path_put(&dir);
+    vfs_namespace_put(foreign.fs_paths.ns); foreign.fs_paths.ns = NULL;
+    vfs_namespace_put(current.fs_paths.ns); current.fs_paths.ns = NULL;
+    foreign.euid = old_euid; foreign.egid = old_egid;
+    current.cap_effective = old_caps;
+    expose_foreign = false;
+    sched_task_identity_detach(&current);
+    sched_task_identity_detach(&foreign);
+    vfs_path_put(&root);
+    /* The last handle retires the cloned graph; drain its backing mount pins. */
+    assert(vfs_reclaim_pending());
+    while (vfs_reclaim_mounts(8)) {}
+    assert(!vfs_reclaim_pending());
+    assert(!vfs_namespace_destroy(&ns));
+    assert(proc_allocations == before);
+    puts("PASS proc namespace aliases, permissions, stable identity and PID reuse");
+}
+
 int main(void)
 {
     test_proc_fd_metadata();
     test_proc_fd_object_link();
     test_proc_mount_objects();
     test_proc_mount_failures();
+    test_proc_mount_namespace_handles();
     strcpy(current.path, "/usr/lib/reliefos/apps/procsys/procsys.elf");
     struct storage_node node;
     assert(proc_lookup("/proc/42", &node) == 0 && node.type == RELIEFOS_FS_TYPE_DIR);
@@ -663,6 +761,7 @@ int main(void)
     assert(proc_readdir("/proc/42", &offset, &entry) == 1 && !strcmp(entry.name, "oom_score") && entry.type == RELIEFOS_FS_TYPE_FILE);
     assert(proc_readdir("/proc/42", &offset, &entry) == 1 && !strcmp(entry.name, "oom_score_adj") && entry.type == RELIEFOS_FS_TYPE_FILE);
     assert(proc_readdir("/proc/42", &offset, &entry) == 1 && !strcmp(entry.name, "cgroup") && entry.type == RELIEFOS_FS_TYPE_FILE);
+    assert(proc_readdir("/proc/42", &offset, &entry) == 1 && !strcmp(entry.name, "ns") && entry.type == RELIEFOS_FS_TYPE_DIR);
     assert(proc_readdir("/proc/42", &offset, &entry) == 0);
     offset = 0;
     /* Anonymous descriptors must survive proc inode lookup during getdents.

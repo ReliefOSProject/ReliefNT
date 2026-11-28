@@ -27,6 +27,9 @@ bool user_range_writable(uint64_t p, uint64_t n) { return p || !n; }
 void storage_release_task_io(uint32_t pid) { (void)pid; }
 void storage_drain_task_io(uint32_t pid) { (void)pid; }
 void kernel_wait_queue_remove(struct kernel_wait_queue *q, struct task *t) { (void)q; (void)t; }
+/** @brief The fixture never exceeds the file size limit. */
+int kernel_signal_queue_task(struct task *task, int signal_number)
+{ (void)task; (void)signal_number; abort(); }
 void task_file_put(struct task_file *file) { (void)file; }
 int user_copy_to_task(struct task *task, uint64_t address, const void *source, uint64_t size)
 { (void)task; (void)address; (void)source; (void)size; abort(); }

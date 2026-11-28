@@ -51,7 +51,25 @@ fork、vfork、clone 复制调用任务的选择，exec 保留选择。已经存
 
 新旧挂载树共享文件内容。root 和 cwd 保留原目录身份，既有打开文件不会被重新
 绑定。共享挂载仍可传播事件；可用 ``MS_REC | MS_PRIVATE`` 使子树停止传播。
-目前不支持通过 ``setns()`` 加入既有挂载命名空间。参见 :doc:`../core-api/mount-namespaces`。
+
+加入挂载命名空间
+================
+
+``setns(fd, 0)`` 和 ``setns(fd, CLONE_NEWNS)`` 接受以普通只读方式打开的
+``/proc/<pid>/ns/mnt`` 句柄。调用者需要有效的 ``CAP_SYS_ADMIN`` 和
+``CAP_SYS_CHROOT``，否则返回 ``EPERM``。无效 FD 或 ``O_PATH`` FD 返回
+``EBADF``；不支持的类型、非 nsfs FD 或仍与其他任务共享 ``CLONE_FS`` 状态
+返回 ``EINVAL``。不支持 pidfd、其他种类的命名空间或文件 bind mount。
+
+切换后 root 和 cwd 均为目标挂载图的可见根，已有 FD 和 umask 保持不变。句柄
+仍可在原进程退出或切换命名空间后使用。参见 :doc:`../core-api/mount-namespaces`。
+
+nsfs 句柄不是字节流。写入方式或带 ``O_TRUNC`` 的打开返回 ``EPERM``，
+``O_PATH`` 忽略这些打开标志。普通 FD 的标量、定位和向量读返回 ``EINVAL``，
+写返回 ``EBADF``，合法 ``whence`` 的 ``lseek()`` 返回 ``ESPIPE``。
+``NS_GET_NSTYPE`` 返回 ``CLONE_NEWNS``，``FIONREAD`` 写回零，不支持的
+namespace ioctl 返回 ``ENOTTY``。``O_PATH`` FD 可用于元数据查询，但不能
+读写、定位或执行 ioctl。
 
 目录 bind mount
 ===============

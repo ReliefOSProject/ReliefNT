@@ -1,7 +1,10 @@
 #include "internal.h"
+#include <reliefnt/nsfs.h>
 #include <reliefnt/pidfd.h>
 #include <reliefnt/seccomp.h>
 #include <reliefnt/swap.h>
+#include <linux/nsfs.h>
+#include <linux/sched.h>
 
 /**
  * @brief Apply Linux' ioctl() descriptor-resolution rule for O_PATH files.
@@ -121,6 +124,61 @@ static int64_t syscall_ioctl_nonblock(struct task *task, int fd, uint64_t argume
     return 0;
 }
 
+/** @brief Handle ioctl on an already authenticated mount namespace inode.
+ * @param task Live caller under execution ownership.
+ * @param cmd Normalized 32-bit Linux request, after generic FD ioctls.
+ * @param argument User int output for FIONREAD, ignored for other requests.
+ * @return Namespace type, zero for a copied byte count, or negative errno
+ * (including the private swap retry result).
+ */
+static int64_t syscall_nsfs_ioctl(struct task *task, uint32_t cmd, uint64_t argument)
+{
+    if (cmd == NS_GET_NSTYPE) return CLONE_NEWNS;
+    if (cmd != FIONREAD) return -LINUX_ENOTTY;
+    int32_t available = 0;
+    int prep = swap_prepare_user_range(task, argument, sizeof(available), true);
+    if (prep == SWAP_STORAGE_CONTENDED) return KERNEL_SYSCALL_SWAP_CONTENDED;
+    if (prep < 0 || !argument || !user_range_writable(argument, sizeof(available))) return -LINUX_EFAULT;
+    __builtin_memcpy((void *)(uintptr_t)argument, &available, sizeof(available));
+    return 0;
+}
+
+/** @brief Admit the ioctl FD before generic, namespace or character requests.
+ * @param task Descriptor owner under syscall execution ownership.
+ * @param fd Normalized 32-bit Linux descriptor number.
+ * @param cmd Normalized 32-bit Linux request.
+ * @param argument Raw third argument, interpreted only by the selected handler.
+ * @param result Required output when the request is handled or rejected.
+ * @return True with a result, or false to continue to legacy device dispatch.
+ */
+bool syscall_ioctl_front(struct task *task, uint32_t fd, uint32_t cmd,
+                        uint64_t argument, int64_t *result)
+{
+    int resolve = syscall_ioctl_resolve_fd(task, fd);
+    if (resolve < 0) {
+        *result = resolve;
+        return true;
+    }
+    if (cmd == FIOCLEX || cmd == FIONCLEX) {
+        *result = syscall_ioctl_descriptor_flags(task, fd, cmd);
+        return true;
+    }
+    if (cmd == FIONBIO) {
+        *result = syscall_ioctl_nonblock(task, (int32_t)fd, argument);
+        return true;
+    }
+    struct task_file *file = task_file_for_io(task, (int32_t)fd);
+    if (file && nsfs_path_namespace(&file->path_ref)) {
+        *result = syscall_nsfs_ioctl(task, cmd, argument);
+        return true;
+    }
+    if (file && file->character_file) {
+        *result = character_file_ioctl(file->character_file, task, file, cmd, argument);
+        return true;
+    }
+    return false;
+}
+
 void syscall_init(void)
 {
     console_info("[reliefnt] Linux x86_64 syscall ABI registered\n");
@@ -143,6 +201,8 @@ static int64_t syscall_dispatch_normalized_inner(const struct syscall_frame *fra
     switch (frame->number) {
     case LINUX_SYS_UNSHARE:
         return syscall_unshare(sched_current_task(), frame->args[0]);
+    case __NR_setns:
+        return syscall_setns(sched_current_task(), (int32_t)frame->args[0], (uint32_t)frame->args[1]);
     case __NR_pidfd_open:
     case __NR_pidfd_send_signal:
         return syscall_dispatch_regs(sched_current_task(), frame->number,
@@ -787,6 +847,7 @@ int64_t syscall_dispatch_regs(struct task *task, uint64_t number, uint64_t a0, u
                                      uint64_t a5)
 {
     if (number == LINUX_SYS_UNSHARE) return syscall_unshare(task, a0);
+    if (number == __NR_setns) return syscall_setns(task, (int32_t)a0, (uint32_t)a1);
     if (number == __NR_pidfd_open) return syscall_pidfd_open(task, (int32_t)a0, (uint32_t)a1);
     if (number == __NR_pidfd_send_signal)
         return syscall_pidfd_send_signal(task, (int32_t)a0, (int32_t)a1, a2, (uint32_t)a3);
@@ -835,38 +896,13 @@ int64_t syscall_dispatch_regs(struct task *task, uint64_t number, uint64_t a0, u
         }
         break;
     }
-    /* Linux ioctl's fd and cmd are unsigned int on native x86-64. */
+    /* Normalize Linux ioctl's unsigned int operands before category routing. */
     if (number == LINUX_SYS_IOCTL) {
         a0 = (uint32_t)a0;
         a1 = (uint32_t)a1;
-    }
-
-    /* ioctl() resolves its descriptor with fdget(), which rejects FMODE_PATH,
-     * so every request on an open(O_PATH) descriptor fails with EBADF before
-     * any generic or device handler runs.  fcntl() uses fdget_raw() and keeps
-     * working on the same descriptor, so this check stays ioctl-only. */
-    if (number == LINUX_SYS_IOCTL) {
-        int resolve = syscall_ioctl_resolve_fd(sched_current_task(), a0);
-        if (resolve < 0) return resolve;
-    }
-
-    /* Linux do_vfs_ioctl() resolves FIOCLEX/FIONCLEX in the generic VFS switch
-     * before any filesystem, GPU or device-specific handler, so the request
-     * works on every descriptor type and never reaches a device backend.  The
-     * third argument is ignored and therefore never validated or dereferenced. */
-    if (number == LINUX_SYS_IOCTL &&
-        ((uint32_t)a1 == FIOCLEX || (uint32_t)a1 == FIONCLEX)) {
-        return syscall_ioctl_descriptor_flags(sched_current_task(), a0,
-                                              (uint32_t)a1);
-    }
-    if (number == LINUX_SYS_IOCTL && a1 == FIONBIO) {
-        return syscall_ioctl_nonblock(sched_current_task(), (int)a0, a2);
-    }
-    if (number == LINUX_SYS_IOCTL) {
-        struct task *task = sched_current_task();
-        struct task_file *file = task_file_for_io(task, (int)a0);
-        if (file && file->character_file)
-            return character_file_ioctl(file->character_file,task,file,(uint32_t)a1,a2);
+        int64_t result;
+        if (syscall_ioctl_front(sched_current_task(), (uint32_t)a0, (uint32_t)a1, a2, &result))
+            return result;
     }
 
     if (syscall_fs_owns(number)) {

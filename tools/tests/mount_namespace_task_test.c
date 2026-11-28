@@ -1,10 +1,31 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /** @file
- * @brief Namespace creation through real scheduler, VFS and clone front ends.
+ * @brief Namespace creation and switching through the real scheduler and VFS.
  */
 #define TASK8_CLONE_TID_TEST 1
 #define RELIEFNT_TEST_HEAP_ALLOC_GATE namespace_heap_admit
 #include "sysv_shm_test.c"
+
+#include <reliefnt/nsfs.h>
+
+static struct task_file handle_file, ordinary_file;
+
+/** @brief Resolve the two modeled file descriptions through the fixture FD boundary. */
+struct task_file *task_file_for_fd(struct task *task, int fd)
+{
+    assert(task == sched_current_task());
+    return fd == 3 ? &handle_file : fd == 4 ? &ordinary_file : NULL;
+}
+
+/** @brief Model implicit stdio, file descriptors and a separate PTY endpoint. */
+int task_fd_descriptor_flags(struct task *task, int fd)
+{
+    assert(task == sched_current_task());
+    if (fd == 0) return 0;
+    if (fd == 5) return RELIEFOS_FD_CLOEXEC;
+    struct task_file *file = task_file_for_fd(task, fd);
+    return file ? (int)file->fd_flags : -LINUX_EBADF;
+}
 
 static int mount_budget = -1;
 static unsigned mount_allocations, charges;
@@ -119,6 +140,77 @@ static void check_unshare(struct task *task, const struct task *unpublished)
     sched_task_fs_release(&sibling);
 }
 
+/** @brief Check FD admission, graph ownership and atomic visible-root selection. */
+static void check_setns(struct task *task)
+{
+    assert(syscall_setns(task, -1, 0) == -LINUX_EBADF);
+    assert(syscall_setns(task, 0, 0) == -LINUX_EINVAL); /* implicit stdin */
+    assert(syscall_setns(task, 5, 0) == -LINUX_EINVAL); /* PTY */
+    ordinary_file.kind = TASK_FILE_KIND_PIDFD;
+    assert(syscall_setns(task, 4, CLONE_NEWNS) == -LINUX_EINVAL);
+    ordinary_file.kind = 0;
+
+    struct vfs_namespace *old = sched_task_namespace(task), *target = NULL;
+    struct vfs_path root = sched_task_paths(task)->root, cwd = sched_task_paths(task)->cwd;
+    assert(!vfs_namespace_clone(old, NULL, NULL, &target));
+    assert(!nsfs_create_path(target, &handle_file.path_ref));
+    handle_file.node = *vfs_path_node(&handle_file.path_ref);
+    handle_file.fd_flags = RELIEFOS_FD_CLOEXEC;
+    assert(target->references == 2);
+    vfs_namespace_put(target); /* The handle is now the graph's sole owner. */
+
+    /* Matching metadata and diagnostic labels are not namespace authority. */
+    ordinary_file.node = handle_file.node;
+    strcpy(ordinary_file.path, "mnt:[fake]");
+    ordinary_file.offset = 17;
+    assert(!vfs_path_anonymous(old->root, &ordinary_file.node, &ordinary_file.path_ref));
+    assert(syscall_setns(task, 4, CLONE_NEWNS) == -LINUX_EINVAL);
+    handle_file.flags = TASK_FILE_FLAG_PATH;
+    assert(syscall_setns(task, 3, CLONE_NEWNS) == -LINUX_EBADF);
+    handle_file.flags = 0;
+    assert(syscall_setns(task, 3, CLONE_NEWNS | CLONE_NEWNET) == -LINUX_EINVAL);
+
+    const uint64_t admin = 1ULL << CAP_SYS_ADMIN, chroot = 1ULL << CAP_SYS_CHROOT;
+    task->cap_permitted = admin | chroot;
+    task->cap_effective = admin;
+    assert(syscall_setns(task, 3, 0) == -LINUX_EPERM);
+    task->cap_effective = chroot;
+    assert(syscall_setns(task, 3, CLONE_NEWNS) == -LINUX_EPERM);
+    task->cap_effective = admin | chroot;
+    assert(!task_promote_shared(task, CLONE_FS));
+    struct task sibling = {.tgid = task->tgid, .shared_fs = task->shared_fs};
+    ++sibling.shared_fs->references;
+    assert(syscall_setns(task, 3, CLONE_NEWNS) == -LINUX_EINVAL);
+    assert(task->shared_fs == sibling.shared_fs && sibling.shared_fs->references == 2);
+    assert(sched_task_namespace(task) == old && target->references == 1);
+    assert(vfs_path_equal(&sched_task_paths(task)->root, &root));
+    assert(vfs_path_equal(&sched_task_paths(task)->cwd, &cwd));
+    assert(!strcmp(sched_task_root(task), "/cached-root"));
+    assert(!strcmp(sched_task_cwd(task), "/cached-cwd"));
+    sched_task_fs_release(&sibling); /* A sole remaining CLONE_FS owner may join. */
+
+    struct vfs_path anchor = {0};
+    struct vfs_mount *cover = NULL;
+    struct storage_node node = {.type = RELIEFOS_FS_TYPE_DIR, .first_cluster = 202};
+    assert(!vfs_namespace_root(target, &anchor) && anchor.mount == target->root);
+    assert(!vfs_mount_new(&fs_ops, NULL, NULL, &node, &cover));
+    assert(!vfs_mount_attach(target, cover, &anchor));
+    vfs_path_put(&anchor);
+    vfs_mount_put(cover);
+    assert(!syscall_setns(task, 3, CLONE_NEWNS));
+    assert(sched_task_namespace(task) == target && target->references == 2);
+    assert(sched_task_paths(task)->root.mount == cover);
+    assert(vfs_path_equal(&sched_task_paths(task)->root, &sched_task_paths(task)->cwd));
+    assert(!strcmp(sched_task_root(task), "/") && !strcmp(sched_task_cwd(task), "/"));
+    assert(*sched_task_umask(task) == 0027 && handle_file.fd_flags == RELIEFOS_FD_CLOEXEC);
+    assert(task_file_for_fd(task, 4) == &ordinary_file && ordinary_file.offset == 17);
+    assert(!syscall_setns(task, 3, 0) && target->references == 2);
+    vfs_path_put(&ordinary_file.path_ref);
+    vfs_path_put(&handle_file.path_ref);
+    assert(target->references == 1);
+    puts("PASS mount namespace FD admission, covered root and lifetime");
+}
+
 int main(void)
 {
     struct sched_task_object parent_object = {0}, child_object = {0};
@@ -213,6 +305,7 @@ int main(void)
         assert(ns.references == 1 && root->references == root_refs && volume->references == refs);
     }
     check_unshare(parent, child);
+    check_setns(parent);
     sched_task_fs_release(parent);
     vfs_reclaim_mounts(16);
     assert(!vfs_namespace_destroy(&ns) && !fs_backend_pins);
