@@ -25,7 +25,9 @@ struct vfs_mount {
     struct vfs_namespace *ns;
     struct vfs_mount *next,*notify_next;
     struct vfs_mount **notify_link;
-    struct vfs_mount *master; /* Weak edge to a live member of the upstream peer group. */
+    struct vfs_mount *master; /* Weak edge to an upstream peer in any live graph. */
+    struct vfs_mount *propagation_next,**propagation_link; /* Weak live participant list. */
+    struct vfs_mount *unmount_next; /* Selected or vetoed candidates until batch end. */
     struct vfs_mount *staged_cover; /* Existing receiver cover; only set before batch commit. */
     struct vfs_path point,bind_source;
     struct vfs_dentry *root;
@@ -37,8 +39,7 @@ struct vfs_mount {
     uint64_t propagation_pins; /* Shared backend lifetime references, not open paths. */
     uint64_t writers; /* Open writable file descriptions on this attachment. */
     bool propagation_backing; /* This bind_source is a replica or snapshot lifetime pin. */
-    bool unmount_selected; /* Scratch under the namespace execution writer. */
-    bool lift_cover; /* Scratch: retain this overmount above a removed receiver. */
+    bool unmount_selected; /* Scratch under the VFS execution writer. */
     bool propagation_copy; /* Receiver can detach beneath an unrelated root cover. */
     bool unbindable; /* Pruned by recursive bind; never a valid bind source. */
     bool lazy_detached; /* No namespace edges; retained paths still work. */
@@ -50,6 +51,18 @@ struct vfs_mount {
  * publication or snapshot never advances this cursor.
  */
 uint64_t vfs_mount_next_id(void);
+/** @brief Read the VFS-wide peer group ID cursor under execution ownership.
+ * @return Next unassigned peer group, or zero after exhaustion. Only a
+ * successful propagation change or mount transaction advances it.
+ */
+uint64_t vfs_mount_next_peer_id(void);
+/** @brief Find the nearest upstream group represented below a viewing root.
+ * @param mount Live attachment whose weak master chain is borrowed.
+ * @param root Retained viewing root in the same namespace as mount.
+ * @return The group's global ID, or zero if none is visible in this view.
+ * Execution ownership required; no I/O, references or allocations.
+ */
+uint64_t vfs_mount_dominating_group(const struct vfs_mount *mount,const struct vfs_path *root);
 bool vfs_path_valid(const struct vfs_path *path);
 /** @brief Admit a held path for pathname access, not mount topology changes.
  * @param ns Borrowed execution-owned lookup namespace.

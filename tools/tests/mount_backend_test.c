@@ -3110,15 +3110,15 @@ static void runtime_shared_mounts(struct vfs_namespace *ns,const struct vfs_path
     assert(!vfs_path_lookup(ns,root,root,"/shared-a/covered",0,&a));
     assert(!vfs_path_lookup(ns,root,root,user.target,0,&point));
     assert(!storage_new_tmpfs_mount("stacked event",0,NULL,1000,1000,&mount));
-    const uint64_t covered_id=vfs_mount_next_id(),covered_peer_id=ns->next_peer_id;
+    const uint64_t covered_id=vfs_mount_next_id(),covered_peer_id=vfs_mount_next_peer_id();
     test_fail_heap_after=1;
     assert(vfs_mount_attach(ns,mount,&point)==-ENOMEM);
     test_fail_heap_after=-1;
-    assert(vfs_mount_next_id()==covered_id && ns->next_peer_id==covered_peer_id);
+    assert(vfs_mount_next_id()==covered_id && vfs_mount_next_peer_id()==covered_peer_id);
     assert(!vfs_path_lookup(ns,root,root,"/shared-a/covered",0,&found));
     assert(vfs_path_equal(&a,&found));vfs_path_put(&found);
     assert(!vfs_mount_attach(ns,mount,&point));vfs_mount_put(mount);vfs_path_put(&point);
-    assert(vfs_mount_next_id()==covered_id+2 && ns->next_peer_id==covered_peer_id+1);
+    assert(vfs_mount_next_id()==covered_id+2 && vfs_mount_next_peer_id()==covered_peer_id+1);
     assert(!vfs_kernel_mkdir(ns,"/shared-b/covered/incoming",0755));
     assert(vfs_path_lookup(ns,root,root,"/shared-a/covered/incoming",0,&found)==-ENOENT);
     assert(!vfs_path_lookup(ns,root,root,"/shared-a/covered",0,&found));
@@ -3140,11 +3140,11 @@ static void runtime_shared_mounts(struct vfs_namespace *ns,const struct vfs_path
 
     assert(!vfs_path_lookup(ns,root,root,"/shared-a/outside",0,&point));
     assert(!storage_new_tmpfs_mount("shared event",0,NULL,1000,1000,&mount));
-    const uint64_t next_id=vfs_mount_next_id(),peer_id=ns->next_peer_id;
+    const uint64_t next_id=vfs_mount_next_id(),peer_id=vfs_mount_next_peer_id();
     test_fail_heap_after=1;
     assert(vfs_mount_attach(ns,mount,&point)==-ENOMEM);
     test_fail_heap_after=-1;
-    assert(vfs_mount_next_id()==next_id && ns->next_peer_id==peer_id);
+    assert(vfs_mount_next_id()==next_id && vfs_mount_next_peer_id()==peer_id);
     assert(!vfs_path_lookup(ns,root,root,"/shared-a/outside",0,&found));
     assert(vfs_path_equal(&found,&point));vfs_path_put(&found);
     assert(!vfs_path_lookup(ns,root,root,"/shared-b/outside",0,&found));
@@ -3172,12 +3172,12 @@ static void runtime_shared_mounts(struct vfs_namespace *ns,const struct vfs_path
     assert(!vfs_kernel_mkdir(ns,"/shared-source/child/nested",0755));
     assert(!vfs_path_lookup(ns,root,root,"/shared-source",0,&a));
     assert(!vfs_path_lookup(ns,root,root,"/shared-a/p/event",0,&point));
-    const uint64_t bind_id=vfs_mount_next_id(),bind_peer_id=ns->next_peer_id;
+    const uint64_t bind_id=vfs_mount_next_id(),bind_peer_id=vfs_mount_next_peer_id();
     /* The first tree and one receiver tree fit, but not the final receiver. */
     test_fail_heap_after=8;
     assert(vfs_mount_bind_recursive(ns,&a,&point)==-ENOMEM);
     test_fail_heap_after=-1;
-    assert(vfs_mount_next_id()==bind_id && ns->next_peer_id==bind_peer_id);
+    assert(vfs_mount_next_id()==bind_id && vfs_mount_next_peer_id()==bind_peer_id);
     assert(!fixture_shared_id(ns,root,"/shared-source"));
     assert(vfs_path_lookup(ns,root,root,"/shared-a/p/event/child",0,&found)==-ENOENT);
     assert(vfs_path_lookup(ns,root,root,"/shared-b/p/event/child",0,&found)==-ENOENT);
@@ -3368,11 +3368,11 @@ static void runtime_slave_mounts(struct vfs_namespace *ns,const struct vfs_path 
     assert(!vfs_kernel_mkdir(ns,"/slave-d/rec/local",0755));
     assert(!vfs_path_lookup(ns,root,root,"/slave-source",0,&a));
     assert(!vfs_path_lookup(ns,root,root,"/slave-a/rec",0,&b));
-    const uint64_t id=vfs_mount_next_id(),group=ns->next_peer_id;
+    const uint64_t id=vfs_mount_next_id(),group=vfs_mount_next_peer_id();
     test_fail_heap_after=9;
     assert(vfs_mount_bind_recursive(ns,&a,&b)==-ENOMEM);
     test_fail_heap_after=-1;
-    assert(vfs_mount_next_id()==id && ns->next_peer_id==group);
+    assert(vfs_mount_next_id()==id && vfs_mount_next_peer_id()==group);
     assert(vfs_path_lookup(ns,root,root,"/slave-d/rec/child",0,&found)==-ENOENT);
     vfs_path_put(&a);vfs_path_put(&b);
     strcpy(user.source,"/slave-source");strcpy(user.target,"/slave-a/rec");
@@ -3471,7 +3471,7 @@ static void runtime_shared_move(struct vfs_namespace *ns,const struct vfs_path *
     assert(!vfs_path_lookup(ns,root,root,"/move-src/child",0,&child));
     assert(!vfs_path_lookup(ns,root,root,"/move-a/slot",0,&target));
     const uint64_t id=vfs_path_mount_id(&original),child_id=vfs_path_mount_id(&child);
-    const uint64_t next=vfs_mount_next_id(),next_group=ns->next_peer_id;
+    const uint64_t next=vfs_mount_next_id(),next_group=vfs_mount_next_peer_id();
     strcpy(user.source,"/move-src");
     assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,0,to,0,MS_UNBINDABLE,0));
     strcpy(user.target,"/move-a/slot");
@@ -3483,7 +3483,7 @@ static void runtime_shared_move(struct vfs_namespace *ns,const struct vfs_path *
     test_fail_heap_after=5;
     assert(vfs_mount_move(ns,&original,&target)==-ENOMEM);
     test_fail_heap_after=-1;
-    assert(vfs_mount_next_id()==next && ns->next_peer_id==next_group);
+    assert(vfs_mount_next_id()==next && vfs_mount_next_peer_id()==next_group);
     assert(!fixture_shared_id(ns,root,"/move-src") && !fixture_shared_id(ns,root,"/move-src/child"));
     assert(fixture_mount_tag(ns,root,"/move-src"," master:")==upstream);
     assert(!vfs_path_lookup(ns,root,root,"/move-a/slot",0,&found) && vfs_path_equal(&found,&target));
@@ -3492,7 +3492,7 @@ static void runtime_shared_move(struct vfs_namespace *ns,const struct vfs_path *
 
     strcpy(user.target,"/move-a/slot");
     assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,from,to,UINT64_MAX,MS_MOVE,UINT64_MAX));
-    assert(vfs_mount_next_id()==next+6 && ns->next_peer_id==next_group+2);
+    assert(vfs_mount_next_id()==next+6 && vfs_mount_next_peer_id()==next_group+2);
     assert(!vfs_path_lookup(ns,root,root,"/move-a/slot",0,&found));
     assert(vfs_path_equal(&found,&original) && vfs_path_mount_id(&found)==id);vfs_path_put(&found);
     assert(!vfs_path_lookup(ns,root,root,"/move-a/slot/child",0,&found));

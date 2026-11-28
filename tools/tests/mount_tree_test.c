@@ -7,6 +7,7 @@
 #include <mntent.h>
 #include <reliefnt/mount.h>
 #include <reliefnt/pseudo_fs.h>
+#include "../../fs/vfs/mount_internal.h"
 #include "../../kernel/module/internal.h"
 
 static size_t allocations;
@@ -41,7 +42,8 @@ static struct entry a_entries[]={
     {8,1,"loop",RELIEFOS_FS_TYPE_SYMLINK,"loop",0},
     {9,1,"two",RELIEFOS_FS_TYPE_SYMLINK,"relative",0},
     {10,1,"dirlink",RELIEFOS_FS_TYPE_SYMLINK,"mnt",0},
-    {11,1,"slashfile",RELIEFOS_FS_TYPE_SYMLINK,"file/",0}
+    {11,1,"slashfile",RELIEFOS_FS_TYPE_SYMLINK,"file/",0},
+    {12,1,"receiver",RELIEFOS_FS_TYPE_DIR,NULL,0}
 };
 static struct entry b_entries[]={
     {1,1,"",RELIEFOS_FS_TYPE_DIR,NULL,0}, {2,1,"new",RELIEFOS_FS_TYPE_FILE,NULL,0},
@@ -336,7 +338,7 @@ static void namespace_snapshot_objects(struct module *owner)
         int rc=vfs_namespace_snapshot(&copy,&source,&task_root,&cwd);
         fail_after=0;
         if(!rc)break;
-        assert(rc==-ENOMEM && !copy.root && !copy.mounts && !copy.next_peer_id);
+        assert(rc==-ENOMEM && !copy.root && !copy.mounts);
         assert(vfs_path_equal(&task_root,&lower) && vfs_path_equal(&cwd,&inner));
         assert(allocations==before && context_release_owner->users==1);++failed;
     }
@@ -365,10 +367,18 @@ static void namespace_snapshot_objects(struct module *owner)
 
     char table[2048];uint32_t read=0;
     assert(!vfs_read_mount_table(&copy,&visible,true,0,table,sizeof(table)-1,&read));table[read]=0;
-    assert(strstr(table,"/mnt ro,noatime shared:1 ") && strstr(table,"/other rw,nodev,noatime master:1 "));
+    assert(lower.mount->peer_group && lower.mount->peer_group==task_root.mount->peer_group);
+    char expected[96];uint64_t group=lower.mount->peer_group;
+    snprintf(expected,sizeof(expected),"/mnt ro,noatime shared:%" PRIu64 " ",group);
+    assert(strstr(table,expected));
+    snprintf(expected,sizeof(expected),"/other rw,nodev,noatime master:%" PRIu64 " ",group);
+    assert(strstr(table,expected));
     assert(strstr(table,"/mnt/child rw unbindable "));
 
-    /* A backend-only snapshot pin is not a busy reference to the original. */
+    /* The peer's held upper is busy while the parents propagate. Separating
+     * the original parent leaves only a backend pin, which is not busy. */
+    assert(vfs_mount_unmount(&source,&upper)==-EBUSY);
+    assert(!vfs_mount_set_propagation(&source,&lower,MS_PRIVATE));
     assert(!vfs_mount_unmount(&source,&upper));vfs_path_put(&upper);
     struct vfs_path found=find(&source,&root,&root,"mnt",1);
     assert(vfs_path_equal(&found,&lower));vfs_path_put(&found);
@@ -395,6 +405,163 @@ static void namespace_snapshot_objects(struct module *owner)
     assert(finish_attempts==2 && context_releases==released+1 && !vfs_reclaim_pending());
     assert(!context_release_owner->users);no_pins(&a);no_pins(&b);no_pins(&c);
     puts("PASS mount namespace snapshot: covered task paths, independent policy and IDs, atomic rollback and deferred retirement");
+}
+
+static int cross_unmount_error;
+static unsigned cross_unmount_checks;
+
+/** @brief Record a final unmount preflight for the propagated test backend.
+ * @param context Expected filesystem context. @param pin Its held root token.
+ * @return The configured provider error, or zero.
+ */
+static int cross_can_unmount(void *context,void *pin)
+{
+    assert(context==&c && pin==&c_entries[0]);++cross_unmount_checks;return cross_unmount_error;
+}
+
+/** @brief Exercise transactional mount, move and unmount across three live graphs. */
+static void cross_namespace_events(void)
+{
+    struct vfs_namespace source={0},peer={0},slave={0};
+    struct vfs_mount *mount=mount_new(&a,NULL);
+    assert(!vfs_namespace_init(&source,mount));vfs_mount_put(mount);
+    struct vfs_path root={0},peer_root={0},slave_root={0};
+    assert(!vfs_namespace_root(&source,&root));
+    struct vfs_path before=find(&source,&root,&root,"mnt",2);
+    mount=mount_new(&b,NULL);
+    assert(!vfs_mount_attach(&source,mount,&before));vfs_mount_put(mount);vfs_path_put(&before);
+    struct vfs_path parent=find(&source,&root,&root,"mnt",1);
+    assert(!vfs_mount_set_propagation(&source,&parent,MS_SHARED));
+    assert(!vfs_namespace_snapshot(&peer,&source,NULL,NULL));
+    assert(!vfs_namespace_snapshot(&slave,&source,NULL,NULL));
+    assert(!vfs_namespace_root(&peer,&peer_root) && !vfs_namespace_root(&slave,&slave_root));
+    struct vfs_path receiver=find(&slave,&slave_root,&slave_root,"mnt",1);
+    assert(!vfs_mount_set_propagation(&slave,&receiver,MS_SLAVE));
+    struct vfs_path target=find(&source,&root,&parent,"child",3);
+    struct vfs_path slave_slot=find(&slave,&slave_root,&receiver,"child",3);
+    mount=mount_new(&a,NULL);
+    assert(!vfs_mount_attach(&slave,mount,&slave_slot));vfs_mount_put(mount);
+    struct vfs_path cover=find(&slave,&slave_root,&receiver,"child",1);
+    struct vfs_backend_ops event_ops=ops;event_ops.can_unmount=cross_can_unmount;
+    struct storage_node event_root=node(&c_entries[0]);
+    assert(!vfs_mount_new(&event_ops,&c,NULL,&event_root,&mount));
+
+    /* Both allocations for the foreign peer fit; the slave fails next. */
+    size_t before_attach=allocations;uint64_t next=vfs_mount_next_id(),group=vfs_mount_next_peer_id();
+    fail_after=3;allocation_attempts=0;
+    int rc=vfs_mount_attach(&source,mount,&target);
+    fail_after=0;
+    assert(rc==-ENOMEM && allocation_attempts==3);
+    assert(allocations==before_attach && vfs_mount_next_id()==next && vfs_mount_next_peer_id()==group);
+    assert(!mount->peer_group && !mount->propagation_pins);
+    assert(!mount->ns && !mount->id && vfs_path_equal(&cover.mount->point,&slave_slot));
+    struct vfs_path found=find(&peer,&peer_root,&peer_root,"mnt/child",3);vfs_path_put(&found);
+
+    assert(!vfs_mount_attach(&source,mount,&target));vfs_mount_put(mount);
+    assert(vfs_mount_next_id()==next+3 && vfs_mount_next_peer_id()==group+1);
+    struct vfs_path origin=find(&source,&root,&root,"mnt/child",1);
+    struct vfs_path replica=find(&peer,&peer_root,&peer_root,"mnt/child",1);
+    struct vfs_mount *hidden=cover.mount->point.mount;
+    assert(hidden->ns==&slave && hidden->point.mount==receiver.mount);
+    assert(vfs_path_same_inode(&origin,&replica) && replica.mount->peer_group==origin.mount->peer_group);
+    assert(origin.mount!=replica.mount && origin.mount->id!=replica.mount->id);
+    assert(hidden->master && hidden->master->peer_group==origin.mount->peer_group);
+    assert(vfs_mount_unmount(&source,&origin)==-EBUSY && replica.mount->ns==&peer);
+    assert(!cross_unmount_checks && cover.mount->point.mount==hidden);
+    vfs_path_put(&replica);
+    cross_unmount_error=-EIO;
+    assert(vfs_mount_unmount(&source,&origin)==-EIO && cross_unmount_checks==1);
+    found=find(&peer,&peer_root,&peer_root,"mnt/child",1);vfs_path_put(&found);
+    assert(cover.mount->point.mount==hidden);
+    cross_unmount_error=0;
+    assert(!vfs_mount_unmount(&source,&origin) && cross_unmount_checks==2);vfs_path_put(&origin);
+    assert(vfs_path_equal(&cover.mount->point,&slave_slot));
+    found=find(&peer,&peer_root,&peer_root,"mnt/child",3);vfs_path_put(&found);
+    found=find(&slave,&slave_root,&receiver,"child",1);
+    assert(vfs_path_equal(&found,&cover));vfs_path_put(&found);
+
+    struct vfs_path local=find(&source,&root,&root,"other",3);
+    mount=mount_new(&b,NULL);
+    assert(!vfs_mount_attach(&source,mount,&local));vfs_mount_put(mount);vfs_path_put(&local);
+    origin=find(&source,&root,&root,"other",1);
+    local=find(&source,&root,&origin,"child",3);
+    mount=mount_new(&c,NULL);
+    assert(!vfs_mount_attach(&source,mount,&local));vfs_mount_put(mount);vfs_path_put(&local);
+    struct vfs_path child=find(&source,&root,&origin,"child",1);
+    uint64_t id=vfs_path_mount_id(&origin);
+    assert(!vfs_mount_move(&source,&origin,&target));
+    assert(vfs_path_mount_id(&origin)==id);
+    formatted(&source,&root,&child,"/mnt/child/child");
+    replica=find(&peer,&peer_root,&peer_root,"mnt/child",1);
+    found=find(&peer,&peer_root,&replica,"child",1);
+    assert(vfs_path_same_inode(&child,&found));vfs_path_put(&found);
+    assert(!vfs_mount_unmount_lazy(&peer,&replica));
+    assert(!vfs_path_namespace(&replica) && !vfs_path_namespace(&origin) && !vfs_path_namespace(&child));
+    assert(vfs_path_equal(&cover.mount->point,&slave_slot));
+    vfs_path_put(&replica);vfs_path_put(&child);vfs_path_put(&origin);
+    vfs_path_put(&cover);vfs_path_put(&slave_slot);vfs_path_put(&target);
+    vfs_path_put(&receiver);vfs_path_put(&parent);
+    vfs_path_put(&slave_root);vfs_path_put(&peer_root);vfs_path_put(&root);
+    vfs_namespace_retire(&slave);vfs_namespace_retire(&peer);vfs_namespace_retire(&source);
+    while(vfs_reclaim_mounts(32)){}
+    assert(!vfs_reclaim_pending() && !allocations);no_pins(&a);no_pins(&b);no_pins(&c);
+    puts("PASS cross-namespace mount/move/unmount: late OOM, remote busy, provider veto and preserved cover");
+}
+
+/** @brief Check scoped propagation tags and weak master repair after final graph put. */
+static void cross_namespace_master_lifetime(void)
+{
+    struct vfs_namespace view={0},*copy=NULL;
+    struct vfs_mount *mount=mount_new(&a,NULL);
+    assert(!vfs_namespace_init(&view,mount));vfs_mount_put(mount);
+    struct vfs_path root={0},foreign={0};assert(!vfs_namespace_root(&view,&root));
+    struct vfs_path slot=find(&view,&root,&root,"mnt",2);
+    mount=mount_new(&b,NULL);
+    assert(!vfs_mount_attach(&view,mount,&slot));vfs_mount_put(mount);vfs_path_put(&slot);
+    struct vfs_path upstream=find(&view,&root,&root,"mnt",1);
+    assert(!vfs_mount_set_propagation(&view,&upstream,MS_SHARED));
+    slot=find(&view,&root,&root,"other",3);
+    assert(!vfs_mount_bind(&view,&upstream,&slot));vfs_path_put(&slot);
+    struct vfs_path middle=find(&view,&root,&root,"other",1);
+    assert(!vfs_mount_set_propagation(&view,&middle,MS_SLAVE));
+    assert(!vfs_mount_set_propagation(&view,&middle,MS_SHARED));
+    slot=find(&view,&root,&root,"receiver",12);
+    assert(!vfs_mount_bind(&view,&middle,&slot));vfs_path_put(&slot);
+    struct vfs_path receiver=find(&view,&root,&root,"receiver",1);
+    assert(!vfs_mount_set_propagation(&view,&receiver,MS_SLAVE));
+    const uint64_t master=middle.mount->peer_group,dom=upstream.mount->peer_group;
+    char table[2048],expected[128];uint32_t count;
+    assert(!vfs_read_mount_table(&view,&root,true,0,table,sizeof(table)-1,&count));table[count]=0;
+    assert(!strstr(table," propagate_from:"));
+
+    vfs_path_get(&root,&foreign);
+    assert(!vfs_namespace_clone(&view,&foreign,NULL,&copy));
+    assert(!vfs_mount_set_propagation(&view,&middle,MS_PRIVATE));
+    assert(!vfs_mount_set_propagation(&view,&middle,MS_SHARED));
+    assert(middle.mount->peer_group!=master && receiver.mount->master->ns==copy);
+    assert(!vfs_read_mount_table(&view,&root,true,0,table,sizeof(table)-1,&count));table[count]=0;
+    snprintf(expected,sizeof(expected),"/receiver rw master:%" PRIu64 " propagate_from:%" PRIu64 " ",master,dom);
+    assert(strstr(table,expected));
+    assert(!vfs_read_mount_table(&view,&receiver,true,0,table,sizeof(table)-1,&count));table[count]=0;
+    snprintf(expected,sizeof(expected),"/ rw master:%" PRIu64 " ",master);
+    assert(strstr(table,expected) && !strstr(table," propagate_from:"));
+
+    vfs_namespace_put(copy);vfs_path_put(&foreign);
+    while(vfs_reclaim_mounts(32)){}
+    assert(!vfs_reclaim_pending() && receiver.mount->master==upstream.mount);
+    assert(!vfs_read_mount_table(&view,&root,true,0,table,sizeof(table)-1,&count));table[count]=0;
+    snprintf(expected,sizeof(expected),"/receiver rw master:%" PRIu64 " ",dom);
+    assert(strstr(table,expected) && !strstr(table," propagate_from:"));
+
+    slot=find(&view,&root,&upstream,"child",3);
+    mount=mount_new(&c,NULL);
+    assert(!vfs_mount_attach(&view,mount,&slot));vfs_mount_put(mount);vfs_path_put(&slot);
+    struct vfs_path event=find(&view,&root,&receiver,"child",1);vfs_path_put(&event);
+    event=find(&view,&root,&middle,"child",3);vfs_path_put(&event);
+    vfs_path_put(&receiver);vfs_path_put(&middle);vfs_path_put(&upstream);vfs_path_put(&root);
+    assert(!vfs_namespace_destroy(&view));
+    assert(!allocations);no_pins(&a);no_pins(&b);no_pins(&c);
+    puts("PASS cross-namespace master repair and root-relative propagate_from tags");
 }
 
 /** @brief Pause a walk before resolving a component.
@@ -643,6 +810,8 @@ int main(void)
 {
     bound_directory_objects();
     mount_table_objects();
+    cross_namespace_events();
+    cross_namespace_master_lifetime();
     managed_namespace_walks();
     magic_link_objects();
     renamed_paths();

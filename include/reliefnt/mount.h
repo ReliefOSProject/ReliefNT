@@ -198,7 +198,7 @@ struct vfs_namespace *vfs_path_namespace(const struct vfs_path *path);
 /** @brief Mount graph plus its execution-owned lifetime, independent of paths. */
 struct vfs_namespace {
     struct vfs_mount *root,*mounts;
-    uint64_t next_peer_id,references;
+    uint64_t references;
     /* Only managed snapshots have a finalizer; boot/fixture storage is external. */
     void (*release)(struct vfs_namespace *ns);
 };
@@ -559,8 +559,8 @@ int vfs_namespace_init(struct vfs_namespace *ns,struct vfs_mount *root);
  * failure. Held paths in source retain the same dentry on the corresponding
  * new mount, even under an overmount; detached paths and empty slots remain
  * unchanged. Live paths outside source are rejected. Mount IDs and policy
- * are independent; propagation relations are copied locally, not connected
- * between namespaces. No filesystem lookup or backend creation is needed.
+ * are independent; shared copies join the same peer groups and slaves keep
+ * their upstream groups. No filesystem lookup or backend creation is needed.
  */
 int vfs_namespace_snapshot(struct vfs_namespace *dest,const struct vfs_namespace *source,
                            struct vfs_path *root,struct vfs_path *cwd);
@@ -576,9 +576,10 @@ int vfs_namespace_clone(const struct vfs_namespace *source,struct vfs_path *root
                         struct vfs_path *cwd,struct vfs_namespace **out);
 /** @brief Disconnect all mounts for last-owner namespace teardown.
  * @param ns Caller-owned namespace with no remaining graph users, or NULL.
- * Serialized VFS execution. Clears ns without propagating, checking busy
- * paths or flushing backends. Held paths survive as detached objects;
- * final backend cleanup is deferred. The caller owns the namespace storage.
+ * Serialized VFS execution. Repairs weak propagation links in surviving
+ * graphs without sending unmount events, checking busy paths or flushing
+ * backends. Held paths survive; final backend cleanup is deferred. The caller
+ * owns the namespace storage.
  */
 void vfs_namespace_retire(struct vfs_namespace *ns);
 /** @brief Destroy a namespace only when every external path/handle has gone.
@@ -594,11 +595,12 @@ int vfs_namespace_destroy(struct vfs_namespace *ns);
  */
 int vfs_namespace_root(const struct vfs_namespace *ns,struct vfs_path *out);
 /** @brief Attach an unpublished mount and propagate to eligible peers and slaves.
- * @param ns Shared namespace under execution ownership.
+ * @param ns Origin namespace under execution ownership.
  * @param mount Unpublished mount; caller retains its own handle.
  * @param target Held directory path in ns; an already covered slot is busy.
  * @return Zero or negative errno without partial publication or ID use on
- * failure. Existing receiver covers remain visible above the copy. Task context.
+ * failure anywhere in the propagation graph. Existing receiver covers remain
+ * visible above the copies. Task context.
  */
 int vfs_mount_attach(struct vfs_namespace *ns,struct vfs_mount *mount,
                       const struct vfs_path *target);
@@ -607,8 +609,10 @@ int vfs_mount_attach(struct vfs_namespace *ns,struct vfs_mount *mount,
  * @param path Held root of an attached mount in ns, not an interior dentry.
  * @param flags Exactly one propagation type, optionally with MS_REC.
  * @return Zero or negative errno without partial changes. MS_SHARED assigns
- * peer groups to nonshared mounts. MS_SLAVE leaves a peer group while retaining
- * an upstream group if available. MS_PRIVATE and MS_UNBINDABLE clear both.
+ * globally unique peer groups to nonshared mounts. MS_SLAVE leaves a peer
+ * group while retaining an upstream group if available. MS_PRIVATE and
+ * MS_UNBINDABLE clear both. A departing member repairs downstream edges even
+ * across namespace boundaries.
  * No backend or access policy changes.
  */
 int vfs_mount_set_propagation(struct vfs_namespace *ns,const struct vfs_path *path,uint64_t flags);
@@ -619,8 +623,8 @@ int vfs_mount_set_propagation(struct vfs_namespace *ns,const struct vfs_path *pa
  * @return Zero or negative errno without a partial attachment. Inherits
  * source mount policy; shares inode identities and backend lifetime without
  * duplicating provider destruction. Inherits the source's peer and master
- * groups, and propagates under a shared destination. Child mounts are not
- * copied and an unbindable source returns EINVAL.
+ * groups, and propagates across eligible graphs under a shared destination.
+ * Child mounts are not copied and an unbindable source returns EINVAL.
  */
 int vfs_mount_bind(struct vfs_namespace *ns,const struct vfs_path *source,
                     const struct vfs_path *target);
@@ -630,7 +634,8 @@ int vfs_mount_bind(struct vfs_namespace *ns,const struct vfs_path *source,
  * @param target Uncovered destination directory in the same namespace.
  * @return Zero or negative errno without publishing a partial tree. Each clone
  * has an independent ID and mount policy but pins the original backing objects.
- * Eligible destination peers and slaves each receive a bindable tree.
+ * Eligible destination peers and slaves, even in another namespace, each
+ * receive a bindable tree.
  * Unbindable descendant branches are skipped; an unbindable source is rejected.
  */
 int vfs_mount_bind_recursive(struct vfs_namespace *ns,const struct vfs_path *source,
@@ -641,8 +646,9 @@ int vfs_mount_bind_recursive(struct vfs_namespace *ns,const struct vfs_path *sou
  * @param target Held destination directory path in the same namespace.
  * @return Zero or negative errno without partial moves or replicas. Moving
  * out of a shared parent, or moving an unbindable branch into one, gives
- * EINVAL. A shared destination publishes peer and slave copies of the tree.
- * The original subtree moves intact; allocations finish before commit.
+ * EINVAL. A shared destination publishes peer and slave copies of the tree
+ * across eligible graphs. The original subtree moves intact; allocations
+ * finish before commit.
  */
 int vfs_mount_move(struct vfs_namespace *ns,const struct vfs_path *source,
                     const struct vfs_path *target);
@@ -651,16 +657,17 @@ int vfs_mount_move(struct vfs_namespace *ns,const struct vfs_path *source,
  * @param path The caller's sole external path to the mounted root.
  * @return Zero or negative errno. The origin must have no child mounts; a
  * receiver with unrelated children is skipped, except root covers that can be
- * reparented. Other held paths on selected mounts keep the entire operation
- * busy. Success does not consume the caller's path.
+ * reparented. Other held paths on selected mounts in any namespace keep the
+ * entire operation busy. Success does not consume the caller's path.
  */
 int vfs_mount_unmount(struct vfs_namespace *ns,const struct vfs_path *path);
 /** @brief Lazily disconnect a subtree and eligible propagated attachments.
  * @param ns Borrowed namespace under execution ownership.
  * @param path Retained visible root of a mount, not the namespace anchor.
  * @return Zero or negative errno. Receivers with unrelated children stay,
- * except root covers that can be reparented. Held paths remain usable and
- * final cleanup is deferred. No allocations or synchronous backend flush.
+ * except root covers that can be reparented. The whole batch spans eligible
+ * namespaces. Held paths remain usable and final cleanup is deferred. No
+ * allocations or synchronous backend flush.
  */
 int vfs_mount_unmount_lazy(struct vfs_namespace *ns,const struct vfs_path *path);
 /** @brief Prepare retained directory-name changes before a backend rename.

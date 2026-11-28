@@ -8,7 +8,10 @@
 static struct vfs_mount *retired_mounts,**retired_tail=&retired_mounts;
 static uint64_t retired_count;
 static bool reclaim_active;
-static uint64_t next_mount_id=1;
+static uint64_t next_mount_id=1,next_peer_id=1;
+/* Only published shared/slave attachments participate, in any namespace.
+ * The kernel execution writer serializes every mutation and teardown. */
+static struct vfs_mount *propagation_mounts;
 
 /** @brief Append one detached, rootless mount to the execution-owned FIFO.
  * @param mount Privately owned final mount, not already queued; next is unused.
@@ -228,6 +231,11 @@ int vfs_path_anonymous(struct vfs_mount *mount,const struct storage_node *node,s
  */
 uint64_t vfs_mount_next_id(void) {return next_mount_id;}
 
+/** @brief Observe the next globally unique peer group ID without reserving it.
+ * @return Next unassigned group or zero when exhausted; execution-owned.
+ */
+uint64_t vfs_mount_next_peer_id(void) {return next_peer_id;}
+
 /** @brief Retain an unpublished mount as the permanent namespace anchor.
  * @param ns Borrowed empty namespace. @param root Borrowed unpublished root.
  * @return Zero or negative errno, including exhaustion of VFS-wide mount IDs.
@@ -238,7 +246,7 @@ int vfs_namespace_init(struct vfs_namespace *ns,struct vfs_mount *root)
     if(!ns || ns->root || ns->mounts || !root || root->ns || root->point.mount || root->lazy_detached)return -EINVAL;
     if(!next_mount_id)return -EOVERFLOW;
     ++root->references;root->ns=ns;root->id=next_mount_id++;root->next=NULL;
-    ns->root=root;ns->mounts=root;ns->next_peer_id=1;return 0;
+    ns->root=root;ns->mounts=root;return 0;
 }
 
 /** @brief Find the attachment immediately covering an exact retained slot.
@@ -281,21 +289,47 @@ static bool vfs_mount_below(const struct vfs_mount *root,const struct vfs_mount 
     return false;
 }
 
-/** @brief Leave a peer group without orphaning its downstream attachments.
- * @param ns Borrowed execution-owned namespace.
+/** @brief Synchronize one live or departing mount's weak list membership.
+ * @param mount Attachment with updated namespace and propagation fields.
+ * Only shared and slave mounts in a live namespace are registered; no mount
+ * or namespace reference is taken. Requires the VFS execution writer.
+ */
+static void vfs_update_propagation(struct vfs_mount *mount)
+{
+    if(mount->ns && (mount->peer_group || mount->master)) {
+        if(mount->propagation_link)return;
+        mount->propagation_next=propagation_mounts;
+        mount->propagation_link=&propagation_mounts;
+        if(propagation_mounts)propagation_mounts->propagation_link=&mount->propagation_next;
+        propagation_mounts=mount;
+    } else if(mount->propagation_link) {
+        *mount->propagation_link=mount->propagation_next;
+        if(mount->propagation_next)mount->propagation_next->propagation_link=mount->propagation_link;
+        mount->propagation_link=NULL;mount->propagation_next=NULL;
+    }
+}
+
+/** @brief Leave a global peer group without orphaning downstream attachments.
  * @param mount Live departing member (a nonmember is unchanged).
  * @return A live peer, or the old master if no peer remains. If the group
  * survives, its receivers stay with the group; otherwise they inherit its
- * master. These weak edges never pin a mount or a backend.
+ * master. The caller must finish updating the departing mount's membership.
+ * These weak edges never pin a mount or a namespace.
  */
-static struct vfs_mount *vfs_leave_peer_group(struct vfs_namespace *ns,struct vfs_mount *mount)
+static struct vfs_mount *vfs_leave_peer_group(struct vfs_mount *mount)
 {
     struct vfs_mount *upstream=mount->master;
     if(!mount->peer_group)return upstream;
-    for(struct vfs_mount *peer=ns->mounts;peer;peer=peer->next)
-        if(peer!=mount && peer->peer_group==mount->peer_group){upstream=peer;break;}
-    for(struct vfs_mount *other=ns->mounts;other;other=other->next)
-        if(other->master==mount)other->master=upstream;
+    for(struct vfs_mount *peer=propagation_mounts;peer;peer=peer->propagation_next) {
+        if(peer==mount || peer->peer_group!=mount->peer_group)continue;
+        upstream=peer;
+        if(peer->root==mount->root)break;
+    }
+    for(struct vfs_mount *other=propagation_mounts,*next;other;other=next) {
+        next=other->propagation_next;
+        if(other->master!=mount)continue;
+        other->master=upstream;vfs_update_propagation(other);
+    }
     mount->peer_group=0;
     return upstream;
 }
@@ -305,9 +339,10 @@ static struct vfs_mount *vfs_leave_peer_group(struct vfs_namespace *ns,struct vf
  * @param path Retained exact root of the selected live mount.
  * @param flags One propagation selector and optional MS_REC.
  * @return Zero or negative errno. The whole change is validated before
- * editing any mount or advancing the group ID counter. Making a slave retains
- * an upstream group if available; private and unbindable clear the selected
- * attachment's propagation membership.
+ * editing any mount or advancing the global group ID counter. Making a slave
+ * retains an upstream group if available; private and unbindable clear the
+ * selected attachment's propagation membership. All downstream graphs are
+ * relinked before a selected mount loses its group.
  * No allocation, backend callback or access-policy change.
  */
 int vfs_mount_set_propagation(struct vfs_namespace *ns,const struct vfs_path *path,uint64_t flags)
@@ -318,7 +353,7 @@ int vfs_mount_set_propagation(struct vfs_namespace *ns,const struct vfs_path *pa
         return -EINVAL;
     struct vfs_mount *root=path->mount;
     bool recursive=(flags&MS_REC)!=0;
-    uint64_t next=ns->next_peer_id;
+    uint64_t next=next_peer_id;
     if(type==MS_SHARED) {
         for(struct vfs_mount *mount=recursive ? ns->mounts : root;mount;
             mount=recursive ? mount->next : NULL) {
@@ -331,15 +366,16 @@ int vfs_mount_set_propagation(struct vfs_namespace *ns,const struct vfs_path *pa
         mount=recursive ? mount->next : NULL) {
         if(!vfs_mount_below(root,mount))continue;
         if(type==MS_SHARED) {
-            if(!mount->peer_group)mount->peer_group=ns->next_peer_id++;
+            if(!mount->peer_group)mount->peer_group=next_peer_id++;
             mount->unbindable=false;
         } else if(type==MS_SLAVE) {
-            if(mount->peer_group)mount->master=vfs_leave_peer_group(ns,mount);
+            if(mount->peer_group)mount->master=vfs_leave_peer_group(mount);
         } else {
-            vfs_leave_peer_group(ns,mount);
+            vfs_leave_peer_group(mount);
             mount->master=NULL;
             mount->unbindable=type==MS_UNBINDABLE;
         }
+        vfs_update_propagation(mount);
     }
     return 0;
 }
@@ -402,14 +438,16 @@ static void vfs_replace_mountpoint(struct vfs_mount *mount,const struct vfs_path
 }
 
 /** @brief Roll back all staged mounts or publish them together without allocation.
- * @param ns Borrowed execution-owned namespace.
+ * @param snapshot New graph when staging a namespace snapshot, otherwise NULL.
  * @param batch Owned unpublished mounts and tentative ID counters.
  * @param status Nonzero to discard, zero to commit all changes.
  * @return The supplied status. Rollback releases descendants before parents;
- * neither graph nor the ID cursors change on error. At commit, rehang
- * any existing receiver stack on its newly inserted mount's root.
+ * no graph or ID cursor changes on error. At commit, publish in reverse
+ * staging order so a new child can inherit its parent's namespace, or use
+ * the supplied snapshot namespace for the entire tree. Rehang existing
+ * receiver stacks on their newly inserted mount roots.
  */
-static int vfs_finish_mount_batch(struct vfs_namespace *ns,struct vfs_mount_batch *batch,int status)
+static int vfs_finish_mount_batch(struct vfs_namespace *snapshot,struct vfs_mount_batch *batch,int status)
 {
     if(status) {
         while(batch->pending) {
@@ -418,9 +456,16 @@ static int vfs_finish_mount_batch(struct vfs_namespace *ns,struct vfs_mount_batc
         }
         return status;
     }
-    struct vfs_mount **tail=&batch->pending;
-    for(;*tail;tail=&(*tail)->next) {
-        struct vfs_mount *mount=*tail;mount->ns=ns;
+    struct vfs_mount *ordered=NULL;
+    while(batch->pending) {
+        struct vfs_mount *mount=batch->pending;batch->pending=mount->next;
+        mount->next=ordered;ordered=mount;
+    }
+    while(ordered) {
+        struct vfs_mount *mount=ordered;ordered=mount->next;
+        struct vfs_namespace *ns=snapshot ? snapshot : mount->point.mount->ns;
+        mount->ns=ns;mount->next=ns->mounts;ns->mounts=mount;
+        vfs_update_propagation(mount);
         if(mount->staged_cover) {
             struct vfs_path root={mount,mount->root};
             vfs_replace_mountpoint(mount->staged_cover,&root);
@@ -428,8 +473,7 @@ static int vfs_finish_mount_batch(struct vfs_namespace *ns,struct vfs_mount_batc
         }
         if(!mount->notify_link && vfs_notify_mount_created)vfs_notify_mount_created(mount);
     }
-    if(batch->pending){*tail=ns->mounts;ns->mounts=batch->pending;}
-    next_mount_id=batch->next_id;ns->next_peer_id=batch->next_peer_id;
+    next_mount_id=batch->next_id;next_peer_id=batch->next_peer_id;
     return 0;
 }
 
@@ -480,8 +524,9 @@ static void vfs_snapshot_rebind(struct vfs_path *path,struct vfs_mount *copy)
  * @param root Optional owned task root to rebind, empty or detached allowed.
  * @param cwd Optional owned working directory to rebind, empty or detached allowed.
  * @return Zero or negative errno before publishing any change. Copies retain
- * the native backing, not intermediate attachment references. Topology and
- * weak propagation edges are translated only after every allocation succeeds.
+ * the native backing, not intermediate attachment references. Topology is
+ * translated and the copies join their original peers and upstream groups
+ * only after every allocation succeeds.
  */
 int vfs_namespace_snapshot(struct vfs_namespace *dest,const struct vfs_namespace *source,
                            struct vfs_path *root,struct vfs_path *cwd)
@@ -492,7 +537,7 @@ int vfs_namespace_snapshot(struct vfs_namespace *dest,const struct vfs_namespace
     if(!rc)rc=vfs_snapshot_path_check(source,cwd);
     if(rc)return rc;
 
-    struct vfs_mount_batch batch={.next_id=next_mount_id,.next_peer_id=source->next_peer_id};
+    struct vfs_mount_batch batch={.next_id=next_mount_id,.next_peer_id=next_peer_id};
     struct vfs_mount **tail=&batch.pending;
     for(struct vfs_mount *mount=source->mounts;mount;mount=mount->next) {
         if(!batch.next_id){rc=-EOVERFLOW;break;}
@@ -515,7 +560,7 @@ int vfs_namespace_snapshot(struct vfs_namespace *dest,const struct vfs_namespace
         copy->peer_group=mount->peer_group;
         copy->unbindable=mount->unbindable;
         copy->propagation_copy=mount->propagation_copy;
-        copy->master=vfs_snapshot_mount(source->mounts,batch.pending,mount->master);
+        copy->master=mount->master;
         struct vfs_path point={vfs_snapshot_mount(source->mounts,batch.pending,mount->point.mount),
                                mount->point.dentry};
         vfs_path_get(&point,&copy->point);
@@ -566,9 +611,40 @@ static bool vfs_dentry_below(const struct vfs_dentry *dentry,const struct vfs_de
     return false;
 }
 
+/** @brief Check whether a live mount root lies under a retained viewing path.
+ * @param mount Borrowed attachment in the viewing root's namespace.
+ * @param root Borrowed viewing boundary, which may be inside a mount.
+ * @return Whether retained parent and dentry edges reach the boundary.
+ * Does not replay paths or follow overmounts.
+ */
+static bool vfs_mount_under_root(const struct vfs_mount *mount,const struct vfs_path *root)
+{
+    const struct vfs_dentry *dentry=mount->root;
+    for(;mount!=root->mount;mount=mount->point.mount) {
+        if(!mount->point.mount || !vfs_dentry_below(dentry,mount->root))return false;
+        dentry=mount->point.dentry;
+    }
+    return vfs_dentry_below(dentry,root->dentry);
+}
+
+/** @brief Find the closest upstream peer group with a mount in this view.
+ * @param mount Borrowed live attachment in the viewing namespace.
+ * @param root Retained root of the mount table view.
+ * @return Global group ID, even if the master itself is abroad, or zero if
+ * no upstream member lies within the view. Requires VFS execution ownership.
+ */
+uint64_t vfs_mount_dominating_group(const struct vfs_mount *mount,const struct vfs_path *root)
+{
+    for(const struct vfs_mount *master=mount->master;master;master=master->master)
+        for(const struct vfs_mount *peer=propagation_mounts;peer;peer=peer->propagation_next)
+            if(peer->peer_group==master->peer_group && peer->ns==mount->ns && vfs_mount_under_root(peer,root))
+                return master->peer_group;
+    return 0;
+}
+
 /** @brief Measure the downward propagation distance from a shared origin.
  * @param origin Borrowed attachment sending the event.
- * @param receiver Borrowed candidate attachment in the same namespace.
+ * @param receiver Borrowed live candidate attachment in any namespace.
  * @param depth Receives zero for peers, positive for downstream groups.
  * @return True for a peer or downstream receiver, including origin itself
  * if shared. Following upstream edges cannot route an event back upstream.
@@ -598,7 +674,7 @@ static struct vfs_mount *vfs_staged_peer(const struct vfs_mount_batch *batch,
     if(receiver->peer_group==target->mount->peer_group)return origin;
     for(struct vfs_mount *mount=batch->pending;mount;mount=mount->next) {
         const struct vfs_mount *parent=mount->point.mount;
-        if(mount->point.dentry==target->dentry && parent->ns==receiver->ns &&
+        if(mount->point.dentry==target->dentry && parent->ns &&
            parent->peer_group==receiver->peer_group)return mount;
     }
     return NULL;
@@ -678,8 +754,7 @@ static int vfs_stage_bind_tree(struct vfs_mount_batch *batch,const struct vfs_pa
     }
 }
 
-/** @brief Stage the peers and downstream receivers of one mount tree.
- * @param ns Borrowed execution-owned namespace; live inventory stays fixed.
+/** @brief Stage the peers and downstream receivers in all live namespaces.
  * @param batch Owns all prepared replicas and, for an attach or bind, the origin.
  * @param origin Borrowed event root, live at its old location for a move.
  * @param target Exact destination for the event root.
@@ -690,13 +765,13 @@ static int vfs_stage_bind_tree(struct vfs_mount_batch *batch,const struct vfs_pa
  * does not block eligible descendants from receiving the event. An existing
  * cover is reparented only at commit so it remains visible above the copy.
  */
-static int vfs_stage_propagation(struct vfs_namespace *ns,struct vfs_mount_batch *batch,
+static int vfs_stage_propagation(struct vfs_mount_batch *batch,
                                  struct vfs_mount *origin,const struct vfs_path *target,bool recursive)
 {
     if(!target->mount->peer_group)return 0;
     for(uint64_t level=0;;++level) {
         bool deeper=false;
-        for(struct vfs_mount *peer=ns->mounts;peer;peer=peer->next) {
+        for(struct vfs_mount *peer=propagation_mounts;peer;peer=peer->propagation_next) {
             uint64_t depth;
             if(peer==target->mount || !vfs_propagation_depth(target->mount,peer,&depth) ||
                !vfs_dentry_below(target->dentry,peer->root))continue;
@@ -712,11 +787,11 @@ static int vfs_stage_propagation(struct vfs_namespace *ns,struct vfs_mount_batch
             if(!prior)return -EINVAL;
             struct vfs_path view={prior,prior->root};
             struct vfs_mount *copy;
-            struct vfs_mount *inventory=prior->ns ? ns->mounts : batch->pending;
+            struct vfs_mount *inventory=prior->ns ? prior->ns->mounts : batch->pending;
             int rc=vfs_stage_bind_tree(batch,&view,&point,inventory,recursive,peer->peer_group!=0,
                                         kind,&copy);
             if(rc)return rc;
-            struct vfs_mount *cover=vfs_covering(ns,&point);
+            struct vfs_mount *cover=vfs_covering(peer->ns,&point);
             if(cover!=origin)copy->staged_cover=cover;
         }
         if(!deeper)return 0;
@@ -738,7 +813,7 @@ int vfs_mount_attach(struct vfs_namespace *ns,struct vfs_mount *mount,const stru
     if(target->dentry->disconnected)return -ENOENT;
     if(mount->ns || mount->point.mount || mount->lazy_detached || vfs_covering(ns,target))return -EBUSY;
     if(!next_mount_id)return -EOVERFLOW;
-    struct vfs_mount_batch batch={.next_id=next_mount_id,.next_peer_id=ns->next_peer_id};
+    struct vfs_mount_batch batch={.next_id=next_mount_id,.next_peer_id=next_peer_id};
     uint64_t old_id=mount->id,old_group=mount->peer_group;
     if(target->mount->peer_group) {
         if(!batch.next_peer_id)return -EOVERFLOW;
@@ -746,8 +821,8 @@ int vfs_mount_attach(struct vfs_namespace *ns,struct vfs_mount *mount,const stru
     }
     ++mount->references;
     vfs_stage_mount(&batch,mount,target);
-    int rc=vfs_stage_propagation(ns,&batch,mount,target,false);
-    rc=vfs_finish_mount_batch(ns,&batch,rc);
+    int rc=vfs_stage_propagation(&batch,mount,target,false);
+    rc=vfs_finish_mount_batch(NULL,&batch,rc);
     if(rc){mount->id=old_id;mount->peer_group=old_group;}
     return rc;
 }
@@ -769,12 +844,12 @@ static int vfs_bind_tree(struct vfs_namespace *ns,const struct vfs_path *source,
     if(source->dentry->disconnected || target->dentry->disconnected)return -ENOENT;
     if(vfs_covering(ns,target))return -EBUSY;
 
-    struct vfs_mount_batch batch={.next_id=next_mount_id,.next_peer_id=ns->next_peer_id};
+    struct vfs_mount_batch batch={.next_id=next_mount_id,.next_peer_id=next_peer_id};
     struct vfs_mount *first;
     bool shared=target->mount->peer_group!=0;
     int rc=vfs_stage_bind_tree(&batch,source,target,ns->mounts,recursive,shared,VFS_COPY_BIND,&first);
-    if(!rc)rc=vfs_stage_propagation(ns,&batch,first,target,recursive);
-    return vfs_finish_mount_batch(ns,&batch,rc);
+    if(!rc)rc=vfs_stage_propagation(&batch,first,target,recursive);
+    return vfs_finish_mount_batch(NULL,&batch,rc);
 }
 
 /** @brief Publish one directory view without copying submounts.
@@ -811,21 +886,21 @@ static int vfs_move_into_shared(struct vfs_namespace *ns,struct vfs_mount *origi
     for(struct vfs_mount *mount=ns->mounts;mount;mount=mount->next)
         if(mount->unbindable && vfs_mount_below(origin,mount))return -EINVAL;
 
-    struct vfs_mount_batch batch={.next_id=next_mount_id,.next_peer_id=ns->next_peer_id};
+    struct vfs_mount_batch batch={.next_id=next_mount_id,.next_peer_id=next_peer_id};
     int rc=0;
     for(struct vfs_mount *mount=ns->mounts;mount;mount=mount->next) {
         if(mount->peer_group || !vfs_mount_below(origin,mount))continue;
         if(!batch.next_peer_id){rc=-EOVERFLOW;break;}
         mount->staged_peer_group=batch.next_peer_id++;
     }
-    if(!rc)rc=vfs_stage_propagation(ns,&batch,origin,target,true);
+    if(!rc)rc=vfs_stage_propagation(&batch,origin,target,true);
     for(struct vfs_mount *mount=ns->mounts;mount;mount=mount->next) {
         if(!mount->staged_peer_group)continue;
-        if(!rc)mount->peer_group=mount->staged_peer_group;
+        if(!rc){mount->peer_group=mount->staged_peer_group;vfs_update_propagation(mount);}
         mount->staged_peer_group=0;
     }
     if(!rc)vfs_replace_mountpoint(origin,target);
-    return vfs_finish_mount_batch(ns,&batch,rc);
+    return vfs_finish_mount_batch(NULL,&batch,rc);
 }
 
 /** @brief Relocate a mount tree intact, propagating it under a shared parent.
@@ -853,20 +928,26 @@ int vfs_mount_move(struct vfs_namespace *ns,const struct vfs_path *source,const 
     vfs_replace_mountpoint(mount,target);return 0;
 }
 
-/** @brief Disconnect a single leaf and relink its propagation receivers.
- * @param ns Borrowed execution-owned namespace.
- * @param mount Live leaf with no remaining dependents in ns.
+/** @brief Clear a departing mount's membership and repair weak upstream edges.
+ * @param mount Attachment being unlinked under the VFS execution writer.
+ * Does not change its list link or release any references.
  */
-static void vfs_mount_detach(struct vfs_namespace *ns,struct vfs_mount *mount)
+static void vfs_clear_mount_membership(struct vfs_mount *mount)
 {
-    vfs_leave_peer_group(ns,mount);
-    struct vfs_mount **link=&ns->mounts;
-    while(*link && *link!=mount)link=&(*link)->next;
-    if(*link)*link=mount->next;
-    struct vfs_path old=mount->point;mount->point=(struct vfs_path){0};
-    mount->ns=NULL;mount->next=NULL;mount->master=NULL;mount->unbindable=false;
-    mount->propagation_copy=false;
-    vfs_path_put(&old);vfs_mount_put(mount);
+    vfs_leave_peer_group(mount);
+    mount->ns=NULL;mount->master=NULL;mount->unbindable=false;mount->propagation_copy=false;
+    vfs_update_propagation(mount);
+}
+
+/** @brief Unlink one live mount without dropping its retained paths.
+ * @param mount Required live member of its namespace list; writer-owned.
+ */
+static void vfs_unlink_mount(struct vfs_mount *mount)
+{
+    struct vfs_mount **link=&mount->ns->mounts;
+    while(*link!=mount)link=&(*link)->next;
+    *link=mount->next;mount->next=NULL;
+    vfs_clear_mount_membership(mount);
 }
 
 /** @brief Identify a surviving cover that can be lifted out of an unmount batch.
@@ -880,79 +961,96 @@ static bool vfs_removable_cover_edge(const struct vfs_mount *mount)
     return parent && parent->propagation_copy && mount->point.dentry==parent->root;
 }
 
-/** @brief Mark origin mounts and the matching slots of propagation receivers.
+/** @brief Add a mount to the current unmount batch once.
+ * @param pending Address of the batch head. @param mount Borrowed live mount.
+ * Only scratch fields change; no lookup or allocation.
+ */
+static void vfs_select_unmount(struct vfs_mount **pending,struct vfs_mount *mount)
+{
+    if(mount->unmount_selected)return;
+    mount->unmount_selected=true;mount->unmount_next=*pending;*pending=mount;
+}
+
+/** @brief Mark origin mounts and their exact counterparts in every graph.
  * @param ns Borrowed namespace under execution ownership.
  * @param root Root of the requested unmount.
  * @param subtree True to send events for the entire original subtree.
+ * @return Intrusive list of candidates; clear all scratch before returning
+ * to the caller. Matching uses parents' groups and retained dentry identity.
  * The parents' peer groups and downstream edges determine delivery. A receiver
  * with an unrelated child stays, except a root cover that can be lifted.
  */
-static void vfs_select_unmounts(struct vfs_namespace *ns,struct vfs_mount *root,bool subtree)
+static struct vfs_mount *vfs_select_unmounts(struct vfs_namespace *ns,struct vfs_mount *root,bool subtree)
 {
-    bool propagated=false;
+    struct vfs_mount *pending=NULL;
     for(struct vfs_mount *event=subtree ? ns->mounts : root;event;
         event=subtree ? event->next : NULL) {
         if(subtree && !vfs_mount_below(root,event))continue;
-        event->unmount_selected=true;
+        vfs_select_unmount(&pending,event);
         struct vfs_mount *parent=event->point.mount;
         if(!parent || !parent->peer_group)continue;
-        for(struct vfs_mount *receiver=ns->mounts;receiver;receiver=receiver->next) {
-            const struct vfs_path *point=&receiver->point;
+        for(struct vfs_mount *receiver=propagation_mounts;receiver;receiver=receiver->propagation_next) {
             uint64_t depth;
-            if(point->mount && point->mount!=parent && point->dentry==event->point.dentry &&
-               vfs_propagation_depth(parent,point->mount,&depth)) {
-                receiver->unmount_selected=true;propagated=true;
+            if(receiver==parent || !vfs_propagation_depth(parent,receiver,&depth))continue;
+            struct vfs_path point={receiver,event->point.dentry};
+            struct vfs_mount *cover=vfs_covering(receiver->ns,&point);
+            if(cover)vfs_select_unmount(&pending,cover);
+        }
+    }
+
+    /* A veto walks upwards immediately, so it also handles a parent that was
+     * visited earlier in the batch. A root cover stops the veto at its edge. */
+    for(struct vfs_mount *mount=pending;mount;mount=mount->unmount_next) {
+        if(!mount->unmount_selected)continue;
+        for(struct vfs_mount *child=mount->ns->mounts;child;child=child->next) {
+            if(child->point.mount!=mount || child->unmount_selected || vfs_removable_cover_edge(child))continue;
+            for(struct vfs_mount *parent=mount;parent && parent->unmount_selected;parent=parent->point.mount) {
+                parent->unmount_selected=false;
+                if(vfs_removable_cover_edge(parent))break;
             }
+            break;
         }
     }
-    if(propagated) {
-        for(struct vfs_mount *child=ns->mounts;child;child=child->next) {
-            if(child->unmount_selected)continue;
-            struct vfs_mount *parent=child->point.mount;
-            if(!vfs_removable_cover_edge(child))
-                while(parent && parent->unmount_selected) {
-                    parent->unmount_selected=false;
-                    if(vfs_removable_cover_edge(parent))break;
-                    parent=parent->point.mount;
-                }
-        }
-        for(struct vfs_mount *mount=ns->mounts;mount;mount=mount->next) {
-            mount->lift_cover=!mount->unmount_selected && vfs_removable_cover_edge(mount) &&
-                mount->point.mount->unmount_selected;
-        }
-    }
+    return pending;
 }
 
 /** @brief Reject busy mounts before changing any member of an unmount batch.
- * @param ns Borrowed execution-owned namespace with selected mounts marked.
+ * @param pending Borrowed candidates across live graphs, including vetoes.
  * @param root Origin mount with the caller's lookup reference.
  * @return Zero or negative busy/provider errno. Backing lifetime pins and
  * edges disappearing or being reparented in this batch are not external path
  * references. A regular bind outside the batch still pins its source as before.
  */
-static int vfs_unmount_preflight(const struct vfs_namespace *ns,const struct vfs_mount *root)
+static int vfs_unmount_preflight(const struct vfs_mount *pending,const struct vfs_mount *root)
 {
-    for(struct vfs_mount *mount=ns->mounts;mount;mount=mount->next) {
+    for(const struct vfs_mount *mount=pending;mount;mount=mount->unmount_next) {
         if(!mount->unmount_selected)continue;
         uint64_t expected=1+(mount==root)+mount->propagation_pins;
-        struct vfs_mount *backing=mount->propagation_backing ? mount->bind_source.mount : mount;
+        for(const struct vfs_mount *child=mount->ns->mounts;child;child=child->next)
+            if(child->point.mount==mount && (child->unmount_selected || vfs_removable_cover_edge(child)))++expected;
+        for(const struct vfs_mount *other=pending;other;other=other->unmount_next)
+            if(other->unmount_selected && other->bind_source.mount==mount && !other->propagation_backing)++expected;
+        if(mount->references!=expected)return -EBUSY;
+    }
+
+    /* Check each final backend once, counting the selected lifetime views in
+     * all namespaces. The native attachment may already be detached. */
+    for(const struct vfs_mount *mount=pending;mount;mount=mount->unmount_next) {
+        if(!mount->unmount_selected)continue;
+        const struct vfs_mount *backing=mount->propagation_backing ? mount->bind_source.mount : mount;
+        if(!backing->ops->can_unmount)continue;
+        if(mount->propagation_backing ? backing->ns || backing->references!=backing->propagation_pins :
+                                      mount->bind_source.mount!=NULL)continue;
         uint64_t replicas=0;
         bool first_replica=true;
-        for(struct vfs_mount *other=ns->mounts;other;other=other->next) {
-            if((other->unmount_selected || other->lift_cover) && other->point.mount==mount)++expected;
+        for(const struct vfs_mount *other=pending;other;other=other->unmount_next) {
             if(!other->unmount_selected)continue;
-            if(other->bind_source.mount==mount && !other->propagation_backing)++expected;
             if(other->bind_source.mount==backing && other->propagation_backing) {
                 ++replicas;
                 if(other->id<mount->id)first_replica=false;
             }
         }
-        if(mount->references!=expected)return -EBUSY;
-        /* Check native backing users once only when the origin and all
-         * backing views are going away. The origin may already be detached. */
-        bool final_check=mount->propagation_backing ? !backing->ns && first_replica &&
-            backing->references==backing->propagation_pins : !mount->bind_source.mount;
-        if(final_check && replicas==backing->propagation_pins && backing->ops->can_unmount) {
+        if((!mount->propagation_backing || first_replica) && replicas==backing->propagation_pins) {
             int rc=backing->ops->can_unmount(backing->context,backing->root->backend_pin);
             if(rc)return rc;
         }
@@ -973,30 +1071,30 @@ static void vfs_release_detached_mounts(struct vfs_mount *detached)
     }
 }
 
-/** @brief Unlink the entire selected graph before dropping retained edges.
- * @param ns Borrowed execution-owned namespace with selected mounts marked.
+/** @brief Commit or discard one cross-namespace unmount batch.
+ * @param pending Intrusive list of live candidates, consumed and cleared.
+ * @param status Nonzero to discard the batch without topology changes.
  * @param lazy True to keep external paths walkable and defer final teardown.
- * Reparent preserved covers and repair weak propagation edges before removing
- * each member. No allocation, and lazy unmount invokes no backend finish.
+ * Reparent preserved covers and repair weak propagation edges in all graphs
+ * before dropping any membership references. No allocation is needed.
  */
-static void vfs_disconnect_unmounts(struct vfs_namespace *ns,bool lazy)
+static void vfs_finish_unmounts(struct vfs_mount *pending,int status,bool lazy)
 {
-    for(struct vfs_mount *mount=ns->mounts;mount;mount=mount->next) {
-        if(!mount->lift_cover)continue;
-        const struct vfs_path *point=&mount->point.mount->point;
+    if(!status)for(struct vfs_mount *mount=pending;mount;mount=mount->unmount_next) {
+        if(!mount->unmount_selected)continue;
+        const struct vfs_path *point=&mount->point;
         while(point->mount->unmount_selected)point=&point->mount->point;
-        vfs_replace_mountpoint(mount,point);
-        mount->lift_cover=false;
+        for(struct vfs_mount *child=mount->ns->mounts;child;child=child->next)
+            if(child->point.mount==mount && !child->unmount_selected && vfs_removable_cover_edge(child))
+                vfs_replace_mountpoint(child,point);
     }
-    struct vfs_mount *detached=NULL,**link=&ns->mounts;
-    while(*link) {
-        struct vfs_mount *mount=*link;
-        if(!mount->unmount_selected){link=&mount->next;continue;}
-        vfs_leave_peer_group(ns,mount);
-        *link=mount->next;mount->next=detached;detached=mount;
-        mount->ns=NULL;mount->lazy_detached=lazy;
-        mount->master=NULL;mount->unbindable=false;
-        mount->unmount_selected=false;mount->propagation_copy=false;
+    struct vfs_mount *detached=NULL;
+    while(pending) {
+        struct vfs_mount *mount=pending;pending=mount->unmount_next;mount->unmount_next=NULL;
+        bool selected=mount->unmount_selected;mount->unmount_selected=false;
+        if(status || !selected)continue;
+        vfs_unlink_mount(mount);
+        mount->lazy_detached=lazy;mount->next=detached;detached=mount;
     }
     vfs_release_detached_mounts(detached);
 }
@@ -1016,11 +1114,9 @@ int vfs_mount_unmount(struct vfs_namespace *ns,const struct vfs_path *path)
     for(struct vfs_mount *child=ns->mounts;child;child=child->next)
         if(child->point.mount==root)return -EBUSY;
 
-    vfs_select_unmounts(ns,root,false);
-    int rc=vfs_unmount_preflight(ns,root);
-    if(!rc)vfs_disconnect_unmounts(ns,false);
-    else for(struct vfs_mount *mount=ns->mounts;mount;mount=mount->next)
-        mount->unmount_selected=mount->lift_cover=false;
+    struct vfs_mount *pending=vfs_select_unmounts(ns,root,false);
+    int rc=vfs_unmount_preflight(pending,root);
+    vfs_finish_unmounts(pending,rc,false);
     return rc;
 }
 
@@ -1036,25 +1132,22 @@ int vfs_mount_unmount_lazy(struct vfs_namespace *ns,const struct vfs_path *path)
     struct vfs_mount *root=path->mount;
     if(root->ns!=ns || path->dentry!=root->root)return -EINVAL;
     if(root==ns->root || !root->point.mount)return -EBUSY;
-    vfs_select_unmounts(ns,root,true);
-    vfs_disconnect_unmounts(ns,true);return 0;
+    vfs_finish_unmounts(vfs_select_unmounts(ns,root,true),0,true);return 0;
 }
 
 /** @brief Retire the complete graph locally, including the namespace anchor.
  * @param ns Last-owner namespace storage, or NULL, under VFS execution.
- * Clears membership and weak propagation links before releasing paths.
+ * Repairs other graphs' weak propagation links before releasing paths.
  * Does not propagate unmount or wait for open objects or backend finish.
  */
 void vfs_namespace_retire(struct vfs_namespace *ns)
 {
     if(!ns)return;
     struct vfs_mount *mounts=ns->mounts;
-    *ns=(struct vfs_namespace){0};
     for(struct vfs_mount *mount=mounts;mount;mount=mount->next) {
-        mount->ns=NULL;mount->lazy_detached=true;
-        mount->master=NULL;mount->peer_group=0;
-        mount->unbindable=false;mount->propagation_copy=false;
+        vfs_clear_mount_membership(mount);mount->lazy_detached=true;
     }
+    *ns=(struct vfs_namespace){0};
     vfs_release_detached_mounts(mounts);
 }
 
@@ -1084,7 +1177,7 @@ int vfs_namespace_destroy(struct vfs_namespace *ns)
             while(child && child->point.mount!=leaf && child->bind_source.mount!=leaf)child=child->next;
             if(!child)break;leaf=child;
         }
-        vfs_mount_detach(ns,leaf);
+        vfs_unlink_mount(leaf);vfs_release_detached_mounts(leaf);
     }
     *ns=(struct vfs_namespace){0};return 0;
 }

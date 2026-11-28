@@ -67,7 +67,7 @@ static void mount_options(struct mount_text *text,uint64_t flags,bool mountinfo,
  * @param text Borrowed bounded stream state. @param workspace Two VFS_PATH_MAX buffers.
  * @return Zero, hidden-root success or negative path-format errno. No
  * allocation/I/O/ownership change; access flags and optional propagation
- * tags are read from their actual owners.
+ * tags are read from their actual owners and scoped to the viewing root.
  */
 static int mount_line(const struct vfs_namespace *ns,const struct vfs_path *root,
                          const struct vfs_mount *mount,bool info,struct mount_text *text,char *workspace)
@@ -100,7 +100,11 @@ static int mount_line(const struct vfs_namespace *ns,const struct vfs_path *root
             mount_emit(text," shared:");mount_number(text,mount->peer_group);
         } else if(mount->unbindable)mount_emit(text," unbindable");
         if(mount->master) {
-            mount_emit(text," master:");mount_number(text,mount->master->peer_group);
+            uint64_t master=mount->master->peer_group,dominant=vfs_mount_dominating_group(mount,root);
+            mount_emit(text," master:");mount_number(text,master);
+            if(dominant && dominant!=master) {
+                mount_emit(text," propagate_from:");mount_number(text,dominant);
+            }
         }
         mount_emit(text," - ");mount_emit(text,filesystem);mount_emit(text," ");
         mount_field(text,source);mount_emit(text," ");mount_options(text,vfs_super_flags(mount),true,true);mount_emit(text,"\n");
