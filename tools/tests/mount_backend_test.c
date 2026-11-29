@@ -1577,9 +1577,20 @@ static void initial_namespace(void)
 
 /* Only these two factory boundaries use independent RAM roots in this storage
  * bootstrap fixture. The procfs/inventory suites exercise the real providers;
- * this test composes the real root/devfs/volume/shm builder and its rollback. */
+ * this test composes the real root/devtmpfs/volume/shm builder and rollback. */
 static bool initial_sysfs_error;
 static char proc_fixture_options[128];
+static struct storage_volume *boot_device_volume;
+/** @brief Check boot rollback retires every temporary runtime instance.
+ * @return None. The shared device backing retains exactly one private mount.
+ */
+static void initial_runtime_retired(void)
+{
+    assert(boot_device_volume && boot_device_volume->vfs_mounts==1);
+    for(uint32_t id=STORAGE_RUNTIME_TMPFS_FIRST;id<=STORAGE_RUNTIME_TMPFS_LAST;++id)
+        assert(storage_mounted_volume(id)==
+            (id==boot_device_volume->volume_id ? boot_device_volume : NULL));
+}
 /** @brief Validate the proc options used by this constructor-boundary fixture. */
 int proc_validate_mount_options(const char *options)
 {
@@ -1663,7 +1674,7 @@ static void initial_root_access_policy(void)
             }
         }
         vfs_path_put(&file);vfs_path_put(&root);assert(!vfs_namespace_destroy(ns));
-        assert(!storage_mounted_volume(STORAGE_RUNTIME_TMPFS_FIRST));
+        initial_runtime_retired();
     }
     g_volumes[0].mount_flags=saved_flags;g_volumes[0].fs_ops=saved_ops;
     g_volumes[0].read_only_reason=saved_readonly;test_wall_seconds=saved_clock;
@@ -1671,7 +1682,7 @@ static void initial_root_access_policy(void)
     puts("PASS boot root default relatime, explicit noatime/strictatime, statfs, cross-second reads and unchanged volume flags");
 }
 
-/** @brief Verify boot assembly can mount and roll back shm with every disk slot occupied.
+/** @brief Verify writable boot devices and rollback with every disk slot occupied.
  * @param rootfs Borrowed base tmpfs for the boot mountpoints.
  */
 static void production_initial_namespace(struct tmpfs_super *rootfs)
@@ -1692,7 +1703,8 @@ static void production_initial_namespace(struct tmpfs_super *rootfs)
 
     initial_sysfs_error=true;
     assert(storage_namespace_bootstrap()==-EIO && !vfs_system_namespace());
-    assert(!storage_mounted_volume(STORAGE_RUNTIME_TMPFS_FIRST));initial_sysfs_error=false;
+    boot_device_volume=storage_mounted_volume(STORAGE_RUNTIME_TMPFS_FIRST);
+    initial_runtime_retired();initial_sysfs_error=false;
     bool success=false;
     for(int budget=0;budget<80;++budget) {
         test_fail_heap_after=budget;int rc=storage_namespace_bootstrap();test_fail_heap_after=-1;
@@ -1711,8 +1723,31 @@ static void production_initial_namespace(struct tmpfs_super *rootfs)
             assert(!vfs_path_lookup(ns,&root,&root,"/mnt",0,&alias_point));
             assert(!storage_create_vfs_mount(&g_volumes[2],NULL,&alias_mount));
             assert(!vfs_mount_attach(ns,alias_mount,&alias_point));vfs_mount_put(alias_mount);vfs_path_put(&alias_point);
+            struct vfs_path devices={0},journal_link={0};
+            struct reliefos_permissions link_mode={0777,0,0};
+            const char *journal_target="/run/systemd/journal/dev-log";
+            assert(!vfs_path_lookup(ns,&root,&root,"/dev",0,&devices));
+            assert(!strcmp(devices.mount->filesystem,"devtmpfs"));
+            assert(vfs_path_context(&devices)==boot_device_volume);
+            assert(!(vfs_path_mount_flags(&devices)&MS_RDONLY));
+            assert(!vfs_path_create_node(&devices,"log",LINUX_S_IFLNK,&link_mode,
+                journal_target,&journal_link));
+            char target[64]={0};size_t target_length=0;
+            assert(!vfs_path_readlink(&journal_link,target,sizeof(target),&target_length));
+            assert(target_length==strlen(journal_target) && !memcmp(target,journal_target,target_length));
+            struct vfs_mount *device_alias=NULL;struct vfs_path alias_root={0},alias_link={0};
+            assert(!devtmpfs_create_vfs_mount(NULL,0,NULL,&device_alias));
+            assert(!vfs_mount_detached_root(device_alias,&alias_root));vfs_mount_put(device_alias);
+            assert(!vfs_path_lookup_child(&alias_root,"log",&alias_link));
+            assert(vfs_path_same_inode(&journal_link,&alias_link));
+            vfs_path_put(&alias_link);vfs_path_put(&alias_root);
+            assert(!vfs_path_remove(ns,&journal_link,false));
+            vfs_path_put(&journal_link);vfs_path_put(&devices);
             assert(!vfs_path_lookup(ns,&root,&root,"/dev/null",0,&node));
-            assert(vfs_path_node(&node)->first_cluster==STORAGE_DEV_KIND_NULL);vfs_path_put(&node);
+            struct linux_stat_abi device_status;
+            assert(!vfs_path_stat(&node,&device_status));
+            assert((device_status.st_mode&LINUX_S_IFMT)==LINUX_S_IFCHR && device_status.st_rdev==0x103);
+            vfs_path_put(&node);
             assert(!vfs_path_lookup(ns,&root,&root,"/proc",0,&node));assert(vfs_path_node(&node)->volume_id==4);vfs_path_put(&node);
             assert(!vfs_path_lookup(ns,&root,&root,"/sys",0,&node));assert(vfs_path_node(&node)->volume_id==5);vfs_path_put(&node);
             assert(!vfs_path_lookup(ns,&root,&root,"/mnt/new",0,&node));assert(vfs_path_node(&node)->volume_id==2);vfs_path_put(&node);
@@ -1738,7 +1773,7 @@ static void production_initial_namespace(struct tmpfs_super *rootfs)
             assert(!vfs_namespace_destroy(ns));
             assert(!storage_mounted_volume(shm_id));success=true;
         }
-        assert(!storage_mounted_volume(STORAGE_RUNTIME_TMPFS_FIRST));
+        initial_runtime_retired();
         for(unsigned slot=STORAGE_VOLUME_DYNAMIC_FIRST;slot<STORAGE_MAX_VOLUMES;++slot)
             assert(g_volumes[slot].ready);
         for(unsigned slot=0;slot<STORAGE_MAX_VOLUMES;++slot)assert(!storage_inode_volume_busy(slot));
@@ -1748,7 +1783,7 @@ static void production_initial_namespace(struct tmpfs_super *rootfs)
     for(unsigned slot=STORAGE_VOLUME_DYNAMIC_FIRST;slot<STORAGE_MAX_VOLUMES;++slot) {
         tmpfs_destroy(g_volumes[slot].tmpfs);g_volumes[slot]=(struct storage_volume){0};
     }
-    puts("PASS storage initial namespace adapter: explicit root/devfs/providers/volume/shm, sticky volatile storage,80 allocation budgets and failed-provider rollback");
+    puts("PASS storage initial namespace adapter: shared writable devtmpfs, journal symlink, device identity, sticky shm,80 allocation budgets and failed-provider rollback");
 }
 
 #include "mount_fixture_ops.h"
@@ -2180,7 +2215,7 @@ static void initial_disk_root_access(struct vfs_namespace *existing,struct stora
     assert(volume->mount_flags==original_flags);
     assert(vfs_path_mount_flags(&existing_root)==existing_policy);vfs_path_put(&existing_root);
     vfs_path_put(&file);vfs_path_put(&root);assert(!vfs_namespace_destroy(ns));
-    assert(!storage_mounted_volume(STORAGE_RUNTIME_TMPFS_FIRST));
+    initial_runtime_retired();
     for(unsigned slot=4;slot<=5;++slot) {
         assert(g_volumes[slot].ready && g_volumes[slot].tmpfs && !storage_inode_volume_busy(slot));
         tmpfs_destroy(g_volumes[slot].tmpfs);g_volumes[slot]=(struct storage_volume){0};
@@ -5107,8 +5142,8 @@ int main(int argc,char **argv)
     if(argc==3)ext_family(argv[1],argv[2]);
     if(argc==2)iso_filesystem(argv[1]);
     if(argc==4)cluster_filesystem(argv[1],argv[2],!strcmp(argv[3],"exfat"));
-    /* devtmpfs retains a private backing reference for the kernel lifetime.
-     * Run it after the tests which assert full runtime tmpfs retirement. */
+    /* The boot device backing survives namespace teardown. Further mounts
+     * exercise the same retained filesystem through the ordinary syscall. */
     assert(!tmpfs_new(0,0,"size=0,nr_inodes=0",0,0,&fs));
     g_volumes[0]=(struct storage_volume){.volume_id=0,.kind=STORAGE_VOLUME_ANONYMOUS,
         .ready=true,.filesystem=STORAGE_FILESYSTEM_TMPFS,.fs_ops=&storage_tmpfs_ops,.tmpfs=fs};

@@ -40,8 +40,14 @@ static int storage_initial_root(void *context,struct vfs_mount **out)
     if(rc){vfs_mount_put(*out);*out=NULL;}
     return rc;
 }
-static int storage_initial_devfs(void *context,struct vfs_mount **out)
-{(void)context;return devfs_create_vfs_mount(out);}
+/** @brief Attach shared writable device storage before userspace starts.
+ * @param context Unused factory context.
+ * @param out Receives one detached public devtmpfs mount, empty on failure.
+ * @return Zero or negative constructor errno. Exclusive boot execution;
+ * rollback releases this attachment while the private backing survives.
+ */
+static int storage_initial_devtmpfs(void *context,struct vfs_mount **out)
+{(void)context;return devtmpfs_create_vfs_mount("devtmpfs",0,NULL,out);}
 static int storage_initial_procfs(void *context,struct vfs_mount **out)
 {(void)context;return proc_create_vfs_mount(out);}
 static int storage_initial_sysfs(void *context,struct vfs_mount **out)
@@ -64,6 +70,8 @@ static int storage_initial_shm(void *context,struct vfs_mount **out)
  * @return Zero after root/providers/boot attachments and explicit fresh shm
  * are all published, or negative errno after complete assembly rollback. A
  * failed constructor/attachment never publishes a partial system namespace.
+ * The shared writable devtmpfs backing survives rollback and later public
+ * unmounts; the sticky shm attachment has its own temporary lifetime.
  * The caller owns exclusive boot execution; no graph/module lock spans I/O.
  * Reserved ESP identity and ready optical instances define initial roles.
  * Skip optical attachments when their mountpoint parent is absent; the
@@ -75,7 +83,7 @@ int storage_namespace_bootstrap(void)
     if(vfs_system_namespace())return -EBUSY;
     if(!g_volumes[0].ready)return -ENODEV;
     struct vfs_boot_mount mounts[STORAGE_MAX_VOLUMES+3]={
-        {.target="/dev",.create=storage_initial_devfs},
+        {.target="/dev",.create=storage_initial_devtmpfs},
         {.target="/proc",.create=storage_initial_procfs},
         {.target="/sys",.create=storage_initial_sysfs}
     };

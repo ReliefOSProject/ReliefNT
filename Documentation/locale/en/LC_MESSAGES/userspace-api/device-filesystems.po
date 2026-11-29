@@ -53,6 +53,9 @@ msgstr ""
 "VFS permission checks. Device opens are dispatched to drivers by inode "
 "type and ``st_rdev``; a ``nodev`` mount rejects device opens."
 
+msgid "内核在启动用户态之前将共享可写 devtmpfs 挂到初始命名空间的 ``/dev``， 因此 PID 1 可以创建 ``/dev/log`` 等符号链接。``/dev/shm`` 使用独立的 tmpfs 挂载，根目录归 root，权限为 ``01777``。初始命名空间组装失败时， 公开挂载与独立 shm 一并撤回，共享 devtmpfs 的私有 backing 继续保留。"
+msgstr "The kernel mounts shared writable devtmpfs at ``/dev`` in the initial namespace before starting userspace, allowing PID 1 to create symlinks such as ``/dev/log``. ``/dev/shm`` uses a separate tmpfs mount with a root-owned directory and mode ``01777``. If initial namespace assembly fails, the public mounts and independent shm are rolled back while the private backing of shared devtmpfs survives."
+
 msgid "设备生命周期"
 msgstr "Device lifecycle"
 
