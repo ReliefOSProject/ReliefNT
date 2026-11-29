@@ -14,6 +14,7 @@ static bool swap_replace_passed;
 #endif
 static uint64_t readonly;
 static unsigned allocations;
+static long allocation_budget = -1;
 static unsigned pty_holds;
 static struct linux_timespec fixture_realtime = {100, 123456789};
 /* AF_UNIX cases must not cross into another socket family's backend. */
@@ -84,7 +85,14 @@ int task_pty_import_fd(struct task *task, const struct task_pty_fd *source, uint
     assert(source->pty_id == 7 && pty_holds);
     return 7;
 }
-void *kernel_malloc(size_t size) { void *p = malloc(size); if (p) ++allocations; return p; }
+void *kernel_malloc(size_t size)
+{
+    if (allocation_budget == 0) return NULL;
+    if (allocation_budget > 0) --allocation_budget;
+    void *p = malloc(size);
+    if (p) ++allocations;
+    return p;
+}
 void kernel_free(void *p) { if (p) { assert(allocations); --allocations; free(p); } }
 struct task *sched_current_task(void) { return &current; }
 uint32_t sched_current_pid(void) { return current.pid; }
@@ -267,6 +275,50 @@ static void check_unix_timestamps(void)
     assert(!unix_socket_option(&peers[1], true, SOL_SOCKET, timestamp_old,
                                (uintptr_t)&value, sizeof(value)));
     puts("PASS AF_UNIX timestamps: old/new, PEEK, queued enable, ordering and truncation");
+}
+
+/** @brief Check native-sized stream TX accounting, peek and partial consumption. */
+static void check_unix_stream_outq(void)
+{
+    int32_t count = -1;
+    uintptr_t result = (uintptr_t)&count;
+    assert(!task_socket_ioctl(&endpoints[0], TIOCOUTQ, result) && count == 0);
+    /* Fail the accounting allocation and then the separate credential
+     * allocation. Neither failure may publish bytes or charge the sender. */
+    uint32_t passcred = peers[1].passcred;
+    peers[1].passcred = 1;
+    for (long budget = 0; budget <= 1; ++budget) {
+        allocation_budget = budget;
+        assert(task_socket_write(&endpoints[0], "ab", 2) == -LINUX_ENOMEM);
+        allocation_budget = -1;
+        assert(!task_socket_ioctl(&endpoints[0], TIOCOUTQ, result) && count == 0);
+        assert(!task_socket_poll(&endpoints[1], POLLIN) && !allocations);
+    }
+    peers[1].passcred = passcred;
+    assert(task_socket_write(&endpoints[0], "ab", 2) == 2);
+    assert(!task_socket_ioctl(&endpoints[0], TIOCOUTQ, result) && count > 128);
+    int32_t charged = count;
+    assert(!task_socket_ioctl(&endpoints[1], TIOCOUTQ, result) && count == 0);
+    count = -1;
+    assert(!task_socket_ioctl(&endpoints[0], TIOCOUTQ, result) && count == charged);
+
+    char data;
+    assert(unix_read_data(&endpoints[1], &data, 1, MSG_PEEK, NULL, NULL) == 1 && data == 'a');
+    assert(!task_socket_ioctl(&endpoints[0], TIOCOUTQ, result) && count == charged);
+    assert(task_socket_read(&endpoints[1], &data, 1) == 1 && data == 'a');
+    assert(!task_socket_ioctl(&endpoints[0], TIOCOUTQ, result) && count == charged);
+    assert(task_socket_write(&endpoints[0], "c", 1) == 1);
+    assert(!task_socket_ioctl(&endpoints[0], TIOCOUTQ, result) && count > charged + 128);
+    int32_t second = count - charged;
+    assert(task_socket_read(&endpoints[1], &data, 1) == 1 && data == 'b');
+    assert(!task_socket_ioctl(&endpoints[0], TIOCOUTQ, result) && count == second);
+    assert(task_socket_read(&endpoints[1], &data, 1) == 1 && data == 'c');
+    assert(!task_socket_ioctl(&endpoints[0], TIOCOUTQ, result) && count == 0);
+    assert(task_socket_ioctl(&endpoints[0], TIOCOUTQ, 0) == -LINUX_EFAULT);
+    assert(task_socket_write(&endpoints[0], "", 0) == 0);
+    assert(!task_socket_ioctl(&endpoints[0], TIOCOUTQ, result) && count == 0);
+    assert(!allocations);
+    puts("PASS AF_UNIX stream SIOCOUTQ: pending charge, peek, drain, EFAULT");
 }
 
 int main(void)
@@ -454,6 +506,7 @@ int main(void)
         assert(unix_message_rights(&current, &m, &held, &credential, &explicit) == credential_cases[i].error);
         assert(!held && !allocations);
     }
+    check_unix_stream_outq();
     puts("PASS actual Unix mmsg: packet boundaries, WAITFORONE, blocking resume, length faults, SCM_RIGHTS references/CLOEXEC");
     return 0;
 }

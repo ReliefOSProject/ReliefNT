@@ -610,7 +610,7 @@ short task_socket_poll(const struct task_file *file, short events);
  */
 uint64_t task_socket_event_generation(const struct task_file *file);
 /**
- * @brief Snapshot peer drain progress for write edges on AF_UNIX streams.
+ * @brief Snapshot peer send-buffer retirement or space recovery for UNIX stream edges.
  * @param file Retained socket open file description, or NULL.
  * @return Monotonic transmit wake generation, or zero for other sockets.
  */
@@ -618,9 +618,9 @@ uint64_t task_socket_write_generation(const struct task_file *file);
 /**
  * @brief Handle Unix socket ioctls with native usercopy and error semantics.
  * @param file Retained Unix socket open file description.
- * @param request Linux ioctl number.
- * @param address User result pointer.
- * @return Zero or a negative Linux errno.
+ * @param request FIONREAD, stream SIOCOUTQ (TIOCOUTQ), or FIONBIO.
+ * @param address User pointer to the 32-bit output or input flag.
+ * @return Zero, a negative Linux errno, or a private usercopy retry status.
  */
 int task_socket_ioctl(struct task_file *file, uint64_t request, uint64_t address);
 int64_t syscall_socket_dispatch(uint64_t number, uint64_t a0, uint64_t a1,

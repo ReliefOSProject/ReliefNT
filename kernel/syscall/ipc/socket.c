@@ -50,6 +50,8 @@ extern void page_cache_note_write(uint64_t) __attribute__((weak));
 #define UNIX_SOCKET_RX_CAP 16384u
 #define UNIX_SOCKET_FD_TRANSFER_MAX 253u
 #define UNIX_SOCKET_CMSG_CAP 65536u
+/* Logical send-buffer accounting units for the ring-backed stream. */
+#define UNIX_STREAM_TX_QUANTUM 256u
 
 #ifdef CONFIG_SWAP
 /** @brief Retire this TCP socket's readiness wait before a prerequisite wait.
@@ -115,6 +117,15 @@ struct unix_stream_credentials {
     struct ucred credentials;
 };
 
+/* One record per accepted stream write, owned by the receiver until the last
+ * byte of that segment is consumed. The kernel execution transaction protects
+ * both the ledger and the byte ring. */
+struct unix_stream_tx {
+    struct unix_stream_tx *next;
+    uint64_t end;
+    uint32_t charge;
+};
+
 enum unix_socket_state { UNIX_SOCKET_OPEN = 0, UNIX_SOCKET_LISTEN = 1,
                          UNIX_SOCKET_CONNECTED = 2 };
 
@@ -150,6 +161,8 @@ struct unix_socket {
     uint64_t rx_read;
     uint64_t rx_written;
     uint64_t tx_generation;
+    struct unix_stream_tx *stream_tx_head, *stream_tx_tail;
+    uint32_t stream_tx_charge;
     struct unix_rights *rights;
     struct unix_stream_credentials *cred_head, *cred_tail;
     struct unix_packet *packets;
@@ -494,6 +507,27 @@ static void unix_wake_peer(struct unix_socket *socket)
 }
 
 /**
+ * @brief Retire receive-ring accounting records through a committed position.
+ * @param socket Receiver that owns the queued stream records.
+ * @param limit Inclusive end position; rx_written retires all on close.
+ * @return True if at least one completed send-buffer charge was released.
+ * Caller owns the execution transaction; no user pointers are touched.
+ */
+static bool unix_stream_retire_tx(struct unix_socket *socket, uint64_t limit)
+{
+    bool released = false;
+    while (socket->stream_tx_head && socket->stream_tx_head->end <= limit) {
+        struct unix_stream_tx *entry = socket->stream_tx_head;
+        socket->stream_tx_head = entry->next;
+        socket->stream_tx_charge -= entry->charge;
+        kernel_free(entry);
+        released = true;
+    }
+    if (!socket->stream_tx_head) socket->stream_tx_tail = NULL;
+    return released;
+}
+
+/**
  * @brief Drop one AF_UNIX socket reference and remove its final object safely.
  * @param handle Stable kernel object handle, ignored when already retired.
  * Final teardown releases the bound inode and its provider after removing the
@@ -507,6 +541,7 @@ static void unix_release_handle(uint32_t handle)
     if (socket->refs) --socket->refs;
     if (socket->refs) return;
     bool unread = socket->rx_head != socket->rx_tail || socket->packets || socket->unaccepted;
+    (void)unix_stream_retire_tx(socket, socket->rx_written);
     while (socket->cred_head) {
         struct unix_stream_credentials *credentials = socket->cred_head;
         socket->cred_head = credentials->next;
@@ -658,17 +693,6 @@ void task_socket_collect(void)
     collecting = false;
 }
 
-/** @brief Compare two positions in a stream ring before committing a read.
- * @param socket Receiving socket whose head is stable under execution ownership.
- * @param tail Original read position.
- * @return True if a full receive ring became writable or was completely drained.
- */
-static bool unix_stream_write_edge(const struct unix_socket *socket, uint32_t tail)
-{
-    return (socket->rx_head + 1u) % UNIX_SOCKET_RX_CAP == tail ||
-           socket->rx_tail == socket->rx_head;
-}
-
 /** @brief Consume or peek UNIX data and retain packet metadata for recvmsg.
  * @param file Borrowed socket description. @param buffer Kernel data output.
  * @param length Available output bytes. @param flags Linux receive flags.
@@ -782,7 +806,9 @@ static int unix_read_data(struct task_file *file, void *buffer, uint32_t length,
                 kernel_free(expired);
             }
             if (!socket->cred_head) socket->cred_tail = NULL;
-            if (unix_stream_write_edge(socket, tail)) {
+            bool released = unix_stream_retire_tx(socket, socket->rx_read);
+            bool was_full = (socket->rx_head + 1u) % UNIX_SOCKET_RX_CAP == tail;
+            if (released || was_full) {
                 struct unix_socket *peer = unix_from_handle(socket->peer_handle);
                 if (peer) ++peer->tx_generation;
             }
@@ -939,6 +965,15 @@ static int unix_send_packet(struct task_file *file, struct unix_socket *peer,
     return (int)length;
 }
 
+/**
+ * @brief Queue stream data and its logical send-buffer charge atomically.
+ * @param file Borrowed sending description under execution ownership.
+ * @param buffer Kernel-owned payload, NULL only for a zero-length write.
+ * @param length Available bytes, capped by the peer's ring capacity.
+ * @param credentials Optional explicit SCM credentials.
+ * @return Accepted bytes, a negative errno or a private wait status.
+ * A sequenced packet or datagram is passed to its separate packet backend.
+ */
 static int unix_write_data(struct task_file *file, const void *buffer, uint32_t length,
                             const struct ucred *credentials)
 {
@@ -963,13 +998,24 @@ static int unix_write_data(struct task_file *file, const void *buffer, uint32_t 
         return unix_block(socket, file, &socket->wait_tx, false, 0);
     }
     if (length > free_space) length = free_space;
+    struct unix_stream_tx *tx = kernel_malloc(sizeof(*tx));
+    if (!tx) return -RELIEFOS_ENOMEM;
+    /* A nonempty record accounts for payload plus bookkeeping, rounded
+     * to a fixed allocation unit. The ring retains payload in place and
+     * does not allocate Linux sk_buffs. */
+    uint32_t charge = (length + (uint32_t)sizeof(*tx) + UNIX_STREAM_TX_QUANTUM - 1u) &
+                      ~(UNIX_STREAM_TX_QUANTUM - 1u);
+    *tx = (struct unix_stream_tx){.end = peer->rx_written + length, .charge = charge};
     struct ucred sent = unix_send_credentials(socket, peer, credentials);
     if (sent.pid) {
         struct unix_stream_credentials *segment = peer->cred_tail;
         if (!segment || segment->end != peer->rx_written ||
             !unix_credentials_equal(segment->credentials, sent)) {
             segment = kernel_malloc(sizeof(*segment));
-            if (!segment) return -RELIEFOS_ENOMEM;
+            if (!segment) {
+                kernel_free(tx);
+                return -RELIEFOS_ENOMEM;
+            }
             *segment = (struct unix_stream_credentials){.start = peer->rx_written,
                 .end = peer->rx_written, .credentials = sent};
             if (peer->cred_tail) peer->cred_tail->next = segment;
@@ -984,6 +1030,10 @@ static int unix_write_data(struct task_file *file, const void *buffer, uint32_t 
         peer->rx_head = next;
     }
     peer->rx_written += count;
+    if (peer->stream_tx_tail) peer->stream_tx_tail->next = tx;
+    else peer->stream_tx_head = tx;
+    peer->stream_tx_tail = tx;
+    peer->stream_tx_charge += charge;
     (void)kernel_wait_queue_wake_all(&peer->wait_rx);
     kernel_poll_readiness_notify();
     return (int)count;
@@ -1079,7 +1129,7 @@ uint64_t task_socket_event_generation(const struct task_file *file)
 }
 
 /**
- * @brief Snapshot peer drain progress for write edges on AF_UNIX streams.
+ * @brief Snapshot peer send-buffer retirement or space recovery for UNIX stream edges.
  * @param file Retained socket open file description, or NULL.
  * @return Monotonic transmit wake generation, or zero for other sockets.
  */
@@ -1090,11 +1140,11 @@ uint64_t task_socket_write_generation(const struct task_file *file)
 }
 
 /**
- * @brief Query queued receive bytes or update a socket OFD's nonblocking flag.
+ * @brief Query queued input bytes or stream send-buffer charge, or set nonblocking mode.
  * @param file Retained socket open file description.
- * @param request Native FIONREAD or FIONBIO request.
+ * @param request Native FIONREAD, stream SIOCOUTQ (TIOCOUTQ), or FIONBIO.
  * @param address User pointer to one 32-bit result or input flag.
- * @return Zero, or negative EBADF/ENOTTY/EINVAL/EFAULT.
+ * @return Zero, a negative Linux errno, or a private output retry status.
  */
 int task_socket_ioctl(struct task_file *file, uint64_t request, uint64_t address)
 {
@@ -1108,11 +1158,17 @@ int task_socket_ioctl(struct task_file *file, uint64_t request, uint64_t address
         else file->flags &= ~RELIEFOS_O_NONBLOCK;
         return 0;
     }
-    if (request != FIONREAD) return -RELIEFOS_ENOTTY;
-    if (socket->state == UNIX_SOCKET_LISTEN) return -RELIEFOS_EINVAL;
+    if (request != FIONREAD && (request != TIOCOUTQ || socket->type != SOCK_STREAM))
+        return -LINUX_ENOTTY;
+    if (request == FIONREAD && socket->state == UNIX_SOCKET_LISTEN) return -RELIEFOS_EINVAL;
     int prep=socket_user_prepare(sched_current_task(),address,sizeof(int32_t),true);
     if(prep)return prep;
     if (!user_range_writable(address, sizeof(int32_t))) return -RELIEFOS_EFAULT;
+    if (request == TIOCOUTQ) {
+        const struct unix_socket *peer = unix_from_handle(socket->peer_handle);
+        *(int32_t *)(uintptr_t)address = peer ? (int32_t)peer->stream_tx_charge : 0;
+        return 0;
+    }
     uint32_t bytes = socket->type == SOCK_STREAM
         ? (socket->rx_head + UNIX_SOCKET_RX_CAP - socket->rx_tail) % UNIX_SOCKET_RX_CAP
         : socket->type == SOCK_SEQPACKET ? socket->packet_bytes

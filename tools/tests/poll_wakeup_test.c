@@ -277,9 +277,14 @@ static void check_unix_write_edge(struct task_file *writer)
     assert(bytes[0] == 'a' && !syscall_epoll_wait(4, (uintptr_t)&event, 1, 0));
     assert(task_socket_read(&receiver, bytes, 1) == 1 && bytes[0] == 'a');
     assert(!syscall_epoll_wait(4, (uintptr_t)&event, 1, 0));
+    assert(task_socket_write(writer, "c", 1) == 1);
     assert(task_socket_read(&receiver, bytes, 1) == 1 && bytes[0] == 'b');
     assert(task_epoll_poll_ready(&current, &current.files[1]));
     assert(task_epoll_poll_ready(&current, &current.files[1]));
+    assert(syscall_epoll_wait(4, (uintptr_t)&event, 1, 0) == 1 && event.events == EPOLLOUT);
+    assert(!syscall_epoll_wait(4, (uintptr_t)&event, 1, 0));
+
+    assert(task_socket_read(&receiver, bytes, 1) == 1 && bytes[0] == 'c');
     assert(syscall_epoll_wait(4, (uintptr_t)&event, 1, 0) == 1 && event.events == EPOLLOUT);
     assert(!syscall_epoll_wait(4, (uintptr_t)&event, 1, 0));
 
@@ -290,6 +295,7 @@ static void check_unix_write_edge(struct task_file *writer)
     assert(task_socket_read(writer, bytes, 1) == 1 && bytes[0] == 'x');
     assert(!syscall_epoll_wait(4, (uintptr_t)&event, 1, 0));
 
+    assert(task_socket_write(writer, "close", 5) == 5);
     assert(!syscall_epoll_ctl(4, EPOLL_CTL_DEL, 3, 0));
     clear_task_file(&current.files[1]);
     /* Transfer the writer descriptor back to its caller without closing it. */
