@@ -16,8 +16,6 @@ __attribute__((noreturn)) void kernel_object_lookup(void) { __builtin_trap(); }
 __attribute__((noreturn)) void kernel_object_remove(void) { __builtin_trap(); }
 /** @brief Trap if the fixture reaches unmodeled kernel_objects. */
 __attribute__((noreturn)) void kernel_objects(void) { __builtin_trap(); }
-/** @brief Trap if the fixture reaches unmodeled kernel_poll_readiness_notify. */
-__attribute__((noreturn)) void kernel_poll_readiness_notify(void) { __builtin_trap(); }
 /** @brief Trap if the fixture reaches unmodeled kernel_wait_queue_add. */
 __attribute__((noreturn)) void kernel_wait_queue_add(void) { __builtin_trap(); }
 /** @brief Trap if the fixture reaches unmodeled kernel_wait_queue_init. */
@@ -136,3 +134,53 @@ __attribute__((noreturn)) void vfs_path_node(void) { __builtin_trap(); }
 __attribute__((noreturn)) void vfs_path_same_inode(void) { __builtin_trap(); }
 /** @brief Trap if the fixture reaches unmodeled vfs_system_namespace. */
 __attribute__((noreturn)) void vfs_system_namespace(void) { __builtin_trap(); }
+/** @brief Trap if the fixture reaches unmodeled net_socket_accept_commit. */
+__attribute__((noreturn)) void net_socket_accept_commit(void) { __builtin_trap(); }
+/** @brief Trap if the fixture reaches unmodeled net_socket_accept_peek. */
+__attribute__((noreturn)) void net_socket_accept_peek(void) { __builtin_trap(); }
+/** @brief Trap if the fixture reaches unmodeled net_socket_address6. */
+__attribute__((noreturn)) void net_socket_address6(void) { __builtin_trap(); }
+/** @brief Trap if the fixture reaches unmodeled net_socket_bind6_fd. */
+__attribute__((noreturn)) void net_socket_bind6_fd(void) { __builtin_trap(); }
+/** @brief Trap if the fixture reaches unmodeled net_socket_bound_device. */
+__attribute__((noreturn)) void net_socket_bound_device(void) { __builtin_trap(); }
+/** @brief Trap if the fixture reaches unmodeled net_socket_connect6_fd. */
+__attribute__((noreturn)) void net_socket_connect6_fd(void) { __builtin_trap(); }
+/** @brief Resolve the controlled IPv4 TCP descriptor used for SO_ERROR. */
+int net_socket_family(int handle)
+{
+    if (handle != 44) __builtin_trap();
+    return 2; /* AF_INET */
+}
+/** @brief Trap if the fixture reaches unmodeled net_socket_ipv6_option. */
+__attribute__((noreturn)) void net_socket_ipv6_option(void) { __builtin_trap(); }
+/** @brief Trap if the fixture reaches unmodeled net_socket_is_listening. */
+__attribute__((noreturn)) void net_socket_is_listening(void) { __builtin_trap(); }
+/** @brief Trap if the fixture reaches unmodeled net_socket_listen_fd. */
+__attribute__((noreturn)) void net_socket_listen_fd(void) { __builtin_trap(); }
+/** @brief Trap if the fixture reaches unmodeled net_socket_nodelay. */
+__attribute__((noreturn)) void net_socket_nodelay(void) { __builtin_trap(); }
+/** @brief Trap if the fixture reaches unmodeled net_socket_reuse. */
+__attribute__((noreturn)) void net_socket_reuse(void) { __builtin_trap(); }
+/** @brief Trap if the fixture reaches unmodeled net_socket_set_ipv6. */
+__attribute__((noreturn)) void net_socket_set_ipv6(void) { __builtin_trap(); }
+/** @brief Trap if the fixture reaches unmodeled proc_account_file. */
+__attribute__((noreturn)) void proc_account_file(void) { __builtin_trap(); }
+/** @brief Trap if the fixture reaches unmodeled syscall_netlink. */
+__attribute__((noreturn)) void syscall_netlink(void) { __builtin_trap(); }
+/** @brief Trap if the fixture reaches unmodeled task_netlink_cancel_wait. */
+__attribute__((noreturn)) void task_netlink_cancel_wait(void) { __builtin_trap(); }
+/** @brief Trap if the fixture reaches unmodeled task_netlink_passcred. */
+__attribute__((noreturn)) void task_netlink_passcred(void) { __builtin_trap(); }
+/** @brief Trap if the fixture reaches unmodeled task_netlink_pktinfo. */
+__attribute__((noreturn)) void task_netlink_pktinfo(void) { __builtin_trap(); }
+/** @brief Trap if the fixture reaches unmodeled task_netlink_recv. */
+__attribute__((noreturn)) void task_netlink_recv(void) { __builtin_trap(); }
+/** @brief Trap if the fixture reaches unmodeled task_netlink_recv_staged. */
+__attribute__((noreturn)) void task_netlink_recv_staged(void) { __builtin_trap(); }
+/** @brief Trap if the fixture reaches unmodeled task_netlink_send. */
+__attribute__((noreturn)) void task_netlink_send(void) { __builtin_trap(); }
+/** @brief Trap if the fixture reaches unmodeled task_packet_recv_ex. */
+__attribute__((noreturn)) void task_packet_recv_ex(void) { __builtin_trap(); }
+/** @brief Trap if the fixture reaches unmodeled time_clock_get. */
+__attribute__((noreturn)) void time_clock_get(void) { __builtin_trap(); }

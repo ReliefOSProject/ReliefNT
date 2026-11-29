@@ -11,7 +11,8 @@ binary = out / "ipv6_transport_test"
 subprocess.run(["cc", "-std=c11", "-g", "-O1", "-fsanitize=address,undefined",
                 "-fno-sanitize-recover=all", "-ffunction-sections", "-fdata-sections",
                 "-Wl,--gc-sections", "-fno-pie", "-no-pie", "-Iinclude", "-Iinclude/uapi",
-                "tools/tests/ipv6_transport_test.c", "-o", str(binary)], cwd=root, check=True)
+                "tools/tests/ipv6_transport_test.c", "net/proc.c", "net/namespace/namespace.c",
+                "net/ipv6/state.c", "kernel/sched/user_namespace.c", "-o", str(binary)], cwd=root, check=True)
 subprocess.run([str(binary)], cwd=root, check=True, timeout=20)
 binary = out / "ipv6_vector_test"
 subprocess.run(["clang", "-std=c11", "-g", "-O1", "-DCONFIG_SWAP",

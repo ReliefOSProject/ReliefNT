@@ -6,6 +6,8 @@
 #include <reliefnt/net.h>
 #include <reliefnt/net_device.h>
 #include <reliefnt/net_interface.h>
+#include <reliefnt/net_namespace.h>
+#include <reliefnt/user_namespace.h>
 #include <reliefnt/heap.h>
 #include <reliefnt/sched.h>
 #include <reliefnt/syscall.h>
@@ -40,6 +42,7 @@ struct udp_packet {
     unsigned char data[];
 };
 struct udp_socket {
+    struct net_namespace *net_ns;
     uint32_t local, remote;
     struct in6_addr local6, remote6;
     uint32_t scope6, remote_scope6, multicast_if;
@@ -65,6 +68,13 @@ static uint16_t swap16(uint16_t x) { return __builtin_bswap16(x); }
 static uint32_t swap32(uint32_t x) { return __builtin_bswap32(x); }
 static struct udp_socket *udp_from_file(struct task_file *file)
 { return file && file->kind == TASK_FILE_KIND_UDP ? (void *)(uintptr_t)file->aux : NULL; }
+
+/** @copydoc task_udp_namespace */
+struct net_namespace *task_udp_namespace(const struct task_file *file)
+{
+    const struct udp_socket *s = udp_from_file((struct task_file *)file);
+    return s ? s->net_ns : NULL;
+}
 
 /** @brief Test whether an IPv6 address is unspecified.
  * @param address Network-order address. @return True for the all-zero address. */
@@ -120,16 +130,15 @@ static bool udp_ipv4_overlap(const struct udp_socket *s, uint32_t ip,
  * @param ip Requested local IPv4 address, or zero for any address.
  * @param port Requested local port, or zero for automatic allocation.
  * @return Zero on success or a negative errno.
- * Binding a privileged port requires initial user namespace CAP_NET_BIND_SERVICE.
+ * Binding a privileged port requires CAP_NET_BIND_SERVICE in the network owner.
  */
 static int bind_port(struct udp_socket *s, uint32_t ip, uint16_t port)
 {
     if (s->bound) return -LINUX_EINVAL;
-    struct reliefos_net_config config;
-    net_get_config(&config);
-    if (ip && !net_interface_for_ipv4(NULL, ip)) return -LINUX_EADDRNOTAVAIL;
+    if (ip && !net_interface_for_ipv4(s->net_ns, ip)) return -LINUX_EADDRNOTAVAIL;
     struct task *task = sched_current_task();
-    if (port && port < 1024 && !(task_initial_capabilities(task) & (1ULL << CAP_NET_BIND_SERVICE)))
+    if (port && port < 1024 &&
+        !task_ns_capable(task, s->net_ns ? s->net_ns->user_ns : NULL, CAP_NET_BIND_SERVICE))
         return -LINUX_EACCES;
     for (unsigned attempt = 0; attempt < 16384; ++attempt) {
         uint16_t candidate = port ? port : next_port++;
@@ -137,7 +146,7 @@ static int bind_port(struct udp_socket *s, uint32_t ip, uint16_t port)
         bool conflict = false;
         for (struct udp_socket *other = sockets; other;
              other = other->registry_next) {
-            if (other == s || !other->bound || other->port != candidate ||
+            if (other == s || other->net_ns != s->net_ns || !other->bound || other->port != candidate ||
                 (s->reuse && other->reuse) ||
                 (s->ifindex && other->ifindex && s->ifindex != other->ifindex)) continue;
             if (udp_ipv4_overlap(s, ip, other)) conflict = true;
@@ -156,6 +165,7 @@ static int bind_port(struct udp_socket *s, uint32_t ip, uint16_t port)
 
 /**
  * @brief Queue one received IPv4 datagram for each matching UDP endpoint.
+ * @param ns Borrowed ingress network, NULL for the initial network.
  * @param source Source IPv4 address.
  * @param destination Destination IPv4 address.
  * @param source_port Source transport port.
@@ -164,11 +174,12 @@ static int bind_port(struct udp_socket *s, uint32_t ip, uint16_t port)
  * @param length Payload bytes.
  * @param ifindex Incoming interface index.
  */
-void net_udp_input(uint32_t source, uint32_t destination, uint16_t source_port,
+void net_udp_input(struct net_namespace *ns, uint32_t source, uint32_t destination, uint16_t source_port,
                     uint16_t destination_port, const void *data, uint32_t length, int ifindex)
 {
     if (length > UDP_MAX_PAYLOAD) return;
     for (struct udp_socket *s = sockets; s; s = s->registry_next) {
+        if (s->net_ns != ns) continue;
         if (s->ipv6 && (s->v6only ||
             (!udp6_any(&s->local6) && !udp6_mapped(&s->local6)) ||
             (s->connected && !udp6_mapped(&s->remote6)))) continue;
@@ -200,11 +211,10 @@ bool net_udp6_input(struct net_namespace *ns, const struct in6_addr *source, con
                     uint16_t source_port, uint16_t destination_port, const void *data,
                     uint32_t length, uint32_t ifindex, uint8_t hops)
 {
-    if (ns) return false;
     if (length > UDP6_MAX_PAYLOAD) return false;
     bool delivered = false;
     for (struct udp_socket *s = sockets; s; s = s->registry_next) {
-        if (!s->ipv6 || !s->bound || s->port != destination_port ||
+        if (s->net_ns != ns || !s->ipv6 || !s->bound || s->port != destination_port ||
             (s->ifindex && (uint32_t)s->ifindex != ifindex) ||
             (s->scope6 && s->scope6 != ifindex) ||
             (!udp6_any(&s->local6) && __builtin_memcmp(&s->local6, destination, sizeof(*destination))) ||
@@ -299,14 +309,14 @@ static int udp6_bind(struct udp_socket *s, const struct sockaddr_in6 *address)
     const struct in6_addr *ip = &address->sin6_addr;
     uint32_t scope = net_ipv6_needs_scope_id(ip) ? address->sin6_scope_id : 0;
     if (udp6_mapped(ip) && s->v6only) return -LINUX_EINVAL;
-    if (scope && !net_interface_exists(NULL, scope)) return -LINUX_ENODEV;
+    if (scope && !net_interface_exists(s->net_ns, scope)) return -LINUX_ENODEV;
     if (scope && s->ifindex && scope != (uint32_t)s->ifindex)
         return -LINUX_EINVAL;
     if (ip->s6_addr[0] == 0xfe && (ip->s6_addr[1] & 0xc0) == 0x80 && !scope)
         return -LINUX_EINVAL;
     if (!udp6_any(ip) && !udp6_mapped(ip) && ip->s6_addr[0] != 0xff) {
         struct net_ipv6_address entries[32];
-        uint32_t count = net_ipv6_addresses(NULL, entries, 32);
+        uint32_t count = net_ipv6_addresses(s->net_ns, entries, 32);
         bool found = false;
         for (uint32_t i = 0; i < count && i < 32; ++i)
             if (!__builtin_memcmp(&entries[i].address, ip, sizeof(*ip)) &&
@@ -321,7 +331,42 @@ static int udp6_bind(struct udp_socket *s, const struct sockaddr_in6 *address)
     return ret;
 }
 
-/** @brief Send native IPv6 UDP using the selected route and pseudo-header checksum.
+/** @brief Send IPv4 UDP through the socket's retained network and route.
+ * @param s Owning socket. @param ip Host-order destination. @param port Peer port.
+ * @param data Borrowed payload. @param length Payload bytes.
+ * @return Accepted bytes or negative errno. Local delivery requires a ready
+ * interface and accounts traffic in the creating network under execution ownership.
+ */
+static int udp4_send(struct udp_socket *s, uint32_t ip, uint16_t port,
+                     const void *data, uint32_t length)
+{
+    if (!port) return -LINUX_EINVAL;
+    if (ip == UINT32_MAX && !s->broadcast) return -LINUX_EACCES;
+    if (!s->bound) {
+        int ret = bind_port(s, 0, 0);
+        if (ret < 0) return ret;
+    }
+    struct net_ipv4_path path;
+    int ret = net_ipv4_route_lookup(s->net_ns, ip, s->local, (uint32_t)s->ifindex, &path);
+    if (ret < 0) return ret;
+    if (net_interface_for_ipv4(s->net_ns, ip)) {
+        if (!net_interface_is_ready(s->net_ns, path.ifindex)) return -LINUX_ENETDOWN;
+        if (s->net_ns) {
+            s->net_ns->udp_loopback_bytes += length + 28;
+            ++s->net_ns->udp_loopback_packets;
+        } else {
+            loopback_bytes += length + 28;
+            ++loopback_packets;
+        }
+        net_udp_input(s->net_ns, path.source, ip, s->port, port, data, length, (int)path.ifindex);
+        return (int)length;
+    }
+    ret = net_ipv4_send_udp_on(s->net_ns, path.ifindex, path.source, ip,
+                               s->port, port, data, length);
+    return ret < 0 ? ret : (int)length;
+}
+
+/** @brief Send native or mapped IPv6 UDP within the socket's creating network.
  * @param s Owning socket. @param data Borrowed payload. @param length Payload bytes.
  * @param address Optional user destination. @param address_length Destination bytes.
  * @return Accepted payload bytes or a negative errno. */
@@ -337,21 +382,7 @@ static int udp6_send(struct udp_socket *s, const void *data, uint32_t length,
     if (udp6_mapped(&to.sin6_addr)) {
         if (length > UDP_MAX_PAYLOAD) return -LINUX_EMSGSIZE;
         if (s->v6only || (!udp6_any(&s->local6) && !udp6_mapped(&s->local6))) return -LINUX_ENETUNREACH;
-        uint32_t ip = udp6_unmap(&to.sin6_addr);
-        if (ip == UINT32_MAX && !s->broadcast) return -LINUX_EACCES;
-        if (!s->bound) { int ret = bind_port(s, 0, 0); if (ret) return ret; }
-        struct reliefos_net_config config;
-        net_get_config(&config);
-        if ((ip >> 24) == 127 || (ip && net_interface_for_ipv4(NULL, ip))) {
-            uint32_t local_index = net_interface_for_ipv4(NULL, ip);
-            if (s->ifindex && (uint32_t)s->ifindex != local_index) return -LINUX_ENETUNREACH;
-            loopback_bytes += length + 28; ++loopback_packets;
-            net_udp_input(s->local ? s->local : ip, ip, s->port, port, data, length, (int)local_index);
-            return (int)length;
-        }
-        if (s->ifindex == 1) return -LINUX_ENETUNREACH;
-        int ret = net_ipv4_send_udp_on((uint32_t)s->ifindex, s->local, ip, s->port, port, data, length);
-        return ret < 0 ? ret : (int)length;
+        return udp4_send(s, udp6_unmap(&to.sin6_addr), port, data, length);
     }
     if (udp6_mapped(&s->local6)) return -LINUX_ENETUNREACH;
     if (to.sin6_scope_id && s->ifindex && to.sin6_scope_id != (uint32_t)s->ifindex)
@@ -359,7 +390,7 @@ static int udp6_send(struct udp_socket *s, const void *data, uint32_t length,
     uint32_t scope = to.sin6_scope_id ? to.sin6_scope_id : (uint32_t)s->ifindex;
     if (!scope && to.sin6_addr.s6_addr[0] == 0xff) scope = s->multicast_if;
     struct net_ipv6_path path;
-    int ret = net_ipv6_route(NULL, &to.sin6_addr, scope, &s->local6, &path);
+    int ret = net_ipv6_route(s->net_ns, &to.sin6_addr, scope, &s->local6, &path);
     if (ret < 0) return ret;
     if (!s->bound) { ret = bind_port(s, 0, 0); if (ret < 0) return ret; }
     uint8_t *packet = kernel_malloc(length + 8);
@@ -373,7 +404,7 @@ static int udp6_send(struct udp_socket *s, const void *data, uint32_t length,
     if (!checksum) checksum = 0xffff;
     packet[6] = (uint8_t)(checksum >> 8); packet[7] = (uint8_t)checksum;
     int hops = to.sin6_addr.s6_addr[0] == 0xff ? s->multicast_hops : s->unicast_hops;
-    ret = net_ipv6_output(NULL, &path, 17, packet, length + 8, hops, to.sin6_flowinfo,
+    ret = net_ipv6_output(s->net_ns, &path, 17, packet, length + 8, hops, to.sin6_flowinfo,
                           s->dont_fragment || s->mtu_discover == IPV6_PMTUDISC_DO, s->multicast_loop);
     kernel_free(packet);
     return ret < 0 ? ret : (int)length;
@@ -401,22 +432,7 @@ int task_udp_send(struct task_file *file, const void *data, uint32_t length,
         if (ret < 0) return ret;
         ip = swap32(to.sin_addr.s_addr); port = swap16(to.sin_port);
     } else if (!s->connected) return -LINUX_EDESTADDRREQ;
-    if (!port) return -LINUX_EINVAL;
-    if (ip == 0xffffffffu && !s->broadcast) return -LINUX_EACCES;
-    if (!s->bound) { int ret = bind_port(s, 0, 0); if (ret < 0) return ret; }
-    struct reliefos_net_config config;
-    net_get_config(&config);
-    if ((ip >> 24) == 127 || (ip && net_interface_for_ipv4(NULL, ip))) {
-        uint32_t local_index = net_interface_for_ipv4(NULL, ip);
-        if (s->ifindex && (uint32_t)s->ifindex != local_index) return -LINUX_ENETUNREACH;
-        loopback_bytes += length + 28;
-        ++loopback_packets;
-        net_udp_input(s->local ? s->local : ip, ip, s->port, port, data, length, (int)local_index);
-        return (int)length;
-    }
-    if (s->ifindex == 1) return -LINUX_ENETUNREACH;
-    int ret = net_ipv4_send_udp_on((uint32_t)s->ifindex, s->local, ip, s->port, port, data, length);
-    return ret < 0 ? ret : (int)length;
+    return udp4_send(s, ip, port, data, length);
 }
 
 /**
@@ -548,7 +564,7 @@ int task_udp_available(struct task_file *file)
 }
 
 /**
- * @brief Remove a final UDP socket description and release its queued datagrams.
+ * @brief Unregister a final UDP socket and release its memberships, queue and network.
  * @param file File description whose final reference is being released.
  */
 void task_udp_release(struct task_file *file)
@@ -560,12 +576,13 @@ void task_udp_release(struct task_file *file)
     if (*link == s) *link = s->registry_next;
     for (unsigned i = 0; i < UDP6_GROUP_LIMIT; ++i)
         if (s->groups[i].used)
-            (void)net_ipv6_multicast_change(NULL, &s->groups[i].address, s->groups[i].ifindex, -1);
+            (void)net_ipv6_multicast_change(s->net_ns, &s->groups[i].address, s->groups[i].ifindex, -1);
     while (s->head) {
         struct udp_packet *p = s->head;
         s->head = p->next;
         kernel_free(p);
     }
+    net_namespace_put(s->net_ns);
     kernel_free(s);
     file->aux = 0;
 }
@@ -589,7 +606,8 @@ static int udp6_option(struct udp_socket *s, bool set, uint32_t option,
         __builtin_memcpy(&group, (void *)(uintptr_t)pointer, sizeof(group));
         if (group.ipv6mr_multiaddr.s6_addr[0] != 0xff || group.ipv6mr_ifindex < 0) return -LINUX_EINVAL;
         uint32_t ifindex = group.ipv6mr_ifindex ? (uint32_t)group.ipv6mr_ifindex : s->multicast_if;
-        if (!ifindex) ifindex = s->ifindex ? (uint32_t)s->ifindex : netdev_next(0);
+        if (!ifindex) ifindex = s->ifindex ? (uint32_t)s->ifindex :
+            net_interface_next(s->net_ns, NET_IF_LOOPBACK);
         unsigned slot = UDP6_GROUP_LIMIT, empty = UDP6_GROUP_LIMIT;
         for (unsigned i = 0; i < UDP6_GROUP_LIMIT; ++i) {
             if (!s->groups[i].used && empty == UDP6_GROUP_LIMIT) empty = i;
@@ -600,7 +618,7 @@ static int udp6_option(struct udp_socket *s, bool set, uint32_t option,
         if (join && slot != UDP6_GROUP_LIMIT) return -LINUX_EADDRINUSE;
         if (!join && slot == UDP6_GROUP_LIMIT) return -LINUX_EADDRNOTAVAIL;
         if (join && empty == UDP6_GROUP_LIMIT) return -LINUX_ENOBUFS;
-        ret = net_ipv6_multicast_change(NULL, &group.ipv6mr_multiaddr, ifindex, join ? 1 : -1);
+        ret = net_ipv6_multicast_change(s->net_ns, &group.ipv6mr_multiaddr, ifindex, join ? 1 : -1);
         if (ret < 0) return ret;
         if (join) { s->groups[empty].address = group.ipv6mr_multiaddr; s->groups[empty].ifindex = ifindex; s->groups[empty].used = true; }
         else s->groups[slot].used = false;
@@ -616,7 +634,7 @@ static int udp6_option(struct udp_socket *s, bool set, uint32_t option,
         case IPV6_V6ONLY: if (s->bound) return -LINUX_EINVAL; s->v6only = value != 0; break;
         case IPV6_UNICAST_HOPS: if (value < -1 || value > 255) return -LINUX_EINVAL; s->unicast_hops = value; break;
         case IPV6_MULTICAST_HOPS: if (value < -1 || value > 255) return -LINUX_EINVAL; s->multicast_hops = value; break;
-        case IPV6_MULTICAST_IF: if (value < 0 || (value && !net_interface_exists(NULL, (uint32_t)value))) return -LINUX_ENODEV; s->multicast_if = (uint32_t)value; break;
+        case IPV6_MULTICAST_IF: if (value < 0 || (value && !net_interface_exists(s->net_ns, (uint32_t)value))) return -LINUX_ENODEV; s->multicast_if = (uint32_t)value; break;
         case IPV6_MULTICAST_LOOP: if (value != 0 && value != 1) return -LINUX_EINVAL; s->multicast_loop = value != 0; break;
         case IPV6_RECVPKTINFO: s->recv_pktinfo = value != 0; break;
         case IPV6_RECVHOPLIMIT: s->recv_hoplimit = value != 0; break;
@@ -644,7 +662,7 @@ static int udp6_option(struct udp_socket *s, bool set, uint32_t option,
     case IPV6_MTU: {
         struct net_ipv6_path path;
         if (!s->connected || udp6_mapped(&s->remote6)) return -LINUX_ENOTCONN;
-        int ret = net_ipv6_route(NULL, &s->remote6, s->remote_scope6 ? s->remote_scope6 : (uint32_t)s->ifindex, &s->local6, &path);
+        int ret = net_ipv6_route(s->net_ns, &s->remote6, s->remote_scope6 ? s->remote_scope6 : (uint32_t)s->ifindex, &s->local6, &path);
         if (ret < 0) return ret;
         value = (int)path.mtu;
         break;
@@ -660,7 +678,7 @@ static int udp6_option(struct udp_socket *s, bool set, uint32_t option,
 }
 
 /**
- * @brief Dispatch IPv4 and IPv6 datagram syscalls against registered UDP sockets.
+ * @brief Create UDP sockets retaining their network and dispatch against that scope.
  * @param number Native syscall number.
  * @param a0 First syscall argument.
  * @param a1 Second syscall argument.
@@ -684,7 +702,8 @@ int64_t syscall_udp(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2,
         struct task_file *file;
         int fd = task_allocate_fd(task, 0, &file);
         if (fd < 0) { kernel_free(s); return fd; }
-        *s = (struct udp_socket){.uid = task->euid, .ino = (3ULL << 60) | ++proc_udp_ino,
+        *s = (struct udp_socket){.net_ns = net_namespace_get(task->net_ns),
+            .uid = task->euid, .ino = (3ULL << 60) | ++proc_udp_ino,
             .ipv6 = (int)a0 == AF_INET6, .unicast_hops = -1, .multicast_hops = 1,
             .mtu_discover = IPV6_PMTUDISC_WANT, .multicast_loop = true};
         if (!sockets) sockets = s;
@@ -751,24 +770,22 @@ int64_t syscall_udp(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2,
                 .sin6_scope_id = number == __NR_getsockname ? s->scope6 : s->remote_scope6};
             if (number == __NR_getsockname && udp6_any(&address.sin6_addr) && s->connected) {
                 if (udp6_mapped(&s->remote6)) {
-                    struct reliefos_net_config config; net_get_config(&config);
-                    address.sin6_addr = udp6_map(s->remote >> 24 == 127 ? 0x7f000001 : config.local_ip);
+                    struct net_ipv4_path path;
+                    if (!net_ipv4_route_lookup(s->net_ns, s->remote, s->local,
+                                               (uint32_t)s->ifindex, &path))
+                        address.sin6_addr = udp6_map(path.source);
                 } else {
                     struct net_ipv6_path path;
-                    if (!net_ipv6_route(NULL, &s->remote6, s->remote_scope6 ? s->remote_scope6 : (uint32_t)s->ifindex, &s->local6, &path)) address.sin6_addr = path.source;
+                    if (!net_ipv6_route(s->net_ns, &s->remote6, s->remote_scope6 ? s->remote_scope6 : (uint32_t)s->ifindex, &s->local6, &path)) address.sin6_addr = path.source;
                 }
             }
             return udp6_export(a1, a2, &address);
         }
-        struct reliefos_net_config config;
-        net_get_config(&config);
         uint32_t local = s->local;
         if (!local && s->connected) {
-            if (net_interface_for_ipv4(NULL, s->remote)) local = s->remote;
-            else {
-                struct net_ipv4_path path;
-                if (!net_ipv4_route_lookup(NULL, s->remote, 0, (uint32_t)s->ifindex, &path)) local = path.source;
-            }
+            struct net_ipv4_path path;
+            if (!net_ipv4_route_lookup(s->net_ns, s->remote, 0, (uint32_t)s->ifindex, &path))
+                local = path.source;
         }
         return export_address(a1, a2, number == __NR_getsockname ? local : s->remote,
                                number == __NR_getsockname ? s->port : s->remote_port);
@@ -786,7 +803,7 @@ int64_t syscall_udp(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2,
         if ((int32_t)length < 0) return -LINUX_EINVAL;
         if (a2 == SO_BINDTODEVICE) {
             uint32_t index = (uint32_t)s->ifindex;
-            int result = net_interface_device_option(NULL, set, a3, a4, &index);
+            int result = net_interface_device_option(s->net_ns, set, a3, a4, &index);
             if (!result && set) s->ifindex = (int)index;
             return result;
         }
@@ -850,15 +867,17 @@ int64_t syscall_udp(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2,
 }
 
 /** @brief Match a validated ICMPv6 quote to its originating UDP endpoint.
+ * @param ns Borrowed ingress network, NULL for the initial network.
+ * @param ifindex Ingress link or zero for no link filter.
  * @param source Original local address. @param destination Original peer address.
  * @param source_port Original local port. @param destination_port Original peer port.
  * @param error Positive errno. @param mtu Reported path MTU or zero. */
-void net_udp6_error_on(uint32_t ifindex, const struct in6_addr *source,const struct in6_addr *destination,
+void net_udp6_error_on(struct net_namespace *ns, uint32_t ifindex, const struct in6_addr *source,const struct in6_addr *destination,
                     uint16_t source_port,uint16_t destination_port,int error,uint32_t mtu)
 {
     (void)mtu;
     for (struct udp_socket *s = sockets; s; s = s->registry_next) {
-        if (!s->ipv6 || !s->bound || s->port != source_port ||
+        if (s->net_ns != ns || !s->ipv6 || !s->bound || s->port != source_port ||
             (ifindex && ((s->ifindex && (uint32_t)s->ifindex != ifindex) ||
                          (s->scope6 && s->scope6 != ifindex) ||
                          (s->remote_scope6 && s->remote_scope6 != ifindex))) ||
@@ -871,13 +890,14 @@ void net_udp6_error_on(uint32_t ifindex, const struct in6_addr *source,const str
 }
 
 /** @brief Render IPv6 UDP endpoints and their actual queued byte counts.
+ * @param ns Borrowed network, NULL for the initial network.
  * @param stream Caller-owned proc output slice. */
-void net_udp6_proc_emit(struct text_stream *stream)
+void net_udp6_proc_emit(struct net_namespace *ns, struct text_stream *stream)
 {
     text_string(stream,"  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n");
     uint32_t index = 0;
     for (struct udp_socket *u = sockets; u; u = u->registry_next) {
-        if (!u->ipv6 || !u->bound) continue;
+        if (u->net_ns != ns || !u->ipv6 || !u->bound) continue;
         uint64_t queued = 0; for (struct udp_packet *p = u->head; p; p = p->next) queued += p->length;
         text_unsigned(stream,index++); text_string(stream,": ");
         for (unsigned i = 0; i < 16; i += 4) { uint32_t word; __builtin_memcpy(&word,u->local6.s6_addr+i,4); text_hex(stream,word,8); }
@@ -890,15 +910,16 @@ void net_udp6_proc_emit(struct text_stream *stream)
 }
 
 /** @brief Render registered UDP endpoints and their actual queued payloads.
+ * @param ns Borrowed network, NULL for the initial network.
  * @param s Output, execution-owned; stable numeric IDs never expose pointers.
  */
-void net_udp_proc_emit(struct text_stream *s)
+void net_udp_proc_emit(struct net_namespace *ns, struct text_stream *s)
 {
     text_string(s, "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   "
                    "uid  timeout inode\n");
     uint32_t index = 0;
     for (struct udp_socket *u = sockets; u; u = u->registry_next) {
-        if (!u->bound || u->ipv6)
+        if (u->net_ns != ns || !u->bound || u->ipv6)
             continue;
         uint64_t queued = 0;
         for (struct udp_packet *p = u->head; p; p = p->next)
@@ -923,36 +944,41 @@ void net_udp_proc_emit(struct text_stream *s)
     }
 }
 /** @brief Emit loopback datagram packet/byte counters in net/dev format.
+ * @param ns Borrowed network, NULL for the initial network.
  * @param s Required output; execution ownership, no polling or allocation.
  */
-void net_loopback_proc_emit(struct text_stream *s)
+void net_loopback_proc_emit(struct net_namespace *ns, struct text_stream *s)
 {
+    uint64_t bytes = ns ? ns->udp_loopback_bytes : loopback_bytes;
+    uint64_t packets = ns ? ns->udp_loopback_packets : loopback_packets;
     text_string(s, "    lo: ");
-    text_unsigned(s, loopback_bytes);
+    text_unsigned(s, bytes);
     text_string(s, " ");
-    text_unsigned(s, loopback_packets);
+    text_unsigned(s, packets);
     text_string(s, " 0 0 0 0 0 0 ");
-    text_unsigned(s, loopback_bytes);
+    text_unsigned(s, bytes);
     text_string(s, " ");
-    text_unsigned(s, loopback_packets);
+    text_unsigned(s, packets);
     text_string(s, " 0 0 0 0 0 0\n");
 }
 
-/** @brief Deliver a compatibility ICMPv6 quote without an explicit ingress filter.
+/** @brief Deliver an initial-network compatibility ICMPv6 quote without a link filter.
  * @param source Quoted local address. @param destination Quoted peer.
  * @param source_port Local port. @param destination_port Peer port.
  * @param error Positive errno. @param mtu Reported MTU. */
 void net_udp6_error(const struct in6_addr *source, const struct in6_addr *destination,
                     uint16_t source_port, uint16_t destination_port, int error, uint32_t mtu)
 {
-    net_udp6_error_on(0, source, destination, source_port, destination_port, error, mtu);
+    net_udp6_error_on(NULL, 0, source, destination, source_port, destination_port, error, mtu);
 }
 
 /** @brief Wake only UDP endpoints explicitly tied to a removed interface.
+ * @param ns Borrowed network, NULL for the initial network.
  * @param ifindex Removed non-reused interface index. */
-void net_udp_device_detached(uint32_t ifindex)
+void net_udp_device_detached(struct net_namespace *ns, uint32_t ifindex)
 {
     for (struct udp_socket *s = sockets; s; s = s->registry_next) {
+        if (s->net_ns != ns) continue;
         if ((uint32_t)s->ifindex == ifindex || s->scope6 == ifindex || s->remote_scope6 == ifindex)
             s->error = LINUX_ENETDOWN;
     }

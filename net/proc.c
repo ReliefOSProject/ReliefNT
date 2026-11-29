@@ -2,6 +2,7 @@
 #include "internal.h"
 #include <reliefnt/proc_stats.h>
 #include <reliefnt/net_ipv6.h>
+#include <reliefnt/net_udp.h>
 #include <linux/rtnetlink.h>
 
 /** @brief Emit the 16 address octets in Linux proc's contiguous hexadecimal form.
@@ -89,7 +90,11 @@ int net_proc_emit(struct text_stream *s, const char *leaf)
         return proc_ipv6_addresses(ns, s);
     if (!__builtin_strcmp(leaf, "ipv6_route"))
         return proc_ipv6_routes(ns, s);
-    if (!__builtin_strcmp(leaf, "tcp6") || !__builtin_strcmp(leaf, "udp6") ||
+    if (!__builtin_strcmp(leaf, "udp6")) {
+        net_udp6_proc_emit(ns, s);
+        return 0;
+    }
+    if (!__builtin_strcmp(leaf, "tcp6") ||
         !__builtin_strcmp(leaf, "raw6")) {
         if (!ns) net_ipv6_transport_proc_emit(s,leaf);
         else text_string(s, "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when "
@@ -101,8 +106,7 @@ int net_proc_emit(struct text_stream *s, const char *leaf)
                        "Transmit\n face |bytes    packets errs drop fifo frame compressed "
                        "multicast|bytes    packets errs drop fifo colls carrier compressed\n");
         /* Loopback datagrams are accounted by their owner rather than the NIC. */
-        if (!ns) net_loopback_proc_emit(s);
-        else text_string(s, "    lo: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n");
+        net_loopback_proc_emit(ns, s);
         for (uint32_t index=net_interface_next(ns, NET_IF_LOOPBACK);index;
              index=net_interface_next(ns, index)) {
             struct net_proc_counters c;
@@ -141,9 +145,7 @@ int net_proc_emit(struct text_stream *s, const char *leaf)
         if (!ns) net_arp_proc_emit(s);
         else text_string(s, "IP address       HW type     Flags       HW address            Mask     Device\n");
     } else if (!__builtin_strcmp(leaf, "udp")) {
-        if (!ns) net_udp_proc_emit(s);
-        else text_string(s, "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when "
-                            "retrnsmt   uid  timeout inode\n");
+        net_udp_proc_emit(ns, s);
     } else if (!__builtin_strcmp(leaf, "unix"))
         unix_proc_emit(s);
     else if (!__builtin_strcmp(leaf, "tcp")) {

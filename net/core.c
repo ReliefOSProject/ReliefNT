@@ -104,7 +104,7 @@ void net_device_detached(uint32_t ifindex)
             net_socket_mark_closed(s, RELIEFOS_NET_STATUS_NO_DEVICE);
         }
     }
-    net_udp_device_detached(ifindex);
+    net_udp_device_detached(NULL, ifindex);
     net_packet_device_detached(ifindex);
     net_ipv6_detached_on(NULL, ifindex);
     net_arp_cache_clear_on(ifindex);

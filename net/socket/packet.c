@@ -754,11 +754,11 @@ int64_t syscall_packet(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2,
 
 /** @brief Report ICMPv6 errors to the socket owning the quoted protocol tuple.
  * @param ns Borrowed network, NULL for the permanent initial network.
+ * @param ifindex Ingress link or zero for no link filter.
  * @param packet Quoted original IPv6 packet. @param length Quote size.
  * @param error Positive Linux errno. @param mtu Reported path MTU or zero. */
 void net_ipv6_socket_error_on(struct net_namespace *ns, uint32_t ifindex, const uint8_t *packet, uint32_t length, int error, uint32_t mtu)
 {
-    if (ns) return;
     if (!packet || length < 40 || packet[0] >> 4 != 6) return;
     struct in6_addr source, destination;
     __builtin_memcpy(&source, packet + 8, 16); __builtin_memcpy(&destination, packet + 24, 16);
@@ -766,9 +766,10 @@ void net_ipv6_socket_error_on(struct net_namespace *ns, uint32_t ifindex, const 
     if ((protocol == 6 || protocol == 17) && length >= 48) {
         uint16_t source_port = ((uint16_t)packet[40] << 8) | packet[41];
         uint16_t destination_port = ((uint16_t)packet[42] << 8) | packet[43];
-        if (protocol == 6) net_tcp6_error_on(ifindex, &source, &destination, source_port, destination_port, error, mtu);
-        else net_udp6_error_on(ifindex, &source, &destination, source_port, destination_port, error, mtu);
+        if (protocol == 6 && !ns) net_tcp6_error_on(ifindex, &source, &destination, source_port, destination_port, error, mtu);
+        else if (protocol == 17) net_udp6_error_on(ns, ifindex, &source, &destination, source_port, destination_port, error, mtu);
     }
+    if (ns) return;
     for (unsigned i = 0; i < PACKET_LIMIT; ++i) {
         struct packet_socket *s = sockets[i];
         if (!s || s->domain != AF_INET6 || s->protocol != protocol ||
@@ -807,7 +808,7 @@ static void net_raw6_proc_emit(struct text_stream *stream)
 void net_ipv6_transport_proc_emit(struct text_stream *stream, const char *leaf)
 {
     if (!__builtin_strcmp(leaf,"tcp6")) net_tcp6_proc_emit(stream);
-    else if (!__builtin_strcmp(leaf,"udp6")) net_udp6_proc_emit(stream);
+    else if (!__builtin_strcmp(leaf,"udp6")) net_udp6_proc_emit(NULL, stream);
     else if (!__builtin_strcmp(leaf,"raw6")) net_raw6_proc_emit(stream);
 }
 

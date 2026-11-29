@@ -334,10 +334,12 @@ bool net_interface_admin_up(void);
 int net_ipv4_send_raw_on(uint32_t ifindex, uint32_t destination, uint32_t source,
                           uint8_t protocol, bool header_included, const void *data, uint32_t length);
 /** @brief Transmit a UDP message through the selected interface and route.
+ * @param ns Borrowed network, NULL for the initial network. Hardware output
+ * requires the initial network and a physical route.
  * @param ifindex Bound output device or zero. @param source Optional bound source.
  * @param destination Peer IPv4. @param source_port Local port. @param destination_port Peer port.
  * @param data Borrowed payload. @param length Byte count. @return Zero or negative errno. */
-int net_ipv4_send_udp_on(uint32_t ifindex, uint32_t source, uint32_t destination,
+int net_ipv4_send_udp_on(struct net_namespace *ns, uint32_t ifindex, uint32_t source, uint32_t destination,
                           uint16_t source_port, uint16_t destination_port, const void *data, uint32_t length);
 
 

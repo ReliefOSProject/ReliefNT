@@ -74,9 +74,11 @@ void net_arp_cache_clear_on(uint32_t index) { (void)index; }
 void net_ipv6_link_changed(bool up) { (void)up; ++link_changes; }
 int net_ipv6_link_changed_on(struct net_namespace *ns, uint32_t index,bool up) { (void)ns; (void)index; (void)up; ++link_changes; return 0; }
 void net_device_counters(struct net_proc_counters *out) { memset(out,0,sizeof(*out)); }
-void net_loopback_proc_emit(struct text_stream *stream) { (void)stream; }
+void net_loopback_proc_emit(struct net_namespace *ns, struct text_stream *stream)
+{ (void)ns; text_string(stream, "    lo: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n"); }
 void net_arp_proc_emit(struct text_stream *stream) { (void)stream; }
-void net_udp_proc_emit(struct text_stream *stream) { (void)stream; }
+void net_udp_proc_emit(struct net_namespace *ns, struct text_stream *stream) { (void)ns; (void)stream; }
+void net_udp6_proc_emit(struct net_namespace *ns, struct text_stream *stream) { (void)ns; (void)stream; }
 void unix_proc_emit(struct text_stream *stream) { (void)stream; }
 void net_ipv6_transport_proc_emit(struct text_stream *stream,const char *leaf)
 { text_string(stream,leaf); text_string(stream,"\n"); }

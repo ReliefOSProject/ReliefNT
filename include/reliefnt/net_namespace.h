@@ -19,6 +19,8 @@ struct net_namespace {
     struct net_interface loopback;
     struct net_ipv4_route_node *ipv4_routes;
     struct net_ipv6_state *ipv6;
+    uint64_t udp_loopback_bytes;
+    uint64_t udp_loopback_packets;
 };
 
 /** @brief Allocate an empty network identity and retain its user owner.

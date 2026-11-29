@@ -80,7 +80,7 @@ void net_handle_udp_on(uint32_t ifindex, const uint8_t *ip, uint32_t total_len,
         sum += IPV4_PROTO_UDP + udp_len;
         if (net_checksum_finish(net_checksum_partial(sum, udp, udp_len))) return;
     }
-    net_udp_input(src_ip, net_get_u32(ip + 16), src_port, dst_port, udp + 8, udp_len - 8, (int)ifindex);
+    net_udp_input(NULL, src_ip, net_get_u32(ip + 16), src_port, dst_port, udp + 8, udp_len - 8, (int)ifindex);
     if (!udp_wait || udp_wait->done || (udp_wait->ifindex && udp_wait->ifindex != ifindex)) return;
     if (udp_wait->src_port && src_port != udp_wait->src_port) {
         return;
@@ -110,19 +110,21 @@ void net_handle_udp(const uint8_t *ip, uint32_t total_len, uint32_t ihl,
 }
 
 /** @brief Send an IPv4 datagram with an explicit bound interface or route selection.
+ * @param ns Borrowed route network. Hardware output belongs to the initial network.
  * @param ifindex Bound device or zero. @param source Optional source address.
  * @param destination Peer address. @param source_port Local port. @param destination_port Peer port.
  * @param data Borrowed payload. @param length Bytes. @return Zero or negative errno. */
-int net_ipv4_send_udp_on(uint32_t ifindex, uint32_t source, uint32_t destination,
+int net_ipv4_send_udp_on(struct net_namespace *ns, uint32_t ifindex, uint32_t source, uint32_t destination,
                           uint16_t source_port, uint16_t destination_port,
                           const void *data, uint32_t length)
 {
     if (length > 1472 || (length && !data)) return -LINUX_EMSGSIZE;
     struct net_ipv4_path path;
-    int result = net_ipv4_route_lookup(NULL, destination, source, ifindex, &path);
+    int result = net_ipv4_route_lookup(ns, destination, source, ifindex, &path);
     if (result < 0) return result;
+    if (ns || path.ifindex == NET_IF_LOOPBACK) return -LINUX_ENETUNREACH;
     uint8_t mac[6];
-    struct net_interface *interface = net_interface_get(NULL, path.ifindex);
+    struct net_interface *interface = net_interface_get(ns, path.ifindex);
     if (destination == UINT32_MAX || (interface && destination == interface->broadcast))
         net_memcpy(mac, net_broadcast_mac, 6);
     else if (net_resolve_mac_on(path.ifindex, path.next_hop, 1000, mac) < 0)
@@ -132,14 +134,14 @@ int net_ipv4_send_udp_on(uint32_t ifindex, uint32_t source, uint32_t destination
     return result < 0 ? result : 0;
 }
 
-/** @brief Send UDP with automatic output device selection.
+/** @brief Send initial-network UDP with automatic output device selection.
  * @param source Optional source. @param destination Peer. @param source_port Local port.
  * @param destination_port Peer port. @param data Payload. @param length Bytes.
  * @return Zero or negative errno. */
 int net_ipv4_send_udp(uint32_t source, uint32_t destination, uint16_t source_port,
                        uint16_t destination_port, const void *data, uint32_t length)
 {
-    return net_ipv4_send_udp_on(0, source, destination, source_port, destination_port, data, length);
+    return net_ipv4_send_udp_on(NULL, 0, source, destination, source_port, destination_port, data, length);
 }
 
 /** @brief Build a legacy UDP frame using destination-based route selection.

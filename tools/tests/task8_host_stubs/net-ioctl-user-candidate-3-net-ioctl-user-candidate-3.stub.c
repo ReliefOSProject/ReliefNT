@@ -87,7 +87,14 @@ __attribute__((noreturn)) int net_ipv6_output(struct net_namespace *ns,
     __builtin_trap();
 }
 /** @brief Trap if the fixture reaches unmodeled net_udp_input. */
-__attribute__((noreturn)) void net_udp_input(void) { __builtin_trap(); }
+__attribute__((noreturn)) void net_udp_input(struct net_namespace *ns,
+    uint32_t source, uint32_t destination, uint16_t source_port, uint16_t destination_port,
+    const void *data, uint32_t length, int ifindex)
+{
+    (void)ns; (void)source; (void)destination; (void)source_port;
+    (void)destination_port; (void)data; (void)length; (void)ifindex;
+    __builtin_trap();
+}
 /** @brief Trap if the fixture reaches unmodeled sched_sleep_current_until. */
 __attribute__((noreturn)) void sched_sleep_current_until(void) { __builtin_trap(); }
 /** @brief Trap if the fixture reaches unmodeled storage_inode_deny_write. */

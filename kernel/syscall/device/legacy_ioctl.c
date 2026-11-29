@@ -3,6 +3,7 @@
 extern int64_t task_inotify_fionread(struct task *, const struct task_file *, uint64_t) __attribute__((weak));
 #include <reliefnt/swap.h>
 #include <reliefnt/net_ipv6.h>
+#include <reliefnt/net_udp.h>
 #include <linux/if.h>
 #include <linux/socket.h>
 
@@ -320,6 +321,7 @@ blit_out:
  * @note The caller retains the kernel execution transaction and descriptor pins.
  * TIOCGPTN returns the master session's instance-local devpts index.
  * Privileged device and console controls require capabilities in the initial user namespace.
+ * UDP IPv6 network controls select the pinned socket's creation network and user owner.
  */
 int64_t syscall_legacy_ioctl(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
 {
@@ -350,7 +352,8 @@ int64_t syscall_legacy_ioctl(uint64_t number, uint64_t a0, uint64_t a1, uint64_t
             return task_socket_ioctl(file, a1, a2);
         if (file && (file->flags & TASK_FILE_FLAG_SOCKET_INET) && task_inet_family(file) == AF_INET6 &&
             (a1 == SIOCSIFADDR || a1 == SIOCDIFADDR || a1 == SIOCADDRT || a1 == SIOCDELRT))
-            return net_ipv6_interface_ioctl(NULL, (uint32_t)a1, a2);
+            return net_ipv6_interface_ioctl(file->kind == TASK_FILE_KIND_UDP ?
+                                             task_udp_namespace(file) : NULL, (uint32_t)a1, a2);
         if (file && (file->flags & TASK_FILE_FLAG_SOCKET_INET))
             return task_net_control(file, (uint32_t)a1, a2);
         if (file && (file->node.flags & STORAGE_NODE_FLAG_DEV_NODE) &&

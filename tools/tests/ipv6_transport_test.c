@@ -10,17 +10,23 @@
 #include <reliefnt/net_ipv6.h>
 
 void kernel_poll_readiness_notify(void) {}
+void net_tcp6_proc_emit(struct text_stream *stream) { (void)stream; }
+void net_tcp6_error_on(uint32_t index, const struct in6_addr *source,
+                       const struct in6_addr *destination, uint16_t source_port,
+                       uint16_t destination_port, int error, uint32_t mtu)
+{ (void)index; (void)source; (void)destination; (void)source_port;
+  (void)destination_port; (void)error; (void)mtu; abort(); }
 static const struct in6_addr loop6 = {.s6_addr = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1}};
 uint32_t net_ipv6_addresses(struct net_namespace *ns, struct net_ipv6_address *out, uint32_t capacity)
 {
-    (void)ns;
+    if (ns && !ns->loopback.config.local_ip) return 0;
     if (capacity) out[0] = (struct net_ipv6_address){.address = loop6, .ifindex = 1};
     return 1;
 }
 int net_ipv6_route(struct net_namespace *ns, const struct in6_addr *destination, uint32_t scope,
                    const struct in6_addr *bound, struct net_ipv6_path *path)
 {
-    (void)ns;
+    if (!net_interface_is_ready(ns, NET_IF_LOOPBACK)) return -LINUX_ENETDOWN;
     if (memcmp(destination, &loop6, sizeof(loop6)) || (scope && scope != 1)) return -LINUX_ENETUNREACH;
     *path = (struct net_ipv6_path){.source = udp6_any(bound) ? loop6 : *bound,
         .destination = *destination, .ifindex = 1, .mtu = 65536};
@@ -43,16 +49,15 @@ int net_ipv6_output(struct net_namespace *ns, const struct net_ipv6_path *path, 
                     const void *data, uint32_t length, int hops, uint32_t flowinfo, bool dont_fragment,
                     bool multicast_loop)
 {
-    (void)ns;
     const uint8_t *p = data;
     (void)flowinfo; (void)dont_fragment; (void)multicast_loop;
     assert(!net_ipv6_checksum(&path->source, &path->destination, protocol, data, length));
     if (protocol == 17) {
         assert(length >= 8);
-        assert(net_udp6_input(NULL, &path->source, &path->destination, (p[0] << 8) | p[1],
+        assert(net_udp6_input(ns, &path->source, &path->destination, (p[0] << 8) | p[1],
                               (p[2] << 8) | p[3], p + 8, length - 8, path->ifindex,
                               hops < 0 ? 64 : (uint8_t)hops));
-    } else net_raw6_input(NULL, &path->source, &path->destination, protocol, data, length,
+    } else net_raw6_input(ns, &path->source, &path->destination, protocol, data, length,
                           path->ifindex, hops < 0 ? 64 : (uint8_t)hops);
     return (int)length;
 }
@@ -118,9 +123,94 @@ static void test_bind_scope(void)
     task_udp_release(&files[fd]); files[fd].used=0;
 }
 
+static void test_udp6_namespace_bind(bool mapped)
+{
+    unsigned baseline = allocations;
+    struct net_namespace *first, *second;
+    assert(!net_namespace_create(NULL, &first));
+    assert(!net_namespace_create(NULL, &second));
+    enable_loopback(first);
+    enable_loopback(second);
+    current.net_ns = first;
+    int a = (int)call(__NR_socket, AF_INET6, SOCK_DGRAM | SOCK_NONBLOCK, 0, 0, 0);
+    int sender = (int)call(__NR_socket, AF_INET6, SOCK_DGRAM | SOCK_NONBLOCK, 0, 0, 0);
+    int conflict = (int)call(__NR_socket, AF_INET6, SOCK_DGRAM | SOCK_NONBLOCK, 0, 0, 0);
+    current.net_ns = second;
+    int b = (int)call(__NR_socket, AF_INET6, SOCK_DGRAM | SOCK_NONBLOCK, 0, 0, 0);
+    current.net_ns = NULL;
+    int initial = (int)call(__NR_socket, AF_INET6, SOCK_DGRAM | SOCK_NONBLOCK, 0, 0, 0);
+    assert(a >= 0 && b >= 0 && sender >= 0 && conflict >= 0 && initial >= 0);
+    assert(first->references == 4 && second->references == 2);
+    assert(task_udp_namespace(&files[a]) == first);
+    struct sockaddr_in6 address = {.sin6_family = AF_INET6, .sin6_port = swap16(55111),
+        .sin6_addr = mapped ? udp6_map(0x7f000001) : loop6};
+    assert(!call(__NR_bind, a, (uintptr_t)&address, sizeof(address), 0, 0));
+    assert(!call(__NR_bind, b, (uintptr_t)&address, sizeof(address), 0, 0));
+    assert(!call(__NR_bind, initial, (uintptr_t)&address, sizeof(address), 0, 0));
+    assert(call(__NR_bind, conflict, (uintptr_t)&address, sizeof(address), 0, 0) == -LINUX_EADDRINUSE);
+    current.net_ns = second;
+    assert(task_udp_send(&files[sender], "scope6", 6, 0, (uintptr_t)&address, sizeof(address)) == 6);
+    char data[16];
+    assert(task_udp_recv(&files[b], data, sizeof(data), 0, 0, 0) == -LINUX_EAGAIN);
+    assert(task_udp_recv(&files[initial], data, sizeof(data), 0, 0, 0) == -LINUX_EAGAIN);
+    check_proc_socket("udp6", b, a);
+    current.net_ns = first;
+    check_proc_socket("udp6", a, b);
+    struct sockaddr_in6 source;
+    uint32_t size = sizeof(source);
+    assert(task_udp_recv(&files[a], data, sizeof(data), 0, (uintptr_t)&source, (uintptr_t)&size) == 6);
+    assert(!memcmp(data, "scope6", 6) && !memcmp(&source.sin6_addr, &address.sin6_addr, 16));
+    first->loopback.up = false;
+    uint64_t counted = first->udp_loopback_packets;
+    assert(task_udp_send(&files[sender], "down", 4, 0, (uintptr_t)&address, sizeof(address)) == -LINUX_ENETDOWN);
+    assert(!task_udp_available(&files[a]) && first->udp_loopback_packets == counted);
+    first->loopback.up = true;
+    const char physical[] = "eth0";
+    assert(call(__NR_setsockopt, a, SOL_SOCKET, SO_BINDTODEVICE,
+                (uintptr_t)physical, sizeof(physical)) == -LINUX_ENODEV);
+    if (!mapped) {
+        current.net_ns = NULL;
+        uint8_t quote[48] = {0};
+        quote[0] = 0x60;
+        quote[6] = 17;
+        memcpy(quote + 8, &loop6, 16);
+        memcpy(quote + 24, &loop6, 16);
+        net_put_u16(quote + 40, 55111);
+        net_put_u16(quote + 42, 55112);
+        net_ipv6_socket_error_on(first, NET_IF_LOOPBACK, quote, sizeof(quote), LINUX_ECONNREFUSED, 0);
+        assert(udp_from_file(&files[a])->error == LINUX_ECONNREFUSED);
+        assert(!udp_from_file(&files[b])->error && !udp_from_file(&files[initial])->error);
+        udp_from_file(&files[a])->error = 0;
+        net_ipv6_socket_error(quote, sizeof(quote), LINUX_EMSGSIZE, 1280);
+        assert(udp_from_file(&files[initial])->error == LINUX_EMSGSIZE);
+        assert(!udp_from_file(&files[a])->error && !udp_from_file(&files[b])->error);
+        assert(net_udp6_input(second, &loop6, &loop6, 55112, 55111, "input6", 6, NET_IF_LOOPBACK, 64));
+        assert(task_udp_recv(&files[b], data, sizeof(data), 0, 0, 0) == 6);
+        assert(!memcmp(data, "input6", 6));
+        assert(!task_udp_available(&files[a]));
+    }
+    current.net_ns = NULL;
+    net_namespace_put(first);
+    net_namespace_put(second);
+    close_udp(sender);
+    close_udp(conflict);
+    assert(first->references == 1 && second->references == 1);
+    close_udp(a);
+    close_udp(b);
+    close_udp(initial);
+    assert(allocations == baseline);
+    /* The initial-network legacy regression checks exact accounting below. */
+    loopback_bytes = loopback_packets = 0;
+    puts(mapped ? "PASS mapped UDP creating-net delivery, proc, down-lo and references" :
+        "PASS IPv6 UDP creating-net delivery, proc, down-lo, ICMPv6 errors and references");
+}
+
 int main(void)
 {
     current.cap_effective = 1ULL << CAP_NET_BIND_SERVICE;
+    test_udp6_namespace_bind(false);
+    test_udp6_namespace_bind(true);
+    test_udp_namespace_failures_and_owner(AF_INET6);
     test_bind_scope();
     int fd = (int)call(__NR_socket, AF_INET6, SOCK_DGRAM | SOCK_NONBLOCK, 0, 0, 0);
     assert(fd >= 0);
@@ -240,7 +330,6 @@ int main(void)
     return ipv4_udp_regression_main();
 }
 
-bool net_interface_is_ready(struct net_namespace *ns, uint32_t index) { return index >= 1 && index <= 3; }
 const uint8_t *netdev_mac(uint32_t index) { (void)index; return e1000_mac(); }
 int netdev_send(uint32_t index, const void *frame, uint32_t length)
 { (void)index; return e1000_send(frame, length); }

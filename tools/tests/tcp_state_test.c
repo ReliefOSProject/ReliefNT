@@ -94,9 +94,9 @@ int e1000_poll(void *frame, uint32_t capacity, uint32_t *length)
     *length = 42;
     return 1;
 }
-void net_udp_input(uint32_t source, uint32_t destination, uint16_t source_port,
+void net_udp_input(struct net_namespace *ns, uint32_t source, uint32_t destination, uint16_t source_port,
                    uint16_t destination_port, const void *data, uint32_t length, int ifindex)
-{ (void)ifindex; (void)source; (void)destination; (void)source_port; (void)destination_port; (void)data; (void)length; }
+{ (void)ns; (void)ifindex; (void)source; (void)destination; (void)source_port; (void)destination_port; (void)data; (void)length; }
 void net_packet_input(const void *frame, uint32_t length) { (void)frame; (void)length; }
 void console_printf(const char *format, ...) { (void)format; }
 
@@ -137,13 +137,17 @@ int task_udp_recv(struct task_file *file, void *buffer, uint32_t length,
 
 /* UDP and NIC counters are separate owners; this fixture only supplies their
  * boundaries. TCP, route, ARP and UNIX emitters execute production bodies. */
-void net_udp_proc_emit(struct text_stream *stream)
+void net_udp_proc_emit(struct net_namespace *ns, struct text_stream *stream)
 {
+    (void)ns;
     (void)stream;
     abort();
 }
-void net_loopback_proc_emit(struct text_stream *stream)
+void net_udp6_proc_emit(struct net_namespace *ns, struct text_stream *stream)
+{ (void)ns; (void)stream; abort(); }
+void net_loopback_proc_emit(struct net_namespace *ns, struct text_stream *stream)
 {
+    (void)ns;
     (void)stream;
     abort();
 }

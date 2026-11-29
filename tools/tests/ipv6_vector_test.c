@@ -30,10 +30,9 @@ uint16_t net_ipv6_checksum(const struct in6_addr *source,const struct in6_addr *
 int net_ipv6_output(struct net_namespace *ns, const struct net_ipv6_path *path,uint8_t protocol,const void *data,
                     uint32_t length,int hops,uint32_t flowinfo,bool df,bool multicast_loop)
 {
-    (void)ns;
     (void)flowinfo;(void)df;(void)multicast_loop;const uint8_t *p=data;
     assert(protocol==17 && length>=8 && !net_ipv6_checksum(&path->source,&path->destination,protocol,data,length));
-    assert(net_udp6_input(NULL, &path->source,&path->destination,(p[0]<<8)|p[1],(p[2]<<8)|p[3],
+    assert(net_udp6_input(ns, &path->source,&path->destination,(p[0]<<8)|p[1],(p[2]<<8)|p[3],
                           p+8,length-8,path->ifindex,hops<0 ? 64 : (uint8_t)hops));
     return (int)length;
 }
@@ -42,8 +41,6 @@ int net_ipv6_multicast_change(struct net_namespace *ns, const struct in6_addr *a
 
 int file_can_read(const struct task_file *file) { return file != NULL; }
 int file_can_write(const struct task_file *file) { return file != NULL; }
-int user_range_readable(uint64_t address, uint64_t length)
-{ return user_range_ok(address,length) ? 0 : -LINUX_EFAULT; }
 
 /* The scalar fallback is only reached by the old, incorrect vector path. */
 int64_t syscall_io_write(uint64_t fd, uint64_t address, uint64_t length)

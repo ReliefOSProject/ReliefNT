@@ -911,6 +911,8 @@
         "tools/tests/task8_host_stubs/inet_available_unreached.c",
         "tools/tests/task8_host_stubs/device_page_unreached.c",
         "kernel/sched/user_namespace.c",
+        "net/namespace/namespace.c",
+        "net/ipv6/state.c",
         "-o",
         "{tmp}/inet-message-user-candidate-3"
       ]
@@ -1479,6 +1481,9 @@
         "{tmp}/net-ioctl-user-candidate-3.2.o",
         "tools/tests/task8_host_stubs/net-ioctl-user-candidate-3-net-ioctl-user-candidate-3.stub.c",
         "tools/tests/task8_host_stubs/no_prlimit_identity.c",
+        "net/namespace/namespace.c",
+        "net/ipv6/state.c",
+        "kernel/sched/user_namespace.c",
         "-o",
         "{tmp}/net-ioctl-user-candidate-3"
       ]
@@ -2598,6 +2603,9 @@
         "{tmp}/udp-user-candidate-1.1.o",
         "tools/tests/task8_host_stubs/udp-user-candidate-1-udp-user-candidate-1.stub.c",
         "tools/tests/task8_host_stubs/no_prlimit_identity.c",
+        "net/namespace/namespace.c",
+        "net/ipv6/state.c",
+        "kernel/sched/user_namespace.c",
         "-o",
         "{tmp}/udp-user-candidate-1"
       ]

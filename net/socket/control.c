@@ -16,8 +16,8 @@
  * @param file Borrowed socket OFD under execution ownership.
  * @param request Native ioctl number. @param address User argument address.
  * @return Zero, negative errno, or a user-memory prerequisite wait marker.
- * Netlink interface changes use the retained network's user owner. Internet
- * transport and private control operations currently use the initial network.
+ * Netlink and UDP interface operations use the retained creation network and
+ * its user owner. Private global control on noninitial UDP returns EOPNOTSUPP.
  */
 int task_net_control(struct task_file *file, uint32_t request, uint64_t address)
 {
@@ -43,9 +43,11 @@ int task_net_control(struct task_file *file, uint32_t request, uint64_t address)
     if (request >= 0x8900 && request <= 0x89ff) {
         if (file->kind == TASK_FILE_KIND_NETLINK)
             return task_netlink_ioctl(file, request, address);
-        return net_interface_ioctl(NULL, request, address);
+        return net_interface_ioctl(file->kind == TASK_FILE_KIND_UDP ?
+                                    task_udp_namespace(file) : NULL, request, address);
     }
     if (request != RELIEFOS_NET_CONTROL_IOCTL) return -LINUX_ENOTTY;
+    if (file->kind == TASK_FILE_KIND_UDP && task_udp_namespace(file)) return -LINUX_EOPNOTSUPP;
     struct reliefos_net_control control;
     int rc=socket_user_import(task,address,&control,sizeof(control));if(rc)return rc;
     rc=socket_user_prepare(task,address,sizeof(control),true);if(rc)return rc;
