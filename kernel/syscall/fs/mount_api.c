@@ -1,11 +1,18 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "../internal.h"
+#include <reliefnt/procfs.h>
 #include <reliefnt/tmpfs.h>
+
+enum syscall_fs_type {
+    SYSCALL_FS_TMPFS,
+    SYSCALL_FS_PROC,
+};
 
 /* A context belongs to one open-file description, including its duplicates. */
 struct syscall_fs_context {
     struct vfs_path root;
     uint32_t uid, gid;
+    enum syscall_fs_type type;
     bool created, mounted;
     int readonly_change;
     char options[VFS_PATH_MAX];
@@ -20,7 +27,7 @@ void syscall_fs_context_release(void *object)
     kernel_free(context);
 }
 
-/** @brief Create a tmpfs configuration owned by a new descriptor.
+/** @brief Create a supported filesystem configuration owned by a new descriptor.
  * @param task Calling descriptor-table owner. @param type_user User filesystem name.
  * @param flags Native fsopen flags. @return Descriptor or negative errno.
  * Text survives lookup retries and failed allocation leaves no descriptor.
@@ -31,14 +38,17 @@ static int64_t mount_api_open(struct task *task, uint64_t type_user, uint32_t fl
     struct task_user_text type = {0};
     int rc = task_lookup_user_text(task, type_user, VFS_NAME_MAX + 1, false, &type);
     if (rc) return rc;
-    if (__builtin_strcmp(type.text, "tmpfs")) rc = -RELIEFOS_ENODEV;
+    enum syscall_fs_type filesystem = SYSCALL_FS_TMPFS;
+    if (!__builtin_strcmp(type.text, "proc")) filesystem = SYSCALL_FS_PROC;
+    else if (__builtin_strcmp(type.text, "tmpfs")) rc = -RELIEFOS_ENODEV;
     struct syscall_fs_context *context = NULL;
     if (!rc) {
         context = kernel_malloc(sizeof(*context));
         if (!context) rc = -RELIEFOS_ENOMEM;
     }
     if (!rc) {
-        *context = (struct syscall_fs_context){.uid = task->fsuid, .gid = task->fsgid};
+        *context = (struct syscall_fs_context){.uid = task->fsuid, .gid = task->fsgid,
+                                               .type = filesystem};
         struct task_file *file = NULL;
         int fd = task_allocate_fd(task, 0, &file);
         if (fd < 0) rc = fd;
@@ -70,7 +80,7 @@ static int mount_api_context(struct task *task, int32_t fd, struct syscall_fs_co
     return 0;
 }
 
-/** @brief Validate and queue one tmpfs parameter without partial state changes.
+/** @brief Validate and queue one supported parameter without partial state changes.
  * @param task Caller with an optional retry scope. @param context Live context.
  * @param command SET_FLAG or SET_STRING. @param key_user Required key.
  * @param value_user String value or NULL for a flag.
@@ -84,6 +94,10 @@ static int mount_api_parameter(struct task *task, struct syscall_fs_context *con
     if (!rc && command == FSCONFIG_SET_STRING)
         rc = task_lookup_user_text(task, value_user, VFS_PATH_MAX, false, &value);
     if (rc) goto done;
+    if (context->type == SYSCALL_FS_PROC) {
+        rc = -RELIEFOS_EINVAL;
+        goto done;
+    }
     if (command == FSCONFIG_SET_FLAG) {
         if (!__builtin_strcmp(key.text, "ro")) context->readonly_change = 1;
         else if (!__builtin_strcmp(key.text, "rw")) context->readonly_change = -1;
@@ -122,7 +136,7 @@ done:
     return rc;
 }
 
-/** @brief Create or reconfigure the context's tmpfs transactionally.
+/** @brief Create or reconfigure the context's filesystem transactionally.
  * @param context Borrowed context. @param command CREATE or RECONFIGURE.
  * @return Zero or negative state, option, busy or resource errno.
  * Pending parameters are consumed only after a successful operation.
@@ -134,8 +148,11 @@ static int mount_api_commit(struct syscall_fs_context *context, uint32_t command
         if (context->created) return -RELIEFOS_EBUSY;
         struct vfs_mount *mount = NULL;
         uint64_t flags = context->readonly_change > 0 ? MS_RDONLY : 0;
-        rc = storage_new_tmpfs_mount("none", flags, context->options,
-                                     context->uid, context->gid, &mount);
+        if (context->type == SYSCALL_FS_PROC)
+            rc = proc_create_vfs_mount(&mount);
+        else
+            rc = storage_new_tmpfs_mount("none", flags, context->options,
+                                         context->uid, context->gid, &mount);
         if (!rc) rc = vfs_mount_detached_root(mount, &context->root);
         vfs_mount_put(mount);
         if (!rc) context->created = true;

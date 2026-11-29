@@ -110,6 +110,11 @@ dup、fork 和文件映射持有的同一打开文件描述也会延续这项限
 ``FSCONFIG_CMD_CREATE`` 使用已设置选项创建文件系统，创建失败可重试。
 上下文由打开文件描述持有，dup 或 fork 后共享，最后一个引用释放时清理。
 
+``fsopen("proc", FSOPEN_CLOEXEC)`` 也可创建独立 proc 上下文，随后通过
+``FSCONFIG_CMD_CREATE``、``fsmount`` 和 ``move_mount`` 创建并接入挂载。
+当前 proc 上下文的参数（包括 ``hidepid``）返回 ``EINVAL``；挂载属性由
+``fsmount`` 指定。
+
 ``fsmount`` 返回指向游离挂载根的 ``O_PATH`` 描述符，支持 ``FSMOUNT_CLOEXEC``
 以及只读、nosuid、nodev、noexec 和 atime 属性。可通过该描述符相对访问文件，
 也可通过 ``/proc/self/fd`` 重新打开目录。成功后，上下文可使用 ``fsconfig``

@@ -2679,6 +2679,60 @@ static void runtime_new_mount_api(struct vfs_namespace *ns,const struct vfs_path
     puts("PASS new mount API: FD reuse, failed publication, readonly retry, reopen and attach");
 }
 
+/** @brief Exercise proc contexts and reject options outside the proc backend. */
+static void runtime_proc_mount_api(struct vfs_namespace *ns,const struct vfs_path *root,
+                                   struct tmpfs_super *fs)
+{
+    struct tmpfs_super *proc_fixture=NULL;
+    assert(!g_volumes[4].ready);
+    assert(!tmpfs_new(4,0,NULL,0,0,&proc_fixture));
+    g_volumes[4]=(struct storage_volume){.volume_id=4,.kind=STORAGE_VOLUME_ANONYMOUS,
+        .ready=true,.filesystem=STORAGE_FILESYSTEM_TMPFS,.fs_ops=&storage_tmpfs_ops,
+        .tmpfs=proc_fixture};
+    struct {
+        char type[8], size[8], bytes[16], hidepid[8], invisible[16];
+        char target[32], empty[1];
+    } user={"proc","size","1048576","hidepid","invisible","/proc-new-api",""};
+    struct task actor={.pid=907,.cap_effective=1ULL<<CAP_SYS_ADMIN};
+    sched_task_limits(&actor)->nofile.rlim_cur=32;
+    vfs_path_get(root,&actor.fs_paths.root);vfs_path_get(root,&actor.fs_paths.cwd);
+    lookup_user_base=(uintptr_t)&user;lookup_user_bytes=sizeof(user);
+    assert(!tmpfs_create(fs,user.target,LINUX_S_IFDIR|0755,NULL,NULL));
+
+    int context=scoped_mount_call(ns,&actor,__NR_fsopen,(uintptr_t)user.type,1,0,0,0);
+    assert(context>=0);
+    assert(task_descriptor_for_fd(&actor,context)->fd_flags & RELIEFOS_FD_CLOEXEC);
+    assert(scoped_mount_call(ns,&actor,__NR_fsconfig,context,1,
+        (uintptr_t)user.size,(uintptr_t)user.bytes,0)==-EINVAL);
+    assert(scoped_mount_call(ns,&actor,__NR_fsconfig,context,1,
+        (uintptr_t)user.hidepid,(uintptr_t)user.invisible,0)==-EINVAL);
+    test_fail_heap_after=0;
+    assert(scoped_mount_call(ns,&actor,__NR_fsconfig,context,6,0,0,0)==-ENOMEM);
+    test_fail_heap_after=-1;
+    assert(scoped_mount_call(ns,&actor,__NR_fsmount,context,0,0,0,0)==-EINVAL);
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,6,0,0,0));
+    assert(scoped_mount_call(ns,&actor,__NR_fsconfig,context,6,0,0,0)==-EBUSY);
+    int mountfd=scoped_mount_call(ns,&actor,__NR_fsmount,context,1,0x0e,0,0);
+    assert(mountfd>=0);
+    struct task_file *mount_file=task_file_for_fd(&actor,mountfd);
+    assert(mount_file && vfs_path_node(&mount_file->path_ref)->volume_id==4);
+    assert((vfs_path_mount_flags(&mount_file->path_ref)&(MS_NODEV|MS_NOSUID|MS_NOEXEC))==
+           (MS_NODEV|MS_NOSUID|MS_NOEXEC));
+    assert(!scoped_mount_call(ns,&actor,__NR_move_mount,mountfd,(uintptr_t)user.empty,
+        (uint32_t)LINUX_AT_FDCWD,(uintptr_t)user.target,4));
+    struct vfs_path attached={0};
+    assert(!vfs_path_lookup(ns,root,root,user.target,0,&attached));
+    assert(vfs_path_equal(&attached,&mount_file->path_ref));
+    task_discard_file_fd(&actor,context);task_discard_file_fd(&actor,mountfd);
+    assert(!vfs_mount_unmount(ns,&attached));vfs_path_put(&attached);
+    assert(!tmpfs_unlink(fs,user.target,true));
+    vfs_path_put(&actor.fs_paths.root);vfs_path_put(&actor.fs_paths.cwd);
+    assert(!g_volumes[4].vfs_mounts && !storage_inode_volume_busy(4));
+    tmpfs_destroy(proc_fixture);g_volumes[4]=(struct storage_volume){0};
+    lookup_user_base=lookup_user_bytes=0;
+    puts("PASS proc mount API: option rejection, create retry and attachment");
+}
+
 /** @brief Read a generated cgroup control by its retained inode and check exact bytes. */
 static void cgroup_check_text(const struct vfs_path *directory,const char *name,const char *expected)
 {
@@ -4420,6 +4474,7 @@ int main(int argc,char **argv)
     runtime_failed_teardown();
     runtime_detached_mount(&ns,&root);
     runtime_new_mount_api(&ns,&root,fs);
+    runtime_proc_mount_api(&ns,&root,fs);
     runtime_attachment_policies(&ns,&root);
     runtime_mount_syscalls(&ns,&root,fs);
     runtime_file_bind(&ns,&root,fs);
