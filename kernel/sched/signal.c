@@ -52,16 +52,13 @@ void sched_wake_process_signal(uint32_t tgid, uint64_t bit)
     if (woke) sched_request_reschedule_all_online();
 }
 
-void sched_notify_parent_exit(struct task *task)
+/** @brief Notify the current parent of a waitable group exit if not yet reported.
+ * @param leader Group leader, nullable. Caller holds scheduler_lock.
+ */
+void sched_notify_parent_exit_locked(struct task *leader)
 {
-    uint64_t flags;
-    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
-    struct task *leader = sched_find(sched_task_tgid(task));
     if (!leader || leader->state != TASK_EXITED || leader->running_cpu != SCHED_CPU_NONE ||
-        thread_group_pending(leader->pid, leader) || leader->parent_exit_notified) {
-        kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
-        return;
-    }
+        thread_group_pending(leader->pid, leader) || leader->parent_exit_notified) return;
     leader->parent_exit_notified = 1;
     unsigned sig = leader->parent_exit_signal;
     if (leader->parent_pid && sig && sig < KERNEL_SIGNAL_ACTION_MAX) {
@@ -76,6 +73,17 @@ void sched_notify_parent_exit(struct task *task)
             break;
         }
     }
+}
+
+/** @brief Notify the current parent after a thread finishes exit cleanup.
+ * @param task Retiring group member, retained by the caller.
+ * Takes scheduler_lock to resolve the leader and its current parent together.
+ */
+void sched_notify_parent_exit(struct task *task)
+{
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    sched_notify_parent_exit_locked(sched_find(sched_task_tgid(task)));
     kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
 }
 

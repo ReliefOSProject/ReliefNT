@@ -128,8 +128,9 @@ int sched_set_task_exec_params(uint32_t pid, uint32_t argc, char *const argv[],
  * @param task Current task under exclusive execution ownership; required.
  * @return Zero when ready, negative file-table error, or EAGAIN while a remote
  * sibling is retiring. Retains the filesystem state shared via CLONE_FS.
- * During de-threading, the retired leader's PID charge does not follow its
- * PID to the surviving task. Called without scheduler_lock; takes it for signals.
+ * During de-threading, the child subreaper setting follows the process
+ * identity; the retired leader's PID charge does not. Called without
+ * scheduler_lock; takes it for signals and the leader handover.
  */
 int sched_prepare_exec_current(struct task *task)
 {
@@ -187,6 +188,7 @@ int sched_prepare_exec_current(struct task *task)
         task->parent_pid = leader->parent_pid;
         task->parent_exit_signal = leader->parent_exit_signal;
         task->parent_exit_notified = 0;
+        task->child_subreaper = __atomic_load_n(&leader->child_subreaper, __ATOMIC_RELAXED);
         task->flags |= leader->flags & TASK_FLAG_WAITABLE_CHILD;
         leader->flags &= ~TASK_FLAG_WAITABLE_CHILD;
         if (cgroup2_task_reap) cgroup2_task_reap(leader);

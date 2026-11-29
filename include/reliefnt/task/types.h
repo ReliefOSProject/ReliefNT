@@ -546,6 +546,8 @@ struct task {
     bool nproc_exceeded;
     /* Copied by fork/clone and retained by exec; only uname.sysname changes. */
     bool uname_linux;
+    /* Process property on the thread-group leader; accessed atomically at runtime. */
+    bool child_subreaper;
 #ifdef CONFIG_SECCOMP_FILTER
     struct seccomp_filter *seccomp_filter;
     uint32_t seccomp_count; /* Last published count, also visible for zombies. */

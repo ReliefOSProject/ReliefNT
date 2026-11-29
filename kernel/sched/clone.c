@@ -243,6 +243,8 @@ int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flag
     *child = *parent;
     /* Borrowed by the shallow copy; only successful publication takes a charge. */
     child->cgroup = NULL;
+    /* Forked processes start unset and new threads use their existing leader. */
+    child->child_subreaper = false;
 #ifdef CONFIG_SECCOMP_FILTER
     /* The shallow copy hasn't taken a reference, nor does a new thread
      * inherit a pending synchronous signal. */

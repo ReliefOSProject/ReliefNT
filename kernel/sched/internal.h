@@ -787,6 +787,13 @@ void sched_signalfd_reconfigure(struct task *updater);
 
 void sched_wake_process_signal(uint32_t tgid, uint64_t bit);
 
+/** @brief Report a waitable group exit once to its current parent.
+ * @param leader Group leader, nullable. Caller holds scheduler_lock.
+ */
+void sched_notify_parent_exit_locked(struct task *leader);
+/** @brief Report group exit after a member finishes cleanup.
+ * @param task Retiring member, retained by caller. Takes scheduler_lock.
+ */
 void sched_notify_parent_exit(struct task *task);
 
 void sched_itimer_task(struct task *task, const struct linux_itimerval *value, struct linux_itimerval *old);

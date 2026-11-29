@@ -576,19 +576,108 @@ int sched_publish_user_task(uint32_t pid)
     return rc;
 }
 
+/** @brief Choose a living reaper thread, preferring the process leader.
+ * @param leader Borrowed process leader, nullable.
+ * @return Borrowed live member, or NULL. Caller holds scheduler_lock.
+ * Already exited threads awaiting remote CPU or resource retirement cannot reap.
+ */
+static const struct task *sched_live_reaper_thread_locked(const struct task *leader)
+{
+    if (!leader || leader->kind != TASK_KIND_USER ||
+        (leader->flags & TASK_FLAG_LAUNCH_PREPARING)) return NULL;
+    if (leader->state != TASK_EXITED) return leader;
+    for (uint32_t i = 0; i < task_count; ++i) {
+        const struct task *member = tasks[i];
+        if (member->pid && member->state != TASK_EXITED && sched_task_tgid(member) == leader->pid)
+            return member;
+    }
+    return NULL;
+}
+
+/** @brief Choose the nearest live ancestor subreaper, otherwise PID 1.
+ * @param exiting Task in a process that has no living thread.
+ * @return Borrowed live reaper thread, or NULL before init exists.
+ * Caller holds scheduler_lock; the current kernel has one PID namespace.
+ */
+static const struct task *sched_ancestor_reaper_locked(const struct task *exiting)
+{
+    uint32_t ancestor_pid = exiting->parent_pid;
+    for (uint32_t depth = 0; ancestor_pid > 1 && depth < task_count; ++depth) {
+        const struct task *ancestor = sched_find(ancestor_pid);
+        if (!ancestor) break;
+        if (__atomic_load_n(&ancestor->child_subreaper, __ATOMIC_RELAXED)) {
+            const struct task *reaper = sched_live_reaper_thread_locked(ancestor);
+            if (reaper) return reaper;
+        }
+        ancestor_pid = ancestor->parent_pid;
+    }
+    return sched_live_reaper_thread_locked(sched_find(1));
+}
+
+/** @brief Update process and creating-thread parent links after a first exit.
+ * @param exiting Just-exited task, still retained in the task table.
+ * Caller holds scheduler_lock. A live sibling retains process parentage.
+ * A fully adopted zombie is notified under the same lock as its new parent
+ * assignment, so a later reaper exit cannot redirect a stale signal.
+ */
+static void sched_reparent_on_exit_locked(const struct task *exiting)
+{
+    uint32_t tgid = sched_task_tgid(exiting);
+    const struct task *leader = exiting->pid == tgid ? exiting : sched_find(tgid);
+    const struct task *sibling = sched_live_reaper_thread_locked(leader);
+    const struct task *reaper = sibling;
+    bool resolved = sibling != NULL;
+    if (!sibling) {
+        const struct task *old_parent = sched_find(exiting->parent_pid);
+        if (old_parent && old_parent->process_group != exiting->process_group &&
+            old_parent->process_session == exiting->process_session)
+            sched_mark_orphaned_group(exiting->process_group);
+    }
+    for (uint32_t i = 0; i < task_count; ++i) {
+        struct task *child = tasks[i];
+        if (!child->pid) continue;
+        bool lost_thread = child->pdeath_parent_pid == exiting->pid;
+        bool lost_process = !sibling && child->parent_pid == tgid;
+        if (!lost_thread && !lost_process) continue;
+        if (!resolved) {
+            reaper = sched_ancestor_reaper_locked(exiting);
+            resolved = true;
+        }
+        if (lost_thread) {
+            if (child->pdeath_signal) child->flags |= TASK_FLAG_PDEATH_NOTIFY;
+            child->pdeath_parent_pid = reaper ? reaper->pid : 0;
+        }
+        if (!lost_process) continue;
+        child->parent_pid = reaper ? sched_task_tgid(reaper) : 0;
+        if (!reaper) {
+            child->flags &= ~TASK_FLAG_WAITABLE_CHILD;
+            if (child->state == TASK_EXITED && cgroup2_task_reap) cgroup2_task_reap(child);
+        } else if (child->pid == sched_task_tgid(child) &&
+                   !(child->flags & TASK_FLAG_LAUNCH_PREPARING)) {
+            child->parent_exit_signal = 17; /* SIGCHLD */
+            child->parent_exit_notified = 0;
+            child->flags |= TASK_FLAG_WAITABLE_CHILD;
+            if (child->flags & TASK_FLAG_RESOURCES_RELEASED) sched_notify_parent_exit_locked(child);
+        }
+        /* The new parent may still connect a stopped group to its session. */
+        if (child->process_session == exiting->process_session &&
+            child->process_group != exiting->process_group)
+            sched_mark_orphaned_group(child->process_group);
+    }
+}
+
 /**
- * @brief Publish terminal task state and log its first exit after releasing the scheduler lock.
+ * @brief Publish terminal task state, hand over children and log the first exit.
  * @param pid Task identifier; PID 1 panics and an absent PID has no exit event.
  * @param code Exit status; repeated calls retain the existing status-update and cleanup semantics.
  * The caller must not hold scheduler_lock. Capture a bounded diagnostic under
- * that lock, update cgroup population once, and defer resource release until
- * the CPU reservation is quiescent.
+ * that lock, update cgroup population and parent links once, and defer resource
+ * release until the CPU reservation is quiescent.
  */
 void sched_exit(uint32_t pid, uint64_t code)
 {
     uint64_t flags;
     bool gpu_owner_quiescent = false;
-    bool adopted_zombie = false;
     bool exit_event = false;
     uint32_t exit_pid = 0;
     uint64_t exit_code = 0;
@@ -618,65 +707,7 @@ void sched_exit(uint32_t pid, uint64_t code)
             break;
         }
     }
-    if (exiting && !thread_group_pending(sched_task_tgid(exiting), exiting)) {
-        const struct task *parent = sched_find(exiting->parent_pid);
-        if (parent && parent->process_group != exiting->process_group &&
-            parent->process_session == exiting->process_session)
-            sched_mark_orphaned_group(exiting->process_group);
-    }
-    for (uint32_t i = 0; i < task_count; ++i) {
-        if (exiting && !thread_group_pending(sched_task_tgid(exiting), exiting) &&
-            tasks[i]->parent_pid == sched_task_tgid(exiting)) {
-            if (tasks[i]->process_session == exiting->process_session &&
-                tasks[i]->process_group != exiting->process_group)
-                sched_mark_orphaned_group(tasks[i]->process_group);
-            struct task *reaper = sched_find(1);
-            if (reaper && reaper != exiting && reaper->state != TASK_EXITED) {
-                tasks[i]->parent_pid = 1;
-                /* Thread siblings follow the parent relationship, but only
-                 * process leaders become waitable children of PID 1. */
-                if (tasks[i]->pid == sched_task_tgid(tasks[i]) &&
-                    !(tasks[i]->flags & TASK_FLAG_LAUNCH_PREPARING)) {
-                    tasks[i]->parent_exit_signal = 17;
-                    tasks[i]->parent_exit_notified = 0;
-                    tasks[i]->flags |= TASK_FLAG_WAITABLE_CHILD;
-                    if (tasks[i]->state == TASK_EXITED &&
-                        tasks[i]->running_cpu == SCHED_CPU_NONE &&
-                        !thread_group_pending(tasks[i]->pid, tasks[i])) adopted_zombie = true;
-                }
-            } else {
-                tasks[i]->parent_pid = 0;
-                tasks[i]->flags &= ~TASK_FLAG_WAITABLE_CHILD;
-                if (tasks[i]->state == TASK_EXITED && cgroup2_task_reap) cgroup2_task_reap(tasks[i]);
-            }
-        }
-    }
-    if (exiting && exit_event) {
-        /* Reparent the real-parent link within the surviving thread group
-         * first. Only a dying group hands children to init. This link also
-         * determines which thread can wait with __WNOTHREAD. */
-        uint32_t reaper_pid = 0;
-        if (exiting->kind == TASK_KIND_USER) {
-            uint32_t group = sched_task_tgid(exiting);
-            for (uint32_t i = 0; i < task_count; ++i) {
-                const struct task *candidate = tasks[i];
-                if (candidate->pid && candidate->state != TASK_EXITED &&
-                    sched_task_tgid(candidate) == group) {
-                    reaper_pid = candidate->pid;
-                    break;
-                }
-            }
-        }
-        if (!reaper_pid) {
-            const struct task *init = sched_find(1);
-            if (init && init->state != TASK_EXITED) reaper_pid = 1;
-        }
-        for (uint32_t i = 0; i < task_count; ++i) {
-            if (tasks[i]->pdeath_parent_pid != exit_pid) continue;
-            if (tasks[i]->pdeath_signal) tasks[i]->flags |= TASK_FLAG_PDEATH_NOTIFY;
-            tasks[i]->pdeath_parent_pid = reaper_pid;
-        }
-    }
+    if (exit_event) sched_reparent_on_exit_locked(exiting);
     if (exiting) {
         /* Detach a dying parent before its task slot can be reused. */
         vfork_parent_exit_locked(exiting);
@@ -690,10 +721,6 @@ void sched_exit(uint32_t pid, uint64_t code)
                        exit_pid,
                        exit_name,
                        (unsigned long long)exit_code);
-    }
-    if (adopted_zombie) {
-        struct task *reaper = sched_find(1);
-        if (reaper && reaper->state != TASK_EXITED) sched_signal_user_process(1, 17);
     }
     /* Signal delivery takes scheduler locks itself and may terminate a group. */
     for (uint32_t i = 0; i < task_count; ++i) {

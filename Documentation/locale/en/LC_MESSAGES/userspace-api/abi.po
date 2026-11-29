@@ -48,6 +48,15 @@ msgstr ""
 " across the kernel, exported headers, userspace wrappers, consumers, and necessary validation. "
 "Updating golden data does not replace layout or semantic review."
 
+msgid "孤儿进程接管"
+msgstr "Orphan Process Adoption"
+
+msgid "``PR_SET_CHILD_SUBREAPER`` 的第二个参数为非零时启用，为零时清除。 ``PR_GET_CHILD_SUBREAPER`` 将当前状态（0 或 1）写入第二个参数指向的用户态 ``int``。不需要特权。同一进程内的线程共享该状态；fork 和创建新进程的 clone 不继承该状态，exec 保留。"
+msgstr "``PR_SET_CHILD_SUBREAPER`` enables the setting with a nonzero second argument and clears it with zero. ``PR_GET_CHILD_SUBREAPER`` writes the current state (0 or 1) to the user-space ``int`` pointed to by its second argument. No privilege is required. Threads in the process share this state; fork and clone that creates a new process do not inherit it, and exec preserves it."
+
+msgid "创建子进程的线程退出时，若其进程仍有活动线程，则不改变子进程的可见父进程。 最后一个活动线程退出后，最近的仍存活且已启用接管的祖先进程成为新父进程； 没有这种祖先则回退到 PID 1。新父进程可等待被接管的子进程，并按 SIGCHLD 规则 接收退出通知。当前不提供独立的 PID 命名空间。"
+msgstr "When the thread that created a child exits, the child's visible parent process is unchanged if that process has other living threads. Once the last living thread exits, the nearest living ancestor with subreaping enabled becomes the new parent, falling back to PID 1 if none exists. The new parent can wait for adopted children and receives exit notifications according to the SIGCHLD rules. Separate PID namespaces are not implemented."
+
 msgid "创建挂载命名空间"
 msgstr "Creating a mount namespace"
 

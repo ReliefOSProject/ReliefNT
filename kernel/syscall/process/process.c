@@ -346,6 +346,7 @@ int64_t syscall_linux_signal(uint64_t number, uint64_t signal_number,
  * @param arg5 Selector-specific value; reserved for uname selection.
  * @return Operation result or negative errno. Uname selection needs no
  * capability and affects only this task and subsequently created descendants.
+ * Child subreaper selection is unprivileged and shared by the thread group.
  */
 int64_t syscall_process_prctl(uint64_t option, uint64_t arg2, uint64_t arg3,
                               uint64_t arg4, uint64_t arg5)
@@ -395,6 +396,23 @@ int64_t syscall_process_prctl(uint64_t option, uint64_t arg2, uint64_t arg3,
         if (arg2 > 1) return -RELIEFOS_EINVAL;
         sched_task_mm(task)->nondumpable = !arg2;
         return 0;
+    case LINUX_PR_SET_CHILD_SUBREAPER:
+    case LINUX_PR_GET_CHILD_SUBREAPER: {
+        /* Execution ownership pins this process's group leader, even if its
+         * own thread has exited; adoption can sample the flag under scheduler_lock. */
+        struct task *leader = sched_find(sched_task_tgid(task));
+        if (!leader) return -LINUX_ESRCH;
+        if ((uint32_t)option == LINUX_PR_SET_CHILD_SUBREAPER) {
+            __atomic_store_n(&leader->child_subreaper, arg2 != 0, __ATOMIC_RELAXED);
+            return 0;
+        }
+        int prep = process_prepare_user(task, arg2, sizeof(int), true);
+        if (prep) return prep;
+        if (!user_range_writable(arg2, sizeof(int))) return -LINUX_EFAULT;
+        int active = __atomic_load_n(&leader->child_subreaper, __ATOMIC_RELAXED);
+        __builtin_memcpy((void *)(uintptr_t)arg2, &active, sizeof(active));
+        return 0;
+    }
     case LINUX_PR_SET_NO_NEW_PRIVS:
         if (arg2 != 1 || arg3 || arg4 || arg5) return -RELIEFOS_EINVAL;
         task->no_new_privs = true;
