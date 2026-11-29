@@ -207,7 +207,7 @@ int cgroup_procs_may_write(struct cgroup *group, const struct fs_access_cred *cr
     return fs_permissions_check_mode(cred, false, &mode, FS_ACCESS_WRITE);
 }
 
-/** @brief Authorize a control mutation with exact metadata and supported policy.
+/** @brief Authorize a supported control mutation using its exact inode DAC.
  * @param group Live inode owner. @param node Its live inode key.
  * @param cred Borrowed credentials from the opening or path operation.
  * @return Zero or negative DAC/unsupported-operation errno.
@@ -216,8 +216,7 @@ static int cgroup_control_access(struct cgroup *group, const struct storage_node
                                  const struct fs_access_cred *cred)
 {
     enum cgroup_file file = node_file(node);
-    if (!controls[file].writable || (file == CG_PIDS_MAX && !(cred->caps & (1ULL << CAP_SYS_ADMIN))))
-        return -EPERM;
+    if (!controls[file].writable) return -EPERM;
     struct reliefos_permissions mode = cgroup_mode(group, node);
     return fs_permissions_check_mode(cred, false, &mode, FS_ACCESS_WRITE);
 }
@@ -602,7 +601,7 @@ static int cgroup_write(void *context, struct storage_node *node, uint64_t offse
     return rc ? rc : cgroup_write_command(g, node_file(node), &cred, bytes, length, written);
 }
 
-/** @brief Capture write authority for a delegatable control's canonical OFD.
+/** @brief Capture write authority for a writable control's canonical OFD.
  * @param context Borrowed hierarchy context. @param node Authorized live inode.
  * @param flags Native open flags. @param state Receives an owned snapshot or NULL.
  * @return Zero or negative errno; a writable open must not proceed without its snapshot.
@@ -613,7 +612,7 @@ static int cgroup_file_open(void *context, const struct storage_node *node, uint
     *state = NULL;
     enum cgroup_file file = node_file(node);
     uint32_t access = flags & LINUX_O_ACCMODE;
-    if ((file != CG_PROCS && file != CG_SUBTREE) ||
+    if (!controls[file].writable ||
         (access != LINUX_O_WRONLY && access != LINUX_O_RDWR)) return 0;
     struct cgroup *g = cgroup_find(node->first_cluster);
     if (!node_live(g, node)) return -ENODEV;
@@ -631,6 +630,7 @@ static int cgroup_file_open(void *context, const struct storage_node *node, uint
 /** @brief Use an opened control's original authority for the live inode.
  * Destination access was established at open; cgroup.procs rechecks current
  * ancestor metadata with the captured credentials during the actual move.
+ * pids.max updates remain constrained by every ancestor's enforced limit.
  */
 static int cgroup_file_write(void *context, struct storage_node *node, void *state, uint64_t offset,
                              const void *bytes, uint32_t length, uint32_t *written)
@@ -640,7 +640,7 @@ static int cgroup_file_write(void *context, struct storage_node *node, void *sta
     struct cgroup *g = cgroup_find(node->first_cluster);
     if (!node_live(g, node)) return -ENODEV;
     enum cgroup_file file = node_file(node);
-    if (file != CG_PROCS && file != CG_SUBTREE) return -EPERM;
+    if (!controls[file].writable) return -EPERM;
     return cgroup_write_command(g, file, state, bytes, length, written);
 }
 

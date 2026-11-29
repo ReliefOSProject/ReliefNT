@@ -2986,12 +2986,13 @@ static void cgroup_delegation(struct vfs_namespace *ns,struct task *actor,
     _Alignas(4096) struct {
         char command[16], child[40], outside[40], on_ro[40];
         char child_procs[64], parent_procs[64], peer_procs[64], ro_procs[64];
-        char subtree[64], pids_max[64], threads[64];
+        char subtree[64], pids_max[64], peer_max[64], ro_max[64], threads[64];
     } user={.child="/cgroup/managed/init.scope",.outside="/cgroup/forbidden",
         .on_ro="/cgroup-ro/managed/forbidden",.child_procs="/cgroup/managed/init.scope/cgroup.procs",
         .parent_procs="/cgroup/managed/cgroup.procs",.peer_procs="/cgroup/peer/cgroup.procs",
         .ro_procs="/cgroup-ro/managed/cgroup.procs",.subtree="/cgroup/managed/cgroup.subtree_control",
-        .pids_max="/cgroup/managed/pids.max",.threads="/cgroup/managed/init.scope/cgroup.threads"};
+        .pids_max="/cgroup/managed/pids.max",.peer_max="/cgroup/peer/pids.max",
+        .ro_max="/cgroup-ro/managed/pids.max",.threads="/cgroup/managed/init.scope/cgroup.threads"};
     uintptr_t saved_base=lookup_user_base;size_t saved_bytes=lookup_user_bytes;
     lookup_user_base=(uintptr_t)&user;lookup_user_bytes=sizeof(user);
     actor->fsuid=actor->fsgid=1500;actor->cap_effective=0;
@@ -3036,9 +3037,22 @@ static void cgroup_delegation(struct vfs_namespace *ns,struct task *actor,
     fd=syscall_open_object(ns,actor,LINUX_AT_FDCWD,(uintptr_t)user.subtree,LINUX_O_WRONLY|LINUX_O_TRUNC,0);assert(fd>=0);
     cgroup_fd_command(actor,fd,user.command,"+pids",0);task_discard_file_fd(actor,fd);
     cgroup_check_text(&scope,"pids.current","2\n");
+    assert(syscall_open_object(ns,actor,LINUX_AT_FDCWD,(uintptr_t)user.peer_max,LINUX_O_WRONLY,0)==-EACCES);
+    assert(syscall_open_object(ns,actor,LINUX_AT_FDCWD,(uintptr_t)user.ro_max,LINUX_O_WRONLY,0)==-EROFS);
     fd=syscall_open_object(ns,actor,LINUX_AT_FDCWD,(uintptr_t)user.pids_max,LINUX_O_WRONLY,0);assert(fd>=0);
-    cgroup_fd_command(actor,fd,user.command,"0",-EPERM);task_discard_file_fd(actor,fd);
+    cgroup_fd_command(actor,fd,user.command,"0",0);
+    cgroup_check_text(&owned,"pids.max","0\n");
+    cgroup_fd_command(actor,fd,user.command,"invalid",-EINVAL);
+    cgroup_check_text(&owned,"pids.max","0\n");
+    assert(!vfs_path_lookup_child(&owned,"pids.max",&control));
+    assert(!fs_permissions_chmod_path(actor,&control,0444));
+    actor->fsuid=actor->fsgid=1501;
+    assert(syscall_open_object(ns,actor,LINUX_AT_FDCWD,(uintptr_t)user.pids_max,LINUX_O_WRONLY,0)==-EACCES);
+    cgroup_write_text(&owned,"pids.max","max",-EACCES);
+    cgroup_fd_command(actor,fd,user.command,"max",0);task_discard_file_fd(actor,fd);
     cgroup_check_text(&owned,"pids.max","max\n");
+    actor->fsuid=actor->fsgid=1500;
+    assert(!fs_permissions_chmod_path(actor,&control,0644));vfs_path_put(&control);
     assert(!vfs_path_lookup_child(&scope,"cgroup.threads",&control));
     assert(!fs_permissions_chmod_path(actor,&control,0644));vfs_path_put(&control);
     fd=syscall_open_object(ns,actor,LINUX_AT_FDCWD,(uintptr_t)user.threads,LINUX_O_WRONLY,0);assert(fd>=0);

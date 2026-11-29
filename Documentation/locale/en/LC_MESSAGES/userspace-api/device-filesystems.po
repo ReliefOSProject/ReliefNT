@@ -227,8 +227,8 @@ msgstr "A cgroup directory and each control file keep independent ownership and 
 msgid "权限委派"
 msgstr "Permission-based delegation"
 
-msgid "管理者可通过目录权限委派子树。对实际父目录有写入和搜索权限的调用者可以 创建子组，或删除没有活任务和子组的非根组；删除还受目录 sticky 位约束。 授予 ``cgroup.subtree_control`` 写权限只允许调整本组向下启用的控制器， 不改变本组由父级管理的配额。``pids.max`` 的写入仍要求 ``CAP_SYS_ADMIN``， 不会因为更改文件所有权或权限而开放给普通用户。"
-msgstr "An administrator can delegate a subtree through directory permissions. Callers with write and search permission on the actual parent can create child groups and remove non-root groups with no live tasks or children. Removing a child also honors the parent directory’s sticky bit. Write access to ``cgroup.subtree_control`` only allows adjusting controller availability below that group, not the group’s own parent-imposed limits. Writing ``pids.max`` still requires ``CAP_SYS_ADMIN``, regardless of its owner or mode."
+msgid "管理者可通过目录权限委派子树。对实际父目录有写入和搜索权限的调用者可以 创建子组，或删除没有活任务和子组的非根组；删除还受目录 sticky 位约束。 授予 ``cgroup.subtree_control`` 写权限只允许调整本组向下启用的控制器， 不改变本组由父级管理的配额。管理者可另外通过 ``pids.max`` 自身的所有权和 权限位授权普通用户修改该组的配额；创建线程时仍检查本组及所有祖先的上限。"
+msgstr "Managers can delegate a subtree through directory permissions. A caller with write and search permission on the actual parent can create child groups or remove non-root groups without live tasks or children; removal also observes the sticky bit. Write access to ``cgroup.subtree_control`` authorizes controller enablement below that group and leaves its parent-managed quota in place. Managers can separately grant ordinary users write access to that group’s ``pids.max`` through its own ownership and mode. Thread creation still checks the limits of the group and every ancestor."
 
 msgid "迁移进程需要对目的组的 ``cgroup.procs`` 有写权限，也需要对源组与目的组最近 共同祖先的 ``cgroup.procs`` 有写权限。共同祖先可以是源组或目的组自身。 祖先检查在迁移前执行，使用打开文件时保存的文件系统凭据（包括附加组）， 不因复制、传递描述符或写入者的凭据变化而扩大权限。未获授权时返回 ``EACCES``，不修改任何线程的归属。"
 msgstr "Moving a process requires write access to both the destination group’s ``cgroup.procs`` and the nearest common ancestor’s ``cgroup.procs``. The ancestor can be the source or destination itself. Its permissions are checked using the filesystem credentials saved at open time, including supplementary groups, before moving any thread. Duplicating or passing the descriptor and changing the writer’s credentials do not expand that authority. Denial returns ``EACCES`` without changing membership."
@@ -314,3 +314,6 @@ msgstr ""
 "master hangup. The mount backend suite covers cgroup mounts, delegation boundaries, and inotify. ``tools/test_cgroup_scheduler.py`` exercises quota "
 "denials, creation rollback, exit and reap through the real scheduler. "
 "Guest boot, udev and systemd integration require separate validation."
+
+msgid "可写控制文件在打开时检查其精确 inode 的权限，成功打开的描述符保留写入授权。 随后更改权限或调用者凭据不撤销该描述符的授权；重新打开及直接路径写入检查 当时的权限。非法配额命令返回 ``EINVAL`` 并保留原上限，只读挂载返回 ``EROFS``。"
+msgstr "Opening a writable control checks permissions on its exact inode; a successful descriptor retains its write authorization. Later mode or caller credential changes preserve that authorization. New opens and direct path writes check the permissions at the time of the operation. Invalid quota commands return ``EINVAL`` and preserve the existing limit; read-only mounts return ``EROFS``."
