@@ -1516,12 +1516,25 @@ int64_t syscall_poll_impl(struct task *task, struct pollfd *fds,
                                  uint64_t generation);
 
 /**
+ * @brief Probe descriptor readiness without acknowledging provider events.
+ * @param task Calling task under the execution transaction.
+ * @param fds Validated in/out poll array; nullable when nfds is zero.
+ * @param nfds Number of entries.
+ * @param timeout_ms Linux poll timeout, narrowed to signed 32 bits.
+ * @param generation Readiness generation captured before scanning descriptors.
+ * @return Ready count, zero on timeout, negative errno or a blocked retry token.
+ */
+int64_t syscall_poll_probe(struct task *task, struct pollfd *fds,
+                           uint32_t nfds, int64_t timeout_ms,
+                           uint64_t generation);
+
+/**
  * @brief Test an epoll OFD for eligible events without consuming its state.
  * @param task Calling task used for the underlying readiness probes.
  * @param file Epoll open-file description to inspect.
  * @return True when an armed registration is ready, otherwise false.
- * @note Nested epoll registrations are unsupported; this reports only direct
- *       target readiness and preserves edge/one-shot state.
+ * @note Nested registrations are probed without advancing provider, edge or
+ *       one-shot state.
  */
 bool task_epoll_poll_ready(struct task *task, struct task_file *file);
 

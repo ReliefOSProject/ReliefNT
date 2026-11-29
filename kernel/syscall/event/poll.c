@@ -47,11 +47,13 @@ int64_t syscall_poll_park(struct task *task, int64_t timeout_ms,
  * @param nfds Number of entries.
  * @param timeout_ms Linux poll timeout, narrowed to signed 32 bits.
  * @param generation Readiness generation captured before scanning descriptors.
+ * @param consume Acknowledge provider events when true.
+ * @param scanned Optional output indicating whether the array was scanned.
  * @return Ready count, zero on timeout, negative errno or a blocked retry token.
  */
 static int64_t syscall_poll_impl_core(struct task *task, struct pollfd *fds,
                                       uint32_t nfds, int64_t timeout_ms,
-                                      uint64_t generation, bool *scanned)
+                                      uint64_t generation, bool consume, bool *scanned)
 {
     uint64_t ready = 0;
     if (scanned) *scanned = false;
@@ -115,6 +117,9 @@ static int64_t syscall_poll_impl_core(struct task *task, struct pollfd *fds,
             task_timerfd_update(timer);
             if ((events & (POLLIN | POLLRDNORM)) && timer && timer->expirations)
                 revents |= POLLIN | POLLRDNORM;
+        } else if (file && vfs_file_poll(file->provider_file, events, consume,
+                                         NULL, &revents)) {
+            /* Captured providers supply their own readiness and error bits. */
         } else if (file && file->character_file) {
             revents=character_file_poll(file->character_file,file,events);
         } else if (file && (file->flags & TASK_FILE_FLAG_DEV_NODE)) {
@@ -197,7 +202,14 @@ int64_t syscall_poll_impl(struct task *task, struct pollfd *fds,
                           uint32_t nfds, int64_t timeout_ms,
                           uint64_t generation)
 {
-    return syscall_poll_impl_core(task, fds, nfds, timeout_ms, generation, NULL);
+    return syscall_poll_impl_core(task, fds, nfds, timeout_ms, generation, true, NULL);
+}
+
+int64_t syscall_poll_probe(struct task *task, struct pollfd *fds,
+                           uint32_t nfds, int64_t timeout_ms,
+                           uint64_t generation)
+{
+    return syscall_poll_impl_core(task, fds, nfds, timeout_ms, generation, false, NULL);
 }
 
 #ifdef CONFIG_SWAP
@@ -258,7 +270,7 @@ static int64_t syscall_poll_staged(struct task *task, uint64_t address,
     if (!state->finished) {
         uint64_t generation = kernel_poll_readiness_generation();
         result = syscall_poll_impl_core(task, state->entries, count, timeout_ms,
-                                        generation, &state->scanned);
+                                        generation, true, &state->scanned);
         if (result < 0) goto poll_out;
         state->result = result;
         state->finished = true;

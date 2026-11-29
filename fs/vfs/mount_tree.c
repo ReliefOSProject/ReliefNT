@@ -2,6 +2,21 @@
 #include "mount_internal.h"
 #include <reliefnt/syscall_internal.h>
 #include <reliefnt/deferred.h>
+#include <reliefnt/wait.h>
+
+/* Standalone VFS fixtures can omit the scheduler's poll wait queue. */
+extern void kernel_poll_readiness_notify(void) __attribute__((weak));
+
+/** @brief Publish a committed graph change to its captured proc views.
+ * @param ns Borrowed live namespace, NULL is ignored.
+ * Execution ownership serializes the generation with every observer.
+ */
+void vfs_namespace_changed(struct vfs_namespace *ns)
+{
+    if(!ns)return;
+    ++ns->mount_generation;
+    if(kernel_poll_readiness_notify)kernel_poll_readiness_notify();
+}
 
 /* Detached mounts reuse next only after losing namespace membership. The
  * private queue retains context/ops/module lifetime without any public path. */
@@ -333,6 +348,7 @@ static struct vfs_mount *vfs_leave_peer_group(struct vfs_mount *mount)
         next=other->propagation_next;
         if(other->master!=mount)continue;
         other->master=upstream;vfs_update_propagation(other);
+        vfs_namespace_changed(other->ns);
     }
     mount->peer_group=0;
     return upstream;
@@ -381,6 +397,7 @@ int vfs_mount_set_propagation(struct vfs_namespace *ns,const struct vfs_path *pa
         }
         vfs_update_propagation(mount);
     }
+    vfs_namespace_changed(ns);
     return 0;
 }
 
@@ -476,6 +493,7 @@ static int vfs_finish_mount_batch(struct vfs_namespace *snapshot,struct vfs_moun
             mount->staged_cover=NULL;
         }
         if(!mount->notify_link && vfs_notify_mount_created)vfs_notify_mount_created(mount);
+        vfs_namespace_changed(ns);
     }
     next_mount_id=batch->next_id;next_peer_id=batch->next_peer_id;
     return 0;
@@ -905,7 +923,9 @@ static int vfs_move_into_shared(struct vfs_namespace *ns,struct vfs_mount *origi
         mount->staged_peer_group=0;
     }
     if(!rc)vfs_replace_mountpoint(origin,target);
-    return vfs_finish_mount_batch(NULL,&batch,rc);
+    rc=vfs_finish_mount_batch(NULL,&batch,rc);
+    if(!rc)vfs_namespace_changed(ns);
+    return rc;
 }
 
 /** @brief Relocate a mount tree intact, propagating it under a shared parent.
@@ -931,7 +951,9 @@ int vfs_mount_move(struct vfs_namespace *ns,const struct vfs_path *source,const 
             if(backing==mount)return -ELOOP;
     if(vfs_covering(ns,target))return -EBUSY;
     if(target->mount->peer_group)return vfs_move_into_shared(ns,mount,target);
-    vfs_replace_mountpoint(mount,target);return 0;
+    vfs_replace_mountpoint(mount,target);
+    vfs_namespace_changed(ns);
+    return 0;
 }
 
 /** @brief Clear a departing mount's membership and repair weak upstream edges.
@@ -1099,6 +1121,7 @@ static void vfs_finish_unmounts(struct vfs_mount *pending,int status,bool lazy)
         struct vfs_mount *mount=pending;pending=mount->unmount_next;mount->unmount_next=NULL;
         bool selected=mount->unmount_selected;mount->unmount_selected=false;
         if(status || !selected)continue;
+        vfs_namespace_changed(mount->ns);
         vfs_unlink_mount(mount);
         mount->lazy_detached=lazy;mount->next=detached;detached=mount;
     }

@@ -3324,7 +3324,13 @@ static void runtime_shared_mounts(struct vfs_namespace *ns,const struct vfs_path
     assert(!vfs_namespace_snapshot(&snapshot,ns,NULL,NULL));
     assert(!vfs_namespace_root(&snapshot,&snapshot_root));
     strcpy(user.source,"/shared-a/p/file-source");strcpy(user.target,"/shared-a/p/file-target");
+    uint64_t origin_generation=ns->mount_generation,snapshot_generation=snapshot.mount_generation;
+    test_fail_heap_after=0;
+    assert(scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,from,to,0,MS_BIND|MS_REC,0)==-ENOMEM);
+    test_fail_heap_after=-1;
+    assert(ns->mount_generation==origin_generation && snapshot.mount_generation==snapshot_generation);
     assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,from,to,0,MS_BIND|MS_REC,0));
+    assert(ns->mount_generation!=origin_generation && snapshot.mount_generation!=snapshot_generation);
     const char *file_peers[]={"/shared-a/p/file-target","/shared-b/p/file-target","/shared-narrow/file-target"};
     for(unsigned i=0;i<sizeof(file_peers)/sizeof(file_peers[0]);++i) {
         assert(!vfs_path_lookup(ns,root,root,file_peers[i],0,&found));
@@ -3334,7 +3340,9 @@ static void runtime_shared_mounts(struct vfs_namespace *ns,const struct vfs_path
         assert(vfs_path_is_mount_root(&found) && vfs_path_same_inode(&found,&a));
         assert(vfs_path_mount_id(&found)!=original_id);vfs_path_put(&found);
     }
+    origin_generation=ns->mount_generation;snapshot_generation=snapshot.mount_generation;
     assert(!scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,to,0,0,0,0));
+    assert(ns->mount_generation!=origin_generation && snapshot.mount_generation!=snapshot_generation);
     for(unsigned i=0;i<sizeof(file_peers)/sizeof(file_peers[0]);++i) {
         assert(!vfs_path_lookup(&snapshot,&snapshot_root,&snapshot_root,file_peers[i],0,&found));
         assert(!vfs_path_is_mount_root(&found) && !vfs_path_same_inode(&found,&a));

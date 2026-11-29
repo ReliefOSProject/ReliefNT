@@ -39,6 +39,8 @@ struct vfs_pseudo_provider {
     int (*open)(const char *intrinsic,uint32_t flags,void **state);
     int (*read_open)(void *state,uint64_t offset,void *buffer,uint32_t capacity,uint32_t *read);
     void (*close)(void *state);
+    /* Optional per-open poll state, valid after the inode identity retires. */
+    bool (*poll_open)(void *state,short events,bool consume,uint64_t *generation,short *ready);
     /* Optional provider-specific attributes after generic metadata is filled.
      * The intrinsic key and its identity remain valid during the call. */
     void (*getattr)(const char *name,struct linux_stat_abi *out);

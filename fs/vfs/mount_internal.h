@@ -10,6 +10,12 @@
 
 struct vfs_lookup_cache_entry;
 
+/** @brief Publish one committed change to a live mount graph.
+ * @param ns Borrowed graph under execution ownership, NULL is ignored.
+ * Advances its mount-view generation and wakes poll waiters without allocation.
+ */
+void vfs_namespace_changed(struct vfs_namespace *ns);
+
 struct vfs_dentry {
     struct vfs_dentry *parent,*children,*next,*notify_next;
     struct vfs_dentry **notify_link;

@@ -130,6 +130,15 @@ int proc_file_open(const char *name,uint32_t flags,void **out);
  * @return Renderer status or negative errno; ownership is unchanged.
  * Execution-owned context; no graph/module lock spans renderer callbacks. */
 int proc_file_read(void *value,uint64_t offset,void *buffer,uint32_t capacity,uint32_t *read);
+/** @brief Poll a captured mount view without retargeting its namespace.
+ * @param value Borrowed open capture. @param events Requested poll bits.
+ * @param consume Acknowledge a pending graph change when true.
+ * @param generation Optional current namespace generation output.
+ * @param ready Required filtered readiness output.
+ * @return True for a mount view, false for other generated files.
+ * Execution ownership serializes observation with mount transactions.
+ */
+bool proc_file_poll(void *value,short events,bool consume,uint64_t *generation,short *ready);
 /** @brief Consume an open capture and release its root or diagnostic data.
  * @param value Owned optional capture; NULL is ignored.
  * @return None. Execution-owned final close, no graph/scheduler/module lock

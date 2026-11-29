@@ -201,6 +201,24 @@ static int pseudo_file_read(void *value,const struct storage_node *node,void *st
     return context->provider->read_open(state,offset,buffer,capacity,read);
 }
 
+/** @brief Query readiness through an independently retained open capture.
+ * @param value Borrowed pseudo mount context. @param node Retained inode key.
+ * @param state Borrowed successful capture. @param events Requested poll bits.
+ * @param consume Acknowledge provider changes when true.
+ * @param generation Optional input-generation output.
+ * @param ready Required filtered poll output.
+ * @return True when the provider handles the query, otherwise false.
+ * Execution ownership preserves the capture and provider through the call.
+ */
+static bool pseudo_file_poll(void *value,const struct storage_node *node,void *state,
+                             short events,bool consume,uint64_t *generation,short *ready)
+{
+    (void)node;
+    struct pseudo_mount *context=value;
+    return context->provider->poll_open &&
+        context->provider->poll_open(state,events,consume,generation,ready);
+}
+
 /** @brief Consume captured generated-file state before its provider retires.
  * @param value Pinned pseudo provider context, borrowed.
  * @param node Intrinsic inode kept alive by the handle, borrowed.
@@ -330,6 +348,7 @@ int vfs_pseudo_mount_new(const struct vfs_pseudo_provider *provider,struct vfs_m
         .read=pseudo_node_read,.write=pseudo_node_write,.truncate=pseudo_node_truncate,
         .readdir=pseudo_node_readdir,.permissions=pseudo_node_permissions,
         .file_open=pseudo_file_open,.file_read=pseudo_file_read,.file_close=pseudo_file_close,
+        .file_poll=pseudo_file_poll,
         .mount_flags=pseudo_mount_flags,.remount=pseudo_remount,.getattr=pseudo_node_getattr,.statfs=pseudo_node_statfs};
     struct pseudo_mount *context=kernel_malloc(sizeof(*context));int rc=-ENOMEM;
     if(context) {

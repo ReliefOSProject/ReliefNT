@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <linux/poll.h>
 #include "../../include/reliefnt/audio.h"
 int sound_service_card_snapshot(uint32_t index, uint32_t *out_id,
                         struct audio_card_identity *identity)
@@ -398,6 +399,58 @@ static void test_foreign_proc_mount_view(struct vfs_namespace *ns,const struct v
     assert(vfs_reclaim_mounts(2)==2 && !vfs_reclaim_pending());
 }
 
+/** @brief Exercise captured mount view notifications across graph operations. */
+static void test_proc_mount_notifications(struct vfs_namespace *ns,
+                                          const struct vfs_path *root,
+                                          const struct vfs_path *source,
+                                          const struct vfs_path *destination,
+                                          struct vfs_open_file *first,
+                                          struct vfs_open_file *second)
+{
+    uint64_t initial=0, generation=0;
+    short ready=0;
+    assert(vfs_file_poll(first,POLLIN|POLLPRI,false,&initial,&ready));
+    assert(ready==POLLIN);
+    assert(vfs_file_poll(second,POLLPRI,true,&generation,&ready));
+    assert(!ready && generation==initial);
+    assert(vfs_mount_move(ns,root,destination)==-EBUSY);
+    assert(vfs_file_poll(first,POLLPRI,true,&generation,&ready));
+    assert(!ready && generation==initial);
+
+    assert(!vfs_mount_bind(ns,source,destination));
+    assert(vfs_file_poll(first,POLLPRI,false,&generation,&ready));
+    assert(ready==(POLLPRI|POLLERR) && generation!=initial);
+    assert(vfs_file_poll(first,POLLPRI,false,NULL,&ready));
+    assert(ready==(POLLPRI|POLLERR));
+    assert(vfs_file_poll(first,POLLPRI,true,NULL,&ready));
+    assert(ready==(POLLPRI|POLLERR));
+    /* Another descriptor for the same OFD observes the consumed state. */
+    struct vfs_open_file *alias=first;
+    assert(vfs_file_poll(alias,POLLPRI,true,NULL,&ready) && !ready);
+    assert(vfs_file_poll(second,POLLPRI,true,NULL,&ready));
+    assert(ready==(POLLPRI|POLLERR));
+
+    struct vfs_path bound={0};
+    assert(!vfs_path_lookup(ns,root,root,"/else",0,&bound));
+    assert(!vfs_path_bind_remount(&bound,0));
+    assert(vfs_file_poll(first,POLLPRI,true,NULL,&ready));
+    assert(ready==(POLLPRI|POLLERR));
+    assert(!vfs_path_remount(&bound,0));
+    assert(vfs_file_poll(first,POLLPRI,true,NULL,&ready));
+    assert(ready==(POLLPRI|POLLERR));
+    assert(!vfs_mount_set_propagation(ns,&bound,MS_PRIVATE));
+    assert(vfs_file_poll(first,POLLPRI,true,NULL,&ready));
+    assert(ready==(POLLPRI|POLLERR));
+    assert(vfs_path_remount(root,UINT64_MAX)==-EOPNOTSUPP);
+    assert(vfs_file_poll(first,POLLPRI,true,NULL,&ready) && !ready);
+    assert(!vfs_mount_unmount_lazy(ns,&bound));
+    vfs_path_put(&bound);
+    assert(vfs_reclaim_mounts(1)==1);
+    assert(vfs_file_poll(first,POLLPRI,true,NULL,&ready));
+    assert(ready==(POLLPRI|POLLERR));
+    puts("PASS proc mount view: isolated OFD state, non-consuming probes, bind, remount, propagation, detach and failure");
+}
+
 static void test_proc_mount_objects(void)
 {
     static const struct vfs_backend_ops ops={.lookup=proc_path_lookup,.retain=proc_path_retain,
@@ -445,6 +498,7 @@ static void test_proc_mount_objects(void)
     assert(strstr(mount_text,"/procdir rw - proc proc rw\n"));
     assert(!vfs_file_read(new_view,0,mount_text,sizeof(mount_text)-1,&got) && !got);
     vfs_path_put(&current.fs_paths.root);vfs_path_get(&root,&current.fs_paths.root);
+    test_proc_mount_notifications(&ns,&root,&mounted,&destination,old_view,new_view);
     assert(!vfs_file_read(new_view,0,mount_text,sizeof(mount_text)-1,&got) && !got);
     vfs_path_get(&version,&sched_task_mm(&current)->executable_path);
     memset(proc_long_directory,'a',255);memset(proc_long_file,'b',255);

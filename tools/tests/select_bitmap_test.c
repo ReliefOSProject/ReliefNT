@@ -15,6 +15,25 @@ static struct task current;
 static struct task_file files[TEST_FD_MAX];
 static int allocation_budget = -1;
 
+struct fixture_mount_view {
+    uint64_t generation;
+    uint64_t seen;
+};
+
+bool vfs_file_poll(struct vfs_open_file *file, short events, bool consume,
+                   uint64_t *generation, short *ready)
+{
+    if (!file) return false;
+    struct fixture_mount_view *view = (struct fixture_mount_view *)file;
+    if (generation) *generation = view->generation;
+    *ready = events & (POLLIN | POLLRDNORM);
+    if (view->seen != view->generation) {
+        *ready |= POLLERR | (events & POLLPRI);
+        if (consume) view->seen = view->generation;
+    }
+    return true;
+}
+
 struct task *sched_current_task(void) { return &current; }
 
 struct task_file *task_file_for_fd(struct task *task, int fd)
@@ -90,6 +109,8 @@ int kernel_poll_wait_current(uint64_t generation, uint64_t wake_tick)
 
 short task_signalfd_poll(struct task *task, const struct task_file *file)
 { (void)task; (void)file; return 0; }
+short task_pidfd_poll(const struct task_file *file)
+{ (void)file; assert(!"unexpected pidfd"); return 0; }
 short task_pipe_poll(const struct task_file *file, short events)
 { (void)file; (void)events; return 0; }
 short task_socket_poll(const struct task_file *file, short events)
@@ -122,6 +143,22 @@ static void set_readable_file(uint32_t fd)
         .used = 1,
         .node = {.type = RELIEFOS_FS_TYPE_FILE},
     };
+}
+
+/** @brief Check production poll dispatch and non-consuming provider probes. */
+static void test_mount_view_poll(void)
+{
+    struct fixture_mount_view view = {.generation = 2, .seen = 1};
+    struct pollfd descriptor = {.fd = 6, .events = POLLIN | POLLPRI};
+    set_readable_file(6);
+    files[6].provider_file = (struct vfs_open_file *)&view;
+    assert(syscall_poll_probe(&current, &descriptor, 1, 0, 0) == 1);
+    assert(descriptor.revents == (POLLIN | POLLPRI | POLLERR) && view.seen == 1);
+    assert(syscall_poll_impl(&current, &descriptor, 1, 0, 0) == 1);
+    assert(descriptor.revents == (POLLIN | POLLPRI | POLLERR) && view.seen == 2);
+    assert(syscall_poll_impl(&current, &descriptor, 1, 0, 0) == 1);
+    assert(descriptor.revents == POLLIN);
+    files[6] = (struct task_file){0};
 }
 
 static int test_high_descriptor_bitmap(void)
@@ -235,6 +272,7 @@ int main(void)
     current.kind = TASK_KIND_USER;
     current.limits.nofile.rlim_cur = TEST_FD_MAX;
 
+    test_mount_view_poll();
     if (test_high_descriptor_bitmap()) return 1;
     if (test_error_preserves_masks()) return 1;
     if (test_allocation_failure_preserves_masks()) return 1;

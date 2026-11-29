@@ -45,6 +45,17 @@ int vfs_file_read(struct vfs_open_file *file,uint64_t offset,void *buffer,uint32
  * Execution ownership required; no graph/module lock spans provider cleanup.
  */
 void vfs_file_close(struct vfs_open_file *file);
+/** @brief Query optional per-open readiness without changing its ownership.
+ * @param file Borrowed captured handle, nullable for ordinary files.
+ * @param events Requested poll bits; error and hangup remain unconditional.
+ * @param consume True to acknowledge pending provider changes.
+ * @param generation Optional output identifying visible input progress.
+ * @param ready Required output receiving the filtered poll bits.
+ * @return True if the provider handles polling, false for ordinary fallback.
+ * Execution ownership serializes the state with changes and OFD cleanup.
+ */
+bool vfs_file_poll(struct vfs_open_file *file,short events,bool consume,
+                   uint64_t *generation,short *ready);
 
 /* Native namespace objects. Callers serialize the graph with the reentrant
  * kernel execution transaction. No mount-registry spinlock spans backend I/O.
@@ -123,6 +134,10 @@ struct vfs_backend_ops {
     int (*file_read)(void *context,const struct storage_node *node,void *state,
                      uint64_t offset,void *buffer,uint32_t capacity,uint32_t *read,uint64_t mount_flags);
     void (*file_close)(void *context,const struct storage_node *node,void *state);
+    /* Optional readiness and generation for a captured OFD. Probes with
+     * consume=false must preserve pending events for nested epoll watches. */
+    bool (*file_poll)(void *context,const struct storage_node *node,void *state,
+                      short events,bool consume,uint64_t *generation,short *ready);
     int (*readdir)(void *context,const struct storage_node *node,uint64_t *cursor,
                    struct reliefos_dir_entry *entry,uint64_t mount_flags);
     /* The held parent/name is available for filesystems whose persistent
@@ -199,6 +214,7 @@ struct vfs_namespace *vfs_path_namespace(const struct vfs_path *path);
 struct vfs_namespace {
     struct vfs_mount *root,*mounts;
     uint64_t references;
+    uint64_t mount_generation; /* Successful visible mount graph changes. */
     /* Only managed snapshots have a finalizer; boot/fixture storage is external. */
     void (*release)(struct vfs_namespace *ns);
 };

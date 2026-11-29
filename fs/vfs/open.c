@@ -50,6 +50,27 @@ int vfs_file_read(struct vfs_open_file *file,uint64_t offset,void *buffer,uint32
     return rc;
 }
 
+/** @brief Query a retained provider's optional OFD readiness.
+ * @param file Borrowed capture or NULL. @param events Requested poll bits.
+ * @param consume Acknowledge pending events after the query when true.
+ * @param generation Optional provider input generation output.
+ * @param ready Required filtered readiness output.
+ * @return True when handled; false preserves the regular-file fallback.
+ * Runs under execution ownership, with no graph lock across the callback.
+ */
+bool vfs_file_poll(struct vfs_open_file *file,short events,bool consume,
+                   uint64_t *generation,short *ready)
+{
+    if(generation)*generation=0;
+    if(!ready)return false;
+    *ready=0;
+    if(!file)return false;
+    const struct vfs_path *path=&file->path;
+    if(!path->mount->ops->file_poll)return false;
+    return path->mount->ops->file_poll(path->mount->context,&path->dentry->node,
+                                       file->state,events,consume,generation,ready);
+}
+
 /** @brief Retire private open state before releasing its provider path/code.
  * @param file Owned optional handle; NULL does nothing. Caller clears its
  * stored pointer before entry so nested cleanup cannot release it twice.

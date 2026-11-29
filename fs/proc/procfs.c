@@ -24,6 +24,7 @@
 #include <linux/capability.h>
 #include <linux/errno.h>
 #include <linux/fcntl.h>
+#include <linux/poll.h>
 #include "internal.h"
 #include <reliefnt/proc_stats.h>
 
@@ -431,6 +432,7 @@ static int proc_mount_view(const char *path,struct task **target)
 
 struct proc_open_view {
     struct vfs_namespace *ns; struct vfs_path root; bool mountinfo;
+    uint64_t mount_generation;
     void *memory;
     const char *inotify_control;
     bool score_valid; int score;
@@ -535,7 +537,8 @@ int proc_file_open(const char *name,uint32_t flags,void **out)
     const struct task_fs_paths *paths=sched_task_paths(task);
     if(!paths->ns || !vfs_path_node(&paths->root))return -RELIEFOS_ENOENT;
     struct proc_open_view *state=kernel_malloc(sizeof(*state));if(!state)return -RELIEFOS_ENOMEM;
-    *state=(struct proc_open_view){.ns=vfs_namespace_get(paths->ns),.mountinfo=view==2};
+    *state=(struct proc_open_view){.ns=vfs_namespace_get(paths->ns),.mountinfo=view==2,
+                                   .mount_generation=paths->ns->mount_generation};
     vfs_path_get(&paths->root,&state->root);*out=state;return 0;
 }
 
@@ -582,6 +585,28 @@ int proc_file_read(void *value,uint64_t offset,void *buffer,uint32_t capacity,ui
         return 0;
     }
     return vfs_read_mount_table(state->ns,&state->root,state->mountinfo,offset,buffer,capacity,read);
+}
+
+/** @brief Report mount graph readiness for one captured open description.
+ * @param value Borrowed capture, including non-mount generated files.
+ * @param events Requested poll bits. @param consume Acknowledge graph changes.
+ * @param generation Optional output for the current graph generation.
+ * @param ready Required output with filtered readiness and unconditional errors.
+ * @return True for mount views; false asks VFS for ordinary readiness.
+ * Each dup shares this capture. Reads leave its pending notification intact.
+ */
+bool proc_file_poll(void *value,short events,bool consume,uint64_t *generation,short *ready)
+{
+    struct proc_open_view *state=value;
+    if(!state || !state->ns)return false;
+    uint64_t current=state->ns->mount_generation;
+    if(generation)*generation=current;
+    *ready=events&(POLLIN|POLLRDNORM);
+    if(state->mount_generation!=current) {
+        *ready|=POLLERR|(events&POLLPRI);
+        if(consume)state->mount_generation=current;
+    }
+    return true;
 }
 
 /** @brief Release an open view after the final shared OFD reference.

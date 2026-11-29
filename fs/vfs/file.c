@@ -160,7 +160,9 @@ int vfs_path_bind_remount(const struct vfs_path *path,uint64_t flags)
     else flags|=MS_RELATIME;
     uint64_t policy=vfs_policy_bits(flags);
     if(mount->writers && (policy&MS_RDONLY) && !(vfs_path_mount_flags(path)&MS_RDONLY))return -EBUSY;
-    mount->policy=policy;return 0;
+    mount->policy=policy;
+    vfs_namespace_changed(mount->ns);
+    return 0;
 }
 
 /** @brief Reconfigure the selected attachment after shared backend preparation.
@@ -185,7 +187,10 @@ static int vfs_remount(const struct vfs_path *path,uint64_t flags,const char *op
     else if(options && options[0])rc=-EOPNOTSUPP;
     else if(mount->ops->remount)rc=mount->ops->remount(mount->context,shared);
     else if(shared!=vfs_super_flags(mount))rc=(vfs_super_flags(mount)&MS_RDONLY) && !(shared&MS_RDONLY) ? -EROFS : -EOPNOTSUPP;
-    if(!rc)mount->policy=policy;
+    if(!rc) {
+        mount->policy=policy;
+        vfs_namespace_changed(mount->ns);
+    }
     return rc;
 }
 

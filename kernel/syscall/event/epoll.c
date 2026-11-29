@@ -4,12 +4,16 @@
 /**
  * @brief Snapshot input progress for providers with edge-triggered readiness.
  * @param file Pinned watched description, or NULL for a PTY watch.
- * @return Visible evdev sequence or the socket's existing receive generation.
+ * @return Provider, visible evdev or socket receive generation.
  * Execution-owned context. Evdev filtering matches read/poll and does not
  * expose other VTs, devices or exclusive grabs. No UAPI state is modified.
  */
 static uint64_t epoll_event_generation(const struct task_file *file)
 {
+    uint64_t generation;
+    short ready;
+    if (file && vfs_file_poll(file->provider_file, 0, false, &generation, &ready))
+        return generation;
     if (file && (file->flags & TASK_FILE_FLAG_DEV_NODE) &&
         (file->node.first_cluster == STORAGE_DEV_KIND_MOUSE ||
          file->node.first_cluster == STORAGE_DEV_KIND_KEYBOARD))
@@ -343,7 +347,7 @@ bool task_epoll_poll_ready(struct task *task, struct task_file *file)
         task->syscall_fd = entry->fd;
         task->syscall_file = watch->file;
         task->syscall_pty = watch->pty ? watch->pty_alias : (struct task_pty_fd){0};
-        (void)syscall_poll_impl(task, &pollfd, 1, 0, poll_generation);
+        (void)syscall_poll_probe(task, &pollfd, 1, 0, poll_generation);
         task->syscall_file = saved_file;
         task->syscall_pty = saved_pty;
         task->syscall_fd = saved_fd;
@@ -593,7 +597,7 @@ static int64_t syscall_epoll_wait_common(struct task *task, struct task_epoll *e
         task->syscall_fd = entry->fd;
         task->syscall_file = entry->watch ? entry->watch->file : NULL;
         task->syscall_pty = entry->watch ? entry->watch->pty_alias : (struct task_pty_fd){0};
-        (void)syscall_poll_impl(task, &pollfd, 1, 0, poll_generation);
+        (void)syscall_poll_probe(task, &pollfd, 1, 0, poll_generation);
         task->syscall_file = saved_file;
         task->syscall_pty = saved_pty;
         task->syscall_fd = saved_fd;
@@ -638,6 +642,11 @@ static int64_t syscall_epoll_wait_common(struct task *task, struct task_epoll *e
         }
         ((struct epoll_event *)(uintptr_t)events_ptr)[written++] =
             (struct epoll_event){.events = ready, .data = entry->data};
+        if (entry->watch && entry->watch->file) {
+            short acknowledged;
+            (void)vfs_file_poll(entry->watch->file->provider_file, pollfd.events,
+                                true, NULL, &acknowledged);
+        }
         if (entry->events & EPOLLET) {
             entry->ready = observed_ready;
             entry->generation = generation;
