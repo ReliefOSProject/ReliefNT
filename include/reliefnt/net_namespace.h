@@ -14,6 +14,7 @@ struct net_ipv6_state;
  */
 struct net_namespace {
     uint64_t references;
+    uint64_t nsfs_inode;
     struct user_namespace *user_ns;
     struct net_interface *interfaces;
     struct net_interface loopback;

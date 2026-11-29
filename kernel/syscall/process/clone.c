@@ -139,13 +139,13 @@ int64_t syscall_clone3(const struct trap_frame *frame, uint64_t arguments, uint6
  * @return Zero (including a no-op for flags=0), or negative Linux errno.
  * Validate the entire request before preparing or publishing a snapshot.
  * User scope creation requires a single-threaded caller, mapped effective IDs
- * and an unrestricted root. A new mount graph or UTS scope requires current-scope
+ * and an unrestricted root. A new mount, UTS or network scope requires current-scope
  * CAP_SYS_ADMIN, or is owned by the user scope created in the same operation.
- * UTS-only unshare retains the existing filesystem sharing arrangement.
+ * UTS-only and network-only unshare retain filesystem sharing.
  */
 int64_t syscall_unshare(struct task *task, uint64_t flags)
 {
-    uint64_t supported = CLONE_NEWNS | CLONE_NEWUSER | CLONE_NEWUTS | CLONE_FS;
+    uint64_t supported = CLONE_NEWNS | CLONE_NEWUSER | CLONE_NEWUTS | CLONE_NEWNET | CLONE_FS;
     if (flags & CLONE_NEWUSER) supported |= CLONE_THREAD;
     if (!task || (flags & ~supported)) return -LINUX_EINVAL;
     if (!flags) return 0;

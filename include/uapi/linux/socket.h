@@ -48,6 +48,8 @@ struct sockaddr_un {
 #define SO_ERROR 4
 #define SO_TYPE 3
 #define SO_REUSEADDR 2
+#define SO_SNDBUF 7
+#define SO_RCVBUF 8
 #define SO_PASSCRED 16
 #define SO_PEERCRED 17
 #define SO_RCVLOWAT 18

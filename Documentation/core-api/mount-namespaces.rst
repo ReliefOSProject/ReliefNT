@@ -114,15 +114,17 @@ bind 和挂载图快照保留该引用，最后一个挂载在后端成功退役
 句柄与切换
 ==========
 
-``/proc/<pid>/ns/mnt``、``/proc/<pid>/ns/user`` 与 ``/proc/<pid>/ns/uts``
+``/proc/<pid>/ns/mnt``、``/proc/<pid>/ns/user``、``/proc/<pid>/ns/uts`` 与
+``/proc/<pid>/ns/net``
 是 proc magic link。
 读取链接或跟随它需要通过与
 ``/proc/<pid>/fd`` 相同的 ``PTRACE_MODE_READ_FSCREDS`` 权限检查。链接键保留
-PID 身份，每次成功跟随则取得目标当时的挂载图、用户空间或 UTS 空间。
+PID 身份，每次成功跟随则取得目标当时的挂载图、用户、UTS 或网络空间。
 
-跟随链接得到分离的 nsfs inode。mount、user 与 UTS 空间使用同一单调递增序列，首次
+跟随链接得到分离的 nsfs inode。mount、user、UTS 与 network 空间使用同一单调递增序列，首次
 显示或创建句柄时分配 inode，此后同一空间的全部句柄共享该身份。64 位序列耗尽
-返回 ``EOVERFLOW``。链接显示为 ``mnt:[inode]``、``user:[inode]`` 或 ``uts:[inode]``。
+返回 ``EOVERFLOW``。链接显示为 ``mnt:[inode]``、``user:[inode]``、``uts:[inode]`` 或
+``net:[inode]``。
 每个后端按类型持有空间引用，最后一个路径释放时回收后端并释放空间。
 
 ``setns()`` 通过实际后端、inode 和后端 pin 认证句柄，再按类型取得目标空间。
@@ -139,6 +141,11 @@ user 切换要求单线程、独占文件系统状态及目标空间的 ``CAP_SY
 UTS 切换要求当前用户空间和目标 UTS owner 用户空间两侧的 ``CAP_SYS_ADMIN``，
 允许共享文件系统状态。成功时替换任务的 UTS 引用并释放旧引用。
 ``NS_GET_NSTYPE`` 对 UTS 句柄返回 ``CLONE_NEWUTS``。
+
+network 切换要求当前用户空间和目标网络 owner 用户空间两侧的
+``CAP_SYS_ADMIN``，允许共享文件系统状态。成功时取得目标引用再释放旧引用，
+已有套接字继续保留各自的创建网络。``NS_GET_NSTYPE`` 返回 ``CLONE_NEWNET``。
+初始网络由空指针表示，布尔查询接口区分有效初始网络句柄与无效路径。
 
 引用释放
 ========
@@ -170,7 +177,7 @@ TCP 的端口冲突、IPv4/IPv6 和映射地址握手、接收连接、收发、
 
 ``/proc/net/dev``、``route``、``if_inet6``、``ipv6_route``、``udp``、``udp6``、``tcp``、``tcp6``、``raw6`` 和 ``unix`` 按调用者当前网络 scope 输出。UDP、TCP 和 raw IPv6 端点输出实际接收队列和数值 inode，IPv4 本地 UDP 投递计数属于对应网络。非初始空间的 ``arp`` 仅输出表头。
 
-用户态 ``CLONE_NEWNET``、``unshare()`` 和 ``setns()`` 网络空间入口仍关闭。``CLONE_NEWNET`` 的 clone 请求按权限返回 ``EPERM`` 或 ``EINVAL``，unshare 请求返回 ``EINVAL``。用户态创建和切换将在 transport 隔离完成后接通。
+``clone()``、``clone3()`` 和 ``unshare()`` 接受 ``CLONE_NEWNET``。单独创建要求当前用户空间的 ``CAP_SYS_ADMIN``，与 ``CLONE_NEWUSER`` 组合时由候选用户空间拥有新网络。候选网络在 scheduler lock 外准备，失败时与其他候选状态一同释放，成功时将一个引用交给任务。单独 unshare 网络保留文件系统共享状态。``setns()`` 通过真实 nsfs 句柄认证类型并检查当前与目标 owner 两侧权限，成功时切换任务引用。接口与套接字继续遵循各自的网络归属。
 
 netlink 端口与事件
 ==================

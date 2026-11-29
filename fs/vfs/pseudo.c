@@ -16,7 +16,7 @@ struct pseudo_mount {
     const struct vfs_pseudo_provider *provider;
     struct pseudo_key *keys,*pending;
     void *instance;
-    uint64_t next_id;
+    uint64_t next_id, mount_flags;
 };
 
 /** @brief Recheck a provider's instance policy for a held inode identity.
@@ -331,23 +331,33 @@ static int pseudo_node_access(void *value,const struct vfs_path *path,
     return context->provider->access ? context->provider->access(key->name, task, access) : -EOPNOTSUPP;
 }
 
+/** @brief Read the shared policy retained by a generated filesystem instance.
+ * @param value Borrowed execution-owned pseudo mount context.
+ * @return Current backend policy, including sysfs readonly reconfiguration.
+ */
 static uint64_t pseudo_mount_flags(void *value)
-{return ((const struct pseudo_mount *)value)->provider->mount_flags;}
+{return ((const struct pseudo_mount *)value)->mount_flags;}
 
-/** @brief Admit proc control readonly changes without altering providers.
+/** @brief Apply supported generated-filesystem readonly reconfiguration.
  * @param value Required borrowed pinned pseudo mount context.
  * @param flags Requested shared policy bits.
- * @return Zero or unsupported/readonly errno. Other pseudo filesystems retain
- * their prior remount restrictions; VFS publishes attachment policy under
- * execution ownership, without allocation or graph locks across callbacks. */
+ * @return Zero or unsupported/readonly errno, preserving policy on failure.
+ * sysfs stores shared readonly state. proc uses attachment policy. Execution
+ * ownership serializes publication without allocation or graph locks.
+ */
 static int pseudo_remount(void *value, uint64_t flags)
 {
-    const struct pseudo_mount *mount = value;
+    struct pseudo_mount *mount = value;
+    if (mount->provider->filesystem && !__builtin_strcmp(mount->provider->filesystem, "sysfs")) {
+        if (flags & ~MS_RDONLY) return -EOPNOTSUPP;
+        mount->mount_flags = flags;
+        return 0;
+    }
     if (mount->provider->filesystem && !__builtin_strcmp(mount->provider->filesystem, "proc")) {
         if (flags & ~MS_RDONLY) return -EOPNOTSUPP;
         return 0;
     }
-    uint64_t current = mount->provider->mount_flags & VFS_SUPER_POLICY_MASK;
+    uint64_t current = mount->mount_flags & VFS_SUPER_POLICY_MASK;
     if (flags == current) return 0;
     return (current & MS_RDONLY) && !(flags & MS_RDONLY) ? -EROFS : -EOPNOTSUPP;
 }
@@ -360,11 +370,14 @@ static int pseudo_remount(void *value, uint64_t flags)
 static int pseudo_remount_options(void *value,uint64_t flags,const char *options)
 {
     struct pseudo_mount *mount=value;
+    if (!mount->provider->reconfigure && options && options[0]) return -EOPNOTSUPP;
+    uint64_t previous = mount->mount_flags;
     int rc=pseudo_remount(value,flags);
     if(rc)return rc;
     if(mount->provider->reconfigure)
-        return mount->provider->reconfigure(mount->instance,flags,options);
-    return options && options[0] ? -EOPNOTSUPP : 0;
+        rc = mount->provider->reconfigure(mount->instance,flags,options);
+    if (rc) mount->mount_flags = previous;
+    return rc;
 }
 
 /** @brief Obtain a live magic target's metadata under its retained identity.
@@ -440,7 +453,8 @@ int vfs_pseudo_mount_new_with_state(const struct vfs_pseudo_provider *provider,
         .getattr=pseudo_node_getattr,.statfs=pseudo_node_statfs};
     struct pseudo_mount *context=kernel_malloc(sizeof(*context)+size);int rc=-ENOMEM;
     if(context) {
-        *context=(struct pseudo_mount){.provider=provider,.instance=size ? context+1 : NULL,.next_id=1};
+        *context=(struct pseudo_mount){.provider=provider,.instance=size ? context+1 : NULL,
+            .next_id=1,.mount_flags=provider->mount_flags};
         if(size)__builtin_memcpy(context->instance,initial,size);
         struct storage_node root;
         rc=pseudo_key_lookup(context,provider->root,&root);

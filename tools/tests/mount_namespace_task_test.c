@@ -30,12 +30,17 @@ int task_fd_descriptor_flags(struct task *task, int fd)
 static int mount_budget = -1;
 static int user_namespace_budget = -1;
 static int uts_namespace_budget = -1;
+static int net_namespace_budget = -1;
 static unsigned mount_allocations, charges;
 static const struct task *unpublished_child;
 
 /** @brief Fail the second snapshot attachment, after staging the first one. */
 bool namespace_heap_admit(uint64_t size)
 {
+    if (size == sizeof(struct net_namespace) && net_namespace_budget >= 0) {
+        assert(!scheduler_lock.state);
+        return net_namespace_budget-- > 0;
+    }
     if (size == sizeof(struct uts_namespace) && uts_namespace_budget >= 0) {
         assert(!scheduler_lock.state);
         return uts_namespace_budget-- > 0;
@@ -116,7 +121,7 @@ static void check_unshare(struct task *task, const struct task *unpublished)
     assert(syscall_unshare(task, CLONE_NEWNS) == -LINUX_EPERM);
     task->cap_effective = capability;
     assert(syscall_unshare(task, CLONE_NEWNS | (1ULL << 40)) == -LINUX_EINVAL);
-    assert(syscall_unshare(task, CLONE_NEWNS | CLONE_NEWNET) == -LINUX_EINVAL);
+    assert(syscall_unshare(task, CLONE_NEWNS | CLONE_NEWPID) == -LINUX_EINVAL);
     assert(!task_promote_shared(task, CLONE_FS));
     struct task sibling = {.shared_fs = task->shared_fs};
     ++sibling.shared_fs->references;
@@ -619,6 +624,156 @@ static void check_uts_setns(struct task *task)
     puts("PASS UTS setns typed handles, local/owner authority, shared FS and held lifetime");
 }
 
+/** @brief Catch shared network creation, wrong owners and partial namespace publication. */
+static void check_net_creation(struct task *parent, struct task *child,
+                               struct clone_operands *user)
+{
+    struct net_namespace *source = parent->net_ns;
+    const uint64_t admin = UINT64_C(1) << CAP_SYS_ADMIN;
+    for (unsigned versioned = 0; versioned < 2; ++versioned) {
+        parent->cap_effective = 0;
+        assert(clone_namespace(parent, user, versioned, CLONE_NEWNET) == -LINUX_EPERM);
+        parent->cap_effective = admin;
+        assert(clone_namespace(parent, user, versioned, 0) > 0);
+        assert(child->net_ns == source && source->references == 2);
+        retire_child(child);
+        assert(source->references == 1);
+
+        uint64_t created = proc_created, mount_id = next_mount_id;
+        unsigned old_charges = charges, pages = live_pages();
+        uint64_t flags = CLONE_NEWNET | CLONE_PARENT_SETTID | CLONE_CHILD_SETTID;
+        user->parent_tid = user->child_tid = 0x44444444;
+        net_namespace_budget = 0;
+        assert(clone_namespace(parent, user, versioned, flags) == -LINUX_ENOMEM);
+        net_namespace_budget = -1;
+        unpublished_child = child;
+        mount_budget = 1;
+        assert(clone_namespace(parent, user, versioned, flags | CLONE_NEWNS) == -LINUX_ENOMEM);
+        mount_budget = -1;
+        shm_physical_budget = 0;
+        assert(clone_namespace(parent, user, versioned, flags) == -LINUX_ENOMEM);
+        shm_physical_budget = -1;
+        assert(!child->pid && !child->net_ns && !child->user_ns);
+        assert(source->references == 1 && proc_created == created && charges == old_charges);
+        assert(next_mount_id == mount_id && live_pages() == pages);
+        assert(user->parent_tid == 0x44444444 && user->child_tid == 0x44444444);
+
+        assert(clone_namespace(parent, user, versioned, CLONE_NEWNET | CLONE_FS) > 0);
+        assert(child->net_ns && child->net_ns != source && child->net_ns->references == 1);
+        assert(!child->net_ns->user_ns && !child->net_ns->loopback.up);
+        assert(!child->net_ns->interfaces && !child->net_ns->ipv4_routes);
+        assert(child->shared_fs == parent->shared_fs);
+        retire_child(child);
+        parent->cap_effective = 0;
+        assert(clone_namespace(parent, user, versioned, CLONE_NEWUSER | CLONE_NEWNET) > 0);
+        assert(child->net_ns->user_ns == child->user_ns && child->user_ns->references == 2);
+        assert(task_ns_capable(child, child->net_ns->user_ns, CAP_SYS_ADMIN));
+        assert(!task_ns_capable(child, source->user_ns, CAP_SYS_ADMIN));
+        retire_child(child);
+        parent->cap_effective = admin;
+    }
+
+    assert(!task_promote_shared(parent, CLONE_FS));
+    struct task sibling = {.shared_fs = parent->shared_fs};
+    ++sibling.shared_fs->references;
+    struct vfs_namespace *mount = sched_task_namespace(parent);
+    struct uts_namespace *uts = parent->uts_ns;
+    parent->cap_effective = 0;
+    assert(syscall_unshare(parent, CLONE_NEWNET) == -LINUX_EPERM);
+    parent->cap_effective = admin;
+    net_namespace_budget = 0;
+    assert(syscall_unshare(parent, CLONE_NEWNET) == -LINUX_ENOMEM);
+    net_namespace_budget = 0;
+    assert(syscall_unshare(parent, CLONE_NEWUSER | CLONE_NEWUTS | CLONE_NEWNET) == -LINUX_ENOMEM);
+    net_namespace_budget = -1;
+    unpublished_child = child;
+    mount_budget = 1;
+    assert(syscall_unshare(parent, CLONE_NEWNET | CLONE_NEWNS) == -LINUX_ENOMEM);
+    mount_budget = -1;
+    assert(parent->net_ns == source && source->references == 1 && !parent->user_ns);
+    assert(parent->uts_ns == uts && sched_task_namespace(parent) == mount);
+    assert(parent->shared_fs == sibling.shared_fs && parent->shared_fs->references == 2);
+    net_namespace_get(source);
+    assert(!syscall_unshare(parent, CLONE_NEWNET));
+    assert(parent->net_ns != source && !parent->net_ns->user_ns);
+    assert(parent->shared_fs == sibling.shared_fs && parent->shared_fs->references == 2);
+    net_namespace_put(parent->net_ns);
+    parent->net_ns = source;
+    sched_task_fs_release(&sibling);
+    net_namespace_get(source);
+    parent->cap_effective = 0;
+    assert(!syscall_unshare(parent, CLONE_NEWUSER | CLONE_NEWNET));
+    assert(parent->net_ns != source && parent->net_ns->user_ns == parent->user_ns);
+    assert(parent->user_ns->references == 2);
+    assert(task_ns_capable(parent, parent->net_ns->user_ns, CAP_SYS_ADMIN));
+    assert(!task_ns_capable(parent, source->user_ns, CAP_SYS_ADMIN));
+    net_namespace_put(parent->net_ns);
+    parent->net_ns = source;
+    assert(parent->user_ns->references == 1);
+    user_namespace_put(parent->user_ns);
+    parent->user_ns = NULL;
+    parent->cap_effective = admin;
+    puts("PASS NEWNET clone/clone3 sharing, owned creation, unshare and atomic rollback");
+}
+
+/** @brief Exercise real network handles, dual authority and FD-held namespace lifetime. */
+static void check_net_setns(struct task *task)
+{
+    struct net_namespace *source = net_namespace_get(task->net_ns), *target = NULL;
+    struct user_namespace *owner = NULL;
+    assert(!user_namespace_create(task, &owner));
+    assert(!net_namespace_create(owner, &target));
+    assert(!nsfs_create_net_path(target, &handle_file.path_ref));
+    assert(!nsfs_create_net_path(NULL, &ordinary_file.path_ref));
+    struct net_namespace *initial = (void *)1;
+    assert(nsfs_path_net_namespace(&ordinary_file.path_ref, &initial) && !initial);
+    struct net_namespace *borrowed = NULL;
+    assert(nsfs_path_net_namespace(&handle_file.path_ref, &borrowed) && borrowed == target);
+    assert(nsfs_path_type(&handle_file.path_ref) == CLONE_NEWNET);
+    net_namespace_put(target);
+    assert(target->references == 1 && owner->references == 2);
+    assert(syscall_setns(task, 3, CLONE_NEWUTS) == -LINUX_EINVAL);
+    handle_file.flags = TASK_FILE_FLAG_PATH;
+    assert(syscall_setns(task, 3, CLONE_NEWNET) == -LINUX_EBADF);
+    handle_file.flags = 0;
+    task->cap_effective = 0;
+    assert(syscall_setns(task, 3, CLONE_NEWNET) == -LINUX_EPERM);
+    assert(task->net_ns == source && target->references == 1);
+    task->cap_effective = UINT64_C(1) << CAP_SYS_ADMIN;
+    assert(!task_promote_shared(task, CLONE_FS));
+    struct task sibling = {.shared_fs = task->shared_fs};
+    ++sibling.shared_fs->references;
+    assert(!syscall_setns(task, 3, 0));
+    assert(task->net_ns == target && target->references == 2);
+    assert(task->shared_fs == sibling.shared_fs && task->shared_fs->references == 2);
+    assert(!syscall_setns(task, 3, CLONE_NEWNET) && target->references == 2);
+    assert(!syscall_setns(task, 4, CLONE_NEWNET) && !task->net_ns);
+    assert(target->references == 1);
+    struct vfs_path retained = {0};
+    vfs_path_get(&handle_file.path_ref, &retained);
+    vfs_path_put(&handle_file.path_ref);
+    handle_file.path_ref = retained;
+    assert(target->references == 1);
+    assert(!syscall_setns(task, 3, CLONE_NEWNET) && target->references == 2);
+    task->user_ns = owner;
+    assert(syscall_setns(task, 4, CLONE_NEWNET) == -LINUX_EPERM);
+    task->cap_effective = 0;
+    assert(syscall_setns(task, 3, CLONE_NEWNET) == -LINUX_EPERM);
+    task->cap_effective = UINT64_C(1) << CAP_SYS_ADMIN;
+    assert(!syscall_setns(task, 3, CLONE_NEWNET));
+    task->user_ns = NULL;
+    user_namespace_put(owner);
+    vfs_path_put(&handle_file.path_ref);
+    while (vfs_reclaim_mounts(16)) {}
+    assert(target->references == 1 && target->user_ns->references == 1);
+    assert(!syscall_setns(task, 4, CLONE_NEWNET) && !task->net_ns);
+    assert(task->shared_fs == sibling.shared_fs);
+    vfs_path_put(&ordinary_file.path_ref);
+    sched_task_fs_release(&sibling);
+    task->net_ns = source;
+    puts("PASS network setns authentic handles, local/owner authority and FD lifetime");
+}
+
 int main(void)
 {
     struct sched_task_object parent_object = {0}, child_object = {0};
@@ -746,6 +901,8 @@ int main(void)
     check_mount_user_setns(parent);
     check_uts_creation(parent, child, user);
     check_uts_setns(parent);
+    check_net_creation(parent, child, user);
+    check_net_setns(parent);
     assert(parent->net_ns == network && network->references == 1);
     parent->net_ns = NULL;
     net_namespace_put(network);

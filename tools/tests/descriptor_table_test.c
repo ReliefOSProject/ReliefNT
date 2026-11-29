@@ -433,6 +433,8 @@ void task_shm_release(struct task_file *file) { (void)file; }
 void task_packet_release(struct task_file *file) { (void)file; abort(); }
 void task_udp_release(struct task_file *file) { (void)file; abort(); }
 void net_socket_release_fd(int32_t handle) { (void)handle; abort(); }
+struct net_namespace *net_socket_namespace(int32_t handle)
+{ (void)handle; abort(); }
 int64_t syscall_socket_mmsg(bool receiving, int fd, uint64_t vector,
                             uint32_t length, uint32_t flags, uint64_t timeout)
 { (void)receiving; (void)fd; (void)vector; (void)length; (void)flags; (void)timeout; abort(); }
@@ -2045,6 +2047,100 @@ struct descriptor_record_lock {
     int32_t pid, trailing_padding;
 };
 
+/** @brief Socket identity must admit POSIX/OFD locks and survive descriptor reuse. */
+static void test_socket_record_locks(void)
+{
+    extern struct task *current_task[];
+    const unsigned commands[] = {LINUX_F_SETLKW, LINUX_F_OFD_SETLKW};
+    for (unsigned mode = 0; mode < 2; ++mode) {
+        struct task *parent = calloc(1, sizeof(*parent));
+        struct task *child = calloc(1, sizeof(*child));
+        assert(parent && child);
+        parent->pid = parent->tgid = 1390;
+        child->pid = child->tgid = 1391;
+        parent->limits.nofile.rlim_cur = child->limits.nofile.rlim_cur = 32;
+        /* Scalar socket descriptors isolate locking from transport protocols. */
+        const uint64_t identities[] = {0x100000010000002aULL, 0x100000010000002aULL,
+                                     0x100000020000002aULL, 0x100000010000002bULL};
+        for (unsigned i = 0; i < 4; ++i) {
+            struct task_file *file;
+            assert(task_allocate_fd(parent, 3, &file) == (int)i + 3);
+            file->flags = TASK_FILE_FLAG_SOCKET | RELIEFOS_O_RDWR;
+            file->socket_ino = identities[i];
+            file->node.type = RELIEFOS_FS_TYPE_SOCKET;
+        }
+        current_task[0] = descriptor_dispatch_task = parent;
+        struct descriptor_record_lock lock = {.type = LINUX_F_WRLCK, .length = 1};
+        int64_t result = syscall_legacy_descriptors(LINUX_SYS_FCNTL, 3, commands[mode],
+                                                   (uintptr_t)&lock, 0, 0, 0);
+        if (result)
+            fprintf(stderr, "FAIL socket fcntl command=%u returned %lld, expected 0\n",
+                    commands[mode], (long long)result);
+        assert(result == 0);
+        /* Socket SEEK_END is based on zero and must avoid storage refresh. */
+        lock.whence = 2;
+        assert(!syscall_record_lock(3, commands[mode], (uintptr_t)&lock));
+        lock.whence = 0;
+        int alias = task_duplicate_file_fd(parent, 3, 7, 0);
+        assert(alias == 7);
+        child->fd_table = parent->fd_table;
+        child->fd_table.lock_owner = 0;
+        assert(!syscall_clone_task_files(parent, child));
+        current_task[0] = descriptor_dispatch_task = child;
+        const unsigned set = mode ? LINUX_F_OFD_SETLK : LINUX_F_SETLK;
+        assert(syscall_record_lock(4, set, (uintptr_t)&lock) == -RELIEFOS_EAGAIN);
+        struct descriptor_record_lock query = lock;
+        assert(!syscall_record_lock(4, mode ? LINUX_F_OFD_GETLK : LINUX_F_GETLK,
+                                    (uintptr_t)&query));
+        assert(query.type == LINUX_F_WRLCK && query.pid == (mode ? -1 : 1390));
+        assert(!syscall_record_lock(5, set, (uintptr_t)&lock));
+        assert(!syscall_record_lock(6, set, (uintptr_t)&lock));
+        struct task_file *path;
+        assert(task_allocate_fd(child, 8, &path) == 8);
+        path->flags = TASK_FILE_FLAG_SOCKET | TASK_FILE_FLAG_PATH | RELIEFOS_O_RDWR;
+        path->socket_ino = identities[0];
+        path->node.type = RELIEFOS_FS_TYPE_SOCKET;
+        assert(syscall_record_lock(8, set, (uintptr_t)&lock) == -RELIEFOS_EBADF);
+        task_discard_file_fd(child, 8);
+        current_task[0] = descriptor_dispatch_task = parent;
+        /* POSIX close drops this task's lock even while another alias remains. */
+        task_discard_file_fd(parent, alias);
+        current_task[0] = descriptor_dispatch_task = child;
+        assert(syscall_record_lock(4, set, (uintptr_t)&lock) ==
+               (mode ? -RELIEFOS_EAGAIN : 0));
+        if (!mode) {
+            lock.type = LINUX_F_UNLCK;
+            assert(!syscall_record_lock(4, set, (uintptr_t)&lock));
+            lock.type = LINUX_F_WRLCK;
+        }
+        current_task[0] = descriptor_dispatch_task = parent;
+        task_discard_file_fd(parent, 3);
+        struct task_file *reused;
+        assert(task_allocate_fd(parent, 3, &reused) == 3);
+        reused->flags = TASK_FILE_FLAG_SOCKET | RELIEFOS_O_RDWR;
+        reused->socket_ino = 0x100000030000002aULL;
+        reused->node.type = RELIEFOS_FS_TYPE_SOCKET;
+        assert(!syscall_record_lock(3, set, (uintptr_t)&lock));
+        task_discard_file_fd(parent, 3);
+        current_task[0] = descriptor_dispatch_task = child;
+        if (mode) {
+            assert(syscall_record_lock(4, set, (uintptr_t)&lock) == -RELIEFOS_EAGAIN);
+            task_discard_file_fd(child, 3);
+            assert(syscall_record_lock(4, set, (uintptr_t)&lock) == -RELIEFOS_EAGAIN);
+            task_discard_file_fd(child, alias);
+        }
+        assert(!syscall_record_lock(4, set, (uintptr_t)&lock));
+        clear_task_files(parent);
+        clear_task_files(child);
+        sched_task_file_release(parent);
+        sched_task_file_release(child);
+        current_task[0] = descriptor_dispatch_task = NULL;
+        free(parent);
+        free(child);
+    }
+    puts("PASS socket record locks: POSIX/OFD, full inode identity, task conflict, dup/fork/close, O_PATH and FD reuse");
+}
+
 /** @brief Exercise OFD locks through actual fcntl, dup/fork and final cleanup. */
 static void test_ofd_record_lock_lifetime(void)
 {
@@ -3560,6 +3656,7 @@ static void test_proc_ofd_lifetime(void)
 
 int main(void)
 {
+    test_socket_record_locks();
     test_ofd_record_lock_lifetime();
     test_record_lock_retry_description();
     test_proc_ofd_lifetime();

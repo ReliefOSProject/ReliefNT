@@ -9,6 +9,7 @@ struct vfs_namespace;
 struct vfs_path;
 struct user_namespace;
 struct uts_namespace;
+struct net_namespace;
 
 /** @brief Create a detached nsfs path retaining the actual mount graph.
  * @param ns Borrowed live graph, stable under execution ownership.
@@ -33,6 +34,14 @@ int nsfs_create_user_path(struct user_namespace *ns, struct vfs_path *out);
  */
 int nsfs_create_uts_path(struct uts_namespace *ns, struct vfs_path *out);
 
+/** @brief Create an authentic nsfs path retaining a network namespace.
+ * @param ns Borrowed live network, NULL for the permanent initial network.
+ * @param out Required empty destination receiving one owned path.
+ * @return Zero or negative errno; failure leaves the output empty.
+ * Execution ownership required. Final path release drops the retained network.
+ */
+int nsfs_create_net_path(struct net_namespace *ns, struct vfs_path *out);
+
 /** @brief Identify the mount graph from an authentic retained nsfs inode.
  * @param path Borrowed held path under execution ownership, nullable.
  * @return Borrowed graph valid while the path is held, or NULL for another
@@ -56,9 +65,17 @@ bool nsfs_path_user_namespace(const struct vfs_path *path, struct user_namespace
  */
 bool nsfs_path_uts_namespace(const struct vfs_path *path, struct uts_namespace **out);
 
+/** @brief Identify a network through an authentic retained nsfs inode.
+ * @param path Borrowed held path under execution ownership, nullable.
+ * @param out Required borrowed output, NULL for the permanent initial network.
+ * @return True for a network handle; false clears the output.
+ * The held path keeps the returned network live.
+ */
+bool nsfs_path_net_namespace(const struct vfs_path *path, struct net_namespace **out);
+
 /** @brief Authenticate an nsfs inode and query its namespace type.
  * @param path Borrowed held path under execution ownership, nullable.
- * @return CLONE_NEWNS, CLONE_NEWUSER, CLONE_NEWUTS, or zero for another inode.
+ * @return CLONE_NEWNS, CLONE_NEWUSER, CLONE_NEWUTS, CLONE_NEWNET, or zero for another inode.
  * No allocation, references, user access or textual name resolution.
  */
 uint32_t nsfs_path_type(const struct vfs_path *path);
@@ -87,4 +104,12 @@ int nsfs_user_readlink(struct user_namespace *ns, char *buffer, size_t capacity)
  * Execution ownership serializes lazy inode identity assignment.
  */
 int nsfs_uts_readlink(struct uts_namespace *ns, char *buffer, size_t capacity);
+
+/** @brief Render a network magic-link label without allocating a handle.
+ * @param ns Borrowed network, NULL for the permanent initial network.
+ * @param buffer Required output, without NUL. @param capacity Maximum bytes.
+ * @return Copied byte count, possibly truncated, or negative errno.
+ * Execution ownership serializes lazy inode identity assignment.
+ */
+int nsfs_net_readlink(struct net_namespace *ns, char *buffer, size_t capacity);
 #endif

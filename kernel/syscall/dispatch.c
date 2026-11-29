@@ -126,7 +126,7 @@ static int64_t syscall_ioctl_nonblock(struct task *task, int fd, uint64_t argume
 
 /** @brief Handle ioctl on an already authenticated namespace inode.
  * @param task Live caller under execution ownership.
- * @param type CLONE_NEWNS or CLONE_NEWUSER from the authenticated inode.
+ * @param type CLONE_NEWNS, CLONE_NEWUSER, CLONE_NEWUTS or CLONE_NEWNET from the inode.
  * @param cmd Normalized 32-bit Linux request, after generic FD ioctls.
  * @param argument User int output for FIONREAD, ignored for other requests.
  * @return Namespace type, zero for a copied byte count, or negative errno

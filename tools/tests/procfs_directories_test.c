@@ -9,6 +9,7 @@
 #include <reliefnt/lock.h>
 #include <reliefnt/random.h>
 #include <reliefnt/user_namespace.h>
+#include <reliefnt/net_namespace.h>
 int sound_service_card_snapshot(uint32_t index, uint32_t *out_id,
                         struct audio_card_identity *identity)
 { (void)index; (void)out_id; (void)identity; return -2; }
@@ -803,6 +804,8 @@ static void test_proc_mount_namespace_handles(void)
     assert(entry.type == RELIEFOS_FS_TYPE_SYMLINK && !strcmp(entry.name, "user"));
     assert(proc_readdir("/proc/43/ns", &cursor, &entry) == 1);
     assert(entry.type == RELIEFOS_FS_TYPE_SYMLINK && !strcmp(entry.name, "uts"));
+    assert(proc_readdir("/proc/43/ns", &cursor, &entry) == 1);
+    assert(entry.type == RELIEFOS_FS_TYPE_SYMLINK && !strcmp(entry.name, "net"));
     assert(!proc_readdir("/proc/43/ns", &cursor, &entry));
     cursor = 0;
     bool listed = false;
@@ -910,10 +913,62 @@ static void test_proc_mount_namespace_handles(void)
         assert(!vfs_path_stat(&fresh, &st) && st.st_ino == initial_uts_ino);
         vfs_path_put(&fresh);
     }
+    struct vfs_path net = {0}, initial_net = {0}, net_link = {0};
+    assert(!vfs_path_lookup(&ns, &root, &root, "43/ns/net", VFS_LOOKUP_FOLLOW, &initial_net));
+    struct net_namespace *borrowed_net = (void *)1;
+    assert(nsfs_path_type(&initial_net) == CLONE_NEWNET);
+    assert(nsfs_path_net_namespace(&initial_net, &borrowed_net) && !borrowed_net);
+    assert(!vfs_path_stat(&initial_net, &st) && st.st_dev == device);
+    uint64_t initial_net_ino = st.st_ino;
+    assert(initial_net_ino != initial_uts_ino && initial_net_ino != initial_user_ino);
+    assert(!net_namespace_create(NULL, &foreign.net_ns));
+    struct net_namespace *net_scope = foreign.net_ns;
+    assert(!vfs_path_lookup(&ns, &root, &root, "43/ns/net", 0, &net_link));
+    current.cap_effective = 0;
+    char net_label[64] = {0}, net_expected[64];
+    assert(vfs_path_readlink(&net_link, net_label, sizeof(net_label), &length) == -EACCES);
+    assert(vfs_path_lookup(&ns, &root, &root, "43/ns/net", VFS_LOOKUP_FOLLOW, &net) == -EACCES);
+    current.cap_effective = UINT64_C(1) << CAP_SYS_PTRACE;
+    proc_allocation_budget = 0;
+    assert(vfs_path_lookup(&ns, &root, &root, "43/ns/net", VFS_LOOKUP_FOLLOW, &net) == -ENOMEM);
+    proc_allocation_budget = -1;
+    assert(!net.mount && net_scope->references == 1);
+    assert(!vfs_path_lookup(&ns, &root, &root, "43/ns/net", VFS_LOOKUP_FOLLOW, &net));
+    assert(nsfs_path_net_namespace(&net, &borrowed_net) && borrowed_net == net_scope);
+    assert(net_scope->references == 2 && nsfs_path_type(&net) == CLONE_NEWNET);
+    assert(!vfs_path_stat(&net, &st) && st.st_mode == (LINUX_S_IFREG | 0444));
+    assert(!vfs_path_statfs(&net, &fs) && fs.f_type == 0x6e736673);
+    uint64_t net_ino = st.st_ino;
+    assert(net_ino != initial_net_ino && net_ino != uts_ino && net_ino != ino);
+    snprintf(net_expected, sizeof(net_expected), "net:[%" PRIu64 "]", net_ino);
+    proc_allocation_budget = 0;
+    count = proc_readlink("/proc/43/ns/net", net_label, sizeof(net_label));
+    proc_allocation_budget = -1;
+    assert(count == (int)strlen(net_expected) && !memcmp(net_label, net_expected, count));
+    assert(proc_readlink("/proc/43/ns/net", net_label, 5) == 5 && !memcmp(net_label, "net:[", 5));
+    const char *const net_aliases[] = {"self/ns/net", "thread-self/ns/net", "42/task/42/ns/net"};
+    for (unsigned i = 0; i < 3; ++i) {
+        assert(!vfs_path_lookup(&ns, &root, &root, net_aliases[i], VFS_LOOKUP_FOLLOW, &fresh));
+        assert(!vfs_path_stat(&fresh, &st) && st.st_ino == initial_net_ino);
+        vfs_path_put(&fresh);
+    }
+    foreign.net_ns = NULL;
+    net_namespace_put(net_scope);
+    assert(net_scope->references == 1);
     foreign.uts_ns = NULL;
     uts_namespace_put(uts_scope);
     assert(uts_scope->references == 1);
     sched_task_identity_detach(&foreign); /* Retire the identity, reusing PID 43. */
+    assert(vfs_path_readlink(&net_link, net_label, sizeof(net_label), &length) == -ENOENT);
+    assert(!vfs_path_lookup(&ns, &root, &root, "43/ns/net", VFS_LOOKUP_FOLLOW, &fresh));
+    assert(!vfs_path_stat(&fresh, &st) && st.st_ino == initial_net_ino);
+    vfs_path_put(&fresh);
+    assert(!vfs_path_stat(&net, &st) && st.st_ino == net_ino);
+    assert(!vfs_path_format_link(&ns, &root, &net, net_label, sizeof(net_label)));
+    assert(!strcmp(net_label, net_expected));
+    vfs_path_put(&net);
+    vfs_path_put(&initial_net);
+    vfs_path_put(&net_link);
     assert(vfs_path_readlink(&uts_link, uts_label, sizeof(uts_label), &length) == -ENOENT);
     assert(!vfs_path_lookup(&ns, &root, &root, "43/ns/uts", VFS_LOOKUP_FOLLOW, &fresh));
     assert(!vfs_path_stat(&fresh, &st) && st.st_ino == initial_uts_ino);
@@ -947,7 +1002,7 @@ static void test_proc_mount_namespace_handles(void)
     assert(!vfs_reclaim_pending());
     assert(!vfs_namespace_destroy(&ns));
     assert(proc_allocations == before);
-    puts("PASS proc mount/user/UTS handles, aliases, permissions, OOM, stable identity and PID reuse");
+    puts("PASS proc mount/user/UTS/net handles, aliases, permissions, OOM, stable identity and PID reuse");
 }
 
 /** @brief Exercise live UTS sysctl writes, scoped names and mount restrictions. */

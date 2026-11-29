@@ -30,7 +30,10 @@
 /* Dump data and its terminal NLMSG_DONE use separate, bounded datagrams.
  * A linked registry has no artificial process/socket count limit. */
 #define NL_MESSAGE_MAX 8192u
-#define NL_QUEUE_BUDGET (8u * NL_MESSAGE_MAX)
+#define NL_BUFFER_DEFAULT (8u * NL_MESSAGE_MAX)
+#define NL_BUFFER_REQUEST_MAX 65536u
+#define NL_SNDBUF_MIN 4608u
+#define NL_RCVBUF_MIN 2304u
 #define NL_UEVENT_KERNEL_GROUP 1u
 #define NL_UEVENT_UDEV_GROUP 2u
 #define NL_UEVENT_GROUPS (NL_UEVENT_KERNEL_GROUP | NL_UEVENT_UDEV_GROUP)
@@ -46,6 +49,7 @@ struct netlink_socket {
     struct netlink_message *head, *tail;
     struct socket_filter *filter;
     uint32_t port, queued_bytes, groups;
+    uint32_t sndbuf, rcvbuf;
     int type, protocol;
     bool bound, connected, overrun, passcred;
     bool pktinfo, memberships_initialized;
@@ -82,6 +86,16 @@ static struct nl_snapshot *nl_snapshots;
  * @param file Borrowed OFD. @return State or NULL for another kind. */
 static struct netlink_socket *nl_socket(const struct task_file *file)
 { return file && file->kind == TASK_FILE_KIND_NETLINK ? (void *)(uintptr_t)file->aux : NULL; }
+
+/** @brief Check receive capacity without underflow after a buffer shrink.
+ * @param s Borrowed socket under execution ownership.
+ * @param bytes Required queue charge, including multipart reservations.
+ * @return True when the entire reservation fits. Existing messages stay queued.
+ */
+static bool nl_queue_room(const struct netlink_socket *s, uint32_t bytes)
+{
+    return bytes <= s->rcvbuf && s->queued_bytes <= s->rcvbuf - bytes;
+}
 
 /** @brief Test a nonzero port against bound endpoints in the creating scope.
  * @param port Proposed ID. @param except Socket excluded from the comparison.
@@ -489,7 +503,7 @@ static int nl_queue_datagram(struct netlink_socket *s, uint32_t port, uint32_t g
     uint32_t admitted = socket_filter_run(s->filter, data, length);
     if (!admitted)
         return 0;
-    if (s->queued_bytes > NL_QUEUE_BUDGET - NL_MESSAGE_MAX)
+    if (!nl_queue_room(s, NL_MESSAGE_MAX))
         return -LINUX_EAGAIN;
     struct netlink_message *message = kernel_malloc(sizeof(*message) + admitted);
     if (!message)
@@ -1141,19 +1155,24 @@ static int nl_uevent_send(struct netlink_socket *sender, const void *data, uint3
 /** @brief Process a route request or deliver a privileged userspace uevent.
  * @param file Pinned OFD. @param data Validated bytes. @param length Input length.
  * @param flags Linux send flags. @param address Optional user destination.
- * @param address_length Address length. @return Bytes accepted or errno. */
+ * @param address_length Address length. @return Bytes accepted or errno.
+ * Per-socket send limits retain the bounded datagram maximum. Reply queue
+ * capacity is reserved before any request mutation or reply publication.
+ * Route processing consumes the valid message prefix, ignoring malformed or
+ * incomplete trailing bytes. The accepted byte count includes that tail.
+ */
 int task_netlink_send(struct task_file *file,const void *data,uint32_t length,uint32_t flags,
                       uint64_t address,uint32_t address_length)
 {
     struct netlink_socket *s=nl_socket(file);
     if (!s) return -LINUX_EBADF;
     if (flags & ~(MSG_DONTWAIT|MSG_NOSIGNAL)) return -LINUX_EOPNOTSUPP;
+    if (length > NL_MESSAGE_MAX || length > s->sndbuf - 32u) return -LINUX_EMSGSIZE;
     if (s->protocol == NETLINK_KOBJECT_UEVENT) {
         if (!length) return -LINUX_ENODATA;
-        if (length > NL_MESSAGE_MAX) return -LINUX_EMSGSIZE;
         return nl_uevent_send(s, data, length, address, address_length);
     }
-    if (!length || length > NL_MESSAGE_MAX) return -LINUX_EMSGSIZE;
+    if (!length) return -LINUX_EMSGSIZE;
     if (address) {
         if (address_length < sizeof(struct sockaddr_nl)) return -LINUX_EINVAL;
         struct sockaddr_nl dst;
@@ -1164,12 +1183,11 @@ int task_netlink_send(struct task_file *file,const void *data,uint32_t length,ui
     const uint8_t *input=data;
     uint32_t pos=0, maximum_reply=0, requests=0;
     bool has_dump=false, multipart=false;
-    while (pos<length) {
-        if (length-pos < sizeof(struct nlmsghdr)) return -LINUX_EINVAL;
+    while (length-pos >= sizeof(struct nlmsghdr)) {
         struct nlmsghdr h; __builtin_memcpy(&h,input+pos,sizeof(h));
-        if (h.nlmsg_len < sizeof(h) || h.nlmsg_len > length-pos) return -LINUX_EINVAL;
+        if (h.nlmsg_len < sizeof(h) || h.nlmsg_len > length-pos) break;
         uint32_t advance=NLMSG_ALIGN(h.nlmsg_len);
-        if (advance > length-pos) return -LINUX_EINVAL;
+        if (advance > length-pos) advance=length-pos;
         uint32_t error_size=NLMSG_ALIGN(sizeof(struct nlmsghdr)+sizeof(struct nlmsgerr)+
                                          h.nlmsg_len-sizeof(struct nlmsghdr));
         if (error_size > NL_MESSAGE_MAX-maximum_reply) return -LINUX_ENOBUFS;
@@ -1180,9 +1198,14 @@ int task_netlink_send(struct task_file *file,const void *data,uint32_t length,ui
         }
         pos+=advance;
     }
+    uint32_t valid_length=pos;
+    if (!requests) {
+        int rc=nl_autobind(s,sched_current_task());
+        return rc ? rc : (int)length;
+    }
     if (has_dump && requests>1) return -LINUX_EOPNOTSUPP;
     uint32_t reserved=NL_MESSAGE_MAX*(multipart ? 2u : 1u);
-    if (s->queued_bytes > NL_QUEUE_BUDGET-reserved) return -LINUX_ENOBUFS;
+    if (!nl_queue_room(s, reserved)) return -LINUX_ENOBUFS;
     uint8_t *bytes=kernel_malloc(length);
     if (!bytes) return -LINUX_ENOMEM;
     __builtin_memcpy(bytes,input,length);
@@ -1200,7 +1223,7 @@ int task_netlink_send(struct task_file *file,const void *data,uint32_t length,ui
      * conservatively charged one full slot, as other queued datagrams are. */
     s->queued_bytes+=reserved;
     struct nl_builder builder={.message=message,.completion=completion,.net_ns=s->net_ns,.port=s->port};
-    for (pos=0;pos<length;) {
+    for (pos=0;pos<valid_length;) {
         const struct nlmsghdr *h=(const void *)(bytes+pos);
         rc=nl_request(&builder,h);
         if (rc) {
@@ -1309,7 +1332,7 @@ short task_netlink_poll(const struct task_file *file,short events)
     struct netlink_socket *s=nl_socket(file);
     if (!s) return POLLNVAL;
     return (s->overrun ? POLLERR : 0) | (s->head ? events&POLLIN : 0) |
-        (s->queued_bytes<=NL_QUEUE_BUDGET-NL_MESSAGE_MAX ? events&POLLOUT : 0);
+        (nl_queue_room(s, NL_MESSAGE_MAX) ? events&POLLOUT : 0);
 }
 
 /** @brief Return the next queued netlink datagram size.
@@ -1427,6 +1450,8 @@ static int nl_protocol_option(struct task *task, struct netlink_socket *s, bool 
  * @param a2 Third argument. @param a3 Fourth argument. @param a4 Fifth argument.
  * @param a5 Sixth argument. @return Syscall result or negative errno.
  * @note SO_REUSEADDR stores per-socket state without allowing duplicate ports.
+ * SO_SNDBUF/SO_RCVBUF clamp unsigned requests before doubling, enforce minima,
+ * and preserve queued messages when shrinking. Getters return effective sizes.
  * Published sockets retain their creating namespace after FD allocation succeeds.
  * Filter replacement is published only after the candidate is fully validated. */
 int64_t syscall_netlink(uint64_t number,uint64_t a0,uint64_t a1,uint64_t a2,
@@ -1446,7 +1471,8 @@ int64_t syscall_netlink(uint64_t number,uint64_t a0,uint64_t a1,uint64_t a2,
         struct task_file *file; int fd=task_allocate_fd(task,0,&file);
         if (fd<0) { kernel_free(s); return fd; }
         *s=(struct netlink_socket){.next=netlink_sockets,.net_ns=net_namespace_get(task->net_ns),
-            .type=type,.protocol=(int)a2}; netlink_sockets=s;
+            .type=type,.protocol=(int)a2,.sndbuf=NL_BUFFER_DEFAULT,
+            .rcvbuf=NL_BUFFER_DEFAULT}; netlink_sockets=s;
         file->flags=TASK_FILE_FLAG_SOCKET|TASK_FILE_FLAG_SOCKET_INET|RELIEFOS_O_RDWR|
                     ((a1&SOCK_NONBLOCK) ? RELIEFOS_O_NONBLOCK : 0);
         file->fd_flags=(a1&SOCK_CLOEXEC) ? RELIEFOS_FD_CLOEXEC : 0;
@@ -1508,15 +1534,25 @@ int64_t syscall_netlink(uint64_t number,uint64_t a0,uint64_t a1,uint64_t a2,
                 s->filter = NULL;
                 return 0;
             }
-            if (a2 != SO_REUSEADDR && (a2 != SO_PASSCRED || s->protocol != NETLINK_KOBJECT_UEVENT))
+            if (a2 != SO_REUSEADDR && a2 != SO_SNDBUF && a2 != SO_RCVBUF &&
+                (a2 != SO_PASSCRED || s->protocol != NETLINK_KOBJECT_UEVENT))
                 return -LINUX_ENOPROTOOPT;
             if ((int32_t)a4 < (int32_t)sizeof(int32_t))
                 return -LINUX_EINVAL;
-            int32_t enable;
-            int ret = socket_user_import(task, a3, &enable, sizeof(enable));
+            int32_t value;
+            int ret = socket_user_import(task, a3, &value, sizeof(value));
             if (ret) return ret;
-            if (a2 == SO_REUSEADDR) s->reuse_address = enable != 0;
-            else s->passcred = enable != 0;
+            if (a2 == SO_SNDBUF || a2 == SO_RCVBUF) {
+                uint32_t size = (uint32_t)value;
+                if (size > NL_BUFFER_REQUEST_MAX) size = NL_BUFFER_REQUEST_MAX;
+                size *= 2u;
+                uint32_t minimum = a2 == SO_SNDBUF ? NL_SNDBUF_MIN : NL_RCVBUF_MIN;
+                if (size < minimum) size = minimum;
+                if (a2 == SO_SNDBUF) s->sndbuf = size;
+                else s->rcvbuf = size;
+                kernel_poll_readiness_notify();
+            } else if (a2 == SO_REUSEADDR) s->reuse_address = value != 0;
+            else s->passcred = value != 0;
             return 0;
         }
         int32_t value;
@@ -1524,6 +1560,8 @@ int64_t syscall_netlink(uint64_t number,uint64_t a0,uint64_t a1,uint64_t a2,
         else if (a2==SO_DOMAIN) value=AF_NETLINK;
         else if (a2==SO_PROTOCOL) value=s->protocol;
         else if (a2==SO_REUSEADDR) value=s->reuse_address;
+        else if (a2==SO_SNDBUF) value=(int32_t)s->sndbuf;
+        else if (a2==SO_RCVBUF) value=(int32_t)s->rcvbuf;
         else if (a2==SO_PASSCRED && s->protocol == NETLINK_KOBJECT_UEVENT) value=s->passcred;
         else if (a2==SO_ERROR) value=s->overrun ? LINUX_ENOBUFS : 0;
         else return -LINUX_ENOPROTOOPT;

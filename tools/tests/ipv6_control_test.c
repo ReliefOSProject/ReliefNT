@@ -204,6 +204,59 @@ static void check_route_completion(int fd)
     net_config.gateway_ip=gateway;
 }
 
+/* iproute2 retains a zero-filled reserve after the declared address request. */
+static void check_netlink_datagram_tail(int fd)
+{
+    struct {
+        struct nlmsghdr header;
+        struct ifaddrmsg address;
+        unsigned char reserve[128];
+    } request={
+        .header={.nlmsg_len=sizeof(struct nlmsghdr)+sizeof(struct ifaddrmsg),
+            .nlmsg_type=RTM_GETADDR,.nlmsg_flags=NLM_F_REQUEST|NLM_F_DUMP,.nlmsg_seq=190},
+        .address={.ifa_family=AF_INET}};
+    assert(sizeof(request)==152 && request.header.nlmsg_len==24);
+    int sent=send_req(fd,&request,sizeof(request));
+    if(sent!=(int)sizeof(request))
+        fprintf(stderr,"padded RTM_GETADDR send returned %d, expected 152\n",sent);
+    assert(sent==(int)sizeof(request));
+    unsigned char output[8192];
+    int count=receive_dump(fd,output,sizeof(output));
+    struct nlmsghdr *reply=(void *)output;
+    assert(count>0 && reply->nlmsg_type==RTM_NEWADDR && reply->nlmsg_seq==190);
+    assert(receive(fd,output,sizeof(output))==-LINUX_EAGAIN);
+
+    /* An incomplete next header terminates parsing after the valid prefix. */
+    memset(request.reserve,0xff,sizeof(request.reserve));
+    assert(send_req(fd,&request,request.header.nlmsg_len+3)==(int)request.header.nlmsg_len+3);
+    assert(receive_dump(fd,output,sizeof(output))>0);
+    assert(receive(fd,output,sizeof(output))==-LINUX_EAGAIN);
+
+    /* Invalid complete headers are ignored, including at the datagram start. */
+    const uint32_t invalid_lengths[]={0,sizeof(struct nlmsghdr)-1,sizeof(struct nlmsghdr)+1};
+    for(unsigned i=0;i<sizeof(invalid_lengths)/sizeof(invalid_lengths[0]);++i) {
+        struct nlmsghdr invalid={.nlmsg_len=invalid_lengths[i],.nlmsg_type=RTM_GETADDR,
+            .nlmsg_flags=NLM_F_REQUEST|NLM_F_DUMP,.nlmsg_seq=191};
+        memcpy(request.reserve,&invalid,sizeof(invalid));
+        unsigned bytes=request.header.nlmsg_len+sizeof(invalid);
+        assert(send_req(fd,&request,bytes)==(int)bytes);
+        assert(receive_dump(fd,output,sizeof(output))>0);
+        assert(receive(fd,output,sizeof(output))==-LINUX_EAGAIN);
+        assert(send_req(fd,&invalid,sizeof(invalid))==sizeof(invalid));
+        assert(receive(fd,output,sizeof(output))==-LINUX_EAGAIN);
+    }
+    /* The final rtgenmsg needs no bytes beyond its declared unaligned length. */
+    struct {struct nlmsghdr header;uint8_t family;} generic={
+        .header={.nlmsg_len=sizeof(struct nlmsghdr)+1,.nlmsg_type=RTM_GETADDR,
+            .nlmsg_flags=NLM_F_REQUEST|NLM_F_DUMP,.nlmsg_seq=192},.family=AF_INET};
+    assert(send_req(fd,&generic,generic.header.nlmsg_len)==(int)generic.header.nlmsg_len);
+    count=receive_dump(fd,output,sizeof(output));
+    reply=(void *)output;
+    assert(count>0 && reply->nlmsg_type==RTM_NEWADDR && reply->nlmsg_seq==192);
+    assert(receive(fd,output,sizeof(output))==-LINUX_EAGAIN);
+    puts("PASS netlink datagram valid prefix, padded reserve, ignored invalid tail and final alignment");
+}
+
 static void check_dump_boundaries(int fd)
 {
     struct { struct nlmsghdr h; struct ifaddrmsg m; } request = {
@@ -225,7 +278,7 @@ static void check_dump_boundaries(int fd)
     unsigned accepted=0;
     int rc;
     while ((rc=send_req(fd,&request,sizeof(request)))==(int)sizeof(request))
-        assert(++accepted<=NL_QUEUE_BUDGET/NL_MESSAGE_MAX);
+        assert(++accepted <= 8);
     assert(rc==-LINUX_ENOBUFS && accepted);
     for (unsigned i=0;i<accepted;++i) assert(receive_dump(fd,output,sizeof(output))>0);
     assert(receive(fd,output,sizeof(output))==-LINUX_EAGAIN);
@@ -409,6 +462,119 @@ static void check_netlink_namespace_failures(void)
     }
     assert(!allocations);
     puts("PASS netlink namespace cleanup: ENOMEM, EMFILE and final socket release");
+}
+
+/** @brief Buffer options must control independent per-socket send/receive limits. */
+static void check_netlink_buffers(void)
+{
+    const int protocols[] = {NETLINK_ROUTE, NETLINK_KOBJECT_UEVENT};
+    for (unsigned protocol = 0; protocol < 2; ++protocol) {
+        int fd = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, protocols[protocol], 0, 0);
+        int other = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, protocols[protocol], 0, 0);
+        assert(fd >= 0 && other >= 0);
+        const unsigned options[] = {7, 8};
+        for (unsigned i = 0; i < 2; ++i) {
+            int32_t value = -1;
+            uint32_t size = sizeof(value);
+            long result = call(__NR_getsockopt, fd, SOL_SOCKET, options[i],
+                               (uintptr_t)&value, (uintptr_t)&size);
+            if (result)
+                fprintf(stderr, "FAIL netlink buffer option=%u get returned %ld, expected 0\n",
+                        options[i], result);
+            assert(result == 0 && value == 65536 && size == sizeof(value));
+            const int32_t requests[] = {0, 8192, 65536, 65537, -1};
+            const int32_t expected[] = {i ? 2304 : 4608, 16384, 131072, 131072, 131072};
+            for (unsigned j = 0; j < 5; ++j) {
+                value = requests[j];
+                assert(!call(__NR_setsockopt, fd, SOL_SOCKET, options[i],
+                             (uintptr_t)&value, sizeof(value)));
+                assert(!call(__NR_getsockopt, fd, SOL_SOCKET, options[i],
+                             (uintptr_t)&value, (uintptr_t)&size));
+                assert(value == expected[j]);
+            }
+            value = 8192;
+            assert(call(__NR_setsockopt, fd, SOL_SOCKET, options[i], (uintptr_t)&value, 3) == -LINUX_EINVAL);
+            assert(call(__NR_setsockopt, fd, SOL_SOCKET, options[i], (uintptr_t)&value, UINT32_MAX) == -LINUX_EINVAL);
+            assert(call(__NR_setsockopt, fd, SOL_SOCKET, options[i], 0, sizeof(value)) == -LINUX_EFAULT);
+            assert(!call(__NR_getsockopt, fd, SOL_SOCKET, options[i], (uintptr_t)&value, (uintptr_t)&size));
+            assert(value == 131072);
+            size = UINT32_MAX;
+            assert(call(__NR_getsockopt, fd, SOL_SOCKET, options[i], (uintptr_t)&value, (uintptr_t)&size) == -LINUX_EINVAL);
+            size = sizeof(value);
+            assert(call(__NR_getsockopt, fd, SOL_SOCKET, options[i], 0, (uintptr_t)&size) == -LINUX_EFAULT);
+            assert(call(__NR_getsockopt, fd, SOL_SOCKET, options[i], (uintptr_t)&value, 0) == -LINUX_EFAULT);
+            assert(!call(__NR_getsockopt, other, SOL_SOCKET, options[i], (uintptr_t)&value, (uintptr_t)&size));
+            assert(value == 65536);
+        }
+        int32_t value = 0;
+        uint32_t size = sizeof(value);
+        assert(!call(__NR_setsockopt, fd, SOL_SOCKET, 7, (uintptr_t)&value, sizeof(value)));
+        assert(!call(__NR_getsockopt, fd, SOL_SOCKET, 8, (uintptr_t)&value, (uintptr_t)&size));
+        assert(value == 131072);
+        assert(!call(__NR_getsockopt, fd, SOL_SOCKET, 7, (uintptr_t)&value, (uintptr_t)&size));
+        assert(value == 4608);
+        task_netlink_release(&files[other]); files[other] = (struct task_file){0};
+        task_netlink_release(&files[fd]); files[fd] = (struct task_file){0};
+    }
+    assert(!allocations);
+}
+
+/** @brief Enforce slot reservations and send limits through real route requests. */
+static void check_netlink_buffer_limits(void)
+{
+    int fd = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, NETLINK_ROUTE, 0, 0);
+    assert(fd >= 0);
+    int32_t value = 8192;
+    assert(!call(__NR_setsockopt, fd, SOL_SOCKET, 8, (uintptr_t)&value, sizeof(value)));
+    struct nlmsghdr request = {.nlmsg_len = sizeof(request), .nlmsg_type = 0xffff,
+                              .nlmsg_flags = NLM_F_REQUEST, .nlmsg_seq = 800};
+    unsigned char output[8192];
+    assert(send_req(fd, &request, sizeof(request)) == sizeof(request));
+    assert(send_req(fd, &request, sizeof(request)) == sizeof(request));
+    assert(send_req(fd, &request, sizeof(request)) == -LINUX_ENOBUFS);
+    assert(receive(fd, output, sizeof(output)) > 0);
+    assert(send_req(fd, &request, sizeof(request)) == sizeof(request));
+    /* Shrinking below one slot preserves queued datagrams and denies new ones. */
+    value = 0;
+    assert(!call(__NR_setsockopt, fd, SOL_SOCKET, 8, (uintptr_t)&value, sizeof(value)));
+    assert(send_req(fd, &request, sizeof(request)) == -LINUX_ENOBUFS);
+    assert(receive(fd, output, sizeof(output)) > 0);
+    assert(receive(fd, output, sizeof(output)) > 0);
+    assert(receive(fd, output, sizeof(output)) == -LINUX_EAGAIN);
+    assert(send_req(fd, &request, sizeof(request)) == -LINUX_ENOBUFS);
+    value = 8192;
+    assert(!call(__NR_setsockopt, fd, SOL_SOCKET, 8, (uintptr_t)&value, sizeof(value)));
+    struct { struct nlmsghdr h; struct ifinfomsg m; } dump = {
+        .h = {.nlmsg_len = sizeof(dump), .nlmsg_type = RTM_GETLINK,
+              .nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP, .nlmsg_seq = 801},
+        .m = {.ifi_family = AF_UNSPEC},
+    };
+    assert(send_req(fd, &request, sizeof(request)) == sizeof(request));
+    assert(send_req(fd, &dump, sizeof(dump)) == -LINUX_ENOBUFS);
+    assert(receive(fd, output, sizeof(output)) > 0);
+    assert(send_req(fd, &dump, sizeof(dump)) == sizeof(dump));
+    assert(send_req(fd, &request, sizeof(request)) == -LINUX_ENOBUFS);
+    assert(receive_dump(fd, output, sizeof(output)) > 0);
+    value = 4096;
+    assert(!call(__NR_setsockopt, fd, SOL_SOCKET, 8, (uintptr_t)&value, sizeof(value)));
+    assert(send_req(fd, &dump, sizeof(dump)) == -LINUX_ENOBUFS);
+    value = 8192;
+    assert(!call(__NR_setsockopt, fd, SOL_SOCKET, 8, (uintptr_t)&value, sizeof(value)));
+    value = 0;
+    assert(!call(__NR_setsockopt, fd, SOL_SOCKET, 7, (uintptr_t)&value, sizeof(value)));
+    unsigned char payload[8196] = {0};
+    struct nlmsghdr large = request;
+    large.nlmsg_len = 4576;
+    memcpy(payload, &large, sizeof(large));
+    assert(send_req(fd, payload, 4577) == -LINUX_EMSGSIZE);
+    assert(send_req(fd, payload, 4576) == 4576);
+    assert(receive(fd, output, sizeof(output)) > 0);
+    value = 65536;
+    assert(!call(__NR_setsockopt, fd, SOL_SOCKET, 7, (uintptr_t)&value, sizeof(value)));
+    assert(send_req(fd, payload, 8196) == -LINUX_EMSGSIZE);
+    task_netlink_release(&files[fd]); files[fd] = (struct task_file){0};
+    assert(!allocations);
+    puts("PASS netlink buffer limits: doubling/clamp/minimum, independent options, queue shrink/drain, dump reservation and send boundary");
 }
 
 /** @brief Verify SO_REUSEADDR state without changing netlink port exclusivity. */
@@ -1181,6 +1347,8 @@ static void check_scoped_ipv6_control(void)
 
 int main(void)
 {
+    check_netlink_buffers();
+    check_netlink_buffer_limits();
     check_netlink_namespace_ports();
     check_netlink_namespace_delivery();
     check_netlink_namespace_events();
@@ -1200,6 +1368,7 @@ int main(void)
     assert(fd >= 0 && files[fd].socket_ino);
     check_route_completion(fd);
     check_dump_boundaries(fd);
+    check_netlink_datagram_tail(fd);
     struct { struct nlmsghdr h; struct ifinfomsg m; } link = {
         .h={.nlmsg_len=sizeof(link),.nlmsg_type=RTM_GETLINK,.nlmsg_flags=NLM_F_REQUEST|NLM_F_DUMP,.nlmsg_seq=42},
         .m={.ifi_family=AF_UNSPEC}};

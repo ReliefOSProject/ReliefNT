@@ -53,17 +53,22 @@ int sched_task_namespaces_unshare(struct task *task, uint64_t flags)
     bool new_user = (flags & CLONE_NEWUSER) != 0;
     bool new_mount = (flags & CLONE_NEWNS) != 0;
     bool new_uts = (flags & CLONE_NEWUTS) != 0;
+    bool new_net = (flags & CLONE_NEWNET) != 0;
     if (new_user && thread_group_pending(sched_task_tgid(task), task)) return -LINUX_EINVAL;
-    if (!new_user && (new_mount || new_uts) &&
+    if (!new_user && (new_mount || new_uts || new_net) &&
         !task_ns_capable(task, task->user_ns, CAP_SYS_ADMIN)) return -LINUX_EPERM;
     struct user_namespace *ns = NULL;
     struct uts_namespace *uts = NULL;
+    struct net_namespace *net = NULL;
     int rc = new_user ? sched_task_user_namespace_create(task, &ns) : 0;
     if (!rc && new_uts)
         rc = uts_namespace_create(task->uts_ns, new_user ? ns : task->user_ns, &uts);
+    if (!rc && new_net)
+        rc = net_namespace_create(new_user ? ns : task->user_ns, &net);
     if (!rc && (flags & (CLONE_NEWUSER | CLONE_NEWNS | CLONE_FS)))
         rc = sched_task_fs_unshare(task, new_mount, new_user ? ns : task->user_ns);
     if (rc) {
+        net_namespace_put(net);
         uts_namespace_put(uts);
         user_namespace_put(ns);
         return rc;
@@ -73,6 +78,11 @@ int sched_task_namespaces_unshare(struct task *task, uint64_t flags)
         struct uts_namespace *old = task->uts_ns;
         task->uts_ns = uts;
         uts_namespace_put(old);
+    }
+    if (new_net) {
+        struct net_namespace *old = task->net_ns;
+        task->net_ns = net;
+        net_namespace_put(old);
     }
     return 0;
 }

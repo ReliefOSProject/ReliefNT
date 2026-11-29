@@ -315,8 +315,9 @@ int sched_clone_validate_flags(uint64_t flags,uint64_t tls);
  * Execution transaction required; takes scheduler_lock. CLONE_FS shares the
  * actual root/cwd owner; ordinary fork retains independent path references.
  * CLONE_NEWNS prepares a distinct graph before reserving a task ID.
- * User and UTS scopes are retained through publication or rollback. NEWUSER
- * creates an empty-map credential scope; NEWUTS copies the current names.
+ * User, UTS and network scopes are retained through publication or rollback.
+ * NEWUSER creates an empty-map credential scope; NEWUTS copies current names.
+ * NEWNET creates an empty network with a separate, initially down loopback.
  */
 int64_t sched_clone_current(const struct trap_frame *frame, uint64_t flags,
                            uint64_t stack, uint64_t parent_tid,

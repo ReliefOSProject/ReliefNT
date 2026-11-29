@@ -98,13 +98,13 @@ flush 的独立统计行/扩展字段。同步统计不分配内存；异步记�
    * - ``fdinfo/FD``
      - 共享 OFD 的位置、用户可见打开标志、该描述符的 CLOEXEC、mount ID/inode，
        以及 eventfd/timerfd/epoll 的专项元数据；读取不消费事件或推进定时器。
-   * - ``ns/mnt``、``ns/user``
-     - 目标任务的挂载与用户命名空间 magic link，跟随时取得保留空间的 nsfs 句柄。
+   * - ``ns/mnt``、``ns/user``、``ns/uts``、``ns/net``
+     - 目标任务的挂载、用户、UTS 和网络命名空间 magic link，跟随时取得保留空间的 nsfs 句柄。
 
-``ns`` 目录枚举 ``mnt`` 和 ``user``。读取或跟随链接须通过现有
+``ns`` 目录枚举 ``mnt``、``user``、``uts`` 和 ``net``。读取或跟随链接须通过现有
 ``PTRACE_MODE_READ_FSCREDS`` 权限检查。链接保留 PID 身份，每次跟随取得目标
 当时的空间。nsfs 句柄在原进程退出或切换空间后继续保留原空间，链接显示为
-``mnt:[inode]`` 或 ``user:[inode]``。同一空间的句柄共享稳定 inode，不同空间
+``mnt:[inode]``、``user:[inode]``、``uts:[inode]`` 或 ``net:[inode]``。同一空间的句柄共享稳定 inode，不同空间
 在共同的 nsfs 设备上使用独立 inode。切换接口见 :doc:`abi`。
 
 PSS 通过遍历实际用户 PTE，按物理页的用户映射数分摊；共享同一地址空间的

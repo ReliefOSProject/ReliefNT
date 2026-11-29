@@ -36,6 +36,7 @@ int kernel_signal_queue_task(struct task *task,int signal_number)
 #include <reliefnt/fsnotify.h>
 #include <reliefnt/fsnotify_vfs.h>
 #include <reliefnt/nsfs.h>
+#include <reliefnt/net_namespace.h>
 #include <reliefnt/pty.h>
 #include <reliefnt/pseudo_fs.h>
 #include <reliefnt/console.h>
@@ -3129,6 +3130,186 @@ static void runtime_proc_mount_api(struct vfs_namespace *ns,const struct vfs_pat
     puts("PASS proc mount API: parameter validation, create retry, legacy options and attachment");
 }
 
+/** @brief Check captured network-owner authority and failed context publication. */
+static void runtime_sysfs_owner_mount_api(struct vfs_namespace *ns,const struct vfs_path *root,
+                                          const char *type,const char *target)
+{
+    struct task creator={.euid=5000};
+    struct user_namespace *owner=NULL,*sibling=NULL;
+    assert(!user_namespace_create(&creator,&owner));
+    assert(!user_namespace_create(&creator,&sibling));
+    struct net_namespace *network=NULL;
+    assert(!net_namespace_create(owner,&network));
+    struct task actor={.pid=909,.user_ns=owner,.euid=5000,
+        .cap_effective=1ULL<<CAP_SYS_ADMIN};
+    sched_task_limits(&actor)->nofile.rlim_cur=32;
+    vfs_path_get(root,&actor.fs_paths.root);vfs_path_get(root,&actor.fs_paths.cwd);
+    struct vfs_namespace *owned=NULL;
+    assert(!vfs_namespace_clone_owned(ns,owner,&actor.fs_paths.root,&actor.fs_paths.cwd,&owned));
+    uint64_t references=owner->references;
+    assert(scoped_mount_call(owned,&actor,__NR_fsopen,(uintptr_t)type,0,0,0,0)==-EPERM);
+    assert(scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,(uintptr_t)type,
+        (uintptr_t)target,(uintptr_t)type,0,0)==-EPERM);
+    assert(owner->references==references);
+
+    actor.net_ns=network;
+    sched_task_limits(&actor)->nofile.rlim_cur=0;
+    assert(scoped_mount_call(owned,&actor,__NR_fsopen,(uintptr_t)type,0,0,0,0)==-EMFILE);
+    assert(owner->references==references && network->references==1);
+    sched_task_limits(&actor)->nofile.rlim_cur=32;
+    bool opened=false;
+    int context=-1;
+    for(int budget=0;budget<16 && !opened;++budget) {
+        test_fail_heap_after=budget;
+        context=scoped_mount_call(owned,&actor,__NR_fsopen,(uintptr_t)type,0,0,0,0);
+        test_fail_heap_after=-1;
+        opened=context>=0;
+        if(!opened) {
+            assert(context==-ENOMEM);
+            assert(owner->references==references && network->references==1);
+        }
+    }
+    assert(opened && owner->references==references+1);
+    assert(!(task_descriptor_for_fd(&actor,context)->fd_flags & RELIEFOS_FD_CLOEXEC));
+    actor.cap_effective=0;
+    assert(scoped_mount_call(owned,&actor,__NR_fsconfig,context,6,0,0,0)==-EPERM);
+    actor.cap_effective=1ULL<<CAP_SYS_ADMIN;
+    actor.user_ns=sibling;actor.net_ns=NULL;
+    assert(scoped_mount_call(owned,&actor,__NR_fsconfig,context,6,0,0,0)==-EPERM);
+    assert(owner->references==references+1);
+    actor.user_ns=owner;
+    /* Moving networks cannot replace the owner captured when the context opened. */
+    initial_sysfs_error=true;
+    assert(scoped_mount_call(owned,&actor,__NR_fsconfig,context,6,0,0,0)==-EIO);
+    initial_sysfs_error=false;
+    assert(owner->references==references+1);
+    assert(!scoped_mount_call(owned,&actor,__NR_fsconfig,context,6,0,0,0));
+    int mountfd=scoped_mount_call(owned,&actor,__NR_fsmount,context,0,0,0,0);
+    assert(mountfd>=0);
+    struct task_file *mount_file=task_file_for_fd(&actor,mountfd);
+    assert(vfs_path_user_namespace(&mount_file->path_ref)==owner);
+    assert(!strcmp(mount_file->path_ref.mount->source,"none"));
+    assert(!(task_descriptor_for_fd(&actor,mountfd)->fd_flags & RELIEFOS_FD_CLOEXEC));
+    task_discard_file_fd(&actor,context);task_discard_file_fd(&actor,mountfd);
+    while(vfs_reclaim_pending())vfs_reclaim_mounts(UINT32_MAX);
+    assert(owner->references==references);
+
+    actor.net_ns=network;
+    assert(!scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,(uintptr_t)type,
+        (uintptr_t)target,(uintptr_t)type,0,0));
+    struct vfs_path attached={0};
+    assert(!vfs_path_lookup(owned,&actor.fs_paths.root,&actor.fs_paths.cwd,target,0,&attached));
+    assert(vfs_path_user_namespace(&attached)==owner);
+    assert(!vfs_mount_unmount(owned,&attached));vfs_path_put(&attached);
+    actor.net_ns=NULL;
+    vfs_path_put(&actor.fs_paths.root);vfs_path_put(&actor.fs_paths.cwd);
+    vfs_namespace_put(owned);
+    while(vfs_reclaim_pending())vfs_reclaim_mounts(UINT32_MAX);
+    assert(network->references==1);
+    net_namespace_put(network);
+    assert(owner->references==1 && sibling->references==1);
+    user_namespace_put(owner);user_namespace_put(sibling);
+    puts("PASS sysfs network owner admission, captured CREATE authority and reference rollback");
+}
+
+/** @brief Exercise sysfs creation and attachment in the initial user namespace. */
+static void runtime_sysfs_mount_api(struct vfs_namespace *ns,const struct vfs_path *root,
+                                    struct tmpfs_super *fs)
+{
+    struct tmpfs_super *sysfs_fixture=NULL;
+    assert(!g_volumes[5].ready);
+    assert(!tmpfs_new(5,0,NULL,0,0,&sysfs_fixture));
+    g_volumes[5]=(struct storage_volume){.volume_id=5,.kind=STORAGE_VOLUME_ANONYMOUS,
+        .ready=true,.filesystem=STORAGE_FILESYSTEM_TMPFS,.fs_ops=&storage_tmpfs_ops,
+        .tmpfs=sysfs_fixture};
+    struct {
+        char type[8],source[8],label[24],unknown[16],value[8],ro[4],rw[4];
+        char target[32],empty[1];
+    } user={"sysfs","source","sysfs fixture","unknown","1","ro","rw",
+            "/sysfs-new-api",""};
+    struct task actor={.pid=908,.cap_effective=1ULL<<CAP_SYS_ADMIN};
+    sched_task_limits(&actor)->nofile.rlim_cur=32;
+    vfs_path_get(root,&actor.fs_paths.root);vfs_path_get(root,&actor.fs_paths.cwd);
+    lookup_user_base=(uintptr_t)&user;lookup_user_bytes=sizeof(user);
+    assert(!tmpfs_create(fs,user.target,LINUX_S_IFDIR|0755,NULL,NULL));
+
+    actor.cap_effective=0;
+    assert(scoped_mount_call(ns,&actor,__NR_fsopen,(uintptr_t)user.type,0,0,0,0)==-EPERM);
+    actor.cap_effective=1ULL<<CAP_SYS_ADMIN;
+    assert(scoped_mount_call(ns,&actor,__NR_fsopen,(uintptr_t)user.type,2,0,0,0)==-EINVAL);
+    int context=scoped_mount_call(ns,&actor,__NR_fsopen,(uintptr_t)user.type,1,0,0,0);
+    if(context<0)fprintf(stderr,"sysfs mount API fsopen returned %d, expected a descriptor\n",context);
+    assert(context>=0);
+    assert(task_descriptor_for_fd(&actor,context)->fd_flags & RELIEFOS_FD_CLOEXEC);
+    assert(scoped_mount_call(ns,&actor,__NR_fsmount,context,0,0,0,0)==-EINVAL);
+    assert(scoped_mount_call(ns,&actor,__NR_fsconfig,context,0,(uintptr_t)user.source,0,0)==-EINVAL);
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,1,
+        (uintptr_t)user.source,(uintptr_t)user.label,0));
+    assert(scoped_mount_call(ns,&actor,__NR_fsconfig,context,1,
+        (uintptr_t)user.source,(uintptr_t)user.type,0)==-EINVAL);
+    assert(scoped_mount_call(ns,&actor,__NR_fsconfig,context,1,
+        (uintptr_t)user.unknown,(uintptr_t)user.value,0)==-EINVAL);
+    assert(scoped_mount_call(ns,&actor,__NR_fsconfig,context,0,(uintptr_t)user.unknown,0,0)==-EINVAL);
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,0,(uintptr_t)user.ro,0,0));
+    actor.cap_effective=0;
+    assert(scoped_mount_call(ns,&actor,__NR_fsconfig,context,6,0,0,0)==-EPERM);
+    actor.cap_effective=1ULL<<CAP_SYS_ADMIN;
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,6,0,0,0));
+    assert(scoped_mount_call(ns,&actor,__NR_fsconfig,context,6,0,0,0)==-EBUSY);
+    actor.cap_effective=0;
+    assert(scoped_mount_call(ns,&actor,__NR_fsmount,context,1,0x0e,0,0)==-EPERM);
+    actor.cap_effective=1ULL<<CAP_SYS_ADMIN;
+    assert(scoped_mount_call(ns,&actor,__NR_fsmount,context,2,0,0,0)==-EINVAL);
+    int mountfd=scoped_mount_call(ns,&actor,__NR_fsmount,context,1,0x0e,0,0);
+    assert(mountfd>=0);
+    assert(task_descriptor_for_fd(&actor,mountfd)->fd_flags & RELIEFOS_FD_CLOEXEC);
+    struct task_file *mount_file=task_file_for_fd(&actor,mountfd);
+    assert(mount_file && vfs_path_node(&mount_file->path_ref)->volume_id==5);
+    assert(!strcmp(mount_file->path_ref.mount->source,user.label));
+    assert(!vfs_path_user_namespace(&mount_file->path_ref));
+    assert((vfs_path_mount_flags(&mount_file->path_ref)&(MS_RDONLY|MS_NODEV|MS_NOSUID|MS_NOEXEC))==
+           (MS_RDONLY|MS_NODEV|MS_NOSUID|MS_NOEXEC));
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,0,(uintptr_t)user.rw,0,0));
+    actor.cap_effective=0;
+    assert(scoped_mount_call(ns,&actor,__NR_fsconfig,context,7,0,0,0)==-EPERM);
+    assert(vfs_path_mount_flags(&mount_file->path_ref)&MS_RDONLY);
+    actor.cap_effective=1ULL<<CAP_SYS_ADMIN;
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,7,0,0,0));
+    assert(!(vfs_path_mount_flags(&mount_file->path_ref)&MS_RDONLY));
+    assert(!strcmp(mount_file->path_ref.mount->source,user.label));
+    actor.cap_effective=0;
+    assert(scoped_mount_call(ns,&actor,__NR_move_mount,mountfd,(uintptr_t)user.empty,
+        (uint32_t)LINUX_AT_FDCWD,(uintptr_t)user.target,4)==-EPERM);
+    actor.cap_effective=1ULL<<CAP_SYS_ADMIN;
+    assert(!scoped_mount_call(ns,&actor,__NR_move_mount,mountfd,(uintptr_t)user.empty,
+        (uint32_t)LINUX_AT_FDCWD,(uintptr_t)user.target,4));
+    struct vfs_path attached={0};
+    assert(!vfs_path_lookup(ns,root,root,user.target,0,&attached));
+    assert(vfs_path_equal(&attached,&mount_file->path_ref));
+    task_discard_file_fd(&actor,context);task_discard_file_fd(&actor,mountfd);
+    assert(!vfs_mount_unmount(ns,&attached));vfs_path_put(&attached);
+    /* Explicit attachment readonly survives a shared backend rw transition. */
+    context=scoped_mount_call(ns,&actor,__NR_fsopen,(uintptr_t)user.type,0,0,0,0);
+    assert(context>=0);
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,0,(uintptr_t)user.ro,0,0));
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,6,0,0,0));
+    mountfd=scoped_mount_call(ns,&actor,__NR_fsmount,context,0,MS_RDONLY,0,0);
+    assert(mountfd>=0);
+    mount_file=task_file_for_fd(&actor,mountfd);
+    assert(vfs_path_mount_flags(&mount_file->path_ref)&MS_RDONLY);
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,0,(uintptr_t)user.rw,0,0));
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,7,0,0,0));
+    assert(vfs_path_mount_flags(&mount_file->path_ref)&MS_RDONLY);
+    task_discard_file_fd(&actor,context);task_discard_file_fd(&actor,mountfd);
+    runtime_sysfs_owner_mount_api(ns,root,user.type,user.target);
+    assert(!tmpfs_unlink(fs,user.target,true));
+    vfs_path_put(&actor.fs_paths.root);vfs_path_put(&actor.fs_paths.cwd);
+    assert(!g_volumes[5].vfs_mounts && !storage_inode_volume_busy(5));
+    tmpfs_destroy(sysfs_fixture);g_volumes[5]=(struct storage_volume){0};
+    lookup_user_base=lookup_user_bytes=0;
+    puts("PASS sysfs mount API source, options, CLOEXEC, authority and attachment");
+}
+
 /** @brief Read a generated cgroup control by its retained inode and check exact bytes. */
 static void cgroup_check_text(const struct vfs_path *directory,const char *name,const char *expected)
 {
@@ -5062,6 +5243,7 @@ int main(int argc,char **argv)
     runtime_detached_mount(&ns,&root);
     runtime_new_mount_api(&ns,&root,fs);
     runtime_proc_mount_api(&ns,&root,fs);
+    runtime_sysfs_mount_api(&ns,&root,fs);
     runtime_attachment_policies(&ns,&root);
     runtime_mount_syscalls(&ns,&root,fs);
     runtime_mount_user_authority(&ns,&root,fs);

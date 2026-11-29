@@ -5,6 +5,7 @@
 #include <reliefnt/devfs.h>
 #include <reliefnt/procfs.h>
 #include <reliefnt/inventory.h>
+#include <reliefnt/net_namespace.h>
 #include <reliefnt/fat_options.h>
 
 /** @brief Resolve both endpoints of a mount move, including propagated moves.
@@ -230,8 +231,9 @@ static int mount_backend(struct vfs_namespace *ns,struct task *task,const char *
  * @return Zero or negative Linux errno/internal EAGAIN. Text and lookup state
  * remain scope-owned across waits; temporary unscoped allocations are always
  * freed. The resulting graph owns backend lifetime, without target prefixes.
- * tmpfs/devpts creation captures the caller's user scope. Other backends use
- * their initial resource owner. Remount authorizes the actual backend owner.
+ * tmpfs/devpts creation captures the caller's user scope. sysfs captures the
+ * current network's user owner. Other backends use their initial resource
+ * owner. Remount authorizes the actual backend owner.
  * Context parameter writes are descriptor operations; commit checks its owner.
  */
 int64_t syscall_mount_control(struct vfs_namespace *ns,struct task *task,uint64_t number,
@@ -268,6 +270,8 @@ int64_t syscall_mount_control(struct vfs_namespace *ns,struct task *task,uint64_
     if(!rc) {
         if(!__builtin_strcmp(type.text,"tmpfs") || !__builtin_strcmp(type.text,"devpts"))
             owner=task->user_ns;
+        else if(!__builtin_strcmp(type.text,"sysfs"))
+            owner=task->net_ns ? task->net_ns->user_ns : NULL;
         if(!task_ns_capable(task,owner,CAP_SYS_ADMIN))rc=-RELIEFOS_EPERM;
     }
     if(!rc)rc=task_lookup_user_text(task,a0,VFS_PATH_MAX,true,&source);

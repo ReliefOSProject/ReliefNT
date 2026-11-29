@@ -3,6 +3,7 @@
 #include <reliefnt/text_stream.h>
 #include <reliefnt/user_namespace.h>
 #include <reliefnt/uts.h>
+#include <reliefnt/net_namespace.h>
 #include <linux/sched.h>
 #include <linux/stat.h>
 #include <linux/statfs.h>
@@ -20,10 +21,11 @@ struct nsfs_context {
         struct vfs_namespace *mount;
         struct user_namespace *user;
         struct uts_namespace *uts;
+        struct net_namespace *net;
     } ns;
 };
 
-static uint64_t next_inode = 1, initial_user_inode, initial_uts_inode;
+static uint64_t next_inode = 1, initial_user_inode, initial_uts_inode, initial_net_inode;
 
 static const struct vfs_backend_ops nsfs_ops;
 
@@ -45,7 +47,8 @@ static bool nsfs_inode(const struct nsfs_context *context, const struct storage_
 }
 
 /** @brief Render a typed namespace identity without allocating a path.
- * @param type CLONE_NEWNS, CLONE_NEWUSER or CLONE_NEWUTS. @param inode Assigned identity.
+ * @param type CLONE_NEWNS, CLONE_NEWUSER, CLONE_NEWUTS or CLONE_NEWNET.
+ * @param inode Assigned identity.
  * @param buffer Required output. @param capacity Maximum bytes, without NUL.
  * @return Copied byte count or -EOVERFLOW for an exhausted identity allocator.
  */
@@ -57,6 +60,7 @@ static int nsfs_label(uint32_t type, uint64_t inode, char *buffer, size_t capaci
     const char *prefix = "mnt:[";
     if (type == CLONE_NEWUSER) prefix = "user:[";
     if (type == CLONE_NEWUTS) prefix = "uts:[";
+    if (type == CLONE_NEWNET) prefix = "net:[";
     text_string(&text, prefix);
     text_unsigned(&text, inode);
     text_string(&text, "]");
@@ -82,6 +86,13 @@ int nsfs_uts_readlink(struct uts_namespace *ns, char *buffer, size_t capacity)
 {
     return nsfs_label(CLONE_NEWUTS,
         nsfs_identity(ns ? &ns->nsfs_inode : &initial_uts_inode), buffer, capacity);
+}
+
+/** @copydoc nsfs_net_readlink */
+int nsfs_net_readlink(struct net_namespace *ns, char *buffer, size_t capacity)
+{
+    return nsfs_label(CLONE_NEWNET,
+        nsfs_identity(ns ? &ns->nsfs_inode : &initial_net_inode), buffer, capacity);
 }
 
 /** @brief A detached namespace backend has no named children. */
@@ -121,6 +132,7 @@ static void nsfs_destroy(void *context)
     struct nsfs_context *capture = context;
     if (capture->type == CLONE_NEWUSER) user_namespace_put(capture->ns.user);
     else if (capture->type == CLONE_NEWUTS) uts_namespace_put(capture->ns.uts);
+    else if (capture->type == CLONE_NEWNET) net_namespace_put(capture->ns.net);
     else vfs_namespace_put(capture->ns.mount);
     kernel_free(capture);
 }
@@ -203,6 +215,7 @@ static int nsfs_create_handle(const struct nsfs_context *value, struct vfs_path 
     *context = *value;
     if (context->type == CLONE_NEWUSER) user_namespace_get(context->ns.user);
     else if (context->type == CLONE_NEWUTS) uts_namespace_get(context->ns.uts);
+    else if (context->type == CLONE_NEWNET) net_namespace_get(context->ns.net);
     else vfs_namespace_get(context->ns.mount);
     struct storage_node root = {.type = RELIEFOS_FS_TYPE_DIR};
     struct storage_node node = {.type = RELIEFOS_FS_TYPE_FILE,
@@ -242,6 +255,14 @@ int nsfs_create_uts_path(struct uts_namespace *ns, struct vfs_path *out)
     return nsfs_create_handle(&value, out);
 }
 
+/** @copydoc nsfs_create_net_path */
+int nsfs_create_net_path(struct net_namespace *ns, struct vfs_path *out)
+{
+    const struct nsfs_context value = {.type = CLONE_NEWNET,
+        .inode = nsfs_identity(ns ? &ns->nsfs_inode : &initial_net_inode), .ns.net = ns};
+    return nsfs_create_handle(&value, out);
+}
+
 /** @brief Authenticate provider, retained inode and backend pin together.
  * @param path Borrowed path, nullable. @return Borrowed capture or NULL.
  * Execution ownership and the held path stabilize the entire capture.
@@ -278,6 +299,16 @@ bool nsfs_path_uts_namespace(const struct vfs_path *path, struct uts_namespace *
     *out = NULL;
     if (!context || context->type != CLONE_NEWUTS) return false;
     *out = context->ns.uts;
+    return true;
+}
+
+/** @copydoc nsfs_path_net_namespace */
+bool nsfs_path_net_namespace(const struct vfs_path *path, struct net_namespace **out)
+{
+    struct nsfs_context *context = nsfs_path_context(path);
+    *out = NULL;
+    if (!context || context->type != CLONE_NEWNET) return false;
+    *out = context->ns.net;
     return true;
 }
 

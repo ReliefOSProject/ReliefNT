@@ -220,6 +220,14 @@ static void check_foreground_sysfs(void)
     assert(!vfs_namespace_init(&ns, mount));
     vfs_mount_put(mount);
     assert(!vfs_namespace_root(&ns, &root));
+    /* Use the actual sysfs provider to check shared readonly reconfiguration. */
+    assert(!vfs_path_remount_options(&root, MS_RDONLY, ""));
+    assert(vfs_path_mount_flags(&root) & MS_RDONLY);
+    assert(vfs_path_remount_options(&root, 0, "unknown=1") == -EOPNOTSUPP);
+    assert(vfs_path_mount_flags(&root) & MS_RDONLY);
+    assert(!vfs_path_remount_options(&root, 0, ""));
+    assert(!(vfs_path_mount_flags(&root) & MS_RDONLY));
+
     assert(!vfs_path_lookup(&ns, &root, &root, "class/tty/tty0/active",
                             VFS_LOOKUP_FOLLOW, &active));
     assert(!vfs_path_lookup(&ns, &root, &root, "devices/virtual/tty/tty0/active",

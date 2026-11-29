@@ -34,12 +34,26 @@ static struct record_lock_waiter {
 static uint32_t pending_count;
 static uint32_t pending_capacity;
 
-/** @brief Compare stable filesystem inode identities.
+/** @brief Compare stable filesystem or anonymous socket inode identities.
  * @param a First borrowed inode snapshot. @param b Second borrowed snapshot.
  * @return True for the same volume, inode number and inode type. */
 static bool same_inode(const struct storage_node *a, const struct storage_node *b)
 {
     return a->volume_id == b->volume_id && a->first_cluster == b->first_cluster && a->type == b->type;
+}
+
+/** @brief Capture a lock identity, preserving all bits of a socket inode number.
+ * @param file Borrowed canonical OFD, stable under execution ownership.
+ * @return Filesystem identity or a socket identity in the separate socket type.
+ * No allocation or storage access occurs. Request and close use this same key.
+ */
+static struct storage_node record_lock_inode(const struct task_file *file)
+{
+    if (file->flags & TASK_FILE_FLAG_SOCKET)
+        return (struct storage_node){.type = RELIEFOS_FS_TYPE_SOCKET,
+            .volume_id = (uint32_t)(file->socket_ino >> 32),
+            .first_cluster = (uint32_t)file->socket_ino};
+    return file->node;
 }
 
 /** @brief Allocate a serial shared by tasks using one descriptor table.
@@ -52,7 +66,7 @@ static uint64_t syscall_record_lock_owner(struct task *task)
     return table->lock_owner;
 }
 
-/** @brief Release this descriptor table's POSIX locks on a closing inode.
+/** @brief Release this descriptor table's POSIX locks on a closing file or socket.
  * @param task Execution-owned table owner, nullable.
  * @param descriptor Borrowed closing descriptor or OFD, nullable.
  * OFD locks survive this operation. Wakes waiters after dropping POSIX locks. */
@@ -61,8 +75,9 @@ void syscall_record_locks_close(struct task *task, struct task_file *descriptor)
     struct task_file *file = task_file_description(descriptor);
     uint64_t owner = task ? sched_task_fds(task)->lock_owner : 0;
     if (!file || !owner) return;
+    struct storage_node inode = record_lock_inode(file);
     for (unsigned i = 0; i < RECORD_LOCK_MAX; ++i)
-        if (records[i].owner == owner && same_inode(&records[i].node, &file->node)) records[i].owner = 0;
+        if (records[i].owner == owner && same_inode(&records[i].node, &inode)) records[i].owner = 0;
     kernel_wait_queue_wake_all(&record_waiters);
 }
 
@@ -230,13 +245,14 @@ static int replace_range(const struct record_lock *request)
 
 /**
  * @brief Query or update POSIX or OFD byte-range locks for the current task.
- * @param fd Descriptor naming the regular file.
+ * @param fd Descriptor naming a regular file or socket.
  * @param command F_GETLK/F_SETLK/F_SETLKW or their F_OFD counterparts.
  * @param pointer User pointer to a native flock request/result.
  * @return Zero, a blocking retry token, or a negative Linux errno.
  * Uses the syscall's retained OFD across descriptor close/reuse. Caller holds
  * execution ownership. OFD requests require l_pid=0 and report conflicts owned
  * by an OFD with l_pid=-1; only POSIX requests participate in deadlock detection.
+ * Socket locks use the full anonymous inode identity and a zero SEEK_END size.
  */
 int64_t syscall_record_lock(int fd, uint32_t command, uint64_t pointer)
 {
@@ -245,6 +261,7 @@ int64_t syscall_record_lock(int fd, uint32_t command, uint64_t pointer)
     if (task && task->waiting_queue == &record_waiters) kernel_wait_queue_remove(&record_waiters, task);
     struct task_file *file = task_file_for_io(task, fd);
     if (!file || (file->flags & TASK_FILE_FLAG_PATH)) return -LINUX_EBADF;
+    bool socket = (file->flags & TASK_FILE_FLAG_SOCKET) != 0;
     if (!user_range_ok(pointer, sizeof(struct native_flock))) return -LINUX_EFAULT;
     struct native_flock user;
     __builtin_memcpy(&user, (const void *)(uintptr_t)pointer, sizeof(user));
@@ -256,6 +273,7 @@ int64_t syscall_record_lock(int fd, uint32_t command, uint64_t pointer)
     int64_t start;
     if (user.whence == 0) start = 0;
     else if (user.whence == 1) start = file->offset;
+    else if (user.whence == 2 && socket) start = 0;
     else if (user.whence == 2) {
         int ret = storage_inode_refresh(&file->node);
         if (ret < 0) return ret;
@@ -270,7 +288,7 @@ int64_t syscall_record_lock(int fd, uint32_t command, uint64_t pointer)
         end = start - 1;
         if (__builtin_add_overflow(start, user.length, &start) || start < 0) return -LINUX_EINVAL;
     }
-    if (file->node.type != RELIEFOS_FS_TYPE_FILE) return -LINUX_EBADF;
+    if (!socket && file->node.type != RELIEFOS_FS_TYPE_FILE) return -LINUX_EBADF;
     if (!query && ((user.type == LINUX_F_RDLCK && !file_can_read(file)) ||
         (user.type == LINUX_F_WRLCK && !file_can_write(file)))) return -LINUX_EBADF;
     if (ofd && !file->record_lock_owner)
@@ -278,7 +296,7 @@ int64_t syscall_record_lock(int fd, uint32_t command, uint64_t pointer)
     struct record_lock request = {
         .owner = ofd ? file->record_lock_owner : syscall_record_lock_owner(task),
         .pid = ofd ? -1 : (int32_t)sched_task_tgid(task),
-        .node = file->node, .type = user.type, .start = start, .end = end};
+        .node = record_lock_inode(file), .type = user.type, .start = start, .end = end};
     for (unsigned i = 0; i < RECORD_LOCK_MAX && user.type != LINUX_F_UNLCK; ++i) {
         const struct record_lock *held = &records[i];
         if (!conflicts(held, &request)) continue;

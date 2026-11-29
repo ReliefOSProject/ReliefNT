@@ -1,11 +1,14 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "../internal.h"
+#include <reliefnt/inventory.h>
+#include <reliefnt/net_namespace.h>
 #include <reliefnt/procfs.h>
 #include <reliefnt/tmpfs.h>
 
 enum syscall_fs_type {
     SYSCALL_FS_TMPFS,
     SYSCALL_FS_PROC,
+    SYSCALL_FS_SYSFS,
 };
 
 /* A context belongs to one open-file description, including its duplicates. */
@@ -34,8 +37,9 @@ void syscall_fs_context_release(void *object)
 /** @brief Create a supported filesystem configuration owned by a new descriptor.
  * @param task Calling descriptor-table owner. @param type_user User filesystem name.
  * @param flags Native fsopen flags. @return Descriptor or negative errno.
- * Captures tmpfs user ownership at fsopen. proc keeps the initial PID-view
- * owner. Failed allocation leaves no descriptor or namespace reference.
+ * Captures tmpfs user ownership and sysfs network-owner authority at fsopen.
+ * proc keeps the initial PID-view owner. sysfs admission also checks its
+ * network owner. Failure leaves no descriptor or namespace reference.
  */
 static int64_t mount_api_open(struct task *task, uint64_t type_user, uint32_t flags)
 {
@@ -45,7 +49,14 @@ static int64_t mount_api_open(struct task *task, uint64_t type_user, uint32_t fl
     if (rc) return rc;
     enum syscall_fs_type filesystem = SYSCALL_FS_TMPFS;
     if (!__builtin_strcmp(type.text, "proc")) filesystem = SYSCALL_FS_PROC;
+    else if (!__builtin_strcmp(type.text, "sysfs")) filesystem = SYSCALL_FS_SYSFS;
     else if (__builtin_strcmp(type.text, "tmpfs")) rc = -RELIEFOS_ENODEV;
+    struct user_namespace *owner = NULL;
+    if (filesystem == SYSCALL_FS_TMPFS) owner = task->user_ns;
+    else if (filesystem == SYSCALL_FS_SYSFS) {
+        owner = task->net_ns ? task->net_ns->user_ns : NULL;
+        if (!rc && !task_ns_capable(task, owner, CAP_SYS_ADMIN)) rc = -RELIEFOS_EPERM;
+    }
     struct syscall_fs_context *context = NULL;
     if (!rc) {
         context = kernel_malloc(sizeof(*context));
@@ -53,8 +64,7 @@ static int64_t mount_api_open(struct task *task, uint64_t type_user, uint32_t fl
     }
     if (!rc) {
         *context = (struct syscall_fs_context){.uid = task->fsuid, .gid = task->fsgid,
-            .type = filesystem,.user_ns = user_namespace_get(
-                filesystem == SYSCALL_FS_TMPFS ? task->user_ns : NULL)};
+            .type = filesystem, .user_ns = user_namespace_get(owner)};
         struct task_file *file = NULL;
         int fd = task_allocate_fd(task, 0, &file);
         if (fd < 0) rc = fd;
@@ -127,6 +137,10 @@ static int mount_api_parameter(struct task *task, struct syscall_fs_context *con
         context->source = copy;
         goto done;
     }
+    if (context->type == SYSCALL_FS_SYSFS) {
+        rc = -RELIEFOS_EINVAL;
+        goto done;
+    }
 
     size_t key_length = __builtin_strlen(key.text), value_length = __builtin_strlen(value.text);
     char option[128];
@@ -178,17 +192,27 @@ static int mount_api_commit(struct task *task,struct syscall_fs_context *context
         if (context->created) return -RELIEFOS_EBUSY;
         if (!task_ns_capable(task,context->user_ns,CAP_SYS_ADMIN)) return -RELIEFOS_EPERM;
         struct vfs_mount *mount = NULL;
+        struct vfs_path root = {0};
         uint64_t flags = context->readonly_change > 0 ? MS_RDONLY : 0;
         if (context->type == SYSCALL_FS_PROC)
             rc = proc_create_vfs_mount_options(context->options,&mount);
+        else if (context->type == SYSCALL_FS_SYSFS)
+            rc = sysfs_create_vfs_mount(&mount);
         else
             rc = storage_new_tmpfs_mount("none", flags, context->options,
                                          context->uid, context->gid, &mount);
         if (!rc) rc = vfs_mount_set_source(mount, context->source ? context->source : "none");
         if (!rc) rc = vfs_mount_set_user_namespace(mount, context->user_ns);
-        if (!rc) rc = vfs_mount_detached_root(mount, &context->root);
+        if (!rc) rc = vfs_mount_detached_root(mount, &root);
+        if (!rc && context->type == SYSCALL_FS_SYSFS && flags)
+            rc = vfs_path_remount_options(&root, flags, "");
         vfs_mount_put(mount);
-        if (!rc) context->created = true;
+        if (!rc) {
+            context->root = root;
+            root = (struct vfs_path){0};
+            context->created = true;
+        }
+        vfs_path_put(&root);
     } else {
         if (!context->mounted) return -RELIEFOS_EBUSY;
         if (!task_ns_capable(task,vfs_path_user_namespace(&context->root),CAP_SYS_ADMIN))

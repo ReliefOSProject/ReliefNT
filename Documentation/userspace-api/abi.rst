@@ -116,6 +116,20 @@ bind 挂载上的写入返回 ``EROFS``。
 当前位置超过名称末尾时，写入保留名称并报告接受的输入字节数，文件偏移仍按通用
 文件 I/O 规则推进。此处尚未实现 Linux strict sysctl 对忽略写入保留偏移的行为。
 
+创建网络命名空间
+================
+
+``clone()`` 和 ``clone3()`` 的 ``CLONE_NEWNET`` 为子任务建立独立网络空间，
+``unshare(CLONE_NEWNET)`` 为调用任务建立独立网络空间。单独创建要求当前用户
+空间的 ``CAP_SYS_ADMIN``，缺少时返回 ``EPERM``。同时指定 ``CLONE_NEWUSER``
+时，新网络由候选用户空间拥有。普通 fork 及未指定该标志的 clone 共享原网络。
+
+新网络仅包含默认 down 的 ``lo``，置为 up 时配置回环地址。接口、路由、IPv6
+协议状态和套接字匹配按网络隔离。已有套接字保留创建时的网络，任务切换后也
+继续使用该网络。单独创建或切换网络保留文件系统共享状态。组合创建先准备全部
+候选状态，准备失败保留原空间、凭据、路径和进程发布状态。内部生命周期和已
+实现网络范围见 :doc:`../core-api/mount-namespaces`。
+
 加入命名空间
 ============
 
@@ -144,15 +158,21 @@ ambient 和 securebits 清零。作用域权限增加时清除父死亡信号并
 ``CLONE_FS`` 状态，root、cwd 和 umask 保留。句柄持有目标 UTS 空间的引用，
 目标进程退出或切换空间后仍可使用。
 
+``setns(fd, 0)`` 和 ``setns(fd, CLONE_NEWNET)`` 接受普通只读的
+``/proc/<pid>/ns/net`` 句柄。调用者需要当前用户空间和目标网络 owner 用户
+空间两侧的 ``CAP_SYS_ADMIN``，缺少时返回 ``EPERM``。成功后替换任务网络
+引用，root、cwd、umask 和已有套接字的创建网络保留。允许共享 ``CLONE_FS``，
+句柄继续保留目标网络，权限或类型检查失败时保留调用者原网络。
+
 无效 FD 或 ``O_PATH`` FD 返回 ``EBADF``。非 nsfs FD、类型不匹配和不支持的
-类型返回 ``EINVAL``。当前支持 mount、user 与 UTS 句柄，pidfd 和 nsfs 句柄的 bind
+类型返回 ``EINVAL``。当前支持 mount、user、UTS 与 network 句柄，pidfd 和 nsfs 句柄的 bind
 mount 仍未接通。参见 :doc:`../core-api/mount-namespaces`。
 
 nsfs 句柄提供元数据与 ioctl。写入方式或带 ``O_TRUNC`` 的打开返回 ``EPERM``，
 ``O_PATH`` 忽略这些打开标志。普通 FD 的标量、定位和向量读返回 ``EINVAL``，
 写返回 ``EBADF``，合法 ``whence`` 的 ``lseek()`` 返回 ``ESPIPE``。
-``NS_GET_NSTYPE`` 按实际句柄返回 ``CLONE_NEWNS``、``CLONE_NEWUSER`` 或
-``CLONE_NEWUTS``。
+``NS_GET_NSTYPE`` 按实际句柄返回 ``CLONE_NEWNS``、``CLONE_NEWUSER``、
+``CLONE_NEWUTS`` 或 ``CLONE_NEWNET``。
 ``FIONREAD`` 写回零，不支持的
 namespace ioctl 返回 ``ENOTTY``。``O_PATH`` FD 可用于元数据查询，但不能
 读写、定位或执行 ioctl。
@@ -226,7 +246,14 @@ inode 引用释放且相关缓存回收后，设备号才能重用。
 ``fsmount`` 指定。proc 的全局 PID 视图保留初始用户空间 owner，CREATE 要求
 该 owner 的 ``CAP_SYS_ADMIN``。策略及重配置语义见 :doc:`procfs`。
 
-tmpfs 和 proc 上下文均接受 ``FSCONFIG_SET_STRING`` 的 ``source`` 参数。其值
+``fsopen("sysfs", FSOPEN_CLOEXEC)`` 捕获当前网络空间的 user owner，并要求其
+``CAP_SYS_ADMIN``。传统 sysfs mount 使用同一 owner。CREATE 再次检查捕获的
+owner，调用者随后切换网络不会改变该权限作用域。sysfs 上下文接受通用
+``source``、``ro`` 和 ``rw`` 参数，未知私有选项返回 ``EINVAL``。CREATE 的
+只读设置由共享后端保留，RECONFIGURE 可更新该状态，``fsmount`` 的独立只读
+属性继续约束对应挂载。分配、描述符安装或创建失败时释放候选引用并允许重试。
+
+tmpfs、proc 和 sysfs 上下文均接受 ``FSCONFIG_SET_STRING`` 的 ``source`` 参数。其值
 最多为 255 字节，可为空并可包含逗号，未设置时来源显示为 ``none``。同一配置
 阶段重复设置返回 ``EINVAL``。成功创建后到 ``fsmount`` 成功前，设置参数返回
 ``EBUSY``。成功 ``fsmount`` 后和每次成功重配置后，均可为下一配置阶段设置新的
@@ -316,6 +343,11 @@ bind 源，并使递归 bind 跳过该子树。上游组失去最后一个成员
 所有，关闭该表中指向同一 inode 的任意描述符会释放其 POSIX 锁。OFD 锁归打开
 文件描述所有，dup 和 fork 共享锁，最后一个引用释放时清锁并唤醒等待者。
 在途系统调用和传递中的描述符引用也会延长 OFD 锁的生命周期。
+
+普通文件和 socket 均可使用这些锁命令。socket 按完整的匿名 inode 编号识别，
+同一端点的别名共享冲突范围，不同端点的锁独立。socket 的 ``SEEK_END`` 基准
+为零，``O_PATH`` 描述符返回 ``EBADF``。关闭 socket 的 POSIX 锁释放规则与
+普通文件相同，OFD 锁持续到最后一个引用释放。
 
 两类锁使用同一 inode 和范围冲突规则，包括同一进程持有的不同类型锁。相同 OFD
 上的锁可转换、拆分和合并。OFD 请求的 ``l_pid`` 必须为零，否则返回
