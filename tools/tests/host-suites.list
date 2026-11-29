@@ -60,6 +60,7 @@ kthread tools/test_kthread.py
 linux_abi_contract tools/test_linux_abi_contract.py
 linux_audio tools/test_linux_audio.py abi pcm vma device params ioctl mmap control oss mixer
 linux_capabilities tools/test_linux_capabilities.py
+user_namespace tools/test_user_namespace.py
 linux_descriptors tools/test_linux_descriptors.py
 linux_inventory tools/test_linux_inventory.py
 linux_ioctl_cloexec tools/test_linux_ioctl_cloexec.py

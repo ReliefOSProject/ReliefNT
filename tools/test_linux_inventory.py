@@ -12,7 +12,7 @@ def host():
          '-Iinclude','-Iinclude','-Iinclude/uapi',
          '-Iinclude','tools/tests/linux_inventory_test.c','fs/vfs/mount_tree.c', 'fs/vfs/lookup_cache.c',
          'fs/vfs/path.c','fs/vfs/mount_table.c','fs/vfs/file.c','fs/vfs/open.c','fs/vfs/pseudo.c', 'fs/vfs/attributes.c','fs/proc/mount.c','fs/nsfs/namespace.c','fs/proc/views.c','kernel/syscall/fd/proc.c','fs/vfs/exec_file.c',
-         'fs/sysfs/mount.c','fs/sysfs/parameters.c','kernel/params/value.c','kernel/params/arguments.c','kernel/params/builtin.c','kernel/params/registry.c','kernel/sched/identity.c','fs/security/access.c','-o',executable])
+         'fs/sysfs/mount.c','fs/sysfs/parameters.c','kernel/params/value.c','kernel/params/arguments.c','kernel/params/builtin.c','kernel/params/registry.c','kernel/sched/identity.c','kernel/sched/user_namespace.c','fs/security/access.c','-o',executable])
     run([executable])
 
 if __name__ == "__main__":

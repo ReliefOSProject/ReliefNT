@@ -5,6 +5,8 @@
 #include <reliefnt/task/types.h>
 #include <linux/capability.h>
 
+struct user_namespace_id_map;
+
 /** @brief Reference-counted credential scope with immutable parent and owner.
  * NULL represents the initial namespace. IDs in task credentials remain global
  * kernel IDs. Each child retains its parent until its own final release.
@@ -14,7 +16,96 @@ struct user_namespace {
     struct user_namespace *parent;
     uint32_t owner;
     uint32_t level;
+    struct user_namespace_id_map *uid_map;
+    struct user_namespace_id_map *gid_map;
+    bool setgroups_denied;
+    bool parent_could_setfcap;
 };
+
+enum user_namespace_file_kind {
+    USER_NAMESPACE_UID_MAP,
+    USER_NAMESPACE_GID_MAP,
+    USER_NAMESPACE_SETGROUPS,
+};
+
+/** @brief Owned proc control capture with immutable opener authority.
+ * Both namespace pointers hold references, including when they are equal.
+ * IDs use kernel-global values. No task or supplementary group pointer escapes.
+ */
+struct user_namespace_file {
+    struct user_namespace *target;
+    struct user_namespace *opener_ns;
+    uint32_t euid;
+    uint32_t egid;
+    uint64_t capabilities;
+    enum user_namespace_file_kind kind;
+};
+
+/** @brief Convert one namespace-local UID or GID to a global kernel ID.
+ * @param ns Borrowed live namespace, NULL for the initial identity mapping.
+ * @param group Select the GID mapping. @param id Local ID.
+ * @return Global ID, or UINT32_MAX for an unmapped or invalid ID.
+ * Allocation-free acquire of the immutable map, safe under scheduler_lock.
+ */
+uint32_t user_namespace_id_to_kernel(const struct user_namespace *ns, bool group, uint32_t id);
+
+/** @brief Convert one global kernel UID or GID into a namespace-local ID.
+ * @param ns Borrowed live namespace, NULL for the initial identity mapping.
+ * @param group Select the GID mapping. @param id Global kernel ID.
+ * @return Local ID, or UINT32_MAX for an unmapped or invalid ID.
+ * Allocation-free acquire of the immutable map, safe under scheduler_lock.
+ */
+uint32_t user_namespace_id_from_kernel(const struct user_namespace *ns, bool group, uint32_t id);
+
+/** @brief Test whether setgroups can run in a live namespace.
+ * @param ns Borrowed namespace, NULL for the initial namespace.
+ * @return True when a GID map exists and setgroups has not been denied.
+ * Allocation-free acquire loads only. The caller checks CAP_SETGID separately.
+ */
+bool user_namespace_may_setgroups(const struct user_namespace *ns);
+
+/** @brief Capture references and credentials for a proc namespace control.
+ * @param target Borrowed namespace to retain, NULL for the initial namespace.
+ * @param opener Borrowed execution-owned task, required.
+ * @param kind Control selector. @param write Whether opened with write access.
+ * @param out Required empty capture, cleared on failure.
+ * @return Zero, -EINVAL, or -EACCES when setgroups lacks target CAP_SYS_ADMIN.
+ * Execution ownership required. No task pointer or user memory is retained.
+ */
+int user_namespace_file_open(struct user_namespace *target, const struct task *opener,
+                            enum user_namespace_file_kind kind, bool write,
+                            struct user_namespace_file *out);
+
+/** @brief Render a live control through its retained namespace and viewer.
+ * @param file Borrowed successful capture. @param offset Byte position.
+ * @param buffer Writable kernel buffer, nullable at zero capacity.
+ * @param capacity Maximum bytes. @param read Required actual count output.
+ * @return Zero or -EINVAL. Execution ownership serializes control publication.
+ * Reads survive target exit and never resolve a PID or transfer ownership.
+ */
+int user_namespace_file_read(const struct user_namespace_file *file, uint64_t offset,
+                            void *buffer, uint32_t capacity, uint32_t *read);
+
+/** @brief Commit a one-shot UID/GID map or irreversible setgroups policy.
+ * @param file Borrowed successful writable control capture.
+ * @param writer Borrowed current execution-owned task, required.
+ * @param offset Required zero position. @param buffer Validated input bytes.
+ * @param length Input size, below one page for maps and eight for setgroups.
+ * @param written Required actual count output, zero on failure.
+ * @return Zero or negative errno. Parent authority requires both current and
+ * opener credentials, with the Linux single-ID owner exception. Invalid, denied
+ * and OOM writes leave all maps and policy unchanged. The sole execution writer
+ * serializes commits without holding scheduler_lock or a provider spinlock.
+ */
+int user_namespace_file_write(const struct user_namespace_file *file, const struct task *writer,
+                             uint64_t offset, const void *buffer, uint32_t length,
+                             uint32_t *written);
+
+/** @brief Release both namespace references held by an initialized capture.
+ * @param file Owned capture, nullable. Clears it after release.
+ * Execution-owned final close, with no user access, I/O or scheduler lock.
+ */
+void user_namespace_file_close(struct user_namespace_file *file);
 
 /** @brief Allocate a child credential scope without changing its creator.
  * @param creator Execution-owned source credentials, required.
@@ -51,7 +142,9 @@ static inline uint64_t task_initial_capabilities(const struct task *task)
 }
 
 /** @brief Authorize a capability in the exact owning user namespace.
- * @param task Borrowed execution-owned caller, nullable.
+ * @param caller_ns Retained caller scope, NULL for the initial namespace.
+ * @param euid Global effective UID of the stable caller credentials.
+ * @param capabilities Effective capability mask from those credentials.
  * @param ns Borrowed target scope, NULL selects the initial namespace.
  * @param capability Linux capability index.
  * @return True for a scoped effective capability or ownership of a child
@@ -59,18 +152,33 @@ static inline uint64_t task_initial_capabilities(const struct task *task)
  * nor siblings gain authority over an ancestor or each other. The caller
  * stabilizes both ancestry and credentials. No locks or references are taken.
  */
-static inline bool task_ns_capable(const struct task *task,
-                                    const struct user_namespace *ns,
-                                    unsigned capability)
+static inline bool user_namespace_capable(const struct user_namespace *caller_ns,
+                                          uint32_t euid, uint64_t capabilities,
+                                          const struct user_namespace *ns,
+                                          unsigned capability)
 {
-    if (!task || capability > CAP_LAST_CAP) return false;
+    if (capability > CAP_LAST_CAP) return false;
     for (;;) {
-        if (task->user_ns == ns)
-            return (task->cap_effective & (UINT64_C(1) << capability)) != 0;
+        if (caller_ns == ns)
+            return (capabilities & (UINT64_C(1) << capability)) != 0;
         if (!ns) return false;
-        if (ns->parent == task->user_ns && ns->owner == task->euid) return true;
+        if (ns->parent == caller_ns && ns->owner == euid) return true;
         ns = ns->parent;
     }
+}
+
+/** @brief Check live task authority through the same scoped credential rule.
+ * @param task Borrowed execution-owned credentials, nullable.
+ * @param ns Borrowed target scope, NULL for the initial namespace.
+ * @param capability Linux capability index.
+ * @return Scoped authorization, false for NULL credentials. No side effects.
+ */
+static inline bool task_ns_capable(const struct task *task,
+                                  const struct user_namespace *ns,
+                                  unsigned capability)
+{
+    return task && user_namespace_capable(task->user_ns, task->euid,
+                                          task->cap_effective, ns, capability);
 }
 
 #endif

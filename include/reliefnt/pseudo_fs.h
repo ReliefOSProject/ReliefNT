@@ -35,9 +35,11 @@ struct vfs_pseudo_provider {
                         struct reliefos_permissions *value,bool write);
     /* Optional nonblocking per-open capture. An owned state is consumed by
      * close even on failed open; NULL means ordinary stateless reads. Reads
-     * through captured state remain valid after the inode identity retires. */
+     * through captured state remain valid after the inode identity retires.
+     * write_open is optional; EOPNOTSUPP selects the live stateless write. */
     int (*open)(const char *intrinsic,uint32_t flags,void **state);
     int (*read_open)(void *state,uint64_t offset,void *buffer,uint32_t capacity,uint32_t *read);
+    int (*write_open)(void *state,uint64_t offset,const void *buffer,uint32_t length,uint32_t *written);
     void (*close)(void *state);
     /* Optional per-open poll state, valid after the inode identity retires. */
     bool (*poll_open)(void *state,short events,bool consume,uint64_t *generation,short *ready);

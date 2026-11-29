@@ -175,16 +175,38 @@ static int pseudo_node_write(void *value,struct storage_node *node,uint64_t offs
     if(!pseudo_key_live(context,key))return -ENOENT;
     return context->provider->write ? context->provider->write(key->name,offset,buffer,length,written) : -EROFS;
 }
+
+/** @brief Write captured controls independently of a retired external identity.
+ * @param value Pinned pseudo context. @param node Retained intrinsic key.
+ * @param state Borrowed capture. @param offset Byte position.
+ * @param buffer Validated input bytes. @param length Byte count.
+ * @param written Required output, cleared before dispatch.
+ * @return Provider status; absent or unsupported captured writes fall back to
+ * the live stateless provider. Execution-owned, without graph/module locks.
+ */
+static int pseudo_file_write(void *value,struct storage_node *node,void *state,
+                              uint64_t offset,const void *buffer,uint32_t length,uint32_t *written)
+{
+    *written = 0;
+    struct pseudo_mount *context = value;
+    if (state && context->provider->write_open) {
+        if (!pseudo_key_find(context, node->entry_id)) return -EINVAL;
+        int rc = context->provider->write_open(state, offset, buffer, length, written);
+        if (rc != -EOPNOTSUPP) return rc;
+    }
+    return pseudo_node_write(value, node, offset, buffer, length, written);
+}
 /** @brief Identify an immediate-commit control through its held provider.
  * @param path Borrowed valid path with a retained inode and provider context.
- * @return True only for a live provider key admitting immediate commit.
+ * @return True for a retained provider key admitting immediate commit,
+ * including successful captured writes after its external identity retires.
  * Execution-owned; no lookup, allocation, or I/O. */
 bool vfs_pseudo_immediate_control(const struct vfs_path *path)
 {
     if (!vfs_path_valid(path) || path->mount->ops->write != pseudo_node_write) return false;
     struct pseudo_mount *context = path->mount->context;
     struct pseudo_key *key = pseudo_key_find(context, path->dentry->node.entry_id);
-    return pseudo_key_live(context, key) && context->provider->immediate_write &&
+    return key && context->provider->immediate_write &&
            context->provider->immediate_write(key->name);
 }
 
@@ -386,7 +408,7 @@ int vfs_pseudo_mount_new_with_state(const struct vfs_pseudo_provider *provider,
     if(!provider || !provider->root || provider->root[0]!='/' || !provider->lookup ||
        (size && !initial) || size>SIZE_MAX-sizeof(struct pseudo_mount) ||
        (provider->get_identity && (!provider->identity_alive || !provider->put_identity)) ||
-       ((provider->open || provider->read_open || provider->close) &&
+       ((provider->open || provider->read_open || provider->write_open || provider->close) &&
         (!provider->open || !provider->read_open || !provider->close)))return -EINVAL;
     if(!try_module_get(provider->owner))return -ENODEV;
     static const struct vfs_backend_ops ops={.lookup=pseudo_node_lookup,.retain=pseudo_node_retain,
@@ -394,7 +416,8 @@ int vfs_pseudo_mount_new_with_state(const struct vfs_pseudo_provider *provider,
         .follow_link=pseudo_node_follow,.stat_link=pseudo_node_stat_link,.destroy=pseudo_context_destroy,
         .read=pseudo_node_read,.write=pseudo_node_write,.truncate=pseudo_node_truncate,
         .readdir=pseudo_node_readdir,.permissions=pseudo_node_permissions,
-        .file_open=pseudo_file_open,.file_read=pseudo_file_read,.file_close=pseudo_file_close,
+        .file_open=pseudo_file_open,.file_read=pseudo_file_read,.file_write=pseudo_file_write,
+        .file_close=pseudo_file_close,
         .file_poll=pseudo_file_poll,
         .mount_flags=pseudo_mount_flags,.remount=pseudo_remount,.remount_options=pseudo_remount_options,
         .getattr=pseudo_node_getattr,.statfs=pseudo_node_statfs};

@@ -7,6 +7,7 @@
 #include "../../include/reliefnt/audio.h"
 #include <reliefnt/lock.h>
 #include <reliefnt/random.h>
+#include <reliefnt/user_namespace.h>
 int sound_service_card_snapshot(uint32_t index, uint32_t *out_id,
                         struct audio_card_identity *identity)
 { (void)index; (void)out_id; (void)identity; return -2; }
@@ -962,6 +963,125 @@ static void test_proc_random_uuid(void)
     puts("PASS proc random UUID reads, stable boot ID and entropy retry");
 }
 
+/** @brief Exercise namespace controls through captured production proc/VFS handles. */
+static void test_proc_user_namespace_controls(void)
+{
+    unsigned before = proc_allocations;
+    uint32_t old_euid = current.euid, old_egid = current.egid;
+    uint32_t target_euid = foreign.euid, target_egid = foreign.egid;
+    uint64_t old_caps = current.cap_effective;
+    bool target_nondumpable = sched_task_mm(&foreign)->nondumpable;
+    current.euid = current.egid = 1000;
+    current.cap_effective = UINT64_MAX;
+    foreign.euid = foreign.egid = 2000;
+    sched_task_mm(&foreign)->nondumpable = false;
+    expose_foreign = true;
+    assert(!current.user_ns && !foreign.user_ns);
+    assert(!user_namespace_create(&current, &foreign.user_ns));
+    struct user_namespace *original = foreign.user_ns;
+
+    struct vfs_mount *mount = NULL;
+    struct vfs_namespace ns = {0};
+    struct vfs_path root = {0}, paths[3] = {0}, fresh = {0};
+    struct vfs_open_file *opened[3] = {0}, *denied = NULL;
+    assert(!proc_create_vfs_mount(&mount) && !vfs_namespace_init(&ns, mount));
+    vfs_mount_put(mount);
+    assert(!vfs_namespace_root(&ns, &root));
+    const char *names[] = {"43/uid_map", "43/gid_map", "43/task/43/setgroups"};
+    struct linux_stat_abi st;
+    uint32_t got, written;
+    char text[160] = {0};
+    for (unsigned i = 0; i < 3; ++i) {
+        assert(!vfs_path_lookup(&ns, &root, &root, names[i], 0, &paths[i]));
+        assert(!vfs_path_stat(&paths[i], &st));
+        assert(st.st_mode == (LINUX_S_IFREG | (i == 2 ? 0600 : 0644)));
+        assert(st.st_uid == 2000 && st.st_gid == 2000);
+        assert(!vfs_path_truncate(&paths[i], 0));
+        assert(vfs_path_truncate(&paths[i], 1) == -EINVAL);
+        unsigned allocations = proc_allocations;
+        uint32_t references = original->references;
+        for (int budget = 0; budget < 2; ++budget) {
+            proc_allocation_budget = budget;
+            assert(vfs_file_open(&paths[i], LINUX_O_RDWR, &opened[i]) == -ENOMEM);
+            proc_allocation_budget = -1;
+            assert(!opened[i] && original->references == references);
+            assert(proc_allocations == allocations);
+        }
+        assert(!vfs_file_open(&paths[i], LINUX_O_RDWR, &opened[i]) && opened[i]);
+    }
+    sched_task_mm(&foreign)->nondumpable = true;
+    assert(!vfs_path_stat(&paths[0], &st) && !st.st_uid && !st.st_gid);
+    sched_task_mm(&foreign)->nondumpable = false;
+    assert(!vfs_file_read(opened[0], 0, text, sizeof(text), &got) && !got);
+    assert(!vfs_file_read(opened[2], 0, text, sizeof(text), &got) && got == 6 &&
+           !memcmp(text, "allow\n", 6));
+    assert(vfs_path_write(&paths[0], 0, "0 1000 2\n", 9, &written) == -EROFS && !written);
+
+    /* A descriptor opened without authority cannot borrow later privilege. */
+    current.euid = 1001;
+    current.cap_effective = 0;
+    assert(vfs_file_open(&paths[2], LINUX_O_WRONLY, &denied) == -EACCES && !denied);
+    assert(!vfs_file_open(&paths[0], LINUX_O_RDWR, &denied) && denied);
+    current.cap_effective = UINT64_MAX;
+    assert(vfs_file_write(denied, 0, "0 1000 2\n", 9, &written) == -EPERM && !written);
+    vfs_file_close(denied);
+    current.euid = 1000;
+    current.cap_effective = 0;
+    assert(vfs_file_write(opened[0], 0, "0 1000 2\n", 9, &written) == -EPERM && !written);
+
+    /* Retire PID identity and replace its credentials before using old OFDs. */
+    sched_task_identity_detach(&foreign);
+    foreign.user_ns = NULL;
+    user_namespace_put(original);
+    assert(original->references == 3);
+    assert(!user_namespace_create(&current, &foreign.user_ns));
+    assert(vfs_file_open(&paths[0], LINUX_O_RDONLY, &denied) == -ENOENT && !denied);
+    assert(!vfs_path_lookup(&ns, &root, &root, names[0], 0, &fresh));
+    assert(!vfs_path_equal(&paths[0], &fresh));
+    assert(!vfs_path_read(&fresh, 0, text, sizeof(text), &got) && !got);
+    assert(!vfs_file_write(opened[2], 0, "deny\n", 5, &written) && written == 5);
+    assert(!vfs_file_read(opened[2], 0, text, sizeof(text), &got) && got == 5 &&
+           !memcmp(text, "deny\n", 5));
+    assert(!vfs_path_sync_after_write(&paths[2], false));
+    assert(!foreign.user_ns->setgroups_denied);
+    current.cap_effective = UINT64_MAX;
+    assert(!vfs_path_bind_remount(&root, MS_RDONLY));
+    assert(vfs_file_write(opened[0], 0, "0 1000 2\n", 9, &written) == -EROFS && !written);
+    assert(!vfs_path_bind_remount(&root, 0));
+    assert(!vfs_file_write(opened[0], 0, "0 1000 2\n", 9, &written) && written == 9);
+    assert(!vfs_file_write(opened[1], 0, "0 1000 2\n", 9, &written) && written == 9);
+    assert(!vfs_path_sync_after_write(&paths[0], false));
+    assert(user_namespace_id_to_kernel(original, false, 1) == 1001);
+    assert(user_namespace_id_to_kernel(original, true, 1) == 1001);
+    assert(user_namespace_id_to_kernel(foreign.user_ns, false, 0) == UINT32_MAX);
+    assert(!vfs_file_read(opened[0], 0, text, sizeof(text), &got) && got == 33 &&
+           !memcmp(text, "         0       1000          2\n", 33));
+    assert(!vfs_file_read(opened[0], 11, text, 10, &got) && got == 10 &&
+           !memcmp(text, "      1000", 10));
+    assert(vfs_file_write(opened[0], 0, "5 1005 1\n", 9, &written) == -EPERM && !written);
+    assert(vfs_file_write(opened[2], 0, "allow\n", 6, &written) == -EPERM && !written);
+
+    for (unsigned i = 0; i < 3; ++i) {
+        vfs_file_close(opened[i]);
+        vfs_path_put(&paths[i]);
+    }
+    vfs_path_put(&fresh);
+    vfs_path_put(&root);
+    assert(!vfs_namespace_destroy(&ns));
+    user_namespace_put(foreign.user_ns);
+    foreign.user_ns = NULL;
+    sched_task_identity_detach(&foreign);
+    foreign.euid = target_euid;
+    foreign.egid = target_egid;
+    sched_task_mm(&foreign)->nondumpable = target_nondumpable;
+    expose_foreign = false;
+    current.euid = old_euid;
+    current.egid = old_egid;
+    current.cap_effective = old_caps;
+    assert(proc_allocations == before);
+    puts("PASS proc user namespace controls: captures, permissions, PID reuse, readonly and OOM");
+}
+
 int main(void)
 {
     test_proc_random_uuid();
@@ -970,6 +1090,7 @@ int main(void)
     test_proc_mount_objects();
     test_proc_mount_failures();
     test_proc_mount_namespace_handles();
+    test_proc_user_namespace_controls();
     test_proc_mount_hidepid();
     strcpy(current.path, "/usr/lib/reliefos/apps/procsys/procsys.elf");
     struct storage_node node;
@@ -1081,6 +1202,10 @@ int main(void)
     assert(proc_readdir("/proc/42", &offset, &entry) == 1 && !strcmp(entry.name, "oom_score_adj") && entry.type == RELIEFOS_FS_TYPE_FILE);
     assert(proc_readdir("/proc/42", &offset, &entry) == 1 && !strcmp(entry.name, "cgroup") && entry.type == RELIEFOS_FS_TYPE_FILE);
     assert(proc_readdir("/proc/42", &offset, &entry) == 1 && !strcmp(entry.name, "ns") && entry.type == RELIEFOS_FS_TYPE_DIR);
+    const char *namespace_controls[] = {"uid_map", "gid_map", "setgroups"};
+    for (unsigned i = 0; i < 3; ++i)
+        assert(proc_readdir("/proc/42", &offset, &entry) == 1 &&
+               !strcmp(entry.name, namespace_controls[i]) && entry.type == RELIEFOS_FS_TYPE_FILE);
     assert(proc_readdir("/proc/42", &offset, &entry) == 0);
     offset = 0;
     /* Anonymous descriptors must survive proc inode lookup during getdents.
