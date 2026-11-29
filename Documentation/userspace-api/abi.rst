@@ -59,11 +59,14 @@ fork、vfork、clone 复制调用任务的选择，exec 保留选择。已经存
 返回 ``EINVAL``，不会部分应用请求。
 
 ``clone()`` 和 ``clone3()`` 的 ``CLONE_NEWNS`` 只为子任务复制挂载树，不能与
-``CLONE_FS`` 同用，否则返回 ``EINVAL``。上述创建挂载命名空间的操作均要求
-初始用户空间中有效的 ``CAP_SYS_ADMIN``，没有该能力时返回 ``EPERM``。
+``CLONE_FS`` 同用，否则返回 ``EINVAL``。单独创建挂载命名空间要求当前
+用户空间中有效的 ``CAP_SYS_ADMIN``，没有该能力时返回 ``EPERM``。
 
 新旧挂载树共享文件内容。root 和 cwd 保留原目录身份，既有打开文件不会被重新
-绑定。共享挂载仍可传播事件；可用 ``MS_REC | MS_PRIVATE`` 使子树停止传播。
+绑定。新图由创建者的当前用户空间拥有。相同 owner 的快照保留共享传播；
+跨 owner 时 shared 转为 slave，只接收原上游事件，并锁定继承的覆盖关系和
+只读、nosuid、nodev、noexec、atime 限制。可用 ``MS_REC | MS_PRIVATE``
+使子树停止传播。
 
 创建用户命名空间
 ================
@@ -81,14 +84,16 @@ fork、vfork、clone 复制调用任务的选择，exec 保留选择。已经存
 bounding 能力集包含全部已支持能力，inheritable、ambient 和 securebits 清零。
 能力按空间作用域检查，新空间内能力作用于本空间及后代。unshare 保留 dumpability
 与父死亡信号。准备失败保留原凭据、文件系统共享状态及进程发布状态。
-用户空间与挂载树组合创建仍要求创建前具备初始用户空间的 ``CAP_SYS_ADMIN``。
+组合 ``CLONE_NEWUSER | CLONE_NEWNS`` 以新用户空间作为新挂载图 owner，
+使用新空间的能力完成挂载图创建；候选空间或快照准备失败均整体回滚。
 
 加入命名空间
 ============
 
 ``setns(fd, 0)`` 和 ``setns(fd, CLONE_NEWNS)`` 接受以普通只读方式打开的
-``/proc/<pid>/ns/mnt`` 句柄。调用者需要初始用户空间中有效的 ``CAP_SYS_ADMIN``
-和 ``CAP_SYS_CHROOT``，否则返回 ``EPERM``。仍与其他任务共享 ``CLONE_FS``
+``/proc/<pid>/ns/mnt`` 句柄。调用者需要当前用户空间中有效的 ``CAP_SYS_ADMIN``
+和 ``CAP_SYS_CHROOT``，以及目标挂载图 owner 的 ``CAP_SYS_ADMIN``，否则
+返回 ``EPERM``。仍与其他任务共享 ``CLONE_FS``
 状态时返回 ``EINVAL``。
 
 切换后 root 和 cwd 均为目标挂载图的可见根，已有 FD 和 umask 保持不变。句柄
@@ -132,10 +137,20 @@ bind mount
 挂载 ID 和独立策略，但仍共享各自的源 inode 和文件系统。源目录之外的挂载和
 unbindable 子树不复制。准备失败时目的树和现有挂载保持原样。
 
+bind、bind-remount、move、传播类型修改及卸载要求挂载图 owner 的
+``CAP_SYS_ADMIN``。继承自其他 owner 的覆盖挂载不能单独移动或卸载，普通与
+lazy unmount 均返回 ``EINVAL``。非递归 bind 遗漏锁定子挂载返回 ``EINVAL``，
+递归 bind 剪除锁定的 unbindable 子树返回 ``EPERM``。新 bind 根与跨 owner
+传播的新根允许整树摘除，后代的覆盖锁继续有效。
+
 ``mount(NULL, target, NULL, MS_BIND | MS_REMOUNT | MS_RDONLY, NULL)``
 只更新目标挂载点的策略，不读取源、类型或文件系统选项。源挂载、子挂载和共享
 文件系统保持原样。省略 atime 选项时保留原策略；共享文件系统只读时，清除
 挂载点的只读标志不会使其可写。
+
+清除继承的只读、nosuid、nodev、noexec，或改变锁定的 atime 选择时，返回
+``EPERM``，保留附件策略且不调用后端。共享后端 remount、新后端创建和新
+mount API 当前还要求初始用户空间的 ``CAP_SYS_ADMIN``。
 
 只读转换在目标挂载上仍有以写入模式打开的普通文件时返回 EBUSY，且不改变策略。
 dup、fork 和文件映射持有的同一打开文件描述也会延续这项限制。其他挂载上的写者

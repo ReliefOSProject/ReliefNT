@@ -7,6 +7,7 @@
 #include <mntent.h>
 #include <reliefnt/mount.h>
 #include <reliefnt/pseudo_fs.h>
+#include <reliefnt/user_namespace.h>
 #include "../../fs/vfs/mount_internal.h"
 #include "../../kernel/module/internal.h"
 
@@ -405,6 +406,145 @@ static void namespace_snapshot_objects(struct module *owner)
     assert(finish_attempts==2 && context_releases==released+1 && !vfs_reclaim_pending());
     assert(!context_release_owner->users);no_pins(&a);no_pins(&b);no_pins(&c);
     puts("PASS mount namespace snapshot: covered task paths, independent policy and IDs, atomic rollback and deferred retirement");
+}
+
+static uint64_t inherited_backend_flags;
+static unsigned inherited_remounts;
+
+/** @brief Return the fixture backend's shared policy. */
+static uint64_t inherited_flags(void *context)
+{assert(context==&c);return inherited_backend_flags;}
+
+/** @brief Count actual backend reconfiguration after attachment validation. */
+static int inherited_remount(void *context,uint64_t flags)
+{assert(context==&c);++inherited_remounts;inherited_backend_flags=flags;return 0;}
+
+/** @brief Check owner retention, lower-privilege policy and inseparable covers. */
+static void namespace_user_ownership(void)
+{
+    struct task creator={0};
+    struct user_namespace *owner=NULL;
+    assert(!user_namespace_create(&creator,&owner));
+    struct vfs_namespace source={0},same_owner={0};
+    struct vfs_mount *mount=mount_new(&a,NULL);
+    assert(!vfs_mount_set_flags(mount,MS_STRICTATIME));
+    assert(!vfs_namespace_init(&source,mount));vfs_mount_put(mount);
+    struct vfs_path root={0};assert(!vfs_namespace_root(&source,&root));
+    struct vfs_path slot=find(&source,&root,&root,"mnt",2);
+    const uint64_t restrictions=MS_NOSUID|MS_NODEV|MS_NOEXEC|MS_NOATIME|MS_NODIRATIME;
+    mount=mount_new(&b,NULL);assert(!vfs_mount_set_flags(mount,restrictions));
+    assert(!vfs_mount_attach(&source,mount,&slot));vfs_mount_put(mount);vfs_path_put(&slot);
+    struct vfs_path parent=find(&source,&root,&root,"mnt",1);
+    slot=find(&source,&root,&parent,"child",3);
+    struct vfs_backend_ops readonly_ops=ops;
+    readonly_ops.mount_flags=inherited_flags;readonly_ops.remount=inherited_remount;
+    struct storage_node child_node=node(&c_entries[0]);
+    inherited_backend_flags=MS_RDONLY;inherited_remounts=0;
+    assert(!vfs_mount_new(&readonly_ops,&c,NULL,&child_node,&mount));
+    assert(!vfs_mount_attach(&source,mount,&slot));vfs_mount_put(mount);vfs_path_put(&slot);
+    assert(!vfs_mount_set_propagation(&source,&parent,MS_SHARED));
+
+    size_t before=allocations;
+    uint64_t next=vfs_mount_next_id(),group=vfs_mount_next_peer_id();
+    struct vfs_namespace *copy=NULL;
+    unsigned failures=0;
+    for(unsigned nth=1;nth<=16;++nth) {
+        fail_after=nth;allocation_attempts=0;
+        int rc=vfs_namespace_clone_owned(&source,owner,NULL,NULL,&copy);
+        fail_after=0;
+        if(!rc)break;
+        assert(rc==-ENOMEM && !copy && owner->references==1);
+        assert(allocations==before && vfs_mount_next_id()==next && vfs_mount_next_peer_id()==group);
+        ++failures;
+    }
+    assert(copy && failures>=4 && copy->user_ns==owner && owner->references==2);
+    assert(!vfs_namespace_snapshot(&same_owner,copy,NULL,NULL));
+    assert(same_owner.user_ns==owner && owner->references==3);
+    vfs_namespace_retire(&same_owner);assert(owner->references==2);
+    while(vfs_reclaim_mounts(32)){}
+
+    struct vfs_path copied_root={0};assert(!vfs_namespace_root(copy,&copied_root));
+    struct vfs_path copied_parent=find(copy,&copied_root,&copied_root,"mnt",1);
+    struct vfs_path child=find(copy,&copied_root,&copied_parent,"child",1);
+    struct vfs_path target=find(copy,&copied_root,&copied_root,"other",3);
+    assert(vfs_path_mount_locked(&copied_root) && vfs_path_mount_locked(&copied_parent));
+    assert(!copied_parent.mount->peer_group && copied_parent.mount->master==parent.mount);
+    assert(vfs_path_mount_flags(&copied_parent)==restrictions);
+    inherited_backend_flags=0;
+    assert(vfs_path_mount_flags(&child)&MS_RDONLY);
+    assert(vfs_path_bind_remount(&child,0)==-EPERM);
+    assert(vfs_path_remount(&child,0)==-EPERM && !inherited_remounts);
+    const uint64_t locked[]={MS_NOSUID,MS_NODEV,MS_NOEXEC,MS_NOATIME,MS_NODIRATIME};
+    for(unsigned i=0;i<sizeof(locked)/sizeof(locked[0]);++i)
+        assert(vfs_path_bind_remount(&copied_parent,(restrictions&~locked[i])|MS_STRICTATIME)==-EPERM);
+    assert(!vfs_path_bind_remount(&copied_parent,restrictions));
+    assert(vfs_path_bind_remount(&copied_root,MS_RELATIME)==-EPERM);
+    assert(!vfs_path_bind_remount(&copied_root,MS_STRICTATIME));
+    assert(vfs_mount_unmount(copy,&child)==-EINVAL);
+    assert(vfs_mount_unmount_lazy(copy,&child)==-EINVAL);
+    assert(vfs_mount_move(copy,&copied_parent,&target)==-EINVAL);
+    assert(vfs_mount_bind(copy,&copied_parent,&target)==-EINVAL);
+    assert(!vfs_mount_bind_recursive(copy,&copied_parent,&target));
+    struct vfs_path bound=find(copy,&copied_root,&copied_root,"other",1);
+    struct vfs_path bound_child=find(copy,&copied_root,&bound,"child",1);
+    assert(!vfs_path_mount_locked(&bound) && vfs_path_mount_locked(&bound_child));
+    assert(vfs_path_bind_remount(&bound,0)==-EPERM);
+    assert(vfs_mount_unmount_lazy(copy,&bound_child)==-EINVAL);
+    assert(!vfs_mount_unmount_lazy(copy,&bound));
+    vfs_path_put(&bound_child);vfs_path_put(&bound);
+    while(vfs_reclaim_mounts(32)){}
+
+    assert(!vfs_mount_set_propagation(copy,&child,MS_UNBINDABLE));
+    before=allocations;next=vfs_mount_next_id();group=vfs_mount_next_peer_id();
+    assert(vfs_mount_bind_recursive(copy,&copied_parent,&target)==-EPERM);
+    assert(allocations==before && vfs_mount_next_id()==next && vfs_mount_next_peer_id()==group);
+    struct vfs_path uncovered=find(copy,&copied_root,&copied_root,"other",3);
+    assert(vfs_path_equal(&uncovered,&target));vfs_path_put(&uncovered);
+    vfs_path_put(&target);vfs_path_put(&child);vfs_path_put(&copied_parent);vfs_path_put(&copied_root);
+    vfs_namespace_put(copy);assert(owner->references==1);
+    user_namespace_put(owner);
+    vfs_path_put(&parent);vfs_path_put(&root);vfs_namespace_retire(&source);
+    while(vfs_reclaim_mounts(32)){}
+    assert(!vfs_reclaim_pending() && !allocations);no_pins(&a);no_pins(&b);no_pins(&c);
+    puts("PASS mount user ownership: atomic snapshots, policy locks, strictatime and inseparable inherited covers");
+}
+
+/** @brief Lock propagated descendants across owners while allowing whole-tree removal. */
+static void cross_owner_propagation(void)
+{
+    struct task creator={0};
+    struct user_namespace *owner=NULL;
+    assert(!user_namespace_create(&creator,&owner));
+    struct vfs_namespace source={0},*copy=NULL;
+    struct vfs_mount *mount=mount_new(&a,NULL);
+    assert(!vfs_namespace_init(&source,mount));vfs_mount_put(mount);
+    struct vfs_path root={0};assert(!vfs_namespace_root(&source,&root));
+    assert(!vfs_mount_set_propagation(&source,&root,MS_SHARED));
+    assert(!vfs_namespace_clone_owned(&source,owner,NULL,NULL,&copy));
+    struct vfs_path copied_root={0};assert(!vfs_namespace_root(copy,&copied_root));
+    assert(!copied_root.mount->peer_group && copied_root.mount->master==root.mount);
+    struct vfs_path point=find(&source,&root,&root,"mnt",2);
+    mount=mount_new(&b,NULL);
+    assert(!vfs_mount_attach(&source,mount,&point));vfs_mount_put(mount);vfs_path_put(&point);
+    struct vfs_path parent=find(&source,&root,&root,"mnt",1);
+    point=find(&source,&root,&parent,"child",3);
+    mount=mount_new(&c,NULL);
+    assert(!vfs_mount_attach(&source,mount,&point));vfs_mount_put(mount);vfs_path_put(&point);
+    point=find(&source,&root,&root,"other",3);
+    assert(!vfs_mount_bind_recursive(&source,&parent,&point));vfs_path_put(&point);
+    struct vfs_path replica=find(copy,&copied_root,&copied_root,"other",1);
+    struct vfs_path descendant=find(copy,&copied_root,&replica,"child",1);
+    assert(!vfs_path_mount_locked(&replica) && vfs_path_mount_locked(&descendant));
+    assert(vfs_mount_unmount_lazy(copy,&descendant)==-EINVAL);
+    assert(!vfs_mount_unmount_lazy(copy,&replica));
+    struct vfs_path origin=find(&source,&root,&root,"other/child",1);
+    assert(vfs_path_namespace(&origin)==&source);vfs_path_put(&origin);
+    vfs_path_put(&descendant);vfs_path_put(&replica);vfs_path_put(&copied_root);
+    vfs_namespace_put(copy);assert(owner->references==1);user_namespace_put(owner);
+    vfs_path_put(&parent);vfs_path_put(&root);vfs_namespace_retire(&source);
+    while(vfs_reclaim_mounts(32)){}
+    assert(!vfs_reclaim_pending() && !allocations);no_pins(&a);no_pins(&b);no_pins(&c);
+    puts("PASS cross-owner propagation: removable new root and locked inherited descendants");
 }
 
 static int cross_unmount_error;
@@ -808,6 +948,8 @@ static void bound_directory_objects(void)
 
 int main(void)
 {
+    namespace_user_ownership();
+    cross_owner_propagation();
     bound_directory_objects();
     mount_table_objects();
     cross_namespace_events();

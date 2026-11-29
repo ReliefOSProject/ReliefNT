@@ -693,11 +693,13 @@ void sched_vfork_child_done(struct task *child);
 
 /** @brief Prepare independent paths in a new managed mount namespace.
  * @param task Source task whose filesystem state is borrowed.
+ * @param owner Borrowed user scope retained by the new graph, NULL for initial.
  * @param out Empty output that owns the new namespace, root and cwd on success.
  * @return Zero or the original VFS error, leaving the source and output intact.
  * Requires execution ownership without scheduler_lock; rollback can put mounts.
  */
-int sched_task_fs_snapshot(const struct task *task, struct task_fs_paths *out);
+int sched_task_fs_snapshot(const struct task *task, struct user_namespace *owner,
+                           struct task_fs_paths *out);
 
 /** @brief Detach and release owned namespace and path references.
  * @param paths Owned state to clear before final provider puts.

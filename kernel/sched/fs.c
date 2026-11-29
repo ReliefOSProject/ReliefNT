@@ -59,17 +59,19 @@ void sched_task_fs_inherit(struct task *task,const struct task *parent)
 
 /** @brief Stage a new mount namespace while retaining the exact source paths.
  * @param task Borrowed source, including any CLONE_FS shared state.
+ * @param owner Borrowed user scope to own the new graph, NULL for initial.
  * @param out Empty destination for the owned cloned state.
  * @return Zero or negative errno. On failure all tentative references are put.
  */
-int sched_task_fs_snapshot(const struct task *task, struct task_fs_paths *out)
+int sched_task_fs_snapshot(const struct task *task, struct user_namespace *owner,
+                           struct task_fs_paths *out)
 {
     const struct task_fs_paths *source = sched_task_paths(task);
     if (!source->ns) return -LINUX_ENODEV;
     struct task_fs_paths paths = {0};
     vfs_path_get(&source->root, &paths.root);
     vfs_path_get(&source->cwd, &paths.cwd);
-    int rc = vfs_namespace_clone(source->ns, &paths.root, &paths.cwd, &paths.ns);
+    int rc = vfs_namespace_clone_owned(source->ns, owner, &paths.root, &paths.cwd, &paths.ns);
     if (rc) sched_task_fs_paths_put(&paths);
     else *out = paths;
     return rc;
@@ -88,14 +90,15 @@ static void task_shared_fs_put(struct task_fs_state *shared)
 /** @brief Replace only the calling task's filesystem state after preparation.
  * @param task Execution-owned caller with validated flags and capability.
  * @param new_namespace Snapshot the mount graph as well as separating CLONE_FS.
+ * @param owner Borrowed authority scope for a new graph, ignored for CLONE_FS.
  * @return Zero or negative errno; failures leave every old owner unchanged.
  */
-int sched_task_fs_unshare(struct task *task, bool new_namespace)
+int sched_task_fs_unshare(struct task *task, bool new_namespace, struct user_namespace *owner)
 {
     struct task_fs_state *shared = task->shared_fs;
     struct task_fs_paths next = {0};
     if (new_namespace) {
-        int rc = sched_task_fs_snapshot(task, &next);
+        int rc = sched_task_fs_snapshot(task, owner, &next);
         if (rc) return rc;
     } else {
         if (!shared) return 0;

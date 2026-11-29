@@ -3,6 +3,7 @@
 #include <reliefnt/syscall_internal.h>
 #include <reliefnt/deferred.h>
 #include <reliefnt/wait.h>
+#include <reliefnt/user_namespace.h>
 
 /* Standalone VFS fixtures can omit the scheduler's poll wait queue. */
 extern void kernel_poll_readiness_notify(void) __attribute__((weak));
@@ -96,6 +97,10 @@ bool vfs_path_equal(const struct vfs_path *left,const struct vfs_path *right)
 /** @copydoc vfs_path_is_mount_root */
 bool vfs_path_is_mount_root(const struct vfs_path *path)
 {return vfs_path_valid(path) && path->dentry==path->mount->root;}
+
+/** @copydoc vfs_path_mount_locked */
+bool vfs_path_mount_locked(const struct vfs_path *path)
+{return vfs_path_valid(path) && path->mount->locked_topology;}
 
 const struct storage_node *vfs_path_node(const struct vfs_path *path)
 {return vfs_path_valid(path) ? &path->dentry->node : NULL;}
@@ -440,6 +445,7 @@ static int vfs_bind_clone(const struct vfs_path *view,const struct vfs_path *bac
     if(!mount){module_put(original->owner);return -ENOMEM;}
     *mount=(struct vfs_mount){.ops=original->ops,.context=original->context,
         .owner=original->owner,.references=1,.root=view->dentry,.policy=original->policy,
+        .locked_policy=original->locked_policy,.locked_topology=original->locked_topology,
         .propagation_backing=propagation};
     vfs_path_get(backing,&mount->bind_source);
     if(propagation)++backing->mount->propagation_pins;
@@ -571,20 +577,35 @@ static void vfs_snapshot_rebind(struct vfs_path *path,struct vfs_mount *copy)
     vfs_path_get(&replacement,path);vfs_path_put(&old);
 }
 
+/** @brief Preserve restrictions and coverage inherited from another owner.
+ * @param mount Private staged attachment under execution ownership.
+ * Captures effective readonly before locking policy, including all atime bits.
+ * No allocation or backend changes. Existing locks remain in force.
+ */
+static void vfs_lock_inherited_mount(struct vfs_mount *mount)
+{
+    mount->policy|=vfs_super_flags(mount)&MS_RDONLY;
+    mount->locked_policy|=(mount->policy&(MS_RDONLY|MS_NOSUID|MS_NODEV|MS_NOEXEC))|
+        MS_NOATIME|MS_NODIRATIME|MS_RELATIME;
+    mount->locked_topology=true;
+}
+
 /** @brief Clone every attachment and then publish exact graph relationships.
  * @param dest Empty caller-owned namespace at its final address.
  * @param source Live source graph, stable under execution ownership.
+ * @param owner Borrowed authority scope retained only after staging succeeds.
  * @param root Optional owned task root to rebind, empty or detached allowed.
  * @param cwd Optional owned working directory to rebind, empty or detached allowed.
  * @return Zero or negative errno before publishing any change. Copies retain
  * the native backing, not intermediate attachment references. Topology is
- * translated and the copies join their original peers and upstream groups
- * only after every allocation succeeds.
+ * translated only after every allocation succeeds. Changing authority turns
+ * shared mounts into downstream slaves and locks inherited restrictions.
  */
-int vfs_namespace_snapshot(struct vfs_namespace *dest,const struct vfs_namespace *source,
-                           struct vfs_path *root,struct vfs_path *cwd)
+static int vfs_namespace_snapshot_owned(struct vfs_namespace *dest,const struct vfs_namespace *source,
+                                       struct user_namespace *owner,
+                                       struct vfs_path *root,struct vfs_path *cwd)
 {
-    if(!dest || !source || dest->root || dest->mounts || !source->root)return -EINVAL;
+    if(!dest || !source || dest->root || dest->mounts || dest->user_ns || !source->root)return -EINVAL;
     if(root==cwd)cwd=NULL;
     int rc=vfs_snapshot_path_check(source,root);
     if(!rc)rc=vfs_snapshot_path_check(source,cwd);
@@ -610,20 +631,30 @@ int vfs_namespace_snapshot(struct vfs_namespace *dest,const struct vfs_namespace
     struct vfs_mount *copy=batch.pending;
     for(const struct vfs_mount *mount=source->mounts;mount;mount=mount->next,copy=copy->next) {
         copy->id=--id;
-        copy->peer_group=mount->peer_group;
+        bool different_owner=owner!=source->user_ns;
+        copy->peer_group=different_owner ? 0 : mount->peer_group;
         copy->unbindable=mount->unbindable;
         copy->propagation_copy=mount->propagation_copy;
-        copy->master=mount->master;
+        copy->master=different_owner && mount->peer_group ? (struct vfs_mount *)mount : mount->master;
+        if(different_owner)vfs_lock_inherited_mount(copy);
         struct vfs_path point={vfs_snapshot_mount(source->mounts,batch.pending,mount->point.mount),
                                mount->point.dentry};
         vfs_path_get(&point,&copy->point);
     }
     struct vfs_mount *root_copy=root ? vfs_snapshot_mount(source->mounts,batch.pending,root->mount) : NULL;
     struct vfs_mount *cwd_copy=cwd ? vfs_snapshot_mount(source->mounts,batch.pending,cwd->mount) : NULL;
+    dest->user_ns=user_namespace_get(owner);
     dest->root=vfs_snapshot_mount(source->mounts,batch.pending,source->root);
     vfs_finish_mount_batch(dest,&batch,0);
     vfs_snapshot_rebind(root,root_copy);vfs_snapshot_rebind(cwd,cwd_copy);
     return 0;
+}
+
+/** @copydoc vfs_namespace_snapshot */
+int vfs_namespace_snapshot(struct vfs_namespace *dest,const struct vfs_namespace *source,
+                           struct vfs_path *root,struct vfs_path *cwd)
+{
+    return vfs_namespace_snapshot_owned(dest,source,source ? source->user_ns : NULL,root,cwd);
 }
 
 /** @brief Retire and free a heap-owned graph when its last reference is gone.
@@ -644,10 +675,17 @@ static void vfs_namespace_release_snapshot(struct vfs_namespace *ns)
 int vfs_namespace_clone(const struct vfs_namespace *source,struct vfs_path *root,
                         struct vfs_path *cwd,struct vfs_namespace **out)
 {
+    return vfs_namespace_clone_owned(source,source ? source->user_ns : NULL,root,cwd,out);
+}
+
+/** @copydoc vfs_namespace_clone_owned */
+int vfs_namespace_clone_owned(const struct vfs_namespace *source,struct user_namespace *owner,
+                              struct vfs_path *root,struct vfs_path *cwd,struct vfs_namespace **out)
+{
     if(!out)return -EINVAL;*out=NULL;
     struct vfs_namespace *ns=kernel_malloc(sizeof(*ns));if(!ns)return -ENOMEM;
     *ns=(struct vfs_namespace){0};
-    int rc=vfs_namespace_snapshot(ns,source,root,cwd);
+    int rc=vfs_namespace_snapshot_owned(ns,source,owner,root,cwd);
     if(rc){kernel_free(ns);return rc;}
     ns->release=vfs_namespace_release_snapshot;
     *out=vfs_namespace_get(ns);return 0;
@@ -736,16 +774,21 @@ static struct vfs_mount *vfs_staged_peer(const struct vfs_mount_batch *batch,
 /** @brief Find the next direct submount within the selected directory view.
  * @param view The original mount and the directory bounding its subtree.
  * @param candidate Start of a suffix of the unchanged namespace mount list.
- * @return Borrowed matching bindable attachment or NULL. An unbindable
- * attachment prunes its branch; a mount through another attachment is not
- * part of the view even when its backing dentry is shared.
+ * @param out Receives a borrowed bindable child or NULL at the end.
+ * @return Zero or EPERM when pruning an inherited locked unbindable cover
+ * would expose underlying content. An unlocked unbindable branch is skipped.
  */
-static struct vfs_mount *vfs_bind_child_mount(const struct vfs_path *view,struct vfs_mount *candidate)
+static int vfs_bind_child_mount(const struct vfs_path *view,struct vfs_mount *candidate,
+                                struct vfs_mount **out)
 {
-    for(;candidate;candidate=candidate->next)
-        if(candidate->point.mount==view->mount && !candidate->unbindable &&
-           vfs_dentry_below(candidate->point.dentry,view->dentry))return candidate;
-    return NULL;
+    *out=NULL;
+    for(;candidate;candidate=candidate->next) {
+        if(candidate->point.mount!=view->mount ||
+           !vfs_dentry_below(candidate->point.dentry,view->dentry))continue;
+        if(!candidate->unbindable){*out=candidate;return 0;}
+        if(candidate->locked_topology)return -EPERM;
+    }
+    return 0;
 }
 
 enum vfs_mount_copy { VFS_COPY_BIND,VFS_COPY_PEER,VFS_COPY_SLAVE };
@@ -758,12 +801,13 @@ enum vfs_mount_copy { VFS_COPY_BIND,VFS_COPY_PEER,VFS_COPY_SLAVE };
  * @param recursive True to copy bindable child mounts.
  * @param shared True if the destination parent is shared.
  * @param kind A direct bind, or a replay sharing or following the source group.
+ * @param lock_tree Lock copies crossing from the event owner's authority.
  * @param out Receives the staged tree root, possibly NULL on failure.
  * @return Zero or negative errno. No backend graph changes or path replay.
  */
 static int vfs_stage_bind_tree(struct vfs_mount_batch *batch,const struct vfs_path *source,
                               const struct vfs_path *target,struct vfs_mount *mounts,
-                              bool recursive,bool shared,enum vfs_mount_copy kind,
+                              bool recursive,bool shared,enum vfs_mount_copy kind,bool lock_tree,
                               struct vfs_mount **out)
 {
     struct vfs_path view=*source,point=*target;
@@ -788,18 +832,22 @@ static int vfs_stage_bind_tree(struct vfs_mount_batch *batch,const struct vfs_pa
         copy->peer_group=group;
         copy->master=kind==VFS_COPY_SLAVE ? view.mount : view.mount->master;
         copy->propagation_copy=kind!=VFS_COPY_BIND;
+        if(lock_tree)vfs_lock_inherited_mount(copy);
         vfs_stage_mount(batch,copy,&point);
-        if(!*out)*out=copy;
+        if(!*out){*out=copy;copy->locked_topology=false;}
         if(!recursive)return 0;
 
         /* Walk the two trees in step. Their mountpoint dentries are shared;
          * only the parent attachment changes. The inventory stays fixed. */
-        struct vfs_mount *child=vfs_bind_child_mount(&view,mounts);
+        struct vfs_mount *child=NULL;
+        rc=vfs_bind_child_mount(&view,mounts,&child);
+        if(rc)return rc;
         while(!child && view.mount!=source->mount) {
             struct vfs_mount *previous=view.mount;
             copy=copy->point.mount;
             view=(struct vfs_path){previous->point.mount,copy->root};
-            child=vfs_bind_child_mount(&view,previous->next);
+            rc=vfs_bind_child_mount(&view,previous->next,&child);
+            if(rc)return rc;
         }
         if(!child)return 0;
         view=(struct vfs_path){child,child->root};
@@ -842,7 +890,7 @@ static int vfs_stage_propagation(struct vfs_mount_batch *batch,
             struct vfs_mount *copy;
             struct vfs_mount *inventory=prior->ns ? prior->ns->mounts : batch->pending;
             int rc=vfs_stage_bind_tree(batch,&view,&point,inventory,recursive,peer->peer_group!=0,
-                                        kind,&copy);
+                                        kind,peer->ns->user_ns!=target->mount->ns->user_ns,&copy);
             if(rc)return rc;
             struct vfs_mount *cover=vfs_covering(peer->ns,&point);
             if(cover!=origin)copy->staged_cover=cover;
@@ -896,6 +944,8 @@ int vfs_mount_attach_path(struct vfs_namespace *ns,const struct vfs_path *source
  * @param target Borrowed retained destination path in ns, of compatible type.
  * @param recursive True to copy the source's bindable descendant branches.
  * @return Zero or negative errno without consuming IDs or partially publishing.
+ * Rejects EINVAL when a nonrecursive bind omits locked inherited children,
+ * and EPERM when recursive copying would prune a locked unbindable child.
  */
 static int vfs_bind_tree(struct vfs_namespace *ns,const struct vfs_path *source,
                          const struct vfs_path *target,bool recursive)
@@ -907,11 +957,15 @@ static int vfs_bind_tree(struct vfs_namespace *ns,const struct vfs_path *source,
        (target->dentry->node.type==RELIEFOS_FS_TYPE_DIR))return -ENOTDIR;
     if(source->dentry->disconnected || target->dentry->disconnected)return -ENOENT;
     if(vfs_covering(ns,target))return -EBUSY;
+    if(!recursive)
+        for(struct vfs_mount *child=ns->mounts;child;child=child->next)
+            if(child!=source->mount && child->locked_topology && vfs_mount_under_root(child,source))
+                return -EINVAL;
 
     struct vfs_mount_batch batch={.next_id=next_mount_id,.next_peer_id=next_peer_id};
     struct vfs_mount *first;
     bool shared=target->mount->peer_group!=0;
-    int rc=vfs_stage_bind_tree(&batch,source,target,ns->mounts,recursive,shared,VFS_COPY_BIND,&first);
+    int rc=vfs_stage_bind_tree(&batch,source,target,ns->mounts,recursive,shared,VFS_COPY_BIND,false,&first);
     if(!rc)rc=vfs_stage_propagation(&batch,first,target,recursive);
     return vfs_finish_mount_batch(NULL,&batch,rc);
 }
@@ -920,6 +974,7 @@ static int vfs_bind_tree(struct vfs_namespace *ns,const struct vfs_path *source,
  * @param ns Execution-owned namespace. @param source Retained source path.
  * @param target Retained destination path of compatible type.
  * @return Zero or negative errno without partial publication.
+ * Omitting locked inherited children returns EINVAL. New root coverage is unlocked.
  */
 int vfs_mount_bind(struct vfs_namespace *ns,const struct vfs_path *source,const struct vfs_path *target)
 {
@@ -930,6 +985,8 @@ int vfs_mount_bind(struct vfs_namespace *ns,const struct vfs_path *source,const 
  * @param ns Execution-owned namespace. @param source Retained subtree root.
  * @param target Retained destination path of compatible type.
  * @return Zero or negative errno without partial publication.
+ * Pruning locked unbindable descendants returns EPERM. The new root is
+ * detachable; inherited descendant coverage and all policy locks survive.
  */
 int vfs_mount_bind_recursive(struct vfs_namespace *ns,const struct vfs_path *source,
                               const struct vfs_path *target)
@@ -975,6 +1032,7 @@ static int vfs_move_into_shared(struct vfs_namespace *ns,struct vfs_mount *origi
  * @param target Retained destination path of compatible type in ns.
  * @return Zero or negative errno before mutation. Moving out of a shared
  * parent or moving any unbindable mount into a shared parent is invalid.
+ * A locked inherited root returns EINVAL before staging or graph mutation.
  */
 int vfs_mount_move(struct vfs_namespace *ns,const struct vfs_path *source,const struct vfs_path *target)
 {
@@ -982,6 +1040,7 @@ int vfs_mount_move(struct vfs_namespace *ns,const struct vfs_path *source,const 
     struct vfs_mount *mount=source->mount;
     if(mount->ns!=ns || target->mount->ns!=ns)return -EXDEV;
     if(source->dentry!=mount->root)return -EINVAL;
+    if(mount->locked_topology)return -EINVAL;
     if(mount==ns->root || !mount->point.mount)return -EBUSY;
     if((source->dentry->node.type==RELIEFOS_FS_TYPE_DIR)!=
        (target->dentry->node.type==RELIEFOS_FS_TYPE_DIR))return -EINVAL;
@@ -1173,6 +1232,7 @@ static void vfs_finish_unmounts(struct vfs_mount *pending,int status,bool lazy)
  * @param ns Borrowed execution-owned namespace.
  * @param path Retained origin root, excluding the permanent anchor.
  * @return Zero or negative errno; failures leave all attachments intact.
+ * A locked inherited root returns EINVAL before provider preflight.
  */
 int vfs_mount_unmount(struct vfs_namespace *ns,const struct vfs_path *path)
 {
@@ -1180,6 +1240,7 @@ int vfs_mount_unmount(struct vfs_namespace *ns,const struct vfs_path *path)
     struct vfs_mount *root=path->mount;
     if(root->ns!=ns)return -EXDEV;
     if(path->dentry!=root->root)return -EINVAL;
+    if(root->locked_topology)return -EINVAL;
     if(root==ns->root || !root->point.mount)return -EBUSY;
     for(struct vfs_mount *child=ns->mounts;child;child=child->next)
         if(child->point.mount==root)return -EBUSY;
@@ -1195,12 +1256,15 @@ int vfs_mount_unmount(struct vfs_namespace *ns,const struct vfs_path *path)
  * @param path Held selected mount root, excluding the permanent anchor.
  * @return Zero or negative errno before mutation. Retained paths keep their
  * objects; no allocation, sync, busy preflight or final backend finish here.
+ * A locked inherited root returns EINVAL; an unlocked root may detach its
+ * entire tree while locked descendant coverage remains intact.
  */
 int vfs_mount_unmount_lazy(struct vfs_namespace *ns,const struct vfs_path *path)
 {
     if(!ns || !vfs_path_valid(path))return -EINVAL;
     struct vfs_mount *root=path->mount;
     if(root->ns!=ns || path->dentry!=root->root)return -EINVAL;
+    if(root->locked_topology)return -EINVAL;
     if(root==ns->root || !root->point.mount)return -EBUSY;
     vfs_finish_unmounts(vfs_select_unmounts(ns,root,true),0,true);return 0;
 }
@@ -1210,21 +1274,24 @@ int vfs_mount_unmount_lazy(struct vfs_namespace *ns,const struct vfs_path *path)
  * @param lazy True to defer backend finish even after the last path is gone.
  * Repairs weak propagation links before releasing paths. Does not propagate
  * unmount or run provider busy checks against mountpoint pins from this graph.
+ * Releases the graph's retained user owner after disconnecting attachments.
  */
 static void vfs_detach_namespace(struct vfs_namespace *ns,bool lazy)
 {
     if(!ns)return;
     struct vfs_mount *mounts=ns->mounts;
+    struct user_namespace *owner=ns->user_ns;
     for(struct vfs_mount *mount=mounts;mount;mount=mount->next) {
         vfs_clear_mount_membership(mount);mount->lazy_detached=lazy;
     }
     *ns=(struct vfs_namespace){0};
     vfs_release_detached_mounts(mounts);
+    user_namespace_put(owner);
 }
 
 /** @brief Retire the complete graph locally, including the namespace anchor.
  * @param ns Last-owner namespace storage, or NULL, under VFS execution.
- * Held paths survive; does not wait for backend finish.
+ * Held paths survive; releases the user owner without waiting for backend finish.
  */
 void vfs_namespace_retire(struct vfs_namespace *ns)
 {vfs_detach_namespace(ns,true);}
@@ -1241,6 +1308,7 @@ void vfs_namespace_abort_bootstrap(struct vfs_namespace *ns)
  * @param ns Boot/fixture storage with stable address, under execution ownership.
  * @return Zero, EINVAL for invalid storage, EBUSY for live references, or the
  * provider's preflight error. Failure leaves the entire graph attached.
+ * Successful destruction releases the graph's retained user owner.
  */
 int vfs_namespace_destroy(struct vfs_namespace *ns)
 {
@@ -1265,7 +1333,8 @@ int vfs_namespace_destroy(struct vfs_namespace *ns)
         }
         vfs_unlink_mount(leaf);vfs_release_detached_mounts(leaf);
     }
-    *ns=(struct vfs_namespace){0};return 0;
+    struct user_namespace *owner=ns->user_ns;
+    *ns=(struct vfs_namespace){0};user_namespace_put(owner);return 0;
 }
 
 int vfs_path_lookup_child_for_walk(const struct vfs_path *parent,const char *name,struct vfs_path *out)

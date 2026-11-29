@@ -2663,6 +2663,13 @@ static void runtime_boot_objects(struct vfs_namespace *ns,const struct vfs_path 
     puts("PASS boot runtime actual objects: RAM root, >5KiB depth, literal symlink removal, same-FS mount boundary, modes and OOM cleanup");
 }
 
+/** @brief Invoke a mount syscall with the production lookup retry scope.
+ * @param ns Borrowed mount graph. @param task Execution-owned fixture actor.
+ * @param number Linux syscall number. @param a0 First syscall operand.
+ * @param a1 Second syscall operand. @param a2 Third syscall operand.
+ * @param a3 Fourth syscall operand. @param a4 Fifth syscall operand.
+ * @return Syscall result; EAGAIN retains the scope for a later retry.
+ */
 static int64_t scoped_mount_call(struct vfs_namespace *ns,struct task *task,uint64_t number,
                                    uint64_t a0,uint64_t a1,uint64_t a2,uint64_t a3,uint64_t a4)
 {
@@ -2671,6 +2678,65 @@ static int64_t scoped_mount_call(struct vfs_namespace *ns,struct task *task,uint
     int64_t rc=syscall_mount_control(ns,task,number,a0,a1,a2,a3,a4);
     if(rc!=-EAGAIN)task_lookup_scope_cancel(task);
     return rc;
+}
+
+/** @brief Check graph-owner authority through real mount syscall entry points.
+ * @param ns Borrowed initial-scope graph. @param root Retained graph root.
+ * @param fs Initial graph's writable tmpfs, used for fixture directories.
+ */
+static void runtime_mount_user_authority(struct vfs_namespace *ns,const struct vfs_path *root,
+                                         struct tmpfs_super *fs)
+{
+    struct {char source[32],target[32],next[32],type[8],root[2];} user={
+        "/userns-source","/userns-target","/userns-next","tmpfs","/"};
+    assert(!tmpfs_create(fs,user.source,LINUX_S_IFDIR|0755,NULL,NULL));
+    assert(!tmpfs_create(fs,user.target,LINUX_S_IFDIR|0755,NULL,NULL));
+    assert(!tmpfs_create(fs,user.next,LINUX_S_IFDIR|0755,NULL,NULL));
+    struct task creator={.euid=5000};
+    struct user_namespace *owner=NULL;
+    assert(!user_namespace_create(&creator,&owner));
+    struct task actor={.pid=911,.user_ns=owner,.euid=5000,.fsuid=1000,.fsgid=1000,
+        .cap_effective=1ULL<<CAP_SYS_ADMIN};
+    vfs_path_get(root,&actor.fs_paths.root);vfs_path_get(root,&actor.fs_paths.cwd);
+    struct vfs_namespace *owned=NULL;
+    assert(!vfs_namespace_clone_owned(ns,owner,&actor.fs_paths.root,&actor.fs_paths.cwd,&owned));
+    lookup_user_base=(uintptr_t)&user;lookup_user_bytes=sizeof(user);
+    uint64_t source=(uintptr_t)user.source,target=(uintptr_t)user.target,next=(uintptr_t)user.next;
+
+    /* Local capabilities cannot modify the inherited ancestor-owned graph. */
+    assert(scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,UINT64_MAX,UINT64_MAX,0,MS_BIND,0)==-EPERM);
+    actor.cap_effective=0;
+    assert(scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,source,target,0,MS_BIND,0)==-EPERM);
+    assert(scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,source,target,0,MS_MOVE,0)==-EPERM);
+    assert(scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,0,target,0,MS_PRIVATE,0)==-EPERM);
+    assert(scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,0,target,0,MS_BIND|MS_REMOUNT,0)==-EPERM);
+    assert(scoped_mount_call(owned,&actor,LINUX_SYS_UMOUNT2,target,MNT_DETACH,0,0,0)==-EPERM);
+    actor.cap_effective=1ULL<<CAP_SYS_ADMIN;
+    assert(!scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,source,target,0,MS_BIND,0));
+    assert(!scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,0,target,0,MS_BIND|MS_REMOUNT|MS_RDONLY,0));
+    assert(!scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,0,target,0,MS_PRIVATE,0));
+    assert(!scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,target,next,0,MS_MOVE,0));
+
+    /* Backend authority is still initial-scope until backend owners exist. */
+    assert(scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,0,next,0,MS_REMOUNT,0)==-EPERM);
+    assert(scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,0,target,(uintptr_t)user.type,0,0)==-EPERM);
+    assert(scoped_mount_call(owned,&actor,__NR_fsopen,(uintptr_t)user.type,0,0,0,0)==-EPERM);
+    assert(scoped_mount_call(owned,&actor,__NR_fsconfig,0,6,0,0,0)==-EPERM);
+    assert(scoped_mount_call(owned,&actor,__NR_fsmount,0,0,0,0,0)==-EPERM);
+    assert(scoped_mount_call(owned,&actor,__NR_move_mount,0,0,0,0,0)==-EPERM);
+    assert(scoped_mount_call(owned,&actor,LINUX_SYS_UMOUNT2,(uintptr_t)user.root,0,0,0,0)==-EINVAL);
+    assert(scoped_mount_call(owned,&actor,LINUX_SYS_UMOUNT2,(uintptr_t)user.root,MNT_DETACH,0,0,0)==-EINVAL);
+    assert(!scoped_mount_call(owned,&actor,LINUX_SYS_UMOUNT2,next,0,0,0,0));
+    assert(!scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,source,target,0,MS_BIND,0));
+    assert(!scoped_mount_call(owned,&actor,LINUX_SYS_UMOUNT2,target,MNT_DETACH,0,0,0));
+
+    lookup_user_base=lookup_user_bytes=0;
+    vfs_path_put(&actor.fs_paths.cwd);vfs_path_put(&actor.fs_paths.root);
+    vfs_namespace_put(owned);user_namespace_put(owner);
+    assert(!tmpfs_unlink(fs,user.next,true));
+    assert(!tmpfs_unlink(fs,user.target,true));
+    assert(!tmpfs_unlink(fs,user.source,true));
+    puts("PASS mount syscall authority: graph owner, local capabilities, inherited coverage and backend boundary");
 }
 
 /** @brief Exercise the detached tmpfs lifecycle used by systemd credentials. */
@@ -4812,6 +4878,7 @@ int main(int argc,char **argv)
     runtime_proc_mount_api(&ns,&root,fs);
     runtime_attachment_policies(&ns,&root);
     runtime_mount_syscalls(&ns,&root,fs);
+    runtime_mount_user_authority(&ns,&root,fs);
     runtime_file_bind(&ns,&root,fs);
     runtime_recursive_bind(&ns,&root,fs);
     runtime_shared_mounts(&ns,&root);

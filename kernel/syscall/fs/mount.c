@@ -55,6 +55,7 @@ static int mount_bind(struct vfs_namespace *ns,struct task *task,uint64_t source
  * forced/expire operations are unsupported.
  * Only ordinary unmount can wait in sync; both discard redundant lookup refs
  * before detaching. The local path pins the provider across the operation.
+ * Inherited locked coverage returns EINVAL before a provider sync.
  */
 static int mount_unmount(struct vfs_namespace *ns,struct task *task,uint64_t target,uint32_t flags)
 {
@@ -64,6 +65,7 @@ static int mount_unmount(struct vfs_namespace *ns,struct task *task,uint64_t tar
     struct vfs_lookup_result found={0};
     int rc=resolve_user_object_at_flags(ns,task,LINUX_AT_FDCWD,target,false,false,
         flags&UMOUNT_NOFOLLOW ? 0 : VFS_LOOKUP_FOLLOW,&found);
+    if(!rc && vfs_path_mount_locked(&found.path))rc=-LINUX_EINVAL;
     if(!rc && !(flags&MNT_DETACH))rc=vfs_path_sync(&found.path,true,false);
     if(!rc) {
         /* Dropping the redundant path references may drop the scope's graph
@@ -204,7 +206,7 @@ static int mount_backend(struct vfs_namespace *ns,struct task *task,const char *
 
 /** @brief Apply a Linux mount operation using retry-stable actual objects.
  * @param ns Borrowed live namespace under execution ownership.
- * @param task Calling task, required; CAP_SYS_ADMIN checked before user input.
+ * @param task Calling task, required; graph-owner CAP_SYS_ADMIN checked before user input.
  * @param number Linux MOUNT or UMOUNT2 operation number.
  * @param a0 User source/label, or unmount target pointer; ignored for remount
  * and propagation changes.
@@ -217,27 +219,32 @@ static int mount_backend(struct vfs_namespace *ns,struct task *task,const char *
  * @return Zero or negative Linux errno/internal EAGAIN. Text and lookup state
  * remain scope-owned across waits; temporary unscoped allocations are always
  * freed. The resulting graph owns backend lifetime, without target prefixes.
- * The mounted graph is owned by the initial user namespace.
+ * Fresh backends, shared-backend remount and the new mount API additionally
+ * require initial-user CAP_SYS_ADMIN until backend ownership is represented.
  */
 int64_t syscall_mount_control(struct vfs_namespace *ns,struct task *task,uint64_t number,
                                  uint64_t a0,uint64_t a1,uint64_t a2,uint64_t a3,uint64_t a4)
 {
-    if(!task || !(task_initial_capabilities(task)&(1ULL<<CAP_SYS_ADMIN)))return -RELIEFOS_EPERM;
+    if(!task || !task_ns_capable(task,ns ? ns->user_ns : NULL,CAP_SYS_ADMIN))return -RELIEFOS_EPERM;
     if(!ns)return -RELIEFOS_ENOENT;
-    if(number==__NR_fsopen || number==__NR_fsconfig || number==__NR_fsmount || number==__NR_move_mount)
+    if(number==__NR_fsopen || number==__NR_fsconfig || number==__NR_fsmount || number==__NR_move_mount) {
+        if(!task_ns_capable(task,NULL,CAP_SYS_ADMIN))return -RELIEFOS_EPERM;
         return syscall_new_mount_control(ns,task,number,a0,a1,a2,a3,a4);
+    }
     if(number==LINUX_SYS_UMOUNT2)return mount_unmount(ns,task,a0,(uint32_t)a1);
     if(number!=LINUX_SYS_MOUNT)return -RELIEFOS_ENOSYS;
     if((a3&MS_MGC_MSK)==MS_MGC_VAL)a3&=~MS_MGC_MSK;
     a3&=~MS_SILENT;
     if(a3&MS_REMOUNT) {
         if(a3&MS_BIND)return mount_bind_remount(ns,task,a1,a3&~(MS_REMOUNT|MS_BIND));
+        if(!task_ns_capable(task,NULL,CAP_SYS_ADMIN))return -RELIEFOS_EPERM;
         return mount_remount(ns,task,a1,a3&~MS_REMOUNT,a4);
     }
     if(a3&MS_BIND)return a3&~(MS_BIND|MS_REC) ? -RELIEFOS_EOPNOTSUPP :
         mount_bind(ns,task,a0,a1,(a3&MS_REC)!=0);
     if(a3&VFS_PROPAGATION_MASK)return mount_propagation(ns,task,a1,a3);
     if(a3&MS_MOVE)return a3!=MS_MOVE ? -RELIEFOS_EOPNOTSUPP : mount_move(ns,task,a0,a1);
+    if(!task_ns_capable(task,NULL,CAP_SYS_ADMIN))return -RELIEFOS_EPERM;
     const uint64_t supported=MS_RDONLY|MS_NOSUID|MS_NODEV|MS_NOEXEC|MS_SYNCHRONOUS|MS_DIRSYNC|
         MS_NOATIME|MS_NODIRATIME|MS_RELATIME|MS_STRICTATIME|MS_LAZYTIME;
     if(a3&~supported)return -RELIEFOS_EOPNOTSUPP;

@@ -44,6 +44,7 @@ struct vfs_mount {
     void *context;
     struct module *owner;
     uint64_t references,id,policy,peer_group; /* Zero group is not shared. */
+    uint64_t locked_policy; /* Inherited restrictions and exact atime selection. */
     uint64_t staged_peer_group; /* Tentative group of an original mount during MS_MOVE. */
     uint64_t propagation_pins; /* Shared backend lifetime references, not open paths. */
     uint64_t writers; /* Open writable file descriptions on this attachment. */
@@ -51,6 +52,7 @@ struct vfs_mount {
     bool unmount_selected; /* Scratch under the VFS execution writer. */
     bool propagation_copy; /* Receiver can detach beneath an unrelated root cover. */
     bool unbindable; /* Pruned by recursive bind; never a valid bind source. */
+    bool locked_topology; /* This inherited cover cannot be removed independently. */
     bool lazy_detached; /* No namespace edges; retained paths still work. */
     bool exposed_detached; /* Unpublished root explicitly handed to a caller. */
     char *source,*filesystem;

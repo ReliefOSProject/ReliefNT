@@ -231,11 +231,12 @@ bool sched_task_fs_shared_outside_group(const struct task *task);
 /** @brief Detach the caller's CLONE_FS state, optionally cloning its mount graph.
  * @param task Live calling task under execution ownership; required.
  * @param new_namespace True for CLONE_NEWNS (caller checks CAP_SYS_ADMIN).
+ * @param owner Borrowed authority scope for the new graph, ignored for CLONE_FS.
  * @return Zero or the original VFS error with the caller and peers unchanged.
  * Called without scheduler_lock. Installs new path and scalar state before
  * putting old references, which may retire the old mount graph.
  */
-int sched_task_fs_unshare(struct task *task, bool new_namespace);
+int sched_task_fs_unshare(struct task *task, bool new_namespace, struct user_namespace *owner);
 
 /** @brief Install a borrowed mount graph at its current visible root.
  * @param task Live caller under execution ownership, outside scheduler_lock.

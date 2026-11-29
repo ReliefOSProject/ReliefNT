@@ -139,7 +139,8 @@ int64_t syscall_clone3(const struct trap_frame *frame, uint64_t arguments, uint6
  * @return Zero (including a no-op for flags=0), or negative Linux errno.
  * Validate the entire request before preparing or publishing a snapshot.
  * User scope creation requires a single-threaded caller, mapped effective IDs
- * and an unrestricted root. Mount graphs require initial-scope CAP_SYS_ADMIN.
+ * and an unrestricted root. A new mount graph requires current-scope
+ * CAP_SYS_ADMIN, or is owned by the user scope created in the same operation.
  */
 int64_t syscall_unshare(struct task *task, uint64_t flags)
 {
@@ -148,7 +149,7 @@ int64_t syscall_unshare(struct task *task, uint64_t flags)
     if (!task || (flags & ~supported)) return -LINUX_EINVAL;
     if (!flags) return 0;
     bool new_namespace = (flags & CLONE_NEWNS) != 0;
-    if (new_namespace && !(task_initial_capabilities(task) & (1ULL << CAP_SYS_ADMIN))) return -LINUX_EPERM;
     if (flags & CLONE_NEWUSER) return sched_task_user_namespace_unshare(task, new_namespace);
-    return sched_task_fs_unshare(task, new_namespace);
+    if (new_namespace && !task_ns_capable(task, task->user_ns, CAP_SYS_ADMIN)) return -LINUX_EPERM;
+    return sched_task_fs_unshare(task, new_namespace, task->user_ns);
 }

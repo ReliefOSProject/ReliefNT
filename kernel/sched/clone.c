@@ -131,7 +131,8 @@ void sched_vfork_child_done(struct task *child)
  * @param flags Linux clone flags and exit signal. @param tls Requested TLS base.
  * @return Zero or the original clone validation errno; no allocation, locks,
  * user access or state changes occur.
- * Privilege checks for the existing mount graph use initial user namespace capabilities.
+ * A new graph requires current-scope CAP_SYS_ADMIN unless CLONE_NEWUSER
+ * creates its owning scope in the same operation.
  */
 int sched_clone_validate_flags(uint64_t flags,uint64_t tls)
 {
@@ -151,13 +152,13 @@ int sched_clone_validate_flags(uint64_t flags,uint64_t tls)
         if ((flags & CLONE_NEWPID) && (flags & CLONE_THREAD)) return -LINUX_EINVAL;
         const struct task *parent = sched_current_task();
         return (flags & CLONE_NEWUSER) ||
-            (parent && (task_initial_capabilities(parent) & (1ULL << CAP_SYS_ADMIN)))
+            (parent && task_ns_capable(parent, parent->user_ns, CAP_SYS_ADMIN))
             ? -LINUX_EINVAL : -LINUX_EPERM;
     }
     if (flags & ~supported) return -RELIEFOS_ENOSYS;
-    if (flags & CLONE_NEWNS) {
+    if ((flags & CLONE_NEWNS) && !(flags & CLONE_NEWUSER)) {
         const struct task *parent = sched_current_task();
-        if (!parent || !(task_initial_capabilities(parent) & (1ULL << CAP_SYS_ADMIN))) return -LINUX_EPERM;
+        if (!parent || !task_ns_capable(parent, parent->user_ns, CAP_SYS_ADMIN)) return -LINUX_EPERM;
     }
     if ((flags & CLONE_SETTLS) && tls >= RELIEFNT_USER_TLS_LIMIT) return -RELIEFOS_EPERM;
     return 0;
@@ -183,6 +184,8 @@ int sched_clone_validate_flags(uint64_t flags,uint64_t tls)
  * including on early allocation failure.
  * CLONE_NEWUSER stages an empty-map scope outside scheduler_lock and gives the
  * child full local authority. Other children retain the inherited scope.
+ * A new mount graph retains the candidate user scope or the parent's current
+ * scope and locks inherited attachments when its owner changes.
  * Every rollback releases the prepared or installed user namespace reference.
  */
 int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flags,
@@ -227,7 +230,8 @@ int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flag
          * call into providers on failure, so take no scheduler lock or PID. */
         kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
         int rc = flags & CLONE_NEWUSER ? sched_task_user_namespace_create(parent, &user_ns) : 0;
-        if (!rc && (flags & CLONE_NEWNS)) rc = sched_task_fs_snapshot(parent, &snapshot);
+        if (!rc && (flags & CLONE_NEWNS))
+            rc = sched_task_fs_snapshot(parent, user_ns ? user_ns : parent->user_ns, &snapshot);
         if (rc) {
             user_namespace_put(user_ns);
             sched_task_identity_put(identity);

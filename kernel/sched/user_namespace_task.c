@@ -54,7 +54,7 @@ int sched_task_user_namespace_unshare(struct task *task, bool new_mount_namespac
     struct user_namespace *ns = NULL;
     int rc = sched_task_user_namespace_create(task, &ns);
     if (rc) return rc;
-    rc = sched_task_fs_unshare(task, new_mount_namespace);
+    rc = sched_task_fs_unshare(task, new_mount_namespace, ns);
     if (rc) {
         user_namespace_put(ns);
         return rc;

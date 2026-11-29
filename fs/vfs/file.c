@@ -130,6 +130,7 @@ uint64_t vfs_path_mount_flags(const struct vfs_path *path)
  * @param flags Only per-mount bits and optional strictatime selector.
  * @return Zero or negative state/unsupported errno, preserving state on error.
  * A lazily detached attachment keeps its policy until retirement.
+ * Inherited policy-lock changes return EPERM before publication.
  * Pure execution-owned publication, no callbacks/allocation/ownership change.
  */
 int vfs_mount_set_flags(struct vfs_mount *mount,uint64_t flags)
@@ -137,7 +138,9 @@ int vfs_mount_set_flags(struct vfs_mount *mount,uint64_t flags)
     if(!mount || !mount->references)return -EINVAL;
     if(mount->ns || mount->point.mount || mount->lazy_detached || mount->exposed_detached)return -EBUSY;
     if(flags&~(VFS_MOUNT_POLICY_MASK|MS_STRICTATIME))return -EOPNOTSUPP;
-    mount->policy=vfs_policy_bits(flags);return 0;
+    uint64_t policy=vfs_policy_bits(flags);
+    if((policy^mount->policy)&mount->locked_policy)return -EPERM;
+    mount->policy=policy;return 0;
 }
 
 /** @brief Change only the exact attached root's policy for MS_BIND|MS_REMOUNT.
@@ -148,6 +151,7 @@ int vfs_mount_set_flags(struct vfs_mount *mount,uint64_t flags)
  * or EBUSY for a readonly transition with local writers. Validation and
  * policy publication are serialized by execution ownership, with no backend
  * reconfiguration. Omitted atime flags preserve the attachment's selection.
+ * Inherited restriction or atime-lock changes return EPERM before mutation.
  */
 int vfs_path_bind_remount(const struct vfs_path *path,uint64_t flags)
 {
@@ -159,6 +163,7 @@ int vfs_path_bind_remount(const struct vfs_path *path,uint64_t flags)
     else if(flags&MS_NOATIME)flags&=~MS_RELATIME;
     else flags|=MS_RELATIME;
     uint64_t policy=vfs_policy_bits(flags);
+    if((policy^mount->policy)&mount->locked_policy)return -EPERM;
     if(mount->writers && (policy&MS_RDONLY) && !(vfs_path_mount_flags(path)&MS_RDONLY))return -EBUSY;
     mount->policy=policy;
     vfs_namespace_changed(mount->ns);
@@ -168,10 +173,12 @@ int vfs_path_bind_remount(const struct vfs_path *path,uint64_t flags)
 /** @brief Reconfigure the selected attachment after shared backend preparation.
  * @param path Borrowed attached or exposed unpublished filesystem root.
  * @param flags Requested supported MS flags; omitted atime preserves old bits.
+ * @param options Optional copied filesystem-specific configuration.
  * @return Zero or input/unsupported/readonly/backend errno. Failed preparation
  * leaves mount policy unchanged. Execution ownership required; no graph/module
  * lock spans the optional shared-policy callback. Strictatime clears noatime
  * and relatime. All other attachment policy changes affect this mount alone.
+ * Inherited lock violations return EPERM before any backend callback.
  */
 static int vfs_remount(const struct vfs_path *path,uint64_t flags,const char *options)
 {
@@ -182,6 +189,7 @@ static int vfs_remount(const struct vfs_path *path,uint64_t flags,const char *op
     const uint64_t atime=MS_NOATIME|MS_NODIRATIME|MS_RELATIME;
     uint64_t policy=vfs_policy_bits(flags),shared=flags&VFS_SUPER_POLICY_MASK;
     if(!(flags&(atime|MS_STRICTATIME)))policy|=mount->policy&atime;
+    if((policy^mount->policy)&mount->locked_policy)return -EPERM;
     int rc=0;
     if(mount->ops->remount_options)
         rc=mount->ops->remount_options(mount->context,shared,options);

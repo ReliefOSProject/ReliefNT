@@ -299,6 +299,21 @@ static void check_user_namespaces(struct task *parent, struct task *child,
         assert(user_namespace_id_to_kernel(child->user_ns, true, 0) == 100);
         retire_child(child);
         assert(parent->groups->references == 1 && live_pages() == pages);
+
+        uint64_t mount_id = next_mount_id;
+        unpublished_child = child;
+        mount_budget = 1;
+        assert(clone_namespace(parent, user, versioned, flags | CLONE_NEWNS) == -LINUX_ENOMEM);
+        mount_budget = -1;
+        assert(!child->pid && !child->user_ns && next_mount_id == mount_id);
+        assert(sched_task_namespace(parent) == mount_ns && parent->groups->references == 1);
+        assert(clone_namespace(parent, user, versioned, flags | CLONE_NEWNS) > 0);
+        assert_user_scope(child, NULL);
+        assert(sched_task_namespace(child)->user_ns == child->user_ns);
+        assert(child->user_ns->references == 2);
+        assert(vfs_path_mount_locked(&sched_task_paths(child)->root));
+        retire_child(child);
+        assert(live_pages() == pages && parent->groups->references == 1);
     }
 
     /* NEWUSER implies FS separation, but a live thread still prevents unshare. */
@@ -330,9 +345,16 @@ static void check_user_namespaces(struct task *parent, struct task *child,
     assert(syscall_unshare(parent, CLONE_NEWUSER) == -LINUX_EPERM);
     write_user_control(parent, scope, USER_NAMESPACE_SETGROUPS, "deny\n");
     write_user_control(parent, scope, USER_NAMESPACE_GID_MAP, "0 100 1\n");
-    assert(!syscall_unshare(parent, CLONE_NEWUSER | CLONE_THREAD));
+    unpublished_child = child;
+    mount_budget = 1;
+    assert(syscall_unshare(parent, CLONE_NEWUSER | CLONE_NEWNS) == -LINUX_ENOMEM);
+    mount_budget = -1;
+    assert(parent->user_ns == scope && sched_task_namespace(parent) == mount_ns);
+    assert(scope->references == 1);
+    assert(!syscall_unshare(parent, CLONE_NEWUSER | CLONE_NEWNS | CLONE_THREAD));
     assert_user_scope(parent, scope);
     assert(scope->references == 1 && parent->user_ns->setgroups_denied);
+    assert(sched_task_namespace(parent)->user_ns == parent->user_ns && parent->user_ns->references == 2);
     user_namespace_put(parent->user_ns);
     parent->user_ns = NULL;
     sched_task_fs_release(&sibling);
@@ -426,6 +448,39 @@ static void check_user_setns(struct task *task, struct task *thread)
     task->user_ns = NULL;
     user_namespace_put(descendant);
     puts("PASS user namespace setns ownership, scope reset, thread/FS rejection and handle lifetime");
+}
+
+/** @brief Require both local join capabilities and authority over the graph owner. */
+static void check_mount_user_setns(struct task *task)
+{
+    struct user_namespace *owner = NULL;
+    assert(!user_namespace_create(task, &owner));
+    struct vfs_namespace *old = sched_task_namespace(task), *target = NULL;
+    assert(!vfs_namespace_clone_owned(old, owner, NULL, NULL, &target));
+    assert(!nsfs_create_path(old, &ordinary_file.path_ref));
+    assert(!nsfs_create_path(target, &handle_file.path_ref));
+    vfs_namespace_put(target);
+    task->user_ns = owner;
+    assert(owner->references == 2);
+    assert(syscall_setns(task, 4, CLONE_NEWNS) == -LINUX_EPERM);
+    const uint64_t admin = UINT64_C(1) << CAP_SYS_ADMIN, chroot = UINT64_C(1) << CAP_SYS_CHROOT;
+    const uint64_t denied[] = {0, admin, chroot};
+    for (unsigned i = 0; i < sizeof(denied) / sizeof(denied[0]); ++i) {
+        task->cap_effective = denied[i];
+        assert(syscall_setns(task, 3, CLONE_NEWNS) == -LINUX_EPERM);
+        assert(sched_task_namespace(task) == old);
+    }
+    task->cap_effective = admin | chroot;
+    assert(!syscall_setns(task, 3, CLONE_NEWNS));
+    assert(sched_task_namespace(task) == target && target->user_ns == owner);
+    assert(!syscall_unshare(task, CLONE_NEWNS));
+    assert(sched_task_namespace(task) != target && sched_task_namespace(task)->user_ns == owner);
+    vfs_path_put(&ordinary_file.path_ref);
+    vfs_path_put(&handle_file.path_ref);
+    assert(owner->references == 2);
+    task->user_ns = NULL;
+    user_namespace_put(owner);
+    puts("PASS mount namespace user ownership, local unshare and scoped setns authority");
 }
 
 int main(void)
@@ -525,7 +580,10 @@ int main(void)
     assert(!user_namespace_create(parent, &user_scope));
     parent->user_ns = user_scope;
     for (unsigned versioned = 0; versioned < 2; ++versioned) {
-        assert(clone_namespace(parent, user, versioned, CLONE_NEWNS) == -LINUX_EPERM);
+        assert(clone_namespace(parent, user, versioned, CLONE_NEWNS) > 0);
+        assert_snapshot(child, parent);
+        assert(sched_task_namespace(child)->user_ns == user_scope && user_scope->references == 3);
+        retire_child(child);
         assert(clone_namespace(parent, user, versioned, 0) > 0);
         assert(child->user_ns == user_scope && user_scope->references == 2);
         task_clear_identity(child);
@@ -542,11 +600,15 @@ int main(void)
     check_setns(parent);
     check_user_namespaces(parent, child, user);
     check_user_setns(parent, child);
+    check_mount_user_setns(parent);
     sched_task_fs_release(parent);
-    vfs_reclaim_mounts(16);
+    /* Retiring nsfs captures can enqueue their graphs and backing mounts. */
+    while (vfs_reclaim_mounts(16)) {}
     assert(!vfs_namespace_destroy(&ns) && !fs_backend_pins);
     address_space_destroy(sched_task_as(parent));
-    assert(!live_pages() && !writable_aliases && !vfs_reclaim_pending());
+    assert(!live_pages());
+    assert(!writable_aliases);
+    assert(!vfs_reclaim_pending());
     current_task[0] = NULL;
     current_pid[0] = 0;
     tasks = NULL;

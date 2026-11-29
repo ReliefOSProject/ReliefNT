@@ -25,6 +25,7 @@ with tempfile.TemporaryDirectory(prefix='futimens-', dir=TMP) as directory:
                 'fs/security/access.c', 'kernel/syscall/fs/path.c', 'kernel/syscall/fs/lookup_state.c',
                 'kernel/syscall/fd/descriptor.c', 'kernel/device/character.c', 'kernel/syscall/io/vector.c', 'kernel/syscall/fd/pty_descriptor.c',
                 'kernel/sched/tables.c', 'kernel/device/mapping.c', 'kernel/sched/fs.c',
+                'kernel/sched/user_namespace.c',
             ]
         subprocess.run(['clang', '-std=c11', *flags, f'tools/tests/{name}.c', *sources, '-o', str(binary)],
                        cwd=ROOT, env={**os.environ, 'TMPDIR': str(TMP)}, check=True)
