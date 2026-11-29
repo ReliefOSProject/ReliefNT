@@ -38,6 +38,9 @@ msgstr ""
 msgid "配置归属"
 msgstr "Configuration Ownership"
 
+msgid "隐藏配置 ``CONFIG_BLK_DEV_INITRD`` 始终启用并构建内存根加载器。 加载器接受名为 ``initramfs`` 的 Multiboot 模块，内容为未压缩的 newc 或 crc CPIO 归档。生成 initramfs 时必须选择未压缩格式。"
+msgstr "The hidden ``CONFIG_BLK_DEV_INITRD`` setting is always enabled and builds the memory-root loader. The loader accepts a Multiboot module named ``initramfs`` containing an uncompressed newc or crc CPIO archive. Generate initramfs images in the uncompressed format."
+
 msgid ""
 "Kconfig 只提供内核实际消费的选项。生产 defconfig 默认将驱动内建， 已完成生命周期支持的部件可选择 m，构建为针对 ReliefNT 的原生 .ko。 调度、内存、VFS "
 "和启动基础保持内置；具体边界见 :doc:`../core-api/drivers`。 模块开发测试默认关闭；模块构建和 prepared SDK 见 :doc:`modules`。 编译策略仍由"

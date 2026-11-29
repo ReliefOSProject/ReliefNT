@@ -26,6 +26,10 @@ Kconfig 只提供内核实际消费的选项。生产 defconfig 默认将驱动�
 编译策略仍由 PROFILE=debug|release 控制，工具链、版本后缀和
 SOURCE_DATE_EPOCH 使用独立 Make 参数。
 
+隐藏配置 ``CONFIG_BLK_DEV_INITRD`` 始终启用并构建内存根加载器。
+加载器接受名为 ``initramfs`` 的 Multiboot 模块，内容为未压缩的
+newc 或 crc CPIO 归档。生成 initramfs 时必须选择未压缩格式。
+
 应用、系统镜像、激活策略和 QEMU 参数只属于 ReliefOS 主仓，内核不 source
 主仓 Kconfig。从旧输出复制配置后运行 olddefconfig，会由原版 conf 移除外来符号。
 ``make test-kconfig`` 使用隔离输出验证该边界与重复同步的稳定性，并属于默认 test。
