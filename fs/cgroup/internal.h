@@ -16,6 +16,8 @@ enum cgroup_file {
     CG_PIDS_MAX, CG_PIDS_CURRENT, CG_PIDS_PEAK, CG_PIDS_EVENTS, CG_PIDS_LOCAL, CG_FILE_COUNT,
 };
 
+struct cgroup_control_metadata;
+
 /* Topology/index and VFS operations require the execution writer. All task
  * membership, counters, controller state, refs and pending bits are also
  * serialized by scheduler_lock, including updates from remote task exit. */
@@ -26,6 +28,8 @@ struct cgroup {
     uint16_t path_length, depth, pending;
     bool linked, subtree_pids, queued;
     struct reliefos_permissions mode;
+    struct cgroup_control_metadata *metadata;
+    uint32_t control_uid, control_gid, pids_uid, pids_gid;
     char name[];
 };
 
@@ -45,8 +49,14 @@ void cgroup_get_locked(struct cgroup *group);
 void cgroup_put_locked(struct cgroup *group);
 /** @brief Test controller availability while holding scheduler_lock. */
 bool cgroup_pids_enabled(const struct cgroup *group);
-/** @brief Switch child controller visibility atomically with fork admission. */
-int cgroup_set_subtree_locked(struct cgroup *group, bool enabled);
+/** @brief Switch child controller visibility atomically with fork admission.
+ * @param group Borrowed live group under scheduler_lock.
+ * @param enabled Whether to enable pids in its children.
+ * @param uid Filesystem UID assigned to newly published pids controls.
+ * @param gid Filesystem GID assigned to newly published pids controls.
+ * @return Zero or negative errno without a partial controller change.
+ */
+int cgroup_set_subtree_locked(struct cgroup *group, bool enabled, uint32_t uid, uint32_t gid);
 /** @brief Move the live thread group identified by PID or TID under scheduler_lock. */
 int cgroup_move_locked(struct cgroup *destination, uint32_t pid);
 /** @brief Identify a live, published user thread in the locked task table. */

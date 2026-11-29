@@ -232,6 +232,9 @@ msgstr ""
 "An administrator can create a group with ``mkdir`` and remove a non-root "
 "group with no live tasks or children using ``rmdir``."
 
+msgid "控制组目录与每个控制文件分别保存所有者、组和权限位。通过标准 ``chmod``/``chown`` 变更某个 inode 不会影响同组的其他 inode；只读挂载 拒绝变更。控制器停用并重新启用时生成新的控制文件，旧文件的权限不会继承。 可写操作仍须有内核实现，且修改层级或控制值仍要求 ``CAP_SYS_ADMIN``。"
+msgstr "A cgroup directory and each control file keep independent ownership and mode bits. Standard ``chmod`` and ``chown`` affect only the selected inode; read-only mounts reject changes. Disabling and re-enabling a controller creates new control files without inheriting old permissions. A write operation must still be implemented by the kernel, and hierarchy or control-value changes still require ``CAP_SYS_ADMIN``."
+
 msgid "成员与事件"
 msgstr "Membership and events"
 

@@ -2905,6 +2905,47 @@ static void cgroup_expect_event(struct fsnotify_instance *instance,int wd,uint32
     fsnotify_pop(instance);
 }
 
+/** @brief Change a delegated directory and its controls through normal DAC. */
+static void cgroup_control_metadata(struct task *actor,const struct vfs_path *group,
+                                    const struct vfs_path *alias)
+{
+    struct task delegate={.kind=TASK_KIND_USER,.fsuid=1500,.fsgid=1500};
+    struct task outsider={.kind=TASK_KIND_USER,.fsuid=1501,.fsgid=1501};
+    struct vfs_path procs={0},procs_ro={0},events={0},subtree={0},pids={0};
+    struct linux_stat_abi stat;
+    assert(!vfs_path_lookup_child(group,"cgroup.procs",&procs));
+    assert(!vfs_path_lookup_child(alias,"cgroup.procs",&procs_ro));
+    assert(!vfs_path_lookup_child(group,"cgroup.events",&events));
+    assert(!vfs_path_lookup_child(group,"cgroup.subtree_control",&subtree));
+    assert(!vfs_path_lookup_child(group,"pids.max",&pids));
+
+    actor->cap_effective|=(1ULL<<CAP_CHOWN)|(1ULL<<CAP_FOWNER);
+    assert(!fs_permissions_chown_path(actor,group,1500,1500));
+    assert(!vfs_path_stat(&pids,&stat) && stat.st_uid==0 && stat.st_gid==0);
+    assert(!vfs_path_stat(&procs,&stat) && stat.st_uid==0 && stat.st_gid==0);
+    assert(!fs_permissions_chown_path(actor,&procs,1500,1500));
+    assert(!fs_permissions_chown_path(actor,&events,1500,1500));
+    assert(!fs_permissions_chown_path(actor,&subtree,1500,1500));
+    assert(!vfs_path_stat(&procs_ro,&stat) && stat.st_uid==1500 && stat.st_gid==1500);
+    assert(!vfs_path_stat(&events,&stat) && stat.st_mode==(LINUX_S_IFREG|0444));
+    assert(!vfs_path_stat(&pids,&stat) && stat.st_uid==0 && stat.st_gid==0);
+    assert(!fs_permissions_check_path(&delegate,&procs,FS_ACCESS_WRITE,false));
+    assert(fs_permissions_check_path(&delegate,&pids,FS_ACCESS_WRITE,false)==-EACCES);
+    assert(fs_permissions_chmod_path(&outsider,&procs,0666)==-EPERM);
+    assert(fs_permissions_chmod_path(&delegate,&procs_ro,0666)==-EROFS);
+    assert(fs_permissions_chown_path(&delegate,&procs,1501,UINT32_MAX)==-EPERM);
+    assert(!fs_permissions_chmod_path(&delegate,&procs,0000));
+    assert(!vfs_path_stat(&procs_ro,&stat) && stat.st_mode==LINUX_S_IFREG);
+    assert(!vfs_path_stat(&subtree,&stat) && stat.st_mode==(LINUX_S_IFREG|0644));
+    assert(!fs_permissions_chown_path(actor,&pids,1500,1500));
+    assert(!vfs_path_stat(&pids,&stat) && stat.st_uid==1500 && stat.st_gid==1500);
+    actor->cap_effective=1ULL<<CAP_SYS_ADMIN;
+
+    vfs_path_put(&pids);vfs_path_put(&subtree);vfs_path_put(&events);
+    vfs_path_put(&procs_ro);vfs_path_put(&procs);
+    puts("PASS cgroup control metadata: exact inode ownership and mode, readonly and DAC");
+}
+
 /** @brief Exercise cgroup attachments, generated controls, migration and inode lifetime. */
 static void cgroup_mount_syscalls(struct vfs_namespace *ns,const struct vfs_path *root)
 {
@@ -2949,6 +2990,7 @@ static void cgroup_mount_syscalls(struct vfs_namespace *ns,const struct vfs_path
     cgroup_write_text(&rw,"cgroup.subtree_control","+pids\n",0);
     assert(!vfs_path_lookup_child(&alias,"pids.max",&old));
     assert(!vfs_path_lookup_child(&alias,"cgroup.events",&events));
+    cgroup_control_metadata(&actor,&group,&alias);
     struct fsnotify_instance *watch=NULL;
     struct fsnotify_key key;
     assert(!fsnotify_create(0,NULL,NULL,&watch));
@@ -2984,6 +3026,7 @@ static void cgroup_mount_syscalls(struct vfs_namespace *ns,const struct vfs_path
     cgroup_check_text(&alias,"pids.max","max\n");
     assert(!vfs_path_lookup_child(&alias,"pids.max",&fresh));
     assert(!vfs_path_stat(&old,&a) && !a.st_nlink && !vfs_path_stat(&fresh,&b) && a.st_ino!=b.st_ino);
+    assert(b.st_uid==0 && b.st_gid==0 && b.st_mode==(LINUX_S_IFREG|0644));
     char byte;uint32_t count=0;
     assert(vfs_path_read(&old,0,&byte,1,&count)==-ENODEV && !count);
     assert(vfs_path_write(&old,0,"0",1,&count)==-EROFS && !count);

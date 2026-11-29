@@ -67,7 +67,8 @@ int cgroup_mkdir(struct cgroup *parent, const char *name, const struct reliefos_
     struct cgroup *g = kernel_malloc(sizeof(*g) + n + 1);
     if (!g) return -ENOMEM;
     *g = (struct cgroup){.parent=parent,.refs=1,.linked=true,.limit=CGROUP_PIDS_UNLIMITED,
-        .mode={mode->mode & 0777u,mode->uid,mode->gid},.id=++last_id,
+        .mode={mode->mode & 07777u,mode->uid,mode->gid},.id=++last_id,
+        .control_uid=mode->uid,.control_gid=mode->gid,.pids_uid=mode->uid,.pids_gid=mode->gid,
         .path_length=(uint16_t)(parent->path_length+1+n),.depth=(uint16_t)(parent->depth+1)};
     __builtin_memcpy(g->name, name, n+1);
     uint64_t flags;
@@ -108,8 +109,8 @@ int cgroup_rmdir(struct cgroup *g)
 bool cgroup_pids_enabled(const struct cgroup *g)
 { return g->parent && g->parent->subtree_pids; }
 
-/** @brief Change the state of all direct pids children in one locked transaction. */
-int cgroup_set_subtree_locked(struct cgroup *g, bool enabled)
+/** @copydoc cgroup_set_subtree_locked */
+int cgroup_set_subtree_locked(struct cgroup *g, bool enabled, uint32_t uid, uint32_t gid)
 {
     if (g->subtree_pids == enabled) return 0;
     if (enabled && g->parent && !cgroup_pids_enabled(g)) return -ENOENT;
@@ -122,6 +123,10 @@ int cgroup_set_subtree_locked(struct cgroup *g, bool enabled)
         child->limit = CGROUP_PIDS_UNLIMITED;
         child->events = child->local_events = 0;
         child->peak = child->charged;
+        if (enabled) {
+            child->pids_uid = uid;
+            child->pids_gid = gid;
+        }
     }
     if (enabled) ++g->pids_epoch;
     g->subtree_pids = enabled;

@@ -12,6 +12,17 @@
 #define CGROUP_COMMAND_MAX 4095u
 _Static_assert(CG_FILE_COUNT <= (1u << CGROUP_FILE_SHIFT), "cgroup inode file bits");
 
+/* Exact control-inode metadata survives dentry churn and controller retirement
+ * while pinned. Unmodified, unpinned controls can use their creation defaults. */
+struct cgroup_control_metadata {
+    struct cgroup_control_metadata *next;
+    struct cgroup *group;
+    uint64_t key;
+    uint32_t pins;
+    bool changed;
+    struct reliefos_permissions mode;
+};
+
 static const struct vfs_backend_ops cgroup_ops;
 static const struct cgroup_control {
     const char *name;
@@ -82,28 +93,84 @@ static int cgroup_lookup(void *context, const struct storage_node *parent, const
     return -ENOENT;
 }
 
-/** @brief Pin the actual group for one dentry or control file. */
+/** @brief Find the shared metadata slot of an exact control incarnation.
+ * @param group Live group under execution ownership.
+ * @param key Immutable cgroup inode key. @return Borrowed list slot.
+ */
+static struct cgroup_control_metadata **cgroup_metadata_slot(struct cgroup *group, uint64_t key)
+{
+    struct cgroup_control_metadata **slot = &group->metadata;
+    while (*slot && (*slot)->key != key) slot = &(*slot)->next;
+    return slot;
+}
+
+/** @brief Compute an unmodified control's original metadata.
+ * @param group Borrowed live group. @param file Live control selector.
+ * @return Default mode and publication-time owner, not directory ownership.
+ */
+static struct reliefos_permissions cgroup_control_default(const struct cgroup *group,
+                                                          enum cgroup_file file)
+{
+    return (struct reliefos_permissions){controls[file].writable ? 0644u : 0444u,
+        file < CG_PIDS_MAX ? group->control_uid : group->pids_uid,
+        file < CG_PIDS_MAX ? group->control_gid : group->pids_gid};
+}
+
+/** @brief Pin the group and, for controls, shared exact-inode metadata. */
 static int cgroup_retain(void *context, const struct storage_node *node, void **pin)
 {
     (void)context;
     *pin = NULL;
     struct cgroup *g = cgroup_find(node->first_cluster);
     if (!node_live(g, node)) return -ENOENT;
+    enum cgroup_file file = node_file(node);
+    if (file == CG_DIR) *pin = g;
+    else {
+        struct cgroup_control_metadata **slot = cgroup_metadata_slot(g, node->entry_id);
+        if (!*slot) {
+            struct cgroup_control_metadata *meta = kernel_malloc(sizeof(*meta));
+            if (!meta) return -ENOMEM;
+            *meta = (struct cgroup_control_metadata){.group=g,.key=node->entry_id,
+                .mode=cgroup_control_default(g, file)};
+            *slot = meta;
+        }
+        ++(*slot)->pins;
+        *pin = *slot;
+    }
     uint64_t flags;
     kernel_spin_lock_irqsave(&scheduler_lock, &flags);
     cgroup_get_locked(g);
     kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
-    *pin = g;
     return 0;
 }
 
-/** @brief Release the inode pin independently of its current name and visibility. */
+/** @brief Free metadata once neither a live override nor an inode pin needs it.
+ * @param group Owning group under execution ownership. @param node Exact key.
+ * @param meta Borrowed record, whose storage may be freed before return.
+ */
+static void cgroup_metadata_drop(struct cgroup *group, const struct storage_node *node,
+                                  struct cgroup_control_metadata *meta)
+{
+    if (meta->pins || (meta->changed && node_live(group, node))) return;
+    struct cgroup_control_metadata **slot = cgroup_metadata_slot(group, meta->key);
+    *slot = meta->next;
+    kernel_free(meta);
+}
+
+/** @brief Release the inode and metadata pins independent of the live name. */
 static void cgroup_release(void *context, const struct storage_node *node, void *pin)
 {
-    (void)context; (void)node;
+    (void)context;
+    struct cgroup *group = pin;
+    if (node_file(node) != CG_DIR) {
+        struct cgroup_control_metadata *meta = pin;
+        group = meta->group;
+        --meta->pins;
+        cgroup_metadata_drop(group, node, meta);
+    }
     uint64_t flags;
     kernel_spin_lock_irqsave(&scheduler_lock, &flags);
-    cgroup_put_locked(pin);
+    cgroup_put_locked(group);
     kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
     cgroup2_kick();
 }
@@ -120,13 +187,21 @@ static bool cgroup_admin(void)
 }
 
 /** @brief Return directory or control metadata for a retained inode key. */
-static struct reliefos_permissions cgroup_mode(const struct cgroup *g, enum cgroup_file file)
+static struct reliefos_permissions cgroup_mode(struct cgroup *group, const struct storage_node *node)
 {
-    if (file == CG_DIR) return g->mode;
-    return (struct reliefos_permissions){controls[file].writable ? 0644u : 0444u, g->mode.uid, g->mode.gid};
+    enum cgroup_file file = node_file(node);
+    if (file == CG_DIR) return group->mode;
+    struct cgroup_control_metadata *meta = *cgroup_metadata_slot(group, node->entry_id);
+    return meta ? meta->mode : cgroup_control_default(group, file);
 }
 
-/** @brief Expose DAC metadata and allow only privileged directory attribute changes. */
+/** @brief Read or persist the exact live inode's VFS-authorized DAC metadata.
+ * @param context Shared hierarchy context. @param path Pinned directory or control.
+ * @param value Receives metadata, or supplies the already authorized change.
+ * @param write True to update metadata. @return Zero, ENODEV or EROFS.
+ * Directory updates never affect control inodes, and changing a control's
+ * attributes does not change its supported operations.
+ */
 static int cgroup_permissions(void *context, const struct vfs_path *path,
                               struct reliefos_permissions *value, bool write)
 {
@@ -135,10 +210,17 @@ static int cgroup_permissions(void *context, const struct vfs_path *path,
     struct cgroup *g = cgroup_find(node->first_cluster);
     if (!node_live(g, node)) return -ENODEV;
     enum cgroup_file file = node_file(node);
-    if (!write) { *value = cgroup_mode(g, file); return 0; }
+    if (!write) { *value = cgroup_mode(g, node); return 0; }
     if (vfs_path_mount_flags(path) & MS_RDONLY) return -EROFS;
-    if (file != CG_DIR || !cgroup_admin()) return -EPERM;
-    g->mode = (struct reliefos_permissions){value->mode & 0777u, value->uid, value->gid};
+    struct reliefos_permissions mode = {value->mode & 07777u, value->uid, value->gid};
+    if (file == CG_DIR) g->mode = mode;
+    else {
+        /* A retained path has already materialized the exact inode record. */
+        struct cgroup_control_metadata *meta = *cgroup_metadata_slot(g, node->entry_id);
+        if (!meta) return -ENODEV;
+        meta->mode = mode;
+        meta->changed = true;
+    }
     return 0;
 }
 
@@ -147,10 +229,10 @@ static int cgroup_stat(void *context, const struct vfs_path *path, struct linux_
 {
     (void)context;
     const struct storage_node *node = vfs_path_node(path);
-    const struct cgroup *g = cgroup_find(node->first_cluster);
+    struct cgroup *g = cgroup_find(node->first_cluster);
     enum cgroup_file file = node_file(node);
     if (!g || file >= CG_FILE_COUNT) return -ENOENT;
-    struct reliefos_permissions mode = cgroup_mode(g, file);
+    struct reliefos_permissions mode = cgroup_mode(g, node);
     uint64_t links = 0;
     if (node_live(g, node)) {
         links = file == CG_DIR ? 2 : 1;
@@ -187,13 +269,18 @@ static int cgroup_create(void *context, const struct storage_node *parent, const
     return pin ? cgroup_retain(context, out, pin) : 0;
 }
 
-/** @brief Retire the weak watches of every file in a removed controller incarnation. */
-static void cgroup_remove_files(const struct cgroup *g, enum cgroup_file first, uint32_t epoch)
+/** @brief Retire watches and unpinned metadata for removed control incarnations.
+ * @param g Owning group. @param first First retired selector.
+ * @param epoch Controller generation at removal, before re-publication.
+ */
+static void cgroup_remove_files(struct cgroup *g, enum cgroup_file first, uint32_t epoch)
 {
-    if (!fsnotify_has_watches()) return;
+    bool watches = fsnotify_has_watches();
     for (enum cgroup_file file = first; file < CG_FILE_COUNT; ++file) {
         struct storage_node key = cgroup_node(g, file, epoch);
-        cgroup_notify(&key, true);
+        struct cgroup_control_metadata *meta = *cgroup_metadata_slot(g, key.entry_id);
+        if (meta) cgroup_metadata_drop(g, &key, meta);
+        if (watches) cgroup_notify(&key, true);
     }
 }
 
@@ -437,13 +524,16 @@ static int cgroup_write(void *context, struct storage_node *node, uint64_t offse
     uint64_t flags;
     kernel_spin_lock_irqsave(&scheduler_lock, &flags);
     uint32_t retired_epoch = !enable && g->subtree_pids ? g->pids_epoch : 0;
-    if (file == CG_SUBTREE && enable >= 0) rc = cgroup_set_subtree_locked(g, enable);
+    if (file == CG_SUBTREE && enable >= 0) {
+        const struct task *caller = sched_current_task();
+        rc = cgroup_set_subtree_locked(g, enable, caller ? caller->fsuid : 0, caller ? caller->fsgid : 0);
+    }
     else if (file == CG_PROCS) rc = cgroup_move_locked(g, value);
     else if (file == CG_PIDS_MAX) g->limit = limit;
     kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
     if (rc) return rc;
     if (retired_epoch)
-        for (const struct cgroup *child = g->children; child; child = child->sibling)
+        for (struct cgroup *child = g->children; child; child = child->sibling)
             cgroup_remove_files(child, CG_PIDS_MAX, retired_epoch);
     cgroup2_kick();
     *written = length;
