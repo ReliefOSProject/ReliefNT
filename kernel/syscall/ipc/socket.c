@@ -131,6 +131,7 @@ struct unix_socket {
     uint32_t passcred;
     uint32_t receive_lowwater;
     bool bound;
+    bool reuse_address; /* Socket option state; UNIX names remain exclusive. */
     uint32_t unaccepted;
     uint64_t receive_timeout;
     uint64_t send_timeout;
@@ -2989,6 +2990,8 @@ static int64_t unix_socket_dispatch(uint64_t number, uint64_t a0, uint64_t a1,
  * @note SO_*TIMEO uses scheduler ticks, rounds positive values up, maps an
  * all-zero timeval to an infinite wait, and maps negative seconds to an
  * immediate timeout that getsockopt reports as (0, 0).
+ * SO_REUSEADDR records a boolean without changing name ownership or being
+ * inherited by accepted sockets.
  */
 static int unix_socket_option(struct unix_socket *socket, bool setting, int level,
                                int option, uint64_t address, uint64_t length)
@@ -3023,13 +3026,16 @@ static int unix_socket_option(struct unix_socket *socket, bool setting, int leve
             else socket->send_timeout = ticks;
             return 0;
         }
-        if (option != SO_PASSCRED && option != SO_RCVLOWAT) return -LINUX_ENOPROTOOPT;
-        if (length < sizeof(int32_t)) return -RELIEFOS_EINVAL;
+        if (option != SO_PASSCRED && option != SO_RCVLOWAT && option != SO_REUSEADDR)
+            return -LINUX_ENOPROTOOPT;
+        if ((uint32_t)length < sizeof(int32_t)) return -RELIEFOS_EINVAL;
         int prep=socket_user_prepare(sched_current_task(),address,sizeof(int32_t),false);
         if(prep)return prep;
         if (!user_range_ok(address, sizeof(int32_t))) return -RELIEFOS_EFAULT;
-        int32_t value = *(const int32_t *)(uintptr_t)address;
+        int32_t value;
+        __builtin_memcpy(&value, (const void *)(uintptr_t)address, sizeof(value));
         if (option == SO_PASSCRED) socket->passcred = value != 0;
+        else if (option == SO_REUSEADDR) socket->reuse_address = value != 0;
         else socket->receive_lowwater = value < 0 ? INT32_MAX : value ? (uint32_t)value : 1;
         return 0;
     }
@@ -3051,6 +3057,7 @@ static int unix_socket_option(struct unix_socket *socket, bool setting, int leve
     case SO_TYPE: value = (int32_t)socket->type; break;
     case SO_ERROR: value = socket->error; socket->error = 0; break;
     case SO_PASSCRED: value = (int32_t)socket->passcred; break;
+    case SO_REUSEADDR: value = socket->reuse_address; break;
     case SO_RCVLOWAT: value = (int32_t)socket->receive_lowwater; break;
     case SO_SNDLOWAT: value = 1; break;
     case SO_ACCEPTCONN: value = socket->state == UNIX_SOCKET_LISTEN; break;

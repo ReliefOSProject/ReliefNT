@@ -109,6 +109,11 @@ TCP 的 ``recvfrom/recvmsg`` 支持 ``MSG_PEEK``：重复预读保留相同的�
 或把短读冒充所请求的完整语义。UDP、packet 和 UNIX 的标志支持由各协议处理。
 标志定义参见 `POSIX socket 头文件 <https://pubs.opengroup.org/onlinepubs/9799919799.2024edition/basedefs/sys_socket.h.html>`_。
 
+``AF_UNIX`` 和 ``AF_NETLINK`` 的 ``SOL_SOCKET/SO_REUSEADDR`` 使用原生 32 位
+整数，默认读回 0；设置非零值后读回 1，设置 0 清除。该状态不改变地址绑定规则：
+UNIX 地址和同协议内的 netlink 端口仍不能重复绑定。UNIX 的 ``accept`` 不继承
+监听端的该选项；netlink 的组成员资格、权限和过滤不受影响。
+
 TCP 的 ``setsockopt/getsockopt(SOL_TCP, TCP_NODELAY)`` 接受原生整数标志，
 默认关闭并由监听套接字传给新连接。关闭时，尚有未确认数据的小段等待确认或
 完整 MSS 后发送；启用时立即尝试发送已排队的小段，仍遵守对端窗口、拥塞窗口

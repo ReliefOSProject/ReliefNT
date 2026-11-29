@@ -171,8 +171,44 @@ static void check_dump_boundaries(int fd)
     assert(nl_socket(&files[fd])->queued_bytes==0);
 }
 
+/** @brief Verify SO_REUSEADDR state without changing netlink port exclusivity. */
+static void check_netlink_reuseaddr(void)
+{
+    const int protocols[] = {NETLINK_ROUTE, NETLINK_KOBJECT_UEVENT};
+    for (unsigned i = 0; i < sizeof(protocols) / sizeof(protocols[0]); ++i) {
+        int fd = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, protocols[i], 0, 0);
+        int other = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, protocols[i], 0, 0);
+        assert(fd >= 0 && other >= 0 && fd != other);
+        int32_t value = -1;
+        uint32_t size = sizeof(value);
+        const uintptr_t data = (uintptr_t)&value, length = (uintptr_t)&size;
+        assert(!call(__NR_getsockopt, fd, SOL_SOCKET, SO_REUSEADDR, data, length) && value == 0);
+        value = -7;
+        assert(!call(__NR_setsockopt, fd, SOL_SOCKET, SO_REUSEADDR, data, sizeof(value)));
+        assert(call(__NR_setsockopt, fd, SOL_SOCKET, SO_REUSEADDR, 0, sizeof(value)) == -LINUX_EFAULT);
+        assert(call(__NR_setsockopt, fd, SOL_SOCKET, SO_REUSEADDR, data, sizeof(value) - 1) == -LINUX_EINVAL);
+        assert(call(__NR_setsockopt, fd, SOL_SOCKET, SO_REUSEADDR, data, UINT32_MAX) == -LINUX_EINVAL);
+        assert(!call(__NR_getsockopt, fd, SOL_SOCKET, SO_REUSEADDR, data, length) && value == 1);
+        assert(size == sizeof(value));
+        assert(!call(__NR_getsockopt, other, SOL_SOCKET, SO_REUSEADDR, data, length) && value == 0);
+        value = 1;
+        assert(!call(__NR_setsockopt, other, SOL_SOCKET, SO_REUSEADDR, data, sizeof(value)));
+        struct sockaddr_nl addr = {.nl_family = AF_NETLINK, .nl_pid = 42, .nl_groups = i != 0};
+        assert(!call(__NR_bind, fd, (uintptr_t)&addr, sizeof(addr), 0, 0));
+        assert(call(__NR_bind, other, (uintptr_t)&addr, sizeof(addr), 0, 0) == -LINUX_EADDRINUSE);
+        value = 0;
+        assert(!call(__NR_setsockopt, fd, SOL_SOCKET, SO_REUSEADDR, data, sizeof(value)));
+        assert(!call(__NR_getsockopt, fd, SOL_SOCKET, SO_REUSEADDR, data, length) && value == 0);
+        task_netlink_release(&files[other]); files[other] = (struct task_file){0};
+        task_netlink_release(&files[fd]); files[fd] = (struct task_file){0};
+    }
+    assert(!allocations);
+    puts("PASS route and kobject netlink SO_REUSEADDR: state and exclusive port binding");
+}
+
 int main(void)
 {
+    check_netlink_reuseaddr();
     assert(!net_interface_register(2));
     net_config.local_ip=0x0a00020f; net_config.subnet_mask=0xffffff00;
     int fd = (int)call(__NR_socket,AF_NETLINK,SOCK_RAW|SOCK_NONBLOCK,NETLINK_ROUTE,0,0);

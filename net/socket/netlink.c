@@ -35,6 +35,7 @@ struct netlink_socket {
     uint32_t port, queued_bytes, groups;
     int type, protocol;
     bool bound, connected, overrun, passcred;
+    bool reuse_address; /* Socket option state; port ownership is unchanged. */
 };
 struct nl_builder {
     struct netlink_message *message, *completion;
@@ -1166,7 +1167,8 @@ static int nl_export_address(struct task *task,uint64_t address,uint64_t length,
 /** @brief Dispatch socket creation, bind, connect, name and supported options.
  * @param number Native syscall. @param a0 First argument. @param a1 Second argument.
  * @param a2 Third argument. @param a3 Fourth argument. @param a4 Fifth argument.
- * @param a5 Sixth argument. @return Syscall result or negative errno. */
+ * @param a5 Sixth argument. @return Syscall result or negative errno.
+ * @note SO_REUSEADDR stores per-socket state without allowing duplicate ports. */
 int64_t syscall_netlink(uint64_t number,uint64_t a0,uint64_t a1,uint64_t a2,
                         uint64_t a3,uint64_t a4,uint64_t a5)
 {
@@ -1235,20 +1237,22 @@ int64_t syscall_netlink(uint64_t number,uint64_t a0,uint64_t a1,uint64_t a2,
         }
         if (a1!=SOL_SOCKET) return -LINUX_ENOPROTOOPT;
         if (number == __NR_setsockopt) {
-            if (a2 != SO_PASSCRED || s->protocol != NETLINK_KOBJECT_UEVENT)
+            if (a2 != SO_REUSEADDR && (a2 != SO_PASSCRED || s->protocol != NETLINK_KOBJECT_UEVENT))
                 return -LINUX_ENOPROTOOPT;
-            if (a4 < sizeof(int))
+            if ((int32_t)a4 < (int32_t)sizeof(int32_t))
                 return -LINUX_EINVAL;
-            int enable;
+            int32_t enable;
             int ret = socket_user_import(task, a3, &enable, sizeof(enable));
-            if (!ret)
-                s->passcred = enable != 0;
-            return ret;
+            if (ret) return ret;
+            if (a2 == SO_REUSEADDR) s->reuse_address = enable != 0;
+            else s->passcred = enable != 0;
+            return 0;
         }
-        int value;
+        int32_t value;
         if (a2==SO_TYPE) value=s->type;
         else if (a2==SO_DOMAIN) value=AF_NETLINK;
         else if (a2==SO_PROTOCOL) value=s->protocol;
+        else if (a2==SO_REUSEADDR) value=s->reuse_address;
         else if (a2==SO_PASSCRED && s->protocol == NETLINK_KOBJECT_UEVENT) value=s->passcred;
         else if (a2==SO_ERROR) value=s->overrun ? LINUX_ENOBUFS : 0;
         else return -LINUX_ENOPROTOOPT;

@@ -15,7 +15,7 @@ static bool swap_replace_passed;
 static uint64_t readonly;
 static unsigned allocations;
 static unsigned pty_holds;
-/* AF_UNIX cases must not cross into the IPv4 backend. */
+/* AF_UNIX cases must not cross into another socket family's backend. */
 int task_udp_recv(struct task_file *f, void *b, uint32_t n, uint32_t flags, uint64_t a, uint64_t l)
 { (void)f; (void)b; (void)n; (void)flags; (void)a; (void)l; abort(); }
 int task_udp_send(struct task_file *f, const void *b, uint32_t n, uint32_t flags, uint64_t a, uint32_t l)
@@ -28,6 +28,37 @@ int task_packet_recv(struct task_file *file, void *data, uint32_t length,
 int task_packet_send(struct task_file *file, const void *data, uint32_t length,
                      uint32_t flags, uint64_t address, uint32_t address_length)
 { (void)file; (void)data; (void)length; (void)flags; (void)address; (void)address_length; abort(); }
+/** @brief Fail if this UNIX fixture inspects a UDP address. */
+uint32_t task_udp_address_size(const struct task_file *file)
+{ (void)file; abort(); }
+/** @brief Fail if this UNIX fixture receives a UDP message. */
+int task_udp_recv_ex(struct task_file *file, void *data, uint32_t length, uint32_t flags,
+                     void *source, uint32_t *source_length, struct net_udp_rx_info *info)
+{ (void)file; (void)data; (void)length; (void)flags; (void)source; (void)source_length; (void)info; abort(); }
+#ifndef CONFIG_SWAP /* Swap fixtures supply this boundary separately. */
+/** @brief Fail if this UNIX fixture inspects a packet socket address. */
+uint32_t task_packet_address_size(const struct task_file *file)
+{ (void)file; abort(); }
+#endif
+/** @brief Fail if this UNIX fixture receives a packet socket message. */
+int task_packet_recv_ex(struct task_file *file, void *data, uint32_t length, uint32_t flags,
+                        void *source, uint32_t *source_length, struct net_udp_rx_info *info)
+{ (void)file; (void)data; (void)length; (void)flags; (void)source; (void)source_length; (void)info; abort(); }
+/** @brief Fail if this UNIX fixture sends a netlink message. */
+int task_netlink_send(struct task_file *file, const void *data, uint32_t length,
+                      uint32_t flags, uint64_t address, uint32_t address_length)
+{ (void)file; (void)data; (void)length; (void)flags; (void)address; (void)address_length; abort(); }
+/** @brief Fail if this UNIX fixture receives a netlink message. */
+int task_netlink_recv(struct task_file *file, void *data, uint32_t length,
+                      uint32_t flags, uint64_t address, uint64_t address_length)
+{ (void)file; (void)data; (void)length; (void)flags; (void)address; (void)address_length; abort(); }
+/** @brief Fail if this UNIX fixture stages a netlink message. */
+int task_netlink_recv_staged(struct task_file *file, void *data, uint32_t length, uint32_t flags,
+                             void *source, uint32_t *source_length)
+{ (void)file; (void)data; (void)length; (void)flags; (void)source; (void)source_length; abort(); }
+/** @brief Fail if this UNIX fixture reads netlink credential configuration. */
+bool task_netlink_passcred(const struct task_file *file)
+{ (void)file; abort(); }
 int net_socket_error(int32_t h, bool c) { (void)h; (void)c; abort(); }
 int net_socket_recv(struct reliefos_net_socket_io *r, uint32_t p) { (void)r; (void)p; abort(); }
 int net_socket_send(struct reliefos_net_socket_io *r, uint32_t p) { (void)r; (void)p; abort(); }
@@ -115,6 +146,30 @@ static int batch(bool receive, struct mmsghdr *messages, unsigned count, unsigne
     return syscall_socket_mmsg(receive, receive ? 4 : 3, (uintptr_t)messages, count, flags, 0);
 }
 
+/** @brief Verify per-socket SO_REUSEADDR state and the integer option ABI. */
+static void check_unix_reuseaddr(void)
+{
+    int32_t value = -1;
+    socklen_t size = sizeof(value);
+    const uintptr_t data = (uintptr_t)&value, length = (uintptr_t)&size;
+    assert(!unix_socket_option(&peers[0], false, SOL_SOCKET, SO_REUSEADDR, data, length));
+    assert(value == 0 && size == sizeof(value));
+    value = -7;
+    assert(!unix_socket_option(&peers[0], true, SOL_SOCKET, SO_REUSEADDR, data, sizeof(value)));
+    assert(unix_socket_option(&peers[0], true, SOL_SOCKET, SO_REUSEADDR, 0, sizeof(value)) == -LINUX_EFAULT);
+    assert(unix_socket_option(&peers[0], true, SOL_SOCKET, SO_REUSEADDR, data, sizeof(value) - 1) == -LINUX_EINVAL);
+    assert(unix_socket_option(&peers[0], true, SOL_SOCKET, SO_REUSEADDR, data, UINT32_MAX) == -LINUX_EINVAL);
+    size = UINT32_MAX;
+    assert(unix_socket_option(&peers[0], false, SOL_SOCKET, SO_REUSEADDR, data, length) == -LINUX_EINVAL);
+    size = sizeof(value);
+    assert(unix_socket_option(&peers[0], false, SOL_SOCKET, SO_REUSEADDR, 0, length) == -LINUX_EFAULT);
+    assert(!unix_socket_option(&peers[0], false, SOL_SOCKET, SO_REUSEADDR, data, length) && value == 1);
+    assert(!unix_socket_option(&peers[1], false, SOL_SOCKET, SO_REUSEADDR, data, length) && value == 0);
+    assert(!unix_socket_option(&peers[0], true, SOL_SOCKET, SO_REUSEADDR, data, sizeof(value)));
+    assert(!unix_socket_option(&peers[0], false, SOL_SOCKET, SO_REUSEADDR, data, length) && value == 0);
+    puts("PASS AF_UNIX SO_REUSEADDR: per-socket state and invalid inputs");
+}
+
 int main(void)
 {
     current.kind = TASK_KIND_USER;
@@ -128,6 +183,7 @@ int main(void)
         endpoints[i] = (struct task_file){.used = 1, .references = 1, .aux = i + 1,
             .flags = TASK_FILE_FLAG_SOCKET | TASK_FILE_FLAG_SOCKET_UNIX | RELIEFOS_O_RDWR};
     }
+    check_unix_reuseaddr();
     /* Linux imports the outgoing header before blocking. A changed user
      * msg_name must not redirect or fault the already suspended send. */
     char snapshot_data[]="pin",snapshot_received[4]={0};
