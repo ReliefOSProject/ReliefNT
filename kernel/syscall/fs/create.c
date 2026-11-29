@@ -34,19 +34,21 @@ int syscall_creation_mode(struct task *task,const struct vfs_path *parent,uint32
  * @param task Borrowed current task with stable credentials and FS references.
  * @param dirfd Relative base descriptor or AT_FDCWD.
  * @param pathname User pathname captured once by the common retry scope.
- * @param type S_IFREG/S_IFDIR/S_IFLNK/S_IFIFO/S_IFSOCK inode type.
+ * @param type Supported Linux inode type, including character/block devices.
  * @param mode Requested permission bits subject to umask/inheritance.
  * @param target Borrowed kernel symlink payload, NULL for other types.
+ * @param device Encoded device number, used only for character/block inodes.
  * @return Zero or negative errno. Existing entries return EEXIST before parent
  * write checks. A successful create has no following VFS allocation/open step;
  * retained operands survive retries without text replay or locks across I/O.
  */
-int64_t syscall_create_object(struct vfs_namespace *ns,struct task *task,int32_t dirfd,
-                                uint64_t pathname,uint32_t type,uint32_t mode,const char *target)
+static int64_t syscall_create_member(struct vfs_namespace *ns,struct task *task,int32_t dirfd,
+                                     uint64_t pathname,uint32_t type,uint32_t mode,const char *target,uint32_t device)
 {
     if(!task)return -RELIEFOS_ESRCH;
+    bool special=type==LINUX_S_IFCHR || type==LINUX_S_IFBLK;
     if(type!=LINUX_S_IFREG && type!=LINUX_S_IFDIR && type!=LINUX_S_IFLNK &&
-       type!=LINUX_S_IFIFO && type!=LINUX_S_IFSOCK)return -RELIEFOS_EOPNOTSUPP;
+       type!=LINUX_S_IFIFO && type!=LINUX_S_IFSOCK && !special)return -RELIEFOS_EOPNOTSUPP;
     struct vfs_lookup_result parent={0};
     int rc=resolve_user_object_at_flags(ns,task,dirfd,pathname,false,false,VFS_LOOKUP_PARENT,&parent);
     if(rc)return rc;
@@ -62,8 +64,44 @@ int64_t syscall_create_object(struct vfs_namespace *ns,struct task *task,int32_t
     if(!rc && parent.trailing && type!=LINUX_S_IFDIR)rc=-RELIEFOS_ENOENT;
     struct reliefos_permissions value;
     if(!rc)rc=syscall_creation_mode(task,&parent.path,type,mode,&value);
-    if(!rc)rc=vfs_path_create_node(&parent.path,parent.last,type,&value,target,NULL);
+    if(!rc && special && !(type==LINUX_S_IFCHR && !device) &&
+       !(task->cap_effective&(1ULL<<CAP_MKNOD)))rc=-RELIEFOS_EPERM;
+    if(!rc)rc=special ? vfs_path_create_device(&parent.path,parent.last,type,&value,device,NULL) :
+        vfs_path_create_node(&parent.path,parent.last,type,&value,target,NULL);
     vfs_path_put(&parent.path);return rc;
+}
+
+/** @brief Create a non-device inode through the caller's retained directory.
+ * @param ns Borrowed namespace. @param task Current task and credentials.
+ * @param dirfd Directory descriptor or AT_FDCWD. @param pathname User path.
+ * @param type Requested Linux inode type. @param mode Requested permissions.
+ * @param target Borrowed symlink target, otherwise NULL.
+ * @return Zero or negative errno. Uses normal parent authorization and umask.
+ */
+int64_t syscall_create_object(struct vfs_namespace *ns,struct task *task,int32_t dirfd,
+                              uint64_t pathname,uint32_t type,uint32_t mode,const char *target)
+{
+    if(task && (type==LINUX_S_IFCHR || type==LINUX_S_IFBLK))return -RELIEFOS_EOPNOTSUPP;
+    return syscall_create_member(ns,task,dirfd,pathname,type,mode,target,0);
+}
+
+/** @brief Validate mknod type and create it relative to a retained task path.
+ * @param ns Borrowed namespace. @param task Current task and credentials.
+ * @param dirfd Directory descriptor or AT_FDCWD. @param pathname User path.
+ * @param mode Linux inode type and requested permission bits.
+ * @param device Linux 32-bit encoded device number for character/block nodes.
+ * @return Zero or negative errno. A character 0:0 whiteout needs no CAP_MKNOD;
+ * other devices require the capability in addition to parent authorization.
+ */
+int64_t syscall_mknod_object(struct vfs_namespace *ns,struct task *task,int32_t dirfd,
+                             uint64_t pathname,uint32_t mode,uint32_t device)
+{
+    uint32_t type=mode&LINUX_S_IFMT;
+    if(!type)type=LINUX_S_IFREG;
+    if(type==LINUX_S_IFDIR)return -RELIEFOS_EPERM;
+    if(type!=LINUX_S_IFREG && type!=LINUX_S_IFIFO && type!=LINUX_S_IFSOCK &&
+       type!=LINUX_S_IFCHR && type!=LINUX_S_IFBLK)return -RELIEFOS_EINVAL;
+    return syscall_create_member(ns,task,dirfd,pathname,type,mode,NULL,device);
 }
 
 /** @brief Capture a symlink's target before resolving its creation operand.

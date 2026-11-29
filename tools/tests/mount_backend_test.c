@@ -692,6 +692,24 @@ static void create_held_file(const struct vfs_path *directory,bool visible)
                 assert(!vfs_path_remove(directory->mount->ns,&published,false));vfs_path_put(&published);
             }
         }
+        for(int budget=0;budget<12;++budget) {
+            struct vfs_path published={0},lookup={0};
+            test_fail_heap_after=budget;
+            int rc=vfs_path_create_device(directory,"atomic-device",LINUX_S_IFCHR,&atomic_mode,0xabcabcde,&published);
+            test_fail_heap_after=-1;
+            if(rc) {
+                assert(rc==-ENOMEM && !published.mount);
+                assert(vfs_path_lookup_child(directory,"atomic-device",&lookup)==-ENOENT);
+            } else {
+                assert(!vfs_path_remove(directory->mount->ns,&published,false));vfs_path_put(&published);
+            }
+        }
+        struct vfs_path rejected=*directory;
+        assert(vfs_path_create_node(directory,"invalid-device",LINUX_S_IFCHR,&atomic_mode,NULL,&rejected)==-EOPNOTSUPP);
+        assert(!rejected.mount && !rejected.dentry);
+        rejected=*directory;
+        assert(vfs_path_create_device(directory,"invalid-device",LINUX_S_IFREG,&atomic_mode,0,&rejected)==-EINVAL);
+        assert(!rejected.mount && !rejected.dentry);
     }
     if(vfs_path_node(directory)->flags&STORAGE_NODE_FLAG_EXT2) {
         no_post_create_volume=&g_volumes[vfs_path_node(directory)->volume_id];
@@ -1163,6 +1181,37 @@ static void held_task_paths(struct vfs_namespace *ns,const struct vfs_path *root
     struct vfs_path made={0};
     assert(!vfs_path_lookup_child(old_dir,"via-held-dir",&made));
     assert(!vfs_path_stat(&made,&resized) && (resized.st_mode&07777)==02750 && resized.st_uid==0 && resized.st_gid==97);
+    char device_name[32]="zero-device";
+    lookup_user_base=(uintptr_t)device_name;lookup_user_bytes=sizeof(device_name);
+    assert(!syscall_mknod_object(ns,&actor,3,(uintptr_t)device_name,LINUX_S_IFCHR|0666,0));
+    struct vfs_path device={0};
+    assert(!vfs_path_lookup_child(old_dir,device_name,&device));
+    assert(!vfs_path_stat(&device,&resized) && resized.st_mode==(LINUX_S_IFCHR|0640) &&
+           resized.st_uid==0 && resized.st_gid==97 && !resized.st_rdev);
+    assert(syscall_mknod_object(ns,&actor,3,(uintptr_t)device_name,LINUX_S_IFCHR|0666,0)==-EEXIST);
+    assert(!vfs_path_remove(ns,&device,false));vfs_path_put(&device);
+    strcpy(device_name,"wide-char");
+    assert(syscall_mknod_object(ns,&actor,3,(uintptr_t)device_name,LINUX_S_IFCHR|0666,0xabcabcde)==-EPERM);
+    assert(vfs_path_lookup_child(old_dir,device_name,&device)==-ENOENT);
+    strcpy(device_name,"zero-block");
+    assert(syscall_mknod_object(ns,&actor,3,(uintptr_t)device_name,LINUX_S_IFBLK|0666,0)==-EPERM);
+    actor.cap_effective=1ULL<<CAP_MKNOD;
+    const uint32_t device_types[]={LINUX_S_IFCHR,LINUX_S_IFBLK};
+    const char *device_names[]={"wide-char","wide-block"};
+    for(unsigned i=0;i<2;++i) {
+        strcpy(device_name,device_names[i]);
+        assert(!syscall_mknod_object(ns,&actor,3,(uintptr_t)device_name,device_types[i]|0666,0xabcabcde));
+        assert(!vfs_path_lookup_child(old_dir,device_name,&device));
+        assert(!vfs_path_stat(&device,&resized) && resized.st_mode==(device_types[i]|0640) &&
+               resized.st_uid==0 && resized.st_gid==97 && resized.st_rdev==0xabcabcde);
+        assert((vfs_path_node(&device)->flags&(STORAGE_NODE_FLAG_DEV_NODE|STORAGE_NODE_FLAG_RDEV))==
+               (STORAGE_NODE_FLAG_DEV_NODE|STORAGE_NODE_FLAG_RDEV));
+        assert(!vfs_path_remove(ns,&device,false));vfs_path_put(&device);
+    }
+    strcpy(device_name,"invalid-type");
+    assert(syscall_mknod_object(ns,&actor,3,(uintptr_t)device_name,LINUX_S_IFDIR|0755,0)==-EPERM);
+    assert(syscall_mknod_object(ns,&actor,3,(uintptr_t)device_name,LINUX_S_IFLNK|0777,0)==-EINVAL);
+    actor.cap_effective=0;
     struct {char old[32],name[32];} rename_names={"via-held-dir","renamed-held-dir"};
     lookup_user_base=(uintptr_t)&rename_names;lookup_user_bytes=sizeof(rename_names);
     assert(!syscall_rename_object(ns,&actor,3,(uintptr_t)rename_names.old,3,(uintptr_t)rename_names.name,0));
@@ -2128,6 +2177,28 @@ static void ext_family(const char *input,const char *output)
     struct vfs_path root={0},directory={0},file={0},link={0};
     assert(!vfs_namespace_root(&ns,&root));
     real_mount_description(&ns,&root,volume->filesystem==STORAGE_FILESYSTEM_EXT4 ? "ext4" : "ext2","rw");
+    const char *existing_names[]={"legacy-char","wide-existing-block"};
+    const uint32_t existing_types[]={LINUX_S_IFCHR,LINUX_S_IFBLK};
+    const uint32_t existing_devices[]={0x103,0xabcabcde};
+    struct vfs_path device={0};struct linux_stat_abi device_status;
+    for(unsigned i=0;i<2;++i) {
+        assert(!vfs_path_lookup_child(&root,existing_names[i],&device));
+        assert(!vfs_path_stat(&device,&device_status));
+        assert((device_status.st_mode&LINUX_S_IFMT)==existing_types[i] &&
+               device_status.st_rdev==existing_devices[i]);
+        assert((vfs_path_node(&device)->flags&(STORAGE_NODE_FLAG_DEV_NODE|STORAGE_NODE_FLAG_RDEV))==
+               (STORAGE_NODE_FLAG_DEV_NODE|STORAGE_NODE_FLAG_RDEV));
+        vfs_path_put(&device);
+    }
+    const char *new_names[]={"new-wide-char","new-wide-block"};
+    const struct reliefos_permissions device_mode={0640,1901,2901};
+    for(unsigned i=0;i<2;++i) {
+        assert(!vfs_path_create_device(&root,new_names[i],existing_types[i],&device_mode,0xabcabcde,&device));
+        assert(!vfs_path_stat(&device,&device_status));
+        assert(device_status.st_mode==(existing_types[i]|0640) && device_status.st_uid==1901 &&
+               device_status.st_gid==2901 && device_status.st_rdev==0xabcabcde);
+        vfs_path_put(&device);
+    }
     create_held_file(&root,true);
     assert(!vfs_path_lookup(&ns,&root,&root,"kept",VFS_LOOKUP_FOLLOW,&directory));
     assert(!vfs_path_lookup(&ns,&root,&directory,"file",VFS_LOOKUP_FOLLOW,&file));
@@ -2165,6 +2236,21 @@ static void ext_family(const char *input,const char *output)
     assert(!fclose(result));
     storage_ext4_journal_close(volume);test_memory_release(volume);
     *volume=(struct storage_volume){0};storage_cache_invalidate();
+    load_volume(output,0);
+    assert(!storage_create_vfs_mount(volume,NULL,&mount));
+    assert(!vfs_namespace_init(&ns,mount));vfs_mount_put(mount);
+    assert(!vfs_namespace_root(&ns,&root));
+    for(unsigned i=0;i<2;++i) {
+        assert(!vfs_path_lookup_child(&root,new_names[i],&device));
+        assert(!vfs_path_stat(&device,&device_status));
+        assert(device_status.st_mode==(existing_types[i]|0640) && device_status.st_uid==1901 &&
+               device_status.st_gid==2901 && device_status.st_rdev==0xabcabcde);
+        vfs_path_put(&device);
+    }
+    vfs_path_put(&root);assert(!vfs_namespace_destroy(&ns) && !storage_inode_volume_busy(0));
+    storage_ext4_journal_close(volume);test_memory_release(volume);
+    *volume=(struct storage_volume){0};storage_cache_invalidate();
+    puts("PASS real ext-family device inodes: legacy and wide rdev reads, creation and reload");
     puts("PASS real ext-family mount backend: inode-relative namei, native symlinks and held-unlink/removed-directory lifetime");
 }
 
@@ -2248,6 +2334,7 @@ static void runtime_mount_objects(struct vfs_namespace *ns,const struct vfs_path
     assert(!vfs_path_remount(&mounted,MS_RDONLY|MS_NOSUID|MS_NODEV));
     uint32_t written=99;
     assert(vfs_path_write(&file,0,"x",1,&written)==-EROFS && !written);
+    assert(vfs_path_create_device(&mounted,"readonly-device",LINUX_S_IFCHR,&mode,0x103,NULL)==-EROFS);
     /* The backend's original held physical identity still governs remounts,
      * including after disconnect; reject before changing either policy. */
     struct block_device_registration physical={.info={.device=block_device_allocate_number(false),

@@ -124,7 +124,7 @@ int storage_ext4_dir_lookup_prepared(struct storage_volume *v,uint64_t ino,const
 int storage_ext4_dir_insert(struct storage_volume *,uint64_t,const char *,uint64_t,uint8_t);
 int storage_ext4_dir_remove(struct storage_volume *,uint64_t,const char *,uint64_t *);
 int storage_ext4_create(struct storage_volume *,uint64_t,const char *,uint16_t,uint32_t,uint32_t,const char *,uint64_t *);
-int storage_ext4_create_node(struct storage_volume *,uint64_t,const char *,uint16_t,uint32_t,uint32_t,const char *,struct storage_node *);
+int storage_ext4_create_node(struct storage_volume *,uint64_t,const char *,uint16_t,uint32_t,uint32_t,const char *,uint32_t,struct storage_node *);
 int storage_ext4_link(struct storage_volume *,uint64_t,const char *,uint64_t);
 int storage_ext4_unlink(struct storage_volume *,uint64_t,const char *,bool);
 int storage_ext4_rename(struct storage_volume *,uint64_t,const char *,uint64_t,const char *);

@@ -235,10 +235,18 @@ int vfs_path_new_file(const struct vfs_path *parent,const char *name,
                          const struct reliefos_permissions *value,struct vfs_path *out)
 {return !out ? -EINVAL : vfs_path_create_node(parent,name,LINUX_S_IFREG,value,NULL,out);}
 
-/** @brief Create a child only through a writable attachment and supported provider.
- * No cached or returned inode is published before successful backend creation. */
-int vfs_path_create_node(const struct vfs_path *parent,const char *name,uint32_t type,
-                            const struct reliefos_permissions *value,const char *target,struct vfs_path *out)
+/** @brief Create one member with the provider's ordinary or device callback.
+ * @param parent Held directory and attachment. @param name Literal component.
+ * @param type Linux inode type. @param value Final ownership and permissions.
+ * @param target Symlink target, otherwise NULL. @param device Encoded rdev.
+ * @param create_device Select device creation and validate its inode type.
+ * @param out Optional retained created path.
+ * @return Zero or negative errno. Reserve publication state before mutation;
+ * failures leave no dentry and provider pin failures roll back the inode.
+ */
+static int vfs_create_member(const struct vfs_path *parent,const char *name,uint32_t type,
+                             const struct reliefos_permissions *value,const char *target,
+                             uint32_t device,bool create_device,struct vfs_path *out)
 {
     if(out)*out=(struct vfs_path){0};
     if(!vfs_path_valid(parent) || !name || !name[0] || !value ||
@@ -250,11 +258,16 @@ int vfs_path_create_node(const struct vfs_path *parent,const char *name,uint32_t
     }
     if(parent->dentry->node.type!=RELIEFOS_FS_TYPE_DIR)return -ENOTDIR;
     if(parent->dentry->disconnected)return -ENOENT;
-    if(type!=LINUX_S_IFREG && type!=LINUX_S_IFDIR && type!=LINUX_S_IFLNK &&
+    bool special=type==LINUX_S_IFCHR || type==LINUX_S_IFBLK;
+    if(create_device && !special)return -EINVAL;
+    if(!create_device && special)return -EOPNOTSUPP;
+    if(!special && type!=LINUX_S_IFREG && type!=LINUX_S_IFDIR && type!=LINUX_S_IFLNK &&
        type!=LINUX_S_IFIFO && type!=LINUX_S_IFSOCK)return -EOPNOTSUPP;
     if(type==LINUX_S_IFLNK && (!target || !target[0]))return -ENOENT;
     if(type!=LINUX_S_IFLNK && target)return -EINVAL;
-    if((vfs_path_mount_flags(parent)&MS_RDONLY) || !parent->mount->ops->create_node)return -EROFS;
+    if(vfs_path_mount_flags(parent)&MS_RDONLY)return -EROFS;
+    if(special && !parent->mount->ops->create_device)return -EOPNOTSUPP;
+    if(!special && !parent->mount->ops->create_node)return -EROFS;
     struct vfs_dentry *reserved=NULL;
     if(out) {
         reserved=kernel_malloc(sizeof(*reserved));if(!reserved)return -ENOMEM;
@@ -264,8 +277,10 @@ int vfs_path_create_node(const struct vfs_path *parent,const char *name,uint32_t
         __builtin_memcpy(reserved->name,name,length+1);
     }
     struct storage_node node;void *pin=NULL;
-    int rc=parent->mount->ops->create_node(parent->mount->context,&parent->dentry->node,name,type,value,target,&node,
-        reserved ? &pin : NULL);
+    int rc=special ? parent->mount->ops->create_device(parent->mount->context,&parent->dentry->node,
+                    name,type,value,device,&node,reserved ? &pin : NULL) :
+        parent->mount->ops->create_node(parent->mount->context,&parent->dentry->node,name,type,value,target,&node,
+                    reserved ? &pin : NULL);
     if(rc) {
         if(reserved){kernel_free(reserved->name);kernel_free(reserved);}
         return rc;
@@ -277,4 +292,28 @@ int vfs_path_create_node(const struct vfs_path *parent,const char *name,uint32_t
     reserved->next=parent->dentry->children;parent->dentry->children=reserved;
     if(vfs_notify_dentry_created)vfs_notify_dentry_created(parent->mount,reserved);
     struct vfs_path created={parent->mount,reserved};vfs_path_get(&created,out);return 0;
+}
+
+/** @brief Create a non-device member through the retained parent.
+ * @param parent Held directory and attachment. @param name Literal component.
+ * @param type Linux inode type. @param value Authorized owner and permissions.
+ * @param target Symlink target, otherwise NULL. @param out Optional retained path.
+ * @return Zero or negative errno. Failure publishes no child.
+ */
+int vfs_path_create_node(const struct vfs_path *parent,const char *name,uint32_t type,
+                         const struct reliefos_permissions *value,const char *target,struct vfs_path *out)
+{
+    return vfs_create_member(parent,name,type,value,target,0,false,out);
+}
+
+/** @brief Create a character or block member through the retained parent.
+ * @param parent Held directory and attachment. @param name Literal component.
+ * @param type Linux device inode type. @param value Authorized owner and permissions.
+ * @param device Encoded Linux rdev. @param out Optional retained path.
+ * @return Zero or negative errno. Failure publishes no child.
+ */
+int vfs_path_create_device(const struct vfs_path *parent,const char *name,uint32_t type,
+                           const struct reliefos_permissions *value,uint32_t device,struct vfs_path *out)
+{
+    return vfs_create_member(parent,name,type,value,NULL,device,true,out);
 }

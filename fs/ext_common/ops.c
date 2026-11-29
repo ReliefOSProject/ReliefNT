@@ -2,13 +2,14 @@
 #include "../../block/core/storage_internal.h"
 /** @brief Convert a Linux ext-family mode to the existing native node class.
  * @param mode Borrowed inode type/mode bits.
- * @return Directory/link/FIFO/socket class, or the legacy regular-file default.
+ * @return Directory/link/FIFO/socket/device class, or the regular-file default.
  * Pure conversion with no ownership, allocation, locking or I/O.
  */
 uint32_t storage_ext4_inode_type(uint16_t mode)
 {
     switch (mode&0170000) { case 0040000:return RELIEFOS_FS_TYPE_DIR;
         case 0120000:return RELIEFOS_FS_TYPE_SYMLINK; case 0010000:return RELIEFOS_FS_TYPE_FIFO;
+        case 0020000:case 0060000:return RELIEFOS_FS_TYPE_DEVICE;
         case 0140000:return RELIEFOS_FS_TYPE_SOCKET; default:return RELIEFOS_FS_TYPE_FILE; }
 }
 /** @brief Translate an already available inode view without another inode read.
@@ -20,8 +21,11 @@ uint32_t storage_ext4_inode_type(uint16_t mode)
  */
 void storage_ext4_node_from_inode(struct storage_volume *v,uint64_t ino,const struct ext4_inode_view *in,struct storage_node *out)
 {
+    uint32_t type=in->mode&LINUX_S_IFMT;
+    uint32_t device_flags=type==LINUX_S_IFCHR || type==LINUX_S_IFBLK ?
+        STORAGE_NODE_FLAG_DEV_NODE|STORAGE_NODE_FLAG_RDEV : 0;
     if (out) *out=(struct storage_node){.type=storage_ext4_inode_type(in->mode),.flags=STORAGE_NODE_FLAG_EXT_FAMILY|
-        (ino==2?STORAGE_NODE_FLAG_ROOT:0),.first_cluster=ino,.volume_id=v->volume_id,.size=in->size,
+        device_flags|(ino==2?STORAGE_NODE_FLAG_ROOT:0),.first_cluster=ino,.volume_id=v->volume_id,.size=in->size,
         .mount_generation=v->mount_generation,.inode_generation=in->generation};
 }
 

@@ -1200,6 +1200,16 @@ int syscall_creation_mode(struct task *task,const struct vfs_path *parent,uint32
  */
 int64_t syscall_create_object(struct vfs_namespace *ns,struct task *task,int32_t dirfd,
                                 uint64_t pathname,uint32_t type,uint32_t mode,const char *target);
+/** @brief Create an mknod-compatible inode using the caller's held directory.
+ * @param ns Borrowed namespace. @param task Current task and credentials.
+ * @param dirfd Relative directory or AT_FDCWD. @param pathname User pathname.
+ * @param mode Linux inode type and requested permissions.
+ * @param device Encoded Linux device number, ignored for non-device types.
+ * @return Zero or negative errno. Character 0:0 permits unprivileged whiteout
+ * creation; other devices require CAP_MKNOD and normal parent authorization.
+ */
+int64_t syscall_mknod_object(struct vfs_namespace *ns,struct task *task,int32_t dirfd,
+                             uint64_t pathname,uint32_t mode,uint32_t device);
 
 /** @brief Check actual parent write/search and optional sticky target ownership.
  * @param task Borrowed caller with stable filesystem credentials.

@@ -500,7 +500,7 @@ uint8_t ed_type(uint16_t mode)
         case 0020000:return 3; case 0060000:return 4; case 0010000:return 5; case 0140000:return 6; default:return 1; }
 }
 static int ed_create(struct storage_volume *v,uint64_t parent,const char *name,uint16_t mode,
-                       uint32_t uid,uint32_t gid,const char *target,uint64_t *out,struct storage_node *created)
+                       uint32_t uid,uint32_t gid,const char *target,uint32_t device,uint64_t *out,struct storage_node *created)
 {
     int ret=ed_name(name,true); if (ret<0 || (!out && !created)) return ret<0?ret:-RELIEFOS_EINVAL;
     if (((mode&EXT2_S_IFMT)==EXT2_S_IFLNK)!=!!target || (target && !target[0])) return -RELIEFOS_EINVAL;
@@ -522,6 +522,8 @@ static int ed_create(struct storage_volume *v,uint64_t parent,const char *name,u
         in.flags=EXT4_EXTENTS_FL; ext4_put_le16(in.i_block_raw,0xf30a); ext4_put_le16(in.i_block_raw+4,4);
     }
     if (target && target_len<60) { in.size=target_len; storage_memcpy(in.i_block_raw,target,target_len); }
+    if ((mode&EXT2_S_IFMT)==0020000 || (mode&EXT2_S_IFMT)==0060000)
+        ext4_put_le32(in.i_block_raw+4,device);
     ret=storage_ext4_write_inode(v,ino,&in); if (ret<0) goto done;
     if (dir) {
         uint64_t logical; uint8_t *buf=kernel_malloc(v->ext4.block_size); if (!buf) { ret=-RELIEFOS_ENOMEM; goto done; }
@@ -551,7 +553,7 @@ done:
 }
 int storage_ext4_create(struct storage_volume *v,uint64_t parent,const char *name,uint16_t mode,
                           uint32_t uid,uint32_t gid,const char *target,uint64_t *out)
-{return !out ? -RELIEFOS_EINVAL : ed_create(v,parent,name,mode,uid,gid,target,out,NULL);}
+{return !out ? -RELIEFOS_EINVAL : ed_create(v,parent,name,mode,uid,gid,target,0,out,NULL);}
 
 /** @brief Return created inode identity from the same directory transaction.
  * @param v Borrowed selected filesystem under execution ownership.
@@ -561,14 +563,15 @@ int storage_ext4_create(struct storage_volume *v,uint64_t parent,const char *nam
  * @param uid Final owner ID.
  * @param gid Final group ID.
  * @param target Borrowed symlink target, NULL for other types.
+ * @param device Encoded Linux device number for character/block inodes.
  * @param out Required borrowed metadata result; no inode reference transferred.
  * @return Zero or negative errno. No metadata lookup/allocation follows a
  * successful directory transaction, so publication cannot be reported as
  * failure merely because a second metadata read runs out of memory.
  */
 int storage_ext4_create_node(struct storage_volume *v,uint64_t parent,const char *name,uint16_t mode,
-                               uint32_t uid,uint32_t gid,const char *target,struct storage_node *out)
-{return !out ? -RELIEFOS_EINVAL : ed_create(v,parent,name,mode,uid,gid,target,NULL,out);}
+                               uint32_t uid,uint32_t gid,const char *target,uint32_t device,struct storage_node *out)
+{return !out ? -RELIEFOS_EINVAL : ed_create(v,parent,name,mode,uid,gid,target,device,NULL,out);}
 int storage_ext4_link(struct storage_volume *v,uint64_t parent,const char *name,uint64_t ino)
 {
     struct storage_ext4_handle h; int ret=storage_ext4_journal_start(v,EXT4_JOURNAL_CREDITS,&h); if (ret<0) return ret;

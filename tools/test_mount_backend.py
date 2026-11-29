@@ -44,6 +44,14 @@ class MountBackend(unittest.TestCase):
                     features += ",extents,64bit,metadata_csum,extra_isize,flex_bg,has_journal"
                 subprocess.run(["mke2fs", "-q", "-F", "-t", filesystem, "-b", "4096", "-I", "256",
                                 "-O", features, str(image)], check=True)
+                commands = Path(directory) / "device-nodes.debugfs"
+                commands.write_text(
+                    "mknod legacy-char c 1 3\n"
+                    "mknod wide-existing-block b 8 1\n"
+                    "set_inode_field /wide-existing-block block[0] 0\n"
+                    "set_inode_field /wide-existing-block block[1] 0xabcabcde\n"
+                )
+                subprocess.run(["debugfs", "-w", "-f", str(commands), str(image)], check=True)
                 subprocess.run([str(binary), str(image), str(result)], check=True, timeout=30)
                 subprocess.run(["e2fsck", "-f", "-n", str(result)], check=True)
             source = Path(directory) / "iso-source"

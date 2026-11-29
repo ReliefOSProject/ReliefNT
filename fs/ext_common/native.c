@@ -321,7 +321,25 @@ static int ext_native_create(struct storage_volume *volume,const struct storage_
     struct ext4_inode_view directory;int rc=storage_ext4_check_node(volume,parent,&directory);
     if(!rc && (directory.mode&LINUX_S_IFMT)!=LINUX_S_IFDIR)rc=-ENOTDIR;
     if(!rc && !directory.links_count)rc=-ENOENT;
-    if(!rc)rc=storage_ext4_create_node(volume,parent->first_cluster,name,(uint16_t)mode,value->uid,value->gid,target,out);
+    if(!rc)rc=storage_ext4_create_node(volume,parent->first_cluster,name,(uint16_t)mode,value->uid,value->gid,target,0,out);
+    return rc;
+}
+/** @brief Create a device inode and store its rdev in the creation transaction.
+ * @param volume Borrowed selected instance. @param parent Actual directory.
+ * @param name Literal component. @param mode Authorized type and permissions.
+ * @param value Authorized ownership. @param device Encoded Linux rdev.
+ * @param out Required metadata result.
+ * @return Zero or native errno. Execution/mutation admission is required;
+ * device metadata is written before the directory transaction commits.
+ */
+static int ext_native_create_device(struct storage_volume *volume,const struct storage_node *parent,const char *name,
+                                    uint32_t mode,const struct reliefos_permissions *value,uint32_t device,
+                                    struct storage_node *out)
+{
+    struct ext4_inode_view directory;int rc=storage_ext4_check_node(volume,parent,&directory);
+    if(!rc && (directory.mode&LINUX_S_IFMT)!=LINUX_S_IFDIR)rc=-ENOTDIR;
+    if(!rc && !directory.links_count)rc=-ENOENT;
+    if(!rc)rc=storage_ext4_create_node(volume,parent->first_cluster,name,(uint16_t)mode,value->uid,value->gid,NULL,device,out);
     return rc;
 }
 /** @brief Remove the exact verified native member, retaining open inode backing.
@@ -495,6 +513,7 @@ const struct storage_filesystem_ops storage_ext_ops={
     .sync=storage_ext4_sync,
     .invalidate_write=ext_native_invalidate_write,
     .create=ext_native_create,
+    .create_device=ext_native_create_device,
     .remove=ext_native_remove,
     .rename=ext_native_rename,
     .link=ext_native_link,

@@ -150,6 +150,20 @@ static int tmpfs_native_create(struct storage_volume *volume,const struct storag
 {
     return tmpfs_create_child(volume->tmpfs,parent->first_cluster,name,mode,target,value,out);
 }
+/** @brief Create a tmpfs character or block inode with its final device number.
+ * @param volume Borrowed selected instance. @param parent Actual directory.
+ * @param name Literal component. @param mode Authorized type and permissions.
+ * @param value Authorized ownership. @param device Encoded Linux rdev.
+ * @param out Required metadata result.
+ * @return Zero or native errno. Execution and mutation admission are required;
+ * failed creation publishes no inode.
+ */
+static int tmpfs_native_create_device(struct storage_volume *volume,const struct storage_node *parent,const char *name,
+                                      uint32_t mode,const struct reliefos_permissions *value,uint32_t device,
+                                      struct storage_node *out)
+{
+    return tmpfs_mknod_child(volume->tmpfs,parent->first_cluster,name,mode,device,value,out);
+}
 /** @brief Remove the exact verified native member, retaining open inode backing.
  * @param volume Borrowed selected/pinned instance. @param parent Actual directory.
  * @param name Literal component. @param node Verified victim metadata.
@@ -188,6 +202,7 @@ static int tmpfs_native_link(struct storage_volume *volume,const struct storage_
 const struct storage_filesystem_ops storage_tmpfs_ops={
     .flags=STORAGE_FS_LOOKUP_EPOCH,
     .create=tmpfs_native_create,
+    .create_device=tmpfs_native_create_device,
     .remove=tmpfs_native_remove,
     .rename=tmpfs_native_rename,
     .link=tmpfs_native_link,

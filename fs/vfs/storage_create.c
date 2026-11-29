@@ -51,20 +51,23 @@ int storage_cluster_drop_new(struct storage_volume *volume,const struct storage_
  * @param context Borrowed pinned native instance. @param parent Actual directory.
  * @param name Validated literal component. @param type Authorized Linux inode type.
  * @param value Borrowed authorized ownership/mode. @param target Optional symlink target.
+ * @param device Encoded device number for a character or block inode.
  * @param out Required native node output. @param pin Optional owned inode-pin output.
  * @return Zero or input/readonly/provider/metadata errno. Execution ownership
  * required. Provider creation, sidecar persistence and final publication pins
  * roll back before exposing a VFS dentry; no graph/module lock spans native I/O.
  */
-int storage_backend_create_node(void *context,const struct storage_node *parent,const char *name,uint32_t type,
-                                   const struct reliefos_permissions *value,const char *target,struct storage_node *out,void **pin)
+static int storage_backend_create_member(void *context,const struct storage_node *parent,const char *name,uint32_t type,
+                                         const struct reliefos_permissions *value,const char *target,uint32_t device,
+                                         struct storage_node *out,void **pin)
 {
     if(pin)*pin=NULL;
     struct storage_volume *volume=context;
     if(!volume || !parent || !name || !value || !out || parent->volume_id!=volume->volume_id)return -EINVAL;
     const struct storage_filesystem_ops *ops=volume->fs_ops;
     if(volume->mount_flags&MS_RDONLY || (ops && (ops->flags&STORAGE_FS_READONLY)))return -EROFS;
-    if(!ops || !ops->create)return -EOPNOTSUPP;
+    bool special=type==LINUX_S_IFCHR || type==LINUX_S_IFBLK;
+    if(!ops || (special ? !ops->create_device : !ops->create))return -EOPNOTSUPP;
     bool sidecar=ops->flags&STORAGE_FS_SIDECAR;
     if(sidecar && type!=LINUX_S_IFREG && type!=LINUX_S_IFDIR)return -EOPNOTSUPP;
     if(sidecar && storage_text_eq_ci(name,"LEONACL.SYS"))return -EPERM;
@@ -72,7 +75,8 @@ int storage_backend_create_node(void *context,const struct storage_node *parent,
     parent=&directory;
     struct storage_volume *previous=NULL;rc=storage_select_node_volume(parent,&previous);if(rc)return rc;
     storage_begin_mutation();
-    rc=ops->create(volume,parent,name,type|(value->mode&07777),value,target,out);
+    rc=special ? ops->create_device(volume,parent,name,type|(value->mode&07777),value,device,out) :
+        ops->create(volume,parent,name,type|(value->mode&07777),value,target,out);
     if(!rc && sidecar) {
         struct storage_inode_ref *metadata_pin=NULL;rc=storage_inode_get(out,&metadata_pin);
         if(!rc)rc=storage_backend_store_child(volume,parent,name,value);
@@ -90,4 +94,30 @@ int storage_backend_create_node(void *context,const struct storage_node *parent,
         }
     }
     storage_restore_volume(previous);return rc;
+}
+
+/** @brief Create a non-device native member with publication rollback.
+ * @param context Borrowed native instance. @param parent Actual directory.
+ * @param name Literal component. @param type Linux inode type.
+ * @param value Final permissions. @param target Symlink target, otherwise NULL.
+ * @param out Required node output. @param pin Optional owned inode pin.
+ * @return Zero or negative errno. Failed publication rolls back the member.
+ */
+int storage_backend_create_node(void *context,const struct storage_node *parent,const char *name,uint32_t type,
+                                const struct reliefos_permissions *value,const char *target,struct storage_node *out,void **pin)
+{
+    return storage_backend_create_member(context,parent,name,type,value,target,0,out,pin);
+}
+
+/** @brief Create a device native member with publication rollback.
+ * @param context Borrowed native instance. @param parent Actual directory.
+ * @param name Literal component. @param type Linux device inode type.
+ * @param value Final permissions. @param device Encoded Linux rdev.
+ * @param out Required node output. @param pin Optional owned inode pin.
+ * @return Zero or negative errno. Failed publication rolls back the member.
+ */
+int storage_backend_create_device(void *context,const struct storage_node *parent,const char *name,uint32_t type,
+                                  const struct reliefos_permissions *value,uint32_t device,struct storage_node *out,void **pin)
+{
+    return storage_backend_create_member(context,parent,name,type,value,NULL,device,out,pin);
 }

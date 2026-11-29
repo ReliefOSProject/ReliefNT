@@ -65,6 +65,9 @@ struct storage_filesystem_ops {
     int (*truncate)(struct storage_volume *volume,struct storage_node *node,uint64_t length);
     int (*create)(struct storage_volume *volume,const struct storage_node *parent,const char *name,uint32_t mode,
                      const struct reliefos_permissions *value,const char *target,struct storage_node *out);
+    /* Device creation follows create's atomic-publication contract. */
+    int (*create_device)(struct storage_volume *volume,const struct storage_node *parent,const char *name,uint32_t mode,
+                         const struct reliefos_permissions *value,uint32_t device,struct storage_node *out);
     int (*remove)(struct storage_volume *volume,const struct storage_node *parent,const char *name,
                      const struct storage_node *node,bool directory);
     int (*rename)(struct storage_volume *volume,const struct storage_rename_args *args);

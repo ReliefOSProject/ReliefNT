@@ -153,6 +153,10 @@ struct vfs_backend_ops {
      * on failure. No namespace routing or EAGAIN after mutation commits. */
     int (*create_node)(void *context,const struct storage_node *parent,const char *name,uint32_t type,
                        const struct reliefos_permissions *value,const char *target,struct storage_node *out,void **pin);
+    /* Create a character/block inode with its independent Linux device number.
+     * The same publication and rollback contract as create_node applies. */
+    int (*create_device)(void *context,const struct storage_node *parent,const char *name,uint32_t type,
+                         const struct reliefos_permissions *value,uint32_t device,struct storage_node *out,void **pin);
     int (*getattr)(void *context,const struct vfs_path *path,struct linux_stat_abi *out);
     int (*statfs)(void *context,const struct storage_node *node,struct linux_statfs_abi *out);
     int (*write)(void *context,struct storage_node *node,uint64_t offset,
@@ -889,6 +893,18 @@ int vfs_path_new_file(const struct vfs_path *parent,const char *name,
  */
 int vfs_path_create_node(const struct vfs_path *parent,const char *name,uint32_t type,
                             const struct reliefos_permissions *value,const char *target,struct vfs_path *out);
+/** @brief Create a character or block inode through its retained parent.
+ * @param parent Held directory and attachment.
+ * @param name Literal child name.
+ * @param type Linux S_IFCHR or S_IFBLK.
+ * @param value Authorized final permissions and ownership.
+ * @param device Linux encoded device number.
+ * @param out Optional created path, retained on success.
+ * @return Zero or negative errno. Readonly and unsupported providers reject
+ * creation; allocation and provider failures leave no published member.
+ */
+int vfs_path_create_device(const struct vfs_path *parent,const char *name,uint32_t type,
+                              const struct reliefos_permissions *value,uint32_t device,struct vfs_path *out);
 /** @brief Unlink/rmdir the exact retained directory member.
  * @param ns Borrowed shared namespace under execution ownership.
  * @param path Borrowed victim path retaining its parent, inode and provider.

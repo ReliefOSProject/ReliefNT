@@ -288,7 +288,7 @@ static const struct vfs_backend_ops storage_vfs_ops={
     .finish=storage_vfs_finish,.destroy=storage_vfs_destroy,.can_unmount=storage_vfs_can_unmount,.remount=storage_vfs_remount,
     .remount_options=storage_vfs_remount_options,
     .read=storage_vfs_read,.read_cursor=storage_vfs_read_cursor,.readdir=storage_vfs_readdir,.permissions=storage_backend_permissions,
-    .mount_flags=storage_vfs_flags,.create_node=storage_backend_create_node,
+    .mount_flags=storage_vfs_flags,.create_node=storage_backend_create_node,.create_device=storage_backend_create_device,
     .getattr=storage_backend_getattr,.statfs=storage_backend_statfs,
     .getxattr=storage_vfs_getxattr,.listxattr=storage_vfs_listxattr,
     .readdir_name=storage_vfs_readdir_name,

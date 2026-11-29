@@ -643,12 +643,9 @@ int64_t syscall_dispatch_regs_legacy(uint64_t number, uint64_t a0, uint64_t a1, 
         return syscall_legacy_process(number, a0, a1, a2, a3, a4, a5);
     if (number == __NR_mknod || number == __NR_mknodat) {
         uint32_t mode=(uint32_t)(number==__NR_mknodat ? a2 : a1);
-        uint32_t type=mode&LINUX_S_IFMT;if(!type)type=LINUX_S_IFREG;
-        if(type!=LINUX_S_IFREG && type!=LINUX_S_IFIFO && type!=LINUX_S_IFSOCK)
-            return type==LINUX_S_IFCHR || type==LINUX_S_IFBLK ? -RELIEFOS_EOPNOTSUPP : -RELIEFOS_EINVAL;
-        return syscall_create_object(task_lookup_namespace(actor), actor,
+        return syscall_mknod_object(task_lookup_namespace(actor), actor,
             number==__NR_mknodat ? (int32_t)a0 : LINUX_AT_FDCWD,
-            number==__NR_mknodat ? a1 : a0,type,mode,NULL);
+            number==__NR_mknodat ? a1 : a0,mode,(uint32_t)(number==__NR_mknodat ? a3 : a2));
     }
     if (number == LINUX_SYS_CREAT)
         return syscall_open_object(task_lookup_namespace(actor), actor, LINUX_AT_FDCWD,
