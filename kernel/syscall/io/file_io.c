@@ -201,7 +201,8 @@ static void regular_stage_copy_read(struct regular_io_stage *s, uint32_t count)
  * A vector retains the OFD reservation between completed elements until its
  * common parent completion/cancellation, so another caller cannot interleave.
  * Execution ownership is required. Ordinary files use their retained provider
- * and optional OFD-local provider capture/cursor, never a diagnostic filename;
+ * and optional OFD-local provider capture/cursor for reads and writes, never
+ * a diagnostic filename;
  * genuine block nodes use the block service. No graph/module lock spans
  * callbacks. O_APPEND stats the actual inode; sync flags flush the retained
  * provider, except for the immediately committed proc diagnostic control.
@@ -307,7 +308,8 @@ int64_t syscall_regular_io(struct task *task, struct task_file *file, uint64_t b
                                                     io_buffer, length, &transferred);
         } else if (writing) {
             file->read_cursor.valid = 0;
-            ret = vfs_path_write(&file->path_ref,position+done,
+            ret = file->provider_file ? vfs_file_write(file->provider_file,position+done,
+                io_buffer,length,&transferred) : vfs_path_write(&file->path_ref,position+done,
                 io_buffer,length,&transferred);
         } else if(file->provider_file) {
             file->read_cursor.valid=0;

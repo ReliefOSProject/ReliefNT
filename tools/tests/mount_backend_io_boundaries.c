@@ -2,11 +2,13 @@
 /** @file
  * @brief Trap unrelated provider calls from the mount backend's FD tests.
  * The namespace handle has no data plane. Its front ends must answer before
- * reaching socket/terminal providers, file page staging or user page aliases.
+ * reaching socket/terminal providers or user page aliases. The cgroup
+ * control test is the only caller with a modeled staged-write input page.
  */
 #include "../../kernel/syscall/internal.h"
 #include <reliefnt/paging.h>
 #include <reliefnt/serial.h>
+#include <assert.h>
 #include <stdlib.h>
 
 #define UNREACHED(type, name, args) type name args { abort(); }
@@ -38,8 +40,6 @@ UNREACHED(int, serial_tx_user, (const void *b, size_t n))
 UNREACHED(void, console_serial_write_len, (const char *b, size_t n))
 UNREACHED(void, console_write_len, (const char *b, size_t n))
 UNREACHED(int, user_copy_to_task, (struct task *t, uint64_t a, const void *b, uint64_t n))
-UNREACHED(uint64_t, address_space_user_page_phys, (const struct address_space *as, uint64_t address))
-UNREACHED(uint64_t, address_space_user_page_flags, (const struct address_space *as, uint64_t address))
 UNREACHED(uint32_t, mm_page_refcount, (uint64_t phys))
 UNREACHED(void, mm_retain_page, (uint64_t phys))
 UNREACHED(int, page_cache_retain, (uint64_t phys))
@@ -49,5 +49,22 @@ UNREACHED(void *, paging_kernel_direct_map, (uint64_t phys))
 UNREACHED(void *, paging_ioremap_device_page, (uint64_t phys, uint64_t cache_bits))
 #undef UNREACHED
 
-/** @brief Supply a deterministic clock for the regular engine's zero-length path. */
+/* Only the cgroup fixture supplies a resident input page for staged writes. */
+uint64_t mount_backend_write_page;
+
+/** @brief Resolve the exact modeled host-backed user page, rejecting other I/O. */
+uint64_t address_space_user_page_phys(const struct address_space *as,uint64_t address)
+{
+    assert(as && mount_backend_write_page && (address & ~4095ULL)==mount_backend_write_page);
+    return mount_backend_write_page;
+}
+
+/** @brief The supplied writable command source is ordinary memory, not MMIO. */
+uint64_t address_space_user_page_flags(const struct address_space *as,uint64_t address)
+{
+    (void)address_space_user_page_phys(as,address);
+    return 0;
+}
+
+/** @brief Supply a deterministic clock for synchronous regular-file I/O. */
 uint64_t time_work_counter_us(void) { return 0; }

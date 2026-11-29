@@ -2909,6 +2909,7 @@ static void cgroup_expect_event(struct fsnotify_instance *instance,int wd,uint32
 static void cgroup_control_metadata(struct task *actor,const struct vfs_path *group,
                                     const struct vfs_path *alias)
 {
+    uint64_t saved_caps=actor->cap_effective;
     struct task delegate={.kind=TASK_KIND_USER,.fsuid=1500,.fsgid=1500};
     struct task outsider={.kind=TASK_KIND_USER,.fsuid=1501,.fsgid=1501};
     struct vfs_path procs={0},procs_ro={0},events={0},subtree={0},pids={0};
@@ -2939,11 +2940,128 @@ static void cgroup_control_metadata(struct task *actor,const struct vfs_path *gr
     assert(!vfs_path_stat(&subtree,&stat) && stat.st_mode==(LINUX_S_IFREG|0644));
     assert(!fs_permissions_chown_path(actor,&pids,1500,1500));
     assert(!vfs_path_stat(&pids,&stat) && stat.st_uid==1500 && stat.st_gid==1500);
-    actor->cap_effective=1ULL<<CAP_SYS_ADMIN;
+    actor->cap_effective=saved_caps;
 
     vfs_path_put(&pids);vfs_path_put(&subtree);vfs_path_put(&events);
     vfs_path_put(&procs_ro);vfs_path_put(&procs);
     puts("PASS cgroup control metadata: exact inode ownership and mode, readonly and DAC");
+}
+
+/** @brief Write a user command through the original opened description and real staged I/O. */
+static void cgroup_fd_command(struct task *actor,int fd,char *buffer,const char *command,int status)
+{
+    extern uint64_t mount_backend_write_page;
+    struct task_file *file=task_file_for_fd(actor,fd);
+    assert(file && file_can_write(file));
+    strcpy(buffer,command);
+    mount_backend_write_page=(uintptr_t)buffer & ~4095ULL;
+    int64_t rc=syscall_regular_io(actor,file,(uintptr_t)buffer,strlen(buffer),0,true,false);
+    mount_backend_write_page=0;
+    assert(rc==(status ? status : (int64_t)strlen(buffer)));
+}
+
+/** @brief Verify ownership-based delegation, including OFD credential lifetime and containment. */
+static void cgroup_delegation(struct vfs_namespace *ns,struct task *actor,
+                              const struct vfs_path *rw,const struct vfs_path *ro)
+{
+    const uint64_t admin=actor->cap_effective|(1ULL<<CAP_CHOWN);
+    const struct reliefos_permissions root_mode={0755,0,0};
+    struct vfs_path owned={0},peer={0},owned_ro={0},scope={0},procs={0},control={0};
+    assert(!vfs_path_create_node(rw,"managed",LINUX_S_IFDIR,&root_mode,NULL,&owned));
+    assert(!vfs_path_create_node(rw,"peer",LINUX_S_IFDIR,&root_mode,NULL,&peer));
+    assert(!vfs_path_lookup_child(ro,"managed",&owned_ro));
+    actor->cap_effective=admin;
+    assert(!fs_permissions_chown_path(actor,&owned,1500,1500));
+    assert(!fs_permissions_chown_path(actor,&peer,1500,1500));
+    assert(!vfs_path_lookup_child(&peer,"cgroup.procs",&control));
+    assert(!fs_permissions_chown_path(actor,&control,1500,1500));vfs_path_put(&control);
+    assert(!vfs_path_lookup_child(&owned,"cgroup.procs",&procs));
+    assert(!fs_permissions_chown_path(actor,&procs,0,5010));
+    assert(!fs_permissions_chmod_path(actor,&procs,0664));
+    assert(!vfs_path_lookup_child(&owned,"cgroup.subtree_control",&control));
+    assert(!fs_permissions_chown_path(actor,&control,1500,1500));vfs_path_put(&control);
+    assert(!vfs_path_lookup_child(&owned,"pids.max",&control));
+    assert(!fs_permissions_chown_path(actor,&control,1500,1500));vfs_path_put(&control);
+
+    _Alignas(4096) struct {
+        char command[16], child[40], outside[40], on_ro[40];
+        char child_procs[64], parent_procs[64], peer_procs[64], ro_procs[64];
+        char subtree[64], pids_max[64], threads[64];
+    } user={.child="/cgroup/managed/init.scope",.outside="/cgroup/forbidden",
+        .on_ro="/cgroup-ro/managed/forbidden",.child_procs="/cgroup/managed/init.scope/cgroup.procs",
+        .parent_procs="/cgroup/managed/cgroup.procs",.peer_procs="/cgroup/peer/cgroup.procs",
+        .ro_procs="/cgroup-ro/managed/cgroup.procs",.subtree="/cgroup/managed/cgroup.subtree_control",
+        .pids_max="/cgroup/managed/pids.max",.threads="/cgroup/managed/init.scope/cgroup.threads"};
+    uintptr_t saved_base=lookup_user_base;size_t saved_bytes=lookup_user_bytes;
+    lookup_user_base=(uintptr_t)&user;lookup_user_bytes=sizeof(user);
+    actor->fsuid=actor->fsgid=1500;actor->cap_effective=0;
+    assert(!syscall_create_object(ns,actor,LINUX_AT_FDCWD,(uintptr_t)user.child,LINUX_S_IFDIR,0755,NULL));
+    assert(syscall_create_object(ns,actor,LINUX_AT_FDCWD,(uintptr_t)user.outside,LINUX_S_IFDIR,0755,NULL)==-EACCES);
+    assert(syscall_create_object(ns,actor,LINUX_AT_FDCWD,(uintptr_t)user.on_ro,LINUX_S_IFDIR,0755,NULL)==-EROFS);
+    assert(vfs_path_create_node(rw,"forbidden",LINUX_S_IFDIR,&root_mode,NULL,NULL)==-EACCES);
+    assert(vfs_path_remove(ns,&peer,true)==-EACCES);
+    assert(!vfs_path_lookup_child(&owned,"init.scope",&scope));
+    struct linux_stat_abi attributes;
+    assert(!vfs_path_stat(&scope,&attributes) && attributes.st_uid==1500 && attributes.st_gid==1500);
+
+    const uint32_t delegated_gid=5010;
+    assert(!task_groups_set(actor,&delegated_gid,1));
+    int fd=syscall_open_object(ns,actor,LINUX_AT_FDCWD,(uintptr_t)user.child_procs,LINUX_O_WRONLY|LINUX_O_TRUNC,0);
+    assert(fd>=0);
+    int moved_fd=task_duplicate_file_fd(actor,fd,0,0);assert(moved_fd>=0);
+    task_discard_file_fd(actor,fd);
+    cgroup_fd_command(actor,moved_fd,user.command,"0",-EACCES);
+    assert(!actor->cgroup && !cgroup_tasks[1]->cgroup);
+
+    /* A later writer's raised credentials must not widen the existing OFD. */
+    actor->fsuid=actor->fsgid=0;actor->cap_effective=admin;
+    cgroup_fd_command(actor,moved_fd,user.command,"0",-EACCES);
+    cgroup_write_text(&owned,"cgroup.procs","0",0);
+    actor->fsuid=actor->fsgid=1500;actor->cap_effective=0;
+
+    /* The original supplementary group authorizes the common ancestor,
+     * even after the opener replaces its live group list. */
+    assert(!task_groups_set(actor,NULL,0));
+    assert(syscall_open_object(ns,actor,LINUX_AT_FDCWD,(uintptr_t)user.parent_procs,LINUX_O_WRONLY,0)==-EACCES);
+    cgroup_fd_command(actor,moved_fd,user.command,"904\n",0);
+    cgroup_check_text(&scope,"cgroup.procs","903\n");
+    cgroup_check_text(&scope,"cgroup.threads","903\n904\n");
+    assert(!task_groups_set(actor,&delegated_gid,1));
+    assert(syscall_open_object(ns,actor,LINUX_AT_FDCWD,(uintptr_t)user.ro_procs,LINUX_O_WRONLY,0)==-EROFS);
+    fd=syscall_open_object(ns,actor,LINUX_AT_FDCWD,(uintptr_t)user.peer_procs,LINUX_O_WRONLY,0);assert(fd>=0);
+    cgroup_fd_command(actor,fd,user.command,"0",-EACCES);task_discard_file_fd(actor,fd);
+    cgroup_check_text(&scope,"cgroup.procs","903\n");
+    cgroup_check_text(&peer,"cgroup.procs","");
+
+    fd=syscall_open_object(ns,actor,LINUX_AT_FDCWD,(uintptr_t)user.subtree,LINUX_O_WRONLY|LINUX_O_TRUNC,0);assert(fd>=0);
+    cgroup_fd_command(actor,fd,user.command,"+pids",0);task_discard_file_fd(actor,fd);
+    cgroup_check_text(&scope,"pids.current","2\n");
+    fd=syscall_open_object(ns,actor,LINUX_AT_FDCWD,(uintptr_t)user.pids_max,LINUX_O_WRONLY,0);assert(fd>=0);
+    cgroup_fd_command(actor,fd,user.command,"0",-EPERM);task_discard_file_fd(actor,fd);
+    cgroup_check_text(&owned,"pids.max","max\n");
+    assert(!vfs_path_lookup_child(&scope,"cgroup.threads",&control));
+    assert(!fs_permissions_chmod_path(actor,&control,0644));vfs_path_put(&control);
+    fd=syscall_open_object(ns,actor,LINUX_AT_FDCWD,(uintptr_t)user.threads,LINUX_O_WRONLY,0);assert(fd>=0);
+    cgroup_fd_command(actor,fd,user.command,"0",-EPERM);task_discard_file_fd(actor,fd);
+
+    fd=syscall_open_object(ns,actor,LINUX_AT_FDCWD,(uintptr_t)user.parent_procs,LINUX_O_WRONLY,0);assert(fd>=0);
+    actor->fsuid=0;assert(!fs_permissions_chmod_path(actor,&procs,0644));actor->fsuid=1500;
+    cgroup_fd_command(actor,fd,user.command,"0",-EACCES);
+    actor->fsuid=0;assert(!fs_permissions_chmod_path(actor,&procs,0664));actor->fsuid=1500;
+    cgroup_fd_command(actor,fd,user.command,"0",0);task_discard_file_fd(actor,fd);
+    assert(vfs_path_remove(ns,&owned_ro,true)==-EROFS);
+    assert(!syscall_remove_object(ns,actor,LINUX_AT_FDCWD,(uintptr_t)user.child,true));
+    cgroup_fd_command(actor,moved_fd,user.command,"0",-ENODEV);
+    task_discard_file_fd(actor,moved_fd);
+    task_groups_release(actor);
+
+    actor->fsuid=actor->fsgid=0;actor->cap_effective=admin;
+    cgroup_write_text(rw,"cgroup.procs","0",0);
+    assert(!vfs_path_remove(ns,&owned,true) && !vfs_path_remove(ns,&peer,true));
+    vfs_path_put(&procs);vfs_path_put(&scope);vfs_path_put(&owned_ro);
+    vfs_path_put(&peer);vfs_path_put(&owned);
+    lookup_user_base=saved_base;lookup_user_bytes=saved_bytes;
+    puts("PASS cgroup2 delegation: writable child, opener DAC, containment, readonly and protected controls");
 }
 
 /** @brief Exercise cgroup attachments, generated controls, migration and inode lifetime. */
@@ -2951,8 +3069,10 @@ static void cgroup_mount_syscalls(struct vfs_namespace *ns,const struct vfs_path
 {
     assert(!vfs_kernel_mkdir(ns,"/cgroup",0755));
     assert(!vfs_kernel_mkdir(ns,"/cgroup-ro",0755));
-    struct task actor={.pid=903,.kind=TASK_KIND_USER,.state=TASK_RUNNING,.cap_effective=1ULL<<CAP_SYS_ADMIN};
+    const uint64_t admin=(1ULL<<CAP_SYS_ADMIN)|(1ULL<<CAP_DAC_OVERRIDE);
+    struct task actor={.pid=903,.kind=TASK_KIND_USER,.state=TASK_RUNNING,.cap_effective=admin};
     struct task thread={.pid=904,.tgid=903,.kind=TASK_KIND_USER,.state=TASK_READY};
+    sched_task_limits(&actor)->nofile.rlim_cur=32;
     cgroup_tasks[0]=&actor;cgroup_tasks[1]=&thread;
     vfs_path_get(root,&actor.fs_paths.root);vfs_path_get(root,&actor.fs_paths.cwd);
     struct {char source[16],target[32],type[16],options[40];} user={
@@ -2991,6 +3111,7 @@ static void cgroup_mount_syscalls(struct vfs_namespace *ns,const struct vfs_path
     assert(!vfs_path_lookup_child(&alias,"pids.max",&old));
     assert(!vfs_path_lookup_child(&alias,"cgroup.events",&events));
     cgroup_control_metadata(&actor,&group,&alias);
+    cgroup_delegation(ns,&actor,&rw,&ro);
     struct fsnotify_instance *watch=NULL;
     struct fsnotify_key key;
     assert(!fsnotify_create(0,NULL,NULL,&watch));
@@ -3001,8 +3122,8 @@ static void cgroup_mount_syscalls(struct vfs_namespace *ns,const struct vfs_path
 
     cgroup_write_text(&group,"pids.max","0",0);
     actor.cap_effective=0;
-    cgroup_write_text(&group,"cgroup.procs","904",-EPERM);
-    actor.cap_effective=1ULL<<CAP_SYS_ADMIN;
+    cgroup_write_text(&group,"cgroup.procs","904",-EACCES);
+    actor.cap_effective=admin;
     cgroup_write_text(&group,"cgroup.procs","904\n",0);
     cgroup_check_text(&alias,"cgroup.procs","903\n");
     cgroup_check_text(&alias,"cgroup.threads","903\n904\n");

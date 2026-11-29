@@ -128,7 +128,9 @@ void device_mapping_put(struct device_mapping *mapping)
 void task_file_put(struct task_file *description)
 { (void)description; abort(); }
 int storage_inode_put(struct storage_inode_ref *reference) { (void)reference; return 0; }
+#ifndef RELIEFNT_FIXTURE_REAL_GROUPS
 void task_groups_release(struct task *task) { (void)task; }
+#endif
 __attribute__((noreturn)) void bugcheck_panic(const char *message)
 {
     (void)message;

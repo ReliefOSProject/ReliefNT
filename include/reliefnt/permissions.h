@@ -7,6 +7,31 @@
 #define FS_ACCESS_EXEC 1U
 #define FS_ACCESS_WRITE 2U
 #define FS_ACCESS_READ 4U
+
+/** @brief Filesystem identity and effective DAC capabilities, without a task pointer. */
+struct fs_access_cred {
+    uint32_t uid, gid;
+    uint64_t caps;
+    struct task_groups *groups; /**< Immutable list; retain it if the snapshot outlives the task access. */
+};
+
+/** @brief Borrow the credentials used by one mode authorization.
+ * @param task Execution-owned source, NULL for trusted kernel access.
+ * @param real_ids Select the real IDs and applicable permitted capabilities.
+ * @return A value snapshot with a borrowed supplementary group list.
+ */
+struct fs_access_cred fs_access_credentials(const struct task *task,bool real_ids);
+/** @brief Check normal DAC using only an inode type, mode and explicit credentials.
+ * @param cred Borrowed snapshot whose optional group list remains live.
+ * @param directory Whether directory search, rather than file execute, is requested.
+ * @param value Borrowed inode ownership and mode.
+ * @param access FS_ACCESS_* mask.
+ * @return Zero or negative errno. No mount policy, allocation or I/O; safe
+ * under a spinlock when callers stabilize metadata and credentials.
+ */
+int fs_permissions_check_mode(const struct fs_access_cred *cred,bool directory,
+                              const struct reliefos_permissions *value,uint32_t access);
+
 /** @brief Apply DAC and filesystem policy to an already retained object.
  * @param task Borrowed credentials, NULL for trusted kernel capability access.
  * @param path Borrowed held path, stable under execution ownership.
@@ -79,6 +104,10 @@ int fs_virtual_chown(const struct task *task,const char *intrinsic,
  */
 bool task_in_group(const struct task *task, uint32_t gid, bool real_ids);
 void task_groups_retain(struct task_groups *groups);
+/** @brief Drop an optional owned reference to an immutable supplementary group list.
+ * @param groups Retained list (freed on its last reference), or NULL.
+ */
+void task_groups_put(struct task_groups *groups);
 void task_groups_release(struct task *task);
 int task_groups_set(struct task *task, const uint32_t *ids, uint32_t count);
 

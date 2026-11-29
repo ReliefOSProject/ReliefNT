@@ -10,6 +10,9 @@
 
 struct vfs_lookup_cache_entry;
 
+/** @brief A provider's private capture and the path it owns until final close. */
+struct vfs_open_file {struct vfs_path path;void *state;};
+
 /** @brief Publish one committed change to a live mount graph.
  * @param ns Borrowed graph under execution ownership, NULL is ignored.
  * Advances its mount-view generation and wakes poll waiters without allocation.

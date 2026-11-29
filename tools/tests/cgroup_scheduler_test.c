@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Real scheduler, hierarchy and cgroup backend. Model only MM/CPU, empty
  * descriptors, and the deferred notification boundary in this host fixture. */
+#define RELIEFNT_FIXTURE_REAL_GROUPS
 #define main exit_logging_fixture_main
 #include "task_exit_logging_test.c"
 #undef main
@@ -50,8 +51,6 @@ int task_sysv_sem_clone(struct task *parent, struct task *child, uint64_t flags)
 void storage_inode_retain(struct storage_inode_ref *inode) { assert(!inode); }
 /** @brief Reject an executable write denial on an empty image. */
 int storage_inode_deny_write(struct storage_inode_ref *inode) { assert(!inode); abort(); }
-/** @brief The fixture starts from root credentials with no supplementary groups. */
-void task_groups_retain(struct task_groups *groups) { assert(!groups); }
 /** @brief No mapped file descriptors are owned by the modeled MM. */
 struct task_file *task_file_get(struct task_file *file) { assert(!file); return NULL; }
 /** @brief Reject a device-backed VMA in the empty modeled address space. */

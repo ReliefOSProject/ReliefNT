@@ -53,15 +53,17 @@ void cgroup_put_locked(struct cgroup *g)
     if (!--g->refs) queue_locked(g, 0);
 }
 
-/** @brief Construct a fully initialized empty child before publishing it. */
+/** @brief Construct and publish an empty child with a name safe for procfs records. */
 int cgroup_mkdir(struct cgroup *parent, const char *name, const struct reliefos_permissions *mode,
                  struct cgroup **out)
 {
     if (!parent->linked) return -ENOENT;
     if (!__builtin_strncmp(name, "cgroup.", 7)) return -EINVAL;
+    size_t n = 0;
+    for (; name[n]; ++n)
+        if (name[n] == '\n') return -EINVAL;
     for (struct cgroup *child = parent->children; child; child = child->sibling)
         if (!__builtin_strcmp(child->name, name)) return -EEXIST;
-    size_t n = __builtin_strlen(name);
     if (parent->path_length + 1 + n >= VFS_PATH_MAX) return -ENAMETOOLONG;
     if (last_id == UINT32_MAX) return -ENOSPC;
     struct cgroup *g = kernel_malloc(sizeof(*g) + n + 1);
@@ -204,31 +206,41 @@ static struct cgroup *common_ancestor(struct cgroup *a, struct cgroup *b)
     return a;
 }
 
-/** @brief Migrate the live process, not the selected individual thread.
+/** @brief Authorize and migrate the live process, not an individual thread.
+ * @param destination Live group approved by destination inode DAC.
+ * @param pid PID or TID; zero selects the current process.
+ * @param cred Borrowed credentials with which to check the common ancestor.
+ * @return Zero or negative errno before changing membership; caller holds
+ * both execution ownership and scheduler_lock.
  * An exited leader with surviving threads still identifies that process.
  * Migration may exceed a limit; subsequent fork admission enforces it. */
-int cgroup_move_locked(struct cgroup *destination, uint32_t pid)
+int cgroup_move_locked(struct cgroup *destination, uint32_t pid, const struct fs_access_cred *cred)
 {
     if (!destination->linked) return -ENODEV;
     struct task *target = pid ? sched_find(pid) : sched_current_task();
     if (!target || !target->pid || target->kind != TASK_KIND_USER) return -ESRCH;
     uint32_t tgid = sched_task_tgid(target);
     if (!cgroup_live_task(target) && target->pid != tgid) return -ESRCH;
-    struct cgroup *old = NULL;
+    struct cgroup *old = NULL, *ancestor = NULL;
     int64_t moved = 0;
     struct task *task;
     for (uint32_t i = 0; (task = sched_task_at(i)); ++i) {
         if (!cgroup_live_task(task) || sched_task_tgid(task) != tgid) continue;
-        struct cgroup *from = task->cgroup ? task->cgroup : &cgroup_root;
-        if (destination == from) return 0;
-        old = from;
+        if (!old) {
+            /* All live threads of a process share one domain. Inspect a live
+             * member, not a zombie leader whose reference may be stale. */
+            old = task->cgroup ? task->cgroup : &cgroup_root;
+            ancestor = common_ancestor(old, destination);
+            int rc = cgroup_procs_may_write(ancestor, cred);
+            if (rc) return rc;
+            if (destination == old) return 0;
+        }
         if (task->cgroup) cgroup_put_locked(task->cgroup);
         task->cgroup = destination->parent ? destination : NULL;
         if (task->cgroup) cgroup_get_locked(task->cgroup);
         ++moved;
     }
     if (!moved) return -ESRCH;
-    struct cgroup *ancestor = common_ancestor(old, destination);
     adjust_locked(old, ancestor, -moved, -moved);
     adjust_locked(destination, ancestor, moved, moved);
     return 0;

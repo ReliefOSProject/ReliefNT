@@ -120,13 +120,26 @@ cgroup v2
 ``mount("none", "/sys/fs/cgroup", "cgroup2", flags, data)`` 挂载统一控制组层级。
 ``/proc/filesystems`` 将其列为 ``nodev``，``statfs`` 返回 ``0x63677270``。
 所有挂载共享同一层级和 inode 身份，包括最后一次卸载后的重新挂载；只读等挂载点
-策略独立。管理员可以用 ``mkdir`` 创建控制组，用 ``rmdir`` 删除没有活任务和
-子组的非根组。
+策略独立。
 
 控制组目录与每个控制文件分别保存所有者、组和权限位。通过标准
 ``chmod``/``chown`` 变更某个 inode 不会影响同组的其他 inode；只读挂载
 拒绝变更。控制器停用并重新启用时生成新的控制文件，旧文件的权限不会继承。
-可写操作仍须有内核实现，且修改层级或控制值仍要求 ``CAP_SYS_ADMIN``。
+
+权限委派
+--------
+
+管理者可通过目录权限委派子树。对实际父目录有写入和搜索权限的调用者可以
+创建子组，或删除没有活任务和子组的非根组；删除还受目录 sticky 位约束。
+授予 ``cgroup.subtree_control`` 写权限只允许调整本组向下启用的控制器，
+不改变本组由父级管理的配额。``pids.max`` 的写入仍要求 ``CAP_SYS_ADMIN``，
+不会因为更改文件所有权或权限而开放给普通用户。
+
+迁移进程需要对目的组的 ``cgroup.procs`` 有写权限，也需要对源组与目的组最近
+共同祖先的 ``cgroup.procs`` 有写权限。共同祖先可以是源组或目的组自身。
+祖先检查在迁移前执行，使用打开文件时保存的文件系统凭据（包括附加组），
+不因复制、传递描述符或写入者的凭据变化而扩大权限。未获授权时返回
+``EACCES``，不修改任何线程的归属。
 
 成员与事件
 ----------
@@ -134,7 +147,7 @@ cgroup v2
 向 ``cgroup.procs`` 写入 PID 或 TID 会迁移该进程的所有活线程，不迁移子进程；
 写入 0 选择调用者。读取该文件列出本组的进程 ID；只读的 ``cgroup.threads``
 列出本组的线程 ID。``/proc/<pid>/cgroup`` 以 ``0::/路径`` 报告成员身份，
-不依赖控制组层级挂载在何处。只有拥有 ``CAP_SYS_ADMIN`` 的用户任务能修改层级和控制值。
+不依赖控制组层级挂载在何处。
 
 非根组的 ``cgroup.events`` 中，``populated`` 表示本组或后代是否仍有活线程，
 不包含僵尸。其变化与 ``pids.events``、``pids.events.local`` 的变化由 VFS worker
@@ -155,7 +168,7 @@ PID 配额
 僵尸仍计入 ``pids.current``，直至实际回收。带 ``WNOWAIT`` 的等待不回收配额。
 ``pids.events.local`` 记录本组触发的拒绝，``pids.events`` 还累计后代的拒绝。
 
-不支持 cgroup v1、threaded 模式、cgroup namespace、非特权委托或其他控制器。
+不支持 cgroup v1、threaded 模式、cgroup namespace 或其他控制器。
 ``nsdelegate``、``memory_recursiveprot`` 只接受为兼容性挂载参数，不启用相应功能。
 通知仅支持 inotify，不支持通过 ``POLLPRI`` 订阅状态变化。
 
@@ -165,7 +178,7 @@ PID 配额
 ``tools/test_mount_backend.py`` 覆盖 devtmpfs 共享挂载、元数据、设备号、符号
 链接、设备增删、用户替换、挂载策略和内存不足重试，也验证 devpts 实例隔离、
 选项、绑定、端点生命周期、编号回收及失败回滚。``tools/test_linux_pty.py``
-覆盖 PTY ABI、会话与主端挂断行为。控制组挂载、文件语义及 inotify 也由
+覆盖 PTY ABI、会话与主端挂断行为。控制组挂载、委派边界及 inotify 也由
 ``tools/test_mount_backend.py`` 覆盖；``tools/test_cgroup_scheduler.py`` 检查真实
 调度器的配额拒绝、创建回滚、退出及回收。来宾启动、udev 和 systemd 集成需要
 另行验证。

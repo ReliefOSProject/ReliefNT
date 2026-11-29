@@ -7,6 +7,22 @@
 #include <reliefnt/pty.h>
 #include <linux/mount.h>
 
+/** @brief Find a GID in the sorted immutable supplementary group list.
+ * @param groups Borrowed optional group list. @param gid Group to find.
+ * @return True if present. Bounded logarithmic search with no locking or I/O.
+ */
+static bool group_list_contains(const struct task_groups *groups,uint32_t gid)
+{
+    uint32_t lo=0,hi=groups ? groups->count : 0;
+    while(lo<hi) {
+        uint32_t mid=lo+(hi-lo)/2;
+        if(groups->ids[mid]==gid)return true;
+        if(groups->ids[mid]<gid)lo=mid+1;
+        else hi=mid;
+    }
+    return false;
+}
+
 /**
  * @brief Check filesystem or real primary and supplementary group membership.
  * @param task Borrowed task credentials, NULL for the kernel root-group default.
@@ -20,11 +36,7 @@ bool task_in_group(const struct task *task, uint32_t gid, bool real_ids)
 {
     if (!task) return !gid;
     uint32_t primary = real_ids ? task->gid : task->fsgid;
-    if (gid == primary) return true;
-    const struct task_groups *groups = task->groups;
-    if (groups) for (uint32_t i = 0; i < groups->count; ++i)
-        if (groups->ids[i] == gid) return true;
-    return false;
+    return gid==primary || group_list_contains(task->groups,gid);
 }
 
 void task_groups_retain(struct task_groups *groups)
@@ -32,11 +44,20 @@ void task_groups_retain(struct task_groups *groups)
     if (groups) __atomic_add_fetch(&groups->references, 1, __ATOMIC_RELAXED);
 }
 
+/** @copydoc task_groups_put */
+void task_groups_put(struct task_groups *groups)
+{
+    if (groups && !__atomic_sub_fetch(&groups->references, 1, __ATOMIC_ACQ_REL)) kernel_free(groups);
+}
+
+/** @brief Clear the task's supplementary group list and drop its reference.
+ * @param task Borrowed task whose credentials the caller owns.
+ */
 void task_groups_release(struct task *task)
 {
     struct task_groups *groups = task->groups;
     task->groups = NULL;
-    if (groups && !__atomic_sub_fetch(&groups->references, 1, __ATOMIC_ACQ_REL)) kernel_free(groups);
+    task_groups_put(groups);
 }
 
 int task_groups_set(struct task *task, const uint32_t *ids, uint32_t count)
@@ -156,19 +177,26 @@ int fs_virtual_permissions(const char *intrinsic,const struct storage_node *node
     *value=(struct reliefos_permissions){mode,0,0};return 0;
 }
 
-/* Shared DAC policy; the caller selects exactly one inode metadata authority. */
-static int check_mode(const struct task *task,const struct storage_node *node,
-                          const struct reliefos_permissions *value,uint32_t access,bool real_ids)
+/** @copydoc fs_access_credentials */
+struct fs_access_cred fs_access_credentials(const struct task *task,bool real_ids)
 {
-    uint32_t uid = task ? (real_ids ? task->uid : task->fsuid) : 0;
-    uint64_t caps = !task ? UINT64_MAX : real_ids ?
-        (task->uid ? 0 : task->cap_permitted) : task->cap_effective;
-    uint32_t shift = uid == value->uid ? 6 : task_in_group(task, value->gid, real_ids) ? 3 : 0;
+    if(!task)return (struct fs_access_cred){.caps=UINT64_MAX};
+    return (struct fs_access_cred){.uid=real_ids ? task->uid : task->fsuid,
+        .gid=real_ids ? task->gid : task->fsgid,.groups=task->groups,
+        .caps=real_ids ? (task->uid ? 0 : task->cap_permitted) : task->cap_effective};
+}
+
+/** @copydoc fs_permissions_check_mode */
+int fs_permissions_check_mode(const struct fs_access_cred *cred,bool directory,
+                              const struct reliefos_permissions *value,uint32_t access)
+{
+    uint32_t shift=cred->uid==value->uid ? 6 :
+        cred->gid==value->gid || group_list_contains(cred->groups,value->gid) ? 3 : 0;
     if (((value->mode >> shift) & access) == access) return 0;
-    if ((caps & (1ULL << CAP_DAC_OVERRIDE)) &&
-        (!(access & FS_ACCESS_EXEC) || node->type == RELIEFOS_FS_TYPE_DIR || (value->mode & 0111u))) return 0;
-    if ((caps & (1ULL << CAP_DAC_READ_SEARCH)) &&
-        (node->type == RELIEFOS_FS_TYPE_DIR ? !(access & FS_ACCESS_WRITE) : access == FS_ACCESS_READ)) return 0;
+    if ((cred->caps & (1ULL << CAP_DAC_OVERRIDE)) &&
+        (!(access & FS_ACCESS_EXEC) || directory || (value->mode & 0111u))) return 0;
+    if ((cred->caps & (1ULL << CAP_DAC_READ_SEARCH)) &&
+        (directory ? !(access & FS_ACCESS_WRITE) : access == FS_ACCESS_READ)) return 0;
     return -RELIEFOS_EACCES;
 }
 
@@ -187,7 +215,9 @@ int fs_permissions_check_path(const struct task *task,const struct vfs_path *pat
         node->type==RELIEFOS_FS_TYPE_SYMLINK))return -RELIEFOS_EROFS;
     if(node->type==RELIEFOS_FS_TYPE_FILE && (access&FS_ACCESS_EXEC) && (flags&MS_NOEXEC))return -RELIEFOS_EACCES;
     struct reliefos_permissions value;int ret=vfs_path_permissions(path,&value,false);
-    return ret<0 ? ret : check_mode(task,node,&value,access,real_ids);
+    if(ret<0)return ret;
+    struct fs_access_cred cred=fs_access_credentials(task,real_ids);
+    return fs_permissions_check_mode(&cred,node->type==RELIEFOS_FS_TYPE_DIR,&value,access);
 }
 
 /** @brief Apply the common chmod policy without performing metadata I/O.

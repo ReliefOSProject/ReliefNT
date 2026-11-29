@@ -296,7 +296,8 @@ static int64_t transfer_complete(struct task *task)
 /** @brief Copy retained source bytes to the original output description.
  * @param state Owned transfer metadata with unread buffered bytes, required.
  * @param written Required output count, cleared before dispatch.
- * @return Zero or provider/stream errno, preserving short accepted progress.
+ * @return Zero or provider/stream errno, preserving short accepted progress
+ * and the original destination's per-open write authority.
  * Callbacks run under execution ownership without graph/module locks; the
  * state owns provider code and stable kernel staging bytes through waits.
  */
@@ -306,7 +307,8 @@ static int transfer_output(struct task_transfer_state *state,uint32_t *written)
     const void *bytes=state->bytes+state->consumed;
     uint32_t count=state->buffered-state->consumed;*written=0;
     if(output->node.type==RELIEFOS_FS_TYPE_FILE)
-        return vfs_path_write(&output->path_ref,state->output_position,bytes,count,written);
+        return output->provider_file ? vfs_file_write(output->provider_file,state->output_position,bytes,count,written) :
+            vfs_path_write(&output->path_ref,state->output_position,bytes,count,written);
     int rc=output->flags&TASK_FILE_FLAG_PIPE ? task_pipe_write(output,bytes,count) :
         output->flags&TASK_FILE_FLAG_SOCKET_UNIX ? task_socket_write(output,bytes,count) :
         task_inet_write(output,bytes,count);

@@ -36,12 +36,25 @@ int vfs_file_open(const struct vfs_path *path,uint32_t flags,struct vfs_open_fil
  * @param capacity Destination byte count.
  * @param read Required actual count output, cleared on validation failure.
  * @return Provider status or negative errno with bounded output count.
+ * Captures without a read callback use the retained path's normal reader.
  * Execution ownership required; no graph/module lock spans callbacks.
  */
 int vfs_file_read(struct vfs_open_file *file,uint64_t offset,void *buffer,uint32_t capacity,uint32_t *read);
+/** @brief Write through a retained open description's optional provider capture.
+ * @param file Borrowed live handle, required; caller has checked write access.
+ * @param offset Positional byte offset.
+ * @param bytes Kernel-accessible source, nullable only at zero length.
+ * @param length Source byte count.
+ * @param written Required actual count output, cleared on validation failure.
+ * @return Zero or negative errno with bounded output. Uses path-based writing
+ * if the provider captures only reads. Mount policy and notifications apply
+ * equally on either path; no graph/module lock spans the callback.
+ */
+int vfs_file_write(struct vfs_open_file *file,uint64_t offset,const void *bytes,
+                   uint32_t length,uint32_t *written);
 /** @brief Consume one captured open state before its path/code can retire.
  * @param file Owned optional handle, NULL is ignored; caller clears its slot.
- * @return None. Final OFD cleanup only, after all in-flight reads finish.
+ * @return None. Final OFD cleanup only, after all in-flight I/O finishes.
  * Execution ownership required; no graph/module lock spans provider cleanup.
  */
 void vfs_file_close(struct vfs_open_file *file);
@@ -125,14 +138,17 @@ struct vfs_backend_ops {
     int (*read_cursor)(void *context,const struct storage_node *node,uint64_t offset,
                         void *buffer,uint32_t capacity,uint32_t *read,
                         struct storage_read_cursor *cursor,uint64_t mount_flags);
-    /* Optional OFD-local capture/read/release trio. open is nonblocking and
-     * returns NULL when this inode needs no private state. Any returned state,
+    /* Optional OFD-local capture, at least one I/O callback, and release.
+     * open is nonblocking and returns NULL when this inode needs no private state. Any returned state,
      * including on error, is owned by the caller and consumed by file_close.
      * The retained provider path outlives every callback; no graph lock spans
-     * callbacks. Authorization precedes open, and O_PATH bypasses the trio. */
+     * callbacks. Authorization precedes open, and O_PATH bypasses capture.
+     * Direction without a capture callback uses the corresponding path I/O. */
     int (*file_open)(void *context,const struct storage_node *node,uint32_t flags,void **state);
     int (*file_read)(void *context,const struct storage_node *node,void *state,
                      uint64_t offset,void *buffer,uint32_t capacity,uint32_t *read,uint64_t mount_flags);
+    int (*file_write)(void *context,struct storage_node *node,void *state,
+                      uint64_t offset,const void *bytes,uint32_t length,uint32_t *written);
     void (*file_close)(void *context,const struct storage_node *node,void *state);
     /* Optional readiness and generation for a captured OFD. Probes with
      * consume=false must preserve pending events for nested epoll watches. */

@@ -17,6 +17,7 @@ enum cgroup_file {
 };
 
 struct cgroup_control_metadata;
+struct fs_access_cred;
 
 /* Topology/index and VFS operations require the execution writer. All task
  * membership, counters, controller state, refs and pending bits are also
@@ -57,8 +58,20 @@ bool cgroup_pids_enabled(const struct cgroup *group);
  * @return Zero or negative errno without a partial controller change.
  */
 int cgroup_set_subtree_locked(struct cgroup *group, bool enabled, uint32_t uid, uint32_t gid);
-/** @brief Move the live thread group identified by PID or TID under scheduler_lock. */
-int cgroup_move_locked(struct cgroup *destination, uint32_t pid);
+/** @brief Check write DAC on the common ancestor's actual cgroup.procs inode.
+ * @param group Live ancestor held by the hierarchy under execution ownership.
+ * @param cred Borrowed opener credentials (current credentials for path I/O).
+ * @return Zero or EACCES, without lookup, allocation or I/O under scheduler_lock.
+ */
+int cgroup_procs_may_write(struct cgroup *group, const struct fs_access_cred *cred);
+/** @brief Move the live thread group only within the authorized hierarchy.
+ * @param destination Live group with destination file write access already admitted.
+ * @param pid PID or TID; zero selects the calling process.
+ * @param cred Borrowed credentials for the common-ancestor check.
+ * @return Zero or negative errno before any move. VFS execution ownership
+ * and scheduler_lock cover both authorization and the membership update.
+ */
+int cgroup_move_locked(struct cgroup *destination, uint32_t pid, const struct fs_access_cred *cred);
 /** @brief Identify a live, published user thread in the locked task table. */
 bool cgroup_live_task(const struct task *task);
 /** @brief Export an inode's globally unique key for a borrowed group and epoch. */

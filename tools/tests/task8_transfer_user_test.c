@@ -47,6 +47,10 @@ int vfs_path_write(const struct vfs_path *path, uint64_t offset, const void *byt
 { assert(path == &destination.path_ref && offset == 2 && length == expected_copy && !memcmp(bytes, "abc", length));
   ++writes; *written = length; if (block_after_write) { blocked = block_after_write; contended = true; }
   return 0; }
+/** @brief Reject per-open writes in this stateless path-provider fixture. */
+int vfs_file_write(struct vfs_open_file *file, uint64_t offset, const void *bytes,
+                   uint32_t length, uint32_t *written)
+{ (void)file; (void)offset; (void)bytes; (void)length; (void)written; abort(); }
 int vfs_path_sync_after_write(const struct vfs_path *path, bool data_only)
 { assert(path == &destination.path_ref && data_only); return sync_wait ? -EAGAIN : 0; }
 void storage_set_io_async_context(bool enabled) { assert(!enabled); }
