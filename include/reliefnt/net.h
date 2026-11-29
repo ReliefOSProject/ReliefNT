@@ -338,11 +338,13 @@ bool net_interface_present(void);
 bool net_interface_admin_up(void);
 
 /** @brief Transmit raw IPv4 with an optional bound output device.
+ * @param ns Borrowed network, NULL for the initial network. Hardware output
+ * requires the initial network and a physical route.
  * @param ifindex Bound device or zero for route selection. @param destination Peer IPv4.
  * @param source Bound source or zero. @param protocol IP protocol.
  * @param header_included Payload contains an IPv4 header. @param data Borrowed bytes.
  * @param length Byte count. @return Bytes accepted or negative Linux errno. */
-int net_ipv4_send_raw_on(uint32_t ifindex, uint32_t destination, uint32_t source,
+int net_ipv4_send_raw_on(struct net_namespace *ns, uint32_t ifindex, uint32_t destination, uint32_t source,
                           uint8_t protocol, bool header_included, const void *data, uint32_t length);
 /** @brief Transmit a UDP message through the selected interface and route.
  * @param ns Borrowed network, NULL for the initial network. Hardware output

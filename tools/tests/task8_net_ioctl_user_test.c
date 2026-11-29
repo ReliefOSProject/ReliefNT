@@ -21,6 +21,12 @@ static uint64_t blocked;
 static bool block_output;
 static struct task_file net_file={.used=1,.flags=TASK_FILE_FLAG_SOCKET_INET};
 static struct net_namespace *udp_creating_ns;
+static struct net_namespace *packet_creating_ns;
+struct net_namespace *task_packet_namespace(const struct task_file *file)
+{
+    assert(file == &net_file);
+    return packet_creating_ns;
+}
 struct net_namespace *task_udp_namespace(const struct task_file *file)
 {
     assert(file == &net_file);
@@ -96,6 +102,18 @@ int main(void)
         .operation = RELIEFOS_NET_CONTROL_CONFIG};
     assert(scoped(RELIEFOS_NET_CONTROL_IOCTL, (uintptr_t)&ctrl) == -LINUX_EOPNOTSUPP);
     task_lookup_scope_cancel(&current);
+    packet_creating_ns = creating;
+    net_file.kind = TASK_FILE_KIND_PACKET;
+    req = (struct ifreq){.ifr_name = "lo"};
+    assert(!scoped(SIOCGIFFLAGS, (uintptr_t)&req) && (req.data.flags & IFF_UP));
+    task_lookup_scope_cancel(&current);
+    req = (struct ifreq){.ifr_name = "eth0"};
+    assert(scoped(SIOCGIFINDEX, (uintptr_t)&req) == -LINUX_ENODEV);
+    task_lookup_scope_cancel(&current);
+    assert(scoped(RELIEFOS_NET_CONTROL_IOCTL, (uintptr_t)&ctrl) == -LINUX_EOPNOTSUPP);
+    task_lookup_scope_cancel(&current);
+    packet_creating_ns = NULL;
+    net_file.kind = TASK_FILE_KIND_UDP;
     udp_creating_ns = NULL;
     req = (struct ifreq){.ifr_name = "eth0"};
     assert(!scoped(SIOCGIFINDEX, (uintptr_t)&req) && req.data.value == 2);
@@ -104,7 +122,7 @@ int main(void)
     net_file.kind = 0;
     net_namespace_put(creating);
     net_namespace_put(moved);
-    puts("PASS UDP creating-net ioctl after task movement and scoped private-control rejection");
+    puts("PASS UDP/raw/AF_PACKET creating-net ioctl after task movement and scoped private-control rejection");
     puts("PASS INET ioctls: fixed and nested output waits, immutable inputs, ignored unknown operand");
     return 0;
 }

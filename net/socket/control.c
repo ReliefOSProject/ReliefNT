@@ -16,8 +16,8 @@
  * @param file Borrowed socket OFD under execution ownership.
  * @param request Native ioctl number. @param address User argument address.
  * @return Zero, negative errno, or a user-memory prerequisite wait marker.
- * Netlink, UDP and TCP interface operations use the retained creation network
- * and its user owner. Private global control on noninitial UDP/TCP returns EOPNOTSUPP.
+ * Netlink, UDP, TCP and raw/packet interface operations use the retained creation
+ * network and its user owner. Private global control in other networks returns EOPNOTSUPP.
  */
 int task_net_control(struct task_file *file, uint32_t request, uint64_t address)
 {
@@ -42,6 +42,7 @@ int task_net_control(struct task_file *file, uint32_t request, uint64_t address)
     }
     struct net_namespace *ns = NULL;
     if (file->kind == TASK_FILE_KIND_UDP) ns = task_udp_namespace(file);
+    else if (file->kind == TASK_FILE_KIND_PACKET) ns = task_packet_namespace(file);
     else if (file->kind != TASK_FILE_KIND_PACKET && file->kind != TASK_FILE_KIND_NETLINK)
         ns = net_socket_namespace((int32_t)file->aux);
     if (request >= 0x8900 && request <= 0x89ff) {

@@ -182,9 +182,14 @@ void net_ipv6_socket_error(const uint8_t *packet,uint32_t length,int error,uint3
  * @param ifindex Interface index, zero to skip interface filtering. @param packet Quoted packet.
  * @param length Available quote bytes. @param error Positive Linux errno. @param mtu MTU or zero. */
 void net_ipv6_socket_error_on(struct net_namespace *ns, uint32_t ifindex,const uint8_t *packet,uint32_t length,int error,uint32_t mtu);
-/** @brief Render tcp6/udp6/raw6 socket state without driving I/O.
+/** @brief Render the initial network's tcp6/udp6/raw6 state without driving I/O.
  * @param stream Slice output. @param leaf Requested standard proc basename. */
 void net_ipv6_transport_proc_emit(struct text_stream *stream,const char *leaf);
+/** @brief Render a network's tcp6/udp6/raw6 state without driving I/O.
+ * @param ns Borrowed network, NULL for the permanent initial network.
+ * @param stream Caller-owned output slice. @param leaf Standard proc basename.
+ */
+void net_ipv6_transport_proc_emit_on(struct net_namespace *ns, struct text_stream *stream, const char *leaf);
 /** @brief Notify the selected network's route subscribers of protocol state changes.
  * Runs under execution ownership and retains the previous baseline on OOM.
  * @param ns Borrowed network, NULL for the permanent initial network.

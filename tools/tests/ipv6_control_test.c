@@ -79,9 +79,13 @@ void net_loopback_proc_emit(struct net_namespace *ns, struct text_stream *stream
 void net_arp_proc_emit(struct text_stream *stream) { (void)stream; }
 void net_udp_proc_emit(struct net_namespace *ns, struct text_stream *stream) { (void)ns; (void)stream; }
 void net_udp6_proc_emit(struct net_namespace *ns, struct text_stream *stream) { (void)ns; (void)stream; }
+void net_tcp6_proc_emit(struct net_namespace *ns, struct text_stream *stream)
+{ (void)ns; text_string(stream,"tcp6\n"); }
 void unix_proc_emit(struct text_stream *stream) { (void)stream; }
 void net_ipv6_transport_proc_emit(struct text_stream *stream,const char *leaf)
 { text_string(stream,leaf); text_string(stream,"\n"); }
+void net_ipv6_transport_proc_emit_on(struct net_namespace *ns, struct text_stream *stream,const char *leaf)
+{ (void)ns; text_string(stream,leaf); text_string(stream,"\n"); }
 uint32_t net_ipv6_addresses(struct net_namespace *ns, struct net_ipv6_address *out, uint32_t capacity)
 {
     for (unsigned i = 0; ns && i < 2; ++i) {

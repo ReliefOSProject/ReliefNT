@@ -355,7 +355,7 @@ int64_t syscall_legacy_ioctl(uint64_t number, uint64_t a0, uint64_t a1, uint64_t
             (a1 == SIOCSIFADDR || a1 == SIOCDIFADDR || a1 == SIOCADDRT || a1 == SIOCDELRT))
             return net_ipv6_interface_ioctl(file->kind == TASK_FILE_KIND_UDP ?
                                              task_udp_namespace(file) :
-                                             file->kind == TASK_FILE_KIND_PACKET ? NULL :
+                                             file->kind == TASK_FILE_KIND_PACKET ? task_packet_namespace(file) :
                                              net_socket_namespace((int32_t)file->aux), (uint32_t)a1, a2);
         if (file && (file->flags & TASK_FILE_FLAG_SOCKET_INET))
             return task_net_control(file, (uint32_t)a1, a2);

@@ -52,8 +52,8 @@ msgstr ""
 msgid "配置与观测"
 msgstr "設定と観測"
 
-msgid "``AF_NETLINK`` / ``NETLINK_ROUTE`` 按 socket 创建时的网络 scope 提供链路、IPv4/IPv6 地址和路由查询及修改，传递 FD 后继续使用该 scope。修改需要该网络 scope 的 user owner 的 ``CAP_NET_ADMIN``。``getifaddrs()`` 通过标准查询获取该空间的 IPv6 地址。IPv6 地址和路由 ioctl 使用对应网络的状态与 owner 权限，根据 socket family 选择参数布局。UDP 和 TCP socket 的接口、IPv6 地址和路由 ioctl 使用创建网络。raw socket 的 ioctl 随其 transport 隔离接通。"
-msgstr "``AF_NETLINK`` / ``NETLINK_ROUTE`` はソケット作成時に保持したネットワーク scope のリンク、IPv4/IPv6 アドレス、経路を照会・変更し、FD 転送後もその scope を使用します。変更にはネットワークの user owner における ``CAP_NET_ADMIN`` が必要です。``getifaddrs()`` は標準照会でその空間の IPv6 アドレスを取得します。IPv6 アドレスと経路の ioctl は対象ネットワークの状態と owner 権限を使用し、引数形式は socket family で選択します。UDP と TCP のインターフェース、IPv6 アドレス、経路 ioctl は作成元ネットワークを使用します。raw socket の ioctl は transport の隔離に合わせて対応します。"
+msgid "``AF_NETLINK`` / ``NETLINK_ROUTE`` 按 socket 创建时的网络 scope 提供链路、IPv4/IPv6 地址和路由查询及修改，传递 FD 后继续使用该 scope。修改需要该网络 scope 的 user owner 的 ``CAP_NET_ADMIN``。``getifaddrs()`` 通过标准查询获取该空间的 IPv6 地址。IPv6 地址和路由 ioctl 使用对应网络的状态与 owner 权限，根据 socket family 选择参数布局。UDP、TCP、raw 和 AF_PACKET socket 的接口 ioctl，以及 IPv6 socket 的地址和路由 ioctl，均使用创建网络。"
+msgstr "``AF_NETLINK`` / ``NETLINK_ROUTE`` はソケット作成時に保持したネットワーク scope のリンク、IPv4/IPv6 アドレス、経路を照会・変更し、FD 転送後もその scope を使用します。変更にはネットワークの user owner における ``CAP_NET_ADMIN`` が必要です。``getifaddrs()`` は標準照会でその空間の IPv6 アドレスを取得します。IPv6 アドレスと経路の ioctl は対象ネットワークの状態と owner 権限を使用し、引数形式は socket family で選択します。UDP、TCP、raw、AF_PACKET のインターフェース ioctl と、IPv6 ソケットのアドレスおよび経路 ioctl は、すべて作成元ネットワークを使用します。"
 
 msgid "路由多播支持链路、IPv6 地址和 IPv6 路由组，IPv4 地址及路由多播尚未实现，相应订阅返回 ``EOPNOTSUPP``。每个网络空间独立维护订阅快照，全部捕获成功后发布，最后一个订阅关闭或退订时释放。变更通知和 overrun 按网络 scope 投递，接收队列溢出报告 ``ENOBUFS``，调用者应重新查询。"
 msgstr "ルートマルチキャストはリンク、IPv6 アドレス、IPv6 ルートのグループに対応します。IPv4 アドレスとルートのマルチキャストは未実装で、該当グループの購読は ``EOPNOTSUPP`` を返します。各ネットワーク名前空間は独立した購読スナップショットを保持し、すべての取得が成功してから公開します。最後の購読者が閉じるか購読を解除すると解放します。変更通知と overrun はネットワーク scope ごとに配信し、受信キューのオーバーフローは ``ENOBUFS`` を報告するため、呼び出し元は再照会してください。"
@@ -65,8 +65,8 @@ msgstr ""
 "複数部分からなる問い合わせでは、データと終端の ``NLMSG_DONE`` を別々のデータグラムとして送信します。終端マーカーは要求のシーケンス番号と受信ポート ID "
 "を保持し、結果が空でも送信します。受信側は引き続き各データグラム内の全メッセージを走査し、対応する番号の ``NLMSG_DONE`` またはエラーを待つ必要があります。"
 
-msgid "``/proc/net/if_inet6``、``ipv6_route``、``tcp6``、``udp6``、``raw6`` 使用 Linux 文本布局，其中地址 scope 的编码与 rtnetlink 的 scope 值不同。地址、路由、UDP 和 TCP 表按调用者当前网络 scope 输出。快照复制出内部状态，跨等待仅保留副本。raw transport 的网络隔离仍待完成，非初始空间的 ``raw6`` 仅输出表头。"
-msgstr "``/proc/net/if_inet6``、``ipv6_route``、``tcp6``、``udp6``、``raw6`` は Linux のテキスト形式を使用します。アドレス scope の符号化は rtnetlink の値と異なります。アドレス、経路、UDP、TCP の表は呼び出し元の現在のネットワーク scope に従います。スナップショットは内部状態をコピーし、待機をまたいでコピーだけを保持します。raw transport のネットワーク分離は今後の実装で、非初期空間の ``raw6`` はヘッダーのみを出力します。"
+msgid "``/proc/net/if_inet6``、``ipv6_route``、``tcp6``、``udp6``、``raw6`` 使用 Linux 文本布局，其中地址 scope 的编码与 rtnetlink 的 scope 值不同。地址、路由、UDP、TCP 和 raw 表按调用者当前网络 scope 输出。快照复制出内部状态，跨等待仅保留副本。"
+msgstr "``/proc/net/if_inet6``、``ipv6_route``、``tcp6``、``udp6``、``raw6`` は Linux のテキスト形式を使用します。アドレス scope の符号化は rtnetlink の値と異なります。アドレス、経路、UDP、TCP、raw の表は呼び出し元の現在のネットワーク scope に従います。スナップショットは内部状態をコピーし、待機をまたいでコピーだけを保持します。"
 
 msgid ""
 "每个网络空间独立持有接口、loopback、IPv4 路由，以及 IPv6 地址、路由、邻居、多播、待发包、分片重组、PMTU、分片编号和 ICMP 错误限速状态。新空间的 ``lo``"
@@ -101,3 +101,6 @@ msgstr ""
 
 msgid "TCP、UDP 和 raw socket 的 ``bind`` 与 Linux 一样，只对需要区域标识的地址 使用 ``sin6_scope_id``。绑定 ``::``、``::1``、IPv4 映射地址或其他无此需求的 地址时忽略该字段，避免将旧版 Netty 留下的未初始化值误判为不存在的网卡。 链路本地地址及接口／链路本地多播地址仍校验接口；``SO_BINDTODEVICE`` 指定的设备绑定继续生效。"
 msgstr "Linux と同様に、TCP、UDP、および raw socket の bind はスコープ識別子が必要なアドレスに限って sin6_scope_id を使用します。::、::1、IPv4 マップアドレスなど、識別子が不要なアドレスではこのフィールドを無視し、旧版 Netty が残した未初期化の値を存在しないインターフェースとして誤判定することを防ぎます。リンクローカルアドレスとインターフェースローカルまたはリンクローカルのマルチキャストアドレスでは、引き続き有効なインターフェースを検証します。SO_BINDTODEVICE で指定したデバイスへのバインドも維持します。"
+
+msgid "raw IPv6 套接字独立保留创建网络，创建需要该网络 user owner 的 ``CAP_NET_RAW``。地址绑定、路由、收发、多播成员、ICMPv6 错误、ping ID 冲突和设备选项按创建网络隔离，传递 FD 后继续使用同一网络。最后关闭时在原网络退出多播并释放引用，物理设备移除只向初始网络的相关套接字报告错误。"
+msgstr "raw IPv6 ソケットは作成元ネットワークを独立して保持し、作成にはその user owner における ``CAP_NET_RAW`` が必要です。アドレス bind、経路、送受信、マルチキャスト所属、ICMPv6 エラー、ping ID の競合、デバイスオプションを作成元ネットワークで隔離し、FD 転送後も同じネットワークを使います。最終 close で元のネットワークのマルチキャストから脱退し、参照を解放します。物理デバイス削除は初期ネットワークの該当ソケットだけにエラーを通知します。"

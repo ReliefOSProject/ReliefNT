@@ -14,6 +14,8 @@ def main():
                 "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
                 "-Iinclude", "-Iinclude", "-Iinclude/uapi", "-Iinclude",
                 f"tools/tests/{name}_test.c",
+                *(["net/namespace/namespace.c", "net/ipv6/state.c",
+                   "kernel/sched/user_namespace.c"] if name == "net_packet" else []),
                 *(["kernel/time/time_discipline.c"] if name == "timekeeper_discipline" else []),
                 "-o", str(binary)], cwd=ROOT, check=True)
             subprocess.run([str(binary)], check=True, timeout=15)

@@ -27,6 +27,8 @@ __attribute__((weak)) void net_ipv6_poll(void) {}
 __attribute__((weak)) void net_ipv6_input(const uint8_t *frame,uint32_t length) { (void)frame; (void)length; }
 __attribute__((weak)) void net_ipv6_transport_proc_emit(struct text_stream *stream,const char *leaf)
 { (void)stream; (void)leaf; }
+__attribute__((weak)) void net_ipv6_transport_proc_emit_on(struct net_namespace *ns, struct text_stream *stream,const char *leaf)
+{ (void)ns; (void)stream; (void)leaf; }
 __attribute__((weak)) int task_netlink_send(struct task_file *file,const void *data,uint32_t length,
                                             uint32_t flags,uint64_t address,uint32_t size)
 { (void)file; (void)data; (void)length; (void)flags; (void)address; (void)size; return -LINUX_EBADF; }
@@ -1508,8 +1510,8 @@ void netdev_counters(uint32_t index, struct net_proc_counters *out)
 { (void)index; *out = (struct net_proc_counters){0}; }
 void net_ipv6_input_on(struct net_namespace *ns, uint32_t index, const uint8_t *frame, uint32_t length)
 { (void)ns; (void)index; net_ipv6_input(frame,length); }
-void net_packet_input_on(uint32_t index, const void *frame, uint32_t length)
-{ (void)index; net_packet_input(frame,length); }
+void net_packet_input_on(struct net_namespace *ns, uint32_t index, const void *frame, uint32_t length)
+{ assert(!ns); (void)index; net_packet_input(frame,length); }
 int net_ipv6_link_changed_on(struct net_namespace *ns, uint32_t index, bool up) { (void)ns; (void)index; (void)up; return 0; }
 void net_ipv6_detached_on(struct net_namespace *ns, uint32_t index) { (void)ns; (void)index; }
 void netlink_ipv6_changed(struct net_namespace *ns) { (void)ns; }

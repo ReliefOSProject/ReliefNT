@@ -1547,6 +1547,9 @@
         "{tmp}/packet-user-candidate-1.1.o",
         "tools/tests/task8_host_stubs/packet-user-candidate-1-packet-user-candidate-1.stub.c",
         "tools/tests/task8_host_stubs/no_prlimit_identity.c",
+        "net/namespace/namespace.c",
+        "net/ipv6/state.c",
+        "kernel/sched/user_namespace.c",
         "-o",
         "{tmp}/packet-user-candidate-1"
       ]
@@ -4597,6 +4600,8 @@
         "tools/tests/task8_host_stubs/packet_tcp_unreached.c",
         "tools/tests/task8_host_stubs/fix1-packet-front-unreached.c",
         "kernel/sched/user_namespace.c",
+        "net/namespace/namespace.c",
+        "net/ipv6/state.c",
         "-o",
         "{tmp}/fix1-inet-packet-probe"
       ]

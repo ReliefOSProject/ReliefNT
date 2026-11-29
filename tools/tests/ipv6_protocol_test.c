@@ -158,8 +158,8 @@ int netdev_poll_notified(uint32_t index,void *frame,uint32_t capacity,uint32_t *
 { return netdev_poll(index,frame,capacity,len); }
 /** @brief Ignore packet socket mirroring. @param frame Bytes. @param length Byte length. */
 void net_packet_input(const void *frame,uint32_t length) { (void)frame;(void)length; }
-void net_packet_input_on(uint32_t index,const void *frame,uint32_t length)
-{ (void)index;net_packet_input(frame,length); }
+void net_packet_input_on(struct net_namespace *ns,uint32_t index,const void *frame,uint32_t length)
+{ (void)ns;(void)index;net_packet_input(frame,length); }
 /** @brief Ignore ARP for this fixture. @param frame Bytes. @param length Length. @param wait Waiter. */
 void net_handle_arp(const uint8_t *frame,uint32_t length,struct net_arp_wait *wait)
 { (void)frame;(void)length;(void)wait; }

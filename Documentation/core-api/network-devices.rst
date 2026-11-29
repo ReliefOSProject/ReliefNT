@@ -34,10 +34,7 @@ IPv4 路由优先使用最长前缀，再比较 metric 和接口索引。绑定�
 
 IPv6 地址、路由、邻居、多播成员、待发包、重组和 PMTU 按网络空间隔离，并携带该空间的 ifindex。逐链路状态通过动态分配管理，RA、RS、DAD、MLD 和发现定时分别推进。不同链路可以使用相同 link-local 地址，socket 的作用域与设备绑定须一致。IPv6 表和队列的容量按网络空间分别计量，耗尽时返回错误。
 
-Linux 网络管理入口覆盖按名称、索引查询，IPv4/IPv6 地址和路由操作，以及
-行政状态开关。接口配置修改需要 ``CAP_NET_ADMIN``。首次设置
-``SO_BINDTODEVICE`` 允许普通进程，更改已有设备绑定需要 ``CAP_NET_RAW``。
-AF_PACKET 和 raw socket 的创建权限继续由对应协议入口检查。
+Linux 网络管理入口覆盖按名称、索引查询，IPv4/IPv6 地址和路由操作，以及行政状态开关。查询使用 socket 创建时保留的网络，接口配置修改需要该网络 user owner 的 ``CAP_NET_ADMIN``。首次设置 ``SO_BINDTODEVICE`` 允许普通进程，更改已有设备绑定需要该 owner 的 ``CAP_NET_RAW``。AF_PACKET 和 raw socket 的创建同样要求该 owner 的 ``CAP_NET_RAW``。
 
 设备直接接收软件提交的帧，发送队列交由各设备的有界 DMA 环管理。
 ``SIOCGIFTXQLEN`` 报告的软件队列长度为 0。硬件 MTU 为 1500。

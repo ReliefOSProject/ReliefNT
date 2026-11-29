@@ -29,8 +29,8 @@ int netdev_poll(uint32_t id,void *frame,uint32_t capacity,uint32_t *length)
 }
 int netdev_poll_notified(uint32_t id,void *frame,uint32_t capacity,uint32_t *length)
 { return netdev_poll(id,frame,capacity,length); }
-void net_packet_input_on(uint32_t id,const void *frame,uint32_t length)
-{ assert(frame && length==64); ++delivered[id-2]; }
+void net_packet_input_on(struct net_namespace *ns, uint32_t id,const void *frame,uint32_t length)
+{ assert(!ns); assert(frame && length==64); ++delivered[id-2]; }
 int net_frame_for_us_on(uint32_t id,const uint8_t *frame) { (void)id;(void)frame;return 0; }
 uint16_t net_get_u16(const uint8_t *data) { return (uint16_t)data[0]<<8|data[1]; }
 void net_handle_arp_on(uint32_t id,const uint8_t *p,uint32_t n,struct net_arp_wait *w)

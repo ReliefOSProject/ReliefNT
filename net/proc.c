@@ -99,9 +99,7 @@ int net_proc_emit(struct text_stream *s, const char *leaf)
         return 0;
     }
     if (!__builtin_strcmp(leaf, "raw6")) {
-        if (!ns) net_ipv6_transport_proc_emit(s,leaf);
-        else text_string(s, "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when "
-                            "retrnsmt   uid  timeout inode\n");
+        net_ipv6_transport_proc_emit_on(ns, s, leaf);
         return 0;
     }
     if (!__builtin_strcmp(leaf, "dev")) {

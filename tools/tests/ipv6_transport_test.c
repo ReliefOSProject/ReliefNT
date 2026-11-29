@@ -205,9 +205,120 @@ static void test_udp6_namespace_bind(bool mapped)
         "PASS IPv6 UDP creating-net delivery, proc, down-lo, ICMPv6 errors and references");
 }
 
+static void close_packet(int fd)
+{
+    task_packet_release(&files[fd]);
+    files[fd].used = 0;
+}
+
+static void test_raw6_creating_network(void)
+{
+    struct task saved = current;
+    unsigned baseline = allocations;
+    struct net_namespace *spaces[2];
+    int raw[3], ping[3];
+    struct sockaddr_in6 address = {.sin6_family = AF_INET6, .sin6_addr = loop6};
+    current.cap_effective |= 1ULL << CAP_NET_RAW;
+    for (unsigned i = 0; i < 3; ++i) {
+        if (i < 2) {
+            assert(!net_namespace_create(NULL, &spaces[i]));
+            enable_loopback(spaces[i]);
+        }
+        current.net_ns = i < 2 ? spaces[i] : NULL;
+        raw[i] = (int)syscall_packet(__NR_socket, AF_INET6, SOCK_RAW | SOCK_NONBLOCK,
+                                     IPPROTO_ICMPV6, 0, 0, 0);
+        ping[i] = (int)syscall_packet(__NR_socket, AF_INET6, SOCK_DGRAM | SOCK_NONBLOCK,
+                                      IPPROTO_ICMPV6, 0, 0, 0);
+        assert(raw[i] >= 0 && ping[i] >= 0);
+        assert(task_packet_namespace(&files[raw[i]]) == current.net_ns);
+        assert(task_packet_namespace(&files[ping[i]]) == current.net_ns);
+        address.sin6_port = 0;
+        assert(!syscall_packet(__NR_bind, raw[i], (uintptr_t)&address, sizeof(address), 0, 0, 0));
+        address.sin6_port = swap16(55300);
+        assert(!syscall_packet(__NR_bind, ping[i], (uintptr_t)&address, sizeof(address), 0, 0, 0));
+        assert(!syscall_packet(__NR_connect, raw[i], (uintptr_t)&address, sizeof(address), 0, 0, 0));
+        assert(!syscall_packet(__NR_connect, ping[i], (uintptr_t)&address, sizeof(address), 0, 0, 0));
+    }
+    current.net_ns = spaces[0];
+    int conflict = (int)syscall_packet(__NR_socket, AF_INET6, SOCK_DGRAM | SOCK_NONBLOCK,
+                                       IPPROTO_ICMPV6, 0, 0, 0);
+    assert(conflict >= 0);
+    assert(syscall_packet(__NR_bind, conflict, (uintptr_t)&address, sizeof(address), 0, 0, 0) == -LINUX_EADDRINUSE);
+    close_packet(conflict);
+    for (unsigned i = 0; i < 2; ++i) {
+        current.net_ns = spaces[1 - i];
+        const char physical[] = "eth0", loopback[] = "lo";
+        assert(syscall_packet(__NR_setsockopt, raw[i], SOL_SOCKET, SO_BINDTODEVICE,
+                              (uintptr_t)physical, sizeof(physical), 0) == -LINUX_ENODEV);
+        assert(!syscall_packet(__NR_setsockopt, raw[i], SOL_SOCKET, SO_BINDTODEVICE,
+                               (uintptr_t)loopback, sizeof(loopback), 0));
+        uint8_t echo[8] = {128};
+        assert(task_packet_send(&files[raw[i]], echo, sizeof(echo), 0, 0, 0) == 8);
+        assert(task_packet_available(&files[raw[i]]) == 8);
+        assert(!task_packet_available(&files[raw[1 - i]]) && !task_packet_available(&files[raw[2]]));
+        char data[16];
+        assert(task_packet_recv(&files[raw[i]], data, sizeof(data), 0, 0, 0) == 8);
+        assert(task_packet_send(&files[ping[i]], echo, sizeof(echo), 0, 0, 0) == 8);
+        assert(task_packet_recv(&files[raw[i]], data, sizeof(data), 0, 0, 0) == 8);
+        assert((unsigned char)data[4] == (55300 >> 8) && (unsigned char)data[5] == (55300 & 255));
+        uint8_t reply[8] = {129, 0, 0, 0, 55300 >> 8, 55300 & 255};
+        net_raw6_input(spaces[i], &loop6, &loop6, IPPROTO_ICMPV6, reply, sizeof(reply), 1, 64);
+        assert(task_packet_available(&files[ping[i]]) == 8);
+        assert(!task_packet_available(&files[ping[1 - i]]) && !task_packet_available(&files[ping[2]]));
+        assert(task_packet_recv(&files[ping[i]], data, sizeof(data), 0, 0, 0) == 8);
+        assert(task_packet_recv(&files[raw[i]], data, sizeof(data), 0, 0, 0) == 8);
+        current.net_ns = spaces[i];
+        check_proc_socket("raw6", raw[i], raw[1 - i]);
+        check_proc_socket("raw6", ping[i], ping[1 - i]);
+        spaces[i]->loopback.up = false;
+        assert(task_packet_send(&files[raw[i]], echo, sizeof(echo), 0, 0, 0) == -LINUX_ENETDOWN);
+        assert(!task_packet_available(&files[raw[i]]));
+        spaces[i]->loopback.up = true;
+    }
+    uint8_t quote[48] = {0x60};
+    quote[6] = IPPROTO_ICMPV6;
+    memcpy(quote + 8, &loop6, 16);
+    memcpy(quote + 24, &loop6, 16);
+    quote[40] = 128;
+    quote[44] = 55300 >> 8;
+    quote[45] = 55300 & 255;
+    current.net_ns = spaces[1];
+    net_ipv6_socket_error_on(spaces[0], 1, quote, sizeof(quote), LINUX_EHOSTUNREACH, 0);
+    char data[16];
+    assert(task_packet_recv(&files[raw[0]], data, sizeof(data), 0, 0, 0) == -LINUX_EHOSTUNREACH);
+    assert(task_packet_recv(&files[ping[0]], data, sizeof(data), 0, 0, 0) == -LINUX_EHOSTUNREACH);
+    assert(task_packet_recv(&files[raw[1]], data, sizeof(data), 0, 0, 0) == -LINUX_EAGAIN);
+    assert(task_packet_recv(&files[ping[1]], data, sizeof(data), 0, 0, 0) == -LINUX_EAGAIN);
+    net_packet_device_detached(1);
+    assert(task_packet_recv(&files[raw[0]], data, sizeof(data), 0, 0, 0) == -LINUX_EAGAIN);
+    current.net_ns = NULL;
+    char output[4096] = {0}, identity[64];
+    struct text_stream stream = {.buffer = output, .capacity = sizeof(output) - 1};
+    net_ipv6_transport_proc_emit(&stream, "raw6");
+    snprintf(identity, sizeof(identity), " 0 %llu\n", (unsigned long long)files[raw[2]].socket_ino);
+    assert(strstr(output, identity));
+    snprintf(identity, sizeof(identity), " 0 %llu\n", (unsigned long long)files[raw[0]].socket_ino);
+    assert(!strstr(output, identity));
+    for (unsigned i = 0; i < 3; ++i) {
+        struct net_namespace *ns = i < 2 ? spaces[i] : NULL;
+        uint8_t reply[8] = {129, 0, 0, 0, 55300 >> 8, 55300 & 255};
+        net_raw6_input(ns, &loop6, &loop6, IPPROTO_ICMPV6, reply, sizeof(reply), 1, 64);
+        if (ns) {
+            assert(ns->references == 3);
+            net_namespace_put(ns);
+        }
+        close_packet(raw[i]);
+        close_packet(ping[i]);
+    }
+    current = saved;
+    assert(allocations == baseline);
+    puts("PASS raw IPv6/ping creating-net same ID, OFD output, input, proc, errors and retained release");
+}
+
 int main(void)
 {
     current.cap_effective = 1ULL << CAP_NET_BIND_SERVICE;
+    test_raw6_creating_network();
     test_udp6_namespace_bind(false);
     test_udp6_namespace_bind(true);
     test_udp_namespace_failures_and_owner(AF_INET6);
@@ -333,6 +444,6 @@ int main(void)
 const uint8_t *netdev_mac(uint32_t index) { (void)index; return e1000_mac(); }
 int netdev_send(uint32_t index, const void *frame, uint32_t length)
 { (void)index; return e1000_send(frame, length); }
-int net_ipv4_send_raw_on(uint32_t index, uint32_t destination, uint32_t source,
+int net_ipv4_send_raw_on(struct net_namespace *ns, uint32_t index, uint32_t destination, uint32_t source,
     uint8_t protocol, bool hdrincl, const void *data, uint32_t length)
-{ (void)index; return net_ipv4_send_raw(destination,source,protocol,hdrincl,data,length); }
+{ (void)index; if (ns) return -LINUX_ENETUNREACH; return net_ipv4_send_raw(destination,source,protocol,hdrincl,data,length); }

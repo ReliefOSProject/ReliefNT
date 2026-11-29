@@ -184,6 +184,8 @@ uint32_t net_ipv6_routes(struct net_namespace *ns, struct net_ipv6_route *out, u
 #ifndef IPV6_TRANSPORT_FIXTURE
 void net_ipv6_transport_proc_emit(struct text_stream *stream, const char *leaf)
 { (void)stream; (void)leaf; }
+void net_ipv6_transport_proc_emit_on(struct net_namespace *ns, struct text_stream *stream, const char *leaf)
+{ (void)ns; (void)stream; (void)leaf; }
 #endif
 
 static void check_proc_socket(const char *leaf, int visible, int hidden)

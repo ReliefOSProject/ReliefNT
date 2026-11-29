@@ -380,8 +380,8 @@ msgstr "``struct uts_namespace`` はアトミックな参照カウントを使�
 msgid "网络空间生命周期"
 msgstr "ネットワーク名前空間の寿命"
 
-msgid "``net_namespace_create()`` 创建带不可变用户 owner 的引用计数网络空间，``NULL`` 表示永久初始网络空间。任务在 fork 时共享该空间，exec 和身份清理保留引用，wait 回收或槽位重用时释放引用。每个 Unix、netlink、UDP 和 TCP 套接字独立持有创建时的网络空间，服务端连接继承监听端空间。UDP 分配内存或安装 FD 失败时释放候选对象，最后关闭时先移除 registry，再释放多播成员、接收队列和网络引用。TCP 分配或新建 FD 安装失败释放候选对象及网络引用，已绑定或协议活跃的端点在关闭描述并完成协议回收后释放网络。"
-msgstr "``net_namespace_create()`` は不変のユーザー owner を持つ参照カウント付きネットワーク名前空間を作成します。``NULL`` は永続的な初期ネットワーク名前空間です。タスクは fork で共有し、exec と資格情報のクリーンアップで参照を保持し、wait による回収やスロット再利用で解放します。Unix、netlink、UDP、TCP ソケットはそれぞれ作成時のネットワークを独立して保持し、サーバー接続はリスナーのネットワークを継承します。UDP の割り当てや FD 設置が失敗すると候補を解放します。最後の close は registry から削除した後、マルチキャスト参加、受信キュー、ネットワーク参照を解放します。TCP の割り当てや新規 FD 設置の失敗は候補とネットワーク参照を解放します。バインド済みまたはプロトコルが動作中の TCP 端点は記述の close とプロトコル回収後にネットワークを解放します。"
+msgid "``net_namespace_create()`` 创建带不可变用户 owner 的引用计数网络空间，``NULL`` 表示永久初始网络空间。任务在 fork 时共享该空间，exec 和身份清理保留引用，wait 回收或槽位重用时释放引用。每个 Unix、netlink、UDP、TCP、raw 和 AF_PACKET 套接字独立持有创建时的网络空间，服务端连接继承监听端空间。UDP、raw 和 AF_PACKET 分配内存或安装 FD 失败时释放候选对象，最后关闭时先移除 registry，再释放多播成员、接收队列和网络引用。TCP 分配或新建 FD 安装失败释放候选对象及网络引用，已绑定或协议活跃的端点在关闭描述并完成协议回收后释放网络。"
+msgstr "``net_namespace_create()`` は不変のユーザー owner を持つ参照カウント付きネットワーク名前空間を作成します。``NULL`` は永続的な初期ネットワーク名前空間です。タスクは fork で共有し、exec と資格情報のクリーンアップで参照を保持し、wait による回収やスロット再利用で解放します。Unix、netlink、UDP、TCP、raw、AF_PACKET ソケットはそれぞれ作成時のネットワークを独立して保持し、サーバー接続はリスナーのネットワークを継承します。UDP、raw、AF_PACKET の割り当てや FD 設置が失敗すると候補を解放します。最後の close は registry から削除した後、マルチキャスト参加、受信キュー、ネットワーク参照を解放します。TCP の割り当てや新規 FD 設置の失敗は候補とネットワーク参照を解放します。バインド済みまたはプロトコルが動作中の TCP 端点は記述の close とプロトコル回収後にネットワークを解放します。"
 
 msgid ""
 "每个网络空间独立持有 loopback、接口列表、显式 IPv4 路由及 IPv6 协议状态。新空间的 ``lo`` 默认 down 且无地址，首次置为 up 时配置 "
@@ -392,11 +392,11 @@ msgstr ""
 "でアドレスを持たず、最初の up で ``127.0.0.1/8``、``::1/128``、IPv6 host route を設定します。物理 NIC 登録と ingress "
 "は初期空間に属します。最後の空間参照を解放すると、インターフェース、明示的な IPv4 経路、IPv6 資源、owner 参照も解放します。"
 
-msgid "网络空间为 Unix 抽象地址、proc 枚举、netlink 端口及消息投递提供作用域。接口、IPv4/IPv6 地址和路由的 netlink 查询与修改使用 socket 创建时保留的网络 scope，修改要求该 scope 的 user owner 的 ``CAP_NET_ADMIN``。IPv6 地址、路由、邻居、多播、待发包、重组、PMTU、分片编号和 ICMP 错误限速按网络隔离。网络维护遍历活跃协议状态，执行期间持有被服务空间的引用。初始网络重新初始化保留其他活跃空间。UDP 的端口冲突、IPv4/IPv6 与映射地址收发、ICMPv6 错误、多播和设备选项按创建网络匹配，传递 OFD 或切换任务网络后继续使用创建网络。特权端口需要该网络 owner 的 ``CAP_NET_BIND_SERVICE``，本地发送检查该空间的路由及接口就绪状态。非初始 UDP socket 的 ReliefOS 私有全局网络控制返回 ``EOPNOTSUPP``。raw transport 的网络隔离仍待完成。"
-msgstr "ネットワーク空間は Unix 抽象アドレス、proc 列挙、netlink ポート、メッセージ配送に scope を与えます。netlink のインターフェース、IPv4/IPv6 アドレス、経路の照会と変更はソケットが保持する作成元ネットワークを使用し、変更にはその user owner の ``CAP_NET_ADMIN`` が必要です。IPv6 アドレス、経路、近隣、多播、送信待ちパケット、再構成、PMTU、フラグメント ID、ICMP エラー制限はネットワークごとに隔離します。保守処理は対象空間の参照を保持して稼働中のプロトコル状態を巡回します。初期ネットワークの再初期化は他の稼働中空間を保持します。UDP のポート競合、IPv4/IPv6 とマップアドレスの送受信、ICMPv6 エラー、多播、デバイスオプションは OFD 転送やタスクのネットワーク変更後も作成元空間で照合します。特権ポートにはそのネットワークの user owner における ``CAP_NET_BIND_SERVICE`` が必要です。ローカル送信は対象空間の経路とインターフェースの準備状態を確認します。非初期 UDP ソケットの ReliefOS 独自グローバルネットワーク制御は ``EOPNOTSUPP`` を返します。raw transport のネットワーク隔離は今後の実装対象です。"
+msgid "网络空间为 Unix 抽象地址、proc 枚举、netlink 端口及消息投递提供作用域。接口、IPv4/IPv6 地址和路由的 netlink 查询与修改使用 socket 创建时保留的网络 scope，修改要求该 scope 的 user owner 的 ``CAP_NET_ADMIN``。IPv6 地址、路由、邻居、多播、待发包、重组、PMTU、分片编号和 ICMP 错误限速按网络隔离。网络维护遍历活跃协议状态，执行期间持有被服务空间的引用。初始网络重新初始化保留其他活跃空间。UDP 的端口冲突、IPv4/IPv6 与映射地址收发、ICMPv6 错误、多播和设备选项按创建网络匹配，传递 OFD 或切换任务网络后继续使用创建网络。特权端口需要该网络 owner 的 ``CAP_NET_BIND_SERVICE``，本地发送检查该空间的路由及接口就绪状态。非初始 UDP socket 的 ReliefOS 私有全局网络控制返回 ``EOPNOTSUPP``。"
+msgstr "ネットワーク空間は Unix 抽象アドレス、proc 列挙、netlink ポート、メッセージ配送に scope を与えます。netlink のインターフェース、IPv4/IPv6 アドレス、経路の照会と変更はソケットが保持する作成元ネットワークを使用し、変更にはその user owner の ``CAP_NET_ADMIN`` が必要です。IPv6 アドレス、経路、近隣、多播、送信待ちパケット、再構成、PMTU、フラグメント ID、ICMP エラー制限はネットワークごとに隔離します。保守処理は対象空間の参照を保持して稼働中のプロトコル状態を巡回します。初期ネットワークの再初期化は他の稼働中空間を保持します。UDP のポート競合、IPv4/IPv6 とマップアドレスの送受信、ICMPv6 エラー、多播、デバイスオプションは OFD 転送やタスクのネットワーク変更後も作成元空間で照合します。特権ポートにはそのネットワークの user owner における ``CAP_NET_BIND_SERVICE`` が必要です。ローカル送信は対象空間の経路とインターフェースの準備状態を確認します。非初期 UDP ソケットの ReliefOS 独自グローバルネットワーク制御は ``EOPNOTSUPP`` を返します。"
 
-msgid "``/proc/net/dev``、``route``、``if_inet6``、``ipv6_route``、``udp``、``udp6``、``tcp``、``tcp6`` 和 ``unix`` 按调用者当前网络 scope 输出。UDP 和 TCP 端点输出实际队列和数值 inode，IPv4 本地 UDP 投递计数属于对应网络。非初始空间的 ``arp`` 和 ``raw6`` 仅输出表头。"
-msgstr "``/proc/net/dev``、``route``、``if_inet6``、``ipv6_route``、``udp``、``udp6``、``tcp``、``tcp6``、``unix`` は呼び出し元の現在のネットワーク scope を使用します。UDP と TCP の行は実際のキューと数値 inode を表示します。IPv4 ローカル UDP 配信のカウンターは対応するネットワークに属します。非初期空間の ``arp`` と ``raw6`` はヘッダーのみを出力します。"
+msgid "``/proc/net/dev``、``route``、``if_inet6``、``ipv6_route``、``udp``、``udp6``、``tcp``、``tcp6``、``raw6`` 和 ``unix`` 按调用者当前网络 scope 输出。UDP、TCP 和 raw IPv6 端点输出实际接收队列和数值 inode，IPv4 本地 UDP 投递计数属于对应网络。非初始空间的 ``arp`` 仅输出表头。"
+msgstr "``/proc/net/dev``、``route``、``if_inet6``、``ipv6_route``、``udp``、``udp6``、``tcp``、``tcp6``、``raw6``、``unix`` は呼び出し元の現在のネットワーク scope を使用します。UDP、TCP、raw IPv6 の端点は実際の受信キューと数値 inode を表示します。IPv4 ローカル UDP 配信のカウンターは対応するネットワークに属します。非初期空間の ``arp`` はヘッダーのみを出力します。"
 
 msgid ""
 "用户态 ``CLONE_NEWNET``、``unshare()`` 和 ``setns()`` 网络空间入口仍关闭。``CLONE_NEWNET`` 的 clone 请求按权限返回 "
@@ -424,3 +424,6 @@ msgstr "現在対応するルートマルチキャストグループは ``RTMGRP
 
 msgid "TCP 的端口冲突、IPv4/IPv6 和映射地址握手、接收连接、收发、ICMPv6 错误与设备选项按创建网络隔离。接收连接保留监听端网络，IPv4 延迟回环队列持有网络引用，投递或丢弃后释放。发送先查询该空间的路由与接口状态，物理输出归初始网络。特权端口按网络 owner 的 ``CAP_NET_BIND_SERVICE`` 授权，接口 ioctl 与 ``SO_BINDTODEVICE`` 使用创建网络。非初始 TCP 的私有全局网络控制返回 ``EOPNOTSUPP``，旧连接入口接受数值 IPv4 目标，主机名解析限于初始网络。"
 msgstr "TCP のポート競合、IPv4/IPv6 とマップ形式のハンドシェイク、接続受け入れ、送受信、ICMPv6 エラー、デバイスオプションは作成時のネットワークで分離します。受け入れた接続はリスナーのネットワークを保持します。IPv4 遅延ループバックキューは配信または破棄までネットワーク参照を保持します。送信はそのネットワークの経路とインターフェース状態を確認し、物理出力は初期ネットワークに属します。特権ポートはネットワーク owner の ``CAP_NET_BIND_SERVICE`` で認可します。インターフェース ioctl と ``SO_BINDTODEVICE`` は作成時のネットワークを使用します。非初期 TCP の独自グローバル制御は ``EOPNOTSUPP`` を返します。旧接続入口は数値 IPv4 宛先を受け付け、ホスト名解決は初期ネットワークに限定します。"
+
+msgid "raw 和 AF_PACKET 的创建按网络 user owner 的 ``CAP_NET_RAW`` 授权。收包、地址绑定、设备选项、接口 ioctl、IPv6 路由、多播、错误和 ICMPv6 ping ID 冲突按创建网络匹配。传递 OFD 或切换任务网络后仍使用创建网络，非初始 socket 的私有全局控制返回 ``EOPNOTSUPP``。物理 ingress 和设备移除只作用于初始网络。AF_PACKET 的 loopback 发送返回 ``EOPNOTSUPP``。raw IPv4 先查询创建网络的路由，非初始或 loopback 路由返回 ``ENETUNREACH``，其物理发送仅在初始网络执行。"
+msgstr "raw と AF_PACKET の作成にはネットワークの user owner における ``CAP_NET_RAW`` が必要です。受信、アドレス bind、デバイスオプション、インターフェース ioctl、IPv6 経路、マルチキャスト、エラー、ICMPv6 ping ID の競合を作成元ネットワークで照合します。OFD 転送やタスクのネットワーク変更後も同じネットワークを使用します。非初期ソケットの独自グローバル制御は ``EOPNOTSUPP`` を返します。物理 ingress とデバイス削除は初期ネットワークだけに作用します。AF_PACKET のループバック送信は ``EOPNOTSUPP`` を返します。raw IPv4 は作成元ネットワークの経路を先に検索し、非初期またはループバック経路には ``ENETUNREACH`` を返します。物理送信は初期ネットワークで実行します。"

@@ -90,15 +90,18 @@ void net_handle_ipv4_on(uint32_t ifindex, const uint8_t *frame, uint32_t len,
 
 /**
  * @brief Send raw IPv4 using the configured route and Ethernet transport.
+ * @param ns Borrowed network, NULL for the permanent initial network.
+ * @param ifindex Bound output interface or zero for route selection.
  * @param destination Host-order destination IPv4 address.
  * @param source Host-order bound source, zero selects the interface address.
  * @param protocol IPv4 protocol used when constructing a header.
  * @param header_included True when data already contains an IPv4 header.
  * @param data Borrowed validated message payload under the execution lock.
  * @param length Payload bytes.
- * @return Bytes accepted or negative errno; no fragmentation is implemented.
+ * @return Bytes accepted or negative errno. Noninitial and loopback routes
+ * return ENETUNREACH before any physical I/O. No fragmentation is implemented.
  */
-int net_ipv4_send_raw_on(uint32_t ifindex, uint32_t destination, uint32_t source, uint8_t protocol,
+int net_ipv4_send_raw_on(struct net_namespace *ns, uint32_t ifindex, uint32_t destination, uint32_t source, uint8_t protocol,
                       bool header_included, const void *data, uint32_t length)
 {
     uint32_t header = header_included ? 0 : 20;
@@ -107,8 +110,9 @@ int net_ipv4_send_raw_on(uint32_t ifindex, uint32_t destination, uint32_t source
     uint8_t frame[1514] = {0};
     uint8_t *ip = frame + 14;
     struct net_ipv4_path path;
-    int route = net_ipv4_route_lookup(NULL, destination, source, ifindex, &path);
+    int route = net_ipv4_route_lookup(ns, destination, source, ifindex, &path);
     if (route < 0) return route;
+    if (ns || path.ifindex == NET_IF_LOOPBACK) return -LINUX_ENETUNREACH;
     ifindex = path.ifindex;
     source = path.source;
     if (header_included) {
@@ -151,5 +155,5 @@ void net_handle_ipv4(const uint8_t *frame, uint32_t length, struct net_ping_wait
 int net_ipv4_send_raw(uint32_t destination, uint32_t source, uint8_t protocol,
                        bool header_included, const void *data, uint32_t length)
 {
-    return net_ipv4_send_raw_on(0, destination, source, protocol, header_included, data, length);
+    return net_ipv4_send_raw_on(NULL, 0, destination, source, protocol, header_included, data, length);
 }
