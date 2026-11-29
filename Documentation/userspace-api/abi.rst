@@ -149,8 +149,9 @@ lazy unmount 均返回 ``EINVAL``。非递归 bind 遗漏锁定子挂载返回 `
 挂载点的只读标志不会使其可写。
 
 清除继承的只读、nosuid、nodev、noexec，或改变锁定的 atime 选择时，返回
-``EPERM``，保留附件策略且不调用后端。共享后端 remount、新后端创建和新
-mount API 当前还要求初始用户空间的 ``CAP_SYS_ADMIN``。
+``EPERM``，保留附件策略。新建 tmpfs/devpts 使用调用者用户空间的文件系统
+owner，其他后端使用初始用户空间 owner。共享后端 remount 要求文件系统
+owner 的 ``CAP_SYS_ADMIN``，bind 别名保留同一 owner。
 
 只读转换在目标挂载上仍有以写入模式打开的普通文件时返回 EBUSY，且不改变策略。
 dup、fork 和文件映射持有的同一打开文件描述也会延续这项限制。其他挂载上的写者
@@ -163,12 +164,20 @@ dup、fork 和文件映射持有的同一打开文件描述也会延续这项限
 文件系统上下文和游离挂载
 ========================
 
-``fsopen("tmpfs", FSOPEN_CLOEXEC)`` 创建文件系统上下文。调用者需要有效的
-``CAP_SYS_ADMIN``。``fsconfig`` 的 ``FSCONFIG_SET_STRING`` 接受现有 tmpfs
+``fsopen("tmpfs", FSOPEN_CLOEXEC)`` 创建文件系统上下文，捕获打开者的用户
+空间作为文件系统 owner。``fsopen``、``fsmount`` 和 ``move_mount`` 要求
+挂载图 owner 的 ``CAP_SYS_ADMIN``。``fsconfig`` 的 ``FSCONFIG_SET_STRING`` 接受现有 tmpfs
 选项，包括 ``size``、``nr_blocks``、``nr_inodes``、``mode``、``uid`` 和
 ``gid``。``FSCONFIG_SET_FLAG`` 接受 ``ro`` 和 ``rw``。
-``FSCONFIG_CMD_CREATE`` 使用已设置选项创建文件系统，创建失败可重试。
+``FSCONFIG_CMD_CREATE`` 要求上下文 owner 的 ``CAP_SYS_ADMIN``，使用已设置
+选项创建文件系统，创建失败可重试。
 上下文由打开文件描述持有，dup 或 fork 后共享，最后一个引用释放时清理。
+
+tmpfs、devtmpfs、devpts 的 ``uid/gid`` 和 proc 的 ``gid`` 在 mount、remount
+或 ``FSCONFIG_SET_STRING`` 时按实际写入者的用户空间转换为全局 ID。tmpfs
+和 devtmpfs 还要求该 ID 能在文件系统 owner 空间表示。十进制输入支持前导零，
+未映射、溢出或无效 ID 返回 ``EINVAL``。上下文保存转换后的值，CREATE 和
+RECONFIGURE 使用这些值；参数写入只要求有效上下文描述符，失败保留原配置。
 
 由 ``mount(2)`` 或文件系统上下文创建的 tmpfs 实例，以及启动时的
 ``/dev/shm``，不占用磁盘卷槽。不同实例使用不同的匿名设备号；``stat`` 和
@@ -178,7 +187,8 @@ inode 引用释放且相关缓存回收后，设备号才能重用。
 ``fsopen("proc", FSOPEN_CLOEXEC)`` 也可创建独立 proc 上下文，随后通过
 ``FSCONFIG_CMD_CREATE``、``fsmount`` 和 ``move_mount`` 创建并接入挂载。
 ``FSCONFIG_SET_STRING`` 接受支持的 ``hidepid`` 和 ``gid`` 参数，挂载属性由
-``fsmount`` 指定。策略及重配置语义见 :doc:`procfs`。
+``fsmount`` 指定。proc 的全局 PID 视图保留初始用户空间 owner，CREATE 要求
+该 owner 的 ``CAP_SYS_ADMIN``。策略及重配置语义见 :doc:`procfs`。
 
 tmpfs 和 proc 上下文均接受 ``FSCONFIG_SET_STRING`` 的 ``source`` 参数。其值
 最多为 255 字节，可为空并可包含逗号，未设置时来源显示为 ``none``。同一配置
@@ -191,7 +201,8 @@ tmpfs 和 proc 上下文均接受 ``FSCONFIG_SET_STRING`` 的 ``source`` 参数�
 以及只读、nosuid、nodev、noexec 和 atime 属性。可通过该描述符相对访问文件，
 也可通过 ``/proc/self/fd`` 重新打开目录。成功后，上下文可使用 ``fsconfig``
 设置新选项并通过 ``FSCONFIG_CMD_RECONFIGURE`` 更新共享文件系统。配置失败时
-待处理选项保留，关闭阻止只读转换的写入描述符后可重试。
+待处理选项保留，关闭阻止只读转换的写入描述符后可重试。RECONFIGURE 要求
+实际文件系统 owner 的 ``CAP_SYS_ADMIN``，上下文传递后也执行此权限检查。
 
 ``move_mount`` 将持有的挂载根接入目标，支持来源和目标的空路径及符号链接标志。
 目标所在挂载为共享挂载时，附着遵循既有传播规则。``MOUNT_ATTR_NOSYMFOLLOW``

@@ -568,6 +568,14 @@ void vfs_walk_cancel(struct vfs_walk **state);
  */
 int vfs_mount_new(const struct vfs_backend_ops *ops,void *context,struct module *owner,
                    const struct storage_node *root,struct vfs_mount **out);
+/** @brief Retain a filesystem's authority scope before exposing its first root.
+ * @param mount Privately owned new backend mount, required; never a bind clone.
+ * @param owner Borrowed user scope, NULL for the initial namespace.
+ * @return Zero, EINVAL for NULL mount or EBUSY after exposure/attachment.
+ * Execution ownership required. Bind views retain this immutable owner and
+ * final backend retirement releases it after successful provider teardown.
+ */
+int vfs_mount_set_user_namespace(struct vfs_mount *mount,struct user_namespace *owner);
 /** @brief Drop an owned mount handle; retire its root before final teardown.
  * @param mount Owned reference or NULL; task context under execution ownership.
  * Lazy detach or a failed finish retains context/code in the retirement queue.
@@ -847,6 +855,12 @@ const char *vfs_path_name(const struct vfs_path *path);
  * @return Backend context or NULL. No ownership transfer.
  */
 void *vfs_path_context(const struct vfs_path *path);
+/** @brief Borrow the immutable filesystem authority retained by a path.
+ * @param path Retained path, nullable, under execution ownership.
+ * @return Borrowed user namespace; NULL represents the initial scope or an
+ * invalid path. The caller retains its path throughout authorization.
+ */
+struct user_namespace *vfs_path_user_namespace(const struct vfs_path *path);
 /** @brief Read a retained backend file without replaying a namespace pathname.
  * @param path Borrowed held file under execution ownership.
  * @param offset Positional byte offset; no OFD cursor is changed.

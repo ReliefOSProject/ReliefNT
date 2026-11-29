@@ -2717,13 +2717,8 @@ static void runtime_mount_user_authority(struct vfs_namespace *ns,const struct v
     assert(!scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,0,target,0,MS_PRIVATE,0));
     assert(!scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,target,next,0,MS_MOVE,0));
 
-    /* Backend authority is still initial-scope until backend owners exist. */
+    /* An inherited backend still belongs to its original user scope. */
     assert(scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,0,next,0,MS_REMOUNT,0)==-EPERM);
-    assert(scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,0,target,(uintptr_t)user.type,0,0)==-EPERM);
-    assert(scoped_mount_call(owned,&actor,__NR_fsopen,(uintptr_t)user.type,0,0,0,0)==-EPERM);
-    assert(scoped_mount_call(owned,&actor,__NR_fsconfig,0,6,0,0,0)==-EPERM);
-    assert(scoped_mount_call(owned,&actor,__NR_fsmount,0,0,0,0,0)==-EPERM);
-    assert(scoped_mount_call(owned,&actor,__NR_move_mount,0,0,0,0,0)==-EPERM);
     assert(scoped_mount_call(owned,&actor,LINUX_SYS_UMOUNT2,(uintptr_t)user.root,0,0,0,0)==-EINVAL);
     assert(scoped_mount_call(owned,&actor,LINUX_SYS_UMOUNT2,(uintptr_t)user.root,MNT_DETACH,0,0,0)==-EINVAL);
     assert(!scoped_mount_call(owned,&actor,LINUX_SYS_UMOUNT2,next,0,0,0,0));
@@ -2737,6 +2732,162 @@ static void runtime_mount_user_authority(struct vfs_namespace *ns,const struct v
     assert(!tmpfs_unlink(fs,user.target,true));
     assert(!tmpfs_unlink(fs,user.source,true));
     puts("PASS mount syscall authority: graph owner, local capabilities, inherited coverage and backend boundary");
+}
+
+/** @brief Exercise scoped backends, mapped options and transferred contexts.
+ * @param ns Initial graph. @param root Retained initial root.
+ * @param fs Writable initial tmpfs for fixture mountpoints.
+ */
+static void runtime_mount_user_backends(struct vfs_namespace *ns,const struct vfs_path *root,
+                                        struct tmpfs_super *fs)
+{
+    struct {
+        char target[32],alias[32],pts[32],tmpfs[8],devpts[8],proc[8],device[16];
+        char options[96],uid[4],gid[4],value[32],empty[1],root[2];
+    } user={"/userfs-target","/userfs-alias","/userfs-pts","tmpfs","devpts","proc",
+            "devtmpfs","uid=1,gid=2,mode=0750","uid","gid","3","","/"};
+    const char *directories[]={user.target,user.alias,user.pts};
+    for(unsigned i=0;i<3;++i)assert(!tmpfs_create(fs,directories[i],LINUX_S_IFDIR|0755,NULL,NULL));
+    struct task creator={.euid=5000,.cap_effective=UINT64_MAX};
+    struct user_namespace *owner=NULL,*sibling=NULL;
+    assert(!user_namespace_create(&creator,&owner));
+    assert(!user_namespace_create(&creator,&sibling));
+    for(unsigned group=0;group<2;++group) {
+        struct user_namespace_file control;
+        assert(!user_namespace_file_open(owner,&creator,
+            group ? USER_NAMESPACE_GID_MAP : USER_NAMESPACE_UID_MAP,true,&control));
+        uint32_t written=0;
+        assert(!user_namespace_file_write(&control,&creator,0,"0 1000 32\n",10,&written) && written==10);
+        user_namespace_file_close(&control);
+    }
+    struct task actor={.pid=912,.user_ns=owner,.euid=1000,.fsuid=1000,.fsgid=1000,
+        .cap_effective=1ULL<<CAP_SYS_ADMIN};
+    sched_task_limits(&actor)->nofile.rlim_cur=32;
+    vfs_path_get(root,&actor.fs_paths.root);vfs_path_get(root,&actor.fs_paths.cwd);
+    struct vfs_namespace *owned=NULL;
+    assert(!vfs_namespace_clone_owned(ns,owner,&actor.fs_paths.root,&actor.fs_paths.cwd,&owned));
+    lookup_user_base=(uintptr_t)&user;lookup_user_bytes=sizeof(user);
+    uint64_t target=(uintptr_t)user.target,alias=(uintptr_t)user.alias,options=(uintptr_t)user.options;
+    uint64_t type=(uintptr_t)user.tmpfs;
+
+    /* The former initial-scope gate prevents this real tmpfs publication. */
+    assert(!scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,0,target,type,0,options));
+    struct vfs_path mounted={0},bound={0};
+    assert(!vfs_path_lookup(owned,&actor.fs_paths.root,&actor.fs_paths.cwd,user.target,0,&mounted));
+    struct reliefos_permissions permissions;
+    assert(!vfs_path_permissions(&mounted,&permissions,false));
+    assert(permissions.uid==1001 && permissions.gid==1002 && permissions.mode==0750);
+    assert(!scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,target,alias,0,MS_BIND,0));
+    assert(!vfs_path_lookup(owned,&actor.fs_paths.root,&actor.fs_paths.cwd,user.alias,0,&bound));
+    assert(!scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,0,alias,0,MS_REMOUNT|MS_RDONLY,options));
+    assert(vfs_path_mount_flags(&mounted)&MS_RDONLY);
+    strcpy(user.options,"uid=32");
+    assert(scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,0,alias,0,MS_REMOUNT,options)==-EINVAL);
+    assert(vfs_path_mount_flags(&bound)&MS_RDONLY);
+    strcpy(user.options,"uid=0,gid=0");
+    assert(!scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,0,alias,0,MS_REMOUNT,options));
+    assert(!vfs_path_permissions(&mounted,&permissions,false) && permissions.uid==1001);
+    struct vfs_path device={0};
+    struct reliefos_permissions device_mode={0666,1000,1000};
+    assert(!vfs_path_create_device(&mounted,"null",LINUX_S_IFCHR,&device_mode,0x103,&device));
+    assert(task_open_device_path(&actor,&device,LINUX_O_RDWR,NULL)==-EACCES);
+    vfs_path_put(&device);
+    assert(!scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,0,alias,0,MS_BIND|MS_REMOUNT,0));
+    assert(!vfs_path_lookup_child(&bound,"null",&device));
+    assert(task_open_device_path(&actor,&device,LINUX_O_RDWR,NULL)==-EACCES);
+    vfs_path_put(&device);
+    vfs_path_put(&mounted);vfs_path_put(&bound);
+    assert(!scoped_mount_call(owned,&actor,LINUX_SYS_UMOUNT2,alias,0,0,0,0));
+    assert(!scoped_mount_call(owned,&actor,LINUX_SYS_UMOUNT2,target,0,0,0,0));
+
+    /* Invalid local IDs and allocation failures leave the mountpoint uncovered. */
+    const char *invalid[]={"uid=32","gid=4294967295","uid=4294967296","uid=-1","uid=1x"};
+    for(unsigned i=0;i<sizeof(invalid)/sizeof(invalid[0]);++i) {
+        strcpy(user.options,invalid[i]);
+        assert(scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,0,target,type,0,options)==-EINVAL);
+    }
+    strcpy(user.options,",uid=00001,,gid=2,mode=0700,");
+    bool completed=false;
+    for(int budget=0;budget<40 && !completed;++budget) {
+        test_fail_heap_after=budget;
+        int rc=scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,0,target,type,0,options);
+        test_fail_heap_after=-1;
+        assert(!rc || rc==-ENOMEM);
+        completed=!rc;
+        if(!rc)assert(!scoped_mount_call(owned,&actor,LINUX_SYS_UMOUNT2,target,0,0,0,0));
+    }
+    assert(completed);
+    assert(scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,0,target,(uintptr_t)user.proc,0,0)==-EPERM);
+    assert(scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,0,target,(uintptr_t)user.device,0,0)==-EPERM);
+
+    /* An independent devpts uses the caller's local uid/gid for slave metadata. */
+    strcpy(user.options,"uid=3,gid=4,mode=0620,ptmxmode=0666");
+    assert(!scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,0,(uintptr_t)user.pts,
+        (uintptr_t)user.devpts,0,options));
+    assert(!vfs_path_lookup(owned,&actor.fs_paths.root,&actor.fs_paths.cwd,"/userfs-pts/ptmx",0,&mounted));
+    int master=task_open_device_path(&actor,&mounted,LINUX_O_RDWR|LINUX_O_NOCTTY,NULL);
+    assert(master>=0);
+    task_pty_release_entry(task_pty_fd_for_fd(&actor,master));
+    uint32_t pty_id=0;
+    assert(!devpts_new_pty(&mounted,actor.pid,1000,1000,&pty_id));
+    assert(!vfs_path_lookup(owned,&actor.fs_paths.root,&actor.fs_paths.cwd,"/userfs-pts/0",0,&bound));
+    assert(!vfs_path_permissions(&bound,&permissions,false));
+    assert(permissions.uid==1003 && permissions.gid==1004 && permissions.mode==0620);
+    assert(!pty_destroy(actor.pid,pty_id));vfs_path_put(&bound);vfs_path_put(&mounted);
+    assert(!scoped_mount_call(owned,&actor,LINUX_SYS_UMOUNT2,(uintptr_t)user.pts,0,0,0,0));
+
+    uint64_t references=owner->references;
+    sched_task_limits(&actor)->nofile.rlim_cur=0;
+    assert(scoped_mount_call(owned,&actor,__NR_fsopen,type,0,0,0,0)==-EMFILE);
+    assert(owner->references==references);
+    sched_task_limits(&actor)->nofile.rlim_cur=32;
+    int context=scoped_mount_call(owned,&actor,__NR_fsopen,type,0,0,0,0);
+    assert(context>=0 && owner->references==references+1);
+    assert(!scoped_mount_call(owned,&actor,__NR_fsconfig,context,1,(uintptr_t)user.uid,(uintptr_t)user.value,0));
+    strcpy(user.value,"32");
+    assert(scoped_mount_call(owned,&actor,__NR_fsconfig,context,1,(uintptr_t)user.gid,(uintptr_t)user.value,0)==-EINVAL);
+
+    /* Parameters use the writer's mapping, while CREATE retains the opener scope. */
+    actor.user_ns=NULL;actor.cap_effective=0;
+    strcpy(user.value,"42");
+    assert(scoped_mount_call(owned,&actor,__NR_fsconfig,context,1,(uintptr_t)user.uid,(uintptr_t)user.value,0)==-EINVAL);
+    strcpy(user.value,"1005");
+    assert(!scoped_mount_call(owned,&actor,__NR_fsconfig,context,1,(uintptr_t)user.gid,(uintptr_t)user.value,0));
+    assert(scoped_mount_call(owned,&actor,__NR_fsconfig,context,6,0,0,0)==-EPERM);
+    actor.user_ns=sibling;actor.cap_effective=1ULL<<CAP_SYS_ADMIN;
+    assert(scoped_mount_call(owned,&actor,__NR_fsconfig,context,6,0,0,0)==-EPERM);
+    actor.user_ns=owner;
+    assert(!scoped_mount_call(owned,&actor,__NR_fsconfig,context,6,0,0,0));
+    int mountfd=scoped_mount_call(owned,&actor,__NR_fsmount,context,0,0,0,0);
+    assert(mountfd>=0);
+    struct task_file *file=task_file_for_fd(&actor,mountfd);
+    assert(!vfs_path_permissions(&file->path_ref,&permissions,false));
+    assert(permissions.uid==1003 && permissions.gid==1005);
+    actor.user_ns=sibling;
+    assert(scoped_mount_call(owned,&actor,__NR_fsconfig,context,7,0,0,0)==-EPERM);
+    actor.user_ns=owner;actor.cap_effective=0;
+    assert(scoped_mount_call(owned,&actor,__NR_fsconfig,context,7,0,0,0)==-EPERM);
+    actor.cap_effective=1ULL<<CAP_SYS_ADMIN;
+    assert(!scoped_mount_call(owned,&actor,__NR_fsconfig,context,7,0,0,0));
+    assert(!scoped_mount_call(owned,&actor,__NR_move_mount,mountfd,(uintptr_t)user.empty,
+        (uint32_t)LINUX_AT_FDCWD,target,4));
+    task_discard_file_fd(&actor,mountfd);task_discard_file_fd(&actor,context);
+    assert(!scoped_mount_call(owned,&actor,LINUX_SYS_UMOUNT2,target,0,0,0,0));
+
+    /* proc's shared PID view still needs its initial user owner at CREATE. */
+    context=scoped_mount_call(owned,&actor,__NR_fsopen,(uintptr_t)user.proc,0,0,0,0);
+    assert(context>=0);
+    assert(scoped_mount_call(owned,&actor,__NR_fsconfig,context,6,0,0,0)==-EPERM);
+    task_discard_file_fd(&actor,context);
+    lookup_user_base=lookup_user_bytes=0;
+    sched_task_pty_release(&actor);
+    vfs_path_put(&actor.fs_paths.cwd);vfs_path_put(&actor.fs_paths.root);
+    vfs_namespace_put(owned);
+    while(vfs_reclaim_pending())vfs_reclaim_mounts(UINT32_MAX);
+    assert(owner->references==1);
+    user_namespace_put(owner);user_namespace_put(sibling);
+    for(unsigned i=0;i<3;++i)assert(!tmpfs_unlink(fs,directories[i],true));
+    puts("PASS scoped filesystems: mapped tmpfs/devpts, backend remount, context transfer, rollback and lifetime");
 }
 
 /** @brief Exercise the detached tmpfs lifecycle used by systemd credentials. */
@@ -4879,6 +5030,7 @@ int main(int argc,char **argv)
     runtime_attachment_policies(&ns,&root);
     runtime_mount_syscalls(&ns,&root,fs);
     runtime_mount_user_authority(&ns,&root,fs);
+    runtime_mount_user_backends(&ns,&root,fs);
     runtime_file_bind(&ns,&root,fs);
     runtime_recursive_bind(&ns,&root,fs);
     runtime_shared_mounts(&ns,&root);

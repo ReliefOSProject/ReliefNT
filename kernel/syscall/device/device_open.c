@@ -59,6 +59,8 @@ static int device_ptmx_open(struct task *task, const struct vfs_path *path, uint
  * @return Descriptor or negative errno. PTY/DRM/audio ownership and failure
  * rollback use the existing device lifecycles. Devpts slaves resolve through
  * their held instance/inode identity before global device-number dispatch.
+ * A filesystem owned by a child user namespace rejects device access except
+ * its native devpts PTYs, independently of attachment nodev policy.
  * No mount/module registry spinlock spans any driver callback or wait.
  */
 int task_open_device_path(struct task *task,const struct vfs_path *path,uint32_t flags,
@@ -66,7 +68,9 @@ int task_open_device_path(struct task *task,const struct vfs_path *path,uint32_t
 {
     const struct storage_node *node=vfs_path_node(path);
     if(!node)return -RELIEFOS_EINVAL;
-    if(vfs_path_mount_flags(path)&MS_NODEV)return -RELIEFOS_EACCES;
+    if((vfs_path_mount_flags(path)&MS_NODEV) ||
+       (vfs_path_user_namespace(path) && !(node->flags&STORAGE_NODE_FLAG_DEVPTS)))
+        return -RELIEFOS_EACCES;
     struct storage_node device;bool native=(node->flags&STORAGE_NODE_FLAG_RDEV)!=0;
     bool devpts = (node->flags & STORAGE_NODE_FLAG_DEVPTS) != 0;
     if (devpts && !(node->flags & STORAGE_NODE_FLAG_PTY))

@@ -111,27 +111,38 @@ static int mount_propagation(struct vfs_namespace *ns,struct task *task,uint64_t
 
 /** @brief Validate and apply policy to the actual selected filesystem root.
  * @param ns Borrowed execution-owned namespace.
- * @param task Authorized calling task with retry-stable lookup scope.
+ * @param task Graph-authorized caller with retry-stable lookup scope.
  * @param target User target pathname pointer, required.
  * @param flags Final requested policy with MS_REMOUNT already stripped.
  * @param options_user Optional user filesystem data copied before use.
  * @return Zero or lookup/type/unsupported/busy/provider errno. Linux retains
  * existing atime policy when remount supplies none of its controlling bits.
  * Local path owns provider lifetime; no graph/module lock spans the callback.
+ * Filesystem-owner CAP_SYS_ADMIN is checked against the resolved backend.
+ * UID/GID inputs use the caller's user namespace before atomic reconfiguration.
  */
 static int mount_remount(struct vfs_namespace *ns,struct task *task,uint64_t target,uint64_t flags,
                          uint64_t options_user)
 {
     struct vfs_lookup_result found={0};
     struct task_user_text options={0};
+    char *mapped=NULL;
     int rc=task_lookup_user_text(task,options_user,VFS_PATH_MAX,true,&options);
     if(!rc)rc=resolve_user_object_at_flags(ns,task,LINUX_AT_FDCWD,target,false,false,VFS_LOOKUP_FOLLOW,&found);
+    if(!rc && !task_ns_capable(task,vfs_path_user_namespace(&found.path),CAP_SYS_ADMIN))
+        rc=-RELIEFOS_EPERM;
+    if(!rc) {
+        uint32_t node_flags=vfs_path_node(&found.path)->flags;
+        const char *type=node_flags&STORAGE_NODE_FLAG_DEVPTS ? "devpts" :
+            node_flags&STORAGE_NODE_FLAG_TMPFS ? "tmpfs" : node_flags&STORAGE_NODE_FLAG_PROC ? "proc" : "";
+        rc=syscall_mount_options(task,vfs_path_user_namespace(&found.path),type,options.text,&mapped);
+    }
     if(!rc) {
         const uint64_t atime=MS_NOATIME|MS_NODIRATIME|MS_RELATIME|MS_STRICTATIME;
         if(!(flags&atime))flags|=vfs_path_mount_flags(&found.path)&atime;
-        rc=vfs_path_remount_options(&found.path,flags,options.text);
+        rc=vfs_path_remount_options(&found.path,flags,mapped ? mapped : options.text);
     }
-    vfs_path_put(&found.path);kernel_free(options.allocation);return rc;
+    vfs_path_put(&found.path);kernel_free(mapped);kernel_free(options.allocation);return rc;
 }
 
 /** @brief Construct one supported backend without publishing a pathname alias.
@@ -206,8 +217,8 @@ static int mount_backend(struct vfs_namespace *ns,struct task *task,const char *
 
 /** @brief Apply a Linux mount operation using retry-stable actual objects.
  * @param ns Borrowed live namespace under execution ownership.
- * @param task Calling task, required; graph-owner CAP_SYS_ADMIN checked before user input.
- * @param number Linux MOUNT or UMOUNT2 operation number.
+ * @param task Calling task, required; graph operations check graph-owner CAP_SYS_ADMIN.
+ * @param number Linux MOUNT, UMOUNT2 or filesystem-context operation number.
  * @param a0 User source/label, or unmount target pointer; ignored for remount
  * and propagation changes.
  * @param a1 Mount target pointer, or unmount low-32-bit flags.
@@ -219,16 +230,19 @@ static int mount_backend(struct vfs_namespace *ns,struct task *task,const char *
  * @return Zero or negative Linux errno/internal EAGAIN. Text and lookup state
  * remain scope-owned across waits; temporary unscoped allocations are always
  * freed. The resulting graph owns backend lifetime, without target prefixes.
- * Fresh backends, shared-backend remount and the new mount API additionally
- * require initial-user CAP_SYS_ADMIN until backend ownership is represented.
+ * tmpfs/devpts creation captures the caller's user scope. Other backends use
+ * their initial resource owner. Remount authorizes the actual backend owner.
+ * Context parameter writes are descriptor operations; commit checks its owner.
  */
 int64_t syscall_mount_control(struct vfs_namespace *ns,struct task *task,uint64_t number,
                                  uint64_t a0,uint64_t a1,uint64_t a2,uint64_t a3,uint64_t a4)
 {
+    if(!task)return -RELIEFOS_EPERM;
+    if(number==__NR_fsconfig)
+        return syscall_new_mount_control(ns,task,number,a0,a1,a2,a3,a4);
     if(!task || !task_ns_capable(task,ns ? ns->user_ns : NULL,CAP_SYS_ADMIN))return -RELIEFOS_EPERM;
     if(!ns)return -RELIEFOS_ENOENT;
-    if(number==__NR_fsopen || number==__NR_fsconfig || number==__NR_fsmount || number==__NR_move_mount) {
-        if(!task_ns_capable(task,NULL,CAP_SYS_ADMIN))return -RELIEFOS_EPERM;
+    if(number==__NR_fsopen || number==__NR_fsmount || number==__NR_move_mount) {
         return syscall_new_mount_control(ns,task,number,a0,a1,a2,a3,a4);
     }
     if(number==LINUX_SYS_UMOUNT2)return mount_unmount(ns,task,a0,(uint32_t)a1);
@@ -237,22 +251,28 @@ int64_t syscall_mount_control(struct vfs_namespace *ns,struct task *task,uint64_
     a3&=~MS_SILENT;
     if(a3&MS_REMOUNT) {
         if(a3&MS_BIND)return mount_bind_remount(ns,task,a1,a3&~(MS_REMOUNT|MS_BIND));
-        if(!task_ns_capable(task,NULL,CAP_SYS_ADMIN))return -RELIEFOS_EPERM;
         return mount_remount(ns,task,a1,a3&~MS_REMOUNT,a4);
     }
     if(a3&MS_BIND)return a3&~(MS_BIND|MS_REC) ? -RELIEFOS_EOPNOTSUPP :
         mount_bind(ns,task,a0,a1,(a3&MS_REC)!=0);
     if(a3&VFS_PROPAGATION_MASK)return mount_propagation(ns,task,a1,a3);
     if(a3&MS_MOVE)return a3!=MS_MOVE ? -RELIEFOS_EOPNOTSUPP : mount_move(ns,task,a0,a1);
-    if(!task_ns_capable(task,NULL,CAP_SYS_ADMIN))return -RELIEFOS_EPERM;
     const uint64_t supported=MS_RDONLY|MS_NOSUID|MS_NODEV|MS_NOEXEC|MS_SYNCHRONOUS|MS_DIRSYNC|
         MS_NOATIME|MS_NODIRATIME|MS_RELATIME|MS_STRICTATIME|MS_LAZYTIME;
     if(a3&~supported)return -RELIEFOS_EOPNOTSUPP;
     struct task_user_text type={0},source={0},options={0};struct vfs_lookup_result target={0};
     struct vfs_mount *mount=NULL;
+    char *mapped=NULL;
+    struct user_namespace *owner=NULL;
     int rc=task_lookup_user_text(task,a2,VFS_NAME_MAX+1,true,&type);
+    if(!rc) {
+        if(!__builtin_strcmp(type.text,"tmpfs") || !__builtin_strcmp(type.text,"devpts"))
+            owner=task->user_ns;
+        if(!task_ns_capable(task,owner,CAP_SYS_ADMIN))rc=-RELIEFOS_EPERM;
+    }
     if(!rc)rc=task_lookup_user_text(task,a0,VFS_PATH_MAX,true,&source);
     if(!rc)rc=task_lookup_user_text(task,a4,VFS_PATH_MAX,true,&options);
+    if(!rc)rc=syscall_mount_options(task,owner,type.text,options.text,&mapped);
     if(!rc)rc=resolve_user_object_at_flags(ns,task,LINUX_AT_FDCWD,a1,false,false,VFS_LOOKUP_FOLLOW,&target);
     if(!rc && vfs_path_node(&target.path)->type!=RELIEFOS_FS_TYPE_DIR)rc=-RELIEFOS_ENOTDIR;
     uint64_t flags=a3;
@@ -260,9 +280,10 @@ int64_t syscall_mount_control(struct vfs_namespace *ns,struct task *task,uint64_
     if(flags&MS_STRICTATIME)flags&=~(MS_NOATIME|MS_RELATIME);
     storage_set_io_async_context(false);
     if(!rc)storage_release_task_io(task->pid);
-    if(!rc)rc=mount_backend(ns,task,source.text,a0,type.text,options.text,flags,&mount);
+    if(!rc)rc=mount_backend(ns,task,source.text,a0,type.text,mapped ? mapped : options.text,flags,&mount);
+    if(!rc)rc=vfs_mount_set_user_namespace(mount,owner);
     if(!rc)rc=vfs_mount_set_flags(mount,flags&(VFS_MOUNT_POLICY_MASK|MS_STRICTATIME));
     if(!rc)rc=vfs_mount_attach(ns,mount,&target.path);
     vfs_mount_put(mount);vfs_path_put(&target.path);
-    kernel_free(type.allocation);kernel_free(source.allocation);kernel_free(options.allocation);return rc;
+    kernel_free(mapped);kernel_free(type.allocation);kernel_free(source.allocation);kernel_free(options.allocation);return rc;
 }

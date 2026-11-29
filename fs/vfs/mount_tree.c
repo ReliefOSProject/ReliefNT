@@ -49,6 +49,8 @@ bool vfs_reclaim_pending(void) {return retired_count!=0;}
  * @return True after successful final destroy/free/module put, false when
  * finish asks for retry. Execution ownership required; no graph/module lock
  * spans callbacks. Failure consumes no ownership and never invokes destroy.
+ * The filesystem user namespace survives retries and is released only after
+ * the backing path or native backend has completed final teardown.
  */
 static bool vfs_finish_retirement(struct vfs_mount *mount)
 {
@@ -57,14 +59,16 @@ static bool vfs_finish_retirement(struct vfs_mount *mount)
         if(mount->propagation_backing)--backing.mount->propagation_pins;
         if(vfs_notify_mount_retired)vfs_notify_mount_retired(mount);
         struct module *owner=mount->owner;
+        struct user_namespace *user_ns=mount->user_ns;
         kernel_free(mount->source);kernel_free(mount);
-        vfs_path_put(&backing);module_put(owner);return true;
+        vfs_path_put(&backing);user_namespace_put(user_ns);module_put(owner);return true;
     }
     if(mount->ops->finish && mount->ops->finish(mount->context))return false;
     if(vfs_notify_mount_retired)vfs_notify_mount_retired(mount);
     struct module *owner=mount->owner;
+    struct user_namespace *user_ns=mount->user_ns;
     if(mount->ops->destroy)mount->ops->destroy(mount->context);
-    kernel_free(mount->source);kernel_free(mount);module_put(owner);return true;
+    kernel_free(mount->source);kernel_free(mount);user_namespace_put(user_ns);module_put(owner);return true;
 }
 
 /** @brief Retry the initial bounded FIFO batch, retaining each failed owner.
@@ -106,6 +110,10 @@ const struct storage_node *vfs_path_node(const struct vfs_path *path)
 {return vfs_path_valid(path) ? &path->dentry->node : NULL;}
 void *vfs_path_context(const struct vfs_path *path)
 {return vfs_path_valid(path) ? path->mount->context : NULL;}
+
+/** @copydoc vfs_path_user_namespace */
+struct user_namespace *vfs_path_user_namespace(const struct vfs_path *path)
+{return vfs_path_valid(path) ? path->mount->user_ns : NULL;}
 
 void vfs_path_get(const struct vfs_path *source,struct vfs_path *out)
 {
@@ -208,6 +216,17 @@ int vfs_mount_set_source(struct vfs_mount *mount,const char *source)
 {
     if(!mount)return -EINVAL;
     return vfs_mount_describe(mount,source,mount->filesystem ? mount->filesystem : "none",mount->device);
+}
+
+/** @copydoc vfs_mount_set_user_namespace */
+int vfs_mount_set_user_namespace(struct vfs_mount *mount,struct user_namespace *owner)
+{
+    if(!mount)return -EINVAL;
+    if(mount->ns || mount->point.mount || mount->bind_source.mount ||
+       mount->lazy_detached || mount->exposed_detached)return -EBUSY;
+    struct user_namespace *old=mount->user_ns;
+    mount->user_ns=user_namespace_get(owner);
+    user_namespace_put(old);return 0;
 }
 
 /** @brief Construct an owned detached root after live provider admission.
@@ -444,7 +463,8 @@ static int vfs_bind_clone(const struct vfs_path *view,const struct vfs_path *bac
     struct vfs_mount *mount=kernel_malloc(sizeof(*mount));
     if(!mount){module_put(original->owner);return -ENOMEM;}
     *mount=(struct vfs_mount){.ops=original->ops,.context=original->context,
-        .owner=original->owner,.references=1,.root=view->dentry,.policy=original->policy,
+        .owner=original->owner,.user_ns=user_namespace_get(original->user_ns),
+        .references=1,.root=view->dentry,.policy=original->policy,
         .locked_policy=original->locked_policy,.locked_topology=original->locked_topology,
         .propagation_backing=propagation};
     vfs_path_get(backing,&mount->bind_source);

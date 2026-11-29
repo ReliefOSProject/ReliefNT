@@ -11,6 +11,7 @@ enum syscall_fs_type {
 /* A context belongs to one open-file description, including its duplicates. */
 struct syscall_fs_context {
     struct vfs_path root;
+    struct user_namespace *user_ns;
     char *source;
     uint32_t uid, gid;
     enum syscall_fs_type type;
@@ -25,6 +26,7 @@ void syscall_fs_context_release(void *object)
     struct syscall_fs_context *context = object;
     if (!context) return;
     vfs_path_put(&context->root);
+    user_namespace_put(context->user_ns);
     kernel_free(context->source);
     kernel_free(context);
 }
@@ -32,7 +34,8 @@ void syscall_fs_context_release(void *object)
 /** @brief Create a supported filesystem configuration owned by a new descriptor.
  * @param task Calling descriptor-table owner. @param type_user User filesystem name.
  * @param flags Native fsopen flags. @return Descriptor or negative errno.
- * Text survives lookup retries and failed allocation leaves no descriptor.
+ * Captures tmpfs user ownership at fsopen. proc keeps the initial PID-view
+ * owner. Failed allocation leaves no descriptor or namespace reference.
  */
 static int64_t mount_api_open(struct task *task, uint64_t type_user, uint32_t flags)
 {
@@ -50,7 +53,8 @@ static int64_t mount_api_open(struct task *task, uint64_t type_user, uint32_t fl
     }
     if (!rc) {
         *context = (struct syscall_fs_context){.uid = task->fsuid, .gid = task->fsgid,
-                                               .type = filesystem};
+            .type = filesystem,.user_ns = user_namespace_get(
+                filesystem == SYSCALL_FS_TMPFS ? task->user_ns : NULL)};
         struct task_file *file = NULL;
         int fd = task_allocate_fd(task, 0, &file);
         if (fd < 0) rc = fd;
@@ -61,7 +65,7 @@ static int64_t mount_api_open(struct task *task, uint64_t type_user, uint32_t fl
             file->aux = (uint64_t)(uintptr_t)context;
             rc = fd;
         }
-        if (rc < 0) kernel_free(context);
+        if (rc < 0) syscall_fs_context_release(context);
     }
     kernel_free(type.allocation);
     return rc;
@@ -86,12 +90,14 @@ static int mount_api_context(struct task *task, int32_t fd, struct syscall_fs_co
  * @param task Caller with an optional retry scope. @param context Live context.
  * @param command SET_FLAG or SET_STRING. @param key_user Required key.
  * @param value_user String value or NULL for a flag.
- * @return Zero or input, option, allocation or retry errno.
+ * @return Zero or input, option, allocation or retry errno. Identity strings
+ * use the writer's namespace once; the pending data stores global IDs.
  */
 static int mount_api_parameter(struct task *task, struct syscall_fs_context *context,
                                uint32_t command, uint64_t key_user, uint64_t value_user)
 {
     struct task_user_text key = {0}, value = {0};
+    char *mapped = NULL;
     int rc = task_lookup_user_text(task, key_user, VFS_NAME_MAX + 1, false, &key);
     bool source = !rc && !__builtin_strcmp(key.text, "source");
     if (!rc && command == FSCONFIG_SET_STRING) {
@@ -137,33 +143,40 @@ static int mount_api_parameter(struct task *task, struct syscall_fs_context *con
     __builtin_memcpy(option, key.text, key_length);
     option[key_length] = '=';
     __builtin_memcpy(option + key_length + 1, value.text, value_length + 1);
-    rc = context->type == SYSCALL_FS_PROC ? proc_validate_mount_options(option) :
-        tmpfs_validate_options(option);
+    rc = syscall_mount_options(task, context->user_ns,
+        context->type == SYSCALL_FS_PROC ? "proc" : "tmpfs", option, &mapped);
+    const char *normalized = mapped ? mapped : option;
+    if (!rc) rc = context->type == SYSCALL_FS_PROC ? proc_validate_mount_options(normalized) :
+        tmpfs_validate_options(normalized);
     if (rc) goto done;
     size_t used = __builtin_strlen(context->options);
-    size_t extra = key_length + value_length + 1;
+    size_t extra = __builtin_strlen(normalized);
     if (used + (used != 0) + extra + 1 > sizeof(context->options)) {
         rc = -RELIEFOS_EINVAL;
         goto done;
     }
     if (used) context->options[used++] = ',';
-    __builtin_memcpy(context->options + used, option, extra + 1);
+    __builtin_memcpy(context->options + used, normalized, extra + 1);
 done:
+    kernel_free(mapped);
     kernel_free(key.allocation);
     kernel_free(value.allocation);
     return rc;
 }
 
 /** @brief Create or reconfigure the context's filesystem transactionally.
+ * @param task Borrowed caller with stable user-namespace authority.
  * @param context Borrowed context. @param command CREATE or RECONFIGURE.
  * @return Zero or negative state, option, busy or resource errno.
- * Pending parameters are consumed only after a successful operation.
+ * CREATE requires context-owner ADMIN, RECONFIGURE checks the actual backend
+ * owner. Pending parameters are consumed only after a successful operation.
  */
-static int mount_api_commit(struct syscall_fs_context *context, uint32_t command)
+static int mount_api_commit(struct task *task,struct syscall_fs_context *context, uint32_t command)
 {
     int rc;
     if (command == FSCONFIG_CMD_CREATE) {
         if (context->created) return -RELIEFOS_EBUSY;
+        if (!task_ns_capable(task,context->user_ns,CAP_SYS_ADMIN)) return -RELIEFOS_EPERM;
         struct vfs_mount *mount = NULL;
         uint64_t flags = context->readonly_change > 0 ? MS_RDONLY : 0;
         if (context->type == SYSCALL_FS_PROC)
@@ -172,11 +185,14 @@ static int mount_api_commit(struct syscall_fs_context *context, uint32_t command
             rc = storage_new_tmpfs_mount("none", flags, context->options,
                                          context->uid, context->gid, &mount);
         if (!rc) rc = vfs_mount_set_source(mount, context->source ? context->source : "none");
+        if (!rc) rc = vfs_mount_set_user_namespace(mount, context->user_ns);
         if (!rc) rc = vfs_mount_detached_root(mount, &context->root);
         vfs_mount_put(mount);
         if (!rc) context->created = true;
     } else {
         if (!context->mounted) return -RELIEFOS_EBUSY;
+        if (!task_ns_capable(task,vfs_path_user_namespace(&context->root),CAP_SYS_ADMIN))
+            return -RELIEFOS_EPERM;
         uint64_t flags = vfs_path_mount_flags(&context->root);
         if (context->readonly_change > 0) flags |= MS_RDONLY;
         else if (context->readonly_change < 0) flags &= ~MS_RDONLY;
@@ -214,7 +230,7 @@ static int64_t mount_api_config(struct task *task, int32_t fd, uint32_t command,
     }
     if (command == FSCONFIG_CMD_CREATE || command == FSCONFIG_CMD_RECONFIGURE) {
         if (key || value) return -RELIEFOS_EINVAL;
-        return mount_api_commit(context, command);
+        return mount_api_commit(task,context, command);
     }
     return -RELIEFOS_EOPNOTSUPP;
 }

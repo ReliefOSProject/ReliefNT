@@ -1401,8 +1401,9 @@ int64_t syscall_fallocate_object(struct task *task,int32_t fd,uint32_t mode,uint
 int64_t syscall_sync_object(struct vfs_namespace *ns,struct task *task,uint64_t number,int32_t fd);
 /** @brief Implement mount operations in the one actual referenced namespace.
  * @param ns Borrowed live namespace under execution ownership, required.
- * @param task Calling task with actual root/cwd, required; CAP_SYS_ADMIN checked.
- * @param number Linux MOUNT or UMOUNT2 syscall number.
+ * @param task Calling task with actual root/cwd, required; graph operations
+ * require graph-owner CAP_SYS_ADMIN and backend changes require its owner.
+ * @param number Linux MOUNT, UMOUNT2 or filesystem-context syscall number.
  * @param a0 User source pathname/label, or UMOUNT2 target pathname.
  * @param a1 User MOUNT target pathname, or low-32-bit UMOUNT2 flags.
  * @param a2 User filesystem type, ignored for remount/move/unmount.
@@ -1412,10 +1413,24 @@ int64_t syscall_sync_object(struct vfs_namespace *ns,struct task *task,uint64_t 
  * Copied inputs and actual operands survive EAGAIN. Completed unmount sync
  * retires its own scoped lookup before busy checking, while a local path
  * protects the provider. No diagnostic path replay or lock across callbacks.
- * The mounted graph is owned by the initial user namespace.
+ * Filesystem-context parameters use the writer's identity mapping, with
+ * capability admission deferred to CREATE or RECONFIGURE.
  */
 int64_t syscall_mount_control(struct vfs_namespace *ns,struct task *task,uint64_t number,
                                  uint64_t a0,uint64_t a1,uint64_t a2,uint64_t a3,uint64_t a4);
+
+/** @brief Copy mount options with caller-local identities converted to global IDs.
+ * @param task Borrowed writer with stable user namespace and credentials.
+ * @param owner Borrowed filesystem authority, NULL for initial scope.
+ * @param filesystem Required kernel filesystem name.
+ * @param options Copied kernel data, nullable, bounded by VFS_PATH_MAX.
+ * @param out Required owned-copy output; NULL when the input needs no conversion.
+ * @return Zero or negative EINVAL/ENOMEM. tmpfs IDs must also map in owner.
+ * Device filesystems and proc gid use the writer mapping. Failure changes no
+ * live policy and consumes no input. Caller frees a returned copy.
+ */
+int syscall_mount_options(const struct task *task,struct user_namespace *owner,
+                            const char *filesystem,const char *options,char **out);
 
 /** @brief Execute an admitted Linux filesystem-context or mount-fd operation.
  * @param ns Retained caller namespace. @param task Authorized calling task.
@@ -1428,7 +1443,8 @@ int64_t syscall_new_mount_control(struct vfs_namespace *ns,struct task *task,uin
                                   uint64_t a0,uint64_t a1,uint64_t a2,uint64_t a3,uint64_t a4);
 
 /** @brief Release the filesystem context owned by a final open-file description.
- * @param context Owned context, nullable. Releases its retained filesystem root.
+ * @param context Owned context, nullable. Releases its retained filesystem root
+ * and captured filesystem user namespace after final descriptor teardown.
  */
 void syscall_fs_context_release(void *context);
 

@@ -89,8 +89,14 @@ no_new_privs，并初始化新空间的能力集合及 securebits。单独创建
 先准备用户空间，再以该候选空间作为新图 owner，任一步失败均整体回滚。
 
 bind、bind-remount、move、传播类型修改和卸载要求挂载图 owner 的
-``CAP_SYS_ADMIN``。新后端创建、共享后端 remount 与新 mount API 当前还要求
-初始用户空间的 ``CAP_SYS_ADMIN``；后端 owner 尚待接通。
+``CAP_SYS_ADMIN``。新建 tmpfs 和 devpts 捕获调用者的用户空间作为文件系统
+owner，创建和共享后端 remount 要求该 owner 的 ``CAP_SYS_ADMIN``。其他后端
+保留初始用户空间 owner，其中 proc 仍使用全局 PID 视图。
+
+``vfs_mount_set_user_namespace()`` 在首次暴露根路径前设置文件系统 owner。
+bind 和挂载图快照保留该引用，最后一个挂载在后端成功退役后释放它。子用户
+空间拥有的文件系统拒绝设备打开，原生 devpts PTY 除外；bind-remount 清除
+附件的 ``nodev`` 也保留此限制。
 
 句柄与切换
 ==========
@@ -133,7 +139,8 @@ user 切换要求单线程、独占文件系统状态及目标空间的 ``CAP_SY
 fork 和内核启动继承空间引用，exec 保留该引用；僵尸任务在 wait 回收或槽位重用时
 释放。清理登录身份继续保留所属空间。
 
-挂载图管理按图 owner 授权。文件系统 DAC 特权覆盖、共享文件系统后端、设备、
+挂载图管理按图 owner 授权，文件系统创建和重配置按后端 owner 授权。
+文件系统 DAC 特权覆盖、普通设备、
 网络、IPC、时钟、重启、模块、内存锁定和 OOM 调整等共享资源使用初始空间能力。
 信号、进程优先级、跨进程资源限制与
 ptrace 按目标任务所属空间授权；提升硬资源上限仍要求初始空间能力。能力可作用于

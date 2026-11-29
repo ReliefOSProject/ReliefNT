@@ -43,6 +43,7 @@ struct vfs_mount {
     const struct vfs_backend_ops *ops;
     void *context;
     struct module *owner;
+    struct user_namespace *user_ns; /* Retained immutable filesystem authority. */
     uint64_t references,id,policy,peer_group; /* Zero group is not shared. */
     uint64_t locked_policy; /* Inherited restrictions and exact atime selection. */
     uint64_t staged_peer_group; /* Tentative group of an original mount during MS_MOVE. */
