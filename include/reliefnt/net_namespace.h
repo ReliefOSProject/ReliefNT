@@ -6,6 +6,7 @@
 #include <reliefnt/net_interface.h>
 
 struct user_namespace;
+struct net_ipv6_state;
 
 /** @brief Reference-counted network identity with an immutable user owner.
  * NULL denotes the permanent initial network namespace. Tasks and sockets own
@@ -17,6 +18,7 @@ struct net_namespace {
     struct net_interface *interfaces;
     struct net_interface loopback;
     struct net_ipv4_route_node *ipv4_routes;
+    struct net_ipv6_state *ipv6;
 };
 
 /** @brief Allocate an empty network identity and retain its user owner.
@@ -24,7 +26,7 @@ struct net_namespace {
  * @param out Required output, cleared on failure, owning one reference on success.
  * @return Zero, -EINVAL or -ENOMEM. Caller supplies execution ownership and
  * authorization. The namespace starts with its own down, unconfigured loopback
- * and empty IPv4 routing table. Hardware interfaces stay in the initial network.
+ * and empty IPv4 and IPv6 protocol tables. Hardware interfaces stay in the initial network.
  */
 int net_namespace_create(struct user_namespace *owner, struct net_namespace **out);
 
@@ -34,7 +36,7 @@ int net_namespace_create(struct user_namespace *owner, struct net_namespace **ou
  */
 struct net_namespace *net_namespace_get(struct net_namespace *ns);
 
-/** @brief Release a network identity, owned interfaces, IPv4 routes and user owner.
+/** @brief Release a network identity, protocol state, interfaces and user owner.
  * @param ns Owned reference, nullable for the permanent initial namespace.
  * Does not acquire scheduler or network locks or access task state.
  */

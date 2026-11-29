@@ -191,14 +191,16 @@ void net_udp_input(uint32_t source, uint32_t destination, uint16_t source_port,
 }
 
 /** @brief Queue a validated native IPv6 UDP datagram for a matching endpoint.
+ * @param ns Borrowed network, NULL for the permanent initial network.
  * @param source Network-order source. @param destination Network-order destination.
  * @param source_port Host-order source port. @param destination_port Host-order local port.
  * @param data Borrowed datagram bytes. @param length Byte count. @param ifindex Ingress interface.
  * @param hops Received hop limit. @return True if at least one socket accepted the datagram. */
-bool net_udp6_input(const struct in6_addr *source, const struct in6_addr *destination,
+bool net_udp6_input(struct net_namespace *ns, const struct in6_addr *source, const struct in6_addr *destination,
                     uint16_t source_port, uint16_t destination_port, const void *data,
                     uint32_t length, uint32_t ifindex, uint8_t hops)
 {
+    if (ns) return false;
     if (length > UDP6_MAX_PAYLOAD) return false;
     bool delivered = false;
     for (struct udp_socket *s = sockets; s; s = s->registry_next) {
@@ -304,7 +306,7 @@ static int udp6_bind(struct udp_socket *s, const struct sockaddr_in6 *address)
         return -LINUX_EINVAL;
     if (!udp6_any(ip) && !udp6_mapped(ip) && ip->s6_addr[0] != 0xff) {
         struct net_ipv6_address entries[32];
-        uint32_t count = net_ipv6_addresses(entries, 32);
+        uint32_t count = net_ipv6_addresses(NULL, entries, 32);
         bool found = false;
         for (uint32_t i = 0; i < count && i < 32; ++i)
             if (!__builtin_memcmp(&entries[i].address, ip, sizeof(*ip)) &&
@@ -357,7 +359,7 @@ static int udp6_send(struct udp_socket *s, const void *data, uint32_t length,
     uint32_t scope = to.sin6_scope_id ? to.sin6_scope_id : (uint32_t)s->ifindex;
     if (!scope && to.sin6_addr.s6_addr[0] == 0xff) scope = s->multicast_if;
     struct net_ipv6_path path;
-    int ret = net_ipv6_route(&to.sin6_addr, scope, &s->local6, &path);
+    int ret = net_ipv6_route(NULL, &to.sin6_addr, scope, &s->local6, &path);
     if (ret < 0) return ret;
     if (!s->bound) { ret = bind_port(s, 0, 0); if (ret < 0) return ret; }
     uint8_t *packet = kernel_malloc(length + 8);
@@ -371,7 +373,7 @@ static int udp6_send(struct udp_socket *s, const void *data, uint32_t length,
     if (!checksum) checksum = 0xffff;
     packet[6] = (uint8_t)(checksum >> 8); packet[7] = (uint8_t)checksum;
     int hops = to.sin6_addr.s6_addr[0] == 0xff ? s->multicast_hops : s->unicast_hops;
-    ret = net_ipv6_output(&path, 17, packet, length + 8, hops, to.sin6_flowinfo,
+    ret = net_ipv6_output(NULL, &path, 17, packet, length + 8, hops, to.sin6_flowinfo,
                           s->dont_fragment || s->mtu_discover == IPV6_PMTUDISC_DO, s->multicast_loop);
     kernel_free(packet);
     return ret < 0 ? ret : (int)length;
@@ -558,7 +560,7 @@ void task_udp_release(struct task_file *file)
     if (*link == s) *link = s->registry_next;
     for (unsigned i = 0; i < UDP6_GROUP_LIMIT; ++i)
         if (s->groups[i].used)
-            (void)net_ipv6_multicast_change(&s->groups[i].address, s->groups[i].ifindex, -1);
+            (void)net_ipv6_multicast_change(NULL, &s->groups[i].address, s->groups[i].ifindex, -1);
     while (s->head) {
         struct udp_packet *p = s->head;
         s->head = p->next;
@@ -598,7 +600,7 @@ static int udp6_option(struct udp_socket *s, bool set, uint32_t option,
         if (join && slot != UDP6_GROUP_LIMIT) return -LINUX_EADDRINUSE;
         if (!join && slot == UDP6_GROUP_LIMIT) return -LINUX_EADDRNOTAVAIL;
         if (join && empty == UDP6_GROUP_LIMIT) return -LINUX_ENOBUFS;
-        ret = net_ipv6_multicast_change(&group.ipv6mr_multiaddr, ifindex, join ? 1 : -1);
+        ret = net_ipv6_multicast_change(NULL, &group.ipv6mr_multiaddr, ifindex, join ? 1 : -1);
         if (ret < 0) return ret;
         if (join) { s->groups[empty].address = group.ipv6mr_multiaddr; s->groups[empty].ifindex = ifindex; s->groups[empty].used = true; }
         else s->groups[slot].used = false;
@@ -642,7 +644,7 @@ static int udp6_option(struct udp_socket *s, bool set, uint32_t option,
     case IPV6_MTU: {
         struct net_ipv6_path path;
         if (!s->connected || udp6_mapped(&s->remote6)) return -LINUX_ENOTCONN;
-        int ret = net_ipv6_route(&s->remote6, s->remote_scope6 ? s->remote_scope6 : (uint32_t)s->ifindex, &s->local6, &path);
+        int ret = net_ipv6_route(NULL, &s->remote6, s->remote_scope6 ? s->remote_scope6 : (uint32_t)s->ifindex, &s->local6, &path);
         if (ret < 0) return ret;
         value = (int)path.mtu;
         break;
@@ -753,7 +755,7 @@ int64_t syscall_udp(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2,
                     address.sin6_addr = udp6_map(s->remote >> 24 == 127 ? 0x7f000001 : config.local_ip);
                 } else {
                     struct net_ipv6_path path;
-                    if (!net_ipv6_route(&s->remote6, s->remote_scope6 ? s->remote_scope6 : (uint32_t)s->ifindex, &s->local6, &path)) address.sin6_addr = path.source;
+                    if (!net_ipv6_route(NULL, &s->remote6, s->remote_scope6 ? s->remote_scope6 : (uint32_t)s->ifindex, &s->local6, &path)) address.sin6_addr = path.source;
                 }
             }
             return udp6_export(a1, a2, &address);

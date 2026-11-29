@@ -58,11 +58,12 @@ void net_write_eth(uint8_t *frame, const uint8_t *mac, uint16_t type)
 { (void)frame; (void)mac; (void)type; }
 void net_write_eth_on(uint32_t index,uint8_t *frame,const uint8_t *mac,uint16_t type)
 { (void)index;net_write_eth(frame,mac,type); }
-uint32_t net_ipv6_addresses(struct net_ipv6_address *out,uint32_t cap)
-{ if (cap) out[0] = (struct net_ipv6_address){.address=loop6,.ifindex=1}; return 1; }
-int net_ipv6_route(const struct in6_addr *destination,uint32_t scope,
+uint32_t net_ipv6_addresses(struct net_namespace *ns, struct net_ipv6_address *out,uint32_t cap)
+{ (void)ns; if (cap) out[0] = (struct net_ipv6_address){.address=loop6,.ifindex=1}; return 1; }
+int net_ipv6_route(struct net_namespace *ns, const struct in6_addr *destination,uint32_t scope,
                    const struct in6_addr *bound,struct net_ipv6_path *path)
 {
+    (void)ns;
     static const struct in6_addr zero = {0};
     if (memcmp(destination,&loop6,16) || (scope && scope != 1)) return -LINUX_ENETUNREACH;
     *path = (struct net_ipv6_path){.source=memcmp(bound,&zero,16) ? *bound : loop6,
@@ -78,9 +79,10 @@ uint16_t net_ipv6_checksum(const struct in6_addr *source,const struct in6_addr *
     sum = net_checksum_partial(sum,trailer,8);
     return net_checksum_finish(net_checksum_partial(sum,data,length));
 }
-int net_ipv6_output(const struct net_ipv6_path *path,uint8_t protocol,const void *data,
+int net_ipv6_output(struct net_namespace *ns, const struct net_ipv6_path *path,uint8_t protocol,const void *data,
                     uint32_t length,int hops,uint32_t flowinfo,bool df,bool multicast_loop)
 {
+    (void)ns;
     (void)hops; (void)flowinfo; (void)df; (void)multicast_loop;
     assert(protocol == 6 && length <= sizeof(queue[0].data));
     assert(!net_ipv6_checksum(&path->source,&path->destination,protocol,data,length));
@@ -94,7 +96,7 @@ void net_poll_packets(void)
     net_tcp_service_sockets();
     while (head < tail) {
         struct queued q = queue[head++ % 32];
-        net_tcp6_input(&q.path.source,&q.path.destination,q.data,q.length,q.path.ifindex);
+        net_tcp6_input(NULL, &q.path.source,&q.path.destination,q.data,q.length,q.path.ifindex);
         assert(head <= tail && tail - head < 32);
     }
 }

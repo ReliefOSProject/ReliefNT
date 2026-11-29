@@ -3,9 +3,11 @@
 #include <reliefnt/net_ipv6.h>
 #include <reliefnt/net_device.h>
 #include <reliefnt/net_interface.h>
+#include <reliefnt/net_namespace.h>
 #include <reliefnt/random.h>
 #include "../../net/internal.h"
 #include <linux/errno.h>
+#include <linux/ipv6_route.h>
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,6 +25,10 @@ static bool second_nic;
 static uint32_t second_index=3;
 static uint32_t extra_nics;
 static unsigned failed_allocations;
+static int64_t allocation_budget = -1;
+static size_t live_allocations;
+static struct net_namespace *last_udp_ns, *last_raw_ns, *last_error_ns, *last_change_ns;
+static struct net_namespace *release_on_udp;
 static uint8_t second_mac[6] = {0x52,0x54,0x00,0x12,0x34,0x57};
 static uint8_t sent[128][1536];
 static uint32_t sent_len[128];
@@ -35,6 +41,9 @@ static uint32_t queued_length;
 const uint8_t net_broadcast_mac[6]={255,255,255,255,255,255};
 static uint8_t received[65536];
 static uint32_t received_len;
+
+struct user_namespace *user_namespace_get(struct user_namespace *ns) { assert(!ns); return ns; }
+void user_namespace_put(struct user_namespace *ns) { assert(!ns); }
 
 /** @brief Return the fake monotonic clock. @return Uptime in milliseconds. */
 uint64_t time_uptime_ms(void) { return now_ms; }
@@ -66,39 +75,52 @@ int netdev_send(uint32_t index,const void *frame,uint32_t len)
 { assert(index==2 || (index==second_index && second_nic));assert(sent_count<128);
   sent_ifindex[sent_count]=index;return e1000_send(frame,len); }
 bool net_interface_exists(struct net_namespace *ns, uint32_t index)
-{ return index==1 || (index==2 && first_nic) || (index==second_index && second_nic) || (index>=100 && index-100<extra_nics); }
-bool net_interface_is_up(struct net_namespace *ns, uint32_t index) { return index==1 || (net_interface_exists(NULL, index) && net_interface_up); }
-bool net_interface_is_ready(struct net_namespace *ns, uint32_t index) { return index==1 || (net_interface_is_up(NULL, index) && netdev_is_ready(index)); }
+{ return index==1 || (!ns && ((index==2 && first_nic) || (index==second_index && second_nic) || (index>=100 && index-100<extra_nics))); }
+uint32_t net_interface_next(struct net_namespace *ns, uint32_t after)
+{ return after < NET_IF_LOOPBACK ? NET_IF_LOOPBACK : ns ? 0 : netdev_next(after); }
+bool net_interface_is_up(struct net_namespace *ns, uint32_t index)
+{ return ns ? index==1 && ns->loopback.up : index==1 || (net_interface_exists(NULL, index) && net_interface_up); }
+bool net_interface_is_ready(struct net_namespace *ns, uint32_t index)
+{ return net_interface_is_up(ns, index) && (index==1 || netdev_is_ready(index)); }
 bool net_device_registration_pending(void) { return false; }
 void net_device_retry_registration(void) { }
 /** @brief Allocate kernel fixture memory. @param size Requested bytes. @return Owned memory. */
 void *kernel_malloc(size_t size)
-{ if(failed_allocations){--failed_allocations;return NULL;}return calloc(1,size); }
+{
+    if (failed_allocations) { --failed_allocations; return NULL; }
+    if (!allocation_budget) return NULL;
+    if (allocation_budget > 0) --allocation_budget;
+    void *memory = calloc(1, size);
+    if (memory) ++live_allocations;
+    return memory;
+}
 /** @brief Free fixture memory. @param memory Owned allocation or NULL. */
-void kernel_free(void *memory) { free(memory); }
+void kernel_free(void *memory) { if (memory) { assert(live_allocations); --live_allocations; } free(memory); }
 /** @brief Announce a state change to the fixture. */
-void netlink_ipv6_changed(void) { }
+void netlink_ipv6_changed(struct net_namespace *ns) { last_change_ns=ns; }
 /** @brief Capture UDP delivery. @param s Source. @param d Destination. @param sp Source port.
  * @param dp Destination port. @param data Borrowed bytes. @param len Length.
  * @param ifindex Interface. @param hops Hop limit. @return True for a listening port. */
-bool net_udp6_input(const struct in6_addr *s,const struct in6_addr *d,uint16_t sp,
+bool net_udp6_input(struct net_namespace *ns,const struct in6_addr *s,const struct in6_addr *d,uint16_t sp,
                     uint16_t dp,const void *data,uint32_t len,uint32_t ifindex,uint8_t hops)
-{ (void)s;(void)d;(void)sp;(void)hops; if(dp!=9000)return false;
-  assert(len<=sizeof(received));memcpy(received,data,len);received_len=len;last_udp_ifindex=ifindex;++udp_count;return true; }
+{ last_udp_ns=ns;(void)s;(void)d;(void)sp;(void)hops; if(dp!=9000)return false;
+  assert(len<=sizeof(received));memcpy(received,data,len);received_len=len;last_udp_ifindex=ifindex;++udp_count;
+  if (release_on_udp) { struct net_namespace *release=release_on_udp; release_on_udp=NULL; net_namespace_put(release); }
+  return true; }
 /** @brief Ignore checked TCP. @param s Source. @param d Destination. @param p Bytes.
  * @param n Length. @param i Interface. */
-void net_tcp6_input(const struct in6_addr *s,const struct in6_addr *d,const void *p,uint32_t n,uint32_t i)
-{ (void)s;(void)d;(void)p;(void)n;(void)i; }
+void net_tcp6_input(struct net_namespace *ns,const struct in6_addr *s,const struct in6_addr *d,const void *p,uint32_t n,uint32_t i)
+{ (void)ns;(void)s;(void)d;(void)p;(void)n;(void)i; }
 /** @brief Count checked raw delivery. @param s Source. @param d Destination. @param p Protocol.
  * @param b Bytes. @param n Length. @param i Interface. @param h Hop limit. */
-void net_raw6_input(const struct in6_addr *s,const struct in6_addr *d,uint8_t p,const void *b,
+void net_raw6_input(struct net_namespace *ns,const struct in6_addr *s,const struct in6_addr *d,uint8_t p,const void *b,
                     uint32_t n,uint32_t i,uint8_t h)
-{ (void)s;(void)d;(void)p;(void)b;(void)n;(void)i;(void)h;++raw_count; }
+{ last_raw_ns=ns;(void)s;(void)d;(void)p;(void)b;(void)n;(void)i;(void)h;++raw_count; }
 /** @brief Ignore socket errors. @param p Quote. @param n Length. @param e Error. @param m MTU. */
 void net_ipv6_socket_error(const uint8_t *p,uint32_t n,int e,uint32_t m)
 { (void)p;(void)n;(void)e;(void)m; }
-void net_ipv6_socket_error_on(uint32_t i,const uint8_t *p,uint32_t n,int e,uint32_t m)
-{ last_error_ifindex=i;++socket_error_count;net_ipv6_socket_error(p,n,e,m); }
+void net_ipv6_socket_error_on(struct net_namespace *ns,uint32_t i,const uint8_t *p,uint32_t n,int e,uint32_t m)
+{ last_error_ns=ns;last_error_ifindex=i;++socket_error_count;net_ipv6_socket_error(p,n,e,m); }
 /** @brief Copy bytes. @param d Destination. @param s Source. @param n Length. */
 void net_memcpy(void *d,const void *s,uint32_t n) { memcpy(d,s,n); }
 /** @brief Clear bytes. @param d Destination. @param n Length. */
@@ -160,7 +182,7 @@ void net_tcp_service_sockets(void) { }
 /** @brief Exercise the expected absent implementation failure. */
 void net_ipv6_init(void) { }
 /** @brief Return no configured addresses. @param out Optional output. @param n Capacity. @return Zero. */
-uint32_t net_ipv6_addresses(struct net_ipv6_address *out,uint32_t n) { (void)out;(void)n;return 0; }
+uint32_t net_ipv6_addresses(struct net_namespace *ns, struct net_ipv6_address *out,uint32_t n) { (void)ns;(void)out;(void)n;return 0; }
 #endif
 
 #ifndef IPV6_NO_IMPLEMENTATION
@@ -194,7 +216,7 @@ static int mld_record(unsigned first,const struct in6_addr *group,uint8_t type)
   return -1; }
 /** @brief Find a neighbor's published NUD state. @param target Address. @return Linux NUD state or zero. */
 static uint32_t neighbor_state(const struct in6_addr *target)
-{ struct net_ipv6_neighbor neighbors[16];uint32_t n=net_ipv6_neighbors(neighbors,16);
+{ struct net_ipv6_neighbor neighbors[16];uint32_t n=net_ipv6_neighbors(NULL, neighbors,16);
   for(uint32_t i=0;i<n && i<16;i++)if(!memcmp(&neighbors[i].address,target,16))return neighbors[i].state;
   return 0; }
 
@@ -233,7 +255,7 @@ static void test_multiple_interfaces(void)
     second_nic=true;first_nic=true;nic_ready=true;random_word=0;
     net_ipv6_init();sent_count=0;net_ipv6_poll();
     uint8_t early_ra[16]={134};net_put_u16(early_ra+2,net_ipv6_checksum(&peer,&all,58,early_ra,sizeof(early_ra)));
-    uint32_t len=packet(frame,&peer,&all,58,255,early_ra,sizeof(early_ra));net_ipv6_input_on(2,frame,len);
+    uint32_t len=packet(frame,&peer,&all,58,255,early_ra,sizeof(early_ra));net_ipv6_input_on(NULL, 2,frame,len);
     now_ms+=1000;net_ipv6_poll();
 
     /* DAD and MLD frames must use each NIC's own source MAC. */
@@ -247,46 +269,46 @@ static void test_multiple_interfaces(void)
         }
     }
     assert(saw2 && saw3 && !rs2 && rs3);
-    struct net_ipv6_address initial[16];uint32_t initial_count=net_ipv6_addresses(initial,16);
+    struct net_ipv6_address initial[16];uint32_t initial_count=net_ipv6_addresses(NULL, initial,16);
     struct in6_addr auto3={0};bool found_auto3=false;
     for(uint32_t i=0;i<initial_count && i<16;i++)if(initial[i].ifindex==3 && initial[i].address.s6_addr[0]==0xfe){
         auto3=initial[i].address;found_auto3=true;
     }
     assert(found_auto3);
-    assert(net_ipv6_route(&peer,0,&auto3,&path3)==0 && path3.ifindex==3);
-    assert(net_ipv6_route(&all,0,&auto3,&path3)==0 && path3.ifindex==3);
+    assert(net_ipv6_route(NULL, &peer,0,&auto3,&path3)==0 && path3.ifindex==3);
+    assert(net_ipv6_route(NULL, &all,0,&auto3,&path3)==0 && path3.ifindex==3);
     struct in6_addr interface_group={.s6_addr={0xff,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0x77}};
-    assert(net_ipv6_multicast_change(&interface_group,3,1)==0);
-    assert(net_ipv6_route(&interface_group,3,&auto3,&path3)==0);
+    assert(net_ipv6_multicast_change(NULL, &interface_group,3,1)==0);
+    assert(net_ipv6_route(NULL, &interface_group,3,&auto3,&path3)==0);
     udp(message,&auto3,&interface_group,9000,text,5);
     sent_count=0;unsigned interface_delivered=udp_count;
-    assert(net_ipv6_output(&path3,17,message,13,1,0,false,true)==13);
+    assert(net_ipv6_output(NULL, &path3,17,message,13,1,0,false,true)==13);
     net_ipv6_poll();assert(udp_count==interface_delivered+1 && last_udp_ifindex==3);
     assert(sent_count==0); /* interface-local multicast never goes on the wire */
     udp(message,&peer,&interface_group,9000,text,5);
-    len=packet(frame,&peer,&interface_group,17,1,message,13);net_ipv6_input_on(3,frame,len);
+    len=packet(frame,&peer,&interface_group,17,1,message,13);net_ipv6_input_on(NULL, 3,frame,len);
     assert(udp_count==interface_delivered+1);
     struct net_ipv6_address local={0};local.address=shared;local.prefix_length=64;
     local.flags=NET_IPV6_ADDR_NODAD;local.preferred_until=local.valid_until=UINT64_MAX;
-    local.ifindex=2;assert(net_ipv6_address_update(&local,false)==0);
-    local.ifindex=3;assert(net_ipv6_address_update(&local,false)==0);
-    assert(net_ipv6_route(&shared,2,NULL,&path2)==0 && path2.ifindex==2);
-    assert(net_ipv6_route(&shared,3,NULL,&path3)==0 && path3.ifindex==3);
-    assert(net_ipv6_route(&peer,2,&shared,&path2)==0);
-    assert(net_ipv6_route(&peer,3,&shared,&path3)==0);
+    local.ifindex=2;assert(net_ipv6_address_update(NULL, &local,false)==0);
+    local.ifindex=3;assert(net_ipv6_address_update(NULL, &local,false)==0);
+    assert(net_ipv6_route(NULL, &shared,2,NULL,&path2)==0 && path2.ifindex==2);
+    assert(net_ipv6_route(NULL, &shared,3,NULL,&path3)==0 && path3.ifindex==3);
+    assert(net_ipv6_route(NULL, &peer,2,&shared,&path2)==0);
+    assert(net_ipv6_route(NULL, &peer,3,&shared,&path3)==0);
 
     /* A neighbor advertisement must flush only the matching link's queue. */
     udp(message,&shared,&peer,9000,text,5);sent_count=0;
-    assert(net_ipv6_output(&path2,17,message,13,64,0,false,false)==13);
-    assert(net_ipv6_output(&path3,17,message,13,64,0,false,false)==13);
+    assert(net_ipv6_output(NULL, &path2,17,message,13,64,0,false,false)==13);
+    assert(net_ipv6_output(NULL, &path3,17,message,13,64,0,false,false)==13);
     assert(probes_since(0,2,&peer)==1 && probes_since(0,3,&peer)==1);
     memcpy(na+8,peer.s6_addr,16);na[24]=2;na[25]=1;memcpy(na+26,mac3,6);
     net_put_u16(na+2,net_ipv6_checksum(&peer,&shared,58,na,sizeof(na)));
     len=packet(frame,&peer,&shared,58,255,na,sizeof(na));
-    unsigned before=sent_count;net_ipv6_input_on(3,frame,len);
+    unsigned before=sent_count;net_ipv6_input_on(NULL, 3,frame,len);
     assert(sent_count==before+1 && sent_ifindex[before]==3);
     assert(!memcmp(sent[before],mac3,6) && !memcmp(sent[before]+6,second_mac,6));
-    struct net_ipv6_neighbor neighbors[16];uint32_t count=net_ipv6_neighbors(neighbors,16);
+    struct net_ipv6_neighbor neighbors[16];uint32_t count=net_ipv6_neighbors(NULL, neighbors,16);
     bool pending2=false,resolved3=false;
     for(uint32_t i=0;i<count && i<16;i++)if(!memcmp(&neighbors[i].address,&peer,16)){
         if(neighbors[i].ifindex==2 && neighbors[i].state==1)pending2=true;
@@ -296,13 +318,13 @@ static void test_multiple_interfaces(void)
     memcpy(na+26,mac2,6);na[2]=na[3]=0;
     net_put_u16(na+2,net_ipv6_checksum(&peer,&shared,58,na,sizeof(na)));
     len=packet(frame,&peer,&shared,58,255,na,sizeof(na));before=sent_count;
-    net_ipv6_input_on(2,frame,len);
+    net_ipv6_input_on(NULL, 2,frame,len);
     assert(sent_count==before+1 && sent_ifindex[before]==2 && !memcmp(sent[before],mac2,6));
 
     /* Fragment IDs remain unique for identical endpoints sent over both NICs. */
     uint8_t large[2000]={0};sent_count=0;
-    assert(net_ipv6_output(&path2,17,large,sizeof(large),64,0,false,false)==(int)sizeof(large));
-    assert(net_ipv6_output(&path3,17,large,sizeof(large),64,0,false,false)==(int)sizeof(large));
+    assert(net_ipv6_output(NULL, &path2,17,large,sizeof(large),64,0,false,false)==(int)sizeof(large));
+    assert(net_ipv6_output(NULL, &path3,17,large,sizeof(large),64,0,false,false)==(int)sizeof(large));
     assert(sent_count==4 && sent_ifindex[0]==2 && sent_ifindex[2]==3);
     assert(net_get_u32(sent[0]+58)!=net_get_u32(sent[2]+58));
 
@@ -310,48 +332,48 @@ static void test_multiple_interfaces(void)
     udp(message,&peer,&shared,9000,text,5);memset(fragment,0,sizeof(fragment));
     fragment[0]=17;net_put_u16(fragment+2,1);net_put_u32(fragment+4,0x12345678);
     memcpy(fragment+8,message,8);len=packet(frame,&peer,&shared,44,64,fragment,16);
-    unsigned delivered=udp_count;net_ipv6_input_on(2,frame,len);
+    unsigned delivered=udp_count;net_ipv6_input_on(NULL, 2,frame,len);
     net_put_u16(fragment+2,8);memcpy(fragment+8,message+8,5);
-    len=packet(frame,&peer,&shared,44,64,fragment,13);net_ipv6_input_on(3,frame,len);
+    len=packet(frame,&peer,&shared,44,64,fragment,13);net_ipv6_input_on(NULL, 3,frame,len);
     assert(udp_count==delivered);
     net_put_u16(fragment+2,1);memcpy(fragment+8,message,8);
-    len=packet(frame,&peer,&shared,44,64,fragment,16);net_ipv6_input_on(3,frame,len);
+    len=packet(frame,&peer,&shared,44,64,fragment,16);net_ipv6_input_on(NULL, 3,frame,len);
     assert(udp_count==delivered+1 && last_udp_ifindex==3);
     net_put_u16(fragment+2,8);memcpy(fragment+8,message+8,5);
-    len=packet(frame,&peer,&shared,44,64,fragment,13);net_ipv6_input_on(2,frame,len);
+    len=packet(frame,&peer,&shared,44,64,fragment,13);net_ipv6_input_on(NULL, 2,frame,len);
     assert(udp_count==delivered+2 && last_udp_ifindex==2);
 
     /* RA MTU and retransmission values, and later PMTU, are link-local state. */
     uint8_t ra[24]={134,0,0,0};ra[16]=5;ra[17]=1;
     net_put_u32(ra+12,2500);net_put_u32(ra+20,1500);
     net_put_u16(ra+2,net_ipv6_checksum(&peer,&all,58,ra,sizeof(ra)));
-    len=packet(frame,&peer,&all,58,255,ra,sizeof(ra));net_ipv6_input_on(2,frame,len);
+    len=packet(frame,&peer,&all,58,255,ra,sizeof(ra));net_ipv6_input_on(NULL, 2,frame,len);
     net_put_u32(ra+12,1000);net_put_u32(ra+20,1400);ra[2]=ra[3]=0;
     net_put_u16(ra+2,net_ipv6_checksum(&peer,&all,58,ra,sizeof(ra)));
-    len=packet(frame,&peer,&all,58,255,ra,sizeof(ra));net_ipv6_input_on(3,frame,len);
-    assert(net_ipv6_route(&peer2,2,&shared,&path2)==0 && path2.mtu==1500);
-    assert(net_ipv6_route(&peer2,3,&shared,&path3)==0 && path3.mtu==1400);
+    len=packet(frame,&peer,&all,58,255,ra,sizeof(ra));net_ipv6_input_on(NULL, 3,frame,len);
+    assert(net_ipv6_route(NULL, &peer2,2,&shared,&path2)==0 && path2.mtu==1500);
+    assert(net_ipv6_route(NULL, &peer2,3,&shared,&path3)==0 && path3.mtu==1400);
     uint8_t ptb[48]={2};net_put_u32(ptb+4,1280);ptb[8]=0x60;
     memcpy(ptb+16,shared.s6_addr,16);memcpy(ptb+32,peer2.s6_addr,16);
     net_put_u16(ptb+2,net_ipv6_checksum(&peer,&shared,58,ptb,sizeof(ptb)));
-    len=packet(frame,&peer,&shared,58,64,ptb,sizeof(ptb));net_ipv6_input_on(3,frame,len);
-    assert(net_ipv6_route(&peer2,2,&shared,&path2)==0 && path2.mtu==1500);
-    assert(net_ipv6_route(&peer2,3,&shared,&path3)==0 && path3.mtu==1280);
+    len=packet(frame,&peer,&shared,58,64,ptb,sizeof(ptb));net_ipv6_input_on(NULL, 3,frame,len);
+    assert(net_ipv6_route(NULL, &peer2,2,&shared,&path2)==0 && path2.mtu==1500);
+    assert(net_ipv6_route(NULL, &peer2,3,&shared,&path3)==0 && path3.mtu==1280);
 
     /* SLAAC constructs the address and installs its prefix route on the ingress NIC. */
     uint8_t prefix_ra[48]={134};prefix_ra[16]=3;prefix_ra[17]=4;prefix_ra[18]=64;prefix_ra[19]=0xc0;
     net_put_u32(prefix_ra+20,1200);net_put_u32(prefix_ra+24,600);
     prefix_ra[32]=0x20;prefix_ra[33]=1;prefix_ra[34]=0x0d;prefix_ra[35]=0xb8;prefix_ra[37]=3;
     net_put_u16(prefix_ra+2,net_ipv6_checksum(&peer,&all,58,prefix_ra,sizeof(prefix_ra)));
-    len=packet(frame,&peer,&all,58,255,prefix_ra,sizeof(prefix_ra));net_ipv6_input_on(3,frame,len);
-    struct net_ipv6_address addresses[16];count=net_ipv6_addresses(addresses,16);
+    len=packet(frame,&peer,&all,58,255,prefix_ra,sizeof(prefix_ra));net_ipv6_input_on(NULL, 3,frame,len);
+    struct net_ipv6_address addresses[16];count=net_ipv6_addresses(NULL, addresses,16);
     bool found_slaac=false;
     for(uint32_t i=0;i<count && i<16;i++)if(!memcmp(addresses[i].address.s6_addr,prefix_ra+32,8)){
         assert(addresses[i].ifindex==3 && addresses[i].address.s6_addr[8]==(uint8_t)(second_mac[0]^2));
         assert(addresses[i].address.s6_addr[15]==second_mac[5]);found_slaac=true;
     }
     assert(found_slaac);
-    struct net_ipv6_route routes[24];count=net_ipv6_routes(routes,24);bool found_route=false;
+    struct net_ipv6_route routes[24];count=net_ipv6_routes(NULL, routes,24);bool found_route=false;
     for(uint32_t i=0;i<count && i<24;i++)if(routes[i].prefix_length==64 && routes[i].ifindex==3 &&
         !memcmp(routes[i].destination.s6_addr,prefix_ra+32,8))found_route=true;
     assert(found_route);
@@ -359,34 +381,34 @@ static void test_multiple_interfaces(void)
     /* MLDv1 compatibility learned on one NIC does not change the other NIC's reports. */
     uint8_t query[32]={58,0,5,2,0,0,1,0,130};
     net_put_u16(query+10,net_ipv6_checksum(&peer,&all,58,query+8,24));
-    len=packet(frame,&peer,&all,0,1,query,sizeof(query));net_ipv6_input_on(2,frame,len);
+    len=packet(frame,&peer,&all,0,1,query,sizeof(query));net_ipv6_input_on(NULL, 2,frame,len);
     struct in6_addr group={.s6_addr={0xff,2,0,0,0,0,0,0,0,0,0,0,0,0,0x77,0x77}};
-    assert(net_ipv6_multicast_change(&group,2,1)==0);
-    assert(net_ipv6_multicast_change(&group,3,1)==0);
+    assert(net_ipv6_multicast_change(NULL, &group,2,1)==0);
+    assert(net_ipv6_multicast_change(NULL, &group,3,1)==0);
     sent_count=0;net_ipv6_poll();
     assert(saw_mld(2,&group,131) && saw_mld(3,&group,143));
 
     /* Failure for the same next hop on one link must not fail the other queue. */
     struct in6_addr failing_peer=peer;failing_peer.s6_addr[15]=0x44;
-    assert(net_ipv6_route(&failing_peer,2,&shared,&path2)==0);
-    assert(net_ipv6_route(&failing_peer,3,&shared,&path3)==0);
+    assert(net_ipv6_route(NULL, &failing_peer,2,&shared,&path2)==0);
+    assert(net_ipv6_route(NULL, &failing_peer,3,&shared,&path3)==0);
     udp(message,&shared,&failing_peer,9000,text,5);sent_count=0;
-    assert(net_ipv6_output(&path2,17,message,13,64,0,false,false)==13);
-    assert(net_ipv6_output(&path3,17,message,13,64,0,false,false)==13);
+    assert(net_ipv6_output(NULL, &path2,17,message,13,64,0,false,false)==13);
+    assert(net_ipv6_output(NULL, &path3,17,message,13,64,0,false,false)==13);
     unsigned errors=socket_error_count;
     for(unsigned i=0;i<3;i++){now_ms+=1000;net_ipv6_poll();}
     assert(socket_error_count==errors+1 && last_error_ifindex==3);
     memcpy(na+8,failing_peer.s6_addr,16);memcpy(na+26,mac2,6);na[2]=na[3]=0;
     net_put_u16(na+2,net_ipv6_checksum(&failing_peer,&shared,58,na,sizeof(na)));
     len=packet(frame,&failing_peer,&shared,58,255,na,sizeof(na));before=sent_count;
-    net_ipv6_input_on(2,frame,len);
+    net_ipv6_input_on(NULL, 2,frame,len);
     assert(sent_count==before+1 && sent_ifindex[before]==2);
 
-    assert(net_ipv6_route(&peer2,2,&shared,&path2)==0);
-    assert(net_ipv6_route(&peer2,3,&shared,&path3)==0);
+    assert(net_ipv6_route(NULL, &peer2,2,&shared,&path2)==0);
+    assert(net_ipv6_route(NULL, &peer2,3,&shared,&path3)==0);
     udp(message,&shared,&peer2,9000,text,5);sent_count=0;
-    assert(net_ipv6_output(&path2,17,message,13,64,0,false,false)==13);
-    assert(net_ipv6_output(&path3,17,message,13,64,0,false,false)==13);
+    assert(net_ipv6_output(NULL, &path2,17,message,13,64,0,false,false)==13);
+    assert(net_ipv6_output(NULL, &path3,17,message,13,64,0,false,false)==13);
     before=sent_count;now_ms+=1000;net_ipv6_poll();
     assert(probes_since(before,2,&peer2)==0 && probes_since(before,3,&peer2)==1);
 
@@ -394,12 +416,12 @@ static void test_multiple_interfaces(void)
     udp(message,&peer,&shared,9000,text,5);memset(fragment,0,sizeof(fragment));
     fragment[0]=17;net_put_u16(fragment+2,1);net_put_u32(fragment+4,0x87654321);
     memcpy(fragment+8,message,8);len=packet(frame,&peer,&shared,44,64,fragment,16);
-    net_ipv6_input_on(2,frame,len);net_ipv6_input_on(3,frame,len);delivered=udp_count;
-    errors=socket_error_count;first_nic=false;net_ipv6_detached_on(2);
+    net_ipv6_input_on(NULL, 2,frame,len);net_ipv6_input_on(NULL, 3,frame,len);delivered=udp_count;
+    errors=socket_error_count;first_nic=false;net_ipv6_detached_on(NULL, 2);
     assert(socket_error_count==errors+1 && last_error_ifindex==2);
-    assert(net_ipv6_route(&peer2,3,&shared,&path3)==0 && path3.mtu==1280);
+    assert(net_ipv6_route(NULL, &peer2,3,&shared,&path3)==0 && path3.mtu==1280);
     net_put_u16(fragment+2,8);memcpy(fragment+8,message+8,5);
-    len=packet(frame,&peer,&shared,44,64,fragment,13);net_ipv6_input_on(3,frame,len);
+    len=packet(frame,&peer,&shared,44,64,fragment,13);net_ipv6_input_on(NULL, 3,frame,len);
     assert(udp_count==delivered+1 && last_udp_ifindex==3);
     memcpy(na+8,peer2.s6_addr,16);memcpy(na+26,mac3,6);na[2]=na[3]=0;
     net_put_u16(na+2,net_ipv6_checksum(&peer2,&shared,58,na,sizeof(na)));
@@ -408,34 +430,34 @@ static void test_multiple_interfaces(void)
     assert(sent_count==before+1 && sent_ifindex[before]==3);
 
     /* Stable NIC indices are not array offsets and need not be dense. */
-    second_nic=false;net_ipv6_detached_on(3);second_index=1000;second_nic=true;
-    net_ipv6_link_changed_on(second_index,true);sent_count=0;net_ipv6_poll();now_ms+=1000;net_ipv6_poll();
-    assert(net_ipv6_route(&peer,second_index,NULL,&path3)==0 && path3.ifindex==second_index);
+    second_nic=false;net_ipv6_detached_on(NULL, 3);second_index=1000;second_nic=true;
+    net_ipv6_link_changed_on(NULL, second_index,true);sent_count=0;net_ipv6_poll();now_ms+=1000;net_ipv6_poll();
+    assert(net_ipv6_route(NULL, &peer,second_index,NULL,&path3)==0 && path3.ifindex==second_index);
     udp(message,&path3.source,&peer,9000,text,5);before=sent_count;
-    assert(net_ipv6_output(&path3,17,message,13,64,0,false,false)==13);
+    assert(net_ipv6_output(NULL, &path3,17,message,13,64,0,false,false)==13);
     assert(sent_count==before+1 && sent_ifindex[before]==second_index);
-    second_nic=false;net_ipv6_detached_on(second_index);
+    second_nic=false;net_ipv6_detached_on(NULL, second_index);
 }
 
 /** @brief Link state must not impose a second, independent NIC count limit. */
 static void test_many_interfaces(void)
 {
     first_nic=false;second_nic=false;extra_nics=17;net_ipv6_init();
-    struct net_ipv6_address addresses[16];uint32_t count=net_ipv6_addresses(addresses,16);
+    struct net_ipv6_address addresses[16];uint32_t count=net_ipv6_addresses(NULL, addresses,16);
     bool removed=false;
     for(uint32_t i=0;i<count && i<16;i++)if(addresses[i].ifindex==100){
-        assert(net_ipv6_address_update(&addresses[i],true)==0);removed=true;break;
+        assert(net_ipv6_address_update(NULL, &addresses[i],true)==0);removed=true;break;
     }
     assert(removed);
     struct net_ipv6_address address={0};address.address.s6_addr[0]=0xfe;
     address.address.s6_addr[1]=0x80;address.address.s6_addr[15]=1;
     address.ifindex=116;address.prefix_length=64;address.flags=NET_IPV6_ADDR_NODAD;
     address.preferred_until=address.valid_until=UINT64_MAX;
-    assert(net_ipv6_address_update(&address,false)==0);
+    assert(net_ipv6_address_update(NULL, &address,false)==0);
     struct in6_addr peer=address.address;peer.s6_addr[15]=2;
     struct net_ipv6_path path;
-    assert(net_ipv6_route(&peer,116,&address.address,&path)==0 && path.ifindex==116);
-    for(uint32_t i=100;i<117;i++)net_ipv6_detached_on(i);
+    assert(net_ipv6_route(NULL, &peer,116,&address.address,&path)==0 && path.ifindex==116);
+    for(uint32_t i=100;i<117;i++)net_ipv6_detached_on(NULL, i);
     extra_nics=0;
 }
 
@@ -443,15 +465,150 @@ static void test_many_interfaces(void)
 static void test_link_allocation_retry(void)
 {
     net_ipv6_init();second_index=1000;second_nic=true;failed_allocations=1;
-    assert(net_ipv6_link_changed_on(second_index,true)==-LINUX_ENOMEM);
-    struct net_ipv6_address addresses[16];uint32_t count=net_ipv6_addresses(addresses,16);
+    assert(net_ipv6_link_changed_on(NULL, second_index,true)==-LINUX_ENOMEM);
+    struct net_ipv6_address addresses[16];uint32_t count=net_ipv6_addresses(NULL, addresses,16);
     for(uint32_t i=0;i<count && i<16;i++)assert(addresses[i].ifindex!=second_index);
     assert(net_ipv6_maintenance_pending());
     sent_count=0;net_ipv6_poll();now_ms+=1000;net_ipv6_poll();
     struct in6_addr peer={.s6_addr={0xfe,0x80,0,0,0,0,0,0,0,0,0,0,0,0,0,0x42}};
     struct net_ipv6_path path;
-    assert(net_ipv6_route(&peer,second_index,NULL,&path)==0 && path.ifindex==second_index);
-    second_nic=false;net_ipv6_detached_on(second_index);
+    assert(net_ipv6_route(NULL, &peer,second_index,NULL,&path)==0 && path.ifindex==second_index);
+    second_nic=false;net_ipv6_detached_on(NULL, second_index);
+}
+
+/** @brief Exercise independent IPv6 tables, deferred work and namespace retirement. */
+static void test_namespace_addresses(void)
+{
+    net_ipv6_init();
+    size_t baseline = live_allocations;
+    for (int64_t budget = 0; budget < 2; ++budget) {
+        struct net_namespace *candidate = (void *)1;
+        allocation_budget = budget;
+        assert(net_namespace_create(NULL, &candidate) == -LINUX_ENOMEM);
+        assert(!candidate && live_allocations == baseline);
+    }
+    allocation_budget = -1;
+    struct net_namespace *first, *second;
+    assert(!net_namespace_create(NULL, &first));
+    assert(!net_namespace_create(NULL, &second));
+    assert(!net_ipv6_addresses(first, NULL, 0));
+    assert(!net_ipv6_addresses(second, NULL, 0));
+    assert(!net_ipv6_routes(first, NULL, 0));
+    assert(!net_ipv6_neighbors(first, NULL, 0));
+    struct in6_addr loop = {.s6_addr = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1}};
+    struct net_ipv6_path path;
+    assert(net_ipv6_route(first, &loop, 0, NULL, &path) == -LINUX_ENETDOWN);
+    assert(!net_ipv6_link_changed_on(first, 1, true));
+    first->loopback.up = true;
+    assert(last_change_ns == first);
+    assert(!net_ipv6_link_changed_on(second, 1, true));
+    second->loopback.up = true;
+    assert(net_ipv6_addresses(first, NULL, 0) == 1);
+    assert(net_ipv6_routes(first, NULL, 0) == 1);
+    struct net_ipv6_address local = {.address = loop, .ifindex = 1,
+        .prefix_length = 128, .flags = NET_IPV6_ADDR_NODAD,
+        .preferred_until = UINT64_MAX, .valid_until = UINT64_MAX};
+    local.address.s6_addr[15] = 42;
+    assert(!net_ipv6_address_update(first, &local, false));
+    assert(net_ipv6_addresses(first, NULL, 0) == 2);
+    assert(net_ipv6_addresses(second, NULL, 0) == 1);
+    struct net_ipv6_route route = {.destination = local.address, .prefix_length = 128,
+        .ifindex = 1, .metric = 42, .flags = RTF_UP | RTF_HOST, .valid_until = UINT64_MAX};
+    assert(!net_ipv6_route_update(first, &route, false));
+    assert(net_ipv6_routes(first, NULL, 0) == 2);
+    assert(net_ipv6_routes(second, NULL, 0) == 1);
+    local.ifindex = 2;
+    assert(net_ipv6_address_update(first, &local, false) == -LINUX_EINVAL);
+    assert(net_ipv6_link_changed_on(first, 2, true) == -LINUX_ENODEV);
+
+    /* Initial-network initialization must preserve other live protocol tables. */
+    net_ipv6_init();
+    assert(net_ipv6_addresses(first, NULL, 0) == 2);
+    assert(net_ipv6_routes(first, NULL, 0) == 2);
+    assert(!net_ipv6_route(first, &loop, 0, NULL, &path));
+    uint8_t message[13];
+    udp(message, &loop, &loop, 9000, (const uint8_t *)"first", 5);
+    unsigned delivered = udp_count;
+    assert(net_ipv6_output(first, &path, 17, message, 13, 64, 0, false, false) == 13);
+    assert(net_ipv6_maintenance_pending());
+    net_ipv6_poll();
+    assert(udp_count == delivered + 1 && last_udp_ns == first && last_raw_ns == first);
+    for (unsigned i = 0; i < 8; ++i)
+        assert(net_ipv6_output(first, &path, 17, message, 13, 64, 0, false, false) == 13);
+    assert(net_ipv6_output(first, &path, 17, message, 13, 64, 0, false, false) == -LINUX_ENOBUFS);
+    assert(net_ipv6_output(second, &path, 17, message, 13, 64, 0, false, false) == 13);
+    net_ipv6_poll();
+    assert(udp_count == delivered + 10);
+
+    struct in6_addr group = {.s6_addr = {0xff,1,0,0,0,0,0,0,0,0,0,0,0,0,0,42}};
+    assert(!net_ipv6_multicast_change(second, &group, 1, 1));
+    assert(!net_ipv6_route(first, &group, 1, NULL, &path));
+    udp(message, &loop, &group, 9000, (const uint8_t *)"group", 5);
+    delivered = udp_count;
+    assert(net_ipv6_output(first, &path, 17, message, 13, 1, 0, false, true) == 13);
+    net_ipv6_poll();
+    assert(udp_count == delivered);
+    assert(net_ipv6_output(second, &path, 17, message, 13, 1, 0, false, true) == 13);
+    net_ipv6_poll();
+    assert(udp_count == delivered + 1 && last_udp_ns == second);
+
+    /* Equal fragment identities in different networks must reassemble separately. */
+    assert(!net_ipv6_route(first, &loop, 0, NULL, &path));
+    udp(message, &loop, &loop, 9000, (const uint8_t *)"first", 5);
+    uint8_t fragment[16] = {17};
+    net_put_u16(fragment + 2, 1);
+    net_put_u32(fragment + 4, 123);
+    memcpy(fragment + 8, message, 8);
+    delivered = udp_count;
+    assert(net_ipv6_output(first, &path, 44, fragment, 16, 64, 0, false, false) == 16);
+    net_ipv6_poll();
+    net_put_u16(fragment + 2, 8);
+    memcpy(fragment + 8, message + 8, 5);
+    assert(net_ipv6_output(second, &path, 44, fragment, 13, 64, 0, false, false) == 13);
+    net_ipv6_poll();
+    assert(udp_count == delivered);
+    assert(net_ipv6_output(first, &path, 44, fragment, 13, 64, 0, false, false) == 13);
+    net_ipv6_poll();
+    assert(udp_count == delivered + 1 && last_udp_ns == first);
+    net_put_u16(fragment + 2, 1);
+    memcpy(fragment + 8, message, 8);
+    assert(net_ipv6_output(second, &path, 44, fragment, 16, 64, 0, false, false) == 16);
+    net_ipv6_poll();
+    assert(udp_count == delivered + 2 && last_udp_ns == second);
+
+    /* A validated Packet Too Big changes only the receiving network's PMTU. */
+    uint8_t too_big[56] = {2};
+    net_put_u32(too_big + 4, 1280);
+    too_big[8] = 0x60;
+    too_big[14] = 17;
+    memcpy(too_big + 16, &loop, 16);
+    memcpy(too_big + 32, &loop, 16);
+    net_put_u16(too_big + 2, net_ipv6_checksum(&loop, &loop, 58, too_big, sizeof(too_big)));
+    assert(net_ipv6_output(first, &path, 58, too_big, sizeof(too_big), 64, 0, false, false) == (int)sizeof(too_big));
+    net_ipv6_poll();
+    assert(last_error_ns == first);
+    assert(!net_ipv6_route(first, &loop, 0, NULL, &path) && path.mtu == 1280);
+    assert(!net_ipv6_route(second, &loop, 0, NULL, &path) && path.mtu == 65575);
+
+    assert(net_ipv6_output(first, &path, 17, message, 13, 64, 0, false, false) == 13);
+    failed_allocations = 1;
+    unsigned errors = socket_error_count;
+    net_ipv6_poll();
+    assert(socket_error_count == errors + 1 && last_error_ns == first);
+    assert(!net_ipv6_link_changed_on(first, 1, false));
+    first->loopback.up = false;
+    assert(!net_ipv6_addresses(first, NULL, 0) && !net_ipv6_routes(first, NULL, 0));
+    assert(net_ipv6_output(first, &path, 17, message, 13, 64, 0, false, false) == -LINUX_ENETDOWN);
+    assert(net_ipv6_addresses(second, NULL, 0) == 1);
+
+    /* Poll pins its current network while a callback drops the last external owner. */
+    assert(net_ipv6_output(second, &path, 17, message, 13, 64, 0, false, false) == 13);
+    release_on_udp = second;
+    net_ipv6_poll();
+    assert(!release_on_udp);
+    net_namespace_put(first);
+    assert(live_allocations == baseline);
+    assert(!net_ipv6_maintenance_pending());
 }
 #endif
 
@@ -461,7 +618,7 @@ int main(void)
 {
     struct net_ipv6_address entries[16];
     net_ipv6_init();
-    uint32_t count=net_ipv6_addresses(entries,16);
+    uint32_t count=net_ipv6_addresses(NULL, entries,16);
     bool loop=false;
     for(uint32_t i=0;i<count && i<16;i++)if(entries[i].ifindex==1 && entries[i].address.s6_addr[15]==1)loop=true;
     if(!loop){fputs("FAIL IPv6 ::1 is always configured\n",stderr);return 1;}
@@ -470,21 +627,21 @@ int main(void)
     const uint8_t peerbytes[16]={0xfe,0x80,0,0,0,0,0,0,0,0,0,0,0,0,0,0x42};
     struct in6_addr one,peer,local;address(&one,onebytes);address(&peer,peerbytes);
     struct net_ipv6_path path;
-    assert(net_ipv6_route(&one,0,NULL,&path)==0 && path.ifindex==1);
+    assert(net_ipv6_route(NULL, &one,0,NULL,&path)==0 && path.ifindex==1);
     uint8_t msg[4096];const uint8_t hello[]="hello";udp(msg,&one,&one,9000,hello,5);
     assert(net_get_u16(msg+6)==0x7d80);
-    assert(net_ipv6_output(&path,17,msg,13,-1,0,false,false)==13);
+    assert(net_ipv6_output(NULL, &path,17,msg,13,-1,0,false,false)==13);
     assert(udp_count==0);net_ipv6_poll();assert(udp_count==1 && received_len==5 && !memcmp(received,hello,5));
     net_ipv6_poll();int dad=last_icmp(135);assert(dad>=0);
     assert(sent[dad][21]==255 && !memcmp(sent[dad]+22,(uint8_t[16]){0},16));
     assert(sent[dad][38]==0xff && sent[dad][39]==2 && sent[dad][49]==1 && sent[dad][50]==0xff);
     now_ms=1000;net_ipv6_poll();
-    count=net_ipv6_addresses(entries,16);bool found=false;
+    count=net_ipv6_addresses(NULL, entries,16);bool found=false;
     for(uint32_t i=0;i<count && i<16;i++)if(entries[i].ifindex==2 && entries[i].address.s6_addr[0]==0xfe){
         assert(!(entries[i].flags & NET_IPV6_ADDR_TENTATIVE));local=entries[i].address;found=true;break;}
-    assert(found && net_ipv6_route(&peer,2,NULL,&path)==0);
+    assert(found && net_ipv6_route(NULL, &peer,2,NULL,&path)==0);
     udp(msg,&local,&peer,9000,hello,5);unsigned before=sent_count;
-    assert(net_ipv6_output(&path,17,msg,13,64,0,false,false)==13);
+    assert(net_ipv6_output(NULL, &path,17,msg,13,64,0,false,false)==13);
     assert(sent_count>before && last_icmp(135)>=0);
     uint8_t na[32]={136,0,0,0,0x60},frame[4096];const uint8_t remote_mac[6]={2,0,0,0,0,1};
     memcpy(na+8,peer.s6_addr,16);na[24]=2;na[25]=1;memcpy(na+26,remote_mac,6);
@@ -496,10 +653,10 @@ int main(void)
     unsigned delivered=udp_count;net_ipv6_input(frame,len);assert(udp_count==delivered+1);
     frame[60]=0;frame[61]=0;net_ipv6_input(frame,len);assert(udp_count==delivered+1);
     uint8_t large[2408];memset(large+8,0xa5,2400);udp(large,&local,&peer,9000,large+8,2400);
-    before=sent_count;assert(net_ipv6_output(&path,17,large,sizeof(large),64,0,false,false)==(int)sizeof(large));
+    before=sent_count;assert(net_ipv6_output(NULL, &path,17,large,sizeof(large),64,0,false,false)==(int)sizeof(large));
     assert(sent_count==before+2 && sent[before][20]==44 && sent[before+1][20]==44);
     assert(sent_len[before]<=1514 && sent_len[before+1]<=1514);
-    assert(net_ipv6_output(&path,17,large,sizeof(large),64,0,true,false)==-LINUX_EMSGSIZE);
+    assert(net_ipv6_output(NULL, &path,17,large,sizeof(large),64,0,true,false)==-LINUX_EMSGSIZE);
 
     /* Reassembly accepts out-of-order fragments and discards all overlapping pieces. */
     udp(large,&peer,&local,9000,large+8,2400);
@@ -525,7 +682,7 @@ int main(void)
     net_put_u16(ra+2,net_ipv6_checksum(&peer,&all,58,ra,sizeof(ra)));
     queued_length=packet(queued_frame,&peer,&all,58,255,ra,sizeof(ra));
     unsigned raw_before=raw_count;now_ms=1010;net_tcp_maintenance();assert(!queued_length && raw_count>raw_before);
-    count=net_ipv6_addresses(entries,16);struct in6_addr global={0};bool have_global=false;
+    count=net_ipv6_addresses(NULL, entries,16);struct in6_addr global={0};bool have_global=false;
     for(uint32_t i=0;i<count && i<16;i++)if(entries[i].address.s6_addr[0]==0x20){
         global=entries[i].address;assert(entries[i].flags&NET_IPV6_ADDR_TENTATIVE);have_global=true;}
     assert(have_global);
@@ -534,41 +691,41 @@ int main(void)
     other_ra[32]=0x30;other_ra[2]=other_ra[3]=0;
     net_put_u16(other_ra+2,net_ipv6_checksum(&peer,&all,58,other_ra,sizeof(other_ra)));
     memcpy(ra_frag+8,other_ra,sizeof(other_ra));
-    uint32_t addr_before=net_ipv6_addresses(NULL,0);raw_before=raw_count;
+    uint32_t addr_before=net_ipv6_addresses(NULL, NULL,0);raw_before=raw_count;
     len=packet(frame,&peer,&all,44,255,ra_frag,sizeof(ra_frag));net_ipv6_input(frame,len);
-    assert(raw_count==raw_before && net_ipv6_addresses(NULL,0)==addr_before);
+    assert(raw_count==raw_before && net_ipv6_addresses(NULL, NULL,0)==addr_before);
     net_put_u16(ra_frag+2,1);len=packet(frame,&peer,&all,44,255,ra_frag,32);net_ipv6_input(frame,len);
     net_put_u16(ra_frag+2,24);memcpy(ra_frag+8,other_ra+24,24);
     len=packet(frame,&peer,&all,44,255,ra_frag,32);net_ipv6_input(frame,len);
-    assert(raw_count==raw_before && net_ipv6_addresses(NULL,0)==addr_before);
+    assert(raw_count==raw_before && net_ipv6_addresses(NULL, NULL,0)==addr_before);
     now_ms=2010;net_ipv6_poll();
-    count=net_ipv6_addresses(entries,16);for(uint32_t i=0;i<count && i<16;i++)if(!memcmp(&entries[i].address,&global,16))
+    count=net_ipv6_addresses(NULL, entries,16);for(uint32_t i=0;i<count && i<16;i++)if(!memcmp(&entries[i].address,&global,16))
         assert(!(entries[i].flags&NET_IPV6_ADDR_TENTATIVE));
     struct in6_addr external=global;external.s6_addr[7]=2;external.s6_addr[15]=9;
-    assert(net_ipv6_route(&external,0,NULL,&path)==0 && !memcmp(&path.next_hop,&peer,16));
+    assert(net_ipv6_route(NULL, &external,0,NULL,&path)==0 && !memcmp(&path.next_hop,&peer,16));
     /* An unauthenticated short valid lifetime cannot reduce an existing address below two hours. */
     net_put_u32(ra+20,60);net_put_u32(ra+24,60);ra[2]=ra[3]=0;
     net_put_u16(ra+2,net_ipv6_checksum(&peer,&all,58,ra,sizeof(ra)));
     len=packet(frame,&peer,&all,58,255,ra,sizeof(ra));net_ipv6_input(frame,len);
-    count=net_ipv6_addresses(entries,16);for(uint32_t i=0;i<count && i<16;i++)if(!memcmp(&entries[i].address,&global,16))
+    count=net_ipv6_addresses(NULL, entries,16);for(uint32_t i=0;i<count && i<16;i++)if(!memcmp(&entries[i].address,&global,16))
         assert(entries[i].valid_until>=now_ms+7200000);
 
     /* A manually configured /64 supplies its own connected route. */
     struct net_ipv6_address manual={0};manual.address=global;manual.address.s6_addr[7]=0x22;
     manual.ifindex=2;manual.prefix_length=64;manual.flags=NET_IPV6_ADDR_NODAD;
     manual.preferred_until=manual.valid_until=UINT64_MAX;
-    assert(net_ipv6_address_update(&manual,false)==0);
+    assert(net_ipv6_address_update(NULL, &manual,false)==0);
     struct in6_addr direct=manual.address;direct.s6_addr[15]^=3;
-    assert(net_ipv6_route(&direct,2,NULL,&path)==0 && !memcmp(&path.next_hop,&direct,16));
-    assert(net_ipv6_address_update(&manual,true)==0);
+    assert(net_ipv6_route(NULL, &direct,2,NULL,&path)==0 && !memcmp(&path.next_hop,&direct,16));
+    assert(net_ipv6_address_update(NULL, &manual,true)==0);
 
     /* Multicast is Ethernet-filtered then IPv6-membership-filtered and loop policy is per send. */
     const uint8_t groupbytes[16]={0xff,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0xfb};
-    struct in6_addr group;address(&group,groupbytes);assert(net_ipv6_multicast_change(&group,2,1)==0);
-    assert(net_ipv6_route(&group,2,NULL,&path)==0);udp(msg,&path.source,&group,9000,hello,5);
-    delivered=udp_count;assert(net_ipv6_output(&path,17,msg,13,1,0,false,false)==13);
+    struct in6_addr group;address(&group,groupbytes);assert(net_ipv6_multicast_change(NULL, &group,2,1)==0);
+    assert(net_ipv6_route(NULL, &group,2,NULL,&path)==0);udp(msg,&path.source,&group,9000,hello,5);
+    delivered=udp_count;assert(net_ipv6_output(NULL, &path,17,msg,13,1,0,false,false)==13);
     net_ipv6_poll();assert(udp_count==delivered);
-    assert(net_ipv6_output(&path,17,msg,13,1,0,false,true)==13);net_ipv6_poll();assert(udp_count==delivered+1);
+    assert(net_ipv6_output(NULL, &path,17,msg,13,1,0,false,true)==13);net_ipv6_poll();assert(udp_count==delivered+1);
     /* Option action 10 sends an error even for multicast; 11 suppresses that error. */
     uint8_t option_packet[21]={17,0,0x80,0,1,2,0,0};udp(option_packet+8,&peer,&all,9000,hello,5);
     len=packet(frame,&peer,&all,0,64,option_packet,sizeof(option_packet));before=sent_count;
@@ -593,21 +750,21 @@ int main(void)
     assert(sent_count>before && timeout>=(int)before && sent[timeout][55]==1);
 
     /* ::1 and a full 65535-byte IPv6 payload work without a NIC. */
-    net_ipv6_detached();nic_ready=false;assert(net_ipv6_route(&one,0,NULL,&path)==0);
+    net_ipv6_detached();nic_ready=false;assert(net_ipv6_route(NULL, &one,0,NULL,&path)==0);
     uint8_t *maximum=malloc(65535);assert(maximum);memset(maximum+8,0x7b,65527);
     udp(maximum,&one,&one,9000,maximum+8,65527);delivered=udp_count;
-    assert(net_ipv6_output(&path,17,maximum,65535,64,0,false,false)==65535);
+    assert(net_ipv6_output(NULL, &path,17,maximum,65535,64,0,false,false)==65535);
     maximum[8]=0;free(maximum);assert(udp_count==delivered);now_ms+=10;net_tcp_maintenance();
     assert(udp_count==delivered+1 && received_len==65527 && received[0]==0x7b);
-    nic_ready=true;now_ms+=10;net_tcp_maintenance();count=net_ipv6_addresses(entries,16);found=false;
+    nic_ready=true;now_ms+=10;net_tcp_maintenance();count=net_ipv6_addresses(NULL, entries,16);found=false;
     for(uint32_t i=0;i<count && i<16;i++)if(entries[i].ifindex==2 && entries[i].address.s6_addr[0]==0xfe)found=true;
     assert(found);now_ms+=1000;net_ipv6_poll();
     const uint8_t peer2bytes[16]={0xfe,0x80,0,0,0,0,0,0,0,0,0,0,0,0,0,0x43};
-    struct in6_addr peer2;address(&peer2,peer2bytes);assert(net_ipv6_route(&peer2,2,NULL,&path)==0);
+    struct in6_addr peer2;address(&peer2,peer2bytes);assert(net_ipv6_route(NULL, &peer2,2,NULL,&path)==0);
     udp(msg,&path.source,&peer2,9000,hello,5);
-    assert(net_ipv6_output(&path,17,msg,13,64,0,false,false)==13);
+    assert(net_ipv6_output(NULL, &path,17,msg,13,64,0,false,false)==13);
     for(unsigned i=0;i<3;i++){now_ms+=1000;net_ipv6_poll();}
-    before=sent_count;assert(net_ipv6_output(&path,17,msg,13,64,0,false,false)==13);
+    before=sent_count;assert(net_ipv6_output(NULL, &path,17,msg,13,64,0,false,false)==13);
     assert(sent_count>before && last_icmp(135)>=(int)before);
     /* Randomized DAD, first RS and MLD delays must be bounded, and DAD sends its MLD report first. */
     random_word=UINT32_MAX;now_ms+=10000;net_ipv6_init();sent_count=0;
@@ -617,11 +774,11 @@ int main(void)
     uint64_t dad_time=now_ms;struct in6_addr solicited={0};
     memcpy(solicited.s6_addr,sent[dad]+38,16);int joined=mld_record(0,&solicited,4);
     assert(joined>=0 && joined<dad && !memcmp(sent[joined]+22,(uint8_t[16]){0},16));
-    now_ms=dad_time+1000;net_ipv6_poll();assert(net_ipv6_route(&peer,2,NULL,&path)==0);
+    now_ms=dad_time+1000;net_ipv6_poll();assert(net_ipv6_route(NULL, &peer,2,NULL,&path)==0);
     assert(last_icmp(133)<0);uint64_t ready=now_ms;
     while(last_icmp(133)<0 && now_ms-ready<1000){now_ms+=10;net_ipv6_poll();}
     assert(last_icmp(133)>=0 && now_ms-ready>0 && now_ms-ready<=1000);
-    local=path.source;before=sent_count;assert(net_ipv6_multicast_change(&group,2,1)==0);net_ipv6_poll();
+    local=path.source;before=sent_count;assert(net_ipv6_multicast_change(NULL, &group,2,1)==0);net_ipv6_poll();
     assert(mld_record(before,&group,4)>=0);before=sent_count;start=now_ms;
     net_ipv6_poll();assert(mld_record(before,&group,4)<0);
     while(mld_record(before,&group,4)<0 && now_ms-start<1000){now_ms+=10;net_ipv6_poll();}
@@ -650,8 +807,8 @@ int main(void)
     memset(timing_ra+8,0,8);timing_ra[2]=timing_ra[3]=0;
     net_put_u16(timing_ra+2,net_ipv6_checksum(&peer,&all,58,timing_ra,16));
     len=packet(frame,&peer,&all,58,255,timing_ra,16);net_ipv6_input(frame,len);
-    assert(net_ipv6_route(&peer2,2,NULL,&path)==0);udp(msg,&local,&peer2,9000,hello,5);
-    assert(net_ipv6_output(&path,17,msg,13,64,0,false,false)==13);before=sent_count;
+    assert(net_ipv6_route(NULL, &peer2,2,NULL,&path)==0);udp(msg,&local,&peer2,9000,hello,5);
+    assert(net_ipv6_output(NULL, &path,17,msg,13,64,0,false,false)==13);before=sent_count;
     now_ms+=2499;net_ipv6_poll();assert(last_icmp(135)<(int)before);
     now_ms++;net_ipv6_poll();assert(last_icmp(135)>=(int)before);
     memcpy(na+8,peer2.s6_addr,16);na[2]=na[3]=0;net_put_u16(na+2,net_ipv6_checksum(&peer2,&local,58,na,32));
@@ -662,11 +819,11 @@ int main(void)
 
     /* Link reset restores default retransmission and hardware-RNG failure still progresses. */
     net_ipv6_detached();random_word=0;nic_ready=true;net_ipv6_link_changed(true);net_ipv6_poll();
-    now_ms+=1000;net_ipv6_poll();assert(net_ipv6_route(&peer2,2,NULL,&path)==0);
+    now_ms+=1000;net_ipv6_poll();assert(net_ipv6_route(NULL, &peer2,2,NULL,&path)==0);
     net_put_u32(timing_ra+8,4000);net_put_u32(timing_ra+12,2500);timing_ra[2]=timing_ra[3]=0;
     net_put_u16(timing_ra+2,net_ipv6_checksum(&peer,&all,58,timing_ra,16));
     len=packet(frame,&peer,&all,58,64,timing_ra,16);net_ipv6_input(frame,len);
-    udp(msg,&path.source,&peer2,9000,hello,5);assert(net_ipv6_output(&path,17,msg,13,64,0,false,false)==13);
+    udp(msg,&path.source,&peer2,9000,hello,5);assert(net_ipv6_output(NULL, &path,17,msg,13,64,0,false,false)==13);
     before=sent_count;now_ms+=999;net_ipv6_poll();assert(last_icmp(135)<(int)before);
     now_ms++;net_ipv6_poll();assert(last_icmp(135)>=(int)before);
     memcpy(na+8,peer2.s6_addr,16);na[2]=na[3]=0;
@@ -681,6 +838,7 @@ int main(void)
     test_multiple_interfaces();
     test_many_interfaces();
     test_link_allocation_retry();
+    test_namespace_addresses();
     puts("PASS IPv6 protocol: loopback, DAD/NDP, checksums, fragments, RA/SLAAC, MLD and timer pump");
 #endif
     return 0;

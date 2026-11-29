@@ -28,6 +28,7 @@ static void fixture_exec_other_exit(uint32_t pid, uint64_t code);
 #include "../../../kernel/sched/user_namespace.c"
 #include "../../../kernel/init/uts.c"
 #include "../../../net/namespace/namespace.c"
+#include "../../../net/ipv6/state.c"
 #include "../../../kernel/sched/user_namespace_task.c"
 #include "../../../kernel/sched/tables.c"
 #include "../../../kernel/sched/lookup.c"

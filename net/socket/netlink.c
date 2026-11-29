@@ -337,12 +337,12 @@ static int nl_route4(struct nl_builder *b, uint32_t seq, uint32_t destination,
  * @return Zero or allocation/budget error. */
 static int nl_addresses(struct net_namespace *ns, struct net_ipv6_address **out, uint32_t *count)
 {
-    *out = NULL; *count = ns ? 0 : net_ipv6_addresses(NULL,0);
+    *out = NULL; *count = net_ipv6_addresses(ns, NULL,0);
     if (!*count) return 0;
     if (*count > NL_MESSAGE_MAX / sizeof(**out)) return -LINUX_ENOBUFS;
     *out = kernel_malloc((size_t)*count * sizeof(**out));
     if (!*out) return -LINUX_ENOMEM;
-    if (net_ipv6_addresses(*out,*count) > *count) { kernel_free(*out); *out=NULL; return -LINUX_EAGAIN; }
+    if (net_ipv6_addresses(ns, *out,*count) > *count) { kernel_free(*out); *out=NULL; return -LINUX_EAGAIN; }
     return 0;
 }
 
@@ -352,12 +352,12 @@ static int nl_addresses(struct net_namespace *ns, struct net_ipv6_address **out,
  * @return Zero or allocation/budget error. */
 static int nl_routes(struct net_namespace *ns, struct net_ipv6_route **out, uint32_t *count)
 {
-    *out = NULL; *count = ns ? 0 : net_ipv6_routes(NULL,0);
+    *out = NULL; *count = net_ipv6_routes(ns, NULL,0);
     if (!*count) return 0;
     if (*count > NL_MESSAGE_MAX / sizeof(**out)) return -LINUX_ENOBUFS;
     *out = kernel_malloc((size_t)*count * sizeof(**out));
     if (!*out) return -LINUX_ENOMEM;
-    if (net_ipv6_routes(*out,*count) > *count) { kernel_free(*out); *out=NULL; return -LINUX_EAGAIN; }
+    if (net_ipv6_routes(ns, *out,*count) > *count) { kernel_free(*out); *out=NULL; return -LINUX_EAGAIN; }
     return 0;
 }
 
@@ -669,9 +669,9 @@ void netlink_network_changed(struct net_namespace *ns)
 }
 
 /** @copydoc netlink_ipv6_changed */
-void netlink_ipv6_changed(void)
+void netlink_ipv6_changed(struct net_namespace *ns)
 {
-    netlink_network_changed(NULL);
+    netlink_network_changed(ns);
 }
 
 /** @brief Render a link, address or route dump from current network state.
@@ -825,7 +825,6 @@ static int nl_change_link(struct net_namespace *ns, const struct nlmsghdr *h)
         bool up=(req.ifi_flags & IFF_UP)!=0;
         if (net_interface_is_up(ns, index)!=up) {
             rc=net_interface_set_up(ns, index,up); if (rc) return rc;
-            if (!ns && index!=NET_IF_LOOPBACK) net_ipv6_link_changed_on(index,up);
             netlink_network_changed(ns);
         }
     }
@@ -898,7 +897,6 @@ static int nl_change_address(struct net_namespace *ns, const struct nlmsghdr *h,
     struct ifaddrmsg req; __builtin_memcpy(&req,h+1,sizeof(req));
     if (req.ifa_family == AF_INET) return nl_change_address4(ns, h,&req,remove);
     if (req.ifa_family != AF_INET6) return -LINUX_EAFNOSUPPORT;
-    if (ns) return -LINUX_EOPNOTSUPP;
     if (!req.ifa_index || req.ifa_prefixlen > 128) return -LINUX_EINVAL;
     const struct rtattr *a[9]={0};
     int rc=nl_parse_attrs((const uint8_t *)(h+1)+sizeof(req),
@@ -943,7 +941,7 @@ static int nl_change_address(struct net_namespace *ns, const struct nlmsghdr *h,
     if (!remove && !found && (h->nlmsg_flags & NLM_F_REPLACE) && !(h->nlmsg_flags & NLM_F_CREATE))
         return -LINUX_EADDRNOTAVAIL;
     if (remove && !found) return -LINUX_EADDRNOTAVAIL;
-    return net_ipv6_address_update(&entry,remove);
+    return net_ipv6_address_update(ns, &entry,remove);
 }
 
 /** @brief Apply an authorized IPv4 route request to its network's route table.
@@ -1016,7 +1014,6 @@ static int nl_change_route(struct net_namespace *ns, const struct nlmsghdr *h, b
     struct rtmsg req; __builtin_memcpy(&req,h+1,sizeof(req));
     if (req.rtm_family == AF_INET) return nl_change_route4(ns, h,&req,remove);
     if (req.rtm_family != AF_INET6) return -LINUX_EAFNOSUPPORT;
-    if (ns) return -LINUX_EOPNOTSUPP;
     if (req.rtm_dst_len > 128 || req.rtm_src_len || req.rtm_tos || req.rtm_flags ||
         (req.rtm_table && req.rtm_table!=RT_TABLE_MAIN) ||
         (req.rtm_type && req.rtm_type!=RTN_UNICAST)) return -LINUX_EOPNOTSUPP;
@@ -1052,7 +1049,7 @@ static int nl_change_route(struct net_namespace *ns, const struct nlmsghdr *h, b
     if (!remove && !found && (h->nlmsg_flags & NLM_F_REPLACE) && !(h->nlmsg_flags & NLM_F_CREATE))
         return -LINUX_ESRCH;
     if (remove && !found) return -LINUX_ESRCH;
-    return net_ipv6_route_update(&route,remove);
+    return net_ipv6_route_update(ns, &route,remove);
 }
 
 /** @brief Process one checked request and append its response or error.

@@ -15,8 +15,9 @@ int e1000_is_ready(void) { return nic_present && nic_carrier; }
 void e1000_get_info(struct e1000_info *info)
 { *info=(struct e1000_info){.present=nic_present,.active=nic_present && nic_carrier}; }
 void net_ipv6_link_changed(bool up) { (void)up; }
-int net_ipv6_link_changed_on(uint32_t index, bool up) { (void)index; (void)up; return 0; }
+int net_ipv6_link_changed_on(struct net_namespace *ns, uint32_t index, bool up) { (void)ns; (void)index; (void)up; return 0; }
 void netlink_network_changed(struct net_namespace *ns) { (void)ns; }
+void netlink_ipv6_changed(struct net_namespace *ns) { (void)ns; }
 const uint8_t *e1000_mac(void) { static const uint8_t mac[6] = {2,3,4,5,6,7}; return mac; }
 uint32_t netdev_next(uint32_t after) { return nic_present && after < 2 ? 2 : 0; }
 int netdev_is_ready(uint32_t index) { return index == 2 && e1000_is_ready(); }
@@ -25,6 +26,7 @@ void netdev_get_info(uint32_t index, struct e1000_info *info)
 { if (index == 2) { e1000_get_info(info); memcpy(info->mac,e1000_mac(),6); } else memset(info,0,sizeof(*info)); }
 bool user_range_ok(uint64_t address, uint64_t size) { return address >= 4096 && size <= 4096; }
 bool user_range_writable(uint64_t address, uint64_t size) { return user_range_ok(address, size); }
+int user_range_readable(uint64_t address, uint64_t size) { return user_range_ok(address, size) ? 0 : -LINUX_EFAULT; }
 static int call(unsigned command, struct ifreq *req) { return net_interface_ioctl(NULL, command, (uintptr_t)req); }
 int main(void)
 {

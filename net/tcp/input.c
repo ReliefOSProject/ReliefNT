@@ -60,11 +60,13 @@ static uint16_t net_tcp6_syn_mss(const uint8_t *tcp, uint32_t header)
 }
 
 /** @brief Match and deliver a validated IPv6 TCP segment to the shared state machine.
+ * @param ns Borrowed network, NULL for the permanent initial network.
  * @param source Network-order peer. @param destination Network-order local address.
  * @param data Borrowed TCP bytes. @param length Segment bytes. @param ifindex Ingress interface. */
-void net_tcp6_input(const struct in6_addr *source, const struct in6_addr *destination,
+void net_tcp6_input(struct net_namespace *ns, const struct in6_addr *source, const struct in6_addr *destination,
                     const void *data, uint32_t length, uint32_t ifindex)
 {
+    if (ns) return;
     const uint8_t *tcp = data;
     if (length < 20) return;
     uint32_t header = (uint32_t)(tcp[12] >> 4) * 4u;

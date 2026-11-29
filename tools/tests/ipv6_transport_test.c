@@ -11,14 +11,16 @@
 
 void kernel_poll_readiness_notify(void) {}
 static const struct in6_addr loop6 = {.s6_addr = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1}};
-uint32_t net_ipv6_addresses(struct net_ipv6_address *out, uint32_t capacity)
+uint32_t net_ipv6_addresses(struct net_namespace *ns, struct net_ipv6_address *out, uint32_t capacity)
 {
+    (void)ns;
     if (capacity) out[0] = (struct net_ipv6_address){.address = loop6, .ifindex = 1};
     return 1;
 }
-int net_ipv6_route(const struct in6_addr *destination, uint32_t scope,
+int net_ipv6_route(struct net_namespace *ns, const struct in6_addr *destination, uint32_t scope,
                    const struct in6_addr *bound, struct net_ipv6_path *path)
 {
+    (void)ns;
     if (memcmp(destination, &loop6, sizeof(loop6)) || (scope && scope != 1)) return -LINUX_ENETUNREACH;
     *path = (struct net_ipv6_path){.source = udp6_any(bound) ? loop6 : *bound,
         .destination = *destination, .ifindex = 1, .mtu = 65536};
@@ -37,24 +39,25 @@ uint16_t net_ipv6_checksum(const struct in6_addr *source, const struct in6_addr 
     while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
     return (uint16_t)~sum;
 }
-int net_ipv6_output(const struct net_ipv6_path *path, uint8_t protocol,
+int net_ipv6_output(struct net_namespace *ns, const struct net_ipv6_path *path, uint8_t protocol,
                     const void *data, uint32_t length, int hops, uint32_t flowinfo, bool dont_fragment,
                     bool multicast_loop)
 {
+    (void)ns;
     const uint8_t *p = data;
     (void)flowinfo; (void)dont_fragment; (void)multicast_loop;
     assert(!net_ipv6_checksum(&path->source, &path->destination, protocol, data, length));
     if (protocol == 17) {
         assert(length >= 8);
-        assert(net_udp6_input(&path->source, &path->destination, (p[0] << 8) | p[1],
+        assert(net_udp6_input(NULL, &path->source, &path->destination, (p[0] << 8) | p[1],
                               (p[2] << 8) | p[3], p + 8, length - 8, path->ifindex,
                               hops < 0 ? 64 : (uint8_t)hops));
-    } else net_raw6_input(&path->source, &path->destination, protocol, data, length,
+    } else net_raw6_input(NULL, &path->source, &path->destination, protocol, data, length,
                           path->ifindex, hops < 0 ? 64 : (uint8_t)hops);
     return (int)length;
 }
-int net_ipv6_multicast_change(const struct in6_addr *address, uint32_t ifindex, int delta)
-{ (void)address; (void)ifindex; (void)delta; return 0; }
+int net_ipv6_multicast_change(struct net_namespace *ns, const struct in6_addr *address, uint32_t ifindex, int delta)
+{ (void)ns; (void)address; (void)ifindex; (void)delta; return 0; }
 bool net_interface_ready(void) { return true; }
 const uint8_t *e1000_mac(void) { static uint8_t mac[6]; return mac; }
 int e1000_send(const void *frame, uint32_t length) { (void)frame; return (int)length; }

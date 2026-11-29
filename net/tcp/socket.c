@@ -1376,7 +1376,7 @@ int net_socket_bind6_fd(int32_t handle, const struct sockaddr_in6 *address)
         if (!s->ipv6) return -LINUX_EAFNOSUPPORT;
         if (address->sin6_addr.s6_addr[0] == 0xfe && (address->sin6_addr.s6_addr[1] & 0xc0) == 0x80 && !scope)
             return -LINUX_EINVAL;
-        struct net_ipv6_address entries[32]; uint32_t count = net_ipv6_addresses(entries, 32); bool found = false;
+        struct net_ipv6_address entries[32]; uint32_t count = net_ipv6_addresses(NULL, entries, 32); bool found = false;
         for (uint32_t i = 0; i < count && i < 32; ++i)
             if (!__builtin_memcmp(&entries[i].address, &address->sin6_addr, sizeof(address->sin6_addr)) &&
                 !(entries[i].flags & (NET_IPV6_ADDR_TENTATIVE | NET_IPV6_ADDR_DADFAILED)) &&
@@ -1417,7 +1417,7 @@ int net_socket_connect6_fd(int32_t handle, const struct sockaddr_in6 *address, b
         return -LINUX_EINVAL;
     if (tcp6_mapped(&s->local6)) return -LINUX_ENETUNREACH;
     struct net_ipv6_path path;
-    int ret = net_ipv6_route(&address->sin6_addr, address->sin6_scope_id ? address->sin6_scope_id : s->bound_ifindex, &s->local6, &path);
+    int ret = net_ipv6_route(NULL, &address->sin6_addr, address->sin6_scope_id ? address->sin6_scope_id : s->bound_ifindex, &s->local6, &path);
     if (ret < 0) return ret;
     if (!s->bound) { ret = tcp_bind_port(s, 0, 0); if (ret < 0) return ret; }
     s->ifindex = path.ifindex; s->local6 = path.source; s->remote6 = address->sin6_addr; s->remote_scope6 = address->sin6_scope_id;
@@ -1617,7 +1617,7 @@ struct net_socket *net_tcp_passive6(struct net_socket *listener,const struct in6
     if (!listener || listener->state != NET_TCP_LISTEN || tcp_pending(listener, false) >= listener->backlog) return NULL;
     struct net_ipv6_path path;
     uint32_t scope = source->s6_addr[0] == 0xfe && (source->s6_addr[1] & 0xc0) == 0x80 ? ifindex : 0;
-    if (net_ipv6_route(source, scope, destination, &path) < 0) return NULL;
+    if (net_ipv6_route(NULL, source, scope, destination, &path) < 0) return NULL;
     struct net_socket *s = net_socket_alloc(listener->owner_pid, listener->owner_uid);
     if (!s) return NULL;
     s->ifindex = ifindex; s->bound_ifindex = listener->bound_ifindex;

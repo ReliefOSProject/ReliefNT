@@ -20,6 +20,14 @@ static int allocation_fail_after = -1;
 static bool additional_address;
 static bool nic_ready=true;
 static bool nic_present=true;
+/* Enabled only by the scoped control regression. */
+static struct {
+    struct net_namespace *ns;
+    struct net_ipv6_address address;
+    struct net_ipv6_route route;
+    bool has_address, has_route;
+    unsigned mutations;
+} scoped_ipv6[2];
 struct net_socket *net_sockets;
 struct task *sched_current_task(void) { return &current; }
 void *kernel_malloc(size_t bytes)
@@ -64,7 +72,7 @@ void net_put_u32(uint8_t *p,uint32_t value) { p[0]=value>>24;p[1]=value>>16;p[2]
 void net_arp_cache_clear(void) {}
 void net_arp_cache_clear_on(uint32_t index) { (void)index; }
 void net_ipv6_link_changed(bool up) { (void)up; ++link_changes; }
-int net_ipv6_link_changed_on(uint32_t index,bool up) { (void)index; (void)up; ++link_changes; return 0; }
+int net_ipv6_link_changed_on(struct net_namespace *ns, uint32_t index,bool up) { (void)ns; (void)index; (void)up; ++link_changes; return 0; }
 void net_device_counters(struct net_proc_counters *out) { memset(out,0,sizeof(*out)); }
 void net_loopback_proc_emit(struct text_stream *stream) { (void)stream; }
 void net_arp_proc_emit(struct text_stream *stream) { (void)stream; }
@@ -72,8 +80,14 @@ void net_udp_proc_emit(struct text_stream *stream) { (void)stream; }
 void unix_proc_emit(struct text_stream *stream) { (void)stream; }
 void net_ipv6_transport_proc_emit(struct text_stream *stream,const char *leaf)
 { text_string(stream,leaf); text_string(stream,"\n"); }
-uint32_t net_ipv6_addresses(struct net_ipv6_address *out, uint32_t capacity)
+uint32_t net_ipv6_addresses(struct net_namespace *ns, struct net_ipv6_address *out, uint32_t capacity)
 {
+    for (unsigned i = 0; ns && i < 2; ++i) {
+        if (scoped_ipv6[i].ns != ns) continue;
+        if (capacity && scoped_ipv6[i].has_address) *out = scoped_ipv6[i].address;
+        return scoped_ipv6[i].has_address;
+    }
+    if (ns) return 0;
     struct net_ipv6_address a = {.address.s6_addr={0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1},
         .ifindex=1,.prefix_length=128,.flags=NET_IPV6_ADDR_PERMANENT,.scope=RT_SCOPE_HOST,
         .preferred_until=UINT64_MAX,.valid_until=UINT64_MAX};
@@ -85,17 +99,48 @@ uint32_t net_ipv6_addresses(struct net_ipv6_address *out, uint32_t capacity)
     }
     return 1+additional_address;
 }
-uint32_t net_ipv6_routes(struct net_ipv6_route *out, uint32_t capacity)
+uint32_t net_ipv6_routes(struct net_namespace *ns, struct net_ipv6_route *out, uint32_t capacity)
 {
+    for (unsigned i = 0; ns && i < 2; ++i) {
+        if (scoped_ipv6[i].ns != ns) continue;
+        if (capacity && scoped_ipv6[i].has_route) *out = scoped_ipv6[i].route;
+        return scoped_ipv6[i].has_route;
+    }
+    if (ns) return 0;
     struct net_ipv6_route r = {.destination.s6_addr={0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1},
         .prefix_length=128,.ifindex=1,.metric=256,.valid_until=UINT64_MAX};
     if (capacity) *out = r;
     return 1;
 }
-int net_ipv6_address_update(const struct net_ipv6_address *address, bool remove)
-{ (void)remove; assert(address->ifindex == 2 && address->prefix_length == 64); ++updates; return 0; }
-int net_ipv6_route_update(const struct net_ipv6_route *route, bool remove)
-{ (void)route; (void)remove; ++updates; return 0; }
+int net_ipv6_address_update(struct net_namespace *ns, const struct net_ipv6_address *address, bool remove)
+{
+    for (unsigned i = 0; ns && i < 2; ++i) {
+        if (scoped_ipv6[i].ns != ns) continue;
+        assert(address->ifindex == 1 && address->prefix_length == 64);
+        scoped_ipv6[i].address = *address;
+        scoped_ipv6[i].has_address = !remove;
+        ++scoped_ipv6[i].mutations;
+        netlink_ipv6_changed(ns);
+        return 0;
+    }
+    assert(address->ifindex == 2 && address->prefix_length == 64);
+    ++updates;
+    return 0;
+}
+int net_ipv6_route_update(struct net_namespace *ns, const struct net_ipv6_route *route, bool remove)
+{
+    for (unsigned i = 0; ns && i < 2; ++i) {
+        if (scoped_ipv6[i].ns != ns) continue;
+        assert(route->ifindex == 1 && route->prefix_length == 64);
+        scoped_ipv6[i].route = *route;
+        scoped_ipv6[i].has_route = !remove;
+        ++scoped_ipv6[i].mutations;
+        netlink_ipv6_changed(ns);
+        return 0;
+    }
+    ++updates;
+    return 0;
+}
 
 static long call(uint64_t nr, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e)
 { return syscall_netlink(nr,a,b,c,d,e,0); }
@@ -313,12 +358,12 @@ static void check_netlink_namespace_events(void)
         assert(!call(__NR_bind, subscribers[i], (uintptr_t)&route_group, sizeof(route_group), 0, 0));
     }
     additional_address = true;
-    netlink_ipv6_changed();
+    netlink_ipv6_changed(NULL);
     assert(receive(subscribers[0], output, sizeof(output)) > 0);
     assert(receive(subscribers[1], output, sizeof(output)) == -LINUX_EAGAIN);
     assert(receive(subscribers[2], output, sizeof(output)) == -LINUX_EAGAIN);
     allocation_fail_after = 0;
-    netlink_ipv6_changed();
+    netlink_ipv6_changed(NULL);
     allocation_fail_after = -1;
     assert(receive(subscribers[0], output, sizeof(output)) == -LINUX_ENOBUFS);
     assert(receive(subscribers[1], output, sizeof(output)) == -LINUX_EAGAIN);
@@ -668,7 +713,7 @@ static void check_netlink_filter(void)
     assert(!call(__NR_bind, route, (uintptr_t)&address, sizeof(address), 0, 0));
     assert(!call(__NR_setsockopt, route, SOL_SOCKET, SO_ATTACH_FILTER, (uintptr_t)&route_filter, sizeof(route_filter)));
     additional_address = true;
-    netlink_ipv6_changed();
+    netlink_ipv6_changed(NULL);
     assert(receive(route, output, sizeof(output)) == -LINUX_EAGAIN);
     assert(send_req(route, &request, sizeof(request)) == sizeof(request));
     assert(receive(route, output, sizeof(output)) == -LINUX_EAGAIN);
@@ -680,7 +725,7 @@ static void check_netlink_filter(void)
     route_filter.filter = truncate;
     assert(!call(__NR_setsockopt, route, SOL_SOCKET, SO_ATTACH_FILTER, (uintptr_t)&route_filter, sizeof(route_filter)));
     additional_address = false;
-    netlink_ipv6_changed();
+    netlink_ipv6_changed(NULL);
     assert(receive(route, output, sizeof(output)) == 4);
     assert(send_req(route, &request, sizeof(request)) == sizeof(request));
     route_filter.filter = reject;
@@ -947,6 +992,187 @@ static void check_scoped_link_events(void)
     puts("PASS scoped link events: capture rollback, delivery, overrun, retry and last subscriber");
 }
 
+/* Check the actual serialized address in both dumps and multicast messages. */
+static void check_ipv6_record(const void *buffer, unsigned bytes, uint16_t type,
+                              const struct in6_addr *expected)
+{
+    const struct nlmsghdr *header = buffer;
+    assert(bytes >= sizeof(*header) && header->nlmsg_type == type);
+    assert(header->nlmsg_len == bytes);
+    bool address = type == RTM_NEWADDR || type == RTM_DELADDR;
+    unsigned payload = address ? sizeof(struct ifaddrmsg) : sizeof(struct rtmsg);
+    assert(bytes >= sizeof(*header) + payload);
+    if (address) {
+        const struct ifaddrmsg *message = (const void *)(header + 1);
+        assert(message->ifa_family == AF_INET6 && message->ifa_index == 1);
+        assert(message->ifa_prefixlen == 64);
+    } else {
+        const struct rtmsg *message = (const void *)(header + 1);
+        assert(message->rtm_family == AF_INET6 && message->rtm_dst_len == 64);
+    }
+    const struct rtattr *attrs[16] = {0};
+    assert(!nl_parse_attrs((const uint8_t *)(header + 1) + payload,
+                          bytes - sizeof(*header) - payload, attrs, 16));
+    struct in6_addr actual = {0};
+    unsigned kind = address ? IFA_ADDRESS : RTA_DST;
+    assert(attrs[kind] && !nl_copy_attr(attrs[kind], &actual, sizeof(actual)));
+    assert(!memcmp(&actual, expected, sizeof(actual)));
+}
+
+static void check_ipv6_ack(int fd, const void *request, unsigned bytes, int error)
+{
+    unsigned char output[512];
+    assert(send_req(fd, request, bytes) == (int)bytes);
+    assert(receive(fd, output, sizeof(output)) >= (int)(sizeof(struct nlmsghdr) + sizeof(struct nlmsgerr)));
+    const struct nlmsghdr *header = (const void *)output;
+    assert(header->nlmsg_type == NLMSG_ERROR);
+    assert(((const struct nlmsgerr *)(header + 1))->error == error);
+    assert(receive(fd, output, sizeof(output)) == -LINUX_EAGAIN);
+}
+
+static void check_ipv6_event(int *listeners, uint16_t type, const struct in6_addr *expected)
+{
+    unsigned char output[512];
+    int bytes = receive(listeners[0], output, sizeof(output));
+    assert(bytes > 0);
+    check_ipv6_record(output, (unsigned)bytes, type, expected);
+    assert(!((struct nlmsghdr *)(void *)output)->nlmsg_seq);
+    for (unsigned i = 0; i < 3; ++i)
+        assert(receive(listeners[i], output, sizeof(output)) == -LINUX_EAGAIN);
+}
+
+/** @brief Preserve IPv6 control scope across task moves with observable stub state. */
+static void check_scoped_ipv6_control(void)
+{
+    unsigned baseline = allocations;
+    struct user_namespace *owners[2];
+    current.euid = 1000;
+    for (unsigned i = 0; i < 2; ++i) {
+        assert(!user_namespace_create(&current, &owners[i]));
+        assert(!net_namespace_create(owners[i], &scoped_ipv6[i].ns));
+        scoped_ipv6[i].address = (struct net_ipv6_address){
+            .address.s6_addr = {0x20, 1, 0x0d, 0xb8, 0, i + 1},
+            .ifindex = 1, .prefix_length = 64, .flags = NET_IPV6_ADDR_PERMANENT,
+            .preferred_until = UINT64_MAX, .valid_until = UINT64_MAX};
+        scoped_ipv6[i].route = (struct net_ipv6_route){
+            .destination = scoped_ipv6[i].address.address,
+            .ifindex = 1, .prefix_length = 64, .metric = 1024,
+            .flags = RTF_UP, .valid_until = UINT64_MAX};
+        scoped_ipv6[i].has_address = scoped_ipv6[i].has_route = true;
+    }
+    struct net_namespace *scopes[] = {scoped_ipv6[0].ns, scoped_ipv6[1].ns, NULL};
+    int listeners[3];
+    const struct sockaddr_nl subscription = {.nl_family = AF_NETLINK,
+        .nl_groups = RTMGRP_IPV6_IFADDR | RTMGRP_IPV6_ROUTE};
+    for (unsigned i = 0; i < 3; ++i) {
+        current.net_ns = scopes[i];
+        listeners[i] = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, NETLINK_ROUTE, 0, 0);
+        assert(listeners[i] >= 0);
+        assert(!call(__NR_bind, listeners[i], (uintptr_t)&subscription, sizeof(subscription), 0, 0));
+    }
+    current.net_ns = scopes[0];
+    int command = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, NETLINK_ROUTE, 0, 0);
+    assert(command >= 0);
+    current.net_ns = scopes[1];
+    current.user_ns = owners[0];
+    current.cap_effective = 1ULL << CAP_NET_ADMIN;
+    unsigned char output[2048];
+    struct { struct nlmsghdr h; struct ifaddrmsg m; } addresses = {
+        .h = {.nlmsg_len = sizeof(addresses), .nlmsg_type = RTM_GETADDR,
+              .nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP}, .m = {.ifa_family = AF_INET6}};
+    struct { struct nlmsghdr h; struct rtmsg m; } routes = {
+        .h = {.nlmsg_len = sizeof(routes), .nlmsg_type = RTM_GETROUTE,
+              .nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP}, .m = {.rtm_family = AF_INET6}};
+    for (unsigned i = 0; i < 2; ++i) {
+        assert(send_req(listeners[i], &addresses, sizeof(addresses)) == sizeof(addresses));
+        int bytes = receive_dump(listeners[i], output, sizeof(output));
+        check_ipv6_record(output, bytes, RTM_NEWADDR, &scoped_ipv6[i].address.address);
+        assert(send_req(listeners[i], &routes, sizeof(routes)) == sizeof(routes));
+        bytes = receive_dump(listeners[i], output, sizeof(output));
+        check_ipv6_record(output, bytes, RTM_NEWROUTE, &scoped_ipv6[i].route.destination);
+    }
+    const char *leaves[] = {"if_inet6", "ipv6_route"};
+    const char *markers[] = {"20010db8000100000000000000000000", "20010db8000200000000000000000000"};
+    for (unsigned i = 0; i < 2; ++i) {
+        current.net_ns = scopes[i];
+        for (unsigned j = 0; j < 2; ++j) {
+            char text[2048] = {0};
+            struct text_stream stream = {.buffer = text, .capacity = sizeof(text) - 1};
+            assert(!net_proc_emit(&stream, leaves[j]));
+            assert(strstr(text, markers[i]) && !strstr(text, markers[1 - i]));
+        }
+    }
+    current.net_ns = scopes[1];
+    struct { struct nlmsghdr h; struct ifaddrmsg m; struct rtattr a; struct in6_addr ip; } address = {
+        .h = {.nlmsg_len = sizeof(address), .nlmsg_type = RTM_DELADDR,
+              .nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK},
+        .m = {.ifa_family = AF_INET6, .ifa_prefixlen = 64, .ifa_index = 1},
+        .a = {.rta_len = 20, .rta_type = IFA_LOCAL}, .ip = scoped_ipv6[0].address.address};
+    struct { struct nlmsghdr h; struct rtmsg m; struct rtattr dst; struct in6_addr ip;
+             struct rtattr oif; uint32_t index; } route = {
+        .h = {.nlmsg_len = sizeof(route), .nlmsg_type = RTM_DELROUTE,
+              .nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK},
+        .m = {.rtm_family = AF_INET6, .rtm_dst_len = 64,
+              .rtm_table = RT_TABLE_MAIN, .rtm_type = RTN_UNICAST},
+        .dst = {.rta_len = 20, .rta_type = RTA_DST}, .ip = scoped_ipv6[0].route.destination,
+        .oif = {.rta_len = 8, .rta_type = RTA_OIF}, .index = 1};
+    /* The current task owns the first socket's network while living in its sibling. */
+    for (unsigned i = 1; i < 3; ++i) {
+        check_ipv6_ack(listeners[i], &address, sizeof(address), -LINUX_EPERM);
+        check_ipv6_ack(listeners[i], &route, sizeof(route), -LINUX_EPERM);
+    }
+    struct in6_ifreq in6 = {.ifr6_addr = address.ip, .ifr6_prefixlen = 64, .ifr6_ifindex = 1};
+    struct in6_rtmsg in6route = {.rtmsg_dst = route.ip, .rtmsg_dst_len = 64,
+                               .rtmsg_ifindex = 1, .rtmsg_metric = 1024, .rtmsg_flags = RTF_UP};
+    for (unsigned i = 1; i < 3; ++i) {
+        assert(net_ipv6_interface_ioctl(scopes[i], SIOCDIFADDR, (uintptr_t)&in6) == -LINUX_EPERM);
+        assert(net_ipv6_interface_ioctl(scopes[i], SIOCDELRT, (uintptr_t)&in6route) == -LINUX_EPERM);
+    }
+    current.cap_effective = 0;
+    check_ipv6_ack(command, &address, sizeof(address), -LINUX_EPERM);
+    check_ipv6_ack(command, &route, sizeof(route), -LINUX_EPERM);
+    assert(net_ipv6_interface_ioctl(scopes[0], SIOCDIFADDR, (uintptr_t)&in6) == -LINUX_EPERM);
+    assert(net_ipv6_interface_ioctl(scopes[0], SIOCDELRT, (uintptr_t)&in6route) == -LINUX_EPERM);
+    assert(!scoped_ipv6[0].mutations && !scoped_ipv6[1].mutations && !updates);
+    current.cap_effective = 1ULL << CAP_NET_ADMIN;
+    check_ipv6_ack(command, &address, sizeof(address), 0);
+    assert(!scoped_ipv6[0].has_address && scoped_ipv6[1].has_address);
+    check_ipv6_event(listeners, RTM_DELADDR, &address.ip);
+    check_ipv6_ack(command, &route, sizeof(route), 0);
+    assert(!scoped_ipv6[0].has_route && scoped_ipv6[1].has_route);
+    check_ipv6_event(listeners, RTM_DELROUTE, &route.ip);
+    address.h.nlmsg_type = RTM_NEWADDR;
+    address.h.nlmsg_flags |= NLM_F_CREATE | NLM_F_EXCL;
+    route.h.nlmsg_type = RTM_NEWROUTE;
+    route.h.nlmsg_flags |= NLM_F_CREATE | NLM_F_EXCL;
+    check_ipv6_ack(command, &address, sizeof(address), 0);
+    check_ipv6_event(listeners, RTM_NEWADDR, &address.ip);
+    check_ipv6_ack(command, &route, sizeof(route), 0);
+    check_ipv6_event(listeners, RTM_NEWROUTE, &route.ip);
+    assert(!net_ipv6_interface_ioctl(scopes[0], SIOCDIFADDR, (uintptr_t)&in6));
+    check_ipv6_event(listeners, RTM_DELADDR, &address.ip);
+    assert(!net_ipv6_interface_ioctl(scopes[0], SIOCDELRT, (uintptr_t)&in6route));
+    check_ipv6_event(listeners, RTM_DELROUTE, &route.ip);
+    assert(!net_ipv6_interface_ioctl(scopes[0], SIOCSIFADDR, (uintptr_t)&in6));
+    check_ipv6_event(listeners, RTM_NEWADDR, &address.ip);
+    assert(!net_ipv6_interface_ioctl(scopes[0], SIOCADDRT, (uintptr_t)&in6route));
+    check_ipv6_event(listeners, RTM_NEWROUTE, &route.ip);
+    assert(scoped_ipv6[0].mutations == 8 && !scoped_ipv6[1].mutations && !updates);
+    current = (struct task){0};
+    task_netlink_release(&files[command]); files[command] = (struct task_file){0};
+    for (unsigned i = 0; i < 3; ++i) {
+        task_netlink_release(&files[listeners[i]]);
+        files[listeners[i]] = (struct task_file){0};
+    }
+    for (unsigned i = 0; i < 2; ++i) {
+        net_namespace_put(scopes[i]);
+        user_namespace_put(owners[i]);
+    }
+    memset(scoped_ipv6, 0, sizeof(scoped_ipv6));
+    assert(!nl_snapshots && allocations == baseline);
+    puts("PASS scoped IPv6 control dumps, mutations, notifications, proc and owner authority");
+}
+
 int main(void)
 {
     check_netlink_namespace_ports();
@@ -960,6 +1186,7 @@ int main(void)
     check_netlink_interface_authority();
     check_scoped_ipv4_routes();
     check_scoped_link_events();
+    check_scoped_ipv6_control();
     check_netlink_metadata_options();
     check_netlink_filter();
     net_config.local_ip=0x0a00020f; net_config.subnet_mask=0xffffff00;
@@ -1065,28 +1292,28 @@ int main(void)
     assert(listener>=0 && files[listener].socket_ino!=files[fd].socket_ino);
     struct sockaddr_nl bind_address={.nl_family=AF_NETLINK,.nl_groups=RTMGRP_IPV6_IFADDR};
     assert(call(__NR_bind,listener,(uintptr_t)&bind_address,sizeof(bind_address),0,0)==0);
-    additional_address=true; netlink_ipv6_changed();
+    additional_address=true; netlink_ipv6_changed(NULL);
     struct sockaddr_nl source={0}; uint32_t source_size=sizeof(source);
     count=task_netlink_recv(&files[listener],output,sizeof(output),0,(uintptr_t)&source,(uintptr_t)&source_size);
     assert(count>0 && ((struct nlmsghdr *)output)->nlmsg_type==RTM_NEWADDR &&
            ((struct nlmsghdr *)output)->nlmsg_seq==0 && source.nl_pid==0 &&
            source.nl_groups==RTMGRP_IPV6_IFADDR && source_size==sizeof(source));
-    additional_address=false; netlink_ipv6_changed();
+    additional_address=false; netlink_ipv6_changed(NULL);
     count=receive(listener,output,sizeof(output));
     assert(count>0 && ((struct nlmsghdr *)output)->nlmsg_type==RTM_DELADDR);
-    for (unsigned i=0;i<10;++i) { additional_address=!additional_address; netlink_ipv6_changed(); }
+    for (unsigned i=0;i<10;++i) { additional_address=!additional_address; netlink_ipv6_changed(NULL); }
     assert(task_netlink_poll(&files[listener],POLLIN)&POLLERR);
     assert(receive(listener,output,sizeof(output))==-LINUX_ENOBUFS);
     while (receive(listener,output,sizeof(output))>0) {}
     task_netlink_release(&files[listener]);
     struct in6_ifreq in6={.ifr6_addr.s6_addr={0x20,1,0x0d,0xb8},.ifr6_prefixlen=64,.ifr6_ifindex=2};
     current.cap_effective=0;
-    assert(net_ipv6_interface_ioctl(SIOCSIFADDR,(uintptr_t)&in6)==-LINUX_EPERM && updates==2);
+    assert(net_ipv6_interface_ioctl(NULL, SIOCSIFADDR,(uintptr_t)&in6)==-LINUX_EPERM && updates==2);
     current.cap_effective=1ULL<<CAP_NET_ADMIN;
-    assert(net_ipv6_interface_ioctl(SIOCSIFADDR,(uintptr_t)&in6)==0 && updates==3);
+    assert(net_ipv6_interface_ioctl(NULL, SIOCSIFADDR,(uintptr_t)&in6)==0 && updates==3);
     struct in6_rtmsg in6route={.rtmsg_dst.s6_addr={0x20,1,0x0d,0xb8},.rtmsg_dst_len=64,
                                .rtmsg_flags=RTF_UP,.rtmsg_ifindex=2};
-    assert(net_ipv6_interface_ioctl(SIOCADDRT,(uintptr_t)&in6route)==0 && updates==4);
+    assert(net_ipv6_interface_ioctl(NULL, SIOCADDRT,(uintptr_t)&in6route)==0 && updates==4);
     struct ifreq ifr={.ifr_name="lo"};
     assert(net_interface_ioctl(NULL, SIOCGIFINDEX,(uintptr_t)&ifr)==0 && ifr.data.value==1);
     memset(&ifr,0,sizeof(ifr)); ifr.data.value=1;
@@ -1105,6 +1332,7 @@ int main(void)
     assert(net_interface_ioctl(NULL, SIOCGIFNAME,(uintptr_t)&ifr)==0 && !strcmp(ifr.ifr_name,"eth0"));
     strcpy(ifr.ifr_name,"eth0");
     ifr.data.flags=0;
+    link_changes=0;
     assert(net_interface_ioctl(NULL, SIOCSIFFLAGS,(uintptr_t)&ifr)==0 && link_changes==1);
     assert(net_interface_ioctl(NULL, SIOCSIFFLAGS,(uintptr_t)&ifr)==0 && link_changes==1);
     char text[2048]={0}; struct text_stream stream={.buffer=text,.capacity=sizeof(text)-1};

@@ -34,19 +34,19 @@ void net_poll_packets(void) {}
 /* This legacy fixture exercises IPv4 only; IPv6 dependencies are supplied by
  * the dedicated IPv6 transport fixture with an actual deferred link model. */
 __attribute__((weak)) void kernel_poll_readiness_notify(void) {}
-__attribute__((weak)) uint32_t net_ipv6_addresses(struct net_ipv6_address *out,uint32_t capacity)
-{ (void)out; (void)capacity; return 0; }
-__attribute__((weak)) int net_ipv6_route(const struct in6_addr *destination,uint32_t scope,
+__attribute__((weak)) uint32_t net_ipv6_addresses(struct net_namespace *ns, struct net_ipv6_address *out,uint32_t capacity)
+{ (void)ns; (void)out; (void)capacity; return 0; }
+__attribute__((weak)) int net_ipv6_route(struct net_namespace *ns, const struct in6_addr *destination,uint32_t scope,
                                          const struct in6_addr *bound,struct net_ipv6_path *path)
-{ (void)destination; (void)scope; (void)bound; (void)path; return -LINUX_ENETUNREACH; }
+{ (void)ns; (void)destination; (void)scope; (void)bound; (void)path; return -LINUX_ENETUNREACH; }
 __attribute__((weak)) uint16_t net_ipv6_checksum(const struct in6_addr *source,const struct in6_addr *destination,
                                                   uint8_t protocol,const void *data,uint32_t length)
 { (void)source; (void)destination; (void)protocol; (void)data; (void)length; return 0; }
-__attribute__((weak)) int net_ipv6_output(const struct net_ipv6_path *path,uint8_t protocol,const void *data,
+__attribute__((weak)) int net_ipv6_output(struct net_namespace *ns, const struct net_ipv6_path *path,uint8_t protocol,const void *data,
                                            uint32_t length,int hops,uint32_t flowinfo,bool df,bool multicast_loop)
-{ (void)path; (void)protocol; (void)data; (void)length; (void)hops; (void)flowinfo; (void)df; (void)multicast_loop; return -LINUX_ENETUNREACH; }
-__attribute__((weak)) int net_ipv6_multicast_change(const struct in6_addr *address,uint32_t ifindex,int delta)
-{ (void)address; (void)ifindex; (void)delta; return -LINUX_ENETUNREACH; }
+{ (void)ns; (void)path; (void)protocol; (void)data; (void)length; (void)hops; (void)flowinfo; (void)df; (void)multicast_loop; return -LINUX_ENETUNREACH; }
+__attribute__((weak)) int net_ipv6_multicast_change(struct net_namespace *ns, const struct in6_addr *address,uint32_t ifindex,int delta)
+{ (void)ns; (void)address; (void)ifindex; (void)delta; return -LINUX_ENETUNREACH; }
 #endif
 int net_ipv4_send_udp(uint32_t source, uint32_t destination, uint16_t source_port,
                        uint16_t destination_port, const void *data, uint32_t length)

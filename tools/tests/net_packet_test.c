@@ -21,17 +21,17 @@ uint64_t time_ticks(void) { return 1; }
 void sched_sleep_current_until(uint64_t deadline) { (void)deadline; }
 void net_poll_packets(void) {}
 void kernel_poll_readiness_notify(void) {}
-uint32_t net_ipv6_addresses(struct net_ipv6_address *out, uint32_t capacity)
-{ (void)out; (void)capacity; return 0; }
-int net_ipv6_multicast_change(const struct in6_addr *address, uint32_t index, int delta)
-{ (void)address; (void)index; (void)delta; return 0; }
-int net_ipv6_route(const struct in6_addr *destination, uint32_t scope,
+uint32_t net_ipv6_addresses(struct net_namespace *ns, struct net_ipv6_address *out, uint32_t capacity)
+{ (void)ns; (void)out; (void)capacity; return 0; }
+int net_ipv6_multicast_change(struct net_namespace *ns, const struct in6_addr *address, uint32_t index, int delta)
+{ (void)ns; (void)address; (void)index; (void)delta; return 0; }
+int net_ipv6_route(struct net_namespace *ns, const struct in6_addr *destination, uint32_t scope,
                    const struct in6_addr *source, struct net_ipv6_path *path)
-{ (void)destination; (void)scope; (void)source; (void)path; return -LINUX_ENETUNREACH; }
-int net_ipv6_output(const struct net_ipv6_path *path, uint8_t protocol,
+{ (void)ns; (void)destination; (void)scope; (void)source; (void)path; return -LINUX_ENETUNREACH; }
+int net_ipv6_output(struct net_namespace *ns, const struct net_ipv6_path *path, uint8_t protocol,
                     const void *data, uint32_t length, int hops, uint32_t flow,
                     bool dont_fragment, bool multicast_loop)
-{ (void)path; (void)protocol; (void)data; (void)length; (void)hops; (void)flow;
+{ (void)ns; (void)path; (void)protocol; (void)data; (void)length; (void)hops; (void)flow;
   (void)dont_fragment; (void)multicast_loop; return -LINUX_ENETUNREACH; }
 uint16_t net_ipv6_checksum(const struct in6_addr *source, const struct in6_addr *destination,
                           uint8_t protocol, const void *data, uint32_t length)

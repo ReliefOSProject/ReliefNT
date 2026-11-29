@@ -8,19 +8,19 @@
 #include "../../net/proc.c"
 
 /* IPv4-only legacy state fixture: native IPv6 transport has its own link model. */
-__attribute__((weak)) uint32_t net_ipv6_addresses(struct net_ipv6_address *out,uint32_t cap)
-{ (void)out; (void)cap; return 0; }
-__attribute__((weak)) uint32_t net_ipv6_routes(struct net_ipv6_route *out,uint32_t cap)
-{ (void)out; (void)cap; return 0; }
-__attribute__((weak)) int net_ipv6_route(const struct in6_addr *dst,uint32_t scope,
+__attribute__((weak)) uint32_t net_ipv6_addresses(struct net_namespace *ns, struct net_ipv6_address *out,uint32_t cap)
+{ (void)ns; (void)out; (void)cap; return 0; }
+__attribute__((weak)) uint32_t net_ipv6_routes(struct net_namespace *ns, struct net_ipv6_route *out,uint32_t cap)
+{ (void)ns; (void)out; (void)cap; return 0; }
+__attribute__((weak)) int net_ipv6_route(struct net_namespace *ns, const struct in6_addr *dst,uint32_t scope,
                                          const struct in6_addr *bound,struct net_ipv6_path *path)
-{ (void)dst; (void)scope; (void)bound; (void)path; return -LINUX_ENETUNREACH; }
+{ (void)ns; (void)dst; (void)scope; (void)bound; (void)path; return -LINUX_ENETUNREACH; }
 __attribute__((weak)) uint16_t net_ipv6_checksum(const struct in6_addr *src,const struct in6_addr *dst,
                                                   uint8_t protocol,const void *data,uint32_t length)
 { (void)src; (void)dst; (void)protocol; (void)data; (void)length; return 0; }
-__attribute__((weak)) int net_ipv6_output(const struct net_ipv6_path *path,uint8_t protocol,const void *data,
+__attribute__((weak)) int net_ipv6_output(struct net_namespace *ns, const struct net_ipv6_path *path,uint8_t protocol,const void *data,
                                            uint32_t length,int hops,uint32_t flowinfo,bool df,bool loop)
-{ (void)path; (void)protocol; (void)data; (void)length; (void)hops; (void)flowinfo; (void)df; (void)loop; return -LINUX_ENETUNREACH; }
+{ (void)ns; (void)path; (void)protocol; (void)data; (void)length; (void)hops; (void)flowinfo; (void)df; (void)loop; return -LINUX_ENETUNREACH; }
 __attribute__((weak)) bool net_ipv6_maintenance_pending(void) { return false; }
 __attribute__((weak)) void net_ipv6_poll(void) {}
 __attribute__((weak)) void net_ipv6_input(const uint8_t *frame,uint32_t length) { (void)frame; (void)length; }
@@ -1262,10 +1262,10 @@ int netdev_poll(uint32_t index, void *frame, uint32_t capacity, uint32_t *length
 { (void)index; return e1000_poll(frame, capacity, length); }
 void netdev_counters(uint32_t index, struct net_proc_counters *out)
 { (void)index; *out = (struct net_proc_counters){0}; }
-void net_ipv6_input_on(uint32_t index, const uint8_t *frame, uint32_t length)
-{ (void)index; net_ipv6_input(frame,length); }
+void net_ipv6_input_on(struct net_namespace *ns, uint32_t index, const uint8_t *frame, uint32_t length)
+{ (void)ns; (void)index; net_ipv6_input(frame,length); }
 void net_packet_input_on(uint32_t index, const void *frame, uint32_t length)
 { (void)index; net_packet_input(frame,length); }
-int net_ipv6_link_changed_on(uint32_t index, bool up) { (void)index; (void)up; return 0; }
-void net_ipv6_detached_on(uint32_t index) { (void)index; }
-void netlink_ipv6_changed(void) {}
+int net_ipv6_link_changed_on(struct net_namespace *ns, uint32_t index, bool up) { (void)ns; (void)index; (void)up; return 0; }
+void net_ipv6_detached_on(struct net_namespace *ns, uint32_t index) { (void)ns; (void)index; }
+void netlink_ipv6_changed(struct net_namespace *ns) { (void)ns; }

@@ -24,17 +24,17 @@ void netdev_get_info(uint32_t index, struct e1000_info *out)
                                .active = index < 4 && carrier[index]};
     memcpy(out->mac, netdev_mac(index), 6);
 }
-int net_ipv6_link_changed_on(uint32_t index, bool up) { (void)index; (void)up; return 0; }
+int net_ipv6_link_changed_on(struct net_namespace *ns, uint32_t index, bool up) { (void)ns; (void)index; (void)up; return 0; }
 uint64_t time_uptime_ms(void) { return 1000; }
 void kernel_poll_readiness_notify(void) { }
-uint32_t net_ipv6_addresses(struct net_ipv6_address *out, uint32_t capacity)
-{ (void)out; (void)capacity; return 0; }
-uint32_t net_ipv6_routes(struct net_ipv6_route *out, uint32_t capacity)
-{ (void)out; (void)capacity; return 0; }
-int net_ipv6_address_update(const struct net_ipv6_address *address, bool remove)
-{ (void)address; (void)remove; return 0; }
-int net_ipv6_route_update(const struct net_ipv6_route *route, bool remove)
-{ (void)route; (void)remove; return 0; }
+uint32_t net_ipv6_addresses(struct net_namespace *ns, struct net_ipv6_address *out, uint32_t capacity)
+{ (void)ns; (void)out; (void)capacity; return 0; }
+uint32_t net_ipv6_routes(struct net_namespace *ns, struct net_ipv6_route *out, uint32_t capacity)
+{ (void)ns; (void)out; (void)capacity; return 0; }
+int net_ipv6_address_update(struct net_namespace *ns, const struct net_ipv6_address *address, bool remove)
+{ (void)ns; (void)address; (void)remove; return 0; }
+int net_ipv6_route_update(struct net_namespace *ns, const struct net_ipv6_route *route, bool remove)
+{ (void)ns; (void)route; (void)remove; return 0; }
 void net_arp_cache_clear_on(uint32_t index) { (void)index; }
 
 static int call(unsigned command, struct ifreq *req)
@@ -184,7 +184,7 @@ int main(void)
     netlink_sockets=&listener;
     assert(!nl_initial_snapshot(NULL));
     net_interface_remove(3);
-    netlink_ipv6_changed();
+    netlink_ipv6_changed(NULL);
     assert(listener.head && ((struct nlmsghdr *)(void *)listener.head->data)->nlmsg_type==RTM_DELLINK);
     struct ifinfomsg *event=(void *)(listener.head->data+sizeof(struct nlmsghdr));
     assert(event->ifi_index==3);

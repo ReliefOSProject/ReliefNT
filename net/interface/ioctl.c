@@ -219,7 +219,6 @@ int net_interface_ioctl(struct net_namespace *ns, uint32_t request, uint64_t add
         if (net_interface_is_up(ns, index) != up) {
             rc = net_interface_set_up(ns, index, up);
             if (rc) return rc;
-            if (!ns && !loop) net_ipv6_link_changed_on(index, up);
             netlink_network_changed(ns);
         }
         break;

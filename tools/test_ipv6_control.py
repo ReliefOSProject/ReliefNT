@@ -13,6 +13,6 @@ subprocess.run(["cc", "-std=c11", "-O1", "-g", "-Wall", "-Wextra",
                 "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
                 "-fno-pie", "-no-pie", "-Iinclude", "-Iinclude/uapi",
                 "tools/tests/ipv6_control_test.c", "net/socket/filter.c",
-                "net/namespace/namespace.c", "kernel/sched/user_namespace.c",
+                "net/namespace/namespace.c", "net/ipv6/state.c", "kernel/sched/user_namespace.c",
                 "-o", str(binary)], cwd=root, check=True)
 subprocess.run([str(binary)], cwd=root, check=True, timeout=20)

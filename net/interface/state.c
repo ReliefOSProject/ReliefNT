@@ -3,6 +3,7 @@
 #include <reliefnt/net_device.h>
 #include <reliefnt/net_interface.h>
 #include <reliefnt/net_namespace.h>
+#include <reliefnt/net_ipv6.h>
 #include <linux/errno.h>
 
 /* All state is serialized by the existing network execution owner. */
@@ -115,6 +116,8 @@ int net_interface_set_up(struct net_namespace *ns, uint32_t index, bool up)
 {
     struct net_interface *iface = net_interface_get(ns, index);
     if (!iface) return -LINUX_ENODEV;
+    int rc = net_ipv6_link_changed_on(ns, index, up);
+    if (rc) return rc;
     if (index == NET_IF_LOOPBACK && up && !iface->config.local_ip) {
         iface->config.local_ip = 0x7f000001u;
         iface->config.subnet_mask = 0xff000000u;

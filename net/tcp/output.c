@@ -202,7 +202,7 @@ int net_send_tcp_socket(struct net_socket *socket, uint32_t seq, uint32_t ack,
     if (socket->remote_scope6 && socket->bound_ifindex && socket->remote_scope6 != socket->bound_ifindex)
         return -LINUX_EINVAL;
     struct net_ipv6_path path;
-    int ret = net_ipv6_route(&socket->remote6, socket->remote_scope6 ? socket->remote_scope6 : socket->bound_ifindex, &socket->local6, &path);
+    int ret = net_ipv6_route(NULL, &socket->remote6, socket->remote_scope6 ? socket->remote_scope6 : socket->bound_ifindex, &socket->local6, &path);
     if (ret < 0) return ret;
     socket->mtu6 = path.mtu;
     socket->ifindex = path.ifindex;
@@ -223,7 +223,7 @@ int net_send_tcp_socket(struct net_socket *socket, uint32_t seq, uint32_t ack,
     }
     if (length) net_memcpy(tcp + header, payload, length);
     net_put_u16(tcp + 16, net_ipv6_checksum(&path.source, &path.destination, 6, tcp, header + length));
-    ret = net_ipv6_output(&path, 6, tcp, header + length, socket->unicast_hops, 0,
+    ret = net_ipv6_output(NULL, &path, 6, tcp, header + length, socket->unicast_hops, 0,
                           socket->dont_fragment || socket->mtu_discover == IPV6_PMTUDISC_DO, true);
     if (ret >= 0 && (flags & TCP_FLAG_ACK)) {
         socket->rx_window_ack = ack; socket->rx_window = window; socket->rx_window_valid = true;

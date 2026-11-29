@@ -47,7 +47,7 @@ static void net_process_frame(uint32_t ifindex, const uint8_t *frame, uint32_t l
     } else if (type == ETH_TYPE_IPV4) {
         net_handle_ipv4_on(ifindex, frame, len, ping_wait, udp_wait, tcp_wait);
     } else if (type == 0x86dd) {
-        net_ipv6_input_on(ifindex, frame, len);
+        net_ipv6_input_on(NULL, ifindex, frame, len);
     }
 }
 

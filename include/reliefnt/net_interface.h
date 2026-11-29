@@ -83,8 +83,10 @@ bool net_interface_is_up(struct net_namespace *ns, uint32_t index);
 /** @brief Set administrative state after the caller authorizes the operation.
  * @param ns Borrowed network, NULL for the initial network.
  * @param index Interface index. @param up Requested administrative state.
- * @return Zero or -ENODEV. First enabling an unconfigured loopback assigns
- * 127.0.0.1/8. The caller publishes notifications after dependent state changes.
+ * @return Zero or a negative interface/protocol allocation or capacity error.
+ * First enabling an unconfigured loopback assigns 127.0.0.1/8 and ::1/128.
+ * IPv6 setup failure preserves administrative state and loopback tables.
+ * The caller publishes notifications after dependent state changes.
  */
 int net_interface_set_up(struct net_namespace *ns, uint32_t index, bool up);
 /** @brief Resolve a local IPv4 address within one network.

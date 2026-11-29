@@ -21,7 +21,7 @@ subprocess.run(["clang", "-std=c11", "-g", "-O1", "-DCONFIG_SWAP",
                 "tools/tests/ipv6_vector_test.c", "tools/tests/ipv6_vector_stubs.c",
                 "kernel/syscall/io/vector.c", "kernel/syscall/ipc/socket.c",
                 "kernel/sched/user_namespace.c",
-                "net/namespace/namespace.c",
+                "net/namespace/namespace.c", "net/ipv6/state.c",
                 "kernel/syscall/fs/lookup_state.c", "-o", str(binary)], cwd=root, check=True)
 subprocess.run([str(binary)], cwd=root, check=True, timeout=20)
 binary = out / "ipv6_tcp_test"

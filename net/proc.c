@@ -22,19 +22,20 @@ static uint32_t proc_ipv6_scope(uint32_t scope)
 }
 
 /** @brief Render a snapshot of the currently assigned IPv6 addresses.
+ * @param ns Borrowed network, NULL for the initial network.
  * @param s Output stream. @return Zero or a memory allocation error. */
-static int proc_ipv6_addresses(struct text_stream *s)
+static int proc_ipv6_addresses(struct net_namespace *ns, struct text_stream *s)
 {
-    uint32_t count=net_ipv6_addresses(NULL,0);
+    uint32_t count=net_ipv6_addresses(ns, NULL,0);
     if (!count) return 0;
     if (count > UINT32_MAX / sizeof(struct net_ipv6_address)) return -LINUX_ENOMEM;
     struct net_ipv6_address *entries=kernel_malloc((size_t)count*sizeof(*entries));
     if (!entries) return -LINUX_ENOMEM;
-    if (net_ipv6_addresses(entries,count)>count) { kernel_free(entries); return -LINUX_EAGAIN; }
+    if (net_ipv6_addresses(ns, entries,count)>count) { kernel_free(entries); return -LINUX_EAGAIN; }
     for (uint32_t i=0;i<count;++i) {
         struct net_ipv6_address *a=&entries[i];
         char name[NET_IF_NAME_LEN];
-        if (!net_interface_name(NULL, a->ifindex,name)) continue;
+        if (!net_interface_name(ns, a->ifindex,name)) continue;
         proc_ipv6(s,&a->address); text_string(s," "); text_hex(s,a->ifindex,2);
         text_string(s," "); text_hex(s,a->prefix_length,2);
         text_string(s," "); text_hex(s,proc_ipv6_scope(a->scope),2);
@@ -45,20 +46,21 @@ static int proc_ipv6_addresses(struct text_stream *s)
 }
 
 /** @brief Render the current IPv6 routes in Linux's hexadecimal proc format.
+ * @param ns Borrowed network, NULL for the initial network.
  * @param s Output stream. @return Zero or a memory allocation error. */
-static int proc_ipv6_routes(struct text_stream *s)
+static int proc_ipv6_routes(struct net_namespace *ns, struct text_stream *s)
 {
-    uint32_t count=net_ipv6_routes(NULL,0);
+    uint32_t count=net_ipv6_routes(ns, NULL,0);
     if (!count) return 0;
     if (count > UINT32_MAX / sizeof(struct net_ipv6_route)) return -LINUX_ENOMEM;
     struct net_ipv6_route *entries=kernel_malloc((size_t)count*sizeof(*entries));
     if (!entries) return -LINUX_ENOMEM;
-    if (net_ipv6_routes(entries,count)>count) { kernel_free(entries); return -LINUX_EAGAIN; }
+    if (net_ipv6_routes(ns, entries,count)>count) { kernel_free(entries); return -LINUX_EAGAIN; }
     static const struct in6_addr zero;
     for (uint32_t i=0;i<count;++i) {
         struct net_ipv6_route *r=&entries[i];
         char name[NET_IF_NAME_LEN];
-        if (!net_interface_name(NULL, r->ifindex,name)) continue;
+        if (!net_interface_name(ns, r->ifindex,name)) continue;
         proc_ipv6(s,&r->destination); text_string(s," "); text_hex(s,r->prefix_length,2);
         text_string(s," "); proc_ipv6(s,&zero); text_string(s," 00 ");
         proc_ipv6(s,&r->gateway); text_string(s," "); text_hex(s,r->metric,8);
@@ -84,9 +86,9 @@ int net_proc_emit(struct text_stream *s, const char *leaf)
     struct task *task = sched_current_task();
     struct net_namespace *ns = task ? task->net_ns : NULL;
     if (!__builtin_strcmp(leaf, "if_inet6"))
-        return ns ? 0 : proc_ipv6_addresses(s);
+        return proc_ipv6_addresses(ns, s);
     if (!__builtin_strcmp(leaf, "ipv6_route"))
-        return ns ? 0 : proc_ipv6_routes(s);
+        return proc_ipv6_routes(ns, s);
     if (!__builtin_strcmp(leaf, "tcp6") || !__builtin_strcmp(leaf, "udp6") ||
         !__builtin_strcmp(leaf, "raw6")) {
         if (!ns) net_ipv6_transport_proc_emit(s,leaf);

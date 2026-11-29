@@ -1,6 +1,7 @@
 #include <reliefnt/kernel_file.h>
 #include <reliefnt/socket_usercopy.h>
 #include <reliefnt/net_ipv6.h>
+#include <reliefnt/net_namespace.h>
 #include <linux/ipv6_route.h>
 #include "../internal.h"
 
@@ -450,19 +451,20 @@ void net_device_info(uint32_t *flags, uint64_t *mac_value, uint32_t *local_ip)
 }
 
 /** @brief Apply Linux IPv6 address and route ioctls for an IPv6 socket.
+ * @param ns Borrowed socket network, NULL for the initial network.
  * @param request Supported address or route mutation command.
  * @param address User pointer to a native in6_ifreq or in6_rtmsg.
  * @return Zero or negative errno. The current task must hold CAP_NET_ADMIN;
  * imported bytes are owned locally and no user reference crosses a wait.
- * The shared network namespace is owned by the initial user namespace.
+ * Authority is checked against the creating network's user namespace.
  */
-int net_ipv6_interface_ioctl(uint32_t request, uint64_t address)
+int net_ipv6_interface_ioctl(struct net_namespace *ns, uint32_t request, uint64_t address)
 {
     struct task *task = sched_current_task();
     if (request != SIOCSIFADDR && request != SIOCDIFADDR &&
         request != SIOCADDRT && request != SIOCDELRT)
-        return net_interface_ioctl(NULL, request, address);
-    if (!task || !(task_initial_capabilities(task) & (1ULL << CAP_NET_ADMIN))) return -LINUX_EPERM;
+        return net_interface_ioctl(ns, request, address);
+    if (!task || !task_ns_capable(task, ns ? ns->user_ns : NULL, CAP_NET_ADMIN)) return -LINUX_EPERM;
     if (request == SIOCSIFADDR || request == SIOCDIFADDR) {
         struct in6_ifreq input;
         int rc = socket_user_import(task, address, &input, sizeof(input));
@@ -477,7 +479,7 @@ int net_ipv6_interface_ioctl(uint32_t request, uint64_t address)
         else if (!__builtin_memcmp(entry.address.s6_addr,
                     (const uint8_t[16]){0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1},16))
             entry.scope = 254;
-        return net_ipv6_address_update(&entry, request == SIOCDIFADDR);
+        return net_ipv6_address_update(ns, &entry, request == SIOCDIFADDR);
     }
     struct in6_rtmsg input;
     int rc = socket_user_import(task, address, &input, sizeof(input));
@@ -492,5 +494,5 @@ int net_ipv6_interface_ioctl(uint32_t request, uint64_t address)
     struct net_ipv6_route route = {.destination = input.rtmsg_dst, .gateway = input.rtmsg_gateway,
         .prefix_length = input.rtmsg_dst_len, .ifindex = (uint32_t)input.rtmsg_ifindex,
         .metric = input.rtmsg_metric, .flags = input.rtmsg_flags, .valid_until = UINT64_MAX};
-    return net_ipv6_route_update(&route, request == SIOCDELRT);
+    return net_ipv6_route_update(ns, &route, request == SIOCDELRT);
 }

@@ -1,5 +1,20 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Unreached host-fixture dependencies trap if invoked. */
+#include <reliefnt/types.h>
+
+struct net_namespace;
+struct in6_addr;
+struct net_ipv6_path;
+struct task_file;
+/** @brief Trap if the INET ioctl fixture reaches netlink interface control. */
+__attribute__((noreturn)) int task_netlink_ioctl(struct task_file *file,
+                                               uint32_t request, uint64_t address)
+{
+    (void)file;
+    (void)request;
+    (void)address;
+    __builtin_trap();
+}
 /** @brief Trap if the fixture reaches unmodeled console_log. */
 __attribute__((noreturn)) void console_log(void) { __builtin_trap(); }
 /** @brief Trap if the fixture reaches unmodeled copy_user_path. */
@@ -29,15 +44,48 @@ __attribute__((noreturn)) void netdev_poll(void) { __builtin_trap(); }
 /** @brief Trap if the ioctl-only fixture delivers a received packet frame. */
 __attribute__((noreturn)) void net_packet_input_on(void) { __builtin_trap(); }
 /** @brief Trap if the ioctl-only fixture delivers an IPv6 frame. */
-__attribute__((noreturn)) void net_ipv6_input_on(void) { __builtin_trap(); }
+__attribute__((noreturn)) void net_ipv6_input_on(struct net_namespace *ns, uint32_t ifindex,
+                                                const uint8_t *frame, uint32_t length)
+{
+    (void)ns;
+    (void)ifindex;
+    (void)frame;
+    (void)length;
+    __builtin_trap();
+}
 /** @brief Trap if the ioctl-only fixture runs IPv6 discovery maintenance. */
 __attribute__((noreturn)) void net_ipv6_poll(void) { __builtin_trap(); }
 /** @brief Trap if the ioctl-only fixture selects an IPv6 transport route. */
-__attribute__((noreturn)) void net_ipv6_route(void) { __builtin_trap(); }
+__attribute__((noreturn)) int net_ipv6_route(struct net_namespace *ns,
+                                           const struct in6_addr *destination, uint32_t scope,
+                                           const struct in6_addr *bound, struct net_ipv6_path *path)
+{
+    (void)ns;
+    (void)destination;
+    (void)scope;
+    (void)bound;
+    (void)path;
+    __builtin_trap();
+}
 /** @brief Trap if the ioctl-only fixture computes an IPv6 transport checksum. */
 __attribute__((noreturn)) void net_ipv6_checksum(void) { __builtin_trap(); }
 /** @brief Trap if the ioctl-only fixture transmits an IPv6 packet. */
-__attribute__((noreturn)) void net_ipv6_output(void) { __builtin_trap(); }
+__attribute__((noreturn)) int net_ipv6_output(struct net_namespace *ns,
+                                            const struct net_ipv6_path *path, uint8_t protocol,
+                                            const void *data, uint32_t length, int hops,
+                                            uint32_t flowinfo, bool dont_fragment, bool multicast_loop)
+{
+    (void)ns;
+    (void)path;
+    (void)protocol;
+    (void)data;
+    (void)length;
+    (void)hops;
+    (void)flowinfo;
+    (void)dont_fragment;
+    (void)multicast_loop;
+    __builtin_trap();
+}
 /** @brief Trap if the fixture reaches unmodeled net_udp_input. */
 __attribute__((noreturn)) void net_udp_input(void) { __builtin_trap(); }
 /** @brief Trap if the fixture reaches unmodeled sched_sleep_current_until. */
