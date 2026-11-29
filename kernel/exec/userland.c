@@ -568,7 +568,9 @@ static int userland_prepare_exec_credentials(struct task *next, const struct tas
  * execution transaction and loader serialization; pathname diagnostics never
  * reopen the image. Pending kernel launches use the ordinary shebang handler
  * after final credentials are set. Failed staging keeps all arguments, paths
- * and MM references cleanup-owned before any started-task publication.
+ * and MM references cleanup-owned before any started-task publication. Mapping
+ * EAGAIN in an armed exec retry scope is logged at DEBUG; terminal failures
+ * include their returned errno at ERROR.
  */
 static int userland_load_task_image_locked(struct task *task, struct task *old, const char *execfn)
 {
@@ -610,7 +612,9 @@ static int userland_load_task_image_locked(struct task *task, struct task *old, 
         if (ret < 0) return ret;
         ret = elf64_map_task_image(task, old ? old : task, image, &loaded);
         if (ret < 0) {
-            console_error("[reliefnt] failed to map executable %s\n", task->name);
+            console_log(old && old->lookup_scope.armed && ret == -EAGAIN ?
+                        CONSOLE_LOG_DEBUG : CONSOLE_LOG_ERROR,
+                        "[reliefnt] executable mapping path=%s result=%d\n", task->path, ret);
             return ret;
         }
         sched_task_mm(task)->program_break_base = loaded.program_break;
