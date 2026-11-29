@@ -17,6 +17,8 @@ static unsigned allocations;
 static long allocation_budget = -1;
 static unsigned pty_holds;
 static struct linux_timespec fixture_realtime = {100, 123456789};
+static bool netlink_credentials_fixture;
+static const struct ucred netlink_sender = {41, 1002, 3003};
 /* AF_UNIX cases must not cross into another socket family's backend. */
 int task_udp_recv(struct task_file *f, void *b, uint32_t n, uint32_t flags, uint64_t a, uint64_t l)
 { (void)f; (void)b; (void)n; (void)flags; (void)a; (void)l; abort(); }
@@ -54,13 +56,21 @@ int task_netlink_send(struct task_file *file, const void *data, uint32_t length,
 int task_netlink_recv(struct task_file *file, void *data, uint32_t length,
                       uint32_t flags, uint64_t address, uint64_t address_length)
 { (void)file; (void)data; (void)length; (void)flags; (void)address; (void)address_length; abort(); }
-/** @brief Fail if this UNIX fixture stages a netlink message. */
+/** @brief Supply one global sender snapshot for netlink syscall copyout tests. */
 int task_netlink_recv_staged(struct task_file *file, void *data, uint32_t length, uint32_t flags,
                              void *source, uint32_t *source_length, struct ucred *credentials)
-{ (void)file; (void)data; (void)length; (void)flags; (void)source; (void)source_length; (void)credentials; abort(); }
-/** @brief Fail if this UNIX fixture reads netlink credential configuration. */
+{
+    assert(netlink_credentials_fixture && file->kind == TASK_FILE_KIND_NETLINK);
+    assert(length && flags == (MSG_PEEK | MSG_TRUNC) && !source);
+    *(char *)data = 'n';
+    *source_length = 0;
+    assert(credentials);
+    *credentials = netlink_sender;
+    return 1;
+}
+/** @brief Enable credentials only for the explicit netlink copyout fixture. */
 bool task_netlink_passcred(const struct task_file *file)
-{ (void)file; abort(); }
+{ assert(netlink_credentials_fixture && file->kind == TASK_FILE_KIND_NETLINK); return true; }
 int net_socket_error(int32_t h, bool c) { (void)h; (void)c; abort(); }
 int net_socket_recv(struct reliefos_net_socket_io *r, uint32_t p) { (void)r; (void)p; abort(); }
 int net_socket_send(struct reliefos_net_socket_io *r, uint32_t p) { (void)r; (void)p; abort(); }
@@ -321,6 +331,133 @@ static void check_unix_stream_outq(void)
     puts("PASS AF_UNIX stream SIOCOUTQ: pending charge, peek, drain, EFAULT");
 }
 
+/** @brief Publish nonidentity UID/GID maps through the actual proc controls. */
+static struct user_namespace *socket_test_user_namespace(void)
+{
+    struct task root = {.cap_effective = UINT64_MAX};
+    struct user_namespace *ns = NULL;
+    struct user_namespace_file control;
+    uint32_t written;
+    assert(!user_namespace_create(&root, &ns));
+    const char *maps[] = {"0 1000 8\n", "0 3000 8\n"};
+    for (unsigned group = 0; group < 2; ++group) {
+        assert(!user_namespace_file_open(ns, &root, group ? USER_NAMESPACE_GID_MAP :
+            USER_NAMESPACE_UID_MAP, true, &control));
+        assert(!user_namespace_file_write(&control, &root, 0, maps[group], strlen(maps[group]), &written));
+        user_namespace_file_close(&control);
+    }
+    return ns;
+}
+
+/** @brief Exercise namespace credential inputs, queued snapshots and copyout. */
+static void check_namespace_credentials(void)
+{
+    assert(!allocations);
+    struct user_namespace *ns = socket_test_user_namespace();
+    current.user_ns = ns;
+    current.uid = 1000; current.euid = 1001; current.suid = 1002;
+    current.gid = 3000; current.egid = 3001; current.sgid = 3002;
+    const struct {
+        uint64_t caps;
+        struct ucred sent;
+        int error;
+        uint32_t uid, gid;
+    } cases[] = {
+        {0, {10, 0, 0}, 0, 1000, 3000},
+        {0, {10, 1, 1}, 0, 1001, 3001},
+        {0, {10, 2, 2}, 0, 1002, 3002},
+        {0, {10, 3, 0}, -LINUX_EPERM},
+        {0, {10, 0, 3}, -LINUX_EPERM},
+        {1ULL << CAP_SETUID, {10, 3, 0}, 0, 1003, 3000},
+        {1ULL << CAP_SETGID, {10, 0, 3}, 0, 1000, 3003},
+        {1ULL << CAP_SETUID, {10, 0, 3}, -LINUX_EPERM},
+        {1ULL << CAP_SETGID, {10, 3, 0}, -LINUX_EPERM},
+        {UINT64_MAX, {11, 0, 0}, -LINUX_EPERM},
+        {UINT64_MAX, {10, 8, 0}, -LINUX_EINVAL},
+        {UINT64_MAX, {10, 0, 8}, -LINUX_EINVAL},
+        {UINT64_MAX, {10, UINT32_MAX, 0}, -LINUX_EINVAL},
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        unsigned char control[CMSG_SPACE(sizeof(struct ucred))] = {0};
+        struct cmsghdr *header = (void *)control;
+        *header = (struct cmsghdr){CMSG_LEN(sizeof(struct ucred)), SOL_SOCKET, SCM_CREDENTIALS};
+        memcpy(CMSG_DATA(header), &cases[i].sent, sizeof(struct ucred));
+        struct msghdr message = {.msg_control = control, .msg_controllen = sizeof(control)};
+        struct unix_rights *rights = NULL;
+        struct ucred credentials;
+        bool explicit;
+        current.cap_effective = cases[i].caps;
+        assert(unix_message_rights(&current, &message, &rights, &credentials, &explicit) == cases[i].error);
+        assert(!rights && allocations == 3);
+        if (!cases[i].error)
+            assert(explicit && credentials.pid == 10 && credentials.uid == cases[i].uid &&
+                   credentials.gid == cases[i].gid);
+    }
+    peers[0].type = peers[1].type = SOCK_DGRAM;
+    peers[1].passcred = 1;
+    current.cap_effective = 0;
+    const struct ucred sent[] = {{10, 1002, 3003}, {10, 9000, 9001}};
+    for (unsigned i = 0; i < 2; ++i) {
+        assert(unix_send_packet(&endpoints[0], &peers[1], "c", 1, 0, &sent[i]) == 1);
+        for (unsigned peek = 0; peek < 3; ++peek) {
+            char byte;
+            unsigned char control[CMSG_SPACE(sizeof(struct ucred))] = {0};
+            struct iovec vector = {&byte, 1};
+            struct mmsghdr message = {.msg_hdr = {.msg_iov = &vector, .msg_iovlen = 1,
+                .msg_control = control, .msg_controllen = sizeof(control)}};
+            current.user_ns = peek == 2 ? NULL : ns;
+            assert(batch(true, &message, 1, peek == 2 ? 0 : MSG_PEEK) == 1 && byte == 'c');
+            struct cmsghdr *header = CMSG_FIRSTHDR(&message.msg_hdr);
+            struct ucred credentials;
+            assert(header && header->cmsg_type == SCM_CREDENTIALS);
+            memcpy(&credentials, CMSG_DATA(header), sizeof(credentials));
+            assert(credentials.pid == 10);
+            assert(credentials.uid == (peek == 2 ? sent[i].uid : i ? 65534u : 2u));
+            assert(credentials.gid == (peek == 2 ? sent[i].gid : i ? 65534u : 3u));
+        }
+    }
+    current.user_ns = ns;
+    peers[0].peer_credentials = sent[0];
+    struct ucred peer;
+    socklen_t size = sizeof(peer);
+    assert(!unix_socket_option(&peers[0], false, SOL_SOCKET, SO_PEERCRED,
+                              (uintptr_t)&peer, (uintptr_t)&size));
+    assert(peer.pid == 10 && peer.uid == 2 && peer.gid == 3);
+    assert(peers[0].peer_credentials.uid == 1002 && peers[0].peer_credentials.gid == 3003);
+    peers[0].peer_credentials = sent[1];
+    assert(!unix_socket_option(&peers[0], false, SOL_SOCKET, SO_PEERCRED,
+                              (uintptr_t)&peer, (uintptr_t)&size));
+    assert(peer.uid == 65534 && peer.gid == 65534);
+    peers[0].peer_credentials = (struct ucred){0, UINT32_MAX, UINT32_MAX};
+    assert(!unix_socket_option(&peers[0], false, SOL_SOCKET, SO_PEERCRED,
+                              (uintptr_t)&peer, (uintptr_t)&size));
+    assert(!peer.pid && peer.uid == UINT32_MAX && peer.gid == UINT32_MAX);
+
+    netlink_credentials_fixture = true;
+    struct task_file netlink = {.kind = TASK_FILE_KIND_NETLINK};
+    for (unsigned capacity = 0; capacity <= CMSG_SPACE(sizeof(struct ucred)); capacity += 4) {
+        char byte;
+        unsigned char control[CMSG_SPACE(sizeof(struct ucred))] = {0};
+        struct iovec vector = {&byte, 1};
+        struct msghdr message = {.msg_iov = &vector, .msg_iovlen = 1,
+            .msg_control = control, .msg_controllen = capacity};
+        struct socket_message_result result = {0};
+        assert(inet_message(&netlink, (uintptr_t)&message, message, MSG_PEEK, true, 1, &result) == 1);
+        assert(byte == 'n' && !!(result.flags & MSG_CTRUNC) == (capacity < CMSG_LEN(sizeof(struct ucred))));
+        if (capacity >= CMSG_LEN(0)) {
+            struct ucred expected = {41, 2, 3};
+            unsigned copied = capacity - CMSG_LEN(0);
+            if (copied > sizeof(expected)) copied = sizeof(expected);
+            assert(!memcmp(CMSG_DATA((struct cmsghdr *)(void *)control), &expected, copied));
+        }
+    }
+    netlink_credentials_fixture = false;
+    current.user_ns = NULL;
+    user_namespace_put(ns);
+    assert(!allocations);
+    puts("PASS namespace socket credentials: input authority, overflow, PEEK snapshots, peer and netlink copyout");
+}
+
 int main(void)
 {
     current.kind = TASK_KIND_USER;
@@ -507,6 +644,7 @@ int main(void)
         assert(!held && !allocations);
     }
     check_unix_stream_outq();
+    check_namespace_credentials();
     puts("PASS actual Unix mmsg: packet boundaries, WAITFORONE, blocking resume, length faults, SCM_RIGHTS references/CLOEXEC");
     return 0;
 }

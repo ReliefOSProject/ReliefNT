@@ -155,5 +155,19 @@ UID/GID 全部转换为全局 ID。``UINT32_MAX`` 保留不修改语义。任一
 只读挂载的原有错误优先级保留。实际 VFS 路径、内建设备及隐式终端采用同一
 身份转换规则，现有 DAC 和 set-ID 清除规则继续生效。
 
+socket 凭据
+===========
+
+AF_UNIX 的 ``SCM_CREDENTIALS`` 将发送者空间的 UID/GID 输入转换为全局 ID。
+未映射的输入返回 ``EINVAL``。与真实、有效及保存身份均不匹配的 UID/GID，
+分别要求当前用户空间的 ``CAP_SETUID`` 和 ``CAP_SETGID``。PID 使用全局编号，
+伪造其他 PID 要求初始用户空间的 ``CAP_SYS_ADMIN``。
+
+UNIX 消息、流凭据、对端缓存及等待用户页的阶段状态保存全局身份。最终输出
+``SCM_CREDENTIALS``、``SO_PEERCRED`` 和 netlink ``SO_PASSCRED`` 时，按接收者
+用户空间转换 UID/GID，未映射时输出 65534。``MSG_PEEK`` 和输出重试保留原快照，
+截断控制消息也使用相同转换。``SO_PEERCRED`` 的无对端结果保留 PID 0 与
+UID/GID ``UINT32_MAX``。
+
 内核内部提供空间分配与引用接口。当前用户态 ``CLONE_NEWUSER`` 创建接口返回
 ``EINVAL``。其余用户态 ID 边界、创建入口和用户空间句柄仍待接入。

@@ -136,8 +136,11 @@ int main(void)
     assert(!unix_socket_option(&peers[1],true,SOL_SOCKET,SO_TIMESTAMP_NEW,
                                (uintptr_t)&timestamp_enabled,sizeof(timestamp_enabled)));
     peers[1].passcred=1;
+    struct user_namespace *credential_ns=socket_test_user_namespace();
+    current.uid=1002;current.gid=3003;
     fixture_realtime=(struct linux_timespec){200,456789123};
     send_one(0x55);
+    current.user_ns=credential_ns;
     memset(control,0,sizeof(control));
     vector=(struct iovec){output,sizeof(output)};
     message=(struct msghdr){.msg_iov=&vector,.msg_iovlen=1,
@@ -147,6 +150,8 @@ int main(void)
     task_lookup_scope_begin(&current,&frame);readonly=(uintptr_t)control;contended=true;
     assert(task_socket_message(&current,&endpoints[1],(uintptr_t)&message,0,true,false,&result)==KERNEL_SYSCALL_SWAP_CONTENDED);
     assert(!peers[1].packet_count && owned_stage && passed.references==2);
+    assert(owned_stage->metadata.credentials.uid==1002 &&
+           owned_stage->metadata.credentials.gid==3003);
     timestamp_enabled=0;
     assert(!unix_socket_option(&peers[1],true,SOL_SOCKET,SO_TIMESTAMP_OLD,
                                (uintptr_t)&timestamp_enabled,sizeof(timestamp_enabled)));
@@ -160,9 +165,14 @@ int main(void)
     assert(stamp.tv_sec==200 && stamp.tv_usec==456789);
     item=CMSG_NXTHDR(&message,item);
     assert(item && item->cmsg_type==SCM_CREDENTIALS);
+    struct ucred credentials;
+    memcpy(&credentials,CMSG_DATA(item),sizeof(credentials));
+    assert(credentials.pid==10 && credentials.uid==2 && credentials.gid==3);
     item=CMSG_NXTHDR(&message,item);
     assert(item && item->cmsg_type==SCM_RIGHTS && current.files[0].description==&passed);
     clear_task_file(&current.files[0]);task_lookup_scope_cancel(&current);
+    current.user_ns=NULL;user_namespace_put(credential_ns);
+    current.uid=current.gid=100;
     assert(passed.references==1 && !owned_stage && !allocations && !pins);
 
     timestamp_enabled=1;

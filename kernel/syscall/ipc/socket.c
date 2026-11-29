@@ -9,6 +9,7 @@
 #include <reliefnt/netlink.h>
 #include <reliefnt/object.h>
 #include <reliefnt/sched.h>
+#include <reliefnt/user_namespace.h>
 #include <reliefnt/syscall.h>
 #include <reliefnt/syscall_internal.h>
 #include <reliefnt/usercopy.h>
@@ -1694,12 +1695,29 @@ static int unix_message_vectors(struct msghdr *message, uint64_t *total)
     return 0;
 }
 
+/** @brief Convert a global credential snapshot for one userspace copyout.
+ * @param task Receiving caller, nullable for the initial user namespace.
+ * @param credentials Global UID/GID snapshot, passed by value.
+ * @return Local UID/GID or overflow 65534, preserving the global PID.
+ * Queued, peer and retry-stage credentials retain their global identities.
+ */
+static struct ucred socket_user_credentials(const struct task *task,
+                                             struct ucred credentials)
+{
+    const struct user_namespace *ns = task ? task->user_ns : NULL;
+    credentials.uid = user_namespace_id_from_kernel_munged(ns, false, credentials.uid);
+    credentials.gid = user_namespace_id_from_kernel_munged(ns, true, credentials.gid);
+    return credentials;
+}
+
 /** @brief Parse one admitted UNIX ancillary buffer and retain each fd entry.
  * @param task Sender. @param message Original message metadata. @param out
- * Receives owned rights. @param credentials Receives supplied credentials.
+ * Receives owned rights. @param credentials Receives global supplied credentials.
  * @param explicit_credentials Reports a credentials record. @param kernel_control
  * Selects an already owned kernel snapshot. @return Zero or a negative errno.
- * Overriding global sender IDs or the PID requires initial user namespace capabilities.
+ * Sender-local UID/GID inputs require mappings and current-namespace authority
+ * to override real, effective or saved IDs. PID overrides require initial-scope
+ * CAP_SYS_ADMIN while PIDs use the global namespace.
  */
 static int unix_message_rights_common(struct task *task, const struct msghdr *message,
                                       struct unix_rights **out, struct ucred *credentials,
@@ -1728,14 +1746,16 @@ static int unix_message_rights_common(struct task *task, const struct msghdr *me
             if (header.cmsg_len != CMSG_LEN(sizeof(*credentials))) { result = -RELIEFOS_EINVAL; break; }
             for (unsigned i = 0; i < sizeof(*credentials); ++i)
                 ((uint8_t *)credentials)[i] = bytes[CMSG_LEN(0) + i];
+            credentials->uid = user_namespace_id_to_kernel(task->user_ns, false, credentials->uid);
+            credentials->gid = user_namespace_id_to_kernel(task->user_ns, true, credentials->gid);
             if (credentials->uid == UINT32_MAX || credentials->gid == UINT32_MAX) {
                 result = -RELIEFOS_EINVAL; break;
             }
             /* Linux v6.12 net/core/scm.c: each forged field requires its
              * own effective capability, including for an euid-zero sender. */
-            uint64_t capabilities = task_initial_capabilities(task);
+            uint64_t capabilities = task->cap_effective;
             if ((credentials->pid != (int32_t)sched_task_tgid(task) &&
-                 !(capabilities & (1ULL << CAP_SYS_ADMIN))) ||
+                 !(task_initial_capabilities(task) & (1ULL << CAP_SYS_ADMIN))) ||
                 (credentials->uid != task->uid && credentials->uid != task->euid &&
                  credentials->uid != task->suid && !(capabilities & (1ULL << CAP_SETUID))) ||
                 (credentials->gid != task->gid && credentials->gid != task->egid &&
@@ -2101,6 +2121,7 @@ static void socket_receive_finish(struct task *task,struct socket_send_stage *st
  * Accepted packet bytes and ancillary ownership survive contention; each
  * output data slice is prepared and copied once. Metadata/descriptor outputs
  * are pinned before descriptor installation so retries cannot duplicate it.
+ * Credential staging remains global and is mapped only into copyout bytes.
  */
 static int unix_recvmsg_staged(struct task *task,struct task_file *file,uint64_t user_msg,
                                uint64_t name_length_pointer,struct msghdr message,uint32_t flags,uint64_t total,
@@ -2223,8 +2244,9 @@ static int unix_recvmsg_staged(struct task *task,struct task_file *file,uint64_t
     control_bytes=timestamp_end;
     credential_start=(uint32_t)prepared.msg_controllen;
     if(stage->passcred) {
+        struct ucred credentials=socket_user_credentials(task,stage->metadata.credentials);
         credential_end=(uint32_t)unix_put_control(&prepared,capacity,SCM_CREDENTIALS,
-                                                  &stage->metadata.credentials,sizeof(stage->metadata.credentials));
+                                                  &credentials,sizeof(credentials));
         if(credential_end>control_bytes)control_bytes=credential_end;
     }
     uint64_t ancillary_used=prepared.msg_controllen;
@@ -2396,6 +2418,7 @@ int task_socket_signal_finish(struct task *task)
  * @param flags Linux receive flags. @param total Total vector capacity.
  * @param output Message flags output.
  * @return Bytes, negative errno, or a private wait marker.
+ * Credential copyout maps global snapshots into the caller's user namespace.
  */
 static int unix_recvmsg(struct task *task, struct task_file *file,
                         const struct msghdr *user_msg, struct msghdr message,
@@ -2489,9 +2512,11 @@ complete_message: ;
     if (socket && socket->timestamp_option && metadata.timestamp_valid)
         (void)unix_put_control(&message, capacity, socket->timestamp_option,
                                &metadata.timestamp, sizeof(metadata.timestamp));
-    if (passcred)
+    if (passcred) {
+        struct ucred credentials = socket_user_credentials(task, metadata.credentials);
         (void)unix_put_control(&message, capacity, SCM_CREDENTIALS,
-                               &metadata.credentials, sizeof(metadata.credentials));
+                               &credentials, sizeof(credentials));
+    }
     uint8_t *control = (uint8_t *)message.msg_control + message.msg_controllen;
     capacity -= message.msg_controllen;
     if (rights) {
@@ -2547,7 +2572,8 @@ complete_message: ;
  * @param output Captured input length and output flags.
  * @return Bytes processed, negative errno, or the internal blocking sentinel.
  * @note Netlink SO_PASSCRED reflects the sender metadata of the dequeued
- * datagram rather than the receiver, for both kernel and userspace events.
+ * datagram for both kernel and userspace events, mapping global UID/GID into
+ * the receiving caller's user namespace at final control-message copyout.
  */
 static int64_t inet_message(struct task_file *file, uint64_t user_header,
                             struct msghdr message, uint32_t flags, bool receiving,
@@ -2685,6 +2711,7 @@ static int64_t inet_message(struct task_file *file, uint64_t user_header,
         output->flags = datagram && (uint64_t)ret > size ? MSG_TRUNC : 0;
         uint64_t used = 0;
         if (netlink_passcred) {
+            struct ucred credentials = socket_user_credentials(sched_current_task(), netlink_credentials);
             const uint64_t available = message.msg_control ? message.msg_controllen : 0;
             if (available < CMSG_LEN(sizeof(netlink_credentials)))
                 output->flags |= MSG_CTRUNC;
@@ -2696,7 +2723,7 @@ static int64_t inet_message(struct task_file *file, uint64_t user_header,
                     .cmsg_len = CMSG_LEN(copy), .cmsg_level = SOL_SOCKET, .cmsg_type = SCM_CREDENTIALS,
                 };
                 __builtin_memcpy(message.msg_control, &header, sizeof(header));
-                __builtin_memcpy((uint8_t *)message.msg_control + CMSG_LEN(0), &netlink_credentials, copy);
+                __builtin_memcpy((uint8_t *)message.msg_control + CMSG_LEN(0), &credentials, copy);
                 used = CMSG_SPACE(copy) < available ? CMSG_SPACE(copy) : available;
             }
         }
@@ -3149,6 +3176,8 @@ static int64_t unix_socket_dispatch(uint64_t number, uint64_t a0, uint64_t a1,
  * SO_REUSEADDR records a boolean without changing name ownership or being
  * inherited by accepted sockets. Timestamp old/new options share enablement
  * and select the emitted control-message ABI.
+ * SO_PEERCRED maps a retained global snapshot into the caller's user namespace,
+ * preserving the absent-peer sentinel and the original cached credentials.
  */
 static int unix_socket_option(struct unix_socket *socket, bool setting, int level,
                                int option, uint64_t address, uint64_t length)
@@ -3205,6 +3234,7 @@ static int unix_socket_option(struct unix_socket *socket, bool setting, int leve
     if (level != SOL_SOCKET) return -LINUX_ENOPROTOOPT;
     int32_t value = 0;
     struct linux_timeval timeout = {0};
+    struct ucred peer_credentials = socket->peer_credentials;
     const void *data = &value;
     uint32_t size = sizeof(value);
     if(option==SO_ERROR) {
@@ -3213,7 +3243,12 @@ static int unix_socket_option(struct unix_socket *socket, bool setting, int leve
         if(prep==KERNEL_SYSCALL_SWAP_CONTENDED)return prep;
     }
     switch (option) {
-    case SO_PEERCRED: data = &socket->peer_credentials; size = sizeof(socket->peer_credentials); break;
+    case SO_PEERCRED:
+        if (peer_credentials.pid)
+            peer_credentials = socket_user_credentials(sched_current_task(), peer_credentials);
+        data = &peer_credentials;
+        size = sizeof(peer_credentials);
+        break;
     case SO_TYPE: value = (int32_t)socket->type; break;
     case SO_ERROR: value = socket->error; socket->error = 0; break;
     case SO_PASSCRED: value = (int32_t)socket->passcred; break;

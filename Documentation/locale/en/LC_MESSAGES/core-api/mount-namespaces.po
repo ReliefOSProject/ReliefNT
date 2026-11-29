@@ -327,3 +327,12 @@ msgstr ""
 "Internal allocation and reference interfaces are available. Userspace "
 "``CLONE_NEWUSER`` currently returns ``EINVAL``. Remaining userspace ID "
 "boundaries, creation entry points and user-namespace handles await integration."
+
+msgid "socket 凭据"
+msgstr "Socket credentials"
+
+msgid "AF_UNIX 的 ``SCM_CREDENTIALS`` 将发送者空间的 UID/GID 输入转换为全局 ID。 未映射的输入返回 ``EINVAL``。与真实、有效及保存身份均不匹配的 UID/GID， 分别要求当前用户空间的 ``CAP_SETUID`` 和 ``CAP_SETGID``。PID 使用全局编号， 伪造其他 PID 要求初始用户空间的 ``CAP_SYS_ADMIN``。"
+msgstr "AF_UNIX ``SCM_CREDENTIALS`` translates UID/GID inputs from the sender namespace to global IDs. Unmapped inputs return ``EINVAL``. A UID/GID that matches none of the real, effective or saved identities requires ``CAP_SETUID`` or ``CAP_SETGID``, respectively, in the current user namespace. PIDs use global numbering. Supplying another PID requires ``CAP_SYS_ADMIN`` in the initial user namespace."
+
+msgid "UNIX 消息、流凭据、对端缓存及等待用户页的阶段状态保存全局身份。最终输出 ``SCM_CREDENTIALS``、``SO_PEERCRED`` 和 netlink ``SO_PASSCRED`` 时，按接收者 用户空间转换 UID/GID，未映射时输出 65534。``MSG_PEEK`` 和输出重试保留原快照， 截断控制消息也使用相同转换。``SO_PEERCRED`` 的无对端结果保留 PID 0 与 UID/GID ``UINT32_MAX``。"
+msgstr "UNIX messages, stream credentials, peer caches and stages waiting for user pages retain global identities. Final ``SCM_CREDENTIALS``, ``SO_PEERCRED`` and netlink ``SO_PASSCRED`` output translates UID/GID into the receiver user namespace, reporting 65534 for unmapped IDs. ``MSG_PEEK`` and output retries preserve the original snapshot. Truncated control messages use the same translation. An absent peer retains PID 0 and UID/GID ``UINT32_MAX`` for ``SO_PEERCRED``."

@@ -1,4 +1,6 @@
 /* Unused fixture dependencies trap if reached. */
+/** @brief Fail if this INET-only fixture enters UNIX timestamp collection. */
+__attribute__((noreturn)) void time_clock_get(void) { __builtin_trap(); }
 __attribute__((noreturn)) void task_netlink_recv(void) { __builtin_trap(); }
 __attribute__((noreturn)) void task_netlink_recv_staged(void) { __builtin_trap(); }
 __attribute__((noreturn)) void task_netlink_send(void) { __builtin_trap(); }
