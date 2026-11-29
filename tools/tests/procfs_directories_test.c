@@ -5,10 +5,49 @@
 #include <stdlib.h>
 #include <linux/poll.h>
 #include "../../include/reliefnt/audio.h"
+#include <reliefnt/lock.h>
+#include <reliefnt/random.h>
 int sound_service_card_snapshot(uint32_t index, uint32_t *out_id,
                         struct audio_card_identity *identity)
 { (void)index; (void)out_id; (void)identity; return -2; }
 #include "../../fs/proc/procfs.c"
+
+static unsigned proc_entropy_calls;
+static bool proc_entropy_fails = true;
+
+/** @brief Model the bounded hardware entropy source used by proc boot_id.
+ * @param buffer Writable byte array. @param length Must be 16 bytes.
+ * @return Zero on success or negative EIO for the injected failure.
+ */
+int kernel_random_fill(void *buffer, size_t length)
+{
+    static const uint8_t sample[] = {0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+                                     0x35, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc};
+    assert(length == sizeof(sample));
+    ++proc_entropy_calls;
+    if (proc_entropy_fails) return -EIO;
+    memcpy(buffer, sample, length);
+    return 0;
+}
+
+/** @brief Model IRQ-safe spinlock acquisition in this single-threaded fixture.
+ * @param lock Unheld lock. @param flags Saved IRQ-state output.
+ */
+void kernel_spin_lock_irqsave(struct kernel_spinlock *lock, uint64_t *flags)
+{
+    assert(!lock->state);
+    lock->state = 1;
+    *flags = 0;
+}
+
+/** @brief Release a held fixture lock.
+ * @param lock Held lock. @param flags Previously saved IRQ state.
+ */
+void kernel_spin_unlock_irqrestore(struct kernel_spinlock *lock, uint64_t flags)
+{
+    assert(lock->state == 1 && !flags);
+    lock->state = 0;
+}
 #ifndef MEMORY_REPORTING_REAL_PRODUCERS
 /* Other proc tests model the separately linked memory reporting provider. */
 bool proc_memory_is_file(const char *name)
@@ -832,8 +871,73 @@ static void test_proc_mount_namespace_handles(void)
     puts("PASS proc namespace aliases, permissions, stable identity and PID reuse");
 }
 
+/** @brief Verify stable, read-only boot identity through independent proc mounts. */
+static void test_proc_boot_id(void)
+{
+    struct vfs_namespace ns[2] = {0};
+    struct vfs_path root[2] = {0}, boot_id[2] = {0};
+    unsigned before = proc_allocations;
+    for (unsigned i = 0; i < 2; ++i) {
+        struct vfs_mount *mount = NULL;
+        assert(!proc_create_vfs_mount(&mount));
+        assert(!vfs_namespace_init(&ns[i], mount));
+        vfs_mount_put(mount);
+        assert(!vfs_namespace_root(&ns[i], &root[i]));
+        assert(!vfs_path_lookup(&ns[i], &root[i], &root[i], "sys/kernel/random/boot_id", 0,
+                                &boot_id[i]));
+    }
+
+    struct vfs_path kernel = {0}, random = {0};
+    assert(!vfs_path_lookup(&ns[0], &root[0], &root[0], "sys/kernel", 0, &kernel));
+    assert(!vfs_path_lookup(&ns[0], &root[0], &kernel, "random", 0, &random));
+    struct reliefos_dir_entry entry;
+    bool found_random = false;
+    uint64_t cursor = 0;
+    int rc;
+    while ((rc = vfs_path_readdir(&kernel, &cursor, &entry)) > 0)
+        if (!strcmp(entry.name, "random"))
+            found_random = entry.type == RELIEFOS_FS_TYPE_DIR;
+    assert(!rc && found_random);
+    cursor = 0;
+    assert(vfs_path_readdir(&random, &cursor, &entry) == 1 &&
+           !strcmp(entry.name, "boot_id") && entry.type == RELIEFOS_FS_TYPE_FILE);
+    assert(!vfs_path_readdir(&random, &cursor, &entry));
+
+    struct linux_stat_abi st;
+    assert(!vfs_path_stat(&random, &st) && st.st_mode == (LINUX_S_IFDIR | 0555));
+    assert(!vfs_path_stat(&boot_id[0], &st) && st.st_mode == (LINUX_S_IFREG | 0444) &&
+           st.st_size == 0 && !st.st_uid && !st.st_gid);
+    assert(vfs_path_truncate(&boot_id[0], 0) == -EROFS);
+    const char expected[] = "01234567-89ab-4def-b510-32547698badc\n";
+    char text[sizeof(expected)] = {0};
+    uint32_t got = 0;
+    assert(!vfs_path_read(&boot_id[0], sizeof(expected) - 1, text, sizeof(text), &got) && !got);
+    assert(!proc_entropy_calls);
+    assert(vfs_path_read(&boot_id[0], 0, text, sizeof(text), &got) == -EIO && !got && !text[0]);
+    proc_entropy_fails = false;
+    assert(!vfs_path_read(&boot_id[0], 0, text, 7, &got) && got == 7);
+    assert(!vfs_path_read(&boot_id[0], 7, text + 7, sizeof(text) - 7, &got) &&
+           got == sizeof(expected) - 1 - 7);
+    assert(!memcmp(text, expected, sizeof(expected)));
+    proc_entropy_fails = true;
+    memset(text, 0, sizeof(text));
+    assert(!vfs_path_read(&boot_id[1], 0, text, sizeof(text), &got) && got == sizeof(expected) - 1);
+    assert(!memcmp(text, expected, sizeof(expected)) && proc_entropy_calls == 2);
+
+    vfs_path_put(&random);
+    vfs_path_put(&kernel);
+    for (unsigned i = 0; i < 2; ++i) {
+        vfs_path_put(&boot_id[i]);
+        vfs_path_put(&root[i]);
+        assert(!vfs_namespace_destroy(&ns[i]));
+    }
+    assert(proc_allocations == before);
+    puts("PASS proc boot_id lookups, UUID format, stable partial reads and entropy retry");
+}
+
 int main(void)
 {
+    test_proc_boot_id();
     test_proc_fd_metadata();
     test_proc_fd_object_link();
     test_proc_mount_objects();

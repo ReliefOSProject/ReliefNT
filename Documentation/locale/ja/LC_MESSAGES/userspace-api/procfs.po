@@ -265,6 +265,9 @@ msgstr "次のノードは現行カーネル方針の読み取り専用スナッ
 msgid "``/proc/sys/kernel/pid_max``：非零 32 位 PID 命名空间上限。"
 msgstr "``/proc/sys/kernel/pid_max``：非ゼロの 32 ビット PID 名前空間の上限。"
 
+msgid "``/proc/sys/kernel/random/boot_id``：本次启动的 UUID v4。格式为带连字符的小写十六进制字符串， 末尾带换行，同一次启动中的所有 proc 挂载读取相同值。首次有效读取由内核随机源生成； 随机源报错时返回原错误，后续读取可重试。"
+msgstr "``/proc/sys/kernel/random/boot_id``：今回の起動を表す UUID v4 です。ハイフン付きの小文字の十六進数で、末尾に改行があります。同じ起動中はすべての proc マウントから同じ値を読み取れます。最初の読み取りが成功した時点でカーネルの乱数源から生成します。乱数源のエラーはそのまま返され、後続の読み取りで再試行できます。"
+
 msgid "``/proc/sys/fs/nr_open``：描述符实现上限。"
 msgstr "``/proc/sys/fs/nr_open``：記述子の実装上の上限。"
 

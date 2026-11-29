@@ -16,7 +16,9 @@
 #include <reliefnt/inventory.h>
 #include <reliefnt/text_stream.h>
 #include <reliefnt/lock_profile.h>
+#include <reliefnt/lock.h>
 #include <reliefnt/permissions.h>
+#include <reliefnt/random.h>
 #include <reliefnt/cgroup.h>
 #include <reliefnt/nsfs.h>
 #include <reliefnt/pty.h>
@@ -30,6 +32,8 @@
 
 #define PROCFS_PATH_MAX RELIEFOS_FS_PATH_LEN
 #define PROCFS_CONTENT_MAX 1024u
+#define PROCFS_RANDOM_DIR "/proc/sys/kernel/random"
+#define PROCFS_BOOT_ID PROCFS_RANDOM_DIR "/boot_id"
 
 static int proc_text_eq(const char *a, const char *b)
 {
@@ -329,6 +333,50 @@ static int proc_fill_content(const char *path, char *buffer, uint32_t capacity)
         return 0;
     }
     return -2;
+}
+
+/**
+ * @brief Read one slice of the boot-wide UUID v4, shared by all proc mounts.
+ * @param offset Byte position including the final newline.
+ * @param buffer Kernel destination; may be NULL only if length is zero.
+ * @param length Writable byte capacity.
+ * @param out_read Optional byte count, already cleared by proc_read.
+ * @return Zero or a negative entropy-source error. The first successful
+ * nonempty read publishes the ID under an IRQ-safe lock for the rest of the boot.
+ */
+static int proc_boot_id_read(uint64_t offset, void *buffer, uint32_t length,
+                             uint32_t *out_read)
+{
+    enum { boot_id_text_length = sizeof("00000000-0000-0000-0000-000000000000\n") - 1 };
+    static struct kernel_spinlock lock = KERNEL_SPINLOCK_INIT;
+    static uint8_t boot_id[16];
+    static bool ready;
+    uint8_t bytes[sizeof(boot_id)];
+    uint64_t flags;
+    int rc = 0;
+
+    if (!length || offset >= boot_id_text_length) return 0;
+    kernel_spin_lock_irqsave(&lock, &flags);
+    if (!ready) {
+        rc = kernel_random_fill(boot_id, sizeof(boot_id));
+        if (!rc) {
+            boot_id[6] = (boot_id[6] & 0x0f) | 0x40; /* Version 4. */
+            boot_id[8] = (boot_id[8] & 0x3f) | 0x80; /* RFC UUID variant. */
+            ready = true;
+        }
+    }
+    if (!rc) __builtin_memcpy(bytes, boot_id, sizeof(bytes));
+    kernel_spin_unlock_irqrestore(&lock, flags);
+    if (rc) return rc;
+
+    struct text_stream stream = {.offset = offset, .buffer = buffer, .capacity = length};
+    for (unsigned i = 0; i < sizeof(bytes); ++i) {
+        if (i == 4 || i == 6 || i == 8 || i == 10) text_string(&stream, "-");
+        text_hex(&stream, bytes[i], 2);
+    }
+    text_string(&stream, "\n");
+    if (out_read) *out_read = stream.written;
+    return 0;
 }
 
 /**
@@ -901,7 +949,7 @@ int proc_lookup(const char *path, struct storage_node *out)
     }
 #endif
     if (proc_text_eq(path, "/proc") || proc_text_eq(path, "/proc/sys") ||
-        proc_text_eq(path, "/proc/sys/kernel") ||
+        proc_text_eq(path, "/proc/sys/kernel") || proc_text_eq(path, PROCFS_RANDOM_DIR) ||
         proc_text_eq(path, "/proc/asound")
 #ifdef CONFIG_LOCK_STAT
         || proc_text_eq(path, "/proc/reliefnt")
@@ -938,7 +986,9 @@ int proc_lookup(const char *path, struct storage_node *out)
         return 0;
     }
 #endif
-    if (proc_memory_is_file(path) || proc_mount_view(path,NULL) || proc_text_eq(path,"/proc/cpuinfo") || proc_text_eq(path,"/proc/leonos-drivers")) {
+    if (proc_memory_is_file(path) || proc_mount_view(path,NULL) ||
+        proc_text_eq(path, PROCFS_BOOT_ID) || proc_text_eq(path,"/proc/cpuinfo") ||
+        proc_text_eq(path,"/proc/leonos-drivers")) {
         if (out) *out = (struct storage_node){
             .type = RELIEFOS_FS_TYPE_FILE, .flags = STORAGE_NODE_FLAG_PROC,
             .first_cluster = 0x50524f43u, .size = 0,
@@ -1051,7 +1101,8 @@ int proc_lookup(const char *path, struct storage_node *out)
  * @param out_read Optional caller-owned writable actual byte count.
  * @return Zero or negative errno, preserving backend failures. Execution-owned;
  * retains no caller memory and live generated views can change between reads.
- * A cgroup membership record reflects a single locked ancestry snapshot. */
+ * A cgroup membership record reflects a single locked ancestry snapshot;
+ * boot_id remains fixed throughout the boot. */
 int proc_read(const char *path, uint64_t offset, void *buffer, uint32_t length,
               uint32_t *out_read)
 {
@@ -1059,6 +1110,8 @@ int proc_read(const char *path, uint64_t offset, void *buffer, uint32_t length,
         *out_read = 0;
     if (!path || (!buffer && length))
         return -RELIEFOS_EINVAL;
+    if (proc_text_eq(path, PROCFS_BOOT_ID))
+        return proc_boot_id_read(offset, buffer, length, out_read);
     if (proc_extra_kind(path) == 1) {
         struct text_stream stream = {.offset = offset, .buffer = buffer, .capacity = length};
         int rc = proc_extra_emit(path, &stream);
@@ -1298,9 +1351,15 @@ int proc_readdir(const char *path, uint64_t *offset, struct reliefos_dir_entry *
         return 1;
     }
 #endif
+    if (proc_text_eq(path, PROCFS_RANDOM_DIR)) {
+        if (*offset) return 0;
+        *entry = (struct reliefos_dir_entry){.type = RELIEFOS_FS_TYPE_FILE, .name = "boot_id"};
+        *offset = 1;
+        return 1;
+    }
     if (proc_text_eq(path, "/proc/sys") || proc_text_eq(path, "/proc/sys/kernel")) {
         static const char *values[] = {"hostname", "domainname",  "ostype",      "osrelease",
-                                       "version",  "overflowuid", "overflowgid", "pid_max"
+                                       "version",  "overflowuid", "overflowgid", "pid_max", "random"
 #ifdef CONFIG_SECCOMP_FILTER
                                       , "seccomp"
 #endif
@@ -1309,7 +1368,7 @@ int proc_readdir(const char *path, uint64_t *offset, struct reliefos_dir_entry *
         if (*offset >= (parent ? 2 : sizeof(values) / sizeof(values[0])))
             return 0;
         const char *name = parent ? (*offset ? "fs" : "kernel") : values[*offset];
-        entry->type = parent || proc_text_eq(name, "seccomp")
+        entry->type = parent || proc_text_eq(name, "seccomp") || proc_text_eq(name, "random")
             ? RELIEFOS_FS_TYPE_DIR : RELIEFOS_FS_TYPE_FILE;
         proc_copy(entry->name, sizeof(entry->name), name);
         ++*offset;
