@@ -15,7 +15,7 @@ test-host-smoke:
 	 --suite acpi_pm_timer --suite apic_timer --suite cpu_accounting \
 	 --suite fat_async_read --suite fat_read_split \
 	 --suite squashfs --suite squashfs_boot \
-	 --suite linux_pty --suite mount_backend --suite mount_namespace_task --suite cgroup_scheduler \
+	 --suite linux_pty --suite linux_resources --suite mount_backend --suite mount_namespace_task --suite cgroup_scheduler \
 	 --suite linux_socket_batches --suite ipv6_control \
 	 --suite vdso_mapping --suite vdso_time
 

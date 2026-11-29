@@ -312,6 +312,20 @@ int main(void)
     assert(!strcmp(output, "2\t0\t18446744073709551615\n"));
     read_all("/proc/self/limits");
     assert(strstr(output, "Max open files"));
+    const char *realtime = strstr(output, "Max realtime priority");
+    unsigned long long realtime_soft, realtime_hard;
+    assert(realtime && sscanf(realtime, "Max realtime priority %llu %llu",
+                              &realtime_soft, &realtime_hard) == 2);
+    assert(realtime_soft == 0 && realtime_hard == 0);
+    current.limits.rtprio = (struct linux_rlimit64){23, 45};
+    extra_tasks[0] = (struct task){.pid = 100, .tgid = 42, .shared_limits = &current.limits};
+    visible_tasks = 2;
+    read_all("/proc/42/task/100/limits");
+    realtime = strstr(output, "Max realtime priority");
+    assert(realtime && sscanf(realtime, "Max realtime priority %llu %llu",
+                              &realtime_soft, &realtime_hard) == 2);
+    assert(realtime_soft == 23 && realtime_hard == 45);
+    visible_tasks = 1;
     current.proc_read_chars = 123;
     current.proc_write_calls = 3;
     current.proc_write_bytes = 4096;

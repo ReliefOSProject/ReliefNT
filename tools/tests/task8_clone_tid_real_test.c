@@ -45,14 +45,17 @@ static uint32_t child_word(struct task *task,uint64_t address)
  * @param shared Clone shares the parent's address space.
  * @param vfork Clone also blocks the parent until child completion.
  * @param child_cross Child TID crosses two independently COW pages.
+ * @param thread Clone joins the parent's thread group and shares limits.
  */
-static void run_case(bool shared,bool vfork,bool child_cross)
+static void run_case(bool shared,bool vfork,bool child_cross,bool thread)
 {
     struct sched_task_object parent_object={0},child_object={0};
     struct task *parent=&parent_object.task,*child=&child_object.task;
     task_zero(parent);task_zero(child);
     parent->pid=parent->tgid=801;parent->kind=TASK_KIND_USER;
     parent->state=TASK_RUNNING;parent->running_cpu=0;task_init_limits(parent);
+    assert(parent->limits.rtprio.rlim_cur==0 && parent->limits.rtprio.rlim_max==0);
+    parent->limits.rtprio=(struct linux_rlimit64){7,30};
     child->state=TASK_EXITED;child->running_cpu=SCHED_CPU_NONE;
     child->flags=TASK_FLAG_RESOURCES_RELEASED;
     struct task *entries[]={parent,child};tasks=entries;task_count=task_capacity=2;
@@ -75,6 +78,7 @@ static void run_case(bool shared,bool vfork,bool child_cross)
     uint64_t clone_flags=17|CLONE_PARENT_SETTID|CLONE_CHILD_SETTID;
     if(shared)clone_flags|=CLONE_VM;
     if(vfork)clone_flags|=CLONE_VFORK;
+    if(thread)clone_flags=(clone_flags & ~(uint64_t)CSIGNAL)|CLONE_SIGHAND|CLONE_THREAD;
     uint64_t irq;
     if(!shared) {
         for(int budget=0;budget<5;++budget) {
@@ -91,6 +95,10 @@ static void run_case(bool shared,bool vfork,bool child_cross)
     int64_t pid=syscall_clone_prepared(&parent->frame,clone_flags,0,parent_tid,child_tid,0);
     kernel_execution_unlock_irqrestore(irq);
     assert(pid>0 && child->pid==(uint32_t)pid && !writable_aliases);
+    assert(sched_task_limits(child)->rtprio.rlim_cur==7 &&
+           sched_task_limits(child)->rtprio.rlim_max==30);
+    sched_task_limits(child)->rtprio.rlim_cur=5;
+    assert(sched_task_limits(parent)->rtprio.rlim_cur==(thread ? 5u : 7u));
     uint32_t written;memcpy(&written,(void *)(uintptr_t)parent_tid,4);assert(written==(uint32_t)pid);
     assert(child_word(child,child_tid)==(uint32_t)pid);
     if(shared) {
@@ -121,6 +129,13 @@ static void run_case(bool shared,bool vfork,bool child_cross)
     }
     sched_task_fs_release(child);task_groups_release(child);
     syscall_release_task_files(child);
+    if(thread) {
+        assert(child->shared_limits==parent->shared_limits && parent->shared_limits->references==2);
+        task_release_limits(child);task_release_limits(parent);
+        assert(child->shared_sighand==parent->shared_sighand && parent->shared_sighand->references==2);
+        kernel_free(parent->shared_sighand);
+        child->shared_sighand=parent->shared_sighand=NULL;
+    }
     kernel_free(child->exec_argv);kernel_free(child->exec_envp);kernel_free(child->exec_data);
     sched_task_identity_detach(child);
     free(clone_tid_pair);clone_tid_pair=NULL;clone_tid_pair_bytes=0;
@@ -131,9 +146,10 @@ static void run_case(bool shared,bool vfork,bool child_cross)
 #ifndef TASK8_FIX3_DEVICE_FORK
 int main(void)
 {
-    run_case(false,false,false);run_case(false,false,true);
-    run_case(true,false,true);run_case(true,true,true);
-    puts("PASS actual clone scheduler and page tables: cross-page parent and child TIDs, COW, shared/vfork, OOM rollback");
+    run_case(false,false,false,false);run_case(false,false,true,false);
+    run_case(true,false,true,false);run_case(true,true,true,false);
+    run_case(true,false,true,true);
+    puts("PASS actual clone scheduler and page tables: cross-page TIDs, COW, shared/vfork, OOM rollback, RTPRIO inheritance and thread sharing");
     return 0;
 }
 #endif

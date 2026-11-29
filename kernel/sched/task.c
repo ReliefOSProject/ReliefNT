@@ -135,7 +135,8 @@ void task_release_limits(struct task *task)
 }
 
 /**
- * @brief Initialize native resource defaults without allocating shared limit state.
+ * @brief Initialize native resource defaults, including a zero realtime limit.
+ * Does not allocate shared limit state.
  * @param task Fresh task whose private limits receive memory-scaled defaults.
  */
 static void task_init_limits(struct task *task)
@@ -152,6 +153,8 @@ static void task_init_limits(struct task *task)
         /* INIT_RLIMITS includes CORE even when CONFIG_COREDUMP is disabled. */
         .core = {0, LINUX_RLIM_INFINITY},
         .fsize = {LINUX_RLIM_INFINITY, LINUX_RLIM_INFINITY},
+        /* Linux's initial realtime-priority limit is zero. */
+        .rtprio = {0, 0},
         /* Linux v6.14 resource.h MLOCK_LIMIT / INIT_RLIMITS. */
         .memlock = {8ULL * 1024ULL * 1024ULL, 8ULL * 1024ULL * 1024ULL},
         .as = {LINUX_RLIM_INFINITY, LINUX_RLIM_INFINITY},

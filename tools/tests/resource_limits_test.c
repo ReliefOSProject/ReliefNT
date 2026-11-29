@@ -34,6 +34,45 @@ int main(void)
     task_credentials_prepare(&caller, 1000, 100, 1000, 100, 7);
     assert(shared.nondumpable);
     caller = (struct task){0};
+    /* systemd RestrictRealtime queries and sets the process-wide RTPRIO limit. */
+    struct linux_rlimit64 realtime = {0, 0}, realtime_old;
+    assert(process_resource_limit(LINUX_SYS_GETRLIMIT, LINUX_RLIMIT_RTPRIO,
+        (uintptr_t)&realtime_old, 0, 0) == 0);
+    assert(realtime_old.rlim_cur == 0 && realtime_old.rlim_max == 0);
+    assert(process_resource_limit(LINUX_SYS_PRLIMIT64, 0, LINUX_RLIMIT_RTPRIO,
+        (uintptr_t)&realtime, 0) == 0);
+    realtime = (struct linux_rlimit64){20, 40};
+    assert(process_resource_limit(LINUX_SYS_SETRLIMIT, LINUX_RLIMIT_RTPRIO,
+        (uintptr_t)&realtime, 0, 0) == -LINUX_EPERM);
+    caller.cap_effective = 1ULL << CAP_SYS_RESOURCE;
+    assert(process_resource_limit(LINUX_SYS_SETRLIMIT, LINUX_RLIMIT_RTPRIO,
+        (uintptr_t)&realtime, 0, 0) == 0);
+    caller.cap_effective = 0;
+    target = caller;
+    target.shared_limits = &caller.limits;
+    realtime = (struct linux_rlimit64){15, 40};
+    assert(process_resource_limit(LINUX_SYS_PRLIMIT64, 7, LINUX_RLIMIT_RTPRIO,
+        (uintptr_t)&realtime, (uintptr_t)&realtime_old) == 0);
+    assert(realtime_old.rlim_cur == 20 && realtime_old.rlim_max == 40);
+    assert(process_resource_limit(LINUX_SYS_GETRLIMIT, LINUX_RLIMIT_RTPRIO,
+        (uintptr_t)&realtime_old, 0, 0) == 0);
+    assert(realtime_old.rlim_cur == 15 && realtime_old.rlim_max == 40);
+    realtime = (struct linux_rlimit64){41, 40};
+    assert(process_resource_limit(LINUX_SYS_SETRLIMIT, LINUX_RLIMIT_RTPRIO,
+        (uintptr_t)&realtime, 0, 0) == -LINUX_EINVAL);
+    realtime = (struct linux_rlimit64){16, 41};
+    assert(process_resource_limit(LINUX_SYS_SETRLIMIT, LINUX_RLIMIT_RTPRIO,
+        (uintptr_t)&realtime, 0, 0) == -LINUX_EPERM);
+    target.limits = *sched_task_limits(&caller);
+    target.shared_limits = NULL;
+    realtime = (struct linux_rlimit64){0, 0};
+    assert(process_resource_limit(LINUX_SYS_SETRLIMIT, LINUX_RLIMIT_RTPRIO,
+        (uintptr_t)&realtime, 0, 0) == 0);
+    assert(process_resource_limit(LINUX_SYS_PRLIMIT64, 7, LINUX_RLIMIT_RTPRIO,
+        0, (uintptr_t)&realtime_old) == 0);
+    assert(realtime_old.rlim_cur == 15 && realtime_old.rlim_max == 40);
+    caller = (struct task){0};
+    target = (struct task){0};
     struct linux_rlimit64 core = {0, 0}, core_old;
     assert(process_resource_limit(LINUX_SYS_GETRLIMIT, LINUX_RLIMIT_CORE,
         (uintptr_t)&core_old, 0, 0) == 0);
