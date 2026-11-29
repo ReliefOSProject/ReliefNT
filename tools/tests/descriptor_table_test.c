@@ -1329,6 +1329,37 @@ static void writer_namespace_close(struct vfs_namespace *ns,struct task *task,st
     vfs_path_put(&task->fs_paths.root);vfs_path_put(&task->fs_paths.cwd);vfs_path_put(root);
     assert(!vfs_namespace_destroy(ns) && !writer_path_pins);
 }
+
+/** @brief Let a caller detect O_PATH via F_GETFL without admitting I/O. */
+static void test_path_status_flags(void)
+{
+    struct task *task=calloc(1,sizeof(*task));assert(task);
+    task->limits.nofile.rlim_cur=64;descriptor_dispatch_task=task;
+    struct vfs_namespace ns={0};struct vfs_path root={0};
+    writer_namespace_open(&ns,task,&root);
+    const uint32_t status=LINUX_O_PATH|LINUX_O_DIRECTORY|LINUX_O_NOFOLLOW;
+    const uint32_t input=status|LINUX_O_CLOEXEC|LINUX_O_RDWR|LINUX_O_TRUNC|LINUX_O_NONBLOCK;
+    int fd=syscall_open_object(&ns,task,LINUX_AT_FDCWD,(uintptr_t)"/",input,0);
+    assert(fd>=0 && (task_file_for_fd(task,fd)->flags&TASK_FILE_FLAG_PATH));
+    assert(syscall_legacy_descriptors(LINUX_SYS_FCNTL,fd,LINUX_F_GETFL,0,0,0,0)==status);
+    assert(syscall_legacy_descriptors(LINUX_SYS_FCNTL,fd,LINUX_F_GETFD,0,0,0,0)==LINUX_FD_CLOEXEC);
+    int alias=syscall_legacy_descriptors(LINUX_SYS_FCNTL,fd,LINUX_F_DUPFD,0,0,0,0);
+    assert(alias>=0 && alias!=fd && !task_fd_descriptor_flags(task,alias));
+    task_discard_file_fd(task,fd);
+    assert(syscall_legacy_descriptors(LINUX_SYS_FCNTL,alias,LINUX_F_GETFL,0,0,0,0)==status);
+    assert(syscall_legacy_descriptors(LINUX_SYS_FCNTL,alias,LINUX_F_SETFL,LINUX_O_NONBLOCK,0,0,0)==-EBADF);
+    assert(syscall_ioctl_resolve_fd(task,alias)==-EBADF);
+    task_discard_file_fd(task,alias);
+
+    fd=syscall_open_object(&ns,task,LINUX_AT_FDCWD,(uintptr_t)"/",LINUX_O_PATH,0);
+    assert(fd>=0 && !task_fd_descriptor_flags(task,fd));
+    assert(syscall_legacy_descriptors(LINUX_SYS_FCNTL,fd,LINUX_F_GETFL,0,0,0,0)==LINUX_O_PATH);
+    task_discard_file_fd(task,fd);
+    writer_namespace_close(&ns,task,&root);
+    sched_task_file_release(task);descriptor_dispatch_task=NULL;free(task);
+    puts("PASS O_PATH status is observable via F_GETFL, survives dup, and denies F_SETFL/ioctl");
+}
+
 static void test_regular_inode_writer_ofd_lifetime(void)
 {
     struct task *task=calloc(1,sizeof(*task));assert(task);
@@ -1956,6 +1987,7 @@ static void test_epoll_open_file_description_lifetime(void)
     assert(epfd == 4);
     target->flags = TASK_FILE_FLAG_EPOLL | RELIEFOS_O_RDWR;
     target->aux = (uint64_t)(uintptr_t)epoll;
+    assert(syscall_legacy_descriptors(LINUX_SYS_FCNTL,epfd,LINUX_F_GETFL,0,0,0,0)==LINUX_O_RDWR);
     int duplicate = task_duplicate_file_fd(task, original, 5, 0);
     assert(duplicate == 5 && task_file_for_fd(task, duplicate) == task_file_for_fd(task, original));
 
@@ -3153,6 +3185,7 @@ int main(void)
     test_finit_preflight_before_allocation();
     test_finit_preflight_retires_other_io();
     test_regular_inode_writer_ofd_lifetime();
+    test_path_status_flags();
     test_nonblocking_drm_read_dispatch();
     test_audio_write_batch();
     kernel_objects_init();

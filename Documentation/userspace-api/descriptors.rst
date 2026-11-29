@@ -29,6 +29,10 @@ POSIX 元数据。共享实例已有挂载时，不同选项返回 ``EBUSY``。�
 utimensat(fd, NULL, times, 0) 更新该 fd 持有的 inode，改名或 unlink 不把它
 重定向到另一个同名文件；O_PATH 应拒绝。
 
+``fcntl(F_GETFL)`` 返回 ``O_PATH`` 以及打开时保留的 ``O_DIRECTORY`` 和
+``O_NOFOLLOW``，不包含由 ``F_GETFD`` 查询的 close-on-exec 标志。复制描述符
+保留同一打开状态；``F_SETFL`` 和 ``ioctl`` 对 ``O_PATH`` 描述符返回 ``EBADF``。
+
 Linux 请求值
 ============
 
