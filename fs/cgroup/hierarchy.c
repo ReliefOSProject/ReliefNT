@@ -3,8 +3,10 @@
 #include <reliefnt/deferred.h>
 #include <reliefnt/heap.h>
 #include <reliefnt/mount.h>
+#include <reliefnt/proc_stats.h>
 #include <reliefnt/sched.h>
 #include <reliefnt/text_stream.h>
+#include <reliefnt/time.h>
 #include <linux/errno.h>
 
 #define CGROUP_INDEX_BUCKETS 256u
@@ -174,7 +176,18 @@ void cgroup2_fork_commit(struct task *child, const struct task *parent)
     adjust_locked(g, NULL, 1, 1);
 }
 
-/** @brief Separate live population from the PID charge of a waitable zombie. */
+/** @copydoc cgroup2_account_cpu */
+void cgroup2_account_cpu(const struct task *task, uint64_t ticks, bool kernel)
+{
+    const uint64_t usec_per_tick = 1000000ULL / RELIEFNT_TICK_HZ;
+    uint64_t usec = ticks > UINT64_MAX / usec_per_tick ? UINT64_MAX : ticks * usec_per_tick;
+    for (struct cgroup *g = task->cgroup ? task->cgroup : &cgroup_root; g; g = g->parent) {
+        uint64_t *counter = kernel ? &g->cpu_system_usec : &g->cpu_user_usec;
+        *counter = usec > UINT64_MAX - *counter ? UINT64_MAX : *counter + usec;
+    }
+}
+
+/** @brief Separate live population from waitable and unretired CPU ownership. */
 void cgroup2_task_exit(struct task *task)
 {
     if (!task->cgroup) return;
@@ -182,11 +195,11 @@ void cgroup2_task_exit(struct task *task)
     if (!(task->flags & TASK_FLAG_WAITABLE_CHILD) || !task->parent_pid) cgroup2_task_reap(task);
 }
 
-/** @brief Release an exiting thread's or reaped zombie's charge without VFS I/O. */
+/** @copydoc cgroup2_task_reap */
 void cgroup2_task_reap(struct task *task)
 {
     struct cgroup *g = task->cgroup;
-    if (!g) return;
+    if (!g || task->running_cpu != UINT32_MAX) return;
     task->cgroup = NULL;
     adjust_locked(g, NULL, -1, 0);
     cgroup_put_locked(g);
@@ -213,6 +226,7 @@ static struct cgroup *common_ancestor(struct cgroup *a, struct cgroup *b)
  * @return Zero or negative errno before changing membership; caller holds
  * both execution ownership and scheduler_lock.
  * An exited leader with surviving threads still identifies that process.
+ * Settles all CPUs before changing the first member's accounting ownership.
  * Migration may exceed a limit; subsequent fork admission enforces it. */
 int cgroup_move_locked(struct cgroup *destination, uint32_t pid, const struct fs_access_cred *cred)
 {
@@ -234,6 +248,7 @@ int cgroup_move_locked(struct cgroup *destination, uint32_t pid, const struct fs
             int rc = cgroup_procs_may_write(ancestor, cred);
             if (rc) return rc;
             if (destination == old) return 0;
+            sched_cpu_accounting_sync_locked();
         }
         if (task->cgroup) cgroup_put_locked(task->cgroup);
         task->cgroup = destination->parent ? destination : NULL;

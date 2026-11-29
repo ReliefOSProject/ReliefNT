@@ -607,7 +607,8 @@ void task_zero(struct task *task);
 
 void cpu_accounting_settle(uint32_t cpu);
 
-void cpu_accounting_sync(void);
+/** @copydoc sched_cpu_accounting_sync_locked */
+void sched_cpu_accounting_sync_locked(void);
 
 /** @brief Transfer a recycled nonleader's CPU time to its published leader.
  * @param task Borrowed fully retired task, or NULL. Its counters are consumed.

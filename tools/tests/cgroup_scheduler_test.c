@@ -89,7 +89,7 @@ static struct vfs_path make_group(const struct vfs_path *parent, const char *nam
 static void control(const struct vfs_path *group, const char *name, const char *text, bool write)
 {
     struct vfs_path path;
-    char bytes[64];
+    char bytes[128];
     uint32_t count = 0;
     assert(!vfs_path_lookup_child(group, name, &path));
     struct storage_node node = *vfs_path_node(&path);
@@ -108,6 +108,104 @@ static void membership(const struct task *task, const char *expected)
     struct text_stream text = {.buffer = bytes, .capacity = sizeof(bytes)};
     cgroup2_proc_emit(task, &text);
     assert(text.written == strlen(expected) && !memcmp(bytes, expected, text.written));
+}
+
+/** @brief Check exact hierarchical CPU microseconds through the real VFS reader. */
+static void cpu_stat(const struct vfs_path *group, uint64_t user, uint64_t system)
+{
+    char expected[128];
+    snprintf(expected, sizeof(expected), "usage_usec %llu\nuser_usec %llu\nsystem_usec %llu\n",
+             (unsigned long long)(user + system), (unsigned long long)user,
+             (unsigned long long)system);
+    control(group, "cpu.stat", expected, false);
+}
+
+/** @brief Exercise SMP settlement, migration, exit tails and retained ancestor history. */
+static void check_cpu_accounting(const struct vfs_path *root, struct task *actor)
+{
+    fixture_online_cpus = 2;
+    struct vfs_path parent = make_group(root, "cpu-jobs");
+    struct vfs_path left = make_group(&parent, "left");
+    struct vfs_path right = make_group(&parent, "right");
+    cpu_stat(root, 0, 0);
+    cpu_stat(&left, 0, 0);
+    control(&parent, "cgroup.controllers", "pids\n", false);
+    control(&parent, "cgroup.subtree_control", "+pids", true);
+    control(&left, "cgroup.procs", "0", true);
+    int64_t pid = sched_create_user_task("cpu-worker", RELIEFNT_USER_BASE, USER_STACK_TOP,
+                                        actor->pid, 0);
+    assert(pid > 0 && !sched_publish_user_task((uint32_t)pid));
+    struct task *child = sched_find((uint32_t)pid);
+    assert(child && !(child->flags & TASK_FLAG_WAITABLE_CHILD));
+    char number[16];
+    snprintf(number, sizeof(number), "%u", child->pid);
+    control(&right, "cgroup.procs", number, true);
+
+    sched_set_running(actor->pid);
+    sched_account_mode(false);
+    fixture_current_cpu = 1;
+    sched_set_running(child->pid);
+    sched_account_mode(false);
+    fixture_current_cpu = 0;
+    assert(actor->running_cpu == 0 && child->running_cpu == 1);
+    scheduler_ticks += 2;
+    cpu_stat(&left, 20000, 0);
+    cpu_stat(&right, 20000, 0);
+    cpu_stat(&parent, 40000, 0);
+    cpu_stat(root, 40000, 0);
+    cpu_stat(root, 40000, 0);
+
+    sched_account_mode(true);
+    scheduler_ticks += 3;
+    control(&left, "cgroup.procs", number, true);
+    cpu_stat(&left, 20000, 30000);
+    cpu_stat(&right, 50000, 0);
+    scheduler_ticks += 4;
+    cpu_stat(&left, 60000, 70000);
+    cpu_stat(&parent, 110000, 70000);
+    sched_account_mode(false);
+    actor->state = TASK_READY;
+    child->state = TASK_BLOCKED;
+    scheduler_ticks += 1;
+    cpu_stat(&left, 80000, 70000);
+    actor->state = TASK_RUNNING;
+    control(&right, "cgroup.procs", "0", true);
+
+    sched_exit(child->pid, 0);
+    assert(child->cgroup && child->running_cpu == 1);
+    control(&left, "cgroup.events", "populated 0\nfrozen 0\n", false);
+    control(&parent, "pids.current", "2\n", false);
+    assert(!left.mount->ops->remove_node(left.mount->context, &left, true));
+    scheduler_ticks += 2;
+    cpu_stat(&parent, 170000, 70000);
+    cpu_stat(&right, 70000, 0);
+    fixture_current_cpu = 1;
+    sched_quiesce_exited_current();
+    assert(child->running_cpu == SCHED_CPU_NONE && child->cgroup);
+    uint64_t flags;
+    kernel_execution_lock_irqsave(&flags);
+    sched_release_task_resources(child);
+    kernel_execution_unlock_irqrestore(flags);
+    fixture_current_cpu = 0;
+    assert(!child->cgroup && (child->flags & TASK_FLAG_RESOURCES_RELEASED));
+    control(&parent, "pids.current", "1\n", false);
+    cpu_stat(&parent, 170000, 70000);
+
+    control(root, "cgroup.procs", "0", true);
+    assert(!right.mount->ops->remove_node(right.mount->context, &right, true));
+    assert(!parent.mount->ops->remove_node(parent.mount->context, &parent, true));
+    vfs_path_put(&left);
+    vfs_path_put(&right);
+    vfs_path_put(&parent);
+    cgroup2_service(32);
+    scheduler_ticks += 3;
+    cpu_stat(root, 200000, 70000);
+    parent = make_group(root, "cpu-jobs");
+    cpu_stat(&parent, 0, 0);
+    cpu_stat(root, 200000, 70000);
+    assert(!parent.mount->ops->remove_node(parent.mount->context, &parent, true));
+    vfs_path_put(&parent);
+    puts("PASS cgroup2 CPU: SMP user/system, migration, retirement, idle and deleted history");
 }
 
 /** @brief Check fork, internal publication, exit and reap against a real hierarchy. */
@@ -196,10 +294,16 @@ int main(void)
     vfs_path_put(&worker);
     vfs_path_put(&caller);
     vfs_path_put(&parent);
+    check_cpu_accounting(&root, actor);
     vfs_path_put(&root);
     assert(!vfs_namespace_destroy(&ns));
     cgroup2_service(16);
     sched_exit(actor->pid, 0);
+    sched_quiesce_exited_current();
+    uint64_t flags;
+    kernel_execution_lock_irqsave(&flags);
+    sched_release_task_resources(actor);
+    kernel_execution_unlock_irqrestore(flags);
     for (uint32_t i = 0; i < task_count; ++i) {
         sched_task_identity_detach(tasks[i]);
         free(tasks[i]);

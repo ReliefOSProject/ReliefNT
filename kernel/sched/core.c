@@ -257,7 +257,7 @@ void sched_on_tick(void)
             if (tasks[i]->pid && (tasks[i]->state == TASK_RUNNING || tasks[i]->state == TASK_READY)) ++active;
         sched_load_update(scheduler_loads, active);
     }
-    cpu_accounting_sync();
+    sched_cpu_accounting_sync_locked();
     if (scheduler_ticks >= scheduler_next_wake_tick) {
         scheduler_next_wake_tick = UINT64_MAX;
         for (uint32_t i = 0; i < task_count; ++i) {

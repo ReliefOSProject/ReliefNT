@@ -764,6 +764,7 @@ static void sched_release_task_signals(struct task *task)
  * CLONE_FS paths retire only at the final shared holder. Backend cleanup can
  * perform I/O, so the caller must not hold scheduler_lock across this call.
  * Successful release invalidates bounded OOM holder eligibility snapshots.
+ * Nonwaitable tasks release their cgroup pin only after final CPU settlement.
  */
 void sched_release_task_resources(struct task *task)
 {
@@ -778,6 +779,14 @@ void sched_release_task_resources(struct task *task)
     if (!kernel_execution_is_outermost()) return;
     ((struct sched_task_object *)task)->fork_cow_reclaim = (struct fork_cow_reclaim_state){0};
 #endif
+    if (cgroup2_task_reap) {
+        uint64_t cgroup_flags;
+        kernel_spin_lock_irqsave(&scheduler_lock, &cgroup_flags);
+        if (!(task->flags & TASK_FLAG_WAITABLE_CHILD) || !task->parent_pid)
+            cgroup2_task_reap(task);
+        kernel_spin_unlock_irqrestore(&scheduler_lock, cgroup_flags);
+        if (cgroup2_kick) cgroup2_kick();
+    }
     storage_drain_task_io(task->pid);
 #ifdef CONFIG_SWAP
     if(memory_headroom_cancel)memory_headroom_cancel(task);

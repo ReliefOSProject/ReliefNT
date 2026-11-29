@@ -4,6 +4,7 @@
 #include <reliefnt/heap.h>
 #include <reliefnt/mount.h>
 #include <reliefnt/permissions.h>
+#include <reliefnt/proc_stats.h>
 #include <reliefnt/sched.h>
 #include <reliefnt/text_stream.h>
 #include <linux/errno.h>
@@ -33,7 +34,8 @@ static const struct cgroup_control {
     [CG_PROCS] = {"cgroup.procs", true}, [CG_THREADS] = {"cgroup.threads", false},
     [CG_CONTROLLERS] = {"cgroup.controllers", false}, [CG_SUBTREE] = {"cgroup.subtree_control", true},
     [CG_TYPE] = {"cgroup.type", false}, [CG_EVENTS] = {"cgroup.events", false},
-    [CG_STAT] = {"cgroup.stat", false}, [CG_PIDS_MAX] = {"pids.max", true},
+    [CG_STAT] = {"cgroup.stat", false}, [CG_CPU_STAT] = {"cpu.stat", false},
+    [CG_PIDS_MAX] = {"pids.max", true},
     [CG_PIDS_CURRENT] = {"pids.current", false}, [CG_PIDS_PEAK] = {"pids.peak", false},
     [CG_PIDS_EVENTS] = {"pids.events", false}, [CG_PIDS_LOCAL] = {"pids.events.local", false},
 };
@@ -453,7 +455,8 @@ static int cgroup_read_members(const struct cgroup *g, bool threads, struct text
     return 0;
 }
 
-/** @brief Render the stable Linux control names and a locked counter snapshot. */
+/** @brief Render controls under scheduler_lock, settling all CPUs for cpu.stat.
+ * Supports positional text slices without allocation or counter resets. */
 static int cgroup_read(void *context, const struct storage_node *node, uint64_t offset,
                        void *buffer, uint32_t capacity, uint32_t *read, uint64_t mount_flags)
 {
@@ -482,6 +485,14 @@ static int cgroup_read(void *context, const struct storage_node *node, uint64_t 
     case CG_STAT:
         text_string(&text, "nr_descendants "); text_unsigned(&text, g->descendants);
         text_string(&text, "\nnr_dying_descendants "); text_unsigned(&text, g->dying);
+        text_string(&text, "\n"); break;
+    case CG_CPU_STAT:
+        sched_cpu_accounting_sync_locked();
+        text_string(&text, "usage_usec ");
+        text_unsigned(&text, g->cpu_system_usec > UINT64_MAX - g->cpu_user_usec ? UINT64_MAX :
+                             g->cpu_user_usec + g->cpu_system_usec);
+        text_string(&text, "\nuser_usec "); text_unsigned(&text, g->cpu_user_usec);
+        text_string(&text, "\nsystem_usec "); text_unsigned(&text, g->cpu_system_usec);
         text_string(&text, "\n"); break;
     case CG_PIDS_MAX:
         if (g->limit == CGROUP_PIDS_UNLIMITED) text_string(&text, "max");

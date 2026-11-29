@@ -13,7 +13,7 @@
 
 enum cgroup_file {
     CG_DIR, CG_PROCS, CG_THREADS, CG_CONTROLLERS, CG_SUBTREE, CG_TYPE, CG_EVENTS, CG_STAT,
-    CG_PIDS_MAX, CG_PIDS_CURRENT, CG_PIDS_PEAK, CG_PIDS_EVENTS, CG_PIDS_LOCAL, CG_FILE_COUNT,
+    CG_CPU_STAT, CG_PIDS_MAX, CG_PIDS_CURRENT, CG_PIDS_PEAK, CG_PIDS_EVENTS, CG_PIDS_LOCAL, CG_FILE_COUNT,
 };
 
 struct cgroup_control_metadata;
@@ -25,6 +25,7 @@ struct fs_access_cred;
 struct cgroup {
     struct cgroup *parent, *children, *sibling, *index_next, *work_next;
     uint64_t refs, live, charged, limit, peak, events, local_events;
+    uint64_t cpu_user_usec, cpu_system_usec;
     uint32_t id, pids_epoch, descendants, dying;
     uint16_t path_length, depth, pending;
     bool linked, subtree_pids, queued;

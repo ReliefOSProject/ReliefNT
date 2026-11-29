@@ -126,6 +126,7 @@ void sched_exit(uint32_t pid, uint64_t code);
  * @brief Release a quiescent user's resources once and invalidate OOM snapshots.
  * @param task Execution-owned task, nullable. Running or released tasks remain
  * unchanged; caller must not hold scheduler_lock across resource teardown.
+ * Drops nonwaitable cgroup ownership after the CPU's final accounting settlement.
  */
 void sched_release_task_resources(struct task *task);
 /**

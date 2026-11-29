@@ -28,12 +28,20 @@ bool cgroup2_fork_allowed(const struct task *parent) __attribute__((weak));
  * @param child Fresh task with no charge. @param parent Borrowed parent or NULL.
  * Requires scheduler_lock and a successful admission in the same transaction. */
 void cgroup2_fork_commit(struct task *child, const struct task *parent) __attribute__((weak));
-/** @brief Remove a first-time exit from the population, retaining waitable charges.
+/** @brief Remove a first-time exit from the population, retaining unretired CPU ownership.
  * @param task Borrowed task immediately before exit under scheduler_lock. */
 void cgroup2_task_exit(struct task *task) __attribute__((weak));
-/** @brief Release a dead task's charge and group pin once, under scheduler_lock.
- * @param task Borrowed exited task that is no longer waitable. */
+/** @brief Release a dead task's charge and group pin after CPU retirement.
+ * @param task Borrowed exited task whose wait is being consumed or is not waitable.
+ * Caller holds scheduler_lock. An outstanding CPU reservation defers release. */
 void cgroup2_task_reap(struct task *task) __attribute__((weak));
+/** @brief Charge actual CPU ticks to a task's current group and all ancestors.
+ * @param task Borrowed CPU owner whose group pin survives through retirement.
+ * @param ticks Newly settled user or kernel ticks, never an absolute counter.
+ * @param kernel True for system time, false for user time.
+ * Caller holds scheduler_lock. Uses saturating microseconds without allocation,
+ * additional locks, I/O or reference transfer. Unassigned tasks charge the root. */
+void cgroup2_account_cpu(const struct task *task, uint64_t ticks, bool kernel) __attribute__((weak));
 /** @brief Request a worker turn if changes are pending; never under scheduler_lock. */
 void cgroup2_kick(void) __attribute__((weak));
 /** @brief Write a task's unified membership line, including deleted ancestry.
