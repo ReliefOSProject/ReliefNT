@@ -1367,6 +1367,7 @@
         "kernel/syscall/fs/locks.c",
         "tools/tests/task8_host_stubs/msg-signal-boundaries.c",
         "tools/tests/task8_host_stubs/no_prlimit_identity.c",
+        "kernel/sched/user_namespace.c",
         "-o",
         "{tmp}/msg-signal-candidate-2"
       ]
@@ -1396,6 +1397,7 @@
         "tools/tests/task8_msg_user_test.c",
         "kernel/syscall/fs/lookup_state.c",
         "tools/tests/task8_host_stubs/no_prlimit_identity.c",
+        "kernel/sched/user_namespace.c",
         "-o",
         "{tmp}/msg-user-rmid-unlinked-candidate-1"
       ]
@@ -1924,6 +1926,7 @@
         "tools/tests/task8_sem_user_test.c",
         "kernel/syscall/fs/lookup_state.c",
         "tools/tests/task8_host_stubs/no_prlimit_identity.c",
+        "kernel/sched/user_namespace.c",
         "-o",
         "{tmp}/sem-user-aperture-candidate-1"
       ]
@@ -1970,6 +1973,7 @@
         "-Wl,--gc-sections",
         "{tmp}/shm-user-candidate-1.o",
         "tools/tests/task8_host_stubs/shm-user-candidate-1-shm-user-candidate-1.stub.c",
+        "kernel/sched/user_namespace.c",
         "-o",
         "{tmp}/shm-user-candidate-1"
       ]

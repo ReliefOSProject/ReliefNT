@@ -12,6 +12,7 @@
 #include <linux/sched.h>
 #include <linux/capability.h>
 #include <linux/errno.h>
+#include "sysv_permissions.h"
 
 #define SEM_ID_SLOTS 32768u
 #define SEM_FAST_IO 256u
@@ -600,8 +601,12 @@ out:
     return error;
 }
 
-/** @brief Implement native semctl command, width, permission and copy ordering.
+/** @brief Implement native semctl with namespace-local identity input/output.
  * Administrative changes to the shared registry require initial user namespace CAP_SYS_ADMIN.
+ * @param task Execution-owned caller credentials and output address space.
+ * @param id Native ID or SEM_STAT slot. @param index Semaphore number.
+ * @param cmd Native command. @param arg Native value or user structure address.
+ * @return Native result, negative errno, or the swapped-page retry marker.
  */
 static int64_t sem_control(struct task *task, int32_t id, int32_t index, int32_t cmd, uint64_t arg)
 {
@@ -639,8 +644,8 @@ static int64_t sem_control(struct task *task, int32_t id, int32_t index, int32_t
         if (task->euid != p->uid && task->euid != p->cuid &&
             !(task_initial_capabilities(task) & (1ULL << CAP_SYS_ADMIN))) return -LINUX_EPERM;
         if (cmd == LINUX_IPC_RMID) { sem_remove(a); return 0; }
-        if (input.sem_perm.uid == UINT32_MAX || input.sem_perm.gid == UINT32_MAX) return -LINUX_EINVAL;
-        p->uid = input.sem_perm.uid; p->gid = input.sem_perm.gid; p->mode = input.sem_perm.mode & 0777;
+        int error = sysv_permissions_update(task, &input.sem_perm, p);
+        if (error) return error;
         a->stat.sem_ctime = sem_wall_time();
         return 0;
     }
@@ -648,6 +653,7 @@ static int64_t sem_control(struct task *task, int32_t id, int32_t index, int32_t
         cmd == LINUX_SETALL || cmd == LINUX_SETVAL ? 0222 : 0444)) return -LINUX_EACCES;
     if (stat) {
         struct linux_semid64_ds output = a->stat;
+        sysv_permissions_to_user(task, &output.sem_perm);
         output.sem_otime = a->values[0].otime;
         for (uint32_t i = 1; i < output.sem_nsems; ++i)
             if (a->values[i].otime > output.sem_otime) output.sem_otime = a->values[i].otime;

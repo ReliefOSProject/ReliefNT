@@ -12,6 +12,7 @@
 #include <linux/time.h>
 #include <linux/capability.h>
 #include <linux/errno.h>
+#include "sysv_permissions.h"
 
 #define MSG_ID_SLOTS 32768u
 
@@ -445,8 +446,12 @@ static void msg_remove(struct sysv_msg_queue *q)
     msg_put_queue(q);
 }
 
-/** @brief Implement native msgctl layouts, permissions, configuration and live accounting.
+/** @brief Implement native msgctl with namespace-local identity input/output.
  * The global queue's owner and capacity overrides use initial user namespace capabilities.
+ * @param task Execution-owned caller credentials and output address space.
+ * @param id Native ID or MSG_STAT slot. @param command Native command.
+ * @param buffer User control structure, ignored for IPC_RMID.
+ * @return Native result, negative errno, or the swapped-page retry marker.
  */
 static int64_t msg_control(struct task *task, int32_t id, int32_t command, uint64_t buffer)
 {
@@ -483,7 +488,9 @@ static int64_t msg_control(struct task *task, int32_t id, int32_t command, uint6
         int prep = msg_prepare_output(task, buffer, sizeof(q->stat));
         if (prep) return prep;
 #endif
-        int error = user_copy_to_task(task, buffer, &q->stat, sizeof(q->stat));
+        struct linux_msqid64_ds output = q->stat;
+        sysv_permissions_to_user(task, &output.msg_perm);
+        int error = user_copy_to_task(task, buffer, &output, sizeof(output));
         return error ? error : command == LINUX_IPC_STAT ? 0 : q->id;
     }
     struct linux_ipc64_perm *p = &q->stat.msg_perm;
@@ -493,8 +500,8 @@ static int64_t msg_control(struct task *task, int32_t id, int32_t command, uint6
     /* msgctl_down takes int even though the native input field is unsigned long. */
     int32_t bytes = (int32_t)input.msg_qbytes;
     if ((uint32_t)bytes > LINUX_MSGMNB && !(task_initial_capabilities(task) & (1ULL << CAP_SYS_RESOURCE))) return -LINUX_EPERM;
-    if (input.msg_perm.uid == UINT32_MAX || input.msg_perm.gid == UINT32_MAX) return -LINUX_EINVAL;
-    p->uid = input.msg_perm.uid; p->gid = input.msg_perm.gid; p->mode = input.msg_perm.mode & 0777;
+    int error = sysv_permissions_update(task, &input.msg_perm, p);
+    if (error) return error;
     q->stat.msg_qbytes = (uint64_t)(int64_t)bytes; q->stat.msg_ctime = msg_now();
     for (struct task_sysv_msg_state *w = q->receivers; w; w = w->next) msg_wake(w);
     msg_wake_senders(q);

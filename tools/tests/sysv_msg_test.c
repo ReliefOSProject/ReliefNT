@@ -45,6 +45,85 @@ static int64_t receive_msg(int q, void *msg, uint64_t size, int64_t type, uint32
 static int64_t control(int q, int cmd, void *data)
 { return syscall_sysv_msg(__NR_msgctl, q, cmd, (uintptr_t)data, 0, 0); }
 
+/** @brief Exercise real UID/GID maps at msgctl input and output boundaries. */
+static void check_namespace_permissions(void)
+{
+    struct task root = {.cap_effective = UINT64_MAX};
+    struct user_namespace *ns;
+    struct user_namespace_file file;
+    uint32_t written;
+    const char uid_map[] = "0 1000 8\n", gid_map[] = "40 100 8\n";
+    assert(!user_namespace_create(&root, &ns));
+    assert(!user_namespace_file_open(ns, &root, USER_NAMESPACE_UID_MAP, true, &file));
+    assert(!user_namespace_file_write(&file, &root, 0, uid_map, sizeof(uid_map) - 1, &written));
+    user_namespace_file_close(&file);
+    assert(!user_namespace_file_open(ns, &root, USER_NAMESPACE_GID_MAP, true, &file));
+    assert(!user_namespace_file_write(&file, &root, 0, gid_map, sizeof(gid_map) - 1, &written));
+    user_namespace_file_close(&file);
+    current = &tasks[0];
+    current->user_ns = ns;
+    current->euid = 1000;
+    current->egid = current->fsgid = 100;
+    current->cap_effective = UINT64_MAX;
+    int id = msgget(0, 0600);
+    assert(id >= 0);
+    struct linux_msqid64_ds output, input, before;
+    const int commands[] = {LINUX_IPC_STAT, LINUX_MSG_STAT, LINUX_MSG_STAT_ANY};
+    for (unsigned i = 0; i < 3; ++i) {
+        assert(control(i ? id & 32767 : id, commands[i], &output) == (i ? id : 0));
+        assert(output.msg_perm.uid == 0 && output.msg_perm.cuid == 0);
+        assert(output.msg_perm.gid == 40 && output.msg_perm.cgid == 40);
+    }
+    input = output;
+    input.msg_perm.uid = 2;
+    input.msg_perm.gid = 42;
+    input.msg_perm.cuid = input.msg_perm.cgid = UINT32_MAX;
+    input.msg_perm.mode = 04755;
+    input.msg_qbytes = 1024;
+    assert(!control(id, LINUX_IPC_SET, &input));
+    assert(!control(id, LINUX_IPC_STAT, &before));
+    assert(before.msg_perm.uid == 2 && before.msg_perm.gid == 42);
+    assert(before.msg_perm.cuid == 0 && before.msg_perm.cgid == 40);
+    assert(before.msg_perm.mode == 0755 && before.msg_qbytes == 1024);
+    current->user_ns = NULL;
+    assert(!control(id, LINUX_IPC_STAT, &output));
+    assert(output.msg_perm.uid == 1002 && output.msg_perm.gid == 102);
+    assert(output.msg_perm.cuid == 1000 && output.msg_perm.cgid == 100);
+    current->user_ns = ns;
+    const uint32_t invalid[] = {64, UINT32_MAX};
+    for (unsigned i = 0; i < 2; ++i) {
+        input = before;
+        input.msg_perm.uid = invalid[i];
+        input.msg_perm.gid = 43;
+        input.msg_perm.mode = 0;
+        input.msg_qbytes = 8;
+        assert(control(id, LINUX_IPC_SET, &input) == -LINUX_EINVAL);
+        assert(!control(id, LINUX_IPC_STAT, &output) && !memcmp(&before, &output, sizeof(output)));
+        input.msg_perm.uid = 3;
+        input.msg_perm.gid = invalid[i];
+        assert(control(id, LINUX_IPC_SET, &input) == -LINUX_EINVAL);
+        assert(!control(id, LINUX_IPC_STAT, &output) && !memcmp(&before, &output, sizeof(output)));
+    }
+    assert(control(id, LINUX_IPC_STAT, (void *)1) == -LINUX_EFAULT);
+    current->euid = 9000;
+    assert(control(id, LINUX_IPC_RMID, NULL) == -LINUX_EPERM);
+    current->euid = 1000;
+    assert(!control(id, LINUX_IPC_RMID, NULL));
+    current->user_ns = NULL;
+    current->euid = 5000;
+    current->egid = current->fsgid = 500;
+    id = msgget(0, 0600);
+    assert(id >= 0);
+    current->user_ns = ns;
+    assert(control(id & 32767, LINUX_MSG_STAT_ANY, &output) == id);
+    assert(output.msg_perm.uid == 65534 && output.msg_perm.cuid == 65534);
+    assert(output.msg_perm.gid == 65534 && output.msg_perm.cgid == 65534);
+    assert(!control(id, LINUX_IPC_RMID, NULL));
+    current->user_ns = NULL;
+    user_namespace_put(ns);
+    assert(!allocations);
+}
+
 int main(void)
 {
     for (unsigned i = 0; i < 4; ++i) {
@@ -197,7 +276,8 @@ int main(void)
         assert(control(q, LINUX_IPC_RMID, NULL) == 0);
     }
     assert(reused && !allocations);
-    puts("PASS kernel SysV queues: data/order, copy faults, permissions, blocked payload, pipeline, RMID and references");
+    check_namespace_permissions();
+    puts("PASS kernel SysV queues: data/order, copy faults, namespace permissions, blocked payload, pipeline, RMID and references");
     return 0;
 }
 #endif

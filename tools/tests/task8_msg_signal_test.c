@@ -10,6 +10,16 @@
 #undef main
 #include <linux/msg.h>
 
+/** @brief Check readable fixture memory after swap preparation.
+ * @param address First byte in the fixture's mapped signal address space.
+ * @param length Number of bytes to validate without accessing user memory.
+ * @return Zero for readable memory, or -EFAULT outside the mapped range.
+ */
+int user_range_readable(uint64_t address, uint64_t length)
+{
+    return user_range_ok(address, length) ? 0 : -LINUX_EFAULT;
+}
+
 /** @brief Invoke a message syscall with the real retry scope and task state. */
 static int64_t scoped_msg(struct task *task,uint64_t nr,uint64_t a0,uint64_t a1,
                           uint64_t a2,uint64_t a3,uint64_t a4)

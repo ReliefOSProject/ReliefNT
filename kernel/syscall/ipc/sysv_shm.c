@@ -14,6 +14,7 @@
 #include <linux/capability.h>
 #include <linux/mman.h>
 #include <limits.h>
+#include "sysv_permissions.h"
 
 #define SYSV_SHM_SLOTS 4096u
 #define SYSV_SHM_ID_BITS 12u
@@ -370,7 +371,7 @@ static int sysv_shm_lock(struct task *task, struct sysv_shm_segment *s, bool loc
     } else if (!lock) s->stat.shm_perm.mode &= ~SYSV_SHM_LOCKED;
     return 0;
 }
-/** @brief Dispatch canonical LP64 shmctl structures and commands.
+/** @brief Dispatch LP64 shmctl with namespace-local identity input/output.
  * @param task Caller credentials and output address space.
  * @param id Native ID or SHM_STAT slot. @param command Native unmodified command.
  * @param pointer User structure address, ignored for RMID and LOCK/UNLOCK.
@@ -413,12 +414,8 @@ static int64_t sysv_shm_control(struct task *task, int32_t id, int32_t command, 
             s->stat.shm_perm.mode |= SYSV_SHM_DEST;
             if (!s->stat.shm_nattch && !s->pending_attach) sysv_shm_destroy(s);
         } else {
-            if (input.shm_perm.uid == UINT32_MAX || input.shm_perm.gid == UINT32_MAX)
-                return -LINUX_EINVAL;
-            s->stat.shm_perm.uid = input.shm_perm.uid;
-            s->stat.shm_perm.gid = input.shm_perm.gid;
-            s->stat.shm_perm.mode = (s->stat.shm_perm.mode & ~0777u) |
-                (input.shm_perm.mode & 0777);
+            int error = sysv_permissions_update(task, &input.shm_perm, &s->stat.shm_perm);
+            if (error) return error;
             s->stat.shm_ctime = sysv_shm_now();
         }
         return 0;
@@ -427,7 +424,9 @@ static int64_t sysv_shm_control(struct task *task, int32_t id, int32_t command, 
         return sysv_shm_lock(task, s, command == SHM_LOCK);
     if (command != SHM_STAT_ANY && !sysv_shm_access(task, s, 4)) return -LINUX_EACCES;
     int prep=sysv_shm_prepare(task,pointer,sizeof(s->stat),true);if(prep)return prep;
-    return user_copy_to_task(task, pointer, &s->stat, sizeof(s->stat)) ?
+    struct shmid64_ds output = s->stat;
+    sysv_permissions_to_user(task, &output.shm_perm);
+    return user_copy_to_task(task, pointer, &output, sizeof(output)) ?
         -LINUX_EFAULT : (command == IPC_STAT ? 0 : s->id);
 }
 /** @brief Execute native shmget/shmat/shmdt/shmctl; no private SHM fallback.
