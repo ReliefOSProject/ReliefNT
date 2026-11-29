@@ -45,6 +45,7 @@ struct netlink_socket {
     uint32_t port, queued_bytes, groups;
     int type, protocol;
     bool bound, connected, overrun, passcred;
+    bool pktinfo, memberships_initialized;
     bool reuse_address; /* Socket option state; port ownership is unchanged. */
 };
 struct nl_builder {
@@ -399,7 +400,7 @@ static int nl_initial_snapshot(void)
     nl_snapshot_ready=true; return 0;
 }
 
-/** @brief Change the socket's supported multicast membership transactionally.
+/** @brief Change membership transactionally, retaining an initialized query bitmap.
  * @param s Subscriber. @param groups New Linux group mask. @return Zero or errno. */
 static int nl_set_groups(struct netlink_socket *s, uint32_t groups)
 {
@@ -407,11 +408,13 @@ static int nl_set_groups(struct netlink_socket *s, uint32_t groups)
         if (groups & ~NL_UEVENT_GROUPS)
             return -LINUX_EOPNOTSUPP;
         s->groups = groups;
+        s->memberships_initialized |= groups != 0;
         return 0;
     }
     if (groups & ~NL_SUPPORTED_GROUPS) return -LINUX_EOPNOTSUPP;
     if (groups) { int rc=nl_initial_snapshot(); if (rc) return rc; }
     s->groups=groups;
+    s->memberships_initialized |= groups != 0;
     if (!groups) {
         for (struct netlink_socket *it=netlink_sockets;it;it=it->next)
             if (it->protocol == NETLINK_ROUTE && it->groups) return 0;
@@ -1212,6 +1215,14 @@ bool task_netlink_passcred(const struct task_file *file)
     return s && s->passcred;
 }
 
+/** @brief Check the recipient's NETLINK_PKTINFO setting under execution ownership.
+ * @param file Retained socket description. @return True when packet info is enabled. */
+bool task_netlink_pktinfo(const struct task_file *file)
+{
+    const struct netlink_socket *s = nl_socket(file);
+    return s && s->pktinfo;
+}
+
 /** @brief Return current socket readiness under execution ownership.
  * @param file Retained OFD. @param events Requested bits. @return Ready bits or POLLNVAL. */
 short task_netlink_poll(const struct task_file *file,short events)
@@ -1268,6 +1279,64 @@ static int nl_export_address(struct task *task,uint64_t address,uint64_t length,
     if (n && !user_range_writable(address,n)) return -LINUX_EFAULT;
     if (n) __builtin_memcpy((void *)(uintptr_t)address,value,n);
     *(uint32_t *)(uintptr_t)length=sizeof(*value); return 0;
+}
+
+/** @brief Set netlink receive metadata or export the supported membership bitmap.
+ * @param task Current caller under execution ownership. @param s Socket state.
+ * @param setting Select setsockopt. @param option SOL_NETLINK option number.
+ * @param address User option value. @param length Value size or user socklen pointer.
+ * @return Zero, negative errno or a user-memory preparation retry marker.
+ * @note Short packet-info setters disable the option. Getters require a full int.
+ * Membership queries copy complete words and report the required bitmap size.
+ */
+static int nl_protocol_option(struct task *task, struct netlink_socket *s, bool setting,
+                              uint64_t option, uint64_t address, uint64_t length)
+{
+    if (setting) {
+        if ((int32_t)length < 0) return -LINUX_EINVAL;
+        if (option == NETLINK_PKTINFO) {
+            int32_t enable = 0;
+            if (length >= sizeof(enable)) {
+                int rc = socket_user_import(task, address, &enable, sizeof(enable));
+                if (rc) return rc;
+            }
+            s->pktinfo = enable != 0;
+            return 0;
+        }
+        if (option != NETLINK_ADD_MEMBERSHIP && option != NETLINK_DROP_MEMBERSHIP)
+            return -LINUX_ENOPROTOOPT;
+        if (length < sizeof(uint32_t)) return -LINUX_EINVAL;
+        uint32_t group;
+        int rc = socket_user_import(task, address, &group, sizeof(group));
+        if (rc) return rc;
+        if (!group || group > 32) return -LINUX_EINVAL;
+        uint32_t mask = 1u << (group - 1);
+        if (!(mask & (s->protocol == NETLINK_ROUTE ? NL_SUPPORTED_GROUPS : NL_UEVENT_GROUPS)))
+            return -LINUX_EOPNOTSUPP;
+        rc = nl_set_groups(s, option == NETLINK_ADD_MEMBERSHIP ? s->groups | mask : s->groups & ~mask);
+        if (!rc) s->memberships_initialized = true;
+        return rc;
+    }
+    uint32_t capacity;
+    int rc = socket_user_length(task, length, &capacity);
+    if (rc) return rc;
+    if ((int32_t)capacity < 0) return -LINUX_EINVAL;
+    uint32_t value, copied, required;
+    if (option == NETLINK_PKTINFO) {
+        if (capacity < sizeof(value)) return -LINUX_EINVAL;
+        value = s->pktinfo;
+        copied = required = sizeof(value);
+    } else if (option == NETLINK_LIST_MEMBERSHIPS) {
+        value = s->groups;
+        required = s->memberships_initialized ? sizeof(value) : 0;
+        copied = capacity >= required ? required : 0;
+    } else return -LINUX_ENOPROTOOPT;
+    rc = socket_user_prepare(task, address, copied, true);
+    if (rc) return rc;
+    if (copied && !user_range_writable(address, copied)) return -LINUX_EFAULT;
+    if (copied) __builtin_memcpy((void *)(uintptr_t)address, &value, copied);
+    *(uint32_t *)(uintptr_t)length = required;
+    return 0;
 }
 
 /** @brief Dispatch socket creation, bind, connect, name and supported options.
@@ -1332,16 +1401,8 @@ int64_t syscall_netlink(uint64_t number,uint64_t a0,uint64_t a1,uint64_t a2,
         return nl_export_address(task,a1,a2,&result);
     }
     if (number==__NR_setsockopt || number==__NR_getsockopt) {
-        if (a1==SOL_NETLINK && number==__NR_setsockopt &&
-            (a2==NETLINK_ADD_MEMBERSHIP || a2==NETLINK_DROP_MEMBERSHIP)) {
-            if (a4<sizeof(uint32_t)) return -LINUX_EINVAL;
-            uint32_t group; int rc=socket_user_import(task,a3,&group,sizeof(group)); if (rc) return rc;
-            if (!group || group>32) return -LINUX_EINVAL;
-            uint32_t mask=1u<<(group-1);
-            if (!(mask & (s->protocol == NETLINK_ROUTE ? NL_SUPPORTED_GROUPS : NL_UEVENT_GROUPS)))
-                return -LINUX_EOPNOTSUPP;
-            return nl_set_groups(s,a2==NETLINK_ADD_MEMBERSHIP ? s->groups|mask : s->groups&~mask);
-        }
+        if (a1 == SOL_NETLINK)
+            return nl_protocol_option(task, s, number == __NR_setsockopt, a2, a3, a4);
         if (a1!=SOL_SOCKET) return -LINUX_ENOPROTOOPT;
         if (number == __NR_setsockopt) {
             if (a2 == SO_ATTACH_FILTER) {

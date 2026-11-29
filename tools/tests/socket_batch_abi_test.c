@@ -3,6 +3,8 @@
 #endif
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -94,5 +96,85 @@ static int socket_batch_syscalls(void)
 }
 
 #ifndef SOCKET_BATCH_EMBEDDED
-int main(void) { return socket_batch_syscalls(); }
+/** @brief Compare netlink metadata options and ancillary truncation with Linux. */
+static int netlink_metadata_syscalls(void)
+{
+    int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK, NETLINK_ROUTE);
+    MMSG_CHECK(fd >= 0);
+    int value = -1;
+    socklen_t size = sizeof(value);
+    MMSG_CHECK(!getsockopt(fd, SOL_NETLINK, NETLINK_PKTINFO, &value, &size) && !value);
+    value = -7;
+    MMSG_CHECK(!setsockopt(fd, SOL_NETLINK, NETLINK_PKTINFO, &value, sizeof(value)));
+    MMSG_CHECK(!getsockopt(fd, SOL_NETLINK, NETLINK_PKTINFO, &value, &size) && value == 1);
+    size = sizeof(value) - 1;
+    MMSG_CHECK(getsockopt(fd, SOL_NETLINK, NETLINK_PKTINFO, &value, &size) == -1 && errno == EINVAL);
+    MMSG_CHECK(!setsockopt(fd, SOL_NETLINK, NETLINK_PKTINFO, NULL, 1));
+    size = sizeof(value);
+    MMSG_CHECK(!getsockopt(fd, SOL_NETLINK, NETLINK_PKTINFO, &value, &size) && !value);
+    uint32_t groups[2] = {UINT32_MAX, UINT32_MAX};
+    size = sizeof(groups);
+    MMSG_CHECK(!getsockopt(fd, SOL_NETLINK, NETLINK_LIST_MEMBERSHIPS, groups, &size) && !size);
+    value = RTNLGRP_LINK;
+    MMSG_CHECK(!setsockopt(fd, SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, &value, sizeof(value)));
+    for (unsigned capacity = 0; capacity <= sizeof(groups); ++capacity) {
+        groups[0] = groups[1] = UINT32_MAX;
+        size = capacity;
+        MMSG_CHECK(!getsockopt(fd, SOL_NETLINK, NETLINK_LIST_MEMBERSHIPS, groups, &size));
+        MMSG_CHECK(size >= sizeof(uint32_t) && !(size % sizeof(uint32_t)));
+        MMSG_CHECK(groups[0] == (capacity >= sizeof(uint32_t) ? RTMGRP_LINK : UINT32_MAX));
+        if (capacity < sizeof(groups)) MMSG_CHECK(groups[1] == UINT32_MAX);
+    }
+    MMSG_CHECK(!setsockopt(fd, SOL_NETLINK, NETLINK_DROP_MEMBERSHIP, &value, sizeof(value)));
+    size = sizeof(groups);
+    MMSG_CHECK(!getsockopt(fd, SOL_NETLINK, NETLINK_LIST_MEMBERSHIPS, groups, &size) && !groups[0]);
+    value = 1;
+    MMSG_CHECK(!setsockopt(fd, SOL_NETLINK, NETLINK_PKTINFO, &value, sizeof(value)));
+    const struct sockaddr_nl kernel = {.nl_family = AF_NETLINK};
+    for (unsigned passcred = 0; passcred < 2; ++passcred) {
+        value = passcred;
+        MMSG_CHECK(!setsockopt(fd, SOL_SOCKET, SO_PASSCRED, &value, sizeof(value)));
+        for (unsigned capacity = 0; capacity <= 64; ++capacity) {
+            const struct { struct nlmsghdr header; struct ifinfomsg link; } request = {
+                .header = {.nlmsg_len = sizeof(request), .nlmsg_type = RTM_GETLINK,
+                    .nlmsg_flags = NLM_F_REQUEST, .nlmsg_seq = capacity + 1},
+                .link = {.ifi_family = AF_UNSPEC, .ifi_index = 1},
+            };
+            MMSG_CHECK(sendto(fd, &request, sizeof(request), 0,
+                             (const void *)&kernel, sizeof(kernel)) == sizeof(request));
+            unsigned char payload[65536];
+            union { struct cmsghdr alignment; unsigned char bytes[64]; } control;
+            memset(control.bytes, 0xa5, sizeof(control.bytes));
+            struct iovec vector = {payload, sizeof(payload)};
+            struct msghdr message = {.msg_iov = &vector, .msg_iovlen = 1,
+                .msg_control = control.bytes, .msg_controllen = capacity};
+            MMSG_CHECK(recvmsg(fd, &message, 0) > 0);
+            MMSG_CHECK(((struct nlmsghdr *)(void *)payload)->nlmsg_type == RTM_NEWLINK);
+            MMSG_CHECK(!!(message.msg_flags & MSG_CTRUNC) == (capacity < (passcred ? 52u : 20u)));
+            unsigned used = 0;
+            for (unsigned which = 0; which < 1 + passcred; ++which) {
+                unsigned available = capacity - used;
+                if (available < CMSG_LEN(0)) continue;
+                struct cmsghdr *header = (void *)(control.bytes + used);
+                unsigned value_size = which ? sizeof(struct ucred) : sizeof(struct nl_pktinfo);
+                unsigned copied = available - CMSG_LEN(0);
+                if (copied > value_size) copied = value_size;
+                MMSG_CHECK(header->cmsg_level == (which ? SOL_SOCKET : SOL_NETLINK));
+                MMSG_CHECK(header->cmsg_type == (which ? SCM_CREDENTIALS : NETLINK_PKTINFO));
+                MMSG_CHECK(header->cmsg_len == CMSG_LEN(copied));
+                for (unsigned byte = 0; byte < copied; ++byte)
+                    MMSG_CHECK(((unsigned char *)CMSG_DATA(header))[byte] == 0);
+                used += CMSG_SPACE(copied) < available ? CMSG_SPACE(copied) : available;
+            }
+            MMSG_CHECK(message.msg_controllen == used);
+            for (unsigned byte = capacity; byte < sizeof(control.bytes); ++byte)
+                MMSG_CHECK(control.bytes[byte] == 0xa5);
+        }
+    }
+    MMSG_CHECK(!close(fd));
+    puts("PASS native netlink metadata: short options, membership words, packet info, credentials and truncation");
+    return 0;
+}
+
+int main(void) { return socket_batch_syscalls() || netlink_metadata_syscalls(); }
 #endif

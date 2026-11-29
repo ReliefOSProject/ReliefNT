@@ -35,6 +35,9 @@ int task_netlink_recv_staged(struct task_file *file,void *data,uint32_t length,u
 /** @brief Check whether the recipient requested SCM_CREDENTIALS.
  * @param file Retained socket description. @return True when SO_PASSCRED is enabled. */
 bool task_netlink_passcred(const struct task_file *file);
+/** @brief Check whether the recipient requested SOL_NETLINK/NETLINK_PKTINFO.
+ * @param file Retained socket description. @return True when packet info is enabled. */
+bool task_netlink_pktinfo(const struct task_file *file);
 /* Publish KOBJ_CHANGE to group 1. All input is kernel-owned and is copied
  * before return. properties contains NUL-terminated environment entries. */
 void netlink_uevent_change(const char *devpath, const char *subsystem,

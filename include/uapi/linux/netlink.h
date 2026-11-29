@@ -10,7 +10,10 @@
 #define SOL_NETLINK 270
 #define NETLINK_ADD_MEMBERSHIP 1
 #define NETLINK_DROP_MEMBERSHIP 2
+#define NETLINK_PKTINFO 3
+#define NETLINK_LIST_MEMBERSHIPS 9
 struct sockaddr_nl { sa_family_t nl_family; uint16_t nl_pad; uint32_t nl_pid, nl_groups; };
+struct nl_pktinfo { uint32_t group; };
 struct nlmsghdr { uint32_t nlmsg_len; uint16_t nlmsg_type, nlmsg_flags; uint32_t nlmsg_seq, nlmsg_pid; };
 struct nlmsgerr { int32_t error; struct nlmsghdr msg; };
 #define NLMSG_ALIGN(n) (((n) + 3u) & ~3u)
@@ -34,5 +37,6 @@ struct nlmsgerr { int32_t error; struct nlmsghdr msg; };
 #define NLM_F_CREATE 0x400
 #define NLM_F_APPEND 0x800
 _Static_assert(sizeof(struct sockaddr_nl)==12, "Linux sockaddr_nl");
+_Static_assert(sizeof(struct nl_pktinfo)==4, "Linux nl_pktinfo");
 _Static_assert(sizeof(struct nlmsghdr)==16, "Linux nlmsghdr");
 #endif

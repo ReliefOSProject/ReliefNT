@@ -19,6 +19,9 @@ static uintptr_t device_user_page,device_physical_page;
 static unsigned pins;
 static bool contended,blocked_writing=true;
 static struct socket_send_stage *owned_stage;
+/** @brief Verify that a contended netlink output cancels the current wait. */
+void task_netlink_cancel_wait(struct task_file *file, struct task *task)
+{ assert(netlink_pktinfo_fixture && file->kind == TASK_FILE_KIND_NETLINK && task == &current); }
 struct socket_send_stage *sched_socket_stage(const struct task *task)
 { assert(task==&current);return owned_stage; }
 bool sched_socket_stage_set(struct task *task,struct socket_send_stage *stage)
@@ -68,6 +71,40 @@ static void send_one(uint8_t value)
     assert(!peers[1].rights);peers[1].rights=r;
 }
 
+/** @brief Prepare packet-info output before consuming a netlink datagram. */
+static void check_netlink_control_retry(void)
+{
+    struct task_file file = {.kind = TASK_FILE_KIND_NETLINK,
+        .flags = TASK_FILE_FLAG_SOCKET | TASK_FILE_FLAG_SOCKET_INET};
+    struct iovec vector = {output, sizeof(output)};
+    struct msghdr message = {.msg_iov = &vector, .msg_iovlen = 1,
+        .msg_control = control, .msg_controllen = sizeof(control)};
+    struct trap_frame frame = {.rax = LINUX_SYS_RECVMSG, .rdi = 4,
+        .rsi = (uintptr_t)&message, .rdx = MSG_PEEK};
+    struct socket_message_result result = {0};
+    netlink_pktinfo_fixture = true;
+    unsigned received = netlink_receive_calls;
+    current.syscall_file = &file;
+    task_lookup_scope_begin(&current, &frame);
+    readonly = (uintptr_t)control;
+    contended = true;
+    assert(task_socket_message(&current, &file, (uintptr_t)&message, MSG_PEEK,
+                               true, false, &result) == KERNEL_SYSCALL_SWAP_CONTENDED);
+    assert(netlink_receive_calls == received);
+    contended = false;
+    task_lookup_scope_begin(&current, &frame);
+    assert(task_socket_message(&current, &file, (uintptr_t)&message, MSG_PEEK,
+                               true, false, &result) == 1);
+    const struct cmsghdr *header = (const void *)control;
+    assert(netlink_receive_calls == received + 1 && output[0] == 'n');
+    assert(header->cmsg_level == SOL_NETLINK && header->cmsg_type == NETLINK_PKTINFO);
+    assert(((const struct nl_pktinfo *)(const void *)CMSG_DATA(header))->group == 11);
+    task_lookup_scope_cancel(&current);
+    current.syscall_file = NULL;
+    netlink_pktinfo_fixture = false;
+    assert(!allocations && !pins);
+}
+
 #ifdef TASK8_DEVICE_SOCKET_TEST
 int inherited_task8_socket_receive_main(void)
 #else
@@ -75,6 +112,7 @@ int main(void)
 #endif
 {
     current.kind=TASK_KIND_USER;current.pid=current.tgid=10;current.uid=current.gid=100;current.state=TASK_READY;
+    check_netlink_control_retry();
     for(unsigned i=0;i<2;++i){peers[i]=(struct unix_socket){.used=1,.refs=1,.handle=i+1,.type=SOCK_DGRAM,
         .state=UNIX_SOCKET_CONNECTED,.peer_handle=2-i,.receive_timeout=UINT64_MAX,.send_timeout=UINT64_MAX};
         endpoints[i]=(struct task_file){.used=1,.references=1,.aux=i+1,

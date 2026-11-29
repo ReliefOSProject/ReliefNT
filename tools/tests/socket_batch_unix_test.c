@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <linux/rtnetlink.h>
 #include "../../kernel/syscall/ipc/socket.c"
 #include "../../kernel/syscall/ipc/socket_batch.c"
 
@@ -18,6 +19,8 @@ static long allocation_budget = -1;
 static unsigned pty_holds;
 static struct linux_timespec fixture_realtime = {100, 123456789};
 static bool netlink_credentials_fixture;
+static bool netlink_pktinfo_fixture;
+static unsigned netlink_receive_calls;
 static const struct ucred netlink_sender = {41, 1002, 3003};
 /* AF_UNIX cases must not cross into another socket family's backend. */
 int task_udp_recv(struct task_file *f, void *b, uint32_t n, uint32_t flags, uint64_t a, uint64_t l)
@@ -60,17 +63,28 @@ int task_netlink_recv(struct task_file *file, void *data, uint32_t length,
 int task_netlink_recv_staged(struct task_file *file, void *data, uint32_t length, uint32_t flags,
                              void *source, uint32_t *source_length, struct ucred *credentials)
 {
-    assert(netlink_credentials_fixture && file->kind == TASK_FILE_KIND_NETLINK);
-    assert(length && flags == (MSG_PEEK | MSG_TRUNC) && !source);
+    assert((netlink_credentials_fixture || netlink_pktinfo_fixture) && file->kind == TASK_FILE_KIND_NETLINK);
+    assert(flags == (MSG_PEEK | MSG_TRUNC));
+    if (!length) {
+        assert(!source && !source_length && !credentials);
+        return 1;
+    }
+    ++netlink_receive_calls;
     *(char *)data = 'n';
     *source_length = 0;
-    assert(credentials);
-    *credentials = netlink_sender;
+    if (source) {
+        *(struct sockaddr_nl *)source = (struct sockaddr_nl){.nl_family = AF_NETLINK, .nl_groups = RTMGRP_IPV6_ROUTE};
+        *source_length = sizeof(struct sockaddr_nl);
+    }
+    if (credentials) *credentials = netlink_sender;
     return 1;
 }
 /** @brief Enable credentials only for the explicit netlink copyout fixture. */
 bool task_netlink_passcred(const struct task_file *file)
-{ assert(netlink_credentials_fixture && file->kind == TASK_FILE_KIND_NETLINK); return true; }
+{ assert(file->kind == TASK_FILE_KIND_NETLINK); return netlink_credentials_fixture; }
+/** @brief Enable packet info only for the explicit netlink copyout fixture. */
+bool task_netlink_pktinfo(const struct task_file *file)
+{ assert(file->kind == TASK_FILE_KIND_NETLINK); return netlink_pktinfo_fixture; }
 int net_socket_error(int32_t h, bool c) { (void)h; (void)c; abort(); }
 int net_socket_recv(struct reliefos_net_socket_io *r, uint32_t p) { (void)r; (void)p; abort(); }
 int net_socket_send(struct reliefos_net_socket_io *r, uint32_t p) { (void)r; (void)p; abort(); }
@@ -458,6 +472,69 @@ static void check_namespace_credentials(void)
     puts("PASS namespace socket credentials: input authority, overflow, PEEK snapshots, peer and netlink copyout");
 }
 
+/** @brief Check combined netlink control output and pre-consumption faults. */
+static void check_netlink_packet_info(void)
+{
+    struct task_file file = {.kind = TASK_FILE_KIND_NETLINK};
+    netlink_pktinfo_fixture = true;
+    for (unsigned passcred = 0; passcred < 2; ++passcred) {
+        netlink_credentials_fixture = passcred;
+        for (unsigned capacity = 0; capacity <= 64; ++capacity) {
+            unsigned char control[64] __attribute__((aligned(8)));
+            memset(control, 0xa5, sizeof(control));
+            char byte = 0;
+            struct iovec vector = {&byte, 1};
+            struct sockaddr_nl source = {0};
+            struct msghdr message = {.msg_iov = &vector, .msg_iovlen = 1,
+                .msg_control = control, .msg_controllen = capacity,
+                .msg_name = capacity & 1 ? &source : NULL, .msg_namelen = sizeof(source)};
+            struct socket_message_result result = {0};
+            assert(inet_message(&file, (uintptr_t)&message, message, MSG_PEEK, true, 1, &result) == 1);
+            assert(byte == 'n');
+            assert(!!(result.flags & MSG_CTRUNC) == (capacity < (passcred ? 52u : 20u)));
+            unsigned used = 0;
+            if (capacity >= CMSG_LEN(0)) {
+                struct cmsghdr *header = (void *)control;
+                unsigned copied = capacity - CMSG_LEN(0);
+                if (copied > sizeof(struct nl_pktinfo)) copied = sizeof(struct nl_pktinfo);
+                assert(header->cmsg_level == SOL_NETLINK && header->cmsg_type == NETLINK_PKTINFO);
+                assert(header->cmsg_len == CMSG_LEN(copied));
+                const struct nl_pktinfo expected = {.group = 11};
+                assert(!memcmp(CMSG_DATA(header), &expected, copied));
+                used = CMSG_SPACE(copied) < capacity ? CMSG_SPACE(copied) : capacity;
+            }
+            if (passcred && capacity - used >= CMSG_LEN(0)) {
+                struct cmsghdr *header = (void *)(control + used);
+                unsigned copied = capacity - used - CMSG_LEN(0);
+                if (copied > sizeof(struct ucred)) copied = sizeof(struct ucred);
+                assert(header->cmsg_level == SOL_SOCKET && header->cmsg_type == SCM_CREDENTIALS);
+                assert(header->cmsg_len == CMSG_LEN(copied));
+                assert(!memcmp(CMSG_DATA(header), &netlink_sender, copied));
+                used += CMSG_SPACE(copied) < capacity - used ? CMSG_SPACE(copied) : capacity - used;
+            }
+            assert(message.msg_controllen == used);
+            if (capacity & 1) assert(source.nl_family == AF_NETLINK && source.nl_groups == RTMGRP_IPV6_ROUTE);
+            for (unsigned i = capacity; i < sizeof(control); ++i) assert(control[i] == 0xa5);
+        }
+    }
+#ifndef CONFIG_SWAP
+    char byte = 0;
+    struct iovec vector = {&byte, 1};
+    unsigned char control[64];
+    struct msghdr message = {.msg_iov = &vector, .msg_iovlen = 1,
+        .msg_control = control, .msg_controllen = sizeof(control)};
+    struct socket_message_result result = {0};
+    unsigned received = netlink_receive_calls;
+    readonly = (uintptr_t)control;
+    assert(inet_message(&file, (uintptr_t)&message, message, MSG_PEEK, true, 1, &result) == -LINUX_EFAULT);
+    assert(netlink_receive_calls == received && !byte);
+    readonly = 0;
+#endif
+    netlink_credentials_fixture = netlink_pktinfo_fixture = false;
+    assert(!allocations);
+    puts("PASS netlink packet info: group indices, optional source, credentials, truncation and output faults");
+}
+
 int main(void)
 {
     current.kind = TASK_KIND_USER;
@@ -645,6 +722,7 @@ int main(void)
     }
     check_unix_stream_outq();
     check_namespace_credentials();
+    check_netlink_packet_info();
     puts("PASS actual Unix mmsg: packet boundaries, WAITFORONE, blocking resume, length faults, SCM_RIGHTS references/CLOEXEC");
     return 0;
 }

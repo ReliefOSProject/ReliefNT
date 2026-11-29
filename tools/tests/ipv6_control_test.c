@@ -215,6 +215,72 @@ static void check_netlink_reuseaddr(void)
     puts("PASS route and kobject netlink SO_REUSEADDR: state and exclusive port binding");
 }
 
+/** @brief Verify packet-info state and multicast membership query boundaries. */
+static void check_netlink_metadata_options(void)
+{
+    const unsigned baseline = allocations;
+    const int protocols[] = {NETLINK_ROUTE, NETLINK_KOBJECT_UEVENT};
+    for (unsigned i = 0; i < sizeof(protocols) / sizeof(protocols[0]); ++i) {
+        int fd = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, protocols[i], 0, 0);
+        int other = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, protocols[i], 0, 0);
+        assert(fd >= 0 && other >= 0);
+        int32_t value = -1;
+        uint32_t size = sizeof(value);
+        assert(!call(__NR_getsockopt, fd, SOL_NETLINK, NETLINK_PKTINFO,
+                     (uintptr_t)&value, (uintptr_t)&size) && !value && size == sizeof(value));
+        value = -7;
+        assert(!call(__NR_setsockopt, fd, SOL_NETLINK, NETLINK_PKTINFO,
+                     (uintptr_t)&value, sizeof(value)));
+        assert(!call(__NR_getsockopt, fd, SOL_NETLINK, NETLINK_PKTINFO,
+                     (uintptr_t)&value, (uintptr_t)&size) && value == 1);
+        assert(!call(__NR_getsockopt, other, SOL_NETLINK, NETLINK_PKTINFO,
+                     (uintptr_t)&value, (uintptr_t)&size) && !value);
+        assert(call(__NR_setsockopt, fd, SOL_NETLINK, NETLINK_PKTINFO, 0, sizeof(value)) == -LINUX_EFAULT);
+        assert(call(__NR_setsockopt, fd, SOL_NETLINK, NETLINK_PKTINFO, 0, UINT32_MAX) == -LINUX_EINVAL);
+        size = sizeof(value) - 1;
+        assert(call(__NR_getsockopt, fd, SOL_NETLINK, NETLINK_PKTINFO,
+                    (uintptr_t)&value, (uintptr_t)&size) == -LINUX_EINVAL);
+        assert(!call(__NR_setsockopt, fd, SOL_NETLINK, NETLINK_PKTINFO, 0, 1));
+        size = sizeof(value);
+        assert(!call(__NR_getsockopt, fd, SOL_NETLINK, NETLINK_PKTINFO,
+                     (uintptr_t)&value, (uintptr_t)&size) && !value);
+
+        uint32_t groups[2] = {UINT32_MAX, UINT32_MAX};
+        size = sizeof(groups);
+        assert(!call(__NR_getsockopt, fd, SOL_NETLINK, NETLINK_LIST_MEMBERSHIPS,
+                     (uintptr_t)groups, (uintptr_t)&size) && !size && groups[0] == UINT32_MAX);
+        uint32_t group = i ? 2 : 1;
+        assert(!call(__NR_setsockopt, fd, SOL_NETLINK, NETLINK_ADD_MEMBERSHIP,
+                     (uintptr_t)&group, sizeof(group)));
+        for (unsigned capacity = 0; capacity <= sizeof(groups); ++capacity) {
+            groups[0] = groups[1] = UINT32_MAX;
+            size = capacity;
+            assert(!call(__NR_getsockopt, fd, SOL_NETLINK, NETLINK_LIST_MEMBERSHIPS,
+                         (uintptr_t)groups, (uintptr_t)&size) && size == sizeof(uint32_t));
+            assert(groups[0] == (capacity >= sizeof(uint32_t) ? 1u << (group - 1) : UINT32_MAX));
+            assert(groups[1] == UINT32_MAX);
+        }
+        size = 0;
+        assert(!call(__NR_getsockopt, fd, SOL_NETLINK, NETLINK_LIST_MEMBERSHIPS,
+                     0, (uintptr_t)&size) && size == sizeof(uint32_t));
+        size = sizeof(groups);
+        assert(call(__NR_getsockopt, fd, SOL_NETLINK, NETLINK_LIST_MEMBERSHIPS,
+                    0, (uintptr_t)&size) == -LINUX_EFAULT);
+        assert(!call(__NR_setsockopt, fd, SOL_NETLINK, NETLINK_DROP_MEMBERSHIP,
+                     (uintptr_t)&group, sizeof(group)));
+        size = sizeof(groups);
+        assert(!call(__NR_getsockopt, fd, SOL_NETLINK, NETLINK_LIST_MEMBERSHIPS,
+                     (uintptr_t)groups, (uintptr_t)&size) && size == sizeof(uint32_t) && !groups[0]);
+        size = UINT32_MAX;
+        assert(call(__NR_getsockopt, fd, SOL_NETLINK, NETLINK_LIST_MEMBERSHIPS,
+                    (uintptr_t)groups, (uintptr_t)&size) == -LINUX_EINVAL);
+        task_netlink_release(&files[other]); files[other] = (struct task_file){0};
+        task_netlink_release(&files[fd]); files[fd] = (struct task_file){0};
+    }
+    assert(allocations == baseline);
+    puts("PASS netlink metadata options: per-OFD state, short buffers and membership lifecycle");
+}
+
 /** @brief Route processed device notifications without exposing the kernel group. */
 static void check_uevent_userspace_delivery(void)
 {
@@ -450,6 +516,7 @@ int main(void)
     check_netlink_reuseaddr();
     check_uevent_userspace_delivery();
     assert(!net_interface_register(2));
+    check_netlink_metadata_options();
     check_netlink_filter();
     net_config.local_ip=0x0a00020f; net_config.subnet_mask=0xffffff00;
     int fd = (int)call(__NR_socket,AF_NETLINK,SOCK_RAW|SOCK_NONBLOCK,NETLINK_ROUTE,0,0);

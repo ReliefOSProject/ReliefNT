@@ -2574,6 +2574,8 @@ complete_message: ;
  * @note Netlink SO_PASSCRED reflects the sender metadata of the dequeued
  * datagram for both kernel and userspace events, mapping global UID/GID into
  * the receiving caller's user namespace at final control-message copyout.
+ * NETLINK_PKTINFO precedes credentials and reports the destination group index,
+ * including zero for unicast, independently of source-address output.
  */
 static int64_t inet_message(struct task_file *file, uint64_t user_header,
                             struct msghdr message, uint32_t flags, bool receiving,
@@ -2582,6 +2584,7 @@ static int64_t inet_message(struct task_file *file, uint64_t user_header,
     bool packet = file->kind == TASK_FILE_KIND_PACKET;
     bool netlink = file->kind == TASK_FILE_KIND_NETLINK;
     bool netlink_passcred = receiving && netlink && task_netlink_passcred(file);
+    bool netlink_pktinfo = receiving && netlink && task_netlink_pktinfo(file);
     bool udp = file->kind == TASK_FILE_KIND_UDP;
     bool datagram = udp || packet || netlink;
     if (flags & ~(MSG_DONTWAIT | MSG_NOSIGNAL | MSG_PEEK | MSG_TRUNC | MSG_WAITALL | MSG_CMSG_CLOEXEC))
@@ -2611,8 +2614,9 @@ static int64_t inet_message(struct task_file *file, uint64_t user_header,
         if (prep) return prep;
         if (copied && !user_range_writable((uintptr_t)message.msg_name, copied)) return -LINUX_EFAULT;
     }
-    if (receiving && (udp || packet || netlink_passcred) && message.msg_controllen && message.msg_control) {
-        uint64_t limit = netlink_passcred ? CMSG_SPACE(sizeof(struct ucred)) : 88;
+    if (receiving && (udp || packet || netlink_passcred || netlink_pktinfo) && message.msg_controllen && message.msg_control) {
+        uint64_t limit = netlink ? (netlink_passcred ? CMSG_SPACE(sizeof(struct ucred)) : 0) +
+            (netlink_pktinfo ? CMSG_SPACE(sizeof(struct nl_pktinfo)) : 0) : 88;
         uint64_t copied = message.msg_controllen < limit ? message.msg_controllen : limit;
         int prep = socket_user_prepare(sched_current_task(), (uintptr_t)message.msg_control, copied, true);
         if (prep) return prep;
@@ -2680,7 +2684,7 @@ static int64_t inet_message(struct task_file *file, uint64_t user_header,
         struct net_udp_rx_info udp_info = {0};
         struct ucred netlink_credentials = {0};
         if (netlink) ret = task_netlink_recv_staged(file, payload, output_size,
-            (flags & ~MSG_CMSG_CLOEXEC) | MSG_TRUNC, message.msg_name ? &source : NULL,
+            (flags & ~MSG_CMSG_CLOEXEC) | MSG_TRUNC, (message.msg_name || netlink_pktinfo) ? &source : NULL,
             &source_length, netlink_passcred ? &netlink_credentials : NULL);
 #ifdef CONFIG_SWAP
         else if(packet)ret=task_packet_recv_ex(file,payload,output_size,(flags & ~MSG_CMSG_CLOEXEC)|MSG_TRUNC,
@@ -2710,21 +2714,28 @@ static int64_t inet_message(struct task_file *file, uint64_t user_header,
         }
         output->flags = datagram && (uint64_t)ret > size ? MSG_TRUNC : 0;
         uint64_t used = 0;
-        if (netlink_passcred) {
+        if (netlink_pktinfo || netlink_passcred) {
+            const struct sockaddr_nl *from = (const void *)&source;
+            const struct nl_pktinfo pktinfo = {.group = (uint32_t)__builtin_ffs((int)from->nl_groups)};
             struct ucred credentials = socket_user_credentials(sched_current_task(), netlink_credentials);
-            const uint64_t available = message.msg_control ? message.msg_controllen : 0;
-            if (available < CMSG_LEN(sizeof(netlink_credentials)))
-                output->flags |= MSG_CTRUNC;
-            if (available >= CMSG_LEN(0)) {
+            for (unsigned which = 0; which < 2; ++which) {
+                if (!(which == 0 ? netlink_pktinfo : netlink_passcred)) continue;
+                const void *value = which == 0 ? (const void *)&pktinfo : (const void *)&credentials;
+                uint64_t value_size = which == 0 ? sizeof(pktinfo) : sizeof(credentials);
+                const uint64_t available = message.msg_control && message.msg_controllen > used ?
+                    message.msg_controllen - used : 0;
+                if (available < CMSG_LEN(value_size)) output->flags |= MSG_CTRUNC;
+                if (available < CMSG_LEN(0)) continue;
                 uint64_t copy = available - CMSG_LEN(0);
-                if (copy > sizeof(netlink_credentials))
-                    copy = sizeof(netlink_credentials);
+                if (copy > value_size) copy = value_size;
                 const struct cmsghdr header = {
-                    .cmsg_len = CMSG_LEN(copy), .cmsg_level = SOL_SOCKET, .cmsg_type = SCM_CREDENTIALS,
+                    .cmsg_len = CMSG_LEN(copy), .cmsg_level = which == 0 ? SOL_NETLINK : SOL_SOCKET,
+                    .cmsg_type = which == 0 ? NETLINK_PKTINFO : SCM_CREDENTIALS,
                 };
-                __builtin_memcpy(message.msg_control, &header, sizeof(header));
-                __builtin_memcpy((uint8_t *)message.msg_control + CMSG_LEN(0), &credentials, copy);
-                used = CMSG_SPACE(copy) < available ? CMSG_SPACE(copy) : available;
+                uint8_t *control = (uint8_t *)message.msg_control + used;
+                __builtin_memcpy(control, &header, sizeof(header));
+                __builtin_memcpy(control + CMSG_LEN(0), value, copy);
+                used += CMSG_SPACE(copy) < available ? CMSG_SPACE(copy) : available;
             }
         }
         if ((udp || packet) && (udp_info.pktinfo || udp_info.hoplimit || udp_info.old_hoplimit)) {
