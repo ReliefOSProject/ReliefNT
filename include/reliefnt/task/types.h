@@ -536,6 +536,8 @@ struct task {
     struct task_identity *identity_token;
     /* Owned UTS scope, retained across exec and until task retirement. */
     struct uts_namespace *uts_ns;
+    /* Owned network scope, retained independently by each created socket. */
+    struct net_namespace *net_ns;
     /* Owned non-root membership or zombie charge, protected by scheduler_lock. */
     struct cgroup *cgroup;
     uint64_t proc_read_chars, proc_write_chars, proc_read_calls, proc_write_calls;

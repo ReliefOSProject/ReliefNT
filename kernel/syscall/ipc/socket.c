@@ -3,6 +3,7 @@
 #include <reliefnt/proc_stats.h>
 #include "unix_path.h"
 #include <reliefnt/net.h>
+#include <reliefnt/net_namespace.h>
 #include <reliefnt/net_interface.h>
 #include <reliefnt/net_udp.h>
 #include <reliefnt/net_packet.h>
@@ -131,6 +132,7 @@ enum unix_socket_state { UNIX_SOCKET_OPEN = 0, UNIX_SOCKET_LISTEN = 1,
                          UNIX_SOCKET_CONNECTED = 2 };
 
 struct unix_socket {
+    struct net_namespace *net_ns; /* Owned creating scope, independent of owner_pid. */
     uint32_t used;
     uint32_t refs;
     uint32_t gc_roots;
@@ -396,20 +398,22 @@ static struct unix_socket *unix_from_handle(uint32_t handle)
 
 /**
  * @brief Find a bound AF_UNIX endpoint by abstract or filesystem address.
+ * @param ns Borrowed creating network namespace used for abstract names.
  * @param path User-visible socket address bytes.
  * @param length Address byte count.
  * @param object Held filesystem inode, NULL for counted abstract names.
  * Serialized execution context; compares actual provider identity without I/O.
  * @return Matching live socket, or null when no endpoint is bound.
  */
-static struct unix_socket *unix_find_path(const char *path, uint32_t length, const struct vfs_path *object)
+static struct unix_socket *unix_find_path(struct net_namespace *ns, const char *path,
+                                         uint32_t length, const struct vfs_path *object)
 {
     for (struct unix_socket *socket = unix_sockets; socket;
          socket = socket->registry_next) {
         if (!socket || !socket->used || !socket->bound || !socket->path_len) continue;
         if (object && vfs_path_node(object)) {
             if (vfs_path_same_inode(&socket->bound_inode,object)) return socket;
-        } else if (!socket->path[0] && socket->path_len == length) {
+        } else if (socket->net_ns == ns && !socket->path[0] && socket->path_len == length) {
             uint32_t j;
             for (j = 0; j < length && path[j] == socket->path[j]; ++j) {}
             if (j == length) return socket;
@@ -418,7 +422,7 @@ static struct unix_socket *unix_find_path(const char *path, uint32_t length, con
     return NULL;
 }
 
-/** @brief Assign a currently unused counted abstract name to an unbound socket.
+/** @brief Assign an unused counted abstract name within the socket's network scope.
  * @param socket Borrowed execution-owned endpoint; existing names stay intact.
  * No filesystem lookup, allocation or provider reference is involved.
  */
@@ -431,7 +435,7 @@ static void unix_autobind(struct unix_socket *socket)
         socket->path[0] = 0;
         for (unsigned i = 0; i < 5; ++i)
             socket->path[i + 1] = "0123456789abcdef"[(id >> (4 * i)) & 15];
-    } while (unix_find_path(socket->path, 6, NULL));
+    } while (unix_find_path(socket->net_ns, socket->path, 6, NULL));
     socket->path_len = 6;
     socket->bound = true;
 }
@@ -461,9 +465,10 @@ static int unix_address_out(const struct unix_socket *socket, uint64_t address, 
  * @brief Allocate and register a stable AF_UNIX socket object.
  * @param owner_pid Socket owner process identifier.
  * @param type Socket type.
+ * @param ns Borrowed creating network namespace, retained until final release.
  * @return New socket or null when either object or handle allocation fails.
  */
-static struct unix_socket *unix_alloc(uint32_t owner_pid, uint32_t type)
+static struct unix_socket *unix_alloc(uint32_t owner_pid, uint32_t type, struct net_namespace *ns)
 {
     struct unix_socket *socket = NULL;
     socket = (struct unix_socket *)kernel_malloc(sizeof(*socket));
@@ -473,6 +478,7 @@ static struct unix_socket *unix_alloc(uint32_t owner_pid, uint32_t type)
         .state = UNIX_SOCKET_OPEN, .type = type,
         .receive_timeout = UINT64_MAX, .send_timeout = UINT64_MAX,
         .receive_lowwater = 1,
+        .net_ns = net_namespace_get(ns),
     };
     struct task *owner = sched_find(owner_pid);
     if (owner) socket->credentials = (struct ucred){(int32_t)sched_task_tgid(owner), owner->euid, owner->egid};
@@ -480,6 +486,7 @@ static struct unix_socket *unix_alloc(uint32_t owner_pid, uint32_t type)
     socket->handle = kernel_object_insert(kernel_objects(), socket,
                                           KERNEL_OBJECT_SOCKET);
     if (!socket->handle) {
+        net_namespace_put(socket->net_ns);
         kernel_free(socket);
         return NULL;
     }
@@ -531,8 +538,8 @@ static bool unix_stream_retire_tx(struct unix_socket *socket, uint64_t limit)
 /**
  * @brief Drop one AF_UNIX socket reference and remove its final object safely.
  * @param handle Stable kernel object handle, ignored when already retired.
- * Final teardown releases the bound inode and its provider after removing the
- * endpoint from the registry. Serialized task context; no graph/module lock
+ * Final teardown releases the bound inode, its provider and network scope after
+ * removing the endpoint from the registry. Serialized task context; no graph/module lock
  * spans final backend puts or peer wakeups.
  */
 static void unix_release_handle(uint32_t handle)
@@ -582,6 +589,7 @@ static void unix_release_handle(uint32_t handle)
     while (*link && *link != socket) link = &(*link)->registry_next;
     if (*link == socket) *link = socket->registry_next;
     vfs_path_put(&socket->bound_inode);
+    net_namespace_put(socket->net_ns);
     kernel_free(socket);
 }
 
@@ -914,7 +922,7 @@ static int unix_packet_peer(struct unix_socket *socket, const void *address,
         (uintptr_t)address,length,false,&target);
     if(result)return result;
     if(!target.length)return -RELIEFOS_EINVAL;
-    *out=unix_find_path(target.path,target.length,&target.object);
+    *out=unix_find_path(socket->net_ns,target.path,target.length,&target.object);
     vfs_path_put(&target.object);
     if (!*out) return -LINUX_ECONNREFUSED;
     if ((*out)->type != socket->type) return -LINUX_EPROTOTYPE;
@@ -2949,7 +2957,7 @@ static int64_t unix_socket_dispatch(uint64_t number, uint64_t a0, uint64_t a1,
         if ((int)a0 != AF_UNIX) return -LINUX_EAFNOSUPPORT;
         if (type != SOCK_STREAM && type != SOCK_DGRAM && type != SOCK_SEQPACKET) return -LINUX_ESOCKTNOSUPPORT;
         if (a2 != 0 && a2 != AF_UNIX) return -LINUX_EPROTONOSUPPORT;
-        socket = unix_alloc(task->pid, type);
+        socket = unix_alloc(task->pid, type, task->net_ns);
         if (!socket) return -RELIEFOS_ENOMEM;
         {
             int fd = unix_alloc_fd(task, socket);
@@ -2976,9 +2984,9 @@ static int64_t unix_socket_dispatch(uint64_t number, uint64_t a0, uint64_t a1,
             (a2 != 0 && a2 != AF_UNIX) || (a1 & ~(uint32_t)(15 | SOCK_NONBLOCK | SOCK_CLOEXEC))) {
             return -RELIEFOS_EINVAL;
         }
-        left = unix_alloc(task->pid, type);
+        left = unix_alloc(task->pid, type, task->net_ns);
         if (!left) return -RELIEFOS_ENOMEM;
-        right = unix_alloc(task->pid, type);
+        right = unix_alloc(task->pid, type, task->net_ns);
         if (!right) {
             unix_release_handle(left->handle);
             return -RELIEFOS_ENOMEM;
@@ -3018,7 +3026,7 @@ static int64_t unix_socket_dispatch(uint64_t number, uint64_t a0, uint64_t a1,
         int ret=syscall_unix_address(task_lookup_namespace(task), task,a1,(uint32_t)a2,true,&target);
         if(ret)return ret;
         if(!target.length){unix_autobind(socket);return 0;}
-        if(!vfs_path_node(&target.object) && unix_find_path(target.path,target.length,NULL))
+        if(!vfs_path_node(&target.object) && unix_find_path(socket->net_ns,target.path,target.length,NULL))
             return -RELIEFOS_EADDRINUSE;
         socket->bound_inode=target.object;
         for(unsigned i=0;i<target.length;++i)socket->path[i]=target.path[i];
@@ -3069,7 +3077,7 @@ static int64_t unix_socket_dispatch(uint64_t number, uint64_t a0, uint64_t a1,
         if (ret == -RELIEFOS_EAGAIN) return KERNEL_SYSCALL_UNIX_CONNECT_IO_WAIT;
         if(ret)return ret;
         if(!target.length)return -RELIEFOS_EINVAL;
-        listener=unix_find_path(target.path,target.length,&target.object);
+        listener=unix_find_path(socket->net_ns,target.path,target.length,&target.object);
         vfs_path_put(&target.object);
         if (listener && listener->type != socket->type) return -LINUX_EPROTOTYPE;
         if (!listener || listener->state != UNIX_SOCKET_LISTEN) return -LINUX_ECONNREFUSED;
@@ -3079,7 +3087,7 @@ static int64_t unix_socket_dispatch(uint64_t number, uint64_t a0, uint64_t a1,
         }
         ret = unix_pending_reserve(listener, listener->pending_count + 1u);
         if (ret < 0) return ret;
-        server = unix_alloc(listener->owner_pid, listener->type);
+        server = unix_alloc(listener->owner_pid, listener->type, listener->net_ns);
         if (!server) return -RELIEFOS_ENOMEM;
         server->state = UNIX_SOCKET_CONNECTED;
         server->passcred = listener->passcred;
@@ -3496,15 +3504,17 @@ int64_t syscall_socket_dispatch(uint64_t number, uint64_t a0, uint64_t a1,
     return unix_socket_dispatch(number, a0, a1, a2, a3);
 }
 
-/** @brief Render live UNIX socket metadata with no kernel pointer disclosure.
+/** @brief Render live UNIX socket metadata in the caller's network namespace.
  * @param s Required slice; caller holds execution ownership over registry.
  * References, type, state and names come from actual live socket objects.
  */
 void unix_proc_emit(struct text_stream *s)
 {
+    const struct task *task = sched_current_task();
+    struct net_namespace *ns = task ? task->net_ns : NULL;
     text_string(s, "Num       RefCount Protocol Flags    Type St Inode Path\n");
     for (struct unix_socket *u = unix_sockets; u; u = u->registry_next) {
-        if (!u->used)
+        if (!u->used || u->net_ns != ns)
             continue;
         text_string(s, "0000000000000000: ");
         text_hex(s, u->refs, 8);

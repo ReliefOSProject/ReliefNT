@@ -234,8 +234,8 @@ short audio_timer_poll(const struct task_file *file, short events)
 static void setup_socketpair(struct unix_socket **reader_out,
                              struct unix_socket **writer_out)
 {
-    struct unix_socket *reader = unix_alloc(current.pid, SOCK_STREAM);
-    struct unix_socket *writer = unix_alloc(current.pid, SOCK_STREAM);
+    struct unix_socket *reader = unix_alloc(current.pid, SOCK_STREAM, current.net_ns);
+    struct unix_socket *writer = unix_alloc(current.pid, SOCK_STREAM, current.net_ns);
     assert(reader && writer);
     reader->state = writer->state = UNIX_SOCKET_CONNECTED;
     reader->peer_handle = writer->handle;

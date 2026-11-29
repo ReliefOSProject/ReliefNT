@@ -15,6 +15,7 @@
 #include <reliefnt/pty.h>
 #include <reliefnt/sched.h>
 #include <reliefnt/uts.h>
+#include <reliefnt/net_namespace.h>
 #include <reliefnt/drm.h>
 #include <reliefnt/loadavg.h>
 #include <reliefnt/permissions.h>

@@ -155,6 +155,13 @@ hostname 和 domainname 的复制、读取及更新由短时 UTS 自旋锁保护
 ``sethostname()`` 和 ``setdomainname()`` 按 UTS owner 的 ``CAP_SYS_ADMIN``
 授权，按长度复制 0 至 64 字节，保留换行与内嵌 NUL，尾部补零。
 
+网络空间生命周期
+================
+
+``net_namespace_create()`` 创建带不可变用户 owner 的引用计数网络身份，空指针表示永久初始网络空间。任务在 fork 时共享该身份，exec 和身份清理保留引用，wait 回收或槽位重用时释放引用。每个 Unix 套接字独立持有创建时的网络空间，最后一个套接字引用关闭时释放它，监听端创建的服务端连接继承监听端空间。
+
+当前网络身份提供 Unix 抽象地址和 proc 枚举的作用域。接口、路由、IPv4/IPv6、TCP/UDP 与 netlink 状态隔离属于后续接入步骤。``CLONE_NEWNET`` 的 clone 请求按权限返回 ``EPERM`` 或 ``EINVAL``，unshare 请求返回 ``EINVAL``。用户态创建和切换入口将在完整网络状态隔离后接通。
+
 凭据权限作用域
 ==============
 

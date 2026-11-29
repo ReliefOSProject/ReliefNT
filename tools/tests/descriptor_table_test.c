@@ -10,6 +10,7 @@
 #include <reliefnt/time.h>
 #include <reliefnt/wait.h>
 #include <reliefnt/user_namespace.h>
+#include <reliefnt/net_namespace.h>
 #include "../../fs/fs_internal.h"
 #include <reliefnt/devfs.h>
 /** @brief Keep device discovery outside this descriptor-table fixture.
@@ -635,7 +636,7 @@ static void test_unix_socket_registry_growth(void)
     enum { SOCKETS = 40 };
     struct unix_socket *sockets[SOCKETS];
     for (unsigned i = 0; i < SOCKETS; ++i) {
-        sockets[i] = unix_alloc(1000u + i, SOCK_DGRAM);
+        sockets[i] = unix_alloc(1000u + i, SOCK_DGRAM, NULL);
         assert(sockets[i]);
         for (unsigned j = 0; j < i; ++j) {
             assert(sockets[i] != sockets[j]);
@@ -646,6 +647,113 @@ static void test_unix_socket_registry_growth(void)
         unix_release_handle(sockets[i]->handle);
     assert(!unix_sockets);
     puts("PASS AF_UNIX registry grows beyond the former 32 sockets and releases stable handles");
+}
+
+/** @brief Preserve counted abstract names and socket scope across task changes. */
+static void test_unix_network_namespace(void)
+{
+    struct task *task = descriptor_audio_task(1802);
+    struct user_namespace *owner = NULL;
+    struct net_namespace *first = NULL, *second = NULL;
+    assert(!user_namespace_create(task, &owner));
+    assert(!net_namespace_create(owner, &first));
+    assert(!net_namespace_create(NULL, &second));
+    assert(owner->references == 2 && first->references == 1 && second->references == 1);
+    assert(net_namespace_create(owner, NULL) == -LINUX_EINVAL);
+    struct net_namespace *failed = first;
+    fail_allocation = 1;
+    assert(net_namespace_create(owner, &failed) == -LINUX_ENOMEM && !failed);
+    fail_allocation = 0;
+    assert(owner->references == 2 && first->references == 1);
+
+    descriptor_socket_task = task;
+    struct sockaddr_un address = {.sun_family = AF_UNIX};
+    const char name[] = "scope\0counted";
+    memcpy(address.sun_path + 1, name, sizeof(name) - 1);
+    socklen_t length = offsetof(struct sockaddr_un, sun_path) + sizeof(name);
+    int initial_fd = (int)syscall_socket_dispatch(__NR_socket, AF_UNIX, SOCK_DGRAM, 0, 0, 0, 0);
+    assert(initial_fd >= 0);
+    assert(!syscall_socket_dispatch(__NR_bind, initial_fd, (uintptr_t)&address, length, 0, 0, 0));
+
+    task->net_ns = net_namespace_get(first);
+    int first_fd = (int)syscall_socket_dispatch(__NR_socket, AF_UNIX, SOCK_DGRAM, 0, 0, 0, 0);
+    assert(first_fd >= 0);
+    assert(!syscall_socket_dispatch(__NR_bind, first_fd, (uintptr_t)&address, length, 0, 0, 0));
+    int duplicate_fd = (int)syscall_socket_dispatch(__NR_socket, AF_UNIX, SOCK_DGRAM, 0, 0, 0, 0);
+    assert(duplicate_fd >= 0);
+    assert(syscall_socket_dispatch(__NR_bind, duplicate_fd, (uintptr_t)&address, length, 0, 0, 0) == -LINUX_EADDRINUSE);
+
+    net_namespace_put(task->net_ns);
+    task->net_ns = net_namespace_get(second);
+    int second_fd = (int)syscall_socket_dispatch(__NR_socket, AF_UNIX, SOCK_DGRAM, 0, 0, 0, 0);
+    assert(second_fd >= 0);
+    struct unix_socket *first_socket = unix_from_file(task_file_for_fd(task, first_fd));
+    struct unix_socket *second_socket = unix_from_file(task_file_for_fd(task, second_fd));
+    struct unix_socket *peer = NULL;
+    assert(unix_packet_peer(second_socket, &address, length, &peer) == -LINUX_ECONNREFUSED);
+    assert(!syscall_socket_dispatch(__NR_bind, second_fd, (uintptr_t)&address, length, 0, 0, 0));
+    assert(!unix_packet_peer(first_socket, &address, length, &peer) && peer == first_socket);
+    assert(!unix_packet_peer(second_socket, &address, length, &peer) && peer == second_socket);
+
+    /* Transferring the OFD preserves its creator scope in a different task. */
+    struct task_file transferred = {0};
+    assert(!task_file_reference(&transferred, task_file_for_fd(task, first_fd)));
+    struct task *receiver = descriptor_audio_task(1803);
+    receiver->net_ns = net_namespace_get(second);
+    descriptor_socket_task = receiver;
+    assert(!unix_packet_peer(unix_from_file(task_file_description(&transferred)), &address, length, &peer));
+    assert(peer == first_socket);
+    clear_task_file(&transferred);
+    net_namespace_put(receiver->net_ns);
+    free(receiver);
+    descriptor_socket_task = task;
+
+    char proc[2048] = {0}, visible[64], hidden[64];
+    struct text_stream stream = {.buffer = proc, .capacity = sizeof(proc) - 1};
+    unix_proc_emit(&stream);
+    snprintf(visible, sizeof(visible), " %llu ", (unsigned long long)((1ULL << 60) | second_socket->handle));
+    snprintf(hidden, sizeof(hidden), " %llu ", (unsigned long long)((1ULL << 60) | first_socket->handle));
+    assert(strstr(proc, visible) && !strstr(proc, hidden));
+
+    /* A listener keeps its original scope even after its owner changes scope. */
+    address.sun_path[1] = 'l';
+    int listener_fd = (int)syscall_socket_dispatch(__NR_socket, AF_UNIX, SOCK_STREAM, 0, 0, 0, 0);
+    int client_fd = (int)syscall_socket_dispatch(__NR_socket, AF_UNIX, SOCK_STREAM, 0, 0, 0, 0);
+    assert(listener_fd >= 0 && client_fd >= 0);
+    assert(!syscall_socket_dispatch(__NR_bind, listener_fd, (uintptr_t)&address, length, 0, 0, 0));
+    assert(!syscall_socket_dispatch(__NR_listen, listener_fd, 1, 0, 0, 0, 0));
+    net_namespace_put(task->net_ns);
+    task->net_ns = net_namespace_get(first);
+    assert(!syscall_socket_dispatch(__NR_connect, client_fd, (uintptr_t)&address, length, 0, 0, 0));
+    int accepted_fd = (int)syscall_socket_dispatch(__NR_accept, listener_fd, 0, 0, 0, 0, 0);
+    assert(accepted_fd >= 0);
+    memset(proc, 0, sizeof(proc));
+    stream = (struct text_stream){.buffer = proc, .capacity = sizeof(proc) - 1};
+    unix_proc_emit(&stream);
+    snprintf(hidden, sizeof(hidden), " %llu ", (unsigned long long)task_file_for_fd(task, accepted_fd)->socket_ino);
+    assert(!strstr(proc, hidden));
+
+    uint64_t references = first->references;
+    fail_allocation = 1;
+    assert(syscall_socket_dispatch(__NR_socket, AF_UNIX, SOCK_STREAM, 0, 0, 0, 0) == -LINUX_ENOMEM);
+    fail_allocation = 0;
+    assert(first->references == references);
+    struct task_file *occupied;
+    while (task_allocate_fd(task, 0, &occupied) >= 0) {}
+    assert(syscall_socket_dispatch(__NR_socket, AF_UNIX, SOCK_STREAM, 0, 0, 0, 0) == -LINUX_EMFILE);
+    assert(first->references == references);
+    syscall_release_task_files(task);
+    assert(!unix_sockets && first->references == 2 && second->references == 1);
+    net_namespace_put(task->net_ns);
+    task->net_ns = NULL;
+    net_namespace_put(first);
+    net_namespace_put(second);
+    assert(owner->references == 1);
+    user_namespace_put(owner);
+    sched_task_file_release(task);
+    descriptor_socket_task = NULL;
+    free(task);
+    puts("PASS network namespace owner, counted UNIX isolation, OFD transfer, accept scope and rollback");
 }
 
 /** @brief Verify Linux AF_UNIX backlog zero, one, and negative boundaries. */
@@ -960,8 +1068,8 @@ static void test_audio_pcm_descriptions(void)
 static void descriptor_socket_pair(struct task *sender, struct task *receiver,
                                     int *send_fd, int *receive_fd)
 {
-    struct unix_socket *left = unix_alloc(sender->pid, SOCK_DGRAM);
-    struct unix_socket *right = unix_alloc(receiver->pid, SOCK_DGRAM);
+    struct unix_socket *left = unix_alloc(sender->pid, SOCK_DGRAM, sender->net_ns);
+    struct unix_socket *right = unix_alloc(receiver->pid, SOCK_DGRAM, receiver->net_ns);
     assert(left && right);
     left->state = right->state = UNIX_SOCKET_CONNECTED;
     left->peer_handle = right->handle;
@@ -1366,6 +1474,41 @@ static void writer_namespace_close(struct vfs_namespace *ns,struct task *task,st
 {
     vfs_path_put(&task->fs_paths.root);vfs_path_put(&task->fs_paths.cwd);vfs_path_put(root);
     assert(!vfs_namespace_destroy(ns) && !writer_path_pins);
+}
+
+/** @brief Resolve shared filesystem socket inodes across network scopes. */
+static void test_unix_network_namespace_path(void)
+{
+    struct task *task = descriptor_audio_task(1804);
+    struct net_namespace *first = NULL, *second = NULL;
+    assert(!net_namespace_create(NULL, &first));
+    assert(!net_namespace_create(NULL, &second));
+    descriptor_inode = (struct storage_inode_ref){.references = 1,
+        .node = {.type = RELIEFOS_FS_TYPE_SOCKET, .first_cluster = 502}};
+    struct vfs_namespace ns = {0};
+    struct vfs_path root = {0}, path = {0}, alias = {0};
+    writer_namespace_open(&ns, task, &root);
+    assert(!vfs_path_lookup(&ns, &root, &root, "module.ko", 0, &path));
+    vfs_path_get(&path, &alias);
+    struct unix_socket *socket = unix_alloc(task->pid, SOCK_DGRAM, first);
+    assert(socket);
+    socket->bound = true;
+    socket->path_len = sizeof("module.ko");
+    memcpy(socket->path, "module.ko", socket->path_len);
+    vfs_path_get(&path, &socket->bound_inode);
+    assert(unix_find_path(second, "module.ko", sizeof("module.ko"), &alias) == socket);
+    assert(unix_find_path(NULL, "renamed", sizeof("renamed"), &alias) == socket);
+    assert(!unix_find_path(second, "module.ko", sizeof("module.ko"), NULL));
+    unix_release_handle(socket->handle);
+    assert(first->references == 1 && second->references == 1);
+    vfs_path_put(&alias);
+    vfs_path_put(&path);
+    writer_namespace_close(&ns, task, &root);
+    net_namespace_put(first);
+    net_namespace_put(second);
+    sched_task_file_release(task);
+    free(task);
+    puts("PASS filesystem UNIX inode identity remains reachable across network scopes");
 }
 
 /** @brief Catch raw local chown IDs, partial mutation and changed lookup errors. */
@@ -3447,6 +3590,8 @@ int main(void)
     test_nonblocking_drm_read_dispatch();
     test_audio_write_batch();
     kernel_objects_init();
+    test_unix_network_namespace();
+    test_unix_network_namespace_path();
     test_unix_socket_registry_growth();
     test_unix_listener_backlog_boundaries();
     test_unix_listener_backlog_growth();

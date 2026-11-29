@@ -71,7 +71,7 @@ void net_udp_proc_emit(struct text_stream *s);
  * @param s Required output stream; caller holds execution ownership.
  */
 void net_loopback_proc_emit(struct text_stream *s);
-/** @brief Emit UNIX sockets under caller execution ownership, without pointers.
+/** @brief Emit UNIX sockets from the caller's network namespace without pointers.
  * @param s Required output stream; abstract names use the Linux @ convention.
  */
 void unix_proc_emit(struct text_stream *s);

@@ -213,6 +213,8 @@ struct task *alloc_task_slot(void)
             tasks[i]->user_ns = NULL;
             uts_namespace_put(tasks[i]->uts_ns);
             tasks[i]->uts_ns = NULL;
+            net_namespace_put(tasks[i]->net_ns);
+            tasks[i]->net_ns = NULL;
             struct sched_task_object *object = (struct sched_task_object *)tasks[i];
             object->futex_exit = (struct futex_exit_cursor){0};
             object->exec_prepared = NULL;

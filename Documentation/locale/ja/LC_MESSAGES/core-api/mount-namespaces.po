@@ -389,3 +389,12 @@ msgstr "UTS の切り替えには、現在のユーザー名前空間と対象 U
 
 msgid "``struct uts_namespace`` 使用原子引用计数，任务和 nsfs 后端分别持有引用， 最后一个引用释放时同时释放 owner 用户空间。空指针表示永久初始 UTS 空间。 hostname 和 domainname 的复制、读取及更新由短时 UTS 自旋锁保护。 ``sethostname()`` 和 ``setdomainname()`` 按 UTS owner 的 ``CAP_SYS_ADMIN`` 授权，按长度复制 0 至 64 字节，保留换行与内嵌 NUL，尾部补零。"
 msgstr "``struct uts_namespace`` はアトミックな参照カウントを使用し、タスクと nsfs バックエンドがそれぞれ参照を保持します。最後の参照を解放すると owner ユーザー名前空間も解放します。NULL ポインターは永続的な初期 UTS 名前空間を表します。hostname と domainname のコピー、読み取り、更新は短時間保持する UTS スピンロックで保護します。``sethostname()`` と ``setdomainname()`` は UTS owner の ``CAP_SYS_ADMIN`` で認可し、長さに従って 0 から 64 バイトをコピーします。改行と埋め込み NUL を保持し、末尾をゼロで埋めます。"
+
+msgid "网络空间生命周期"
+msgstr "ネットワーク名前空間の寿命"
+
+msgid "``net_namespace_create()`` 创建带不可变用户 owner 的引用计数网络身份，空指针表示永久初始网络空间。任务在 fork 时共享该身份，exec 和身份清理保留引用，wait 回收或槽位重用时释放引用。每个 Unix 套接字独立持有创建时的网络空间，最后一个套接字引用关闭时释放它，监听端创建的服务端连接继承监听端空间。"
+msgstr "``net_namespace_create()`` は不変のユーザー owner を持つ参照カウント付きネットワーク識別を作成します。空ポインターは永続的な初期ネットワーク名前空間を表します。タスクは fork 時に識別を共有し、exec と ID のクリア後も参照を保持し、wait による回収またはスロット再利用時に解放します。各 Unix ソケットは作成時のネットワーク名前空間を独立して保持し、最後の参照を閉じると解放します。サーバー側の接続はリスナーの名前空間を継承します。"
+
+msgid "当前网络身份提供 Unix 抽象地址和 proc 枚举的作用域。接口、路由、IPv4/IPv6、TCP/UDP 与 netlink 状态隔离属于后续接入步骤。``CLONE_NEWNET`` 的 clone 请求按权限返回 ``EPERM`` 或 ``EINVAL``，unshare 请求返回 ``EINVAL``。用户态创建和切换入口将在完整网络状态隔离后接通。"
+msgstr "現在のネットワーク識別は Unix 抽象アドレスと proc 列挙のスコープを提供します。インターフェイス、経路、IPv4/IPv6、TCP/UDP、netlink の状態分離は後続の統合作業です。``CLONE_NEWNET`` を指定した clone は権限に応じて ``EPERM`` または ``EINVAL`` を返し、unshare は ``EINVAL`` を返します。ネットワーク状態の分離が完了した後で、ユーザー空間の作成と切り替え入口を接続します。"

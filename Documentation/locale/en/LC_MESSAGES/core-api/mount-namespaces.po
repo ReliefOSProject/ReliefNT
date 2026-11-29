@@ -444,3 +444,12 @@ msgstr "UTS switching requires ``CAP_SYS_ADMIN`` in both the current user namesp
 
 msgid "``struct uts_namespace`` 使用原子引用计数，任务和 nsfs 后端分别持有引用， 最后一个引用释放时同时释放 owner 用户空间。空指针表示永久初始 UTS 空间。 hostname 和 domainname 的复制、读取及更新由短时 UTS 自旋锁保护。 ``sethostname()`` 和 ``setdomainname()`` 按 UTS owner 的 ``CAP_SYS_ADMIN`` 授权，按长度复制 0 至 64 字节，保留换行与内嵌 NUL，尾部补零。"
 msgstr "``struct uts_namespace`` uses atomic reference counting. Tasks and nsfs backends each retain references. Releasing the final reference also releases the owner user namespace. A null pointer denotes the permanent initial UTS namespace. A short-held UTS spinlock protects hostname and domainname copies, reads and updates. ``sethostname()`` and ``setdomainname()`` authorize against ``CAP_SYS_ADMIN`` in the UTS owner, copy 0 to 64 bytes by length, preserve newlines and embedded NUL bytes, and zero-pad the end."
+
+msgid "网络空间生命周期"
+msgstr "Network namespace lifetime"
+
+msgid "``net_namespace_create()`` 创建带不可变用户 owner 的引用计数网络身份，空指针表示永久初始网络空间。任务在 fork 时共享该身份，exec 和身份清理保留引用，wait 回收或槽位重用时释放引用。每个 Unix 套接字独立持有创建时的网络空间，最后一个套接字引用关闭时释放它，监听端创建的服务端连接继承监听端空间。"
+msgstr "``net_namespace_create()`` creates a reference-counted network identity with an immutable user owner. A null pointer denotes the permanent initial network namespace. Tasks share the identity on fork, retain it across exec and identity cleanup, and release it on wait reaping or slot reuse. Each Unix socket independently retains its creating network namespace until its final reference closes. Server connections inherit the listener namespace."
+
+msgid "当前网络身份提供 Unix 抽象地址和 proc 枚举的作用域。接口、路由、IPv4/IPv6、TCP/UDP 与 netlink 状态隔离属于后续接入步骤。``CLONE_NEWNET`` 的 clone 请求按权限返回 ``EPERM`` 或 ``EINVAL``，unshare 请求返回 ``EINVAL``。用户态创建和切换入口将在完整网络状态隔离后接通。"
+msgstr "The current network identity scopes Unix abstract addresses and proc enumeration. Interface, route, IPv4/IPv6, TCP/UDP and netlink state isolation are subsequent integration steps. Clone requests using ``CLONE_NEWNET`` return ``EPERM`` or ``EINVAL`` according to authority. Unshare requests return ``EINVAL``. Userspace creation and switching will be connected after complete network state isolation."

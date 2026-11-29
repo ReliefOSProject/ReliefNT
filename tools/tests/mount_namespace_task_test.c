@@ -100,6 +100,7 @@ static void retire_child(struct task *child)
     sched_task_identity_detach(child);
     user_namespace_put(child->user_ns);
     uts_namespace_put(child->uts_ns);
+    net_namespace_put(child->net_ns);
     task_zero(child);
     child->state = TASK_EXITED;
     child->running_cpu = SCHED_CPU_NONE;
@@ -676,6 +677,9 @@ int main(void)
     uint64_t capability = 1ULL << CAP_SYS_ADMIN;
     parent->cap_permitted = capability;
     parent->cap_effective = capability;
+    struct net_namespace *network = NULL;
+    assert(!net_namespace_create(NULL, &network));
+    parent->net_ns = network;
     for (unsigned versioned = 0; versioned < 2; ++versioned) {
         parent->cap_effective = 0;
         assert(clone_namespace(parent, user, versioned, CLONE_NEWNS) == -LINUX_EPERM);
@@ -695,6 +699,7 @@ int main(void)
         mount_budget = -1;
         assert(mount_allocations == 2 && next_mount_id == mount_id);
         assert(!child->pid && child->state == TASK_EXITED && !child->identity_token);
+        assert(network->references == 1);
         assert(proc_created == before && charges == old_charges);
         assert(user->parent_tid == 0x44444444 && user->child_tid == 0x44444444);
         assert(ns.references == 1 && root->references == root_refs && volume->references == refs);
@@ -708,7 +713,9 @@ int main(void)
         assert(((struct clone_operands *)mm_phys_to_virt(tid))->child_tid == (uint32_t)pid);
         assert(proc_created == before + 1 && charges == old_charges + 1);
         assert_snapshot(child, parent);
+        assert(child->net_ns == network && network->references == 2);
         retire_child(child);
+        assert(network->references == 1);
         assert(ns.references == 1 && root->references == root_refs && volume->references == refs);
     }
     struct user_namespace *user_scope;
@@ -723,6 +730,7 @@ int main(void)
         assert(child->user_ns == user_scope && user_scope->references == 2);
         task_clear_identity(child);
         assert(child->user_ns == user_scope);
+        assert(child->net_ns == network && network->references == 2);
         retire_child(child);
         assert(user_scope->references == 1);
     }
@@ -738,6 +746,9 @@ int main(void)
     check_mount_user_setns(parent);
     check_uts_creation(parent, child, user);
     check_uts_setns(parent);
+    assert(parent->net_ns == network && network->references == 1);
+    parent->net_ns = NULL;
+    net_namespace_put(network);
     sched_task_fs_release(parent);
     /* Retiring nsfs captures can enqueue their graphs and backing mounts. */
     while (vfs_reclaim_mounts(16)) {}

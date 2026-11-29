@@ -188,7 +188,8 @@ int sched_clone_validate_flags(uint64_t flags,uint64_t tls)
  * A new mount graph retains the candidate user scope or the parent's current
  * scope and locks inherited attachments when its owner changes.
  * CLONE_NEWUTS copies names into a scope owned by the candidate user namespace.
- * Other children share the source UTS scope. Every rollback releases both scopes.
+ * Other children share the source UTS scope. Network identity is shared by every
+ * child. Every rollback releases its retained namespace references.
  */
 int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flags,
                            uint64_t stack, uint64_t parent_tid,
@@ -259,6 +260,7 @@ int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flag
     *child = *parent;
     child->user_ns = user_namespace_get(parent->user_ns);
     child->uts_ns = flags & CLONE_NEWUTS ? uts_ns : uts_namespace_get(parent->uts_ns);
+    child->net_ns = net_namespace_get(parent->net_ns);
     uts_ns = NULL;
     if (user_ns) {
         sched_task_user_namespace_install(child, user_ns);
@@ -617,6 +619,8 @@ fail:
     child->user_ns = NULL;
     uts_namespace_put(child->uts_ns);
     child->uts_ns = NULL;
+    net_namespace_put(child->net_ns);
+    child->net_ns = NULL;
     if (!child->shared_mm) {
         address_space_destroy(sched_task_as(child));
         sched_task_vma_release(child);

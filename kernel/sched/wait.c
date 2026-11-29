@@ -298,6 +298,8 @@ static int64_t sched_wait_child(uint32_t waiter_pid, int32_t wanted_pid,
             reap_task->user_ns = NULL;
             uts_namespace_put(reap_task->uts_ns);
             reap_task->uts_ns = NULL;
+            net_namespace_put(reap_task->net_ns);
+            reap_task->net_ns = NULL;
             task_release_limits(reap_task);
             reap_task->flags &= ~(TASK_FLAG_WAITABLE_CHILD | TASK_FLAG_REAP_IN_PROGRESS);
             task_copy_name(reap_task, "reaped");
