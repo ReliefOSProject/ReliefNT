@@ -1125,6 +1125,8 @@
         "-Iinclude",
         "-Iinclude/uapi",
         "tools/tests/task8_metadata_user_test.c",
+        "kernel/syscall/fs/stat.c",
+        "kernel/sched/user_namespace.c",
         "-o",
         "{tmp}/metadata-user-green-3"
       ]
@@ -1152,6 +1154,8 @@
         "-Iinclude",
         "-Iinclude/uapi",
         "tools/tests/task8_metadata_user_test.c",
+        "kernel/syscall/fs/stat.c",
+        "kernel/sched/user_namespace.c",
         "-o",
         "{tmp}/metadata-user-noswap"
       ]

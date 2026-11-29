@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "../internal.h"
 #include <reliefnt/swap.h>
+#include <reliefnt/user_namespace.h>
 
 /* Retain attachment metadata alongside the completed inode snapshot while
  * preparing user output. These values are not collected again on copyout retry. */
@@ -180,7 +181,9 @@ static int metadata_at_stat(struct vfs_namespace *ns,struct task *task,int32_t d
  * metadata retrieval and writable-range validation. Provider waits retain the
  * original inode/OFD; no graph/module spinlock spans I/O. Statx advertises
  * mount-root detection and reports the legacy mount ID when available,
- * regardless of the requested mask.
+ * regardless of the requested mask. Ownership is retained as global IDs across
+ * output-page waits, then mapped into the caller's user namespace at copyout.
+ * Unmapped IDs use 65534 and unaligned stat/statx output is supported.
  */
 int64_t syscall_metadata(struct vfs_namespace *ns,struct task *task,uint64_t number,
                            uint64_t a0,uint64_t a1,uint64_t a2,uint64_t a3,uint64_t a4)
@@ -250,6 +253,8 @@ int64_t syscall_metadata(struct vfs_namespace *ns,struct task *task,uint64_t num
     rc=metadata_prepare_result(task,output,output_size,slot,result_kind,&value,sizeof(value),NULL);
     if(rc)return rc;
     if(!user_range_writable(output,output_size))return -RELIEFOS_EFAULT;
+    value.stat.st_uid=user_namespace_id_from_kernel_munged(task->user_ns,false,value.stat.st_uid);
+    value.stat.st_gid=user_namespace_id_from_kernel_munged(task->user_ns,true,value.stat.st_gid);
     if(statx) {
         struct linux_statx extended;
         linux_statx_from_legacy(&extended,&value.stat,LINUX_STATX_BASIC_STATS);
@@ -259,8 +264,8 @@ int64_t syscall_metadata(struct vfs_namespace *ns,struct task *task,uint64_t num
         }
         extended.stx_attributes_mask |= LINUX_STATX_ATTR_MOUNT_ROOT;
         if(value.mount_root)extended.stx_attributes |= LINUX_STATX_ATTR_MOUNT_ROOT;
-        *(struct linux_statx *)(uintptr_t)output=extended;
-    } else *(struct linux_stat_abi *)(uintptr_t)output=value.stat;
+        __builtin_memcpy((void *)(uintptr_t)output,&extended,sizeof(extended));
+    } else __builtin_memcpy((void *)(uintptr_t)output,&value.stat,sizeof(value.stat));
     return 0;
 }
 

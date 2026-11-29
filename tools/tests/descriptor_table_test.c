@@ -9,6 +9,7 @@
 #include <reliefnt/sched.h>
 #include <reliefnt/time.h>
 #include <reliefnt/wait.h>
+#include <reliefnt/user_namespace.h>
 #include "../../fs/fs_internal.h"
 #include <reliefnt/devfs.h>
 /** @brief Keep device discovery outside this descriptor-table fixture.
@@ -22,6 +23,8 @@ int devfs_lookup_rdev(uint32_t type,uint64_t device,struct storage_node *out)
 static struct storage_inode_ref descriptor_inode;
 static unsigned descriptor_truncates;
 static int descriptor_truncate_error,descriptor_inode_get_error;
+static bool descriptor_pty_permissions_enabled;
+static struct reliefos_permissions descriptor_pty_permissions;
 
 static struct task *descriptor_dispatch_task;
 static unsigned transfer_pipe_mode,transfer_pipe_calls,transfer_pipe_bytes;
@@ -304,14 +307,22 @@ long driver_manager_audio_write_bound(uint32_t generation, const void *data,
 { (void)generation; (void)data; (void)count; (void)status; abort(); }
 int driver_manager_audio_state_bound(uint32_t generation, struct reliefos_audio_state *state)
 { (void)generation; (void)state; abort(); }
-/* These newly linked open/stat branches are forbidden in this regular-file
- * provider fixture. Real DAC is linked; unrelated hardware/PTY/shmem entry
- * points fail loudly instead of standing in for regular namespace behavior. */
+/* Real DAC is linked. PTY metadata is enabled only by the ownership fixture.
+ * Unrelated hardware/shmem entry points fail loudly at the provider boundary. */
 uint64_t storage_volume_device(uint32_t volume){assert(!volume);return 1;}
 int storage_inode_stat(const struct storage_node *node,struct linux_stat_abi *out){(void)node;(void)out;abort();}
-int pty_get_node(uint32_t id,struct storage_node *node){(void)id;(void)node;abort();}
+int pty_get_node(uint32_t id,struct storage_node *node)
+{
+    assert(descriptor_pty_permissions_enabled && id==1);
+    *node=(struct storage_node){.type=RELIEFOS_FS_TYPE_DEVICE,
+        .flags=STORAGE_NODE_FLAG_PTY,.first_cluster=1};return 0;
+}
 int pty_inode_permissions(const struct storage_node *node,struct reliefos_permissions *value,bool write)
-{(void)node;(void)value;(void)write;abort();}
+{
+    assert(descriptor_pty_permissions_enabled && node->first_cluster==1);
+    if(write)descriptor_pty_permissions=*value;else *value=descriptor_pty_permissions;
+    return 0;
+}
 int32_t pty_create(uint32_t owner){(void)owner;abort();}
 int pty_destroy(uint32_t owner,uint32_t id){(void)owner;(void)id;abort();}
 void pty_open_controlling(uint32_t id,uint32_t caller,int readable){(void)id;(void)caller;(void)readable;abort();}
@@ -1227,6 +1238,22 @@ static void test_standard_character_stat(void)
     puts("PASS Linux devfs identities and independent native inode rdev");
 }
 
+/** @brief Publish nonidentity maps through the real captured proc controls. */
+static struct user_namespace *descriptor_user_namespace(void)
+{
+    struct task root={.cap_effective=UINT64_MAX};
+    struct user_namespace *ns=NULL;struct user_namespace_file control;uint32_t written;
+    assert(!user_namespace_create(&root,&ns));
+    const char *maps[]={"0 1000 8\n","0 3000 8\n"};
+    for(unsigned group=0;group<2;++group) {
+        assert(!user_namespace_file_open(ns,&root,group ? USER_NAMESPACE_GID_MAP :
+            USER_NAMESPACE_UID_MAP,true,&control));
+        assert(!user_namespace_file_write(&control,&root,0,maps[group],strlen(maps[group]),&written));
+        user_namespace_file_close(&control);
+    }
+    return ns;
+}
+
 static void test_materialized_console_permissions(void)
 {
     struct task *task=calloc(1,sizeof(*task));assert(task);
@@ -1245,6 +1272,12 @@ static void test_materialized_console_permissions(void)
     file->flags|=TASK_FILE_FLAG_PATH;
     assert(syscall_permissions(NULL,task,LINUX_SYS_FCHMOD,0,0666,0,0,0)==-RELIEFOS_EBADF);
     file->flags&=~TASK_FILE_FLAG_PATH;
+    assert(!syscall_permissions(NULL,task,LINUX_SYS_FCHOWN,0,1002,3003,0,0));
+    task->user_ns=descriptor_user_namespace();task->fsuid=1002;task->fsgid=3003;
+    assert(!syscall_permissions(NULL,task,LINUX_SYS_FCHOWN,0,2,3,0,0));
+    assert(!linux_stat_from_fd(task,0,false,&changed) && changed.st_uid==1002 && changed.st_gid==3003);
+    assert(syscall_permissions(NULL,task,LINUX_SYS_FCHOWN,0,8,3,0,0)==-RELIEFOS_EINVAL);
+    user_namespace_put(task->user_ns);task->user_ns=NULL;task->fsuid=task->fsgid=0;
     assert(!syscall_permissions(NULL,task,LINUX_SYS_FCHOWN,0,original.st_uid,original.st_gid,0,0));
     assert(!syscall_permissions(NULL,task,LINUX_SYS_FCHMOD,0,original.st_mode&07777,0,0,0));
     assert(!linux_stat_from_fd(task,0,false,&changed) && changed.st_mode==original.st_mode &&
@@ -1298,6 +1331,7 @@ static void test_finit_preflight_retires_other_io(void)
 /* One regular inode provider boundary around the actual namespace, DAC,
  * canonical OFD, open/truncate and stat dispatch implementations. */
 static unsigned writer_path_pins;
+static struct reliefos_permissions writer_file_permissions={0644,0,0};
 static int writer_path_lookup(void *context,const struct storage_node *parent,const char *name,struct storage_node *out)
 {
     (void)context;assert(parent->type==RELIEFOS_FS_TYPE_DIR);
@@ -1311,7 +1345,11 @@ static bool writer_path_same(void *context,const struct storage_node *one,const 
 {(void)context;return one->first_cluster==two->first_cluster && one->type==two->type;}
 static int writer_path_permissions(void *context,const struct vfs_path *path,struct reliefos_permissions *value,bool write)
 {
-    (void)context;assert(!write);*value=(struct reliefos_permissions){vfs_path_node(path)->type==RELIEFOS_FS_TYPE_DIR ? 0755 : 0644,0,0};return 0;
+    (void)context;
+    if(vfs_path_node(path)->type==RELIEFOS_FS_TYPE_DIR) {
+        assert(!write);*value=(struct reliefos_permissions){0755,0,0};
+    } else if(write)writer_file_permissions=*value;else *value=writer_file_permissions;
+    return 0;
 }
 static int writer_path_truncate(void *context,struct storage_node *node,uint64_t size)
 {(void)context;return storage_truncate_held_node(node,size);}
@@ -1328,6 +1366,83 @@ static void writer_namespace_close(struct vfs_namespace *ns,struct task *task,st
 {
     vfs_path_put(&task->fs_paths.root);vfs_path_put(&task->fs_paths.cwd);vfs_path_put(root);
     assert(!vfs_namespace_destroy(ns) && !writer_path_pins);
+}
+
+/** @brief Catch raw local chown IDs, partial mutation and changed lookup errors. */
+static void test_namespace_chown(void)
+{
+    struct task *task=calloc(1,sizeof(*task));assert(task);
+    task->limits.nofile.rlim_cur=64;task->cap_effective=UINT64_MAX;
+    task->fsuid=1002;task->fsgid=3003;task->user_ns=descriptor_user_namespace();
+    const uint32_t group=3004;assert(!task_groups_set(task,&group,1));
+    descriptor_inode=(struct storage_inode_ref){.references=1,
+        .node={.type=RELIEFOS_FS_TYPE_FILE,.flags=STORAGE_NODE_FLAG_TMPFS,.first_cluster=501}};
+    writer_file_permissions=(struct reliefos_permissions){06755,1002,3003};
+    struct vfs_namespace ns={0};struct vfs_path root={0};writer_namespace_open(&ns,task,&root);
+    uint64_t name=(uintptr_t)"/module.ko",empty=(uintptr_t)"";
+    int fd=syscall_open_object(&ns,task,LINUX_AT_FDCWD,name,LINUX_O_RDONLY,0);
+    int pathfd=syscall_open_object(&ns,task,LINUX_AT_FDCWD,name,LINUX_O_PATH,0);
+    assert(fd>=0 && pathfd>=0);
+    struct {
+        uint64_t number,a0,a1,a2,a3,a4;
+    } calls[]={
+        {LINUX_SYS_CHOWN,name,2,4,0,0},
+        {LINUX_SYS_LCHOWN,name,2,4,0,0},
+        {LINUX_SYS_FCHOWNAT,LINUX_AT_FDCWD,name,2,4,0},
+        {LINUX_SYS_FCHOWN,fd,2,4,0,0},
+        {LINUX_SYS_FCHOWNAT,pathfd,empty,2,4,LINUX_AT_EMPTY_PATH},
+    };
+    for(unsigned i=0;i<sizeof(calls)/sizeof(calls[0]);++i) {
+        writer_file_permissions=(struct reliefos_permissions){06755,1002,3003};
+        assert(!syscall_permissions(&ns,task,calls[i].number,calls[i].a0,calls[i].a1,
+            calls[i].a2,calls[i].a3,calls[i].a4));
+        assert(writer_file_permissions.uid==1002 && writer_file_permissions.gid==3004 &&
+            writer_file_permissions.mode==0755);
+        const uint32_t invalid[][2]={{8,4},{2,8},{UINT32_MAX,8},{8,UINT32_MAX}};
+        for(unsigned j=0;j<sizeof(invalid)/sizeof(invalid[0]);++j) {
+            writer_file_permissions=(struct reliefos_permissions){06755,1002,3003};
+            bool at=calls[i].number==LINUX_SYS_FCHOWNAT;
+            assert(syscall_permissions(&ns,task,calls[i].number,calls[i].a0,
+                at ? calls[i].a1 : invalid[j][0],at ? invalid[j][0] : invalid[j][1],
+                at ? invalid[j][1] : 0,calls[i].a4)==-RELIEFOS_EINVAL);
+            assert(writer_file_permissions.uid==1002 && writer_file_permissions.gid==3003 &&
+                writer_file_permissions.mode==06755);
+        }
+    }
+    assert(!syscall_permissions(&ns,task,LINUX_SYS_FCHOWN,fd,UINT32_MAX,4,0,0));
+    assert(writer_file_permissions.uid==1002 && writer_file_permissions.gid==3004);
+    assert(!syscall_permissions(&ns,task,LINUX_SYS_FCHOWN,fd,2,UINT32_MAX,0,0));
+    assert(writer_file_permissions.uid==1002 && writer_file_permissions.gid==3004);
+    assert(!syscall_permissions(&ns,task,LINUX_SYS_FCHOWN,fd,UINT32_MAX,UINT32_MAX,0,0));
+    writer_file_permissions.uid=1007;
+    assert(syscall_permissions(&ns,task,LINUX_SYS_FCHOWN,fd,2,4,0,0)==-RELIEFOS_EPERM);
+    assert(writer_file_permissions.uid==1007 && writer_file_permissions.gid==3004);
+    assert(syscall_permissions(&ns,task,LINUX_SYS_CHOWN,(uintptr_t)"/missing",8,8,0,0)==-RELIEFOS_ENOENT);
+    assert(syscall_permissions(&ns,task,LINUX_SYS_FCHOWN,-1,8,8,0,0)==-RELIEFOS_EBADF);
+    assert(syscall_permissions(&ns,task,LINUX_SYS_FCHOWN,pathfd,8,8,0,0)==-RELIEFOS_EBADF);
+    assert(!vfs_path_bind_remount(&root,MS_RDONLY));
+    for(unsigned i=0;i<sizeof(calls)/sizeof(calls[0]);++i) {
+        bool at=calls[i].number==LINUX_SYS_FCHOWNAT;
+        assert(syscall_permissions(&ns,task,calls[i].number,calls[i].a0,
+            at ? calls[i].a1 : 8,8,at ? 8 : 0,calls[i].a4)==-RELIEFOS_EROFS);
+    }
+    assert(!vfs_path_bind_remount(&root,0));
+    struct task_file *anonymous;int anonymous_fd=task_allocate_fd(task,3,&anonymous);assert(anonymous_fd>=0);
+    assert(syscall_permissions(&ns,task,LINUX_SYS_FCHOWN,anonymous_fd,8,8,0,0)==-RELIEFOS_EOPNOTSUPP);
+    task_discard_file_fd(task,anonymous_fd);task_discard_file_fd(task,pathfd);task_discard_file_fd(task,fd);
+    writer_namespace_close(&ns,task,&root);writer_file_permissions=(struct reliefos_permissions){0644,0,0};
+
+    descriptor_pty_permissions_enabled=true;task->pty_id=1;
+    descriptor_pty_permissions=(struct reliefos_permissions){0600,1002,3003};
+    sched_task_fds(task)->closed_stdio_mask=0;
+    assert(!syscall_permissions(NULL,task,LINUX_SYS_FCHOWN,0,2,4,0,0));
+    assert(descriptor_pty_permissions.uid==1002 && descriptor_pty_permissions.gid==3004);
+    assert(syscall_permissions(NULL,task,LINUX_SYS_FCHOWN,0,8,4,0,0)==-RELIEFOS_EINVAL);
+    assert(descriptor_pty_permissions.uid==1002 && descriptor_pty_permissions.gid==3004);
+    descriptor_pty_permissions_enabled=false;task->pty_id=0;
+    task_groups_put(task->groups);user_namespace_put(task->user_ns);
+    sched_task_file_release(task);free(task);
+    puts("PASS namespace chown: paths, held/O_PATH FDs, terminal ownership, sentinels, atomic rejection and lookup precedence");
 }
 
 /** @brief Let a caller detect O_PATH via F_GETFL without admitting I/O. */
@@ -3324,6 +3439,7 @@ int main(void)
     test_mmap_retry_description();
     test_standard_character_stat();
     test_materialized_console_permissions();
+    test_namespace_chown();
     test_finit_preflight_before_allocation();
     test_finit_preflight_retires_other_io();
     test_regular_inode_writer_ofd_lifetime();
