@@ -37,6 +37,13 @@ utimensat(fd, NULL, times, 0) 更新该 fd 持有的 inode，改名或 unlink �
 ``O_NOFOLLOW``，不包含由 ``F_GETFD`` 查询的 close-on-exec 标志。复制描述符
 保留同一打开状态；``F_SETFL`` 和 ``ioctl`` 对 ``O_PATH`` 描述符返回 ``EBADF``。
 
+``flock`` 支持普通文件和实际打开的设备节点，包括 ``/dev/console``。
+设备描述符以只读、只写或读写方式打开时，均可取得共享锁或独占锁。锁使用实际
+打开的设备 inode 身份，硬链接和 bind 别名共享锁，独立创建的设备节点及独立
+文件系统实例各自持锁。``dup`` 共享锁所有权，解锁或最后一个打开文件描述
+引用关闭时释放锁。引导期无路径设备保留固有节点身份。``O_PATH`` 和匿名
+eventfd 描述符返回 ``EBADF``。
+
 Linux 请求值
 ============
 

@@ -674,6 +674,16 @@ void copy_text(char *dst, uint32_t cap, const char *src);
 
 void syscall_flock_release_owner(struct task_file *owner);
 
+/**
+ * @brief Apply an OFD-owned advisory lock to a regular file or opened device node.
+ * @param fd_arg Linux descriptor number, interpreted as an unsigned 32-bit value.
+ * @param operation Shared, exclusive or unlock operation with optional nonblocking mode.
+ * @return Zero, negative errno, or KERNEL_SYSCALL_BLOCKED on a lock conflict.
+ * @note Either device access mode permits either lock type. Device nodes require
+ * TASK_FILE_FLAG_DEV_NODE. O_PATH returns EBADF. Dup/fork share ownership until
+ * unlock or final description release. Caller holds execution ownership while
+ * using the existing lock table and retained device inode identity.
+ */
 int64_t syscall_flock(uint64_t fd_arg, uint32_t operation);
 
 /**

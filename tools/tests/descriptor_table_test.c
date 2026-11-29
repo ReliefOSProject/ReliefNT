@@ -1638,6 +1638,148 @@ static void test_flock_promotion(void)
     puts("PASS flock owner promotion: exclusive/shared, ENOMEM rollback and final close");
 }
 
+/** @brief Exercise device-node flock admission and console OFD lifetime through real descriptors. */
+static void test_console_flock(void)
+{
+    const uint32_t access_modes[] = {RELIEFOS_O_RDONLY, RELIEFOS_O_WRONLY, RELIEFOS_O_RDWR};
+    const struct storage_node console = {
+        .type = RELIEFOS_FS_TYPE_DEVICE,
+        .flags = STORAGE_NODE_FLAG_DEV_NODE,
+        .first_cluster = STORAGE_DEV_KIND_CONSOLE,
+        .volume_id = STORAGE_VOLUME_ROOT,
+    };
+    struct storage_node null_device = console;
+    null_device.first_cluster = STORAGE_DEV_KIND_NULL;
+
+    for (unsigned i = 0; i < sizeof(access_modes) / sizeof(access_modes[0]); ++i) {
+        struct task *task = calloc(1, sizeof(*task));
+        assert(task);
+        task->limits.nofile.rlim_cur = 64;
+        descriptor_dispatch_task = task;
+        int owner = alloc_task_fd(task, &console,
+            TASK_FILE_FLAG_DEV_NODE | access_modes[i] | LINUX_O_NOCTTY, "/dev/console");
+        int contender = alloc_task_fd(task, &console,
+            TASK_FILE_FLAG_DEV_NODE | RELIEFOS_O_RDONLY, "/dev/console");
+        int independent = alloc_task_fd(task, &null_device,
+            TASK_FILE_FLAG_DEV_NODE | TASK_FILE_FLAG_DEV_NULL | RELIEFOS_O_RDONLY, "/dev/null");
+        int path_only = alloc_task_fd(task, &console,
+            TASK_FILE_FLAG_DEV_NODE | TASK_FILE_FLAG_PATH, "/dev/console");
+        int anonymous = syscall_eventfd_create(0, 0);
+        assert(owner >= 0 && contender >= 0 && independent >= 0 && path_only >= 0 &&
+               anonymous >= 0);
+        assert(syscall_flock(anonymous, RELIEFOS_FLOCK_EX | RELIEFOS_FLOCK_NB) == -RELIEFOS_EBADF);
+
+        int64_t result = syscall_legacy_descriptors(LINUX_SYS_FLOCK, owner,
+            RELIEFOS_FLOCK_EX, 0, 0, 0, 0);
+        if (result != 0)
+            fprintf(stderr, "FAIL console flock access=%u returned %lld, expected 0\n",
+                    access_modes[i], (long long)result);
+        assert(result == 0);
+        assert(syscall_flock(contender, RELIEFOS_FLOCK_EX | RELIEFOS_FLOCK_NB) == -RELIEFOS_EWOULDBLOCK);
+        assert(syscall_flock(contender, RELIEFOS_FLOCK_SH | RELIEFOS_FLOCK_NB) == -RELIEFOS_EWOULDBLOCK);
+        assert(syscall_flock(independent, RELIEFOS_FLOCK_EX | RELIEFOS_FLOCK_NB) == 0);
+        assert(syscall_flock(path_only, RELIEFOS_FLOCK_EX | RELIEFOS_FLOCK_NB) == -RELIEFOS_EBADF);
+        assert(syscall_flock(path_only, RELIEFOS_FLOCK_SH | RELIEFOS_FLOCK_NB) == -RELIEFOS_EBADF);
+        assert(syscall_flock(path_only, RELIEFOS_FLOCK_UN) == -RELIEFOS_EBADF);
+        assert(syscall_flock(UINT32_MAX, RELIEFOS_FLOCK_EX | RELIEFOS_FLOCK_NB) == -RELIEFOS_EBADF);
+
+        int duplicate = task_duplicate_file_fd(task, owner, 0, 0);
+        assert(duplicate >= 0);
+        task_discard_file_fd(task, owner);
+        assert(syscall_flock(contender, RELIEFOS_FLOCK_EX | RELIEFOS_FLOCK_NB) == -RELIEFOS_EWOULDBLOCK);
+        assert(syscall_flock(duplicate, RELIEFOS_FLOCK_UN) == 0);
+        assert(syscall_flock(contender, RELIEFOS_FLOCK_SH | RELIEFOS_FLOCK_NB) == 0);
+        assert(syscall_flock(duplicate, RELIEFOS_FLOCK_SH | RELIEFOS_FLOCK_NB) == 0);
+        task_discard_file_fd(task, duplicate);
+        assert(syscall_flock(contender, RELIEFOS_FLOCK_EX | RELIEFOS_FLOCK_NB) == 0);
+        task_discard_file_fd(task, contender);
+        int reopened = alloc_task_fd(task, &console,
+            TASK_FILE_FLAG_DEV_NODE | RELIEFOS_O_RDONLY, "/dev/console");
+        assert(reopened >= 0);
+        assert(syscall_flock(reopened, RELIEFOS_FLOCK_EX | RELIEFOS_FLOCK_NB) == 0);
+
+        descriptor_dispatch_task = NULL;
+        syscall_release_task_files(task);
+        free(task);
+        assert(console_references == 0);
+    }
+    puts("PASS console flock: read/write access, independent opens/devices, shared locks, dup/final close and O_PATH/anonymous EBADF");
+}
+
+/** @brief Expose two console-device inodes and one alias in a fixture filesystem. */
+static int flock_device_lookup(void *context, const struct storage_node *parent,
+                               const char *name, struct storage_node *out)
+{
+    (void)context;
+    assert(parent->type == RELIEFOS_FS_TYPE_DIR);
+    if (strcmp(name, "console") && strcmp(name, "alias") && strcmp(name, "other"))
+        return -ENOENT;
+    *out = (struct storage_node){
+        .type = RELIEFOS_FS_TYPE_DEVICE,
+        .flags = STORAGE_NODE_FLAG_DEV_NODE | STORAGE_NODE_FLAG_RDEV,
+        .first_cluster = strcmp(name, "other") ? 71 : 72,
+    };
+    return 0;
+}
+
+/** @brief Keep device locks on actual inodes across aliases and distinct mounts. */
+static void test_device_flock_identity(void)
+{
+    static const struct vfs_backend_ops ops = {
+        .lookup = flock_device_lookup, .retain = writer_path_retain,
+        .release = writer_path_release, .same_node = writer_path_same,
+    };
+    struct storage_node root_node = {.type = RELIEFOS_FS_TYPE_DIR, .first_cluster = 1};
+    struct storage_node console = {
+        .type = RELIEFOS_FS_TYPE_DEVICE, .flags = STORAGE_NODE_FLAG_DEV_NODE,
+        .first_cluster = STORAGE_DEV_KIND_CONSOLE, .volume_id = STORAGE_VOLUME_ROOT,
+    };
+    int contexts[2] = {0};
+    struct vfs_mount *mounts[3] = {0};
+    struct vfs_path roots[3] = {0};
+    assert(!vfs_mount_new(&ops, &contexts[0], NULL, &root_node, &mounts[0]));
+    assert(!vfs_mount_detached_root(mounts[0], &roots[0]));
+    assert(!vfs_mount_clone_root(&roots[0], &mounts[1]));
+    assert(!vfs_mount_detached_root(mounts[1], &roots[1]));
+    assert(!vfs_mount_new(&ops, &contexts[1], NULL, &root_node, &mounts[2]));
+    assert(!vfs_mount_detached_root(mounts[2], &roots[2]));
+    struct task *task = calloc(1, sizeof(*task));
+    assert(task);
+    task->limits.nofile.rlim_cur = 64;
+    descriptor_dispatch_task = task;
+    const char *names[] = {"console", "alias", "other", "console", "console"};
+    const unsigned mount_indices[] = {0, 0, 0, 1, 2};
+    int fds[5];
+    for (unsigned i = 0; i < 5; ++i) {
+        struct vfs_path path = {0};
+        assert(!vfs_path_lookup_child(&roots[mount_indices[i]], names[i], &path));
+        fds[i] = alloc_task_fd(task, &console, TASK_FILE_FLAG_DEV_NODE | RELIEFOS_O_RDWR,
+                              "/diagnostic-console");
+        assert(fds[i] >= 0);
+        task_file_bind_path(task_file_for_fd(task, fds[i]), &path);
+        vfs_path_put(&path);
+    }
+    assert(!syscall_flock(fds[0], RELIEFOS_FLOCK_EX | RELIEFOS_FLOCK_NB));
+    assert(syscall_flock(fds[1], RELIEFOS_FLOCK_EX | RELIEFOS_FLOCK_NB) == -EWOULDBLOCK);
+    assert(syscall_flock(fds[3], RELIEFOS_FLOCK_EX | RELIEFOS_FLOCK_NB) == -EWOULDBLOCK);
+    assert(!syscall_flock(fds[2], RELIEFOS_FLOCK_EX | RELIEFOS_FLOCK_NB));
+    assert(!syscall_flock(fds[4], RELIEFOS_FLOCK_EX | RELIEFOS_FLOCK_NB));
+    task_discard_file_fd(task, fds[0]);
+    assert(!syscall_flock(fds[1], RELIEFOS_FLOCK_SH | RELIEFOS_FLOCK_NB));
+    assert(syscall_flock(fds[3], RELIEFOS_FLOCK_EX | RELIEFOS_FLOCK_NB) == -EWOULDBLOCK);
+    task_discard_file_fd(task, fds[1]);
+    assert(!syscall_flock(fds[3], RELIEFOS_FLOCK_EX | RELIEFOS_FLOCK_NB));
+    syscall_release_task_files(task);
+    descriptor_dispatch_task = NULL;
+    free(task);
+    for (unsigned i = 3; i > 0; --i) {
+        vfs_path_put(&roots[i - 1]);
+        vfs_mount_put(mounts[i - 1]);
+    }
+    assert(!console_references && !writer_path_pins);
+    puts("PASS device flock identity: inode aliases, bind identity, separate mknod and filesystem instances");
+}
+
 struct descriptor_record_lock {
     int16_t type, whence;
     int32_t padding;
@@ -3228,6 +3370,8 @@ int main(void)
     assert(device_stat.st_mode == 0020660 && device_stat.st_rdev == 1);
     puts("PASS stat pipe endpoints report FIFO; character devices remain unchanged");
     test_flock_promotion();
+    test_console_flock();
+    test_device_flock_identity();
     test_epoll_open_file_description_lifetime();
     test_epoll_eventfd_dup_readiness();
     test_epoll_clone_description_lifetime();

@@ -3,7 +3,7 @@
 static bool syscall_flock_node_equal(const struct storage_node *a,
                                      const struct storage_node *b);
 
-static struct reliefos_flock_entry *syscall_flock_find(const struct storage_node *node);
+static struct reliefos_flock_entry *syscall_flock_find(const struct task_file *file);
 
 static struct reliefos_flock_entry *syscall_flock_alloc(const struct storage_node *node);
 
@@ -18,11 +18,28 @@ static bool syscall_flock_node_equal(const struct storage_node *a,
            a->volume_id == b->volume_id;
 }
 
-static struct reliefos_flock_entry *syscall_flock_find(const struct storage_node *node)
+/**
+ * @brief Find an advisory lock using the opened device inode when available.
+ * @param file Borrowed live OFD under caller-held execution ownership.
+ * @return Matching lock entry or NULL. A live lock owner supplies the retained
+ * path without an extra reference. Bind and hardlink aliases share identity,
+ * while separate device inodes and filesystem instances remain independent.
+ * Pathless bootstrap devices retain their existing intrinsic-node identity.
+ */
+static struct reliefos_flock_entry *syscall_flock_find(const struct task_file *file)
 {
-    for (uint32_t i = 0; i < RELIEFOS_FLOCK_MAX; ++i)
-        if (reliefos_flocks[i].used && syscall_flock_node_equal(&reliefos_flocks[i].node, node))
-            return &reliefos_flocks[i];
+    for (uint32_t i = 0; i < RELIEFOS_FLOCK_MAX; ++i) {
+        struct reliefos_flock_entry *entry = &reliefos_flocks[i];
+        if (!entry->used || !syscall_flock_node_equal(&entry->node, &file->node))
+            continue;
+        const struct task_file *owner = entry->owner;
+        if (!owner && entry->shared_count) owner = entry->shared_owners[0];
+        if (file->node.type == RELIEFOS_FS_TYPE_DEVICE && owner &&
+            (vfs_path_node(&file->path_ref) || vfs_path_node(&owner->path_ref)) &&
+            !vfs_path_same_inode(&file->path_ref, &owner->path_ref))
+            continue;
+        return entry;
+    }
     return NULL;
 }
 
@@ -81,6 +98,17 @@ static bool syscall_flock_conflicts(const struct reliefos_flock_entry *entry,
     return requested == RELIEFOS_FLOCK_EX || entry->type == RELIEFOS_FLOCK_EX;
 }
 
+/**
+ * @brief Apply an OFD-owned advisory lock to a regular file or opened device node.
+ * @param fd_arg Linux descriptor number, interpreted as an unsigned 32-bit value.
+ * @param operation Shared, exclusive or unlock operation with optional nonblocking mode.
+ * @return Zero on success, negative errno on failure, or KERNEL_SYSCALL_BLOCKED
+ * while waiting for a conflicting lock.
+ * @note Read-only and write-only device descriptions may acquire either lock
+ * type. Device nodes require TASK_FILE_FLAG_DEV_NODE. O_PATH descriptors return
+ * EBADF. Retained device inode identity, dup/fork owner sharing and final-close
+ * release apply under caller-held execution ownership.
+ */
 int64_t syscall_flock(uint64_t fd_arg, uint32_t operation)
 {
     struct task *task = sched_current_task();
@@ -94,8 +122,11 @@ int64_t syscall_flock(uint64_t fd_arg, uint32_t operation)
         (RELIEFOS_FLOCK_SH | RELIEFOS_FLOCK_EX)) return -RELIEFOS_EINVAL;
     file = task_file_for_fd(task, (int)(uint32_t)fd_arg);
     if (!file) return -RELIEFOS_EBADF;
-    if (file->node.type != RELIEFOS_FS_TYPE_FILE) return -RELIEFOS_EBADF;
-    entry = syscall_flock_find(&file->node);
+    if ((file->flags & TASK_FILE_FLAG_PATH) ||
+        (file->node.type != RELIEFOS_FS_TYPE_FILE &&
+         (file->node.type != RELIEFOS_FS_TYPE_DEVICE ||
+          !(file->flags & TASK_FILE_FLAG_DEV_NODE)))) return -RELIEFOS_EBADF;
+    entry = syscall_flock_find(file);
     if (operation & RELIEFOS_FLOCK_UN) {
         if (!entry || !file->flock_type) return 0;
         if (file->flock_type == RELIEFOS_FLOCK_EX && entry->owner == file) {
