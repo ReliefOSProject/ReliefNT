@@ -9,7 +9,7 @@ SOURCES = [
     "fs/vfs/mount_tree.c", "fs/vfs/lookup_cache.c", "fs/vfs/mount_table.c", "fs/vfs/path.c",
     "fs/vfs/dentry.c", "fs/vfs/file.c", "fs/vfs/open.c", "fs/vfs/attributes.c",
     "fs/vfs/mutation.c", "fs/security/access.c", "kernel/syscall/fs/create.c",
-    "kernel/syscall/fs/mutation.c",
+    "kernel/syscall/fs/mutation.c", "kernel/sched/user_namespace.c",
 ]
 with tempfile.TemporaryDirectory(prefix="reliefnt-permissions-") as directory:
     for name in ("linux_permissions", "chroot_paths"):

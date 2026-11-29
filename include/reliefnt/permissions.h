@@ -110,6 +110,24 @@ void task_groups_retain(struct task_groups *groups);
  */
 void task_groups_put(struct task_groups *groups);
 void task_groups_release(struct task *task);
+/** @brief Atomically replace supplementary groups using global kernel GIDs.
+ * @param task Execution-owned credentials whose old list remains live on error.
+ * @param ids Resident input array, possibly unaligned; NULL when count is zero.
+ * @param count Number of GIDs, at most 65536.
+ * @return Zero or negative EINVAL/ENOMEM. Sorts global IDs, retaining duplicates.
+ * Allocates one immutable list and releases the old reference only on success.
+ */
 int task_groups_set(struct task *task, const uint32_t *ids, uint32_t count);
+/** @brief Map and atomically replace a task's supplementary groups.
+ * @param task Execution-owned credentials whose old list remains live on error.
+ * @param ns Borrowed input namespace, NULL for global kernel IDs.
+ * @param ids Resident local GID array, possibly unaligned; NULL for zero count.
+ * @param count Number of GIDs, at most 65536.
+ * @return Zero or negative EINVAL/ENOMEM. Rejects any unmapped or invalid GID
+ * before publication, then sorts global IDs and retains duplicates.
+ * Caller validates user memory and authorizes the operation before calling.
+ */
+int task_groups_set_mapped(struct task *task, const struct user_namespace *ns,
+                           const uint32_t *ids, uint32_t count);
 
 #endif

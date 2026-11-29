@@ -108,6 +108,10 @@ void pci_unmap_mmio(void *pointer, uint64_t bytes)
 uint64_t mm_alloc_pages_below(uint32_t pages, uint64_t mask)
 { (void)pages; (void)mask; abort(); }
 uint64_t mm_alloc_page(void) { return (uintptr_t)aligned_alloc(4096, 4096); }
+/** @brief Provide the fixture's fixed 64 MiB capacity for tmpfs defaults.
+ * @return Total memory in KiB, independent of transient host allocations.
+ */
+uint64_t mm_total_memory_kib(void) { return 65536; }
 void *mm_phys_to_virt(uint64_t physical) { return (void *)(uintptr_t)physical; }
 void mm_free_page(uint64_t p) { free((void *)(uintptr_t)p); }
 uint64_t mm_virt_to_phys(const void *address) { return (uintptr_t)address; }

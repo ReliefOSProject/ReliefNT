@@ -57,6 +57,15 @@ uint32_t user_namespace_id_to_kernel(const struct user_namespace *ns, bool group
  */
 uint32_t user_namespace_id_from_kernel(const struct user_namespace *ns, bool group, uint32_t id);
 
+/** @brief Convert a global UID or GID for a userspace identity result.
+ * @param ns Borrowed live namespace, NULL for the initial identity mapping.
+ * @param group Select the GID mapping. @param id Global kernel ID.
+ * @return Local ID, or the overflow identity 65534 when no mapping exists.
+ * Allocation-free acquire of the immutable map, safe under scheduler_lock.
+ */
+uint32_t user_namespace_id_from_kernel_munged(const struct user_namespace *ns, bool group,
+                                            uint32_t id);
+
 /** @brief Test whether setgroups can run in a live namespace.
  * @param ns Borrowed namespace, NULL for the initial namespace.
  * @return True when a GID map exists and setgroups has not been denied.

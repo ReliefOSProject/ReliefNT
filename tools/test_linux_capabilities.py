@@ -12,6 +12,7 @@ with tempfile.TemporaryDirectory(prefix="reliefos-capabilities-") as directory:
         "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-pie", "-no-pie",
         "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
         "-Iinclude", "-Iinclude", "-Iinclude/uapi", "-Iinclude",
-        "tools/tests/capability_test.c", "kernel/sched/user_namespace.c", "-o", binary,
+        "tools/tests/capability_test.c", "kernel/sched/user_namespace.c",
+        "fs/security/access.c", "kernel/syscall/fs/legacy_filesystem.c", "-o", binary,
     ], cwd=ROOT, check=True)
     subprocess.run([binary], cwd=ROOT, check=True, timeout=30)

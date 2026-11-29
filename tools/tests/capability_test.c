@@ -2,12 +2,16 @@
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <reliefnt/permissions.h>
+#include "../../kernel/syscall/legacy.h"
 #include "../../kernel/syscall/process/process.c"
 
 static struct task caller, target;
 static uint64_t readonly;
 static unsigned namespace_allocations;
 static bool fail_namespace_allocation;
+static uint32_t counted_uid;
+static uint64_t counted_tasks;
 
 void *kernel_malloc(size_t size)
 {
@@ -24,7 +28,7 @@ void kernel_free(void *memory)
 }
 struct task *sched_current_task(void) { return &caller; }
 struct task *sched_find(uint32_t pid) { return pid == 17 ? &target : NULL; }
-uint64_t sched_user_task_count(uint32_t uid) { (void)uid; return 0; }
+uint64_t sched_user_task_count(uint32_t uid) { counted_uid = uid; return counted_tasks; }
 bool user_range_ok(uint64_t p, uint64_t n) { return p >= 4096 && n <= UINT64_MAX - p; }
 bool user_range_writable(uint64_t p, uint64_t n) { return p != readonly && user_range_ok(p, n); }
 /* Standard ID syscalls must not consult a userspace service or mutate peers. */
@@ -103,9 +107,237 @@ static void test_namespace_authority(void)
     puts("PASS user namespace capability ancestry, ownership, lifetime, OOM and depth");
 }
 
+/** @brief Publish real maps through the same controls used by procfs. */
+static struct user_namespace *mapped_namespace(bool deny_groups)
+{
+    struct task root = {.cap_effective = (UINT64_C(1) << (CAP_LAST_CAP + 1)) - 1};
+    struct user_namespace *ns = NULL;
+    struct user_namespace_file file;
+    uint32_t written;
+    assert(!user_namespace_create(&root, &ns));
+    if (deny_groups) {
+        assert(!user_namespace_file_open(ns, &root, USER_NAMESPACE_SETGROUPS, true, &file));
+        assert(!user_namespace_file_write(&file, &root, 0, "deny", 4, &written));
+        user_namespace_file_close(&file);
+    }
+    const char uid_map[] = "0 1000 8\n20 2000 3\n";
+    const char gid_map[] = "0 3000 8\n20 2500 3\n";
+    assert(!user_namespace_file_open(ns, &root, USER_NAMESPACE_UID_MAP, true, &file));
+    assert(!user_namespace_file_write(&file, &root, 0, uid_map, sizeof(uid_map) - 1, &written));
+    user_namespace_file_close(&file);
+    assert(!user_namespace_file_open(ns, &root, USER_NAMESPACE_GID_MAP, true, &file));
+    assert(!user_namespace_file_write(&file, &root, 0, gid_map, sizeof(gid_map) - 1, &written));
+    user_namespace_file_close(&file);
+    return ns;
+}
+
+/** @brief Check userspace IDs while all stored credentials remain global. */
+static void test_namespace_ids(void)
+{
+    const uint64_t caps = (UINT64_C(1) << (CAP_LAST_CAP + 1)) - 1;
+    struct user_namespace *ns = mapped_namespace(false);
+    caller = (struct task){.user_ns = ns, .uid = 1001, .euid = 1002, .suid = 1003,
+        .fsuid = 1004, .gid = 3001, .egid = 3002, .sgid = 3003, .fsgid = 3004,
+        .cap_effective = caps, .cap_permitted = caps};
+    assert(syscall_process_control(LINUX_SYS_GETUID, 0, 0, 0, 0) == 1);
+    assert(syscall_process_control(LINUX_SYS_GETEUID, 0, 0, 0, 0) == 2);
+    assert(syscall_process_control(LINUX_SYS_GETGID, 0, 0, 0, 0) == 1);
+    assert(syscall_process_control(LINUX_SYS_GETEGID, 0, 0, 0, 0) == 2);
+    _Alignas(4) unsigned char output[13] = {0};
+    uint32_t values[3];
+    assert(!syscall_process_control(LINUX_SYS_GETRESUID, (uintptr_t)(output + 1),
+        (uintptr_t)(output + 5), (uintptr_t)(output + 9), 0));
+    __builtin_memcpy(values, output + 1, sizeof(values));
+    assert(values[0] == 1 && values[1] == 2 && values[2] == 3);
+    assert(!syscall_process_control(LINUX_SYS_GETRESGID, (uintptr_t)(output + 1),
+        (uintptr_t)(output + 5), (uintptr_t)(output + 9), 0));
+    __builtin_memcpy(values, output + 1, sizeof(values));
+    assert(values[0] == 1 && values[1] == 2 && values[2] == 3);
+    readonly = (uintptr_t)(output + 5);
+    assert(syscall_process_control(LINUX_SYS_GETRESUID, (uintptr_t)(output + 1),
+        readonly, (uintptr_t)(output + 9), 0) == -LINUX_EFAULT);
+    readonly = 0;
+
+    assert(syscall_process_control(LINUX_SYS_SETUID, 2000, 0, 0, 0) == -LINUX_EINVAL);
+    assert(syscall_process_control(LINUX_SYS_SETGID, 3000, 0, 0, 0) == -LINUX_EINVAL);
+    assert(caller.uid == 1001 && caller.gid == 3001);
+    assert(!syscall_process_control(LINUX_SYS_SETUID, 1, 0, 0, 0));
+    assert(caller.uid == 1001 && caller.euid == 1001 && caller.suid == 1001 && caller.fsuid == 1001);
+    assert(!syscall_process_control(LINUX_SYS_SETGID, 2, 0, 0, 0));
+    assert(caller.gid == 3002 && caller.egid == 3002 && caller.sgid == 3002 && caller.fsgid == 3002);
+    assert(!syscall_process_control(LINUX_SYS_SETREUID, 20, 21, 0, 0));
+    assert(caller.uid == 2000 && caller.euid == 2001 && caller.suid == 2001 && caller.fsuid == 2001);
+    assert(!syscall_process_control(LINUX_SYS_SETREGID, 21, 20, 0, 0));
+    assert(caller.gid == 2501 && caller.egid == 2500 && caller.sgid == 2500 && caller.fsgid == 2500);
+    assert(syscall_process_control(LINUX_SYS_SETREUID, 0, 8, 0, 0) == -LINUX_EINVAL);
+    assert(syscall_process_control(LINUX_SYS_SETREGID, 8, 0, 0, 0) == -LINUX_EINVAL);
+    assert(caller.uid == 2000 && caller.gid == 2501);
+    assert(!syscall_process_control(LINUX_SYS_SETRESUID, 0, UINT32_MAX, 2, 0));
+    assert(caller.uid == 1000 && caller.euid == 2001 && caller.suid == 1002);
+    assert(!syscall_process_control(LINUX_SYS_SETRESGID, 0, UINT32_MAX, 2, 0));
+    assert(caller.gid == 3000 && caller.egid == 2500 && caller.sgid == 3002);
+    assert(syscall_process_control(LINUX_SYS_SETRESUID, 1, 2, 8, 0) == -LINUX_EINVAL);
+    assert(syscall_process_control(LINUX_SYS_SETRESGID, 1, 8, 2, 0) == -LINUX_EINVAL);
+    assert(caller.uid == 1000 && caller.euid == 2001 && caller.suid == 1002);
+    assert(caller.gid == 3000 && caller.egid == 2500 && caller.sgid == 3002);
+    assert(!syscall_process_control(LINUX_SYS_SETRESUID, UINT32_MAX, UINT32_MAX, UINT32_MAX, 0));
+    assert(caller.uid == 1000 && caller.euid == 2001 && caller.suid == 1002);
+    assert(syscall_process_control(LINUX_SYS_SETFSUID, 3, 0, 0, 0) == 21);
+    assert(caller.fsuid == 1003);
+    assert(syscall_process_control(LINUX_SYS_SETFSGID, 3, 0, 0, 0) == 20);
+    assert(caller.fsgid == 3003);
+    assert(syscall_process_control(LINUX_SYS_SETFSUID, 8, 0, 0, 0) == 3 && caller.fsuid == 1003);
+    assert(syscall_process_control(LINUX_SYS_SETFSGID, UINT32_MAX, 0, 0, 0) == 3 && caller.fsgid == 3003);
+
+    caller.uid = caller.euid = caller.suid = caller.fsuid = 9999;
+    caller.gid = caller.egid = caller.sgid = caller.fsgid = 9999;
+    assert(syscall_process_control(LINUX_SYS_GETUID, 0, 0, 0, 0) == 65534);
+    assert(syscall_process_control(LINUX_SYS_GETEUID, 0, 0, 0, 0) == 65534);
+    assert(syscall_process_control(LINUX_SYS_GETGID, 0, 0, 0, 0) == 65534);
+    assert(syscall_process_control(LINUX_SYS_GETEGID, 0, 0, 0, 0) == 65534);
+    assert(!syscall_process_control(LINUX_SYS_GETRESUID, (uintptr_t)&values[0],
+        (uintptr_t)&values[1], (uintptr_t)&values[2], 0));
+    assert(values[0] == 65534 && values[1] == 65534 && values[2] == 65534);
+    assert(!syscall_process_control(LINUX_SYS_GETRESGID, (uintptr_t)&values[0],
+        (uintptr_t)&values[1], (uintptr_t)&values[2], 0));
+    assert(values[0] == 65534 && values[1] == 65534 && values[2] == 65534);
+    assert(syscall_process_control(LINUX_SYS_SETFSUID, UINT32_MAX, 0, 0, 0) == 65534);
+    assert(syscall_process_control(LINUX_SYS_SETFSGID, 8, 0, 0, 0) == 65534);
+    assert(caller.fsuid == 9999 && caller.fsgid == 9999);
+
+    caller = (struct task){.user_ns = ns, .uid = 1001, .euid = 1002, .suid = 1003,
+        .fsuid = 1002, .gid = 3001, .egid = 3002, .sgid = 3003, .fsgid = 3002};
+    assert(syscall_process_control(LINUX_SYS_SETUID, 0, 0, 0, 0) == -LINUX_EPERM);
+    assert(!syscall_process_control(LINUX_SYS_SETUID, 3, 0, 0, 0));
+    assert(caller.uid == 1001 && caller.euid == 1003 && caller.suid == 1003);
+    assert(!syscall_process_control(LINUX_SYS_SETRESUID, 3, 1, 3, 0));
+    assert(caller.uid == 1003 && caller.euid == 1001 && caller.suid == 1003);
+    assert(!syscall_process_control(LINUX_SYS_SETGID, 3, 0, 0, 0));
+    assert(caller.gid == 3001 && caller.egid == 3003 && caller.sgid == 3003);
+    assert(!syscall_process_control(LINUX_SYS_SETREGID, 3, 1, 0, 0));
+    assert(caller.gid == 3003 && caller.egid == 3001 && caller.sgid == 3001);
+    user_namespace_put(ns);
+    caller = (struct task){0};
+    assert(!namespace_allocations);
+    puts("PASS namespace ID syscall mapping, overflow, sentinels and atomic validation");
+}
+
+/** @brief Root capability transitions use the UID zero of the current scope. */
+static void test_namespace_root_fixup(void)
+{
+    const uint64_t caps = (1ULL << CAP_SETUID) | (1ULL << CAP_DAC_OVERRIDE) |
+        (1ULL << CAP_KILL) | (1ULL << CAP_SYS_BOOT);
+    struct user_namespace *ns = mapped_namespace(false);
+    caller = (struct task){.user_ns = ns, .uid = 1000, .euid = 1000, .suid = 1000,
+        .fsuid = 1000, .cap_permitted = caps, .cap_effective = caps, .cap_ambient = 1ULL << CAP_KILL};
+    assert(!syscall_process_control(LINUX_SYS_SETUID, 1, 0, 0, 0));
+    assert(!caller.cap_permitted && !caller.cap_effective && !caller.cap_ambient);
+    caller = (struct task){.user_ns = ns, .uid = 1000, .euid = 1001, .suid = 1001,
+        .fsuid = 1001, .cap_permitted = caps};
+    assert(!syscall_process_control(LINUX_SYS_SETRESUID, UINT32_MAX, 0, UINT32_MAX, 0));
+    assert(caller.cap_effective == caps && caller.euid == 1000);
+    assert(!syscall_process_control(LINUX_SYS_SETRESUID, UINT32_MAX, 1, UINT32_MAX, 0));
+    assert(!caller.cap_effective && caller.cap_permitted == caps);
+    caller = (struct task){.user_ns = ns, .uid = 1000, .euid = 1000, .suid = 1000,
+        .fsuid = 1000, .cap_permitted = caps, .cap_effective = caps};
+    assert(syscall_process_control(LINUX_SYS_SETFSUID, 1, 0, 0, 0) == 0);
+    assert(caller.cap_effective == (caps & ~(1ULL << CAP_DAC_OVERRIDE)));
+    assert(syscall_process_control(LINUX_SYS_SETFSUID, 0, 0, 0, 0) == 1);
+    assert(caller.cap_effective == caps);
+    caller.securebits = SECBIT_KEEP_CAPS;
+    caller.cap_ambient = 1ULL << CAP_KILL;
+    assert(!syscall_process_control(LINUX_SYS_SETUID, 2, 0, 0, 0));
+    assert(caller.cap_permitted == caps && !caller.cap_effective && !caller.cap_ambient);
+    caller = (struct task){.user_ns = ns, .uid = 1000, .euid = 1000, .suid = 1000,
+        .fsuid = 1000, .cap_permitted = caps, .cap_effective = caps,
+        .securebits = SECBIT_NO_SETUID_FIXUP, .cap_ambient = 1ULL << CAP_KILL};
+    counted_tasks = 2;
+    sched_task_limits(&caller)->nproc.rlim_cur = 1;
+    assert(!syscall_process_control(LINUX_SYS_SETUID, 2, 0, 0, 0));
+    assert(caller.cap_permitted == caps && caller.cap_effective == caps && caller.cap_ambient);
+    assert(caller.nproc_exceeded && counted_uid == 1002);
+    assert(!syscall_process_control(LINUX_SYS_SETUID, 0, 0, 0, 0));
+    assert(caller.nproc_exceeded && counted_uid == 1000);
+    counted_tasks = 0;
+    assert(syscall_process_control(LINUX_SYS_REBOOT, 0, 0, 0, 0) == -LINUX_EPERM);
+    user_namespace_put(ns);
+    caller = (struct task){0};
+    assert(!namespace_allocations);
+    puts("PASS namespace root set-ID fixups, securebits and global process counts");
+}
+
+/** @brief Supplementary groups are mapped before global sorting and publication. */
+static void test_namespace_groups(void)
+{
+    struct user_namespace *ns = mapped_namespace(false);
+    caller = (struct task){.user_ns = ns, .cap_effective = 1ULL << CAP_SETGID};
+    _Alignas(4) unsigned char input[17];
+    const uint32_t ids[] = {1, 20, 1, 0};
+    __builtin_memcpy(input + 1, ids, sizeof(ids));
+    assert(!syscall_legacy_filesystem(LINUX_SYS_SETGROUPS, 4, (uintptr_t)(input + 1), 0, 0, 0, 0));
+    assert(caller.groups && caller.groups->count == 4);
+    const uint32_t kernel_ids[] = {2500, 3000, 3001, 3001};
+    assert(!__builtin_memcmp(caller.groups->ids, kernel_ids, sizeof(kernel_ids)));
+    assert(syscall_legacy_filesystem(LINUX_SYS_GETGROUPS, 0, 0, 0, 0, 0, 0) == 4);
+    assert(syscall_legacy_filesystem(LINUX_SYS_GETGROUPS, 4, (uintptr_t)(input + 1), 0, 0, 0, 0) == 4);
+    uint32_t output[4];
+    __builtin_memcpy(output, input + 1, sizeof(output));
+    assert(output[0] == 20 && output[1] == 0 && output[2] == 1 && output[3] == 1);
+    struct task_groups *previous = caller.groups;
+    task_groups_retain(previous);
+    const uint32_t invalid[] = {0, 8};
+    assert(syscall_legacy_filesystem(LINUX_SYS_SETGROUPS, 2, (uintptr_t)invalid, 0, 0, 0, 0) == -LINUX_EINVAL);
+    assert(caller.groups == previous && previous->references == 2);
+    fail_namespace_allocation = true;
+    assert(syscall_legacy_filesystem(LINUX_SYS_SETGROUPS, 4, (uintptr_t)ids, 0, 0, 0, 0) == -LINUX_ENOMEM);
+    fail_namespace_allocation = false;
+    assert(caller.groups == previous && previous->references == 2);
+    readonly = (uintptr_t)output;
+    assert(syscall_legacy_filesystem(LINUX_SYS_GETGROUPS, 4, readonly, 0, 0, 0, 0) == -LINUX_EFAULT);
+    readonly = 0;
+    assert(syscall_legacy_filesystem(LINUX_SYS_SETGROUPS, 1, 0, 0, 0, 0, 0) == -LINUX_EFAULT);
+    assert(syscall_legacy_filesystem(LINUX_SYS_GETGROUPS, 3, (uintptr_t)output, 0, 0, 0, 0) == -LINUX_EINVAL);
+    assert(syscall_legacy_filesystem(LINUX_SYS_SETGROUPS, UINT32_MAX, 0, 0, 0, 0, 0) == -LINUX_EINVAL);
+    assert(syscall_legacy_filesystem(LINUX_SYS_SETGROUPS, 65537, 0, 0, 0, 0, 0) == -LINUX_EINVAL);
+    caller.cap_effective = 0;
+    assert(syscall_legacy_filesystem(LINUX_SYS_SETGROUPS, 0, 0, 0, 0, 0, 0) == -LINUX_EPERM);
+    caller.cap_effective = 1ULL << CAP_SETGID;
+    assert(!syscall_legacy_filesystem(LINUX_SYS_SETGROUPS, 0, 0, 0, 0, 0, 0));
+    assert(!caller.groups && previous->references == 1);
+    task_groups_put(previous);
+    const uint32_t global_ids[] = {3000, 77};
+    assert(!task_groups_set(&caller, global_ids, 2));
+    assert(caller.groups->ids[0] == 77 && caller.groups->ids[1] == 3000);
+    assert(syscall_legacy_filesystem(LINUX_SYS_GETGROUPS, 2, (uintptr_t)output, 0, 0, 0, 0) == 2);
+    assert(output[0] == 65534 && output[1] == 0);
+    task_groups_release(&caller);
+    user_namespace_put(ns);
+
+    ns = mapped_namespace(true);
+    caller = (struct task){.user_ns = ns, .cap_effective = 1ULL << CAP_SETGID};
+    assert(syscall_legacy_filesystem(LINUX_SYS_SETGROUPS, 0, 0, 0, 0, 0, 0) == -LINUX_EPERM);
+    user_namespace_put(ns);
+    struct task creator = {0};
+    assert(!user_namespace_create(&creator, &ns));
+    caller = (struct task){.user_ns = ns, .cap_effective = 1ULL << CAP_SETGID};
+    assert(syscall_legacy_filesystem(LINUX_SYS_SETGROUPS, 0, 0, 0, 0, 0, 0) == -LINUX_EPERM);
+    assert(syscall_process_control(LINUX_SYS_SETUID, 0, 0, 0, 0) == -LINUX_EINVAL);
+    user_namespace_put(ns);
+    caller = (struct task){.cap_effective = 1ULL << CAP_SETGID};
+    assert(!syscall_legacy_filesystem(LINUX_SYS_SETGROUPS, 2, (uintptr_t)global_ids, 0, 0, 0, 0));
+    assert(syscall_legacy_filesystem(LINUX_SYS_GETGROUPS, 2, (uintptr_t)output, 0, 0, 0, 0) == 2);
+    assert(output[0] == 77 && output[1] == 3000);
+    task_groups_release(&caller);
+    assert(!namespace_allocations);
+    puts("PASS mapped supplementary groups, order, duplicate IDs, denial and rollback");
+}
+
 int main(void)
 {
     test_namespace_authority();
+    test_namespace_ids();
+    test_namespace_root_fixup();
+    test_namespace_groups();
     caller = (struct task){.uid = 0, .euid = 0, .cap_effective = 0};
     assert(syscall_process_control(LINUX_SYS_REBOOT, 0, 0, 0, 0) == -LINUX_EPERM);
     caller = (struct task){.uid = 1000, .euid = 1000, .cap_effective = 1ULL << CAP_SYS_BOOT};
@@ -209,14 +441,5 @@ int main(void)
         (uintptr_t)(unaligned_data + 1), 0, 0) == 0);
     assert(syscall_process_control(LINUX_SYS_CAPSET, (uintptr_t)(unaligned_header + 1),
         (uintptr_t)(unaligned_data + 1), 0, 0) == 0);
-    /* Namespace-local privilege must not authorize a global reboot. */
-    struct user_namespace local_scope = {.references = 1, .owner = 1000, .level = 1};
-    caller = (struct task){.uid = 1000, .euid = 1000,
-        .user_ns = &local_scope,
-        .cap_effective = (1ULL << CAP_SYS_BOOT) | (1ULL << CAP_SETUID)};
-    assert(syscall_process_control(LINUX_SYS_REBOOT, 0, 0, 0, 0) == -LINUX_EPERM);
-    assert(syscall_process_control(LINUX_SYS_SETUID, 2000, 0, 0, 0) == 0);
-    assert(caller.uid == 2000 && caller.euid == 2000);
-    puts("PASS namespace-local credentials cannot authorize global reboot");
     puts("PASS production capget/capset: root drop, subsets, read-only input, thread ID, version query, target lookup");
 }

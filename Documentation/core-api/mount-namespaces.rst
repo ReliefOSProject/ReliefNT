@@ -112,5 +112,21 @@ proc 控制文件在打开时保留目标空间、打开者空间及其标量凭
 策略提交由现有独占执行权串行化，候选解析、权限和分配失败均不发布状态；最后
 一个空间引用释放映射并逐级释放父空间。用户接口见 :doc:`../userspace-api/procfs`。
 
+身份与附加组
+============
+
+``getuid/geteuid/getgid/getegid``、``getresuid/getresgid`` 和 ``getgroups``
+使用调用方用户空间的映射输出 ID，未映射的结果为 65534。``setuid/setgid``、
+``setreuid/setregid`` 与 ``setresuid/setresgid`` 先将所有输入转换为全局 ID，
+任一输入未映射时返回 ``EINVAL``。可选输入的 ``UINT32_MAX`` 保留不修改语义。
+``setfsuid/setfsgid`` 始终返回修改前的本地文件系统 ID，拒绝未映射的请求。
+
+身份切换按当前空间的 UID 0 执行能力与 securebits 规则。任务身份、文件系统
+权限比较及进程数量统计继续使用全局 ID。``setgroups`` 要求调用方在所属空间
+具有 ``CAP_SETGID``，已经发布 GID 映射且没有禁止该操作。输入全部转换成功后，
+一次发布按全局 GID 排序的不可变列表，保留重复项。映射、用户内存或分配错误
+保留旧列表。内部 ``task_groups_set()`` 继续接收全局 ID。
+
 内核内部提供空间分配与引用接口。当前用户态 ``CLONE_NEWUSER`` 创建接口返回
-``EINVAL``；用户态 ID 边界转换、创建入口和用户空间句柄仍待接入。
+``EINVAL``。exec、文件元数据等其余用户态 ID 边界、创建入口和用户空间句柄
+仍待接入。

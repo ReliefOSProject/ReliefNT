@@ -339,6 +339,15 @@ void syscall_trace_configure(const char *cmdline);
  * @brief Dispatches process identity, groups, signals, priority, and limits.
  * Global system controls use initial user namespace capabilities. Signal,
  * priority and cross-process limit overrides use the target's owning namespace.
+ * UID/GID arguments and identity results use the caller's user namespace.
+ * Unmapped input IDs fail with EINVAL, preserving optional UINT32_MAX operands.
+ * Unmapped output IDs use 65534. setfsuid/setfsgid always return the prior local
+ * filesystem identity, including when the requested change is rejected.
+ * @param number Normalized syscall selector. @param a0 First ABI argument.
+ * @param a1 Second ABI argument. @param a2 Third ABI argument.
+ * @param a3 Fourth ABI argument.
+ * @return Syscall value, negative errno, or internal retry status.
+ * The caller retains execution ownership and validates user buffers on access.
  */
 int64_t syscall_process_control(uint64_t number, uint64_t a0, uint64_t a1,
                                 uint64_t a2, uint64_t a3);

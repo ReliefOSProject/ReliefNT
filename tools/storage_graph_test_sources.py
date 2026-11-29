@@ -30,6 +30,7 @@ STORAGE_GRAPH_SOURCES = [
     'fs/vfs/write_access.c',
     'fs/vfs/storage_mount.c',
     'fs/security/access.c',
+    'kernel/sched/user_namespace.c',
     'fs/devfs/mount.c',
     'fs/devfs/identity.c',
     'fs/devfs/device.c',

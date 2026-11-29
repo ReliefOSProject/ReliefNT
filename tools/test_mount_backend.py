@@ -22,7 +22,7 @@ class MountBackend(unittest.TestCase):
                 "cc", "-std=gnu11", "-O1", "-g", "-ffunction-sections", "-fdata-sections",
                 "-Wl,--gc-sections", "-Wl,--wrap=storage_ext4_read_inode", "-Wl,--wrap=storage_read_device", "-Wl,--wrap=storage_inode_stat", "-Wl,--wrap=storage_backend_commit_rename_metadata", "-Wl,--wrap=storage_cluster_write", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
                 "-Iinclude", "-Iinclude/uapi", "tools/tests/mount_backend_test.c", "kernel/dma/buffer.c", "drivers/storage/ahci/dma.c", "drivers/storage/ahci/interrupt.c", "drivers/storage/nvme/queue.c", "block/partition/mbr.c",
-                "fs/cgroup/filesystem.c", "fs/cgroup/hierarchy.c", "fs/vfs/notify.c", "fs/nsfs/namespace.c",
+                "fs/cgroup/filesystem.c", "fs/cgroup/hierarchy.c", "fs/vfs/notify.c", "fs/nsfs/namespace.c", "kernel/sched/user_namespace.c",
                 "kernel/syscall/dispatch.c", "kernel/syscall/io/legacy_io.c", "kernel/syscall/io/io.c",
                 "kernel/syscall/io/file_io.c", "kernel/syscall/io/seek.c", "kernel/syscall/io/transfer.c",
                 "kernel/syscall/io/directory.c", "kernel/syscall/fs/metadata.c", "tools/tests/mount_backend_io_boundaries.c",

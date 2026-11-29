@@ -66,6 +66,14 @@ uint32_t user_namespace_id_from_kernel(const struct user_namespace *ns, bool gro
     return UINT32_MAX;
 }
 
+/** @copydoc user_namespace_id_from_kernel_munged */
+uint32_t user_namespace_id_from_kernel_munged(const struct user_namespace *ns, bool group,
+                                            uint32_t id)
+{
+    uint32_t local = user_namespace_id_from_kernel(ns, group, id);
+    return local == UINT32_MAX ? 65534 : local;
+}
+
 /** @copydoc user_namespace_may_setgroups */
 bool user_namespace_may_setgroups(const struct user_namespace *ns)
 {

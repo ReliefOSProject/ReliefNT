@@ -1,4 +1,5 @@
 #include "../internal.h"
+#include <reliefnt/swap.h>
 
 
 
@@ -16,6 +17,8 @@
  * @return Original result, negative errno, or internal blocking/retry status.
  * @note The caller retains the kernel execution transaction and descriptor pins.
  * Trim authorization requires CAP_SYS_ADMIN in the initial user namespace.
+ * Supplementary groups use the caller's user namespace and CAP_SETGID there,
+ * with its setgroups policy. User memory is prepared before list publication.
  */
 int64_t syscall_legacy_filesystem(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
 {
@@ -69,17 +72,33 @@ int64_t syscall_legacy_filesystem(uint64_t number, uint64_t a0, uint64_t a1, uin
         int32_t size = (int32_t)a0;
         if (!task) return -RELIEFOS_EPERM;
         if (number == LINUX_SYS_SETGROUPS) {
-            if (!(task_initial_capabilities(task) & (1ULL << CAP_SETGID))) return -RELIEFOS_EPERM;
+            if (!task_ns_capable(task, task->user_ns, CAP_SETGID) ||
+                !user_namespace_may_setgroups(task->user_ns)) return -RELIEFOS_EPERM;
             if (size < 0 || size > 65536) return -RELIEFOS_EINVAL;
-            if (size && !user_range_ok(a1, (uint64_t)size * 4)) return -RELIEFOS_EFAULT;
-            return task_groups_set(task, (const uint32_t *)(uintptr_t)a1, (uint32_t)size);
+            if (size) {
+                uint64_t bytes = (uint64_t)size * sizeof(uint32_t);
+                int prep = swap_prepare_user_range(task, a1, bytes, false);
+                if (prep == SWAP_STORAGE_CONTENDED) return KERNEL_SYSCALL_SWAP_CONTENDED;
+                if (prep < 0 || !user_range_ok(a1, bytes)) return -RELIEFOS_EFAULT;
+            }
+            return task_groups_set_mapped(task, task->user_ns,
+                (const uint32_t *)(uintptr_t)a1, (uint32_t)size);
         }
         uint32_t count = task->groups ? task->groups->count : 0;
         if (size < 0) return -RELIEFOS_EINVAL;
         if (!size) return count;
         if ((uint32_t)size < count) return -RELIEFOS_EINVAL;
-        if (count && !user_range_writable(a1, (uint64_t)count * 4)) return -RELIEFOS_EFAULT;
-        for (uint32_t i = 0; i < count; ++i) ((uint32_t *)(uintptr_t)a1)[i] = task->groups->ids[i];
+        if (count) {
+            uint64_t bytes = (uint64_t)count * sizeof(uint32_t);
+            int prep = swap_prepare_user_range(task, a1, bytes, true);
+            if (prep == SWAP_STORAGE_CONTENDED) return KERNEL_SYSCALL_SWAP_CONTENDED;
+            if (prep < 0 || !user_range_writable(a1, bytes)) return -RELIEFOS_EFAULT;
+        }
+        for (uint32_t i = 0; i < count; ++i) {
+            uint32_t id = user_namespace_id_from_kernel_munged(task->user_ns, true,
+                task->groups->ids[i]);
+            __builtin_memcpy((char *)(uintptr_t)a1 + (size_t)i * sizeof(id), &id, sizeof(id));
+        }
         return count;
     }
 

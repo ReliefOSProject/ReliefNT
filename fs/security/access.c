@@ -60,7 +60,15 @@ void task_groups_release(struct task *task)
     task_groups_put(groups);
 }
 
+/** @copydoc task_groups_set */
 int task_groups_set(struct task *task, const uint32_t *ids, uint32_t count)
+{
+    return task_groups_set_mapped(task, NULL, ids, count);
+}
+
+/** @copydoc task_groups_set_mapped */
+int task_groups_set_mapped(struct task *task, const struct user_namespace *ns,
+                           const uint32_t *ids, uint32_t count)
 {
     if (!task || count > 65536u) return -RELIEFOS_EINVAL;
     struct task_groups *groups = NULL;
@@ -70,8 +78,11 @@ int task_groups_set(struct task *task, const uint32_t *ids, uint32_t count)
         groups->references = 1;
         groups->count = count;
         for (uint32_t i = 0; i < count; ++i) {
-            if (ids[i] == UINT32_MAX) { kernel_free(groups); return -RELIEFOS_EINVAL; }
-            groups->ids[i] = ids[i];
+            uint32_t id;
+            __builtin_memcpy(&id, (const char *)ids + (size_t)i * sizeof(id), sizeof(id));
+            id = user_namespace_id_to_kernel(ns, true, id);
+            if (id == UINT32_MAX) { kernel_free(groups); return -RELIEFOS_EINVAL; }
+            groups->ids[i] = id;
         }
         /* Linux exposes the sorted supplementary list, retaining duplicates.
          * Heapsort bounds work for the full NGROUPS_MAX input. */
