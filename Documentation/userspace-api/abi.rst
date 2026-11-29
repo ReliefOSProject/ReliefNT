@@ -110,6 +110,11 @@ dup、fork 和文件映射持有的同一打开文件描述也会延续这项限
 ``FSCONFIG_CMD_CREATE`` 使用已设置选项创建文件系统，创建失败可重试。
 上下文由打开文件描述持有，dup 或 fork 后共享，最后一个引用释放时清理。
 
+由 ``mount(2)`` 或文件系统上下文创建的 tmpfs 实例，以及启动时的
+``/dev/shm``，不占用磁盘卷槽。不同实例使用不同的匿名设备号；``stat`` 和
+mountinfo 报告同一设备号，绑定挂载则沿用原实例的设备号。最后的挂载和
+inode 引用释放且相关缓存回收后，设备号才能重用。
+
 ``fsopen("proc", FSOPEN_CLOEXEC)`` 也可创建独立 proc 上下文，随后通过
 ``FSCONFIG_CMD_CREATE``、``fsmount`` 和 ``move_mount`` 创建并接入挂载。
 ``FSCONFIG_SET_STRING`` 接受支持的 ``hidepid`` 和 ``gid`` 参数，挂载属性由

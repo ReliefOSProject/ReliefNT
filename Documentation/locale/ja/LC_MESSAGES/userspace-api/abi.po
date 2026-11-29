@@ -309,6 +309,9 @@ msgstr ""
 msgid "文件系统上下文和游离挂载"
 msgstr "ファイルシステムコンテキストと未接続マウント"
 
+msgid "由 ``mount(2)`` 或文件系统上下文创建的 tmpfs 实例，以及启动时的 ``/dev/shm``，不占用磁盘卷槽。不同实例使用不同的匿名设备号；``stat`` 和 mountinfo 报告同一设备号，绑定挂载则沿用原实例的设备号。最后的挂载和 inode 引用释放且相关缓存回收后，设备号才能重用。"
+msgstr "``mount(2)`` またはファイルシステムコンテキストで作成した tmpfs インスタンスと、起動時の ``/dev/shm`` は、ディスクのボリュームスロットを消費しません。各インスタンスは個別の匿名デバイス番号を持ち、``stat`` と mountinfo は同じ番号を報告します。バインドマウントは元のインスタンスの番号を共有します。最後のマウント参照と inode 参照が解放され、関連するキャッシュが破棄された後にのみ、番号を再利用できます。"
+
 msgid "``fsopen(\"tmpfs\", FSOPEN_CLOEXEC)`` 创建文件系统上下文。调用者需要有效的 ``CAP_SYS_ADMIN``。``fsconfig`` 的 ``FSCONFIG_SET_STRING`` 接受现有 tmpfs 选项，包括 ``size``、``nr_blocks``、``nr_inodes``、``mode``、``uid`` 和 ``gid``。``FSCONFIG_SET_FLAG`` 接受 ``ro`` 和 ``rw``。 ``FSCONFIG_CMD_CREATE`` 使用已设置选项创建文件系统，创建失败可重试。 上下文由打开文件描述持有，dup 或 fork 后共享，最后一个引用释放时清理。"
 msgstr "``fsopen(\"tmpfs\", FSOPEN_CLOEXEC)`` はファイルシステムコンテキストを作成します。呼び出し元には有効な ``CAP_SYS_ADMIN`` が必要です。``fsconfig`` の ``FSCONFIG_SET_STRING`` は ``size``、``nr_blocks``、``nr_inodes``、``mode``、``uid``、``gid`` などの既存の tmpfs オプションを受け付けます。``FSCONFIG_SET_FLAG`` は ``ro`` と ``rw`` を受け付けます。``FSCONFIG_CMD_CREATE`` は設定済みオプションでファイルシステムを作成し、失敗後に再試行できます。コンテキストはオープンファイル記述に属し、dup または fork 後に共有され、最後の参照が解放されると破棄されます。"
 

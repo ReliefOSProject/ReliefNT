@@ -1,14 +1,85 @@
 /* Shared storage state, defined exactly once.  block/core/storage_types.h
  * declares these extern so every storage module can be an independent
- * translation unit instead of sharing one copy per file.  This file carries
- * no functions: host fixtures link it to get the shared state without also
- * pulling in the block-core primitives they replace with fakes. */
+ * translation unit instead of sharing one copy per file. The in-memory
+ * volume index has no dependency on block I/O, which host fixtures can fake. */
 #include <reliefnt/export.h>
-#include "storage_types.h"
+#include <linux/errno.h>
+#include "storage_core_api.h"
 
 struct storage_volume g_volumes[STORAGE_MAX_VOLUMES];
 struct storage_volume g_shmem_volume;
 struct storage_volume *g_active_volume = &g_volumes[0];
+
+#define STORAGE_RUNTIME_TMPFS_BUCKETS 256u
+static struct storage_volume *runtime_tmpfs[STORAGE_RUNTIME_TMPFS_BUCKETS];
+/* All access is execution-owned. No ID below this hint is available. */
+static uint32_t runtime_tmpfs_hint = STORAGE_RUNTIME_TMPFS_FIRST;
+static uint32_t runtime_tmpfs_count;
+
+/** @brief Locate the registry link for a valid runtime tmpfs ID.
+ * @param id ID in the runtime tmpfs range.
+ * @return Borrowed link containing the instance or the empty insertion point.
+ * Execution ownership required, no I/O or allocation.
+ */
+static struct storage_volume **storage_runtime_tmpfs_link(uint32_t id)
+{
+    struct storage_volume **link = &runtime_tmpfs[id % STORAGE_RUNTIME_TMPFS_BUCKETS];
+    while (*link && (*link)->volume_id != id)
+        link = &(*link)->runtime_next;
+    return link;
+}
+
+/** @copydoc storage_register_runtime_tmpfs */
+int storage_register_runtime_tmpfs(struct storage_volume *volume)
+{
+    if (runtime_tmpfs_count == STORAGE_RUNTIME_TMPFS_LAST - STORAGE_RUNTIME_TMPFS_FIRST + 1)
+        return -ENOSPC;
+    for (uint32_t id = runtime_tmpfs_hint; id <= STORAGE_RUNTIME_TMPFS_LAST; ++id) {
+        struct storage_volume **link = storage_runtime_tmpfs_link(id);
+        if (*link) continue;
+        volume->volume_id = id;
+        volume->runtime_next = NULL;
+        *link = volume;
+        runtime_tmpfs_hint = id + 1;
+        ++runtime_tmpfs_count;
+        return 0;
+    }
+    return -ENOSPC;
+}
+
+/** @copydoc storage_unregister_runtime_tmpfs */
+void storage_unregister_runtime_tmpfs(struct storage_volume *volume)
+{
+    uint32_t id = volume->volume_id;
+    struct storage_volume **link = storage_runtime_tmpfs_link(id);
+    if (*link != volume) return;
+    *link = volume->runtime_next;
+    --runtime_tmpfs_count;
+    if (id < runtime_tmpfs_hint) runtime_tmpfs_hint = id;
+}
+
+/** @copydoc storage_mounted_volume */
+struct storage_volume *storage_mounted_volume(uint32_t id)
+{
+    struct storage_volume *volume = NULL;
+    if (id < STORAGE_MAX_VOLUMES)
+        volume = &g_volumes[id];
+    else if (id >= STORAGE_RUNTIME_TMPFS_FIRST && id <= STORAGE_RUNTIME_TMPFS_LAST)
+        volume = *storage_runtime_tmpfs_link(id);
+    return volume && volume->ready ? volume : NULL;
+}
+
+/** @copydoc storage_node_volume */
+struct storage_volume *storage_node_volume(const struct storage_node *node)
+{
+    if (!node) return NULL;
+    uint32_t id = node->volume_id;
+    if (id >= STORAGE_MAX_VOLUMES && !(node->flags & STORAGE_NODE_FLAG_TMPFS))
+        return NULL;
+    if (id == STORAGE_SHMEM_VOLUME)
+        return g_shmem_volume.ready ? &g_shmem_volume : NULL;
+    return storage_mounted_volume(id);
+}
 
 bool storage_io_async_context;
 bool storage_io_write_started;

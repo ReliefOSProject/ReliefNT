@@ -47,27 +47,17 @@ static int storage_initial_procfs(void *context,struct vfs_mount **out)
 static int storage_initial_sysfs(void *context,struct vfs_mount **out)
 {(void)context;return sysfs_create_vfs_mount(out);}
 
-/** @brief Allocate one fresh builtin boot-shm filesystem without a mount label.
- * @param created Required empty output receiving the owned ready volume slot.
- * @return Zero or negative allocation/quota/slot errno. Caller attaches this
- * exact context at /dev/shm or destroys it after failed assembly; it never
- * guesses identity by scanning legacy path labels. Exclusive boot execution
- * required, no graph/module lock spans allocation; no ownership on failure.
+/** @brief Create the initial sticky /dev/shm as an owned memory mount.
+ * @param context Unused factory context.
+ * @param out Receives one detached mount, empty on failure.
+ * @return Zero or negative constructor errno. Exclusive boot execution;
+ * graph rollback or final retirement releases the instance independently of
+ * disk slots, just as for later tmpfs mounts.
  */
-static int storage_initial_shm(struct storage_volume **created)
+static int storage_initial_shm(void *context,struct vfs_mount **out)
 {
-    *created=NULL;
-    uint32_t slot=STORAGE_VOLUME_DYNAMIC_FIRST;
-    while(slot<STORAGE_MAX_VOLUMES && g_volumes[slot].ready)++slot;
-    if(slot==STORAGE_MAX_VOLUMES)return -ENOSPC;
-    struct tmpfs_super *fs=NULL;
-    int rc=tmpfs_new(slot,MS_NOSUID|MS_NODEV,"size=0,nr_inodes=0,mode=1777",0,0,&fs);
-    if(rc)return rc;
-    struct storage_volume *volume=&g_volumes[slot];
-    *volume=(struct storage_volume){.volume_id=slot,.kind=STORAGE_VOLUME_ANONYMOUS,.ready=true,
-        .filesystem=STORAGE_FILESYSTEM_TMPFS,.fs_ops=&storage_tmpfs_ops,.mount_flags=MS_NOSUID|MS_NODEV,.tmpfs=fs};
-    storage_copy_text(volume->tmpfs_source,sizeof(volume->tmpfs_source),"tmpfs");
-    *created=volume;return 0;
+    (void)context;
+    return storage_new_tmpfs_mount("tmpfs",MS_NOSUID|MS_NODEV,"size=0,nr_inodes=0,mode=1777",0,0,out);
 }
 
 /** @brief Assemble the one initial shared namespace before kernel path users.
@@ -84,7 +74,6 @@ int storage_namespace_bootstrap(void)
 {
     if(vfs_system_namespace())return -EBUSY;
     if(!g_volumes[0].ready)return -ENODEV;
-    struct storage_volume *created=NULL;int rc=storage_initial_shm(&created);if(rc)return rc;
     struct vfs_boot_mount mounts[STORAGE_MAX_VOLUMES+3]={
         {.target="/dev",.create=storage_initial_devfs},
         {.target="/proc",.create=storage_initial_procfs},
@@ -103,17 +92,6 @@ int storage_namespace_bootstrap(void)
             .create_directory=true,.skip_missing_target=true};
         ++optical_count;
     }
-    mounts[count++]=(struct vfs_boot_mount){.target="/dev/shm",.create=storage_initial_volume,.context=created};
-    rc=vfs_system_bootstrap(storage_initial_root,&g_volumes[0],mounts,count);
-    if(rc && created) {
-        /* Assembly retired every owned path before returning an error. Refuse
-         * destructive cleanup if a provider violated that lifetime contract. */
-        if(storage_inode_volume_busy(created->volume_id))
-            console_error("[vfs] retained boot shm volume=%u after failed assembly\n",created->volume_id);
-        else {
-            tmpfs_destroy(created->tmpfs);*created=(struct storage_volume){0};
-            storage_cache_invalidate();
-        }
-    }
-    return rc;
+    mounts[count++]=(struct vfs_boot_mount){.target="/dev/shm",.create=storage_initial_shm};
+    return vfs_system_bootstrap(storage_initial_root,&g_volumes[0],mounts,count);
 }

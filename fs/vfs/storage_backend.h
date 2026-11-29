@@ -12,6 +12,11 @@ bool storage_inode_volume_writers(uint32_t volume);
  * Caller owns the execution transaction.
  */
 bool storage_inode_volume_swap_active(uint32_t volume);
+/** @brief Drop a native mount membership after its VFS finish succeeds.
+ * @param volume Borrowed live context, nullable. The last managed membership
+ * can retire the context; the caller must not use it after the put.
+ * Caller holds execution ownership; no graph/module lock spans cleanup.
+ */
 void storage_volume_mount_put(struct storage_volume *volume);
 /** @brief Look up one component in an already selected filesystem directory.
  * @param context Borrowed storage volume, pinned by its VFS mount.

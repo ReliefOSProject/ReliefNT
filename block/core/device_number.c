@@ -2,13 +2,10 @@
 #include "storage_internal.h"
 #include <reliefnt/export.h>
 
-/** @brief Compute the same block or anonymous device identity for stat/mountinfo.
- * @param volume Required stable native instance, borrowed under execution ownership.
- * @return Registered block dev_t when known, otherwise volume_id+1 anonymous
- * identity. Pure geometry/state query, no I/O, allocation or reference transfer.
- */
+/** @copydoc storage_volume_device_number */
 uint64_t storage_volume_device_number(const struct storage_volume *volume)
 {
+    if (volume->tmpfs) return tmpfs_device_number(volume->volume_id);
     uint64_t device = 0;
     /* ISO may live on a registered memory/loop-style block device as well as
      * an optical drive. Its held whole-device identity is authoritative. */
@@ -19,14 +16,12 @@ uint64_t storage_volume_device_number(const struct storage_volume *volume)
     if(volume->filesystem==STORAGE_FILESYSTEM_ISO9660 &&
        (volume->source_disk_id&STORAGE_BLOCK_OPTICAL_BIT))
         return storage_block_rdev(STORAGE_BLOCK_VOLUME_ID(volume->source_disk_id,-1));
-    if (!volume->tmpfs) {
-        if (volume->data_partition_mount)
-            device = storage_block_rdev(STORAGE_BLOCK_VOLUME_ID(
-                volume->source_disk_id, volume->source_partition_index));
-        else if (volume->filesystem == STORAGE_FILESYSTEM_FAT32) device = volume->esp_device;
-        else if (storage_filesystem_is_ext(volume)) device = volume->ext_device;
-        else if (volume->filesystem == STORAGE_FILESYSTEM_EXFAT) device = volume->exfat_device;
-    }
+    if (volume->data_partition_mount)
+        device = storage_block_rdev(STORAGE_BLOCK_VOLUME_ID(
+            volume->source_disk_id, volume->source_partition_index));
+    else if (volume->filesystem == STORAGE_FILESYSTEM_FAT32) device = volume->esp_device;
+    else if (storage_filesystem_is_ext(volume)) device = volume->ext_device;
+    else if (volume->filesystem == STORAGE_FILESYSTEM_EXFAT) device = volume->exfat_device;
     return device ? device : (uint64_t)volume->volume_id + 1;
 }
 

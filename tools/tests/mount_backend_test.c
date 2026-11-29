@@ -1662,8 +1662,7 @@ static void initial_root_access_policy(void)
             }
         }
         vfs_path_put(&file);vfs_path_put(&root);assert(!vfs_namespace_destroy(ns));
-        assert(g_volumes[3].ready && g_volumes[3].tmpfs && !storage_inode_volume_busy(3));
-        tmpfs_destroy(g_volumes[3].tmpfs);g_volumes[3]=(struct storage_volume){0};
+        assert(!storage_mounted_volume(STORAGE_RUNTIME_TMPFS_FIRST));
     }
     g_volumes[0].mount_flags=saved_flags;g_volumes[0].fs_ops=saved_ops;
     g_volumes[0].read_only_reason=saved_readonly;test_wall_seconds=saved_clock;
@@ -1671,6 +1670,9 @@ static void initial_root_access_policy(void)
     puts("PASS boot root default relatime, explicit noatime/strictatime, statfs, cross-second reads and unchanged volume flags");
 }
 
+/** @brief Verify boot assembly can mount and roll back shm with every disk slot occupied.
+ * @param rootfs Borrowed base tmpfs for the boot mountpoints.
+ */
 static void production_initial_namespace(struct tmpfs_super *rootfs)
 {
     assert(!tmpfs_create(rootfs,"/boot",LINUX_S_IFDIR|0755,NULL,NULL));
@@ -1682,10 +1684,14 @@ static void production_initial_namespace(struct tmpfs_super *rootfs)
         struct tmpfs_super *fs=NULL;assert(!tmpfs_new(slot,0,"size=0,nr_inodes=0",0,0,&fs));
         g_volumes[slot]=(struct storage_volume){.volume_id=slot,.kind=STORAGE_VOLUME_ANONYMOUS,.ready=true,.filesystem=STORAGE_FILESYSTEM_TMPFS,.fs_ops=&storage_tmpfs_ops,.tmpfs=fs};
     }
+    /* Occupied non-optical disk slots are not themselves boot attachments. */
+    for(unsigned slot=STORAGE_VOLUME_DYNAMIC_FIRST;slot<STORAGE_MAX_VOLUMES;++slot)
+        if(!g_volumes[slot].ready)
+            g_volumes[slot]=(struct storage_volume){.volume_id=slot,.ready=true};
 
     initial_sysfs_error=true;
     assert(storage_namespace_bootstrap()==-EIO && !vfs_system_namespace());
-    assert(!g_volumes[3].ready && !g_volumes[3].tmpfs);initial_sysfs_error=false;
+    assert(!storage_mounted_volume(STORAGE_RUNTIME_TMPFS_FIRST));initial_sysfs_error=false;
     bool success=false;
     for(int budget=0;budget<80;++budget) {
         test_fail_heap_after=budget;int rc=storage_namespace_bootstrap();test_fail_heap_after=-1;
@@ -1711,7 +1717,9 @@ static void production_initial_namespace(struct tmpfs_super *rootfs)
             assert(!vfs_path_lookup(ns,&root,&root,"/mnt/new",0,&node));assert(vfs_path_node(&node)->volume_id==2);vfs_path_put(&node);
             assert(!vfs_path_lookup(ns,&root,&root,"/dev/shm",0,&node));
             assert(vfs_path_node(&node)->flags&STORAGE_NODE_FLAG_TMPFS);
-            assert(vfs_path_context(&node)==&g_volumes[3]);
+            uint32_t shm_id=vfs_path_node(&node)->volume_id;
+            assert(shm_id>=STORAGE_RUNTIME_TMPFS_FIRST &&
+                vfs_path_context(&node)==storage_mounted_volume(shm_id));
             struct reliefos_permissions mode;assert(!vfs_path_permissions(&node,&mode,false));
             assert(mode.mode==01777 && !mode.uid && !mode.gid);
             create_held_file(&node,true);vfs_path_put(&node);
@@ -1727,15 +1735,18 @@ static void production_initial_namespace(struct tmpfs_super *rootfs)
             g_volumes[2].data_partition_mount=false;g_volumes[2].source_disk_id=0;g_volumes[2].source_partition_index=0;
             vfs_path_put(&mounted);vfs_path_put(&destination);vfs_path_put(&root);
             assert(!vfs_namespace_destroy(ns));
-            assert(g_volumes[3].ready && g_volumes[3].tmpfs && !storage_inode_volume_busy(3));
-            tmpfs_destroy(g_volumes[3].tmpfs);g_volumes[3]=(struct storage_volume){0};success=true;
+            assert(!storage_mounted_volume(shm_id));success=true;
         }
-        assert(!g_volumes[3].ready && !g_volumes[3].tmpfs);
+        assert(!storage_mounted_volume(STORAGE_RUNTIME_TMPFS_FIRST));
+        for(unsigned slot=STORAGE_VOLUME_DYNAMIC_FIRST;slot<STORAGE_MAX_VOLUMES;++slot)
+            assert(g_volumes[slot].ready);
         for(unsigned slot=0;slot<STORAGE_MAX_VOLUMES;++slot)assert(!storage_inode_volume_busy(slot));
     }
     assert(success);
     initial_root_access_policy();
-    for(unsigned slot=4;slot<=5;++slot){tmpfs_destroy(g_volumes[slot].tmpfs);g_volumes[slot]=(struct storage_volume){0};}
+    for(unsigned slot=STORAGE_VOLUME_DYNAMIC_FIRST;slot<STORAGE_MAX_VOLUMES;++slot) {
+        tmpfs_destroy(g_volumes[slot].tmpfs);g_volumes[slot]=(struct storage_volume){0};
+    }
     puts("PASS storage initial namespace adapter: explicit root/devfs/providers/volume/shm, sticky volatile storage,80 allocation budgets and failed-provider rollback");
 }
 
@@ -2168,7 +2179,8 @@ static void initial_disk_root_access(struct vfs_namespace *existing,struct stora
     assert(volume->mount_flags==original_flags);
     assert(vfs_path_mount_flags(&existing_root)==existing_policy);vfs_path_put(&existing_root);
     vfs_path_put(&file);vfs_path_put(&root);assert(!vfs_namespace_destroy(ns));
-    for(unsigned slot=3;slot<=5;++slot) {
+    assert(!storage_mounted_volume(STORAGE_RUNTIME_TMPFS_FIRST));
+    for(unsigned slot=4;slot<=5;++slot) {
         assert(g_volumes[slot].ready && g_volumes[slot].tmpfs && !storage_inode_volume_busy(slot));
         tmpfs_destroy(g_volumes[slot].tmpfs);g_volumes[slot]=(struct storage_volume){0};
     }
@@ -2310,6 +2322,59 @@ static void device_mount_objects(struct vfs_namespace *ns,const struct vfs_path 
     puts("PASS real devfs mount: independent attachment/flag, null/input/shm nodes, directory iteration and MS_MOVE");
 }
 
+/** @brief Keep many isolated tmpfs backends alive without borrowing disk slots. */
+static void runtime_tmpfs_capacity(void)
+{
+    enum { count = STORAGE_MAX_VOLUMES + 12 };
+    struct vfs_path roots[count] = {0}, files[count] = {0};
+    uint64_t devices[count] = {0};
+    unsigned disk_slots = 0;
+    for (unsigned i = STORAGE_VOLUME_DYNAMIC_FIRST; i < STORAGE_MAX_VOLUMES; ++i)
+        disk_slots += g_volumes[i].ready;
+    for (unsigned i = 0; i < count; ++i) {
+        struct vfs_mount *mount = NULL;
+        assert(!storage_new_tmpfs_mount("private", MS_NOSUID, NULL, 0, 0, &mount));
+        assert(!vfs_mount_detached_root(mount, &roots[i]));
+        struct linux_stat_abi st;
+        assert(!vfs_path_stat(&roots[i], &st));
+        assert(st.st_dev && st.st_dev == mount->device && !(st.st_dev & 0xfff00u));
+        devices[i] = st.st_dev;
+        for (unsigned j = 0; j < i; ++j)
+            assert(devices[i] != devices[j]);
+        vfs_mount_put(mount);
+
+        struct reliefos_permissions mode = {0600, 0, 0};
+        assert(!vfs_path_new_file(&roots[i], "same-name", &mode, &files[i]));
+        uint32_t bytes = 0; unsigned char value = i;
+        assert(!vfs_path_write(&files[i], 0, &value, 1, &bytes) && bytes == 1);
+    }
+    unsigned used = 0;
+    for (unsigned i = STORAGE_VOLUME_DYNAMIC_FIRST; i < STORAGE_MAX_VOLUMES; ++i)
+        used += g_volumes[i].ready;
+    assert(disk_slots == used);
+    for (unsigned i = 0; i < count; ++i) {
+        const struct storage_node *node = vfs_path_node(&files[i]);
+        uint64_t flags = 0;
+        assert(!storage_node_mount_flags(node, &flags) && (flags & MS_NOSUID));
+        assert(storage_volume_device(node->volume_id) == devices[i]);
+        assert(!vfs_path_sync(&files[i], true, false));
+
+        unsigned char value = 0; uint32_t bytes = 0;
+        assert(!vfs_path_read(&files[i], 0, &value, 1, &bytes) && bytes == 1 && value == i);
+        struct linux_stat_abi st;
+        assert(!vfs_path_stat(&files[i], &st) && st.st_dev == devices[i]);
+        uint32_t id = node->volume_id;
+        vfs_path_put(&files[i]);
+        vfs_path_put(&roots[i]);
+        assert(!storage_volume_device(id) && storage_sync_volume(id) == -ENODEV);
+    }
+    struct vfs_mount *replacement = NULL;
+    assert(!storage_new_tmpfs_mount("replacement", 0, NULL, 0, 0, &replacement));
+    assert(replacement->device == devices[0]); /* the now-retired ID is reusable */
+    vfs_mount_put(replacement);
+    puts("PASS runtime tmpfs capacity: independent identities and data, disk slots untouched, final release");
+}
+
 /* Runtime backends belong to graph attachments. No target pathname is stored
  * in the volume, and a bare inode writer/root pin must also prevent teardown. */
 static void runtime_mount_objects(struct vfs_namespace *ns,const struct vfs_path *root,struct tmpfs_super *fs)
@@ -2332,7 +2397,7 @@ static void runtime_mount_objects(struct vfs_namespace *ns,const struct vfs_path
         if(rc)assert(rc==-ENOMEM && !mount);
         else {assert(mount);vfs_mount_put(mount);mount=NULL;}
         unsigned after=0;for(unsigned i=0;i<STORAGE_MAX_VOLUMES;++i)after+=g_volumes[i].ready;
-        assert(after==before);
+        assert(after==before && !storage_mounted_volume(STORAGE_RUNTIME_TMPFS_FIRST));
     }
     assert(!storage_new_tmpfs_mount("runtime source",MS_NOSUID|MS_NODEV,"size=8192,nr_inodes=16,mode=0750",1700,2700,&mount));
     assert(!vfs_mount_attach(ns,mount,&point));vfs_mount_put(mount);
@@ -2380,8 +2445,9 @@ static void runtime_mount_objects(struct vfs_namespace *ns,const struct vfs_path
     assert(vfs_mount_unmount(ns,&mounted)==-EBUSY);assert(!storage_inode_put(root_pin));
     assert(!vfs_path_sync(&mounted,true,false));
     assert(!vfs_mount_unmount(ns,&mounted));
+    uint32_t id=volume->volume_id;
     assert(volume->ready); /* final held path still owns the detached backend */
-    vfs_path_put(&mounted);assert(!volume->ready);
+    vfs_path_put(&mounted);assert(!storage_mounted_volume(id));
     vfs_path_put(&point);vfs_path_put(&destination);
     puts("PASS owned runtime tmpfs mounts: allocation rollback, root credentials, held writer/raw-inode busy checks, remount, MS_MOVE and final backend release");
 }
@@ -2389,6 +2455,7 @@ static void runtime_mount_objects(struct vfs_namespace *ns,const struct vfs_path
 /* Test the real storage finish/discard path, not only a synthetic backend's
  * callback. A detached final mount must not abandon a retained raw inode or
  * lose the backing context after a controller flush failure. */
+/** @brief Keep a runtime ID reserved until VFS finish and the final put succeed. */
 static void runtime_failed_teardown(void)
 {
     for(unsigned mode=0;mode<3;++mode) {
@@ -2421,7 +2488,7 @@ static void runtime_failed_teardown(void)
             assert(vfs_reclaim_mounts(8)==1);
             if(mode==1)assert(retirement_flush_calls==3);
         }
-        assert(!volume->ready && !volume->vfs_mounts && !vfs_reclaim_mounts(8));
+        assert(!storage_mounted_volume(slot) && !vfs_reclaim_mounts(8));
         if(mode==1)assert(!unregister_block_device(&retirement_registration));
     }
     puts("PASS actual backend deferred teardown: raw-inode wait, failed device flush, no allocation, slot retention, revived membership and final retry");
@@ -2434,7 +2501,7 @@ static void runtime_detached_mount(struct vfs_namespace *ns,const struct vfs_pat
     struct vfs_path detached={0},file={0},found={0},point={0},mounted={0};
     assert(!storage_new_tmpfs_mount("detached",MS_NOSUID,
         "size=8192,nr_inodes=16,mode=0700",1000,1000,&mount));
-    struct storage_volume *volume=mount->context;
+    uint32_t id=mount->root->node.volume_id;
     struct vfs_path private_root={mount,mount->root};
     assert(vfs_path_lookup(ns,root,&private_root,".",0,&found)==-EXDEV);
     assert(!vfs_mount_detached_root(mount,&detached));
@@ -2474,7 +2541,7 @@ static void runtime_detached_mount(struct vfs_namespace *ns,const struct vfs_pat
     vfs_path_put(&file);vfs_path_put(&detached);
     assert(!vfs_mount_unmount(ns,&mounted));
     vfs_path_put(&mounted);vfs_path_put(&point);
-    assert(!volume->ready);
+    assert(!storage_mounted_volume(id));
     puts("PASS detached tmpfs access: reconfigure rollback, failed attachment, publication and final release");
 }
 
@@ -2489,6 +2556,7 @@ static void runtime_attachment_policies(struct vfs_namespace *ns,const struct vf
     struct vfs_mount *first=NULL,*second=NULL;
     assert(!storage_new_tmpfs_mount("policy",MS_NOSUID|MS_NODEV|MS_RELATIME,NULL,1700,2700,&first));
     struct storage_volume *volume=first->context;
+    uint32_t id=volume->volume_id;
     assert(!storage_create_vfs_mount(volume,NULL,&second));
     assert(!vfs_mount_set_flags(second,MS_NOEXEC|MS_NOATIME));
     assert(!vfs_mount_attach(ns,first,&a) && !vfs_mount_attach(ns,second,&b));
@@ -2539,7 +2607,7 @@ static void runtime_attachment_policies(struct vfs_namespace *ns,const struct vf
     assert(!vfs_path_read(&alias,0,bytes,sizeof(bytes),&done) && done==4 && !memcmp(bytes,"kept",4));
     assert(vfs_path_mount_flags(&two)==(MS_NOEXEC|MS_NOATIME));
     vfs_path_put(&alias);assert(!vfs_mount_unmount(ns,&two));vfs_path_put(&two);
-    assert(!volume->ready);vfs_path_put(&a);vfs_path_put(&b);
+    assert(!storage_mounted_volume(id));vfs_path_put(&a);vfs_path_put(&b);
     puts("PASS independent attachment policy/statfs/atime with shared readonly backing and last-mount lifetime");
 }
 
@@ -3270,6 +3338,7 @@ static void runtime_mount_syscalls(struct vfs_namespace *ns,const struct vfs_pat
     assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,source,target,type,MS_NOSUID|MS_NODEV|MS_SILENT|MS_MGC_VAL,options));
     struct vfs_path mounted={0};assert(!vfs_path_lookup(ns,root,root,user.target,0,&mounted));
     struct storage_volume *volume=vfs_path_context(&mounted);
+    uint32_t id=volume->volume_id;
     assert(volume->tmpfs);
     assert((vfs_path_mount_flags(&mounted)&(MS_RELATIME|MS_NOSUID|MS_NODEV))==(MS_RELATIME|MS_NOSUID|MS_NODEV));
     strcpy(user.options,"data=ordered");
@@ -3308,7 +3377,7 @@ static void runtime_mount_syscalls(struct vfs_namespace *ns,const struct vfs_pat
     strcpy(user.source,"/syscall-link");
     assert(scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,source,UMOUNT_NOFOLLOW,0,0,0)==-EINVAL);
     assert(!scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,source,0,0,0,0));
-    assert(!volume->ready && !actor.lookup_scope.armed);
+    assert(!storage_mounted_volume(id) && !actor.lookup_scope.armed);
     strcpy(user.source,"/syscall-source");
     strcpy(user.type,"ext3");
     strcpy(user.options,"data=ordered");
@@ -4175,12 +4244,14 @@ static void runtime_lazy_unmount(struct vfs_namespace *ns,const struct vfs_path 
     assert(!vfs_mount_attach(ns,mount,&cover));vfs_mount_put(mount);
     assert(!vfs_path_lookup(ns,root,root,"/lazy-root",0,&top));
     struct storage_volume *outer=vfs_path_context(&top);
+    uint32_t outer_id=outer->volume_id;
     assert(!vfs_path_create_node(&top,"child",LINUX_S_IFDIR,&mode,NULL,&point));
     assert(!storage_new_tmpfs_mount("lazy-child",0,NULL,1000,1000,&mount));
     assert(!vfs_mount_attach(ns,mount,&point));vfs_mount_put(mount);
     vfs_path_put(&point);
     assert(!vfs_path_lookup(ns,root,&top,"child",0,&child));
     struct storage_volume *inner=vfs_path_context(&child);
+    uint32_t inner_id=inner->volume_id;
     struct vfs_path source={0};
     assert(!vfs_path_create_node(&child,"view",LINUX_S_IFDIR,&mode,NULL,&source));
     assert(!vfs_path_create_node(&child,"alias",LINUX_S_IFDIR,&mode,NULL,&point));
@@ -4238,7 +4309,7 @@ static void runtime_lazy_unmount(struct vfs_namespace *ns,const struct vfs_path 
     for(unsigned attempt=0;attempt<3 && vfs_reclaim_pending();++attempt)
         assert(vfs_reclaim_mounts(8));
     assert(!vfs_reclaim_pending());
-    assert(!outer->ready && !inner->ready);
+    assert(!storage_mounted_volume(outer_id) && !storage_mounted_volume(inner_id));
     lookup_user_base=lookup_user_bytes=0;
     puts("PASS lazy unmount: immediate subtree removal, held paths, mount-root boundary and deferred cleanup");
 }
@@ -4545,6 +4616,7 @@ int main(int argc,char **argv)
     assert(!tmpfs_unlink(fs,"/dynamic-codec",false));g_volumes[0].fs_ops=audited;
     assert(root.mount->ops->lookup_generation(root.mount->context));
     runtime_boot_objects(&ns,&root,fs);
+    runtime_tmpfs_capacity();
     runtime_mount_objects(&ns,&root,fs);
     runtime_failed_teardown();
     runtime_detached_mount(&ns,&root);
@@ -4629,7 +4701,7 @@ int main(int argc,char **argv)
     if(argc==2)iso_filesystem(argv[1]);
     if(argc==4)cluster_filesystem(argv[1],argv[2],!strcmp(argv[3],"exfat"));
     /* devtmpfs retains a private backing reference for the kernel lifetime.
-     * Exercise it after fixtures which deliberately recycle all dynamic slots. */
+     * Run it after the tests which assert full runtime tmpfs retirement. */
     assert(!tmpfs_new(0,0,"size=0,nr_inodes=0",0,0,&fs));
     g_volumes[0]=(struct storage_volume){.volume_id=0,.kind=STORAGE_VOLUME_ANONYMOUS,
         .ready=true,.filesystem=STORAGE_FILESYSTEM_TMPFS,.fs_ops=&storage_tmpfs_ops,.tmpfs=fs};

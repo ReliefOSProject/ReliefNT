@@ -107,9 +107,10 @@ struct vfs_mount;
  * @param uid Root inode owner filesystem UID.
  * @param gid Root inode owner filesystem GID.
  * @param out Receives one owned detached mount; empty on every failure.
- * @return Zero or negative option/quota/allocation/capacity errno. No target
- * pathname is stored. Final path/mount put destroys the owned backend after
- * all inode pins retire. Caller holds execution ownership, no graph locks.
+ * @return Zero or negative option/quota/allocation/capacity errno. Runtime
+ * tmpfs uses a separate RAM-only ID registry, not a disk slot. No target
+ * pathname is stored. Final retirement destroys the backend and releases its
+ * ID once all mount/inode pins retire. Caller holds execution, no graph locks.
  */
 int storage_new_tmpfs_mount(const char *source,uint64_t flags,const char *options,
                                uint32_t uid,uint32_t gid,struct vfs_mount **out);
@@ -194,7 +195,12 @@ struct storage_ext4_fiemap_extent { uint64_t logical,physical,length; uint32_t f
 int storage_fallocate_node(struct storage_node *node,uint32_t mode,uint64_t offset,uint64_t length);
 int storage_fiemap_node(const struct storage_node *,uint64_t,uint64_t,
                        struct storage_ext4_fiemap_extent *,uint32_t,uint32_t *);
-int storage_node_mount_flags(const struct storage_node *node, uint64_t *flags);
+/** @brief Read native mount flags without acquiring disk I/O ownership.
+ * @param node Required live native node. @param mount_flags Output flags.
+ * @return Zero or negative input/absent-volume errno. Takes execution exclusion
+ * and supports both disk-table instances and private/public tmpfs.
+ */
+int storage_node_mount_flags(const struct storage_node *node, uint64_t *mount_flags);
 int storage_tmpfs_get_page(const struct storage_node *node, uint64_t offset, uint64_t *phys);
 /** @brief Query tmpfs inode page residency without allocating it.
  * @param node Borrowed backing identity. @param offset Page-aligned byte offset.
@@ -224,15 +230,16 @@ int storage_tmpfs_fallocate(struct storage_node *node,uint32_t mode,uint64_t off
 int storage_shmem_create(uint32_t uid, uint32_t gid, struct storage_node *node,
                           struct storage_inode_ref **reference);
 /** @brief Settle native filesystem writeback before its registered device flush.
- * @param volume_id Existing native volume slot.
+ * @param volume_id Existing disk-table or runtime tmpfs volume ID.
  * @return Zero or first writeback/transport errno; absent/not-ready is ENODEV.
  * Acquires execution exclusion, saves/restores async state and pins provider
  * code through callbacks without holding any filesystem/device registry lock.
  */
 int storage_sync_volume(uint32_t volume_id);
-/** @brief Sync every ready volume while retaining the first observed error.
+/** @brief Sync the ready disk-table volumes, retaining the first error.
  * @return Zero or first native writeback/transport errno; later instances are
  * still attempted. Acquires execution exclusion, delegates per-volume ordering.
+ * Runtime tmpfs has no persistent writeback; namespace sync uses actual mounts.
  */
 int storage_sync_all(void);
 int storage_sync_disk(uint32_t disk_id);
@@ -307,8 +314,8 @@ struct storage_read_cursor {
 
 /**
  * @brief Read the Linux device identity of a mounted filesystem under the mount lock.
- * @param volume_id Mounted-volume slot, distinct from a block device's encoded ID.
- * @return Linux dev_t matching mountinfo and stat, or zero for an unavailable slot.
+ * @param volume_id Disk-table or runtime tmpfs volume ID, not a block dev_t.
+ * @return Linux dev_t matching mountinfo and stat, or zero for an unavailable ID.
  */
 uint64_t storage_volume_device(uint32_t volume_id);
 

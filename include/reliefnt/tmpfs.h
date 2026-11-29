@@ -1,6 +1,16 @@
 #ifndef RELIEFNT_TMPFS_H
 #define RELIEFNT_TMPFS_H
+#include <reliefnt/blkdev.h>
 #include <reliefnt/storage.h>
+
+/** @brief Encode the major-zero device identity shared by tmpfs stat and VFS.
+ * @param volume Native tmpfs volume ID; its anonymous minor is volume plus 1.
+ * @return Linux dev_t, or zero for an unrepresentable volume ID. No I/O or locking.
+ */
+static inline uint64_t tmpfs_device_number(uint32_t volume)
+{
+    return volume < 0xfffffu ? block_device_make_number(0, volume + 1) : 0;
+}
 
 /* Callers serialize these operations with the storage execution lock. */
 struct tmpfs_super;

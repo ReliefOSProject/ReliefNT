@@ -501,12 +501,7 @@ uint64_t min_u64(uint64_t a, uint64_t b)
 int storage_select_node_volume(const struct storage_node *node,
                                       struct storage_volume **old_volume)
 {
-    struct storage_volume *volume = NULL;
-    if (node && node->volume_id == STORAGE_SHMEM_VOLUME &&
-        (node->flags & STORAGE_NODE_FLAG_TMPFS) && g_shmem_volume.ready)
-        volume = &g_shmem_volume;
-    else if (node && node->volume_id < STORAGE_MAX_VOLUMES && g_volumes[node->volume_id].ready)
-        volume = &g_volumes[node->volume_id];
+    struct storage_volume *volume = storage_node_volume(node);
     if (!volume) {
         return -2;
     }

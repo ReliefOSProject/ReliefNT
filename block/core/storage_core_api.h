@@ -161,6 +161,29 @@ int storage_read_iso_blocks(uint64_t lba, uint32_t block_count, void *buffer);
  * Caller holds storage execution ownership; shared volume/cache state must remain selected and live throughout the call. Uses the registered device and transport exclusion; no raw RAM backing or ownership transfer.
  */
 int storage_read_sectors(uint64_t lba, uint32_t sector_count, void *buffer);
+/** @brief Borrow a ready disk-table or runtime tmpfs instance by native ID.
+ * @param id Native volume ID, not an encoded device number.
+ * @return Ready instance or NULL. Caller holds execution ownership; no I/O.
+ */
+struct storage_volume *storage_mounted_volume(uint32_t id);
+/** @brief Borrow the ready instance named by an already held storage node.
+ * @param node Borrowed node, nullable. Only tmpfs nodes select RAM-only IDs.
+ * @return Ready instance, including private shmem when applicable, or NULL.
+ * Caller holds execution ownership. No I/O admission or selection change.
+ */
+struct storage_volume *storage_node_volume(const struct storage_node *node);
+/** @brief Reserve a runtime tmpfs ID by linking the caller's private volume.
+ * @param volume New heap context whose readiness is still false.
+ * @return Zero or -ENOSPC. Requires execution ownership. Does not allocate,
+ * take ownership or expose the instance to lookup before it is marked ready.
+ */
+int storage_register_runtime_tmpfs(struct storage_volume *volume);
+/** @brief Unlink a runtime tmpfs and let later creations reuse its ID.
+ * @param volume Owned linked context whose mounts, inodes and caches retired,
+ * or whose construction failed before acquiring them.
+ * Execution ownership required; this does not free the context.
+ */
+void storage_unregister_runtime_tmpfs(struct storage_volume *volume);
 /**
  * @brief Select a live native volume while preserving the previous selection for restoration.
  * @param node Required borrowed identity whose volume and mount generation remain live.
@@ -245,8 +268,8 @@ uint64_t fat_sector_for_cluster(uint32_t cluster);
 uint64_t min_u64(uint64_t a, uint64_t b);
 /** @brief Compute the same block or anonymous device identity for stat/mountinfo.
  * @param volume Required stable native instance, borrowed under execution ownership.
- * @return Registered block dev_t when known, otherwise volume_id+1 anonymous
- * identity. Pure geometry/state query, no I/O, allocation or reference transfer.
+ * @return Registered block dev_t when known, otherwise an encoded anonymous
+ * dev_t. Pure geometry/state query, no I/O, allocation or reference transfer.
  */
 uint64_t storage_volume_device_number(const struct storage_volume *volume);
 /**

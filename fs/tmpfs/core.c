@@ -124,6 +124,11 @@ void tmpfs_destroy(struct tmpfs_super *fs)
             tmpfs_free_inode(fs, fs->inodes[i]);
     kernel_free(fs);
 }
+/** @brief Allocate one inode with the superblock's encoded anonymous device.
+ * @param fs Live filesystem under tmpfs serialization. @param mode Linux mode.
+ * @param out Receives the inode owned by fs on success.
+ * @return Zero or negative capacity/allocation errno; no inode published on failure.
+ */
 static int tmpfs_alloc_inode(struct tmpfs_super *fs, uint32_t mode, struct tmpfs_inode **out)
 {
     if ((fs->max_inodes && fs->used_inodes >= fs->max_inodes) || !fs->next_ino)
@@ -134,7 +139,7 @@ static int tmpfs_alloc_inode(struct tmpfs_super *fs, uint32_t mode, struct tmpfs
     __builtin_memset(n, 0, sizeof(*n));
     n->owner=fs;
     n->stat = (struct linux_stat_abi){.st_ino = fs->next_ino++,
-                                      .st_dev = fs->volume + 1,
+                                      .st_dev = tmpfs_device_number(fs->volume),
                                       .st_mode = mode,
                                       .st_nlink = (mode & LINUX_S_IFMT) == LINUX_S_IFDIR ? 2 : 1,
                                       .st_blksize = TMPFS_PAGE,

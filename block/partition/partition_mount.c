@@ -295,7 +295,7 @@ static int storage_open_block_partition_owned(uint32_t disk_id, uint32_t partiti
     old_volume = g_active_volume;
     storage_cache_invalidate();
     storage_memzero(volume, sizeof(*volume));
-    volume->volume_id = (uint8_t)volume_id;
+    volume->volume_id = volume_id;
     ret=storage_volume_from_install_disk(volume,disk);
     if(ret)return ret;
     volume->mount_flags = flags;
