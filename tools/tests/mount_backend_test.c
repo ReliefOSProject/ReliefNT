@@ -2608,8 +2608,10 @@ static void runtime_new_mount_api(struct vfs_namespace *ns,const struct vfs_path
     struct {
         char type[8],other_type[8],inodes[16],size[8],mode[8],noswap[8],ro[4];
         char count[8],bytes[16],permissions[8],target[32],empty[1],dot[2],credential[16];
+        char source[8],label[32],later[32],next[32],long_source[257];
     } user={"tmpfs","ramfs","nr_inodes","size","mode","noswap","ro",
-            "1024","1048576","0700","/new-mount-api","",".","credential"};
+            "1024","1048576","0700","/new-mount-api","",".","credential",
+            "source","example, source","later, source","next"};
     struct task actor={.pid=906,.fsuid=1000,.fsgid=1000,.cap_effective=1ULL<<CAP_SYS_ADMIN};
     sched_task_limits(&actor)->nofile.rlim_cur=32;
     vfs_path_get(root,&actor.fs_paths.root);vfs_path_get(root,&actor.fs_paths.cwd);
@@ -2641,11 +2643,18 @@ static void runtime_new_mount_api(struct vfs_namespace *ns,const struct vfs_path
     task_discard_file_fd(&actor,replacement);
     context=duplicate;
     assert(scoped_mount_call(ns,&actor,__NR_fsmount,context,0,0,0,0)==-EINVAL);
+    assert(scoped_mount_call(ns,&actor,__NR_fsconfig,context,0,(uintptr_t)user.source,0,0)==-EINVAL);
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,1,
+        (uintptr_t)user.source,(uintptr_t)user.label,0));
+    assert(scoped_mount_call(ns,&actor,__NR_fsconfig,context,1,
+        (uintptr_t)user.source,(uintptr_t)user.later,0)==-EINVAL);
     assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,1,(uintptr_t)user.size,(uintptr_t)user.bytes,0));
     assert(scoped_mount_call(ns,&actor,__NR_fsconfig,context,0,(uintptr_t)user.noswap,0,0)==-EINVAL);
     assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,1,(uintptr_t)user.mode,(uintptr_t)user.permissions,0));
     assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,6,0,0,0));
     assert(scoped_mount_call(ns,&actor,__NR_fsconfig,context,6,0,0,0)==-EBUSY);
+    assert(scoped_mount_call(ns,&actor,__NR_fsconfig,context,1,
+        (uintptr_t)user.source,(uintptr_t)user.later,0)==-EBUSY);
     test_fail_heap_after=0;
     assert(scoped_mount_call(ns,&actor,__NR_fsmount,context,1,0x0e,0,0)==-ENOMEM);
     test_fail_heap_after=-1;
@@ -2658,6 +2667,7 @@ static void runtime_new_mount_api(struct vfs_namespace *ns,const struct vfs_path
     assert(mountfd>=0);
     struct task_file *mount_file=task_file_for_fd(&actor,mountfd);
     assert(mount_file && vfs_path_node(&mount_file->path_ref));
+    assert(!strcmp(mount_file->path_ref.mount->source,user.label));
     assert((vfs_path_mount_flags(&mount_file->path_ref)&(MS_NODEV|MS_NOSUID|MS_NOEXEC))==
            (MS_NODEV|MS_NOSUID|MS_NOEXEC));
     int reopened=syscall_open_object(ns,&actor,mountfd,(uintptr_t)user.dot,LINUX_O_DIRECTORY,0);
@@ -2669,11 +2679,19 @@ static void runtime_new_mount_api(struct vfs_namespace *ns,const struct vfs_path
     task_discard_file_fd(&actor,reopened);
     int writer=syscall_open_object(ns,&actor,mountfd,(uintptr_t)user.credential,LINUX_O_RDWR,0);
     assert(writer>=0);
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,1,
+        (uintptr_t)user.source,(uintptr_t)user.later,0));
     assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,0,(uintptr_t)user.ro,0,0));
     assert(scoped_mount_call(ns,&actor,__NR_fsconfig,context,7,0,0,0)==-EBUSY);
+    assert(scoped_mount_call(ns,&actor,__NR_fsconfig,context,1,
+        (uintptr_t)user.source,(uintptr_t)user.next,0)==-EINVAL);
     assert(!vfs_path_write(&file,0,"s",1,&done));
     task_discard_file_fd(&actor,writer);
     assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,7,0,0,0));
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,1,
+        (uintptr_t)user.source,(uintptr_t)user.next,0));
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,7,0,0,0));
+    assert(!strcmp(mount_file->path_ref.mount->source,user.label));
     assert(vfs_path_write(&file,0,"x",1,&done)==-EROFS);
     assert(scoped_mount_call(ns,&actor,__NR_move_mount,mountfd,(uintptr_t)user.empty,
         (uint32_t)LINUX_AT_FDCWD,(uintptr_t)user.target,0x204)==-EINVAL);
@@ -2682,15 +2700,43 @@ static void runtime_new_mount_api(struct vfs_namespace *ns,const struct vfs_path
     struct vfs_path attached={0},found={0};
     assert(!vfs_path_lookup(ns,root,root,user.target,0,&attached));
     assert(vfs_path_equal(&attached,&mount_file->path_ref));
+    char table[4096];uint32_t table_count=0;
+    assert(!vfs_read_mount_table(ns,root,true,0,table,sizeof(table)-1,&table_count));
+    table[table_count]=0;
+    assert(strstr(table," - tmpfs example,\\040source "));
     assert(!vfs_path_lookup(ns,root,&attached,"credential",0,&found));
     char text[8];assert(!vfs_path_read(&found,0,text,sizeof(text),&done) && done==6 && !memcmp(text,"secret",6));
     vfs_path_put(&found);vfs_path_put(&file);
     task_discard_file_fd(&actor,context);task_discard_file_fd(&actor,mountfd);
     assert(!vfs_mount_unmount(ns,&attached));vfs_path_put(&attached);
     assert(!tmpfs_unlink(fs,user.target,true));
+
+    context=scoped_mount_call(ns,&actor,__NR_fsopen,(uintptr_t)user.type,0,0,0,0);
+    assert(context>=0);
+    memset(user.long_source,'x',256);user.long_source[256]=0;
+    assert(scoped_mount_call(ns,&actor,__NR_fsconfig,context,1,
+        (uintptr_t)user.source,(uintptr_t)user.long_source,0)==-EINVAL);
+    user.long_source[255]=0;
+    test_fail_heap_after=2;
+    assert(scoped_mount_call(ns,&actor,__NR_fsconfig,context,1,
+        (uintptr_t)user.source,(uintptr_t)user.long_source,0)==-ENOMEM);
+    test_fail_heap_after=-1;
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,1,
+        (uintptr_t)user.source,(uintptr_t)user.long_source,0));
+    task_discard_file_fd(&actor,context);
+    context=scoped_mount_call(ns,&actor,__NR_fsopen,(uintptr_t)user.type,0,0,0,0);
+    assert(context>=0);
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,1,
+        (uintptr_t)user.source,(uintptr_t)user.empty,0));
+    assert(scoped_mount_call(ns,&actor,__NR_fsconfig,context,1,
+        (uintptr_t)user.source,(uintptr_t)user.later,0)==-EINVAL);
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,6,0,0,0));
+    mountfd=scoped_mount_call(ns,&actor,__NR_fsmount,context,0,0,0,0);
+    assert(mountfd>=0 && !strcmp(task_file_for_fd(&actor,mountfd)->path_ref.mount->source,""));
+    task_discard_file_fd(&actor,context);task_discard_file_fd(&actor,mountfd);
     vfs_path_put(&actor.fs_paths.root);vfs_path_put(&actor.fs_paths.cwd);
     lookup_user_base=lookup_user_bytes=0;
-    puts("PASS new mount API: FD reuse, failed publication, readonly retry, reopen and attach");
+    puts("PASS new mount API: source, FD reuse, failed publication, readonly retry, reopen and attach");
 }
 
 /** @brief Exercise proc context and legacy mount option forwarding. */
@@ -2705,9 +2751,9 @@ static void runtime_proc_mount_api(struct vfs_namespace *ns,const struct vfs_pat
         .tmpfs=proc_fixture};
     struct {
         char type[8], size[8], bytes[16], hidepid[8], invisible[16], gid[8], group[8];
-        char options[40], target[32], empty[1];
+        char options[40], target[32], empty[1], source[8];
     } user={"proc","size","1048576","hidepid","invisible","gid","77",
-            "hidepid=invisible,gid=77","/proc-new-api",""};
+            "hidepid=invisible,gid=77","/proc-new-api","","source"};
     struct task actor={.pid=907,.cap_effective=1ULL<<CAP_SYS_ADMIN};
     sched_task_limits(&actor)->nofile.rlim_cur=32;
     vfs_path_get(root,&actor.fs_paths.root);vfs_path_get(root,&actor.fs_paths.cwd);
@@ -2717,6 +2763,8 @@ static void runtime_proc_mount_api(struct vfs_namespace *ns,const struct vfs_pat
     int context=scoped_mount_call(ns,&actor,__NR_fsopen,(uintptr_t)user.type,1,0,0,0);
     assert(context>=0);
     assert(task_descriptor_for_fd(&actor,context)->fd_flags & RELIEFOS_FD_CLOEXEC);
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,1,
+        (uintptr_t)user.source,(uintptr_t)user.type,0));
     assert(scoped_mount_call(ns,&actor,__NR_fsconfig,context,1,
         (uintptr_t)user.size,(uintptr_t)user.bytes,0)==-EINVAL);
     assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,1,
@@ -2734,6 +2782,7 @@ static void runtime_proc_mount_api(struct vfs_namespace *ns,const struct vfs_pat
     assert(mountfd>=0);
     struct task_file *mount_file=task_file_for_fd(&actor,mountfd);
     assert(mount_file && vfs_path_node(&mount_file->path_ref)->volume_id==4);
+    assert(!strcmp(mount_file->path_ref.mount->source,"proc"));
     assert((vfs_path_mount_flags(&mount_file->path_ref)&(MS_NODEV|MS_NOSUID|MS_NOEXEC))==
            (MS_NODEV|MS_NOSUID|MS_NOEXEC));
     assert(!scoped_mount_call(ns,&actor,__NR_move_mount,mountfd,(uintptr_t)user.empty,

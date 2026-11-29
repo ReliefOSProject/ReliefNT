@@ -11,6 +11,7 @@ enum syscall_fs_type {
 /* A context belongs to one open-file description, including its duplicates. */
 struct syscall_fs_context {
     struct vfs_path root;
+    char *source;
     uint32_t uid, gid;
     enum syscall_fs_type type;
     bool created, mounted;
@@ -24,6 +25,7 @@ void syscall_fs_context_release(void *object)
     struct syscall_fs_context *context = object;
     if (!context) return;
     vfs_path_put(&context->root);
+    kernel_free(context->source);
     kernel_free(context);
 }
 
@@ -91,14 +93,32 @@ static int mount_api_parameter(struct task *task, struct syscall_fs_context *con
 {
     struct task_user_text key = {0}, value = {0};
     int rc = task_lookup_user_text(task, key_user, VFS_NAME_MAX + 1, false, &key);
-    if (!rc && command == FSCONFIG_SET_STRING)
-        rc = task_lookup_user_text(task, value_user, VFS_PATH_MAX, false, &value);
+    bool source = !rc && !__builtin_strcmp(key.text, "source");
+    if (!rc && command == FSCONFIG_SET_STRING) {
+        rc = task_lookup_user_text(task, value_user, source ? 256 : VFS_PATH_MAX, false, &value);
+        if (source && rc == -RELIEFOS_ENAMETOOLONG) rc = -RELIEFOS_EINVAL;
+    }
     if (rc) goto done;
     if (command == FSCONFIG_SET_FLAG) {
         if (context->type == SYSCALL_FS_PROC) rc = -RELIEFOS_EINVAL;
         else if (!__builtin_strcmp(key.text, "ro")) context->readonly_change = 1;
         else if (!__builtin_strcmp(key.text, "rw")) context->readonly_change = -1;
         else rc = -RELIEFOS_EINVAL;
+        goto done;
+    }
+    if (source) {
+        if (context->source) {
+            rc = -RELIEFOS_EINVAL;
+            goto done;
+        }
+        size_t length = __builtin_strlen(value.text) + 1;
+        char *copy = kernel_malloc(length);
+        if (!copy) {
+            rc = -RELIEFOS_ENOMEM;
+            goto done;
+        }
+        __builtin_memcpy(copy, value.text, length);
+        context->source = copy;
         goto done;
     }
 
@@ -151,6 +171,7 @@ static int mount_api_commit(struct syscall_fs_context *context, uint32_t command
         else
             rc = storage_new_tmpfs_mount("none", flags, context->options,
                                          context->uid, context->gid, &mount);
+        if (!rc) rc = vfs_mount_set_source(mount, context->source ? context->source : "none");
         if (!rc) rc = vfs_mount_detached_root(mount, &context->root);
         vfs_mount_put(mount);
         if (!rc) context->created = true;
@@ -164,6 +185,10 @@ static int mount_api_commit(struct syscall_fs_context *context, uint32_t command
     if (!rc) {
         context->options[0] = 0;
         context->readonly_change = 0;
+        if (command == FSCONFIG_CMD_RECONFIGURE) {
+            kernel_free(context->source);
+            context->source = NULL;
+        }
     }
     return rc;
 }
@@ -234,6 +259,8 @@ static int64_t mount_api_mount(struct task *task, int32_t fd, uint32_t flags, ui
         if (rc >= 0) {
             task_file_bind_path(task_file_for_fd(task, rc), &root);
             context->mounted = true;
+            kernel_free(context->source);
+            context->source = NULL;
         }
     }
     vfs_path_put(&root);

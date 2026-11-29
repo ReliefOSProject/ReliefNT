@@ -175,13 +175,13 @@ void vfs_path_put(struct vfs_path *path)
 
 /** @brief Set diagnostic identity on a private unpublished mount.
  * @param mount Owned mount never exposed or published in a namespace.
- * @param source Nonempty backing label. @param filesystem Nonempty type name.
+ * @param source Backing label, which may be empty. @param filesystem Nonempty type name.
  * @param device Linux encoded device number.
  * @return Zero or negative errno; exposed or lazily detached mounts are busy.
  */
 int vfs_mount_describe(struct vfs_mount *mount,const char *source,const char *filesystem,uint64_t device)
 {
-    if(!mount || !source || !source[0] || !filesystem || !filesystem[0])return -EINVAL;
+    if(!mount || !source || !filesystem || !filesystem[0])return -EINVAL;
     if(mount->ns || mount->point.mount || mount->lazy_detached || mount->exposed_detached)return -EBUSY;
     size_t source_length=0,type_length=0;
     while(source[source_length])if(++source_length>=VFS_PATH_MAX)return -ENAMETOOLONG;
@@ -196,6 +196,13 @@ int vfs_mount_describe(struct vfs_mount *mount,const char *source,const char *fi
     __builtin_memcpy(identity+source_length+1,filesystem,type_length+1);
     char *old=mount->source;mount->source=identity;
     mount->filesystem=identity+source_length+1;mount->device=device;kernel_free(old);return 0;
+}
+
+/** @copydoc vfs_mount_set_source */
+int vfs_mount_set_source(struct vfs_mount *mount,const char *source)
+{
+    if(!mount)return -EINVAL;
+    return vfs_mount_describe(mount,source,mount->filesystem ? mount->filesystem : "none",mount->device);
 }
 
 /** @brief Construct an owned detached root after live provider admission.

@@ -315,6 +315,9 @@ msgstr "``fsopen(\"tmpfs\", FSOPEN_CLOEXEC)`` はファイルシステムコン�
 msgid "``fsopen(\"proc\", FSOPEN_CLOEXEC)`` 也可创建独立 proc 上下文，随后通过 ``FSCONFIG_CMD_CREATE``、``fsmount`` 和 ``move_mount`` 创建并接入挂载。 ``FSCONFIG_SET_STRING`` 接受支持的 ``hidepid`` 和 ``gid`` 参数，挂载属性由 ``fsmount`` 指定。策略及重配置语义见 :doc:`procfs`。"
 msgstr "``fsopen(\"proc\", FSOPEN_CLOEXEC)`` でも独立した proc コンテキストを作成できます。``FSCONFIG_CMD_CREATE``、``fsmount``、``move_mount`` でマウントを作成して接続します。``FSCONFIG_SET_STRING`` は対応する ``hidepid`` と ``gid`` のパラメーターを受け付けます。マウント属性は ``fsmount`` で指定します。ポリシーと再設定の意味は :doc:`procfs` を参照してください。"
 
+msgid "tmpfs 和 proc 上下文均接受 ``FSCONFIG_SET_STRING`` 的 ``source`` 参数。其值 最多为 255 字节，可为空并可包含逗号，未设置时来源显示为 ``none``。同一配置 阶段重复设置返回 ``EINVAL``。成功创建后到 ``fsmount`` 成功前，设置参数返回 ``EBUSY``。成功 ``fsmount`` 后和每次成功重配置后，均可为下一配置阶段设置新的 ``source``；重配置不会改变已有挂载在 mountinfo 中的来源。创建或重配置失败时 待处理的来源保留，调用方可重试。"
+msgstr "tmpfs と proc のコンテキストはどちらも ``FSCONFIG_SET_STRING`` の ``source`` パラメーターを受け付けます。値は最大 255 バイトで、空文字列やカンマを含む文字列も使用できます。未設定の場合、ソースは ``none`` と表示されます。同じ設定段階で重複して設定すると ``EINVAL`` を返します。作成が成功した後、``fsmount`` が成功する前にパラメーターを設定すると ``EBUSY`` を返します。``fsmount`` の成功後と各再設定の成功後には、次の設定段階で新しい ``source`` を設定できます。再設定は既存マウントの mountinfo に表示されるソースを変更しません。作成または再設定に失敗した場合、保留中のソースは保持され、再試行できます。"
+
 msgid "``fsmount`` 返回指向游离挂载根的 ``O_PATH`` 描述符，支持 ``FSMOUNT_CLOEXEC`` 以及只读、nosuid、nodev、noexec 和 atime 属性。可通过该描述符相对访问文件， 也可通过 ``/proc/self/fd`` 重新打开目录。成功后，上下文可使用 ``fsconfig`` 设置新选项并通过 ``FSCONFIG_CMD_RECONFIGURE`` 更新共享文件系统。配置失败时 待处理选项保留，关闭阻止只读转换的写入描述符后可重试。"
 msgstr "``fsmount`` は未接続マウントのルートを指す ``O_PATH`` ディスクリプタを返し、``FSMOUNT_CLOEXEC`` と読み取り専用、nosuid、nodev、noexec、atime の属性をサポートします。このディスクリプタを基点にファイルへアクセスでき、``/proc/self/fd`` からディレクトリを開き直すこともできます。成功後、コンテキストは ``fsconfig`` で新しいオプションを設定し、``FSCONFIG_CMD_RECONFIGURE`` で共有ファイルシステムを更新できます。設定失敗時には保留中のオプションが保持されるため、読み取り専用への変更を妨げる書き込みディスクリプタを閉じて再試行できます。"
 

@@ -115,6 +115,13 @@ dup、fork 和文件映射持有的同一打开文件描述也会延续这项限
 ``FSCONFIG_SET_STRING`` 接受支持的 ``hidepid`` 和 ``gid`` 参数，挂载属性由
 ``fsmount`` 指定。策略及重配置语义见 :doc:`procfs`。
 
+tmpfs 和 proc 上下文均接受 ``FSCONFIG_SET_STRING`` 的 ``source`` 参数。其值
+最多为 255 字节，可为空并可包含逗号，未设置时来源显示为 ``none``。同一配置
+阶段重复设置返回 ``EINVAL``。成功创建后到 ``fsmount`` 成功前，设置参数返回
+``EBUSY``。成功 ``fsmount`` 后和每次成功重配置后，均可为下一配置阶段设置新的
+``source``；重配置不会改变已有挂载在 mountinfo 中的来源。创建或重配置失败时
+待处理的来源保留，调用方可重试。
+
 ``fsmount`` 返回指向游离挂载根的 ``O_PATH`` 描述符，支持 ``FSMOUNT_CLOEXEC``
 以及只读、nosuid、nodev、noexec 和 atime 属性。可通过该描述符相对访问文件，
 也可通过 ``/proc/self/fd`` 重新打开目录。成功后，上下文可使用 ``fsconfig``

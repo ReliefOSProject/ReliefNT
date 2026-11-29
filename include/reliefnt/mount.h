@@ -244,7 +244,7 @@ static inline void vfs_namespace_put(struct vfs_namespace *ns)
 }
 /** @brief Assign immutable diagnostic identity before publishing a mount.
  * @param mount Owned mount not yet exposed or attached, required.
- * @param source Nonempty kernel source label, copied with PATH_MAX bounds.
+ * @param source Kernel source label, possibly empty, copied with PATH_MAX bounds.
  * @param filesystem Nonempty kernel filesystem name, copied with NAME_MAX bounds.
  * @param device Linux encoded st_dev of this filesystem instance.
  * @return Zero or negative input/state/allocation errno. Replacement is atomic
@@ -252,6 +252,13 @@ static inline void vfs_namespace_put(struct vfs_namespace *ns)
  * Serialized task context, no I/O or locks; mount retirement frees the copy.
  */
 int vfs_mount_describe(struct vfs_mount *mount,const char *source,const char *filesystem,uint64_t device);
+/** @brief Replace an unpublished mount's diagnostic source label.
+ * @param mount Owned mount not yet exposed or attached, required.
+ * @param source Kernel source label, possibly empty, copied with PATH_MAX bounds.
+ * @return Zero or negative input/state/allocation errno. The filesystem name
+ * and device stay unchanged, and allocation failure retains the old identity.
+ */
+int vfs_mount_set_source(struct vfs_mount *mount,const char *source);
 /** @brief Render proc mounts/mountinfo from the actual referenced mount graph.
  * @param ns Borrowed execution-owned namespace, required.
  * @param root Retained viewing root; mounts outside it are omitted. A lazily
