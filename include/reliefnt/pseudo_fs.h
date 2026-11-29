@@ -44,6 +44,12 @@ struct vfs_pseudo_provider {
     /* Optional provider-specific attributes after generic metadata is filled.
      * The intrinsic key and its identity remain valid during the call. */
     void (*getattr)(const char *name,struct linux_stat_abi *out);
+    /* Optional instance policy. authorize returns zero or an access error;
+     * identity is NULL before a new key has acquired its provider pin.
+     * entry_visible returns false to skip an enumerated entry. */
+    int (*authorize)(void *instance,const char *name,void *identity);
+    bool (*entry_visible)(void *instance,const char *directory,const char *name);
+    int (*reconfigure)(void *instance,uint64_t flags,const char *options);
 };
 
 /** @brief Create a referenced generated-file filesystem with owned inode keys.
@@ -56,4 +62,16 @@ struct vfs_pseudo_provider {
  * MS_MOVE do not alter intrinsic keys. No graph lock spans callbacks.
  */
 int vfs_pseudo_mount_new(const struct vfs_pseudo_provider *provider,struct vfs_mount **out);
+
+/** @brief Create a generated filesystem with an independently copied policy.
+ * @param provider Persistent builtin/module descriptor with optional instance callbacks.
+ * @param initial Borrowed initial policy bytes, required when size is nonzero.
+ * @param size Policy size in bytes; the copy remains valid until final teardown.
+ * @param out Empty output receiving a detached mount, empty on failure.
+ * @return Zero or negative errno with provider and context ownership balanced.
+ * Cloned attachments share this instance. Execution ownership serializes its
+ * callbacks and reconfiguration without holding the mount graph lock.
+ */
+int vfs_pseudo_mount_new_with_state(const struct vfs_pseudo_provider *provider,
+                                    const void *initial,size_t size,struct vfs_mount **out);
 #endif

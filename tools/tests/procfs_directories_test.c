@@ -568,6 +568,139 @@ static void test_proc_mount_objects(void)
     sched_task_identity_detach(&current);
     puts("PASS real proc mount: moved attachments, magic links and target graph retained across PID exit");
 }
+/** @brief Exercise per-instance process visibility through retained VFS paths. */
+static void test_proc_mount_hidepid(void)
+{
+    struct vfs_mount *first = NULL, *second = NULL, *created = NULL, *clone = NULL;
+    struct vfs_namespace first_ns = {0}, second_ns = {0}, created_ns = {0}, clone_ns = {0};
+    struct vfs_path first_root = {0}, second_root = {0}, created_root = {0}, clone_root = {0};
+    struct vfs_path held = {0}, held_file = {0}, held_link = {0}, found = {0};
+    struct vfs_open_file *opened = NULL, *denied = NULL;
+    struct linux_stat_abi status;
+    struct reliefos_dir_entry entry;
+    uint64_t cursor;
+    uint32_t got;
+    size_t link_length;
+    char text[256];
+    uint32_t old_fsuid = current.fsuid, old_fsgid = current.fsgid;
+    uint64_t old_caps = current.cap_effective;
+
+    current.fsuid = current.fsgid = 1000;
+    current.cap_effective = 0;
+    extra_tasks[0] = (struct task){.pid = 43, .name = "hidden",
+        .uid = 2000, .euid = 2000, .suid = 2000, .fsuid = 2000,
+        .gid = 2000, .egid = 2000, .sgid = 2000, .fsgid = 2000};
+    visible_tasks = 2;
+
+    assert(!proc_create_vfs_mount(&first) && !proc_create_vfs_mount(&second));
+    assert(!vfs_namespace_init(&first_ns, first) && !vfs_namespace_init(&second_ns, second));
+    vfs_mount_put(first);
+    vfs_mount_put(second);
+    assert(!vfs_namespace_root(&first_ns, &first_root));
+    assert(!vfs_namespace_root(&second_ns, &second_root));
+    assert(!vfs_path_lookup_child(&first_root, "43", &held));
+    assert(!vfs_path_lookup_child(&held, "status", &held_file));
+    assert(!vfs_path_lookup_child(&held, "cwd", &held_link));
+    assert(!vfs_file_open(&held_file, 0, &opened) && opened);
+    assert(!proc_create_vfs_mount_options("hidepid=2,gid=77", &created));
+    assert(!vfs_namespace_init(&created_ns, created));
+    vfs_mount_put(created);
+    assert(!vfs_namespace_root(&created_ns, &created_root));
+    assert(vfs_path_lookup_child(&created_root, "43", &found) == -ENOENT);
+    assert(!vfs_mount_clone_root(&first_root, &clone));
+    assert(!vfs_namespace_init(&clone_ns, clone));
+    vfs_mount_put(clone);
+    assert(!vfs_namespace_root(&clone_ns, &clone_root));
+
+    assert(!vfs_path_remount_options(&first_root, 0, "hidepid=invisible,gid=77"));
+    assert(vfs_path_lookup_child(&first_root, "43", &found) == -ENOENT);
+    assert(!vfs_path_lookup_child(&second_root, "43", &found));
+    vfs_path_put(&found);
+    assert(vfs_path_stat(&held, &status) == -ENOENT);
+    assert(vfs_path_stat(&held_file, &status) == -ENOENT);
+    assert(vfs_path_lookup_child(&held, "status", &found) == -ENOENT);
+    assert(vfs_path_lookup_child(&clone_root, "43", &found) == -ENOENT);
+    assert(vfs_path_readlink(&held_link, text, sizeof(text), &link_length) == -ENOENT);
+    assert(vfs_file_open(&held_file, 0, &denied) == -ENOENT && !denied);
+    assert(!vfs_file_read(opened, 0, text, sizeof(text) - 1, &got));
+    text[got] = 0;
+    assert(strstr(text, "hidden"));
+    cursor = 0;
+    while (vfs_path_readdir(&first_root, &cursor, &entry) > 0)
+        assert(strcmp(entry.name, "43"));
+    cursor = 0;
+    assert(vfs_path_readdir(&held, &cursor, &entry) == -ENOENT);
+
+    current.fsgid = 77;
+    assert(!vfs_path_lookup_child(&first_root, "43", &found));
+    vfs_path_put(&found);
+    assert(!vfs_path_lookup_child(&created_root, "43", &found));
+    vfs_path_put(&found);
+    assert(!vfs_path_stat(&held, &status));
+    current.fsgid = 1000;
+    const uint32_t groups[] = {77};
+    assert(!task_groups_set(&current, groups, 1));
+    assert(!vfs_path_stat(&held, &status));
+    task_groups_release(&current);
+    current.cap_effective = 1ULL << CAP_SYS_PTRACE;
+    assert(!vfs_path_stat(&held, &status));
+    current.cap_effective = 0;
+
+    assert(vfs_path_remount_options(&first_root, MS_NOEXEC, "gid=88,hidepid=bad") == -EINVAL);
+    assert(!(vfs_path_mount_flags(&first_root) & MS_NOEXEC));
+    current.fsgid = 77;
+    assert(!vfs_path_stat(&held, &status));
+    current.fsgid = 1000;
+    assert(!vfs_path_remount_options(&clone_root, 0, "gid=88"));
+    assert(vfs_path_stat(&held, &status) == -ENOENT);
+    current.fsgid = 88;
+    assert(!vfs_path_stat(&held, &status));
+    current.fsgid = 1000;
+    assert(!vfs_path_remount_options(&first_root, 0, "hidepid=off"));
+    assert(!vfs_path_stat(&held, &status));
+    assert(!vfs_path_lookup_child(&clone_root, "43", &found));
+    vfs_path_put(&found);
+
+    extra_tasks[0].uid = extra_tasks[0].euid = extra_tasks[0].suid = 1000;
+    extra_tasks[0].gid = extra_tasks[0].egid = extra_tasks[0].sgid = 1000;
+    extra_tasks[1] = (struct task){.pid = 44, .tgid = 43, .name = "hidden-thread",
+        .uid = 2000, .euid = 2000, .suid = 2000,
+        .gid = 2000, .egid = 2000, .sgid = 2000};
+    visible_tasks = 3;
+    assert(!vfs_path_lookup_child(&created_root, "43", &found));
+    struct vfs_path thread_dir = {0};
+    assert(!vfs_path_lookup_child(&found, "task", &thread_dir));
+    vfs_path_put(&found);
+    cursor = 0;
+    assert(vfs_path_readdir(&thread_dir, &cursor, &entry) == 1 && !strcmp(entry.name, "43"));
+    assert(!vfs_path_readdir(&thread_dir, &cursor, &entry));
+    assert(vfs_path_lookup_child(&thread_dir, "44", &found) == -ENOENT);
+    current.fsgid = 77;
+    assert(!vfs_path_lookup_child(&thread_dir, "44", &found));
+    vfs_path_put(&found);
+    vfs_path_put(&thread_dir);
+
+    vfs_file_close(opened);
+    vfs_path_put(&held_link);
+    vfs_path_put(&held_file);
+    vfs_path_put(&held);
+    vfs_path_put(&first_root);
+    vfs_path_put(&second_root);
+    vfs_path_put(&created_root);
+    vfs_path_put(&clone_root);
+    assert(!vfs_namespace_destroy(&clone_ns) && !vfs_namespace_destroy(&created_ns));
+    assert(!vfs_namespace_destroy(&first_ns) && !vfs_namespace_destroy(&second_ns));
+    sched_task_identity_detach(&extra_tasks[0]);
+    sched_task_identity_detach(&extra_tasks[1]);
+    extra_tasks[0] = (struct task){0};
+    extra_tasks[1] = (struct task){0};
+    visible_tasks = 1;
+    current.fsuid = old_fsuid;
+    current.fsgid = old_fsgid;
+    current.cap_effective = old_caps;
+    puts("PASS proc hidepid: instance isolation, clones, threads, open views and remount rollback");
+}
+
 static void test_proc_mount_failures(void)
 {
     unsigned before=proc_allocations,failed=0,passed=0;
@@ -706,6 +839,7 @@ int main(void)
     test_proc_mount_objects();
     test_proc_mount_failures();
     test_proc_mount_namespace_handles();
+    test_proc_mount_hidepid();
     strcpy(current.path, "/usr/lib/reliefos/apps/procsys/procsys.elf");
     struct storage_node node;
     assert(proc_lookup("/proc/42", &node) == 0 && node.type == RELIEFOS_FS_TYPE_DIR);

@@ -112,8 +112,8 @@ dup、fork 和文件映射持有的同一打开文件描述也会延续这项限
 
 ``fsopen("proc", FSOPEN_CLOEXEC)`` 也可创建独立 proc 上下文，随后通过
 ``FSCONFIG_CMD_CREATE``、``fsmount`` 和 ``move_mount`` 创建并接入挂载。
-当前 proc 上下文的参数（包括 ``hidepid``）返回 ``EINVAL``；挂载属性由
-``fsmount`` 指定。
+``FSCONFIG_SET_STRING`` 接受支持的 ``hidepid`` 和 ``gid`` 参数，挂载属性由
+``fsmount`` 指定。策略及重配置语义见 :doc:`procfs`。
 
 ``fsmount`` 返回指向游离挂载根的 ``O_PATH`` 描述符，支持 ``FSMOUNT_CLOEXEC``
 以及只读、nosuid、nodev、noexec 和 atime 属性。可通过该描述符相对访问文件，

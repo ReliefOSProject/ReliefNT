@@ -1575,8 +1575,22 @@ static void initial_namespace(void)
  * bootstrap fixture. The procfs/inventory suites exercise the real providers;
  * this test composes the real root/devfs/volume/shm builder and its rollback. */
 static bool initial_sysfs_error;
+static char proc_fixture_options[128];
+/** @brief Validate the proc options used by this constructor-boundary fixture. */
+int proc_validate_mount_options(const char *options)
+{
+    return !strcmp(options,"hidepid=invisible") || !strcmp(options,"gid=77") ? 0 : -EINVAL;
+}
+/** @brief Capture proc options before the independent RAM-root fixture is built. */
+int proc_create_vfs_mount_options(const char *options,struct vfs_mount **out)
+{
+    assert(!vfs_system_namespace());
+    assert(strlen(options)<sizeof(proc_fixture_options));
+    strcpy(proc_fixture_options,options);
+    return storage_create_vfs_mount(&g_volumes[4],NULL,out);
+}
 int proc_create_vfs_mount(struct vfs_mount **out)
-{assert(!vfs_system_namespace());return storage_create_vfs_mount(&g_volumes[4],NULL,out);}
+{return proc_create_vfs_mount_options("",out);}
 int sysfs_create_vfs_mount(struct vfs_mount **out)
 {
     assert(!vfs_system_namespace());
@@ -2679,7 +2693,7 @@ static void runtime_new_mount_api(struct vfs_namespace *ns,const struct vfs_path
     puts("PASS new mount API: FD reuse, failed publication, readonly retry, reopen and attach");
 }
 
-/** @brief Exercise proc contexts and reject options outside the proc backend. */
+/** @brief Exercise proc context and legacy mount option forwarding. */
 static void runtime_proc_mount_api(struct vfs_namespace *ns,const struct vfs_path *root,
                                    struct tmpfs_super *fs)
 {
@@ -2690,9 +2704,10 @@ static void runtime_proc_mount_api(struct vfs_namespace *ns,const struct vfs_pat
         .ready=true,.filesystem=STORAGE_FILESYSTEM_TMPFS,.fs_ops=&storage_tmpfs_ops,
         .tmpfs=proc_fixture};
     struct {
-        char type[8], size[8], bytes[16], hidepid[8], invisible[16];
-        char target[32], empty[1];
-    } user={"proc","size","1048576","hidepid","invisible","/proc-new-api",""};
+        char type[8], size[8], bytes[16], hidepid[8], invisible[16], gid[8], group[8];
+        char options[40], target[32], empty[1];
+    } user={"proc","size","1048576","hidepid","invisible","gid","77",
+            "hidepid=invisible,gid=77","/proc-new-api",""};
     struct task actor={.pid=907,.cap_effective=1ULL<<CAP_SYS_ADMIN};
     sched_task_limits(&actor)->nofile.rlim_cur=32;
     vfs_path_get(root,&actor.fs_paths.root);vfs_path_get(root,&actor.fs_paths.cwd);
@@ -2704,13 +2719,16 @@ static void runtime_proc_mount_api(struct vfs_namespace *ns,const struct vfs_pat
     assert(task_descriptor_for_fd(&actor,context)->fd_flags & RELIEFOS_FD_CLOEXEC);
     assert(scoped_mount_call(ns,&actor,__NR_fsconfig,context,1,
         (uintptr_t)user.size,(uintptr_t)user.bytes,0)==-EINVAL);
-    assert(scoped_mount_call(ns,&actor,__NR_fsconfig,context,1,
-        (uintptr_t)user.hidepid,(uintptr_t)user.invisible,0)==-EINVAL);
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,1,
+        (uintptr_t)user.hidepid,(uintptr_t)user.invisible,0));
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,1,
+        (uintptr_t)user.gid,(uintptr_t)user.group,0));
     test_fail_heap_after=0;
     assert(scoped_mount_call(ns,&actor,__NR_fsconfig,context,6,0,0,0)==-ENOMEM);
     test_fail_heap_after=-1;
     assert(scoped_mount_call(ns,&actor,__NR_fsmount,context,0,0,0,0)==-EINVAL);
     assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,6,0,0,0));
+    assert(!strcmp(proc_fixture_options,"hidepid=invisible,gid=77"));
     assert(scoped_mount_call(ns,&actor,__NR_fsconfig,context,6,0,0,0)==-EBUSY);
     int mountfd=scoped_mount_call(ns,&actor,__NR_fsmount,context,1,0x0e,0,0);
     assert(mountfd>=0);
@@ -2725,12 +2743,17 @@ static void runtime_proc_mount_api(struct vfs_namespace *ns,const struct vfs_pat
     assert(vfs_path_equal(&attached,&mount_file->path_ref));
     task_discard_file_fd(&actor,context);task_discard_file_fd(&actor,mountfd);
     assert(!vfs_mount_unmount(ns,&attached));vfs_path_put(&attached);
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,(uintptr_t)user.type,
+        (uintptr_t)user.target,(uintptr_t)user.type,0,(uintptr_t)user.options));
+    assert(!strcmp(proc_fixture_options,user.options));
+    assert(!vfs_path_lookup(ns,root,root,user.target,0,&attached));
+    assert(!vfs_mount_unmount(ns,&attached));vfs_path_put(&attached);
     assert(!tmpfs_unlink(fs,user.target,true));
     vfs_path_put(&actor.fs_paths.root);vfs_path_put(&actor.fs_paths.cwd);
     assert(!g_volumes[4].vfs_mounts && !storage_inode_volume_busy(4));
     tmpfs_destroy(proc_fixture);g_volumes[4]=(struct storage_volume){0};
     lookup_user_base=lookup_user_bytes=0;
-    puts("PASS proc mount API: option rejection, create retry and attachment");
+    puts("PASS proc mount API: parameter validation, create retry, legacy options and attachment");
 }
 
 /** @brief Read a generated cgroup control by its retained inode and check exact bytes. */

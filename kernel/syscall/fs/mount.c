@@ -138,7 +138,7 @@ static int mount_remount(struct vfs_namespace *ns,struct task *task,uint64_t tar
  * @param source Copied kernel source label; its user pointer is passed separately.
  * @param source_user Original user source pathname for a disk filesystem.
  * @param type Copied filesystem type, empty for existing native detection.
- * @param options Copied options for tmpfs, devpts, cgroup2, FAT or ext3.
+ * @param options Copied filesystem-specific options.
  * @param flags Final mount policy without operation bits.
  * @param out Receives one owned detached mount, empty on failure.
  * @return Zero or unsupported/device/lookup/provider errno. Source resolution
@@ -152,6 +152,10 @@ static int mount_backend(struct vfs_namespace *ns,struct task *task,const char *
     if(!__builtin_strcmp(type,"devpts"))return devpts_create_vfs_mount(source,flags,options,task->fsuid,task->fsgid,out);
     if(!__builtin_strcmp(type,"devtmpfs"))return devtmpfs_create_vfs_mount(source,flags,options,out);
     if(!__builtin_strcmp(type,"tmpfs"))return storage_new_tmpfs_mount(source,flags,options,task->fsuid,task->fsgid,out);
+    if(!__builtin_strcmp(type,"proc")) {
+        if(flags&(VFS_SUPER_POLICY_MASK&~MS_RDONLY))return -RELIEFOS_EOPNOTSUPP;
+        return proc_create_vfs_mount_options(options,out);
+    }
     /* The ext3 engine always uses ordered metadata transactions. Consume only
      * that supported mode before the common FAT option validation/application. */
     if (!__builtin_strcmp(type,"ext3") && !__builtin_strcmp(options,"data=ordered"))
@@ -164,8 +168,7 @@ static int mount_backend(struct vfs_namespace *ns,struct task *task,const char *
         if (result) return result;
     }
     int rc;
-    if(!__builtin_strcmp(type,"proc"))rc=proc_create_vfs_mount(out);
-    else if(!__builtin_strcmp(type,"sysfs"))rc=sysfs_create_vfs_mount(out);
+    if(!__builtin_strcmp(type,"sysfs"))rc=sysfs_create_vfs_mount(out);
     else if(!__builtin_strcmp(type,"devfs"))rc=devfs_create_vfs_mount(out);
     else {
         struct vfs_lookup_result found={0};

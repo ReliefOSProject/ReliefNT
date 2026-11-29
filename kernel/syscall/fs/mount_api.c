@@ -94,12 +94,9 @@ static int mount_api_parameter(struct task *task, struct syscall_fs_context *con
     if (!rc && command == FSCONFIG_SET_STRING)
         rc = task_lookup_user_text(task, value_user, VFS_PATH_MAX, false, &value);
     if (rc) goto done;
-    if (context->type == SYSCALL_FS_PROC) {
-        rc = -RELIEFOS_EINVAL;
-        goto done;
-    }
     if (command == FSCONFIG_SET_FLAG) {
-        if (!__builtin_strcmp(key.text, "ro")) context->readonly_change = 1;
+        if (context->type == SYSCALL_FS_PROC) rc = -RELIEFOS_EINVAL;
+        else if (!__builtin_strcmp(key.text, "ro")) context->readonly_change = 1;
         else if (!__builtin_strcmp(key.text, "rw")) context->readonly_change = -1;
         else rc = -RELIEFOS_EINVAL;
         goto done;
@@ -120,7 +117,8 @@ static int mount_api_parameter(struct task *task, struct syscall_fs_context *con
     __builtin_memcpy(option, key.text, key_length);
     option[key_length] = '=';
     __builtin_memcpy(option + key_length + 1, value.text, value_length + 1);
-    rc = tmpfs_validate_options(option);
+    rc = context->type == SYSCALL_FS_PROC ? proc_validate_mount_options(option) :
+        tmpfs_validate_options(option);
     if (rc) goto done;
     size_t used = __builtin_strlen(context->options);
     size_t extra = key_length + value_length + 1;
@@ -149,7 +147,7 @@ static int mount_api_commit(struct syscall_fs_context *context, uint32_t command
         struct vfs_mount *mount = NULL;
         uint64_t flags = context->readonly_change > 0 ? MS_RDONLY : 0;
         if (context->type == SYSCALL_FS_PROC)
-            rc = proc_create_vfs_mount(&mount);
+            rc = proc_create_vfs_mount_options(context->options,&mount);
         else
             rc = storage_new_tmpfs_mount("none", flags, context->options,
                                          context->uid, context->gid, &mount);

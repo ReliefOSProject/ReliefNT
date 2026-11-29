@@ -364,3 +364,15 @@ msgstr ""
 "printing results rather than exiting and triggering kernel panic. The host ``procfs`` suite runs "
 "the same source on Linux; queue checks accommodate Linux buffer occupancy versus ReliefNT payload-"
 "byte differences."
+
+
+msgid "每次创建 proc 文件系统均获得独立的可见性策略。传统 ``mount`` 和 proc 文件系统 上下文接受 ``hidepid=off`` 或 ``hidepid=0``，以及 ``hidepid=invisible`` 或 ``hidepid=2``。默认值为 ``off``。``gid=`` 接受 0 至 4294967294 的十进制组 ID， 默认值为 0。其他 hidepid 模式、未知选项和无效组 ID 返回 ``EINVAL``。"
+msgstr "Each newly created proc filesystem has an independent visibility policy. Legacy ``mount`` and proc filesystem contexts accept ``hidepid=off`` or ``hidepid=0`` and ``hidepid=invisible`` or ``hidepid=2``. The default is ``off``. ``gid=`` accepts a decimal group ID from 0 through 4294967294, defaulting to 0. Other hidepid modes, unknown options and invalid group IDs return ``EINVAL``."
+
+
+msgid "启用 ``invisible`` 时，进程和线程目录仅对通过现有 FSCREDS、dumpable 与 ``CAP_SYS_PTRACE`` 检查的调用者及指定组成员可见。组成员包括调用者的 fsgid 和补充组。隐藏对象的查找、枚举及已持有路径的访问返回 ``ENOENT`` 或跳过条目。 组成员仍须通过各敏感文件已有的独立权限检查。"
+msgstr "With ``invisible``, process and thread directories are visible to callers passing the existing FSCREDS, dumpable and ``CAP_SYS_PTRACE`` checks and to members of the specified group. Membership includes the caller’s fsgid and supplementary groups. Lookups and accesses through held paths return ``ENOENT`` for hidden objects, and enumeration skips them. Group members still need to pass the separate existing checks on sensitive files."
+
+
+msgid "绑定和克隆挂载共享原实例的策略，单独创建的 proc 实例互不影响。重挂载及文件 系统上下文重配置只更新显式提供的选项，全部解析成功后才应用。失败时原策略与 挂载标志保持不变。已经打开并捕获的文件视图继续遵守原有的读取生命周期，重新 打开和后续路径操作检查当前策略。"
+msgstr "Bind and cloned mounts share the original instance policy. Separately created proc instances are independent. Remount and filesystem-context reconfiguration update only explicitly supplied options and apply them after complete parsing succeeds. Failure preserves the previous policy and mount flags. Already opened and captured file views retain their existing read lifecycle. Reopening and later path operations check the current policy."
