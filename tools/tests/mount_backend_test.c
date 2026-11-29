@@ -2323,6 +2323,57 @@ static void runtime_failed_teardown(void)
     puts("PASS actual backend deferred teardown: raw-inode wait, failed device flush, no allocation, slot retention, revived membership and final retry");
 }
 
+/** @brief Exercise access, failed publication and final lifetime of a detached mount. */
+static void runtime_detached_mount(struct vfs_namespace *ns,const struct vfs_path *root)
+{
+    struct vfs_mount *mount=NULL;
+    struct vfs_path detached={0},file={0},found={0},point={0},mounted={0};
+    assert(!storage_new_tmpfs_mount("detached",MS_NOSUID,
+        "size=8192,nr_inodes=16,mode=0700",1000,1000,&mount));
+    struct storage_volume *volume=mount->context;
+    struct vfs_path private_root={mount,mount->root};
+    assert(vfs_path_lookup(ns,root,&private_root,".",0,&found)==-EXDEV);
+    assert(!vfs_mount_detached_root(mount,&detached));
+    assert(vfs_mount_set_flags(mount,0)==-EBUSY);
+    assert(vfs_mount_describe(mount,"changed","tmpfs",0)==-EBUSY);
+    assert(!vfs_path_lookup(ns,root,&detached,".",0,&found));
+    assert(vfs_path_equal(&detached,&found));vfs_path_put(&found);
+    struct reliefos_permissions mode={0600,1000,1000};
+    assert(!vfs_path_new_file(&detached,"credential",&mode,&file));
+    assert(!vfs_path_lookup(ns,root,&detached,"credential",0,&found));
+    assert(vfs_path_equal(&file,&found));vfs_path_put(&found);
+    char name[64];
+    assert(!vfs_path_format_link(NULL,NULL,&file,name,sizeof(name)) && !strcmp(name,"/credential"));
+    assert(!vfs_path_getcwd(ns,root,&detached,name,sizeof(name)) && !strcmp(name,"(unreachable)/"));
+    assert(vfs_path_remount_options(&detached,MS_RDONLY|MS_NOSUID,"size=invalid")==-EINVAL);
+    assert(!(vfs_path_mount_flags(&detached)&MS_RDONLY));
+    struct storage_inode_ref *writer=NULL;
+    assert(!storage_inode_get(vfs_path_node(&file),&writer));
+    assert(!storage_inode_write_get(writer));
+    assert(vfs_path_remount(&detached,MS_RDONLY|MS_NOSUID)==-EBUSY);
+    storage_inode_write_put(writer);assert(!storage_inode_put(writer));
+    assert(!vfs_path_remount(&detached,MS_RDONLY|MS_NOSUID));
+    uint32_t written=0;
+    assert(vfs_path_write(&file,0,"x",1,&written)==-EROFS && !written);
+    assert(!vfs_path_lookup(ns,root,root,"/mnt/old",0,&point));
+    assert(vfs_mount_attach(ns,mount,&point)==-ENOTDIR);
+    vfs_path_put(&point);
+    assert(!vfs_path_lookup(ns,root,&detached,"credential",0,&found));
+    vfs_path_put(&found);
+    assert(!vfs_path_lookup(ns,root,root,"/runtime-source",0,&point));
+    assert(!vfs_mount_attach(ns,mount,&point));
+    assert(vfs_mount_detached_root(mount,&found)==-EBUSY);
+    vfs_mount_put(mount);
+    assert(!vfs_path_lookup(ns,root,root,"/runtime-source",0,&mounted));
+    assert(vfs_path_equal(&mounted,&detached));
+    assert(vfs_path_mount_flags(&mounted)&MS_RDONLY);
+    vfs_path_put(&file);vfs_path_put(&detached);
+    assert(!vfs_mount_unmount(ns,&mounted));
+    vfs_path_put(&mounted);vfs_path_put(&point);
+    assert(!volume->ready);
+    puts("PASS detached tmpfs access: reconfigure rollback, failed attachment, publication and final release");
+}
+
 /* Linux keeps nosuid/nodev/noexec/atime on each attachment while the backing
  * filesystem and its readonly state are shared. Two real mounts of one tmpfs
  * context must not change each other's policy when one is remounted. */
@@ -3355,14 +3406,19 @@ static void runtime_shared_mounts(struct vfs_namespace *ns,const struct vfs_path
     assert(!vfs_path_lookup(ns,root,root,"/shared-a/covered",0,&a));
     assert(!vfs_path_lookup(ns,root,root,user.target,0,&point));
     assert(!storage_new_tmpfs_mount("stacked event",0,NULL,1000,1000,&mount));
+    struct vfs_path detached={0};
+    assert(!vfs_mount_detached_root(mount,&detached));
     const uint64_t covered_id=vfs_mount_next_id(),covered_peer_id=vfs_mount_next_peer_id();
     test_fail_heap_after=1;
     assert(vfs_mount_attach(ns,mount,&point)==-ENOMEM);
     test_fail_heap_after=-1;
     assert(vfs_mount_next_id()==covered_id && vfs_mount_next_peer_id()==covered_peer_id);
+    assert(!vfs_path_lookup(ns,root,&detached,".",0,&found));
+    assert(vfs_path_equal(&detached,&found));vfs_path_put(&found);
     assert(!vfs_path_lookup(ns,root,root,"/shared-a/covered",0,&found));
     assert(vfs_path_equal(&a,&found));vfs_path_put(&found);
-    assert(!vfs_mount_attach(ns,mount,&point));vfs_mount_put(mount);vfs_path_put(&point);
+    assert(!vfs_mount_attach(ns,mount,&point));
+    vfs_path_put(&detached);vfs_mount_put(mount);vfs_path_put(&point);
     assert(vfs_mount_next_id()==covered_id+2 && vfs_mount_next_peer_id()==covered_peer_id+1);
     assert(!vfs_kernel_mkdir(ns,"/shared-b/covered/incoming",0755));
     assert(vfs_path_lookup(ns,root,root,"/shared-a/covered/incoming",0,&found)==-ENOENT);
@@ -4183,6 +4239,7 @@ int main(int argc,char **argv)
     runtime_boot_objects(&ns,&root,fs);
     runtime_mount_objects(&ns,&root,fs);
     runtime_failed_teardown();
+    runtime_detached_mount(&ns,&root);
     runtime_attachment_policies(&ns,&root);
     runtime_mount_syscalls(&ns,&root,fs);
     runtime_file_bind(&ns,&root,fs);

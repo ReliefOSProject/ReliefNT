@@ -239,12 +239,12 @@ static inline void vfs_namespace_put(struct vfs_namespace *ns)
     if(ns && !--ns->references && ns->release)ns->release(ns);
 }
 /** @brief Assign immutable diagnostic identity before publishing a mount.
- * @param mount Owned detached mount, required; attachment returns EBUSY.
+ * @param mount Owned mount not yet exposed or attached, required.
  * @param source Nonempty kernel source label, copied with PATH_MAX bounds.
  * @param filesystem Nonempty kernel filesystem name, copied with NAME_MAX bounds.
  * @param device Linux encoded st_dev of this filesystem instance.
- * @return Zero or negative input/allocation errno. Replacement is atomic on
- * allocation failure. Names never select a backend or authorize operations.
+ * @return Zero or negative input/state/allocation errno. Replacement is atomic
+ * on allocation failure. Names never select a backend or authorize operations.
  * Serialized task context, no I/O or locks; mount retirement frees the copy.
  */
 int vfs_mount_describe(struct vfs_mount *mount,const char *source,const char *filesystem,uint64_t device);
@@ -277,7 +277,7 @@ int vfs_read_mount_table(const struct vfs_namespace *ns,const struct vfs_path *r
  */
 int vfs_namespace_context_mountpoint(const struct vfs_namespace *ns,const void *context,char *buffer,size_t capacity);
 /** @brief Remount the exact retained attachment rather than a formatted name.
- * @param path Retained mounted filesystem root, required.
+ * @param path Retained attached or exposed unpublished filesystem root.
  * @param flags Supported final filesystem/mount policy, excluding MS_REMOUNT.
  * @return Zero or negative type/unsupported/busy/provider errno. Provider
  * validates before committing; caller separately checks CAP_SYS_ADMIN.
@@ -285,7 +285,7 @@ int vfs_namespace_context_mountpoint(const struct vfs_namespace *ns,const void *
  */
 int vfs_path_remount(const struct vfs_path *path,uint64_t flags);
 /** @brief Validate filesystem-specific options before changing remount policy.
- * @param path Retained mounted filesystem root, required.
+ * @param path Retained attached or exposed unpublished filesystem root.
  * @param flags Final policy excluding MS_REMOUNT.
  * @param options Optional copied filesystem-specific data validated by its backend.
  * @return Zero or negative option/type/provider errno. Unsupported data leaves
@@ -555,7 +555,7 @@ uint32_t vfs_reclaim_mounts(uint32_t budget);
  */
 bool vfs_reclaim_pending(void);
 /** @brief Set initial policy on one detached, owned mount without changing its backend.
- * @param mount Owned unpublished mount, required; no namespace membership.
+ * @param mount Owned mount not yet exposed or published, required.
  * @param flags Per-attachment MS flags, with optional MS_STRICTATIME input.
  * @return Zero, EINVAL/EBUSY for invalid state, or EOPNOTSUPP for other flags.
  * Execution ownership required; pure field publication, no callbacks, I/O,
@@ -565,6 +565,7 @@ int vfs_mount_set_flags(struct vfs_mount *mount,uint64_t flags);
 /** @brief Initialize an empty namespace, retaining its initial root mount.
  * @param ns Zero-initialized namespace owned by the caller.
  * @param root Unpublished mount, borrowed and retained; caller keeps its handle.
+ * An explicitly exposed root and its held paths become namespace members.
  * @return Zero or negative errno, no change on failure. Serialized task context.
  */
 int vfs_namespace_init(struct vfs_namespace *ns,struct vfs_mount *root);
@@ -612,6 +613,15 @@ int vfs_namespace_destroy(struct vfs_namespace *ns);
  * @return Zero or negative errno. Serialized task context.
  */
 int vfs_namespace_root(const struct vfs_namespace *ns,struct vfs_path *out);
+/** @brief Retain and expose the root of an unpublished mount.
+ * @param mount Caller-owned mount that has never been attached.
+ * @param out Receives an owned root path, cleared on failure.
+ * @return Zero or negative input/state errno. The retained path can be used
+ * for ordinary filesystem access and reconfiguration before attachment.
+ * Direct attachment policy and diagnostic identity setters are then closed.
+ * Execution ownership is required; no allocation or I/O is performed.
+ */
+int vfs_mount_detached_root(struct vfs_mount *mount,struct vfs_path *out);
 /** @brief Attach an unpublished mount and propagate to eligible peers and slaves.
  * @param ns Origin namespace under execution ownership.
  * @param mount Unpublished mount; caller retains its own handle.

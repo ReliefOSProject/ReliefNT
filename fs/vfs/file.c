@@ -126,7 +126,7 @@ uint64_t vfs_path_mount_flags(const struct vfs_path *path)
 }
 
 /** @brief Configure a detached attachment without mutating its shared backend.
- * @param mount Owned mount never published in a namespace, required.
+ * @param mount Owned mount never exposed or published in a namespace.
  * @param flags Only per-mount bits and optional strictatime selector.
  * @return Zero or negative state/unsupported errno, preserving state on error.
  * A lazily detached attachment keeps its policy until retirement.
@@ -135,7 +135,7 @@ uint64_t vfs_path_mount_flags(const struct vfs_path *path)
 int vfs_mount_set_flags(struct vfs_mount *mount,uint64_t flags)
 {
     if(!mount || !mount->references)return -EINVAL;
-    if(mount->ns || mount->point.mount || mount->lazy_detached)return -EBUSY;
+    if(mount->ns || mount->point.mount || mount->lazy_detached || mount->exposed_detached)return -EBUSY;
     if(flags&~(VFS_MOUNT_POLICY_MASK|MS_STRICTATIME))return -EOPNOTSUPP;
     mount->policy=vfs_policy_bits(flags);return 0;
 }
@@ -166,7 +166,7 @@ int vfs_path_bind_remount(const struct vfs_path *path,uint64_t flags)
 }
 
 /** @brief Reconfigure the selected attachment after shared backend preparation.
- * @param path Borrowed actual attached filesystem root, required.
+ * @param path Borrowed attached or exposed unpublished filesystem root.
  * @param flags Requested supported MS flags; omitted atime preserves old bits.
  * @return Zero or input/unsupported/readonly/backend errno. Failed preparation
  * leaves mount policy unchanged. Execution ownership required; no graph/module
@@ -175,7 +175,8 @@ int vfs_path_bind_remount(const struct vfs_path *path,uint64_t flags)
  */
 static int vfs_remount(const struct vfs_path *path,uint64_t flags,const char *options)
 {
-    if(!vfs_path_valid(path) || !path->mount->ns || path->dentry!=path->mount->root)return -EINVAL;
+    if(!vfs_path_valid(path) || (!path->mount->ns && !path->mount->exposed_detached) ||
+       path->dentry!=path->mount->root)return -EINVAL;
     if(flags&~(VFS_MOUNT_POLICY_MASK|VFS_SUPER_POLICY_MASK|MS_STRICTATIME))return -EOPNOTSUPP;
     struct vfs_mount *mount=path->mount;
     const uint64_t atime=MS_NOATIME|MS_NODIRATIME|MS_RELATIME;
@@ -194,8 +195,8 @@ static int vfs_remount(const struct vfs_path *path,uint64_t flags,const char *op
     return rc;
 }
 
-/** @brief Remount an attached filesystem without filesystem-specific options.
- * @param path Retained mounted root. @param flags Requested Linux mount policy.
+/** @brief Remount an attached or exposed unpublished filesystem.
+ * @param path Retained filesystem root. @param flags Requested Linux mount policy.
  * @return Zero or negative errno, preserving policy on failure.
  */
 int vfs_path_remount(const struct vfs_path *path,uint64_t flags)
@@ -204,7 +205,8 @@ int vfs_path_remount(const struct vfs_path *path,uint64_t flags)
 }
 
 /** @brief Reconfigure backend options and mount policy in one transaction.
- * @param path Retained mounted root. @param flags Requested Linux mount policy.
+ * @param path Retained attached or exposed unpublished filesystem root.
+ * @param flags Requested Linux mount policy.
  * @param options Optional filesystem-specific data, validated by its backend.
  * @return Zero or negative errno, preserving options and policy on failure.
  * Execution ownership retains the provider and serializes validation/commit.

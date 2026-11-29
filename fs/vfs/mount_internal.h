@@ -49,6 +49,7 @@ struct vfs_mount {
     bool propagation_copy; /* Receiver can detach beneath an unrelated root cover. */
     bool unbindable; /* Pruned by recursive bind; never a valid bind source. */
     bool lazy_detached; /* No namespace edges; retained paths still work. */
+    bool exposed_detached; /* Unpublished root explicitly handed to a caller. */
     char *source,*filesystem;
     uint64_t device;
 };
@@ -79,12 +80,14 @@ bool vfs_path_valid(const struct vfs_path *path);
 /** @brief Admit a held path for pathname access, not mount topology changes.
  * @param ns Borrowed execution-owned lookup namespace.
  * @param path Borrowed retained path, nullable.
- * @return True for a member or a previously attached mount now detached.
- * Unpublished mounts and live mounts in an unrelated namespace are excluded.
+ * @return True for a member, an explicitly exposed unpublished mount, or a
+ * previously attached mount now detached. Other unpublished mounts and live
+ * mounts in an unrelated namespace are excluded.
  */
 static inline bool vfs_path_walkable(const struct vfs_namespace *ns,const struct vfs_path *path)
 {
-    return ns && vfs_path_valid(path) && (path->mount->ns==ns || path->mount->lazy_detached);
+    return ns && vfs_path_valid(path) && (path->mount->ns==ns || path->mount->lazy_detached ||
+        (!path->mount->ns && path->mount->exposed_detached));
 }
 /** @brief Normalize supported attachment input independently of its backend.
  * @param flags Native MS inputs; unsupported bits have no representation here.

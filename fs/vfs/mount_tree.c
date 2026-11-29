@@ -173,16 +173,16 @@ void vfs_path_put(struct vfs_path *path)
     vfs_dentry_put(old.mount,old.dentry);vfs_mount_put(old.mount);
 }
 
-/** @brief Set diagnostic identity on an unpublished mount.
- * @param mount Owned mount never published in a namespace.
+/** @brief Set diagnostic identity on a private unpublished mount.
+ * @param mount Owned mount never exposed or published in a namespace.
  * @param source Nonempty backing label. @param filesystem Nonempty type name.
  * @param device Linux encoded device number.
- * @return Zero or negative errno; a lazily detached mount cannot be renamed.
+ * @return Zero or negative errno; exposed or lazily detached mounts are busy.
  */
 int vfs_mount_describe(struct vfs_mount *mount,const char *source,const char *filesystem,uint64_t device)
 {
     if(!mount || !source || !source[0] || !filesystem || !filesystem[0])return -EINVAL;
-    if(mount->ns || mount->point.mount || mount->lazy_detached)return -EBUSY;
+    if(mount->ns || mount->point.mount || mount->lazy_detached || mount->exposed_detached)return -EBUSY;
     size_t source_length=0,type_length=0;
     while(source[source_length])if(++source_length>=VFS_PATH_MAX)return -ENAMETOOLONG;
     while(filesystem[type_length]) {
@@ -258,13 +258,14 @@ uint64_t vfs_mount_next_peer_id(void) {return next_peer_id;}
 /** @brief Retain an unpublished mount as the permanent namespace anchor.
  * @param ns Borrowed empty namespace. @param root Borrowed unpublished root.
  * @return Zero or negative errno, including exhaustion of VFS-wide mount IDs.
- * Previously lazily detached roots are rejected.
+ * Previously lazily detached roots are rejected; exposed roots are published.
  */
 int vfs_namespace_init(struct vfs_namespace *ns,struct vfs_mount *root)
 {
     if(!ns || ns->root || ns->mounts || !root || root->ns || root->point.mount || root->lazy_detached)return -EINVAL;
     if(!next_mount_id)return -EOVERFLOW;
-    ++root->references;root->ns=ns;root->id=next_mount_id++;root->next=NULL;
+    ++root->references;root->ns=ns;root->exposed_detached=false;
+    root->id=next_mount_id++;root->next=NULL;
     ns->root=root;ns->mounts=root;return 0;
 }
 
@@ -295,6 +296,19 @@ int vfs_namespace_root(const struct vfs_namespace *ns,struct vfs_path *out)
     if(!ns || !ns->root)return -ENOENT;
     struct vfs_path root={ns->root,ns->root->root};vfs_path_get(&root,out);
     vfs_follow_mounts(ns,out);return 0;
+}
+
+/** @copydoc vfs_mount_detached_root */
+int vfs_mount_detached_root(struct vfs_mount *mount,struct vfs_path *out)
+{
+    if(!out)return -EINVAL;
+    *out=(struct vfs_path){0};
+    if(!mount || !mount->root)return -EINVAL;
+    if(mount->ns || mount->point.mount || mount->lazy_detached)return -EBUSY;
+    struct vfs_path root={mount,mount->root};
+    vfs_path_get(&root,out);
+    mount->exposed_detached=true;
+    return 0;
 }
 
 /** @brief Check mount ancestry by retained topology rather than pathname.
@@ -485,7 +499,8 @@ static int vfs_finish_mount_batch(struct vfs_namespace *snapshot,struct vfs_moun
     while(ordered) {
         struct vfs_mount *mount=ordered;ordered=mount->next;
         struct vfs_namespace *ns=snapshot ? snapshot : mount->point.mount->ns;
-        mount->ns=ns;mount->next=ns->mounts;ns->mounts=mount;
+        mount->ns=ns;mount->exposed_detached=false;
+        mount->next=ns->mounts;ns->mounts=mount;
         vfs_update_propagation(mount);
         if(mount->staged_cover) {
             struct vfs_path root={mount,mount->root};

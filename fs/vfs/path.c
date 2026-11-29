@@ -260,7 +260,8 @@ int vfs_path_format_link(const struct vfs_namespace *ns,const struct vfs_path *r
     if(path->dentry!=path->mount->root && !path->dentry->name)
         return path->mount->ops->display_name ? path->mount->ops->display_name(path->mount->context,
             &path->dentry->node,buffer,capacity) : -EOPNOTSUPP;
-    bool detached=path->mount->lazy_detached;
+    bool detached=path->mount->lazy_detached ||
+        (!path->mount->ns && path->mount->exposed_detached);
     if(!detached) {
         if(!ns || !ns->root || !vfs_path_valid(root))return -EINVAL;
         if(!vfs_path_walkable(ns,root) || path->mount->ns!=ns)return -EXDEV;
@@ -305,7 +306,8 @@ int vfs_path_getcwd(const struct vfs_namespace *ns,const struct vfs_path *root,
     static const char marker[]="(unreachable)";
     size_t prefix=sizeof(marker)-1;
     if(capacity<=prefix)return -ENAMETOOLONG;
-    struct vfs_mount *base=cwd->mount->lazy_detached ? cwd->mount : ns->root;
+    struct vfs_mount *base=(cwd->mount->lazy_detached ||
+        (!cwd->mount->ns && cwd->mount->exposed_detached)) ? cwd->mount : ns->root;
     struct vfs_path anchor={base,base->root};
     rc=vfs_path_format(ns,&anchor,cwd,buffer+prefix,capacity-prefix);
     if(!rc)__builtin_memcpy(buffer,marker,prefix);
