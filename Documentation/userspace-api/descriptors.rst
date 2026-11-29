@@ -130,7 +130,7 @@ TCP 的 ``recvfrom/recvmsg`` 支持 ``MSG_PEEK``：重复预读保留相同的�
 
 ``AF_UNIX`` 和 ``AF_NETLINK`` 的 ``SOL_SOCKET/SO_REUSEADDR`` 使用原生 32 位
 整数，默认读回 0；设置非零值后读回 1，设置 0 清除。该状态不改变地址绑定规则：
-UNIX 地址和同协议内的 netlink 端口仍不能重复绑定。UNIX 的 ``accept`` 不继承
+UNIX 地址和同一网络空间、同协议内的 netlink 端口仍不能重复绑定。UNIX 的 ``accept`` 不继承
 监听端的该选项；netlink 的组成员资格、权限和过滤不受影响。
 
 ``AF_UNIX`` 流套接字的 ``SIOCOUTQ``（与 ``TIOCOUTQ`` 同号）向原生 32 位整数

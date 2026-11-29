@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <linux/filter.h>
+#include <reliefnt/net_namespace.h>
 #if __has_include("../../net/socket/netlink.c")
 #include "../../net/socket/netlink.c"
 #include "../../net/interface/state.c"
@@ -178,6 +179,185 @@ static void check_dump_boundaries(int fd)
     for (unsigned i=0;i<accepted;++i) assert(receive_dump(fd,output,sizeof(output))>0);
     assert(receive(fd,output,sizeof(output))==-LINUX_EAGAIN);
     assert(nl_socket(&files[fd])->queued_bytes==0);
+}
+
+/** @brief Keep explicit and automatic netlink port bindings in their creating scope. */
+static void check_netlink_namespace_ports(void)
+{
+    const int protocols[] = {NETLINK_ROUTE, NETLINK_KOBJECT_UEVENT};
+    for (unsigned i = 0; i < sizeof(protocols) / sizeof(protocols[0]); ++i) {
+        struct net_namespace *scope;
+        assert(!net_namespace_create(NULL, &scope));
+        const struct sockaddr_nl address = {.nl_family = AF_NETLINK, .nl_pid = 42};
+        const struct sockaddr_nl automatic = {.nl_family = AF_NETLINK};
+        int initial = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, protocols[i], 0, 0);
+        assert(initial >= 0);
+        assert(!call(__NR_bind, initial, (uintptr_t)&address, sizeof(address), 0, 0));
+        current.net_ns = scope;
+        int isolated = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, protocols[i], 0, 0);
+        int duplicate = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, protocols[i], 0, 0);
+        assert(isolated >= 0 && duplicate >= 0);
+        assert(!call(__NR_bind, isolated, (uintptr_t)&address, sizeof(address), 0, 0));
+        assert(call(__NR_bind, duplicate, (uintptr_t)&address, sizeof(address), 0, 0) == -LINUX_EADDRINUSE);
+        current.pid = 42;
+        assert(!call(__NR_bind, duplicate, (uintptr_t)&automatic, sizeof(automatic), 0, 0));
+        struct sockaddr_nl assigned = {0};
+        uint32_t size = sizeof(assigned);
+        assert(!call(__NR_getsockname, duplicate, (uintptr_t)&assigned, (uintptr_t)&size, 0, 0));
+        assert(assigned.nl_pid && assigned.nl_pid != 42);
+        task_netlink_release(&files[duplicate]); files[duplicate] = (struct task_file){0};
+        task_netlink_release(&files[initial]); files[initial] = (struct task_file){0};
+        current.net_ns = NULL;
+        initial = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, protocols[i], 0, 0);
+        assert(initial >= 0);
+        assert(!call(__NR_bind, initial, (uintptr_t)&automatic, sizeof(automatic), 0, 0));
+        size = sizeof(assigned);
+        assert(!call(__NR_getsockname, initial, (uintptr_t)&assigned, (uintptr_t)&size, 0, 0));
+        assert(assigned.nl_pid == 42);
+        assert(scope->references == 2);
+        net_namespace_put(scope); /* The moved socket now owns the last reference. */
+        task_netlink_release(&files[isolated]); files[isolated] = (struct task_file){0};
+        task_netlink_release(&files[initial]); files[initial] = (struct task_file){0};
+        current = (struct task){0};
+        assert(!allocations);
+    }
+    puts("PASS netlink namespace ports: explicit, automatic, moved FD and retained identity");
+}
+
+/** @brief Keep processed udev unicast and multicast in the sender socket's scope. */
+static void check_netlink_namespace_delivery(void)
+{
+    struct net_namespace *first, *second;
+    assert(!net_namespace_create(NULL, &first));
+    assert(!net_namespace_create(NULL, &second));
+    current.pid = 651;
+    current.cap_effective = 1ULL << CAP_NET_ADMIN;
+    const struct sockaddr_nl sender_address = {.nl_family = AF_NETLINK, .nl_pid = 42, .nl_groups = 2};
+    const struct sockaddr_nl receiver_address = {.nl_family = AF_NETLINK, .nl_pid = 77, .nl_groups = 2};
+    const struct sockaddr_nl multicast = {.nl_family = AF_NETLINK, .nl_groups = 2};
+    const struct sockaddr_nl unicast = {.nl_family = AF_NETLINK, .nl_pid = 77};
+    const struct sockaddr_nl absent = {.nl_family = AF_NETLINK, .nl_pid = 78};
+    current.net_ns = first;
+    int sender = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, NETLINK_KOBJECT_UEVENT, 0, 0);
+    int receiver = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, NETLINK_KOBJECT_UEVENT, 0, 0);
+    assert(sender >= 0 && receiver >= 0);
+    assert(!call(__NR_bind, sender, (uintptr_t)&sender_address, sizeof(sender_address), 0, 0));
+    assert(!call(__NR_bind, receiver, (uintptr_t)&receiver_address, sizeof(receiver_address), 0, 0));
+    current.net_ns = second;
+    int other_sender = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, NETLINK_KOBJECT_UEVENT, 0, 0);
+    int other_receiver = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, NETLINK_KOBJECT_UEVENT, 0, 0);
+    assert(other_sender >= 0 && other_receiver >= 0);
+    assert(!call(__NR_bind, other_sender, (uintptr_t)&sender_address, sizeof(sender_address), 0, 0));
+    assert(!call(__NR_bind, other_receiver, (uintptr_t)&receiver_address, sizeof(receiver_address), 0, 0));
+    const char payload[] = "scoped-device";
+    char output[64];
+    assert(task_netlink_send(&files[sender], payload, sizeof(payload), 0,
+                            (uintptr_t)&multicast, sizeof(multicast)) == sizeof(payload));
+    assert(receive(receiver, output, sizeof(output)) == sizeof(payload));
+    assert(!memcmp(output, payload, sizeof(payload)));
+    assert(receive(sender, output, sizeof(output)) == -LINUX_EAGAIN);
+    assert(receive(other_sender, output, sizeof(output)) == -LINUX_EAGAIN);
+    assert(receive(other_receiver, output, sizeof(output)) == -LINUX_EAGAIN);
+    assert(task_netlink_send(&files[sender], payload, sizeof(payload), 0,
+                            (uintptr_t)&unicast, sizeof(unicast)) == sizeof(payload));
+    assert(receive(receiver, output, sizeof(output)) == sizeof(payload));
+    assert(receive(other_receiver, output, sizeof(output)) == -LINUX_EAGAIN);
+    task_netlink_release(&files[receiver]); files[receiver] = (struct task_file){0};
+    assert(task_netlink_send(&files[sender], payload, sizeof(payload), 0,
+                            (uintptr_t)&unicast, sizeof(unicast)) == -LINUX_ECONNREFUSED);
+    assert(task_netlink_send(&files[sender], payload, sizeof(payload), 0,
+                            (uintptr_t)&absent, sizeof(absent)) == -LINUX_ECONNREFUSED);
+    current.net_ns = NULL;
+    for (int fd = 0; fd < 4; ++fd) {
+        task_netlink_release(&files[fd]); files[fd] = (struct task_file){0};
+    }
+    assert(first->references == 1 && second->references == 1);
+    net_namespace_put(first); net_namespace_put(second);
+    current = (struct task){0};
+    assert(!allocations);
+    puts("PASS netlink namespace delivery: same-port unicast, multicast and moved sender FD");
+}
+
+/** @brief Scope route events and global device events to their actual owners. */
+static void check_netlink_namespace_events(void)
+{
+    struct user_namespace *owner;
+    struct net_namespace *root_owned, *user_owned;
+    assert(!user_namespace_create(&current, &owner));
+    assert(!net_namespace_create(NULL, &root_owned));
+    assert(!net_namespace_create(owner, &user_owned));
+    user_namespace_put(owner);
+    struct net_namespace *scopes[] = {NULL, root_owned, user_owned};
+    int subscribers[3];
+    const struct sockaddr_nl kernel_group = {.nl_family = AF_NETLINK, .nl_groups = 1};
+    for (unsigned i = 0; i < 3; ++i) {
+        current.net_ns = scopes[i];
+        subscribers[i] = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, NETLINK_KOBJECT_UEVENT, 0, 0);
+        assert(subscribers[i] >= 0);
+        assert(!call(__NR_bind, subscribers[i], (uintptr_t)&kernel_group, sizeof(kernel_group), 0, 0));
+    }
+    char output[512];
+    netlink_uevent_change("/devices/test", "test", "STATE=ready\0", sizeof("STATE=ready\0") - 1);
+    assert(receive(subscribers[0], output, sizeof(output)) > 0);
+    assert(receive(subscribers[1], output, sizeof(output)) > 0);
+    assert(receive(subscribers[2], output, sizeof(output)) == -LINUX_EAGAIN);
+    for (unsigned i = 0; i < 3; ++i) {
+        task_netlink_release(&files[subscribers[i]]);
+        files[subscribers[i]] = (struct task_file){0};
+    }
+    const struct sockaddr_nl route_group = {.nl_family = AF_NETLINK, .nl_groups = RTMGRP_IPV6_IFADDR};
+    for (unsigned i = 0; i < 3; ++i) {
+        current.net_ns = scopes[i];
+        subscribers[i] = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, NETLINK_ROUTE, 0, 0);
+        assert(subscribers[i] >= 0);
+        assert(!call(__NR_bind, subscribers[i], (uintptr_t)&route_group, sizeof(route_group), 0, 0));
+    }
+    additional_address = true;
+    netlink_ipv6_changed();
+    assert(receive(subscribers[0], output, sizeof(output)) > 0);
+    assert(receive(subscribers[1], output, sizeof(output)) == -LINUX_EAGAIN);
+    assert(receive(subscribers[2], output, sizeof(output)) == -LINUX_EAGAIN);
+    allocation_fail_after = 0;
+    netlink_ipv6_changed();
+    allocation_fail_after = -1;
+    assert(receive(subscribers[0], output, sizeof(output)) == -LINUX_ENOBUFS);
+    assert(receive(subscribers[1], output, sizeof(output)) == -LINUX_EAGAIN);
+    assert(receive(subscribers[2], output, sizeof(output)) == -LINUX_EAGAIN);
+    current.net_ns = NULL;
+    for (unsigned i = 0; i < 3; ++i) {
+        task_netlink_release(&files[subscribers[i]]);
+        files[subscribers[i]] = (struct task_file){0};
+    }
+    assert(root_owned->references == 1 && user_owned->references == 1);
+    net_namespace_put(root_owned); net_namespace_put(user_owned);
+    additional_address = false;
+    current = (struct task){0};
+    assert(!allocations);
+    puts("PASS netlink namespace events: route notifications, overruns and device-event user owner");
+}
+
+/** @brief Balance namespace references on socket allocation and FD-table failures. */
+static void check_netlink_namespace_failures(void)
+{
+    struct net_namespace *scope;
+    assert(!net_namespace_create(NULL, &scope));
+    current.net_ns = scope;
+    allocation_fail_after = 0;
+    assert(call(__NR_socket, AF_NETLINK, SOCK_RAW, NETLINK_ROUTE, 0, 0) == -LINUX_ENOMEM);
+    allocation_fail_after = -1;
+    assert(scope->references == 1);
+    for (unsigned i = 0; i < 4; ++i)
+        assert(call(__NR_socket, AF_NETLINK, SOCK_RAW, NETLINK_ROUTE, 0, 0) == i);
+    assert(scope->references == 5);
+    assert(call(__NR_socket, AF_NETLINK, SOCK_RAW, NETLINK_ROUTE, 0, 0) == -LINUX_EMFILE);
+    assert(scope->references == 5);
+    current.net_ns = NULL;
+    net_namespace_put(scope);
+    for (unsigned i = 0; i < 4; ++i) {
+        task_netlink_release(&files[i]); files[i] = (struct task_file){0};
+    }
+    assert(!allocations);
+    puts("PASS netlink namespace cleanup: ENOMEM, EMFILE and final socket release");
 }
 
 /** @brief Verify SO_REUSEADDR state without changing netlink port exclusivity. */
@@ -513,6 +693,10 @@ static void check_netlink_filter(void)
 
 int main(void)
 {
+    check_netlink_namespace_ports();
+    check_netlink_namespace_delivery();
+    check_netlink_namespace_events();
+    check_netlink_namespace_failures();
     check_netlink_reuseaddr();
     check_uevent_userspace_delivery();
     assert(!net_interface_register(2));

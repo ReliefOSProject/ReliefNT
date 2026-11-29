@@ -448,8 +448,20 @@ msgstr "``struct uts_namespace`` uses atomic reference counting. Tasks and nsfs 
 msgid "网络空间生命周期"
 msgstr "Network namespace lifetime"
 
-msgid "``net_namespace_create()`` 创建带不可变用户 owner 的引用计数网络身份，空指针表示永久初始网络空间。任务在 fork 时共享该身份，exec 和身份清理保留引用，wait 回收或槽位重用时释放引用。每个 Unix 套接字独立持有创建时的网络空间，最后一个套接字引用关闭时释放它，监听端创建的服务端连接继承监听端空间。"
-msgstr "``net_namespace_create()`` creates a reference-counted network identity with an immutable user owner. A null pointer denotes the permanent initial network namespace. Tasks share the identity on fork, retain it across exec and identity cleanup, and release it on wait reaping or slot reuse. Each Unix socket independently retains its creating network namespace until its final reference closes. Server connections inherit the listener namespace."
+msgid "``net_namespace_create()`` 创建带不可变用户 owner 的引用计数网络身份，空指针表示永久初始网络空间。任务在 fork 时共享该身份，exec 和身份清理保留引用，wait 回收或槽位重用时释放引用。每个 Unix 和 netlink 套接字独立持有创建时的网络空间，最后一个套接字引用关闭时释放它，Unix 监听端创建的服务端连接继承监听端空间。"
+msgstr "``net_namespace_create()`` creates a reference-counted network identity with an immutable user owner. A null pointer denotes the permanent initial network namespace. Tasks share the identity on fork, retain it across exec and identity cleanup, and release it on wait reaping or slot reuse. Each Unix and netlink socket independently retains its creating network namespace until its final reference closes. Unix server connections inherit the listener namespace."
 
-msgid "当前网络身份提供 Unix 抽象地址和 proc 枚举的作用域。接口、路由、IPv4/IPv6、TCP/UDP 与 netlink 状态隔离属于后续接入步骤。``CLONE_NEWNET`` 的 clone 请求按权限返回 ``EPERM`` 或 ``EINVAL``，unshare 请求返回 ``EINVAL``。用户态创建和切换入口将在完整网络状态隔离后接通。"
-msgstr "The current network identity scopes Unix abstract addresses and proc enumeration. Interface, route, IPv4/IPv6, TCP/UDP and netlink state isolation are subsequent integration steps. Clone requests using ``CLONE_NEWNET`` return ``EPERM`` or ``EINVAL`` according to authority. Unshare requests return ``EINVAL``. Userspace creation and switching will be connected after complete network state isolation."
+msgid "当前网络身份为 Unix 抽象地址、proc 枚举和 netlink 端口及消息投递提供作用域。接口、路由与 IPv4/IPv6、TCP/UDP 状态隔离属于后续接入步骤。``CLONE_NEWNET`` 的 clone 请求按权限返回 ``EPERM`` 或 ``EINVAL``，unshare 请求返回 ``EINVAL``。用户态创建和切换入口将在完整网络状态隔离后接通。"
+msgstr "The current network identity scopes Unix abstract addresses, proc enumeration, netlink ports and message delivery. Interface, route, IPv4/IPv6 and TCP/UDP state isolation are subsequent integration steps. Clone requests using ``CLONE_NEWNET`` return ``EPERM`` or ``EINVAL`` according to authority. Unshare requests return ``EINVAL``. Userspace creation and switching will be connected after complete network state isolation."
+
+msgid "netlink 端口与事件"
+msgstr "Netlink ports and events"
+
+msgid "``NETLINK_ROUTE`` 和 ``NETLINK_KOBJECT_UEVENT`` 的端口绑定按网络空间和协议匹配，显式端口与自动端口采用相同规则。传递文件描述符或调用任务切换空间后，套接字使用创建时保留的空间；最后一个打开文件描述释放空间引用。套接字分配或文件描述符分配失败时回收候选状态。"
+msgstr "``NETLINK_ROUTE`` and ``NETLINK_KOBJECT_UEVENT`` match bound ports by network namespace and protocol. Explicit and automatic ports follow the same rule. After descriptor transfer or a caller namespace change, sockets use their retained creating namespace. The final open file description releases that reference. Socket or descriptor allocation failure reclaims candidate state."
+
+msgid "udev 的用户态组 2 多播和 worker 端口单播只投递到发送套接字所属空间。接收者位于其他空间时，单播返回 ``ECONNREFUSED``。发送要求初始用户空间的 ``CAP_NET_ADMIN``。全局设备的内核组 1 通知投递到由初始用户空间拥有的网络空间，使用子用户空间作为 owner 的网络空间不接收此类未标记通知。"
+msgstr "Userspace udev group 2 multicast and worker-port unicast stay within the sending socket's namespace. Unicast returns ``ECONNREFUSED`` when the receiver exists only in another namespace. Sending requires ``CAP_NET_ADMIN`` in the initial user namespace. Kernel group 1 notifications for global devices reach network namespaces owned by the initial user namespace. Networks owned by child user namespaces do not receive these untagged notifications."
+
+msgid "当前接口、地址和路由表属于初始网络空间，相应的路由通知与 ``ENOBUFS`` 丢失报告只投递到该空间的订阅者。其首个路由订阅者建立快照基线，最后一个订阅者离开时释放基线。其他空间的订阅和关闭不延长该基线的生命周期。"
+msgstr "The current interface, address and route tables belong to the initial network namespace. Route notifications and ``ENOBUFS`` loss reports reach only its subscribers. Its first route subscriber establishes a snapshot baseline, and its final subscriber releases that baseline. Subscriptions and closes in other namespaces do not extend its lifetime."

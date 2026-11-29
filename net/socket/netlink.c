@@ -7,6 +7,7 @@
 #include <reliefnt/net.h>
 #include <reliefnt/net_device.h>
 #include <reliefnt/net_interface.h>
+#include <reliefnt/net_namespace.h>
 #include <reliefnt/futex.h>
 #include <reliefnt/heap.h>
 #include <reliefnt/export.h>
@@ -40,6 +41,7 @@ struct netlink_message {
 };
 struct netlink_socket {
     struct netlink_socket *next;
+    struct net_namespace *net_ns; /* Owned creating scope, independent of the FD holder. */
     struct netlink_message *head, *tail;
     struct socket_filter *filter;
     uint32_t port, queued_bytes, groups;
@@ -75,18 +77,19 @@ static bool nl_snapshot_ready;
 static struct netlink_socket *nl_socket(const struct task_file *file)
 { return file && file->kind == TASK_FILE_KIND_NETLINK ? (void *)(uintptr_t)file->aux : NULL; }
 
-/** @brief Test a nonzero port against every bound endpoint.
+/** @brief Test a nonzero port against bound endpoints in the creating scope.
  * @param port Proposed ID. @param except Socket excluded from the comparison.
- * @return True when another socket in the protocol already owns it. */
+ * @return True when another socket in the same namespace and protocol owns it. */
 static bool nl_port_used(uint32_t port, const struct netlink_socket *except)
 {
     for (struct netlink_socket *s = netlink_sockets; s; s = s->next)
-        if (s != except && s->protocol == except->protocol && s->bound && s->port == port)
+        if (s != except && s->net_ns == except->net_ns &&
+            s->protocol == except->protocol && s->bound && s->port == port)
             return true;
     return false;
 }
 
-/** @brief Assign a unique kernel-chosen port to an unbound OFD.
+/** @brief Assign a kernel-chosen port unique in an unbound OFD's creating scope.
  * @param s Socket. @param task Current task. @return Zero or ENOSPC. */
 static int nl_autobind(struct netlink_socket *s, const struct task *task)
 {
@@ -401,6 +404,7 @@ static int nl_initial_snapshot(void)
 }
 
 /** @brief Change membership transactionally, retaining an initialized query bitmap.
+ * Initial-network route subscribers own the current global interface baseline.
  * @param s Subscriber. @param groups New Linux group mask. @return Zero or errno. */
 static int nl_set_groups(struct netlink_socket *s, uint32_t groups)
 {
@@ -412,23 +416,23 @@ static int nl_set_groups(struct netlink_socket *s, uint32_t groups)
         return 0;
     }
     if (groups & ~NL_SUPPORTED_GROUPS) return -LINUX_EOPNOTSUPP;
-    if (groups) { int rc=nl_initial_snapshot(); if (rc) return rc; }
+    if (groups && !s->net_ns) { int rc=nl_initial_snapshot(); if (rc) return rc; }
     s->groups=groups;
     s->memberships_initialized |= groups != 0;
     if (!groups) {
         for (struct netlink_socket *it=netlink_sockets;it;it=it->next)
-            if (it->protocol == NETLINK_ROUTE && it->groups) return 0;
+            if (!it->net_ns && it->protocol == NETLINK_ROUTE && it->groups) return 0;
         nl_forget_snapshot();
     }
     return 0;
 }
 
-/** @brief Report notification loss to every interested subscriber.
+/** @brief Report initial-network notification loss to its interested subscribers.
  * @param group Linux multicast group bit. */
 static void nl_overrun(uint32_t group)
 {
     for (struct netlink_socket *s=netlink_sockets;s;s=s->next)
-        if (s->protocol == NETLINK_ROUTE && (s->groups & group)) s->overrun=true;
+        if (!s->net_ns && s->protocol == NETLINK_ROUTE && (s->groups & group)) s->overrun=true;
     kernel_poll_readiness_notify();
 }
 
@@ -463,7 +467,9 @@ static int nl_queue_datagram(struct netlink_socket *s, uint32_t port, uint32_t g
     return (int)admitted;
 }
 
-/** @brief Fan out to subscribed sockets, reporting per-recipient queue overruns.
+/** @brief Fan out within the sender's retained scope, reporting queue overruns.
+ * Kernel route notifications describe the initial network. Untagged global
+ * device events reach networks owned by the initial user namespace.
  * @param protocol Netlink protocol. @param group Linux group bit.
  * @param data Validated datagram. @param length Datagram length.
  * @param sender Sending socket, excluded from fanout, or NULL for kernel.
@@ -473,9 +479,17 @@ static void nl_multicast(int protocol, uint32_t group, const void *data, uint32_
                          const struct netlink_socket *sender, const struct ucred *credentials)
 {
     bool notified = false;
+    const struct net_namespace *scope = sender ? sender->net_ns : NULL;
+    bool global_device_event = !sender && protocol == NETLINK_KOBJECT_UEVENT;
     for (struct netlink_socket *s = netlink_sockets; s; s = s->next) {
         if (s == sender || s->protocol != protocol || !(s->groups & group))
             continue;
+        if (global_device_event) {
+            if (s->net_ns && s->net_ns->user_ns)
+                continue;
+        } else if (s->net_ns != scope) {
+            continue;
+        }
         int result = nl_queue_datagram(s, sender ? sender->port : 0, group, data, length, credentials);
         if (result < 0)
             s->overrun = true;
@@ -485,6 +499,7 @@ static void nl_multicast(int protocol, uint32_t group, const void *data, uint32_
         kernel_poll_readiness_notify();
 }
 
+/** @copydoc netlink_uevent_change */
 void netlink_uevent_change(const char *devpath, const char *subsystem,
                          const char *properties, uint32_t length)
 {
@@ -536,7 +551,7 @@ static bool nl_same_route(const struct net_ipv6_route *a,const struct net_ipv6_r
 static bool nl_equal_route(const struct net_ipv6_route *a,const struct net_ipv6_route *b)
 { return nl_same_route(a,b) && a->metric==b->metric && a->flags==b->flags && a->valid_until==b->valid_until; }
 
-/** @brief Queue a bounded native event for every subscribed OFD.
+/** @brief Queue a bounded initial-network event for its subscribed OFDs.
  * @param group Linux group bit. @param type Message type. @param value Copied address,
  * route or Ethernet snapshot according to group. @param up Link readiness for link events. */
 static void nl_publish(uint32_t group,uint16_t type,const void *value,bool up)
@@ -544,7 +559,7 @@ static void nl_publish(uint32_t group,uint16_t type,const void *value,bool up)
     (void)up;
     bool interested=false;
     for (struct netlink_socket *s=netlink_sockets;s;s=s->next)
-        if (s->protocol == NETLINK_ROUTE && (s->groups & group)) { interested=true; break; }
+        if (!s->net_ns && s->protocol == NETLINK_ROUTE && (s->groups & group)) { interested=true; break; }
     if (!interested) return;
     struct netlink_message *message=kernel_malloc(sizeof(*message)+NL_MESSAGE_MAX);
     if (!message) { nl_overrun(group); return; }
@@ -557,7 +572,7 @@ static void nl_publish(uint32_t group,uint16_t type,const void *value,bool up)
     kernel_free(message);
 }
 
-/** @brief Diff owned address, route and link snapshots into multicast events.
+/** @brief Diff initial-network address, route and link snapshots into its events.
  * Changes are detected under the existing execution owner; allocation failure
  * is surfaced as ENOBUFS to subscribers and the previous baseline is retained. */
 void netlink_ipv6_changed(void)
@@ -1005,7 +1020,7 @@ static int nl_request(struct nl_builder *b, const struct nlmsghdr *h)
     return 0;
 }
 
-/** @brief Deliver a udev datagram to the userspace multicast group or a worker port.
+/** @brief Deliver a udev datagram within its socket's retained creating scope.
  * @param sender Sending socket under execution ownership. @param data Validated bytes.
  * @param length Nonzero bounded payload size. @param address Explicit user destination.
  * @param address_length User address size. @return Bytes accepted or negative errno.
@@ -1045,7 +1060,8 @@ static int nl_uevent_send(struct netlink_socket *sender, const void *data, uint3
     } else {
         rc = -LINUX_ECONNREFUSED;
         for (struct netlink_socket *s = netlink_sockets; s; s = s->next) {
-            if (s->protocol != sender->protocol || !s->bound || s->port != dst.nl_pid)
+            if (s->net_ns != sender->net_ns || s->protocol != sender->protocol ||
+                !s->bound || s->port != dst.nl_pid)
                 continue;
             rc = nl_queue_datagram(s, sender->port, 0, payload, length, &credentials);
             if (rc > 0)
@@ -1241,7 +1257,7 @@ int task_netlink_available(const struct task_file *file)
     return !s ? -LINUX_EBADF : s->head ? (int)s->head->length : 0;
 }
 
-/** @brief Free final socket ownership, its filter and queued datagrams.
+/** @brief Free final socket ownership, its namespace, filter and queued datagrams.
  * @param file Final OFD. */
 void task_netlink_release(struct task_file *file)
 {
@@ -1253,11 +1269,12 @@ void task_netlink_release(struct task_file *file)
     if (s->protocol == NETLINK_ROUTE && s->groups) {
         bool subscribers=false;
         for (struct netlink_socket *it=netlink_sockets;it;it=it->next)
-            if (it->protocol == NETLINK_ROUTE && it->groups) { subscribers=true; break; }
+            if (!it->net_ns && it->protocol == NETLINK_ROUTE && it->groups) { subscribers=true; break; }
         if (!subscribers) nl_forget_snapshot();
     }
     while (s->head) { struct netlink_message *m=s->head; s->head=m->next; kernel_free(m); }
     kernel_free(s->filter);
+    net_namespace_put(s->net_ns);
     kernel_free(s); file->aux=0;
 }
 
@@ -1344,6 +1361,7 @@ static int nl_protocol_option(struct task *task, struct netlink_socket *s, bool 
  * @param a2 Third argument. @param a3 Fourth argument. @param a4 Fifth argument.
  * @param a5 Sixth argument. @return Syscall result or negative errno.
  * @note SO_REUSEADDR stores per-socket state without allowing duplicate ports.
+ * Published sockets retain their creating namespace after FD allocation succeeds.
  * Filter replacement is published only after the candidate is fully validated. */
 int64_t syscall_netlink(uint64_t number,uint64_t a0,uint64_t a1,uint64_t a2,
                         uint64_t a3,uint64_t a4,uint64_t a5)
@@ -1361,7 +1379,8 @@ int64_t syscall_netlink(uint64_t number,uint64_t a0,uint64_t a1,uint64_t a2,
         struct netlink_socket *s=kernel_malloc(sizeof(*s)); if (!s) return -LINUX_ENOMEM;
         struct task_file *file; int fd=task_allocate_fd(task,0,&file);
         if (fd<0) { kernel_free(s); return fd; }
-        *s=(struct netlink_socket){.next=netlink_sockets,.type=type,.protocol=(int)a2}; netlink_sockets=s;
+        *s=(struct netlink_socket){.next=netlink_sockets,.net_ns=net_namespace_get(task->net_ns),
+            .type=type,.protocol=(int)a2}; netlink_sockets=s;
         file->flags=TASK_FILE_FLAG_SOCKET|TASK_FILE_FLAG_SOCKET_INET|RELIEFOS_O_RDWR|
                     ((a1&SOCK_NONBLOCK) ? RELIEFOS_O_NONBLOCK : 0);
         file->fd_flags=(a1&SOCK_CLOEXEC) ? RELIEFOS_FD_CLOEXEC : 0;

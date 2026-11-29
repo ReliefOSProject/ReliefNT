@@ -38,8 +38,12 @@ bool task_netlink_passcred(const struct task_file *file);
 /** @brief Check whether the recipient requested SOL_NETLINK/NETLINK_PKTINFO.
  * @param file Retained socket description. @return True when packet info is enabled. */
 bool task_netlink_pktinfo(const struct task_file *file);
-/* Publish KOBJ_CHANGE to group 1. All input is kernel-owned and is copied
- * before return. properties contains NUL-terminated environment entries. */
+/** @brief Publish an untagged global KOBJ_CHANGE to kernel-event group 1.
+ * Networks owned by the initial user namespace receive the event.
+ * @param devpath Kernel-owned device path. @param subsystem Kernel subsystem name.
+ * @param properties Kernel-owned NUL-terminated environment entries.
+ * @param length Property bytes, copied before return under execution ownership.
+ */
 void netlink_uevent_change(const char *devpath, const char *subsystem,
                          const char *properties, uint32_t length);
 /** @brief Query queued datagrams and send readiness.
@@ -48,7 +52,7 @@ short task_netlink_poll(const struct task_file *file,short events);
 /** @brief Inspect the next queued datagram size.
  * @param file Retained OFD. @return Bytes, zero or negative errno. */
 int task_netlink_available(const struct task_file *file);
-/** @brief Retire the final OFD and its owned queue.
+/** @brief Retire the final OFD, its owned queue and creating network reference.
  * @param file Final OFD under execution ownership. */
 void task_netlink_release(struct task_file *file);
 /** @brief Cancel a task's netlink wait without retaining user memory.
