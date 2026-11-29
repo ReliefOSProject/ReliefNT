@@ -14,6 +14,20 @@
 #include <reliefnt/blkdev.h>
 
 static unsigned fixture_cpus=1;
+static uint32_t fixture_foreground;
+static uint64_t fixture_foreground_generation;
+
+/** @brief Supply the foreground VT exposed by the fixture's display driver. */
+uint32_t pty_vt_active(void)
+{
+    return fixture_foreground;
+}
+
+/** @brief Supply the fixture display driver's committed-switch generation. */
+uint64_t pty_vt_foreground_generation(void)
+{
+    return fixture_foreground_generation;
+}
 static bool fixture_drm_present;
 static bool fixture_render_present;
 static bool fixture_kms_enabled;
@@ -191,6 +205,70 @@ static void walk(const char *path, unsigned depth)
     assert(ret == 0);
 }
 
+/** @brief Exercise the actual sysfs VFS provider with logind-style polls. */
+static void check_foreground_sysfs(void)
+{
+    struct storage_node node;
+    assert(sysfs_lookup("/sys/devices/virtual/tty/tty0/active", &node) == -ENOENT);
+    fixture_foreground = 1;
+    fixture_foreground_generation = 1;
+
+    struct vfs_mount *mount = NULL;
+    struct vfs_namespace ns = {0};
+    struct vfs_path root = {0}, active = {0}, canonical = {0};
+    assert(!sysfs_create_vfs_mount(&mount));
+    assert(!vfs_namespace_init(&ns, mount));
+    vfs_mount_put(mount);
+    assert(!vfs_namespace_root(&ns, &root));
+    assert(!vfs_path_lookup(&ns, &root, &root, "class/tty/tty0/active",
+                            VFS_LOOKUP_FOLLOW, &active));
+    assert(!vfs_path_lookup(&ns, &root, &root, "devices/virtual/tty/tty0/active",
+                            VFS_LOOKUP_FOLLOW, &canonical));
+    assert(vfs_path_same_inode(&active, &canonical));
+    struct reliefos_permissions mode;
+    assert(!vfs_path_permissions(&active, &mode, false) && mode.mode == 0444);
+
+    struct vfs_open_file *first = NULL, *second = NULL;
+    assert(!vfs_file_open(&active, 0, &first) && first);
+    assert(!vfs_file_open(&canonical, 0, &second) && second);
+    char buf[8];
+    uint32_t got;
+    short ready;
+    assert(vfs_file_poll(first, POLLPRI, true, NULL, &ready) && ready == (POLLERR | POLLPRI));
+    assert(!vfs_file_read(first, 0, buf, 0, &got) && !got);
+    assert(vfs_file_poll(first, 0, false, NULL, &ready) && ready == POLLERR);
+    assert(!vfs_file_read(first, 0, buf, 3, &got) && got == 3 && !memcmp(buf, "tty", 3));
+    assert(vfs_file_poll(first, POLLIN, false, NULL, &ready) && ready == POLLIN);
+    assert(vfs_file_poll(second, 0, false, NULL, &ready) && ready == POLLERR);
+
+    fixture_foreground = 2;
+    ++fixture_foreground_generation;
+    assert(vfs_file_poll(first, 0, true, NULL, &ready) && ready == POLLERR);
+    assert(!vfs_file_read(first, 3, buf, sizeof(buf), &got) && got == 2 && !memcmp(buf, "1\n", 2));
+    assert(vfs_file_poll(first, 0, false, NULL, &ready) && ready == POLLERR);
+    assert(!vfs_file_read(first, 0, buf, sizeof(buf), &got) && got == 5 && !memcmp(buf, "tty2\n", 5));
+    assert(vfs_file_poll(first, 0, false, NULL, &ready) && !ready);
+    assert(vfs_file_poll(second, POLLPRI, false, NULL, &ready) && ready == (POLLERR | POLLPRI));
+
+    /* Switching away and back without a poll must not hide the update. */
+    fixture_foreground = 3;
+    ++fixture_foreground_generation;
+    fixture_foreground = 2;
+    ++fixture_foreground_generation;
+    assert(vfs_file_poll(first, 0, false, NULL, &ready) && ready == POLLERR);
+    assert(!vfs_file_read(first, 0, buf, sizeof(buf), &got) && got == 5 && !memcmp(buf, "tty2\n", 5));
+    assert(vfs_file_poll(first, 0, false, NULL, &ready) && !ready);
+    assert(vfs_file_poll(second, 0, false, NULL, &ready) && ready == POLLERR);
+
+    vfs_file_close(second);
+    vfs_file_close(first);
+    vfs_path_put(&canonical);
+    vfs_path_put(&active);
+    vfs_path_put(&root);
+    assert(!vfs_namespace_destroy(&ns));
+    puts("PASS sysfs foreground VT: class alias, per-open reads and zero-mask notifications");
+}
+
 /** @brief Resolve a block identity from its rdev and classify its subsystem. */
 static void check_block_subsystem(const char *device, const char *expected)
 {
@@ -218,6 +296,7 @@ static void check_block_subsystem(const char *device, const char *expected)
 int main(void)
 {
     cpu_inventory_capture(0);
+    check_foreground_sysfs();
     char value[16384];
     struct storage_node node;
     assert(proc_lookup("/sys/dev/block", &node) == 0 && node.type == RELIEFOS_FS_TYPE_DIR);

@@ -3,6 +3,9 @@
 #define RELIEFNT_SYSFS_INTERNAL_H
 #include <reliefnt/moduleparam.h>
 #include <reliefnt/permissions.h>
+
+#define SYSFS_TTY0_ACTIVE "/sys/devices/virtual/tty/tty0/active"
+
 /** @brief Decode an intrinsic sysfs module parameter key.
  * @param path Borrowed provider-internal path, never a global routing input.
  * @param module Required MODULE_NAME_LEN-byte module output.

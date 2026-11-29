@@ -12,7 +12,7 @@ int console_prepare_vt(bool graphics) { (void)graphics; return 0; }
 
 static struct task owner;
 static unsigned signals;
-static unsigned blocked, awakened;
+static unsigned blocked, awakened, poll_wakes;
 void *kernel_malloc(size_t size) { return malloc(size); }
 void kernel_free(void *memory) { free(memory); }
 void kernel_spin_init(struct kernel_spinlock *lock) { lock->state = 0; }
@@ -25,7 +25,8 @@ void kernel_wait_queue_init(struct kernel_wait_queue *q) { memset(q, 0, sizeof(*
 void kernel_wait_queue_remove(struct kernel_wait_queue *q, struct task *t) { (void)q; (void)t; }
 void kernel_wait_queue_block_current(struct kernel_wait_queue *q) { (void)q; ++blocked; }
 uint32_t kernel_wait_queue_wake_all(struct kernel_wait_queue *q) { (void)q; ++awakened; return 1; }
-void kernel_poll_readiness_notify(void) { }
+/** @brief Count readiness wakeups sent by the real PTY implementation. */
+void kernel_poll_readiness_notify(void) { ++poll_wakes; }
 static unsigned descriptor_refs = 1;
 static uint8_t keyboard_caps, keyboard_num;
 uint8_t input_caps_lock_active(void) { return keyboard_caps; }
@@ -479,8 +480,12 @@ int main(void)
     assert(pty_vt_wait_active(2) == KERNEL_SYSCALL_BLOCKED && blocked == 1);
     unsigned before_wake = awakened;
     uint64_t generation = pty_vt_generation();
+    uint64_t foreground = pty_vt_foreground_generation();
+    unsigned before_poll_wake = poll_wakes;
     assert(pty_vt_switch(2) == 0 && awakened == before_wake + 1);
+    assert(poll_wakes == before_poll_wake + 1);
     assert(pty_vt_generation() == generation + 1);
+    assert(pty_vt_foreground_generation() == foreground + 1);
     assert(pty_vt_wait_active(2) == 0);
     assert(pty_vt_switch(1) == 0);
     assert(pty_vt_switch(0) == -22 && pty_vt_active() == 1);
@@ -495,16 +500,20 @@ int main(void)
         owner.process_group = owner.pid;
         owner.controlling_pty_id = 1;
         assert(pty_vt_set_mode(1, &controller) == 0);
+        foreground = pty_vt_foreground_generation();
         assert(pty_vt_set_graphics(1, 1) == 0);
         signals = 0;
         assert(pty_vt_switch(2) == 0);
         assert(pty_vt_active() == 1 && pty_vt_graphical_active()); /* held */
         assert(signals == 1);                                      /* relsig */
+        assert(pty_vt_foreground_generation() == foreground);
         assert(pty_vt_release_display(1, 0) == 0);                 /* refuse */
         assert(pty_vt_active() == 1 && pty_vt_graphical_active());
         assert(pty_vt_switch(2) == 0);
         assert(signals == 2);
+        assert(pty_vt_foreground_generation() == foreground);
         assert(pty_vt_release_display(1, 1) == 0);                 /* grant */
+        assert(pty_vt_foreground_generation() == foreground + 1);
         assert(pty_vt_active() == 2 && !pty_vt_graphical_active());
         assert(pty_vt_get_mode(2, &probe) == 0 && probe.mode == VT_AUTO);
         signals = 0;

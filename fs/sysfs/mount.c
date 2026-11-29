@@ -1,5 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <linux/mount.h>
+#include <linux/poll.h>
+#include <reliefnt/heap.h>
+#include <reliefnt/pty.h>
 #include <reliefnt/pseudo_fs.h>
 #include <reliefnt/permissions.h>
 #include <reliefnt/inventory.h>
@@ -57,7 +60,85 @@ static void sysfs_key_put(void *identity)
 #endif
 }
 
-/** @brief Construct a detached sysfs mount with descriptor-authorized stores.
+struct sysfs_foreground_view {
+    uint64_t generation;
+    uint32_t length;
+    char value[sizeof("tty4294967295\n") - 1];
+};
+
+/** @brief Allocate a per-description notification cursor for tty0/active.
+ * @param name Intrinsic sysfs key. @param flags Already authorized open flags.
+ * @param state Receives the owned cursor or NULL for ordinary sysfs files.
+ * @return Zero or negative ENOMEM without publishing a partial cursor.
+ */
+static int sysfs_foreground_open(const char *name, uint32_t flags, void **state)
+{
+    (void)flags;
+    *state = NULL;
+    if (__builtin_strcmp(name, SYSFS_TTY0_ACTIVE)) return 0;
+    struct sysfs_foreground_view *view = kernel_malloc(sizeof(*view));
+    if (!view) return -ENOMEM;
+    *view = (struct sysfs_foreground_view){0};
+    *state = view;
+    return 0;
+}
+
+/** @brief Render and acknowledge the current foreground VT on a fresh read.
+ * @param state Borrowed cursor, serialized by the kernel execution transaction.
+ * @param offset Byte position. @param buffer Destination for up to capacity bytes.
+ * @param capacity Available bytes. @param read Receives the number copied.
+ * @return Zero or a negative sysfs error; zero-length reads do not acknowledge.
+ * Nonzero continuation offsets read the existing snapshot if it has been filled.
+ */
+static int sysfs_foreground_read(void *state, uint64_t offset, void *buffer,
+                                 uint32_t capacity, uint32_t *read)
+{
+    struct sysfs_foreground_view *view = state;
+    *read = 0;
+    if (!capacity) return 0;
+    if (!offset || !view->length) {
+        int rc = sysfs_read(SYSFS_TTY0_ACTIVE, 0, view->value, sizeof(view->value), &view->length);
+        if (rc) return rc;
+        view->generation = pty_vt_foreground_generation();
+    }
+    if (offset < view->length) {
+        uint32_t count = view->length - (uint32_t)offset;
+        if (count > capacity) count = capacity;
+        __builtin_memcpy(buffer, view->value + offset, count);
+        *read = count;
+    }
+    return 0;
+}
+
+/** @brief Report normal file readiness and unacknowledged foreground changes.
+ * @param state Borrowed per-description cursor. @param events Requested bits.
+ * @param consume Delivery hint; only a fresh read acknowledges this attribute.
+ * @param generation Optional output for the live change generation.
+ * @param ready Receives readiness, including unconditional POLLERR on change.
+ * @return True when the retained sysfs cursor handled the readiness query.
+ */
+static bool sysfs_foreground_poll(void *state, short events, bool consume,
+                                 uint64_t *generation, short *ready)
+{
+    (void)consume;
+    const struct sysfs_foreground_view *view = state;
+    uint64_t current = pty_vt_foreground_generation();
+    if (generation) *generation = current;
+    *ready = events & (POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM);
+    if (!view->length || view->generation != current)
+        *ready |= POLLERR | (events & POLLPRI);
+    return true;
+}
+
+/** @brief Release the final reference's foreground notification cursor.
+ * @param state Owned capture, consumed once.
+ */
+static void sysfs_foreground_close(void *state)
+{
+    kernel_free(state);
+}
+
+/** @brief Construct a detached sysfs mount with descriptor-authorized stores and VT events.
  * @param out Required empty output, receiving one owned mount on success.
  * @return Zero or negative errno with balanced generated inode identities.
  * Execution-owned task context; inventory stays immutable, while parameter
@@ -68,7 +149,9 @@ int sysfs_create_vfs_mount(struct vfs_mount **out)
     static const struct vfs_pseudo_provider provider={.root="/sys",.filesystem="sysfs",.lookup=sysfs_lookup,
         .read=sysfs_read,.write=sysfs_parameter_write,.truncate=sysfs_parameter_truncate,
         .readdir=sysfs_readdir,.readlink=sysfs_readlink,.permissions=sysfs_parameter_permissions,
-        .get_identity=sysfs_key_identity,.identity_alive=sysfs_key_alive,.put_identity=sysfs_key_put
+        .get_identity=sysfs_key_identity,.identity_alive=sysfs_key_alive,.put_identity=sysfs_key_put,
+        .open=sysfs_foreground_open,.read_open=sysfs_foreground_read,
+        .poll_open=sysfs_foreground_poll,.close=sysfs_foreground_close
     };
     return vfs_pseudo_mount_new(&provider,out);
 }

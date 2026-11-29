@@ -206,6 +206,15 @@ msgstr ""
 "node. If no valid devpts multiplexer is found, the kernel uses its early-"
 "boot PTY allocation path. Other lookup errors are returned to the caller."
 
+msgid "前台虚拟终端"
+msgstr "Foreground virtual terminal"
+
+msgid "有虚拟终端时，只读的 ``/sys/class/tty/tty0/active`` 通过类链接访问 ``/sys/devices/virtual/tty/tty0/active``，读取返回当前前台终端的名称，如 ``tty1`` 加换行。前台实际切换时唤醒等待者；仅修改图形模式、仅请求切换 或拒绝交接不会通知。"
+msgstr "When virtual terminals are available, the read-only class link exposes ``/sys/devices/virtual/tty/tty0/active`` at ``/sys/class/tty/tty0/active``. Reading the attribute returns the current foreground terminal name, such as ``tty1``, followed by a newline. A committed switch wakes waiters. Changing the graphics mode, merely requesting a switch, or refusing the handoff does not notify."
+
+msgid "每次打开独立记录读取进度，复制的描述符共享该记录。首次读取前及未读取的 切换后，poll/epoll 即使兴趣掩码为零也报告 ``POLLERR``/``EPOLLERR``；订阅 优先事件时也报告 ``POLLPRI``/``EPOLLPRI``。通知不会被 poll 消耗；从文件 开头再次读取会获取当前终端并确认通知。分段读取可读完现有快照；多次切换 可以合并，即使切回原终端也会通知。"
+msgstr "Each open tracks its own read progress; duplicated descriptors share that state. Before the first read and after an unread switch, poll/epoll reports ``POLLERR``/``EPOLLERR`` even with an empty interest mask, as well as ``POLLPRI``/``EPOLLPRI`` when priority events are requested. Polling does not consume the notification. Reading again from offset zero obtains the current terminal and acknowledges the change. Partial reads can finish the previous snapshot. Multiple switches can coalesce, but a round trip to the same terminal still notifies."
+
 msgid "cgroup v2"
 msgstr "Unified cgroup hierarchy (v2)"
 

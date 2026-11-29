@@ -64,6 +64,11 @@ uint32_t pty_vt_active(void);
  * @return Generation incremented by visible VT switches and mode activations.
  */
 uint64_t pty_vt_generation(void);
+/** @brief Read the committed foreground VT notification generation.
+ * @return Generation unchanged by graphics mode changes or ungranted switches.
+ * Sample with pty_vt_active() in the same kernel execution transaction.
+ */
+uint64_t pty_vt_foreground_generation(void);
 /** @brief Request activation of a VT under the execution transaction.
  * @param number Virtual console number.
  * @return Zero on success or negative EINVAL.

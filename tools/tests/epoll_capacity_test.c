@@ -123,6 +123,7 @@ int64_t syscall_poll_park(struct task *task, int64_t timeout_ms,
 struct fixture_mount_view {
     uint64_t generation;
     uint64_t seen;
+    bool acknowledge_on_read;
 };
 
 /** @brief Model a retained mount view with independent observation state. */
@@ -135,7 +136,7 @@ bool vfs_file_poll(struct vfs_open_file *file,short events,bool consume,
     *ready=events&(POLLIN|POLLRDNORM);
     if(view->seen!=view->generation) {
         *ready|=POLLERR|(events&POLLPRI);
-        if(consume)view->seen=view->generation;
+        if(consume && !view->acknowledge_on_read)view->seen=view->generation;
     }
     return true;
 }
@@ -344,6 +345,34 @@ static void test_nested_mount_view(void)
     puts("PASS nested epoll mount view: retained event, repeated changes and no duplicate edge");
 }
 
+/** @brief Deliver new EPOLLERR edges for a read-acknowledged provider. */
+static void test_provider_error_edges(void)
+{
+    struct fixture_mount_view view={.generation=1,.seen=1,.acknowledge_on_read=true};
+    struct task_epoll *epoll=calloc(1,sizeof(*epoll));
+    struct task_file epoll_fd={.used=1,.flags=TASK_FILE_FLAG_EPOLL,.aux=(uintptr_t)epoll};
+    struct task_file source={.used=1,.provider_file=(struct vfs_open_file *)&view};
+    struct epoll_event event={.events=EPOLLET,.data=39},output;
+    assert(epoll);
+    current.limits.nofile.rlim_cur=TEST_FD_MAX;
+    descriptors[30]=&epoll_fd;descriptors[31]=&source;
+    assert(!syscall_epoll_ctl(30,EPOLL_CTL_ADD,31,(uintptr_t)&event));
+    assert(!syscall_epoll_wait(30,(uintptr_t)&output,1,0));
+    ++view.generation;
+    assert(syscall_epoll_wait(30,(uintptr_t)&output,1,0)==1 && output.events==EPOLLERR);
+    assert(!syscall_epoll_wait(30,(uintptr_t)&output,1,0));
+    view.seen=view.generation;
+    /* The next event may arrive before epoll observes that read's drain. */
+    ++view.generation;
+    assert(task_epoll_poll_ready(&current,&epoll_fd));
+    assert(syscall_epoll_wait(30,(uintptr_t)&output,1,0)==1 && output.events==EPOLLERR);
+    assert(!task_epoll_poll_ready(&current,&epoll_fd));
+    task_epoll_destroy(epoll);
+    descriptors[30]=descriptors[31]=NULL;
+    current=(struct task){0};kernel_free_calls=0;
+    puts("PASS epoll provider errors: zero interest mask and repeated generation edges");
+}
+
 int main(void)
 {
     struct task_epoll *epoll;
@@ -352,6 +381,7 @@ int main(void)
 
     test_nested_epoll();
     test_nested_mount_view();
+    test_provider_error_edges();
     test_evdev_edges();
     memset(&current, 0, sizeof(current));
     current.pid = 1;

@@ -4,16 +4,21 @@
 /**
  * @brief Snapshot input progress for providers with edge-triggered readiness.
  * @param file Pinned watched description, or NULL for a PTY watch.
+ * @param progress_events Receives the ready bits refreshed by a new generation.
  * @return Provider, visible evdev or socket receive generation.
  * Execution-owned context. Evdev filtering matches read/poll and does not
  * expose other VTs, devices or exclusive grabs. No UAPI state is modified.
  */
-static uint64_t epoll_event_generation(const struct task_file *file)
+static uint64_t epoll_event_generation(const struct task_file *file, uint32_t *progress_events)
 {
     uint64_t generation;
     short ready;
-    if (file && vfs_file_poll(file->provider_file, 0, false, &generation, &ready))
+    *progress_events = EPOLLIN | EPOLLPRI | EPOLLRDNORM | EPOLLRDBAND | EPOLLMSG | EPOLLRDHUP;
+    if (file && vfs_file_poll(file->provider_file, 0, false, &generation, &ready)) {
+        /* Generated notifications may use only EPOLLERR (no interest bits). */
+        *progress_events |= EPOLLERR;
         return generation;
+    }
     if (file && (file->flags & TASK_FILE_FLAG_DEV_NODE) &&
         (file->node.first_cluster == STORAGE_DEV_KIND_MOUSE ||
          file->node.first_cluster == STORAGE_DEV_KIND_KEYBOARD))
@@ -355,12 +360,11 @@ bool task_epoll_poll_ready(struct task *task, struct task_file *file)
 
         ready = poll_to_epoll(pollfd.revents);
         if (!ready) continue;
-        generation = epoll_event_generation(watch->file);
         if (entry->events & EPOLLET) {
+            uint32_t progress_events;
+            generation = epoll_event_generation(watch->file, &progress_events);
             uint32_t edge = ready & ~entry->ready;
-            uint32_t input = ready & (EPOLLIN | EPOLLPRI | EPOLLRDNORM |
-                                      EPOLLRDBAND | EPOLLMSG | EPOLLRDHUP);
-            if (input && generation != entry->generation) edge |= input;
+            if (generation != entry->generation) edge |= ready & progress_events;
             if (!edge) continue;
         }
         return true;
@@ -584,7 +588,7 @@ static int64_t syscall_epoll_wait_common(struct task *task, struct task_epoll *e
         struct task_epoll_entry *entry = &epoll->item[i];
         struct pollfd pollfd;
         uint32_t ready;
-        uint64_t generation;
+        uint64_t generation = 0;
         uint64_t deadline = task->poll_deadline_ticks;
         struct task_file *saved_file;
         struct task_pty_fd saved_pty;
@@ -606,10 +610,9 @@ static int64_t syscall_epoll_wait_common(struct task *task, struct task_epoll *e
         if (timeout_ms != 0 && deadline)
             task->poll_deadline_ticks = deadline;
         ready = poll_to_epoll(pollfd.revents);
-        generation = ready ? epoll_event_generation(entry->watch ? entry->watch->file : NULL) : 0;
         if (!ready) {
             entry->ready = 0;
-            entry->generation = generation;
+            entry->generation = 0;
             continue;
         }
         uint32_t observed_ready=ready;
@@ -620,13 +623,14 @@ static int64_t syscall_epoll_wait_common(struct task *task, struct task_epoll *e
              * readiness as a blanket suppression loses a later EPOLLIN edge
              * whenever Xorg registers EPOLLIN|EPOLLOUT together.
              */
+            uint32_t progress_events;
+            generation = epoll_event_generation(entry->watch ? entry->watch->file : NULL,
+                                                &progress_events);
             uint32_t edge = ready & ~entry->ready;
-            uint32_t input = ready & (EPOLLIN | EPOLLPRI | EPOLLRDNORM |
-                                      EPOLLRDBAND | EPOLLMSG | EPOLLRDHUP);
-            /* A stream or evdev queue can drain and refill before the next
-             * probe. The readiness bit then never passes through zero, but
-             * the provider generation still records new visible input. */
-            if (input && generation != entry->generation) edge |= input;
+            /* A provider or queue can drain and refill before the next probe.
+             * Its generation preserves the new edge even if the bit never
+             * appeared clear to this watch. */
+            if (generation != entry->generation) edge |= ready & progress_events;
             if (!edge) {
                 entry->ready = ready;
                 entry->generation = generation;

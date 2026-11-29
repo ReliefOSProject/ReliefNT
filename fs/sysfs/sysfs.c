@@ -6,12 +6,14 @@
 #include <reliefnt/inventory.h>
 #include <reliefnt/pci.h>
 #include <reliefnt/platform.h>
+#include <reliefnt/pty.h>
 #include <reliefnt/smp.h>
 #include <reliefnt/storage.h>
 #include <reliefnt/text_stream.h>
 #include <reliefnt/module.h>
 #include <reliefnt/moduleparam.h>
 #include "../ext_common/storage_ext4_types.h"
+#include "internal.h"
 
 #define SYSFS_PCI_MAX 256u
 static struct pci_device pci_devices[SYSFS_PCI_MAX];
@@ -28,6 +30,7 @@ enum attribute {
     A_DMI,
     A_CPUSET,
     A_CPU_ONLINE,
+    A_TTY_ACTIVE,
     A_PACKAGE,
     A_CORE,
     A_SIBLINGS,
@@ -489,6 +492,15 @@ static int sys_walk(sys_visit visit, void *ctx)
             return ret;
     if ((ret = sys_emit(visit, ctx, "/sys/class/dmi/id", A_LINK, 0, "../../devices/virtual/dmi/id")))
         return ret;
+    uint32_t foreground = pty_vt_active();
+    if (foreground &&
+        ((ret = sys_emit(visit, ctx, "/sys/class/tty", A_DIR, 0, NULL)) ||
+         (ret = sys_emit(visit, ctx, "/sys/devices/virtual/tty", A_DIR, 0, NULL)) ||
+         (ret = sys_emit(visit, ctx, "/sys/devices/virtual/tty/tty0", A_DIR, 0, NULL)) ||
+         (ret = sys_emit(visit, ctx, "/sys/class/tty/tty0", A_LINK, 0,
+                         "../../devices/virtual/tty/tty0")) ||
+         (ret = sys_emit(visit, ctx, SYSFS_TTY0_ACTIVE, A_TTY_ACTIVE, foreground, NULL))))
+        return ret;
     if((ret=sys_modules_walk(visit,ctx))) return ret;
     const struct platform_dmi_info *dmi = platform_dmi();
     char path[RELIEFOS_FS_PATH_LEN], target[RELIEFOS_FS_PATH_LEN];
@@ -699,6 +711,10 @@ static void sys_value(const struct sys_node *n, struct text_stream *s)
         break;
     case A_MODULE_NUMBER:
         text_unsigned(s,n->value);
+        break;
+    case A_TTY_ACTIVE:
+        text_string(s, "tty");
+        text_unsigned(s, n->index);
         break;
     case A_DMI:
         text_string(s, platform_dmi()->values[n->index]);
