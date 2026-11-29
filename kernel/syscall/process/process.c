@@ -60,6 +60,8 @@ static int process_prepare_user(struct task *task, uint64_t address, uint64_t si
  * Input is captured before an overlapping old-limit output is written. Linux
  * commits the update before reporting an old-limit copy fault; preserve that.
  * RTPRIO is stored and inherited even while realtime scheduling is unavailable.
+ * Limit identifiers not implemented by this kernel return EINVAL so userspace
+ * can distinguish them from an unavailable syscall.
  * @param number Resource-limit syscall number.
  * @param a0 First syscall argument. @param a1 Second syscall argument.
  * @param a2 Third syscall argument. @param a3 Fourth syscall argument.
@@ -130,7 +132,7 @@ static int64_t process_resource_limit(uint64_t number, uint64_t a0, uint64_t a1,
     else if (resource == LINUX_RLIMIT_MEMLOCK) stored = &limits->memlock;
     else if (resource == LINUX_RLIMIT_FSIZE) stored = &limits->fsize;
     else if (resource == LINUX_RLIMIT_RTPRIO) stored = &limits->rtprio;
-    else return -LINUX_ENOSYS;
+    else return -LINUX_EINVAL;
     if (setting && next.rlim_max > stored->rlim_max &&
         !(caller->cap_effective & (1ULL << CAP_SYS_RESOURCE))) return -LINUX_EPERM;
     if ((old_pointer || number == LINUX_SYS_GETRLIMIT) &&

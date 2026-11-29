@@ -24,3 +24,7 @@ GPU 支持限于已实现的设备与能力，不等于通用 Linux DRM 驱动�
 不修改音频支持清单掩盖失败。部分旧 fixture 与总测试存在
 独立失败，定向测试通过不能称为完整 ABI 或 POSIX 认证。
 CPU 统计精度仍为 10 ms，不包含独立 IRQ、softirq、iowait 和完整子进程统计。
+
+资源限制接口对尚未实现的 ``RLIMIT_CPU``、``RLIMIT_RSS``、``RLIMIT_LOCKS``、
+``RLIMIT_MSGQUEUE``、``RLIMIT_NICE`` 和 ``RLIMIT_RTTIME`` 返回 ``EINVAL``。
+用户态可以跳过这些项目；内核不接受或执行这些限制。

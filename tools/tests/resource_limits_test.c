@@ -19,8 +19,39 @@ bool user_range_ok(uint64_t address, uint64_t length)
 bool user_range_writable(uint64_t address, uint64_t length)
 { return user_range_ok(address, length) && address != readonly; }
 
+/**
+ * @brief Exercise the complete getrlimit probe used by the stock PAM stack.
+ * @note Unavailable limits are skipped on EINVAL; they must not appear
+ * supported or make an otherwise usable prlimit64 syscall look unavailable.
+ */
+static void test_limit_discovery(void)
+{
+    const uint32_t unavailable = (1u << LINUX_RLIMIT_CPU) | (1u << LINUX_RLIMIT_RSS) |
+        (1u << LINUX_RLIMIT_LOCKS) | (1u << LINUX_RLIMIT_MSGQUEUE) |
+        (1u << LINUX_RLIMIT_NICE) | (1u << LINUX_RLIMIT_RTTIME);
+    for (uint32_t resource = 0; resource < LINUX_RLIM_NLIMITS; ++resource) {
+        const bool missing = (unavailable & (1u << resource)) != 0;
+        const struct linux_rlimit64 finite = {1, 2};
+        struct linux_rlimit64 out = {UINT64_MAX, UINT64_MAX};
+        int expected = missing ? -LINUX_EINVAL : 0;
+        assert(process_resource_limit(LINUX_SYS_PRLIMIT64, 0, resource, 0,
+                                      (uintptr_t)&out) == expected);
+        assert(process_resource_limit(LINUX_SYS_GETRLIMIT, resource,
+                                      (uintptr_t)&out, 0, 0) == expected);
+        if (missing) {
+            assert(out.rlim_cur == UINT64_MAX && out.rlim_max == UINT64_MAX);
+            assert(process_resource_limit(LINUX_SYS_SETRLIMIT, resource,
+                                          (uintptr_t)&finite, 0, 0) == -LINUX_EINVAL);
+        } else {
+            assert(out.rlim_cur == 0 && out.rlim_max == 0);
+        }
+    }
+    puts("PASS PAM resource discovery: implemented values and distinct unavailable limits");
+}
+
 int main(void)
 {
+    test_limit_discovery();
     struct task_address_space_state shared = {0};
     caller.shared_mm = &shared;
     caller.euid = caller.fsuid = 1000;
