@@ -610,6 +610,12 @@ short task_socket_poll(const struct task_file *file, short events);
  */
 uint64_t task_socket_event_generation(const struct task_file *file);
 /**
+ * @brief Snapshot peer drain progress for write edges on AF_UNIX streams.
+ * @param file Retained socket open file description, or NULL.
+ * @return Monotonic transmit wake generation, or zero for other sockets.
+ */
+uint64_t task_socket_write_generation(const struct task_file *file);
+/**
  * @brief Handle Unix socket ioctls with native usercopy and error semantics.
  * @param file Retained Unix socket open file description.
  * @param request Linux ioctl number.

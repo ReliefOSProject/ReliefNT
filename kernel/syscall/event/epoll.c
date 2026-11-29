@@ -27,6 +27,28 @@ static uint64_t epoll_event_generation(const struct task_file *file, uint32_t *p
     return task_socket_event_generation(file);
 }
 
+/**
+ * @brief Determine which ready bits are new for an edge-triggered registration.
+ * @param entry Watched registration; does not consume or mutate it.
+ * @param file Pinned watched description, or NULL for a PTY.
+ * @param ready Current epoll readiness bits.
+ * @param generation Receives the current input/provider generation.
+ * @param write_generation Receives the current socket write-wake generation.
+ * @return Ready bits not previously delivered or refreshed by provider progress.
+ */
+static uint32_t epoll_new_edges(const struct task_epoll_entry *entry,
+                                const struct task_file *file, uint32_t ready,
+                                uint64_t *generation, uint64_t *write_generation)
+{
+    uint32_t progress_events;
+    *generation = epoll_event_generation(file, &progress_events);
+    *write_generation = task_socket_write_generation(file);
+    uint32_t edge = ready & ~entry->ready;
+    if (*generation != entry->generation) edge |= ready & progress_events;
+    if (*write_generation != entry->write_generation) edge |= ready & EPOLLOUT;
+    return edge;
+}
+
 /** @brief Prepare exactly one bounded epoll operand at the outer syscall gate.
  * @param task Current task. @param address User operand. @param size Bytes.
  * @param writing Output access when true. @return Zero, EFAULT, or private
@@ -337,7 +359,7 @@ bool task_epoll_poll_ready(struct task *task, struct task_file *file)
         struct task_pty_fd saved_pty;
         int saved_fd;
         uint32_t ready;
-        uint64_t generation;
+        uint64_t generation, write_generation;
 
         if (!entry->active || entry->disabled || !watch ||
             (!watch->file && !watch->pty))
@@ -360,13 +382,9 @@ bool task_epoll_poll_ready(struct task *task, struct task_file *file)
 
         ready = poll_to_epoll(pollfd.revents);
         if (!ready) continue;
-        if (entry->events & EPOLLET) {
-            uint32_t progress_events;
-            generation = epoll_event_generation(watch->file, &progress_events);
-            uint32_t edge = ready & ~entry->ready;
-            if (generation != entry->generation) edge |= ready & progress_events;
-            if (!edge) continue;
-        }
+        if ((entry->events & EPOLLET) &&
+            !epoll_new_edges(entry, watch->file, ready, &generation, &write_generation))
+            continue;
         return true;
     }
     task->poll_deadline_ticks = saved_deadline;
@@ -539,6 +557,7 @@ int64_t syscall_epoll_ctl(uint64_t epfd_arg, uint64_t op_arg,
         epoll->item[found].ready = 0;
         epoll->item[found].disabled = 0;
         epoll->item[found].generation = 0;
+        epoll->item[found].write_generation = 0;
         kernel_poll_readiness_notify();
         goto out;
     }
@@ -588,7 +607,7 @@ static int64_t syscall_epoll_wait_common(struct task *task, struct task_epoll *e
         struct task_epoll_entry *entry = &epoll->item[i];
         struct pollfd pollfd;
         uint32_t ready;
-        uint64_t generation = 0;
+        uint64_t generation = 0, write_generation = 0;
         uint64_t deadline = task->poll_deadline_ticks;
         struct task_file *saved_file;
         struct task_pty_fd saved_pty;
@@ -612,28 +631,20 @@ static int64_t syscall_epoll_wait_common(struct task *task, struct task_epoll *e
         ready = poll_to_epoll(pollfd.revents);
         if (!ready) {
             entry->ready = 0;
-            entry->generation = 0;
+            entry->generation = entry->write_generation = 0;
             continue;
         }
         uint32_t observed_ready=ready;
         if (entry->events & EPOLLET) {
-            /*
-             * Edge-triggered readiness is tracked per event bit.  A UNIX
-             * stream socket is normally writable, so treating any previous
-             * readiness as a blanket suppression loses a later EPOLLIN edge
-             * whenever Xorg registers EPOLLIN|EPOLLOUT together.
-             */
-            uint32_t progress_events;
-            generation = epoll_event_generation(entry->watch ? entry->watch->file : NULL,
-                                                &progress_events);
-            uint32_t edge = ready & ~entry->ready;
-            /* A provider or queue can drain and refill before the next probe.
-             * Its generation preserves the new edge even if the bit never
-             * appeared clear to this watch. */
-            if (generation != entry->generation) edge |= ready & progress_events;
+            /* Per-direction progress also catches a transition that began
+             * and ended between two probes. Input never refreshes output. */
+            uint32_t edge = epoll_new_edges(entry,
+                    entry->watch ? entry->watch->file : NULL, ready,
+                    &generation, &write_generation);
             if (!edge) {
                 entry->ready = ready;
                 entry->generation = generation;
+                entry->write_generation = write_generation;
                 continue;
             }
             ready = edge;
@@ -654,6 +665,7 @@ static int64_t syscall_epoll_wait_common(struct task *task, struct task_epoll *e
         if (entry->events & EPOLLET) {
             entry->ready = observed_ready;
             entry->generation = generation;
+            entry->write_generation = write_generation;
         } else entry->ready = ready;
         if (entry->events & EPOLLONESHOT) entry->disabled = 1;
     }

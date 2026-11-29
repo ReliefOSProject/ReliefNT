@@ -15,6 +15,8 @@
 #include <reliefnt/net_udp.h>
 #include <reliefnt/serial.h>
 #include <linux/poll.h>
+#include <linux/epoll.h>
+#include "../../kernel/syscall/internal.h"
 
 /* Exercise the real AF_UNIX readiness publisher and real poll implementation. */
 #include "../../kernel/syscall/ipc/socket.c"
@@ -63,6 +65,9 @@ uint64_t time_ticks(void)
     }
     return fake_ticks;
 }
+
+int time_clock_get(int32_t id, struct linux_timespec *out)
+{ assert(id == LINUX_CLOCK_REALTIME); *out = (struct linux_timespec){0}; return 0; }
 
 void sched_sleep_current_until(uint64_t wake_tick)
 {
@@ -159,6 +164,12 @@ short task_netlink_poll(const struct task_file *file, short events)
 { (void)file; (void)events; abort(); }
 void task_netlink_release(struct task_file *file)
 { (void)file; abort(); }
+int pty_transfer_get(uint32_t pty_id, uint32_t endpoint)
+{ (void)pty_id; (void)endpoint; abort(); }
+int sched_task_pty_alloc(struct task *task, struct task_pty_fd **out)
+{ (void)task; (void)out; abort(); }
+void syscall_record_locks_release(struct task_file *file)
+{ assert((file->flags & (TASK_FILE_FLAG_SOCKET_UNIX | TASK_FILE_FLAG_EPOLL)) != 0); }
 void pty_transfer_put(uint32_t pty_id, uint32_t endpoint) { (void)pty_id; (void)endpoint; }
 void pty_reap_hungup(uint32_t pty_id) { (void)pty_id; }
 
@@ -172,9 +183,12 @@ bool user_range_ok(uint64_t pointer, uint64_t size)
     return user_range_writable(pointer, size);
 }
 
+int user_range_readable(uint64_t pointer, uint64_t size)
+{ return user_range_ok(pointer, size) ? 0 : -LINUX_EFAULT; }
+
 struct task_file *task_descriptor_for_fd(struct task *task, int fd)
 {
-    return task && fd == 3 ? &task->files[0] : NULL;
+    return task && (fd == 3 || fd == 4) ? &task->files[fd - 3] : NULL;
 }
 
 
@@ -203,9 +217,9 @@ short task_packet_poll(struct task_file *file, short events)
 { (void)file; (void)events; return 0; }
 short task_udp_poll(struct task_file *file, short events)
 { (void)file; (void)events; return 0; }
-short input_evdev_available_vt(uint32_t kind, uint32_t index, uint64_t cursor,
-                               uint32_t vt)
-{ (void)kind; (void)index; (void)cursor; (void)vt; return 0; }
+int input_evdev_available_vt(uint32_t kind, uint64_t cursor, uint64_t grab_token,
+                             uint32_t vt)
+{ (void)kind; (void)cursor; (void)grab_token; (void)vt; return 0; }
 short audio_mixer_poll(const struct task_file *file, short events)
 { (void)file; (void)events; return 0; }
 short audio_device_poll(const struct task_file *file, short events)
@@ -234,6 +248,54 @@ static void setup_socketpair(struct unix_socket **reader_out,
     };
     *reader_out = reader;
     *writer_out = writer;
+}
+
+/** @brief Reproduce a broker's cached EPOLLOUT after a short write is drained. */
+static void check_unix_write_edge(struct task_file *writer)
+{
+    struct task_epoll *epoll = kernel_malloc(sizeof(*epoll));
+    assert(epoll);
+    *epoll = (struct task_epoll){0};
+    current.files[1] = (struct task_file){.used = 1, .flags = TASK_FILE_FLAG_EPOLL,
+        .aux = (uintptr_t)epoll};
+
+    /* Watch the writer on fd 3; use the other socket as a local read endpoint. */
+    struct task_file receiver = current.files[0];
+    current.files[0] = *writer;
+    struct epoll_event interest = {.events = EPOLLIN | EPOLLOUT | EPOLLET, .data = 17};
+    struct epoll_event event = {0};
+    assert(!syscall_epoll_ctl(4, EPOLL_CTL_ADD, 3, (uintptr_t)&interest));
+    assert(syscall_epoll_wait(4, (uintptr_t)&event, 1, 0) == 1 && event.events == EPOLLOUT);
+    assert(!syscall_epoll_wait(4, (uintptr_t)&event, 1, 0));
+
+    /* The send fits and no observer ever sees a full queue. A peer peek or a
+     * partial read of one segment doesn't release its send capacity. */
+    unsigned char bytes[2] = {0};
+    assert(task_socket_write(writer, "ab", 2) == 2);
+    assert(!syscall_epoll_wait(4, (uintptr_t)&event, 1, 0));
+    assert(unix_read_data(&receiver, bytes, 1, MSG_PEEK, NULL, NULL) == 1);
+    assert(bytes[0] == 'a' && !syscall_epoll_wait(4, (uintptr_t)&event, 1, 0));
+    assert(task_socket_read(&receiver, bytes, 1) == 1 && bytes[0] == 'a');
+    assert(!syscall_epoll_wait(4, (uintptr_t)&event, 1, 0));
+    assert(task_socket_read(&receiver, bytes, 1) == 1 && bytes[0] == 'b');
+    assert(task_epoll_poll_ready(&current, &current.files[1]));
+    assert(task_epoll_poll_ready(&current, &current.files[1]));
+    assert(syscall_epoll_wait(4, (uintptr_t)&event, 1, 0) == 1 && event.events == EPOLLOUT);
+    assert(!syscall_epoll_wait(4, (uintptr_t)&event, 1, 0));
+
+    /* Incoming data refreshes only input. Sending nothing cannot refresh output. */
+    assert(task_socket_write(&receiver, "x", 1) == 1);
+    assert(syscall_epoll_wait(4, (uintptr_t)&event, 1, 0) == 1 && event.events == EPOLLIN);
+    assert(task_socket_write(writer, "", 0) == 0);
+    assert(task_socket_read(writer, bytes, 1) == 1 && bytes[0] == 'x');
+    assert(!syscall_epoll_wait(4, (uintptr_t)&event, 1, 0));
+
+    assert(!syscall_epoll_ctl(4, EPOLL_CTL_DEL, 3, 0));
+    clear_task_file(&current.files[1]);
+    /* Transfer the writer descriptor back to its caller without closing it. */
+    *writer = current.files[0];
+    current.files[0] = receiver;
+    puts("PASS AF_UNIX stream EPOLLOUT after peer drain, independent of EPOLLIN");
 }
 
 int main(void)
@@ -326,6 +388,9 @@ int main(void)
     assert(syscall_poll((uint64_t)(uintptr_t)&request, 1, 20) == 0);
     assert(!current.poll_deadline_ticks && !current.waiting_queue);
     assert(!kernel_poll_wait_registered(&current));
+    check_unix_write_edge(&writer_file);
+    clear_task_file(&current.files[0]);
+    clear_task_file(&writer_file);
     puts("PASS poll readiness wake, stopped/exited cleanup, finite timeout, and nfds=0 fallback");
     return 0;
 }

@@ -104,6 +104,8 @@ void kernel_poll_readiness_notify(void) { }
 void kernel_poll_wait_remove(struct task *task) { (void)task; }
 uint64_t task_socket_event_generation(const struct task_file *file)
 { (void)file; return 0; }
+uint64_t task_socket_write_generation(const struct task_file *file)
+{ (void)file; return 0; }
 uint64_t time_ticks(void) { return 0; }
 uint64_t time_uptime_us(void) { static uint64_t now; return ++now; }
 void kernel_spin_lock_irqsave(struct kernel_spinlock *lock, uint64_t *flags)

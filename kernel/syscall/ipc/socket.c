@@ -149,6 +149,7 @@ struct unix_socket {
     uint32_t *pending;
     uint64_t rx_read;
     uint64_t rx_written;
+    uint64_t tx_generation;
     struct unix_rights *rights;
     struct unix_stream_credentials *cred_head, *cred_tail;
     struct unix_packet *packets;
@@ -657,6 +658,17 @@ void task_socket_collect(void)
     collecting = false;
 }
 
+/** @brief Compare two positions in a stream ring before committing a read.
+ * @param socket Receiving socket whose head is stable under execution ownership.
+ * @param tail Original read position.
+ * @return True if a full receive ring became writable or was completely drained.
+ */
+static bool unix_stream_write_edge(const struct unix_socket *socket, uint32_t tail)
+{
+    return (socket->rx_head + 1u) % UNIX_SOCKET_RX_CAP == tail ||
+           socket->rx_tail == socket->rx_head;
+}
+
 /** @brief Consume or peek UNIX data and retain packet metadata for recvmsg.
  * @param file Borrowed socket description. @param buffer Kernel data output.
  * @param length Available output bytes. @param flags Linux receive flags.
@@ -770,6 +782,10 @@ static int unix_read_data(struct task_file *file, void *buffer, uint32_t length,
                 kernel_free(expired);
             }
             if (!socket->cred_head) socket->cred_tail = NULL;
+            if (unix_stream_write_edge(socket, tail)) {
+                struct unix_socket *peer = unix_from_handle(socket->peer_handle);
+                if (peer) ++peer->tx_generation;
+            }
         }
         unix_wake_peer(socket);
         return (int)count;
@@ -1060,6 +1076,17 @@ uint64_t task_socket_event_generation(const struct task_file *file)
 {
     struct unix_socket *socket = unix_from_file(file);
     return socket ? socket->rx_written : 0;
+}
+
+/**
+ * @brief Snapshot peer drain progress for write edges on AF_UNIX streams.
+ * @param file Retained socket open file description, or NULL.
+ * @return Monotonic transmit wake generation, or zero for other sockets.
+ */
+uint64_t task_socket_write_generation(const struct task_file *file)
+{
+    struct unix_socket *socket = unix_from_file(file);
+    return socket && socket->type == SOCK_STREAM ? socket->tx_generation : 0;
 }
 
 /**

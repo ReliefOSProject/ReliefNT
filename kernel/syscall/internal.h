@@ -125,6 +125,7 @@ struct task_epoll_entry {
     uint64_t data;
     uint32_t ready;
     uint64_t generation;
+    uint64_t write_generation;
     uint32_t active;
     uint32_t disabled;
     struct task_epoll_watch *watch;

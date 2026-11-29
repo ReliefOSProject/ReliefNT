@@ -205,6 +205,16 @@ msgstr ""
 "removed when the last reference to the target open file description is "
 "closed."
 
+msgid ""
+"对 ``AF_UNIX`` 流套接字，对端读空接收队列或让满队列腾出空间时，边沿触发的 监听会重新收到 "
+"``EPOLLOUT``，即使两次等待之间没有观察到不可写状态。 预读不产生发送通知；只有新输入时不会额外返回 ``EPOLLOUT``。"
+msgstr ""
+"When the peer of an ``AF_UNIX`` stream socket empties its receive "
+"queue or frees space in a full queue, an edge-triggered watch receives"
+" ``EPOLLOUT`` again, even if neither wait observed it as non-writable."
+" Peeking does not generate a transmit notification, and incoming data "
+"alone does not report ``EPOLLOUT`` again."
+
 msgid "ppoll 与信号掩码"
 msgstr "ppoll and Signal Masks"
 
