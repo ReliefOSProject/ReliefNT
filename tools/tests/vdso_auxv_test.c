@@ -1,4 +1,4 @@
-/* Detect wrong auxv capacity/layout and advertising an absent vDSO image. */
+/* Check the initial ELF stack and the native/private entry register contracts. */
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,8 +40,11 @@ int main(void)
     task->exec_phnum = 3;
     for (unsigned i = 0; i < 16; ++i) task->dynamic_launch.random[i] = (unsigned char)(i + 1);
     const uint64_t vdso = 0x28000000;
+    task->frame.rdx = UINT64_C(0xdeadbeef);
     assert(prepare_user_exec_stack(task, task->path, vdso) == 0);
     assert(!(task->frame.rsp & 15));
+    /* glibc _start interprets %rdx as a destructor, not an environment pointer. */
+    assert(task->frame.rdx == 0 && task->frame.r8 == 0);
     uint64_t *words = (void *)(stack + (task->frame.rsp - (top - sizeof(stack))));
     assert(words[0] == 1 && words[1] && words[2] == 0 && words[3] == 0);
     uint64_t *aux = words + 4;
@@ -56,7 +59,16 @@ int main(void)
         }
     }
     assert(count == 16 && aux[1] == 0 && seen_vdso == 1 && seen_random == 1);
+
+    task->dynamic_launch.abi_major = RELIEFOS_ELF_ABI_MAJOR;
+    assert(prepare_user_exec_stack(task, task->path, vdso) == 0);
+    assert(task->frame.rdi == 1 && task->frame.rsi == task->frame.rsp + 8);
+    assert(task->frame.rdx == task->frame.rsp + 24);
+    assert(task->frame.r8 > task->frame.rdx && task->frame.r8 < top);
+    struct reliefos_dynamic_launch launch;
+    memcpy(&launch, stack + (task->frame.r8 - (top - sizeof(stack))), sizeof(launch));
+    assert(launch.abi_major == RELIEFOS_ELF_ABI_MAJOR && launch.main_entry == 0x400100);
     free(task);
-    puts("PASS initial stack: vDSO auxv, terminator, random data and SysV alignment");
+    puts("PASS ELF entry: vDSO auxv, SysV stack, null native destructor and private launch ABI");
     return 0;
 }

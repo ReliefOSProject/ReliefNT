@@ -24,6 +24,10 @@ exec 参数与初始栈
 exec；失败保留旧映像、描述符和信号状态。内部 boot/service launch 请求仍
 使用原有的小型固定请求结构，该结构不限制 Linux exec 系统调用。
 
+原生 x86-64 ELF 入口从初始栈读取 ``argc``、``argv`` 和 ``envp``。内核在入口将
+``RDX`` 置零，不提供动态加载器退出回调。仅采用旧 ReliefOS 私有解释器 ABI 的
+程序仍在 ``RDX`` 接收 ``envp``，并在 ``R8`` 接收启动记录。
+
 本仓 ``tools/test_exec_script.py`` 对生产参数复制和 shebang
 重写运行 ASan/UBSan 测试；``tools/test_exec_limits.py`` 在 Linux 上运行边界
 参照。对应的 ``tools/tests/exec_limits_runtime_probe.c`` 可以在 ReliefOS 内用

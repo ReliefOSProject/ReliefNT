@@ -318,7 +318,12 @@ static int write_user_u64(const struct address_space *as, uint64_t vaddr, uint64
 }
 
 /**
- * @brief Lay out argv/envp (and the dynamic-launch record) on the task's user stack and point the initial frame at them.
+ * @brief Build the initial ELF stack and entry registers for a staged image.
+ * @param task Unpublished task receiving stack pages and the initial frame.
+ * @param execfn Original name for AT_EXECFN, or NULL to use the task path.
+ * @param vdso_ehdr Mapped vDSO ELF header address, or zero when absent.
+ * @return Zero or negative stack budget/mapping errno. Native ELF starts with
+ * no loader finalizer in RDX; the private interpreter still receives envp.
  */
 static int prepare_user_exec_stack(struct task *task, const char *execfn, uint64_t vdso_ehdr)
 {
@@ -490,7 +495,9 @@ static int prepare_user_exec_stack(struct task *task, const char *execfn, uint64
     task->frame.rsp = argc_base;
     task->frame.rdi = argc;
     task->frame.rsi = argv_base;
-    task->frame.rdx = envp_base;
+    /* A native CRT registers a nonzero RDX as the loader's exit callback.
+     * Only the private interpreter ABI expects an environment pointer here. */
+    task->frame.rdx = launch_base ? envp_base : 0;
     task->frame.r8 = launch_base;
     return 0;
 }

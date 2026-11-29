@@ -89,3 +89,6 @@ msgstr "<https://github.com/torvalds/linux/blob/v6.17/include/uapi/linux/binfmts
 
 msgid "<https://man7.org/linux/man-pages/man2/execve.2.html>"
 msgstr "<https://man7.org/linux/man-pages/man2/execve.2.html>"
+
+msgid "原生 x86-64 ELF 入口从初始栈读取 ``argc``、``argv`` 和 ``envp``。内核在入口将 ``RDX`` 置零，不提供动态加载器退出回调。仅采用旧 ReliefOS 私有解释器 ABI 的 程序仍在 ``RDX`` 接收 ``envp``，并在 ``R8`` 接收启动记录。"
+msgstr "A native x86-64 ELF entry point reads ``argc``, ``argv`` and ``envp`` from the initial stack. The kernel clears ``RDX`` on entry; it does not supply a dynamic loader exit callback. Programs using the historical private ReliefOS interpreter ABI still receive ``envp`` in ``RDX`` and the launch record in ``R8``."
