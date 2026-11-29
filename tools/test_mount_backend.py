@@ -25,7 +25,7 @@ class MountBackend(unittest.TestCase):
                 "fs/cgroup/filesystem.c", "fs/cgroup/hierarchy.c", "fs/vfs/notify.c", "fs/nsfs/namespace.c",
                 "kernel/syscall/dispatch.c", "kernel/syscall/io/legacy_io.c", "kernel/syscall/io/io.c",
                 "kernel/syscall/io/file_io.c", "kernel/syscall/io/seek.c", "kernel/syscall/io/transfer.c",
-                "kernel/syscall/io/directory.c", "tools/tests/mount_backend_io_boundaries.c",
+                "kernel/syscall/io/directory.c", "kernel/syscall/fs/metadata.c", "tools/tests/mount_backend_io_boundaries.c",
                 "tools/tests/task8_host_stubs/device_page_unreached.c",
                 "tools/tests/task8_host_stubs/writable_alias_model.c",
                 "fs/notify/core.c", "fs/notify/limits.c", "fs/notify/queue.c", "fs/notify/watch.c",

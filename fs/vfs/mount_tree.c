@@ -78,6 +78,10 @@ bool vfs_path_valid(const struct vfs_path *path)
 bool vfs_path_equal(const struct vfs_path *left,const struct vfs_path *right)
 {return vfs_path_valid(left) && vfs_path_valid(right) && left->mount==right->mount && left->dentry==right->dentry;}
 
+/** @copydoc vfs_path_is_mount_root */
+bool vfs_path_is_mount_root(const struct vfs_path *path)
+{return vfs_path_valid(path) && path->dentry==path->mount->root;}
+
 const struct storage_node *vfs_path_node(const struct vfs_path *path)
 {return vfs_path_valid(path) ? &path->dentry->node : NULL;}
 void *vfs_path_context(const struct vfs_path *path)

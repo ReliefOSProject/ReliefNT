@@ -717,6 +717,11 @@ void vfs_path_put(struct vfs_path *path);
  * @return True for the same valid object pair. Caller keeps both stable.
  */
 bool vfs_path_equal(const struct vfs_path *left,const struct vfs_path *right);
+/** @brief Test whether the held dentry is the root of its own attachment.
+ * @param path Borrowed path under execution ownership, nullable.
+ * @return True for a mount root, including bind roots and retained detached roots.
+ */
+bool vfs_path_is_mount_root(const struct vfs_path *path);
 /** @brief Borrow the backend node held by a valid path.
  * @param path Held path, nullable.
  * @return Borrowed node or NULL, valid only through the held path lifetime.
