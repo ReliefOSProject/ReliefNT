@@ -68,7 +68,7 @@ void net_handle_ipv4_on(uint32_t ifindex, const uint8_t *frame, uint32_t len,
         return;
     }
     if (ip[9] == IPV4_PROTO_TCP) {
-        net_handle_tcp_on(ifindex, ip, total_len, ihl, src_ip, frame + 6, tcp_wait);
+        net_handle_tcp_on(NULL, ifindex, ip, total_len, ihl, src_ip, frame + 6, tcp_wait);
         return;
     }
     if (ip[9] != IPV4_PROTO_ICMP || total_len < ihl + 8u) {

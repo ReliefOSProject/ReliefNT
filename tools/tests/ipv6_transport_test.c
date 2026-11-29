@@ -10,11 +10,11 @@
 #include <reliefnt/net_ipv6.h>
 
 void kernel_poll_readiness_notify(void) {}
-void net_tcp6_proc_emit(struct text_stream *stream) { (void)stream; }
-void net_tcp6_error_on(uint32_t index, const struct in6_addr *source,
+void net_tcp6_proc_emit(struct net_namespace *ns, struct text_stream *stream) { (void)ns; (void)stream; }
+void net_tcp6_error_on(struct net_namespace *ns, uint32_t index, const struct in6_addr *source,
                        const struct in6_addr *destination, uint16_t source_port,
                        uint16_t destination_port, int error, uint32_t mtu)
-{ (void)index; (void)source; (void)destination; (void)source_port;
+{ (void)ns; (void)index; (void)source; (void)destination; (void)source_port;
   (void)destination_port; (void)error; (void)mtu; abort(); }
 static const struct in6_addr loop6 = {.s6_addr = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1}};
 uint32_t net_ipv6_addresses(struct net_namespace *ns, struct net_ipv6_address *out, uint32_t capacity)

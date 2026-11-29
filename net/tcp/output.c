@@ -1,6 +1,11 @@
 #include "../internal.h"
+#include <reliefnt/net_namespace.h>
 
-struct tcp_loop_frame { uint32_t length, ifindex; uint8_t bytes[NET_FRAME_MAX]; };
+struct tcp_loop_frame {
+    struct net_namespace *net_ns;
+    uint32_t length, ifindex;
+    uint8_t bytes[NET_FRAME_MAX];
+};
 static struct tcp_loop_frame tcp_loop_frames[32];
 static uint32_t tcp_loop_head, tcp_loop_count;
 
@@ -9,16 +14,18 @@ static uint32_t tcp_loop_head, tcp_loop_count;
 bool net_tcp_loop_pending(void) { return tcp_loop_count != 0; }
 
 /** @brief Deliver a bounded batch of deferred IPv4 TCP loopback frames.
- * Frames are copied before dispatch so a reply may safely reuse a ring slot. */
+ * Frames retain their creation network through dispatch or drop. Copying before
+ * dispatch lets replies reuse ring slots while the local copy owns the reference. */
 void net_tcp_loop_service(void)
 {
     for (unsigned n = 0; n < 16 && tcp_loop_count; ++n) {
         struct tcp_loop_frame frame = tcp_loop_frames[tcp_loop_head];
         tcp_loop_head = (tcp_loop_head + 1u) % 32u; --tcp_loop_count;
         const uint8_t *ip = frame.bytes + 14;
-        if (net_interface_exists(NULL, frame.ifindex) && net_interface_is_up(NULL, frame.ifindex))
-            net_handle_tcp_on(frame.ifindex, ip, frame.length - 14u, 20u,
+        if (net_interface_is_ready(frame.net_ns, frame.ifindex))
+            net_handle_tcp_on(frame.net_ns, frame.ifindex, ip, frame.length - 14u, 20u,
                               net_get_u32(ip + 12), NULL, NULL);
+        net_namespace_put(frame.net_ns);
     }
 }
 
@@ -65,6 +72,8 @@ uint32_t net_socket_select_window(const struct net_socket *socket)
 
 /**
  * @brief Build and transmit one TCP segment with a current local receive window.
+ * @param ns Borrowed creation network, retained by a queued local frame.
+ * @param ifindex Selected scoped output interface.
  * @param dst_mac Ethernet destination address.
  * @param src_ip Host-order local IPv4 source address.
  * @param dst_ip Host-order peer IPv4 destination address.
@@ -79,7 +88,7 @@ uint32_t net_socket_select_window(const struct net_socket *socket)
  * @note The receiver window is read from the matching stable socket under the
  * network execution transaction, then published only after successful transmit.
  */
-static int net_send_tcp_to_mac_on(uint32_t ifindex, const uint8_t *dst_mac, uint32_t src_ip,
+static int net_send_tcp_to_mac_on(struct net_namespace *ns, uint32_t ifindex, const uint8_t *dst_mac, uint32_t src_ip,
                                uint32_t dst_ip, uint16_t src_port,
                                uint16_t dst_port, uint32_t seq,
                                uint32_t ack, uint8_t flags,
@@ -96,10 +105,14 @@ static int net_send_tcp_to_mac_on(uint32_t ifindex, const uint8_t *dst_mac, uint
         (payload_len && !payload)) {
         return -1;
     }
+    bool local = net_interface_for_ipv4(ns, dst_ip) != 0;
+    if (!local && ns) return -LINUX_ENETUNREACH;
+    if (!net_interface_is_ready(ns, ifindex)) return -LINUX_ENETDOWN;
     tcp_len = (uint16_t)(tcp_header_len + payload_len);
     total_len = (uint16_t)(20u + tcp_len);
     net_memzero(frame, 34u + tcp_header_len + payload_len);
-    net_write_eth_on(ifindex, frame, dst_mac, ETH_TYPE_IPV4);
+    if (local) net_put_u16(frame + 12, ETH_TYPE_IPV4);
+    else net_write_eth_on(ifindex, frame, dst_mac, ETH_TYPE_IPV4);
     ip[0] = 0x45;
     ip[1] = 0;
     net_put_u16(ip + 2, total_len);
@@ -120,7 +133,7 @@ static int net_send_tcp_to_mac_on(uint32_t ifindex, const uint8_t *dst_mac, uint
     uint32_t window = 8192u;
     struct net_socket *receiver = 0;
     for (struct net_socket *s = net_sockets; s; s = s->registry_next) {
-        if (s->used && s->local_port == src_port && s->remote_port == dst_port &&
+        if (s->net_ns == ns && s->used && s->local_port == src_port && s->remote_port == dst_port &&
             s->remote_ip == dst_ip && s->local_ip == src_ip) {
             receiver = s;
             window = net_socket_select_window(s);
@@ -140,14 +153,15 @@ static int net_send_tcp_to_mac_on(uint32_t ifindex, const uint8_t *dst_mac, uint
     }
     net_put_u16(tcp + 16, net_tcp_checksum(src_ip, dst_ip, tcp, tcp_len));
     int result;
-    if ((dst_ip >> 24) == 127 || (dst_ip && net_interface_for_ipv4(NULL, dst_ip))) {
+    if (local) {
         if (tcp_loop_count == 32) return -LINUX_ENOBUFS;
         struct tcp_loop_frame *queued = &tcp_loop_frames[(tcp_loop_head + tcp_loop_count) % 32u];
+        queued->net_ns = net_namespace_get(ns);
         queued->length = 14u + total_len;
         queued->ifindex = ifindex;
         net_memcpy(queued->bytes, frame, queued->length);
         ++tcp_loop_count; result = (int)queued->length;
-    } else result = net_interface_is_ready(NULL, ifindex) ? netdev_send(ifindex, frame, 14u + total_len) : -LINUX_ENETDOWN;
+    } else result = netdev_send(ifindex, frame, 14u + total_len);
     if (result >= 0 && receiver && (flags & TCP_FLAG_ACK)) {
         receiver->rx_window_ack = ack;
         receiver->rx_window = window;
@@ -170,7 +184,7 @@ uint32_t net_socket_mss(const struct net_socket *socket)
     return mss;
 }
 
-/** @brief Emit one TCP segment for a stable socket, using IPv6 pseudo-header checksums.
+/** @brief Emit TCP through the endpoint's creation network and scoped route.
  * @param socket Endpoint under execution ownership. @param seq Sequence number.
  * @param ack Acknowledgment. @param flags TCP control flags. @param payload Optional data.
  * @param length Payload bytes. @return Lower-layer result or negative errno. */
@@ -179,12 +193,13 @@ int net_send_tcp_socket(struct net_socket *socket, uint32_t seq, uint32_t ack,
 {
     if (socket->resolving_neighbor) return -LINUX_EAGAIN;
     if (!socket->ipv6 || socket->mapped) {
-        bool local = net_interface_for_ipv4(NULL, socket->remote_ip) != 0;
+        struct net_ipv4_path path;
+        int result = net_ipv4_route_lookup(socket->net_ns, socket->remote_ip, socket->local_ip,
+                                           socket->bound_ifindex, &path);
+        if (result < 0) return result;
+        bool local = net_interface_for_ipv4(socket->net_ns, socket->remote_ip) != 0;
         if (!local) {
-            struct net_ipv4_path path;
-            int result = net_ipv4_route_lookup(NULL, socket->remote_ip, socket->local_ip,
-                                               socket->bound_ifindex, &path);
-            if (result < 0) return result;
+            if (socket->net_ns) return -LINUX_ENETUNREACH;
             if (socket->ifindex != path.ifindex || socket->next_hop != path.next_hop ||
                 net_mac_is_zero(socket->dst_mac)) {
                 socket->resolving_neighbor = true;
@@ -192,17 +207,17 @@ int net_send_tcp_socket(struct net_socket *socket, uint32_t seq, uint32_t ack,
                 socket->resolving_neighbor = false;
                 if (result < 0) return result;
             }
-            socket->ifindex = path.ifindex;
-            socket->next_hop = path.next_hop;
         }
-        return net_send_tcp_to_mac_on(local ? net_interface_for_ipv4(NULL, socket->remote_ip) : socket->ifindex, socket->dst_mac,
+        socket->ifindex = path.ifindex;
+        socket->next_hop = path.next_hop;
+        return net_send_tcp_to_mac_on(socket->net_ns, path.ifindex, socket->dst_mac,
             socket->local_ip, socket->remote_ip, socket->local_port, socket->remote_port,
             seq, ack, flags, payload, length);
     }
     if (socket->remote_scope6 && socket->bound_ifindex && socket->remote_scope6 != socket->bound_ifindex)
         return -LINUX_EINVAL;
     struct net_ipv6_path path;
-    int ret = net_ipv6_route(NULL, &socket->remote6, socket->remote_scope6 ? socket->remote_scope6 : socket->bound_ifindex, &socket->local6, &path);
+    int ret = net_ipv6_route(socket->net_ns, &socket->remote6, socket->remote_scope6 ? socket->remote_scope6 : socket->bound_ifindex, &socket->local6, &path);
     if (ret < 0) return ret;
     socket->mtu6 = path.mtu;
     socket->ifindex = path.ifindex;
@@ -223,7 +238,7 @@ int net_send_tcp_socket(struct net_socket *socket, uint32_t seq, uint32_t ack,
     }
     if (length) net_memcpy(tcp + header, payload, length);
     net_put_u16(tcp + 16, net_ipv6_checksum(&path.source, &path.destination, 6, tcp, header + length));
-    ret = net_ipv6_output(NULL, &path, 6, tcp, header + length, socket->unicast_hops, 0,
+    ret = net_ipv6_output(socket->net_ns, &path, 6, tcp, header + length, socket->unicast_hops, 0,
                           socket->dont_fragment || socket->mtu_discover == IPV6_PMTUDISC_DO, true);
     if (ret >= 0 && (flags & TCP_FLAG_ACK)) {
         socket->rx_window_ack = ack; socket->rx_window = window; socket->rx_window_valid = true;
@@ -243,6 +258,6 @@ int net_send_tcp_to_mac(const uint8_t *mac, uint32_t source, uint32_t destinatio
     struct net_ipv4_path path;
     int result = net_ipv4_route_lookup(NULL, destination, source, 0, &path);
     if (result < 0) return result;
-    return net_send_tcp_to_mac_on(path.ifindex, mac, source, destination, source_port,
+    return net_send_tcp_to_mac_on(NULL, path.ifindex, mac, source, destination, source_port,
                                    destination_port, seq, ack, flags, data, length);
 }

@@ -94,8 +94,11 @@ int net_proc_emit(struct text_stream *s, const char *leaf)
         net_udp6_proc_emit(ns, s);
         return 0;
     }
-    if (!__builtin_strcmp(leaf, "tcp6") ||
-        !__builtin_strcmp(leaf, "raw6")) {
+    if (!__builtin_strcmp(leaf, "tcp6")) {
+        net_tcp6_proc_emit(ns, s);
+        return 0;
+    }
+    if (!__builtin_strcmp(leaf, "raw6")) {
         if (!ns) net_ipv6_transport_proc_emit(s,leaf);
         else text_string(s, "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when "
                             "retrnsmt   uid  timeout inode\n");
@@ -152,8 +155,8 @@ int net_proc_emit(struct text_stream *s, const char *leaf)
         text_string(s, "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when "
                        "retrnsmt   uid  timeout inode\n");
         uint32_t index = 0;
-        for (struct net_socket *n = ns ? NULL : net_sockets; n; n = n->registry_next) {
-            if (!n->used || !n->local_port || n->ipv6)
+        for (struct net_socket *n = net_sockets; n; n = n->registry_next) {
+            if (n->net_ns != ns || !n->used || !n->local_port || n->ipv6)
                 continue;
             unsigned state = n->state == RELIEFOS_NET_TCP_SYN_SENT ? 2
                              : n->state == RELIEFOS_NET_TCP_ESTABLISHED

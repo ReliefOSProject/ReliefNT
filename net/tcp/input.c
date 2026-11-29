@@ -2,13 +2,15 @@
 
 /**
  * @brief Find a registered TCP socket by its peer and local port tuple.
+ * @param ns Borrowed ingress network, NULL for the initial network.
+ * @param ifindex Ingress interface index within that network.
  * @param src_ip Peer IPv4 source address in host byte order.
  * @param dst_ip Local IPv4 address in host byte order.
  * @param src_port Peer source port.
  * @param dst_port Local destination port.
  * @return Matching live socket, or null when the tuple is not registered.
  */
-static struct net_socket *net_socket_match(uint32_t ifindex, uint32_t src_ip, uint32_t dst_ip, uint16_t src_port,
+static struct net_socket *net_socket_match(struct net_namespace *ns, uint32_t ifindex, uint32_t src_ip, uint32_t dst_ip, uint16_t src_port,
                                            uint16_t dst_port);
 
 /**
@@ -66,7 +68,6 @@ static uint16_t net_tcp6_syn_mss(const uint8_t *tcp, uint32_t header)
 void net_tcp6_input(struct net_namespace *ns, const struct in6_addr *source, const struct in6_addr *destination,
                     const void *data, uint32_t length, uint32_t ifindex)
 {
-    if (ns) return;
     const uint8_t *tcp = data;
     if (length < 20) return;
     uint32_t header = (uint32_t)(tcp[12] >> 4) * 4u;
@@ -77,7 +78,7 @@ void net_tcp6_input(struct net_namespace *ns, const struct in6_addr *source, con
     uint8_t flags = tcp[13];
     struct net_socket *match = NULL, *listener = NULL;
     for (struct net_socket *s = net_sockets; s; s = s->registry_next) {
-        if (!s->used || !s->ipv6 || s->mapped || s->local_port != destination_port ||
+        if (s->net_ns != ns || !s->used || !s->ipv6 || s->mapped || s->local_port != destination_port ||
             (s->bound_ifindex && s->bound_ifindex != ifindex)) continue;
         if (s->state == NET_TCP_LISTEN) {
             static const struct in6_addr zero = {0};
@@ -96,7 +97,7 @@ void net_tcp6_input(struct net_namespace *ns, const struct in6_addr *source, con
     }
     if (!match) {
         if (!(flags & TCP_FLAG_RST) && destination->s6_addr[0] != 0xff) {
-            struct net_socket reply = {.ifindex=ifindex,.ipv6=true,.local6=*destination,.remote6=*source,
+            struct net_socket reply = {.net_ns=ns,.ifindex=ifindex,.ipv6=true,.local6=*destination,.remote6=*source,
                 .local_port=destination_port,.remote_port=source_port,.unicast_hops=-1,
                 .remote_scope6=source->s6_addr[0] == 0xfe && (source->s6_addr[1] & 0xc0) == 0x80 ? ifindex : 0};
             uint32_t reply_seq = (flags & TCP_FLAG_ACK) ? ack : 0;
@@ -143,6 +144,8 @@ static bool net_tcp_segment_acceptable(const struct net_socket *socket,
 
 /**
  * @brief Validate and dispatch one IPv4 TCP segment, including its peer window.
+ * @param ns Borrowed ingress network, NULL for the initial network.
+ * @param ifindex Ingress interface index within that network.
  * @param ip Complete IPv4 packet containing the TCP segment.
  * @param total_len Packet length in bytes.
  * @param ihl IPv4 header length in bytes.
@@ -151,7 +154,7 @@ static bool net_tcp_segment_acceptable(const struct net_socket *socket,
  * @param tcp_wait Optional synchronous legacy TCP exchange waiter.
  * @note Socket dispatch is serialized by the network execution transaction.
  */
-void net_handle_tcp_on(uint32_t ifindex, const uint8_t *ip, uint32_t total_len,
+void net_handle_tcp_on(struct net_namespace *ns, uint32_t ifindex, const uint8_t *ip, uint32_t total_len,
                            uint32_t ihl, uint32_t src_ip,
                            const uint8_t *source_mac,
                            struct net_tcp_wait *tcp_wait)
@@ -184,13 +187,13 @@ void net_handle_tcp_on(uint32_t ifindex, const uint8_t *ip, uint32_t total_len,
     window = net_get_u16(tcp + 14);
     payload_len = tcp_len - hdr_len;
     uint32_t dst_ip = net_get_u32(ip + 16);
-    struct net_socket *matched = net_socket_match(ifindex, src_ip, dst_ip, src_port, dst_port);
+    struct net_socket *matched = net_socket_match(ns, ifindex, src_ip, dst_ip, src_port, dst_port);
     bool listening = false;
     if (!matched && (flags & (TCP_FLAG_SYN | TCP_FLAG_ACK | TCP_FLAG_RST)) == TCP_FLAG_SYN) {
         static const struct in6_addr any = {0};
         static const uint8_t mapped_prefix[12] = {0,0,0,0,0,0,0,0,0,0,255,255};
         for (struct net_socket *listener = net_sockets; listener; listener = listener->registry_next) {
-            if (!listener->used || listener->state != NET_TCP_LISTEN || listener->local_port != dst_port ||
+            if (listener->net_ns != ns || !listener->used || listener->state != NET_TCP_LISTEN || listener->local_port != dst_port ||
                 (listener->local_ip && listener->local_ip != dst_ip) ||
                 (listener->bound_ifindex && listener->bound_ifindex != ifindex)) continue;
             if (listener->ipv6 && (listener->v6only ||
@@ -206,21 +209,21 @@ void net_handle_tcp_on(uint32_t ifindex, const uint8_t *ip, uint32_t total_len,
         if (matched && (flags & TCP_FLAG_SYN)) matched->peer_mss = net_tcp6_syn_mss(tcp, hdr_len);
         net_socket_handle_tcp(matched, seq, ack, window, flags, tcp + hdr_len, payload_len);
     } else if (!listening && !(flags & TCP_FLAG_RST) && source_mac) {
-        struct net_socket reply = {.ifindex=ifindex,.local_ip=dst_ip,.remote_ip=src_ip,.local_port=dst_port,.remote_port=src_port};
+        struct net_socket reply = {.net_ns=ns,.ifindex=ifindex,.local_ip=dst_ip,.remote_ip=src_ip,.local_port=dst_port,.remote_port=src_port};
         net_memcpy(reply.dst_mac, source_mac, 6);
         uint32_t response_seq = (flags & TCP_FLAG_ACK) ? ack : 0;
         uint32_t response_ack = seq + payload_len + !!(flags & TCP_FLAG_SYN) + !!(flags & TCP_FLAG_FIN);
         (void)net_send_tcp_socket(&reply, response_seq, response_ack,
                                   (flags & TCP_FLAG_ACK) ? TCP_FLAG_RST : TCP_FLAG_RST | TCP_FLAG_ACK, NULL, 0);
     } else if (!listening && !(flags & TCP_FLAG_RST) &&
-               ((src_ip >> 24) == 127 || (src_ip && net_interface_for_ipv4(NULL, src_ip)))) {
-        struct net_socket reply = {.ifindex=ifindex,.local_ip=dst_ip,.remote_ip=src_ip,.local_port=dst_port,.remote_port=src_port};
+               net_interface_for_ipv4(ns, src_ip)) {
+        struct net_socket reply = {.net_ns=ns,.ifindex=ifindex,.local_ip=dst_ip,.remote_ip=src_ip,.local_port=dst_port,.remote_port=src_port};
         uint32_t response_seq = (flags & TCP_FLAG_ACK) ? ack : 0;
         uint32_t response_ack = seq + payload_len + !!(flags & TCP_FLAG_SYN) + !!(flags & TCP_FLAG_FIN);
         (void)net_send_tcp_socket(&reply, response_seq, response_ack,
                                   (flags & TCP_FLAG_ACK) ? TCP_FLAG_RST : TCP_FLAG_RST | TCP_FLAG_ACK, NULL, 0);
     }
-    if (!tcp_wait || (tcp_wait->ifindex && tcp_wait->ifindex != ifindex)) {
+    if (ns || !tcp_wait || (tcp_wait->ifindex && tcp_wait->ifindex != ifindex)) {
         return;
     }
     if (tcp_wait->src_port && src_port != tcp_wait->src_port) {
@@ -278,18 +281,20 @@ void net_handle_tcp_on(uint32_t ifindex, const uint8_t *ip, uint32_t total_len,
 
 /**
  * @brief Find a registered TCP socket by its peer and local port tuple.
+ * @param ns Borrowed ingress network, NULL for the initial network.
+ * @param ifindex Ingress interface index within that network.
  * @param src_ip Peer IPv4 source address in host byte order.
  * @param dst_ip Local IPv4 destination in host byte order.
  * @param src_port Peer source port.
  * @param dst_port Local destination port.
  * @return Matching live socket, or null when the tuple is not registered.
  */
-static struct net_socket *net_socket_match(uint32_t ifindex, uint32_t src_ip, uint32_t dst_ip, uint16_t src_port,
+static struct net_socket *net_socket_match(struct net_namespace *ns, uint32_t ifindex, uint32_t src_ip, uint32_t dst_ip, uint16_t src_port,
                                            uint16_t dst_port)
 {
     for (struct net_socket *socket = net_sockets; socket;
          socket = socket->registry_next) {
-        if (!socket->used || socket->state == RELIEFOS_NET_TCP_CLOSED ||
+        if (socket->net_ns != ns || !socket->used || socket->state == RELIEFOS_NET_TCP_CLOSED ||
             socket->state == NET_TCP_LISTEN || (socket->ipv6 && !socket->mapped) ||
             (socket->bound_ifindex && socket->bound_ifindex != ifindex)) {
             continue;
@@ -471,5 +476,5 @@ static void net_socket_handle_tcp(struct net_socket *socket, uint32_t seq,
 void net_handle_tcp(const uint8_t *ip, uint32_t total_len, uint32_t ihl, uint32_t src_ip,
                      const uint8_t *source_mac, struct net_tcp_wait *wait)
 {
-    net_handle_tcp_on(source_mac ? netdev_next(0) : 1, ip, total_len, ihl, src_ip, source_mac, wait);
+    net_handle_tcp_on(NULL, source_mac ? netdev_next(0) : 1, ip, total_len, ihl, src_ip, source_mac, wait);
 }

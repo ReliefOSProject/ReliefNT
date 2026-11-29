@@ -4527,6 +4527,8 @@
         "-Iinclude",
         "-Iinclude/uapi",
         "tools/tests/task8_inet_tcp_probe_test.c",
+        "net/namespace/namespace.c",
+        "net/ipv6/state.c",
         "tools/tests/task8_host_stubs/fix1-tcp-front-unreached.c",
         "kernel/sched/user_namespace.c",
         "-o",

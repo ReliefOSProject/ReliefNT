@@ -12,8 +12,8 @@ with tempfile.TemporaryDirectory(prefix="reliefos-inet-") as work:
                         "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
                         "-Iinclude", "-Iinclude", "-Iinclude/uapi", "-Iinclude",
                         f"tools/tests/{name}_test.c",
-                        *(["net/proc.c", "net/namespace/namespace.c", "net/ipv6/state.c"]
-                          if name == "udp_socket" else []),
+                        *(["net/proc.c"] if name == "udp_socket" else []),
+                        "net/namespace/namespace.c", "net/ipv6/state.c",
                         "fs/vfs/mount_tree.c", "fs/vfs/lookup_cache.c", "fs/vfs/file.c", "fs/vfs/open.c", "fs/vfs/initial.c", "kernel/syscall/ipc/unix_name.c", "kernel/syscall/fs/lookup_state.c", "kernel/sched/user_namespace.c",
                         "-o", str(binary)], cwd=ROOT, check=True)
         subprocess.run([str(binary)], check=True, timeout=20)

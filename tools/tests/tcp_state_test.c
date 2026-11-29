@@ -3,6 +3,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <reliefnt/net_namespace.h>
 #include "modules/network.h"
 #include "../../kernel/syscall/ipc/socket.c"
 #include "../../net/proc.c"
@@ -41,7 +42,9 @@ static uint32_t sent_length;
 static uint32_t sent_count;
 static int send_error;
 static bool arp_reply_pending;
+static bool fixture_nic_ready = true;
 static int allocation_failure;
+static int allocation_fail_after = -1;
 static int buffers;
 static bool advance_poll_clock;
 static struct task current_task;
@@ -52,12 +55,15 @@ static unsigned sleep_deadlines;
 static unsigned network_poll_count;
 void *kernel_malloc(size_t size)
 {
+    if (allocation_fail_after == 0) return NULL;
+    if (allocation_fail_after > 0) --allocation_fail_after;
     void *p = allocation_failure ? NULL : malloc(size);
     if (p) ++buffers;
     return p;
 }
 void kernel_free(void *p) { if (p) { --buffers; free(p); } }
 uint64_t time_uptime_ms(void) { return now_ms; }
+int e1000_is_ready(void) { return fixture_nic_ready; }
 const uint8_t *e1000_mac(void) { static const uint8_t mac[6] = {2, 3, 4, 5, 6, 7}; return mac; }
 void e1000_get_info(struct e1000_info *info) { *info = (struct e1000_info){.present=1, .active=1}; }
 int e1000_send(const void *data, uint32_t length)
@@ -282,7 +288,7 @@ static void test_window_edges(struct net_socket *s)
 
 static void test_nonblocking_tcp_send_without_ack(void)
 {
-    struct net_socket *socket = net_socket_alloc(7, 1000);
+    struct net_socket *socket = net_socket_alloc(NULL, 7, 1000);
     struct task_file file = {0};
     uint8_t payload[70000];
     unsigned sent_before;
@@ -381,7 +387,7 @@ static void test_nonblocking_tcp_send_without_ack(void)
 
 static void test_tcp_peer_window_and_persist(void)
 {
-    struct net_socket *socket = net_socket_alloc(8, 1000);
+    struct net_socket *socket = net_socket_alloc(NULL, 8, 1000);
     struct reliefos_net_socket_io request = {0};
     uint8_t payload[5000];
     unsigned before;
@@ -421,7 +427,7 @@ static void test_tcp_peer_window_and_persist(void)
     assert(socket->peer_window == 0 && socket->tx_sent == 1900);
 
     net_socket_clear(socket);
-    socket = net_socket_alloc(8, 1000);
+    socket = net_socket_alloc(NULL, 8, 1000);
     assert(socket);
     assert(!net_socket_nodelay(socket->handle, true, &nodelay));
     socket->state = RELIEFOS_NET_TCP_ESTABLISHED;
@@ -485,7 +491,7 @@ static void test_tcp_peer_window_and_persist(void)
  */
 static void test_tcp_nodelay(void)
 {
-    struct net_socket *socket = net_socket_alloc(36, 1000);
+    struct net_socket *socket = net_socket_alloc(NULL, 36, 1000);
     assert(socket);
     socket->state = RELIEFOS_NET_TCP_ESTABLISHED;
     socket->local_ip = 0x0a25000f; socket->remote_ip = 0x0a250002;
@@ -554,7 +560,7 @@ static void test_tcp_nodelay(void)
 
 static void test_tcp_timeouts_and_read_errors(void)
 {
-    struct net_socket *socket = net_socket_alloc(9, 1000);
+    struct net_socket *socket = net_socket_alloc(NULL, 9, 1000);
     struct task_file file = {0};
     struct linux_timeval timeout = {.tv_sec = 0, .tv_usec = 25000};
     struct linux_timeval observed = {0};
@@ -630,7 +636,7 @@ static void test_tcp_timeouts_and_read_errors(void)
 
 static void test_negative_socket_timeout_seconds_clamp_to_immediate(void)
 {
-    struct net_socket *inet = net_socket_alloc(35, 1000);
+    struct net_socket *inet = net_socket_alloc(NULL, 35, 1000);
     struct kernel_wait_queue unix_wait = {0};
     struct task_file unix_file = {0};
     struct unix_socket unix = {
@@ -722,7 +728,7 @@ static void test_socket_registry_growth_and_legacy_snapshot(void)
     };
     struct task viewer = {.role = RELIEFOS_AUTH_ROLE_ADMIN};
     for (unsigned i = 0; i < 24; ++i) {
-        sockets[i] = net_socket_alloc(100u + i, 1000u);
+        sockets[i] = net_socket_alloc(NULL, 100u + i, 1000u);
         assert(sockets[i]);
         for (unsigned j = 0; j < i; ++j) {
             assert(sockets[i] != sockets[j]);
@@ -745,7 +751,7 @@ static void test_tcp_release_then_owner_exit_drains_queued_bytes(void)
 {
     const uint32_t owner_pid = 27;
     uint8_t payload[NET_TCP_MSS * 4u + 37u];
-    struct net_socket *socket = net_socket_alloc(owner_pid, 1000);
+    struct net_socket *socket = net_socket_alloc(NULL, owner_pid, 1000);
     struct task_file file = {0};
     struct reliefos_net_socket_io request = {0};
     uint32_t initial_seq = 71000;
@@ -827,7 +833,7 @@ static void test_tcp_release_then_owner_exit_drains_queued_bytes(void)
 
 static void test_tcp_fin_retransmit_ack_and_half_close(void)
 {
-    struct net_socket *socket = net_socket_alloc(31, 1000);
+    struct net_socket *socket = net_socket_alloc(NULL, 31, 1000);
     struct reliefos_net_socket_io request = {0};
     uint8_t received[8] = {0};
     uint8_t peer_data[] = {0x41, 0x42, 0x43};
@@ -926,7 +932,7 @@ static void test_tcp_fin_retransmit_ack_and_half_close(void)
 
 static void test_tcp_peer_half_close_allows_reply(void)
 {
-    struct net_socket *socket = net_socket_alloc(34, 1000);
+    struct net_socket *socket = net_socket_alloc(NULL, 34, 1000);
     struct reliefos_net_socket_io request = {0};
     uint8_t reply[] = {0x51, 0x52, 0x53, 0x54};
     uint8_t received = 0;
@@ -1008,7 +1014,7 @@ static void test_tcp_peer_half_close_allows_reply(void)
 
 static void test_tcp_unacknowledged_fin_is_not_reclaimed(void)
 {
-    struct net_socket *socket = net_socket_alloc(32, 1000);
+    struct net_socket *socket = net_socket_alloc(NULL, 32, 1000);
     int32_t handle;
     assert(socket);
     socket->state = RELIEFOS_NET_TCP_ESTABLISHED;
@@ -1044,7 +1050,7 @@ static void test_tcp_unacknowledged_fin_is_not_reclaimed(void)
 
 static void test_tcp_out_of_window_segment_cannot_ack_data(void)
 {
-    struct net_socket *socket = net_socket_alloc(33, 1000);
+    struct net_socket *socket = net_socket_alloc(NULL, 33, 1000);
     uint32_t original_seq;
     uint32_t original_ack;
     uint32_t original_window;
@@ -1088,7 +1094,7 @@ static void test_tcp_route_gateway_change(void)
     net_config.gateway_ip = 0x0a250002;
     net_arp_store_on(2, 0x0a250002, first_mac);
     net_arp_store_on(2, 0x0a250003, second_mac);
-    struct net_socket *socket = net_socket_alloc(7, 1000);
+    struct net_socket *socket = net_socket_alloc(NULL, 7, 1000);
     assert(socket);
     socket->local_ip = net_config.local_ip;
     socket->remote_ip = 0x08080808;
@@ -1107,8 +1113,8 @@ static void test_tcp_route_gateway_change(void)
 
 static void test_tcp_bound_device_local_delivery(void)
 {
-    struct net_socket *listener = net_socket_alloc(7, 1000);
-    struct net_socket *client = net_socket_alloc(7, 1000);
+    struct net_socket *listener = net_socket_alloc(NULL, 7, 1000);
+    struct net_socket *client = net_socket_alloc(NULL, 7, 1000);
     assert(listener && client);
     uint32_t index = 2;
     assert(!net_socket_bound_device(listener->handle, true, &index));
@@ -1129,8 +1135,8 @@ static void test_tcp_bound_device_local_delivery(void)
 
 static void test_tcp_matching_and_scope_isolation(void)
 {
-    struct net_socket *first = net_socket_alloc(7, 1000);
-    struct net_socket *second = net_socket_alloc(7, 1000);
+    struct net_socket *first = net_socket_alloc(NULL, 7, 1000);
+    struct net_socket *second = net_socket_alloc(NULL, 7, 1000);
     assert(first && second);
     first->state = second->state = RELIEFOS_NET_TCP_ESTABLISHED;
     first->local_ip = second->local_ip = 0x0a25000f;
@@ -1139,8 +1145,8 @@ static void test_tcp_matching_and_scope_isolation(void)
     first->remote_port = second->remote_port = 80;
     first->bound_ifindex = 2;
     second->bound_ifindex = 3;
-    assert(net_socket_match(2,0x0a250002,0x0a25000f,80,55052) == first);
-    assert(net_socket_match(3,0x0a250002,0x0a25000f,80,55052) == second);
+    assert(net_socket_match(NULL, 2,0x0a250002,0x0a25000f,80,55052) == first);
+    assert(net_socket_match(NULL, 3,0x0a250002,0x0a25000f,80,55052) == second);
     first->resolving_neighbor = true;
     unsigned before = sent_count;
     assert(net_send_tcp_socket(first,1,1,TCP_FLAG_ACK,NULL,0) == -LINUX_EAGAIN);
@@ -1148,7 +1154,7 @@ static void test_tcp_matching_and_scope_isolation(void)
     assert(sent_count == before);
     net_socket_clear(second);
     net_socket_clear(first);
-    first = net_socket_alloc(7,1000);
+    first = net_socket_alloc(NULL, 7,1000);
     assert(first && !net_socket_set_ipv6(first->handle,true));
     uint32_t index=2;
     assert(!net_socket_bound_device(first->handle,true,&index));
@@ -1158,12 +1164,242 @@ static void test_tcp_matching_and_scope_isolation(void)
     net_socket_clear(first);
 }
 
+
+/* Removing the creating scope from tuple lookup, deferred input or proc must
+ * break these exchanges even when both namespaces use identical four-tuples. */
+static void drain_tcp_loop(void)
+{
+    for (unsigned pass = 0; pass < 32 && net_tcp_loop_pending(); ++pass)
+        net_tcp_loop_service();
+    assert(!net_tcp_loop_pending());
+}
+
+static struct net_socket *open_scoped_tcp(struct net_namespace *ns)
+{
+    current_task.net_ns = ns;
+    struct reliefos_net_socket_open request = {
+        .domain = RELIEFOS_NET_AF_INET, .type = RELIEFOS_NET_SOCK_STREAM};
+    assert(!net_socket_open(&request, 7, 1000));
+    assert(request.status == RELIEFOS_NET_STATUS_OK);
+    net_socket_pin_fd(request.socket);
+    assert(net_socket_namespace(request.socket) == ns);
+    return net_socket_find(request.socket, 0, 1);
+}
+
+static void assert_tcp_proc_scope(struct net_namespace *ns, int present, int absent)
+{
+    current_task.net_ns = ns;
+    char text[4096] = {0}, identity[64];
+    struct text_stream stream = {.buffer = text, .capacity = sizeof(text) - 1};
+    assert(!net_proc_emit(&stream, "tcp"));
+    snprintf(identity, sizeof(identity), " %llu\n",
+             (unsigned long long)((2ULL << 60) | (uint32_t)present));
+    assert(strstr(text, identity));
+    snprintf(identity, sizeof(identity), " %llu\n",
+             (unsigned long long)((2ULL << 60) | (uint32_t)absent));
+    assert(!strstr(text, identity));
+}
+
+static void test_tcp_creating_network(void)
+{
+    int baseline = buffers;
+    struct task saved = current_task;
+    struct net_namespace *spaces[2];
+    struct net_socket *listeners[2], *clients[2], *children[2];
+    for (unsigned i = 0; i < 2; ++i) {
+        assert(!net_namespace_create(NULL, &spaces[i]));
+        assert(!net_interface_set_up(spaces[i], NET_IF_LOOPBACK, true));
+        listeners[i] = open_scoped_tcp(spaces[i]);
+        clients[i] = open_scoped_tcp(spaces[i]);
+        assert(!tcp_bind_port(listeners[i], 0x7f000001, 55100));
+        assert(!net_socket_listen_fd(listeners[i]->handle, 2));
+        assert(!tcp_bind_port(clients[i], 0x7f000001, 55101));
+        uint32_t physical = 2;
+        assert(net_socket_bound_device(clients[i]->handle, true, &physical) == -LINUX_ENODEV);
+    }
+    current_task.net_ns = NULL;
+    for (unsigned i = 0; i < 2; ++i) {
+        uint64_t references = spaces[i]->references;
+        assert(net_socket_connect_fd(clients[i]->handle, 0x7f000001, 55100, true) == -LINUX_EINPROGRESS);
+        assert(spaces[i]->references == references + 1); /* Queued SYN retains scope. */
+    }
+    drain_tcp_loop();
+    for (unsigned i = 0; i < 2; ++i) {
+        assert(clients[i]->state == RELIEFOS_NET_TCP_ESTABLISHED);
+        int handle = net_socket_accept_peek(listeners[i]->handle);
+        assert(handle > 0 && !net_socket_accept_commit(listeners[i]->handle, handle));
+        children[i] = net_socket_find(handle, 0, 1);
+        assert(net_socket_namespace(handle) == spaces[i]);
+        assert(spaces[i]->references == 4); /* Caller, listener, client and child. */
+    }
+    for (unsigned i = 0; i < 2; ++i) {
+        current_task.net_ns = spaces[1 - i];
+        struct task_file file = {.flags = TASK_FILE_FLAG_SOCKET_INET | RELIEFOS_O_NONBLOCK,
+                                 .aux = clients[i]->handle};
+        const char *payload = i ? "second" : "first";
+        assert(task_inet_write(&file, payload, 6) == 6);
+        net_tcp_service_sockets();
+        drain_tcp_loop();
+        assert(!children[1 - i]->rx_len);
+        file.aux = children[i]->handle;
+        char data[6];
+        assert(task_inet_read(&file, data, sizeof(data)) == 6);
+        assert(!memcmp(data, payload, 6));
+        drain_tcp_loop();
+        assert_tcp_proc_scope(spaces[i], children[i]->handle, children[1 - i]->handle);
+    }
+    uint8_t packet[40] = {0x45}, source_mac[6] = {2,9,8,7,6,5};
+    net_put_u32(packet + 12, 0x7f000001);
+    net_put_u32(packet + 16, 0x7f000001);
+    net_put_u16(packet + 20, 55100);
+    net_put_u16(packet + 22, 55101);
+    net_put_u32(packet + 24, clients[0]->remote_seq);
+    packet[32] = 0x50;
+    packet[33] = TCP_FLAG_RST;
+    net_put_u16(packet + 36, net_tcp_checksum(0x7f000001, 0x7f000001, packet + 20, 20));
+    net_handle_tcp_on(NULL, 2, packet, sizeof(packet), 20, 0x7f000001, source_mac, NULL);
+    /* Driver detach is initial ingress ownership, even for an equal ifindex. */
+    net_device_detached(NET_IF_LOOPBACK);
+    for (unsigned i = 0; i < 2; ++i) {
+        assert(clients[i]->state == RELIEFOS_NET_TCP_ESTABLISHED);
+        assert(!net_socket_error(clients[i]->handle, false));
+        net_socket_clear(children[i]);
+        net_socket_clear(clients[i]);
+        net_socket_clear(listeners[i]);
+        assert(spaces[i]->references == 1);
+        net_namespace_put(spaces[i]);
+    }
+    current_task = saved;
+    assert(buffers == baseline);
+    puts("PASS TCP creating-net IPv4 bind, handshake, accept, OFD data, proc, detach and queue references");
+}
+
+/* A queued frame must keep its namespace alive after both endpoints disappear,
+ * and a down-loopback drop must release that last queue ownership. */
+static void test_tcp_loopback_queue_lifetime(void)
+{
+    int baseline = buffers;
+    struct task saved = current_task;
+    struct net_namespace *ns;
+    assert(!net_namespace_create(NULL, &ns));
+    assert(!net_interface_set_up(ns, NET_IF_LOOPBACK, true));
+    struct net_socket *listener = open_scoped_tcp(ns);
+    struct net_socket *client = open_scoped_tcp(ns);
+    assert(!tcp_bind_port(listener, 0x7f000001, 55102));
+    assert(!net_socket_listen_fd(listener->handle, 1));
+    assert(net_socket_connect_fd(client->handle, 0x7f000001, 55102, true) == -LINUX_EINPROGRESS);
+    assert(ns->references == 4);
+    for (unsigned i = 1; i < 32; ++i)
+        assert(net_send_tcp_socket(client, 1, 1, TCP_FLAG_ACK, NULL, 0) >= 0);
+    assert(ns->references == 35);
+    assert(net_send_tcp_socket(client, 1, 1, TCP_FLAG_ACK, NULL, 0) == -LINUX_ENOBUFS);
+    assert(ns->references == 35);
+    net_socket_clear(client);
+    net_socket_clear(listener);
+    assert(ns->references == 33);
+    assert(!net_interface_set_up(ns, NET_IF_LOOPBACK, false));
+    net_namespace_put(ns);
+    current_task = saved;
+    drain_tcp_loop();
+    assert(buffers == baseline && !net_sockets);
+    puts("PASS TCP queued scope survives endpoints and queue-full failure and down-lo drop balance references");
+}
+
+static void test_tcp_legacy_scoped_connect(void)
+{
+    int baseline = buffers;
+    struct task saved = current_task;
+    struct net_namespace *ns;
+    assert(!net_namespace_create(NULL, &ns));
+    assert(!net_interface_set_up(ns, NET_IF_LOOPBACK, true));
+    struct net_socket *listener = open_scoped_tcp(ns);
+    struct net_socket *client = open_scoped_tcp(ns);
+    struct net_socket *hostname = open_scoped_tcp(ns);
+    assert(!tcp_bind_port(listener, 0x7f000001, 55103));
+    assert(!net_socket_listen_fd(listener->handle, 1));
+    current_task.net_ns = NULL;
+    fixture_nic_ready = false;
+    unsigned sends = sent_count, polls = network_poll_count;
+    struct reliefos_net_socket_connect request = {
+        .socket = hostname->handle, .host = "namespace.invalid", .port = 80, .timeout_ms = 10};
+    assert(!net_socket_connect(&request, 7));
+    assert(request.status == RELIEFOS_NET_STATUS_NO_ADDRESS);
+    assert(net_socket_error(hostname->handle, true) == LINUX_ENETUNREACH);
+    assert(sent_count == sends && network_poll_count == polls);
+    request = (struct reliefos_net_socket_connect){
+        .socket = client->handle, .host = "127.0.0.1", .port = 55103, .timeout_ms = 10};
+    assert(!net_socket_connect(&request, 7));
+    assert(request.status == RELIEFOS_NET_STATUS_OK);
+    assert(request.local_ip == 0x7f000001 && request.remote_ip == 0x7f000001);
+    assert(client->ifindex == NET_IF_LOOPBACK && sent_count == sends);
+    int child = net_socket_accept_peek(listener->handle);
+    assert(child > 0 && net_socket_namespace(child) == ns);
+    net_socket_clear(net_socket_find(child, 0, 1));
+    net_socket_clear(client);
+    net_socket_clear(hostname);
+    net_socket_clear(listener);
+    drain_tcp_loop();
+    assert(ns->references == 1);
+    fixture_nic_ready = true;
+    current_task = saved;
+    net_namespace_put(ns);
+    assert(buffers == baseline);
+    puts("PASS legacy TCP uses creating-net numeric routes and rejects hostname without global resolver/NIC setup");
+}
+
+static void test_tcp_namespace_failures_and_owner(void)
+{
+    int baseline = buffers;
+    struct task saved = current_task;
+    struct user_namespace *owner, *sibling;
+    assert(!user_namespace_create(&current_task, &owner));
+    assert(!user_namespace_create(&current_task, &sibling));
+    struct net_namespace *ns;
+    assert(!net_namespace_create(owner, &ns));
+    assert(!net_interface_set_up(ns, NET_IF_LOOPBACK, true));
+    int before_socket = buffers;
+    for (int fail = 0; fail < 3; ++fail) {
+        allocation_fail_after = fail;
+        assert(!net_socket_alloc(ns, 7, 1000));
+        allocation_fail_after = -1;
+        assert(ns->references == 1 && buffers == before_socket && !net_sockets);
+    }
+    current_task.user_ns = owner;
+    current_task.cap_effective = 1ULL << CAP_NET_BIND_SERVICE;
+    struct net_socket *allowed = open_scoped_tcp(ns);
+    struct net_socket *denied = open_scoped_tcp(ns);
+    struct net_socket *initial = open_scoped_tcp(NULL);
+    current_task.net_ns = NULL;
+    assert(!tcp_bind_port(allowed, 0x7f000001, 100));
+    assert(tcp_bind_port(initial, 0, 100) == -LINUX_EACCES);
+    current_task.user_ns = sibling;
+    assert(tcp_bind_port(denied, 0x7f000001, 101) == -LINUX_EACCES);
+    current_task.user_ns = owner;
+    current_task.cap_effective = 0;
+    assert(tcp_bind_port(denied, 0x7f000001, 101) == -LINUX_EACCES);
+    int handle = denied->handle;
+    net_socket_release_fd(handle);
+    assert(!net_socket_find(handle, 0, 1));
+    net_socket_release_fd(initial->handle);
+    net_socket_release_fd(allowed->handle);
+    assert(net_socket_find(allowed->handle, 0, 1)); /* Bound endpoint uses existing GC. */
+    now_ms += NET_SOCKET_CLOSE_HOLD_MS + 1;
+    net_socket_gc();
+    assert(!net_sockets && ns->references == 1 && buffers == before_socket);
+    net_namespace_put(ns);
+    current_task = saved;
+    user_namespace_put(owner);
+    user_namespace_put(sibling);
+    assert(buffers == baseline);
+    puts("PASS TCP owner CAP_NET_BIND_SERVICE, staged ENOMEM and release/GC references");
+}
+
 int main(void)
 {
     static struct net_interface test_interface = {.index=2, .up=true,
         .config={.local_ip=0x0a25000f,.subnet_mask=0xffffff00,.gateway_ip=0x0a250002}};
     interfaces = &test_interface;
-    struct net_socket *s = net_socket_alloc(7, 1000);
+    struct net_socket *s = net_socket_alloc(NULL, 7, 1000);
     bool interface_was_up = net_interface_up;
     assert(s);
     net_interface_up = true;
@@ -1223,9 +1459,9 @@ int main(void)
     net_socket_gc();
     assert(buffers == 0);
     allocation_failure = 1;
-    assert(net_socket_alloc(7, 1000) == NULL && buffers == 0);
+    assert(net_socket_alloc(NULL, 7, 1000) == NULL && buffers == 0);
     allocation_failure = 0;
-    s = net_socket_alloc(7, 1000);
+    s = net_socket_alloc(NULL, 7, 1000);
     assert(s && buffers == 3);
     net_socket_clear(s);
     assert(buffers == 0);
@@ -1244,6 +1480,10 @@ int main(void)
     test_tcp_peer_half_close_allows_reply();
     test_tcp_unacknowledged_fin_is_not_reclaimed();
     test_tcp_out_of_window_segment_cannot_ack_data();
+    test_tcp_creating_network();
+    test_tcp_loopback_queue_lifetime();
+    test_tcp_legacy_scoped_connect();
+    test_tcp_namespace_failures_and_owner();
     puts("[tcp-state] PASS socket lifetime, queued TCP, congestion/window flow, retransmit and partial ACK");
     return 0;
 }
@@ -1273,3 +1513,7 @@ void net_packet_input_on(uint32_t index, const void *frame, uint32_t length)
 int net_ipv6_link_changed_on(struct net_namespace *ns, uint32_t index, bool up) { (void)ns; (void)index; (void)up; return 0; }
 void net_ipv6_detached_on(struct net_namespace *ns, uint32_t index) { (void)ns; (void)index; }
 void netlink_ipv6_changed(struct net_namespace *ns) { (void)ns; }
+
+void net_udp_device_detached(struct net_namespace *ns, uint32_t index)
+{ assert(!ns); (void)index; }
+void net_packet_device_detached(uint32_t index) { (void)index; }

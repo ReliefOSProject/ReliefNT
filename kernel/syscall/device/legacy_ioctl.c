@@ -4,6 +4,7 @@ extern int64_t task_inotify_fionread(struct task *, const struct task_file *, ui
 #include <reliefnt/swap.h>
 #include <reliefnt/net_ipv6.h>
 #include <reliefnt/net_udp.h>
+#include <reliefnt/net_packet.h>
 #include <linux/if.h>
 #include <linux/socket.h>
 
@@ -353,7 +354,9 @@ int64_t syscall_legacy_ioctl(uint64_t number, uint64_t a0, uint64_t a1, uint64_t
         if (file && (file->flags & TASK_FILE_FLAG_SOCKET_INET) && task_inet_family(file) == AF_INET6 &&
             (a1 == SIOCSIFADDR || a1 == SIOCDIFADDR || a1 == SIOCADDRT || a1 == SIOCDELRT))
             return net_ipv6_interface_ioctl(file->kind == TASK_FILE_KIND_UDP ?
-                                             task_udp_namespace(file) : NULL, (uint32_t)a1, a2);
+                                             task_udp_namespace(file) :
+                                             file->kind == TASK_FILE_KIND_PACKET ? NULL :
+                                             net_socket_namespace((int32_t)file->aux), (uint32_t)a1, a2);
         if (file && (file->flags & TASK_FILE_FLAG_SOCKET_INET))
             return task_net_control(file, (uint32_t)a1, a2);
         if (file && (file->node.flags & STORAGE_NODE_FLAG_DEV_NODE) &&

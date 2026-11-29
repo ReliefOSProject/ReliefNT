@@ -149,9 +149,11 @@ struct net_arp_cache_entry {
  *
  * The receive and transmit storage is allocated with this object. The network
  * registry never relocates sockets; collection detaches both embedded wait
- * queues and the optional active-work queue before releasing the object.
+ * queues and the optional active-work queue before releasing the creation
+ * network reference and the object. Accepted children retain the listener's network.
  */
 struct net_socket {
+    struct net_namespace *net_ns;
     uint32_t used;
     bool fd_owned;
     bool shutdown_read;
@@ -965,7 +967,7 @@ int net_http_resolve_hosts(const char *host, uint32_t host_len,
                                   uint32_t *out_status);
 
 /**
- * @brief Allocate and register one dynamically backed TCP socket.
+ * @brief Register a dynamically backed TCP socket retaining the caller's network.
  * @param request Requested domain/type/protocol and output handle/status.
  * @param owner_pid Owning process identifier.
  * @param owner_uid Owning user identifier.
@@ -1036,8 +1038,9 @@ short net_socket_poll_fd(int32_t handle, uint32_t owner_pid, short events);
 void net_socket_pin_fd(int32_t handle);
 
 /**
- * @brief Release a socket's AF_INET file-description reference.
+ * @brief Close a socket description and immediately free an unbound closed endpoint.
  * @param handle Internal socket handle.
+ * Bound or protocol-active endpoints retain their network until normal collection.
  */
 void net_socket_release_fd(int32_t handle);
 
@@ -1139,10 +1142,11 @@ void net_handle_udp_on(uint32_t ifindex, const uint8_t *ip, uint32_t total_len,
 
 
 /** @brief Process TCP with a stable ingress device identity.
+ * @param ns Borrowed ingress network, NULL for the initial network.
  * @param ifindex Ingress. @param ip IP packet. @param total_len Bytes. @param ihl Header size.
  * @param src_ip Peer address. @param source_mac Peer MAC or NULL for loopback.
  * @param wait Optional synchronous waiter. */
-void net_handle_tcp_on(uint32_t ifindex, const uint8_t *ip, uint32_t total_len,
+void net_handle_tcp_on(struct net_namespace *ns, uint32_t ifindex, const uint8_t *ip, uint32_t total_len,
                         uint32_t ihl, uint32_t src_ip, const uint8_t *source_mac, struct net_tcp_wait *wait);
 /** @brief Create an incoming IPv4 child associated with its ingress link.
  * @param ifindex Ingress. @param listener Parent. @param source Peer. @param destination Local.

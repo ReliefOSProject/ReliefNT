@@ -1369,6 +1369,7 @@ void task_inet_release(struct task_file *file)
  * @note Linux SO_*TIMEO values are converted to scheduler ticks with ceiling
  * rounding. An all-zero timeval maps to an infinite wait; negative seconds map
  * to an immediate timeout and are reported by getsockopt as (0, 0).
+ * SO_BINDTODEVICE resolves and authorizes against the endpoint's creation network.
  */
 static int inet_socket_option(bool setting, int level, int option,
                               uint64_t address, uint64_t length, int32_t handle)
@@ -1377,7 +1378,7 @@ static int inet_socket_option(bool setting, int level, int option,
         uint32_t index = 0;
         int result = net_socket_bound_device(handle, false, &index);
         if (result < 0) return result;
-        result = net_interface_device_option(NULL, setting, address, length, &index);
+        result = net_interface_device_option(net_socket_namespace(handle), setting, address, length, &index);
         if (result < 0) return result;
         return setting ? net_socket_bound_device(handle, true, &index) : 0;
     }
@@ -1555,10 +1556,7 @@ static int64_t inet_socket_dispatch(uint64_t number, uint64_t a0, uint64_t a1,
             net_socket_pin_fd(request.socket);
             return fd;
         }
-        {
-            struct reliefos_net_socket_close close = {.socket = request.socket};
-            (void)net_socket_close(&close, task->pid);
-        }
+        net_socket_release_fd(request.socket);
         return fd;
     }
     file = task_file_for_io(task, (int)a0);

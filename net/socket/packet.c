@@ -766,7 +766,7 @@ void net_ipv6_socket_error_on(struct net_namespace *ns, uint32_t ifindex, const 
     if ((protocol == 6 || protocol == 17) && length >= 48) {
         uint16_t source_port = ((uint16_t)packet[40] << 8) | packet[41];
         uint16_t destination_port = ((uint16_t)packet[42] << 8) | packet[43];
-        if (protocol == 6 && !ns) net_tcp6_error_on(ifindex, &source, &destination, source_port, destination_port, error, mtu);
+        if (protocol == 6) net_tcp6_error_on(ns, ifindex, &source, &destination, source_port, destination_port, error, mtu);
         else if (protocol == 17) net_udp6_error_on(ns, ifindex, &source, &destination, source_port, destination_port, error, mtu);
     }
     if (ns) return;
@@ -807,7 +807,7 @@ static void net_raw6_proc_emit(struct text_stream *stream)
  * @param stream Caller-owned output slice. @param leaf Requested basename. */
 void net_ipv6_transport_proc_emit(struct text_stream *stream, const char *leaf)
 {
-    if (!__builtin_strcmp(leaf,"tcp6")) net_tcp6_proc_emit(stream);
+    if (!__builtin_strcmp(leaf,"tcp6")) net_tcp6_proc_emit(NULL, stream);
     else if (!__builtin_strcmp(leaf,"udp6")) net_udp6_proc_emit(NULL, stream);
     else if (!__builtin_strcmp(leaf,"raw6")) net_raw6_proc_emit(stream);
 }

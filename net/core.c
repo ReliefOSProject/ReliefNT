@@ -93,13 +93,13 @@ void net_device_attached(uint32_t ifindex)
     netlink_ipv6_changed(NULL);
 }
 
-/** @brief Retire sockets and discovery state belonging to one removed device.
+/** @brief Retire initial-network sockets and discovery state of a removed device.
  * @param ifindex Non-reused hardware interface index. Other interfaces retain
  * their addresses, routes, neighbors and connections. Execution ownership held. */
 void net_device_detached(uint32_t ifindex)
 {
     for (struct net_socket *s = net_sockets; s; s = s->registry_next) {
-        if (s->used && s->ifindex == ifindex) {
+        if (!s->net_ns && s->used && s->ifindex == ifindex) {
             s->error = LINUX_ENETDOWN;
             net_socket_mark_closed(s, RELIEFOS_NET_STATUS_NO_DEVICE);
         }

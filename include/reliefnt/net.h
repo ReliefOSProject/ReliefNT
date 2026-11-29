@@ -86,7 +86,7 @@ int net_ntp_sync(struct reliefos_time_sync *request);
  */
 int net_http_get(struct reliefos_net_http_get *request);
 /**
- * @brief Allocate a TCP socket and return its internal network handle in request.
+ * @brief Allocate a TCP socket retaining the caller's current network namespace.
  * @param request Requested family/type/protocol and output handle/status.
  * @param owner_pid Owning process identifier.
  * @param owner_uid Owning user identifier used for connection visibility.
@@ -95,10 +95,12 @@ int net_http_get(struct reliefos_net_http_get *request);
 int net_socket_open(struct reliefos_net_socket_open *request, uint32_t owner_pid,
                     uint32_t owner_uid);
 /**
- * @brief Resolve and connect the requested TCP socket, updating endpoint fields.
+ * @brief Connect through the creation network, updating endpoint fields.
  * @param request Socket handle, hostname/address, port, and output status/endpoints.
  * @param owner_pid Required socket owner process identifier.
  * @return Zero when the request was processed; inspect request->status for the result.
+ * Legacy hostname resolution uses the initial network's global resolver policy.
+ * A noninitial endpoint accepts numeric IPv4 targets through this entry point.
  */
 int net_socket_connect(struct reliefos_net_socket_connect *request, uint32_t owner_pid);
 /**
@@ -155,10 +157,18 @@ short net_socket_poll_fd(int32_t handle, uint32_t owner_pid, short events);
  */
 void net_socket_pin_fd(int32_t handle);
 /**
- * @brief Release an AF_INET file-description reference and permit later collection.
+ * @brief Close an AF_INET description, immediately releasing an unbound closed socket.
  * @param handle Internal socket handle.
+ * Bound or protocol-active endpoints retain their network until normal collection.
  */
 void net_socket_release_fd(int32_t handle);
+/** @brief Borrow a live TCP endpoint's creation network under execution ownership.
+ * @param handle Internal socket handle held by the caller's open description.
+ * @return Borrowed namespace, or NULL for the initial network or an unknown handle.
+ * The caller retains the socket lifetime across use and performs authorization
+ * against this network's user owner. No reference is transferred.
+ */
+struct net_namespace *net_socket_namespace(int32_t handle);
 /**
  * @brief Park a blocking stream writer until transmit queue space is available.
  * @param handle Internal socket handle.
@@ -270,8 +280,9 @@ struct text_stream;
 void net_tcp6_error(const struct in6_addr *source,const struct in6_addr *destination,
                     uint16_t source_port,uint16_t destination_port,int error,uint32_t mtu);
 /** @brief Render the live native IPv6 TCP registry.
+ * @param ns Borrowed network, NULL for the initial network.
  * @param stream Caller-owned proc output. */
-void net_tcp6_proc_emit(struct text_stream *stream);
+void net_tcp6_proc_emit(struct net_namespace *ns, struct text_stream *stream);
 /**
  * @brief Shut down a TCP socket direction and queue a FIN after pending writes.
  * @param handle Internal socket handle.
@@ -343,11 +354,12 @@ int net_ipv4_send_udp_on(struct net_namespace *ns, uint32_t ifindex, uint32_t so
                           uint16_t source_port, uint16_t destination_port, const void *data, uint32_t length);
 
 
-/** @brief Deliver a checked ICMPv6 error only to TCP state on the matching link.
+/** @brief Deliver a checked ICMPv6 error to TCP state in its network and link.
+ * @param ns Borrowed ingress network, NULL for the initial network.
  * @param ifindex Link or zero. @param source Local. @param destination Peer.
  * @param source_port Local port. @param destination_port Peer port.
  * @param error Positive errno. @param mtu Reported MTU. */
-void net_tcp6_error_on(uint32_t ifindex, const struct in6_addr *source,
+void net_tcp6_error_on(struct net_namespace *ns, uint32_t ifindex, const struct in6_addr *source,
                        const struct in6_addr *destination, uint16_t source_port,
                        uint16_t destination_port, int error, uint32_t mtu);
 

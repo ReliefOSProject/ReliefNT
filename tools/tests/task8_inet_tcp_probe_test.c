@@ -23,10 +23,42 @@ int task_udp_recv_staged(struct task_file *file,void *data,uint32_t length,uint3
 int task_packet_recv_staged(struct task_file *file,void *data,uint32_t length,uint32_t flags,void *source,uint32_t *source_length)
 { (void)file;(void)data;(void)length;(void)flags;(void)source;(void)source_length;abort(); }
 
+/* Drive the actual socket syscall rollback after endpoint creation. */
+int task_allocate_fd(struct task *task, int minimum, struct task_file **out)
+{
+    assert(task == &current_task && minimum == 0);
+    (void)out;
+    return -LINUX_EMFILE;
+}
+
+static void test_tcp_fd_creation_rollback(void)
+{
+    struct net_namespace *ns;
+    assert(!net_namespace_create(NULL, &ns));
+    current_task.net_ns = ns;
+    int baseline = buffers;
+    for (unsigned i = 0; i < 2; ++i) {
+        int family = i ? AF_INET6 : AF_INET;
+        assert(syscall_socket_dispatch(__NR_socket, family, SOCK_STREAM, 0, 0, 0, 0) == -LINUX_EMFILE);
+        assert(buffers == baseline && !net_sockets && ns->references == 1);
+        for (int failure = 0; failure < 3; ++failure) {
+            allocation_fail_after = failure;
+            assert(syscall_socket_dispatch(__NR_socket, family, SOCK_STREAM, 0, 0, 0, 0) == -LINUX_ENOMEM);
+            allocation_fail_after = -1;
+            assert(buffers == baseline && !net_sockets && ns->references == 1);
+        }
+    }
+    current_task.net_ns = NULL;
+    net_namespace_put(ns);
+    assert(!buffers);
+    puts("PASS TCP IPv4/IPv6 syscall ENOMEM and EMFILE immediately restore references, buffers and registry");
+}
+
 int main(void)
 {
     current_task.kind=TASK_KIND_USER;current_task.pid=7;
-    struct net_socket *socket=net_socket_alloc(7,1000);assert(socket);
+    test_tcp_fd_creation_rollback();
+    struct net_socket *socket=net_socket_alloc(NULL, 7,1000);assert(socket);
     socket->state=RELIEFOS_NET_TCP_ESTABLISHED;
     struct task_file *file=&tcp_file;
     *file=(struct task_file){.flags=TASK_FILE_FLAG_SOCKET|TASK_FILE_FLAG_SOCKET_INET|RELIEFOS_O_NONBLOCK,
