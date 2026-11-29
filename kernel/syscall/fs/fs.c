@@ -65,6 +65,7 @@ int syscall_fs_owns(uint64_t number)
     case LINUX_SYS_FLOCK:
     case LINUX_SYS_MOUNT:
     case LINUX_SYS_UMOUNT2:
+    case __NR_fsopen: case __NR_fsconfig: case __NR_fsmount: case __NR_move_mount:
         return 1;
     default:
         return 0;

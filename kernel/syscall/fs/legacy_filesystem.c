@@ -98,7 +98,8 @@ int64_t syscall_legacy_filesystem(uint64_t number, uint64_t a0, uint64_t a1, uin
         return old;
     }
 
-    if(number==LINUX_SYS_MOUNT || number==LINUX_SYS_UMOUNT2) {
+    if(number==LINUX_SYS_MOUNT || number==LINUX_SYS_UMOUNT2 ||
+       number==__NR_fsopen || number==__NR_fsconfig || number==__NR_fsmount || number==__NR_move_mount) {
         struct task *task=sched_current_task();
         return syscall_mount_control(task_lookup_namespace(task),task,number,a0,a1,a2,a3,a4);
     }

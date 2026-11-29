@@ -303,6 +303,13 @@ static int tmpfs_parse_options(const char *options, struct tmpfs_options *parsed
     return 0;
 }
 
+/** @copydoc tmpfs_validate_options */
+int tmpfs_validate_options(const char *options)
+{
+    struct tmpfs_options candidate = {0};
+    return tmpfs_parse_options(options, &candidate);
+}
+
 /** @brief Validate or commit quota changes without reinitializing root metadata.
  * @param fs Live execution-owned filesystem.
  * @param options Optional Linux tmpfs mount data.

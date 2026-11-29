@@ -1395,6 +1395,21 @@ int64_t syscall_sync_object(struct vfs_namespace *ns,struct task *task,uint64_t 
 int64_t syscall_mount_control(struct vfs_namespace *ns,struct task *task,uint64_t number,
                                  uint64_t a0,uint64_t a1,uint64_t a2,uint64_t a3,uint64_t a4);
 
+/** @brief Execute an admitted Linux filesystem-context or mount-fd operation.
+ * @param ns Retained caller namespace. @param task Authorized calling task.
+ * @param number Native syscall number. @param a0 First ABI argument.
+ * @param a1 Second ABI argument. @param a2 Third ABI argument.
+ * @param a3 Fourth ABI argument. @param a4 Fifth ABI argument.
+ * @return Descriptor, zero, negative errno or internal retry status.
+ */
+int64_t syscall_new_mount_control(struct vfs_namespace *ns,struct task *task,uint64_t number,
+                                  uint64_t a0,uint64_t a1,uint64_t a2,uint64_t a3,uint64_t a4);
+
+/** @brief Release the filesystem context owned by a final open-file description.
+ * @param context Owned context, nullable. Releases its retained filesystem root.
+ */
+void syscall_fs_context_release(void *context);
+
 /** @brief Open a pathname against the actual task root/cwd/dirfd objects.
  * @param ns Borrowed system namespace under execution ownership.
  * @param task Borrowed current task and descriptor table.

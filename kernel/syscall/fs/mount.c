@@ -220,6 +220,8 @@ int64_t syscall_mount_control(struct vfs_namespace *ns,struct task *task,uint64_
 {
     if(!task || !(task->cap_effective&(1ULL<<CAP_SYS_ADMIN)))return -RELIEFOS_EPERM;
     if(!ns)return -RELIEFOS_ENOENT;
+    if(number==__NR_fsopen || number==__NR_fsconfig || number==__NR_fsmount || number==__NR_move_mount)
+        return syscall_new_mount_control(ns,task,number,a0,a1,a2,a3,a4);
     if(number==LINUX_SYS_UMOUNT2)return mount_unmount(ns,task,a0,(uint32_t)a1);
     if(number!=LINUX_SYS_MOUNT)return -RELIEFOS_ENOSYS;
     if((a3&MS_MGC_MSK)==MS_MGC_VAL)a3&=~MS_MGC_MSK;

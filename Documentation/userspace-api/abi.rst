@@ -100,6 +100,26 @@ dup、fork 和文件映射持有的同一打开文件描述也会延续这项限
 与目标必须同为目录或同为非目录，不匹配返回 ``EINVAL``。卸载后目标重新显示
 被覆盖的原对象；原 inode、挂载 ID 和访问策略在移动期间保持不变。
 
+文件系统上下文和游离挂载
+========================
+
+``fsopen("tmpfs", FSOPEN_CLOEXEC)`` 创建文件系统上下文。调用者需要有效的
+``CAP_SYS_ADMIN``。``fsconfig`` 的 ``FSCONFIG_SET_STRING`` 接受现有 tmpfs
+选项，包括 ``size``、``nr_blocks``、``nr_inodes``、``mode``、``uid`` 和
+``gid``。``FSCONFIG_SET_FLAG`` 接受 ``ro`` 和 ``rw``。
+``FSCONFIG_CMD_CREATE`` 使用已设置选项创建文件系统，创建失败可重试。
+上下文由打开文件描述持有，dup 或 fork 后共享，最后一个引用释放时清理。
+
+``fsmount`` 返回指向游离挂载根的 ``O_PATH`` 描述符，支持 ``FSMOUNT_CLOEXEC``
+以及只读、nosuid、nodev、noexec 和 atime 属性。可通过该描述符相对访问文件，
+也可通过 ``/proc/self/fd`` 重新打开目录。成功后，上下文可使用 ``fsconfig``
+设置新选项并通过 ``FSCONFIG_CMD_RECONFIGURE`` 更新共享文件系统。配置失败时
+待处理选项保留，关闭阻止只读转换的写入描述符后可重试。
+
+``move_mount`` 将持有的挂载根接入目标，支持来源和目标的空路径及符号链接标志。
+目标所在挂载为共享挂载时，附着遵循既有传播规则。``MOUNT_ATTR_NOSYMFOLLOW``
+和 ``MOVE_MOUNT_BENEATH`` 返回 ``EINVAL``，调用方可使用对应的兼容回退。
+
 statx 挂载标识和根属性
 ======================
 

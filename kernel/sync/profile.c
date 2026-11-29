@@ -268,6 +268,7 @@ uint32_t lock_profile_syscall_scope(uint64_t number)
     case LINUX_SYS_CHOWN: case LINUX_SYS_FCHOWN: case LINUX_SYS_LCHOWN: case LINUX_SYS_FCHOWNAT:
     case LINUX_SYS_UTIME: case LINUX_SYS_UTIMES: case LINUX_SYS_FUTIMESAT: case LINUX_SYS_UTIMENSAT:
     case LINUX_SYS_MOUNT: case LINUX_SYS_UMOUNT2:
+    case __NR_fsopen: case __NR_fsconfig: case __NR_fsmount: case __NR_move_mount:
         return LOCK_SCOPE_SYSCALL_IO;
     case LINUX_SYS_CLONE: case LINUX_SYS_CLONE3: case LINUX_SYS_FORK: case LINUX_SYS_VFORK:
     case LINUX_SYS_EXECVE: case LINUX_SYS_EXECVEAT: case LINUX_SYS_EXIT: case LINUX_SYS_EXIT_GROUP:

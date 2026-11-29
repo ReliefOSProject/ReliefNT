@@ -443,6 +443,15 @@ static int vfs_bind_clone(const struct vfs_path *view,const struct vfs_path *bac
     return rc;
 }
 
+/** @copydoc vfs_mount_clone_root */
+int vfs_mount_clone_root(const struct vfs_path *root,struct vfs_mount **out)
+{
+    if(!out)return -EINVAL;
+    *out=NULL;
+    if(!vfs_path_valid(root) || root->dentry!=root->mount->root)return -EINVAL;
+    return vfs_bind_clone(root,root,false,out);
+}
+
 struct vfs_mount_batch {
     struct vfs_mount *pending;
     uint64_t next_id,next_peer_id;
@@ -862,6 +871,16 @@ int vfs_mount_attach(struct vfs_namespace *ns,struct vfs_mount *mount,const stru
     rc=vfs_finish_mount_batch(NULL,&batch,rc);
     if(rc){mount->id=old_id;mount->peer_group=old_group;}
     return rc;
+}
+
+/** @copydoc vfs_mount_attach_path */
+int vfs_mount_attach_path(struct vfs_namespace *ns,const struct vfs_path *source,
+                          const struct vfs_path *target)
+{
+    if(!vfs_path_valid(source) || source->dentry!=source->mount->root)return -EINVAL;
+    if(source->mount->ns)return vfs_mount_move(ns,source,target);
+    if(!source->mount->exposed_detached || source->mount->lazy_detached)return -EINVAL;
+    return vfs_mount_attach(ns,source->mount,target);
 }
 
 /** @brief Publish a bind and all its downstream copies atomically.

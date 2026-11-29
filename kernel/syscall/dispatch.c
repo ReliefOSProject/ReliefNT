@@ -751,9 +751,9 @@ int64_t syscall_dispatch_regs_legacy(uint64_t number, uint64_t a0, uint64_t a1, 
             number==LINUX_SYS_RENAME ? LINUX_AT_FDCWD : (int32_t)a2,
             number==LINUX_SYS_RENAME ? a1 : a3,
             number==LINUX_SYS_RENAMEAT2 ? (uint32_t)a4 : 0);
-    if (number == LINUX_SYS_MOUNT)
-        return syscall_legacy_filesystem(number, a0, a1, a2, a3, a4, a5);
-    if (number == LINUX_SYS_UMOUNT2)
+    if (number == LINUX_SYS_MOUNT || number == LINUX_SYS_UMOUNT2 ||
+        number == __NR_fsopen || number == __NR_fsconfig ||
+        number == __NR_fsmount || number == __NR_move_mount)
         return syscall_legacy_filesystem(number, a0, a1, a2, a3, a4, a5);
     if (number == LINUX_SYS_GETPID || number == LINUX_SYS_GETPPID ||
         number == LINUX_SYS_SETPGID || number == LINUX_SYS_GETPGRP ||

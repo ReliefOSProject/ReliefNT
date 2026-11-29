@@ -169,6 +169,7 @@ struct task_file {
 #define TASK_FILE_KIND_INOTIFY 5u
 #define TASK_FILE_KIND_DRM_SYNC 6u /* aux: OFD-owned Linux sync_file. */
 #define TASK_FILE_KIND_PIDFD 7u   /* aux: owned task_identity, aux2: identity inode. */
+#define TASK_FILE_KIND_FS_CONTEXT 8u /* aux: OFD-owned filesystem configuration. */
 
 static inline struct task_file *task_file_description(struct task_file *file)
 {

@@ -622,6 +622,22 @@ int vfs_namespace_root(const struct vfs_namespace *ns,struct vfs_path *out);
  * Execution ownership is required; no allocation or I/O is performed.
  */
 int vfs_mount_detached_root(struct vfs_mount *mount,struct vfs_path *out);
+/** @brief Clone a held filesystem root into an unpublished attachment.
+ * @param root Retained root of the source filesystem.
+ * @param out Receives one owned detached mount, or NULL on failure.
+ * @return Zero or negative allocation/provider/type errno. The clone pins the
+ * original filesystem and may acquire an independent attachment policy.
+ */
+int vfs_mount_clone_root(const struct vfs_path *root,struct vfs_mount **out);
+/** @brief Attach an unpublished held root or move an attached mount root.
+ * @param ns Execution-owned destination namespace.
+ * @param source Retained source root, attached or exposed and unpublished.
+ * @param target Retained destination in the namespace.
+ * @return Zero or negative type/state/topology/provider errno; failure leaves
+ * both graphs unchanged. Interior dentries are rejected.
+ */
+int vfs_mount_attach_path(struct vfs_namespace *ns,const struct vfs_path *source,
+                          const struct vfs_path *target);
 /** @brief Attach an unpublished mount and propagate to eligible peers and slaves.
  * @param ns Origin namespace under execution ownership.
  * @param mount Unpublished mount; caller retains its own handle.

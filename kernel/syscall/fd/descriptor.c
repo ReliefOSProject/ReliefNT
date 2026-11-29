@@ -13,6 +13,8 @@ extern void memory_wait_cancel(struct task *) __attribute__((weak));
 
 /* Standalone descriptor fixtures may omit the inotify core. */
 extern void fsnotify_put(struct fsnotify_instance *) __attribute__((weak));
+/* Standalone descriptor fixtures may omit the filesystem context implementation. */
+extern void syscall_fs_context_release(void *) __attribute__((weak));
 
 static uint64_t proc_files;
 
@@ -107,6 +109,8 @@ int clear_task_file_result(struct task_file *file)
         fsnotify_put((struct fsnotify_instance *)(uintptr_t)file->aux);
     if (file->kind == TASK_FILE_KIND_PIDFD)
         sched_task_pidfd_put((struct task_identity *)(uintptr_t)file->aux);
+    if (file->kind == TASK_FILE_KIND_FS_CONTEXT && file->aux && syscall_fs_context_release)
+        syscall_fs_context_release((void *)(uintptr_t)file->aux);
     if ((file->flags & TASK_FILE_FLAG_DEV_NODE) &&
         (file->node.first_cluster == STORAGE_DEV_KIND_KEYBOARD ||
          file->node.first_cluster == STORAGE_DEV_KIND_MOUSE) &&

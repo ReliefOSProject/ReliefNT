@@ -57,6 +57,7 @@ static bool lookup_path_call(uint64_t number)
     case __NR_access: case __NR_faccessat: case __NR_faccessat2:
     case __NR_utime: case __NR_utimes: case __NR_futimesat: case __NR_utimensat:
     case __NR_mknod: case __NR_mknodat: case __NR_mount: case __NR_umount2:
+    case __NR_fsopen: case __NR_fsconfig: case __NR_fsmount: case __NR_move_mount:
     case __NR_statfs: case __NR_fstatfs: case __NR_execve: case __NR_execveat:
     case __NR_bind: case __NR_connect: case __NR_sendto: case __NR_sendmsg: case __NR_sendmmsg:
     case __NR_ppoll:

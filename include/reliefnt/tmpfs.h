@@ -11,6 +11,11 @@ struct tmpfs_super;
 uint64_t tmpfs_lookup_generation(const struct tmpfs_super *fs);
 int tmpfs_new(uint32_t volume, uint64_t flags, const char *options, uint32_t uid, uint32_t gid,
               struct tmpfs_super **out);
+/** @brief Validate tmpfs option syntax without creating or changing a filesystem.
+ * @param options Borrowed comma-separated option string, nullable.
+ * @return Zero or negative option errno. No allocation or state change occurs.
+ */
+int tmpfs_validate_options(const char *options);
 /** @brief Validate or apply Linux tmpfs quota reconfiguration atomically.
  * @param fs Live filesystem under execution ownership. @param options Mount data.
  * @param apply Commit quotas when true, validate without mutation when false.

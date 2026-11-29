@@ -2500,6 +2500,98 @@ static int64_t scoped_mount_call(struct vfs_namespace *ns,struct task *task,uint
     return rc;
 }
 
+/** @brief Exercise the detached tmpfs lifecycle used by systemd credentials. */
+static void runtime_new_mount_api(struct vfs_namespace *ns,const struct vfs_path *root,
+                                  struct tmpfs_super *fs)
+{
+    struct {
+        char type[8],other_type[8],inodes[16],size[8],mode[8],noswap[8],ro[4];
+        char count[8],bytes[16],permissions[8],target[32],empty[1],dot[2],credential[16];
+    } user={"tmpfs","ramfs","nr_inodes","size","mode","noswap","ro",
+            "1024","1048576","0700","/new-mount-api","",".","credential"};
+    struct task actor={.pid=906,.fsuid=1000,.fsgid=1000,.cap_effective=1ULL<<CAP_SYS_ADMIN};
+    sched_task_limits(&actor)->nofile.rlim_cur=32;
+    vfs_path_get(root,&actor.fs_paths.root);vfs_path_get(root,&actor.fs_paths.cwd);
+    lookup_user_base=(uintptr_t)&user;lookup_user_bytes=sizeof(user);
+    assert(!tmpfs_create(fs,user.target,LINUX_S_IFDIR|0755,NULL,NULL));
+
+    assert(scoped_mount_call(ns,&actor,__NR_fsopen,(uintptr_t)user.other_type,0,0,0,0)==-ENODEV);
+    assert(scoped_mount_call(ns,&actor,__NR_fsopen,(uintptr_t)user.type,2,0,0,0)==-EINVAL);
+    assert(scoped_mount_call(ns,&actor,__NR_fsconfig,31,6,0,0,0)==-EBADF);
+    actor.cap_effective=0;
+    assert(scoped_mount_call(ns,&actor,__NR_fsopen,(uintptr_t)user.type,0,0,0,0)==-EPERM);
+    actor.cap_effective=1ULL<<CAP_SYS_ADMIN;
+
+    /* A pending syscall retains its context when the descriptor is reused. */
+    int context=scoped_mount_call(ns,&actor,__NR_fsopen,(uintptr_t)user.type,1,0,0,0);
+    assert(context>=0);
+    assert(task_descriptor_for_fd(&actor,context)->fd_flags & RELIEFOS_FD_CLOEXEC);
+    int duplicate=task_duplicate_file_fd(&actor,context,0,0);
+    assert(duplicate>=0);
+    struct task_file *pin=task_file_get(task_file_for_fd(&actor,context));
+    assert(pin);
+    actor.syscall_fd=context;actor.syscall_file=pin;actor.syscall_file_number=__NR_fsconfig;
+    task_discard_file_fd(&actor,context);
+    int replacement=scoped_mount_call(ns,&actor,__NR_fsopen,(uintptr_t)user.type,0,0,0,0);
+    assert(replacement==context && task_file_for_fd(&actor,replacement)!=pin);
+    assert(task_file_for_fd(&actor,duplicate)==pin);
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,1,(uintptr_t)user.inodes,(uintptr_t)user.count,0));
+    actor.syscall_file=NULL;task_file_put(pin);
+    task_discard_file_fd(&actor,replacement);
+    context=duplicate;
+    assert(scoped_mount_call(ns,&actor,__NR_fsmount,context,0,0,0,0)==-EINVAL);
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,1,(uintptr_t)user.size,(uintptr_t)user.bytes,0));
+    assert(scoped_mount_call(ns,&actor,__NR_fsconfig,context,0,(uintptr_t)user.noswap,0,0)==-EINVAL);
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,1,(uintptr_t)user.mode,(uintptr_t)user.permissions,0));
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,6,0,0,0));
+    assert(scoped_mount_call(ns,&actor,__NR_fsconfig,context,6,0,0,0)==-EBUSY);
+    test_fail_heap_after=0;
+    assert(scoped_mount_call(ns,&actor,__NR_fsmount,context,1,0x0e,0,0)==-ENOMEM);
+    test_fail_heap_after=-1;
+    sched_task_limits(&actor)->nofile.rlim_cur=0;
+    assert(scoped_mount_call(ns,&actor,__NR_fsmount,context,1,0x0e,0,0)==-EMFILE);
+    sched_task_limits(&actor)->nofile.rlim_cur=32;
+    /* NOSYMFOLLOW is optional and systemd retries after EINVAL. */
+    assert(scoped_mount_call(ns,&actor,__NR_fsmount,context,1,0x20000e,0,0)==-EINVAL);
+    int mountfd=scoped_mount_call(ns,&actor,__NR_fsmount,context,1,0x0e,0,0);
+    assert(mountfd>=0);
+    struct task_file *mount_file=task_file_for_fd(&actor,mountfd);
+    assert(mount_file && vfs_path_node(&mount_file->path_ref));
+    assert((vfs_path_mount_flags(&mount_file->path_ref)&(MS_NODEV|MS_NOSUID|MS_NOEXEC))==
+           (MS_NODEV|MS_NOSUID|MS_NOEXEC));
+    int reopened=syscall_open_object(ns,&actor,mountfd,(uintptr_t)user.dot,LINUX_O_DIRECTORY,0);
+    assert(reopened>=0);
+    assert(vfs_path_equal(&task_file_for_fd(&actor,reopened)->path_ref,&mount_file->path_ref));
+    struct vfs_path file={0};struct reliefos_permissions mode={0600,1000,1000};uint32_t done=0;
+    assert(!vfs_path_new_file(&mount_file->path_ref,"credential",&mode,&file));
+    assert(!vfs_path_write(&file,0,"secret",6,&done) && done==6);
+    task_discard_file_fd(&actor,reopened);
+    int writer=syscall_open_object(ns,&actor,mountfd,(uintptr_t)user.credential,LINUX_O_RDWR,0);
+    assert(writer>=0);
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,0,(uintptr_t)user.ro,0,0));
+    assert(scoped_mount_call(ns,&actor,__NR_fsconfig,context,7,0,0,0)==-EBUSY);
+    assert(!vfs_path_write(&file,0,"s",1,&done));
+    task_discard_file_fd(&actor,writer);
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,7,0,0,0));
+    assert(vfs_path_write(&file,0,"x",1,&done)==-EROFS);
+    assert(scoped_mount_call(ns,&actor,__NR_move_mount,mountfd,(uintptr_t)user.empty,
+        (uint32_t)LINUX_AT_FDCWD,(uintptr_t)user.target,0x204)==-EINVAL);
+    assert(!scoped_mount_call(ns,&actor,__NR_move_mount,mountfd,(uintptr_t)user.empty,
+        (uint32_t)LINUX_AT_FDCWD,(uintptr_t)user.target,4));
+    struct vfs_path attached={0},found={0};
+    assert(!vfs_path_lookup(ns,root,root,user.target,0,&attached));
+    assert(vfs_path_equal(&attached,&mount_file->path_ref));
+    assert(!vfs_path_lookup(ns,root,&attached,"credential",0,&found));
+    char text[8];assert(!vfs_path_read(&found,0,text,sizeof(text),&done) && done==6 && !memcmp(text,"secret",6));
+    vfs_path_put(&found);vfs_path_put(&file);
+    task_discard_file_fd(&actor,context);task_discard_file_fd(&actor,mountfd);
+    assert(!vfs_mount_unmount(ns,&attached));vfs_path_put(&attached);
+    assert(!tmpfs_unlink(fs,user.target,true));
+    vfs_path_put(&actor.fs_paths.root);vfs_path_put(&actor.fs_paths.cwd);
+    lookup_user_base=lookup_user_bytes=0;
+    puts("PASS new mount API: FD reuse, failed publication, readonly retry, reopen and attach");
+}
+
 /** @brief Read a generated cgroup control by its retained inode and check exact bytes. */
 static void cgroup_check_text(const struct vfs_path *directory,const char *name,const char *expected)
 {
@@ -4240,6 +4332,7 @@ int main(int argc,char **argv)
     runtime_mount_objects(&ns,&root,fs);
     runtime_failed_teardown();
     runtime_detached_mount(&ns,&root);
+    runtime_new_mount_api(&ns,&root,fs);
     runtime_attachment_policies(&ns,&root);
     runtime_mount_syscalls(&ns,&root,fs);
     runtime_file_bind(&ns,&root,fs);
