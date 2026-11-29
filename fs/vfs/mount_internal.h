@@ -51,6 +51,12 @@ struct vfs_mount {
  * publication or snapshot never advances this cursor.
  */
 uint64_t vfs_mount_next_id(void);
+/** @brief Discard an unpublished boot graph under exclusive execution.
+ * @param ns Builder-owned initial namespace, without external users.
+ * Drops graph-owned paths and attempts final backend teardown immediately;
+ * only a failed finish is deferred. Not for published namespace removal.
+ */
+void vfs_namespace_abort_bootstrap(struct vfs_namespace *ns);
 /** @brief Read the VFS-wide peer group ID cursor under execution ownership.
  * @return Next unassigned peer group, or zero after exhaustion. Only a
  * successful propagation change or mount transaction advances it.

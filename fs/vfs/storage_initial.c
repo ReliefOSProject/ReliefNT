@@ -75,8 +75,10 @@ static int storage_initial_shm(struct storage_volume **created)
  * are all published, or negative errno after complete assembly rollback. A
  * failed constructor/attachment never publishes a partial system namespace.
  * The caller owns exclusive boot execution; no graph/module lock spans I/O.
- * Reserved ESP identity and ready optical instances define initial roles;
- * no stored mount-path label participates in selection or routing.
+ * Reserved ESP identity and ready optical instances define initial roles.
+ * Skip optical attachments when their mountpoint parent is absent; the
+ * discovered instance remains available for an explicit mount. No stored
+ * mount-path label participates in selection or routing.
  */
 int storage_namespace_bootstrap(void)
 {
@@ -84,28 +86,34 @@ int storage_namespace_bootstrap(void)
     if(!g_volumes[0].ready)return -ENODEV;
     struct storage_volume *created=NULL;int rc=storage_initial_shm(&created);if(rc)return rc;
     struct vfs_boot_mount mounts[STORAGE_MAX_VOLUMES+3]={
-        {"/dev",storage_initial_devfs,NULL,false},
-        {"/proc",storage_initial_procfs,NULL,false},
-        {"/sys",storage_initial_sysfs,NULL,false}
+        {.target="/dev",.create=storage_initial_devfs},
+        {.target="/proc",.create=storage_initial_procfs},
+        {.target="/sys",.create=storage_initial_sysfs}
     };
     size_t count=3;uint32_t optical_count=0;
     char optical_targets[STORAGE_MAX_VOLUMES][32];
     if(g_volumes[STORAGE_VOLUME_BOOT].ready)
-        mounts[count++]=(struct vfs_boot_mount){"/boot",storage_initial_volume,&g_volumes[STORAGE_VOLUME_BOOT],false};
+        mounts[count++]=(struct vfs_boot_mount){.target="/boot",.create=storage_initial_volume,
+            .context=&g_volumes[STORAGE_VOLUME_BOOT]};
     for(uint32_t i=STORAGE_VOLUME_DYNAMIC_FIRST;i<STORAGE_MAX_VOLUMES;++i) {
         if(!g_volumes[i].ready || g_volumes[i].filesystem!=STORAGE_FILESYSTEM_ISO9660)continue;
         storage_format_u32(optical_targets[optical_count],sizeof(optical_targets[0]),"/media/cdrom",optical_count,-1);
-        mounts[count++]=(struct vfs_boot_mount){optical_targets[optical_count],storage_initial_volume,&g_volumes[i],true};
+        mounts[count++]=(struct vfs_boot_mount){.target=optical_targets[optical_count],
+            .create=storage_initial_volume,.context=&g_volumes[i],
+            .create_directory=true,.skip_missing_target=true};
         ++optical_count;
     }
-    mounts[count++]=(struct vfs_boot_mount){"/dev/shm",storage_initial_volume,created,false};
+    mounts[count++]=(struct vfs_boot_mount){.target="/dev/shm",.create=storage_initial_volume,.context=created};
     rc=vfs_system_bootstrap(storage_initial_root,&g_volumes[0],mounts,count);
     if(rc && created) {
         /* Assembly retired every owned path before returning an error. Refuse
          * destructive cleanup if a provider violated that lifetime contract. */
-        if(storage_inode_volume_busy(created->volume_id))return -EBUSY;
-        tmpfs_destroy(created->tmpfs);*created=(struct storage_volume){0};
-        storage_cache_invalidate();
+        if(storage_inode_volume_busy(created->volume_id))
+            console_error("[vfs] retained boot shm volume=%u after failed assembly\n",created->volume_id);
+        else {
+            tmpfs_destroy(created->tmpfs);*created=(struct storage_volume){0};
+            storage_cache_invalidate();
+        }
     }
     return rc;
 }

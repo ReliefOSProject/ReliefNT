@@ -452,8 +452,11 @@ int storage_read_iso_blocks(uint64_t lba,uint32_t blocks,void *buffer)
     if(offset>iso_image_size || length>iso_image_size-offset)return -5;
     memcpy(buffer,iso_image+offset,length);return 0;
 }
-/* Exercise the production initial attachment with the real optical parser.
- * The image owns /media but deliberately has no numbered optical directory. */
+/** @brief Exercise real ISO9660 boot attachments with and without /media.
+ * @return None. Boot without /media neither creates that directory nor mounts
+ * the disc. With /media present, bootstrap creates and covers the numbered
+ * target, exposing the exact read-only payload. Restores all fixture volumes.
+ */
 static void initial_optical_namespace(void)
 {
     assert(!storage_inode_purge_volume(0));
@@ -467,12 +470,23 @@ static void initial_optical_namespace(void)
         g_volumes[slot]=(struct storage_volume){.volume_id=slot,.kind=STORAGE_VOLUME_ANONYMOUS,
             .ready=true,.filesystem=STORAGE_FILESYSTEM_TMPFS,.fs_ops=&storage_tmpfs_ops,.tmpfs=fs};
     }
-    const char *directories[]={"/dev","/proc","/sys","/media"};
+    const char *directories[]={"/dev","/proc","/sys"};
+    struct tmpfs_super *fs=g_volumes[0].tmpfs;
     for(size_t i=0;i<sizeof(directories)/sizeof(directories[0]);++i)
-        assert(!tmpfs_create(g_volumes[0].tmpfs,directories[i],LINUX_S_IFDIR|0755,NULL,NULL));
+        assert(!tmpfs_create(fs,directories[i],LINUX_S_IFDIR|0755,NULL,NULL));
+    assert(!storage_namespace_bootstrap());
+    struct vfs_namespace *without_media=vfs_system_namespace();assert(without_media);
+    struct vfs_path root={0},node={0};assert(!vfs_namespace_root(without_media,&root));
+    assert(!vfs_path_lookup(without_media,&root,&root,"/dev/shm",0,&node));
+    vfs_path_put(&node);vfs_path_put(&root);
+    assert(tmpfs_lookup(fs,"/media",&(struct storage_node){0})==-ENOENT);
+    assert(g_volumes[3].ready && !g_volumes[3].vfs_mounts);
+    assert(!vfs_namespace_destroy(without_media));
+
+    assert(!tmpfs_create(fs,"/media",LINUX_S_IFDIR|0755,NULL,NULL));
     assert(!storage_namespace_bootstrap());
     struct vfs_namespace *ns=vfs_system_namespace();assert(ns);
-    struct vfs_path root={0},optical={0};assert(!vfs_namespace_root(ns,&root));
+    struct vfs_path optical={0};assert(!vfs_namespace_root(ns,&root));
     assert(!vfs_path_lookup(ns,&root,&root,"/media/cdrom0",0,&optical));
     assert(vfs_path_context(&optical)==&g_volumes[3]);
     assert(vfs_path_mount_flags(&optical)&MS_RDONLY);
@@ -486,7 +500,7 @@ static void initial_optical_namespace(void)
         if(g_volumes[slot].tmpfs)tmpfs_destroy(g_volumes[slot].tmpfs);
         g_volumes[slot]=(struct storage_volume){0};
     }
-    puts("PASS initial optical attachment: real ISO, absent numbered target, explicit role and readonly exact payload");
+    puts("PASS initial optical attachment: real ISO, missing /media skipped, numbered target created when parent exists, readonly exact payload");
 }
 static void iso_filesystem(const char *input)
 {
@@ -1405,12 +1419,39 @@ static int initial_devices(void *context,struct vfs_mount **out)
 {
     (void)context;assert(!vfs_system_namespace());return devfs_create_vfs_mount(out);
 }
+/** @brief Verify that boot rollback releases graph-owned native inode pins.
+ * @return None. Uses real managed native backends for the root and a child;
+ * a later missing required target must preserve ENOENT and retire both slot
+ * owners before returning, without leaving work for the deferred worker.
+ */
+static void initial_managed_rollback(void)
+{
+    struct storage_volume *root=&g_volumes[3],*child=&g_volumes[4];
+    for(unsigned slot=3;slot<=4;++slot) {
+        struct tmpfs_super *fs=NULL;assert(!g_volumes[slot].ready);
+        assert(!tmpfs_new(slot,0,NULL,0,0,&fs));
+        g_volumes[slot]=(struct storage_volume){.volume_id=slot,.kind=STORAGE_VOLUME_ANONYMOUS,
+            .ready=true,.filesystem=STORAGE_FILESYSTEM_TMPFS,.fs_ops=&storage_tmpfs_ops,
+            .tmpfs=fs,.vfs_managed=true};
+    }
+    assert(!tmpfs_create(root->tmpfs,"/child",LINUX_S_IFDIR|0755,NULL,NULL));
+    const struct vfs_boot_mount mounts[]={
+        {.target="/child",.create=initial_volume,.context=child},
+        {.target="/absent",.create=initial_devices}
+    };
+    assert(vfs_system_bootstrap(initial_volume,root,mounts,2)==-ENOENT);
+    assert(!vfs_system_namespace() && !vfs_reclaim_pending());
+    assert(!root->ready && !root->vfs_mounts && !storage_inode_volume_busy(3));
+    assert(!child->ready && !child->vfs_mounts && !storage_inode_volume_busy(4));
+    puts("PASS initial managed mount rollback: preserves ENOENT and retires child and root after dropping graph-owned pins");
+}
+
 static void initial_namespace(void)
 {
     struct vfs_boot_mount mounts[]={
-        {"/mnt",initial_volume,&g_volumes[2]},
-        {"/devices",initial_devices,NULL},
-        {"/absent",initial_devices,NULL}
+        {.target="/mnt",.create=initial_volume,.context=&g_volumes[2]},
+        {.target="/devices",.create=initial_devices},
+        {.target="/absent",.create=initial_devices}
     };
     assert(!vfs_system_namespace());
     assert(vfs_system_bootstrap(initial_volume,&g_volumes[0],mounts,3)==-ENOENT);
@@ -1439,11 +1480,11 @@ static void initial_namespace(void)
         assert(!storage_inode_volume_busy(0) && !storage_inode_volume_busy(2));
     }
     assert(succeeded);
-    struct vfs_boot_mount generated={"/initial-generated",initial_devices,NULL,true};
-    struct vfs_boot_mount missing_parent={"/initial-missing/child",initial_devices,NULL,true};
+    struct vfs_boot_mount generated={.target="/initial-generated",.create=initial_devices,.create_directory=true};
+    struct vfs_boot_mount missing_parent={.target="/initial-missing/child",.create=initial_devices,.create_directory=true};
     assert(vfs_system_bootstrap(initial_volume,&g_volumes[0],&missing_parent,1)==-ENOENT);
     assert(!tmpfs_create(g_volumes[0].tmpfs,"/initial-not-directory",LINUX_S_IFREG|0600,NULL,NULL));
-    struct vfs_boot_mount not_directory={"/initial-not-directory",initial_devices,NULL,true};
+    struct vfs_boot_mount not_directory={.target="/initial-not-directory",.create=initial_devices,.create_directory=true};
     assert(vfs_system_bootstrap(initial_volume,&g_volumes[0],&not_directory,1)==-ENOTDIR);
     assert(!tmpfs_unlink(g_volumes[0].tmpfs,"/initial-not-directory",false));
     bool generated_success=false;
@@ -4010,6 +4051,7 @@ int main(int argc,char **argv)
     assert(!vfs_namespace_destroy(&ns));
     assert(!storage_inode_volume_busy(0) && !storage_inode_volume_busy(2));
     assert(!tmpfs_create(fs,"/mnt",LINUX_S_IFDIR|0755,NULL,NULL));
+    initial_managed_rollback();
     initial_namespace();
     production_initial_namespace(fs);
     tmpfs_destroy(fs);tmpfs_destroy(second);

@@ -295,6 +295,8 @@ struct vfs_boot_mount {
     /* Create only a missing final resolved directory, root-owned 0755. Parent
      * directories must already exist; existing inode metadata is preserved. */
     bool create_directory;
+    /** Skip this attachment on ENOENT from target resolution, not its factory. */
+    bool skip_missing_target;
 };
 /** @brief Assemble and publish the system's shared initial mount namespace.
  * @param create_root Factory returning one owned detached initial root mount.
@@ -302,12 +304,12 @@ struct vfs_boot_mount {
  * @param mounts Ordered initial attachments; parents must precede children,
  * NULL only with count zero. Target strings live through this call only.
  * @param count Number of attachment descriptors.
- * @return Zero or negative errno. Publishes only after all factories and
- * attachments succeed; failures retire every temporary path and mount. A newly
- * created empty target directory may remain after a later assembly failure.
- * Called
- * before task creation under exclusive execution ownership, without scheduler,
- * graph or module locks across I/O. An existing namespace returns EBUSY.
+ * @return Zero or the original negative errno. Publishes only after all
+ * required attachments succeed; absent opt-in targets are skipped before their
+ * factory runs. Failure releases every graph-owned path and mount membership;
+ * failed backend finishes are deferred and created empty directories may remain.
+ * Called before task creation under exclusive execution ownership, without
+ * scheduler, graph or module locks across I/O. An existing graph returns EBUSY.
  */
 int vfs_system_bootstrap(int (*create_root)(void *,struct vfs_mount **),void *root_context,
                             const struct vfs_boot_mount *mounts,size_t count);

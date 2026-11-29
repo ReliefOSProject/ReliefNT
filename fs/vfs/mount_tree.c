@@ -1135,21 +1135,37 @@ int vfs_mount_unmount_lazy(struct vfs_namespace *ns,const struct vfs_path *path)
     vfs_finish_unmounts(vfs_select_unmounts(ns,root,true),0,true);return 0;
 }
 
-/** @brief Retire the complete graph locally, including the namespace anchor.
+/** @brief Detach the complete graph and give up its mountpoint and membership pins.
  * @param ns Last-owner namespace storage, or NULL, under VFS execution.
- * Repairs other graphs' weak propagation links before releasing paths.
- * Does not propagate unmount or wait for open objects or backend finish.
+ * @param lazy True to defer backend finish even after the last path is gone.
+ * Repairs weak propagation links before releasing paths. Does not propagate
+ * unmount or run provider busy checks against mountpoint pins from this graph.
  */
-void vfs_namespace_retire(struct vfs_namespace *ns)
+static void vfs_detach_namespace(struct vfs_namespace *ns,bool lazy)
 {
     if(!ns)return;
     struct vfs_mount *mounts=ns->mounts;
     for(struct vfs_mount *mount=mounts;mount;mount=mount->next) {
-        vfs_clear_mount_membership(mount);mount->lazy_detached=true;
+        vfs_clear_mount_membership(mount);mount->lazy_detached=lazy;
     }
     *ns=(struct vfs_namespace){0};
     vfs_release_detached_mounts(mounts);
 }
+
+/** @brief Retire the complete graph locally, including the namespace anchor.
+ * @param ns Last-owner namespace storage, or NULL, under VFS execution.
+ * Held paths survive; does not wait for backend finish.
+ */
+void vfs_namespace_retire(struct vfs_namespace *ns)
+{vfs_detach_namespace(ns,true);}
+
+/** @brief Roll back an initial graph that was never exposed to path users.
+ * @param ns Unpublished boot graph, exclusively owned by its builder.
+ * Retires graph-owned pins before finishing each backend. As with any final
+ * mount put, a failed backend finish retains the mount on the retry queue.
+ */
+void vfs_namespace_abort_bootstrap(struct vfs_namespace *ns)
+{vfs_detach_namespace(ns,false);}
 
 /** @brief Destroy an externally owned graph only if no paths or users remain.
  * @param ns Boot/fixture storage with stable address, under execution ownership.
