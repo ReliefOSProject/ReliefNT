@@ -1,32 +1,75 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <reliefnt/nsfs.h>
 #include <reliefnt/text_stream.h>
+#include <reliefnt/user_namespace.h>
+#include <linux/sched.h>
 #include <linux/stat.h>
 #include <linux/statfs.h>
 #include "../vfs/mount_internal.h"
 
 #define NSFS_DEVICE 204u
 #define NSFS_MAGIC 0x6e736673
-#define NSFS_LABEL_BYTES (sizeof("mnt:[]") + 20u)
+#define NSFS_LABEL_BYTES (sizeof("user:[]") + 20u)
+
+/** @brief Typed backend capture retaining one namespace until final release. */
+struct nsfs_context {
+    uint64_t inode;
+    uint32_t type;
+    union {
+        struct vfs_namespace *mount;
+        struct user_namespace *user;
+    } ns;
+};
+
+static uint64_t next_inode = 1, initial_user_inode;
 
 static const struct vfs_backend_ops nsfs_ops;
 
-/** @brief Test immutable namespace inode metadata in its own backend. */
-static bool nsfs_inode(const struct vfs_namespace *ns, const struct storage_node *node)
+/** @brief Assign a globally unique inode under sole VFS execution ownership.
+ * @param inode Namespace-owned identity, initially zero.
+ * @return Stable identity, or zero after the 64-bit allocator is exhausted.
+ * Assignment needs no allocation and never reuses a retired identity.
+ */
+static uint64_t nsfs_identity(uint64_t *inode)
 {
-    return node->type == RELIEFOS_FS_TYPE_FILE && node->entry_id == ns->root->id;
+    if (!*inode && next_inode) *inode = next_inode++;
+    return *inode;
+}
+
+/** @brief Test immutable namespace inode metadata in its own backend. */
+static bool nsfs_inode(const struct nsfs_context *context, const struct storage_node *node)
+{
+    return node->type == RELIEFOS_FS_TYPE_FILE && node->entry_id == context->inode;
+}
+
+/** @brief Render a typed namespace identity without allocating a path.
+ * @param type CLONE_NEWNS or CLONE_NEWUSER. @param inode Assigned identity.
+ * @param buffer Required output. @param capacity Maximum bytes, without NUL.
+ * @return Copied byte count or -EOVERFLOW for an exhausted identity allocator.
+ */
+static int nsfs_label(uint32_t type, uint64_t inode, char *buffer, size_t capacity)
+{
+    if (!inode) return -EOVERFLOW;
+    struct text_stream text = {.buffer = buffer,
+        .capacity = capacity > NSFS_LABEL_BYTES ? NSFS_LABEL_BYTES : (uint32_t)capacity};
+    text_string(&text, type == CLONE_NEWUSER ? "user:[" : "mnt:[");
+    text_unsigned(&text, inode);
+    text_string(&text, "]");
+    return (int)text.written;
 }
 
 /** @copydoc nsfs_readlink */
-int nsfs_readlink(const struct vfs_namespace *ns, char *buffer, size_t capacity)
+int nsfs_readlink(struct vfs_namespace *ns, char *buffer, size_t capacity)
 {
     if (!ns || !ns->root) return -ENOENT;
-    struct text_stream text = {.buffer = buffer,
-        .capacity = capacity > NSFS_LABEL_BYTES ? NSFS_LABEL_BYTES : (uint32_t)capacity};
-    text_string(&text, "mnt:[");
-    text_unsigned(&text, ns->root->id);
-    text_string(&text, "]");
-    return (int)text.written;
+    return nsfs_label(CLONE_NEWNS, nsfs_identity(&ns->nsfs_inode), buffer, capacity);
+}
+
+/** @copydoc nsfs_user_readlink */
+int nsfs_user_readlink(struct user_namespace *ns, char *buffer, size_t capacity)
+{
+    return nsfs_label(CLONE_NEWUSER,
+        nsfs_identity(ns ? &ns->nsfs_inode : &initial_user_inode), buffer, capacity);
 }
 
 /** @brief A detached namespace backend has no named children. */
@@ -37,7 +80,7 @@ static int nsfs_lookup(void *context, const struct storage_node *parent,
     return -ENOENT;
 }
 
-/** @brief Mark a handle inode while its mount keeps the graph alive. */
+/** @brief Mark an authentic handle inode while its backend retains the scope. */
 static int nsfs_retain(void *context, const struct storage_node *node, void **pin)
 {
     *pin = NULL;
@@ -47,23 +90,26 @@ static int nsfs_retain(void *context, const struct storage_node *node, void **pi
     return 0;
 }
 
-/** @brief No per-dentry graph reference is needed while the backend is live. */
+/** @brief No per-dentry scope reference is needed while the backend is live. */
 static void nsfs_release(void *context, const struct storage_node *node, void *pin)
 {
     (void)context; (void)node; (void)pin;
 }
 
-/** @brief Compare inode identities in the same retained graph. */
+/** @brief Compare inode identities in the same retained namespace. */
 static bool nsfs_same(void *context, const struct storage_node *a, const struct storage_node *b)
 {
     (void)context;
     return a->type == b->type && a->entry_id == b->entry_id;
 }
 
-/** @brief Final backend release drops its graph pin, never under a spinlock. */
+/** @brief Drop the typed namespace capture and allocation outside spinlocks. */
 static void nsfs_destroy(void *context)
 {
-    vfs_namespace_put(context);
+    struct nsfs_context *capture = context;
+    if (capture->type == CLONE_NEWUSER) user_namespace_put(capture->ns.user);
+    else vfs_namespace_put(capture->ns.mount);
+    kernel_free(capture);
 }
 
 /** @brief Namespace handles have metadata and ioctls, not a byte stream. */
@@ -85,7 +131,7 @@ static int nsfs_permissions(void *context, const struct vfs_path *path,
     return 0;
 }
 
-/** @brief Use the permanent anchor ID as the exported namespace inode number. */
+/** @brief Export the stable namespace inode on the common nsfs device. */
 static int nsfs_getattr(void *context, const struct vfs_path *path, struct linux_stat_abi *out)
 {
     (void)context;
@@ -112,7 +158,8 @@ static int nsfs_display(void *context, const struct storage_node *node, char *bu
 {
     if (!nsfs_inode(context, node)) return -ENOENT;
     char label[NSFS_LABEL_BYTES];
-    int length = nsfs_readlink(context, label, sizeof(label));
+    const struct nsfs_context *capture = context;
+    int length = nsfs_label(capture->type, capture->inode, label, sizeof(label));
     if (length < 0) return length;
     if ((size_t)length >= capacity) return -ENAMETOOLONG;
     __builtin_memcpy(buffer, label, (size_t)length);
@@ -127,27 +174,84 @@ static const struct vfs_backend_ops nsfs_ops = {
     .display_name = nsfs_display,
 };
 
+/** @brief Retain a typed scope and publish its detached handle atomically.
+ * @param value Borrowed description of a live namespace with assigned inode.
+ * @param out Required empty output receiving one owned path.
+ * @return Zero or negative errno. Every failure balances allocations and refs.
+ * Execution ownership required; the caller's namespace ownership is retained.
+ */
+static int nsfs_create_handle(const struct nsfs_context *value, struct vfs_path *out)
+{
+    if (!out) return -EINVAL;
+    *out = (struct vfs_path){0};
+    if (!value->inode) return -EOVERFLOW;
+    struct nsfs_context *context = kernel_malloc(sizeof(*context));
+    if (!context) return -ENOMEM;
+    *context = *value;
+    if (context->type == CLONE_NEWUSER) user_namespace_get(context->ns.user);
+    else vfs_namespace_get(context->ns.mount);
+    struct storage_node root = {.type = RELIEFOS_FS_TYPE_DIR};
+    struct storage_node node = {.type = RELIEFOS_FS_TYPE_FILE,
+        .flags = STORAGE_NODE_FLAG_NSFS, .entry_id = context->inode};
+    struct vfs_mount *mount;
+    int rc = vfs_mount_new(&nsfs_ops, context, NULL, &root, &mount);
+    if (rc) { nsfs_destroy(context); return rc; }
+    rc = vfs_path_anonymous(mount, &node, out);
+    vfs_mount_put(mount);
+    return rc;
+}
+
 /** @copydoc nsfs_create_path */
 int nsfs_create_path(struct vfs_namespace *ns, struct vfs_path *out)
 {
     if (!out) return -EINVAL;
     *out = (struct vfs_path){0};
     if (!ns || !ns->root) return -ENOENT;
-    struct storage_node root = {.type = RELIEFOS_FS_TYPE_DIR};
-    struct storage_node node = {.type = RELIEFOS_FS_TYPE_FILE,
-        .flags = STORAGE_NODE_FLAG_NSFS, .entry_id = ns->root->id};
-    struct vfs_mount *mount;
-    int rc = vfs_mount_new(&nsfs_ops, vfs_namespace_get(ns), NULL, &root, &mount);
-    if (rc) { vfs_namespace_put(ns); return rc; }
-    rc = vfs_path_anonymous(mount, &node, out);
-    vfs_mount_put(mount);
-    return rc;
+    const struct nsfs_context value = {.type = CLONE_NEWNS,
+        .inode = nsfs_identity(&ns->nsfs_inode), .ns.mount = ns};
+    return nsfs_create_handle(&value, out);
+}
+
+/** @copydoc nsfs_create_user_path */
+int nsfs_create_user_path(struct user_namespace *ns, struct vfs_path *out)
+{
+    const struct nsfs_context value = {.type = CLONE_NEWUSER,
+        .inode = nsfs_identity(ns ? &ns->nsfs_inode : &initial_user_inode), .ns.user = ns};
+    return nsfs_create_handle(&value, out);
+}
+
+/** @brief Authenticate provider, retained inode and backend pin together.
+ * @param path Borrowed path, nullable. @return Borrowed capture or NULL.
+ * Execution ownership and the held path stabilize the entire capture.
+ */
+static struct nsfs_context *nsfs_path_context(const struct vfs_path *path)
+{
+    if (!vfs_path_valid(path) || path->mount->ops != &nsfs_ops) return NULL;
+    struct nsfs_context *context = path->mount->context;
+    return path->dentry->backend_pin == context &&
+        nsfs_inode(context, &path->dentry->node) ? context : NULL;
 }
 
 /** @copydoc nsfs_path_namespace */
 struct vfs_namespace *nsfs_path_namespace(const struct vfs_path *path)
 {
-    if (!vfs_path_valid(path) || path->mount->ops != &nsfs_ops) return NULL;
-    struct vfs_namespace *ns = path->mount->context;
-    return path->dentry->backend_pin == ns && nsfs_inode(ns, &path->dentry->node) ? ns : NULL;
+    struct nsfs_context *context = nsfs_path_context(path);
+    return context && context->type == CLONE_NEWNS ? context->ns.mount : NULL;
+}
+
+/** @copydoc nsfs_path_user_namespace */
+bool nsfs_path_user_namespace(const struct vfs_path *path, struct user_namespace **out)
+{
+    struct nsfs_context *context = nsfs_path_context(path);
+    *out = NULL;
+    if (!context || context->type != CLONE_NEWUSER) return false;
+    *out = context->ns.user;
+    return true;
+}
+
+/** @copydoc nsfs_path_type */
+uint32_t nsfs_path_type(const struct vfs_path *path)
+{
+    struct nsfs_context *context = nsfs_path_context(path);
+    return context ? context->type : 0;
 }

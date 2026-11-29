@@ -234,6 +234,7 @@ struct vfs_namespace *vfs_path_namespace(const struct vfs_path *path);
 struct vfs_namespace {
     struct vfs_mount *root,*mounts;
     uint64_t references;
+    uint64_t nsfs_inode; /* Lazy identity shared by every retained nsfs handle. */
     uint64_t mount_generation; /* Successful visible mount graph changes. */
     /* Only managed snapshots have a finalizer; boot/fixture storage is external. */
     void (*release)(struct vfs_namespace *ns);

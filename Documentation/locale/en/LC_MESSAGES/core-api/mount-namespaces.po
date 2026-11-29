@@ -140,33 +140,6 @@ msgstr ""
 msgid "句柄与切换"
 msgstr "Handles and Switching"
 
-msgid ""
-"``/proc/<pid>/ns/mnt`` 是 proc magic link。读取链接或跟随它需要通过与 ``/proc/<pid>/fd``"
-" 相同的 ``PTRACE_MODE_READ_FSCREDS`` 权限检查。链接键保留 PID 身份，旧链接不会因 PID "
-"复用而指向新进程；每次成功跟随则取得目标当时的挂载图。"
-msgstr ""
-"``/proc/<pid>/ns/mnt`` is a proc magic link. Reading or following it "
-"requires the same ``PTRACE_MODE_READ_FSCREDS`` permission check as "
-"``/proc/<pid>/fd``. The link key retains the PID identity, so an old link"
-" never resolves to a new process after PID reuse. Each successful follow "
-"acquires the target’s current mount graph."
-
-msgid ""
-"跟随链接得到分离的 nsfs inode，以挂载图锚点的 ID 作为 inode 号，并用 ``mnt:[ID]`` "
-"显示。持有该路径或打开的文件描述会保留挂载图，而不依赖原进程存活。 ``setns()`` 依据文件描述所持的 nsfs "
-"路径选择图，不使用路径文字或重新查找 PID。 切换时 root 和 cwd 一起替换为目标图当前可见的根，不采用目标进程的 chroot 或 "
-"cwd；已有文件描述符和 umask 不变。准备失败不会部分切换。"
-msgstr ""
-"Following the link yields a detached nsfs inode whose inode number is the"
-" mount graph anchor ID and whose display name is ``mnt:[ID]``. A held "
-"path or open file description retains the graph independently of the "
-"original process. ``setns()`` selects the graph from the file "
-"description’s nsfs path, not from path text or a new PID lookup. It "
-"replaces root and cwd together with the currently visible root of the "
-"target graph, not the target process’s chroot or cwd. Existing file "
-"descriptors and the umask are unchanged. Preparation failure leaves the "
-"caller in the original namespace."
-
 msgid "引用释放"
 msgstr "Reference release"
 
@@ -320,14 +293,6 @@ msgstr ""
 "use the same identity translation rules. Existing DAC and set-ID clearing "
 "rules still apply."
 
-msgid ""
-"内核内部提供空间分配与引用接口。当前用户态 ``CLONE_NEWUSER`` 创建接口返回 "
-"``EINVAL``。其余用户态 ID 边界、创建入口和用户空间句柄仍待接入。"
-msgstr ""
-"Internal allocation and reference interfaces are available. Userspace "
-"``CLONE_NEWUSER`` currently returns ``EINVAL``. Remaining userspace ID "
-"boundaries, creation entry points and user-namespace handles await integration."
-
 msgid "socket 凭据"
 msgstr "Socket credentials"
 
@@ -357,3 +322,18 @@ msgstr "Message queue, semaphore and shared-memory registries, permission checks
 
 msgid "``IPC_SET`` 先执行现有对象所有权与资源限制检查，再将输入的 UID/GID 全部 转换为全局 ID。任一输入未映射或为 ``UINT32_MAX`` 时返回 ``EINVAL``，对象的 身份、权限、容量与修改时间均保留。成功时更新所有者及低 0777 权限位，保留 创建者身份和共享内存的锁定、删除标志。全局 IPC 管理与资源特权继续按初始 用户空间检查。"
 msgstr "``IPC_SET`` first performs the existing object ownership and resource-limit checks, then translates both input UID/GID values into global IDs. An unmapped input or ``UINT32_MAX`` returns ``EINVAL``, preserving the object identities, permissions, capacity and modification time. Success updates the owner and low 0777 permission bits while preserving creator identities and shared-memory lock and deletion flags. Global IPC administration and resource privileges are still checked in the initial user namespace."
+
+msgid "``/proc/<pid>/ns/mnt`` 与 ``/proc/<pid>/ns/user`` 是 proc magic link。 读取链接或跟随它需要通过与 ``/proc/<pid>/fd`` 相同的 ``PTRACE_MODE_READ_FSCREDS`` 权限检查。链接键保留 PID 身份，每次成功跟随则取得目标当时的挂载图或用户空间。"
+msgstr "``/proc/<pid>/ns/mnt`` and ``/proc/<pid>/ns/user`` are proc magic links. Reading or following them requires the same ``PTRACE_MODE_READ_FSCREDS`` check as ``/proc/<pid>/fd``. Link keys retain PID identity. Each successful follow captures the target task current mount graph or user namespace."
+
+msgid "``CLONE_NEWUSER`` 为 clone 子任务或 unshare 调用者创建用户空间，安装前完成 有效 UID/GID 映射、chroot、线程组与分配检查。unshare 同时准备独立的文件系统 状态。任一准备失败都回滚候选空间和路径。创建保留全局身份、补充组与 no_new_privs，并初始化新空间的能力集合及 securebits。组合 ``CLONE_NEWNS`` 创建仍检查初始用户空间中的 ``CAP_SYS_ADMIN``。"
+msgstr "``CLONE_NEWUSER`` creates a user namespace for a clone child or an unshare caller. Effective UID/GID mapping, chroot, thread-group and allocation checks complete before installation. Unshare also prepares independent filesystem state. Any preparation failure rolls back the candidate namespace and paths. Creation preserves global identities, supplementary groups and no_new_privs, and initializes namespace capability sets and securebits. Combined ``CLONE_NEWNS`` creation still checks ``CAP_SYS_ADMIN`` in the initial user namespace."
+
+msgid "``setns()`` 通过实际后端、inode 和后端 pin 认证句柄，再按类型取得目标空间。 mount 切换时 root 和 cwd 一起替换为目标图当前可见的根，已有文件描述符和 umask 保留。准备失败保留原图与路径。"
+msgstr "``setns()`` authenticates the handle using its actual backend, inode and backend pin, then selects the namespace by type. A mount namespace switch sets root and cwd to the target graph visible root and preserves existing FDs and umask. Preparation failure preserves the original graph and paths."
+
+msgid "user 切换要求单线程、独占文件系统状态及目标空间的 ``CAP_SYS_ADMIN``，并拒绝 重入当前空间。成功时保留 root、cwd 和全局身份，复用用户空间安装逻辑重置能力 集合与 securebits。权限作用域增加时限制可转储状态并清除父死亡信号。初始用户 空间由空指针表示，句柄类型认证和布尔查询接口区分该有效身份与无效路径。"
+msgstr "A user namespace switch requires a single thread, exclusive filesystem state and ``CAP_SYS_ADMIN`` in the target namespace, and rejects reentry into the current namespace. Success preserves root, cwd and global identities and reuses namespace installation to reset capability sets and securebits. Increased scoped authority restricts dumpability and clears the parent-death signal. A NULL pointer represents the initial user namespace. Authenticated handle types and the boolean query distinguish that valid identity from an invalid path."
+
+msgid "跟随链接得到分离的 nsfs inode。mount 与 user 空间使用同一单调递增序列，首次 显示或创建句柄时分配 inode，此后同一空间的全部句柄共享该身份。64 位序列耗尽 返回 ``EOVERFLOW``。链接显示为 ``mnt:[inode]`` 或 ``user:[inode]``。 每个后端按类型持有空间引用，最后一个路径释放时回收后端并释放空间。"
+msgstr "Following a link obtains a detached nsfs inode. Mount and user namespaces share one monotonically increasing sequence. The first display or handle creation assigns an inode, and every handle for that namespace shares this identity. Exhausting the 64-bit sequence returns ``EOVERFLOW``. Labels are ``mnt:[inode]`` or ``user:[inode]``. Each typed backend retains its namespace. Final path release reclaims the backend and drops the namespace reference."

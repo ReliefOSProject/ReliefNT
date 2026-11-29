@@ -800,6 +800,8 @@ static void test_proc_mount_namespace_handles(void)
     struct reliefos_dir_entry entry;
     assert(proc_readdir("/proc/43/ns", &cursor, &entry) == 1);
     assert(entry.type == RELIEFOS_FS_TYPE_SYMLINK && !strcmp(entry.name, "mnt"));
+    assert(proc_readdir("/proc/43/ns", &cursor, &entry) == 1);
+    assert(entry.type == RELIEFOS_FS_TYPE_SYMLINK && !strcmp(entry.name, "user"));
     assert(!proc_readdir("/proc/43/ns", &cursor, &entry));
     cursor = 0;
     bool listed = false;
@@ -846,6 +848,36 @@ static void test_proc_mount_namespace_handles(void)
         assert(!vfs_path_stat(&fresh, &st) && st.st_ino == current_ino);
         vfs_path_put(&fresh);
     }
+
+    struct vfs_path user = {0}, initial_user = {0};
+    assert(!vfs_path_lookup(&ns, &root, &root, "43/ns/user", VFS_LOOKUP_FOLLOW, &initial_user));
+    assert(!vfs_path_stat(&initial_user, &st) && st.st_dev == device && st.st_ino != current_ino);
+    uint64_t initial_user_ino = st.st_ino;
+    assert(!user_namespace_create(&current, &foreign.user_ns));
+    struct user_namespace *scope = foreign.user_ns;
+    assert(!vfs_path_lookup(&ns, &root, &root, "43/ns/user", VFS_LOOKUP_FOLLOW, &user));
+    assert(scope->references == 2);
+    assert(!vfs_path_stat(&user, &st) && st.st_dev == device && st.st_ino != initial_user_ino);
+    assert(st.st_mode == (LINUX_S_IFREG | 0444));
+    uint64_t user_ino = st.st_ino;
+    snprintf(label, sizeof(label), "user:[%" PRIu64 "]", user_ino);
+    char user_label[64] = {0};
+    count = proc_readlink("/proc/43/ns/user", user_label, sizeof(user_label));
+    assert(count == (int)strlen(label) && !memcmp(user_label, label, count));
+    const char *const user_aliases[] = {"self/ns/user", "thread-self/ns/user", "42/task/42/ns/user"};
+    for (unsigned i = 0; i < 3; ++i) {
+        assert(!vfs_path_lookup(&ns, &root, &root, user_aliases[i], VFS_LOOKUP_FOLLOW, &fresh));
+        assert(!vfs_path_stat(&fresh, &st) && st.st_ino == initial_user_ino);
+        vfs_path_put(&fresh);
+    }
+    foreign.user_ns = NULL;
+    user_namespace_put(scope);
+    assert(scope->references == 1);
+    assert(!vfs_path_stat(&user, &st) && st.st_ino == user_ino);
+    assert(!vfs_path_format_link(&ns, &root, &user, user_label, sizeof(user_label)));
+    assert(!strcmp(user_label, label));
+    vfs_path_put(&user);
+    vfs_path_put(&initial_user);
 
     sched_task_identity_detach(&foreign); /* Retire the identity, reusing PID 43. */
     assert(vfs_path_readlink(&link, label, sizeof(label), &length) == -ENOENT);

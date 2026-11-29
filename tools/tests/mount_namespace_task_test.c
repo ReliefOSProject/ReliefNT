@@ -340,6 +340,94 @@ static void check_user_namespaces(struct task *parent, struct task *child,
     puts("PASS user namespace clone/clone3/unshare, local capabilities and atomic rollback");
 }
 
+/** @brief Catch forged scope handles, unauthorized joins and credential reuse. */
+static void check_user_setns(struct task *task, struct task *thread)
+{
+    struct vfs_path initial = {0};
+    assert(!nsfs_create_user_path(NULL, &initial));
+    vfs_path_get(&initial, &ordinary_file.path_ref);
+    assert(syscall_setns(task, 4, CLONE_NEWUSER) == -LINUX_EINVAL);
+    vfs_path_put(&ordinary_file.path_ref);
+
+    task->cap_effective = 0;
+    struct user_namespace *target = NULL;
+    assert(!user_namespace_create(task, &target));
+    assert(!nsfs_create_user_path(target, &handle_file.path_ref));
+    user_namespace_put(target);
+    assert(target->references == 1);
+    assert(syscall_setns(task, 3, CLONE_NEWNS) == -LINUX_EINVAL);
+    handle_file.flags = TASK_FILE_FLAG_PATH;
+    assert(syscall_setns(task, 3, CLONE_NEWUSER) == -LINUX_EBADF);
+    handle_file.flags = 0;
+
+    ordinary_file.node = *vfs_path_node(&handle_file.path_ref);
+    assert(!vfs_path_anonymous(sched_task_namespace(task)->root, &ordinary_file.node,
+                              &ordinary_file.path_ref));
+    assert(syscall_setns(task, 4, CLONE_NEWUSER) == -LINUX_EINVAL);
+    vfs_path_put(&ordinary_file.path_ref);
+    task->euid = 2000;
+    assert(syscall_setns(task, 3, CLONE_NEWUSER) == -LINUX_EPERM);
+    assert(!task->user_ns && target->references == 1);
+    task->euid = 1000;
+
+    thread->pid = 902;
+    thread->tgid = task->tgid;
+    thread->state = TASK_READY;
+    assert(syscall_setns(task, 3, CLONE_NEWUSER) == -LINUX_EINVAL);
+    thread->pid = 0;
+    thread->state = TASK_EXITED;
+    assert(!task_promote_shared(task, CLONE_FS));
+    struct task sibling = {.shared_fs = task->shared_fs};
+    ++sibling.shared_fs->references;
+    assert(syscall_setns(task, 3, CLONE_NEWUSER) == -LINUX_EINVAL);
+    assert(!task->user_ns && task->shared_fs->references == 2 && target->references == 1);
+    sched_task_fs_release(&sibling);
+
+    struct vfs_namespace *mount = sched_task_namespace(task);
+    struct vfs_path root = sched_task_paths(task)->root, cwd = sched_task_paths(task)->cwd;
+    task->cap_permitted = task->cap_inheritable = task->cap_bset = task->cap_ambient = 4;
+    task->securebits = 0xff;
+    task->pdeath_signal = 10;
+    task->no_new_privs = true;
+    sched_task_mm(task)->nondumpable = false;
+    assert(!syscall_setns(task, 3, 0)); /* The parent owner needs no effective cap. */
+    assert(task->user_ns == target && target->references == 2);
+    assert_user_scope(task, NULL);
+    assert(task->no_new_privs && task->pdeath_signal == 10 && !sched_task_mm(task)->nondumpable);
+    assert(sched_task_namespace(task) == mount && *sched_task_umask(task) == 0027);
+    assert(vfs_path_equal(&sched_task_paths(task)->root, &root));
+    assert(vfs_path_equal(&sched_task_paths(task)->cwd, &cwd));
+    assert(syscall_setns(task, 3, 0) == -LINUX_EINVAL);
+    vfs_path_get(&initial, &ordinary_file.path_ref);
+    assert(syscall_setns(task, 4, CLONE_NEWUSER) == -LINUX_EPERM);
+    assert(task->user_ns == target && target->references == 2);
+    vfs_path_put(&ordinary_file.path_ref);
+
+    struct task creator = {.user_ns = target, .euid = 2000};
+    struct user_namespace *descendant = NULL;
+    assert(!user_namespace_create(&creator, &descendant));
+    assert(!nsfs_create_user_path(descendant, &ordinary_file.path_ref));
+    user_namespace_put(descendant);
+    task->cap_effective = 0;
+    assert(syscall_setns(task, 4, CLONE_NEWUSER) == -LINUX_EPERM);
+    assert(task->user_ns == target && target->references == 3);
+    task->cap_effective = UINT64_C(1) << CAP_SYS_ADMIN;
+    assert(!syscall_setns(task, 4, CLONE_NEWUSER));
+    assert(task->user_ns == descendant && descendant->references == 2 && target->references == 2);
+    assert(sched_task_mm(task)->nondumpable && !task->pdeath_signal && task->no_new_privs);
+    assert(!task->securebits && !task->cap_inheritable && !task->cap_ambient);
+    assert(task->cap_effective == (UINT64_C(1) << (CAP_LAST_CAP + 1)) - 1);
+    assert(syscall_setns(task, 3, CLONE_NEWUSER) == -LINUX_EPERM);
+
+    vfs_path_put(&ordinary_file.path_ref);
+    vfs_path_put(&handle_file.path_ref);
+    vfs_path_put(&initial);
+    assert(descendant->references == 1 && target->references == 1);
+    task->user_ns = NULL;
+    user_namespace_put(descendant);
+    puts("PASS user namespace setns ownership, scope reset, thread/FS rejection and handle lifetime");
+}
+
 int main(void)
 {
     struct sched_task_object parent_object = {0}, child_object = {0};
@@ -453,6 +541,7 @@ int main(void)
     check_unshare(parent, child);
     check_setns(parent);
     check_user_namespaces(parent, child, user);
+    check_user_setns(parent, child);
     sched_task_fs_release(parent);
     vfs_reclaim_mounts(16);
     assert(!vfs_namespace_destroy(&ns) && !fs_backend_pins);

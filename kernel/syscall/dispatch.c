@@ -124,16 +124,18 @@ static int64_t syscall_ioctl_nonblock(struct task *task, int fd, uint64_t argume
     return 0;
 }
 
-/** @brief Handle ioctl on an already authenticated mount namespace inode.
+/** @brief Handle ioctl on an already authenticated namespace inode.
  * @param task Live caller under execution ownership.
+ * @param type CLONE_NEWNS or CLONE_NEWUSER from the authenticated inode.
  * @param cmd Normalized 32-bit Linux request, after generic FD ioctls.
  * @param argument User int output for FIONREAD, ignored for other requests.
  * @return Namespace type, zero for a copied byte count, or negative errno
  * (including the private swap retry result).
  */
-static int64_t syscall_nsfs_ioctl(struct task *task, uint32_t cmd, uint64_t argument)
+static int64_t syscall_nsfs_ioctl(struct task *task, uint32_t type,
+                                  uint32_t cmd, uint64_t argument)
 {
-    if (cmd == NS_GET_NSTYPE) return CLONE_NEWNS;
+    if (cmd == NS_GET_NSTYPE) return type;
     if (cmd != FIONREAD) return -LINUX_ENOTTY;
     int32_t available = 0;
     int prep = swap_prepare_user_range(task, argument, sizeof(available), true);
@@ -168,8 +170,9 @@ bool syscall_ioctl_front(struct task *task, uint32_t fd, uint32_t cmd,
         return true;
     }
     struct task_file *file = task_file_for_io(task, (int32_t)fd);
-    if (file && nsfs_path_namespace(&file->path_ref)) {
-        *result = syscall_nsfs_ioctl(task, cmd, argument);
+    uint32_t type = file ? nsfs_path_type(&file->path_ref) : 0;
+    if (type) {
+        *result = syscall_nsfs_ioctl(task, type, cmd, argument);
         return true;
     }
     if (file && file->character_file) {

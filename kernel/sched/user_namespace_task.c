@@ -62,3 +62,13 @@ int sched_task_user_namespace_unshare(struct task *task, bool new_mount_namespac
     sched_task_user_namespace_install(task, ns);
     return 0;
 }
+
+/** @copydoc sched_task_user_namespace_join */
+int sched_task_user_namespace_join(struct task *task, struct user_namespace *ns)
+{
+    if (task->user_ns == ns || thread_group_pending(sched_task_tgid(task), task) ||
+        (task->shared_fs && task->shared_fs->references != 1)) return -LINUX_EINVAL;
+    if (!task_ns_capable(task, ns, CAP_SYS_ADMIN)) return -LINUX_EPERM;
+    sched_task_user_namespace_install(task, user_namespace_get(ns));
+    return 0;
+}

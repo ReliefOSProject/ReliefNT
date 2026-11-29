@@ -76,33 +76,6 @@ msgstr ""
 "は元のディレクトリを指し、既に開いているファイルの参照先は変わりません。共有マウントでは引き続きイベントが伝播します。サブツリーの伝播を止めるには"
 " ``MS_REC | MS_PRIVATE`` を使用します。"
 
-msgid "加入挂载命名空间"
-msgstr "マウント名前空間への参加"
-
-msgid "``setns(fd, 0)`` 和 ``setns(fd, CLONE_NEWNS)`` 接受以普通只读方式打开的 ``/proc/<pid>/ns/mnt`` 句柄。调用者需要有效的 ``CAP_SYS_ADMIN`` 和 ``CAP_SYS_CHROOT``，否则返回 ``EPERM``。无效 FD 或 ``O_PATH`` FD 返回 ``EBADF``；不支持的类型、非 nsfs FD 或仍与其他任务共享 ``CLONE_FS`` 状态 返回 ``EINVAL``。不支持 pidfd、其他种类的命名空间或 nsfs 句柄的 bind mount。"
-msgstr "``setns(fd, 0)`` と ``setns(fd, CLONE_NEWNS)`` は通常の読み取り専用 FD として開いた ``/proc/<pid>/ns/mnt`` ハンドルを受け付けます。実効 ``CAP_SYS_ADMIN`` と ``CAP_SYS_CHROOT`` が必要で、なければ ``EPERM`` を返します。無効な FD または ``O_PATH`` FD は ``EBADF`` を返します。未対応の型、nsfs 以外の FD、ほかのタスクと共有されている ``CLONE_FS`` 状態では ``EINVAL`` を返します。pidfd、ほかの種類の名前空間、nsfs ハンドルの bind mount には対応していません。"
-
-msgid ""
-"切换后 root 和 cwd 均为目标挂载图的可见根，已有 FD 和 umask 保持不变。句柄 仍可在原进程退出或切换命名空间后使用。参见 "
-":doc:`../core-api/mount-namespaces`。"
-msgstr ""
-"切り替え後の root と cwd はいずれも対象のマウントグラフで見えているルートを指し、既存の FD と umask "
-"は保持されます。元のプロセスが終了した後や名前空間を切り替えた後でもハンドルは使用できます。 :doc:`../core-api/mount-"
-"namespaces` を参照してください。"
-
-msgid ""
-"nsfs 句柄不是字节流。写入方式或带 ``O_TRUNC`` 的打开返回 ``EPERM``， ``O_PATH`` 忽略这些打开标志。普通 "
-"FD 的标量、定位和向量读返回 ``EINVAL``， 写返回 ``EBADF``，合法 ``whence`` 的 ``lseek()`` 返回 "
-"``ESPIPE``。 ``NS_GET_NSTYPE`` 返回 ``CLONE_NEWNS``，``FIONREAD`` 写回零，不支持的 "
-"namespace ioctl 返回 ``ENOTTY``。``O_PATH`` FD 可用于元数据查询，但不能 读写、定位或执行 ioctl。"
-msgstr ""
-"nsfs ハンドルはバイトストリームではありません。書き込み用または ``O_TRUNC`` 付きで開くと ``EPERM`` になり、 "
-"``O_PATH`` はこれらのフラグを無視します。通常の FD では単一バッファ、位置指定、ベクトルの読み取りは "
-"``EINVAL``、書き込みは ``EBADF`` を返します。有効な ``whence`` での ``lseek()`` は "
-"``ESPIPE`` を返します。 ``NS_GET_NSTYPE`` は ``CLONE_NEWNS`` を返し、 ``FIONREAD`` "
-"はゼロを書き戻し、未対応の namespace ioctl は ``ENOTTY`` を返します。 ``O_PATH`` FD "
-"ではメタデータを取得できますが、読み書き、シーク、ioctl はできません。"
-
 msgid "bind mount"
 msgstr "bind mount"
 
@@ -364,3 +337,24 @@ msgstr "作成者の実効 UID と GID は現在のユーザー名前空間に�
 
 msgid "内部 UID/GID、补充组和 no_new_privs 保留。新空间内 permitted、effective 和 bounding 能力集包含全部已支持能力，inheritable、ambient 和 securebits 清零。 能力按空间作用域检查，新空间内能力作用于本空间及后代。unshare 保留 dumpability 与父死亡信号。准备失败保留原凭据、文件系统共享状态及进程发布状态。 用户空间与挂载树组合创建仍要求创建前具备初始用户空间的 ``CAP_SYS_ADMIN``。"
 msgstr "内部 UID/GID、補助グループ、no_new_privs は保持されます。新しい名前空間の permitted、effective、bounding 集合には対応するすべての能力が含まれ、inheritable、ambient、securebits はクリアされます。能力は名前空間のスコープで検査され、新しい権限はその空間と子孫に適用されます。unshare は dumpability と親死亡シグナルを保持します。準備失敗時は資格情報、ファイルシステム共有、プロセス公開状態を保持します。ユーザーとマウント名前空間の同時作成には、作成前の初期ユーザー名前空間での ``CAP_SYS_ADMIN`` が引き続き必要です。"
+
+msgid "``setns(fd, 0)`` 和 ``setns(fd, CLONE_NEWNS)`` 接受以普通只读方式打开的 ``/proc/<pid>/ns/mnt`` 句柄。调用者需要初始用户空间中有效的 ``CAP_SYS_ADMIN`` 和 ``CAP_SYS_CHROOT``，否则返回 ``EPERM``。仍与其他任务共享 ``CLONE_FS`` 状态时返回 ``EINVAL``。"
+msgstr "``setns(fd, 0)`` と ``setns(fd, CLONE_NEWNS)`` は通常の読み取り専用 ``/proc/<pid>/ns/mnt`` ハンドルを受け付けます。呼び出し元には初期ユーザー名前空間の有効な ``CAP_SYS_ADMIN`` と ``CAP_SYS_CHROOT`` が必要で、欠けていれば ``EPERM`` を返します。他のタスクと ``CLONE_FS`` 状態を共有している場合は ``EINVAL`` を返します。"
+
+msgid "``setns(fd, 0)`` 和 ``setns(fd, CLONE_NEWUSER)`` 接受普通只读的 ``/proc/<pid>/ns/user`` 句柄。加入当前用户空间、存在活动的同组线程或与其他 任务共享文件系统状态时返回 ``EINVAL``。调用者需要目标用户空间的 ``CAP_SYS_ADMIN``，否则返回 ``EPERM``。所属空间的祖先无法通过这项权限检查。"
+msgstr "``setns(fd, 0)`` と ``setns(fd, CLONE_NEWUSER)`` は通常の読み取り専用 ``/proc/<pid>/ns/user`` ハンドルを受け付けます。現在のユーザー名前空間への再参加、同じグループの別の活動中スレッド、他のタスクとのファイルシステム状態の共有は ``EINVAL`` になります。対象ユーザー名前空間の ``CAP_SYS_ADMIN`` が必要で、欠けていれば ``EPERM`` を返します。現在の名前空間の祖先はこの権限検査を通過できません。"
+
+msgid "nsfs 句柄提供元数据与 ioctl。写入方式或带 ``O_TRUNC`` 的打开返回 ``EPERM``， ``O_PATH`` 忽略这些打开标志。普通 FD 的标量、定位和向量读返回 ``EINVAL``， 写返回 ``EBADF``，合法 ``whence`` 的 ``lseek()`` 返回 ``ESPIPE``。 ``NS_GET_NSTYPE`` 按实际句柄返回 ``CLONE_NEWNS`` 或 ``CLONE_NEWUSER``。 ``FIONREAD`` 写回零，不支持的 namespace ioctl 返回 ``ENOTTY``。``O_PATH`` FD 可用于元数据查询，但不能 读写、定位或执行 ioctl。"
+msgstr "nsfs ハンドルはメタデータと ioctl を提供します。書き込みモードまたは ``O_TRUNC`` で開くと ``EPERM`` を返し、``O_PATH`` はこれらのフラグを無視します。通常 FD のスカラー、位置指定、ベクトル読み取りは ``EINVAL``、書き込みは ``EBADF``、有効な ``whence`` の ``lseek()`` は ``ESPIPE`` を返します。``NS_GET_NSTYPE`` は実際の型に応じて ``CLONE_NEWNS`` または ``CLONE_NEWUSER`` を返し、``FIONREAD`` はゼロを書き込みます。未対応の namespace ioctl は ``ENOTTY`` を返します。``O_PATH`` FD はメタデータ照会に使えますが、読み書き、シーク、ioctl は実行できません。"
+
+msgid "切换后 root 和 cwd 均为目标挂载图的可见根，已有 FD 和 umask 保持不变。句柄 仍可在原进程退出或切换命名空间后使用。"
+msgstr "切り替え後の root と cwd は対象マウントグラフの可視ルートを指します。既存の FD と umask は保持されます。元のプロセスが終了した後や名前空間を切り替えた後もハンドルを使用できます。"
+
+msgid "加入命名空间"
+msgstr "名前空間への参加"
+
+msgid "成功加入用户空间后，全局 UID/GID、补充组、no_new_privs、root、cwd 和 umask 保留。permitted、effective 和 bounding 包含全部已支持能力，inheritable、 ambient 和 securebits 清零。作用域权限增加时清除父死亡信号并限制可转储状态。 检查失败保留原凭据与文件系统状态。"
+msgstr "ユーザー名前空間への参加が成功すると、グローバル UID/GID、補助グループ、no_new_privs、root、cwd、umask を保持します。permitted、effective、bounding にはサポートする全能力を設定し、inheritable、ambient、securebits をクリアします。作用域内の権限が増加すると親死亡シグナルを解除してダンプ可能性を制限します。検査失敗時は元の資格情報とファイルシステム状態を保持します。"
+
+msgid "无效 FD 或 ``O_PATH`` FD 返回 ``EBADF``。非 nsfs FD、类型不匹配和不支持的 类型返回 ``EINVAL``。当前支持 mount 与 user 句柄，pidfd 和 nsfs 句柄的 bind mount 仍未接通。参见 :doc:`../core-api/mount-namespaces`。"
+msgstr "無効な FD と ``O_PATH`` FD は ``EBADF`` を返します。nsfs 以外の FD、型の不一致、未対応の型は ``EINVAL`` を返します。mount と user のハンドルに対応します。pidfd と nsfs ハンドルの bind mount は未接続です。:doc:`../core-api/mount-namespaces` を参照してください。"

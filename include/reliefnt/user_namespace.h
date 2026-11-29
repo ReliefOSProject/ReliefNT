@@ -13,6 +13,7 @@ struct user_namespace_id_map;
  */
 struct user_namespace {
     uint64_t references;
+    uint64_t nsfs_inode; /* Execution-owned, stable across all namespace handles. */
     struct user_namespace *parent;
     uint32_t owner;
     uint32_t level;
@@ -152,6 +153,16 @@ void sched_task_user_namespace_install(struct task *task, struct user_namespace 
  * root/cwd/umask sharing, namespace references and publication state.
  */
 int sched_task_user_namespace_unshare(struct task *task, bool new_mount_namespace);
+
+/** @brief Join an authorized user scope through an authenticated held handle.
+ * @param task Current execution-owned task, required.
+ * @param ns Borrowed target held by the caller, NULL for the initial scope.
+ * @return Zero, -EINVAL for the same scope, a live thread group or shared FS,
+ * or -EPERM without target CAP_SYS_ADMIN. All rejection paths preserve state.
+ * Retains the target on success and applies namespace-local credential reset.
+ * Allocation-free and called outside scheduler_lock.
+ */
+int sched_task_user_namespace_join(struct task *task, struct user_namespace *ns);
 
 /** @brief Retain an existing namespace or the permanent initial scope.
  * @param ns Borrowed live namespace, nullable for the initial namespace.

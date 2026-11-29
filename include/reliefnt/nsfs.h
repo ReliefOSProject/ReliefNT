@@ -1,10 +1,13 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #ifndef RELIEFNT_NSFS_H
 #define RELIEFNT_NSFS_H
+#include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 struct vfs_namespace;
 struct vfs_path;
+struct user_namespace;
 
 /** @brief Create a detached nsfs path retaining the actual mount graph.
  * @param ns Borrowed live graph, stable under execution ownership.
@@ -13,6 +16,14 @@ struct vfs_path;
  */
 int nsfs_create_path(struct vfs_namespace *ns, struct vfs_path *out);
 
+/** @brief Create an authentic nsfs path retaining a user namespace.
+ * @param ns Borrowed live scope, NULL selects the permanent initial scope.
+ * @param out Required empty destination receiving one owned path.
+ * @return Zero or negative errno, with an empty output on failure.
+ * Execution ownership required; takes one scope reference until final close.
+ */
+int nsfs_create_user_path(struct user_namespace *ns, struct vfs_path *out);
+
 /** @brief Identify the mount graph from an authentic retained nsfs inode.
  * @param path Borrowed held path under execution ownership, nullable.
  * @return Borrowed graph valid while the path is held, or NULL for another
@@ -20,11 +31,35 @@ int nsfs_create_path(struct vfs_namespace *ns, struct vfs_path *out);
  */
 struct vfs_namespace *nsfs_path_namespace(const struct vfs_path *path);
 
+/** @brief Identify a user scope through an authentic retained nsfs inode.
+ * @param path Borrowed path under execution ownership, nullable.
+ * @param out Required borrowed scope output, NULL for the initial scope.
+ * @return True for an authentic user handle. False clears the output.
+ * The returned scope stays live while the path is held.
+ */
+bool nsfs_path_user_namespace(const struct vfs_path *path, struct user_namespace **out);
+
+/** @brief Authenticate an nsfs inode and query its namespace type.
+ * @param path Borrowed held path under execution ownership, nullable.
+ * @return CLONE_NEWNS, CLONE_NEWUSER, or zero for another inode.
+ * No allocation, references, user access or textual name resolution.
+ */
+uint32_t nsfs_path_type(const struct vfs_path *path);
+
 /** @brief Generate a namespace magic-link label without allocating a handle.
- * @param ns Borrowed live graph, nullable.
+ * @param ns Borrowed live graph, nullable, under execution ownership.
  * @param buffer Required output, not NUL-terminated.
  * @param capacity Maximum bytes to copy.
  * @return Number of bytes copied (possibly truncated), or negative errno.
  */
-int nsfs_readlink(const struct vfs_namespace *ns, char *buffer, size_t capacity);
+int nsfs_readlink(struct vfs_namespace *ns, char *buffer, size_t capacity);
+
+/** @brief Generate a user namespace magic-link label without allocating.
+ * @param ns Borrowed scope, NULL selects the initial scope.
+ * @param buffer Required output, not NUL-terminated.
+ * @param capacity Maximum bytes to copy.
+ * @return Copied byte count, possibly truncated, or negative errno.
+ * Execution ownership serializes lazy inode identity assignment.
+ */
+int nsfs_user_readlink(struct user_namespace *ns, char *buffer, size_t capacity);
 #endif

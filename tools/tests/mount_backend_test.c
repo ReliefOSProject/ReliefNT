@@ -168,7 +168,6 @@ static void real_instance_dispatch(struct storage_volume *volume)
     volume->fs_ops=counted_provider;
 }
 
-uint64_t mm_total_memory_kib(void){return 65536;}
 /** @brief Check mountinfo against fixture-provided native or anonymous dev_t.
  * @param ns Actual namespace. @param root Retained root path.
  * @param type Expected filesystem type. @param flags Expected attachment policy.
@@ -4648,7 +4647,7 @@ static struct vfs_namespace *namespace_handle_target;
 static int namespace_handle_lookup(const char *name, struct storage_node *node)
 {
     bool root = !strcmp(name, "/handles");
-    if (!root && strcmp(name, "/handles/mnt")) return -ENOENT;
+    if (!root && strcmp(name, "/handles/mnt") && strcmp(name, "/handles/user")) return -ENOENT;
     *node = (struct storage_node){.type = root ? RELIEFOS_FS_TYPE_DIR : RELIEFOS_FS_TYPE_SYMLINK,
         .flags = STORAGE_NODE_FLAG_PROC | (root ? 0 : STORAGE_NODE_FLAG_MAGIC_LINK)};
     return 0;
@@ -4657,12 +4656,14 @@ static int namespace_handle_lookup(const char *name, struct storage_node *node)
 /** @brief Resolve the fixture magic link to a real anonymous nsfs inode. */
 static int namespace_handle_follow(const char *name, struct vfs_path *out)
 {
+    if (!strcmp(name, "/handles/user")) return nsfs_create_user_path(NULL, out);
     assert(!strcmp(name, "/handles/mnt"));
     return nsfs_create_path(namespace_handle_target, out);
 }
 
 /** @brief Open a retained nsfs handle through real pathname, DAC and FD logic. */
-static void runtime_namespace_handle_open(struct vfs_namespace *ns, const struct vfs_path *root)
+static void runtime_namespace_handle_open(struct vfs_namespace *ns, const struct vfs_path *root,
+                                          bool user)
 {
     static const struct vfs_pseudo_provider provider = {
         .root = "/handles", .lookup = namespace_handle_lookup, .follow = namespace_handle_follow,
@@ -4681,7 +4682,8 @@ static void runtime_namespace_handle_open(struct vfs_namespace *ns, const struct
     sched_task_limits(&actor)->nofile.rlim_cur = 32;
     vfs_path_get(root, &actor.fs_paths.root);
     vfs_path_get(root, &actor.fs_paths.cwd);
-    char name[] = "/namespace-handles/mnt";
+    char name[32];
+    strcpy(name, user ? "/namespace-handles/user" : "/namespace-handles/mnt");
     lookup_user_base = (uintptr_t)name;
     lookup_user_bytes = sizeof(name);
     namespace_handle_target = ns;
@@ -4691,8 +4693,11 @@ static void runtime_namespace_handle_open(struct vfs_namespace *ns, const struct
                                      LINUX_O_PATH | LINUX_O_RDWR | LINUX_O_TRUNC, 0);
     assert(fd >= 0 && pathfd >= 0 && fd != pathfd);
     struct task_file *handle = task_file_for_fd(&actor, fd);
-    assert(nsfs_path_namespace(&handle->path_ref) == ns);
-    assert(nsfs_path_namespace(&task_file_for_fd(&actor, pathfd)->path_ref) == ns);
+    assert(nsfs_path_namespace(&handle->path_ref) == (user ? NULL : ns));
+    assert(nsfs_path_namespace(&task_file_for_fd(&actor, pathfd)->path_ref) == (user ? NULL : ns));
+    assert(nsfs_path_type(&handle->path_ref) == (user ? CLONE_NEWUSER : CLONE_NEWNS));
+    struct user_namespace *scope = (void *)1;
+    assert(nsfs_path_user_namespace(&handle->path_ref, &scope) == user && !scope);
     assert(task_fd_descriptor_flags(&actor, fd) == RELIEFOS_FD_CLOEXEC);
     assert(task_file_for_fd(&actor, pathfd)->flags & TASK_FILE_FLAG_PATH);
 
@@ -4717,7 +4722,8 @@ static void runtime_namespace_handle_open(struct vfs_namespace *ns, const struct
     cgroup_tasks[0] = NULL;
 
     int64_t result = 0;
-    assert(syscall_ioctl_front(&actor, fd, NS_GET_NSTYPE, UINT64_MAX, &result) && result == CLONE_NEWNS);
+    assert(syscall_ioctl_front(&actor, fd, NS_GET_NSTYPE, UINT64_MAX, &result) &&
+           result == (user ? CLONE_NEWUSER : CLONE_NEWNS));
     assert(syscall_ioctl_front(&actor, fd, NSIO << 8 | 0xff, 0, &result) && result == -ENOTTY);
     assert(syscall_ioctl_front(&actor, fd, FIONREAD, UINT64_MAX, &result) && result == -EFAULT);
     int32_t value = 1;
@@ -4748,7 +4754,8 @@ static void runtime_namespace_handle_open(struct vfs_namespace *ns, const struct
     vfs_path_put(&top);
     assert(!vfs_path_remove(ns, &point, true));
     vfs_path_put(&point);
-    puts("PASS nsfs descriptors: open, I/O, seek, ioctl and graph release");
+    puts(user ? "PASS user nsfs descriptors: open, I/O, seek, ioctl and initial scope"
+              : "PASS mount nsfs descriptors: open, I/O, seek, ioctl and graph release");
 }
 
 int main(int argc,char **argv)
@@ -4781,7 +4788,8 @@ int main(int argc,char **argv)
     assert(!vfs_namespace_init(&ns,mount));vfs_mount_put(mount);
     struct vfs_path root={0},old_dir={0},old_file={0},top={0},file={0};
     assert(!vfs_namespace_root(&ns,&root));
-    runtime_namespace_handle_open(&ns, &root);
+    runtime_namespace_handle_open(&ns, &root, false);
+    runtime_namespace_handle_open(&ns, &root, true);
     real_mount_description(&ns,&root,"tmpfs","rw");
     /* A registered storage codec without the audited epoch capability must
      * remain live even when it uses the common native VFS adapter. */
