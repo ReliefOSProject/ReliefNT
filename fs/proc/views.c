@@ -9,6 +9,7 @@
 #include <reliefnt/mm.h>
 #include <reliefnt/exec_file.h>
 #include <reliefnt/page_cache.h>
+#include <reliefnt/user_namespace.h>
 #include <linux/errno.h>
 #include <linux/fcntl.h>
 #include <linux/pidfd.h>
@@ -208,8 +209,10 @@ static void virtual_totals(struct task *t, struct memory_totals *out)
     }
     out->rss = address_space_user_resident_kib(&mm->as) * 1024;
 }
-/** @brief Render actual credential, signal, affinity and memory state.
- * @param t Borrowed live task. @param s Required output, execution-owned.
+/** @brief Render status with IDs mapped through the current viewer namespace.
+ * @param t Borrowed live task with kernel-global credentials.
+ * @param s Required output, execution-owned. Open views retain rendered bytes.
+ * Mapping is allocation-free and leaves all target credentials unchanged.
  */
 static void status(struct task *t, struct text_stream *s)
 {
@@ -224,15 +227,17 @@ static void status(struct task *t, struct text_stream *s)
     field(s, "\nTgid:\t", sched_task_tgid(t), "\n");
     field(s, "Pid:\t", t->pid, "\n");
     field(s, "PPid:\t", t->parent_pid, "\n");
+    const struct task *viewer = sched_current_task();
+    const struct user_namespace *user_ns = viewer ? viewer->user_ns : NULL;
     uint32_t ids[] = {t->uid, t->euid, t->suid, t->fsuid, t->gid, t->egid, t->sgid, t->fsgid};
     for (unsigned i = 0; i < 8; ++i) {
         text_string(s, i == 0 ? "Uid:\t" : i == 4 ? "\nGid:\t" : "\t");
-        text_unsigned(s, ids[i]);
+        text_unsigned(s, user_namespace_id_from_kernel_munged(user_ns, i >= 4, ids[i]));
     }
     text_string(s, "\nGroups:\t");
     if (t->groups)
         for (uint32_t i = 0; i < t->groups->count; ++i) {
-            text_unsigned(s, t->groups->ids[i]);
+            text_unsigned(s, user_namespace_id_from_kernel_munged(user_ns, true, t->groups->ids[i]));
             text_string(s, " ");
         }
     text_string(s, "\nUmask:\t");

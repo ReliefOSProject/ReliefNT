@@ -14,6 +14,73 @@ static size_t read_all(const char *path)
     return n;
 }
 
+/** @brief Check status IDs against the viewer namespace and captured open bytes. */
+static void namespace_status(void)
+{
+    unsigned before = proc_allocations;
+    struct task creator = {.cap_effective = UINT64_MAX};
+    struct user_namespace *user_ns;
+    struct user_namespace_file map;
+    uint32_t written;
+    const char uid_map[] = "0 1000 8\n", gid_map[] = "40 100 8\n";
+    assert(!current.user_ns);
+    assert(!user_namespace_create(&creator, &user_ns));
+    assert(!user_namespace_file_open(user_ns, &creator, USER_NAMESPACE_UID_MAP, true, &map));
+    assert(!user_namespace_file_write(&map, &creator, 0, uid_map, sizeof(uid_map) - 1, &written));
+    user_namespace_file_close(&map);
+    assert(!user_namespace_file_open(user_ns, &creator, USER_NAMESPACE_GID_MAP, true, &map));
+    assert(!user_namespace_file_write(&map, &creator, 0, gid_map, sizeof(gid_map) - 1, &written));
+    user_namespace_file_close(&map);
+
+    struct task *target = &extra_tasks[0];
+    *target = (struct task){.pid = 100, .name = "namespace-status",
+        .uid = 1000, .euid = 1001, .suid = 1002, .fsuid = 9000,
+        .gid = 100, .egid = 101, .sgid = 102, .fsgid = 900};
+    const uint32_t groups[] = {100, 103, 900};
+    assert(!task_groups_set(target, groups, 3));
+    visible_tasks = 2;
+    current.user_ns = user_ns;
+    read_all("/proc/100/status");
+    assert(strstr(output, "Uid:\t0\t1\t2\t65534\n"));
+    assert(strstr(output, "Gid:\t40\t41\t42\t65534\n"));
+    assert(strstr(output, "Groups:\t40 43 65534 \n"));
+    read_all("/proc/100/task/100/status");
+    assert(strstr(output, "Uid:\t0\t1\t2\t65534\n"));
+
+    struct vfs_mount *mount = NULL;
+    struct vfs_namespace ns = {0};
+    struct vfs_path root = {0}, path = {0};
+    struct vfs_open_file *file = NULL;
+    assert(!proc_create_vfs_mount(&mount));
+    assert(!vfs_namespace_init(&ns, mount));
+    vfs_mount_put(mount);
+    assert(!vfs_namespace_root(&ns, &root));
+    assert(!vfs_path_lookup(&ns, &root, &root, "100/status", 0, &path));
+    assert(!vfs_file_open(&path, 0, &file));
+    current.user_ns = NULL;
+    user_namespace_put(user_ns);
+    uint32_t got;
+    assert(!vfs_file_read(file, 0, sliced, sizeof(sliced) - 1, &got));
+    sliced[got] = 0;
+    assert(strstr(sliced, "Uid:\t0\t1\t2\t65534\n"));
+    assert(strstr(sliced, "Gid:\t40\t41\t42\t65534\n"));
+    assert(strstr(sliced, "Groups:\t40 43 65534 \n"));
+    read_all("/proc/100/status");
+    assert(strstr(output, "Uid:\t1000\t1001\t1002\t9000\n"));
+    assert(strstr(output, "Gid:\t100\t101\t102\t900\n"));
+    assert(strstr(output, "Groups:\t100 103 900 \n"));
+    assert(target->uid == 1000 && target->fsuid == 9000);
+    assert(target->gid == 100 && target->fsgid == 900 && target->groups->ids[0] == 100);
+    vfs_file_close(file);
+    vfs_path_put(&path);
+    vfs_path_put(&root);
+    assert(!vfs_namespace_destroy(&ns));
+    sched_task_identity_detach(target);
+    task_groups_release(target);
+    visible_tasks = 1;
+    assert(proc_allocations == before);
+}
+
 static void thread_paths(void)
 {
     extra_tasks[0] = (struct task){.pid = 100, .tgid = 42, .name = "worker", .cpu_ticks = 77};
@@ -290,6 +357,7 @@ static void long_snapshots(void)
 
 int main(void)
 {
+    namespace_status();
     thread_paths();
     thread_directory_links();
     io_views();

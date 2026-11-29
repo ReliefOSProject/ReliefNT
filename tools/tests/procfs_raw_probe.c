@@ -6,8 +6,11 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <linux/syscall.h>
+#include <linux/mman.h>
 
-static char contents[65536];
+static char initial_contents[65536];
+static char *contents = initial_contents;
+static size_t contents_capacity = sizeof(initial_contents);
 static long output = 1;
 static unsigned char thread_stack[32768] __attribute__((aligned(16)));
 static int thread_complete;
@@ -135,8 +138,10 @@ static int udp_has_data(const char *text)
     return 0;
 }
 
-/** @brief Open, read in seven-byte pieces, rewind and close an actual proc file.
- * @param path Intrinsic path. @return Bytes in contents, including binary data.
+/** @brief Read a complete proc file in seven-byte pieces, then rewind and close.
+ * Anonymous buffers grow for host-wide tables and replace prior buffers only
+ * after successful allocation. @param path Intrinsic path.
+ * @return Bytes retained in contents, including binary data.
  */
 static size_t read_file(const char *path)
 {
@@ -144,7 +149,21 @@ static size_t read_file(const char *path)
     require(fd >= 0, path);
     size_t used = 0;
     for (;;) {
-        require(used + 8 < sizeof(contents), "snapshot capacity");
+        if (contents_capacity - used < 8) {
+            require(contents_capacity <= SIZE_MAX / 2, "snapshot capacity overflow");
+            size_t capacity = contents_capacity * 2;
+            long address = call(__NR_mmap, 0, (long)capacity, LINUX_PROT_READ | LINUX_PROT_WRITE,
+                                LINUX_MAP_PRIVATE | LINUX_MAP_ANONYMOUS, -1, 0);
+            require(address >= 0, "snapshot allocation");
+            char *next = (char *)address;
+            for (size_t i = 0; i < used; ++i)
+                next[i] = contents[i];
+            if (contents != initial_contents)
+                require(call(__NR_munmap, (long)contents, (long)contents_capacity,
+                             0, 0, 0, 0) == 0, "snapshot release");
+            contents = next;
+            contents_capacity = capacity;
+        }
         long n = call(__NR_read, fd, (long)(contents + used), 7, 0, 0, 0);
         require(n >= 0 && n <= 7, path);
         if (!n)
@@ -268,7 +287,7 @@ __attribute__((used, noreturn)) static void probe_main(void)
     require(contains(contents, "Threads:"), "thread-self status");
     long tasks = call(__NR_open, (long)"/proc/self/task", 0, 0, 0, 0, 0);
     require(tasks >= 0, "task directory");
-    require(call(__NR_getdents64, tasks, (long)contents, sizeof(contents), 0, 0, 0) > 0,
+    require(call(__NR_getdents64, tasks, (long)contents, (long)contents_capacity, 0, 0, 0) > 0,
             "task entries");
     call(__NR_close, tasks, 0, 0, 0, 0, 0);
     size_t bytes = read_file("/proc/self/auxv");

@@ -450,3 +450,6 @@ msgstr ""
 "only before the GID map is published and is irreversible and inherited by"
 " child scopes. allow cannot reverse denial. Map and setgroups files "
 "accept zero-length truncation and reject nonzero lengths."
+
+msgid "``status`` 的四个 ``Uid``、四个 ``Gid`` 和 ``Groups`` 中的补充组按生成视图时 调用者的用户命名空间输出。未映射的 ID 显示为 65534，目标任务的内部凭据保持 全局 ID。成功打开的文件保存已渲染字节，之后切换空间或转交描述符继续读取 原视图，重新打开时使用新调用者的空间。"
+msgstr "The four ``Uid`` fields, four ``Gid`` fields and supplementary ``Groups`` in ``status`` use the user namespace of the caller generating the view. Unmapped IDs appear as 65534. The target task retains kernel-global credentials. A successfully opened file retains the rendered bytes across namespace changes or descriptor transfers. Reopening uses the new caller namespace."
