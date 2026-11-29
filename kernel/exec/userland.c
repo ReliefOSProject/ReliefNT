@@ -30,6 +30,7 @@
 #include <reliefnt/vdso.h>
 #include <reliefos/layout.h>
 #include <reliefnt/permissions.h>
+#include <reliefnt/user_namespace.h>
 #include <reliefnt/net.h>
 #include <reliefnt/usb.h>
 #include <reliefnt/mount.h>
@@ -324,6 +325,8 @@ static int write_user_u64(const struct address_space *as, uint64_t vaddr, uint64
  * @param vdso_ehdr Mapped vDSO ELF header address, or zero when absent.
  * @return Zero or negative stack budget/mapping errno. Native ELF starts with
  * no loader finalizer in RDX; the private interpreter still receives envp.
+ * UID/GID auxv entries use the image's user namespace and overflow identity.
+ * Secure-exec decisions retain the stored global identities.
  */
 static int prepare_user_exec_stack(struct task *task, const char *execfn, uint64_t vdso_ehdr)
 {
@@ -453,10 +456,10 @@ static int prepare_user_exec_stack(struct task *task, const char *execfn, uint64
             AT_PAGESZ, 4096,
             AT_BASE, task->dynamic_launch.interp_base,
             AT_ENTRY, task->dynamic_launch.main_entry,
-            AT_UID, task->uid,
-            AT_EUID, task->euid,
-            AT_GID, task->gid,
-            AT_EGID, task->egid,
+            AT_UID, user_namespace_id_from_kernel_munged(task->user_ns, false, task->uid),
+            AT_EUID, user_namespace_id_from_kernel_munged(task->user_ns, false, task->euid),
+            AT_GID, user_namespace_id_from_kernel_munged(task->user_ns, true, task->gid),
+            AT_EGID, user_namespace_id_from_kernel_munged(task->user_ns, true, task->egid),
             AT_SECURE, task->secure_exec || task->uid != task->euid || task->gid != task->egid,
             AT_RANDOM, random_base,
             AT_RSEQ_FEATURE_SIZE, 32,
@@ -508,6 +511,8 @@ static int prepare_user_exec_stack(struct task *task, const char *execfn, uint64
  * @return Zero or metadata/unsupported errno; applies set-ID, nosuid,
  * shared-filesystem, capability, secure-exec and dumpability rules. No
  * diagnostic pathname lookup or graph/module lock spans metadata callbacks.
+ * Stored IDs remain global. Set-ID requires both file ownership IDs to be
+ * mapped in the image's user namespace, whose UID zero defines root.
  */
 static int userland_prepare_exec_credentials(struct task *next, const struct task *old)
 {
@@ -518,16 +523,19 @@ static int userland_prepare_exec_credentials(struct task *next, const struct tas
     uint64_t mount_flags=vfs_path_mount_flags(image);
     /* bprm_fill_uid reads the held ELF inode under the execution/storage lock.
      * An interpreter's set-ID bits never replace the main ELF's authority. */
-    if (!old->no_new_privs && !(mount_flags & MS_NOSUID)) {
+    if (!old->no_new_privs && !(mount_flags & MS_NOSUID) &&
+        user_namespace_id_from_kernel(next->user_ns, false, file.uid) != UINT32_MAX &&
+        user_namespace_id_from_kernel(next->user_ns, true, file.gid) != UINT32_MAX) {
         if ((file.mode & 06000) && !sched_task_mm(next)->executable_inode) return -95;
         if (file.mode & 04000) next->euid = file.uid;
         if ((file.mode & 02010) == 02010) next->egid = file.gid;
     }
     /* Linux commoncap.c:cap_bprm_creds_from_file, without file capabilities. */
-    bool effective = !(old->securebits & SECBIT_NOROOT) && !next->euid;
+    uint32_t root = user_namespace_id_to_kernel(next->user_ns, false, 0);
+    bool effective = !(old->securebits & SECBIT_NOROOT) && next->euid == root;
     bool setid = next->euid != old->uid || next->egid != old->gid;
     uint64_t permitted = 0;
-    if (!(old->securebits & SECBIT_NOROOT) && (!next->uid || !next->euid))
+    if (!(old->securebits & SECBIT_NOROOT) && (next->uid == root || next->euid == root))
         permitted = old->cap_bset | old->cap_inheritable;
     /* A separate CLONE_FS holder can modify the new image's cwd/root. The
      * execution gate serializes this check through the start of sibling
@@ -546,7 +554,7 @@ static int userland_prepare_exec_credentials(struct task *next, const struct tas
     next->cap_permitted = permitted | next->cap_ambient;
     next->cap_effective = effective ? next->cap_permitted : next->cap_ambient;
     next->securebits &= ~SECBIT_KEEP_CAPS;
-    next->secure_exec = setid || (next->uid &&
+    next->secure_exec = setid || (next->uid != root &&
         (effective || (next->cap_permitted & ~next->cap_ambient)));
     /* Linux fs/exec.c:setup_new_exec clears pdeath_signal on bprm->secureexec
      * so a parent cannot signal a privileged program. */
