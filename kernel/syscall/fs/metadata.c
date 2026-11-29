@@ -3,9 +3,10 @@
 #include <reliefnt/swap.h>
 
 /* Retain attachment metadata alongside the completed inode snapshot while
- * preparing user output. Neither value is collected again on copyout retry. */
+ * preparing user output. These values are not collected again on copyout retry. */
 struct metadata_stat_result {
     struct linux_stat_abi stat;
+    uint64_t mount_id;
     bool mount_root;
 };
 
@@ -133,8 +134,8 @@ static int metadata_fd_statfs(struct task *task,int fd,struct linux_statfs_abi *
  * @param out Caller-owned inode and attachment snapshot.
  * @param slot Receives the optional retry-owned result slot.
  * @return Zero or negative errno. The common retry scope keeps the completed
- * operand across metadata waits. Only the actual resolved path determines
- * mount-root status, not a proc link standing in for a pathless descriptor.
+ * operand across metadata waits. Mount ID and root status describe the actual
+ * resolved path, not a proc link standing in for a pathless descriptor.
  */
 static int metadata_at_stat(struct vfs_namespace *ns,struct task *task,int32_t dirfd,
                               const char *pathname,uint32_t flags,struct metadata_stat_result *out,
@@ -155,7 +156,10 @@ static int metadata_at_stat(struct vfs_namespace *ns,struct task *task,int32_t d
             else rc=fallback ? linux_stat_from_fd(task,dirfd,false,&out->stat) :
                                linux_stat_from_path(&out->stat,&found.path);
             if(!rc) {
-                out->mount_root=!found.has_stat && !fallback && vfs_path_is_mount_root(&found.path);
+                if(!found.has_stat && !fallback) {
+                    out->mount_id=vfs_path_mount_id(&found.path);
+                    out->mount_root=vfs_path_is_mount_root(&found.path);
+                }
                 storage_release_task_io(task->pid);
             }
         }
@@ -175,7 +179,8 @@ static int metadata_at_stat(struct vfs_namespace *ns,struct task *task,int32_t d
  * @return Zero or negative errno. Outputs are copied only after successful
  * metadata retrieval and writable-range validation. Provider waits retain the
  * original inode/OFD; no graph/module spinlock spans I/O. Statx advertises
- * mount-root detection even when the queried object is not a mount root.
+ * mount-root detection and reports the legacy mount ID when available,
+ * regardless of the requested mask.
  */
 int64_t syscall_metadata(struct vfs_namespace *ns,struct task *task,uint64_t number,
                            uint64_t a0,uint64_t a1,uint64_t a2,uint64_t a3,uint64_t a4)
@@ -248,6 +253,10 @@ int64_t syscall_metadata(struct vfs_namespace *ns,struct task *task,uint64_t num
     if(statx) {
         struct linux_statx extended;
         linux_statx_from_legacy(&extended,&value.stat,LINUX_STATX_BASIC_STATS);
+        if(value.mount_id) {
+            extended.stx_mask |= LINUX_STATX_MNT_ID;
+            extended.stx_mnt_id=value.mount_id;
+        }
         extended.stx_attributes_mask |= LINUX_STATX_ATTR_MOUNT_ROOT;
         if(value.mount_root)extended.stx_attributes |= LINUX_STATX_ATTR_MOUNT_ROOT;
         *(struct linux_statx *)(uintptr_t)output=extended;

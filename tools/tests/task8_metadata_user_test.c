@@ -91,6 +91,9 @@ int task_pty_node_from_endpoint(const struct task_pty_fd *endpoint,uint32_t impl
 /** @brief Reject a mount-root check in the legacy fstat/readlink fixture. */
 bool vfs_path_is_mount_root(const struct vfs_path *path)
 { (void)path;abort(); }
+/** @brief Reject a mount ID lookup in the legacy fstat/readlink fixture. */
+uint64_t vfs_path_mount_id(const struct vfs_path *path)
+{ (void)path;abort(); }
 int task_pty_stream_for_fd(struct task *task,int fd)
 { (void)task;(void)fd;return -1; }
 const struct storage_node *vfs_path_node(const struct vfs_path *path)

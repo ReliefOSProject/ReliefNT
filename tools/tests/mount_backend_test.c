@@ -3018,30 +3018,44 @@ static void runtime_unbindable(struct vfs_namespace *ns,const struct vfs_path *r
     puts("PASS mount propagation types: root and capability checks, recursive private, unbindable mountinfo and bind pruning");
 }
 
-/** @brief Exercise statx on a mount and a subdirectory bind sharing inode identity.
+/** @brief Verify statx mount metadata against mountinfo, including a bind of the same inode.
  * @param ns Test-owned namespace. @param actor Calling task with held root and cwd.
  */
-static void runtime_statx_mount_root(struct vfs_namespace *ns,struct task *actor)
+static void runtime_statx_mount_metadata(struct vfs_namespace *ns,struct task *actor)
 {
     struct {
         const char source[32],bind[32],mounted[40],empty[1];
         struct linux_statx result;
     } user={"/rbind-source/view","/rbind-target","/rbind-source/view/child","",{0}};
+    const char *mountpoints[]={"/",user.bind,user.mounted};
+    uint64_t ids[3]={0};char table[6144];uint32_t count=0;
+    assert(!vfs_read_mount_table(ns,&actor->fs_paths.root,true,0,table,sizeof(table)-1,&count));table[count]=0;
+    for(const char *row=table;*row;) {
+        char point[128];uint64_t id;
+        assert(sscanf(row,"%" SCNu64 " %*s %*s %*s %127s",&id,point)==2);
+        for(unsigned i=0;i<3;++i)if(!strcmp(point,mountpoints[i]))ids[i]=id;
+        row=strchr(row,'\n');assert(row);++row;
+    }
+    assert(ids[0] && ids[1] && ids[2] && ids[0]!=ids[1]);
     const uint64_t root_attr=LINUX_STATX_ATTR_MOUNT_ROOT;
-    const uint32_t mask=LINUX_STATX_TYPE|LINUX_STATX_INO;
+    const uint32_t mask=LINUX_STATX_TYPE|LINUX_STATX_INO|LINUX_STATX_MNT_ID;
+    const uint32_t unique=0x00004000u; /* STATX_MNT_ID_UNIQUE, not implemented. */
     const uint32_t flags=LINUX_AT_NO_AUTOMOUNT|LINUX_AT_STATX_DONT_SYNC;
     uintptr_t previous_base=lookup_user_base;size_t previous_bytes=lookup_user_bytes;
     lookup_user_base=(uintptr_t)&user;lookup_user_bytes=sizeof(user);
     const uint64_t out=(uintptr_t)&user.result;
     assert(!syscall_metadata(ns,actor,LINUX_SYS_STATX,LINUX_AT_FDCWD,(uintptr_t)user.source,flags,mask,out));
-    assert((user.result.stx_mask&mask)==mask);
+    assert((user.result.stx_mask&mask)==mask && user.result.stx_mnt_id==ids[0]);
     assert((user.result.stx_attributes_mask&root_attr) && !(user.result.stx_attributes&root_attr));
     struct linux_statx source=user.result;
-    assert(!syscall_metadata(ns,actor,LINUX_SYS_STATX,LINUX_AT_FDCWD,(uintptr_t)user.bind,flags,mask,out));
+    assert(!syscall_metadata(ns,actor,LINUX_SYS_STATX,LINUX_AT_FDCWD,(uintptr_t)user.bind,flags,mask|unique,out));
+    assert((user.result.stx_mask&(mask|unique))==mask && user.result.stx_mnt_id==ids[1]);
     assert((user.result.stx_attributes_mask&root_attr) && (user.result.stx_attributes&root_attr));
     assert(user.result.stx_ino==source.stx_ino && user.result.stx_dev_major==source.stx_dev_major &&
            user.result.stx_dev_minor==source.stx_dev_minor);
-    assert(!syscall_metadata(ns,actor,LINUX_SYS_STATX,LINUX_AT_FDCWD,(uintptr_t)user.mounted,flags,mask,out));
+    assert(!syscall_metadata(ns,actor,LINUX_SYS_STATX,LINUX_AT_FDCWD,(uintptr_t)user.mounted,flags,unique,out));
+    assert((user.result.stx_mask&(LINUX_STATX_MNT_ID|unique))==LINUX_STATX_MNT_ID &&
+           user.result.stx_mnt_id==ids[2]);
     assert((user.result.stx_attributes_mask&root_attr) && (user.result.stx_attributes&root_attr));
 
     int fd=syscall_open_object(ns,actor,LINUX_AT_FDCWD,(uintptr_t)user.bind,LINUX_O_PATH,0);
@@ -3050,6 +3064,7 @@ static void runtime_statx_mount_root(struct vfs_namespace *ns,struct task *actor
     struct linux_statx expected=user.result;user.result=(struct linux_statx){0};
     assert((expected.stx_attributes_mask&root_attr) && (expected.stx_attributes&root_attr));
     assert(expected.stx_ino==source.stx_ino);
+    assert((expected.stx_mask&LINUX_STATX_MNT_ID) && expected.stx_mnt_id==ids[1]);
 
     struct trap_frame frame={.rax=LINUX_SYS_STATX,.rdi=fd,.rsi=(uintptr_t)user.empty,
         .rdx=LINUX_AT_EMPTY_PATH,.r8=out};
@@ -3068,9 +3083,10 @@ static void runtime_statx_mount_root(struct vfs_namespace *ns,struct task *actor
     assert(fd>=0);anonymous->node.type=RELIEFOS_FS_TYPE_FILE;
     assert(!syscall_metadata(ns,actor,LINUX_SYS_STATX,fd,0,LINUX_AT_EMPTY_PATH,mask,out));
     assert((user.result.stx_attributes_mask&root_attr) && !(user.result.stx_attributes&root_attr));
+    assert(!(user.result.stx_mask&LINUX_STATX_MNT_ID) && !user.result.stx_mnt_id);
     task_discard_file_fd(actor,fd);
     lookup_user_base=previous_base;lookup_user_bytes=previous_bytes;
-    puts("PASS statx mount root: native mount, bind identity, O_PATH and cached copyout");
+    puts("PASS statx mount metadata: mountinfo IDs, bind identity, O_PATH and cached copyout");
 }
 
 /** @brief Clone only the selected directory's mount topology, or publish none of it.
@@ -3130,7 +3146,7 @@ static void runtime_recursive_bind(struct vfs_namespace *ns,const struct vfs_pat
     }
     assert(vfs_path_lookup(ns,root,root,"/rbind-target/outside",0,&(struct vfs_path){0})==-ENOENT);
     sched_task_limits(&actor)->nofile.rlim_cur=32;
-    runtime_statx_mount_root(ns,&actor);
+    runtime_statx_mount_metadata(ns,&actor);
     assert(vfs_mount_unmount(ns,&bound)==-EBUSY);
     assert(!vfs_mount_unmount(ns,&copy[1]));vfs_path_put(&copy[1]);
     assert(!vfs_mount_unmount(ns,&copy[0]));vfs_path_put(&copy[0]);
