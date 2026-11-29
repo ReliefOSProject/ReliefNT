@@ -217,11 +217,12 @@ static int mount_backend(struct vfs_namespace *ns,struct task *task,const char *
  * @return Zero or negative Linux errno/internal EAGAIN. Text and lookup state
  * remain scope-owned across waits; temporary unscoped allocations are always
  * freed. The resulting graph owns backend lifetime, without target prefixes.
+ * The mounted graph is owned by the initial user namespace.
  */
 int64_t syscall_mount_control(struct vfs_namespace *ns,struct task *task,uint64_t number,
                                  uint64_t a0,uint64_t a1,uint64_t a2,uint64_t a3,uint64_t a4)
 {
-    if(!task || !(task->cap_effective&(1ULL<<CAP_SYS_ADMIN)))return -RELIEFOS_EPERM;
+    if(!task || !(task_initial_capabilities(task)&(1ULL<<CAP_SYS_ADMIN)))return -RELIEFOS_EPERM;
     if(!ns)return -RELIEFOS_ENOENT;
     if(number==__NR_fsopen || number==__NR_fsconfig || number==__NR_fsmount || number==__NR_move_mount)
         return syscall_new_mount_control(ns,task,number,a0,a1,a2,a3,a4);

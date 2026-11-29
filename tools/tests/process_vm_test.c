@@ -17,6 +17,17 @@ static unsigned allocations, faults;
 static int fail_allocations;
 static uint64_t inaccessible_physical;
 static struct { uint64_t address; unsigned refs; } pages[2048];
+/** @brief Report the free capacity of the fixture's physical page pool.
+ * @return Free capacity in KiB for the paging allocation diagnostics.
+ */
+uint64_t mm_free_memory_kib(void)
+{
+    uint64_t free_pages = 0;
+    for (size_t i = 0; i < sizeof(pages) / sizeof(pages[0]); ++i)
+        if (!pages[i].refs) ++free_pages;
+    return free_pages * 4;
+}
+
 void *kernel_malloc(size_t n)
 { if (fail_allocations) return NULL; void *p = malloc(n); if (p) ++allocations; return p; }
 void kernel_free(void *p) { if (p) { assert(allocations); --allocations; free(p); } }
@@ -135,6 +146,16 @@ int main(void)
     assert(transfer(20, local, 2, remote, 2, 0, false) == -LINUX_EPERM);
     caller.cap_effective = 1ULL << CAP_SYS_PTRACE;
     assert(transfer(20, local, 2, remote, 2, 0, false) == 16);
+    struct user_namespace local_scope = {.references = 1, .owner = 1000, .level = 1};
+    caller.user_ns = &local_scope;
+    assert(transfer(20, local, 2, remote, 2, 0, false) == -LINUX_EPERM);
+    target.user_ns = &local_scope;
+    assert(transfer(20, local, 2, remote, 2, 0, false) == 16);
+    caller.cap_effective = 0;
+    target.address_space.nondumpable = false;
+    target.user_ns = NULL;
+    assert(transfer(20, local, 2, remote, 2, 0, false) == -LINUX_EPERM);
+    caller.user_ns = NULL;
     caller.cap_effective = 0; target.address_space.nondumpable = false;
     caller.address_space.nondumpable = true;
     assert(transfer(10, local, 2, remote, 2, 0, false) == 16);

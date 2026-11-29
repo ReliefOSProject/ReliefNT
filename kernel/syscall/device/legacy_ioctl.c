@@ -319,6 +319,7 @@ blit_out:
  * @return Original result, negative errno, or internal blocking/retry status.
  * @note The caller retains the kernel execution transaction and descriptor pins.
  * TIOCGPTN returns the master session's instance-local devpts index.
+ * Privileged device and console controls require capabilities in the initial user namespace.
  */
 int64_t syscall_legacy_ioctl(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
 {
@@ -423,7 +424,7 @@ int64_t syscall_legacy_ioctl(uint64_t number, uint64_t a0, uint64_t a1, uint64_t
             }
             if (a1 == BLKRRPART) {
                 /* Linux requires CAP_SYS_ADMIN for partition-table rescans. */
-                if (!task || !(task->cap_effective & (1ULL << CAP_SYS_ADMIN))) {
+                if (!task || !(task_initial_capabilities(task) & (1ULL << CAP_SYS_ADMIN))) {
                     return -RELIEFOS_EACCES;
                 }
                 if (partition_index >= 0) return -RELIEFOS_EINVAL;
@@ -634,19 +635,19 @@ int64_t syscall_legacy_ioctl(uint64_t number, uint64_t a0, uint64_t a1, uint64_t
         }
         if (a1 == VT_SETMODE) {
             if (task->controlling_pty_id != id &&
-                !(task->cap_effective & (1ULL << CAP_SYS_TTY_CONFIG))) return -RELIEFOS_EPERM;
+                !(task_initial_capabilities(task) & (1ULL << CAP_SYS_TTY_CONFIG))) return -RELIEFOS_EPERM;
             IOCTL_PREPARE(a2, sizeof(struct vt_mode), false, -RELIEFOS_EFAULT);
             if (!user_range_ok(a2, sizeof(struct vt_mode))) return -RELIEFOS_EFAULT;
             return pty_vt_set_mode(id, (const struct vt_mode *)(uintptr_t)a2);
         }
         if (a1 == VT_RELDISP) {
             if (task->controlling_pty_id != id &&
-                !(task->cap_effective & (1ULL << CAP_SYS_TTY_CONFIG))) return -RELIEFOS_EPERM;
+                !(task_initial_capabilities(task) & (1ULL << CAP_SYS_TTY_CONFIG))) return -RELIEFOS_EPERM;
             return pty_vt_release_display(id, (int)a2);
         }
         if (a1 == VT_ACTIVATE || a1 == VT_WAITACTIVE) {
             if (task->controlling_pty_id != id &&
-                !(task->cap_effective & (1ULL << CAP_SYS_TTY_CONFIG))) return -RELIEFOS_EPERM;
+                !(task_initial_capabilities(task) & (1ULL << CAP_SYS_TTY_CONFIG))) return -RELIEFOS_EPERM;
             if (a2 < 1 || a2 > 6) return -RELIEFOS_EINVAL;
             return a1 == VT_ACTIVATE ? pty_vt_switch((uint32_t)a2)
                                     : pty_vt_wait_active((uint32_t)a2);
@@ -664,14 +665,14 @@ int64_t syscall_legacy_ioctl(uint64_t number, uint64_t a0, uint64_t a1, uint64_t
         }
         if (a1 == KDSKBMODE) {
             if (task->controlling_pty_id != id &&
-                !(task->cap_effective & (1ULL << CAP_SYS_TTY_CONFIG))) return -RELIEFOS_EPERM;
+                !(task_initial_capabilities(task) & (1ULL << CAP_SYS_TTY_CONFIG))) return -RELIEFOS_EPERM;
             return pty_vt_set_keyboard_mode(id, (int)a2);
         }
         /* KDSETMODE changes who owns the display, so it follows the same rule
          * as the other VT ioctls: the controlling terminal or the
          * CAP_SYS_TTY_CONFIG capability. */
         if (task->controlling_pty_id != id &&
-            !(task->cap_effective & (1ULL << CAP_SYS_TTY_CONFIG)))
+            !(task_initial_capabilities(task) & (1ULL << CAP_SYS_TTY_CONFIG)))
             return -RELIEFOS_EPERM;
         if (a2 != KD_TEXT && a2 != KD_GRAPHICS) return -RELIEFOS_EINVAL;
         return pty_vt_set_graphics(id, a2 == KD_GRAPHICS);

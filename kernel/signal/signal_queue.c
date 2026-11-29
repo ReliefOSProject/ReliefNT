@@ -332,11 +332,12 @@ int kernel_signal_import_info(struct task *caller, uint64_t pointer, int sig,
  * @param sig Requested signal; SIGCONT also admits the same-session exception.
  * @return True when the sender is authorized, false for NULL tasks or denial.
  * Takes no locks or references and does not queue a signal.
+ * The CAP_KILL override is scoped to the target's owning user namespace.
  */
 bool kernel_signal_may_send(const struct task *caller, const struct task *target, int sig)
 {
     return caller && target && (sched_task_tgid(caller) == sched_task_tgid(target) ||
-        (caller->cap_effective & (1ULL << CAP_KILL)) ||
+        task_ns_capable(caller, target->user_ns, CAP_KILL) ||
         caller->uid == target->uid || caller->uid == target->suid ||
         caller->euid == target->uid || caller->euid == target->suid ||
         (sig == 18 && caller->process_session == target->process_session));

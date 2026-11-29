@@ -102,7 +102,10 @@ int main(void)
     assert(!sched_prepare_exec_current(exec_thread) && exec_thread->pid == 41);
     assert(!syscall_process_prctl(SUBREAPER_GET, (uintptr_t)&value.flag, 0, 0, 0) && value.flag == 1);
 
+    assert(!user_namespace_create(init, &zombie->user_ns));
+    struct user_namespace *zombie_scope = user_namespace_get(zombie->user_ns);
     sched_exit(zombie->pid, 37);
+    assert(zombie->user_ns == zombie_scope && zombie_scope->references == 2);
     assert(!*sched_task_process_pending(exec_thread));
     sched_exit(parent->pid, 24);
     assert(child->parent_pid == parent->pid && child->pdeath_parent_pid == last_thread->pid);
@@ -113,6 +116,8 @@ int main(void)
     int status = 0;
     assert(sched_wait_reap(41, 45, LINUX_WEXITED | LINUX_WNOTHREAD, &status, NULL) == 45 &&
            status == 37 << 8 && !sched_find(45));
+    assert(!zombie->user_ns && zombie_scope->references == 1);
+    user_namespace_put(zombie_scope);
 
     assert(!syscall_process_prctl(SUBREAPER_SET, 0, 0, 0, 0));
     assert(!syscall_process_prctl(SUBREAPER_GET, (uintptr_t)&value.flag, 0, 0, 0) && !value.flag);

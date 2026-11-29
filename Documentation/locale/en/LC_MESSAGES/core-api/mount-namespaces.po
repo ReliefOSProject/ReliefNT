@@ -191,3 +191,15 @@ msgstr "``vfs_mount_detached_root()`` explicitly exposes the root of a mount tha
 
 msgid "``vfs_mount_attach()`` 成功后，挂载和已持有路径转入目标命名空间的正常生命周期。 传播准备失败时保留游离状态、持有路径和原有策略，调用方可继续使用或重试。 路径与挂载引用在最后一次释放后按现有后端清理规则回收。"
 msgstr "After ``vfs_mount_attach()`` succeeds, the mount and its retained paths enter the normal lifecycle of the target namespace. If propagation preparation fails, the detached state, retained paths and existing policy remain intact so that the caller can continue using the mount or retry. After the last path and mount references are released, cleanup follows the existing backend rules."
+
+msgid "凭据权限作用域"
+msgstr "Credential capability scope"
+
+msgid "任务凭据持有引用计数的用户命名空间，空指针表示初始空间。任务 UID/GID 使用 全局内核 ID。子空间记录创建者的有效 UID，并持有父空间引用，层级上限为 32。 fork 和内核启动继承空间引用，exec 保留该引用；僵尸任务在 wait 回收或槽位重用时 释放。清理登录身份继续保留所属空间。"
+msgstr "Task credentials hold a reference to a user namespace. A null pointer represents the initial namespace. Task UIDs and GIDs are global kernel IDs. A child namespace records its creator’s effective UID and retains its parent, with a nesting limit of 32. Fork and kernel-launched tasks inherit the reference. Exec keeps it, and wait or task-slot reuse releases the reference of a zombie. Clearing a login identity preserves the owning namespace."
+
+msgid "文件系统 DAC 特权覆盖、挂载图管理、设备、网络、IPC、时钟、重启、模块、内存锁定 和 OOM 调整等共享资源使用初始空间能力。信号、进程优先级、跨进程资源限制与 ptrace 按目标任务所属空间授权；提升硬资源上限仍要求初始空间能力。能力可作用于 后代空间，父空间中有效 UID 与子空间 owner 相同的任务拥有该子树的能力。 ptrace 的能力集合子集检查要求双方位于同一用户空间。capset、身份切换、securebits 及 seccomp 安装使用调用方所属空间的能力集合。"
+msgstr "Filesystem DAC overrides, mount graph management, devices, networking, IPC, the system clock, reboot, modules, memory locking, and OOM adjustments use initial-namespace capabilities for shared resources. Signals, process priorities, cross-process resource limits, and ptrace authorize capability overrides in the target task’s owning namespace. Raising a hard resource limit still requires initial-namespace capability. Capabilities extend to descendant namespaces. A task in the parent namespace whose effective UID matches the child’s owner has capabilities in that child’s subtree. Ptrace’s capability subset check requires both tasks to be in the same user namespace. Capset, identity changes, securebits, and seccomp installation use the caller’s own namespace capabilities."
+
+msgid "内核内部提供空间分配与引用接口。当前用户态 ``CLONE_NEWUSER`` 创建接口返回 ``EINVAL``，UID/GID 映射与用户空间句柄属于后续接入范围。"
+msgstr "The kernel provides internal namespace allocation and reference APIs. The user-space ``CLONE_NEWUSER`` creation interface currently returns ``EINVAL``. UID/GID mappings and user namespace handles will be added separately."

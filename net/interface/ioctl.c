@@ -141,13 +141,14 @@ int net_interface_configure_ipv4(uint32_t index, uint32_t address,
     return 0;
 }
 
+/** @copydoc net_interface_ioctl */
 int net_interface_ioctl(uint32_t request, uint64_t address)
 {
     bool change = request == SIOCSIFFLAGS || request == SIOCSIFADDR ||
         request == SIOCSIFNETMASK || request == SIOCSIFBRDADDR ||
         request == SIOCSIFMTU || request == SIOCADDRT || request == SIOCDELRT;
     struct task *task = sched_current_task();
-    if (change && (!task || !(task->cap_effective & (1ULL << CAP_NET_ADMIN))))
+    if (change && (!task || !(task_initial_capabilities(task) & (1ULL << CAP_NET_ADMIN))))
         return -LINUX_EPERM;
     if (request == SIOCADDRT || request == SIOCDELRT)
         return interface_route(task, request, address);

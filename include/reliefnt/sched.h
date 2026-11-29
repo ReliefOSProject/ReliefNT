@@ -7,6 +7,7 @@
 
 #include <reliefnt/task/types.h>
 #include <reliefnt/task/accessors.h>
+#include <reliefnt/user_namespace.h>
 
 /**
  * @brief Initialize the scheduler, its run queue, and the tick bookkeeping.
@@ -22,6 +23,7 @@ struct task *sched_create_kernel_task(const char *name,uint64_t entry,uint64_t l
 /**
  * @brief Prepare a blocked user task with inherited identity but no cgroup charge.
  * @return Prepared PID or negative errno. Caller finishes with sched_publish_user_task().
+ * A prepared child retains its parent's owning user namespace.
  */
 int64_t sched_create_user_task(const char *name, uint64_t entry, uint64_t stack_top,
                                 uint32_t parent_pid, uint32_t flags);
@@ -454,6 +456,7 @@ int sched_signal_action(uint32_t pid, int signal_number, uint32_t operation,
  * @param process_group Target process group identifier.
  * @param signal_number POSIX signal number.
  * @return Number of signalled tasks, or a negative scheduler error.
+ * CAP_KILL is checked in each target's owning user namespace.
  */
 int sched_signal_process_group(uint32_t sender_pid, uint32_t process_group,
                                int signal_number);

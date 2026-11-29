@@ -102,10 +102,11 @@ uint64_t sched_user_task_count(uint32_t uid)
     return count;
 }
 
+/** @copydoc task_nproc_denied_locked */
 bool task_nproc_denied_locked(const struct task *task)
 {
     return task && task->uid &&
-        !(task->cap_effective & ((1ULL << CAP_SYS_RESOURCE) | (1ULL << CAP_SYS_ADMIN))) &&
+        !(task_initial_capabilities(task) & ((1ULL << CAP_SYS_RESOURCE) | (1ULL << CAP_SYS_ADMIN))) &&
         user_task_count_locked(task->uid) >= sched_task_limits(task)->nproc.rlim_cur;
 }
 
@@ -194,6 +195,7 @@ uint32_t task_allocate_pid(void)
  * Caller holds scheduler_lock. Retires old PID identities before reuse so held
  * proc inodes cannot retarget. Preserves recycled thread CPU time on its still
  * published group leader; releases no filesystem or device resources here.
+ * Recycling releases the old task's owning user namespace reference.
  */
 struct task *alloc_task_slot(void)
 {
@@ -207,6 +209,8 @@ struct task *alloc_task_slot(void)
             task_release_limits(tasks[i]);
             fair_forget(tasks[i]);
             sched_task_identity_detach(tasks[i]);
+            user_namespace_put(tasks[i]->user_ns);
+            tasks[i]->user_ns = NULL;
             struct sched_task_object *object = (struct sched_task_object *)tasks[i];
             object->futex_exit = (struct futex_exit_cursor){0};
             object->exec_prepared = NULL;
@@ -426,6 +430,7 @@ struct task *sched_create_kernel_task(const char *name,uint64_t entry,uint64_t l
  * @param flags Initial task flags. @return Prepared PID or negative errno.
  * Prepares the address space and PID identity but neither charges cgroups nor
  * makes the task runnable. Execution ownership required through final publication.
+ * The prepared child retains the parent's owning user namespace.
  */
 int64_t sched_create_user_task(const char *name, uint64_t entry, uint64_t stack_top,
                                 uint32_t parent_pid, uint32_t flags)

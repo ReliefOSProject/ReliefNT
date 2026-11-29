@@ -1178,6 +1178,7 @@ static void userland_discard_prepared(struct task *prepared)
 /** @brief Publish a completely loaded image after all old-MM cleanup finishes.
  * @param task Current task. @param prepared Detached owned image.
  * @return Zero; all resources move exactly once or retire after publication.
+ * The user namespace reference remains owned by the live task across the credential copy.
  */
 static int userland_commit_prepared(struct task *task, struct task *prepared)
 {
@@ -1296,6 +1297,7 @@ int userland_exec_current_path(const struct vfs_path *image,const char *execfn,
     prepared = kernel_malloc(sizeof(*prepared));
     if (!prepared) return -12;
     __builtin_memset(prepared, 0, sizeof(*prepared));
+    /* The live task keeps ownership of the namespace until commit or discard. */
     prepared->credentials = task->credentials;
     sched_task_fs_inherit(prepared,task);
     vfs_path_get(image,&prepared->address_space.executable_path);

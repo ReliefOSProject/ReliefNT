@@ -383,13 +383,15 @@ static bool tcp_uses_ipv4(const struct net_socket *socket)
 
 /** @brief Reserve one TCP port across native and mapped families.
  * @param socket Unbound endpoint. @param ip Host-order IPv4 address when applicable.
- * @param port Requested host-order port or zero. @return Zero or negative errno. */
+ * @param port Requested host-order port or zero. @return Zero or negative errno.
+ * Binding a privileged port requires initial user namespace CAP_NET_BIND_SERVICE.
+ */
 static int tcp_bind_port(struct net_socket *socket, uint32_t ip, uint16_t port)
 {
     static uint16_t next_port = 49152;
     struct task *task = sched_current_task();
     if (socket->bound) return -LINUX_EINVAL;
-    if (port && port < 1024 && (!task || !(task->cap_effective & (1ULL << CAP_NET_BIND_SERVICE)))) return -LINUX_EACCES;
+    if (port && port < 1024 && (!task || !(task_initial_capabilities(task) & (1ULL << CAP_NET_BIND_SERVICE)))) return -LINUX_EACCES;
     for (unsigned attempt = 0; attempt < 16384; ++attempt) {
         uint16_t candidate = port ? port : next_port++;
         if (next_port < 49152) next_port = 49152;

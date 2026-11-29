@@ -170,6 +170,7 @@ static void sched_wait_usage(struct linux_rusage *out, const struct task *task)
  * execute outside it. WNOWAIT observes without consuming or logging a reap.
  * Consuming a zombie releases its cgroup charge and invalidates its retained
  * PID identity before PID unpublish.
+ * A consuming reap also releases the zombie's owning user namespace reference.
  */
 static int64_t sched_wait_child(uint32_t waiter_pid, int32_t wanted_pid,
                                 const struct task_identity *identity,
@@ -292,6 +293,8 @@ static int64_t sched_wait_child(uint32_t waiter_pid, int32_t wanted_pid,
             reap_task->parent_pid = 0;
             notify_pidfd = sched_task_pidfd_watched(reap_task);
             sched_task_identity_detach(reap_task);
+            user_namespace_put(reap_task->user_ns);
+            reap_task->user_ns = NULL;
             task_release_limits(reap_task);
             reap_task->flags &= ~(TASK_FLAG_WAITABLE_CHILD | TASK_FLAG_REAP_IN_PROGRESS);
             task_copy_name(reap_task, "reaped");

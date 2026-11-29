@@ -1412,6 +1412,7 @@ int64_t syscall_sync_object(struct vfs_namespace *ns,struct task *task,uint64_t 
  * Copied inputs and actual operands survive EAGAIN. Completed unmount sync
  * retires its own scoped lookup before busy checking, while a local path
  * protects the provider. No diagnostic path replay or lock across callbacks.
+ * The mounted graph is owned by the initial user namespace.
  */
 int64_t syscall_mount_control(struct vfs_namespace *ns,struct task *task,uint64_t number,
                                  uint64_t a0,uint64_t a1,uint64_t a2,uint64_t a3,uint64_t a4);

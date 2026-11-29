@@ -1,10 +1,27 @@
 #include <reliefnt/console.h>
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include "../../kernel/syscall/process/process.c"
 
 static struct task caller, target;
 static uint64_t readonly;
+static unsigned namespace_allocations;
+static bool fail_namespace_allocation;
+
+void *kernel_malloc(size_t size)
+{
+    if (fail_namespace_allocation) return NULL;
+    void *memory = malloc(size);
+    if (memory) ++namespace_allocations;
+    return memory;
+}
+
+void kernel_free(void *memory)
+{
+    if (memory) --namespace_allocations;
+    free(memory);
+}
 struct task *sched_current_task(void) { return &caller; }
 struct task *sched_find(uint32_t pid) { return pid == 17 ? &target : NULL; }
 uint64_t sched_user_task_count(uint32_t uid) { (void)uid; return 0; }
@@ -26,8 +43,69 @@ void console_log(enum console_log_level level, const char *format, ...)
     (void)level; (void)format;
 }
 
+/** @brief Exercise real namespace ancestry, ownership and reference retirement. */
+static void test_namespace_authority(void)
+{
+    struct task creator = {.euid = 1000};
+    struct user_namespace *child, *sibling, *grandchild;
+    assert(!user_namespace_create(&creator, &child));
+    assert(!user_namespace_create(&creator, &sibling));
+    assert(!task_ns_capable(&creator, NULL, CAP_SYS_ADMIN));
+    assert(task_ns_capable(&creator, child, CAP_SYS_ADMIN));
+    struct task member = {.euid = 2000, .user_ns = child,
+        .cap_effective = UINT64_C(1) << CAP_KILL};
+    assert(!user_namespace_create(&member, &grandchild));
+    assert(task_ns_capable(&creator, grandchild, CAP_SYS_ADMIN));
+    for (unsigned cap = 0; cap <= CAP_LAST_CAP; ++cap) {
+        assert(task_ns_capable(&member, child, cap) == (cap == CAP_KILL));
+        assert(task_ns_capable(&member, grandchild, cap));
+        assert(!task_ns_capable(&member, NULL, cap));
+        assert(!task_ns_capable(&member, sibling, cap));
+    }
+    member.euid = 3000;
+    assert(!task_ns_capable(&member, grandchild, CAP_SYS_ADMIN));
+    assert(task_ns_capable(&member, grandchild, CAP_KILL));
+    assert(!task_initial_capabilities(&member));
+    creator.euid = 3000;
+    assert(!task_ns_capable(&creator, child, CAP_SYS_ADMIN));
+    creator.cap_effective = UINT64_C(1) << CAP_SYS_ADMIN;
+    assert(task_ns_capable(&creator, grandchild, CAP_SYS_ADMIN));
+    assert(task_initial_capabilities(&creator) == (UINT64_C(1) << CAP_SYS_ADMIN));
+    assert(!task_ns_capable(NULL, child, CAP_KILL));
+    assert(!task_ns_capable(&member, child, CAP_LAST_CAP + 1));
+    assert(!task_initial_capabilities(NULL));
+
+    struct user_namespace *output = child;
+    fail_namespace_allocation = true;
+    assert(user_namespace_create(&member, &output) == -LINUX_ENOMEM && !output);
+    fail_namespace_allocation = false;
+    assert(child->references == 2);
+    assert(user_namespace_create(NULL, &output) == -LINUX_EINVAL && !output);
+    assert(user_namespace_create(&creator, NULL) == -LINUX_EINVAL);
+    user_namespace_put(child);
+    assert(task_ns_capable(&creator, grandchild, CAP_SYS_ADMIN));
+    user_namespace_put(grandchild);
+    user_namespace_put(sibling);
+    assert(!namespace_allocations);
+
+    creator.user_ns = NULL;
+    for (unsigned i = 1; i <= 32; ++i) {
+        assert(!user_namespace_create(&creator, &output));
+        user_namespace_put(creator.user_ns);
+        creator.user_ns = output;
+        assert(output->level == i);
+    }
+    assert(user_namespace_create(&creator, &output) == -LINUX_ENOSPC && !output);
+    user_namespace_put(creator.user_ns);
+    assert(!namespace_allocations);
+    assert(!user_namespace_get(NULL));
+    user_namespace_put(NULL);
+    puts("PASS user namespace capability ancestry, ownership, lifetime, OOM and depth");
+}
+
 int main(void)
 {
+    test_namespace_authority();
     caller = (struct task){.uid = 0, .euid = 0, .cap_effective = 0};
     assert(syscall_process_control(LINUX_SYS_REBOOT, 0, 0, 0, 0) == -LINUX_EPERM);
     caller = (struct task){.uid = 1000, .euid = 1000, .cap_effective = 1ULL << CAP_SYS_BOOT};
@@ -131,5 +209,14 @@ int main(void)
         (uintptr_t)(unaligned_data + 1), 0, 0) == 0);
     assert(syscall_process_control(LINUX_SYS_CAPSET, (uintptr_t)(unaligned_header + 1),
         (uintptr_t)(unaligned_data + 1), 0, 0) == 0);
+    /* Namespace-local privilege must not authorize a global reboot. */
+    struct user_namespace local_scope = {.references = 1, .owner = 1000, .level = 1};
+    caller = (struct task){.uid = 1000, .euid = 1000,
+        .user_ns = &local_scope,
+        .cap_effective = (1ULL << CAP_SYS_BOOT) | (1ULL << CAP_SETUID)};
+    assert(syscall_process_control(LINUX_SYS_REBOOT, 0, 0, 0, 0) == -LINUX_EPERM);
+    assert(syscall_process_control(LINUX_SYS_SETUID, 2000, 0, 0, 0) == 0);
+    assert(caller.uid == 2000 && caller.euid == 2000);
+    puts("PASS namespace-local credentials cannot authorize global reboot");
     puts("PASS production capget/capset: root drop, subsets, read-only input, thread ID, version query, target lookup");
 }

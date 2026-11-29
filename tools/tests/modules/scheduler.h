@@ -25,6 +25,7 @@ static void fixture_exec_other_exit(uint32_t pid, uint64_t code);
 #include "../../../kernel/sched/fair.c"
 #include "../../../kernel/sched/fs.c"
 #include "../../../kernel/sched/identity.c"
+#include "../../../kernel/sched/user_namespace.c"
 #include "../../../kernel/sched/tables.c"
 #include "../../../kernel/sched/lookup.c"
 #include "../../../kernel/sched/session.c"

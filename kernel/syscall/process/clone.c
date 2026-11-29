@@ -138,12 +138,13 @@ int64_t syscall_clone3(const struct trap_frame *frame, uint64_t arguments, uint6
  * @param flags Native 64-bit flag word. CLONE_NEWNS implies CLONE_FS.
  * @return Zero (including a no-op for flags=0), or negative Linux errno.
  * Validate the entire request before preparing or publishing a snapshot.
+ * Mount graph creation requires CAP_SYS_ADMIN in the initial user namespace.
  */
 int64_t syscall_unshare(struct task *task, uint64_t flags)
 {
     if (!task || (flags & ~(uint64_t)(CLONE_NEWNS | CLONE_FS))) return -LINUX_EINVAL;
     if (!flags) return 0;
     bool new_namespace = (flags & CLONE_NEWNS) != 0;
-    if (new_namespace && !(task->cap_effective & (1ULL << CAP_SYS_ADMIN))) return -LINUX_EPERM;
+    if (new_namespace && !(task_initial_capabilities(task) & (1ULL << CAP_SYS_ADMIN))) return -LINUX_EPERM;
     return sched_task_fs_unshare(task, new_namespace);
 }

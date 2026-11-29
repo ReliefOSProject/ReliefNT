@@ -202,13 +202,14 @@ static uint64_t task_find_file_mmap_region(struct task *task, uint64_t len)
  * @param task Execution-owned user MM. @param start First page. @param end Exclusive end.
  * @param vma_flags Mapping flags updated with lock policy on success.
  * @return Zero or negative EAGAIN before any existing mapping is removed.
+ * A memlock quota override requires initial user namespace CAP_IPC_LOCK.
  */
 static int task_future_lock_mapping(struct task *task, uint64_t start, uint64_t end,
                                     uint32_t *vma_flags)
 {
     uint32_t mode = mm_lock_flags(sched_task_as(task));
     if (!(mode & LINUX_MCL_FUTURE)) return 0;
-    if (!(task->cap_effective & (1ULL << CAP_IPC_LOCK))) {
+    if (!(task_initial_capabilities(task) & (1ULL << CAP_IPC_LOCK))) {
         uint64_t held = mm_locked_bytes(task), replaced = 0;
         uint64_t limit = sched_task_limits(task)->memlock.rlim_cur & ~(PAGE_SIZE - 1ULL);
         for (uint32_t i = 0; i < sched_task_vma_capacity(task); ++i) {
@@ -644,11 +645,12 @@ int64_t syscall_mm_brk(uint64_t requested)
  * @param task Execution-owned MM. @param old_len Locked bytes removed at source.
  * @param new_len Locked bytes installed at destination. @param target Optional fixed target.
  * @return True when capability or memlock quota admits the final intervals.
+ * A memlock quota override requires initial user namespace CAP_IPC_LOCK.
  */
 static bool task_remap_lock_allowed(struct task *task, uint64_t old_len,
                                     uint64_t new_len, uint64_t target)
 {
-    if (task->cap_effective & (1ULL << CAP_IPC_LOCK)) return true;
+    if (task_initial_capabilities(task) & (1ULL << CAP_IPC_LOCK)) return true;
     uint64_t held = mm_locked_bytes(task), replaced = 0;
     if (target) {
         uint64_t target_end = target + new_len;

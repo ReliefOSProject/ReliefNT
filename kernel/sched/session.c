@@ -19,7 +19,8 @@ void task_copy_identity_text(char *dst, size_t cap, const char *src)
 }
 
 /**
- * @brief Strip admin flag, uid, role, session, username, and home, leaving an anonymous task.
+ * @brief Clear task identity and capabilities while retaining its owning user namespace.
+ * @param task Execution-owned task, nullable. Releases supplemental groups.
  */
 void task_clear_identity(struct task *task)
 {
@@ -52,14 +53,16 @@ void task_clear_identity(struct task *task)
  * @brief Inherit identity and independent filesystem references from a parent.
  * @param task New task with private filesystem state under execution ownership.
  * @param parent Stable source task; NULL leaves the destination unchanged.
- * Retains group, namespace and mount/dentry references without allocating or resolving
- * cached path strings. Caller serializes task publication with scheduler_lock.
+ * Retains supplemental groups, the owning user namespace and mount/dentry references
+ * without allocating or resolving cached path strings. The destination initially
+ * has no owned credential references. Caller serializes publication with scheduler_lock.
  */
 void task_copy_identity_from_parent(struct task *task, const struct task *parent)
 {
     if (!task || !parent) {
         return;
     }
+    task->user_ns = user_namespace_get(parent->user_ns);
     task->uid = parent->uid;
     task->gid = parent->gid;
     task->euid = parent->euid;

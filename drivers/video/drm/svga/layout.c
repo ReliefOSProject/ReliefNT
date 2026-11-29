@@ -56,11 +56,12 @@ int svga_layout_check(const struct drm_vmw_rect *rects, unsigned count)
     return total > limit || (!no_bbox && (uint64_t)right * bottom * 4 > limit) ? -EINVAL : 0;
 }
 
+/** @copydoc svga_update_layout */
 int svga_update_layout(struct task *task, struct drm_file *file,
                        const struct drm_vmw_update_layout_arg *arg)
 {
     bool master = file->is_master && file->master && file->device->master == file->master;
-    if (!master && !(task->cap_effective & (UINT64_C(1) << CAP_SYS_ADMIN)))
+    if (!master && !(task_initial_capabilities(task) & (UINT64_C(1) << CAP_SYS_ADMIN)))
         return -EACCES;
     unsigned count = arg->num_outputs;
     if (count > SVGA_MAX_OUTPUTS)

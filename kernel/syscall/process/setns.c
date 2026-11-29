@@ -10,6 +10,7 @@
  * @param fd Descriptor number (not O_PATH or a pidfd).
  * @param type Zero or CLONE_NEWNS.
  * @return Zero or a negative descriptor, capability or graph error.
+ * Mount graph entry requires CAP_SYS_ADMIN and CAP_SYS_CHROOT in the initial user namespace.
  */
 int64_t syscall_setns(struct task *task, int32_t fd, uint32_t type)
 {
@@ -21,7 +22,7 @@ int64_t syscall_setns(struct task *task, int32_t fd, uint32_t type)
     struct vfs_namespace *ns = nsfs_path_namespace(&file->path_ref);
     if (!ns) return -LINUX_EINVAL;
     const uint64_t required = (1ULL << CAP_SYS_ADMIN) | (1ULL << CAP_SYS_CHROOT);
-    /* Only the initial user namespace exists, shared by caller and target. */
-    if ((task->cap_effective & required) != required) return -LINUX_EPERM;
+    /* Existing mount graphs are owned by the initial user namespace. */
+    if ((task_initial_capabilities(task) & required) != required) return -LINUX_EPERM;
     return sched_task_fs_join_namespace(task, ns);
 }

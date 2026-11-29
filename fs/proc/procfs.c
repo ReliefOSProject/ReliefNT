@@ -724,20 +724,25 @@ static int proc_mm_strings(struct task *task, struct text_stream *s, bool enviro
     }
     return 0;
 }
-/** @brief Linux PTRACE_MODE_READ_FSCREDS gate for stat address fields. */
+/** @brief Apply READ_FSCREDS using the target's owning user namespace.
+ * @param caller Execution-owned reader. @param target Stable target task.
+ * @return True for the same thread group, target-scoped PTRACE authority, or
+ * matching filesystem IDs and same-namespace commoncap subset authorization.
+ */
 bool proc_stat_mm_visible(struct task *caller, struct task *target)
 {
     if (!caller)
         return false;
     if (sched_task_tgid(caller) == sched_task_tgid(target))
         return true;
-    bool privileged = (caller->cap_effective & (1ULL << CAP_SYS_PTRACE)) != 0;
+    bool privileged = task_ns_capable(caller, target->user_ns, CAP_SYS_PTRACE);
     if (!privileged && (caller->fsuid != target->uid || caller->fsuid != target->euid ||
                         caller->fsuid != target->suid || caller->fsgid != target->gid ||
                         caller->fsgid != target->egid || caller->fsgid != target->sgid ||
                         sched_task_mm(target)->nondumpable))
         return false;
-    return privileged || !(target->cap_permitted & ~caller->cap_effective);
+    return privileged || (caller->user_ns == target->user_ns &&
+        !(target->cap_permitted & ~caller->cap_effective));
 }
 
 /** @brief Pin the exact file path referenced by an authorized process FD.
@@ -1653,12 +1658,12 @@ int proc_lock_stats_permissions(const char *name, const struct storage_node *nod
  * @param name Required borrowed intrinsic proc key.
  * @param length Requested file size, only zero is accepted.
  * @return Zero or negative errno; VFS enforces the live read-only mount.
- * Execution-owned task context; current CAP_SYS_ADMIN is required. */
+ * The execution-owned caller needs initial user namespace CAP_SYS_ADMIN. */
 int proc_lock_stats_truncate(const char *name, uint64_t length)
 {
     if (!proc_text_eq(name, "/proc/reliefnt/lock_stats")) return -EROFS;
     struct task *task = sched_current_task();
-    if (!task || !(task->cap_effective & (1ULL << CAP_SYS_ADMIN))) return -EPERM;
+    if (!task || !(task_initial_capabilities(task) & (1ULL << CAP_SYS_ADMIN))) return -EPERM;
     return length ? -EINVAL : 0;
 }
 
@@ -1669,7 +1674,7 @@ int proc_lock_stats_truncate(const char *name, uint64_t length)
  * @param length Exact byte length including optional newline, at most six.
  * @param written Required writable byte count, zero on failure.
  * @return Zero or negative errno. Execution-owned task context; VFS checks
- * the live read-only mount and this callback checks current CAP_SYS_ADMIN. */
+ * the live read-only mount and this callback checks initial user namespace CAP_SYS_ADMIN. */
 int proc_lock_stats_write(const char *name, uint64_t offset, const void *buffer,
                           uint32_t length, uint32_t *written)
 {
@@ -1677,7 +1682,7 @@ int proc_lock_stats_write(const char *name, uint64_t offset, const void *buffer,
     *written = 0;
     if (!proc_text_eq(name, "/proc/reliefnt/lock_stats")) return -EROFS;
     struct task *task = sched_current_task();
-    if (!task || !(task->cap_effective & (1ULL << CAP_SYS_ADMIN))) return -EPERM;
+    if (!task || !(task_initial_capabilities(task) & (1ULL << CAP_SYS_ADMIN))) return -EPERM;
     if (offset || !buffer || !length || length > 6) return -EINVAL;
     int rc = lock_profile_control(buffer, length);
     if (!rc) *written = length;

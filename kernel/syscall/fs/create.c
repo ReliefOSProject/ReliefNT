@@ -9,6 +9,7 @@
  * @param out Receives final mode, fsuid and inherited/default group.
  * @return Zero or negative errno. Applies umask, directory SGID inheritance,
  * non-directory CAP_FSETID/group rules and symlink0777. No locks span I/O.
+ * An override of setgid clearing requires initial user namespace CAP_FSETID.
  */
 int syscall_creation_mode(struct task *task,const struct vfs_path *parent,uint32_t type,
                              uint32_t mode,struct reliefos_permissions *out)
@@ -24,7 +25,7 @@ int syscall_creation_mode(struct task *task,const struct vfs_path *parent,uint32
         out->gid=inherited.gid;
         if(type==LINUX_S_IFDIR)out->mode|=02000;
     }
-    if(type!=LINUX_S_IFDIR && !(task->cap_effective&(1ULL<<CAP_FSETID)) &&
+    if(type!=LINUX_S_IFDIR && !(task_initial_capabilities(task)&(1ULL<<CAP_FSETID)) &&
        !task_in_group(task,out->gid,false))out->mode&=~02000u;
     return 0;
 }
@@ -41,6 +42,7 @@ int syscall_creation_mode(struct task *task,const struct vfs_path *parent,uint32
  * @return Zero or negative errno. Existing entries return EEXIST before parent
  * write checks. A successful create has no following VFS allocation/open step;
  * retained operands survive retries without text replay or locks across I/O.
+ * Creating character and block devices requires initial user namespace CAP_MKNOD.
  */
 static int64_t syscall_create_member(struct vfs_namespace *ns,struct task *task,int32_t dirfd,
                                      uint64_t pathname,uint32_t type,uint32_t mode,const char *target,uint32_t device)
@@ -65,7 +67,7 @@ static int64_t syscall_create_member(struct vfs_namespace *ns,struct task *task,
     struct reliefos_permissions value;
     if(!rc)rc=syscall_creation_mode(task,&parent.path,type,mode,&value);
     if(!rc && special && !(type==LINUX_S_IFCHR && !device) &&
-       !(task->cap_effective&(1ULL<<CAP_MKNOD)))rc=-RELIEFOS_EPERM;
+       !(task_initial_capabilities(task)&(1ULL<<CAP_MKNOD)))rc=-RELIEFOS_EPERM;
     if(!rc)rc=special ? vfs_path_create_device(&parent.path,parent.last,type,&value,device,NULL) :
         vfs_path_create_node(&parent.path,parent.last,type,&value,target,NULL);
     vfs_path_put(&parent.path);return rc;

@@ -19,6 +19,7 @@ struct fs_access_cred {
  * @param task Execution-owned source, NULL for trusted kernel access.
  * @param real_ids Select the real IDs and applicable permitted capabilities.
  * @return A value snapshot with a borrowed supplementary group list.
+ * DAC capability overrides apply only to initial user namespace credentials.
  */
 struct fs_access_cred fs_access_credentials(const struct task *task,bool real_ids);
 /** @brief Check normal DAC using only an inode type, mode and explicit credentials.

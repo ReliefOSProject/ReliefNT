@@ -19,12 +19,14 @@ int64_t syscall_device_dispatch(uint64_t number, uint64_t a0, uint64_t a1,
     return syscall_dispatch_regs_legacy(number, a0, a1, a2, a3, a4, a5);
 }
 
-/** @brief Authorize and execute one fixed-size driver request on /dev/driverctl. */
+/** @brief Authorize and execute one fixed-size driver request on /dev/driverctl.
+ * The caller must hold CAP_SYS_MODULE in the initial user namespace.
+ */
 int64_t syscall_driver_control(uint32_t request_number, uint64_t address)
 {
     struct task *task = sched_current_task();
     if (request_number != RELIEFOS_DRIVER_CONTROL_IOCTL) return -LINUX_ENOTTY;
-    if (!task || !(task->cap_effective & (1ULL << CAP_SYS_MODULE))) return -LINUX_EPERM;
+    if (!task || !(task_initial_capabilities(task) & (1ULL << CAP_SYS_MODULE))) return -LINUX_EPERM;
     struct reliefos_driver_control request;
     int prep=swap_prepare_user_range(task,address,sizeof(request),false);
     if(prep==SWAP_STORAGE_CONTENDED)return KERNEL_SYSCALL_SWAP_CONTENDED;

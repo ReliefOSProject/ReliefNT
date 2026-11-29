@@ -84,6 +84,7 @@ static int open_inode_path(struct task *task,const struct vfs_path *path,uint32_
  * open side effects. Namespace handles reject write access and truncation
  * before DAC. A writable regular OFD holds a writer charge on its
  * selected attachment until the last reference retires.
+ * Preserving set-ID bits on truncate requires initial user namespace CAP_FSETID.
  */
 int64_t syscall_open_object(struct vfs_namespace *ns,struct task *task,int32_t dirfd,
                                uint64_t pathname,uint32_t flags,uint32_t mode)
@@ -135,7 +136,7 @@ int64_t syscall_open_object(struct vfs_namespace *ns,struct task *task,int32_t d
         struct reliefos_permissions value;
         if(!rc)rc=vfs_path_permissions(&found.path,&value,false);
         if(!rc && (flags&LINUX_O_NOATIME) && task->fsuid!=value.uid &&
-           !(task->cap_effective&(1ULL<<CAP_FOWNER)))rc=-RELIEFOS_EPERM;
+           !(task_initial_capabilities(task)&(1ULL<<CAP_FOWNER)))rc=-RELIEFOS_EPERM;
         if(!rc && (node->type==RELIEFOS_FS_TYPE_SOCKET || (value.mode&LINUX_S_IFMT)==LINUX_S_IFSOCK))rc=-LINUX_ENXIO;
     }
     char diagnostic[SCHED_TASK_FILE_PATH_LEN]={0};

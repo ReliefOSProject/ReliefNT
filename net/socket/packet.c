@@ -526,6 +526,7 @@ static int packet6_option(struct packet_socket *s, bool set, uint32_t level, uin
  * @param a4 Fifth native argument.
  * @param a5 Sixth native argument.
  * @return Native result or negative errno; unsupported options are not accepted.
+ * Packet socket creation requires CAP_NET_RAW in the initial user namespace.
  */
 int64_t syscall_packet(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2,
                        uint64_t a3, uint64_t a4, uint64_t a5)
@@ -539,7 +540,7 @@ int64_t syscall_packet(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2,
         if (type != SOCK_RAW && !((int)a0 == AF_PACKET && type == SOCK_DGRAM) &&
             !((int)a0 == AF_INET6 && type == SOCK_DGRAM && (int)a2 == IPPROTO_ICMPV6)) return -LINUX_ESOCKTNOSUPPORT;
         if (((int)a0 == AF_INET || (int)a0 == AF_INET6) && ((int)a2 <= 0 || (int)a2 > 255)) return -LINUX_EPROTONOSUPPORT;
-        if (!(task->cap_effective & (1ULL << CAP_NET_RAW))) return -LINUX_EPERM;
+        if (!(task_initial_capabilities(task) & (1ULL << CAP_NET_RAW))) return -LINUX_EPERM;
         unsigned index = 0;
         while (index < PACKET_LIMIT && sockets[index]) ++index;
         if (index == PACKET_LIMIT) return -LINUX_ENFILE;

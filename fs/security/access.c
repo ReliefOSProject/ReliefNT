@@ -183,7 +183,7 @@ struct fs_access_cred fs_access_credentials(const struct task *task,bool real_id
     if(!task)return (struct fs_access_cred){.caps=UINT64_MAX};
     return (struct fs_access_cred){.uid=real_ids ? task->uid : task->fsuid,
         .gid=real_ids ? task->gid : task->fsgid,.groups=task->groups,
-        .caps=real_ids ? (task->uid ? 0 : task->cap_permitted) : task->cap_effective};
+        .caps=real_ids ? ((task->user_ns || task->uid) ? 0 : task->cap_permitted) : task_initial_capabilities(task)};
 }
 
 /** @copydoc fs_permissions_check_mode */
@@ -226,15 +226,16 @@ int fs_permissions_check_path(const struct task *task,const struct vfs_path *pat
  * @param value Caller-owned current metadata, updated only after authorization.
  * @param mode Requested permission and special bits.
  * @return Zero or negative errno. No locks or references are acquired.
+ * CAP_FOWNER and CAP_FSETID overrides require initial user namespace authority.
  */
 static int chmod_value(const struct task *task,const struct storage_node *node,
                        struct reliefos_permissions *value,uint32_t mode)
 {
-    if (task && task->fsuid != value->uid && !(task->cap_effective & (1ULL << CAP_FOWNER)))
+    if (task && task->fsuid != value->uid && !(task_initial_capabilities(task) & (1ULL << CAP_FOWNER)))
         return -RELIEFOS_EPERM;
     if (node->type == RELIEFOS_FS_TYPE_SYMLINK) return -RELIEFOS_EOPNOTSUPP;
     value->mode = (value->mode & LINUX_S_IFMT) | (mode & 07777u);
-    if (task && !(task->cap_effective & (1ULL << CAP_FSETID)) &&
+    if (task && !(task_initial_capabilities(task) & (1ULL << CAP_FSETID)) &&
         !task_in_group(task, value->gid, false)) value->mode &= ~02000u;
     return 0;
 }
@@ -246,21 +247,22 @@ static int chmod_value(const struct task *task,const struct storage_node *node,
  * @param uid New user ID, UINT32_MAX to retain the existing ID.
  * @param gid New group ID, UINT32_MAX to retain the existing ID.
  * @return Zero or negative errno. No locks or references are acquired.
+ * A CAP_CHOWN override requires initial user namespace authority.
  */
 static int chown_value(const struct task *task,const struct storage_node *node,
                        struct reliefos_permissions *value,uint32_t uid,uint32_t gid)
 {
     bool drop_sgid = (value->mode & 02000u) &&
-        ((value->mode & 0010u) || (task && !(task->cap_effective & (1ULL << CAP_FSETID)) &&
+        ((value->mode & 0010u) || (task && !(task_initial_capabilities(task) & (1ULL << CAP_FSETID)) &&
                                  !task_in_group(task, value->gid, false)));
     if (task) {
         bool owner = task->fsuid == value->uid;
-        bool chown_cap = (task->cap_effective & (1ULL << CAP_CHOWN)) != 0;
+        bool chown_cap = (task_initial_capabilities(task) & (1ULL << CAP_CHOWN)) != 0;
         if (uid != UINT32_MAX && (!owner || uid != value->uid) && !chown_cap) return -RELIEFOS_EPERM;
         if (gid != UINT32_MAX && (!owner || (gid != value->gid && !task_in_group(task, gid, false))) &&
             !chown_cap) return -RELIEFOS_EPERM;
         if (node->type != RELIEFOS_FS_TYPE_DIR && ((value->mode & 04000u) || drop_sgid) &&
-            !owner && !(task->cap_effective & (1ULL << CAP_FOWNER))) return -RELIEFOS_EPERM;
+            !owner && !(task_initial_capabilities(task) & (1ULL << CAP_FOWNER))) return -RELIEFOS_EPERM;
     }
     if (uid != UINT32_MAX) value->uid = uid;
     if (gid != UINT32_MAX) value->gid = gid;

@@ -88,6 +88,7 @@ static void retire_child(struct task *child)
     kernel_free(child->exec_envp);
     kernel_free(child->exec_data);
     sched_task_identity_detach(child);
+    user_namespace_put(child->user_ns);
     task_zero(child);
     child->state = TASK_EXITED;
     child->running_cpu = SCHED_CPU_NONE;
@@ -304,6 +305,20 @@ int main(void)
         retire_child(child);
         assert(ns.references == 1 && root->references == root_refs && volume->references == refs);
     }
+    struct user_namespace *user_scope;
+    assert(!user_namespace_create(parent, &user_scope));
+    parent->user_ns = user_scope;
+    for (unsigned versioned = 0; versioned < 2; ++versioned) {
+        assert(clone_namespace(parent, user, versioned, CLONE_NEWNS) == -LINUX_EPERM);
+        assert(clone_namespace(parent, user, versioned, 0) > 0);
+        assert(child->user_ns == user_scope && user_scope->references == 2);
+        task_clear_identity(child);
+        assert(child->user_ns == user_scope);
+        retire_child(child);
+        assert(user_scope->references == 1);
+    }
+    parent->user_ns = NULL;
+    user_namespace_put(user_scope);
     check_unshare(parent, child);
     check_setns(parent);
     sched_task_fs_release(parent);

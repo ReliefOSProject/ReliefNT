@@ -74,6 +74,7 @@ static bool sysv_shm_group(const struct task *task, uint32_t gid)
  * @param task Caller credentials. @param segment Live registry entry.
  * @param requested Linux permission bits, collapsed into read/write/execute.
  * @return True when DAC or the effective capability permits access.
+ * The CAP_IPC_OWNER override is checked in the initial user namespace.
  */
 static bool sysv_shm_access(const struct task *task,
                             const struct sysv_shm_segment *segment, uint32_t requested)
@@ -83,16 +84,17 @@ static bool sysv_shm_access(const struct task *task,
     requested = (requested | (requested >> 3) | (requested >> 6)) & 7;
     if (task->euid == perm->uid || task->euid == perm->cuid) mode >>= 6;
     else if (sysv_shm_group(task, perm->gid) || sysv_shm_group(task, perm->cgid)) mode >>= 3;
-    return !(requested & ~mode) || (task->cap_effective & (1ULL << CAP_IPC_OWNER));
+    return !(requested & ~mode) || (task_initial_capabilities(task) & (1ULL << CAP_IPC_OWNER));
 }
 /** @brief Check IPC_SET/RMID ownership.
  * @param task Caller credentials. @param segment Live registry entry.
  * @return True for its owner, creator, or CAP_SYS_ADMIN.
+ * The shared registry's CAP_SYS_ADMIN override is checked in the initial user namespace.
  */
 static bool sysv_shm_owner(const struct task *task, const struct sysv_shm_segment *segment)
 {
     return task->euid == segment->stat.shm_perm.uid || task->euid == segment->stat.shm_perm.cuid ||
-        (task->cap_effective & (1ULL << CAP_SYS_ADMIN));
+        (task_initial_capabilities(task) & (1ULL << CAP_SYS_ADMIN));
 }
 /** @brief Resolve a generation ID or SHM_STAT slot.
  * @param id Nonnegative native ID or slot. @param index Select a slot lookup.
@@ -346,10 +348,11 @@ static int64_t sysv_shm_detach(struct task *task, uint64_t address)
  * @param task Caller credentials and shared resource limits.
  * @param s Live segment. @param lock True for SHM_LOCK, false for SHM_UNLOCK.
  * @return Zero or negative errno, without changing a denied segment's mode.
+ * The memlock override is checked in the initial user namespace.
  */
 static int sysv_shm_lock(struct task *task, struct sysv_shm_segment *s, bool lock)
 {
-    bool privileged = task->cap_effective & (1ULL << CAP_IPC_LOCK);
+    bool privileged = task_initial_capabilities(task) & (1ULL << CAP_IPC_LOCK);
     if (!privileged && task->euid != s->stat.shm_perm.uid &&
         task->euid != s->stat.shm_perm.cuid) return -LINUX_EPERM;
     uint64_t limit = sched_task_limits(task)->memlock.rlim_cur;

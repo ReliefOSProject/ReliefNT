@@ -56,11 +56,12 @@ static struct task_pipe *task_pipes;
 
 /** @brief Check Linux pipe resource-limit privilege in the current credentials.
  * @return True for CAP_SYS_RESOURCE or CAP_SYS_ADMIN, false without a current task.
+ * Only the initial user namespace may override the shared pipe quota.
  */
 static bool task_pipe_privileged(void)
 {
     const struct task *task = sched_current_task();
-    return task && (task->cap_effective & ((1ULL << CAP_SYS_RESOURCE) | (1ULL << CAP_SYS_ADMIN)));
+    return task && (task_initial_capabilities(task) & ((1ULL << CAP_SYS_RESOURCE) | (1ULL << CAP_SYS_ADMIN)));
 }
 
 /** @brief Allocate a stable pipe object, ring and per-UID accounting entry.

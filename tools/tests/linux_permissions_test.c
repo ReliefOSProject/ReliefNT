@@ -85,6 +85,14 @@ int main(void)
     assert(file_check(&dropped_root, file, 4, false) == -13);
     assert(file_chmod(&dropped_root, file, VFS_LOOKUP_FOLLOW, 0600) == -1);
     assert(file_chown(&dropped_root, file, VFS_LOOKUP_FOLLOW, 0, 0) == -1);
+    struct task namespace_root = root;
+    struct user_namespace local_scope = {.references = 1, .level = 1};
+    namespace_root.user_ns = &local_scope;
+    assert(file_check(&namespace_root, file, 4, false) == -RELIEFOS_EACCES);
+    assert(file_check(&namespace_root, file, 4, true) == -RELIEFOS_EACCES);
+    assert(file_chmod(&namespace_root, file, VFS_LOOKUP_FOLLOW, 0600) == -RELIEFOS_EPERM);
+    assert(file_chown(&namespace_root, file, VFS_LOOKUP_FOLLOW, 0, 0) == -RELIEFOS_EPERM);
+    puts("PASS namespace-local capabilities cannot override initial-filesystem DAC");
     struct task delegated = other;
     delegated.cap_effective = 1ULL << CAP_DAC_READ_SEARCH;
     assert(file_check(&delegated, file, 4, false) == 0);

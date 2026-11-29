@@ -1699,6 +1699,7 @@ static int unix_message_vectors(struct msghdr *message, uint64_t *total)
  * Receives owned rights. @param credentials Receives supplied credentials.
  * @param explicit_credentials Reports a credentials record. @param kernel_control
  * Selects an already owned kernel snapshot. @return Zero or a negative errno.
+ * Overriding global sender IDs or the PID requires initial user namespace capabilities.
  */
 static int unix_message_rights_common(struct task *task, const struct msghdr *message,
                                       struct unix_rights **out, struct ucred *credentials,
@@ -1732,7 +1733,7 @@ static int unix_message_rights_common(struct task *task, const struct msghdr *me
             }
             /* Linux v6.12 net/core/scm.c: each forged field requires its
              * own effective capability, including for an euid-zero sender. */
-            uint64_t capabilities = task->cap_effective;
+            uint64_t capabilities = task_initial_capabilities(task);
             if ((credentials->pid != (int32_t)sched_task_tgid(task) &&
                  !(capabilities & (1ULL << CAP_SYS_ADMIN))) ||
                 (credentials->uid != task->uid && credentials->uid != task->euid &&

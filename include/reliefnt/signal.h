@@ -90,6 +90,7 @@ int kernel_signal_import_info(struct task *caller, uint64_t pointer, int sig,
  * @param sig Requested signal; SIGCONT permits the same-session exception.
  * @return True for an authorized sender, false for NULL tasks or denial.
  * Does not acquire locks, retain references or enqueue a signal.
+ * Check the CAP_KILL override in the target's owning user namespace.
  */
 bool kernel_signal_may_send(const struct task *caller, const struct task *target, int sig);
 /** @brief Test Linux's default-ignore signal set. */

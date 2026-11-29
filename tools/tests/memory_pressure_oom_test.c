@@ -91,6 +91,10 @@ static void policy(void)
     assert(oom_adj_get(a)==500 && oom_adj_get(b)==500);
     assert(oom_adj_get(init)==0 && oom_adj_get(vf)==0 && oom_adj_get(other)==0);
     assert(oom_adj_set(a,-1,a)==-EACCES);
+    struct user_namespace local_scope = {.references = 1, .level = 1};
+    priv->user_ns = &local_scope;
+    assert(oom_adj_set(a,-500,priv)==-EACCES);
+    priv->user_ns = NULL;
     assert(!oom_adj_set(a,-500,priv));
     int adjustment, minimum; sched_oom_policy_get(b,&adjustment,&minimum);
     assert(adjustment==-500 && minimum==-500);

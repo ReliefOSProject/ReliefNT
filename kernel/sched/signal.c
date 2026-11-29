@@ -314,6 +314,7 @@ int sched_signal_kernel_group(uint32_t process_group, int signal_number)
     return count ? count : -LINUX_ESRCH;
 }
 
+/** @copydoc sched_signal_process_group */
 int sched_signal_process_group(uint32_t sender_pid, uint32_t process_group,
                                int signal_number)
 {
@@ -329,7 +330,7 @@ int sched_signal_process_group(uint32_t sender_pid, uint32_t process_group,
             task->process_group != process_group || task->pid != sched_task_tgid(task) ||
             (task->state == TASK_EXITED && !(task->flags & TASK_FLAG_WAITABLE_CHILD))) continue;
         if (sched_task_tgid(sender) != sched_task_tgid(task) &&
-            !(sender->cap_effective & (1ULL << CAP_KILL)) &&
+            !task_ns_capable(sender, task->user_ns, CAP_KILL) &&
             sender->uid != task->uid && sender->uid != task->suid &&
             sender->euid != task->uid && sender->euid != task->suid &&
             !(signal_number == 18 && sender->process_session == task->process_session)) {

@@ -400,6 +400,7 @@ struct task_groups {
 };
 
 struct task_credentials_state {
+    struct user_namespace *user_ns; /**< Owning user namespace; NULL is the initial namespace. */
     uint32_t uid;
     uint32_t gid;
     uint32_t euid;
@@ -731,6 +732,7 @@ struct task {
     union {
         struct task_credentials_state credentials;
         struct {
+            struct user_namespace *user_ns;
             uint32_t uid;
             uint32_t gid;
             uint32_t euid;

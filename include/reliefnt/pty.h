@@ -244,6 +244,7 @@ int pty_set_foreground_pgid(uint32_t pty_id, uint32_t caller_pid,
  * @param steal Value 1 requests privileged terminal stealing.
  * @param readable Nonzero when the descriptor permits reads.
  * @return Zero on success or a negative Linux errno.
+ * Privilege overrides use CAP_SYS_ADMIN in the initial user namespace.
  */
 int pty_acquire_controlling(uint32_t pty_id, uint32_t caller_pid, int steal, int readable);
 int pty_get_session(uint32_t pty_id, uint32_t *session_id);

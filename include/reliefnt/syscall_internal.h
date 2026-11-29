@@ -18,6 +18,7 @@ struct storage_inode_ref;
  * @param flags Full native unsigned long flag word, without truncation.
  * @return Zero, EINVAL for unsupported flags, EPERM without effective
  * CAP_SYS_ADMIN for CLONE_NEWNS, or the original snapshot error.
+ * Mount graph creation requires authority in the initial user namespace.
  */
 int64_t syscall_unshare(struct task *task, uint64_t flags);
 
@@ -27,6 +28,7 @@ int64_t syscall_unshare(struct task *task, uint64_t flags);
  * @param type Zero or CLONE_NEWNS, already reduced to 32 bits.
  * @return Zero, EBADF for an invalid/O_PATH FD, EINVAL for an unsupported
  * type, FD or shared filesystem state, or EPERM for missing capabilities.
+ * Mount graph entry checks capabilities in the initial user namespace.
  */
 int64_t syscall_setns(struct task *task, int32_t fd, uint32_t type);
 
@@ -792,10 +794,14 @@ void syscall_record_locks_release(struct task_file *file);
  * @param task Execution-owned task, nullable. Does not release held locks. */
 void syscall_record_lock_cancel(struct task *task);
 
-/** @brief Execute a native realtime clock discipline request. */
+/** @brief Execute a native realtime clock discipline request.
+ * Clock adjustments require initial user namespace CAP_SYS_TIME.
+ */
 int64_t syscall_adjtimex(int32_t clock, uint64_t address);
 
-/** @brief Check CAP_SYS_MODULE and execute a native driver control request. */
+/** @brief Check CAP_SYS_MODULE and execute a native driver control request.
+ * Check CAP_SYS_MODULE in the initial user namespace.
+ */
 int64_t syscall_driver_control(uint32_t request, uint64_t address);
 
 /** @brief Execute authorized module operations with copied userspace inputs.
@@ -804,6 +810,7 @@ int64_t syscall_driver_control(uint32_t request, uint64_t address);
  * @param a1 Image length, delete flags or parameters user address.
  * @param a2 Parameters user address or finit flags.
  * @return Linux result/negative errno; execution transaction held by caller.
+ * Uses CAP_SYS_MODULE in the initial user namespace.
  */
 int64_t syscall_modules(uint64_t number,uint64_t a0,uint64_t a1,uint64_t a2);
 
@@ -812,6 +819,7 @@ int64_t syscall_modules(uint64_t number,uint64_t a0,uint64_t a1,uint64_t a2);
  * @param flags Linux finit flags in the low 32 bits.
  * @return Zero or Linux errno, including ENOSYS before task lookup when disabled.
  * Task context under execution ownership; no usercopy, I/O or ref transfer.
+ * Uses CAP_SYS_MODULE in the initial user namespace.
  */
 int syscall_module_file_prepare(uint64_t fd,uint64_t flags);
 

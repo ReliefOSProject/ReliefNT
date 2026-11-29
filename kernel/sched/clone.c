@@ -131,6 +131,7 @@ void sched_vfork_child_done(struct task *child)
  * @param flags Linux clone flags and exit signal. @param tls Requested TLS base.
  * @return Zero or the original clone validation errno; no allocation, locks,
  * user access or state changes occur.
+ * Privilege checks for the existing mount graph use initial user namespace capabilities.
  */
 int sched_clone_validate_flags(uint64_t flags,uint64_t tls)
 {
@@ -151,13 +152,13 @@ int sched_clone_validate_flags(uint64_t flags,uint64_t tls)
          * reaching the unavailable PID/network namespace backend. */
         if ((flags & CLONE_NEWPID) && (flags & CLONE_THREAD)) return -LINUX_EINVAL;
         const struct task *parent = sched_current_task();
-        return parent && (parent->cap_effective & (1ULL << CAP_SYS_ADMIN))
+        return parent && (task_initial_capabilities(parent) & (1ULL << CAP_SYS_ADMIN))
             ? -LINUX_EINVAL : -LINUX_EPERM;
     }
     if (flags & ~supported) return -RELIEFOS_ENOSYS;
     if (flags & CLONE_NEWNS) {
         const struct task *parent = sched_current_task();
-        if (!parent || !(parent->cap_effective & (1ULL << CAP_SYS_ADMIN))) return -LINUX_EPERM;
+        if (!parent || !(task_initial_capabilities(parent) & (1ULL << CAP_SYS_ADMIN))) return -LINUX_EPERM;
     }
     if ((flags & CLONE_SETTLS) && tls >= RELIEFNT_USER_TLS_LIMIT) return -RELIEFOS_EPERM;
     return 0;
@@ -181,6 +182,7 @@ int sched_clone_validate_flags(uint64_t flags,uint64_t tls)
  * The child never borrows the parent's retained PID-identity object or pending
  * syscall lookup names/root/dirfd references or imported vector/transfer state,
  * including on early allocation failure.
+ * The child owns its inherited user namespace reference. Rollback releases it.
  */
 int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flags,
                            uint64_t stack, uint64_t parent_tid,
@@ -241,6 +243,7 @@ int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flag
     }
     task_zero(child);
     *child = *parent;
+    child->user_ns = user_namespace_get(parent->user_ns);
     /* Borrowed by the shallow copy; only successful publication takes a charge. */
     child->cgroup = NULL;
     /* Forked processes start unset and new threads use their existing leader. */
@@ -590,6 +593,8 @@ fail:
     if (child->shared_files) --child->shared_files->references;
     kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
     sched_task_fs_release(child);
+    user_namespace_put(child->user_ns);
+    child->user_ns = NULL;
     if (!child->shared_mm) {
         address_space_destroy(sched_task_as(child));
         sched_task_vma_release(child);

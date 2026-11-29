@@ -8,12 +8,13 @@
  * @return Zero or negative errno. Checks write/search before sticky ownership;
  * CAP_FOWNER permits sticky removal but never bypasses directory DAC. No lock
  * spans provider callbacks; diagnostic names are never used for authority.
+ * Bypassing the sticky-directory rule requires initial user namespace CAP_FOWNER.
  */
 int syscall_mutation_parent(struct task *task,const struct vfs_path *parent,
                                const struct vfs_path *member)
 {
     int rc=fs_permissions_check_path(task,parent,FS_ACCESS_WRITE|FS_ACCESS_EXEC,false);
-    if(rc || !member || (task->cap_effective&(1ULL<<CAP_FOWNER)))return rc;
+    if(rc || !member || (task_initial_capabilities(task)&(1ULL<<CAP_FOWNER)))return rc;
     struct reliefos_permissions directory,target;
     rc=vfs_path_permissions(parent,&directory,false);
     if(rc || !(directory.mode&01000) || task->fsuid==directory.uid)return rc;
@@ -100,6 +101,7 @@ int64_t syscall_rename_object(struct vfs_namespace *ns,struct task *task,int32_t
  * Linux CAP_DAC_READ_SEARCH capability; ordinary sources do not need read DAC.
  * Directories and zero-link inodes cannot be relinked. No name replay, creation
  * metadata duplication, post-publication allocation or lock across I/O occurs.
+ * Linking an FD via AT_EMPTY_PATH requires initial user namespace CAP_DAC_READ_SEARCH.
  */
 int64_t syscall_link_object(struct vfs_namespace *ns,struct task *task,int32_t oldfd,uint64_t oldname,
                                int32_t newfd,uint64_t newname,uint32_t flags)
@@ -108,7 +110,7 @@ int64_t syscall_link_object(struct vfs_namespace *ns,struct task *task,int32_t o
     if(!task)return -RELIEFOS_ESRCH;
     struct task_user_text text={0};
     int rc=task_lookup_user_text(task,oldname,VFS_PATH_MAX,false,&text);if(rc)return rc;
-    if(!text.text[0] && (flags&LINUX_AT_EMPTY_PATH) && !(task->cap_effective&(1ULL<<CAP_DAC_READ_SEARCH)))
+    if(!text.text[0] && (flags&LINUX_AT_EMPTY_PATH) && !(task_initial_capabilities(task)&(1ULL<<CAP_DAC_READ_SEARCH)))
         rc=-RELIEFOS_ENOENT;
     struct vfs_lookup_result source={0},parent={0};struct vfs_path existing={0};
     if(!rc)rc=resolve_kernel_object_at_flags(ns,task,oldfd,text.text,flags&LINUX_AT_EMPTY_PATH,false,

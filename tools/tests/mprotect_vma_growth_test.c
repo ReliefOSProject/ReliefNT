@@ -2419,6 +2419,11 @@ static void test_mlock_permission_and_flags(void)
     assert(syscall_mm_mlockall(LINUX_MCL_FUTURE) == -RELIEFOS_EPERM);
     assert(!syscall_mm_munlock(base, 0));
     current->cap_effective = 1ULL << CAP_IPC_LOCK;
+    struct user_namespace local_scope = {.references = 1, .level = 1};
+    current->user_ns = &local_scope;
+    assert(syscall_mm_mlock(base, 0, 0) == -RELIEFOS_EPERM);
+    assert(syscall_mm_mlockall(LINUX_MCL_FUTURE) == -RELIEFOS_EPERM);
+    current->user_ns = NULL;
     assert(!syscall_mm_mlock(base, 0, 1ULL << 32));
     assert(!syscall_mm_mlockall((1ULL << 32) | LINUX_MCL_FUTURE));
     assert(!syscall_mm_munlockall());

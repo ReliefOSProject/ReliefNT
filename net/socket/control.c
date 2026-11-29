@@ -15,7 +15,9 @@
 /** @brief Dispatch network socket ioctls against the pinned open description.
  * @param file Borrowed socket OFD under execution ownership.
  * @param request Native ioctl number. @param address User argument address.
- * @return Zero, negative errno, or a user-memory prerequisite wait marker. */
+ * @return Zero, negative errno, or a user-memory prerequisite wait marker.
+ * Interface changes use initial user namespace CAP_NET_ADMIN.
+ */
 int task_net_control(struct task_file *file, uint32_t request, uint64_t address)
 {
     if (!file || !(file->flags & TASK_FILE_FLAG_SOCKET_INET)) return -LINUX_ENOTTY;
@@ -49,7 +51,7 @@ int task_net_control(struct task_file *file, uint32_t request, uint64_t address)
     bool change = control.operation == RELIEFOS_NET_CONTROL_DHCP ||
         (control.operation == RELIEFOS_NET_CONTROL_DNS_POLICY &&
          control.data.dns_policy.mode != RELIEFOS_NET_DNS_MODE_QUERY);
-    if (change && !(task->cap_effective & (1ULL << CAP_NET_ADMIN))) return -LINUX_EPERM;
+    if (change && !(task_initial_capabilities(task) & (1ULL << CAP_NET_ADMIN))) return -LINUX_EPERM;
     switch (control.operation) {
     case RELIEFOS_NET_CONTROL_CONFIG:
         control.result = net_get_config(&control.data.config);

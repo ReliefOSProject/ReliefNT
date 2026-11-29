@@ -66,6 +66,8 @@ static int process_prepare_user(struct task *task, uint64_t address, uint64_t si
  * @param a0 First syscall argument. @param a1 Second syscall argument.
  * @param a2 Third syscall argument. @param a3 Fourth syscall argument.
  * @return Zero on success, or a negative Linux errno or retry sentinel.
+ * Cross-process overrides use the target's owning user namespace.
+ * Increasing a hard limit requires CAP_SYS_RESOURCE in the initial user namespace.
  */
 static int64_t process_resource_limit(uint64_t number, uint64_t a0, uint64_t a1,
                                       uint64_t a2, uint64_t a3)
@@ -110,7 +112,7 @@ static int64_t process_resource_limit(uint64_t number, uint64_t a0, uint64_t a1,
 #endif
         target=combined && (uint32_t)a0 ? sched_find((uint32_t)a0) : caller;
     if (!target) return -LINUX_ESRCH;
-    if (combined && caller != target && !(caller->cap_effective & (1ULL << CAP_SYS_RESOURCE)) &&
+    if (combined && caller != target && !task_ns_capable(caller, target->user_ns, CAP_SYS_RESOURCE) &&
         (caller->uid != target->uid || caller->uid != target->euid || caller->uid != target->suid ||
          caller->gid != target->gid || caller->gid != target->egid || caller->gid != target->sgid))
         return -LINUX_EPERM;
@@ -134,7 +136,7 @@ static int64_t process_resource_limit(uint64_t number, uint64_t a0, uint64_t a1,
     else if (resource == LINUX_RLIMIT_RTPRIO) stored = &limits->rtprio;
     else return -LINUX_EINVAL;
     if (setting && next.rlim_max > stored->rlim_max &&
-        !(caller->cap_effective & (1ULL << CAP_SYS_RESOURCE))) return -LINUX_EPERM;
+        !(task_initial_capabilities(caller) & (1ULL << CAP_SYS_RESOURCE))) return -LINUX_EPERM;
     if ((old_pointer || number == LINUX_SYS_GETRLIMIT) &&
         process_prepare_user(caller, old_pointer, sizeof(previous), true) ==
             KERNEL_SYSCALL_SWAP_CONTENDED) {
@@ -474,6 +476,7 @@ int64_t syscall_process_prctl(uint64_t option, uint64_t arg2, uint64_t arg3,
     }
 }
 
+/** @copydoc syscall_process_control */
 int64_t syscall_process_control(uint64_t number, uint64_t a0,
                                        uint64_t a1, uint64_t a2, uint64_t a3)
 {
@@ -903,7 +906,7 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
         struct task *task = sched_current_task();
         char captured[RELIEFOS_UTSNAME_LEN] = {0};
         int32_t length = (int32_t)a1; /* native syscall takes int, not size_t */
-        if (!task || !(task->cap_effective & (1ULL << CAP_SYS_ADMIN))) return -RELIEFOS_EPERM;
+        if (!task || !(task_initial_capabilities(task) & (1ULL << CAP_SYS_ADMIN))) return -RELIEFOS_EPERM;
         if (length < 0 || length >= (int32_t)RELIEFOS_UTSNAME_LEN) return -RELIEFOS_EINVAL;
         if (length) { int prep=process_prepare_user(task,a0,(uint32_t)length,false);if(prep)return prep; }
         if (length && !user_range_ok(a0, (uint32_t)length)) return -RELIEFOS_EFAULT;
@@ -977,7 +980,7 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
     }
     if (number == LINUX_SYS_SETTIMEOFDAY) {
         struct task *task = sched_current_task();
-        if (!task || !(task->cap_effective & (1ULL << CAP_SYS_TIME))) return -RELIEFOS_EPERM;
+        if (!task || !(task_initial_capabilities(task) & (1ULL << CAP_SYS_TIME))) return -RELIEFOS_EPERM;
         if (a0) { int prep=process_prepare_user(task,a0,16,false);if(prep)return prep; }
         if (!a0 || !user_range_ok(a0, 16u)) return -RELIEFOS_EFAULT;
         int64_t sec = ((const int64_t *)(uintptr_t)a0)[0], usec = ((const int64_t *)(uintptr_t)a0)[1];
@@ -989,7 +992,7 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
     if (number == LINUX_SYS_CLOCK_SETTIME) {
         struct task *task = sched_current_task();
         struct linux_timespec value;
-        if (!task || !(task->cap_effective & (1ULL << CAP_SYS_TIME))) return -RELIEFOS_EPERM;
+        if (!task || !(task_initial_capabilities(task) & (1ULL << CAP_SYS_TIME))) return -RELIEFOS_EPERM;
         if ((int32_t)a0 != LINUX_CLOCK_REALTIME) return -RELIEFOS_EINVAL;
         if (a1) { int prep=process_prepare_user(task,a1,sizeof(value),false);if(prep)return prep; }
         if (!a1 || !user_range_ok(a1, sizeof(value))) return -RELIEFOS_EFAULT;
@@ -1101,7 +1104,7 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
     }
     if (number == LINUX_SYS_REBOOT) {
         struct task *task = sched_current_task();
-        if (!task || !(task->cap_effective & (1ULL << CAP_SYS_BOOT))) return -RELIEFOS_EPERM;
+        if (!task || !(task_initial_capabilities(task) & (1ULL << CAP_SYS_BOOT))) return -RELIEFOS_EPERM;
         /* Linux reboot(int magic1, int magic2, unsigned int cmd, void *arg). */
         uint32_t magic1 = (uint32_t)a0;
         uint32_t magic2 = (uint32_t)a1;
@@ -1158,7 +1161,7 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
             (number == LINUX_SYS_TGKILL && sched_task_tgid(target) != (uint32_t)a0))
             return -LINUX_ESRCH;
         if (!sender || (sched_task_tgid(sender) != sched_task_tgid(target) &&
-            !(sender->cap_effective & (1ULL << CAP_KILL)) && sender->uid != target->uid &&
+            !task_ns_capable(sender, target->user_ns, CAP_KILL) && sender->uid != target->uid &&
             sender->uid != target->suid && sender->euid != target->uid &&
             sender->euid != target->suid && !(sig == 18 && sender->process_session == target->process_session)))
             return -RELIEFOS_EPERM;
@@ -1187,7 +1190,7 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
         if (!target || target->kind != TASK_KIND_USER || sched_task_tgid(target) != (uint32_t)requested_pid)
             return -LINUX_ESRCH;
         if (sched_task_tgid(current) != sched_task_tgid(target) &&
-            !(current->cap_effective & (1ULL << CAP_KILL)) &&
+            !task_ns_capable(current, target->user_ns, CAP_KILL) &&
             current->uid != target->uid && current->uid != target->suid &&
             current->euid != target->uid && current->euid != target->suid &&
             !(signal_number == 18 && current->process_session == target->process_session)) return -RELIEFOS_EPERM;
@@ -1228,7 +1231,7 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
              * a renice child to lower its same-owner parent's priority; PID
              * inequality alone is not a privilege boundary. RLIMIT_NICE is
              * currently unsupported, so raising requires CAP_SYS_NICE. */
-            bool privileged = (current->cap_effective & (1ULL << CAP_SYS_NICE)) != 0;
+            bool privileged = task_ns_capable(current, selected->user_ns, CAP_SYS_NICE);
             if (!privileged && current->euid != selected->uid &&
                 current->euid != selected->euid) return -LINUX_EPERM;
             if (!privileged && requested < selected->priority) return -LINUX_EACCES;

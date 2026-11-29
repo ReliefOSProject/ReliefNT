@@ -120,6 +120,7 @@ static bool udp_ipv4_overlap(const struct udp_socket *s, uint32_t ip,
  * @param ip Requested local IPv4 address, or zero for any address.
  * @param port Requested local port, or zero for automatic allocation.
  * @return Zero on success or a negative errno.
+ * Binding a privileged port requires initial user namespace CAP_NET_BIND_SERVICE.
  */
 static int bind_port(struct udp_socket *s, uint32_t ip, uint16_t port)
 {
@@ -128,7 +129,7 @@ static int bind_port(struct udp_socket *s, uint32_t ip, uint16_t port)
     net_get_config(&config);
     if (ip && !net_interface_for_ipv4(ip)) return -LINUX_EADDRNOTAVAIL;
     struct task *task = sched_current_task();
-    if (port && port < 1024 && !(task->cap_effective & (1ULL << CAP_NET_BIND_SERVICE)))
+    if (port && port < 1024 && !(task_initial_capabilities(task) & (1ULL << CAP_NET_BIND_SERVICE)))
         return -LINUX_EACCES;
     for (unsigned attempt = 0; attempt < 16384; ++attempt) {
         uint16_t candidate = port ? port : next_port++;

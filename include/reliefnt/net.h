@@ -302,7 +302,9 @@ void net_driver_detached(void);
  */
 void net_device_info(uint32_t *flags, uint64_t *mac_value, uint32_t *local_ip);
 
-/** @brief Execute a native Linux interface/route ioctl with checked user memory. */
+/** @brief Execute a native Linux interface/route ioctl with checked user memory.
+ * Changes require initial user namespace CAP_NET_ADMIN.
+ */
 int net_interface_ioctl(uint32_t request, uint64_t address);
 
 /** @brief Report whether the primary compatibility NIC is administratively up and ready. */

@@ -10,8 +10,10 @@
  * @param set Update when true, query otherwise. @param address User name buffer.
  * @param length Input byte count for updates, user socklen_t pointer for queries.
  * @param index Current bound device; changed only after a successful update.
- * @return Zero or negative errno. Execution-owned, user memory copied with the
- * socket helpers, CAP_NET_RAW required when changing an existing binding. No provider pointer escapes. */
+ * @return Zero or negative errno. User memory is copied with the socket helpers
+ * under execution ownership. Updating a bound socket requires CAP_NET_RAW in
+ * the initial user namespace. No provider pointer escapes.
+ */
 int net_interface_device_option(bool set, uint64_t address, uint64_t length, uint32_t *index)
 {
     if (!index) return -LINUX_EINVAL;
@@ -28,7 +30,7 @@ int net_interface_device_option(bool set, uint64_t address, uint64_t length, uin
         }
         uint32_t selected = name[0] ? net_interface_index(name) : 0;
         if (name[0] && !selected) return -LINUX_ENODEV;
-        if (*index && !(task->cap_effective & (1ULL << CAP_NET_RAW))) return -LINUX_EPERM;
+        if (*index && !(task_initial_capabilities(task) & (1ULL << CAP_NET_RAW))) return -LINUX_EPERM;
         *index = selected;
         return 0;
     }

@@ -15,6 +15,7 @@
  * @param a5 Sixth native ABI argument.
  * @return Original result, negative errno, or internal blocking/retry status.
  * @note The caller retains the kernel execution transaction and descriptor pins.
+ * Trim authorization requires CAP_SYS_ADMIN in the initial user namespace.
  */
 int64_t syscall_legacy_filesystem(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
 {
@@ -68,7 +69,7 @@ int64_t syscall_legacy_filesystem(uint64_t number, uint64_t a0, uint64_t a1, uin
         int32_t size = (int32_t)a0;
         if (!task) return -RELIEFOS_EPERM;
         if (number == LINUX_SYS_SETGROUPS) {
-            if (!(task->cap_effective & (1ULL << CAP_SETGID))) return -RELIEFOS_EPERM;
+            if (!(task_initial_capabilities(task) & (1ULL << CAP_SETGID))) return -RELIEFOS_EPERM;
             if (size < 0 || size > 65536) return -RELIEFOS_EINVAL;
             if (size && !user_range_ok(a1, (uint64_t)size * 4)) return -RELIEFOS_EFAULT;
             return task_groups_set(task, (const uint32_t *)(uintptr_t)a1, (uint32_t)size);

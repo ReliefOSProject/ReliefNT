@@ -454,6 +454,7 @@ void net_device_info(uint32_t *flags, uint64_t *mac_value, uint32_t *local_ip)
  * @param address User pointer to a native in6_ifreq or in6_rtmsg.
  * @return Zero or negative errno. The current task must hold CAP_NET_ADMIN;
  * imported bytes are owned locally and no user reference crosses a wait.
+ * The shared network namespace is owned by the initial user namespace.
  */
 int net_ipv6_interface_ioctl(uint32_t request, uint64_t address)
 {
@@ -461,7 +462,7 @@ int net_ipv6_interface_ioctl(uint32_t request, uint64_t address)
     if (request != SIOCSIFADDR && request != SIOCDIFADDR &&
         request != SIOCADDRT && request != SIOCDELRT)
         return net_interface_ioctl(request, address);
-    if (!task || !(task->cap_effective & (1ULL << CAP_NET_ADMIN))) return -LINUX_EPERM;
+    if (!task || !(task_initial_capabilities(task) & (1ULL << CAP_NET_ADMIN))) return -LINUX_EPERM;
     if (request == SIOCSIFADDR || request == SIOCDIFADDR) {
         struct in6_ifreq input;
         int rc = socket_user_import(task, address, &input, sizeof(input));

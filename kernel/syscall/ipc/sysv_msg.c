@@ -96,7 +96,9 @@ static bool msg_in_group(const struct task *task, uint32_t group)
     return false;
 }
 
-/** @brief Check ipcperms owner/creator, group and CAP_IPC_OWNER access. */
+/** @brief Check ipcperms owner/creator, group and CAP_IPC_OWNER access.
+ * The CAP_IPC_OWNER override is checked in the initial user namespace.
+ */
 static bool msg_permitted(struct task *task, struct sysv_msg_queue *queue, uint32_t requested)
 {
     struct linux_ipc64_perm *p = &queue->stat.msg_perm;
@@ -104,7 +106,7 @@ static bool msg_permitted(struct task *task, struct sysv_msg_queue *queue, uint3
     requested = (requested | (requested >> 3) | (requested >> 6)) & 7;
     if (task->euid == p->uid || task->euid == p->cuid) granted >>= 6;
     else if (msg_in_group(task, p->gid) || msg_in_group(task, p->cgid)) granted >>= 3;
-    return !(requested & ~granted) || (task->cap_effective & (1ULL << CAP_IPC_OWNER));
+    return !(requested & ~granted) || (task_initial_capabilities(task) & (1ULL << CAP_IPC_OWNER));
 }
 
 /** @brief Resolve an IPC ID with optional sequence validation for STAT index commands. */
@@ -443,7 +445,9 @@ static void msg_remove(struct sysv_msg_queue *q)
     msg_put_queue(q);
 }
 
-/** @brief Implement native msgctl layouts, permissions, configuration and live accounting. */
+/** @brief Implement native msgctl layouts, permissions, configuration and live accounting.
+ * The global queue's owner and capacity overrides use initial user namespace capabilities.
+ */
 static int64_t msg_control(struct task *task, int32_t id, int32_t command, uint64_t buffer)
 {
     if (id < 0 || command < 0) return -LINUX_EINVAL;
@@ -484,11 +488,11 @@ static int64_t msg_control(struct task *task, int32_t id, int32_t command, uint6
     }
     struct linux_ipc64_perm *p = &q->stat.msg_perm;
     if (task->euid != p->uid && task->euid != p->cuid &&
-        !(task->cap_effective & (1ULL << CAP_SYS_ADMIN))) return -LINUX_EPERM;
+        !(task_initial_capabilities(task) & (1ULL << CAP_SYS_ADMIN))) return -LINUX_EPERM;
     if (command == LINUX_IPC_RMID) { msg_remove(q); return 0; }
     /* msgctl_down takes int even though the native input field is unsigned long. */
     int32_t bytes = (int32_t)input.msg_qbytes;
-    if ((uint32_t)bytes > LINUX_MSGMNB && !(task->cap_effective & (1ULL << CAP_SYS_RESOURCE))) return -LINUX_EPERM;
+    if ((uint32_t)bytes > LINUX_MSGMNB && !(task_initial_capabilities(task) & (1ULL << CAP_SYS_RESOURCE))) return -LINUX_EPERM;
     if (input.msg_perm.uid == UINT32_MAX || input.msg_perm.gid == UINT32_MAX) return -LINUX_EINVAL;
     p->uid = input.msg_perm.uid; p->gid = input.msg_perm.gid; p->mode = input.msg_perm.mode & 0777;
     q->stat.msg_qbytes = (uint64_t)(int64_t)bytes; q->stat.msg_ctime = msg_now();

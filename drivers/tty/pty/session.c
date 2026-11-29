@@ -47,6 +47,7 @@ int pty_set_foreground_pgid(uint32_t pty_id, uint32_t caller_pid,
  * @param steal Raw ioctl argument, whose value 1 requests privileged stealing.
  * @param readable Whether the descriptor was opened for reading.
  * @return Zero on attachment or a negative Linux errno.
+ * Stealing or bypassing descriptor read access requires initial user namespace CAP_SYS_ADMIN.
  */
 int pty_acquire_controlling(uint32_t pty_id, uint32_t caller_pid, int steal, int readable)
 {
@@ -59,10 +60,10 @@ int pty_acquire_controlling(uint32_t pty_id, uint32_t caller_pid, int steal, int
     if (caller->process_session != leader || caller->controlling_pty_id)
         return -1;
     if (session->process_session) {
-        if (steal != 1 || !(caller->cap_effective & (1ULL << CAP_SYS_ADMIN))) return -1;
+        if (steal != 1 || !(task_initial_capabilities(caller) & (1ULL << CAP_SYS_ADMIN))) return -1;
         sched_clear_controlling_pty(pty_id);
     }
-    if (!readable && !(caller->cap_effective & (1ULL << CAP_SYS_ADMIN))) return -1;
+    if (!readable && !(task_initial_capabilities(caller) & (1ULL << CAP_SYS_ADMIN))) return -1;
     session->process_session = caller->process_session;
     session->foreground_pgid = caller->process_group;
     struct task *process = sched_find(leader);

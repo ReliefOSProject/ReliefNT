@@ -973,7 +973,9 @@ static int nl_change_route(const struct nlmsghdr *h, bool remove)
 }
 
 /** @brief Process one checked request and append its response or error.
- * @param b Output builder. @param h Complete native request. @return Zero or staging error. */
+ * @param b Output builder. @param h Complete native request. @return Zero or staging error.
+ * Routing changes require CAP_NET_ADMIN in the initial user namespace.
+ */
 static int nl_request(struct nl_builder *b, const struct nlmsghdr *h)
 {
     uint32_t original=b->used;
@@ -985,7 +987,7 @@ static int nl_request(struct nl_builder *b, const struct nlmsghdr *h)
              h->nlmsg_type==RTM_NEWADDR || h->nlmsg_type==RTM_DELADDR ||
              h->nlmsg_type==RTM_NEWROUTE || h->nlmsg_type==RTM_DELROUTE) {
         struct task *task=sched_current_task();
-        if (!task || !(task->cap_effective & (1ULL<<CAP_NET_ADMIN))) rc=-LINUX_EPERM;
+        if (!task || !(task_initial_capabilities(task) & (1ULL<<CAP_NET_ADMIN))) rc=-LINUX_EPERM;
         else if (h->nlmsg_flags & (NLM_F_ECHO|NLM_F_APPEND)) rc=-LINUX_EOPNOTSUPP;
         else if (h->nlmsg_type==RTM_NEWLINK || h->nlmsg_type==RTM_SETLINK)
             rc=nl_change_link(h);
@@ -1005,12 +1007,13 @@ static int nl_request(struct nl_builder *b, const struct nlmsghdr *h)
  * @param length Nonzero bounded payload size. @param address Explicit user destination.
  * @param address_length User address size. @return Bytes accepted or negative errno.
  * @note The caller needs CAP_NET_ADMIN. Kernel-originated group 1 is not writable.
+ * Userspace delivery requires initial user namespace CAP_NET_ADMIN.
  */
 static int nl_uevent_send(struct netlink_socket *sender, const void *data, uint32_t length,
                           uint64_t address, uint32_t address_length)
 {
     struct task *task = sched_current_task();
-    if (!task || !(task->cap_effective & (1ULL << CAP_NET_ADMIN)) || !address)
+    if (!task || !(task_initial_capabilities(task) & (1ULL << CAP_NET_ADMIN)) || !address)
         return -LINUX_EPERM;
     struct sockaddr_nl dst;
     if ((int32_t)address_length < (int32_t)sizeof(dst))

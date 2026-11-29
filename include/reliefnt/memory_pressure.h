@@ -130,6 +130,7 @@ int oom_adj_get(struct task *task);
  * @param value Requested adjustment in -1000..1000.
  * @param caller Live capability-bearing caller, borrowed under the writer.
  * @return Zero or -EINVAL/-ESRCH/-EDEADLK/-EACCES; no ownership transfers.
+ * Lowering the minimum requires CAP_SYS_RESOURCE in the initial user namespace.
  */
 int oom_adj_set(struct task *task, int value, struct task *caller);
 #endif
