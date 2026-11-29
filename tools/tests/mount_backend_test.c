@@ -2965,6 +2965,93 @@ static void runtime_mount_syscalls(struct vfs_namespace *ns,const struct vfs_pat
     puts("PASS actual mount/remount/MS_MOVE/umount syscalls: scoped objects, capability, busy refs, atime preservation, ignored remount source/type and nofollow");
 }
 
+/** @brief Exercise file bind mounts through the actual mount syscall path.
+ * @param ns Borrowed test namespace. @param root Held namespace root.
+ * @param fs Base tmpfs used for source and destination objects.
+ */
+static void runtime_file_bind(struct vfs_namespace *ns,const struct vfs_path *root,
+                              struct tmpfs_super *fs)
+{
+    struct {
+        char source[32],target[32],moved[32],directory[32],other_directory[32],fifo[32];
+    } user={"/file-bind-source","/file-bind-target","/file-bind-moved",
+            "/file-bind-directory","/file-bind-other-directory","/file-bind-fifo"};
+    assert(!tmpfs_create(fs,user.source,LINUX_S_IFREG|0644,NULL,NULL));
+    assert(!tmpfs_create(fs,user.target,LINUX_S_IFREG|0644,NULL,NULL));
+    assert(!tmpfs_create(fs,user.moved,LINUX_S_IFREG|0644,NULL,NULL));
+    assert(!tmpfs_create(fs,user.directory,LINUX_S_IFDIR|0755,NULL,NULL));
+    assert(!tmpfs_create(fs,user.other_directory,LINUX_S_IFDIR|0755,NULL,NULL));
+    assert(!tmpfs_create(fs,user.fifo,LINUX_S_IFIFO|0644,NULL,NULL));
+    struct task actor={.pid=906,.fsuid=1000,.fsgid=1000,.cap_effective=1ULL<<CAP_SYS_ADMIN};
+    sched_task_limits(&actor)->nofile.rlim_cur=32;
+    vfs_path_get(root,&actor.fs_paths.root);vfs_path_get(root,&actor.fs_paths.cwd);
+    lookup_user_base=(uintptr_t)&user;lookup_user_bytes=sizeof(user);
+    uint64_t source=(uintptr_t)user.source,target=(uintptr_t)user.target;
+    uint64_t moved=(uintptr_t)user.moved,directory=(uintptr_t)user.directory;
+    uint64_t other_directory=(uintptr_t)user.other_directory,fifo=(uintptr_t)user.fifo;
+    struct vfs_path original={0},covered={0},destination={0},bound={0},found={0};
+    assert(!vfs_path_lookup(ns,root,root,user.source,0,&original));
+    assert(!vfs_path_lookup(ns,root,root,user.target,0,&covered));
+    assert(!vfs_path_lookup(ns,root,root,user.moved,0,&destination));
+    uint32_t count=0;
+    assert(!vfs_path_write(&original,0,"source",6,&count) && count==6);
+
+    for(unsigned recursive=0;recursive<2;++recursive) {
+        uint64_t flags=MS_BIND|(recursive ? MS_REC : 0);
+        uint64_t next_id=vfs_mount_next_id();
+        assert(scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,source,directory,0,flags,0)==-ENOTDIR);
+        assert(scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,directory,target,0,flags,0)==-ENOTDIR);
+        assert(vfs_mount_next_id()==next_id);
+        assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,source,target,0,flags,0));
+        assert(!vfs_path_lookup(ns,root,root,user.target,0,&bound));
+        assert(vfs_path_is_mount_root(&bound) && vfs_path_same_inode(&bound,&original));
+        assert(!vfs_path_same_inode(&bound,&covered));
+        assert(vfs_path_mount_id(&bound)!=vfs_path_mount_id(&original));
+        char bytes[8]={0};
+        assert(!vfs_path_read(&bound,0,bytes,sizeof(bytes),&count) && count==6 && !memcmp(bytes,"source",6));
+        char table[4096];
+        assert(!vfs_read_mount_table(ns,root,true,0,table,sizeof(table)-1,&count));table[count]=0;
+        assert(strstr(table," /file-bind-source /file-bind-target "));
+
+        struct vfs_namespace snapshot={0};struct vfs_path snapshot_root={0},snapshot_file={0};
+        assert(!vfs_namespace_snapshot(&snapshot,ns,NULL,NULL));
+        assert(!vfs_namespace_root(&snapshot,&snapshot_root));
+        assert(!vfs_path_lookup(&snapshot,&snapshot_root,&snapshot_root,user.target,0,&snapshot_file));
+        assert(vfs_path_is_mount_root(&snapshot_file) && vfs_path_same_inode(&snapshot_file,&original));
+        vfs_path_put(&snapshot_file);vfs_path_put(&snapshot_root);
+        assert(!vfs_namespace_destroy(&snapshot));
+
+        assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,0,target,0,MS_BIND|MS_REMOUNT|MS_RDONLY,0));
+        assert(vfs_path_mount_flags(&bound)&MS_RDONLY);
+        assert(syscall_open_object(ns,&actor,LINUX_AT_FDCWD,target,LINUX_O_WRONLY,0)==-EROFS);
+        assert(scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,target,directory,0,MS_MOVE,0)==-EINVAL);
+        assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,target,moved,0,MS_MOVE,0));
+        assert(!vfs_path_lookup(ns,root,root,user.target,0,&found));
+        assert(vfs_path_equal(&found,&covered));vfs_path_put(&found);
+        assert(!vfs_path_lookup(ns,root,root,user.moved,0,&found));
+        assert(vfs_path_equal(&found,&bound));vfs_path_put(&found);vfs_path_put(&bound);
+        assert(!scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,moved,0,0,0,0));
+        assert(!vfs_path_lookup(ns,root,root,user.moved,0,&found));
+        assert(vfs_path_equal(&found,&destination));vfs_path_put(&found);
+    }
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,source,fifo,0,MS_BIND,0));
+    assert(!vfs_path_lookup(ns,root,root,user.fifo,0,&bound));
+    assert(vfs_path_same_inode(&bound,&original));vfs_path_put(&bound);
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,fifo,0,0,0,0));
+    assert(!vfs_path_lookup(ns,root,root,user.fifo,0,&found));
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,fifo,target,0,MS_BIND,0));
+    assert(!vfs_path_lookup(ns,root,root,user.target,0,&bound));
+    assert(vfs_path_same_inode(&bound,&found));vfs_path_put(&bound);vfs_path_put(&found);
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,target,0,0,0,0));
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,directory,other_directory,0,MS_BIND,0));
+    assert(scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,other_directory,target,0,MS_MOVE,0)==-EINVAL);
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,other_directory,0,0,0,0));
+    vfs_path_put(&original);vfs_path_put(&covered);vfs_path_put(&destination);
+    vfs_path_put(&actor.fs_paths.root);vfs_path_put(&actor.fs_paths.cwd);
+    lookup_user_base=lookup_user_bytes=0;
+    puts("PASS file bind: recursive and ordinary, type checks, identity, mountinfo, snapshot, remount, move and unmount");
+}
+
 /** @brief Check root-scoped propagation changes and unbindable bind pruning.
  * @param ns Borrowed test namespace. @param root Retained namespace root.
  * @param actor Privileged task with the fixture paths.
@@ -3228,6 +3315,34 @@ static void runtime_shared_mounts(struct vfs_namespace *ns,const struct vfs_path
     assert(fixture_shared_id(ns,root,"/shared-b")==group && fixture_shared_id(ns,root,"/shared-narrow")==group);
 
     struct vfs_path a={0},b={0},point={0},found={0};struct vfs_mount *mount=NULL;
+    struct reliefos_permissions file_mode={0644,1000,1000};
+    assert(!vfs_path_lookup(ns,root,root,"/shared-a/p",0,&point));
+    assert(!vfs_path_create_node(&point,"file-source",LINUX_S_IFREG,&file_mode,NULL,&a));
+    assert(!vfs_path_create_node(&point,"file-target",LINUX_S_IFREG,&file_mode,NULL,NULL));
+    vfs_path_put(&point);
+    struct vfs_namespace snapshot={0};struct vfs_path snapshot_root={0};
+    assert(!vfs_namespace_snapshot(&snapshot,ns,NULL,NULL));
+    assert(!vfs_namespace_root(&snapshot,&snapshot_root));
+    strcpy(user.source,"/shared-a/p/file-source");strcpy(user.target,"/shared-a/p/file-target");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,from,to,0,MS_BIND|MS_REC,0));
+    const char *file_peers[]={"/shared-a/p/file-target","/shared-b/p/file-target","/shared-narrow/file-target"};
+    for(unsigned i=0;i<sizeof(file_peers)/sizeof(file_peers[0]);++i) {
+        assert(!vfs_path_lookup(ns,root,root,file_peers[i],0,&found));
+        assert(vfs_path_is_mount_root(&found) && vfs_path_same_inode(&found,&a));
+        uint64_t original_id=vfs_path_mount_id(&found);vfs_path_put(&found);
+        assert(!vfs_path_lookup(&snapshot,&snapshot_root,&snapshot_root,file_peers[i],0,&found));
+        assert(vfs_path_is_mount_root(&found) && vfs_path_same_inode(&found,&a));
+        assert(vfs_path_mount_id(&found)!=original_id);vfs_path_put(&found);
+    }
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,to,0,0,0,0));
+    for(unsigned i=0;i<sizeof(file_peers)/sizeof(file_peers[0]);++i) {
+        assert(!vfs_path_lookup(&snapshot,&snapshot_root,&snapshot_root,file_peers[i],0,&found));
+        assert(!vfs_path_is_mount_root(&found) && !vfs_path_same_inode(&found,&a));
+        vfs_path_put(&found);
+    }
+    vfs_path_put(&a);vfs_path_put(&snapshot_root);
+    assert(!vfs_namespace_destroy(&snapshot));
+
     strcpy(user.target,"/shared-b/covered");
     assert(!vfs_path_lookup(ns,root,root,"/shared-a/covered",0,&a));
     assert(!vfs_path_lookup(ns,root,root,user.target,0,&point));
@@ -4062,6 +4177,7 @@ int main(int argc,char **argv)
     runtime_failed_teardown();
     runtime_attachment_policies(&ns,&root);
     runtime_mount_syscalls(&ns,&root,fs);
+    runtime_file_bind(&ns,&root,fs);
     runtime_recursive_bind(&ns,&root,fs);
     runtime_shared_mounts(&ns,&root);
     runtime_slave_mounts(&ns,&root);

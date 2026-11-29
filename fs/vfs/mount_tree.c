@@ -384,8 +384,8 @@ int vfs_mount_set_propagation(struct vfs_namespace *ns,const struct vfs_path *pa
     return 0;
 }
 
-/** @brief Prepare an unattached directory view of an existing filesystem.
- * @param view Valid source directory; supplies the root and attachment policy.
+/** @brief Prepare an unattached inode view of an existing filesystem.
+ * @param view Valid source path; supplies the root and attachment policy.
  * @param backing Retained path to the same dentry, pinned for this view's lifetime.
  * @param propagation True for a replica or snapshot backend lifetime reference.
  * @param out Receives the privately owned clone on success, NULL on failure.
@@ -701,7 +701,7 @@ static struct vfs_mount *vfs_bind_child_mount(const struct vfs_path *view,struct
 
 enum vfs_mount_copy { VFS_COPY_BIND,VFS_COPY_PEER,VFS_COPY_SLAVE };
 
-/** @brief Stage one bind tree using previously resolved directory identities.
+/** @brief Stage one bind tree using previously resolved path identities.
  * @param batch Transaction owning all clones, including partial trees on error.
  * @param source Source view in the live graph or a previously staged tree.
  * @param target Borrowed retained destination for this tree.
@@ -831,10 +831,10 @@ int vfs_mount_attach(struct vfs_namespace *ns,struct vfs_mount *mount,const stru
     return rc;
 }
 
-/** @brief Publish a directory bind and all its downstream copies atomically.
+/** @brief Publish a bind and all its downstream copies atomically.
  * @param ns Borrowed execution-owned namespace.
- * @param source Borrowed retained source directory in ns.
- * @param target Borrowed retained destination directory in ns.
+ * @param source Borrowed retained source path in ns.
+ * @param target Borrowed retained destination path in ns, of compatible type.
  * @param recursive True to copy the source's bindable descendant branches.
  * @return Zero or negative errno without consuming IDs or partially publishing.
  */
@@ -844,7 +844,8 @@ static int vfs_bind_tree(struct vfs_namespace *ns,const struct vfs_path *source,
     if(!ns || !ns->root || !vfs_path_valid(source) || !vfs_path_valid(target))return -EINVAL;
     if(source->mount->ns!=ns || target->mount->ns!=ns)return -EXDEV;
     if(source->mount->unbindable)return -EINVAL;
-    if(source->dentry->node.type!=RELIEFOS_FS_TYPE_DIR || target->dentry->node.type!=RELIEFOS_FS_TYPE_DIR)return -ENOTDIR;
+    if((source->dentry->node.type==RELIEFOS_FS_TYPE_DIR)!=
+       (target->dentry->node.type==RELIEFOS_FS_TYPE_DIR))return -ENOTDIR;
     if(source->dentry->disconnected || target->dentry->disconnected)return -ENOENT;
     if(vfs_covering(ns,target))return -EBUSY;
 
@@ -856,9 +857,9 @@ static int vfs_bind_tree(struct vfs_namespace *ns,const struct vfs_path *source,
     return vfs_finish_mount_batch(NULL,&batch,rc);
 }
 
-/** @brief Publish one directory view without copying submounts.
- * @param ns Execution-owned namespace. @param source Retained source directory.
- * @param target Retained destination directory.
+/** @brief Publish one inode view without copying submounts.
+ * @param ns Execution-owned namespace. @param source Retained source path.
+ * @param target Retained destination path of compatible type.
  * @return Zero or negative errno without partial publication.
  */
 int vfs_mount_bind(struct vfs_namespace *ns,const struct vfs_path *source,const struct vfs_path *target)
@@ -866,9 +867,9 @@ int vfs_mount_bind(struct vfs_namespace *ns,const struct vfs_path *source,const 
     return vfs_bind_tree(ns,source,target,false);
 }
 
-/** @brief Publish a directory view with independent copies of its bindable subtrees.
+/** @brief Publish an inode view with independent copies of its bindable subtrees.
  * @param ns Execution-owned namespace. @param source Retained subtree root.
- * @param target Retained destination directory.
+ * @param target Retained destination path of compatible type.
  * @return Zero or negative errno without partial publication.
  */
 int vfs_mount_bind_recursive(struct vfs_namespace *ns,const struct vfs_path *source,
@@ -880,7 +881,7 @@ int vfs_mount_bind_recursive(struct vfs_namespace *ns,const struct vfs_path *sou
 /** @brief Stage and publish a move into a shared parent and all its receivers.
  * @param ns Borrowed execution-owned namespace.
  * @param origin Live move root in ns; its old parent must not be shared.
- * @param target Retained uncovered directory on a shared mount outside the tree.
+ * @param target Retained uncovered path on a shared mount outside the tree.
  * @return Zero or negative errno; no mountpoints, live groups or ID counters
  * change on failure. The original mounts retain their IDs, policy and pins.
  */
@@ -910,7 +911,7 @@ static int vfs_move_into_shared(struct vfs_namespace *ns,struct vfs_mount *origi
 /** @brief Relocate a mount tree intact, propagating it under a shared parent.
  * @param ns Borrowed execution-owned namespace.
  * @param source Retained mounted root, excluding the namespace anchor.
- * @param target Retained destination directory in ns.
+ * @param target Retained destination path of compatible type in ns.
  * @return Zero or negative errno before mutation. Moving out of a shared
  * parent or moving any unbindable mount into a shared parent is invalid.
  */
@@ -921,7 +922,8 @@ int vfs_mount_move(struct vfs_namespace *ns,const struct vfs_path *source,const 
     if(mount->ns!=ns || target->mount->ns!=ns)return -EXDEV;
     if(source->dentry!=mount->root)return -EINVAL;
     if(mount==ns->root || !mount->point.mount)return -EBUSY;
-    if(target->dentry->node.type!=RELIEFOS_FS_TYPE_DIR)return -ENOTDIR;
+    if((source->dentry->node.type==RELIEFOS_FS_TYPE_DIR)!=
+       (target->dentry->node.type==RELIEFOS_FS_TYPE_DIR))return -EINVAL;
     if(mount->point.mount->peer_group)return -EINVAL;
     if(target->dentry->disconnected)return -ENOENT;
     for(struct vfs_mount *ancestor=target->mount;ancestor;ancestor=ancestor->point.mount)

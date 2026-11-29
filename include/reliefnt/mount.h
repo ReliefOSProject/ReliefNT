@@ -618,11 +618,13 @@ int vfs_mount_attach(struct vfs_namespace *ns,struct vfs_mount *mount,
  * No backend or access policy changes.
  */
 int vfs_mount_set_propagation(struct vfs_namespace *ns,const struct vfs_path *path,uint64_t flags);
-/** @brief Bind one directory inode into a separate nonrecursive attachment.
+/** @brief Bind one inode into a separate nonrecursive attachment.
  * @param ns Execution-owned namespace containing both retained paths.
- * @param source Directory whose actual dentry/backend remain pinned.
- * @param target Destination directory, required in the same namespace.
- * @return Zero or negative errno without a partial attachment. Inherits
+ * @param source Path whose actual dentry/backend remain pinned.
+ * @param target Destination path in the same namespace, matching source's
+ * directory or non-directory kind.
+ * @return Zero or negative errno without a partial attachment; ENOTDIR if
+ * exactly one endpoint is a directory. Inherits
  * source mount policy; shares inode identities and backend lifetime without
  * duplicating provider destruction. Inherits the source's peer and master
  * groups, and propagates across eligible graphs under a shared destination.
@@ -630,11 +632,12 @@ int vfs_mount_set_propagation(struct vfs_namespace *ns,const struct vfs_path *pa
  */
 int vfs_mount_bind(struct vfs_namespace *ns,const struct vfs_path *source,
                     const struct vfs_path *target);
-/** @brief Bind a directory and its bindable subtrees in one transaction.
+/** @brief Bind an inode and its bindable subtrees in one transaction.
  * @param ns Execution-owned namespace containing both retained paths.
- * @param source Directory that bounds the original mount subtree.
- * @param target Uncovered destination directory in the same namespace.
- * @return Zero or negative errno without publishing a partial tree. Each clone
+ * @param source Path that bounds the original mount subtree.
+ * @param target Uncovered destination path of compatible type in the same namespace.
+ * @return Zero or negative errno without publishing a partial tree; ENOTDIR
+ * if exactly one endpoint is a directory. Each clone
  * has an independent ID and mount policy but pins the original backing objects.
  * Eligible destination peers and slaves, even in another namespace, each
  * receive a bindable tree.
@@ -645,8 +648,9 @@ int vfs_mount_bind_recursive(struct vfs_namespace *ns,const struct vfs_path *sou
 /** @brief Atomically move an attached subtree, preserving held paths and IDs.
  * @param ns Namespace under execution ownership.
  * @param source Held root of an attached mount, never the namespace base root.
- * @param target Held destination directory path in the same namespace.
- * @return Zero or negative errno without partial moves or replicas. Moving
+ * @param target Held destination path of compatible type in the same namespace.
+ * @return Zero or negative errno without partial moves or replicas. Incompatible
+ * directory and non-directory kinds return EINVAL. Moving
  * out of a shared parent, or moving an unbindable branch into one, gives
  * EINVAL. A shared destination publishes peer and slave copies of the tree
  * across eligible graphs. The original subtree moves intact; allocations

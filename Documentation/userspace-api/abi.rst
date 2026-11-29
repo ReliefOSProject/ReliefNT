@@ -59,7 +59,7 @@ fork、vfork、clone 复制调用任务的选择，exec 保留选择。已经存
 ``/proc/<pid>/ns/mnt`` 句柄。调用者需要有效的 ``CAP_SYS_ADMIN`` 和
 ``CAP_SYS_CHROOT``，否则返回 ``EPERM``。无效 FD 或 ``O_PATH`` FD 返回
 ``EBADF``；不支持的类型、非 nsfs FD 或仍与其他任务共享 ``CLONE_FS`` 状态
-返回 ``EINVAL``。不支持 pidfd、其他种类的命名空间或文件 bind mount。
+返回 ``EINVAL``。不支持 pidfd、其他种类的命名空间或 nsfs 句柄的 bind mount。
 
 切换后 root 和 cwd 均为目标挂载图的可见根，已有 FD 和 umask 保持不变。句柄
 仍可在原进程退出或切换命名空间后使用。参见 :doc:`../core-api/mount-namespaces`。
@@ -71,16 +71,19 @@ nsfs 句柄不是字节流。写入方式或带 ``O_TRUNC`` 的打开返回 ``EP
 namespace ioctl 返回 ``ENOTTY``。``O_PATH`` FD 可用于元数据查询，但不能
 读写、定位或执行 ioctl。
 
-目录 bind mount
-===============
+bind mount
+==========
 
-``mount(source, target, NULL, MS_BIND, NULL)`` 支持非递归目录绑定。
-新挂载保留源目录的实际 inode、父链和文件系统生命周期，继承源挂载的
-只读、nosuid、nodev 等策略。``/proc/self/mountinfo`` 的 root 字段报告源目录
+``mount(source, target, NULL, MS_BIND, NULL)`` 支持非递归目录与文件绑定。
+源和目标必须同为目录或同为非目录，不匹配时返回 ``ENOTDIR``。普通文件、
+设备和 FIFO 等非目录对象可以相互作为源或目标。新挂载保留源的实际 inode、
+父链和文件系统生命周期，继承源挂载的只读、nosuid、nodev 等策略。
+``/proc/self/mountinfo`` 的 root 字段报告源
 在文件系统内的路径；命名空间路径、``..`` 和 chroot 边界按新挂载计算。
 源文件系统在绑定仍存在时不能正常卸载，解绑不销毁源文件系统。
 
-``MS_BIND | MS_REC`` 还会复制源目录下的挂载拓扑。子挂载在目的树中拥有新的
+``MS_BIND | MS_REC`` 还会复制源目录下的挂载拓扑，对非目录源则只绑定该对象。
+子挂载在目的树中拥有新的
 挂载 ID 和独立策略，但仍共享各自的源 inode 和文件系统。源目录之外的挂载和
 unbindable 子树不复制。准备失败时目的树和现有挂载保持原样。
 
@@ -93,7 +96,9 @@ unbindable 子树不复制。准备失败时目的树和现有挂载保持原样
 dup、fork 和文件映射持有的同一打开文件描述也会延续这项限制。其他挂载上的写者
 或仅持有 O_PATH 不会阻止此转换。
 
-文件绑定尚不支持，返回明确错误。
+文件挂载的目标本身是挂载根，也可独立重新挂载、移动和卸载。移动时源挂载根
+与目标必须同为目录或同为非目录，不匹配返回 ``EINVAL``。卸载后目标重新显示
+被覆盖的原对象；原 inode、挂载 ID 和访问策略在移动期间保持不变。
 
 statx 挂载标识和根属性
 ======================

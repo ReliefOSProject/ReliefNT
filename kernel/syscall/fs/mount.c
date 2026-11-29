@@ -25,7 +25,7 @@ static int mount_move(struct vfs_namespace *ns,struct task *task,uint64_t source
     vfs_path_put(&from.path);vfs_path_put(&to.path);return rc;
 }
 
-/** @brief Resolve and retain both endpoints of a directory bind.
+/** @brief Resolve and retain both endpoints of a file or directory bind.
  * @param ns Authorized caller's execution-owned namespace.
  * @param task Caller with retry-stable user lookup operands.
  * @param source Required user source path. @param target Required user target.
