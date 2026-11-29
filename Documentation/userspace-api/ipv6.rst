@@ -32,19 +32,17 @@ hop-limit 辅助数据及 raw ICMPv6 checksum/filter 选项。未知选项返回
 配置与观测
 ==========
 
-``AF_NETLINK`` / ``NETLINK_ROUTE`` 提供链路、地址和路由查询，IPv6 地址和路由
-修改需要 ``CAP_NET_ADMIN``。支持链路、IPv6 地址和路由变更订阅；接收队列
-溢出报告 ``ENOBUFS``，调用者应重新查询。``getifaddrs()`` 可以通过标准查询
-获取 IPv6 地址。保留 Linux IPv6 地址、路由 ioctl，并根据 socket family
-选择相应参数布局。
+``AF_NETLINK`` / ``NETLINK_ROUTE`` 按 socket 创建时的网络 scope 提供链路、地址和路由查询及修改，传递 FD 后继续使用该 scope。修改需要该网络 scope 的 user owner 的 ``CAP_NET_ADMIN``。非初始空间的 IPv6 地址和路由 dump 为空，通过权限检查的 IPv6 修改返回 ``EOPNOTSUPP``。``getifaddrs()`` 可以通过标准查询获取初始空间的 IPv6 地址。保留 Linux IPv6 地址、路由 ioctl，并根据 socket family 选择相应参数布局。
+
+路由多播支持链路、IPv6 地址和 IPv6 路由组，IPv4 地址及路由多播尚未实现，相应订阅返回 ``EOPNOTSUPP``。每个网络空间独立维护订阅快照，全部捕获成功后发布，最后一个订阅关闭或退订时释放。变更通知和 overrun 按网络 scope 投递，接收队列溢出报告 ``ENOBUFS``，调用者应重新查询。
 
 多部分查询的数据与 ``NLMSG_DONE`` 结束标记分开发送为数据报；结束标记保留
 请求序号和接收端口 ID。即使查询没有数据，也会发送结束标记。接收方仍应遍历
 每个数据报内的全部消息，直到收到对应序号的 ``NLMSG_DONE`` 或错误。
 
-``/proc/net/if_inet6``、``ipv6_route``、``tcp6``、``udp6``、``raw6`` 使用
-Linux 文本布局；其中地址 scope 的编码与 rtnetlink 的 scope 值不同。
-快照复制出内部状态，不借出跨等待有效的内核指针。
+``/proc/net/if_inet6``、``ipv6_route``、``tcp6``、``udp6``、``raw6`` 使用 Linux 文本布局，其中地址 scope 的编码与 rtnetlink 的 scope 值不同。快照复制出内部状态，跨等待仅保留副本。按调用者当前网络 scope 读取时，非初始空间的 IPv6 地址和路由表为空，``tcp6``、``udp6`` 和 ``raw6`` 仅输出表头。
+
+接口、loopback 和显式 IPv4 路由已有独立网络空间状态，物理 NIC 注册和 ingress 仍归初始空间。用户态 ``CLONE_NEWNET``、``unshare()`` 和 ``setns()`` 网络空间入口将在 IPv6 与 transport 隔离完成后接通。内部生命周期与 proc 范围见 :doc:`../core-api/mount-namespaces`。
 
 范围与标准
 ==========

@@ -3,6 +3,7 @@
 #define RELIEFNT_NET_NAMESPACE_H
 
 #include <stdint.h>
+#include <reliefnt/net_interface.h>
 
 struct user_namespace;
 
@@ -13,13 +14,17 @@ struct user_namespace;
 struct net_namespace {
     uint64_t references;
     struct user_namespace *user_ns;
+    struct net_interface *interfaces;
+    struct net_interface loopback;
+    struct net_ipv4_route_node *ipv4_routes;
 };
 
 /** @brief Allocate an empty network identity and retain its user owner.
  * @param owner Borrowed user namespace, NULL for the initial user namespace.
  * @param out Required output, cleared on failure, owning one reference on success.
  * @return Zero, -EINVAL or -ENOMEM. Caller supplies execution ownership and
- * authorization. The identity does not copy interfaces or protocol state.
+ * authorization. The namespace starts with its own down, unconfigured loopback
+ * and empty IPv4 routing table. Hardware interfaces stay in the initial network.
  */
 int net_namespace_create(struct user_namespace *owner, struct net_namespace **out);
 
@@ -29,7 +34,7 @@ int net_namespace_create(struct user_namespace *owner, struct net_namespace **ou
  */
 struct net_namespace *net_namespace_get(struct net_namespace *ns);
 
-/** @brief Release a network identity and its owner after the final reference.
+/** @brief Release a network identity, owned interfaces, IPv4 routes and user owner.
  * @param ns Owned reference, nullable for the permanent initial namespace.
  * Does not acquire scheduler or network locks or access task state.
  */

@@ -63,7 +63,7 @@ void net_init(void)
 int net_is_ready(void)
 {
     for (uint32_t index = netdev_next(0); index; index = netdev_next(index))
-        if (net_interface_is_ready(index)) return 1;
+        if (net_interface_is_ready(NULL, index)) return 1;
     return 0;
 }
 
@@ -89,7 +89,7 @@ void net_device_attached(uint32_t ifindex)
         console_error("[reliefnt] network interface %u registration failed: %d\n", ifindex, result);
         return;
     }
-    net_ipv6_link_changed_on(ifindex, net_interface_is_up(ifindex));
+    net_ipv6_link_changed_on(ifindex, net_interface_is_up(NULL, ifindex));
     netlink_ipv6_changed();
 }
 
@@ -125,9 +125,9 @@ void net_device_retry_registration(void)
 {
     if (!net_registration_pending) return;
     for (uint32_t index = netdev_next(0); index; index = netdev_next(index)) {
-        if (net_interface_get(index)) continue;
+        if (net_interface_get(NULL, index)) continue;
         if (!net_interface_register(index)) {
-            net_ipv6_link_changed_on(index, net_interface_is_up(index));
+            net_ipv6_link_changed_on(index, net_interface_is_up(NULL, index));
             netlink_ipv6_changed();
         }
         return;

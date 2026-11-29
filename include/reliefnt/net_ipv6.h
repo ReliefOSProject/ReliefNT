@@ -151,6 +151,7 @@ void net_ipv6_socket_error_on(uint32_t ifindex,const uint8_t *packet,uint32_t le
 /** @brief Render tcp6/udp6/raw6 socket state without driving I/O.
  * @param stream Slice output. @param leaf Requested standard proc basename. */
 void net_ipv6_transport_proc_emit(struct text_stream *stream,const char *leaf);
-/** @brief Notify subscribed route-netlink consumers of IPv6 state changes. */
+/** @brief Notify initial-network route subscribers of protocol state changes.
+ * Runs under execution ownership and retains the previous baseline on OOM. */
 void netlink_ipv6_changed(void);
 #endif

@@ -1099,12 +1099,8 @@ int net_http_get(struct reliefos_net_http_get *request);
  */
 void net_device_info(uint32_t *flags, uint64_t *mac_value, uint32_t *local_ip);
 
-/** @brief Apply/query eth0 through the Linux native interface ioctl ABI.
- * Only the real Ethernet interface and the supported default route are exposed.
- * Unsupported routing/features return an error rather than retaining inert state.
- * Changes require initial user namespace CAP_NET_ADMIN.
- */
-int net_interface_ioctl(uint32_t request, uint64_t address);
+/** @copydoc net_interface_ioctl */
+int net_interface_ioctl(struct net_namespace *ns, uint32_t request, uint64_t address);
 
 /** @brief Report the real administrative and hardware state of eth0. */
 bool net_interface_ready(void);

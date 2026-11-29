@@ -15,7 +15,7 @@ static uint16_t net_packet_ip_id;
  */
 static int net_ip_for_us(uint32_t dst_ip)
 {
-    return net_interface_for_ipv4(dst_ip) != 0 ||
+    return net_interface_for_ipv4(NULL, dst_ip) != 0 ||
            dst_ip == 0xffffffffu ||
            dst_ip == 0;
 }
@@ -107,7 +107,7 @@ int net_ipv4_send_raw_on(uint32_t ifindex, uint32_t destination, uint32_t source
     uint8_t frame[1514] = {0};
     uint8_t *ip = frame + 14;
     struct net_ipv4_path path;
-    int route = net_ipv4_route_lookup(destination, source, ifindex, &path);
+    int route = net_ipv4_route_lookup(NULL, destination, source, ifindex, &path);
     if (route < 0) return route;
     ifindex = path.ifindex;
     source = path.source;
@@ -132,7 +132,7 @@ int net_ipv4_send_raw_on(uint32_t ifindex, uint32_t destination, uint32_t source
     else if (net_resolve_mac_on(ifindex, path.next_hop, 1000, frame) < 0) return -LINUX_EHOSTUNREACH;
     net_memcpy(frame + 6, netdev_mac(ifindex), 6);
     net_put_u16(frame + 12, 0x0800);
-    int ret = net_interface_is_ready(ifindex) ? netdev_send(ifindex, frame, length + header + 14) : -LINUX_ENETDOWN;
+    int ret = net_interface_is_ready(NULL, ifindex) ? netdev_send(ifindex, frame, length + header + 14) : -LINUX_ENETDOWN;
     return ret < 0 ? ret : (int)length;
 }
 

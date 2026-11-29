@@ -270,7 +270,7 @@ uint32_t net_ipv6_neighbors(struct net_ipv6_neighbor *out,uint32_t capacity)
  * @param ifindex Interface. @param delta One to join or minus one to leave. @return Zero or errno. */
 int net_ipv6_multicast_change(const struct in6_addr *address,uint32_t ifindex,int delta)
 {
-    if(!address || !ipv6_multicast(address) || !net_interface_exists(ifindex) || (delta!=1 && delta!=-1))return -LINUX_EINVAL;
+    if(!address || !ipv6_multicast(address) || !net_interface_exists(NULL, ifindex) || (delta!=1 && delta!=-1))return -LINUX_EINVAL;
     struct ipv6_group_slot *g=ipv6_find_group(address,ifindex);
     if(delta<0){if(!g)return -LINUX_EADDRNOTAVAIL;if(--g->refs==0){
         /* Keep the group briefly to send an MLD state-change record. */
@@ -285,7 +285,7 @@ int net_ipv6_multicast_change(const struct in6_addr *address,uint32_t ifindex,in
  * @param remove Remove rather than add. @return Zero or negative errno. */
 int net_ipv6_route_update(const struct net_ipv6_route *route,bool remove)
 {
-    if(!route || route->prefix_length>128 || !net_interface_exists(route->ifindex) ||
+    if(!route || route->prefix_length>128 || !net_interface_exists(NULL, route->ifindex) ||
        ipv6_multicast(&route->gateway))return -LINUX_EINVAL;
     struct net_ipv6_route normalized=*route;ipv6_mask(&normalized.destination,normalized.prefix_length);
     struct ipv6_route_slot *free_slot=0;
@@ -335,7 +335,7 @@ static int ipv6_connected_route(const struct in6_addr *address,uint32_t bits,uin
  * @param autonomous True for router-derived addresses. @return Zero or negative errno. */
 static int ipv6_address_set(const struct net_ipv6_address *address,bool remove,bool autonomous)
 {
-    if(!address || address->prefix_length>128 || !net_interface_exists(address->ifindex) ||
+    if(!address || address->prefix_length>128 || !net_interface_exists(NULL, address->ifindex) ||
        ipv6_multicast(&address->address) || ipv6_unspecified(&address->address) ||
        address->preferred_until>address->valid_until)return -LINUX_EINVAL;
     struct ipv6_address_slot *slot=ipv6_find_address(&address->address,address->ifindex);
@@ -386,7 +386,7 @@ int net_ipv6_address_update(const struct net_ipv6_address *address,bool remove)
 int net_ipv6_route(const struct in6_addr *destination,uint32_t scope,
                    const struct in6_addr *bound,struct net_ipv6_path *out_path)
 {
-    if(!destination || !out_path || ipv6_unspecified(destination) || (scope && !net_interface_exists(scope)))return -LINUX_EINVAL;
+    if(!destination || !out_path || ipv6_unspecified(destination) || (scope && !net_interface_exists(NULL, scope)))return -LINUX_EINVAL;
     uint64_t now=time_uptime_ms();uint32_t ifindex=0,mtu=IPV6_LINK_MTU;
     struct in6_addr next=*destination;
     struct ipv6_address_slot *local=ipv6_find_address(destination,scope);
@@ -423,7 +423,7 @@ int net_ipv6_route(const struct in6_addr *destination,uint32_t scope,
     if(scope && scope!=ifindex)return -LINUX_ENETUNREACH;
     if(ifindex!=1){
         struct ipv6_link *link=ipv6_link(ifindex,false);
-        if(!link || !link->up || !net_interface_is_ready(ifindex))return -LINUX_ENETDOWN;
+        if(!link || !link->up || !net_interface_is_ready(NULL, ifindex))return -LINUX_ENETDOWN;
         if(mtu!=65575)mtu=link->mtu;
         if(ipv6_equal(destination,&ipv6_loop))return -LINUX_ENETUNREACH;
     }
@@ -458,7 +458,7 @@ static int ipv6_send_frame(uint32_t ifindex,const uint8_t mac[6],const struct in
                            uint32_t flowinfo,const uint8_t *payload,uint32_t length)
 {
     struct ipv6_link *link=ipv6_link(ifindex,false);
-    if(!link || !link->up || !net_interface_is_ready(ifindex))return -LINUX_ENETDOWN;
+    if(!link || !link->up || !net_interface_is_ready(NULL, ifindex))return -LINUX_ENETDOWN;
     if(length>IPV6_LINK_MTU-40)return -LINUX_EMSGSIZE;
     uint8_t frame[14+IPV6_LINK_MTU];uint8_t *ip=frame+14;const uint8_t *flow=(const uint8_t *)&flowinfo;
     net_memcpy(frame,mac,6);net_memcpy(frame+6,netdev_mac(ifindex),6);net_put_u16(frame+12,IPV6_ETHERTYPE);ip[0]=(uint8_t)(0x60|(flow[0]&15));
@@ -563,9 +563,9 @@ int net_ipv6_output(const struct net_ipv6_path *path,uint8_t protocol,const void
 {
     if(length>65535)return -LINUX_EMSGSIZE;
     if(!path || (!data && length) || hops < -1 || hops>255 ||
-       !net_interface_exists(path->ifindex))return -LINUX_EINVAL;
+       !net_interface_exists(NULL, path->ifindex))return -LINUX_EINVAL;
     struct ipv6_link *link=path->ifindex==1?0:ipv6_link(path->ifindex,false);
-    if(path->ifindex!=1 && (!link || !link->up || !net_interface_is_ready(path->ifindex)))return -LINUX_ENETDOWN;
+    if(path->ifindex!=1 && (!link || !link->up || !net_interface_is_ready(NULL, path->ifindex)))return -LINUX_ENETDOWN;
     if(dont_fragment && length+40>path->mtu)return -LINUX_EMSGSIZE;
     struct ipv6_address_slot *dst=ipv6_find_address(&path->destination,path->ifindex);
     if(path->ifindex==1 || (dst && !(dst->value.flags&(NET_IPV6_ADDR_TENTATIVE|NET_IPV6_ADDR_DADFAILED))))
@@ -1029,7 +1029,7 @@ void net_ipv6_input_on(uint32_t ifindex,const uint8_t *frame,uint32_t length)
 {
     struct ipv6_link *link=ipv6_link(ifindex,false);
     if(!frame || length<54 || net_get_u16(frame+12)!=IPV6_ETHERTYPE ||
-       !link || !link->up || !net_interface_is_ready(ifindex))return;
+       !link || !link->up || !net_interface_is_ready(NULL, ifindex))return;
     ipv6_receive_ip(frame+14,length-14,ifindex,frame+6,false);
 }
 void net_ipv6_input(const uint8_t *frame,uint32_t length)
@@ -1078,7 +1078,7 @@ static void ipv6_clear_link_state(uint32_t ifindex)
 int net_ipv6_link_changed_on(uint32_t ifindex,bool up)
 {
     if(!ipv6_initialized)return 0;
-    if(ifindex==1 || !net_interface_exists(ifindex))return -LINUX_ENODEV;
+    if(ifindex==1 || !net_interface_exists(NULL, ifindex))return -LINUX_ENODEV;
     bool enabled=up && netdev_is_ready(ifindex);
     struct ipv6_link *link=ipv6_link(ifindex,enabled);
     if(!link)return enabled?-LINUX_ENOMEM:0;
@@ -1129,13 +1129,13 @@ void net_ipv6_init(void)
     (void)net_ipv6_address_update(&loop,false);
     struct net_ipv6_route route={0};route.destination=ipv6_loop;route.ifindex=1;route.prefix_length=128;
     route.valid_until=IPV6_FOREVER;route.flags=RTF_UP|RTF_HOST;(void)net_ipv6_route_update(&route,false);
-    for(uint32_t i=netdev_next(0);i;i=netdev_next(i))(void)net_ipv6_link_changed_on(i,net_interface_is_up(i));
+    for(uint32_t i=netdev_next(0);i;i=netdev_next(i))(void)net_ipv6_link_changed_on(i,net_interface_is_up(NULL, i));
 }
 /** @brief Check if task-context receive or timer service should continue. */
 bool net_ipv6_maintenance_pending(void)
 {
     if(ipv6_initialized)for(uint32_t i=netdev_next(0);i;i=netdev_next(i))
-        if(net_interface_is_ready(i))return true;
+        if(net_interface_is_ready(NULL, i))return true;
     for(uint32_t i=0;i<IPV6_PENDING_MAX;i++)if(ipv6_pending[i].used && ipv6_pending[i].loopback)return true;
     return false;
 }
@@ -1155,7 +1155,7 @@ void net_ipv6_poll(void)
     if(!ipv6_initialized)return;
     for(uint32_t i=netdev_next(0);i;i=netdev_next(i)){
         struct ipv6_link *link=ipv6_link(i,false);
-        bool up=net_interface_is_ready(i);
+        bool up=net_interface_is_ready(NULL, i);
         if((link && link->up)!=up)(void)net_ipv6_link_changed_on(i,up);
     }
     uint64_t now=time_uptime_ms();

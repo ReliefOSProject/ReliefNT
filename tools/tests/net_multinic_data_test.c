@@ -23,28 +23,28 @@ static uint32_t wire_length, wire_index, transmissions;
 uint64_t time_uptime_ms(void) { return clock_ms; }
 uint32_t netdev_next(uint32_t after) { return after < 2 ? 2 : after == 2 ? 3 : 0; }
 const uint8_t *netdev_mac(uint32_t index) { assert(index==2 || index==3); return device_macs[index-2]; }
-bool net_interface_is_ready(uint32_t index) { return index>=2 && index<=3 && ready[index-2]; }
-struct net_interface *net_interface_get(uint32_t index) { return index>=2 && index<=3 ? &devices[index-2] : NULL; }
-int net_interface_get_config(uint32_t index, struct reliefos_net_config *out)
+bool net_interface_is_ready(struct net_namespace *ns, uint32_t index) { return index>=2 && index<=3 && ready[index-2]; }
+struct net_interface *net_interface_get(struct net_namespace *ns, uint32_t index) { return index>=2 && index<=3 ? &devices[index-2] : NULL; }
+int net_interface_get_config(struct net_namespace *ns, uint32_t index, struct reliefos_net_config *out)
 {
-    struct net_interface *device=net_interface_get(index);
+    struct net_interface *device=net_interface_get(NULL, index);
     if (!device) return -LINUX_ENODEV;
     *out=device->config;
     return 0;
 }
-bool net_interface_name(uint32_t index, char out[16])
+bool net_interface_name(struct net_namespace *ns, uint32_t index, char out[16])
 { if (index<2 || index>3) return false; strcpy(out,index==2 ? "eth0" : "eth1"); return true; }
 int netdev_send(uint32_t index, const void *frame, uint32_t length)
 {
-    assert(net_interface_is_ready(index) && length<=sizeof(wire));
+    assert(net_interface_is_ready(NULL, index) && length<=sizeof(wire));
     wire_index=index; wire_length=length; ++transmissions;
     memcpy(wire,frame,length);
     return 0;
 }
-int net_ipv4_route_lookup(uint32_t destination, uint32_t source, uint32_t scope, struct net_ipv4_path *out)
+int net_ipv4_route_lookup(struct net_namespace *ns, uint32_t destination, uint32_t source, uint32_t scope, struct net_ipv4_path *out)
 {
     uint32_t index=scope ? scope : (destination & 0xffffff00)==0x0a000300 ? 3 : 2;
-    if (!net_interface_is_ready(index)) return -LINUX_ENETDOWN;
+    if (!net_interface_is_ready(NULL, index)) return -LINUX_ENETDOWN;
     *out=(struct net_ipv4_path){.ifindex=index,.source=source ? source : devices[index-2].config.local_ip,
         .destination=destination,.next_hop=destination};
     return 0;

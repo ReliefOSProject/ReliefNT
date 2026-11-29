@@ -11,7 +11,8 @@ int net_namespace_create(struct user_namespace *owner, struct net_namespace **ou
     *out = NULL;
     struct net_namespace *ns = kernel_malloc(sizeof(*ns));
     if (!ns) return -LINUX_ENOMEM;
-    *ns = (struct net_namespace){.references = 1, .user_ns = user_namespace_get(owner)};
+    *ns = (struct net_namespace){.references = 1, .user_ns = user_namespace_get(owner),
+                                 .loopback = {.index = NET_IF_LOOPBACK}};
     *out = ns;
     return 0;
 }
@@ -27,6 +28,16 @@ struct net_namespace *net_namespace_get(struct net_namespace *ns)
 void net_namespace_put(struct net_namespace *ns)
 {
     if (!ns || __atomic_sub_fetch(&ns->references, 1, __ATOMIC_ACQ_REL)) return;
+    while (ns->interfaces) {
+        struct net_interface *iface = ns->interfaces;
+        ns->interfaces = iface->next;
+        kernel_free(iface);
+    }
+    while (ns->ipv4_routes) {
+        struct net_ipv4_route_node *route = ns->ipv4_routes;
+        ns->ipv4_routes = route->next;
+        kernel_free(route);
+    }
     user_namespace_put(ns->user_ns);
     kernel_free(ns);
 }

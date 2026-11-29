@@ -2,17 +2,19 @@
 #include <reliefnt/heap.h>
 #include <reliefnt/net_device.h>
 #include <reliefnt/net_interface.h>
+#include <reliefnt/net_namespace.h>
 #include <linux/errno.h>
 
 /* All state is serialized by the existing network execution owner. */
 static struct net_interface *interfaces;
 static struct reliefos_net_config fallback_config;
 static bool fallback_up = true;
-static bool loopback_up = true;
+static struct net_interface initial_loopback = {
+    .index = NET_IF_LOOPBACK, .up = true,
+    .config = {.local_ip = 0x7f000001u, .subnet_mask = 0xff000000u},
+};
 
-/* Defined by the IPv4 routing table; remove before releasing interface state. */
-void net_ipv4_routes_remove_interface(uint32_t index);
-
+/** @copydoc net_interface_register */
 int net_interface_register(uint32_t index)
 {
     if (index <= NET_IF_LOOPBACK) return -LINUX_EINVAL;
@@ -29,40 +31,46 @@ int net_interface_register(uint32_t index)
     return 0;
 }
 
+/** @copydoc net_interface_remove */
 void net_interface_remove(uint32_t index)
 {
     struct net_interface **slot = &interfaces;
     while (*slot && (*slot)->index != index) slot = &(*slot)->next;
     if (!*slot) return;
     struct net_interface *iface = *slot;
-    net_ipv4_routes_remove_interface(index);
+    net_ipv4_routes_remove_interface(NULL, index);
     *slot = iface->next;
     kernel_free(iface);
 }
 
-struct net_interface *net_interface_get(uint32_t index)
+/** @copydoc net_interface_get */
+struct net_interface *net_interface_get(struct net_namespace *ns, uint32_t index)
 {
-    for (struct net_interface *iface = interfaces; iface; iface = iface->next)
+    if (index == NET_IF_LOOPBACK) return ns ? &ns->loopback : &initial_loopback;
+    for (struct net_interface *iface = ns ? ns->interfaces : interfaces; iface; iface = iface->next)
         if (iface->index == index) return iface;
     return NULL;
 }
 
-uint32_t net_interface_next(uint32_t after)
+/** @copydoc net_interface_next */
+uint32_t net_interface_next(struct net_namespace *ns, uint32_t after)
 {
     if (after < NET_IF_LOOPBACK) return NET_IF_LOOPBACK;
-    for (struct net_interface *iface = interfaces; iface; iface = iface->next)
+    for (struct net_interface *iface = ns ? ns->interfaces : interfaces; iface; iface = iface->next)
         if (iface->index > after) return iface->index;
     return 0;
 }
 
-bool net_interface_exists(uint32_t index)
+/** @copydoc net_interface_exists */
+bool net_interface_exists(struct net_namespace *ns, uint32_t index)
 {
-    return index == NET_IF_LOOPBACK || net_interface_get(index) != NULL;
+    return index == NET_IF_LOOPBACK || net_interface_get(ns, index) != NULL;
 }
 
-bool net_interface_name(uint32_t index, char out[NET_IF_NAME_LEN])
+/** @copydoc net_interface_name */
+bool net_interface_name(struct net_namespace *ns, uint32_t index, char out[NET_IF_NAME_LEN])
 {
-    if (!out || !net_interface_exists(index)) return false;
+    if (!out || !net_interface_exists(ns, index)) return false;
     __builtin_memset(out, 0, NET_IF_NAME_LEN);
     if (index == NET_IF_LOOPBACK) {
         out[0] = 'l'; out[1] = 'o';
@@ -76,7 +84,8 @@ bool net_interface_name(uint32_t index, char out[NET_IF_NAME_LEN])
     return true;
 }
 
-uint32_t net_interface_index(const char *name)
+/** @copydoc net_interface_index */
+uint32_t net_interface_index(struct net_namespace *ns, const char *name)
 {
     if (!name) return 0;
     if (!__builtin_strcmp(name, "lo")) return NET_IF_LOOPBACK;
@@ -91,51 +100,56 @@ uint32_t net_interface_index(const char *name)
         value = value * 10u + (uint32_t)(name[i] - '0');
     }
     uint32_t index = value + 2u;
-    return net_interface_get(index) ? index : 0;
+    return net_interface_get(ns, index) ? index : 0;
 }
 
-bool net_interface_is_up(uint32_t index)
+/** @copydoc net_interface_is_up */
+bool net_interface_is_up(struct net_namespace *ns, uint32_t index)
 {
-    if (index == NET_IF_LOOPBACK) return loopback_up;
-    struct net_interface *iface = net_interface_get(index);
+    struct net_interface *iface = net_interface_get(ns, index);
     return iface && iface->up;
 }
 
-int net_interface_set_up(uint32_t index, bool up)
+/** @copydoc net_interface_set_up */
+int net_interface_set_up(struct net_namespace *ns, uint32_t index, bool up)
 {
-    if (index == NET_IF_LOOPBACK) { loopback_up = up; return 0; }
-    struct net_interface *iface = net_interface_get(index);
+    struct net_interface *iface = net_interface_get(ns, index);
     if (!iface) return -LINUX_ENODEV;
+    if (index == NET_IF_LOOPBACK && up && !iface->config.local_ip) {
+        iface->config.local_ip = 0x7f000001u;
+        iface->config.subnet_mask = 0xff000000u;
+    }
     iface->up = up;
     return 0;
 }
 
-bool net_interface_is_ready(uint32_t index)
+/** @copydoc net_interface_is_ready */
+bool net_interface_is_ready(struct net_namespace *ns, uint32_t index)
 {
-    if (index == NET_IF_LOOPBACK) return loopback_up;
-    struct net_interface *iface = net_interface_get(index);
-    return iface && iface->up && netdev_is_ready(index);
+    struct net_interface *iface = net_interface_get(ns, index);
+    return iface && iface->up && (index == NET_IF_LOOPBACK || netdev_is_ready(index));
 }
 
-uint32_t net_interface_for_ipv4(uint32_t ip)
+/** @copydoc net_interface_for_ipv4 */
+uint32_t net_interface_for_ipv4(struct net_namespace *ns, uint32_t ip)
 {
-    if ((ip >> 24) == 127) return NET_IF_LOOPBACK;
+    struct net_interface *loopback = net_interface_get(ns, NET_IF_LOOPBACK);
+    if ((ip >> 24) == 127 && (loopback->config.local_ip >> 24) == 127)
+        return NET_IF_LOOPBACK;
     if (!ip) return 0;
-    for (struct net_interface *iface = interfaces; iface; iface = iface->next)
+    if (loopback->config.local_ip == ip) return NET_IF_LOOPBACK;
+    for (struct net_interface *iface = ns ? ns->interfaces : interfaces; iface; iface = iface->next)
         if (iface->config.local_ip == ip) return iface->index;
     return 0;
 }
 
-int net_interface_get_config(uint32_t index, struct reliefos_net_config *out)
+/** @copydoc net_interface_get_config */
+int net_interface_get_config(struct net_namespace *ns, uint32_t index, struct reliefos_net_config *out)
 {
     if (!out) return -LINUX_EINVAL;
-    if (index == NET_IF_LOOPBACK) {
-        *out = (struct reliefos_net_config){.local_ip = 0x7f000001u,
-            .subnet_mask = 0xff000000u};
-        return 0;
-    }
-    struct net_interface *iface = net_interface_get(index);
+    struct net_interface *iface = net_interface_get(ns, index);
     if (!iface) return -LINUX_ENODEV;
+    if (index == NET_IF_LOOPBACK) { *out = iface->config; return 0; }
     struct e1000_info info = {0};
     netdev_get_info(index, &info);
     *out = iface->config;
@@ -148,11 +162,13 @@ int net_interface_get_config(uint32_t index, struct reliefos_net_config *out)
     return 0;
 }
 
+/** @copydoc net_interface_legacy_config */
 struct reliefos_net_config *net_interface_legacy_config(void)
 {
     return interfaces ? &interfaces->config : &fallback_config;
 }
 
+/** @copydoc net_interface_legacy_up */
 bool *net_interface_legacy_up(void)
 {
     return interfaces ? &interfaces->up : &fallback_up;

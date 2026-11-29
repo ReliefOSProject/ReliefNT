@@ -761,14 +761,14 @@ static uint32_t net_socket_connect_ip(struct net_socket *socket,
         return RELIEFOS_NET_STATUS_BAD_ARGUMENT;
     }
     struct net_ipv4_path path;
-    ret = net_ipv4_route_lookup(remote_ip, socket->local_ip, socket->bound_ifindex, &path);
+    ret = net_ipv4_route_lookup(NULL, remote_ip, socket->local_ip, socket->bound_ifindex, &path);
     if (ret < 0) {
         socket->error = -ret;
         return RELIEFOS_NET_STATUS_NO_ADDRESS;
     }
     socket->ifindex = path.ifindex;
     socket->next_hop = path.next_hop;
-    if (net_interface_for_ipv4(remote_ip)) net_memzero(dst_mac, sizeof(dst_mac));
+    if (net_interface_for_ipv4(NULL, remote_ip)) net_memzero(dst_mac, sizeof(dst_mac));
     else {
         arp_ip = path.next_hop;
         ret = net_resolve_mac_on(path.ifindex, arp_ip, timeout_ms, dst_mac);
@@ -1323,7 +1323,7 @@ int net_socket_connect_fd(int32_t handle, uint32_t ip, uint16_t port, bool nonbl
     if (s->state != RELIEFOS_NET_TCP_CLOSED) return -LINUX_EISCONN;
     if (!ip || !port) return -LINUX_EINVAL;
     struct net_ipv4_path path;
-    int route = net_ipv4_route_lookup(ip, s->local_ip, s->bound_ifindex, &path);
+    int route = net_ipv4_route_lookup(NULL, ip, s->local_ip, s->bound_ifindex, &path);
     if (route < 0) return route;
     s->error = 0;
     uint32_t status = net_socket_connect_ip(s, ip, port, 10000, nonblock);
@@ -1362,7 +1362,7 @@ int net_socket_bind6_fd(int32_t handle, const struct sockaddr_in6 *address)
     if (!s) return -LINUX_EBADF;
     if (!address || s->bound || s->state != RELIEFOS_NET_TCP_CLOSED) return -LINUX_EINVAL;
     uint32_t scope = net_ipv6_needs_scope_id(&address->sin6_addr) ? address->sin6_scope_id : 0;
-    if (scope && !net_interface_exists(scope)) return -LINUX_ENODEV;
+    if (scope && !net_interface_exists(NULL, scope)) return -LINUX_ENODEV;
     if (scope && s->bound_ifindex && scope != s->bound_ifindex)
         return -LINUX_EINVAL;
     bool mapped = tcp6_mapped(&address->sin6_addr);
@@ -1371,7 +1371,7 @@ int net_socket_bind6_fd(int32_t handle, const struct sockaddr_in6 *address)
     if (mapped) {
         struct reliefos_net_config config;
         net_get_config(&config);
-        if (ip && !net_interface_for_ipv4(ip)) return -LINUX_EADDRNOTAVAIL;
+        if (ip && !net_interface_for_ipv4(NULL, ip)) return -LINUX_EADDRNOTAVAIL;
     } else if (!tcp6_any(&address->sin6_addr)) {
         if (!s->ipv6) return -LINUX_EAFNOSUPPORT;
         if (address->sin6_addr.s6_addr[0] == 0xfe && (address->sin6_addr.s6_addr[1] & 0xc0) == 0x80 && !scope)
@@ -1647,7 +1647,7 @@ struct net_socket *net_tcp_passive4_on(uint32_t ifindex, struct net_socket *list
                                     uint32_t seq,uint16_t window,uint16_t mss)
 {
     if (!listener || listener->state != NET_TCP_LISTEN || tcp_pending(listener, false) >= listener->backlog) return NULL;
-    if (!source_mac && !net_interface_for_ipv4(source)) return NULL;
+    if (!source_mac && !net_interface_for_ipv4(NULL, source)) return NULL;
     struct net_socket *s = net_socket_alloc(listener->owner_pid, listener->owner_uid);
     if (!s) return NULL;
     s->ifindex = ifindex; s->bound_ifindex = listener->bound_ifindex;
@@ -1873,7 +1873,7 @@ struct net_socket *net_tcp_passive4(struct net_socket *listener, uint32_t source
     uint32_t destination, uint16_t source_port, const uint8_t *source_mac,
     uint32_t seq, uint16_t window, uint16_t mss)
 {
-    uint32_t index = source_mac ? net_interface_for_ipv4(destination) : 1;
+    uint32_t index = source_mac ? net_interface_for_ipv4(NULL, destination) : 1;
     return net_tcp_passive4_on(index, listener, source, destination, source_port,
                                source_mac, seq, window, mss);
 }
@@ -1894,7 +1894,7 @@ int net_socket_bound_device(int32_t handle, bool set, uint32_t *index)
     if (!socket) return -LINUX_EBADF;
     if (!index) return -LINUX_EINVAL;
     if (set) {
-        if (*index && !net_interface_exists(*index)) return -LINUX_ENODEV;
+        if (*index && !net_interface_exists(NULL, *index)) return -LINUX_ENODEV;
         socket->bound_ifindex = *index;
     } else *index = socket->bound_ifindex;
     return 0;

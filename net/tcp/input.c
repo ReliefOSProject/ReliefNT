@@ -211,7 +211,7 @@ void net_handle_tcp_on(uint32_t ifindex, const uint8_t *ip, uint32_t total_len,
         (void)net_send_tcp_socket(&reply, response_seq, response_ack,
                                   (flags & TCP_FLAG_ACK) ? TCP_FLAG_RST : TCP_FLAG_RST | TCP_FLAG_ACK, NULL, 0);
     } else if (!listening && !(flags & TCP_FLAG_RST) &&
-               ((src_ip >> 24) == 127 || (src_ip && net_interface_for_ipv4(src_ip)))) {
+               ((src_ip >> 24) == 127 || (src_ip && net_interface_for_ipv4(NULL, src_ip)))) {
         struct net_socket reply = {.ifindex=ifindex,.local_ip=dst_ip,.remote_ip=src_ip,.local_port=dst_port,.remote_port=src_port};
         uint32_t response_seq = (flags & TCP_FLAG_ACK) ? ack : 0;
         uint32_t response_ack = seq + payload_len + !!(flags & TCP_FLAG_SYN) + !!(flags & TCP_FLAG_FIN);

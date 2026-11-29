@@ -52,15 +52,15 @@ int net_ipv4_send_udp(uint32_t source, uint32_t destination, uint16_t source_por
                        uint16_t destination_port, const void *data, uint32_t length)
 { (void)source; (void)destination; (void)source_port; (void)destination_port; (void)data; (void)length; return -LINUX_ENETDOWN; }
 
-uint32_t net_interface_for_ipv4(uint32_t ip)
+uint32_t net_interface_for_ipv4(struct net_namespace *ns, uint32_t ip)
 { return (ip >> 24) == 127 ? 1 : ip == 0x0a00020f ? 2 : ip == 0x0a00030f ? 3 : 0; }
-bool net_interface_exists(uint32_t index) { return index >= 1 && index <= 3; }
-uint32_t net_interface_index(const char *name)
+bool net_interface_exists(struct net_namespace *ns, uint32_t index) { return index >= 1 && index <= 3; }
+uint32_t net_interface_index(struct net_namespace *ns, const char *name)
 { return !strcmp(name,"lo") ? 1 : !strcmp(name,"eth0") ? 2 : !strcmp(name,"eth1") ? 3 : 0; }
-bool net_interface_name(uint32_t index, char out[16])
-{ if (!net_interface_exists(index)) return false; strcpy(out, index == 1 ? "lo" : index == 2 ? "eth0" : "eth1"); return true; }
+bool net_interface_name(struct net_namespace *ns, uint32_t index, char out[16])
+{ if (!net_interface_exists(NULL, index)) return false; strcpy(out, index == 1 ? "lo" : index == 2 ? "eth0" : "eth1"); return true; }
 uint32_t netdev_next(uint32_t after) { return after < 2 ? 2 : after == 2 ? 3 : 0; }
-int net_ipv4_route_lookup(uint32_t destination, uint32_t source, uint32_t scope, struct net_ipv4_path *path)
+int net_ipv4_route_lookup(struct net_namespace *ns, uint32_t destination, uint32_t source, uint32_t scope, struct net_ipv4_path *path)
 { uint32_t index=scope ? scope : 2; *path=(struct net_ipv4_path){.ifindex=index,
     .source=source ? source : index==3 ? 0x0a00030f : 0x0a00020f,.destination=destination,.next_hop=destination}; return 0; }
 int net_ipv4_send_udp_on(uint32_t index, uint32_t source, uint32_t destination,

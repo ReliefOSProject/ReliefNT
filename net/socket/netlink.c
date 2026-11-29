@@ -8,6 +8,7 @@
 #include <reliefnt/net_device.h>
 #include <reliefnt/net_interface.h>
 #include <reliefnt/net_namespace.h>
+#include <reliefnt/user_namespace.h>
 #include <reliefnt/futex.h>
 #include <reliefnt/heap.h>
 #include <reliefnt/export.h>
@@ -52,24 +53,29 @@ struct netlink_socket {
 };
 struct nl_builder {
     struct netlink_message *message, *completion;
+    struct net_namespace *net_ns; /* Borrowed from the request's retained socket. */
     uint32_t used, port;
 };
 static struct netlink_socket *netlink_sockets;
 static uint32_t netlink_auto_port = 0x80000000u;
 static uint64_t netlink_ino;
 static uint64_t uevent_seqnum;
-static struct net_ipv6_address *nl_previous_addresses;
-static struct net_ipv6_route *nl_previous_routes;
-static uint32_t nl_previous_address_count, nl_previous_route_count;
 struct nl_link_state {
     uint32_t index;
     char name[NET_IF_NAME_LEN];
     uint8_t mac[6];
     bool up, active;
 };
-static struct nl_link_state *nl_previous_links;
-static uint32_t nl_previous_link_count;
-static bool nl_snapshot_ready;
+/** @brief Change baseline borrowed from a namespace's retained route subscribers. */
+struct nl_snapshot {
+    struct nl_snapshot *next;
+    struct net_namespace *net_ns;
+    struct net_ipv6_address *addresses;
+    struct net_ipv6_route *routes;
+    struct nl_link_state *links;
+    uint32_t address_count, route_count, link_count;
+};
+static struct nl_snapshot *nl_snapshots;
 #define NL_SUPPORTED_GROUPS (RTMGRP_LINK|RTMGRP_IPV6_IFADDR|RTMGRP_IPV6_ROUTE)
 
 /** @brief Resolve the netlink socket attached to an open description.
@@ -237,8 +243,8 @@ static int nl_link_snapshot(struct nl_builder *b, uint32_t seq, bool multi,
 static int nl_link(struct nl_builder *b, uint32_t seq, int index, bool multi)
 {
     struct nl_link_state link = {.index=(uint32_t)index};
-    if (!net_interface_name(link.index,link.name)) return -LINUX_ENODEV;
-    link.up = net_interface_is_up(link.index);
+    if (!net_interface_name(b->net_ns, link.index,link.name)) return -LINUX_ENODEV;
+    link.up = net_interface_is_up(b->net_ns, link.index);
     if (link.index != NET_IF_LOOPBACK) {
         struct e1000_info info = {0}; netdev_get_info(link.index,&info);
         link.active = info.active != 0;
@@ -259,7 +265,7 @@ static int nl_address4(struct nl_builder *b, uint32_t seq, uint32_t index,
     *m = (struct ifaddrmsg){.ifa_family=AF_INET,.ifa_prefixlen=prefix,.ifa_flags=IFA_F_PERMANENT,
         .ifa_scope=index==1 ? RT_SCOPE_HOST : RT_SCOPE_UNIVERSE,.ifa_index=index};
     char name[NET_IF_NAME_LEN];
-    if (!net_interface_name(index,name)) return -LINUX_ENODEV;
+    if (!net_interface_name(b->net_ns, index,name)) return -LINUX_ENODEV;
     if (nl_attr(b,start,IFA_ADDRESS,&ip,4) || nl_attr(b,start,IFA_LOCAL,&ip,4) ||
         nl_attr(b,start,IFA_LABEL,name,__builtin_strlen(name)+1) ||
         (index!=NET_IF_LOOPBACK && nl_attr(b,start,IFA_BROADCAST,&br,4))) return -LINUX_ENOBUFS;
@@ -326,11 +332,12 @@ static int nl_route4(struct nl_builder *b, uint32_t seq, uint32_t destination,
 }
 
 /** @brief Copy the current address snapshot without retaining protocol pointers.
+ * @param ns Borrowed network, NULL for the initial network.
  * @param out Receives owned array or NULL. @param count Receives element count.
  * @return Zero or allocation/budget error. */
-static int nl_addresses(struct net_ipv6_address **out, uint32_t *count)
+static int nl_addresses(struct net_namespace *ns, struct net_ipv6_address **out, uint32_t *count)
 {
-    *out = NULL; *count = net_ipv6_addresses(NULL,0);
+    *out = NULL; *count = ns ? 0 : net_ipv6_addresses(NULL,0);
     if (!*count) return 0;
     if (*count > NL_MESSAGE_MAX / sizeof(**out)) return -LINUX_ENOBUFS;
     *out = kernel_malloc((size_t)*count * sizeof(**out));
@@ -340,11 +347,12 @@ static int nl_addresses(struct net_ipv6_address **out, uint32_t *count)
 }
 
 /** @brief Copy the current route snapshot without retaining protocol pointers.
+ * @param ns Borrowed network, NULL for the initial network.
  * @param out Receives owned array or NULL. @param count Receives element count.
  * @return Zero or allocation/budget error. */
-static int nl_routes(struct net_ipv6_route **out, uint32_t *count)
+static int nl_routes(struct net_namespace *ns, struct net_ipv6_route **out, uint32_t *count)
 {
-    *out = NULL; *count = net_ipv6_routes(NULL,0);
+    *out = NULL; *count = ns ? 0 : net_ipv6_routes(NULL,0);
     if (!*count) return 0;
     if (*count > NL_MESSAGE_MAX / sizeof(**out)) return -LINUX_ENOBUFS;
     *out = kernel_malloc((size_t)*count * sizeof(**out));
@@ -353,22 +361,26 @@ static int nl_routes(struct net_ipv6_route **out, uint32_t *count)
     return 0;
 }
 
-/** @brief Copy every live link for dumps and subsequent change detection. */
-static int nl_links(struct nl_link_state **out, uint32_t *count)
+/** @brief Copy every live link for dumps and subsequent change detection.
+ * @param ns Borrowed network, NULL for the initial network.
+ * @param out Required owned snapshot output. @param count Required element count.
+ * @return Zero or negative errno. Failure releases every candidate allocation.
+ */
+static int nl_links(struct net_namespace *ns, struct nl_link_state **out, uint32_t *count)
 {
     *out = NULL; *count = 0;
-    for (uint32_t index=net_interface_next(0);index;index=net_interface_next(index)) ++*count;
+    for (uint32_t index=net_interface_next(ns, 0);index;index=net_interface_next(ns, index)) ++*count;
     if (!*count) return 0;
     if (*count > NL_MESSAGE_MAX / sizeof(**out)) return -LINUX_ENOBUFS;
     struct nl_link_state *links=kernel_malloc((size_t)*count*sizeof(*links));
     if (!links) return -LINUX_ENOMEM;
     uint32_t used=0;
-    for (uint32_t index=net_interface_next(0);index;index=net_interface_next(index)) {
+    for (uint32_t index=net_interface_next(ns, 0);index;index=net_interface_next(ns, index)) {
         if (used==*count) { kernel_free(links); return -LINUX_EAGAIN; }
         struct nl_link_state *link=&links[used++];
         __builtin_memset(link,0,sizeof(*link)); link->index=index;
-        if (!net_interface_name(index,link->name)) { kernel_free(links); return -LINUX_EAGAIN; }
-        link->up=net_interface_is_up(index);
+        if (!net_interface_name(ns, index,link->name)) { kernel_free(links); return -LINUX_EAGAIN; }
+        link->up=net_interface_is_up(ns, index);
         if (index!=NET_IF_LOOPBACK) {
             struct e1000_info info={0}; netdev_get_info(index,&info);
             link->active=info.active!=0; __builtin_memcpy(link->mac,info.mac,sizeof(link->mac));
@@ -377,34 +389,66 @@ static int nl_links(struct nl_link_state **out, uint32_t *count)
     *out=links; *count=used; return 0;
 }
 
-/** @brief Drop the owned change-detection baseline after the last subscriber leaves. */
-static void nl_forget_snapshot(void)
+/** @brief Find a namespace's baseline under network execution ownership.
+ * @param ns Borrowed scope, NULL for the initial network.
+ * @return Borrowed snapshot, or NULL when no subscriber has established one. */
+static struct nl_snapshot *nl_find_snapshot(struct net_namespace *ns)
 {
-    kernel_free(nl_previous_addresses); kernel_free(nl_previous_routes); kernel_free(nl_previous_links);
-    nl_previous_addresses=NULL; nl_previous_routes=NULL;
-    nl_previous_links=NULL;
-    nl_previous_address_count=nl_previous_route_count=nl_previous_link_count=0; nl_snapshot_ready=false;
+    for (struct nl_snapshot *snapshot = nl_snapshots; snapshot; snapshot = snapshot->next)
+        if (snapshot->net_ns == ns) return snapshot;
+    return NULL;
 }
 
-/** @brief Capture a baseline before admitting the first subscription.
- * @return Zero or allocation error; no partial snapshot survives failure. */
-static int nl_initial_snapshot(void)
+/** @brief Retire a namespace's owned baseline after its last subscriber leaves.
+ * @param ns Borrowed scope, still retained by the departing socket. */
+static void nl_forget_snapshot(struct net_namespace *ns)
 {
-    if (nl_snapshot_ready) return 0;
-    struct net_ipv6_address *addresses; struct net_ipv6_route *routes;
-    struct nl_link_state *links;
-    uint32_t acount, rcount, lcount;
-    int rc=nl_addresses(&addresses,&acount); if (rc) return rc;
-    rc=nl_routes(&routes,&rcount); if (rc) { kernel_free(addresses); return rc; }
-    rc=nl_links(&links,&lcount); if (rc) { kernel_free(addresses); kernel_free(routes); return rc; }
-    nl_previous_addresses=addresses; nl_previous_address_count=acount;
-    nl_previous_routes=routes; nl_previous_route_count=rcount;
-    nl_previous_links=links; nl_previous_link_count=lcount;
-    nl_snapshot_ready=true; return 0;
+    struct nl_snapshot **slot = &nl_snapshots;
+    while (*slot && (*slot)->net_ns != ns) slot = &(*slot)->next;
+    if (!*slot) return;
+    struct nl_snapshot *snapshot = *slot;
+    *slot = snapshot->next;
+    kernel_free(snapshot->addresses);
+    kernel_free(snapshot->routes);
+    kernel_free(snapshot->links);
+    kernel_free(snapshot);
+}
+
+/** @brief Capture a complete baseline before admitting a scope's first subscriber.
+ * @param ns Borrowed creating network, retained by the prospective subscriber.
+ * @return Zero or allocation error. Failure leaves the registry unchanged. */
+static int nl_initial_snapshot(struct net_namespace *ns)
+{
+    if (nl_find_snapshot(ns)) return 0;
+    struct nl_snapshot *snapshot = kernel_malloc(sizeof(*snapshot));
+    if (!snapshot) return -LINUX_ENOMEM;
+    *snapshot = (struct nl_snapshot){.net_ns = ns};
+    int rc = nl_addresses(ns, &snapshot->addresses, &snapshot->address_count);
+    if (!rc) rc = nl_routes(ns, &snapshot->routes, &snapshot->route_count);
+    if (!rc) rc = nl_links(ns, &snapshot->links, &snapshot->link_count);
+    if (rc) {
+        kernel_free(snapshot->addresses);
+        kernel_free(snapshot->routes);
+        kernel_free(snapshot->links);
+        kernel_free(snapshot);
+        return rc;
+    }
+    snapshot->next = nl_snapshots;
+    nl_snapshots = snapshot;
+    return 0;
+}
+
+/** @brief Release an unused baseline while a departing socket still pins its scope.
+ * @param ns Borrowed scope. Other namespaces' subscribers are independent. */
+static void nl_forget_unsubscribed(struct net_namespace *ns)
+{
+    for (struct netlink_socket *s = netlink_sockets; s; s = s->next)
+        if (s->net_ns == ns && s->protocol == NETLINK_ROUTE && s->groups) return;
+    nl_forget_snapshot(ns);
 }
 
 /** @brief Change membership transactionally, retaining an initialized query bitmap.
- * Initial-network route subscribers own the current global interface baseline.
+ * Route subscribers share a baseline within their creating network.
  * @param s Subscriber. @param groups New Linux group mask. @return Zero or errno. */
 static int nl_set_groups(struct netlink_socket *s, uint32_t groups)
 {
@@ -416,23 +460,19 @@ static int nl_set_groups(struct netlink_socket *s, uint32_t groups)
         return 0;
     }
     if (groups & ~NL_SUPPORTED_GROUPS) return -LINUX_EOPNOTSUPP;
-    if (groups && !s->net_ns) { int rc=nl_initial_snapshot(); if (rc) return rc; }
+    if (groups) { int rc=nl_initial_snapshot(s->net_ns); if (rc) return rc; }
     s->groups=groups;
     s->memberships_initialized |= groups != 0;
-    if (!groups) {
-        for (struct netlink_socket *it=netlink_sockets;it;it=it->next)
-            if (!it->net_ns && it->protocol == NETLINK_ROUTE && it->groups) return 0;
-        nl_forget_snapshot();
-    }
+    if (!groups) nl_forget_unsubscribed(s->net_ns);
     return 0;
 }
 
-/** @brief Report initial-network notification loss to its interested subscribers.
- * @param group Linux multicast group bit. */
-static void nl_overrun(uint32_t group)
+/** @brief Report notification loss only to subscribers in the affected network.
+ * @param ns Borrowed network scope. @param group Linux multicast group bit. */
+static void nl_overrun(struct net_namespace *ns, uint32_t group)
 {
     for (struct netlink_socket *s=netlink_sockets;s;s=s->next)
-        if (!s->net_ns && s->protocol == NETLINK_ROUTE && (s->groups & group)) s->overrun=true;
+        if (s->net_ns == ns && s->protocol == NETLINK_ROUTE && (s->groups & group)) s->overrun=true;
     kernel_poll_readiness_notify();
 }
 
@@ -468,18 +508,18 @@ static int nl_queue_datagram(struct netlink_socket *s, uint32_t port, uint32_t g
 }
 
 /** @brief Fan out within the sender's retained scope, reporting queue overruns.
- * Kernel route notifications describe the initial network. Untagged global
- * device events reach networks owned by the initial user namespace.
+ * Untagged global device events reach networks owned by the initial user
+ * namespace. Route notifications use the explicit network scope.
+ * @param ns Borrowed destination scope, matching sender when provided.
  * @param protocol Netlink protocol. @param group Linux group bit.
  * @param data Validated datagram. @param length Datagram length.
  * @param sender Sending socket, excluded from fanout, or NULL for kernel.
  * @param credentials Sender's credential snapshot, or NULL for kernel.
  */
-static void nl_multicast(int protocol, uint32_t group, const void *data, uint32_t length,
+static void nl_multicast(struct net_namespace *ns, int protocol, uint32_t group, const void *data, uint32_t length,
                          const struct netlink_socket *sender, const struct ucred *credentials)
 {
     bool notified = false;
-    const struct net_namespace *scope = sender ? sender->net_ns : NULL;
     bool global_device_event = !sender && protocol == NETLINK_KOBJECT_UEVENT;
     for (struct netlink_socket *s = netlink_sockets; s; s = s->next) {
         if (s == sender || s->protocol != protocol || !(s->groups & group))
@@ -487,7 +527,7 @@ static void nl_multicast(int protocol, uint32_t group, const void *data, uint32_
         if (global_device_event) {
             if (s->net_ns && s->net_ns->user_ns)
                 continue;
-        } else if (s->net_ns != scope) {
+        } else if (s->net_ns != ns) {
             continue;
         }
         int result = nl_queue_datagram(s, sender ? sender->port : 0, group, data, length, credentials);
@@ -520,7 +560,7 @@ void netlink_uevent_change(const char *devpath, const char *subsystem,
     text_unsigned(&stream, ++uevent_seqnum);
     text_bytes(&stream, "", 1);
     if (stream.position <= sizeof(payload))
-        nl_multicast(NETLINK_KOBJECT_UEVENT, NL_UEVENT_KERNEL_GROUP, payload, stream.written, NULL, NULL);
+        nl_multicast(NULL, NETLINK_KOBJECT_UEVENT, NL_UEVENT_KERNEL_GROUP, payload, stream.written, NULL, NULL);
 }
 EXPORT_SYMBOL(netlink_uevent_change);
 
@@ -551,82 +591,87 @@ static bool nl_same_route(const struct net_ipv6_route *a,const struct net_ipv6_r
 static bool nl_equal_route(const struct net_ipv6_route *a,const struct net_ipv6_route *b)
 { return nl_same_route(a,b) && a->metric==b->metric && a->flags==b->flags && a->valid_until==b->valid_until; }
 
-/** @brief Queue a bounded initial-network event for its subscribed OFDs.
+/** @brief Queue a bounded namespace-scoped event for its subscribed OFDs.
+ * @param ns Borrowed network, NULL for the initial network.
  * @param group Linux group bit. @param type Message type. @param value Copied address,
- * route or Ethernet snapshot according to group. @param up Link readiness for link events. */
-static void nl_publish(uint32_t group,uint16_t type,const void *value,bool up)
+ * route or interface snapshot according to group. */
+static void nl_publish(struct net_namespace *ns, uint32_t group,uint16_t type,const void *value)
 {
-    (void)up;
     bool interested=false;
     for (struct netlink_socket *s=netlink_sockets;s;s=s->next)
-        if (!s->net_ns && s->protocol == NETLINK_ROUTE && (s->groups & group)) { interested=true; break; }
+        if (s->net_ns == ns && s->protocol == NETLINK_ROUTE && (s->groups & group)) { interested=true; break; }
     if (!interested) return;
     struct netlink_message *message=kernel_malloc(sizeof(*message)+NL_MESSAGE_MAX);
-    if (!message) { nl_overrun(group); return; }
-    struct nl_builder b={.message=message};
+    if (!message) { nl_overrun(ns, group); return; }
+    struct nl_builder b={.message=message,.net_ns=ns};
     int rc=group==RTMGRP_IPV6_IFADDR ? nl_address6(&b,0,value,type,false) :
            group==RTMGRP_IPV6_ROUTE ? nl_route6(&b,0,value,type,false) :
            nl_link_snapshot(&b,0,false,type,value);
-    if (rc) { kernel_free(message); nl_overrun(group); return; }
-    nl_multicast(NETLINK_ROUTE, group, message->data, b.used, NULL, NULL);
+    if (rc) { kernel_free(message); nl_overrun(ns, group); return; }
+    nl_multicast(ns, NETLINK_ROUTE, group, message->data, b.used, NULL, NULL);
     kernel_free(message);
 }
 
-/** @brief Diff initial-network address, route and link snapshots into its events.
- * Changes are detected under the existing execution owner; allocation failure
- * is surfaced as ENOBUFS to subscribers and the previous baseline is retained. */
-void netlink_ipv6_changed(void)
+/** @copydoc netlink_network_changed */
+void netlink_network_changed(struct net_namespace *ns)
 {
-    if (!nl_snapshot_ready) return;
+    struct nl_snapshot *snapshot = nl_find_snapshot(ns);
+    if (!snapshot) return;
     struct net_ipv6_address *addresses; struct net_ipv6_route *routes;
     struct nl_link_state *links;
     uint32_t acount, rcount, lcount;
-    int rc=nl_addresses(&addresses,&acount);
-    if (rc) { nl_overrun(NL_SUPPORTED_GROUPS); return; }
-    rc=nl_routes(&routes,&rcount);
-    if (rc) { kernel_free(addresses); nl_overrun(NL_SUPPORTED_GROUPS); return; }
-    rc=nl_links(&links,&lcount);
-    if (rc) { kernel_free(addresses); kernel_free(routes); nl_overrun(NL_SUPPORTED_GROUPS); return; }
-    for (uint32_t i=0;i<nl_previous_address_count;++i) {
+    int rc=nl_addresses(ns, &addresses,&acount);
+    if (rc) { nl_overrun(ns, NL_SUPPORTED_GROUPS); return; }
+    rc=nl_routes(ns, &routes,&rcount);
+    if (rc) { kernel_free(addresses); nl_overrun(ns, NL_SUPPORTED_GROUPS); return; }
+    rc=nl_links(ns, &links,&lcount);
+    if (rc) { kernel_free(addresses); kernel_free(routes); nl_overrun(ns, NL_SUPPORTED_GROUPS); return; }
+    for (uint32_t i=0;i<snapshot->address_count;++i) {
         bool found=false;
-        for (uint32_t j=0;j<acount;++j) if (nl_same_address(&nl_previous_addresses[i],&addresses[j])) { found=true; break; }
-        if (!found) nl_publish(RTMGRP_IPV6_IFADDR,RTM_DELADDR,&nl_previous_addresses[i],false);
+        for (uint32_t j=0;j<acount;++j) if (nl_same_address(&snapshot->addresses[i],&addresses[j])) { found=true; break; }
+        if (!found) nl_publish(ns, RTMGRP_IPV6_IFADDR,RTM_DELADDR,&snapshot->addresses[i]);
     }
     for (uint32_t i=0;i<acount;++i) {
         bool same=false;
-        for (uint32_t j=0;j<nl_previous_address_count;++j)
-            if (nl_equal_address(&addresses[i],&nl_previous_addresses[j])) { same=true; break; }
-        if (!same) nl_publish(RTMGRP_IPV6_IFADDR,RTM_NEWADDR,&addresses[i],false);
+        for (uint32_t j=0;j<snapshot->address_count;++j)
+            if (nl_equal_address(&addresses[i],&snapshot->addresses[j])) { same=true; break; }
+        if (!same) nl_publish(ns, RTMGRP_IPV6_IFADDR,RTM_NEWADDR,&addresses[i]);
     }
-    for (uint32_t i=0;i<nl_previous_route_count;++i) {
+    for (uint32_t i=0;i<snapshot->route_count;++i) {
         bool found=false;
-        for (uint32_t j=0;j<rcount;++j) if (nl_same_route(&nl_previous_routes[i],&routes[j])) { found=true; break; }
-        if (!found) nl_publish(RTMGRP_IPV6_ROUTE,RTM_DELROUTE,&nl_previous_routes[i],false);
+        for (uint32_t j=0;j<rcount;++j) if (nl_same_route(&snapshot->routes[i],&routes[j])) { found=true; break; }
+        if (!found) nl_publish(ns, RTMGRP_IPV6_ROUTE,RTM_DELROUTE,&snapshot->routes[i]);
     }
     for (uint32_t i=0;i<rcount;++i) {
         bool same=false;
-        for (uint32_t j=0;j<nl_previous_route_count;++j)
-            if (nl_equal_route(&routes[i],&nl_previous_routes[j])) { same=true; break; }
-        if (!same) nl_publish(RTMGRP_IPV6_ROUTE,RTM_NEWROUTE,&routes[i],false);
+        for (uint32_t j=0;j<snapshot->route_count;++j)
+            if (nl_equal_route(&routes[i],&snapshot->routes[j])) { same=true; break; }
+        if (!same) nl_publish(ns, RTMGRP_IPV6_ROUTE,RTM_NEWROUTE,&routes[i]);
     }
-    for (uint32_t i=0;i<nl_previous_link_count;++i) {
+    for (uint32_t i=0;i<snapshot->link_count;++i) {
         bool found=false;
-        for (uint32_t j=0;j<lcount;++j) if (nl_previous_links[i].index==links[j].index) { found=true; break; }
-        if (!found) nl_publish(RTMGRP_LINK,RTM_DELLINK,&nl_previous_links[i],false);
+        for (uint32_t j=0;j<lcount;++j) if (snapshot->links[i].index==links[j].index) { found=true; break; }
+        if (!found) nl_publish(ns, RTMGRP_LINK,RTM_DELLINK,&snapshot->links[i]);
     }
     for (uint32_t i=0;i<lcount;++i) {
         const struct nl_link_state *old=NULL;
-        for (uint32_t j=0;j<nl_previous_link_count;++j)
-            if (nl_previous_links[j].index==links[i].index) { old=&nl_previous_links[j]; break; }
+        for (uint32_t j=0;j<snapshot->link_count;++j)
+            if (snapshot->links[j].index==links[i].index) { old=&snapshot->links[j]; break; }
         if (!old || old->up!=links[i].up || old->active!=links[i].active ||
             __builtin_memcmp(old->mac,links[i].mac,sizeof(old->mac)) ||
             __builtin_strcmp(old->name,links[i].name))
-            nl_publish(RTMGRP_LINK,RTM_NEWLINK,&links[i],false);
+            nl_publish(ns, RTMGRP_LINK,RTM_NEWLINK,&links[i]);
     }
-    kernel_free(nl_previous_addresses); kernel_free(nl_previous_routes); kernel_free(nl_previous_links);
-    nl_previous_addresses=addresses; nl_previous_address_count=acount;
-    nl_previous_routes=routes; nl_previous_route_count=rcount;
-    nl_previous_links=links; nl_previous_link_count=lcount;
+    kernel_free(snapshot->addresses); kernel_free(snapshot->routes); kernel_free(snapshot->links);
+    snapshot->addresses=addresses; snapshot->address_count=acount;
+    snapshot->routes=routes; snapshot->route_count=rcount;
+    snapshot->links=links; snapshot->link_count=lcount;
+}
+
+/** @copydoc netlink_ipv6_changed */
+void netlink_ipv6_changed(void)
+{
+    netlink_network_changed(NULL);
 }
 
 /** @brief Render a link, address or route dump from current network state.
@@ -642,10 +687,10 @@ static int nl_dump(struct nl_builder *b, const struct nlmsghdr *h)
         if (req.ifi_family != AF_UNSPEC && req.ifi_family != AF_PACKET &&
             req.ifi_family != AF_INET && req.ifi_family != AF_INET6) return -LINUX_EAFNOSUPPORT;
         if (!multi) {
-            if (req.ifi_index <= 0 || !net_interface_exists((uint32_t)req.ifi_index)) return -LINUX_ENODEV;
+            if (req.ifi_index <= 0 || !net_interface_exists(b->net_ns, (uint32_t)req.ifi_index)) return -LINUX_ENODEV;
             return nl_link(b,h->nlmsg_seq,req.ifi_index,false);
         }
-        for (uint32_t index=net_interface_next(0);index;index=net_interface_next(index)) {
+        for (uint32_t index=net_interface_next(b->net_ns, 0);index;index=net_interface_next(b->net_ns, index)) {
             int rc=nl_link(b,h->nlmsg_seq,(int)index,true); if (rc) return rc;
         }
         return nl_done(b,h->nlmsg_seq);
@@ -659,11 +704,11 @@ static int nl_dump(struct nl_builder *b, const struct nlmsghdr *h)
             return -LINUX_EAFNOSUPPORT;
         int rc=0;
         if (req.ifa_family != AF_INET6) {
-            for (uint32_t index=net_interface_next(0);index;index=net_interface_next(index)) {
+            for (uint32_t index=net_interface_next(b->net_ns, 0);index;index=net_interface_next(b->net_ns, index)) {
                 struct reliefos_net_config config;
                 if ((req.ifa_index && req.ifa_index!=index) ||
-                    net_interface_get_config(index,&config) || !config.local_ip) continue;
-                struct net_interface *iface=net_interface_get(index);
+                    net_interface_get_config(b->net_ns, index,&config) || !config.local_ip) continue;
+                struct net_interface *iface=net_interface_get(b->net_ns, index);
                 uint32_t broadcast=iface ? iface->broadcast : 0;
                 rc=nl_address4(b,h->nlmsg_seq,index,config.local_ip,nl_prefix4(config.subnet_mask),broadcast);
                 if (rc) return rc;
@@ -671,7 +716,7 @@ static int nl_dump(struct nl_builder *b, const struct nlmsghdr *h)
         }
         if (req.ifa_family != AF_INET) {
             struct net_ipv6_address *entries; uint32_t count;
-            rc=nl_addresses(&entries,&count); if (rc) return rc;
+            rc=nl_addresses(b->net_ns, &entries,&count); if (rc) return rc;
             for (uint32_t i=0; i<count && !rc; ++i)
                 if (!req.ifa_index || req.ifa_index==entries[i].ifindex)
                     rc=nl_address6(b,h->nlmsg_seq,&entries[i],RTM_NEWADDR,true);
@@ -686,11 +731,11 @@ static int nl_dump(struct nl_builder *b, const struct nlmsghdr *h)
         return -LINUX_EAFNOSUPPORT;
     int rc=0;
     if (req.rtm_family != AF_INET6) {
-        uint32_t count=net_ipv4_routes(NULL,0);
+        uint32_t count=net_ipv4_routes(b->net_ns, NULL,0);
         if (count > NL_MESSAGE_MAX / sizeof(struct net_ipv4_route)) return -LINUX_ENOBUFS;
         struct net_ipv4_route *entries=count ? kernel_malloc((size_t)count*sizeof(*entries)) : NULL;
         if (count && !entries) return -LINUX_ENOMEM;
-        if (net_ipv4_routes(entries,count)>count) { kernel_free(entries); return -LINUX_EAGAIN; }
+        if (net_ipv4_routes(b->net_ns, entries,count)>count) { kernel_free(entries); return -LINUX_EAGAIN; }
         for (uint32_t i=0;i<count && !rc;++i)
             rc=nl_route4(b,h->nlmsg_seq,entries[i].destination,nl_prefix4(entries[i].mask),
                          entries[i].gateway,entries[i].ifindex,entries[i].metric);
@@ -698,7 +743,7 @@ static int nl_dump(struct nl_builder *b, const struct nlmsghdr *h)
     }
     if (req.rtm_family != AF_INET) {
         struct net_ipv6_route *entries; uint32_t count;
-        rc=nl_routes(&entries,&count); if (rc) return rc;
+        rc=nl_routes(b->net_ns, &entries,&count); if (rc) return rc;
         for (uint32_t i=0; i<count && !rc; ++i) rc=nl_route6(b,h->nlmsg_seq,&entries[i],RTM_NEWROUTE,true);
         kernel_free(entries); if (rc) return rc;
     }
@@ -735,8 +780,12 @@ static int nl_copy_attr(const struct rtattr *a, void *out, uint32_t size)
     __builtin_memcpy(out,a+1,size); return 0;
 }
 
-/** @brief Change administrative state on one existing interface. */
-static int nl_change_link(const struct nlmsghdr *h)
+/** @brief Apply an authorized administrative change to one network's interface.
+ * @param ns Borrowed creating network, NULL for the initial network.
+ * @param h Validated request header and bounded attributes.
+ * @return Zero or negative errno. Changes notify this network's subscribers.
+ */
+static int nl_change_link(struct net_namespace *ns, const struct nlmsghdr *h)
 {
     if (h->nlmsg_len < sizeof(*h)+sizeof(struct ifinfomsg)) return -LINUX_EINVAL;
     struct ifinfomsg req;
@@ -761,12 +810,12 @@ static int nl_change_link(const struct nlmsghdr *h)
         if (!terminated) return -LINUX_EINVAL;
         char name[NET_IF_NAME_LEN]={0};
         __builtin_memcpy(name,input,n);
-        uint32_t named=net_interface_index(name);
+        uint32_t named=net_interface_index(ns, name);
         if (!index) index=named;
         else if (named!=index) return -LINUX_EOPNOTSUPP;
     }
     if (!index) return attrs[IFLA_IFNAME] ? -LINUX_ENODEV : -LINUX_EINVAL;
-    if (!net_interface_exists(index)) return -LINUX_ENODEV;
+    if (!net_interface_exists(ns, index)) return -LINUX_ENODEV;
     if (attrs[IFLA_MTU]) {
         uint32_t mtu;
         rc=nl_copy_attr(attrs[IFLA_MTU],&mtu,sizeof(mtu)); if (rc) return rc;
@@ -774,20 +823,26 @@ static int nl_change_link(const struct nlmsghdr *h)
     }
     if (req.ifi_change & IFF_UP) {
         bool up=(req.ifi_flags & IFF_UP)!=0;
-        if (net_interface_is_up(index)!=up) {
-            rc=net_interface_set_up(index,up); if (rc) return rc;
-            if (index!=NET_IF_LOOPBACK) net_ipv6_link_changed_on(index,up);
-            netlink_ipv6_changed();
+        if (net_interface_is_up(ns, index)!=up) {
+            rc=net_interface_set_up(ns, index,up); if (rc) return rc;
+            if (!ns && index!=NET_IF_LOOPBACK) net_ipv6_link_changed_on(index,up);
+            netlink_network_changed(ns);
         }
     }
     return 0;
 }
 
-/** @brief Apply a primary IPv4 address request to its exact NIC. */
-static int nl_change_address4(const struct nlmsghdr *h, const struct ifaddrmsg *req, bool remove)
+/** @brief Apply an authorized primary IPv4 address request within one network.
+ * @param ns Borrowed creating network, NULL for the initial network.
+ * @param h Validated request header and bounded attributes.
+ * @param req Copied address record selecting the interface.
+ * @param remove True to delete the matching address.
+ * @return Zero or negative errno. Validation failure preserves configuration.
+ */
+static int nl_change_address4(struct net_namespace *ns, const struct nlmsghdr *h, const struct ifaddrmsg *req, bool remove)
 {
     if (!req->ifa_index || req->ifa_prefixlen>32) return -LINUX_EINVAL;
-    struct net_interface *iface=net_interface_get(req->ifa_index);
+    struct net_interface *iface=net_interface_get(ns, req->ifa_index);
     if (!iface) return req->ifa_index==NET_IF_LOOPBACK ? -LINUX_EOPNOTSUPP : -LINUX_ENODEV;
     const struct rtattr *a[9]={0};
     int rc=nl_parse_attrs((const uint8_t *)(h+1)+sizeof(*req),
@@ -807,7 +862,7 @@ static int nl_change_address4(const struct nlmsghdr *h, const struct ifaddrmsg *
     if (flags & ~IFA_F_PERMANENT) return -LINUX_EOPNOTSUPP;
     if (a[IFA_LABEL]) {
         char name[NET_IF_NAME_LEN];
-        if (!net_interface_name(req->ifa_index,name)) return -LINUX_ENODEV;
+        if (!net_interface_name(ns, req->ifa_index,name)) return -LINUX_ENODEV;
         uint32_t n=a[IFA_LABEL]->rta_len-sizeof(struct rtattr);
         if (n!=__builtin_strlen(name)+1 || __builtin_memcmp(a[IFA_LABEL]+1,name,n))
             return -LINUX_EOPNOTSUPP;
@@ -826,22 +881,24 @@ static int nl_change_address4(const struct nlmsghdr *h, const struct ifaddrmsg *
     bool found=iface->config.local_ip==ip && iface->config.subnet_mask==mask;
     if (remove) {
         if (!found) return -LINUX_EADDRNOTAVAIL;
-        return net_interface_configure_ipv4(req->ifa_index,0,0,0);
+        return net_interface_configure_ipv4(ns, req->ifa_index,0,0,0);
     }
     if (iface->config.local_ip && !(h->nlmsg_flags & NLM_F_REPLACE)) return -LINUX_EEXIST;
     if (!iface->config.local_ip && (h->nlmsg_flags & NLM_F_REPLACE) &&
         !(h->nlmsg_flags & NLM_F_CREATE)) return -LINUX_EADDRNOTAVAIL;
-    return net_interface_configure_ipv4(req->ifa_index,ip,mask,broadcast);
+    return net_interface_configure_ipv4(ns, req->ifa_index,ip,mask,broadcast);
 }
 
-/** @brief Apply an authorized IPv6 address request using copied snapshots.
+/** @brief Dispatch an authorized IPv4 or IPv6 address request to its network.
+ * @param ns Borrowed creating network, NULL for the initial network.
  * @param h Checked request. @param remove True for delete. @return Zero or errno. */
-static int nl_change_address(const struct nlmsghdr *h, bool remove)
+static int nl_change_address(struct net_namespace *ns, const struct nlmsghdr *h, bool remove)
 {
     if (h->nlmsg_len < sizeof(*h)+sizeof(struct ifaddrmsg)) return -LINUX_EINVAL;
     struct ifaddrmsg req; __builtin_memcpy(&req,h+1,sizeof(req));
-    if (req.ifa_family == AF_INET) return nl_change_address4(h,&req,remove);
+    if (req.ifa_family == AF_INET) return nl_change_address4(ns, h,&req,remove);
     if (req.ifa_family != AF_INET6) return -LINUX_EAFNOSUPPORT;
+    if (ns) return -LINUX_EOPNOTSUPP;
     if (!req.ifa_index || req.ifa_prefixlen > 128) return -LINUX_EINVAL;
     const struct rtattr *a[9]={0};
     int rc=nl_parse_attrs((const uint8_t *)(h+1)+sizeof(req),
@@ -863,7 +920,7 @@ static int nl_change_address(const struct nlmsghdr *h, bool remove)
         const char *label=(const char *)(a[IFA_LABEL]+1);
         uint32_t n=a[IFA_LABEL]->rta_len-sizeof(struct rtattr);
         char expected[NET_IF_NAME_LEN];
-        if (!net_interface_name(entry.ifindex,expected)) return -LINUX_ENODEV;
+        if (!net_interface_name(ns, entry.ifindex,expected)) return -LINUX_ENODEV;
         uint32_t expected_n=__builtin_strlen(expected)+1;
         if (n!=expected_n || __builtin_memcmp(label,expected,n)) return -LINUX_EOPNOTSUPP;
     }
@@ -876,7 +933,7 @@ static int nl_change_address(const struct nlmsghdr *h, bool remove)
     }
     if (entry.valid_until==UINT64_MAX) entry.flags|=NET_IPV6_ADDR_PERMANENT;
     struct net_ipv6_address *existing; uint32_t count;
-    rc=nl_addresses(&existing,&count); if (rc) return rc;
+    rc=nl_addresses(ns, &existing,&count); if (rc) return rc;
     bool found=false;
     for (uint32_t i=0;i<count;++i)
         if (existing[i].ifindex==entry.ifindex && !__builtin_memcmp(&existing[i].address,&entry.address,16))
@@ -889,8 +946,14 @@ static int nl_change_address(const struct nlmsghdr *h, bool remove)
     return net_ipv6_address_update(&entry,remove);
 }
 
-/** @brief Apply an IPv4 route request to the shared route table. */
-static int nl_change_route4(const struct nlmsghdr *h, const struct rtmsg *req, bool remove)
+/** @brief Apply an authorized IPv4 route request to its network's route table.
+ * @param ns Borrowed creating network, NULL for the initial network.
+ * @param h Validated request header and bounded attributes.
+ * @param req Copied route record.
+ * @param remove True to delete the matching route.
+ * @return Zero or negative errno. Success notifies this network's subscribers.
+ */
+static int nl_change_route4(struct net_namespace *ns, const struct nlmsghdr *h, const struct rtmsg *req, bool remove)
 {
     if (req->rtm_dst_len>32 || req->rtm_src_len || req->rtm_tos || req->rtm_flags ||
         (req->rtm_table && req->rtm_table!=RT_TABLE_MAIN) ||
@@ -917,41 +980,43 @@ static int nl_change_route4(const struct nlmsghdr *h, const struct rtmsg *req, b
     if (route.mask==UINT32_MAX) route.flags|=RTF_HOST;
     if (!route.ifindex) {
         struct net_ipv4_path path;
-        rc=net_ipv4_route_lookup(route.gateway ? route.gateway : route.destination,0,0,&path);
+        rc=net_ipv4_route_lookup(ns, route.gateway ? route.gateway : route.destination,0,0,&path);
         if (rc) return rc;
         route.ifindex=path.ifindex;
     }
     if (remove && !route.mask && !route.gateway) {
-        struct net_interface *iface=net_interface_get(route.ifindex);
+        struct net_interface *iface=net_interface_get(ns, route.ifindex);
         if (!iface || !iface->config.gateway_ip) return -LINUX_ESRCH;
         route.gateway=iface->config.gateway_ip; route.flags|=RTF_GATEWAY;
     }
     bool replace=(h->nlmsg_flags & NLM_F_REPLACE)!=0;
     if (!remove && replace && !(h->nlmsg_flags & NLM_F_CREATE)) {
-        uint32_t count=net_ipv4_routes(NULL,0);
+        uint32_t count=net_ipv4_routes(ns, NULL,0);
         if (count>NL_MESSAGE_MAX/sizeof(struct net_ipv4_route)) return -LINUX_ENOBUFS;
         struct net_ipv4_route *entries=count ? kernel_malloc((size_t)count*sizeof(*entries)) : NULL;
         if (count && !entries) return -LINUX_ENOMEM;
-        if (net_ipv4_routes(entries,count)>count) { kernel_free(entries); return -LINUX_EAGAIN; }
+        if (net_ipv4_routes(ns, entries,count)>count) { kernel_free(entries); return -LINUX_EAGAIN; }
         bool found=false;
         for (uint32_t i=0;i<count;++i)
             if (entries[i].destination==route.destination && entries[i].mask==route.mask &&
                 entries[i].ifindex==route.ifindex && entries[i].gateway==route.gateway) { found=true; break; }
         kernel_free(entries); if (!found) return -LINUX_ESRCH;
     }
-    rc=net_ipv4_route_update(&route,remove,replace);
-    if (!rc) netlink_ipv6_changed();
+    rc=net_ipv4_route_update(ns, &route,remove,replace);
+    if (!rc) netlink_network_changed(ns);
     return rc;
 }
 
-/** @brief Apply an authorized IPv6 route request with checked native attributes.
+/** @brief Dispatch an authorized IPv4 or IPv6 route request to its network.
+ * @param ns Borrowed creating network, NULL for the initial network.
  * @param h Checked request. @param remove True for delete. @return Zero or errno. */
-static int nl_change_route(const struct nlmsghdr *h, bool remove)
+static int nl_change_route(struct net_namespace *ns, const struct nlmsghdr *h, bool remove)
 {
     if (h->nlmsg_len < sizeof(*h)+sizeof(struct rtmsg)) return -LINUX_EINVAL;
     struct rtmsg req; __builtin_memcpy(&req,h+1,sizeof(req));
-    if (req.rtm_family == AF_INET) return nl_change_route4(h,&req,remove);
+    if (req.rtm_family == AF_INET) return nl_change_route4(ns, h,&req,remove);
     if (req.rtm_family != AF_INET6) return -LINUX_EAFNOSUPPORT;
+    if (ns) return -LINUX_EOPNOTSUPP;
     if (req.rtm_dst_len > 128 || req.rtm_src_len || req.rtm_tos || req.rtm_flags ||
         (req.rtm_table && req.rtm_table!=RT_TABLE_MAIN) ||
         (req.rtm_type && req.rtm_type!=RTN_UNICAST)) return -LINUX_EOPNOTSUPP;
@@ -976,7 +1041,7 @@ static int nl_change_route(const struct nlmsghdr *h, bool remove)
     for (uint32_t bit=route.prefix_length;bit<128;++bit)
         route.destination.s6_addr[bit/8] &= (uint8_t)~(0x80u >> (bit%8));
     struct net_ipv6_route *existing; uint32_t count;
-    rc=nl_routes(&existing,&count); if (rc) return rc;
+    rc=nl_routes(ns, &existing,&count); if (rc) return rc;
     bool found=false;
     for (uint32_t i=0;i<count;++i)
         if (existing[i].ifindex==route.ifindex && existing[i].prefix_length==route.prefix_length &&
@@ -992,11 +1057,12 @@ static int nl_change_route(const struct nlmsghdr *h, bool remove)
 
 /** @brief Process one checked request and append its response or error.
  * @param b Output builder. @param h Complete native request. @return Zero or staging error.
- * Routing changes require CAP_NET_ADMIN in the initial user namespace.
+ * Routing changes require CAP_NET_ADMIN in the creating network's user owner.
  */
 static int nl_request(struct nl_builder *b, const struct nlmsghdr *h)
 {
     uint32_t original=b->used;
+    struct net_namespace *ns = b->net_ns;
     int rc;
     if (!(h->nlmsg_flags & NLM_F_REQUEST)) rc=-LINUX_EINVAL;
     else if (h->nlmsg_type==RTM_GETLINK || h->nlmsg_type==RTM_GETADDR || h->nlmsg_type==RTM_GETROUTE)
@@ -1005,13 +1071,13 @@ static int nl_request(struct nl_builder *b, const struct nlmsghdr *h)
              h->nlmsg_type==RTM_NEWADDR || h->nlmsg_type==RTM_DELADDR ||
              h->nlmsg_type==RTM_NEWROUTE || h->nlmsg_type==RTM_DELROUTE) {
         struct task *task=sched_current_task();
-        if (!task || !(task_initial_capabilities(task) & (1ULL<<CAP_NET_ADMIN))) rc=-LINUX_EPERM;
+        if (!task_ns_capable(task, ns ? ns->user_ns : NULL, CAP_NET_ADMIN)) rc=-LINUX_EPERM;
         else if (h->nlmsg_flags & (NLM_F_ECHO|NLM_F_APPEND)) rc=-LINUX_EOPNOTSUPP;
         else if (h->nlmsg_type==RTM_NEWLINK || h->nlmsg_type==RTM_SETLINK)
-            rc=nl_change_link(h);
+            rc=nl_change_link(ns, h);
         else if (h->nlmsg_type==RTM_NEWADDR || h->nlmsg_type==RTM_DELADDR)
-            rc=nl_change_address(h,h->nlmsg_type==RTM_DELADDR);
-        else rc=nl_change_route(h,h->nlmsg_type==RTM_DELROUTE);
+            rc=nl_change_address(ns, h,h->nlmsg_type==RTM_DELADDR);
+        else rc=nl_change_route(ns, h,h->nlmsg_type==RTM_DELROUTE);
     } else rc=-LINUX_EOPNOTSUPP;
     if (rc) { b->used=original; return nl_error(b,h,rc); }
     bool dump=(h->nlmsg_type==RTM_GETLINK || h->nlmsg_type==RTM_GETADDR || h->nlmsg_type==RTM_GETROUTE) &&
@@ -1055,7 +1121,7 @@ static int nl_uevent_send(struct netlink_socket *sender, const void *data, uint3
         return -LINUX_ENOBUFS;
     __builtin_memcpy(payload, data, length);
     if (dst.nl_groups) {
-        nl_multicast(NETLINK_KOBJECT_UEVENT, dst.nl_groups, payload, length, sender, &credentials);
+        nl_multicast(sender->net_ns, NETLINK_KOBJECT_UEVENT, dst.nl_groups, payload, length, sender, &credentials);
         rc = (int)length;
     } else {
         rc = -LINUX_ECONNREFUSED;
@@ -1136,7 +1202,7 @@ int task_netlink_send(struct task_file *file,const void *data,uint32_t length,ui
     /* Reserve both slots before publishing any reply. The small terminator is
      * conservatively charged one full slot, as other queued datagrams are. */
     s->queued_bytes+=reserved;
-    struct nl_builder builder={.message=message,.completion=completion,.port=s->port};
+    struct nl_builder builder={.message=message,.completion=completion,.net_ns=s->net_ns,.port=s->port};
     for (pos=0;pos<length;) {
         const struct nlmsghdr *h=(const void *)(bytes+pos);
         rc=nl_request(&builder,h);
@@ -1257,6 +1323,14 @@ int task_netlink_available(const struct task_file *file)
     return !s ? -LINUX_EBADF : s->head ? (int)s->head->length : 0;
 }
 
+/** @copydoc task_netlink_ioctl */
+int task_netlink_ioctl(struct task_file *file, uint32_t request, uint64_t address)
+{
+    struct netlink_socket *s = nl_socket(file);
+    if (!s) return -LINUX_EBADF;
+    return net_interface_ioctl(s->net_ns, request, address);
+}
+
 /** @brief Free final socket ownership, its namespace, filter and queued datagrams.
  * @param file Final OFD. */
 void task_netlink_release(struct task_file *file)
@@ -1266,12 +1340,7 @@ void task_netlink_release(struct task_file *file)
     struct netlink_socket **link=&netlink_sockets;
     while (*link && *link!=s) link=&(*link)->next;
     if (*link) *link=s->next;
-    if (s->protocol == NETLINK_ROUTE && s->groups) {
-        bool subscribers=false;
-        for (struct netlink_socket *it=netlink_sockets;it;it=it->next)
-            if (!it->net_ns && it->protocol == NETLINK_ROUTE && it->groups) { subscribers=true; break; }
-        if (!subscribers) nl_forget_snapshot();
-    }
+    if (s->protocol == NETLINK_ROUTE && s->groups) nl_forget_unsubscribed(s->net_ns);
     while (s->head) { struct netlink_message *m=s->head; s->head=m->next; kernel_free(m); }
     kernel_free(s->filter);
     net_namespace_put(s->net_ns);

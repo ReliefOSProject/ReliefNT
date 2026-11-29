@@ -5,6 +5,7 @@
 #include <linux/netlink.h>
 struct task;
 struct task_file;
+struct net_namespace;
 #define TASK_FILE_KIND_NETLINK 4u
 /** @brief Handle a netlink socket operation under execution ownership.
  * @param number Native syscall number. @param a0 First argument. @param a1 Second argument.
@@ -52,6 +53,19 @@ short task_netlink_poll(const struct task_file *file,short events);
 /** @brief Inspect the next queued datagram size.
  * @param file Retained OFD. @return Bytes, zero or negative errno. */
 int task_netlink_available(const struct task_file *file);
+/** @brief Execute an interface ioctl in the pinned socket's creating network.
+ * @param file Retained netlink OFD under execution ownership.
+ * @param request Native interface ioctl. @param address User argument address.
+ * @return Zero, negative errno, or a user-memory prerequisite wait marker.
+ * Mutations authorize against the network's immutable user owner.
+ */
+int task_netlink_ioctl(struct task_file *file, uint32_t request, uint64_t address);
+/** @brief Publish changes to a network's subscribed route sockets.
+ * @param ns Borrowed network scope, NULL for the initial network.
+ * Runs under execution ownership. Allocation failure reports ENOBUFS only to
+ * this scope's subscribers and retains their previous change baseline.
+ */
+void netlink_network_changed(struct net_namespace *ns);
 /** @brief Retire the final OFD, its owned queue and creating network reference.
  * @param file Final OFD under execution ownership. */
 void task_netlink_release(struct task_file *file);

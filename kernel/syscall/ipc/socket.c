@@ -1149,16 +1149,20 @@ uint64_t task_socket_write_generation(const struct task_file *file)
 }
 
 /**
- * @brief Query queued input bytes or stream send-buffer charge, or set nonblocking mode.
+ * @brief Handle UNIX socket queue, nonblocking and network-interface ioctls.
  * @param file Retained socket open file description.
- * @param request Native FIONREAD, stream SIOCOUTQ (TIOCOUTQ), or FIONBIO.
- * @param address User pointer to one 32-bit result or input flag.
+ * @param request Native queue, nonblocking or interface ioctl number.
+ * @param address User pointer to the request-specific result or input record.
  * @return Zero, a negative Linux errno, or a private output retry status.
+ * Interface queries and changes use the socket's creating network, including
+ * after FD transfer. Mutations authorize against that network's user owner.
  */
 int task_socket_ioctl(struct task_file *file, uint64_t request, uint64_t address)
 {
     struct unix_socket *socket = unix_from_file(file);
     if (!socket) return -RELIEFOS_EBADF;
+    if (request >= 0x8900 && request <= 0x89ff)
+        return net_interface_ioctl(socket->net_ns, (uint32_t)request, address);
     if (request == FIONBIO) {
         int prep=socket_user_prepare(sched_current_task(),address,sizeof(int32_t),false);
         if(prep)return prep;
@@ -1373,7 +1377,7 @@ static int inet_socket_option(bool setting, int level, int option,
         uint32_t index = 0;
         int result = net_socket_bound_device(handle, false, &index);
         if (result < 0) return result;
-        result = net_interface_device_option(setting, address, length, &index);
+        result = net_interface_device_option(NULL, setting, address, length, &index);
         if (result < 0) return result;
         return setting ? net_socket_bound_device(handle, true, &index) : 0;
     }

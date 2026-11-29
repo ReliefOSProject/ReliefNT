@@ -16,7 +16,8 @@
  * @param file Borrowed socket OFD under execution ownership.
  * @param request Native ioctl number. @param address User argument address.
  * @return Zero, negative errno, or a user-memory prerequisite wait marker.
- * Interface changes use initial user namespace CAP_NET_ADMIN.
+ * Netlink interface changes use the retained network's user owner. Internet
+ * transport and private control operations currently use the initial network.
  */
 int task_net_control(struct task_file *file, uint32_t request, uint64_t address)
 {
@@ -39,8 +40,11 @@ int task_net_control(struct task_file *file, uint32_t request, uint64_t address)
         *(int *)(uintptr_t)address = bytes;
         return 0;
     }
-    if (request >= 0x8900 && request <= 0x89ff)
-        return net_interface_ioctl(request, address);
+    if (request >= 0x8900 && request <= 0x89ff) {
+        if (file->kind == TASK_FILE_KIND_NETLINK)
+            return task_netlink_ioctl(file, request, address);
+        return net_interface_ioctl(NULL, request, address);
+    }
     if (request != RELIEFOS_NET_CONTROL_IOCTL) return -LINUX_ENOTTY;
     struct reliefos_net_control control;
     int rc=socket_user_import(task,address,&control,sizeof(control));if(rc)return rc;

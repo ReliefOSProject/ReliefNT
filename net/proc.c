@@ -34,7 +34,7 @@ static int proc_ipv6_addresses(struct text_stream *s)
     for (uint32_t i=0;i<count;++i) {
         struct net_ipv6_address *a=&entries[i];
         char name[NET_IF_NAME_LEN];
-        if (!net_interface_name(a->ifindex,name)) continue;
+        if (!net_interface_name(NULL, a->ifindex,name)) continue;
         proc_ipv6(s,&a->address); text_string(s," "); text_hex(s,a->ifindex,2);
         text_string(s," "); text_hex(s,a->prefix_length,2);
         text_string(s," "); text_hex(s,proc_ipv6_scope(a->scope),2);
@@ -58,7 +58,7 @@ static int proc_ipv6_routes(struct text_stream *s)
     for (uint32_t i=0;i<count;++i) {
         struct net_ipv6_route *r=&entries[i];
         char name[NET_IF_NAME_LEN];
-        if (!net_interface_name(r->ifindex,name)) continue;
+        if (!net_interface_name(NULL, r->ifindex,name)) continue;
         proc_ipv6(s,&r->destination); text_string(s," "); text_hex(s,r->prefix_length,2);
         text_string(s," "); proc_ipv6(s,&zero); text_string(s," 00 ");
         proc_ipv6(s,&r->gateway); text_string(s," "); text_hex(s,r->metric,8);
@@ -75,19 +75,23 @@ static void proc_ip(struct text_stream *s, uint32_t ip)
 {
     text_hex(s, __builtin_bswap32(ip), 8);
 }
-/** @brief Render core network state without driving the NIC or timers.
+/** @brief Render the caller's network state without driving the NIC or timers.
  * @param s Required slice. @param leaf Known name inside proc/net.
  * @return Zero or ENOENT. Execution-owned; no code/reference escapes.
  */
 int net_proc_emit(struct text_stream *s, const char *leaf)
 {
+    struct task *task = sched_current_task();
+    struct net_namespace *ns = task ? task->net_ns : NULL;
     if (!__builtin_strcmp(leaf, "if_inet6"))
-        return proc_ipv6_addresses(s);
+        return ns ? 0 : proc_ipv6_addresses(s);
     if (!__builtin_strcmp(leaf, "ipv6_route"))
-        return proc_ipv6_routes(s);
+        return ns ? 0 : proc_ipv6_routes(s);
     if (!__builtin_strcmp(leaf, "tcp6") || !__builtin_strcmp(leaf, "udp6") ||
         !__builtin_strcmp(leaf, "raw6")) {
-        net_ipv6_transport_proc_emit(s,leaf);
+        if (!ns) net_ipv6_transport_proc_emit(s,leaf);
+        else text_string(s, "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when "
+                            "retrnsmt   uid  timeout inode\n");
         return 0;
     }
     if (!__builtin_strcmp(leaf, "dev")) {
@@ -95,12 +99,13 @@ int net_proc_emit(struct text_stream *s, const char *leaf)
                        "Transmit\n face |bytes    packets errs drop fifo frame compressed "
                        "multicast|bytes    packets errs drop fifo colls carrier compressed\n");
         /* Loopback datagrams are accounted by their owner rather than the NIC. */
-        net_loopback_proc_emit(s);
-        for (uint32_t index=net_interface_next(NET_IF_LOOPBACK);index;
-             index=net_interface_next(index)) {
+        if (!ns) net_loopback_proc_emit(s);
+        else text_string(s, "    lo: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n");
+        for (uint32_t index=net_interface_next(ns, NET_IF_LOOPBACK);index;
+             index=net_interface_next(ns, index)) {
             struct net_proc_counters c;
             char name[NET_IF_NAME_LEN];
-            if (!net_interface_name(index,name)) continue;
+            if (!net_interface_name(ns, index,name)) continue;
             netdev_counters(index,&c);
             text_string(s, "  "); text_string(s,name); text_string(s, ":");
             uint64_t fields[] = {c.rx_bytes, c.rx_packets, c.rx_errors, c.rx_drops, 0, 0, 0, 0,
@@ -114,14 +119,14 @@ int net_proc_emit(struct text_stream *s, const char *leaf)
     } else if (!__builtin_strcmp(leaf, "route")) {
         text_string(s, "Iface\tDestination\tGateway "
                        "\tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n");
-        uint32_t count=net_ipv4_routes(NULL,0);
+        uint32_t count=net_ipv4_routes(ns, NULL,0);
         if (count > UINT32_MAX / sizeof(struct net_ipv4_route)) return -LINUX_ENOMEM;
         struct net_ipv4_route *routes=count ? kernel_malloc((size_t)count*sizeof(*routes)) : NULL;
         if (count && !routes) return -LINUX_ENOMEM;
-        if (net_ipv4_routes(routes,count)>count) { kernel_free(routes); return -LINUX_EAGAIN; }
+        if (net_ipv4_routes(ns, routes,count)>count) { kernel_free(routes); return -LINUX_EAGAIN; }
         for (uint32_t i=0;i<count;++i) {
             char name[NET_IF_NAME_LEN];
-            if (!net_interface_name(routes[i].ifindex,name)) continue;
+            if (!net_interface_name(ns, routes[i].ifindex,name)) continue;
             text_string(s,name); text_string(s,"\t"); proc_ip(s,routes[i].destination);
             text_string(s,"\t"); proc_ip(s,routes[i].gateway);
             text_string(s,"\t"); text_hex(s,routes[i].flags,4);
@@ -130,17 +135,20 @@ int net_proc_emit(struct text_stream *s, const char *leaf)
             text_string(s,"\t0\t0\t0\n");
         }
         kernel_free(routes);
-    } else if (!__builtin_strcmp(leaf, "arp"))
-        net_arp_proc_emit(s);
-    else if (!__builtin_strcmp(leaf, "udp"))
-        net_udp_proc_emit(s);
-    else if (!__builtin_strcmp(leaf, "unix"))
+    } else if (!__builtin_strcmp(leaf, "arp")) {
+        if (!ns) net_arp_proc_emit(s);
+        else text_string(s, "IP address       HW type     Flags       HW address            Mask     Device\n");
+    } else if (!__builtin_strcmp(leaf, "udp")) {
+        if (!ns) net_udp_proc_emit(s);
+        else text_string(s, "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when "
+                            "retrnsmt   uid  timeout inode\n");
+    } else if (!__builtin_strcmp(leaf, "unix"))
         unix_proc_emit(s);
     else if (!__builtin_strcmp(leaf, "tcp")) {
         text_string(s, "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when "
                        "retrnsmt   uid  timeout inode\n");
         uint32_t index = 0;
-        for (struct net_socket *n = net_sockets; n; n = n->registry_next) {
+        for (struct net_socket *n = ns ? NULL : net_sockets; n; n = n->registry_next) {
             if (!n->used || !n->local_port || n->ipv6)
                 continue;
             unsigned state = n->state == RELIEFOS_NET_TCP_SYN_SENT ? 2

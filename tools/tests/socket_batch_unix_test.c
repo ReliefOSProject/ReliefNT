@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <linux/if.h>
 #include <linux/rtnetlink.h>
 #include "../../kernel/syscall/ipc/socket.c"
 #include "../../kernel/syscall/ipc/socket_batch.c"
@@ -22,6 +23,18 @@ static bool netlink_credentials_fixture;
 static bool netlink_pktinfo_fixture;
 static unsigned netlink_receive_calls;
 static const struct ucred netlink_sender = {41, 1002, 3003};
+static bool interface_ioctl_expected;
+static struct net_namespace *interface_ioctl_scope;
+static uint32_t interface_ioctl_request;
+static uint64_t interface_ioctl_address;
+/** @brief Check UNIX ioctl dispatch without substituting interface policy. */
+int net_interface_ioctl(struct net_namespace *ns, uint32_t request, uint64_t address)
+{
+    assert(interface_ioctl_expected && ns == interface_ioctl_scope);
+    assert(request == interface_ioctl_request && address == interface_ioctl_address);
+    interface_ioctl_expected = false;
+    return -LINUX_EOPNOTSUPP;
+}
 /* AF_UNIX cases must not cross into another socket family's backend. */
 int task_udp_recv(struct task_file *f, void *b, uint32_t n, uint32_t flags, uint64_t a, uint64_t l)
 { (void)f; (void)b; (void)n; (void)flags; (void)a; (void)l; abort(); }
@@ -535,6 +548,35 @@ static void check_netlink_packet_info(void)
     puts("PASS netlink packet info: group indices, optional source, credentials, truncation and output faults");
 }
 
+/** @brief Keep interface ioctl dispatch in the socket's retained creating scope. */
+static void check_interface_ioctl_scope(void)
+{
+    assert(!allocations);
+    struct net_namespace *creating, *receiving;
+    assert(!net_namespace_create(NULL, &creating));
+    assert(!net_namespace_create(NULL, &receiving));
+    peers[0].net_ns = net_namespace_get(creating);
+    net_namespace_put(creating);
+    current.net_ns = receiving;
+    struct ifreq request = {0};
+    for (unsigned i = 0; i < 2; ++i) {
+        interface_ioctl_scope = i ? NULL : creating;
+        interface_ioctl_request = SIOCGIFINDEX;
+        interface_ioctl_address = (uintptr_t)&request;
+        interface_ioctl_expected = true;
+        assert(task_socket_ioctl(&endpoints[i], SIOCGIFINDEX, (uintptr_t)&request) ==
+               -LINUX_EOPNOTSUPP);
+        assert(!interface_ioctl_expected);
+    }
+    net_namespace_put(peers[0].net_ns);
+    peers[0].net_ns = NULL;
+    current.net_ns = NULL;
+    net_namespace_put(receiving);
+    interface_ioctl_scope = NULL;
+    assert(!allocations);
+    puts("PASS UNIX interface ioctl dispatch: moved caller and retained socket network scope");
+}
+
 int main(void)
 {
     current.kind = TASK_KIND_USER;
@@ -548,6 +590,7 @@ int main(void)
         endpoints[i] = (struct task_file){.used = 1, .references = 1, .aux = i + 1,
             .flags = TASK_FILE_FLAG_SOCKET | TASK_FILE_FLAG_SOCKET_UNIX | RELIEFOS_O_RDWR};
     }
+    check_interface_ioctl_scope();
     check_unix_reuseaddr();
     check_unix_timestamps();
     /* Linux imports the outgoing header before blocking. A changed user

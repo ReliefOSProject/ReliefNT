@@ -234,8 +234,8 @@ void net_update_config_flags(void)
  */
 void net_set_static_fallback(void)
 {
-    uint32_t index = net_interface_next(NET_IF_LOOPBACK);
-    struct net_interface *iface = net_interface_get(index);
+    uint32_t index = net_interface_next(NULL, NET_IF_LOOPBACK);
+    struct net_interface *iface = net_interface_get(NULL, index);
     net_arp_cache_clear_on(index);
     if (iface) { iface->broadcast = 0; iface->default_metric = 0; }
     net_dhcp_dns_ip = 0;
@@ -266,8 +266,8 @@ static void net_expire_lease(void)
  */
 void net_apply_dhcp_offer(const struct net_dhcp_offer *offer)
 {
-    uint32_t index = net_interface_next(NET_IF_LOOPBACK);
-    struct net_interface *iface = net_interface_get(index);
+    uint32_t index = net_interface_next(NULL, NET_IF_LOOPBACK);
+    struct net_interface *iface = net_interface_get(NULL, index);
     net_arp_cache_clear_on(index);
     net_config.local_ip = offer->yiaddr;
     net_config.subnet_mask = offer->subnet_mask ? offer->subnet_mask : RELIEFOS_NET_DEFAULT_SUBNET_MASK;
@@ -461,7 +461,7 @@ int net_ipv6_interface_ioctl(uint32_t request, uint64_t address)
     struct task *task = sched_current_task();
     if (request != SIOCSIFADDR && request != SIOCDIFADDR &&
         request != SIOCADDRT && request != SIOCDELRT)
-        return net_interface_ioctl(request, address);
+        return net_interface_ioctl(NULL, request, address);
     if (!task || !(task_initial_capabilities(task) & (1ULL << CAP_NET_ADMIN))) return -LINUX_EPERM;
     if (request == SIOCSIFADDR || request == SIOCDIFADDR) {
         struct in6_ifreq input;

@@ -65,10 +65,10 @@ const uint8_t *netdev_mac(uint32_t index) { return index==second_index?second_ma
 int netdev_send(uint32_t index,const void *frame,uint32_t len)
 { assert(index==2 || (index==second_index && second_nic));assert(sent_count<128);
   sent_ifindex[sent_count]=index;return e1000_send(frame,len); }
-bool net_interface_exists(uint32_t index)
+bool net_interface_exists(struct net_namespace *ns, uint32_t index)
 { return index==1 || (index==2 && first_nic) || (index==second_index && second_nic) || (index>=100 && index-100<extra_nics); }
-bool net_interface_is_up(uint32_t index) { return index==1 || (net_interface_exists(index) && net_interface_up); }
-bool net_interface_is_ready(uint32_t index) { return index==1 || (net_interface_is_up(index) && netdev_is_ready(index)); }
+bool net_interface_is_up(struct net_namespace *ns, uint32_t index) { return index==1 || (net_interface_exists(NULL, index) && net_interface_up); }
+bool net_interface_is_ready(struct net_namespace *ns, uint32_t index) { return index==1 || (net_interface_is_up(NULL, index) && netdev_is_ready(index)); }
 bool net_device_registration_pending(void) { return false; }
 void net_device_retry_registration(void) { }
 /** @brief Allocate kernel fixture memory. @param size Requested bytes. @return Owned memory. */

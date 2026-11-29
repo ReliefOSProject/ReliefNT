@@ -61,7 +61,7 @@ static void net_write_arp_on(uint32_t ifindex, uint8_t frame[42], uint16_t op,
                               const uint8_t dst_mac[6], const uint8_t target_mac[6], uint32_t target_ip)
 {
     struct reliefos_net_config config = {0};
-    net_interface_get_config(ifindex, &config);
+    net_interface_get_config(NULL, ifindex, &config);
     net_write_eth_on(ifindex, frame, dst_mac, ETH_TYPE_ARP);
     net_put_u16(frame + 14, ARP_HTYPE_ETHERNET);
     net_put_u16(frame + 16, ETH_TYPE_IPV4);
@@ -92,8 +92,8 @@ void net_handle_arp_on(uint32_t ifindex, const uint8_t *frame, uint32_t len,
         arp_wait->done = 1;
     }
     struct reliefos_net_config config = {0};
-    if (op == ARP_OPER_REQUEST && !net_interface_get_config(ifindex, &config) &&
-        config.local_ip && target_ip == config.local_ip && net_interface_is_ready(ifindex)) {
+    if (op == ARP_OPER_REQUEST && !net_interface_get_config(NULL, ifindex, &config) &&
+        config.local_ip && target_ip == config.local_ip && net_interface_is_ready(NULL, ifindex)) {
         uint8_t reply[42];
         net_write_arp_on(ifindex, reply, ARP_OPER_REPLY, sender_mac, sender_mac, sender_ip);
         (void)netdev_send(ifindex, reply, sizeof(reply));
@@ -114,13 +114,13 @@ void net_handle_arp(const uint8_t *frame, uint32_t len, struct net_arp_wait *wai
 int net_resolve_mac_on(uint32_t ifindex, uint32_t ip, uint32_t timeout_ms, uint8_t out_mac[6])
 {
     if (!out_mac || !ip) return -LINUX_EINVAL;
-    if (!net_interface_is_ready(ifindex)) return -LINUX_ENETDOWN;
+    if (!net_interface_is_ready(NULL, ifindex)) return -LINUX_ENETDOWN;
     if (net_arp_lookup_on(ifindex, ip, out_mac)) return 0;
     struct net_arp_wait wait = {.ifindex = ifindex, .ip = ip};
     uint64_t start = time_uptime_ms(), next_request = start;
     uint32_t spins = 0;
     while (!net_timeout_expired(start, timeout_ms, spins++)) {
-        if (!net_interface_is_ready(ifindex)) return -LINUX_ENETDOWN;
+        if (!net_interface_is_ready(NULL, ifindex)) return -LINUX_ENETDOWN;
         uint64_t now = time_uptime_ms();
         if (now >= next_request) {
             uint8_t frame[42], zero[6] = {0};
@@ -145,7 +145,7 @@ int net_resolve_mac_on(uint32_t ifindex, uint32_t ip, uint32_t timeout_ms, uint8
 int net_resolve_mac(uint32_t ip, uint32_t timeout_ms, uint8_t out_mac[6])
 {
     struct net_ipv4_path path;
-    int result = net_ipv4_route_lookup(ip, 0, 0, &path);
+    int result = net_ipv4_route_lookup(NULL, ip, 0, 0, &path);
     if (result < 0) return result;
     return net_resolve_mac_on(path.ifindex, ip, timeout_ms, out_mac);
 }
@@ -158,7 +158,7 @@ void net_arp_proc_emit(struct text_stream *stream)
     for (uint32_t i = 0; i < NET_ARP_CACHE_SIZE; ++i) {
         const struct net_arp_cache_entry *entry = &net_arp_cache[i];
         char name[NET_IF_NAME_LEN];
-        if (!entry->ip || !net_interface_name(entry->ifindex, name)) continue;
+        if (!entry->ip || !net_interface_name(NULL, entry->ifindex, name)) continue;
         for (int byte = 3; byte >= 0; --byte) {
             text_unsigned(stream, (entry->ip >> (byte * 8)) & 255);
             if (byte) text_string(stream, ".");

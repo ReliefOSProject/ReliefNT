@@ -32,13 +32,13 @@ void console_log(enum console_log_level level, const char *format, ...) { (void)
 int net_get_config(struct reliefos_net_config *out) { *out = net_config; return 0; }
 struct reliefos_net_config *net_interface_legacy_config(void) { return &fixture_config; }
 bool *net_interface_legacy_up(void) { return &fixture_interface_up; }
-bool net_interface_exists(uint32_t index) { return index==1; }
-bool net_interface_is_ready(uint32_t index) { return index==1; }
-uint32_t net_interface_for_ipv4(uint32_t ip) { return (ip>>24)==127?1:0; }
+bool net_interface_exists(struct net_namespace *ns, uint32_t index) { return index==1; }
+bool net_interface_is_ready(struct net_namespace *ns, uint32_t index) { return index==1; }
+uint32_t net_interface_for_ipv4(struct net_namespace *ns, uint32_t ip) { return (ip>>24)==127?1:0; }
 uint32_t netdev_next(uint32_t after) { (void)after;return 0; }
 int netdev_send(uint32_t index,const void *data,uint32_t length)
 { (void)index;(void)data;(void)length;return -LINUX_ENETDOWN; }
-int net_ipv4_route_lookup(uint32_t destination,uint32_t source,uint32_t scope,struct net_ipv4_path *out)
+int net_ipv4_route_lookup(struct net_namespace *ns, uint32_t destination,uint32_t source,uint32_t scope,struct net_ipv4_path *out)
 {
     if((destination>>24)!=127 || (scope && scope!=1))return -LINUX_ENETUNREACH;
     *out=(struct net_ipv4_path){.source=source?source:0x7f000001u,.destination=destination,
@@ -202,4 +202,4 @@ int main(void)
     puts("PASS IPv6 and IPv4-mapped TCP deferred loopback handshake, accept, payload and FIN");
 }
 
-bool net_interface_is_up(uint32_t index) { return net_interface_is_ready(index); }
+bool net_interface_is_up(struct net_namespace *ns, uint32_t index) { return net_interface_is_ready(NULL, index); }

@@ -127,7 +127,7 @@ static int bind_port(struct udp_socket *s, uint32_t ip, uint16_t port)
     if (s->bound) return -LINUX_EINVAL;
     struct reliefos_net_config config;
     net_get_config(&config);
-    if (ip && !net_interface_for_ipv4(ip)) return -LINUX_EADDRNOTAVAIL;
+    if (ip && !net_interface_for_ipv4(NULL, ip)) return -LINUX_EADDRNOTAVAIL;
     struct task *task = sched_current_task();
     if (port && port < 1024 && !(task_initial_capabilities(task) & (1ULL << CAP_NET_BIND_SERVICE)))
         return -LINUX_EACCES;
@@ -297,7 +297,7 @@ static int udp6_bind(struct udp_socket *s, const struct sockaddr_in6 *address)
     const struct in6_addr *ip = &address->sin6_addr;
     uint32_t scope = net_ipv6_needs_scope_id(ip) ? address->sin6_scope_id : 0;
     if (udp6_mapped(ip) && s->v6only) return -LINUX_EINVAL;
-    if (scope && !net_interface_exists(scope)) return -LINUX_ENODEV;
+    if (scope && !net_interface_exists(NULL, scope)) return -LINUX_ENODEV;
     if (scope && s->ifindex && scope != (uint32_t)s->ifindex)
         return -LINUX_EINVAL;
     if (ip->s6_addr[0] == 0xfe && (ip->s6_addr[1] & 0xc0) == 0x80 && !scope)
@@ -340,8 +340,8 @@ static int udp6_send(struct udp_socket *s, const void *data, uint32_t length,
         if (!s->bound) { int ret = bind_port(s, 0, 0); if (ret) return ret; }
         struct reliefos_net_config config;
         net_get_config(&config);
-        if ((ip >> 24) == 127 || (ip && net_interface_for_ipv4(ip))) {
-            uint32_t local_index = net_interface_for_ipv4(ip);
+        if ((ip >> 24) == 127 || (ip && net_interface_for_ipv4(NULL, ip))) {
+            uint32_t local_index = net_interface_for_ipv4(NULL, ip);
             if (s->ifindex && (uint32_t)s->ifindex != local_index) return -LINUX_ENETUNREACH;
             loopback_bytes += length + 28; ++loopback_packets;
             net_udp_input(s->local ? s->local : ip, ip, s->port, port, data, length, (int)local_index);
@@ -404,8 +404,8 @@ int task_udp_send(struct task_file *file, const void *data, uint32_t length,
     if (!s->bound) { int ret = bind_port(s, 0, 0); if (ret < 0) return ret; }
     struct reliefos_net_config config;
     net_get_config(&config);
-    if ((ip >> 24) == 127 || (ip && net_interface_for_ipv4(ip))) {
-        uint32_t local_index = net_interface_for_ipv4(ip);
+    if ((ip >> 24) == 127 || (ip && net_interface_for_ipv4(NULL, ip))) {
+        uint32_t local_index = net_interface_for_ipv4(NULL, ip);
         if (s->ifindex && (uint32_t)s->ifindex != local_index) return -LINUX_ENETUNREACH;
         loopback_bytes += length + 28;
         ++loopback_packets;
@@ -614,7 +614,7 @@ static int udp6_option(struct udp_socket *s, bool set, uint32_t option,
         case IPV6_V6ONLY: if (s->bound) return -LINUX_EINVAL; s->v6only = value != 0; break;
         case IPV6_UNICAST_HOPS: if (value < -1 || value > 255) return -LINUX_EINVAL; s->unicast_hops = value; break;
         case IPV6_MULTICAST_HOPS: if (value < -1 || value > 255) return -LINUX_EINVAL; s->multicast_hops = value; break;
-        case IPV6_MULTICAST_IF: if (value < 0 || (value && !net_interface_exists((uint32_t)value))) return -LINUX_ENODEV; s->multicast_if = (uint32_t)value; break;
+        case IPV6_MULTICAST_IF: if (value < 0 || (value && !net_interface_exists(NULL, (uint32_t)value))) return -LINUX_ENODEV; s->multicast_if = (uint32_t)value; break;
         case IPV6_MULTICAST_LOOP: if (value != 0 && value != 1) return -LINUX_EINVAL; s->multicast_loop = value != 0; break;
         case IPV6_RECVPKTINFO: s->recv_pktinfo = value != 0; break;
         case IPV6_RECVHOPLIMIT: s->recv_hoplimit = value != 0; break;
@@ -762,10 +762,10 @@ int64_t syscall_udp(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2,
         net_get_config(&config);
         uint32_t local = s->local;
         if (!local && s->connected) {
-            if (net_interface_for_ipv4(s->remote)) local = s->remote;
+            if (net_interface_for_ipv4(NULL, s->remote)) local = s->remote;
             else {
                 struct net_ipv4_path path;
-                if (!net_ipv4_route_lookup(s->remote, 0, (uint32_t)s->ifindex, &path)) local = path.source;
+                if (!net_ipv4_route_lookup(NULL, s->remote, 0, (uint32_t)s->ifindex, &path)) local = path.source;
             }
         }
         return export_address(a1, a2, number == __NR_getsockname ? local : s->remote,
@@ -784,7 +784,7 @@ int64_t syscall_udp(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2,
         if ((int32_t)length < 0) return -LINUX_EINVAL;
         if (a2 == SO_BINDTODEVICE) {
             uint32_t index = (uint32_t)s->ifindex;
-            int result = net_interface_device_option(set, a3, a4, &index);
+            int result = net_interface_device_option(NULL, set, a3, a4, &index);
             if (!result && set) s->ifindex = (int)index;
             return result;
         }

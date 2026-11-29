@@ -261,9 +261,9 @@ int task_packet_send(struct task_file *file, const void *data, uint32_t length,
         __builtin_memcpy(&to, (void *)(uintptr_t)address, sizeof(to));
         if (to.sll_family != AF_PACKET) return -LINUX_EINVAL;
     }
-    if (to.sll_ifindex <= 0 || !net_interface_exists((uint32_t)to.sll_ifindex)) return -LINUX_ENXIO;
+    if (to.sll_ifindex <= 0 || !net_interface_exists(NULL, (uint32_t)to.sll_ifindex)) return -LINUX_ENXIO;
     if (to.sll_ifindex == 1) return -LINUX_EOPNOTSUPP;
-    if (!net_interface_is_ready((uint32_t)to.sll_ifindex)) return -LINUX_ENETDOWN;
+    if (!net_interface_is_ready(NULL, (uint32_t)to.sll_ifindex)) return -LINUX_ENETDOWN;
     uint8_t frame[1514];
     uint32_t total = length;
     if (s->type == SOCK_DGRAM) {
@@ -476,7 +476,7 @@ static int packet6_option(struct packet_socket *s, bool set, uint32_t level, uin
             s->checksum_offset = value < 0 ? -1 : value; break;
         case IPV6_UNICAST_HOPS: if (value < -1 || value > 255) return -LINUX_EINVAL; s->unicast_hops = value; break;
         case IPV6_MULTICAST_HOPS: if (value < -1 || value > 255) return -LINUX_EINVAL; s->multicast_hops = value; break;
-        case IPV6_MULTICAST_IF: if (value < 0 || (value && !net_interface_exists((uint32_t)value))) return -LINUX_ENODEV; s->multicast_if = (uint32_t)value; break;
+        case IPV6_MULTICAST_IF: if (value < 0 || (value && !net_interface_exists(NULL, (uint32_t)value))) return -LINUX_ENODEV; s->multicast_if = (uint32_t)value; break;
         case IPV6_MULTICAST_LOOP: if (value != 0 && value != 1) return -LINUX_EINVAL; s->multicast_loop = value != 0; break;
         case IPV6_RECVPKTINFO: s->recv_pktinfo = value != 0; break;
         case IPV6_RECVHOPLIMIT: s->recv_hoplimit = value != 0; break;
@@ -586,7 +586,7 @@ int64_t syscall_packet(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2,
         a1 == SOL_SOCKET && a2 == SO_BINDTODEVICE) {
         uint32_t index = (uint32_t)s->ifindex;
         bool set = number == __NR_setsockopt;
-        int result = net_interface_device_option(set, a3, a4, &index);
+        int result = net_interface_device_option(NULL, set, a3, a4, &index);
         if (!result && set) s->ifindex = (int)index;
         return result;
     }
@@ -600,7 +600,7 @@ int64_t syscall_packet(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2,
             __builtin_memcpy(&address, (void *)(uintptr_t)a1, sizeof(address));
             if (address.sll_family != AF_PACKET) return -LINUX_EINVAL;
             if (address.sll_ifindex < 0 || (address.sll_ifindex &&
-                !net_interface_exists((uint32_t)address.sll_ifindex))) return -LINUX_ENODEV;
+                !net_interface_exists(NULL, (uint32_t)address.sll_ifindex))) return -LINUX_ENODEV;
             s->ifindex = address.sll_ifindex;
             s->protocol = address.sll_protocol;
         } else if (s->domain == AF_INET6) {
@@ -609,7 +609,7 @@ int64_t syscall_packet(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2,
             if (ret < 0) return ret;
             if (number == __NR_bind && !net_ipv6_needs_scope_id(&address.sin6_addr))
                 address.sin6_scope_id = 0;
-            if (address.sin6_scope_id && !net_interface_exists(address.sin6_scope_id)) return -LINUX_ENODEV;
+            if (address.sin6_scope_id && !net_interface_exists(NULL, address.sin6_scope_id)) return -LINUX_ENODEV;
             if (address.sin6_scope_id && s->ifindex && address.sin6_scope_id != (uint32_t)s->ifindex)
                 return -LINUX_EINVAL;
             if (number == __NR_connect) {
@@ -643,7 +643,7 @@ int64_t syscall_packet(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2,
             if (address.sin_family != AF_INET) return -LINUX_EAFNOSUPPORT;
             if (number == __NR_connect) s->remote_ip = address.sin_addr.s_addr;
             else {
-                if (address.sin_addr.s_addr && !net_interface_for_ipv4(__builtin_bswap32(address.sin_addr.s_addr)))
+                if (address.sin_addr.s_addr && !net_interface_for_ipv4(NULL, __builtin_bswap32(address.sin_addr.s_addr)))
                     return -LINUX_EADDRNOTAVAIL;
                 s->local_ip = address.sin_addr.s_addr;
             }

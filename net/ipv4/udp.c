@@ -45,7 +45,7 @@ int net_send_udp_to_mac_on(uint32_t ifindex, const uint8_t *dst_mac, uint32_t sr
     net_put_u16(udp + 4, udp_len);
     net_put_u16(udp + 6, 0);
     net_memcpy(udp + 8, payload, payload_len);
-    return net_interface_is_ready(ifindex) ? netdev_send(ifindex, frame, 42u + payload_len) : -LINUX_ENETDOWN;
+    return net_interface_is_ready(NULL, ifindex) ? netdev_send(ifindex, frame, 42u + payload_len) : -LINUX_ENETDOWN;
 }
 
 /**
@@ -119,10 +119,10 @@ int net_ipv4_send_udp_on(uint32_t ifindex, uint32_t source, uint32_t destination
 {
     if (length > 1472 || (length && !data)) return -LINUX_EMSGSIZE;
     struct net_ipv4_path path;
-    int result = net_ipv4_route_lookup(destination, source, ifindex, &path);
+    int result = net_ipv4_route_lookup(NULL, destination, source, ifindex, &path);
     if (result < 0) return result;
     uint8_t mac[6];
-    struct net_interface *interface = net_interface_get(path.ifindex);
+    struct net_interface *interface = net_interface_get(NULL, path.ifindex);
     if (destination == UINT32_MAX || (interface && destination == interface->broadcast))
         net_memcpy(mac, net_broadcast_mac, 6);
     else if (net_resolve_mac_on(path.ifindex, path.next_hop, 1000, mac) < 0)
@@ -150,7 +150,7 @@ int net_send_udp_to_mac(const uint8_t *mac, uint32_t source, uint32_t destinatio
     uint16_t source_port, uint16_t destination_port, const uint8_t *data, uint32_t length)
 {
     struct net_ipv4_path path;
-    int result = net_ipv4_route_lookup(destination, source, 0, &path);
+    int result = net_ipv4_route_lookup(NULL, destination, source, 0, &path);
     if (result < 0) return result;
     return net_send_udp_to_mac_on(path.ifindex, mac, source, destination,
                                   source_port, destination_port, data, length);

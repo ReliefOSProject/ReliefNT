@@ -237,7 +237,7 @@ int main(void)
     return ipv4_udp_regression_main();
 }
 
-bool net_interface_is_ready(uint32_t index) { return index >= 1 && index <= 3; }
+bool net_interface_is_ready(struct net_namespace *ns, uint32_t index) { return index >= 1 && index <= 3; }
 const uint8_t *netdev_mac(uint32_t index) { (void)index; return e1000_mac(); }
 int netdev_send(uint32_t index, const void *frame, uint32_t length)
 { (void)index; return e1000_send(frame, length); }

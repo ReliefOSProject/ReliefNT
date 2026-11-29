@@ -18,7 +18,7 @@ uint32_t netdev_rx_take(uint32_t after)
 }
 void netdev_rx_notify(uint32_t id) { assert(id>=2 && id<=3); pending[id-2]=1; }
 uint32_t netdev_next(uint32_t after) { return after<2 ? 2 : after==2 ? 3 : 0; }
-bool net_interface_is_up(uint32_t id) { return id>=2 && id<=3 && !down; }
+bool net_interface_is_up(struct net_namespace *ns, uint32_t id) { return id>=2 && id<=3 && !down; }
 int netdev_poll(uint32_t id,void *frame,uint32_t capacity,uint32_t *length)
 {
     assert(id>=2 && id<=3 && capacity>=64); ++attempts; *length=0;

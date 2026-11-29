@@ -42,13 +42,13 @@ int e1000_send(const void *p, uint32_t n) { assert(n <= sizeof(sent)); memcpy(se
 int net_get_config(struct reliefos_net_config *c) { *c=(struct reliefos_net_config){0}; return 0; }
 int net_ipv4_send_raw(uint32_t d, uint32_t s, uint8_t p, bool h, const void *b, uint32_t n)
 { (void)d; (void)s; (void)p; (void)h; (void)b; return n; }
-bool net_interface_exists(uint32_t index) { return index >= 1 && index <= 3; }
-bool net_interface_is_ready(uint32_t index) { return index >= 2 && index <= 3; }
-uint32_t net_interface_index(const char *name)
+bool net_interface_exists(struct net_namespace *ns, uint32_t index) { return index >= 1 && index <= 3; }
+bool net_interface_is_ready(struct net_namespace *ns, uint32_t index) { return index >= 2 && index <= 3; }
+uint32_t net_interface_index(struct net_namespace *ns, const char *name)
 { return !strcmp(name,"lo") ? 1 : !strcmp(name,"eth0") ? 2 : !strcmp(name,"eth1") ? 3 : 0; }
-bool net_interface_name(uint32_t index, char out[16])
-{ if (!net_interface_exists(index)) return false; strcpy(out,index == 1 ? "lo" : index == 2 ? "eth0" : "eth1"); return true; }
-uint32_t net_interface_for_ipv4(uint32_t ip) { return (ip >> 24) == 127 ? 1 : 0; }
+bool net_interface_name(struct net_namespace *ns, uint32_t index, char out[16])
+{ if (!net_interface_exists(NULL, index)) return false; strcpy(out,index == 1 ? "lo" : index == 2 ? "eth0" : "eth1"); return true; }
+uint32_t net_interface_for_ipv4(struct net_namespace *ns, uint32_t ip) { return (ip >> 24) == 127 ? 1 : 0; }
 uint32_t netdev_next(uint32_t after) { return after < 2 ? 2 : after == 2 ? 3 : 0; }
 const uint8_t *netdev_mac(uint32_t index)
 { static const uint8_t macs[2][6] = {{2,3,4,5,6,7},{2,3,4,5,6,8}}; return macs[index == 3]; }
