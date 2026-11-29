@@ -72,15 +72,8 @@ msgstr ""
 "including unknown upper bits in the 64-bit argument, return ``EINVAL`` "
 "without applying any part of the request."
 
-msgid ""
-"``clone()`` 和 ``clone3()`` 的 ``CLONE_NEWNS`` 只为子任务复制挂载树，不能与 ``CLONE_FS`` "
-"同用，否则返回 ``EINVAL``。上述创建挂载命名空间的操作均要求 有效的 ``CAP_SYS_ADMIN``，没有该能力时返回 "
-"``EPERM``。"
-msgstr ""
-"With ``CLONE_NEWNS``, ``clone()`` and ``clone3()`` copy the mount tree "
-"only for the child. Combining it with ``CLONE_FS`` returns ``EINVAL``. "
-"Creating a mount namespace with any of these calls requires effective "
-"``CAP_SYS_ADMIN``; without it the call returns ``EPERM``."
+msgid "``clone()`` 和 ``clone3()`` 的 ``CLONE_NEWNS`` 只为子任务复制挂载树，不能与 ``CLONE_FS`` 同用，否则返回 ``EINVAL``。上述创建挂载命名空间的操作均要求 初始用户空间中有效的 ``CAP_SYS_ADMIN``，没有该能力时返回 ``EPERM``。"
+msgstr "With ``CLONE_NEWNS``, ``clone()`` and ``clone3()`` copy the mount tree only for the child. Combining it with ``CLONE_FS`` returns ``EINVAL``. Creating a mount namespace with any of these calls requires effective ``CAP_SYS_ADMIN`` in the initial user namespace. Missing authority returns ``EPERM``."
 
 msgid ""
 "新旧挂载树共享文件内容。root 和 cwd 保留原目录身份，既有打开文件不会被重新 绑定。共享挂载仍可传播事件；可用 ``MS_REC | "
@@ -404,3 +397,15 @@ msgstr "On success, ``statx()`` reports support for ``STATX_ATTR_MOUNT_ROOT`` in
 
 msgid "实际路径有挂载 ID 时，``statx()`` 在 ``stx_mask`` 中设置 ``STATX_MNT_ID``， 并在 ``stx_mnt_id`` 中返回与 ``/proc/self/mountinfo`` 一致的 ID，即使请求掩码 未指定该位。同一 inode 经不同挂载访问时可得到不同 ID。只有合成元数据、没有 实际挂载路径的对象不报告 ID。不支持 ``STATX_MNT_ID_UNIQUE``，不会将旧式 ID 标记为唯一 ID。输出页争用后重试时沿用同一份已完成的 inode 元数据、ID 和属性。"
 msgstr "If the actual path has a mount ID, ``statx()`` sets ``STATX_MNT_ID`` in ``stx_mask`` and returns the ID matching ``/proc/self/mountinfo`` in ``stx_mnt_id``, even if the request mask omits the bit. The same inode can have different IDs when accessed through different mounts. Objects with only synthetic metadata and no actual mount path do not report an ID. ``STATX_MNT_ID_UNIQUE`` is unsupported; legacy IDs are not marked as unique. A retry after output-page contention uses the same completed inode metadata, ID and attributes."
+
+msgid "创建用户命名空间"
+msgstr "Creating user namespaces"
+
+msgid "``clone()`` 和 ``clone3()`` 的 ``CLONE_NEWUSER`` 为子任务建立独立用户空间， 不能与 ``CLONE_FS`` 或 ``CLONE_THREAD`` 组合。``unshare(CLONE_NEWUSER)`` 在当前任务建立用户空间并隐含取消文件系统状态共享；允许同时指定 ``CLONE_FS`` 或 ``CLONE_THREAD``，活动多线程组返回 ``EINVAL``。"
+msgstr "``CLONE_NEWUSER`` in ``clone()`` and ``clone3()`` creates a separate user namespace for the child. Combining it with ``CLONE_FS`` or ``CLONE_THREAD`` returns ``EINVAL``. ``unshare(CLONE_NEWUSER)`` creates a user namespace for the caller and implicitly separates filesystem state. Explicit ``CLONE_FS`` or ``CLONE_THREAD`` is accepted. A live multithreaded group returns ``EINVAL``."
+
+msgid "创建者的有效 UID 和 GID 必须在其当前用户空间有映射，真实 root 必须等于当前 挂载树的根，否则返回 ``EPERM``。最多嵌套 32 层，超过时返回 ``ENOSPC``。 新空间初始 UID/GID 映射为空，通过 :doc:`procfs` 的映射文件建立映射。"
+msgstr "The creator effective UID and GID must be mapped in its current user namespace, and its actual root must equal the mount tree root. Otherwise creation returns ``EPERM``. Nesting is limited to 32 levels, with ``ENOSPC`` beyond that limit. New UID/GID maps are empty and can be populated through the mapping files described in :doc:`procfs`."
+
+msgid "内部 UID/GID、补充组和 no_new_privs 保留。新空间内 permitted、effective 和 bounding 能力集包含全部已支持能力，inheritable、ambient 和 securebits 清零。 能力按空间作用域检查，新空间内能力作用于本空间及后代。unshare 保留 dumpability 与父死亡信号。准备失败保留原凭据、文件系统共享状态及进程发布状态。 用户空间与挂载树组合创建仍要求创建前具备初始用户空间的 ``CAP_SYS_ADMIN``。"
+msgstr "Internal UID/GID values, supplementary groups and no_new_privs are retained. In the new namespace, permitted, effective and bounding sets contain every supported capability. Inheritable, ambient and securebits are cleared. Capability checks use namespace scope, and new authority applies to the namespace and its descendants. Unshare preserves dumpability and the parent-death signal. Preparation failure preserves credentials, filesystem sharing and process publication state. Combined user and mount namespace creation still requires initial-user-namespace ``CAP_SYS_ADMIN`` before creation."

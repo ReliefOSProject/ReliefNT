@@ -124,6 +124,35 @@ void user_namespace_file_close(struct user_namespace_file *file);
  */
 int user_namespace_create(const struct task *creator, struct user_namespace **out);
 
+/** @brief Prepare a syscall-created scope after mapping and chroot admission.
+ * @param task Execution-owned creator with retained filesystem paths, required.
+ * @param out Required empty output receiving one owned namespace reference.
+ * @return Zero, -EPERM for unmapped effective IDs or a restricted root, or a
+ * namespace/path allocation error. No task state is changed. May call VFS,
+ * so the caller must not hold scheduler_lock.
+ */
+int sched_task_user_namespace_create(const struct task *task, struct user_namespace **out);
+
+/** @brief Consume a validated scope and reset namespace-local authority.
+ * @param task Execution-owned caller or unpublished child, required.
+ * @param ns Owned target reference, NULL for the initial namespace.
+ * Resets securebits, inheritable and ambient capabilities, and grants all
+ * supported permitted/effective/bounding capabilities in the target scope.
+ * Stored IDs, groups and no_new_privs survive. Scope-aware capability gains
+ * reset dumpability and the parent-death signal before publication. No
+ * allocation or user access. Releases the task's former namespace reference.
+ */
+void sched_task_user_namespace_install(struct task *task, struct user_namespace *ns);
+
+/** @brief Atomically create a user scope and separate the caller's FS state.
+ * @param task Current execution-owned task, required.
+ * @param new_mount_namespace Also snapshot the graph after caller authorization.
+ * @return Zero, -EINVAL for a live thread group, or a preparation error.
+ * Preparation runs outside scheduler_lock. Failures preserve credentials,
+ * root/cwd/umask sharing, namespace references and publication state.
+ */
+int sched_task_user_namespace_unshare(struct task *task, bool new_mount_namespace);
+
 /** @brief Retain an existing namespace or the permanent initial scope.
  * @param ns Borrowed live namespace, nullable for the initial namespace.
  * @return The same pointer with one additional owned reference when non-NULL.

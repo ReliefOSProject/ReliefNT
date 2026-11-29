@@ -60,10 +60,28 @@ fork、vfork、clone 复制调用任务的选择，exec 保留选择。已经存
 
 ``clone()`` 和 ``clone3()`` 的 ``CLONE_NEWNS`` 只为子任务复制挂载树，不能与
 ``CLONE_FS`` 同用，否则返回 ``EINVAL``。上述创建挂载命名空间的操作均要求
-有效的 ``CAP_SYS_ADMIN``，没有该能力时返回 ``EPERM``。
+初始用户空间中有效的 ``CAP_SYS_ADMIN``，没有该能力时返回 ``EPERM``。
 
 新旧挂载树共享文件内容。root 和 cwd 保留原目录身份，既有打开文件不会被重新
 绑定。共享挂载仍可传播事件；可用 ``MS_REC | MS_PRIVATE`` 使子树停止传播。
+
+创建用户命名空间
+================
+
+``clone()`` 和 ``clone3()`` 的 ``CLONE_NEWUSER`` 为子任务建立独立用户空间，
+不能与 ``CLONE_FS`` 或 ``CLONE_THREAD`` 组合。``unshare(CLONE_NEWUSER)``
+在当前任务建立用户空间并隐含取消文件系统状态共享；允许同时指定 ``CLONE_FS``
+或 ``CLONE_THREAD``，活动多线程组返回 ``EINVAL``。
+
+创建者的有效 UID 和 GID 必须在其当前用户空间有映射，真实 root 必须等于当前
+挂载树的根，否则返回 ``EPERM``。最多嵌套 32 层，超过时返回 ``ENOSPC``。
+新空间初始 UID/GID 映射为空，通过 :doc:`procfs` 的映射文件建立映射。
+
+内部 UID/GID、补充组和 no_new_privs 保留。新空间内 permitted、effective 和
+bounding 能力集包含全部已支持能力，inheritable、ambient 和 securebits 清零。
+能力按空间作用域检查，新空间内能力作用于本空间及后代。unshare 保留 dumpability
+与父死亡信号。准备失败保留原凭据、文件系统共享状态及进程发布状态。
+用户空间与挂载树组合创建仍要求创建前具备初始用户空间的 ``CAP_SYS_ADMIN``。
 
 加入挂载命名空间
 ================

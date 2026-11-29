@@ -28,12 +28,17 @@ int task_fd_descriptor_flags(struct task *task, int fd)
 }
 
 static int mount_budget = -1;
+static int user_namespace_budget = -1;
 static unsigned mount_allocations, charges;
 static const struct task *unpublished_child;
 
 /** @brief Fail the second snapshot attachment, after staging the first one. */
 bool namespace_heap_admit(uint64_t size)
 {
+    if (size == sizeof(struct user_namespace) && user_namespace_budget >= 0) {
+        assert(!scheduler_lock.state);
+        return user_namespace_budget-- > 0;
+    }
     if (size != sizeof(struct vfs_mount) || mount_budget < 0) return true;
     assert(!scheduler_lock.state && unpublished_child && !unpublished_child->pid);
     ++mount_allocations;
@@ -212,6 +217,129 @@ static void check_setns(struct task *task)
     puts("PASS mount namespace FD admission, covered root and lifetime");
 }
 
+/** @brief Publish one real proc-style namespace mapping or setgroups policy. */
+static void write_user_control(struct task *writer, struct user_namespace *target,
+                               enum user_namespace_file_kind kind, const char *value)
+{
+    struct user_namespace_file file;
+    uint32_t written;
+    assert(!user_namespace_file_open(target, writer, kind, true, &file));
+    assert(!user_namespace_file_write(&file, writer, 0, value, strlen(value), &written));
+    assert(written == strlen(value));
+    user_namespace_file_close(&file);
+}
+
+/** @brief Check full local authority without changing stored global identities. */
+static void assert_user_scope(const struct task *task, const struct user_namespace *parent)
+{
+    const uint64_t capabilities = (UINT64_C(1) << (CAP_LAST_CAP + 1)) - 1;
+    assert(task->user_ns && task->user_ns->parent == parent && task->user_ns->owner == 1000);
+    assert(task->uid == 1000 && task->euid == 1000 && task->suid == 1000 && task->fsuid == 1000);
+    assert(task->gid == 100 && task->egid == 100 && task->sgid == 100 && task->fsgid == 100);
+    assert(task->cap_effective == capabilities && task->cap_permitted == capabilities);
+    assert(task->cap_bset == capabilities && !task->cap_inheritable && !task->cap_ambient);
+    assert(!task->securebits && !task_initial_capabilities(task));
+    assert(task_ns_capable(task, task->user_ns, CAP_SYS_ADMIN));
+    assert(!task_ns_capable(task, NULL, CAP_SYS_ADMIN));
+    assert(user_namespace_id_from_kernel_munged(task->user_ns, false, 1000) == 65534);
+}
+
+/** @brief Exercise clone, clone3 and unshare user scopes, admission and rollback. */
+static void check_user_namespaces(struct task *parent, struct task *child,
+                                  struct clone_operands *user)
+{
+    assert(!sched_clone_validate_flags(CLONE_NEWUSER, 0));
+    parent->uid = parent->euid = parent->suid = parent->fsuid = 1000;
+    parent->gid = parent->egid = parent->sgid = parent->fsgid = 100;
+    parent->cap_effective = 0;
+    parent->cap_permitted = parent->cap_inheritable = parent->cap_bset = parent->cap_ambient = 4;
+    parent->securebits = 0xff;
+    parent->pdeath_signal = 10;
+    sched_task_mm(parent)->nondumpable = false;
+    parent->groups = kernel_malloc(sizeof(*parent->groups) + sizeof(uint32_t));
+    assert(parent->groups);
+    *parent->groups = (struct task_groups){.references = 1, .count = 1};
+    parent->groups->ids[0] = 200;
+    struct vfs_namespace *mount_ns = sched_task_namespace(parent);
+    struct vfs_path root = sched_task_paths(parent)->root, cwd = sched_task_paths(parent)->cwd;
+    for (unsigned versioned = 0; versioned < 2; ++versioned) {
+        assert(clone_namespace(parent, user, versioned, CLONE_NEWUSER | CLONE_FS) == -LINUX_EINVAL);
+        assert(sched_clone_validate_flags(CLONE_NEWUSER | CLONE_THREAD | CLONE_SIGHAND | CLONE_VM, 0)
+               == -LINUX_EINVAL);
+        uint64_t created = proc_created;
+        unsigned old_charges = charges, pages = live_pages();
+        uint64_t flags = CLONE_NEWUSER | CLONE_PARENT_SETTID | CLONE_CHILD_SETTID;
+        user->parent_tid = user->child_tid = 0x44444444;
+        user_namespace_budget = 0;
+        assert(clone_namespace(parent, user, versioned, flags) == -LINUX_ENOMEM);
+        user_namespace_budget = -1;
+        assert(!child->pid && !child->user_ns && proc_created == created && charges == old_charges);
+        assert(user->parent_tid == 0x44444444 && user->child_tid == 0x44444444);
+        shm_physical_budget = 0;
+        assert(clone_namespace(parent, user, versioned, flags) == -LINUX_ENOMEM);
+        shm_physical_budget = -1;
+        assert(!child->pid && !child->user_ns && proc_created == created && charges == old_charges);
+        assert(user->parent_tid == 0x44444444 && user->child_tid == 0x44444444);
+        assert(live_pages() == pages && parent->groups->references == 1);
+
+        int64_t pid = clone_namespace(parent, user, versioned, flags);
+        assert(pid > 0 && child->pid == (uint32_t)pid && user->parent_tid == (uint32_t)pid);
+        assert_user_scope(child, NULL);
+        assert(!parent->user_ns && !parent->cap_effective && parent->cap_bset == 4);
+        assert(parent->securebits == 0xff && parent->pdeath_signal == 10);
+        assert(!sched_task_mm(parent)->nondumpable && !sched_task_mm(child)->nondumpable);
+        assert(!child->pdeath_signal && child->groups == parent->groups && parent->groups->references == 2);
+        assert(sched_task_namespace(child) == mount_ns);
+        assert(vfs_path_equal(&sched_task_paths(child)->root, &root));
+        assert(vfs_path_equal(&sched_task_paths(child)->cwd, &cwd));
+        write_user_control(parent, child->user_ns, USER_NAMESPACE_UID_MAP, "0 1000 1\n");
+        write_user_control(parent, child->user_ns, USER_NAMESPACE_SETGROUPS, "deny\n");
+        write_user_control(parent, child->user_ns, USER_NAMESPACE_GID_MAP, "0 100 1\n");
+        assert(user_namespace_id_to_kernel(child->user_ns, false, 0) == 1000);
+        assert(user_namespace_id_to_kernel(child->user_ns, true, 0) == 100);
+        retire_child(child);
+        assert(parent->groups->references == 1 && live_pages() == pages);
+    }
+
+    /* NEWUSER implies FS separation, but a live thread still prevents unshare. */
+    assert(!task_promote_shared(parent, CLONE_FS));
+    child->pid = 900;
+    child->tgid = parent->tgid;
+    child->state = TASK_READY;
+    assert(syscall_unshare(parent, CLONE_NEWUSER) == -LINUX_EINVAL);
+    child->pid = 0;
+    child->state = TASK_EXITED;
+    struct task sibling = {.shared_fs = parent->shared_fs};
+    ++sibling.shared_fs->references;
+    user_namespace_budget = 0;
+    assert(syscall_unshare(parent, CLONE_NEWUSER | CLONE_FS) == -LINUX_ENOMEM);
+    user_namespace_budget = -1;
+    assert(!parent->user_ns && parent->shared_fs == sibling.shared_fs);
+    assert(parent->shared_fs->references == 2 && parent->securebits == 0xff);
+    assert(parent->pdeath_signal == 10 && !sched_task_mm(parent)->nondumpable);
+    assert(!syscall_unshare(parent, CLONE_NEWUSER));
+    assert_user_scope(parent, NULL);
+    assert(!parent->shared_fs && sibling.shared_fs->references == 1);
+    assert(parent->pdeath_signal == 10 && !sched_task_mm(parent)->nondumpable);
+    assert(sched_task_namespace(parent) == mount_ns && sched_task_namespace(&sibling) == mount_ns);
+    assert(vfs_path_equal(&parent->fs_paths.root, &root) && vfs_path_equal(&parent->fs_paths.cwd, &cwd));
+    struct user_namespace *scope = parent->user_ns;
+    assert(syscall_unshare(parent, CLONE_NEWUSER) == -LINUX_EPERM);
+    assert(parent->user_ns == scope && scope->references == 1);
+    write_user_control(parent, scope, USER_NAMESPACE_UID_MAP, "0 1000 1\n");
+    assert(syscall_unshare(parent, CLONE_NEWUSER) == -LINUX_EPERM);
+    write_user_control(parent, scope, USER_NAMESPACE_SETGROUPS, "deny\n");
+    write_user_control(parent, scope, USER_NAMESPACE_GID_MAP, "0 100 1\n");
+    assert(!syscall_unshare(parent, CLONE_NEWUSER | CLONE_THREAD));
+    assert_user_scope(parent, scope);
+    assert(scope->references == 1 && parent->user_ns->setgroups_denied);
+    user_namespace_put(parent->user_ns);
+    parent->user_ns = NULL;
+    sched_task_fs_release(&sibling);
+    task_groups_release(parent);
+    puts("PASS user namespace clone/clone3/unshare, local capabilities and atomic rollback");
+}
+
 int main(void)
 {
     struct sched_task_object parent_object = {0}, child_object = {0};
@@ -319,8 +447,12 @@ int main(void)
     }
     parent->user_ns = NULL;
     user_namespace_put(user_scope);
+    for (unsigned versioned = 0; versioned < 2; ++versioned)
+        assert(clone_namespace(parent, user, versioned, CLONE_NEWUSER) == -LINUX_EPERM);
+    assert(syscall_unshare(parent, CLONE_NEWUSER) == -LINUX_EPERM);
     check_unshare(parent, child);
     check_setns(parent);
+    check_user_namespaces(parent, child, user);
     sched_task_fs_release(parent);
     vfs_reclaim_mounts(16);
     assert(!vfs_namespace_destroy(&ns) && !fs_backend_pins);

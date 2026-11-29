@@ -1,0 +1,64 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+#include "internal.h"
+
+/** @copydoc sched_task_user_namespace_create */
+int sched_task_user_namespace_create(const struct task *task, struct user_namespace **out)
+{
+    if (!out) return -LINUX_EINVAL;
+    *out = NULL;
+    if (!task) return -LINUX_EINVAL;
+    if (user_namespace_id_from_kernel(task->user_ns, false, task->euid) == UINT32_MAX ||
+        user_namespace_id_from_kernel(task->user_ns, true, task->egid) == UINT32_MAX)
+        return -LINUX_EPERM;
+
+    struct vfs_path root = {0};
+    int rc = vfs_namespace_root(sched_task_namespace(task), &root);
+    if (rc) return rc;
+    bool chrooted = !vfs_path_equal(&root, &sched_task_paths(task)->root);
+    vfs_path_put(&root);
+    if (chrooted) return -LINUX_EPERM;
+    return user_namespace_create(task, out);
+}
+
+/** @copydoc sched_task_user_namespace_install */
+void sched_task_user_namespace_install(struct task *task, struct user_namespace *ns)
+{
+    const uint64_t capabilities = (UINT64_C(1) << (CAP_LAST_CAP + 1)) - 1;
+    struct user_namespace *old = task->user_ns;
+    bool subset = old == ns && !(capabilities & ~task->cap_permitted);
+    for (const struct user_namespace *scope = ns; scope; scope = scope->parent) {
+        if (scope->parent == old && scope->owner == task->euid) {
+            subset = true;
+            break;
+        }
+    }
+    if (!subset) {
+        sched_task_mm(task)->nondumpable = true;
+        task->pdeath_signal = 0;
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+    }
+    task->user_ns = ns;
+    task->securebits = 0;
+    task->cap_inheritable = 0;
+    task->cap_ambient = 0;
+    task->cap_permitted = capabilities;
+    task->cap_effective = capabilities;
+    task->cap_bset = capabilities;
+    user_namespace_put(old);
+}
+
+/** @copydoc sched_task_user_namespace_unshare */
+int sched_task_user_namespace_unshare(struct task *task, bool new_mount_namespace)
+{
+    if (thread_group_pending(sched_task_tgid(task), task)) return -LINUX_EINVAL;
+    struct user_namespace *ns = NULL;
+    int rc = sched_task_user_namespace_create(task, &ns);
+    if (rc) return rc;
+    rc = sched_task_fs_unshare(task, new_mount_namespace);
+    if (rc) {
+        user_namespace_put(ns);
+        return rc;
+    }
+    sched_task_user_namespace_install(task, ns);
+    return 0;
+}
