@@ -34,6 +34,7 @@
 #define PROCFS_CONTENT_MAX 1024u
 #define PROCFS_RANDOM_DIR "/proc/sys/kernel/random"
 #define PROCFS_BOOT_ID PROCFS_RANDOM_DIR "/boot_id"
+#define PROCFS_UUID PROCFS_RANDOM_DIR "/uuid"
 
 static int proc_text_eq(const char *a, const char *b)
 {
@@ -336,39 +337,43 @@ static int proc_fill_content(const char *path, char *buffer, uint32_t capacity)
 }
 
 /**
- * @brief Read one slice of the boot-wide UUID v4, shared by all proc mounts.
+ * @brief Read one slice of a UUID v4 from the kernel random source.
+ * @param boot_scoped Reuse the boot-wide ID instead of generating a new UUID for this read.
  * @param offset Byte position including the final newline.
  * @param buffer Kernel destination; may be NULL only if length is zero.
  * @param length Writable byte capacity.
  * @param out_read Optional byte count, already cleared by proc_read.
- * @return Zero or a negative entropy-source error. The first successful
+ * @return Zero or a negative entropy-source error. For boot_id the first successful
  * nonempty read publishes the ID under an IRQ-safe lock for the rest of the boot.
  */
-static int proc_boot_id_read(uint64_t offset, void *buffer, uint32_t length,
-                             uint32_t *out_read)
+static int proc_uuid_read(bool boot_scoped, uint64_t offset, void *buffer, uint32_t length,
+                          uint32_t *out_read)
 {
-    enum { boot_id_text_length = sizeof("00000000-0000-0000-0000-000000000000\n") - 1 };
+    enum { uuid_text_length = sizeof("00000000-0000-0000-0000-000000000000\n") - 1 };
     static struct kernel_spinlock lock = KERNEL_SPINLOCK_INIT;
     static uint8_t boot_id[16];
     static bool ready;
     uint8_t bytes[sizeof(boot_id)];
-    uint64_t flags;
-    int rc = 0;
+    int rc;
 
-    if (!length || offset >= boot_id_text_length) return 0;
-    kernel_spin_lock_irqsave(&lock, &flags);
-    if (!ready) {
-        rc = kernel_random_fill(boot_id, sizeof(boot_id));
-        if (!rc) {
-            boot_id[6] = (boot_id[6] & 0x0f) | 0x40; /* Version 4. */
-            boot_id[8] = (boot_id[8] & 0x3f) | 0x80; /* RFC UUID variant. */
-            ready = true;
+    if (!length || offset >= uuid_text_length) return 0;
+    if (boot_scoped) {
+        uint64_t flags;
+        rc = 0;
+        kernel_spin_lock_irqsave(&lock, &flags);
+        if (!ready) {
+            rc = kernel_random_fill(boot_id, sizeof(boot_id));
+            ready = !rc;
         }
+        if (!rc) __builtin_memcpy(bytes, boot_id, sizeof(bytes));
+        kernel_spin_unlock_irqrestore(&lock, flags);
+    } else {
+        rc = kernel_random_fill(bytes, sizeof(bytes));
     }
-    if (!rc) __builtin_memcpy(bytes, boot_id, sizeof(bytes));
-    kernel_spin_unlock_irqrestore(&lock, flags);
     if (rc) return rc;
 
+    bytes[6] = (bytes[6] & 0x0f) | 0x40; /* Version 4. */
+    bytes[8] = (bytes[8] & 0x3f) | 0x80; /* RFC UUID variant. */
     struct text_stream stream = {.offset = offset, .buffer = buffer, .capacity = length};
     for (unsigned i = 0; i < sizeof(bytes); ++i) {
         if (i == 4 || i == 6 || i == 8 || i == 10) text_string(&stream, "-");
@@ -987,7 +992,8 @@ int proc_lookup(const char *path, struct storage_node *out)
     }
 #endif
     if (proc_memory_is_file(path) || proc_mount_view(path,NULL) ||
-        proc_text_eq(path, PROCFS_BOOT_ID) || proc_text_eq(path,"/proc/cpuinfo") ||
+        proc_text_eq(path, PROCFS_BOOT_ID) || proc_text_eq(path, PROCFS_UUID) ||
+        proc_text_eq(path,"/proc/cpuinfo") ||
         proc_text_eq(path,"/proc/leonos-drivers")) {
         if (out) *out = (struct storage_node){
             .type = RELIEFOS_FS_TYPE_FILE, .flags = STORAGE_NODE_FLAG_PROC,
@@ -1102,7 +1108,8 @@ int proc_lookup(const char *path, struct storage_node *out)
  * @return Zero or negative errno, preserving backend failures. Execution-owned;
  * retains no caller memory and live generated views can change between reads.
  * A cgroup membership record reflects a single locked ancestry snapshot;
- * boot_id remains fixed throughout the boot. */
+ * boot_id remains fixed throughout the boot, whereas each in-range nonempty
+ * random/uuid read generates a new UUID before slicing at the requested offset. */
 int proc_read(const char *path, uint64_t offset, void *buffer, uint32_t length,
               uint32_t *out_read)
 {
@@ -1111,7 +1118,9 @@ int proc_read(const char *path, uint64_t offset, void *buffer, uint32_t length,
     if (!path || (!buffer && length))
         return -RELIEFOS_EINVAL;
     if (proc_text_eq(path, PROCFS_BOOT_ID))
-        return proc_boot_id_read(offset, buffer, length, out_read);
+        return proc_uuid_read(true, offset, buffer, length, out_read);
+    if (proc_text_eq(path, PROCFS_UUID))
+        return proc_uuid_read(false, offset, buffer, length, out_read);
     if (proc_extra_kind(path) == 1) {
         struct text_stream stream = {.offset = offset, .buffer = buffer, .capacity = length};
         int rc = proc_extra_emit(path, &stream);
@@ -1352,9 +1361,10 @@ int proc_readdir(const char *path, uint64_t *offset, struct reliefos_dir_entry *
     }
 #endif
     if (proc_text_eq(path, PROCFS_RANDOM_DIR)) {
-        if (*offset) return 0;
-        *entry = (struct reliefos_dir_entry){.type = RELIEFOS_FS_TYPE_FILE, .name = "boot_id"};
-        *offset = 1;
+        if (*offset >= 2) return 0;
+        *entry = (struct reliefos_dir_entry){.type = RELIEFOS_FS_TYPE_FILE};
+        proc_copy(entry->name, sizeof(entry->name), *offset ? "uuid" : "boot_id");
+        ++*offset;
         return 1;
     }
     if (proc_text_eq(path, "/proc/sys") || proc_text_eq(path, "/proc/sys/kernel")) {

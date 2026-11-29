@@ -14,8 +14,9 @@ int sound_service_card_snapshot(uint32_t index, uint32_t *out_id,
 
 static unsigned proc_entropy_calls;
 static bool proc_entropy_fails = true;
+static uint8_t proc_entropy_next = 1;
 
-/** @brief Model the bounded hardware entropy source used by proc boot_id.
+/** @brief Supply distinguishable samples for the real proc UUID handlers.
  * @param buffer Writable byte array. @param length Must be 16 bytes.
  * @return Zero on success or negative EIO for the injected failure.
  */
@@ -27,6 +28,7 @@ int kernel_random_fill(void *buffer, size_t length)
     ++proc_entropy_calls;
     if (proc_entropy_fails) return -EIO;
     memcpy(buffer, sample, length);
+    ((uint8_t *)buffer)[0] = proc_entropy_next++;
     return 0;
 }
 
@@ -871,8 +873,8 @@ static void test_proc_mount_namespace_handles(void)
     puts("PASS proc namespace aliases, permissions, stable identity and PID reuse");
 }
 
-/** @brief Verify stable, read-only boot identity through independent proc mounts. */
-static void test_proc_boot_id(void)
+/** @brief Verify stable boot identity, fresh UUIDs and entropy retry via proc mounts. */
+static void test_proc_random_uuid(void)
 {
     struct vfs_namespace ns[2] = {0};
     struct vfs_path root[2] = {0}, boot_id[2] = {0};
@@ -901,7 +903,6 @@ static void test_proc_boot_id(void)
     cursor = 0;
     assert(vfs_path_readdir(&random, &cursor, &entry) == 1 &&
            !strcmp(entry.name, "boot_id") && entry.type == RELIEFOS_FS_TYPE_FILE);
-    assert(!vfs_path_readdir(&random, &cursor, &entry));
 
     struct linux_stat_abi st;
     assert(!vfs_path_stat(&random, &st) && st.st_mode == (LINUX_S_IFDIR | 0555));
@@ -924,6 +925,32 @@ static void test_proc_boot_id(void)
     assert(!vfs_path_read(&boot_id[1], 0, text, sizeof(text), &got) && got == sizeof(expected) - 1);
     assert(!memcmp(text, expected, sizeof(expected)) && proc_entropy_calls == 2);
 
+    struct vfs_path uuid = {0};
+    assert(!vfs_path_lookup(&ns[0], &root[0], &random, "uuid", 0, &uuid));
+    assert(vfs_path_readdir(&random, &cursor, &entry) == 1 &&
+           !strcmp(entry.name, "uuid") && entry.type == RELIEFOS_FS_TYPE_FILE);
+    assert(!vfs_path_readdir(&random, &cursor, &entry));
+    assert(!vfs_path_stat(&uuid, &st) && st.st_mode == (LINUX_S_IFREG | 0444) &&
+           st.st_size == 0 && !st.st_uid && !st.st_gid);
+    assert(vfs_path_truncate(&uuid, 0) == -EROFS);
+    assert(!vfs_path_read(&uuid, 0, text, 0, &got) && !got);
+    assert(!vfs_path_read(&uuid, sizeof(expected) - 1, text, sizeof(text), &got) && !got);
+    assert(!memcmp(text, expected, sizeof(expected)) && proc_entropy_calls == 2);
+    assert(vfs_path_read(&uuid, 0, text, sizeof(text), &got) == -EIO && !got);
+    assert(!memcmp(text, expected, sizeof(expected)));
+    proc_entropy_fails = false;
+    assert(!vfs_path_read(&uuid, 0, text, sizeof(text), &got) && got == 37 &&
+           !memcmp(text, "02234567-89ab-4def-b510-32547698badc\n", 37));
+    assert(!vfs_path_read(&uuid, 0, text, sizeof(text), &got) && got == 37 &&
+           !memcmp(text, "03234567-89ab-4def-b510-32547698badc\n", 37));
+    assert(!vfs_path_read(&uuid, 0, text, 2, &got) && got == 2 && !memcmp(text, "04", 2));
+    assert(!vfs_path_read(&uuid, 1, text, sizeof(text), &got) && got == 36 &&
+           !memcmp(text, "5234567-89ab-4def-b510-32547698badc\n", 36));
+    assert(!vfs_path_read(&uuid, 36, text, sizeof(text), &got) && got == 1 && text[0] == '\n');
+    assert(!vfs_path_read(&boot_id[0], 0, text, sizeof(text), &got) && got == 37 &&
+           !memcmp(text, expected, sizeof(expected)));
+
+    vfs_path_put(&uuid);
     vfs_path_put(&random);
     vfs_path_put(&kernel);
     for (unsigned i = 0; i < 2; ++i) {
@@ -932,12 +959,12 @@ static void test_proc_boot_id(void)
         assert(!vfs_namespace_destroy(&ns[i]));
     }
     assert(proc_allocations == before);
-    puts("PASS proc boot_id lookups, UUID format, stable partial reads and entropy retry");
+    puts("PASS proc random UUID reads, stable boot ID and entropy retry");
 }
 
 int main(void)
 {
-    test_proc_boot_id();
+    test_proc_random_uuid();
     test_proc_fd_metadata();
     test_proc_fd_object_link();
     test_proc_mount_objects();
