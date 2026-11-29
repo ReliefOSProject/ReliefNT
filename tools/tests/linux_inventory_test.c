@@ -25,16 +25,23 @@ static uint8_t fixture_slot=3;
 static unsigned fixture_refs;
 int storage_disk_block_get(uint32_t disk,struct block_device_ref *out)
 {
-    if (!fixture_block_pci || (disk && !(disk==1 && fixture_second_pci))) return -LINUX_ENODEV;
-    out->device=(void *)(uintptr_t)1;++fixture_refs;return 0;
+    if (disk && !(disk == 1 && fixture_second_pci) && !(disk == 7 && fixture_ram))
+        return -LINUX_ENODEV;
+    out->device=(void *)(uintptr_t)(disk + 1);++fixture_refs;return 0;
 }
 int block_device_info(const struct block_device_ref *ref,struct block_device_info *out)
 {
     assert(ref && ref->device);
-    *out=(struct block_device_info){.transport=fixture_transport,.bus=0,.slot=fixture_slot,.function=0,
+    *out=(struct block_device_info){.transport=fixture_block_pci &&
+                                    (uintptr_t)ref->device != 8 ? fixture_transport : 0,
+                                    .bus=0,.slot=fixture_slot,.function=0,
+                                    .blocks=(uintptr_t)ref->device == 1 ? 131072 : 65536,.block_size=512,
                                     .flags=BLOCK_DEVICE_SWAP_SAFE};
     return 0;
 }
+/** @brief Supply a nonzero registration sequence for each fixture disk. */
+uint64_t block_device_sequence(const struct block_device_ref *ref)
+{ assert(ref && ref->device); return (uintptr_t)ref->device + 15; }
 void block_device_put(struct block_device_ref *ref)
 { assert(ref && ref->device && fixture_refs);ref->device=NULL;--fixture_refs; }
 int storage_list_block_disks(struct reliefos_install_disk *disks, uint32_t capacity, uint32_t *count)
@@ -137,6 +144,17 @@ bool graphics_service_kms_scanout_active(void)
 {
     return fixture_kms_enabled;
 }
+/** @brief Provide one virtual connector while the fixture GPU is registered. */
+int graphics_service_connector_info(uint32_t index, struct graphics_connector_info *out)
+{
+    if (index || !fixture_drm_present)
+        return -LINUX_ENODEV;
+    *out = (struct graphics_connector_info){
+        .connected = true, .enabled = fixture_kms_enabled, .mode_count = 1,
+        .widths = {fixture_fb.width}, .heights = {fixture_fb.height},
+    };
+    return 0;
+}
 static void read_value(const char *path, char *out, size_t capacity)
 {
     uint32_t total = 0, got;
@@ -172,6 +190,31 @@ static void walk(const char *path, unsigned depth)
     }
     assert(ret == 0);
 }
+
+/** @brief Resolve a block identity from its rdev and classify its subsystem. */
+static void check_block_subsystem(const char *device, const char *expected)
+{
+    struct vfs_mount *mount = NULL;
+    struct vfs_namespace ns = {0};
+    struct vfs_path root = {0}, block = {0}, actual = {0}, class = {0};
+    assert(!sysfs_create_vfs_mount(&mount));
+    assert(!vfs_namespace_init(&ns, mount));
+    vfs_mount_put(mount);
+    assert(!vfs_namespace_root(&ns, &root));
+    assert(!vfs_path_lookup(&ns, &root, &root, device, VFS_LOOKUP_FOLLOW, &block));
+    char canonical[RELIEFOS_FS_PATH_LEN];
+    assert(!vfs_path_backend_name(&block, canonical, sizeof(canonical)));
+    assert(!strcmp(canonical, expected));
+    assert(!vfs_path_lookup(&ns, &root, &block, "subsystem", VFS_LOOKUP_FOLLOW, &actual));
+    assert(!vfs_path_lookup(&ns, &root, &root, "class/block", VFS_LOOKUP_FOLLOW, &class));
+    assert(vfs_path_same_inode(&actual, &class));
+    vfs_path_put(&class);
+    vfs_path_put(&actual);
+    vfs_path_put(&block);
+    vfs_path_put(&root);
+    assert(!vfs_namespace_destroy(&ns));
+}
+
 int main(void)
 {
     cpu_inventory_capture(0);
@@ -185,8 +228,10 @@ int main(void)
     read_value("/sys/devices/platform/leonos-block/sda/sda1/size", value, sizeof(value));
     assert(!strcmp(value, "32768\n"));
     read_value("/sys/devices/platform/leonos-block/sda/uevent", value, sizeof(value));
-    assert(!strcmp(value, "MAJOR=259\nMINOR=0\nDEVNAME=sda\nDEVTYPE=disk\n"));
+    assert(!strcmp(value, "MAJOR=259\nMINOR=0\nDEVNAME=sda\nDEVTYPE=disk\nDISKSEQ=16\n"));
     assert(proc_readlink("/sys/dev/block/259:1", value, sizeof(value)) > 0);
+    check_block_subsystem("dev/block/259:0", "/devices/platform/leonos-block/sda");
+    check_block_subsystem("dev/block/259:1", "/devices/platform/leonos-block/sda/sda1");
     fixture_block_pci=true;
     read_value("/sys/devices/pci0000:00/0000:00:03.0/block/sda/dev",value,sizeof(value));
     assert(!strcmp(value,"259:0\n"));
@@ -199,6 +244,9 @@ int main(void)
     block_len=proc_readlink("/sys/dev/block/259:0",value,sizeof(value));
     assert(block_len==(int)strlen(block_target));value[block_len]=0;
     assert(!strcmp(value,block_target));
+    check_block_subsystem("dev/block/259:0", "/devices/pci0000:00/0000:00:03.0/block/sda");
+    check_block_subsystem("dev/block/259:1", "/devices/pci0000:00/0000:00:03.0/block/sda/sda1");
+    puts("PASS block sysfs subsystem: rdev lookup and device-relative class resolution");
     fixture_second_pci=true;
     read_value("/sys/devices/pci0000:00/0000:00:03.0/block/sdb/dev",value,sizeof(value));
     assert(!strcmp(value,"259:128\n") && !fixture_refs);

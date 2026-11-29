@@ -253,7 +253,7 @@ static int sys_block_pci_parent(uint32_t disk)
     return -1;
 }
 
-/** @brief Visit registered block geometry using the same identity as devfs.
+/** @brief Visit block geometry, class membership and the same identity as devfs.
  * @param visit Borrowed synchronous attribute consumer. @param ctx Consumer context.
  * @return Zero or enumeration/consumer errno. Execution ownership stabilizes
  * inventory and native reads; memory images remain visible despite installer
@@ -341,6 +341,15 @@ static int sys_blocks(sys_visit visit, void *ctx)
                            j == 7 ? (uint32_t)part + 1 : info.block_size};
                 if ((ret = visit(&n, ctx))) return ret;
             }
+            /* Resolve relative to the actual disk directory. PCI paths and
+             * partitions can be deeper than the platform disk fallback. */
+            s = (struct text_stream){.buffer=target, .capacity=sizeof(target)-1};
+            for (const char *p=base+sizeof("/sys")-1; *p; ++p)
+                if (*p=='/') text_string(&s, "../");
+            text_string(&s, "class/block");
+            target[s.written] = 0;
+            sys_path(path, base, -1, "/subsystem");
+            if ((ret=sys_emit(visit,ctx,path,A_LINK,0,target))) return ret;
             sys_path(target, "../../", -1, base + 5);
             sys_path(path, "/sys/dev/block/", -1, number);
             if ((ret=sys_emit(visit,ctx,path,A_LINK,0,target))) return ret;

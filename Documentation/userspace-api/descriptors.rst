@@ -11,6 +11,10 @@
 拔出后旧描述符保留原序号。重新注册分配更大的序号。``BLKROGET`` 与
 ``BLKSSZGET`` 分别返回真实注册的只读标志和逻辑扇区大小。
 
+整盘和分区的 sysfs 设备目录都有指向 ``/sys/class/block`` 的相对 ``subsystem``
+链接。``/sys/dev/block/<major>:<minor>`` 和 ``/sys/class/block/<name>``
+指向同一设备目录，用户态可凭设备节点的 ``st_rdev`` 验证块设备身份。
+
 FAT32/exFAT 的显式挂载支持 Linux ``uid``、``gid``、``umask``、``fmask`` 和
 ``dmask`` 选项。UID/GID 使用十进制，掩码使用八进制。完整解析成功后才提交。
 显式选项决定该文件系统实例的合成所有权和模式，ext 文件系统继续使用介质上的
