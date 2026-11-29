@@ -6,11 +6,21 @@
 #include "../../kernel/signal/signal.c"
 #include "../../kernel/signal/signal_queue.c"
 #include "../../kernel/syscall/time/time.c"
+#include "../../kernel/syscall/process/pidfd.c"
 
 static struct task people[3], *current;
 static uint64_t ticks = 100, inaccessible;
 static unsigned allocations, exits;
 static bool fail_alloc;
+static struct task_file signal_pidfd;
+struct task_file *task_file_for_io(struct task *task, int fd)
+{ assert(task == current && fd == 7); return &signal_pidfd; }
+struct task *sched_task_identity_task(const struct task_identity *identity)
+{ return (struct task *)identity; }
+enum sched_pidfd_state sched_task_pidfd_state(const struct task_identity *identity, bool thread)
+{ (void)thread; return identity ? SCHED_PIDFD_LIVE : SCHED_PIDFD_REAPED; }
+int sched_signal_user_process_target(struct task *task, int sig, const struct linux_siginfo *info)
+{ return kernel_signal_enqueue(task, true, sig, info); }
 #ifdef CONFIG_SWAP
 static uint64_t swapped_output,swapped_input;
 static bool wait_contention,input_contention;
@@ -32,7 +42,7 @@ void power_reboot(void) { abort(); }
 void power_shutdown(void) { abort(); }
 void *kernel_malloc(size_t size)
 { if (fail_alloc) return NULL; void *p = malloc(size); if (p) ++allocations; return p; }
-void kernel_free(void *p) { assert(allocations); --allocations; free(p); }
+void kernel_free(void *p) { if (p) { assert(allocations); --allocations; free(p); } }
 void kernel_spin_lock_irqsave(struct kernel_spinlock *lock, uint64_t *flags)
 { assert(!lock->state); lock->state = 1; *flags = 0; }
 void kernel_spin_unlock_irqrestore(struct kernel_spinlock *lock, uint64_t flags)
@@ -73,6 +83,108 @@ static int send_info(unsigned target, int sig, uint64_t value, bool thread)
         .fields.realtime = {.pid = 567, .uid = 890, .value = value}};
     return kernel_signal_queueinfo(people[target].tgid, people[target].pid,
         sig, (uintptr_t)&info, thread);
+}
+
+/** @brief Build immutable UID maps through the real proc-control provider. */
+static struct user_namespace *signal_namespace(const char *map)
+{
+    struct task root = {.cap_effective = (UINT64_C(1) << (CAP_LAST_CAP + 1)) - 1};
+    struct user_namespace *ns;
+    struct user_namespace_file control;
+    uint32_t written;
+    assert(!user_namespace_create(&root, &ns));
+    assert(!user_namespace_file_open(ns, &root, USER_NAMESPACE_UID_MAP, true, &control));
+    assert(!user_namespace_file_write(&control, &root, 0, map, strlen(map), &written));
+    assert(written == strlen(map));
+    user_namespace_file_close(&control);
+    return ns;
+}
+
+/** @brief Check queueinfo and real pidfd sends at the namespace boundary. */
+static void check_namespace_siginfo(void)
+{
+    struct user_namespace *sender_ns = signal_namespace("0 1000 8\n20 2000 3\n");
+    struct user_namespace *receiver_ns = signal_namespace("40 1000 8\n60 2000 3\n");
+    struct task *sender = &people[0], *target = &people[2];
+    current = sender;
+    sender->user_ns = sender_ns;
+    sender->uid = sender->euid = sender->suid = 1002;
+    target->user_ns = receiver_ns;
+    target->uid = target->euid = target->suid = 1002;
+    target->limits.sigpending.rlim_cur = 8;
+    target->blocked_signals = UINT64_MAX;
+    struct linux_siginfo sent = {.signo = 35, .error = 7, .code = LINUX_SI_QUEUE,
+        .fields.realtime = {.pid = 567, .uid = 2, .value = UINT64_C(0x123456789abcdef0)}};
+    struct linux_siginfo received;
+    for (unsigned thread = 0; thread < 2; ++thread) {
+        assert(!kernel_signal_queueinfo(12, 12, 35, (uintptr_t)&sent, thread));
+        assert(kernel_signal_dequeue(target, UINT64_MAX, &received) == 35);
+        assert(received.fields.realtime.uid == 42 && received.fields.realtime.pid == 567);
+        assert(received.fields.realtime.value == sent.fields.realtime.value && received.error == 7);
+        assert(sent.fields.realtime.uid == 2);
+    }
+    sent.fields.realtime.uid = 20;
+    assert(!kernel_signal_queueinfo(12, 12, 35, (uintptr_t)&sent, true));
+    assert(kernel_signal_dequeue(target, UINT64_MAX, &received) == 35);
+    assert(received.fields.realtime.uid == 60);
+    sent.fields.realtime.uid = 9000;
+    assert(!kernel_signal_queueinfo(12, 12, 35, (uintptr_t)&sent, false));
+    assert(kernel_signal_dequeue(target, UINT64_MAX, &received) == 35);
+    assert(received.fields.realtime.uid == 65534);
+    target->user_ns = sender_ns;
+    assert(!kernel_signal_queueinfo(12, 12, 35, (uintptr_t)&sent, true));
+    assert(kernel_signal_dequeue(target, UINT64_MAX, &received) == 35);
+    assert(received.fields.realtime.uid == 9000);
+    target->user_ns = receiver_ns;
+    sent.fields.realtime.uid = 2;
+    assert(!kernel_signal_queueinfo(12, 12, 35, (uintptr_t)&sent, true));
+    target->user_ns = NULL;
+    assert(kernel_signal_dequeue(target, UINT64_MAX, &received) == 35);
+    assert(received.fields.realtime.uid == 42);
+    target->user_ns = receiver_ns;
+    const struct { int sig, code; bool uid; } layouts[] = {
+        {35, LINUX_SI_USER, true}, {35, LINUX_SI_KERNEL, true}, {17, 1, true},
+        {4, 11, false}, {8, 15, false}, {11, 10, false}, {7, 5, false},
+        {5, 6, false}, {31, 2, false}, {29, 6, false}, {35, 6, false},
+        {4, 12, true}, {8, 16, true}, {11, 11, true}, {17, 7, true},
+    };
+    for (unsigned i = 0; i < sizeof(layouts) / sizeof(layouts[0]); ++i) {
+        struct linux_siginfo original = {.signo = layouts[i].sig, .code = layouts[i].code,
+            .fields.realtime = {.pid = 567, .uid = 2, .value = UINT64_C(0x123456789abcdef0)}};
+        struct linux_siginfo expected = original;
+        if (layouts[i].uid) expected.fields.sender.uid = 42;
+        kernel_signal_translate_user_info(sender, target, &original);
+        assert(!memcmp(&original, &expected, sizeof(original)));
+    }
+    const int payload_codes[] = {LINUX_SI_TIMER, -5};
+    for (unsigned i = 0; i < sizeof(payload_codes) / sizeof(payload_codes[0]); ++i) {
+        sent.code = payload_codes[i];
+        assert(!kernel_signal_queueinfo(12, 12, 35, (uintptr_t)&sent, true));
+        assert(kernel_signal_dequeue(target, UINT64_MAX, &received) == 35);
+        assert(!memcmp(&sent, &received, sizeof(sent)));
+    }
+    signal_pidfd = (struct task_file){.kind = TASK_FILE_KIND_PIDFD, .aux = (uintptr_t)target};
+    for (unsigned thread = 0; thread < 2; ++thread) {
+        uint32_t flags = thread ? PIDFD_SIGNAL_THREAD : PIDFD_SIGNAL_THREAD_GROUP;
+        assert(!syscall_pidfd_send_signal(sender, 7, 35, 0, flags));
+        assert(kernel_signal_dequeue(target, UINT64_MAX, &received) == 35);
+        assert(received.fields.sender.uid == 42 && received.fields.sender.pid == 10);
+        sent.code = LINUX_SI_QUEUE;
+        assert(!syscall_pidfd_send_signal(sender, 7, 35, (uintptr_t)&sent, flags));
+        assert(kernel_signal_dequeue(target, UINT64_MAX, &received) == 35);
+        assert(received.fields.realtime.uid == 42);
+    }
+    assert(!kernel_signal_queueinfo(12, 12, 35, (uintptr_t)&sent, true));
+    current = target;
+    uint64_t mask = UINT64_C(1) << 34;
+    struct linux_timespec timeout = {0};
+    assert(syscall_rt_sigtimedwait((uintptr_t)&mask, (uintptr_t)&received,
+                                   (uintptr_t)&timeout, 8) == 35);
+    assert(received.fields.realtime.uid == 42);
+    current = sender;
+    sender->user_ns = target->user_ns = NULL;
+    user_namespace_put(sender_ns);
+    user_namespace_put(receiver_ns);
 }
 
 int main(void)
@@ -212,6 +324,7 @@ int main(void)
     current->pending_signals = 1ULL << 11;
     assert(syscall_rt_sigtimedwait(0, 0, 0, 8) == -LINUX_EINTR && !current->sigwait_active);
     kernel_signal_flush(current, false, UINT64_MAX);
+    check_namespace_siginfo();
     assert(!allocations && !exits && !signal_accounts);
     puts("PASS siginfo: FIFO/coalescing, queue priority, per-UID limits, faults/permissions, ignored signals, sigtimedwait lifecycle");
 }

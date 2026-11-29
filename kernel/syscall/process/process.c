@@ -1194,7 +1194,8 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
             sender->euid != target->suid && !(sig == 18 && sender->process_session == target->process_session)))
             return -RELIEFOS_EPERM;
         struct linux_siginfo info = {.signo = sig, .code = LINUX_SI_TKILL,
-            .fields.sender = {.pid = (int32_t)sched_task_tgid(sender), .uid = sender->uid}};
+            .fields.sender = {.pid = (int32_t)sched_task_tgid(sender),
+                .uid = user_namespace_id_from_kernel_munged(target->user_ns, false, sender->uid)}};
         return kernel_signal_queue_task_info(target, sig, &info);
     }
     if (number == LINUX_SYS_KILL) {
@@ -1223,7 +1224,8 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
             current->euid != target->uid && current->euid != target->suid &&
             !(signal_number == 18 && current->process_session == target->process_session)) return -RELIEFOS_EPERM;
         struct linux_siginfo info = {.signo = signal_number, .code = LINUX_SI_USER,
-            .fields.sender = {.pid = (int32_t)sched_task_tgid(current), .uid = current->uid}};
+            .fields.sender = {.pid = (int32_t)sched_task_tgid(current),
+                .uid = user_namespace_id_from_kernel_munged(target->user_ns, false, current->uid)}};
         return sched_signal_user_process_info((uint32_t)requested_pid, signal_number, &info);
     }
     if (number == RELIEFOS_SYS_NICE) {

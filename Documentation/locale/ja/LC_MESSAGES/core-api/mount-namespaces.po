@@ -294,3 +294,15 @@ msgstr "AF_UNIX の ``SCM_CREDENTIALS`` は送信者の名前空間の UID/GID �
 
 msgid "UNIX 消息、流凭据、对端缓存及等待用户页的阶段状态保存全局身份。最终输出 ``SCM_CREDENTIALS``、``SO_PEERCRED`` 和 netlink ``SO_PASSCRED`` 时，按接收者 用户空间转换 UID/GID，未映射时输出 65534。``MSG_PEEK`` 和输出重试保留原快照， 截断控制消息也使用相同转换。``SO_PEERCRED`` 的无对端结果保留 PID 0 与 UID/GID ``UINT32_MAX``。"
 msgstr "UNIX メッセージ、ストリームの資格情報、対向のキャッシュ、ユーザーページ待機中の段階状態はグローバルな識別情報を保持します。``SCM_CREDENTIALS``、``SO_PEERCRED``、netlink の ``SO_PASSCRED`` の最終出力では UID/GID を受信者のユーザー名前空間に変換し、未マッピングの ID は 65534 を返します。``MSG_PEEK`` と出力の再試行は元のスナップショットを保持します。切り詰められた制御メッセージも同じ変換を使います。``SO_PEERCRED`` の対向がない場合は PID 0 と UID/GID ``UINT32_MAX`` を保持します。"
+
+msgid "信号与 wait 凭据"
+msgstr "シグナルと wait の資格情報"
+
+msgid "``kill/tkill/tgkill``、进程组发送和默认 pidfd 信号将发送者真实 UID 转换为各 接收者用户空间的 ID，未映射时输出 65534。用户提供的 siginfo 在跨空间发送时 转换 kill、child 和 realtime 布局中的 UID，同空间数字直接保留，包括未映射值。 timer、poll、fault 和 syscall 布局保留其 union 数据。PID 继续使用全局编号。"
+msgstr "``kill/tkill/tgkill``、プロセスグループへの送信、既定の pidfd シグナルは、送信者の実 UID を各受信者のユーザー名前空間に変換し、未マッピングの ID は 65534 を返します。空間をまたぐユーザー指定 siginfo は kill、child、realtime レイアウトの UID を変換します。同じ空間の数値は未マッピング値も保持します。timer、poll、fault、syscall レイアウトは union データを保持します。PID はグローバル番号を使います。"
+
+msgid "转换在入队前完成，信号队列、处理函数帧、``sigtimedwait`` 和 ``signalfd`` 使用该接收者空间快照。后续 UID 映射发布保留已入队记录的值。信号权限检查和 队列配额继续使用全局凭据。"
+msgstr "変換はキューへの追加前に完了します。シグナルキュー、ハンドラーフレーム、``sigtimedwait``、``signalfd`` は受信者空間のスナップショットを使います。後から UID マップを公開しても、追加済みレコードの値を保持します。シグナルの権限検査とキューの割り当て量管理はグローバルな資格情報を使います。"
+
+msgid "数字 PID 和 pidfd 的 ``waitid`` 在内部快照及输出页重试期间保留子进程的全局 UID，最终复制实际事件时转换为调用方空间的 ID，未映射时输出 65534。 ``WNOHANG`` 无事件结果保持全零，``WNOWAIT`` 保留事件。停止、继续与退出事件 采用相同转换，最终输出错误沿用已有事件消费规则。"
+msgstr "数値 PID と pidfd の ``waitid`` は、内部スナップショットと出力ページの再試行中に子プロセスのグローバル UID を保持します。実際のイベントを最終コピーするときに呼び出し元の空間へ変換し、未マッピングの ID は 65534 を返します。``WNOHANG`` でイベントがない結果はすべてゼロを保ち、``WNOWAIT`` はイベントを保持します。停止、継続、終了イベントに同じ変換を適用し、最終出力エラーには既存のイベント消費規則を適用します。"

@@ -343,6 +343,28 @@ bool kernel_signal_may_send(const struct task *caller, const struct task *target
         (sig == 18 && caller->process_session == target->process_session));
 }
 
+/** @copydoc kernel_signal_translate_user_info */
+void kernel_signal_translate_user_info(const struct task *sender, const struct task *target,
+                                       struct linux_siginfo *info)
+{
+    if (sender->user_ns == target->user_ns) return;
+    int code = info->code;
+    if (code == LINUX_SI_TIMER || code == -5) return;
+    if (code > 0 && code < LINUX_SI_KERNEL && !(info->signo == 17 && code <= 6)) {
+        /* Positive codes through six use fault, syscall or poll payloads.
+         * Larger defined fault codes still overlap the sender UID field. */
+        int limit = 6;
+        switch (info->signo) {
+        case 4: limit = 11; break;
+        case 8: limit = 15; break;
+        case 11: limit = 10; break;
+        }
+        if (code <= limit) return;
+    }
+    uint32_t uid = user_namespace_id_to_kernel(sender->user_ns, false, info->fields.sender.uid);
+    info->fields.sender.uid = user_namespace_id_from_kernel_munged(target->user_ns, false, uid);
+}
+
 /** @brief Import and send a user-queued signal through numeric PID/TID lookup.
  * @param tgid Target PID, or required thread-group ID when thread is true.
  * @param tid Target TID for thread-directed sends; ignored otherwise.
@@ -372,6 +394,7 @@ int64_t kernel_signal_queueinfo(int32_t tgid, int32_t tid, int sig,
     if (sig < 0 || sig >= LINUX_NSIG) return -LINUX_EINVAL;
     if (info.code <= 0 && !kernel_signal_may_send(caller, target, sig)) return -LINUX_EPERM;
     if (!sig) return 0;
+    kernel_signal_translate_user_info(caller, target, &info);
     if (thread)
         return target->state == TASK_EXITED ? 0 : kernel_signal_queue_task_info(target, sig, &info);
     return sched_signal_user_process_info((uint32_t)tgid, sig, &info);

@@ -38,9 +38,20 @@ struct kernel_signal_action {
  * @return 0 on success, or a negative scheduler-style error.
  */
 int kernel_signal_queue_task(struct task *task, int signal_number);
-/** @brief Send a thread-directed signal with native Linux siginfo. */
+/** @brief Send a thread-directed signal with native Linux siginfo.
+ * @param task Execution-owned receiver.
+ * @param sig Native signal number.
+ * @param info Optional kernel record with UID already in the receiver namespace.
+ * @return Zero on success or a negative scheduler-style error.
+ */
 int kernel_signal_queue_task_info(struct task *task, int sig, const struct linux_siginfo *info);
-/** @brief Append one pending signal, enforcing the receiver's per-UID queue limit. */
+/** @brief Append one pending signal, enforcing the receiver's per-UID queue limit.
+ * @param task Execution-owned receiver whose global UID supplies queue accounting.
+ * @param process Select the shared process queue instead of the private queue.
+ * @param sig Native signal number.
+ * @param info Optional kernel record with UID already in the receiver namespace.
+ * @return Zero on success or a negative Linux errno.
+ */
 int kernel_signal_enqueue(struct task *task, bool process, int sig, const struct linux_siginfo *info);
 #ifdef CONFIG_SECCOMP_FILTER
 /** @brief Publish a synchronous, thread-directed SIGSYS without allocating.
@@ -70,6 +81,7 @@ void kernel_signal_detach_process(struct task *task);
  * @param thread Select rt_tgsigqueueinfo rather than rt_sigqueueinfo semantics.
  * @return Zero, negative Linux errno, or a pre-enqueue swap retry result.
  * Requires current-task execution ownership without caller-held spinlocks.
+ * User-supplied UIDs are converted to the receiver namespace before enqueue.
  * Neither user memory nor target references are retained.
  */
 int64_t kernel_signal_queueinfo(int32_t tgid, int32_t tid, int sig, uint64_t info, bool thread);
@@ -83,6 +95,17 @@ int64_t kernel_signal_queueinfo(int32_t tgid, int32_t tid, int sig, uint64_t inf
  */
 int kernel_signal_import_info(struct task *caller, uint64_t pointer, int sig,
                               struct linux_siginfo *info);
+
+/** @brief Translate a user-supplied siginfo UID before it enters the receiver queue.
+ * @param sender Borrowed live sender with execution-owned credentials.
+ * @param target Borrowed live receiver with execution-owned credentials.
+ * @param info Imported kernel record with its final signal number, updated in place.
+ * Same-namespace numbers, including unmapped values, are preserved. Cross-namespace
+ * kill, child and realtime layouts map through global IDs with overflow 65534.
+ * Other union payloads and PIDs are preserved. No allocation or reference transfer.
+ */
+void kernel_signal_translate_user_info(const struct task *sender, const struct task *target,
+                                       struct linux_siginfo *info);
 
 /** @brief Check native Linux signal permissions for numeric and pidfd sends.
  * @param caller Borrowed sender under execution ownership, nullable.

@@ -322,8 +322,6 @@ int sched_signal_process_group(uint32_t sender_pid, uint32_t process_group,
     int count = 0;
     int error = -LINUX_ESRCH;
     if (!sender) return -LINUX_EPERM;
-    struct linux_siginfo info = {.signo = signal_number, .code = LINUX_SI_USER,
-        .fields.sender = {.pid = (int32_t)sched_task_tgid(sender), .uid = sender->uid}};
     for (uint32_t i = 0; i < task_count; ++i) {
         struct task *task = tasks[i];
         if (!task || !task->pid || task->kind != TASK_KIND_USER ||
@@ -337,6 +335,9 @@ int sched_signal_process_group(uint32_t sender_pid, uint32_t process_group,
             if (error == -LINUX_ESRCH) error = -LINUX_EPERM;
             continue;
         }
+        struct linux_siginfo info = {.signo = signal_number, .code = LINUX_SI_USER,
+            .fields.sender = {.pid = (int32_t)sched_task_tgid(sender),
+                .uid = user_namespace_id_from_kernel_munged(task->user_ns, false, sender->uid)}};
         int result = sched_signal_user_process_info(task->pid, signal_number, &info);
         if (result >= 0) ++count;
         else error = result;

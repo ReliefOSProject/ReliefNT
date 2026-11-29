@@ -116,6 +116,7 @@ void sched_sleep_current_until(uint64_t wake_tick)
  * @param task Borrowed child whose PID and UID identify the event.
  * @param status Encoded native wait status, including stop/continue events.
  * Caller holds scheduler_lock; performs no allocation or reference transfer.
+ * The UID remains kernel-global for conversion at the final userspace boundary.
  */
 static void sched_wait_info(struct linux_siginfo *info, const struct task *task, int status)
 {

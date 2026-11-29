@@ -52,12 +52,7 @@ int64_t syscall_pidfd_open(struct task *caller, int32_t pid, uint32_t flags)
     return fd;
 }
 
-/** @brief Recheck authorization and signal the identity pinned by an OFD.
- * @param caller Calling task under execution ownership. @param fd Its pidfd.
- * @param sig Linux signal number, or zero for a permission/existence check.
- * @param pointer Optional user siginfo address. @param flags Linux signal scope.
- * @return Zero, negative Linux errno, or a private pre-enqueue retry result.
- */
+/** @copydoc syscall_pidfd_send_signal */
 int64_t syscall_pidfd_send_signal(struct task *caller, int fd, int sig,
                                  uint64_t pointer, uint32_t flags)
 {
@@ -89,6 +84,9 @@ int64_t syscall_pidfd_send_signal(struct task *caller, int fd, int sig,
      * legacy numeric kill/power path through this new handle API. */
     if (sched_task_tgid(target) == 1 && sched_task_actions(target)[sig].handler <= 1)
         return 0;
+    if (pointer) kernel_signal_translate_user_info(caller, target, &info);
+    else info.fields.sender.uid = user_namespace_id_from_kernel_munged(target->user_ns, false,
+                                                                       caller->uid);
     if (!thread) return sched_signal_user_process_target(target, sig, &info);
     return target->state == TASK_EXITED ? 0 : kernel_signal_queue_task_info(target, sig, &info);
 }
@@ -122,6 +120,8 @@ static bool pidfd_wait_output_pending(struct task *caller, uint64_t address, uin
  * @param infop Optional user siginfo address. @param usage_ptr Optional raw ABI rusage address.
  * @param options Linux waitid event selection and flags.
  * @return Zero, negative Linux errno, or a private blocking/retry result.
+ * Snapshot UIDs remain global until an actual event is copied to userspace,
+ * when they are mapped to the caller's namespace with overflow 65534.
  */
 int64_t syscall_pidfd_waitid(struct task *caller, int fd, uint64_t infop, uint64_t usage_ptr,
                              uint32_t options)
@@ -179,7 +179,9 @@ int64_t syscall_pidfd_waitid(struct task *caller, int fd, uint64_t infop, uint64
         out->error = info.error;
         out->code = info.code;
         out->fields.child.pid = info.fields.child.pid;
-        out->fields.child.uid = info.fields.child.uid;
+        out->fields.child.uid = result > 0
+            ? user_namespace_id_from_kernel_munged(caller->user_ns, false, info.fields.child.uid)
+            : info.fields.child.uid;
         out->fields.child.status = info.fields.child.status;
     }
     return result > 0 ? 0 : result;

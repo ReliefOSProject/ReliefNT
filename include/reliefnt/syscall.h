@@ -343,6 +343,8 @@ void syscall_trace_configure(const char *cmdline);
  * Unmapped input IDs fail with EINVAL, preserving optional UINT32_MAX operands.
  * Unmapped output IDs use 65534. setfsuid/setfsgid always return the prior local
  * filesystem identity, including when the requested change is rejected.
+ * Generated signal records map the sender's real UID into each receiver's
+ * user namespace before enqueue, using 65534 when unmapped.
  * @param number Normalized syscall selector. @param a0 First ABI argument.
  * @param a1 Second ABI argument. @param a2 Third ABI argument.
  * @param a3 Fourth ABI argument.

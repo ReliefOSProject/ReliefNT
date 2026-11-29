@@ -36,6 +36,8 @@ static int wait_prepare_output(uint64_t address,uint64_t size)
  * @param a5 Sixth native ABI argument.
  * @return Original result, negative errno, or internal blocking/retry status.
  * @note The caller retains the kernel execution transaction and descriptor pins.
+ * Wait snapshots hold global UIDs through retries. Final waitid copyout maps
+ * actual event UIDs into the caller's namespace and preserves no-event zeros.
  */
 int64_t syscall_legacy_process(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
 {
@@ -230,6 +232,9 @@ int64_t syscall_legacy_process(uint64_t number, uint64_t a0, uint64_t a1, uint64
         } else if (pid <= 0) pid = -RELIEFOS_ECHILD;
         if (a2) {
             if (!user_range_writable(a2, sizeof(info))) return -RELIEFOS_EFAULT;
+            if (pid > 0)
+                info.fields.child.uid = user_namespace_id_from_kernel_munged(
+                    sched_current_task()->user_ns, false, info.fields.child.uid);
             *(struct linux_siginfo *)(uintptr_t)a2 = info;
         }
         return pid < 0 ? pid : 0;

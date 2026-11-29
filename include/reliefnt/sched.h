@@ -457,6 +457,7 @@ int sched_signal_action(uint32_t pid, int signal_number, uint32_t operation,
  * @param signal_number POSIX signal number.
  * @return Number of signalled tasks, or a negative scheduler error.
  * CAP_KILL is checked in each target's owning user namespace.
+ * Each queued record maps the sender's real UID into that receiver's namespace.
  */
 int sched_signal_process_group(uint32_t sender_pid, uint32_t process_group,
                                int signal_number);
