@@ -30,7 +30,8 @@ static bool syscall_trace_task(const struct task *task);
  * @param number Linux syscall number.
  * @param fd Descriptor argument as signed low-32 bits; mmap uses argument five.
  * @param arg2 Third syscall argument for finit_module flag preflight, or mmap
- * fourth-argument flags so anonymous mappings ignore their numeric descriptor.
+ * fourth-argument flags so anonymous mappings ignore their numeric descriptor;
+ * fcntl uses its unsigned command to admit only byte-range lock operations.
  * @return Zero or negative authorization/validation/allocation errno. A matching
  * retry keeps the same object even if another thread closes/reuses fd; task_release_syscall_file ends ownership.
  */
@@ -148,14 +149,19 @@ static bool syscall_trace_task(const struct task *task)
  * @param number Linux syscall number.
  * @param fd Descriptor argument as signed low-32 bits; mmap uses argument five.
  * @param arg2 Third syscall argument for finit_module flag preflight, or mmap
- * fourth-argument flags so anonymous mappings ignore their numeric descriptor.
+ * fourth-argument flags so anonymous mappings ignore their numeric descriptor;
+ * fcntl uses its unsigned command to admit only byte-range lock operations.
  * @return Zero or negative authorization/validation/allocation errno. A matching
  * retry keeps the same object even if another thread closes/reuses fd; task_release_syscall_file ends ownership.
  */
 static int task_begin_syscall_io(struct task *task, uint64_t number, int32_t fd,
                                   uint64_t arg2)
 {
+    uint32_t command = (uint32_t)arg2;
     bool file_io = (number==LINUX_SYS_MMAP && !((uint32_t)arg2&LINUX_MAP_ANONYMOUS)) ||
+        (number == LINUX_SYS_FCNTL &&
+         ((command >= LINUX_F_GETLK && command <= LINUX_F_SETLKW) ||
+          (command >= LINUX_F_OFD_GETLK && command <= LINUX_F_OFD_SETLKW))) ||
         number == __NR_fsconfig || number == __NR_fsmount || number == __NR_move_mount ||
         number == __NR_pidfd_send_signal || number == LINUX_SYS_WAITID ||
         number == LINUX_SYS_READ || number == LINUX_SYS_WRITE ||
@@ -326,7 +332,8 @@ static bool syscall_execute_locked(struct task *calling_task, struct trap_frame 
     int pin_error=task_begin_syscall_io(calling_task,number,
         (int32_t)(number==LINUX_SYS_MMAP ? frame->r8 : wait_pidfd ? frame->rsi :
                   number==LINUX_SYS_WAITID ? (uint64_t)-1 : frame->rdi),
-        number==LINUX_SYS_MMAP ? frame->r10 : frame->rdx);
+        number==LINUX_SYS_MMAP ? frame->r10 :
+        number==LINUX_SYS_FCNTL ? frame->rsi : frame->rdx);
     task_lookup_scope_begin(calling_task,frame);
     uint64_t storage_generation=storage_wait_begin();
     storage_set_io_async_context(true);
@@ -434,7 +441,9 @@ static bool syscall_execute_locked(struct task *calling_task, struct trap_frame 
     if ((number == LINUX_SYS_EXECVE || number == LINUX_SYS_EXECVEAT) && result == -RELIEFOS_EAGAIN &&
         calling_task && calling_task->nproc_exceeded)
         eagain_from_nonblocking = 1;
-    if (number == LINUX_SYS_FCNTL && (uint32_t)frame->rsi == LINUX_F_SETLK && result == -RELIEFOS_EAGAIN)
+    if (number == LINUX_SYS_FCNTL &&
+        ((uint32_t)frame->rsi == LINUX_F_SETLK || (uint32_t)frame->rsi == LINUX_F_OFD_SETLK) &&
+        result == -RELIEFOS_EAGAIN)
         eagain_from_nonblocking = 1;
     /* Inactive VT presentation must return to the compositor, allowing its
      * loop to observe the switch and request a complete repaint on return. */

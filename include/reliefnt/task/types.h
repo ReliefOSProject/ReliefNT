@@ -122,6 +122,7 @@ struct task_file {
     uint32_t flags;
     uint32_t fd_flags;
     uint32_t flock_type;
+    uint64_t record_lock_owner; /* Stable OFD lock serial, preserved on promotion. */
     uint32_t kind;
     uint32_t io_owner;
     /* Epoll watches borrow this stable OFD identity and detach before final free. */

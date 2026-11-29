@@ -1,4 +1,4 @@
-/* Linux v6.12 fs/locks.c: POSIX byte-range locks owned by files_struct. */
+/* Linux byte-range locking ABI with descriptor-table and OFD ownership. */
 #include <reliefnt/syscall_internal.h>
 #include <reliefnt/syscall.h>
 #include <reliefnt/heap.h>
@@ -13,7 +13,7 @@
 #define LOCK_END 0x7fffffffffffffffLL
 struct record_lock {
     uint64_t owner;
-    uint32_t pid;
+    int32_t pid; /* -1 identifies an open-file-description lock. */
     struct storage_node node;
     int64_t start, end;
     int16_t type;
@@ -34,18 +34,28 @@ static struct record_lock_waiter {
 static uint32_t pending_count;
 static uint32_t pending_capacity;
 
+/** @brief Compare stable filesystem inode identities.
+ * @param a First borrowed inode snapshot. @param b Second borrowed snapshot.
+ * @return True for the same volume, inode number and inode type. */
 static bool same_inode(const struct storage_node *a, const struct storage_node *b)
 {
     return a->volume_id == b->volume_id && a->first_cluster == b->first_cluster && a->type == b->type;
 }
 
-uint64_t syscall_record_lock_owner(struct task *task)
+/** @brief Allocate a serial shared by tasks using one descriptor table.
+ * @param task Current execution-owned task with a live descriptor table.
+ * @return Nonzero lock owner unique among descriptor tables and OFDs. */
+static uint64_t syscall_record_lock_owner(struct task *task)
 {
     struct task_fd_table_state *table = sched_task_fds(task);
     if (!table->lock_owner) table->lock_owner = __atomic_add_fetch(&next_lock_owner, 1, __ATOMIC_RELAXED);
     return table->lock_owner;
 }
 
+/** @brief Release this descriptor table's POSIX locks on a closing inode.
+ * @param task Execution-owned table owner, nullable.
+ * @param descriptor Borrowed closing descriptor or OFD, nullable.
+ * OFD locks survive this operation. Wakes waiters after dropping POSIX locks. */
 void syscall_record_locks_close(struct task *task, struct task_file *descriptor)
 {
     struct task_file *file = task_file_description(descriptor);
@@ -56,11 +66,30 @@ void syscall_record_locks_close(struct task *task, struct task_file *descriptor)
     kernel_wait_queue_wake_all(&record_waiters);
 }
 
+/** @brief Release byte-range locks on the final close of an OFD.
+ * @param file Canonical OFD being retired under execution ownership, nullable.
+ * Clears its serial before storage reuse and wakes blocked lock requests.
+ * This does not allocate or dereference userspace. */
+void syscall_record_locks_release(struct task_file *file)
+{
+    if (!file || !file->record_lock_owner) return;
+    for (unsigned i = 0; i < RECORD_LOCK_MAX; ++i)
+        if (records[i].owner == file->record_lock_owner) records[i].owner = 0;
+    file->record_lock_owner = 0;
+    kernel_wait_queue_wake_all(&record_waiters);
+}
+
+/** @brief Test inclusive byte-range intersection.
+ * @param a First borrowed normalized range. @param b Second borrowed range.
+ * @return True when at least one byte is shared. */
 static bool overlap(const struct record_lock *a, const struct record_lock *b)
 {
     return a->start <= b->end && b->start <= a->end;
 }
 
+/** @brief Check conflicting POSIX or OFD locks from distinct owners.
+ * @param a First borrowed record. @param b Second borrowed record.
+ * @return True for overlapping locks on one inode with at least one writer. */
 static bool conflicts(const struct record_lock *a, const struct record_lock *b)
 {
     return a->owner && b->owner && a->owner != b->owner && same_inode(&a->node, &b->node) &&
@@ -118,7 +147,7 @@ static int pending_reserve_one(void)
 
 /* Linux bounds its POSIX lock deadlock walk to ten owners. */
 /**
- * @brief Search pending lock waits for a deadlock path to a target owner.
+ * @brief Search POSIX lock waits for a deadlock path, excluding OFD waits.
  * @param owner Owner whose pending requests are inspected.
  * @param target Owner sought by the wait-for walk.
  * @param depth Remaining owner edges allowed in this bounded search.
@@ -129,13 +158,18 @@ static bool waits_for(uint64_t owner, uint64_t target, unsigned depth)
     if (owner == target) return true;
     if (!depth) return false;
     for (uint32_t i = 0; i < pending_count; ++i) {
-        if (!pending[i].task || pending[i].request.owner != owner) continue;
+        if (!pending[i].task || pending[i].request.pid == -1 ||
+            pending[i].request.owner != owner) continue;
         for (unsigned j = 0; j < RECORD_LOCK_MAX; ++j)
             if (conflicts(&records[j], &pending[i].request) && waits_for(records[j].owner, target, depth - 1)) return true;
     }
     return false;
 }
 
+/** @brief Append one lock to an unpublished replacement table.
+ * @param destination Writable RECORD_LOCK_MAX-entry table.
+ * @param count In/out occupied entry count. @param record Borrowed lock to copy.
+ * @return Zero or -ENOLCK without changing a full table. */
 static int insert(struct record_lock *destination, unsigned *count, const struct record_lock *record)
 {
     if (*count == RECORD_LOCK_MAX) return -LINUX_ENOLCK;
@@ -143,6 +177,10 @@ static int insert(struct record_lock *destination, unsigned *count, const struct
     return 0;
 }
 
+/** @brief Atomically replace an owner's range, splitting and merging its locks.
+ * @param request Borrowed normalized POSIX or OFD lock/unlock request.
+ * @return Zero after publication and wakeup, or -ENOLCK preserving prior locks.
+ * Caller holds execution ownership; temporary storage can allocate. */
 static int replace_range(const struct record_lock *request)
 {
     struct record_lock *next = kernel_malloc(sizeof(records));
@@ -191,24 +229,30 @@ static int replace_range(const struct record_lock *request)
 }
 
 /**
- * @brief Query or update a POSIX byte-range lock for the current task.
+ * @brief Query or update POSIX or OFD byte-range locks for the current task.
  * @param fd Descriptor naming the regular file.
- * @param command F_GETLK, F_SETLK, or F_SETLKW operation.
+ * @param command F_GETLK/F_SETLK/F_SETLKW or their F_OFD counterparts.
  * @param pointer User pointer to a native flock request/result.
  * @return Zero, a blocking retry token, or a negative Linux errno.
+ * Uses the syscall's retained OFD across descriptor close/reuse. Caller holds
+ * execution ownership. OFD requests require l_pid=0 and report conflicts owned
+ * by an OFD with l_pid=-1; only POSIX requests participate in deadlock detection.
  */
 int64_t syscall_record_lock(int fd, uint32_t command, uint64_t pointer)
 {
     struct task *task = sched_current_task();
     syscall_record_lock_cancel(task);
     if (task && task->waiting_queue == &record_waiters) kernel_wait_queue_remove(&record_waiters, task);
-    struct task_file *file = task_file_for_fd(task, fd);
+    struct task_file *file = task_file_for_io(task, fd);
     if (!file || (file->flags & TASK_FILE_FLAG_PATH)) return -LINUX_EBADF;
     if (!user_range_ok(pointer, sizeof(struct native_flock))) return -LINUX_EFAULT;
     struct native_flock user;
     __builtin_memcpy(&user, (const void *)(uintptr_t)pointer, sizeof(user));
+    bool ofd = command == LINUX_F_OFD_GETLK || command == LINUX_F_OFD_SETLK ||
+        command == LINUX_F_OFD_SETLKW;
+    bool query = command == LINUX_F_GETLK || command == LINUX_F_OFD_GETLK;
     if (user.type < LINUX_F_RDLCK || user.type > LINUX_F_UNLCK ||
-        (command == LINUX_F_GETLK && user.type == LINUX_F_UNLCK)) return -LINUX_EINVAL;
+        (query && user.type == LINUX_F_UNLCK) || (ofd && user.pid)) return -LINUX_EINVAL;
     int64_t start;
     if (user.whence == 0) start = 0;
     else if (user.whence == 1) start = file->offset;
@@ -227,14 +271,18 @@ int64_t syscall_record_lock(int fd, uint32_t command, uint64_t pointer)
         if (__builtin_add_overflow(start, user.length, &start) || start < 0) return -LINUX_EINVAL;
     }
     if (file->node.type != RELIEFOS_FS_TYPE_FILE) return -LINUX_EBADF;
-    if (command != LINUX_F_GETLK && ((user.type == LINUX_F_RDLCK && !file_can_read(file)) ||
+    if (!query && ((user.type == LINUX_F_RDLCK && !file_can_read(file)) ||
         (user.type == LINUX_F_WRLCK && !file_can_write(file)))) return -LINUX_EBADF;
-    struct record_lock request = {.owner = syscall_record_lock_owner(task), .pid = sched_task_tgid(task),
+    if (ofd && !file->record_lock_owner)
+        file->record_lock_owner = __atomic_add_fetch(&next_lock_owner, 1, __ATOMIC_RELAXED);
+    struct record_lock request = {
+        .owner = ofd ? file->record_lock_owner : syscall_record_lock_owner(task),
+        .pid = ofd ? -1 : (int32_t)sched_task_tgid(task),
         .node = file->node, .type = user.type, .start = start, .end = end};
     for (unsigned i = 0; i < RECORD_LOCK_MAX && user.type != LINUX_F_UNLCK; ++i) {
         const struct record_lock *held = &records[i];
         if (!conflicts(held, &request)) continue;
-        if (command == LINUX_F_GETLK) {
+        if (query) {
             user.type = held->type;
             user.whence = 0;
             user.start = held->start;
@@ -242,8 +290,8 @@ int64_t syscall_record_lock(int fd, uint32_t command, uint64_t pointer)
             user.pid = held->pid;
             goto copy_result;
         }
-        if (command == LINUX_F_SETLK) return -LINUX_EAGAIN;
-        if (waits_for(held->owner, request.owner, 10)) return -LINUX_EDEADLK;
+        if (command == LINUX_F_SETLK || command == LINUX_F_OFD_SETLK) return -LINUX_EAGAIN;
+        if (!ofd && waits_for(held->owner, request.owner, 10)) return -LINUX_EDEADLK;
         int reserve = pending_reserve_one();
         if (reserve < 0) return reserve;
         pending[pending_count++] = (struct record_lock_waiter){
@@ -253,7 +301,7 @@ int64_t syscall_record_lock(int fd, uint32_t command, uint64_t pointer)
         kernel_wait_queue_block_current(&record_waiters);
         return KERNEL_SYSCALL_BLOCKED;
     }
-    if (command != LINUX_F_GETLK) return replace_range(&request);
+    if (!query) return replace_range(&request);
     user.type = LINUX_F_UNLCK;
 copy_result:
     if (!user_range_writable(pointer, sizeof(user))) return -LINUX_EFAULT;

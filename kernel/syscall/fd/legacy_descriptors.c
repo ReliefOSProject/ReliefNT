@@ -92,7 +92,9 @@ int64_t syscall_legacy_descriptors(uint64_t number, uint64_t a0, uint64_t a1, ui
         struct task *task = sched_current_task();
         /* fcntl's command is unsigned int; its argument remains unsigned long. */
         if (number == LINUX_SYS_FCNTL) a1 = (uint32_t)a1;
-        if (number == LINUX_SYS_FCNTL && (a1 == LINUX_F_GETLK || a1 == LINUX_F_SETLK || a1 == LINUX_F_SETLKW))
+        if (number == LINUX_SYS_FCNTL &&
+            ((a1 >= LINUX_F_GETLK && a1 <= LINUX_F_SETLKW) ||
+             (a1 >= LINUX_F_OFD_GETLK && a1 <= LINUX_F_OFD_SETLKW)))
             return syscall_record_lock((int32_t)a0, (uint32_t)a1, a2);
         if (number == LINUX_SYS_DUP) {
             struct task_file *source = task_file_for_fd(task, (int)a0);

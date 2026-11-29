@@ -49,7 +49,8 @@ static void clear_task_files(struct task *task);
  * @param file Descriptor slot or stable OFD to clear; null and unused entries are ignored.
  * @return Backing inode release result, or zero when no inode release is needed.
  * @note A final canonical release detaches weak epoll watches before releasing
- * OFD-owned resources. SCM queue and in-flight I/O references use this same path.
+ * OFD-owned resources, including byte-range locks. SCM queue and in-flight I/O
+ * references use this same path, keeping locks until the last reference ends.
  * Captured provider state closes before its inode/path/code can retire. Caller
  * holds execution ownership without graph/scheduler/module locks across cleanup;
  * the attachment writer charge ends before its OFD-owned path is released.
@@ -77,6 +78,7 @@ int clear_task_file_result(struct task_file *file)
     }
     if (file->references == 0) task_epoll_remove_file_description(file);
     syscall_flock_release_owner(file);
+    syscall_record_locks_release(file);
     if (file->notify_open && file->path_ref.mount && vfs_notify_event) {
         vfs_notify_event(&file->path_ref, file_can_write(file) ? IN_CLOSE_WRITE : IN_CLOSE_NOWRITE);
         file->notify_open = false;
@@ -517,7 +519,7 @@ void task_fifo_cancel(struct task *task)
  * any provider reference can retire. Retires imported vectors after draining.
  * Drains/retires a two-OFD transfer and its staging bytes before copied
  * lookup text and root/dirfd references, then cancels module
- * read denial before releasing the OFD/inode; final resource
+ * read denial and pending record-lock waits before releasing the OFD/inode; final resource
  * callbacks may perform I/O. Signals, call replacement and exit share this path.
  */
 void task_release_syscall_file(struct task *task)
@@ -540,6 +542,7 @@ void task_release_syscall_file(struct task *task)
     task_transfer_cancel(task);
     task_lookup_scope_cancel(task);
     module_file_cancel(task);
+    syscall_record_lock_cancel(task);
     task_sysv_msg_cancel(task);
     task_sysv_sem_cancel(task);
     task_fifo_cancel(task);

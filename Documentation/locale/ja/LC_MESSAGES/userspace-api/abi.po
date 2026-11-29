@@ -323,3 +323,27 @@ msgstr "``fsmount`` は未接続マウントのルートを指す ``O_PATH`` デ
 
 msgid "``move_mount`` 将持有的挂载根接入目标，支持来源和目标的空路径及符号链接标志。 目标所在挂载为共享挂载时，附着遵循既有传播规则。``MOUNT_ATTR_NOSYMFOLLOW`` 和 ``MOVE_MOUNT_BENEATH`` 返回 ``EINVAL``，调用方可使用对应的兼容回退。"
 msgstr "``move_mount`` は保持しているマウントルートを宛先に接続し、接続元と宛先の空パスおよびシンボリックリンクのフラグをサポートします。宛先のマウントが共有されている場合、接続には既存の伝播規則が適用されます。``MOUNT_ATTR_NOSYMFOLLOW`` と ``MOVE_MOUNT_BENEATH`` は ``EINVAL`` を返すため、呼び出し元はそれぞれの互換フォールバックを利用できます。"
+
+msgid "字节范围文件锁"
+msgstr "バイト範囲ファイルロック"
+
+msgid "``fcntl`` 支持 ``F_GETLK``、``F_SETLK``、``F_SETLKW`` 及 ``F_OFD_GETLK``、``F_OFD_SETLK``、``F_OFD_SETLKW``。POSIX 锁归描述符表 所有，关闭该表中指向同一 inode 的任意描述符会释放其 POSIX 锁。OFD 锁归打开 文件描述所有，dup 和 fork 共享锁，最后一个引用释放时清锁并唤醒等待者。 在途系统调用和传递中的描述符引用也会延长 OFD 锁的生命周期。"
+msgstr "``fcntl`` は ``F_GETLK``、``F_SETLK``、``F_SETLKW``、``F_OFD_GETLK``、``F_OFD_SETLK``、``F_OFD_SETLKW`` をサポートします。POSIX ロックは記述子テーブルに属し、そのテーブル内で同じ inode を指す記述子を閉じると解放されます。OFD ロックはオープンファイル記述に属し、dup と fork で共有され、最後の参照の解放時に解除されて待機者を起こします。実行中のシステムコールと転送中の記述子の参照も OFD ロックの寿命を延長します。"
+
+msgid "两类锁使用同一 inode 和范围冲突规则，包括同一进程持有的不同类型锁。相同 OFD 上的锁可转换、拆分和合并。OFD 请求的 ``l_pid`` 必须为零，否则返回 ``EINVAL``。查询到 OFD 冲突时 ``l_pid`` 为 -1，查询到 POSIX 冲突时为持锁 进程的 PID。``F_OFD_SETLK`` 遇到冲突返回 ``EAGAIN``。"
+msgstr "両種のロックは同じ inode と範囲の競合規則を使用し、同一プロセスが保持する異種ロックも競合します。同じ OFD 上のロックは変換、分割、結合できます。OFD 要求の ``l_pid`` はゼロである必要があり、それ以外は ``EINVAL`` を返します。競合照会の ``l_pid`` は OFD ロックでは -1、POSIX ロックでは所有プロセスの PID です。``F_OFD_SETLK`` は競合時に ``EAGAIN`` を返します。"
+
+msgid "``F_OFD_SETLKW`` 等待锁释放，信号处理沿用现有系统调用中断和重启规则。 OFD 等待不参与 POSIX 锁的死锁检测。六种锁命令均保留实际 OFD，阻塞期间其他 线程关闭并复用数字 FD 后，重试仍使用原打开文件描述。任务退出或调用取消会 移除待处理的锁请求，最终 OFD 引用释放后才能回收其锁。"
+msgstr "``F_OFD_SETLKW`` はロック解放を待ち、既存のシステムコールのシグナル中断と再開規則に従います。OFD の待機は POSIX ロックのデッドロック検出対象外です。6 種のロック命令は実際の OFD を保持します。待機中に別スレッドが数値 FD を閉じて再利用しても、再試行は元のオープンファイル記述を使用します。タスク終了または呼び出しのキャンセルで保留中の要求を削除し、保持済み OFD ロックは最後の参照の解放まで存続します。"
+
+msgid "``tools/test_record_locks.py`` 和 ``tools/test_linux_descriptors.py`` 覆盖范围 变更、冲突查询、内存不足回滚、dup/fork、最终引用释放及阻塞期间的 FD 复用。 ``tools/tests/record_locks_runtime_probe.c`` 提供原生用户态运行探针。"
+msgstr "``tools/test_record_locks.py`` と ``tools/test_linux_descriptors.py`` は範囲変更、競合照会、メモリ不足時のロールバック、dup/fork、最終参照の解放、待機中の FD 再利用を検証します。``tools/tests/record_locks_runtime_probe.c`` はネイティブユーザー空間の実行プローブです。"
+
+msgid "statx 挂载标识和根属性"
+msgstr "statx のマウント ID とルート属性"
+
+msgid "``statx()`` 成功时在 ``stx_attributes_mask`` 中报告支持 ``STATX_ATTR_MOUNT_ROOT``。只有实际查询到的路径是其所在挂载的根时，才在 ``stx_attributes`` 中设置该位。因此，目录绑定的目标是挂载根，同一 inode 经原挂载查询时不一定是。``AT_EMPTY_PATH`` 使用描述符持有的路径，不重新查找 可见名称；没有路径的匿名描述符不设置该属性。"
+msgstr "``statx()`` は成功時に ``stx_attributes_mask`` で ``STATX_ATTR_MOUNT_ROOT`` のサポートを報告する。実際に照会したパスが所属するマウントのルートである場合に限り、``stx_attributes`` にそのビットを設定する。したがってディレクトリのバインド先はマウントルートだが、同じ inode を元のマウントから照会してもルートとは限らない。``AT_EMPTY_PATH`` は可視の名前を再検索せず、ディスクリプターが保持するパスを使う。パスのない匿名ディスクリプターではこの属性を設定しない。"
+
+msgid "实际路径有挂载 ID 时，``statx()`` 在 ``stx_mask`` 中设置 ``STATX_MNT_ID``， 并在 ``stx_mnt_id`` 中返回与 ``/proc/self/mountinfo`` 一致的 ID，即使请求掩码 未指定该位。同一 inode 经不同挂载访问时可得到不同 ID。只有合成元数据、没有 实际挂载路径的对象不报告 ID。不支持 ``STATX_MNT_ID_UNIQUE``，不会将旧式 ID 标记为唯一 ID。输出页争用后重试时沿用同一份已完成的 inode 元数据、ID 和属性。"
+msgstr "実際のパスにマウント ID がある場合、``statx()`` は要求マスクに該当ビットがなくても ``stx_mask`` に ``STATX_MNT_ID`` を設定し、``stx_mnt_id`` に ``/proc/self/mountinfo`` と一致する ID を返す。同じ inode でも異なるマウント経由では別の ID が返り得る。合成メタデータしかなく実際のマウントパスを持たないオブジェクトは ID を報告しない。``STATX_MNT_ID_UNIQUE`` は未対応であり、従来の ID を一意とはみなさない。出力ページの競合による再試行では、取得済みの inode メタデータ、ID、属性をそのまま使う。"

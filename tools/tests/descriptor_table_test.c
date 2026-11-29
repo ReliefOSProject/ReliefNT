@@ -71,6 +71,7 @@ static int64_t descriptor_dispatch_vfork(const struct trap_frame *frame);
 #define sched_fork_current descriptor_dispatch_fork
 #define sched_vfork_current descriptor_dispatch_vfork
 #define RELIEFOS_SYSCALL_FRAME_DISPATCH descriptor_dispatch_regs
+#include "../../block/core/storage_wait.c"
 #include "modules/syscall_dispatch.h"
 #undef RELIEFOS_SYSCALL_FRAME_DISPATCH
 #undef sched_vfork_current
@@ -85,6 +86,10 @@ static int64_t descriptor_dispatch_vfork(const struct trap_frame *frame);
 void drm_file_close(struct task_file *file)
 { if (file) file->drm_file = NULL; }
 void drm_prime_file_close(struct task_file *file) { (void)file; }
+/** @brief Require the descriptor fixture to close only card/PRIME files.
+ * @param file Borrowed closing description, with no modeled sync fences. */
+void drm_sync_close(struct task_file *file)
+{ assert(file->kind != TASK_FILE_KIND_DRM_SYNC); }
 /* This fixture models only file operations, not device discovery/publication.
  * Real service admission/DRM publication is linked by drm_core_test and covered
  * by the native DRM coordinator; no broker implementation is stubbed here. */
@@ -181,6 +186,8 @@ static int64_t descriptor_dispatch_regs(struct task *task, uint64_t number,
     }
     if (number == LINUX_SYS_INIT_MODULE || number == LINUX_SYS_FINIT_MODULE)
         return -RELIEFOS_EAGAIN; /* The initializer's final Linux errno. */
+    if (number == LINUX_SYS_FCNTL)
+        return syscall_legacy_descriptors(number, a0, a1, a2, a3, a4, a5);
     assert((number == LINUX_SYS_READ || number == LINUX_SYS_READV) &&
            task == descriptor_dispatch_task);
     struct task_file *file = task_file_for_io(task, (int)a0);
@@ -520,6 +527,9 @@ uint32_t pty_vt_id(uint32_t number) { return number >= 1 && number <= 6 ? number
 int pty_is_active(uint32_t id)
 { return id == 7 || id == 65536u || id == 0x7fffffffu; }
 int pty_slave_open_allowed(uint32_t id) { return id == 7; }
+/** @brief Identify the fixture's legacy PTY endpoints.
+ * @param id Unused endpoint ID. @return Zero for the modeled legacy endpoints. */
+int pty_is_devpts(uint32_t id) { (void)id; return 0; }
 int pty_transfer_get(uint32_t id, uint32_t endpoint)
 {
     assert(endpoint == TASK_PTY_ENDPOINT_SLAVE);
@@ -595,12 +605,16 @@ static int descriptor_control_write(void *opaque, uint32_t control,
     return 0;
 }
 
+/** @brief Allocate a fixture task with descriptor capacity and unlimited file size.
+ * @param pid Fixture task identifier.
+ * @return Owned zero-initialized task with the modeled resource limits set. */
 static struct task *descriptor_audio_task(uint32_t pid)
 {
     struct task *task = calloc(1, sizeof(*task));
     assert(task);
     task->pid = pid;
     task->limits.nofile.rlim_cur = 64;
+    task->limits.fsize.rlim_cur = LINUX_RLIM_INFINITY;
     return task;
 }
 
@@ -1220,10 +1234,10 @@ static void test_materialized_console_permissions(void)
     assert(!console_references && !task_console_materialize_stdio(task));
     struct task_file *file=task_file_for_fd(task,0);assert(file && !file->path_ref.mount);
     struct linux_stat_abi original,changed;
-    assert(!metadata_fd_stat(task,0,&original));
+    assert(!linux_stat_from_fd(task,0,false,&original));
     assert(!syscall_permissions(NULL,task,LINUX_SYS_FCHMOD,0,0600,0,0,0));
     assert(!syscall_permissions(NULL,task,LINUX_SYS_FCHOWN,0,123,456,0,0));
-    assert(!metadata_fd_stat(task,0,&changed) && (changed.st_mode&07777)==0600 &&
+    assert(!linux_stat_from_fd(task,0,false,&changed) && (changed.st_mode&07777)==0600 &&
         changed.st_uid==123 && changed.st_gid==456);
     task->cap_effective=0;task->fsuid=789;
     assert(syscall_permissions(NULL,task,LINUX_SYS_FCHMOD,0,0666,0,0,0)==-RELIEFOS_EPERM);
@@ -1233,7 +1247,7 @@ static void test_materialized_console_permissions(void)
     file->flags&=~TASK_FILE_FLAG_PATH;
     assert(!syscall_permissions(NULL,task,LINUX_SYS_FCHOWN,0,original.st_uid,original.st_gid,0,0));
     assert(!syscall_permissions(NULL,task,LINUX_SYS_FCHMOD,0,original.st_mode&07777,0,0,0));
-    assert(!metadata_fd_stat(task,0,&changed) && changed.st_mode==original.st_mode &&
+    assert(!linux_stat_from_fd(task,0,false,&changed) && changed.st_mode==original.st_mode &&
         changed.st_uid==original.st_uid && changed.st_gid==original.st_gid);
     for(int fd=0;fd<3;++fd)task_discard_file_fd(task,fd);
     assert(!console_references);free(task);
@@ -1591,6 +1605,143 @@ static void test_flock_promotion(void)
         assert(!entry->used);
     }
     puts("PASS flock owner promotion: exclusive/shared, ENOMEM rollback and final close");
+}
+
+struct descriptor_record_lock {
+    int16_t type, whence;
+    int32_t padding;
+    int64_t start, length;
+    int32_t pid, trailing_padding;
+};
+
+/** @brief Exercise OFD locks through actual fcntl, dup/fork and final cleanup. */
+static void test_ofd_record_lock_lifetime(void)
+{
+    extern struct task *current_task[];
+    struct task *parent = calloc(1, sizeof(*parent)), *child = calloc(1, sizeof(*child));
+    assert(parent && child);
+    parent->pid = parent->tgid = 1388;
+    child->pid = child->tgid = 1389;
+    parent->limits.nofile.rlim_cur = child->limits.nofile.rlim_cur = 32;
+    descriptor_dispatch_task = parent;
+    current_task[0] = parent;
+    struct task_file *source, *observer;
+    int fd = task_allocate_fd(parent, 3, &source);
+    int other = task_allocate_fd(parent, 3, &observer);
+    assert(fd == 3 && other == 4);
+    source->flags = observer->flags = RELIEFOS_O_RDWR;
+    source->node = observer->node = (struct storage_node){
+        .type = RELIEFOS_FS_TYPE_FILE, .volume_id = 1, .first_cluster = 8801};
+    struct descriptor_record_lock lock = {.type = LINUX_F_WRLCK, .start = 10, .length = 20};
+    assert(!syscall_legacy_descriptors(LINUX_SYS_FCNTL, fd, LINUX_F_OFD_SETLK,
+                                     (uintptr_t)&lock, 0, 0, 0));
+    fail_allocation = 1;
+    assert(task_duplicate_file_fd(parent, fd, 5, 0) == -RELIEFOS_ENOMEM);
+    fail_allocation = 0;
+    assert(!source->description && source->record_lock_owner);
+    int alias = task_duplicate_file_fd(parent, fd, 5, 0);
+    assert(alias == 5 && source->description);
+    struct task_file *held = task_file_get(source);
+    assert(held && held->record_lock_owner);
+    child->fd_table = parent->fd_table;
+    assert(!syscall_clone_task_files(parent, child));
+    assert(!syscall_legacy_descriptors(LINUX_SYS_CLOSE, fd, 0, 0, 0, 0, 0));
+    assert(task_allocate_fd(parent, 3, &source) == fd);
+    source->flags = RELIEFOS_O_RDWR;
+    source->node = observer->node;
+    ++source->node.first_cluster;
+    assert(!syscall_legacy_descriptors(LINUX_SYS_CLOSE, fd, 0, 0, 0, 0, 0));
+    assert(!syscall_legacy_descriptors(LINUX_SYS_FCNTL, alias, LINUX_F_OFD_SETLK,
+                                     (uintptr_t)&lock, 0, 0, 0));
+
+    descriptor_dispatch_sleep_count = 0;
+    struct trap_frame frame = {.rax = LINUX_SYS_FCNTL, .rdi = other,
+        .rsi = (1ULL << 32) | LINUX_F_OFD_SETLK, .rdx = (uintptr_t)&lock,
+        .rip = 0x7002, .rsp = 0x8000};
+    syscall_dispatch_frame(&frame);
+    assert((int64_t)frame.rax == -RELIEFOS_EAGAIN && frame.rip == 0x7002);
+    assert(!parent->syscall_file && !parent->restart_syscall && !descriptor_dispatch_sleep_count);
+    assert(!syscall_legacy_descriptors(LINUX_SYS_CLOSE, alias, 0, 0, 0, 0, 0));
+    clear_task_files(child);
+    assert(!syscall_legacy_descriptors(LINUX_SYS_FCNTL, other, LINUX_F_OFD_GETLK,
+                                     (uintptr_t)&lock, 0, 0, 0));
+    assert(lock.type == LINUX_F_WRLCK && lock.pid == -1);
+    task_file_put(held);
+    lock.pid = 0;
+    assert(!syscall_legacy_descriptors(LINUX_SYS_FCNTL, other, LINUX_F_OFD_GETLK,
+                                     (uintptr_t)&lock, 0, 0, 0));
+    assert(lock.type == LINUX_F_UNLCK);
+    clear_task_files(parent);
+    sched_task_file_release(parent);
+    sched_task_file_release(child);
+    current_task[0] = descriptor_dispatch_task = NULL;
+    free(parent);
+    free(child);
+    puts("PASS OFD lock lifetime: inline promotion, dup/fork, unrelated close, FD reuse, retained reference, final release and nonblocking fcntl frame");
+}
+
+/** @brief Keep a blocked lock operation on its original OFD across fd reuse. */
+static void test_record_lock_retry_description(void)
+{
+    extern struct task *current_task[];
+    struct task *owner = calloc(1, sizeof(*owner)), *waiter = calloc(1, sizeof(*waiter));
+    assert(owner && waiter);
+    owner->pid = owner->tgid = 1386;
+    waiter->pid = waiter->tgid = 1387;
+    owner->limits.nofile.rlim_cur = waiter->limits.nofile.rlim_cur = 32;
+    struct task_file *source, *waiting;
+    assert(task_allocate_fd(owner, 3, &source) == 3);
+    assert(task_allocate_fd(waiter, 3, &waiting) == 3);
+    source->flags = waiting->flags = RELIEFOS_O_RDWR;
+    source->node = waiting->node = (struct storage_node){
+        .type = RELIEFOS_FS_TYPE_FILE, .volume_id = 1, .first_cluster = 8802};
+    fail_allocation = 1;
+    assert(!task_begin_syscall_io(waiter, LINUX_SYS_FCNTL, 3, LINUX_F_GETFD));
+    assert(!waiter->syscall_file);
+    assert(task_begin_syscall_io(waiter, LINUX_SYS_FCNTL, 3, LINUX_F_OFD_SETLKW) == -RELIEFOS_ENOMEM);
+    assert(!waiter->syscall_file && !waiting->description);
+    fail_allocation = 0;
+    const unsigned commands[] = {LINUX_F_GETLK, LINUX_F_SETLK, LINUX_F_SETLKW,
+        LINUX_F_OFD_GETLK, LINUX_F_OFD_SETLK, LINUX_F_OFD_SETLKW};
+    for (unsigned i = 0; i < sizeof(commands) / sizeof(commands[0]); ++i) {
+        assert(!task_begin_syscall_io(waiter, LINUX_SYS_FCNTL, 3, commands[i]));
+        assert(waiter->syscall_file == task_file_for_fd(waiter, 3));
+        task_release_syscall_file(waiter);
+    }
+    struct descriptor_record_lock lock = {.type = LINUX_F_WRLCK, .length = 1};
+    current_task[0] = descriptor_dispatch_task = owner;
+    assert(!syscall_record_lock(3, LINUX_F_OFD_SETLK, (uintptr_t)&lock));
+    current_task[0] = descriptor_dispatch_task = waiter;
+    assert(!task_begin_syscall_io(waiter, LINUX_SYS_FCNTL, 3, LINUX_F_OFD_SETLKW));
+    assert(syscall_record_lock(3, LINUX_F_OFD_SETLKW, (uintptr_t)&lock) == KERNEL_SYSCALL_BLOCKED);
+    struct task_file *held = waiter->syscall_file;
+    assert(waiter->waiting_queue);
+    assert(!syscall_legacy_descriptors(LINUX_SYS_CLOSE, 3, 0, 0, 0, 0, 0));
+    assert(task_allocate_fd(waiter, 3, &waiting) == 3);
+    waiting->flags = RELIEFOS_O_RDWR;
+    waiting->node = source->node;
+    ++waiting->node.first_cluster;
+    current_task[0] = descriptor_dispatch_task = owner;
+    lock.type = LINUX_F_UNLCK;
+    assert(!syscall_record_lock(3, LINUX_F_OFD_SETLK, (uintptr_t)&lock));
+    current_task[0] = descriptor_dispatch_task = waiter;
+    lock.type = LINUX_F_WRLCK;
+    assert(!task_begin_syscall_io(waiter, LINUX_SYS_FCNTL, 3, LINUX_F_OFD_SETLKW));
+    assert(task_file_for_io(waiter, 3) == held && held->node.first_cluster == 8802);
+    assert(!syscall_record_lock(3, LINUX_F_OFD_SETLKW, (uintptr_t)&lock));
+    assert(!waiter->waiting_queue && !waiting->record_lock_owner);
+    current_task[0] = descriptor_dispatch_task = owner;
+    assert(syscall_record_lock(3, LINUX_F_OFD_SETLK, (uintptr_t)&lock) == -RELIEFOS_EAGAIN);
+    task_release_syscall_file(waiter);
+    assert(!syscall_record_lock(3, LINUX_F_OFD_SETLK, (uintptr_t)&lock));
+    clear_task_files(owner);
+    clear_task_files(waiter);
+    sched_task_file_release(owner);
+    sched_task_file_release(waiter);
+    current_task[0] = descriptor_dispatch_task = NULL;
+    free(owner);
+    free(waiter);
+    puts("PASS record-lock admission: six commands, OOM rollback, GETFD, blocked close/reuse and final pinned release");
 }
 
 static void test_pty_descriptions(void)
@@ -2977,6 +3128,8 @@ static void test_proc_ofd_lifetime(void)
 
 int main(void)
 {
+    test_ofd_record_lock_lifetime();
+    test_record_lock_retry_description();
     test_proc_ofd_lifetime();
     assert(!audio_character_init());
     assert(!drm_character_init());

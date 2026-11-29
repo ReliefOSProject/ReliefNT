@@ -368,3 +368,27 @@ msgstr "``fsmount`` returns an ``O_PATH`` descriptor for the detached mount root
 
 msgid "``move_mount`` 将持有的挂载根接入目标，支持来源和目标的空路径及符号链接标志。 目标所在挂载为共享挂载时，附着遵循既有传播规则。``MOUNT_ATTR_NOSYMFOLLOW`` 和 ``MOVE_MOUNT_BENEATH`` 返回 ``EINVAL``，调用方可使用对应的兼容回退。"
 msgstr "``move_mount`` attaches the held mount root at a destination and supports the empty-path and symbolic-link flags for both source and destination. Attachment follows the existing propagation rules when the destination mount is shared. ``MOUNT_ATTR_NOSYMFOLLOW`` and ``MOVE_MOUNT_BENEATH`` return ``EINVAL``, allowing callers to use their corresponding compatibility fallbacks."
+
+msgid "字节范围文件锁"
+msgstr "Byte-range File Locks"
+
+msgid "``fcntl`` 支持 ``F_GETLK``、``F_SETLK``、``F_SETLKW`` 及 ``F_OFD_GETLK``、``F_OFD_SETLK``、``F_OFD_SETLKW``。POSIX 锁归描述符表 所有，关闭该表中指向同一 inode 的任意描述符会释放其 POSIX 锁。OFD 锁归打开 文件描述所有，dup 和 fork 共享锁，最后一个引用释放时清锁并唤醒等待者。 在途系统调用和传递中的描述符引用也会延长 OFD 锁的生命周期。"
+msgstr "``fcntl`` supports ``F_GETLK``, ``F_SETLK``, ``F_SETLKW``, ``F_OFD_GETLK``, ``F_OFD_SETLK`` and ``F_OFD_SETLKW``. POSIX locks belong to the descriptor table. Closing any descriptor for the same inode in that table releases its POSIX locks. OFD locks belong to the open-file description, are shared through dup and fork, and are released with the final reference, waking waiters. In-flight syscalls and descriptors in transit also extend the OFD lock lifetime."
+
+msgid "两类锁使用同一 inode 和范围冲突规则，包括同一进程持有的不同类型锁。相同 OFD 上的锁可转换、拆分和合并。OFD 请求的 ``l_pid`` 必须为零，否则返回 ``EINVAL``。查询到 OFD 冲突时 ``l_pid`` 为 -1，查询到 POSIX 冲突时为持锁 进程的 PID。``F_OFD_SETLK`` 遇到冲突返回 ``EAGAIN``。"
+msgstr "Both lock classes use the same inode and range conflict rules, including different lock classes held by one process. Locks on the same OFD can be converted, split and merged. OFD requests require ``l_pid`` to be zero, otherwise they return ``EINVAL``. A query reports ``l_pid`` as -1 for an OFD conflict and as the owning process PID for a POSIX conflict. ``F_OFD_SETLK`` returns ``EAGAIN`` on conflict."
+
+msgid "``F_OFD_SETLKW`` 等待锁释放，信号处理沿用现有系统调用中断和重启规则。 OFD 等待不参与 POSIX 锁的死锁检测。六种锁命令均保留实际 OFD，阻塞期间其他 线程关闭并复用数字 FD 后，重试仍使用原打开文件描述。任务退出或调用取消会 移除待处理的锁请求，最终 OFD 引用释放后才能回收其锁。"
+msgstr "``F_OFD_SETLKW`` waits for lock release and follows the existing syscall signal interruption and restart rules. OFD waits are excluded from POSIX lock deadlock detection. All six lock commands retain the actual OFD. If another thread closes and reuses the numeric FD while the operation blocks, retries continue using the original open-file description. Task exit or syscall cancellation removes the pending lock request. Held OFD locks survive until the final reference is released."
+
+msgid "``tools/test_record_locks.py`` 和 ``tools/test_linux_descriptors.py`` 覆盖范围 变更、冲突查询、内存不足回滚、dup/fork、最终引用释放及阻塞期间的 FD 复用。 ``tools/tests/record_locks_runtime_probe.c`` 提供原生用户态运行探针。"
+msgstr "``tools/test_record_locks.py`` and ``tools/test_linux_descriptors.py`` cover range changes, conflict queries, allocation-failure rollback, dup/fork, final reference release and FD reuse during blocking. ``tools/tests/record_locks_runtime_probe.c`` provides a native userspace runtime probe."
+
+msgid "statx 挂载标识和根属性"
+msgstr "statx mount ID and root attribute"
+
+msgid "``statx()`` 成功时在 ``stx_attributes_mask`` 中报告支持 ``STATX_ATTR_MOUNT_ROOT``。只有实际查询到的路径是其所在挂载的根时，才在 ``stx_attributes`` 中设置该位。因此，目录绑定的目标是挂载根，同一 inode 经原挂载查询时不一定是。``AT_EMPTY_PATH`` 使用描述符持有的路径，不重新查找 可见名称；没有路径的匿名描述符不设置该属性。"
+msgstr "On success, ``statx()`` reports support for ``STATX_ATTR_MOUNT_ROOT`` in ``stx_attributes_mask``. The bit is set in ``stx_attributes`` only when the actual path being queried is the root of its mount. The target of a directory bind is therefore a mount root, while querying the same inode through the original mount need not report it as one. ``AT_EMPTY_PATH`` uses the path retained by the descriptor rather than looking up a visible name again. Anonymous descriptors without a path do not have this attribute set."
+
+msgid "实际路径有挂载 ID 时，``statx()`` 在 ``stx_mask`` 中设置 ``STATX_MNT_ID``， 并在 ``stx_mnt_id`` 中返回与 ``/proc/self/mountinfo`` 一致的 ID，即使请求掩码 未指定该位。同一 inode 经不同挂载访问时可得到不同 ID。只有合成元数据、没有 实际挂载路径的对象不报告 ID。不支持 ``STATX_MNT_ID_UNIQUE``，不会将旧式 ID 标记为唯一 ID。输出页争用后重试时沿用同一份已完成的 inode 元数据、ID 和属性。"
+msgstr "If the actual path has a mount ID, ``statx()`` sets ``STATX_MNT_ID`` in ``stx_mask`` and returns the ID matching ``/proc/self/mountinfo`` in ``stx_mnt_id``, even if the request mask omits the bit. The same inode can have different IDs when accessed through different mounts. Objects with only synthetic metadata and no actual mount path do not report an ID. ``STATX_MNT_ID_UNIQUE`` is unsupported; legacy IDs are not marked as unique. A retry after output-page contention uses the same completed inode metadata, ID and attributes."

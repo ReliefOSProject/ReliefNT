@@ -383,3 +383,6 @@ msgstr "``recvmsg`` on datagram and sequenced-packet sockets can return a ``SOL_
 
 msgid "时间戳位于 ``SCM_CREDENTIALS`` 和 ``SCM_RIGHTS`` 之前。控制缓冲区不足时 按可用容量返回部分消息并设置 ``MSG_CTRUNC``。交换页等待后的重试保留已接收 数据包及其时间戳选项状态。"
 msgstr "The timestamp precedes ``SCM_CREDENTIALS`` and ``SCM_RIGHTS``. A short control buffer receives the portion that fits and sets ``MSG_CTRUNC``. Retries after a swapped-page wait retain the accepted packet and timestamp option state."
+
+msgid "启动时，探测到的 ISO9660 光盘按 ``/media/cdrom0``、``/media/cdrom1`` 等顺序 尝试挂载。若 ``/media`` 不存在，跳过自动挂载，不创建它；仍可用对应的光盘块设备 显式挂载。若父目录存在，只创建缺少的末级目录，不改变已有目录的元数据。其他 查找、创建或挂载错误不会被忽略。启动挂载图发布前失败时会释放图内挂载点引用并 返回原错误；后端若未能完成回收，将保留到重试。正常卸载的忙检查不变。"
+msgstr "At startup, detected ISO9660 discs are tried at ``/media/cdrom0``, ``/media/cdrom1`` and so on. If ``/media`` is absent, automount is skipped without creating it; the matching optical block device can still be mounted explicitly. If the parent exists, only missing leaf directories are created, leaving existing directory metadata unchanged. Other lookup, creation or mount failures are not ignored. A failure before the boot mount graph is published drops mountpoint references in that graph and returns the original error. Cleanup that the backend cannot finish is retained for retry. Normal unmount busy checks are unchanged."

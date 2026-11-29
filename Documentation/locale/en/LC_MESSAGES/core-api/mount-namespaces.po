@@ -182,3 +182,12 @@ msgstr ""
 "still own storage for boot and test graphs. The strict "
 "``vfs_namespace_destroy()`` refuses to destroy a graph with outstanding "
 "graph or external path references."
+
+msgid "游离挂载路径"
+msgstr "Detached mount paths"
+
+msgid "``vfs_mount_detached_root()`` 显式暴露尚未附着的挂载根并返回持有路径。 该路径及其子项可以进行常规查找、文件操作和根挂载重配置。游离根没有通向 命名空间的父边，描述符链接和不可达的工作目录以该挂载根为基准显示。 未暴露的内部挂载继续限制路径遍历；已经 lazy-unmount 的挂载不能重新发布。"
+msgstr "``vfs_mount_detached_root()`` explicitly exposes the root of a mount that has not yet been attached and returns a retained path. The path and its descendants support normal lookups, file operations and reconfiguration of the root mount. The detached root has no parent edge into a namespace. Descriptor links and unreachable working directories are rendered relative to that mount root. Internal mounts that have not been exposed still restrict traversal; a mount that has undergone lazy unmount cannot be published again."
+
+msgid "``vfs_mount_attach()`` 成功后，挂载和已持有路径转入目标命名空间的正常生命周期。 传播准备失败时保留游离状态、持有路径和原有策略，调用方可继续使用或重试。 路径与挂载引用在最后一次释放后按现有后端清理规则回收。"
+msgstr "After ``vfs_mount_attach()`` succeeds, the mount and its retained paths enter the normal lifecycle of the target namespace. If propagation preparation fails, the detached state, retained paths and existing policy remain intact so that the caller can continue using the mount or retry. After the last path and mount references are released, cleanup follows the existing backend rules."

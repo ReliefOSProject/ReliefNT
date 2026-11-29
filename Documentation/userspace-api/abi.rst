@@ -196,6 +196,29 @@ bind 源，并使递归 bind 跳过该子树。上游组失去最后一个成员
 连接到任务根时，原始 ``getcwd`` 返回以 ``(unreachable)`` 开头的路径。
 最后的引用释放后由 VFS 工作队列完成文件系统清理。
 
+字节范围文件锁
+==============
+
+``fcntl`` 支持 ``F_GETLK``、``F_SETLK``、``F_SETLKW`` 及
+``F_OFD_GETLK``、``F_OFD_SETLK``、``F_OFD_SETLKW``。POSIX 锁归描述符表
+所有，关闭该表中指向同一 inode 的任意描述符会释放其 POSIX 锁。OFD 锁归打开
+文件描述所有，dup 和 fork 共享锁，最后一个引用释放时清锁并唤醒等待者。
+在途系统调用和传递中的描述符引用也会延长 OFD 锁的生命周期。
+
+两类锁使用同一 inode 和范围冲突规则，包括同一进程持有的不同类型锁。相同 OFD
+上的锁可转换、拆分和合并。OFD 请求的 ``l_pid`` 必须为零，否则返回
+``EINVAL``。查询到 OFD 冲突时 ``l_pid`` 为 -1，查询到 POSIX 冲突时为持锁
+进程的 PID。``F_OFD_SETLK`` 遇到冲突返回 ``EAGAIN``。
+
+``F_OFD_SETLKW`` 等待锁释放，信号处理沿用现有系统调用中断和重启规则。
+OFD 等待不参与 POSIX 锁的死锁检测。六种锁命令均保留实际 OFD，阻塞期间其他
+线程关闭并复用数字 FD 后，重试仍使用原打开文件描述。任务退出或调用取消会
+移除待处理的锁请求，最终 OFD 引用释放后才能回收其锁。
+
+``tools/test_record_locks.py`` 和 ``tools/test_linux_descriptors.py`` 覆盖范围
+变更、冲突查询、内存不足回滚、dup/fork、最终引用释放及阻塞期间的 FD 复用。
+``tools/tests/record_locks_runtime_probe.c`` 提供原生用户态运行探针。
+
 glibc 线程与 CPU 状态兼容
 =========================
 

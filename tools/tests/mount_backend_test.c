@@ -248,6 +248,9 @@ void syscall_flock_release_owner(struct task_file *owner) { (void)owner; }
  * @param task Borrowed actor. @param descriptor Borrowed descriptor. */
 void syscall_record_locks_close(struct task *task, struct task_file *descriptor)
 { (void)task; (void)descriptor; }
+/** @brief Observe final close against the empty OFD lock registry.
+ * @param file Borrowed retiring description. */
+void syscall_record_locks_release(struct task_file *file) { (void)file; }
 /** @brief Retire an unwatched description in this fixture.
  * @param description Borrowed open description. */
 void task_epoll_remove_file_description(struct task_file *description) { (void)description; }

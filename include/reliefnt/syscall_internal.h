@@ -770,8 +770,20 @@ void task_pty_release_entry(struct task_pty_fd *entry);
 int task_pty_export_fd(struct task *task, int fd, struct task_pty_fd *out);
 int task_pty_import_fd(struct task *task, const struct task_pty_fd *source, uint32_t flags);
 void clear_task_file(struct task_file *file);
+/** @brief Query/update POSIX or OFD byte-range locks using the syscall OFD pin.
+ * @param fd Signed descriptor number. @param command F_*LK or F_OFD_*LK command.
+ * @param pointer User native flock input/output, with l_pid=0 for OFD requests.
+ * @return Zero, blocking retry token or negative errno, under execution ownership. */
 int64_t syscall_record_lock(int fd, uint32_t command, uint64_t pointer);
+/** @brief Release a descriptor table's POSIX locks for the closing inode.
+ * @param task Execution-owned table owner, nullable.
+ * @param descriptor Borrowed closing descriptor/OFD, nullable. Wakes waiters. */
 void syscall_record_locks_close(struct task *task, struct task_file *descriptor);
+/** @brief Release OFD locks at final description close and wake waiters.
+ * @param file Retiring canonical OFD, nullable, under execution ownership. */
+void syscall_record_locks_release(struct task_file *file);
+/** @brief Cancel a task's pending byte-range lock request.
+ * @param task Execution-owned task, nullable. Does not release held locks. */
 void syscall_record_lock_cancel(struct task *task);
 
 /** @brief Execute a native realtime clock discipline request. */
