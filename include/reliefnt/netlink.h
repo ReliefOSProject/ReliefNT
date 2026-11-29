@@ -6,13 +6,13 @@
 struct task;
 struct task_file;
 #define TASK_FILE_KIND_NETLINK 4u
-/** @brief Handle a route-netlink socket operation under execution ownership.
+/** @brief Handle a netlink socket operation under execution ownership.
  * @param number Native syscall number. @param a0 First argument. @param a1 Second argument.
  * @param a2 Third argument. @param a3 Fourth argument. @param a4 Fifth argument.
  * @param a5 Sixth argument. @return Syscall result or negative errno. */
 int64_t syscall_netlink(uint64_t number,uint64_t a0,uint64_t a1,uint64_t a2,
                         uint64_t a3,uint64_t a4,uint64_t a5);
-/** @brief Process a kernel-bound netlink datagram from a pinned OFD.
+/** @brief Send a route request or privileged userspace uevent from a pinned OFD.
  * @param file Retained OFD. @param data Validated bytes. @param length Byte count.
  * @param flags Linux flags. @param address Optional user destination. @param address_length
  * Destination size. @return Bytes accepted or negative errno. */
@@ -27,10 +27,13 @@ int task_netlink_recv(struct task_file *file,void *data,uint32_t length,uint32_t
 /** @brief Receive into caller-owned staging storage without retaining user pointers.
  * @param file Retained OFD. @param data Kernel output. @param length Capacity.
  * @param flags Linux flags. @param source Optional kernel source output.
- * @param source_length Output source length. @return Bytes, errno or blocked marker. */
+ * @param source_length Output source length when source is requested.
+ * @param credentials Optional output for the datagram's sender credentials.
+ * @return Bytes, negative errno or blocked marker. */
 int task_netlink_recv_staged(struct task_file *file,void *data,uint32_t length,uint32_t flags,
-                             void *source,uint32_t *source_length);
-/* Kernel-originated datagrams carry pid, uid and gid zero with SO_PASSCRED. */
+                             void *source,uint32_t *source_length,struct ucred *credentials);
+/** @brief Check whether the recipient requested SCM_CREDENTIALS.
+ * @param file Retained socket description. @return True when SO_PASSCRED is enabled. */
 bool task_netlink_passcred(const struct task_file *file);
 /* Publish KOBJ_CHANGE to group 1. All input is kernel-owned and is copied
  * before return. properties contains NUL-terminated environment entries. */

@@ -1154,7 +1154,7 @@ static int inet_receive_probe(struct task_file *file,uint32_t capacity,
     unsigned char byte=0;
     int result;
     if(file->kind==TASK_FILE_KIND_NETLINK)
-        result=task_netlink_recv_staged(file,&byte,0,flags|MSG_PEEK|MSG_TRUNC,NULL,NULL);
+        result=task_netlink_recv_staged(file,&byte,0,flags|MSG_PEEK|MSG_TRUNC,NULL,NULL,NULL);
     else if(file->kind==TASK_FILE_KIND_PACKET)
         result=task_packet_recv_staged(file,&byte,0,flags|MSG_PEEK|MSG_TRUNC,NULL,NULL);
     else if(file->kind==TASK_FILE_KIND_UDP)
@@ -2462,6 +2462,8 @@ complete_message: ;
  * @param total Validated aggregate vector capacity.
  * @param output Captured input length and output flags.
  * @return Bytes processed, negative errno, or the internal blocking sentinel.
+ * @note Netlink SO_PASSCRED reflects the sender metadata of the dequeued
+ * datagram rather than the receiver, for both kernel and userspace events.
  */
 static int64_t inet_message(struct task_file *file, uint64_t user_header,
                             struct msghdr message, uint32_t flags, bool receiving,
@@ -2566,17 +2568,17 @@ static int64_t inet_message(struct task_file *file, uint64_t user_header,
         struct sockaddr_storage source = {0};
         uint32_t source_length = 0;
         struct net_udp_rx_info udp_info = {0};
+        struct ucred netlink_credentials = {0};
+        if (netlink) ret = task_netlink_recv_staged(file, payload, output_size,
+            (flags & ~MSG_CMSG_CLOEXEC) | MSG_TRUNC, message.msg_name ? &source : NULL,
+            &source_length, netlink_passcred ? &netlink_credentials : NULL);
 #ifdef CONFIG_SWAP
-        if(netlink)ret=task_netlink_recv_staged(file,payload,output_size,(flags & ~MSG_CMSG_CLOEXEC)|MSG_TRUNC,
-                                                message.msg_name ? &source : NULL,&source_length);
         else if(packet)ret=task_packet_recv_ex(file,payload,output_size,(flags & ~MSG_CMSG_CLOEXEC)|MSG_TRUNC,
                                                message.msg_name ? &source : NULL,&source_length,&udp_info);
         else if(udp) ret=task_udp_recv_ex(file,payload,output_size,(flags & ~MSG_CMSG_CLOEXEC)|MSG_TRUNC,
                                          message.msg_name ? &source : NULL,&source_length,&udp_info);
         else ret=task_inet_recv(file,payload,output_size,flags);
 #else
-        if (netlink) ret = task_netlink_recv_staged(file, payload, size, (flags & ~MSG_CMSG_CLOEXEC) | MSG_TRUNC,
-                                                   message.msg_name ? &source : NULL, &source_length);
         else if (packet) ret = task_packet_recv_ex(file, payload, size, (flags & ~MSG_CMSG_CLOEXEC) | MSG_TRUNC,
                                                   message.msg_name ? &source : NULL,&source_length,&udp_info);
         else if (udp) ret = task_udp_recv_ex(file, payload, size, (flags & ~MSG_CMSG_CLOEXEC) | MSG_TRUNC,
@@ -2599,19 +2601,18 @@ static int64_t inet_message(struct task_file *file, uint64_t user_header,
         output->flags = datagram && (uint64_t)ret > size ? MSG_TRUNC : 0;
         uint64_t used = 0;
         if (netlink_passcred) {
-            const struct ucred credentials = {0};
             const uint64_t available = message.msg_control ? message.msg_controllen : 0;
-            if (available < CMSG_LEN(sizeof(credentials)))
+            if (available < CMSG_LEN(sizeof(netlink_credentials)))
                 output->flags |= MSG_CTRUNC;
             if (available >= CMSG_LEN(0)) {
                 uint64_t copy = available - CMSG_LEN(0);
-                if (copy > sizeof(credentials))
-                    copy = sizeof(credentials);
+                if (copy > sizeof(netlink_credentials))
+                    copy = sizeof(netlink_credentials);
                 const struct cmsghdr header = {
                     .cmsg_len = CMSG_LEN(copy), .cmsg_level = SOL_SOCKET, .cmsg_type = SCM_CREDENTIALS,
                 };
                 __builtin_memcpy(message.msg_control, &header, sizeof(header));
-                __builtin_memcpy((uint8_t *)message.msg_control + CMSG_LEN(0), &credentials, copy);
+                __builtin_memcpy((uint8_t *)message.msg_control + CMSG_LEN(0), &netlink_credentials, copy);
                 used = CMSG_SPACE(copy) < available ? CMSG_SPACE(copy) : available;
             }
         }

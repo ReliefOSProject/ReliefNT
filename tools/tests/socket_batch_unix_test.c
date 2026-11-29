@@ -55,8 +55,8 @@ int task_netlink_recv(struct task_file *file, void *data, uint32_t length,
 { (void)file; (void)data; (void)length; (void)flags; (void)address; (void)address_length; abort(); }
 /** @brief Fail if this UNIX fixture stages a netlink message. */
 int task_netlink_recv_staged(struct task_file *file, void *data, uint32_t length, uint32_t flags,
-                             void *source, uint32_t *source_length)
-{ (void)file; (void)data; (void)length; (void)flags; (void)source; (void)source_length; abort(); }
+                             void *source, uint32_t *source_length, struct ucred *credentials)
+{ (void)file; (void)data; (void)length; (void)flags; (void)source; (void)source_length; (void)credentials; abort(); }
 /** @brief Fail if this UNIX fixture reads netlink credential configuration. */
 bool task_netlink_passcred(const struct task_file *file)
 { (void)file; abort(); }

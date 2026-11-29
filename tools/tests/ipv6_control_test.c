@@ -215,6 +215,107 @@ static void check_netlink_reuseaddr(void)
     puts("PASS route and kobject netlink SO_REUSEADDR: state and exclusive port binding");
 }
 
+/** @brief Route processed device notifications without exposing the kernel group. */
+static void check_uevent_userspace_delivery(void)
+{
+    int sender = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK, NETLINK_KOBJECT_UEVENT, 0, 0);
+    int kernel = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK, NETLINK_KOBJECT_UEVENT, 0, 0);
+    int monitor = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK, NETLINK_KOBJECT_UEVENT, 0, 0);
+    int worker = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK, NETLINK_KOBJECT_UEVENT, 0, 0);
+    assert(sender >= 0 && kernel >= 0 && monitor >= 0 && worker >= 0);
+
+    current.pid = 651;
+    current.tgid = 650;
+    current.uid = 1000;
+    current.gid = 1001;
+    current.cap_effective = 0;
+    const struct sockaddr_nl sender_address = {.nl_family = AF_NETLINK, .nl_pid = 42, .nl_groups = 2};
+    const struct sockaddr_nl kernel_address = {.nl_family = AF_NETLINK, .nl_groups = 1};
+    const struct sockaddr_nl udev_address = {.nl_family = AF_NETLINK, .nl_groups = 2};
+    const struct sockaddr_nl worker_address = {.nl_family = AF_NETLINK, .nl_pid = 77};
+    const struct sockaddr_nl unknown_address = {.nl_family = AF_NETLINK, .nl_pid = 78};
+    const struct sockaddr_nl no_target = {.nl_family = AF_NETLINK};
+    assert(!call(__NR_bind, monitor, (uintptr_t)&udev_address, sizeof(udev_address), 0, 0));
+    assert(!call(__NR_bind, kernel, (uintptr_t)&kernel_address, sizeof(kernel_address), 0, 0));
+    assert(!call(__NR_bind, sender, (uintptr_t)&sender_address, sizeof(sender_address), 0, 0));
+    assert(!call(__NR_bind, worker, (uintptr_t)&worker_address, sizeof(worker_address), 0, 0));
+
+    const char payload[] = "processed-device";
+    assert(task_netlink_send(&files[sender], payload, sizeof(payload), 0,
+                            (uintptr_t)&udev_address, sizeof(udev_address)) == -LINUX_EPERM);
+    assert(task_netlink_send(&files[sender], payload, sizeof(payload), 0,
+                            (uintptr_t)&worker_address, sizeof(worker_address)) == -LINUX_EPERM);
+    current.cap_effective = 1ULL << CAP_NET_ADMIN;
+    assert(task_netlink_send(&files[sender], payload, sizeof(payload), 0,
+                            (uintptr_t)&kernel_address, sizeof(kernel_address)) == -LINUX_EPERM);
+    assert(task_netlink_send(&files[sender], payload, sizeof(payload), 0,
+                            (uintptr_t)&no_target, sizeof(no_target)) == -LINUX_EPERM);
+    assert(task_netlink_send(&files[sender], payload, sizeof(payload), 0,
+                            (uintptr_t)&unknown_address, sizeof(unknown_address)) == -LINUX_ECONNREFUSED);
+    assert(task_netlink_send(&files[sender], payload, sizeof(payload), 0,
+                            (uintptr_t)&udev_address, sizeof(udev_address)) == sizeof(payload));
+    current.uid = 2000;
+    current.gid = 2001;
+    char output[64];
+    assert(receive(kernel, output, sizeof(output)) == -LINUX_EAGAIN);
+    assert(receive(sender, output, sizeof(output)) == -LINUX_EAGAIN);
+    assert(receive(worker, output, sizeof(output)) == -LINUX_EAGAIN);
+
+    struct sockaddr_nl from = {0};
+    struct ucred credentials = {0};
+    uint32_t from_size = 0;
+    assert(task_netlink_recv_staged(&files[monitor], output, sizeof(output), MSG_PEEK,
+                                    &from, &from_size, &credentials) == sizeof(payload));
+    assert(from_size == sizeof(from) && from.nl_family == AF_NETLINK &&
+           from.nl_pid == sender_address.nl_pid && from.nl_groups == 2);
+    assert(credentials.pid == 650 && credentials.uid == 1000 && credentials.gid == 1001);
+    assert(receive(monitor, output, sizeof(output)) == sizeof(payload));
+    assert(!memcmp(output, payload, sizeof(payload)));
+    assert(receive(monitor, output, sizeof(output)) == -LINUX_EAGAIN);
+
+    assert(task_netlink_send(&files[sender], payload, sizeof(payload), 0,
+                            (uintptr_t)&worker_address, sizeof(worker_address)) == sizeof(payload));
+    assert(task_netlink_recv_staged(&files[worker], output, sizeof(output), MSG_DONTWAIT,
+                                    &from, &from_size, &credentials) == sizeof(payload));
+    assert(from.nl_pid == sender_address.nl_pid && !from.nl_groups);
+    assert(credentials.pid == 650 && credentials.uid == 2000 && credentials.gid == 2001);
+    assert(!memcmp(output, payload, sizeof(payload)));
+    assert(receive(monitor, output, sizeof(output)) == -LINUX_EAGAIN);
+    assert(receive(kernel, output, sizeof(output)) == -LINUX_EAGAIN);
+
+    const uint32_t userspace_group = 2;
+    assert(!call(__NR_setsockopt, monitor, SOL_NETLINK, NETLINK_DROP_MEMBERSHIP,
+                 (uintptr_t)&userspace_group, sizeof(userspace_group)));
+    assert(task_netlink_send(&files[sender], payload, sizeof(payload), 0,
+                            (uintptr_t)&udev_address, sizeof(udev_address)) == sizeof(payload));
+    assert(receive(monitor, output, sizeof(output)) == -LINUX_EAGAIN);
+    assert(!call(__NR_setsockopt, monitor, SOL_NETLINK, NETLINK_ADD_MEMBERSHIP,
+                 (uintptr_t)&userspace_group, sizeof(userspace_group)));
+    assert(task_netlink_send(&files[sender], payload, sizeof(payload), 0,
+                            (uintptr_t)&udev_address, sizeof(udev_address)) == sizeof(payload));
+    assert(receive(monitor, output, sizeof(output)) == sizeof(payload));
+
+    nl_multicast(NETLINK_KOBJECT_UEVENT, 1, payload, sizeof(payload), NULL, NULL);
+    assert(task_netlink_recv_staged(&files[kernel], output, sizeof(output), MSG_DONTWAIT,
+                                    &from, &from_size, &credentials) == sizeof(payload));
+    assert(!from.nl_pid && from.nl_groups == 1 &&
+           !credentials.pid && !credentials.uid && !credentials.gid);
+    assert(receive(monitor, output, sizeof(output)) == -LINUX_EAGAIN);
+
+    allocation_fail_after = 1; /* The snapshot succeeds but the unicast queue allocation fails. */
+    assert(task_netlink_send(&files[sender], payload, sizeof(payload), 0,
+                            (uintptr_t)&worker_address, sizeof(worker_address)) == -LINUX_ENOBUFS);
+    allocation_fail_after = -1;
+    assert(receive(worker, output, sizeof(output)) == -LINUX_EAGAIN);
+    for (int fd = 0; fd < 4; ++fd) {
+        task_netlink_release(&files[fd]);
+        files[fd] = (struct task_file){0};
+    }
+    current = (struct task){0};
+    assert(!allocations);
+    puts("PASS kobject uevent: userspace group isolation, privileged delivery and sender metadata");
+}
+
 /** @brief Exercise filter installation and message delivery on both netlink protocols. */
 static void check_netlink_filter(void)
 {
@@ -243,13 +344,13 @@ static void check_netlink_filter(void)
 
     uint8_t payload[] = {0, 0, 0, 0, 0x12, 0x34, 0x56, 0x78, 0xaa, 0xbb, 0xcc, 0xdd};
     uint8_t output[64];
-    nl_multicast(NETLINK_KOBJECT_UEVENT, 1, payload, sizeof(payload));
+    nl_multicast(NETLINK_KOBJECT_UEVENT, 1, payload, sizeof(payload), NULL, NULL);
     assert(receive(monitor, output, sizeof(output)) == 9);
     assert(!memcmp(output, payload, 9));
-    nl_multicast(NETLINK_KOBJECT_UEVENT, 1, payload, 7);
+    nl_multicast(NETLINK_KOBJECT_UEVENT, 1, payload, 7, NULL, NULL);
     assert(receive(monitor, output, sizeof(output)) == -LINUX_EAGAIN);
     payload[4] = 0x21;
-    nl_multicast(NETLINK_KOBJECT_UEVENT, 1, payload, sizeof(payload));
+    nl_multicast(NETLINK_KOBJECT_UEVENT, 1, payload, sizeof(payload), NULL, NULL);
     assert(receive(monitor, output, sizeof(output)) == -LINUX_EAGAIN);
     payload[4] = 0x12;
 
@@ -266,7 +367,7 @@ static void check_netlink_filter(void)
     };
     struct sock_fprog expression = {.len = sizeof(arithmetic) / sizeof(arithmetic[0]), .filter = arithmetic};
     assert(!call(__NR_setsockopt, monitor, SOL_SOCKET, SO_ATTACH_FILTER, (uintptr_t)&expression, sizeof(expression)));
-    nl_multicast(NETLINK_KOBJECT_UEVENT, 1, payload, sizeof(payload));
+    nl_multicast(NETLINK_KOBJECT_UEVENT, 1, payload, sizeof(payload), NULL, NULL);
     assert(receive(monitor, output, sizeof(output)) == 9);
     struct sock_filter invalid_path[] = {
         BPF_STMT(BPF_LD | BPF_W | BPF_IMM, 0),
@@ -291,7 +392,7 @@ static void check_netlink_filter(void)
     };
     struct sock_fprog zero_divisor = {.len = 4, .filter = divide};
     assert(!call(__NR_setsockopt, monitor, SOL_SOCKET, SO_ATTACH_FILTER, (uintptr_t)&zero_divisor, sizeof(zero_divisor)));
-    nl_multicast(NETLINK_KOBJECT_UEVENT, 1, payload, sizeof(payload));
+    nl_multicast(NETLINK_KOBJECT_UEVENT, 1, payload, sizeof(payload), NULL, NULL);
     assert(receive(monitor, output, sizeof(output)) == -LINUX_EAGAIN);
     assert(!call(__NR_setsockopt, monitor, SOL_SOCKET, SO_ATTACH_FILTER, data, sizeof(program)));
 
@@ -303,10 +404,10 @@ static void check_netlink_filter(void)
         assert(call(__NR_setsockopt, monitor, SOL_SOCKET, SO_ATTACH_FILTER, data, sizeof(program)) == -LINUX_ENOMEM);
         allocation_fail_after = -1;
     }
-    nl_multicast(NETLINK_KOBJECT_UEVENT, 1, payload, sizeof(payload));
+    nl_multicast(NETLINK_KOBJECT_UEVENT, 1, payload, sizeof(payload), NULL, NULL);
     assert(receive(monitor, output, sizeof(output)) == 9);
     assert(!call(__NR_setsockopt, monitor, SOL_SOCKET, SO_DETACH_FILTER, (uintptr_t)&value, sizeof(value)));
-    nl_multicast(NETLINK_KOBJECT_UEVENT, 1, payload, sizeof(payload));
+    nl_multicast(NETLINK_KOBJECT_UEVENT, 1, payload, sizeof(payload), NULL, NULL);
     assert(receive(monitor, output, sizeof(output)) == (int)sizeof(payload));
 
     struct sock_filter reject[] = {BPF_STMT(BPF_RET | BPF_K, 0)};
@@ -347,6 +448,7 @@ static void check_netlink_filter(void)
 int main(void)
 {
     check_netlink_reuseaddr();
+    check_uevent_userspace_delivery();
     assert(!net_interface_register(2));
     check_netlink_filter();
     net_config.local_ip=0x0a00020f; net_config.subnet_mask=0xffffff00;

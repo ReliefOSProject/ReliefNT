@@ -94,6 +94,15 @@ msgstr ""
 "retroactively acquire a limit, and existing contents must fit under any "
 "new limit, matching Linux shmem reconfiguration constraints."
 
+msgid "设备事件"
+msgstr "Device events"
+
+msgid "``AF_NETLINK`` 的 ``NETLINK_KOBJECT_UEVENT`` 使用组 1 发送内核设备通知， 使用组 2 接收 udev 处理后的通知。绑定组掩码或增减组成员资格不需要额外权限。 组 2 的发送和指定非零端口的单播需要有效的 ``CAP_NET_ADMIN``；用户态不能 写入组 1，亦不能通过端口 0 注入内核事件。发送侧需要显式指定目标。"
+msgstr "``NETLINK_KOBJECT_UEVENT`` on ``AF_NETLINK`` uses group 1 for kernel device notifications and group 2 for notifications processed by udev. Binding a group mask or joining and leaving groups requires no additional privilege. Sending to group 2 or unicasting to a nonzero port requires effective ``CAP_NET_ADMIN``. Userspace cannot send to group 1 or inject kernel events through port 0. The sender must specify an explicit destination."
+
+msgid "接收方的 ``sockaddr_nl`` 报告发送端口和多播组掩码，单播的组掩码为 0。 开启 ``SO_PASSCRED`` 后，``recvmsg`` 返回入队时的发送进程 ID、真实 UID 和 GID；内核事件的端口及凭据均为 0。经典 BPF 过滤在入队前执行。数据报最多 8192 字节；多播接收方超出队列容量时报告 ``ENOBUFS``，单播发送方遇到满 队列时收到 ``EAGAIN``。"
+msgstr "The receiver's ``sockaddr_nl`` reports the sender's port and the multicast group mask, which is zero for unicast. With ``SO_PASSCRED`` enabled, ``recvmsg`` returns the sender's process ID, real UID, and real GID captured at enqueue time. Kernel events carry zero for the port and all credentials. Classic BPF filtering runs before enqueue. Datagrams are limited to 8192 bytes. Multicast receivers report ``ENOBUFS`` when their queue overflows, and unicast senders receive ``EAGAIN`` when the destination queue is full."
+
 msgid "devpts"
 msgstr "devpts"
 

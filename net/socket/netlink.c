@@ -29,7 +29,15 @@
  * A linked registry has no artificial process/socket count limit. */
 #define NL_MESSAGE_MAX 8192u
 #define NL_QUEUE_BUDGET (8u * NL_MESSAGE_MAX)
-struct netlink_message { struct netlink_message *next; uint32_t length, groups; uint8_t data[]; };
+#define NL_UEVENT_KERNEL_GROUP 1u
+#define NL_UEVENT_UDEV_GROUP 2u
+#define NL_UEVENT_GROUPS (NL_UEVENT_KERNEL_GROUP | NL_UEVENT_UDEV_GROUP)
+struct netlink_message {
+    struct netlink_message *next;
+    uint32_t length, groups, port;
+    struct ucred credentials;
+    uint8_t data[];
+};
 struct netlink_socket {
     struct netlink_socket *next;
     struct netlink_message *head, *tail;
@@ -61,14 +69,14 @@ static uint32_t nl_previous_link_count;
 static bool nl_snapshot_ready;
 #define NL_SUPPORTED_GROUPS (RTMGRP_LINK|RTMGRP_IPV6_IFADDR|RTMGRP_IPV6_ROUTE)
 
-/** @brief Resolve the route socket attached to an open description.
+/** @brief Resolve the netlink socket attached to an open description.
  * @param file Borrowed OFD. @return State or NULL for another kind. */
 static struct netlink_socket *nl_socket(const struct task_file *file)
 { return file && file->kind == TASK_FILE_KIND_NETLINK ? (void *)(uintptr_t)file->aux : NULL; }
 
 /** @brief Test a nonzero port against every bound endpoint.
  * @param port Proposed ID. @param except Socket excluded from the comparison.
- * @return True when another live route socket already owns it. */
+ * @return True when another socket in the protocol already owns it. */
 static bool nl_port_used(uint32_t port, const struct netlink_socket *except)
 {
     for (struct netlink_socket *s = netlink_sockets; s; s = s->next)
@@ -396,7 +404,7 @@ static int nl_initial_snapshot(void)
 static int nl_set_groups(struct netlink_socket *s, uint32_t groups)
 {
     if (s->protocol == NETLINK_KOBJECT_UEVENT) {
-        if (groups & ~1u)
+        if (groups & ~NL_UEVENT_GROUPS)
             return -LINUX_EOPNOTSUPP;
         s->groups = groups;
         return 0;
@@ -421,35 +429,54 @@ static void nl_overrun(uint32_t group)
     kernel_poll_readiness_notify();
 }
 
-/** @brief Filter and queue one multicast datagram for each matching subscriber.
- * @param protocol Netlink protocol. @param group Linux group bit.
- * @param data Kernel-owned datagram. @param length Datagram length.
+/** @brief Filter and queue one datagram with its source metadata.
+ * @param s Recipient. @param port Source netlink port (zero for kernel).
+ * @param group Destination group bit, or zero for unicast.
+ * @param data Validated datagram. @param length Original length.
+ * @param credentials Sender's credential snapshot, or NULL for kernel.
+ * @return Queued length, zero if filtered, or negative errno.
  */
-static void nl_multicast(int protocol, uint32_t group, const void *data, uint32_t length)
+static int nl_queue_datagram(struct netlink_socket *s, uint32_t port, uint32_t group,
+                             const void *data, uint32_t length, const struct ucred *credentials)
+{
+    uint32_t admitted = socket_filter_run(s->filter, data, length);
+    if (!admitted)
+        return 0;
+    if (s->queued_bytes > NL_QUEUE_BUDGET - NL_MESSAGE_MAX)
+        return -LINUX_EAGAIN;
+    struct netlink_message *message = kernel_malloc(sizeof(*message) + admitted);
+    if (!message)
+        return -LINUX_ENOBUFS;
+    *message = (struct netlink_message){.length = admitted, .groups = group, .port = port};
+    if (credentials)
+        message->credentials = *credentials;
+    __builtin_memcpy(message->data, data, admitted);
+    if (s->tail)
+        s->tail->next = message;
+    else
+        s->head = message;
+    s->tail = message;
+    s->queued_bytes += NL_MESSAGE_MAX;
+    return (int)admitted;
+}
+
+/** @brief Fan out to subscribed sockets, reporting per-recipient queue overruns.
+ * @param protocol Netlink protocol. @param group Linux group bit.
+ * @param data Validated datagram. @param length Datagram length.
+ * @param sender Sending socket, excluded from fanout, or NULL for kernel.
+ * @param credentials Sender's credential snapshot, or NULL for kernel.
+ */
+static void nl_multicast(int protocol, uint32_t group, const void *data, uint32_t length,
+                         const struct netlink_socket *sender, const struct ucred *credentials)
 {
     bool notified = false;
     for (struct netlink_socket *s = netlink_sockets; s; s = s->next) {
-        if (s->protocol != protocol || !(s->groups & group))
+        if (s == sender || s->protocol != protocol || !(s->groups & group))
             continue;
-        uint32_t admitted = socket_filter_run(s->filter, data, length);
-        if (!admitted)
-            continue;
-        notified = true;
-        struct netlink_message *message = NULL;
-        if (s->queued_bytes <= NL_QUEUE_BUDGET - NL_MESSAGE_MAX)
-            message = kernel_malloc(sizeof(*message) + admitted);
-        if (!message) {
+        int result = nl_queue_datagram(s, sender ? sender->port : 0, group, data, length, credentials);
+        if (result < 0)
             s->overrun = true;
-            continue;
-        }
-        *message = (struct netlink_message){.length = admitted, .groups = group};
-        __builtin_memcpy(message->data, data, admitted);
-        if (s->tail)
-            s->tail->next = message;
-        else
-            s->head = message;
-        s->tail = message;
-        s->queued_bytes += NL_MESSAGE_MAX;
+        notified |= result != 0;
     }
     if (notified)
         kernel_poll_readiness_notify();
@@ -475,7 +502,7 @@ void netlink_uevent_change(const char *devpath, const char *subsystem,
     text_unsigned(&stream, ++uevent_seqnum);
     text_bytes(&stream, "", 1);
     if (stream.position <= sizeof(payload))
-        nl_multicast(NETLINK_KOBJECT_UEVENT, 1, payload, stream.written);
+        nl_multicast(NETLINK_KOBJECT_UEVENT, NL_UEVENT_KERNEL_GROUP, payload, stream.written, NULL, NULL);
 }
 EXPORT_SYMBOL(netlink_uevent_change);
 
@@ -523,7 +550,7 @@ static void nl_publish(uint32_t group,uint16_t type,const void *value,bool up)
            group==RTMGRP_IPV6_ROUTE ? nl_route6(&b,0,value,type,false) :
            nl_link_snapshot(&b,0,false,type,value);
     if (rc) { kernel_free(message); nl_overrun(group); return; }
-    nl_multicast(NETLINK_ROUTE, group, message->data, b.used);
+    nl_multicast(NETLINK_ROUTE, group, message->data, b.used, NULL, NULL);
     kernel_free(message);
 }
 
@@ -973,7 +1000,60 @@ static int nl_request(struct nl_builder *b, const struct nlmsghdr *h)
     return 0;
 }
 
-/** @brief Process one complete kernel-bound datagram and filter bounded replies.
+/** @brief Deliver a udev datagram to the userspace multicast group or a worker port.
+ * @param sender Sending socket under execution ownership. @param data Validated bytes.
+ * @param length Nonzero bounded payload size. @param address Explicit user destination.
+ * @param address_length User address size. @return Bytes accepted or negative errno.
+ * @note The caller needs CAP_NET_ADMIN. Kernel-originated group 1 is not writable.
+ */
+static int nl_uevent_send(struct netlink_socket *sender, const void *data, uint32_t length,
+                          uint64_t address, uint32_t address_length)
+{
+    struct task *task = sched_current_task();
+    if (!task || !(task->cap_effective & (1ULL << CAP_NET_ADMIN)) || !address)
+        return -LINUX_EPERM;
+    struct sockaddr_nl dst;
+    if ((int32_t)address_length < (int32_t)sizeof(dst))
+        return -LINUX_EINVAL;
+    int rc = socket_user_import(task, address, &dst, sizeof(dst));
+    if (rc)
+        return rc;
+    if (dst.nl_family != AF_NETLINK)
+        return -LINUX_EAFNOSUPPORT;
+    if ((dst.nl_groups & NL_UEVENT_KERNEL_GROUP) || (!dst.nl_groups && !dst.nl_pid))
+        return -LINUX_EPERM;
+    if (dst.nl_groups && (dst.nl_groups != NL_UEVENT_UDEV_GROUP || dst.nl_pid))
+        return -LINUX_EOPNOTSUPP;
+
+    rc = nl_autobind(sender, task);
+    if (rc)
+        return rc;
+    const struct ucred credentials = {(int32_t)sched_task_tgid(task), task->uid, task->gid};
+    void *payload = kernel_malloc(length);
+    if (!payload)
+        return -LINUX_ENOBUFS;
+    __builtin_memcpy(payload, data, length);
+    if (dst.nl_groups) {
+        nl_multicast(NETLINK_KOBJECT_UEVENT, dst.nl_groups, payload, length, sender, &credentials);
+        rc = (int)length;
+    } else {
+        rc = -LINUX_ECONNREFUSED;
+        for (struct netlink_socket *s = netlink_sockets; s; s = s->next) {
+            if (s->protocol != sender->protocol || !s->bound || s->port != dst.nl_pid)
+                continue;
+            rc = nl_queue_datagram(s, sender->port, 0, payload, length, &credentials);
+            if (rc > 0)
+                kernel_poll_readiness_notify();
+            if (rc >= 0)
+                rc = (int)length;
+            break;
+        }
+    }
+    kernel_free(payload);
+    return rc;
+}
+
+/** @brief Process a route request or deliver a privileged userspace uevent.
  * @param file Pinned OFD. @param data Validated bytes. @param length Input length.
  * @param flags Linux send flags. @param address Optional user destination.
  * @param address_length Address length. @return Bytes accepted or errno. */
@@ -982,9 +1062,12 @@ int task_netlink_send(struct task_file *file,const void *data,uint32_t length,ui
 {
     struct netlink_socket *s=nl_socket(file);
     if (!s) return -LINUX_EBADF;
-    if (s->protocol == NETLINK_KOBJECT_UEVENT)
-        return -LINUX_EPERM;
     if (flags & ~(MSG_DONTWAIT|MSG_NOSIGNAL)) return -LINUX_EOPNOTSUPP;
+    if (s->protocol == NETLINK_KOBJECT_UEVENT) {
+        if (!length) return -LINUX_ENODATA;
+        if (length > NL_MESSAGE_MAX) return -LINUX_EMSGSIZE;
+        return nl_uevent_send(s, data, length, address, address_length);
+    }
     if (!length || length > NL_MESSAGE_MAX) return -LINUX_EMSGSIZE;
     if (address) {
         if (address_length < sizeof(struct sockaddr_nl)) return -LINUX_EINVAL;
@@ -1042,7 +1125,7 @@ int task_netlink_send(struct task_file *file,const void *data,uint32_t length,ui
         pos+=NLMSG_ALIGN(h->nlmsg_len);
     }
     kernel_free(bytes);
-    message->next=NULL; message->length=builder.used; message->groups=0;
+    *message = (struct netlink_message){.length = builder.used};
     struct netlink_message *replies[2]={message,completion};
     bool published = false;
     for (unsigned i=0;i<2;++i) {
@@ -1064,9 +1147,11 @@ int task_netlink_send(struct task_file *file,const void *data,uint32_t length,ui
  * @param file Retained OFD. @param data Writable destination. @param length Capacity.
  * @param flags Native flags. @param address Optional user source. @param address_length
  * User length pointer. @param source Optional staged source. @param source_length Optional
- * staged length. @return Byte count, errno, or blocked marker. */
+ * staged length. @param credentials Optional staged sender credentials.
+ * @return Byte count, errno, or blocked marker. */
 static int nl_receive(struct task_file *file,void *data,uint32_t length,uint32_t flags,
-                      uint64_t address,uint64_t address_length,void *source,uint32_t *source_length)
+                      uint64_t address,uint64_t address_length,void *source,uint32_t *source_length,
+                      struct ucred *credentials)
 {
     struct netlink_socket *s=nl_socket(file);
     if (!s) return -LINUX_EBADF;
@@ -1077,7 +1162,8 @@ static int nl_receive(struct task_file *file,void *data,uint32_t length,uint32_t
         sched_sleep_current_until(time_ticks()+1);
         return KERNEL_SYSCALL_BLOCKED;
     }
-    struct sockaddr_nl from={.nl_family=AF_NETLINK,.nl_groups=s->head->groups};
+    struct netlink_message *m=s->head;
+    struct sockaddr_nl from={.nl_family=AF_NETLINK,.nl_pid=m->port,.nl_groups=m->groups};
     if (address) {
         uint32_t cap; int rc=socket_user_length(sched_current_task(),address_length,&cap); if (rc) return rc;
         if ((int32_t)cap<0) return -LINUX_EINVAL;
@@ -1088,7 +1174,7 @@ static int nl_receive(struct task_file *file,void *data,uint32_t length,uint32_t
         *(uint32_t *)(uintptr_t)address_length=sizeof(from);
     }
     if (source && source_length) { __builtin_memcpy(source,&from,sizeof(from)); *source_length=sizeof(from); }
-    struct netlink_message *m=s->head;
+    if (credentials) *credentials=m->credentials;
     uint32_t copied=length<m->length ? length : m->length;
     if (copied) __builtin_memcpy(data,m->data,copied);
     int result=(flags & MSG_TRUNC) ? (int)m->length : (int)copied;
@@ -1099,20 +1185,24 @@ static int nl_receive(struct task_file *file,void *data,uint32_t length,uint32_t
     return result;
 }
 
-/** @brief Receive one route-netlink datagram with optional user source address.
+/** @brief Receive one netlink datagram with optional user source address.
  * @param file Retained OFD. @param data Output. @param length Capacity. @param flags Flags.
  * @param address User source. @param address_length User socklen. @return Bytes or errno. */
 int task_netlink_recv(struct task_file *file,void *data,uint32_t length,uint32_t flags,
                       uint64_t address,uint64_t address_length)
-{ return nl_receive(file,data,length,flags,address,address_length,NULL,NULL); }
+{ return nl_receive(file,data,length,flags,address,address_length,NULL,NULL,NULL); }
 
 /** @brief Receive into kernel-owned buffers for atomic staged user output.
  * @param file Retained OFD. @param data Kernel output. @param length Capacity. @param flags Flags.
- * @param source Optional source buffer. @param source_length Output size. @return Bytes or errno. */
+ * @param source Optional source buffer. @param source_length Output size.
+ * @param credentials Optional output for the datagram's sender credentials.
+ * @return Bytes, negative errno or blocked marker. */
 int task_netlink_recv_staged(struct task_file *file,void *data,uint32_t length,uint32_t flags,
-                             void *source,uint32_t *source_length)
-{ return nl_receive(file,data,length,flags,0,0,source,source_length); }
+                             void *source,uint32_t *source_length,struct ucred *credentials)
+{ return nl_receive(file,data,length,flags,0,0,source,source_length,credentials); }
 
+/** @brief Check the recipient's SO_PASSCRED setting.
+ * @param file Retained socket description. @return True when enabled. */
 bool task_netlink_passcred(const struct task_file *file)
 {
     const struct netlink_socket *s = nl_socket(file);
@@ -1245,7 +1335,7 @@ int64_t syscall_netlink(uint64_t number,uint64_t a0,uint64_t a1,uint64_t a2,
             uint32_t group; int rc=socket_user_import(task,a3,&group,sizeof(group)); if (rc) return rc;
             if (!group || group>32) return -LINUX_EINVAL;
             uint32_t mask=1u<<(group-1);
-            if (!(mask & (s->protocol == NETLINK_ROUTE ? NL_SUPPORTED_GROUPS : 1u)))
+            if (!(mask & (s->protocol == NETLINK_ROUTE ? NL_SUPPORTED_GROUPS : NL_UEVENT_GROUPS)))
                 return -LINUX_EOPNOTSUPP;
             return nl_set_groups(s,a2==NETLINK_ADD_MEMBERSHIP ? s->groups|mask : s->groups&~mask);
         }
