@@ -15,6 +15,7 @@ static bool swap_replace_passed;
 static uint64_t readonly;
 static unsigned allocations;
 static unsigned pty_holds;
+static struct linux_timespec fixture_realtime = {100, 123456789};
 /* AF_UNIX cases must not cross into another socket family's backend. */
 int task_udp_recv(struct task_file *f, void *b, uint32_t n, uint32_t flags, uint64_t a, uint64_t l)
 { (void)f; (void)b; (void)n; (void)flags; (void)a; (void)l; abort(); }
@@ -90,7 +91,11 @@ uint32_t sched_current_pid(void) { return current.pid; }
 struct task *sched_find(uint32_t pid) { return pid == current.pid ? &current : NULL; }
 uint64_t time_ticks(void) { return 100; }
 int time_clock_get(int32_t id, struct linux_timespec *out)
-{ assert(id == LINUX_CLOCK_MONOTONIC); *out = (struct linux_timespec){1, 0}; return 0; }
+{
+    if (id == LINUX_CLOCK_REALTIME) *out = fixture_realtime;
+    else { assert(id == LINUX_CLOCK_MONOTONIC); *out = (struct linux_timespec){1, 0}; }
+    return 0;
+}
 bool user_range_ok(uint64_t p, uint64_t size) {
 #ifdef TASK8_NOSWAP_APERTURE_TEST
     return !size || (p>=RELIEFNT_USER_BASE && p<RELIEFNT_USER_TOP && size<=RELIEFNT_USER_TOP-p);
@@ -170,6 +175,100 @@ static void check_unix_reuseaddr(void)
     puts("PASS AF_UNIX SO_REUSEADDR: per-socket state and invalid inputs");
 }
 
+/** @brief Exercise native timestamp options and datagram ancillary ordering. */
+static void check_unix_timestamps(void)
+{
+    enum { timestamp_old = 29, timestamp_new = 63 };
+    int32_t value = 1;
+    socklen_t size = sizeof(value);
+    assert(!unix_socket_option(&peers[1], true, SOL_SOCKET, timestamp_old,
+                               (uintptr_t)&value, sizeof(value)));
+    value = 0;
+    assert(!unix_socket_option(&peers[1], false, SOL_SOCKET, timestamp_old,
+                               (uintptr_t)&value, (uintptr_t)&size) && value == 1);
+    assert(!unix_socket_option(&peers[0], false, SOL_SOCKET, timestamp_old,
+                               (uintptr_t)&value, (uintptr_t)&size) && value == 0);
+
+    assert(unix_send_packet(&endpoints[0], &peers[1], "x", 1, 0, NULL) == 1);
+    fixture_realtime = (struct linux_timespec){101, 987654321};
+    char data = 0;
+    struct iovec vector = {&data, 1};
+    unsigned char control[96] __attribute__((aligned(8))) = {0};
+    struct mmsghdr receive = {.msg_hdr = {.msg_iov = &vector, .msg_iovlen = 1,
+        .msg_control = control, .msg_controllen = sizeof(control)}};
+    assert(batch(true, &receive, 1, MSG_PEEK) == 1);
+    struct cmsghdr *header = (void *)control;
+    struct linux_timeval stamp;
+    assert(header->cmsg_type == timestamp_old && header->cmsg_level == SOL_SOCKET &&
+           header->cmsg_len == CMSG_LEN(sizeof(stamp)));
+    memcpy(&stamp, CMSG_DATA(header), sizeof(stamp));
+    assert(stamp.tv_sec == 100 && stamp.tv_usec == 123456);
+    receive.msg_hdr.msg_controllen = sizeof(control);
+    assert(batch(true, &receive, 1, 0) == 1);
+    memcpy(&stamp, CMSG_DATA((struct cmsghdr *)(void *)control), sizeof(stamp));
+    assert(stamp.tv_sec == 100 && stamp.tv_usec == 123456 && !allocations);
+
+    value = 0;
+    assert(!unix_socket_option(&peers[1], true, SOL_SOCKET, timestamp_new,
+                               (uintptr_t)&value, sizeof(value)));
+    assert(unix_send_packet(&endpoints[0], &peers[1], "y", 1, 0, NULL) == 1);
+    value = 1;
+    assert(!unix_socket_option(&peers[1], true, SOL_SOCKET, timestamp_new,
+                               (uintptr_t)&value, sizeof(value)));
+    fixture_realtime = (struct linux_timespec){102, 234567890};
+    receive.msg_hdr.msg_controllen = sizeof(control);
+    assert(batch(true, &receive, 1, MSG_PEEK) == 1);
+    header = (void *)control;
+    assert(header->cmsg_type == timestamp_new);
+    memcpy(&stamp, CMSG_DATA(header), sizeof(stamp));
+    assert(stamp.tv_sec == 102 && stamp.tv_usec == 234567);
+    fixture_realtime = (struct linux_timespec){103, 0};
+    receive.msg_hdr.msg_controllen = sizeof(control);
+    assert(batch(true, &receive, 1, 0) == 1);
+    memcpy(&stamp, CMSG_DATA((struct cmsghdr *)(void *)control), sizeof(stamp));
+    assert(stamp.tv_sec == 102 && stamp.tv_usec == 234567 && !allocations);
+
+    peers[1].passcred = 1;
+    passed = (struct task_file){.used = 1, .references = 1};
+    unsigned char outgoing[CMSG_SPACE(sizeof(int))] __attribute__((aligned(8))) = {0};
+    header = (void *)outgoing;
+    *header = (struct cmsghdr){CMSG_LEN(sizeof(int)), SOL_SOCKET, SCM_RIGHTS};
+    int fd = 5;
+    memcpy(CMSG_DATA(header), &fd, sizeof(fd));
+    struct mmsghdr send = {.msg_hdr = {.msg_iov = &vector, .msg_iovlen = 1,
+        .msg_control = outgoing, .msg_controllen = sizeof(outgoing)}};
+    assert(batch(false, &send, 1, 0) == 1);
+    receive.msg_hdr.msg_controllen = sizeof(control);
+    assert(batch(true, &receive, 1, 0) == 1);
+    header = CMSG_FIRSTHDR(&receive.msg_hdr);
+    assert(header && header->cmsg_type == timestamp_new);
+    header = CMSG_NXTHDR(&receive.msg_hdr, header);
+    assert(header && header->cmsg_type == SCM_CREDENTIALS);
+    header = CMSG_NXTHDR(&receive.msg_hdr, header);
+    assert(header && header->cmsg_type == SCM_RIGHTS);
+    memcpy(&fd, CMSG_DATA(header), sizeof(fd));
+    assert(fd == 6 && current.files[0].description == &passed);
+    clear_task_file(&current.files[0]);
+    assert(passed.references == 1 && !allocations);
+
+    peers[1].passcred = 0;
+    for (unsigned capacity = 0; capacity <= 32; capacity += 8) {
+        assert(unix_send_packet(&endpoints[0], &peers[1], "z", 1, 0, NULL) == 1);
+        receive.msg_hdr.msg_controllen = capacity;
+        assert(batch(true, &receive, 1, 0) == 1);
+        assert(!!(receive.msg_hdr.msg_flags & MSG_CTRUNC) == (capacity < 32));
+        assert(receive.msg_hdr.msg_controllen == (capacity < 16 ? 0 : capacity));
+        if (capacity >= 16) {
+            header = (void *)control;
+            assert(header->cmsg_type == timestamp_new && header->cmsg_len == capacity);
+        }
+    }
+    value = 0;
+    assert(!unix_socket_option(&peers[1], true, SOL_SOCKET, timestamp_old,
+                               (uintptr_t)&value, sizeof(value)));
+    puts("PASS AF_UNIX timestamps: old/new, PEEK, queued enable, ordering and truncation");
+}
+
 int main(void)
 {
     current.kind = TASK_KIND_USER;
@@ -184,6 +283,7 @@ int main(void)
             .flags = TASK_FILE_FLAG_SOCKET | TASK_FILE_FLAG_SOCKET_UNIX | RELIEFOS_O_RDWR};
     }
     check_unix_reuseaddr();
+    check_unix_timestamps();
     /* Linux imports the outgoing header before blocking. A changed user
      * msg_name must not redirect or fault the already suspended send. */
     char snapshot_data[]="pin",snapshot_received[4]={0};

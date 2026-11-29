@@ -374,3 +374,12 @@ msgstr ""
 "the view. Path fields escape spaces, tabs, newlines, and backslashes. "
 "Fragmented reads use the same graph order and byte offsets, independently"
 " of reverse-insertion internal list layout."
+
+msgid "``AF_UNIX`` 的 ``SO_TIMESTAMP_OLD`` 和 ``SO_TIMESTAMP_NEW`` 使用原生整数 控制接收时间戳，默认关闭。启用任一选项会选定对应的控制消息类型，查询时仅 选中的选项返回 1，通过任一选项设置 0 均关闭。监听套接字的设置不由 ``accept`` 得到的套接字继承。"
+msgstr "``AF_UNIX`` ``SO_TIMESTAMP_OLD`` and ``SO_TIMESTAMP_NEW`` use a native integer to control receive timestamps and are disabled by default. Enabling either option selects its control message type. Only the selected option returns 1 when queried, and setting either option to 0 disables timestamping. Sockets returned by ``accept`` do not inherit the listener setting."
+
+msgid "数据报和顺序数据包的 ``recvmsg`` 可返回 ``SOL_SOCKET`` 控制消息，类型为 选中的时间戳选项，载荷为 x86_64 的 64 位秒和微秒字段。接收方在入队前启用时 记录入队时间，否则在启用后的首次读取或 ``MSG_PEEK`` 时补记实时钟时间； 同一数据包的后续预读和接收保留该时间。流套接字接受选项，当前不产生时间戳 控制消息。"
+msgstr "``recvmsg`` on datagram and sequenced-packet sockets can return a ``SOL_SOCKET`` control message of the selected timestamp type. Its x86_64 payload contains 64-bit seconds and microseconds. When enabled before enqueue, the receiver records enqueue time. Otherwise the realtime clock is sampled on the first read or ``MSG_PEEK`` after enabling. Subsequent peeks and receives retain the packet timestamp. Stream sockets accept the option and currently produce no timestamp control message."
+
+msgid "时间戳位于 ``SCM_CREDENTIALS`` 和 ``SCM_RIGHTS`` 之前。控制缓冲区不足时 按可用容量返回部分消息并设置 ``MSG_CTRUNC``。交换页等待后的重试保留已接收 数据包及其时间戳选项状态。"
+msgstr "The timestamp precedes ``SCM_CREDENTIALS`` and ``SCM_RIGHTS``. A short control buffer receives the portion that fits and sets ``MSG_CTRUNC``. Retries after a swapped-page wait retain the accepted packet and timestamp option state."

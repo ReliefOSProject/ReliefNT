@@ -93,6 +93,8 @@ struct unix_packet {
     uint32_t length;
     uint32_t path_len;
     struct ucred credentials;
+    struct linux_timeval timestamp;
+    bool timestamp_valid;
     char path[109];
     unsigned char data[];
 };
@@ -102,6 +104,8 @@ struct unix_receive_result {
     uint32_t barrier;
     uint32_t path_len;
     struct ucred credentials;
+    struct linux_timeval timestamp;
+    bool timestamp_valid;
     char path[109];
 };
 
@@ -129,6 +133,7 @@ struct unix_socket {
     uint32_t shutdown_write;
     int32_t error;
     uint32_t passcred;
+    uint32_t timestamp_option;
     uint32_t receive_lowwater;
     bool bound;
     bool reuse_address; /* Socket option state; UNIX names remain exclusive. */
@@ -291,6 +296,7 @@ struct socket_send_stage {
     uint64_t number,args[6];
     bool explicit_credentials;
     bool receiving,accepted,progress_done,outputs_planned,passcred;
+    uint32_t timestamp_option;
     uint8_t *data;
     uint32_t data_length,copied,pin_count;
     uint64_t prior_done;
@@ -651,6 +657,14 @@ void task_socket_collect(void)
     collecting = false;
 }
 
+/** @brief Consume or peek UNIX data and retain packet metadata for recvmsg.
+ * @param file Borrowed socket description. @param buffer Kernel data output.
+ * @param length Available output bytes. @param flags Linux receive flags.
+ * @param ancillary Optional rights output. @param metadata Optional receive metadata.
+ * @return Bytes, negative errno, or a private wait marker. A queued packet
+ * first observed with timestamps enabled retains its realtime timestamp across
+ * peeks. The execution owner serializes packet and socket state.
+ */
 static int unix_read_data(struct task_file *file, void *buffer, uint32_t length,
                           uint32_t flags, struct unix_rights **ancillary,
                           struct unix_receive_result *metadata)
@@ -674,11 +688,19 @@ static int unix_read_data(struct task_file *file, void *buffer, uint32_t length,
             if (socket->type == SOCK_SEQPACKET && (!peer || peer->shutdown_write)) return 0;
             return unix_block(socket, file, &socket->wait_rx, true, flags);
         }
+        if (socket->timestamp_option && !p->timestamp_valid) {
+            struct linux_timespec now;
+            (void)time_clock_get(LINUX_CLOCK_REALTIME, &now);
+            p->timestamp = (struct linux_timeval){now.tv_sec, now.tv_nsec / 1000};
+            p->timestamp_valid = true;
+        }
         uint32_t copied = length < p->length ? length : p->length;
         for (unsigned i = 0; i < copied; ++i) ((uint8_t *)buffer)[i] = p->data[i];
         if (metadata) {
             metadata->flags = copied < p->length ? MSG_TRUNC : 0;
             metadata->credentials = p->credentials;
+            metadata->timestamp = p->timestamp;
+            metadata->timestamp_valid = p->timestamp_valid;
             metadata->path_len = p->path_len;
             for (unsigned i = 0; i < p->path_len; ++i) metadata->path[i] = p->path[i];
         }
@@ -856,6 +878,13 @@ static int unix_packet_peer(struct unix_socket *socket, const void *address,
     return 0;
 }
 
+/** @brief Queue one UNIX datagram or sequenced packet with receive metadata.
+ * @param file Sending socket description. @param peer Borrowed destination.
+ * @param data Kernel-owned bytes. @param length Number of bytes.
+ * @param flags Linux send flags. @param credentials Optional explicit credentials.
+ * @return Accepted bytes, negative errno, or a private wait marker. When the
+ * destination has timestamping enabled, the packet owns its realtime sample.
+ */
 static int unix_send_packet(struct task_file *file, struct unix_socket *peer,
                              const void *data, uint32_t length, uint32_t flags,
                              const struct ucred *credentials)
@@ -875,6 +904,12 @@ static int unix_send_packet(struct task_file *file, struct unix_socket *peer,
     if (!packet) return -RELIEFOS_ENOMEM;
     *packet = (struct unix_packet){.length = length, .path_len = socket->path_len};
     packet->credentials = unix_send_credentials(socket, peer, credentials);
+    if (peer->timestamp_option) {
+        struct linux_timespec now;
+        (void)time_clock_get(LINUX_CLOCK_REALTIME, &now);
+        packet->timestamp = (struct linux_timeval){now.tv_sec, now.tv_nsec / 1000};
+        packet->timestamp_valid = true;
+    }
     for (unsigned i = 0; i < socket->path_len; ++i) packet->path[i] = socket->path[i];
     for (unsigned i = 0; i < length; ++i) packet->data[i] = ((const uint8_t *)data)[i];
     if (peer->packet_tail) peer->packet_tail->next = packet;
@@ -1838,21 +1873,32 @@ int task_socket_send_user(struct task *task,struct task_file *file,uint64_t addr
 }
 #endif
 
-static uint64_t unix_put_credentials(struct msghdr *message, uint64_t capacity,
-                                      const struct ucred *credentials)
+/** @brief Append one socket ancillary item and report the written byte extent.
+ * @param message Mutable kernel header with its current control length.
+ * @param capacity Total available control bytes. @param type SCM type.
+ * @param data Kernel-owned payload. @param size Payload byte count.
+ * @return End offset of initialized bytes, excluding alignment padding.
+ * Insufficient capacity sets MSG_CTRUNC and emits a partial item when its
+ * header fits. The caller owns and validates the control buffer.
+ */
+static uint64_t unix_put_control(struct msghdr *message, uint64_t capacity,
+                                 int type, const void *data, uint32_t size)
 {
-    uint64_t length = CMSG_LEN(sizeof(*credentials));
-    if (capacity < length) message->msg_flags |= MSG_CTRUNC;
-    if (capacity < CMSG_LEN(0)) return 0;
-    if (length > capacity) length = capacity;
+    uint64_t offset = message->msg_controllen;
+    uint64_t available = capacity - offset;
+    uint64_t length = CMSG_LEN(size);
+    if (available < length) message->msg_flags |= MSG_CTRUNC;
+    if (available < CMSG_LEN(0)) return offset;
+    if (length > available) length = available;
     struct cmsghdr header = {.cmsg_len = length, .cmsg_level = SOL_SOCKET,
-                            .cmsg_type = SCM_CREDENTIALS};
-    uint8_t *out = message->msg_control;
+                            .cmsg_type = type};
+    uint8_t *out = (uint8_t *)message->msg_control + offset;
     for (unsigned i = 0; i < sizeof(header); ++i) out[i] = ((uint8_t *)&header)[i];
     for (unsigned i = 0; i < length - CMSG_LEN(0); ++i)
-        out[CMSG_LEN(0) + i] = ((const uint8_t *)credentials)[i];
-    uint64_t used = CMSG_SPACE(sizeof(*credentials));
-    return used < capacity ? used : capacity;
+        out[CMSG_LEN(0) + i] = ((const uint8_t *)data)[i];
+    uint64_t used = CMSG_SPACE(size);
+    message->msg_controllen += used < available ? used : available;
+    return offset + length;
 }
 
 #ifdef CONFIG_SWAP
@@ -2025,7 +2071,9 @@ static int unix_recvmsg_staged(struct task *task,struct task_file *file,uint64_t
             stage->receive_result=ret;
             stage->data_length=(uint32_t)ret<capacity?(uint32_t)ret:capacity;
         }
-        stage->passcred=socket->passcred;stage->accepted=true;
+        stage->passcred=socket->passcred;
+        stage->timestamp_option=socket->timestamp_option;
+        stage->accepted=true;
     }
     uint64_t skip=stage->prior_done+stage->copied;
     for(uint64_t i=0;i<message.msg_iovlen && stage->copied<stage->data_length;++i) {
@@ -2077,18 +2125,31 @@ static int unix_recvmsg_staged(struct task *task,struct task_file *file,uint64_t
     uint64_t capacity=message.msg_controllen;
     uint32_t name_length=stage->metadata.path_len?stage->metadata.path_len+2:0;
     uint32_t name_bytes=message.msg_name?(message.msg_namelen<name_length?message.msg_namelen:name_length):0;
-    uint32_t credential_bytes=0,credential_used=0;
-    if(stage->passcred && capacity>=CMSG_LEN(0)) {
-        credential_bytes=(uint32_t)(capacity<CMSG_LEN(sizeof(struct ucred))?capacity:CMSG_LEN(sizeof(struct ucred)));
-        credential_used=(uint32_t)(capacity<CMSG_SPACE(sizeof(struct ucred))?capacity:CMSG_SPACE(sizeof(struct ucred)));
+    unsigned char control[CMSG_SPACE(sizeof(struct linux_timeval))+
+                          CMSG_SPACE(sizeof(struct ucred))+
+                          CMSG_SPACE(UNIX_SOCKET_FD_TRANSFER_MAX*sizeof(int))]={0};
+    struct msghdr prepared=message;
+    prepared.msg_control=control;
+    prepared.msg_controllen=0;
+    prepared.msg_flags=stage->metadata.flags | (flags & MSG_CMSG_CLOEXEC);
+    uint32_t control_bytes=0,timestamp_end=0,credential_start,credential_end=0;
+    if(stage->timestamp_option && stage->metadata.timestamp_valid)
+        timestamp_end=(uint32_t)unix_put_control(&prepared,capacity,stage->timestamp_option,
+                                                &stage->metadata.timestamp,sizeof(stage->metadata.timestamp));
+    control_bytes=timestamp_end;
+    credential_start=(uint32_t)prepared.msg_controllen;
+    if(stage->passcred) {
+        credential_end=(uint32_t)unix_put_control(&prepared,capacity,SCM_CREDENTIALS,
+                                                  &stage->metadata.credentials,sizeof(stage->metadata.credentials));
+        if(credential_end>control_bytes)control_bytes=credential_end;
     }
-    uint64_t remaining_control=capacity-credential_used;
+    uint64_t ancillary_used=prepared.msg_controllen;
+    uint64_t remaining_control=capacity-ancillary_used;
     uint64_t rights_limit=remaining_control>=CMSG_LEN(0)?(remaining_control-CMSG_LEN(0))/sizeof(int):0;
     uint32_t possible=stage->rights && rights_limit<stage->rights->count?(uint32_t)rights_limit:
                       stage->rights?stage->rights->count:0;
-    uint32_t control_bytes=credential_bytes;
-    if(possible && credential_used+CMSG_LEN(possible*sizeof(int))>control_bytes)
-        control_bytes=credential_used+CMSG_LEN(possible*sizeof(int));
+    if(possible && ancillary_used+CMSG_LEN(possible*sizeof(int))>control_bytes)
+        control_bytes=(uint32_t)(ancillary_used+CMSG_LEN(possible*sizeof(int)));
     if(!stage->outputs_planned) {
         if(user_msg && user_msg>UINT64_MAX-sizeof(struct msghdr)) {
             socket_receive_finish(task,stage,scoped,false);return -LINUX_EFAULT;
@@ -2110,23 +2171,21 @@ static int unix_recvmsg_staged(struct task *task,struct task_file *file,uint64_t
     unsigned char name[111]={AF_UNIX,0};
     if(stage->metadata.path_len)__builtin_memcpy(name+2,stage->metadata.path,stage->metadata.path_len);
     if(name_bytes)socket_output_copy(stage,0,0,name,name_bytes);
-    unsigned char control[CMSG_SPACE(sizeof(struct ucred))+CMSG_SPACE(UNIX_SOCKET_FD_TRANSFER_MAX*sizeof(int))]={0};
-    struct msghdr prepared=message;prepared.msg_control=control;prepared.msg_controllen=0;
-    prepared.msg_flags=stage->metadata.flags | (flags & MSG_CMSG_CLOEXEC);
-    if(stage->passcred)prepared.msg_controllen=unix_put_credentials(&prepared,capacity,&stage->metadata.credentials);
-    if(credential_bytes)socket_output_copy(stage,1,0,control,credential_bytes);
+    if(timestamp_end)socket_output_copy(stage,1,0,control,timestamp_end);
+    if(credential_end>credential_start)
+        socket_output_copy(stage,1,credential_start,control+credential_start,credential_end-credential_start);
     uint32_t count=0;
     while(stage->rights && count<possible) {
         int fd=stage->rights->files[count]?unix_clone_fd_to_task(task,stage->rights->files[count]):
             task_pty_import_fd(task,&stage->rights->ptys[count],flags & MSG_CMSG_CLOEXEC?RELIEFOS_FD_CLOEXEC:0);
         if(fd<0)break;
         if((flags & MSG_CMSG_CLOEXEC) && stage->rights->files[count])task_descriptor_for_fd(task,fd)->fd_flags=RELIEFOS_FD_CLOEXEC;
-        __builtin_memcpy(control+credential_used+CMSG_LEN(0)+count*sizeof(int),&fd,sizeof(fd));++count;
+        __builtin_memcpy(control+ancillary_used+CMSG_LEN(0)+count*sizeof(int),&fd,sizeof(fd));++count;
     }
     if(count) {
         struct cmsghdr header={.cmsg_len=CMSG_LEN(count*sizeof(int)),.cmsg_level=SOL_SOCKET,.cmsg_type=SCM_RIGHTS};
-        __builtin_memcpy(control+credential_used,&header,sizeof(header));
-        socket_output_copy(stage,1,credential_used,control+credential_used,CMSG_LEN(count*sizeof(int)));
+        __builtin_memcpy(control+ancillary_used,&header,sizeof(header));
+        socket_output_copy(stage,1,ancillary_used,control+ancillary_used,CMSG_LEN(count*sizeof(int)));
         uint64_t size=CMSG_SPACE(count*sizeof(int));
         prepared.msg_controllen+=size<remaining_control?size:remaining_control;
     }
@@ -2247,6 +2306,13 @@ int task_socket_signal_finish(struct task *task)
 #endif
 
 #ifndef CONFIG_SWAP
+/** @brief Receive UNIX data and ancillary items into validated native buffers.
+ * @param task Calling task. @param file Borrowed socket description.
+ * @param user_msg Original user header. @param message Imported header.
+ * @param flags Linux receive flags. @param total Total vector capacity.
+ * @param output Message flags output.
+ * @return Bytes, negative errno, or a private wait marker.
+ */
 static int unix_recvmsg(struct task *task, struct task_file *file,
                         const struct msghdr *user_msg, struct msghdr message,
                         uint32_t flags, uint64_t total, struct socket_message_result *output)
@@ -2336,7 +2402,12 @@ complete_message: ;
         for (unsigned i = 0; i < n; ++i) ((unsigned char *)message.msg_name)[i] = bytes[i];
         message.msg_namelen = name_length;
     } else message.msg_namelen = 0;
-    if (passcred) message.msg_controllen = unix_put_credentials(&message, capacity, &metadata.credentials);
+    if (socket && socket->timestamp_option && metadata.timestamp_valid)
+        (void)unix_put_control(&message, capacity, socket->timestamp_option,
+                               &metadata.timestamp, sizeof(metadata.timestamp));
+    if (passcred)
+        (void)unix_put_control(&message, capacity, SCM_CREDENTIALS,
+                               &metadata.credentials, sizeof(metadata.credentials));
     uint8_t *control = (uint8_t *)message.msg_control + message.msg_controllen;
     capacity -= message.msg_controllen;
     if (rights) {
@@ -2991,7 +3062,8 @@ static int64_t unix_socket_dispatch(uint64_t number, uint64_t a0, uint64_t a1,
  * all-zero timeval to an infinite wait, and maps negative seconds to an
  * immediate timeout that getsockopt reports as (0, 0).
  * SO_REUSEADDR records a boolean without changing name ownership or being
- * inherited by accepted sockets.
+ * inherited by accepted sockets. Timestamp old/new options share enablement
+ * and select the emitted control-message ABI.
  */
 static int unix_socket_option(struct unix_socket *socket, bool setting, int level,
                                int option, uint64_t address, uint64_t length)
@@ -3026,7 +3098,8 @@ static int unix_socket_option(struct unix_socket *socket, bool setting, int leve
             else socket->send_timeout = ticks;
             return 0;
         }
-        if (option != SO_PASSCRED && option != SO_RCVLOWAT && option != SO_REUSEADDR)
+        if (option != SO_PASSCRED && option != SO_RCVLOWAT && option != SO_REUSEADDR &&
+            option != SO_TIMESTAMP_OLD && option != SO_TIMESTAMP_NEW)
             return -LINUX_ENOPROTOOPT;
         if ((uint32_t)length < sizeof(int32_t)) return -RELIEFOS_EINVAL;
         int prep=socket_user_prepare(sched_current_task(),address,sizeof(int32_t),false);
@@ -3036,6 +3109,8 @@ static int unix_socket_option(struct unix_socket *socket, bool setting, int leve
         __builtin_memcpy(&value, (const void *)(uintptr_t)address, sizeof(value));
         if (option == SO_PASSCRED) socket->passcred = value != 0;
         else if (option == SO_REUSEADDR) socket->reuse_address = value != 0;
+        else if (option == SO_TIMESTAMP_OLD || option == SO_TIMESTAMP_NEW)
+            socket->timestamp_option = value ? (uint32_t)option : 0;
         else socket->receive_lowwater = value < 0 ? INT32_MAX : value ? (uint32_t)value : 1;
         return 0;
     }
@@ -3058,6 +3133,8 @@ static int unix_socket_option(struct unix_socket *socket, bool setting, int leve
     case SO_ERROR: value = socket->error; socket->error = 0; break;
     case SO_PASSCRED: value = (int32_t)socket->passcred; break;
     case SO_REUSEADDR: value = socket->reuse_address; break;
+    case SO_TIMESTAMP_OLD:
+    case SO_TIMESTAMP_NEW: value = socket->timestamp_option == (uint32_t)option; break;
     case SO_RCVLOWAT: value = (int32_t)socket->receive_lowwater; break;
     case SO_SNDLOWAT: value = 1; break;
     case SO_ACCEPTCONN: value = socket->state == UNIX_SOCKET_LISTEN; break;

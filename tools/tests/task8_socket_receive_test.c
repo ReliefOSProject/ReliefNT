@@ -12,7 +12,7 @@
 #include <reliefnt/paging.h>
 
 static uint8_t incoming[128],output[128];
-static unsigned char control[CMSG_SPACE(sizeof(int))] __attribute__((aligned(4096)));
+static unsigned char control[96] __attribute__((aligned(4096)));
 static unsigned char replacement[4096] __attribute__((aligned(4096)));
 static bool replace_control;
 static uintptr_t device_user_page,device_physical_page;
@@ -129,6 +129,75 @@ int main(void)
     clear_task_file(&current.files[0]);task_lookup_scope_cancel(&current);
     assert(unix_read_data(&endpoints[1],incoming,sizeof(incoming),0,NULL,&metadata)==sizeof(incoming));
     assert(incoming[0]==0x71 && passed.references==1 && !allocations);
+
+    /* Timestamp, credentials and rights remain attached to the accepted packet
+     * when a control-output page waits and the socket option changes. */
+    int timestamp_enabled=1;
+    assert(!unix_socket_option(&peers[1],true,SOL_SOCKET,SO_TIMESTAMP_NEW,
+                               (uintptr_t)&timestamp_enabled,sizeof(timestamp_enabled)));
+    peers[1].passcred=1;
+    fixture_realtime=(struct linux_timespec){200,456789123};
+    send_one(0x55);
+    memset(control,0,sizeof(control));
+    vector=(struct iovec){output,sizeof(output)};
+    message=(struct msghdr){.msg_iov=&vector,.msg_iovlen=1,
+                            .msg_control=control,.msg_controllen=sizeof(control)};
+    frame=(struct trap_frame){.rax=LINUX_SYS_RECVMSG,.rdi=4,.rsi=(uintptr_t)&message};
+    current.syscall_file=&endpoints[1];
+    task_lookup_scope_begin(&current,&frame);readonly=(uintptr_t)control;contended=true;
+    assert(task_socket_message(&current,&endpoints[1],(uintptr_t)&message,0,true,false,&result)==KERNEL_SYSCALL_SWAP_CONTENDED);
+    assert(!peers[1].packet_count && owned_stage && passed.references==2);
+    timestamp_enabled=0;
+    assert(!unix_socket_option(&peers[1],true,SOL_SOCKET,SO_TIMESTAMP_OLD,
+                               (uintptr_t)&timestamp_enabled,sizeof(timestamp_enabled)));
+    fixture_realtime=(struct linux_timespec){201,0};
+    contended=false;task_lookup_scope_begin(&current,&frame);
+    assert(task_socket_message(&current,&endpoints[1],(uintptr_t)&message,0,true,false,&result)==sizeof(output));
+    struct cmsghdr *item=CMSG_FIRSTHDR(&message);
+    struct linux_timeval stamp;
+    assert(item && item->cmsg_type==SO_TIMESTAMP_NEW);
+    memcpy(&stamp,CMSG_DATA(item),sizeof(stamp));
+    assert(stamp.tv_sec==200 && stamp.tv_usec==456789);
+    item=CMSG_NXTHDR(&message,item);
+    assert(item && item->cmsg_type==SCM_CREDENTIALS);
+    item=CMSG_NXTHDR(&message,item);
+    assert(item && item->cmsg_type==SCM_RIGHTS && current.files[0].description==&passed);
+    clear_task_file(&current.files[0]);task_lookup_scope_cancel(&current);
+    assert(passed.references==1 && !owned_stage && !allocations && !pins);
+
+    timestamp_enabled=1;
+    assert(!unix_socket_option(&peers[1],true,SOL_SOCKET,SO_TIMESTAMP_NEW,
+                               (uintptr_t)&timestamp_enabled,sizeof(timestamp_enabled)));
+    const struct { uint32_t capacity,used; bool truncated,has_rights; } control_cases[]={
+        {0,0,true,false}, {16,16,true,false}, {24,24,true,false},
+        {32,32,true,false}, {48,48,true,false}, {60,60,true,false},
+        {64,64,true,false}, {80,64,true,false}, {84,84,false,true},
+        {96,88,false,true}
+    };
+    for(unsigned i=0;i<sizeof(control_cases)/sizeof(control_cases[0]);++i) {
+        send_one(0x56);
+        memset(control,0,sizeof(control));
+        message=(struct msghdr){.msg_iov=&vector,.msg_iovlen=1,
+                                .msg_control=control,.msg_controllen=control_cases[i].capacity};
+        frame=(struct trap_frame){.rax=LINUX_SYS_RECVMSG,.rdi=4,.rsi=(uintptr_t)&message};
+        task_lookup_scope_begin(&current,&frame);
+        assert(task_socket_message(&current,&endpoints[1],(uintptr_t)&message,0,true,false,&result)==sizeof(output));
+        assert(message.msg_controllen==control_cases[i].used);
+        assert(!!(message.msg_flags&MSG_CTRUNC)==control_cases[i].truncated);
+        if(control_cases[i].has_rights) {
+            item=CMSG_FIRSTHDR(&message);
+            item=CMSG_NXTHDR(&message,item);
+            item=CMSG_NXTHDR(&message,item);
+            assert(item && item->cmsg_type==SCM_RIGHTS && current.files[0].description==&passed);
+            clear_task_file(&current.files[0]);
+        }
+        task_lookup_scope_cancel(&current);
+        assert(passed.references==1 && !owned_stage && !allocations && !pins);
+    }
+    timestamp_enabled=0;
+    assert(!unix_socket_option(&peers[1],true,SOL_SOCKET,SO_TIMESTAMP_NEW,
+                               (uintptr_t)&timestamp_enabled,sizeof(timestamp_enabled)));
+    peers[1].passcred=0;
 
     __builtin_memcpy(peers[0].path,"abc",3);peers[0].path_len=3;
     assert(unix_send_packet(&endpoints[0],&peers[1],"xyz",3,0,NULL)==3);

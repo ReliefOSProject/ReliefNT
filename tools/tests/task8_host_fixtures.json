@@ -2213,6 +2213,7 @@
         "-Iinclude/uapi",
         "tools/tests/task8_socket_receive_test.c",
         "fs/vfs/mount_tree.c",
+        "fs/vfs/lookup_cache.c",
         "fs/vfs/path.c",
         "fs/vfs/file.c",
         "fs/vfs/open.c",
