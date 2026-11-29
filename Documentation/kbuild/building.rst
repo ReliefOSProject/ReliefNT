@@ -40,6 +40,7 @@ install 发布带摘要的清单，不消费父仓私有实现。
 
 版本来自 configs/build-version，数字宏与字符串须匹配，EXTRAVERSION、
 LOCALVERSION 依次追加，再附加原生模块 ABI 身份后缀，完整版本最多 31 字节。
-ABI 身份由源码、配置、工具链和编译策略产生，不使用构建时钟或输出路径。
-SOURCE_DATE_EPOCH 默认为提交时间。
+ABI 身份由源码、配置、工具链、编译策略、写入内核的源码标识和
+SOURCE_DATE_EPOCH 产生，不使用构建时钟或输出路径。SOURCE_DATE_EPOCH 默认
+为提交时间。以相同源码标识和时间构建的源码归档可以得到相同的模块身份。
 htmldocs 只生成 O/Documentation/html，不需要编译内核或初始化配置。

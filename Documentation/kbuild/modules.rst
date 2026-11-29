@@ -35,6 +35,10 @@ O/include/config/module.abi。安装目录为 /lib/modules/<release>/kernel/，
 和用户模块。覆盖已修改的受管文件会导致明确错误；不再生成的旧文件若被
 用户修改则予以保留，不将它作为陈旧产物删除。
 
+内核构建标识及 SOURCE_DATE_EPOCH 纳入 ABI 摘要，构建信息变化会产生新的
+release。要从不包含 Git 元数据的源码归档重现原有 release，需要向 make
+提供相同的 RELIEFNT_SOURCE_ID 和 SOURCE_DATE_EPOCH。
+
 模块元数据
 ==========
 

@@ -60,6 +60,13 @@ msgstr ""
 "を使います。対応するインストールマニフェストが管理する古い成果物だけを削除し、他の release "
 "やユーザーモジュールは保持します。変更済みの管理ファイルを上書きすると明示的なエラーになります。生成されなくなった古いファイルもユーザーが変更していれば保持し、不要な成果物として削除しません。"
 
+msgid ""
+"内核构建标识及 SOURCE_DATE_EPOCH 纳入 ABI 摘要，构建信息变化会产生新的 release。要从不包含 Git 元数据的源码归档重现原有 release，需要向 make "
+"提供相同的 RELIEFNT_SOURCE_ID 和 SOURCE_DATE_EPOCH。"
+msgstr ""
+"カーネルのビルド識別子と SOURCE_DATE_EPOCH は ABI ダイジェストに含まれるため、ビルド情報が変わると新しい release が生成されます。Git "
+"メタデータを含まないソースアーカイブから既存の release を再現するには、同じ RELIEFNT_SOURCE_ID と SOURCE_DATE_EPOCH を make に指定します。"
+
 msgid "模块元数据"
 msgstr "モジュールメタデータ"
 

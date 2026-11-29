@@ -228,12 +228,13 @@ class KbuildModules(unittest.TestCase):
         self.make("defconfig", "O=" + str(second))
         disabled_config = second / ".config"
         disabled_config.write_text(disabled_config.read_text().replace("CONFIG_MODULES=y", "# CONFIG_MODULES is not set"))
-        self.make("olddefconfig", "modules_install", "O=" + str(second), "INSTALL_MOD_PATH=" + str(stage))
+        identity = ["RELIEFNT_SOURCE_ID=identity-check", "SOURCE_DATE_EPOCH=1700000000"]
+        self.make("olddefconfig", "modules_install", "O=" + str(second), "INSTALL_MOD_PATH=" + str(stage), *identity)
         self.assertEqual(saved_provider, (self.output / "generated/system/kernel.sys").read_bytes())
         self.assertFalse((second / "modules.order").read_text().strip())
-        self.make("modules", "O="+str(second), "M="+str(external), success=False)
-        # Building the same source archive without .git must retain the ABI
-        # identity. Offline dependencies remain explicit, shared read-only.
+        self.make("modules", "O="+str(second), "M="+str(external), *identity, success=False)
+        # A source archive without .git retains the ABI identity when the
+        # embedded build metadata is supplied explicitly.
         archive = self.directory / "archive"
         def archive_ignored(directory, names):
             excluded = {".git", "__pycache__"}
@@ -245,7 +246,7 @@ class KbuildModules(unittest.TestCase):
         self.make("defconfig", "O=" + str(archived_out), "-C", str(archive))
         (archived_out / ".config").write_text(disabled_config.read_text())
         self.make("olddefconfig", "modules", "O=" + str(archived_out), "-C", str(archive),
-                  "RELIEFNT_CACHE=" + str(ROOT / "cache/downloads"))
+                  "RELIEFNT_CACHE=" + str(ROOT / "cache/downloads"), *identity)
         self.assertEqual((second / "include/config/module.abi").read_bytes(),
                          (archived_out / "include/config/module.abi").read_bytes())
         allmods = self.directory / "allmod"

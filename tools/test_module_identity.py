@@ -30,8 +30,9 @@ class ModuleIdentity(unittest.TestCase):
             (out / ".config").write_text("# generated\nCONFIG_MODULES=y\n")
             for tool in ("cc", "ar", "ld", "objcopy"):
                 (out / f".reliefnt-target-{tool}.id").write_text("a" * 64 + "\n")
-            def run(source=src, flags="release", extra=""):
-                result = subprocess.run(["sh", str(SCRIPT), str(source), str(out), flags, extra, ""],
+            def run(source=src, flags="release", extra="", source_id="abc1234", epoch="1795933709"):
+                result = subprocess.run(["sh", str(SCRIPT), str(source), str(out), flags, extra, "",
+                                         source_id, epoch],
                                         capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 return (out / "include/generated/module_abi.h").read_bytes()
@@ -43,6 +44,8 @@ class ModuleIdentity(unittest.TestCase):
             archive = base / "relocated source"
             shutil.copytree(src, archive)
             self.assertEqual(before, run(archive))
+            self.assertNotEqual(before, run(epoch="1795933710"), "build timestamp must invalidate identity")
+            self.assertNotEqual(before, run(source_id="def5678"), "build source ID must invalidate identity")
             for tool in ("cc", "ar", "ld", "objcopy"):
                 identity_file = out / f".reliefnt-target-{tool}.id"
                 identity_file.write_text("b" * 64 + "\n")
@@ -55,7 +58,8 @@ class ModuleIdentity(unittest.TestCase):
             self.assertNotEqual(before, changed)
             (out / ".config").write_text("CONFIG_MODULES=y\nCONFIG_DRIVER_TEST=m\n")
             self.assertNotEqual(changed, run())
-            result = subprocess.run(["sh", str(SCRIPT), str(src), str(out), "release", "-abcdefghijklmnopqrstuvwxyz", ""],
+            result = subprocess.run(["sh", str(SCRIPT), str(src), str(out), "release",
+                                     "-abcdefghijklmnopqrstuvwxyz", "", "abc1234", "1795933709"],
                                     capture_output=True)
             self.assertNotEqual(result.returncode, 0)
             release = (out / "include/config/kernel.release").read_text().strip()

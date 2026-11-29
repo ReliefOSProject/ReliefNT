@@ -65,6 +65,14 @@ msgstr ""
 "produces an explicit error. A formerly generated file modified by the user is preserved rather "
 "than removed as stale."
 
+msgid ""
+"内核构建标识及 SOURCE_DATE_EPOCH 纳入 ABI 摘要，构建信息变化会产生新的 release。要从不包含 Git 元数据的源码归档重现原有 release，需要向 make "
+"提供相同的 RELIEFNT_SOURCE_ID 和 SOURCE_DATE_EPOCH。"
+msgstr ""
+"The kernel build identifier and SOURCE_DATE_EPOCH are included in the ABI digest, so changes to "
+"build information produce a new release. To reproduce an existing release from a source archive "
+"without Git metadata, provide the same RELIEFNT_SOURCE_ID and SOURCE_DATE_EPOCH to make."
+
 msgid "模块元数据"
 msgstr "Module Metadata"
 
