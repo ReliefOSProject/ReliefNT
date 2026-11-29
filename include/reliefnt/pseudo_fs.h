@@ -33,6 +33,8 @@ struct vfs_pseudo_provider {
     int (*stat_link)(const char *name,struct linux_stat_abi *out);
     int (*permissions)(const char *intrinsic,const struct storage_node *node,
                         struct reliefos_permissions *value,bool write);
+    /* Optional intrinsic-key DAC; EOPNOTSUPP selects ordinary inode mode DAC. */
+    int (*access)(const char *intrinsic,const struct task *task,uint32_t access);
     /* Optional nonblocking per-open capture. An owned state is consumed by
      * close even on failed open; NULL means ordinary stateless reads. Reads
      * through captured state remain valid after the inode identity retires.

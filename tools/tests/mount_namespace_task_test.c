@@ -29,12 +29,17 @@ int task_fd_descriptor_flags(struct task *task, int fd)
 
 static int mount_budget = -1;
 static int user_namespace_budget = -1;
+static int uts_namespace_budget = -1;
 static unsigned mount_allocations, charges;
 static const struct task *unpublished_child;
 
 /** @brief Fail the second snapshot attachment, after staging the first one. */
 bool namespace_heap_admit(uint64_t size)
 {
+    if (size == sizeof(struct uts_namespace) && uts_namespace_budget >= 0) {
+        assert(!scheduler_lock.state);
+        return uts_namespace_budget-- > 0;
+    }
     if (size == sizeof(struct user_namespace) && user_namespace_budget >= 0) {
         assert(!scheduler_lock.state);
         return user_namespace_budget-- > 0;
@@ -94,6 +99,7 @@ static void retire_child(struct task *child)
     kernel_free(child->exec_data);
     sched_task_identity_detach(child);
     user_namespace_put(child->user_ns);
+    uts_namespace_put(child->uts_ns);
     task_zero(child);
     child->state = TASK_EXITED;
     child->running_cpu = SCHED_CPU_NONE;
@@ -322,7 +328,7 @@ static void check_user_namespaces(struct task *parent, struct task *child,
     child->tgid = parent->tgid;
     child->state = TASK_READY;
     assert(syscall_unshare(parent, CLONE_NEWUSER) == -LINUX_EINVAL);
-    child->pid = 0;
+    child->pid = child->tgid = 0;
     child->state = TASK_EXITED;
     struct task sibling = {.shared_fs = parent->shared_fs};
     ++sibling.shared_fs->references;
@@ -396,7 +402,7 @@ static void check_user_setns(struct task *task, struct task *thread)
     thread->tgid = task->tgid;
     thread->state = TASK_READY;
     assert(syscall_setns(task, 3, CLONE_NEWUSER) == -LINUX_EINVAL);
-    thread->pid = 0;
+    thread->pid = thread->tgid = 0;
     thread->state = TASK_EXITED;
     assert(!task_promote_shared(task, CLONE_FS));
     struct task sibling = {.shared_fs = task->shared_fs};
@@ -481,6 +487,135 @@ static void check_mount_user_setns(struct task *task)
     task->user_ns = NULL;
     user_namespace_put(owner);
     puts("PASS mount namespace user ownership, local unshare and scoped setns authority");
+}
+
+/** @brief Exercise UTS sharing, owned copies and every namespace preparation rollback. */
+static void check_uts_creation(struct task *parent, struct task *child,
+                                struct clone_operands *user)
+{
+    assert(!parent->uts_ns && !parent->user_ns);
+    assert(!uts_namespace_create(NULL, NULL, &parent->uts_ns));
+    assert(!linux_uts_set("parent", 6, 0) && !linux_uts_set("parent.domain", 13, 1));
+    struct uts_namespace *source = parent->uts_ns;
+    const uint64_t admin = UINT64_C(1) << CAP_SYS_ADMIN;
+    for (unsigned versioned = 0; versioned < 2; ++versioned) {
+        parent->cap_effective = 0;
+        assert(clone_namespace(parent, user, versioned, CLONE_NEWUTS) == -LINUX_EPERM);
+        parent->cap_effective = admin;
+        assert(clone_namespace(parent, user, versioned, 0) > 0);
+        assert(child->uts_ns == source && source->references == 2);
+        assert(!linux_uts_set("shared", 6, 0) && !strcmp(child->uts_ns->hostname, "shared"));
+        retire_child(child);
+        assert(source->references == 1);
+
+        uint64_t created = proc_created, mount_id = next_mount_id;
+        unsigned old_charges = charges, pages = live_pages();
+        const uint64_t flags = CLONE_NEWUTS | CLONE_PARENT_SETTID | CLONE_CHILD_SETTID;
+        user->parent_tid = user->child_tid = 0x44444444;
+        uts_namespace_budget = 0;
+        assert(clone_namespace(parent, user, versioned, flags) == -LINUX_ENOMEM);
+        uts_namespace_budget = -1;
+        unpublished_child = child;
+        mount_budget = 1;
+        assert(clone_namespace(parent, user, versioned, flags | CLONE_NEWNS) == -LINUX_ENOMEM);
+        mount_budget = -1;
+        shm_physical_budget = 0;
+        assert(clone_namespace(parent, user, versioned, flags) == -LINUX_ENOMEM);
+        shm_physical_budget = -1;
+        assert(!child->pid && !child->uts_ns && !child->user_ns);
+        assert(source->references == 1 && proc_created == created && charges == old_charges);
+        assert(next_mount_id == mount_id && live_pages() == pages);
+        assert(user->parent_tid == 0x44444444 && user->child_tid == 0x44444444);
+
+        assert(clone_namespace(parent, user, versioned, CLONE_NEWUTS | CLONE_FS) > 0);
+        assert(child->uts_ns != source && !child->uts_ns->user_ns && source->references == 1);
+        assert(!strcmp(child->uts_ns->hostname, "shared") &&
+               !strcmp(child->uts_ns->domainname, "parent.domain"));
+        assert(child->shared_fs == parent->shared_fs);
+        current_task[0] = child;
+        current_pid[0] = child->pid;
+        assert(!linux_uts_set("isolated", 8, 0));
+        current_task[0] = parent;
+        current_pid[0] = parent->pid;
+        char hostname[65], domainname[65];
+        linux_uts_names(hostname, domainname);
+        assert(!strcmp(hostname, "shared") && !strcmp(domainname, "parent.domain"));
+        retire_child(child);
+
+        parent->cap_effective = 0;
+        assert(clone_namespace(parent, user, versioned, CLONE_NEWUSER | CLONE_NEWUTS) > 0);
+        assert(child->uts_ns->user_ns == child->user_ns && child->user_ns->references == 2);
+        assert(task_ns_capable(child, child->uts_ns->user_ns, CAP_SYS_ADMIN));
+        assert(!task_ns_capable(child, source->user_ns, CAP_SYS_ADMIN));
+        retire_child(child);
+        parent->cap_effective = admin;
+    }
+
+    assert(!task_promote_shared(parent, CLONE_FS));
+    struct task sibling = {.shared_fs = parent->shared_fs};
+    ++sibling.shared_fs->references;
+    parent->cap_effective = 0;
+    assert(syscall_unshare(parent, CLONE_NEWUTS) == -LINUX_EPERM);
+    parent->cap_effective = admin;
+    uts_namespace_budget = 0;
+    assert(syscall_unshare(parent, CLONE_NEWUTS) == -LINUX_ENOMEM);
+    uts_namespace_budget = -1;
+    unpublished_child = child;
+    mount_budget = 1;
+    assert(syscall_unshare(parent, CLONE_NEWUTS | CLONE_NEWNS) == -LINUX_ENOMEM);
+    mount_budget = -1;
+    assert(parent->uts_ns == source && source->references == 1);
+    assert(parent->shared_fs == sibling.shared_fs && parent->shared_fs->references == 2);
+    assert(!syscall_unshare(parent, CLONE_NEWUTS));
+    assert(parent->uts_ns != source && !strcmp(parent->uts_ns->hostname, "shared"));
+    assert(parent->shared_fs == sibling.shared_fs && parent->shared_fs->references == 2);
+    sched_task_fs_release(&sibling);
+    puts("PASS UTS fork sharing, clone/clone3 ownership, unshare and atomic rollback");
+}
+
+/** @brief Check authenticated UTS handles, dual authority and retained shared FS state. */
+static void check_uts_setns(struct task *task)
+{
+    struct user_namespace *owner = NULL;
+    struct uts_namespace *target = NULL;
+    assert(!user_namespace_create(task, &owner));
+    assert(!uts_namespace_create(task->uts_ns, owner, &target));
+    assert(!nsfs_create_uts_path(target, &handle_file.path_ref));
+    assert(!nsfs_create_uts_path(NULL, &ordinary_file.path_ref));
+    uts_namespace_put(target);
+    assert(target->references == 1 && owner->references == 2);
+    assert(syscall_setns(task, 3, CLONE_NEWNS) == -LINUX_EINVAL);
+    handle_file.flags = TASK_FILE_FLAG_PATH;
+    assert(syscall_setns(task, 3, CLONE_NEWUTS) == -LINUX_EBADF);
+    handle_file.flags = 0;
+    struct uts_namespace *old = task->uts_ns;
+    task->cap_effective = 0;
+    assert(syscall_setns(task, 3, CLONE_NEWUTS) == -LINUX_EPERM);
+    assert(task->uts_ns == old && target->references == 1);
+    task->cap_effective = UINT64_C(1) << CAP_SYS_ADMIN;
+    assert(!task_promote_shared(task, CLONE_FS));
+    struct task sibling = {.shared_fs = task->shared_fs};
+    ++sibling.shared_fs->references;
+    assert(!syscall_setns(task, 3, 0));
+    assert(task->uts_ns == target && target->references == 2);
+    assert(task->shared_fs == sibling.shared_fs && task->shared_fs->references == 2);
+    assert(!syscall_setns(task, 3, CLONE_NEWUTS) && target->references == 2);
+    task->user_ns = owner;
+    assert(syscall_setns(task, 4, CLONE_NEWUTS) == -LINUX_EPERM);
+    task->cap_effective = 0;
+    assert(syscall_setns(task, 3, CLONE_NEWUTS) == -LINUX_EPERM);
+    task->cap_effective = UINT64_C(1) << CAP_SYS_ADMIN;
+    assert(!syscall_setns(task, 3, CLONE_NEWUTS));
+    task->user_ns = NULL;
+    user_namespace_put(owner);
+    vfs_path_put(&handle_file.path_ref);
+    while (vfs_reclaim_mounts(16)) {}
+    assert(target->references == 1 && target->user_ns->references == 1);
+    assert(!syscall_setns(task, 4, CLONE_NEWUTS) && !task->uts_ns);
+    assert(task->shared_fs == sibling.shared_fs);
+    vfs_path_put(&ordinary_file.path_ref);
+    sched_task_fs_release(&sibling);
+    puts("PASS UTS setns typed handles, local/owner authority, shared FS and held lifetime");
 }
 
 int main(void)
@@ -601,6 +736,8 @@ int main(void)
     check_user_namespaces(parent, child, user);
     check_user_setns(parent, child);
     check_mount_user_setns(parent);
+    check_uts_creation(parent, child, user);
+    check_uts_setns(parent);
     sched_task_fs_release(parent);
     /* Retiring nsfs captures can enqueue their graphs and backing mounts. */
     while (vfs_reclaim_mounts(16)) {}

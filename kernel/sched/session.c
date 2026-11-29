@@ -53,7 +53,7 @@ void task_clear_identity(struct task *task)
  * @brief Inherit identity and independent filesystem references from a parent.
  * @param task New task with private filesystem state under execution ownership.
  * @param parent Stable source task; NULL leaves the destination unchanged.
- * Retains supplemental groups, the owning user namespace and mount/dentry references
+ * Retains supplemental groups, user and UTS namespaces and mount/dentry references
  * without allocating or resolving cached path strings. The destination initially
  * has no owned credential references. Caller serializes publication with scheduler_lock.
  */
@@ -63,6 +63,7 @@ void task_copy_identity_from_parent(struct task *task, const struct task *parent
         return;
     }
     task->user_ns = user_namespace_get(parent->user_ns);
+    task->uts_ns = uts_namespace_get(parent->uts_ns);
     task->uid = parent->uid;
     task->gid = parent->gid;
     task->euid = parent->euid;

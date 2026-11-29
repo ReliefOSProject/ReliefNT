@@ -145,14 +145,16 @@ int sched_task_user_namespace_create(const struct task *task, struct user_namesp
  */
 void sched_task_user_namespace_install(struct task *task, struct user_namespace *ns);
 
-/** @brief Atomically create a user scope and separate the caller's FS state.
+/** @brief Atomically prepare and install requested user, UTS and filesystem scopes.
  * @param task Current execution-owned task, required.
- * @param new_mount_namespace Also snapshot the graph after caller authorization.
+ * @param flags Validated CLONE_NEWUSER, CLONE_NEWNS, CLONE_NEWUTS and CLONE_FS flags.
  * @return Zero, -EINVAL for a live thread group, or a preparation error.
  * Preparation runs outside scheduler_lock. Failures preserve credentials,
- * root/cwd/umask sharing, namespace references and publication state.
+ * root/cwd/umask sharing, namespace references and publication state. UTS-only
+ * requests preserve CLONE_FS sharing. New mount and UTS scopes require current
+ * CAP_SYS_ADMIN or use authority from the user scope created in this operation.
  */
-int sched_task_user_namespace_unshare(struct task *task, bool new_mount_namespace);
+int sched_task_namespaces_unshare(struct task *task, uint64_t flags);
 
 /** @brief Join an authorized user scope through an authenticated held handle.
  * @param task Current execution-owned task, required.

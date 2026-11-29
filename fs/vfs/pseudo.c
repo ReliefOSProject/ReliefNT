@@ -314,6 +314,23 @@ static int pseudo_node_permissions(void *value,const struct vfs_path *path,
         context->provider->permissions(key->name,node,permissions,write) : -EOPNOTSUPP;
 }
 
+/** @brief Apply provider-specific DAC to a live intrinsic inode identity.
+ * @param value Pinned pseudo context. @param path Borrowed retained inode.
+ * @param task Borrowed caller credentials. @param access FS_ACCESS mask.
+ * @return Provider decision or -EOPNOTSUPP for ordinary mode DAC. Instance
+ * authorization precedes the optional callback, without graph locks or I/O.
+ */
+static int pseudo_node_access(void *value,const struct vfs_path *path,
+                              const struct task *task,uint32_t access)
+{
+    struct pseudo_mount *context = value;
+    struct pseudo_key *key = pseudo_key_find(context, vfs_path_node(path)->entry_id);
+    if (!pseudo_key_live(context, key)) return -ENOENT;
+    int rc = pseudo_key_authorize(context, key);
+    if (rc) return rc;
+    return context->provider->access ? context->provider->access(key->name, task, access) : -EOPNOTSUPP;
+}
+
 static uint64_t pseudo_mount_flags(void *value)
 {return ((const struct pseudo_mount *)value)->provider->mount_flags;}
 
@@ -415,7 +432,7 @@ int vfs_pseudo_mount_new_with_state(const struct vfs_pseudo_provider *provider,
         .release=pseudo_node_release,.same_node=pseudo_node_same,.readlink=pseudo_node_readlink,
         .follow_link=pseudo_node_follow,.stat_link=pseudo_node_stat_link,.destroy=pseudo_context_destroy,
         .read=pseudo_node_read,.write=pseudo_node_write,.truncate=pseudo_node_truncate,
-        .readdir=pseudo_node_readdir,.permissions=pseudo_node_permissions,
+        .readdir=pseudo_node_readdir,.permissions=pseudo_node_permissions,.access=pseudo_node_access,
         .file_open=pseudo_file_open,.file_read=pseudo_file_read,.file_write=pseudo_file_write,
         .file_close=pseudo_file_close,
         .file_poll=pseudo_file_poll,

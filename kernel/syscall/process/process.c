@@ -934,7 +934,8 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
         struct task *task = sched_current_task();
         char captured[RELIEFOS_UTSNAME_LEN] = {0};
         int32_t length = (int32_t)a1; /* native syscall takes int, not size_t */
-        if (!task || !(task_initial_capabilities(task) & (1ULL << CAP_SYS_ADMIN))) return -RELIEFOS_EPERM;
+        if (!task || !task_ns_capable(task, task->uts_ns ? task->uts_ns->user_ns : NULL,
+                                      CAP_SYS_ADMIN)) return -RELIEFOS_EPERM;
         if (length < 0 || length >= (int32_t)RELIEFOS_UTSNAME_LEN) return -RELIEFOS_EINVAL;
         if (length) { int prep=process_prepare_user(task,a0,(uint32_t)length,false);if(prep)return prep; }
         if (length && !user_range_ok(a0, (uint32_t)length)) return -RELIEFOS_EFAULT;

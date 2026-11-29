@@ -131,13 +131,14 @@ void sched_vfork_child_done(struct task *child)
  * @param flags Linux clone flags and exit signal. @param tls Requested TLS base.
  * @return Zero or the original clone validation errno; no allocation, locks,
  * user access or state changes occur.
- * A new graph requires current-scope CAP_SYS_ADMIN unless CLONE_NEWUSER
+ * New mount and UTS scopes require current-scope CAP_SYS_ADMIN unless CLONE_NEWUSER
  * creates its owning scope in the same operation.
  */
 int sched_clone_validate_flags(uint64_t flags,uint64_t tls)
 {
     const uint64_t supported = CSIGNAL | CLONE_VM | CLONE_VFORK | CLONE_FS |
-        CLONE_FILES | CLONE_SIGHAND | CLONE_PARENT | CLONE_THREAD | CLONE_SYSVSEM | CLONE_NEWNS | CLONE_NEWUSER |
+        CLONE_FILES | CLONE_SIGHAND | CLONE_PARENT | CLONE_THREAD | CLONE_SYSVSEM |
+        CLONE_NEWNS | CLONE_NEWUSER | CLONE_NEWUTS |
         CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID |
         CLONE_DETACHED | CLONE_UNTRACED | CLONE_CHILD_SETTID | CLONE_CLEAR_SIGHAND;
     if ((flags & CLONE_NEWNS) && (flags & CLONE_FS)) return -LINUX_EINVAL;
@@ -156,7 +157,7 @@ int sched_clone_validate_flags(uint64_t flags,uint64_t tls)
             ? -LINUX_EINVAL : -LINUX_EPERM;
     }
     if (flags & ~supported) return -RELIEFOS_ENOSYS;
-    if ((flags & CLONE_NEWNS) && !(flags & CLONE_NEWUSER)) {
+    if ((flags & (CLONE_NEWNS | CLONE_NEWUTS)) && !(flags & CLONE_NEWUSER)) {
         const struct task *parent = sched_current_task();
         if (!parent || !task_ns_capable(parent, parent->user_ns, CAP_SYS_ADMIN)) return -LINUX_EPERM;
     }
@@ -186,7 +187,8 @@ int sched_clone_validate_flags(uint64_t flags,uint64_t tls)
  * child full local authority. Other children retain the inherited scope.
  * A new mount graph retains the candidate user scope or the parent's current
  * scope and locks inherited attachments when its owner changes.
- * Every rollback releases the prepared or installed user namespace reference.
+ * CLONE_NEWUTS copies names into a scope owned by the candidate user namespace.
+ * Other children share the source UTS scope. Every rollback releases both scopes.
  */
 int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flags,
                            uint64_t stack, uint64_t parent_tid,
@@ -212,6 +214,7 @@ int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flag
     bool files_retained = false;
     struct task_fs_paths snapshot = {0};
     struct user_namespace *user_ns = NULL;
+    struct uts_namespace *uts_ns = NULL;
     if (!parent || !parent_frame || parent->kind != TASK_KIND_USER ||
         parent->state == TASK_EXITED || !(*sched_task_as(parent)).cr3) {
         kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
@@ -225,14 +228,17 @@ int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flag
         return -LINUX_EAGAIN;
     }
     parent->nproc_exceeded = false;
-    if (flags & (CLONE_NEWNS | CLONE_NEWUSER)) {
+    if (flags & (CLONE_NEWNS | CLONE_NEWUSER | CLONE_NEWUTS)) {
         /* Execution ownership keeps admission and the source stable. VFS can
          * call into providers on failure, so take no scheduler lock or PID. */
         kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
         int rc = flags & CLONE_NEWUSER ? sched_task_user_namespace_create(parent, &user_ns) : 0;
+        if (!rc && (flags & CLONE_NEWUTS))
+            rc = uts_namespace_create(parent->uts_ns, user_ns ? user_ns : parent->user_ns, &uts_ns);
         if (!rc && (flags & CLONE_NEWNS))
             rc = sched_task_fs_snapshot(parent, user_ns ? user_ns : parent->user_ns, &snapshot);
         if (rc) {
+            uts_namespace_put(uts_ns);
             user_namespace_put(user_ns);
             sched_task_identity_put(identity);
             return rc;
@@ -252,6 +258,8 @@ int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flag
     task_zero(child);
     *child = *parent;
     child->user_ns = user_namespace_get(parent->user_ns);
+    child->uts_ns = flags & CLONE_NEWUTS ? uts_ns : uts_namespace_get(parent->uts_ns);
+    uts_ns = NULL;
     if (user_ns) {
         sched_task_user_namespace_install(child, user_ns);
         user_ns = NULL;
@@ -607,6 +615,8 @@ fail:
     sched_task_fs_release(child);
     user_namespace_put(child->user_ns);
     child->user_ns = NULL;
+    uts_namespace_put(child->uts_ns);
+    child->uts_ns = NULL;
     if (!child->shared_mm) {
         address_space_destroy(sched_task_as(child));
         sched_task_vma_release(child);
@@ -633,6 +643,7 @@ fail:
 fail_prepare:
     kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
     sched_task_fs_paths_put(&snapshot);
+    uts_namespace_put(uts_ns);
     user_namespace_put(user_ns);
     sched_task_identity_put(identity);
     return -LINUX_ENOMEM;

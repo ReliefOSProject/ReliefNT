@@ -44,6 +44,17 @@ static int proc_text_eq(const char *a, const char *b)
     return *a == 0 && *b == 0;
 }
 
+/** @brief Identify the two writable UTS sysctl leaves by intrinsic key.
+ * @param name Borrowed backend name. @return One for hostname, two for
+ * domainname, or zero for other files. No task or namespace is captured.
+ */
+static int proc_uts_key(const char *name)
+{
+    if (proc_text_eq(name, "/proc/sys/kernel/hostname")) return 1;
+    if (proc_text_eq(name, "/proc/sys/kernel/domainname")) return 2;
+    return 0;
+}
+
 static void proc_copy(char *dst, uint32_t capacity, const char *src)
 {
     uint32_t i = 0;
@@ -532,6 +543,10 @@ struct proc_open_view {
 int proc_file_open(const char *name,uint32_t flags,void **out)
 {
     (void)flags;if(!out)return -RELIEFOS_EINVAL;*out=NULL;
+    if (proc_uts_key(name) && (flags & LINUX_O_ACCMODE) != LINUX_O_RDONLY) {
+        struct task *caller = sched_current_task();
+        if (!caller || caller->euid) return -EACCES;
+    }
     struct task *namespace_task = NULL;
     int namespace_kind = proc_userns_key(name, &namespace_task);
     if (namespace_kind) {
@@ -850,7 +865,7 @@ int proc_mount_node_identity(const char *name,struct task_identity **out,bool *m
     if(rc)return rc==-ESRCH ? -RELIEFOS_ENOENT : rc;
     *magic = file && (proc_fd_number(file) >= 0 || proc_text_eq(file, "cwd") ||
                      proc_text_eq(file, "root") || proc_text_eq(file, "exe") ||
-                     proc_text_eq(file, "ns/mnt") || proc_text_eq(file, "ns/user"));
+                     proc_text_eq(file, "ns/mnt") || proc_text_eq(file, "ns/user") || proc_text_eq(file, "ns/uts"));
     return 0;
 }
 
@@ -883,7 +898,7 @@ int proc_mount_magic_stat(const char *name,struct linux_stat_abi *out)
  * @param name Live intrinsic proc key, already checked against its retained PID.
  * @param out Receives one owned path; empty on failure.
  * @return Zero or negative errno. A namespace link captures the target's
- * current mount or user namespace. The proc link retains only PID identity.
+ * current mount, user or UTS namespace. The proc link retains only PID identity.
  */
 int proc_mount_magic_target(const char *name,struct vfs_path *out)
 {
@@ -897,6 +912,7 @@ int proc_mount_magic_target(const char *name,struct vfs_path *out)
     if(!proc_stat_mm_visible(sched_current_task(),task))return -RELIEFOS_EACCES;
     if (proc_text_eq(file, "ns/mnt")) return nsfs_create_path(sched_task_namespace(task), out);
     if (proc_text_eq(file, "ns/user")) return nsfs_create_user_path(task->user_ns, out);
+    if (proc_text_eq(file, "ns/uts")) return nsfs_create_uts_path(task->uts_ns, out);
     struct task_fs_paths *paths=sched_task_paths(task);
     if(proc_text_eq(file,"cwd"))vfs_path_get(&paths->cwd,out);
     else if(proc_text_eq(file,"root"))vfs_path_get(&paths->root,out);
@@ -1101,7 +1117,7 @@ int proc_lookup(const char *path, struct storage_node *out)
         int kind = proc_path_kind(path, &file, &pid);
         if ((kind == 2 || kind == 3) &&
             (proc_text_eq(file, "ns") || proc_text_eq(file, "ns/mnt") ||
-             proc_text_eq(file, "ns/user"))) {
+             proc_text_eq(file, "ns/user") || proc_text_eq(file, "ns/uts"))) {
             if (!(kind == 3 ? sched_current_task() : sched_find(pid))) return -RELIEFOS_ENOENT;
             if (out) *out = (struct storage_node){.flags = STORAGE_NODE_FLAG_PROC,
                 .type = proc_text_eq(file, "ns") ? RELIEFOS_FS_TYPE_DIR : RELIEFOS_FS_TYPE_SYMLINK};
@@ -1359,9 +1375,10 @@ int proc_readlink(const char *path, char *buffer, uint32_t capacity)
     }
     task = kind == 3 ? caller : sched_find(pid);
     if (!task) return -RELIEFOS_ENOENT;
-    if (proc_text_eq(file, "ns/mnt") || proc_text_eq(file, "ns/user")) {
+    if (proc_text_eq(file, "ns/mnt") || proc_text_eq(file, "ns/user") || proc_text_eq(file, "ns/uts")) {
         if (!proc_stat_mm_visible(caller, task)) return -RELIEFOS_EACCES;
         if (proc_text_eq(file, "ns/user")) return nsfs_user_readlink(task->user_ns, buffer, capacity);
+        if (proc_text_eq(file, "ns/uts")) return nsfs_uts_readlink(task->uts_ns, buffer, capacity);
         return nsfs_readlink(sched_task_namespace(task), buffer, capacity);
     }
     if (!file || (!proc_text_eq(file, "exe") && !proc_text_eq(file, "cwd") && !proc_text_eq(file, "root") && proc_fd_number(file) < 0))
@@ -1496,7 +1513,7 @@ int proc_readdir(const char *path, uint64_t *offset, struct reliefos_dir_entry *
         if (kind == 3) pid = sched_current_pid();
         if ((kind == 2 || kind == 3) && proc_text_eq(file, "ns")) {
             if (!sched_find(pid)) return -RELIEFOS_ENOENT;
-            static const char *const namespaces[] = {"mnt", "user"};
+            static const char *const namespaces[] = {"mnt", "user", "uts"};
             if (*offset >= sizeof(namespaces) / sizeof(namespaces[0])) return 0;
             *entry = (struct reliefos_dir_entry){.type = RELIEFOS_FS_TYPE_SYMLINK};
             proc_copy(entry->name, sizeof(entry->name), namespaces[(*offset)++]);
@@ -1607,12 +1624,12 @@ int proc_control_permissions(const char *name, const struct storage_node *node,
             value->gid = namespace_task->egid;
         }
     }
-    if (proc_inotify_key && proc_inotify_key(name)) value->mode = 0644;
+    if (proc_uts_key(name) || (proc_inotify_key && proc_inotify_key(name))) value->mode = 0644;
     if (node->type == RELIEFOS_FS_TYPE_DIR || node->type == RELIEFOS_FS_TYPE_SYMLINK) {
         const char *leaf = NULL;
         struct task *owner = proc_view_task(name, &leaf);
         if (owner && (proc_text_eq(leaf, "ns") || proc_text_eq(leaf, "ns/mnt") ||
-                      proc_text_eq(leaf, "ns/user"))) {
+                      proc_text_eq(leaf, "ns/user") || proc_text_eq(leaf, "ns/uts"))) {
             value->mode = node->type == RELIEFOS_FS_TYPE_DIR ? 0511 : 0777;
             if (!sched_task_mm(owner)->nondumpable) {
                 value->uid = owner->euid;
@@ -1627,6 +1644,15 @@ int proc_control_permissions(const char *name, const struct storage_node *node,
         value->mode = which == 1 ? 0644 : 0444;
         if (!sched_task_mm(task)->nondumpable) { value->uid = task->euid; value->gid = task->egid; }
     }
+    return 0;
+}
+
+/** @copydoc proc_control_access */
+int proc_control_access(const char *name,const struct task *task,uint32_t access)
+{
+    if (!proc_uts_key(name)) return -EOPNOTSUPP;
+    if (access & FS_ACCESS_EXEC) return -EACCES;
+    if ((access & FS_ACCESS_WRITE) && (!task || task->euid)) return -EACCES;
     return 0;
 }
 
@@ -1671,11 +1697,12 @@ static int proc_oom_parse(const void *buffer, uint32_t length, int *out)
 }
 
 /** @brief Recognize a live generated control committed by its write callback.
- * @param name Intrinsic key. @return True for namespace, OOM, inotify or lock controls.
+ * @param name Intrinsic key. @return True for namespace, UTS, OOM, inotify or lock controls.
  */
 bool proc_control_immediate(const char *name)
 {
     if (proc_userns_key(name, NULL)) return true;
+    if (proc_uts_key(name)) return true;
     if (proc_inotify_key && proc_inotify_key(name)) return true;
     if (proc_oom_key(name, NULL) == 1) return true;
 #ifdef CONFIG_LOCK_STAT
@@ -1691,6 +1718,7 @@ bool proc_control_immediate(const char *name)
 int proc_control_truncate(const char *name, uint64_t length)
 {
     if (proc_userns_key(name, NULL)) return length ? -EINVAL : 0;
+    if (proc_uts_key(name)) return length ? -EINVAL : 0;
     if (proc_inotify_key && proc_inotify_key(name)) return length ? -EINVAL : 0;
     if (proc_oom_key(name, NULL) == 1) return length ? -EINVAL : 0;
 #ifdef CONFIG_LOCK_STAT
@@ -1700,18 +1728,26 @@ int proc_control_truncate(const char *name, uint64_t length)
 #endif
 }
 
-/** @brief Apply one authorized whole-value OOM or lock diagnostic write.
+/** @brief Apply one authorized live proc control write.
  * @param name Intrinsic live key. @param offset File position, ignored for OOM.
  * @param buffer Validated bytes. @param length Exact byte count. @param written
  * Required output, cleared on failure. @return Zero or negative errno.
  * VFS DAC and PID identity precede this callback; OOM capability and inherited
  * minimum policy are checked by the producer under the sole outer writer.
+ * UTS sysctls use global effective-root DAC on every write and select the
+ * writer's live UTS scope. Namespace-local capabilities do not bypass this DAC.
  */
 int proc_control_write(const char *name, uint64_t offset, const void *buffer,
                        uint32_t length, uint32_t *written)
 {
     if (!written) return -EINVAL;
     *written = 0;
+    int uts = proc_uts_key(name);
+    if (uts) {
+        struct task *caller = sched_current_task();
+        if (!caller || caller->euid) return -EACCES;
+        return linux_uts_write(buffer, length, offset, uts == 2, written);
+    }
     if (proc_inotify_key && proc_inotify_key(name))
         return proc_inotify_write(name, offset, buffer, length, written);
     struct task *task = NULL;

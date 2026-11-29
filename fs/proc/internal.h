@@ -28,6 +28,12 @@ void proc_memory_close(void *view);
  */
 int proc_control_permissions(const char *name, const struct storage_node *node,
                              struct reliefos_permissions *value, bool write);
+/** @brief Apply UTS sysctl DAC using global effective identity.
+ * @param name Intrinsic retained key. @param task Borrowed caller credentials.
+ * @param access Validated FS_ACCESS mask. @return Zero, -EACCES, or
+ * -EOPNOTSUPP for other files. Mount policy precedes this nonblocking query.
+ */
+int proc_control_access(const char *name,const struct task *task,uint32_t access);
 /** @brief Commit a whole proc control write after normal VFS authorization.
  * @param name Intrinsic live key. @param offset File position. @param buffer
  * Validated bytes. @param length Byte count. @param written Completed bytes.

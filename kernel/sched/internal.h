@@ -14,6 +14,7 @@
 #include <reliefnt/paging.h>
 #include <reliefnt/pty.h>
 #include <reliefnt/sched.h>
+#include <reliefnt/uts.h>
 #include <reliefnt/drm.h>
 #include <reliefnt/loadavg.h>
 #include <reliefnt/permissions.h>

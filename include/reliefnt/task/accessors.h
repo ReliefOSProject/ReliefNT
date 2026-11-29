@@ -300,7 +300,8 @@ static inline struct kernel_sigqueue *sched_task_process_signal_queue(struct tas
 /** @brief Validate clone flags, namespace privilege and TLS before TID access.
  * @param flags Linux clone flags and optional exit signal. @param tls TLS base.
  * @return Zero or the scheduler's original validation errno; no locks or I/O.
- * Mount namespace creation requires initial user namespace CAP_SYS_ADMIN.
+ * Mount and UTS creation require current-scope CAP_SYS_ADMIN unless the same
+ * operation creates a user namespace that owns the new scopes.
  */
 int sched_clone_validate_flags(uint64_t flags,uint64_t tls);
 /** @brief Clone or share a user's resources and owned filesystem paths.
@@ -314,7 +315,8 @@ int sched_clone_validate_flags(uint64_t flags,uint64_t tls);
  * Execution transaction required; takes scheduler_lock. CLONE_FS shares the
  * actual root/cwd owner; ordinary fork retains independent path references.
  * CLONE_NEWNS prepares a distinct graph before reserving a task ID.
- * The child retains the caller's user namespace through publication or rollback.
+ * User and UTS scopes are retained through publication or rollback. NEWUSER
+ * creates an empty-map credential scope; NEWUTS copies the current names.
  */
 int64_t sched_clone_current(const struct trap_frame *frame, uint64_t flags,
                            uint64_t stack, uint64_t parent_tid,

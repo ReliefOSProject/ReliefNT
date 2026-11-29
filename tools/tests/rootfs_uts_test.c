@@ -1,8 +1,13 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 #include "../../kernel/init/uts.c"
 static unsigned locked;
+static struct task *current;
+struct task *sched_current_task(void) { return current; }
+void *kernel_malloc(size_t size) { assert(!locked); return malloc(size); }
+void kernel_free(void *memory) { assert(!locked); free(memory); }
 void kernel_spin_lock_irqsave(struct kernel_spinlock *lock, uint64_t *flags)
 { (void)lock; assert(!locked); locked=1; *flags=0; }
 void kernel_spin_unlock_irqrestore(struct kernel_spinlock *lock, uint64_t flags)

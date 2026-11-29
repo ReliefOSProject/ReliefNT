@@ -1,18 +1,20 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "../internal.h"
 #include <reliefnt/nsfs.h>
+#include <reliefnt/uts.h>
 #include <linux/capability.h>
 #include <linux/errno.h>
 #include <linux/sched.h>
 
-/** @brief Join a mount graph or user scope through an authentic namespace FD.
+/** @brief Join a mount, user or UTS scope through an authentic namespace FD.
  * @param task Live caller; execution ownership keeps its FD table stable.
  * @param fd Descriptor number (not O_PATH or a pidfd).
- * @param type Zero, CLONE_NEWNS or CLONE_NEWUSER matching the held inode.
+ * @param type Zero or CLONE_NEWNS/CLONE_NEWUSER/CLONE_NEWUTS matching the inode.
  * @return Zero or a negative descriptor, capability or namespace error.
  * Mount graph entry requires current-scope CAP_SYS_ADMIN and CAP_SYS_CHROOT,
  * plus CAP_SYS_ADMIN in the target graph's owning user scope.
  * User scope entry requires target CAP_SYS_ADMIN and exclusive thread/FS state.
+ * UTS entry requires local and owner CAP_SYS_ADMIN; FS sharing is retained.
  */
 int64_t syscall_setns(struct task *task, int32_t fd, uint32_t type)
 {
@@ -25,6 +27,15 @@ int64_t syscall_setns(struct task *task, int32_t fd, uint32_t type)
     struct user_namespace *scope = NULL;
     if (nsfs_path_user_namespace(&file->path_ref, &scope))
         return sched_task_user_namespace_join(task, scope);
+    struct uts_namespace *uts = NULL;
+    if (nsfs_path_uts_namespace(&file->path_ref, &uts)) {
+        if (!task_ns_capable(task, task->user_ns, CAP_SYS_ADMIN) ||
+            !task_ns_capable(task, uts ? uts->user_ns : NULL, CAP_SYS_ADMIN)) return -LINUX_EPERM;
+        struct uts_namespace *old = task->uts_ns;
+        task->uts_ns = uts_namespace_get(uts);
+        uts_namespace_put(old);
+        return 0;
+    }
     struct vfs_namespace *ns = nsfs_path_namespace(&file->path_ref);
     if (!ns) return -LINUX_EINVAL;
     if (!task_ns_capable(task, task->user_ns, CAP_SYS_ADMIN) ||

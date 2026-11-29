@@ -4,6 +4,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <linux/poll.h>
+#include <linux/sched.h>
 #include "../../include/reliefnt/audio.h"
 #include <reliefnt/lock.h>
 #include <reliefnt/random.h>
@@ -290,8 +291,6 @@ static const struct reliefos_system_info fixture_system = {
 const struct reliefos_system_info *reliefnt_system_info(void) { return &fixture_system; }
 
 const char *userland_boot_cmdline(void) { return ""; }
-void linux_uts_names(char host[65], char domain[65])
-{ strcpy(host, "fixture-host"); strcpy(domain, "(none)"); }
 #ifndef TEST_REAL_INVENTORY
 int cpu_inventory_read(uint64_t o,void *b,uint32_t n,uint32_t *r) { (void)o;(void)b;(void)n;*r=0;return 0; }
 int sysfs_lookup(const char *p,struct storage_node *n) { (void)p;(void)n;return -2; }
@@ -802,6 +801,8 @@ static void test_proc_mount_namespace_handles(void)
     assert(entry.type == RELIEFOS_FS_TYPE_SYMLINK && !strcmp(entry.name, "mnt"));
     assert(proc_readdir("/proc/43/ns", &cursor, &entry) == 1);
     assert(entry.type == RELIEFOS_FS_TYPE_SYMLINK && !strcmp(entry.name, "user"));
+    assert(proc_readdir("/proc/43/ns", &cursor, &entry) == 1);
+    assert(entry.type == RELIEFOS_FS_TYPE_SYMLINK && !strcmp(entry.name, "uts"));
     assert(!proc_readdir("/proc/43/ns", &cursor, &entry));
     cursor = 0;
     bool listed = false;
@@ -879,7 +880,50 @@ static void test_proc_mount_namespace_handles(void)
     vfs_path_put(&user);
     vfs_path_put(&initial_user);
 
+    struct vfs_path uts = {0}, initial_uts = {0}, uts_link = {0};
+    assert(!vfs_path_lookup(&ns, &root, &root, "43/ns/uts", VFS_LOOKUP_FOLLOW, &initial_uts));
+    assert(!vfs_path_stat(&initial_uts, &st) && st.st_dev == device && st.st_ino != initial_user_ino);
+    uint64_t initial_uts_ino = st.st_ino;
+    assert(!uts_namespace_create(NULL, NULL, &foreign.uts_ns));
+    struct uts_namespace *uts_scope = foreign.uts_ns;
+    assert(!vfs_path_lookup(&ns, &root, &root, "43/ns/uts", 0, &uts_link));
+    current.cap_effective = 0;
+    assert(vfs_path_readlink(&uts_link, label, sizeof(label), &length) == -EACCES);
+    assert(vfs_path_lookup(&ns, &root, &root, "43/ns/uts", VFS_LOOKUP_FOLLOW, &uts) == -EACCES);
+    current.cap_effective = UINT64_C(1) << CAP_SYS_PTRACE;
+    proc_allocation_budget = 0;
+    assert(vfs_path_lookup(&ns, &root, &root, "43/ns/uts", VFS_LOOKUP_FOLLOW, &uts) == -ENOMEM);
+    proc_allocation_budget = -1;
+    assert(!uts.mount && uts_scope->references == 1);
+    assert(!vfs_path_lookup(&ns, &root, &root, "43/ns/uts", VFS_LOOKUP_FOLLOW, &uts));
+    assert(nsfs_path_type(&uts) == CLONE_NEWUTS && uts_scope->references == 2);
+    assert(!vfs_path_stat(&uts, &st) && st.st_mode == (LINUX_S_IFREG | 0444));
+    uint64_t uts_ino = st.st_ino;
+    assert(uts_ino != initial_uts_ino && uts_ino != user_ino && uts_ino != ino);
+    snprintf(label, sizeof(label), "uts:[%" PRIu64 "]", uts_ino);
+    char uts_label[64] = {0};
+    count = proc_readlink("/proc/43/ns/uts", uts_label, sizeof(uts_label));
+    assert(count == (int)strlen(label) && !memcmp(uts_label, label, count));
+    const char *const uts_aliases[] = {"self/ns/uts", "thread-self/ns/uts", "42/task/42/ns/uts"};
+    for (unsigned i = 0; i < 3; ++i) {
+        assert(!vfs_path_lookup(&ns, &root, &root, uts_aliases[i], VFS_LOOKUP_FOLLOW, &fresh));
+        assert(!vfs_path_stat(&fresh, &st) && st.st_ino == initial_uts_ino);
+        vfs_path_put(&fresh);
+    }
+    foreign.uts_ns = NULL;
+    uts_namespace_put(uts_scope);
+    assert(uts_scope->references == 1);
     sched_task_identity_detach(&foreign); /* Retire the identity, reusing PID 43. */
+    assert(vfs_path_readlink(&uts_link, uts_label, sizeof(uts_label), &length) == -ENOENT);
+    assert(!vfs_path_lookup(&ns, &root, &root, "43/ns/uts", VFS_LOOKUP_FOLLOW, &fresh));
+    assert(!vfs_path_stat(&fresh, &st) && st.st_ino == initial_uts_ino);
+    vfs_path_put(&fresh);
+    assert(!vfs_path_stat(&uts, &st) && st.st_ino == uts_ino);
+    assert(!vfs_path_format_link(&ns, &root, &uts, uts_label, sizeof(uts_label)));
+    assert(!strcmp(uts_label, label));
+    vfs_path_put(&uts);
+    vfs_path_put(&initial_uts);
+    vfs_path_put(&uts_link);
     assert(vfs_path_readlink(&link, label, sizeof(label), &length) == -ENOENT);
     assert(!vfs_path_lookup(&ns, &root, &root, "43/ns/mnt", VFS_LOOKUP_FOLLOW, &fresh));
     assert(!vfs_path_stat(&fresh, &st) && st.st_ino == current_ino);
@@ -903,7 +947,91 @@ static void test_proc_mount_namespace_handles(void)
     assert(!vfs_reclaim_pending());
     assert(!vfs_namespace_destroy(&ns));
     assert(proc_allocations == before);
-    puts("PASS proc namespace aliases, permissions, stable identity and PID reuse");
+    puts("PASS proc mount/user/UTS handles, aliases, permissions, OOM, stable identity and PID reuse");
+}
+
+/** @brief Exercise live UTS sysctl writes, scoped names and mount restrictions. */
+static void test_proc_uts_controls(void)
+{
+    unsigned before = proc_allocations;
+    uint32_t old_euid = current.euid, old_fsuid = current.fsuid;
+    uint64_t old_caps = current.cap_effective;
+    current.euid = current.fsuid = 0;
+    current.cap_effective = UINT64_MAX;
+    struct vfs_namespace ns = {0};
+    struct vfs_mount *mount = NULL;
+    struct vfs_path root = {0}, host = {0}, domain = {0};
+    struct vfs_open_file *opened = NULL;
+    assert(!proc_create_vfs_mount(&mount) && !vfs_namespace_init(&ns, mount));
+    vfs_mount_put(mount);
+    assert(!vfs_namespace_root(&ns, &root));
+    assert(!vfs_path_lookup(&ns, &root, &root, "sys/kernel/hostname", 0, &host));
+    assert(!vfs_path_lookup(&ns, &root, &root, "sys/kernel/domainname", 0, &domain));
+    struct linux_stat_abi st;
+    assert(!vfs_path_stat(&host, &st) && st.st_mode == (LINUX_S_IFREG | 0644));
+    assert(!st.st_uid && !st.st_gid);
+    current.fsuid = 1000;
+    current.cap_effective = 0;
+    assert(!fs_permissions_check_path(&current, &host, FS_ACCESS_WRITE, false));
+    assert(!fs_permissions_check_path(&current, &domain, FS_ACCESS_READ | FS_ACCESS_WRITE, false));
+    assert(fs_permissions_check_path(&current, &host, FS_ACCESS_EXEC, false) == -EACCES);
+    current.fsuid = 0;
+    current.euid = 1000;
+    current.cap_effective = UINT64_MAX;
+    assert(fs_permissions_check_path(&current, &host, FS_ACCESS_WRITE, false) == -EACCES);
+    assert(!fs_permissions_check_path(&current, &host, FS_ACCESS_READ, false));
+    current.euid = 0;
+    assert(!vfs_file_open(&host, LINUX_O_RDWR, &opened) && !opened);
+    assert(!vfs_path_truncate(&host, 0));
+    assert(vfs_path_truncate(&host, 1) == -EINVAL);
+    uint32_t written, got;
+    char text[80] = {0};
+    assert(!vfs_path_write(&host, 0, "parent-host\nignored", 19, &written) && written == 19);
+    assert(!vfs_path_read(&host, 0, text, sizeof(text), &got) && got == 12);
+    assert(!memcmp(text, "parent-host\n", got));
+    assert(!uts_namespace_create(NULL, NULL, &current.uts_ns));
+    assert(!vfs_path_write(&host, 0, "child", 5, &written) && written == 5);
+    assert(!vfs_path_write(&host, 5, "-host\n", 6, &written) && written == 6);
+    assert(!vfs_path_read(&host, 0, text, sizeof(text), &got) && got == 11);
+    assert(!memcmp(text, "child-host\n", got));
+    assert(!vfs_path_write(&host, 20, "ignored", 7, &written) && written == 7);
+    assert(!vfs_path_write(&domain, 0, "domain\0ignored", 14, &written) && written == 14);
+    char hostname[65], domainname[65];
+    linux_uts_names(hostname, domainname);
+    assert(!strcmp(hostname, "child-host") && !strcmp(domainname, "domain"));
+    memset(text, 'x', sizeof(text));
+    assert(!vfs_path_write(&host, 0, text, sizeof(text), &written) && written == sizeof(text));
+    linux_uts_names(hostname, domainname);
+    assert(strlen(hostname) == 64 && hostname[63] == 'x');
+    assert(!vfs_path_write(&host, 0, NULL, 0, &written) && !written);
+    linux_uts_names(hostname, domainname);
+    assert(strlen(hostname) == 64);
+    assert(!vfs_path_write(&host, 0, "\n", 1, &written) && written == 1);
+    linux_uts_names(hostname, domainname);
+    assert(!hostname[0]);
+
+    /* UTS sysctl DAC uses global effective root even inside a child scope. */
+    current.euid = 1000;
+    assert(vfs_path_write(&host, 0, "denied", 6, &written) == -EACCES && !written);
+    assert(vfs_file_open(&host, LINUX_O_WRONLY, &opened) == -EACCES && !opened);
+    current.euid = 0;
+    assert(!vfs_path_bind_remount(&root, MS_RDONLY));
+    assert(vfs_path_write(&host, 0, "readonly", 8, &written) == -EROFS && !written);
+    assert(vfs_path_truncate(&host, 0) == -EROFS);
+    assert(!vfs_path_bind_remount(&root, 0));
+    uts_namespace_put(current.uts_ns);
+    current.uts_ns = NULL;
+    linux_uts_names(hostname, domainname);
+    assert(!strcmp(hostname, "parent-host"));
+    assert(!linux_uts_set("fixture-host", 12, 0));
+    vfs_path_put(&host);
+    vfs_path_put(&domain);
+    vfs_path_put(&root);
+    assert(!vfs_namespace_destroy(&ns) && proc_allocations == before);
+    current.euid = old_euid;
+    current.fsuid = old_fsuid;
+    current.cap_effective = old_caps;
+    puts("PASS live UTS sysctl scopes, string bounds, authorization and readonly views");
 }
 
 /** @brief Verify stable boot identity, fresh UUIDs and entropy retry via proc mounts. */
@@ -1116,6 +1244,8 @@ static void test_proc_user_namespace_controls(void)
 
 int main(void)
 {
+    test_proc_uts_controls();
+    assert(!linux_uts_set("fixture-host", 12, 0));
     test_proc_random_uuid();
     test_proc_fd_metadata();
     test_proc_fd_object_link();

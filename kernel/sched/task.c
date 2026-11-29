@@ -195,7 +195,7 @@ uint32_t task_allocate_pid(void)
  * Caller holds scheduler_lock. Retires old PID identities before reuse so held
  * proc inodes cannot retarget. Preserves recycled thread CPU time on its still
  * published group leader; releases no filesystem or device resources here.
- * Recycling releases the old task's owning user namespace reference.
+ * Recycling releases the old task's user and UTS namespace references.
  */
 struct task *alloc_task_slot(void)
 {
@@ -211,6 +211,8 @@ struct task *alloc_task_slot(void)
             sched_task_identity_detach(tasks[i]);
             user_namespace_put(tasks[i]->user_ns);
             tasks[i]->user_ns = NULL;
+            uts_namespace_put(tasks[i]->uts_ns);
+            tasks[i]->uts_ns = NULL;
             struct sched_task_object *object = (struct sched_task_object *)tasks[i];
             object->futex_exit = (struct futex_exit_cursor){0};
             object->exec_prepared = NULL;

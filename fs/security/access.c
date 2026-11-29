@@ -211,6 +211,7 @@ int fs_permissions_check_mode(const struct fs_access_cred *cred,bool directory,
     return -RELIEFOS_EACCES;
 }
 
+/** @copydoc fs_permissions_check_path */
 int fs_permissions_check_path(const struct task *task,const struct vfs_path *path,
                                  uint32_t access,bool real_ids)
 {
@@ -225,7 +226,9 @@ int fs_permissions_check_path(const struct task *task,const struct vfs_path *pat
        (node->type==RELIEFOS_FS_TYPE_FILE || node->type==RELIEFOS_FS_TYPE_DIR ||
         node->type==RELIEFOS_FS_TYPE_SYMLINK))return -RELIEFOS_EROFS;
     if(node->type==RELIEFOS_FS_TYPE_FILE && (access&FS_ACCESS_EXEC) && (flags&MS_NOEXEC))return -RELIEFOS_EACCES;
-    struct reliefos_permissions value;int ret=vfs_path_permissions(path,&value,false);
+    int ret = vfs_path_access(path, task, access);
+    if (ret != -RELIEFOS_EOPNOTSUPP) return ret;
+    struct reliefos_permissions value;ret=vfs_path_permissions(path,&value,false);
     if(ret<0)return ret;
     struct fs_access_cred cred=fs_access_credentials(task,real_ids);
     return fs_permissions_check_mode(&cred,node->type==RELIEFOS_FS_TYPE_DIR,&value,access);

@@ -34,7 +34,7 @@ vDSO 的 ELF 符号版本、辅助向量、vvar 邻接映射及时间读取均�
 非法值及非零保留参数返回 EINVAL，状态不变。新任务默认使用 ReliefNT；
 fork、vfork、clone 复制调用任务的选择，exec 保留选择。已经存在的其他任务
 不受影响，线程也可独立设置该值。该开关仅将 ``uname(2)`` 返回的
-``sysname`` 改为 Linux，其余字段、全局 UTS 状态及 procfs 均不改变。
+``sysname`` 改为 Linux，其余字段、UTS 命名空间状态及 procfs 均不改变。
 使用标准 libc prctl 包装或原始系统调用均可；不改变 personality 数值语义。
 
 孤儿进程接管
@@ -87,6 +87,35 @@ bounding 能力集包含全部已支持能力，inheritable、ambient 和 secure
 组合 ``CLONE_NEWUSER | CLONE_NEWNS`` 以新用户空间作为新挂载图 owner，
 使用新空间的能力完成挂载图创建；候选空间或快照准备失败均整体回滚。
 
+UTS 命名空间与主机名
+====================
+
+``clone()`` 和 ``clone3()`` 的 ``CLONE_NEWUTS`` 为子任务复制调用者当前的
+hostname 和 NIS domainname，``unshare(CLONE_NEWUTS)`` 为调用任务创建同样的
+副本。新空间由调用者当前用户空间拥有，同时指定 ``CLONE_NEWUSER`` 时由新建
+用户空间拥有。单独创建 UTS 空间要求当前用户空间的 ``CAP_SYS_ADMIN``，缺少
+时返回 ``EPERM``。普通 fork 和未指定 ``CLONE_NEWUTS`` 的 clone 共享原 UTS
+空间。UTS 创建可与 ``CLONE_FS`` 共享并用，单独 unshare UTS 保留文件系统共享。
+
+``uname()`` 的 ``nodename`` 和 ``domainname`` 来自调用任务的 UTS 空间。
+``sethostname()`` 和 ``setdomainname()`` 要求该 UTS 空间 owner 用户空间的
+``CAP_SYS_ADMIN``，缺少时返回 ``EPERM``。长度为 0 至 64 字节，超出返回
+``EINVAL``。名称按长度复制，保留换行及内嵌 NUL，尾部补零。
+
+``/proc/sys/kernel/hostname`` 和 ``/proc/sys/kernel/domainname`` 的权限为
+``0644``，归全局 UID/GID 0 所有。写打开及每次写入要求调用者的全局有效 UID
+为 0，缺少时返回 ``EACCES``，该判断独立于 fsuid 和 DAC capabilities，执行权限
+检查返回 ``EACCES``。写入按当时调用者的 UTS 空间立即生效，已经打开
+或经 dup、fork 继承的 FD 也使用实际写入者的当前空间。只读 proc 挂载或只读
+bind 挂载上的写入返回 ``EROFS``。
+
+这两个 sysctl 读取名称至首个 NUL，并追加换行。写入最多保留 64 字节的名称，
+在首个换行或 NUL 处停止并补零，成功时报告接受的输入字节数。零长度写入保留
+名称。它们与 ``uname()`` 及主机名系统调用访问同一份 UTS 名称。
+
+当前位置超过名称末尾时，写入保留名称并报告接受的输入字节数，文件偏移仍按通用
+文件 I/O 规则推进。此处尚未实现 Linux strict sysctl 对忽略写入保留偏移的行为。
+
 加入命名空间
 ============
 
@@ -109,14 +138,21 @@ bounding 能力集包含全部已支持能力，inheritable、ambient 和 secure
 ambient 和 securebits 清零。作用域权限增加时清除父死亡信号并限制可转储状态。
 检查失败保留原凭据与文件系统状态。
 
+``setns(fd, 0)`` 和 ``setns(fd, CLONE_NEWUTS)`` 接受普通只读的
+``/proc/<pid>/ns/uts`` 句柄。调用者需要当前用户空间和目标 UTS owner 用户
+空间两侧的 ``CAP_SYS_ADMIN``，缺少时返回 ``EPERM``。切换允许共享
+``CLONE_FS`` 状态，root、cwd 和 umask 保留。句柄持有目标 UTS 空间的引用，
+目标进程退出或切换空间后仍可使用。
+
 无效 FD 或 ``O_PATH`` FD 返回 ``EBADF``。非 nsfs FD、类型不匹配和不支持的
-类型返回 ``EINVAL``。当前支持 mount 与 user 句柄，pidfd 和 nsfs 句柄的 bind
+类型返回 ``EINVAL``。当前支持 mount、user 与 UTS 句柄，pidfd 和 nsfs 句柄的 bind
 mount 仍未接通。参见 :doc:`../core-api/mount-namespaces`。
 
 nsfs 句柄提供元数据与 ioctl。写入方式或带 ``O_TRUNC`` 的打开返回 ``EPERM``，
 ``O_PATH`` 忽略这些打开标志。普通 FD 的标量、定位和向量读返回 ``EINVAL``，
 写返回 ``EBADF``，合法 ``whence`` 的 ``lseek()`` 返回 ``ESPIPE``。
-``NS_GET_NSTYPE`` 按实际句柄返回 ``CLONE_NEWNS`` 或 ``CLONE_NEWUSER``。
+``NS_GET_NSTYPE`` 按实际句柄返回 ``CLONE_NEWNS``、``CLONE_NEWUSER`` 或
+``CLONE_NEWUTS``。
 ``FIONREAD`` 写回零，不支持的
 namespace ioctl 返回 ``ENOTTY``。``O_PATH`` FD 可用于元数据查询，但不能
 读写、定位或执行 ioctl。

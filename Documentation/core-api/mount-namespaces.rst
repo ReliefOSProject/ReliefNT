@@ -70,6 +70,12 @@ VFS 只登记已发布的 shared 和 slave 挂载。传播关系不延长挂载�
 重新查找 PID，因此目标退出后也可继续读取。若所持查看根已被延迟摘除，读取返回
 空列表；若传入属于其他活动图的查看根，渲染器返回 ``EXDEV``。
 
+``/proc/sys/kernel/hostname`` 和 ``/proc/sys/kernel/domainname`` 读取调用者
+UTS 空间的名称并追加换行，权限为全局 UID/GID 0 的 ``0644``。写打开和每次
+写入检查全局有效 UID 0，写回选择实际调用者当时的 UTS 空间。继承或传递的 FD
+沿用这一规则。VFS 检查实际挂载的只读策略。sysctl 名称最多 64 字节，写入在
+首个换行或 NUL 处停止并补零，具体用户接口见 :doc:`../userspace-api/abi`。
+
 用户态创建
 ==========
 
@@ -88,6 +94,13 @@ no_new_privs，并初始化新空间的能力集合及 securebits。单独创建
 当前用户空间的 ``CAP_SYS_ADMIN``；组合 ``CLONE_NEWUSER | CLONE_NEWNS``
 先准备用户空间，再以该候选空间作为新图 owner，任一步失败均整体回滚。
 
+``CLONE_NEWUTS`` 为 clone 子任务或 unshare 调用者复制当前 hostname 和
+domainname，并持有当前用户空间作为不可变 owner。同时创建用户空间时使用
+候选用户空间作为 owner，准备失败释放候选空间及其引用。普通 fork 和未指定
+``CLONE_NEWUTS`` 的 clone 取得原 UTS 空间的共享引用。单独创建要求当前用户
+空间的 ``CAP_SYS_ADMIN``，UTS 创建允许共享 ``CLONE_FS`` 状态，单独 unshare
+UTS 保留该共享状态。
+
 bind、bind-remount、move、传播类型修改和卸载要求挂载图 owner 的
 ``CAP_SYS_ADMIN``。新建 tmpfs 和 devpts 捕获调用者的用户空间作为文件系统
 owner，创建和共享后端 remount 要求该 owner 的 ``CAP_SYS_ADMIN``。其他后端
@@ -101,14 +114,15 @@ bind 和挂载图快照保留该引用，最后一个挂载在后端成功退役
 句柄与切换
 ==========
 
-``/proc/<pid>/ns/mnt`` 与 ``/proc/<pid>/ns/user`` 是 proc magic link。
+``/proc/<pid>/ns/mnt``、``/proc/<pid>/ns/user`` 与 ``/proc/<pid>/ns/uts``
+是 proc magic link。
 读取链接或跟随它需要通过与
 ``/proc/<pid>/fd`` 相同的 ``PTRACE_MODE_READ_FSCREDS`` 权限检查。链接键保留
-PID 身份，每次成功跟随则取得目标当时的挂载图或用户空间。
+PID 身份，每次成功跟随则取得目标当时的挂载图、用户空间或 UTS 空间。
 
-跟随链接得到分离的 nsfs inode。mount 与 user 空间使用同一单调递增序列，首次
+跟随链接得到分离的 nsfs inode。mount、user 与 UTS 空间使用同一单调递增序列，首次
 显示或创建句柄时分配 inode，此后同一空间的全部句柄共享该身份。64 位序列耗尽
-返回 ``EOVERFLOW``。链接显示为 ``mnt:[inode]`` 或 ``user:[inode]``。
+返回 ``EOVERFLOW``。链接显示为 ``mnt:[inode]``、``user:[inode]`` 或 ``uts:[inode]``。
 每个后端按类型持有空间引用，最后一个路径释放时回收后端并释放空间。
 
 ``setns()`` 通过实际后端、inode 和后端 pin 认证句柄，再按类型取得目标空间。
@@ -122,6 +136,10 @@ user 切换要求单线程、独占文件系统状态及目标空间的 ``CAP_SY
 集合与 securebits。权限作用域增加时限制可转储状态并清除父死亡信号。初始用户
 空间由空指针表示，句柄类型认证和布尔查询接口区分该有效身份与无效路径。
 
+UTS 切换要求当前用户空间和目标 UTS owner 用户空间两侧的 ``CAP_SYS_ADMIN``，
+允许共享文件系统状态。成功时替换任务的 UTS 引用并释放旧引用。
+``NS_GET_NSTYPE`` 对 UTS 句柄返回 ``CLONE_NEWUTS``。
+
 引用释放
 ========
 
@@ -130,6 +148,12 @@ user 切换要求单线程、独占文件系统状态及目标空间的 ``CAP_SY
 的路径继续有效，后端由现有的延迟清理队列处理。启动图和测试图的存储仍由调用方
 管理；严格的 ``vfs_namespace_destroy()`` 在仍有图引用或外部路径引用时拒绝销毁。
 快照全部准备成功后才持有 owner 引用，图退役或销毁时释放它。
+
+``struct uts_namespace`` 使用原子引用计数，任务和 nsfs 后端分别持有引用，
+最后一个引用释放时同时释放 owner 用户空间。空指针表示永久初始 UTS 空间。
+hostname 和 domainname 的复制、读取及更新由短时 UTS 自旋锁保护。
+``sethostname()`` 和 ``setdomainname()`` 按 UTS owner 的 ``CAP_SYS_ADMIN``
+授权，按长度复制 0 至 64 字节，保留换行与内嵌 NUL，尾部补零。
 
 凭据权限作用域
 ==============
@@ -153,7 +177,7 @@ ptrace 的能力集合子集检查要求双方位于同一用户空间。capset�
 初始空间使用恒等映射，``UINT32_MAX`` 为无效 ID。每个父空间范围必须完整落在
 同一映射段内，本地与父范围均不能重叠或包含无效 ID。
 
-proc 控制文件在打开时保留目标空间、打开者空间及其标量凭据。写入使用捕获权限
+用户空间映射与 setgroups 控制文件在打开时保留目标空间、打开者空间及其标量凭据。写入使用捕获权限
 和当前调用者权限，目标退出或 PID 重用后仍操作原空间。所有映射与 setgroups
 策略提交由现有独占执行权串行化，候选解析、权限和分配失败均不发布状态；最后
 一个空间引用释放映射并逐级释放父空间。用户接口见 :doc:`../userspace-api/procfs`。

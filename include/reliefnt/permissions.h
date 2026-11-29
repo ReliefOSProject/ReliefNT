@@ -37,8 +37,9 @@ int fs_permissions_check_mode(const struct fs_access_cred *cred,bool directory,
  * @param task Borrowed credentials, NULL for trusted kernel capability access.
  * @param path Borrowed held path, stable under execution ownership.
  * @param access FS_ACCESS_* mask; no pathname traversal is performed.
- * @param real_ids Select real IDs/permitted root capabilities for access(2).
- * @return Zero or negative errno; uid zero alone never grants capabilities.
+ * @param real_ids Select real IDs/permitted root capabilities for ordinary access(2) DAC.
+ * @return Zero or negative errno. Mount policy precedes optional inode-specific
+ * DAC; other inodes use mode/fsuid/capability checks. UID zero does not add capabilities.
  * Metadata I/O may sleep without graph locks; caller keeps the path pinned.
  */
 int fs_permissions_check_path(const struct task *task,const struct vfs_path *path,

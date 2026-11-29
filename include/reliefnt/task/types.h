@@ -534,6 +534,8 @@ struct task_lookup_scope {
 struct task {
     /* Lazily allocated PID identity, retained independently by proc inodes. */
     struct task_identity *identity_token;
+    /* Owned UTS scope, retained across exec and until task retirement. */
+    struct uts_namespace *uts_ns;
     /* Owned non-root membership or zombie charge, protected by scheduler_lock. */
     struct cgroup *cgroup;
     uint64_t proc_read_chars, proc_write_chars, proc_read_calls, proc_write_calls;

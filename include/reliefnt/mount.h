@@ -13,6 +13,7 @@
 
 struct module;
 struct user_namespace;
+struct task;
 struct vfs_mount;
 struct vfs_dentry;
 struct vfs_rename;
@@ -162,6 +163,11 @@ struct vfs_backend_ops {
      * path; callbacks run under the caller's execution transaction. */
     int (*permissions)(void *context,const struct vfs_path *path,
                        struct reliefos_permissions *value,bool write);
+    /* Optional inode-specific DAC after common mount-policy checks. The path
+     * pins the provider throughout this execution-owned nonblocking query.
+     * EOPNOTSUPP requests ordinary mode/fsuid/capability authorization. */
+    int (*access)(void *context,const struct vfs_path *path,
+                  const struct task *task,uint32_t access);
     /* Pure shared-state query. Initial creation also snapshots legacy/default
      * attachment bits once; later policy queries use only shared flags. */
     uint64_t (*mount_flags)(void *context);
@@ -930,6 +936,14 @@ int vfs_path_listxattr(const struct vfs_path *path,void *names,uint32_t capacity
  * spans backend I/O. A filesystem lacking metadata support returns EOPNOTSUPP.
  */
 int vfs_path_permissions(const struct vfs_path *path,struct reliefos_permissions *value,bool write);
+/** @brief Query optional inode-specific DAC through an authentic held path.
+ * @param path Borrowed retained inode and provider.
+ * @param task Borrowed authorization credentials, nullable for kernel callers.
+ * @param access Validated FS_ACCESS mask after common mount-policy checks.
+ * @return Zero, a negative access error, or -EOPNOTSUPP for ordinary DAC.
+ * Execution-owned nonblocking query, without a graph lock or new references.
+ */
+int vfs_path_access(const struct vfs_path *path,const struct task *task,uint32_t access);
 /** @brief Read the policy of the actual mount containing a held object.
  * @param path Borrowed valid path under execution ownership.
  * @return Attachment MS bits plus current shared readonly/sync policy, or zero

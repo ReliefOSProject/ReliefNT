@@ -47,19 +47,33 @@ void sched_task_user_namespace_install(struct task *task, struct user_namespace 
     user_namespace_put(old);
 }
 
-/** @copydoc sched_task_user_namespace_unshare */
-int sched_task_user_namespace_unshare(struct task *task, bool new_mount_namespace)
+/** @copydoc sched_task_namespaces_unshare */
+int sched_task_namespaces_unshare(struct task *task, uint64_t flags)
 {
-    if (thread_group_pending(sched_task_tgid(task), task)) return -LINUX_EINVAL;
+    bool new_user = (flags & CLONE_NEWUSER) != 0;
+    bool new_mount = (flags & CLONE_NEWNS) != 0;
+    bool new_uts = (flags & CLONE_NEWUTS) != 0;
+    if (new_user && thread_group_pending(sched_task_tgid(task), task)) return -LINUX_EINVAL;
+    if (!new_user && (new_mount || new_uts) &&
+        !task_ns_capable(task, task->user_ns, CAP_SYS_ADMIN)) return -LINUX_EPERM;
     struct user_namespace *ns = NULL;
-    int rc = sched_task_user_namespace_create(task, &ns);
-    if (rc) return rc;
-    rc = sched_task_fs_unshare(task, new_mount_namespace, ns);
+    struct uts_namespace *uts = NULL;
+    int rc = new_user ? sched_task_user_namespace_create(task, &ns) : 0;
+    if (!rc && new_uts)
+        rc = uts_namespace_create(task->uts_ns, new_user ? ns : task->user_ns, &uts);
+    if (!rc && (flags & (CLONE_NEWUSER | CLONE_NEWNS | CLONE_FS)))
+        rc = sched_task_fs_unshare(task, new_mount, new_user ? ns : task->user_ns);
     if (rc) {
+        uts_namespace_put(uts);
         user_namespace_put(ns);
         return rc;
     }
-    sched_task_user_namespace_install(task, ns);
+    if (new_user) sched_task_user_namespace_install(task, ns);
+    if (new_uts) {
+        struct uts_namespace *old = task->uts_ns;
+        task->uts_ns = uts;
+        uts_namespace_put(old);
+    }
     return 0;
 }
 

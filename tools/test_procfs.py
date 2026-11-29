@@ -20,7 +20,7 @@ class ProcfsTests(unittest.TestCase):
                                 "fs/vfs/path.c", "fs/vfs/file.c", "fs/vfs/open.c", "fs/vfs/pseudo.c",
                                 "fs/vfs/attributes.c", "fs/proc/mount.c", "fs/nsfs/namespace.c", "fs/proc/views.c",
                                 "kernel/syscall/fd/proc.c", "fs/vfs/exec_file.c",
-                                "kernel/sched/identity.c", "kernel/sched/user_namespace.c",
+                                "kernel/sched/identity.c", "kernel/sched/user_namespace.c", "kernel/init/uts.c",
                                 "fs/security/access.c", "-o", executable],
                                cwd=ROOT, check=True)
                 subprocess.run([executable], check=True, timeout=10)

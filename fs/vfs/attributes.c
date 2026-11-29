@@ -2,6 +2,14 @@
 #include "mount_internal.h"
 #include <linux/mount.h>
 
+/** @copydoc vfs_path_access */
+int vfs_path_access(const struct vfs_path *path,const struct task *task,uint32_t access)
+{
+    if (!vfs_path_valid(path)) return -EINVAL;
+    const struct vfs_backend_ops *ops = path->mount->ops;
+    return ops->access ? ops->access(path->mount->context, path, task, access) : -EOPNOTSUPP;
+}
+
 int vfs_stat_basic(const struct storage_node *node,struct linux_stat_abi *out)
 {
     if(node->size>INT64_MAX)return -EOVERFLOW;

@@ -146,7 +146,7 @@ int proc_create_vfs_mount_options(const char *options,struct vfs_mount **out)
         .read=proc_read,.readdir=proc_readdir,.readlink=proc_readlink,
         .get_identity=proc_key_identity,.identity_alive=proc_key_alive,.put_identity=proc_key_put,
         .follow=proc_mount_magic_target,.stat_link=proc_mount_magic_stat,
-        .permissions=proc_control_permissions,.getattr=proc_getattr,
+        .permissions=proc_control_permissions,.access=proc_control_access,.getattr=proc_getattr,
         .open=proc_file_open,.read_open=proc_file_read,.write_open=proc_file_write,.close=proc_file_close,
         .poll_open=proc_file_poll,.authorize=proc_key_authorize,
         .entry_visible=proc_entry_visible,.reconfigure=proc_reconfigure};
