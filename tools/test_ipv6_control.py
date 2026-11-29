@@ -12,5 +12,6 @@ subprocess.run(["cc", "-std=c11", "-O1", "-g", "-Wall", "-Wextra",
                 "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
                 "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
                 "-fno-pie", "-no-pie", "-Iinclude", "-Iinclude/uapi",
-                "tools/tests/ipv6_control_test.c", "-o", str(binary)], cwd=root, check=True)
+                "tools/tests/ipv6_control_test.c", "net/socket/filter.c",
+                "-o", str(binary)], cwd=root, check=True)
 subprocess.run([str(binary)], cwd=root, check=True, timeout=20)

@@ -58,6 +58,8 @@ struct sockaddr_un {
 #define SO_SNDTIMEO_NEW 67
 #define SO_ACCEPTCONN 30
 #define SO_BINDTODEVICE 25
+#define SO_ATTACH_FILTER 26
+#define SO_DETACH_FILTER 27
 #define SO_PROTOCOL 38
 #define SO_DOMAIN 39
 

@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <linux/filter.h>
 #if __has_include("../../net/socket/netlink.c")
 #include "../../net/socket/netlink.c"
 #include "../../net/interface/state.c"
@@ -14,12 +15,20 @@
 static struct task current;
 static struct task_file files[4];
 static unsigned allocations, updates, link_changes;
+static int allocation_fail_after = -1;
 static bool additional_address;
 static bool nic_ready=true;
 static bool nic_present=true;
 struct net_socket *net_sockets;
 struct task *sched_current_task(void) { return &current; }
-void *kernel_malloc(size_t bytes) { ++allocations; return calloc(1, bytes); }
+void *kernel_malloc(size_t bytes)
+{
+    if (allocation_fail_after == 0) return NULL;
+    if (allocation_fail_after > 0) --allocation_fail_after;
+    void *memory = calloc(1, bytes);
+    if (memory) ++allocations;
+    return memory;
+}
 void kernel_free(void *p) { if (p) { assert(allocations); --allocations; free(p); } }
 uint64_t time_ticks(void) { return 100; }
 uint64_t time_uptime_ms(void) { return 1000; }
@@ -206,10 +215,140 @@ static void check_netlink_reuseaddr(void)
     puts("PASS route and kobject netlink SO_REUSEADDR: state and exclusive port binding");
 }
 
+/** @brief Exercise filter installation and message delivery on both netlink protocols. */
+static void check_netlink_filter(void)
+{
+    int monitor = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, NETLINK_KOBJECT_UEVENT, 0, 0);
+    int route = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, NETLINK_ROUTE, 0, 0);
+    assert(monitor >= 0 && route >= 0);
+    struct sockaddr_nl address = {.nl_family = AF_NETLINK, .nl_groups = 1};
+    assert(!call(__NR_bind, monitor, (uintptr_t)&address, sizeof(address), 0, 0));
+
+    struct sock_filter match[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 4),
+        BPF_STMT(BPF_ALU | BPF_AND | BPF_K, 0xffff0000),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x12340000, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, 9),
+        BPF_STMT(BPF_RET | BPF_K, 0),
+    };
+    struct sock_fprog program = {.len = sizeof(match) / sizeof(match[0]), .filter = match};
+    uintptr_t data = (uintptr_t)&program;
+    int value = 0;
+    assert(call(__NR_setsockopt, monitor, SOL_SOCKET, SO_ATTACH_FILTER, data, sizeof(program) - 1) == -LINUX_EINVAL);
+    assert(call(__NR_setsockopt, monitor, SOL_SOCKET, SO_ATTACH_FILTER, 0, sizeof(program)) == -LINUX_EFAULT);
+    assert(call(__NR_setsockopt, monitor, SOL_SOCKET, SO_DETACH_FILTER, (uintptr_t)&value, 0) == -LINUX_EINVAL);
+    assert(call(__NR_setsockopt, monitor, SOL_SOCKET, SO_DETACH_FILTER, 0, sizeof(value)) == -LINUX_EFAULT);
+    assert(call(__NR_setsockopt, monitor, SOL_SOCKET, SO_DETACH_FILTER, (uintptr_t)&value, sizeof(value)) == -LINUX_ENOENT);
+    assert(!call(__NR_setsockopt, monitor, SOL_SOCKET, SO_ATTACH_FILTER, data, sizeof(program)));
+
+    uint8_t payload[] = {0, 0, 0, 0, 0x12, 0x34, 0x56, 0x78, 0xaa, 0xbb, 0xcc, 0xdd};
+    uint8_t output[64];
+    nl_multicast(NETLINK_KOBJECT_UEVENT, 1, payload, sizeof(payload));
+    assert(receive(monitor, output, sizeof(output)) == 9);
+    assert(!memcmp(output, payload, 9));
+    nl_multicast(NETLINK_KOBJECT_UEVENT, 1, payload, 7);
+    assert(receive(monitor, output, sizeof(output)) == -LINUX_EAGAIN);
+    payload[4] = 0x21;
+    nl_multicast(NETLINK_KOBJECT_UEVENT, 1, payload, sizeof(payload));
+    assert(receive(monitor, output, sizeof(output)) == -LINUX_EAGAIN);
+    payload[4] = 0x12;
+
+    struct sock_filter arithmetic[] = {
+        BPF_STMT(BPF_LDX | BPF_W | BPF_IMM, 1),
+        BPF_STMT(BPF_LD | BPF_H | BPF_IND, 3),
+        BPF_STMT(BPF_ALU | BPF_AND | BPF_K, 15),
+        BPF_STMT(BPF_ST, 0),
+        BPF_STMT(BPF_LD | BPF_W | BPF_LEN, 0),
+        BPF_STMT(BPF_LDX | BPF_MEM, 0),
+        BPF_STMT(BPF_ALU | BPF_SUB | BPF_X, 0),
+        BPF_STMT(BPF_ALU | BPF_ADD | BPF_K, 1),
+        BPF_STMT(BPF_RET | BPF_A, 0),
+    };
+    struct sock_fprog expression = {.len = sizeof(arithmetic) / sizeof(arithmetic[0]), .filter = arithmetic};
+    assert(!call(__NR_setsockopt, monitor, SOL_SOCKET, SO_ATTACH_FILTER, (uintptr_t)&expression, sizeof(expression)));
+    nl_multicast(NETLINK_KOBJECT_UEVENT, 1, payload, sizeof(payload));
+    assert(receive(monitor, output, sizeof(output)) == 9);
+    struct sock_filter invalid_path[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_IMM, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, 0),
+        BPF_STMT(BPF_ST, 0),
+        BPF_STMT(BPF_LD | BPF_MEM, 0),
+        BPF_STMT(BPF_RET | BPF_A, 0),
+    };
+    struct sock_fprog bad_path = {.len = sizeof(invalid_path) / sizeof(invalid_path[0]), .filter = invalid_path};
+    assert(call(__NR_setsockopt, monitor, SOL_SOCKET, SO_ATTACH_FILTER, (uintptr_t)&bad_path, sizeof(bad_path)) == -LINUX_EINVAL);
+    struct sock_filter bad_jump[] = {
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 3, 0),
+        BPF_STMT(BPF_RET | BPF_K, 0),
+    };
+    struct sock_fprog jump = {.len = 2, .filter = bad_jump};
+    assert(call(__NR_setsockopt, monitor, SOL_SOCKET, SO_ATTACH_FILTER, (uintptr_t)&jump, sizeof(jump)) == -LINUX_EINVAL);
+    struct sock_filter divide[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_IMM, 1),
+        BPF_STMT(BPF_LDX | BPF_W | BPF_IMM, 0),
+        BPF_STMT(BPF_ALU | BPF_DIV | BPF_X, 0),
+        BPF_STMT(BPF_RET | BPF_K, 9),
+    };
+    struct sock_fprog zero_divisor = {.len = 4, .filter = divide};
+    assert(!call(__NR_setsockopt, monitor, SOL_SOCKET, SO_ATTACH_FILTER, (uintptr_t)&zero_divisor, sizeof(zero_divisor)));
+    nl_multicast(NETLINK_KOBJECT_UEVENT, 1, payload, sizeof(payload));
+    assert(receive(monitor, output, sizeof(output)) == -LINUX_EAGAIN);
+    assert(!call(__NR_setsockopt, monitor, SOL_SOCKET, SO_ATTACH_FILTER, data, sizeof(program)));
+
+    struct sock_filter invalid[] = {BPF_STMT(BPF_LD | BPF_W | BPF_IMM, 0)};
+    struct sock_fprog bad = {.len = 1, .filter = invalid};
+    assert(call(__NR_setsockopt, monitor, SOL_SOCKET, SO_ATTACH_FILTER, (uintptr_t)&bad, sizeof(bad)) == -LINUX_EINVAL);
+    for (int fail = 0; fail < 2; ++fail) {
+        allocation_fail_after = fail;
+        assert(call(__NR_setsockopt, monitor, SOL_SOCKET, SO_ATTACH_FILTER, data, sizeof(program)) == -LINUX_ENOMEM);
+        allocation_fail_after = -1;
+    }
+    nl_multicast(NETLINK_KOBJECT_UEVENT, 1, payload, sizeof(payload));
+    assert(receive(monitor, output, sizeof(output)) == 9);
+    assert(!call(__NR_setsockopt, monitor, SOL_SOCKET, SO_DETACH_FILTER, (uintptr_t)&value, sizeof(value)));
+    nl_multicast(NETLINK_KOBJECT_UEVENT, 1, payload, sizeof(payload));
+    assert(receive(monitor, output, sizeof(output)) == (int)sizeof(payload));
+
+    struct sock_filter reject[] = {BPF_STMT(BPF_RET | BPF_K, 0)};
+    struct sock_filter truncate[] = {BPF_STMT(BPF_RET | BPF_K, 4)};
+    struct sock_fprog route_filter = {.len = 1, .filter = reject};
+    struct { struct nlmsghdr header; struct ifinfomsg info; } request = {
+        .header = {.nlmsg_len = sizeof(request), .nlmsg_type = RTM_GETLINK,
+                   .nlmsg_flags = NLM_F_REQUEST},
+        .info = {.ifi_index = 1},
+    };
+    address = (struct sockaddr_nl){.nl_family = AF_NETLINK, .nl_groups = RTMGRP_IPV6_IFADDR};
+    assert(!call(__NR_bind, route, (uintptr_t)&address, sizeof(address), 0, 0));
+    assert(!call(__NR_setsockopt, route, SOL_SOCKET, SO_ATTACH_FILTER, (uintptr_t)&route_filter, sizeof(route_filter)));
+    additional_address = true;
+    netlink_ipv6_changed();
+    assert(receive(route, output, sizeof(output)) == -LINUX_EAGAIN);
+    assert(send_req(route, &request, sizeof(request)) == sizeof(request));
+    assert(receive(route, output, sizeof(output)) == -LINUX_EAGAIN);
+    request.header.nlmsg_flags |= NLM_F_DUMP;
+    assert(send_req(route, &request, sizeof(request)) == sizeof(request));
+    assert(receive(route, output, sizeof(output)) == -LINUX_EAGAIN);
+    assert(nl_socket(&files[route])->queued_bytes == 0);
+    request.header.nlmsg_flags = NLM_F_REQUEST;
+    route_filter.filter = truncate;
+    assert(!call(__NR_setsockopt, route, SOL_SOCKET, SO_ATTACH_FILTER, (uintptr_t)&route_filter, sizeof(route_filter)));
+    additional_address = false;
+    netlink_ipv6_changed();
+    assert(receive(route, output, sizeof(output)) == 4);
+    assert(send_req(route, &request, sizeof(request)) == sizeof(request));
+    route_filter.filter = reject;
+    assert(!call(__NR_setsockopt, route, SOL_SOCKET, SO_ATTACH_FILTER, (uintptr_t)&route_filter, sizeof(route_filter)));
+    assert(receive(route, output, sizeof(output)) == 4);
+    task_netlink_release(&files[route]); files[route] = (struct task_file){0};
+    task_netlink_release(&files[monitor]); files[monitor] = (struct task_file){0};
+    puts("PASS netlink socket filters: admission, multicast, unicast, rollback and release");
+}
+
 int main(void)
 {
     check_netlink_reuseaddr();
     assert(!net_interface_register(2));
+    check_netlink_filter();
     net_config.local_ip=0x0a00020f; net_config.subnet_mask=0xffffff00;
     int fd = (int)call(__NR_socket,AF_NETLINK,SOCK_RAW|SOCK_NONBLOCK,NETLINK_ROUTE,0,0);
     assert(fd >= 0 && files[fd].socket_ino);

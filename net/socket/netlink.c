@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+#include "filter.h"
 #include <reliefnt/devfs.h>
 /* Netlink state is owned by the ordinary kernel execution context. */
 #include <reliefnt/netlink.h>
@@ -32,6 +33,7 @@ struct netlink_message { struct netlink_message *next; uint32_t length, groups; 
 struct netlink_socket {
     struct netlink_socket *next;
     struct netlink_message *head, *tail;
+    struct socket_filter *filter;
     uint32_t port, queued_bytes, groups;
     int type, protocol;
     bool bound, connected, overrun, passcred;
@@ -419,22 +421,29 @@ static void nl_overrun(uint32_t group)
     kernel_poll_readiness_notify();
 }
 
+/** @brief Filter and queue one multicast datagram for each matching subscriber.
+ * @param protocol Netlink protocol. @param group Linux group bit.
+ * @param data Kernel-owned datagram. @param length Datagram length.
+ */
 static void nl_multicast(int protocol, uint32_t group, const void *data, uint32_t length)
 {
     bool notified = false;
     for (struct netlink_socket *s = netlink_sockets; s; s = s->next) {
         if (s->protocol != protocol || !(s->groups & group))
             continue;
+        uint32_t admitted = socket_filter_run(s->filter, data, length);
+        if (!admitted)
+            continue;
         notified = true;
         struct netlink_message *message = NULL;
         if (s->queued_bytes <= NL_QUEUE_BUDGET - NL_MESSAGE_MAX)
-            message = kernel_malloc(sizeof(*message) + length);
+            message = kernel_malloc(sizeof(*message) + admitted);
         if (!message) {
             s->overrun = true;
             continue;
         }
-        *message = (struct netlink_message){.length = length, .groups = group};
-        __builtin_memcpy(message->data, data, length);
+        *message = (struct netlink_message){.length = admitted, .groups = group};
+        __builtin_memcpy(message->data, data, admitted);
         if (s->tail)
             s->tail->next = message;
         else
@@ -964,7 +973,7 @@ static int nl_request(struct nl_builder *b, const struct nlmsghdr *h)
     return 0;
 }
 
-/** @brief Process one complete kernel-bound datagram and queue bounded replies.
+/** @brief Process one complete kernel-bound datagram and filter bounded replies.
  * @param file Pinned OFD. @param data Validated bytes. @param length Input length.
  * @param flags Linux send flags. @param address Optional user destination.
  * @param address_length Address length. @return Bytes accepted or errno. */
@@ -1035,16 +1044,19 @@ int task_netlink_send(struct task_file *file,const void *data,uint32_t length,ui
     kernel_free(bytes);
     message->next=NULL; message->length=builder.used; message->groups=0;
     struct netlink_message *replies[2]={message,completion};
+    bool published = false;
     for (unsigned i=0;i<2;++i) {
         struct netlink_message *reply=replies[i];
         if (!reply) continue;
+        reply->length = socket_filter_run(s->filter, reply->data, reply->length);
         if (!reply->length) {
             s->queued_bytes-=NL_MESSAGE_MAX; kernel_free(reply); continue;
         }
         if (s->tail) s->tail->next=reply; else s->head=reply;
         s->tail=reply;
+        published = true;
     }
-    kernel_poll_readiness_notify();
+    if (published) kernel_poll_readiness_notify();
     return (int)length;
 }
 
@@ -1125,7 +1137,7 @@ int task_netlink_available(const struct task_file *file)
     return !s ? -LINUX_EBADF : s->head ? (int)s->head->length : 0;
 }
 
-/** @brief Free final socket ownership and its queue.
+/** @brief Free final socket ownership, its filter and queued datagrams.
  * @param file Final OFD. */
 void task_netlink_release(struct task_file *file)
 {
@@ -1141,6 +1153,7 @@ void task_netlink_release(struct task_file *file)
         if (!subscribers) nl_forget_snapshot();
     }
     while (s->head) { struct netlink_message *m=s->head; s->head=m->next; kernel_free(m); }
+    kernel_free(s->filter);
     kernel_free(s); file->aux=0;
 }
 
@@ -1168,7 +1181,8 @@ static int nl_export_address(struct task *task,uint64_t address,uint64_t length,
  * @param number Native syscall. @param a0 First argument. @param a1 Second argument.
  * @param a2 Third argument. @param a3 Fourth argument. @param a4 Fifth argument.
  * @param a5 Sixth argument. @return Syscall result or negative errno.
- * @note SO_REUSEADDR stores per-socket state without allowing duplicate ports. */
+ * @note SO_REUSEADDR stores per-socket state without allowing duplicate ports.
+ * Filter replacement is published only after the candidate is fully validated. */
 int64_t syscall_netlink(uint64_t number,uint64_t a0,uint64_t a1,uint64_t a2,
                         uint64_t a3,uint64_t a4,uint64_t a5)
 {
@@ -1237,6 +1251,24 @@ int64_t syscall_netlink(uint64_t number,uint64_t a0,uint64_t a1,uint64_t a2,
         }
         if (a1!=SOL_SOCKET) return -LINUX_ENOPROTOOPT;
         if (number == __NR_setsockopt) {
+            if (a2 == SO_ATTACH_FILTER) {
+                struct socket_filter *filter;
+                int rc = socket_filter_import(task, a3, a4, &filter);
+                if (rc) return rc;
+                kernel_free(s->filter);
+                s->filter = filter;
+                return 0;
+            }
+            if (a2 == SO_DETACH_FILTER) {
+                if ((int32_t)a4 < (int32_t)sizeof(int32_t)) return -LINUX_EINVAL;
+                int32_t ignored;
+                int rc = socket_user_import(task, a3, &ignored, sizeof(ignored));
+                if (rc) return rc;
+                if (!s->filter) return -LINUX_ENOENT;
+                kernel_free(s->filter);
+                s->filter = NULL;
+                return 0;
+            }
             if (a2 != SO_REUSEADDR && (a2 != SO_PASSCRED || s->protocol != NETLINK_KOBJECT_UEVENT))
                 return -LINUX_ENOPROTOOPT;
             if ((int32_t)a4 < (int32_t)sizeof(int32_t))
