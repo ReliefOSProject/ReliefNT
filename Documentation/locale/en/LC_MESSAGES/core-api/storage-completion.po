@@ -104,8 +104,8 @@ msgstr ""
 "drains and discards old results; exit cancels/drains without writing "
 "through retired task pointers."
 
-msgid "解析块设备来源后，挂载的原生解析、日志恢复及根 inode 读取在同一同步上下文完成。 这样设备的可重试读取不会被 ext4 误记为日志损坏。已提交日志完成 checkpoint 后， 仅失效覆盖已清除恢复位的超级块缓存，保留其他一致的磁盘块缓存；刷盘顺序不变。"
-msgstr "After the block source is resolved, native mount parsing, journal recovery and the root inode read complete in the same synchronous context. This prevents ext4 from mistaking a resumable device read for journal corruption. After a committed journal is checkpointed, only the cached superblock covering the cleared recovery bit is invalidated; other coherent blocks remain cached. Flush ordering is unchanged."
+msgid "解析块设备来源后，挂载的原生解析、日志恢复及根 inode 读取在同一同步上下文完成。 这样设备的可重试读取不会被 ext4 误记为日志损坏。ext4 在连续元数据事务之间保留 超级块恢复位，在显式同步或卸载时才清除健康空日志的恢复位，避免每次小写入都更新 超级块并额外刷盘。连续日志块按最多 8 块提交，在 extent 或日志环边界拆分。 数据与日志内容仍先于提交记录持久化，元数据仍先于清空日志持久化。恢复位改变时 仅失效重叠的超级块缓存，一致的其他缓存不变。"
+msgstr "After resolving the block source, native mount parsing, journal recovery and the root inode read share one synchronous context so ext4 does not mistake resumable reads for corruption. Ext4 keeps the superblock recovery bit set between successive metadata transactions and clears it for a healthy, empty log on explicit synchronization or unmount. This avoids rewriting the superblock and flushing on each small write. Contiguous log blocks are submitted in batches of up to eight and split at extent or ring boundaries. File data and log contents still reach disk before the commit record, and home metadata reaches disk before retiring the log. Changing the recovery bit invalidates only the overlapping cached superblock, leaving other coherent blocks cached."
 
 msgid ""
 "不可重放的写入、刷盘、启动及 reclaim/swap 路径保持同步。错误恢复先 证明控制器/端口 STOP，再重置队列或重用 DMA；STOP "

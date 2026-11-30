@@ -27,13 +27,20 @@ int storage_ext4_journal_open(struct storage_volume *);
  * span this call. Admission latches storage mutation before any old-journal
  * read or write: a resumable read must not be mistaken for journal corruption.
  * The latch stays set on failure; native metadata is not replayed after yield.
+ * Checkpoint the prior transaction without clearing the live recovery flag.
  */
 int storage_ext4_journal_start(struct storage_volume *v, uint32_t credits, struct storage_ext4_handle *h);
 int storage_ext4_journal_dirty(struct storage_ext4_handle *, uint64_t);
 int storage_ext4_journal_stop(struct storage_ext4_handle *);
 void storage_ext4_journal_abort(struct storage_ext4_handle *, int);
 int storage_ext4_journal_commit(struct storage_volume *, bool);
-int storage_ext4_journal_checkpoint(struct storage_volume *);
+/**
+ * @brief Checkpoint committed metadata and mark a healthy empty journal clean.
+ * @param v Live ext-family volume under storage execution ownership.
+ * @return Zero or the journal/transport error. Explicit synchronization may
+ * clear RECOVER only after the home metadata and empty log are durable.
+ */
+int storage_ext4_journal_checkpoint(struct storage_volume *v);
 int storage_ext4_journal_replay(struct storage_volume *);
 void storage_ext4_journal_close(struct storage_volume *);
 /* Cache integration: capture before exposing writable bytes, publish after
