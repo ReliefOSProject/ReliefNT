@@ -14,6 +14,8 @@
 #include <reliefnt/console.h>
 #include <reliefnt/kernel.h>
 #include <reliefnt/sched.h>
+#include <reliefnt/storage.h>
+#include <reliefnt/time.h>
 
 /** @brief Poll protocol timers/NIC work once per tick using existing budgets.
  * @param work Permanent protocol work. @param context Unused NULL.
@@ -61,6 +63,15 @@ static void audio_work(struct kernel_work *work,void *context)
  */
 static void network_rx_work(struct kernel_work *work,void *context)
 { (void)work;(void)context;net_poll_rx_budget(32); }
+/** @brief Service aged metadata groups even when there are no later writers.
+ * @param work Permanent storage work. @param context Unused NULL.
+ */
+static void storage_work(struct kernel_work *work,void *context)
+{
+    (void)context;storage_writeback_expired(time_ticks());
+    (void)kernel_queue_delayed_work(work,RELIEFNT_TICK_HZ);
+}
+static struct kernel_work storage=KERNEL_WORK_INIT(storage_work,NULL);
 static struct kernel_work network=KERNEL_WORK_INIT(network_work,NULL);
 static struct kernel_work services[]={
     KERNEL_WORK_INIT(usb_work,NULL),KERNEL_WORK_INIT(vfs_work,NULL),
@@ -71,12 +82,13 @@ static struct kernel_work services[]={
  */
 void kernel_deferred_request(enum kernel_deferred_service service)
 { if((unsigned)service<sizeof(services)/sizeof(services[0]))(void)kernel_queue_work(&services[service]); }
-/** @brief Start the network heartbeat once; duplicate starts coalesce. */
+/** @brief Start periodic network and storage maintenance; duplicate starts coalesce. */
 void kernel_deferred_start(void)
 {
     int rc=kernel_workqueue_start_workers();
     if(rc){console_fatal("[kthread] worker pool creation failed rc=%d\n",rc);kernel_idle_loop();}
     (void)kernel_queue_work(&network);
+    (void)kernel_queue_delayed_work(&storage,RELIEFNT_TICK_HZ);
 }
 /** @brief Dispatch one schedulable kernel turn with short input checks. */
 void kernel_deferred_run(void)

@@ -1,4 +1,6 @@
 #include <reliefnt/export.h>
+#include <reliefnt/console.h>
+#include <reliefnt/storage_context.h>
 #include "storage_internal.h"
 /** @brief Flush a held block identity after native writeback, retaining errors.
  * @param volume Stable instance retaining its device reference, required.
@@ -78,6 +80,21 @@ int storage_sync_all(void)
     }
     kernel_execution_unlock_irqrestore(flags);
     return result;
+}
+
+/** @copydoc storage_writeback_expired */
+void storage_writeback_expired(uint64_t now)
+{
+    if (storage_task_io_owner) return;
+    struct storage_io_context saved;
+    storage_kernel_context_enter(&saved);
+    if (!storage_acquire_task_io()) for (uint32_t i=0;i<STORAGE_MAX_VOLUMES;i++) {
+        struct storage_volume *volume=storage_mounted_volume(i);
+        if (!volume || !volume->fs_ops || !volume->fs_ops->writeback) continue;
+        int rc=volume->fs_ops->writeback(volume,now);
+        if (rc<0) console_error("[storage] background writeback volume=%u rc=%d\n",i,rc);
+    }
+    storage_kernel_context_leave(&saved);
 }
 
 /* Native filesystem modules share this core-owned interface; CRC/release

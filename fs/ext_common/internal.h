@@ -18,22 +18,36 @@ struct block_device;
 
 int storage_ext4_journal_open(struct storage_volume *);
 /**
- * @brief Admit a non-replayable metadata transaction and finish prior journal work.
+ * @brief Open an operation savepoint in an ordered metadata group.
  * @param v Borrowed live ext-family instance under storage execution ownership.
- * @param credits Positive maximum block-image count, bounded by journal capacity.
- * @param h Required caller-owned handle, empty on validation/admission failure.
- * @return Zero with an active handle requiring stop, or negative validation,
- * readonly, recovery, commit/checkpoint or I/O error. No module/graph lock may
- * span this call. Admission latches storage mutation before any old-journal
- * read or write: a resumable read must not be mistaken for journal corruption.
- * The latch stays set on failure; native metadata is not replayed after yield.
- * Checkpoint the prior transaction without clearing the live recovery flag.
+ * @param credits Maximum distinct blocks edited by this operation.
+ * @param h Required caller-owned handle, empty on admission failure.
+ * @return Zero with an active handle requiring stop, or negative errno.
+ * Nested handles share the outer operation. Complete the preceding group
+ * only for capacity, an ordering barrier or an expired commit deadline.
+ * Latch mutation before any disk I/O, which must not unwind for replay.
  */
 int storage_ext4_journal_start(struct storage_volume *v, uint32_t credits, struct storage_ext4_handle *h);
 int storage_ext4_journal_dirty(struct storage_ext4_handle *, uint64_t);
-int storage_ext4_journal_stop(struct storage_ext4_handle *);
+/**
+ * @brief Close a handle, publishing or discarding the outer operation's edits.
+ * @param h Active caller-owned handle, consumed by this call.
+ * @return Zero or the operation/journal errno.
+ * Earlier successful operations survive rollback; ordinary success is visible
+ * in memory, not necessarily durable. Synchronous mount policy settles the
+ * group before returning. Execution ownership required throughout.
+ */
+int storage_ext4_journal_stop(struct storage_ext4_handle *h);
 void storage_ext4_journal_abort(struct storage_ext4_handle *, int);
 int storage_ext4_journal_commit(struct storage_volume *, bool);
+/**
+ * @brief Settle a pending metadata group once its commit deadline expires.
+ * @param v Borrowed live ext volume.
+ * @param now Current boot tick, in the same time domain as journal admission.
+ * @return Zero when clean, not yet due, or written; otherwise journal errno.
+ * Idle worker holds storage execution ownership and synchronous I/O context.
+ */
+int storage_ext4_journal_writeback(struct storage_volume *v,uint64_t now);
 /**
  * @brief Checkpoint committed metadata and mark a healthy empty journal clean.
  * @param v Live ext-family volume under storage execution ownership.
@@ -43,11 +57,27 @@ int storage_ext4_journal_commit(struct storage_volume *, bool);
 int storage_ext4_journal_checkpoint(struct storage_volume *v);
 int storage_ext4_journal_replay(struct storage_volume *);
 void storage_ext4_journal_close(struct storage_volume *);
-/* Cache integration: capture before exposing writable bytes, publish after
- * modification, retain ownership until checkpoint or rollback. */
-int storage_ext4_journal_capture(struct storage_volume *, uint64_t, const uint8_t *);
-int storage_ext4_journal_publish(struct storage_volume *, uint64_t, const uint8_t *);
-bool storage_ext4_journal_owns(const struct storage_volume *, uint64_t);
+/** @brief Save a block before exposing writable cache bytes.
+ * @param v Live volume under storage execution ownership. @param block Block number.
+ * @param data Original block bytes. @return Zero or operation/cache admission errno.
+ */
+int storage_ext4_journal_capture(struct storage_volume *v,uint64_t block,const uint8_t *data);
+/** @brief Stage a captured block's latest explicit write in the active operation.
+ * @param v Live volume under storage execution ownership. @param block Block number.
+ * @param data Updated block bytes. @return Zero or operation errno; no disk I/O.
+ */
+int storage_ext4_journal_publish(struct storage_volume *v,uint64_t block,const uint8_t *data);
+/** @brief Check if a journal group owns an image for a filesystem block.
+ * @param v Borrowed volume, nullable. @param block Filesystem block number.
+ * @return True for an overlay hit under storage execution ownership.
+ */
+bool storage_ext4_journal_owns(const struct storage_volume *v,uint64_t block);
+/** @brief Read a pending journal image independently of shared cache eviction.
+ * @param v Borrowed volume. @param block Filesystem block number.
+ * @param out Writable block-sized output. @return True if copied.
+ * Execution ownership required; excludes cache write edits not yet published.
+ */
+bool storage_ext4_journal_read(const struct storage_volume *v,uint64_t block,void *out);
 void storage_ext4_cache_finish(struct storage_volume *, uint64_t, const uint8_t *);
 /** @brief Evict clean sector-overlapping cache aliases of the same block identity.
  * @param writer Optional borrowed instance. @param device Optional exact identity;

@@ -212,7 +212,12 @@ void x86_64_outb(uint8_t value, uint16_t port) { (void)value; (void)port; abort(
 void x86_64_outw(uint16_t value, uint16_t port) { (void)value; (void)port; abort(); }
 void x86_64_insw(uint16_t port, void *buffer, size_t count) { (void)port; (void)buffer; (void)count; abort(); }
 void x86_64_outsw(uint16_t port, const void *buffer, size_t count) { (void)port; (void)buffer; (void)count; abort(); }
-uint64_t time_ticks(void) { abort(); }
+static uint64_t test_ticks;
+uint64_t time_ticks(void) { return test_ticks; }
+/** @brief Reject controller IRQ waits; this fixture only uses memory disks.
+ * @param deadline Controller timeout tick.
+ */
+void storage_wait_hint(uint64_t deadline) { (void)deadline; abort(); }
 static uint64_t test_wall_seconds=1800000000;
 int time_wall_clock(struct reliefos_time_info *info)
 { *info = (struct reliefos_time_info){.unix_seconds = test_wall_seconds}; return 0; }

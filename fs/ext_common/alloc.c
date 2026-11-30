@@ -721,10 +721,33 @@ static uint32_t ext4_bitmap_next(const uint8_t *bitmap, uint32_t lo,
     return hi;
 }
 
+/**
+ * @brief Treat blocks freed by the current operation as still allocated.
+ * @param v Borrowed volume under storage execution ownership.
+ * @param first First filesystem block represented by the mask.
+ * @param width Number of represented bits (1 through 64).
+ * @return Mask of physical blocks that cannot yet be recycled.
+ */
+static uint64_t ext4_freed_mask(const struct storage_volume *v,uint64_t first,uint32_t width)
+{
+    uint64_t mask=0;
+    for (uint32_t i=0;i<v->ext4.journal_free_count;i++) {
+        const struct storage_ext4_free_range *range=&v->ext4.journal_frees[i];
+        if (range->end<=first) continue;
+        uint64_t lo=range->first>first ? range->first-first : 0;
+        uint64_t hi=range->end-first;
+        if (lo>=width) continue;
+        if (hi>width) hi=width;
+        mask|=(hi==64 ? UINT64_MAX : (UINT64_C(1)<<hi)-1)&(UINT64_MAX<<lo);
+    }
+    return mask;
+}
+
 static int ext4_bit_free(const struct storage_volume *volume, const uint8_t *bitmap,
                          uint64_t block, uint32_t bit, bool window_owner)
 {
-    if (ext4_test_bit(bitmap, bit))
+    if (ext4_test_bit(bitmap, bit) ||
+        (volume->ext4.journal_free_count && ext4_freed_mask(volume,block,1)))
         return 0;
     if (!window_owner && block >= volume->ext4.next_goal_block &&
         block < volume->ext4.reserved_window_end)
@@ -783,6 +806,7 @@ static void ext4_scan_bits(const struct storage_volume *volume,
                 occupied |= end_mask & (UINT64_MAX << start);
             }
         }
+        if (volume->ext4.journal_free_count) occupied|=ext4_freed_mask(volume,first,width);
         occupied &= mask;
         if (!occupied) {
             if (!run_len) run_start = bit;
@@ -1215,6 +1239,32 @@ commit:
     return 0;
 }
 
+/**
+ * @brief Quarantine a validated free until its outer journal operation stops.
+ * @param v Live volume under storage execution ownership.
+ * @param first First freed physical block. @param end Exclusive end.
+ * @return Zero, or ENOSPC if the bounded edit cannot track another range.
+ * A successful outer stop forces the group durable before the next edit.
+ * Abort discards the quarantine together with the bitmap edits.
+ */
+static int ext4_hold_freed(struct storage_volume *v,uint64_t first,uint64_t end)
+{
+    if (!v->ext4.journal) return 0;
+    uint32_t n=v->ext4.journal_free_count;
+    if (n) {
+        struct storage_ext4_free_range *last=&v->ext4.journal_frees[n-1];
+        if (first<=last->end && end>=last->first) {
+            if (first<last->first) last->first=first;
+            if (end>last->end) last->end=end;
+            return 0;
+        }
+    }
+    if (n==EXT4_JOURNAL_FREE_RANGES) return -RELIEFOS_ENOSPC;
+    v->ext4.journal_frees[n]=(struct storage_ext4_free_range){first,end};
+    ++v->ext4.journal_free_count;
+    return 0;
+}
+
 static int ext4_free_blocks_impl(struct storage_volume *volume, uint64_t first,
                              uint32_t count)
 {
@@ -1280,7 +1330,8 @@ static int ext4_free_blocks_impl(struct storage_volume *volume, uint64_t first,
     /* Commit (rollback on failure: the inverse operation restores the
      * already-cleared chunks). */
     {
-        int ret = ext4_commit_run(volume, first, count, false);
+        int ret = ext4_hold_freed(volume,first,end);
+        if (!ret) ret = ext4_commit_run(volume, first, count, false);
         if (ret < 0)
             return ret;
     }
@@ -1506,7 +1557,9 @@ static int ext4_free_inode_impl(struct storage_volume *volume, uint64_t ino,
     ret = storage_ext4_cache_mark_dirty(volume, view.inode_bitmap);
     if (ret < 0)
         return ret;
-    return ext4_super_counts_update(volume, 0, 1);
+    ret=ext4_super_counts_update(volume,0,1);
+    if (!ret && volume->ext4.journal) volume->ext4.order_on_stop=true;
+    return ret;
 }
 
 /* Nested allocator calls join an outer inode/directory transaction. Standalone

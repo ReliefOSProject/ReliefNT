@@ -4,6 +4,9 @@
 #ifndef RELIEFNT_STORAGE_CODEC_CONTEXT_FIXTURE_H
 #define RELIEFNT_STORAGE_CODEC_CONTEXT_FIXTURE_H
 #include <reliefnt/storage_context.h>
+#include <reliefnt/time.h>
+static uint64_t codec_ticks;
+uint64_t time_ticks(void) { return codec_ticks; }
 static struct storage_io_context codec_io_context;
 void storage_kernel_context_enter(struct storage_io_context *saved)
 {

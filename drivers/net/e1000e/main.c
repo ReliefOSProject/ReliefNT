@@ -5,13 +5,27 @@
 
 static struct e1k_device *devices;
 
-/** @brief Report carrier of the specific controller.
- * @param context Pinned controller. @return Nonzero when the link is up.
+/** @brief Reuse one carrier sample per tick instead of repeatedly reading MMIO.
+ * @param context Pinned controller. @return Nonzero when sampled link is up.
+ * A carrier change is visible on the next tick; actual transmit still checks
+ * live carrier. Without the time service, use the original live query.
  */
 static int ready(void *context)
 {
     struct e1k_device *d=context;
-    return d->active && (e1k_read(d,E1K_STATUS)&E1K_STATUS_LINK);
+    if (!d->active) return 0;
+    if (!d->api->ticks) return (e1k_read(d,E1K_STATUS)&E1K_STATUS_LINK)!=0;
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&d->carrier_lock,&flags);
+    uint64_t now=d->api->ticks();
+    if (!d->carrier_valid || d->carrier_tick!=now) {
+        d->carrier_up=(e1k_read(d,E1K_STATUS)&E1K_STATUS_LINK)!=0;
+        d->carrier_tick=now;
+        d->carrier_valid=true;
+    }
+    bool up=d->carrier_up;
+    kernel_spin_unlock_irqrestore(&d->carrier_lock,flags);
+    return up;
 }
 /** @brief Borrow the selected controller's address while pinned.
  * @param context Pinned controller. @return Six immutable device bytes.

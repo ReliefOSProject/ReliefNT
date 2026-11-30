@@ -26,6 +26,7 @@ static const struct reliefnt_netdev_ops *networks[2];
 static void *contexts[2];
 static unsigned network_count;
 static uint64_t bar = 0xc000000000ULL, physical_next = 0x140000000ULL;
+static uint64_t tick;
 static struct allocation { uint64_t address; unsigned pages; void *bytes; } memory[8];
 static unsigned live, allocation_limit = 8, maps, unmaps, nvm_reads, mdio_accesses;
 static int mapping_failure, reset_stuck, nvm_stuck, phy_stuck, registration_error, stop_error;
@@ -149,13 +150,14 @@ int driver_register_netdev(const struct reliefnt_netdev_ops *ops, void *context,
     return 0;
 }
 static void report_failure(int error) { stop_error=error; }
+static uint64_t read_ticks(void) { return tick; }
 static void log_text(enum console_log_level level, const char *format, ...)
 { (void)level; (void)format; }
 static const struct reliefos_driver_kernel_api api = {
     .abi_version=RELIEFOS_DRIVER_ABI_VERSION, .struct_size=sizeof(api),
     .pci_find=find, .pci_enumerate=enumerate, .pci_read16=read16, .pci_write16=write16, .pci_read32=read32,
     .map_mmio=map, .unmap_mmio=unmap, .phys_to_virt=alias,
-    .alloc_dma=allocate, .free_dma=release, .sleep_ms=sleep_ms,
+    .alloc_dma=allocate, .free_dma=release, .ticks=read_ticks, .sleep_ms=sleep_ms,
     .console_log=log_text,
     .report_teardown_failure=report_failure,
 };
@@ -163,6 +165,7 @@ static void reset_fixture(void)
 {
     assert(!live && maps==unmaps);
     multi_mode=0; network_count=0; active_registers=0;
+    tick=0;
     memset(registers,0,sizeof(registers));
     memset(phy,0,sizeof(phy));
     REG(0x8)=2;
@@ -267,8 +270,12 @@ int main(void)
     assert(network->poll(network_context, output,sizeof(output),&length)==-74 && !length);
     i=(i+1)%rx_count; rx[i].length=64; rx[i].status=3; rx[i].byte13=1;
     assert(network->poll(network_context, output,sizeof(output),&length)==-74 && !length);
-    REG(0x8)=0; assert(!network->is_ready(network_context));
+    /* Readiness shares one hardware sample per tick, but TX still tests live carrier. */
+    REG(0x8)=0; assert(network->is_ready(network_context));
     assert(network->send(network_context, bytes,64)==-100);
+    ++tick; assert(!network->is_ready(network_context));
+    REG(0x8)=2; assert(!network->is_ready(network_context));
+    ++tick; assert(network->is_ready(network_context));
     reset_stuck=1;
     e1000e_driver_module.fini();
     assert(stop_error==-110 && live && maps==unmaps+1 && !(command&4));
@@ -289,6 +296,8 @@ int main(void)
     networks[0]->get_info(contexts[0],&first_info);
     networks[1]->get_info(contexts[1],&second_info);
     assert(first_info.slot==3 && second_info.slot==4 && memcmp(first_info.mac,second_info.mac,6));
+    registers[1][0x8/4]=0; ++tick;
+    assert(!networks[1]->is_ready(contexts[1]) && networks[0]->is_ready(contexts[0]));
     active_registers=0; struct descriptor *first_rx=ring(0x2800);
     active_registers=1; struct descriptor *second_rx=ring(0x2800);
     assert(first_rx!=second_rx);

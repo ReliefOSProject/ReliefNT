@@ -242,6 +242,12 @@ int storage_sync_volume(uint32_t volume_id);
  * Runtime tmpfs has no persistent writeback; namespace sync uses actual mounts.
  */
 int storage_sync_all(void);
+/** @brief Service due native writeback without taking over another task's I/O.
+ * @param now Current monotonic boot tick.
+ * Called from the permanent worker under execution ownership, without graph,
+ * module or transport locks. Active mounted volumes pin their providers.
+ */
+void storage_writeback_expired(uint64_t now);
 int storage_sync_disk(uint32_t disk_id);
 int storage_write_held_node(struct storage_node *node, uint64_t offset,
                             const void *buffer, uint32_t length, uint32_t *written);

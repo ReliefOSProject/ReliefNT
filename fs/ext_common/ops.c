@@ -355,6 +355,7 @@ static int ext4_ops_truncate(struct storage_volume *v,uint64_t ino,uint64_t size
     if (!no_data && size%bs) ret=ext4_ops_zero_edge(v,ino,size,(size/bs+1)*bs);
     if (no_data && !size) storage_memzero(in.i_block_raw,60);
     if (!ret) { in.size=size; ext4_ops_touch(&in); ret=storage_ext4_orphan_add(v,ino,&in); }
+    if (!ret && v->ext4.journal) v->ext4.order_on_stop=true;
     ret=ext4_ops_stop(&h,ret); if (ret<0) return ret;
     uint64_t end=EXT4_MAX_LOGICAL_BLOCK+1ULL;
     if (!(in.flags&EXT4_EXTENTS_FL)) {

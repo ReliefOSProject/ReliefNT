@@ -75,6 +75,9 @@ struct storage_filesystem_ops {
                    const struct storage_node *parent,const char *name);
     int (*fallocate)(struct storage_volume *volume,struct storage_node *node,uint32_t mode,uint64_t offset,uint64_t length);
     int (*sync)(struct storage_volume *volume);
+    /* Optional deadline-driven writeback; native execution and exact volume
+     * ownership are held, with no pending resumable transport request. */
+    int (*writeback)(struct storage_volume *volume,uint64_t now);
 #ifdef CONFIG_SWAP
     /* Exact provider mappings, borrowed only under the inode claim. */
     int (*swap_extent)(struct storage_volume *volume,const struct storage_node *node,

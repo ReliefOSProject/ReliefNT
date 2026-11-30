@@ -206,7 +206,8 @@ static struct storage_ext4_cache_entry *ext4_cache_fill(struct ext4_cache_table 
             return NULL;
         }
     }
-    ret = storage_read_device(volume, lba, sectors, victim->data);
+    ret = storage_ext4_journal_read(volume,block,victim->data) ? 0 :
+        storage_read_device(volume, lba, sectors, victim->data);
     if (ret < 0) {
         victim->valid = 0;
         victim->dirty = 0;
@@ -242,6 +243,7 @@ int storage_ext4_cache_read(struct storage_volume *volume, uint64_t block, void 
         if (err < 0) {
             return err;
         }
+        if (storage_ext4_journal_read(volume,block,out)) return 0;
         err = storage_read_device(volume, lba, sectors, ext4_read_dma);
         if (!err) storage_memcpy(out, ext4_read_dma, volume->ext4.block_size);
         return err;
@@ -275,9 +277,14 @@ static int ext4_cache_read_blocks(struct storage_volume *v, uint64_t first,
             entry->age = ++table->age_clock; ++v->ext4.read_cache_hits; ++done;
             continue;
         }
+        if (storage_ext4_journal_read(v,first+done,(uint8_t *)out+(size_t)done*bs)) {
+            ++v->ext4.read_cache_hits; ++done;
+            continue;
+        }
         uint32_t run = 1;
         while (run < count - done && run < EXT4_READAHEAD_BLOCKS &&
-               !ext4_cache_lookup(table, v, first + done + run)) ++run;
+               !ext4_cache_lookup(table, v, first + done + run) &&
+               !storage_ext4_journal_owns(v,first+done+run)) ++run;
         ret = ext4_cache_block_range(v, first + done, &lba, &sectors);
         if (ret < 0) return ret;
         ret = storage_read_device(v, lba, run * sectors, ext4_read_dma);
@@ -336,6 +343,10 @@ int storage_ext4_cache_read_blocks(struct storage_volume *v, uint64_t first,
         if (e->valid && e->volume == v &&
             e->volume_generation == v->mount_generation &&
             e->block >= first && e->block - first < count) ++hits;
+    }
+    if (hits<count && v->ext4.journal) for (uint32_t i=0;i<count;i++) {
+        if (storage_ext4_journal_owns(v,first+i) &&
+            !ext4_cache_lookup(table,v,first+i)) ++hits;
     }
     /* A replay restarts at first, potentially after inode/extent lookups evict
      * earlier data. Cache capacity alone cannot guarantee prefix residency.

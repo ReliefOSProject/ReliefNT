@@ -511,6 +511,7 @@ const struct storage_filesystem_ops storage_ext_ops={
 #endif
     .fallocate=ext_native_fallocate,
     .sync=storage_ext4_sync,
+    .writeback=storage_ext4_journal_writeback,
     .invalidate_write=ext_native_invalidate_write,
     .create=ext_native_create,
     .create_device=ext_native_create_device,

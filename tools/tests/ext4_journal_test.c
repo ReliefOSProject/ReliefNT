@@ -11,6 +11,8 @@ static int fail_write_at = -1, device_failed;
 static int fail_flush_at = -1;
 static uint64_t flushes, last_flushed_writes;
 static uint32_t descriptor_sectors;
+static uint64_t checkpoint_lba=UINT64_MAX;
+static uint32_t checkpoint_sectors;
 static uint8_t *durable;
 int storage_write_device(const struct storage_volume *v, uint64_t lba,
                          uint32_t n, const void *in)
@@ -24,6 +26,7 @@ int storage_write_device(const struct storage_volume *v, uint64_t lba,
         if (raw[7]==1) descriptor_sectors=n;
         if (raw[7]==2) assert(last_flushed_writes == writes); /* Before commit. */
     }
+    if (lba==checkpoint_lba) checkpoint_sectors=n;
     return ext4_fixture_write_device(v, lba, n, in);
 }
 int storage_ext4_device_flush(const struct storage_volume *v)
@@ -207,26 +210,64 @@ int main(int argc,char **argv)
         }
         storage_ext4_journal_close(&volume); invalidate();
     }
-    /* Model consecutive small-file metadata changes. A new operation still
-     * checkpoints the previous one, but does not mark a live volume clean. */
+    /* Ordinary operations share a durable group, while a failed
+     * operation can only undo its own changes to that group. */
     memcpy(disk,initial,disk_len); load_geometry();
     memcpy(durable,initial,disk_len); writes=flushes=last_flushed_writes=0;
     assert(storage_ext4_journal_open(&volume)==0);
-    assert(storage_ext4_journal_start(&volume,2,&handle)==0);
     for (unsigned i=0;i<2;i++) {
+        assert(storage_ext4_journal_start(&volume,2,&handle)==0);
+        assert(flushes==0);
         assert(storage_ext4_cache_get(&volume,target,&cache,true)==0);
         cache[0]=(uint8_t)(0x40+i);
         assert(storage_ext4_cache_mark_dirty(&volume,target)==0);
         assert(storage_ext4_journal_stop(&handle)==0);
-        assert(storage_ext4_journal_start(&volume,2,&handle)==0);
-        assert(flushes==5+4*i);
-        assert(durable[target*bs]==0x40+i && !be32(durable+jb*bs+28));
-        assert(ext4_get_le32(durable+1024+96)&EXT4_FEATURE_INCOMPAT_RECOVER);
     }
-    assert(storage_ext4_journal_stop(&handle)==0);
+    assert(storage_ext4_journal_start(&volume,2,&handle)==0);
+    assert(storage_ext4_cache_get(&volume,target,&cache,true)==0);
+    cache[0]=0x42;
+    assert(storage_ext4_cache_mark_dirty(&volume,target)==0);
+    assert(storage_ext4_cache_get(&volume,target+1,&cache,true)==0);
+    cache[0]^=0xff;
+    assert(storage_ext4_cache_mark_dirty(&volume,target+1)==0);
+    storage_ext4_journal_abort(&handle,-RELIEFOS_EIO);
+    assert(storage_ext4_journal_stop(&handle)==-RELIEFOS_EIO);
+    assert(durable[target*bs]==initial[target*bs] && !memcmp(disk,initial,disk_len));
+    uint8_t *pair=malloc(2*bs); assert(pair);
+    assert(storage_ext4_cache_read_blocks(&volume,target,2,pair)==0);
+    assert(pair[0]==0x41 && !memcmp(pair+bs,initial+(target+1)*bs,bs));
+    free(pair);
+    assert(storage_ext4_journal_commit(&volume,true)==0);
     assert(storage_ext4_journal_checkpoint(&volume)==0);
-    assert(flushes==10 && !be32(durable+jb*bs+28));
+    assert(flushes==6 && durable[target*bs]==0x41 && !be32(durable+jb*bs+28));
     assert(!(ext4_get_le32(durable+1024+96)&EXT4_FEATURE_INCOMPAT_RECOVER));
+    storage_ext4_journal_close(&volume); invalidate();
+    /* A quiet filesystem still checkpoints an aged group. Prove that the
+     * old after-image remains authoritative after the shared cache is evicted. */
+    memcpy(disk,initial,disk_len); load_geometry();
+    memcpy(durable,initial,disk_len); writes=flushes=last_flushed_writes=0;
+    assert(storage_ext4_journal_open(&volume)==0);
+    codec_ticks=100;
+    assert(storage_ext4_journal_start(&volume,2,&handle)==0);
+    assert(storage_ext4_cache_get(&volume,target,&cache,true)==0);
+    cache[0]=0x43;
+    assert(storage_ext4_cache_mark_dirty(&volume,target)==0);
+    assert(storage_ext4_journal_stop(&handle)==0);
+    assert(storage_ext4_journal_start(&volume,2,&handle)==0);
+    assert(storage_ext4_cache_get(&volume,target+1,&cache,true)==0);
+    assert(storage_ext4_cache_mark_dirty(&volume,target+1)==0);
+    assert(storage_ext4_journal_stop(&handle)==0);
+    invalidate();
+    assert(storage_ext4_cache_read(&volume,target,next)==0 && next[0]==0x43);
+    assert(storage_ext4_journal_writeback(&volume,codec_ticks+5*RELIEFNT_TICK_HZ-1)==0);
+    assert(!writes && !flushes && durable[target*bs]==old[0]);
+    checkpoint_lba=target*(bs/512);
+    assert(storage_ext4_journal_writeback(&volume,codec_ticks+5*RELIEFNT_TICK_HZ)==0);
+    assert(checkpoint_sectors==2*(bs/512));
+    checkpoint_lba=UINT64_MAX;
+    assert(flushes==5 && durable[target*bs]==0x43 && !be32(durable+jb*bs+28));
+    assert(ext4_get_le32(durable+1024+96)&EXT4_FEATURE_INCOMPAT_RECOVER);
+    codec_ticks=0;
     storage_ext4_journal_close(&volume); invalidate();
     memcpy(disk,initial,disk_len); load_geometry();
     assert(storage_ext4_journal_open(&volume)==0);
@@ -249,7 +290,18 @@ int main(int argc,char **argv)
     assert(storage_ext4_journal_stop(&handle)==-RELIEFOS_EIO);
     assert(volume.ext4.super_view.free_blocks_count==free_before && !memcmp(disk,initial,disk_len));
     assert(storage_ext4_alloc_blocks(&volume,target+16,3,&allocated_first,&allocated_count)==0);
+    assert(storage_ext4_journal_start(&volume,EXT4_JOURNAL_CREDITS,&handle)==0);
     assert(storage_ext4_free_blocks(&volume,allocated_first,allocated_count)==0);
+    uint64_t second;
+    uint32_t second_count;
+    assert(storage_ext4_alloc_blocks(&volume,allocated_first,3,&second,&second_count)==0);
+    assert(second_count==3 && (second>=allocated_first+3 || second+3<=allocated_first));
+    assert(storage_ext4_free_blocks(&volume,second,second_count)==0);
+    assert(storage_ext4_journal_stop(&handle)==0);
+    uint64_t before_reuse=flushes;
+    assert(storage_ext4_journal_start(&volume,EXT4_JOURNAL_CREDITS,&handle)==0);
+    assert(flushes>before_reuse);
+    assert(storage_ext4_journal_stop(&handle)==0);
     assert(storage_ext4_journal_commit(&volume,true)==0);
     /* The data block is not part of the allocation transaction. Checkpoint
      * must preserve its cache hit but not the superblock's stale RECOVER bit. */
