@@ -297,6 +297,8 @@ int task_shm_reopen(struct task_file *file,const struct vfs_path *path)
  */
 int task_fifo_open(struct task *task,const struct storage_node *node,uint32_t flags,const char *path)
 { (void)task; (void)node; (void)flags; (void)path; abort(); }
+int task_pipe_open(struct task *task,const struct vfs_path *path,uint32_t flags)
+{ (void)task; (void)path; (void)flags; abort(); }
 uint64_t input_evdev_cursor_now(void) { abort(); }
 uint32_t task_evdev_vt_hint(const struct task *task) { (void)task; abort(); }
 

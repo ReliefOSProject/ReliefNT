@@ -151,9 +151,12 @@ int64_t syscall_open_object(struct vfs_namespace *ns,struct task *task,int32_t d
          * the resolved inode so named pipes retain their rendezvous and
          * stream semantics on both memory and disk filesystems. */
         else if(node->type==RELIEFOS_FS_TYPE_FIFO) {
-            rc=task_fifo_open(task,node,flags,diagnostic);
-            if(task->fifo_open_file)task_file_bind_path(task->fifo_open_file,&found.path);
-            else if(rc>=0)task_file_bind_path(task_file_for_fd(task,rc),&found.path);
+            if(node->flags&STORAGE_NODE_FLAG_PIPEFS)rc=task_pipe_open(task,&found.path,flags);
+            else {
+                rc=task_fifo_open(task,node,flags,diagnostic);
+                if(task->fifo_open_file)task_file_bind_path(task->fifo_open_file,&found.path);
+                else if(rc>=0)task_file_bind_path(task_file_for_fd(task,rc),&found.path);
+            }
         } else rc=open_inode_path(task,&found.path,flags,diagnostic);
     }
     if(rc >= 0)inotify_open_published(task,rc);

@@ -11,7 +11,12 @@
 #include <reliefnt/futex.h>
 #include <reliefnt/sysv_shm.h>
 #include <reliefnt/proc_stats.h>
+#include <reliefnt/mount.h>
+#include <reliefnt/text_stream.h>
 #include <reliefos/fs_abi.h>
+#include <linux/errno.h>
+#include <linux/stat.h>
+#include <linux/statfs.h>
 #ifdef CONFIG_SWAP
 #include <reliefnt/swap.h>
 #endif
@@ -32,6 +37,8 @@ struct pipe_user {
 
 static struct pipe_user *pipe_users;
 
+struct pipe_path;
+
 struct task_pipe {
     struct kernel_spinlock data_lock;
     uint8_t used;
@@ -48,11 +55,154 @@ struct task_pipe {
     uint8_t *data;
     struct task_pipe *next;
     struct pipe_user *owner;
+    struct pipe_path *path;
     struct kernel_wait_queue wait_read;
     struct kernel_wait_queue wait_write;
 };
 
 static struct task_pipe *task_pipes;
+
+/** @brief Identity and metadata retained independently of live pipe endpoints. */
+struct pipe_path {
+    uint64_t inode;
+    struct reliefos_permissions permissions;
+    struct task_pipe *pipe;
+};
+
+static uint64_t next_pipe_inode = 1;
+static const struct vfs_backend_ops pipe_path_ops;
+
+/** @brief Anonymous pipe mounts have no named children. */
+static int pipe_path_lookup(void *context, const struct storage_node *parent,
+                            const char *name, struct storage_node *out)
+{
+    (void)context; (void)parent; (void)name; (void)out;
+    return -ENOENT;
+}
+
+/** @brief Check the retained inode against its pipe-owned identity. */
+static bool pipe_path_inode(const struct pipe_path *path, const struct storage_node *node)
+{
+    return path && node && node->type == RELIEFOS_FS_TYPE_FIFO &&
+           node->flags == STORAGE_NODE_FLAG_PIPEFS && node->entry_id == path->inode;
+}
+
+/** @brief Retain only the private root and its single anonymous FIFO. */
+static int pipe_path_retain(void *context, const struct storage_node *node, void **pin)
+{
+    *pin = NULL;
+    if (node->type == RELIEFOS_FS_TYPE_DIR && !node->entry_id) return 0;
+    if (!pipe_path_inode(context, node)) return -ENOENT;
+    *pin = context;
+    return 0;
+}
+
+/** @brief The mount owns the shared metadata until every path is released. */
+static void pipe_path_release(void *context, const struct storage_node *node, void *pin)
+{
+    (void)context; (void)node; (void)pin;
+}
+
+/** @brief Compare identities within the same retained backend. */
+static bool pipe_path_same(void *context, const struct storage_node *left,
+                           const struct storage_node *right)
+{
+    (void)context;
+    return left->type == right->type && left->entry_id == right->entry_id;
+}
+
+/** @brief Free metadata after the last path and endpoint have been retired. */
+static void pipe_path_destroy(void *context)
+{
+    kernel_free(context);
+}
+
+/** @brief Read or update the anonymous inode's owner and permission bits. */
+static int pipe_path_permissions(void *context, const struct vfs_path *path,
+                                 struct reliefos_permissions *value, bool write)
+{
+    struct pipe_path *identity = context;
+    if (!pipe_path_inode(identity, vfs_path_node(path))) return -ENOENT;
+    if (write) {
+        identity->permissions = *value;
+        identity->permissions.mode &= 07777;
+    } else *value = identity->permissions;
+    return 0;
+}
+
+/** @brief Report stable pipefs inode and current permission metadata. */
+static int pipe_path_getattr(void *context, const struct vfs_path *path,
+                             struct linux_stat_abi *out)
+{
+    struct pipe_path *identity = context;
+    if (!pipe_path_inode(identity, vfs_path_node(path))) return -ENOENT;
+    *out = (struct linux_stat_abi){
+        .st_dev = 205, .st_ino = identity->inode, .st_nlink = 1,
+        .st_mode = LINUX_S_IFIFO | identity->permissions.mode,
+        .st_uid = identity->permissions.uid, .st_gid = identity->permissions.gid,
+        .st_blksize = 4096,
+    };
+    return 0;
+}
+
+/** @brief Report Linux pipefs type for the retained anonymous inode. */
+static int pipe_path_statfs(void *context, const struct storage_node *node,
+                            struct linux_statfs_abi *out)
+{
+    if (!pipe_path_inode(context, node)) return -ENOENT;
+    *out = (struct linux_statfs_abi){.f_type = 0x50495045, .f_bsize = 4096,
+        .f_frsize = 4096, .f_namelen = VFS_NAME_MAX, .f_fsid = {205, 0}};
+    return 0;
+}
+
+/** @brief Render the anonymous inode as a procfs pipe link target. */
+static int pipe_path_display(void *context, const struct storage_node *node,
+                             char *buffer, size_t capacity)
+{
+    struct pipe_path *identity = context;
+    if (!pipe_path_inode(identity, node)) return -ENOENT;
+    char label[sizeof("pipe:[]") + 20];
+    struct text_stream text = {.buffer = label, .capacity = sizeof(label)};
+    text_string(&text, "pipe:[");
+    text_unsigned(&text, identity->inode);
+    text_string(&text, "]");
+    if (text.written >= capacity) return -ENAMETOOLONG;
+    __builtin_memcpy(buffer, label, text.written);
+    buffer[text.written] = 0;
+    return 0;
+}
+
+static const struct vfs_backend_ops pipe_path_ops = {
+    .lookup = pipe_path_lookup, .retain = pipe_path_retain, .release = pipe_path_release,
+    .same_node = pipe_path_same, .destroy = pipe_path_destroy,
+    .permissions = pipe_path_permissions, .getattr = pipe_path_getattr,
+    .statfs = pipe_path_statfs, .display_name = pipe_path_display,
+};
+
+/** @brief Create the detached VFS identity for one live anonymous pipe.
+ * @param pipe Live pipe without a path, held by the caller.
+ * @param task Creator whose filesystem credentials own the new inode.
+ * @param out Empty output receiving one owned path.
+ * @return Zero or negative errno. Failure leaves pipe and output unchanged.
+ */
+static int pipe_path_new(struct task_pipe *pipe, const struct task *task, struct vfs_path *out)
+{
+    if (!next_pipe_inode) return -EOVERFLOW;
+    struct pipe_path *identity = kernel_malloc(sizeof(*identity));
+    if (!identity) return -ENOMEM;
+    *identity = (struct pipe_path){.inode = next_pipe_inode++,
+        .permissions = {0600, task->fsuid, task->fsgid}, .pipe = pipe};
+    struct storage_node root = {.type = RELIEFOS_FS_TYPE_DIR};
+    struct storage_node node = {.type = RELIEFOS_FS_TYPE_FIFO,
+        .flags = STORAGE_NODE_FLAG_PIPEFS, .entry_id = identity->inode};
+    struct vfs_mount *mount;
+    int rc = vfs_mount_new(&pipe_path_ops, identity, NULL, &root, &mount);
+    if (rc) { kernel_free(identity); return rc; }
+    rc = vfs_path_anonymous(mount, &node, out);
+    if (!rc) pipe->path = identity;
+    vfs_mount_put(mount);
+    return rc;
+}
 
 /** @brief Check Linux pipe resource-limit privilege in the current credentials.
  * @return True for CAP_SYS_RESOURCE or CAP_SYS_ADMIN, false without a current task.
@@ -112,6 +262,7 @@ static struct task_pipe *task_pipe_create(const struct storage_node *node, int *
  */
 static void task_pipe_destroy(struct task_pipe *pipe)
 {
+    if (pipe->path) pipe->path->pipe = NULL;
     struct task_pipe **link = &task_pipes;
     while (*link && *link != pipe) link = &(*link)->next;
     if (*link) *link = pipe->next;
@@ -226,20 +377,49 @@ void task_pipe_release(struct task_file *file)
 /** @brief Allocate one descriptor and retain its pipe endpoint on success.
  * @param task Owning task under execution ownership.
  * @param pipe_handle Live generation-checked pipe handle.
- * @param write_end Nonzero for the write endpoint, zero for the read endpoint.
+ * @param flags Linux access and status flags for the new endpoint.
+ * @param path Borrowed retained anonymous pipe inode.
  * @return New descriptor or negative EINVAL/descriptor-allocation error.
  */
-static int alloc_task_pipe_fd(struct task *task, uint32_t pipe_handle, int write_end)
+static int alloc_task_pipe_fd(struct task *task, uint32_t pipe_handle, uint32_t flags,
+                              const struct vfs_path *path)
 {
     if (!task || !kernel_object_lookup(kernel_objects(), pipe_handle, KERNEL_OBJECT_PIPE))
         return -RELIEFOS_EINVAL;
     struct task_file *file;
     int fd = task_allocate_fd(task, 0, &file);
     if (fd < 0) return fd;
-    file->flags = TASK_FILE_FLAG_PIPE | (write_end ? TASK_FILE_FLAG_PIPE_WRITE : 0) |
-                  (write_end ? RELIEFOS_O_WRONLY : RELIEFOS_O_RDONLY);
+    file->flags = TASK_FILE_FLAG_PIPE | flags;
+    if ((flags & RELIEFOS_O_ACCMODE) != RELIEFOS_O_RDONLY)
+        file->flags |= TASK_FILE_FLAG_PIPE_WRITE;
+    file->fd_flags = (flags & RELIEFOS_O_CLOEXEC) ? RELIEFOS_FD_CLOEXEC : 0;
     file->aux = pipe_handle;
+    file->node = *vfs_path_node(path);
+    vfs_path_get(path, &file->path_ref);
     task_pipe_retain(file);
+    return fd;
+}
+
+/** @copydoc task_pipe_open */
+int task_pipe_open(struct task *task, const struct vfs_path *path, uint32_t flags)
+{
+    if (!task) return -RELIEFOS_ESRCH;
+    if ((flags & RELIEFOS_O_ACCMODE) == RELIEFOS_O_ACCMODE) return -RELIEFOS_EINVAL;
+    struct pipe_path *identity = vfs_path_backend_context(path, &pipe_path_ops);
+    if (!pipe_path_inode(identity, vfs_path_node(path))) return -ENXIO;
+
+    struct task_pipe *pipe = identity->pipe;
+    bool created = false;
+    if (!pipe) {
+        int error = 0;
+        pipe = task_pipe_create(NULL, &error);
+        if (!pipe) return error;
+        identity->pipe = pipe;
+        pipe->path = identity;
+        created = true;
+    }
+    int fd = alloc_task_pipe_fd(task, pipe->handle, flags, path);
+    if (fd < 0 && created) task_pipe_destroy(pipe);
     return fd;
 }
 
@@ -557,14 +737,23 @@ int syscall_ipc_pipe(uint64_t user_ptr)
     int error = 0;
     struct task_pipe *pipe = task_pipe_create(NULL, &error);
     if (!pipe) return error;
-    int read_fd = alloc_task_pipe_fd(task, pipe->handle, 0);
-    if (read_fd < 0) { task_pipe_destroy(pipe); return read_fd; }
-    int write_fd = alloc_task_pipe_fd(task, pipe->handle, 1);
+    struct vfs_path path = {0};
+    error = pipe_path_new(pipe, task, &path);
+    if (error) { task_pipe_destroy(pipe); return error; }
+    int read_fd = alloc_task_pipe_fd(task, pipe->handle, RELIEFOS_O_RDONLY, &path);
+    if (read_fd < 0) {
+        task_pipe_destroy(pipe);
+        vfs_path_put(&path);
+        return read_fd;
+    }
+    int write_fd = alloc_task_pipe_fd(task, pipe->handle, RELIEFOS_O_WRONLY, &path);
     if (write_fd < 0) {
         /* Releasing the single endpoint also destroys the pipe. */
         task_discard_file_fd(task, read_fd);
+        vfs_path_put(&path);
         return write_fd;
     }
+    vfs_path_put(&path);
     ((int *)(uintptr_t)user_ptr)[0] = read_fd;
     ((int *)(uintptr_t)user_ptr)[1] = write_fd;
     return 0;

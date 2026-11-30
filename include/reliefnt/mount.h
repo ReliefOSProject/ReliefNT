@@ -861,6 +861,12 @@ const char *vfs_path_name(const struct vfs_path *path);
  * @return Backend context or NULL. No ownership transfer.
  */
 void *vfs_path_context(const struct vfs_path *path);
+/** @brief Borrow a backend context only when its operations match the provider.
+ * @param path Retained path under execution ownership, nullable.
+ * @param ops Expected immutable backend operations, required.
+ * @return Borrowed context, or NULL for an invalid path or different provider.
+ */
+void *vfs_path_backend_context(const struct vfs_path *path,const struct vfs_backend_ops *ops);
 /** @brief Borrow the immutable filesystem authority retained by a path.
  * @param path Retained path, nullable, under execution ownership.
  * @return Borrowed user namespace; NULL represents the initial scope or an
@@ -1028,9 +1034,9 @@ int vfs_path_rename(struct vfs_namespace *ns,const struct vfs_path *source,
  */
 int vfs_path_link(struct vfs_namespace *ns,const struct vfs_path *source,
                      const struct vfs_path *parent,const char *name);
-/** @brief Retain an anonymous regular inode without inventing a directory name.
+/** @brief Retain an anonymous regular or FIFO inode without inventing a directory name.
  * @param mount Held backend mount, detached or attached; borrowed.
- * @param node Existing regular inode metadata, borrowed and retained on success.
+ * @param node Existing regular-file or FIFO inode metadata, borrowed and retained on success.
  * @param out Empty output receiving one owned mount/dentry pair.
  * @return Zero or negative errno without leaked pins on allocation/retain
  * failure. Execution transaction required; backend retain may perform I/O.

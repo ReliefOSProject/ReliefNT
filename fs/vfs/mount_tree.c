@@ -110,6 +110,9 @@ const struct storage_node *vfs_path_node(const struct vfs_path *path)
 {return vfs_path_valid(path) ? &path->dentry->node : NULL;}
 void *vfs_path_context(const struct vfs_path *path)
 {return vfs_path_valid(path) ? path->mount->context : NULL;}
+/** @copydoc vfs_path_backend_context */
+void *vfs_path_backend_context(const struct vfs_path *path,const struct vfs_backend_ops *ops)
+{return vfs_path_valid(path) && path->mount->ops==ops ? path->mount->context : NULL;}
 
 /** @copydoc vfs_path_user_namespace */
 struct user_namespace *vfs_path_user_namespace(const struct vfs_path *path)
@@ -265,7 +268,7 @@ int vfs_mount_new(const struct vfs_backend_ops *ops,void *context,struct module 
 int vfs_path_anonymous(struct vfs_mount *mount,const struct storage_node *node,struct vfs_path *out)
 {
     if(!out)return -EINVAL;*out=(struct vfs_path){0};
-    if(!mount || !node || node->type!=RELIEFOS_FS_TYPE_FILE)return -EINVAL;
+    if(!mount || !node || (node->type!=RELIEFOS_FS_TYPE_FILE && node->type!=RELIEFOS_FS_TYPE_FIFO))return -EINVAL;
     struct vfs_dentry *dentry=kernel_malloc(sizeof(*dentry));if(!dentry)return -ENOMEM;
     *dentry=(struct vfs_dentry){.parent=mount->root,.node=*node,.disconnected=true};
     int rc=mount->ops->retain(mount->context,node,&dentry->backend_pin);

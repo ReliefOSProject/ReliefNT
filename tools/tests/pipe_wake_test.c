@@ -88,6 +88,10 @@ void kernel_free(void *memory)
     (void)memory;
 }
 
+/** @brief Reject VFS access in the wait-queue fixture. */
+const struct storage_node *vfs_path_node(const struct vfs_path *path)
+{ (void)path; abort(); }
+
 int storage_inode_put(struct storage_inode_ref *reference)
 {
     (void)reference;

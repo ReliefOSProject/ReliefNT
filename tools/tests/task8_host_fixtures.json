@@ -1579,6 +1579,9 @@
         "-Iinclude/uapi",
         "tools/tests/task8_pipe_create_test.c",
         "fs/vfs/object.c",
+        "fs/vfs/mount_tree.c",
+        "fs/vfs/file.c",
+        "fs/vfs/attributes.c",
         "-o",
         "{tmp}/pipe-create-candidate-1"
       ]

@@ -306,6 +306,8 @@ struct storage_read_cursor {
 #define STORAGE_NODE_FLAG_CGROUP 0x00800000u
 /* Metadata-only nsfs inode. Authority to join comes from the held VFS path. */
 #define STORAGE_NODE_FLAG_NSFS 0x01000000u
+/* Anonymous pipe inode, whose retained backend owns its stream identity. */
+#define STORAGE_NODE_FLAG_PIPEFS 0x02000000u
 #define STORAGE_SYSFS_DEVICE 202u
 #define STORAGE_NODE_FLAG_DEV_LINK 0x00000200u
 /* Anonymous filesystem device numbers, also exported in proc mountinfo. */

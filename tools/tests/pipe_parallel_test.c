@@ -43,6 +43,9 @@ struct kernel_object_table *kernel_objects(void) { return &objects; }
 void *kernel_object_lookup(struct kernel_object_table *table,uint32_t handle,enum kernel_object_type type)
 { assert(table==&objects && type==KERNEL_OBJECT_PIPE);return handle>=1 && handle<=2 ? &pipes[handle-1] : NULL; }
 void kernel_free(void *pointer) { free(pointer); }
+/** @brief Reject VFS access in the ring-concurrency fixture. */
+const struct storage_node *vfs_path_node(const struct vfs_path *path)
+{ (void)path; abort(); }
 struct task_file *task_file_for_fd(struct task *task,int fd)
 { assert(task==&owner && execution_readers && !irq);return fd>=3 && fd<7 ? &ends[(fd-3)/2][(fd-3)%2] : NULL; }
 bool address_space_user_page_copyable(const struct address_space *as,uint64_t page,bool writing)

@@ -463,6 +463,8 @@ int pty_lookup_vt_path(const char *path, struct storage_node *node)
 int task_fifo_open(struct task *task, const struct storage_node *node,
                    uint32_t flags, const char *path)
 { (void)task; (void)node; (void)flags; (void)path; abort(); }
+int task_pipe_open(struct task *task, const struct vfs_path *path, uint32_t flags)
+{ (void)task; (void)path; (void)flags; abort(); }
 int syscall_ipc_pipe(uint64_t user_ptr) { (void)user_ptr; abort(); }
 int syscall_ipc_pipe2(uint64_t user_ptr, uint64_t flags)
 { (void)user_ptr; (void)flags; abort(); }
@@ -496,6 +498,17 @@ int task_udp_recv(struct task_file *file, void *data, uint32_t length,
 int task_udp_send(struct task_file *file, const void *data, uint32_t length,
                   uint32_t flags, uint64_t address, uint32_t address_length)
 { (void)file; (void)data; (void)length; (void)flags; (void)address; (void)address_length; abort(); }
+int task_udp_send_ex(struct task_file *file, const void *data, uint32_t length,
+                     uint32_t flags, uint64_t address, uint32_t address_length,
+                     const struct net_udp_tx_info *info)
+{ (void)file; (void)data; (void)length; (void)flags; (void)address; (void)address_length; (void)info; abort(); }
+struct net_namespace *task_udp_namespace(const struct task_file *file)
+{ (void)file; abort(); }
+uint32_t net_interface_for_ipv4(struct net_namespace *ns, uint32_t ip)
+{ (void)ns; (void)ip; abort(); }
+int net_interface_get_config(struct net_namespace *ns, uint32_t index,
+                             struct reliefos_net_config *out)
+{ (void)ns; (void)index; (void)out; abort(); }
 short net_socket_poll_fd(int32_t handle, uint32_t owner, short events)
 { (void)handle; (void)owner; (void)events; abort(); }
 uint32_t drm_prime_file_poll(const struct task_file *file, uint32_t events)

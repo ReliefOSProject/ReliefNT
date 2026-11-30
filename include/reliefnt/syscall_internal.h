@@ -499,6 +499,14 @@ int storage_errno(int ret);
  * @return Descriptor, negative errno, or KERNEL_SYSCALL_BLOCKED for an interruptible wait.
  */
 int task_fifo_open(struct task *task, const struct storage_node *node, uint32_t flags, const char *path);
+/** @brief Open an authorized anonymous pipe through its retained VFS identity.
+ * @param task Current descriptor owner under execution ownership.
+ * @param path Held anonymous-pipe inode, already access checked by the caller.
+ * @param flags Linux open flags, excluding O_PATH.
+ * @return New descriptor or negative errno. No FIFO partner rendezvous occurs.
+ * A metadata-only retained inode can start a new, empty pipe after last close.
+ */
+int task_pipe_open(struct task *task, const struct vfs_path *path, uint32_t flags);
 /**
  * @brief Cancel an unpublished FIFO endpoint on signal, exit or failed open.
  * @param task Task whose pending FIFO open should be released; may be NULL.
