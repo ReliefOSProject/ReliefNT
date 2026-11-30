@@ -1,4 +1,5 @@
 #include "internal.h"
+#include <reliefnt/devfs.h>
 #include <reliefnt/heap.h>
 #include <reliefnt/storage_context.h>
 #ifdef CONFIG_SWAP
@@ -616,7 +617,7 @@ static int storage_disk_block_write_owned(uint32_t disk_id, int32_t partition_in
  * @return Zero or negative ownership/discovery/protected-root/busy errno.
  * Storage execution ownership required; no namespace or module lock spans
  * preparation I/O. Actual volume memberships, including detached held ones,
- * keep the disk busy. Cache invalidation does not transfer device ownership.
+ * keep the disk busy. A successful reread queues shared devtmpfs reconciliation.
  */
 static int storage_disk_block_reread_owned(uint32_t disk_id)
 {
@@ -638,6 +639,7 @@ static int storage_disk_block_reread_owned(uint32_t disk_id)
     }
     storage_cache_invalidate();
     disk_block_cache_invalidate(disk_id);
+    devtmpfs_notify();
     return 0;
 }
 
@@ -713,12 +715,11 @@ int storage_disk_block_write(uint32_t disk_id, int32_t partition_index,
     block_device_put(&ref);return rc;
 }
 
-/** @brief Retain the exact block/code identity for a complete disk transaction.
- * @param disk_id Stable inventory identity, never a native pointer.
- * @return Zero or existing validation/lookup/native errno, including EAGAIN.
- * Caller holds execution ownership. The token spans every GPT/data/cache step
- * and all worker exits, with no registry/module lock over native I/O. Failed
- * writes never release code/backing early or resolve a reloaded device identity.
+/** @brief Invalidate partition geometry and schedule node reconciliation.
+ * @param disk_id Stable whole-disk inventory identity.
+ * @return Zero or negative ownership/discovery/protected-root/busy errno.
+ * The exact block reference spans cache invalidation. Execution ownership
+ * required; no namespace or module lock spans preparation I/O.
  */
 int storage_disk_block_reread(uint32_t disk_id)
 {

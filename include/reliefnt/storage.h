@@ -535,7 +535,7 @@ int storage_disk_block_write(uint32_t disk_id, int32_t partition_index,
  * @return Zero or negative ownership/discovery/protected-root/busy errno.
  * Storage execution ownership required; no namespace or module lock spans
  * preparation I/O. Actual volume memberships, including detached held ones,
- * keep the disk busy. Cache invalidation does not transfer device ownership.
+ * keep the disk busy. A successful reread queues shared devtmpfs reconciliation.
  */
 int storage_disk_block_reread(uint32_t disk_id);
 /**

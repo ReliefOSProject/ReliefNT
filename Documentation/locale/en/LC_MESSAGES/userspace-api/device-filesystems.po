@@ -74,6 +74,9 @@ msgstr ""
 "filesystem survives the last public unmount, so later mounts see the same"
 " contents and permissions."
 
+msgid "用户态直接写入磁盘分区表后，可以调用整盘设备的 ``BLKRRPART``。 成功时内核清除旧分区缓存并通知 VFS worker，随后在现有 devtmpfs 挂载中 创建或移除分区节点；不需要重新挂载或手动创建设备节点。"
+msgstr "After writing a partition table directly to disk, userspace can issue ``BLKRRPART`` on the whole-disk device. On success, the kernel invalidates the old partition cache and notifies the VFS worker, which adds or removes partition nodes on existing devtmpfs mounts. No remount or manual device node creation is required."
+
 msgid ""
 "设备默认归 root，权限为 ``0600``。``null``、``zero``、``full``、``random``、 "
 "``urandom``、``tty`` 和 ``ptmx`` 为 ``0666``。``fd``、``stdin``、``stdout``、 "

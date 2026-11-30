@@ -3805,6 +3805,81 @@ static void devtmpfs_device_lifecycle(struct vfs_namespace *ns,const struct vfs_
     assert(!devtmpfs_refresh());
     puts("PASS devtmpfs lifecycle: hotplug, stable metadata, snapshot OOM retry, user deletion and replacement");
 }
+#define REREAD_FIXTURE_SECTORS 128u
+
+/** @brief Read registered memory-disk sectors without using the host's devices.
+ * @param media Borrowed fixed-size disk image. @param first First sector.
+ * @param count Number of sectors. @param out Writable sector buffer.
+ * @return Zero after a bounded copy.
+ */
+static int reread_fixture_read(void *media,uint64_t first,uint32_t count,void *out)
+{
+    assert(first+count<=REREAD_FIXTURE_SECTORS);
+    memcpy(out,(uint8_t *)media+first*512,count*512);
+    return 0;
+}
+
+/** @brief Write registered memory-disk sectors through the raw block path.
+ * @param media Borrowed fixed-size disk image. @param first First sector.
+ * @param count Number of sectors. @param in Readable sector data.
+ * @return Zero after a bounded copy.
+ */
+static int reread_fixture_write(void *media,uint64_t first,uint32_t count,const void *in)
+{
+    assert(first+count<=REREAD_FIXTURE_SECTORS);
+    memcpy((uint8_t *)media+first*512,in,count*512);
+    return 0;
+}
+
+/** @brief Publish a new GPT partition on an existing devtmpfs after a reread.
+ * @param devices Existing mounted devtmpfs root, not a fresh snapshot.
+ */
+static void devtmpfs_block_reread(const struct vfs_path *devices)
+{
+    static const struct block_device_operations ops={.read=reread_fixture_read,.write=reread_fixture_write};
+    uint8_t *media=calloc(REREAD_FIXTURE_SECTORS,512);assert(media);
+    struct block_device_registration device={.info={
+        .device=block_device_allocate_number(false),.blocks=REREAD_FIXTURE_SECTORS,
+        .block_size=512,.max_blocks=32,.flags=BLOCK_DEVICE_WRITE_THROUGH,
+        .transport=BLOCK_TRANSPORT_USB},.operations=&ops,.context=media};
+    assert(!register_block_device(&device));
+    uint32_t disk=readonly_disk_slot(device.info.device),done;
+    char name[64];
+    assert(!storage_disk_device_name(disk,0,name,sizeof(name)));
+    assert(!devtmpfs_refresh() && !devtmpfs_pending());
+    struct vfs_path node={0};
+    assert(vfs_path_lookup_child(devices,name+5,&node)==-ENOENT);
+
+    /* Userspace writes a GPT to the raw disk, not via the native GPT editor. */
+    uint8_t gpt[2][512]={0};
+    const struct gpt_entry entry={.type_guid={1},.unique_guid={2},.first_lba=34,.last_lba=63};
+    struct gpt_header header={.signature=0x5452415020494645ULL,.revision=0x00010000,
+        .header_size=sizeof(header),.current_lba=1,.backup_lba=127,
+        .first_usable_lba=34,.last_usable_lba=94,.disk_guid={3},
+        .partition_entries_lba=2,.partition_entry_count=1,.partition_entry_size=sizeof(entry),
+        .partition_entries_crc32=storage_crc32(&entry,sizeof(entry))};
+    header.header_crc32=storage_crc32(&header,sizeof(header));
+    memcpy(gpt[0],&header,sizeof(header));
+    memcpy(gpt[1],&entry,sizeof(entry));
+    assert(!storage_disk_block_write(disk,-1,512,gpt,sizeof(gpt),&done) && done==sizeof(gpt));
+    assert(!storage_disk_block_reread(disk));
+    assert(!devtmpfs_refresh());
+    assert(!vfs_path_lookup_child(devices,name+5,&node));
+    struct linux_stat_abi stat;
+    assert(!vfs_path_stat(&node,&stat) && stat.st_mode==(LINUX_S_IFBLK|0600));
+    assert(stat.st_rdev==storage_block_rdev(STORAGE_BLOCK_VOLUME_ID(disk,0)));
+    vfs_path_put(&node);
+
+    /* A second reread must retire the stale node even while the disk remains. */
+    memset(gpt,0,sizeof(gpt));
+    assert(!storage_disk_block_write(disk,-1,512,gpt,sizeof(gpt),&done) && done==sizeof(gpt));
+    assert(!storage_disk_block_reread(disk) && !devtmpfs_refresh());
+    assert(vfs_path_lookup_child(devices,name+5,&node)==-ENOENT);
+    assert(!unregister_block_device(&device) && !devtmpfs_refresh());
+    free(media);
+    puts("PASS GPT reread: existing devtmpfs publishes and retires raw-written partition nodes");
+}
+
 /* udev needs real writable inodes, shared across independent devtmpfs mounts. */
 static void devtmpfs_mount_syscalls(struct vfs_namespace *ns,const struct vfs_path *root,struct tmpfs_super *fs)
 {
@@ -3847,6 +3922,7 @@ static void devtmpfs_mount_syscalls(struct vfs_namespace *ns,const struct vfs_pa
     assert(!vfs_path_new_file(&one,"udev-data",&mode,&node));
     vfs_path_put(&node);
     devtmpfs_device_lifecycle(ns,root);
+    devtmpfs_block_reread(&one);
     assert(!vfs_mount_unmount(ns,&one));vfs_path_put(&one);
     assert(!vfs_path_lookup(ns,root,root,"/devtmp-two/udev-data",0,&node));
     vfs_path_put(&node);
