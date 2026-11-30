@@ -518,6 +518,7 @@ struct proc_open_view {
     uint64_t mount_generation;
     void *memory;
     const char *inotify_control;
+    void *network_control;
     bool namespace_control;
     struct user_namespace_file namespace_file;
     bool score_valid; int score;
@@ -536,6 +537,8 @@ struct proc_open_view {
  * retain the target's graph and root; namespace controls retain the credential
  * scope and opener authority; generated leaves and diagnostics capture bytes,
  * while inotify controls retain a static key and read the current policy.
+ * Network controls retain the opening network and stable interface index,
+ * with current credentials checked against that target on each operation.
  * Namespace ownership outlives its retained paths; final release drops this
  * path even after task exit. Execution-owned, without graph locks across
  * renderers; partition metadata may perform I/O and return its native errno.
@@ -585,6 +588,15 @@ int proc_file_open(const char *name,uint32_t flags,void **out)
 #endif
     if (((flags & LINUX_O_ACCMODE) != LINUX_O_RDONLY || (flags & LINUX_O_TRUNC)) &&
         !proc_control_immediate(name)) return -RELIEFOS_EROFS;
+    if (proc_network_kind && proc_network_kind(name) == 1) {
+        struct proc_open_view *state = kernel_malloc(sizeof(*state));
+        if (!state) return -ENOMEM;
+        *state = (struct proc_open_view){0};
+        int rc = proc_network_open(name, flags, &state->network_control);
+        if (rc) { kernel_free(state); return rc; }
+        *out = state;
+        return 0;
+    }
     const char *inotify_key = proc_inotify_key ? proc_inotify_key(name) : NULL;
     if (inotify_key) {
         if ((flags & LINUX_O_ACCMODE) == LINUX_O_WRONLY) return 0;
@@ -660,6 +672,13 @@ int proc_file_read(void *value,uint64_t offset,void *buffer,uint32_t capacity,ui
 {
     if(!read)return -RELIEFOS_EINVAL;*read=0;
     struct proc_open_view *state=value;if(!state)return -RELIEFOS_EINVAL;
+    if (state->network_control) {
+        if (!buffer && capacity) return -EINVAL;
+        struct text_stream stream = {.offset = offset, .buffer = buffer, .capacity = capacity};
+        int rc = proc_network_read(state->network_control, &stream);
+        if (!rc) *read = stream.written;
+        return rc;
+    }
     if (state->namespace_control)
         return user_namespace_file_read(&state->namespace_file, offset, buffer, capacity, read);
     if (state->inotify_control) {
@@ -697,17 +716,26 @@ int proc_file_read(void *value,uint64_t offset,void *buffer,uint32_t capacity,ui
  * @param value Borrowed open capture, independent of subsequent PID reuse.
  * @param offset Byte position. @param buffer Validated input bytes.
  * @param length Byte count. @param written Required count output, cleared.
- * @return Namespace status, or EOPNOTSUPP to request the live stateless
- * control provider. Execution ownership serializes map/policy publication.
+ * @return Captured status. EOPNOTSUPP requests stateless fallback only when
+ * proc_file_owns_write is false. Execution ownership serializes publication.
  */
 int proc_file_write(void *value,uint64_t offset,const void *buffer,uint32_t length,uint32_t *written)
 {
     if (!written) return -EINVAL;
     *written = 0;
     struct proc_open_view *state = value;
+    if (state && state->network_control)
+        return proc_network_write(state->network_control, offset, buffer, length, written);
     if (!state || !state->namespace_control) return -EOPNOTSUPP;
     return user_namespace_file_write(&state->namespace_file, sched_current_task(),
                                      offset, buffer, length, written);
+}
+
+/** @copydoc proc_file_owns_write */
+bool proc_file_owns_write(void *value)
+{
+    const struct proc_open_view *state = value;
+    return state && (state->namespace_control || state->network_control);
 }
 
 /** @brief Report mount graph readiness for one captured open description.
@@ -741,6 +769,11 @@ bool proc_file_poll(void *value,short events,bool consume,uint64_t *generation,s
 void proc_file_close(void *value)
 {
     struct proc_open_view *state=value;if(!state)return;
+    if (state->network_control) {
+        proc_network_close(state->network_control);
+        kernel_free(state);
+        return;
+    }
     if (state->namespace_control) {
         user_namespace_file_close(&state->namespace_file);
         kernel_free(state);
@@ -1480,9 +1513,10 @@ int proc_readdir(const char *path, uint64_t *offset, struct reliefos_dir_entry *
 #endif
         };
         int parent = proc_text_eq(path, "/proc/sys");
-        if (*offset >= (parent ? 2 : sizeof(values) / sizeof(values[0])))
+        static const char *const directories[] = {"kernel", "fs", "net"};
+        if (*offset >= (parent ? sizeof(directories) / sizeof(*directories) : sizeof(values) / sizeof(values[0])))
             return 0;
-        const char *name = parent ? (*offset ? "fs" : "kernel") : values[*offset];
+        const char *name = parent ? directories[*offset] : values[*offset];
         entry->type = parent || proc_text_eq(name, "seccomp") || proc_text_eq(name, "random")
             ? RELIEFOS_FS_TYPE_DIR : RELIEFOS_FS_TYPE_FILE;
         proc_copy(entry->name, sizeof(entry->name), name);
@@ -1630,6 +1664,7 @@ int proc_control_permissions(const char *name, const struct storage_node *node,
         }
     }
     if (proc_uts_key(name) || (proc_inotify_key && proc_inotify_key(name))) value->mode = 0644;
+    if (proc_network_kind && proc_network_kind(name) == 1) value->mode = 0644;
     if (node->type == RELIEFOS_FS_TYPE_DIR || node->type == RELIEFOS_FS_TYPE_SYMLINK) {
         const char *leaf = NULL;
         struct task *owner = proc_view_task(name, &leaf);
@@ -1656,6 +1691,10 @@ int proc_control_permissions(const char *name, const struct storage_node *node,
 /** @copydoc proc_control_access */
 int proc_control_access(const char *name,const struct task *task,uint32_t access)
 {
+    if (proc_network_access) {
+        int rc = proc_network_access(name, task, access);
+        if (rc != -EOPNOTSUPP) return rc;
+    }
     if (!proc_uts_key(name)) return -EOPNOTSUPP;
     if (access & FS_ACCESS_EXEC) return -EACCES;
     if ((access & FS_ACCESS_WRITE) && (!task || task->euid)) return -EACCES;
@@ -1710,6 +1749,7 @@ bool proc_control_immediate(const char *name)
     if (proc_userns_key(name, NULL)) return true;
     if (proc_uts_key(name)) return true;
     if (proc_inotify_key && proc_inotify_key(name)) return true;
+    if (proc_network_kind && proc_network_kind(name) == 1) return true;
     if (proc_oom_key(name, NULL) == 1) return true;
 #ifdef CONFIG_LOCK_STAT
     if (proc_text_eq(name, "/proc/reliefnt/lock_stats")) return true;
@@ -1726,6 +1766,7 @@ int proc_control_truncate(const char *name, uint64_t length)
     if (proc_userns_key(name, NULL)) return length ? -EINVAL : 0;
     if (proc_uts_key(name)) return length ? -EINVAL : 0;
     if (proc_inotify_key && proc_inotify_key(name)) return length ? -EINVAL : 0;
+    if (proc_network_kind && proc_network_kind(name) == 1) return length ? -EINVAL : 0;
     if (proc_oom_key(name, NULL) == 1) return length ? -EINVAL : 0;
 #ifdef CONFIG_LOCK_STAT
     return proc_lock_stats_truncate(name, length);

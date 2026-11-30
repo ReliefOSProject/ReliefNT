@@ -30,6 +30,40 @@ void net_ipv6_state_destroy(struct net_ipv6_state *state);
 #define NET_IPV6_ADDR_MANAGETEMPADDR 0x100u
 #define NET_IPV6_ADDR_NOPREFIXROUTE 0x200u
 
+#define NET_IPV6_CONF_ALL 0u
+#define NET_IPV6_CONF_DEFAULT UINT32_MAX
+
+/** @brief Namespace-local IPv6 host controls using Linux sysctl value semantics. */
+enum net_ipv6_control {
+    NET_IPV6_DISABLE,
+    NET_IPV6_ACCEPT_RA,
+    NET_IPV6_HOP_LIMIT,
+    NET_IPV6_ADDR_GEN_MODE,
+    NET_IPV6_USE_TEMPADDR,
+    NET_IPV6_CONTROL_COUNT
+};
+
+/** @brief Read an IPv6 host control under network execution ownership.
+ * @param ns Borrowed network, NULL for the initial network.
+ * @param ifindex Stable live interface index, CONF_ALL or CONF_DEFAULT.
+ * @param control Checked control selector. @param value Required copied output.
+ * @return Zero or negative errno. Does not allocate or retain references.
+ */
+int net_ipv6_control_get(struct net_namespace *ns, uint32_t ifindex,
+                         enum net_ipv6_control control, int *value);
+/** @brief Apply an authorized IPv6 host control and its protocol side effects.
+ * @param ns Borrowed network, NULL for the initial network.
+ * @param ifindex Stable live interface index, CONF_ALL or CONF_DEFAULT.
+ * @param control Checked control selector. @param value Requested signed value.
+ * @return Zero or negative errno. Unsupported privacy modes return EOPNOTSUPP.
+ * Requires execution ownership. The default affects future interfaces. All
+ * propagates disable_ipv6 and addr_gen_mode to defaults and existing links.
+ * Allocation or capacity failure preserves visible controls and protocol state.
+ * Authorization belongs to the caller and must use the target network owner.
+ */
+int net_ipv6_control_set(struct net_namespace *ns, uint32_t ifindex,
+                         enum net_ipv6_control control, int value);
+
 /** @brief Test whether Linux bind uses an address's interface scope ID.
  * @param address Borrowed network-order IPv6 address.
  * @return True for link-local unicast and interface/link-local multicast.
@@ -208,8 +242,9 @@ void net_ipv6_socket_error_on(struct net_namespace *ns, uint32_t ifindex,const u
  * @param packet Borrowed original IPv6 quote. @param length Available quote bytes.
  * @param error Positive errno, ICMP origin/type/code and MTU under execution ownership.
  * @param offender Borrowed native ICMP source, or NULL for a locally generated error.
- * UDP retains owned metadata when IPV6_RECVERR is enabled. TCP and raw sockets
- * receive the existing pending-error notification. No borrowed storage escapes.
+ * UDP and raw/ping retain owned metadata when IPV6_RECVERR is enabled. Ping
+ * quotes must match the echo identifier. TCP receives pending-error notification.
+ * Queue allocation failure preserves pending errno. No borrowed storage escapes.
  */
 void net_ipv6_socket_extended_error_on(struct net_namespace *ns, uint32_t ifindex,
     const uint8_t *packet, uint32_t length, const struct sock_extended_err *error,

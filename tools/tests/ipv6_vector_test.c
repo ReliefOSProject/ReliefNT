@@ -3,6 +3,9 @@
 #define IPV6_TRANSPORT_FIXTURE 1
 #include "task8_inet_message_user_test.c"
 #include <reliefnt/pty.h>
+#define sockets packet_sockets
+#include "../../net/socket/packet.c"
+#undef sockets
 
 static const struct in6_addr loop6={.s6_addr={0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1}};
 void kernel_poll_readiness_notify(void) {}
@@ -38,6 +41,20 @@ int net_ipv6_output(struct net_namespace *ns, const struct net_ipv6_path *path,u
 }
 int net_ipv6_multicast_change(struct net_namespace *ns, const struct in6_addr *address,uint32_t ifindex,int delta)
 { (void)ns; (void)address;(void)ifindex;(void)delta;return 0; }
+bool net_interface_ready(void) { return true; }
+const uint8_t *e1000_mac(void) { static const uint8_t mac[6]; return mac; }
+const uint8_t *netdev_mac(uint32_t index) { (void)index; return e1000_mac(); }
+int netdev_send(uint32_t index, const void *frame, uint32_t length)
+{ (void)index; (void)frame; (void)length; abort(); }
+int net_ipv4_send_raw_on(struct net_namespace *ns, uint32_t index, uint32_t destination,
+    uint32_t source, uint8_t protocol, bool hdrincl, const void *data, uint32_t length)
+{ (void)ns; (void)index; (void)destination; (void)source; (void)protocol;
+  (void)hdrincl; (void)data; (void)length; abort(); }
+void net_tcp6_error_on(struct net_namespace *ns, uint32_t index, const struct in6_addr *source,
+    const struct in6_addr *destination, uint16_t source_port, uint16_t destination_port,
+    int error, uint32_t mtu)
+{ (void)ns; (void)index; (void)source; (void)destination; (void)source_port;
+  (void)destination_port; (void)error; (void)mtu; abort(); }
 
 int file_can_read(const struct task_file *file) { return file != NULL; }
 int file_can_write(const struct task_file *file) { return file != NULL; }
@@ -76,6 +93,66 @@ static int64_t message_call(int fd, struct msghdr *message, uint32_t flags, bool
     task_lookup_scope_begin(&current, &frame);
     return task_socket_message(&current, &files[fd], (uintptr_t)message,
                                flags, receiving, false, &result);
+}
+
+/** @brief Verify real raw/ping recvmsg error metadata and swap-safe consumption. */
+static void test_packet6_error_recvmsg(void)
+{
+    unsigned baseline = allocations;
+    current.cap_effective |= 1ULL << CAP_NET_RAW;
+    for (unsigned variant = 0; variant < 2; ++variant) {
+        int fd = (int)syscall_packet(__NR_socket, AF_INET6,
+            (variant ? SOCK_DGRAM : SOCK_RAW) | SOCK_NONBLOCK, IPPROTO_ICMPV6, 0, 0, 0);
+        assert(fd >= 0);
+        int enabled = 1;
+        assert(!syscall_packet(__NR_setsockopt, fd, SOL_IPV6, IPV6_RECVERR,
+            (uintptr_t)&enabled, sizeof(enabled), 0));
+        struct sockaddr_in6 local = {.sin6_family = AF_INET6, .sin6_addr = loop6,
+            .sin6_port = swap16(55303)};
+        assert(!syscall_packet(__NR_bind, fd, (uintptr_t)&local, sizeof(local), 0, 0, 0));
+        uint8_t quote[52] = {0x60};
+        quote[6] = IPPROTO_ICMPV6;
+        net_put_u16(quote + 4, 12);
+        memcpy(quote + 8, &loop6, 16);
+        memcpy(quote + 24, &loop6, 16);
+        quote[40] = 128;
+        net_put_u16(quote + 44, 55303);
+        memcpy(quote + 48, "ping", 4);
+        struct sock_extended_err error = {.ee_errno = LINUX_EHOSTUNREACH,
+            .ee_origin = SO_EE_ORIGIN_ICMP6, .ee_type = 1, .ee_code = 3};
+        struct sockaddr_storage offender = {0};
+        memcpy(&offender, &local, sizeof(local));
+        net_ipv6_socket_extended_error_on(NULL, 1, quote, sizeof(quote), &error, &offender);
+        char bytes[16] = {0};
+        struct iovec vector = {.iov_base = bytes, .iov_len = sizeof(bytes)};
+        union { struct cmsghdr align; unsigned char bytes[80]; } control = {0};
+        struct sockaddr_in6 destination = {0};
+        struct msghdr message = {.msg_iov = &vector, .msg_iovlen = 1,
+            .msg_name = &destination, .msg_namelen = sizeof(destination),
+            .msg_control = control.bytes, .msg_controllen = sizeof(control.bytes)};
+        blocked = (uintptr_t)bytes;
+        contended = true;
+        assert(message_call(fd, &message, MSG_ERRQUEUE, true) == KERNEL_SYSCALL_SWAP_CONTENDED);
+        assert(!bytes[0] && (task_packet_poll(&files[fd], 0) & POLLERR));
+        contended = false;
+        assert(message_call(fd, &message, MSG_ERRQUEUE | MSG_PEEK, true) == 12);
+        assert(!memcmp(bytes, quote + 40, 12) && message.msg_flags == MSG_ERRQUEUE);
+        assert(message.msg_namelen == sizeof(destination) && destination.sin6_family == AF_INET6);
+        assert(!destination.sin6_port && !memcmp(&destination.sin6_addr, &loop6, 16));
+        assert(message.msg_controllen == CMSG_SPACE(sizeof(error) + sizeof(local)));
+        const struct cmsghdr *cmsg = (const void *)control.bytes;
+        assert(cmsg->cmsg_level == SOL_IPV6 && cmsg->cmsg_type == IPV6_RECVERR);
+        assert(!memcmp(control.bytes + CMSG_LEN(0), &error, sizeof(error)));
+        assert(!memcmp(control.bytes + CMSG_LEN(sizeof(error)), &local, sizeof(local)));
+        assert(message_call(fd, &message, MSG_ERRQUEUE, true) == -LINUX_EAGAIN);
+        task_lookup_scope_cancel(&current);
+        task_packet_release(&files[fd]);
+        files[fd].used = 0;
+    }
+    current.cap_effective &= ~(1ULL << CAP_NET_RAW);
+    blocked = 0;
+    assert(allocations == baseline);
+    puts("PASS raw/ping recvmsg extended errors with swap-safe probing and native ancillary data");
 }
 
 /** @brief Verify native and mapped error controls through swap-aware recvmsg. */
@@ -365,6 +442,7 @@ static void test_ipv6_sendmsg_metadata(void)
 int main(void)
 {
     current=(struct task){.pid=92,.kind=TASK_KIND_USER,.cap_effective=1ULL<<CAP_NET_BIND_SERVICE};
+    test_packet6_error_recvmsg();
     test_udp_error_recvmsg();
     test_ipv4_recvmsg_metadata();
     test_ipv6_timestamp();

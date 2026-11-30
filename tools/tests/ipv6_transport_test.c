@@ -213,6 +213,117 @@ static void close_packet(int fd)
     files[fd].used = 0;
 }
 
+/** @brief Exercise bounded raw/ping error delivery without consuming ordinary data. */
+static void test_packet6_error_queue(void)
+{
+    unsigned baseline = allocations;
+    uint64_t capabilities = current.cap_effective;
+    current.cap_effective |= 1ULL << CAP_NET_RAW;
+    for (unsigned variant = 0; variant < 2; ++variant) {
+        int fd = (int)syscall_packet(__NR_socket, AF_INET6,
+            (variant ? SOCK_DGRAM : SOCK_RAW) | SOCK_NONBLOCK, IPPROTO_ICMPV6, 0, 0, 0);
+        assert(fd >= 0);
+        int enabled = 1;
+        assert(!syscall_packet(__NR_setsockopt, fd, SOL_IPV6, IPV6_RECVERR,
+            (uintptr_t)&enabled, sizeof(enabled), 0));
+        int value = -1;
+        uint32_t size = sizeof(value);
+        assert(!syscall_packet(__NR_getsockopt, fd, SOL_IPV6, IPV6_RECVERR,
+            (uintptr_t)&value, (uintptr_t)&size, 0));
+        assert(value == 1 && size == sizeof(value));
+        struct sockaddr_in6 address = {.sin6_family = AF_INET6,
+            .sin6_addr = loop6, .sin6_port = swap16(55301)};
+        assert(!syscall_packet(__NR_bind, fd, (uintptr_t)&address, sizeof(address), 0, 0, 0));
+        uint8_t quote[52] = {0x60};
+        quote[6] = IPPROTO_ICMPV6;
+        net_put_u16(quote + 4, 12);
+        memcpy(quote + 8, &loop6, 16);
+        memcpy(quote + 24, &loop6, 16);
+        quote[40] = 128;
+        net_put_u16(quote + 44, 55301);
+        memcpy(quote + 48, "echo", 4);
+        struct sock_extended_err error = {.ee_errno = LINUX_EHOSTUNREACH,
+            .ee_origin = SO_EE_ORIGIN_ICMP6, .ee_type = 1, .ee_code = 3};
+        struct sockaddr_storage offender = {0};
+        struct sockaddr_in6 router = {.sin6_family = AF_INET6, .sin6_addr = loop6};
+        memcpy(&offender, &router, sizeof(router));
+        char bytes[16];
+        struct sockaddr_in6 destination;
+        struct net_udp_rx_info info;
+        assert(task_packet_recv_ex(&files[fd], bytes, sizeof(bytes), MSG_ERRQUEUE,
+            &destination, &size, &info) == -LINUX_EAGAIN);
+        if (variant) {
+            net_put_u16(quote + 44, 55302);
+            net_ipv6_socket_extended_error_on(NULL, 1, quote, sizeof(quote), &error, &offender);
+            assert(!(task_packet_poll(&files[fd], POLLIN) & POLLERR));
+            net_put_u16(quote + 44, 55301);
+        }
+        struct net_namespace *other;
+        assert(!net_namespace_create(NULL, &other));
+        net_ipv6_socket_extended_error_on(other, 1, quote, sizeof(quote), &error, &offender);
+        assert(!(task_packet_poll(&files[fd], POLLIN) & POLLERR));
+        net_namespace_put(other);
+        uint8_t reply[8] = {129, 0, 0, 0, 55301 >> 8, 55301 & 255};
+        net_raw6_input(NULL, &loop6, &loop6, IPPROTO_ICMPV6, reply, sizeof(reply), 1, 64);
+        net_ipv6_socket_extended_error_on(NULL, 1, quote, sizeof(quote), &error, &offender);
+        assert(task_packet_poll(&files[fd], POLLIN) == (POLLIN | POLLERR));
+        assert(task_packet_recv_ex(&files[fd], bytes, 4, MSG_ERRQUEUE | MSG_PEEK | MSG_TRUNC,
+            &destination, &size, &info) == 12);
+        assert(!memcmp(bytes, quote + 40, 4));
+        assert(info.error_queue && !info.ipv4 && info.extended.error.ee_errno == LINUX_EHOSTUNREACH);
+        assert(info.extended.error.ee_origin == SO_EE_ORIGIN_ICMP6 &&
+            info.extended.error.ee_type == 1 && info.extended.error.ee_code == 3);
+        assert(!memcmp(&info.extended.offender, &offender, sizeof(offender)));
+        assert(size == sizeof(destination) && destination.sin6_family == AF_INET6 &&
+            !destination.sin6_port && !memcmp(&destination.sin6_addr, &loop6, 16));
+        assert(task_packet_recv_ex(&files[fd], bytes, sizeof(bytes), MSG_ERRQUEUE,
+            NULL, NULL, &info) == -LINUX_EAGAIN);
+        net_ipv6_socket_extended_error_on(NULL, 1, quote, sizeof(quote), &error, &offender);
+        size = sizeof(destination);
+        assert(task_packet_recv(&files[fd], bytes, sizeof(bytes), MSG_ERRQUEUE | MSG_PEEK,
+            (uintptr_t)&destination, (uintptr_t)&size) == 12);
+        assert(size == sizeof(destination) && destination.sin6_family == AF_INET6 &&
+            !memcmp(&destination.sin6_addr, &loop6, 16));
+        assert(task_packet_recv(&files[fd], bytes, sizeof(bytes), MSG_ERRQUEUE, 0, 0)
+            == -LINUX_EAGAIN);
+        assert(task_packet_recv(&files[fd], bytes, sizeof(bytes), 0, 0, 0) == 8);
+        assert(!memcmp(bytes, reply, sizeof(reply)));
+        net_ipv6_socket_extended_error_on(NULL, 1, quote, sizeof(quote), &error, NULL);
+        allocation_fail_after = 0;
+        net_ipv6_socket_extended_error_on(NULL, 1, quote, sizeof(quote), &error, NULL);
+        allocation_fail_after = -1;
+        assert(task_packet_recv_ex(&files[fd], bytes, sizeof(bytes), MSG_ERRQUEUE,
+            NULL, NULL, &info) == 12);
+        assert(task_packet_recv_ex(&files[fd], bytes, sizeof(bytes), MSG_ERRQUEUE,
+            NULL, NULL, &info) == -LINUX_EAGAIN);
+        allocation_fail_after = 0;
+        net_ipv6_socket_extended_error_on(NULL, 1, quote, sizeof(quote), &error, NULL);
+        allocation_fail_after = -1;
+        assert(task_packet_recv(&files[fd], bytes, sizeof(bytes), 0, 0, 0) == -LINUX_EHOSTUNREACH);
+        for (unsigned i = 0; i < 40; ++i)
+            net_ipv6_socket_extended_error_on(NULL, 1, quote, sizeof(quote), &error, NULL);
+        unsigned queued = 0;
+        while (task_packet_recv_ex(&files[fd], bytes, sizeof(bytes), MSG_ERRQUEUE,
+            NULL, NULL, &info) == 12) ++queued;
+        assert(queued == 32 && !(task_packet_poll(&files[fd], POLLIN) & POLLERR));
+        net_ipv6_socket_extended_error_on(NULL, 1, quote, sizeof(quote), &error, NULL);
+        enabled = 0;
+        assert(!syscall_packet(__NR_setsockopt, fd, SOL_IPV6, IPV6_RECVERR,
+            (uintptr_t)&enabled, sizeof(enabled), 0));
+        assert(task_packet_recv_ex(&files[fd], bytes, sizeof(bytes), MSG_ERRQUEUE,
+            NULL, NULL, &info) == -LINUX_EAGAIN);
+        assert(task_packet_recv(&files[fd], bytes, sizeof(bytes), 0, 0, 0) == -LINUX_EHOSTUNREACH);
+        enabled = 1;
+        assert(!syscall_packet(__NR_setsockopt, fd, SOL_IPV6, IPV6_RECVERR,
+            (uintptr_t)&enabled, sizeof(enabled), 0));
+        net_ipv6_socket_extended_error_on(NULL, 1, quote, sizeof(quote), &error, NULL);
+        close_packet(fd);
+        assert(allocations == baseline);
+    }
+    current.cap_effective = capabilities;
+    puts("PASS raw/ping IPv6 error queue, ID/network isolation, metadata, bounds, OOM and cleanup");
+}
+
 static void test_raw6_creating_network(void)
 {
     struct task saved = current;
@@ -286,6 +397,7 @@ static void test_raw6_creating_network(void)
         spaces[i]->loopback.up = true;
     }
     uint8_t quote[48] = {0x60};
+    net_put_u16(quote + 4, 8);
     quote[6] = IPPROTO_ICMPV6;
     memcpy(quote + 8, &loop6, 16);
     memcpy(quote + 24, &loop6, 16);
@@ -328,6 +440,7 @@ static void test_raw6_creating_network(void)
 int main(void)
 {
     current.cap_effective = 1ULL << CAP_NET_BIND_SERVICE;
+    test_packet6_error_queue();
     test_raw6_creating_network();
     test_udp6_namespace_bind(false);
     test_udp6_namespace_bind(true);

@@ -77,6 +77,7 @@ struct nl_link_state {
     struct net_ipv4_address_state policy;
     char name[NET_IF_NAME_LEN];
     uint8_t mac[6];
+    uint8_t addr_gen_mode;
     bool up, active;
 };
 /** @brief Change baseline borrowed from a namespace's retained route subscribers. */
@@ -236,9 +237,9 @@ static uint8_t nl_prefix4(uint32_t mask)
 }
 
 /** @brief Emit one interface from a copied link state.
- * @param b Builder. @param seq Sequence. @param index Interface index.
+ * @param b Builder. @param seq Sequence.
  * @param multi Multipart flag. @param type Native event. @param link Copied link.
- * @return Zero or ENOBUFS. */
+ * @return Zero or ENOBUFS. Emits the captured IPv6 address-generation mode. */
 static int nl_link_snapshot(struct nl_builder *b, uint32_t seq, bool multi,
                             uint16_t type, const struct nl_link_state *link)
 {
@@ -260,7 +261,14 @@ static int nl_link_snapshot(struct nl_builder *b, uint32_t seq, bool multi,
         nl_attr(b,start,IFLA_MTU,&mtu,sizeof(mtu)) ||
         nl_attr(b,start,IFLA_ADDRESS,index == 1 ? zero : link->mac,6) ||
         nl_attr(b,start,IFLA_BROADCAST,index == 1 ? zero : broadcast,6)) return -LINUX_ENOBUFS;
-    return 0;
+    struct {
+        struct rtattr family, mode;
+        uint8_t value, padding[3];
+    } ipv6 = {
+        .family = {.rta_len = sizeof(ipv6), .rta_type = AF_INET6 | NLA_F_NESTED},
+        .mode = {.rta_len = sizeof(struct rtattr) + 1, .rta_type = IFLA_INET6_ADDR_GEN_MODE},
+        .value = link->addr_gen_mode};
+    return nl_attr(b, start, IFLA_AF_SPEC | NLA_F_NESTED, &ipv6, sizeof(ipv6));
 }
 
 /** @brief Emit a live interface with current hardware state.
@@ -270,6 +278,10 @@ static int nl_link(struct nl_builder *b, uint32_t seq, int index, bool multi)
 {
     struct nl_link_state link = {.index=(uint32_t)index};
     if (!net_interface_name(b->net_ns, link.index,link.name)) return -LINUX_ENODEV;
+    int mode;
+    int rc = net_ipv6_control_get(b->net_ns, link.index, NET_IPV6_ADDR_GEN_MODE, &mode);
+    if (rc) return rc;
+    link.addr_gen_mode = (uint8_t)mode;
     link.up = net_interface_is_up(b->net_ns, link.index);
     if (link.index != NET_IF_LOOPBACK) {
         struct e1000_info info = {0}; netdev_get_info(link.index,&info);
@@ -484,6 +496,10 @@ static int nl_links(struct net_namespace *ns, struct nl_link_state **out, uint32
         link->mask = iface->config.subnet_mask;
         link->broadcast = iface->broadcast;
         link->policy = iface->ipv4_address;
+        int mode;
+        int rc = net_ipv6_control_get(ns, index, NET_IPV6_ADDR_GEN_MODE, &mode);
+        if (rc) { kernel_free(links); return rc; }
+        link->addr_gen_mode = (uint8_t)mode;
         link->up=net_interface_is_up(ns, index);
         if (index!=NET_IF_LOOPBACK) {
             struct e1000_info info={0}; netdev_get_info(index,&info);
@@ -887,6 +903,7 @@ void netlink_network_changed(struct net_namespace *ns)
         for (uint32_t j=0;j<snapshot->link_count;++j)
             if (snapshot->links[j].index==links[i].index) { old=&snapshot->links[j]; break; }
         if (!old || old->up!=links[i].up || old->active!=links[i].active ||
+            old->addr_gen_mode!=links[i].addr_gen_mode ||
             __builtin_memcmp(old->mac,links[i].mac,sizeof(old->mac)) ||
             __builtin_strcmp(old->name,links[i].name))
             nl_publish(ns, RTMGRP_LINK,RTM_NEWLINK,&links[i]);
@@ -1059,7 +1076,7 @@ static int nl_dump(struct nl_builder *b, const struct nlmsghdr *h)
     return nl_done(b,h->nlmsg_seq);
 }
 
-/** @brief Decode a fully bounded attribute sequence and reject duplicates.
+/** @brief Decode bounded attributes, accepting nested markers and rejecting duplicates.
  * @param data Attribute bytes. @param length Available bytes. @param attrs Output pointer table.
  * @param slots Table capacity. @return Zero or EINVAL for malformed/duplicate attributes. */
 static int nl_parse_attrs(const uint8_t *data, uint32_t length,
@@ -1071,9 +1088,10 @@ static int nl_parse_attrs(const uint8_t *data, uint32_t length,
         if (a->rta_len < sizeof(*a) || a->rta_len > length) return -LINUX_EINVAL;
         uint32_t advance=RTA_ALIGN(a->rta_len);
         if (advance > length) return -LINUX_EINVAL;
-        if (a->rta_type >= slots) return -LINUX_EOPNOTSUPP;
-        if (attrs[a->rta_type]) return -LINUX_EINVAL;
-        attrs[a->rta_type]=a;
+        uint16_t type = a->rta_type & ~NLA_F_NESTED;
+        if (type >= slots) return -LINUX_EOPNOTSUPP;
+        if (attrs[type]) return -LINUX_EINVAL;
+        attrs[type]=a;
         data+=advance; length-=advance;
     }
     return 0;
@@ -1087,6 +1105,38 @@ static int nl_copy_attr(const struct rtattr *a, void *out, uint32_t size)
     if (!a) return 0;
     if (a->rta_len != sizeof(*a)+size) return -LINUX_EINVAL;
     __builtin_memcpy(out,a+1,size); return 0;
+}
+
+/** @brief Decode networkd's nested IPv6 link policy before applying mutations.
+ * @param af Nullable AF_SPEC attribute. @param mode Required output, -1 if absent.
+ * @return Zero, EINVAL for malformed input or EOPNOTSUPP for other policies.
+ * Native-endian attributes accept optional NLA_F_NESTED markers.
+ */
+static int nl_link_addrgen(const struct rtattr *af, int *mode)
+{
+    *mode = -1;
+    if (!af) return 0;
+    const struct rtattr *families[AF_INET6 + 1] = {0};
+    int rc = nl_parse_attrs((const void *)(af + 1), af->rta_len - sizeof(*af),
+                            families, AF_INET6 + 1);
+    if (rc) return rc;
+    for (unsigned i = 0; i <= AF_INET6; ++i)
+        if (families[i] && i != AF_INET6) return -LINUX_EOPNOTSUPP;
+    const struct rtattr *ipv6 = families[AF_INET6];
+    if (!ipv6) return 0;
+    const struct rtattr *attrs[IFLA_INET6_ADDR_GEN_MODE + 1] = {0};
+    rc = nl_parse_attrs((const void *)(ipv6 + 1), ipv6->rta_len - sizeof(*ipv6),
+                        attrs, IFLA_INET6_ADDR_GEN_MODE + 1);
+    if (rc) return rc;
+    for (unsigned i = 0; i <= IFLA_INET6_ADDR_GEN_MODE; ++i)
+        if (attrs[i] && i != IFLA_INET6_ADDR_GEN_MODE) return -LINUX_EOPNOTSUPP;
+    if (attrs[IFLA_INET6_ADDR_GEN_MODE]) {
+        uint8_t value;
+        rc = nl_copy_attr(attrs[IFLA_INET6_ADDR_GEN_MODE], &value, sizeof(value));
+        if (rc) return rc;
+        *mode = value;
+    }
+    return 0;
 }
 
 /** @copydoc nl_get_nexthop */
@@ -1170,12 +1220,15 @@ static int nl_change_link(struct net_namespace *ns, const struct nlmsghdr *h)
         req.ifi_family!=AF_INET && req.ifi_family!=AF_INET6) return -LINUX_EAFNOSUPPORT;
     if (req.ifi_index<0) return -LINUX_EINVAL;
     if (req.ifi_change & ~IFF_UP) return -LINUX_EOPNOTSUPP;
-    const struct rtattr *attrs[17]={0};
+    const struct rtattr *attrs[IFLA_AF_SPEC + 1]={0};
     int rc=nl_parse_attrs((const uint8_t *)(h+1)+sizeof(req),
-                          h->nlmsg_len-sizeof(*h)-sizeof(req),attrs,17);
+                          h->nlmsg_len-sizeof(*h)-sizeof(req),attrs,IFLA_AF_SPEC + 1);
     if (rc) return rc;
-    for (unsigned i=0;i<17;++i)
-        if (attrs[i] && i!=IFLA_IFNAME && i!=IFLA_MTU) return -LINUX_EOPNOTSUPP;
+    for (unsigned i=0;i<=IFLA_AF_SPEC;++i)
+        if (attrs[i] && i!=IFLA_IFNAME && i!=IFLA_MTU && i!=IFLA_AF_SPEC) return -LINUX_EOPNOTSUPP;
+    int addr_gen_mode;
+    rc = nl_link_addrgen(attrs[IFLA_AF_SPEC], &addr_gen_mode);
+    if (rc) return rc;
     uint32_t index=(uint32_t)req.ifi_index;
     char name[NET_IF_NAME_LEN]={0};
     if (attrs[IFLA_IFNAME]) {
@@ -1194,6 +1247,10 @@ static int nl_change_link(struct net_namespace *ns, const struct nlmsghdr *h)
         uint32_t mtu;
         rc=nl_copy_attr(attrs[IFLA_MTU],&mtu,sizeof(mtu)); if (rc) return rc;
         if (mtu!=(index==NET_IF_LOOPBACK ? 65536u : 1500u)) return -LINUX_EOPNOTSUPP;
+    }
+    if (addr_gen_mode >= 0) {
+        rc = net_ipv6_control_set(ns, index, NET_IPV6_ADDR_GEN_MODE, addr_gen_mode);
+        if (rc) return rc;
     }
     if (req.ifi_index && name[0]) {
         rc=net_interface_rename(ns,index,name);

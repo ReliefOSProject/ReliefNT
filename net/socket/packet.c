@@ -51,6 +51,13 @@ struct packet_membership {
     struct packet_mreq request;
     uint32_t references;
 };
+struct packet_error {
+    struct packet_error *next;
+    struct net_udp_error_info info;
+    struct sockaddr_in6 destination;
+    uint32_t length;
+    uint8_t data[];
+};
 struct packet_socket {
     struct net_namespace *net_ns;
     int domain, type, protocol, ifindex;
@@ -68,6 +75,7 @@ struct packet_socket {
     uint16_t ping_id;
     int checksum_offset, unicast_hops, multicast_hops, mtu_discover;
     bool bound6, connected6, recv_pktinfo, recv_hoplimit, recv_old_hoplimit, dont_fragment, multicast_loop;
+    bool recv_error;
     bool timeout_immediate;
     uint32_t icmp6_filter[8];
     struct { struct in6_addr address; uint32_t ifindex; bool used; } groups[16];
@@ -75,9 +83,69 @@ struct packet_socket {
     uint64_t timeout;
     unsigned queued;
     struct packet_message *head, *tail;
+    unsigned errors_queued;
+    struct packet_error *errors_head, *errors_tail;
 };
 static struct packet_socket *sockets[PACKET_LIMIT];
 static uint64_t packet_ino;
+
+/** @brief Release an endpoint's error queue while preserving its pending errno.
+ * @param s Execution-owned socket. Ordinary received packets survive. */
+static void packet_errors_clear(struct packet_socket *s)
+{
+    while (s->errors_head) {
+        struct packet_error *error = s->errors_head;
+        s->errors_head = error->next;
+        kernel_free(error);
+    }
+    s->errors_tail = NULL;
+    s->errors_queued = 0;
+}
+
+/** @brief Receive owned IPv6 error metadata independently of the data queue.
+ * @param s Execution-owned IPv6 endpoint. @param data Writable payload buffer.
+ * @param length Buffer capacity. @param flags Receive flags, with internal PEEK supported.
+ * @param address Optional user destination sockaddr. @param address_length User socklen pointer.
+ * @param source Optional kernel sockaddr output. @param source_length Optional native size output.
+ * @param info Optional extended-error output. @return Copied/full length or negative errno.
+ * All user outputs are prepared before consuming an error. Empty queues return EAGAIN.
+ */
+static int packet_error_recv(struct packet_socket *s, void *data, uint32_t length,
+    uint32_t flags, uint64_t address, uint64_t address_length,
+    void *source, uint32_t *source_length, struct net_udp_rx_info *info)
+{
+    net_poll_packets();
+    struct packet_error *error = s->errors_head;
+    if (!error) return -LINUX_EAGAIN;
+    if (address) {
+        uint32_t capacity;
+        int result = socket_user_length(sched_current_task(), address_length, &capacity);
+        if (result) return result;
+        if ((int32_t)capacity < 0) return -LINUX_EINVAL;
+        uint32_t copied = capacity < sizeof(error->destination) ? capacity : sizeof(error->destination);
+        result = socket_user_prepare(sched_current_task(), address, copied, true);
+        if (result) return result;
+        if (copied && !user_range_writable(address, copied)) return -LINUX_EFAULT;
+        if (copied) __builtin_memcpy((void *)(uintptr_t)address, &error->destination, copied);
+        *(uint32_t *)(uintptr_t)address_length = sizeof(error->destination);
+    }
+    if (source && source_length) {
+        __builtin_memcpy(source, &error->destination, sizeof(error->destination));
+        *source_length = sizeof(error->destination);
+    }
+    if (info) *info = (struct net_udp_rx_info){.error_queue = true, .extended = error->info};
+    uint32_t copied = length < error->length ? length : error->length;
+    if (copied) __builtin_memcpy(data, error->data, copied);
+    int result = flags & MSG_TRUNC ? (int)error->length : (int)copied;
+    if (!(flags & MSG_PEEK)) {
+        s->errors_head = error->next;
+        if (!s->errors_head) s->errors_tail = NULL;
+        --s->errors_queued;
+        s->error = s->errors_head ? (int)s->errors_head->info.error.ee_errno : 0;
+        kernel_free(error);
+    }
+    return result;
+}
 
 /** @brief Retain an enabled socket's realtime sample in its queued datagram.
  * @param s Borrowed endpoint. @param m Owned queued or newly allocated packet.
@@ -406,6 +474,7 @@ int task_packet_send(struct task_file *file, const void *data, uint32_t length,
  * @param address Optional user source sockaddr destination.
  * @param address_length User socklen_t pointer.
  * @return Message bytes, negative errno or KERNEL_SYSCALL_BLOCKED.
+ * MSG_ERRQUEUE selects the independent IPv6 error queue before pending errno.
  */
 static int packet_recv(struct task_file *file, void *data, uint32_t length,
                        uint32_t flags, uint64_t address, uint64_t address_length,
@@ -413,8 +482,12 @@ static int packet_recv(struct task_file *file, void *data, uint32_t length,
 {
     struct packet_socket *s = packet_of(file);
     if (!s) return -LINUX_EBADF;
+    if (flags & ~(MSG_DONTWAIT | MSG_PEEK | MSG_TRUNC | MSG_WAITALL |
+                  (s->domain == AF_INET6 ? MSG_ERRQUEUE : 0))) return -LINUX_EOPNOTSUPP;
+    if (flags & MSG_ERRQUEUE)
+        return packet_error_recv(s, data, length, flags, address, address_length,
+                                  staged_source, staged_length, info);
     if (s->error) { int error=s->error; s->error=0; return -error; }
-    if (flags & ~(MSG_DONTWAIT | MSG_PEEK | MSG_TRUNC | MSG_WAITALL)) return -LINUX_EOPNOTSUPP;
     net_poll_packets();
     if (!s->head) {
         if ((file->flags & RELIEFOS_O_NONBLOCK) || (flags & MSG_DONTWAIT)) return -LINUX_EAGAIN;
@@ -473,9 +546,18 @@ static int packet_recv(struct task_file *file, void *data, uint32_t length,
     return result;
 }
 
+/** @brief Receive one packet or IPv6 error with validated user address outputs.
+ * @param file Pinned OFD. @param data Validated writable payload destination.
+ * @param length Capacity. @param flags External Linux receive flags.
+ * @param address Optional user sockaddr. @param address_length User socklen pointer.
+ * @return Bytes, errno or blocked sentinel. MSG_ERRQUEUE consumes one error
+ * even with MSG_PEEK. Internal swap probes use task_packet_recv_staged. */
 int task_packet_recv(struct task_file *file,void *data,uint32_t length,
                      uint32_t flags,uint64_t address,uint64_t address_length)
-{ return packet_recv(file,data,length,flags,address,address_length,NULL,NULL,NULL); }
+{
+    if (flags & MSG_ERRQUEUE) flags &= ~MSG_PEEK;
+    return packet_recv(file,data,length,flags,address,address_length,NULL,NULL,NULL);
+}
 
 /** @brief Determine the native source sockaddr size for a packet endpoint.
  * @param file Pinned packet OFD. @return Native size, or zero for invalid OFD.
@@ -491,10 +573,14 @@ uint32_t task_packet_address_size(const struct task_file *file)
  * @param file Pinned OFD. @param data Kernel destination. @param length Capacity.
  * @param flags Receive flags. @param source Optional native source output.
  * @param source_length Optional size output. @param info Optional ingress metadata.
- * @return Bytes, errno or the blocked sentinel. */
+ * @return Bytes, errno or the blocked sentinel. External MSG_ERRQUEUE consumes
+ * an error even with MSG_PEEK, while the staged internal probe retains it. */
 int task_packet_recv_ex(struct task_file *file,void *data,uint32_t length,uint32_t flags,
                         void *source,uint32_t *source_length,struct net_udp_rx_info *info)
-{ return packet_recv(file,data,length,flags,0,0,source,source_length,info); }
+{
+    if (flags & MSG_ERRQUEUE) flags &= ~MSG_PEEK;
+    return packet_recv(file,data,length,flags,0,0,source,source_length,info);
+}
 
 #ifdef CONFIG_SWAP
 /** @brief Receive packet bytes and source into caller-owned kernel storage.
@@ -511,14 +597,15 @@ int task_packet_recv_staged(struct task_file *file,void *data,uint32_t length,
 /** @brief Query packet readiness under the execution lock.
  * @param file Pinned socket.
  * @param events Requested readiness bits.
- * @return Readiness bits or POLLNVAL.
+ * @return Readiness bits or POLLNVAL. Queued errors retain POLLERR after SO_ERROR.
  */
 short task_packet_poll(struct task_file *file, short events)
 {
     struct packet_socket *s = packet_of(file);
     if (!s) return POLLNVAL;
     net_poll_packets();
-    return (events & POLLOUT) | (s->head ? events & POLLIN : 0) | (s->error ? POLLERR : 0);
+    return (events & POLLOUT) | (s->head ? events & POLLIN : 0) |
+        (s->error || s->errors_head ? POLLERR : 0);
 }
 
 /** @brief Query the next datagram length.
@@ -531,7 +618,7 @@ int task_packet_available(struct task_file *file)
     return !s ? -LINUX_EBADF : s->head ? (int)s->head->length : 0;
 }
 
-/** @brief Remove a final socket, release its multicast groups, queue and network.
+/** @brief Remove a final socket, release multicast, data/error queues and network.
  * @param file Owned description under the execution lock.
  */
 void task_packet_release(struct task_file *file)
@@ -543,6 +630,7 @@ void task_packet_release(struct task_file *file)
         if (s->groups[i].used)
             (void)net_ipv6_multicast_change(s->net_ns, &s->groups[i].address, s->groups[i].ifindex, -1);
     while (s->head) { struct packet_message *m = s->head; s->head = m->next; kernel_free(m); }
+    packet_errors_clear(s);
     while (s->memberships) {
         struct packet_membership *m = s->memberships;
         s->memberships = m->next;
@@ -607,6 +695,10 @@ static int packet6_option(struct packet_socket *s, bool set, uint32_t level, uin
         case IPV6_MULTICAST_IF: if (value < 0 || (value && !net_interface_exists(s->net_ns, (uint32_t)value))) return -LINUX_ENODEV; s->multicast_if = (uint32_t)value; break;
         case IPV6_MULTICAST_LOOP: if (value != 0 && value != 1) return -LINUX_EINVAL; s->multicast_loop = value != 0; break;
         case IPV6_RECVPKTINFO: s->recv_pktinfo = value != 0; break;
+        case IPV6_RECVERR:
+            s->recv_error = value != 0;
+            if (!value) packet_errors_clear(s);
+            break;
         case IPV6_RECVHOPLIMIT: s->recv_hoplimit = value != 0; break;
         case IPV6_2292HOPLIMIT: s->recv_old_hoplimit = value != 0; break;
         case IPV6_DONTFRAG: s->dont_fragment = value != 0; break;
@@ -624,6 +716,7 @@ static int packet6_option(struct packet_socket *s, bool set, uint32_t level, uin
     case IPV6_MULTICAST_IF: value = (int)s->multicast_if; break;
     case IPV6_MULTICAST_LOOP: value = s->multicast_loop; break;
     case IPV6_RECVPKTINFO: value = s->recv_pktinfo; break;
+    case IPV6_RECVERR: value = s->recv_error; break;
     case IPV6_RECVHOPLIMIT: value = s->recv_hoplimit; break;
     case IPV6_2292HOPLIMIT: value = s->recv_old_hoplimit; break;
     case IPV6_DONTFRAG: value = s->dont_fragment; break;
@@ -937,6 +1030,8 @@ void net_ipv6_socket_extended_error_on(struct net_namespace *ns, uint32_t ifinde
     const struct sockaddr_storage *offender)
 {
     if (!packet || !error || !error->ee_errno || length < 40 || packet[0] >> 4 != 6) return;
+    uint32_t total = 40u + ((uint32_t)packet[4] << 8) + packet[5];
+    if (length > total) length = total;
     struct in6_addr source, destination;
     __builtin_memcpy(&source, packet + 8, 16); __builtin_memcpy(&destination, packet + 24, 16);
     uint8_t protocol = packet[6];
@@ -955,7 +1050,22 @@ void net_ipv6_socket_extended_error_on(struct net_namespace *ns, uint32_t ifinde
                          (s->remote_scope6 && s->remote_scope6 != ifindex))) ||
             (!packet6_any(&s->local6) && __builtin_memcmp(&s->local6, &source, sizeof(source))) ||
             (s->connected6 && __builtin_memcmp(&s->remote6, &destination, sizeof(destination)))) continue;
+        if (s->type == SOCK_DGRAM && (length < 48 || packet[40] != 128 || packet[41] ||
+            (((uint16_t)packet[44] << 8) | packet[45]) != s->ping_id)) continue;
         s->error = (int)error->ee_errno;
+        if (!s->recv_error || s->errors_queued == PACKET_QUEUE_LIMIT) continue;
+        uint32_t payload_length = length - 40;
+        struct packet_error *record = kernel_malloc(sizeof(*record) + payload_length);
+        if (!record) continue;
+        *record = (struct packet_error){.info.error = *error, .length = payload_length,
+            .destination = {.sin6_family = AF_INET6, .sin6_addr = destination,
+                .sin6_scope_id = net_ipv6_needs_scope_id(&destination) ? ifindex : 0}};
+        if (offender) record->info.offender = *offender;
+        if (payload_length) __builtin_memcpy(record->data, packet + 40, payload_length);
+        if (s->errors_tail) s->errors_tail->next = record;
+        else s->errors_head = record;
+        s->errors_tail = record;
+        ++s->errors_queued;
     }
     kernel_poll_readiness_notify();
 }

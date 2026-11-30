@@ -51,6 +51,55 @@ int proc_control_truncate(const char *name, uint64_t length);
 bool proc_control_immediate(const char *name);
 struct task;
 struct text_stream;
+/* Production always links network.o. Older standalone proc fixtures may omit it. */
+#ifdef RELIEFNT_PROC_NETWORK_IMPLEMENTATION
+#define PROC_NETWORK_LINKAGE
+#else
+#define PROC_NETWORK_LINKAGE __attribute__((weak))
+#endif
+/** @brief Identify supported network sysctl keys in the current network.
+ * @param name Nullable intrinsic key. @return File=1, directory=2, absent=0.
+ * Execution ownership pins the live interface registry. No references escape.
+ */
+int proc_network_kind(const char *name) PROC_NETWORK_LINKAGE;
+/** @brief Apply current-credential DAC and target-owner CAP_NET_ADMIN access.
+ * @param name Intrinsic key. @param task Borrowed caller. @param access FS_ACCESS mask.
+ * @return Zero, EACCES, or EOPNOTSUPP for unrelated nodes. No allocation.
+ */
+int proc_network_access(const char *name, const struct task *task, uint32_t access) PROC_NETWORK_LINKAGE;
+/** @brief Capture the current network and stable interface index for a control.
+ * @param name Intrinsic key. @param flags Sanitized open flags. @param out Owned capture.
+ * @return Zero or negative errno. Failure leaves no retained references.
+ */
+int proc_network_open(const char *name, uint32_t flags, void **out) PROC_NETWORK_LINKAGE;
+/** @brief Render a retained control using current credentials and live policy.
+ * @param value Borrowed capture. @param stream Validated output slice.
+ * @return Zero or negative errno. Interface removal returns ENODEV.
+ */
+int proc_network_read(void *value, struct text_stream *stream) PROC_NETWORK_LINKAGE;
+/** @brief Render a control in the caller's current network without retaining it.
+ * @param name Intrinsic key. @param stream Output slice. @return Zero or errno.
+ */
+int proc_network_emit(const char *name, struct text_stream *stream) PROC_NETWORK_LINKAGE;
+/** @brief Write a captured control after rechecking current target authority.
+ * @param value Borrowed capture. @param offset Byte position. @param buffer Input bytes.
+ * @param length Byte count. @param written Required actual output, zero on failure.
+ * @return Zero or negative errno. Nonzero offsets consume input without applying it.
+ * Execution ownership serializes protocol effects. VFS enforces mount read-only policy.
+ */
+int proc_network_write(void *value, uint64_t offset, const void *buffer,
+                        uint32_t length, uint32_t *written) PROC_NETWORK_LINKAGE;
+/** @brief Release an owned capture and its network reference under execution ownership.
+ * @param value Owned capture, nullable. No references survive final release.
+ */
+void proc_network_close(void *value) PROC_NETWORK_LINKAGE;
+/** @brief Enumerate current-network controls and interfaces with rewindable cookies.
+ * @param name Intrinsic directory key. @param offset In/out cookie. @param entry Output.
+ * @return Entry=1, EOF=0, or ENOTDIR. No allocation or ownership transfer.
+ */
+int proc_network_readdir(const char *name, uint64_t *offset,
+                          struct reliefos_dir_entry *entry) PROC_NETWORK_LINKAGE;
+#undef PROC_NETWORK_LINKAGE
 /* Standalone legacy proc fixtures omit optional producers. Production Kbuild
  * always links inotify.o and the fs/notify core; its definitions are strong. */
 #ifdef RELIEFNT_PROC_INOTIFY_IMPLEMENTATION
@@ -140,10 +189,16 @@ int proc_file_read(void *value,uint64_t offset,void *buffer,uint32_t capacity,ui
  * @param value Borrowed open capture. @param offset Required zero position.
  * @param buffer Validated bytes. @param length Byte count.
  * @param written Required actual output, cleared before validation.
- * @return Namespace status or EOPNOTSUPP for live stateless write fallback.
- * Execution ownership serializes publication and preserves both credentials.
+ * @return Captured namespace/network status or EOPNOTSUPP for other captures.
+ * proc_file_owns_write distinguishes terminal captured errors from stateless fallback.
+ * Execution ownership serializes publication and current credential checks.
  */
 int proc_file_write(void *value,uint64_t offset,const void *buffer,uint32_t length,uint32_t *written);
+/** @brief Test whether a capture owns every write result, including EOPNOTSUPP.
+ * @param value Borrowed optional open capture. @return True for namespace/network controls.
+ * Execution-owned, no allocation. Prevents fallback from retargeting a retained control.
+ */
+bool proc_file_owns_write(void *value);
 /** @brief Poll a captured mount view without retargeting its namespace.
  * @param value Borrowed open capture. @param events Requested poll bits.
  * @param consume Acknowledge a pending graph change when true.

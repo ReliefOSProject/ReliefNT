@@ -8,4 +8,12 @@ struct ifinfomsg { uint8_t ifi_family, __ifi_pad; uint16_t ifi_type; int32_t ifi
 #define IFLA_IFNAME 3
 #define IFLA_MTU 4
 #define IFLA_OPERSTATE 16
+#define IFLA_AF_SPEC 26
+#define IFLA_INET6_ADDR_GEN_MODE 8
+enum in6_addr_gen_mode {
+    IN6_ADDR_GEN_MODE_EUI64,
+    IN6_ADDR_GEN_MODE_NONE,
+    IN6_ADDR_GEN_MODE_STABLE_PRIVACY,
+    IN6_ADDR_GEN_MODE_RANDOM,
+};
 #endif

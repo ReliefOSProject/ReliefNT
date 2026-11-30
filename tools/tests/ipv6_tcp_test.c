@@ -250,6 +250,7 @@ static void test_tcp6_creating_network(bool mapped)
     }
     if (!mapped) {
         uint8_t quote[48] = {0x60};
+        net_put_u16(quote + 4, 20);
         quote[6] = IPV4_PROTO_TCP;
         memcpy(quote + 8, &loop6, 16);
         memcpy(quote + 24, &loop6, 16);

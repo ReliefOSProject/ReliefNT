@@ -2665,8 +2665,8 @@ static int udp_message_control(struct task_file *file, const struct msghdr *mess
  * UDP and packet ancillary output includes enabled realtime timestamps. Packet
  * sockets also expose enabled AUXDATA. All emitted control bytes are prepared
  * before dequeue, so output-memory failure preserves the queued datagram.
- * UDP MSG_ERRQUEUE returns the original destination, quoted payload and a native
- * extended-error control message. Internal receive probing preserves that queue.
+ * UDP and IPv6 raw/ping MSG_ERRQUEUE return the original destination, quoted
+ * payload and a native extended-error control. Internal probing preserves the queue.
  */
 static int64_t inet_message(struct task_file *file, uint64_t user_header,
                             struct msghdr message, uint32_t flags, bool receiving,
@@ -2678,8 +2678,9 @@ static int64_t inet_message(struct task_file *file, uint64_t user_header,
     bool netlink_pktinfo = receiving && netlink && task_netlink_pktinfo(file);
     bool udp = file->kind == TASK_FILE_KIND_UDP;
     bool datagram = udp || packet || netlink;
+    bool error_queue = udp || (packet && task_packet_address_size(file) == sizeof(struct sockaddr_in6));
     if (flags & ~(MSG_DONTWAIT | MSG_NOSIGNAL | MSG_PEEK | MSG_TRUNC | MSG_WAITALL | MSG_CMSG_CLOEXEC |
-                  (receiving && udp ? MSG_ERRQUEUE : 0)))
+                  (receiving && error_queue ? MSG_ERRQUEUE : 0)))
         return -LINUX_EOPNOTSUPP;
     struct net_udp_tx_info tx_info = {.ttl = -1, .hops = -1};
     if (!receiving && message.msg_controllen) {

@@ -5,11 +5,6 @@ __attribute__((noreturn)) void task_netlink_send(void) { __builtin_trap(); }
 __attribute__((noreturn)) void task_netlink_cancel_wait(void) { __builtin_trap(); }
 __attribute__((noreturn)) void task_netlink_passcred(void) { __builtin_trap(); }
 __attribute__((noreturn)) void task_netlink_pktinfo(void) { __builtin_trap(); }
-__attribute__((noreturn)) void task_packet_recv(void) { __builtin_trap(); }
-__attribute__((noreturn)) void task_packet_recv_ex(void) { __builtin_trap(); }
-__attribute__((noreturn)) void task_packet_recv_staged(void) { __builtin_trap(); }
-__attribute__((noreturn)) void task_packet_send(void) { __builtin_trap(); }
-__attribute__((noreturn)) void task_packet_address_size(void) { __builtin_trap(); }
 __attribute__((noreturn)) void net_socket_available(void) { __builtin_trap(); }
 __attribute__((noreturn)) void net_socket_poll_fd(void) { __builtin_trap(); }
 __attribute__((noreturn)) void net_socket_recv(void) { __builtin_trap(); }

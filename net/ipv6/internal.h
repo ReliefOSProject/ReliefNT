@@ -13,6 +13,8 @@
 #define IPV6_REASM_MAX 4u
 #define IPV6_PMTU_MAX 8u
 
+#define IPV6_CONTROL_DEFAULTS { [NET_IPV6_ACCEPT_RA] = 1, [NET_IPV6_HOP_LIMIT] = 64 }
+
 struct ipv6_address_slot {
     struct net_ipv6_address value;
     uint64_t dad_at;
@@ -66,6 +68,7 @@ struct ipv6_link {
     uint64_t reachable_ms, reachable_refresh, rs_at, mld_v1_until;
     uint8_t rs_sent;
     bool up;
+    int controls[NET_IPV6_CONTROL_COUNT];
 };
 /** @brief Protocol tables and deferred work owned by one network namespace.
  * Execution ownership serializes the borrowed namespace and maintenance links.
@@ -82,6 +85,8 @@ struct net_ipv6_state {
     struct ipv6_reassembly reassembly[IPV6_REASM_MAX];
     struct ipv6_pmtu pmtu[IPV6_PMTU_MAX];
     struct ipv6_link *links;
+    int all_controls[NET_IPV6_CONTROL_COUNT];
+    int default_controls[NET_IPV6_CONTROL_COUNT];
     uint64_t error_at;
     uint32_t frag_id;
     uint8_t error_count;

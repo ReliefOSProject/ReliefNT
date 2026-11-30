@@ -811,6 +811,148 @@ static void test_namespace_addresses(void)
 }
 #endif
 
+#ifndef IPV6_NO_IMPLEMENTATION
+/** @brief Exercise namespace-local host controls against real IPv6 packet processing. */
+static void test_ipv6_host_controls(void)
+{
+    now_ms = 0;
+    sent_count = 0;
+    random_word = 0;
+    first_nic = true;
+    second_nic = false;
+    extra_nics = 0;
+    nic_ready = true;
+    net_interface_up = true;
+    net_ipv6_init();
+    int value;
+    assert(!net_ipv6_control_get(NULL, 2, NET_IPV6_HOP_LIMIT, &value) && value == 64);
+    assert(net_ipv6_control_set(NULL, 2, NET_IPV6_HOP_LIMIT, 0) == -LINUX_EINVAL);
+    assert(net_ipv6_control_set(NULL, 2, NET_IPV6_HOP_LIMIT, 256) == -LINUX_EINVAL);
+    assert(!net_ipv6_control_set(NULL, 2, NET_IPV6_HOP_LIMIT, 37));
+    assert(!net_ipv6_control_set(NULL, NET_IPV6_CONF_DEFAULT, NET_IPV6_HOP_LIMIT, 42));
+    assert(!net_ipv6_control_get(NULL, 2, NET_IPV6_HOP_LIMIT, &value) && value == 37);
+    second_nic = true;
+    assert(!net_ipv6_link_changed_on(NULL, second_index, true));
+    assert(!net_ipv6_control_get(NULL, second_index, NET_IPV6_HOP_LIMIT, &value) && value == 42);
+    assert(!net_ipv6_control_set(NULL, NET_IPV6_CONF_ALL, NET_IPV6_HOP_LIMIT, 55));
+    assert(!net_ipv6_control_get(NULL, second_index, NET_IPV6_HOP_LIMIT, &value) && value == 42);
+    net_ipv6_poll();
+    now_ms = 1000;
+    net_ipv6_poll();
+    struct in6_addr group = {.s6_addr = {0xff, 2, [15] = 1}};
+    struct in6_addr router = {.s6_addr = {0xfe, 0x80, [15] = 0x42}};
+    struct net_ipv6_path path;
+    assert(!net_ipv6_route(NULL, &group, 2, NULL, &path));
+    uint8_t message[8] = {0};
+    assert(net_ipv6_output(NULL, &path, 253, message, sizeof(message), -1, 0, false, false) == 8);
+    assert(sent[sent_count - 1][21] == 37);
+
+    uint8_t ra[48] = {134, 0, 0, 0, 99, 0, 0, 30};
+    ra[16] = 3; ra[17] = 4; ra[18] = 64; ra[19] = 0xc0;
+    net_put_u32(ra + 20, 86400);
+    net_put_u32(ra + 24, 3600);
+    ra[32] = 0x20; ra[33] = 1; ra[34] = 0x0d; ra[35] = 0xb8;
+    net_put_u16(ra + 2, net_ipv6_checksum(&router, &group, 58, ra, sizeof(ra)));
+    uint8_t frame[256];
+    uint32_t length = packet(frame, &router, &group, 58, 255, ra, sizeof(ra));
+    assert(!net_ipv6_control_set(NULL, 2, NET_IPV6_ACCEPT_RA, 0));
+    uint32_t addresses = net_ipv6_addresses(NULL, NULL, 0);
+    uint32_t routes = net_ipv6_routes(NULL, NULL, 0);
+    unsigned raw = raw_count;
+    net_ipv6_input_on(NULL, 2, frame, length);
+    assert(raw_count == raw + 1);
+    assert(net_ipv6_addresses(NULL, NULL, 0) == addresses);
+    assert(net_ipv6_routes(NULL, NULL, 0) == routes);
+    assert(!net_ipv6_control_get(NULL, 2, NET_IPV6_HOP_LIMIT, &value) && value == 37);
+    assert(!net_ipv6_control_set(NULL, 2, NET_IPV6_ACCEPT_RA, 2));
+    net_ipv6_input_on(NULL, 2, frame, length);
+    assert(net_ipv6_addresses(NULL, NULL, 0) == addresses + 1);
+    assert(!net_ipv6_control_get(NULL, 2, NET_IPV6_HOP_LIMIT, &value) && value == 99);
+
+    assert(!net_ipv6_control_set(NULL, 2, NET_IPV6_DISABLE, 1));
+    struct net_ipv6_address entries[16];
+    uint32_t count = net_ipv6_addresses(NULL, entries, 16);
+    for (uint32_t i = 0; i < count; ++i) assert(entries[i].ifindex != 2);
+    struct net_ipv6_address manual = {.address = router, .ifindex = 2, .prefix_length = 64,
+        .flags = NET_IPV6_ADDR_NODAD, .preferred_until = UINT64_MAX, .valid_until = UINT64_MAX};
+    assert(net_ipv6_address_update(NULL, &manual, false) == -LINUX_EACCES);
+    raw = raw_count;
+    net_ipv6_input_on(NULL, 2, frame, length);
+    assert(raw_count == raw);
+    now_ms += 10000;
+    net_ipv6_poll();
+    count = net_ipv6_addresses(NULL, entries, 16);
+    for (uint32_t i = 0; i < count; ++i) assert(entries[i].ifindex != 2);
+    assert(!net_ipv6_control_set(NULL, 2, NET_IPV6_ADDR_GEN_MODE, 1));
+    assert(!net_ipv6_control_set(NULL, 2, NET_IPV6_DISABLE, 0));
+    count = net_ipv6_addresses(NULL, entries, 16);
+    for (uint32_t i = 0; i < count; ++i) assert(entries[i].ifindex != 2);
+    assert(!net_ipv6_control_set(NULL, 2, NET_IPV6_ADDR_GEN_MODE, 0));
+    assert(net_ipv6_addresses(NULL, NULL, 0) == count + 1);
+    assert(net_ipv6_control_set(NULL, 2, NET_IPV6_ADDR_GEN_MODE, 2) == -LINUX_EOPNOTSUPP);
+    assert(net_ipv6_control_set(NULL, 2, NET_IPV6_USE_TEMPADDR, 1) == -LINUX_EOPNOTSUPP);
+    assert(!net_ipv6_control_set(NULL, 2, NET_IPV6_USE_TEMPADDR, -1));
+    assert(!net_ipv6_control_set(NULL, NET_IPV6_CONF_ALL, NET_IPV6_DISABLE, 1));
+    assert(!net_ipv6_addresses(NULL, NULL, 0) && !net_ipv6_routes(NULL, NULL, 0));
+    assert(!net_ipv6_control_get(NULL, NET_IPV6_CONF_DEFAULT, NET_IPV6_DISABLE, &value) && value == 1);
+    assert(!net_ipv6_control_set(NULL, NET_IPV6_CONF_ALL, NET_IPV6_DISABLE, 0));
+
+    struct net_namespace *isolated = NULL;
+    assert(!net_namespace_create(NULL, &isolated) && isolated);
+    assert(!net_ipv6_control_get(isolated, NET_IPV6_CONF_DEFAULT, NET_IPV6_HOP_LIMIT, &value) && value == 64);
+    assert(!net_ipv6_control_set(isolated, 1, NET_IPV6_DISABLE, 1));
+    assert(!net_ipv6_control_get(NULL, 1, NET_IPV6_DISABLE, &value) && !value);
+    net_namespace_put(isolated);
+    net_ipv6_detached_on(NULL, second_index);
+    second_nic = false;
+    net_ipv6_init();
+    puts("PASS IPv6 host controls: packet effects, all/default, namespaces and unsupported modes");
+}
+
+/** @brief Preserve visible controls and protocol state on activation or allocation failure. */
+static void test_ipv6_control_failures(void)
+{
+    first_nic = true;
+    second_nic = false;
+    extra_nics = 0;
+    net_interface_up = true;
+    net_ipv6_init();
+    uint32_t addresses = net_ipv6_addresses(NULL, NULL, 0);
+    uint32_t routes = net_ipv6_routes(NULL, NULL, 0);
+    size_t before = live_allocations;
+    second_nic = true;
+    net_interface_up = false;
+    allocation_budget = 0;
+    assert(net_ipv6_control_set(NULL, NET_IPV6_CONF_DEFAULT, NET_IPV6_HOP_LIMIT, 33) == -LINUX_ENOMEM);
+    assert(live_allocations == before);
+    int value;
+    assert(!net_ipv6_control_get(NULL, NET_IPV6_CONF_DEFAULT, NET_IPV6_HOP_LIMIT, &value) && value == 64);
+    assert(!net_ipv6_control_get(NULL, second_index, NET_IPV6_HOP_LIMIT, &value) && value == 64);
+    assert(net_ipv6_addresses(NULL, NULL, 0) == addresses && net_ipv6_routes(NULL, NULL, 0) == routes);
+    allocation_budget = -1;
+    assert(!net_ipv6_control_set(NULL, NET_IPV6_CONF_DEFAULT, NET_IPV6_HOP_LIMIT, 33));
+    assert(!net_ipv6_control_get(NULL, second_index, NET_IPV6_HOP_LIMIT, &value) && value == 64);
+
+    assert(!net_ipv6_control_set(NULL, NET_IPV6_CONF_ALL, NET_IPV6_DISABLE, 1));
+    extra_nics = 17;
+    net_interface_up = true;
+    assert(net_ipv6_control_set(NULL, NET_IPV6_CONF_ALL, NET_IPV6_DISABLE, 0) == -LINUX_ENOBUFS);
+    assert(!net_ipv6_addresses(NULL, NULL, 0) && !net_ipv6_routes(NULL, NULL, 0));
+    assert(!net_ipv6_control_get(NULL, NET_IPV6_CONF_ALL, NET_IPV6_DISABLE, &value) && value == 1);
+    assert(!net_ipv6_control_get(NULL, NET_IPV6_CONF_DEFAULT, NET_IPV6_DISABLE, &value) && value == 1);
+    for (uint32_t index = net_interface_next(NULL, 0); index; index = net_interface_next(NULL, index))
+        assert(!net_ipv6_control_get(NULL, index, NET_IPV6_DISABLE, &value) && value == 1);
+    for (uint32_t index = 100; index < 117; ++index) net_ipv6_detached_on(NULL, index);
+    extra_nics = 0;
+    assert(!net_ipv6_control_set(NULL, NET_IPV6_CONF_ALL, NET_IPV6_DISABLE, 0));
+    assert(net_ipv6_addresses(NULL, NULL, 0) == 3);
+    net_ipv6_detached_on(NULL, second_index);
+    second_nic = false;
+    net_ipv6_init();
+    puts("PASS IPv6 control failure atomicity: down-link defaults, ENOMEM and all-enable capacity");
+}
+#endif
+
 /** @brief Exercise real host packet/state processing with deterministic NIC and time.
  * @return Zero on success. */
 int main(void)
@@ -1041,6 +1183,8 @@ int main(void)
     test_namespace_addresses();
     test_networkd_route_policy();
     test_networkd_nexthop_lifecycle();
+    test_ipv6_host_controls();
+    test_ipv6_control_failures();
     puts("PASS IPv6 protocol: loopback, DAD/NDP, checksums, fragments, RA/SLAAC, MLD and timer pump");
 #endif
     return 0;

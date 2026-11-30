@@ -192,8 +192,9 @@ static int pseudo_node_write(void *value,struct storage_node *node,uint64_t offs
  * @param state Borrowed capture. @param offset Byte position.
  * @param buffer Validated input bytes. @param length Byte count.
  * @param written Required output, cleared before dispatch.
- * @return Provider status; absent or unsupported captured writes fall back to
- * the live stateless provider. Execution-owned, without graph/module locks.
+ * @return Provider status. Captures identified by owns_write_open retain every
+ * result. Other absent or unsupported captures use the live stateless provider.
+ * Execution-owned, without graph/module locks.
  */
 static int pseudo_file_write(void *value,struct storage_node *node,void *state,
                               uint64_t offset,const void *buffer,uint32_t length,uint32_t *written)
@@ -203,7 +204,8 @@ static int pseudo_file_write(void *value,struct storage_node *node,void *state,
     if (state && context->provider->write_open) {
         if (!pseudo_key_find(context, node->entry_id)) return -EINVAL;
         int rc = context->provider->write_open(state, offset, buffer, length, written);
-        if (rc != -EOPNOTSUPP) return rc;
+        if (rc != -EOPNOTSUPP || (context->provider->owns_write_open &&
+            context->provider->owns_write_open(state))) return rc;
     }
     return pseudo_node_write(value, node, offset, buffer, length, written);
 }

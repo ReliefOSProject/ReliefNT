@@ -3,6 +3,7 @@
 #include "../internal.h"
 #include "internal.h"
 #include <reliefnt/net_ipv6.h>
+#include <reliefnt/netlink.h>
 #include <reliefnt/net_device.h>
 #include <reliefnt/net_interface.h>
 #include <reliefnt/net_nexthop.h>
@@ -46,9 +47,37 @@ static struct ipv6_link *ipv6_link(struct net_ipv6_state *state, uint32_t ifinde
     if(!create)return 0;
     struct ipv6_link *link=kernel_malloc(sizeof(*link));if(!link)return 0;
     net_memzero(link,sizeof(*link));link->ifindex=ifindex;
+    net_memcpy(link->controls, state->default_controls, sizeof(link->controls));
     link->mtu=IPV6_LINK_MTU;link->base_reachable_ms=30000;link->retrans_ms=1000;
     link->next=state->links;state->links=link;
     return link;
+}
+
+/** @copydoc net_ipv6_control_get */
+int net_ipv6_control_get(struct net_namespace *ns, uint32_t ifindex,
+                         enum net_ipv6_control control, int *value)
+{
+    if (!value || (unsigned)control >= NET_IPV6_CONTROL_COUNT) return -LINUX_EINVAL;
+    struct net_ipv6_state *state = net_ipv6_state_get(ns);
+    if (ifindex == NET_IPV6_CONF_ALL) *value = state->all_controls[control];
+    else if (ifindex == NET_IPV6_CONF_DEFAULT) *value = state->default_controls[control];
+    else {
+        if (!net_interface_exists(ns, ifindex)) return -LINUX_ENODEV;
+        struct ipv6_link *link = ipv6_link(state, ifindex, false);
+        *value = link ? link->controls[control] : state->default_controls[control];
+    }
+    return 0;
+}
+
+/** @brief Borrow a live interface's IPv6 control without allocating state.
+ * @param state Borrowed network state. @param ifindex Live interface index.
+ * @param control Internal validated selector. @return Current host policy.
+ */
+static int ipv6_control(struct net_ipv6_state *state, uint32_t ifindex,
+                        enum net_ipv6_control control)
+{
+    struct ipv6_link *link = ipv6_link(state, ifindex, false);
+    return link ? link->controls[control] : state->default_controls[control];
 }
 /** @brief Select the historical default NIC, including in legacy white-box fixtures.
  * @param state Borrowed protocol owner under network execution ownership.
@@ -238,6 +267,7 @@ int net_ipv6_route_update(struct net_namespace *ns, const struct net_ipv6_route 
     struct net_ipv6_state *state = net_ipv6_state_get(ns);
     if(!route || route->prefix_length>128 || !net_interface_exists(state->net_ns, route->ifindex) ||
        ipv6_multicast(&route->gateway) || route->preference==2 || route->preference>3)return -LINUX_EINVAL;
+    if (!remove && ipv6_control(state, route->ifindex, NET_IPV6_DISABLE)) return -LINUX_EACCES;
     if(!remove && !ipv6_unspecified(&route->preferred_source) &&
        !ipv6_find_address(state,&route->preferred_source,0))return -LINUX_EADDRNOTAVAIL;
     struct net_ipv6_route normalized=*route;ipv6_mask(&normalized.destination,normalized.prefix_length);
@@ -326,6 +356,7 @@ static int ipv6_address_set(struct net_ipv6_state *state, const struct net_ipv6_
     if(!address || address->prefix_length>128 || !net_interface_exists(state->net_ns, address->ifindex) ||
        ipv6_multicast(&address->address) || ipv6_unspecified(&address->address) ||
        address->preferred_until>address->valid_until)return -LINUX_EINVAL;
+    if (!remove && ipv6_control(state, address->ifindex, NET_IPV6_DISABLE)) return -LINUX_EACCES;
     struct ipv6_address_slot *slot=ipv6_find_address(state,&address->address,address->ifindex);
     if(remove){if(!slot)return -LINUX_EADDRNOTAVAIL;
         if(slot->value.ifindex==1 && ipv6_equal(&slot->value.address,&ipv6_loop))return -LINUX_EPERM;
@@ -542,7 +573,7 @@ static int ipv6_transmit(struct net_ipv6_state *state, const struct net_ipv6_pat
     if(!link || !link->up)return -LINUX_ENETDOWN;
     uint32_t mtu=path->mtu;if(mtu>link->mtu)mtu=link->mtu;
     if(mtu<IPV6_MIN_MTU)mtu=IPV6_MIN_MTU;
-    uint8_t hop=(uint8_t)(hops<0?64:hops);
+    uint8_t hop=(uint8_t)(hops<0?link->controls[NET_IPV6_HOP_LIMIT]:hops);
     if(length+40<=mtu){int rc=ipv6_send_frame(state,path->ifindex,mac,&path->source,&path->destination,protocol,hop,flowinfo,data,length);
         return rc<0?rc:(int)length;}
     if(dont_fragment)return -LINUX_EMSGSIZE;
@@ -586,6 +617,7 @@ int net_ipv6_output(struct net_namespace *ns, const struct net_ipv6_path *path,u
     if(!path || (!data && length) || hops < -1 || hops>255 ||
        !net_interface_exists(state->net_ns, path->ifindex))return -LINUX_EINVAL;
     if(!net_interface_is_ready(ns, path->ifindex))return -LINUX_ENETDOWN;
+    if (ipv6_control(state, path->ifindex, NET_IPV6_DISABLE)) return -LINUX_ENETDOWN;
     struct ipv6_link *link=path->ifindex==1?0:ipv6_link(state,path->ifindex,false);
     if(path->ifindex!=1 && (!link || !link->up || !net_interface_is_ready(state->net_ns, path->ifindex)))return -LINUX_ENETDOWN;
     if(dont_fragment && length+40>path->mtu)return -LINUX_EMSGSIZE;
@@ -759,10 +791,11 @@ static void ipv6_slaac(struct net_ipv6_state *state, uint32_t ifindex,const uint
 static void ipv6_router_advertisement(struct net_ipv6_state *state, uint32_t ifindex,const struct in6_addr *source,const uint8_t *icmp,uint32_t length)
 {
     struct ipv6_link *link=ipv6_link(state,ifindex,false);
-    if(!link || !ipv6_linklocal(source) || length<16 || icmp[1])return;
+    if(!link || !link->controls[NET_IPV6_ACCEPT_RA] || !ipv6_linklocal(source) || length<16 || icmp[1])return;
     /* Validate the entire option sequence before applying any changes. */
     for(uint32_t off=16;off<length;){if(length-off<2 || !icmp[off+1])return;
         uint32_t n=(uint32_t)icmp[off+1]*8u;if(n>length-off)return;off+=n;}
+    if (icmp[4]) link->controls[NET_IPV6_HOP_LIMIT] = icmp[4];
     uint32_t reachable=net_get_u32(icmp+8),retrans=net_get_u32(icmp+12);
     if(reachable && reachable!=link->base_reachable_ms){link->base_reachable_ms=reachable;ipv6_refresh_reachable(link);}
     if(retrans)link->retrans_ms=retrans;
@@ -1060,6 +1093,7 @@ static void ipv6_mld_query(struct net_ipv6_state *state, uint32_t ifindex,const 
  * @param mac Ethernet source or NULL. @param reassembled True for a reconstructed packet. */
 static void ipv6_receive_ip(struct net_ipv6_state *state, const uint8_t *ip,uint32_t length,uint32_t ifindex,const uint8_t *mac,bool reassembled)
 {
+    if (ipv6_control(state, ifindex, NET_IPV6_DISABLE)) return;
     if(length<40 || ip[0]>>4!=6)return;
     uint32_t total=40u+net_get_u16(ip+4);if(total>length)return;
     struct in6_addr src,dst;net_memcpy(src.s6_addr,ip+8,16);net_memcpy(dst.s6_addr,ip+24,16);
@@ -1197,38 +1231,197 @@ static int ipv6_loopback_up(struct net_ipv6_state *state)
     return net_ipv6_route_update(state->net_ns, &route, false);
 }
 
+/** @brief Build the EUI64 link-local address for one Ethernet interface.
+ * @param ifindex Live Ethernet index. @return Copied permanent address with DAD.
+ */
+static struct net_ipv6_address ipv6_link_local(uint32_t ifindex)
+{
+    const uint8_t *mac = netdev_mac(ifindex);
+    struct net_ipv6_address address = {.address = {.s6_addr = {0xfe, 0x80}},
+        .ifindex = ifindex, .prefix_length = 64, .flags = NET_IPV6_ADDR_PERMANENT,
+        .preferred_until = IPV6_FOREVER, .valid_until = IPV6_FOREVER};
+    uint8_t *bytes = address.address.s6_addr;
+    bytes[8] = mac[0] ^ 2; bytes[9] = mac[1]; bytes[10] = mac[2];
+    bytes[11] = 0xff; bytes[12] = 0xfe;
+    bytes[13] = mac[3]; bytes[14] = mac[4]; bytes[15] = mac[5];
+    return address;
+}
+
+/** @brief Accumulate capacity needed to activate one interface without mutation.
+ * @param state Borrowed network. @param ifindex Live interface.
+ * @param mode Candidate address-generation mode. @param needed Three in/out counts
+ * for addresses, routes and multicast groups. Existing matching entries are reused.
+ */
+static void ipv6_activation_needs(struct net_ipv6_state *state, uint32_t ifindex,
+                                  int mode, uint32_t needed[3])
+{
+    bool loopback = ifindex == NET_IPV6_IF_LOOPBACK;
+    if (!loopback && mode == 1) return;
+    struct net_ipv6_address address = loopback ?
+        (struct net_ipv6_address){.address = ipv6_loop, .prefix_length = 128} :
+        ipv6_link_local(ifindex);
+    if (!ipv6_find_address(state, &address.address, ifindex)) {
+        ++needed[0];
+        struct in6_addr group;
+        ipv6_solicited(&group, &address.address);
+        if (!loopback && !ipv6_find_group(state, &group, ifindex)) ++needed[2];
+    }
+    struct in6_addr prefix = address.address;
+    ipv6_mask(&prefix, address.prefix_length);
+    for (uint32_t i = 0; i < IPV6_ROUTE_MAX; ++i) {
+        struct net_ipv6_route *route = &state->routes[i].value;
+        if (state->routes[i].used && route->ifindex == ifindex &&
+            route->prefix_length == address.prefix_length &&
+            route->metric == (loopback ? 0u : 256u) && !route->nexthop_id &&
+            ipv6_equal(&route->destination, &prefix) && ipv6_unspecified(&route->gateway)) return;
+    }
+    ++needed[1];
+}
+
+/** @brief Check a complete activation batch before changing controls or tables.
+ * @param state Borrowed network. @param needed Address, route and group counts.
+ * @return Zero or ENOBUFS. Requires network execution ownership.
+ */
+static int ipv6_activation_capacity(struct net_ipv6_state *state, const uint32_t needed[3])
+{
+    uint32_t available[3] = {0};
+    for (uint32_t i = 0; i < IPV6_ADDR_MAX; ++i) available[0] += !state->addresses[i].used;
+    for (uint32_t i = 0; i < IPV6_ROUTE_MAX; ++i) available[1] += !state->routes[i].used;
+    for (uint32_t i = 0; i < IPV6_GROUP_MAX; ++i) available[2] += !state->groups[i].used;
+    for (unsigned i = 0; i < 3; ++i)
+        if (needed[i] > available[i]) return -LINUX_ENOBUFS;
+    return 0;
+}
+
+/** @brief Publish an automatic link-local address after activation preflight.
+ * @param state Borrowed network. @param link Live enabled Ethernet link.
+ * @return Zero or a protocol error. Preserves existing address metadata.
+ */
+static int ipv6_configure_link_local(struct net_ipv6_state *state, struct ipv6_link *link)
+{
+    if (link->controls[NET_IPV6_ADDR_GEN_MODE] == 1) return 0;
+    struct net_ipv6_address address = ipv6_link_local(link->ifindex);
+    if (ipv6_find_address(state, &address.address, link->ifindex)) return 0;
+    return net_ipv6_address_update(state->net_ns, &address, false);
+}
+
 /** @brief Apply administrative/carrier state to this network's loopback or Ethernet link.
  * @param ns Borrowed network, NULL for the permanent initial network.
  * @param ifindex Stable index in this network. @param up New administrative state.
- * @return Zero or negative errno, leaving loopback tables intact on capacity failure.
+ * @return Zero or negative errno. Disabled IPv6 remains down. Loopback capacity
+ * failure preserves its tables. Ethernet remains usable for manually assigned
+ * addresses when the bounded automatic-address tables are full.
  */
 int net_ipv6_link_changed_on(struct net_namespace *ns, uint32_t ifindex,bool up)
 {
     struct net_ipv6_state *state = net_ipv6_state_get(ns);
     if(!state->initialized)return 0;
     if(!net_interface_exists(state->net_ns, ifindex))return -LINUX_ENODEV;
-    if (ifindex == NET_IPV6_IF_LOOPBACK) {
-        if (up) return ipv6_loopback_up(state);
-        ipv6_clear_link_state(state, ifindex);
-        return 0;
-    }
-    bool enabled=up && netdev_is_ready(ifindex);
+    bool enabled=up && (ifindex == NET_IPV6_IF_LOOPBACK || netdev_is_ready(ifindex));
     struct ipv6_link *link=ipv6_link(state,ifindex,enabled);
     if(!link)return enabled?-LINUX_ENOMEM:0;
+    enabled = enabled && !link->controls[NET_IPV6_DISABLE];
     if(enabled==link->up)return 0;
-    link->up=enabled;
-    if(!enabled){ipv6_clear_link_state(state,ifindex);return 0;}
+    if(!enabled){link->up=false;ipv6_clear_link_state(state,ifindex);return 0;}
+    uint32_t needed[3] = {0};
+    ipv6_activation_needs(state, ifindex, link->controls[NET_IPV6_ADDR_GEN_MODE], needed);
+    int rc = ipv6_activation_capacity(state, needed);
+    if (ifindex == NET_IPV6_IF_LOOPBACK) {
+        if (rc) return rc;
+        rc = ipv6_loopback_up(state);
+        if (!rc) link->up = true;
+        return rc;
+    }
     link->mtu=IPV6_LINK_MTU;link->rng_state=0;link->mld_v1_until=0;
     ipv6_reset_timing(link);
-    const uint8_t *mac=netdev_mac(ifindex);struct net_ipv6_address a={0};a.address.s6_addr[0]=0xfe;a.address.s6_addr[1]=0x80;
-    a.address.s6_addr[8]=mac[0]^2;a.address.s6_addr[9]=mac[1];a.address.s6_addr[10]=mac[2];
-    a.address.s6_addr[11]=0xff;a.address.s6_addr[12]=0xfe;a.address.s6_addr[13]=mac[3];
-    a.address.s6_addr[14]=mac[4];a.address.s6_addr[15]=mac[5];a.ifindex=ifindex;a.prefix_length=64;
-    a.flags=NET_IPV6_ADDR_PERMANENT;a.preferred_until=a.valid_until=IPV6_FOREVER;
-    (void)net_ipv6_address_update(state->net_ns, &a,false);
-    struct in6_addr prefix={.s6_addr={0xfe,0x80}};
-    ipv6_auto_route(state,ifindex,&prefix,64,&ipv6_zero,IPV6_FOREVER,256,false);
+    if (!rc) {
+        rc = ipv6_configure_link_local(state, link);
+        if (rc) return rc;
+    }
+    link->up = true;
     link->rs_at=IPV6_FOREVER;link->rs_sent=0;
+    return 0;
+}
+
+/** @brief Validate host control ranges and reject unimplemented privacy algorithms.
+ * @param control Valid selector. @param value Proposed signed value.
+ * @return Zero, EINVAL for invalid ranges, or EOPNOTSUPP for privacy modes.
+ */
+static int ipv6_control_validate(enum net_ipv6_control control, int value)
+{
+    switch (control) {
+    case NET_IPV6_DISABLE: return value < 0 || value > 1 ? -LINUX_EINVAL : 0;
+    case NET_IPV6_ACCEPT_RA: return value < 0 || value > 2 ? -LINUX_EINVAL : 0;
+    case NET_IPV6_HOP_LIMIT: return value < 1 || value > 255 ? -LINUX_EINVAL : 0;
+    case NET_IPV6_ADDR_GEN_MODE:
+        if (value < 0 || value > 3) return -LINUX_EINVAL;
+        return value > 1 ? -LINUX_EOPNOTSUPP : 0;
+    case NET_IPV6_USE_TEMPADDR: return value > 0 ? -LINUX_EOPNOTSUPP : 0;
+    default: return -LINUX_EINVAL;
+    }
+}
+
+/** @brief Determine whether a candidate control activates address configuration.
+ * @param link Borrowed link. @param control Valid selector. @param value New value.
+ * @return True when enabling IPv6 or EUI64 requires activation preflight.
+ */
+static bool ipv6_control_activates(const struct ipv6_link *link,
+                                   enum net_ipv6_control control, int value)
+{
+    return !value && link->controls[control] != value &&
+        (control == NET_IPV6_DISABLE ||
+         (control == NET_IPV6_ADDR_GEN_MODE && !link->controls[NET_IPV6_DISABLE]));
+}
+
+/** @copydoc net_ipv6_control_set */
+int net_ipv6_control_set(struct net_namespace *ns, uint32_t ifindex,
+                         enum net_ipv6_control control, int value)
+{
+    int rc = ipv6_control_validate(control, value);
+    if (rc) return rc;
+    struct net_ipv6_state *state = net_ipv6_state_get(ns);
+    bool all = ifindex == NET_IPV6_CONF_ALL;
+    bool defaults = ifindex == NET_IPV6_CONF_DEFAULT;
+    bool propagate = all && (control == NET_IPV6_DISABLE || control == NET_IPV6_ADDR_GEN_MODE);
+    if (all && !propagate) { state->all_controls[control] = value; return 0; }
+    if (!all && !defaults && !net_interface_exists(ns, ifindex)) return -LINUX_ENODEV;
+    if (propagate || defaults) {
+        /* Freeze old defaults for every existing interface, including down links. */
+        for (uint32_t index = net_interface_next(ns, 0); index; index = net_interface_next(ns, index))
+            if (!ipv6_link(state, index, true)) return -LINUX_ENOMEM;
+    } else if (!ipv6_link(state, ifindex, true)) return -LINUX_ENOMEM;
+    if (defaults) { state->default_controls[control] = value; return 0; }
+    uint32_t needed[3] = {0};
+    for (struct ipv6_link *link = state->links; link; link = link->next) {
+        if ((!propagate && link->ifindex != ifindex) || !state->initialized ||
+            !net_interface_is_ready(ns, link->ifindex) || !ipv6_control_activates(link, control, value)) continue;
+        int mode = control == NET_IPV6_ADDR_GEN_MODE ? value : link->controls[NET_IPV6_ADDR_GEN_MODE];
+        ipv6_activation_needs(state, link->ifindex, mode, needed);
+    }
+    rc = ipv6_activation_capacity(state, needed);
+    if (rc) return rc;
+    if (propagate) {
+        state->all_controls[control] = value;
+        state->default_controls[control] = value;
+    }
+    for (struct ipv6_link *link = state->links; link; link = link->next) {
+        if (!propagate && link->ifindex != ifindex) continue;
+        bool activate = ipv6_control_activates(link, control, value);
+        link->controls[control] = value;
+        if (!state->initialized) continue;
+        if (control == NET_IPV6_DISABLE && value) {
+            link->up = false;
+            ipv6_clear_link_state(state, link->ifindex);
+        } else if (activate && net_interface_is_ready(ns, link->ifindex)) {
+            if (!link->up) (void)net_ipv6_link_changed_on(ns, link->ifindex, true);
+            else if (link->ifindex != NET_IPV6_IF_LOOPBACK) (void)ipv6_configure_link_local(state, link);
+        }
+        if (control == NET_IPV6_ACCEPT_RA) {
+            link->rs_sent = 0;
+            link->rs_at = IPV6_FOREVER;
+        }
+    }
+    if (control == NET_IPV6_ADDR_GEN_MODE) netlink_network_changed(ns);
     return 0;
 }
 /** @copydoc net_ipv6_link_changed */
@@ -1256,7 +1449,7 @@ void net_ipv6_init(void)
     struct net_ipv6_state *state = net_ipv6_state_get(NULL);
     net_ipv6_state_reset(state);
     state->initialized = true;
-    if (net_interface_is_up(NULL, NET_IPV6_IF_LOOPBACK)) (void)ipv6_loopback_up(state);
+    if (net_interface_is_up(NULL, NET_IPV6_IF_LOOPBACK)) (void)net_ipv6_link_changed_on(NULL, NET_IPV6_IF_LOOPBACK, true);
     for(uint32_t i=netdev_next(0);i;i=netdev_next(i))(void)net_ipv6_link_changed_on(state->net_ns, i,net_interface_is_up(NULL, i));
 }
 /** @copydoc net_ipv6_maintenance_pending */
@@ -1284,7 +1477,7 @@ static void ipv6_loop_deliver(struct net_ipv6_state *state, struct ipv6_pending 
 {
     uint8_t *packet=kernel_malloc(40u+p->length);if(!packet){ipv6_pending_error(state,p,LINUX_ENOMEM);return;}
     net_memzero(packet,40);packet[0]=0x60;net_put_u16(packet+4,(uint16_t)p->length);packet[6]=p->protocol;
-    packet[7]=(uint8_t)(p->hops<0?64:p->hops);net_memcpy(packet+8,p->path.source.s6_addr,16);
+    packet[7]=(uint8_t)(p->hops<0?ipv6_control(state,p->path.ifindex,NET_IPV6_HOP_LIMIT):p->hops);net_memcpy(packet+8,p->path.source.s6_addr,16);
     net_memcpy(packet+24,p->path.destination.s6_addr,16);if(p->length)net_memcpy(packet+40,p->data,p->length);
     ipv6_receive_ip(state,packet,40u+p->length,p->path.ifindex,0,false);kernel_free(packet);
 }
@@ -1296,7 +1489,7 @@ static void ipv6_poll_state(struct net_ipv6_state *state)
     if(!state->initialized)return;
     for(uint32_t i=state->net_ns?0:netdev_next(0);i;i=netdev_next(i)){
         struct ipv6_link *link=ipv6_link(state,i,false);
-        bool up=net_interface_is_ready(state->net_ns, i);
+        bool up=net_interface_is_ready(state->net_ns, i) && !ipv6_control(state,i,NET_IPV6_DISABLE);
         if((link && link->up)!=up)(void)net_ipv6_link_changed_on(state->net_ns, i,up);
     }
     uint64_t now=time_uptime_ms();
@@ -1337,7 +1530,7 @@ static void ipv6_poll_state(struct net_ipv6_state *state)
     for(uint32_t i=0;i<IPV6_REASM_MAX;i++)if(state->reassembly[i].used && ipv6_expired(state->reassembly[i].deadline,now))
         ipv6_reassembly_expire(state,&state->reassembly[i]);
     for(struct ipv6_link *link=state->links;link;link=link->next){
-        if(!link->up)continue;
+        if(!link->up || !link->controls[NET_IPV6_ACCEPT_RA])continue;
         const struct in6_addr *source=ipv6_link_source(state,link->ifindex);
         if(source && !link->rs_sent && link->rs_at==IPV6_FOREVER)link->rs_at=now+ipv6_jitter(link,1000);
         if(source && link->rs_sent<3 && now>=link->rs_at && ipv6_send_rs(state,link->ifindex,source)>=0){

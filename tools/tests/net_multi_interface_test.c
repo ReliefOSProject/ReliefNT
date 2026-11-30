@@ -25,6 +25,14 @@ void netdev_get_info(uint32_t index, struct e1000_info *out)
     memcpy(out->mac, netdev_mac(index), 6);
 }
 int net_ipv6_link_changed_on(struct net_namespace *ns, uint32_t index, bool up) { (void)ns; (void)index; (void)up; return 0; }
+/** @brief Supply the default IPv6 policy for the interface-only netlink fixture. */
+int net_ipv6_control_get(struct net_namespace *ns, uint32_t index,
+                         enum net_ipv6_control control, int *value)
+{ (void)ns; (void)index; (void)control; *value = 0; return 0; }
+/** @brief Leave protocol policy to the dedicated IPv6 core fixture. */
+int net_ipv6_control_set(struct net_namespace *ns, uint32_t index,
+                         enum net_ipv6_control control, int value)
+{ (void)ns; (void)index; (void)control; (void)value; return 0; }
 uint64_t time_uptime_ms(void) { return 1000; }
 void kernel_poll_readiness_notify(void) { }
 uint32_t net_ipv6_addresses(struct net_namespace *ns, struct net_ipv6_address *out, uint32_t capacity)
@@ -47,6 +55,13 @@ int net_ipv6_address_update(struct net_namespace *ns, const struct net_ipv6_addr
 { (void)ns; (void)address; (void)remove; return 0; }
 int net_ipv6_route_update(struct net_namespace *ns, const struct net_ipv6_route *route, bool remove)
 { (void)ns; (void)route; (void)remove; return 0; }
+/** @brief Model the fixture's empty IPv6 route table during nexthop changes.
+ * @param ns Borrowed network. @param id Changed nexthop ID.
+ * @param value Nullable replacement. No protocol routes are retained here.
+ */
+void net_ipv6_nexthop_changed(struct net_namespace *ns, uint32_t id,
+                              const struct net_nexthop *value)
+{ (void)ns; (void)id; (void)value; }
 void net_arp_cache_clear_on(uint32_t index) { (void)index; }
 
 static int call(unsigned command, struct ifreq *req)

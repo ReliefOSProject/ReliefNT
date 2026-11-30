@@ -145,3 +145,42 @@ msgid ""
 "editor.org/rfc/rfc4007>`_"
 msgstr ""
 "`IPv6 スコープ付きアドレスアーキテクチャ、RFC 4007 <https://www.rfc-editor.org/rfc/rfc4007>`_"
+
+msgid "IPv6 host controls"
+msgstr "IPv6 ホスト制御"
+
+msgid "``/proc/sys/net/ipv6/conf/<all|default|interface>/`` 提供 ``disable_ipv6``、``accept_ra``、``hop_limit``、``addr_gen_mode`` 和 ``use_tempaddr``。配置和协议状态由网络空间持有。打开的文件保留目标网络和稳定 ifindex，接口改名或调用者切换网络后继续操作原目标，接口移除后返回 ``ENODEV``。"
+msgstr "``/proc/sys/net/ipv6/conf/<all|default|interface>/`` は ``disable_ipv6``、``accept_ra``、``hop_limit``、``addr_gen_mode``、``use_tempaddr`` を提供します。設定とプロトコル状態はネットワーク名前空間が所有します。開いたファイルは対象ネットワークと固定 ifindex を保持し、インターフェース名や呼び出し元ネットワークが変わっても元の対象を操作します。インターフェース削除後は ``ENODEV`` を返します。"
+
+msgid "控制文件为 0644，读取公开，写入按当前凭据检查全局 root 身份或目标网络 user owner 的 ``CAP_NET_ADMIN``，只读挂载仍拒绝写入。整数输入接受符号、十六进制、八进制及首尾 ASCII 空白，溢出和非法输入返回 ``EINVAL``。非零偏移写入消耗输入而不改变配置。"
+msgstr "制御ファイルのモードは 0644 で、読み取りは公開されています。書き込み時は現在の資格情報でグローバル root、または対象ネットワークの user owner における ``CAP_NET_ADMIN`` を確認します。読み取り専用マウントは書き込みを拒否します。整数入力は符号、16 進数、8 進数、前後の ASCII 空白を受け付け、オーバーフローや不正入力は ``EINVAL`` を返します。ゼロ以外のオフセットへの書き込みは入力を消費し、設定を維持します。"
+
+msgid "默认值为启用 IPv6、``accept_ra=1``、``hop_limit=64``、``addr_gen_mode=0`` 和 ``use_tempaddr=0``。修改 ``default`` 影响随后创建的接口，已有接口包括行政关闭的接口保留原值。写入 ``all/disable_ipv6`` 或 ``all/addr_gen_mode`` 同时更新默认值和现存接口，其他 ``all`` 控制保留独立值。"
+msgstr "既定では IPv6 が有効で、``accept_ra=1``、``hop_limit=64``、``addr_gen_mode=0``、``use_tempaddr=0`` です。``default`` の変更は以後作成するインターフェースに適用します。管理上停止したものを含む既存インターフェースは元の値を保持します。``all/disable_ipv6`` または ``all/addr_gen_mode`` への書き込みは既定値と既存インターフェースを同時に更新します。他の ``all`` 制御は独立した値を保持します。"
+
+msgid "``disable_ipv6`` 接受 0 和 1，禁用时清理链路 IPv6 状态并停止收发。重新启用时按链路配置恢复自动地址。``accept_ra`` 接受 0、1 和 2，0 停止内核 RA 处理和 RS，1 与 2 启用当前主机模式的 RA 处理。官方 networkd 将该值设为 0 后，通过自己的发现协议处理 RA。``hop_limit`` 接受 1 至 255，供未指定跳数的实际发包使用，内核接收的有效 RA 可以更新该值。"
+msgstr "``disable_ipv6`` は 0 と 1 を受け付け、無効化時はリンクの IPv6 状態を消去して送受信を停止します。再有効化時はリンク設定に従って自動アドレスを復元します。``accept_ra`` は 0、1、2 を受け付け、0 はカーネルの RA 処理と RS を停止し、1 と 2 は現在のホストモードの RA 処理を有効にします。公式 networkd はこの値を 0 に設定し、独自の探索プロトコルで RA を処理します。``hop_limit`` は 1 から 255 を受け付け、指定のない実際の送信パケットに使います。カーネルが受信した有効な RA はこの値を更新できます。"
+
+msgid "``addr_gen_mode`` 支持 EUI64 模式 0 和关闭自动链路本地地址的模式 1，切换为 1 保留已有地址。模式 2、3 和正数 ``use_tempaddr`` 返回 ``EOPNOTSUPP``，稳定隐私地址和临时地址生成仍待实现。``RTM_SETLINK`` 和 ``RTM_NEWLINK`` 接受 ``IFLA_AF_SPEC`` 下的 ``AF_INET6/IFLA_INET6_ADDR_GEN_MODE``，查询和链路通知回报实际模式，嵌套属性允许 ``NLA_F_NESTED`` 标记。"
+msgstr "``addr_gen_mode`` は EUI64 モード 0 と、自動リンクローカルアドレスを無効にするモード 1 に対応します。1 への変更時も既存アドレスを保持します。モード 2、3 と正の ``use_tempaddr`` は ``EOPNOTSUPP`` を返します。安定プライバシーアドレスと一時アドレスの生成は実装予定です。``RTM_SETLINK`` と ``RTM_NEWLINK`` は ``IFLA_AF_SPEC`` 内の ``AF_INET6/IFLA_INET6_ADDR_GEN_MODE`` を受け付けます。照会とリンク通知は実際のモードを返し、ネスト属性は ``NLA_F_NESTED`` を受け付けます。"
+
+msgid "启用控制先检查地址、路由和多播容量，再更新配置及协议表。分配或容量失败保留可见配置和协议状态，可在资源释放后重试。普通 Ethernet 链路在自动地址表耗尽时仍可用于手动地址配置。IPv4 次地址提升控制 ``promote_secondaries`` 仍待接入。"
+msgstr "有効化制御は設定とプロトコルテーブルを更新する前にアドレス、経路、マルチキャストの容量を確認します。割り当てや容量の失敗時は可視設定とプロトコル状態を保持し、資源解放後に再試行できます。通常の Ethernet リンクは自動アドレステーブルが満杯でも手動アドレスに利用できます。IPv4 の ``promote_secondaries`` による副アドレス昇格は実装予定です。"
+
+msgid "``tools/test_ipv6_protocol.py`` 覆盖控制值、协议副作用、默认继承、网络隔离和容量失败重试。``tools/test_ipv6_control.py`` 覆盖 networkd 嵌套地址生成属性、查询及权限。``tools/test_procfs.py`` 覆盖控制文件的 VFS 生命周期、当前凭据、解析、只读挂载、改名、移除和内存失败。"
+msgstr "``tools/test_ipv6_protocol.py`` は制御値、プロトコルへの効果、既定値の継承、ネットワーク分離、容量不足後の再試行を検証します。``tools/test_ipv6_control.py`` は networkd のネストしたアドレス生成属性、照会、権限を検証します。``tools/test_procfs.py`` は制御ファイルの VFS ライフサイクル、現在の資格情報、解析、読み取り専用マウント、改名、削除、メモリー割り当て失敗を検証します。"
+
+msgid "IPv6 raw and ping errors"
+msgstr "IPv6 raw と ping のエラー"
+
+msgid "IPv6 raw socket 和 ICMPv6 ping socket 支持 ``IPV6_RECVERR``，每个 socket 独立保存最多 32 条扩展错误。错误记录持有被引用报文的上层载荷、原目标地址、``sock_extended_err`` 和产生错误的节点地址，按创建网络、接口、作用域、本地地址及连接目标匹配。ping socket 还校验 Echo Request 类型、code 和 identifier。"
+msgstr "IPv6 raw socket と ICMPv6 ping socket は ``IPV6_RECVERR`` に対応し、socket ごとに最大 32 件の拡張エラーを保持します。各レコードは引用パケットの上位層ペイロード、元の宛先、``sock_extended_err`` とエラー発生元アドレスを所有します。作成元ネットワーク、インターフェース、スコープ、ローカルアドレスと接続先で照合し、ping socket は Echo Request の型、code と identifier も検証します。"
+
+msgid "``recvmsg(MSG_ERRQUEUE)`` 返回扩展错误控制消息，``recvfrom(MSG_ERRQUEUE)`` 返回载荷和原目标地址。外部 ``MSG_PEEK`` 仍消费一条错误，空错误队列返回 ``EAGAIN``。内部换页探测保留记录，输出内存准备成功后才消费。普通收包队列独立保留。``SO_ERROR`` 清除待报告 errno 后，未读扩展错误仍产生 ``POLLERR``。"
+msgstr "``recvmsg(MSG_ERRQUEUE)`` は拡張エラー制御メッセージを返し、``recvfrom(MSG_ERRQUEUE)`` はペイロードと元の宛先を返します。外部の ``MSG_PEEK`` でもエラーを 1 件消費し、空のエラーキューは ``EAGAIN`` を返します。内部のスワップ用プローブは出力メモリの準備が成功するまでレコードを保持します。通常の受信キューは独立して保持されます。``SO_ERROR`` が保留中の errno を消去しても、未読の拡張エラーは ``POLLERR`` を通知します。"
+
+msgid "关闭 ``IPV6_RECVERR`` 清理扩展错误队列并保留待报告 errno。队列满或分配失败保留已有记录及待报告错误，最后关闭 socket 时释放全部队列和网络引用。"
+msgstr "``IPV6_RECVERR`` を無効にすると拡張エラーキューを解放し、保留中の errno を保持します。キューの満杯や割り当て失敗時も既存レコードと保留中のエラーを保持し、socket の最終クローズで全キューとネットワーク参照を解放します。"
+
+msgid "``tools/test_ipv6_transport.py`` 使用实际 raw/ping 实现验证扩展错误、identifier 和网络隔离、队列容量、分配失败与关闭清理，并通过实际 ``recvmsg`` 入口验证辅助数据和换页重试期间的安全消费。"
+msgstr "``tools/test_ipv6_transport.py`` は実際の raw/ping 実装で拡張エラー、identifier とネットワークの分離、キュー上限、割り当て失敗とクローズ時の解放を検証します。実際の ``recvmsg`` 入口で補助データとスワップ再試行時の安全な消費を確認します。"

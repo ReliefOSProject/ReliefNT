@@ -23,6 +23,36 @@ static bool additional_address;
 static bool nic_ready=true;
 static bool nic_present=true;
 static bool neighbor_entries;
+static struct {
+    struct net_namespace *ns;
+    uint32_t ifindex;
+    int mode, error;
+    unsigned updates;
+} addrgen_control;
+
+/** @brief Model address-generation controls while exercising real rtnetlink dispatch. */
+int net_ipv6_control_get(struct net_namespace *ns, uint32_t index,
+                         enum net_ipv6_control control, int *value)
+{
+    assert(control == NET_IPV6_ADDR_GEN_MODE);
+    *value = ns == addrgen_control.ns && index == addrgen_control.ifindex ? addrgen_control.mode : 0;
+    return 0;
+}
+
+/** @brief Capture the creating network selected by the rtnetlink control request. */
+int net_ipv6_control_set(struct net_namespace *ns, uint32_t index,
+                         enum net_ipv6_control control, int value)
+{
+    assert(control == NET_IPV6_ADDR_GEN_MODE);
+    if (value > 3) return -LINUX_EINVAL;
+    if (value > 1) return -LINUX_EOPNOTSUPP;
+    if (addrgen_control.error) return addrgen_control.error;
+    addrgen_control.ns = ns;
+    addrgen_control.ifindex = index;
+    addrgen_control.mode = value;
+    ++addrgen_control.updates;
+    return 0;
+}
 /* Enabled only by the scoped control regression. */
 static struct {
     struct net_namespace *ns;
@@ -1958,8 +1988,8 @@ static void check_link_rename(void)
     assert(header->nlmsg_type == RTM_NEWLINK && !header->nlmsg_seq);
     const struct ifinfomsg *link = (const void *)(header + 1);
     assert(link->ifi_index == 2);
-    const struct rtattr *attrs[17] = {0};
-    assert(!nl_parse_attrs((const uint8_t *)(link + 1), bytes - sizeof(*header) - sizeof(*link), attrs, 17));
+    const struct rtattr *attrs[IFLA_AF_SPEC + 1] = {0};
+    assert(!nl_parse_attrs((const uint8_t *)(link + 1), bytes - sizeof(*header) - sizeof(*link), attrs, IFLA_AF_SPEC + 1));
     assert(attrs[IFLA_IFNAME] && !strcmp((const char *)(attrs[IFLA_IFNAME] + 1), "enp0s3"));
     bytes = receive(events, output, sizeof(output));
     static const char expected[] = "move@/devices/pci0000:00/0000:00:00.0/net/enp0s3\0ACTION=move\0"
@@ -2156,6 +2186,84 @@ static void check_networkd_nexthop(void)
     puts("PASS networkd standalone nexthop creation and removal");
 }
 
+/** @brief Exercise networkd's nested IPv6 link policy and retained socket scope. */
+static void check_link_addrgen(void)
+{
+    unsigned baseline = allocations;
+    struct task saved = current;
+    struct net_namespace *scope = NULL;
+    assert(!net_namespace_create(NULL, &scope));
+    current = (struct task){.net_ns = scope, .cap_effective = 1ULL << CAP_NET_ADMIN};
+    int fd = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, NETLINK_ROUTE, 0, 0);
+    assert(fd >= 0);
+    current.net_ns = NULL;
+    struct {
+        struct nlmsghdr header;
+        struct ifinfomsg link;
+        struct rtattr af, ipv6, mode;
+        uint8_t value, padding[3];
+    } request = {
+        .header = {.nlmsg_len = sizeof(request), .nlmsg_type = RTM_SETLINK,
+                   .nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK},
+        .link = {.ifi_index = NET_IF_LOOPBACK},
+        .af = {.rta_len = 16, .rta_type = IFLA_AF_SPEC | NLA_F_NESTED},
+        .ipv6 = {.rta_len = 12, .rta_type = AF_INET6 | NLA_F_NESTED},
+        .mode = {.rta_len = 5, .rta_type = IFLA_INET6_ADDR_GEN_MODE},
+        .value = IN6_ADDR_GEN_MODE_NONE};
+    check_ipv6_ack(fd, &request, sizeof(request), 0);
+    assert(addrgen_control.ns == scope && addrgen_control.ifindex == NET_IF_LOOPBACK &&
+           addrgen_control.mode == IN6_ADDR_GEN_MODE_NONE && addrgen_control.updates == 1);
+    unsigned char output[1024];
+    struct { struct nlmsghdr header; struct ifinfomsg link; } query = {
+        .header = {.nlmsg_len = sizeof(query), .nlmsg_type = RTM_GETLINK, .nlmsg_flags = NLM_F_REQUEST},
+        .link = {.ifi_index = NET_IF_LOOPBACK}};
+    assert(send_req(fd, &query, sizeof(query)) == sizeof(query));
+    int bytes = receive(fd, output, sizeof(output));
+    assert(bytes > (int)sizeof(query));
+    const struct rtattr *attrs[IFLA_AF_SPEC + 1] = {0}, *families[AF_INET6 + 1] = {0};
+    const struct rtattr *modes[IFLA_INET6_ADDR_GEN_MODE + 1] = {0};
+    assert(!nl_parse_attrs(output + sizeof(query), bytes - sizeof(query), attrs, IFLA_AF_SPEC + 1));
+    assert(attrs[IFLA_AF_SPEC]);
+    assert(!nl_parse_attrs((const void *)(attrs[IFLA_AF_SPEC] + 1),
+        attrs[IFLA_AF_SPEC]->rta_len - sizeof(struct rtattr), families, AF_INET6 + 1));
+    assert(families[AF_INET6]);
+    assert(!nl_parse_attrs((const void *)(families[AF_INET6] + 1),
+        families[AF_INET6]->rta_len - sizeof(struct rtattr), modes, IFLA_INET6_ADDR_GEN_MODE + 1));
+    assert(modes[IFLA_INET6_ADDR_GEN_MODE] &&
+           *(const uint8_t *)(modes[IFLA_INET6_ADDR_GEN_MODE] + 1) == IN6_ADDR_GEN_MODE_NONE);
+    current.cap_effective = 0;
+    check_ipv6_ack(fd, &request, sizeof(request), -LINUX_EPERM);
+    current.cap_effective = 1ULL << CAP_NET_ADMIN;
+    request.mode.rta_len = 4;
+    check_ipv6_ack(fd, &request, sizeof(request), -LINUX_EINVAL);
+    request.mode.rta_len = 5;
+    request.value = IN6_ADDR_GEN_MODE_STABLE_PRIVACY;
+    check_ipv6_ack(fd, &request, sizeof(request), -LINUX_EOPNOTSUPP);
+    request.value = 255;
+    check_ipv6_ack(fd, &request, sizeof(request), -LINUX_EINVAL);
+    request.value = IN6_ADDR_GEN_MODE_EUI64;
+    request.ipv6.rta_type = AF_INET;
+    check_ipv6_ack(fd, &request, sizeof(request), -LINUX_EOPNOTSUPP);
+    request.ipv6.rta_type = AF_INET6;
+    request.af.rta_type = IFLA_AF_SPEC;
+    addrgen_control.error = -LINUX_ENOMEM;
+    check_ipv6_ack(fd, &request, sizeof(request), -LINUX_ENOMEM);
+    addrgen_control.error = 0;
+    assert(addrgen_control.updates == 1 && addrgen_control.mode == IN6_ADDR_GEN_MODE_NONE);
+    check_ipv6_ack(fd, &request, sizeof(request), 0);
+    assert(addrgen_control.updates == 2 && !addrgen_control.mode);
+    request.link.ifi_index = 2;
+    check_ipv6_ack(fd, &request, sizeof(request), -LINUX_ENODEV);
+    task_netlink_release(&files[fd]);
+    files[fd] = (struct task_file){0};
+    addrgen_control.ns = NULL;
+    addrgen_control.ifindex = 0;
+    net_namespace_put(scope);
+    current = saved;
+    assert(allocations == baseline);
+    puts("PASS nested IPv6 link policy: networkd wire format, dump, socket scope, errors and authority");
+}
+
 int main(void)
 {
     check_generic_netlink();
@@ -2181,6 +2289,7 @@ int main(void)
     check_netlink_metadata_options();
     check_netlink_filter();
     check_link_rename();
+    check_link_addrgen();
     net_config.local_ip=0x0a00020f; net_config.subnet_mask=0xffffff00;
     int fd = (int)call(__NR_socket,AF_NETLINK,SOCK_RAW|SOCK_NONBLOCK,NETLINK_ROUTE,0,0);
     assert(fd >= 0 && files[fd].socket_ino);

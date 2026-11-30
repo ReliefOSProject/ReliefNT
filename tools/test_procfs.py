@@ -12,7 +12,8 @@ class ProcfsTests(unittest.TestCase):
     def test_real_procfs_directory_lookup_and_enumeration(self):
         with tempfile.TemporaryDirectory(prefix="reliefos-procfs-") as directory:
             executable = str(Path(directory) / "procfs")
-            for fixture in ("procfs_directories_test", "procfs_views_test"):
+            for fixture in ("procfs_directories_test", "procfs_views_test", "procfs_network_test"):
+                network_sources = ["fs/proc/network.c"] if fixture == "procfs_network_test" else []
                 subprocess.run(["cc", "-std=c11", "-O1", "-g", "-fsanitize=address,undefined",
                                 "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
                                 "-Iinclude", "-Iinclude/uapi",
@@ -22,7 +23,7 @@ class ProcfsTests(unittest.TestCase):
                                 "kernel/syscall/fd/proc.c", "fs/vfs/exec_file.c",
                                 "kernel/sched/identity.c", "kernel/sched/user_namespace.c", "kernel/init/uts.c",
                                 "fs/security/access.c", "net/namespace/namespace.c",
-                                "net/ipv6/state.c", "-o", executable],
+                                "net/ipv6/state.c", *network_sources, "-o", executable],
                                cwd=ROOT, check=True)
                 subprocess.run([executable], check=True, timeout=10)
 

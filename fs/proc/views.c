@@ -75,6 +75,10 @@ int proc_extra_kind(const char *path)
         int kind = proc_inotify_kind(path);
         if (kind) return kind;
     }
+    if (proc_network_kind) {
+        int kind = proc_network_kind(path);
+        if (kind) return kind;
+    }
     if (!__builtin_strcmp(path, "/proc/self") || !__builtin_strcmp(path, "/proc/thread-self"))
         return sched_current_task() ? 3 : 0;
     if (!__builtin_strcmp(path, "/proc/net") || !__builtin_strcmp(path, "/proc/sys/fs"))
@@ -607,6 +611,8 @@ static int maps(struct task *t, const char *leaf, struct text_stream *s)
  */
 int proc_extra_emit(const char *path, struct text_stream *s)
 {
+    if (proc_network_kind && proc_network_kind(path) == 1)
+        return proc_network_emit(path, s);
     if (!__builtin_strncmp(path, "/proc/net/", 10))
         return net_proc_emit(s, path + 10);
     if (!__builtin_strcmp(path, "/proc/loadavg")) {
@@ -850,6 +856,10 @@ static int entries(const char *const *names, size_t count, uint64_t *offset,
  */
 int proc_extra_readdir(const char *path, uint64_t *offset, struct reliefos_dir_entry *entry)
 {
+    if (proc_network_readdir) {
+        int rc = proc_network_readdir(path, offset, entry);
+        if (rc != -ENOTDIR) return rc;
+    }
     if (!__builtin_strcmp(path, "/proc/net"))
         return entries(net_leaves, sizeof(net_leaves) / sizeof(*net_leaves), offset, entry);
     if (!__builtin_strcmp(path, "/proc/sys/fs")) {
