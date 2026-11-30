@@ -170,9 +170,11 @@ void framebuffer_capture_gop(uint64_t system_table_addr)
     kernel_irq_restore(irq_flags);
 }
 
-/** @brief Record the boot display and select its supported framebuffer backend.
+/** @brief Select the boot display and its native userspace framebuffer format.
  * @param boot Borrowed boot description; construction of the shared map follows.
  * Captured physical display ranges are mapped before the pixels are accessed.
+ * A programmable VBE backend adopts XRGB8888 before clients inspect fbdev.
+ * Fixed firmware surfaces retain their original packed pixel format.
  */
 void framebuffer_init(const struct boot_info *boot)
 {
@@ -211,6 +213,11 @@ void framebuffer_init(const struct boot_info *boot)
     }
     framebuffer_set_boot_limits();
     (void)framebuffer_vbe_probe();
+    /* fbdev clients choose their shadow conversion from the first advertised
+     * format. Establish VBE's native storage before exposing the device so
+     * their initial layout also matches later mode-setting requests. */
+    if (fb.bpp == 24u && (fb.capabilities & FRAMEBUFFER_CAP_MODE_SET))
+        (void)framebuffer_set_mode(fb.width, fb.height);
 
     if (fb.available) {
         console_info("[reliefnt] framebuffer %ux%u pitch=%u bpp=%u bytespp=%u type=%u "
