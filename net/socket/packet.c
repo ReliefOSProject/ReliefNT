@@ -23,6 +23,7 @@
 #include <linux/capability.h>
 #include <linux/poll.h>
 #include <linux/errno.h>
+#include "filter.h"
 
 #define PACKET_LIMIT 64u
 #define PACKET_QUEUE_LIMIT 32u
@@ -34,6 +35,9 @@
 struct packet_message {
     struct packet_message *next;
     uint32_t length;
+    uint32_t original_length;
+    struct linux_timeval timestamp;
+    bool timestamp_valid;
     struct sockaddr_ll link;
     struct sockaddr_in ip;
     struct sockaddr_in6 ip6;
@@ -42,6 +46,11 @@ struct packet_message {
     uint8_t hops;
     uint8_t data[];
 };
+struct packet_membership {
+    struct packet_membership *next;
+    struct packet_mreq request;
+    uint32_t references;
+};
 struct packet_socket {
     struct net_namespace *net_ns;
     int domain, type, protocol, ifindex;
@@ -49,6 +58,11 @@ struct packet_socket {
     uint32_t uid;
     uint64_t ino;
     int error;
+    int priority;
+    uint32_t timestamp_option;
+    bool auxdata;
+    struct socket_filter *filter;
+    struct packet_membership *memberships;
     struct in6_addr local6, remote6;
     uint32_t scope6, remote_scope6, multicast_if;
     uint16_t ping_id;
@@ -64,6 +78,87 @@ struct packet_socket {
 };
 static struct packet_socket *sockets[PACKET_LIMIT];
 static uint64_t packet_ino;
+
+/** @brief Retain an enabled socket's realtime sample in its queued datagram.
+ * @param s Borrowed endpoint. @param m Owned queued or newly allocated packet.
+ * Lazy sampling also covers enabling timestamps after arrival and keeps PEEK stable.
+ */
+static void packet_timestamp(const struct packet_socket *s, struct packet_message *m)
+{
+    if (!s->timestamp_option || m->timestamp_valid) return;
+    struct linux_timespec now;
+    if (time_clock_get(LINUX_CLOCK_REALTIME, &now)) return;
+    m->timestamp = (struct linux_timeval){now.tv_sec, now.tv_nsec / 1000};
+    m->timestamp_valid = true;
+}
+
+/** @brief Admit extra link multicast through subscriptions shared by a device.
+ * @param ns Ingress network. @param ifindex Ingress device. @param frame Ethernet header.
+ * @param protocol Network-order EtherType. @return True for an admitted frame.
+ * Broad-multicast hardware is narrowed in software. Existing IPv4/IPv6 multicast
+ * reception remains available to their protocol stacks and packet taps.
+ */
+static bool packet_multicast_admitted(struct net_namespace *ns, uint32_t ifindex,
+                                      const uint8_t *frame, uint16_t protocol)
+{
+    static const uint8_t broadcast[6] = {255, 255, 255, 255, 255, 255};
+    if (!(frame[0] & 1) || !__builtin_memcmp(frame, broadcast, sizeof(broadcast)) ||
+        protocol == __builtin_bswap16(0x0800) || protocol == __builtin_bswap16(0x86dd)) return true;
+    for (unsigned i = 0; i < PACKET_LIMIT; ++i) {
+        const struct packet_socket *s = sockets[i];
+        if (!s || s->net_ns != ns) continue;
+        for (const struct packet_membership *m = s->memberships; m; m = m->next) {
+            if ((uint32_t)m->request.mr_ifindex != ifindex) continue;
+            if (!__builtin_memcmp(m->request.mr_address, frame, 6)) return true;
+        }
+    }
+    return false;
+}
+
+/** @brief Change one retained-network device subscription with duplicate references.
+ * @param s Endpoint owning the subscription. @param add True to acquire a reference.
+ * @param pointer User packet_mreq. @param length Native input size.
+ * @return Zero, errno, or a user-memory prerequisite marker. Failed additions are atomic.
+ */
+static int packet_membership_change(struct packet_socket *s, bool add,
+                                     uint64_t pointer, uint64_t length)
+{
+    if ((int32_t)length < (int32_t)sizeof(struct packet_mreq)) return -LINUX_EINVAL;
+    struct packet_mreq request;
+    int ret = socket_user_import(sched_current_task(), pointer, &request, sizeof(request));
+    if (ret) return ret;
+    if (request.mr_alen > sizeof(request.mr_address)) return -LINUX_EINVAL;
+    if (add) {
+        if (request.mr_ifindex <= 0 || !net_interface_exists(s->net_ns, (uint32_t)request.mr_ifindex))
+            return -LINUX_ENODEV;
+        if (request.mr_type != PACKET_MR_MULTICAST || request.mr_alen != 6 ||
+            !(request.mr_address[0] & 1))
+            return -LINUX_EINVAL;
+    }
+    struct packet_membership **link = &s->memberships;
+    while (*link) {
+        struct packet_membership *m = *link;
+        if (m->request.mr_ifindex == request.mr_ifindex && m->request.mr_type == request.mr_type &&
+            m->request.mr_alen == request.mr_alen &&
+            !__builtin_memcmp(m->request.mr_address, request.mr_address, request.mr_alen)) {
+            if (add) {
+                if (m->references == UINT32_MAX) return -LINUX_ENOBUFS;
+                ++m->references;
+            } else if (!--m->references) {
+                *link = m->next;
+                kernel_free(m);
+            }
+            return 0;
+        }
+        link = &m->next;
+    }
+    if (!add) return 0;
+    struct packet_membership *m = kernel_malloc(sizeof(*m));
+    if (!m) return -LINUX_ENOBUFS;
+    *m = (struct packet_membership){.request = request, .references = 1};
+    *link = m;
+    return 0;
+}
 
 /** @brief Test for an unspecified network-order IPv6 address.
  * @param address Address to inspect. @return True when all octets are zero. */
@@ -101,6 +196,7 @@ void net_packet_input_on(struct net_namespace *ns, uint32_t ifindex, const void 
     const uint8_t *frame = input;
     uint16_t protocol;
     __builtin_memcpy(&protocol, frame + 12, 2);
+    if (!packet_multicast_admitted(ns, ifindex, frame, protocol)) return;
     for (unsigned i = 0; i < PACKET_LIMIT; ++i) {
         struct packet_socket *s = sockets[i];
         if (!s || s->net_ns != ns || s->queued >= PACKET_QUEUE_LIMIT ||
@@ -122,15 +218,18 @@ void net_packet_input_on(struct net_namespace *ns, uint32_t ifindex, const void 
             if ((s->local_ip && s->local_ip != destination) || (s->remote_ip && s->remote_ip != source)) continue;
             size = total;
         }
-        struct packet_message *m = kernel_malloc(sizeof(*m) + size);
+        uint32_t admitted = socket_filter_run(s->filter, frame + offset, size);
+        if (s->filter && !admitted) continue;
+        struct packet_message *m = kernel_malloc(sizeof(*m) + admitted);
         if (!m) continue;
-        *m = (struct packet_message){.length = size,
+        *m = (struct packet_message){.length = admitted, .original_length = size,
             .link = {.sll_family = AF_PACKET, .sll_protocol = protocol, .sll_ifindex = (int)ifindex,
                 .sll_hatype = 1, .sll_halen = 6,
                 .sll_pkttype = frame[0] == 255 ? PACKET_BROADCAST : frame[0] & 1 ? PACKET_MULTICAST : PACKET_HOST},
             .ip = {.sin_family = AF_INET, .sin_addr.s_addr = source}};
         __builtin_memcpy(m->link.sll_addr, frame + 6, 6);
-        __builtin_memcpy(m->data, frame + offset, size);
+        __builtin_memcpy(m->data, frame + offset, admitted);
+        packet_timestamp(s, m);
         if (s->tail) s->tail->next = m;
         else s->head = m;
         s->tail = m;
@@ -167,12 +266,15 @@ void net_raw6_input(struct net_namespace *ns, const struct in6_addr *source, con
                     !__builtin_memcmp(&s->groups[g].address, destination, sizeof(*destination))) joined = true;
             if (!joined) continue;
         }
-        struct packet_message *m = kernel_malloc(sizeof(*m) + length);
+        uint32_t admitted = socket_filter_run(s->filter, data, length);
+        if (s->filter && !admitted) continue;
+        struct packet_message *m = kernel_malloc(sizeof(*m) + admitted);
         if (!m) continue;
-        *m = (struct packet_message){.length = length, .destination6 = *destination,
+        *m = (struct packet_message){.length = admitted, .original_length = length, .destination6 = *destination,
             .ifindex = ifindex, .hops = hops, .ip6 = {.sin6_family = AF_INET6, .sin6_addr = *source,
                 .sin6_scope_id = source->s6_addr[0] == 0xfe && (source->s6_addr[1] & 0xc0) == 0x80 ? ifindex : 0}};
-        if (length) __builtin_memcpy(m->data, data, length);
+        __builtin_memcpy(m->data, data, admitted);
+        packet_timestamp(s, m);
         if (s->tail) s->tail->next = m; else s->head = m;
         s->tail = m; ++s->queued; kernel_poll_readiness_notify();
     }
@@ -328,6 +430,7 @@ static int packet_recv(struct task_file *file, void *data, uint32_t length,
         return KERNEL_SYSCALL_BLOCKED;
     }
     struct packet_message *m = s->head;
+    packet_timestamp(s, m);
     if(staged_source && staged_length) {
         const void *source=s->domain==AF_PACKET ? (const void *)&m->link :
                            s->domain==AF_INET6 ? (const void *)&m->ip6 : (const void *)&m->ip;
@@ -353,7 +456,11 @@ static int packet_recv(struct task_file *file, void *data, uint32_t length,
     if (info) *info = (struct net_udp_rx_info){.destination=m->destination6,.ifindex=m->ifindex,
         .hops=m->hops,.pktinfo=s->domain==AF_INET6 && s->recv_pktinfo,
         .hoplimit=s->domain==AF_INET6 && s->recv_hoplimit,
-        .old_hoplimit=s->domain==AF_INET6 && s->recv_old_hoplimit};
+        .old_hoplimit=s->domain==AF_INET6 && s->recv_old_hoplimit,
+        .timestamp_option=m->timestamp_valid ? s->timestamp_option : 0, .timestamp=m->timestamp,
+        .packet_auxdata=s->domain==AF_PACKET && s->auxdata,
+        .auxdata={.tp_status=TP_STATUS_USER, .tp_len=m->original_length, .tp_snaplen=m->length,
+            .tp_net=s->domain==AF_PACKET && s->type==SOCK_RAW ? 14 : 0}};
     uint32_t copied = length < m->length ? length : m->length;
     if (copied) __builtin_memcpy(data, m->data, copied);
     int result = flags & MSG_TRUNC ? (int)m->length : (int)copied;
@@ -436,6 +543,12 @@ void task_packet_release(struct task_file *file)
         if (s->groups[i].used)
             (void)net_ipv6_multicast_change(s->net_ns, &s->groups[i].address, s->groups[i].ifindex, -1);
     while (s->head) { struct packet_message *m = s->head; s->head = m->next; kernel_free(m); }
+    while (s->memberships) {
+        struct packet_membership *m = s->memberships;
+        s->memberships = m->next;
+        kernel_free(m);
+    }
+    kernel_free(s->filter);
     net_namespace_put(s->net_ns);
     kernel_free(s);
     file->aux = 0;
@@ -602,10 +715,10 @@ int64_t syscall_packet(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2,
     struct packet_socket *s = packet_of(file);
     if (!s) return -LINUX_EBADF;
     if ((number == __NR_setsockopt || number == __NR_getsockopt) &&
-        a1 == SOL_SOCKET && a2 == SO_BINDTODEVICE) {
+        a1 == SOL_SOCKET && (a2 == SO_BINDTODEVICE || a2 == SO_BINDTOIFINDEX)) {
         uint32_t index = (uint32_t)s->ifindex;
         bool set = number == __NR_setsockopt;
-        int result = net_interface_device_option(s->net_ns, set, a3, a4, &index);
+        int result = net_interface_device_option(s->net_ns, set, (uint32_t)a2, a3, a4, &index);
         if (!result && set) s->ifindex = (int)index;
         return result;
     }
@@ -621,7 +734,7 @@ int64_t syscall_packet(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2,
             if (address.sll_ifindex < 0 || (address.sll_ifindex &&
                 !net_interface_exists(s->net_ns, (uint32_t)address.sll_ifindex))) return -LINUX_ENODEV;
             s->ifindex = address.sll_ifindex;
-            s->protocol = address.sll_protocol;
+            if (address.sll_protocol) s->protocol = address.sll_protocol;
         } else if (s->domain == AF_INET6) {
             struct sockaddr_in6 address;
             int ret = packet6_import(a1, (uint32_t)a2, &address);
@@ -710,6 +823,55 @@ int64_t syscall_packet(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2,
             return packet6_option(s, set, (uint32_t)a1, (uint32_t)a2, a3, a4);
         if (a1 == PACKET_SOL_RAW) return -LINUX_ENOPROTOOPT;
     }
+    if (number == __NR_setsockopt && a1 == SOL_SOCKET && a2 == SO_ATTACH_FILTER) {
+        struct socket_filter *filter;
+        int ret = socket_filter_import(task, a3, a4, &filter);
+        if (ret) return ret;
+        kernel_free(s->filter);
+        s->filter = filter;
+        return 0;
+    }
+    if (number == __NR_setsockopt && a1 == SOL_SOCKET && a2 == SO_DETACH_FILTER) {
+        if (!s->filter) return -LINUX_ENOENT;
+        kernel_free(s->filter);
+        s->filter = NULL;
+        return 0;
+    }
+    if (number == __NR_setsockopt && a1 == SOL_PACKET && s->domain == AF_PACKET &&
+        (a2 == PACKET_ADD_MEMBERSHIP || a2 == PACKET_DROP_MEMBERSHIP))
+        return packet_membership_change(s, a2 == PACKET_ADD_MEMBERSHIP, a3, a4);
+    if ((number == __NR_setsockopt || number == __NR_getsockopt) &&
+        ((a1 == SOL_SOCKET && (a2 == SO_TIMESTAMP_OLD || a2 == SO_TIMESTAMP_NEW || a2 == SO_PRIORITY)) ||
+         (a1 == SOL_PACKET && s->domain == AF_PACKET && a2 == PACKET_AUXDATA))) {
+        bool set = number == __NR_setsockopt;
+        uint32_t length = (uint32_t)a4;
+        int value;
+        if (set) {
+            if ((int32_t)length < (int32_t)sizeof(value)) return -LINUX_EINVAL;
+            int ret = socket_user_import(task, a3, &value, sizeof(value));
+            if (ret) return ret;
+            if (a1 == SOL_PACKET) s->auxdata = value != 0;
+            else if (a2 == SO_PRIORITY) {
+                if ((value < 0 || value > 6) &&
+                    !task_ns_capable(task, s->net_ns ? s->net_ns->user_ns : NULL, CAP_NET_RAW) &&
+                    !task_ns_capable(task, s->net_ns ? s->net_ns->user_ns : NULL, CAP_NET_ADMIN))
+                    return -LINUX_EPERM;
+                s->priority = value;
+            } else s->timestamp_option = value ? (uint32_t)a2 : 0;
+            return 0;
+        }
+        int ret = socket_user_length(task, a4, &length);
+        if (ret) return ret;
+        if ((int32_t)length < 0) return -LINUX_EINVAL;
+        if (length > sizeof(value)) length = sizeof(value);
+        value = a1 == SOL_PACKET ? s->auxdata : a2 == SO_PRIORITY ? s->priority : s->timestamp_option == a2;
+        ret = socket_user_prepare(task, a3, length, true);
+        if (ret) return ret;
+        if (length && !user_range_writable(a3, length)) return -LINUX_EFAULT;
+        if (length) __builtin_memcpy((void *)(uintptr_t)a3, &value, length);
+        *(uint32_t *)(uintptr_t)a4 = length;
+        return 0;
+    }
     if (number == __NR_getsockopt && a1 == SOL_SOCKET) {
         if (a2 == SO_RCVTIMEO || a2 == SO_RCVTIMEO_NEW) {
             int64_t timeout[2] = {(int64_t)(s->timeout / RELIEFNT_TICK_HZ),
@@ -769,22 +931,21 @@ int64_t syscall_packet(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2,
     return -LINUX_EOPNOTSUPP;
 }
 
-/** @brief Report ICMPv6 errors to the socket owning the quoted protocol tuple.
- * @param ns Borrowed network, NULL for the permanent initial network.
- * @param ifindex Ingress link or zero for no link filter.
- * @param packet Quoted original IPv6 packet. @param length Quote size.
- * @param error Positive Linux errno. @param mtu Reported path MTU or zero. */
-void net_ipv6_socket_error_on(struct net_namespace *ns, uint32_t ifindex, const uint8_t *packet, uint32_t length, int error, uint32_t mtu)
+/** @copydoc net_ipv6_socket_extended_error_on */
+void net_ipv6_socket_extended_error_on(struct net_namespace *ns, uint32_t ifindex,
+    const uint8_t *packet, uint32_t length, const struct sock_extended_err *error,
+    const struct sockaddr_storage *offender)
 {
-    if (!packet || length < 40 || packet[0] >> 4 != 6) return;
+    if (!packet || !error || !error->ee_errno || length < 40 || packet[0] >> 4 != 6) return;
     struct in6_addr source, destination;
     __builtin_memcpy(&source, packet + 8, 16); __builtin_memcpy(&destination, packet + 24, 16);
     uint8_t protocol = packet[6];
     if ((protocol == 6 || protocol == 17) && length >= 48) {
         uint16_t source_port = ((uint16_t)packet[40] << 8) | packet[41];
         uint16_t destination_port = ((uint16_t)packet[42] << 8) | packet[43];
-        if (protocol == 6) net_tcp6_error_on(ns, ifindex, &source, &destination, source_port, destination_port, error, mtu);
-        else if (protocol == 17) net_udp6_error_on(ns, ifindex, &source, &destination, source_port, destination_port, error, mtu);
+        if (protocol == 6) net_tcp6_error_on(ns, ifindex, &source, &destination,
+            source_port, destination_port, (int)error->ee_errno, error->ee_info);
+        else net_udp_error_input(ns, ifindex, packet, length, error, offender);
     }
     for (unsigned i = 0; i < PACKET_LIMIT; ++i) {
         struct packet_socket *s = sockets[i];
@@ -794,9 +955,18 @@ void net_ipv6_socket_error_on(struct net_namespace *ns, uint32_t ifindex, const 
                          (s->remote_scope6 && s->remote_scope6 != ifindex))) ||
             (!packet6_any(&s->local6) && __builtin_memcmp(&s->local6, &source, sizeof(source))) ||
             (s->connected6 && __builtin_memcmp(&s->remote6, &destination, sizeof(destination)))) continue;
-        s->error = error;
+        s->error = (int)error->ee_errno;
     }
     kernel_poll_readiness_notify();
+}
+
+/** @copydoc net_ipv6_socket_error_on */
+void net_ipv6_socket_error_on(struct net_namespace *ns, uint32_t ifindex,
+    const uint8_t *packet, uint32_t length, int error, uint32_t mtu)
+{
+    struct sock_extended_err extended = {.ee_errno = (uint32_t)error,
+        .ee_origin = SO_EE_ORIGIN_LOCAL, .ee_info = mtu};
+    net_ipv6_socket_extended_error_on(ns, ifindex, packet, length, &extended, NULL);
 }
 
 /** @brief Render one network's raw IPv6 endpoints and receive queue sizes.
@@ -853,6 +1023,16 @@ void net_packet_device_detached(uint32_t ifindex)
 {
     for (unsigned i = 0; i < PACKET_LIMIT; ++i) {
         struct packet_socket *socket = sockets[i];
+        if (socket && !socket->net_ns) {
+            struct packet_membership **link = &socket->memberships;
+            while (*link) {
+                struct packet_membership *m = *link;
+                if ((uint32_t)m->request.mr_ifindex == ifindex) {
+                    *link = m->next;
+                    kernel_free(m);
+                } else link = &m->next;
+            }
+        }
         if (socket && !socket->net_ns && ((uint32_t)socket->ifindex == ifindex || socket->scope6 == ifindex ||
                        socket->remote_scope6 == ifindex)) socket->error = LINUX_ENETDOWN;
     }

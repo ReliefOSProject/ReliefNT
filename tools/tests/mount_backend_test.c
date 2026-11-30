@@ -1607,11 +1607,18 @@ int proc_create_vfs_mount_options(const char *options,struct vfs_mount **out)
 }
 int proc_create_vfs_mount(struct vfs_mount **out)
 {return proc_create_vfs_mount_options("",out);}
-int sysfs_create_vfs_mount(struct vfs_mount **out)
+static struct net_namespace *sysfs_fixture_network;
+int sysfs_create_vfs_mount_in_net(struct net_namespace *network,struct vfs_mount **out)
 {
     assert(!vfs_system_namespace());
+    sysfs_fixture_network=network;
     if(initial_sysfs_error){*out=NULL;return -EIO;}
     return storage_create_vfs_mount(&g_volumes[5],NULL,out);
+}
+int sysfs_create_vfs_mount(struct vfs_mount **out)
+{
+    const struct task *task=sched_current_task();
+    return sysfs_create_vfs_mount_in_net(task ? task->net_ns : NULL,out);
 }
 /** @brief Verify default and explicit access policy on actual boot attachments.
  * @return None. Uses the production bootstrap/tmpfs graph, restores raw volume
@@ -3169,7 +3176,7 @@ static void runtime_sysfs_owner_mount_api(struct vfs_namespace *ns,const struct 
             assert(owner->references==references && network->references==1);
         }
     }
-    assert(opened && owner->references==references+1);
+    assert(opened && owner->references==references+1 && network->references==2);
     assert(!(task_descriptor_for_fd(&actor,context)->fd_flags & RELIEFOS_FD_CLOEXEC));
     actor.cap_effective=0;
     assert(scoped_mount_call(owned,&actor,__NR_fsconfig,context,6,0,0,0)==-EPERM);
@@ -3183,7 +3190,9 @@ static void runtime_sysfs_owner_mount_api(struct vfs_namespace *ns,const struct 
     assert(scoped_mount_call(owned,&actor,__NR_fsconfig,context,6,0,0,0)==-EIO);
     initial_sysfs_error=false;
     assert(owner->references==references+1);
+    assert(sysfs_fixture_network==network && network->references==2);
     assert(!scoped_mount_call(owned,&actor,__NR_fsconfig,context,6,0,0,0));
+    assert(sysfs_fixture_network==network);
     int mountfd=scoped_mount_call(owned,&actor,__NR_fsmount,context,0,0,0,0);
     assert(mountfd>=0);
     struct task_file *mount_file=task_file_for_fd(&actor,mountfd);

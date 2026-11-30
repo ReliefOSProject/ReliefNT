@@ -7,6 +7,7 @@
 #include <reliefnt/permissions.h>
 #include <reliefnt/inventory.h>
 #include <reliefnt/module.h>
+#include <reliefnt/sched.h>
 #include "internal.h"
 #include <linux/errno.h>
 
@@ -138,20 +139,59 @@ static void sysfs_foreground_close(void *state)
     kernel_free(state);
 }
 
-/** @brief Construct a detached sysfs mount with descriptor-authorized stores and VT events.
- * @param out Required empty output, receiving one owned mount on success.
- * @return Zero or negative errno with balanced generated inode identities.
- * Execution-owned task context; inventory stays immutable, while parameter
- * modes and setters follow their owning module descriptors.
+/** @brief Retain the network captured by this generated filesystem instance.
+ * @param instance Copied sysfs view, acquired before any provider lookup.
  */
-int sysfs_create_vfs_mount(struct vfs_mount **out)
+static void sysfs_instance_get(void *instance)
 {
-    static const struct vfs_pseudo_provider provider={.root="/sys",.filesystem="sysfs",.lookup=sysfs_lookup,
-        .read=sysfs_read,.write=sysfs_parameter_write,.truncate=sysfs_parameter_truncate,
-        .readdir=sysfs_readdir,.readlink=sysfs_readlink,.permissions=sysfs_parameter_permissions,
+    struct sysfs_instance *view=instance;
+    net_namespace_get(view->net_ns);
+}
+
+/** @brief Release the network after the final generated inode is destroyed.
+ * @param instance Owned sysfs view whose reference is consumed once.
+ */
+static void sysfs_instance_put(void *instance)
+{
+    struct sysfs_instance *view=instance;
+    net_namespace_put(view->net_ns);
+}
+
+/** @brief Reject retained network keys after their original interface disappears.
+ * @param instance Borrowed mount view. @param name Intrinsic generated path.
+ * @param identity Module identity handled by the separate identity callbacks.
+ * @return Zero or negative lookup errno under execution ownership.
+ * Interface indices are never reused within the captured network.
+ */
+static int sysfs_key_authorize(void *instance,const char *name,void *identity)
+{
+    (void)identity;
+    if(!sysfs_network_key(name))return 0;
+    struct storage_node node;
+    return sysfs_lookup_instance(instance,name,&node);
+}
+
+/** @copydoc sysfs_create_vfs_mount_in_net */
+int sysfs_create_vfs_mount_in_net(struct net_namespace *ns,struct vfs_mount **out)
+{
+    static const struct vfs_pseudo_provider provider={.root="/sys",.filesystem="sysfs",
+        .lookup_instance=sysfs_lookup_instance,.read_instance=sysfs_read_instance,
+        .write_instance=sysfs_write_instance,.truncate=sysfs_parameter_truncate,
+        .readdir_instance=sysfs_readdir_instance,.readlink_instance=sysfs_readlink_instance,
+        .permissions=sysfs_parameter_permissions,.immediate_write=sysfs_uevent_key,
+        .get_instance=sysfs_instance_get,.put_instance=sysfs_instance_put,
+        .authorize=sysfs_key_authorize,
         .get_identity=sysfs_key_identity,.identity_alive=sysfs_key_alive,.put_identity=sysfs_key_put,
         .open=sysfs_foreground_open,.read_open=sysfs_foreground_read,
         .poll_open=sysfs_foreground_poll,.close=sysfs_foreground_close
     };
-    return vfs_pseudo_mount_new(&provider,out);
+    const struct sysfs_instance view={.net_ns=ns};
+    return vfs_pseudo_mount_new_with_state(&provider,&view,sizeof(view),out);
+}
+
+/** @copydoc sysfs_create_vfs_mount */
+int sysfs_create_vfs_mount(struct vfs_mount **out)
+{
+    const struct task *task=sched_current_task();
+    return sysfs_create_vfs_mount_in_net(task ? task->net_ns : NULL,out);
 }

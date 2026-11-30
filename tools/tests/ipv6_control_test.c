@@ -4,6 +4,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <linux/filter.h>
+#include <linux/neighbour.h>
+#include <linux/nexthop.h>
 #include <reliefnt/net_namespace.h>
 #if __has_include("../../net/socket/netlink.c")
 #include "../../net/socket/netlink.c"
@@ -20,6 +22,7 @@ static int allocation_fail_after = -1;
 static bool additional_address;
 static bool nic_ready=true;
 static bool nic_present=true;
+static bool neighbor_entries;
 /* Enabled only by the scoped control regression. */
 static struct {
     struct net_namespace *ns;
@@ -40,7 +43,8 @@ void *kernel_malloc(size_t bytes)
 }
 void kernel_free(void *p) { if (p) { assert(allocations); --allocations; free(p); } }
 uint64_t time_ticks(void) { return 100; }
-uint64_t time_uptime_ms(void) { return 1000; }
+static uint64_t uptime_ms = 1000;
+uint64_t time_uptime_ms(void) { return uptime_ms; }
 void sched_sleep_current_until(uint64_t tick) { (void)tick; }
 void kernel_poll_readiness_notify(void) {}
 bool user_range_ok(uint64_t address, uint64_t size) { (void)size; return address > 4096; }
@@ -71,6 +75,25 @@ uint32_t net_get_u32(const uint8_t *p) { return ((uint32_t)p[0]<<24)|((uint32_t)
 void net_put_u32(uint8_t *p,uint32_t value) { p[0]=value>>24;p[1]=value>>16;p[2]=value>>8;p[3]=value; }
 void net_arp_cache_clear(void) {}
 void net_arp_cache_clear_on(uint32_t index) { (void)index; }
+/** @brief Supply copied IPv4 neighbor data for the scoped dump fixture. */
+uint32_t net_ipv4_neighbors(struct net_namespace *ns, struct net_ipv4_neighbor *out,
+                            uint32_t capacity)
+{
+    if (ns || !neighbor_entries) return 0;
+    if (out && capacity) *out = (struct net_ipv4_neighbor){
+        .address = 0x0a000202, .ifindex = 2, .mac = {2,3,4,5,6,7}};
+    return 1;
+}
+/** @brief Supply copied IPv6 neighbor data for the scoped dump fixture. */
+uint32_t net_ipv6_neighbors(struct net_namespace *ns, struct net_ipv6_neighbor *out,
+                            uint32_t capacity)
+{
+    if (ns || !neighbor_entries) return 0;
+    if (out && capacity) *out = (struct net_ipv6_neighbor){
+        .address.s6_addr = {0xfe,0x80,0,0,0,0,0,0,0,0,0,0,0,0,0,2},
+        .ifindex = 2, .state = NUD_STALE, .mac = {2,3,4,5,6,7}};
+    return 1;
+}
 void net_ipv6_link_changed(bool up) { (void)up; ++link_changes; }
 int net_ipv6_link_changed_on(struct net_namespace *ns, uint32_t index,bool up) { (void)ns; (void)index; (void)up; ++link_changes; return 0; }
 void net_device_counters(struct net_proc_counters *out) { memset(out,0,sizeof(*out)); }
@@ -146,6 +169,21 @@ int net_ipv6_route_update(struct net_namespace *ns, const struct net_ipv6_route 
     }
     ++updates;
     return 0;
+}
+
+/** @brief Model IPv6 route-table mutation below the real scoped nexthop and socket entry. */
+void net_ipv6_nexthop_changed(struct net_namespace *ns, uint32_t id,
+                              const struct net_nexthop *next)
+{
+    for (unsigned i=0;i<2;++i) {
+        if (scoped_ipv6[i].ns!=ns || !scoped_ipv6[i].has_route ||
+            scoped_ipv6[i].route.nexthop_id!=id) continue;
+        if (!next) scoped_ipv6[i].has_route=false;
+        else {
+            scoped_ipv6[i].route.gateway=next->gateway.ipv6;
+            scoped_ipv6[i].route.ifindex=next->ifindex;
+        }
+    }
 }
 
 static long call(uint64_t nr, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e)
@@ -257,6 +295,118 @@ static void check_netlink_datagram_tail(int fd)
     puts("PASS netlink datagram valid prefix, padded reserve, ignored invalid tail and final alignment");
 }
 
+/** @brief Complete the bridge-specific device dump with an empty table. */
+static void check_bridge_dump(int fd)
+{
+    struct { struct nlmsghdr header; struct ifinfomsg link; } request = {
+        .header = {.nlmsg_len = sizeof(request), .nlmsg_type = RTM_GETLINK,
+            .nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP | NLM_F_ACK, .nlmsg_seq = 95},
+        .link = {.ifi_family = AF_BRIDGE}};
+    unsigned char output[256];
+    assert(send_req(fd, &request, sizeof(request)) == sizeof(request));
+    assert(receive(fd, output, sizeof(output)) == NLMSG_LENGTH(sizeof(int)));
+    const struct nlmsghdr *reply = (const void *)output;
+    assert(reply->nlmsg_type == NLMSG_DONE && reply->nlmsg_seq == 95);
+    assert(reply->nlmsg_flags == NLM_F_MULTI && *(const int *)(reply + 1) == 0);
+    assert(receive(fd, output, sizeof(output)) == -LINUX_EAGAIN);
+    puts("PASS bridge-specific link dump completes an empty bridge table");
+}
+
+/** @brief Check real neighbor snapshots, family filters and creating-network scope. */
+static void check_neighbor_dumps(int fd)
+{
+    struct { struct nlmsghdr header; struct ndmsg neighbor; } request = {
+        .header = {.nlmsg_len = sizeof(request), .nlmsg_type = RTM_GETNEIGH,
+            .nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP | NLM_F_ACK, .nlmsg_seq = 96}};
+    unsigned char output[8192];
+    neighbor_entries = true;
+    const uint8_t families[] = {AF_UNSPEC, AF_INET, AF_INET6, AF_BRIDGE};
+    for (unsigned i = 0; i < sizeof(families); ++i) {
+        request.neighbor.ndm_family = families[i];
+        assert(send_req(fd, &request, sizeof(request)) == sizeof(request));
+        if (families[i] == AF_BRIDGE) {
+            assert(receive(fd, output, sizeof(output)) == NLMSG_LENGTH(sizeof(int)));
+            assert(((struct nlmsghdr *)output)->nlmsg_type == NLMSG_DONE);
+            continue;
+        }
+        int bytes = receive_dump(fd, output, sizeof(output));
+        assert(bytes > 0);
+        unsigned count = 0;
+        for (unsigned offset = 0; offset < (unsigned)bytes;) {
+            const struct nlmsghdr *header = (const void *)(output + offset);
+            assert(header->nlmsg_type == RTM_NEWNEIGH && header->nlmsg_seq == 96);
+            assert(header->nlmsg_flags == NLM_F_MULTI);
+            const struct ndmsg *neighbor = (const void *)(header + 1);
+            assert(neighbor->ndm_ifindex == 2 && neighbor->ndm_type == RTN_UNICAST);
+            assert(!neighbor->ndm_flags && !neighbor->ndm_pad1 && !neighbor->ndm_pad2);
+            assert(neighbor->ndm_family == (count || families[i] == AF_INET6 ? AF_INET6 : AF_INET));
+            assert(neighbor->ndm_state == NUD_STALE);
+            unsigned attrs = offset + NLMSG_HDRLEN + sizeof(*neighbor);
+            const struct rtattr *destination = (const void *)(output + attrs);
+            assert(destination->rta_type == NDA_DST);
+            if (neighbor->ndm_family == AF_INET) {
+                const uint8_t address[] = {10,0,2,2};
+                assert(destination->rta_len == RTA_LENGTH(4));
+                assert(!memcmp(destination + 1, address, sizeof(address)));
+            } else {
+                const uint8_t address[16] = {0xfe,0x80,0,0,0,0,0,0,0,0,0,0,0,0,0,2};
+                assert(destination->rta_len == RTA_LENGTH(16));
+                assert(!memcmp(destination + 1, address, sizeof(address)));
+            }
+            attrs += RTA_ALIGN(destination->rta_len);
+            const struct rtattr *mac = (const void *)(output + attrs);
+            const uint8_t expected_mac[] = {2,3,4,5,6,7};
+            assert(mac->rta_type == NDA_LLADDR && mac->rta_len == RTA_LENGTH(6));
+            assert(!memcmp(mac + 1, expected_mac, sizeof(expected_mac)));
+            assert(attrs + RTA_ALIGN(mac->rta_len) == offset + header->nlmsg_len);
+            offset += NLMSG_ALIGN(header->nlmsg_len);
+            ++count;
+        }
+        assert(count == (families[i] == AF_UNSPEC ? 2u : 1u));
+        assert(receive(fd, output, sizeof(output)) == -LINUX_EAGAIN);
+    }
+    request.neighbor.ndm_family = AF_UNSPEC;
+    request.neighbor.ndm_ifindex = 77;
+    assert(send_req(fd, &request, sizeof(request)) == sizeof(request));
+    assert(receive(fd, output, sizeof(output)) == NLMSG_LENGTH(sizeof(int)));
+    assert(((struct nlmsghdr *)output)->nlmsg_type == NLMSG_DONE);
+    request.neighbor.ndm_ifindex = 0;
+    request.neighbor.ndm_flags = NTF_PROXY;
+    assert(send_req(fd, &request, sizeof(request)) == sizeof(request));
+    assert(receive(fd, output, sizeof(output)) == NLMSG_LENGTH(sizeof(int)));
+    assert(((struct nlmsghdr *)output)->nlmsg_type == NLMSG_DONE);
+    request.neighbor.ndm_flags = 0;
+    struct net_namespace *scope;
+    assert(!net_namespace_create(NULL, &scope));
+    current.net_ns = scope;
+    int isolated = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK, NETLINK_ROUTE, 0, 0);
+    assert(isolated >= 0);
+    current.net_ns = NULL;
+    assert(send_req(isolated, &request, sizeof(request)) == sizeof(request));
+    assert(receive(isolated, output, sizeof(output)) == NLMSG_LENGTH(sizeof(int)));
+    assert(((struct nlmsghdr *)output)->nlmsg_type == NLMSG_DONE);
+    task_netlink_release(&files[isolated]); files[isolated] = (struct task_file){0};
+    net_namespace_put(scope);
+    neighbor_entries = false;
+    puts("PASS neighbor dump snapshots, byte order, family/interface/proxy filters and creating scope");
+}
+
+/** @brief Complete the empty standalone nexthop table independently of inline routes. */
+static void check_nexthop_dump(int fd)
+{
+    struct { struct nlmsghdr header; struct nhmsg nexthop; } request = {
+        .header = {.nlmsg_len = sizeof(request), .nlmsg_type = RTM_GETNEXTHOP,
+            .nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP | NLM_F_ACK, .nlmsg_seq = 97}};
+    unsigned char output[256];
+    assert(send_req(fd, &request, sizeof(request)) == sizeof(request));
+    assert(receive(fd, output, sizeof(output)) == NLMSG_LENGTH(sizeof(int)));
+    const struct nlmsghdr *reply = (const void *)output;
+    assert(reply->nlmsg_type == NLMSG_DONE && reply->nlmsg_seq == 97);
+    assert(reply->nlmsg_flags == NLM_F_MULTI && *(const int *)(reply + 1) == 0);
+    assert(receive(fd, output, sizeof(output)) == -LINUX_EAGAIN);
+    puts("PASS standalone nexthop table completes without inventing route objects");
+}
+
 static void check_dump_boundaries(int fd)
 {
     struct { struct nlmsghdr h; struct ifaddrmsg m; } request = {
@@ -288,7 +438,7 @@ static void check_dump_boundaries(int fd)
 /** @brief Keep explicit and automatic netlink port bindings in their creating scope. */
 static void check_netlink_namespace_ports(void)
 {
-    const int protocols[] = {NETLINK_ROUTE, NETLINK_KOBJECT_UEVENT};
+    const int protocols[] = {NETLINK_ROUTE, NETLINK_KOBJECT_UEVENT, NETLINK_GENERIC};
     for (unsigned i = 0; i < sizeof(protocols) / sizeof(protocols[0]); ++i) {
         struct net_namespace *scope;
         assert(!net_namespace_create(NULL, &scope));
@@ -382,6 +532,35 @@ static void check_netlink_namespace_delivery(void)
     puts("PASS netlink namespace delivery: same-port unicast, multicast and moved sender FD");
 }
 
+/** @brief Preserve the 32-bit address flags consumed by systemd-resolved. */
+static void check_ipv4_address_flags(void)
+{
+    struct netlink_message *message=calloc(1,sizeof(*message)+NL_MESSAGE_MAX);
+    assert(message);
+    struct nl_builder builder={.message=message};
+    const struct nl_link_state link={.index=1,.address=0x7f000001,
+        .mask=0xff000000,.name="lo"};
+    assert(!nl_address4(&builder,1,&link,RTM_NEWADDR,true));
+    const struct nlmsghdr *header=(const void *)message->data;
+    uint32_t position=NLMSG_ALIGN(sizeof(*header)+sizeof(struct ifaddrmsg));
+    bool found=false;
+    while(position+sizeof(struct rtattr)<=header->nlmsg_len) {
+        const struct rtattr *attribute=(const void *)(message->data+position);
+        assert(attribute->rta_len>=sizeof(*attribute));
+        if(attribute->rta_type==IFA_FLAGS) {
+            uint32_t flags;
+            assert(attribute->rta_len==sizeof(*attribute)+sizeof(flags));
+            memcpy(&flags,attribute+1,sizeof(flags));
+            assert(flags==IFA_F_PERMANENT);
+            found=true;
+        }
+        position+=RTA_ALIGN(attribute->rta_len);
+    }
+    free(message);
+    assert(found);
+    puts("PASS IPv4 address flags: 32-bit IFA_FLAGS for resolved initialization");
+}
+
 /** @brief Scope route events and global device events to their actual owners. */
 static void check_netlink_namespace_events(void)
 {
@@ -405,6 +584,36 @@ static void check_netlink_namespace_events(void)
     assert(receive(subscribers[0], output, sizeof(output)) > 0);
     assert(receive(subscribers[1], output, sizeof(output)) > 0);
     assert(receive(subscribers[2], output, sizeof(output)) == -LINUX_EAGAIN);
+    netlink_uevent_device("add", "/devices/test", "block", "SYNTH_UUID=0\0", sizeof("SYNTH_UUID=0\0") - 1);
+    static const char device_event[] = "add@/devices/test\0ACTION=add\0DEVPATH=/devices/test\0"
+        "SUBSYSTEM=block\0SYNTH_UUID=0\0SEQNUM=";
+    for (unsigned i = 0; i < 3; ++i) {
+        int count = receive(subscribers[i], output, sizeof(output));
+        if (i == 2) assert(count == -LINUX_EAGAIN);
+        else assert(count > (int)sizeof(device_event) && !memcmp(output, device_event, sizeof(device_event) - 1));
+    }
+    for(unsigned scope=0;scope<3;++scope) {
+        net_interface_uevent(scopes[scope],NET_IF_LOOPBACK,"add","01234567-89ab-cdef-0123-456789abcdef");
+        for(unsigned i=0;i<3;++i) {
+            struct sockaddr_nl source={0};uint32_t source_length=sizeof(source);
+            struct ucred credentials={0};
+            int count=task_netlink_recv_staged(&files[subscribers[i]],output,sizeof(output),
+                MSG_DONTWAIT,&source,&source_length,&credentials);
+            if(i!=scope){assert(count==-LINUX_EAGAIN);continue;}
+            assert(count>0 && source.nl_pid==0 && source.nl_groups==1);
+            assert(!credentials.pid && !credentials.uid && !credentials.gid);
+            static const char expected[]="add@/devices/virtual/net/lo\0ACTION=add\0"
+                "DEVPATH=/devices/virtual/net/lo\0SUBSYSTEM=net\0INTERFACE=lo\0IFINDEX=1\0"
+                "SYNTH_UUID=01234567-89ab-cdef-0123-456789abcdef\0SEQNUM=";
+            assert(count>(int)sizeof(expected) && !memcmp(output,expected,sizeof(expected)-1));
+        }
+    }
+    allocation_fail_after=0;
+    net_interface_uevent(user_owned,NET_IF_LOOPBACK,"remove",NULL);
+    allocation_fail_after=-1;
+    assert(receive(subscribers[0],output,sizeof(output))==-LINUX_EAGAIN);
+    assert(receive(subscribers[1],output,sizeof(output))==-LINUX_EAGAIN);
+    assert(receive(subscribers[2],output,sizeof(output))==-LINUX_ENOBUFS);
     for (unsigned i = 0; i < 3; ++i) {
         task_netlink_release(&files[subscribers[i]]);
         files[subscribers[i]] = (struct task_file){0};
@@ -612,6 +821,45 @@ static void check_netlink_reuseaddr(void)
     puts("PASS route and kobject netlink SO_REUSEADDR: state and exclusive port binding");
 }
 
+/** @brief Admit official network services' route groups and a second bitmap word. */
+static void check_network_service_groups(void)
+{
+    unsigned baseline = allocations;
+    int fd = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, NETLINK_ROUTE, 0, 0);
+    assert(fd >= 0);
+    struct sockaddr_nl address = {.nl_family = AF_NETLINK, .nl_groups = 1361};
+    assert(!call(__NR_bind, fd, (uintptr_t)&address, sizeof(address), 0, 0));
+    const uint32_t subscriptions[] = {3, 4, 8, 19, 32, 36};
+    uint64_t expected = address.nl_groups;
+    for (unsigned i = 0; i < sizeof(subscriptions) / sizeof(subscriptions[0]); ++i) {
+        uint32_t group = subscriptions[i];
+        assert(!call(__NR_setsockopt, fd, SOL_NETLINK, NETLINK_ADD_MEMBERSHIP,
+                     (uintptr_t)&group, sizeof(group)));
+        expected |= 1ULL << (group - 1);
+    }
+    uint32_t invalid = 37;
+    assert(call(__NR_setsockopt, fd, SOL_NETLINK, NETLINK_ADD_MEMBERSHIP,
+                (uintptr_t)&invalid, sizeof(invalid)) == -LINUX_EINVAL);
+    uint64_t groups = 0;
+    uint32_t size = sizeof(groups);
+    assert(!call(__NR_getsockopt, fd, SOL_NETLINK, NETLINK_LIST_MEMBERSHIPS,
+                 (uintptr_t)&groups, (uintptr_t)&size));
+    assert(size == sizeof(groups) && groups == expected);
+    size = sizeof(address);
+    assert(!call(__NR_getsockname, fd, (uintptr_t)&address, (uintptr_t)&size, 0, 0));
+    assert(address.nl_groups == (uint32_t)expected);
+    uint32_t high = 36;
+    assert(!call(__NR_setsockopt, fd, SOL_NETLINK, NETLINK_DROP_MEMBERSHIP,
+                 (uintptr_t)&high, sizeof(high)));
+    size = sizeof(groups);
+    assert(!call(__NR_getsockopt, fd, SOL_NETLINK, NETLINK_LIST_MEMBERSHIPS,
+                 (uintptr_t)&groups, (uintptr_t)&size));
+    assert(groups == (uint32_t)expected);
+    task_netlink_release(&files[fd]); files[fd] = (struct task_file){0};
+    assert(!nl_snapshots && allocations == baseline);
+    puts("PASS official network service route groups and 64-bit membership query");
+}
+
 /** @brief Verify packet-info state and multicast membership query boundaries. */
 static void check_netlink_metadata_options(void)
 {
@@ -647,19 +895,20 @@ static void check_netlink_metadata_options(void)
         assert(!call(__NR_getsockopt, fd, SOL_NETLINK, NETLINK_LIST_MEMBERSHIPS,
                      (uintptr_t)groups, (uintptr_t)&size) && !size && groups[0] == UINT32_MAX);
         uint32_t group = i ? 2 : 1;
+        uint32_t bitmap_size = i ? sizeof(uint32_t) : sizeof(groups);
         assert(!call(__NR_setsockopt, fd, SOL_NETLINK, NETLINK_ADD_MEMBERSHIP,
                      (uintptr_t)&group, sizeof(group)));
         for (unsigned capacity = 0; capacity <= sizeof(groups); ++capacity) {
             groups[0] = groups[1] = UINT32_MAX;
             size = capacity;
             assert(!call(__NR_getsockopt, fd, SOL_NETLINK, NETLINK_LIST_MEMBERSHIPS,
-                         (uintptr_t)groups, (uintptr_t)&size) && size == sizeof(uint32_t));
+                         (uintptr_t)groups, (uintptr_t)&size) && size == bitmap_size);
             assert(groups[0] == (capacity >= sizeof(uint32_t) ? 1u << (group - 1) : UINT32_MAX));
-            assert(groups[1] == UINT32_MAX);
+            assert(groups[1] == (!i && capacity == sizeof(groups) ? 0 : UINT32_MAX));
         }
         size = 0;
         assert(!call(__NR_getsockopt, fd, SOL_NETLINK, NETLINK_LIST_MEMBERSHIPS,
-                     0, (uintptr_t)&size) && size == sizeof(uint32_t));
+                     0, (uintptr_t)&size) && size == bitmap_size);
         size = sizeof(groups);
         assert(call(__NR_getsockopt, fd, SOL_NETLINK, NETLINK_LIST_MEMBERSHIPS,
                     0, (uintptr_t)&size) == -LINUX_EFAULT);
@@ -667,7 +916,7 @@ static void check_netlink_metadata_options(void)
                      (uintptr_t)&group, sizeof(group)));
         size = sizeof(groups);
         assert(!call(__NR_getsockopt, fd, SOL_NETLINK, NETLINK_LIST_MEMBERSHIPS,
-                     (uintptr_t)groups, (uintptr_t)&size) && size == sizeof(uint32_t) && !groups[0]);
+                     (uintptr_t)groups, (uintptr_t)&size) && size == bitmap_size && !groups[0]);
         size = UINT32_MAX;
         assert(call(__NR_getsockopt, fd, SOL_NETLINK, NETLINK_LIST_MEMBERSHIPS,
                     (uintptr_t)groups, (uintptr_t)&size) == -LINUX_EINVAL);
@@ -758,7 +1007,7 @@ static void check_uevent_userspace_delivery(void)
                             (uintptr_t)&udev_address, sizeof(udev_address)) == sizeof(payload));
     assert(receive(monitor, output, sizeof(output)) == sizeof(payload));
 
-    nl_multicast(NULL, NETLINK_KOBJECT_UEVENT, 1, payload, sizeof(payload), NULL, NULL);
+    nl_multicast(NULL, NETLINK_KOBJECT_UEVENT, 1, payload, sizeof(payload), NULL, NULL, true);
     assert(task_netlink_recv_staged(&files[kernel], output, sizeof(output), MSG_DONTWAIT,
                                     &from, &from_size, &credentials) == sizeof(payload));
     assert(!from.nl_pid && from.nl_groups == 1 &&
@@ -807,13 +1056,13 @@ static void check_netlink_filter(void)
 
     uint8_t payload[] = {0, 0, 0, 0, 0x12, 0x34, 0x56, 0x78, 0xaa, 0xbb, 0xcc, 0xdd};
     uint8_t output[64];
-    nl_multicast(NULL, NETLINK_KOBJECT_UEVENT, 1, payload, sizeof(payload), NULL, NULL);
+    nl_multicast(NULL, NETLINK_KOBJECT_UEVENT, 1, payload, sizeof(payload), NULL, NULL, true);
     assert(receive(monitor, output, sizeof(output)) == 9);
     assert(!memcmp(output, payload, 9));
-    nl_multicast(NULL, NETLINK_KOBJECT_UEVENT, 1, payload, 7, NULL, NULL);
+    nl_multicast(NULL, NETLINK_KOBJECT_UEVENT, 1, payload, 7, NULL, NULL, true);
     assert(receive(monitor, output, sizeof(output)) == -LINUX_EAGAIN);
     payload[4] = 0x21;
-    nl_multicast(NULL, NETLINK_KOBJECT_UEVENT, 1, payload, sizeof(payload), NULL, NULL);
+    nl_multicast(NULL, NETLINK_KOBJECT_UEVENT, 1, payload, sizeof(payload), NULL, NULL, true);
     assert(receive(monitor, output, sizeof(output)) == -LINUX_EAGAIN);
     payload[4] = 0x12;
 
@@ -830,7 +1079,7 @@ static void check_netlink_filter(void)
     };
     struct sock_fprog expression = {.len = sizeof(arithmetic) / sizeof(arithmetic[0]), .filter = arithmetic};
     assert(!call(__NR_setsockopt, monitor, SOL_SOCKET, SO_ATTACH_FILTER, (uintptr_t)&expression, sizeof(expression)));
-    nl_multicast(NULL, NETLINK_KOBJECT_UEVENT, 1, payload, sizeof(payload), NULL, NULL);
+    nl_multicast(NULL, NETLINK_KOBJECT_UEVENT, 1, payload, sizeof(payload), NULL, NULL, true);
     assert(receive(monitor, output, sizeof(output)) == 9);
     struct sock_filter invalid_path[] = {
         BPF_STMT(BPF_LD | BPF_W | BPF_IMM, 0),
@@ -855,7 +1104,7 @@ static void check_netlink_filter(void)
     };
     struct sock_fprog zero_divisor = {.len = 4, .filter = divide};
     assert(!call(__NR_setsockopt, monitor, SOL_SOCKET, SO_ATTACH_FILTER, (uintptr_t)&zero_divisor, sizeof(zero_divisor)));
-    nl_multicast(NULL, NETLINK_KOBJECT_UEVENT, 1, payload, sizeof(payload), NULL, NULL);
+    nl_multicast(NULL, NETLINK_KOBJECT_UEVENT, 1, payload, sizeof(payload), NULL, NULL, true);
     assert(receive(monitor, output, sizeof(output)) == -LINUX_EAGAIN);
     assert(!call(__NR_setsockopt, monitor, SOL_SOCKET, SO_ATTACH_FILTER, data, sizeof(program)));
 
@@ -867,10 +1116,10 @@ static void check_netlink_filter(void)
         assert(call(__NR_setsockopt, monitor, SOL_SOCKET, SO_ATTACH_FILTER, data, sizeof(program)) == -LINUX_ENOMEM);
         allocation_fail_after = -1;
     }
-    nl_multicast(NULL, NETLINK_KOBJECT_UEVENT, 1, payload, sizeof(payload), NULL, NULL);
+    nl_multicast(NULL, NETLINK_KOBJECT_UEVENT, 1, payload, sizeof(payload), NULL, NULL, true);
     assert(receive(monitor, output, sizeof(output)) == 9);
     assert(!call(__NR_setsockopt, monitor, SOL_SOCKET, SO_DETACH_FILTER, (uintptr_t)&value, sizeof(value)));
-    nl_multicast(NULL, NETLINK_KOBJECT_UEVENT, 1, payload, sizeof(payload), NULL, NULL);
+    nl_multicast(NULL, NETLINK_KOBJECT_UEVENT, 1, payload, sizeof(payload), NULL, NULL, true);
     assert(receive(monitor, output, sizeof(output)) == (int)sizeof(payload));
 
     struct sock_filter reject[] = {BPF_STMT(BPF_RET | BPF_K, 0)};
@@ -1115,7 +1364,7 @@ static void check_scoped_link_events(void)
         sockets[i] = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, NETLINK_ROUTE, 0, 0);
         assert(sockets[i] >= 0);
         unsigned before = allocations;
-        int capture_allocations = scopes[i] ? 2 : 4;
+        int capture_allocations = scopes[i] ? 2 : 5;
         for (int fail = 0; fail < capture_allocations; ++fail) {
             allocation_fail_after = fail;
             assert(call(__NR_bind, sockets[i], (uintptr_t)&address, sizeof(address), 0, 0) == -LINUX_ENOMEM);
@@ -1164,6 +1413,109 @@ static void check_scoped_link_events(void)
     puts("PASS scoped link events: capture rollback, delivery, overrun, retry and last subscriber");
 }
 
+/** @brief Validate one IPv4 notification's serialized value and source group. */
+static void check_ipv4_event(int fd, uint16_t type, uint32_t expected, uint32_t index)
+{
+    unsigned char output[512];
+    struct sockaddr_nl source;
+    uint32_t size = sizeof(source);
+    int bytes = task_netlink_recv(&files[fd], output, sizeof(output), MSG_DONTWAIT,
+                                 (uintptr_t)&source, (uintptr_t)&size);
+    const struct nlmsghdr *header = (const void *)output;
+    assert(bytes > 0 && header->nlmsg_len == (uint32_t)bytes);
+    assert(header->nlmsg_type == type && !header->nlmsg_flags && !header->nlmsg_seq);
+    bool address = type == RTM_NEWADDR || type == RTM_DELADDR;
+    uint32_t payload = address ? sizeof(struct ifaddrmsg) : sizeof(struct rtmsg);
+    assert(!source.nl_pid && source.nl_groups == (address ? 0x10u : 0x40u));
+    if (address) {
+        const struct ifaddrmsg *message = (const void *)(header + 1);
+        assert(message->ifa_family == AF_INET && message->ifa_index == index);
+    } else {
+        assert(((const struct rtmsg *)(header + 1))->rtm_family == AF_INET);
+    }
+    const struct rtattr *attrs[RTA_NH_ID + 1] = {0};
+    assert(!nl_parse_attrs((const uint8_t *)(header + 1) + payload,
+                          bytes - sizeof(*header) - payload, attrs, RTA_NH_ID + 1));
+    uint32_t actual = 0;
+    assert(!nl_copy_attr(attrs[address ? IFA_LOCAL : RTA_DST], &actual, sizeof(actual)));
+    assert(__builtin_bswap32(actual) == expected);
+    if (address) assert(attrs[IFA_LABEL]);
+    else {
+        assert(!nl_copy_attr(attrs[RTA_OIF], &actual, sizeof(actual)));
+        assert(actual == index);
+    }
+}
+
+/** @brief Keep IPv4 notifications scoped and preserve snapshots across capture OOM. */
+static void check_scoped_ipv4_events(void)
+{
+    unsigned baseline = allocations;
+    struct net_namespace *first, *second;
+    assert(!net_namespace_create(NULL, &first));
+    assert(!net_namespace_create(NULL, &second));
+    assert(!net_interface_set_up(first, NET_IF_LOOPBACK, true));
+    assert(!net_interface_set_up(second, NET_IF_LOOPBACK, true));
+    struct net_namespace *scopes[] = {first, second, NULL};
+    int sockets[3];
+    struct sockaddr_nl address = {.nl_family = AF_NETLINK, .nl_groups = 0x50};
+    for (unsigned i = 0; i < 3; ++i) {
+        current.net_ns = scopes[i];
+        sockets[i] = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, NETLINK_ROUTE, 0, 0);
+        assert(sockets[i] >= 0);
+        assert(!call(__NR_bind, sockets[i], (uintptr_t)&address, sizeof(address), 0, 0));
+    }
+    current.net_ns = second;
+    assert(!net_interface_configure_ipv4(first, 1, 0xc6336401u, 0xffffff00u, 0xc63364ffu));
+    check_ipv4_event(sockets[0], RTM_DELADDR, 0x7f000001u, 1);
+    check_ipv4_event(sockets[0], RTM_NEWADDR, 0xc6336401u, 1);
+    check_ipv4_event(sockets[0], RTM_DELROUTE, 0x7f000000u, 1);
+    check_ipv4_event(sockets[0], RTM_NEWROUTE, 0xc6336400u, 1);
+    unsigned char output[512];
+    for (unsigned i = 0; i < 3; ++i)
+        assert(receive(sockets[i], output, sizeof(output)) == -LINUX_EAGAIN);
+    struct net_ipv4_route route = {.destination = 0xcb007100u, .mask = 0xffffff00u,
+        .ifindex = 1, .metric = 7, .flags = RTF_UP};
+    assert(!net_ipv4_route_update(first, &route, false, false));
+    netlink_network_changed(first);
+    check_ipv4_event(sockets[0], RTM_NEWROUTE, route.destination, 1);
+    route.metric = 8;
+    assert(!net_ipv4_route_update(first, &route, false, true));
+    netlink_network_changed(first);
+    check_ipv4_event(sockets[0], RTM_DELROUTE, route.destination, 1);
+    check_ipv4_event(sockets[0], RTM_NEWROUTE, route.destination, 1);
+    for (int fail = 0; fail < 2; ++fail) {
+        uint32_t next = 0xc6336402u + (uint32_t)fail;
+        unsigned before = allocations;
+        allocation_fail_after = fail;
+        assert(!net_interface_configure_ipv4(first, 1, next, 0xffffff00u, 0xc63364ffu));
+        allocation_fail_after = -1;
+        assert(allocations == before);
+        assert(receive(sockets[0], output, sizeof(output)) == -LINUX_ENOBUFS);
+        for (unsigned i = 1; i < 3; ++i)
+            assert(receive(sockets[i], output, sizeof(output)) == -LINUX_EAGAIN);
+        netlink_network_changed(first);
+        check_ipv4_event(sockets[0], RTM_DELADDR, next - 1, 1);
+        check_ipv4_event(sockets[0], RTM_NEWADDR, next, 1);
+        assert(receive(sockets[0], output, sizeof(output)) == -LINUX_EAGAIN);
+    }
+    assert(!net_interface_register(3));
+    assert(!net_interface_configure_ipv4(NULL, 3, 0xc0000201u, 0xffffff00u, 0xc00002ffu));
+    check_ipv4_event(sockets[2], RTM_NEWADDR, 0xc0000201u, 3);
+    check_ipv4_event(sockets[2], RTM_NEWROUTE, 0xc0000200u, 3);
+    net_interface_remove(3);
+    netlink_network_changed(NULL);
+    check_ipv4_event(sockets[2], RTM_DELADDR, 0xc0000201u, 3);
+    check_ipv4_event(sockets[2], RTM_DELROUTE, 0xc0000200u, 3);
+    for (unsigned i = 0; i < 3; ++i) {
+        assert(receive(sockets[i], output, sizeof(output)) == -LINUX_EAGAIN);
+        task_netlink_release(&files[sockets[i]]); files[sockets[i]] = (struct task_file){0};
+    }
+    current = (struct task){0};
+    net_namespace_put(first); net_namespace_put(second);
+    assert(!nl_snapshots && allocations == baseline);
+    puts("PASS IPv4 notifications: scope, address/route replacement, OOM retry and detached interface");
+}
+
 /* Check the actual serialized address in both dumps and multicast messages. */
 static void check_ipv6_record(const void *buffer, unsigned bytes, uint16_t type,
                               const struct in6_addr *expected)
@@ -1182,9 +1534,9 @@ static void check_ipv6_record(const void *buffer, unsigned bytes, uint16_t type,
         const struct rtmsg *message = (const void *)(header + 1);
         assert(message->rtm_family == AF_INET6 && message->rtm_dst_len == 64);
     }
-    const struct rtattr *attrs[16] = {0};
+    const struct rtattr *attrs[RTA_NH_ID + 1] = {0};
     assert(!nl_parse_attrs((const uint8_t *)(header + 1) + payload,
-                          bytes - sizeof(*header) - payload, attrs, 16));
+                          bytes - sizeof(*header) - payload, attrs, RTA_NH_ID + 1));
     struct in6_addr actual = {0};
     unsigned kind = address ? IFA_ADDRESS : RTA_DST;
     assert(attrs[kind] && !nl_copy_attr(attrs[kind], &actual, sizeof(actual)));
@@ -1198,6 +1550,10 @@ static void check_ipv6_ack(int fd, const void *request, unsigned bytes, int erro
     assert(receive(fd, output, sizeof(output)) >= (int)(sizeof(struct nlmsghdr) + sizeof(struct nlmsgerr)));
     const struct nlmsghdr *header = (const void *)output;
     assert(header->nlmsg_type == NLMSG_ERROR);
+    if (((const struct nlmsgerr *)(header + 1))->error != error)
+        fprintf(stderr, "netlink request %u returned %d, expected %d\n",
+                ((const struct nlmsghdr *)request)->nlmsg_type,
+                ((const struct nlmsgerr *)(header + 1))->error, error);
     assert(((const struct nlmsgerr *)(header + 1))->error == error);
     assert(receive(fd, output, sizeof(output)) == -LINUX_EAGAIN);
 }
@@ -1314,13 +1670,14 @@ static void check_scoped_ipv6_control(void)
     assert(!scoped_ipv6[0].has_route && scoped_ipv6[1].has_route);
     check_ipv6_event(listeners, RTM_DELROUTE, &route.ip);
     address.h.nlmsg_type = RTM_NEWADDR;
-    address.h.nlmsg_flags |= NLM_F_CREATE | NLM_F_EXCL;
+    address.h.nlmsg_flags |= NLM_F_REPLACE;
     route.h.nlmsg_type = RTM_NEWROUTE;
-    route.h.nlmsg_flags |= NLM_F_CREATE | NLM_F_EXCL;
+    route.h.nlmsg_flags |= NLM_F_CREATE | NLM_F_APPEND;
     check_ipv6_ack(command, &address, sizeof(address), 0);
     check_ipv6_event(listeners, RTM_NEWADDR, &address.ip);
     check_ipv6_ack(command, &route, sizeof(route), 0);
     check_ipv6_event(listeners, RTM_NEWROUTE, &route.ip);
+    check_ipv6_ack(command, &route, sizeof(route), -LINUX_EEXIST);
     assert(!net_ipv6_interface_ioctl(scopes[0], SIOCDIFADDR, (uintptr_t)&in6));
     check_ipv6_event(listeners, RTM_DELADDR, &address.ip);
     assert(!net_ipv6_interface_ioctl(scopes[0], SIOCDELRT, (uintptr_t)&in6route));
@@ -1345,28 +1702,492 @@ static void check_scoped_ipv6_control(void)
     puts("PASS scoped IPv6 control dumps, mutations, notifications, proc and owner authority");
 }
 
+/** @brief Check controller replies using their public wire attributes. */
+static void check_ctrl_reply(const unsigned char *output, unsigned bytes, uint32_t port, bool dump)
+{
+    const struct nlmsghdr *header = (const void *)output;
+    assert(bytes >= NLMSG_HDRLEN + GENL_HDRLEN && header->nlmsg_len == bytes);
+    assert(header->nlmsg_type == GENL_ID_CTRL && header->nlmsg_seq == 901);
+    assert(header->nlmsg_pid == port && header->nlmsg_flags == (dump ? NLM_F_MULTI : 0));
+    const struct genlmsghdr *body = (const void *)(header + 1);
+    assert(body->cmd == CTRL_CMD_NEWFAMILY && body->version == 2 && !body->reserved);
+    unsigned found = 0;
+    for (unsigned offset = NLMSG_HDRLEN + GENL_HDRLEN; offset < bytes;) {
+        const struct nlattr *attr = (const void *)(output + offset);
+        assert(bytes - offset >= NLA_HDRLEN && attr->nla_len >= NLA_HDRLEN);
+        assert(attr->nla_len <= bytes - offset);
+        const void *value = attr + 1;
+        uint32_t number;
+        switch (attr->nla_type) {
+        case CTRL_ATTR_FAMILY_NAME:
+            assert(attr->nla_len == 11 && !memcmp(value, "nlctrl", 7)); found |= 1; break;
+        case CTRL_ATTR_FAMILY_ID: {
+            uint16_t id;
+            assert(attr->nla_len == 6); memcpy(&id, value, sizeof(id));
+            assert(id == 16); found |= 2; break;
+        }
+        case CTRL_ATTR_VERSION:
+        case CTRL_ATTR_HDRSIZE:
+        case CTRL_ATTR_MAXATTR:
+            assert(attr->nla_len == 8); memcpy(&number, value, sizeof(number));
+            assert(number == (attr->nla_type == CTRL_ATTR_VERSION ? 2u : 0u));
+            found |= 1u << attr->nla_type; break;
+        case CTRL_ATTR_OPS: {
+            const struct nlattr *entry = value;
+            assert(entry->nla_len == 20 && entry->nla_type == 1);
+            const struct nlattr *id = entry + 1;
+            assert(id->nla_len == 8 && id->nla_type == CTRL_ATTR_OP_ID);
+            memcpy(&number, id + 1, sizeof(number)); assert(number == CTRL_CMD_GETFAMILY);
+            const struct nlattr *flags = (const void *)((const unsigned char *)id + 8);
+            assert(flags->nla_len == 8 && flags->nla_type == CTRL_ATTR_OP_FLAGS);
+            memcpy(&number, flags + 1, sizeof(number));
+            assert(number == (GENL_CMD_CAP_DO | GENL_CMD_CAP_DUMP)); found |= 64; break;
+        }
+        case CTRL_ATTR_MCAST_GROUPS: {
+            const struct nlattr *entry = value;
+            assert(entry->nla_len == 24 && entry->nla_type == 1);
+            const struct nlattr *id = entry + 1;
+            assert(id->nla_len == 8 && id->nla_type == CTRL_ATTR_MCAST_GRP_ID);
+            memcpy(&number, id + 1, sizeof(number)); assert(number == 16);
+            const struct nlattr *name = (const void *)((const unsigned char *)id + 8);
+            assert(name->nla_len == 11 && name->nla_type == CTRL_ATTR_MCAST_GRP_NAME);
+            assert(!memcmp(name + 1, "notify", 7)); found |= 128; break;
+        }
+        default: assert(false);
+        }
+        offset += NLA_ALIGN(attr->nla_len);
+    }
+    assert(found == (1u | 2u | 8u | 16u | 32u | 64u | 128u));
+}
+
+/** @brief Preserve Linux error payloads and sequence for generic control failures. */
+static void check_ctrl_error(int fd, const void *request, unsigned length, int error)
+{
+    assert(send_req(fd, request, length) == (int)length);
+    unsigned char output[8192];
+    int count = receive(fd, output, sizeof(output));
+    assert(count == (int)(NLMSG_HDRLEN + sizeof(int32_t) + length));
+    const struct nlmsghdr *header = (const void *)output;
+    const struct nlmsghdr *original = request;
+    assert(header->nlmsg_type == NLMSG_ERROR && header->nlmsg_seq == original->nlmsg_seq);
+    const struct nlmsgerr *reply = (const void *)(header + 1);
+    assert(reply->error == error && !memcmp(&reply->msg, request, length));
+    assert(receive(fd, output, sizeof(output)) == -LINUX_EAGAIN);
+}
+
+/** @brief Exercise real generic controller lookup, dump, queue rollback and retained scope. */
+static void check_generic_netlink(void)
+{
+    unsigned baseline = allocations;
+    struct net_namespace *scope;
+    assert(!net_namespace_create(NULL, &scope));
+    current.net_ns = scope;
+    int fd = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC,
+                      NETLINK_GENERIC, 0, 0);
+    assert(fd >= 0 && (files[fd].fd_flags & RELIEFOS_FD_CLOEXEC));
+    assert(scope->references == 2);
+    const struct sockaddr_nl address = {.nl_family = AF_NETLINK, .nl_pid = 901};
+    assert(!call(__NR_bind, fd, (uintptr_t)&address, sizeof(address), 0, 0));
+    current.net_ns = NULL;
+    struct {
+        struct nlmsghdr header;
+        struct genlmsghdr body;
+        struct nlattr attr;
+        char name[16];
+    } query = {
+        .header = {.nlmsg_len = 32, .nlmsg_type = GENL_ID_CTRL,
+                   .nlmsg_flags = NLM_F_REQUEST, .nlmsg_seq = 901},
+        .body = {.cmd = CTRL_CMD_GETFAMILY, .version = 1},
+        .attr = {.nla_len = 11, .nla_type = CTRL_ATTR_FAMILY_NAME}, .name = "nlctrl"
+    };
+    unsigned char output[8192];
+    assert(send_req(fd, &query, 32) == 32);
+    struct sockaddr_nl source = {0}; uint32_t source_size = sizeof(source);
+    int count = task_netlink_recv(&files[fd], output, sizeof(output), MSG_DONTWAIT,
+                                  (uintptr_t)&source, (uintptr_t)&source_size);
+    assert(count > 0 && source.nl_family == AF_NETLINK && !source.nl_pid && !source.nl_groups);
+    check_ctrl_reply(output, (unsigned)count, 901, false);
+    assert(!nl_snapshots); /* Generic membership must never capture route baselines. */
+    /* A final attribute needs no trailing alignment bytes, and reserved tail bytes are ignored. */
+    query.header.nlmsg_len = 31;
+    assert(send_req(fd, &query, 31) == 31);
+    count = receive(fd, output, sizeof(output));
+    assert(count > 0); check_ctrl_reply(output, (unsigned)count, 901, false);
+    unsigned char padded[152] = {0};
+    memcpy(padded, &query, 31);
+    assert(send_req(fd, padded, sizeof(padded)) == sizeof(padded));
+    count = receive(fd, output, sizeof(output));
+    assert(count > 0); check_ctrl_reply(output, (unsigned)count, 901, false);
+    query.header.nlmsg_len = 32;
+    unsigned char batch[64];
+    memcpy(batch, &query, 32); memcpy(batch + 32, &query, 32);
+    assert(send_req(fd, batch, sizeof(batch)) == sizeof(batch));
+    count = receive(fd, output, sizeof(output));
+    assert(count > 0);
+    unsigned first_size = ((struct nlmsghdr *)(void *)output)->nlmsg_len;
+    assert((unsigned)count == first_size * 2);
+    check_ctrl_reply(output, first_size, 901, false);
+    check_ctrl_reply(output + first_size, first_size, 901, false);
+    query.header.nlmsg_flags |= NLM_F_ACK;
+    query.header.nlmsg_len = 28; query.attr.nla_type = CTRL_ATTR_FAMILY_ID; query.attr.nla_len = 6;
+    uint16_t id = GENL_ID_CTRL; memcpy(query.name, &id, sizeof(id));
+    assert(send_req(fd, &query, 28) == 28);
+    count = receive(fd, output, sizeof(output));
+    struct nlmsghdr *reply = (void *)output;
+    unsigned family_size = NLMSG_ALIGN(reply->nlmsg_len);
+    assert(count == (int)(family_size + NLMSG_HDRLEN + sizeof(struct nlmsgerr)));
+    check_ctrl_reply(output, family_size, 901, false);
+    reply = (void *)(output + family_size);
+    assert(reply->nlmsg_type == NLMSG_ERROR && !((struct nlmsgerr *)(reply + 1))->error);
+    query.header.nlmsg_flags = NLM_F_REQUEST;
+    id = 1023; memcpy(query.name, &id, sizeof(id));
+    check_ctrl_error(fd, &query, 28, -LINUX_ENOENT);
+    query.header.nlmsg_len = 32; query.attr.nla_type = CTRL_ATTR_FAMILY_NAME; query.attr.nla_len = 12;
+    memcpy(query.name, "nl80211", 8);
+    check_ctrl_error(fd, &query, 32, -LINUX_ENOENT);
+    query.attr.nla_len = 10; memcpy(query.name, "nlctrl", 6);
+    check_ctrl_error(fd, &query, 32, -LINUX_EINVAL);
+    query.header.nlmsg_flags |= NLM_F_DUMP;
+    check_ctrl_error(fd, &query, 32, -LINUX_EINVAL);
+    query.header.nlmsg_flags = NLM_F_REQUEST;
+    query.attr.nla_len = 4;
+    check_ctrl_error(fd, &query, 32, -LINUX_EINVAL);
+    query.attr.nla_len = 5; query.attr.nla_type = CTRL_ATTR_FAMILY_ID;
+    check_ctrl_error(fd, &query, 32, -LINUX_ERANGE);
+    query.header.nlmsg_len = 20;
+    check_ctrl_error(fd, &query, 20, -LINUX_EINVAL);
+    query.header.nlmsg_type = 1023;
+    check_ctrl_error(fd, &query, 20, -LINUX_ENOENT);
+    query.header.nlmsg_type = GENL_ID_CTRL; query.body.cmd = CTRL_CMD_DELFAMILY;
+    check_ctrl_error(fd, &query, 20, -LINUX_EOPNOTSUPP);
+    query.body.cmd = CTRL_CMD_GETFAMILY;
+    query.header.nlmsg_len = 16;
+    check_ctrl_error(fd, &query, 16, -LINUX_EINVAL);
+    query.header.nlmsg_len = 20;
+    const uint16_t ignored_types[] = {GENL_ID_CTRL, NLMSG_NOOP};
+    for (unsigned i = 0; i < 2; ++i) {
+        query.header.nlmsg_type = ignored_types[i];
+        query.header.nlmsg_flags = i ? NLM_F_REQUEST | NLM_F_ACK : NLM_F_ACK;
+        assert(send_req(fd, &query, 20) == 20);
+        count = receive(fd, output, sizeof(output));
+        assert(count == (int)(NLMSG_HDRLEN + sizeof(struct nlmsgerr)));
+        reply = (void *)output;
+        assert(reply->nlmsg_type == NLMSG_ERROR && !((struct nlmsgerr *)(reply + 1))->error);
+    }
+    query.header.nlmsg_type = GENL_ID_CTRL;
+    query.header.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+    for (int failure = 0; failure < 3; ++failure) {
+        unsigned before = allocations;
+        allocation_fail_after = failure;
+        assert(send_req(fd, &query, 20) == -LINUX_ENOMEM);
+        allocation_fail_after = -1;
+        assert(allocations == before && !nl_socket(&files[fd])->queued_bytes);
+        assert(receive(fd, output, sizeof(output)) == -LINUX_EAGAIN);
+    }
+    int budget = 8192;
+    assert(!call(__NR_setsockopt, fd, SOL_SOCKET, SO_RCVBUF, (uintptr_t)&budget, sizeof(budget)));
+    assert(send_req(fd, &query, 20) == 20);
+    assert(send_req(fd, &query, 20) == -LINUX_ENOBUFS);
+    count = receive_dump(fd, output, sizeof(output));
+    check_ctrl_reply(output, (unsigned)count, 901, true);
+    assert(receive(fd, output, sizeof(output)) == -LINUX_EAGAIN);
+    assert(send_req(fd, &query, 20) == 20);
+    assert(receive_dump(fd, output, sizeof(output)) > 0);
+    uint32_t group = 16;
+    assert(!call(__NR_setsockopt, fd, SOL_NETLINK, NETLINK_ADD_MEMBERSHIP,
+                 (uintptr_t)&group, sizeof(group)));
+    assert(!nl_snapshots);
+    group = 1;
+    assert(call(__NR_setsockopt, fd, SOL_NETLINK, NETLINK_ADD_MEMBERSHIP,
+                (uintptr_t)&group, sizeof(group)) == -LINUX_EINVAL);
+    uint32_t memberships = 0, size = sizeof(memberships);
+    assert(!call(__NR_getsockopt, fd, SOL_NETLINK, NETLINK_LIST_MEMBERSHIPS,
+                 (uintptr_t)&memberships, (uintptr_t)&size));
+    assert(size == 4 && memberships == 0x8000);
+    group = 16;
+    assert(!call(__NR_setsockopt, fd, SOL_NETLINK, NETLINK_DROP_MEMBERSHIP,
+                 (uintptr_t)&group, sizeof(group)));
+    /* Final close also releases a pending multipart reply and the creating scope. */
+    assert(send_req(fd, &query, 20) == 20);
+    net_namespace_put(scope);
+    task_netlink_release(&files[fd]); files[fd] = (struct task_file){0};
+    assert(allocations == baseline && !netlink_sockets && !nl_snapshots);
+    puts("PASS generic netlink nlctrl lookup/dump, Linux errors, ACK, groups, queues and creating scope");
+}
+
+/** @brief Reproduce udev's indexed rename and observe the public name and move events. */
+static void check_link_rename(void)
+{
+    unsigned baseline = allocations;
+    current = (struct task){.cap_effective = 1ULL << CAP_NET_ADMIN};
+    int command = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, NETLINK_ROUTE, 0, 0);
+    int listener = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, NETLINK_ROUTE, 0, 0);
+    int events = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, NETLINK_KOBJECT_UEVENT, 0, 0);
+    assert(command >= 0 && listener >= 0 && events >= 0);
+    struct sockaddr_nl address = {.nl_family = AF_NETLINK, .nl_groups = RTMGRP_LINK};
+    assert(!call(__NR_bind, listener, (uintptr_t)&address, sizeof(address), 0, 0));
+    address.nl_groups = 1;
+    assert(!call(__NR_bind, events, (uintptr_t)&address, sizeof(address), 0, 0));
+    struct {
+        struct nlmsghdr header;
+        struct ifinfomsg link;
+        struct rtattr attribute;
+        char name[NET_IF_NAME_LEN];
+    } request = {
+        .header = {.nlmsg_len = sizeof(request), .nlmsg_type = RTM_SETLINK,
+                   .nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK},
+        .link = {.ifi_index = 2},
+        .attribute = {.rta_len = sizeof(struct rtattr) + NET_IF_NAME_LEN, .rta_type = IFLA_IFNAME},
+        .name = "enp0s3"};
+    current.cap_effective = 0;
+    check_ipv6_ack(command, &request, sizeof(request), -LINUX_EPERM);
+    current.cap_effective = 1ULL << CAP_NET_ADMIN;
+    check_ipv6_ack(command, &request, sizeof(request), 0);
+    assert(net_interface_index(NULL, "enp0s3") == 2 && !net_interface_index(NULL, "eth0"));
+    char name[NET_IF_NAME_LEN];
+    assert(net_interface_name(NULL, 2, name) && !strcmp(name, "enp0s3"));
+    struct ifreq ifr = {.ifr_name = "enp0s3"};
+    assert(!net_interface_ioctl(NULL, SIOCGIFINDEX, (uintptr_t)&ifr) && ifr.data.value == 2);
+    memset(&ifr, 0, sizeof(ifr));
+    ifr.data.value = 2;
+    assert(!net_interface_ioctl(NULL, SIOCGIFNAME, (uintptr_t)&ifr) && !strcmp(ifr.ifr_name, "enp0s3"));
+    unsigned char output[1024];
+    int bytes = receive(listener, output, sizeof(output));
+    assert(bytes > 0);
+    const struct nlmsghdr *header = (const void *)output;
+    assert(header->nlmsg_type == RTM_NEWLINK && !header->nlmsg_seq);
+    const struct ifinfomsg *link = (const void *)(header + 1);
+    assert(link->ifi_index == 2);
+    const struct rtattr *attrs[17] = {0};
+    assert(!nl_parse_attrs((const uint8_t *)(link + 1), bytes - sizeof(*header) - sizeof(*link), attrs, 17));
+    assert(attrs[IFLA_IFNAME] && !strcmp((const char *)(attrs[IFLA_IFNAME] + 1), "enp0s3"));
+    bytes = receive(events, output, sizeof(output));
+    static const char expected[] = "move@/devices/pci0000:00/0000:00:00.0/net/enp0s3\0ACTION=move\0"
+        "DEVPATH=/devices/pci0000:00/0000:00:00.0/net/enp0s3\0SUBSYSTEM=net\0"
+        "INTERFACE=enp0s3\0IFINDEX=2\0DEVPATH_OLD=/devices/pci0000:00/0000:00:00.0/net/eth0\0SEQNUM=";
+    assert(bytes > (int)sizeof(expected) && !memcmp(output, expected, sizeof(expected) - 1));
+    check_ipv6_ack(command, &request, sizeof(request), 0);
+    assert(receive(listener, output, sizeof(output)) == -LINUX_EAGAIN);
+    assert(receive(events, output, sizeof(output)) == -LINUX_EAGAIN);
+    const char *invalid[] = {"", ".", "..", "bad/name", "bad:name", "bad name", "bad\tname",
+                             "lo", "bad%q", "bad%d%d", "12345678901234%"};
+    for (unsigned i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        memset(request.name, 0, sizeof(request.name));
+        strcpy(request.name, invalid[i]);
+        int error = i == 0 ? 0 : i == 7 ? -LINUX_EEXIST : -LINUX_EINVAL;
+        check_ipv6_ack(command, &request, sizeof(request), error);
+        assert(net_interface_index(NULL, "enp0s3") == 2);
+        assert(receive(listener, output, sizeof(output)) == -LINUX_EAGAIN);
+        assert(receive(events, output, sizeof(output)) == -LINUX_EAGAIN);
+    }
+    memset(request.name, 'x', sizeof(request.name));
+    check_ipv6_ack(command, &request, sizeof(request), -LINUX_EINVAL);
+    strcpy(ifr.ifr_name, "enp0s3");
+    strcpy((char *)ifr.data.pad, "nic%d");
+    current.cap_effective = 0;
+    assert(net_interface_ioctl(NULL, SIOCSIFNAME, (uintptr_t)&ifr) == -LINUX_EPERM);
+    current.cap_effective = 1ULL << CAP_NET_ADMIN;
+    assert(!net_interface_ioctl(NULL, SIOCSIFNAME, (uintptr_t)&ifr));
+    assert(net_interface_index(NULL, "nic0") == 2 && !net_interface_index(NULL, "enp0s3"));
+    assert(net_interface_is_up(NULL, 2));
+    strcpy(request.name, "eth0");
+    check_ipv6_ack(command, &request, sizeof(request), 0);
+    for (unsigned i = 0; i < 4; ++i) if (files[i].used) {
+        task_netlink_release(&files[i]);
+        files[i] = (struct task_file){0};
+    }
+    struct net_namespace *first, *second;
+    assert(!net_namespace_create(NULL, &first) && !net_namespace_create(NULL, &second));
+    current.net_ns = first;
+    command = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, NETLINK_ROUTE, 0, 0);
+    assert(command >= 0);
+    current.net_ns = second;
+    request.link.ifi_index = NET_IF_LOOPBACK;
+    strcpy(request.name, "eth0");
+    check_ipv6_ack(command, &request, sizeof(request), 0);
+    assert(net_interface_index(first, "eth0") == 1 && !net_interface_index(first, "lo"));
+    assert(net_interface_index(second, "lo") == 1 && !net_interface_index(second, "eth0"));
+    assert(net_interface_index(NULL, "eth0") == 2 && net_interface_index(NULL, "lo") == 1);
+    task_netlink_release(&files[command]);
+    files[command] = (struct task_file){0};
+    current = (struct task){0};
+    net_namespace_put(first);
+    net_namespace_put(second);
+    assert(allocations == baseline);
+    puts("PASS indexed interface rename: permission, ioctl, name collision and route/move notifications");
+}
+
+/** @brief Exercise networkd's DHCP address lifetime and prefix-route metric through rtnetlink. */
+static void check_networkd_address(void)
+{
+    struct net_interface *iface = net_interface_get(NULL, 2);
+    struct net_interface saved = *iface;
+    struct task saved_task = current;
+    current = (struct task){.cap_effective = 1ULL << CAP_NET_ADMIN};
+    int fd = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, NETLINK_ROUTE, 0, 0);
+    assert(fd >= 0);
+    struct {
+        struct nlmsghdr header;
+        struct ifaddrmsg address;
+        struct { struct rtattr attr; uint32_t value; } local, flags, metric;
+        struct { struct rtattr attr; struct ifa_cacheinfo value; } cache;
+    } request = {
+        .header = {.nlmsg_len = sizeof(request), .nlmsg_type = RTM_NEWADDR,
+            .nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_REPLACE},
+        .address = {.ifa_family = AF_INET, .ifa_prefixlen = 24, .ifa_index = 2},
+        .local = {{8, IFA_LOCAL}, __builtin_bswap32(0x0a00020f)},
+        .flags = {{8, IFA_FLAGS}, 0x200}, /* IFA_F_NOPREFIXROUTE */
+        .metric = {{8, 9}, 1024}, /* IFA_RT_PRIORITY */
+        .cache = {{20, IFA_CACHEINFO}, {.ifa_prefered = 10, .ifa_valid = 20}},
+    };
+    check_ipv6_ack(fd, &request, sizeof(request), 0);
+    assert(iface->config.local_ip == 0x0a00020f);
+    struct { struct nlmsghdr header; struct ifaddrmsg address; } dump = {
+        .header = {.nlmsg_len = sizeof(dump), .nlmsg_type = RTM_GETADDR,
+            .nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP},
+        .address = {.ifa_family = AF_INET, .ifa_index = 2},
+    };
+    assert(send_req(fd, &dump, sizeof(dump)) == sizeof(dump));
+    unsigned char output[512];
+    int bytes = receive_dump(fd, output, sizeof(output));
+    struct nlmsghdr *header = (void *)output;
+    assert(header->nlmsg_type == RTM_NEWADDR && bytes == (int)header->nlmsg_len);
+    const struct rtattr *attrs[16] = {0};
+    assert(!nl_parse_attrs(output + 24, header->nlmsg_len - 24, attrs, 16));
+    uint32_t flags = 0, metric = 0;
+    struct ifa_cacheinfo cache = {0};
+    assert(attrs[IFA_FLAGS] && !nl_copy_attr(attrs[IFA_FLAGS], &flags, 4) && flags == 0x200);
+    assert(attrs[9] && !nl_copy_attr(attrs[9], &metric, 4) && metric == 1024);
+    assert(attrs[IFA_CACHEINFO] && !nl_copy_attr(attrs[IFA_CACHEINFO], &cache, sizeof(cache)));
+    assert(cache.ifa_prefered == 10 && cache.ifa_valid == 20);
+    struct net_ipv4_route routes[8];
+    unsigned count = net_ipv4_routes(NULL, routes, 8);
+    for (unsigned i = 0; i < count; ++i)
+        assert(routes[i].ifindex != 2 || routes[i].mask != 0xffffff00);
+    struct {
+        struct nlmsghdr header;
+        struct rtmsg route;
+        struct { struct rtattr attr; uint32_t value; } gateway, interface, metric, source;
+    } gateway = {
+        .header = {.nlmsg_len = sizeof(gateway), .nlmsg_type = RTM_NEWROUTE,
+            .nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_APPEND},
+        .route = {.rtm_family = AF_INET, .rtm_table = RT_TABLE_MAIN,
+            .rtm_protocol = 16, .rtm_type = RTN_UNICAST, .rtm_flags = RTNH_F_ONLINK}, /* RTPROT_DHCP */
+        .gateway = {{8, RTA_GATEWAY}, __builtin_bswap32(0x0a000202)},
+        .interface = {{8, RTA_OIF}, 2}, .metric = {{8, RTA_PRIORITY}, 1024},
+        .source = {{8, RTA_PREFSRC}, __builtin_bswap32(0x0a00020f)},
+    };
+    check_ipv6_ack(fd, &gateway, sizeof(gateway), 0);
+    check_ipv6_ack(fd, &gateway, sizeof(gateway), -LINUX_EEXIST);
+    struct net_ipv4_path path;
+    assert(!net_ipv4_route_lookup(NULL, 0x08080808, 0, 0, &path));
+    assert(path.ifindex == 2 && path.source == 0x0a00020f && path.next_hop == 0x0a000202);
+    gateway.header.nlmsg_type = RTM_DELROUTE;
+    gateway.header.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+    check_ipv6_ack(fd, &gateway, sizeof(gateway), 0);
+    request.cache.value.ifa_prefered = 21;
+    check_ipv6_ack(fd, &request, sizeof(request), -LINUX_EINVAL);
+    assert(iface->config.local_ip == 0x0a00020f);
+    uint64_t saved_time=uptime_ms;
+    uptime_ms+=10000;
+    net_interface_ipv4_poll(NULL);
+    assert(iface->config.local_ip==0x0a00020f && (iface->ipv4_address.flags & IFA_F_DEPRECATED));
+    uptime_ms+=10000;
+    net_interface_ipv4_poll(NULL);
+    assert(!iface->config.local_ip && !iface->config.gateway_ip);
+    uptime_ms=saved_time;
+    *iface = saved;
+    task_netlink_release(&files[fd]); files[fd] = (struct task_file){0};
+    current = saved_task;
+    puts("PASS networkd DHCP address lifetime, flags, metric and atomic validation");
+}
+
+/** @brief Exercise networkd's standalone IPv6 gateway creation through its actual socket entry. */
+static void check_networkd_nexthop(void)
+{
+    struct task saved = current;
+    current = (struct task){.cap_effective = 1ULL << CAP_NET_ADMIN};
+    int fd = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, NETLINK_ROUTE, 0, 0);
+    assert(fd >= 0);
+    struct {
+        struct nlmsghdr header;
+        struct nhmsg nexthop;
+        struct { struct rtattr attr; uint32_t value; } id, interface;
+        struct { struct rtattr attr; struct in6_addr value; } gateway;
+    } request = {
+        .header = {.nlmsg_len = sizeof(request), .nlmsg_type = RTM_NEWNEXTHOP,
+            .nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL},
+        .nexthop = {.nh_family = AF_INET6, .nh_protocol = RTPROT_RA},
+        .id = {{8, 1}, 42}, .interface = {{8, 5}, 2},
+        .gateway = {{20, 6}, {.s6_addr = {0xfe,0x80,0,0,0,0,0,0,0,0,0,0,0,0,0,2}}},
+    };
+    check_ipv6_ack(fd, &request, sizeof(request), 0);
+    check_ipv6_ack(fd, &request, sizeof(request), -LINUX_EEXIST);
+    struct {
+        struct nlmsghdr header;
+        struct nhmsg nexthop;
+        struct { struct rtattr attr; uint32_t value; } id;
+    } get = {
+        .header = {.nlmsg_len=sizeof(get),.nlmsg_type=RTM_GETNEXTHOP,.nlmsg_flags=NLM_F_REQUEST},
+        .id={{8,NHA_ID},42},
+    };
+    assert(send_req(fd,&get,sizeof(get))==sizeof(get));
+    unsigned char output[256];
+    int bytes=receive(fd,output,sizeof(output));
+    struct nlmsghdr *header=(void *)output;
+    assert(bytes>24 && header->nlmsg_type==RTM_NEWNEXTHOP);
+    const struct rtattr *attrs[NHA_FDB+1]={0};
+    assert(!nl_parse_attrs(output+24,header->nlmsg_len-24,attrs,NHA_FDB+1));
+    struct in6_addr gateway={0};
+    uint32_t id=0;
+    assert(attrs[NHA_ID] && !nl_copy_attr(attrs[NHA_ID],&id,4) && id==42);
+    assert(attrs[NHA_GATEWAY] && !nl_copy_attr(attrs[NHA_GATEWAY],&gateway,16));
+    assert(gateway.s6_addr[15]==2);
+    request.header.nlmsg_flags=NLM_F_REQUEST|NLM_F_ACK|NLM_F_REPLACE;
+    request.gateway.value.s6_addr[15]=3;
+    check_ipv6_ack(fd,&request,sizeof(request),0);
+    assert(net_nexthop_get(NULL,42)->gateway.ipv6.s6_addr[15]==3);
+    request.header.nlmsg_type = RTM_DELNEXTHOP;
+    request.header.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+    check_ipv6_ack(fd, &request, sizeof(request), 0);
+    check_ipv6_ack(fd, &request, sizeof(request), -LINUX_ENOENT);
+    task_netlink_release(&files[fd]); files[fd] = (struct task_file){0};
+    current = saved;
+    puts("PASS networkd standalone nexthop creation and removal");
+}
+
 int main(void)
 {
+    check_generic_netlink();
     check_netlink_buffers();
     check_netlink_buffer_limits();
     check_netlink_namespace_ports();
     check_netlink_namespace_delivery();
+    check_ipv4_address_flags();
     check_netlink_namespace_events();
     check_netlink_namespace_failures();
     check_netlink_reuseaddr();
     check_uevent_userspace_delivery();
     assert(!net_interface_register(2));
+    check_networkd_address();
+    check_networkd_nexthop();
+    check_network_service_groups();
     check_netlink_interface_scopes();
     check_netlink_interface_authority();
     check_scoped_ipv4_routes();
     check_scoped_link_events();
+    check_scoped_ipv4_events();
     check_scoped_ipv6_control();
     check_netlink_metadata_options();
     check_netlink_filter();
+    check_link_rename();
     net_config.local_ip=0x0a00020f; net_config.subnet_mask=0xffffff00;
     int fd = (int)call(__NR_socket,AF_NETLINK,SOCK_RAW|SOCK_NONBLOCK,NETLINK_ROUTE,0,0);
     assert(fd >= 0 && files[fd].socket_ino);
     check_route_completion(fd);
+    check_bridge_dump(fd);
+    check_neighbor_dumps(fd);
+    check_nexthop_dump(fd);
     check_dump_boundaries(fd);
     check_netlink_datagram_tail(fd);
     struct { struct nlmsghdr h; struct ifinfomsg m; } link = {

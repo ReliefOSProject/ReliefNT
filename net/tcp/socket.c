@@ -331,6 +331,8 @@ static struct net_socket *net_socket_alloc(struct net_namespace *ns, uint32_t ow
     slot->tx_rto_ms = NET_TCP_INITIAL_RTO_MS;
     slot->unicast_hops = -1;
     slot->mtu_discover = IPV6_PMTUDISC_WANT;
+    slot->ipv4_ttl = 64;
+    slot->ipv4_mtu_discover = IP_PMTUDISC_WANT;
     slot->created_ms = net_now32();
     slot->changed_ms = slot->created_ms;
     if (!net_sockets) net_sockets = slot;
@@ -1312,7 +1314,7 @@ void net_socket_release_fd(int32_t handle)
     struct reliefos_net_socket_close request = {.socket = handle};
     (void)net_socket_close(&request, 0);
     s->fd_owned = false;
-    if (!s->bound && s->state == RELIEFOS_NET_TCP_CLOSED) net_socket_clear(s);
+    if (s->state == RELIEFOS_NET_TCP_CLOSED && (!s->bound || !s->remote_port)) net_socket_clear(s);
 }
 
 /** @copydoc net_socket_namespace */
@@ -1582,6 +1584,40 @@ void net_tcp6_proc_emit(struct net_namespace *ns, struct text_stream *stream)
     }
 }
 
+/** @copydoc net_socket_ipv4_option */
+int net_socket_ipv4_option(int32_t handle, bool set, uint32_t option, int *value)
+{
+    struct net_socket *socket = net_socket_find(handle, 0, 1);
+    if (!socket || !value) return -LINUX_EBADF;
+    if (set) {
+        switch (option) {
+        case IP_TTL:
+            if (*value != -1 && (*value < 1 || *value > 255)) return -LINUX_EINVAL;
+            socket->ipv4_ttl = *value == -1 ? 64 : *value;
+            return 0;
+        case IP_PKTINFO:
+            socket->ipv4_pktinfo = *value != 0;
+            return 0;
+        case IP_RECVTTL:
+            socket->ipv4_recvttl = *value != 0;
+            return 0;
+        case IP_MTU_DISCOVER:
+            if (*value < IP_PMTUDISC_DONT || *value > IP_PMTUDISC_OMIT) return -LINUX_EINVAL;
+            socket->ipv4_mtu_discover = *value;
+            return 0;
+        default:
+            return -LINUX_ENOPROTOOPT;
+        }
+    }
+    switch (option) {
+    case IP_TTL: *value = socket->ipv4_ttl; return 0;
+    case IP_PKTINFO: *value = socket->ipv4_pktinfo; return 0;
+    case IP_RECVTTL: *value = socket->ipv4_recvttl; return 0;
+    case IP_MTU_DISCOVER: *value = socket->ipv4_mtu_discover; return 0;
+    default: return -LINUX_ENOPROTOOPT;
+    }
+}
+
 /** @brief Read or update implemented IPv6 stream options.
  * @param handle Socket handle. @param set Select setter. @param option Native option.
  * @param value Kernel integer input/output. @return Zero or negative errno. */
@@ -1594,6 +1630,8 @@ int net_socket_ipv6_option(int32_t handle, bool set, uint32_t option, int *value
         switch (option) {
         case IPV6_V6ONLY: if (s->bound) return -LINUX_EINVAL; s->v6only = *value != 0; return 0;
         case IPV6_UNICAST_HOPS: if (*value < -1 || *value > 255) return -LINUX_EINVAL; s->unicast_hops = *value; return 0;
+        case IPV6_RECVPKTINFO: s->recv_pktinfo = *value != 0; return 0;
+        case IPV6_RECVHOPLIMIT: s->recv_hoplimit = *value != 0; return 0;
         case IPV6_DONTFRAG: s->dont_fragment = *value != 0; return 0;
         case IPV6_MTU_DISCOVER:
             if (*value != IPV6_PMTUDISC_DONT && *value != IPV6_PMTUDISC_WANT && *value != IPV6_PMTUDISC_DO) return -LINUX_EINVAL;
@@ -1604,6 +1642,8 @@ int net_socket_ipv6_option(int32_t handle, bool set, uint32_t option, int *value
     switch (option) {
     case IPV6_V6ONLY: *value = s->v6only; return 0;
     case IPV6_UNICAST_HOPS: *value = s->unicast_hops; return 0;
+    case IPV6_RECVPKTINFO: *value = s->recv_pktinfo; return 0;
+    case IPV6_RECVHOPLIMIT: *value = s->recv_hoplimit; return 0;
     case IPV6_DONTFRAG: *value = s->dont_fragment; return 0;
     case IPV6_MTU_DISCOVER: *value = s->mtu_discover; return 0;
     case IPV6_MTU: if (!s->remote_port || s->mapped) return -LINUX_ENOTCONN; *value = (int)s->mtu6; return 0;
@@ -1650,6 +1690,12 @@ struct net_socket *net_tcp_passive6(struct net_socket *listener,const struct in6
     s->ifindex = ifindex; s->bound_ifindex = listener->bound_ifindex;
     s->ipv6 = true; s->v6only = listener->v6only; s->bound = true; s->listener = listener;
     s->nodelay = listener->nodelay;
+    s->ipv4_ttl = listener->ipv4_ttl;
+    s->ipv4_mtu_discover = listener->ipv4_mtu_discover;
+    s->ipv4_pktinfo = listener->ipv4_pktinfo;
+    s->ipv4_recvttl = listener->ipv4_recvttl;
+    s->recv_pktinfo = listener->recv_pktinfo;
+    s->recv_hoplimit = listener->recv_hoplimit;
     s->local6 = *destination; s->remote6 = *source; s->remote_scope6 = scope; s->mtu6 = path.mtu;
     s->local_port = listener->local_port; s->remote_port = source_port; s->peer_mss = mss;
     s->remote_seq = seq + 1; s->peer_window = window; s->peer_window_seq = seq; s->peer_window_valid = true;
@@ -1681,6 +1727,12 @@ struct net_socket *net_tcp_passive4_on(uint32_t ifindex, struct net_socket *list
     s->ifindex = ifindex; s->bound_ifindex = listener->bound_ifindex;
     s->ipv6 = listener->ipv6; s->mapped = listener->ipv6; s->v6only = listener->v6only;
     s->nodelay = listener->nodelay;
+    s->ipv4_ttl = listener->ipv4_ttl;
+    s->ipv4_mtu_discover = listener->ipv4_mtu_discover;
+    s->ipv4_pktinfo = listener->ipv4_pktinfo;
+    s->ipv4_recvttl = listener->ipv4_recvttl;
+    s->recv_pktinfo = listener->recv_pktinfo;
+    s->recv_hoplimit = listener->recv_hoplimit;
     s->next_hop = source;
     s->bound = true; s->listener = listener; s->local_ip = destination; s->remote_ip = source;
     s->local6 = tcp6_map(destination); s->remote6 = tcp6_map(source);
@@ -1915,14 +1967,15 @@ void net_tcp6_error(const struct in6_addr *source, const struct in6_addr *destin
 }
 /** @brief Read or change a stream endpoint's bound output device.
  * @param handle Socket handle. @param set Select update. @param index Input/output index.
- * @return Zero or negative errno. Caller authorizes and validates user memory. */
+ * @return Zero or negative errno. Numeric bindings may name absent devices.
+ * Caller authorizes, resolves named devices and validates user memory. */
 int net_socket_bound_device(int32_t handle, bool set, uint32_t *index)
 {
     struct net_socket *socket = net_socket_find(handle, 0, 1);
     if (!socket) return -LINUX_EBADF;
     if (!index) return -LINUX_EINVAL;
     if (set) {
-        if (*index && !net_interface_exists(socket->net_ns, *index)) return -LINUX_ENODEV;
+        if (*index > INT32_MAX) return -LINUX_EINVAL;
         socket->bound_ifindex = *index;
     } else *index = socket->bound_ifindex;
     return 0;

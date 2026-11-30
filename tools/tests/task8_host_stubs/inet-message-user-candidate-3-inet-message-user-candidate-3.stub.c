@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Unreached host-fixture dependencies trap if invoked. */
+/** @brief Trap TCP namespace lookup outside the datagram fixture. */
+__attribute__((noreturn)) void net_socket_namespace(void) { __builtin_trap(); }
 /** @brief Trap if the fixture reaches unmodeled address_space_user_page_flags. */
 __attribute__((noreturn)) void address_space_user_page_flags(void) { __builtin_trap(); }
 /** @brief Trap if the fixture reaches unmodeled address_space_user_page_phys. */
@@ -154,6 +156,8 @@ int net_socket_family(int handle)
 }
 /** @brief Trap if the fixture reaches unmodeled net_socket_ipv6_option. */
 __attribute__((noreturn)) void net_socket_ipv6_option(void) { __builtin_trap(); }
+/** @brief Trap IPv4 TCP options outside the UDP fixture. */
+__attribute__((noreturn)) void net_socket_ipv4_option(void) { __builtin_trap(); }
 /** @brief Trap if the fixture reaches unmodeled net_socket_is_listening. */
 __attribute__((noreturn)) void net_socket_is_listening(void) { __builtin_trap(); }
 /** @brief Trap if the fixture reaches unmodeled net_socket_listen_fd. */
@@ -182,5 +186,3 @@ __attribute__((noreturn)) void task_netlink_recv_staged(void) { __builtin_trap()
 __attribute__((noreturn)) void task_netlink_send(void) { __builtin_trap(); }
 /** @brief Trap if the fixture reaches unmodeled task_packet_recv_ex. */
 __attribute__((noreturn)) void task_packet_recv_ex(void) { __builtin_trap(); }
-/** @brief Trap if the fixture reaches unmodeled time_clock_get. */
-__attribute__((noreturn)) void time_clock_get(void) { __builtin_trap(); }

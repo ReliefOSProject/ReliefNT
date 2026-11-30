@@ -8,6 +8,8 @@
 #undef main
 #include <stdlib.h>
 static unsigned frees;
+int user_range_readable(uint64_t address, uint64_t length)
+{ return user_range_ok(address, length) ? 0 : -RELIEFOS_EFAULT; }
 void *kernel_malloc(size_t size){void *p=malloc(size);if(p)++allocations;return p;}
 void kernel_free(void *p){if(p){++frees;free(p);}}
 void storage_drain_task_io(uint32_t pid){assert(pid==current.pid);}

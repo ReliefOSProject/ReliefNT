@@ -2,6 +2,7 @@
 #include "../internal.h"
 #include <reliefnt/socket_usercopy.h>
 #include <linux/ipv6_route.h>
+#include <linux/rtnetlink.h>
 #include <reliefnt/net_namespace.h>
 #include <reliefnt/netlink.h>
 #include <reliefnt/user_namespace.h>
@@ -147,12 +148,26 @@ static int interface_route(struct net_namespace *ns, struct task *task, uint32_t
 int net_interface_configure_ipv4(struct net_namespace *ns, uint32_t index, uint32_t address,
                                  uint32_t mask, uint32_t broadcast)
 {
+    const struct net_ipv4_address_state policy = {
+        .flags = IFA_F_PERMANENT,
+        .scope = index == NET_IF_LOOPBACK ? RT_SCOPE_HOST : RT_SCOPE_UNIVERSE,
+    };
+    return net_interface_set_ipv4(ns, index, address, mask, broadcast, &policy);
+}
+
+/** @copydoc net_interface_set_ipv4 */
+int net_interface_set_ipv4(struct net_namespace *ns, uint32_t index, uint32_t address,
+                           uint32_t mask, uint32_t broadcast,
+                           const struct net_ipv4_address_state *policy)
+{
     struct net_interface *iface = net_interface_get(ns, index);
     if (!iface) return index == NET_IF_LOOPBACK ? -LINUX_EOPNOTSUPP : -LINUX_ENODEV;
-    if (((~mask) & ((~mask) + 1u)) || address >= 0xe0000000u) return -LINUX_EINVAL;
+    if (!policy || ((~mask) & ((~mask) + 1u)) || address >= 0xe0000000u ||
+        (policy->valid_until && policy->preferred_until > policy->valid_until)) return -LINUX_EINVAL;
     iface->config.local_ip = address;
     iface->config.subnet_mask = mask;
     iface->broadcast = broadcast;
+    iface->ipv4_address = address ? *policy : (struct net_ipv4_address_state){0};
     if (!address) iface->config.gateway_ip = 0;
     iface->config.source = address ? RELIEFOS_NET_CONFIG_SOURCE_STATIC : RELIEFOS_NET_CONFIG_SOURCE_NONE;
     iface->config.lease_seconds = iface->config.dhcp_server_ip = 0;
@@ -161,10 +176,29 @@ int net_interface_configure_ipv4(struct net_namespace *ns, uint32_t index, uint3
     return 0;
 }
 
+/** @copydoc net_interface_ipv4_poll */
+void net_interface_ipv4_poll(struct net_namespace *ns)
+{
+    uint64_t now = time_uptime_ms();
+    for (uint32_t index = net_interface_next(ns, 0); index;
+         index = net_interface_next(ns, index)) {
+        struct net_interface *iface = net_interface_get(ns, index);
+        if (!iface || !iface->config.local_ip) continue;
+        struct net_ipv4_address_state *policy = &iface->ipv4_address;
+        if (policy->valid_until && policy->valid_until != UINT64_MAX && now >= policy->valid_until) {
+            (void)net_interface_configure_ipv4(ns, index, 0, 0, 0);
+        } else if (!(policy->flags & IFA_F_DEPRECATED) && policy->preferred_until &&
+                   policy->preferred_until != UINT64_MAX && now >= policy->preferred_until) {
+            policy->flags |= IFA_F_DEPRECATED;
+            netlink_network_changed(ns);
+        }
+    }
+}
+
 /** @copydoc net_interface_ioctl */
 int net_interface_ioctl(struct net_namespace *ns, uint32_t request, uint64_t address)
 {
-    bool change = request == SIOCSIFFLAGS || request == SIOCSIFADDR ||
+    bool change = request == SIOCSIFFLAGS || request == SIOCSIFNAME || request == SIOCSIFADDR ||
         request == SIOCSIFNETMASK || request == SIOCSIFBRDADDR ||
         request == SIOCSIFMTU || request == SIOCADDRT || request == SIOCDELRT;
     struct task *task = sched_current_task();
@@ -177,7 +211,7 @@ int net_interface_ioctl(struct net_namespace *ns, uint32_t request, uint64_t add
     case SIOCGIFNAME: case SIOCGIFINDEX: case SIOCGIFHWADDR: case SIOCGIFFLAGS:
     case SIOCSIFFLAGS: case SIOCGIFADDR: case SIOCSIFADDR: case SIOCGIFNETMASK:
     case SIOCSIFNETMASK: case SIOCGIFBRDADDR: case SIOCSIFBRDADDR: case SIOCGIFMTU:
-    case SIOCSIFMTU: case SIOCGIFTXQLEN: break;
+    case SIOCSIFMTU: case SIOCSIFNAME: case SIOCGIFTXQLEN: break;
     default: return -LINUX_ENOTTY;
     }
     struct ifreq req;
@@ -201,6 +235,9 @@ int net_interface_ioctl(struct net_namespace *ns, uint32_t request, uint64_t add
     bool loop = index == NET_IF_LOOPBACK;
     struct net_interface *iface = net_interface_get(ns, index);
     switch (request) {
+    case SIOCSIFNAME:
+        req.data.pad[IFNAMSIZ - 1] = 0;
+        return net_interface_rename(ns, index, (const char *)req.data.pad);
     case SIOCGIFINDEX: req.data.value = (int32_t)index; break;
     case SIOCGIFHWADDR:
         net_memzero(&req.data, sizeof(req.data));

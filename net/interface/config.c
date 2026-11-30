@@ -238,7 +238,11 @@ void net_set_static_fallback(void)
     uint32_t index = net_interface_next(NULL, NET_IF_LOOPBACK);
     struct net_interface *iface = net_interface_get(NULL, index);
     net_arp_cache_clear_on(index);
-    if (iface) { iface->broadcast = 0; iface->default_metric = 0; }
+    if (iface) {
+        iface->broadcast = 0;
+        iface->default_metric = 0;
+        iface->ipv4_address = (struct net_ipv4_address_state){0};
+    }
     net_dhcp_dns_ip = 0;
     net_dhcp_acquired_ms = 0;
     net_config = (struct reliefos_net_config){
@@ -275,6 +279,7 @@ void net_apply_dhcp_offer(const struct net_dhcp_offer *offer)
     if (iface) {
         iface->broadcast = net_config.local_ip | ~net_config.subnet_mask;
         iface->default_metric = 0;
+        iface->ipv4_address = (struct net_ipv4_address_state){0};
     }
     net_config.gateway_ip = offer->router_ip;
     net_dhcp_dns_ip = offer->dns_ip;

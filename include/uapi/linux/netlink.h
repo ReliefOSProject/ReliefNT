@@ -7,6 +7,7 @@
 #endif
 #define NETLINK_ROUTE 0
 #define NETLINK_KOBJECT_UEVENT 15
+#define NETLINK_GENERIC 16
 #define SOL_NETLINK 270
 #define NETLINK_ADD_MEMBERSHIP 1
 #define NETLINK_DROP_MEMBERSHIP 2
@@ -25,6 +26,14 @@ struct nlmsgerr { int32_t error; struct nlmsghdr msg; };
 #define NLMSG_ERROR 2
 #define NLMSG_DONE 3
 #define NLMSG_OVERRUN 4
+#define NLMSG_MIN_TYPE 0x10
+struct nlattr { uint16_t nla_len, nla_type; };
+#define NLA_F_NESTED (1u << 15)
+#define NLA_F_NET_BYTEORDER (1u << 14)
+#define NLA_TYPE_MASK (~(NLA_F_NESTED | NLA_F_NET_BYTEORDER))
+#define NLA_ALIGNTO 4
+#define NLA_ALIGN(n) (((n) + NLA_ALIGNTO - 1) & ~(NLA_ALIGNTO - 1))
+#define NLA_HDRLEN ((uint32_t)NLA_ALIGN(sizeof(struct nlattr)))
 #define NLM_F_REQUEST 0x001
 #define NLM_F_MULTI 0x002
 #define NLM_F_ACK 0x004
@@ -39,4 +48,5 @@ struct nlmsgerr { int32_t error; struct nlmsghdr msg; };
 _Static_assert(sizeof(struct sockaddr_nl)==12, "Linux sockaddr_nl");
 _Static_assert(sizeof(struct nl_pktinfo)==4, "Linux nl_pktinfo");
 _Static_assert(sizeof(struct nlmsghdr)==16, "Linux nlmsghdr");
+_Static_assert(sizeof(struct nlattr)==4, "Linux nlattr");
 #endif

@@ -18,6 +18,29 @@ void net_ipv6_link_changed(bool up) { (void)up; }
 int net_ipv6_link_changed_on(struct net_namespace *ns, uint32_t index, bool up) { (void)ns; (void)index; (void)up; return 0; }
 void netlink_network_changed(struct net_namespace *ns) { (void)ns; }
 void netlink_ipv6_changed(struct net_namespace *ns) { (void)ns; }
+/** @brief Accept interface notifications at the ioctl fixture's event boundary.
+ * @param ns Borrowed network. @param action Kernel action. @param devpath Device path.
+ * @param subsystem Expected network class. @param properties Copied environment.
+ * @param length Environment bytes including the final terminator.
+ */
+void netlink_uevent_network(struct net_namespace *ns, const char *action,
+                            const char *devpath, const char *subsystem,
+                            const char *properties, uint32_t length)
+{
+    (void)ns;
+    assert(action && devpath && !strcmp(subsystem, "net"));
+    assert(properties && length && properties[length - 1] == 0);
+}
+void net_ipv6_nexthop_changed(struct net_namespace *ns, uint32_t id,
+                              const struct net_nexthop *value)
+{ (void)ns; (void)id; (void)value; }
+void netlink_nexthop_changed(struct net_namespace *ns, const struct net_nexthop *value, bool deleted)
+{ (void)ns; (void)value; (void)deleted; }
+void net_udp_error_input(struct net_namespace *ns, uint32_t index,
+                          const uint8_t *packet, uint32_t length,
+                          const struct sock_extended_err *error,
+                          const struct sockaddr_storage *offender)
+{ (void)ns; (void)index; (void)packet; (void)length; (void)error; (void)offender; abort(); }
 const uint8_t *e1000_mac(void) { static const uint8_t mac[6] = {2,3,4,5,6,7}; return mac; }
 uint32_t netdev_next(uint32_t after) { return nic_present && after < 2 ? 2 : 0; }
 int netdev_is_ready(uint32_t index) { return index == 2 && e1000_is_ready(); }

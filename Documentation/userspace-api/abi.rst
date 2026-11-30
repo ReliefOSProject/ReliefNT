@@ -21,6 +21,17 @@ vDSO 的 ELF 符号版本、辅助向量、vvar 邻接映射及时间读取均�
 接口修改同步内核、导出头、用户态包装、消费者和必要验证，不以更新 golden
 替代布局或语义审查。
 
+timerfd 时钟
+============
+
+``timerfd_create()`` 支持 ``CLOCK_REALTIME``、``CLOCK_MONOTONIC`` 和
+``CLOCK_BOOTTIME``，接受 ``TFD_CLOEXEC`` 与 ``TFD_NONBLOCK``。绝对截止时间
+按创建时选定的时钟解释，周期到期累计可读次数。``timerfd_settime()`` 的
+``it_value`` 为零时解除定时器，包括 ``TFD_TIMER_ABSTIME`` 模式。
+
+``CLOCK_BOOTTIME`` 使用现有启动时间时钟，当前与单调时钟共用计时来源。
+官方 systemd 的 DHCP 重传定时器通过该接口运行。
+
 按任务选择 uname 系统名
 ========================
 
@@ -246,12 +257,9 @@ inode 引用释放且相关缓存回收后，设备号才能重用。
 ``fsmount`` 指定。proc 的全局 PID 视图保留初始用户空间 owner，CREATE 要求
 该 owner 的 ``CAP_SYS_ADMIN``。策略及重配置语义见 :doc:`procfs`。
 
-``fsopen("sysfs", FSOPEN_CLOEXEC)`` 捕获当前网络空间的 user owner，并要求其
-``CAP_SYS_ADMIN``。传统 sysfs mount 使用同一 owner。CREATE 再次检查捕获的
-owner，调用者随后切换网络不会改变该权限作用域。sysfs 上下文接受通用
-``source``、``ro`` 和 ``rw`` 参数，未知私有选项返回 ``EINVAL``。CREATE 的
-只读设置由共享后端保留，RECONFIGURE 可更新该状态，``fsmount`` 的独立只读
-属性继续约束对应挂载。分配、描述符安装或创建失败时释放候选引用并允许重试。
+``fsopen("sysfs", FSOPEN_CLOEXEC)`` 同时保留当前网络空间及其 user owner，并要求该 owner 的 ``CAP_SYS_ADMIN``。CREATE 再次检查捕获的 owner，并使用捕获的网络创建 sysfs 视图。上下文传递或调用者随后切换网络时，这两项捕获继续生效。传统 sysfs mount 同样使用挂载时的网络及其 owner。sysfs 上下文接受通用 ``source``、``ro`` 和 ``rw`` 参数，未知私有选项返回 ``EINVAL``。CREATE 的只读设置由共享后端保留，RECONFIGURE 可更新该状态，``fsmount`` 的独立只读属性继续约束对应挂载。分配、描述符安装或创建失败时释放候选引用并允许重试。
+
+sysfs 已公开的 block、PCI 和 DRM 设备 ``uevent`` 控制由 kernel UID 0 所有，模式为 0644，权限检查沿用现有 DAC 与 kernel UID 语义。支持 ``O_TRUNC`` 的零长度截断，截断本身不发布事件。写入直接提交事件，action 与可选 UUID 的格式同网络 ``uevent``，见 :doc:`ipv6`。非法输入、只读挂载或权限检查失败均不发布事件。
 
 tmpfs、proc 和 sysfs 上下文均接受 ``FSCONFIG_SET_STRING`` 的 ``source`` 参数。其值
 最多为 255 字节，可为空并可包含逗号，未设置时来源显示为 ``none``。同一配置

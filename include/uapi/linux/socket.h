@@ -32,6 +32,7 @@ struct sockaddr_un {
 #define AF_UNSPEC 0
 #define AF_UNIX 1
 #define AF_INET 2
+#define AF_BRIDGE 7
 #define AF_INET6 10
 #define AF_NETLINK 16
 #define AF_PACKET 17
@@ -44,12 +45,14 @@ struct sockaddr_un {
 #define SOL_SOCKET 1
 #define SOL_TCP 6
 #define SOL_RAW 255
+#define SOL_PACKET 263
 #define TCP_NODELAY 1
 #define SO_ERROR 4
 #define SO_TYPE 3
 #define SO_REUSEADDR 2
 #define SO_SNDBUF 7
 #define SO_RCVBUF 8
+#define SO_PRIORITY 12
 #define SO_PASSCRED 16
 #define SO_PEERCRED 17
 #define SO_RCVLOWAT 18
@@ -60,6 +63,7 @@ struct sockaddr_un {
 #define SO_SNDTIMEO_NEW 67
 #define SO_ACCEPTCONN 30
 #define SO_BINDTODEVICE 25
+#define SO_BINDTOIFINDEX 62
 #define SO_ATTACH_FILTER 26
 #define SO_DETACH_FILTER 27
 #define SO_TIMESTAMP_OLD 29

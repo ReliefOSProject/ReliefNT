@@ -157,9 +157,10 @@ short net_socket_poll_fd(int32_t handle, uint32_t owner_pid, short events);
  */
 void net_socket_pin_fd(int32_t handle);
 /**
- * @brief Close an AF_INET description, immediately releasing an unbound closed socket.
+ * @brief Close a TCP description, releasing a closed endpoint without a peer immediately.
  * @param handle Internal socket handle.
- * Bound or protocol-active endpoints retain their network until normal collection.
+ * Bound-only endpoints and listeners release their ports, buffers and network on
+ * final description close. Peer-associated endpoints follow protocol collection.
  */
 void net_socket_release_fd(int32_t handle);
 /** @brief Borrow a live TCP endpoint's creation network under execution ownership.
@@ -253,9 +254,20 @@ int net_socket_accept_peek(int32_t handle);
 /** @brief Transfer an established child from its listener to a newly allocated OFD.
  * @param handle Listener. @param child Child handle. @return Zero or errno. */
 int net_socket_accept_commit(int32_t handle,int32_t child);
+/** @brief Read or update IPv4 options on a TCP endpoint, including mapped IPv6.
+ * @param handle Execution-owned stable socket handle.
+ * @param set True to update, false to query.
+ * @param option Linux IP_TTL, IP_PKTINFO, IP_RECVTTL or IP_MTU_DISCOVER.
+ * @param value Required kernel integer input/output.
+ * @return Zero or negative errno. TTL -1 restores 64, PMTU modes range from 0 to 5.
+ * IPv4 options are independent of IPv6 options and inherited by passive children. */
+int net_socket_ipv4_option(int32_t handle, bool set, uint32_t option, int *value);
 /** @brief Get or update an implemented IPv6 stream option.
  * @param handle Socket. @param set True to update. @param option IPv6 option.
- * @param value Input/output integer. @return Zero or negative errno. */
+ * @param value Input/output integer. @return Zero or negative errno.
+ * IPV6_RECVPKTINFO and IPV6_RECVHOPLIMIT default to disabled, normalize nonzero
+ * setters to one on read, and are inherited by native and mapped passive children.
+ * These stored stream flags do not generate receive ancillary data. */
 int net_socket_ipv6_option(int32_t handle,bool set,uint32_t option,int *value);
 /** @brief Query whether a socket is accepting new connections.
  * @param handle Socket. @return One, zero, or negative errno. */
@@ -354,6 +366,31 @@ int net_ipv4_send_raw_on(struct net_namespace *ns, uint32_t ifindex, uint32_t de
  * @param data Borrowed payload. @param length Byte count. @return Zero or negative errno. */
 int net_ipv4_send_udp_on(struct net_namespace *ns, uint32_t ifindex, uint32_t source, uint32_t destination,
                           uint16_t source_port, uint16_t destination_port, const void *data, uint32_t length);
+/** @brief Transmit routed UDP with TOS zero and the selected IPv4 TTL and DF policy.
+ * @param ns Borrowed network. @param ifindex Bound device or zero.
+ * @param source Optional source. @param destination Peer address.
+ * @param source_port Local port. @param destination_port Peer port.
+ * @param data Borrowed payload. @param length Bytes. @param ttl IPv4 TTL.
+ * @param dont_fragment Set the IPv4 DF flag.
+ * @return Zero or negative errno. Caller holds network execution ownership.
+ */
+int net_ipv4_send_udp_options(struct net_namespace *ns, uint32_t ifindex, uint32_t source,
+                               uint32_t destination, uint16_t source_port, uint16_t destination_port,
+                               const void *data, uint32_t length, uint8_t ttl, bool dont_fragment);
+
+/** @brief Send routed IPv4 UDP with explicit TOS, TTL and fragmentation policy.
+ * @param ns Borrowed creating network. @param ifindex Bound device or zero.
+ * @param source Optional host-order source. @param destination Host-order peer.
+ * @param source_port Local port. @param destination_port Peer port.
+ * @param data Borrowed payload. @param length Payload bytes. @param ttl IPv4 TTL.
+ * @param dont_fragment Set the IPv4 DF flag. @param tos Full DSCP and ECN byte.
+ * @return Zero or negative errno. Source validation and route selection use ns.
+ * Caller holds network execution ownership and retains all pointer ownership.
+ */
+int net_ipv4_send_udp_options_tos(struct net_namespace *ns, uint32_t ifindex, uint32_t source,
+                                   uint32_t destination, uint16_t source_port, uint16_t destination_port,
+                                   const void *data, uint32_t length, uint8_t ttl, bool dont_fragment,
+                                   uint8_t tos);
 
 
 /** @brief Deliver a checked ICMPv6 error to TCP state in its network and link.
@@ -365,9 +402,10 @@ void net_tcp6_error_on(struct net_namespace *ns, uint32_t ifindex, const struct 
                        const struct in6_addr *destination, uint16_t source_port,
                        uint16_t destination_port, int error, uint32_t mtu);
 
-/** @brief Read or update a TCP socket's SO_BINDTODEVICE interface.
+/** @brief Read or update a TCP socket's numeric bound interface.
  * @param handle Internal socket. @param set Update when true. @param index Input/output.
- * @return Zero or negative errno; caller validates privileges and user memory. */
+ * @return Zero or negative errno. Accepts absent devices. Caller validates
+ * privileges, name lookup and user memory. */
 int net_socket_bound_device(int32_t handle, bool set, uint32_t *index);
 
 #endif

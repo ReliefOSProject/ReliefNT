@@ -16,6 +16,7 @@
 #include <reliefnt/net_ipv6.h>
 #include <linux/errno.h>
 #include <linux/if.h>
+#include <linux/in.h>
 #include <linux/capability.h>
 #include <reliefnt/usercopy.h>
 #include <reliefnt/sched.h>
@@ -178,6 +179,9 @@ struct net_socket {
     bool ipv6, mapped, v6only, bound, reuse, dont_fragment;
     bool nodelay;
     int unicast_hops, mtu_discover;
+    int ipv4_ttl, ipv4_mtu_discover;
+    bool ipv4_pktinfo, ipv4_recvttl;
+    bool recv_pktinfo, recv_hoplimit;
     uint32_t backlog;
     struct net_socket *listener;
     uint16_t local_port;

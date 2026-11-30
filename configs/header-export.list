@@ -26,6 +26,7 @@ include/uapi/linux/capability.h
 include/uapi/linux/dirent.h
 include/uapi/linux/epoll.h
 include/uapi/linux/errno.h
+include/uapi/linux/errqueue.h
 include/uapi/linux/eventfd.h
 include/uapi/linux/fb.h
 include/uapi/linux/fcntl.h
@@ -36,6 +37,7 @@ include/uapi/linux/if.h
 include/uapi/linux/if_addr.h
 include/uapi/linux/if_link.h
 include/uapi/linux/if_packet.h
+include/uapi/linux/in.h
 include/uapi/linux/in6.h
 include/uapi/linux/input.h
 include/uapi/linux/inotify.h
@@ -66,6 +68,9 @@ include/uapi/linux/signalfd.h
 include/uapi/linux/socket.h
 include/uapi/linux/ipv6_route.h
 include/uapi/linux/netlink.h
+include/uapi/linux/neighbour.h
+include/uapi/linux/nexthop.h
+include/uapi/linux/genetlink.h
 include/uapi/linux/rtnetlink.h
 include/uapi/linux/soundcard.h
 include/uapi/linux/stat.h

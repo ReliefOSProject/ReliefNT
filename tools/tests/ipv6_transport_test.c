@@ -172,11 +172,13 @@ static void test_udp6_namespace_bind(bool mapped)
         current.net_ns = NULL;
         uint8_t quote[48] = {0};
         quote[0] = 0x60;
+        net_put_u16(quote + 4, 8);
         quote[6] = 17;
         memcpy(quote + 8, &loop6, 16);
         memcpy(quote + 24, &loop6, 16);
         net_put_u16(quote + 40, 55111);
         net_put_u16(quote + 42, 55112);
+        net_put_u16(quote + 44, 8);
         net_ipv6_socket_error_on(first, NET_IF_LOOPBACK, quote, sizeof(quote), LINUX_ECONNREFUSED, 0);
         assert(udp_from_file(&files[a])->error == LINUX_ECONNREFUSED);
         assert(!udp_from_file(&files[b])->error && !udp_from_file(&files[initial])->error);
@@ -252,6 +254,14 @@ static void test_raw6_creating_network(void)
                               (uintptr_t)physical, sizeof(physical), 0) == -LINUX_ENODEV);
         assert(!syscall_packet(__NR_setsockopt, raw[i], SOL_SOCKET, SO_BINDTODEVICE,
                                (uintptr_t)loopback, sizeof(loopback), 0));
+        int selected = NET_IF_LOOPBACK;
+        assert(!syscall_packet(__NR_setsockopt, raw[i], SOL_SOCKET, SO_BINDTOIFINDEX,
+                               (uintptr_t)&selected, sizeof(selected), 0));
+        selected = -1;
+        uint32_t option_length = sizeof(selected);
+        assert(!syscall_packet(__NR_getsockopt, raw[i], SOL_SOCKET, SO_BINDTOIFINDEX,
+                               (uintptr_t)&selected, (uintptr_t)&option_length, 0));
+        assert(selected == NET_IF_LOOPBACK && option_length == sizeof(selected));
         uint8_t echo[8] = {128};
         assert(task_packet_send(&files[raw[i]], echo, sizeof(echo), 0, 0, 0) == 8);
         assert(task_packet_available(&files[raw[i]]) == 8);
@@ -334,11 +344,21 @@ int main(void)
     assert(receiver >= 0);
     struct sockaddr_in6 local = {.sin6_family = AF_INET6, .sin6_port = swap16(55001), .sin6_addr = loop6};
     assert(call(__NR_bind, receiver, (uintptr_t)&local, sizeof(local), 0, 0) == 0);
+    uint32_t output_index = swap32(2);
+    assert(!call(__NR_setsockopt, fd, SOL_IPV6, IPV6_UNICAST_IF,
+                 (uintptr_t)&output_index, sizeof(output_index)));
+    assert(task_udp_send(&files[fd], "wrong-link", 10, 0,
+                         (uintptr_t)&local, sizeof(local)) == -LINUX_ENETUNREACH);
+    assert(!call(__NR_setsockopt, receiver, SOL_IPV6, IPV6_UNICAST_IF,
+                 (uintptr_t)&output_index, sizeof(output_index)));
+    output_index = swap32(NET_IF_LOOPBACK);
+    assert(!call(__NR_setsockopt, fd, SOL_IPV6, IPV6_UNICAST_IF,
+                 (uintptr_t)&output_index, sizeof(output_index)));
     assert(call(__NR_connect, fd, (uintptr_t)&local, sizeof(local), 0, 0) == 0);
     assert(task_udp_send(&files[fd], "hello6", 6, 0, 0, 0) == 6);
     struct udp_socket conflict = {.ipv6=true,.ifindex=2,.connected=true,
         .remote6=loop6,.remote_scope6=1,.remote_port=55001};
-    assert(udp6_send(&conflict, "scope", 5, 0, 0) == -LINUX_EINVAL);
+    assert(udp6_send(&conflict, "scope", 5, 0, 0, NULL) == -LINUX_EINVAL);
     char payload[16] = {0};
     struct sockaddr_in6 source = {0};
     uint32_t source_length = sizeof(source);

@@ -15,6 +15,7 @@ enum syscall_fs_type {
 struct syscall_fs_context {
     struct vfs_path root;
     struct user_namespace *user_ns;
+    struct net_namespace *net_ns;
     char *source;
     uint32_t uid, gid;
     enum syscall_fs_type type;
@@ -30,6 +31,7 @@ void syscall_fs_context_release(void *object)
     if (!context) return;
     vfs_path_put(&context->root);
     user_namespace_put(context->user_ns);
+    net_namespace_put(context->net_ns);
     kernel_free(context->source);
     kernel_free(context);
 }
@@ -37,7 +39,7 @@ void syscall_fs_context_release(void *object)
 /** @brief Create a supported filesystem configuration owned by a new descriptor.
  * @param task Calling descriptor-table owner. @param type_user User filesystem name.
  * @param flags Native fsopen flags. @return Descriptor or negative errno.
- * Captures tmpfs user ownership and sysfs network-owner authority at fsopen.
+ * Captures tmpfs user ownership and sysfs network view and authority at fsopen.
  * proc keeps the initial PID-view owner. sysfs admission also checks its
  * network owner. Failure leaves no descriptor or namespace reference.
  */
@@ -64,7 +66,8 @@ static int64_t mount_api_open(struct task *task, uint64_t type_user, uint32_t fl
     }
     if (!rc) {
         *context = (struct syscall_fs_context){.uid = task->fsuid, .gid = task->fsgid,
-            .type = filesystem, .user_ns = user_namespace_get(owner)};
+            .type = filesystem, .user_ns = user_namespace_get(owner),
+            .net_ns = filesystem == SYSCALL_FS_SYSFS ? net_namespace_get(task->net_ns) : NULL};
         struct task_file *file = NULL;
         int fd = task_allocate_fd(task, 0, &file);
         if (fd < 0) rc = fd;
@@ -197,7 +200,7 @@ static int mount_api_commit(struct task *task,struct syscall_fs_context *context
         if (context->type == SYSCALL_FS_PROC)
             rc = proc_create_vfs_mount_options(context->options,&mount);
         else if (context->type == SYSCALL_FS_SYSFS)
-            rc = sysfs_create_vfs_mount(&mount);
+            rc = sysfs_create_vfs_mount_in_net(context->net_ns,&mount);
         else
             rc = storage_new_tmpfs_mount("none", flags, context->options,
                                          context->uid, context->gid, &mount);

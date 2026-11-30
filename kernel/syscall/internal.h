@@ -885,8 +885,22 @@ int64_t syscall_eventfd_create(uint64_t initial, uint32_t flags);
 
 void task_timerfd_update(struct task_timerfd *timer);
 
+/**
+ * @brief Create an independent REALTIME, MONOTONIC or BOOTTIME timer descriptor.
+ * @param clockid Linux clock used to interpret absolute deadlines.
+ * @param flags TFD_CLOEXEC and TFD_NONBLOCK descriptor options.
+ * @return New descriptor or negative validation, allocation or descriptor errno.
+ */
 int64_t syscall_timerfd_create(uint64_t clockid, uint32_t flags);
 
+/**
+ * @brief Arm or disarm a timer using a relative or selected-clock deadline.
+ * @param fd_arg Timer descriptor retained by the syscall entry when admitted.
+ * @param flags TFD_TIMER_ABSTIME and TFD_TIMER_CANCEL_ON_SET request bits.
+ * @param value_ptr User specification address; a zero it_value disarms the timer.
+ * @param old_ptr Optional user output address for the previous specification.
+ * @return Zero, negative errno or private page-in contention before mutation.
+ */
 int64_t syscall_timerfd_settime(uint64_t fd_arg, uint32_t flags,
                                        uint64_t value_ptr, uint64_t old_ptr);
 

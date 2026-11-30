@@ -64,6 +64,12 @@ void task_timerfd_update(struct task_timerfd *timer)
     timer->expiry_tick += periods * timer->interval_ticks;
 }
 
+/**
+ * @brief Create an independent REALTIME, MONOTONIC or BOOTTIME timer descriptor.
+ * @param clockid Linux clock used to interpret absolute deadlines.
+ * @param flags TFD_CLOEXEC and TFD_NONBLOCK descriptor options.
+ * @return New descriptor or negative validation, allocation or descriptor errno.
+ */
 int64_t syscall_timerfd_create(uint64_t clockid, uint32_t flags)
 {
     struct task *task = sched_current_task();
@@ -73,7 +79,8 @@ int64_t syscall_timerfd_create(uint64_t clockid, uint32_t flags)
     struct task_timerfd *timer;
     struct task_file *file;
     int fd;
-    if (!task || (clockid != LINUX_CLOCK_REALTIME && clockid != LINUX_CLOCK_MONOTONIC) ||
+    if (!task || (clockid != LINUX_CLOCK_REALTIME && clockid != LINUX_CLOCK_MONOTONIC &&
+                  clockid != LINUX_CLOCK_BOOTTIME) ||
         (flags & ~(TFD_CLOEXEC | TFD_NONBLOCK))) return -RELIEFOS_EINVAL;
     timer = kernel_malloc(sizeof(*timer));
     if (!timer) return -RELIEFOS_ENOMEM;
@@ -87,6 +94,14 @@ int64_t syscall_timerfd_create(uint64_t clockid, uint32_t flags)
     return fd;
 }
 
+/**
+ * @brief Arm or disarm a timer using a relative or selected-clock deadline.
+ * @param fd_arg Timer descriptor retained by the syscall entry when admitted.
+ * @param flags TFD_TIMER_ABSTIME and TFD_TIMER_CANCEL_ON_SET request bits.
+ * @param value_ptr User specification address; a zero it_value disarms the timer.
+ * @param old_ptr Optional user output address for the previous specification.
+ * @return Zero, negative errno or private page-in contention before mutation.
+ */
 int64_t syscall_timerfd_settime(uint64_t fd_arg, uint32_t flags,
                                        uint64_t value_ptr, uint64_t old_ptr)
 {
@@ -124,7 +139,9 @@ int64_t syscall_timerfd_settime(uint64_t fd_arg, uint32_t flags,
     }
     old.it_interval.tv_sec = (int64_t)(timer->interval_ticks / RELIEFNT_TICK_HZ);
     old.it_interval.tv_nsec = (int64_t)((timer->interval_ticks % RELIEFNT_TICK_HZ) * (1000000000ULL / RELIEFNT_TICK_HZ));
-    if (flags & TFD_TIMER_ABSTIME) {
+    if (!value.it_value.tv_sec && !value.it_value.tv_nsec) {
+        initial = 0;
+    } else if (flags & TFD_TIMER_ABSTIME) {
         struct linux_timespec now = {0};
         if (time_clock_get(timer->clockid, &now) < 0) return -RELIEFOS_EINVAL;
         if (value.it_value.tv_sec < now.tv_sec ||

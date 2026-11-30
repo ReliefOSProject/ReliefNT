@@ -14,7 +14,8 @@ cmd = [os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
        str(root / "tools/tests/ipv6_protocol_test.c")]
 if source.exists():
     cmd += [str(source), str(root / "net/link/ethernet.c"), str(root / "net/input.c"),
-            str(root / "net/namespace/namespace.c"), str(root / "net/ipv6/state.c")]
+            str(root / "net/namespace/namespace.c"), str(root / "net/ipv6/state.c"),
+            str(root / "net/interface/nexthop.c")]
 else:
     cmd += ["-DIPV6_NO_IMPLEMENTATION"]
 cmd += ["-o", str(output / "ipv6_protocol_test")]

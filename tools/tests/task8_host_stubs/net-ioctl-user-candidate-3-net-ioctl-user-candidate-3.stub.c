@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Unreached host-fixture dependencies trap if invoked. */
 #include <reliefnt/types.h>
+#include <reliefnt/net_udp.h>
+#include <reliefnt/netlink.h>
 
 struct net_namespace;
 struct in6_addr;
@@ -86,13 +88,13 @@ __attribute__((noreturn)) int net_ipv6_output(struct net_namespace *ns,
     (void)multicast_loop;
     __builtin_trap();
 }
-/** @brief Trap if the fixture reaches unmodeled net_udp_input. */
-__attribute__((noreturn)) void net_udp_input(struct net_namespace *ns,
+/** @brief Trap if the ioctl-only fixture receives a UDP datagram. */
+__attribute__((noreturn)) void net_udp_input_ex(struct net_namespace *ns,
     uint32_t source, uint32_t destination, uint16_t source_port, uint16_t destination_port,
-    const void *data, uint32_t length, int ifindex)
+    const void *data, uint32_t length, int ifindex, uint8_t ttl)
 {
     (void)ns; (void)source; (void)destination; (void)source_port;
-    (void)destination_port; (void)data; (void)length; (void)ifindex;
+    (void)destination_port; (void)data; (void)length; (void)ifindex; (void)ttl;
     __builtin_trap();
 }
 /** @brief Trap if the fixture reaches unmodeled sched_sleep_current_until. */
@@ -104,9 +106,11 @@ __attribute__((noreturn)) void storage_inode_get(void) { __builtin_trap(); }
 /** @brief Trap if the fixture reaches unmodeled task_packet_available. */
 __attribute__((noreturn)) void task_packet_available(void) { __builtin_trap(); }
 /** @brief Trap if the fixture reaches unmodeled task_udp_available. */
-__attribute__((noreturn)) void task_udp_available(void) { __builtin_trap(); }
+__attribute__((noreturn)) int task_udp_available(struct task_file *file)
+{ (void)file; __builtin_trap(); }
 /** @brief Trap if the ioctl-only fixture queries netlink receive bytes. */
-__attribute__((noreturn)) void task_netlink_available(void) { __builtin_trap(); }
+__attribute__((noreturn)) int task_netlink_available(const struct task_file *file)
+{ (void)file; __builtin_trap(); }
 /** @brief Trap if the fixture reaches unmodeled time_set_wall_clock. */
 __attribute__((noreturn)) void time_set_wall_clock(void) { __builtin_trap(); }
 /** @brief Trap if the fixture reaches unmodeled time_ticks. */

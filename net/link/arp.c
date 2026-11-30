@@ -4,6 +4,26 @@
 static struct net_arp_cache_entry net_arp_cache[NET_ARP_CACHE_SIZE];
 static uint32_t net_arp_cache_next;
 
+/** @copydoc net_ipv4_neighbors */
+uint32_t net_ipv4_neighbors(struct net_namespace *ns, struct net_ipv4_neighbor *out,
+                            uint32_t capacity)
+{
+    if (ns) return 0;
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < NET_ARP_CACHE_SIZE; ++i) {
+        const struct net_arp_cache_entry *entry = &net_arp_cache[i];
+        if (!entry->ip || net_mac_is_zero(entry->mac) ||
+            !net_interface_get(NULL, entry->ifindex)) continue;
+        if (out && count < capacity) {
+            out[count] = (struct net_ipv4_neighbor){
+                .address = entry->ip, .ifindex = entry->ifindex};
+            net_memcpy(out[count].mac, entry->mac, sizeof(entry->mac));
+        }
+        ++count;
+    }
+    return count;
+}
+
 /** @brief Invalidate neighbors for one link without disturbing other links.
  * @param ifindex Interface, or zero for a complete reset. */
 void net_arp_cache_clear_on(uint32_t ifindex)

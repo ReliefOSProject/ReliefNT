@@ -222,7 +222,9 @@ static void test_tcp6_creating_network(bool mapped)
         assert(!net_socket_listen_fd(listeners[i], 2));
         assert(!net_socket_bind6_fd(clients[i], &local));
         uint32_t physical = 2;
-        assert(net_socket_bound_device(clients[i], true, &physical) == -LINUX_ENODEV);
+        assert(!net_socket_bound_device(clients[i], true, &physical));
+        physical = 0;
+        assert(!net_socket_bound_device(clients[i], true, &physical));
     }
     current.net_ns = NULL;
     for (unsigned i = 0; i < 2; ++i)
@@ -396,6 +398,10 @@ void net_udp6_error_on(struct net_namespace *ns, uint32_t index,
                        const struct in6_addr *src, const struct in6_addr *dst,
                        uint16_t sport, uint16_t dport, int error, uint32_t mtu)
 { (void)ns; (void)index; (void)src; (void)dst; (void)sport; (void)dport; (void)error; (void)mtu; abort(); }
+void net_udp_error_input(struct net_namespace *ns, uint32_t index,
+    const uint8_t *packet, uint32_t length, const struct sock_extended_err *error,
+    const struct sockaddr_storage *offender)
+{ (void)ns; (void)index; (void)packet; (void)length; (void)error; (void)offender; abort(); }
 
 void netdev_counters(uint32_t index, struct net_proc_counters *out)
 { (void)index; *out = (struct net_proc_counters){0}; }

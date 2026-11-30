@@ -10,9 +10,12 @@ struct ifa_cacheinfo { uint32_t ifa_prefered, ifa_valid, cstamp, tstamp; };
 #define IFA_BROADCAST 4
 #define IFA_CACHEINFO 6
 #define IFA_FLAGS 8
+#define IFA_RT_PRIORITY 9
 #define IFA_F_NODAD 0x02
 #define IFA_F_DADFAILED 0x08
 #define IFA_F_DEPRECATED 0x20
 #define IFA_F_TENTATIVE 0x40
 #define IFA_F_PERMANENT 0x80
+#define IFA_F_MANAGETEMPADDR 0x100
+#define IFA_F_NOPREFIXROUTE 0x200
 #endif

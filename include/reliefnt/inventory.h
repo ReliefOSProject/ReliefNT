@@ -24,11 +24,20 @@ int sysfs_readlink(const char *path, char *buffer, uint32_t capacity);
 /** @brief Enumerate sysfs; returns one entry, zero at EOF, or negative errno. */
 int sysfs_readdir(const char *path, uint64_t *offset, struct reliefos_dir_entry *entry);
 struct vfs_mount;
-/** @brief Create an independently owned sysfs filesystem mount.
+struct net_namespace;
+/** @brief Create a sysfs mount retaining the caller's current network view.
  * @param out Empty output receiving one detached mount, empty on failure.
  * @return Zero or negative errno; virtual inode keys/context are reclaimed
  * on failure or final mount release. Execution transaction required. Relative
  * sysfs links and generated attributes do not depend on the visible mountpoint.
  */
 int sysfs_create_vfs_mount(struct vfs_mount **out);
+/** @brief Create a sysfs mount retaining an explicitly captured network view.
+ * @param ns Borrowed network, NULL for the permanent initial network.
+ * @param out Empty output receiving a detached mount, empty on failure.
+ * @return Zero or negative errno with network and inode ownership balanced.
+ * Execution ownership required. Cloned attachments share this network view,
+ * including after the caller switches networks or an open descriptor moves.
+ */
+int sysfs_create_vfs_mount_in_net(struct net_namespace *ns,struct vfs_mount **out);
 #endif

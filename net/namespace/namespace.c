@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <reliefnt/net_namespace.h>
 #include <reliefnt/net_ipv6.h>
+#include <reliefnt/net_nexthop.h>
 #include <reliefnt/user_namespace.h>
 #include <reliefnt/heap.h>
 #include <linux/errno.h>
@@ -45,6 +46,11 @@ void net_namespace_put(struct net_namespace *ns)
         struct net_ipv4_route_node *route = ns->ipv4_routes;
         ns->ipv4_routes = route->next;
         kernel_free(route);
+    }
+    while (ns->nexthops) {
+        struct net_nexthop_node *entry = ns->nexthops;
+        ns->nexthops = entry->next;
+        kernel_free(entry);
     }
     user_namespace_put(ns->user_ns);
     kernel_free(ns);

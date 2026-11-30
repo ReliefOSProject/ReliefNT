@@ -29,6 +29,7 @@
 #include <reliefos/fs_abi.h>
 #include <reliefos/net_abi.h>
 #include <linux/socket.h>
+#include <linux/in.h>
 #include <linux/if_packet.h>
 #include <linux/errno.h>
 #include <linux/time.h>
@@ -1358,7 +1359,7 @@ void task_inet_release(struct task_file *file)
 }
 
 /**
- * @brief Read or update supported socket, TCP and IPv6 options for a TCP socket.
+ * @brief Read or update socket, TCP, IPv4 and IPv6 options for a TCP socket.
  * @param setting Select setsockopt when true, getsockopt otherwise.
  * @param level Socket option level.
  * @param option Option identifier.
@@ -1369,39 +1370,48 @@ void task_inet_release(struct task_file *file)
  * @note Linux SO_*TIMEO values are converted to scheduler ticks with ceiling
  * rounding. An all-zero timeval maps to an infinite wait; negative seconds map
  * to an immediate timeout and are reported by getsockopt as (0, 0).
- * SO_BINDTODEVICE resolves and authorizes against the endpoint's creation network.
+ * SO_BINDTODEVICE resolves and both binding options authorize against the
+ * endpoint's creation network. SO_BINDTOIFINDEX accepts nonnegative indices.
+ * SOL_IP accepts byte-sized scalar input and returns one byte for short output.
  */
 static int inet_socket_option(bool setting, int level, int option,
                               uint64_t address, uint64_t length, int32_t handle)
 {
-    if (level == SOL_SOCKET && option == SO_BINDTODEVICE) {
+    if (level == SOL_SOCKET && (option == SO_BINDTODEVICE || option == SO_BINDTOIFINDEX)) {
         uint32_t index = 0;
         int result = net_socket_bound_device(handle, false, &index);
         if (result < 0) return result;
-        result = net_interface_device_option(net_socket_namespace(handle), setting, address, length, &index);
+        result = net_interface_device_option(net_socket_namespace(handle), setting,
+                                               (uint32_t)option, address, length, &index);
         if (result < 0) return result;
         return setting ? net_socket_bound_device(handle, true, &index) : 0;
     }
     bool nodelay = level == SOL_TCP && option == TCP_NODELAY;
-    if (level == SOL_IPV6 || nodelay || (level == SOL_SOCKET && option == SO_REUSEADDR)) {
+    if (level == SOL_IP || level == SOL_IPV6 || nodelay ||
+        (level == SOL_SOCKET && option == SO_REUSEADDR)) {
         int value = 0; uint32_t size = (uint32_t)length;
         if (setting) {
-            if ((int32_t)size < (int32_t)sizeof(value)) return -LINUX_EINVAL;
-            int prep = socket_user_prepare(sched_current_task(), address, sizeof(value), false);
+            uint32_t bytes = level == SOL_IP && size < sizeof(value) ? 1 : sizeof(value);
+            if ((int32_t)size < (int32_t)bytes) return -LINUX_EINVAL;
+            int prep = socket_user_prepare(sched_current_task(), address, bytes, false);
             if (prep) return prep;
-            if (!user_range_ok(address, sizeof(value))) return -LINUX_EFAULT;
-            __builtin_memcpy(&value, (void *)(uintptr_t)address, sizeof(value));
+            if (!user_range_ok(address, bytes)) return -LINUX_EFAULT;
+            __builtin_memcpy(&value, (void *)(uintptr_t)address, bytes);
             return nodelay ? net_socket_nodelay(handle, true, &value) :
+                   level == SOL_IP ? net_socket_ipv4_option(handle, true, (uint32_t)option, &value) :
                    level == SOL_IPV6 ? net_socket_ipv6_option(handle, true, (uint32_t)option, &value) :
                                        net_socket_reuse(handle, true, &value);
         }
         int prep = socket_user_length(sched_current_task(), length, &size); if (prep) return prep;
         if ((int32_t)size < 0) return -LINUX_EINVAL;
         int ret = nodelay ? net_socket_nodelay(handle, false, &value) :
+                  level == SOL_IP ? net_socket_ipv4_option(handle, false, (uint32_t)option, &value) :
                   level == SOL_IPV6 ? net_socket_ipv6_option(handle, false, (uint32_t)option, &value) :
                                       net_socket_reuse(handle, false, &value);
         if (ret < 0) return ret;
         if (size > sizeof(value)) size = sizeof(value);
+        if (level == SOL_IP && size && size < sizeof(value) && value >= 0 && value <= 255)
+            size = 1;
         prep = socket_user_prepare(sched_current_task(), address, size, true); if (prep) return prep;
         if (size && !user_range_writable(address, size)) return -LINUX_EFAULT;
         if (size) __builtin_memcpy((void *)(uintptr_t)address, &value, size);
@@ -2571,6 +2581,72 @@ complete_message: ;
 }
 #endif
 
+/** @brief Snapshot and validate per-message UDP source, device and hop controls.
+ * @param file Pinned UDP OFD retaining its creation network.
+ * @param message Imported message with optional user control storage.
+ * @param info Caller-owned hints initialized to socket defaults.
+ * @return Zero, negative errno, or a user-memory prerequisite marker.
+ * All controls are imported before transmission. Persistent options are unchanged.
+ */
+static int udp_message_control(struct task_file *file, const struct msghdr *message,
+                               struct net_udp_tx_info *info)
+{
+    if (message->msg_controllen > UNIX_SOCKET_CMSG_CAP) return -LINUX_ENOBUFS;
+    struct task_user_text control = {0};
+    int result = task_lookup_user_bytes(sched_current_task(), (uintptr_t)message->msg_control,
+                                        message->msg_controllen, &control);
+    if (result) return result;
+    bool ipv6 = task_udp_address_size(file) == sizeof(struct sockaddr_in6);
+    uint64_t offset = 0;
+    while (message->msg_controllen - offset >= sizeof(struct cmsghdr)) {
+        struct cmsghdr header;
+        __builtin_memcpy(&header, control.text + offset, sizeof(header));
+        if (header.cmsg_len < CMSG_LEN(0) || header.cmsg_len > message->msg_controllen - offset) {
+            result = -LINUX_EINVAL;
+            break;
+        }
+        const void *value = control.text + offset + CMSG_LEN(0);
+        uint64_t length = header.cmsg_len - CMSG_LEN(0);
+        if (header.cmsg_level == SOL_IP && header.cmsg_type == IP_PKTINFO) {
+            struct in_pktinfo packet;
+            if (length != sizeof(packet)) { result = -LINUX_EINVAL; break; }
+            __builtin_memcpy(&packet, value, sizeof(packet));
+            if (packet.ipi_ifindex < 0) { result = -LINUX_EINVAL; break; }
+            if (packet.ipi_ifindex) info->ifindex = (uint32_t)packet.ipi_ifindex;
+            info->source4 = ntohl(packet.ipi_spec_dst.s_addr);
+        } else if (header.cmsg_level == SOL_IP && header.cmsg_type == IP_TTL) {
+            int ttl;
+            if (length != sizeof(ttl)) { result = -LINUX_EINVAL; break; }
+            __builtin_memcpy(&ttl, value, sizeof(ttl));
+            if (ttl < 1 || ttl > 255) { result = -LINUX_EINVAL; break; }
+            info->ttl = ttl;
+        } else if (ipv6 && header.cmsg_level == SOL_IPV6 && header.cmsg_type == IPV6_PKTINFO) {
+            struct in6_pktinfo packet;
+            if (length < sizeof(packet)) { result = -LINUX_EINVAL; break; }
+            __builtin_memcpy(&packet, value, sizeof(packet));
+            if (packet.ipi6_ifindex > INT32_MAX) { result = -LINUX_EINVAL; break; }
+            if (packet.ipi6_ifindex) info->ifindex = packet.ipi6_ifindex;
+            info->source6 = packet.ipi6_addr;
+        } else if (ipv6 && header.cmsg_level == SOL_IPV6 &&
+                   (header.cmsg_type == IPV6_HOPLIMIT || header.cmsg_type == IPV6_2292HOPLIMIT)) {
+            int hops;
+            if (length != sizeof(hops)) { result = -LINUX_EINVAL; break; }
+            __builtin_memcpy(&hops, value, sizeof(hops));
+            if (hops < -1 || hops > 255) { result = -LINUX_EINVAL; break; }
+            info->hops = hops;
+        } else if (header.cmsg_level == SOL_IP || header.cmsg_level == SOL_SOCKET ||
+                   (ipv6 && header.cmsg_level == SOL_IPV6)) {
+            result = -LINUX_EINVAL;
+            break;
+        }
+        uint64_t step = CMSG_ALIGN(header.cmsg_len);
+        if (step > message->msg_controllen - offset) break;
+        offset += step;
+    }
+    kernel_free(control.allocation);
+    return result;
+}
+
 /**
  * @brief Perform one staged INET datagram or stream message.
  * @param file Pinned open socket description.
@@ -2586,6 +2662,11 @@ complete_message: ;
  * the receiving caller's user namespace at final control-message copyout.
  * NETLINK_PKTINFO precedes credentials and reports the destination group index,
  * including zero for unicast, independently of source-address output.
+ * UDP and packet ancillary output includes enabled realtime timestamps. Packet
+ * sockets also expose enabled AUXDATA. All emitted control bytes are prepared
+ * before dequeue, so output-memory failure preserves the queued datagram.
+ * UDP MSG_ERRQUEUE returns the original destination, quoted payload and a native
+ * extended-error control message. Internal receive probing preserves that queue.
  */
 static int64_t inet_message(struct task_file *file, uint64_t user_header,
                             struct msghdr message, uint32_t flags, bool receiving,
@@ -2597,9 +2678,15 @@ static int64_t inet_message(struct task_file *file, uint64_t user_header,
     bool netlink_pktinfo = receiving && netlink && task_netlink_pktinfo(file);
     bool udp = file->kind == TASK_FILE_KIND_UDP;
     bool datagram = udp || packet || netlink;
-    if (flags & ~(MSG_DONTWAIT | MSG_NOSIGNAL | MSG_PEEK | MSG_TRUNC | MSG_WAITALL | MSG_CMSG_CLOEXEC))
+    if (flags & ~(MSG_DONTWAIT | MSG_NOSIGNAL | MSG_PEEK | MSG_TRUNC | MSG_WAITALL | MSG_CMSG_CLOEXEC |
+                  (receiving && udp ? MSG_ERRQUEUE : 0)))
         return -LINUX_EOPNOTSUPP;
-    if (!receiving && message.msg_controllen) return -LINUX_EINVAL;
+    struct net_udp_tx_info tx_info = {.ttl = -1, .hops = -1};
+    if (!receiving && message.msg_controllen) {
+        if (!udp) return -LINUX_EINVAL;
+        int result = udp_message_control(file, &message, &tx_info);
+        if (result) return result;
+    }
     uint32_t datagram_limit = packet ? (task_packet_address_size(file) == sizeof(struct sockaddr_in6) ? 65535u : 1514u) :
                               udp ? (task_udp_address_size(file) == sizeof(struct sockaddr_in6) ? 65527u : 1472u) : 32768u;
     if (!receiving && datagram && total > datagram_limit) return -LINUX_EMSGSIZE;
@@ -2626,7 +2713,10 @@ static int64_t inet_message(struct task_file *file, uint64_t user_header,
     }
     if (receiving && (udp || packet || netlink_passcred || netlink_pktinfo) && message.msg_controllen && message.msg_control) {
         uint64_t limit = netlink ? (netlink_passcred ? CMSG_SPACE(sizeof(struct ucred)) : 0) +
-            (netlink_pktinfo ? CMSG_SPACE(sizeof(struct nl_pktinfo)) : 0) : 88;
+            (netlink_pktinfo ? CMSG_SPACE(sizeof(struct nl_pktinfo)) : 0) :
+            flags & MSG_ERRQUEUE ? CMSG_SPACE(sizeof(struct sock_extended_err) + sizeof(struct sockaddr_in6)) :
+            CMSG_SPACE(sizeof(struct in6_pktinfo)) + 2 * CMSG_SPACE(sizeof(int)) +
+            CMSG_SPACE(sizeof(struct linux_timeval)) + CMSG_SPACE(sizeof(struct tpacket_auxdata));
         uint64_t copied = message.msg_controllen < limit ? message.msg_controllen : limit;
         int prep = socket_user_prepare(sched_current_task(), (uintptr_t)message.msg_control, copied, true);
         if (prep) return prep;
@@ -2723,6 +2813,7 @@ static int64_t inet_message(struct task_file *file, uint64_t user_header,
             offset += n;
         }
         output->flags = datagram && (uint64_t)ret > size ? MSG_TRUNC : 0;
+        if (udp_info.error_queue) output->flags |= MSG_ERRQUEUE;
         uint64_t used = 0;
         if (netlink_pktinfo || netlink_passcred) {
             const struct sockaddr_nl *from = (const void *)&source;
@@ -2748,19 +2839,48 @@ static int64_t inet_message(struct task_file *file, uint64_t user_header,
                 used += CMSG_SPACE(copy) < available ? CMSG_SPACE(copy) : available;
             }
         }
-        if ((udp || packet) && (udp_info.pktinfo || udp_info.hoplimit || udp_info.old_hoplimit)) {
+        if ((udp || packet) && (udp_info.pktinfo || udp_info.hoplimit || udp_info.old_hoplimit ||
+                               udp_info.timestamp_option || udp_info.packet_auxdata || udp_info.error_queue)) {
             struct in6_pktinfo pktinfo = {.ipi6_addr = udp_info.destination, .ipi6_ifindex = udp_info.ifindex};
-            for (unsigned which = 0; which < 3; ++which) {
-                bool enabled = which == 0 ? udp_info.pktinfo : which == 1 ? udp_info.hoplimit : udp_info.old_hoplimit;
-                if (!enabled) continue;
-                const void *value = which == 0 ? (const void *)&pktinfo : (const void *)&udp_info.hops;
-                uint64_t value_size = which == 0 ? sizeof(pktinfo) : sizeof(udp_info.hops);
+            struct in_pktinfo pktinfo4 = {.ipi_ifindex = (int32_t)udp_info.ifindex};
+            if (udp_info.ipv4) {
+                __builtin_memcpy(&pktinfo4.ipi_addr.s_addr, udp_info.destination.s6_addr + 12, 4);
+                struct reliefos_net_config config = {0};
+                if (!net_interface_get_config(task_udp_namespace(file), udp_info.ifindex, &config))
+                    pktinfo4.ipi_spec_dst.s_addr = htonl(config.local_ip);
+                if (net_interface_for_ipv4(task_udp_namespace(file), ntohl(pktinfo4.ipi_addr.s_addr)))
+                    pktinfo4.ipi_spec_dst = pktinfo4.ipi_addr;
+            }
+            const struct {
+                bool enabled;
+                int level, type;
+                const void *value;
+                uint64_t size;
+            } controls[] = {
+                {udp_info.error_queue, udp_info.ipv4 ? SOL_IP : SOL_IPV6,
+                    udp_info.ipv4 ? IP_RECVERR : IPV6_RECVERR, &udp_info.extended,
+                    sizeof(struct sock_extended_err) + (udp_info.ipv4 ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6))},
+                {udp_info.pktinfo, udp_info.ipv4 ? SOL_IP : SOL_IPV6,
+                    udp_info.ipv4 ? IP_PKTINFO : IPV6_PKTINFO,
+                    udp_info.ipv4 ? (const void *)&pktinfo4 : (const void *)&pktinfo,
+                    udp_info.ipv4 ? sizeof(pktinfo4) : sizeof(pktinfo)},
+                {udp_info.hoplimit, udp_info.ipv4 ? SOL_IP : SOL_IPV6,
+                    udp_info.ipv4 ? IP_TTL : IPV6_HOPLIMIT, &udp_info.hops, sizeof(udp_info.hops)},
+                {udp_info.old_hoplimit, SOL_IPV6, IPV6_2292HOPLIMIT, &udp_info.hops, sizeof(udp_info.hops)},
+                {udp_info.timestamp_option != 0, SOL_SOCKET, (int)udp_info.timestamp_option,
+                    &udp_info.timestamp, sizeof(udp_info.timestamp)},
+                {udp_info.packet_auxdata, SOL_PACKET, PACKET_AUXDATA, &udp_info.auxdata, sizeof(udp_info.auxdata)},
+            };
+            for (unsigned which = 0; which < sizeof(controls) / sizeof(controls[0]); ++which) {
+                if (!controls[which].enabled) continue;
+                const void *value = controls[which].value;
+                uint64_t value_size = controls[which].size;
                 uint64_t available = message.msg_controllen > used ? message.msg_controllen - used : 0;
                 if (!message.msg_control || available < CMSG_LEN(0)) { output->flags |= MSG_CTRUNC; continue; }
                 uint64_t copy = available - CMSG_LEN(0);
                 if (copy > value_size) copy = value_size;
-                struct cmsghdr header = {.cmsg_len = CMSG_LEN(copy), .cmsg_level = SOL_IPV6,
-                                         .cmsg_type = which == 0 ? IPV6_PKTINFO : which == 1 ? IPV6_HOPLIMIT : IPV6_2292HOPLIMIT};
+                struct cmsghdr header = {.cmsg_len = CMSG_LEN(copy),
+                    .cmsg_level = controls[which].level, .cmsg_type = controls[which].type};
                 uint8_t *control = (uint8_t *)message.msg_control + used;
                 __builtin_memcpy(control, &header, sizeof(header));
                 if (copy) __builtin_memcpy(control + CMSG_LEN(0), value, copy);
@@ -2776,7 +2896,8 @@ static int64_t inet_message(struct task_file *file, uint64_t user_header,
     } else {
         if (netlink) ret = task_netlink_send(file, payload, size, flags, (uintptr_t)message.msg_name, message.msg_namelen);
         else if (packet) ret = task_packet_send(file, payload, size, flags, (uintptr_t)message.msg_name, message.msg_namelen);
-        else if (udp) ret = task_udp_send(file, payload, size, flags, (uintptr_t)message.msg_name, message.msg_namelen);
+        else if (udp) ret = task_udp_send_ex(file, payload, size, flags, (uintptr_t)message.msg_name,
+                                             message.msg_namelen, &tx_info);
         else ret = task_inet_write(&local, payload, size);
     }
 done:

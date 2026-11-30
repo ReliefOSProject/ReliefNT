@@ -31,6 +31,18 @@ uint32_t net_ipv6_addresses(struct net_namespace *ns, struct net_ipv6_address *o
 { (void)ns; (void)out; (void)capacity; return 0; }
 uint32_t net_ipv6_routes(struct net_namespace *ns, struct net_ipv6_route *out, uint32_t capacity)
 { (void)ns; (void)out; (void)capacity; return 0; }
+
+/** @brief Model an empty IPv4 neighbor snapshot for interface and netlink tests.
+ * @param ns Borrowed network scope. @param out Optional snapshot storage.
+ * @param capacity Available entries. @return Zero entries without writing storage. */
+uint32_t net_ipv4_neighbors(struct net_namespace *ns, struct net_ipv4_neighbor *out, uint32_t capacity)
+{ (void)ns; (void)out; (void)capacity; return 0; }
+
+/** @brief Model an empty IPv6 neighbor snapshot for interface and netlink tests.
+ * @param ns Borrowed network scope. @param out Optional snapshot storage.
+ * @param capacity Available entries. @return Zero entries without writing storage. */
+uint32_t net_ipv6_neighbors(struct net_namespace *ns, struct net_ipv6_neighbor *out, uint32_t capacity)
+{ (void)ns; (void)out; (void)capacity; return 0; }
 int net_ipv6_address_update(struct net_namespace *ns, const struct net_ipv6_address *address, bool remove)
 { (void)ns; (void)address; (void)remove; return 0; }
 int net_ipv6_route_update(struct net_namespace *ns, const struct net_ipv6_route *route, bool remove)
@@ -180,7 +192,9 @@ int main(void)
     net_interface_get(NULL, 2)->config.local_ip = 0;
     assert(!net_ipv4_route_lookup(NULL, UINT32_MAX, 0, 2, &path));
     assert(path.ifindex == 2 && path.source == 0);
-    struct netlink_socket listener={.groups=RTMGRP_LINK};
+    assert(!net_ipv4_route_lookup(NULL, 0xe00000fb, 0, 2, &path));
+    assert(path.ifindex == 2 && path.source == 0 && path.next_hop == 0xe00000fb);
+    struct netlink_socket listener={.groups=RTMGRP_LINK,.rcvbuf=NL_BUFFER_DEFAULT};
     netlink_sockets=&listener;
     assert(!nl_initial_snapshot(NULL));
     net_interface_remove(3);

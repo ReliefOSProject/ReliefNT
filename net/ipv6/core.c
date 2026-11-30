@@ -5,8 +5,10 @@
 #include <reliefnt/net_ipv6.h>
 #include <reliefnt/net_device.h>
 #include <reliefnt/net_interface.h>
+#include <reliefnt/net_nexthop.h>
 #include <reliefnt/random.h>
 #include <linux/ipv6_route.h>
+#include <linux/rtnetlink.h>
 
 #define IPV6_ETHERTYPE 0x86ddu
 #define IPV6_LINK_MTU 1500u
@@ -227,39 +229,72 @@ int net_ipv6_multicast_change(struct net_namespace *ns, const struct in6_addr *a
         g->reports=2;g->query_pending=false;g->report_at=time_uptime_ms();return 0;}
     return -LINUX_ENOBUFS;
 }
-/** @brief Add, replace or remove a route. @param ns Borrowed network, NULL for the permanent initial network.
+/** @brief Add, replace or remove a metric-qualified route while preserving insertion order.
+ * @param ns Borrowed network, NULL for the permanent initial network.
  * @param route Checked route in network byte order.
  * @param remove Remove rather than add. @return Zero or negative errno. */
 int net_ipv6_route_update(struct net_namespace *ns, const struct net_ipv6_route *route,bool remove)
 {
     struct net_ipv6_state *state = net_ipv6_state_get(ns);
     if(!route || route->prefix_length>128 || !net_interface_exists(state->net_ns, route->ifindex) ||
-       ipv6_multicast(&route->gateway))return -LINUX_EINVAL;
+       ipv6_multicast(&route->gateway) || route->preference==2 || route->preference>3)return -LINUX_EINVAL;
+    if(!remove && !ipv6_unspecified(&route->preferred_source) &&
+       !ipv6_find_address(state,&route->preferred_source,0))return -LINUX_EADDRNOTAVAIL;
     struct net_ipv6_route normalized=*route;ipv6_mask(&normalized.destination,normalized.prefix_length);
     struct ipv6_route_slot *free_slot=0;
     for(uint32_t i=0;i<IPV6_ROUTE_MAX;i++){
         struct ipv6_route_slot *s=&state->routes[i];if(!s->used){if(!free_slot)free_slot=s;continue;}
         if(s->value.ifindex==normalized.ifindex && s->value.prefix_length==normalized.prefix_length &&
-           ipv6_equal(&s->value.destination,&normalized.destination) && ipv6_equal(&s->value.gateway,&normalized.gateway)){
+           ipv6_equal(&s->value.destination,&normalized.destination) && ipv6_equal(&s->value.gateway,&normalized.gateway) &&
+           s->value.nexthop_id==normalized.nexthop_id && s->value.metric==normalized.metric){
             if(remove)s->used=false;else{s->value=normalized;s->automatic=false;s->address_until=s->ra_until=0;}
             netlink_ipv6_changed(state->net_ns);return 0;}
     }
     if(remove)return -LINUX_ESRCH;
     if(!free_slot)return -LINUX_ENOBUFS;
-    free_slot->value=normalized;free_slot->used=true;free_slot->automatic=false;netlink_ipv6_changed(state->net_ns);return 0;
+    /* Reuse capacity without moving a new route ahead of surviving equal-priority routes. */
+    struct ipv6_route_slot *last = &state->routes[IPV6_ROUTE_MAX - 1];
+    __builtin_memmove(free_slot, free_slot + 1, (size_t)(last - free_slot) * sizeof(*free_slot));
+    *last = (struct ipv6_route_slot){.value = normalized, .used = true};
+    netlink_ipv6_changed(state->net_ns);
+    return 0;
 }
+
+/** @copydoc net_ipv6_nexthop_changed */
+void net_ipv6_nexthop_changed(struct net_namespace *ns, uint32_t id,
+                              const struct net_nexthop *nexthop)
+{
+    struct net_ipv6_state *state = net_ipv6_state_get(ns);
+    for (uint32_t i=0;i<IPV6_ROUTE_MAX;++i) {
+        struct ipv6_route_slot *slot = &state->routes[i];
+        if (!slot->used || slot->value.nexthop_id != id) continue;
+        if (!nexthop) { slot->used=false; continue; }
+        slot->value.ifindex = nexthop->ifindex;
+        slot->value.gateway = nexthop->gateway.ipv6;
+        slot->value.onlink = (nexthop->flags & RTNH_F_ONLINK) != 0;
+        slot->value.flags &= ~RTF_GATEWAY;
+        if (!ipv6_unspecified(&slot->value.gateway)) slot->value.flags |= RTF_GATEWAY;
+    }
+}
+
 /** @brief Recompute an automatic connected route from manually assigned addresses.
  * @param state Borrowed protocol owner under network execution ownership.
  * @param address An address in the prefix. @param bits Prefix width.
  * @return Zero or negative capacity errno.
  * @param ifindex Stable interface index within this network.
+ * @param metric Requested prefix-route metric, zero selects the default 256.
+ * The caller publishes the final address and route state after successful mutation.
  */
-static int ipv6_connected_route(struct net_ipv6_state *state, const struct in6_addr *address,uint32_t bits,uint32_t ifindex)
+static int ipv6_connected_route(struct net_ipv6_state *state, const struct in6_addr *address,
+                                 uint32_t bits,uint32_t ifindex,uint32_t metric)
 {
+    if (!metric) metric=256;
     struct in6_addr prefix=*address;ipv6_mask(&prefix,bits);uint64_t deadline=0,now=time_uptime_ms();
     for(uint32_t i=0;i<IPV6_ADDR_MAX;i++){
         struct ipv6_address_slot *a=&state->addresses[i];
-        if(a->used && !a->autonomous && a->value.ifindex==ifindex && a->value.prefix_length==bits &&
+        uint32_t priority=a->value.route_metric ? a->value.route_metric : 256;
+        if(a->used && !a->autonomous && !(a->value.flags & NET_IPV6_ADDR_NOPREFIXROUTE) &&
+           priority==metric && a->value.ifindex==ifindex && a->value.prefix_length==bits &&
            ipv6_prefix_equal(&a->value.address,&prefix,bits) && !ipv6_expired(a->value.valid_until,now) &&
            a->value.valid_until>deadline)deadline=a->value.valid_until;
     }
@@ -268,18 +303,19 @@ static int ipv6_connected_route(struct net_ipv6_state *state, const struct in6_a
         struct ipv6_route_slot *r=&state->routes[i];
         if(!r->used){if(!empty)empty=r;continue;}
         if(r->value.ifindex==ifindex && r->value.prefix_length==bits && ipv6_unspecified(&r->value.gateway) &&
+           r->value.metric==metric && !r->value.nexthop_id &&
            ipv6_equal(&r->value.destination,&prefix)){slot=r;break;}
     }
     if(slot && !slot->automatic)return 0;
     if(!slot){if(!deadline)return 0;if(!empty)return -LINUX_ENOBUFS;slot=empty;net_memzero(slot,sizeof(*slot));
         slot->used=true;slot->automatic=true;slot->value.destination=prefix;slot->value.ifindex=ifindex;
-        slot->value.prefix_length=bits;slot->value.metric=256;
+        slot->value.prefix_length=bits;slot->value.metric=metric;slot->value.protocol=RTPROT_KERNEL;
         slot->value.flags=RTF_UP | (bits==128?RTF_HOST:0);}
     slot->address_until=deadline;
     if(slot->ra_until && ipv6_expired(slot->ra_until,now))slot->ra_until=0;
     slot->value.valid_until=slot->address_until>slot->ra_until?slot->address_until:slot->ra_until;
     if(!slot->value.valid_until)slot->used=false;
-    netlink_ipv6_changed(state->net_ns);return 0;
+    return 0;
 }
 /** @brief Apply a manual or SLAAC address and associated membership.
  * @param state Borrowed protocol owner under network execution ownership.
@@ -297,16 +333,16 @@ static int ipv6_address_set(struct net_ipv6_state *state, const struct net_ipv6_
         if(slot->value.ifindex!=1)(void)net_ipv6_multicast_change(state->net_ns, &group,slot->value.ifindex,-1);
         bool connected=slot->value.ifindex!=1 && !slot->autonomous;
         struct net_ipv6_address old=slot->value;slot->used=false;
-        if(connected)(void)ipv6_connected_route(state,&old.address,old.prefix_length,old.ifindex);
+        if(connected)(void)ipv6_connected_route(state,&old.address,old.prefix_length,old.ifindex,old.route_metric);
         netlink_ipv6_changed(state->net_ns);return 0;}
     if(slot){struct net_ipv6_address old=slot->value;bool old_auto=slot->autonomous;
         uint32_t flags=slot->value.flags & (NET_IPV6_ADDR_TENTATIVE|NET_IPV6_ADDR_DADFAILED);
         slot->value=*address;slot->value.flags|=flags;slot->value.scope=ipv6_scope(&address->address);
         slot->autonomous=autonomous;
-        if(old.ifindex!=1 && !old_auto)(void)ipv6_connected_route(state,&old.address,old.prefix_length,old.ifindex);
-        if(address->ifindex!=1 && !autonomous){int rc=ipv6_connected_route(state,&address->address,address->prefix_length,address->ifindex);
+        if(old.ifindex!=1 && !old_auto)(void)ipv6_connected_route(state,&old.address,old.prefix_length,old.ifindex,old.route_metric);
+        if(address->ifindex!=1 && !autonomous){int rc=ipv6_connected_route(state,&address->address,address->prefix_length,address->ifindex,address->route_metric);
             if(rc<0){slot->value=old;slot->autonomous=old_auto;
-                if(old.ifindex!=1 && !old_auto)(void)ipv6_connected_route(state,&old.address,old.prefix_length,old.ifindex);
+                if(old.ifindex!=1 && !old_auto)(void)ipv6_connected_route(state,&old.address,old.prefix_length,old.ifindex,old.route_metric);
                 return rc;}}
         netlink_ipv6_changed(state->net_ns);return 0;}
     for(uint32_t i=0;i<IPV6_ADDR_MAX;i++)if(!state->addresses[i].used){slot=&state->addresses[i];break;}
@@ -322,7 +358,7 @@ static int ipv6_address_set(struct net_ipv6_state *state, const struct net_ipv6_
         struct ipv6_group_slot *g=ipv6_find_group(state,&group,address->ifindex);
         if(g && g->refs==1 && g->reports==2){g->report_at=slot->dad_at;slot->dad_wait_mld=true;}
     }
-    if(address->ifindex!=1 && !autonomous){int ret=ipv6_connected_route(state,&address->address,address->prefix_length,address->ifindex);
+    if(address->ifindex!=1 && !autonomous){int ret=ipv6_connected_route(state,&address->address,address->prefix_length,address->ifindex,address->route_metric);
         if(ret<0){slot->used=false;(void)net_ipv6_multicast_change(state->net_ns, &group,address->ifindex,-1);return ret;}}
     netlink_ipv6_changed(state->net_ns);return 0;
 }
@@ -347,6 +383,7 @@ int net_ipv6_route(struct net_namespace *ns, const struct in6_addr *destination,
     if(!destination || !out_path || ipv6_unspecified(destination) || (scope && !net_interface_exists(state->net_ns, scope)))return -LINUX_EINVAL;
     uint64_t now=time_uptime_ms();uint32_t ifindex=0,mtu=IPV6_LINK_MTU;
     struct in6_addr next=*destination;
+    struct in6_addr route_source=ipv6_zero;
     struct ipv6_address_slot *local=ipv6_find_address(state,destination,scope);
     if(ipv6_equal(destination,&ipv6_loop)){ifindex=1;mtu=65575;}
     else if(local && !(local->value.flags&(NET_IPV6_ADDR_TENTATIVE|NET_IPV6_ADDR_DADFAILED))){
@@ -371,11 +408,16 @@ int net_ipv6_route(struct net_namespace *ns, const struct in6_addr *destination,
                 if(!binding || binding->value.flags&(NET_IPV6_ADDR_TENTATIVE|NET_IPV6_ADDR_DADFAILED) ||
                    ipv6_expired(binding->value.valid_until,now))continue;
             }
+            int preference=r->value.preference==1 ? 1 : r->value.preference==3 ? -1 : 0;
+            int best_preference=!best ? 0 : best->value.preference==1 ? 1 : best->value.preference==3 ? -1 : 0;
             if(!best || r->value.prefix_length>best->value.prefix_length ||
-               (r->value.prefix_length==best->value.prefix_length && r->value.metric<best->value.metric))best=r;
+               (r->value.prefix_length==best->value.prefix_length &&
+                (r->value.metric<best->value.metric ||
+                 (r->value.metric==best->value.metric && preference>best_preference))))best=r;
         }
         if(!best)return matched_route?-LINUX_EADDRNOTAVAIL:-LINUX_ENETUNREACH;
         ifindex=best->value.ifindex;
+        route_source=best->value.preferred_source;
         if(!ipv6_unspecified(&best->value.gateway))next=best->value.gateway;
     }
     if(scope && scope!=ifindex)return -LINUX_ENETUNREACH;
@@ -399,6 +441,7 @@ int net_ipv6_route(struct net_namespace *ns, const struct in6_addr *destination,
         if(ifindex!=1 && link_destination && ipv6_linklocal(&a->value.address))score+=512;
         if(!(a->value.flags&NET_IPV6_ADDR_DEPRECATED) && !ipv6_expired(a->value.preferred_until,now))score+=256;
         if(ipv6_equal(destination,&a->value.address))score+=512;
+        if(ipv6_equal(&route_source,&a->value.address))score+=2048;
         if(!source || score>best_score){source=a;best_score=score;}
     }
     if(!source)return -LINUX_EADDRNOTAVAIL;
@@ -793,6 +836,22 @@ static void ipv6_error(struct net_ipv6_state *state, const uint8_t *ip,uint32_t 
     net_put_u16(error+2,net_ipv6_checksum(&path.source,&path.destination,58,error,n+8));
     if(net_ipv6_output(state->net_ns, &path,58,error,n+8,64,0,false,false)>=0)++state->error_count;
 }
+/** @brief Translate received ICMPv6 errors to Linux socket errno values.
+ * @param type Error type from one through four. @param code Type-specific error code.
+ * @return Positive errno, with EPROTO for an unknown destination-unreachable code. */
+static int ipv6_icmp_errno(uint8_t type, uint8_t code)
+{
+    static const int unreachable[] = {
+        LINUX_ENETUNREACH, LINUX_EACCES, LINUX_EHOSTUNREACH, LINUX_EHOSTUNREACH,
+        LINUX_ECONNREFUSED, LINUX_EACCES, LINUX_EACCES
+    };
+    if (type == 1 && code < sizeof(unreachable) / sizeof(unreachable[0]))
+        return unreachable[code];
+    if (type == 2) return LINUX_EMSGSIZE;
+    if (type == 3) return LINUX_EHOSTUNREACH;
+    return LINUX_EPROTO;
+}
+
 /** @brief Process a validated ICMPv6 message. @param state Borrowed protocol owner under network execution ownership.
  * @param ip Original packet.
  * @param ip_length IPv6 bytes. @param icmp Message. @param length Message bytes.
@@ -810,12 +869,20 @@ static void ipv6_icmp(struct net_ipv6_state *state, const uint8_t *ip,uint32_t i
         reply[2]=reply[3]=0;net_put_u16(reply+2,net_ipv6_checksum(&path.source,&path.destination,58,reply,length));
         (void)net_ipv6_output(state->net_ns, &path,58,reply,length,64,0,false,false);kernel_free(reply);return;
     }
-    if(icmp[0]>=1 && icmp[0]<=4 && icmp[1]<=4 && length>=48){
-        int error=icmp[0]==1?(icmp[1]==4?LINUX_ECONNREFUSED:LINUX_EHOSTUNREACH):
-            (icmp[0]==2?LINUX_EMSGSIZE:(icmp[0]==3?LINUX_ETIMEDOUT:LINUX_EPROTO));
+    if(icmp[0]>=1 && icmp[0]<=4 && length>=48){
+        int error=ipv6_icmp_errno(icmp[0], icmp[1]);
         uint32_t mtu=icmp[0]==2?net_get_u32(icmp+4):0;
         if(icmp[0]==2)ipv6_update_pmtu(state,ifindex,icmp+8,length-8,mtu);
-        net_ipv6_socket_error_on(state->net_ns, ifindex,icmp+8,length-8,error,mtu);return;
+        struct sock_extended_err extended = {.ee_errno = (uint32_t)error,
+            .ee_origin = SO_EE_ORIGIN_ICMP6, .ee_type = icmp[0], .ee_code = icmp[1],
+            .ee_info = mtu};
+        struct sockaddr_storage offender = {0};
+        struct sockaddr_in6 from = {.sin6_family = AF_INET6, .sin6_addr = src,
+            .sin6_scope_id = ipv6_linklocal(&src) ? ifindex : 0};
+        net_memcpy(&offender, &from, sizeof(from));
+        net_ipv6_socket_extended_error_on(state->net_ns, ifindex, icmp + 8,
+            length - 8, &extended, &offender);
+        return;
     }
     if(ifindex==1 || fragmented || ip[7]!=255 || icmp[1]!=0 || !ethernet_mac)return;
     if(icmp[0]==134){ipv6_router_advertisement(state,ifindex,&src,icmp,length);return;}
@@ -1198,9 +1265,16 @@ bool net_ipv6_maintenance_pending(void)
     struct net_ipv6_state *initial = net_ipv6_state_get(NULL);
     if (initial->initialized) for (uint32_t i=netdev_next(0);i;i=netdev_next(i))
         if (net_interface_is_ready(NULL, i)) return true;
-    for (struct net_ipv6_state *state=initial;state;state=state->next)
+    for (struct net_ipv6_state *state=initial;state;state=state->next) {
+        for (uint32_t index = net_interface_next(state->net_ns, 0); index;
+             index = net_interface_next(state->net_ns, index)) {
+            struct net_interface *iface = net_interface_get(state->net_ns, index);
+            if (iface && iface->config.local_ip && iface->ipv4_address.valid_until &&
+                iface->ipv4_address.valid_until != UINT64_MAX) return true;
+        }
         for (uint32_t i=0;i<IPV6_PENDING_MAX;i++)
             if (state->pending[i].used && state->pending[i].loopback) return true;
+    }
     return false;
 }
 /** @brief Deliver a retained packet locally without recursing into a socket send call.
@@ -1293,6 +1367,7 @@ void net_ipv6_poll(void)
     struct net_ipv6_state *state = net_ipv6_state_get(NULL);
     while (state) {
         struct net_namespace *ns = net_namespace_get(state->net_ns);
+        net_interface_ipv4_poll(ns);
         ipv6_poll_state(state);
         struct net_ipv6_state *next = state->next;
         /* Read the successor before final put can unlink this state. */

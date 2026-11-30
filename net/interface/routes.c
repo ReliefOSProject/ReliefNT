@@ -2,8 +2,11 @@
 #include <reliefnt/heap.h>
 #include <reliefnt/net_interface.h>
 #include <reliefnt/net_namespace.h>
+#include <reliefnt/net_nexthop.h>
 #include <linux/errno.h>
 #include <linux/ipv6_route.h>
+#include <linux/if_addr.h>
+#include <linux/rtnetlink.h>
 
 static struct net_ipv4_route_node *ipv4_routes;
 
@@ -36,13 +39,17 @@ uint32_t net_ipv4_routes(struct net_namespace *ns, struct net_ipv4_route *out, u
         struct net_interface *iface = net_interface_get(ns, index);
         if (!iface || !iface->config.local_ip ||
             (index == NET_IF_LOOPBACK && !iface->up)) continue;
-        ipv4_snapshot_add(out, capacity, &count, (struct net_ipv4_route){
+        if (!(iface->ipv4_address.flags & IFA_F_NOPREFIXROUTE))
+            ipv4_snapshot_add(out, capacity, &count, (struct net_ipv4_route){
             .destination = iface->config.local_ip & iface->config.subnet_mask,
-            .mask = iface->config.subnet_mask, .ifindex = index, .flags = RTF_UP});
+            .mask = iface->config.subnet_mask, .ifindex = index,
+            .metric = iface->ipv4_address.metric, .flags = RTF_UP,
+            .protocol = RTPROT_KERNEL, .scope = RT_SCOPE_LINK});
         if (iface->config.gateway_ip)
             ipv4_snapshot_add(out, capacity, &count, (struct net_ipv4_route){
                 .gateway = iface->config.gateway_ip, .ifindex = index,
-                .metric = iface->default_metric, .flags = RTF_UP | RTF_GATEWAY});
+                .metric = iface->default_metric, .flags = RTF_UP | RTF_GATEWAY,
+                .protocol = RTPROT_BOOT});
     }
     for (struct net_ipv4_route_node *entry = ns ? ns->ipv4_routes : ipv4_routes; entry; entry = entry->next)
         ipv4_snapshot_add(out, capacity, &count, entry->route);
@@ -89,14 +96,15 @@ int net_ipv4_route_lookup(struct net_namespace *ns, uint32_t destination, uint32
             .destination = destination, .next_hop = destination, .ifindex = local};
         return 0;
     }
-    if (destination == UINT32_MAX) {
-        uint32_t index = scope;
+    bool multicast = (destination & 0xf0000000u) == 0xe0000000u;
+    if (destination == UINT32_MAX || multicast) {
+        uint32_t index = scope ? scope : source ? net_interface_for_ipv4(ns, source) : 0;
         if (!index) {
             for (index = net_interface_next(ns, NET_IF_LOOPBACK); index;
                  index = net_interface_next(ns, index))
                 if (net_interface_is_ready(ns, index)) break;
         }
-        if (!index || index == NET_IF_LOOPBACK) return -LINUX_ENETUNREACH;
+        if (!index || (!multicast && index == NET_IF_LOOPBACK)) return -LINUX_ENETUNREACH;
         if (!net_interface_is_ready(ns, index)) return -LINUX_ENETDOWN;
         struct net_interface *iface = net_interface_get(ns, index);
         *out = (struct net_ipv4_path){.source = source ? source : iface->config.local_ip,
@@ -113,8 +121,10 @@ int net_ipv4_route_lookup(struct net_namespace *ns, uint32_t destination, uint32
             (index == NET_IF_LOOPBACK && !iface->up)) continue;
         struct net_ipv4_route connected = {
             .destination = iface->config.local_ip & iface->config.subnet_mask,
-            .mask = iface->config.subnet_mask, .ifindex = index, .flags = RTF_UP};
-        ipv4_consider(ns, &connected, destination, scope, &best, &found);
+            .mask = iface->config.subnet_mask, .ifindex = index,
+            .metric = iface->ipv4_address.metric, .flags = RTF_UP};
+        if (!(iface->ipv4_address.flags & IFA_F_NOPREFIXROUTE))
+            ipv4_consider(ns, &connected, destination, scope, &best, &found);
         if (iface->config.gateway_ip) {
             struct net_ipv4_route def = {.gateway = iface->config.gateway_ip,
                 .ifindex = index, .metric = iface->default_metric, .flags = RTF_UP | RTF_GATEWAY};
@@ -126,7 +136,9 @@ int net_ipv4_route_lookup(struct net_namespace *ns, uint32_t destination, uint32
     if (!found) return -LINUX_ENETUNREACH;
     struct net_interface *iface = net_interface_get(ns, best.ifindex);
     if (!source && (!iface || !iface->config.local_ip)) return -LINUX_EADDRNOTAVAIL;
-    *out = (struct net_ipv4_path){.source = source ? source : iface->config.local_ip,
+    uint32_t selected_source = best.preferred_source;
+    if (!net_interface_for_ipv4(ns, selected_source)) selected_source = iface->config.local_ip;
+    *out = (struct net_ipv4_path){.source = source ? source : selected_source,
         .destination = destination, .next_hop = best.gateway ? best.gateway : destination,
         .ifindex = best.ifindex};
     return 0;
@@ -143,14 +155,17 @@ int net_ipv4_route_update(struct net_namespace *ns, const struct net_ipv4_route 
     if ((route.flags & RTF_HOST) && route.mask != UINT32_MAX) return -LINUX_EINVAL;
     struct net_interface *iface = net_interface_get(ns, route.ifindex);
     if (!iface) return -LINUX_ENODEV;
-    if (!remove && route.gateway && (!iface->config.local_ip ||
+    if (!remove && route.preferred_source && !net_interface_for_ipv4(ns, route.preferred_source))
+        return -LINUX_EADDRNOTAVAIL;
+    if (!remove && !route.onlink && route.gateway && (!iface->config.local_ip ||
         (route.gateway & iface->config.subnet_mask) !=
         (iface->config.local_ip & iface->config.subnet_mask))) return -LINUX_ENETUNREACH;
     route.flags |= RTF_UP;
 
     /* The compatibility configuration owns one default gateway per NIC.
      * This also keeps DHCP's existing default-route updates observable. */
-    if (!route.mask && route.gateway) {
+    if (!route.mask && route.gateway && !route.protocol && !route.scope &&
+        !route.preferred_source && !route.nexthop_id && !route.onlink) {
         if (remove) {
             if (!iface->config.gateway_ip || iface->config.gateway_ip != route.gateway)
                 return -LINUX_ESRCH;
@@ -168,7 +183,8 @@ int net_ipv4_route_update(struct net_namespace *ns, const struct net_ipv4_route 
     while (*slot) {
         struct net_ipv4_route *r = &(*slot)->route;
         if (r->destination == route.destination && r->mask == route.mask &&
-            r->ifindex == route.ifindex && r->gateway == route.gateway) break;
+            r->ifindex == route.ifindex && r->gateway == route.gateway &&
+            r->nexthop_id == route.nexthop_id) break;
         slot = &(*slot)->next;
     }
     if (remove) {
@@ -189,4 +205,26 @@ int net_ipv4_route_update(struct net_namespace *ns, const struct net_ipv4_route 
     entry->next = NULL;
     *slot = entry;
     return 0;
+}
+
+/** @copydoc net_ipv4_nexthop_changed */
+void net_ipv4_nexthop_changed(struct net_namespace *ns, uint32_t id,
+                              const struct net_nexthop *nexthop)
+{
+    struct net_ipv4_route_node **slot = ns ? &ns->ipv4_routes : &ipv4_routes;
+    while (*slot) {
+        struct net_ipv4_route_node *entry = *slot;
+        if (entry->route.nexthop_id != id) { slot = &entry->next; continue; }
+        if (!nexthop) {
+            *slot = entry->next;
+            kernel_free(entry);
+            continue;
+        }
+        entry->route.ifindex = nexthop->ifindex;
+        entry->route.gateway = nexthop->gateway.ipv4;
+        entry->route.onlink = (nexthop->flags & RTNH_F_ONLINK) != 0;
+        entry->route.flags &= ~RTF_GATEWAY;
+        if (entry->route.gateway) entry->route.flags |= RTF_GATEWAY;
+        slot = &entry->next;
+    }
 }

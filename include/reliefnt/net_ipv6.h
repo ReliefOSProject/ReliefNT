@@ -6,6 +6,9 @@
 struct text_stream;
 struct net_namespace;
 struct net_ipv6_state;
+struct net_nexthop;
+struct sock_extended_err;
+struct sockaddr_storage;
 
 /** @brief Allocate empty IPv6 tables and publish their namespace maintenance link.
  * @param ns Borrowed, unpublished owning network under execution ownership.
@@ -24,6 +27,8 @@ void net_ipv6_state_destroy(struct net_ipv6_state *state);
 #define NET_IPV6_ADDR_DEPRECATED 0x20u
 #define NET_IPV6_ADDR_PERMANENT 0x80u
 #define NET_IPV6_ADDR_NODAD 0x02u
+#define NET_IPV6_ADDR_MANAGETEMPADDR 0x100u
+#define NET_IPV6_ADDR_NOPREFIXROUTE 0x200u
 
 /** @brief Test whether Linux bind uses an address's interface scope ID.
  * @param address Borrowed network-order IPv6 address.
@@ -41,12 +46,15 @@ static inline bool net_ipv6_needs_scope_id(const struct in6_addr *address)
  * Snapshots are copies and do not transfer references or expose internal pointers. */
 struct net_ipv6_address {
     struct in6_addr address;
-    uint32_t ifindex, prefix_length, flags, scope;
+    uint32_t ifindex, prefix_length, flags, scope, route_metric;
     uint64_t preferred_until, valid_until;
 };
 struct net_ipv6_route {
-    struct in6_addr destination, gateway;
+    struct in6_addr destination, gateway, preferred_source;
     uint32_t prefix_length, ifindex, metric, flags;
+    uint32_t nexthop_id;
+    uint8_t protocol, preference;
+    bool onlink;
     uint64_t valid_until;
 };
 struct net_ipv6_neighbor {
@@ -134,11 +142,20 @@ uint32_t net_ipv6_neighbors(struct net_namespace *ns, struct net_ipv6_neighbor *
  * @param address Checked native configuration. @param remove Remove when true.
  * @return Zero or negative Linux errno; authorization belongs to caller. */
 int net_ipv6_address_update(struct net_namespace *ns, const struct net_ipv6_address *address,bool remove);
-/** @brief Add/update or remove a route.
+/** @brief Add/update or remove a metric-qualified route in stable insertion order.
  * @param ns Borrowed network, NULL for the permanent initial network.
- * @param route Checked native route. @param remove Remove when true.
+ * @param route Checked native route, including its identity's metric.
+ * @param remove Remove when true.
  * @return Zero or negative Linux errno; authorization belongs to caller. */
 int net_ipv6_route_update(struct net_namespace *ns, const struct net_ipv6_route *route,bool remove);
+/** @brief Replace resolved nexthop data or retire dependent IPv6 routes.
+ * @param ns Borrowed network. @param id Existing nexthop ID.
+ * @param nexthop Copied replacement, or NULL to remove dependent routes.
+ * Requires execution ownership. Cannot fail or allocate. The caller publishes
+ * notifications after completing both protocol tables.
+ */
+void net_ipv6_nexthop_changed(struct net_namespace *ns, uint32_t id,
+                              const struct net_nexthop *nexthop);
 /** @brief Retain/release multicast membership and update MLD host state.
  * @param ns Borrowed network, NULL for the permanent initial network.
  * @param address Multicast group. @param ifindex Selected interface. @param delta +1/-1.
@@ -180,8 +197,23 @@ void net_ipv6_socket_error(const uint8_t *packet,uint32_t length,int error,uint3
 /** @brief Deliver an asynchronous error for a specific receiving or transmitting interface.
  * @param ns Borrowed network, NULL for the permanent initial network.
  * @param ifindex Interface index, zero to skip interface filtering. @param packet Quoted packet.
- * @param length Available quote bytes. @param error Positive Linux errno. @param mtu MTU or zero. */
+ * @param length Available quote bytes. @param error Positive Linux errno. @param mtu MTU or zero.
+ * This compatibility entry constructs SO_EE_ORIGIN_LOCAL metadata without an
+ * offender. Wire ICMPv6 uses net_ipv6_socket_extended_error_on() to retain its
+ * origin, type, code and sender. Caller holds network execution ownership. */
 void net_ipv6_socket_error_on(struct net_namespace *ns, uint32_t ifindex,const uint8_t *packet,uint32_t length,int error,uint32_t mtu);
+/** @brief Deliver a validated ICMPv6 error with its original wire metadata.
+ * @param ns Borrowed ingress network, NULL for the initial network.
+ * @param ifindex Ingress link, zero disables link filtering.
+ * @param packet Borrowed original IPv6 quote. @param length Available quote bytes.
+ * @param error Positive errno, ICMP origin/type/code and MTU under execution ownership.
+ * @param offender Borrowed native ICMP source, or NULL for a locally generated error.
+ * UDP retains owned metadata when IPV6_RECVERR is enabled. TCP and raw sockets
+ * receive the existing pending-error notification. No borrowed storage escapes.
+ */
+void net_ipv6_socket_extended_error_on(struct net_namespace *ns, uint32_t ifindex,
+    const uint8_t *packet, uint32_t length, const struct sock_extended_err *error,
+    const struct sockaddr_storage *offender);
 /** @brief Render the initial network's tcp6/udp6/raw6 state without driving I/O.
  * @param stream Slice output. @param leaf Requested standard proc basename. */
 void net_ipv6_transport_proc_emit(struct text_stream *stream,const char *leaf);

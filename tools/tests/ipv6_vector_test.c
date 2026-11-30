@@ -66,9 +66,310 @@ static int64_t vector_call(uint64_t number,int fd,struct iovec *iov,uint64_t cou
     task_lookup_scope_begin(&current,&frame);
     return syscall_vector_io(&current,number,fd,(uintptr_t)iov,count,0,0,0);
 }
+
+/** @brief Enter the production native-message path with an owned UDP descriptor. */
+static int64_t message_call(int fd, struct msghdr *message, uint32_t flags, bool receiving)
+{
+    struct trap_frame frame = {.rax = receiving ? __NR_recvmsg : __NR_sendmsg,
+        .rdi = (uint64_t)fd, .rsi = (uintptr_t)message, .rdx = flags};
+    struct socket_message_result result = {0};
+    task_lookup_scope_begin(&current, &frame);
+    return task_socket_message(&current, &files[fd], (uintptr_t)message,
+                               flags, receiving, false, &result);
+}
+
+/** @brief Verify native and mapped error controls through swap-aware recvmsg. */
+static void test_udp_error_recvmsg(void)
+{
+    for (unsigned variant = 0; variant < 3; ++variant) {
+        bool ipv4 = variant != 1;
+        bool socket6 = variant != 0;
+        int fd = (int)call(__NR_socket, socket6 ? AF_INET6 : AF_INET,
+            SOCK_DGRAM | SOCK_NONBLOCK, 0, 0, 0);
+        int enabled = 1;
+        assert(!call(__NR_setsockopt, fd, ipv4 ? SOL_IP : SOL_IPV6,
+            ipv4 ? IP_RECVERR : IPV6_RECVERR, (uintptr_t)&enabled, sizeof(enabled)));
+        struct sockaddr_in local4 = {.sin_family = AF_INET, .sin_port = swap16(55132),
+            .sin_addr.s_addr = swap32(0x7f000001)};
+        struct sockaddr_in6 local6 = {.sin6_family = AF_INET6, .sin6_port = local4.sin_port,
+            .sin6_addr = ipv4 ? udp6_map(0x7f000001) : loop6};
+        assert(!call(__NR_bind, fd, socket6 ? (uintptr_t)&local6 : (uintptr_t)&local4,
+            socket6 ? sizeof(local6) : sizeof(local4), 0, 0));
+        uint8_t quote[52] = {0};
+        uint32_t header = ipv4 ? 20 : 40;
+        quote[0] = ipv4 ? 0x45 : 0x60;
+        if (ipv4) {
+            net_put_u16(quote + 2, 32); quote[9] = 17;
+            net_put_u32(quote + 12, 0x7f000001); net_put_u32(quote + 16, 0x7f000002);
+        } else {
+            net_put_u16(quote + 4, 12); quote[6] = 17;
+            memcpy(quote + 8, &loop6, 16); memcpy(quote + 24, &loop6, 16);
+        }
+        net_put_u16(quote + header, 55132); net_put_u16(quote + header + 2, 53);
+        net_put_u16(quote + header + 4, 12); memcpy(quote + header + 8, "dns!", 4);
+        struct sock_extended_err error = {.ee_errno = LINUX_ECONNREFUSED,
+            .ee_origin = ipv4 ? SO_EE_ORIGIN_ICMP : SO_EE_ORIGIN_ICMP6,
+            .ee_type = ipv4 ? 3 : 1, .ee_code = ipv4 ? 3 : 4};
+        struct sockaddr_storage offender = {0};
+        if (ipv4) memcpy(&offender, &local4, sizeof(local4));
+        else memcpy(&offender, &local6, sizeof(local6));
+        net_udp_error_input(NULL, 1, quote, header + 12, &error, &offender);
+        char bytes[8] = {0};
+        struct iovec vector = {.iov_base = bytes, .iov_len = sizeof(bytes)};
+        union { struct cmsghdr align; unsigned char bytes[80]; } control = {0};
+        struct sockaddr_storage destination = {0};
+        struct msghdr message = {.msg_iov = &vector, .msg_iovlen = 1,
+            .msg_name = &destination, .msg_namelen = sizeof(destination),
+            .msg_control = control.bytes, .msg_controllen = sizeof(control.bytes)};
+        blocked = (uintptr_t)bytes;
+        contended = true;
+        assert(message_call(fd, &message, MSG_ERRQUEUE, true) == KERNEL_SYSCALL_SWAP_CONTENDED);
+        assert(!bytes[0] && udp_from_file(&files[fd])->errors_queued == 1);
+        contended = false;
+        assert(message_call(fd, &message, MSG_ERRQUEUE | MSG_PEEK, true) == 4);
+        assert(!memcmp(bytes, "dns!", 4) && message.msg_flags == MSG_ERRQUEUE);
+        uint32_t address_size = socket6 ? sizeof(local6) : sizeof(local4);
+        assert(message.msg_namelen == address_size);
+        assert(message.msg_controllen == CMSG_SPACE(sizeof(error) + address_size));
+        struct cmsghdr *cmsg = (void *)control.bytes;
+        assert(cmsg->cmsg_level == (socket6 ? SOL_IPV6 : SOL_IP));
+        assert(cmsg->cmsg_type == (socket6 ? IPV6_RECVERR : IP_RECVERR));
+        assert(!memcmp(control.bytes + CMSG_LEN(0), &error, sizeof(error)));
+        const struct sockaddr *from = (const void *)(control.bytes + CMSG_LEN(sizeof(error)));
+        assert(from->sa_family == (socket6 ? AF_INET6 : AF_INET));
+        if (socket6) {
+            const struct sockaddr_in6 *to = (const void *)&destination;
+            const struct sockaddr_in6 *source = (const void *)from;
+            assert(to->sin6_port == swap16(53));
+            assert(!memcmp(&to->sin6_addr, ipv4 ? &(struct in6_addr){.s6_addr =
+                {0,0,0,0,0,0,0,0,0,0,255,255,127,0,0,2}} : &loop6, 16));
+            assert(!memcmp(&source->sin6_addr, &local6.sin6_addr, 16));
+        } else {
+            const struct sockaddr_in *to = (const void *)&destination;
+            assert(to->sin_port == swap16(53) && to->sin_addr.s_addr == swap32(0x7f000002));
+        }
+        task_lookup_scope_cancel(&current);
+        message.msg_controllen = sizeof(control.bytes);
+        assert(message_call(fd, &message, MSG_ERRQUEUE, true) == -LINUX_EAGAIN);
+        task_lookup_scope_cancel(&current);
+        net_udp_error_input(NULL, 1, quote, header + 12, &error, &offender);
+        message.msg_controllen = CMSG_LEN(2);
+        assert(message_call(fd, &message, MSG_ERRQUEUE, true) == 4);
+        assert(message.msg_flags == (MSG_ERRQUEUE | MSG_CTRUNC));
+        assert(message.msg_controllen == CMSG_LEN(2));
+        task_lookup_scope_cancel(&current);
+        close_udp(fd);
+    }
+    puts("PASS UDP recvmsg extended errors for IPv4, IPv6 and mapped IPv6 with swap-safe dequeue and CTRUNC");
+}
+
+/** @brief Verify IPv4 recvmsg ancillary encoding and preparation before dequeue. */
+static void test_ipv4_recvmsg_metadata(void)
+{
+    int sender = open_socket(), receiver = open_socket();
+    int enabled = 1, ttl = 251;
+    assert(!call(__NR_setsockopt, receiver, SOL_IP, IP_PKTINFO, (uintptr_t)&enabled, sizeof(enabled)));
+    assert(!call(__NR_setsockopt, receiver, SOL_IP, IP_RECVTTL, (uintptr_t)&enabled, sizeof(enabled)));
+    assert(!call(__NR_setsockopt, sender, SOL_IP, IP_TTL, (uintptr_t)&ttl, sizeof(ttl)));
+    assert(!call(__NR_setsockopt, receiver, SOL_SOCKET, SO_TIMESTAMP_NEW, (uintptr_t)&enabled, sizeof(enabled)));
+    struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = swap16(55121),
+        .sin_addr.s_addr = swap32(0x7f000001)};
+    assert(!call(__NR_bind, receiver, (uintptr_t)&to, sizeof(to), 0, 0));
+    struct linux_timespec expected;
+    assert(!time_clock_get(LINUX_CLOCK_REALTIME, &expected));
+    assert(task_udp_send(&files[sender], "meta", 4, 0, (uintptr_t)&to, sizeof(to)) == 4);
+    ticks += RELIEFNT_TICK_HZ;
+    char output[8] = {0};
+    struct iovec vector = {.iov_base = output, .iov_len = sizeof(output)};
+    union { struct cmsghdr align; unsigned char bytes[128]; } control = {0};
+    struct msghdr message = {.msg_iov = &vector, .msg_iovlen = 1,
+        .msg_control = control.bytes, .msg_controllen = sizeof(control.bytes)};
+    blocked = (uintptr_t)control.bytes + CMSG_SPACE(sizeof(struct in_pktinfo)) + CMSG_SPACE(sizeof(int)) + 4;
+    contended = true;
+    assert(message_call(receiver, &message, MSG_PEEK, true) == KERNEL_SYSCALL_SWAP_CONTENDED);
+    assert(task_udp_available(&files[receiver]) == 4 && !output[0]);
+    contended = false;
+    assert(message_call(receiver, &message, MSG_PEEK, true) == 4);
+    assert(!memcmp(output, "meta", 4) && !message.msg_flags);
+    assert(message.msg_controllen == CMSG_SPACE(sizeof(struct in_pktinfo)) + CMSG_SPACE(sizeof(int)) +
+                                     CMSG_SPACE(sizeof(struct linux_timeval)));
+    struct cmsghdr *header = (void *)control.bytes;
+    assert(header->cmsg_level == SOL_IP && header->cmsg_type == IP_PKTINFO);
+    struct in_pktinfo packet;
+    memcpy(&packet, control.bytes + CMSG_LEN(0), sizeof(packet));
+    assert(packet.ipi_ifindex == 1 && packet.ipi_addr.s_addr == swap32(0x7f000001));
+    assert(packet.ipi_spec_dst.s_addr == swap32(0x7f000001));
+    header = (void *)(control.bytes + CMSG_SPACE(sizeof(packet)));
+    int received_ttl;
+    memcpy(&received_ttl, (unsigned char *)header + CMSG_LEN(0), sizeof(received_ttl));
+    assert(header->cmsg_level == SOL_IP && header->cmsg_type == IP_TTL && received_ttl == 251);
+    header = (void *)(control.bytes + CMSG_SPACE(sizeof(packet)) + CMSG_SPACE(sizeof(int)));
+    struct linux_timeval timestamp, repeated;
+    memcpy(&timestamp, (unsigned char *)header + CMSG_LEN(0), sizeof(timestamp));
+    assert(header->cmsg_level == SOL_SOCKET && header->cmsg_type == SO_TIMESTAMP_NEW);
+    assert(header->cmsg_len == CMSG_LEN(sizeof(timestamp)) && timestamp.tv_sec == expected.tv_sec);
+    assert(timestamp.tv_usec == expected.tv_nsec / 1000);
+    message.msg_controllen = sizeof(control.bytes);
+    task_lookup_scope_cancel(&current);
+    ticks += RELIEFNT_TICK_HZ;
+    assert(message_call(receiver, &message, MSG_PEEK, true) == 4);
+    memcpy(&repeated, (unsigned char *)header + CMSG_LEN(0), sizeof(repeated));
+    assert(!memcmp(&timestamp, &repeated, sizeof(timestamp)) && task_udp_available(&files[receiver]) == 4);
+    task_lookup_scope_cancel(&current);
+    message.msg_controllen = CMSG_LEN(2);
+    assert(message_call(receiver, &message, 0, true) == 4);
+    assert(message.msg_flags == MSG_CTRUNC && message.msg_controllen == CMSG_LEN(2));
+    assert(task_udp_available(&files[receiver]) == 0);
+    task_lookup_scope_cancel(&current);
+    close_udp(sender);
+    close_udp(receiver);
+    puts("PASS IPv4 recvmsg packet info, TTL, timestamp, control truncation and swap-safe PEEK");
+}
+
+/** @brief Verify IPv6 late timestamp enable, format switching and stable PEEK. */
+static void test_ipv6_timestamp(void)
+{
+    int sender = (int)call(__NR_socket, AF_INET6, SOCK_DGRAM | SOCK_NONBLOCK, 0, 0, 0);
+    int receiver = (int)call(__NR_socket, AF_INET6, SOCK_DGRAM | SOCK_NONBLOCK, 0, 0, 0);
+    struct sockaddr_in6 to = {.sin6_family = AF_INET6, .sin6_port = swap16(55124), .sin6_addr = loop6};
+    assert(!call(__NR_bind, receiver, (uintptr_t)&to, sizeof(to), 0, 0));
+    assert(task_udp_send(&files[sender], "late", 4, 0, (uintptr_t)&to, sizeof(to)) == 4);
+    ticks += RELIEFNT_TICK_HZ;
+    int enabled = 1;
+    assert(!call(__NR_setsockopt, receiver, SOL_SOCKET, SO_TIMESTAMP_OLD, (uintptr_t)&enabled, sizeof(enabled)));
+    char bytes[8];
+    struct net_udp_rx_info first, repeated;
+    struct linux_timespec expected;
+    assert(!time_clock_get(LINUX_CLOCK_REALTIME, &expected));
+    assert(task_udp_recv_ex(&files[receiver], bytes, sizeof(bytes), MSG_PEEK, NULL, NULL, &first) == 4);
+    assert(!first.ipv4 && first.timestamp_option == SO_TIMESTAMP_OLD);
+    assert(first.timestamp.tv_sec == expected.tv_sec && first.timestamp.tv_usec == expected.tv_nsec / 1000);
+    ticks += RELIEFNT_TICK_HZ;
+    assert(!call(__NR_setsockopt, receiver, SOL_SOCKET, SO_TIMESTAMP_NEW, (uintptr_t)&enabled, sizeof(enabled)));
+    assert(task_udp_recv_ex(&files[receiver], bytes, sizeof(bytes), MSG_PEEK, NULL, NULL, &repeated) == 4);
+    assert(repeated.timestamp_option == SO_TIMESTAMP_NEW);
+    assert(!memcmp(&first.timestamp, &repeated.timestamp, sizeof(first.timestamp)));
+    int state = -1;
+    uint32_t size = sizeof(state);
+    assert(!call(__NR_getsockopt, receiver, SOL_SOCKET, SO_TIMESTAMP_OLD, (uintptr_t)&state, (uintptr_t)&size));
+    assert(!state && size == sizeof(state));
+    enabled = 0;
+    assert(!call(__NR_setsockopt, receiver, SOL_SOCKET, SO_TIMESTAMP_NEW, (uintptr_t)&enabled, sizeof(enabled)));
+    assert(task_udp_recv_ex(&files[receiver], bytes, sizeof(bytes), 0, NULL, NULL, &repeated) == 4);
+    assert(!repeated.timestamp_option && !memcmp(bytes, "late", 4));
+    close_udp(sender);
+    close_udp(receiver);
+    puts("PASS IPv6 UDP late timestamps, format switching, PEEK stability and disable");
+}
+
+/** @brief Verify per-message IPv4 routing and TTL without changing socket defaults. */
+static void test_ipv4_sendmsg_metadata(void)
+{
+    int sender = open_socket(), receiver = open_socket();
+    int enabled = 1;
+    assert(!call(__NR_setsockopt, receiver, SOL_IP, IP_RECVTTL, (uintptr_t)&enabled, sizeof(enabled)));
+    struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = swap16(55122),
+        .sin_addr.s_addr = swap32(0x7f000001)};
+    assert(!call(__NR_bind, receiver, (uintptr_t)&to, sizeof(to), 0, 0));
+    union { struct cmsghdr align; unsigned char bytes[64]; } control = {0};
+    struct cmsghdr header = {.cmsg_level = SOL_IP, .cmsg_type = IP_PKTINFO,
+        .cmsg_len = CMSG_LEN(sizeof(struct in_pktinfo))};
+    struct in_pktinfo packet = {.ipi_ifindex = 1, .ipi_spec_dst.s_addr = swap32(0x7f000002)};
+    memcpy(control.bytes, &header, sizeof(header));
+    memcpy(control.bytes + CMSG_LEN(0), &packet, sizeof(packet));
+    size_t offset = CMSG_SPACE(sizeof(packet));
+    header = (struct cmsghdr){.cmsg_level = SOL_IP, .cmsg_type = IP_TTL,
+        .cmsg_len = CMSG_LEN(sizeof(int))};
+    int ttl = 247;
+    memcpy(control.bytes + offset, &header, sizeof(header));
+    memcpy(control.bytes + offset + CMSG_LEN(0), &ttl, sizeof(ttl));
+    struct iovec vector = {.iov_base = "hint", .iov_len = 4};
+    struct msghdr message = {.msg_name = &to, .msg_namelen = sizeof(to),
+        .msg_iov = &vector, .msg_iovlen = 1, .msg_control = control.bytes,
+        .msg_controllen = offset + CMSG_SPACE(sizeof(ttl))};
+    blocked = (uintptr_t)control.bytes;
+    contended = true;
+    assert(message_call(sender, &message, 0, false) == KERNEL_SYSCALL_SWAP_CONTENDED);
+    assert(!task_udp_available(&files[receiver]));
+    contended = false;
+    assert(message_call(sender, &message, 0, false) == 4);
+    task_lookup_scope_cancel(&current);
+    char bytes[8];
+    struct sockaddr_in from;
+    uint32_t from_size;
+    struct net_udp_rx_info info;
+    assert(task_udp_recv_ex(&files[receiver], bytes, sizeof(bytes), 0, &from, &from_size, &info) == 4);
+    assert(!memcmp(bytes, "hint", 4) && from.sin_addr.s_addr == swap32(0x7f000002) && info.hops == 247);
+    assert(task_udp_send(&files[sender], "base", 4, 0, (uintptr_t)&to, sizeof(to)) == 4);
+    assert(task_udp_recv_ex(&files[receiver], bytes, sizeof(bytes), 0, &from, &from_size, &info) == 4);
+    assert(from.sin_addr.s_addr == swap32(0x7f000001) && info.hops == 64);
+    header.cmsg_len = CMSG_LEN(sizeof(int)) - 1;
+    memcpy(control.bytes + offset, &header, sizeof(header));
+    assert(message_call(sender, &message, 0, false) == -LINUX_EINVAL);
+    assert(!task_udp_available(&files[receiver]));
+    task_lookup_scope_cancel(&current);
+    packet.ipi_ifindex = -1;
+    memcpy(control.bytes + CMSG_LEN(0), &packet, sizeof(packet));
+    assert(message_call(sender, &message, 0, false) == -LINUX_EINVAL);
+    task_lookup_scope_cancel(&current);
+    close_udp(sender);
+    close_udp(receiver);
+    puts("PASS IPv4 sendmsg source/interface/TTL, swap retry and malformed-control rollback");
+}
+
+/** @brief Verify native IPv6 sendmsg controls and independent socket defaults. */
+static void test_ipv6_sendmsg_metadata(void)
+{
+    int sender = (int)call(__NR_socket, AF_INET6, SOCK_DGRAM | SOCK_NONBLOCK, 0, 0, 0);
+    int receiver = (int)call(__NR_socket, AF_INET6, SOCK_DGRAM | SOCK_NONBLOCK, 0, 0, 0);
+    int enabled = 1;
+    assert(!call(__NR_setsockopt, receiver, SOL_IPV6, IPV6_RECVHOPLIMIT,
+                 (uintptr_t)&enabled, sizeof(enabled)));
+    struct sockaddr_in6 to = {.sin6_family = AF_INET6, .sin6_port = swap16(55123), .sin6_addr = loop6};
+    assert(!call(__NR_bind, receiver, (uintptr_t)&to, sizeof(to), 0, 0));
+    union { struct cmsghdr align; unsigned char bytes[72]; } control = {0};
+    struct cmsghdr header = {.cmsg_level = SOL_IPV6, .cmsg_type = IPV6_PKTINFO,
+        .cmsg_len = CMSG_LEN(sizeof(struct in6_pktinfo))};
+    struct in6_pktinfo packet = {.ipi6_addr = loop6, .ipi6_ifindex = 1};
+    memcpy(control.bytes, &header, sizeof(header));
+    memcpy(control.bytes + CMSG_LEN(0), &packet, sizeof(packet));
+    size_t offset = CMSG_SPACE(sizeof(packet));
+    header = (struct cmsghdr){.cmsg_level = SOL_IPV6, .cmsg_type = IPV6_HOPLIMIT,
+        .cmsg_len = CMSG_LEN(sizeof(int))};
+    int hops = 249;
+    memcpy(control.bytes + offset, &header, sizeof(header));
+    memcpy(control.bytes + offset + CMSG_LEN(0), &hops, sizeof(hops));
+    struct iovec vector = {.iov_base = "ipv6", .iov_len = 4};
+    struct msghdr message = {.msg_name = &to, .msg_namelen = sizeof(to),
+        .msg_iov = &vector, .msg_iovlen = 1, .msg_control = control.bytes,
+        .msg_controllen = offset + CMSG_SPACE(sizeof(hops))};
+    assert(message_call(sender, &message, 0, false) == 4);
+    task_lookup_scope_cancel(&current);
+    char bytes[8];
+    struct net_udp_rx_info info;
+    assert(task_udp_recv_ex(&files[receiver], bytes, sizeof(bytes), 0, NULL, NULL, &info) == 4);
+    assert(!memcmp(bytes, "ipv6", 4) && info.hops == 249 && info.ifindex == 1);
+    assert(task_udp_send(&files[sender], "base", 4, 0, (uintptr_t)&to, sizeof(to)) == 4);
+    assert(task_udp_recv_ex(&files[receiver], bytes, sizeof(bytes), 0, NULL, NULL, &info) == 4);
+    assert(info.hops == 64);
+    hops = 256;
+    memcpy(control.bytes + offset + CMSG_LEN(0), &hops, sizeof(hops));
+    assert(message_call(sender, &message, 0, false) == -LINUX_EINVAL);
+    assert(!task_udp_available(&files[receiver]));
+    task_lookup_scope_cancel(&current);
+    close_udp(sender);
+    close_udp(receiver);
+    puts("PASS IPv6 sendmsg interface/source/hop limit and invalid-control rollback");
+}
+
 int main(void)
 {
     current=(struct task){.pid=92,.kind=TASK_KIND_USER,.cap_effective=1ULL<<CAP_NET_BIND_SERVICE};
+    test_udp_error_recvmsg();
+    test_ipv4_recvmsg_metadata();
+    test_ipv6_timestamp();
+    test_ipv4_sendmsg_metadata();
+    test_ipv6_sendmsg_metadata();
     int sender=open_socket(),receiver=open_socket();
     struct sockaddr_in dest={.sin_family=AF_INET,.sin_port=swap16(55000),
                              .sin_addr={.s_addr=swap32(0x7f000001)}};

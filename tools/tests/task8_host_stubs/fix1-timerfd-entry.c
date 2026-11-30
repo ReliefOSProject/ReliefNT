@@ -45,3 +45,14 @@ __attribute__((noreturn)) void syscall_mm_mincore_reclaim(void) { __builtin_trap
 __attribute__((noreturn)) void syscall_open_path_reclaim(void) { __builtin_trap(); }
 /** @brief Trap ordinary read reclaim in this unrelated entry fixture. */
 __attribute__((noreturn)) void syscall_regular_read_reclaim(void) { __builtin_trap(); }
+
+/** @brief Trap unrelated pipe admission in the timer-only fixture. */
+__attribute__((noreturn)) void kernel_execution_try_read_lock_irqsave(void) { __builtin_trap(); }
+/** @brief Trap unrelated pipe unlock in the timer-only fixture. */
+__attribute__((noreturn)) void kernel_execution_read_unlock_irqrestore(void) { __builtin_trap(); }
+/** @brief Trap unrelated pipe CPU lookup in the timer-only fixture. */
+__attribute__((noreturn)) void smp_current_cpu(void) { __builtin_trap(); }
+/** @brief Trap unrelated pipe page checks in the timer-only fixture. */
+__attribute__((noreturn)) void address_space_user_page_copyable(void) { __builtin_trap(); }
+/** @brief Trap unrelated pipe transfer in the timer-only fixture. */
+__attribute__((noreturn)) void task_pipe_try_io(void) { __builtin_trap(); }

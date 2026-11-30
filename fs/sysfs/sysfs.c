@@ -12,6 +12,7 @@
 #include <reliefnt/text_stream.h>
 #include <reliefnt/module.h>
 #include <reliefnt/moduleparam.h>
+#include <reliefnt/sched.h>
 #include "../ext_common/storage_ext4_types.h"
 #include "internal.h"
 
@@ -24,55 +25,6 @@ static const char *dmi_fields[] = {"bios_vendor",   "bios_version",    "bios_dat
                                    "product_name",  "product_version", "product_serial", "product_uuid",
                                    "product_sku",   "product_family",  "board_vendor",   "board_name",
                                    "board_version", "board_serial",    "chassis_vendor"};
-enum attribute {
-    A_DIR,
-    A_LINK,
-    A_DMI,
-    A_CPUSET,
-    A_CPU_ONLINE,
-    A_TTY_ACTIVE,
-    A_PACKAGE,
-    A_CORE,
-    A_SIBLINGS,
-    A_PACKAGE_LIST,
-    A_PCI_VENDOR,
-    A_PCI_DEVICE,
-    A_PCI_CLASS,
-    A_PCI_REV,
-    A_PCI_SUBVENDOR,
-    A_PCI_SUBDEVICE,
-    A_PCI_ALIAS,
-    A_PCI_CONFIG,
-    A_FB_NAME,
-    A_FB_SIZE,
-    A_FB_BPP,
-    A_FB_STRIDE,
-    A_FB_MODES,
-    A_DRM_MODES,
-    A_DRM_EDID,
-    A_CONNECTED,
-    A_ENABLED,
-    A_PCI_UEVENT,
-    A_BLOCK_NUMBER,
-    A_BLOCK_TEXT,
-    A_BLOCK_FS_TEXT,
-    A_DRM_DEV,
-    A_DRM_UEVENT,
-    A_DRM_RENDER_DEV,
-    A_DRM_RENDER_UEVENT,
-    A_MODULE_TEXT,
-    A_MODULE_NUMBER,
-    A_MODULE_PARAMETER
-};
-struct sys_node {
-    const char *path;
-    enum attribute attr;
-    uint32_t index;
-    const char *target;
-    const char *parameter;
-    uint64_t value;
-};
-typedef int (*sys_visit)(const struct sys_node *, void *);
 /** @brief Cache PCI identities once, under the caller's kernel execution lock. */
 static int sys_pci_init(void)
 {
@@ -460,7 +412,7 @@ static int sys_modules_walk(sys_visit visit,void *context)
     return 0;
 }
 /** @brief Walk sysfs nodes, including the empty cgroup2 mountpoint. */
-static int sys_walk(sys_visit visit, void *ctx)
+static int sys_walk(struct net_namespace *ns, sys_visit visit, void *ctx)
 {
     static const char *dirs[] = {"/sys",
                                  "/sys/fs",
@@ -501,6 +453,7 @@ static int sys_walk(sys_visit visit, void *ctx)
                          "../../devices/virtual/tty/tty0")) ||
          (ret = sys_emit(visit, ctx, SYSFS_TTY0_ACTIVE, A_TTY_ACTIVE, foreground, NULL))))
         return ret;
+    if((ret=sysfs_network_walk(ns,visit,ctx))) return ret;
     if((ret=sys_modules_walk(visit,ctx))) return ret;
     const struct platform_dmi_info *dmi = platform_dmi();
     char path[RELIEFOS_FS_PATH_LEN], target[RELIEFOS_FS_PATH_LEN];
@@ -588,6 +541,8 @@ static int sys_walk(sys_visit visit, void *ctx)
             if ((ret = sys_emit(visit, ctx, path, A_DRM_UEVENT, i, 0))) return ret;
             sys_pci_path(path, "/sys/devices/pci0000:00/", i, "/drm/card0/device");
             if ((ret = sys_emit(visit, ctx, path, A_LINK, i, "../.."))) return ret;
+            sys_pci_path(path, "/sys/devices/pci0000:00/", i, "/drm/card0/subsystem");
+            if ((ret = sys_emit(visit, ctx, path, A_LINK, i, "../../../../../class/drm"))) return ret;
             sys_pci_path(target, "../../devices/pci0000:00/", i, "/drm/card0");
             if ((ret = sys_emit(visit, ctx, "/sys/class/drm/card0", A_LINK, i, target)))
                 return ret;
@@ -609,6 +564,10 @@ static int sys_walk(sys_visit visit, void *ctx)
                 sys_pci_path(path, "/sys/devices/pci0000:00/", i,
                              "/drm/renderD128/device");
                 if ((ret = sys_emit(visit, ctx, path, A_LINK, i, "../..")))
+                    return ret;
+                sys_pci_path(path, "/sys/devices/pci0000:00/", i,
+                             "/drm/renderD128/subsystem");
+                if ((ret = sys_emit(visit, ctx, path, A_LINK, i, "../../../../../class/drm")))
                     return ret;
                 sys_pci_path(target, "../../devices/pci0000:00/", i,
                              "/drm/renderD128");
@@ -928,6 +887,8 @@ static int sys_match(const struct sys_node *n, void *context)
             return -22;
         text_string(&r->stream, n->target);
     } else if (r->read) {
+        if (n->attr == A_ERROR)
+            return -(int)n->value;
         if (n->attr == A_DIR)
             return -21;
         if (n->attr == A_LINK)
@@ -941,14 +902,14 @@ static int sys_match(const struct sys_node *n, void *context)
     return 1;
 }
 /** @brief Resolve a generated sysfs node without following its final link. */
-int sysfs_lookup(const char *path, struct storage_node *out)
+int sysfs_lookup_instance(void *instance, const char *path, struct storage_node *out)
 {
     struct sys_request r = {.path = path, .node = out};
-    int ret = sys_walk(sys_match, &r);
+    int ret = sys_walk(((struct sysfs_instance *)instance)->net_ns, sys_match, &r);
     return ret == 1 ? 0 : ret < 0 ? ret : -2;
 }
 /** @brief Read a bounded attribute range; caller holds the kernel execution lock. */
-int sysfs_read(const char *path, uint64_t offset, void *buffer, uint32_t length, uint32_t *out_read)
+int sysfs_read_instance(void *instance, const char *path, uint64_t offset, void *buffer, uint32_t length, uint32_t *out_read)
 {
     if (out_read)
         *out_read = 0;
@@ -956,19 +917,19 @@ int sysfs_read(const char *path, uint64_t offset, void *buffer, uint32_t length,
         return -22;
     struct sys_request r = {
         .path = path, .read = true, .stream = {.offset = offset, .buffer = buffer, .capacity = length}};
-    int ret = sys_walk(sys_match, &r);
+    int ret = sys_walk(((struct sysfs_instance *)instance)->net_ns, sys_match, &r);
     if (out_read && ret == 1)
         *out_read = r.stream.written;
     return ret == 1 ? 0 : ret < 0 ? ret : -2;
 }
 /** @brief Return truncated symlink bytes, without terminating NUL. */
-int sysfs_readlink(const char *path, char *buffer, uint32_t capacity)
+int sysfs_readlink_instance(void *instance, const char *path, char *buffer, uint32_t capacity)
 {
     if (!buffer || !capacity)
         return -22;
     struct sys_request r = {
         .path = path, .link = true, .stream = {.buffer = buffer, .capacity = capacity}};
-    int ret = sys_walk(sys_match, &r);
+    int ret = sys_walk(((struct sysfs_instance *)instance)->net_ns, sys_match, &r);
     return ret == 1 ? (int)r.stream.written : ret < 0 ? ret : -2;
 }
 struct sys_directory {
@@ -1000,19 +961,56 @@ static int sys_child(const struct sys_node *n, void *context)
     return 1;
 }
 /** @brief Enumerate exactly the same immediate children visible to lookup. */
-int sysfs_readdir(const char *path, uint64_t *offset, struct reliefos_dir_entry *entry)
+int sysfs_readdir_instance(void *instance, const char *path, uint64_t *offset, struct reliefos_dir_entry *entry)
 {
     if (!path || !offset || !entry)
         return -22;
     struct storage_node node;
-    int ret = sysfs_lookup(path, &node);
+    int ret = sysfs_lookup_instance(instance, path, &node);
     if (ret < 0)
         return ret;
     if (node.type != RELIEFOS_FS_TYPE_DIR)
         return -20;
     struct sys_directory d = {path, (uint32_t)__builtin_strlen(path), *offset, entry};
-    ret = sys_walk(sys_child, &d);
+    ret = sys_walk(((struct sysfs_instance *)instance)->net_ns, sys_child, &d);
     if (ret == 1)
         ++*offset;
     return ret;
+}
+
+/** @brief Capture the caller's network for the legacy direct inventory API.
+ * @return Borrowed current scope, or the permanent initial network before tasks.
+ */
+static struct sysfs_instance sysfs_current_view(void)
+{
+    const struct task *task=sched_current_task();
+    return (struct sysfs_instance){.net_ns=task ? task->net_ns : NULL};
+}
+
+/** @copydoc sysfs_lookup */
+int sysfs_lookup(const char *path,struct storage_node *out)
+{
+    struct sysfs_instance view=sysfs_current_view();
+    return sysfs_lookup_instance(&view,path,out);
+}
+
+/** @copydoc sysfs_read */
+int sysfs_read(const char *path,uint64_t offset,void *buffer,uint32_t capacity,uint32_t *read)
+{
+    struct sysfs_instance view=sysfs_current_view();
+    return sysfs_read_instance(&view,path,offset,buffer,capacity,read);
+}
+
+/** @copydoc sysfs_readlink */
+int sysfs_readlink(const char *path,char *buffer,uint32_t capacity)
+{
+    struct sysfs_instance view=sysfs_current_view();
+    return sysfs_readlink_instance(&view,path,buffer,capacity);
+}
+
+/** @copydoc sysfs_readdir */
+int sysfs_readdir(const char *path,uint64_t *cursor,struct reliefos_dir_entry *entry)
+{
+    struct sysfs_instance view=sysfs_current_view();
+    return sysfs_readdir_instance(&view,path,cursor,entry);
 }

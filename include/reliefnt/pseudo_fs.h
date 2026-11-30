@@ -54,10 +54,24 @@ struct vfs_pseudo_provider {
     int (*authorize)(void *instance,const char *name,void *identity);
     bool (*entry_visible)(void *instance,const char *directory,const char *name);
     int (*reconfigure)(void *instance,uint64_t flags,const char *options);
+    /* Optional instance-aware operations override their stateless counterparts.
+     * The copied state is acquired before root lookup and released after the
+     * final inode, including construction failure. Both lifecycle hooks are
+     * required together and execute without mount graph locks. */
+    void (*get_instance)(void *instance);
+    void (*put_instance)(void *instance);
+    int (*lookup_instance)(void *instance,const char *name,struct storage_node *node);
+    int (*read_instance)(void *instance,const char *name,uint64_t offset,
+                         void *buffer,uint32_t capacity,uint32_t *read);
+    int (*write_instance)(void *instance,const char *name,uint64_t offset,
+                          const void *buffer,uint32_t length,uint32_t *written);
+    int (*readdir_instance)(void *instance,const char *name,uint64_t *cursor,
+                            struct reliefos_dir_entry *entry);
+    int (*readlink_instance)(void *instance,const char *name,char *buffer,uint32_t capacity);
 };
 
 /** @brief Create a referenced generated-file filesystem with owned inode keys.
- * @param provider Persistent builtin/module descriptor; root and lookup required.
+ * @param provider Persistent descriptor; root and a lookup callback required.
  * @param out Empty output receiving a detached mount, empty on failure.
  * @return Zero or negative errno with balanced context/identity/provider pins.
  * Task context under execution ownership. Pins the provider before its first
@@ -72,9 +86,10 @@ int vfs_pseudo_mount_new(const struct vfs_pseudo_provider *provider,struct vfs_m
  * @param initial Borrowed initial policy bytes, required when size is nonzero.
  * @param size Policy size in bytes; the copy remains valid until final teardown.
  * @param out Empty output receiving a detached mount, empty on failure.
- * @return Zero or negative errno with provider and context ownership balanced.
+ * @return Zero or negative errno with provider, instance and context ownership balanced.
  * Cloned attachments share this instance. Execution ownership serializes its
- * callbacks and reconfiguration without holding the mount graph lock.
+ * callbacks and reconfiguration without holding the mount graph lock. Optional
+ * get_instance/put_instance retain references embedded in the copied bytes.
  */
 int vfs_pseudo_mount_new_with_state(const struct vfs_pseudo_provider *provider,
                                     const void *initial,size_t size,struct vfs_mount **out);

@@ -328,18 +328,8 @@ msgstr ""
 "として保持し、CREATE にはその owner における ``CAP_SYS_ADMIN`` が必要です。ポリシーと再構成の意味は "
 ":doc:`procfs` を参照してください。"
 
-msgid ""
-"``fsopen(\"sysfs\", FSOPEN_CLOEXEC)`` 捕获当前网络空间的 user owner，并要求其 ``CAP_SYS_ADMIN``。传统 sysfs "
-"mount 使用同一 owner。CREATE 再次检查捕获的 owner，调用者随后切换网络不会改变该权限作用域。sysfs 上下文接受通用 ``source``、``ro`` 和 "
-"``rw`` 参数，未知私有选项返回 ``EINVAL``。CREATE 的 只读设置由共享后端保留，RECONFIGURE 可更新该状态，``fsmount`` 的独立只读 "
-"属性继续约束对应挂载。分配、描述符安装或创建失败时释放候选引用并允许重试。"
-msgstr ""
-"``fsopen(\"sysfs\", FSOPEN_CLOEXEC)`` は現在のネットワーク名前空間の user owner を保持し、その ``CAP_SYS_ADMIN`` "
-"を要求します。従来の sysfs mount も同じ owner を使用します。CREATE は保持した owner "
-"の権限を再確認します。その後ネットワークを切り替えても、この権限スコープは維持されます。sysfs コンテキストは汎用の ``source``、``ro``、``rw`` "
-"パラメーターを受け付け、未知の固有オプションには ``EINVAL`` を返します。CREATE の読み取り専用設定は共有バックエンドに保持され、RECONFIGURE "
-"で更新できます。``fsmount`` "
-"の独立した読み取り専用属性は、そのマウントを引き続き制限します。メモリー割り当て、記述子の登録、作成に失敗した場合は候補の参照を解放し、再試行できます。"
+msgid "``fsopen(\"sysfs\", FSOPEN_CLOEXEC)`` 同时保留当前网络空间及其 user owner，并要求该 owner 的 ``CAP_SYS_ADMIN``。CREATE 再次检查捕获的 owner，并使用捕获的网络创建 sysfs 视图。上下文传递或调用者随后切换网络时，这两项捕获继续生效。传统 sysfs mount 同样使用挂载时的网络及其 owner。sysfs 上下文接受通用 ``source``、``ro`` 和 ``rw`` 参数，未知私有选项返回 ``EINVAL``。CREATE 的只读设置由共享后端保留，RECONFIGURE 可更新该状态，``fsmount`` 的独立只读属性继续约束对应挂载。分配、描述符安装或创建失败时释放候选引用并允许重试。"
+msgstr "``fsopen(\"sysfs\", FSOPEN_CLOEXEC)`` は現在のネットワーク名前空間とその user owner の両方を保持し、その owner の ``CAP_SYS_ADMIN`` を要求します。CREATE は取得済み owner を再検査し、取得済みネットワーク内の sysfs ビューを作成します。コンテキストの受け渡しや呼び出し元のネットワーク切り替え後も、両方の取得内容を維持します。従来の sysfs mount もマウント時のネットワークとその owner を使用します。sysfs コンテキストは共通の ``source``、``ro``、``rw`` パラメーターを受け付けます。未知の固有オプションは ``EINVAL`` を返します。CREATE の読み取り専用設定は共有バックエンドに保持され、RECONFIGURE で更新できます。``fsmount`` による独立した読み取り専用属性は対応するマウントを引き続き制限します。割り当て、記述子の登録、作成に失敗した場合は候補の参照を解放し、再試行できます。"
 
 msgid ""
 "tmpfs、proc 和 sysfs 上下文均接受 ``FSCONFIG_SET_STRING`` 的 ``source`` 参数。其值 最多为 255 "
@@ -557,3 +547,15 @@ msgstr ""
 
 msgid "普通文件和 socket 均可使用这些锁命令。socket 按完整的匿名 inode 编号识别， 同一端点的别名共享冲突范围，不同端点的锁独立。socket 的 ``SEEK_END`` 基准 为零，``O_PATH`` 描述符返回 ``EBADF``。关闭 socket 的 POSIX 锁释放规则与 普通文件相同，OFD 锁持续到最后一个引用释放。"
 msgstr "通常ファイルと socket はこれらのロックコマンドを使用できます。socket は匿名 inode 番号全体で識別し、同じエンドポイントの別名は競合範囲を共有します。異なるエンドポイントのロックは独立します。socket の ``SEEK_END`` 基準はゼロで、``O_PATH`` 記述子は ``EBADF`` を返します。socket を閉じた際の POSIX ロック解放規則は通常ファイルと同じです。OFD ロックは最後の参照が解放されるまで保持されます。"
+
+msgid "sysfs 已公开的 block、PCI 和 DRM 设备 ``uevent`` 控制由 kernel UID 0 所有，模式为 0644，权限检查沿用现有 DAC 与 kernel UID 语义。支持 ``O_TRUNC`` 的零长度截断，截断本身不发布事件。写入直接提交事件，action 与可选 UUID 的格式同网络 ``uevent``，见 :doc:`ipv6`。非法输入、只读挂载或权限检查失败均不发布事件。"
+msgstr "sysfs が公開する block、PCI、DRM デバイスの ``uevent`` 制御は kernel UID 0 が所有し、モードは 0644 です。権限検査には既存の DAC と kernel UID の意味論を適用します。``O_TRUNC`` の長さ 0 の切り詰めをサポートし、切り詰め自体はイベントを発行しません。書き込みはイベントを直ちにコミットします。action と任意の UUID の形式はネットワーク ``uevent`` と共通で、:doc:`ipv6` に記載されています。不正な入力、読み取り専用マウント、権限検査の失敗ではイベントを発行しません。"
+
+msgid "timerfd 时钟"
+msgstr "timerfd のクロック"
+
+msgid "``timerfd_create()`` 支持 ``CLOCK_REALTIME``、``CLOCK_MONOTONIC`` 和 ``CLOCK_BOOTTIME``，接受 ``TFD_CLOEXEC`` 与 ``TFD_NONBLOCK``。绝对截止时间 按创建时选定的时钟解释，周期到期累计可读次数。``timerfd_settime()`` 的 ``it_value`` 为零时解除定时器，包括 ``TFD_TIMER_ABSTIME`` 模式。"
+msgstr "``timerfd_create()`` は ``CLOCK_REALTIME``、``CLOCK_MONOTONIC``、``CLOCK_BOOTTIME`` と ``TFD_CLOEXEC``、``TFD_NONBLOCK`` をサポートします。絶対期限は作成時に選択したクロックで解釈され、周期的な満了は読み取り可能な回数に累積されます。``timerfd_settime()`` の ``it_value`` がゼロの場合、``TFD_TIMER_ABSTIME`` モードでもタイマーを解除します。"
+
+msgid "``CLOCK_BOOTTIME`` 使用现有启动时间时钟，当前与单调时钟共用计时来源。 官方 systemd 的 DHCP 重传定时器通过该接口运行。"
+msgstr "``CLOCK_BOOTTIME`` は既存の起動時刻クロックを使用し、現在は単調クロックと時刻源を共有します。公式 systemd の DHCP 再送タイマーはこのインターフェースを使用します。"

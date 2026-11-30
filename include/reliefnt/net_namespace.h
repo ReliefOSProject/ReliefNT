@@ -7,6 +7,7 @@
 
 struct user_namespace;
 struct net_ipv6_state;
+struct net_nexthop_node;
 
 /** @brief Reference-counted network identity with an immutable user owner.
  * NULL denotes the permanent initial network namespace. Tasks and sockets own
@@ -19,6 +20,7 @@ struct net_namespace {
     struct net_interface *interfaces;
     struct net_interface loopback;
     struct net_ipv4_route_node *ipv4_routes;
+    struct net_nexthop_node *nexthops;
     struct net_ipv6_state *ipv6;
     uint64_t udp_loopback_bytes;
     uint64_t udp_loopback_packets;

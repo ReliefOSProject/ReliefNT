@@ -12,6 +12,64 @@
 #include <stdlib.h>
 #include <linux/errno.h>
 #include <reliefnt/blkdev.h>
+#include <reliefnt/net_device.h>
+#include <reliefnt/netlink.h>
+
+static unsigned network_events;
+static struct net_namespace *event_scope;
+static char event_action[8], event_path[NET_IF_DEVICE_PATH_LEN], event_properties[384];
+static uint32_t event_length;
+static unsigned device_events;
+static char event_subsystem[16];
+
+/** @brief Capture global device publication below the real sysfs provider. */
+void netlink_uevent_device(const char *action, const char *path, const char *subsystem,
+                          const char *properties, uint32_t length)
+{
+    assert(length <= sizeof(event_properties));
+    ++device_events;
+    snprintf(event_action, sizeof(event_action), "%s", action);
+    snprintf(event_path, sizeof(event_path), "%s", path);
+    snprintf(event_subsystem, sizeof(event_subsystem), "%s", subsystem);
+    memcpy(event_properties, properties, length);
+    event_length = length;
+}
+
+/** @brief Model the hardware identity copied by the real interface registry. */
+void netdev_get_info(uint32_t index, struct e1000_info *out)
+{
+    *out = (struct e1000_info){0};
+    if (index == 2)
+        *out = (struct e1000_info){.present = 1, .active = 1,
+            .vendor_id = 0x8086, .device_id = 0x100e, .slot = 4,
+            .mac = {2, 0, 0, 0, 0, 2}};
+}
+
+int netdev_is_ready(uint32_t index) { return index == 2; }
+
+/** @brief Record copied network events at the netlink boundary. */
+void netlink_uevent_network(struct net_namespace *ns, const char *action,
+                          const char *path, const char *subsystem,
+                          const char *properties, uint32_t length)
+{
+    assert(!strcmp(subsystem, "net") && length <= sizeof(event_properties));
+    ++network_events;
+    event_scope = ns;
+    snprintf(event_action, sizeof(event_action), "%s", action);
+    snprintf(event_path, sizeof(event_path), "%s", path);
+    memcpy(event_properties, properties, length);
+    event_length = length;
+}
+
+/** @brief IPv4 route removal and IPv6 setup are outside this inventory fixture. */
+void net_ipv4_routes_remove_interface(struct net_namespace *ns, uint32_t index)
+{ assert(!ns && index == 2); }
+
+int net_ipv6_link_changed_on(struct net_namespace *ns, uint32_t index, bool up)
+{ (void)ns; (void)index; (void)up; return 0; }
+
+/** @brief Route subscribers are exercised by the dedicated real netlink fixture. */
+void netlink_network_changed(struct net_namespace *ns) { (void)ns; }
 
 static unsigned fixture_cpus=1;
 static uint32_t fixture_foreground;
@@ -122,8 +180,13 @@ const struct framebuffer *framebuffer_get(void)
 }
 int pci_read_device(uint8_t bus, uint8_t slot, uint8_t fn, struct pci_device *out)
 {
-    if (bus || (slot != 2 && slot != 3) || fn)
+    if (bus || (slot != 2 && slot != 3 && slot != 4) || fn)
         return -1;
+    if (slot == 4) {
+        *out = (struct pci_device){.slot = 4, .vendor_id = 0x8086,
+            .device_id = 0x100e, .class_code = 2};
+        return 0;
+    }
     if (slot==3) {
         *out=(struct pci_device){.bus=bus,.slot=slot,.function=fn,
                                   .class_code=1,.subclass=6,.prog_if=1};
@@ -139,7 +202,7 @@ int pci_read_device(uint8_t bus, uint8_t slot, uint8_t fn, struct pci_device *ou
 }
 uint32_t pci_config_read32(uint8_t b, uint8_t s, uint8_t f, uint8_t o)
 {
-    assert(!b && (s == 2 || s == 3) && !f);
+    assert(!b && (s == 2 || s == 3 || s == 4) && !f);
     return o == 0x2c ? 0x11001af4 : 0;
 }
 int graphics_service_pci_identity(struct pci_device *out)
@@ -301,12 +364,221 @@ static void check_block_subsystem(const char *device, const char *expected)
     assert(!vfs_namespace_destroy(&ns));
 }
 
+/** @brief Exercise retained network views through the real sysfs VFS provider. */
+static void check_network_sysfs(void)
+{
+    unsigned baseline = proc_allocations;
+    struct net_namespace *net = NULL;
+    assert(!net_namespace_create(NULL, &net));
+    assert(net->references == 1);
+    /* Every failed mount allocation must release its captured network. */
+    bool mounted = false;
+    for (int budget = 0; budget < 32; ++budget) {
+        unsigned allocated = proc_allocations;
+        struct vfs_mount *attempt = NULL;
+        proc_allocation_budget = budget;
+        int rc = sysfs_create_vfs_mount_in_net(net, &attempt);
+        proc_allocation_budget = -1;
+        if (!rc) {
+            vfs_mount_put(attempt);
+            mounted = true;
+        } else {
+            assert(rc == -ENOMEM && !attempt);
+        }
+        assert(net->references == 1 && proc_allocations == allocated);
+        if (mounted) break;
+    }
+    assert(mounted);
+    assert(!net_interface_register(2));
+    struct vfs_mount *mount = NULL;
+    struct vfs_namespace initial = {0}, isolated = {0};
+    struct vfs_path root = {0}, other = {0}, alias = {0}, canonical = {0};
+    struct vfs_path lo = {0}, event = {0}, stale = {0}, device = {0}, pci = {0};
+    assert(!sysfs_create_vfs_mount_in_net(NULL, &mount));
+    assert(!vfs_namespace_init(&initial, mount));
+    vfs_mount_put(mount);
+    assert(!vfs_namespace_root(&initial, &root));
+    assert(!sysfs_create_vfs_mount_in_net(net, &mount));
+    assert(net->references == 2);
+    assert(!vfs_namespace_init(&isolated, mount));
+    vfs_mount_put(mount);
+    assert(!vfs_namespace_root(&isolated, &other));
+    unsigned failed = 0, passed = 0;
+    for (int budget = 0; budget < 64; ++budget) {
+        struct vfs_path attempt = {0};
+        proc_allocation_budget = budget;
+        int rc = vfs_path_lookup(&isolated, &other, &other,
+                                 "class/net/lo/ifindex", VFS_LOOKUP_FOLLOW, &attempt);
+        proc_allocation_budget = -1;
+        if (rc) {
+            assert(rc == -ENOMEM && !attempt.mount);
+            ++failed;
+        } else {
+            vfs_path_put(&attempt);
+            ++passed;
+        }
+        assert(net->references == 2);
+    }
+    assert(failed && passed);
+    assert(!vfs_path_lookup(&initial, &root, &root, "class/net/eth0",
+                            VFS_LOOKUP_FOLLOW, &alias));
+    assert(!vfs_path_lookup(&initial, &root, &root,
+        "devices/pci0000:00/0000:00:04.0/net/eth0", VFS_LOOKUP_FOLLOW, &canonical));
+    assert(vfs_path_same_inode(&alias, &canonical));
+    assert(!vfs_path_lookup(&initial, &root, &canonical, "device", VFS_LOOKUP_FOLLOW, &device));
+    assert(!vfs_path_lookup(&initial, &root, &root, "devices/pci0000:00/0000:00:04.0",
+                            VFS_LOOKUP_FOLLOW, &pci));
+    assert(vfs_path_same_inode(&device, &pci));
+    assert(!vfs_path_lookup(&isolated, &other, &other, "class/net/lo/flags",
+                            VFS_LOOKUP_FOLLOW, &lo));
+    char value[128];
+    uint32_t got = 0, written = 0;
+    assert(!vfs_path_read(&lo, 0, value, sizeof(value), &got));
+    assert(got == 7 && !memcmp(value, "0x0008\n", 7));
+    struct vfs_path missing = {0};
+    assert(vfs_path_lookup(&isolated, &other, &other, "class/net/eth0",
+                           VFS_LOOKUP_FOLLOW, &missing) == -ENOENT);
+    current.net_ns = net;
+    struct storage_node node;
+    assert(sysfs_lookup("/sys/class/net/eth0", &node) == -ENOENT);
+    assert(vfs_path_read(&canonical, 0, value, sizeof(value), &got) == -EISDIR);
+    assert(!vfs_path_lookup(&initial, &root, &canonical, "ifindex", VFS_LOOKUP_FOLLOW, &stale));
+    assert(!vfs_path_read(&stale, 0, value, sizeof(value), &got));
+    assert(got == 2 && !memcmp(value, "2\n", 2));
+    current.net_ns = NULL;
+    assert(!vfs_path_lookup(&isolated, &other, &other, "class/net/lo/uevent",
+                            VFS_LOOKUP_FOLLOW, &event));
+    struct reliefos_permissions mode;
+    assert(!vfs_path_permissions(&event, &mode, false) && mode.mode == 0644);
+    uint32_t saved_fsuid = current.fsuid;
+    current.fsuid = 1000;
+    assert(fs_permissions_check_path(&current, &event, FS_ACCESS_WRITE, false) == -EACCES);
+    assert(!network_events);
+    current.fsuid = 0;
+    assert(!fs_permissions_check_path(&current, &event, FS_ACCESS_WRITE, false));
+    assert(!vfs_path_write(&event, 0, "add\n", 4, &written) && written == 4);
+    assert(network_events == 1 && event_scope == net && !strcmp(event_action, "add"));
+    assert(!strcmp(event_path, "/devices/virtual/net/lo"));
+    const char expected[] = "INTERFACE=lo\0IFINDEX=1\0SYNTH_UUID=0\0";
+    assert(event_length == sizeof(expected) - 1 && !memcmp(event_properties, expected, event_length));
+    const char trigger[] = "change 12345678-1234-ABCD-1234-123456789abc\n";
+    assert(!vfs_path_write(&event, 0, trigger, sizeof(trigger) - 1, &written));
+    assert(network_events == 2 && !strcmp(event_action, "change"));
+    const char uuid_properties[] = "INTERFACE=lo\0IFINDEX=1\0SYNTH_UUID=12345678-1234-ABCD-1234-123456789abc\0";
+    assert(event_length == sizeof(uuid_properties) - 1 &&
+           !memcmp(event_properties, uuid_properties, event_length));
+    const char *invalid[] = {"bad", "add broken", "add\0x", "change 12345678-1234-ABCD-1234-123456789abz"};
+    const uint32_t lengths[] = {3, 10, 5, 43};
+    for (unsigned i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        assert(vfs_path_write(&event, 0, invalid[i], lengths[i], &written) == -EINVAL && !written);
+        assert(network_events == 2);
+    }
+    assert(!vfs_path_remount_options(&other, MS_RDONLY, ""));
+    assert(vfs_path_write(&event, 0, "add", 3, &written) == -EROFS && !written);
+    current.fsuid = saved_fsuid;
+    assert(!net_interface_rename(NULL, 2, "enp0s3"));
+    assert(network_events == 3 && !event_scope && !strcmp(event_action, "move"));
+    assert(!strcmp(event_path, "/devices/pci0000:00/0000:00:04.0/net/enp0s3"));
+    const char renamed[] = "INTERFACE=enp0s3\0IFINDEX=2\0"
+        "DEVPATH_OLD=/devices/pci0000:00/0000:00:04.0/net/eth0\0";
+    assert(event_length == sizeof(renamed) - 1 && !memcmp(event_properties, renamed, event_length));
+    assert(vfs_path_lookup(&initial, &root, &root, "class/net/eth0",
+                           VFS_LOOKUP_FOLLOW, &missing) == -ENOENT);
+    struct vfs_path renamed_type = {0};
+    assert(!vfs_path_lookup(&initial, &root, &root, "class/net/enp0s3/name_assign_type",
+                            VFS_LOOKUP_FOLLOW, &renamed_type));
+    assert(!vfs_path_read(&renamed_type, 0, value, sizeof(value), &got));
+    assert(got == 2 && !memcmp(value, "4\n", 2));
+    vfs_path_put(&renamed_type);
+    net_interface_remove(2);
+    assert(vfs_path_read(&stale, 0, value, sizeof(value), &got) == -ENOENT);
+    struct vfs_open_file *opened = NULL;
+    assert(vfs_file_open(&stale, 0, &opened) == -ENOENT && !opened);
+    vfs_path_put(&pci);
+    vfs_path_put(&device);
+    vfs_path_put(&stale);
+    vfs_path_put(&event);
+    vfs_path_put(&lo);
+    vfs_path_put(&canonical);
+    vfs_path_put(&alias);
+    vfs_path_put(&other);
+    vfs_path_put(&root);
+    assert(!vfs_namespace_destroy(&isolated));
+    assert(!vfs_namespace_destroy(&initial));
+    assert(net->references == 1);
+    net_namespace_put(net);
+    assert(proc_allocations == baseline);
+    puts("PASS sysfs network alias, PCI identity, retained scope, uevents, removal and OOM cleanup");
+}
+
+/** @brief Trigger real generated device controls with atomic input validation. */
+static void check_device_uevent(const char *path, const char *subsystem,
+                                const char *properties, uint32_t length)
+{
+    unsigned baseline = proc_allocations, events = device_events;
+    struct vfs_mount *mount = NULL;
+    struct vfs_namespace ns = {0};
+    struct vfs_path root = {0}, control = {0};
+    assert(!sysfs_create_vfs_mount(&mount));
+    assert(!vfs_namespace_init(&ns, mount));
+    vfs_mount_put(mount);
+    assert(!vfs_namespace_root(&ns, &root));
+    assert(!vfs_path_lookup(&ns, &root, &root, path, VFS_LOOKUP_FOLLOW, &control));
+    assert(!vfs_path_truncate(&control, 0));
+    assert(vfs_path_truncate(&control, 1) == -EINVAL);
+    struct reliefos_permissions mode;
+    assert(!vfs_path_permissions(&control, &mode, false));
+    assert(mode.mode == 0644 && !mode.uid && !mode.gid);
+    uint32_t saved_fsuid = current.fsuid;
+    current.fsuid = 1000;
+    assert(fs_permissions_check_path(&current, &control, FS_ACCESS_WRITE, false) == -EACCES);
+    current.fsuid = 0;
+    assert(!fs_permissions_check_path(&current, &control, FS_ACCESS_WRITE, false));
+    uint32_t written = 0;
+    assert(!vfs_path_write(&control, 0, "add\n", 4, &written) && written == 4);
+    assert(!vfs_path_sync_after_write(&control, false));
+    assert(device_events == ++events && !strcmp(event_action, "add"));
+    assert(!strcmp(event_subsystem, subsystem));
+    char canonical[RELIEFOS_FS_PATH_LEN];
+    assert(!vfs_path_backend_name(&control, canonical, sizeof(canonical)));
+    canonical[strlen(canonical) - strlen("/uevent")] = 0;
+    assert(!strcmp(event_path, canonical));
+    assert(event_length == length + sizeof("SYNTH_UUID=0"));
+    assert(!memcmp(event_properties, properties, length));
+    assert(!memcmp(event_properties + length, "SYNTH_UUID=0", sizeof("SYNTH_UUID=0")));
+    const char trigger[] = "change 12345678-1234-ABCD-1234-123456789abc\n";
+    assert(!vfs_path_write(&control, 19, trigger, sizeof(trigger) - 1, &written));
+    assert(device_events == ++events && !strcmp(event_action, "change"));
+    const char uuid[] = "SYNTH_UUID=12345678-1234-ABCD-1234-123456789abc";
+    assert(event_length == length + sizeof(uuid));
+    assert(!memcmp(event_properties + length, uuid, sizeof(uuid)));
+    const char *invalid[] = {"", "bad", "add broken", "add\0x"};
+    const uint32_t sizes[] = {0, 3, 10, 5};
+    for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        assert(vfs_path_write(&control, 0, invalid[i], sizes[i], &written) == -EINVAL);
+        assert(!written && device_events == events);
+    }
+    assert(!vfs_path_remount_options(&root, MS_RDONLY, ""));
+    assert(vfs_path_write(&control, 0, "add", 3, &written) == -EROFS && !written);
+    assert(vfs_path_truncate(&control, 0) == -EROFS);
+    assert(device_events == events);
+    current.fsuid = saved_fsuid;
+    vfs_path_put(&control);
+    vfs_path_put(&root);
+    assert(!vfs_namespace_destroy(&ns));
+    assert(proc_allocations == baseline);
+}
+
 int main(void)
 {
     cpu_inventory_capture(0);
     check_foreground_sysfs();
+    check_network_sysfs();
     char value[16384];
     struct storage_node node;
+    assert(!sysfs_lookup("/sys/class/net", &node) && node.type == RELIEFOS_FS_TYPE_DIR);
+    read_value("/sys/devices/virtual/net/lo/ifindex", value, sizeof(value));
+    assert(!strcmp(value, "1\n"));
     assert(proc_lookup("/sys/dev/block", &node) == 0 && node.type == RELIEFOS_FS_TYPE_DIR);
     read_value("/sys/devices/platform/leonos-block/sda/dev", value, sizeof(value));
     assert(!strcmp(value, "259:0\n"));
@@ -316,6 +588,8 @@ int main(void)
     assert(!strcmp(value, "32768\n"));
     read_value("/sys/devices/platform/leonos-block/sda/uevent", value, sizeof(value));
     assert(!strcmp(value, "MAJOR=259\nMINOR=0\nDEVNAME=sda\nDEVTYPE=disk\nDISKSEQ=16\n"));
+    const char disk_properties[] = "MAJOR=259\0MINOR=0\0DEVNAME=sda\0DEVTYPE=disk\0DISKSEQ=16\0";
+    check_device_uevent("class/block/sda/uevent", "block", disk_properties, sizeof(disk_properties) - 1);
     assert(proc_readlink("/sys/dev/block/259:1", value, sizeof(value)) > 0);
     check_block_subsystem("dev/block/259:0", "/devices/platform/leonos-block/sda");
     check_block_subsystem("dev/block/259:1", "/devices/platform/leonos-block/sda/sda1");
@@ -402,6 +676,11 @@ int main(void)
     read_value("/sys/devices/pci0000:00/0000:00:02.0/uevent", value, sizeof(value));
     assert(strstr(value, "PCI_SUBSYS_ID=1AF4:1100\n"));
     assert(strstr(value,"MODALIAS=pci:v00001234d00001111sv00001AF4sd00001100bc03sc00i00\n"));
+    const char pci_properties[] = "PCI_CLASS=030000\0PCI_ID=1234:1111\0"
+        "PCI_SUBSYS_ID=1AF4:1100\0PCI_SLOT_NAME=0000:00:02.0\0"
+        "MODALIAS=pci:v00001234d00001111sv00001AF4sd00001100bc03sc00i00\0";
+    check_device_uevent("bus/pci/devices/0000:00:02.0/uevent", "pci",
+                        pci_properties, sizeof(pci_properties) - 1);
     assert(proc_lookup("/sys/class/drm/card0", &node) == -2);
     read_value("/sys/devices/virtual/graphics/fb0/virtual_size", value, sizeof(value));
     assert(!strcmp(value, "1280,720\n"));
@@ -474,6 +753,11 @@ int main(void)
                value, sizeof(value)) == (int)strlen("../.."));
     value[strlen("../..")]=0;
     assert(!strcmp(value, "../.."));
+    const char card_properties[] = "MAJOR=226\0MINOR=0\0DEVNAME=dri/card0\0DEVTYPE=drm_minor\0";
+    check_device_uevent("class/drm/card0/uevent", "drm", card_properties, sizeof(card_properties) - 1);
+    const char render_properties[] = "MAJOR=226\0MINOR=128\0DEVNAME=dri/renderD128\0DEVTYPE=drm_minor\0";
+    check_device_uevent("class/drm/renderD128/uevent", "drm", render_properties, sizeof(render_properties) - 1);
+    puts("PASS sysfs block, PCI and DRM coldplug: actions, properties, UUID, permissions and readonly");
     fixture_render_present = false;
     assert(proc_lookup("/sys/class/drm/renderD128", &node) == -2);
     fixture_drm_present = false;

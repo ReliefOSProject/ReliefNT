@@ -52,9 +52,9 @@ int net_ipv4_route_lookup(struct net_namespace *ns, uint32_t destination, uint32
 void net_poll_once(struct net_arp_wait *arp, struct net_ping_wait *ping,
                     struct net_udp_wait *udp, struct net_tcp_wait *tcp)
 { (void)arp; (void)ping; (void)udp; (void)tcp; ++clock_ms; }
-void net_udp_input(struct net_namespace *ns, uint32_t source, uint32_t destination, uint16_t source_port,
-                    uint16_t destination_port, const void *data, uint32_t length, int index)
-{ (void)ns; (void)source; (void)destination; (void)source_port; (void)destination_port; (void)data; (void)length; (void)index; }
+void net_udp_input_ex(struct net_namespace *ns, uint32_t source, uint32_t destination, uint16_t source_port,
+                       uint16_t destination_port, const void *data, uint32_t length, int index, uint8_t ttl)
+{ (void)ns; (void)source; (void)destination; (void)source_port; (void)destination_port; (void)data; (void)length; (void)index; (void)ttl; }
 
 static void neighbor(uint32_t index, uint32_t ip, const uint8_t mac[6], uint16_t operation)
 {
@@ -72,11 +72,21 @@ int main(void)
     const uint32_t peer=0x0a000002;
     neighbor(2,peer,peer_macs[0],ARP_OPER_REPLY);
     neighbor(3,peer,peer_macs[1],ARP_OPER_REPLY);
+    struct net_ipv4_neighbor snapshot[2];
+    assert(net_ipv4_neighbors(NULL, NULL, 0) == 2);
+    assert(net_ipv4_neighbors(NULL, snapshot, 1) == 2);
+    assert(snapshot[0].ifindex == 2 && snapshot[0].address == peer);
+    assert(!memcmp(snapshot[0].mac, peer_macs[0], 6));
+    assert(net_ipv4_neighbors(NULL, snapshot, 2) == 2);
+    assert(snapshot[1].ifindex == 3 && snapshot[1].address == peer);
+    assert(!memcmp(snapshot[1].mac, peer_macs[1], 6));
+    assert(!net_ipv4_neighbors((struct net_namespace *)(uintptr_t)1, snapshot, 2));
     uint8_t mac[6];
     assert(!net_resolve_mac_on(2,peer,20,mac) && !memcmp(mac,peer_macs[0],6));
     assert(!net_resolve_mac_on(3,peer,20,mac) && !memcmp(mac,peer_macs[1],6));
     assert(!transmissions);
     net_arp_cache_clear_on(2);
+    assert(net_ipv4_neighbors(NULL, snapshot, 2) == 1 && snapshot[0].ifindex == 3);
     assert(!net_resolve_mac_on(3,peer,20,mac) && !memcmp(mac,peer_macs[1],6));
     assert(!transmissions);
     neighbor(3,peer,peer_macs[1],ARP_OPER_REQUEST);
@@ -87,11 +97,21 @@ int main(void)
     assert(!net_ipv4_send_udp_on(NULL,3,0,0x0a000302,55000,55001,"second",6));
     assert(wire_index==3 && wire_length==48 && !memcmp(wire,peer_macs[1],6));
     assert(!memcmp(wire+6,device_macs[1],6) && net_get_u32(wire+26)==devices[1].config.local_ip);
+    assert(!net_ipv4_send_udp_options(NULL, 3, 0, 0x0a000302, 55000, 55001, "ttl", 3, 253, true));
+    assert(wire[22] == 253 && net_get_u16(wire + 20) == 0x4000);
+    assert(!net_checksum(wire + 14, 20));
+    const uint8_t multicast_mac[6] = {1, 0, 0x5e, 0, 0, 0xfb};
+    assert(!net_ipv4_send_udp_options(NULL, 3, 0, 0xe00000fb, 5353, 5353, "mdns", 4, 255, false));
+    assert(wire_index == 3 && !memcmp(wire, multicast_mac, sizeof(multicast_mac)));
+    assert(wire[22] == 255 && !net_get_u16(wire + 20) && !net_checksum(wire + 14, 20));
+    assert(net_frame_for_us_on(3, wire));
+    wire[3] |= 0x80;
+    assert(!net_frame_for_us_on(3, wire));
     uint32_t before=transmissions;
     ready[0]=false;
     assert(net_resolve_mac_on(2,peer,20,mac)==-LINUX_ENETDOWN);
     assert(!net_ipv4_send_udp_on(NULL,3,0,0x0a000302,55000,55001,"ok",2));
     assert(transmissions==before+1 && wire_index==3);
-    puts("PASS per-interface ARP neighbors, reply identity, UDP output and independent link failure");
+    puts("PASS per-interface ARP, UDP TTL/DF, multicast MAC/filter and independent link failure");
     return 0;
 }

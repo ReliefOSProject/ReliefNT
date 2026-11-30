@@ -6,6 +6,7 @@
 struct task;
 struct task_file;
 struct net_namespace;
+struct net_nexthop;
 #define TASK_FILE_KIND_NETLINK 4u
 /** @brief Handle a netlink socket operation under execution ownership.
  * @param number Native syscall number. @param a0 First argument. @param a1 Second argument.
@@ -47,6 +48,26 @@ bool task_netlink_pktinfo(const struct task_file *file);
  */
 void netlink_uevent_change(const char *devpath, const char *subsystem,
                          const char *properties, uint32_t length);
+/** @brief Publish a global device action to initial-user-owned networks.
+ * @param action Validated kernel-owned kobject action.
+ * @param devpath Canonical device path. @param subsystem Kernel subsystem name.
+ * @param properties NUL-terminated environment entries. @param length Byte count.
+ * Execution ownership required. Payload is copied before return and does not
+ * change device registration. Matching queue failures report subscriber overrun.
+ */
+void netlink_uevent_device(const char *action,const char *devpath,const char *subsystem,
+                           const char *properties,uint32_t length);
+/** @brief Publish a device event only within its owning network namespace.
+ * @param ns Borrowed destination network, NULL for the initial network.
+ * @param action Validated kernel-owned kobject action.
+ * @param devpath Canonical device path. @param subsystem Subsystem name.
+ * @param properties NUL-terminated environment entries. @param length Property bytes.
+ * Execution ownership required. Payload is copied before return. Queue failure
+ * marks only matching subscribers overrun. No device filesystem refresh occurs.
+ */
+void netlink_uevent_network(struct net_namespace *ns,const char *action,
+                            const char *devpath,const char *subsystem,
+                            const char *properties,uint32_t length);
 /** @brief Query queued datagrams and send readiness.
  * @param file Retained OFD. @param events Requested poll flags. @return Ready flags. */
 short task_netlink_poll(const struct task_file *file,short events);
@@ -66,6 +87,13 @@ int task_netlink_ioctl(struct task_file *file, uint32_t request, uint64_t addres
  * this scope's subscribers and retains their previous change baseline.
  */
 void netlink_network_changed(struct net_namespace *ns);
+/** @brief Publish one committed nexthop change to its creating network's group.
+ * @param ns Borrowed destination network. @param nexthop Copied old or new entry.
+ * @param remove Publish deletion when true. Queue failure reports subscriber overrun.
+ * Requires execution ownership and never retains the supplied entry.
+ */
+void netlink_nexthop_changed(struct net_namespace *ns, const struct net_nexthop *nexthop,
+                             bool remove);
 /** @brief Retire the final OFD, its owned queue and creating network reference.
  * @param file Final OFD under execution ownership. */
 void task_netlink_release(struct task_file *file);

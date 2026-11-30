@@ -1,32 +1,53 @@
 #include "../internal.h"
 
 /**
- * Net ip for us.
- * @param dst_ip Value supplied by the caller.
- * @return The value or status produced by the operation.
+ * @brief Admit local, broadcast and multicast IPv4 for transport-level filtering.
+ * @param dst_ip Host-order IPv4 destination.
+ * @return Nonzero for a receivable destination.
  */
 static int net_ip_for_us(uint32_t dst_ip);
 
 static uint16_t net_packet_ip_id;
+
+/** @brief Translate a checked IPv4 ICMP error to its Linux socket errno.
+ * @param type ICMP message type. @param code ICMP message code.
+ * @return Positive errno, or zero for a message outside the supported error set. */
+static int net_icmp_errno(uint8_t type, uint8_t code)
+{
+    static const int unreachable[] = {
+        LINUX_ENETUNREACH, LINUX_EHOSTUNREACH, LINUX_ENOPROTOOPT, LINUX_ECONNREFUSED,
+        LINUX_EMSGSIZE, LINUX_EOPNOTSUPP, LINUX_ENETUNREACH, LINUX_EHOSTDOWN,
+        LINUX_ENONET, LINUX_ENETUNREACH, LINUX_EHOSTUNREACH, LINUX_ENETUNREACH,
+        LINUX_EHOSTUNREACH, LINUX_EACCES, LINUX_EHOSTUNREACH, LINUX_EHOSTUNREACH
+    };
+    if (type == 3 && code < sizeof(unreachable) / sizeof(unreachable[0]))
+        return unreachable[code];
+    if (type == 11 && code <= 1) return LINUX_EHOSTUNREACH;
+    if (type == 12 && code <= 2) return LINUX_EPROTO;
+    return 0;
+}
 /**
- * Net ip for us.
- * @param dst_ip Value supplied by the caller.
- * @return The value or status produced by the operation.
+ * @brief Admit local, broadcast and multicast IPv4 for transport-level filtering.
+ * @param dst_ip Host-order IPv4 destination.
+ * @return Nonzero for a receivable destination.
  */
 static int net_ip_for_us(uint32_t dst_ip)
 {
     return net_interface_for_ipv4(NULL, dst_ip) != 0 ||
+           (dst_ip & 0xf0000000u) == 0xe0000000u ||
            dst_ip == 0xffffffffu ||
            dst_ip == 0;
 }
 
 /**
  * @brief Validate and dispatch an IPv4 Ethernet frame under network execution ownership.
+ * @param ifindex Receiving interface in the initial network.
  * @param frame Borrowed complete Ethernet frame, including its source MAC.
  * @param len Available frame bytes.
  * @param ping_wait Optional legacy ICMP waiter.
  * @param udp_wait Optional legacy UDP waiter.
  * @param tcp_wait Optional legacy TCP waiter.
+ * Valid ICMP errors retain the offender, MTU and original UDP quote for MSG_ERRQUEUE.
  */
 void net_handle_ipv4_on(uint32_t ifindex, const uint8_t *frame, uint32_t len,
                             struct net_ping_wait *ping_wait,
@@ -76,7 +97,19 @@ void net_handle_ipv4_on(uint32_t ifindex, const uint8_t *frame, uint32_t len,
     }
     icmp = ip + ihl;
     icmp_len = (uint16_t)(total_len - ihl);
-    if (icmp_len < 8) {
+    if (icmp_len < 8 || net_checksum(icmp, icmp_len)) {
+        return;
+    }
+    int error = net_icmp_errno(icmp[0], icmp[1]);
+    if (error && icmp_len >= 36) {
+        struct sock_extended_err extended = {.ee_errno = (uint32_t)error,
+            .ee_origin = SO_EE_ORIGIN_ICMP, .ee_type = icmp[0], .ee_code = icmp[1],
+            .ee_info = icmp[0] == 3 && icmp[1] == 4 ? net_get_u16(icmp + 6) : 0};
+        struct sockaddr_storage offender = {0};
+        struct sockaddr_in from = {.sin_family = AF_INET,
+            .sin_addr.s_addr = __builtin_bswap32(src_ip)};
+        net_memcpy(&offender, &from, sizeof(from));
+        net_udp_error_input(NULL, ifindex, icmp + 8, icmp_len - 8, &extended, &offender);
         return;
     }
     if (icmp[0] == ICMP_ECHO_REPLY && ping_wait &&

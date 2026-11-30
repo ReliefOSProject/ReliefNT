@@ -18,7 +18,7 @@ def main():
                             "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
                             "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
                             "-Iinclude", "-Iinclude/uapi", f"tools/tests/{name}_test.c",
-                            *(["net/namespace/namespace.c", "net/ipv6/state.c",
+                            *(["net/socket/filter.c", "net/namespace/namespace.c", "net/ipv6/state.c",
                                "kernel/sched/user_namespace.c"] if name == "net_packet" else []),
                             "-o", str(binary)], cwd=ROOT, check=True)
             subprocess.run([str(binary)], check=True, timeout=15)

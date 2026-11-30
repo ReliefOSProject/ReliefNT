@@ -84,6 +84,8 @@ uint32_t net_socket_select_window(const struct net_socket *socket)
  * @param flags TCP control flags.
  * @param payload Segment payload, or null for no payload.
  * @param payload_len Payload byte count.
+ * @param ttl IPv4 time to live.
+ * @param dont_fragment Set the IPv4 DF flag.
  * @return Driver result, or a negative error when the frame cannot be sent.
  * @note The receiver window is read from the matching stable socket under the
  * network execution transaction, then published only after successful transmit.
@@ -93,7 +95,7 @@ static int net_send_tcp_to_mac_on(struct net_namespace *ns, uint32_t ifindex, co
                                uint16_t dst_port, uint32_t seq,
                                uint32_t ack, uint8_t flags,
                                const uint8_t *payload,
-                               uint32_t payload_len)
+                               uint32_t payload_len, uint8_t ttl, bool dont_fragment)
 {
     uint8_t frame[NET_FRAME_MAX];
     uint8_t *ip = frame + 14;
@@ -117,8 +119,8 @@ static int net_send_tcp_to_mac_on(struct net_namespace *ns, uint32_t ifindex, co
     ip[1] = 0;
     net_put_u16(ip + 2, total_len);
     net_put_u16(ip + 4, net_ipv4_id++);
-    net_put_u16(ip + 6, 0);
-    ip[8] = 64;
+    net_put_u16(ip + 6, dont_fragment ? 0x4000 : 0);
+    ip[8] = ttl;
     ip[9] = IPV4_PROTO_TCP;
     net_put_u32(ip + 12, src_ip);
     net_put_u32(ip + 16, dst_ip);
@@ -212,7 +214,9 @@ int net_send_tcp_socket(struct net_socket *socket, uint32_t seq, uint32_t ack,
         socket->next_hop = path.next_hop;
         return net_send_tcp_to_mac_on(socket->net_ns, path.ifindex, socket->dst_mac,
             socket->local_ip, socket->remote_ip, socket->local_port, socket->remote_port,
-            seq, ack, flags, payload, length);
+            seq, ack, flags, payload, length, (uint8_t)socket->ipv4_ttl,
+            socket->ipv4_mtu_discover == IP_PMTUDISC_DO ||
+            socket->ipv4_mtu_discover == IP_PMTUDISC_PROBE);
     }
     if (socket->remote_scope6 && socket->bound_ifindex && socket->remote_scope6 != socket->bound_ifindex)
         return -LINUX_EINVAL;
@@ -259,5 +263,5 @@ int net_send_tcp_to_mac(const uint8_t *mac, uint32_t source, uint32_t destinatio
     int result = net_ipv4_route_lookup(NULL, destination, source, 0, &path);
     if (result < 0) return result;
     return net_send_tcp_to_mac_on(NULL, path.ifindex, mac, source, destination, source_port,
-                                   destination_port, seq, ack, flags, data, length);
+                                   destination_port, seq, ack, flags, data, length, 64, false);
 }

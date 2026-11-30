@@ -4,10 +4,13 @@
 #include <reliefnt/net_device.h>
 #include <reliefnt/net_interface.h>
 #include <reliefnt/net_namespace.h>
+#include <reliefnt/net_nexthop.h>
 #include <reliefnt/random.h>
 #include "../../net/internal.h"
 #include <linux/errno.h>
 #include <linux/ipv6_route.h>
+#include <linux/rtnetlink.h>
+#include <linux/socket.h>
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,6 +39,8 @@ static uint32_t sent_ifindex[128];
 static unsigned sent_count, udp_count, raw_count;
 static uint32_t last_udp_ifindex, last_error_ifindex;
 static unsigned socket_error_count;
+static struct sock_extended_err last_extended_error;
+static struct sockaddr_storage last_error_offender;
 static uint8_t queued_frame[1536];
 static uint32_t queued_length;
 const uint8_t net_broadcast_mac[6]={255,255,255,255,255,255};
@@ -82,6 +87,19 @@ bool net_interface_is_up(struct net_namespace *ns, uint32_t index)
 { return ns ? index==1 && ns->loopback.up : index==1 || (net_interface_exists(NULL, index) && net_interface_up); }
 bool net_interface_is_ready(struct net_namespace *ns, uint32_t index)
 { return net_interface_is_up(ns, index) && (index==1 || netdev_is_ready(index)); }
+/** @brief This IPv6 fixture has no configured IPv4 interface state. */
+struct net_interface *net_interface_get(struct net_namespace *ns, uint32_t index)
+{ return ns && index == NET_IF_LOOPBACK ? &ns->loopback : NULL; }
+/** @brief The fixture clock drives real IPv6 maintenance without IPv4 leases. */
+void net_interface_ipv4_poll(struct net_namespace *ns) { (void)ns; }
+/** @brief Record scoped notifications while the real nexthop table updates IPv6. */
+void netlink_network_changed(struct net_namespace *ns) { last_change_ns = ns; }
+/** @brief Nexthop wire serialization is covered by the control fixture. */
+void netlink_nexthop_changed(struct net_namespace *ns, const struct net_nexthop *value, bool remove)
+{ (void)ns; (void)value; (void)remove; }
+/** @brief IPv4 route mutation is covered independently by the control fixture. */
+void net_ipv4_nexthop_changed(struct net_namespace *ns, uint32_t id, const struct net_nexthop *value)
+{ (void)ns; (void)id; (void)value; }
 bool net_device_registration_pending(void) { return false; }
 void net_device_retry_registration(void) { }
 /** @brief Allocate kernel fixture memory. @param size Requested bytes. @return Owned memory. */
@@ -121,6 +139,15 @@ void net_ipv6_socket_error(const uint8_t *p,uint32_t n,int e,uint32_t m)
 { (void)p;(void)n;(void)e;(void)m; }
 void net_ipv6_socket_error_on(struct net_namespace *ns,uint32_t i,const uint8_t *p,uint32_t n,int e,uint32_t m)
 { last_error_ns=ns;last_error_ifindex=i;++socket_error_count;net_ipv6_socket_error(p,n,e,m); }
+/** @brief Record detailed protocol metadata at the transport boundary. */
+void net_ipv6_socket_extended_error_on(struct net_namespace *ns, uint32_t index,
+    const uint8_t *packet, uint32_t length, const struct sock_extended_err *error,
+    const struct sockaddr_storage *offender)
+{
+    last_extended_error = *error;
+    last_error_offender = *offender;
+    net_ipv6_socket_error_on(ns, index, packet, length, (int)error->ee_errno, error->ee_info);
+}
 /** @brief Copy bytes. @param d Destination. @param s Source. @param n Length. */
 void net_memcpy(void *d,const void *s,uint32_t n) { memcpy(d,s,n); }
 /** @brief Clear bytes. @param d Destination. @param n Length. */
@@ -204,6 +231,52 @@ static uint32_t packet(uint8_t *out,const struct in6_addr *src,const struct in6_
 { memset(out,0,54+n);memcpy(out,nic_mac,6);out[6]=0x02;out[11]=1;net_put_u16(out+12,0x86dd);
   out[14]=0x60;net_put_u16(out+18,(uint16_t)n);out[20]=next;out[21]=hop;
   memcpy(out+22,src->s6_addr,16);memcpy(out+38,dst->s6_addr,16);memcpy(out+54,payload,n);return 54+n; }
+/** @brief Deliver real ICMPv6 errors and verify Linux errno and offender metadata.
+ * @param local Configured receiving address. @param peer Link-local reporting router. */
+static void test_icmp_error_metadata(const struct in6_addr *local, const struct in6_addr *peer)
+{
+    static const struct {
+        uint8_t type, code;
+        int error;
+    } cases[] = {
+        {1, 4, LINUX_ECONNREFUSED}, {1, 0, LINUX_ENETUNREACH},
+        {1, 1, LINUX_EACCES}, {1, 2, LINUX_EHOSTUNREACH},
+        {1, 3, LINUX_EHOSTUNREACH}, {1, 5, LINUX_EACCES},
+        {1, 6, LINUX_EACCES}, {1, 7, LINUX_EPROTO},
+        {2, 0, LINUX_EMSGSIZE}, {3, 0, LINUX_EHOSTUNREACH},
+        {3, 1, LINUX_EHOSTUNREACH}, {4, 2, LINUX_EPROTO}
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        uint8_t message[60] = {0}, frame[114];
+        message[0] = cases[i].type;
+        message[1] = cases[i].code;
+        uint32_t mtu = cases[i].type == 2 ? 1500 : 0;
+        net_put_u32(message + 4, mtu);
+        message[8] = 0x60;
+        net_put_u16(message + 12, 12);
+        message[14] = 17;
+        message[15] = 64;
+        memcpy(message + 16, local, 16);
+        memcpy(message + 32, peer, 16);
+        udp(message + 48, local, peer, 9000, (const uint8_t *)"dns!", 4);
+        net_put_u16(message + 2, net_ipv6_checksum(peer, local, 58, message, sizeof(message)));
+        uint32_t length = packet(frame, peer, local, 58, 64, message, sizeof(message));
+        unsigned before = socket_error_count;
+        net_ipv6_input_on(NULL, 2, frame, length);
+        assert(socket_error_count == before + 1 && !last_error_ns && last_error_ifindex == 2);
+        assert(last_extended_error.ee_errno == (uint32_t)cases[i].error);
+        assert(last_extended_error.ee_origin == SO_EE_ORIGIN_ICMP6);
+        assert(last_extended_error.ee_type == cases[i].type && last_extended_error.ee_code == cases[i].code);
+        assert(last_extended_error.ee_info == mtu && !last_extended_error.ee_data && !last_extended_error.ee_pad);
+        const struct sockaddr_in6 *offender = (const void *)&last_error_offender;
+        assert(offender->sin6_family == AF_INET6 && !offender->sin6_port && offender->sin6_scope_id == 2);
+        assert(!memcmp(&offender->sin6_addr, peer, sizeof(*peer)));
+        frame[56] ^= 1;
+        net_ipv6_input_on(NULL, 2, frame, length);
+        assert(socket_error_count == before + 1);
+    }
+    puts("PASS real IPv6 ICMP error errno, type/code, MTU, scoped offender and checksum rejection");
+}
 /** @brief Find the latest sent ICMPv6 message of a type. @param type ICMPv6 type.
  * @return Captured index or -1. */
 static int last_icmp(uint8_t type)
@@ -476,6 +549,132 @@ static void test_link_allocation_retry(void)
     second_nic=false;net_ipv6_detached_on(NULL, second_index);
 }
 
+/** @brief Check networkd address policy and route priority using the real IPv6 core. */
+static void test_networkd_route_policy(void)
+{
+    first_nic = true;
+    nic_ready = true;
+    fixture_interface_up = true;
+    net_ipv6_init();
+    sent_count = 0;
+    struct net_ipv6_address local = {
+        .address.s6_addr = {0x20,1,0x0d,0xb8,0,1,0,0,0,0,0,0,0,0,0,10},
+        .ifindex = 2, .prefix_length = 64, .route_metric = 4096,
+        .flags = NET_IPV6_ADDR_NODAD | NET_IPV6_ADDR_NOPREFIXROUTE | NET_IPV6_ADDR_MANAGETEMPADDR,
+        .preferred_until = UINT64_MAX, .valid_until = UINT64_MAX};
+    unsigned baseline = net_ipv6_routes(NULL, NULL, 0);
+    assert(!net_ipv6_address_update(NULL, &local, false));
+    assert(net_ipv6_routes(NULL, NULL, 0) == baseline);
+    local.flags &= ~NET_IPV6_ADDR_NOPREFIXROUTE;
+    assert(!net_ipv6_address_update(NULL, &local, false));
+    assert(net_ipv6_routes(NULL, NULL, 0) == baseline + 1);
+    struct net_ipv6_route snapshot[64];
+    unsigned count = net_ipv6_routes(NULL, snapshot, 64);
+    bool found = false;
+    for (unsigned i = 0; i < count; ++i)
+        if (snapshot[i].ifindex == 2 && snapshot[i].prefix_length == 64 &&
+            !memcmp(snapshot[i].destination.s6_addr, local.address.s6_addr, 8)) {
+            assert(snapshot[i].metric == 4096 && snapshot[i].protocol == RTPROT_KERNEL);
+            found = true;
+        }
+    assert(found);
+    local.flags |= NET_IPV6_ADDR_NOPREFIXROUTE;
+    assert(!net_ipv6_address_update(NULL, &local, false));
+    assert(net_ipv6_routes(NULL, NULL, 0) == baseline);
+    struct net_ipv6_address alternate = local;
+    alternate.address.s6_addr[15] = 11;
+    assert(!net_ipv6_address_update(NULL, &alternate, false));
+    struct net_ipv6_route low = {
+        .destination.s6_addr = {0x20,1,0x0d,0xb8,0,2}, .ifindex = 2,
+        .gateway.s6_addr = {0xfe,0x80,0,0,0,0,0,0,0,0,0,0,0,0,0,1},
+        .preferred_source = local.address, .prefix_length = 64, .metric = 200,
+        .preference = 3, .flags = RTF_UP | RTF_GATEWAY, .valid_until = UINT64_MAX};
+    struct in6_addr destination = low.destination;
+    destination.s6_addr[15] = 42;
+    assert(!net_ipv6_route_update(NULL, &low, false));
+    struct net_ipv6_path path;
+    assert(!net_ipv6_route(NULL, &destination, 0, NULL, &path));
+    assert(!memcmp(&path.source, &local.address, 16) && !memcmp(&path.next_hop, &low.gateway, 16));
+    struct net_ipv6_route high = low;
+    high.gateway.s6_addr[15] = 2;
+    high.preference = 1;
+    assert(!net_ipv6_route_update(NULL, &high, false));
+    assert(!net_ipv6_route(NULL, &destination, 0, NULL, &path));
+    assert(!memcmp(&path.next_hop, &high.gateway, 16));
+    struct net_ipv6_route priority = high;
+    priority.metric = 100;
+    priority.preferred_source = alternate.address;
+    priority.valid_until = now_ms + 1000;
+    assert(!net_ipv6_route_update(NULL, &priority, false));
+    assert(net_ipv6_routes(NULL, NULL, 0) == baseline + 3);
+    assert(!net_ipv6_route(NULL, &destination, 0, NULL, &path));
+    assert(!memcmp(&path.source, &alternate.address, 16));
+    now_ms += 1000;
+    net_ipv6_poll();
+    assert(net_ipv6_routes(NULL, NULL, 0) == baseline + 2);
+    assert(!net_ipv6_route(NULL, &destination, 0, NULL, &path));
+    assert(!memcmp(&path.source, &local.address, 16));
+    assert(!net_ipv6_route_update(NULL, &low, true));
+    struct net_ipv6_route appended = high;
+    appended.gateway.s6_addr[15] = 3;
+    assert(!net_ipv6_route_update(NULL, &appended, false));
+    assert(!net_ipv6_route(NULL, &destination, 0, NULL, &path));
+    assert(!memcmp(&path.next_hop, &high.gateway, 16));
+    net_ipv6_init();
+    puts("PASS real IPv6 address flags, prefix metric, preferred source, preference, expires and append order");
+}
+
+/** @brief Check namespace-owned nexthop replacement, dependent routes and failed creation. */
+static void test_networkd_nexthop_lifecycle(void)
+{
+    size_t baseline = live_allocations;
+    struct net_namespace *scopes[2];
+    for (unsigned i = 0; i < 2; ++i) {
+        assert(!net_namespace_create(NULL, &scopes[i]));
+        scopes[i]->loopback.up = true;
+        assert(!net_ipv6_link_changed_on(scopes[i], 1, true));
+    }
+    struct net_nexthop next = {.id = 42, .ifindex = 1, .family = AF_INET6,
+        .gateway.ipv6.s6_addr = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2}};
+    size_t before = live_allocations;
+    allocation_budget = 0;
+    assert(net_nexthop_update(scopes[0], &next, false, false, true) == -LINUX_ENOMEM);
+    assert(!net_nexthop_get(scopes[0], 42) && live_allocations == before);
+    allocation_budget = -1;
+    assert(!net_nexthop_update(scopes[0], &next, false, false, true));
+    assert(!net_nexthop_update(scopes[1], &next, false, false, true));
+    assert(!net_nexthop_get(NULL, 42));
+    struct net_ipv6_route route = {.destination.s6_addr = {0x20,1,0x0d,0xb8},
+        .prefix_length = 64, .ifindex = 1, .gateway = next.gateway.ipv6,
+        .nexthop_id = 42, .flags = RTF_UP | RTF_GATEWAY, .valid_until = UINT64_MAX};
+    assert(!net_ipv6_route_update(scopes[0], &route, false));
+    next.gateway.ipv6.s6_addr[15] = 3;
+    next.flags = RTNH_F_ONLINK;
+    allocation_budget = 0;
+    assert(!net_nexthop_update(scopes[0], &next, false, true, false));
+    allocation_budget = -1;
+    struct net_ipv6_route snapshot[4];
+    unsigned count = net_ipv6_routes(scopes[0], snapshot, 4);
+    bool found = false;
+    for (unsigned i = 0; i < count; ++i)
+        if (snapshot[i].nexthop_id == 42) {
+            assert(snapshot[i].onlink && !memcmp(&snapshot[i].gateway, &next.gateway.ipv6, 16));
+            found = true;
+        }
+    assert(found && net_nexthop_get(scopes[1], 42)->gateway.ipv6.s6_addr[15] == 2);
+    struct net_nexthop invalid = next;
+    invalid.ifindex = 2;
+    assert(net_nexthop_update(scopes[0], &invalid, false, true, false) == -LINUX_ENODEV);
+    assert(net_nexthop_get(scopes[0], 42)->ifindex == 1);
+    assert(!net_nexthop_update(scopes[0], &next, true, false, false));
+    assert(!net_nexthop_get(scopes[0], 42) && net_ipv6_routes(scopes[0], NULL, 0) == 1);
+    assert(net_nexthop_get(scopes[1], 42));
+    net_namespace_put(scopes[0]);
+    net_namespace_put(scopes[1]);
+    assert(live_allocations == baseline);
+    puts("PASS real nexthop isolation, atomic OOM, replacement, dependent-route deletion and final cleanup");
+}
+
 /** @brief Exercise independent IPv6 tables, deferred work and namespace retirement. */
 static void test_namespace_addresses(void)
 {
@@ -640,6 +839,7 @@ int main(void)
     for(uint32_t i=0;i<count && i<16;i++)if(entries[i].ifindex==2 && entries[i].address.s6_addr[0]==0xfe){
         assert(!(entries[i].flags & NET_IPV6_ADDR_TENTATIVE));local=entries[i].address;found=true;break;}
     assert(found && net_ipv6_route(NULL, &peer,2,NULL,&path)==0);
+    test_icmp_error_metadata(&local, &peer);
     udp(msg,&local,&peer,9000,hello,5);unsigned before=sent_count;
     assert(net_ipv6_output(NULL, &path,17,msg,13,64,0,false,false)==13);
     assert(sent_count>before && last_icmp(135)>=0);
@@ -839,6 +1039,8 @@ int main(void)
     test_many_interfaces();
     test_link_allocation_retry();
     test_namespace_addresses();
+    test_networkd_route_policy();
+    test_networkd_nexthop_lifecycle();
     puts("PASS IPv6 protocol: loopback, DAD/NDP, checksums, fragments, RA/SLAAC, MLD and timer pump");
 #endif
     return 0;

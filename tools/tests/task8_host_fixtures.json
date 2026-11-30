@@ -1550,6 +1550,7 @@
         "net/namespace/namespace.c",
         "net/ipv6/state.c",
         "kernel/sched/user_namespace.c",
+        "net/socket/filter.c",
         "-o",
         "{tmp}/packet-user-candidate-1"
       ]
@@ -2247,6 +2248,8 @@
         "tools/tests/task8_host_stubs/inet_available_unreached.c",
         "tools/tests/task8_host_stubs/device_page_unreached.c",
         "kernel/sched/user_namespace.c",
+        "net/namespace/namespace.c",
+        "net/ipv6/state.c",
         "-o",
         "{tmp}/socket-receive-collector-green-2"
       ]
@@ -2429,6 +2432,34 @@
     ],
     "run": [
       "{tmp}/timerfd-user-green-1"
+    ]
+  },
+  {
+    "name": "timerfd-clock",
+    "commands": [
+      [
+        "clang",
+        "-std=c11",
+        "-O1",
+        "-g",
+        "-DCONFIG_SWAP=1",
+        "-fsanitize=address,undefined",
+        "-fno-sanitize-recover=all",
+        "-fno-pie",
+        "-no-pie",
+        "-ffunction-sections",
+        "-fdata-sections",
+        "-Wl,--gc-sections",
+        "-Iinclude",
+        "-Iinclude/uapi",
+        "tools/tests/task8_timerfd_clock_test.c",
+        "tools/tests/task8_host_stubs/unscoped_lookup.c",
+        "-o",
+        "{tmp}/timerfd-clock"
+      ]
+    ],
+    "run": [
+      "{tmp}/timerfd-clock"
     ]
   },
   {
@@ -4331,6 +4362,8 @@
         "tools/tests/task8_host_stubs/device_page_unreached.c",
         "kernel/device/mapping.c",
         "kernel/sched/user_namespace.c",
+        "net/namespace/namespace.c",
+        "net/ipv6/state.c",
         "-o",
         "{tmp}/fix1-device-socket"
       ]
@@ -4602,6 +4635,7 @@
         "kernel/sched/user_namespace.c",
         "net/namespace/namespace.c",
         "net/ipv6/state.c",
+        "net/socket/filter.c",
         "-o",
         "{tmp}/fix1-inet-packet-probe"
       ]

@@ -67,8 +67,6 @@ __attribute__((noreturn)) void task_file_put(void) { __builtin_trap(); }
 /** @brief Trap an unrelated branch. */
 __attribute__((noreturn)) void task_file_reference(void) { __builtin_trap(); }
 /** @brief Trap an unrelated branch. */
-__attribute__((noreturn)) void task_lookup_user_bytes(void) { __builtin_trap(); }
-/** @brief Trap an unrelated branch. */
 __attribute__((noreturn)) void task_packet_address_size(void) { __builtin_trap(); }
 /** @brief Trap an unrelated branch. */
 __attribute__((noreturn)) void task_pty_export_fd(void) { __builtin_trap(); }
@@ -95,3 +93,7 @@ __attribute__((noreturn)) void task_packet_recv_ex(void) { __builtin_trap(); }
 __attribute__((noreturn)) void task_udp_recv_ex(void) { __builtin_trap(); }
 __attribute__((noreturn)) void task_netlink_cancel_wait(void) { __builtin_trap(); }
 __attribute__((noreturn)) void syscall_netlink(void) { __builtin_trap(); }
+/** @brief Trap UDP ancillary sending in the TCP-only syscall fixture. */
+__attribute__((noreturn)) void task_udp_send_ex(void) { __builtin_trap(); }
+/** @brief Trap UDP scope lookup in the TCP-only syscall fixture. */
+__attribute__((noreturn)) void task_udp_namespace(void) { __builtin_trap(); }

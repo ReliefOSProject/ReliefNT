@@ -4,6 +4,7 @@
 #include <string.h>
 #include <reliefnt/net_namespace.h>
 #include <reliefnt/user_namespace.h>
+#include <linux/filter.h>
 #include "../../net/socket/packet.c"
 #include "../../net/interface/socket.c"
 static struct task current;
@@ -13,6 +14,7 @@ static uint32_t sent_length;
 static unsigned allocations;
 static int allocation_fail_after = -1;
 static bool fail_fd;
+static int64_t realtime_seconds = 123;
 struct task *sched_current_task(void) { return &current; }
 void *kernel_malloc(size_t n)
 {
@@ -33,6 +35,8 @@ struct task_file *task_file_for_fd(struct task *t, int fd)
 bool user_range_ok(uint64_t p, uint64_t n) { return p >= 4096 && n < 65536; }
 bool user_range_writable(uint64_t p, uint64_t n) { return user_range_ok(p,n); }
 uint64_t time_ticks(void) { return 1; }
+int time_clock_get(int clock, struct linux_timespec *value)
+{ assert(clock == LINUX_CLOCK_REALTIME); *value = (struct linux_timespec){realtime_seconds, 456789000}; return 0; }
 void sched_sleep_current_until(uint64_t deadline) { (void)deadline; }
 void net_poll_packets(void) {}
 void kernel_poll_readiness_notify(void) {}
@@ -196,8 +200,154 @@ static void test_packet_creating_network(int family)
     puts("PASS IPv4 raw/AF_PACKET creating-net ingress, OFD device scope, detach and queued release");
 }
 
+/** @brief Exercise the LLDP socket's zero-protocol bind and multicast setup. */
+static void test_lldp_socket(void)
+{
+    struct task saved = current;
+    current.cap_effective = 1ULL << CAP_NET_RAW;
+    assert(syscall_packet(__NR_socket, AF_PACKET, SOCK_RAW | SOCK_NONBLOCK,
+                          __builtin_bswap16(0x88cc), 0, 0, 0) == 3);
+    struct sockaddr_ll address = {.sll_family = AF_PACKET, .sll_ifindex = 2};
+    assert(!syscall_packet(__NR_bind, 3, (uintptr_t)&address, sizeof(address), 0, 0, 0));
+    assert(packet_of(&description)->protocol == __builtin_bswap16(0x88cc));
+    struct sock_filter code[] = {
+        BPF_STMT(BPF_LD | BPF_H | BPF_ABS, 12),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x88cc, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, 24),
+        BPF_STMT(BPF_RET | BPF_K, 0),
+    };
+    struct sock_fprog filter = {.len = 4, .filter = code};
+    assert(!syscall_packet(__NR_setsockopt, 3, SOL_SOCKET, SO_ATTACH_FILTER,
+                          (uintptr_t)&filter, sizeof(filter), 0));
+    struct packet_mreq group = {.mr_ifindex = 2, .mr_type = PACKET_MR_MULTICAST,
+        .mr_alen = 6, .mr_address = {1, 0x80, 0xc2, 0, 0, 0x0e}};
+    uint8_t frame[32] = {1, 0x80, 0xc2, 0, 0, 0x0e};
+    frame[12] = 0x88;
+    frame[13] = 0xcc;
+    net_packet_input_on(NULL, 2, frame, sizeof(frame));
+    assert(!task_packet_available(&description));
+    allocation_fail_after = 0;
+    assert(syscall_packet(__NR_setsockopt, 3, SOL_PACKET, PACKET_ADD_MEMBERSHIP,
+                          (uintptr_t)&group, sizeof(group), 0) == -LINUX_ENOBUFS);
+    allocation_fail_after = -1;
+    assert(!packet_of(&description)->memberships);
+    group.mr_ifindex = 9;
+    assert(syscall_packet(__NR_setsockopt, 3, SOL_PACKET, PACKET_ADD_MEMBERSHIP,
+                          (uintptr_t)&group, sizeof(group), 0) == -LINUX_ENODEV);
+    group.mr_ifindex = 2;
+    group.mr_alen = 5;
+    assert(syscall_packet(__NR_setsockopt, 3, SOL_PACKET, PACKET_ADD_MEMBERSHIP,
+                          (uintptr_t)&group, sizeof(group), 0) == -LINUX_EINVAL);
+    group.mr_alen = 6;
+    for (unsigned i = 0; i < 2; ++i)
+        assert(!syscall_packet(__NR_setsockopt, 3, SOL_PACKET, PACKET_ADD_MEMBERSHIP,
+                              (uintptr_t)&group, sizeof(group), 0));
+    assert(packet_of(&description)->memberships->references == 2);
+    allocation_fail_after = 0;
+    assert(syscall_packet(__NR_setsockopt, 3, SOL_SOCKET, SO_ATTACH_FILTER,
+                          (uintptr_t)&filter, sizeof(filter), 0) == -LINUX_ENOMEM);
+    allocation_fail_after = -1;
+    code[3].code = 0xffff;
+    assert(syscall_packet(__NR_setsockopt, 3, SOL_SOCKET, SO_ATTACH_FILTER,
+                          (uintptr_t)&filter, sizeof(filter), 0) == -LINUX_EINVAL);
+    net_packet_input_on(NULL, 3, frame, sizeof(frame));
+    frame[5] = 3;
+    net_packet_input_on(NULL, 2, frame, sizeof(frame));
+    assert(!task_packet_available(&description));
+    frame[5] = 0x0e;
+    net_packet_input_on(NULL, 2, frame, sizeof(frame));
+    assert(task_packet_available(&description) == 24);
+    uint8_t received[32];
+    assert(task_packet_recv(&description, received, sizeof(received), 0, 0, 0) == 24);
+    assert(!memcmp(frame, received, 24));
+    struct task_file subscriber = description;
+    assert(syscall_packet(__NR_socket, AF_PACKET, SOCK_RAW | SOCK_NONBLOCK,
+                          __builtin_bswap16(3), 0, 0, 0) == 3);
+    struct task_file observer = description;
+    description = subscriber;
+    assert(!syscall_packet(__NR_setsockopt, 3, SOL_PACKET, PACKET_DROP_MEMBERSHIP,
+                          (uintptr_t)&group, sizeof(group), 0));
+    net_packet_input_on(NULL, 2, frame, sizeof(frame));
+    assert(task_packet_recv(&description, received, sizeof(received), 0, 0, 0) == 24);
+    assert(task_packet_recv(&observer, received, sizeof(received), 0, 0, 0) == 32);
+    assert(!syscall_packet(__NR_setsockopt, 3, SOL_PACKET, PACKET_DROP_MEMBERSHIP,
+                          (uintptr_t)&group, sizeof(group), 0));
+    assert(!syscall_packet(__NR_setsockopt, 3, SOL_PACKET, PACKET_DROP_MEMBERSHIP,
+                          (uintptr_t)&group, sizeof(group), 0));
+    net_packet_input_on(NULL, 2, frame, sizeof(frame));
+    assert(!task_packet_available(&observer) && !task_packet_available(&description));
+    assert(!syscall_packet(__NR_setsockopt, 3, SOL_PACKET, PACKET_ADD_MEMBERSHIP,
+                          (uintptr_t)&group, sizeof(group), 0));
+    task_packet_release(&description);
+    net_packet_input_on(NULL, 2, frame, sizeof(frame));
+    assert(!task_packet_available(&observer));
+    task_packet_release(&observer);
+    assert(!allocations);
+    current = saved;
+    puts("PASS LLDP zero-protocol bind, classic BPF and multicast socket initialization");
+}
+
+/** @brief Verify packet timestamp/auxdata snapshots, truncation and detach cleanup. */
+static void test_packet_metadata(void)
+{
+    struct task saved = current;
+    current.cap_effective = 1ULL << CAP_NET_RAW;
+    for (unsigned raw = 0; raw < 2; ++raw) {
+        assert(syscall_packet(__NR_socket, AF_PACKET, (raw ? SOCK_RAW : SOCK_DGRAM) | SOCK_NONBLOCK,
+                              __builtin_bswap16(0x0800), 0, 0, 0) == 3);
+        int enabled = 1;
+        int priority = 7;
+        assert(!syscall_packet(__NR_setsockopt, 3, SOL_SOCKET, SO_PRIORITY,
+                              (uintptr_t)&priority, sizeof(priority), 0));
+        current.cap_effective = 0;
+        priority = 8;
+        assert(syscall_packet(__NR_setsockopt, 3, SOL_SOCKET, SO_PRIORITY,
+                              (uintptr_t)&priority, sizeof(priority), 0) == -LINUX_EPERM);
+        assert(packet_of(&description)->priority == 7);
+        current.cap_effective = 1ULL << CAP_NET_RAW;
+        assert(!syscall_packet(__NR_setsockopt, 3, SOL_SOCKET, SO_TIMESTAMP_NEW,
+                              (uintptr_t)&enabled, sizeof(enabled), 0));
+        assert(!syscall_packet(__NR_setsockopt, 3, SOL_PACKET, PACKET_AUXDATA,
+                              (uintptr_t)&enabled, sizeof(enabled), 0));
+        int queried = 0;
+        uint32_t length = sizeof(queried);
+        assert(!syscall_packet(__NR_getsockopt, 3, SOL_PACKET, PACKET_AUXDATA,
+                              (uintptr_t)&queried, (uintptr_t)&length, 0));
+        assert(queried == 1 && length == sizeof(queried));
+        uint8_t frame[42] = {255, 255, 255, 255, 255, 255};
+        frame[12] = 8;
+        realtime_seconds = 123;
+        net_packet_input_on(NULL, 2, frame, sizeof(frame));
+        realtime_seconds = 321;
+        struct net_udp_rx_info info = {0};
+        uint8_t received[16];
+        for (unsigned peek = 0; peek < 2; ++peek) {
+            assert(task_packet_recv_ex(&description, received, sizeof(received),
+                MSG_TRUNC | (peek ? 0 : MSG_PEEK), NULL, NULL, &info) == (raw ? 42 : 28));
+            assert(info.timestamp_option == SO_TIMESTAMP_NEW && info.timestamp.tv_sec == 123 &&
+                   info.timestamp.tv_usec == 456789);
+            assert(info.packet_auxdata && info.auxdata.tp_status == TP_STATUS_USER);
+            assert(info.auxdata.tp_len == (raw ? 42u : 28u) && info.auxdata.tp_snaplen == info.auxdata.tp_len);
+            assert(info.auxdata.tp_mac == 0 && info.auxdata.tp_net == (raw ? 14 : 0));
+        }
+        struct packet_mreq group = {.mr_ifindex = 2, .mr_type = PACKET_MR_MULTICAST,
+            .mr_alen = 6, .mr_address = {1, 0x80, 0xc2, 0, 0, 0x0e}};
+        assert(!syscall_packet(__NR_setsockopt, 3, SOL_PACKET, PACKET_ADD_MEMBERSHIP,
+                              (uintptr_t)&group, sizeof(group), 0));
+        net_packet_device_detached(2);
+        assert(!packet_of(&description)->memberships);
+        task_packet_release(&description);
+    }
+    realtime_seconds = 123;
+    current = saved;
+    assert(!allocations);
+    puts("PASS RAW/DGRAM receive timestamp, PEEK, packet auxdata and detach cleanup");
+}
+
 int main(void)
 {
+    test_lldp_socket();
+    test_packet_metadata();
     test_packet_namespace_owner();
     test_packet_creating_network(AF_INET);
     test_packet_creating_network(AF_PACKET);

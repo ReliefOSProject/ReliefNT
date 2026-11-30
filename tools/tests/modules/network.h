@@ -6,6 +6,7 @@
 #include "../../../net/interface/config.c"
 #include "../../../net/interface/state.c"
 #include "../../../net/interface/routes.c"
+#include "../../../net/interface/nexthop.c"
 #include "../../../net/interface/ioctl.c"
 #include "../../../net/interface/socket.c"
 #include "../../../net/ipv4/core.c"
