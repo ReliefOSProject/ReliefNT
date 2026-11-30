@@ -339,6 +339,12 @@ int storage_ext4_journal_commit(struct storage_volume *v,bool wait)
     ret=storage_ext4_device_flush(v); if (ret<0) return ej_fail(v,ret);
     j->head=ej_next(j,pos); j->committed=true; ++v->ext4.journal_commits; return 0;
 }
+/**
+ * @brief Flush committed metadata and retire only the stale superblock cache.
+ * @param v Live ext-family volume under storage execution ownership.
+ * @return Zero or the journal/transport error. Successful checkpointing keeps
+ * coherent data and metadata blocks cached; flush ordering is unchanged.
+ */
 int storage_ext4_journal_checkpoint(struct storage_volume *v)
 {
     if (!v) return -RELIEFOS_EINVAL;
@@ -354,8 +360,9 @@ int storage_ext4_journal_checkpoint(struct storage_volume *v)
     ret=storage_ext4_device_flush(v); if (ret<0) return ej_fail(v,ret);
     ret=ej_recover_flag(v,false); if (ret<0) return ej_fail(v,ret);
     for (uint32_t i=0;i<j->count;i++) storage_ext4_cache_finish(v,j->images[i].block,j->images[i].after);
-    /* The superblock cache must reflect the final clean recovery bit. */
-    storage_ext4_cache_invalidate(v);
+    /* Home images may still contain RECOVER. Invalidate the block covering
+     * the just-cleared 1024-byte superblock, not unrelated clean blocks. */
+    storage_ext4_cache_invalidate_write(v,NULL,v->ext_start_lba+2,2);
     ++j->sequence; j->start=0; j->count=0; j->committed=false; return 0;
 }
 

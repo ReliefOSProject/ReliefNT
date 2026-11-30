@@ -380,6 +380,9 @@ static struct block_device_registration retirement_registration={
  * all disk-format, journal, cache and metadata code remains production code. */
 static bool metadata_async_read_probe;
 static unsigned metadata_commit_reads,metadata_resumable_reads;
+/* With a virtio-style resumable read, journal loading must not fall back to read-only. */
+static bool mount_journal_read_probe;
+static unsigned mount_journal_reads;
 static bool access_stat_failure;
 static unsigned access_stat_failures;
 int __real_storage_inode_stat(const struct storage_node *node,struct linux_stat_abi *value);
@@ -394,6 +397,10 @@ int __wrap_storage_read_device(const struct storage_volume *volume,uint64_t lba,
     if(metadata_async_read_probe) {
         ++metadata_commit_reads;
         if(storage_async_can_yield()){++metadata_resumable_reads;return -EAGAIN;}
+    }
+    if(mount_journal_read_probe && volume->ext4.journal) {
+        ++mount_journal_reads;
+        if(storage_async_can_yield())return -EAGAIN;
     }
     return __real_storage_read_device(volume,lba,count,buffer);
 }
@@ -2781,7 +2788,18 @@ static void runtime_block_mount_api(const uint8_t *bytes, uint32_t sectors, cons
     test_fail_heap_after=0;
     assert(scoped_mount_call(&ns,&actor,__NR_fsconfig,context,6,0,0,0)==-ENOMEM);
     test_fail_heap_after=-1;
+    bool journaled=!strcmp(type,"ext4");
+    if(journaled) {
+        mount_journal_read_probe=true;
+        mount_journal_reads=0;
+        storage_set_io_async_context(true);
+    }
     assert(!scoped_mount_call(&ns,&actor,__NR_fsconfig,context,6,0,0,0));
+    if(journaled) {
+        assert(mount_journal_reads && storage_async_can_yield());
+        mount_journal_read_probe=false;
+        storage_set_io_async_context(false);
+    }
     sched_task_limits(&actor)->nofile.rlim_cur=0;
     assert(scoped_mount_call(&ns,&actor,__NR_fsmount,context,0,0,0,0)==-EMFILE);
     sched_task_limits(&actor)->nofile.rlim_cur=32;
@@ -2791,6 +2809,11 @@ static void runtime_block_mount_api(const uint8_t *bytes, uint32_t sectors, cons
     struct linux_statfs_abi status;
     assert(!vfs_path_statfs(&file->path_ref,&status) && (status.f_flags&LINUX_ST_RDONLY));
     assert(!strcmp(file->path_ref.mount->source,"/disk"));
+    if(journaled) {
+        const struct storage_volume *mounted=vfs_path_context(&file->path_ref);
+        assert(mounted && !mounted->read_only_reason && mounted->ext4.journal);
+        puts("PASS ext4 fsconfig: no false journal corruption under resumable transport");
+    }
     if(!strcmp(type,"vfat") || !strcmp(type,"exfat")) {
         struct reliefos_permissions permissions;
         assert(!vfs_path_permissions(&file->path_ref,&permissions,false) && permissions.uid==42);

@@ -216,7 +216,15 @@ int main(int argc,char **argv)
     assert(storage_ext4_alloc_blocks(&volume,target+16,3,&allocated_first,&allocated_count)==0);
     assert(storage_ext4_free_blocks(&volume,allocated_first,allocated_count)==0);
     assert(storage_ext4_journal_commit(&volume,true)==0);
+    /* The data block is not part of the allocation transaction. Checkpoint
+     * must preserve its cache hit but not the superblock's stale RECOVER bit. */
+    assert(storage_ext4_cache_read(&volume,target,next)==0 && !memcmp(old,next,bs));
     assert(storage_ext4_journal_checkpoint(&volume)==0);
+    uint64_t read_before=reads;
+    assert(storage_ext4_cache_read(&volume,target,next)==0 && !memcmp(old,next,bs));
+    assert(reads==read_before);
+    assert(storage_ext4_cache_read(&volume,1024/bs,next)==0);
+    assert(!(ext4_get_le32(next+1024%bs+96)&4));
     assert(volume.ext4.super_view.free_blocks_count==free_before);
     char clean[4096]; assert(snprintf(clean,sizeof(clean),"%s.clean",argv[4])<(int)sizeof(clean));
     save(clean);
