@@ -56,6 +56,8 @@ int kernel_signal_queue_task(struct task *task,int signal_number)
 #include "../../fs/operations.h"
 #include "cluster_provider_trace.h"
 
+static void runtime_block_mount_api(const uint8_t *bytes, uint32_t sectors, const char *type);
+
 /** @brief Model the absent audio registry in this filesystem-only fixture.
  * @param token Unmodelled card identity.
  * @return ENODEV; no card discovery or audio I/O is part of this fixture.
@@ -1956,6 +1958,7 @@ static void cluster_filesystem(const char *input,const char *output,bool extende
     uint8_t *image=calloc(1,(size_t)bytes+512);assert(image);
     test_memory_bind(volume,image,(uint64_t)bytes+512);
     assert(fread(test_memory_bytes(volume)+512,1,(size_t)bytes,file)==(size_t)bytes && !fclose(file));
+    runtime_block_mount_api(image+512, (uint32_t)((uint64_t)bytes/512), extended ? "exfat" : "vfat");
     if(!extended)readonly_fat_mounts(image+512,(uint32_t)((uint64_t)bytes/512));
     g_active_volume=volume;assert(!(extended ? exfat_mount() : fat32_mount()));
     volume->fs_ops=extended ? &storage_exfat_ops : &storage_fat_ops;
@@ -2238,6 +2241,8 @@ static void ext_family(const char *input,const char *output)
 {
     load_volume(input,0);
     struct storage_volume *volume=&g_volumes[0];
+    runtime_block_mount_api(test_memory_bytes(volume), (uint32_t)(test_memory_length(volume)/512),
+        volume->filesystem==STORAGE_FILESYSTEM_EXT4 ? "ext4" : "ext2");
     assert(!storage_ext4_ops.mkdir(volume,"/kept"));
     struct storage_node created;
     assert(!storage_ext4_ops.create(volume,"/kept/file",0100644,1000,1000,&created));
@@ -2721,6 +2726,89 @@ static int64_t scoped_mount_call(struct vfs_namespace *ns,struct task *task,uint
     int64_t rc=syscall_mount_control(ns,task,number,a0,a1,a2,a3,a4);
     if(rc!=-EAGAIN)task_lookup_scope_cancel(task);
     return rc;
+}
+
+/** @brief Mount a real registered read-only block image through fsopen and move_mount.
+ * @param bytes Borrowed native filesystem image. @param sectors Image size in sectors.
+ * @param type Registered filesystem name. All descriptors, devices and mounts retire.
+ */
+static void runtime_block_mount_api(const uint8_t *bytes, uint32_t sectors, const char *type)
+{
+    static const struct block_device_operations operations={.read=readonly_fat_read};
+    struct readonly_fat_image image={.bytes=bytes,.sectors=sectors};
+    struct block_device_registration device={.info={.device=block_device_allocate_number(false),
+        .blocks=sectors,.block_size=512,.max_blocks=128,.flags=BLOCK_DEVICE_READ_ONLY,
+        .transport=BLOCK_TRANSPORT_USB},.operations=&operations,.context=&image};
+    assert(!register_block_device(&device));
+    uint32_t disk=readonly_disk_slot(device.info.device);
+    struct vfs_mount *mount=NULL;
+    struct vfs_namespace ns={0};
+    struct vfs_path root={0},node={0};
+    assert(!storage_new_tmpfs_mount("none",0,"",0,0,&mount));
+    assert(!vfs_namespace_init(&ns,mount));vfs_mount_put(mount);
+    assert(!vfs_namespace_root(&ns,&root));
+    struct reliefos_permissions mode={0755,0,0};
+    assert(!vfs_path_create_node(&root,"target",LINUX_S_IFDIR,&mode,NULL,&node));vfs_path_put(&node);
+    assert(!vfs_path_create_device(&root,"source",LINUX_S_IFBLK,&mode,
+        storage_block_rdev(STORAGE_BLOCK_VOLUME_ID(disk,-1)),&node));vfs_path_put(&node);
+    assert(!vfs_path_create_node(&root,"disk",LINUX_S_IFLNK,&mode,"source",&node));vfs_path_put(&node);
+    assert(!vfs_path_create_device(&root,"character",LINUX_S_IFCHR,&mode,0x103,&node));vfs_path_put(&node);
+    struct {
+        char type[16],source[8],device[16],ro[4],rw[4],uid[4],value[8],unknown[16],empty[1],target[16];
+    } user={"","source","/disk","ro","rw","uid","42","unknown","","/target"};
+    strcpy(user.type,type);
+    struct task actor={.pid=913,.cap_effective=1ULL<<CAP_SYS_ADMIN};
+    sched_task_limits(&actor)->nofile.rlim_cur=32;
+    vfs_path_get(&root,&actor.fs_paths.root);vfs_path_get(&root,&actor.fs_paths.cwd);
+    lookup_user_base=(uintptr_t)&user;lookup_user_bytes=sizeof(user);
+    sched_task_limits(&actor)->nofile.rlim_cur=0;
+    assert(scoped_mount_call(&ns,&actor,__NR_fsopen,(uintptr_t)user.type,0,0,0,0)==-EMFILE);
+    sched_task_limits(&actor)->nofile.rlim_cur=32;
+    int context=scoped_mount_call(&ns,&actor,__NR_fsopen,(uintptr_t)user.type,1,0,0,0);
+    assert(context>=0);
+    assert(scoped_mount_call(&ns,&actor,__NR_fsconfig,context,6,0,0,0)==-EINVAL);
+    assert(!scoped_mount_call(&ns,&actor,__NR_fsconfig,context,1,(uintptr_t)user.source,(uintptr_t)user.device,0));
+    assert(scoped_mount_call(&ns,&actor,__NR_fsconfig,context,1,
+        (uintptr_t)user.source,(uintptr_t)user.device,0)==-EINVAL);
+    assert(scoped_mount_call(&ns,&actor,__NR_fsconfig,context,0,(uintptr_t)user.unknown,0,0)==-EINVAL);
+    if(!strcmp(type,"vfat") || !strcmp(type,"exfat"))
+        assert(!scoped_mount_call(&ns,&actor,__NR_fsconfig,context,1,(uintptr_t)user.uid,(uintptr_t)user.value,0));
+    /* A read-only transport rejects rw; the same context can then be retried ro. */
+    assert(scoped_mount_call(&ns,&actor,__NR_fsconfig,context,6,0,0,0)==-EROFS);
+    assert(!scoped_mount_call(&ns,&actor,__NR_fsconfig,context,0,(uintptr_t)user.ro,0,0));
+    test_fail_heap_after=0;
+    assert(scoped_mount_call(&ns,&actor,__NR_fsconfig,context,6,0,0,0)==-ENOMEM);
+    test_fail_heap_after=-1;
+    assert(!scoped_mount_call(&ns,&actor,__NR_fsconfig,context,6,0,0,0));
+    sched_task_limits(&actor)->nofile.rlim_cur=0;
+    assert(scoped_mount_call(&ns,&actor,__NR_fsmount,context,0,0,0,0)==-EMFILE);
+    sched_task_limits(&actor)->nofile.rlim_cur=32;
+    int fd=scoped_mount_call(&ns,&actor,__NR_fsmount,context,1,0,0,0);
+    assert(fd>=0);
+    struct task_file *file=task_file_for_fd(&actor,fd);
+    struct linux_statfs_abi status;
+    assert(!vfs_path_statfs(&file->path_ref,&status) && (status.f_flags&LINUX_ST_RDONLY));
+    assert(!strcmp(file->path_ref.mount->source,"/disk"));
+    if(!strcmp(type,"vfat") || !strcmp(type,"exfat")) {
+        struct reliefos_permissions permissions;
+        assert(!vfs_path_permissions(&file->path_ref,&permissions,false) && permissions.uid==42);
+    }
+    assert(!scoped_mount_call(&ns,&actor,__NR_move_mount,fd,(uintptr_t)user.empty,
+        (uint32_t)LINUX_AT_FDCWD,(uintptr_t)user.target,4));
+    task_discard_file_fd(&actor,context);task_discard_file_fd(&actor,fd);
+    assert(!scoped_mount_call(&ns,&actor,LINUX_SYS_UMOUNT2,(uintptr_t)user.target,0,0,0,0));
+    context=scoped_mount_call(&ns,&actor,__NR_fsopen,(uintptr_t)user.type,0,0,0,0);
+    assert(context>=0);
+    strcpy(user.device,"/character");
+    assert(!scoped_mount_call(&ns,&actor,__NR_fsconfig,context,1,(uintptr_t)user.source,(uintptr_t)user.device,0));
+    assert(scoped_mount_call(&ns,&actor,__NR_fsconfig,context,6,0,0,0)==-ENOTBLK);
+    task_discard_file_fd(&actor,context);
+    lookup_user_base=lookup_user_bytes=0;
+    sched_task_fs_release(&actor);vfs_path_put(&root);
+    assert(!vfs_namespace_destroy(&ns));
+    while(vfs_reclaim_pending())vfs_reclaim_mounts(UINT32_MAX);
+    assert(!unregister_block_device(&device));
+    printf("PASS %s filesystem context: real block source, symlink, options, readonly, retries and lifetime\n",type);
 }
 
 /** @brief Check graph-owner authority through real mount syscall entry points.

@@ -453,6 +453,8 @@ int main(void)
            node.first_cluster == (uint32_t)last_user_pty);
     assert(pty_lookup_path("/dev/pts/33", &node) == 0 &&
            node.first_cluster == (uint32_t)last_user_pty);
+    /* vconsole-setup selects Unicode before the console keymap is loaded. */
+    assert(pty_vt_set_keyboard_mode(1, K_UNICODE) == 0);
     pty_console_key_event(29, 1); /* Ctrl */
     pty_console_key_event(56, 1); /* Alt */
     pty_console_key_event(60, 1); /* F2 */

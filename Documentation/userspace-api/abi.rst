@@ -261,6 +261,15 @@ inode 引用释放且相关缓存回收后，设备号才能重用。
 
 sysfs 已公开的 block、PCI 和 DRM 设备 ``uevent`` 控制由 kernel UID 0 所有，模式为 0644，权限检查沿用现有 DAC 与 kernel UID 语义。支持 ``O_TRUNC`` 的零长度截断，截断本身不发布事件。写入直接提交事件，action 与可选 UUID 的格式同网络 ``uevent``，见 :doc:`ipv6`。非法输入、只读挂载或权限检查失败均不发布事件。
 
+已注册的块文件系统也支持 ``fsopen``、``fsconfig``、``fsmount`` 和 ``move_mount``。
+上下文持有文件系统提供者引用，CREATE 要求初始用户空间的 ``CAP_SYS_ADMIN``。
+``source`` 必须为非空设备路径，在 CREATE 时按调用者的实际 root、cwd 和目录搜索权限
+解析并跟随符号链接；非块设备返回 ``ENOTBLK``。支持 ``ro``、``rw``，vfat/exfat
+接受既有 ``uid``、``gid``、``umask``、``fmask`` 和 ``dmask`` 参数，ext3 接受
+``data=ordered``。只读设备拒绝可写创建，调用者可在同一上下文设置 ``ro`` 后重试。
+创建或描述符安装失败保留配置，释放所有候选挂载；``fsmount`` 的独立挂载属性继续
+受共享后端只读状态约束。最后一个上下文引用关闭时释放提供者引用。
+
 tmpfs、proc 和 sysfs 上下文均接受 ``FSCONFIG_SET_STRING`` 的 ``source`` 参数。其值
 最多为 255 字节，可为空并可包含逗号，未设置时来源显示为 ``none``。同一配置
 阶段重复设置返回 ``EINVAL``。成功创建后到 ``fsmount`` 成功前，设置参数返回

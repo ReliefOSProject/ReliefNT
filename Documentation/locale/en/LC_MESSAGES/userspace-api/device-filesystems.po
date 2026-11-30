@@ -371,3 +371,6 @@ msgstr ""
 
 msgid "可写控制文件在打开时检查其精确 inode 的权限，成功打开的描述符保留写入授权。 随后更改权限或调用者凭据不撤销该描述符的授权；重新打开及直接路径写入检查 当时的权限。非法配额命令返回 ``EINVAL`` 并保留原上限，只读挂载返回 ``EROFS``。"
 msgstr "Opening a writable control checks permissions on its exact inode; a successful descriptor retains its write authorization. Later mode or caller credential changes preserve that authorization. New opens and direct path writes check the permissions at the time of the operation. Invalid quota commands return ``EINVAL`` and preserve the existing limit; read-only mounts return ``EROFS``."
+
+msgid "文本虚拟终端的 ``K_XLATE`` 和 ``K_UNICODE`` 键盘模式均支持 ``Ctrl+Alt+F1`` 至 ``Ctrl+Alt+F6`` 切换，遵循既有终端交接流程。Unicode 模式保留 UTF-8 输入。"
+msgstr "Text virtual terminals support switching with ``Ctrl+Alt+F1`` through ``Ctrl+Alt+F6`` in both ``K_XLATE`` and ``K_UNICODE`` keyboard modes, using the existing terminal handoff protocol. Unicode mode preserves UTF-8 input."

@@ -158,8 +158,9 @@ static void console_update_modifier(uint32_t held, uint8_t pressed)
  * @param pressed Non-zero for a make code, zero for a break code.
  * @return Nothing.
  *
- * Keyboard translation is independent of KD display mode. OFF and raw modes
- * suppress cooked shortcuts; raw streams include modifiers and supported E0
+ * Keyboard translation is independent of KD display mode. Both XLATE and
+ * UNICODE modes support console switching. OFF and raw modes suppress cooked
+ * shortcuts; raw streams include modifiers and supported E0
  * extensions. The deferred input consumer still forwards the physical
  * Ctrl+Alt+Fn chord while a graphical evdev grab is active, so this handler
  * can complete a VT switch without leaking printable keys to the console.
@@ -189,7 +190,7 @@ void pty_console_key_event(uint8_t keycode, uint8_t pressed)
     /* VT switching is handled by the console controller before keyboard
      * translation. K_RAW/K_MEDIUMRAW must not make Ctrl+Alt+F1..F6 vanish
      * when an evdev client still owns the device grab. */
-    if (vt_ready && (keyboard_mode == K_XLATE ||
+    if (vt_ready && (keyboard_mode == K_XLATE || keyboard_mode == K_UNICODE ||
                      vt_graphical[pty_id - 1u]) &&
         pressed && console_ctrl_down && console_alt_down &&
         keycode >= 59u && keycode <= 64u) {

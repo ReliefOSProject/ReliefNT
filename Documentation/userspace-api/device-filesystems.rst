@@ -111,6 +111,9 @@ devpts 挂载选项
 前台虚拟终端
 ============
 
+文本虚拟终端的 ``K_XLATE`` 和 ``K_UNICODE`` 键盘模式均支持 ``Ctrl+Alt+F1``
+至 ``Ctrl+Alt+F6`` 切换，遵循既有终端交接流程。Unicode 模式保留 UTF-8 输入。
+
 有虚拟终端时，只读的 ``/sys/class/tty/tty0/active`` 通过类链接访问
 ``/sys/devices/virtual/tty/tty0/active``，读取返回当前前台终端的名称，如
 ``tty1`` 加换行。前台实际切换时唤醒等待者；仅修改图形模式、仅请求切换
