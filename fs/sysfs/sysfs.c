@@ -245,7 +245,7 @@ static int sys_blocks(sys_visit visit, void *ctx)
             char directory[RELIEFOS_FS_PATH_LEN];
             sys_path(directory,prefix,-1,"/");
             sys_path(diskpath,directory,-1,diskname+5);
-        } else sys_path(diskpath, "/sys/devices/platform/leonos-block/", -1, diskname + 5);
+        } else sys_path(diskpath, "/sys/devices/platform/reliefos-block/", -1, diskname + 5);
         for (int32_t part = -1; part < (int32_t)RELIEFOS_DISK_MAX_PARTITIONS; ++part) {
             uint64_t start = 0, sectors = info.blocks * (info.block_size / 512u);
             if (part >= 0) {
@@ -424,7 +424,7 @@ static int sys_walk(struct net_namespace *ns, sys_visit visit, void *ctx)
                                  "/sys/class/block",
                                  "/sys/devices",
                                  "/sys/devices/platform",
-                                 "/sys/devices/platform/leonos-block",
+                                 "/sys/devices/platform/reliefos-block",
                                  "/sys/devices/system",
                                  "/sys/devices/system/cpu",
                                  "/sys/devices/virtual",

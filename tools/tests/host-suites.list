@@ -54,7 +54,6 @@ inotify_core tools/test_inotify_core.py
 inotify_proc tools/test_inotify_proc.py
 inotify_vfs tools/test_inotify_vfs.py
 input_routing tools/test_input_routing.py
-installer_ramdisk tools/test_installer_ramdisk.py
 kernel_memory tools/test_kernel_memory.py
 kthread tools/test_kthread.py
 linux_abi_contract tools/test_linux_abi_contract.py
@@ -81,7 +80,7 @@ network tools/test_network.py
 ipv6_protocol tools/test_ipv6_protocol.py
 ipv6_transport tools/test_ipv6_transport.py
 ipv6_control tools/test_ipv6_control.py
-openrc_network tools/test_openrc_network.py
+network_time tools/test_network_time.py
 page_cache_growth tools/test_page_cache_growth.py
 memory_reclaim tools/test_memory_reclaim.py
 cache_clustered_lifetime tools/test_cache_clustered_lifetime.py
@@ -182,9 +181,7 @@ initramfs_archive tools/test_initramfs_archive.py
 initramfs tools/test_initramfs.py
 initramfs_boot tools/test_initramfs_boot.py
 devfs_rdev tools/test_devfs_rdev.py
-boot_block tools/test_boot_block.py
 squashfs tools/test_squashfs.py
-squashfs_boot tools/test_squashfs_boot.py
 install_bundle tools/test_install_bundle.py
 parameter_values tools/test_parameter_values.py
 builtin_parameters tools/test_builtin_parameters.py

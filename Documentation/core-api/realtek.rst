@@ -107,7 +107,7 @@ RTL8168 家族路径。真实 PHY 协商、DMA 时序和实体网线收发仍需
 
 本次 QEMU 回归覆盖默认内置启动，以及无匹配 Realtek 硬件时三次
 ``r8169.ko`` 加载与卸载。既有 e1000 的 IPv4、IPv6 ping 均通过。
-测试使用当前新编译内核和私有 initramfs，BusyBox 来自已有 ReliefOS 构建。
+测试在匹配当前内核的 ReliefOS 构建镜像上运行，使用私有测试磁盘。
 
 本地 QEMU 只提供 RTL8139 Realtek 模型，真实 RTL8111/8168、RTL8125
 需要实体网卡或正确的 PCI 直通验证。实体网卡验证未完成。VMware 验证未完成。

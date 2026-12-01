@@ -346,7 +346,7 @@ int disk_partition_mutable(const struct install_disk_state *disk)
         if (rc) return rc<0 ? rc : -EBUSY;
     }
 #endif
-    return disk->boot_root && !storage_installer_root_active() ? -16 : 0;
+    return disk->boot_root ? -16 : 0;
 }
 
 /**

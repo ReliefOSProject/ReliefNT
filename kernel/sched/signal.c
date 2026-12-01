@@ -247,7 +247,8 @@ int sched_signal_user_process_target(struct task *leader, int signal_number,
     /* Ignore only when the addressed task has neither blocked nor waited for
      * this signal, matching Linux sig_ignored() and real_blocked semantics. */
     if (!((leader->blocked_signals | leader->sigwait_mask) & bit) &&
-        (action->handler == 1 || (!action->handler && kernel_signal_default_ignored(signal_number))))
+        (action->handler == 1 || (!action->handler &&
+         (tgid == 1 || kernel_signal_default_ignored(signal_number)))))
         return 0;
     if (signal_number == 9 || signal_number == 19)
         return info ? kernel_signal_queue_task_info(eligible ? eligible : live, signal_number, info) :

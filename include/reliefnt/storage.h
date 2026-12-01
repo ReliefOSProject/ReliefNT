@@ -421,27 +421,10 @@ void storage_release_task_io(uint32_t pid);
  */
 void storage_drain_task_io(uint32_t pid);
 /**
- * @brief Mount the installer's root filesystem from boot info.
- * @param boot Parsed Multiboot module list; may be NULL.
- * @return Nothing. Missing or invalid module data is logged and leaves the
- *         root volume cleared.
- * @context Boot setup before storage syscalls are available. The selected
- *          module remains reserved for the mounted volume's lifetime.
+ * @brief Probe the physical root using the kernel boot selector.
+ * @param boot Decoded Multiboot handoff, or NULL for default discovery.
  */
-void storage_init_installer_root(const struct boot_info *boot);
-/**
- * @brief Mount the root filesystem for this boot.
- * @param boot Parsed Multiboot modules and kernel command line; the installer
- *             RAM disk is located by module name within it.
- * @param ramdisk_root True for an installer or live session, whose root is the
- *                     `reliefos-installer-root` module (or its legacy tag)
- *                     instead of a partition.
- * @return Nothing. A failed RAM-root mount leaves no root ready; the caller
- *         retries through storage_init_installer_root() to report why.
- * @context Boot phase, before any task can issue storage syscalls. Probes and
- *          writes disks through the storage subsystem's own locking.
- */
-void storage_mount_boot_root(const struct boot_info *boot, bool ramdisk_root);
+void storage_mount_boot_root(const struct boot_info *boot);
 
 /** @brief Attempt the explicitly named plain ext4 root before loading initramfs.
  * @param boot Borrowed handoff with a root=PARTUUID selector.
@@ -460,21 +443,6 @@ bool storage_ready(void);
  * @return Stable lowercase filesystem name, or "none" before a root mounts.
  */
 const char *storage_root_filesystem_name(void);
-/**
- * @brief Report whether the current runtime root is the installer RAM image.
- * @return True for an active reserved installer root, false for disk/absent root.
- * Execution-owned observation only; retains no pointer or module reference.
- */
-bool storage_installer_root_active(void);
-/** @brief Mount a reserved boot-module image through the standard RAM block device.
- * @param image_phys Reserved physical start; mapped only by the boot transport.
- * @param len Sector-aligned bytes, held through shutdown.
- * @return Zero or source/geometry/allocation/provider errno; failure clears the
- * unpublished root. BSP exclusive setup, before namespace users. The transport
- * borrows the direct map, never copies the whole image, and writes only session
- * memory. Filesystem/device ownership survives until final native retirement.
- */
-int storage_mount_ramdisk_root(uint64_t image_phys, uint64_t len);
 /**
  * @brief Read len bytes of node from offset into buf, reporting bytes read in out_read.
  */

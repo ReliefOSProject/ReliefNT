@@ -221,7 +221,7 @@ int module_unload(const char *name,unsigned int flags)
     (void)name; (void)flags; return -ENOSYS;
 #else
     /* Linux 6.12 delete_module does not reject extra flag bits. In particular
-     * BusyBox rmmod sets O_EXCL. With forced unloading disabled all requests
+     * Userspace module tooling can supply O_EXCL. With forced unloading disabled all requests
      * still take exactly the ordinary reference/exit/drain checks below. */
     (void)flags;
     uint64_t irq_flags; kernel_spin_lock_irqsave(&module_table_lock,&irq_flags);

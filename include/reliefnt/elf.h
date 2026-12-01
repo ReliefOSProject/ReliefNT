@@ -1,6 +1,6 @@
 /*
  * ReliefOS ELF loader interface: declares executable image validation/loading.
- * Describes legacy static images and dynamic PIE startup metadata.
+ * Describes static images, PIE and dynamic interpreter startup metadata.
  */
 #ifndef RELIEFNT_ELF_H
 #define RELIEFNT_ELF_H
@@ -11,6 +11,12 @@
 struct address_space;
 struct vfs_path;
 struct task;
+
+/** Linux auxiliary-vector inputs and entropy for one executable image. */
+struct reliefos_dynamic_launch {
+    uint64_t main_base, main_entry, main_phdr, interp_base, interp_entry;
+    unsigned char random[16];
+};
 
 struct elf_image_info {
     bool valid;
@@ -25,7 +31,6 @@ struct elf_image_info {
     uint64_t program_data_size; /* Main ELF data interval used by brk(2). */
     uint64_t phdr_vaddr;
     uint64_t interpreter_entry;
-    uint32_t abi_major;
     char interp[RELIEFOS_FS_PATH_LEN];
 };
 

@@ -31,7 +31,7 @@ bool framebuffer_fbdev_get_fix_info(const struct framebuffer *fb,
                       ? FB_VISUAL_TRUECOLOR : FB_VISUAL_PSEUDOCOLOR,
         .line_length = fb->pitch,
     };
-    __builtin_memcpy(info->id, "leonos-fb", sizeof("leonos-fb"));
+    __builtin_memcpy(info->id, "reliefos-fb", sizeof("reliefos-fb"));
     return true;
 }
 

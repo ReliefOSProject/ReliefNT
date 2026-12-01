@@ -37,53 +37,23 @@ static int owned(int directory,const char *name)
     ssize_t length=read(file,bytes,sizeof(bytes));int closed=close(file);
     return !closed && length==sizeof(marker)-1 && !memcmp(bytes,marker,sizeof(marker)-1);
 }
-/** @brief Execute the actual staged static BusyBox and check its guest result.
- * @param command Applet name. @param option Optional first applet argument.
- * @param name Optional final applet argument.
+/** @brief Execute the staged kmod tool and check its guest result.
+ * @param command kmod command. @param option Optional first command argument.
+ * @param name Optional final command argument.
  * @return None. Host/PID1/marker admission precedes all calls; child operations
  * act only on this guest's staged module tree and actual native module loader.
  */
-static void busybox_command(const char *command,const char *option,const char *name)
+static void kmod_command(const char *command,const char *option,const char *name)
 {
-    pid_t child=fork();require(child>=0,"fork actual BusyBox tool");
+    pid_t child=fork();require(child>=0,"fork actual kmod tool");
     if(!child) {
-        if(option && name)execl("/bin/busybox","busybox",command,option,name,(char *)NULL);
-        else if(option)execl("/bin/busybox","busybox",command,option,(char *)NULL);
-        else execl("/bin/busybox","busybox",command,(char *)NULL);
+        if(option && name)execl("/usr/bin/kmod","kmod",command,option,name,(char *)NULL);
+        else if(option)execl("/usr/bin/kmod","kmod",command,option,(char *)NULL);
+        else execl("/usr/bin/kmod","kmod",command,(char *)NULL);
         _exit(127);
     }
     int status;pid_t waited;do {waited=waitpid(child,&status,0);} while(waited<0 && errno==EINTR);
-    require(waited==child && WIFEXITED(status) && !WEXITSTATUS(status),"actual BusyBox command completed successfully");
-}
-/** @brief Exercise the optional reserved installer image before any controller loads.
- * @return None. Entered only after ReliefNT/PID1/owned-root admission; the extra
- * marker is present only in the private RAM-image carrier. Native filesystem
- * ownership and coherent temporary writes are checked without a physical disk.
- */
-static void early_ramdisk(void)
-{
-    if(access("/.qa-ram-root",F_OK))return;
-    struct stat status;struct statfs filesystem;
-    require(!stat("/dev/ram0",&status) && S_ISBLK(status.st_mode) && status.st_rdev==0x100,
-        "reserved image appears as actual Linux ram0 before storage modules");
-    errno=0;require(access("/dev/sda",F_OK)==-1 && errno==ENOENT,"RAM root needs no physical controller");
-    const char *modules[]={"/ext_common.ko","/ext4.ko"};
-    for(unsigned i=0;i<2;++i) {
-        int file=open(modules[i],O_RDONLY|O_CLOEXEC);
-        require(file>=0 && !syscall(SYS_finit_module,file,"",0) && !close(file),"load actual installer root filesystem module");
-    }
-    require(!mount("/dev/ram0","/newroot","ext4",MS_NOATIME,NULL),"mount complete RAM block image at LBA zero");
-    require(!statfs("/newroot",&filesystem) && filesystem.f_type==0xef53 &&
-        !stat("/newroot",&status) && status.st_dev==0x100,"RAM mount publishes its native filesystem and device identity");
-    int data=open("/newroot/ram-root-write",O_RDWR|O_CREAT|O_EXCL,0600);char bytes[6]={0};
-    require(data>=0 && write(data,"image",5)==5 && !fsync(data) && lseek(data,0,SEEK_SET)==0 &&
-        read(data,bytes,5)==5 && !memcmp(bytes,"image",5) && !close(data),"RAM block filesystem supports coherent native writes");
-    errno=0;require(syscall(SYS_delete_module,"ext4",O_NONBLOCK)==-1 &&
-        (errno==EBUSY || errno==EWOULDBLOCK),"RAM filesystem mount pins actual module code");
-    require(!unlink("/newroot/ram-root-write") && !umount("/newroot"),"retire actual RAM filesystem and transient data");
-    require(!syscall(SYS_delete_module,"ext4",O_NONBLOCK) && !syscall(SYS_delete_module,"ext_common",O_NONBLOCK),
-        "unused RAM root filesystem dependency unloads after final retirement");
-    puts("INITRAMFS_RUNTIME reserved RAM block mounts and writes before physical controller modules");
+    require(waited==child && WIFEXITED(status) && !WEXITSTATUS(status),"actual kmod command completed successfully");
 }
 /** @brief Load an optional exact module sequence from this private archive.
  * @return True for the modular-root carrier, false for an all-built-in carrier.
@@ -99,16 +69,16 @@ static bool early_modules(void)
     errno=0;require(syscall(SYS_finit_module,file,"",0)==-1 && errno==ENOENT,
         "actual root filesystem refuses missing ext_common dependency without corrupting loader state");
     require(!close(file),"close rejected dependency candidate");
-    bool tools=access("/.qa-busybox-modprobe",F_OK)==0;
+    bool tools=access("/.qa-kmod",F_OK)==0;
     if(tools) {
-        busybox_command("depmod","-a",NULL);
-        busybox_command("modprobe","serial",NULL);
-        busybox_command("modprobe","-b","exfat");
+        kmod_command("depmod","-a",NULL);
+        kmod_command("modprobe","serial",NULL);
+        kmod_command("modprobe","-b","exfat");
         errno=0;require(access("/sys/module/exfat/initstate",F_OK)==-1 && errno==ENOENT,
             "actual modprobe blacklist suppresses module loading");
-        busybox_command("modprobe","qa-parameters",NULL);
-        busybox_command("rmmod","parameters",NULL);
-        busybox_command("modprobe","-D","ext4");
+        kmod_command("modprobe","qa-parameters",NULL);
+        kmod_command("rmmod","parameters",NULL);
+        kmod_command("modprobe","-D","ext4");
     }
     char path[256];unsigned loaded=0;
     while(fgets(path,sizeof(path),list)) {
@@ -121,15 +91,15 @@ static bool early_modules(void)
                 *extension=0;
                 const char *request=!strcmp(module,"ext4") ? "qa-root-filesystem" :
                     !strcmp(module,"ahci") ? "pci:v00008086d00002922sv00001AF4sd00001100bc01sc06i01" : module;
-                busybox_command("modprobe",request,NULL);*extension='.';
+                kmod_command("modprobe",request,NULL);*extension='.';
             }
         } else require(!syscall(SYS_finit_module,file,"",0) && !close(file),"load actual early module in dependency order");
         printf("INITRAMFS_RUNTIME_LOADED %s\n",path);++loaded;
     }
     require(!ferror(list) && !fclose(list) && loaded==9,"complete all filesystem/controller module set");
     if(tools) {
-        busybox_command("lsmod",NULL,NULL);
-        puts("INITRAMFS_RUNTIME BusyBox real modprobe/rmmod/lsmod, modules.dep, builtin, aliases, blacklist and quoted/ranged parameters");
+        kmod_command("lsmod",NULL,NULL);
+        puts("INITRAMFS_RUNTIME kmod modprobe/rmmod/lsmod, modules.dep, builtin, aliases, blacklist and quoted/ranged parameters");
     }
     puts("INITRAMFS_RUNTIME root controller and filesystem were absent and loaded from actual ko files");return true;
 }
@@ -166,7 +136,6 @@ int main(int argc,char **argv)
         for(;;)pause();
     }
     require(!statfs("/",&fs) && fs.f_type==0x01021994,"PID1 really executes from newc memory root");
-    early_ramdisk();
     bool modular=early_modules();
     require(!stat("/native-null",&status) && S_ISCHR(status.st_mode) && status.st_rdev==0x103,
         "unpacked special inode retains Linux rdev");

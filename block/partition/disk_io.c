@@ -633,7 +633,7 @@ static int storage_disk_block_reread_owned(uint32_t disk_id)
     ret=swap_storage_raw_busy(&swap_ref,0,1,true);block_device_put(&swap_ref);
     if (ret) return ret<0 ? ret : -EBUSY;
 #endif
-    if ((disk->boot_root && !storage_installer_root_active()) ||
+    if (disk->boot_root ||
         storage_disk_has_data_mount(disk_id)) {
         return -16;
     }

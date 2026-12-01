@@ -81,9 +81,6 @@
 #endif
 #define NET_SOCKET_CLOSE_HOLD_MS 10000u
 #define NET_SOCKET_DEFAULT_TIMEOUT_MS 5000u
-#define NET_NETWORK_CONFIG_PATH RELIEFOS_PATH_NETWORK_CONF
-#define NET_NETWORK_CONFIG_BACKUP_PATH RELIEFOS_PATH_NETWORK_BAK
-#define NET_NETWORK_CONFIG_MAX 256u
 #define NET_NTP_UNIX_EPOCH_OFFSET 2208988800ULL
 
 struct net_arp_wait {
@@ -512,11 +509,6 @@ int net_memeq(const uint8_t *a, const uint8_t *b, uint32_t len);
  * @return The value or status produced by the operation.
  */
 int net_text_eq_len(const char *a, const char *b, uint32_t len);
-
-/**
- * Net load dns policy.
- */
-void net_load_dns_policy(void);
 
 /**
  * Net get u16.

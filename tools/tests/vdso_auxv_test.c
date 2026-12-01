@@ -244,14 +244,7 @@ int main(void)
     }
     assert(count == 16 && aux[1] == 0 && seen_vdso == 1 && seen_random == 1);
 
-    task->dynamic_launch.abi_major = RELIEFOS_ELF_ABI_MAJOR;
-    assert(prepare_user_exec_stack(task, task->path, vdso) == 0);
-    assert(task->frame.rdi == 1 && task->frame.rsi == task->frame.rsp + 8);
-    assert(task->frame.rdx == task->frame.rsp + 24);
-    assert(task->frame.r8 > task->frame.rdx && task->frame.r8 < top);
-    struct reliefos_dynamic_launch launch;
-    memcpy(&launch, stack + (task->frame.r8 - (top - sizeof(stack))), sizeof(launch));
-    assert(launch.abi_major == RELIEFOS_ELF_ABI_MAJOR && launch.main_entry == 0x400100);
+    assert(!task->frame.rdx && !task->frame.r8);
 
     task->uid = 1234; task->euid = 1235; task->gid = 2345; task->egid = 2346;
     expect_auxv_ids(task, (const uint32_t[]){1234, 1235, 2345, 2346}, true);

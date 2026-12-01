@@ -12,7 +12,7 @@
 #include <reliefnt/eevdf.h>
 #include <reliefnt/heap.h>
 #include <reliefos/auth_abi.h>
-#include <reliefos/elf_abi.h>
+#include <reliefnt/elf.h>
 #include <linux/resource.h>
 #include <linux/time.h>
 #include <linux/uio.h>

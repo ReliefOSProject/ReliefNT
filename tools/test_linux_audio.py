@@ -327,12 +327,14 @@ def run_abi() -> int:
     return 0
 
 
-def build_guest(output: Path, sdk: Path, period_frames: int = 512,
+def build_guest(output: Path, guest_cc: str, period_frames: int = 512,
                 buffer_frames: int = 2048, channels: int = 2) -> int:
-    """Compile one source against Linux reference, production UAPI and musl.
+    """Compile one source against Linux reference, production UAPI and glibc.
 
     Run only ABI and invalid arguments on the host. Real sound operations are
-    deferred to H6/U6; an available host microphone is never a prerequisite.
+    deferred to H6/U6; an available host microphone is never a prerequisite. Run
+    this command in the target's Arch build environment, or select an equivalent
+    x86-64 glibc compiler with --guest-cc.
     """
     output = output.resolve()
     if not output.is_relative_to(ROOT / "out"):
@@ -353,13 +355,16 @@ def build_guest(output: Path, sdk: Path, period_frames: int = 512,
               f"-DAUDIO_GUEST_PERIOD_FRAMES={period_frames}",
               f"-DAUDIO_GUEST_BUFFER_FRAMES={buffer_frames}",
               f"-DAUDIO_GUEST_CHANNELS={channels}"]
+    glibc_check = "#include <features.h>\n#ifndef __GLIBC__\n#error guest compiler requires glibc\n#endif\n"
+    subprocess.run([guest_cc, "-x", "c", "-fsyntax-only", "-"], input=glibc_check,
+                   text=True, cwd=ROOT, check=True, timeout=20)
     host, reference = Path(str(output) + "-host"), Path(str(output) + "-linux-v6.14")
     commands = [
         ["cc", *common, "-I", str(ROOT / "include/uapi"),
          str(GUEST_PROBE), "-lm", "-o", str(host)],
         ["cc", *common, "-I", str(FIXTURE), "-D__user=", "-D__force=",
          "-D__packed=__attribute__((packed))", str(GUEST_PROBE), "-lm", "-o", str(reference)],
-        [str(sdk.resolve() / "bin/reliefos-musl-cc"), *common, "-static",
+        [guest_cc, *common, "-static", "-I", str(ROOT / "include/uapi"),
          str(GUEST_PROBE), "-lm", "-o", str(output)],
     ]
     for command in commands:
@@ -381,13 +386,13 @@ def build_guest(output: Path, sdk: Path, period_frames: int = 512,
                     str(ROOT / "tools/tests/audio_guest_transport_test.c"),
                     "-lm", "-o", str(fixture)], cwd=ROOT, check=True, timeout=30)
     subprocess.run([str(fixture)], cwd=ROOT, check=True, timeout=10)
-    # Both include orders must compile against the actual SDK, not host /usr/include.
+    # Both include orders must compile against the selected target compiler and UAPI.
     for first in ("time.h", "sound/asound.h"):
         second = "sound/asound.h" if first == "time.h" else "time.h"
         source = f"#include <{first}>\n#include <{second}>\n_Static_assert(sizeof(struct timespec)==16, \"native time64\");\n"
         include_obj = output.parent / ("audio-guest-include-" + first.replace("/", "-"))
-        subprocess.run([str(sdk.resolve() / "bin/reliefos-musl-cc"), *common,
-                        "-Wno-unused-command-line-argument", "-x", "c", "-c", "-o", str(include_obj), "-"], input=source,
+        subprocess.run([guest_cc, *common, "-I", str(ROOT / "include/uapi"),
+                        "-x", "c", "-c", "-o", str(include_obj), "-"], input=source,
                        text=True, cwd=ROOT, check=True, timeout=20)
     binaries = [host, reference, output, fixture]
     Path(str(output) + "-build.json").write_text(json.dumps({
@@ -398,10 +403,10 @@ def build_guest(output: Path, sdk: Path, period_frames: int = 512,
                          "buffer_bytes": buffer_frames * channels * 2},
         "binaries": [{"path": str(p.relative_to(ROOT)) if p.is_relative_to(ROOT) else str(p),
                       "sha256": hashlib.sha256(p.read_bytes()).hexdigest()} for p in binaries],
-        "evidence": "host ABI/invalid arguments/transport fixture and musl build only",
+        "evidence": "host ABI/invalid arguments/transport fixture and glibc build only",
         "hardware_io_run": False, "guest_run": False,
     }, indent=2) + "\n")
-    print(f"PASS guest probe: pinned Linux/production/musl ABI, invalid arguments, transport, include orders; built {output}")
+    print(f"PASS guest probe: pinned Linux/production/glibc ABI, invalid arguments, transport, include orders; built {output}")
     return 0
 
 
@@ -417,7 +422,7 @@ def main() -> int:
     parser.add_argument("--guest-channels", type=int, default=2,
                         help="exact channel count from the target PCM HW_REFINE result")
     parser.add_argument("--output", type=Path, default=ROOT / "out/audio-hda/qa/audio-guest")
-    parser.add_argument("--sdk", type=Path, default=ROOT / "out/audio-hda/sdk/reliefos-musl-sdk")
+    parser.add_argument("--guest-cc", default="cc", help="x86-64 glibc compiler in the target build environment")
     args = parser.parse_args()
     if not args.modes and not args.build_guest:
         parser.error("select one or more modes or --build-guest")
@@ -428,7 +433,7 @@ def main() -> int:
         result = modes[mode]()
         if result:
             return result
-    return build_guest(args.output, args.sdk, args.guest_period_frames,
+    return build_guest(args.output, args.guest_cc, args.guest_period_frames,
                        args.guest_buffer_frames, args.guest_channels) if args.build_guest else 0
 
 

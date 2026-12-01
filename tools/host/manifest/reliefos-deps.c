@@ -170,7 +170,7 @@ static int kind_is_known(const char *kind)
         return 0;
     }
     return strcmp(kind, "submodule") == 0 || strcmp(kind, "tarball") == 0
-        || strcmp(kind, "apk") == 0 || strcmp(kind, "binary") == 0;
+        || strcmp(kind, "binary") == 0;
 }
 
 /* The cache file name is the last URL path component. It is stored in the fetch
@@ -198,7 +198,7 @@ static int validate_entry(const json_value *entry, const char *root_dir, int ind
             index);
     }
     if (!kind_is_known(kind)) {
-        return report("%s: \"kind\" must be submodule, tarball, apk or binary", id);
+        return report("%s: \"kind\" must be submodule, tarball or binary", id);
     }
     {
         /* Wherever the source lands, the name comes from the lock file, so an

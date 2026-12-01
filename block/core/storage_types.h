@@ -249,7 +249,6 @@ extern struct install_disk_state *g_install_disks;
 extern uint32_t g_install_disk_capacity;
 extern uint32_t g_install_disk_count;
 extern uint8_t g_devfs_enabled;
-extern uint8_t g_installer_root_active;
 
 /* AHCI uses shared command RAM and IDE PIO owns channel registers while an
  * operation is in flight.  NVMe has a queue per controller, but it shares a

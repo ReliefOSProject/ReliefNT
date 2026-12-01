@@ -137,8 +137,8 @@ int main(int argc, char **argv)
           now.tv_sec >= 2208988800LL && now.tv_sec < 2208988900LL,
           "NTP era 2040 and actual CLOCK_REALTIME update");
     printf("[network] clock=%lld.%09ld ntp-status=%u\n", (long long)now.tv_sec, now.tv_nsec, sync.status);
-    char *wget[] = {"/bin/busybox", "wget", "-O", "/tmp/net-download", "http://fixture.test:18080/payload", NULL};
-    CHECK(run(wget) == 0, "official BusyBox HTTP download");
+    char *wget[] = {"/usr/bin/curl", "--fail", "--output", "/tmp/net-download", "http://fixture.test:18080/payload", NULL};
+    CHECK(run(wget) == 0, "HTTP download with curl");
     FILE *download = fopen("/tmp/net-download", "rb");
     unsigned count = 0;
     int byte, valid = !!download;

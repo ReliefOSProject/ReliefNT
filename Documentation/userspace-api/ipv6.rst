@@ -25,7 +25,7 @@ RFC 4862 的两小时有效期保护。处理 IPv6 校验和、扩展首部、�
 
 IPv6 socket 默认允许 IPv4 映射地址；应用可在绑定前使用 ``IPV6_V6ONLY``
 限制为 IPv6。``IPV6_RECVPKTINFO`` 和 ``IPV6_RECVHOPLIMIT`` 提供接收接口、
-目标地址和 hop limit，便于实现标准协议客户端。保留 BusyBox 使用的旧版
+目标地址和 hop limit，便于实现标准协议客户端。保留 Linux 客户端使用的兼容
 hop-limit 辅助数据及 raw ICMPv6 checksum/filter 选项。未知选项返回错误，
 不能将未实现功能报告为设置成功。
 

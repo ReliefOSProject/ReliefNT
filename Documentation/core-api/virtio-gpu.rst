@@ -65,7 +65,7 @@ fatal owner 使用，不获取普通 GPU 锁或执行分配。GUI panic 只上�
 
 ``tools/test_virtio.py`` 在 ASan/UBSan 下运行生产 ring 实现，覆盖乱序、
 131080 次环回绕、背压、非法 used entry 及 fatal 预留链。原生用户态探针
-``tools/tests/virtgpu_guest.c`` 可用 musl 编译，执行实际 DRM、PRIME、
+``tools/tests/virtgpu_guest.c`` 可用 glibc 编译，执行实际 DRM、PRIME、
 sync_file、sysfs、翻页和光标操作；用 ``--no-pause`` 跳过截图握手。
 ``tools/test_drm.py`` 覆盖局部文本上传的偏移、失败重试、VT 整屏恢复，
 以及 2D DIRTYFB 的区域拆分、合并和校验。

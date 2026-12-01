@@ -45,7 +45,6 @@ static void net_log_config(const char *prefix)
  */
 void net_init(void)
 {
-    net_load_dns_policy();
     e1000_init();
     net_ipv6_init();
     net_set_static_fallback();
@@ -53,7 +52,7 @@ void net_init(void)
         console_info("[reliefnt] net unavailable: no active Ethernet link\n");
         return;
     }
-    net_log_config("[reliefnt] interface ready; OpenRC DHCP client owns configuration");
+    net_log_config("[reliefnt] interface ready for userspace network configuration");
 }
 
 /**

@@ -4,7 +4,7 @@
 
 inotify 是 Linux 文件事件接口，不属于 POSIX。应用通过 libc 的
 ``<sys/inotify.h>`` 调用；内核的 ``<linux/inotify.h>`` 由
-``headers_install`` 导出，不需要修改 BusyBox 或 musl。
+``headers_install`` 提供给标准 Linux 用户态。
 
 接口与使用
 ==========

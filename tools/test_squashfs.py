@@ -24,10 +24,12 @@ def run(*args, check=True, **kwargs):
 
 
 def make_image(tree, image, *options, **kwargs):
+    environment = os.environ.copy()
+    environment.pop("SOURCE_DATE_EPOCH", None)  # The fixture chooses exact timestamps below.
     return run("mksquashfs", tree, image, "-noappend", "-quiet", "-no-progress",
                "-processors", "1", "-b", "4096",
                "-all-time", "1700000000", "-mkfs-time", "1700000000",
-               "-force-uid", "1234", "-force-gid", "4321", *options, **kwargs)
+               "-force-uid", "1234", "-force-gid", "4321", *options, env=environment, **kwargs)
 
 
 with tempfile.TemporaryDirectory(prefix="reliefnt-squashfs-") as temporary:

@@ -243,9 +243,9 @@ static int proc_userns_key(const char *name, struct task **target)
  */
 void proc_task_identity_fields(const struct task *task, struct text_stream *stream)
 {
-    text_string(stream, "LeonOSRole:\t");
+    text_string(stream, "ReliefOSRole:\t");
     text_unsigned(stream, task->role);
-    text_string(stream, "\nLeonOSFlags:\t");
+    text_string(stream, "\nReliefOSFlags:\t");
     text_unsigned(stream, task->flags);
     text_string(stream, "\n");
 }
@@ -1112,7 +1112,7 @@ int proc_lookup(const char *path, struct storage_node *out)
     if (proc_memory_is_file(path) || proc_mount_view(path,NULL) ||
         proc_text_eq(path, PROCFS_BOOT_ID) || proc_text_eq(path, PROCFS_UUID) ||
         proc_text_eq(path,"/proc/cpuinfo") ||
-        proc_text_eq(path,"/proc/leonos-drivers")) {
+        proc_text_eq(path,"/proc/reliefos-drivers")) {
         if (out) *out = (struct storage_node){
             .type = RELIEFOS_FS_TYPE_FILE, .flags = STORAGE_NODE_FLAG_PROC,
             .first_cluster = 0x50524f43u, .size = 0,
@@ -1283,7 +1283,7 @@ int proc_read(const char *path, uint64_t offset, void *buffer, uint32_t length,
     }
     /* Read-only, versioned driver records from the actual driver manager;
      * no user pointer reaches driver_manager_list. */
-    if (proc_text_eq(path, "/proc/leonos-drivers")) {
+    if (proc_text_eq(path, "/proc/reliefos-drivers")) {
         struct reliefos_driver_info drivers[RELIEFOS_DRIVER_MAX];
         struct reliefos_driver_list query = {.drivers = drivers, .capacity = RELIEFOS_DRIVER_MAX};
         int ret = driver_manager_list(&query);
@@ -1464,7 +1464,7 @@ int proc_readdir(const char *path, uint64_t *offset, struct reliefos_dir_entry *
                                   "self",
                                   "sys",
                                   "cpuinfo",
-                                  "leonos-drivers",
+                                  "reliefos-drivers",
                                   "cmdline",
                                   "asound",
                                   "loadavg",

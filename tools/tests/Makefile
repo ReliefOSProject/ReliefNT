@@ -14,10 +14,10 @@ test-host-smoke:
 	 --suite loadavg --suite input --suite input_routing --suite uapi --suite seccomp_bpf \
 	 --suite acpi_pm_timer --suite apic_timer --suite cpu_accounting --suite exit_logging \
 	 --suite fat_async_read --suite fat_read_split \
-	 --suite squashfs --suite squashfs_boot \
+	 --suite squashfs \
 	 --suite linux_pty --suite linux_resources --suite mount_backend --suite mount_namespace_task --suite cgroup_scheduler \
 	 --suite user_namespace \
-	 --suite linux_socket_batches --suite ipv6_control \
+	 --suite linux_socket_batches --suite ipv6_control --suite network_time \
 	 --suite vdso_mapping --suite vdso_time
 
 test-smp-time:

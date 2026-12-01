@@ -97,7 +97,7 @@ OBJCOPY。改变内核架构、PROFILE、编译策略或头文件应从完整源
 加载器校验完整 vermagic、类型 CRC、依赖和参数，并实现 Linux 编号的
 init_module、finit_module、delete_module；调用者需要 CAP_SYS_MODULE。
 finit_module 不支持的装载标志明确返回错误。delete_module 与 Linux 6.12
-禁用强制卸载的配置一致，接受 BusyBox 使用的 O_EXCL，并忽略额外位；
+禁用强制卸载的配置一致，接受用户态模块工具传入的 O_EXCL，并忽略额外位；
 O_TRUNC 也不会绕过引用、exit 或硬件停止检查。finit_module 使用独立文件快照，不移动共享
 文件偏移；已有可写文件描述会阻止快照，快照期间也不能新增可写打开。
 

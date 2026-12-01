@@ -79,13 +79,3 @@ const char *storage_root_filesystem_name(void)
         return "none";
     }
 }
-
-/**
- * @brief Report whether the current runtime root is the installer RAM image.
- * @return True for an active reserved installer root, false for disk/absent root.
- * Execution-owned observation only; retains no pointer or module reference.
- */
-bool storage_installer_root_active(void)
-{
-    return g_installer_root_active != 0;
-}

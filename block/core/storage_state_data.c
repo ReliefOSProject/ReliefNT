@@ -90,7 +90,6 @@ struct install_disk_state *g_install_disks=initial_disks;
 uint32_t g_install_disk_capacity=STORAGE_INSTALL_DISK_INITIAL_CAPACITY;
 uint32_t g_install_disk_count;
 uint8_t g_devfs_enabled = 1;
-uint8_t g_installer_root_active;
 
 struct kernel_spinlock storage_transport_lock = KERNEL_SPINLOCK_INIT;
 

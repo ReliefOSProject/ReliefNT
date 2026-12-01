@@ -324,7 +324,7 @@ static int write_user_u64(const struct address_space *as, uint64_t vaddr, uint64
  * @param execfn Original name for AT_EXECFN, or NULL to use the task path.
  * @param vdso_ehdr Mapped vDSO ELF header address, or zero when absent.
  * @return Zero or negative stack budget/mapping errno. Native ELF starts with
- * no loader finalizer in RDX; the private interpreter still receives envp.
+ * no loader finalizer in RDX.
  * UID/GID auxv entries use the image's user namespace and overflow identity.
  * Secure-exec decisions retain the stored global identities.
  */
@@ -363,15 +363,10 @@ static int prepare_user_exec_stack(struct task *task, const char *execfn, uint64
         AT_EXECFN = 31,
         AT_SYSINFO_EHDR = 33,
     };
-    uint64_t launch_base = 0;
     if (!task) {
         return -22;
     }
     sp = task->stack_top;
-    if (task->dynamic_launch.abi_major) {
-        sp = (sp - sizeof(task->dynamic_launch)) & ~(EXEC_STACK_ALIGN - 1ULL);
-        launch_base = sp;
-    }
     argc = task->exec_argc ? task->exec_argc : 1;
     if (!execfn) execfn = task->path;
     path_len = __builtin_strlen(execfn);
@@ -478,16 +473,6 @@ static int prepare_user_exec_stack(struct task *task, const char *execfn, uint64
     }
     if (write_user_u64(sched_task_as(task), argc_base, argc) < 0) return -12;
 
-    if (launch_base) {
-        for (uint32_t i = 0; i < sizeof(task->dynamic_launch); ++i) {
-            uint8_t *dst = (uint8_t *)user_ptr_for_phys(sched_task_as(task), launch_base + i);
-            if (!dst) {
-                return -12;
-            }
-            *dst = ((const uint8_t *)&task->dynamic_launch)[i];
-        }
-    }
-
     struct task_address_space_state *mm=sched_task_mm(task);
     mm->arg_start=task->exec_argc? strings_base+(uint64_t)(task->exec_argv[0]-task->exec_data):execfn_base+path_len+1;
     mm->arg_end=task->exec_argc? strings_base+(uint64_t)(task->exec_argv[task->exec_argc-1]-task->exec_data)+
@@ -498,10 +483,9 @@ static int prepare_user_exec_stack(struct task *task, const char *execfn, uint64
     task->frame.rsp = argc_base;
     task->frame.rdi = argc;
     task->frame.rsi = argv_base;
-    /* A native CRT registers a nonzero RDX as the loader's exit callback.
-     * Only the private interpreter ABI expects an environment pointer here. */
-    task->frame.rdx = launch_base ? envp_base : 0;
-    task->frame.r8 = launch_base;
+    /* A native CRT treats RDX as the dynamic loader's optional finalizer. */
+    task->frame.rdx = 0;
+    task->frame.r8 = 0;
     return 0;
 }
 

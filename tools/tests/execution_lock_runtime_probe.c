@@ -71,6 +71,6 @@ int main(void)
     for (unsigned long i = 0; i < 2; ++i)
         assert(pthread_create(&threads[i], NULL, thread_touch, (void *)(i + 41)) == 0);
     for (unsigned i = 0; i < 2; ++i) assert(pthread_join(threads[i], NULL) == 0);
-    puts("[apk-probe] DONE failures=0 (private and shared address-space faults)");
+    puts("[execution-probe] DONE failures=0 (private and shared address-space faults)");
     return 0;
 }

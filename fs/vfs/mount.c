@@ -1,7 +1,6 @@
 #include "../../block/core/storage_internal.h"
 #include <reliefnt/mm.h>
 #include <reliefnt/paging.h>
-#include <reliefnt/boot_block.h>
 
 /** @brief Retire unpublished discovery instances before a boot-only reset.
  * @return None. BSP boot setup only, before namespace/inode users; no callback
@@ -303,7 +302,7 @@ void storage_boot_reset(void)
     storage_boot_drop_instances();
     storage_memzero(g_volumes,sizeof(g_volumes));
     storage_disk_block_cache_reset();storage_refresh_disks();
-    g_devfs_enabled=1;g_installer_root_active=0;
+    g_devfs_enabled=1;
     storage_io_async_context=false;storage_io_write_started=false;
     g_active_volume=&g_volumes[0];storage_cache_invalidate();
 }
@@ -360,179 +359,13 @@ bool storage_try_direct_root(const struct boot_info *boot)
 }
 
 /**
- * @brief Look up a named Multiboot module and return its byte range.
- * @param boot Parsed boot information; may be NULL.
- * @param name Exact module name to find.
- * @param out_start Output start address when the module is present.
- * @param out_length Output length in bytes when the module is present.
- * @return True when a module with that name and a non-empty range was found.
+ * @brief Probe the physical root when neither initramfs nor direct root is selected.
+ * @param boot Decoded Multiboot handoff, or NULL to use the default discovery.
  */
-static bool boot_find_module_range(const struct boot_info *boot, const char *name,
-                                   uint64_t *out_start, uint64_t *out_length)
+void storage_mount_boot_root(const struct boot_info *boot)
 {
-    if (!boot) {
-        return false;
-    }
-    for (uint32_t i = 0;
-         i < boot->module_count && i < sizeof(boot->modules) / sizeof(boot->modules[0]);
-         ++i) {
-        const struct boot_module *module = &boot->modules[i];
-        if (storage_text_eq(module->name, name) && module->end > module->start) {
-            *out_start = module->start;
-            *out_length = module->end - module->start;
-            return true;
-        }
-    }
-    return false;
-}
-
-/**
- * @brief Mount the root filesystem for this boot.
- * @param boot Parsed Multiboot modules and kernel command line.
- * @param ramdisk_root True for an installer or live session, whose root is the
- *        `reliefos-installer-root` module rather than a mounted partition;
- *        the legacy `leonos-installer-root` tag remains accepted.
- *
- * The physical disks are always probed first: an installer needs the disk and
- * partition inventory even though its own root comes from RAM. When the RAM
- * image cannot be mounted the volume table is cleared, so no stale disk root
- * is presented to userland; the caller then retries through
- * storage_init_installer_root(), which reports the reason.
- */
-void storage_mount_boot_root(const struct boot_info *boot, bool ramdisk_root)
-{
-    uint64_t start = 0;
-    uint64_t length = 0;
-    storage_boot_root_configure(!ramdisk_root && boot ? boot->cmdline : NULL);
+    storage_boot_root_configure(boot ? boot->cmdline : NULL);
     storage_init();
-    if (!ramdisk_root) {
-        const char *root_fs = g_volumes[STORAGE_VOLUME_ROOT].filesystem == STORAGE_FILESYSTEM_EXT4
-                                  ? "ext4"
-                                  : storage_root_filesystem_name();
-        console_info("[reliefnt] storage boot root from probed disks root=%s fs=%s\n",
-                       root_fs, root_fs);
-        return;
-    }
-    if (!boot_find_module_range(boot, "reliefos-installer-root", &start, &length) &&
-        !boot_find_module_range(boot, "leonos-installer-root", &start, &length)) {
-        /* storage_init() probes a physical root before the installer module is
-         * selected.  Do not leave that disk mounted as / when the RAM root is
-         * absent: an installer would then operate on its own boot media and
-         * may present a partially valid system instead of failing closed. */
-        storage_destroy_volume(&g_volumes[STORAGE_VOLUME_ROOT]);
-        storage_memzero(&g_volumes[STORAGE_VOLUME_ROOT],
-                        sizeof(g_volumes[STORAGE_VOLUME_ROOT]));
-        storage_destroy_volume(&g_volumes[STORAGE_VOLUME_BOOT]);
-        storage_memzero(&g_volumes[STORAGE_VOLUME_BOOT],
-                        sizeof(g_volumes[STORAGE_VOLUME_BOOT]));
-        g_active_volume = &g_volumes[STORAGE_VOLUME_ROOT];
-        g_installer_root_active = 0;
-        storage_cache_invalidate();
-        console_warn("[reliefnt] storage boot root has no installer module; physical root cleared\n");
-        return;
-    }
-    if (storage_mount_ramdisk_root(start, length) < 0) {
-        storage_boot_drop_instances();
-        storage_memzero(g_volumes, sizeof(g_volumes));
-        g_active_volume = &g_volumes[0];
-        console_warn("[reliefnt] storage installer ramdisk root not mounted bytes=%llu\n",
-                       (unsigned long long)length);
-        return;
-    }
-    /* Installer mode owns / and later reuses the boot slot for the selected
-     * target ESP at /target/boot. */
-    storage_destroy_volume(&g_volumes[STORAGE_VOLUME_BOOT]);
-    storage_memzero(&g_volumes[STORAGE_VOLUME_BOOT], sizeof(g_volumes[STORAGE_VOLUME_BOOT]));
-    g_active_volume = &g_volumes[STORAGE_VOLUME_ROOT];
-    console_info("[reliefnt] storage boot root from installer ramdisk root=/\n");
-}
-
-/** @brief Mount the reserved installer image through the shared block registry.
- * @param image_phys Reserved physical source, never a CPU or DMA pointer.
- * @param len Sector-aligned reserved source length, retained through shutdown.
- * @return Zero or source/geometry/allocation/provider errno. BSP exclusive setup
- * before namespace users; a failed selection clears the unpublished root.
- * Registration borrows the existing direct map without copying the image. All
- * filesystem I/O then uses the same owned block path as a physical disk; writes
- * change only session memory. No graph/registry lock spans native parsing.
- */
-int storage_mount_ramdisk_root(uint64_t image_phys, uint64_t len)
-{
-    struct storage_volume *root=&g_volumes[STORAGE_VOLUME_ROOT];
-    storage_destroy_volume(root);*root=(struct storage_volume){0};
-    g_active_volume=root;g_installer_root_active=0;storage_cache_invalidate();
-    uint64_t device;int rc=block_boot_image_bind(image_phys,len,&device);if(rc)return rc;
-    rc=storage_refresh_disks();if(rc)return rc;
-    uint32_t disk=0;
-    while(disk<g_install_disk_count && g_install_disks[disk].device!=device)++disk;
-    if(disk==g_install_disk_count)return -19;
-    const char *filesystem="vfat";
-    if(len>=4096) {
-        uint8_t sector[512];struct block_device_ref ref={0};
-        rc=block_device_get(device,&ref);
-        if(!rc)rc=block_device_read(&ref,2,1,sector);
-        block_device_put(&ref);if(rc)return rc;
-        if(sector[56]==0x53 && sector[57]==0xef) {
-            uint32_t features[3];
-            storage_memcpy(features, sector + 92, sizeof(features));
-            enum storage_ext_format format = storage_ext_detect_format(features[0], features[1], features[2]);
-            filesystem = format == STORAGE_EXT_FORMAT_EXT3 ? "ext3" :
-                format == STORAGE_EXT_FORMAT_EXT2 ? "ext2" : "ext4";
-        }
-    }
-    rc=storage_mount_whole_filesystem(root,disk,filesystem);
-    if(rc){*root=(struct storage_volume){0};return rc;}
-    for(uint32_t i=0;i<g_install_disk_count;++i)g_install_disks[i].boot_root=0;
-    g_installer_root_active=1;
-    console_info("[reliefnt] installer RAM block root ready device=ram0 bytes=%llu fs=%s\n",
-                 (unsigned long long)len,storage_root_filesystem_name());
-    return 0;
-}
-
-/**
- * @brief Mount the named installer-root module from Multiboot physical memory.
- * @param boot Parsed Multiboot module list; may be NULL, in which case no
- *             module is mounted and the root remains unavailable.
- * @return Nothing. Missing or invalid module data is logged and leaves the
- *         root volume cleared instead of retaining a physical-disk root.
- * @par Context
- * Boot setup before tasks can issue storage operations. The module's
- *          physical range remains reserved and is mapped by the mount routine.
- */
-void storage_init_installer_root(const struct boot_info *boot)
-{
-    int mount_ret = -2;
-    bool found = false;
-    storage_boot_drop_instances();
-    storage_memzero(g_volumes, sizeof(g_volumes));
-    storage_disk_block_cache_reset();
-    g_active_volume = &g_volumes[0];
-    g_installer_root_active = 0;
-    storage_cache_invalidate();
-    if (boot) {
-        for (uint32_t i = 0; i < boot->module_count; ++i) {
-            const struct boot_module *mod = &boot->modules[i];
-            if (storage_text_eq(mod->name, "reliefos-installer-root") ||
-                storage_text_eq(mod->name, "leonos-installer-root")) {
-                found = true;
-                if (mod->end > mod->start) {
-                    mount_ret = storage_mount_ramdisk_root(mod->start,
-                                                          mod->end - mod->start);
-                    if (mount_ret == 0) {
-                        return;
-                    }
-                } else {
-                    mount_ret = -22;
-                }
-                console_error("[reliefnt] installer root ramdisk module mount failed ret=%d bytes=%llu\n",
-                               mount_ret,
-                               (unsigned long long)(mod->end > mod->start
-                                   ? mod->end - mod->start : 0));
-                return;
-            }
-        }
-    }
-    if (!found) {
-        console_warn("[reliefnt] installer root ramdisk module not found; ensure GRUB had enough RAM to load /install/root.fat\n");
-    }
+    console_info("[reliefnt] storage boot root from probed disks fs=%s\n",
+                 storage_root_filesystem_name());
 }
