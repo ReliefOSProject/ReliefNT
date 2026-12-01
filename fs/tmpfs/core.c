@@ -19,7 +19,7 @@ struct tmpfs_entry {
     struct tmpfs_entry *next;
     struct tmpfs_inode *inode;
     uint64_t cookie;
-    char name[RELIEFOS_FS_NAME_LEN];
+    char name[];
 };
 struct tmpfs_inode {
     struct tmpfs_super *owner;
@@ -377,6 +377,26 @@ static struct tmpfs_entry **tmpfs_find(struct tmpfs_inode *dir, const char *name
         e = &(*e)->next;
     return e;
 }
+/** @brief Validate a literal tmpfs entry name.
+ * @param name NUL-terminated name. @return Zero or EINVAL/ENAMETOOLONG.
+ */
+static int tmpfs_validate_name(const char *name)
+{
+    if (!name || !name[0] || !__builtin_strcmp(name, ".") || !__builtin_strcmp(name, ".."))
+        return -22;
+    for (size_t i = 0; name[i]; ++i) {
+        if (name[i] == '/') return -22;
+        if (i == LINUX_NAME_MAX) return -36;
+    }
+    return 0;
+}
+/** @brief Walk a native tmpfs path, optionally ending at its parent.
+ * @param fs Borrowed filesystem. @param path Absolute path.
+ * @param parent Whether to stop before the last component.
+ * @param out Receives the located inode. @param last Parent mode name buffer,
+ * with capacity for LINUX_NAME_MAX plus its terminator.
+ * @return Zero or a negative path error.
+ */
 static int tmpfs_walk(struct tmpfs_super *fs, const char *path, bool parent, struct tmpfs_inode **out,
                       char *last)
 {
@@ -391,7 +411,7 @@ static int tmpfs_walk(struct tmpfs_super *fs, const char *path, bool parent, str
             break;
         if (!tmpfs_dir(n))
             return -20;
-        char name[RELIEFOS_FS_NAME_LEN];
+        char name[LINUX_NAME_MAX + 1];
         unsigned length = 0;
         while (*p && *p != '/') {
             if (length + 1 == sizeof(name))
@@ -436,12 +456,13 @@ int tmpfs_lookup(struct tmpfs_super *fs, const char *path, struct storage_node *
         tmpfs_node(fs, n, out);
     return ret;
 }
+/** @copydoc tmpfs_lookup_child */
 int tmpfs_lookup_child(struct tmpfs_super *fs,uint32_t parent_ino,const char *name,
                          struct storage_node *out)
 {
-    if (!fs || !name || !name[0] || !out) return -22;
-    for (const char *p=name;*p;++p) if (*p=='/') return -22;
-    if (!__builtin_strcmp(name,".") || !__builtin_strcmp(name,"..")) return -22;
+    if (!fs || !out) return -22;
+    int rc = tmpfs_validate_name(name);
+    if (rc) return rc;
     struct tmpfs_inode *parent=tmpfs_inode(fs,parent_ino);
     if (!parent) return -2;
     if (!tmpfs_dir(parent)) return -20;
@@ -450,16 +471,21 @@ int tmpfs_lookup_child(struct tmpfs_super *fs,uint32_t parent_ino,const char *na
     tmpfs_node(fs,entry->inode,out);return 0;
 }
 
+/** @brief Allocate a new directory member with inline variable-length storage.
+ * @param parent Destination directory. @param name Validated entry name.
+ * @param n Referenced inode. @return A fresh unlinked member or NULL.
+ */
 static struct tmpfs_entry *tmpfs_entry_new(struct tmpfs_inode *parent, const char *name,
                                            struct tmpfs_inode *n)
 {
     if (parent->next_cookie == UINT64_MAX)
         return NULL;
-    struct tmpfs_entry *e = kernel_malloc(sizeof(*e));
+    size_t bytes = __builtin_strlen(name) + 1;
+    struct tmpfs_entry *e = kernel_malloc(sizeof(*e) + bytes);
     if (!e)
         return NULL;
     *e = (struct tmpfs_entry){.inode = n, .cookie = parent->next_cookie++};
-    __builtin_memcpy(e->name, name, __builtin_strlen(name) + 1);
+    __builtin_memcpy(e->name, name, bytes);
     return e;
 }
 static void tmpfs_attach(struct tmpfs_inode *parent, struct tmpfs_entry *e)
@@ -492,12 +518,9 @@ int tmpfs_create_child(struct tmpfs_super *fs,uint32_t parent_ino,const char *na
                            uint32_t mode,const char *target,const struct reliefos_permissions *value,
                            struct storage_node *out)
 {
-    if(!fs || !name || !name[0] || !__builtin_strcmp(name,".") || !__builtin_strcmp(name,".."))return -22;
-    size_t length=0;
-    for(;name[length];++length) {
-        if(name[length]=='/')return -22;
-        if(length>=RELIEFOS_FS_NAME_LEN-1)return -36;
-    }
+    if (!fs) return -22;
+    int ret = tmpfs_validate_name(name);
+    if (ret) return ret;
     if(fs->flags&MS_RDONLY)return -30;
     struct tmpfs_inode *parent=tmpfs_inode(fs,parent_ino),*n;
     if(!parent)return -2;
@@ -513,7 +536,7 @@ int tmpfs_create_child(struct tmpfs_super *fs,uint32_t parent_ino,const char *na
     if(target && type!=LINUX_S_IFLNK)return -22;
     if (type == LINUX_S_IFLNK && (!target || !*target))
         return -2;
-    int ret = tmpfs_alloc_inode(fs, mode, &n);
+    ret = tmpfs_alloc_inode(fs, mode, &n);
     if (ret)
         return ret;
     n->parent = parent;
@@ -584,7 +607,7 @@ int tmpfs_create(struct tmpfs_super *fs,const char *path,uint32_t mode,const cha
 {
     if(!fs || !path)return -22;
     if(fs->flags&MS_RDONLY)return -30;
-    struct tmpfs_inode *parent;char name[RELIEFOS_FS_NAME_LEN];
+    struct tmpfs_inode *parent;char name[LINUX_NAME_MAX + 1];
     int ret=tmpfs_walk(fs,path,true,&parent,name);if(ret)return ret;
     return tmpfs_create_child(fs,(uint32_t)parent->stat.st_ino,name,mode,target,NULL,out);
 }
@@ -907,11 +930,9 @@ static void tmpfs_remove(struct tmpfs_super *fs, struct tmpfs_inode *parent, str
  */
 static int tmpfs_mutation_parent(struct tmpfs_super *fs,uint32_t ino,const char *name,struct tmpfs_inode **out)
 {
-    if(!fs || !name || !name[0] || !__builtin_strcmp(name,".") || !__builtin_strcmp(name,".."))return -22;
-    for(size_t i=0;name[i];++i) {
-        if(name[i]=='/')return -22;
-        if(i>=RELIEFOS_FS_NAME_LEN-1)return -36;
-    }
+    if (!fs) return -22;
+    int rc = tmpfs_validate_name(name);
+    if (rc) return rc;
     struct tmpfs_inode *parent=tmpfs_inode(fs,ino);
     if(!parent || !parent->stat.st_nlink)return -2;
     if(!tmpfs_dir(parent))return -20;
@@ -941,7 +962,7 @@ int tmpfs_unlink(struct tmpfs_super *fs,const char *path,bool directory)
 {
     if(!fs)return -22;
     if(fs->flags&MS_RDONLY)return -30;
-    char name[RELIEFOS_FS_NAME_LEN];struct tmpfs_inode *parent;
+    char name[LINUX_NAME_MAX + 1];struct tmpfs_inode *parent;
     int ret=tmpfs_walk(fs,path,true,&parent,name);
     return ret ? ret : tmpfs_unlink_child(fs,(uint32_t)parent->stat.st_ino,name,directory);
 }
@@ -978,7 +999,7 @@ int tmpfs_link(struct tmpfs_super *fs,const char *old_path,const char *new_path)
 {
     if(!fs)return -22;
     if(fs->flags&MS_RDONLY)return -30;
-    char name[RELIEFOS_FS_NAME_LEN];struct tmpfs_inode *node,*parent;
+    char name[LINUX_NAME_MAX + 1];struct tmpfs_inode *node,*parent;
     int ret=tmpfs_walk(fs,old_path,false,&node,NULL);
     if(!ret && tmpfs_dir(node))ret=-1;
     if(!ret)ret=tmpfs_walk(fs,new_path,true,&parent,name);
@@ -1039,22 +1060,44 @@ int tmpfs_rename(struct tmpfs_super *fs,const char *old_path,const char *new_pat
 {
     if(!fs)return -22;
     if(fs->flags&MS_RDONLY)return -30;
-    char old_name[RELIEFOS_FS_NAME_LEN],new_name[RELIEFOS_FS_NAME_LEN];
+    char old_name[LINUX_NAME_MAX + 1], new_name[LINUX_NAME_MAX + 1];
     struct tmpfs_inode *old_parent,*new_parent;
     int ret=tmpfs_walk(fs,old_path,true,&old_parent,old_name);
     if(!ret)ret=tmpfs_walk(fs,new_path,true,&new_parent,new_name);
     return ret ? ret : tmpfs_rename_child(fs,(uint32_t)old_parent->stat.st_ino,old_name,
         (uint32_t)new_parent->stat.st_ino,new_name);
 }
-/** @brief Return one real directory entry with the selected attachment's policy.
- * @param fs Borrowed live filesystem under execution ownership.
- * @param ino Linked directory inode. @param offset Required opaque cursor.
- * @param out Required entry destination. @param mount_flags Effective access flags.
- * @return One entry, zero EOF or negative inode/type errno. Successful entries
- * mark atime unless readonly/noatime/nodiratime; no allocation/I/O or flag mutation.
+/** @brief Select a directory entry and advance a local cursor.
+ * @param dir Live directory. @param cursor Entry cookie, updated on selection.
+ * @param item Receives the referenced inode. @return Borrowed name or NULL at EOF.
  */
-int tmpfs_readdir_with_flags(struct tmpfs_super *fs, uint32_t ino, uint64_t *offset, struct reliefos_dir_entry *out,
-                               uint64_t mount_flags)
+static const char *tmpfs_next_dirent(struct tmpfs_inode *dir, uint64_t *cursor,
+                                   struct tmpfs_inode **item)
+{
+    if (*cursor < 2) {
+        bool parent = (*cursor)++;
+        *item = parent ? dir->parent : dir;
+        return parent ? ".." : ".";
+    }
+    struct tmpfs_entry *entry = dir->entries;
+    while (entry && entry->cookie < *cursor)
+        entry = entry->next;
+    if (!entry)
+        return NULL;
+    *item = entry->inode;
+    *cursor = entry->cookie + 1;
+    return entry->name;
+}
+
+/** @brief Read a Linux name or a legacy name and type from a tmpfs directory.
+ * @param fs Borrowed filesystem. @param ino Directory inode.
+ * @param offset Caller cursor, committed on success. @param name Output buffer.
+ * @param capacity Name buffer size. @param legacy_type Optional legacy result,
+ * which selects entries representable by the fixed-width ABI.
+ * @param mount_flags Effective flags for atime. @return One entry, EOF, or errno.
+ */
+static int tmpfs_read_dirent(struct tmpfs_super *fs, uint32_t ino, uint64_t *offset,
+                             char *name, size_t capacity, uint32_t *legacy_type, uint64_t mount_flags)
 {
     struct tmpfs_inode *n = tmpfs_inode(fs, ino);
     if (!n)
@@ -1063,29 +1106,44 @@ int tmpfs_readdir_with_flags(struct tmpfs_super *fs, uint32_t ino, uint64_t *off
         return -20;
     if (!n->stat.st_nlink)
         return -2;
-    struct tmpfs_inode *item;
-    const char *name;
-    if (*offset < 2) {
-        name = *offset ? ".." : ".";
-        item = *offset ? n->parent : n;
-        ++*offset;
-    } else {
-        struct tmpfs_entry *e = n->entries;
-        while (e && e->cookie < *offset)
-            e = e->next;
-        if (!e)
+    uint64_t next = *offset;
+    for (;;) {
+        struct tmpfs_inode *item;
+        const char *entry_name = tmpfs_next_dirent(n, &next, &item);
+        if (!entry_name)
             return 0;
-        item = e->inode;
-        name = e->name;
-        *offset = e->cookie + 1;
+        size_t bytes = __builtin_strlen(entry_name) + 1;
+        if (bytes > capacity) {
+            if (legacy_type) continue;
+            return -36;
+        }
+        __builtin_memcpy(name, entry_name, bytes);
+        if (legacy_type) {
+            struct storage_node node;
+            tmpfs_node(fs, item, &node);
+            *legacy_type = node.type;
+        }
+        *offset = next;
+        tmpfs_mark_access(n, mount_flags);
+        return 1;
     }
-    struct storage_node node;
-    tmpfs_node(fs, item, &node);
-    __builtin_memset(out, 0, sizeof(*out));
-    out->type = node.type;
-    __builtin_memcpy(out->name, name, __builtin_strlen(name) + 1);
-    tmpfs_mark_access(n,mount_flags);
-    return 1;
+}
+
+/** @copydoc tmpfs_readdir_name */
+int tmpfs_readdir_name(struct tmpfs_super *fs, uint32_t ino, uint64_t *offset,
+                        char *name, size_t capacity, uint64_t mount_flags)
+{
+    return tmpfs_read_dirent(fs, ino, offset, name, capacity, NULL, mount_flags);
+}
+
+/** @copydoc tmpfs_readdir_with_flags */
+int tmpfs_readdir_with_flags(struct tmpfs_super *fs, uint32_t ino, uint64_t *offset,
+                               struct reliefos_dir_entry *out, uint64_t mount_flags)
+{
+    struct reliefos_dir_entry entry = {0};
+    int rc = tmpfs_read_dirent(fs, ino, offset, entry.name, sizeof(entry.name), &entry.type, mount_flags);
+    if (rc > 0) *out = entry;
+    return rc;
 }
 /** @brief Enumerate a raw directory using its filesystem's default policy.
  * @param fs Borrowed live filesystem under execution ownership.
@@ -1153,6 +1211,9 @@ int tmpfs_utimens(struct tmpfs_super *fs, uint32_t ino, int64_t atime, int64_t m
         tmpfs_changed(n, false);
     return 0;
 }
+/** @brief Report tmpfs geometry, quotas and the Linux component limit.
+ * @param fs Borrowed live filesystem. @param out Required statfs destination.
+ */
 void tmpfs_statfs(struct tmpfs_super *fs, struct linux_statfs_abi *out)
 {
     *out = (struct linux_statfs_abi){
@@ -1164,7 +1225,7 @@ void tmpfs_statfs(struct tmpfs_super *fs, struct linux_statfs_abi *out)
         .f_bavail = fs->max_pages ? fs->max_pages - fs->used_pages : 0,
         .f_files = fs->max_inodes,
         .f_ffree = fs->max_inodes ? fs->max_inodes - fs->used_inodes : 0,
-        .f_namelen = RELIEFOS_FS_NAME_LEN - 1,
+        .f_namelen = LINUX_NAME_MAX,
         .f_flags = LINUX_ST_VALID |
                    (fs->flags & (MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_NOATIME | MS_NODIRATIME)) |
                    ((fs->flags & MS_RELATIME) ? LINUX_ST_RELATIME : 0)};

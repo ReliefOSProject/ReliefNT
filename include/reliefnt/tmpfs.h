@@ -131,7 +131,7 @@ int tmpfs_get_page(struct tmpfs_super *fs, uint32_t ino, uint64_t offset, uint64
  */
 bool tmpfs_page_resident(struct tmpfs_super *fs, uint32_t ino, uint64_t offset);
 int tmpfs_readdir(struct tmpfs_super *fs, uint32_t ino, uint64_t *offset, struct reliefos_dir_entry *out);
-/** @brief Enumerate one actual directory using this attachment's atime policy.
+/** @brief Enumerate legacy-representable names with this attachment's atime policy.
  * @param fs Borrowed live filesystem under execution ownership.
  * @param ino Retained linked directory inode.
  * @param offset Required opaque cursor, advanced only for a returned entry.
@@ -142,6 +142,14 @@ int tmpfs_readdir(struct tmpfs_super *fs, uint32_t ino, uint64_t *offset, struct
  */
 int tmpfs_readdir_with_flags(struct tmpfs_super *fs,uint32_t ino,uint64_t *offset,
                                struct reliefos_dir_entry *out,uint64_t mount_flags);
+/** @brief Enumerate a full Linux tmpfs component for getdents/getdents64.
+ * @param fs Borrowed filesystem under execution ownership. @param ino Directory.
+ * @param offset Cursor, advanced only on success. @param name Output buffer.
+ * @param capacity Available space including NUL. @param mount_flags Access flags.
+ * @return One entry, zero EOF, or a negative errno. No allocation or I/O.
+ */
+int tmpfs_readdir_name(struct tmpfs_super *fs, uint32_t ino, uint64_t *offset,
+                        char *name, size_t capacity, uint64_t mount_flags);
 int tmpfs_unlink(struct tmpfs_super *fs, const char *path, bool directory);
 int tmpfs_link(struct tmpfs_super *fs, const char *old_path, const char *new_path);
 int tmpfs_rename(struct tmpfs_super *fs, const char *old_path, const char *new_path);

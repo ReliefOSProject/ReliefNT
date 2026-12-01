@@ -58,6 +58,16 @@ static int tmpfs_native_readdir(struct storage_volume *volume,const struct stora
 {
     return tmpfs_readdir_with_flags(volume->tmpfs,node->first_cluster,cursor,entry,mount_flags);
 }
+/** @brief Read a full Linux component from a retained tmpfs directory.
+ * @param volume Borrowed instance. @param node Directory. @param cursor Entry cookie.
+ * @param name Output buffer. @param capacity Name buffer size. @param mount_flags Access flags.
+ * @return One entry, zero EOF, or negative errno. Execution ownership required.
+ */
+static int tmpfs_native_readdir_name(struct storage_volume *volume, const struct storage_node *node,
+                                      uint64_t *cursor, char *name, size_t capacity, uint64_t mount_flags)
+{
+    return tmpfs_readdir_name(volume->tmpfs, node->first_cluster, cursor, name, capacity, mount_flags);
+}
 /** @brief Query/store authorized builtin memory inode ownership and mode.
  * @param volume Borrowed pinned instance. @param node Actual retained inode.
  * @param value Required result or authorized metadata. @param write Store if true.
@@ -218,6 +228,7 @@ const struct storage_filesystem_ops storage_tmpfs_ops={
     .utimens=tmpfs_native_utimens,
     .read=tmpfs_native_read,
     .readdir=tmpfs_native_readdir,
+    .readdir_name=tmpfs_native_readdir_name,
     .root=tmpfs_native_root,
     .lookup=tmpfs_native_lookup,
     .readlink=tmpfs_native_readlink

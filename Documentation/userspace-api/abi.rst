@@ -251,6 +251,10 @@ RECONFIGURE 使用这些值；参数写入只要求有效上下文描述符，�
 mountinfo 报告同一设备号，绑定挂载则沿用原实例的设备号。最后的挂载和
 inode 引用释放且相关缓存回收后，设备号才能重用。
 
+tmpfs 支持最长 255 字节的路径分量。 ``statfs`` 报告该上限，
+``getdents`` 和 ``getdents64`` 返回完整名称。旧 ReliefOS 目录接口只枚举固定字段
+可以容纳的名称。
+
 ``fsopen("proc", FSOPEN_CLOEXEC)`` 也可创建独立 proc 上下文，随后通过
 ``FSCONFIG_CMD_CREATE``、``fsmount`` 和 ``move_mount`` 创建并接入挂载。
 ``FSCONFIG_SET_STRING`` 接受支持的 ``hidepid`` 和 ``gid`` 参数，挂载属性由
