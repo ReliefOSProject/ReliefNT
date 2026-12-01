@@ -21,12 +21,18 @@ static int multi_mode, stuck_second;
 static const struct reliefnt_netdev_ops *networks[2];
 static void *contexts[2];
 static unsigned network_count;
+static uint64_t fixture_tick;
 static int fail_mmio_map;
 static unsigned mmio_map_calls, mmio_maps, mmio_unmaps;
 static uint16_t command_bits;
 static uint8_t *registers;
 static uint16_t command_bits_second;
 static uint8_t *registers_second;
+static uint64_t ticks(void) { return fixture_tick; }
+void kernel_spin_lock_irqsave(struct kernel_spinlock *lock, uint64_t *flags)
+{ assert(!lock->state); lock->state = 1; *flags = 0; }
+void kernel_spin_unlock_irqrestore(struct kernel_spinlock *lock, uint64_t flags)
+{ assert(lock->state == 1 && !flags); lock->state = 0; }
 static uint64_t allocate(uint32_t count)
 {
     if (allocations == allocation_limit) return 0;
@@ -254,9 +260,19 @@ int main(void)
     *(uint32_t *)(registers_second+E1000_REG_RAL)=0x12345602;
     *(uint32_t *)(registers_second+E1000_REG_RAH)=E1000_RAH_AV|0x9876;
     command_bits_second=7; multi_mode=1;
-    assert(!e1000_driver_init(&api) && network_count==2 && contexts[0]!=contexts[1]);
+    struct reliefos_driver_kernel_api sampled_api = api;
+    sampled_api.ticks = ticks;
+    assert(!e1000_driver_init(&sampled_api) && network_count==2 && contexts[0]!=contexts[1]);
     struct e1000_state *first=contexts[0], *second=contexts[1];
     assert(first->pci.slot==0 && second->pci.slot==1 && first->rx_phys!=second->rx_phys);
+    *(uint32_t *)(registers_second + E1000_REG_STATUS) = 0;
+    assert(networks[1]->is_ready(second));
+    ++fixture_tick;
+    assert(!networks[1]->is_ready(second) && networks[0]->is_ready(first));
+    *(uint32_t *)(registers_second + E1000_REG_STATUS) = E1000_STATUS_LINK;
+    assert(!networks[1]->is_ready(second));
+    ++fixture_tick;
+    assert(networks[1]->is_ready(second));
     first->rx_buf[0][0]=0xa1; first->rx[0].length=1; first->rx[0].status=3;
     second->rx_buf[0][0]=0xb2; second->rx[0].length=1; second->rx[0].status=3;
     assert(networks[1]->poll(contexts[1],frame,sizeof(frame),&length)==1 && frame[0]==0xb2);

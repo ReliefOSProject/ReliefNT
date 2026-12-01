@@ -26,6 +26,8 @@ struct reliefos_permissions {
     uint32_t gid;
 };
 /** @brief Assemble the initial shared namespace from explicit boot roles.
+ * @param mount_boot_esp True to attach the discovered ESP at /boot. False
+ * leaves boot mount policy to the real root's fstab.
  * @return Zero or negative errno. Called once after root/controller probing,
  * before kernel configuration readers, runtime-directory preparation or PID1,
  * under exclusive execution ownership with synchronous storage. Publishes
@@ -34,7 +36,7 @@ struct reliefos_permissions {
  * Failure retires unpublished mounts and this call's new shm context; existing
  * backends are never destroyed. No graph/module lock spans provider callbacks.
  */
-int storage_namespace_bootstrap(void);
+int storage_namespace_bootstrap(bool mount_boot_esp);
 
 /* Legacy installation records are internal-only while boot storage is being
  * simplified.  They are deliberately absent from the public SDK; userland
@@ -440,6 +442,13 @@ void storage_init_installer_root(const struct boot_info *boot);
  *          writes disks through the storage subsystem's own locking.
  */
 void storage_mount_boot_root(const struct boot_info *boot, bool ramdisk_root);
+
+/** @brief Attempt the explicitly named plain ext4 root before loading initramfs.
+ * @param boot Borrowed handoff with a root=PARTUUID selector.
+ * @return True with a validated ext4 root ready for namespace construction.
+ * False leaves no attempted mount published. BSP exclusive boot context.
+ */
+bool storage_try_direct_root(const struct boot_info *boot);
 /**
  * @brief Report whether the reserved runtime-root filesystem instance is ready.
  * @return True after successful native root discovery, false before or on failure.

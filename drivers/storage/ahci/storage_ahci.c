@@ -42,18 +42,21 @@ static int ahci_async_fast_poll_idle(struct ahci_hba_port *port)
     return -RELIEFOS_EAGAIN;
 }
 
-/** @brief Briefly wait for slot-zero hardware completion, without consuming data.
+/** @brief Wait for slot zero with bounded, less frequent error-register polling.
  * @param port Stable mapped port under transport exclusion.
+ * @param limit Maximum polls for the caller's synchronous or async budget.
  * @return Zero for completion, -EIO for TFES, or -EAGAIN while hardware owns CI.
+ * The caller always checks final interrupt status before accepting data.
  */
-static int ahci_async_fast_poll_command(struct ahci_hba_port *port)
+static int ahci_poll_command(struct ahci_hba_port *port, uint32_t limit)
 {
-    for (uint32_t i = 0; i < AHCI_ASYNC_FAST_POLL_SPINS; ++i) {
-        if (ahci_interrupt_status(port) & AHCI_PORT_ERROR_MASK) return -5;
+    for (uint32_t i = 0; i < limit; ++i) {
         if (!(port->ci & 1u)) return 0;
+        if ((i & 7u) == 0 && (ahci_interrupt_status(port) & AHCI_PORT_ERROR_MASK))
+            return -5;
         ahci_cpu_relax();
     }
-    return -RELIEFOS_EAGAIN;
+    return (ahci_interrupt_status(port) & AHCI_PORT_ERROR_MASK) ? -5 : -RELIEFOS_EAGAIN;
 }
 
 /** @brief Wait for the taskfile before preparing a command, preserving async retry.
@@ -124,30 +127,22 @@ static int ahci_pending_poll(void *destination)
     struct ahci_hba_port *port = ahci_pending_command.port;
     struct ahci_port_dma *dma = ahci_pending_command.dma;
     if (!ahci_pending_command.active || !port) return -22;
-    if (ahci_interrupt_status(port) & AHCI_PORT_ERROR_MASK) goto failed;
     if (port->ci & 1u) {
-        if (!ahci_pending_command.write && storage_async_can_yield()) {
-            int result = ahci_async_fast_poll_command(port);
-            if (result != -RELIEFOS_EAGAIN) goto complete;
-            if (time_ticks() - ahci_pending_command.start_tick < AHCI_ASYNC_TIMEOUT_TICKS) {
+        bool asynchronous = !ahci_pending_command.write && storage_async_can_yield();
+        int result = ahci_poll_command(port, asynchronous ? AHCI_ASYNC_FAST_POLL_SPINS : AHCI_WAIT_SPINS);
+        if (result == -5) goto failed;
+        if (result == -RELIEFOS_EAGAIN) {
+            if (asynchronous &&
+                time_ticks() - ahci_pending_command.start_tick < AHCI_ASYNC_TIMEOUT_TICKS) {
                 if(dma && dma->irq_enabled)
                     storage_wait_hint(ahci_pending_command.start_tick+AHCI_ASYNC_TIMEOUT_TICKS);
                 return -RELIEFOS_EAGAIN;
             }
-            ahci_log_pending_failure("timeout", port);
+            ahci_log_pending_failure(asynchronous ? "timeout" : "wait timeout", port);
             ahci_pending_clear();
             return -5;
         }
-        for (uint32_t i = 0; i < AHCI_WAIT_SPINS; ++i) {
-            if (ahci_interrupt_status(port) & AHCI_PORT_ERROR_MASK) goto failed;
-            if (!(port->ci & 1u)) goto complete;
-            ahci_cpu_relax();
-        }
-        ahci_log_pending_failure("wait timeout", port);
-        ahci_pending_clear();
-        return -5;
     }
-complete:
     if (ahci_interrupt_status(port) & AHCI_PORT_ERROR_MASK) goto failed;
     ahci_memory_barrier();
     if (dma && dma->data.busy) {

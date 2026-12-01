@@ -1,15 +1,6 @@
 #include "internal.h"
 
 /**
- * @brief Allocate a same-layout RAM surface for one fullscreen text replay.
- * @param target Receives a copy of the active framebuffer descriptor.
- * @param pixels Receives the allocated backing storage on success.
- * @return True when a valid surface was allocated.
- */
-static bool fb_console_allocate_replay_target(struct framebuffer *target,
-                                              uint8_t **pixels);
-
-/**
  * @brief Save the graphical framebuffer before a text VT paints over it.
  */
 static void console_save_graphic_frame(void);
@@ -57,8 +48,7 @@ static struct console_vt_surface *fb_console_vt_surface(uint32_t number)
         return surface;
     if (surface->frame.pixels) kernel_free(surface->frame.pixels);
     *surface = (struct console_vt_surface){0};
-    uint8_t *pixels;
-    if (!fb_console_allocate_replay_target(&surface->frame, &pixels)) return NULL;
+    if (!fb_console_allocate_surface(&surface->frame, active)) return NULL;
     return surface;
 }
 
@@ -132,9 +122,7 @@ static void fb_console_save_active_text(void)
     if (!console_active_vt || console_vt_graphical || !fb_console_enabled) return;
     struct console_vt_surface *surface = fb_console_vt_surface(console_active_vt);
     if (!surface) return;
-    const struct framebuffer *active = framebuffer_get();
-    __builtin_memcpy(surface->frame.pixels, active->pixels,
-        (size_t)active->pitch * active->height);
+    fb_console_copy_surface(&surface->frame, fb_console_framebuffer());
     fb_console_state_save(&surface->state);
     surface->initialized = true;
 }
@@ -196,43 +184,27 @@ static void fb_console_write_background(uint32_t number, const char *bytes, size
 }
 
 /**
- * @brief Allocate a same-layout RAM surface for one fullscreen text replay.
- * @param target Receives a copy of the active framebuffer descriptor.
- * @param pixels Receives the allocated backing storage on success.
- * @return True when a valid surface was allocated.
+ * @brief Allocate visible or staged text pixels in ordinary RAM.
+ * @param frame Receives the layout and allocation.
+ * @param display Live framebuffer layout without ownership transfer.
+ * @return True when allocation succeeds and the caller can paint the surface.
  */
-static bool fb_console_allocate_replay_target(struct framebuffer *target,
-                                              uint8_t **pixels)
+bool fb_console_allocate_surface(struct framebuffer *frame, const struct framebuffer *display)
 {
-    const struct framebuffer *active = framebuffer_get();
     uint64_t visible_row_bytes;
     uint64_t allocation_bytes;
-    uint8_t *storage;
 
-    if (!target || !pixels) {
+    if (!display->available || !display->pixels || !display->width ||
+        !display->height || (display->bytes_per_pixel != 3u && display->bytes_per_pixel != 4u))
         return false;
-    }
-    *pixels = NULL;
-    if (!active->available || !active->pixels ||
-        !active->width || !active->height ||
-        (active->bytes_per_pixel != 3u && active->bytes_per_pixel != 4u)) {
+    visible_row_bytes = (uint64_t)display->width * display->bytes_per_pixel;
+    allocation_bytes = (uint64_t)display->pitch * display->height;
+    if (display->pitch < visible_row_bytes || allocation_bytes > SIZE_MAX)
         return false;
-    }
-    visible_row_bytes = (uint64_t)active->width * active->bytes_per_pixel;
-    if (active->pitch < visible_row_bytes) {
-        return false;
-    }
-    allocation_bytes = (uint64_t)active->pitch * active->height;
-    if (!allocation_bytes || allocation_bytes > (uint64_t)(size_t)-1) {
-        return false;
-    }
-    storage = kernel_malloc((size_t)allocation_bytes);
-    if (!storage) {
-        return false;
-    }
-    *target = *active;
-    target->pixels = (uint32_t *)(void *)storage;
-    *pixels = storage;
+    uint32_t *pixels = kernel_malloc((size_t)allocation_bytes);
+    if (!pixels) return false;
+    *frame = *display;
+    frame->pixels = pixels;
     return true;
 }
 
@@ -360,25 +332,17 @@ void console_vt_activate(uint32_t number, bool graphical)
         console_present();
         return;
     }
+    fb_console_buffer_visible();
     struct console_vt_surface *surface = fb_console_vt_surface(number);
     if (surface) fb_console_render_target = &surface->frame;
     if (surface && surface->initialized) fb_console_state_restore(&surface->state);
     else fb_console_replay_terminal(number);
     surface = fb_console_vt_surface(number);
+    fb_console_render_target = NULL;
     if (surface) {
         fb_console_state_save(&surface->state);
         surface->initialized = true;
-        const struct framebuffer *active = framebuffer_get();
-        size_t visible_row_bytes =
-            (size_t)active->width * active->bytes_per_pixel;
-        for (uint32_t row = 0; row < active->height; ++row) {
-            uint8_t *destination = (uint8_t *)active->pixels +
-                                   (uint64_t)row * active->pitch;
-            const uint8_t *source = (const uint8_t *)surface->frame.pixels +
-                                    (uint64_t)row * surface->frame.pitch;
-            __builtin_memcpy(destination, source, visible_row_bytes);
-        }
-        fb_console_render_target = NULL;
+        fb_console_copy_surface(fb_console_framebuffer(), &surface->frame);
     }
     const struct framebuffer *active = framebuffer_get();
     fb_console_mark_damage(0, 0, active->width, active->height);

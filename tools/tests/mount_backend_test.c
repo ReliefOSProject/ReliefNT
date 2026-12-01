@@ -495,7 +495,7 @@ static void initial_optical_namespace(void)
     struct tmpfs_super *fs=g_volumes[0].tmpfs;
     for(size_t i=0;i<sizeof(directories)/sizeof(directories[0]);++i)
         assert(!tmpfs_create(fs,directories[i],LINUX_S_IFDIR|0755,NULL,NULL));
-    assert(!storage_namespace_bootstrap());
+    assert(!storage_namespace_bootstrap(true));
     struct vfs_namespace *without_media=vfs_system_namespace();assert(without_media);
     struct vfs_path root={0},node={0};assert(!vfs_namespace_root(without_media,&root));
     assert(!vfs_path_lookup(without_media,&root,&root,"/dev/shm",0,&node));
@@ -505,7 +505,7 @@ static void initial_optical_namespace(void)
     assert(!vfs_namespace_destroy(without_media));
 
     assert(!tmpfs_create(fs,"/media",LINUX_S_IFDIR|0755,NULL,NULL));
-    assert(!storage_namespace_bootstrap());
+    assert(!storage_namespace_bootstrap(true));
     struct vfs_namespace *ns=vfs_system_namespace();assert(ns);
     struct vfs_path optical={0};assert(!vfs_namespace_root(ns,&root));
     assert(!vfs_path_lookup(ns,&root,&root,"/media/cdrom0",0,&optical));
@@ -1658,7 +1658,7 @@ static void initial_root_access_policy(void)
         g_volumes[0].mount_flags=cases[i].input;
         g_volumes[0].fs_ops=cases[i].forced_readonly==1 ? &readonly_ops : saved_ops;
         g_volumes[0].read_only_reason=cases[i].forced_readonly==2 ? STORAGE_EXT4_READ_ONLY_JOURNAL_CORRUPT : saved_readonly;
-        assert(!storage_namespace_bootstrap());
+        assert(!storage_namespace_bootstrap(true));
         struct vfs_namespace *ns=vfs_system_namespace();assert(ns);
         struct vfs_path root={0},file={0};assert(!vfs_namespace_root(ns,&root));
         assert((vfs_path_mount_flags(&root)&VFS_MOUNT_POLICY_MASK)==cases[i].policy);
@@ -1721,12 +1721,12 @@ static void production_initial_namespace(struct tmpfs_super *rootfs)
             g_volumes[slot]=(struct storage_volume){.volume_id=slot,.ready=true};
 
     initial_sysfs_error=true;
-    assert(storage_namespace_bootstrap()==-EIO && !vfs_system_namespace());
+    assert(storage_namespace_bootstrap(true)==-EIO && !vfs_system_namespace());
     boot_device_volume=storage_mounted_volume(STORAGE_RUNTIME_TMPFS_FIRST);
     initial_runtime_retired();initial_sysfs_error=false;
     bool success=false;
     for(int budget=0;budget<80;++budget) {
-        test_fail_heap_after=budget;int rc=storage_namespace_bootstrap();test_fail_heap_after=-1;
+        test_fail_heap_after=budget;int rc=storage_namespace_bootstrap(true);test_fail_heap_after=-1;
         if(rc)assert(rc==-ENOMEM && !vfs_system_namespace());
         else {
             struct vfs_namespace *ns=vfs_system_namespace();assert(ns);
@@ -2217,7 +2217,7 @@ static void initial_disk_root_access(struct vfs_namespace *existing,struct stora
         g_volumes[slot]=(struct storage_volume){.volume_id=slot,.kind=STORAGE_VOLUME_ANONYMOUS,
             .ready=true,.filesystem=STORAGE_FILESYSTEM_TMPFS,.fs_ops=&storage_tmpfs_ops,.tmpfs=fs};
     }
-    assert(!g_volumes[3].ready && !storage_namespace_bootstrap());
+    assert(!g_volumes[3].ready && !storage_namespace_bootstrap(true));
     struct vfs_namespace *ns=vfs_system_namespace();assert(ns);
     struct vfs_path root={0},file={0};assert(!vfs_namespace_root(ns,&root));
     assert(vfs_path_context(&root)==volume && (vfs_path_mount_flags(&root)&MS_RELATIME));

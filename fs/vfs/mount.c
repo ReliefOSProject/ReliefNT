@@ -347,6 +347,18 @@ void storage_init(void)
     if(!root_ready)console_error("[reliefnt] no registered GPT root filesystem found\n");
 }
 
+bool storage_try_direct_root(const struct boot_info *boot)
+{
+    storage_boot_root_configure(boot ? boot->cmdline : NULL);
+    if (!storage_boot_root_requested()) return false;
+    storage_init();
+    if (g_volumes[STORAGE_VOLUME_ROOT].ready &&
+        g_volumes[STORAGE_VOLUME_ROOT].filesystem == STORAGE_FILESYSTEM_EXT4)
+        return true;
+    storage_boot_reset();
+    return false;
+}
+
 /**
  * @brief Look up a named Multiboot module and return its byte range.
  * @param boot Parsed boot information; may be NULL.

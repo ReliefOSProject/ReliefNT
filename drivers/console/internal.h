@@ -252,9 +252,25 @@ extern bool fb_ansi_private;
 
 /**
  * @brief Return the framebuffer currently used by the text renderer.
- * @return The temporary replay surface, or the active framebuffer.
+ * @return The temporary replay surface, visible text buffer, or framebuffer.
  */
 const struct framebuffer *fb_console_framebuffer(void);
+
+/** @brief Allocate a RAM surface matching a validated display layout.
+ * @param frame Receives the owned surface on success. @param display Layout to copy.
+ * @return True on allocation success. Caller initializes the visible pixels.
+ */
+bool fb_console_allocate_surface(struct framebuffer *frame, const struct framebuffer *display);
+
+/** @brief Prepare RAM for a full repaint of the visible text console.
+ * Serialized by the console owner. Allocation failure keeps direct rendering.
+ */
+void fb_console_buffer_visible(void);
+
+/** @brief Flush pending text pixels and return to direct panic rendering.
+ * No allocation, free, or framebuffer damage locks.
+ */
+void fb_console_panic_direct(void);
 
 uint32_t console_panel(void);
 

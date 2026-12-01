@@ -345,12 +345,11 @@ static void test_explicit_framebuffer_target(void)
     assert(target_pixels[0] == 0xa5u);
 
     struct framebuffer active = fb;
-    struct framebuffer replay_target;
-    uint8_t *replay_pixels = (uint8_t *)(uintptr_t)1u;
+    struct framebuffer replay_target = {0};
     uint32_t calls_before = allocation_calls;
     fb.pitch = fb.width * fb.bytes_per_pixel - 1u;
-    assert(!fb_console_allocate_replay_target(&replay_target, &replay_pixels));
-    assert(replay_pixels == NULL);
+    assert(!fb_console_allocate_surface(&replay_target, &fb));
+    assert(replay_target.pixels == NULL);
     assert(allocation_calls == calls_before);
     fb = active;
 }

@@ -10,8 +10,9 @@
  * macros with -D to exercise eviction at small scale. */
 
 #ifndef EXT4_BLOCK_CACHE_ENTRIES
-#define EXT4_BLOCK_CACHE_ENTRIES 64u
+#define EXT4_BLOCK_CACHE_ENTRIES 512u
 #endif
+#define EXT4_CACHE_SET_WAYS 64u
 #ifndef EXT4_INODE_CACHE_ENTRIES
 #define EXT4_INODE_CACHE_ENTRIES 64u
 #endif
@@ -31,22 +32,26 @@ struct storage_ext4_cache_entry {
     uint8_t dirty;
     uint8_t pinned;
     uint8_t checksum_ok;
-    uint8_t data[EXT4_MAX_BLOCK_SIZE];
+    uint8_t *data;
 };
 
 struct ext4_cache_table {
     struct storage_ext4_cache_entry *entries;
     uint64_t age_clock;
-    uint32_t capacity;
+    uint32_t limit, capacity;
     uint64_t physical;
     uint32_t pages;
 };
 
+struct ext4_cache_set_range {
+    uint32_t first, end;
+};
+
 static struct ext4_cache_table ext4_cache_tables[] = {
-    {.capacity = EXT4_BLOCK_CACHE_ENTRIES},
-    {.capacity = EXT4_INODE_CACHE_ENTRIES},
-    {.capacity = EXT4_DIR_CACHE_ENTRIES},
-    {.capacity = EXT4_JOURNAL_CACHE_ENTRIES},
+    {.limit = EXT4_BLOCK_CACHE_ENTRIES},
+    {.limit = EXT4_INODE_CACHE_ENTRIES},
+    {.limit = EXT4_DIR_CACHE_ENTRIES},
+    {.limit = EXT4_JOURNAL_CACHE_ENTRIES},
 };
 #define EXT4_CACHE_TABLE_BLOCK 0
 #define EXT4_CACHE_TABLE_COUNT \
@@ -87,6 +92,20 @@ int ext4_cache_block_range(const struct storage_volume *volume, uint64_t block,
     return 0;
 }
 
+/** @brief Select one eviction set for an exact volume/block key.
+ * @param table Allocated cache domain. @param volume Borrowed instance.
+ * @param block Filesystem block. @return Half-open range of entry indices.
+ */
+static struct ext4_cache_set_range ext4_cache_set(const struct ext4_cache_table *table,
+                                                 const struct storage_volume *volume, uint64_t block)
+{
+    uint32_t sets = (table->capacity + EXT4_CACHE_SET_WAYS - 1u) / EXT4_CACHE_SET_WAYS;
+    uint64_t key = block ^ (block >> 7) ^ ((uintptr_t)volume >> 6);
+    uint32_t first = (uint32_t)(key % sets) * EXT4_CACHE_SET_WAYS;
+    uint32_t end = first + EXT4_CACHE_SET_WAYS;
+    return (struct ext4_cache_set_range){first, end < table->capacity ? end : table->capacity};
+}
+
 static struct storage_ext4_cache_entry *ext4_cache_lookup(struct ext4_cache_table *table,
                                                           const struct storage_volume *volume,
                                                           uint64_t block)
@@ -94,7 +113,8 @@ static struct storage_ext4_cache_entry *ext4_cache_lookup(struct ext4_cache_tabl
     if (!table->entries) {
         return NULL;
     }
-    for (uint32_t i = 0; i < table->capacity; ++i) {
+    struct ext4_cache_set_range set = ext4_cache_set(table, volume, block);
+    for (uint32_t i = set.first; i < set.end; ++i) {
         struct storage_ext4_cache_entry *entry = &table->entries[i];
         if (entry->valid && entry->volume == volume && entry->block == block &&
             entry->volume_generation == volume->mount_generation) {
@@ -111,29 +131,33 @@ static struct storage_ext4_cache_entry *ext4_cache_lookup(struct ext4_cache_tabl
  */
 static bool ext4_cache_ensure(struct ext4_cache_table *table)
 {
-    size_t bytes;
-    uint64_t phys;
-
     if (table->entries) {
         return true;
     }
-    bytes = sizeof(*table->entries) * (size_t)table->capacity;
-    /* Keep the bounded cache outside the fixed kernel image load region, as
-     * ext2_cache does; an allocation failure only disables caching. */
-    phys = mm_alloc_pages((uint32_t)((bytes + 4095u) / 4096u));
-    if (!phys) {
-
-        return false;
+    /* Keep lookup/alias scans on compact headers and off the payload pages.
+     * When contiguous storage is tight, retry with one original-size set. */
+    uint32_t count = table->limit;
+    for (;;) {
+        size_t headers = sizeof(*table->entries) * count;
+        size_t bytes = headers + (size_t)count * EXT4_MAX_BLOCK_SIZE;
+        uint32_t pages = (uint32_t)((bytes + 4095u) / 4096u);
+        uint64_t phys = mm_alloc_pages(pages);
+        struct storage_ext4_cache_entry *entries = phys ? mm_phys_to_virt(phys) : NULL;
+        if (entries) {
+            storage_memzero(entries, headers);
+            uint8_t *data = (uint8_t *)entries + headers;
+            for (uint32_t i = 0; i < count; ++i)
+                entries[i].data = data + (size_t)i * EXT4_MAX_BLOCK_SIZE;
+            table->entries = entries;
+            table->capacity = count;
+            table->physical = phys;
+            table->pages = pages;
+            return true;
+        }
+        if (phys) mm_free_pages(phys, pages);
+        if (count <= EXT4_CACHE_SET_WAYS) return false;
+        count = EXT4_CACHE_SET_WAYS;
     }
-    table->entries = (struct storage_ext4_cache_entry *)mm_phys_to_virt(phys);
-    if (!table->entries) {
-        mm_free_pages(phys, (uint32_t)((bytes + 4095u) / 4096u));
-        return false;
-    }
-    storage_memzero(table->entries, bytes);
-    table->physical = phys;
-    table->pages = (uint32_t)((bytes + 4095u) / 4096u);
-    return true;
 }
 
 static int ext4_cache_write_back(const struct storage_volume *volume,
@@ -175,22 +199,15 @@ static struct storage_ext4_cache_entry *ext4_cache_fill(struct ext4_cache_table 
             return entry;
         }
     }
-    for (uint32_t i = 0; i < table->capacity; ++i) {
-        if (!table->entries[i].valid) {
-            victim = &table->entries[i];
+    struct ext4_cache_set_range set = ext4_cache_set(table, volume, block);
+    for (uint32_t i = set.first; i < set.end; ++i) {
+        struct storage_ext4_cache_entry *entry = &table->entries[i];
+        if (!entry->valid) {
+            victim = entry;
             break;
         }
-    }
-    if (!victim) {
-        for (uint32_t i = 0; i < table->capacity; ++i) {
-            struct storage_ext4_cache_entry *entry = &table->entries[i];
-            if (entry->pinned) {
-                continue;
-            }
-            if (!victim || entry->age < victim->age) {
-                victim = entry;
-            }
-        }
+        if (!entry->pinned && (!victim || entry->age < victim->age))
+            victim = entry;
     }
     if (!victim) {
         /* Capacity is full and every entry is pinned. */
@@ -293,7 +310,8 @@ static int ext4_cache_read_blocks(struct storage_volume *v, uint64_t first,
         ++v->ext4.read_commands; v->ext4.read_blocks += run;
         for (uint32_t j = 0; caching && j < run; ++j) {
             struct storage_ext4_cache_entry *victim = NULL;
-            for (uint32_t i = 0; i < table->capacity; ++i) {
+            struct ext4_cache_set_range set = ext4_cache_set(table, v, first + done + j);
+            for (uint32_t i = set.first; i < set.end; ++i) {
                 struct storage_ext4_cache_entry *candidate = &table->entries[i];
                 if (!candidate->valid) { victim = candidate; break; }
                 if (!candidate->pinned && !candidate->dirty &&
@@ -337,17 +355,6 @@ int storage_ext4_cache_read_blocks(struct storage_volume *v, uint64_t first,
         !info.max_blocks) return -RELIEFOS_EOPNOTSUPP;
     struct ext4_cache_table *table = &ext4_cache_tables[EXT4_CACHE_TABLE_BLOCK];
     bool caching = ext4_cache_ensure(table);
-    uint32_t hits = 0;
-    for (uint32_t i = 0; caching && i < table->capacity; ++i) {
-        const struct storage_ext4_cache_entry *e = &table->entries[i];
-        if (e->valid && e->volume == v &&
-            e->volume_generation == v->mount_generation &&
-            e->block >= first && e->block - first < count) ++hits;
-    }
-    if (hits<count && v->ext4.journal) for (uint32_t i=0;i<count;i++) {
-        if (storage_ext4_journal_owns(v,first+i) &&
-            !ext4_cache_lookup(table,v,first+i)) ++hits;
-    }
     /* A replay restarts at first, potentially after inode/extent lookups evict
      * earlier data. Cache capacity alone cannot guarantee prefix residency.
      * Only an entirely uncached single command has a stable retry identity. */
@@ -355,7 +362,14 @@ int storage_ext4_cache_read_blocks(struct storage_volume *v, uint64_t first,
     uint64_t first_lba = lba - (uint64_t)(count - 1) * sectors;
     uint64_t total = (uint64_t)count * sectors;
     bool synchronous = first_lba % factor || total % factor || total / factor > info.max_blocks ||
-        count > EXT4_READAHEAD_BLOCKS || (hits && hits < count);
+        count > EXT4_READAHEAD_BLOCKS;
+    if (!synchronous && count > 1) {
+        bool first_cached = ext4_cache_lookup(table, v, first) || storage_ext4_journal_owns(v, first);
+        for (uint32_t i = 1; !synchronous && i < count; ++i) {
+            bool cached = ext4_cache_lookup(table, v, first + i) || storage_ext4_journal_owns(v, first + i);
+            synchronous = cached != first_cached;
+        }
+    }
     struct storage_io_context saved;
     if (synchronous) storage_kernel_context_enter(&saved);
     ret = ext4_cache_read_blocks(v, first, count, out, caching);
@@ -543,7 +557,7 @@ int storage_ext4_cache_release(void)
         uint64_t physical = table->physical;
         uint32_t pages = table->pages;
         table->entries = NULL;
-        table->physical = table->pages = table->age_clock = 0;
+        table->physical = table->pages = table->age_clock = table->capacity = 0;
         if (physical) mm_free_pages(physical, pages);
     }
     return 0;

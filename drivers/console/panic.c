@@ -74,6 +74,7 @@ struct console_panic_context console_panic_begin(void)
         state->charset[0] = state->charset[1] = state->charset_bank = 0;
     }
     if (usable && !context.graphical) fb_console_hide_tty_cursor();
+    fb_console_panic_direct();
     console_boot_logo_active = false;
     console_vt_graphical = false;
     fb_console_tty_cursor_active = fb_console_tty_cursor_visible = false;

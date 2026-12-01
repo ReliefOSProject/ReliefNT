@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#define EXT4_BLOCK_CACHE_ENTRIES 64u
 #include "../../block/core/storage_internal.h"
 /* Storage completion wakeups are outside this host fixture. */
 void storage_completion_notify(void) {}
@@ -105,7 +106,7 @@ int main(int argc, char **argv)
                     struct storage_ext4_cache_entry *e = &ext4_cache_tables[0].entries[i];
                     *e = (struct storage_ext4_cache_entry){.valid = 1, .dirty = 1,
                         .pinned = 1, .volume = &g_storage, .volume_generation = 1,
-                        .block = 64 + i};
+                        .block = 64 + i, .data = e->data};
                 }
             }
             if (pressure >= 3) {
@@ -114,7 +115,7 @@ int main(int argc, char **argv)
                 struct storage_ext4_cache_entry *e = &ext4_cache_tables[0].entries[0];
                 *e = (struct storage_ext4_cache_entry){.valid = 1,
                     .volume = &g_storage, .volume_generation = 1, .block = block,
-                    .dirty = pressure == 4, .pinned = pressure == 4};
+                    .dirty = pressure == 4, .pinned = pressure == 4, .data = e->data};
                 memcpy(e->data, media + block * 4096, 4096);
                 if (pressure == 4) memset(e->data, 0x7e, 4096);
             }
@@ -156,7 +157,7 @@ int main(int argc, char **argv)
             allocation_fail = 0; assert(ext4_cache_ensure(&ext4_cache_tables[0]));
             struct storage_ext4_cache_entry *e = &ext4_cache_tables[0].entries[0];
             *e = (struct storage_ext4_cache_entry){.valid = 1, .dirty = 1, .pinned = 1,
-                .volume = &g_storage, .volume_generation = 1, .block = 10};
+                .volume = &g_storage, .volume_generation = 1, .block = 10, .data = e->data};
             memcpy(e->data, media + 10 * 4096, 4096);
             calls = completed = discarded = synchronous_calls = asynchronous_calls = 0;
             memset(&pending, 0, sizeof(pending));
@@ -168,7 +169,7 @@ int main(int argc, char **argv)
             /* Already synchronous committed context remains exactly so. */
             storage_ext4_cache_invalidate(&g_storage);
             *e = (struct storage_ext4_cache_entry){.valid = 1, .dirty = 1, .pinned = 1,
-                .volume = &g_storage, .volume_generation = 1, .block = 10};
+                .volume = &g_storage, .volume_generation = 1, .block = 10, .data = e->data};
             memcpy(e->data, media + 10 * 4096, 4096);
             storage_io_async_context = false; storage_io_write_started = true;
             calls = synchronous_calls = 0;
@@ -182,7 +183,7 @@ int main(int argc, char **argv)
             for (unsigned i = 0; i < 32; ++i) {
                 struct storage_ext4_cache_entry *e = &ext4_cache_tables[0].entries[i];
                 *e = (struct storage_ext4_cache_entry){.valid = 1, .volume = &g_storage,
-                    .volume_generation = 1, .block = 3 + i};
+                    .volume_generation = 1, .block = 3 + i, .data = e->data};
                 memcpy(e->data, media + (3 + i) * 4096, 4096);
             }
             calls = 0; fail_at = 0; memset(&pending, 0, sizeof(pending));

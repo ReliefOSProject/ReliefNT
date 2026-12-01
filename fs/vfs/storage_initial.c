@@ -67,6 +67,8 @@ static int storage_initial_shm(void *context,struct vfs_mount **out)
 }
 
 /** @brief Assemble the one initial shared namespace before kernel path users.
+ * @param mount_boot_esp Attach the legacy ESP at /boot. The direct systemd
+ * root must be free to attach its own ESP and any per-instance bind mount.
  * @return Zero after root/providers/boot attachments and explicit fresh shm
  * are all published, or negative errno after complete assembly rollback. A
  * failed constructor/attachment never publishes a partial system namespace.
@@ -78,7 +80,7 @@ static int storage_initial_shm(void *context,struct vfs_mount **out)
  * discovered instance remains available for an explicit mount. No stored
  * mount-path label participates in selection or routing.
  */
-int storage_namespace_bootstrap(void)
+int storage_namespace_bootstrap(bool mount_boot_esp)
 {
     if(vfs_system_namespace())return -EBUSY;
     if(!g_volumes[0].ready)return -ENODEV;
@@ -89,7 +91,7 @@ int storage_namespace_bootstrap(void)
     };
     size_t count=3;uint32_t optical_count=0;
     char optical_targets[STORAGE_MAX_VOLUMES][32];
-    if(g_volumes[STORAGE_VOLUME_BOOT].ready)
+    if(mount_boot_esp && g_volumes[STORAGE_VOLUME_BOOT].ready)
         mounts[count++]=(struct vfs_boot_mount){.target="/boot",.create=storage_initial_volume,
             .context=&g_volumes[STORAGE_VOLUME_BOOT]};
     for(uint32_t i=STORAGE_VOLUME_DYNAMIC_FIRST;i<STORAGE_MAX_VOLUMES;++i) {

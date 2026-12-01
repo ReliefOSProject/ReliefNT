@@ -404,18 +404,20 @@ static void kernel_start(uint32_t magic, uintptr_t multiboot_info)
         if(filesystem_ret<0)
             console_error("[boot] filesystem registration failed ret=%d\n",filesystem_ret);
     }
+    bool ramdisk_root = cmdline_has(&boot, "mode=installer") || cmdline_has(&boot, "mode=live");
+    bool direct_root = !ramdisk_root && cmdline_has(&boot, "reliefos.direct_root=1") &&
+        storage_try_direct_root(&boot);
     {
-        int memory_root=storage_initramfs_boot(&boot);
+        int memory_root = direct_root ? 0 : storage_initramfs_boot(&boot);
         if(memory_root<0) {
             console_fatal("[boot] initial archive failed ret=%d; boot stopped\n",memory_root);
             kernel_idle_loop();
         }
-        bool ramdisk_root = cmdline_has(&boot, "mode=installer") ||
-                            cmdline_has(&boot, "mode=live");
         console_info("[boot] selecting root source=%s modules=%u\n",
-                     memory_root ? "initramfs" : ramdisk_root ? "installer/live ramdisk" : "physical disk",
+                     direct_root ? "direct ext4" : memory_root ? "initramfs" :
+                     ramdisk_root ? "installer/live ramdisk" : "physical disk",
                      boot.module_count);
-        if(!memory_root)storage_mount_boot_root(&boot, ramdisk_root);
+        if(!memory_root && !direct_root)storage_mount_boot_root(&boot, ramdisk_root);
         if (!memory_root && ramdisk_root && !storage_ready()) {
             console_warn("[reliefnt] installer ramdisk root not ready, retrying installer module\n");
             storage_init_installer_root(&boot);
@@ -425,7 +427,7 @@ static void kernel_start(uint32_t magic, uintptr_t multiboot_info)
                     storage_root_filesystem_name());
     }
     if(storage_ready()) {
-        int namespace_ret=storage_namespace_bootstrap();
+        int namespace_ret=storage_namespace_bootstrap(!direct_root);
         if(namespace_ret<0) {
             console_fatal("[reliefnt] initial mount namespace failed ret=%d\n",namespace_ret);
             kernel_idle_loop();
