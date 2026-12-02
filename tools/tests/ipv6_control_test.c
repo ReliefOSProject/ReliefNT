@@ -2334,7 +2334,7 @@ int main(void)
     }
     assert(found_eth);
     nic_ready=true;
-    /* musl and BusyBox issue rtgenmsg dumps, only one payload byte plus padding. */
+    /* Accept rtgenmsg dumps with one payload byte plus padding. */
     struct { struct nlmsghdr h; uint8_t family, pad[3]; } generic = {
         .h={.nlmsg_len=sizeof(generic),.nlmsg_type=RTM_GETLINK,
             .nlmsg_flags=NLM_F_REQUEST|NLM_F_DUMP,.nlmsg_seq=71},.family=AF_UNSPEC};
@@ -2450,7 +2450,7 @@ int main(void)
     task_netlink_release(&files[fd]);
     net_interface_remove(2);
     assert(!allocations);
-    puts("PASS route-netlink dumps/updates, musl requests, multicast/overflow, IPv6 ioctl and proc");
+    puts("PASS route-netlink dumps/updates, rtgenmsg requests, multicast/overflow, IPv6 ioctl and proc");
     return 0;
 }
 #else

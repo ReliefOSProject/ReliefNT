@@ -69,7 +69,7 @@ int main(void)
     struct elf64_phdr *ph = (void *)(image + eh->e_phoff);
     ph[0] = (struct elf64_phdr){.p_type = PT_LOAD, .p_flags = 4u | PF_X,
         .p_vaddr = 0x400000, .p_filesz = sizeof(image), .p_memsz = sizeof(image), .p_align = 4096};
-    const char path[] = "/lib/ld-musl-x86_64.so.1";
+    const char path[] = "/lib64/ld-linux-x86-64.so.2";
     memcpy(image + 512, path, sizeof(path));
     ph[1] = (struct elf64_phdr){.p_type = PT_INTERP, .p_offset = 512, .p_filesz = sizeof(path)};
     ph[2].p_type = PT_DYNAMIC;

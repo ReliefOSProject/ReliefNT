@@ -50,7 +50,7 @@ static void executable_directory_probe(void)
     require(directory>=0,"hold private executable directory");
     copy_guest_file(directory,"program","/qa-init");
     copy_guest_file(directory,"dynamic","/qa-exec-dynamic");
-    copy_guest_file(directory,"loader.so","/lib/ld-musl-x86_64.so.1");
+    copy_guest_file(directory,"loader.so","/lib64/ld-linux-x86-64.so.2");
     require(!fchdir(directory),"enter executable directory before rename");
     require(!rename("/dev/shm/exe-source","/dev/shm/exe-moved"),"rename held executable directory");
     char *arguments[]={"program","--exec-path-child","/dev/shm/exe-moved/program",NULL};
