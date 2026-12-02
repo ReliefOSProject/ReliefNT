@@ -1,13 +1,13 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "../internal.h"
 
-/** @brief Derive final creation metadata from the actual authorized parent.
+/** @brief Derive authorized creation metadata from the actual parent.
  * @param task Borrowed caller and stable filesystem credentials.
  * @param parent Held parent retaining the provider through metadata I/O.
  * @param type Full Linux S_IF* inode type.
  * @param mode Requested permission/special bits.
  * @param out Receives final mode, fsuid and inherited/default group.
- * @return Zero or negative errno. Applies umask, directory SGID inheritance,
+ * @return Zero or negative errno. Applies directory SGID inheritance,
  * non-directory CAP_FSETID/group rules and symlink0777. No locks span I/O.
  * An override of setgid clearing requires initial user namespace CAP_FSETID.
  */
@@ -19,7 +19,7 @@ int syscall_creation_mode(struct task *task,const struct vfs_path *parent,uint32
     struct reliefos_permissions inherited;
     if(!rc)rc=vfs_path_permissions(parent,&inherited,false);
     if(rc)return rc;
-    *out=(struct reliefos_permissions){type==LINUX_S_IFLNK ? 0777 : (mode&07777)&~*sched_task_umask(task),
+    *out=(struct reliefos_permissions){type==LINUX_S_IFLNK ? 0777 : mode&07777,
         task->fsuid,task->fsgid};
     if(inherited.mode&02000) {
         out->gid=inherited.gid;
@@ -68,8 +68,8 @@ static int64_t syscall_create_member(struct vfs_namespace *ns,struct task *task,
     if(!rc)rc=syscall_creation_mode(task,&parent.path,type,mode,&value);
     if(!rc && special && !(type==LINUX_S_IFCHR && !device) &&
        !(task_initial_capabilities(task)&(1ULL<<CAP_MKNOD)))rc=-RELIEFOS_EPERM;
-    if(!rc)rc=special ? vfs_path_create_device(&parent.path,parent.last,type,&value,device,NULL) :
-        vfs_path_create_node(&parent.path,parent.last,type,&value,target,NULL);
+    if(!rc)rc=vfs_path_create_masked(&parent.path,parent.last,type,&value,target,device,
+                                      *sched_task_umask(task),NULL);
     vfs_path_put(&parent.path);return rc;
 }
 

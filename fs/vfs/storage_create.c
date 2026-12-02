@@ -52,13 +52,14 @@ int storage_cluster_drop_new(struct storage_volume *volume,const struct storage_
  * @param name Validated literal component. @param type Authorized Linux inode type.
  * @param value Borrowed authorized ownership/mode. @param target Optional symlink target.
  * @param device Encoded device number for a character or block inode.
+ * @param umask Creation mask for files without an inherited ACL.
  * @param out Required native node output. @param pin Optional owned inode-pin output.
  * @return Zero or input/readonly/provider/metadata errno. Execution ownership
  * required. Provider creation, sidecar persistence and final publication pins
  * roll back before exposing a VFS dentry; no graph/module lock spans native I/O.
  */
 static int storage_backend_create_member(void *context,const struct storage_node *parent,const char *name,uint32_t type,
-                                         const struct reliefos_permissions *value,const char *target,uint32_t device,
+                                         const struct reliefos_permissions *value,const char *target,uint32_t device,uint32_t umask,
                                          struct storage_node *out,void **pin)
 {
     if(pin)*pin=NULL;
@@ -69,14 +70,17 @@ static int storage_backend_create_member(void *context,const struct storage_node
     bool special=type==LINUX_S_IFCHR || type==LINUX_S_IFBLK;
     if(!ops || (special ? !ops->create_device : !ops->create))return -EOPNOTSUPP;
     bool sidecar=ops->flags&STORAGE_FS_SIDECAR;
+    struct reliefos_permissions metadata=*value;
+    if(!ops->set_acl && type!=LINUX_S_IFLNK)metadata.mode&=~umask;
+    value=&metadata;
     if(sidecar && type!=LINUX_S_IFREG && type!=LINUX_S_IFDIR)return -EOPNOTSUPP;
     if(sidecar && storage_text_eq_ci(name,"LEONACL.SYS"))return -EPERM;
     struct storage_node directory=*parent;int rc=storage_inode_refresh(&directory);if(rc)return rc;
     parent=&directory;
     struct storage_volume *previous=NULL;rc=storage_select_node_volume(parent,&previous);if(rc)return rc;
     storage_begin_mutation();
-    rc=special ? ops->create_device(volume,parent,name,type|(value->mode&07777),value,device,out) :
-        ops->create(volume,parent,name,type|(value->mode&07777),value,target,out);
+    rc=special ? ops->create_device(volume,parent,name,type|(value->mode&07777),value,device,umask,out) :
+        ops->create(volume,parent,name,type|(value->mode&07777),value,target,umask,out);
     if(!rc && sidecar) {
         struct storage_inode_ref *metadata_pin=NULL;rc=storage_inode_get(out,&metadata_pin);
         if(!rc)rc=storage_backend_store_child(volume,parent,name,value);
@@ -100,24 +104,28 @@ static int storage_backend_create_member(void *context,const struct storage_node
  * @param context Borrowed native instance. @param parent Actual directory.
  * @param name Literal component. @param type Linux inode type.
  * @param value Final permissions. @param target Symlink target, otherwise NULL.
+ * @param umask Creation mask for files without an inherited ACL.
  * @param out Required node output. @param pin Optional owned inode pin.
  * @return Zero or negative errno. Failed publication rolls back the member.
  */
 int storage_backend_create_node(void *context,const struct storage_node *parent,const char *name,uint32_t type,
-                                const struct reliefos_permissions *value,const char *target,struct storage_node *out,void **pin)
+                                const struct reliefos_permissions *value,const char *target,uint32_t umask,
+                                struct storage_node *out,void **pin)
 {
-    return storage_backend_create_member(context,parent,name,type,value,target,0,out,pin);
+    return storage_backend_create_member(context,parent,name,type,value,target,0,umask,out,pin);
 }
 
 /** @brief Create a device native member with publication rollback.
  * @param context Borrowed native instance. @param parent Actual directory.
  * @param name Literal component. @param type Linux device inode type.
  * @param value Final permissions. @param device Encoded Linux rdev.
+ * @param umask Creation mask for files without an inherited ACL.
  * @param out Required node output. @param pin Optional owned inode pin.
  * @return Zero or negative errno. Failed publication rolls back the member.
  */
 int storage_backend_create_device(void *context,const struct storage_node *parent,const char *name,uint32_t type,
-                                  const struct reliefos_permissions *value,uint32_t device,struct storage_node *out,void **pin)
+                                  const struct reliefos_permissions *value,uint32_t device,uint32_t umask,
+                                  struct storage_node *out,void **pin)
 {
-    return storage_backend_create_member(context,parent,name,type,value,NULL,device,out,pin);
+    return storage_backend_create_member(context,parent,name,type,value,NULL,device,umask,out,pin);
 }

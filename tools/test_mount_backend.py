@@ -26,6 +26,7 @@ class MountBackend(unittest.TestCase):
                 "kernel/init/uts.c", "net/namespace/namespace.c", "net/ipv6/state.c",
                 "kernel/syscall/dispatch.c", "kernel/syscall/io/legacy_io.c", "kernel/syscall/io/io.c",
                 "kernel/syscall/io/file_io.c", "kernel/syscall/io/seek.c", "kernel/syscall/io/transfer.c",
+                "drivers/console/kmsg.c",
                 "kernel/syscall/io/directory.c", "kernel/syscall/fs/metadata.c", "tools/tests/mount_backend_io_boundaries.c",
                 "tools/tests/task8_host_stubs/device_page_unreached.c",
                 "tools/tests/task8_host_stubs/writable_alias_model.c",

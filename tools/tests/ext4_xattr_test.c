@@ -1,5 +1,6 @@
 #define EXT4_WRITE_FIXTURE_ONLY
 #include "ext4_write_test.c"
+#include <reliefnt/posix_acl.h>
 int main(int argc,char **argv)
 {
     assert(argc==4); init_volume(argv[1]); uint64_t ino=strtoull(argv[2],NULL,10);
@@ -39,6 +40,20 @@ int main(int argc,char **argv)
     check(storage_ext4_removexattr(&volume,ino,"user.small"));
     assert(storage_ext4_getxattr(&volume,ino,"user.small",small,sizeof(small),&len)==-61);
     check(storage_ext4_setxattr(&volume,ino,"user.linux","replaced",8,2));
+    const struct {
+        uint32_t version;
+        struct posix_acl_entry entries[5];
+    } acl = {POSIX_ACL_XATTR_VERSION, {
+        {ACL_USER_OBJ, 6, UINT32_MAX}, {ACL_USER, 4, 1000},
+        {ACL_GROUP_OBJ, 0, UINT32_MAX}, {ACL_MASK, 4, UINT32_MAX}, {ACL_OTHER, 0, UINT32_MAX}
+    }};
+    check(storage_ext4_read_inode(&volume,ino,&first));
+    check(storage_ext4_set_acl(&volume,ino,&first,false,&acl,sizeof(acl),false));
+    sync_image(); invalidate();
+    check(storage_ext4_read_inode(&volume,ino,&first));
+    assert((first.mode&0777)==0640);
+    check(storage_ext4_get_acl(&volume,ino,&first,false,small,sizeof(small),&len));
+    assert(len==sizeof(acl) && !memcmp(small,&acl,len));
     volume.read_only_reason=1;
     assert(storage_ext4_setxattr(&volume,ino,"user.ro","x",1,0)==-RELIEFOS_EROFS);
     volume.read_only_reason=0; sync_image();
@@ -50,5 +65,5 @@ int main(int argc,char **argv)
     }
     FILE *f=fopen(argv[3],"wb"); assert(f); assert(fwrite(disk,1,disk_len,f)==disk_len); fclose(f);
     storage_ext4_journal_close(&volume); invalidate(); free(disk); free(big); free(out);
-    puts("PASS Linux/native inline/external user xattrs, create/replace/remove/errors/reload"); return 0;
+    puts("PASS Linux/native user xattrs and access ACL persistence"); return 0;
 }

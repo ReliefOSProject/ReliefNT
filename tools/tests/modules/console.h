@@ -38,6 +38,7 @@ void serial_panic_quiesce(void) {}
 #include "../../../drivers/console/render.c"
 #include "../../../drivers/console/vt.c"
 #include "../../../drivers/console/log.c"
+#include "kmsg.h"
 #include "../../../drivers/console/ansi.c"
 #include "../../../drivers/console/core.c"
 #include "../../../drivers/console/panic.c"

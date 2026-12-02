@@ -281,6 +281,26 @@ static int storage_vfs_listxattr(void *context,const struct storage_node *node,v
     return rc;
 }
 
+/** @brief Apply an authorized ACL through the held native provider.
+ * @param context Pinned volume. @param node Retained inode.
+ * @param name Linux ACL attribute. @param value Borrowed ACL bytes or NULL.
+ * @param length Byte count, with zero indicating removal.
+ * @param clear_setgid Whether to clear setgid with a new access ACL.
+ * @return Zero or negative selection/provider errno.
+ */
+static int storage_vfs_set_acl(void *context,const struct storage_node *node,const char *name,
+                               const void *value,uint32_t length,bool clear_setgid)
+{
+    struct storage_volume *volume=context,*previous=NULL;
+    if(node->volume_id!=volume->volume_id)return -EINVAL;
+    int rc=storage_select_node_volume(node,&previous);
+    if(rc)return rc;
+    const struct storage_filesystem_ops *ops=volume->fs_ops;
+    rc=ops && ops->set_acl ? ops->set_acl(volume,node,name,value,length,clear_setgid) : -EOPNOTSUPP;
+    storage_restore_volume(previous);
+    return rc;
+}
+
 static const struct vfs_backend_ops storage_vfs_ops={
     .lookup_generation=storage_vfs_lookup_generation,
     .lookup=storage_backend_lookup_vfs,.retain=storage_vfs_retain,.release=storage_vfs_release,
@@ -290,7 +310,7 @@ static const struct vfs_backend_ops storage_vfs_ops={
     .read=storage_vfs_read,.read_cursor=storage_vfs_read_cursor,.readdir=storage_vfs_readdir,.permissions=storage_backend_permissions,
     .mount_flags=storage_vfs_flags,.create_node=storage_backend_create_node,.create_device=storage_backend_create_device,
     .getattr=storage_backend_getattr,.statfs=storage_backend_statfs,
-    .getxattr=storage_vfs_getxattr,.listxattr=storage_vfs_listxattr,
+    .getxattr=storage_vfs_getxattr,.listxattr=storage_vfs_listxattr,.set_acl=storage_vfs_set_acl,
     .readdir_name=storage_vfs_readdir_name,
     .write=storage_backend_write,.truncate=storage_backend_truncate,.utimens=storage_backend_utimens,
     .fallocate=storage_backend_fallocate,.sync=storage_backend_sync,

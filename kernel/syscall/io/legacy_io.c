@@ -106,7 +106,8 @@ int64_t syscall_legacy_io(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2
         if (task_device_is(file, STORAGE_DEV_KIND_CONSOLE)) return -LINUX_ESPIPE;
         if (file->io_owner && file->io_owner != task->pid) return -RELIEFOS_EAGAIN;
         if (file->kind == TASK_FILE_KIND_SIGNALFD) return (uint32_t)a2 > 4 ? -LINUX_EINVAL : (int64_t)file->offset;
-        if (file->node.type == RELIEFOS_FS_TYPE_FILE || file->node.type == RELIEFOS_FS_TYPE_DIR)
+        if (task_device_is(file, STORAGE_DEV_KIND_KMSG) ||
+            file->node.type == RELIEFOS_FS_TYPE_FILE || file->node.type == RELIEFOS_FS_TYPE_DIR)
             return syscall_seek_object(task,(int32_t)a0,offset,(uint32_t)a2);
         if (file->flags & TASK_FILE_FLAG_DEV_BLOCK) {
             /* Block devices are seekable byte streams.  GPT editors and

@@ -107,6 +107,7 @@ static int syscall_eagain_is_nonblocking_device(struct task *task,
             (task_device_is(file, STORAGE_DEV_KIND_KEYBOARD) ||
              task_device_is(file, STORAGE_DEV_KIND_MOUSE) ||
              task_device_is(file, STORAGE_DEV_KIND_CONSOLE) ||
+             task_device_is(file, STORAGE_DEV_KIND_KMSG) ||
              task_device_is(file, STORAGE_DEV_KIND_SERIAL) ||
              task_device_is(file, STORAGE_DEV_KIND_AUDIO) ||
              (file->node.flags & (STORAGE_NODE_FLAG_AUDIO_CONTROL |

@@ -288,15 +288,17 @@ static const struct storage_cluster_ops exfat_native_clusters={
  * @param volume Borrowed selected/pinned instance. @param parent Actual directory.
  * @param name Validated literal component. @param mode Authorized type/mode.
  * @param value Borrowed authorized ownership/mode. @param target Optional symlink target.
+ * @param umask Mask already applied by the storage backend.
  * @param out Required created metadata output.
  * @return Zero or native validation/allocation/I/O errno. Execution/mutation
  * admission required; no callback lock. Core stores sidecar attributes and
  * acquires publication pins before the new VFS dentry becomes observable.
  */
 static int exfat_native_create(struct storage_volume *volume,const struct storage_node *parent,const char *name,uint32_t mode,
-                                    const struct reliefos_permissions *value,const char *target,struct storage_node *out)
+                                    const struct reliefos_permissions *value,const char *target,uint32_t umask,
+                                    struct storage_node *out)
 {
-    (void)value;(void)target;
+    (void)value;(void)target;(void)umask;
     if(parent->type!=RELIEFOS_FS_TYPE_DIR)return -ENOTDIR;
     if((mode&LINUX_S_IFMT)==LINUX_S_IFREG) {
         int rc=exfat_native_lookup(volume,parent,name,out);

@@ -282,11 +282,16 @@ static int cgroup_statfs(void *context, const struct storage_node *node, struct 
 }
 
 /** @brief Publish a child only with write/search DAC on the actual parent.
+ * @param context Borrowed cgroup filesystem context. @param parent Retained directory.
+ * @param name Literal component. @param type Requested Linux inode type.
+ * @param mode Borrowed creation metadata. @param target Unused symlink target.
+ * @param umask Process creation mask. @param out Receives the new node.
+ * @param pin Optional owned backing reference. @return Zero or negative errno.
  * The backend enforces parent DAC even for internal callers without a
  * pathname permission walk, and reserves disabled control names.
  */
 static int cgroup_create(void *context, const struct storage_node *parent, const char *name, uint32_t type,
-                         const struct reliefos_permissions *mode, const char *target,
+                         const struct reliefos_permissions *mode, const char *target, uint32_t umask,
                          struct storage_node *out, void **pin)
 {
     (void)context; (void)target;
@@ -300,7 +305,9 @@ static int cgroup_create(void *context, const struct storage_node *parent, const
     for (enum cgroup_file file = CG_PROCS; file < CG_FILE_COUNT; ++file)
         if (!__builtin_strcmp(controls[file].name, name)) return -EEXIST;
     struct cgroup *g = NULL;
-    rc = cgroup_mkdir(group, name, mode, &g);
+    struct reliefos_permissions masked = *mode;
+    masked.mode &= ~umask;
+    rc = cgroup_mkdir(group, name, &masked, &g);
     if (rc) return rc;
     *out = cgroup_node(g, CG_DIR, 0);
     return pin ? cgroup_retain(context, out, pin) : 0;

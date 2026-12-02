@@ -71,23 +71,27 @@ int storage_backend_store_child(struct storage_volume *volume,const struct stora
  * @param context Borrowed pinned instance. @param parent Actual directory.
  * @param name Validated component. @param type Authorized Linux inode type.
  * @param value Borrowed authorized ownership/mode. @param target Optional symlink target.
+ * @param umask Creation mask when no default ACL applies.
  * @param out Required node output. @param pin Optional owned inode-pin output.
  * @return Zero or input/readonly/native/metadata errno. Execution ownership
  * required; creation, sidecar and publication-pin failures roll back before
  * exposing a dentry; no graph/module lock spans provider I/O.
  */
 int storage_backend_create_node(void *context,const struct storage_node *parent,const char *name,uint32_t type,
-                                   const struct reliefos_permissions *value,const char *target,struct storage_node *out,void **pin);
+                                   const struct reliefos_permissions *value,const char *target,uint32_t umask,
+                                   struct storage_node *out,void **pin);
 /** @brief Create an authorized device inode with the normal publication rollback.
  * @param context Borrowed native instance. @param parent Actual directory.
  * @param name Validated component. @param type S_IFCHR or S_IFBLK.
  * @param value Final owner/mode. @param device Encoded Linux rdev.
+ * @param umask Creation mask when no default ACL applies.
  * @param out Required created node. @param pin Optional owned inode pin.
  * @return Zero or negative errno. Execution ownership is required, and no
  * graph lock spans provider I/O. Failure rolls back an unpublished member.
  */
 int storage_backend_create_device(void *context,const struct storage_node *parent,const char *name,uint32_t type,
-                                  const struct reliefos_permissions *value,uint32_t device,struct storage_node *out,void **pin);
+                                  const struct reliefos_permissions *value,uint32_t device,uint32_t umask,
+                                  struct storage_node *out,void **pin);
 /**
  * @brief Best-effort native disk access-time update for this exact attachment.
  * @param context Borrowed live native storage instance pinned by its mount.

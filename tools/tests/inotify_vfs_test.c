@@ -69,9 +69,12 @@ static int getattr(void *ctx,const struct vfs_path *path,struct linux_stat_abi *
     return tmpfs_stat(ctx,vfs_path_node(path)->first_cluster,out);
 }
 static int create(void *ctx,const struct storage_node *parent,const char *name,uint32_t type,
-                  const struct reliefos_permissions *p,const char *target,struct storage_node *out,void **pin)
+                  const struct reliefos_permissions *p,const char *target,uint32_t umask,
+                  struct storage_node *out,void **pin)
 {
-    int rc=tmpfs_create_child(ctx,parent->first_cluster,name,type|(p->mode&07777),target,p,out);
+    struct reliefos_permissions value=*p;
+    if(type!=LINUX_S_IFLNK)value.mode&=~umask;
+    int rc=tmpfs_create_child(ctx,parent->first_cluster,name,type|(value.mode&07777),target,&value,out);
     if(!rc && pin)rc=retain(ctx,out,pin);
     return rc;
 }

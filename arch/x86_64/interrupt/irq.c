@@ -4,6 +4,7 @@
  * Routes timer, input, storage, and device interrupts to kernel subsystems.
  */
 #include <reliefnt/console.h>
+#include <reliefnt/kmsg.h>
 #include <reliefnt/proc_stats.h>
 #include <reliefnt/apic.h>
 #include <reliefnt/driver_manager.h>
@@ -201,6 +202,7 @@ struct task *irq_dispatch(struct trap_frame *frame)
     if (vector == 0x20) {
         time_on_tick();
         serial_tx_tick();
+        kmsg_notify_readers();
         if (from_user) {
             uint8_t byte;
             if (keyboard_led_next(&keyboard_led, input_caps_lock_active() ? 4U : 0U,

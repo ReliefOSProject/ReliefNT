@@ -118,7 +118,9 @@ int64_t syscall_open_object(struct vfs_namespace *ns,struct task *task,int32_t d
         if(found.trailing)rc=-RELIEFOS_EISDIR;
         else rc=syscall_creation_mode(task,&found.path,LINUX_S_IFREG,mode,&value);
         if(!rc) {
-            struct vfs_path file={0};rc=vfs_path_new_file(&found.path,found.last,&value,&file);
+            struct vfs_path file={0};
+            rc=vfs_path_create_masked(&found.path,found.last,LINUX_S_IFREG,&value,NULL,0,
+                                      *sched_task_umask(task),&file);
             if(!rc){vfs_path_put(&found.path);found.path=file;created=true;}
         }
     } else if(exclusive)rc=-RELIEFOS_EEXIST;

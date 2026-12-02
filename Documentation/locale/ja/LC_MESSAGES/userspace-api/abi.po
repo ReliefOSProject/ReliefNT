@@ -903,3 +903,23 @@ msgstr ""
 "ELF、pthread/TLS、``posix_spawn``、``dlopen/dlsym``、localhost NSS、通常の robust"
 " ミューテックスも実行しました。AVX が無効な場合は AVX 固有の検査をスキップします。この範囲外のアプリケーションと glibc "
 "バージョンは個別の検証が必要です。VMware での検証は未完了で、実機ハードウェアは未検証です。"
+
+msgid "广播进程信号"
+msgstr "プロセスへのシグナルの一斉送信"
+
+msgid ""
+"``kill(-1, sig)`` 按 Linux 语义遍历每个用户进程一次。PID 1 和调用者的整个线程组 跳过，其他进程分别检查 "
+"UID、目标用户空间的 ``CAP_KILL`` 以及同会话 ``SIGCONT`` 权限。信号 0 只作探测。信号携带 "
+"``SI_USER``、发送进程 ID 和按接收者用户空间 映射的发送者真实 UID。没有候选进程时返回 ``ESRCH``。"
+msgstr "``kill(-1, sig)`` は Linux の動作に従い、各ユーザープロセスを一度ずつ処理します。PID 1 と呼び出し元のスレッドグループ全体を除外します。残りの各プロセスについて UID、対象のユーザー名前空間の ``CAP_KILL``、および ``SIGCONT`` の同一セッション条件を確認します。シグナル 0 は確認にのみ使います。シグナルには ``SI_USER``、送信元のプロセス ID、受信側のユーザー名前空間にマップされた送信元の実 UID を含めます。候補がなければ ``ESRCH`` を返します。"
+
+msgid "ext 文件系统 ACL"
+msgstr "ext ファイルシステムの ACL"
+
+msgid ""
+"ext2、ext3 和 ext4 支持 ``system.posix_acl_access`` 与 "
+"``system.posix_acl_default``。路径和描述符的 xattr 调用使用 Linux ACL 编码。 "
+"文件所有者或具有相应权限的进程可以设置和删除 ACL。访问检查应用命名用户、 命名组、补充组和 ACL 掩码。``chmod`` 同步调整访问 "
+"ACL 的权限类别。 新 inode 从父目录继承默认 ACL，并按请求的模式限制权限。父目录没有默认 ACL 时，inode 创建使用调用者的 "
+"``umask``。新目录同时继承默认 ACL。"
+msgstr "ext2、ext3、ext4 は ``system.posix_acl_access`` と ``system.posix_acl_default`` をサポートします。パスやファイル記述子を指定する xattr 呼び出しは Linux の ACL 形式を使用します。inode の所有者または権限のある呼び出し元が ACL を設定、削除できます。アクセス判定には名前付きユーザー、名前付きグループ、補助グループ、ACL マスクが適用されます。``chmod`` はアクセス ACL の権限クラスも更新します。新しい inode は親ディレクトリのデフォルト ACL を継承し、要求されたモードで権限を制限します。デフォルト ACL がない場合は、呼び出し元の ``umask`` を適用します。新しいディレクトリにはデフォルト ACL 自体も継承されます。"

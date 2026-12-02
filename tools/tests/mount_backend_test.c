@@ -66,6 +66,10 @@ static void runtime_block_mount_api(const uint8_t *bytes, uint32_t sectors, cons
 int sound_service_card_index(uint32_t token)
 {(void)token;return -19;}
 
+/** @brief Provide a deterministic timestamp for the storage fixture. */
+uint64_t time_uptime_us(void)
+{return 0;}
+
 static const struct storage_filesystem_ops *counted_provider;
 static unsigned provider_roots,provider_lookups,provider_reads,provider_directories;
 static unsigned provider_stats,provider_permissions,provider_times,provider_statfs;
@@ -109,8 +113,9 @@ static int counted_write(struct storage_volume *volume,struct storage_node *node
 static int counted_truncate(struct storage_volume *volume,struct storage_node *node,uint64_t length)
 { ++provider_truncates;return counted_provider->truncate(volume,node,length); }
 static int counted_create(struct storage_volume *volume,const struct storage_node *parent,const char *name,uint32_t mode,
-                          const struct reliefos_permissions *value,const char *target,struct storage_node *out)
-{ ++provider_creates;return counted_provider->create(volume,parent,name,mode,value,target,out); }
+                          const struct reliefos_permissions *value,const char *target,uint32_t umask,
+                          struct storage_node *out)
+{ ++provider_creates;return counted_provider->create(volume,parent,name,mode,value,target,umask,out); }
 static int counted_remove(struct storage_volume *volume,const struct storage_node *parent,const char *name,
                           const struct storage_node *node,bool directory)
 { ++provider_removes;return counted_provider->remove(volume,parent,name,node,directory); }

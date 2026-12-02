@@ -1,5 +1,6 @@
 #include "../internal.h"
 #include <reliefnt/swap.h>
+#include <reliefnt/kmsg.h>
 #include <reliefnt/net_udp.h>
 #include <reliefnt/net_packet.h>
 #include <reliefnt/netlink.h>
@@ -127,6 +128,8 @@ int64_t syscall_io_write(uint64_t a0, uint64_t a1, uint64_t a2)
     if (signal_file && (signal_file->kind == TASK_FILE_KIND_SIGNALFD ||
                         signal_file->kind == TASK_FILE_KIND_PIDFD)) return -LINUX_EINVAL;
     if (signal_file && signal_file->kind == TASK_FILE_KIND_INOTIFY) return -LINUX_EBADF;
+    if (task_device_is(signal_file, STORAGE_DEV_KIND_KMSG) && a2 > KMSG_MESSAGE_MAX)
+        return file_can_write(signal_file) ? -LINUX_EINVAL : -LINUX_EBADF;
 #ifdef CONFIG_SWAP
     if(signal_file && (signal_file->flags & TASK_FILE_FLAG_SOCKET_UNIX)) {
         if(!scalar_address_valid(a1,a2))return -RELIEFOS_EFAULT;

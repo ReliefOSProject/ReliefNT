@@ -150,28 +150,33 @@ static int tmpfs_native_truncate(struct storage_volume *volume,struct storage_no
  * @param volume Borrowed selected/pinned instance. @param parent Actual directory.
  * @param name Validated literal component. @param mode Authorized type/mode.
  * @param value Borrowed authorized ownership/mode. @param target Optional symlink target.
+ * @param umask Mask already applied by the storage backend.
  * @param out Required created metadata output.
  * @return Zero or native validation/allocation/I/O errno. Execution/mutation
  * admission required; no callback lock. Core stores sidecar attributes and
  * acquires publication pins before the new VFS dentry becomes observable.
  */
 static int tmpfs_native_create(struct storage_volume *volume,const struct storage_node *parent,const char *name,uint32_t mode,
-                                    const struct reliefos_permissions *value,const char *target,struct storage_node *out)
+                                    const struct reliefos_permissions *value,const char *target,uint32_t umask,
+                                    struct storage_node *out)
 {
+    (void)umask;
     return tmpfs_create_child(volume->tmpfs,parent->first_cluster,name,mode,target,value,out);
 }
 /** @brief Create a tmpfs character or block inode with its final device number.
  * @param volume Borrowed selected instance. @param parent Actual directory.
  * @param name Literal component. @param mode Authorized type and permissions.
  * @param value Authorized ownership. @param device Encoded Linux rdev.
+ * @param umask Mask already applied by the storage backend.
  * @param out Required metadata result.
  * @return Zero or native errno. Execution and mutation admission are required;
  * failed creation publishes no inode.
  */
 static int tmpfs_native_create_device(struct storage_volume *volume,const struct storage_node *parent,const char *name,
-                                      uint32_t mode,const struct reliefos_permissions *value,uint32_t device,
+                                      uint32_t mode,const struct reliefos_permissions *value,uint32_t device,uint32_t umask,
                                       struct storage_node *out)
 {
+    (void)umask;
     return tmpfs_mknod_child(volume->tmpfs,parent->first_cluster,name,mode,device,value,out);
 }
 /** @brief Remove the exact verified native member, retaining open inode backing.

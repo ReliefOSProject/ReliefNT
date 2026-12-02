@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "../../kernel/syscall/event/epoll.c"
+#include "modules/kmsg.h"
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 #include "../../drivers/tty/input/input.c"

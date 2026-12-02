@@ -1,4 +1,5 @@
 #include <reliefnt/serial.h>
+#include <reliefnt/kmsg.h>
 #include "../internal.h"
 
 
@@ -27,6 +28,26 @@ int task_block_device(const struct task_file *file, uint32_t *disk_id,
     return 1;
 }
 
+/** @brief Read one kernel log record, with interruptible wait at the tail.
+ * @param task Current task. @param file Retained log OFD.
+ * @param buffer Validated output. @param length Available bytes.
+ * @return Whole record, negative errno or the dispatcher blocking sentinel.
+ */
+static int device_read_kmsg(struct task *task, struct task_file *file, char *buffer,
+                            uint32_t length)
+{
+    kernel_poll_wait_remove(task);
+    for (;;) {
+        uint64_t generation = kernel_poll_readiness_generation();
+        int rc = kmsg_read_record(&file->aux, buffer, length);
+        if (rc != -LINUX_EAGAIN || (file->flags & LINUX_O_NONBLOCK)) return rc;
+        if (sched_task_pending(task) & ~task->blocked_signals) return -LINUX_EINTR;
+        int parked = kernel_poll_wait_current(generation, 0);
+        if (parked > 0) return KERNEL_SYSCALL_BLOCKED;
+        if (parked < 0) return -LINUX_EAGAIN;
+    }
+}
+
 /**
  * @brief Read an opened device; block descriptors use Linux open-time DAC checks.
  * @param task Current task, required for device context.
@@ -34,7 +55,8 @@ int task_block_device(const struct task_file *file, uint32_t *disk_id,
  * @param buffer Validated writable destination of length bytes.
  * @param length Maximum byte count to read.
  * @return Bytes read, negative errno, or KERNEL_SYSCALL_BLOCKED for terminal
- * job control; an empty nonblocking console returns negative EAGAIN.
+ * job control and interruptible log waits. An empty nonblocking console or
+ * kmsg reader returns negative EAGAIN.
  */
 int task_device_read(struct task *task, struct task_file *file,
                             void *buffer, uint32_t length)
@@ -53,6 +75,8 @@ int task_device_read(struct task *task, struct task_file *file,
     if (task_device_is(file, STORAGE_DEV_KIND_NULL) ||
         task_device_is(file, STORAGE_DEV_KIND_FULL) ||
         task_device_is(file, STORAGE_DEV_KIND_SERIAL)) return 0;
+    if (task_device_is(file, STORAGE_DEV_KIND_KMSG))
+        return device_read_kmsg(task, file, buffer, length);
     if (task_device_is(file, STORAGE_DEV_KIND_CONSOLE)) {
         uint32_t terminal = (uint32_t)file->aux;
         if (!terminal || !pty_is_active(terminal)) return -RELIEFOS_ENODEV;
@@ -153,9 +177,7 @@ int task_device_write(struct task *task, struct task_file *file,
         return (int)result;
     }
     if (task_device_is(file, STORAGE_DEV_KIND_KMSG)) {
-        if (!buffer) return -RELIEFOS_EFAULT;
-        console_write_len((const char *)buffer, length);
-        return (int)length;
+        return kmsg_write_record(buffer, length);
     }
     if (task_device_is(file, STORAGE_DEV_KIND_SERIAL)) {
         if (!length) return 0;

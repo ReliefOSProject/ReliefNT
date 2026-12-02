@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "../../kernel/syscall/event/poll.c"
+#include "modules/kmsg.h"
 
 #define TEST_FD_MAX 4096u
 #define HIGH_READY_FD 1100u

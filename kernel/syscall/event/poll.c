@@ -1,4 +1,5 @@
 #include <reliefnt/serial.h>
+#include <reliefnt/kmsg.h>
 #include <reliefnt/pidfd.h>
 #include "../internal.h"
 #include <reliefnt/swap.h>
@@ -123,7 +124,11 @@ static int64_t syscall_poll_impl_core(struct task *task, struct pollfd *fds,
         } else if (file && file->character_file) {
             revents=character_file_poll(file->character_file,file,events);
         } else if (file && (file->flags & TASK_FILE_FLAG_DEV_NODE)) {
-            if (task_device_is(file, STORAGE_DEV_KIND_SERIAL)) {
+            if (task_device_is(file, STORAGE_DEV_KIND_KMSG)) {
+                fds[i].revents = kmsg_readiness(file->aux) & (events | POLLERR);
+                if (fds[i].revents) ++ready;
+                continue;
+            } else if (task_device_is(file, STORAGE_DEV_KIND_SERIAL)) {
                 if (!serial_com1_available()) revents |= POLLERR;
                 else {
                     /* This diagnostic device has no receive path. A read

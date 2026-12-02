@@ -305,6 +305,9 @@ int storage_ext4_parse_inode(const uint8_t *raw, uint32_t raw_len,
         out->extra_isize = ext4_get_le16(raw + 128);
         if (out->extra_isize > raw_len - 128 || (out->extra_isize & 3))
             return -RELIEFOS_EINVAL;
+        unsigned body = 128u + out->extra_isize;
+        out->inline_xattrs = body + 8 <= raw_len &&
+            ext4_get_le32(raw + body) == EXT4_XATTR_MAGIC;
     }
     for (uint32_t i = 0; i < 60; ++i) out->i_block_raw[i] = raw[40 + i];
     return 0;

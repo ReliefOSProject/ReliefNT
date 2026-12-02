@@ -377,3 +377,19 @@ msgstr "Opening a writable control checks permissions on its exact inode; a succ
 
 msgid "文本虚拟终端的 ``K_XLATE`` 和 ``K_UNICODE`` 键盘模式均支持 ``Ctrl+Alt+F1`` 至 ``Ctrl+Alt+F6`` 切换，遵循既有终端交接流程。Unicode 模式保留 UTF-8 输入。"
 msgstr "Text virtual terminals support switching with ``Ctrl+Alt+F1`` through ``Ctrl+Alt+F6`` in both ``K_XLATE`` and ``K_UNICODE`` keyboard modes, using the existing terminal handoff protocol. Unicode mode preserves UTF-8 input."
+
+msgid "内核日志设备"
+msgstr "Kernel log device"
+
+msgid ""
+"``/dev/kmsg`` 以 Linux 的字符设备号 ``1:11`` 提供内核日志。每次打开独立记录 读取位置，``dup`` 和 "
+"``fork`` 共享打开描述的游标。每次读取返回一条包含优先级、 序号和启动后微秒时间的完整记录。缓冲区无新记录时，阻塞读取可被信号中断， "
+"非阻塞读取返回 ``EAGAIN``。读取落后于日志环时返回 ``EPIPE`` 并定位到最旧 的可读记录。poll 和 epoll "
+"可等待新记录并报告溢出。"
+msgstr "``/dev/kmsg`` exposes the kernel log through Linux character device number ``1:11``. Each open has an independent read position. Descriptors inherited through ``dup`` or ``fork`` share the cursor of the open file description. Each read returns one record containing its priority, sequence, and time in microseconds since boot. When no record is available, blocking reads can be interrupted by a signal and nonblocking reads return ``EAGAIN``. A reader overtaken by the ring returns ``EPIPE`` and advances to the oldest readable record. poll and epoll wait for new records and report overruns."
+
+msgid ""
+"``lseek(fd, 0, SEEK_SET)`` 定位到最旧记录，``SEEK_END`` 定位到当前末尾， ``SEEK_DATA`` "
+"定位到初始序号。用户态每次 ``write`` 或 ``writev`` 写入一条 记录，可带 syslog 的 ``<优先级>`` "
+"前缀。用户态记录使用非内核 facility。"
+msgstr "``lseek(fd, 0, SEEK_SET)`` selects the oldest record, ``SEEK_END`` selects the current tail, and ``SEEK_DATA`` selects the initial sequence. Each userspace ``write`` or ``writev`` appends one record and may supply a syslog ``<priority>`` prefix. Userspace records use a nonkernel facility."

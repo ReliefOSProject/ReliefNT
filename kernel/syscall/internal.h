@@ -1203,7 +1203,8 @@ int resolve_user_object_at_flags(struct vfs_namespace *ns,struct task *task,int3
  * @param task Borrowed current task and stable filesystem credentials.
  * @param parent Borrowed retained directory, never resolved by display name.
  * @param type Linux S_IF* inode type.
- * @param mode Requested permissions, subject to umask and set-ID policy.
+ * @param mode Requested permissions subject to set-ID policy. The creation
+ * provider applies the caller's umask or the parent's default ACL.
  * @param out Required metadata output on success.
  * @return Zero or negative errno. Checks parent write/search, fsuid/fsgid,
  * SGID inheritance and capabilities; symlinks keep0777. No graph lock spans I/O.

@@ -248,13 +248,14 @@ int vfs_path_new_file(const struct vfs_path *parent,const char *name,
  * @param type Linux inode type. @param value Final ownership and permissions.
  * @param target Symlink target, otherwise NULL. @param device Encoded rdev.
  * @param create_device Select device creation and validate its inode type.
+ * @param umask Mask applied when there is no inherited ACL.
  * @param out Optional retained created path.
  * @return Zero or negative errno. Reserve publication state before mutation;
  * failures leave no dentry and provider pin failures roll back the inode.
  */
 static int vfs_create_member(const struct vfs_path *parent,const char *name,uint32_t type,
                              const struct reliefos_permissions *value,const char *target,
-                             uint32_t device,bool create_device,struct vfs_path *out)
+                             uint32_t device,bool create_device,uint32_t umask,struct vfs_path *out)
 {
     if(out)*out=(struct vfs_path){0};
     if(!vfs_path_valid(parent) || !name || !name[0] || !value ||
@@ -286,8 +287,8 @@ static int vfs_create_member(const struct vfs_path *parent,const char *name,uint
     }
     struct storage_node node;void *pin=NULL;
     int rc=special ? parent->mount->ops->create_device(parent->mount->context,&parent->dentry->node,
-                    name,type,value,device,&node,reserved ? &pin : NULL) :
-        parent->mount->ops->create_node(parent->mount->context,&parent->dentry->node,name,type,value,target,&node,
+                    name,type,value,device,umask,&node,reserved ? &pin : NULL) :
+        parent->mount->ops->create_node(parent->mount->context,&parent->dentry->node,name,type,value,target,umask,&node,
                     reserved ? &pin : NULL);
     if(rc) {
         if(reserved){kernel_free(reserved->name);kernel_free(reserved);}
@@ -311,7 +312,7 @@ static int vfs_create_member(const struct vfs_path *parent,const char *name,uint
 int vfs_path_create_node(const struct vfs_path *parent,const char *name,uint32_t type,
                          const struct reliefos_permissions *value,const char *target,struct vfs_path *out)
 {
-    return vfs_create_member(parent,name,type,value,target,0,false,out);
+    return vfs_create_member(parent,name,type,value,target,0,false,0,out);
 }
 
 /** @brief Create a character or block member through the retained parent.
@@ -323,5 +324,14 @@ int vfs_path_create_node(const struct vfs_path *parent,const char *name,uint32_t
 int vfs_path_create_device(const struct vfs_path *parent,const char *name,uint32_t type,
                            const struct reliefos_permissions *value,uint32_t device,struct vfs_path *out)
 {
-    return vfs_create_member(parent,name,type,value,NULL,device,true,out);
+    return vfs_create_member(parent,name,type,value,NULL,device,true,0,out);
+}
+
+/** @copydoc vfs_path_create_masked */
+int vfs_path_create_masked(const struct vfs_path *parent,const char *name,uint32_t type,
+                          const struct reliefos_permissions *value,const char *target,
+                          uint32_t device,uint32_t umask,struct vfs_path *out)
+{
+    bool special=type==LINUX_S_IFCHR || type==LINUX_S_IFBLK;
+    return vfs_create_member(parent,name,type,value,target,device,special,umask&0777u,out);
 }
