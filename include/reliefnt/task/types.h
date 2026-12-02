@@ -378,7 +378,7 @@ struct task_signal_state {
 
 /* Linux POSIX timers are per-process objects, but the native task table is
  * also the ownership boundary for this kernel.  Timer ids are small integers
- * scoped to the task that created them, matching the ids exposed by musl. */
+ * scoped to their creating task and exposed through the Linux syscall ABI. */
 struct task_posix_timer {
     uint32_t used;
     uint32_t id;

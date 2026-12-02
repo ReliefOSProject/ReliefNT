@@ -37,8 +37,8 @@ msgstr ""
 msgid "配置归属"
 msgstr "設定の所属"
 
-msgid "隐藏配置 ``CONFIG_BLK_DEV_INITRD`` 始终启用并构建内存根加载器。 加载器接受名为 ``initramfs`` 的 Multiboot 模块，内容为未压缩的 newc 或 crc CPIO 归档。生成 initramfs 时必须选择未压缩格式。"
-msgstr "非表示の設定 ``CONFIG_BLK_DEV_INITRD`` は常に有効で、メモリールートローダーをビルドします。ローダーは ``initramfs`` という名前の Multiboot モジュールを受け付け、その内容は非圧縮の newc または crc CPIO アーカイブです。initramfs イメージは非圧縮形式で生成してください。"
+msgid "隐藏配置 ``CONFIG_BLK_DEV_INITRD`` 始终启用并构建内存根加载器。 加载器接受名为 ``initramfs`` 的 Multiboot 模块，内容为未压缩的 newc 或 crc CPIO 归档。文件名字段允许在终止符后附加 NUL， 整个字段长度最多为 Linux ``PATH_MAX``，支持 dracut-cpio 的文件数据对齐。 生成 initramfs 时必须选择未压缩格式。"
+msgstr "非表示の設定 ``CONFIG_BLK_DEV_INITRD`` は常に有効で、メモリールートローダーをビルドします。ローダーは ``initramfs`` という名前の Multiboot モジュールを受け付け、その内容は非圧縮の newc または crc CPIO アーカイブです。ファイル名フィールドには Linux ``PATH_MAX`` まで末尾の NUL パディングを含めることができ、dracut-cpio のファイルデータ整列に対応します。initramfs イメージは非圧縮形式で生成してください。"
 
 msgid ""
 "Kconfig 只提供内核实际消费的选项。生产 defconfig 默认将驱动内建， 已完成生命周期支持的部件可选择 m，构建为针对 ReliefNT 的原生 .ko。 调度、内存、VFS "

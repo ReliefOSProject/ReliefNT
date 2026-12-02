@@ -342,6 +342,14 @@ int main(void)
         assert(pty_read_input(1,response_bytes,sizeof(response_bytes))==4);
         assert(!memcmp(response_bytes,"\033[0n",4) && vt_written_len==echoed_before);
         assert(!find_session(1)->canonical_length);
+        const char cursor_reply[] = "\033[67;240R";
+        char cursor_bytes[sizeof(cursor_reply) - 1];
+        pty_vt_reply(1, cursor_reply, sizeof(cursor_reply) - 1);
+        assert(pty_read_input(1, cursor_bytes, 6) == 6);
+        for (size_t i = 6; i < sizeof(cursor_bytes); ++i)
+            assert(pty_read_input(1, cursor_bytes + i, 1) == 1);
+        assert(!memcmp(cursor_bytes, cursor_reply, sizeof(cursor_bytes)));
+        assert(pty_read_input(1, response_bytes, 1) == -LINUX_EAGAIN);
         pty_vt_reply(7,"ignored",7);
     }
     assert(pty_slave_open_allowed(id));

@@ -28,7 +28,9 @@ SOURCE_DATE_EPOCH 使用独立 Make 参数。
 
 隐藏配置 ``CONFIG_BLK_DEV_INITRD`` 始终启用并构建内存根加载器。
 加载器接受名为 ``initramfs`` 的 Multiboot 模块，内容为未压缩的
-newc 或 crc CPIO 归档。生成 initramfs 时必须选择未压缩格式。
+newc 或 crc CPIO 归档。文件名字段允许在终止符后附加 NUL，
+整个字段长度最多为 Linux ``PATH_MAX``，支持 dracut-cpio 的文件数据对齐。
+生成 initramfs 时必须选择未压缩格式。
 
 应用、系统镜像、激活策略和 QEMU 参数只属于 ReliefOS 主仓，内核不 source
 主仓 Kconfig。从旧输出复制配置后运行 olddefconfig，会由原版 conf 移除外来符号。

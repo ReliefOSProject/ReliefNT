@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <linux/errno.h>
+#include <linux/limits.h>
 static unsigned entries,trailers,gnu_entries,gnu_hard_data;
 static int stop_at;
 static void hex(char *at,uint32_t value)
@@ -18,6 +19,23 @@ static size_t append(unsigned char *out,const char *name,uint32_t mode,const voi
     memcpy(out+110,name,names);if(bytes)memcpy(out+data_at,data,bytes);
     uint32_t sum=0;for(uint32_t i=0;i<bytes;++i)sum+=((const unsigned char *)data)[i];
     if(crc)hex((char *)out+102,sum);return total;
+}
+/** @brief Add Linux newc filename NUL padding while retaining data and checksum. */
+static size_t append_padded(unsigned char *out, const char *name, uint32_t names,
+                            uint32_t mode, const void *data, uint32_t bytes, bool crc)
+{
+    size_t original_names = strlen(name) + 1;
+    assert(names >= original_names);
+    append(out, name, mode, data, bytes, crc);
+    size_t original_data = (110 + original_names + 3) & ~(size_t)3;
+    size_t padded_data = (110 + (size_t)names + 3) & ~(size_t)3;
+    memmove(out + padded_data, out + original_data, bytes);
+    memset(out + 110 + original_names, 0, padded_data - 110 - original_names);
+    hex((char *)out + 94, names);
+    size_t end = padded_data + bytes;
+    size_t total = (end + 3) & ~(size_t)3;
+    memset(out + end, 0, total - end);
+    return total;
 }
 static int visit(void *context,const struct initramfs_entry *entry)
 {
@@ -40,7 +58,7 @@ static int visit_gnu(void *context,const struct initramfs_entry *entry)
 }
 int main(int argc,char **argv)
 {
-    assert(argc==2);unsigned char image[1024],invalid[1024];
+    assert(argc==2);unsigned char image[8192],invalid[8192];
     size_t size=append(image,"sample",0100640,"hello\n",6,false);
     assert(!initramfs_scan(image,size,visit,&entries) && entries==1 && !trailers);
     assert(!initramfs_scan(image,size,NULL,NULL));
@@ -60,10 +78,29 @@ int main(int argc,char **argv)
     image[total++]=0;image[total++]=0;image[total++]=0;
     total+=append(image+total,"sample",0100640,"hello\n",6,true);
     entries=trailers=0;assert(!initramfs_scan(image,total,visit,&entries) && entries==2 && trailers==1);
+    /* dracut-cpio aligns file data with extra NULs inside c_namesize. */
+    size_t padded = append_padded(image, "sample", 4096 - 110,
+                                  0100640, "hello\n", 6, false);
+    entries = trailers = 0;
+    assert(!initramfs_scan(image, padded, visit, &entries) && entries == 1);
+    image[117] = 'x';
+    assert(initramfs_scan(image, padded, NULL, NULL) == -ENOEXEC);
+    padded = append_padded(image, "sample", LINUX_PATH_MAX,
+                           0100640, "hello\n", 6, true);
+    entries = 0;
+    assert(!initramfs_scan(image, padded, visit, &entries) && entries == 1);
+    padded = append_padded(image, "sample", LINUX_PATH_MAX + 1,
+                           0100640, "hello\n", 6, false);
+    assert(initramfs_scan(image, padded, NULL, NULL) == -ENOEXEC);
+    total = append_padded(image, "TRAILER!!!", 64, 0, NULL, 0, false);
+    total += append_padded(image + total, "sample", 128,
+                            0100640, "hello\n", 6, true);
+    entries = trailers = 0;
+    assert(!initramfs_scan(image, total, visit, &entries) && entries == 1 && trailers == 1);
     unsigned char gzip[]={0x1f,0x8b,0x08,0};assert(initramfs_scan(gzip,sizeof(gzip),NULL,NULL)==-EOPNOTSUPP);
     FILE *file=fopen(argv[1],"rb");assert(file && !fseek(file,0,SEEK_END));long length=ftell(file);
     assert(length>0 && !fseek(file,0,SEEK_SET));unsigned char *gnu=malloc(length);assert(gnu);
     assert(fread(gnu,1,length,file)==(size_t)length && !fclose(file));
     trailers=0;assert(!initramfs_scan(gnu,length,visit_gnu,NULL) && gnu_entries==5 && gnu_hard_data==1 && trailers==1);free(gnu);
-    puts("PASS actual newc decoder: bounds/hex/NUL/type/CRC, trailers, concatenation, callback errors and independent GNU UTF8/hardlinks");
+    puts("PASS actual newc decoder: bounds/hex/NUL/type/CRC, padded names/trailers, PATH_MAX, concatenation, callback errors and independent GNU UTF8/hardlinks");
 }
