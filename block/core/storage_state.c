@@ -121,10 +121,7 @@ void storage_begin_mutation(void)
  */
 void storage_memzero(void *dst, size_t len)
 {
-    uint8_t *p = (uint8_t *)dst;
-    for (size_t i = 0; i < len; ++i) {
-        p[i] = 0;
-    }
+    if (len) __builtin_memset(dst, 0, len);
 }
 
 /** @brief Dispatch a cache event once to each execution-owned native provider.
@@ -223,19 +220,15 @@ void storage_sector_cache_invalidate(void)
 
 /**
  * @brief Copy an exact nonoverlapping byte extent without allocating.
- * @param dst Writable kernel extent of len bytes.
- * @param src Readable kernel extent of len bytes, not overlapping dst.
+ * @param dst Writable kernel extent of len bytes; nullable only for zero length.
+ * @param src Readable nonoverlapping extent; nullable only for zero length.
  * @param len Number of bytes to copy.
  * @par Context
  * Caller supplies stable kernel buffers; no user-pointer access, locks, allocation or ownership transfer.
  */
 void storage_memcpy(void *dst, const void *src, size_t len)
 {
-    uint8_t *d = (uint8_t *)dst;
-    const uint8_t *s = (const uint8_t *)src;
-    for (size_t i = 0; i < len; ++i) {
-        d[i] = s[i];
-    }
+    if (len) __builtin_memcpy(dst, src, len);
 }
 
 /**

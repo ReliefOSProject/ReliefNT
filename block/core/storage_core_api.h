@@ -363,8 +363,8 @@ void storage_memzero(void *dst, size_t len);
 
 /**
  * @brief Copy an exact nonoverlapping byte extent without allocating.
- * @param dst Writable kernel extent of len bytes.
- * @param src Readable kernel extent of len bytes, not overlapping dst.
+ * @param dst Writable kernel extent of len bytes; nullable only for zero length.
+ * @param src Readable nonoverlapping extent; nullable only for zero length.
  * @param len Number of bytes to copy.
  * @par Context
  * Caller supplies stable kernel buffers; no user-pointer access, locks, allocation or ownership transfer.

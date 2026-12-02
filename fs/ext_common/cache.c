@@ -62,6 +62,9 @@ static struct ext4_cache_table ext4_cache_tables[] = {
  * Storage execution ownership keeps it stable across resumable reads. */
 static uint8_t ext4_read_dma[EXT4_READAHEAD_BLOCKS * EXT4_MAX_BLOCK_SIZE]
     __attribute__((aligned(4096)));
+/* CPU-only speculative bytes share the storage execution owner's lifetime.
+ * Keep this separate from ext4_read_dma, whose contents change between runs. */
+static uint8_t ext4_read_window[16384];
 
 /* Translates a filesystem block to partition sectors, refusing anything
  * outside the volume's geometry or partition range before touching the
@@ -375,6 +378,28 @@ int storage_ext4_cache_read_blocks(struct storage_volume *v, uint64_t first,
     ret = ext4_cache_read_blocks(v, first, count, out, caching);
     if (synchronous) storage_kernel_context_leave(&saved);
     return ret;
+}
+
+/** @copydoc storage_ext4_cache_read_window */
+int storage_ext4_cache_read_window(struct storage_volume *v, uint64_t first,
+                                   uint32_t count, uint32_t window, void *out)
+{
+    struct ext4_cache_table *table = &ext4_cache_tables[EXT4_CACHE_TABLE_BLOCK];
+    if (!v || !v->ext4.block_size || !count || window < count ||
+        window > sizeof(ext4_read_window) / v->ext4.block_size || !out)
+        return -RELIEFOS_EINVAL;
+    /* A hit consumes the previous window without advancing its tail. Only
+     * misses start a window, bounding speculative I/O for sequential faults. */
+    if (window > count && !storage_async_can_yield() && ext4_cache_ensure(table) &&
+        table->capacity >= window && !ext4_cache_lookup(table, v, first) &&
+        !storage_ext4_journal_owns(v, first)) {
+        int ret = storage_ext4_cache_read_blocks(v, first, window, ext4_read_window);
+        if (!ret) {
+            storage_memcpy(out, ext4_read_window, (size_t)count * v->ext4.block_size);
+            return 0;
+        }
+    }
+    return storage_ext4_cache_read_blocks(v, first, count, out);
 }
 
 int storage_ext4_cache_get(struct storage_volume *volume, uint64_t block, uint8_t **data,

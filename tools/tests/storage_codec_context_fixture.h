@@ -8,6 +8,10 @@
 static uint64_t codec_ticks;
 uint64_t time_ticks(void) { return codec_ticks; }
 static struct storage_io_context codec_io_context;
+bool storage_async_can_yield(void)
+{
+    return codec_io_context.asynchronous && !codec_io_context.write_started;
+}
 void storage_kernel_context_enter(struct storage_io_context *saved)
 {
     *saved = codec_io_context;

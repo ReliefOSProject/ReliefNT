@@ -111,6 +111,7 @@ int storage_ext4_read_inode(struct storage_volume *v, uint64_t ino, struct ext4_
     return out->mode ? 0 : -RELIEFOS_ENOENT;
 }
 
+/** @copydoc storage_ext4_read_file_range */
 int storage_ext4_read_file_range(struct storage_volume *v, uint64_t ino,
                                 const struct ext4_inode_view *in, uint64_t offset,
                                 void *buffer, uint32_t len, uint32_t *out_read)
@@ -161,7 +162,15 @@ int storage_ext4_read_file_range(struct storage_volume *v, uint64_t ino,
         } else {
             uint32_t blocks = take / bs;
             if (blocks > EXT4_READAHEAD_BLOCKS) blocks = EXT4_READAHEAD_BLOCKS;
-            ret = storage_ext4_cache_read_blocks(v, physical, blocks, (uint8_t *)buffer + done);
+            uint32_t window = 16384 / bs;
+            uint64_t full_blocks = (in->size - pos) / bs;
+            if (window > map.length - consumed) window = map.length - consumed;
+            if (window > full_blocks) window = (uint32_t)full_blocks;
+            if (blocks * bs <= 4096 && window > blocks)
+                ret = storage_ext4_cache_read_window(v, physical, blocks, window,
+                                                       (uint8_t *)buffer + done);
+            else
+                ret = storage_ext4_cache_read_blocks(v, physical, blocks, (uint8_t *)buffer + done);
             if (ret < 0) break;
             take = blocks * bs;
         }

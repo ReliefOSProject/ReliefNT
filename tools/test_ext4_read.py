@@ -43,6 +43,7 @@ def main():
                  "-Iinclude", "-Iinclude", "-Iinclude/uapi",
                  "-Iinclude", "tools/tests/ext4_vfs_read_test.c",
                  "fs/tmpfs/core.c", "mm/physical/proc.c", "lib/text_utf16.c",
+                 "drivers/storage/nvme/queue.c",
                  "-o", str(vfs_binary)])
         if args.case in ("all", "unit"):
             run([str(binary)], env=env)

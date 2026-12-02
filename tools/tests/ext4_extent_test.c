@@ -202,6 +202,31 @@ static void unit(void)
     before = reads;
     assert(storage_ext4_read_file_range(&volume, 12, &in, 0, large, 64*1024, &got) == 0);
     assert(got == 64*1024 && reads-before <= 2);
+    /* The small synchronous reads used by ELF faults should share one
+     * transport command for a sequential 16 KiB window. */
+    invalidate(); before = reads;
+    for (unsigned i = 0; i < 4; ++i) {
+        uint32_t offset = i * 4096;
+        assert(!storage_ext4_read_file_range(&volume, 12, &in, offset, large, 4096, &got));
+        assert(got == 4096 && !memcmp(large, block(100) + offset, got));
+    }
+    assert(reads == before + 1);
+    /* If only the speculative tail fails, a successful required read
+     * must still return the requested bytes with no bytes past the buffer. */
+    invalidate(); before = reads;
+    transient_read_sector = 1 + 104 * 2;
+    transient_read_error = -RELIEFOS_EIO;
+    memset(large, 0x67, 4097);
+    assert(!storage_ext4_read_file_range(&volume, 12, &in, 0, large, 4096, &got));
+    assert(reads == before + 2 && !transient_read_error);
+    assert(got == 4096 && !memcmp(large, block(100), got) && large[4096] == 0x67);
+    /* A run is capped at EOF, regardless of blocks after it in the extent. */
+    invalidate(); before = reads;
+    in.size = 4096;
+    transient_read_error = -RELIEFOS_EIO;
+    assert(!storage_ext4_read_file_range(&volume, 12, &in, 0, large, 4096, &got));
+    assert(reads == before + 1 && transient_read_error == -RELIEFOS_EIO && got == 4096);
+    transient_read_error = 0; in.size = 64 * 1024;
     assert(storage_ext4_cache_get(&volume, 101, &cached, true) == 0);
     cached[0] = 0x77; assert(storage_ext4_cache_mark_dirty(&volume, 101) == 0);
     assert(storage_ext4_read_file_range(&volume, 12, &in, 0, large, 64*1024, &got) == 0);

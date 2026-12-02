@@ -143,10 +143,36 @@ int storage_ext4_remove_range_observed(struct storage_volume *v,uint64_t ino,uin
  * reached EOF, not merely because the output capacity was exhausted. */
 int storage_ext4_fiemap(struct storage_volume *, uint64_t, uint64_t, uint64_t,
                         struct storage_ext4_fiemap_extent *, uint32_t, uint32_t *);
-int storage_ext4_read_file_range(struct storage_volume *, uint64_t,
-                                const struct ext4_inode_view *, uint64_t,
-                                void *, uint32_t, uint32_t *);
+/** @brief Copy a file range using its validated inode and extent mappings.
+ * @param v Borrowed mounted volume held under storage execution ownership.
+ * @param ino File inode number used to validate block mappings.
+ * @param in Borrowed inode view, stable throughout this synchronous call.
+ * @param offset First requested byte in the file.
+ * @param buffer Caller-owned writable storage for len bytes, nullable for zero len.
+ * @param len Requested byte count, clamped to the inode's EOF.
+ * @param out_read Optional output for bytes copied, including a prefix on error.
+ * @return Zero at EOF or after success, otherwise a negative validation or I/O
+ * errno. Holes and unwritten extents yield zeros. Small complete-block reads
+ * can populate a bounded initialized extent window during synchronous I/O.
+ * Optional read-ahead failures retry the required range. No caller pointer is
+ * retained and asynchronous request identity follows only required blocks.
+ */
+int storage_ext4_read_file_range(struct storage_volume *v, uint64_t ino,
+                                const struct ext4_inode_view *in, uint64_t offset,
+                                void *buffer, uint32_t len, uint32_t *out_read);
 int storage_ext4_cache_read_blocks(struct storage_volume *, uint64_t, uint32_t, void *);
+/** @brief Read required blocks and optionally cache a bounded initialized file window.
+ * @param v Borrowed volume under storage execution ownership.
+ * @param first First mapped physical block.
+ * @param count Required blocks fitting out.
+ * @param window Initialized mapped blocks before EOF, at most 16 KiB.
+ * @param out Writable count times block_size bytes.
+ * @return Zero or the required read's errno. Speculation is synchronous only,
+ * optional under cache pressure, and tail failures retry the required range.
+ * No caller buffer is retained and asynchronous request identity is unchanged.
+ */
+int storage_ext4_cache_read_window(struct storage_volume *v, uint64_t first,
+                                   uint32_t count, uint32_t window, void *out);
 int storage_ext4_dir_iterate(struct storage_volume *,uint64_t,uint64_t *,struct storage_ext4_dirent *);
 int storage_ext4_dir_lookup(struct storage_volume *,uint64_t,const char *,uint64_t *,uint8_t *);
 /** @brief Search one directory using a preallocated three-block workspace.
