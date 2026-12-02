@@ -1,16 +1,35 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "../internal.h"
+#include <reliefnt/user_namespace.h>
+
+/** @brief Translate both ownership inputs before any provider mutation.
+ * @param task Borrowed calling task with stable user namespace credentials.
+ * @param uid In/out local user ID, replaced by its global ID on success.
+ * @param gid In/out local group ID, replaced by its global ID on success.
+ * @return Zero or EINVAL for an unmapped specified ID. UINT32_MAX preserves
+ * its no-change meaning. Allocation-free and leaves both inputs on failure.
+ */
+static int permissions_chown_ids(const struct task *task,uint32_t *uid,uint32_t *gid)
+{
+    uint32_t mapped_uid=user_namespace_id_to_kernel(task->user_ns,false,*uid);
+    uint32_t mapped_gid=user_namespace_id_to_kernel(task->user_ns,true,*gid);
+    if((*uid!=UINT32_MAX && mapped_uid==UINT32_MAX) ||
+       (*gid!=UINT32_MAX && mapped_gid==UINT32_MAX))return -RELIEFOS_EINVAL;
+    *uid=mapped_uid;*gid=mapped_gid;return 0;
+}
 
 /** @brief Apply chmod/chown to the original descriptor without name replay.
  * @param task Borrowed calling task with dispatcher-owned OFD/PTY admission.
  * @param fd Descriptor number, possibly closed/reused since admission.
  * @param chmod Select mode change instead of ownership change.
- * @param value Mode or user ID.
- * @param gid Group ID for ownership changes; UINT32_MAX preserves it.
+ * @param value Mode or namespace-local user ID.
+ * @param gid Namespace-local group ID; UINT32_MAX preserves it.
  * @return Zero or negative errno. O_PATH is rejected for descriptor variants.
  * Builtin implicit terminals and materialized builtin device descriptions use
  * their admitted inode identity, independent of a displayed pathname;
- * all opened path objects retain the provider across metadata I/O.
+ * all opened path objects retain the provider across metadata I/O. The original
+ * descriptor is validated before both ownership inputs are mapped to global
+ * IDs, preserving descriptor/type error precedence.
  */
 static int permissions_fd(struct task *task,int fd,bool chmod,uint32_t value,uint32_t gid)
 {
@@ -23,17 +42,25 @@ static int permissions_fd(struct task *task,int fd,bool chmod,uint32_t value,uin
         struct task_pty_fd *endpoint=task_pty_for_io(task,fd);
         if(endpoint && endpoint->description)path=&endpoint->description->path_ref;
     }
-    if(path && vfs_path_node(path))return chmod ? fs_permissions_chmod_path(task,path,value) :
-        fs_permissions_chown_path(task,path,value,gid);
-    if(file) {
-        if(!(file->flags&(TASK_FILE_FLAG_DEV_NODE|TASK_FILE_FLAG_DEV_NULL)) ||
-           !(file->node.flags&STORAGE_NODE_FLAG_DEV_NODE))return -RELIEFOS_EOPNOTSUPP;
-        return chmod ? fs_virtual_chmod(task,"builtin-device",&file->node,value) :
-            fs_virtual_chown(task,"builtin-device",&file->node,value,gid);
+    bool held_path=path && vfs_path_node(path);
+    struct storage_node node;const char *intrinsic="builtin-device";
+    if(!held_path) {
+        if(file) {
+            if(!(file->flags&(TASK_FILE_FLAG_DEV_NODE|TASK_FILE_FLAG_DEV_NULL)) ||
+               !(file->node.flags&STORAGE_NODE_FLAG_DEV_NODE))return -RELIEFOS_EOPNOTSUPP;
+            node=file->node;
+        } else {
+            int rc=task_pty_node_for_fd(task,fd,&node,&intrinsic);
+            if(rc)return rc;
+        }
     }
-    struct storage_node node;const char *intrinsic;
-    int rc=task_pty_node_for_fd(task,fd,&node,&intrinsic);
-    if(rc)return rc;
+    if(!chmod) {
+        if(held_path && (vfs_path_mount_flags(path)&MS_RDONLY))return -RELIEFOS_EROFS;
+        int rc=permissions_chown_ids(task,&value,&gid);
+        if(rc)return rc;
+    }
+    if(held_path)return chmod ? fs_permissions_chmod_path(task,path,value) :
+        fs_permissions_chown_path(task,path,value,gid);
     return chmod ? fs_virtual_chmod(task,intrinsic,&node,value) :
         fs_virtual_chown(task,intrinsic,&node,value,gid);
 }
@@ -49,6 +76,8 @@ static int permissions_fd(struct task *task,int fd,bool chmod,uint32_t value,uin
  * @param a4 FCHOWNAT flags.
  * @return Zero or negative errno. Search checks and final authorization use
  * actual retained objects; real IDs are used by access unless AT_EACCESS.
+ * Ownership inputs are namespace-local and both are translated after lookup
+ * succeeds. Unmapped specified IDs return EINVAL before provider mutation.
  * Common resolver state retains operands across I/O, with no graph/module
  * spinlock held by this dispatcher or across provider callbacks.
  */
@@ -76,6 +105,8 @@ int64_t syscall_permissions(struct vfs_namespace *ns,struct task *task,uint64_t 
     struct vfs_lookup_result found={0};
     int rc=resolve_user_object_at_flags(ns,task,at ? (int32_t)a0 : LINUX_AT_FDCWD,
         at ? a1 : a0,(flags&LINUX_AT_EMPTY_PATH)!=0,real_ids,follow,&found);
+    if(!rc && !access && !chmod)rc=(vfs_path_mount_flags(&found.path)&MS_RDONLY) ?
+        -RELIEFOS_EROFS : permissions_chown_ids(task,&value,&gid);
     if(!rc)rc=access ? fs_permissions_check_path(task,&found.path,value,real_ids) :
         chmod ? fs_permissions_chmod_path(task,&found.path,value) :
         fs_permissions_chown_path(task,&found.path,value,gid);

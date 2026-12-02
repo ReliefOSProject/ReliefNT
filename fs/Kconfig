@@ -1,6 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 menu "Filesystems"
 
+config BLK_DEV_INITRD
+    bool
+    default y
+    help
+      Build the early memory-root loader for uncompressed newc and crc
+      archives supplied as the initramfs Multiboot module.
+
+config RELIEFNT_INITRAMFS_PADDED_NAMES
+    def_bool BLK_DEV_INITRD
+    help
+      Advertise support for extra NUL bytes in newc and crc filename fields
+      to initramfs generators through the packaged kernel configuration.
+
 config FAT_FS
     tristate "FAT32 filesystem and formatter"
     default y

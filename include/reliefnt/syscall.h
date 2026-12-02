@@ -277,6 +277,7 @@ struct storage_node;
 #define LINUX_SYS_TIMES __NR_times
 #define LINUX_SYS_CLONE __NR_clone
 #define LINUX_SYS_CLONE3 __NR_clone3
+#define LINUX_SYS_UNSHARE __NR_unshare
 
 /* Open-status flags are declared by <reliefos/fs.h>, which is included by the
  * storage and descriptor interfaces. Keep only the descriptor flag here. */
@@ -336,6 +337,19 @@ void syscall_init(void);
 void syscall_trace_configure(const char *cmdline);
 /**
  * @brief Dispatches process identity, groups, signals, priority, and limits.
+ * Global system controls use initial user namespace capabilities. Signal,
+ * priority and cross-process limit overrides use the target's owning namespace.
+ * UID/GID arguments and identity results use the caller's user namespace.
+ * Unmapped input IDs fail with EINVAL, preserving optional UINT32_MAX operands.
+ * Unmapped output IDs use 65534. setfsuid/setfsgid always return the prior local
+ * filesystem identity, including when the requested change is rejected.
+ * Generated signal records map the sender's real UID into each receiver's
+ * user namespace before enqueue, using 65534 when unmapped.
+ * @param number Normalized syscall selector. @param a0 First ABI argument.
+ * @param a1 Second ABI argument. @param a2 Third ABI argument.
+ * @param a3 Fourth ABI argument.
+ * @return Syscall value, negative errno, or internal retry status.
+ * The caller retains execution ownership and validates user buffers on access.
  */
 int64_t syscall_process_control(uint64_t number, uint64_t a0, uint64_t a1,
                                 uint64_t a2, uint64_t a3);
@@ -456,6 +470,7 @@ int64_t syscall_mm_mlock(uint64_t addr, uint64_t len, uint64_t flags);
 int64_t syscall_mm_munlock(uint64_t addr, uint64_t len);
 /** @brief Set current and future lock policy for the shared MM.
  * @param flags Low 32-bit Linux MCL flags. @return Zero or negative errno.
+ * A memlock quota override requires CAP_IPC_LOCK in the initial user namespace.
  */
 int64_t syscall_mm_mlockall(uint64_t flags);
 /** @brief Clear current and future lock policy. @return Zero or negative errno. */
@@ -463,10 +478,12 @@ int64_t syscall_mm_munlockall(void);
 /** @brief Activate a swap area after Linux flag-width and capability checks.
  * @param user_path User pathname. @param flags Raw syscall-register flags.
  * @return Zero or negative errno; disabled builds return -ENOSYS.
+ * The caller must hold CAP_SYS_ADMIN in the initial user namespace.
  */
 int64_t syscall_mm_swapon(uint64_t user_path,uint64_t flags);
 /** @brief Deactivate a swap area after the Linux capability check.
  * @param user_path User pathname. @return Zero or negative errno.
+ * The caller must hold CAP_SYS_ADMIN in the initial user namespace.
  */
 int64_t syscall_mm_swapoff(uint64_t user_path);
 int64_t syscall_mm_brk(uint64_t requested);

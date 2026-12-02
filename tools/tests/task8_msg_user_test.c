@@ -7,6 +7,17 @@
 #include "sysv_msg_test.c"
 #undef main
 #include <reliefnt/swap.h>
+
+/** @brief Check readable fixture memory after swap preparation.
+ * @param address First byte of the requested user range.
+ * @param length Number of bytes, including the fixture's injected read fault.
+ * @return Zero for readable memory, or -EFAULT for a rejected range.
+ */
+int user_range_readable(uint64_t address, uint64_t length)
+{
+    return user_range_ok(address, length) ? 0 : -LINUX_EFAULT;
+}
+
 static uint64_t blocked;
 static bool contended;
 static unsigned preparations;
@@ -78,6 +89,7 @@ int main(void)
     current=&tasks[1];contended=false;
     assert(recv_scoped(q,&output,8,0)==-LINUX_EIDRM);
     task_lookup_scope_cancel(current);assert(!allocations && preparations);
-    puts("PASS SysV msg: retained input, queued and pipeline waits, RMID and exact cancellation");
+    check_namespace_permissions();
+    puts("PASS SysV msg: retained input, queued and pipeline waits, RMID, namespace permissions and exact cancellation");
     return 0;
 }

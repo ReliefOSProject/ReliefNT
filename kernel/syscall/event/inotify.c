@@ -74,7 +74,7 @@ int64_t syscall_inotify_add_watch(int fd, uint64_t pathname, uint32_t mask)
         return -RELIEFOS_EINVAL;
     rc = inotify_instance_for_fd(task, fd, &instance);
     if (rc) return rc;
-    rc = resolve_user_object_at_flags(vfs_system_namespace(), task, LINUX_AT_FDCWD,
+    rc = resolve_user_object_at_flags(task_lookup_namespace(task), task, LINUX_AT_FDCWD,
         pathname, false, false, mask & IN_DONT_FOLLOW ? 0 : VFS_LOOKUP_FOLLOW, &found);
     if (rc) return rc;
     const struct storage_node *node = vfs_path_node(&found.path);

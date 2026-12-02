@@ -47,6 +47,82 @@ static int64_t op(int id, struct linux_sembuf *ops, uint64_t n)
 static int64_t timed(int id, struct linux_sembuf *ops, uint64_t n, struct linux_timespec *t)
 { return syscall_sysv_sem(__NR_semtimedop, id, (uintptr_t)ops, n, (uintptr_t)t); }
 
+/** @brief Exercise real UID/GID maps at semctl input and output boundaries. */
+static void check_namespace_permissions(void)
+{
+    struct task root = {.cap_effective = UINT64_MAX};
+    struct user_namespace *ns;
+    struct user_namespace_file file;
+    uint32_t written;
+    const char uid_map[] = "0 1000 8\n", gid_map[] = "40 100 8\n";
+    assert(!user_namespace_create(&root, &ns));
+    assert(!user_namespace_file_open(ns, &root, USER_NAMESPACE_UID_MAP, true, &file));
+    assert(!user_namespace_file_write(&file, &root, 0, uid_map, sizeof(uid_map) - 1, &written));
+    user_namespace_file_close(&file);
+    assert(!user_namespace_file_open(ns, &root, USER_NAMESPACE_GID_MAP, true, &file));
+    assert(!user_namespace_file_write(&file, &root, 0, gid_map, sizeof(gid_map) - 1, &written));
+    user_namespace_file_close(&file);
+    current = &tasks[0];
+    current->user_ns = ns;
+    current->euid = 1000;
+    current->egid = current->fsgid = 100;
+    current->cap_effective = UINT64_MAX;
+    int id = get(0, 2, 0600);
+    assert(id >= 0);
+    struct linux_semid64_ds output, input, before;
+    const int commands[] = {LINUX_IPC_STAT, LINUX_SEM_STAT, LINUX_SEM_STAT_ANY};
+    for (unsigned i = 0; i < 3; ++i) {
+        assert(ctl(i ? id & 32767 : id, 0, commands[i], (uintptr_t)&output) == (i ? id : 0));
+        assert(output.sem_perm.uid == 0 && output.sem_perm.cuid == 0);
+        assert(output.sem_perm.gid == 40 && output.sem_perm.cgid == 40);
+    }
+    input = output;
+    input.sem_perm.uid = 2;
+    input.sem_perm.gid = 42;
+    input.sem_perm.cuid = input.sem_perm.cgid = UINT32_MAX;
+    input.sem_perm.mode = 04755;
+    assert(!ctl(id, 0, LINUX_IPC_SET, (uintptr_t)&input));
+    assert(!ctl(id, 0, LINUX_IPC_STAT, (uintptr_t)&before));
+    assert(before.sem_perm.uid == 2 && before.sem_perm.gid == 42);
+    assert(before.sem_perm.cuid == 0 && before.sem_perm.cgid == 40 && before.sem_perm.mode == 0755);
+    current->user_ns = NULL;
+    assert(!ctl(id, 0, LINUX_IPC_STAT, (uintptr_t)&output));
+    assert(output.sem_perm.uid == 1002 && output.sem_perm.gid == 102);
+    assert(output.sem_perm.cuid == 1000 && output.sem_perm.cgid == 100);
+    current->user_ns = ns;
+    const uint32_t invalid[] = {64, UINT32_MAX};
+    for (unsigned i = 0; i < 2; ++i) {
+        input = before;
+        input.sem_perm.uid = invalid[i];
+        input.sem_perm.gid = 43;
+        input.sem_perm.mode = 0;
+        assert(ctl(id, 0, LINUX_IPC_SET, (uintptr_t)&input) == -LINUX_EINVAL);
+        assert(!ctl(id, 0, LINUX_IPC_STAT, (uintptr_t)&output) && !memcmp(&before, &output, sizeof(output)));
+        input.sem_perm.uid = 3;
+        input.sem_perm.gid = invalid[i];
+        assert(ctl(id, 0, LINUX_IPC_SET, (uintptr_t)&input) == -LINUX_EINVAL);
+        assert(!ctl(id, 0, LINUX_IPC_STAT, (uintptr_t)&output) && !memcmp(&before, &output, sizeof(output)));
+    }
+    assert(ctl(id, 0, LINUX_IPC_STAT, 1) == -LINUX_EFAULT);
+    current->euid = 9000;
+    assert(ctl(id, 0, LINUX_IPC_RMID, 0) == -LINUX_EPERM);
+    current->euid = 1000;
+    assert(!ctl(id, 0, LINUX_IPC_RMID, 0));
+    current->user_ns = NULL;
+    current->euid = 5000;
+    current->egid = current->fsgid = 500;
+    id = get(0, 1, 0600);
+    assert(id >= 0);
+    current->user_ns = ns;
+    assert(ctl(id & 32767, 0, LINUX_SEM_STAT_ANY, (uintptr_t)&output) == id);
+    assert(output.sem_perm.uid == 65534 && output.sem_perm.cuid == 65534);
+    assert(output.sem_perm.gid == 65534 && output.sem_perm.cgid == 65534);
+    assert(!ctl(id, 0, LINUX_IPC_RMID, 0));
+    current->user_ns = NULL;
+    user_namespace_put(ns);
+    assert(!allocations);
+}
+
 int main(void)
 {
     for (unsigned i = 0; i < 4; ++i) {
@@ -220,7 +296,8 @@ int main(void)
     assert(ctl(id, 0, LINUX_SETALL, (uintptr_t)large) == -LINUX_EFAULT);
     fault_at = 0;
     assert(ctl(id, 0, LINUX_IPC_RMID, 0) == 0 && !allocations);
-    puts("PASS kernel SysV semaphores: atomic rollback, blocked snapshots, timeouts, commands, undo sharing and removal");
+    check_namespace_permissions();
+    puts("PASS kernel SysV semaphores: atomic rollback, namespace permissions, blocked snapshots, timeouts, commands, undo sharing and removal");
     return 0;
 }
 #endif

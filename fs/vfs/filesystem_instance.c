@@ -2,6 +2,7 @@
 #include "../../block/core/storage_internal.h"
 #include "../operations.h"
 #include <reliefnt/fs_type.h>
+#include <reliefnt/storage_context.h>
 #include <reliefnt/export.h>
 
 /** @brief Retire a fully quiesced native codec before dropping its code owner.
@@ -89,7 +90,9 @@ int storage_mount_whole_filesystem(struct storage_volume *volume,uint32_t disk,c
  * @param request Borrowed validated kernel operands with actual block source.
  * @param out Required owned detached mount output, cleared on failure.
  * @return Zero or negative type/unsupported/provider errno. Task context under
- * execution ownership; no pathname-to-device parsing or registry callback lock.
+ * execution ownership; parser and detached-root reads complete synchronously
+ * because recovery and rollback cannot be resumed from an arbitrary block.
+ * The caller's retry flags are restored; no pathname or registry callback lock.
  */
 int storage_block_get_tree(const char *name,const struct fs_mount_request *request,
                              struct vfs_mount **out)
@@ -105,10 +108,15 @@ int storage_block_get_tree(const char *name,const struct fs_mount_request *reque
     const struct storage_node *node=request->source_node;
     if(!(node->flags&STORAGE_NODE_FLAG_DEV_BLOCK))return -ENOTBLK;
     int32_t partition=STORAGE_BLOCK_PARTITION(node->volume_id);
-    int rc=storage_new_block_mount(STORAGE_BLOCK_DISK_ID(node->volume_id),(uint32_t)partition,
+    int rc=storage_acquire_task_io();
+    if(rc)return rc;
+    struct storage_io_context saved;
+    storage_kernel_context_enter(&saved);
+    rc=storage_new_block_mount(STORAGE_BLOCK_DISK_ID(node->volume_id),(uint32_t)partition,
         name,request->flags,out);
     if (!rc) rc=storage_mount_fat_options(*out,request->options);
     if (rc && *out) { vfs_mount_put(*out); *out=NULL; }
+    storage_kernel_context_leave(&saved);
     return rc;
 }
 EXPORT_SYMBOL(storage_mount_filesystem);

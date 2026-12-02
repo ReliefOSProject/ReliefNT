@@ -132,3 +132,22 @@ int64_t syscall_clone3(const struct trap_frame *frame, uint64_t arguments, uint6
                                args.stack ? args.stack + args.stack_size : 0,
                                args.parent_tid, args.child_tid, args.tls);
 }
+
+/** @brief Apply the supported Linux unshare flags without touching other tasks.
+ * @param task Current task under execution ownership, outside scheduler_lock.
+ * @param flags Native flags. CLONE_NEWNS and CLONE_NEWUSER imply CLONE_FS.
+ * @return Zero (including a no-op for flags=0), or negative Linux errno.
+ * Validate the entire request before preparing or publishing a snapshot.
+ * User scope creation requires a single-threaded caller, mapped effective IDs
+ * and an unrestricted root. A new mount, UTS or network scope requires current-scope
+ * CAP_SYS_ADMIN, or is owned by the user scope created in the same operation.
+ * UTS-only and network-only unshare retain filesystem sharing.
+ */
+int64_t syscall_unshare(struct task *task, uint64_t flags)
+{
+    uint64_t supported = CLONE_NEWNS | CLONE_NEWUSER | CLONE_NEWUTS | CLONE_NEWNET | CLONE_FS;
+    if (flags & CLONE_NEWUSER) supported |= CLONE_THREAD;
+    if (!task || (flags & ~supported)) return -LINUX_EINVAL;
+    if (!flags) return 0;
+    return sched_task_namespaces_unshare(task, flags);
+}

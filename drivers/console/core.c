@@ -163,6 +163,7 @@ void console_enable_framebuffer(void)
         return;
     }
     fb_console_enabled = true;
+    fb_console_buffer_visible();
     fb_console_initialize_fullscreen();
     fb_console_clear_log();
     for (size_t i = console_log_replay_start(); i < log_len; ++i) {

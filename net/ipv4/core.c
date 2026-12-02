@@ -1,32 +1,53 @@
 #include "../internal.h"
 
 /**
- * Net ip for us.
- * @param dst_ip Value supplied by the caller.
- * @return The value or status produced by the operation.
+ * @brief Admit local, broadcast and multicast IPv4 for transport-level filtering.
+ * @param dst_ip Host-order IPv4 destination.
+ * @return Nonzero for a receivable destination.
  */
 static int net_ip_for_us(uint32_t dst_ip);
 
 static uint16_t net_packet_ip_id;
+
+/** @brief Translate a checked IPv4 ICMP error to its Linux socket errno.
+ * @param type ICMP message type. @param code ICMP message code.
+ * @return Positive errno, or zero for a message outside the supported error set. */
+static int net_icmp_errno(uint8_t type, uint8_t code)
+{
+    static const int unreachable[] = {
+        LINUX_ENETUNREACH, LINUX_EHOSTUNREACH, LINUX_ENOPROTOOPT, LINUX_ECONNREFUSED,
+        LINUX_EMSGSIZE, LINUX_EOPNOTSUPP, LINUX_ENETUNREACH, LINUX_EHOSTDOWN,
+        LINUX_ENONET, LINUX_ENETUNREACH, LINUX_EHOSTUNREACH, LINUX_ENETUNREACH,
+        LINUX_EHOSTUNREACH, LINUX_EACCES, LINUX_EHOSTUNREACH, LINUX_EHOSTUNREACH
+    };
+    if (type == 3 && code < sizeof(unreachable) / sizeof(unreachable[0]))
+        return unreachable[code];
+    if (type == 11 && code <= 1) return LINUX_EHOSTUNREACH;
+    if (type == 12 && code <= 2) return LINUX_EPROTO;
+    return 0;
+}
 /**
- * Net ip for us.
- * @param dst_ip Value supplied by the caller.
- * @return The value or status produced by the operation.
+ * @brief Admit local, broadcast and multicast IPv4 for transport-level filtering.
+ * @param dst_ip Host-order IPv4 destination.
+ * @return Nonzero for a receivable destination.
  */
 static int net_ip_for_us(uint32_t dst_ip)
 {
-    return net_interface_for_ipv4(dst_ip) != 0 ||
+    return net_interface_for_ipv4(NULL, dst_ip) != 0 ||
+           (dst_ip & 0xf0000000u) == 0xe0000000u ||
            dst_ip == 0xffffffffu ||
            dst_ip == 0;
 }
 
 /**
  * @brief Validate and dispatch an IPv4 Ethernet frame under network execution ownership.
+ * @param ifindex Receiving interface in the initial network.
  * @param frame Borrowed complete Ethernet frame, including its source MAC.
  * @param len Available frame bytes.
  * @param ping_wait Optional legacy ICMP waiter.
  * @param udp_wait Optional legacy UDP waiter.
  * @param tcp_wait Optional legacy TCP waiter.
+ * Valid ICMP errors retain the offender, MTU and original UDP quote for MSG_ERRQUEUE.
  */
 void net_handle_ipv4_on(uint32_t ifindex, const uint8_t *frame, uint32_t len,
                             struct net_ping_wait *ping_wait,
@@ -68,7 +89,7 @@ void net_handle_ipv4_on(uint32_t ifindex, const uint8_t *frame, uint32_t len,
         return;
     }
     if (ip[9] == IPV4_PROTO_TCP) {
-        net_handle_tcp_on(ifindex, ip, total_len, ihl, src_ip, frame + 6, tcp_wait);
+        net_handle_tcp_on(NULL, ifindex, ip, total_len, ihl, src_ip, frame + 6, tcp_wait);
         return;
     }
     if (ip[9] != IPV4_PROTO_ICMP || total_len < ihl + 8u) {
@@ -76,7 +97,19 @@ void net_handle_ipv4_on(uint32_t ifindex, const uint8_t *frame, uint32_t len,
     }
     icmp = ip + ihl;
     icmp_len = (uint16_t)(total_len - ihl);
-    if (icmp_len < 8) {
+    if (icmp_len < 8 || net_checksum(icmp, icmp_len)) {
+        return;
+    }
+    int error = net_icmp_errno(icmp[0], icmp[1]);
+    if (error && icmp_len >= 36) {
+        struct sock_extended_err extended = {.ee_errno = (uint32_t)error,
+            .ee_origin = SO_EE_ORIGIN_ICMP, .ee_type = icmp[0], .ee_code = icmp[1],
+            .ee_info = icmp[0] == 3 && icmp[1] == 4 ? net_get_u16(icmp + 6) : 0};
+        struct sockaddr_storage offender = {0};
+        struct sockaddr_in from = {.sin_family = AF_INET,
+            .sin_addr.s_addr = __builtin_bswap32(src_ip)};
+        net_memcpy(&offender, &from, sizeof(from));
+        net_udp_error_input(NULL, ifindex, icmp + 8, icmp_len - 8, &extended, &offender);
         return;
     }
     if (icmp[0] == ICMP_ECHO_REPLY && ping_wait &&
@@ -90,15 +123,18 @@ void net_handle_ipv4_on(uint32_t ifindex, const uint8_t *frame, uint32_t len,
 
 /**
  * @brief Send raw IPv4 using the configured route and Ethernet transport.
+ * @param ns Borrowed network, NULL for the permanent initial network.
+ * @param ifindex Bound output interface or zero for route selection.
  * @param destination Host-order destination IPv4 address.
  * @param source Host-order bound source, zero selects the interface address.
  * @param protocol IPv4 protocol used when constructing a header.
  * @param header_included True when data already contains an IPv4 header.
  * @param data Borrowed validated message payload under the execution lock.
  * @param length Payload bytes.
- * @return Bytes accepted or negative errno; no fragmentation is implemented.
+ * @return Bytes accepted or negative errno. Noninitial and loopback routes
+ * return ENETUNREACH before any physical I/O. No fragmentation is implemented.
  */
-int net_ipv4_send_raw_on(uint32_t ifindex, uint32_t destination, uint32_t source, uint8_t protocol,
+int net_ipv4_send_raw_on(struct net_namespace *ns, uint32_t ifindex, uint32_t destination, uint32_t source, uint8_t protocol,
                       bool header_included, const void *data, uint32_t length)
 {
     uint32_t header = header_included ? 0 : 20;
@@ -107,8 +143,9 @@ int net_ipv4_send_raw_on(uint32_t ifindex, uint32_t destination, uint32_t source
     uint8_t frame[1514] = {0};
     uint8_t *ip = frame + 14;
     struct net_ipv4_path path;
-    int route = net_ipv4_route_lookup(destination, source, ifindex, &path);
+    int route = net_ipv4_route_lookup(ns, destination, source, ifindex, &path);
     if (route < 0) return route;
+    if (ns || path.ifindex == NET_IF_LOOPBACK) return -LINUX_ENETUNREACH;
     ifindex = path.ifindex;
     source = path.source;
     if (header_included) {
@@ -132,7 +169,7 @@ int net_ipv4_send_raw_on(uint32_t ifindex, uint32_t destination, uint32_t source
     else if (net_resolve_mac_on(ifindex, path.next_hop, 1000, frame) < 0) return -LINUX_EHOSTUNREACH;
     net_memcpy(frame + 6, netdev_mac(ifindex), 6);
     net_put_u16(frame + 12, 0x0800);
-    int ret = net_interface_is_ready(ifindex) ? netdev_send(ifindex, frame, length + header + 14) : -LINUX_ENETDOWN;
+    int ret = net_interface_is_ready(NULL, ifindex) ? netdev_send(ifindex, frame, length + header + 14) : -LINUX_ENETDOWN;
     return ret < 0 ? ret : (int)length;
 }
 
@@ -151,5 +188,5 @@ void net_handle_ipv4(const uint8_t *frame, uint32_t length, struct net_ping_wait
 int net_ipv4_send_raw(uint32_t destination, uint32_t source, uint8_t protocol,
                        bool header_included, const void *data, uint32_t length)
 {
-    return net_ipv4_send_raw_on(0, destination, source, protocol, header_included, data, length);
+    return net_ipv4_send_raw_on(NULL, 0, destination, source, protocol, header_included, data, length);
 }

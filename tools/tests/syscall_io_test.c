@@ -45,7 +45,6 @@ static _Noreturn int io_unexpected(const char *name, ...)
 #define task_shm_write IO_UNAVAILABLE
 #define task_shm_read IO_UNAVAILABLE
 #define task_effective_role IO_UNAVAILABLE
-#define storage_installer_root_active IO_UNAVAILABLE
 static struct task_file *io_expected_regular;
 static bool io_expected_writing;
 static uint8_t user_bytes[131072];

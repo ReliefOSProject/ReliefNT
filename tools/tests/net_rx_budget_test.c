@@ -18,7 +18,7 @@ uint32_t netdev_rx_take(uint32_t after)
 }
 void netdev_rx_notify(uint32_t id) { assert(id>=2 && id<=3); pending[id-2]=1; }
 uint32_t netdev_next(uint32_t after) { return after<2 ? 2 : after==2 ? 3 : 0; }
-bool net_interface_is_up(uint32_t id) { return id>=2 && id<=3 && !down; }
+bool net_interface_is_up(struct net_namespace *ns, uint32_t id) { (void)ns; return id>=2 && id<=3 && !down; }
 int netdev_poll(uint32_t id,void *frame,uint32_t capacity,uint32_t *length)
 {
     assert(id>=2 && id<=3 && capacity>=64); ++attempts; *length=0;
@@ -29,15 +29,15 @@ int netdev_poll(uint32_t id,void *frame,uint32_t capacity,uint32_t *length)
 }
 int netdev_poll_notified(uint32_t id,void *frame,uint32_t capacity,uint32_t *length)
 { return netdev_poll(id,frame,capacity,length); }
-void net_packet_input_on(uint32_t id,const void *frame,uint32_t length)
-{ assert(frame && length==64); ++delivered[id-2]; }
+void net_packet_input_on(struct net_namespace *ns, uint32_t id,const void *frame,uint32_t length)
+{ assert(!ns); assert(frame && length==64); ++delivered[id-2]; }
 int net_frame_for_us_on(uint32_t id,const uint8_t *frame) { (void)id;(void)frame;return 0; }
 uint16_t net_get_u16(const uint8_t *data) { return (uint16_t)data[0]<<8|data[1]; }
 void net_handle_arp_on(uint32_t id,const uint8_t *p,uint32_t n,struct net_arp_wait *w)
 { (void)id;(void)p;(void)n;(void)w; }
 void net_handle_ipv4_on(uint32_t id,const uint8_t *p,uint32_t n,struct net_ping_wait *a,
     struct net_udp_wait *b,struct net_tcp_wait *c) { (void)id;(void)p;(void)n;(void)a;(void)b;(void)c; }
-void net_ipv6_input_on(uint32_t id,const uint8_t *p,uint32_t n) { (void)id;(void)p;(void)n; }
+void net_ipv6_input_on(struct net_namespace *ns, uint32_t id,const uint8_t *p,uint32_t n) { (void)ns; (void)id;(void)p;(void)n; }
 void net_tcp_service_sockets(void) { ++timers; }
 void net_ipv6_poll(void) {}
 void net_device_retry_registration(void) {}

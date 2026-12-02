@@ -2,11 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # Content identity only: this inventory never supplies compilation members.
 set -eu
-[ "$#" = 5 ] || { echo 'usage: module-abi SRC O FLAGS EXTRA LOCAL' >&2; exit 2; }
+[ "$#" = 7 ] || { echo 'usage: module-abi SRC O FLAGS EXTRA LOCAL SOURCE_ID EPOCH' >&2; exit 2; }
 src=$(CDPATH= cd -- "$1" && pwd -P)
 mkdir -p "$2"
 out=$(CDPATH= cd -- "$2" && pwd -P)
-flags=$3 extra=$4 local=$5
+flags=$3 extra=$4 local=$5 source_id=$6 epoch=$7
 case "$extra$local" in *[!a-zA-Z0-9._+-]*) echo 'unsafe kernel release suffix' >&2; exit 1 ;; esac
 version=$(sed -n 's/^release_version=//p' "$src/configs/build-version")
 printf '%s\n' "$version" | awk 'BEGIN { ok=0 } /^[0-9]+\.[0-9]+\.[0-9]+$/ { ok++ } END { exit !(NR==1 && ok==1) }' || {
@@ -43,6 +43,7 @@ trap 'rm -rf "$work"' EXIT HUP INT TERM
         sha256sum -- "$input"
     done < "$work/inputs"
     printf 'native-module-abi=1\npolicy=%s\nextra=%s\nlocal=%s\n' "$flags" "$extra" "$local"
+    printf 'source-id=%s\nsource-date-epoch=%s\n' "$source_id" "$epoch"
     for tool in cc ar ld objcopy; do
         printf 'tool=%s\n' "$tool"
         cat "$out/.reliefnt-target-$tool.id"

@@ -1,0 +1,727 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+#include "internal.h"
+#include <reliefnt/fsnotify.h>
+#include <reliefnt/heap.h>
+#include <reliefnt/mount.h>
+#include <reliefnt/permissions.h>
+#include <reliefnt/proc_stats.h>
+#include <reliefnt/sched.h>
+#include <reliefnt/text_stream.h>
+#include <linux/errno.h>
+#include <linux/fcntl.h>
+#include <linux/statfs.h>
+
+#define CGROUP_FILE_SHIFT 4u
+#define CGROUP_COMMAND_MAX 4095u
+_Static_assert(CG_FILE_COUNT <= (1u << CGROUP_FILE_SHIFT), "cgroup inode file bits");
+
+/* Exact control-inode metadata survives dentry churn and controller retirement
+ * while pinned. Unmodified, unpinned controls can use their creation defaults. */
+struct cgroup_control_metadata {
+    struct cgroup_control_metadata *next;
+    struct cgroup *group;
+    uint64_t key;
+    uint32_t pins;
+    bool changed;
+    struct reliefos_permissions mode;
+};
+
+static const struct vfs_backend_ops cgroup_ops;
+static const struct cgroup_control {
+    const char *name;
+    bool writable;
+} controls[CG_FILE_COUNT] = {
+    [CG_PROCS] = {"cgroup.procs", true}, [CG_THREADS] = {"cgroup.threads", false},
+    [CG_CONTROLLERS] = {"cgroup.controllers", false}, [CG_SUBTREE] = {"cgroup.subtree_control", true},
+    [CG_TYPE] = {"cgroup.type", false}, [CG_EVENTS] = {"cgroup.events", false},
+    [CG_STAT] = {"cgroup.stat", false}, [CG_CPU_STAT] = {"cpu.stat", false},
+    [CG_PIDS_MAX] = {"pids.max", true},
+    [CG_PIDS_CURRENT] = {"pids.current", false}, [CG_PIDS_PEAK] = {"pids.peak", false},
+    [CG_PIDS_EVENTS] = {"pids.events", false}, [CG_PIDS_LOCAL] = {"pids.events.local", false},
+};
+
+/** @brief Encode group, file and controller incarnation into a stable inode key. */
+struct storage_node cgroup_node(const struct cgroup *g, enum cgroup_file file, uint32_t epoch)
+{
+    return (struct storage_node){.type = file == CG_DIR ? RELIEFOS_FS_TYPE_DIR : RELIEFOS_FS_TYPE_FILE,
+        .flags = STORAGE_NODE_FLAG_CGROUP, .first_cluster = g->id,
+        .entry_id = ((uint64_t)g->id << 32) | (file >= CG_PIDS_MAX ? epoch << CGROUP_FILE_SHIFT : 0) | file};
+}
+
+/** @brief Publish an event on the shared hierarchy, or retire an unlinked inode's watch. */
+void cgroup_notify(const struct storage_node *node, bool removed)
+{
+    struct fsnotify_key key = {.ops = &cgroup_ops, .context = &cgroup_root, .node = *node};
+    if (removed) fsnotify_delete(&key);
+    else fsnotify_emit(&key, IN_MODIFY, 0, NULL, false);
+}
+
+/** @brief Map a canonical inode number to its file selector. */
+static enum cgroup_file node_file(const struct storage_node *node)
+{ return node->entry_id & ((1u << CGROUP_FILE_SHIFT) - 1u); }
+
+/** @brief Test visibility under execution ownership (remote exits do not change it). */
+static bool file_visible(const struct cgroup *g, enum cgroup_file file)
+{
+    if (!g->linked || file >= CG_FILE_COUNT) return false;
+    if (file >= CG_PIDS_MAX) return cgroup_pids_enabled(g);
+    return g->parent || (file != CG_TYPE && file != CG_EVENTS);
+}
+
+/** @brief Match a visible inode, never a recreated directory or controller generation. */
+static bool node_live(const struct cgroup *g, const struct storage_node *node)
+{
+    enum cgroup_file file = node_file(node);
+    return g && file_visible(g, file) &&
+        node->entry_id == cgroup_node(g, file, g->parent ? g->parent->pids_epoch : 0).entry_id;
+}
+
+/** @brief Look up one live directory or control file with no text-path replay. */
+static int cgroup_lookup(void *context, const struct storage_node *parent, const char *name,
+                         struct storage_node *out)
+{
+    (void)context;
+    struct cgroup *g = cgroup_find(parent->first_cluster);
+    if (!node_live(g, parent)) return -ENOENT;
+    if (node_file(parent) != CG_DIR) return -ENOTDIR;
+    for (enum cgroup_file file = CG_PROCS; file < CG_FILE_COUNT; ++file) {
+        if (!file_visible(g, file) || __builtin_strcmp(controls[file].name, name)) continue;
+        *out = cgroup_node(g, file, g->parent ? g->parent->pids_epoch : 0);
+        return 0;
+    }
+    for (struct cgroup *child = g->children; child; child = child->sibling) {
+        if (__builtin_strcmp(child->name, name)) continue;
+        *out = cgroup_node(child, CG_DIR, 0);
+        return 0;
+    }
+    return -ENOENT;
+}
+
+/** @brief Find the shared metadata slot of an exact control incarnation.
+ * @param group Live group under execution ownership.
+ * @param key Immutable cgroup inode key. @return Borrowed list slot.
+ */
+static struct cgroup_control_metadata **cgroup_metadata_slot(struct cgroup *group, uint64_t key)
+{
+    struct cgroup_control_metadata **slot = &group->metadata;
+    while (*slot && (*slot)->key != key) slot = &(*slot)->next;
+    return slot;
+}
+
+/** @brief Compute an unmodified control's original metadata.
+ * @param group Borrowed live group. @param file Live control selector.
+ * @return Default mode and publication-time owner, not directory ownership.
+ */
+static struct reliefos_permissions cgroup_control_default(const struct cgroup *group,
+                                                          enum cgroup_file file)
+{
+    return (struct reliefos_permissions){controls[file].writable ? 0644u : 0444u,
+        file < CG_PIDS_MAX ? group->control_uid : group->pids_uid,
+        file < CG_PIDS_MAX ? group->control_gid : group->pids_gid};
+}
+
+/** @brief Pin the group and, for controls, shared exact-inode metadata. */
+static int cgroup_retain(void *context, const struct storage_node *node, void **pin)
+{
+    (void)context;
+    *pin = NULL;
+    struct cgroup *g = cgroup_find(node->first_cluster);
+    if (!node_live(g, node)) return -ENOENT;
+    enum cgroup_file file = node_file(node);
+    if (file == CG_DIR) *pin = g;
+    else {
+        struct cgroup_control_metadata **slot = cgroup_metadata_slot(g, node->entry_id);
+        if (!*slot) {
+            struct cgroup_control_metadata *meta = kernel_malloc(sizeof(*meta));
+            if (!meta) return -ENOMEM;
+            *meta = (struct cgroup_control_metadata){.group=g,.key=node->entry_id,
+                .mode=cgroup_control_default(g, file)};
+            *slot = meta;
+        }
+        ++(*slot)->pins;
+        *pin = *slot;
+    }
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    cgroup_get_locked(g);
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    return 0;
+}
+
+/** @brief Free metadata once neither a live override nor an inode pin needs it.
+ * @param group Owning group under execution ownership. @param node Exact key.
+ * @param meta Borrowed record, whose storage may be freed before return.
+ */
+static void cgroup_metadata_drop(struct cgroup *group, const struct storage_node *node,
+                                  struct cgroup_control_metadata *meta)
+{
+    if (meta->pins || (meta->changed && node_live(group, node))) return;
+    struct cgroup_control_metadata **slot = cgroup_metadata_slot(group, meta->key);
+    *slot = meta->next;
+    kernel_free(meta);
+}
+
+/** @brief Release the inode and metadata pins independent of the live name. */
+static void cgroup_release(void *context, const struct storage_node *node, void *pin)
+{
+    (void)context;
+    struct cgroup *group = pin;
+    if (node_file(node) != CG_DIR) {
+        struct cgroup_control_metadata *meta = pin;
+        group = meta->group;
+        --meta->pins;
+        cgroup_metadata_drop(group, node, meta);
+    }
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    cgroup_put_locked(group);
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    cgroup2_kick();
+}
+
+/** @brief Compare immutable keys; watches also use this after namespace removal. */
+static bool cgroup_same(void *context, const struct storage_node *a, const struct storage_node *b)
+{ (void)context; return a->entry_id == b->entry_id; }
+
+/** @brief Borrow current filesystem credentials, treating kernel I/O as trusted.
+ * @return A snapshot valid under current execution ownership, with borrowed groups.
+ */
+static struct fs_access_cred cgroup_caller_cred(void)
+{
+    const struct task *task = sched_current_task();
+    return fs_access_credentials(task && task->kind != TASK_KIND_KERNEL ? task : NULL, false);
+}
+
+/** @brief Return directory or control metadata for a retained inode key. */
+static struct reliefos_permissions cgroup_mode(struct cgroup *group, const struct storage_node *node)
+{
+    enum cgroup_file file = node_file(node);
+    if (file == CG_DIR) return group->mode;
+    struct cgroup_control_metadata *meta = *cgroup_metadata_slot(group, node->entry_id);
+    return meta ? meta->mode : cgroup_control_default(group, file);
+}
+
+/** @copydoc cgroup_procs_may_write */
+int cgroup_procs_may_write(struct cgroup *group, const struct fs_access_cred *cred)
+{
+    struct storage_node procs = cgroup_node(group, CG_PROCS, 0);
+    struct reliefos_permissions mode = cgroup_mode(group, &procs);
+    return fs_permissions_check_mode(cred, false, &mode, FS_ACCESS_WRITE);
+}
+
+/** @brief Authorize a supported control mutation using its exact inode DAC.
+ * @param group Live inode owner. @param node Its live inode key.
+ * @param cred Borrowed credentials from the opening or path operation.
+ * @return Zero or negative DAC/unsupported-operation errno.
+ */
+static int cgroup_control_access(struct cgroup *group, const struct storage_node *node,
+                                 const struct fs_access_cred *cred)
+{
+    enum cgroup_file file = node_file(node);
+    if (!controls[file].writable) return -EPERM;
+    struct reliefos_permissions mode = cgroup_mode(group, node);
+    return fs_permissions_check_mode(cred, false, &mode, FS_ACCESS_WRITE);
+}
+
+/** @brief Read or persist the exact live inode's VFS-authorized DAC metadata.
+ * @param context Shared hierarchy context. @param path Pinned directory or control.
+ * @param value Receives metadata, or supplies the already authorized change.
+ * @param write True to update metadata. @return Zero, ENODEV or EROFS.
+ * Directory updates never affect control inodes, and changing a control's
+ * attributes does not change its supported operations.
+ */
+static int cgroup_permissions(void *context, const struct vfs_path *path,
+                              struct reliefos_permissions *value, bool write)
+{
+    (void)context;
+    const struct storage_node *node = vfs_path_node(path);
+    struct cgroup *g = cgroup_find(node->first_cluster);
+    if (!node_live(g, node)) return -ENODEV;
+    enum cgroup_file file = node_file(node);
+    if (!write) { *value = cgroup_mode(g, node); return 0; }
+    if (vfs_path_mount_flags(path) & MS_RDONLY) return -EROFS;
+    struct reliefos_permissions mode = {value->mode & 07777u, value->uid, value->gid};
+    if (file == CG_DIR) g->mode = mode;
+    else {
+        /* A retained path has already materialized the exact inode record. */
+        struct cgroup_control_metadata *meta = *cgroup_metadata_slot(g, node->entry_id);
+        if (!meta) return -ENODEV;
+        meta->mode = mode;
+        meta->changed = true;
+    }
+    return 0;
+}
+
+/** @brief Report shared device identity and zero links for retired inode incarnations. */
+static int cgroup_stat(void *context, const struct vfs_path *path, struct linux_stat_abi *out)
+{
+    (void)context;
+    const struct storage_node *node = vfs_path_node(path);
+    struct cgroup *g = cgroup_find(node->first_cluster);
+    enum cgroup_file file = node_file(node);
+    if (!g || file >= CG_FILE_COUNT) return -ENOENT;
+    struct reliefos_permissions mode = cgroup_mode(g, node);
+    uint64_t links = 0;
+    if (node_live(g, node)) {
+        links = file == CG_DIR ? 2 : 1;
+        if (file == CG_DIR) for (const struct cgroup *child = g->children; child; child = child->sibling) ++links;
+    }
+    *out = (struct linux_stat_abi){.st_dev = CGROUP_DEVICE, .st_ino = node->entry_id, .st_nlink = links,
+        .st_mode = (file == CG_DIR ? LINUX_S_IFDIR : LINUX_S_IFREG) | mode.mode,
+        .st_uid = mode.uid, .st_gid = mode.gid, .st_blksize = 4096};
+    return 0;
+}
+
+/** @brief Return Linux cgroup2 magic and the shared device's filesystem ID. */
+static int cgroup_statfs(void *context, const struct storage_node *node, struct linux_statfs_abi *out)
+{
+    (void)context; (void)node;
+    *out = (struct linux_statfs_abi){.f_type = CGROUP_MAGIC, .f_bsize = 4096, .f_frsize = 4096,
+        .f_namelen = VFS_NAME_MAX, .f_fsid = {CGROUP_DEVICE, 0}};
+    return 0;
+}
+
+/** @brief Publish a child only with write/search DAC on the actual parent.
+ * The backend enforces parent DAC even for internal callers without a
+ * pathname permission walk, and reserves disabled control names.
+ */
+static int cgroup_create(void *context, const struct storage_node *parent, const char *name, uint32_t type,
+                         const struct reliefos_permissions *mode, const char *target,
+                         struct storage_node *out, void **pin)
+{
+    (void)context; (void)target;
+    if (type != LINUX_S_IFDIR) return -EPERM;
+    struct cgroup *group = cgroup_find(parent->first_cluster);
+    if (!node_live(group, parent)) return -ENOENT;
+    if (node_file(parent) != CG_DIR) return -ENOTDIR;
+    struct fs_access_cred cred = cgroup_caller_cred();
+    int rc = fs_permissions_check_mode(&cred, true, &group->mode, FS_ACCESS_WRITE | FS_ACCESS_EXEC);
+    if (rc) return rc;
+    for (enum cgroup_file file = CG_PROCS; file < CG_FILE_COUNT; ++file)
+        if (!__builtin_strcmp(controls[file].name, name)) return -EEXIST;
+    struct cgroup *g = NULL;
+    rc = cgroup_mkdir(group, name, mode, &g);
+    if (rc) return rc;
+    *out = cgroup_node(g, CG_DIR, 0);
+    return pin ? cgroup_retain(context, out, pin) : 0;
+}
+
+/** @brief Retire watches and unpinned metadata for removed control incarnations.
+ * @param g Owning group. @param first First retired selector.
+ * @param epoch Controller generation at removal, before re-publication.
+ */
+static void cgroup_remove_files(struct cgroup *g, enum cgroup_file first, uint32_t epoch)
+{
+    bool watches = fsnotify_has_watches();
+    for (enum cgroup_file file = first; file < CG_FILE_COUNT; ++file) {
+        struct storage_node key = cgroup_node(g, file, epoch);
+        struct cgroup_control_metadata *meta = *cgroup_metadata_slot(g, key.entry_id);
+        if (meta) cgroup_metadata_drop(g, &key, meta);
+        if (watches) cgroup_notify(&key, true);
+    }
+}
+
+/** @brief Remove an empty child after actual parent DAC and sticky checks.
+ * A retained child or mount alias is not by itself permission to unlink it.
+ */
+static int cgroup_remove(void *context, const struct vfs_path *path, bool directory)
+{
+    (void)context;
+    if (!directory) return -EPERM;
+    const struct storage_node *node = vfs_path_node(path);
+    struct cgroup *g = cgroup_find(node->first_cluster);
+    if (!node_live(g, node)) return -ENOENT;
+    if (node_file(node) != CG_DIR) return -ENOTDIR;
+    if (!g->parent) return -EBUSY;
+    struct fs_access_cred cred = cgroup_caller_cred();
+    const struct reliefos_permissions *parent = &g->parent->mode;
+    int rc = fs_permissions_check_mode(&cred, true, parent, FS_ACCESS_WRITE | FS_ACCESS_EXEC);
+    if (rc) return rc;
+    if ((parent->mode & 01000u) && cred.uid != parent->uid && cred.uid != g->mode.uid &&
+        !(cred.caps & (1ULL << CAP_FOWNER))) return -EPERM;
+    rc = cgroup_rmdir(g);
+    if (!rc) cgroup_remove_files(g, CG_DIR, g->parent->pids_epoch);
+    return rc;
+}
+
+/** @brief Enumerate dot entries, visible files and subgroups with monotonic directory cookies. */
+static int cgroup_dir_next(const struct storage_node *node, uint64_t *cursor,
+                           char *name, size_t capacity, uint32_t *type)
+{
+    struct cgroup *g = cgroup_find(node->first_cluster);
+    if (!node_live(g, node)) return -ENOENT;
+    uint64_t next = *cursor;
+    const char *text = NULL;
+    *type = RELIEFOS_FS_TYPE_DIR;
+    if (next < 2) text = next++ ? ".." : ".";
+    else {
+        while (next < CG_FILE_COUNT + 1u) {
+            enum cgroup_file file = (enum cgroup_file)(next++ - 1);
+            if (!file_visible(g, file)) continue;
+            text = controls[file].name;
+            *type = RELIEFOS_FS_TYPE_FILE;
+            break;
+        }
+        if (!text) {
+            const struct cgroup *first = NULL;
+            for (const struct cgroup *child = g->children; child; child = child->sibling)
+                if ((uint64_t)child->id + CG_FILE_COUNT >= next && (!first || child->id < first->id)) first = child;
+            if (!first) return 0;
+            text = first->name;
+            next = (uint64_t)first->id + CG_FILE_COUNT + 1u;
+        }
+    }
+    size_t length = __builtin_strlen(text) + 1u;
+    if (length > capacity) return -ENAMETOOLONG;
+    __builtin_memcpy(name, text, length);
+    *cursor = next;
+    return 1;
+}
+
+/** @brief Export the legacy directory record without truncating its identity. */
+static int cgroup_readdir(void *context, const struct storage_node *node, uint64_t *cursor,
+                          struct reliefos_dir_entry *entry, uint64_t flags)
+{
+    (void)context; (void)flags;
+    return cgroup_dir_next(node, cursor, entry->name, sizeof(entry->name), &entry->type);
+}
+
+/** @brief Export a Linux getdents name up to NAME_MAX. */
+static int cgroup_readdir_name(void *context, const struct storage_node *node, uint64_t *cursor,
+                               char *name, size_t capacity, uint64_t flags)
+{
+    (void)context; (void)flags;
+    uint32_t type;
+    return cgroup_dir_next(node, cursor, name, capacity, &type);
+}
+
+/** @brief Partition integer IDs in place by descending bit without allocating a second list. */
+static void sort_ids(uint32_t *ids, size_t count, uint32_t bit)
+{
+    if (count < 2 || !bit) return;
+    size_t first = 0, last = count;
+    while (first < last) {
+        if (!(ids[first] & bit)) ++first;
+        else {
+            uint32_t temp = ids[first];
+            ids[first] = ids[--last];
+            ids[last] = temp;
+        }
+    }
+    sort_ids(ids, first, bit >> 1);
+    sort_ids(ids + first, count - first, bit >> 1);
+}
+
+/** @brief Match one live thread, treating an uncharged membership as the root. */
+static bool cgroup_matches(const struct cgroup *g, const struct task *task)
+{
+    return cgroup_live_task(task) && (task->cgroup ? task->cgroup : &cgroup_root) == g;
+}
+
+/** @brief Snapshot matching live IDs under the task lock; format and deduplicate outside it. */
+static int cgroup_read_members(const struct cgroup *g, bool threads, struct text_stream *text)
+{
+    if (!text->capacity) return 0;
+    uint64_t flags;
+    size_t capacity = 0;
+    const struct task *task;
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    for (uint32_t i = 0; (task = sched_task_at(i)); ++i)
+        if (cgroup_matches(g, task)) ++capacity;
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    if (!capacity) return 0;
+    if (capacity > SIZE_MAX / sizeof(uint32_t)) return -ENOMEM;
+    uint32_t *ids = kernel_malloc(capacity * sizeof(*ids));
+    if (!ids) return -ENOMEM;
+    size_t count = 0;
+    /* The execution writer serializes admissions and moves; a remote exit can
+     * only reduce the number of live members between the count and snapshot. */
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    for (uint32_t i = 0; count < capacity; ++i) {
+        const struct task *task = sched_task_at(i);
+        if (!task) break;
+        if (cgroup_matches(g, task))
+            ids[count++] = threads ? task->pid : sched_task_tgid(task);
+    }
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    if (!threads) sort_ids(ids, count, 1u << 31);
+    for (size_t i = 0; i < count && text->written < text->capacity; ++i) {
+        if (threads || !i || ids[i] != ids[i-1]) {
+            text_unsigned(text, ids[i]);
+            text_string(text, "\n");
+        }
+    }
+    kernel_free(ids);
+    return 0;
+}
+
+/** @brief Render controls under scheduler_lock, settling all CPUs for cpu.stat.
+ * Supports positional text slices without allocation or counter resets. */
+static int cgroup_read(void *context, const struct storage_node *node, uint64_t offset,
+                       void *buffer, uint32_t capacity, uint32_t *read, uint64_t mount_flags)
+{
+    (void)context; (void)mount_flags;
+    *read = 0;
+    struct cgroup *g = cgroup_find(node->first_cluster);
+    if (!node_live(g, node)) return -ENODEV;
+    struct text_stream text = {.offset = offset, .buffer = buffer, .capacity = capacity};
+    enum cgroup_file file = node_file(node);
+    if (file == CG_PROCS || file == CG_THREADS) {
+        int rc = cgroup_read_members(g, file == CG_THREADS, &text);
+        *read = text.written;
+        return rc;
+    }
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    switch (file) {
+    case CG_TYPE: text_string(&text, "domain\n"); break;
+    case CG_CONTROLLERS:
+        if (!g->parent || cgroup_pids_enabled(g)) text_string(&text, "pids\n");
+        break;
+    case CG_SUBTREE:
+        if (g->subtree_pids) text_string(&text, "pids\n");
+        break;
+    case CG_EVENTS: text_string(&text, g->live ? "populated 1\nfrozen 0\n" : "populated 0\nfrozen 0\n"); break;
+    case CG_STAT:
+        text_string(&text, "nr_descendants "); text_unsigned(&text, g->descendants);
+        text_string(&text, "\nnr_dying_descendants "); text_unsigned(&text, g->dying);
+        text_string(&text, "\n"); break;
+    case CG_CPU_STAT:
+        sched_cpu_accounting_sync_locked();
+        text_string(&text, "usage_usec ");
+        text_unsigned(&text, g->cpu_system_usec > UINT64_MAX - g->cpu_user_usec ? UINT64_MAX :
+                             g->cpu_user_usec + g->cpu_system_usec);
+        text_string(&text, "\nuser_usec "); text_unsigned(&text, g->cpu_user_usec);
+        text_string(&text, "\nsystem_usec "); text_unsigned(&text, g->cpu_system_usec);
+        text_string(&text, "\n"); break;
+    case CG_PIDS_MAX:
+        if (g->limit == CGROUP_PIDS_UNLIMITED) text_string(&text, "max");
+        else text_unsigned(&text, g->limit);
+        text_string(&text, "\n"); break;
+    case CG_PIDS_CURRENT: case CG_PIDS_PEAK: case CG_PIDS_EVENTS: case CG_PIDS_LOCAL:
+        if (file >= CG_PIDS_EVENTS) text_string(&text, "max ");
+        text_unsigned(&text, file == CG_PIDS_CURRENT ? g->charged : file == CG_PIDS_PEAK ? g->peak :
+            file == CG_PIDS_EVENTS ? g->events : g->local_events);
+        text_string(&text, "\n"); break;
+    default: kernel_spin_unlock_irqrestore(&scheduler_lock, flags); return -EINVAL;
+    }
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    *read = text.written;
+    return 0;
+}
+
+/** @brief Recognize ASCII whitespace in a userspace control write. */
+static bool command_space(char c)
+{ return c == ' ' || (c >= '\t' && c <= '\r'); }
+
+/** @brief Parse a complete unsigned base-0 integer with a bounded target range. */
+static int command_number(const char *text, size_t length, uint32_t maximum, uint32_t *out)
+{
+    if (length && *text == '+') { ++text; --length; }
+    if (!length) return -EINVAL;
+    unsigned base = 10;
+    if (length > 1 && text[0] == '0') {
+        if (text[1] == 'x' || text[1] == 'X') { text += 2; length -= 2; base = 16; }
+        else base = 8;
+    }
+    if (!length) return -EINVAL;
+    uint32_t value = 0;
+    for (size_t i = 0; i < length; ++i) {
+        unsigned char c = text[i];
+        unsigned digit = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 :
+            c >= 'A' && c <= 'F' ? c - 'A' + 10 : base;
+        if (digit >= base || value > (maximum - digit) / base) return -EINVAL;
+        value = value * base + digit;
+    }
+    *out = value;
+    return 0;
+}
+
+/** @brief Validate every controller token before changing any child file or limit. */
+static int command_subtree(const char *text, size_t length, int *enable)
+{
+    *enable = -1;
+    for (size_t i = 0; i < length;) {
+        if (command_space(text[i])) { ++i; continue; }
+        if (length - i < 5 || (text[i] != '+' && text[i] != '-') ||
+            __builtin_memcmp(text+i+1, "pids", 4) ||
+            (length - i > 5 && !command_space(text[i+5]))) return -EINVAL;
+        *enable = text[i] == '+';
+        i += 5;
+    }
+    return 0;
+}
+
+/** @brief Parse and apply a command without moving a task before its final DAC check.
+ * @param g Live group under execution ownership.
+ * @param file Already authorized writable selector.
+ * @param cred Borrowed credentials for cgroup.procs containment.
+ * @param bytes Command data. @param length Byte count.
+ * @param written Output, changed only when a command commits.
+ * @return Zero or negative errno. Task membership and pids state changes hold
+ * scheduler_lock; notifications run only after it is released.
+ */
+static int cgroup_write_command(struct cgroup *g, enum cgroup_file file, const struct fs_access_cred *cred,
+                                const void *bytes, uint32_t length, uint32_t *written)
+{
+    if (!length) return 0;
+    if (length > CGROUP_COMMAND_MAX) return -E2BIG;
+    const char *text = bytes;
+    size_t count = length;
+    while (count && command_space(*text)) { ++text; --count; }
+    while (count && command_space(text[count-1])) --count;
+    int enable = -1, rc = 0;
+    uint32_t value = 0;
+    uint64_t limit = CGROUP_PIDS_UNLIMITED;
+    if (file == CG_SUBTREE) rc = command_subtree(text, count, &enable);
+    else if (file == CG_PROCS) rc = command_number(text, count, INT32_MAX, &value);
+    else if (count != 3 || __builtin_memcmp(text, "max", 3)) {
+        rc = command_number(text, count, CGROUP_PIDS_MAX, &value);
+        limit = value;
+    }
+    if (rc) return rc;
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    uint32_t retired_epoch = !enable && g->subtree_pids ? g->pids_epoch : 0;
+    if (file == CG_SUBTREE && enable >= 0) {
+        const struct task *caller = sched_current_task();
+        rc = cgroup_set_subtree_locked(g, enable, caller ? caller->fsuid : 0, caller ? caller->fsgid : 0);
+    }
+    else if (file == CG_PROCS) rc = cgroup_move_locked(g, value, cred);
+    else if (file == CG_PIDS_MAX) g->limit = limit;
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    if (rc) return rc;
+    if (retired_epoch)
+        for (struct cgroup *child = g->children; child; child = child->sibling)
+            cgroup_remove_files(child, CG_PIDS_MAX, retired_epoch);
+    cgroup2_kick();
+    *written = length;
+    return 0;
+}
+
+/** @brief Write without an OFD using the current credentials on the exact inode. */
+static int cgroup_write(void *context, struct storage_node *node, uint64_t offset,
+                        const void *bytes, uint32_t length, uint32_t *written)
+{
+    (void)context; (void)offset;
+    *written = 0;
+    struct cgroup *g = cgroup_find(node->first_cluster);
+    if (!node_live(g, node)) return -ENODEV;
+    struct fs_access_cred cred = cgroup_caller_cred();
+    int rc = cgroup_control_access(g, node, &cred);
+    return rc ? rc : cgroup_write_command(g, node_file(node), &cred, bytes, length, written);
+}
+
+/** @brief Capture write authority for a writable control's canonical OFD.
+ * @param context Borrowed hierarchy context. @param node Authorized live inode.
+ * @param flags Native open flags. @param state Receives an owned snapshot or NULL.
+ * @return Zero or negative errno; a writable open must not proceed without its snapshot.
+ */
+static int cgroup_file_open(void *context, const struct storage_node *node, uint32_t flags, void **state)
+{
+    (void)context;
+    *state = NULL;
+    enum cgroup_file file = node_file(node);
+    uint32_t access = flags & LINUX_O_ACCMODE;
+    if (!controls[file].writable ||
+        (access != LINUX_O_WRONLY && access != LINUX_O_RDWR)) return 0;
+    struct cgroup *g = cgroup_find(node->first_cluster);
+    if (!node_live(g, node)) return -ENODEV;
+    struct fs_access_cred cred = cgroup_caller_cred();
+    int rc = cgroup_control_access(g, node, &cred);
+    if (rc) return rc;
+    struct fs_access_cred *snapshot = kernel_malloc(sizeof(*snapshot));
+    if (!snapshot) return -ENOMEM;
+    task_groups_retain(cred.groups);
+    *snapshot = cred;
+    *state = snapshot;
+    return 0;
+}
+
+/** @brief Use an opened control's original authority for the live inode.
+ * Destination access was established at open; cgroup.procs rechecks current
+ * ancestor metadata with the captured credentials during the actual move.
+ * pids.max updates remain constrained by every ancestor's enforced limit.
+ */
+static int cgroup_file_write(void *context, struct storage_node *node, void *state, uint64_t offset,
+                             const void *bytes, uint32_t length, uint32_t *written)
+{
+    (void)context; (void)offset;
+    *written = 0;
+    struct cgroup *g = cgroup_find(node->first_cluster);
+    if (!node_live(g, node)) return -ENODEV;
+    enum cgroup_file file = node_file(node);
+    if (!controls[file].writable) return -EPERM;
+    return cgroup_write_command(g, file, state, bytes, length, written);
+}
+
+/** @brief Release the opener's snapshot and its optional supplementary groups. */
+static void cgroup_file_close(void *context, const struct storage_node *node, void *state)
+{
+    (void)context; (void)node;
+    struct fs_access_cred *cred = state;
+    task_groups_put(cred->groups);
+    kernel_free(cred);
+}
+
+/** @brief Accept zero-length truncation on authorized writable controls as a no-op. */
+static int cgroup_truncate(void *context, struct storage_node *node, uint64_t length)
+{
+    (void)context;
+    struct cgroup *g = cgroup_find(node->first_cluster);
+    if (!node_live(g, node)) return -ENODEV;
+    struct fs_access_cred cred = cgroup_caller_cred();
+    int rc = cgroup_control_access(g, node, &cred);
+    if (rc) return rc;
+    return length ? -EINVAL : 0;
+}
+
+/** @brief Validate attachment options without claiming controller or namespace delegation support. */
+static int cgroup_remount(void *context, uint64_t flags, const char *options)
+{
+    (void)context;
+    if (flags & ~MS_RDONLY) return -EOPNOTSUPP;
+    for (const char *start = options; start && *start;) {
+        const char *end = start;
+        while (*end && *end != ',') ++end;
+        size_t n = (size_t)(end - start);
+        if (n && !(n == sizeof("nsdelegate") - 1 && !__builtin_memcmp(start, "nsdelegate", n)) &&
+                 !(n == sizeof("memory_recursiveprot") - 1 &&
+                   !__builtin_memcmp(start, "memory_recursiveprot", n))) return -EINVAL;
+        start = *end ? end + 1 : end;
+    }
+    return 0;
+}
+
+/** @brief Generated controls apply synchronously; no backing data require a flush. */
+static int cgroup_sync(void *context, const struct storage_node *node, bool filesystem, bool data_only)
+{
+    (void)context; (void)filesystem; (void)data_only;
+    return node_live(cgroup_find(node->first_cluster), node) ? 0 : -ENODEV;
+}
+
+static const struct vfs_backend_ops cgroup_ops = {
+    .lookup = cgroup_lookup, .retain = cgroup_retain, .release = cgroup_release, .same_node = cgroup_same,
+    .remount_options = cgroup_remount, .read = cgroup_read, .readdir = cgroup_readdir,
+    .readdir_name = cgroup_readdir_name, .permissions = cgroup_permissions, .create_node = cgroup_create,
+    .getattr = cgroup_stat, .statfs = cgroup_statfs, .write = cgroup_write, .truncate = cgroup_truncate,
+    .file_open = cgroup_file_open, .file_write = cgroup_file_write, .file_close = cgroup_file_close,
+    .sync = cgroup_sync, .remove_node = cgroup_remove,
+};
+
+/** @brief Construct a new attachment of the permanent unified cgroup hierarchy. */
+int cgroup2_create_vfs_mount(const char *source, uint64_t flags, const char *options, struct vfs_mount **out)
+{
+    if (!out) return -EINVAL;
+    *out = NULL;
+    if (flags & ~(VFS_MOUNT_POLICY_MASK | MS_STRICTATIME)) return -EOPNOTSUPP;
+    int rc = cgroup_remount(&cgroup_root, flags & MS_RDONLY, options);
+    if (rc) return rc;
+    struct storage_node root = cgroup_node(&cgroup_root, CG_DIR, 0);
+    rc = vfs_mount_new(&cgroup_ops, &cgroup_root, NULL, &root, out);
+    if (rc) return rc;
+    rc = vfs_mount_set_flags(*out, flags);
+    if (!rc) rc = vfs_mount_describe(*out, source && *source ? source : "cgroup2", "cgroup2", CGROUP_DEVICE);
+    if (rc) { vfs_mount_put(*out); *out = NULL; }
+    return rc;
+}

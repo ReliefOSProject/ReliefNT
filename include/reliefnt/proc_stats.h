@@ -5,6 +5,7 @@
 #include <reliefnt/text_stream.h>
 struct task;
 struct task_file;
+struct net_namespace;
 struct linux_timespec;
 /** @brief Emit specialized eventfd/timerfd/epoll details without consuming events.
  * @param file Borrowed canonical OFD. @param s Required output.
@@ -13,6 +14,10 @@ int proc_fd_details(struct task_file *file, struct text_stream *s);
 /** @brief Settle local runtime before entering/leaving syscall execution.
  * @param kernel True at entry; false at direct user return. IRQ-safe lock. */
 void sched_account_mode(bool kernel);
+/** @brief Settle every online CPU to its current owner and cgroup before a snapshot or move.
+ * Caller holds scheduler_lock. Charges each elapsed interval once, including
+ * tasks awaiting CPU retirement. No allocation, I/O or reference transfer. */
+void sched_cpu_accounting_sync_locked(void);
 /** @brief Snapshot user/system/idle ticks in caller-owned per-CPU arrays.
  * @param user User ticks. @param system Kernel ticks. @param idle Idle ticks.
  * @param capacity Array length, clamped to CPU maximum; IRQ-safe, no allocation. */
@@ -59,15 +64,18 @@ void sched_proc_snapshot(struct sched_proc_stats *out);
  * @return Zero or ENOENT. Caller holds kernel execution ownership.
  */
 int net_proc_emit(struct text_stream *s, const char *leaf);
-/** @brief Emit IPv4 UDP rows under caller execution ownership, without pointers.
+/** @brief Emit IPv4 UDP rows in the selected network, without pointers.
+ * @param ns Borrowed network, NULL for the initial network.
  * @param s Required stream; no references escape or hardware is polled.
+ * Caller holds execution ownership.
  */
-void net_udp_proc_emit(struct text_stream *s);
+void net_udp_proc_emit(struct net_namespace *ns, struct text_stream *s);
 /** @brief Emit successful local UDP delivery counters without polling devices.
+ * @param ns Borrowed network, NULL for the initial network.
  * @param s Required output stream; caller holds execution ownership.
  */
-void net_loopback_proc_emit(struct text_stream *s);
-/** @brief Emit UNIX sockets under caller execution ownership, without pointers.
+void net_loopback_proc_emit(struct net_namespace *ns, struct text_stream *s);
+/** @brief Emit UNIX sockets from the caller's network namespace without pointers.
  * @param s Required output stream; abstract names use the Linux @ convention.
  */
 void unix_proc_emit(struct text_stream *s);

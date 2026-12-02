@@ -4,6 +4,7 @@
  * wakeup and swap transport are bounded host models. The host output buffer
  * and simulated physical frame are distinct; byte restoration is checked
  * separately from the actual C-store results. */
+#define PRESSURE_SYSCALL_ENTRY_FIXTURE 1
 #define PRESSURE_FIX4_VECTOR_FIXTURE 1
 #define PRESSURE_FIX5_FIXTURE_ENTRY pressure_fix5_unused_main
 #include "memory_pressure_fix5_test.c"
@@ -15,7 +16,11 @@
 #include <reliefnt/graphics_service.h>
 #include <reliefnt/lock_profile.h>
 #include <reliefnt/module.h>
+#include <reliefnt/fsnotify_vfs.h>
+#include <reliefnt/storage_wait.h>
 #include <reliefnt/usb.h>
+#include <linux/inotify.h>
+#include <linux/wait.h>
 
 /* The runner links the real usercopy implementation; host output bytes and
  * modeled physical frames remain distinct, as described above. */
@@ -96,6 +101,12 @@ void task_release_syscall_file(struct task *task)
 #endif
 void task_process_vm_scope_release(void *state) { (void)state; abort(); }
 void sched_task_identity_put(struct task_identity *identity) { (void)identity; abort(); }
+/** @brief No fixture descriptor belongs to a pipe.
+ * @param frame Borrowed syscall frame. @param resume Unchanged task output.
+ * @return False so the production slow dispatcher executes the tested syscall.
+ */
+static bool syscall_try_pipe_io(struct trap_frame *frame,struct task **resume)
+{ (void)frame; (void)resume; return false; }
 int64_t kernel_signal_rt_sigreturn(struct task *t,struct trap_frame *f)
 { (void)t; (void)f; abort(); }
 int64_t syscall_clone_prepared(const struct trap_frame *f,uint64_t a,uint64_t b,
@@ -333,7 +344,8 @@ static void storage_contention(void)
     struct trap_frame f=case_frame(&c);unsigned attempts=0,writes_before=gate_writes;
     invoke_one(&f,&attempts);
     assert(f.rax==LINUX_SYS_MINCORE && c.task->state==TASK_BLOCKED &&
-           !c.task->waiting_queue && mm_swap_record_lookup(sched_task_as(c.task),c.page)==c.token &&
+           c.task->waiting_queue && c.task->wake_tick==pressure_fixture_tick+1 &&
+           mm_swap_record_lookup(sched_task_as(c.task),c.page)==c.token &&
            !gate_reads && gate_writes==writes_before);
     gate_contended=false;
     assert(!invoke(&f,&attempts) && attempts==2 && gate_reads==1 && gate_writes==writes_before);

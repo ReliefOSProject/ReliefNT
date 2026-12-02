@@ -36,6 +36,23 @@ int main(void)
     assert(segment.stat.shm_perm.uid==101 && segment.stat.shm_ctime==42);
     unsigned before=preparations;
     assert(sysv_shm_control(&current,1,-1,1)==-LINUX_EINVAL && preparations==before);
+    struct user_namespace empty = {.references = 1};
+    current.user_ns = &empty;
+    struct shmid64_ds snapshot = segment.stat, output;
+    contended = true;
+    assert(sysv_shm_control(&current, 1, SHM_STAT_ANY, (uintptr_t)&output) ==
+           KERNEL_SYSCALL_SWAP_CONTENDED);
+    assert(!memcmp(&snapshot, &segment.stat, sizeof(snapshot)));
+    contended = false;
+    assert(sysv_shm_control(&current, 1, SHM_STAT_ANY, (uintptr_t)&output) == 1);
+    assert(output.shm_perm.uid == 65534 && output.shm_perm.cuid == 65534);
+    assert(output.shm_perm.gid == 65534 && output.shm_perm.cgid == 65534);
+    input.shm_perm.uid = 2;
+    input.shm_perm.gid = 3;
+    input.shm_perm.mode = 0;
+    assert(sysv_shm_control(&current, 1, IPC_SET, (uintptr_t)&input) == -LINUX_EINVAL);
+    assert(!memcmp(&snapshot, &segment.stat, sizeof(snapshot)));
+    current.user_ns = NULL;
     puts("PASS shmctl: bounded swapped input/output, no early mutation, ignored invalid command");
     return 0;
 }

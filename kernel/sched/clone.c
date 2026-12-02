@@ -1,4 +1,5 @@
 #include "internal.h"
+#include <reliefnt/cgroup.h>
 #include <reliefnt/seccomp.h>
 
 /** @brief Invalidate OOM snapshots when a vfork relation ends.
@@ -55,8 +56,8 @@ static int task_promote_shared(struct task *task, uint64_t flags)
         fs->umask = *sched_task_umask(task);
         for (unsigned i = 0; i < sizeof(fs->cwd); ++i) fs->cwd[i] = sched_task_cwd(task)[i];
         task_copy_identity_text(fs->root_dir, sizeof(fs->root_dir), sched_task_root(task));
-        /* Transfer the two owned paths to the shared state, without a second
-         * self-reference or a stale inline owner after CLONE_FS promotion. */
+        /* Transfer the owned graph and both paths, without an extra reference
+         * or a stale inline owner after CLONE_FS promotion. */
         fs->paths=task->fs_paths;
         task->fs_paths=(struct task_fs_paths){0};
         fs->references = 1;
@@ -126,33 +127,40 @@ void sched_vfork_child_done(struct task *child)
     kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
 }
 
-/** @brief Validate clone flag combinations before inspecting TID outputs.
+/** @brief Validate clone flags and namespace privilege before TID outputs.
  * @param flags Linux clone flags and exit signal. @param tls Requested TLS base.
  * @return Zero or the original clone validation errno; no allocation, locks,
  * user access or state changes occur.
+ * New mount, UTS and network scopes require current-scope CAP_SYS_ADMIN unless CLONE_NEWUSER
+ * creates its owning scope in the same operation.
  */
 int sched_clone_validate_flags(uint64_t flags,uint64_t tls)
 {
     const uint64_t supported = CSIGNAL | CLONE_VM | CLONE_VFORK | CLONE_FS |
         CLONE_FILES | CLONE_SIGHAND | CLONE_PARENT | CLONE_THREAD | CLONE_SYSVSEM |
+        CLONE_NEWNS | CLONE_NEWUSER | CLONE_NEWUTS | CLONE_NEWNET |
         CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID |
         CLONE_DETACHED | CLONE_UNTRACED | CLONE_CHILD_SETTID | CLONE_CLEAR_SIGHAND;
+    if ((flags & CLONE_NEWNS) && (flags & CLONE_FS)) return -LINUX_EINVAL;
+    if ((flags & CLONE_NEWUSER) && (flags & (CLONE_FS | CLONE_THREAD))) return -LINUX_EINVAL;
     if ((flags & CLONE_CLEAR_SIGHAND) && (flags & CLONE_SIGHAND)) return -22;
     if ((flags & CLONE_THREAD) && !(flags & CLONE_SIGHAND)) return -22;
     if ((flags & CLONE_SIGHAND) && !(flags & CLONE_VM)) return -22;
-    /* Linux without CONFIG_USER_NS rejects this in copy_creds(), before
-     * any privilege check for the other requested namespaces. */
-    if (flags & CLONE_NEWUSER) return -LINUX_EINVAL;
-    if (flags & (CLONE_NEWPID | CLONE_NEWNET)) {
+    if (flags & CLONE_NEWPID) {
         /* copy_process() rejects a new PID namespace in the parent's thread
          * group; copy_namespaces() otherwise checks CAP_SYS_ADMIN before
-         * reaching the unavailable PID/network namespace backend. */
+         * reaching the unavailable PID namespace backend. */
         if ((flags & CLONE_NEWPID) && (flags & CLONE_THREAD)) return -LINUX_EINVAL;
         const struct task *parent = sched_current_task();
-        return parent && (parent->cap_effective & (1ULL << CAP_SYS_ADMIN))
+        return (flags & CLONE_NEWUSER) ||
+            (parent && task_ns_capable(parent, parent->user_ns, CAP_SYS_ADMIN))
             ? -LINUX_EINVAL : -LINUX_EPERM;
     }
     if (flags & ~supported) return -RELIEFOS_ENOSYS;
+    if ((flags & (CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWNET)) && !(flags & CLONE_NEWUSER)) {
+        const struct task *parent = sched_current_task();
+        if (!parent || !task_ns_capable(parent, parent->user_ns, CAP_SYS_ADMIN)) return -LINUX_EPERM;
+    }
     if ((flags & CLONE_SETTLS) && tls >= RELIEFNT_USER_TLS_LIMIT) return -RELIEFOS_EPERM;
     return 0;
 }
@@ -166,11 +174,23 @@ int sched_clone_validate_flags(uint64_t flags,uint64_t tls)
  * @param child_tid Optional user address receiving the child ID in the child.
  * @param tls User TLS base when CLONE_SETTLS is requested.
  * @return Child process ID, or a negative errno if creation fails. Copies held
- * root/cwd objects for fork, shares them for CLONE_FS, and releases only child
- * ownership on rollback. Called under execution ownership; takes scheduler_lock.
+ * root/cwd objects for fork, shares them for CLONE_FS, or rebinds them in a
+ * CLONE_NEWNS snapshot. Called under execution ownership; takes scheduler_lock.
+ * Cgroup admission precedes construction and charges occur only at publication.
+ * Namespace preparation runs unlocked before taking a child slot or PID.
+ * Rollback hides the reserved PID before unlocking for provider cleanup; the
+ * blocked slot is not reusable until cleanup completes.
  * The child never borrows the parent's retained PID-identity object or pending
  * syscall lookup names/root/dirfd references or imported vector/transfer state,
  * including on early allocation failure.
+ * CLONE_NEWUSER stages an empty-map scope outside scheduler_lock and gives the
+ * child full local authority. Other children retain the inherited scope.
+ * A new mount graph retains the candidate user scope or the parent's current
+ * scope and locks inherited attachments when its owner changes.
+ * CLONE_NEWUTS copies names into a scope owned by the candidate user namespace.
+ * Other children share the source UTS scope. CLONE_NEWNET creates an empty
+ * network owned by the candidate user scope, with its own down loopback.
+ * Other children retain their source network. Rollback releases all captures.
  */
 int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flags,
                            uint64_t stack, uint64_t parent_tid,
@@ -194,42 +214,68 @@ int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flag
     struct task *child;
     uint32_t child_pid;
     bool files_retained = false;
+    struct task_fs_paths snapshot = {0};
+    struct user_namespace *user_ns = NULL;
+    struct uts_namespace *uts_ns = NULL;
+    struct net_namespace *net_ns = NULL;
     if (!parent || !parent_frame || parent->kind != TASK_KIND_USER ||
         parent->state == TASK_EXITED || !(*sched_task_as(parent)).cr3) {
         kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
         sched_task_identity_put(identity);
         return -22;
     }
-    if (task_nproc_denied_locked(parent)) {
+    if (task_nproc_denied_locked(parent) || (cgroup2_fork_allowed && !cgroup2_fork_allowed(parent))) {
         kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
         sched_task_identity_put(identity);
+        if (cgroup2_kick) cgroup2_kick();
         return -LINUX_EAGAIN;
     }
     parent->nproc_exceeded = false;
-    if (task_promote_shared(parent, flags) < 0) {
-
+    if (flags & (CLONE_NEWNS | CLONE_NEWUSER | CLONE_NEWUTS | CLONE_NEWNET)) {
+        /* Execution ownership keeps admission and the source stable. VFS can
+         * call into providers on failure, so take no scheduler lock or PID. */
         kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
-        sched_task_identity_put(identity);
-        return -12;
+        int rc = flags & CLONE_NEWUSER ? sched_task_user_namespace_create(parent, &user_ns) : 0;
+        if (!rc && (flags & CLONE_NEWUTS))
+            rc = uts_namespace_create(parent->uts_ns, user_ns ? user_ns : parent->user_ns, &uts_ns);
+        if (!rc && (flags & CLONE_NEWNET))
+            rc = net_namespace_create(user_ns ? user_ns : parent->user_ns, &net_ns);
+        if (!rc && (flags & CLONE_NEWNS))
+            rc = sched_task_fs_snapshot(parent, user_ns ? user_ns : parent->user_ns, &snapshot);
+        if (rc) {
+            net_namespace_put(net_ns);
+            uts_namespace_put(uts_ns);
+            user_namespace_put(user_ns);
+            sched_task_identity_put(identity);
+            return rc;
+        }
+        kernel_spin_lock_irqsave(&scheduler_lock, &lock_flags);
     }
+    if (task_promote_shared(parent, flags) < 0) goto fail_prepare;
     child = alloc_task_slot();
-    if (!child) {
-
-        kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
-        sched_task_identity_put(identity);
-        return -12;
-    }
+    if (!child) goto fail_prepare;
     child_pid = task_allocate_pid();
     if (!child_pid) {
 
         task_zero(child);
         child->state = TASK_EXITED;
-        kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
-        sched_task_identity_put(identity);
-        return -12;
+        goto fail_prepare;
     }
     task_zero(child);
     *child = *parent;
+    child->user_ns = user_namespace_get(parent->user_ns);
+    child->uts_ns = flags & CLONE_NEWUTS ? uts_ns : uts_namespace_get(parent->uts_ns);
+    child->net_ns = flags & CLONE_NEWNET ? net_ns : net_namespace_get(parent->net_ns);
+    net_ns = NULL;
+    uts_ns = NULL;
+    if (user_ns) {
+        sched_task_user_namespace_install(child, user_ns);
+        user_ns = NULL;
+    }
+    /* Borrowed by the shallow copy; only successful publication takes a charge. */
+    child->cgroup = NULL;
+    /* Forked processes start unset and new threads use their existing leader. */
+    child->child_subreaper = false;
 #ifdef CONFIG_SECCOMP_FILTER
     /* The shallow copy hasn't taken a reference, nor does a new thread
      * inherit a pending synchronous signal. */
@@ -255,8 +301,8 @@ int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flag
     child->vfork_child = NULL;
     child->shared_files = NULL;
     child->shared_fs = NULL;
-    child->fs_paths=(struct task_fs_paths){0};
-    if(!(flags & CLONE_FS))sched_task_fs_inherit(child,parent);
+    child->fs_paths = snapshot;
+    if (!(flags & (CLONE_FS | CLONE_NEWNS))) sched_task_fs_inherit(child, parent);
     child->shared_sighand = NULL;
     child->address_space = *sched_task_mm(parent);
     child->address_space.as = (struct address_space){0};
@@ -554,10 +600,12 @@ int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flag
     child->proc_read_bytes = child->proc_write_bytes = 0;
     child->cpu_user_ticks = child->cpu_system_ticks = 0;
     child->retired_user_ticks = child->retired_system_ticks = 0;
+    if (cgroup2_fork_commit) cgroup2_fork_commit(child, parent);
     ++proc_created;
     child->state = TASK_READY;
     sched_request_reschedule_all_online();
     kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
+    if (cgroup2_kick) cgroup2_kick();
     /* Execution ownership keeps the published child stable while this
      * non-scheduler-locked healthy-path MM identity preparation runs. */
     uint64_t generation;
@@ -565,14 +613,25 @@ int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flag
     return (int64_t)child_pid;
 
 fail:
-    sched_task_fs_release(child);
+    /* Retain the blocked slot, but hide its unbound PID before allowing
+     * provider puts to take scheduler_lock (e.g. Unix socket GC closing a
+     * cgroup file from an SCM_RIGHTS queue). */
+    child->pid = 0;
     if (child->shared_mm) --child->shared_mm->references;
-    else {
+    if (child->shared_files) --child->shared_files->references;
+    kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
+    sched_task_fs_release(child);
+    user_namespace_put(child->user_ns);
+    child->user_ns = NULL;
+    uts_namespace_put(child->uts_ns);
+    child->uts_ns = NULL;
+    net_namespace_put(child->net_ns);
+    child->net_ns = NULL;
+    if (!child->shared_mm) {
         address_space_destroy(sched_task_as(child));
         sched_task_vma_release(child);
     }
-    if (child->shared_files) --child->shared_files->references;
-    else {
+    if (!child->shared_files) {
         if (files_retained) syscall_release_task_files(child);
         else {
             sched_task_file_release(child);
@@ -582,6 +641,7 @@ fail:
     kernel_free(child->exec_argv);
     kernel_free(child->exec_envp);
     kernel_free(child->exec_data);
+    kernel_spin_lock_irqsave(&scheduler_lock, &lock_flags);
     task_zero(child);
     child->state = TASK_EXITED;
     child->running_cpu = SCHED_CPU_NONE;
@@ -589,6 +649,15 @@ fail:
     kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
     sched_task_identity_put(identity);
     return -12;
+
+fail_prepare:
+    kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
+    sched_task_fs_paths_put(&snapshot);
+    net_namespace_put(net_ns);
+    uts_namespace_put(uts_ns);
+    user_namespace_put(user_ns);
+    sched_task_identity_put(identity);
+    return -LINUX_ENOMEM;
 }
 
 #ifdef CONFIG_SWAP

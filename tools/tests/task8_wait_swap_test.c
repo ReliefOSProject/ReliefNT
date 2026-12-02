@@ -55,22 +55,46 @@ static struct task *wait_fixture_task(uint32_t pid)
     object->task=*old;free(old);return &object->task;
 }
 
+/** @brief Give the parent a nonidentity UID map using the real controls. */
+static void map_wait_namespace(struct task *parent)
+{
+    struct task root = {.cap_effective = (UINT64_C(1) << (CAP_LAST_CAP + 1)) - 1};
+    struct user_namespace_file control;
+    uint32_t written;
+    const char map[] = "40 1000 8\n";
+    assert(!user_namespace_create(&root, &parent->user_ns));
+    assert(!user_namespace_file_open(parent->user_ns, &root, USER_NAMESPACE_UID_MAP, true, &control));
+    assert(!user_namespace_file_write(&control, &root, 0, map, sizeof(map) - 1, &written));
+    user_namespace_file_close(&control);
+}
+
 /** @brief Exercise the real pidfd wait front door across both output buffers. */
 static void check_pidfd_wait_swap(struct task *child)
 {
     child->pid = 51;
+    child->uid = 1002;
     child->parent_pid = 50;
     child->state = TASK_EXITED;
     child->flags = TASK_FLAG_WAITABLE_CHILD | TASK_FLAG_RESOURCES_RELEASED;
     struct task_identity *identity;
     uint64_t ino;
     sched_task_identity_bind(child, sched_task_identity_prepare());
-    assert(!sched_task_pidfd_get(child, &identity, &ino));
+    identity = child->identity_token;
+    assert(!sched_task_pidfd_get(identity, &ino));
     waited_pidfd = (struct task_file){.kind = TASK_FILE_KIND_PIDFD,
                                     .aux = (uintptr_t)identity, .aux2 = ino};
     struct linux_siginfo info = {0};
     struct linux_rusage usage = {.ru_utime = {-1, -1}};
     const uintptr_t siginfo = (uintptr_t)&info, rusage = (uintptr_t)&usage;
+    assert(!syscall_legacy_process(LINUX_SYS_WAITID, LINUX_P_PIDFD, 7, siginfo,
+                                   LINUX_WEXITED | LINUX_WNOWAIT, 0, 0));
+    assert(info.fields.child.uid == 42 && child->pid == 51 && child->uid == 1002);
+    child->uid = 9000;
+    assert(!syscall_legacy_process(LINUX_SYS_WAITID, LINUX_P_PIDFD, 7, siginfo,
+                                   LINUX_WEXITED | LINUX_WNOWAIT, 0, 0));
+    assert(info.fields.child.uid == 65534 && child->uid == 9000);
+    child->uid = 1002;
+    info = (struct linux_siginfo){0};
     contended = true;
     swapped = rusage;
     assert(syscall_legacy_process(LINUX_SYS_WAITID, LINUX_P_PIDFD, 7, siginfo,
@@ -103,6 +127,8 @@ int main(void)
     parent->state=TASK_RUNNING;child->parent_pid=50;child->state=TASK_EXITED;
     child->exit_code=7;child->flags|=TASK_FLAG_RESOURCES_RELEASED;
     execution_lock_depth=1;interrupts_enabled=false;
+    map_wait_namespace(parent);
+    child->uid = 1002;
     int status=-1;swapped=(uintptr_t)&status;contended=true;
     assert(syscall_legacy_process(LINUX_SYS_WAIT4,51,(uintptr_t)&status,0,0,0,0)==KERNEL_SYSCALL_SWAP_CONTENDED);
     assert(child->pid==51 && status==-1);
@@ -113,13 +139,14 @@ int main(void)
 
     child->pid=51;child->parent_pid=50;child->state=TASK_EXITED;
     child->flags=TASK_FLAG_WAITABLE_CHILD|TASK_FLAG_RESOURCES_RELEASED;
+    child->uid = 1002;
     struct linux_siginfo info={0};swapped=(uintptr_t)&info;contended=true;
     assert(syscall_legacy_process(LINUX_SYS_WAITID,1,51,(uintptr_t)&info,4|0x01000000u,0,0)==KERNEL_SYSCALL_SWAP_CONTENDED);
     assert(child->pid==51);contended=false;
     assert(!syscall_legacy_process(LINUX_SYS_WAITID,1,51,(uintptr_t)&info,4|0x01000000u,0,0));
-    assert(child->pid==51 && info.fields.child.pid==51);
+    assert(child->pid==51 && info.fields.child.pid==51 && info.fields.child.uid==42);
     assert(!syscall_legacy_process(LINUX_SYS_WAITID,1,51,(uintptr_t)&info,4,0,0));
-    assert(child->pid==0 && info.fields.child.status==7);
+    assert(child->pid==0 && info.fields.child.status==7 && info.fields.child.uid==42);
 
     child->pid=51;child->parent_pid=50;child->state=TASK_READY;
     child->flags=TASK_FLAG_WAITABLE_CHILD;status=123;swapped=(uintptr_t)&status;contended=true;
@@ -130,7 +157,7 @@ int main(void)
     assert(syscall_legacy_process(LINUX_SYS_WAITID,1,51,(uintptr_t)&info,4|1,0,0)==KERNEL_SYSCALL_SWAP_CONTENDED);
     contended=false;
     assert(!syscall_legacy_process(LINUX_SYS_WAITID,1,51,(uintptr_t)&info,4|1,0,0));
-    assert(!info.signo && !info.fields.child.pid);
+    assert(!info.signo && !info.fields.child.pid && !info.fields.child.uid);
 
     /* A sibling may consume the unreserved event while the first waiter is
      * parked. Its retry must observe ECHILD, never a fabricated old result. */
@@ -151,20 +178,24 @@ int main(void)
     child->pid=51;child->parent_pid=50;child->state=TASK_STOPPED;
     child->flags=TASK_FLAG_WAITABLE_CHILD;child->child_event=TASK_CHILD_EVENT_STOPPED;
     child->stop_signal=19;memset(&info,0,sizeof(info));
+    child->uid = 9000;
     swapped=(uintptr_t)&info;contended=true;
     assert(syscall_legacy_process(LINUX_SYS_WAITID,1,51,(uintptr_t)&info,2|0x01000000u,0,0)==KERNEL_SYSCALL_SWAP_CONTENDED);
     assert(child->child_event==TASK_CHILD_EVENT_STOPPED);
     contended=false;
     assert(!syscall_legacy_process(LINUX_SYS_WAITID,1,51,(uintptr_t)&info,2|0x01000000u,0,0));
     assert(info.code==5 && info.fields.child.status==19 && child->child_event==TASK_CHILD_EVENT_STOPPED);
+    assert(info.fields.child.uid == 65534 && child->uid == 9000);
     assert(!syscall_legacy_process(LINUX_SYS_WAITID,1,51,(uintptr_t)&info,2,0,0));
     assert(child->child_event==TASK_CHILD_EVENT_NONE);
     child->state=TASK_READY;child->child_event=TASK_CHILD_EVENT_CONTINUED;
+    child->uid = 1002;
     swapped=(uintptr_t)&info;contended=true;
     assert(syscall_legacy_process(LINUX_SYS_WAITID,1,51,(uintptr_t)&info,8,0,0)==KERNEL_SYSCALL_SWAP_CONTENDED);
     assert(child->child_event==TASK_CHILD_EVENT_CONTINUED);contended=false;
     assert(!syscall_legacy_process(LINUX_SYS_WAITID,1,51,(uintptr_t)&info,8,0,0));
     assert(info.code==6 && info.fields.child.status==18 && child->child_event==TASK_CHILD_EVENT_NONE);
+    assert(info.fields.child.uid == 42);
 
     child->state=TASK_READY;
 
@@ -192,6 +223,8 @@ int main(void)
     assert(syscall_legacy_process(LINUX_SYS_WAITID,1,51,(uintptr_t)&info,4,0,0)==-RELIEFOS_ECHILD);
     assert(!info.signo && !info.fields.child.pid);
     check_pidfd_wait_swap(child);
+    user_namespace_put(parent->user_ns);
+    parent->user_ns = NULL;
     execution_lock_depth=0;interrupts_enabled=true;free(parent);free(child);free(peer);
     puts("PASS wait4/waitid readiness, pidfd and numeric swap retry, cleanup gate and late errors");return 0;
 }

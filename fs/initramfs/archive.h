@@ -22,7 +22,9 @@ struct initramfs_entry {
  * @return Zero, -EINVAL for invalid operands/callback status, -ENOEXEC for
  * malformed/truncated records, -EBADMSG for checksum mismatch, -EOPNOTSUPP for
  * compressed input, or unchanged callback errno. Supports concatenation/NUL
- * padding and optional trailer. No allocation, locks, I/O or ownership transfer;
+ * padding, filename NUL padding within Linux PATH_MAX and optional trailer.
+ * Entry name_length excludes the terminator and its padding. No allocation,
+ * locks, I/O or ownership transfer;
  * caller pins source and visitor code and rolls back any failed construction.
  */
 int initramfs_scan(const void *image,size_t length,

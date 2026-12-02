@@ -24,7 +24,6 @@
 #include <linux/errno.h>
 #include <linux/futex.h>
 #include <reliefnt/time.h>
-#include <reliefnt/power.h>
 #include <reliefnt/storage.h>
 #ifdef CONFIG_SWAP
 /** @brief Cancel an interrupted fork's scalar-only private reclaim state. */
@@ -95,14 +94,9 @@ static void signal_context_restore(struct trap_frame *frame,
 static void signal_default_action(struct task *task, int sig)
 {
     if (!task || task->state == TASK_EXITED) return;
-    /* BusyBox reboot/poweroff follows the traditional init protocol and
-     * signals PID 1 after OpenRC has stopped its services.  PID 1 is
-     * deliberately non-terminable in ReliefNT; translate those two power
-     * signals into the machine transition instead of attempting sched_exit. */
-    if (task->pid == 1 && (sig == 15 || sig == 12)) {
-        if (sig == 15) power_reboot();
-        power_shutdown();
-    }
+    /* The global init process survives default signal actions.  Caught
+     * signals and signals blocked for signalfd are handled before this point. */
+    if (sched_task_tgid(task) == 1) return;
     switch (sig) {
     case 19: /* SIGSTOP */
     case 20: /* SIGTSTP */
@@ -185,6 +179,10 @@ int kernel_signal_queue_task_info(struct task *task, int signal_number,
     if (signal_number >= 19 && signal_number <= 22)
         sched_signal_discard(task, 18);
 
+    if (sched_task_tgid(task) == 1 && action && !action->handler &&
+        !((task->blocked_signals | task->sigwait_mask) & bit)) {
+        return 0;
+    }
     if (signal_number != 9 && signal_number != 19 &&
         !((task->blocked_signals | task->sigwait_mask) & bit) && action &&
         (action->handler == 1 || (!action->handler && kernel_signal_default_ignored(signal_number)))) {

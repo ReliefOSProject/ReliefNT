@@ -104,6 +104,8 @@ void kernel_poll_readiness_notify(void) { }
 void kernel_poll_wait_remove(struct task *task) { (void)task; }
 uint64_t task_socket_event_generation(const struct task_file *file)
 { (void)file; return 0; }
+uint64_t task_socket_write_generation(const struct task_file *file)
+{ (void)file; return 0; }
 uint64_t time_ticks(void) { return 0; }
 uint64_t time_uptime_us(void) { static uint64_t now; return ++now; }
 void kernel_spin_lock_irqsave(struct kernel_spinlock *lock, uint64_t *flags)
@@ -120,9 +122,30 @@ int64_t syscall_poll_park(struct task *task, int64_t timeout_ms,
     return 0;
 }
 
-int64_t syscall_poll_impl(struct task *task, struct pollfd *fds,
-                          uint32_t nfds, int64_t timeout_ms,
-                          uint64_t generation)
+struct fixture_mount_view {
+    uint64_t generation;
+    uint64_t seen;
+    bool acknowledge_on_read;
+};
+
+/** @brief Model a retained mount view with independent observation state. */
+bool vfs_file_poll(struct vfs_open_file *file,short events,bool consume,
+                   uint64_t *generation,short *ready)
+{
+    if(!file)return false;
+    struct fixture_mount_view *view=(struct fixture_mount_view *)file;
+    if(generation)*generation=view->generation;
+    *ready=events&(POLLIN|POLLRDNORM);
+    if(view->seen!=view->generation) {
+        *ready|=POLLERR|(events&POLLPRI);
+        if(consume && !view->acknowledge_on_read)view->seen=view->generation;
+    }
+    return true;
+}
+
+static int64_t fixture_poll(struct task *task, struct pollfd *fds,
+                            uint32_t nfds, int64_t timeout_ms,
+                            uint64_t generation,bool consume)
 {
     (void)task;
     (void)timeout_ms;
@@ -134,6 +157,8 @@ int64_t syscall_poll_impl(struct task *task, struct pollfd *fds,
             fds[i].revents = task_epoll_poll_ready(task, file) ? fds[i].events & POLLIN : 0;
             continue;
         }
+        if (vfs_file_poll(file->provider_file,fds[i].events,consume,NULL,&fds[i].revents))
+            continue;
         if (file->flags & TASK_FILE_FLAG_EVENTFD) {
             fds[i].revents = file->aux ? fds[i].events & POLLIN : 0;
             continue;
@@ -144,6 +169,18 @@ int64_t syscall_poll_impl(struct task *task, struct pollfd *fds,
         fds[i].revents = ready ? fds[i].events & POLLIN : 0;
     }
     return nfds;
+}
+
+int64_t syscall_poll_impl(struct task *task,struct pollfd *fds,uint32_t nfds,
+                          int64_t timeout_ms,uint64_t generation)
+{
+    return fixture_poll(task,fds,nfds,timeout_ms,generation,true);
+}
+
+int64_t syscall_poll_probe(struct task *task,struct pollfd *fds,uint32_t nfds,
+                           int64_t timeout_ms,uint64_t generation)
+{
+    return fixture_poll(task,fds,nfds,timeout_ms,generation,false);
 }
 
 /** @brief Exercise real evdev refill edges without an intermediate epoll scan. */
@@ -272,6 +309,72 @@ static void test_nested_epoll(void)
     puts("PASS nested epoll readiness, oneshot, cycles, depth and close cleanup");
 }
 
+/** @brief Preserve each mount event across nested epoll readiness probes. */
+static void test_nested_mount_view(void)
+{
+    struct fixture_mount_view view={.generation=1,.seen=1};
+    struct task_epoll *inner=calloc(1,sizeof(*inner)),*outer=calloc(1,sizeof(*outer));
+    struct task_file source={.used=1,.node={.type=RELIEFOS_FS_TYPE_FILE},
+                             .provider_file=(struct vfs_open_file *)&view};
+    struct task_file inner_file={.used=1,.flags=TASK_FILE_FLAG_EPOLL,.aux=(uintptr_t)inner};
+    struct task_file outer_file={.used=1,.flags=TASK_FILE_FLAG_EPOLL,.aux=(uintptr_t)outer};
+    struct epoll_event event={.events=EPOLLIN|EPOLLET,.data=31},output;
+    assert(inner && outer);
+    current.limits.nofile.rlim_cur=TEST_FD_MAX;
+    descriptors[30]=&inner_file;descriptors[31]=&outer_file;descriptors[32]=&source;
+    assert(!syscall_epoll_ctl(30,EPOLL_CTL_ADD,32,(uintptr_t)&event));
+    event.events=EPOLLIN;
+    assert(!syscall_epoll_ctl(31,EPOLL_CTL_ADD,30,(uintptr_t)&event));
+    assert(syscall_epoll_wait(30,(uintptr_t)&output,1,0)==1 && output.events==EPOLLIN);
+    assert(!task_epoll_poll_ready(&current,&outer_file));
+    ++view.generation;
+    assert(task_epoll_poll_ready(&current,&outer_file));
+    assert(task_epoll_poll_ready(&current,&outer_file) && view.seen==1);
+    assert(syscall_epoll_wait(31,(uintptr_t)&output,1,0)==1);
+    assert(syscall_epoll_wait(31,(uintptr_t)&output,1,0)==1 && view.seen==1);
+    assert(syscall_epoll_wait(30,(uintptr_t)&output,1,0)==1);
+    assert((output.events&(EPOLLIN|EPOLLERR))==(EPOLLIN|EPOLLERR) && view.seen==2);
+    assert(!syscall_epoll_wait(30,(uintptr_t)&output,1,0));
+    assert(!task_epoll_poll_ready(&current,&outer_file));
+    ++view.generation;
+    assert(syscall_epoll_wait(31,(uintptr_t)&output,1,0)==1);
+    assert(syscall_epoll_wait(30,(uintptr_t)&output,1,0)==1 && view.seen==3);
+    task_epoll_destroy(outer);
+    task_epoll_destroy(inner);
+    assert(!source.epoll_watches && !inner_file.epoll_watches);
+    descriptors[30]=descriptors[31]=descriptors[32]=NULL;
+    current=(struct task){0};kernel_free_calls=0;
+    puts("PASS nested epoll mount view: retained event, repeated changes and no duplicate edge");
+}
+
+/** @brief Deliver new EPOLLERR edges for a read-acknowledged provider. */
+static void test_provider_error_edges(void)
+{
+    struct fixture_mount_view view={.generation=1,.seen=1,.acknowledge_on_read=true};
+    struct task_epoll *epoll=calloc(1,sizeof(*epoll));
+    struct task_file epoll_fd={.used=1,.flags=TASK_FILE_FLAG_EPOLL,.aux=(uintptr_t)epoll};
+    struct task_file source={.used=1,.provider_file=(struct vfs_open_file *)&view};
+    struct epoll_event event={.events=EPOLLET,.data=39},output;
+    assert(epoll);
+    current.limits.nofile.rlim_cur=TEST_FD_MAX;
+    descriptors[30]=&epoll_fd;descriptors[31]=&source;
+    assert(!syscall_epoll_ctl(30,EPOLL_CTL_ADD,31,(uintptr_t)&event));
+    assert(!syscall_epoll_wait(30,(uintptr_t)&output,1,0));
+    ++view.generation;
+    assert(syscall_epoll_wait(30,(uintptr_t)&output,1,0)==1 && output.events==EPOLLERR);
+    assert(!syscall_epoll_wait(30,(uintptr_t)&output,1,0));
+    view.seen=view.generation;
+    /* The next event may arrive before epoll observes that read's drain. */
+    ++view.generation;
+    assert(task_epoll_poll_ready(&current,&epoll_fd));
+    assert(syscall_epoll_wait(30,(uintptr_t)&output,1,0)==1 && output.events==EPOLLERR);
+    assert(!task_epoll_poll_ready(&current,&epoll_fd));
+    task_epoll_destroy(epoll);
+    descriptors[30]=descriptors[31]=NULL;
+    current=(struct task){0};kernel_free_calls=0;
+    puts("PASS epoll provider errors: zero interest mask and repeated generation edges");
+}
+
 int main(void)
 {
     struct task_epoll *epoll;
@@ -279,6 +382,8 @@ int main(void)
     struct epoll_event ready[TEST_WATCHES];
 
     test_nested_epoll();
+    test_nested_mount_view();
+    test_provider_error_edges();
     test_evdev_edges();
     memset(&current, 0, sizeof(current));
     current.pid = 1;

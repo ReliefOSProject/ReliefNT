@@ -12,7 +12,22 @@ struct pseudo_key {
     struct storage_node node;
     char name[];
 };
-struct pseudo_mount {const struct vfs_pseudo_provider *provider;struct pseudo_key *keys,*pending;uint64_t next_id;};
+struct pseudo_mount {
+    const struct vfs_pseudo_provider *provider;
+    struct pseudo_key *keys,*pending;
+    void *instance;
+    uint64_t next_id, mount_flags;
+};
+
+/** @brief Recheck a provider's instance policy for a held inode identity.
+ * @param context Borrowed execution-owned mount context.
+ * @param key Live retained key. @return Zero or the provider's access error.
+ */
+static int pseudo_key_authorize(struct pseudo_mount *context,const struct pseudo_key *key)
+{
+    return context->provider->authorize ?
+        context->provider->authorize(context->instance,key->name,key->identity) : 0;
+}
 
 static struct pseudo_key *pseudo_key_find(struct pseudo_mount *context,uint64_t id)
 {
@@ -38,7 +53,11 @@ static void pseudo_key_free(struct pseudo_mount *context,struct pseudo_key *key)
 static int pseudo_key_lookup(struct pseudo_mount *context,const char *name,struct storage_node *out)
 {
     const struct vfs_pseudo_provider *provider=context->provider;
-    struct storage_node node;int rc=provider->lookup(name,&node);
+    int rc=provider->authorize ? provider->authorize(context->instance,name,NULL) : 0;
+    if(rc)return rc;
+    struct storage_node node;
+    rc=provider->lookup_instance ? provider->lookup_instance(context->instance,name,&node) :
+        provider->lookup(name,&node);
     if(rc){return rc;}
     void *identity=NULL;bool magic=false;
     if(provider->get_identity) {
@@ -67,6 +86,7 @@ static int pseudo_node_lookup(void *value,const struct storage_node *parent,
 {
     struct pseudo_mount *context=value;struct pseudo_key *key=pseudo_key_find(context,parent->entry_id);
     if(!pseudo_key_live(context,key))return -ENOENT;
+    int access=pseudo_key_authorize(context,key);if(access)return access;
     if(parent->type!=RELIEFOS_FS_TYPE_DIR)return -ENOTDIR;
     size_t prefix=__builtin_strlen(key->name),length=__builtin_strlen(name);
     if(prefix+length+1>=VFS_PATH_MAX)return -ENAMETOOLONG;
@@ -94,9 +114,13 @@ static int pseudo_node_readlink(void *value,const struct storage_node *node,
 {
     *length=0;struct pseudo_mount *context=value;struct pseudo_key *key=pseudo_key_find(context,node->entry_id);
     if(!pseudo_key_live(context,key))return -ENOENT;
+    int access=pseudo_key_authorize(context,key);if(access)return access;
     if(capacity>UINT32_MAX)return -EINVAL;
-    if(!context->provider->readlink)return -EINVAL;
-    int rc=context->provider->readlink(key->name,buffer,(uint32_t)capacity);
+    const struct vfs_pseudo_provider *provider=context->provider;
+    if(!provider->readlink && !provider->readlink_instance)return -EINVAL;
+    int rc=provider->readlink_instance ?
+        provider->readlink_instance(context->instance,key->name,buffer,(uint32_t)capacity) :
+        provider->readlink(key->name,buffer,(uint32_t)capacity);
     if(rc<0)return rc;
     *length=(size_t)rc;return 0;
 }
@@ -104,6 +128,7 @@ static int pseudo_node_follow(void *value,const struct storage_node *node,struct
 {
     *out=(struct vfs_path){0};struct pseudo_mount *context=value;struct pseudo_key *key=pseudo_key_find(context,node->entry_id);
     if(!pseudo_key_live(context,key))return -ENOENT;
+    int access=pseudo_key_authorize(context,key);if(access)return access;
     return context->provider->follow ? context->provider->follow(key->name,out) : -EOPNOTSUPP;
 }
 /** @brief Read a live generated inode without fabricating filesystem atime.
@@ -118,6 +143,9 @@ static int pseudo_node_read(void *value,const struct storage_node *node,uint64_t
 {
     (void)mount_flags;*read=0;struct pseudo_mount *context=value;struct pseudo_key *key=pseudo_key_find(context,node->entry_id);
     if(!pseudo_key_live(context,key))return -ENOENT;
+    int access=pseudo_key_authorize(context,key);if(access)return access;
+    if(context->provider->read_instance)
+        return context->provider->read_instance(context->instance,key->name,offset,buffer,capacity,read);
     return context->provider->read ? context->provider->read(key->name,offset,buffer,capacity,read) : -EOPNOTSUPP;
 }
 
@@ -134,6 +162,7 @@ static int pseudo_file_open(void *value,const struct storage_node *node,uint32_t
     *state=NULL;struct pseudo_mount *context=value;
     struct pseudo_key *key=pseudo_key_find(context,node->entry_id);
     if(!pseudo_key_live(context,key))return -ENOENT;
+    int access=pseudo_key_authorize(context,key);if(access)return access;
     return context->provider->open ? context->provider->open(key->name,flags,state) : 0;
 }
 
@@ -152,18 +181,45 @@ static int pseudo_node_write(void *value,struct storage_node *node,uint64_t offs
 {
     *written=0;struct pseudo_mount *context=value;struct pseudo_key *key=pseudo_key_find(context,node->entry_id);
     if(!pseudo_key_live(context,key))return -ENOENT;
+    int access=pseudo_key_authorize(context,key);if(access)return access;
+    if(context->provider->write_instance)
+        return context->provider->write_instance(context->instance,key->name,offset,buffer,length,written);
     return context->provider->write ? context->provider->write(key->name,offset,buffer,length,written) : -EROFS;
+}
+
+/** @brief Write captured controls independently of a retired external identity.
+ * @param value Pinned pseudo context. @param node Retained intrinsic key.
+ * @param state Borrowed capture. @param offset Byte position.
+ * @param buffer Validated input bytes. @param length Byte count.
+ * @param written Required output, cleared before dispatch.
+ * @return Provider status. Captures identified by owns_write_open retain every
+ * result. Other absent or unsupported captures use the live stateless provider.
+ * Execution-owned, without graph/module locks.
+ */
+static int pseudo_file_write(void *value,struct storage_node *node,void *state,
+                              uint64_t offset,const void *buffer,uint32_t length,uint32_t *written)
+{
+    *written = 0;
+    struct pseudo_mount *context = value;
+    if (state && context->provider->write_open) {
+        if (!pseudo_key_find(context, node->entry_id)) return -EINVAL;
+        int rc = context->provider->write_open(state, offset, buffer, length, written);
+        if (rc != -EOPNOTSUPP || (context->provider->owns_write_open &&
+            context->provider->owns_write_open(state))) return rc;
+    }
+    return pseudo_node_write(value, node, offset, buffer, length, written);
 }
 /** @brief Identify an immediate-commit control through its held provider.
  * @param path Borrowed valid path with a retained inode and provider context.
- * @return True only for a live provider key admitting immediate commit.
+ * @return True for a retained provider key admitting immediate commit,
+ * including successful captured writes after its external identity retires.
  * Execution-owned; no lookup, allocation, or I/O. */
 bool vfs_pseudo_immediate_control(const struct vfs_path *path)
 {
     if (!vfs_path_valid(path) || path->mount->ops->write != pseudo_node_write) return false;
     struct pseudo_mount *context = path->mount->context;
     struct pseudo_key *key = pseudo_key_find(context, path->dentry->node.entry_id);
-    return pseudo_key_live(context, key) && context->provider->immediate_write &&
+    return key && context->provider->immediate_write &&
            context->provider->immediate_write(key->name);
 }
 
@@ -178,6 +234,7 @@ static int pseudo_node_truncate(void *value,struct storage_node *node,uint64_t l
 {
     struct pseudo_mount *context=value;struct pseudo_key *key=pseudo_key_find(context,node->entry_id);
     if(!pseudo_key_live(context,key))return -ENOENT;
+    int access=pseudo_key_authorize(context,key);if(access)return access;
     return context->provider->truncate ? context->provider->truncate(key->name,length) : -EROFS;
 }
 
@@ -199,6 +256,24 @@ static int pseudo_file_read(void *value,const struct storage_node *node,void *st
     (void)mount_flags;*read=0;struct pseudo_mount *context=value;
     if(!pseudo_key_find(context,node->entry_id) || !context->provider->read_open)return -EINVAL;
     return context->provider->read_open(state,offset,buffer,capacity,read);
+}
+
+/** @brief Query readiness through an independently retained open capture.
+ * @param value Borrowed pseudo mount context. @param node Retained inode key.
+ * @param state Borrowed successful capture. @param events Requested poll bits.
+ * @param consume Acknowledge provider changes when true.
+ * @param generation Optional input-generation output.
+ * @param ready Required filtered poll output.
+ * @return True when the provider handles the query, otherwise false.
+ * Execution ownership preserves the capture and provider through the call.
+ */
+static bool pseudo_file_poll(void *value,const struct storage_node *node,void *state,
+                             short events,bool consume,uint64_t *generation,short *ready)
+{
+    (void)node;
+    struct pseudo_mount *context=value;
+    return context->provider->poll_open &&
+        context->provider->poll_open(state,events,consume,generation,ready);
 }
 
 /** @brief Consume captured generated-file state before its provider retires.
@@ -225,12 +300,22 @@ static int pseudo_node_readdir(void *value,const struct storage_node *node,uint6
     (void)mount_flags;
     struct pseudo_mount *context=value;struct pseudo_key *key=pseudo_key_find(context,node->entry_id);
     if(!pseudo_key_live(context,key))return -ENOENT;
-    return context->provider->readdir ? context->provider->readdir(key->name,cursor,entry) : -EOPNOTSUPP;
+    int access=pseudo_key_authorize(context,key);if(access)return access;
+    const struct vfs_pseudo_provider *provider=context->provider;
+    if(!provider->readdir && !provider->readdir_instance)return -EOPNOTSUPP;
+    int rc;
+    do {
+        rc=provider->readdir_instance ? provider->readdir_instance(context->instance,key->name,cursor,entry) :
+            provider->readdir(key->name,cursor,entry);
+    } while(rc>0 && context->provider->entry_visible &&
+            !context->provider->entry_visible(context->instance,key->name,entry->name));
+    return rc;
 }
 static void pseudo_context_destroy(void *value)
 {
     struct pseudo_mount *context=value;
     while(context->keys)pseudo_key_free(context,context->keys);
+    if(context->provider->put_instance)context->provider->put_instance(context->instance);
     kernel_free(context);
 }
 
@@ -241,29 +326,75 @@ static int pseudo_node_permissions(void *value,const struct vfs_path *path,
     const struct storage_node *node=vfs_path_node(path);
     struct pseudo_key *key=pseudo_key_find(context,node->entry_id);
     if(!pseudo_key_live(context,key))return -ENOENT;
+    int access=pseudo_key_authorize(context,key);if(access)return access;
     return context->provider->permissions ?
         context->provider->permissions(key->name,node,permissions,write) : -EOPNOTSUPP;
 }
 
-static uint64_t pseudo_mount_flags(void *value)
-{return ((const struct pseudo_mount *)value)->provider->mount_flags;}
+/** @brief Apply provider-specific DAC to a live intrinsic inode identity.
+ * @param value Pinned pseudo context. @param path Borrowed retained inode.
+ * @param task Borrowed caller credentials. @param access FS_ACCESS mask.
+ * @return Provider decision or -EOPNOTSUPP for ordinary mode DAC. Instance
+ * authorization precedes the optional callback, without graph locks or I/O.
+ */
+static int pseudo_node_access(void *value,const struct vfs_path *path,
+                              const struct task *task,uint32_t access)
+{
+    struct pseudo_mount *context = value;
+    struct pseudo_key *key = pseudo_key_find(context, vfs_path_node(path)->entry_id);
+    if (!pseudo_key_live(context, key)) return -ENOENT;
+    int rc = pseudo_key_authorize(context, key);
+    if (rc) return rc;
+    return context->provider->access ? context->provider->access(key->name, task, access) : -EOPNOTSUPP;
+}
 
-/** @brief Admit proc control readonly changes without altering providers.
+/** @brief Read the shared policy retained by a generated filesystem instance.
+ * @param value Borrowed execution-owned pseudo mount context.
+ * @return Current backend policy, including sysfs readonly reconfiguration.
+ */
+static uint64_t pseudo_mount_flags(void *value)
+{return ((const struct pseudo_mount *)value)->mount_flags;}
+
+/** @brief Apply supported generated-filesystem readonly reconfiguration.
  * @param value Required borrowed pinned pseudo mount context.
  * @param flags Requested shared policy bits.
- * @return Zero or unsupported/readonly errno. Other pseudo filesystems retain
- * their prior remount restrictions; VFS publishes attachment policy under
- * execution ownership, without allocation or graph locks across callbacks. */
+ * @return Zero or unsupported/readonly errno, preserving policy on failure.
+ * sysfs stores shared readonly state. proc uses attachment policy. Execution
+ * ownership serializes publication without allocation or graph locks.
+ */
 static int pseudo_remount(void *value, uint64_t flags)
 {
-    const struct pseudo_mount *mount = value;
+    struct pseudo_mount *mount = value;
+    if (mount->provider->filesystem && !__builtin_strcmp(mount->provider->filesystem, "sysfs")) {
+        if (flags & ~MS_RDONLY) return -EOPNOTSUPP;
+        mount->mount_flags = flags;
+        return 0;
+    }
     if (mount->provider->filesystem && !__builtin_strcmp(mount->provider->filesystem, "proc")) {
         if (flags & ~MS_RDONLY) return -EOPNOTSUPP;
         return 0;
     }
-    uint64_t current = mount->provider->mount_flags & VFS_SUPER_POLICY_MASK;
+    uint64_t current = mount->mount_flags & VFS_SUPER_POLICY_MASK;
     if (flags == current) return 0;
     return (current & MS_RDONLY) && !(flags & MS_RDONLY) ? -EROFS : -EOPNOTSUPP;
+}
+
+/** @brief Reconfigure instance options before publishing attachment policy.
+ * @param value Borrowed execution-owned pseudo filesystem context.
+ * @param flags Requested shared policy. @param options Copied option string.
+ * @return Zero or negative errno, leaving policy untouched on failure.
+ */
+static int pseudo_remount_options(void *value,uint64_t flags,const char *options)
+{
+    struct pseudo_mount *mount=value;
+    if (!mount->provider->reconfigure && options && options[0]) return -EOPNOTSUPP;
+    uint64_t previous = mount->mount_flags;
+    int rc=pseudo_remount(value,flags);
+    if(rc)return rc;
+    if(mount->provider->reconfigure)
+        rc = mount->provider->reconfigure(mount->instance,flags,options);
+    if (rc) mount->mount_flags = previous;
+    return rc;
 }
 
 /** @brief Obtain a live magic target's metadata under its retained identity.
@@ -277,6 +408,7 @@ static int pseudo_node_stat_link(void *value,const struct storage_node *node,str
     struct pseudo_mount *context=value;
     struct pseudo_key *key=pseudo_key_find(context,node->entry_id);
     if(!pseudo_key_live(context,key))return -ENOENT;
+    int access=pseudo_key_authorize(context,key);if(access)return access;
     return context->provider->stat_link ? context->provider->stat_link(key->name,out) : -EOPNOTSUPP;
 }
 
@@ -311,29 +443,42 @@ static int pseudo_node_statfs(void *value,const struct storage_node *node,struct
 }
 
 /** @brief Build a generated-file mount with retained provider and inode keys.
- * @param provider Required borrowed persistent descriptor with root and lookup.
+ * @param provider Persistent descriptor with root and a lookup callback.
+ * @param initial Borrowed state bytes copied before instance acquisition.
+ * @param size State size in bytes, zero for stateless providers.
  * @param out Required empty output receiving one owned detached mount.
- * @return Zero or negative errno with context, keys and provider pins balanced.
+ * @return Zero or negative errno with context, instance, keys and provider pins balanced.
  * Execution-owned task context; callbacks run without graph/module spinlocks. */
-int vfs_pseudo_mount_new(const struct vfs_pseudo_provider *provider,struct vfs_mount **out)
+int vfs_pseudo_mount_new_with_state(const struct vfs_pseudo_provider *provider,
+                                    const void *initial,size_t size,struct vfs_mount **out)
 {
     if(!out)return -EINVAL;
     *out=NULL;
-    if(!provider || !provider->root || provider->root[0]!='/' || !provider->lookup ||
+    if(!provider || !provider->root || provider->root[0]!='/' ||
+       (!provider->lookup && !provider->lookup_instance) ||
+       (!!provider->get_instance != !!provider->put_instance) ||
+       (size && !initial) || size>SIZE_MAX-sizeof(struct pseudo_mount) ||
        (provider->get_identity && (!provider->identity_alive || !provider->put_identity)) ||
-       ((provider->open || provider->read_open || provider->close) &&
+       ((provider->open || provider->read_open || provider->write_open || provider->close) &&
         (!provider->open || !provider->read_open || !provider->close)))return -EINVAL;
     if(!try_module_get(provider->owner))return -ENODEV;
     static const struct vfs_backend_ops ops={.lookup=pseudo_node_lookup,.retain=pseudo_node_retain,
         .release=pseudo_node_release,.same_node=pseudo_node_same,.readlink=pseudo_node_readlink,
         .follow_link=pseudo_node_follow,.stat_link=pseudo_node_stat_link,.destroy=pseudo_context_destroy,
         .read=pseudo_node_read,.write=pseudo_node_write,.truncate=pseudo_node_truncate,
-        .readdir=pseudo_node_readdir,.permissions=pseudo_node_permissions,
-        .file_open=pseudo_file_open,.file_read=pseudo_file_read,.file_close=pseudo_file_close,
-        .mount_flags=pseudo_mount_flags,.remount=pseudo_remount,.getattr=pseudo_node_getattr,.statfs=pseudo_node_statfs};
-    struct pseudo_mount *context=kernel_malloc(sizeof(*context));int rc=-ENOMEM;
+        .readdir=pseudo_node_readdir,.permissions=pseudo_node_permissions,.access=pseudo_node_access,
+        .file_open=pseudo_file_open,.file_read=pseudo_file_read,.file_write=pseudo_file_write,
+        .file_close=pseudo_file_close,
+        .file_poll=pseudo_file_poll,
+        .mount_flags=pseudo_mount_flags,.remount=pseudo_remount,.remount_options=pseudo_remount_options,
+        .getattr=pseudo_node_getattr,.statfs=pseudo_node_statfs};
+    struct pseudo_mount *context=kernel_malloc(sizeof(*context)+size);int rc=-ENOMEM;
     if(context) {
-        *context=(struct pseudo_mount){.provider=provider,.next_id=1};struct storage_node root;
+        *context=(struct pseudo_mount){.provider=provider,.instance=size ? context+1 : NULL,
+            .next_id=1,.mount_flags=provider->mount_flags};
+        if(size)__builtin_memcpy(context->instance,initial,size);
+        if(provider->get_instance)provider->get_instance(context->instance);
+        struct storage_node root;
         rc=pseudo_key_lookup(context,provider->root,&root);
         if(!rc)rc=vfs_mount_new(&ops,context,provider->owner,&root,out);
         if(rc)pseudo_context_destroy(context);
@@ -345,4 +490,10 @@ int vfs_pseudo_mount_new(const struct vfs_pseudo_provider *provider,struct vfs_m
         }
     }
     module_put(provider->owner);return rc;
+}
+
+/** @copydoc vfs_pseudo_mount_new */
+int vfs_pseudo_mount_new(const struct vfs_pseudo_provider *provider,struct vfs_mount **out)
+{
+    return vfs_pseudo_mount_new_with_state(provider,NULL,0,out);
 }

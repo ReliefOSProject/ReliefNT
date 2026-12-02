@@ -2,6 +2,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <linux/if.h>
+#include <linux/rtnetlink.h>
 #include "../../kernel/syscall/ipc/socket.c"
 #include "../../kernel/syscall/ipc/socket_batch.c"
 
@@ -14,8 +16,26 @@ static bool swap_replace_passed;
 #endif
 static uint64_t readonly;
 static unsigned allocations;
+static long allocation_budget = -1;
 static unsigned pty_holds;
-/* AF_UNIX cases must not cross into the IPv4 backend. */
+static struct linux_timespec fixture_realtime = {100, 123456789};
+static bool netlink_credentials_fixture;
+static bool netlink_pktinfo_fixture;
+static unsigned netlink_receive_calls;
+static const struct ucred netlink_sender = {41, 1002, 3003};
+static bool interface_ioctl_expected;
+static struct net_namespace *interface_ioctl_scope;
+static uint32_t interface_ioctl_request;
+static uint64_t interface_ioctl_address;
+/** @brief Check UNIX ioctl dispatch without substituting interface policy. */
+int net_interface_ioctl(struct net_namespace *ns, uint32_t request, uint64_t address)
+{
+    assert(interface_ioctl_expected && ns == interface_ioctl_scope);
+    assert(request == interface_ioctl_request && address == interface_ioctl_address);
+    interface_ioctl_expected = false;
+    return -LINUX_EOPNOTSUPP;
+}
+/* AF_UNIX cases must not cross into another socket family's backend. */
 int task_udp_recv(struct task_file *f, void *b, uint32_t n, uint32_t flags, uint64_t a, uint64_t l)
 { (void)f; (void)b; (void)n; (void)flags; (void)a; (void)l; abort(); }
 int task_udp_send(struct task_file *f, const void *b, uint32_t n, uint32_t flags, uint64_t a, uint32_t l)
@@ -28,6 +48,56 @@ int task_packet_recv(struct task_file *file, void *data, uint32_t length,
 int task_packet_send(struct task_file *file, const void *data, uint32_t length,
                      uint32_t flags, uint64_t address, uint32_t address_length)
 { (void)file; (void)data; (void)length; (void)flags; (void)address; (void)address_length; abort(); }
+/** @brief Fail if this UNIX fixture inspects a UDP address. */
+uint32_t task_udp_address_size(const struct task_file *file)
+{ (void)file; abort(); }
+/** @brief Fail if this UNIX fixture receives a UDP message. */
+int task_udp_recv_ex(struct task_file *file, void *data, uint32_t length, uint32_t flags,
+                     void *source, uint32_t *source_length, struct net_udp_rx_info *info)
+{ (void)file; (void)data; (void)length; (void)flags; (void)source; (void)source_length; (void)info; abort(); }
+#ifndef CONFIG_SWAP /* Swap fixtures supply this boundary separately. */
+/** @brief Fail if this UNIX fixture inspects a packet socket address. */
+uint32_t task_packet_address_size(const struct task_file *file)
+{ (void)file; abort(); }
+#endif
+/** @brief Fail if this UNIX fixture receives a packet socket message. */
+int task_packet_recv_ex(struct task_file *file, void *data, uint32_t length, uint32_t flags,
+                        void *source, uint32_t *source_length, struct net_udp_rx_info *info)
+{ (void)file; (void)data; (void)length; (void)flags; (void)source; (void)source_length; (void)info; abort(); }
+/** @brief Fail if this UNIX fixture sends a netlink message. */
+int task_netlink_send(struct task_file *file, const void *data, uint32_t length,
+                      uint32_t flags, uint64_t address, uint32_t address_length)
+{ (void)file; (void)data; (void)length; (void)flags; (void)address; (void)address_length; abort(); }
+/** @brief Fail if this UNIX fixture receives a netlink message. */
+int task_netlink_recv(struct task_file *file, void *data, uint32_t length,
+                      uint32_t flags, uint64_t address, uint64_t address_length)
+{ (void)file; (void)data; (void)length; (void)flags; (void)address; (void)address_length; abort(); }
+/** @brief Supply one global sender snapshot for netlink syscall copyout tests. */
+int task_netlink_recv_staged(struct task_file *file, void *data, uint32_t length, uint32_t flags,
+                             void *source, uint32_t *source_length, struct ucred *credentials)
+{
+    assert((netlink_credentials_fixture || netlink_pktinfo_fixture) && file->kind == TASK_FILE_KIND_NETLINK);
+    assert(flags == (MSG_PEEK | MSG_TRUNC));
+    if (!length) {
+        assert(!source && !source_length && !credentials);
+        return 1;
+    }
+    ++netlink_receive_calls;
+    *(char *)data = 'n';
+    *source_length = 0;
+    if (source) {
+        *(struct sockaddr_nl *)source = (struct sockaddr_nl){.nl_family = AF_NETLINK, .nl_groups = RTMGRP_IPV6_ROUTE};
+        *source_length = sizeof(struct sockaddr_nl);
+    }
+    if (credentials) *credentials = netlink_sender;
+    return 1;
+}
+/** @brief Enable credentials only for the explicit netlink copyout fixture. */
+bool task_netlink_passcred(const struct task_file *file)
+{ assert(file->kind == TASK_FILE_KIND_NETLINK); return netlink_credentials_fixture; }
+/** @brief Enable packet info only for the explicit netlink copyout fixture. */
+bool task_netlink_pktinfo(const struct task_file *file)
+{ assert(file->kind == TASK_FILE_KIND_NETLINK); return netlink_pktinfo_fixture; }
 int net_socket_error(int32_t h, bool c) { (void)h; (void)c; abort(); }
 int net_socket_recv(struct reliefos_net_socket_io *r, uint32_t p) { (void)r; (void)p; abort(); }
 int net_socket_send(struct reliefos_net_socket_io *r, uint32_t p) { (void)r; (void)p; abort(); }
@@ -52,14 +122,25 @@ int task_pty_import_fd(struct task *task, const struct task_pty_fd *source, uint
     assert(source->pty_id == 7 && pty_holds);
     return 7;
 }
-void *kernel_malloc(size_t size) { void *p = malloc(size); if (p) ++allocations; return p; }
+void *kernel_malloc(size_t size)
+{
+    if (allocation_budget == 0) return NULL;
+    if (allocation_budget > 0) --allocation_budget;
+    void *p = malloc(size);
+    if (p) ++allocations;
+    return p;
+}
 void kernel_free(void *p) { if (p) { assert(allocations); --allocations; free(p); } }
 struct task *sched_current_task(void) { return &current; }
 uint32_t sched_current_pid(void) { return current.pid; }
 struct task *sched_find(uint32_t pid) { return pid == current.pid ? &current : NULL; }
 uint64_t time_ticks(void) { return 100; }
 int time_clock_get(int32_t id, struct linux_timespec *out)
-{ assert(id == LINUX_CLOCK_MONOTONIC); *out = (struct linux_timespec){1, 0}; return 0; }
+{
+    if (id == LINUX_CLOCK_REALTIME) *out = fixture_realtime;
+    else { assert(id == LINUX_CLOCK_MONOTONIC); *out = (struct linux_timespec){1, 0}; }
+    return 0;
+}
 bool user_range_ok(uint64_t p, uint64_t size) {
 #ifdef TASK8_NOSWAP_APERTURE_TEST
     return !size || (p>=RELIEFNT_USER_BASE && p<RELIEFNT_USER_TOP && size<=RELIEFNT_USER_TOP-p);
@@ -115,6 +196,410 @@ static int batch(bool receive, struct mmsghdr *messages, unsigned count, unsigne
     return syscall_socket_mmsg(receive, receive ? 4 : 3, (uintptr_t)messages, count, flags, 0);
 }
 
+/** @brief Verify per-socket SO_REUSEADDR state and the integer option ABI. */
+static void check_unix_reuseaddr(void)
+{
+    int32_t value = -1;
+    socklen_t size = sizeof(value);
+    const uintptr_t data = (uintptr_t)&value, length = (uintptr_t)&size;
+    assert(!unix_socket_option(&peers[0], false, SOL_SOCKET, SO_REUSEADDR, data, length));
+    assert(value == 0 && size == sizeof(value));
+    value = -7;
+    assert(!unix_socket_option(&peers[0], true, SOL_SOCKET, SO_REUSEADDR, data, sizeof(value)));
+    assert(unix_socket_option(&peers[0], true, SOL_SOCKET, SO_REUSEADDR, 0, sizeof(value)) == -LINUX_EFAULT);
+    assert(unix_socket_option(&peers[0], true, SOL_SOCKET, SO_REUSEADDR, data, sizeof(value) - 1) == -LINUX_EINVAL);
+    assert(unix_socket_option(&peers[0], true, SOL_SOCKET, SO_REUSEADDR, data, UINT32_MAX) == -LINUX_EINVAL);
+    size = UINT32_MAX;
+    assert(unix_socket_option(&peers[0], false, SOL_SOCKET, SO_REUSEADDR, data, length) == -LINUX_EINVAL);
+    size = sizeof(value);
+    assert(unix_socket_option(&peers[0], false, SOL_SOCKET, SO_REUSEADDR, 0, length) == -LINUX_EFAULT);
+    assert(!unix_socket_option(&peers[0], false, SOL_SOCKET, SO_REUSEADDR, data, length) && value == 1);
+    assert(!unix_socket_option(&peers[1], false, SOL_SOCKET, SO_REUSEADDR, data, length) && value == 0);
+    assert(!unix_socket_option(&peers[0], true, SOL_SOCKET, SO_REUSEADDR, data, sizeof(value)));
+    assert(!unix_socket_option(&peers[0], false, SOL_SOCKET, SO_REUSEADDR, data, length) && value == 0);
+    puts("PASS AF_UNIX SO_REUSEADDR: per-socket state and invalid inputs");
+}
+
+/** @brief Exercise native timestamp options and datagram ancillary ordering. */
+static void check_unix_timestamps(void)
+{
+    enum { timestamp_old = 29, timestamp_new = 63 };
+    int32_t value = 1;
+    socklen_t size = sizeof(value);
+    assert(!unix_socket_option(&peers[1], true, SOL_SOCKET, timestamp_old,
+                               (uintptr_t)&value, sizeof(value)));
+    value = 0;
+    assert(!unix_socket_option(&peers[1], false, SOL_SOCKET, timestamp_old,
+                               (uintptr_t)&value, (uintptr_t)&size) && value == 1);
+    assert(!unix_socket_option(&peers[0], false, SOL_SOCKET, timestamp_old,
+                               (uintptr_t)&value, (uintptr_t)&size) && value == 0);
+
+    assert(unix_send_packet(&endpoints[0], &peers[1], "x", 1, 0, NULL) == 1);
+    fixture_realtime = (struct linux_timespec){101, 987654321};
+    char data = 0;
+    struct iovec vector = {&data, 1};
+    unsigned char control[96] __attribute__((aligned(8))) = {0};
+    struct mmsghdr receive = {.msg_hdr = {.msg_iov = &vector, .msg_iovlen = 1,
+        .msg_control = control, .msg_controllen = sizeof(control)}};
+    assert(batch(true, &receive, 1, MSG_PEEK) == 1);
+    struct cmsghdr *header = (void *)control;
+    struct linux_timeval stamp;
+    assert(header->cmsg_type == timestamp_old && header->cmsg_level == SOL_SOCKET &&
+           header->cmsg_len == CMSG_LEN(sizeof(stamp)));
+    memcpy(&stamp, CMSG_DATA(header), sizeof(stamp));
+    assert(stamp.tv_sec == 100 && stamp.tv_usec == 123456);
+    receive.msg_hdr.msg_controllen = sizeof(control);
+    assert(batch(true, &receive, 1, 0) == 1);
+    memcpy(&stamp, CMSG_DATA((struct cmsghdr *)(void *)control), sizeof(stamp));
+    assert(stamp.tv_sec == 100 && stamp.tv_usec == 123456 && !allocations);
+
+    value = 0;
+    assert(!unix_socket_option(&peers[1], true, SOL_SOCKET, timestamp_new,
+                               (uintptr_t)&value, sizeof(value)));
+    assert(unix_send_packet(&endpoints[0], &peers[1], "y", 1, 0, NULL) == 1);
+    value = 1;
+    assert(!unix_socket_option(&peers[1], true, SOL_SOCKET, timestamp_new,
+                               (uintptr_t)&value, sizeof(value)));
+    fixture_realtime = (struct linux_timespec){102, 234567890};
+    receive.msg_hdr.msg_controllen = sizeof(control);
+    assert(batch(true, &receive, 1, MSG_PEEK) == 1);
+    header = (void *)control;
+    assert(header->cmsg_type == timestamp_new);
+    memcpy(&stamp, CMSG_DATA(header), sizeof(stamp));
+    assert(stamp.tv_sec == 102 && stamp.tv_usec == 234567);
+    fixture_realtime = (struct linux_timespec){103, 0};
+    receive.msg_hdr.msg_controllen = sizeof(control);
+    assert(batch(true, &receive, 1, 0) == 1);
+    memcpy(&stamp, CMSG_DATA((struct cmsghdr *)(void *)control), sizeof(stamp));
+    assert(stamp.tv_sec == 102 && stamp.tv_usec == 234567 && !allocations);
+
+    peers[1].passcred = 1;
+    passed = (struct task_file){.used = 1, .references = 1};
+    unsigned char outgoing[CMSG_SPACE(sizeof(int))] __attribute__((aligned(8))) = {0};
+    header = (void *)outgoing;
+    *header = (struct cmsghdr){CMSG_LEN(sizeof(int)), SOL_SOCKET, SCM_RIGHTS};
+    int fd = 5;
+    memcpy(CMSG_DATA(header), &fd, sizeof(fd));
+    struct mmsghdr send = {.msg_hdr = {.msg_iov = &vector, .msg_iovlen = 1,
+        .msg_control = outgoing, .msg_controllen = sizeof(outgoing)}};
+    assert(batch(false, &send, 1, 0) == 1);
+    receive.msg_hdr.msg_controllen = sizeof(control);
+    assert(batch(true, &receive, 1, 0) == 1);
+    header = CMSG_FIRSTHDR(&receive.msg_hdr);
+    assert(header && header->cmsg_type == timestamp_new);
+    header = CMSG_NXTHDR(&receive.msg_hdr, header);
+    assert(header && header->cmsg_type == SCM_CREDENTIALS);
+    header = CMSG_NXTHDR(&receive.msg_hdr, header);
+    assert(header && header->cmsg_type == SCM_RIGHTS);
+    memcpy(&fd, CMSG_DATA(header), sizeof(fd));
+    assert(fd == 6 && current.files[0].description == &passed);
+    clear_task_file(&current.files[0]);
+    assert(passed.references == 1 && !allocations);
+
+    peers[1].passcred = 0;
+    for (unsigned capacity = 0; capacity <= 32; capacity += 8) {
+        assert(unix_send_packet(&endpoints[0], &peers[1], "z", 1, 0, NULL) == 1);
+        receive.msg_hdr.msg_controllen = capacity;
+        assert(batch(true, &receive, 1, 0) == 1);
+        assert(!!(receive.msg_hdr.msg_flags & MSG_CTRUNC) == (capacity < 32));
+        assert(receive.msg_hdr.msg_controllen == (capacity < 16 ? 0 : capacity));
+        if (capacity >= 16) {
+            header = (void *)control;
+            assert(header->cmsg_type == timestamp_new && header->cmsg_len == capacity);
+        }
+    }
+    value = 0;
+    assert(!unix_socket_option(&peers[1], true, SOL_SOCKET, timestamp_old,
+                               (uintptr_t)&value, sizeof(value)));
+    puts("PASS AF_UNIX timestamps: old/new, PEEK, queued enable, ordering and truncation");
+}
+
+/** @brief Check native-sized stream TX accounting, peek and partial consumption. */
+static void check_unix_stream_outq(void)
+{
+    int32_t count = -1;
+    uintptr_t result = (uintptr_t)&count;
+    assert(!task_socket_ioctl(&endpoints[0], TIOCOUTQ, result) && count == 0);
+    /* Fail the accounting allocation and then the separate credential
+     * allocation. Neither failure may publish bytes or charge the sender. */
+    uint32_t passcred = peers[1].passcred;
+    peers[1].passcred = 1;
+    for (long budget = 0; budget <= 1; ++budget) {
+        allocation_budget = budget;
+        assert(task_socket_write(&endpoints[0], "ab", 2) == -LINUX_ENOMEM);
+        allocation_budget = -1;
+        assert(!task_socket_ioctl(&endpoints[0], TIOCOUTQ, result) && count == 0);
+        assert(!task_socket_poll(&endpoints[1], POLLIN) && !allocations);
+    }
+    peers[1].passcred = passcred;
+    assert(task_socket_write(&endpoints[0], "ab", 2) == 2);
+    assert(!task_socket_ioctl(&endpoints[0], TIOCOUTQ, result) && count > 128);
+    int32_t charged = count;
+    assert(!task_socket_ioctl(&endpoints[1], TIOCOUTQ, result) && count == 0);
+    count = -1;
+    assert(!task_socket_ioctl(&endpoints[0], TIOCOUTQ, result) && count == charged);
+
+    char data;
+    assert(unix_read_data(&endpoints[1], &data, 1, MSG_PEEK, NULL, NULL) == 1 && data == 'a');
+    assert(!task_socket_ioctl(&endpoints[0], TIOCOUTQ, result) && count == charged);
+    assert(task_socket_read(&endpoints[1], &data, 1) == 1 && data == 'a');
+    assert(!task_socket_ioctl(&endpoints[0], TIOCOUTQ, result) && count == charged);
+    assert(task_socket_write(&endpoints[0], "c", 1) == 1);
+    assert(!task_socket_ioctl(&endpoints[0], TIOCOUTQ, result) && count > charged + 128);
+    int32_t second = count - charged;
+    assert(task_socket_read(&endpoints[1], &data, 1) == 1 && data == 'b');
+    assert(!task_socket_ioctl(&endpoints[0], TIOCOUTQ, result) && count == second);
+    assert(task_socket_read(&endpoints[1], &data, 1) == 1 && data == 'c');
+    assert(!task_socket_ioctl(&endpoints[0], TIOCOUTQ, result) && count == 0);
+    assert(task_socket_ioctl(&endpoints[0], TIOCOUTQ, 0) == -LINUX_EFAULT);
+    assert(task_socket_write(&endpoints[0], "", 0) == 0);
+    assert(!task_socket_ioctl(&endpoints[0], TIOCOUTQ, result) && count == 0);
+    assert(!allocations);
+    puts("PASS AF_UNIX stream SIOCOUTQ: pending charge, peek, drain, EFAULT");
+}
+
+/** @brief Publish nonidentity UID/GID maps through the actual proc controls. */
+static struct user_namespace *socket_test_user_namespace(void)
+{
+    struct task root = {.cap_effective = UINT64_MAX};
+    struct user_namespace *ns = NULL;
+    struct user_namespace_file control;
+    uint32_t written;
+    assert(!user_namespace_create(&root, &ns));
+    const char *maps[] = {"0 1000 8\n", "0 3000 8\n"};
+    for (unsigned group = 0; group < 2; ++group) {
+        assert(!user_namespace_file_open(ns, &root, group ? USER_NAMESPACE_GID_MAP :
+            USER_NAMESPACE_UID_MAP, true, &control));
+        assert(!user_namespace_file_write(&control, &root, 0, maps[group], strlen(maps[group]), &written));
+        user_namespace_file_close(&control);
+    }
+    return ns;
+}
+
+/** @brief Exercise namespace credential inputs, queued snapshots and copyout. */
+static void check_namespace_credentials(void)
+{
+    assert(!allocations);
+    struct user_namespace *ns = socket_test_user_namespace();
+    current.user_ns = ns;
+    current.uid = 1000; current.euid = 1001; current.suid = 1002;
+    current.gid = 3000; current.egid = 3001; current.sgid = 3002;
+    const struct {
+        uint64_t caps;
+        struct ucred sent;
+        int error;
+        uint32_t uid, gid;
+    } cases[] = {
+        {0, {10, 0, 0}, 0, 1000, 3000},
+        {0, {10, 1, 1}, 0, 1001, 3001},
+        {0, {10, 2, 2}, 0, 1002, 3002},
+        {0, {10, 3, 0}, -LINUX_EPERM},
+        {0, {10, 0, 3}, -LINUX_EPERM},
+        {1ULL << CAP_SETUID, {10, 3, 0}, 0, 1003, 3000},
+        {1ULL << CAP_SETGID, {10, 0, 3}, 0, 1000, 3003},
+        {1ULL << CAP_SETUID, {10, 0, 3}, -LINUX_EPERM},
+        {1ULL << CAP_SETGID, {10, 3, 0}, -LINUX_EPERM},
+        {UINT64_MAX, {11, 0, 0}, -LINUX_EPERM},
+        {UINT64_MAX, {10, 8, 0}, -LINUX_EINVAL},
+        {UINT64_MAX, {10, 0, 8}, -LINUX_EINVAL},
+        {UINT64_MAX, {10, UINT32_MAX, 0}, -LINUX_EINVAL},
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        unsigned char control[CMSG_SPACE(sizeof(struct ucred))] = {0};
+        struct cmsghdr *header = (void *)control;
+        *header = (struct cmsghdr){CMSG_LEN(sizeof(struct ucred)), SOL_SOCKET, SCM_CREDENTIALS};
+        memcpy(CMSG_DATA(header), &cases[i].sent, sizeof(struct ucred));
+        struct msghdr message = {.msg_control = control, .msg_controllen = sizeof(control)};
+        struct unix_rights *rights = NULL;
+        struct ucred credentials;
+        bool explicit;
+        current.cap_effective = cases[i].caps;
+        assert(unix_message_rights(&current, &message, &rights, &credentials, &explicit) == cases[i].error);
+        assert(!rights && allocations == 3);
+        if (!cases[i].error)
+            assert(explicit && credentials.pid == 10 && credentials.uid == cases[i].uid &&
+                   credentials.gid == cases[i].gid);
+    }
+    peers[0].type = peers[1].type = SOCK_DGRAM;
+    peers[1].passcred = 1;
+    current.cap_effective = 0;
+    const struct ucred sent[] = {{10, 1002, 3003}, {10, 9000, 9001}};
+    for (unsigned i = 0; i < 2; ++i) {
+        assert(unix_send_packet(&endpoints[0], &peers[1], "c", 1, 0, &sent[i]) == 1);
+        for (unsigned peek = 0; peek < 3; ++peek) {
+            char byte;
+            unsigned char control[CMSG_SPACE(sizeof(struct ucred))] = {0};
+            struct iovec vector = {&byte, 1};
+            struct mmsghdr message = {.msg_hdr = {.msg_iov = &vector, .msg_iovlen = 1,
+                .msg_control = control, .msg_controllen = sizeof(control)}};
+            current.user_ns = peek == 2 ? NULL : ns;
+            assert(batch(true, &message, 1, peek == 2 ? 0 : MSG_PEEK) == 1 && byte == 'c');
+            struct cmsghdr *header = CMSG_FIRSTHDR(&message.msg_hdr);
+            struct ucred credentials;
+            assert(header && header->cmsg_type == SCM_CREDENTIALS);
+            memcpy(&credentials, CMSG_DATA(header), sizeof(credentials));
+            assert(credentials.pid == 10);
+            assert(credentials.uid == (peek == 2 ? sent[i].uid : i ? 65534u : 2u));
+            assert(credentials.gid == (peek == 2 ? sent[i].gid : i ? 65534u : 3u));
+        }
+    }
+    current.user_ns = ns;
+    peers[0].peer_credentials = sent[0];
+    struct ucred peer;
+    socklen_t size = sizeof(peer);
+    assert(!unix_socket_option(&peers[0], false, SOL_SOCKET, SO_PEERCRED,
+                              (uintptr_t)&peer, (uintptr_t)&size));
+    assert(peer.pid == 10 && peer.uid == 2 && peer.gid == 3);
+    assert(peers[0].peer_credentials.uid == 1002 && peers[0].peer_credentials.gid == 3003);
+    peers[0].peer_credentials = sent[1];
+    assert(!unix_socket_option(&peers[0], false, SOL_SOCKET, SO_PEERCRED,
+                              (uintptr_t)&peer, (uintptr_t)&size));
+    assert(peer.uid == 65534 && peer.gid == 65534);
+    peers[0].peer_credentials = (struct ucred){0, UINT32_MAX, UINT32_MAX};
+    assert(!unix_socket_option(&peers[0], false, SOL_SOCKET, SO_PEERCRED,
+                              (uintptr_t)&peer, (uintptr_t)&size));
+    assert(!peer.pid && peer.uid == UINT32_MAX && peer.gid == UINT32_MAX);
+
+    netlink_credentials_fixture = true;
+    struct task_file netlink = {.kind = TASK_FILE_KIND_NETLINK};
+    for (unsigned capacity = 0; capacity <= CMSG_SPACE(sizeof(struct ucred)); capacity += 4) {
+        char byte;
+        unsigned char control[CMSG_SPACE(sizeof(struct ucred))] = {0};
+        struct iovec vector = {&byte, 1};
+        struct msghdr message = {.msg_iov = &vector, .msg_iovlen = 1,
+            .msg_control = control, .msg_controllen = capacity};
+        struct socket_message_result result = {0};
+        assert(inet_message(&netlink, (uintptr_t)&message, message, MSG_PEEK, true, 1, &result) == 1);
+        assert(byte == 'n' && !!(result.flags & MSG_CTRUNC) == (capacity < CMSG_LEN(sizeof(struct ucred))));
+        if (capacity >= CMSG_LEN(0)) {
+            struct ucred expected = {41, 2, 3};
+            unsigned copied = capacity - CMSG_LEN(0);
+            if (copied > sizeof(expected)) copied = sizeof(expected);
+            assert(!memcmp(CMSG_DATA((struct cmsghdr *)(void *)control), &expected, copied));
+        }
+    }
+    netlink_credentials_fixture = false;
+    current.user_ns = NULL;
+    user_namespace_put(ns);
+    assert(!allocations);
+    puts("PASS namespace socket credentials: input authority, overflow, PEEK snapshots, peer and netlink copyout");
+}
+
+/** @brief Check combined netlink control output and pre-consumption faults. */
+static void check_netlink_packet_info(void)
+{
+    struct task_file file = {.kind = TASK_FILE_KIND_NETLINK};
+    netlink_pktinfo_fixture = true;
+    for (unsigned passcred = 0; passcred < 2; ++passcred) {
+        netlink_credentials_fixture = passcred;
+        for (unsigned capacity = 0; capacity <= 64; ++capacity) {
+            unsigned char control[64] __attribute__((aligned(8)));
+            memset(control, 0xa5, sizeof(control));
+            char byte = 0;
+            struct iovec vector = {&byte, 1};
+            struct sockaddr_nl source = {0};
+            struct msghdr message = {.msg_iov = &vector, .msg_iovlen = 1,
+                .msg_control = control, .msg_controllen = capacity,
+                .msg_name = capacity & 1 ? &source : NULL, .msg_namelen = sizeof(source)};
+            struct socket_message_result result = {0};
+            assert(inet_message(&file, (uintptr_t)&message, message, MSG_PEEK, true, 1, &result) == 1);
+            assert(byte == 'n');
+            assert(!!(result.flags & MSG_CTRUNC) == (capacity < (passcred ? 52u : 20u)));
+            unsigned used = 0;
+            if (capacity >= CMSG_LEN(0)) {
+                struct cmsghdr *header = (void *)control;
+                unsigned copied = capacity - CMSG_LEN(0);
+                if (copied > sizeof(struct nl_pktinfo)) copied = sizeof(struct nl_pktinfo);
+                assert(header->cmsg_level == SOL_NETLINK && header->cmsg_type == NETLINK_PKTINFO);
+                assert(header->cmsg_len == CMSG_LEN(copied));
+                const struct nl_pktinfo expected = {.group = 11};
+                assert(!memcmp(CMSG_DATA(header), &expected, copied));
+                used = CMSG_SPACE(copied) < capacity ? CMSG_SPACE(copied) : capacity;
+            }
+            if (passcred && capacity - used >= CMSG_LEN(0)) {
+                struct cmsghdr *header = (void *)(control + used);
+                unsigned copied = capacity - used - CMSG_LEN(0);
+                if (copied > sizeof(struct ucred)) copied = sizeof(struct ucred);
+                assert(header->cmsg_level == SOL_SOCKET && header->cmsg_type == SCM_CREDENTIALS);
+                assert(header->cmsg_len == CMSG_LEN(copied));
+                assert(!memcmp(CMSG_DATA(header), &netlink_sender, copied));
+                used += CMSG_SPACE(copied) < capacity - used ? CMSG_SPACE(copied) : capacity - used;
+            }
+            assert(message.msg_controllen == used);
+            if (capacity & 1) assert(source.nl_family == AF_NETLINK && source.nl_groups == RTMGRP_IPV6_ROUTE);
+            for (unsigned i = capacity; i < sizeof(control); ++i) assert(control[i] == 0xa5);
+        }
+    }
+#ifndef CONFIG_SWAP
+    char byte = 0;
+    struct iovec vector = {&byte, 1};
+    unsigned char control[64];
+    struct msghdr message = {.msg_iov = &vector, .msg_iovlen = 1,
+        .msg_control = control, .msg_controllen = sizeof(control)};
+    struct socket_message_result result = {0};
+    unsigned received = netlink_receive_calls;
+    readonly = (uintptr_t)control;
+    assert(inet_message(&file, (uintptr_t)&message, message, MSG_PEEK, true, 1, &result) == -LINUX_EFAULT);
+    assert(netlink_receive_calls == received && !byte);
+    readonly = 0;
+#endif
+    netlink_credentials_fixture = netlink_pktinfo_fixture = false;
+    assert(!allocations);
+    puts("PASS netlink packet info: group indices, optional source, credentials, truncation and output faults");
+}
+
+/** @brief Keep interface ioctl dispatch in the socket's retained creating scope. */
+static void check_interface_ioctl_scope(void)
+{
+    assert(!allocations);
+    struct net_namespace *creating, *receiving;
+    assert(!net_namespace_create(NULL, &creating));
+    assert(!net_namespace_create(NULL, &receiving));
+    peers[0].net_ns = net_namespace_get(creating);
+    net_namespace_put(creating);
+    current.net_ns = receiving;
+    struct ifreq request = {0};
+    for (unsigned i = 0; i < 2; ++i) {
+        interface_ioctl_scope = i ? NULL : creating;
+        interface_ioctl_request = SIOCGIFINDEX;
+        interface_ioctl_address = (uintptr_t)&request;
+        interface_ioctl_expected = true;
+        assert(task_socket_ioctl(&endpoints[i], SIOCGIFINDEX, (uintptr_t)&request) ==
+               -LINUX_EOPNOTSUPP);
+        assert(!interface_ioctl_expected);
+    }
+    net_namespace_put(peers[0].net_ns);
+    peers[0].net_ns = NULL;
+    current.net_ns = NULL;
+    net_namespace_put(receiving);
+    interface_ioctl_scope = NULL;
+    assert(!allocations);
+    puts("PASS UNIX interface ioctl dispatch: moved caller and retained socket network scope");
+}
+
+/** @brief Check socket identity and the Linux-width copyout contract. */
+static void check_socket_cookie(void)
+{
+    uint64_t values[2] = {0, UINT64_MAX};
+    socklen_t size = sizeof(values[0]) - 1;
+    assert(socket_cookie_out(&current, &endpoints[0], (uintptr_t)values,
+                             (uintptr_t)&size) == -LINUX_EINVAL);
+    assert(!endpoints[0].socket_cookie && !values[0]);
+    size = sizeof(values);
+    assert(socket_cookie_out(&current, &endpoints[0], 0,
+                             (uintptr_t)&size) == -LINUX_EFAULT);
+    assert(!endpoints[0].socket_cookie && size == sizeof(values));
+    assert(!socket_cookie_out(&current, &endpoints[0], (uintptr_t)values,
+                              (uintptr_t)&size));
+    assert(size == sizeof(values[0]) && values[0] && values[1] == UINT64_MAX);
+    assert(!socket_cookie_out(&current, &endpoints[0], (uintptr_t)&values[1],
+                              (uintptr_t)&size));
+    assert(values[0] == values[1]);
+    assert(!socket_cookie_out(&current, &endpoints[1], (uintptr_t)&values[1],
+                              (uintptr_t)&size));
+    assert(values[1] && values[0] != values[1]);
+}
+
 int main(void)
 {
     current.kind = TASK_KIND_USER;
@@ -128,6 +613,9 @@ int main(void)
         endpoints[i] = (struct task_file){.used = 1, .references = 1, .aux = i + 1,
             .flags = TASK_FILE_FLAG_SOCKET | TASK_FILE_FLAG_SOCKET_UNIX | RELIEFOS_O_RDWR};
     }
+    check_interface_ioctl_scope();
+    check_unix_reuseaddr();
+    check_unix_timestamps();
     /* Linux imports the outgoing header before blocking. A changed user
      * msg_name must not redirect or fault the already suspended send. */
     char snapshot_data[]="pin",snapshot_received[4]={0};
@@ -298,6 +786,10 @@ int main(void)
         assert(unix_message_rights(&current, &m, &held, &credential, &explicit) == credential_cases[i].error);
         assert(!held && !allocations);
     }
+    check_socket_cookie();
+    check_unix_stream_outq();
+    check_namespace_credentials();
+    check_netlink_packet_info();
     puts("PASS actual Unix mmsg: packet boundaries, WAITFORONE, blocking resume, length faults, SCM_RIGHTS references/CLOEXEC");
     return 0;
 }

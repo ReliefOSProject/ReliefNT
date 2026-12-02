@@ -1,32 +1,45 @@
 /* Native JBD2 ordered metadata transactions. Disk fields are big endian.
- * Fixed memory: 32 before/after block images per mounted journal plus a
- * bounded revoke table. Recovery streams the ring three times; overflow of
+ * One bounded group of after-images and a per-operation undo log per mount.
+ * Recovery keeps a bounded revoke table. Recovery streams the ring three times; overflow of
  * the revoke table uses a bounded-memory rescan instead of dropping revokes.
  * All entry points require the storage execution lock (never a device lock).
  * Sources: Linux fs/jbd2/{journal,commit,recovery}.c, include/linux/jbd2.h. */
 #include "../../block/core/storage_internal.h"
+#include <reliefnt/time.h>
 #define EJ_MAGIC 0xc03b3998u
 #define EJ_CSUM2 8u
 #define EJ_CSUM3 16u
 #define EJ_REVOKES 512u
+#define EJ_BATCH_BLOCKS 8u
+#define EJ_GROUP_IMAGES 128u
+#define EJ_COMMIT_AGE (5u * RELIEFNT_TICK_HZ)
+
+/* CPU-only staging; the storage execution lock serializes all journal I/O. */
+static uint8_t ej_payload[EJ_BATCH_BLOCKS * EXT4_MAX_BLOCK_SIZE];
 
 struct ext4_journal_image {
     uint64_t block;
     bool dirty;
-    uint8_t before[EXT4_MAX_BLOCK_SIZE], after[EXT4_MAX_BLOCK_SIZE];
+    uint8_t after[EXT4_MAX_BLOCK_SIZE];
+};
+struct ext4_journal_edit {
+    uint32_t slot;
+    uint8_t before[EXT4_MAX_BLOCK_SIZE];
 };
 struct ext4_journal_revoke { uint64_t block; uint32_t sequence; bool valid; };
 struct ext4_journal_scan { uint8_t descriptor[EXT4_MAX_BLOCK_SIZE], data[EXT4_MAX_BLOCK_SIZE]; };
 struct storage_ext4_journal {
     struct ext4_inode_view inode;
     uint32_t first, maxlen, sequence, start, head, compat, incompat, seed;
-    uint32_t count, credits, active;
+    uint32_t count, base, edits, capacity, credits, active;
+    uint64_t started;
     int error;
-    bool committed, revoke_overflow;
+    bool committed, ordered, revoke_overflow;
     uint8_t uuid[16];
     struct storage_ext4_super_view before_super;
     uint64_t before_goal, before_window;
-    struct ext4_journal_image images[EXT4_JOURNAL_CREDITS];
+    struct ext4_journal_image images[EJ_GROUP_IMAGES];
+    struct ext4_journal_edit undo[EXT4_JOURNAL_CREDITS];
     struct ext4_journal_revoke revokes[EJ_REVOKES];
     struct ext4_journal_scan scan, fallback;
 };
@@ -56,26 +69,81 @@ static uint32_t ej_zero_csum(uint32_t seed, uint8_t *raw, uint32_t n, uint32_t o
     uint32_t saved=ej_be32(raw+off); ej_put32(raw+off,0);
     uint32_t crc=storage_ext4_crc32c(seed,raw,n); ej_put32(raw+off,saved); return crc;
 }
-static int ej_io(struct storage_volume *v,uint64_t block,void *data,bool write)
+/**
+ * @brief Transfer a validated contiguous journal or home-block range.
+ * @param v Mounted ext volume under storage execution ownership.
+ * @param block First filesystem block. @param count Nonzero number of blocks.
+ * @param data Caller buffer covering count filesystem blocks.
+ * @param write True to write, false to read.
+ * @return Zero or negative bounds/transport errno. The transport owns DMA.
+ */
+static int ej_io(struct storage_volume *v,uint64_t block,uint32_t count,void *data,bool write)
 {
     uint32_t sectors=v->ext4.block_size/SECTOR_SIZE;
-    if (!sectors || block>=v->ext4.blocks_count || block>UINT64_MAX/sectors)
+    if (!sectors || !count || block>=v->ext4.blocks_count ||
+        count>v->ext4.blocks_count-block || block>UINT64_MAX/sectors ||
+        count>UINT32_MAX/sectors)
         return -RELIEFOS_EIO;
     uint64_t offset=block*sectors;
-    if (offset>v->ext_sector_count || sectors>v->ext_sector_count-offset ||
+    uint32_t transfer=count*sectors;
+    if (offset>v->ext_sector_count || transfer>v->ext_sector_count-offset ||
         v->ext_start_lba>UINT64_MAX-offset) return -RELIEFOS_EIO;
-    return write ? storage_write_device(v,v->ext_start_lba+offset,sectors,data) :
-                   storage_read_device(v,v->ext_start_lba+offset,sectors,data);
+    return write ? storage_write_device(v,v->ext_start_lba+offset,transfer,data) :
+                   storage_read_device(v,v->ext_start_lba+offset,transfer,data);
 }
+
+/**
+ * @brief Resolve a log slot to the journal inode's valid on-disk block run.
+ * @param v Live ext-family volume with an open journal.
+ * @param logical Journal block index, including zero for the journal superblock.
+ * @param map Required destination for the mapped physical run.
+ * @return Zero or negative mapping/format errno; holes and unwritten runs fail.
+ */
+static int ej_log_map(struct storage_volume *v,uint32_t logical,struct storage_ext4_map_result *map)
+{
+    struct storage_ext4_journal *j=v->ext4.journal;
+    if ((uint64_t)logical*v->ext4.block_size>=j->inode.size) return -RELIEFOS_EIO;
+    int ret=storage_ext4_map_block(v,v->ext4.super_view.journal_inum,&j->inode,logical,false,map);
+    if (ret<0) return ret;
+    return (map->hole || map->unwritten || !map->length) ? -RELIEFOS_EIO : 0;
+}
+
+/**
+ * @brief Transfer a single mapped journal block without touching home metadata.
+ * @param v Live ext-family volume under storage execution ownership.
+ * @param logical Journal inode block index. @param data One filesystem block.
+ * @param write True to write, false to read.
+ * @return Zero or negative mapping/device errno.
+ */
 static int ej_log_io(struct storage_volume *v,uint32_t logical,void *data,bool write)
 {
     struct storage_ext4_map_result map;
-    struct storage_ext4_journal *j=v->ext4.journal;
-    if ((uint64_t)logical*v->ext4.block_size>=j->inode.size) return -RELIEFOS_EIO;
-    int ret=storage_ext4_map_block(v,v->ext4.super_view.journal_inum,&j->inode,logical,false,&map);
-    if (ret<0) return ret;
-    if (map.hole || map.unwritten) return -RELIEFOS_EIO;
-    return ej_io(v,map.physical,data,write);
+    int ret=ej_log_map(v,logical,&map);
+    return ret<0 ? ret : ej_io(v,map.physical,1,data,write);
+}
+
+/**
+ * @brief Write staged log payload, splitting at extents and the ring boundary.
+ * @param v Live ext-family volume under storage execution ownership.
+ * @param pos Journal ring cursor, advanced after every successful submission.
+ * @param count Number of prepared contiguous blocks in ej_payload.
+ * @return Zero or negative mapping/device errno. The caller orders the payload
+ * before its separate commit record; failed runs never publish that record.
+ */
+static int ej_write_payload(struct storage_volume *v,uint32_t *pos,uint32_t count)
+{
+    const struct storage_ext4_journal *j=v->ext4.journal;
+    for (uint32_t done=0;done<count;) {
+        struct storage_ext4_map_result map;
+        int ret=ej_log_map(v,*pos,&map); if (ret<0) return ret;
+        uint32_t run=count-done, tail=j->maxlen-*pos;
+        if (run>map.length) run=map.length;
+        if (run>tail) run=tail;
+        ret=ej_io(v,map.physical,run,ej_payload+(size_t)done*v->ext4.block_size,true);
+        if (ret<0) return ret;
+        done+=run; *pos=run==tail ? j->first : *pos+run;
+    }
+    return 0;
 }
 static bool ej_target_ok(struct storage_volume *v,uint64_t block)
 {
@@ -103,10 +171,18 @@ static int ej_super_write(struct storage_volume *v,uint32_t start,uint32_t seque
 static void ej_recover_flag_bytes(struct storage_volume *v,uint8_t *sb,bool recover)
 {
     uint32_t features=ext4_get_le32(sb+96);
-    features=recover ? features|4u : features&~4u; ext4_put_le32(sb+96,features);
+    const uint32_t bit=EXT4_FEATURE_INCOMPAT_RECOVER;
+    features=recover ? features|bit : features&~bit; ext4_put_le32(sb+96,features);
     if (v->ext4.super_view.feature_ro_compat & EXT4_FEATURE_RO_COMPAT_METADATA_CSUM)
         (void)storage_ext4_update_super_checksum(sb,1024);
 }
+/**
+ * @brief Persist a transition of the filesystem's journal recovery flag.
+ * @param v Live ext-family volume with an open journal and execution ownership.
+ * @param recover True before the first log publication, false only with no live log.
+ * @return Zero or the device read, write or flush error.
+ * Invalidate only cached blocks overlapping the changed on-disk superblock.
+ */
 static int ej_recover_flag(struct storage_volume *v,bool recover)
 {
     uint8_t *raw=v->ext4.journal->scan.data;
@@ -114,9 +190,10 @@ static int ej_recover_flag(struct storage_volume *v,bool recover)
     ej_recover_flag_bytes(v,raw,recover);
     ret=storage_write_device(v,v->ext_start_lba+2,2,raw);
     if (!ret) {
-        if (recover) v->ext4.super_view.feature_incompat|=4;
-        else v->ext4.super_view.feature_incompat&=~4u;
+        if (recover) v->ext4.super_view.feature_incompat|=EXT4_FEATURE_INCOMPAT_RECOVER;
+        else v->ext4.super_view.feature_incompat&=~EXT4_FEATURE_INCOMPAT_RECOVER;
         ret=storage_ext4_device_flush(v);
+        if (!ret) storage_ext4_cache_invalidate_write(v,NULL,v->ext_start_lba+2,2);
     }
     return ret;
 }
@@ -165,6 +242,12 @@ int storage_ext4_journal_open(struct storage_volume *v)
     if (type==4 && !ej_equal(j->uuid,v->ext4.super_view.uuid,16)) {
         ret=-RELIEFOS_EOPNOTSUPP; goto fail;
     }
+    uint32_t room=j->maxlen-j->first;
+    uint32_t tags=(v->ext4.block_size-12-16-(ej_csum(j)?4:0))/ej_tag_size(j);
+    /* One descriptor plus its payload and commit, with a ring slot unused. */
+    j->capacity=room>3 ? room-3 : 0;
+    if (j->capacity>tags) j->capacity=tags;
+    if (j->capacity>EJ_GROUP_IMAGES) j->capacity=EJ_GROUP_IMAGES;
     j->seed=storage_ext4_crc32c(~0u,j->uuid,16);
     if (j->head<j->first || j->head>=j->maxlen) j->head=j->first;
     return 0;
@@ -178,51 +261,101 @@ void storage_ext4_journal_close(struct storage_volume *v)
     storage_ext4_cache_invalidate(v);
     kernel_free(v->ext4.journal); v->ext4.journal=NULL;
 }
+/**
+ * @brief Find a block image in the running or committed group.
+ * @param j Borrowed journal under execution ownership.
+ * @param block Filesystem block number.
+ * @return Image index, or the current count if absent.
+ */
+static uint32_t ej_image_slot(const struct storage_ext4_journal *j,uint64_t block)
+{
+    for (uint32_t i=0;i<j->count;i++)
+        if (j->images[i].block==block) return i;
+    return j->count;
+}
+
+/** @copydoc storage_ext4_journal_owns */
 bool storage_ext4_journal_owns(const struct storage_volume *v,uint64_t block)
 {
-    if (!v || !v->ext4.journal) return false;
-    for (uint32_t i=0;i<v->ext4.journal->count;i++)
-        if (v->ext4.journal->images[i].block==block) return true;
-    return false;
+    const struct storage_ext4_journal *j=v ? v->ext4.journal : NULL;
+    return j && ej_image_slot(j,block)<j->count;
 }
+
+/** @copydoc storage_ext4_journal_read */
+bool storage_ext4_journal_read(const struct storage_volume *v,uint64_t block,void *out)
+{
+    const struct storage_ext4_journal *j=v->ext4.journal;
+    if (!j) return false;
+    uint32_t slot=ej_image_slot(j,block);
+    if (slot==j->count) return false;
+    storage_memcpy(out,j->images[slot].after,v->ext4.block_size);
+    return true;
+}
+
+/** @copydoc storage_ext4_journal_capture */
 int storage_ext4_journal_capture(struct storage_volume *v,uint64_t block,const uint8_t *data)
 {
-    /* New mutations are gated by journal_start. An operation already in
-     * flight may still need non-journaled compensation after latching fs_error. */
     if (v->read_only_reason) return -RELIEFOS_EROFS;
     struct storage_ext4_journal *j=v->ext4.journal;
     if (!j) return (v->ext4.super_view.feature_compat&EXT4_FEATURE_COMPAT_HAS_JOURNAL) ? -RELIEFOS_EROFS : 0;
     if (!j->active || j->committed || j->error) return -RELIEFOS_EROFS;
-    if (storage_ext4_journal_owns(v,block)) return 0;
-    if (j->count>=j->credits || j->count>=EXT4_JOURNAL_CREDITS)
+    uint32_t slot=ej_image_slot(j,block);
+    for (uint32_t i=0;i<j->edits;i++)
+        if (j->undo[i].slot==slot && slot<j->count) return 0;
+    if (j->edits>=j->credits || (slot==j->count && slot>=j->capacity))
         return j->error=-RELIEFOS_ENOSPC;
-    if (!ej_target_ok(v,block)) return j->error=-RELIEFOS_EIO;
-    struct ext4_journal_image *image=&j->images[j->count++];
-    image->block=block; image->dirty=false;
-    storage_memcpy(image->before,data,v->ext4.block_size);
-    storage_memcpy(image->after,data,v->ext4.block_size);
+    struct ext4_journal_image *image=&j->images[slot];
+    if (slot==j->count) {
+        if (!ej_target_ok(v,block)) return j->error=-RELIEFOS_EIO;
+        ++j->count; image->block=block; image->dirty=false;
+        storage_memcpy(image->after,data,v->ext4.block_size);
+    }
+    struct ext4_journal_edit *edit=&j->undo[j->edits++];
+    edit->slot=slot;
+    if (slot<j->base) storage_memcpy(edit->before,image->after,v->ext4.block_size);
     return 0;
 }
+
+/** @copydoc storage_ext4_journal_publish */
 int storage_ext4_journal_publish(struct storage_volume *v,uint64_t block,const uint8_t *data)
 {
     struct storage_ext4_journal *j=v->ext4.journal;
     if (!j) return 0;
-    for (uint32_t i=0;i<j->count;i++) if (j->images[i].block==block) {
-        storage_memcpy(j->images[i].after,data,v->ext4.block_size); j->images[i].dirty=true; return 0;
-    }
+    if (!j->active || j->error) return j->error ? j->error : -RELIEFOS_EROFS;
+    uint32_t slot=ej_image_slot(j,block);
+    for (uint32_t i=0;i<j->edits;i++)
+        if (j->undo[i].slot==slot && slot<j->count) {
+            struct ext4_journal_image *image=&j->images[slot];
+            storage_memcpy(image->after,data,v->ext4.block_size); image->dirty=true;
+            return 0;
+        }
     return j->error=-RELIEFOS_EIO;
 }
+
+/** @brief Retire committed log contents without clearing recovery state. */
+static int ej_checkpoint(struct storage_volume *v);
+
 /**
- * @brief Admit a non-replayable metadata transaction and finish prior journal work.
- * @param v Borrowed live ext-family instance under storage execution ownership.
- * @param credits Positive maximum block-image count, bounded by journal capacity.
- * @param h Required caller-owned handle, empty on validation/admission failure.
- * @return Zero with an active handle requiring stop, or negative validation,
- * readonly, recovery, commit/checkpoint or I/O error. No module/graph lock may
- * span this call. Admission latches storage mutation before any old-journal
- * read or write: a resumable read must not be mistaken for journal corruption.
- * The latch stays set on failure; native metadata is not replayed after yield.
+ * @brief Commit and checkpoint a bounded group without clearing RECOVER.
+ * @param v Ext volume under synchronous storage execution ownership.
+ * @return Zero or journal/transport errno.
  */
+static int ej_finish_group(struct storage_volume *v)
+{
+    int ret=storage_ext4_journal_commit(v,true);
+    return ret<0 ? ret : ej_checkpoint(v);
+}
+
+/** @copydoc storage_ext4_journal_writeback */
+int storage_ext4_journal_writeback(struct storage_volume *v,uint64_t now)
+{
+    struct storage_ext4_journal *j=v->ext4.journal;
+    if (!j || !j->count || j->active || j->error || v->ext4.fs_error || v->read_only_reason ||
+        now-j->started<EJ_COMMIT_AGE) return 0;
+    return ej_finish_group(v);
+}
+
+/** @copydoc storage_ext4_journal_start */
 int storage_ext4_journal_start(struct storage_volume *v,uint32_t credits,struct storage_ext4_handle *h)
 {
     if (!v || !h || !credits || credits>EXT4_JOURNAL_CREDITS) return -RELIEFOS_EINVAL;
@@ -234,10 +367,16 @@ int storage_ext4_journal_start(struct storage_volume *v,uint32_t credits,struct 
     storage_begin_mutation();
     if (j) {
         if (!j->active) {
-            int ret=storage_ext4_journal_commit(v,true); if (ret<0) return ret;
-            ret=storage_ext4_journal_checkpoint(v); if (ret<0) return ret;
+            /* A nested helper may raise the outer credit limit; reserve for
+             * it now so we never run out of group space halfway through an op. */
+            if (j->count && (j->ordered || j->committed ||
+                j->capacity-j->count<EXT4_JOURNAL_CREDITS ||
+                time_ticks()-j->started>=EJ_COMMIT_AGE)) {
+                int ret=ej_finish_group(v); if (ret<0) return ret;
+            }
             j->before_super=v->ext4.super_view; j->before_goal=v->ext4.next_goal_block;
             j->before_window=v->ext4.reserved_window_end; j->credits=credits; j->error=0;
+            j->base=j->count; j->edits=0;
         } else if (credits>j->credits) {
             j->credits=credits;
         }
@@ -255,6 +394,7 @@ int storage_ext4_journal_dirty(struct storage_ext4_handle *h,uint64_t block)
 }
 void storage_ext4_journal_abort(struct storage_ext4_handle *h,int error)
 { if (h && h->active && h->volume->ext4.journal) h->volume->ext4.journal->error=error<0 ? error : -RELIEFOS_EIO; }
+/** @copydoc storage_ext4_journal_stop */
 int storage_ext4_journal_stop(struct storage_ext4_handle *h)
 {
     if (!h || !h->active) return -RELIEFOS_EINVAL;
@@ -262,13 +402,43 @@ int storage_ext4_journal_stop(struct storage_ext4_handle *h)
     struct storage_volume *v=h->volume; struct storage_ext4_journal *j=v->ext4.journal;
     if (!j) return 0;
     --j->active; int ret=j->error;
-    if (!j->active && ret) {
-        for (uint32_t i=0;i<j->count;i++) storage_ext4_cache_finish(v,j->images[i].block,j->images[i].before);
+    if (j->active) return ret;
+    if (ret) {
+        /* The group's previous after-images remain authoritative even if
+         * the failing operation touched a previously published block. */
+        for (uint32_t i=0;i<j->edits;i++) {
+            const struct ext4_journal_edit *edit=&j->undo[i];
+            if (edit->slot<j->base)
+                storage_memcpy(j->images[edit->slot].after,edit->before,v->ext4.block_size);
+        }
+        j->count=j->base; j->error=0;
         v->ext4.super_view=j->before_super; v->ext4.next_goal_block=j->before_goal;
         v->ext4.reserved_window_end=j->before_window;
         storage_ext4_invalidate_groups(v); storage_ext4_cache_invalidate(v);
-        j->count=0; j->error=0;
+    } else {
+        /* The group, not the shared cache, owns completed dirty images.
+         * Unpin every edit so unrelated reads and mounts can evict it. */
+        for (uint32_t i=0;i<j->edits;i++) {
+            const struct ext4_journal_image *image=&j->images[j->undo[i].slot];
+            storage_ext4_cache_finish(v,image->block,image->after);
+        }
+        uint32_t next=j->base;
+        for (uint32_t i=j->base;i<j->count;i++) {
+            const struct ext4_journal_image *image=&j->images[i];
+            if (!image->dirty) continue;
+            if (next!=i) {
+                j->images[next].block=image->block;
+                j->images[next].dirty=true;
+                storage_memcpy(j->images[next].after,image->after,v->ext4.block_size);
+            }
+            ++next;
+        }
+        if (!j->base && next) j->started=time_ticks();
+        j->count=next;
+        j->ordered|=v->ext4.order_on_stop || v->ext4.journal_free_count!=0;
     }
+    v->ext4.order_on_stop=false; v->ext4.journal_free_count=0;
+    if (!ret && (v->mount_flags&(MS_SYNCHRONOUS|MS_DIRSYNC))) ret=ej_finish_group(v);
     return ret;
 }
 
@@ -277,34 +447,40 @@ static void ej_header(uint8_t *raw,uint32_t type,uint32_t seq)
 static uint32_t ej_data_csum(struct storage_ext4_journal *j,uint32_t seq,const uint8_t *raw,uint32_t bs)
 { uint8_t word[4]; ej_put32(word,seq); return storage_ext4_crc32c(storage_ext4_crc32c(j->seed,word,4),raw,bs); }
 
+/**
+ * @brief Durably commit one ordered-data metadata transaction to the journal.
+ * @param v Live ext-family volume under storage execution ownership.
+ * @param wait Retained interface flag; sector completion is always synchronous.
+ * @return Zero or a state, capacity or device error; no home metadata is
+ * written here. Publish the recovery flag before the first active log, then
+ * order file data, journal start and log payload before the commit record.
+ */
 int storage_ext4_journal_commit(struct storage_volume *v,bool wait)
 {
     (void)wait; /* This backend has synchronous sector completion. */
     if (!v) return -RELIEFOS_EINVAL;
     struct storage_ext4_journal *j=v->ext4.journal;
-    if (!j || !j->count || j->committed) return 0;
+    if (!j) return 0;
     if (j->active) return -RELIEFOS_EBUSY;
+    if (!j->count || j->committed) return 0;
     if (j->error || v->ext4.fs_error || v->read_only_reason) return -RELIEFOS_EROFS;
-    uint32_t bs=v->ext4.block_size, tags=0;
-    for (uint32_t i=0;i<j->count;i++) if (j->images[i].dirty) ++tags;
-    if (!tags) {
-        for (uint32_t i=0;i<j->count;i++) storage_ext4_cache_finish(v,j->images[i].block,j->images[i].before);
-        j->count=0; return 0;
+    uint32_t bs=v->ext4.block_size, tags=j->count;
+    if (tags>j->capacity) return -RELIEFOS_ENOSPC;
+    /* Keep RECOVER set between transactions. A clean journal with RECOVER
+     * still set is recoverable; a live journal without it must not be exposed. */
+    int ret;
+    if (!(v->ext4.super_view.feature_incompat&EXT4_FEATURE_INCOMPAT_RECOVER)) {
+        ret=ej_recover_flag(v,true); if (ret<0) return ej_fail(v,ret);
     }
-    if (tags+2>=j->maxlen-j->first) return -RELIEFOS_ENOSPC;
-    /* Publish recovery requirement and journal start before any home metadata.
-     * The flush also orders caller data writes before the metadata transaction. */
-    int ret=ej_recover_flag(v,true); if (ret<0) return ej_fail(v,ret);
     j->start=j->head;
     ret=ej_super_write(v,j->start,j->sequence,j->head); if (ret<0) return ej_fail(v,ret);
-    ret=storage_ext4_device_flush(v); if (ret<0) return ej_fail(v,ret);
-    uint8_t *desc=j->scan.descriptor, *data=j->scan.data;
+    uint8_t *desc=ej_payload, *data=j->scan.data;
     storage_memzero(desc,bs); ej_header(desc,1,j->sequence);
     uint32_t at=12, nr=0, tag_size=ej_tag_size(j);
-    for (uint32_t i=0;i<j->count;i++) if (j->images[i].dirty) {
+    for (uint32_t i=0;i<j->count;i++) {
         struct ext4_journal_image *image=&j->images[i];
-        uint64_t sb_block=1024/bs;
-        if (image->block==sb_block) ej_recover_flag_bytes(v,image->after+1024%bs,true);
+        if (image->block==1024/bs) ej_recover_flag_bytes(v,image->after+1024%bs,true);
+        if (!image->dirty) continue;
         storage_memcpy(data,image->after,bs);
         uint32_t flags=nr ? 2 : 0;
         if (ej_be32(data)==EJ_MAGIC) { flags|=1; ej_put32(data,0); }
@@ -323,40 +499,83 @@ int storage_ext4_journal_commit(struct storage_volume *v,bool wait)
         if (nr==1) { storage_memcpy(desc+at,j->uuid,16); at+=16; }
     }
     if (ej_csum(j)) ej_put32(desc+bs-4,ej_zero_csum(j->seed,desc,bs,bs-4));
-    uint32_t crc=ej_crc32_be(~0u,desc,bs), pos=j->head;
-    ret=ej_log_io(v,pos,desc,true); if (ret<0) return ej_fail(v,ret); pos=ej_next(j,pos);
+    bool legacy_csum=j->compat&1;
+    uint32_t crc=legacy_csum ? ej_crc32_be(~0u,desc,bs) : ~0u;
+    uint32_t pos=j->head, buffered=1;
     for (uint32_t i=0;i<j->count;i++) if (j->images[i].dirty) {
-        storage_memcpy(data,j->images[i].after,bs);
-        if (ej_be32(data)==EJ_MAGIC) ej_put32(data,0);
-        crc=ej_crc32_be(crc,data,bs);
-        ret=ej_log_io(v,pos,data,true); if (ret<0) return ej_fail(v,ret); pos=ej_next(j,pos);
+        uint8_t *slot=ej_payload+(size_t)buffered*bs;
+        storage_memcpy(slot,j->images[i].after,bs);
+        if (ej_be32(slot)==EJ_MAGIC) ej_put32(slot,0);
+        if (legacy_csum) crc=ej_crc32_be(crc,slot,bs);
+        if (++buffered==EJ_BATCH_BLOCKS) {
+            ret=ej_write_payload(v,&pos,buffered); if (ret<0) return ej_fail(v,ret);
+            buffered=0;
+        }
     }
+    if (buffered) {
+        ret=ej_write_payload(v,&pos,buffered); if (ret<0) return ej_fail(v,ret);
+    }
+    /* The journal start, descriptor/payload and earlier file data must all
+     * reach disk before a matching commit record can be written. */
     ret=storage_ext4_device_flush(v); if (ret<0) return ej_fail(v,ret);
     storage_memzero(data,bs); ej_header(data,2,j->sequence);
     if (ej_csum(j)) ej_put32(data+16,ej_zero_csum(j->seed,data,bs,16));
-    else if (j->compat&1) { data[12]=1; data[13]=4; ej_put32(data+16,crc); }
+    else if (legacy_csum) { data[12]=1; data[13]=4; ej_put32(data+16,crc); }
     ret=ej_log_io(v,pos,data,true); if (ret<0) return ej_fail(v,ret);
     ret=storage_ext4_device_flush(v); if (ret<0) return ej_fail(v,ret);
     j->head=ej_next(j,pos); j->committed=true; ++v->ext4.journal_commits; return 0;
 }
-int storage_ext4_journal_checkpoint(struct storage_volume *v)
+/**
+ * @brief Write committed home metadata before durably retiring its log.
+ * @param v Live ext-family volume under storage execution ownership.
+ * @return Zero or the journal/transport error. Leaves RECOVER set so that the
+ * next transaction need not repeat the filesystem-superblock transition.
+ */
+static int ej_checkpoint(struct storage_volume *v)
 {
     if (!v) return -RELIEFOS_EINVAL;
     struct storage_ext4_journal *j=v->ext4.journal;
     if (!j || !j->committed) return 0;
     if (j->active || j->error) return -RELIEFOS_EBUSY;
-    for (uint32_t i=0;i<j->count;i++) if (j->images[i].dirty) {
-        int ret=ej_io(v,j->images[i].block,j->images[i].after,true);
+    uint32_t bs=v->ext4.block_size;
+    for (uint32_t i=0;i<j->count;) {
+        struct ext4_journal_image *image=&j->images[i++];
+        if (!image->dirty) continue;
+        uint32_t count=1;
+        while (i<j->count && count<EJ_BATCH_BLOCKS) {
+            const struct ext4_journal_image *next=&j->images[i];
+            if (!next->dirty || next->block<=image->block ||
+                next->block-image->block!=count) break;
+            storage_memcpy(ej_payload+(size_t)count*bs,next->after,bs);
+            ++count; ++i;
+        }
+        uint8_t *data=image->after;
+        if (count>1) {
+            storage_memcpy(ej_payload,data,bs);
+            data=ej_payload;
+        }
+        int ret=ej_io(v,image->block,count,data,true);
         if (ret<0) return ej_fail(v,ret);
     }
     int ret=storage_ext4_device_flush(v); if (ret<0) return ej_fail(v,ret);
     ret=ej_super_write(v,0,j->sequence+1,j->head); if (ret<0) return ej_fail(v,ret);
     ret=storage_ext4_device_flush(v); if (ret<0) return ej_fail(v,ret);
-    ret=ej_recover_flag(v,false); if (ret<0) return ej_fail(v,ret);
     for (uint32_t i=0;i<j->count;i++) storage_ext4_cache_finish(v,j->images[i].block,j->images[i].after);
-    /* The superblock cache must reflect the final clean recovery bit. */
-    storage_ext4_cache_invalidate(v);
-    ++j->sequence; j->start=0; j->count=0; j->committed=false; return 0;
+    ++j->sequence; j->start=0; j->count=0; j->committed=false; j->ordered=false; return 0;
+}
+
+/** @copydoc storage_ext4_journal_checkpoint */
+int storage_ext4_journal_checkpoint(struct storage_volume *v)
+{
+    int ret=ej_checkpoint(v);
+    if (ret<0) return ret;
+    struct storage_ext4_journal *j=v->ext4.journal;
+    if (!j || j->active || j->count || j->start || j->error ||
+        v->ext4.fs_error || v->read_only_reason ||
+        !(v->ext4.super_view.feature_incompat&EXT4_FEATURE_INCOMPAT_RECOVER))
+        return 0;
+    ret=ej_recover_flag(v,false);
+    return ret<0 ? ej_fail(v,ret) : 0;
 }
 
 enum ej_pass { EJ_SCAN, EJ_COLLECT, EJ_REPLAY, EJ_FIND_REVOKE };
@@ -423,7 +642,7 @@ static int ej_walk(struct storage_volume *v,struct ext4_journal_scan *w,enum ej_
                     ret=ej_revoked(v,target,seq,limit,&revoked); if (ret<0) return ret;
                     if (!revoked) {
                         if (flags&1) ej_put32(w->data,EJ_MAGIC);
-                        ret=ej_io(v,target,w->data,true); if (ret<0) return ret;
+                        ret=ej_io(v,target,1,w->data,true); if (ret<0) return ret;
                         ++v->ext4.journal_replays;
                     } else ++v->ext4.journal_revoke_hits;
                 }

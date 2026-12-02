@@ -101,6 +101,18 @@ struct task_timerfd {
     uint64_t expirations;
 };
 
+/** @brief Resolve an ioctl FD, then handle generic and owned provider requests.
+ * @param task Descriptor owner under syscall execution ownership.
+ * @param fd Normalized 32-bit Linux descriptor number.
+ * @param cmd Normalized 32-bit Linux request.
+ * @param argument Raw third argument, interpreted only by the selected handler.
+ * @param result Required output when the request is handled or rejected.
+ * @return True with a result, or false to continue to legacy device dispatch.
+ * O_PATH is rejected before generic requests, which precede provider ioctls.
+ */
+bool syscall_ioctl_front(struct task *task, uint32_t fd, uint32_t cmd,
+                        uint64_t argument, int64_t *result);
+
 /**
  * @brief One Linux epoll registration, keyed by descriptor and OFD identity.
  * @note An empty interest mask still observes unconditional POLLERR/POLLHUP.
@@ -113,6 +125,7 @@ struct task_epoll_entry {
     uint64_t data;
     uint32_t ready;
     uint64_t generation;
+    uint64_t write_generation;
     uint32_t active;
     uint32_t disabled;
     struct task_epoll_watch *watch;
@@ -661,6 +674,16 @@ void copy_text(char *dst, uint32_t cap, const char *src);
 
 void syscall_flock_release_owner(struct task_file *owner);
 
+/**
+ * @brief Apply an OFD-owned advisory lock to a regular file or opened device node.
+ * @param fd_arg Linux descriptor number, interpreted as an unsigned 32-bit value.
+ * @param operation Shared, exclusive or unlock operation with optional nonblocking mode.
+ * @return Zero, negative errno, or KERNEL_SYSCALL_BLOCKED on a lock conflict.
+ * @note Either device access mode permits either lock type. Device nodes require
+ * TASK_FILE_FLAG_DEV_NODE. O_PATH returns EBADF. Dup/fork share ownership until
+ * unlock or final description release. Caller holds execution ownership while
+ * using the existing lock table and retained device inode identity.
+ */
 int64_t syscall_flock(uint64_t fd_arg, uint32_t operation);
 
 /**
@@ -862,8 +885,22 @@ int64_t syscall_eventfd_create(uint64_t initial, uint32_t flags);
 
 void task_timerfd_update(struct task_timerfd *timer);
 
+/**
+ * @brief Create an independent REALTIME, MONOTONIC or BOOTTIME timer descriptor.
+ * @param clockid Linux clock used to interpret absolute deadlines.
+ * @param flags TFD_CLOEXEC and TFD_NONBLOCK descriptor options.
+ * @return New descriptor or negative validation, allocation or descriptor errno.
+ */
 int64_t syscall_timerfd_create(uint64_t clockid, uint32_t flags);
 
+/**
+ * @brief Arm or disarm a timer using a relative or selected-clock deadline.
+ * @param fd_arg Timer descriptor retained by the syscall entry when admitted.
+ * @param flags TFD_TIMER_ABSTIME and TFD_TIMER_CANCEL_ON_SET request bits.
+ * @param value_ptr User specification address; a zero it_value disarms the timer.
+ * @param old_ptr Optional user output address for the previous specification.
+ * @return Zero, negative errno or private page-in contention before mutation.
+ */
 int64_t syscall_timerfd_settime(uint64_t fd_arg, uint32_t flags,
                                        uint64_t value_ptr, uint64_t old_ptr);
 
@@ -1188,6 +1225,16 @@ int syscall_creation_mode(struct task *task,const struct vfs_path *parent,uint32
  */
 int64_t syscall_create_object(struct vfs_namespace *ns,struct task *task,int32_t dirfd,
                                 uint64_t pathname,uint32_t type,uint32_t mode,const char *target);
+/** @brief Create an mknod-compatible inode using the caller's held directory.
+ * @param ns Borrowed namespace. @param task Current task and credentials.
+ * @param dirfd Relative directory or AT_FDCWD. @param pathname User pathname.
+ * @param mode Linux inode type and requested permissions.
+ * @param device Encoded Linux device number, ignored for non-device types.
+ * @return Zero or negative errno. Character 0:0 permits unprivileged whiteout
+ * creation; other devices require CAP_MKNOD and normal parent authorization.
+ */
+int64_t syscall_mknod_object(struct vfs_namespace *ns,struct task *task,int32_t dirfd,
+                             uint64_t pathname,uint32_t mode,uint32_t device);
 
 /** @brief Check actual parent write/search and optional sticky target ownership.
  * @param task Borrowed caller with stable filesystem credentials.
@@ -1368,8 +1415,9 @@ int64_t syscall_fallocate_object(struct task *task,int32_t fd,uint32_t mode,uint
 int64_t syscall_sync_object(struct vfs_namespace *ns,struct task *task,uint64_t number,int32_t fd);
 /** @brief Implement mount operations in the one actual referenced namespace.
  * @param ns Borrowed live namespace under execution ownership, required.
- * @param task Calling task with actual root/cwd, required; CAP_SYS_ADMIN checked.
- * @param number Linux MOUNT or UMOUNT2 syscall number.
+ * @param task Calling task with actual root/cwd, required; graph operations
+ * require graph-owner CAP_SYS_ADMIN and backend changes require its owner.
+ * @param number Linux MOUNT, UMOUNT2 or filesystem-context syscall number.
  * @param a0 User source pathname/label, or UMOUNT2 target pathname.
  * @param a1 User MOUNT target pathname, or low-32-bit UMOUNT2 flags.
  * @param a2 User filesystem type, ignored for remount/move/unmount.
@@ -1379,9 +1427,40 @@ int64_t syscall_sync_object(struct vfs_namespace *ns,struct task *task,uint64_t 
  * Copied inputs and actual operands survive EAGAIN. Completed unmount sync
  * retires its own scoped lookup before busy checking, while a local path
  * protects the provider. No diagnostic path replay or lock across callbacks.
+ * Filesystem-context parameters use the writer's identity mapping, with
+ * capability admission deferred to CREATE or RECONFIGURE.
  */
 int64_t syscall_mount_control(struct vfs_namespace *ns,struct task *task,uint64_t number,
                                  uint64_t a0,uint64_t a1,uint64_t a2,uint64_t a3,uint64_t a4);
+
+/** @brief Copy mount options with caller-local identities converted to global IDs.
+ * @param task Borrowed writer with stable user namespace and credentials.
+ * @param owner Borrowed filesystem authority, NULL for initial scope.
+ * @param filesystem Required kernel filesystem name.
+ * @param options Copied kernel data, nullable, bounded by VFS_PATH_MAX.
+ * @param out Required owned-copy output; NULL when the input needs no conversion.
+ * @return Zero or negative EINVAL/ENOMEM. tmpfs IDs must also map in owner.
+ * Device filesystems and proc gid use the writer mapping. Failure changes no
+ * live policy and consumes no input. Caller frees a returned copy.
+ */
+int syscall_mount_options(const struct task *task,struct user_namespace *owner,
+                            const char *filesystem,const char *options,char **out);
+
+/** @brief Execute an admitted Linux filesystem-context or mount-fd operation.
+ * @param ns Retained caller namespace. @param task Authorized calling task.
+ * @param number Native syscall number. @param a0 First ABI argument.
+ * @param a1 Second ABI argument. @param a2 Third ABI argument.
+ * @param a3 Fourth ABI argument. @param a4 Fifth ABI argument.
+ * @return Descriptor, zero, negative errno or internal retry status.
+ */
+int64_t syscall_new_mount_control(struct vfs_namespace *ns,struct task *task,uint64_t number,
+                                  uint64_t a0,uint64_t a1,uint64_t a2,uint64_t a3,uint64_t a4);
+
+/** @brief Release the filesystem context owned by a final open-file description.
+ * @param context Owned context, nullable. Releases its retained filesystem root
+ * and captured filesystem user namespace after final descriptor teardown.
+ */
+void syscall_fs_context_release(void *context);
 
 /** @brief Open a pathname against the actual task root/cwd/dirfd objects.
  * @param ns Borrowed system namespace under execution ownership.
@@ -1504,12 +1583,25 @@ int64_t syscall_poll_impl(struct task *task, struct pollfd *fds,
                                  uint64_t generation);
 
 /**
+ * @brief Probe descriptor readiness without acknowledging provider events.
+ * @param task Calling task under the execution transaction.
+ * @param fds Validated in/out poll array; nullable when nfds is zero.
+ * @param nfds Number of entries.
+ * @param timeout_ms Linux poll timeout, narrowed to signed 32 bits.
+ * @param generation Readiness generation captured before scanning descriptors.
+ * @return Ready count, zero on timeout, negative errno or a blocked retry token.
+ */
+int64_t syscall_poll_probe(struct task *task, struct pollfd *fds,
+                           uint32_t nfds, int64_t timeout_ms,
+                           uint64_t generation);
+
+/**
  * @brief Test an epoll OFD for eligible events without consuming its state.
  * @param task Calling task used for the underlying readiness probes.
  * @param file Epoll open-file description to inspect.
  * @return True when an armed registration is ready, otherwise false.
- * @note Nested epoll registrations are unsupported; this reports only direct
- *       target readiness and preserves edge/one-shot state.
+ * @note Nested registrations are probed without advancing provider, edge or
+ *       one-shot state.
  */
 bool task_epoll_poll_ready(struct task *task, struct task_file *file);
 

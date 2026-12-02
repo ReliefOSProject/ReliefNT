@@ -114,7 +114,7 @@ void linux_stat_fd_type(struct linux_stat_abi *out, const struct task_file *file
     }
     /* The legacy SDK labels anonymous pipes as devices. Linux get_pipe_inode()
      * creates S_IFIFO | 0600; it must not look like a terminal to libc/sudo. */
-    if (file && (file->flags & TASK_FILE_FLAG_PIPE) && !file->inode) {
+    if (file && (file->flags & TASK_FILE_FLAG_PIPE) && !file->inode && !file->path_ref.mount) {
         out->st_mode = LINUX_S_IFIFO | 0600u;
         out->st_rdev = 0;
     }

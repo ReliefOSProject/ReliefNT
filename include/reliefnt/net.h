@@ -11,6 +11,7 @@
 #include <reliefnt/types.h>
 
 struct task;
+struct net_namespace;
 
 /**
  * @brief Probe and configure the network stack: load DNS policy, init the NIC, and try a DHCP lease.
@@ -85,7 +86,7 @@ int net_ntp_sync(struct reliefos_time_sync *request);
  */
 int net_http_get(struct reliefos_net_http_get *request);
 /**
- * @brief Allocate a TCP socket and return its internal network handle in request.
+ * @brief Allocate a TCP socket retaining the caller's current network namespace.
  * @param request Requested family/type/protocol and output handle/status.
  * @param owner_pid Owning process identifier.
  * @param owner_uid Owning user identifier used for connection visibility.
@@ -94,10 +95,12 @@ int net_http_get(struct reliefos_net_http_get *request);
 int net_socket_open(struct reliefos_net_socket_open *request, uint32_t owner_pid,
                     uint32_t owner_uid);
 /**
- * @brief Resolve and connect the requested TCP socket, updating endpoint fields.
+ * @brief Connect through the creation network, updating endpoint fields.
  * @param request Socket handle, hostname/address, port, and output status/endpoints.
  * @param owner_pid Required socket owner process identifier.
  * @return Zero when the request was processed; inspect request->status for the result.
+ * Legacy hostname resolution uses the initial network's global resolver policy.
+ * A noninitial endpoint accepts numeric IPv4 targets through this entry point.
  */
 int net_socket_connect(struct reliefos_net_socket_connect *request, uint32_t owner_pid);
 /**
@@ -154,10 +157,19 @@ short net_socket_poll_fd(int32_t handle, uint32_t owner_pid, short events);
  */
 void net_socket_pin_fd(int32_t handle);
 /**
- * @brief Release an AF_INET file-description reference and permit later collection.
+ * @brief Close a TCP description, releasing a closed endpoint without a peer immediately.
  * @param handle Internal socket handle.
+ * Bound-only endpoints and listeners release their ports, buffers and network on
+ * final description close. Peer-associated endpoints follow protocol collection.
  */
 void net_socket_release_fd(int32_t handle);
+/** @brief Borrow a live TCP endpoint's creation network under execution ownership.
+ * @param handle Internal socket handle held by the caller's open description.
+ * @return Borrowed namespace, or NULL for the initial network or an unknown handle.
+ * The caller retains the socket lifetime across use and performs authorization
+ * against this network's user owner. No reference is transferred.
+ */
+struct net_namespace *net_socket_namespace(int32_t handle);
 /**
  * @brief Park a blocking stream writer until transmit queue space is available.
  * @param handle Internal socket handle.
@@ -242,9 +254,20 @@ int net_socket_accept_peek(int32_t handle);
 /** @brief Transfer an established child from its listener to a newly allocated OFD.
  * @param handle Listener. @param child Child handle. @return Zero or errno. */
 int net_socket_accept_commit(int32_t handle,int32_t child);
+/** @brief Read or update IPv4 options on a TCP endpoint, including mapped IPv6.
+ * @param handle Execution-owned stable socket handle.
+ * @param set True to update, false to query.
+ * @param option Linux IP_TTL, IP_PKTINFO, IP_RECVTTL or IP_MTU_DISCOVER.
+ * @param value Required kernel integer input/output.
+ * @return Zero or negative errno. TTL -1 restores 64, PMTU modes range from 0 to 5.
+ * IPv4 options are independent of IPv6 options and inherited by passive children. */
+int net_socket_ipv4_option(int32_t handle, bool set, uint32_t option, int *value);
 /** @brief Get or update an implemented IPv6 stream option.
  * @param handle Socket. @param set True to update. @param option IPv6 option.
- * @param value Input/output integer. @return Zero or negative errno. */
+ * @param value Input/output integer. @return Zero or negative errno.
+ * IPV6_RECVPKTINFO and IPV6_RECVHOPLIMIT default to disabled, normalize nonzero
+ * setters to one on read, and are inherited by native and mapped passive children.
+ * These stored stream flags do not generate receive ancillary data. */
 int net_socket_ipv6_option(int32_t handle,bool set,uint32_t option,int *value);
 /** @brief Query whether a socket is accepting new connections.
  * @param handle Socket. @return One, zero, or negative errno. */
@@ -269,8 +292,9 @@ struct text_stream;
 void net_tcp6_error(const struct in6_addr *source,const struct in6_addr *destination,
                     uint16_t source_port,uint16_t destination_port,int error,uint32_t mtu);
 /** @brief Render the live native IPv6 TCP registry.
+ * @param ns Borrowed network, NULL for the initial network.
  * @param stream Caller-owned proc output. */
-void net_tcp6_proc_emit(struct text_stream *stream);
+void net_tcp6_proc_emit(struct net_namespace *ns, struct text_stream *stream);
 /**
  * @brief Shut down a TCP socket direction and queue a FIN after pending writes.
  * @param handle Internal socket handle.
@@ -302,8 +326,14 @@ void net_driver_detached(void);
  */
 void net_device_info(uint32_t *flags, uint64_t *mac_value, uint32_t *local_ip);
 
-/** @brief Execute a native Linux interface/route ioctl with checked user memory. */
-int net_interface_ioctl(uint32_t request, uint64_t address);
+/** @brief Execute a native Linux interface/route ioctl with checked user memory.
+ * @param ns Borrowed socket network scope, NULL for the initial network.
+ * @param request Native ioctl number. @param address User argument address.
+ * @return Zero, negative errno, or a user-memory prerequisite wait marker.
+ * Changes require CAP_NET_ADMIN in the network's user owner. The caller holds
+ * execution ownership and retains the namespace across user-memory retries.
+ */
+int net_interface_ioctl(struct net_namespace *ns, uint32_t request, uint64_t address);
 
 /** @brief Report whether the primary compatibility NIC is administratively up and ready. */
 bool net_interface_ready(void);
@@ -320,31 +350,62 @@ bool net_interface_present(void);
 bool net_interface_admin_up(void);
 
 /** @brief Transmit raw IPv4 with an optional bound output device.
+ * @param ns Borrowed network, NULL for the initial network. Hardware output
+ * requires the initial network and a physical route.
  * @param ifindex Bound device or zero for route selection. @param destination Peer IPv4.
  * @param source Bound source or zero. @param protocol IP protocol.
  * @param header_included Payload contains an IPv4 header. @param data Borrowed bytes.
  * @param length Byte count. @return Bytes accepted or negative Linux errno. */
-int net_ipv4_send_raw_on(uint32_t ifindex, uint32_t destination, uint32_t source,
+int net_ipv4_send_raw_on(struct net_namespace *ns, uint32_t ifindex, uint32_t destination, uint32_t source,
                           uint8_t protocol, bool header_included, const void *data, uint32_t length);
 /** @brief Transmit a UDP message through the selected interface and route.
+ * @param ns Borrowed network, NULL for the initial network. Hardware output
+ * requires the initial network and a physical route.
  * @param ifindex Bound output device or zero. @param source Optional bound source.
  * @param destination Peer IPv4. @param source_port Local port. @param destination_port Peer port.
  * @param data Borrowed payload. @param length Byte count. @return Zero or negative errno. */
-int net_ipv4_send_udp_on(uint32_t ifindex, uint32_t source, uint32_t destination,
+int net_ipv4_send_udp_on(struct net_namespace *ns, uint32_t ifindex, uint32_t source, uint32_t destination,
                           uint16_t source_port, uint16_t destination_port, const void *data, uint32_t length);
+/** @brief Transmit routed UDP with TOS zero and the selected IPv4 TTL and DF policy.
+ * @param ns Borrowed network. @param ifindex Bound device or zero.
+ * @param source Optional source. @param destination Peer address.
+ * @param source_port Local port. @param destination_port Peer port.
+ * @param data Borrowed payload. @param length Bytes. @param ttl IPv4 TTL.
+ * @param dont_fragment Set the IPv4 DF flag.
+ * @return Zero or negative errno. Caller holds network execution ownership.
+ */
+int net_ipv4_send_udp_options(struct net_namespace *ns, uint32_t ifindex, uint32_t source,
+                               uint32_t destination, uint16_t source_port, uint16_t destination_port,
+                               const void *data, uint32_t length, uint8_t ttl, bool dont_fragment);
+
+/** @brief Send routed IPv4 UDP with explicit TOS, TTL and fragmentation policy.
+ * @param ns Borrowed creating network. @param ifindex Bound device or zero.
+ * @param source Optional host-order source. @param destination Host-order peer.
+ * @param source_port Local port. @param destination_port Peer port.
+ * @param data Borrowed payload. @param length Payload bytes. @param ttl IPv4 TTL.
+ * @param dont_fragment Set the IPv4 DF flag. @param tos Full DSCP and ECN byte.
+ * @return Zero or negative errno. Source validation and route selection use ns.
+ * Caller holds network execution ownership and retains all pointer ownership.
+ */
+int net_ipv4_send_udp_options_tos(struct net_namespace *ns, uint32_t ifindex, uint32_t source,
+                                   uint32_t destination, uint16_t source_port, uint16_t destination_port,
+                                   const void *data, uint32_t length, uint8_t ttl, bool dont_fragment,
+                                   uint8_t tos);
 
 
-/** @brief Deliver a checked ICMPv6 error only to TCP state on the matching link.
+/** @brief Deliver a checked ICMPv6 error to TCP state in its network and link.
+ * @param ns Borrowed ingress network, NULL for the initial network.
  * @param ifindex Link or zero. @param source Local. @param destination Peer.
  * @param source_port Local port. @param destination_port Peer port.
  * @param error Positive errno. @param mtu Reported MTU. */
-void net_tcp6_error_on(uint32_t ifindex, const struct in6_addr *source,
+void net_tcp6_error_on(struct net_namespace *ns, uint32_t ifindex, const struct in6_addr *source,
                        const struct in6_addr *destination, uint16_t source_port,
                        uint16_t destination_port, int error, uint32_t mtu);
 
-/** @brief Read or update a TCP socket's SO_BINDTODEVICE interface.
+/** @brief Read or update a TCP socket's numeric bound interface.
  * @param handle Internal socket. @param set Update when true. @param index Input/output.
- * @return Zero or negative errno; caller validates privileges and user memory. */
+ * @return Zero or negative errno. Accepts absent devices. Caller validates
+ * privileges, name lookup and user memory. */
 int net_socket_bound_device(int32_t handle, bool set, uint32_t *index);
 
 #endif

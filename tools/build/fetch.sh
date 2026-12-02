@@ -60,13 +60,21 @@ digest_of() {
     sha256sum "$1" | cut -d' ' -f1
 }
 
+# Bound unsuccessful attempts so a dead endpoint cannot delay a fallback.
+download() {
+    curl --fail --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
+        --connect-timeout 10 --max-time 120 --speed-time 30 --speed-limit 1024 \
+        --retry 1 --retry-delay 1 \
+        --silent --show-error --output "$2" "$1"
+}
+
 wanted=$("$deps" --lock "$lock" --fetch-list)
 [ -n "$wanted" ] || die "the lock file lists nothing to download"
 
 TAB=$(printf '\t')
 missing=""
 mismatched=""
-while IFS=$TAB read -r id digest url name; do
+while IFS=$TAB read -r id digest url name fallback_url; do
     [ -n "$id" ] || continue
     if [ -n "$selected" ]; then
         case ",$selected," in
@@ -101,13 +109,14 @@ while IFS=$TAB read -r id digest url name; do
     partial="$cache/.$name.partial.$$"
     partials="$partials $partial"
     reliefos_log FETCH "$id"
-    # The standard proxy variables are inherited by curl, TLS validation stays
-    # on, and https is required because the lock file only carries https URLs.
-    if ! curl --fail --location --proto '=https' --tlsv1.2 \
-            --retry 3 --retry-delay 1 --silent --show-error \
-            --output "$partial" "$url"; then
+    if ! download "$url" "$partial"; then
         rm -f "$partial"
-        die "fetching $id from $url failed"
+        [ -n "$fallback_url" ] || die "fetching $id from $url failed"
+        reliefos_log RETRY "$id: $url failed; trying $fallback_url"
+        if ! download "$fallback_url" "$partial"; then
+            rm -f "$partial"
+            die "fetching $id from $url and $fallback_url failed"
+        fi
     fi
     actual=$(digest_of "$partial")
     if [ "$actual" != "$digest" ]; then

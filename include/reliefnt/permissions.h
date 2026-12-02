@@ -7,12 +7,39 @@
 #define FS_ACCESS_EXEC 1U
 #define FS_ACCESS_WRITE 2U
 #define FS_ACCESS_READ 4U
+
+/** @brief Filesystem identity and effective DAC capabilities, without a task pointer. */
+struct fs_access_cred {
+    uint32_t uid, gid;
+    uint64_t caps;
+    struct task_groups *groups; /**< Immutable list; retain it if the snapshot outlives the task access. */
+};
+
+/** @brief Borrow the credentials used by one mode authorization.
+ * @param task Execution-owned source, NULL for trusted kernel access.
+ * @param real_ids Select the real IDs and applicable permitted capabilities.
+ * @return A value snapshot with a borrowed supplementary group list.
+ * DAC capability overrides apply only to initial user namespace credentials.
+ */
+struct fs_access_cred fs_access_credentials(const struct task *task,bool real_ids);
+/** @brief Check normal DAC using only an inode type, mode and explicit credentials.
+ * @param cred Borrowed snapshot whose optional group list remains live.
+ * @param directory Whether directory search, rather than file execute, is requested.
+ * @param value Borrowed inode ownership and mode.
+ * @param access FS_ACCESS_* mask.
+ * @return Zero or negative errno. No mount policy, allocation or I/O; safe
+ * under a spinlock when callers stabilize metadata and credentials.
+ */
+int fs_permissions_check_mode(const struct fs_access_cred *cred,bool directory,
+                              const struct reliefos_permissions *value,uint32_t access);
+
 /** @brief Apply DAC and filesystem policy to an already retained object.
  * @param task Borrowed credentials, NULL for trusted kernel capability access.
  * @param path Borrowed held path, stable under execution ownership.
  * @param access FS_ACCESS_* mask; no pathname traversal is performed.
- * @param real_ids Select real IDs/permitted root capabilities for access(2).
- * @return Zero or negative errno; uid zero alone never grants capabilities.
+ * @param real_ids Select real IDs/permitted root capabilities for ordinary access(2) DAC.
+ * @return Zero or negative errno. Mount policy precedes optional inode-specific
+ * DAC; other inodes use mode/fsuid/capability checks. UID zero does not add capabilities.
  * Metadata I/O may sleep without graph locks; caller keeps the path pinned.
  */
 int fs_permissions_check_path(const struct task *task,const struct vfs_path *path,
@@ -79,7 +106,29 @@ int fs_virtual_chown(const struct task *task,const char *intrinsic,
  */
 bool task_in_group(const struct task *task, uint32_t gid, bool real_ids);
 void task_groups_retain(struct task_groups *groups);
+/** @brief Drop an optional owned reference to an immutable supplementary group list.
+ * @param groups Retained list (freed on its last reference), or NULL.
+ */
+void task_groups_put(struct task_groups *groups);
 void task_groups_release(struct task *task);
+/** @brief Atomically replace supplementary groups using global kernel GIDs.
+ * @param task Execution-owned credentials whose old list remains live on error.
+ * @param ids Resident input array, possibly unaligned; NULL when count is zero.
+ * @param count Number of GIDs, at most 65536.
+ * @return Zero or negative EINVAL/ENOMEM. Sorts global IDs, retaining duplicates.
+ * Allocates one immutable list and releases the old reference only on success.
+ */
 int task_groups_set(struct task *task, const uint32_t *ids, uint32_t count);
+/** @brief Map and atomically replace a task's supplementary groups.
+ * @param task Execution-owned credentials whose old list remains live on error.
+ * @param ns Borrowed input namespace, NULL for global kernel IDs.
+ * @param ids Resident local GID array, possibly unaligned; NULL for zero count.
+ * @param count Number of GIDs, at most 65536.
+ * @return Zero or negative EINVAL/ENOMEM. Rejects any unmapped or invalid GID
+ * before publication, then sorts global IDs and retains duplicates.
+ * Caller validates user memory and authorizes the operation before calling.
+ */
+int task_groups_set_mapped(struct task *task, const struct user_namespace *ns,
+                           const uint32_t *ids, uint32_t count);
 
 #endif

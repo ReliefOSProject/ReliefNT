@@ -399,7 +399,8 @@ static int exec_script_arguments(struct exec_params_kernel *params, const char *
  * @param inaccessible Original execveat script FD would close on exec.
  * @param params Owned argument staging, rebuilt within the existing stack budget.
  * @return Zero for an ELF candidate or negative lookup/format/copy errno.
- * Reads and authorizes actual held objects; diagnostics never reopen images.
+ * Resolves interpreters in the lookup task's graph, not the image attachment.
+ * Reads and authorizes held objects; diagnostic names never reopen images.
  * Temporary names/paths retire on every outcome, without locks across I/O.
  */
 int exec_resolve_scripts(struct task *task,struct vfs_path *image,const char *execfn,
@@ -421,7 +422,7 @@ int exec_resolve_scripts(struct task *task,struct vfs_path *image,const char *ex
         rc=exec_script_arguments(params,interpreter,argument,script);if(rc)break;
         copy_text(script,VFS_PATH_MAX+32,interpreter);
         struct vfs_lookup_result next={0};
-        rc=resolve_kernel_object_at_flags(vfs_system_namespace(),task,LINUX_AT_FDCWD,interpreter,
+        rc=resolve_kernel_object_at_flags(task_lookup_namespace(task), task,LINUX_AT_FDCWD,interpreter,
             false,false,VFS_LOOKUP_FOLLOW,&next);
         if(rc)break;
         if(temporary_guard) {

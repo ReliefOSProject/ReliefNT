@@ -66,7 +66,8 @@ static void mount_options(struct mount_text *text,uint64_t flags,bool mountinfo,
  * @param info True for mountinfo, false for combined mounts options.
  * @param text Borrowed bounded stream state. @param workspace Two VFS_PATH_MAX buffers.
  * @return Zero, hidden-root success or negative path-format errno. No
- * allocation/I/O/ownership change; flags are read from their actual owners.
+ * allocation/I/O/ownership change; access flags and optional propagation
+ * tags are read from their actual owners and scoped to the viewing root.
  */
 static int mount_line(const struct vfs_namespace *ns,const struct vfs_path *root,
                          const struct vfs_mount *mount,bool info,struct mount_text *text,char *workspace)
@@ -94,7 +95,18 @@ static int mount_line(const struct vfs_namespace *ns,const struct vfs_path *root
         mount_number(text,(mount->device>>8)&0xfff);mount_emit(text,":");
         mount_number(text,(mount->device&255)|((mount->device>>12)&~255ULL));mount_emit(text," ");
         mount_field(text,backing);mount_emit(text," ");mount_field(text,point);mount_emit(text," ");
-        mount_options(text,mount->policy,true,false);mount_emit(text," - ");mount_emit(text,filesystem);mount_emit(text," ");
+        mount_options(text,mount->policy,true,false);
+        if(mount->peer_group) {
+            mount_emit(text," shared:");mount_number(text,mount->peer_group);
+        } else if(mount->unbindable)mount_emit(text," unbindable");
+        if(mount->master) {
+            uint64_t master=mount->master->peer_group,dominant=vfs_mount_dominating_group(mount,root);
+            mount_emit(text," master:");mount_number(text,master);
+            if(dominant && dominant!=master) {
+                mount_emit(text," propagate_from:");mount_number(text,dominant);
+            }
+        }
+        mount_emit(text," - ");mount_emit(text,filesystem);mount_emit(text," ");
         mount_field(text,source);mount_emit(text," ");mount_options(text,vfs_super_flags(mount),true,true);mount_emit(text,"\n");
     } else {
         mount_field(text,source);mount_emit(text," ");mount_field(text,point);mount_emit(text," ");
@@ -132,7 +144,7 @@ static const struct vfs_mount *mount_successor(const struct vfs_namespace *ns,
 
 /** @brief Stream visible mounts with every visible parent before its children.
  * @param ns Required execution-owned namespace; graph mutation is serialized.
- * @param root Retained viewing root; attachments outside it are omitted.
+ * @param root Retained viewing root; a lazily detached root renders no rows.
  * @param mountinfo True for mountinfo, false for escaped mntent records.
  * @param offset Byte offset into this live graph view.
  * @param buffer Output storage, nullable only when capacity is zero.
@@ -148,7 +160,9 @@ int vfs_read_mount_table(const struct vfs_namespace *ns,const struct vfs_path *r
 {
     if(read)*read=0;
     if(!ns || !ns->root || !vfs_path_valid(root) || (!buffer && capacity))return -EINVAL;
-    if(root->mount->ns!=ns)return -EXDEV;
+    /* A held viewing root can be lazily detached. None of this graph's
+     * mounts are reachable below that root, so the listing is empty. */
+    if(root->mount->ns!=ns)return root->mount->lazy_detached ? 0 : -EXDEV;
     if(!capacity)return 0;
     char *workspace=kernel_malloc(2*VFS_PATH_MAX);if(!workspace)return -ENOMEM;
     struct mount_text text={.offset=offset,.bytes=buffer,.capacity=capacity};

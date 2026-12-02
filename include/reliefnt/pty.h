@@ -18,6 +18,23 @@ int pty_lookup_path(const char *path, struct storage_node *node);
  * @return Zero if resolved or negative ENOENT. */
 int pty_lookup_vt_path(const char *path, struct storage_node *node);
 int pty_get_node(uint32_t pty_id, struct storage_node *node);
+/** @brief Read the userspace PTY number under execution ownership.
+ * @param pty_id Stable internal session ID.
+ * @return Instance-local index for devpts, internal ID for legacy PTYs. */
+uint32_t pty_number(uint32_t pty_id);
+/** @brief Test whether a session belongs to a devpts instance.
+ * @param pty_id Stable internal session ID.
+ * @return Nonzero for a bound devpts session, including after hangup. */
+int pty_is_devpts(uint32_t pty_id);
+/** @brief Bind a live PTY to one devpts inode under execution ownership.
+ * @param pty_id Stable internal session ID, retained by the caller.
+ * @param number Zero-based public index within the instance.
+ * @param binding Borrowed inode kept alive until hangup callback delivery.
+ * @param hangup One-shot callback which consumes the binding's publication pin.
+ * @return Zero, negative EINVAL for invalid input, or EBUSY if already bound. */
+int pty_bind_devpts(uint32_t pty_id, uint32_t number, void *binding,
+                   void (*hangup)(void *binding));
+
 int pty_inode_permissions(const struct storage_node *node,
                            struct reliefos_permissions *value, bool write);
 
@@ -47,6 +64,11 @@ uint32_t pty_vt_active(void);
  * @return Generation incremented by visible VT switches and mode activations.
  */
 uint64_t pty_vt_generation(void);
+/** @brief Read the committed foreground VT notification generation.
+ * @return Generation unchanged by graphics mode changes or ungranted switches.
+ * Sample with pty_vt_active() in the same kernel execution transaction.
+ */
+uint64_t pty_vt_foreground_generation(void);
 /** @brief Request activation of a VT under the execution transaction.
  * @param number Virtual console number.
  * @return Zero on success or negative EINVAL.
@@ -222,6 +244,7 @@ int pty_set_foreground_pgid(uint32_t pty_id, uint32_t caller_pid,
  * @param steal Value 1 requests privileged terminal stealing.
  * @param readable Nonzero when the descriptor permits reads.
  * @return Zero on success or a negative Linux errno.
+ * Privilege overrides use CAP_SYS_ADMIN in the initial user namespace.
  */
 int pty_acquire_controlling(uint32_t pty_id, uint32_t caller_pid, int steal, int readable);
 int pty_get_session(uint32_t pty_id, uint32_t *session_id);

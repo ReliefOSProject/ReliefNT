@@ -2,7 +2,6 @@
  * ReliefOS ELF loader: validates and maps static and dynamic x86_64 images.
  * Enforces ABI, W^X, PT_INTERP, segment-layout, and ASLR startup rules.
  */
-#include <reliefos/elf_abi.h>
 #include <reliefnt/console.h>
 #include <reliefnt/elf.h>
 #include <reliefnt/exec_file.h>
@@ -22,7 +21,6 @@
 #define PT_LOAD 1
 #define PT_DYNAMIC 2
 #define PT_INTERP 3
-#define PT_NOTE 4
 #define PT_PHDR 6
 #define PF_X 1
 #define PF_W 2
@@ -66,12 +64,6 @@ struct elf64_phdr {
     uint64_t p_align;
 };
 
-struct elf64_nhdr {
-    uint32_t n_namesz;
-    uint32_t n_descsz;
-    uint32_t n_type;
-};
-
 static uint8_t elf_header_scratch[ELF_HEADER_READ_BYTES];
 
 /**
@@ -94,17 +86,6 @@ static uint64_t align_up(uint64_t value)
 }
 
 /**
- * @brief Round value up to a 4-byte boundary; returns 0 on overflow.
- */
-static uint64_t align4_up(uint64_t value)
-{
-    if (value > UINT64_MAX - 3ULL) {
-        return 0;
-    }
-    return (value + 3ULL) & ~3ULL;
-}
-
-/**
  * @brief Return true if every program header fits within len bytes of the image.
  */
 static bool elf64_program_headers_fit(const struct elf64_ehdr *eh, size_t len)
@@ -123,54 +104,6 @@ static const struct elf64_phdr *elf64_phdr_at(const struct elf64_ehdr *eh,
 {
     return (const struct elf64_phdr *)((const uint8_t *)image + eh->e_phoff +
                                        (uint64_t)index * eh->e_phentsize);
-}
-
-/**
- * @brief Scan PT_NOTE segments for the ReliefOS ABI note; store its major version and return true only when it matches the kernel's ABI major.
- */
-static bool elf64_note_abi(const struct elf64_ehdr *eh, const void *image, size_t len,
-                           uint32_t *out_major)
-{
-    for (uint16_t i = 0; i < eh->e_phnum; ++i) {
-        const struct elf64_phdr *ph = elf64_phdr_at(eh, image, i);
-        uint64_t cursor;
-        uint64_t end;
-        if (ph->p_type != PT_NOTE || ph->p_offset > len || ph->p_filesz > len - ph->p_offset) {
-            continue;
-        }
-        cursor = ph->p_offset;
-        end = ph->p_offset + ph->p_filesz;
-        while (cursor + sizeof(struct elf64_nhdr) <= end) {
-            const struct elf64_nhdr *note =
-                (const struct elf64_nhdr *)((const uint8_t *)image + cursor);
-            uint64_t names = cursor + sizeof(*note);
-            uint64_t desc = align4_up(names + note->n_namesz);
-            uint64_t next = align4_up(desc + note->n_descsz);
-            if (!desc || !next || desc > end || next > end) {
-                return false;
-            }
-            if (note->n_type == RELIEFOS_ELF_NOTE_TYPE &&
-                note->n_namesz == sizeof(RELIEFOS_ELF_NOTE_NAME) &&
-                note->n_descsz >= sizeof(struct reliefos_elf_abi_note)) {
-                const char *name = (const char *)image + names;
-                const struct reliefos_elf_abi_note *abi =
-                    (const struct reliefos_elf_abi_note *)((const uint8_t *)image + desc);
-                bool match = true;
-                for (uint32_t n = 0; n < sizeof(RELIEFOS_ELF_NOTE_NAME); ++n) {
-                    if (name[n] != RELIEFOS_ELF_NOTE_NAME[n]) {
-                        match = false;
-                        break;
-                    }
-                }
-                if (match) {
-                    *out_major = abi->major;
-                    return abi->major == RELIEFOS_ELF_ABI_MAJOR;
-                }
-            }
-            cursor = next;
-        }
-    }
-    return false;
 }
 
 /**
@@ -201,7 +134,7 @@ static bool elf64_interp(const struct elf64_ehdr *eh, const void *image, size_t 
 }
 
 /**
- * @brief Read interpreter and ABI metadata independently of ET_EXEC/ET_DYN.
+ * @brief Read the standard Linux interpreter metadata independently of ET_EXEC/ET_DYN.
  */
 static bool elf64_validate_dynamic_header(const struct elf64_ehdr *eh, const void *image,
                                           size_t len, bool is_interpreter,
@@ -210,7 +143,6 @@ static bool elf64_validate_dynamic_header(const struct elf64_ehdr *eh, const voi
     bool dynamic = false;
     bool phdr = out->phdr_vaddr != 0;
     bool interp = false;
-    uint32_t abi_major = 0;
     for (uint16_t i = 0; i < eh->e_phnum; ++i) {
         const struct elf64_phdr *ph = elf64_phdr_at(eh, image, i);
         if (ph->p_type == PT_DYNAMIC) {
@@ -222,7 +154,6 @@ static bool elf64_validate_dynamic_header(const struct elf64_ehdr *eh, const voi
             interp = true;
         }
     }
-    bool legacy = elf64_note_abi(eh, image, len, &abi_major);
     if ((!is_interpreter && !dynamic) || !phdr) {
         return false;
     }
@@ -230,12 +161,6 @@ static bool elf64_validate_dynamic_header(const struct elf64_ehdr *eh, const voi
         if (interp) {
             if (!elf64_interp(eh, image, len, out->interp) || !out->interp[0]) {
                 return false;
-            }
-            if (legacy) {
-                const char *expected = RELIEFOS_ELF_INTERP_PATH;
-                for (uint32_t i = 0; expected[i] || out->interp[i]; ++i) {
-                    if (expected[i] != out->interp[i]) return false;
-                }
             }
         }
         /* An ET_DYN image without PT_INTERP is a static PIE: Linux maps it
@@ -245,7 +170,6 @@ static bool elf64_validate_dynamic_header(const struct elf64_ehdr *eh, const voi
     } else if (interp) {
         return false;
     }
-    out->abi_major = legacy ? abi_major : 0;
     return true;
 }
 
@@ -804,7 +728,8 @@ static int elf64_map_one(struct task *task, struct vfs_exec_source *source,
 
 /**
  * @brief Map ELF LOADs and resolve PT_INTERP through actual task paths.
- * @param task Staged or unpublished task with owned MM/root/cwd state.
+ * @param task Staged or unpublished task owning the new MM.
+ * @param lookup_task Real exec syscall owner or the unpublished launch task.
  * @param image_path Borrowed main executable retaining its actual provider.
  * @param out Receives metadata only after every image is mapped successfully.
  * @return Zero or negative executable/provider/permission errno. Failure leaves
@@ -813,7 +738,7 @@ static int elf64_map_one(struct task *task, struct vfs_exec_source *source,
  * syscall operands retain interpreter lookup/guards across EAGAIN; no graph or
  * module lock spans I/O. No diagnostic path or legacy text router is consulted.
  */
-int elf64_map_task_image(struct task *task, const struct vfs_path *image_path,
+int elf64_map_task_image(struct task *task, struct task *lookup_task, const struct vfs_path *image_path,
                           struct elf_image_info *out)
 {
     const void *image,*interp_image;
@@ -825,7 +750,7 @@ int elf64_map_task_image(struct task *task, const struct vfs_path *image_path,
     uint64_t main_bias=0,interp_bias;
     bool entry_found=false;
     int ret;
-    if(!task || !image_path || !out)return -22;
+    if(!task || !lookup_task || !image_path || !out)return -22;
     ret=vfs_exec_source_open(image_path,&main_source);
     if(ret)return ret;
     const struct storage_node *node=vfs_exec_source_node(main_source);
@@ -850,25 +775,22 @@ int elf64_map_task_image(struct task *task, const struct vfs_path *image_path,
     if(!main_info.interp[0]) {
         main_info.interpreter_entry=main_info.entry;*out=main_info;goto done;
     }
-    /* A staged exec task has no syscall scope. The actual caller retains the
-     * same pre-commit root/cwd plus entered components on I/O retries. */
-    struct task *caller=sched_current_task();
-    if(!caller || caller->kind!=TASK_KIND_USER)caller=task;
-    ret=resolve_kernel_object_at_flags(vfs_path_namespace(image_path),caller,LINUX_AT_FDCWD,
+    /* The executable may be a detached or inherited FD. Its attachment is
+     * not the lookup graph for the program's PT_INTERP path. */
+    ret=resolve_kernel_object_at_flags(task_lookup_namespace(lookup_task),lookup_task,LINUX_AT_FDCWD,
         main_info.interp,false,false,VFS_LOOKUP_FOLLOW,&interpreter);
     if(ret)goto done;
     ret=fs_permissions_check_path(task,&interpreter.path,FS_ACCESS_EXEC,false);
     if(ret)goto done;
     if(fs_permissions_check_path(task,&interpreter.path,FS_ACCESS_READ,false)<0)
         sched_task_mm(task)->nondumpable=true;
-    ret=task_lookup_exec_guard(caller,&interpreter.path,&temporary);
+    ret=task_lookup_exec_guard(lookup_task,&interpreter.path,&temporary);
     if(ret)goto done;
     ret=vfs_exec_source_open(&interpreter.path,&interp_source);
     if(ret)goto done;
     ret=elf64_read_headers(interp_source,&interp_image,&interp_len);
     if(ret){if(ret==-8)ret=-80;goto done;}
-    if(!elf64_probe_image(interp_image,interp_len,vfs_exec_source_node(interp_source)->size,true,&interp_info) ||
-       interp_info.abi_major!=main_info.abi_major){ret=-80;goto done;}
+    if(!elf64_probe_image(interp_image,interp_len,vfs_exec_source_node(interp_source)->size,true,&interp_info)){ret=-80;goto done;}
     interp_bias=elf64_choose_bias(&interp_info,true);
     if(!interp_bias || interp_info.entry>UINT64_MAX-interp_bias){ret=-8;goto done;}
     ret=elf64_map_one(task,interp_source,interp_image,&interp_info,interp_bias,"interpreter");
@@ -878,10 +800,6 @@ int elf64_map_task_image(struct task *task, const struct vfs_path *image_path,
     task->dynamic_launch.main_phdr=main_info.phdr_vaddr;
     task->dynamic_launch.interp_base=interp_bias;
     task->dynamic_launch.interp_entry=interp_info.entry+interp_bias;
-    task->dynamic_launch.abi_major=main_info.abi_major;
-    for(uint32_t i=0;i+1<sizeof(task->dynamic_launch.main_path) && task->path[i];++i) {
-        task->dynamic_launch.main_path[i]=task->path[i];task->dynamic_launch.main_path[i+1]=0;
-    }
     main_info.interpreter_entry=interp_info.entry+interp_bias;*out=main_info;
 done:
     vfs_exec_source_put(interp_source);

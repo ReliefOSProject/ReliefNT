@@ -108,6 +108,10 @@ void pci_unmap_mmio(void *pointer, uint64_t bytes)
 uint64_t mm_alloc_pages_below(uint32_t pages, uint64_t mask)
 { (void)pages; (void)mask; abort(); }
 uint64_t mm_alloc_page(void) { return (uintptr_t)aligned_alloc(4096, 4096); }
+/** @brief Provide the fixture's fixed 64 MiB capacity for tmpfs defaults.
+ * @return Total memory in KiB, independent of transient host allocations.
+ */
+uint64_t mm_total_memory_kib(void) { return 65536; }
 void *mm_phys_to_virt(uint64_t physical) { return (void *)(uintptr_t)physical; }
 void mm_free_page(uint64_t p) { free((void *)(uintptr_t)p); }
 uint64_t mm_virt_to_phys(const void *address) { return (uintptr_t)address; }
@@ -177,10 +181,16 @@ int pty_inode_permissions(const struct storage_node *node,struct reliefos_permis
 { (void)node; (void)value; (void)write; abort(); }
 #endif
 uint32_t smp_cpu_count(void) { return 1; }
+#ifndef RELIEFNT_FIXTURE_REAL_PTY
 int pty_lookup_path(const char *path, struct storage_node *node)
 { (void)path; (void)node; abort(); }
+/** @brief Model virtual consoles before tty initialization.
+ * @param path Requested console path. @param node Optional node output.
+ * @return ENOENT because this storage fixture has no live VT sessions.
+ */
 int pty_lookup_vt_path(const char *path, struct storage_node *node)
-{ (void)path; (void)node; abort(); }
+{ (void)path; (void)node; return -2; }
+#endif
 /* RAM-backed ext2 must never touch the physical controller or other codecs. */
 #ifndef RELIEFNT_FIXTURE_OWN_IRQ_LOCKS
 void kernel_spin_lock_irqsave(struct kernel_spinlock *lock,uint64_t *flags)
@@ -202,7 +212,12 @@ void x86_64_outb(uint8_t value, uint16_t port) { (void)value; (void)port; abort(
 void x86_64_outw(uint16_t value, uint16_t port) { (void)value; (void)port; abort(); }
 void x86_64_insw(uint16_t port, void *buffer, size_t count) { (void)port; (void)buffer; (void)count; abort(); }
 void x86_64_outsw(uint16_t port, const void *buffer, size_t count) { (void)port; (void)buffer; (void)count; abort(); }
-uint64_t time_ticks(void) { abort(); }
+static uint64_t test_ticks;
+uint64_t time_ticks(void) { return test_ticks; }
+/** @brief Reject controller IRQ waits; this fixture only uses memory disks.
+ * @param deadline Controller timeout tick.
+ */
+void storage_wait_hint(uint64_t deadline) { (void)deadline; abort(); }
 static uint64_t test_wall_seconds=1800000000;
 int time_wall_clock(struct reliefos_time_info *info)
 { *info = (struct reliefos_time_info){.unix_seconds = test_wall_seconds}; return 0; }

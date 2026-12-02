@@ -1,6 +1,8 @@
 #include <reliefnt/graphics_service.h>
 #include "internal.h"
 
+static uint64_t vt_foreground_generation;
+
 /**
  * @brief Deliver one process-directed VT controller signal, not a group broadcast.
  * @param signal_number Registered signal; zero is an existence probe.
@@ -46,6 +48,7 @@ int pty_vt_init(void)
     }
     vt_switch_target = 0;
     vt_display_generation = 1;
+    vt_foreground_generation = 1;
     active_vt = 1;
     vt_ready = 1;
     return 0;
@@ -214,6 +217,7 @@ int pty_vt_open_query(void)
  *
  * Runs only once the outgoing VT_PROCESS controller has granted the release
  * with VT_RELDISP(1), or immediately when the outgoing console is VT_AUTO.
+ * Publishes poll readiness after the new foreground console is selected.
  */
 static int pty_vt_commit_switch(uint32_t number)
 {
@@ -225,8 +229,10 @@ static int pty_vt_commit_switch(uint32_t number)
     if (active_vt && active_vt <= VT_COUNT) vt_release_pending[active_vt - 1u] = 0;
     vt_switch_target = 0;
     ++vt_display_generation;
-    if (active_vt && active_vt != number) graphics_service_kms_vt_release();
+    bool foreground_changed = active_vt != number;
+    if (active_vt && foreground_changed) graphics_service_kms_vt_release();
     active_vt = number;
+    if (foreground_changed) ++vt_foreground_generation;
     /* A grabbed graphical client can consume modifier releases while the
      * display is away. Do not carry stale Ctrl/Alt state into the next VT;
      * evdev consumers receive their independent modifier snapshot below. */
@@ -238,6 +244,7 @@ static int pty_vt_commit_switch(uint32_t number)
                    vt_graphical[number - 1u] != 0);
     input_set_graphical_vt(vt_graphical[number - 1u] ? number : 0);
     console_vt_activate(number, vt_graphical[number - 1u] != 0);
+    if (foreground_changed) kernel_poll_readiness_notify();
     (void)kernel_wait_queue_wake_all(&vt_waiters);
     if (vt_modes[number - 1u].mode == VT_PROCESS) {
         /* The new controller keeps VT_PROCESS; the pending flag is cleared by
@@ -320,6 +327,12 @@ uint32_t pty_vt_active(void)
 uint64_t pty_vt_generation(void)
 {
     return vt_display_generation;
+}
+
+/** @copydoc pty_vt_foreground_generation */
+uint64_t pty_vt_foreground_generation(void)
+{
+    return vt_foreground_generation;
 }
 
 /**

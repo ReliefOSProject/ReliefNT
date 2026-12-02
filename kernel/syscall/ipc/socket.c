@@ -3,12 +3,14 @@
 #include <reliefnt/proc_stats.h>
 #include "unix_path.h"
 #include <reliefnt/net.h>
+#include <reliefnt/net_namespace.h>
 #include <reliefnt/net_interface.h>
 #include <reliefnt/net_udp.h>
 #include <reliefnt/net_packet.h>
 #include <reliefnt/netlink.h>
 #include <reliefnt/object.h>
 #include <reliefnt/sched.h>
+#include <reliefnt/user_namespace.h>
 #include <reliefnt/syscall.h>
 #include <reliefnt/syscall_internal.h>
 #include <reliefnt/usercopy.h>
@@ -24,9 +26,11 @@
 #include <reliefnt/time.h>
 #include <reliefnt/permissions.h>
 #include <reliefnt/pty.h>
+#include <reliefnt/pidfd.h>
 #include <reliefos/fs_abi.h>
 #include <reliefos/net_abi.h>
 #include <linux/socket.h>
+#include <linux/in.h>
 #include <linux/if_packet.h>
 #include <linux/errno.h>
 #include <linux/time.h>
@@ -50,6 +54,8 @@ extern void page_cache_note_write(uint64_t) __attribute__((weak));
 #define UNIX_SOCKET_RX_CAP 16384u
 #define UNIX_SOCKET_FD_TRANSFER_MAX 253u
 #define UNIX_SOCKET_CMSG_CAP 65536u
+/* Logical send-buffer accounting units for the ring-backed stream. */
+#define UNIX_STREAM_TX_QUANTUM 256u
 
 #ifdef CONFIG_SWAP
 /** @brief Retire this TCP socket's readiness wait before a prerequisite wait.
@@ -93,6 +99,8 @@ struct unix_packet {
     uint32_t length;
     uint32_t path_len;
     struct ucred credentials;
+    struct linux_timeval timestamp;
+    bool timestamp_valid;
     char path[109];
     unsigned char data[];
 };
@@ -102,6 +110,8 @@ struct unix_receive_result {
     uint32_t barrier;
     uint32_t path_len;
     struct ucred credentials;
+    struct linux_timeval timestamp;
+    bool timestamp_valid;
     char path[109];
 };
 
@@ -111,10 +121,20 @@ struct unix_stream_credentials {
     struct ucred credentials;
 };
 
+/* One record per accepted stream write, owned by the receiver until the last
+ * byte of that segment is consumed. The kernel execution transaction protects
+ * both the ledger and the byte ring. */
+struct unix_stream_tx {
+    struct unix_stream_tx *next;
+    uint64_t end;
+    uint32_t charge;
+};
+
 enum unix_socket_state { UNIX_SOCKET_OPEN = 0, UNIX_SOCKET_LISTEN = 1,
                          UNIX_SOCKET_CONNECTED = 2 };
 
 struct unix_socket {
+    struct net_namespace *net_ns; /* Owned creating scope, independent of owner_pid. */
     uint32_t used;
     uint32_t refs;
     uint32_t gc_roots;
@@ -124,13 +144,15 @@ struct unix_socket {
     uint32_t state;
     uint32_t type;
     uint32_t peer_handle;
-    uint32_t peer_pid;
+    struct task_identity *peer_identity; /* Held process identity for peer PIDFD. */
     uint32_t shutdown_read;
     uint32_t shutdown_write;
     int32_t error;
     uint32_t passcred;
+    uint32_t timestamp_option;
     uint32_t receive_lowwater;
     bool bound;
+    bool reuse_address; /* Socket option state; UNIX names remain exclusive. */
     uint32_t unaccepted;
     uint64_t receive_timeout;
     uint64_t send_timeout;
@@ -143,6 +165,9 @@ struct unix_socket {
     uint32_t *pending;
     uint64_t rx_read;
     uint64_t rx_written;
+    uint64_t tx_generation;
+    struct unix_stream_tx *stream_tx_head, *stream_tx_tail;
+    uint32_t stream_tx_charge;
     struct unix_rights *rights;
     struct unix_stream_credentials *cred_head, *cred_tail;
     struct unix_packet *packets;
@@ -290,6 +315,7 @@ struct socket_send_stage {
     uint64_t number,args[6];
     bool explicit_credentials;
     bool receiving,accepted,progress_done,outputs_planned,passcred;
+    uint32_t timestamp_option;
     uint8_t *data;
     uint32_t data_length,copied,pin_count;
     uint64_t prior_done;
@@ -374,20 +400,22 @@ static struct unix_socket *unix_from_handle(uint32_t handle)
 
 /**
  * @brief Find a bound AF_UNIX endpoint by abstract or filesystem address.
+ * @param ns Borrowed creating network namespace used for abstract names.
  * @param path User-visible socket address bytes.
  * @param length Address byte count.
  * @param object Held filesystem inode, NULL for counted abstract names.
  * Serialized execution context; compares actual provider identity without I/O.
  * @return Matching live socket, or null when no endpoint is bound.
  */
-static struct unix_socket *unix_find_path(const char *path, uint32_t length, const struct vfs_path *object)
+static struct unix_socket *unix_find_path(struct net_namespace *ns, const char *path,
+                                         uint32_t length, const struct vfs_path *object)
 {
     for (struct unix_socket *socket = unix_sockets; socket;
          socket = socket->registry_next) {
         if (!socket || !socket->used || !socket->bound || !socket->path_len) continue;
         if (object && vfs_path_node(object)) {
             if (vfs_path_same_inode(&socket->bound_inode,object)) return socket;
-        } else if (!socket->path[0] && socket->path_len == length) {
+        } else if (socket->net_ns == ns && !socket->path[0] && socket->path_len == length) {
             uint32_t j;
             for (j = 0; j < length && path[j] == socket->path[j]; ++j) {}
             if (j == length) return socket;
@@ -396,7 +424,7 @@ static struct unix_socket *unix_find_path(const char *path, uint32_t length, con
     return NULL;
 }
 
-/** @brief Assign a currently unused counted abstract name to an unbound socket.
+/** @brief Assign an unused counted abstract name within the socket's network scope.
  * @param socket Borrowed execution-owned endpoint; existing names stay intact.
  * No filesystem lookup, allocation or provider reference is involved.
  */
@@ -409,7 +437,7 @@ static void unix_autobind(struct unix_socket *socket)
         socket->path[0] = 0;
         for (unsigned i = 0; i < 5; ++i)
             socket->path[i + 1] = "0123456789abcdef"[(id >> (4 * i)) & 15];
-    } while (unix_find_path(socket->path, 6, NULL));
+    } while (unix_find_path(socket->net_ns, socket->path, 6, NULL));
     socket->path_len = 6;
     socket->bound = true;
 }
@@ -435,13 +463,39 @@ static int unix_address_out(const struct unix_socket *socket, uint64_t address, 
     return unix_name_out(socket ? socket->path : NULL, socket ? socket->path_len : 0, address, length);
 }
 
+/** @brief Borrow the caller's process identity under execution ownership. */
+static struct task_identity *unix_process_identity(struct task *task)
+{
+    uint32_t tgid = sched_task_tgid(task);
+    struct task *leader = tgid == task->pid ? task : sched_find(tgid);
+    return leader ? leader->identity_token : NULL;
+}
+
+/** @brief Replace one socket's owned peer identity without a numeric PID lookup.
+ * @param socket Stable destination endpoint. @param identity Borrowed PID object
+ * or NULL. A missing identity leaves SO_PEERPIDFD unavailable.
+ * @return Zero or an overflow error before modifying the endpoint.
+ */
+static int unix_set_peer_identity(struct unix_socket *socket,
+                                  struct task_identity *identity)
+{
+    if (identity) {
+        int rc = sched_task_identity_retain(identity);
+        if (rc) return rc;
+    }
+    sched_task_identity_put(socket->peer_identity);
+    socket->peer_identity = identity;
+    return 0;
+}
+
 /**
  * @brief Allocate and register a stable AF_UNIX socket object.
  * @param owner_pid Socket owner process identifier.
  * @param type Socket type.
+ * @param ns Borrowed creating network namespace, retained until final release.
  * @return New socket or null when either object or handle allocation fails.
  */
-static struct unix_socket *unix_alloc(uint32_t owner_pid, uint32_t type)
+static struct unix_socket *unix_alloc(uint32_t owner_pid, uint32_t type, struct net_namespace *ns)
 {
     struct unix_socket *socket = NULL;
     socket = (struct unix_socket *)kernel_malloc(sizeof(*socket));
@@ -451,6 +505,7 @@ static struct unix_socket *unix_alloc(uint32_t owner_pid, uint32_t type)
         .state = UNIX_SOCKET_OPEN, .type = type,
         .receive_timeout = UINT64_MAX, .send_timeout = UINT64_MAX,
         .receive_lowwater = 1,
+        .net_ns = net_namespace_get(ns),
     };
     struct task *owner = sched_find(owner_pid);
     if (owner) socket->credentials = (struct ucred){(int32_t)sched_task_tgid(owner), owner->euid, owner->egid};
@@ -458,6 +513,7 @@ static struct unix_socket *unix_alloc(uint32_t owner_pid, uint32_t type)
     socket->handle = kernel_object_insert(kernel_objects(), socket,
                                           KERNEL_OBJECT_SOCKET);
     if (!socket->handle) {
+        net_namespace_put(socket->net_ns);
         kernel_free(socket);
         return NULL;
     }
@@ -486,10 +542,31 @@ static void unix_wake_peer(struct unix_socket *socket)
 }
 
 /**
+ * @brief Retire receive-ring accounting records through a committed position.
+ * @param socket Receiver that owns the queued stream records.
+ * @param limit Inclusive end position; rx_written retires all on close.
+ * @return True if at least one completed send-buffer charge was released.
+ * Caller owns the execution transaction; no user pointers are touched.
+ */
+static bool unix_stream_retire_tx(struct unix_socket *socket, uint64_t limit)
+{
+    bool released = false;
+    while (socket->stream_tx_head && socket->stream_tx_head->end <= limit) {
+        struct unix_stream_tx *entry = socket->stream_tx_head;
+        socket->stream_tx_head = entry->next;
+        socket->stream_tx_charge -= entry->charge;
+        kernel_free(entry);
+        released = true;
+    }
+    if (!socket->stream_tx_head) socket->stream_tx_tail = NULL;
+    return released;
+}
+
+/**
  * @brief Drop one AF_UNIX socket reference and remove its final object safely.
  * @param handle Stable kernel object handle, ignored when already retired.
- * Final teardown releases the bound inode and its provider after removing the
- * endpoint from the registry. Serialized task context; no graph/module lock
+ * Final teardown releases the bound inode, its provider and network scope after
+ * removing the endpoint from the registry. Serialized task context; no graph/module lock
  * spans final backend puts or peer wakeups.
  */
 static void unix_release_handle(uint32_t handle)
@@ -499,6 +576,7 @@ static void unix_release_handle(uint32_t handle)
     if (socket->refs) --socket->refs;
     if (socket->refs) return;
     bool unread = socket->rx_head != socket->rx_tail || socket->packets || socket->unaccepted;
+    (void)unix_stream_retire_tx(socket, socket->rx_written);
     while (socket->cred_head) {
         struct unix_stream_credentials *credentials = socket->cred_head;
         socket->cred_head = credentials->next;
@@ -538,6 +616,8 @@ static void unix_release_handle(uint32_t handle)
     while (*link && *link != socket) link = &(*link)->registry_next;
     if (*link == socket) *link = socket->registry_next;
     vfs_path_put(&socket->bound_inode);
+    sched_task_identity_put(socket->peer_identity);
+    net_namespace_put(socket->net_ns);
     kernel_free(socket);
 }
 
@@ -650,6 +730,14 @@ void task_socket_collect(void)
     collecting = false;
 }
 
+/** @brief Consume or peek UNIX data and retain packet metadata for recvmsg.
+ * @param file Borrowed socket description. @param buffer Kernel data output.
+ * @param length Available output bytes. @param flags Linux receive flags.
+ * @param ancillary Optional rights output. @param metadata Optional receive metadata.
+ * @return Bytes, negative errno, or a private wait marker. A queued packet
+ * first observed with timestamps enabled retains its realtime timestamp across
+ * peeks. The execution owner serializes packet and socket state.
+ */
 static int unix_read_data(struct task_file *file, void *buffer, uint32_t length,
                           uint32_t flags, struct unix_rights **ancillary,
                           struct unix_receive_result *metadata)
@@ -673,11 +761,19 @@ static int unix_read_data(struct task_file *file, void *buffer, uint32_t length,
             if (socket->type == SOCK_SEQPACKET && (!peer || peer->shutdown_write)) return 0;
             return unix_block(socket, file, &socket->wait_rx, true, flags);
         }
+        if (socket->timestamp_option && !p->timestamp_valid) {
+            struct linux_timespec now;
+            (void)time_clock_get(LINUX_CLOCK_REALTIME, &now);
+            p->timestamp = (struct linux_timeval){now.tv_sec, now.tv_nsec / 1000};
+            p->timestamp_valid = true;
+        }
         uint32_t copied = length < p->length ? length : p->length;
         for (unsigned i = 0; i < copied; ++i) ((uint8_t *)buffer)[i] = p->data[i];
         if (metadata) {
             metadata->flags = copied < p->length ? MSG_TRUNC : 0;
             metadata->credentials = p->credentials;
+            metadata->timestamp = p->timestamp;
+            metadata->timestamp_valid = p->timestamp_valid;
             metadata->path_len = p->path_len;
             for (unsigned i = 0; i < p->path_len; ++i) metadata->path[i] = p->path[i];
         }
@@ -747,6 +843,12 @@ static int unix_read_data(struct task_file *file, void *buffer, uint32_t length,
                 kernel_free(expired);
             }
             if (!socket->cred_head) socket->cred_tail = NULL;
+            bool released = unix_stream_retire_tx(socket, socket->rx_read);
+            bool was_full = (socket->rx_head + 1u) % UNIX_SOCKET_RX_CAP == tail;
+            if (released || was_full) {
+                struct unix_socket *peer = unix_from_handle(socket->peer_handle);
+                if (peer) ++peer->tx_generation;
+            }
         }
         unix_wake_peer(socket);
         return (int)count;
@@ -843,17 +945,25 @@ static int unix_packet_peer(struct unix_socket *socket, const void *address,
             : -LINUX_ENOTCONN;
     }
     struct unix_address target={0};
-    int result=syscall_unix_address(vfs_system_namespace(),sched_current_task(),
+    struct task *task=sched_current_task();
+    int result=syscall_unix_address(task_lookup_namespace(task),task,
         (uintptr_t)address,length,false,&target);
     if(result)return result;
     if(!target.length)return -RELIEFOS_EINVAL;
-    *out=unix_find_path(target.path,target.length,&target.object);
+    *out=unix_find_path(socket->net_ns,target.path,target.length,&target.object);
     vfs_path_put(&target.object);
     if (!*out) return -LINUX_ECONNREFUSED;
     if ((*out)->type != socket->type) return -LINUX_EPROTOTYPE;
     return 0;
 }
 
+/** @brief Queue one UNIX datagram or sequenced packet with receive metadata.
+ * @param file Sending socket description. @param peer Borrowed destination.
+ * @param data Kernel-owned bytes. @param length Number of bytes.
+ * @param flags Linux send flags. @param credentials Optional explicit credentials.
+ * @return Accepted bytes, negative errno, or a private wait marker. When the
+ * destination has timestamping enabled, the packet owns its realtime sample.
+ */
 static int unix_send_packet(struct task_file *file, struct unix_socket *peer,
                              const void *data, uint32_t length, uint32_t flags,
                              const struct ucred *credentials)
@@ -873,6 +983,12 @@ static int unix_send_packet(struct task_file *file, struct unix_socket *peer,
     if (!packet) return -RELIEFOS_ENOMEM;
     *packet = (struct unix_packet){.length = length, .path_len = socket->path_len};
     packet->credentials = unix_send_credentials(socket, peer, credentials);
+    if (peer->timestamp_option) {
+        struct linux_timespec now;
+        (void)time_clock_get(LINUX_CLOCK_REALTIME, &now);
+        packet->timestamp = (struct linux_timeval){now.tv_sec, now.tv_nsec / 1000};
+        packet->timestamp_valid = true;
+    }
     for (unsigned i = 0; i < socket->path_len; ++i) packet->path[i] = socket->path[i];
     for (unsigned i = 0; i < length; ++i) packet->data[i] = ((const uint8_t *)data)[i];
     if (peer->packet_tail) peer->packet_tail->next = packet;
@@ -886,6 +1002,15 @@ static int unix_send_packet(struct task_file *file, struct unix_socket *peer,
     return (int)length;
 }
 
+/**
+ * @brief Queue stream data and its logical send-buffer charge atomically.
+ * @param file Borrowed sending description under execution ownership.
+ * @param buffer Kernel-owned payload, NULL only for a zero-length write.
+ * @param length Available bytes, capped by the peer's ring capacity.
+ * @param credentials Optional explicit SCM credentials.
+ * @return Accepted bytes, a negative errno or a private wait status.
+ * A sequenced packet or datagram is passed to its separate packet backend.
+ */
 static int unix_write_data(struct task_file *file, const void *buffer, uint32_t length,
                             const struct ucred *credentials)
 {
@@ -910,13 +1035,24 @@ static int unix_write_data(struct task_file *file, const void *buffer, uint32_t 
         return unix_block(socket, file, &socket->wait_tx, false, 0);
     }
     if (length > free_space) length = free_space;
+    struct unix_stream_tx *tx = kernel_malloc(sizeof(*tx));
+    if (!tx) return -RELIEFOS_ENOMEM;
+    /* A nonempty record accounts for payload plus bookkeeping, rounded
+     * to a fixed allocation unit. The ring retains payload in place and
+     * does not allocate Linux sk_buffs. */
+    uint32_t charge = (length + (uint32_t)sizeof(*tx) + UNIX_STREAM_TX_QUANTUM - 1u) &
+                      ~(UNIX_STREAM_TX_QUANTUM - 1u);
+    *tx = (struct unix_stream_tx){.end = peer->rx_written + length, .charge = charge};
     struct ucred sent = unix_send_credentials(socket, peer, credentials);
     if (sent.pid) {
         struct unix_stream_credentials *segment = peer->cred_tail;
         if (!segment || segment->end != peer->rx_written ||
             !unix_credentials_equal(segment->credentials, sent)) {
             segment = kernel_malloc(sizeof(*segment));
-            if (!segment) return -RELIEFOS_ENOMEM;
+            if (!segment) {
+                kernel_free(tx);
+                return -RELIEFOS_ENOMEM;
+            }
             *segment = (struct unix_stream_credentials){.start = peer->rx_written,
                 .end = peer->rx_written, .credentials = sent};
             if (peer->cred_tail) peer->cred_tail->next = segment;
@@ -931,6 +1067,10 @@ static int unix_write_data(struct task_file *file, const void *buffer, uint32_t 
         peer->rx_head = next;
     }
     peer->rx_written += count;
+    if (peer->stream_tx_tail) peer->stream_tx_tail->next = tx;
+    else peer->stream_tx_head = tx;
+    peer->stream_tx_tail = tx;
+    peer->stream_tx_charge += charge;
     (void)kernel_wait_queue_wake_all(&peer->wait_rx);
     kernel_poll_readiness_notify();
     return (int)count;
@@ -1026,16 +1166,31 @@ uint64_t task_socket_event_generation(const struct task_file *file)
 }
 
 /**
- * @brief Query queued receive bytes or update a socket OFD's nonblocking flag.
+ * @brief Snapshot peer send-buffer retirement or space recovery for UNIX stream edges.
+ * @param file Retained socket open file description, or NULL.
+ * @return Monotonic transmit wake generation, or zero for other sockets.
+ */
+uint64_t task_socket_write_generation(const struct task_file *file)
+{
+    struct unix_socket *socket = unix_from_file(file);
+    return socket && socket->type == SOCK_STREAM ? socket->tx_generation : 0;
+}
+
+/**
+ * @brief Handle UNIX socket queue, nonblocking and network-interface ioctls.
  * @param file Retained socket open file description.
- * @param request Native FIONREAD or FIONBIO request.
- * @param address User pointer to one 32-bit result or input flag.
- * @return Zero, or negative EBADF/ENOTTY/EINVAL/EFAULT.
+ * @param request Native queue, nonblocking or interface ioctl number.
+ * @param address User pointer to the request-specific result or input record.
+ * @return Zero, a negative Linux errno, or a private output retry status.
+ * Interface queries and changes use the socket's creating network, including
+ * after FD transfer. Mutations authorize against that network's user owner.
  */
 int task_socket_ioctl(struct task_file *file, uint64_t request, uint64_t address)
 {
     struct unix_socket *socket = unix_from_file(file);
     if (!socket) return -RELIEFOS_EBADF;
+    if (request >= 0x8900 && request <= 0x89ff)
+        return net_interface_ioctl(socket->net_ns, (uint32_t)request, address);
     if (request == FIONBIO) {
         int prep=socket_user_prepare(sched_current_task(),address,sizeof(int32_t),false);
         if(prep)return prep;
@@ -1044,11 +1199,17 @@ int task_socket_ioctl(struct task_file *file, uint64_t request, uint64_t address
         else file->flags &= ~RELIEFOS_O_NONBLOCK;
         return 0;
     }
-    if (request != FIONREAD) return -RELIEFOS_ENOTTY;
-    if (socket->state == UNIX_SOCKET_LISTEN) return -RELIEFOS_EINVAL;
+    if (request != FIONREAD && (request != TIOCOUTQ || socket->type != SOCK_STREAM))
+        return -LINUX_ENOTTY;
+    if (request == FIONREAD && socket->state == UNIX_SOCKET_LISTEN) return -RELIEFOS_EINVAL;
     int prep=socket_user_prepare(sched_current_task(),address,sizeof(int32_t),true);
     if(prep)return prep;
     if (!user_range_writable(address, sizeof(int32_t))) return -RELIEFOS_EFAULT;
+    if (request == TIOCOUTQ) {
+        const struct unix_socket *peer = unix_from_handle(socket->peer_handle);
+        *(int32_t *)(uintptr_t)address = peer ? (int32_t)peer->stream_tx_charge : 0;
+        return 0;
+    }
     uint32_t bytes = socket->type == SOCK_STREAM
         ? (socket->rx_head + UNIX_SOCKET_RX_CAP - socket->rx_tail) % UNIX_SOCKET_RX_CAP
         : socket->type == SOCK_SEQPACKET ? socket->packet_bytes
@@ -1117,7 +1278,7 @@ static int inet_receive_probe(struct task_file *file,uint32_t capacity,
     unsigned char byte=0;
     int result;
     if(file->kind==TASK_FILE_KIND_NETLINK)
-        result=task_netlink_recv_staged(file,&byte,0,flags|MSG_PEEK|MSG_TRUNC,NULL,NULL);
+        result=task_netlink_recv_staged(file,&byte,0,flags|MSG_PEEK|MSG_TRUNC,NULL,NULL,NULL);
     else if(file->kind==TASK_FILE_KIND_PACKET)
         result=task_packet_recv_staged(file,&byte,0,flags|MSG_PEEK|MSG_TRUNC,NULL,NULL);
     else if(file->kind==TASK_FILE_KIND_UDP)
@@ -1225,7 +1386,7 @@ void task_inet_release(struct task_file *file)
 }
 
 /**
- * @brief Read or update supported socket, TCP and IPv6 options for a TCP socket.
+ * @brief Read or update socket, TCP, IPv4 and IPv6 options for a TCP socket.
  * @param setting Select setsockopt when true, getsockopt otherwise.
  * @param level Socket option level.
  * @param option Option identifier.
@@ -1236,38 +1397,48 @@ void task_inet_release(struct task_file *file)
  * @note Linux SO_*TIMEO values are converted to scheduler ticks with ceiling
  * rounding. An all-zero timeval maps to an infinite wait; negative seconds map
  * to an immediate timeout and are reported by getsockopt as (0, 0).
+ * SO_BINDTODEVICE resolves and both binding options authorize against the
+ * endpoint's creation network. SO_BINDTOIFINDEX accepts nonnegative indices.
+ * SOL_IP accepts byte-sized scalar input and returns one byte for short output.
  */
 static int inet_socket_option(bool setting, int level, int option,
                               uint64_t address, uint64_t length, int32_t handle)
 {
-    if (level == SOL_SOCKET && option == SO_BINDTODEVICE) {
+    if (level == SOL_SOCKET && (option == SO_BINDTODEVICE || option == SO_BINDTOIFINDEX)) {
         uint32_t index = 0;
         int result = net_socket_bound_device(handle, false, &index);
         if (result < 0) return result;
-        result = net_interface_device_option(setting, address, length, &index);
+        result = net_interface_device_option(net_socket_namespace(handle), setting,
+                                               (uint32_t)option, address, length, &index);
         if (result < 0) return result;
         return setting ? net_socket_bound_device(handle, true, &index) : 0;
     }
     bool nodelay = level == SOL_TCP && option == TCP_NODELAY;
-    if (level == SOL_IPV6 || nodelay || (level == SOL_SOCKET && option == SO_REUSEADDR)) {
+    if (level == SOL_IP || level == SOL_IPV6 || nodelay ||
+        (level == SOL_SOCKET && option == SO_REUSEADDR)) {
         int value = 0; uint32_t size = (uint32_t)length;
         if (setting) {
-            if ((int32_t)size < (int32_t)sizeof(value)) return -LINUX_EINVAL;
-            int prep = socket_user_prepare(sched_current_task(), address, sizeof(value), false);
+            uint32_t bytes = level == SOL_IP && size < sizeof(value) ? 1 : sizeof(value);
+            if ((int32_t)size < (int32_t)bytes) return -LINUX_EINVAL;
+            int prep = socket_user_prepare(sched_current_task(), address, bytes, false);
             if (prep) return prep;
-            if (!user_range_ok(address, sizeof(value))) return -LINUX_EFAULT;
-            __builtin_memcpy(&value, (void *)(uintptr_t)address, sizeof(value));
+            if (!user_range_ok(address, bytes)) return -LINUX_EFAULT;
+            __builtin_memcpy(&value, (void *)(uintptr_t)address, bytes);
             return nodelay ? net_socket_nodelay(handle, true, &value) :
+                   level == SOL_IP ? net_socket_ipv4_option(handle, true, (uint32_t)option, &value) :
                    level == SOL_IPV6 ? net_socket_ipv6_option(handle, true, (uint32_t)option, &value) :
                                        net_socket_reuse(handle, true, &value);
         }
         int prep = socket_user_length(sched_current_task(), length, &size); if (prep) return prep;
         if ((int32_t)size < 0) return -LINUX_EINVAL;
         int ret = nodelay ? net_socket_nodelay(handle, false, &value) :
+                  level == SOL_IP ? net_socket_ipv4_option(handle, false, (uint32_t)option, &value) :
                   level == SOL_IPV6 ? net_socket_ipv6_option(handle, false, (uint32_t)option, &value) :
                                       net_socket_reuse(handle, false, &value);
         if (ret < 0) return ret;
         if (size > sizeof(value)) size = sizeof(value);
+        if (level == SOL_IP && size && size < sizeof(value) && value >= 0 && value <= 255)
+            size = 1;
         prep = socket_user_prepare(sched_current_task(), address, size, true); if (prep) return prep;
         if (size && !user_range_writable(address, size)) return -LINUX_EFAULT;
         if (size) __builtin_memcpy((void *)(uintptr_t)address, &value, size);
@@ -1422,10 +1593,7 @@ static int64_t inet_socket_dispatch(uint64_t number, uint64_t a0, uint64_t a1,
             net_socket_pin_fd(request.socket);
             return fd;
         }
-        {
-            struct reliefos_net_socket_close close = {.socket = request.socket};
-            (void)net_socket_close(&close, task->pid);
-        }
+        net_socket_release_fd(request.socket);
         return fd;
     }
     file = task_file_for_io(task, (int)a0);
@@ -1574,11 +1742,29 @@ static int unix_message_vectors(struct msghdr *message, uint64_t *total)
     return 0;
 }
 
+/** @brief Convert a global credential snapshot for one userspace copyout.
+ * @param task Receiving caller, nullable for the initial user namespace.
+ * @param credentials Global UID/GID snapshot, passed by value.
+ * @return Local UID/GID or overflow 65534, preserving the global PID.
+ * Queued, peer and retry-stage credentials retain their global identities.
+ */
+static struct ucred socket_user_credentials(const struct task *task,
+                                             struct ucred credentials)
+{
+    const struct user_namespace *ns = task ? task->user_ns : NULL;
+    credentials.uid = user_namespace_id_from_kernel_munged(ns, false, credentials.uid);
+    credentials.gid = user_namespace_id_from_kernel_munged(ns, true, credentials.gid);
+    return credentials;
+}
+
 /** @brief Parse one admitted UNIX ancillary buffer and retain each fd entry.
  * @param task Sender. @param message Original message metadata. @param out
- * Receives owned rights. @param credentials Receives supplied credentials.
+ * Receives owned rights. @param credentials Receives global supplied credentials.
  * @param explicit_credentials Reports a credentials record. @param kernel_control
  * Selects an already owned kernel snapshot. @return Zero or a negative errno.
+ * Sender-local UID/GID inputs require mappings and current-namespace authority
+ * to override real, effective or saved IDs. PID overrides require initial-scope
+ * CAP_SYS_ADMIN while PIDs use the global namespace.
  */
 static int unix_message_rights_common(struct task *task, const struct msghdr *message,
                                       struct unix_rights **out, struct ucred *credentials,
@@ -1607,6 +1793,8 @@ static int unix_message_rights_common(struct task *task, const struct msghdr *me
             if (header.cmsg_len != CMSG_LEN(sizeof(*credentials))) { result = -RELIEFOS_EINVAL; break; }
             for (unsigned i = 0; i < sizeof(*credentials); ++i)
                 ((uint8_t *)credentials)[i] = bytes[CMSG_LEN(0) + i];
+            credentials->uid = user_namespace_id_to_kernel(task->user_ns, false, credentials->uid);
+            credentials->gid = user_namespace_id_to_kernel(task->user_ns, true, credentials->gid);
             if (credentials->uid == UINT32_MAX || credentials->gid == UINT32_MAX) {
                 result = -RELIEFOS_EINVAL; break;
             }
@@ -1614,7 +1802,7 @@ static int unix_message_rights_common(struct task *task, const struct msghdr *me
              * own effective capability, including for an euid-zero sender. */
             uint64_t capabilities = task->cap_effective;
             if ((credentials->pid != (int32_t)sched_task_tgid(task) &&
-                 !(capabilities & (1ULL << CAP_SYS_ADMIN))) ||
+                 !(task_initial_capabilities(task) & (1ULL << CAP_SYS_ADMIN))) ||
                 (credentials->uid != task->uid && credentials->uid != task->euid &&
                  credentials->uid != task->suid && !(capabilities & (1ULL << CAP_SETUID))) ||
                 (credentials->gid != task->gid && credentials->gid != task->egid &&
@@ -1836,21 +2024,32 @@ int task_socket_send_user(struct task *task,struct task_file *file,uint64_t addr
 }
 #endif
 
-static uint64_t unix_put_credentials(struct msghdr *message, uint64_t capacity,
-                                      const struct ucred *credentials)
+/** @brief Append one socket ancillary item and report the written byte extent.
+ * @param message Mutable kernel header with its current control length.
+ * @param capacity Total available control bytes. @param type SCM type.
+ * @param data Kernel-owned payload. @param size Payload byte count.
+ * @return End offset of initialized bytes, excluding alignment padding.
+ * Insufficient capacity sets MSG_CTRUNC and emits a partial item when its
+ * header fits. The caller owns and validates the control buffer.
+ */
+static uint64_t unix_put_control(struct msghdr *message, uint64_t capacity,
+                                 int type, const void *data, uint32_t size)
 {
-    uint64_t length = CMSG_LEN(sizeof(*credentials));
-    if (capacity < length) message->msg_flags |= MSG_CTRUNC;
-    if (capacity < CMSG_LEN(0)) return 0;
-    if (length > capacity) length = capacity;
+    uint64_t offset = message->msg_controllen;
+    uint64_t available = capacity - offset;
+    uint64_t length = CMSG_LEN(size);
+    if (available < length) message->msg_flags |= MSG_CTRUNC;
+    if (available < CMSG_LEN(0)) return offset;
+    if (length > available) length = available;
     struct cmsghdr header = {.cmsg_len = length, .cmsg_level = SOL_SOCKET,
-                            .cmsg_type = SCM_CREDENTIALS};
-    uint8_t *out = message->msg_control;
+                            .cmsg_type = type};
+    uint8_t *out = (uint8_t *)message->msg_control + offset;
     for (unsigned i = 0; i < sizeof(header); ++i) out[i] = ((uint8_t *)&header)[i];
     for (unsigned i = 0; i < length - CMSG_LEN(0); ++i)
-        out[CMSG_LEN(0) + i] = ((const uint8_t *)credentials)[i];
-    uint64_t used = CMSG_SPACE(sizeof(*credentials));
-    return used < capacity ? used : capacity;
+        out[CMSG_LEN(0) + i] = ((const uint8_t *)data)[i];
+    uint64_t used = CMSG_SPACE(size);
+    message->msg_controllen += used < available ? used : available;
+    return offset + length;
 }
 
 #ifdef CONFIG_SWAP
@@ -1969,6 +2168,7 @@ static void socket_receive_finish(struct task *task,struct socket_send_stage *st
  * Accepted packet bytes and ancillary ownership survive contention; each
  * output data slice is prepared and copied once. Metadata/descriptor outputs
  * are pinned before descriptor installation so retries cannot duplicate it.
+ * Credential staging remains global and is mapped only into copyout bytes.
  */
 static int unix_recvmsg_staged(struct task *task,struct task_file *file,uint64_t user_msg,
                                uint64_t name_length_pointer,struct msghdr message,uint32_t flags,uint64_t total,
@@ -2023,7 +2223,9 @@ static int unix_recvmsg_staged(struct task *task,struct task_file *file,uint64_t
             stage->receive_result=ret;
             stage->data_length=(uint32_t)ret<capacity?(uint32_t)ret:capacity;
         }
-        stage->passcred=socket->passcred;stage->accepted=true;
+        stage->passcred=socket->passcred;
+        stage->timestamp_option=socket->timestamp_option;
+        stage->accepted=true;
     }
     uint64_t skip=stage->prior_done+stage->copied;
     for(uint64_t i=0;i<message.msg_iovlen && stage->copied<stage->data_length;++i) {
@@ -2075,18 +2277,32 @@ static int unix_recvmsg_staged(struct task *task,struct task_file *file,uint64_t
     uint64_t capacity=message.msg_controllen;
     uint32_t name_length=stage->metadata.path_len?stage->metadata.path_len+2:0;
     uint32_t name_bytes=message.msg_name?(message.msg_namelen<name_length?message.msg_namelen:name_length):0;
-    uint32_t credential_bytes=0,credential_used=0;
-    if(stage->passcred && capacity>=CMSG_LEN(0)) {
-        credential_bytes=(uint32_t)(capacity<CMSG_LEN(sizeof(struct ucred))?capacity:CMSG_LEN(sizeof(struct ucred)));
-        credential_used=(uint32_t)(capacity<CMSG_SPACE(sizeof(struct ucred))?capacity:CMSG_SPACE(sizeof(struct ucred)));
+    unsigned char control[CMSG_SPACE(sizeof(struct linux_timeval))+
+                          CMSG_SPACE(sizeof(struct ucred))+
+                          CMSG_SPACE(UNIX_SOCKET_FD_TRANSFER_MAX*sizeof(int))]={0};
+    struct msghdr prepared=message;
+    prepared.msg_control=control;
+    prepared.msg_controllen=0;
+    prepared.msg_flags=stage->metadata.flags | (flags & MSG_CMSG_CLOEXEC);
+    uint32_t control_bytes=0,timestamp_end=0,credential_start,credential_end=0;
+    if(stage->timestamp_option && stage->metadata.timestamp_valid)
+        timestamp_end=(uint32_t)unix_put_control(&prepared,capacity,stage->timestamp_option,
+                                                &stage->metadata.timestamp,sizeof(stage->metadata.timestamp));
+    control_bytes=timestamp_end;
+    credential_start=(uint32_t)prepared.msg_controllen;
+    if(stage->passcred) {
+        struct ucred credentials=socket_user_credentials(task,stage->metadata.credentials);
+        credential_end=(uint32_t)unix_put_control(&prepared,capacity,SCM_CREDENTIALS,
+                                                  &credentials,sizeof(credentials));
+        if(credential_end>control_bytes)control_bytes=credential_end;
     }
-    uint64_t remaining_control=capacity-credential_used;
+    uint64_t ancillary_used=prepared.msg_controllen;
+    uint64_t remaining_control=capacity-ancillary_used;
     uint64_t rights_limit=remaining_control>=CMSG_LEN(0)?(remaining_control-CMSG_LEN(0))/sizeof(int):0;
     uint32_t possible=stage->rights && rights_limit<stage->rights->count?(uint32_t)rights_limit:
                       stage->rights?stage->rights->count:0;
-    uint32_t control_bytes=credential_bytes;
-    if(possible && credential_used+CMSG_LEN(possible*sizeof(int))>control_bytes)
-        control_bytes=credential_used+CMSG_LEN(possible*sizeof(int));
+    if(possible && ancillary_used+CMSG_LEN(possible*sizeof(int))>control_bytes)
+        control_bytes=(uint32_t)(ancillary_used+CMSG_LEN(possible*sizeof(int)));
     if(!stage->outputs_planned) {
         if(user_msg && user_msg>UINT64_MAX-sizeof(struct msghdr)) {
             socket_receive_finish(task,stage,scoped,false);return -LINUX_EFAULT;
@@ -2108,23 +2324,21 @@ static int unix_recvmsg_staged(struct task *task,struct task_file *file,uint64_t
     unsigned char name[111]={AF_UNIX,0};
     if(stage->metadata.path_len)__builtin_memcpy(name+2,stage->metadata.path,stage->metadata.path_len);
     if(name_bytes)socket_output_copy(stage,0,0,name,name_bytes);
-    unsigned char control[CMSG_SPACE(sizeof(struct ucred))+CMSG_SPACE(UNIX_SOCKET_FD_TRANSFER_MAX*sizeof(int))]={0};
-    struct msghdr prepared=message;prepared.msg_control=control;prepared.msg_controllen=0;
-    prepared.msg_flags=stage->metadata.flags | (flags & MSG_CMSG_CLOEXEC);
-    if(stage->passcred)prepared.msg_controllen=unix_put_credentials(&prepared,capacity,&stage->metadata.credentials);
-    if(credential_bytes)socket_output_copy(stage,1,0,control,credential_bytes);
+    if(timestamp_end)socket_output_copy(stage,1,0,control,timestamp_end);
+    if(credential_end>credential_start)
+        socket_output_copy(stage,1,credential_start,control+credential_start,credential_end-credential_start);
     uint32_t count=0;
     while(stage->rights && count<possible) {
         int fd=stage->rights->files[count]?unix_clone_fd_to_task(task,stage->rights->files[count]):
             task_pty_import_fd(task,&stage->rights->ptys[count],flags & MSG_CMSG_CLOEXEC?RELIEFOS_FD_CLOEXEC:0);
         if(fd<0)break;
         if((flags & MSG_CMSG_CLOEXEC) && stage->rights->files[count])task_descriptor_for_fd(task,fd)->fd_flags=RELIEFOS_FD_CLOEXEC;
-        __builtin_memcpy(control+credential_used+CMSG_LEN(0)+count*sizeof(int),&fd,sizeof(fd));++count;
+        __builtin_memcpy(control+ancillary_used+CMSG_LEN(0)+count*sizeof(int),&fd,sizeof(fd));++count;
     }
     if(count) {
         struct cmsghdr header={.cmsg_len=CMSG_LEN(count*sizeof(int)),.cmsg_level=SOL_SOCKET,.cmsg_type=SCM_RIGHTS};
-        __builtin_memcpy(control+credential_used,&header,sizeof(header));
-        socket_output_copy(stage,1,credential_used,control+credential_used,CMSG_LEN(count*sizeof(int)));
+        __builtin_memcpy(control+ancillary_used,&header,sizeof(header));
+        socket_output_copy(stage,1,ancillary_used,control+ancillary_used,CMSG_LEN(count*sizeof(int)));
         uint64_t size=CMSG_SPACE(count*sizeof(int));
         prepared.msg_controllen+=size<remaining_control?size:remaining_control;
     }
@@ -2245,6 +2459,14 @@ int task_socket_signal_finish(struct task *task)
 #endif
 
 #ifndef CONFIG_SWAP
+/** @brief Receive UNIX data and ancillary items into validated native buffers.
+ * @param task Calling task. @param file Borrowed socket description.
+ * @param user_msg Original user header. @param message Imported header.
+ * @param flags Linux receive flags. @param total Total vector capacity.
+ * @param output Message flags output.
+ * @return Bytes, negative errno, or a private wait marker.
+ * Credential copyout maps global snapshots into the caller's user namespace.
+ */
 static int unix_recvmsg(struct task *task, struct task_file *file,
                         const struct msghdr *user_msg, struct msghdr message,
                         uint32_t flags, uint64_t total, struct socket_message_result *output)
@@ -2334,7 +2556,14 @@ complete_message: ;
         for (unsigned i = 0; i < n; ++i) ((unsigned char *)message.msg_name)[i] = bytes[i];
         message.msg_namelen = name_length;
     } else message.msg_namelen = 0;
-    if (passcred) message.msg_controllen = unix_put_credentials(&message, capacity, &metadata.credentials);
+    if (socket && socket->timestamp_option && metadata.timestamp_valid)
+        (void)unix_put_control(&message, capacity, socket->timestamp_option,
+                               &metadata.timestamp, sizeof(metadata.timestamp));
+    if (passcred) {
+        struct ucred credentials = socket_user_credentials(task, metadata.credentials);
+        (void)unix_put_control(&message, capacity, SCM_CREDENTIALS,
+                               &credentials, sizeof(credentials));
+    }
     uint8_t *control = (uint8_t *)message.msg_control + message.msg_controllen;
     capacity -= message.msg_controllen;
     if (rights) {
@@ -2379,6 +2608,72 @@ complete_message: ;
 }
 #endif
 
+/** @brief Snapshot and validate per-message UDP source, device and hop controls.
+ * @param file Pinned UDP OFD retaining its creation network.
+ * @param message Imported message with optional user control storage.
+ * @param info Caller-owned hints initialized to socket defaults.
+ * @return Zero, negative errno, or a user-memory prerequisite marker.
+ * All controls are imported before transmission. Persistent options are unchanged.
+ */
+static int udp_message_control(struct task_file *file, const struct msghdr *message,
+                               struct net_udp_tx_info *info)
+{
+    if (message->msg_controllen > UNIX_SOCKET_CMSG_CAP) return -LINUX_ENOBUFS;
+    struct task_user_text control = {0};
+    int result = task_lookup_user_bytes(sched_current_task(), (uintptr_t)message->msg_control,
+                                        message->msg_controllen, &control);
+    if (result) return result;
+    bool ipv6 = task_udp_address_size(file) == sizeof(struct sockaddr_in6);
+    uint64_t offset = 0;
+    while (message->msg_controllen - offset >= sizeof(struct cmsghdr)) {
+        struct cmsghdr header;
+        __builtin_memcpy(&header, control.text + offset, sizeof(header));
+        if (header.cmsg_len < CMSG_LEN(0) || header.cmsg_len > message->msg_controllen - offset) {
+            result = -LINUX_EINVAL;
+            break;
+        }
+        const void *value = control.text + offset + CMSG_LEN(0);
+        uint64_t length = header.cmsg_len - CMSG_LEN(0);
+        if (header.cmsg_level == SOL_IP && header.cmsg_type == IP_PKTINFO) {
+            struct in_pktinfo packet;
+            if (length != sizeof(packet)) { result = -LINUX_EINVAL; break; }
+            __builtin_memcpy(&packet, value, sizeof(packet));
+            if (packet.ipi_ifindex < 0) { result = -LINUX_EINVAL; break; }
+            if (packet.ipi_ifindex) info->ifindex = (uint32_t)packet.ipi_ifindex;
+            info->source4 = ntohl(packet.ipi_spec_dst.s_addr);
+        } else if (header.cmsg_level == SOL_IP && header.cmsg_type == IP_TTL) {
+            int ttl;
+            if (length != sizeof(ttl)) { result = -LINUX_EINVAL; break; }
+            __builtin_memcpy(&ttl, value, sizeof(ttl));
+            if (ttl < 1 || ttl > 255) { result = -LINUX_EINVAL; break; }
+            info->ttl = ttl;
+        } else if (ipv6 && header.cmsg_level == SOL_IPV6 && header.cmsg_type == IPV6_PKTINFO) {
+            struct in6_pktinfo packet;
+            if (length < sizeof(packet)) { result = -LINUX_EINVAL; break; }
+            __builtin_memcpy(&packet, value, sizeof(packet));
+            if (packet.ipi6_ifindex > INT32_MAX) { result = -LINUX_EINVAL; break; }
+            if (packet.ipi6_ifindex) info->ifindex = packet.ipi6_ifindex;
+            info->source6 = packet.ipi6_addr;
+        } else if (ipv6 && header.cmsg_level == SOL_IPV6 &&
+                   (header.cmsg_type == IPV6_HOPLIMIT || header.cmsg_type == IPV6_2292HOPLIMIT)) {
+            int hops;
+            if (length != sizeof(hops)) { result = -LINUX_EINVAL; break; }
+            __builtin_memcpy(&hops, value, sizeof(hops));
+            if (hops < -1 || hops > 255) { result = -LINUX_EINVAL; break; }
+            info->hops = hops;
+        } else if (header.cmsg_level == SOL_IP || header.cmsg_level == SOL_SOCKET ||
+                   (ipv6 && header.cmsg_level == SOL_IPV6)) {
+            result = -LINUX_EINVAL;
+            break;
+        }
+        uint64_t step = CMSG_ALIGN(header.cmsg_len);
+        if (step > message->msg_controllen - offset) break;
+        offset += step;
+    }
+    kernel_free(control.allocation);
+    return result;
+}
+
 /**
  * @brief Perform one staged INET datagram or stream message.
  * @param file Pinned open socket description.
@@ -2389,6 +2684,16 @@ complete_message: ;
  * @param total Validated aggregate vector capacity.
  * @param output Captured input length and output flags.
  * @return Bytes processed, negative errno, or the internal blocking sentinel.
+ * @note Netlink SO_PASSCRED reflects the sender metadata of the dequeued
+ * datagram for both kernel and userspace events, mapping global UID/GID into
+ * the receiving caller's user namespace at final control-message copyout.
+ * NETLINK_PKTINFO precedes credentials and reports the destination group index,
+ * including zero for unicast, independently of source-address output.
+ * UDP and packet ancillary output includes enabled realtime timestamps. Packet
+ * sockets also expose enabled AUXDATA. All emitted control bytes are prepared
+ * before dequeue, so output-memory failure preserves the queued datagram.
+ * UDP and IPv6 raw/ping MSG_ERRQUEUE return the original destination, quoted
+ * payload and a native extended-error control. Internal probing preserves the queue.
  */
 static int64_t inet_message(struct task_file *file, uint64_t user_header,
                             struct msghdr message, uint32_t flags, bool receiving,
@@ -2397,11 +2702,19 @@ static int64_t inet_message(struct task_file *file, uint64_t user_header,
     bool packet = file->kind == TASK_FILE_KIND_PACKET;
     bool netlink = file->kind == TASK_FILE_KIND_NETLINK;
     bool netlink_passcred = receiving && netlink && task_netlink_passcred(file);
+    bool netlink_pktinfo = receiving && netlink && task_netlink_pktinfo(file);
     bool udp = file->kind == TASK_FILE_KIND_UDP;
     bool datagram = udp || packet || netlink;
-    if (flags & ~(MSG_DONTWAIT | MSG_NOSIGNAL | MSG_PEEK | MSG_TRUNC | MSG_WAITALL | MSG_CMSG_CLOEXEC))
+    bool error_queue = udp || (packet && task_packet_address_size(file) == sizeof(struct sockaddr_in6));
+    if (flags & ~(MSG_DONTWAIT | MSG_NOSIGNAL | MSG_PEEK | MSG_TRUNC | MSG_WAITALL | MSG_CMSG_CLOEXEC |
+                  (receiving && error_queue ? MSG_ERRQUEUE : 0)))
         return -LINUX_EOPNOTSUPP;
-    if (!receiving && message.msg_controllen) return -LINUX_EINVAL;
+    struct net_udp_tx_info tx_info = {.ttl = -1, .hops = -1};
+    if (!receiving && message.msg_controllen) {
+        if (!udp) return -LINUX_EINVAL;
+        int result = udp_message_control(file, &message, &tx_info);
+        if (result) return result;
+    }
     uint32_t datagram_limit = packet ? (task_packet_address_size(file) == sizeof(struct sockaddr_in6) ? 65535u : 1514u) :
                               udp ? (task_udp_address_size(file) == sizeof(struct sockaddr_in6) ? 65527u : 1472u) : 32768u;
     if (!receiving && datagram && total > datagram_limit) return -LINUX_EMSGSIZE;
@@ -2426,8 +2739,12 @@ static int64_t inet_message(struct task_file *file, uint64_t user_header,
         if (prep) return prep;
         if (copied && !user_range_writable((uintptr_t)message.msg_name, copied)) return -LINUX_EFAULT;
     }
-    if (receiving && (udp || packet || netlink_passcred) && message.msg_controllen && message.msg_control) {
-        uint64_t limit = netlink_passcred ? CMSG_SPACE(sizeof(struct ucred)) : 88;
+    if (receiving && (udp || packet || netlink_passcred || netlink_pktinfo) && message.msg_controllen && message.msg_control) {
+        uint64_t limit = netlink ? (netlink_passcred ? CMSG_SPACE(sizeof(struct ucred)) : 0) +
+            (netlink_pktinfo ? CMSG_SPACE(sizeof(struct nl_pktinfo)) : 0) :
+            flags & MSG_ERRQUEUE ? CMSG_SPACE(sizeof(struct sock_extended_err) + sizeof(struct sockaddr_in6)) :
+            CMSG_SPACE(sizeof(struct in6_pktinfo)) + 2 * CMSG_SPACE(sizeof(int)) +
+            CMSG_SPACE(sizeof(struct linux_timeval)) + CMSG_SPACE(sizeof(struct tpacket_auxdata));
         uint64_t copied = message.msg_controllen < limit ? message.msg_controllen : limit;
         int prep = socket_user_prepare(sched_current_task(), (uintptr_t)message.msg_control, copied, true);
         if (prep) return prep;
@@ -2493,17 +2810,17 @@ static int64_t inet_message(struct task_file *file, uint64_t user_header,
         struct sockaddr_storage source = {0};
         uint32_t source_length = 0;
         struct net_udp_rx_info udp_info = {0};
+        struct ucred netlink_credentials = {0};
+        if (netlink) ret = task_netlink_recv_staged(file, payload, output_size,
+            (flags & ~MSG_CMSG_CLOEXEC) | MSG_TRUNC, (message.msg_name || netlink_pktinfo) ? &source : NULL,
+            &source_length, netlink_passcred ? &netlink_credentials : NULL);
 #ifdef CONFIG_SWAP
-        if(netlink)ret=task_netlink_recv_staged(file,payload,output_size,(flags & ~MSG_CMSG_CLOEXEC)|MSG_TRUNC,
-                                                message.msg_name ? &source : NULL,&source_length);
         else if(packet)ret=task_packet_recv_ex(file,payload,output_size,(flags & ~MSG_CMSG_CLOEXEC)|MSG_TRUNC,
                                                message.msg_name ? &source : NULL,&source_length,&udp_info);
         else if(udp) ret=task_udp_recv_ex(file,payload,output_size,(flags & ~MSG_CMSG_CLOEXEC)|MSG_TRUNC,
                                          message.msg_name ? &source : NULL,&source_length,&udp_info);
         else ret=task_inet_recv(file,payload,output_size,flags);
 #else
-        if (netlink) ret = task_netlink_recv_staged(file, payload, size, (flags & ~MSG_CMSG_CLOEXEC) | MSG_TRUNC,
-                                                   message.msg_name ? &source : NULL, &source_length);
         else if (packet) ret = task_packet_recv_ex(file, payload, size, (flags & ~MSG_CMSG_CLOEXEC) | MSG_TRUNC,
                                                   message.msg_name ? &source : NULL,&source_length,&udp_info);
         else if (udp) ret = task_udp_recv_ex(file, payload, size, (flags & ~MSG_CMSG_CLOEXEC) | MSG_TRUNC,
@@ -2524,37 +2841,74 @@ static int64_t inet_message(struct task_file *file, uint64_t user_header,
             offset += n;
         }
         output->flags = datagram && (uint64_t)ret > size ? MSG_TRUNC : 0;
+        if (udp_info.error_queue) output->flags |= MSG_ERRQUEUE;
         uint64_t used = 0;
-        if (netlink_passcred) {
-            const struct ucred credentials = {0};
-            const uint64_t available = message.msg_control ? message.msg_controllen : 0;
-            if (available < CMSG_LEN(sizeof(credentials)))
-                output->flags |= MSG_CTRUNC;
-            if (available >= CMSG_LEN(0)) {
+        if (netlink_pktinfo || netlink_passcred) {
+            const struct sockaddr_nl *from = (const void *)&source;
+            const struct nl_pktinfo pktinfo = {.group = (uint32_t)__builtin_ffs((int)from->nl_groups)};
+            struct ucred credentials = socket_user_credentials(sched_current_task(), netlink_credentials);
+            for (unsigned which = 0; which < 2; ++which) {
+                if (!(which == 0 ? netlink_pktinfo : netlink_passcred)) continue;
+                const void *value = which == 0 ? (const void *)&pktinfo : (const void *)&credentials;
+                uint64_t value_size = which == 0 ? sizeof(pktinfo) : sizeof(credentials);
+                const uint64_t available = message.msg_control && message.msg_controllen > used ?
+                    message.msg_controllen - used : 0;
+                if (available < CMSG_LEN(value_size)) output->flags |= MSG_CTRUNC;
+                if (available < CMSG_LEN(0)) continue;
                 uint64_t copy = available - CMSG_LEN(0);
-                if (copy > sizeof(credentials))
-                    copy = sizeof(credentials);
+                if (copy > value_size) copy = value_size;
                 const struct cmsghdr header = {
-                    .cmsg_len = CMSG_LEN(copy), .cmsg_level = SOL_SOCKET, .cmsg_type = SCM_CREDENTIALS,
+                    .cmsg_len = CMSG_LEN(copy), .cmsg_level = which == 0 ? SOL_NETLINK : SOL_SOCKET,
+                    .cmsg_type = which == 0 ? NETLINK_PKTINFO : SCM_CREDENTIALS,
                 };
-                __builtin_memcpy(message.msg_control, &header, sizeof(header));
-                __builtin_memcpy((uint8_t *)message.msg_control + CMSG_LEN(0), &credentials, copy);
-                used = CMSG_SPACE(copy) < available ? CMSG_SPACE(copy) : available;
+                uint8_t *control = (uint8_t *)message.msg_control + used;
+                __builtin_memcpy(control, &header, sizeof(header));
+                __builtin_memcpy(control + CMSG_LEN(0), value, copy);
+                used += CMSG_SPACE(copy) < available ? CMSG_SPACE(copy) : available;
             }
         }
-        if ((udp || packet) && (udp_info.pktinfo || udp_info.hoplimit || udp_info.old_hoplimit)) {
+        if ((udp || packet) && (udp_info.pktinfo || udp_info.hoplimit || udp_info.old_hoplimit ||
+                               udp_info.timestamp_option || udp_info.packet_auxdata || udp_info.error_queue)) {
             struct in6_pktinfo pktinfo = {.ipi6_addr = udp_info.destination, .ipi6_ifindex = udp_info.ifindex};
-            for (unsigned which = 0; which < 3; ++which) {
-                bool enabled = which == 0 ? udp_info.pktinfo : which == 1 ? udp_info.hoplimit : udp_info.old_hoplimit;
-                if (!enabled) continue;
-                const void *value = which == 0 ? (const void *)&pktinfo : (const void *)&udp_info.hops;
-                uint64_t value_size = which == 0 ? sizeof(pktinfo) : sizeof(udp_info.hops);
+            struct in_pktinfo pktinfo4 = {.ipi_ifindex = (int32_t)udp_info.ifindex};
+            if (udp_info.ipv4) {
+                __builtin_memcpy(&pktinfo4.ipi_addr.s_addr, udp_info.destination.s6_addr + 12, 4);
+                struct reliefos_net_config config = {0};
+                if (!net_interface_get_config(task_udp_namespace(file), udp_info.ifindex, &config))
+                    pktinfo4.ipi_spec_dst.s_addr = htonl(config.local_ip);
+                if (net_interface_for_ipv4(task_udp_namespace(file), ntohl(pktinfo4.ipi_addr.s_addr)))
+                    pktinfo4.ipi_spec_dst = pktinfo4.ipi_addr;
+            }
+            const struct {
+                bool enabled;
+                int level, type;
+                const void *value;
+                uint64_t size;
+            } controls[] = {
+                {udp_info.error_queue, udp_info.ipv4 ? SOL_IP : SOL_IPV6,
+                    udp_info.ipv4 ? IP_RECVERR : IPV6_RECVERR, &udp_info.extended,
+                    sizeof(struct sock_extended_err) + (udp_info.ipv4 ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6))},
+                {udp_info.pktinfo, udp_info.ipv4 ? SOL_IP : SOL_IPV6,
+                    udp_info.ipv4 ? IP_PKTINFO : IPV6_PKTINFO,
+                    udp_info.ipv4 ? (const void *)&pktinfo4 : (const void *)&pktinfo,
+                    udp_info.ipv4 ? sizeof(pktinfo4) : sizeof(pktinfo)},
+                {udp_info.hoplimit, udp_info.ipv4 ? SOL_IP : SOL_IPV6,
+                    udp_info.ipv4 ? IP_TTL : IPV6_HOPLIMIT, &udp_info.hops, sizeof(udp_info.hops)},
+                {udp_info.old_hoplimit, SOL_IPV6, IPV6_2292HOPLIMIT, &udp_info.hops, sizeof(udp_info.hops)},
+                {udp_info.timestamp_option != 0, SOL_SOCKET, (int)udp_info.timestamp_option,
+                    &udp_info.timestamp, sizeof(udp_info.timestamp)},
+                {udp_info.packet_auxdata, SOL_PACKET, PACKET_AUXDATA, &udp_info.auxdata, sizeof(udp_info.auxdata)},
+            };
+            for (unsigned which = 0; which < sizeof(controls) / sizeof(controls[0]); ++which) {
+                if (!controls[which].enabled) continue;
+                const void *value = controls[which].value;
+                uint64_t value_size = controls[which].size;
                 uint64_t available = message.msg_controllen > used ? message.msg_controllen - used : 0;
                 if (!message.msg_control || available < CMSG_LEN(0)) { output->flags |= MSG_CTRUNC; continue; }
                 uint64_t copy = available - CMSG_LEN(0);
                 if (copy > value_size) copy = value_size;
-                struct cmsghdr header = {.cmsg_len = CMSG_LEN(copy), .cmsg_level = SOL_IPV6,
-                                         .cmsg_type = which == 0 ? IPV6_PKTINFO : which == 1 ? IPV6_HOPLIMIT : IPV6_2292HOPLIMIT};
+                struct cmsghdr header = {.cmsg_len = CMSG_LEN(copy),
+                    .cmsg_level = controls[which].level, .cmsg_type = controls[which].type};
                 uint8_t *control = (uint8_t *)message.msg_control + used;
                 __builtin_memcpy(control, &header, sizeof(header));
                 if (copy) __builtin_memcpy(control + CMSG_LEN(0), value, copy);
@@ -2570,7 +2924,8 @@ static int64_t inet_message(struct task_file *file, uint64_t user_header,
     } else {
         if (netlink) ret = task_netlink_send(file, payload, size, flags, (uintptr_t)message.msg_name, message.msg_namelen);
         else if (packet) ret = task_packet_send(file, payload, size, flags, (uintptr_t)message.msg_name, message.msg_namelen);
-        else if (udp) ret = task_udp_send(file, payload, size, flags, (uintptr_t)message.msg_name, message.msg_namelen);
+        else if (udp) ret = task_udp_send_ex(file, payload, size, flags, (uintptr_t)message.msg_name,
+                                             message.msg_namelen, &tx_info);
         else ret = task_inet_write(&local, payload, size);
     }
 done:
@@ -2753,7 +3108,7 @@ static int64_t unix_socket_dispatch(uint64_t number, uint64_t a0, uint64_t a1,
         if ((int)a0 != AF_UNIX) return -LINUX_EAFNOSUPPORT;
         if (type != SOCK_STREAM && type != SOCK_DGRAM && type != SOCK_SEQPACKET) return -LINUX_ESOCKTNOSUPPORT;
         if (a2 != 0 && a2 != AF_UNIX) return -LINUX_EPROTONOSUPPORT;
-        socket = unix_alloc(task->pid, type);
+        socket = unix_alloc(task->pid, type, task->net_ns);
         if (!socket) return -RELIEFOS_ENOMEM;
         {
             int fd = unix_alloc_fd(task, socket);
@@ -2780,19 +3135,25 @@ static int64_t unix_socket_dispatch(uint64_t number, uint64_t a0, uint64_t a1,
             (a2 != 0 && a2 != AF_UNIX) || (a1 & ~(uint32_t)(15 | SOCK_NONBLOCK | SOCK_CLOEXEC))) {
             return -RELIEFOS_EINVAL;
         }
-        left = unix_alloc(task->pid, type);
+        left = unix_alloc(task->pid, type, task->net_ns);
         if (!left) return -RELIEFOS_ENOMEM;
-        right = unix_alloc(task->pid, type);
+        right = unix_alloc(task->pid, type, task->net_ns);
         if (!right) {
             unix_release_handle(left->handle);
             return -RELIEFOS_ENOMEM;
+        }
+        struct task_identity *identity = unix_process_identity(task);
+        int ret = unix_set_peer_identity(left, identity);
+        if (!ret) ret = unix_set_peer_identity(right, identity);
+        if (ret) {
+            unix_release_handle(left->handle);
+            unix_release_handle(right->handle);
+            return ret;
         }
         left->state = UNIX_SOCKET_CONNECTED;
         right->state = UNIX_SOCKET_CONNECTED;
         left->peer_handle = right->handle;
         right->peer_handle = left->handle;
-        left->peer_pid = task->pid;
-        right->peer_pid = task->pid;
         left->peer_credentials = right->credentials;
         right->peer_credentials = left->credentials;
         left_fd = unix_alloc_fd(task, left);
@@ -2819,10 +3180,10 @@ static int64_t unix_socket_dispatch(uint64_t number, uint64_t a0, uint64_t a1,
     if (number == __NR_bind) {
         struct unix_address target={0};
         if(socket->path_len)return -RELIEFOS_EINVAL;
-        int ret=syscall_unix_address(vfs_system_namespace(),task,a1,(uint32_t)a2,true,&target);
+        int ret=syscall_unix_address(task_lookup_namespace(task), task,a1,(uint32_t)a2,true,&target);
         if(ret)return ret;
         if(!target.length){unix_autobind(socket);return 0;}
-        if(!vfs_path_node(&target.object) && unix_find_path(target.path,target.length,NULL))
+        if(!vfs_path_node(&target.object) && unix_find_path(socket->net_ns,target.path,target.length,NULL))
             return -RELIEFOS_EADDRINUSE;
         socket->bound_inode=target.object;
         for(unsigned i=0;i<target.length;++i)socket->path[i]=target.path[i];
@@ -2832,6 +3193,8 @@ static int64_t unix_socket_dispatch(uint64_t number, uint64_t a0, uint64_t a1,
         uint32_t requested_backlog = (uint32_t)(int32_t)a1;
         if (socket->type == SOCK_DGRAM) return -LINUX_EOPNOTSUPP;
         if (!socket->path_len || socket->state == UNIX_SOCKET_CONNECTED) return -RELIEFOS_EINVAL;
+        int ret = unix_set_peer_identity(socket, unix_process_identity(task));
+        if (ret) return ret;
         if (requested_backlog > UNIX_SOCKET_BACKLOG_MAX)
             requested_backlog = UNIX_SOCKET_BACKLOG_MAX;
         socket->backlog = requested_backlog;
@@ -2839,6 +3202,7 @@ static int64_t unix_socket_dispatch(uint64_t number, uint64_t a0, uint64_t a1,
         socket->pending_limit = requested_backlog + 1u;
         socket->state = UNIX_SOCKET_LISTEN;
         socket->credentials = (struct ucred){(int32_t)sched_task_tgid(task), task->euid, task->egid};
+        socket->peer_credentials = socket->credentials;
         kernel_poll_readiness_notify();
         return 0;
     }
@@ -2869,11 +3233,11 @@ static int64_t unix_socket_dispatch(uint64_t number, uint64_t a0, uint64_t a1,
         struct unix_address target={0};
         struct unix_socket *listener,*server;
         if(socket->state!=UNIX_SOCKET_OPEN)return -RELIEFOS_EISCONN;
-        int ret=syscall_unix_address(vfs_system_namespace(),task,a1,(uint32_t)a2,false,&target);
+        int ret=syscall_unix_address(task_lookup_namespace(task), task,a1,(uint32_t)a2,false,&target);
         if (ret == -RELIEFOS_EAGAIN) return KERNEL_SYSCALL_UNIX_CONNECT_IO_WAIT;
         if(ret)return ret;
         if(!target.length)return -RELIEFOS_EINVAL;
-        listener=unix_find_path(target.path,target.length,&target.object);
+        listener=unix_find_path(socket->net_ns,target.path,target.length,&target.object);
         vfs_path_put(&target.object);
         if (listener && listener->type != socket->type) return -LINUX_EPROTOTYPE;
         if (!listener || listener->state != UNIX_SOCKET_LISTEN) return -LINUX_ECONNREFUSED;
@@ -2883,16 +3247,20 @@ static int64_t unix_socket_dispatch(uint64_t number, uint64_t a0, uint64_t a1,
         }
         ret = unix_pending_reserve(listener, listener->pending_count + 1u);
         if (ret < 0) return ret;
-        server = unix_alloc(listener->owner_pid, listener->type);
+        server = unix_alloc(listener->owner_pid, listener->type, listener->net_ns);
         if (!server) return -RELIEFOS_ENOMEM;
+        ret = unix_set_peer_identity(server, unix_process_identity(task));
+        if (!ret) ret = unix_set_peer_identity(socket, listener->peer_identity);
+        if (ret) {
+            unix_release_handle(server->handle);
+            return ret;
+        }
         server->state = UNIX_SOCKET_CONNECTED;
         server->passcred = listener->passcred;
         server->unaccepted = 1;
         socket->state = UNIX_SOCKET_CONNECTED;
         socket->peer_handle = server->handle;
-        socket->peer_pid = listener->owner_pid;
         server->peer_handle = socket->handle;
-        server->peer_pid = task->pid;
         server->peer_credentials = (struct ucred){(int32_t)sched_task_tgid(task), task->euid, task->egid};
         socket->peer_credentials = listener->credentials;
         server->credentials = listener->credentials;
@@ -2988,6 +3356,11 @@ static int64_t unix_socket_dispatch(uint64_t number, uint64_t a0, uint64_t a1,
  * @note SO_*TIMEO uses scheduler ticks, rounds positive values up, maps an
  * all-zero timeval to an infinite wait, and maps negative seconds to an
  * immediate timeout that getsockopt reports as (0, 0).
+ * SO_REUSEADDR records a boolean without changing name ownership or being
+ * inherited by accepted sockets. Timestamp old/new options share enablement
+ * and select the emitted control-message ABI.
+ * SO_PEERCRED maps a retained global snapshot into the caller's user namespace,
+ * preserving the absent-peer sentinel and the original cached credentials.
  */
 static int unix_socket_option(struct unix_socket *socket, bool setting, int level,
                                int option, uint64_t address, uint64_t length)
@@ -3022,13 +3395,19 @@ static int unix_socket_option(struct unix_socket *socket, bool setting, int leve
             else socket->send_timeout = ticks;
             return 0;
         }
-        if (option != SO_PASSCRED && option != SO_RCVLOWAT) return -LINUX_ENOPROTOOPT;
-        if (length < sizeof(int32_t)) return -RELIEFOS_EINVAL;
+        if (option != SO_PASSCRED && option != SO_RCVLOWAT && option != SO_REUSEADDR &&
+            option != SO_TIMESTAMP_OLD && option != SO_TIMESTAMP_NEW)
+            return -LINUX_ENOPROTOOPT;
+        if ((uint32_t)length < sizeof(int32_t)) return -RELIEFOS_EINVAL;
         int prep=socket_user_prepare(sched_current_task(),address,sizeof(int32_t),false);
         if(prep)return prep;
         if (!user_range_ok(address, sizeof(int32_t))) return -RELIEFOS_EFAULT;
-        int32_t value = *(const int32_t *)(uintptr_t)address;
+        int32_t value;
+        __builtin_memcpy(&value, (const void *)(uintptr_t)address, sizeof(value));
         if (option == SO_PASSCRED) socket->passcred = value != 0;
+        else if (option == SO_REUSEADDR) socket->reuse_address = value != 0;
+        else if (option == SO_TIMESTAMP_OLD || option == SO_TIMESTAMP_NEW)
+            socket->timestamp_option = value ? (uint32_t)option : 0;
         else socket->receive_lowwater = value < 0 ? INT32_MAX : value ? (uint32_t)value : 1;
         return 0;
     }
@@ -3038,6 +3417,7 @@ static int unix_socket_option(struct unix_socket *socket, bool setting, int leve
     if (level != SOL_SOCKET) return -LINUX_ENOPROTOOPT;
     int32_t value = 0;
     struct linux_timeval timeout = {0};
+    struct ucred peer_credentials = socket->peer_credentials;
     const void *data = &value;
     uint32_t size = sizeof(value);
     if(option==SO_ERROR) {
@@ -3046,10 +3426,18 @@ static int unix_socket_option(struct unix_socket *socket, bool setting, int leve
         if(prep==KERNEL_SYSCALL_SWAP_CONTENDED)return prep;
     }
     switch (option) {
-    case SO_PEERCRED: data = &socket->peer_credentials; size = sizeof(socket->peer_credentials); break;
+    case SO_PEERCRED:
+        if (peer_credentials.pid)
+            peer_credentials = socket_user_credentials(sched_current_task(), peer_credentials);
+        data = &peer_credentials;
+        size = sizeof(peer_credentials);
+        break;
     case SO_TYPE: value = (int32_t)socket->type; break;
     case SO_ERROR: value = socket->error; socket->error = 0; break;
     case SO_PASSCRED: value = (int32_t)socket->passcred; break;
+    case SO_REUSEADDR: value = socket->reuse_address; break;
+    case SO_TIMESTAMP_OLD:
+    case SO_TIMESTAMP_NEW: value = socket->timestamp_option == (uint32_t)option; break;
     case SO_RCVLOWAT: value = (int32_t)socket->receive_lowwater; break;
     case SO_SNDLOWAT: value = 1; break;
     case SO_ACCEPTCONN: value = socket->state == UNIX_SOCKET_LISTEN; break;
@@ -3076,6 +3464,66 @@ static int unix_socket_option(struct unix_socket *socket, bool setting, int leve
     prep=socket_user_prepare(sched_current_task(),address,size,true);if(prep)return prep;
     if (size && !user_range_writable(address, size)) return -RELIEFOS_EFAULT;
     for (unsigned i = 0; i < size; ++i) ((uint8_t *)(uintptr_t)address)[i] = ((const uint8_t *)data)[i];
+    *(socklen_t *)(uintptr_t)length = size;
+    return 0;
+}
+
+/**
+ * @brief Return the native 64-bit identifier of an open socket.
+ * @param task Current userspace task under the syscall execution transaction.
+ * @param file Borrowed canonical socket description, preserved across aliases.
+ * @param address User buffer for the cookie.
+ * @param length User pointer to the buffer capacity and resulting length.
+ * @return Zero, a user copy error, or EINVAL for a buffer below eight bytes.
+ * The execution transaction serializes lazy issuance across all socket families.
+ */
+static int socket_cookie_out(struct task *task, struct task_file *file,
+                             uint64_t address, uint64_t length)
+{
+    static uint64_t last_cookie;
+    socklen_t capacity;
+    int ret = socket_user_length(task, length, &capacity);
+    if (ret) return ret;
+    if ((int32_t)capacity < (int32_t)sizeof(file->socket_cookie))
+        return -LINUX_EINVAL;
+    ret = socket_user_prepare(task, address, sizeof(file->socket_cookie), true);
+    if (ret) return ret;
+    if (!user_range_writable(address, sizeof(file->socket_cookie))) return -LINUX_EFAULT;
+
+    if (!file->socket_cookie) {
+        if (++last_cookie == 0) ++last_cookie;
+        file->socket_cookie = last_cookie;
+    }
+    __builtin_memcpy((void *)(uintptr_t)address, &file->socket_cookie,
+                     sizeof(file->socket_cookie));
+    *(socklen_t *)(uintptr_t)length = sizeof(file->socket_cookie);
+    return 0;
+}
+
+/** @brief Copy out a close-on-exec pidfd for the retained peer identity.
+ * @param task Current userspace task, serialized against descriptor changes.
+ * @param peer Borrowed socket's peer identity, nullable.
+ * @param address User buffer for the native integer result.
+ * @param length In/out Linux socklen_t pointer.
+ * @return Zero, ENODATA for absent peer identity, or copy/descriptor errno.
+ * Prepare both user operands before publishing any new descriptor.
+ */
+static int socket_peer_pidfd_out(struct task *task, struct task_identity *peer,
+                                 uint64_t address, uint64_t length)
+{
+    socklen_t capacity;
+    int ret = socket_user_length(task, length, &capacity);
+    if (ret) return ret;
+    if ((int32_t)capacity < 0) return -LINUX_EINVAL;
+    if (!peer) return -LINUX_ENODATA;
+
+    socklen_t size = capacity < sizeof(int) ? capacity : sizeof(int);
+    ret = socket_user_prepare(task, address, size, true);
+    if (ret) return ret;
+    if (size && !user_range_writable(address, size)) return -LINUX_EFAULT;
+    int fd = task_pidfd_install(task, peer, 0);
+    if (fd < 0) return fd;
+    if (size) __builtin_memcpy((void *)(uintptr_t)address, &fd, size);
     *(socklen_t *)(uintptr_t)length = size;
     return 0;
 }
@@ -3114,7 +3562,13 @@ int64_t syscall_socket_dispatch(uint64_t number, uint64_t a0, uint64_t a1,
         task = sched_current_task();
         file = task_file_for_io(task, (int)a0);
         if (!file) return -RELIEFOS_EBADF;
+        if (number == __NR_getsockopt && (int)a1 == SOL_SOCKET && (int)a2 == SO_COOKIE &&
+            (file->flags & TASK_FILE_FLAG_SOCKET))
+            return socket_cookie_out(task, file, a3, a4);
         struct unix_socket *socket = unix_from_file(file);
+        if (number == __NR_getsockopt && (int)a1 == SOL_SOCKET && (int)a2 == SO_PEERPIDFD &&
+            (file->flags & TASK_FILE_FLAG_SOCKET))
+            return socket_peer_pidfd_out(task, socket ? socket->peer_identity : NULL, a3, a4);
         if (socket) return unix_socket_option(socket, number == __NR_setsockopt,
                                              (int)a1, (int)a2, a3, a4);
         if (file->flags & TASK_FILE_FLAG_SOCKET_INET)
@@ -3280,15 +3734,17 @@ int64_t syscall_socket_dispatch(uint64_t number, uint64_t a0, uint64_t a1,
     return unix_socket_dispatch(number, a0, a1, a2, a3);
 }
 
-/** @brief Render live UNIX socket metadata with no kernel pointer disclosure.
+/** @brief Render live UNIX socket metadata in the caller's network namespace.
  * @param s Required slice; caller holds execution ownership over registry.
  * References, type, state and names come from actual live socket objects.
  */
 void unix_proc_emit(struct text_stream *s)
 {
+    const struct task *task = sched_current_task();
+    struct net_namespace *ns = task ? task->net_ns : NULL;
     text_string(s, "Num       RefCount Protocol Flags    Type St Inode Path\n");
     for (struct unix_socket *u = unix_sockets; u; u = u->registry_next) {
-        if (!u->used)
+        if (!u->used || u->net_ns != ns)
             continue;
         text_string(s, "0000000000000000: ");
         text_hex(s, u->refs, 8);

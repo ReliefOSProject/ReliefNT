@@ -198,7 +198,7 @@ int main(int argc, char **argv)
         CHECK(nnp(PR_SET_NO_NEW_PRIVS, 0) == -1 && errno == EINVAL);
         return 0;
     }
-    puts("[credentials] BEGIN raw Linux syscall and musl setxid contracts");
+    puts("[credentials] BEGIN raw Linux syscall and libc credential contracts");
     struct { const char *name; int (*run)(void); } cases[] = {
         {"saved IDs and groups", saved_ids}, {"filesystem IDs", fs_ids},
         {"root capability drop", capability_drop}, {"thread credentials", thread_ids},

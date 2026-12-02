@@ -36,6 +36,8 @@ static int wait_prepare_output(uint64_t address,uint64_t size)
  * @param a5 Sixth native ABI argument.
  * @return Original result, negative errno, or internal blocking/retry status.
  * @note The caller retains the kernel execution transaction and descriptor pins.
+ * Wait snapshots hold global UIDs through retries. Final waitid copyout maps
+ * actual event UIDs into the caller's namespace and preserves no-event zeros.
  */
 int64_t syscall_legacy_process(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
 {
@@ -87,7 +89,7 @@ int64_t syscall_legacy_process(uint64_t number, uint64_t a0, uint64_t a1, uint64
         int32_t dirfd=at ? (int32_t)a0 : LINUX_AT_FDCWD;
         struct task_user_text raw={0};struct vfs_lookup_result found={0};
         int rc=task_lookup_user_text(task,at ? a1 : a0,VFS_PATH_MAX,false,&raw);if(rc)return rc;
-        rc=resolve_kernel_object_at_flags(vfs_system_namespace(),task,dirfd,raw.text,
+        rc=resolve_kernel_object_at_flags(task_lookup_namespace(task), task,dirfd,raw.text,
             (flags&LINUX_AT_EMPTY_PATH)!=0,false,flags&LINUX_AT_SYMLINK_NOFOLLOW ? 0 : VFS_LOOKUP_FOLLOW,&found);
         if(!rc && vfs_path_node(&found.path)->type==RELIEFOS_FS_TYPE_SYMLINK)rc=-LINUX_ELOOP;
         char *execfn=NULL;
@@ -230,6 +232,9 @@ int64_t syscall_legacy_process(uint64_t number, uint64_t a0, uint64_t a1, uint64
         } else if (pid <= 0) pid = -RELIEFOS_ECHILD;
         if (a2) {
             if (!user_range_writable(a2, sizeof(info))) return -RELIEFOS_EFAULT;
+            if (pid > 0)
+                info.fields.child.uid = user_namespace_id_from_kernel_munged(
+                    sched_current_task()->user_ns, false, info.fields.child.uid);
             *(struct linux_siginfo *)(uintptr_t)a2 = info;
         }
         return pid < 0 ? pid : 0;

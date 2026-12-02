@@ -4,7 +4,7 @@
 
 #include <reliefnt/paging.h>
 
-/* Regression fixture for the Alpine Clang dynamic-link failure.
+/* Regression fixture for the Clang dynamic-link failure.
  *
  * musl's ldso reserves one whole PT_LOAD span per shared object with a single
  * mmap (map_library in third_party/musl/ldso/dynlink.c), so a program's

@@ -1,31 +1,42 @@
 #include <reliefnt/console.h>
+#include <linux/in.h>
 #include <assert.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <reliefnt/net_namespace.h>
 #include "modules/network.h"
 #include "../../kernel/syscall/ipc/socket.c"
 #include "../../net/proc.c"
 
+/* Native IPv6 routing is enabled only for passive option inheritance checks. */
+static bool ipv6_passive_options;
 /* IPv4-only legacy state fixture: native IPv6 transport has its own link model. */
-__attribute__((weak)) uint32_t net_ipv6_addresses(struct net_ipv6_address *out,uint32_t cap)
-{ (void)out; (void)cap; return 0; }
-__attribute__((weak)) uint32_t net_ipv6_routes(struct net_ipv6_route *out,uint32_t cap)
-{ (void)out; (void)cap; return 0; }
-__attribute__((weak)) int net_ipv6_route(const struct in6_addr *dst,uint32_t scope,
+__attribute__((weak)) uint32_t net_ipv6_addresses(struct net_namespace *ns, struct net_ipv6_address *out,uint32_t cap)
+{ (void)ns; (void)out; (void)cap; return 0; }
+__attribute__((weak)) uint32_t net_ipv6_routes(struct net_namespace *ns, struct net_ipv6_route *out,uint32_t cap)
+{ (void)ns; (void)out; (void)cap; return 0; }
+__attribute__((weak)) int net_ipv6_route(struct net_namespace *ns, const struct in6_addr *dst,uint32_t scope,
                                          const struct in6_addr *bound,struct net_ipv6_path *path)
-{ (void)dst; (void)scope; (void)bound; (void)path; return -LINUX_ENETUNREACH; }
+{
+    (void)ns; (void)scope;
+    if (!ipv6_passive_options) return -LINUX_ENETUNREACH;
+    *path = (struct net_ipv6_path){.source = *bound, .destination = *dst, .ifindex = 2, .mtu = 1280};
+    return 0;
+}
 __attribute__((weak)) uint16_t net_ipv6_checksum(const struct in6_addr *src,const struct in6_addr *dst,
                                                   uint8_t protocol,const void *data,uint32_t length)
 { (void)src; (void)dst; (void)protocol; (void)data; (void)length; return 0; }
-__attribute__((weak)) int net_ipv6_output(const struct net_ipv6_path *path,uint8_t protocol,const void *data,
+__attribute__((weak)) int net_ipv6_output(struct net_namespace *ns, const struct net_ipv6_path *path,uint8_t protocol,const void *data,
                                            uint32_t length,int hops,uint32_t flowinfo,bool df,bool loop)
-{ (void)path; (void)protocol; (void)data; (void)length; (void)hops; (void)flowinfo; (void)df; (void)loop; return -LINUX_ENETUNREACH; }
+{ (void)ns; (void)path; (void)protocol; (void)data; (void)length; (void)hops; (void)flowinfo; (void)df; (void)loop; return ipv6_passive_options ? 0 : -LINUX_ENETUNREACH; }
 __attribute__((weak)) bool net_ipv6_maintenance_pending(void) { return false; }
 __attribute__((weak)) void net_ipv6_poll(void) {}
 __attribute__((weak)) void net_ipv6_input(const uint8_t *frame,uint32_t length) { (void)frame; (void)length; }
 __attribute__((weak)) void net_ipv6_transport_proc_emit(struct text_stream *stream,const char *leaf)
 { (void)stream; (void)leaf; }
+__attribute__((weak)) void net_ipv6_transport_proc_emit_on(struct net_namespace *ns, struct text_stream *stream,const char *leaf)
+{ (void)ns; (void)stream; (void)leaf; }
 __attribute__((weak)) int task_netlink_send(struct task_file *file,const void *data,uint32_t length,
                                             uint32_t flags,uint64_t address,uint32_t size)
 { (void)file; (void)data; (void)length; (void)flags; (void)address; (void)size; return -LINUX_EBADF; }
@@ -41,7 +52,9 @@ static uint32_t sent_length;
 static uint32_t sent_count;
 static int send_error;
 static bool arp_reply_pending;
+static bool fixture_nic_ready = true;
 static int allocation_failure;
+static int allocation_fail_after = -1;
 static int buffers;
 static bool advance_poll_clock;
 static struct task current_task;
@@ -52,12 +65,15 @@ static unsigned sleep_deadlines;
 static unsigned network_poll_count;
 void *kernel_malloc(size_t size)
 {
+    if (allocation_fail_after == 0) return NULL;
+    if (allocation_fail_after > 0) --allocation_fail_after;
     void *p = allocation_failure ? NULL : malloc(size);
     if (p) ++buffers;
     return p;
 }
 void kernel_free(void *p) { if (p) { --buffers; free(p); } }
 uint64_t time_uptime_ms(void) { return now_ms; }
+int e1000_is_ready(void) { return fixture_nic_ready; }
 const uint8_t *e1000_mac(void) { static const uint8_t mac[6] = {2, 3, 4, 5, 6, 7}; return mac; }
 void e1000_get_info(struct e1000_info *info) { *info = (struct e1000_info){.present=1, .active=1}; }
 int e1000_send(const void *data, uint32_t length)
@@ -94,9 +110,9 @@ int e1000_poll(void *frame, uint32_t capacity, uint32_t *length)
     *length = 42;
     return 1;
 }
-void net_udp_input(uint32_t source, uint32_t destination, uint16_t source_port,
-                   uint16_t destination_port, const void *data, uint32_t length, int ifindex)
-{ (void)ifindex; (void)source; (void)destination; (void)source_port; (void)destination_port; (void)data; (void)length; }
+void net_udp_input_ex(struct net_namespace *ns, uint32_t source, uint32_t destination, uint16_t source_port,
+                       uint16_t destination_port, const void *data, uint32_t length, int ifindex, uint8_t ttl)
+{ (void)ns; (void)ifindex; (void)source; (void)destination; (void)source_port; (void)destination_port; (void)data; (void)length; (void)ttl; }
 void net_packet_input(const void *frame, uint32_t length) { (void)frame; (void)length; }
 void console_printf(const char *format, ...) { (void)format; }
 
@@ -122,6 +138,10 @@ uint32_t kernel_wait_queue_wake_all(struct kernel_wait_queue *queue)
 void kernel_wait_queue_init(struct kernel_wait_queue *queue)
 { __builtin_memset(queue, 0, sizeof(*queue)); }
 void kernel_poll_readiness_notify(void) { }
+/** @brief Discard sysfs events outside this TCP-only fixture's receive model. */
+__attribute__((weak)) void netlink_uevent_network(struct net_namespace *ns, const char *action,
+    const char *devpath, const char *subsystem, const char *properties, uint32_t length)
+{ (void)ns; (void)action; (void)devpath; (void)subsystem; (void)properties; (void)length; }
 int task_packet_send(struct task_file *file, const void *buffer, uint32_t length,
                      uint32_t flags, uint64_t address, uint32_t address_length)
 { (void)file; (void)buffer; (void)length; (void)flags; (void)address; (void)address_length; return -LINUX_EOPNOTSUPP; }
@@ -137,13 +157,17 @@ int task_udp_recv(struct task_file *file, void *buffer, uint32_t length,
 
 /* UDP and NIC counters are separate owners; this fixture only supplies their
  * boundaries. TCP, route, ARP and UNIX emitters execute production bodies. */
-void net_udp_proc_emit(struct text_stream *stream)
+void net_udp_proc_emit(struct net_namespace *ns, struct text_stream *stream)
 {
+    (void)ns;
     (void)stream;
     abort();
 }
-void net_loopback_proc_emit(struct text_stream *stream)
+void net_udp6_proc_emit(struct net_namespace *ns, struct text_stream *stream)
+{ (void)ns; (void)stream; abort(); }
+void net_loopback_proc_emit(struct net_namespace *ns, struct text_stream *stream)
 {
+    (void)ns;
     (void)stream;
     abort();
 }
@@ -278,7 +302,7 @@ static void test_window_edges(struct net_socket *s)
 
 static void test_nonblocking_tcp_send_without_ack(void)
 {
-    struct net_socket *socket = net_socket_alloc(7, 1000);
+    struct net_socket *socket = net_socket_alloc(NULL, 7, 1000);
     struct task_file file = {0};
     uint8_t payload[70000];
     unsigned sent_before;
@@ -377,7 +401,7 @@ static void test_nonblocking_tcp_send_without_ack(void)
 
 static void test_tcp_peer_window_and_persist(void)
 {
-    struct net_socket *socket = net_socket_alloc(8, 1000);
+    struct net_socket *socket = net_socket_alloc(NULL, 8, 1000);
     struct reliefos_net_socket_io request = {0};
     uint8_t payload[5000];
     unsigned before;
@@ -417,7 +441,7 @@ static void test_tcp_peer_window_and_persist(void)
     assert(socket->peer_window == 0 && socket->tx_sent == 1900);
 
     net_socket_clear(socket);
-    socket = net_socket_alloc(8, 1000);
+    socket = net_socket_alloc(NULL, 8, 1000);
     assert(socket);
     assert(!net_socket_nodelay(socket->handle, true, &nodelay));
     socket->state = RELIEFOS_NET_TCP_ESTABLISHED;
@@ -481,7 +505,7 @@ static void test_tcp_peer_window_and_persist(void)
  */
 static void test_tcp_nodelay(void)
 {
-    struct net_socket *socket = net_socket_alloc(36, 1000);
+    struct net_socket *socket = net_socket_alloc(NULL, 36, 1000);
     assert(socket);
     socket->state = RELIEFOS_NET_TCP_ESTABLISHED;
     socket->local_ip = 0x0a25000f; socket->remote_ip = 0x0a250002;
@@ -550,7 +574,7 @@ static void test_tcp_nodelay(void)
 
 static void test_tcp_timeouts_and_read_errors(void)
 {
-    struct net_socket *socket = net_socket_alloc(9, 1000);
+    struct net_socket *socket = net_socket_alloc(NULL, 9, 1000);
     struct task_file file = {0};
     struct linux_timeval timeout = {.tv_sec = 0, .tv_usec = 25000};
     struct linux_timeval observed = {0};
@@ -626,7 +650,7 @@ static void test_tcp_timeouts_and_read_errors(void)
 
 static void test_negative_socket_timeout_seconds_clamp_to_immediate(void)
 {
-    struct net_socket *inet = net_socket_alloc(35, 1000);
+    struct net_socket *inet = net_socket_alloc(NULL, 35, 1000);
     struct kernel_wait_queue unix_wait = {0};
     struct task_file unix_file = {0};
     struct unix_socket unix = {
@@ -718,7 +742,7 @@ static void test_socket_registry_growth_and_legacy_snapshot(void)
     };
     struct task viewer = {.role = RELIEFOS_AUTH_ROLE_ADMIN};
     for (unsigned i = 0; i < 24; ++i) {
-        sockets[i] = net_socket_alloc(100u + i, 1000u);
+        sockets[i] = net_socket_alloc(NULL, 100u + i, 1000u);
         assert(sockets[i]);
         for (unsigned j = 0; j < i; ++j) {
             assert(sockets[i] != sockets[j]);
@@ -741,7 +765,7 @@ static void test_tcp_release_then_owner_exit_drains_queued_bytes(void)
 {
     const uint32_t owner_pid = 27;
     uint8_t payload[NET_TCP_MSS * 4u + 37u];
-    struct net_socket *socket = net_socket_alloc(owner_pid, 1000);
+    struct net_socket *socket = net_socket_alloc(NULL, owner_pid, 1000);
     struct task_file file = {0};
     struct reliefos_net_socket_io request = {0};
     uint32_t initial_seq = 71000;
@@ -823,7 +847,7 @@ static void test_tcp_release_then_owner_exit_drains_queued_bytes(void)
 
 static void test_tcp_fin_retransmit_ack_and_half_close(void)
 {
-    struct net_socket *socket = net_socket_alloc(31, 1000);
+    struct net_socket *socket = net_socket_alloc(NULL, 31, 1000);
     struct reliefos_net_socket_io request = {0};
     uint8_t received[8] = {0};
     uint8_t peer_data[] = {0x41, 0x42, 0x43};
@@ -922,7 +946,7 @@ static void test_tcp_fin_retransmit_ack_and_half_close(void)
 
 static void test_tcp_peer_half_close_allows_reply(void)
 {
-    struct net_socket *socket = net_socket_alloc(34, 1000);
+    struct net_socket *socket = net_socket_alloc(NULL, 34, 1000);
     struct reliefos_net_socket_io request = {0};
     uint8_t reply[] = {0x51, 0x52, 0x53, 0x54};
     uint8_t received = 0;
@@ -1004,7 +1028,7 @@ static void test_tcp_peer_half_close_allows_reply(void)
 
 static void test_tcp_unacknowledged_fin_is_not_reclaimed(void)
 {
-    struct net_socket *socket = net_socket_alloc(32, 1000);
+    struct net_socket *socket = net_socket_alloc(NULL, 32, 1000);
     int32_t handle;
     assert(socket);
     socket->state = RELIEFOS_NET_TCP_ESTABLISHED;
@@ -1040,7 +1064,7 @@ static void test_tcp_unacknowledged_fin_is_not_reclaimed(void)
 
 static void test_tcp_out_of_window_segment_cannot_ack_data(void)
 {
-    struct net_socket *socket = net_socket_alloc(33, 1000);
+    struct net_socket *socket = net_socket_alloc(NULL, 33, 1000);
     uint32_t original_seq;
     uint32_t original_ack;
     uint32_t original_window;
@@ -1084,7 +1108,7 @@ static void test_tcp_route_gateway_change(void)
     net_config.gateway_ip = 0x0a250002;
     net_arp_store_on(2, 0x0a250002, first_mac);
     net_arp_store_on(2, 0x0a250003, second_mac);
-    struct net_socket *socket = net_socket_alloc(7, 1000);
+    struct net_socket *socket = net_socket_alloc(NULL, 7, 1000);
     assert(socket);
     socket->local_ip = net_config.local_ip;
     socket->remote_ip = 0x08080808;
@@ -1103,8 +1127,8 @@ static void test_tcp_route_gateway_change(void)
 
 static void test_tcp_bound_device_local_delivery(void)
 {
-    struct net_socket *listener = net_socket_alloc(7, 1000);
-    struct net_socket *client = net_socket_alloc(7, 1000);
+    struct net_socket *listener = net_socket_alloc(NULL, 7, 1000);
+    struct net_socket *client = net_socket_alloc(NULL, 7, 1000);
     assert(listener && client);
     uint32_t index = 2;
     assert(!net_socket_bound_device(listener->handle, true, &index));
@@ -1125,8 +1149,8 @@ static void test_tcp_bound_device_local_delivery(void)
 
 static void test_tcp_matching_and_scope_isolation(void)
 {
-    struct net_socket *first = net_socket_alloc(7, 1000);
-    struct net_socket *second = net_socket_alloc(7, 1000);
+    struct net_socket *first = net_socket_alloc(NULL, 7, 1000);
+    struct net_socket *second = net_socket_alloc(NULL, 7, 1000);
     assert(first && second);
     first->state = second->state = RELIEFOS_NET_TCP_ESTABLISHED;
     first->local_ip = second->local_ip = 0x0a25000f;
@@ -1135,8 +1159,8 @@ static void test_tcp_matching_and_scope_isolation(void)
     first->remote_port = second->remote_port = 80;
     first->bound_ifindex = 2;
     second->bound_ifindex = 3;
-    assert(net_socket_match(2,0x0a250002,0x0a25000f,80,55052) == first);
-    assert(net_socket_match(3,0x0a250002,0x0a25000f,80,55052) == second);
+    assert(net_socket_match(NULL, 2,0x0a250002,0x0a25000f,80,55052) == first);
+    assert(net_socket_match(NULL, 3,0x0a250002,0x0a25000f,80,55052) == second);
     first->resolving_neighbor = true;
     unsigned before = sent_count;
     assert(net_send_tcp_socket(first,1,1,TCP_FLAG_ACK,NULL,0) == -LINUX_EAGAIN);
@@ -1144,7 +1168,7 @@ static void test_tcp_matching_and_scope_isolation(void)
     assert(sent_count == before);
     net_socket_clear(second);
     net_socket_clear(first);
-    first = net_socket_alloc(7,1000);
+    first = net_socket_alloc(NULL, 7,1000);
     assert(first && !net_socket_set_ipv6(first->handle,true));
     uint32_t index=2;
     assert(!net_socket_bound_device(first->handle,true,&index));
@@ -1154,12 +1178,454 @@ static void test_tcp_matching_and_scope_isolation(void)
     net_socket_clear(first);
 }
 
+
+/* Removing the creating scope from tuple lookup, deferred input or proc must
+ * break these exchanges even when both namespaces use identical four-tuples. */
+static void drain_tcp_loop(void)
+{
+    for (unsigned pass = 0; pass < 32 && net_tcp_loop_pending(); ++pass)
+        net_tcp_loop_service();
+    assert(!net_tcp_loop_pending());
+}
+
+static struct net_socket *open_scoped_tcp(struct net_namespace *ns)
+{
+    current_task.net_ns = ns;
+    struct reliefos_net_socket_open request = {
+        .domain = RELIEFOS_NET_AF_INET, .type = RELIEFOS_NET_SOCK_STREAM};
+    assert(!net_socket_open(&request, 7, 1000));
+    assert(request.status == RELIEFOS_NET_STATUS_OK);
+    net_socket_pin_fd(request.socket);
+    assert(net_socket_namespace(request.socket) == ns);
+    return net_socket_find(request.socket, 0, 1);
+}
+
+static void assert_tcp_proc_scope(struct net_namespace *ns, int present, int absent)
+{
+    current_task.net_ns = ns;
+    char text[4096] = {0}, identity[64];
+    struct text_stream stream = {.buffer = text, .capacity = sizeof(text) - 1};
+    assert(!net_proc_emit(&stream, "tcp"));
+    snprintf(identity, sizeof(identity), " %llu\n",
+             (unsigned long long)((2ULL << 60) | (uint32_t)present));
+    assert(strstr(text, identity));
+    snprintf(identity, sizeof(identity), " %llu\n",
+             (unsigned long long)((2ULL << 60) | (uint32_t)absent));
+    assert(!strstr(text, identity));
+}
+
+static void test_tcp_creating_network(void)
+{
+    int baseline = buffers;
+    struct task saved = current_task;
+    struct net_namespace *spaces[2];
+    struct net_socket *listeners[2], *clients[2], *children[2];
+    for (unsigned i = 0; i < 2; ++i) {
+        assert(!net_namespace_create(NULL, &spaces[i]));
+        assert(!net_interface_set_up(spaces[i], NET_IF_LOOPBACK, true));
+        listeners[i] = open_scoped_tcp(spaces[i]);
+        clients[i] = open_scoped_tcp(spaces[i]);
+        assert(!tcp_bind_port(listeners[i], 0x7f000001, 55100));
+        assert(!net_socket_listen_fd(listeners[i]->handle, 2));
+        assert(!tcp_bind_port(clients[i], 0x7f000001, 55101));
+        uint32_t physical = 2;
+        assert(!net_socket_bound_device(clients[i]->handle, true, &physical));
+        physical = 0;
+        assert(!net_socket_bound_device(clients[i]->handle, true, &physical));
+    }
+    current_task.net_ns = NULL;
+    for (unsigned i = 0; i < 2; ++i) {
+        uint64_t references = spaces[i]->references;
+        assert(net_socket_connect_fd(clients[i]->handle, 0x7f000001, 55100, true) == -LINUX_EINPROGRESS);
+        assert(spaces[i]->references == references + 1); /* Queued SYN retains scope. */
+    }
+    drain_tcp_loop();
+    for (unsigned i = 0; i < 2; ++i) {
+        assert(clients[i]->state == RELIEFOS_NET_TCP_ESTABLISHED);
+        int handle = net_socket_accept_peek(listeners[i]->handle);
+        assert(handle > 0 && !net_socket_accept_commit(listeners[i]->handle, handle));
+        children[i] = net_socket_find(handle, 0, 1);
+        assert(net_socket_namespace(handle) == spaces[i]);
+        assert(spaces[i]->references == 4); /* Caller, listener, client and child. */
+    }
+    for (unsigned i = 0; i < 2; ++i) {
+        current_task.net_ns = spaces[1 - i];
+        struct task_file file = {.flags = TASK_FILE_FLAG_SOCKET_INET | RELIEFOS_O_NONBLOCK,
+                                 .aux = clients[i]->handle};
+        const char *payload = i ? "second" : "first";
+        assert(task_inet_write(&file, payload, 6) == 6);
+        net_tcp_service_sockets();
+        drain_tcp_loop();
+        assert(!children[1 - i]->rx_len);
+        file.aux = children[i]->handle;
+        char data[6];
+        assert(task_inet_read(&file, data, sizeof(data)) == 6);
+        assert(!memcmp(data, payload, 6));
+        drain_tcp_loop();
+        assert_tcp_proc_scope(spaces[i], children[i]->handle, children[1 - i]->handle);
+    }
+    uint8_t packet[40] = {0x45}, source_mac[6] = {2,9,8,7,6,5};
+    net_put_u32(packet + 12, 0x7f000001);
+    net_put_u32(packet + 16, 0x7f000001);
+    net_put_u16(packet + 20, 55100);
+    net_put_u16(packet + 22, 55101);
+    net_put_u32(packet + 24, clients[0]->remote_seq);
+    packet[32] = 0x50;
+    packet[33] = TCP_FLAG_RST;
+    net_put_u16(packet + 36, net_tcp_checksum(0x7f000001, 0x7f000001, packet + 20, 20));
+    net_handle_tcp_on(NULL, 2, packet, sizeof(packet), 20, 0x7f000001, source_mac, NULL);
+    /* Driver detach is initial ingress ownership, even for an equal ifindex. */
+    net_device_detached(NET_IF_LOOPBACK);
+    for (unsigned i = 0; i < 2; ++i) {
+        assert(clients[i]->state == RELIEFOS_NET_TCP_ESTABLISHED);
+        assert(!net_socket_error(clients[i]->handle, false));
+        net_socket_clear(children[i]);
+        net_socket_clear(clients[i]);
+        net_socket_clear(listeners[i]);
+        assert(spaces[i]->references == 1);
+        net_namespace_put(spaces[i]);
+    }
+    current_task = saved;
+    assert(buffers == baseline);
+    puts("PASS TCP creating-net IPv4 bind, handshake, accept, OFD data, proc, detach and queue references");
+}
+
+/* A queued frame must keep its namespace alive after both endpoints disappear,
+ * and a down-loopback drop must release that last queue ownership. */
+static void test_tcp_loopback_queue_lifetime(void)
+{
+    int baseline = buffers;
+    struct task saved = current_task;
+    struct net_namespace *ns;
+    assert(!net_namespace_create(NULL, &ns));
+    assert(!net_interface_set_up(ns, NET_IF_LOOPBACK, true));
+    struct net_socket *listener = open_scoped_tcp(ns);
+    struct net_socket *client = open_scoped_tcp(ns);
+    assert(!tcp_bind_port(listener, 0x7f000001, 55102));
+    assert(!net_socket_listen_fd(listener->handle, 1));
+    assert(net_socket_connect_fd(client->handle, 0x7f000001, 55102, true) == -LINUX_EINPROGRESS);
+    assert(ns->references == 4);
+    for (unsigned i = 1; i < 32; ++i)
+        assert(net_send_tcp_socket(client, 1, 1, TCP_FLAG_ACK, NULL, 0) >= 0);
+    assert(ns->references == 35);
+    assert(net_send_tcp_socket(client, 1, 1, TCP_FLAG_ACK, NULL, 0) == -LINUX_ENOBUFS);
+    assert(ns->references == 35);
+    net_socket_clear(client);
+    net_socket_clear(listener);
+    assert(ns->references == 33);
+    assert(!net_interface_set_up(ns, NET_IF_LOOPBACK, false));
+    net_namespace_put(ns);
+    current_task = saved;
+    drain_tcp_loop();
+    assert(buffers == baseline && !net_sockets);
+    puts("PASS TCP queued scope survives endpoints and queue-full failure and down-lo drop balance references");
+}
+
+static void test_tcp_legacy_scoped_connect(void)
+{
+    int baseline = buffers;
+    struct task saved = current_task;
+    struct net_namespace *ns;
+    assert(!net_namespace_create(NULL, &ns));
+    assert(!net_interface_set_up(ns, NET_IF_LOOPBACK, true));
+    struct net_socket *listener = open_scoped_tcp(ns);
+    struct net_socket *client = open_scoped_tcp(ns);
+    struct net_socket *hostname = open_scoped_tcp(ns);
+    assert(!tcp_bind_port(listener, 0x7f000001, 55103));
+    assert(!net_socket_listen_fd(listener->handle, 1));
+    current_task.net_ns = NULL;
+    fixture_nic_ready = false;
+    unsigned sends = sent_count, polls = network_poll_count;
+    struct reliefos_net_socket_connect request = {
+        .socket = hostname->handle, .host = "namespace.invalid", .port = 80, .timeout_ms = 10};
+    assert(!net_socket_connect(&request, 7));
+    assert(request.status == RELIEFOS_NET_STATUS_NO_ADDRESS);
+    assert(net_socket_error(hostname->handle, true) == LINUX_ENETUNREACH);
+    assert(sent_count == sends && network_poll_count == polls);
+    request = (struct reliefos_net_socket_connect){
+        .socket = client->handle, .host = "127.0.0.1", .port = 55103, .timeout_ms = 10};
+    assert(!net_socket_connect(&request, 7));
+    assert(request.status == RELIEFOS_NET_STATUS_OK);
+    assert(request.local_ip == 0x7f000001 && request.remote_ip == 0x7f000001);
+    assert(client->ifindex == NET_IF_LOOPBACK && sent_count == sends);
+    int child = net_socket_accept_peek(listener->handle);
+    assert(child > 0 && net_socket_namespace(child) == ns);
+    net_socket_clear(net_socket_find(child, 0, 1));
+    net_socket_clear(client);
+    net_socket_clear(hostname);
+    net_socket_clear(listener);
+    drain_tcp_loop();
+    assert(ns->references == 1);
+    fixture_nic_ready = true;
+    current_task = saved;
+    net_namespace_put(ns);
+    assert(buffers == baseline);
+    puts("PASS legacy TCP uses creating-net numeric routes and rejects hostname without global resolver/NIC setup");
+}
+
+static void test_tcp_namespace_failures_and_owner(void)
+{
+    int baseline = buffers;
+    struct task saved = current_task;
+    struct user_namespace *owner, *sibling;
+    assert(!user_namespace_create(&current_task, &owner));
+    assert(!user_namespace_create(&current_task, &sibling));
+    struct net_namespace *ns;
+    assert(!net_namespace_create(owner, &ns));
+    assert(!net_interface_set_up(ns, NET_IF_LOOPBACK, true));
+    int before_socket = buffers;
+    for (int fail = 0; fail < 3; ++fail) {
+        allocation_fail_after = fail;
+        assert(!net_socket_alloc(ns, 7, 1000));
+        allocation_fail_after = -1;
+        assert(ns->references == 1 && buffers == before_socket && !net_sockets);
+    }
+    current_task.user_ns = owner;
+    current_task.cap_effective = 1ULL << CAP_NET_BIND_SERVICE;
+    struct net_socket *allowed = open_scoped_tcp(ns);
+    struct net_socket *denied = open_scoped_tcp(ns);
+    struct net_socket *initial = open_scoped_tcp(NULL);
+    current_task.net_ns = NULL;
+    assert(!tcp_bind_port(allowed, 0x7f000001, 100));
+    assert(tcp_bind_port(initial, 0, 100) == -LINUX_EACCES);
+    current_task.user_ns = sibling;
+    assert(tcp_bind_port(denied, 0x7f000001, 101) == -LINUX_EACCES);
+    current_task.user_ns = owner;
+    current_task.cap_effective = 0;
+    assert(tcp_bind_port(denied, 0x7f000001, 101) == -LINUX_EACCES);
+    int handle = denied->handle;
+    net_socket_release_fd(handle);
+    assert(!net_socket_find(handle, 0, 1));
+    net_socket_release_fd(initial->handle);
+    handle = allowed->handle;
+    net_socket_release_fd(handle);
+    assert(!net_socket_find(handle, 0, 1));
+    now_ms += NET_SOCKET_CLOSE_HOLD_MS + 1;
+    net_socket_gc();
+    assert(!net_sockets && ns->references == 1 && buffers == before_socket);
+    net_namespace_put(ns);
+    current_task = saved;
+    user_namespace_put(owner);
+    user_namespace_put(sibling);
+    assert(buffers == baseline);
+    puts("PASS TCP owner CAP_NET_BIND_SERVICE, staged ENOMEM and release/GC references");
+}
+
+/* Holding a closed listener's port until GC makes each resolved restart
+ * report a spurious second LLMNR responder. No clock advance is allowed here. */
+static void test_tcp_listener_restart_releases_binding(void)
+{
+    int baseline = buffers;
+    struct task saved = current_task;
+    struct net_namespace *isolated;
+    assert(!net_namespace_create(NULL, &isolated));
+    struct net_namespace *spaces[] = {NULL, isolated};
+    for (unsigned scope = 0; scope < 2; ++scope) {
+        for (unsigned family = 0; family < 2; ++family) {
+            for (unsigned listening = 0; listening < 2; ++listening) {
+                struct net_namespace *ns = spaces[scope];
+                int before_socket = buffers;
+                uint64_t references = isolated->references;
+                struct sockaddr_in6 address = {.sin6_family = AF_INET6,
+                    .sin6_port = __builtin_bswap16(5355)};
+                struct net_socket *original = open_scoped_tcp(ns);
+                int old_handle = original->handle;
+                assert(!net_socket_set_ipv6(old_handle, family != 0));
+                assert(!net_socket_bind6_fd(old_handle, &address));
+                int reuse = 1;
+                assert(!net_socket_reuse(old_handle, true, &reuse));
+                if (listening) assert(!net_socket_listen_fd(old_handle, 8));
+
+                struct net_socket *replacement = open_scoped_tcp(ns);
+                int new_handle = replacement->handle;
+                assert(!net_socket_set_ipv6(new_handle, family != 0));
+                assert(net_socket_bind6_fd(new_handle, &address) == -LINUX_EADDRINUSE);
+                /* A live original description keeps its port reserved. */
+                assert(net_socket_find(old_handle, 0, 1));
+                net_socket_release_fd(old_handle);
+                assert(!net_socket_bind6_fd(new_handle, &address));
+                assert(!net_socket_find(old_handle, 0, 1));
+                assert(!net_socket_listen_fd(new_handle, 8));
+                net_socket_release_fd(new_handle);
+                assert(!net_socket_find(new_handle, 0, 1));
+                assert(isolated->references == references && buffers == before_socket);
+            }
+        }
+    }
+    current_task = saved;
+    net_namespace_put(isolated);
+    assert(buffers == baseline);
+    puts("PASS TCP IPv4/IPv6 listener restart releases ports, buffers and network references immediately");
+}
+
+/* Rejecting receive options, conflating their flags, or leaking reused state
+ * breaks the stream socket contract used by systemd's IPv6 listeners. */
+static void test_tcp_ipv6_receive_options(void)
+{
+    int baseline = buffers;
+    struct net_socket *socket = net_socket_alloc(NULL, 7, 1000);
+    assert(socket);
+    int value = 1;
+    assert(net_socket_ipv6_option(socket->handle, true, IPV6_RECVPKTINFO, &value) == -LINUX_ENOPROTOOPT);
+    socket->ipv6 = true;
+    const uint32_t options[] = {IPV6_RECVPKTINFO, IPV6_RECVHOPLIMIT};
+    for (unsigned i = 0; i < 2; ++i) {
+        value = -7;
+        assert(!net_socket_ipv6_option(socket->handle, false, options[i], &value) && value == 0);
+        const int inputs[] = {-3, 2, 0};
+        const int expected[] = {1, 1, 0};
+        for (unsigned j = 0; j < 3; ++j) {
+            value = inputs[j];
+            assert(!net_socket_ipv6_option(socket->handle, true, options[i], &value));
+            assert(!net_socket_ipv6_option(socket->handle, false, options[i], &value));
+            assert(value == expected[j]);
+            assert(!net_socket_ipv6_option(socket->handle, false, options[1 - i], &value) && value == 0);
+        }
+    }
+    value = 1;
+    assert(!net_socket_ipv6_option(socket->handle, true, IPV6_RECVPKTINFO, &value));
+    assert(!net_socket_ipv6_option(socket->handle, true, IPV6_RECVHOPLIMIT, &value));
+    net_socket_clear(socket);
+    socket = net_socket_alloc(NULL, 7, 1000);
+    assert(socket);
+    socket->ipv6 = true;
+    for (unsigned i = 0; i < 2; ++i)
+        assert(!net_socket_ipv6_option(socket->handle, false, options[i], &value) && value == 0);
+    net_socket_clear(socket);
+    assert(buffers == baseline);
+    puts("PASS TCP IPv6 receive options default, normalize, remain independent and reset on reuse");
+}
+
+/** @brief Check IPv4 options through real TCP output and passive child allocation. */
+static void test_tcp_ipv4_options(void)
+{
+    int baseline = buffers;
+    struct net_socket *socket = net_socket_alloc(NULL, 7, 1000);
+    assert(socket);
+    int handle = socket->handle, value = -7;
+    assert(!net_socket_ipv4_option(handle, false, IP_TTL, &value) && value == 64);
+    assert(!net_socket_ipv4_option(handle, false, IP_MTU_DISCOVER, &value) && value == 1);
+    assert(!net_socket_ipv4_option(handle, false, IP_PKTINFO, &value) && !value);
+    assert(!net_socket_ipv4_option(handle, false, IP_RECVTTL, &value) && !value);
+    assert(net_socket_ipv4_option(-1, false, IP_TTL, &value) == -LINUX_EBADF);
+    assert(net_socket_ipv4_option(handle, true, IP_TTL, NULL) == -LINUX_EBADF);
+    assert(net_socket_ipv4_option(handle, false, 999, &value) == -LINUX_ENOPROTOOPT);
+    assert(net_socket_ipv4_option(handle, true, 999, &value) == -LINUX_ENOPROTOOPT);
+    const int invalid_ttls[] = {-2, 0, 256};
+    for (unsigned i = 0; i < 3; ++i) {
+        value = invalid_ttls[i];
+        assert(net_socket_ipv4_option(handle, true, IP_TTL, &value) == -LINUX_EINVAL);
+        assert(!net_socket_ipv4_option(handle, false, IP_TTL, &value) && value == 64);
+    }
+    const int ttls[] = {1, 255, -1, 37};
+    for (unsigned i = 0; i < 4; ++i) {
+        value = ttls[i];
+        assert(!net_socket_ipv4_option(handle, true, IP_TTL, &value));
+        assert(!net_socket_ipv4_option(handle, false, IP_TTL, &value));
+        assert(value == (ttls[i] == -1 ? 64 : ttls[i]));
+    }
+    value = -4;
+    assert(!net_socket_ipv4_option(handle, true, IP_PKTINFO, &value));
+    assert(!net_socket_ipv4_option(handle, false, IP_PKTINFO, &value) && value == 1);
+    value = 2;
+    assert(!net_socket_ipv4_option(handle, true, IP_RECVTTL, &value));
+    assert(!net_socket_ipv4_option(handle, false, IP_RECVTTL, &value) && value == 1);
+    socket->local_ip = net_config.local_ip; socket->remote_ip = 0x0a250002;
+    socket->local_port = 55100; socket->remote_port = 80;
+    socket->ifindex = 2; socket->next_hop = socket->remote_ip;
+    memcpy(socket->dst_mac, e1000_mac(), 6);
+    for (unsigned mapped = 0; mapped < 2; ++mapped) {
+        socket->ipv6 = socket->mapped = mapped;
+        for (int mode = 0; mode <= 5; ++mode) {
+            value = mode;
+            assert(!net_socket_ipv4_option(handle, true, IP_MTU_DISCOVER, &value));
+            assert(!net_socket_ipv4_option(handle, false, IP_MTU_DISCOVER, &value) && value == mode);
+            unsigned before = sent_count;
+            assert(net_send_tcp_socket(socket, 1, 1, TCP_FLAG_ACK, NULL, 0) >= 0);
+            assert(sent_count == before + 1 && sent_frame[22] == 37);
+            assert(net_get_u16(sent_frame + 20) == ((mode == 2 || mode == 3) ? 0x4000 : 0));
+            assert(!net_checksum(sent_frame + 14, 20));
+        }
+    }
+    const int invalid_modes[] = {-1, 6};
+    for (unsigned i = 0; i < 2; ++i) {
+        value = invalid_modes[i];
+        assert(net_socket_ipv4_option(handle, true, IP_MTU_DISCOVER, &value) == -LINUX_EINVAL);
+        assert(!net_socket_ipv4_option(handle, false, IP_MTU_DISCOVER, &value) && value == 5);
+    }
+    value = 0;
+    assert(!net_socket_ipv6_option(handle, true, IPV6_MTU_DISCOVER, &value));
+    assert(!net_socket_ipv4_option(handle, false, IP_MTU_DISCOVER, &value) && value == 5);
+    value = 17;
+    assert(!net_socket_ipv6_option(handle, true, IPV6_UNICAST_HOPS, &value));
+    assert(!net_socket_ipv4_option(handle, false, IP_TTL, &value) && value == 37);
+    socket->state = NET_TCP_LISTEN; socket->backlog = 4;
+    for (unsigned family = 0; family < 3; ++family) {
+        socket->ipv6 = family != 0; socket->mapped = false;
+        if (family) {
+            value = family == 1 ? -2 : 0;
+            assert(!net_socket_ipv6_option(handle, true, IPV6_RECVPKTINFO, &value));
+            value = family == 2 ? 4 : 0;
+            assert(!net_socket_ipv6_option(handle, true, IPV6_RECVHOPLIMIT, &value));
+        }
+        struct net_socket *child;
+        if (family == 2) {
+            const struct in6_addr peer = {.s6_addr = {0x20, 1, 0xdb, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2}};
+            const struct in6_addr local = {.s6_addr = {0x20, 1, 0xdb, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}};
+            ipv6_passive_options = true;
+            child = net_tcp_passive6(socket, &peer, &local, 50001, 2, 1, 65535, 1000);
+            ipv6_passive_options = false;
+        } else {
+            child = net_tcp_passive4_on(2, socket, 0x0a250002, net_config.local_ip,
+                                        50001, e1000_mac(), 1, 65535, 1000);
+        }
+        assert(child);
+        const uint32_t options[] = {IP_TTL, IP_MTU_DISCOVER, IP_PKTINFO, IP_RECVTTL};
+        const int expected[] = {37, 5, 1, 1};
+        for (unsigned i = 0; i < 4; ++i) {
+            assert(!net_socket_ipv4_option(child->handle, false, options[i], &value));
+            assert(value == expected[i]);
+        }
+        if (family) {
+            assert(!net_socket_ipv6_option(child->handle, false, IPV6_RECVPKTINFO, &value));
+            assert(value == (family == 1));
+            assert(!net_socket_ipv6_option(child->handle, false, IPV6_RECVHOPLIMIT, &value));
+            assert(value == (family == 2));
+            value = family == 2;
+            assert(!net_socket_ipv6_option(handle, true, IPV6_RECVPKTINFO, &value));
+            value = family == 1;
+            assert(!net_socket_ipv6_option(handle, true, IPV6_RECVHOPLIMIT, &value));
+            assert(!net_socket_ipv6_option(child->handle, false, IPV6_RECVPKTINFO, &value));
+            assert(value == (family == 1));
+            assert(!net_socket_ipv6_option(child->handle, false, IPV6_RECVHOPLIMIT, &value));
+            assert(value == (family == 2));
+        }
+        if (family < 2) {
+            assert(sent_frame[22] == 37 && !net_get_u16(sent_frame + 20));
+            value = 2;
+            assert(!net_socket_ipv4_option(child->handle, true, IP_MTU_DISCOVER, &value));
+            assert(net_send_tcp_socket(child, 2, 2, TCP_FLAG_ACK, NULL, 0) >= 0);
+            assert(net_get_u16(sent_frame + 20) == 0x4000);
+            assert(!net_socket_ipv4_option(handle, false, IP_MTU_DISCOVER, &value) && value == 5);
+        }
+        net_socket_clear(child);
+    }
+    value = 0;
+    assert(!net_socket_ipv4_option(handle, true, IP_PKTINFO, &value));
+    assert(!net_socket_ipv4_option(handle, true, IP_RECVTTL, &value));
+    assert(!net_socket_ipv4_option(handle, false, IP_PKTINFO, &value) && !value);
+    assert(!net_socket_ipv4_option(handle, false, IP_RECVTTL, &value) && !value);
+    net_socket_clear(socket);
+    assert(buffers == baseline);
+    puts("PASS TCP IPv4 options, TTL/DF/checksum, mapped output and passive inheritance");
+}
+
 int main(void)
 {
     static struct net_interface test_interface = {.index=2, .up=true,
         .config={.local_ip=0x0a25000f,.subnet_mask=0xffffff00,.gateway_ip=0x0a250002}};
     interfaces = &test_interface;
-    struct net_socket *s = net_socket_alloc(7, 1000);
+    struct net_socket *s = net_socket_alloc(NULL, 7, 1000);
     bool interface_was_up = net_interface_up;
     assert(s);
     net_interface_up = true;
@@ -1219,13 +1685,16 @@ int main(void)
     net_socket_gc();
     assert(buffers == 0);
     allocation_failure = 1;
-    assert(net_socket_alloc(7, 1000) == NULL && buffers == 0);
+    assert(net_socket_alloc(NULL, 7, 1000) == NULL && buffers == 0);
     allocation_failure = 0;
-    s = net_socket_alloc(7, 1000);
+    s = net_socket_alloc(NULL, 7, 1000);
     assert(s && buffers == 3);
     net_socket_clear(s);
     assert(buffers == 0);
     net_config = (struct reliefos_net_config){.local_ip=0x0a25000f,.subnet_mask=0xffffff00,.gateway_ip=0x0a250002};
+    test_tcp_listener_restart_releases_binding();
+    test_tcp_ipv6_receive_options();
+    test_tcp_ipv4_options();
     test_tcp_route_gateway_change();
     test_tcp_bound_device_local_delivery();
     test_tcp_matching_and_scope_isolation();
@@ -1240,6 +1709,10 @@ int main(void)
     test_tcp_peer_half_close_allows_reply();
     test_tcp_unacknowledged_fin_is_not_reclaimed();
     test_tcp_out_of_window_segment_cannot_ack_data();
+    test_tcp_creating_network();
+    test_tcp_loopback_queue_lifetime();
+    test_tcp_legacy_scoped_connect();
+    test_tcp_namespace_failures_and_owner();
     puts("[tcp-state] PASS socket lifetime, queued TCP, congestion/window flow, retransmit and partial ACK");
     return 0;
 }
@@ -1262,10 +1735,25 @@ int netdev_poll(uint32_t index, void *frame, uint32_t capacity, uint32_t *length
 { (void)index; return e1000_poll(frame, capacity, length); }
 void netdev_counters(uint32_t index, struct net_proc_counters *out)
 { (void)index; *out = (struct net_proc_counters){0}; }
-void net_ipv6_input_on(uint32_t index, const uint8_t *frame, uint32_t length)
-{ (void)index; net_ipv6_input(frame,length); }
-void net_packet_input_on(uint32_t index, const void *frame, uint32_t length)
-{ (void)index; net_packet_input(frame,length); }
-int net_ipv6_link_changed_on(uint32_t index, bool up) { (void)index; (void)up; return 0; }
-void net_ipv6_detached_on(uint32_t index) { (void)index; }
-void netlink_ipv6_changed(void) {}
+void net_ipv6_input_on(struct net_namespace *ns, uint32_t index, const uint8_t *frame, uint32_t length)
+{ (void)ns; (void)index; net_ipv6_input(frame,length); }
+void net_packet_input_on(struct net_namespace *ns, uint32_t index, const void *frame, uint32_t length)
+{ assert(!ns); (void)index; net_packet_input(frame,length); }
+int net_ipv6_link_changed_on(struct net_namespace *ns, uint32_t index, bool up) { (void)ns; (void)index; (void)up; return 0; }
+void net_ipv6_detached_on(struct net_namespace *ns, uint32_t index) { (void)ns; (void)index; }
+void netlink_ipv6_changed(struct net_namespace *ns) { (void)ns; }
+void netlink_network_changed(struct net_namespace *ns) { (void)ns; }
+void net_ipv6_nexthop_changed(struct net_namespace *ns, uint32_t id,
+                              const struct net_nexthop *value)
+{ (void)ns; (void)id; (void)value; }
+void netlink_nexthop_changed(struct net_namespace *ns, const struct net_nexthop *value, bool deleted)
+{ (void)ns; (void)value; (void)deleted; }
+void net_udp_error_input(struct net_namespace *ns, uint32_t index,
+                          const uint8_t *packet, uint32_t length,
+                          const struct sock_extended_err *error,
+                          const struct sockaddr_storage *offender)
+{ (void)ns; (void)index; (void)packet; (void)length; (void)error; (void)offender; abort(); }
+
+void net_udp_device_detached(struct net_namespace *ns, uint32_t index)
+{ assert(!ns); (void)index; }
+void net_packet_device_detached(uint32_t index) { (void)index; }

@@ -37,6 +37,6 @@ int main(void)
     struct stat st;
     assert(nullfd >= 0 && fstat(nullfd, &st) == 0 && S_ISCHR(st.st_mode));
     close(nullfd);
-    puts("PASS pipe stat: raw fstat/newfstatat/statx, musl fstat, dup and character device");
+    puts("PASS pipe stat: raw fstat/newfstatat/statx, libc fstat, dup and character device");
     return 0;
 }

@@ -337,16 +337,21 @@ done:
 }
 #endif
 
-/** @brief Apply mm_access(ATTACH_REALCREDS) and commoncap for the current user namespace. */
+/** @brief Apply ATTACH_REALCREDS and commoncap in the target's owning user namespace.
+ * @param caller Execution-owned source credentials. @param target Stable target task.
+ * @return True for shared MM/thread-group access, target-scoped PTRACE authority,
+ * or matching IDs and a permitted-set subset within the same user namespace.
+ */
 static bool process_vm_may_access(struct task *caller, struct task *target)
 {
     if (sched_task_mm(caller) == sched_task_mm(target) ||
         sched_task_tgid(caller) == sched_task_tgid(target)) return true;
-    bool privileged = (caller->cap_effective & (1ULL << CAP_SYS_PTRACE)) != 0;
+    bool privileged = task_ns_capable(caller, target->user_ns, CAP_SYS_PTRACE);
     if (!privileged && (caller->uid != target->uid || caller->uid != target->euid ||
         caller->uid != target->suid || caller->gid != target->gid || caller->gid != target->egid ||
         caller->gid != target->sgid || sched_task_mm(target)->nondumpable)) return false;
-    return privileged || !(target->cap_permitted & ~caller->cap_permitted);
+    return privileged || (caller->user_ns == target->user_ns &&
+        !(target->cap_permitted & ~caller->cap_permitted));
 }
 
 /** @brief Resolve a page in either address space; remote GUP cannot access MMIO or grow stacks. */

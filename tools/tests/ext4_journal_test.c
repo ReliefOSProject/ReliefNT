@@ -10,6 +10,9 @@
 static int fail_write_at = -1, device_failed;
 static int fail_flush_at = -1;
 static uint64_t flushes, last_flushed_writes;
+static uint32_t descriptor_sectors;
+static uint64_t checkpoint_lba=UINT64_MAX;
+static uint32_t checkpoint_sectors;
 static uint8_t *durable;
 int storage_write_device(const struct storage_volume *v, uint64_t lba,
                          uint32_t n, const void *in)
@@ -19,8 +22,11 @@ int storage_write_device(const struct storage_volume *v, uint64_t lba,
     }
     const uint8_t *raw = in;
     if (n && raw[0]==0xc0 && raw[1]==0x3b && raw[2]==0x39 && raw[3]==0x98 &&
-        raw[4]==0 && raw[5]==0 && raw[6]==0 && raw[7]==2)
-        assert(last_flushed_writes == writes); /* Data barrier precedes commit. */
+        raw[4]==0 && raw[5]==0 && raw[6]==0) {
+        if (raw[7]==1) descriptor_sectors=n;
+        if (raw[7]==2) assert(last_flushed_writes == writes); /* Before commit. */
+    }
+    if (lba==checkpoint_lba) checkpoint_sectors=n;
     return ext4_fixture_write_device(v, lba, n, in);
 }
 int storage_ext4_device_flush(const struct storage_volume *v)
@@ -92,6 +98,7 @@ int main(int argc,char **argv)
     disk=load(argv[1],&disk_len); load_geometry();
     uint64_t payload_ino=strtoull(argv[2],NULL,10);
     uint64_t target=file_block(payload_ino,0);
+    uint64_t across_ring=argc==5 ? file_block(payload_ino,1) : 0;
     uint64_t jb=file_block(volume.ext4.super_view.journal_inum,0);
     uint32_t bs=volume.ext4.block_size;
     uint8_t *js=disk+jb*bs;
@@ -115,10 +122,20 @@ int main(int argc,char **argv)
     memcpy(cache,next,bs);
     assert(storage_ext4_cache_mark_dirty(&volume,target)==0);
     assert(storage_ext4_journal_dirty(&handle,target)==0);
+    if (across_ring) {
+        /* Unchanged data still occupies a log slot. The first write batches
+         * the descriptor and first block; this slot lies beyond ring wrap. */
+        assert(storage_ext4_cache_get(&volume,across_ring,&cache,true)==0);
+        assert(storage_ext4_cache_mark_dirty(&volume,across_ring)==0);
+    }
     assert(storage_ext4_cache_flush(&volume)==0);
     assert(memcmp(disk+target*bs,old,bs)==0); /* No home write before commit. */
     assert(storage_ext4_journal_stop(&handle)==0);
     assert(storage_ext4_journal_commit(&volume,true)==0);
+    if (across_ring) {
+        assert(descriptor_sectors==2*(bs/512)); /* Adjacent descriptor and image. */
+        assert(!memcmp(log_block(be32(js+20)),disk+across_ring*bs,bs));
+    }
     assert(flushes>=3 && memcmp(disk+target*bs,old,bs)==0);
     assert(ext4_get_le32(disk+1024+96)&4); /* RECOVER is durable. */
     save(argv[4]); /* e2fsck independently replays this exact committed log. */
@@ -146,7 +163,7 @@ int main(int argc,char **argv)
     memcpy(disk,committed_image,disk_len); load_geometry(); js=disk+jb*bs;
     if (argc==6) b32(js+40,1); /* Only the synthetic revoke test enables revokes. */
     uint32_t pos=be32(js+28), sequence=be32(js+24)+1;
-    for (unsigned i=0;i<3;i++) pos=next_log(js,pos); /* after first commit */
+    for (unsigned i=0;i<(across_ring ? 4u : 3u);i++) pos=next_log(js,pos); /* after first commit */
     unsigned revoked=0, record_size=(profile&2)?8:4;
     while (revoked<600) {
         uint8_t *raw=log_block(pos); log_header(raw,5,sequence);
@@ -193,6 +210,65 @@ int main(int argc,char **argv)
         }
         storage_ext4_journal_close(&volume); invalidate();
     }
+    /* Ordinary operations share a durable group, while a failed
+     * operation can only undo its own changes to that group. */
+    memcpy(disk,initial,disk_len); load_geometry();
+    memcpy(durable,initial,disk_len); writes=flushes=last_flushed_writes=0;
+    assert(storage_ext4_journal_open(&volume)==0);
+    for (unsigned i=0;i<2;i++) {
+        assert(storage_ext4_journal_start(&volume,2,&handle)==0);
+        assert(flushes==0);
+        assert(storage_ext4_cache_get(&volume,target,&cache,true)==0);
+        cache[0]=(uint8_t)(0x40+i);
+        assert(storage_ext4_cache_mark_dirty(&volume,target)==0);
+        assert(storage_ext4_journal_stop(&handle)==0);
+    }
+    assert(storage_ext4_journal_start(&volume,2,&handle)==0);
+    assert(storage_ext4_cache_get(&volume,target,&cache,true)==0);
+    cache[0]=0x42;
+    assert(storage_ext4_cache_mark_dirty(&volume,target)==0);
+    assert(storage_ext4_cache_get(&volume,target+1,&cache,true)==0);
+    cache[0]^=0xff;
+    assert(storage_ext4_cache_mark_dirty(&volume,target+1)==0);
+    storage_ext4_journal_abort(&handle,-RELIEFOS_EIO);
+    assert(storage_ext4_journal_stop(&handle)==-RELIEFOS_EIO);
+    assert(durable[target*bs]==initial[target*bs] && !memcmp(disk,initial,disk_len));
+    uint8_t *pair=malloc(2*bs); assert(pair);
+    assert(storage_ext4_cache_read_blocks(&volume,target,2,pair)==0);
+    assert(pair[0]==0x41 && !memcmp(pair+bs,initial+(target+1)*bs,bs));
+    free(pair);
+    assert(storage_ext4_journal_commit(&volume,true)==0);
+    assert(storage_ext4_journal_checkpoint(&volume)==0);
+    assert(flushes==6 && durable[target*bs]==0x41 && !be32(durable+jb*bs+28));
+    assert(!(ext4_get_le32(durable+1024+96)&EXT4_FEATURE_INCOMPAT_RECOVER));
+    storage_ext4_journal_close(&volume); invalidate();
+    /* A quiet filesystem still checkpoints an aged group. Prove that the
+     * old after-image remains authoritative after the shared cache is evicted. */
+    memcpy(disk,initial,disk_len); load_geometry();
+    memcpy(durable,initial,disk_len); writes=flushes=last_flushed_writes=0;
+    assert(storage_ext4_journal_open(&volume)==0);
+    codec_ticks=100;
+    assert(storage_ext4_journal_start(&volume,2,&handle)==0);
+    assert(storage_ext4_cache_get(&volume,target,&cache,true)==0);
+    cache[0]=0x43;
+    assert(storage_ext4_cache_mark_dirty(&volume,target)==0);
+    assert(storage_ext4_journal_stop(&handle)==0);
+    assert(storage_ext4_journal_start(&volume,2,&handle)==0);
+    assert(storage_ext4_cache_get(&volume,target+1,&cache,true)==0);
+    assert(storage_ext4_cache_mark_dirty(&volume,target+1)==0);
+    assert(storage_ext4_journal_stop(&handle)==0);
+    invalidate();
+    assert(storage_ext4_cache_read(&volume,target,next)==0 && next[0]==0x43);
+    assert(storage_ext4_journal_writeback(&volume,codec_ticks+5*RELIEFNT_TICK_HZ-1)==0);
+    assert(!writes && !flushes && durable[target*bs]==old[0]);
+    checkpoint_lba=target*(bs/512);
+    assert(storage_ext4_journal_writeback(&volume,codec_ticks+5*RELIEFNT_TICK_HZ)==0);
+    assert(checkpoint_sectors==2*(bs/512));
+    checkpoint_lba=UINT64_MAX;
+    assert(flushes==5 && durable[target*bs]==0x43 && !be32(durable+jb*bs+28));
+    assert(ext4_get_le32(durable+1024+96)&EXT4_FEATURE_INCOMPAT_RECOVER);
+    codec_ticks=0;
+    storage_ext4_journal_close(&volume); invalidate();
     memcpy(disk,initial,disk_len); load_geometry();
     assert(storage_ext4_journal_open(&volume)==0);
     assert(storage_ext4_journal_start(&volume,1,&handle)==0);
@@ -214,9 +290,28 @@ int main(int argc,char **argv)
     assert(storage_ext4_journal_stop(&handle)==-RELIEFOS_EIO);
     assert(volume.ext4.super_view.free_blocks_count==free_before && !memcmp(disk,initial,disk_len));
     assert(storage_ext4_alloc_blocks(&volume,target+16,3,&allocated_first,&allocated_count)==0);
+    assert(storage_ext4_journal_start(&volume,EXT4_JOURNAL_CREDITS,&handle)==0);
     assert(storage_ext4_free_blocks(&volume,allocated_first,allocated_count)==0);
+    uint64_t second;
+    uint32_t second_count;
+    assert(storage_ext4_alloc_blocks(&volume,allocated_first,3,&second,&second_count)==0);
+    assert(second_count==3 && (second>=allocated_first+3 || second+3<=allocated_first));
+    assert(storage_ext4_free_blocks(&volume,second,second_count)==0);
+    assert(storage_ext4_journal_stop(&handle)==0);
+    uint64_t before_reuse=flushes;
+    assert(storage_ext4_journal_start(&volume,EXT4_JOURNAL_CREDITS,&handle)==0);
+    assert(flushes>before_reuse);
+    assert(storage_ext4_journal_stop(&handle)==0);
     assert(storage_ext4_journal_commit(&volume,true)==0);
+    /* The data block is not part of the allocation transaction. Checkpoint
+     * must preserve its cache hit but not the superblock's stale RECOVER bit. */
+    assert(storage_ext4_cache_read(&volume,target,next)==0 && !memcmp(old,next,bs));
     assert(storage_ext4_journal_checkpoint(&volume)==0);
+    uint64_t read_before=reads;
+    assert(storage_ext4_cache_read(&volume,target,next)==0 && !memcmp(old,next,bs));
+    assert(reads==read_before);
+    assert(storage_ext4_cache_read(&volume,1024/bs,next)==0);
+    assert(!(ext4_get_le32(next+1024%bs+96)&4));
     assert(volume.ext4.super_view.free_blocks_count==free_before);
     char clean[4096]; assert(snprintf(clean,sizeof(clean),"%s.clean",argv[4])<(int)sizeof(clean));
     save(clean);

@@ -9,6 +9,7 @@
 #include <reliefnt/mm.h>
 #include <reliefnt/exec_file.h>
 #include <reliefnt/page_cache.h>
+#include <reliefnt/user_namespace.h>
 #include <linux/errno.h>
 #include <linux/fcntl.h>
 #include <linux/pidfd.h>
@@ -72,6 +73,10 @@ int proc_extra_kind(const char *path)
         return 0;
     if (proc_inotify_kind) {
         int kind = proc_inotify_kind(path);
+        if (kind) return kind;
+    }
+    if (proc_network_kind) {
+        int kind = proc_network_kind(path);
         if (kind) return kind;
     }
     if (!__builtin_strcmp(path, "/proc/self") || !__builtin_strcmp(path, "/proc/thread-self"))
@@ -208,8 +213,10 @@ static void virtual_totals(struct task *t, struct memory_totals *out)
     }
     out->rss = address_space_user_resident_kib(&mm->as) * 1024;
 }
-/** @brief Render actual credential, signal, affinity and memory state.
- * @param t Borrowed live task. @param s Required output, execution-owned.
+/** @brief Render status with IDs mapped through the current viewer namespace.
+ * @param t Borrowed live task with kernel-global credentials.
+ * @param s Required output, execution-owned. Open views retain rendered bytes.
+ * Mapping is allocation-free and leaves all target credentials unchanged.
  */
 static void status(struct task *t, struct text_stream *s)
 {
@@ -224,15 +231,17 @@ static void status(struct task *t, struct text_stream *s)
     field(s, "\nTgid:\t", sched_task_tgid(t), "\n");
     field(s, "Pid:\t", t->pid, "\n");
     field(s, "PPid:\t", t->parent_pid, "\n");
+    const struct task *viewer = sched_current_task();
+    const struct user_namespace *user_ns = viewer ? viewer->user_ns : NULL;
     uint32_t ids[] = {t->uid, t->euid, t->suid, t->fsuid, t->gid, t->egid, t->sgid, t->fsgid};
     for (unsigned i = 0; i < 8; ++i) {
         text_string(s, i == 0 ? "Uid:\t" : i == 4 ? "\nGid:\t" : "\t");
-        text_unsigned(s, ids[i]);
+        text_unsigned(s, user_namespace_id_from_kernel_munged(user_ns, i >= 4, ids[i]));
     }
     text_string(s, "\nGroups:\t");
     if (t->groups)
         for (uint32_t i = 0; i < t->groups->count; ++i) {
-            text_unsigned(s, t->groups->ids[i]);
+            text_unsigned(s, user_namespace_id_from_kernel_munged(user_ns, true, t->groups->ids[i]));
             text_string(s, " ");
         }
     text_string(s, "\nUmask:\t");
@@ -302,7 +311,7 @@ static void status(struct task *t, struct text_stream *s)
     text_string(s, "\n");
     proc_task_identity_fields(t, s);
 }
-/** @brief Emit the resource limits actually enforced/stored by the kernel.
+/** @brief Emit the kernel's stored resource limits, including realtime priority.
  * @param t Live target. @param s Required stream; query never changes limits.
  */
 static void limits(struct task *t, struct text_stream *s)
@@ -310,10 +319,11 @@ static void limits(struct task *t, struct text_stream *s)
     struct task_rlimit_state *l = sched_task_limits(t);
     const char *names[] = {"Max open files",   "Max address space", "Max pending signals",
                            "Max stack size",   "Max processes",     "Max core file size",
-                           "Max locked memory", "Max file size"};
-    const char *units[] = {"files", "bytes", "signals", "bytes", "processes", "bytes", "bytes", "bytes"};
+                           "Max locked memory", "Max file size", "Max realtime priority"};
+    const char *units[] = {"files", "bytes", "signals", "bytes", "processes", "bytes", "bytes", "bytes", ""};
     struct linux_rlimit64 *values[] = {&l->nofile, &l->as,   &l->sigpending, &l->stack,
-                                       &l->nproc,  &l->core, &l->memlock, &l->fsize};
+                                       &l->nproc,  &l->core, &l->memlock, &l->fsize,
+                                       &l->rtprio};
     text_string(s, "Limit                     Soft Limit           Hard Limit           Units\n");
     for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); ++i) {
         text_string(s, names[i]);
@@ -601,6 +611,8 @@ static int maps(struct task *t, const char *leaf, struct text_stream *s)
  */
 int proc_extra_emit(const char *path, struct text_stream *s)
 {
+    if (proc_network_kind && proc_network_kind(path) == 1)
+        return proc_network_emit(path, s);
     if (!__builtin_strncmp(path, "/proc/net/", 10))
         return net_proc_emit(s, path + 10);
     if (!__builtin_strcmp(path, "/proc/loadavg")) {
@@ -844,6 +856,10 @@ static int entries(const char *const *names, size_t count, uint64_t *offset,
  */
 int proc_extra_readdir(const char *path, uint64_t *offset, struct reliefos_dir_entry *entry)
 {
+    if (proc_network_readdir) {
+        int rc = proc_network_readdir(path, offset, entry);
+        if (rc != -ENOTDIR) return rc;
+    }
     if (!__builtin_strcmp(path, "/proc/net"))
         return entries(net_leaves, sizeof(net_leaves) / sizeof(*net_leaves), offset, entry);
     if (!__builtin_strcmp(path, "/proc/sys/fs")) {

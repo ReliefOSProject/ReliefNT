@@ -59,10 +59,16 @@ static int ev_read(struct storage_volume *v,const struct storage_node *node,uint
     struct ext4_inode_view in; int ret=storage_ext4_check_node(v,node,&in); if (ret<0) return ret;
     return storage_ext4_read_file_range(v,node->first_cluster,&in,offset,data,len,done);
 }
+/** @brief Clear set-ID bits on write unless initial user namespace CAP_FSETID applies.
+ * @param v Live ext volume under the storage transaction.
+ * @param ino Target inode number.
+ * @param in Current inode metadata, updated in place.
+ * @return Zero or the negative journal or metadata error.
+ */
 static int ev_drop_privileges(struct storage_volume *v,uint64_t ino,struct ext4_inode_view *in)
 {
     struct task *task=sched_current_task();
-    if (!task || (task->cap_effective&(1ULL<<CAP_FSETID)) || (in->mode&0170000)!=0100000) return 0;
+    if (!task || (task_initial_capabilities(task)&(1ULL<<CAP_FSETID)) || (in->mode&0170000)!=0100000) return 0;
     uint16_t remove=04000; if ((in->mode&0010) || !task_in_group(task,in->gid,false)) remove|=02000;
     if (!(in->mode&remove)) return 0;
     struct storage_ext4_handle h; int ret=storage_ext4_journal_start(v,EXT4_JOURNAL_CREDITS,&h); if (ret<0) return ret;

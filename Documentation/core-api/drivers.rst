@@ -116,3 +116,7 @@ FAT 目录按需有界分配，长文件名按 UTF-16 wire 数据处理，不能
 framebuffer 提供基本显示。DRM 的 VirtIO-GPU 后端使用现代 VirtIO PCI、
 2D/VirGL 协议及 Linux VirtGPU UAPI。
 未得到设备能力时不能伪造 render 节点或成功状态。
+
+Bochs VBE 后端在启动初始化时将可编程的 24 位表面切换为原尺寸的 XRGB8888，
+使 fbdev 首次公布的像素布局与后续模式设置保持一致。固定固件表面保留原生
+24 位布局。原启动表面与 VBE 显存的物理预留范围均保留到稀疏映射完成。

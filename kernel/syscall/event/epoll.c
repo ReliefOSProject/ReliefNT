@@ -4,18 +4,49 @@
 /**
  * @brief Snapshot input progress for providers with edge-triggered readiness.
  * @param file Pinned watched description, or NULL for a PTY watch.
- * @return Visible evdev sequence or the socket's existing receive generation.
+ * @param progress_events Receives the ready bits refreshed by a new generation.
+ * @return Provider, visible evdev or socket receive generation.
  * Execution-owned context. Evdev filtering matches read/poll and does not
  * expose other VTs, devices or exclusive grabs. No UAPI state is modified.
  */
-static uint64_t epoll_event_generation(const struct task_file *file)
+static uint64_t epoll_event_generation(const struct task_file *file, uint32_t *progress_events)
 {
+    uint64_t generation;
+    short ready;
+    *progress_events = EPOLLIN | EPOLLPRI | EPOLLRDNORM | EPOLLRDBAND | EPOLLMSG | EPOLLRDHUP;
+    if (file && vfs_file_poll(file->provider_file, 0, false, &generation, &ready)) {
+        /* Generated notifications may use only EPOLLERR (no interest bits). */
+        *progress_events |= EPOLLERR;
+        return generation;
+    }
     if (file && (file->flags & TASK_FILE_FLAG_DEV_NODE) &&
         (file->node.first_cluster == STORAGE_DEV_KIND_MOUSE ||
          file->node.first_cluster == STORAGE_DEV_KIND_KEYBOARD))
         return input_evdev_event_generation_vt(file->node.first_cluster,
                                                file->aux2, file->input_vt);
     return task_socket_event_generation(file);
+}
+
+/**
+ * @brief Determine which ready bits are new for an edge-triggered registration.
+ * @param entry Watched registration; does not consume or mutate it.
+ * @param file Pinned watched description, or NULL for a PTY.
+ * @param ready Current epoll readiness bits.
+ * @param generation Receives the current input/provider generation.
+ * @param write_generation Receives the current socket write-wake generation.
+ * @return Ready bits not previously delivered or refreshed by provider progress.
+ */
+static uint32_t epoll_new_edges(const struct task_epoll_entry *entry,
+                                const struct task_file *file, uint32_t ready,
+                                uint64_t *generation, uint64_t *write_generation)
+{
+    uint32_t progress_events;
+    *generation = epoll_event_generation(file, &progress_events);
+    *write_generation = task_socket_write_generation(file);
+    uint32_t edge = ready & ~entry->ready;
+    if (*generation != entry->generation) edge |= ready & progress_events;
+    if (*write_generation != entry->write_generation) edge |= ready & EPOLLOUT;
+    return edge;
 }
 
 /** @brief Prepare exactly one bounded epoll operand at the outer syscall gate.
@@ -328,7 +359,7 @@ bool task_epoll_poll_ready(struct task *task, struct task_file *file)
         struct task_pty_fd saved_pty;
         int saved_fd;
         uint32_t ready;
-        uint64_t generation;
+        uint64_t generation, write_generation;
 
         if (!entry->active || entry->disabled || !watch ||
             (!watch->file && !watch->pty))
@@ -343,7 +374,7 @@ bool task_epoll_poll_ready(struct task *task, struct task_file *file)
         task->syscall_fd = entry->fd;
         task->syscall_file = watch->file;
         task->syscall_pty = watch->pty ? watch->pty_alias : (struct task_pty_fd){0};
-        (void)syscall_poll_impl(task, &pollfd, 1, 0, poll_generation);
+        (void)syscall_poll_probe(task, &pollfd, 1, 0, poll_generation);
         task->syscall_file = saved_file;
         task->syscall_pty = saved_pty;
         task->syscall_fd = saved_fd;
@@ -351,14 +382,9 @@ bool task_epoll_poll_ready(struct task *task, struct task_file *file)
 
         ready = poll_to_epoll(pollfd.revents);
         if (!ready) continue;
-        generation = epoll_event_generation(watch->file);
-        if (entry->events & EPOLLET) {
-            uint32_t edge = ready & ~entry->ready;
-            uint32_t input = ready & (EPOLLIN | EPOLLPRI | EPOLLRDNORM |
-                                      EPOLLRDBAND | EPOLLMSG | EPOLLRDHUP);
-            if (input && generation != entry->generation) edge |= input;
-            if (!edge) continue;
-        }
+        if ((entry->events & EPOLLET) &&
+            !epoll_new_edges(entry, watch->file, ready, &generation, &write_generation))
+            continue;
         return true;
     }
     task->poll_deadline_ticks = saved_deadline;
@@ -531,6 +557,7 @@ int64_t syscall_epoll_ctl(uint64_t epfd_arg, uint64_t op_arg,
         epoll->item[found].ready = 0;
         epoll->item[found].disabled = 0;
         epoll->item[found].generation = 0;
+        epoll->item[found].write_generation = 0;
         kernel_poll_readiness_notify();
         goto out;
     }
@@ -580,7 +607,7 @@ static int64_t syscall_epoll_wait_common(struct task *task, struct task_epoll *e
         struct task_epoll_entry *entry = &epoll->item[i];
         struct pollfd pollfd;
         uint32_t ready;
-        uint64_t generation;
+        uint64_t generation = 0, write_generation = 0;
         uint64_t deadline = task->poll_deadline_ticks;
         struct task_file *saved_file;
         struct task_pty_fd saved_pty;
@@ -593,7 +620,7 @@ static int64_t syscall_epoll_wait_common(struct task *task, struct task_epoll *e
         task->syscall_fd = entry->fd;
         task->syscall_file = entry->watch ? entry->watch->file : NULL;
         task->syscall_pty = entry->watch ? entry->watch->pty_alias : (struct task_pty_fd){0};
-        (void)syscall_poll_impl(task, &pollfd, 1, 0, poll_generation);
+        (void)syscall_poll_probe(task, &pollfd, 1, 0, poll_generation);
         task->syscall_file = saved_file;
         task->syscall_pty = saved_pty;
         task->syscall_fd = saved_fd;
@@ -602,30 +629,22 @@ static int64_t syscall_epoll_wait_common(struct task *task, struct task_epoll *e
         if (timeout_ms != 0 && deadline)
             task->poll_deadline_ticks = deadline;
         ready = poll_to_epoll(pollfd.revents);
-        generation = ready ? epoll_event_generation(entry->watch ? entry->watch->file : NULL) : 0;
         if (!ready) {
             entry->ready = 0;
-            entry->generation = generation;
+            entry->generation = entry->write_generation = 0;
             continue;
         }
         uint32_t observed_ready=ready;
         if (entry->events & EPOLLET) {
-            /*
-             * Edge-triggered readiness is tracked per event bit.  A UNIX
-             * stream socket is normally writable, so treating any previous
-             * readiness as a blanket suppression loses a later EPOLLIN edge
-             * whenever Xorg registers EPOLLIN|EPOLLOUT together.
-             */
-            uint32_t edge = ready & ~entry->ready;
-            uint32_t input = ready & (EPOLLIN | EPOLLPRI | EPOLLRDNORM |
-                                      EPOLLRDBAND | EPOLLMSG | EPOLLRDHUP);
-            /* A stream or evdev queue can drain and refill before the next
-             * probe. The readiness bit then never passes through zero, but
-             * the provider generation still records new visible input. */
-            if (input && generation != entry->generation) edge |= input;
+            /* Per-direction progress also catches a transition that began
+             * and ended between two probes. Input never refreshes output. */
+            uint32_t edge = epoll_new_edges(entry,
+                    entry->watch ? entry->watch->file : NULL, ready,
+                    &generation, &write_generation);
             if (!edge) {
                 entry->ready = ready;
                 entry->generation = generation;
+                entry->write_generation = write_generation;
                 continue;
             }
             ready = edge;
@@ -638,9 +657,15 @@ static int64_t syscall_epoll_wait_common(struct task *task, struct task_epoll *e
         }
         ((struct epoll_event *)(uintptr_t)events_ptr)[written++] =
             (struct epoll_event){.events = ready, .data = entry->data};
+        if (entry->watch && entry->watch->file) {
+            short acknowledged;
+            (void)vfs_file_poll(entry->watch->file->provider_file, pollfd.events,
+                                true, NULL, &acknowledged);
+        }
         if (entry->events & EPOLLET) {
             entry->ready = observed_ready;
             entry->generation = generation;
+            entry->write_generation = write_generation;
         } else entry->ready = ready;
         if (entry->events & EPOLLONESHOT) entry->disabled = 1;
     }

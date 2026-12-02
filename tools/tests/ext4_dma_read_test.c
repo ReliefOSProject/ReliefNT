@@ -65,6 +65,8 @@ int storage_ext4_journal_capture(struct storage_volume *v, uint64_t block, const
 { (void)v; (void)block; (void)data; return 0; }
 int storage_ext4_journal_publish(struct storage_volume *v, uint64_t block, const uint8_t *data)
 { (void)v; (void)block; (void)data; return 0; }
+bool storage_ext4_journal_read(const struct storage_volume *v,uint64_t block,void *out)
+{ (void)v; (void)block; (void)out; return false; }
 bool storage_ext4_journal_owns(const struct storage_volume *v, uint64_t block)
 { (void)v; (void)block; return false; }
 

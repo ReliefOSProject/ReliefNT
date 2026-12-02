@@ -52,16 +52,13 @@ void sched_wake_process_signal(uint32_t tgid, uint64_t bit)
     if (woke) sched_request_reschedule_all_online();
 }
 
-void sched_notify_parent_exit(struct task *task)
+/** @brief Notify the current parent of a waitable group exit if not yet reported.
+ * @param leader Group leader, nullable. Caller holds scheduler_lock.
+ */
+void sched_notify_parent_exit_locked(struct task *leader)
 {
-    uint64_t flags;
-    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
-    struct task *leader = sched_find(sched_task_tgid(task));
     if (!leader || leader->state != TASK_EXITED || leader->running_cpu != SCHED_CPU_NONE ||
-        thread_group_pending(leader->pid, leader) || leader->parent_exit_notified) {
-        kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
-        return;
-    }
+        thread_group_pending(leader->pid, leader) || leader->parent_exit_notified) return;
     leader->parent_exit_notified = 1;
     unsigned sig = leader->parent_exit_signal;
     if (leader->parent_pid && sig && sig < KERNEL_SIGNAL_ACTION_MAX) {
@@ -76,6 +73,17 @@ void sched_notify_parent_exit(struct task *task)
             break;
         }
     }
+}
+
+/** @brief Notify the current parent after a thread finishes exit cleanup.
+ * @param task Retiring group member, retained by the caller.
+ * Takes scheduler_lock to resolve the leader and its current parent together.
+ */
+void sched_notify_parent_exit(struct task *task)
+{
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    sched_notify_parent_exit_locked(sched_find(sched_task_tgid(task)));
     kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
 }
 
@@ -239,7 +247,8 @@ int sched_signal_user_process_target(struct task *leader, int signal_number,
     /* Ignore only when the addressed task has neither blocked nor waited for
      * this signal, matching Linux sig_ignored() and real_blocked semantics. */
     if (!((leader->blocked_signals | leader->sigwait_mask) & bit) &&
-        (action->handler == 1 || (!action->handler && kernel_signal_default_ignored(signal_number))))
+        (action->handler == 1 || (!action->handler &&
+         (tgid == 1 || kernel_signal_default_ignored(signal_number)))))
         return 0;
     if (signal_number == 9 || signal_number == 19)
         return info ? kernel_signal_queue_task_info(eligible ? eligible : live, signal_number, info) :
@@ -306,6 +315,7 @@ int sched_signal_kernel_group(uint32_t process_group, int signal_number)
     return count ? count : -LINUX_ESRCH;
 }
 
+/** @copydoc sched_signal_process_group */
 int sched_signal_process_group(uint32_t sender_pid, uint32_t process_group,
                                int signal_number)
 {
@@ -313,21 +323,22 @@ int sched_signal_process_group(uint32_t sender_pid, uint32_t process_group,
     int count = 0;
     int error = -LINUX_ESRCH;
     if (!sender) return -LINUX_EPERM;
-    struct linux_siginfo info = {.signo = signal_number, .code = LINUX_SI_USER,
-        .fields.sender = {.pid = (int32_t)sched_task_tgid(sender), .uid = sender->uid}};
     for (uint32_t i = 0; i < task_count; ++i) {
         struct task *task = tasks[i];
         if (!task || !task->pid || task->kind != TASK_KIND_USER ||
             task->process_group != process_group || task->pid != sched_task_tgid(task) ||
             (task->state == TASK_EXITED && !(task->flags & TASK_FLAG_WAITABLE_CHILD))) continue;
         if (sched_task_tgid(sender) != sched_task_tgid(task) &&
-            !(sender->cap_effective & (1ULL << CAP_KILL)) &&
+            !task_ns_capable(sender, task->user_ns, CAP_KILL) &&
             sender->uid != task->uid && sender->uid != task->suid &&
             sender->euid != task->uid && sender->euid != task->suid &&
             !(signal_number == 18 && sender->process_session == task->process_session)) {
             if (error == -LINUX_ESRCH) error = -LINUX_EPERM;
             continue;
         }
+        struct linux_siginfo info = {.signo = signal_number, .code = LINUX_SI_USER,
+            .fields.sender = {.pid = (int32_t)sched_task_tgid(sender),
+                .uid = user_namespace_id_from_kernel_munged(task->user_ns, false, sender->uid)}};
         int result = sched_signal_user_process_info(task->pid, signal_number, &info);
         if (result >= 0) ++count;
         else error = result;

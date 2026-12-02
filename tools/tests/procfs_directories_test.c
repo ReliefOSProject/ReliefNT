@@ -1,12 +1,58 @@
 #include <assert.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <linux/poll.h>
+#include <linux/sched.h>
 #include "../../include/reliefnt/audio.h"
+#include <reliefnt/lock.h>
+#include <reliefnt/random.h>
+#include <reliefnt/user_namespace.h>
+#include <reliefnt/net_namespace.h>
 int sound_service_card_snapshot(uint32_t index, uint32_t *out_id,
                         struct audio_card_identity *identity)
 { (void)index; (void)out_id; (void)identity; return -2; }
 #include "../../fs/proc/procfs.c"
+
+static unsigned proc_entropy_calls;
+static bool proc_entropy_fails = true;
+static uint8_t proc_entropy_next = 1;
+
+/** @brief Supply distinguishable samples for the real proc UUID handlers.
+ * @param buffer Writable byte array. @param length Must be 16 bytes.
+ * @return Zero on success or negative EIO for the injected failure.
+ */
+int kernel_random_fill(void *buffer, size_t length)
+{
+    static const uint8_t sample[] = {0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+                                     0x35, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc};
+    assert(length == sizeof(sample));
+    ++proc_entropy_calls;
+    if (proc_entropy_fails) return -EIO;
+    memcpy(buffer, sample, length);
+    ((uint8_t *)buffer)[0] = proc_entropy_next++;
+    return 0;
+}
+
+/** @brief Model IRQ-safe spinlock acquisition in this single-threaded fixture.
+ * @param lock Unheld lock. @param flags Saved IRQ-state output.
+ */
+void kernel_spin_lock_irqsave(struct kernel_spinlock *lock, uint64_t *flags)
+{
+    assert(!lock->state);
+    lock->state = 1;
+    *flags = 0;
+}
+
+/** @brief Release a held fixture lock.
+ * @param lock Held lock. @param flags Previously saved IRQ state.
+ */
+void kernel_spin_unlock_irqrestore(struct kernel_spinlock *lock, uint64_t flags)
+{
+    assert(lock->state == 1 && !flags);
+    lock->state = 0;
+}
 #ifndef MEMORY_REPORTING_REAL_PRODUCERS
 /* Other proc tests model the separately linked memory reporting provider. */
 bool proc_memory_is_file(const char *name)
@@ -246,8 +292,6 @@ static const struct reliefos_system_info fixture_system = {
 const struct reliefos_system_info *reliefnt_system_info(void) { return &fixture_system; }
 
 const char *userland_boot_cmdline(void) { return ""; }
-void linux_uts_names(char host[65], char domain[65])
-{ strcpy(host, "fixture-host"); strcpy(domain, "(none)"); }
 #ifndef TEST_REAL_INVENTORY
 int cpu_inventory_read(uint64_t o,void *b,uint32_t n,uint32_t *r) { (void)o;(void)b;(void)n;*r=0;return 0; }
 int sysfs_lookup(const char *p,struct storage_node *n) { (void)p;(void)n;return -2; }
@@ -351,6 +395,104 @@ static void test_proc_fd_object_link(void)
     assert(proc_fd_get_path(&current,3,&target)==-RELIEFOS_ENOENT && !target.mount);
     puts("PASS proc FD magic target owns the anonymous file object without replaying display names");
 }
+/** @brief Assert one mountinfo record with IDs from the retained attachments.
+ * @param table NUL-terminated output from the proc mountinfo view.
+ * @param mount Retained proc attachment. @param parent Retained actual parent.
+ * @param point Expected mountpoint relative to the view's captured root.
+ */
+static void assert_proc_mount_row(const char *table,const struct vfs_path *mount,
+                                  const struct vfs_path *parent,const char *point)
+{
+    char expected[128];
+    snprintf(expected,sizeof(expected),"%" PRIu64 " %" PRIu64 " 0:201 / %s rw - proc proc rw\n",
+             vfs_path_mount_id(mount),vfs_path_mount_id(parent),point);
+    assert(strstr(table,expected));
+}
+
+/** @brief Open a foreign task's graph and read it after that task is reaped.
+ * @param ns Reader's live graph with a proc attachment at /else.
+ * @param root Reader's retained root.
+ */
+static void test_foreign_proc_mount_view(struct vfs_namespace *ns,const struct vfs_path *root)
+{
+    struct task_fs_paths *paths=&foreign.fs_paths;
+    assert(!paths->ns && !expose_foreign);
+    vfs_path_get(root,&paths->root);vfs_path_get(root,&paths->cwd);
+    assert(!vfs_namespace_clone(ns,&paths->root,&paths->cwd,&paths->ns));
+    struct vfs_path target_mount={0},target_root={0},view={0};
+    vfs_path_get(&paths->root,&target_root);
+    assert(!vfs_path_lookup(paths->ns,&target_root,&target_root,"/else",0,&target_mount));
+    expose_foreign=true;
+    char name[64],text[512];uint32_t got=0;
+    snprintf(name,sizeof(name),"/else/%u/mountinfo",foreign.pid);
+    assert(!vfs_path_lookup(ns,root,root,name,VFS_LOOKUP_FOLLOW,&view));
+    struct vfs_open_file *opened=NULL;
+    assert(!vfs_file_open(&view,0,&opened) && opened);
+    vfs_path_put(&view);
+    expose_foreign=false;sched_task_identity_detach(&foreign);
+    vfs_path_put(&paths->root);vfs_path_put(&paths->cwd);
+    vfs_namespace_put(paths->ns);*paths=(struct task_fs_paths){0};
+    assert(sched_task_namespace(&current)==ns && !sched_find(foreign.pid));
+    assert(!vfs_file_read(opened,0,text,sizeof(text)-1,&got));text[got]=0;
+    assert_proc_mount_row(text,&target_mount,&target_root,"/else");
+    vfs_file_close(opened);
+    assert(!vfs_path_namespace(&target_root) && !vfs_path_namespace(&target_mount));
+    vfs_path_put(&target_mount);vfs_path_put(&target_root);
+    assert(vfs_reclaim_mounts(2)==2 && !vfs_reclaim_pending());
+}
+
+/** @brief Exercise captured mount view notifications across graph operations. */
+static void test_proc_mount_notifications(struct vfs_namespace *ns,
+                                          const struct vfs_path *root,
+                                          const struct vfs_path *source,
+                                          const struct vfs_path *destination,
+                                          struct vfs_open_file *first,
+                                          struct vfs_open_file *second)
+{
+    uint64_t initial=0, generation=0;
+    short ready=0;
+    assert(vfs_file_poll(first,POLLIN|POLLPRI,false,&initial,&ready));
+    assert(ready==POLLIN);
+    assert(vfs_file_poll(second,POLLPRI,true,&generation,&ready));
+    assert(!ready && generation==initial);
+    assert(vfs_mount_move(ns,root,destination)==-EBUSY);
+    assert(vfs_file_poll(first,POLLPRI,true,&generation,&ready));
+    assert(!ready && generation==initial);
+
+    assert(!vfs_mount_bind(ns,source,destination));
+    assert(vfs_file_poll(first,POLLPRI,false,&generation,&ready));
+    assert(ready==(POLLPRI|POLLERR) && generation!=initial);
+    assert(vfs_file_poll(first,POLLPRI,false,NULL,&ready));
+    assert(ready==(POLLPRI|POLLERR));
+    assert(vfs_file_poll(first,POLLPRI,true,NULL,&ready));
+    assert(ready==(POLLPRI|POLLERR));
+    /* Another descriptor for the same OFD observes the consumed state. */
+    struct vfs_open_file *alias=first;
+    assert(vfs_file_poll(alias,POLLPRI,true,NULL,&ready) && !ready);
+    assert(vfs_file_poll(second,POLLPRI,true,NULL,&ready));
+    assert(ready==(POLLPRI|POLLERR));
+
+    struct vfs_path bound={0};
+    assert(!vfs_path_lookup(ns,root,root,"/else",0,&bound));
+    assert(!vfs_path_bind_remount(&bound,0));
+    assert(vfs_file_poll(first,POLLPRI,true,NULL,&ready));
+    assert(ready==(POLLPRI|POLLERR));
+    assert(!vfs_path_remount(&bound,0));
+    assert(vfs_file_poll(first,POLLPRI,true,NULL,&ready));
+    assert(ready==(POLLPRI|POLLERR));
+    assert(!vfs_mount_set_propagation(ns,&bound,MS_PRIVATE));
+    assert(vfs_file_poll(first,POLLPRI,true,NULL,&ready));
+    assert(ready==(POLLPRI|POLLERR));
+    assert(vfs_path_remount(root,UINT64_MAX)==-EOPNOTSUPP);
+    assert(vfs_file_poll(first,POLLPRI,true,NULL,&ready) && !ready);
+    assert(!vfs_mount_unmount_lazy(ns,&bound));
+    vfs_path_put(&bound);
+    assert(vfs_reclaim_mounts(1)==1);
+    assert(vfs_file_poll(first,POLLPRI,true,NULL,&ready));
+    assert(ready==(POLLPRI|POLLERR));
+    puts("PASS proc mount view: isolated OFD state, non-consuming probes, bind, remount, propagation, detach and failure");
+}
+
 static void test_proc_mount_objects(void)
 {
     static const struct vfs_backend_ops ops={.lookup=proc_path_lookup,.retain=proc_path_retain,
@@ -376,11 +518,12 @@ static void test_proc_mount_objects(void)
     *file=(struct task_file){.used=1,.node={.type=RELIEFOS_FS_TYPE_FILE,.first_cluster=17}};
     strcpy(file->path,"/memfd:held (deleted)");
     assert(!vfs_path_anonymous(root.mount,&file->node,&file->path_ref));
+    current.fs_paths.ns=vfs_namespace_get(&ns);
     vfs_path_get(&root,&current.fs_paths.root);vfs_path_get(&destination,&current.fs_paths.cwd);
     struct vfs_path mounts_view={0};char mount_text[512];
     assert(!vfs_path_lookup(&ns,&root,&root,"/procdir/self/mountinfo",VFS_LOOKUP_FOLLOW,&mounts_view));
     assert(!vfs_path_read(&mounts_view,0,mount_text,sizeof(mount_text)-1,&got));mount_text[got]=0;
-    assert(strstr(mount_text,"2 1 0:201 / /procdir rw - proc proc rw\n"));
+    assert_proc_mount_row(mount_text,&mounted,&root,"/procdir");
     struct vfs_open_file *old_view=NULL,*new_view=NULL;
     unsigned open_baseline=proc_allocations;
     for(int budget=0;budget<3;++budget) {
@@ -397,6 +540,7 @@ static void test_proc_mount_objects(void)
     assert(strstr(mount_text,"/procdir rw - proc proc rw\n"));
     assert(!vfs_file_read(new_view,0,mount_text,sizeof(mount_text)-1,&got) && !got);
     vfs_path_put(&current.fs_paths.root);vfs_path_get(&root,&current.fs_paths.root);
+    test_proc_mount_notifications(&ns,&root,&mounted,&destination,old_view,new_view);
     assert(!vfs_file_read(new_view,0,mount_text,sizeof(mount_text)-1,&got) && !got);
     vfs_path_get(&version,&sched_task_mm(&current)->executable_path);
     memset(proc_long_directory,'a',255);memset(proc_long_file,'b',255);
@@ -425,12 +569,13 @@ static void test_proc_mount_objects(void)
     assert(!vfs_path_lookup(&ns,&root,&root,"/procdir/42",VFS_LOOKUP_FOLLOW,&old_process));
     assert(!vfs_path_lookup(&ns,&root,&old_process,"status",VFS_LOOKUP_FOLLOW,&old_status));
     assert(!vfs_mount_move(&ns,&mounted,&destination));
+    test_foreign_proc_mount_view(&ns,&root);
     assert(!vfs_path_read(&mounts_view,0,mount_text,sizeof(mount_text)-1,&got));mount_text[got]=0;
-    assert(strstr(mount_text,"2 1 0:201 / /else rw - proc proc rw\n") && !strstr(mount_text,"/procdir"));
+    assert_proc_mount_row(mount_text,&mounted,&root,"/else");assert(!strstr(mount_text,"/procdir"));
     assert(!vfs_file_read(old_view,0,mount_text,sizeof(mount_text)-1,&got));mount_text[got]=0;
     assert(strstr(mount_text,"/else rw - proc proc rw\n") && !strstr(mount_text,"/procdir"));
     assert(!vfs_file_read(new_view,0,mount_text,sizeof(mount_text)-1,&got));mount_text[got]=0;
-    assert(strstr(mount_text,"2 1 0:201 / / rw - proc proc rw\n"));
+    assert_proc_mount_row(mount_text,&mounted,&root,"/");
     vfs_path_put(&mounts_view);
     const char *actual_executable="/else/sys/kernel/osrelease";
     assert(proc_readlink("/proc/self/exe",bytes,sizeof(bytes))==(int)strlen(actual_executable) &&
@@ -451,7 +596,7 @@ static void test_proc_mount_objects(void)
     assert(!vfs_file_read(old_view,0,mount_text,sizeof(mount_text)-1,&got));mount_text[got]=0;
     assert(strstr(mount_text,"/else rw - proc proc rw\n"));
     assert(!vfs_file_read(new_view,0,mount_text,sizeof(mount_text)-1,&got));mount_text[got]=0;
-    assert(strstr(mount_text,"2 1 0:201 / / rw - proc proc rw\n"));
+    assert_proc_mount_row(mount_text,&mounted,&root,"/");
     vfs_file_close(old_view);vfs_file_close(new_view);
     assert(!vfs_path_lookup(&ns,&root,&root,"/else/42",0,&target));
     assert(!vfs_path_equal(&old_process,&target));vfs_path_put(&target);
@@ -459,11 +604,145 @@ static void test_proc_mount_objects(void)
     vfs_path_put(&file->path_ref);*file=(struct task_file){0};
     vfs_path_put(&sched_task_mm(&current)->executable_path);
     vfs_path_put(&current.fs_paths.root);vfs_path_put(&current.fs_paths.cwd);
+    vfs_namespace_put(current.fs_paths.ns);current.fs_paths.ns=NULL;
     vfs_path_put(&mounted);vfs_path_put(&destination);vfs_path_put(&point);vfs_path_put(&root);
     assert(!vfs_namespace_destroy(&ns) && !proc_path_pins);
     sched_task_identity_detach(&current);
-    puts("PASS real proc mount: moved attachment, held-node read/readdir, FD/root/cwd magic links and dead PID identity isolation");
+    puts("PASS real proc mount: moved attachments, magic links and target graph retained across PID exit");
 }
+/** @brief Exercise per-instance process visibility through retained VFS paths. */
+static void test_proc_mount_hidepid(void)
+{
+    struct vfs_mount *first = NULL, *second = NULL, *created = NULL, *clone = NULL;
+    struct vfs_namespace first_ns = {0}, second_ns = {0}, created_ns = {0}, clone_ns = {0};
+    struct vfs_path first_root = {0}, second_root = {0}, created_root = {0}, clone_root = {0};
+    struct vfs_path held = {0}, held_file = {0}, held_link = {0}, found = {0};
+    struct vfs_open_file *opened = NULL, *denied = NULL;
+    struct linux_stat_abi status;
+    struct reliefos_dir_entry entry;
+    uint64_t cursor;
+    uint32_t got;
+    size_t link_length;
+    char text[256];
+    uint32_t old_fsuid = current.fsuid, old_fsgid = current.fsgid;
+    uint64_t old_caps = current.cap_effective;
+
+    current.fsuid = current.fsgid = 1000;
+    current.cap_effective = 0;
+    extra_tasks[0] = (struct task){.pid = 43, .name = "hidden",
+        .uid = 2000, .euid = 2000, .suid = 2000, .fsuid = 2000,
+        .gid = 2000, .egid = 2000, .sgid = 2000, .fsgid = 2000};
+    visible_tasks = 2;
+
+    assert(!proc_create_vfs_mount(&first) && !proc_create_vfs_mount(&second));
+    assert(!vfs_namespace_init(&first_ns, first) && !vfs_namespace_init(&second_ns, second));
+    vfs_mount_put(first);
+    vfs_mount_put(second);
+    assert(!vfs_namespace_root(&first_ns, &first_root));
+    assert(!vfs_namespace_root(&second_ns, &second_root));
+    assert(!vfs_path_lookup_child(&first_root, "43", &held));
+    assert(!vfs_path_lookup_child(&held, "status", &held_file));
+    assert(!vfs_path_lookup_child(&held, "cwd", &held_link));
+    assert(!vfs_file_open(&held_file, 0, &opened) && opened);
+    assert(!proc_create_vfs_mount_options("hidepid=2,gid=77", &created));
+    assert(!vfs_namespace_init(&created_ns, created));
+    vfs_mount_put(created);
+    assert(!vfs_namespace_root(&created_ns, &created_root));
+    assert(vfs_path_lookup_child(&created_root, "43", &found) == -ENOENT);
+    assert(!vfs_mount_clone_root(&first_root, &clone));
+    assert(!vfs_namespace_init(&clone_ns, clone));
+    vfs_mount_put(clone);
+    assert(!vfs_namespace_root(&clone_ns, &clone_root));
+
+    assert(!vfs_path_remount_options(&first_root, 0, "hidepid=invisible,gid=77"));
+    assert(vfs_path_lookup_child(&first_root, "43", &found) == -ENOENT);
+    assert(!vfs_path_lookup_child(&second_root, "43", &found));
+    vfs_path_put(&found);
+    assert(vfs_path_stat(&held, &status) == -ENOENT);
+    assert(vfs_path_stat(&held_file, &status) == -ENOENT);
+    assert(vfs_path_lookup_child(&held, "status", &found) == -ENOENT);
+    assert(vfs_path_lookup_child(&clone_root, "43", &found) == -ENOENT);
+    assert(vfs_path_readlink(&held_link, text, sizeof(text), &link_length) == -ENOENT);
+    assert(vfs_file_open(&held_file, 0, &denied) == -ENOENT && !denied);
+    assert(!vfs_file_read(opened, 0, text, sizeof(text) - 1, &got));
+    text[got] = 0;
+    assert(strstr(text, "hidden"));
+    cursor = 0;
+    while (vfs_path_readdir(&first_root, &cursor, &entry) > 0)
+        assert(strcmp(entry.name, "43"));
+    cursor = 0;
+    assert(vfs_path_readdir(&held, &cursor, &entry) == -ENOENT);
+
+    current.fsgid = 77;
+    assert(!vfs_path_lookup_child(&first_root, "43", &found));
+    vfs_path_put(&found);
+    assert(!vfs_path_lookup_child(&created_root, "43", &found));
+    vfs_path_put(&found);
+    assert(!vfs_path_stat(&held, &status));
+    current.fsgid = 1000;
+    const uint32_t groups[] = {77};
+    assert(!task_groups_set(&current, groups, 1));
+    assert(!vfs_path_stat(&held, &status));
+    task_groups_release(&current);
+    current.cap_effective = 1ULL << CAP_SYS_PTRACE;
+    assert(!vfs_path_stat(&held, &status));
+    current.cap_effective = 0;
+
+    assert(vfs_path_remount_options(&first_root, MS_NOEXEC, "gid=88,hidepid=bad") == -EINVAL);
+    assert(!(vfs_path_mount_flags(&first_root) & MS_NOEXEC));
+    current.fsgid = 77;
+    assert(!vfs_path_stat(&held, &status));
+    current.fsgid = 1000;
+    assert(!vfs_path_remount_options(&clone_root, 0, "gid=88"));
+    assert(vfs_path_stat(&held, &status) == -ENOENT);
+    current.fsgid = 88;
+    assert(!vfs_path_stat(&held, &status));
+    current.fsgid = 1000;
+    assert(!vfs_path_remount_options(&first_root, 0, "hidepid=off"));
+    assert(!vfs_path_stat(&held, &status));
+    assert(!vfs_path_lookup_child(&clone_root, "43", &found));
+    vfs_path_put(&found);
+
+    extra_tasks[0].uid = extra_tasks[0].euid = extra_tasks[0].suid = 1000;
+    extra_tasks[0].gid = extra_tasks[0].egid = extra_tasks[0].sgid = 1000;
+    extra_tasks[1] = (struct task){.pid = 44, .tgid = 43, .name = "hidden-thread",
+        .uid = 2000, .euid = 2000, .suid = 2000,
+        .gid = 2000, .egid = 2000, .sgid = 2000};
+    visible_tasks = 3;
+    assert(!vfs_path_lookup_child(&created_root, "43", &found));
+    struct vfs_path thread_dir = {0};
+    assert(!vfs_path_lookup_child(&found, "task", &thread_dir));
+    vfs_path_put(&found);
+    cursor = 0;
+    assert(vfs_path_readdir(&thread_dir, &cursor, &entry) == 1 && !strcmp(entry.name, "43"));
+    assert(!vfs_path_readdir(&thread_dir, &cursor, &entry));
+    assert(vfs_path_lookup_child(&thread_dir, "44", &found) == -ENOENT);
+    current.fsgid = 77;
+    assert(!vfs_path_lookup_child(&thread_dir, "44", &found));
+    vfs_path_put(&found);
+    vfs_path_put(&thread_dir);
+
+    vfs_file_close(opened);
+    vfs_path_put(&held_link);
+    vfs_path_put(&held_file);
+    vfs_path_put(&held);
+    vfs_path_put(&first_root);
+    vfs_path_put(&second_root);
+    vfs_path_put(&created_root);
+    vfs_path_put(&clone_root);
+    assert(!vfs_namespace_destroy(&clone_ns) && !vfs_namespace_destroy(&created_ns));
+    assert(!vfs_namespace_destroy(&first_ns) && !vfs_namespace_destroy(&second_ns));
+    sched_task_identity_detach(&extra_tasks[0]);
+    sched_task_identity_detach(&extra_tasks[1]);
+    extra_tasks[0] = (struct task){0};
+    extra_tasks[1] = (struct task){0};
+    visible_tasks = 1;
+    current.fsuid = old_fsuid;
+    current.fsgid = old_fsgid;
+    current.cap_effective = old_caps;
+    puts("PASS proc hidepid: instance isolation, clones, threads, open views and remount rollback");
+}
+
 static void test_proc_mount_failures(void)
 {
     unsigned before=proc_allocations,failed=0,passed=0;
@@ -498,12 +777,538 @@ static void test_proc_mount_failures(void)
     puts("PASS real proc mount allocation failures: context, inode keys, weak cache and PID references reclaimed");
 }
 
+/** @brief Exercise namespace links and persistent paths using the real proc provider. */
+static void test_proc_mount_namespace_handles(void)
+{
+    unsigned before = proc_allocations;
+    struct vfs_namespace ns = {0};
+    struct vfs_path root = {0};
+    struct vfs_mount *mount = NULL;
+    assert(!proc_create_vfs_mount(&mount) && !vfs_namespace_init(&ns, mount));
+    vfs_mount_put(mount);
+    assert(!vfs_namespace_root(&ns, &root));
+    current.fs_paths.ns = vfs_namespace_get(&ns);
+    expose_foreign = true;
+    assert(!vfs_namespace_clone(&ns, NULL, NULL, &foreign.fs_paths.ns));
+    struct vfs_namespace *old = foreign.fs_paths.ns;
+    uint32_t old_euid = foreign.euid, old_egid = foreign.egid;
+    foreign.euid = foreign.egid = 2000;
+    uint64_t old_caps = current.cap_effective;
+    current.cap_effective = 0;
+
+    uint64_t cursor = 0;
+    struct reliefos_dir_entry entry;
+    assert(proc_readdir("/proc/43/ns", &cursor, &entry) == 1);
+    assert(entry.type == RELIEFOS_FS_TYPE_SYMLINK && !strcmp(entry.name, "mnt"));
+    assert(proc_readdir("/proc/43/ns", &cursor, &entry) == 1);
+    assert(entry.type == RELIEFOS_FS_TYPE_SYMLINK && !strcmp(entry.name, "user"));
+    assert(proc_readdir("/proc/43/ns", &cursor, &entry) == 1);
+    assert(entry.type == RELIEFOS_FS_TYPE_SYMLINK && !strcmp(entry.name, "uts"));
+    assert(proc_readdir("/proc/43/ns", &cursor, &entry) == 1);
+    assert(entry.type == RELIEFOS_FS_TYPE_SYMLINK && !strcmp(entry.name, "net"));
+    assert(!proc_readdir("/proc/43/ns", &cursor, &entry));
+    cursor = 0;
+    bool listed = false;
+    while (proc_readdir("/proc/43", &cursor, &entry) == 1)
+        if (!strcmp(entry.name, "ns")) listed = entry.type == RELIEFOS_FS_TYPE_DIR;
+    assert(listed);
+
+    struct vfs_path dir = {0}, link = {0}, handle = {0}, fresh = {0};
+    struct linux_stat_abi st;
+    struct linux_statfs_abi fs;
+    assert(!vfs_path_lookup(&ns, &root, &root, "43/ns", 0, &dir));
+    assert(!vfs_path_stat(&dir, &st) && st.st_mode == (LINUX_S_IFDIR | 0511));
+    assert(st.st_uid == 2000 && st.st_gid == 2000);
+    assert(!vfs_path_lookup(&ns, &root, &root, "43/ns/mnt", 0, &link));
+    assert(!vfs_path_stat(&link, &st) && st.st_mode == (LINUX_S_IFLNK | 0777));
+    assert(vfs_path_lookup(&ns, &root, &root, "43/ns/mnt", VFS_LOOKUP_FOLLOW, &handle) == -EACCES);
+    char label[32] = {0}, expected[32];
+    size_t length;
+    assert(vfs_path_readlink(&link, label, sizeof(label), &length) == -EACCES);
+    current.cap_effective = 1ULL << CAP_SYS_PTRACE;
+    assert(!vfs_path_lookup(&ns, &root, &root, "43/ns/mnt", VFS_LOOKUP_FOLLOW, &handle));
+    assert(!vfs_path_stat(&handle, &st) && st.st_ino && st.st_mode == (LINUX_S_IFREG | 0444));
+    assert(!vfs_path_statfs(&handle, &fs) && fs.f_type == 0x6e736673);
+    uint64_t ino = st.st_ino, device = st.st_dev;
+    snprintf(expected, sizeof(expected), "mnt:[%" PRIu64 "]", ino);
+    proc_allocation_budget = 0;
+    int count = proc_readlink("/proc/43/ns/mnt", label, sizeof(label));
+    proc_allocation_budget = -1;
+    assert(count == (int)strlen(expected) && !memcmp(label, expected, count));
+    assert(proc_readlink("/proc/43/ns/mnt", label, 5) == 5 && !memcmp(label, "mnt:[", 5));
+    assert(old->references == 2);
+
+    /* A live proc link follows the current graph, unlike an already held handle. */
+    foreign.fs_paths.ns = vfs_namespace_get(&ns);
+    vfs_namespace_put(old);
+    assert(old->references == 1);
+    assert(!vfs_path_lookup(&ns, &root, &root, "43/ns/mnt", VFS_LOOKUP_FOLLOW, &fresh));
+    assert(!vfs_path_stat(&fresh, &st) && st.st_dev == device && st.st_ino != ino);
+    uint64_t current_ino = st.st_ino;
+    vfs_path_put(&fresh);
+    for (unsigned i = 0; i < 3; ++i) {
+        const char *const aliases[] = {"self/ns/mnt", "thread-self/ns/mnt", "42/task/42/ns/mnt"};
+        assert(!vfs_path_lookup(&ns, &root, &root, aliases[i], VFS_LOOKUP_FOLLOW, &fresh));
+        assert(!vfs_path_stat(&fresh, &st) && st.st_ino == current_ino);
+        vfs_path_put(&fresh);
+    }
+
+    struct vfs_path user = {0}, initial_user = {0};
+    assert(!vfs_path_lookup(&ns, &root, &root, "43/ns/user", VFS_LOOKUP_FOLLOW, &initial_user));
+    assert(!vfs_path_stat(&initial_user, &st) && st.st_dev == device && st.st_ino != current_ino);
+    uint64_t initial_user_ino = st.st_ino;
+    assert(!user_namespace_create(&current, &foreign.user_ns));
+    struct user_namespace *scope = foreign.user_ns;
+    assert(!vfs_path_lookup(&ns, &root, &root, "43/ns/user", VFS_LOOKUP_FOLLOW, &user));
+    assert(scope->references == 2);
+    assert(!vfs_path_stat(&user, &st) && st.st_dev == device && st.st_ino != initial_user_ino);
+    assert(st.st_mode == (LINUX_S_IFREG | 0444));
+    uint64_t user_ino = st.st_ino;
+    snprintf(label, sizeof(label), "user:[%" PRIu64 "]", user_ino);
+    char user_label[64] = {0};
+    count = proc_readlink("/proc/43/ns/user", user_label, sizeof(user_label));
+    assert(count == (int)strlen(label) && !memcmp(user_label, label, count));
+    const char *const user_aliases[] = {"self/ns/user", "thread-self/ns/user", "42/task/42/ns/user"};
+    for (unsigned i = 0; i < 3; ++i) {
+        assert(!vfs_path_lookup(&ns, &root, &root, user_aliases[i], VFS_LOOKUP_FOLLOW, &fresh));
+        assert(!vfs_path_stat(&fresh, &st) && st.st_ino == initial_user_ino);
+        vfs_path_put(&fresh);
+    }
+    foreign.user_ns = NULL;
+    user_namespace_put(scope);
+    assert(scope->references == 1);
+    assert(!vfs_path_stat(&user, &st) && st.st_ino == user_ino);
+    assert(!vfs_path_format_link(&ns, &root, &user, user_label, sizeof(user_label)));
+    assert(!strcmp(user_label, label));
+    vfs_path_put(&user);
+    vfs_path_put(&initial_user);
+
+    struct vfs_path uts = {0}, initial_uts = {0}, uts_link = {0};
+    assert(!vfs_path_lookup(&ns, &root, &root, "43/ns/uts", VFS_LOOKUP_FOLLOW, &initial_uts));
+    assert(!vfs_path_stat(&initial_uts, &st) && st.st_dev == device && st.st_ino != initial_user_ino);
+    uint64_t initial_uts_ino = st.st_ino;
+    assert(!uts_namespace_create(NULL, NULL, &foreign.uts_ns));
+    struct uts_namespace *uts_scope = foreign.uts_ns;
+    assert(!vfs_path_lookup(&ns, &root, &root, "43/ns/uts", 0, &uts_link));
+    current.cap_effective = 0;
+    assert(vfs_path_readlink(&uts_link, label, sizeof(label), &length) == -EACCES);
+    assert(vfs_path_lookup(&ns, &root, &root, "43/ns/uts", VFS_LOOKUP_FOLLOW, &uts) == -EACCES);
+    current.cap_effective = UINT64_C(1) << CAP_SYS_PTRACE;
+    proc_allocation_budget = 0;
+    assert(vfs_path_lookup(&ns, &root, &root, "43/ns/uts", VFS_LOOKUP_FOLLOW, &uts) == -ENOMEM);
+    proc_allocation_budget = -1;
+    assert(!uts.mount && uts_scope->references == 1);
+    assert(!vfs_path_lookup(&ns, &root, &root, "43/ns/uts", VFS_LOOKUP_FOLLOW, &uts));
+    assert(nsfs_path_type(&uts) == CLONE_NEWUTS && uts_scope->references == 2);
+    assert(!vfs_path_stat(&uts, &st) && st.st_mode == (LINUX_S_IFREG | 0444));
+    uint64_t uts_ino = st.st_ino;
+    assert(uts_ino != initial_uts_ino && uts_ino != user_ino && uts_ino != ino);
+    snprintf(label, sizeof(label), "uts:[%" PRIu64 "]", uts_ino);
+    char uts_label[64] = {0};
+    count = proc_readlink("/proc/43/ns/uts", uts_label, sizeof(uts_label));
+    assert(count == (int)strlen(label) && !memcmp(uts_label, label, count));
+    const char *const uts_aliases[] = {"self/ns/uts", "thread-self/ns/uts", "42/task/42/ns/uts"};
+    for (unsigned i = 0; i < 3; ++i) {
+        assert(!vfs_path_lookup(&ns, &root, &root, uts_aliases[i], VFS_LOOKUP_FOLLOW, &fresh));
+        assert(!vfs_path_stat(&fresh, &st) && st.st_ino == initial_uts_ino);
+        vfs_path_put(&fresh);
+    }
+    struct vfs_path net = {0}, initial_net = {0}, net_link = {0};
+    assert(!vfs_path_lookup(&ns, &root, &root, "43/ns/net", VFS_LOOKUP_FOLLOW, &initial_net));
+    struct net_namespace *borrowed_net = (void *)1;
+    assert(nsfs_path_type(&initial_net) == CLONE_NEWNET);
+    assert(nsfs_path_net_namespace(&initial_net, &borrowed_net) && !borrowed_net);
+    assert(!vfs_path_stat(&initial_net, &st) && st.st_dev == device);
+    uint64_t initial_net_ino = st.st_ino;
+    assert(initial_net_ino != initial_uts_ino && initial_net_ino != initial_user_ino);
+    assert(!net_namespace_create(NULL, &foreign.net_ns));
+    struct net_namespace *net_scope = foreign.net_ns;
+    assert(!vfs_path_lookup(&ns, &root, &root, "43/ns/net", 0, &net_link));
+    current.cap_effective = 0;
+    char net_label[64] = {0}, net_expected[64];
+    assert(vfs_path_readlink(&net_link, net_label, sizeof(net_label), &length) == -EACCES);
+    assert(vfs_path_lookup(&ns, &root, &root, "43/ns/net", VFS_LOOKUP_FOLLOW, &net) == -EACCES);
+    current.cap_effective = UINT64_C(1) << CAP_SYS_PTRACE;
+    proc_allocation_budget = 0;
+    assert(vfs_path_lookup(&ns, &root, &root, "43/ns/net", VFS_LOOKUP_FOLLOW, &net) == -ENOMEM);
+    proc_allocation_budget = -1;
+    assert(!net.mount && net_scope->references == 1);
+    assert(!vfs_path_lookup(&ns, &root, &root, "43/ns/net", VFS_LOOKUP_FOLLOW, &net));
+    assert(nsfs_path_net_namespace(&net, &borrowed_net) && borrowed_net == net_scope);
+    assert(net_scope->references == 2 && nsfs_path_type(&net) == CLONE_NEWNET);
+    assert(!vfs_path_stat(&net, &st) && st.st_mode == (LINUX_S_IFREG | 0444));
+    assert(!vfs_path_statfs(&net, &fs) && fs.f_type == 0x6e736673);
+    uint64_t net_ino = st.st_ino;
+    assert(net_ino != initial_net_ino && net_ino != uts_ino && net_ino != ino);
+    snprintf(net_expected, sizeof(net_expected), "net:[%" PRIu64 "]", net_ino);
+    proc_allocation_budget = 0;
+    count = proc_readlink("/proc/43/ns/net", net_label, sizeof(net_label));
+    proc_allocation_budget = -1;
+    assert(count == (int)strlen(net_expected) && !memcmp(net_label, net_expected, count));
+    assert(proc_readlink("/proc/43/ns/net", net_label, 5) == 5 && !memcmp(net_label, "net:[", 5));
+    const char *const net_aliases[] = {"self/ns/net", "thread-self/ns/net", "42/task/42/ns/net"};
+    for (unsigned i = 0; i < 3; ++i) {
+        assert(!vfs_path_lookup(&ns, &root, &root, net_aliases[i], VFS_LOOKUP_FOLLOW, &fresh));
+        assert(!vfs_path_stat(&fresh, &st) && st.st_ino == initial_net_ino);
+        vfs_path_put(&fresh);
+    }
+    foreign.net_ns = NULL;
+    net_namespace_put(net_scope);
+    assert(net_scope->references == 1);
+    foreign.uts_ns = NULL;
+    uts_namespace_put(uts_scope);
+    assert(uts_scope->references == 1);
+    sched_task_identity_detach(&foreign); /* Retire the identity, reusing PID 43. */
+    assert(vfs_path_readlink(&net_link, net_label, sizeof(net_label), &length) == -ENOENT);
+    assert(!vfs_path_lookup(&ns, &root, &root, "43/ns/net", VFS_LOOKUP_FOLLOW, &fresh));
+    assert(!vfs_path_stat(&fresh, &st) && st.st_ino == initial_net_ino);
+    vfs_path_put(&fresh);
+    assert(!vfs_path_stat(&net, &st) && st.st_ino == net_ino);
+    assert(!vfs_path_format_link(&ns, &root, &net, net_label, sizeof(net_label)));
+    assert(!strcmp(net_label, net_expected));
+    vfs_path_put(&net);
+    vfs_path_put(&initial_net);
+    vfs_path_put(&net_link);
+    assert(vfs_path_readlink(&uts_link, uts_label, sizeof(uts_label), &length) == -ENOENT);
+    assert(!vfs_path_lookup(&ns, &root, &root, "43/ns/uts", VFS_LOOKUP_FOLLOW, &fresh));
+    assert(!vfs_path_stat(&fresh, &st) && st.st_ino == initial_uts_ino);
+    vfs_path_put(&fresh);
+    assert(!vfs_path_stat(&uts, &st) && st.st_ino == uts_ino);
+    assert(!vfs_path_format_link(&ns, &root, &uts, uts_label, sizeof(uts_label)));
+    assert(!strcmp(uts_label, label));
+    vfs_path_put(&uts);
+    vfs_path_put(&initial_uts);
+    vfs_path_put(&uts_link);
+    assert(vfs_path_readlink(&link, label, sizeof(label), &length) == -ENOENT);
+    assert(!vfs_path_lookup(&ns, &root, &root, "43/ns/mnt", VFS_LOOKUP_FOLLOW, &fresh));
+    assert(!vfs_path_stat(&fresh, &st) && st.st_ino == current_ino);
+    vfs_path_put(&fresh);
+    assert(!vfs_path_stat(&handle, &st) && st.st_ino == ino);
+    assert(!vfs_path_format_link(&ns, &root, &handle, label, sizeof(label)) && !strcmp(label, expected));
+    vfs_path_put(&handle);
+    vfs_path_put(&link);
+    vfs_path_put(&dir);
+    vfs_namespace_put(foreign.fs_paths.ns); foreign.fs_paths.ns = NULL;
+    vfs_namespace_put(current.fs_paths.ns); current.fs_paths.ns = NULL;
+    foreign.euid = old_euid; foreign.egid = old_egid;
+    current.cap_effective = old_caps;
+    expose_foreign = false;
+    sched_task_identity_detach(&current);
+    sched_task_identity_detach(&foreign);
+    vfs_path_put(&root);
+    /* The last handle retires the cloned graph; drain its backing mount pins. */
+    assert(vfs_reclaim_pending());
+    while (vfs_reclaim_mounts(8)) {}
+    assert(!vfs_reclaim_pending());
+    assert(!vfs_namespace_destroy(&ns));
+    assert(proc_allocations == before);
+    puts("PASS proc mount/user/UTS/net handles, aliases, permissions, OOM, stable identity and PID reuse");
+}
+
+/** @brief Exercise live UTS sysctl writes, scoped names and mount restrictions. */
+static void test_proc_uts_controls(void)
+{
+    unsigned before = proc_allocations;
+    uint32_t old_euid = current.euid, old_fsuid = current.fsuid;
+    uint64_t old_caps = current.cap_effective;
+    current.euid = current.fsuid = 0;
+    current.cap_effective = UINT64_MAX;
+    struct vfs_namespace ns = {0};
+    struct vfs_mount *mount = NULL;
+    struct vfs_path root = {0}, host = {0}, domain = {0};
+    struct vfs_open_file *opened = NULL;
+    assert(!proc_create_vfs_mount(&mount) && !vfs_namespace_init(&ns, mount));
+    vfs_mount_put(mount);
+    assert(!vfs_namespace_root(&ns, &root));
+    assert(!vfs_path_lookup(&ns, &root, &root, "sys/kernel/hostname", 0, &host));
+    assert(!vfs_path_lookup(&ns, &root, &root, "sys/kernel/domainname", 0, &domain));
+    struct linux_stat_abi st;
+    assert(!vfs_path_stat(&host, &st) && st.st_mode == (LINUX_S_IFREG | 0644));
+    assert(!st.st_uid && !st.st_gid);
+    current.fsuid = 1000;
+    current.cap_effective = 0;
+    assert(!fs_permissions_check_path(&current, &host, FS_ACCESS_WRITE, false));
+    assert(!fs_permissions_check_path(&current, &domain, FS_ACCESS_READ | FS_ACCESS_WRITE, false));
+    assert(fs_permissions_check_path(&current, &host, FS_ACCESS_EXEC, false) == -EACCES);
+    current.fsuid = 0;
+    current.euid = 1000;
+    current.cap_effective = UINT64_MAX;
+    assert(fs_permissions_check_path(&current, &host, FS_ACCESS_WRITE, false) == -EACCES);
+    assert(!fs_permissions_check_path(&current, &host, FS_ACCESS_READ, false));
+    current.euid = 0;
+    assert(!vfs_file_open(&host, LINUX_O_RDWR, &opened) && !opened);
+    assert(!vfs_path_truncate(&host, 0));
+    assert(vfs_path_truncate(&host, 1) == -EINVAL);
+    uint32_t written, got;
+    char text[80] = {0};
+    assert(!vfs_path_write(&host, 0, "parent-host\nignored", 19, &written) && written == 19);
+    assert(!vfs_path_read(&host, 0, text, sizeof(text), &got) && got == 12);
+    assert(!memcmp(text, "parent-host\n", got));
+    assert(!uts_namespace_create(NULL, NULL, &current.uts_ns));
+    assert(!vfs_path_write(&host, 0, "child", 5, &written) && written == 5);
+    assert(!vfs_path_write(&host, 5, "-host\n", 6, &written) && written == 6);
+    assert(!vfs_path_read(&host, 0, text, sizeof(text), &got) && got == 11);
+    assert(!memcmp(text, "child-host\n", got));
+    assert(!vfs_path_write(&host, 20, "ignored", 7, &written) && written == 7);
+    assert(!vfs_path_write(&domain, 0, "domain\0ignored", 14, &written) && written == 14);
+    char hostname[65], domainname[65];
+    linux_uts_names(hostname, domainname);
+    assert(!strcmp(hostname, "child-host") && !strcmp(domainname, "domain"));
+    memset(text, 'x', sizeof(text));
+    assert(!vfs_path_write(&host, 0, text, sizeof(text), &written) && written == sizeof(text));
+    linux_uts_names(hostname, domainname);
+    assert(strlen(hostname) == 64 && hostname[63] == 'x');
+    assert(!vfs_path_write(&host, 0, NULL, 0, &written) && !written);
+    linux_uts_names(hostname, domainname);
+    assert(strlen(hostname) == 64);
+    assert(!vfs_path_write(&host, 0, "\n", 1, &written) && written == 1);
+    linux_uts_names(hostname, domainname);
+    assert(!hostname[0]);
+
+    /* UTS sysctl DAC uses global effective root even inside a child scope. */
+    current.euid = 1000;
+    assert(vfs_path_write(&host, 0, "denied", 6, &written) == -EACCES && !written);
+    assert(vfs_file_open(&host, LINUX_O_WRONLY, &opened) == -EACCES && !opened);
+    current.euid = 0;
+    assert(!vfs_path_bind_remount(&root, MS_RDONLY));
+    assert(vfs_path_write(&host, 0, "readonly", 8, &written) == -EROFS && !written);
+    assert(vfs_path_truncate(&host, 0) == -EROFS);
+    assert(!vfs_path_bind_remount(&root, 0));
+    uts_namespace_put(current.uts_ns);
+    current.uts_ns = NULL;
+    linux_uts_names(hostname, domainname);
+    assert(!strcmp(hostname, "parent-host"));
+    assert(!linux_uts_set("fixture-host", 12, 0));
+    vfs_path_put(&host);
+    vfs_path_put(&domain);
+    vfs_path_put(&root);
+    assert(!vfs_namespace_destroy(&ns) && proc_allocations == before);
+    current.euid = old_euid;
+    current.fsuid = old_fsuid;
+    current.cap_effective = old_caps;
+    puts("PASS live UTS sysctl scopes, string bounds, authorization and readonly views");
+}
+
+/** @brief Verify stable boot identity, fresh UUIDs and entropy retry via proc mounts. */
+static void test_proc_random_uuid(void)
+{
+    struct vfs_namespace ns[2] = {0};
+    struct vfs_path root[2] = {0}, boot_id[2] = {0};
+    unsigned before = proc_allocations;
+    for (unsigned i = 0; i < 2; ++i) {
+        struct vfs_mount *mount = NULL;
+        assert(!proc_create_vfs_mount(&mount));
+        assert(!vfs_namespace_init(&ns[i], mount));
+        vfs_mount_put(mount);
+        assert(!vfs_namespace_root(&ns[i], &root[i]));
+        assert(!vfs_path_lookup(&ns[i], &root[i], &root[i], "sys/kernel/random/boot_id", 0,
+                                &boot_id[i]));
+    }
+
+    struct vfs_path kernel = {0}, random = {0};
+    assert(!vfs_path_lookup(&ns[0], &root[0], &root[0], "sys/kernel", 0, &kernel));
+    assert(!vfs_path_lookup(&ns[0], &root[0], &kernel, "random", 0, &random));
+    struct reliefos_dir_entry entry;
+    bool found_random = false;
+    uint64_t cursor = 0;
+    int rc;
+    while ((rc = vfs_path_readdir(&kernel, &cursor, &entry)) > 0)
+        if (!strcmp(entry.name, "random"))
+            found_random = entry.type == RELIEFOS_FS_TYPE_DIR;
+    assert(!rc && found_random);
+    cursor = 0;
+    assert(vfs_path_readdir(&random, &cursor, &entry) == 1 &&
+           !strcmp(entry.name, "boot_id") && entry.type == RELIEFOS_FS_TYPE_FILE);
+
+    struct linux_stat_abi st;
+    assert(!vfs_path_stat(&random, &st) && st.st_mode == (LINUX_S_IFDIR | 0555));
+    assert(!vfs_path_stat(&boot_id[0], &st) && st.st_mode == (LINUX_S_IFREG | 0444) &&
+           st.st_size == 0 && !st.st_uid && !st.st_gid);
+    assert(vfs_path_truncate(&boot_id[0], 0) == -EROFS);
+    const char expected[] = "01234567-89ab-4def-b510-32547698badc\n";
+    char text[sizeof(expected)] = {0};
+    uint32_t got = 0;
+    assert(!vfs_path_read(&boot_id[0], sizeof(expected) - 1, text, sizeof(text), &got) && !got);
+    assert(!proc_entropy_calls);
+    assert(vfs_path_read(&boot_id[0], 0, text, sizeof(text), &got) == -EIO && !got && !text[0]);
+    proc_entropy_fails = false;
+    assert(!vfs_path_read(&boot_id[0], 0, text, 7, &got) && got == 7);
+    assert(!vfs_path_read(&boot_id[0], 7, text + 7, sizeof(text) - 7, &got) &&
+           got == sizeof(expected) - 1 - 7);
+    assert(!memcmp(text, expected, sizeof(expected)));
+    proc_entropy_fails = true;
+    memset(text, 0, sizeof(text));
+    assert(!vfs_path_read(&boot_id[1], 0, text, sizeof(text), &got) && got == sizeof(expected) - 1);
+    assert(!memcmp(text, expected, sizeof(expected)) && proc_entropy_calls == 2);
+
+    struct vfs_path uuid = {0};
+    assert(!vfs_path_lookup(&ns[0], &root[0], &random, "uuid", 0, &uuid));
+    assert(vfs_path_readdir(&random, &cursor, &entry) == 1 &&
+           !strcmp(entry.name, "uuid") && entry.type == RELIEFOS_FS_TYPE_FILE);
+    assert(!vfs_path_readdir(&random, &cursor, &entry));
+    assert(!vfs_path_stat(&uuid, &st) && st.st_mode == (LINUX_S_IFREG | 0444) &&
+           st.st_size == 0 && !st.st_uid && !st.st_gid);
+    assert(vfs_path_truncate(&uuid, 0) == -EROFS);
+    assert(!vfs_path_read(&uuid, 0, text, 0, &got) && !got);
+    assert(!vfs_path_read(&uuid, sizeof(expected) - 1, text, sizeof(text), &got) && !got);
+    assert(!memcmp(text, expected, sizeof(expected)) && proc_entropy_calls == 2);
+    assert(vfs_path_read(&uuid, 0, text, sizeof(text), &got) == -EIO && !got);
+    assert(!memcmp(text, expected, sizeof(expected)));
+    proc_entropy_fails = false;
+    assert(!vfs_path_read(&uuid, 0, text, sizeof(text), &got) && got == 37 &&
+           !memcmp(text, "02234567-89ab-4def-b510-32547698badc\n", 37));
+    assert(!vfs_path_read(&uuid, 0, text, sizeof(text), &got) && got == 37 &&
+           !memcmp(text, "03234567-89ab-4def-b510-32547698badc\n", 37));
+    assert(!vfs_path_read(&uuid, 0, text, 2, &got) && got == 2 && !memcmp(text, "04", 2));
+    assert(!vfs_path_read(&uuid, 1, text, sizeof(text), &got) && got == 36 &&
+           !memcmp(text, "5234567-89ab-4def-b510-32547698badc\n", 36));
+    assert(!vfs_path_read(&uuid, 36, text, sizeof(text), &got) && got == 1 && text[0] == '\n');
+    assert(!vfs_path_read(&boot_id[0], 0, text, sizeof(text), &got) && got == 37 &&
+           !memcmp(text, expected, sizeof(expected)));
+
+    vfs_path_put(&uuid);
+    vfs_path_put(&random);
+    vfs_path_put(&kernel);
+    for (unsigned i = 0; i < 2; ++i) {
+        vfs_path_put(&boot_id[i]);
+        vfs_path_put(&root[i]);
+        assert(!vfs_namespace_destroy(&ns[i]));
+    }
+    assert(proc_allocations == before);
+    puts("PASS proc random UUID reads, stable boot ID and entropy retry");
+}
+
+/** @brief Exercise namespace controls through captured production proc/VFS handles. */
+static void test_proc_user_namespace_controls(void)
+{
+    unsigned before = proc_allocations;
+    uint32_t old_euid = current.euid, old_egid = current.egid;
+    uint32_t target_euid = foreign.euid, target_egid = foreign.egid;
+    uint64_t old_caps = current.cap_effective;
+    bool target_nondumpable = sched_task_mm(&foreign)->nondumpable;
+    current.euid = current.egid = 1000;
+    current.cap_effective = UINT64_MAX;
+    foreign.euid = foreign.egid = 2000;
+    sched_task_mm(&foreign)->nondumpable = false;
+    expose_foreign = true;
+    assert(!current.user_ns && !foreign.user_ns);
+    assert(!user_namespace_create(&current, &foreign.user_ns));
+    struct user_namespace *original = foreign.user_ns;
+
+    struct vfs_mount *mount = NULL;
+    struct vfs_namespace ns = {0};
+    struct vfs_path root = {0}, paths[3] = {0}, fresh = {0};
+    struct vfs_open_file *opened[3] = {0}, *denied = NULL;
+    assert(!proc_create_vfs_mount(&mount) && !vfs_namespace_init(&ns, mount));
+    vfs_mount_put(mount);
+    assert(!vfs_namespace_root(&ns, &root));
+    const char *names[] = {"43/uid_map", "43/gid_map", "43/task/43/setgroups"};
+    struct linux_stat_abi st;
+    uint32_t got, written;
+    char text[160] = {0};
+    for (unsigned i = 0; i < 3; ++i) {
+        assert(!vfs_path_lookup(&ns, &root, &root, names[i], 0, &paths[i]));
+        assert(!vfs_path_stat(&paths[i], &st));
+        assert(st.st_mode == (LINUX_S_IFREG | (i == 2 ? 0600 : 0644)));
+        assert(st.st_uid == 2000 && st.st_gid == 2000);
+        assert(!vfs_path_truncate(&paths[i], 0));
+        assert(vfs_path_truncate(&paths[i], 1) == -EINVAL);
+        unsigned allocations = proc_allocations;
+        uint32_t references = original->references;
+        for (int budget = 0; budget < 2; ++budget) {
+            proc_allocation_budget = budget;
+            assert(vfs_file_open(&paths[i], LINUX_O_RDWR, &opened[i]) == -ENOMEM);
+            proc_allocation_budget = -1;
+            assert(!opened[i] && original->references == references);
+            assert(proc_allocations == allocations);
+        }
+        assert(!vfs_file_open(&paths[i], LINUX_O_RDWR, &opened[i]) && opened[i]);
+    }
+    sched_task_mm(&foreign)->nondumpable = true;
+    assert(!vfs_path_stat(&paths[0], &st) && !st.st_uid && !st.st_gid);
+    sched_task_mm(&foreign)->nondumpable = false;
+    assert(!vfs_file_read(opened[0], 0, text, sizeof(text), &got) && !got);
+    assert(!vfs_file_read(opened[2], 0, text, sizeof(text), &got) && got == 6 &&
+           !memcmp(text, "allow\n", 6));
+    assert(vfs_path_write(&paths[0], 0, "0 1000 2\n", 9, &written) == -EROFS && !written);
+
+    /* A descriptor opened without authority cannot borrow later privilege. */
+    current.euid = 1001;
+    current.cap_effective = 0;
+    assert(vfs_file_open(&paths[2], LINUX_O_WRONLY, &denied) == -EACCES && !denied);
+    assert(!vfs_file_open(&paths[0], LINUX_O_RDWR, &denied) && denied);
+    current.cap_effective = UINT64_MAX;
+    assert(vfs_file_write(denied, 0, "0 1000 2\n", 9, &written) == -EPERM && !written);
+    vfs_file_close(denied);
+    current.euid = 1000;
+    current.cap_effective = 0;
+    assert(vfs_file_write(opened[0], 0, "0 1000 2\n", 9, &written) == -EPERM && !written);
+
+    /* Retire PID identity and replace its credentials before using old OFDs. */
+    sched_task_identity_detach(&foreign);
+    foreign.user_ns = NULL;
+    user_namespace_put(original);
+    assert(original->references == 3);
+    assert(!user_namespace_create(&current, &foreign.user_ns));
+    assert(vfs_file_open(&paths[0], LINUX_O_RDONLY, &denied) == -ENOENT && !denied);
+    assert(!vfs_path_lookup(&ns, &root, &root, names[0], 0, &fresh));
+    assert(!vfs_path_equal(&paths[0], &fresh));
+    assert(!vfs_path_read(&fresh, 0, text, sizeof(text), &got) && !got);
+    assert(!vfs_file_write(opened[2], 0, "deny\n", 5, &written) && written == 5);
+    assert(!vfs_file_read(opened[2], 0, text, sizeof(text), &got) && got == 5 &&
+           !memcmp(text, "deny\n", 5));
+    assert(!vfs_path_sync_after_write(&paths[2], false));
+    assert(!foreign.user_ns->setgroups_denied);
+    current.cap_effective = UINT64_MAX;
+    assert(!vfs_path_bind_remount(&root, MS_RDONLY));
+    assert(vfs_file_write(opened[0], 0, "0 1000 2\n", 9, &written) == -EROFS && !written);
+    assert(!vfs_path_bind_remount(&root, 0));
+    assert(!vfs_file_write(opened[0], 0, "0 1000 2\n", 9, &written) && written == 9);
+    assert(!vfs_file_write(opened[1], 0, "0 1000 2\n", 9, &written) && written == 9);
+    assert(!vfs_path_sync_after_write(&paths[0], false));
+    assert(user_namespace_id_to_kernel(original, false, 1) == 1001);
+    assert(user_namespace_id_to_kernel(original, true, 1) == 1001);
+    assert(user_namespace_id_to_kernel(foreign.user_ns, false, 0) == UINT32_MAX);
+    assert(!vfs_file_read(opened[0], 0, text, sizeof(text), &got) && got == 33 &&
+           !memcmp(text, "         0       1000          2\n", 33));
+    assert(!vfs_file_read(opened[0], 11, text, 10, &got) && got == 10 &&
+           !memcmp(text, "      1000", 10));
+    assert(vfs_file_write(opened[0], 0, "5 1005 1\n", 9, &written) == -EPERM && !written);
+    assert(vfs_file_write(opened[2], 0, "allow\n", 6, &written) == -EPERM && !written);
+
+    for (unsigned i = 0; i < 3; ++i) {
+        vfs_file_close(opened[i]);
+        vfs_path_put(&paths[i]);
+    }
+    vfs_path_put(&fresh);
+    vfs_path_put(&root);
+    assert(!vfs_namespace_destroy(&ns));
+    user_namespace_put(foreign.user_ns);
+    foreign.user_ns = NULL;
+    sched_task_identity_detach(&foreign);
+    foreign.euid = target_euid;
+    foreign.egid = target_egid;
+    sched_task_mm(&foreign)->nondumpable = target_nondumpable;
+    expose_foreign = false;
+    current.euid = old_euid;
+    current.egid = old_egid;
+    current.cap_effective = old_caps;
+    assert(proc_allocations == before);
+    puts("PASS proc user namespace controls: captures, permissions, PID reuse, readonly and OOM");
+}
+
 int main(void)
 {
+    test_proc_uts_controls();
+    assert(!linux_uts_set("fixture-host", 12, 0));
+    test_proc_random_uuid();
     test_proc_fd_metadata();
     test_proc_fd_object_link();
     test_proc_mount_objects();
     test_proc_mount_failures();
+    test_proc_mount_namespace_handles();
+    test_proc_user_namespace_controls();
+    test_proc_mount_hidepid();
     strcpy(current.path, "/usr/lib/reliefos/apps/procsys/procsys.elf");
     struct storage_node node;
     assert(proc_lookup("/proc/42", &node) == 0 && node.type == RELIEFOS_FS_TYPE_DIR);
@@ -612,6 +1417,12 @@ int main(void)
     }
     assert(proc_readdir("/proc/42", &offset, &entry) == 1 && !strcmp(entry.name, "oom_score") && entry.type == RELIEFOS_FS_TYPE_FILE);
     assert(proc_readdir("/proc/42", &offset, &entry) == 1 && !strcmp(entry.name, "oom_score_adj") && entry.type == RELIEFOS_FS_TYPE_FILE);
+    assert(proc_readdir("/proc/42", &offset, &entry) == 1 && !strcmp(entry.name, "cgroup") && entry.type == RELIEFOS_FS_TYPE_FILE);
+    assert(proc_readdir("/proc/42", &offset, &entry) == 1 && !strcmp(entry.name, "ns") && entry.type == RELIEFOS_FS_TYPE_DIR);
+    const char *namespace_controls[] = {"uid_map", "gid_map", "setgroups"};
+    for (unsigned i = 0; i < 3; ++i)
+        assert(proc_readdir("/proc/42", &offset, &entry) == 1 &&
+               !strcmp(entry.name, namespace_controls[i]) && entry.type == RELIEFOS_FS_TYPE_FILE);
     assert(proc_readdir("/proc/42", &offset, &entry) == 0);
     offset = 0;
     /* Anonymous descriptors must survive proc inode lookup during getdents.

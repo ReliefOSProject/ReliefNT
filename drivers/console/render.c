@@ -37,6 +37,77 @@ static uint32_t fb_console_tty_cursor_pitch;
 static uint8_t fb_console_tty_cursor_bpp;
 static uint8_t fb_console_tty_cursor_saved[FB_CONSOLE_CURSOR_BYTES];
 static struct framebuffer_damage fb_console_damage;
+static struct framebuffer visible_text;
+static const uint32_t *visible_output;
+
+/** @brief Check whether the buffered text is still bound to this display mode.
+ * @param display Live framebuffer descriptor. @return True for a usable buffer.
+ */
+static bool fb_console_buffer_matches(const struct framebuffer *display)
+{
+    return visible_text.pixels && visible_output && display->available &&
+        visible_output == display->pixels && visible_text.width == display->width &&
+        visible_text.height == display->height && visible_text.pitch == display->pitch &&
+        visible_text.bpp == display->bpp && visible_text.bytes_per_pixel == display->bytes_per_pixel &&
+        visible_text.red_field_position == display->red_field_position &&
+        visible_text.red_mask_size == display->red_mask_size &&
+        visible_text.green_field_position == display->green_field_position &&
+        visible_text.green_mask_size == display->green_mask_size &&
+        visible_text.blue_field_position == display->blue_field_position &&
+        visible_text.blue_mask_size == display->blue_mask_size;
+}
+
+void fb_console_buffer_visible(void)
+{
+    const struct framebuffer *display = framebuffer_get();
+    if (fb_console_buffer_matches(display)) return;
+    if (visible_text.pixels) kernel_free(visible_text.pixels);
+    visible_text = (struct framebuffer){0};
+    visible_output = NULL;
+    fb_console_damage = (struct framebuffer_damage){0};
+    if (fb_console_allocate_surface(&visible_text, display))
+        visible_output = display->pixels;
+}
+
+/** @brief Copy an exact nonoverlapping pixel span in word-sized writes.
+ * @param destination Writable RAM or framebuffer bytes. @param source Readable bytes.
+ * @param bytes Exact span including a possible unaligned tail. No SIMD state is used.
+ */
+static void fb_console_copy_pixels(uint8_t *destination, const uint8_t *source, size_t bytes)
+{
+    size_t words = bytes / sizeof(uint64_t);
+    size_t tail = bytes % sizeof(uint64_t);
+    __asm__ volatile("cld; rep movsq"
+                     : "+D"(destination), "+S"(source), "+c"(words) : : "memory", "cc");
+    __asm__ volatile("rep movsb"
+                     : "+D"(destination), "+S"(source), "+c"(tail) : : "memory", "cc");
+}
+
+/** @brief Write changed RAM pixels to the display, without reading from VRAM.
+ * @param display Live output descriptor. @param damage Clipped drawing rectangle.
+ */
+static void fb_console_blit(const struct framebuffer *display, struct framebuffer_damage damage)
+{
+    if (!fb_console_buffer_matches(display) || damage.x1 >= damage.x2 ||
+        damage.y1 >= damage.y2 || damage.x2 > display->width ||
+        damage.y2 > display->height)
+        return;
+    size_t offset = (size_t)damage.x1 * display->bytes_per_pixel;
+    size_t bytes = (size_t)(damage.x2 - damage.x1) * display->bytes_per_pixel;
+    for (uint32_t row = damage.y1; row < damage.y2; ++row) {
+        uint8_t *destination = (uint8_t *)display->pixels + (size_t)row * display->pitch;
+        const uint8_t *source = (const uint8_t *)visible_text.pixels + (size_t)row * visible_text.pitch;
+        fb_console_copy_pixels(destination + offset, source + offset, bytes);
+    }
+}
+
+void fb_console_panic_direct(void)
+{
+    if (!console_vt_graphical)
+        fb_console_blit(framebuffer_get(), fb_console_damage);
+    visible_output = NULL;
+    fb_console_damage = (struct framebuffer_damage){0};
+}
 
 /** @brief Merge visible text damage; replay and fatal rendering publish separately. */
 void fb_console_mark_damage(uint32_t x, uint32_t y, uint32_t w, uint32_t h)
@@ -56,16 +127,19 @@ void fb_console_publish_damage(void)
     if (!fb_console_damage.x2 || fb_console_render_target) return;
     struct framebuffer_damage damage = fb_console_damage;
     fb_console_damage = (struct framebuffer_damage){0};
+    fb_console_blit(framebuffer_get(), damage);
     framebuffer_present_region(damage.x1, damage.y1,
                                damage.x2 - damage.x1, damage.y2 - damage.y1);
 }
 /**
  * @brief Return the framebuffer currently used by the text renderer.
- * @return The temporary replay surface, or the active framebuffer.
+ * @return The staging surface, matching RAM buffer, or live framebuffer.
  */
 const struct framebuffer *fb_console_framebuffer(void)
 {
-    return fb_console_render_target ? fb_console_render_target : framebuffer_get();
+    if (fb_console_render_target) return fb_console_render_target;
+    const struct framebuffer *display = framebuffer_get();
+    return !console_vt_graphical && fb_console_buffer_matches(display) ? &visible_text : display;
 }
 
 /**
@@ -79,12 +153,8 @@ const struct framebuffer *fb_console_framebuffer(void)
 static void fb_console_rect(uint32_t x, uint32_t y, uint32_t width,
                             uint32_t height, uint32_t color)
 {
-    if (fb_console_render_target) {
-        framebuffer_rect_to(fb_console_render_target, x, y, width, height, color);
-    } else {
-        framebuffer_rect(x, y, width, height, color);
-        fb_console_mark_damage(x, y, width, height);
-    }
+    framebuffer_rect_to(fb_console_framebuffer(), x, y, width, height, color);
+    fb_console_mark_damage(x, y, width, height);
 }
 
 /**
@@ -98,13 +168,9 @@ static void fb_console_rect(uint32_t x, uint32_t y, uint32_t width,
 static void fb_console_codepoint(uint32_t x, uint32_t y, uint32_t cp,
                                  uint32_t fg, uint32_t bg)
 {
-    if (fb_console_bold) {
-        framebuffer_codepoint_bold_to(fb_console_framebuffer(), x, y, cp, fg, bg);
-    } else if (fb_console_render_target) {
-        framebuffer_codepoint_to(fb_console_render_target, x, y, cp, fg, bg);
-    } else {
-        framebuffer_codepoint(x, y, cp, fg, bg);
-    }
+    const struct framebuffer *target = fb_console_framebuffer();
+    if (fb_console_bold) framebuffer_codepoint_bold_to(target, x, y, cp, fg, bg);
+    else framebuffer_codepoint_to(target, x, y, cp, fg, bg);
 }
 
 uint32_t console_panel(void)
@@ -226,13 +292,14 @@ void fb_console_show_tty_cursor(void)
 
 /**
  * @brief Scroll an entire ANSI request with one copy of the retained rows.
- * @param lines Number of text rows to move up.
+ * @param top First text row. @param bottom Inclusive last text row.
+ * @param lines Number of text rows to move. @param reverse True to scroll down.
  * @par Context
  * Caller serializes console state and retains the current rendering surface.
  * Rows move upward, preserving padding and pixels outside the clipped region.
  * Uses exact forward scalar word copies with a byte tail; no allocation,
- * SIMD state or cache-attribute change. Full VRAM words avoid a separately
- * emulated uncached read/write for each byte on hardware-assisted VMs.
+ * SIMD state or cache-attribute change. Active text normally scrolls in RAM;
+ * full words also limit uncached access on the direct-rendering fallback.
  * Forward reads precede their matching stores; upward row order preserves overlap.
  */
 void fb_console_scroll_region(uint32_t top, uint32_t bottom, uint32_t lines, bool reverse)
@@ -267,13 +334,9 @@ void fb_console_scroll_region(uint32_t top, uint32_t bottom, uint32_t lines, boo
         const uint8_t *src = (const uint8_t *)fb->pixels +
                              (uint64_t)(src_y + y) * fb->pitch +
                              (uint64_t)fb_x * fb->bytes_per_pixel;
-        size_t words = bytes / sizeof(uint64_t), tail = bytes % sizeof(uint64_t);
         /* x86 permits unaligned scalar words; neither operation crosses the
          * exact clipped extent, including 24-bit/padded framebuffer layouts. */
-        __asm__ volatile("cld; rep movsq"
-                         : "+D"(dst), "+S"(src), "+c"(words) : : "memory", "cc");
-        __asm__ volatile("rep movsb"
-                         : "+D"(dst), "+S"(src), "+c"(tail) : : "memory", "cc");
+        fb_console_copy_pixels(dst, src, bytes);
     }
 
     uint32_t first_y = fb_y + top * RELIEFOS_FONT_H;

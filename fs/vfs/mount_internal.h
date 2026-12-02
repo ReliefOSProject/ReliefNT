@@ -10,6 +10,15 @@
 
 struct vfs_lookup_cache_entry;
 
+/** @brief A provider's private capture and the path it owns until final close. */
+struct vfs_open_file {struct vfs_path path;void *state;};
+
+/** @brief Publish one committed change to a live mount graph.
+ * @param ns Borrowed graph under execution ownership, NULL is ignored.
+ * Advances its mount-view generation and wakes poll waiters without allocation.
+ */
+void vfs_namespace_changed(struct vfs_namespace *ns);
+
 struct vfs_dentry {
     struct vfs_dentry *parent,*children,*next,*notify_next;
     struct vfs_dentry **notify_link;
@@ -25,15 +34,67 @@ struct vfs_mount {
     struct vfs_namespace *ns;
     struct vfs_mount *next,*notify_next;
     struct vfs_mount **notify_link;
+    struct vfs_mount *master; /* Weak edge to an upstream peer in any live graph. */
+    struct vfs_mount *propagation_next,**propagation_link; /* Weak live participant list. */
+    struct vfs_mount *unmount_next; /* Selected or vetoed candidates until batch end. */
+    struct vfs_mount *staged_cover; /* Existing receiver cover; only set before batch commit. */
     struct vfs_path point,bind_source;
     struct vfs_dentry *root;
     const struct vfs_backend_ops *ops;
     void *context;
     struct module *owner;
-    uint64_t references,id,policy;
+    struct user_namespace *user_ns; /* Retained immutable filesystem authority. */
+    uint64_t references,id,policy,peer_group; /* Zero group is not shared. */
+    uint64_t locked_policy; /* Inherited restrictions and exact atime selection. */
+    uint64_t staged_peer_group; /* Tentative group of an original mount during MS_MOVE. */
+    uint64_t propagation_pins; /* Shared backend lifetime references, not open paths. */
+    uint64_t writers; /* Open writable file descriptions on this attachment. */
+    bool propagation_backing; /* This bind_source is a replica or snapshot lifetime pin. */
+    bool unmount_selected; /* Scratch under the VFS execution writer. */
+    bool propagation_copy; /* Receiver can detach beneath an unrelated root cover. */
+    bool unbindable; /* Pruned by recursive bind; never a valid bind source. */
+    bool locked_topology; /* This inherited cover cannot be removed independently. */
+    bool lazy_detached; /* No namespace edges; retained paths still work. */
+    bool exposed_detached; /* Unpublished root explicitly handed to a caller. */
     char *source,*filesystem;
     uint64_t device;
 };
+/** @brief Read the VFS-wide attachment ID cursor under execution ownership.
+ * @return Next unassigned mount ID, or zero after exhaustion. Failing a mount
+ * publication or snapshot never advances this cursor.
+ */
+uint64_t vfs_mount_next_id(void);
+/** @brief Discard an unpublished boot graph under exclusive execution.
+ * @param ns Builder-owned initial namespace, without external users.
+ * Drops graph-owned paths and attempts final backend teardown immediately;
+ * only a failed finish is deferred. Not for published namespace removal.
+ */
+void vfs_namespace_abort_bootstrap(struct vfs_namespace *ns);
+/** @brief Read the VFS-wide peer group ID cursor under execution ownership.
+ * @return Next unassigned peer group, or zero after exhaustion. Only a
+ * successful propagation change or mount transaction advances it.
+ */
+uint64_t vfs_mount_next_peer_id(void);
+/** @brief Find the nearest upstream group represented below a viewing root.
+ * @param mount Live attachment whose weak master chain is borrowed.
+ * @param root Retained viewing root in the same namespace as mount.
+ * @return The group's global ID, or zero if none is visible in this view.
+ * Execution ownership required; no I/O, references or allocations.
+ */
+uint64_t vfs_mount_dominating_group(const struct vfs_mount *mount,const struct vfs_path *root);
+bool vfs_path_valid(const struct vfs_path *path);
+/** @brief Admit a held path for pathname access, not mount topology changes.
+ * @param ns Borrowed execution-owned lookup namespace.
+ * @param path Borrowed retained path, nullable.
+ * @return True for a member, an explicitly exposed unpublished mount, or a
+ * previously attached mount now detached. Other unpublished mounts and live
+ * mounts in an unrelated namespace are excluded.
+ */
+static inline bool vfs_path_walkable(const struct vfs_namespace *ns,const struct vfs_path *path)
+{
+    return ns && vfs_path_valid(path) && (path->mount->ns==ns || path->mount->lazy_detached ||
+        (!path->mount->ns && path->mount->exposed_detached));
+}
 /** @brief Normalize supported attachment input independently of its backend.
  * @param flags Native MS inputs; unsupported bits have no representation here.
  * @return Canonical mount bits. Strictatime clears both noatime and relatime,
@@ -127,7 +188,6 @@ struct vfs_rename {
 };
 /* All helpers require the caller's execution transaction. No internal spinlock
  * or backend callback is hidden behind a mount graph lock. */
-bool vfs_path_valid(const struct vfs_path *path);
 /** @brief Resolve a child for a retained walker, preserving its private
  * pre-I/O native-workspace marker. The walker owns final normalization.
  */

@@ -266,7 +266,9 @@ int64_t syscall_rt_sigtimedwait(uint64_t mask, uint64_t info, uint64_t timeout,
     return KERNEL_SYSCALL_BLOCKED;
 }
 
-/** @brief Implement native adjtimex/clock_adjtime for the system realtime clock. */
+/** @brief Implement native adjtimex/clock_adjtime for the system realtime clock.
+ * Adjusting the system clock requires initial user namespace CAP_SYS_TIME.
+ */
 int64_t syscall_adjtimex(int32_t clock, uint64_t address)
 {
     if (clock != LINUX_CLOCK_REALTIME) return -LINUX_EOPNOTSUPP;
@@ -278,7 +280,7 @@ int64_t syscall_adjtimex(int32_t clock, uint64_t address)
     __builtin_memcpy(&value, (void *)(uintptr_t)address, sizeof(value));
     prep=time_prepare_user(task,address,sizeof(value),true,true);
     if(prep)return prep;
-    int result = time_adjust(&value, task && (task->cap_effective & (1ULL << CAP_SYS_TIME)));
+    int result = time_adjust(&value, task && (task_initial_capabilities(task) & (1ULL << CAP_SYS_TIME)));
     if (result < 0) return result;
     /* Like Linux, mutation precedes the output copy; a late EFAULT does not undo it. */
     if (!user_range_writable(address, sizeof(value))) return -LINUX_EFAULT;

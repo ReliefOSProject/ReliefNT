@@ -2,13 +2,14 @@
 #include "../../block/core/storage_internal.h"
 /** @brief Convert a Linux ext-family mode to the existing native node class.
  * @param mode Borrowed inode type/mode bits.
- * @return Directory/link/FIFO/socket class, or the legacy regular-file default.
+ * @return Directory/link/FIFO/socket/device class, or the regular-file default.
  * Pure conversion with no ownership, allocation, locking or I/O.
  */
 uint32_t storage_ext4_inode_type(uint16_t mode)
 {
     switch (mode&0170000) { case 0040000:return RELIEFOS_FS_TYPE_DIR;
         case 0120000:return RELIEFOS_FS_TYPE_SYMLINK; case 0010000:return RELIEFOS_FS_TYPE_FIFO;
+        case 0020000:case 0060000:return RELIEFOS_FS_TYPE_DEVICE;
         case 0140000:return RELIEFOS_FS_TYPE_SOCKET; default:return RELIEFOS_FS_TYPE_FILE; }
 }
 /** @brief Translate an already available inode view without another inode read.
@@ -20,8 +21,11 @@ uint32_t storage_ext4_inode_type(uint16_t mode)
  */
 void storage_ext4_node_from_inode(struct storage_volume *v,uint64_t ino,const struct ext4_inode_view *in,struct storage_node *out)
 {
+    uint32_t type=in->mode&LINUX_S_IFMT;
+    uint32_t device_flags=type==LINUX_S_IFCHR || type==LINUX_S_IFBLK ?
+        STORAGE_NODE_FLAG_DEV_NODE|STORAGE_NODE_FLAG_RDEV : 0;
     if (out) *out=(struct storage_node){.type=storage_ext4_inode_type(in->mode),.flags=STORAGE_NODE_FLAG_EXT_FAMILY|
-        (ino==2?STORAGE_NODE_FLAG_ROOT:0),.first_cluster=ino,.volume_id=v->volume_id,.size=in->size,
+        device_flags|(ino==2?STORAGE_NODE_FLAG_ROOT:0),.first_cluster=ino,.volume_id=v->volume_id,.size=in->size,
         .mount_generation=v->mount_generation,.inode_generation=in->generation};
 }
 
@@ -107,6 +111,7 @@ int storage_ext4_read_inode(struct storage_volume *v, uint64_t ino, struct ext4_
     return out->mode ? 0 : -RELIEFOS_ENOENT;
 }
 
+/** @copydoc storage_ext4_read_file_range */
 int storage_ext4_read_file_range(struct storage_volume *v, uint64_t ino,
                                 const struct ext4_inode_view *in, uint64_t offset,
                                 void *buffer, uint32_t len, uint32_t *out_read)
@@ -157,7 +162,15 @@ int storage_ext4_read_file_range(struct storage_volume *v, uint64_t ino,
         } else {
             uint32_t blocks = take / bs;
             if (blocks > EXT4_READAHEAD_BLOCKS) blocks = EXT4_READAHEAD_BLOCKS;
-            ret = storage_ext4_cache_read_blocks(v, physical, blocks, (uint8_t *)buffer + done);
+            uint32_t window = 16384 / bs;
+            uint64_t full_blocks = (in->size - pos) / bs;
+            if (window > map.length - consumed) window = map.length - consumed;
+            if (window > full_blocks) window = (uint32_t)full_blocks;
+            if (blocks * bs <= 4096 && window > blocks)
+                ret = storage_ext4_cache_read_window(v, physical, blocks, window,
+                                                       (uint8_t *)buffer + done);
+            else
+                ret = storage_ext4_cache_read_blocks(v, physical, blocks, (uint8_t *)buffer + done);
             if (ret < 0) break;
             take = blocks * bs;
         }
@@ -351,6 +364,7 @@ static int ext4_ops_truncate(struct storage_volume *v,uint64_t ino,uint64_t size
     if (!no_data && size%bs) ret=ext4_ops_zero_edge(v,ino,size,(size/bs+1)*bs);
     if (no_data && !size) storage_memzero(in.i_block_raw,60);
     if (!ret) { in.size=size; ext4_ops_touch(&in); ret=storage_ext4_orphan_add(v,ino,&in); }
+    if (!ret && v->ext4.journal) v->ext4.order_on_stop=true;
     ret=ext4_ops_stop(&h,ret); if (ret<0) return ret;
     uint64_t end=EXT4_MAX_LOGICAL_BLOCK+1ULL;
     if (!(in.flags&EXT4_EXTENTS_FL)) {

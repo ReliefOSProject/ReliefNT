@@ -29,6 +29,7 @@ void kernel_free(void *p) { if (p) { assert(allocations); --allocations; free(p)
 bool user_range_ok(uint64_t address, uint64_t length)
 { return address == (uintptr_t)&result && length == sizeof(result) && !foreign_contention; }
 bool user_range_writable(uint64_t address, uint64_t length) { return user_range_ok(address, length); }
+int user_range_readable(uint64_t address, uint64_t length) { return user_range_ok(address, length) ? 0 : -EFAULT; }
 int swap_prepare_user_range(struct task *task, uint64_t address, uint64_t length, bool writing)
 { assert(task == &current && address == (uintptr_t)&result && length == sizeof(result));
   if (pending_owner) return -EBUSY;

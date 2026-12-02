@@ -3,6 +3,7 @@
 #include "../../block/core/storage_internal.h"
 #include <linux/errno.h>
 #include <reliefnt/fs_type.h>
+#include <reliefnt/heap.h>
 #include "mount_internal.h"
 
 /** @brief Commit explicit ownership/masks before exposing a FAT attachment.
@@ -29,10 +30,11 @@ int storage_mount_fat_options(struct vfs_mount *mount,const char *options)
     return 0;
 }
 
-/** @brief Destroy an unowned initialized instance after native inode retirement.
+/** @brief Destroy an unowned instance and retire its native registry identity.
  * @param volume Exclusive context without mount memberships; nullable.
  * @return Zero or negative busy/purge errno. Caller completed synchronous
- * flush before final mount destruction; failed purge retains context/code.
+ * flush before final mount destruction (unpublished instances need none).
+ * Failed purge retains context/code and prevents ID reuse.
  * Execution ownership required, no graph/module lock spans provider cleanup.
  */
 static int storage_volume_discard(struct storage_volume *volume)
@@ -42,9 +44,18 @@ static int storage_volume_discard(struct storage_volume *volume)
     int rc=storage_inode_purge_volume(volume->volume_id);if(rc)return rc;
     if(g_active_volume==volume)g_active_volume=&g_volumes[STORAGE_VOLUME_ROOT];
     storage_destroy_volume(volume);
-    *volume=(struct storage_volume){0};storage_cache_invalidate();return 0;
+    if (volume->volume_id >= STORAGE_RUNTIME_TMPFS_FIRST) {
+        /* The RAM backend's page and inode caches are already purged. It
+         * owns no disk metadata cache entries or asynchronous I/O slot. */
+        storage_unregister_runtime_tmpfs(volume);
+        kernel_free(volume);
+    } else {
+        *volume=(struct storage_volume){0};storage_cache_invalidate();
+    }
+    return 0;
 }
 
+/** @copydoc storage_volume_mount_put */
 void storage_volume_mount_put(struct storage_volume *volume)
 {
     if(!volume || !volume->vfs_mounts)return;
@@ -53,15 +64,7 @@ void storage_volume_mount_put(struct storage_volume *volume)
     if(rc)console_error("[vfs] final backend cleanup retained volume=%u error=%d\n",volume->volume_id,rc);
 }
 
-/** @brief Construct a fresh owned builtin memory filesystem and attachment.
- * @param source Borrowed optional diagnostic label. @param flags Mount policy.
- * @param options Borrowed optional tmpfs limits/mode options.
- * @param uid New root owner UID. @param gid New root owner GID.
- * @param out Required owned detached mount output, empty on failure.
- * @return Zero or negative option/capacity/allocation/provider errno. Execution
- * ownership required; all failed construction/description state is retired.
- * The builtin memory implementation remains permanent for memfd/SysV/rootfs.
- */
+/** @copydoc storage_new_tmpfs_mount */
 int storage_new_tmpfs_mount(const char *source,uint64_t flags,const char *options,
                                uint32_t uid,uint32_t gid,struct vfs_mount **out)
 {
@@ -69,19 +72,25 @@ int storage_new_tmpfs_mount(const char *source,uint64_t flags,const char *option
     const uint64_t supported=MS_RDONLY|MS_NOSUID|MS_NODEV|MS_NOEXEC|MS_SYNCHRONOUS|MS_DIRSYNC|
         MS_NOATIME|MS_NODIRATIME|MS_RELATIME|MS_STRICTATIME|MS_LAZYTIME;
     if(flags&~supported)return -EOPNOTSUPP;
-    uint32_t slot=STORAGE_VOLUME_DYNAMIC_FIRST;
-    while(slot<STORAGE_MAX_VOLUMES && g_volumes[slot].ready)++slot;
-    if(slot==STORAGE_MAX_VOLUMES)return -ENOSPC;
-    struct tmpfs_super *fs=NULL;int rc=tmpfs_new(slot,flags,options,uid,gid,&fs);if(rc)return rc;
-    struct storage_volume *volume=&g_volumes[slot];
-    *volume=(struct storage_volume){.volume_id=slot,.kind=STORAGE_VOLUME_ANONYMOUS,.ready=true,
-        .filesystem=STORAGE_FILESYSTEM_TMPFS,.fs_ops=&storage_tmpfs_ops,.mount_flags=flags,.tmpfs=fs,.vfs_managed=true};
+    struct storage_volume *volume=kernel_malloc(sizeof(*volume));
+    if(!volume)return -ENOMEM;
+    *volume=(struct storage_volume){.kind=STORAGE_VOLUME_ANONYMOUS,
+        .filesystem=STORAGE_FILESYSTEM_TMPFS,.fs_ops=&storage_tmpfs_ops,.mount_flags=flags};
+    int rc=storage_register_runtime_tmpfs(volume);
+    if(!rc) {
+        rc=tmpfs_new(volume->volume_id,flags,options,uid,gid,&volume->tmpfs);
+        if(rc)storage_unregister_runtime_tmpfs(volume);
+    }
+    if(rc){kernel_free(volume);return rc;}
+    volume->ready=true;
+    /* The constructor owns the context until both the mount and its source
+     * description exist. Error puts drop pins but cannot free it underneath us. */
     rc=storage_create_vfs_mount(volume,NULL,out);
-    if(!rc)rc=vfs_mount_describe(*out,source && source[0] ? source : "none","tmpfs",storage_volume_device_number(volume));
+    if(!rc)rc=vfs_mount_set_source(*out,source && source[0] ? source : "none");
     if(rc) {
         vfs_mount_put(*out);*out=NULL;
         int cleanup=storage_volume_discard(volume);if(cleanup)return cleanup;
-    }
+    } else volume->vfs_managed=true;
     return rc;
 }
 

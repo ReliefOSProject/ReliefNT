@@ -2,9 +2,18 @@
 #include "../internal.h"
 #include <reliefnt/socket_usercopy.h>
 #include <linux/ipv6_route.h>
+#include <linux/rtnetlink.h>
+#include <reliefnt/net_namespace.h>
+#include <reliefnt/netlink.h>
+#include <reliefnt/user_namespace.h>
 
-/** @brief Export whole IPv4 ifreq records for all configured interfaces. */
-static int interface_conf(struct task *task, uint64_t address)
+/** @brief Export whole IPv4 ifreq records for a network's configured interfaces.
+ * @param ns Borrowed network, NULL for the initial network.
+ * @param task Calling task for user-memory validation.
+ * @param address User pointer to the native ifconf record.
+ * @return Zero, negative errno or a user-memory prerequisite wait marker.
+ */
+static int interface_conf(struct net_namespace *ns, struct task *task, uint64_t address)
 {
     struct ifconf conf;
     int rc = socket_user_import(task, address, &conf, sizeof(conf));
@@ -14,9 +23,9 @@ static int interface_conf(struct task *task, uint64_t address)
     if (!user_range_writable(address, sizeof(conf))) return -LINUX_EFAULT;
     if (conf.ifc_len < 0) return -LINUX_EINVAL;
     uint32_t count = 0;
-    for (uint32_t index = net_interface_next(0); index; index = net_interface_next(index)) {
+    for (uint32_t index = net_interface_next(ns, 0); index; index = net_interface_next(ns, index)) {
         struct reliefos_net_config config;
-        if (!net_interface_get_config(index, &config) && config.local_ip) ++count;
+        if (!net_interface_get_config(ns, index, &config) && config.local_ip) ++count;
     }
     uint32_t available = count * sizeof(struct ifreq);
     if (!conf.ifc_buf) conf.ifc_len = (int32_t)available;
@@ -29,12 +38,12 @@ static int interface_conf(struct task *task, uint64_t address)
             if (rc) return rc;
             if (!user_range_writable(conf.ifc_buf, bytes)) return -LINUX_EFAULT;
             uint32_t written = 0;
-            for (uint32_t index = net_interface_next(0); index && written < room;
-                 index = net_interface_next(index)) {
+            for (uint32_t index = net_interface_next(ns, 0); index && written < room;
+                 index = net_interface_next(ns, index)) {
                 struct reliefos_net_config config;
-                if (net_interface_get_config(index, &config) || !config.local_ip) continue;
+                if (net_interface_get_config(ns, index, &config) || !config.local_ip) continue;
                 struct ifreq result = {0};
-                (void)net_interface_name(index, result.ifr_name);
+                (void)net_interface_name(ns, index, result.ifr_name);
                 result.data.addr.sa_family = AF_INET;
                 net_put_u32((uint8_t *)&result.data.addr + 4, config.local_ip);
                 net_memcpy((void *)(uintptr_t)(conf.ifc_buf + written * sizeof(result)),
@@ -48,13 +57,17 @@ static int interface_conf(struct task *task, uint64_t address)
     return 0;
 }
 
-/** @brief Select the best connected NIC for a legacy gateway-only request. */
-static uint32_t interface_for_gateway(uint32_t gateway)
+/** @brief Select the best connected NIC for a legacy gateway-only request.
+ * @param ns Borrowed network, NULL for the initial network.
+ * @param gateway Host-order gateway address.
+ * @return Matching interface index, or zero when no connected NIC matches.
+ */
+static uint32_t interface_for_gateway(struct net_namespace *ns, uint32_t gateway)
 {
     uint32_t selected = 0, best_mask = 0;
-    for (uint32_t index = net_interface_next(NET_IF_LOOPBACK); index;
-         index = net_interface_next(index)) {
-        struct net_interface *iface = net_interface_get(index);
+    for (uint32_t index = net_interface_next(ns, NET_IF_LOOPBACK); index;
+         index = net_interface_next(ns, index)) {
+        struct net_interface *iface = net_interface_get(ns, index);
         if (!iface || !iface->config.local_ip ||
             (gateway & iface->config.subnet_mask) !=
             (iface->config.local_ip & iface->config.subnet_mask)) continue;
@@ -65,8 +78,15 @@ static uint32_t interface_for_gateway(uint32_t gateway)
     return selected;
 }
 
-/** @brief Apply an authorized IPv4 route ioctl without retaining user pointers. */
-static int interface_route(struct task *task, uint32_t request, uint64_t address)
+/** @brief Apply an authorized IPv4 route ioctl without retaining user pointers.
+ * @param ns Borrowed network, NULL for the initial network.
+ * @param task Calling task for user-memory validation.
+ * @param request Native route add or delete request.
+ * @param address User pointer to the native route record.
+ * @return Zero, negative errno or a user-memory prerequisite wait marker.
+ * Success publishes changes to this network's route subscribers.
+ */
+static int interface_route(struct net_namespace *ns, struct task *task, uint32_t request, uint64_t address)
 {
     struct rtentry input;
     int rc = socket_user_import(task, address, &input, sizeof(input));
@@ -96,67 +116,102 @@ static int interface_route(struct task *task, uint32_t request, uint64_t address
             if (!name[i]) { terminated = true; break; }
         }
         if (!terminated) return -LINUX_EINVAL;
-        route.ifindex = net_interface_index(name);
+        route.ifindex = net_interface_index(ns, name);
         if (!route.ifindex) return -LINUX_ENODEV;
-    } else if (route.gateway) route.ifindex = interface_for_gateway(route.gateway);
+    } else if (route.gateway) route.ifindex = interface_for_gateway(ns, route.gateway);
     else if (request == SIOCDELRT && !route.mask) {
-        for (uint32_t index = net_interface_next(NET_IF_LOOPBACK); index;
-             index = net_interface_next(index)) {
-            struct net_interface *iface = net_interface_get(index);
+        for (uint32_t index = net_interface_next(ns, NET_IF_LOOPBACK); index;
+             index = net_interface_next(ns, index)) {
+            struct net_interface *iface = net_interface_get(ns, index);
             if (iface && iface->config.gateway_ip) { route.ifindex = index; break; }
         }
     } else {
         struct net_ipv4_path path;
-        if (!net_ipv4_route_lookup(route.destination, 0, 0, &path)) route.ifindex = path.ifindex;
+        if (!net_ipv4_route_lookup(ns, route.destination, 0, 0, &path)) route.ifindex = path.ifindex;
     }
     if (!route.ifindex) return -LINUX_ENETUNREACH;
     if (request == SIOCDELRT && !route.mask && !route.gateway) {
-        struct net_interface *iface = net_interface_get(route.ifindex);
+        struct net_interface *iface = net_interface_get(ns, route.ifindex);
         if (!iface || !iface->config.gateway_ip) return -LINUX_ESRCH;
         route.gateway = iface->config.gateway_ip;
         route.flags |= RTF_GATEWAY;
     }
-    rc = net_ipv4_route_update(&route, request == SIOCDELRT, false);
+    rc = net_ipv4_route_update(ns, &route, request == SIOCDELRT, false);
     if (!rc) {
-        net_arp_cache_clear_on(route.ifindex);
-        netlink_ipv6_changed();
+        if (!ns && route.ifindex != NET_IF_LOOPBACK) net_arp_cache_clear_on(route.ifindex);
+        netlink_network_changed(ns);
     }
     return rc;
 }
 
-int net_interface_configure_ipv4(uint32_t index, uint32_t address,
+/** @copydoc net_interface_configure_ipv4 */
+int net_interface_configure_ipv4(struct net_namespace *ns, uint32_t index, uint32_t address,
                                  uint32_t mask, uint32_t broadcast)
 {
-    struct net_interface *iface = net_interface_get(index);
+    const struct net_ipv4_address_state policy = {
+        .flags = IFA_F_PERMANENT,
+        .scope = index == NET_IF_LOOPBACK ? RT_SCOPE_HOST : RT_SCOPE_UNIVERSE,
+    };
+    return net_interface_set_ipv4(ns, index, address, mask, broadcast, &policy);
+}
+
+/** @copydoc net_interface_set_ipv4 */
+int net_interface_set_ipv4(struct net_namespace *ns, uint32_t index, uint32_t address,
+                           uint32_t mask, uint32_t broadcast,
+                           const struct net_ipv4_address_state *policy)
+{
+    struct net_interface *iface = net_interface_get(ns, index);
     if (!iface) return index == NET_IF_LOOPBACK ? -LINUX_EOPNOTSUPP : -LINUX_ENODEV;
-    if (((~mask) & ((~mask) + 1u)) || address >= 0xe0000000u) return -LINUX_EINVAL;
+    if (!policy || ((~mask) & ((~mask) + 1u)) || address >= 0xe0000000u ||
+        (policy->valid_until && policy->preferred_until > policy->valid_until)) return -LINUX_EINVAL;
     iface->config.local_ip = address;
     iface->config.subnet_mask = mask;
     iface->broadcast = broadcast;
+    iface->ipv4_address = address ? *policy : (struct net_ipv4_address_state){0};
     if (!address) iface->config.gateway_ip = 0;
     iface->config.source = address ? RELIEFOS_NET_CONFIG_SOURCE_STATIC : RELIEFOS_NET_CONFIG_SOURCE_NONE;
     iface->config.lease_seconds = iface->config.dhcp_server_ip = 0;
-    net_arp_cache_clear_on(index);
-    netlink_ipv6_changed();
+    if (!ns && index != NET_IF_LOOPBACK) net_arp_cache_clear_on(index);
+    netlink_network_changed(ns);
     return 0;
 }
 
-int net_interface_ioctl(uint32_t request, uint64_t address)
+/** @copydoc net_interface_ipv4_poll */
+void net_interface_ipv4_poll(struct net_namespace *ns)
 {
-    bool change = request == SIOCSIFFLAGS || request == SIOCSIFADDR ||
+    uint64_t now = time_uptime_ms();
+    for (uint32_t index = net_interface_next(ns, 0); index;
+         index = net_interface_next(ns, index)) {
+        struct net_interface *iface = net_interface_get(ns, index);
+        if (!iface || !iface->config.local_ip) continue;
+        struct net_ipv4_address_state *policy = &iface->ipv4_address;
+        if (policy->valid_until && policy->valid_until != UINT64_MAX && now >= policy->valid_until) {
+            (void)net_interface_configure_ipv4(ns, index, 0, 0, 0);
+        } else if (!(policy->flags & IFA_F_DEPRECATED) && policy->preferred_until &&
+                   policy->preferred_until != UINT64_MAX && now >= policy->preferred_until) {
+            policy->flags |= IFA_F_DEPRECATED;
+            netlink_network_changed(ns);
+        }
+    }
+}
+
+/** @copydoc net_interface_ioctl */
+int net_interface_ioctl(struct net_namespace *ns, uint32_t request, uint64_t address)
+{
+    bool change = request == SIOCSIFFLAGS || request == SIOCSIFNAME || request == SIOCSIFADDR ||
         request == SIOCSIFNETMASK || request == SIOCSIFBRDADDR ||
         request == SIOCSIFMTU || request == SIOCADDRT || request == SIOCDELRT;
     struct task *task = sched_current_task();
-    if (change && (!task || !(task->cap_effective & (1ULL << CAP_NET_ADMIN))))
+    if (change && !task_ns_capable(task, ns ? ns->user_ns : NULL, CAP_NET_ADMIN))
         return -LINUX_EPERM;
     if (request == SIOCADDRT || request == SIOCDELRT)
-        return interface_route(task, request, address);
-    if (request == SIOCGIFCONF) return interface_conf(task, address);
+        return interface_route(ns, task, request, address);
+    if (request == SIOCGIFCONF) return interface_conf(ns, task, address);
     switch (request) {
     case SIOCGIFNAME: case SIOCGIFINDEX: case SIOCGIFHWADDR: case SIOCGIFFLAGS:
     case SIOCSIFFLAGS: case SIOCGIFADDR: case SIOCSIFADDR: case SIOCGIFNETMASK:
     case SIOCSIFNETMASK: case SIOCGIFBRDADDR: case SIOCSIFBRDADDR: case SIOCGIFMTU:
-    case SIOCSIFMTU: case SIOCGIFTXQLEN: break;
+    case SIOCSIFMTU: case SIOCSIFNAME: case SIOCGIFTXQLEN: break;
     default: return -LINUX_ENOTTY;
     }
     struct ifreq req;
@@ -170,16 +225,19 @@ int net_interface_ioctl(uint32_t request, uint64_t address)
     uint32_t index;
     if (request == SIOCGIFNAME) {
         index = (uint32_t)req.data.value;
-        if (!net_interface_name(index, req.ifr_name)) return -LINUX_ENODEV;
+        if (!net_interface_name(ns, index, req.ifr_name)) return -LINUX_ENODEV;
         net_memcpy((void *)(uintptr_t)address, &req, sizeof(req));
         return 0;
     }
     req.ifr_name[IFNAMSIZ - 1] = 0;
-    index = net_interface_index(req.ifr_name);
+    index = net_interface_index(ns, req.ifr_name);
     if (!index) return -LINUX_ENODEV;
     bool loop = index == NET_IF_LOOPBACK;
-    struct net_interface *iface = net_interface_get(index);
+    struct net_interface *iface = net_interface_get(ns, index);
     switch (request) {
+    case SIOCSIFNAME:
+        req.data.pad[IFNAMSIZ - 1] = 0;
+        return net_interface_rename(ns, index, (const char *)req.data.pad);
     case SIOCGIFINDEX: req.data.value = (int32_t)index; break;
     case SIOCGIFHWADDR:
         net_memzero(&req.data, sizeof(req.data));
@@ -188,18 +246,17 @@ int net_interface_ioctl(uint32_t request, uint64_t address)
         break;
     case SIOCGIFFLAGS:
         req.data.flags = (loop ? IFF_LOOPBACK : IFF_BROADCAST | IFF_MULTICAST) |
-            (net_interface_is_up(index) ? IFF_UP : 0) |
-            (net_interface_is_ready(index) ? IFF_RUNNING : 0);
+            (net_interface_is_up(ns, index) ? IFF_UP : 0) |
+            (net_interface_is_ready(ns, index) ? IFF_RUNNING : 0);
         break;
     case SIOCSIFFLAGS: {
         uint32_t allowed = IFF_UP | IFF_RUNNING | (loop ? IFF_LOOPBACK : IFF_BROADCAST | IFF_MULTICAST);
         if ((uint16_t)req.data.flags & ~allowed) return -LINUX_EOPNOTSUPP;
         bool up = !!(req.data.flags & IFF_UP);
-        if (net_interface_is_up(index) != up) {
-            rc = net_interface_set_up(index, up);
+        if (net_interface_is_up(ns, index) != up) {
+            rc = net_interface_set_up(ns, index, up);
             if (rc) return rc;
-            if (!loop) net_ipv6_link_changed_on(index, up);
-            netlink_ipv6_changed();
+            netlink_network_changed(ns);
         }
         break;
     }
@@ -212,10 +269,9 @@ int net_interface_ioctl(uint32_t request, uint64_t address)
         break;
     default: {
         struct reliefos_net_config config;
-        rc = net_interface_get_config(index, &config);
+        rc = net_interface_get_config(ns, index, &config);
         if (rc) return rc;
         if (change) {
-            if (loop) return -LINUX_EOPNOTSUPP;
             if (req.data.addr.sa_family != AF_INET) return -LINUX_EAFNOSUPPORT;
             uint32_t ip = net_get_u32((uint8_t *)&req.data.addr + 4);
             if (request == SIOCSIFNETMASK && ((~ip) & ((~ip) + 1u))) return -LINUX_EINVAL;
@@ -223,7 +279,7 @@ int net_interface_ioctl(uint32_t request, uint64_t address)
             uint32_t local = request == SIOCSIFADDR ? ip : iface->config.local_ip;
             uint32_t mask = request == SIOCSIFNETMASK ? ip : iface->config.subnet_mask;
             uint32_t broadcast = request == SIOCSIFBRDADDR ? ip : local | ~mask;
-            rc = net_interface_configure_ipv4(index,local,mask,broadcast);
+            rc = net_interface_configure_ipv4(ns, index,local,mask,broadcast);
             if (rc) return rc;
         } else {
             if (!config.local_ip) return -LINUX_EADDRNOTAVAIL;
@@ -240,19 +296,25 @@ int net_interface_ioctl(uint32_t request, uint64_t address)
     return 0;
 }
 
+/** @copydoc net_interface_ready */
 bool net_interface_ready(void)
 {
-    uint32_t index = net_interface_next(NET_IF_LOOPBACK);
-    return index && net_interface_is_ready(index);
+    struct net_namespace *ns = NULL;
+    uint32_t index = net_interface_next(ns, NET_IF_LOOPBACK);
+    return index && net_interface_is_ready(ns, index);
 }
 
+/** @copydoc net_interface_present */
 bool net_interface_present(void)
 {
-    return net_interface_next(NET_IF_LOOPBACK) != 0;
+    struct net_namespace *ns = NULL;
+    return net_interface_next(ns, NET_IF_LOOPBACK) != 0;
 }
 
+/** @copydoc net_interface_admin_up */
 bool net_interface_admin_up(void)
 {
-    uint32_t index = net_interface_next(NET_IF_LOOPBACK);
-    return index && net_interface_is_up(index);
+    struct net_namespace *ns = NULL;
+    uint32_t index = net_interface_next(ns, NET_IF_LOOPBACK);
+    return index && net_interface_is_up(ns, index);
 }

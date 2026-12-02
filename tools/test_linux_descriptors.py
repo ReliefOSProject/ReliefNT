@@ -13,7 +13,8 @@ with tempfile.TemporaryDirectory(prefix="reliefos-descriptors-") as directory:
         "clang", "-std=c11", "-g", "-O1", "-ffunction-sections", "-fdata-sections",
         "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
         "-Iinclude", "-Iinclude", "-Iinclude/uapi", "-Iinclude", "-Wl,--gc-sections",
-        "tools/tests/descriptor_table_test.c", "tools/tests/task8_host_stubs/writable_alias_model.c", "tools/tests/task8_host_stubs/device_page_unreached.c", "tools/tests/task8_host_stubs/inet_available_unreached.c", *kernel_sources("scheduler"),
+        "tools/tests/descriptor_table_test.c", "tools/tests/task8_host_stubs/writable_alias_model.c", "tools/tests/task8_host_stubs/device_page_unreached.c", "tools/tests/task8_host_stubs/inet_available_unreached.c",
+        "tools/tests/task8_host_stubs/descriptor_unreached.c", *kernel_sources("scheduler"),
         "kernel/sync/wait.c", "kernel/syscall/ipc/sysv_msg.c",
         "kernel/syscall/ipc/sysv_sem.c", "kernel/syscall/fs/locks.c",
         "sound/core/core.c", *kernel_sources("pcm"),
@@ -23,7 +24,8 @@ with tempfile.TemporaryDirectory(prefix="reliefos-descriptors-") as directory:
         "sound/core/timer.c", "sound/core/mapping.c", "sound/core/services.c", "sound/core/work.c", "sound/core/storage_audio.c",
         "kernel/device/service.c", "kernel/device/graphics_service.c", "kernel/device/sound_service.c", "kernel/device/driver_manager_phase.c",
         "fs/devfs/identity.c",
-        "fs/vfs/object.c", "fs/vfs/write_access.c", "fs/vfs/path.c", "fs/vfs/file.c", "fs/vfs/open.c", "fs/vfs/attributes.c", "fs/vfs/initial.c", "fs/security/access.c", "kernel/syscall/ipc/unix_name.c",
+        "fs/vfs/object.c", "fs/vfs/write_access.c", "fs/vfs/lookup_cache.c", "fs/vfs/mount_table.c",
+        "fs/vfs/path.c", "fs/vfs/file.c", "fs/vfs/open.c", "fs/vfs/attributes.c", "fs/vfs/initial.c", "fs/security/access.c", "kernel/syscall/ipc/unix_name.c",
         "-o", binary,
     ], cwd=ROOT, check=True)
     subprocess.run([binary], cwd=ROOT, check=True, timeout=20)

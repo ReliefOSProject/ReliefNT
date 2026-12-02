@@ -1,4 +1,6 @@
 #include <reliefnt/export.h>
+#include <reliefnt/console.h>
+#include <reliefnt/storage_context.h>
 #include "storage_internal.h"
 /** @brief Flush a held block identity after native writeback, retaining errors.
  * @param volume Stable instance retaining its device reference, required.
@@ -37,23 +39,21 @@ int storage_ext4_device_flush(const struct storage_volume *volume)
     return ret;
 }
 
-/** @brief Settle one selected native filesystem before its device cache.
- * @param volume_id Existing volume slot; this is not a disk/path identity.
- * @return First writeback/transport error or zero; absent/not-ready is ENODEV.
- * Execution exclusion spans the operation, restoring the prior async admission
- * state. Provider callbacks run outside registry locks; no mutation is replayed.
- */
+/** @copydoc storage_sync_volume */
 int storage_sync_volume(uint32_t volume_id)
 {
-    if (volume_id >= STORAGE_MAX_VOLUMES) return -19;
-    struct storage_volume *volume = &g_volumes[volume_id];
     uint64_t flags;
     kernel_execution_lock_irqsave(&flags);
+    struct storage_volume *volume = storage_mounted_volume(volume_id);
+    if (!volume) {
+        kernel_execution_unlock_irqrestore(flags);
+        return -19;
+    }
     bool saved_async = storage_io_async_context;
     storage_io_async_context = false;
     /* Native writeback precedes the transport lock and physical cache flush. */
     const struct storage_filesystem_ops *ops=volume->fs_ops;
-    int ret=volume->ready && ops && ops->sync ? ops->sync(volume) : 0;
+    int ret=ops && ops->sync ? ops->sync(volume) : 0;
     int transport_ret;
     if (volume->tmpfs && !volume->device_ref.device) transport_ret = storage_flush_volume(volume);
     else {
@@ -67,10 +67,7 @@ int storage_sync_volume(uint32_t volume_id)
     return ret;
 }
 
-/** @brief Sync every ready native instance, retaining the first observed error.
- * @return Zero or first filesystem/transport errno. Holds execution exclusion,
- * delegates per-instance ordering and never stops after an earlier failure.
- */
+/** @copydoc storage_sync_all */
 int storage_sync_all(void)
 {
     int result = 0;
@@ -83,6 +80,21 @@ int storage_sync_all(void)
     }
     kernel_execution_unlock_irqrestore(flags);
     return result;
+}
+
+/** @copydoc storage_writeback_expired */
+void storage_writeback_expired(uint64_t now)
+{
+    if (storage_task_io_owner) return;
+    struct storage_io_context saved;
+    storage_kernel_context_enter(&saved);
+    if (!storage_acquire_task_io()) for (uint32_t i=0;i<STORAGE_MAX_VOLUMES;i++) {
+        struct storage_volume *volume=storage_mounted_volume(i);
+        if (!volume || !volume->fs_ops || !volume->fs_ops->writeback) continue;
+        int rc=volume->fs_ops->writeback(volume,now);
+        if (rc<0) console_error("[storage] background writeback volume=%u rc=%d\n",i,rc);
+    }
+    storage_kernel_context_leave(&saved);
 }
 
 /* Native filesystem modules share this core-owned interface; CRC/release

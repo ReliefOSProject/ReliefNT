@@ -30,6 +30,7 @@
 #include <reliefnt/vdso.h>
 #include <reliefos/layout.h>
 #include <reliefnt/permissions.h>
+#include <reliefnt/user_namespace.h>
 #include <reliefnt/net.h>
 #include <reliefnt/usb.h>
 #include <reliefnt/mount.h>
@@ -318,7 +319,14 @@ static int write_user_u64(const struct address_space *as, uint64_t vaddr, uint64
 }
 
 /**
- * @brief Lay out argv/envp (and the dynamic-launch record) on the task's user stack and point the initial frame at them.
+ * @brief Build the initial ELF stack and entry registers for a staged image.
+ * @param task Unpublished task receiving stack pages and the initial frame.
+ * @param execfn Original name for AT_EXECFN, or NULL to use the task path.
+ * @param vdso_ehdr Mapped vDSO ELF header address, or zero when absent.
+ * @return Zero or negative stack budget/mapping errno. Native ELF starts with
+ * no loader finalizer in RDX.
+ * UID/GID auxv entries use the image's user namespace and overflow identity.
+ * Secure-exec decisions retain the stored global identities.
  */
 static int prepare_user_exec_stack(struct task *task, const char *execfn, uint64_t vdso_ehdr)
 {
@@ -355,15 +363,10 @@ static int prepare_user_exec_stack(struct task *task, const char *execfn, uint64
         AT_EXECFN = 31,
         AT_SYSINFO_EHDR = 33,
     };
-    uint64_t launch_base = 0;
     if (!task) {
         return -22;
     }
     sp = task->stack_top;
-    if (task->dynamic_launch.abi_major) {
-        sp = (sp - sizeof(task->dynamic_launch)) & ~(EXEC_STACK_ALIGN - 1ULL);
-        launch_base = sp;
-    }
     argc = task->exec_argc ? task->exec_argc : 1;
     if (!execfn) execfn = task->path;
     path_len = __builtin_strlen(execfn);
@@ -448,10 +451,10 @@ static int prepare_user_exec_stack(struct task *task, const char *execfn, uint64
             AT_PAGESZ, 4096,
             AT_BASE, task->dynamic_launch.interp_base,
             AT_ENTRY, task->dynamic_launch.main_entry,
-            AT_UID, task->uid,
-            AT_EUID, task->euid,
-            AT_GID, task->gid,
-            AT_EGID, task->egid,
+            AT_UID, user_namespace_id_from_kernel_munged(task->user_ns, false, task->uid),
+            AT_EUID, user_namespace_id_from_kernel_munged(task->user_ns, false, task->euid),
+            AT_GID, user_namespace_id_from_kernel_munged(task->user_ns, true, task->gid),
+            AT_EGID, user_namespace_id_from_kernel_munged(task->user_ns, true, task->egid),
             AT_SECURE, task->secure_exec || task->uid != task->euid || task->gid != task->egid,
             AT_RANDOM, random_base,
             AT_RSEQ_FEATURE_SIZE, 32,
@@ -470,16 +473,6 @@ static int prepare_user_exec_stack(struct task *task, const char *execfn, uint64
     }
     if (write_user_u64(sched_task_as(task), argc_base, argc) < 0) return -12;
 
-    if (launch_base) {
-        for (uint32_t i = 0; i < sizeof(task->dynamic_launch); ++i) {
-            uint8_t *dst = (uint8_t *)user_ptr_for_phys(sched_task_as(task), launch_base + i);
-            if (!dst) {
-                return -12;
-            }
-            *dst = ((const uint8_t *)&task->dynamic_launch)[i];
-        }
-    }
-
     struct task_address_space_state *mm=sched_task_mm(task);
     mm->arg_start=task->exec_argc? strings_base+(uint64_t)(task->exec_argv[0]-task->exec_data):execfn_base+path_len+1;
     mm->arg_end=task->exec_argc? strings_base+(uint64_t)(task->exec_argv[task->exec_argc-1]-task->exec_data)+
@@ -490,8 +483,9 @@ static int prepare_user_exec_stack(struct task *task, const char *execfn, uint64
     task->frame.rsp = argc_base;
     task->frame.rdi = argc;
     task->frame.rsi = argv_base;
-    task->frame.rdx = envp_base;
-    task->frame.r8 = launch_base;
+    /* A native CRT treats RDX as the dynamic loader's optional finalizer. */
+    task->frame.rdx = 0;
+    task->frame.r8 = 0;
     return 0;
 }
 
@@ -501,6 +495,8 @@ static int prepare_user_exec_stack(struct task *task, const char *execfn, uint64
  * @return Zero or metadata/unsupported errno; applies set-ID, nosuid,
  * shared-filesystem, capability, secure-exec and dumpability rules. No
  * diagnostic pathname lookup or graph/module lock spans metadata callbacks.
+ * Stored IDs remain global. Set-ID requires both file ownership IDs to be
+ * mapped in the image's user namespace, whose UID zero defines root.
  */
 static int userland_prepare_exec_credentials(struct task *next, const struct task *old)
 {
@@ -511,16 +507,19 @@ static int userland_prepare_exec_credentials(struct task *next, const struct tas
     uint64_t mount_flags=vfs_path_mount_flags(image);
     /* bprm_fill_uid reads the held ELF inode under the execution/storage lock.
      * An interpreter's set-ID bits never replace the main ELF's authority. */
-    if (!old->no_new_privs && !(mount_flags & MS_NOSUID)) {
+    if (!old->no_new_privs && !(mount_flags & MS_NOSUID) &&
+        user_namespace_id_from_kernel(next->user_ns, false, file.uid) != UINT32_MAX &&
+        user_namespace_id_from_kernel(next->user_ns, true, file.gid) != UINT32_MAX) {
         if ((file.mode & 06000) && !sched_task_mm(next)->executable_inode) return -95;
         if (file.mode & 04000) next->euid = file.uid;
         if ((file.mode & 02010) == 02010) next->egid = file.gid;
     }
     /* Linux commoncap.c:cap_bprm_creds_from_file, without file capabilities. */
-    bool effective = !(old->securebits & SECBIT_NOROOT) && !next->euid;
+    uint32_t root = user_namespace_id_to_kernel(next->user_ns, false, 0);
+    bool effective = !(old->securebits & SECBIT_NOROOT) && next->euid == root;
     bool setid = next->euid != old->uid || next->egid != old->gid;
     uint64_t permitted = 0;
-    if (!(old->securebits & SECBIT_NOROOT) && (!next->uid || !next->euid))
+    if (!(old->securebits & SECBIT_NOROOT) && (next->uid == root || next->euid == root))
         permitted = old->cap_bset | old->cap_inheritable;
     /* A separate CLONE_FS holder can modify the new image's cwd/root. The
      * execution gate serializes this check through the start of sibling
@@ -539,7 +538,7 @@ static int userland_prepare_exec_credentials(struct task *next, const struct tas
     next->cap_permitted = permitted | next->cap_ambient;
     next->cap_effective = effective ? next->cap_permitted : next->cap_ambient;
     next->securebits &= ~SECBIT_KEEP_CAPS;
-    next->secure_exec = setid || (next->uid &&
+    next->secure_exec = setid || (next->uid != root &&
         (effective || (next->cap_permitted & ~next->cap_ambient)));
     /* Linux fs/exec.c:setup_new_exec clears pdeath_signal on bprm->secureexec
      * so a parent cannot signal a privileged program. */
@@ -555,15 +554,17 @@ static int userland_prepare_exec_credentials(struct task *next, const struct tas
 
 /** @brief Map a pre-bound image and prepare the new MM's native entry stack.
  * @param task Prepared/unstarted task retaining its actual executable path.
- * @param old Previous credential source, or NULL for first launch.
+ * @param old Exec syscall owner and previous credentials, or NULL for launch.
  * @param execfn Original AT_EXECFN string, or NULL for the diagnostic default.
  * @return Zero or negative load/metadata/entropy/stack errno. Caller owns the
  * execution transaction and loader serialization; pathname diagnostics never
  * reopen the image. Pending kernel launches use the ordinary shebang handler
  * after final credentials are set. Failed staging keeps all arguments, paths
- * and MM references cleanup-owned before any started-task publication.
+ * and MM references cleanup-owned before any started-task publication. Mapping
+ * EAGAIN in an armed exec retry scope is logged at DEBUG; terminal failures
+ * include their returned errno at ERROR.
  */
-static int userland_load_task_image_locked(struct task *task, const struct task *old, const char *execfn)
+static int userland_load_task_image_locked(struct task *task, struct task *old, const char *execfn)
 {
     struct elf_image_info loaded;
 
@@ -601,9 +602,11 @@ static int userland_load_task_image_locked(struct task *task, const struct task 
             if(!ret)sched_task_mm(task)->executable_denied_write=true;
         }
         if (ret < 0) return ret;
-        ret = elf64_map_task_image(task, image, &loaded);
+        ret = elf64_map_task_image(task, old ? old : task, image, &loaded);
         if (ret < 0) {
-            console_error("[reliefnt] failed to map executable %s\n", task->name);
+            console_log(old && old->lookup_scope.armed && ret == -EAGAIN ?
+                        CONSOLE_LOG_DEBUG : CONSOLE_LOG_ERROR,
+                        "[reliefnt] executable mapping path=%s result=%d\n", task->path, ret);
             return ret;
         }
         sched_task_mm(task)->program_break_base = loaded.program_break;
@@ -693,7 +696,7 @@ static int userland_image_search(void *context,const struct vfs_path *directory)
 {return fs_permissions_check_path(context,directory,FS_ACCESS_EXEC,false);}
 
 /** @brief Bind an unpublished task to its actual authorized executable inode.
- * @param task New task with owned root/cwd, stable under execution ownership.
+ * @param task New task with owned graph/root/cwd under execution ownership.
  * @param path Borrowed kernel pathname, needed only through this resolution.
  * @return Zero or lookup/type/DAC errno with the old binding intact on error.
  * Rebinding is only for an unstarted task before its MM acquired an inode.
@@ -705,7 +708,7 @@ static int userland_bind_pending_image(struct task *task,const char *path)
     if(!task || !path || sched_task_mm(task)->executable_inode)return -22;
     struct vfs_lookup_result found={0};const struct task_fs_paths *paths=sched_task_paths(task);
     struct vfs_lookup_policy policy={.flags=VFS_LOOKUP_FOLLOW,.search=userland_image_search,.context=task};
-    int rc=vfs_path_resolve(vfs_system_namespace(),&paths->root,&paths->cwd,path,&policy,&found);
+    int rc=vfs_path_resolve(paths->ns,&paths->root,&paths->cwd,path,&policy,&found);
     if(!rc && vfs_path_node(&found.path)->type!=RELIEFOS_FS_TYPE_FILE)rc=-13;
     if(!rc)rc=fs_permissions_check_path(task,&found.path,FS_ACCESS_EXEC,false);
     if(!rc) {
@@ -729,9 +732,10 @@ static int userland_bind_pending_image(struct task *task,const char *path)
  * @param stdout_fd Parent output descriptor, or negative for default setup.
  * @param stderr_fd Parent error descriptor, or negative for default setup.
  * @param make_ready Nonzero to publish after all references/parameters attach.
- * @return PID or negative errno. Requires the published shared namespace;
- * initializes fresh root/cwd before publication without resetting inherited
- * objects. Execution-owned task context; no scheduler lock spans backend I/O.
+ * @return PID or negative errno. Uses inherited filesystem state or initializes
+ * a fresh graph/root/cwd from the published boot namespace before binding the
+ * image. Runnable publication checks the current cgroup PID quota.
+ * Execution-owned task context; no scheduler lock spans backend I/O.
  */
 static int64_t spawn_pending_image_ex(const char *path, const char *task_name,
                                       const struct exec_launch *launch,
@@ -739,13 +743,10 @@ static int64_t spawn_pending_image_ex(const char *path, const char *task_name,
                                       int stdin_fd, int stdout_fd, int stderr_fd,
                                       int make_ready)
 {
-    struct vfs_namespace *namespace=vfs_system_namespace();
-    if(!namespace)return -19;
-    uint32_t pid = sched_create_user_task(task_name, 0, USER_STACK_TOP, parent, flags);
-    if (!pid) {
-        return -12;
-    }
-    int fs_ret=sched_task_fs_start(sched_find(pid),namespace);
+    int64_t prepared = sched_create_user_task(task_name, 0, USER_STACK_TOP, parent, flags);
+    if (prepared < 0) return prepared;
+    uint32_t pid = (uint32_t)prepared;
+    int fs_ret=sched_task_fs_start(sched_find(pid),vfs_system_namespace());
     if(fs_ret<0){sched_exit(pid,127);return fs_ret;}
     sched_set_task_path(pid, path);
     fs_ret=userland_bind_pending_image(sched_find(pid),path);
@@ -775,7 +776,8 @@ static int64_t spawn_pending_image_ex(const char *path, const char *task_name,
      * scheduler has been published.  Bootstrap callers may defer this one
      * final transition while they attach the controlling PTY. */
     if (make_ready) {
-        sched_mark_ready(pid);
+        int rc = sched_publish_user_task(pid);
+        if (rc) { sched_exit(pid, 127); return rc; }
     }
     return pid;
 }
@@ -1068,7 +1070,7 @@ const char *userland_boot_cmdline(void)
 /**
  * @brief Prepare runtime objects in the assembled namespace and start PID1.
  * @param boot Borrowed boot handoff; namespace already owns root/providers.
- * @return None. Stops at idle on missing root/namespace or failed preparation;
+ * @return None. Stops at idle on missing root/namespace or failed launch;
  * otherwise starts the configured user image with inherited actual root/cwd.
  * Exclusive boot execution precedes user tasks and secondary CPU startup.
  */
@@ -1118,7 +1120,11 @@ void userland_init(const struct boot_info *boot)
     }
     init_pid = (uint32_t)pid;
     console_info("[reliefnt] PID 1 path=%s console=tty1\n", init_path);
-    sched_mark_ready(init_pid);
+    int publish = sched_publish_user_task(init_pid);
+    if (publish < 0) {
+        console_fatal("[boot] cannot publish PID 1 ret=%d\n", publish);
+        kernel_idle_loop();
+    }
 }
 
 /**
@@ -1164,6 +1170,7 @@ static void userland_discard_prepared(struct task *prepared)
 /** @brief Publish a completely loaded image after all old-MM cleanup finishes.
  * @param task Current task. @param prepared Detached owned image.
  * @return Zero; all resources move exactly once or retire after publication.
+ * The user namespace reference remains owned by the live task across the credential copy.
  */
 static int userland_commit_prepared(struct task *task, struct task *prepared)
 {
@@ -1244,7 +1251,9 @@ int userland_exec_continue(struct task *task)
  * @param envp Kernel-owned envp pointers into data.
  * @param data Packed argument/environment storage copied from user memory.
  * @param data_len Number of valid data bytes.
- * @return Zero after committing the new image, or a negative errno-style value with no change.
+ * @return Zero after committing the new image, or a negative errno with the
+ * old image intact. The prepared task owns an independent filesystem state;
+ * interpreter lookup uses the caller's graph and active retry scope.
  */
 int userland_exec_current_path(const struct vfs_path *image,const char *execfn,
                                uint32_t argc, char *const argv[],
@@ -1275,11 +1284,12 @@ int userland_exec_current_path(const struct vfs_path *image,const char *execfn,
     const char *leaf=vfs_path_name(image);
     task_name_from_path(leaf && leaf[0] ? leaf : execfn,task_name,sizeof(task_name));
     char display[RELIEFOS_FS_PATH_LEN];
-    if(vfs_path_format_link(vfs_path_namespace(image),&sched_task_paths(task)->root,image,display,sizeof(display)))
+    if(vfs_path_format_link(task_lookup_namespace(task),&sched_task_paths(task)->root,image,display,sizeof(display)))
         copy_text(display,sizeof(display),execfn);
     prepared = kernel_malloc(sizeof(*prepared));
     if (!prepared) return -12;
     __builtin_memset(prepared, 0, sizeof(*prepared));
+    /* The live task keeps ownership of the namespace until commit or discard. */
     prepared->credentials = task->credentials;
     sched_task_fs_inherit(prepared,task);
     vfs_path_get(image,&prepared->address_space.executable_path);
@@ -1401,7 +1411,8 @@ int64_t userland_spawn_path_argv_with_fds(const char *path,
 }
 
 /**
- * @brief Spawn path as a child of parent_pid and tag it with the given user identity/session; returns the PID or a negative errno.
+ * @brief Spawn path as a child of parent_pid with the given user identity/session.
+ * @return PID or negative errno, including EAGAIN on cgroup quota denial.
  */
 int64_t userland_spawn_path_argv_for_user(const char *path,
                                           const char *const argv[],
@@ -1431,7 +1442,8 @@ int64_t userland_spawn_path_argv_for_user(const char *path,
         sched_set_task_identity((uint32_t)pid, user, session_id);
         ret=userland_bind_pending_image(sched_find((uint32_t)pid),path);
         if(ret<0){sched_exit((uint32_t)pid,127);return ret;}
-        sched_mark_ready((uint32_t)pid);
+        ret = sched_publish_user_task((uint32_t)pid);
+        if (ret < 0) { sched_exit((uint32_t)pid, 127); return ret; }
         console_debug("[reliefnt] spawn trusted path=%s pid=%u parent=%u user=%u\n",
                        path, (unsigned)pid, parent_pid, user->uid);
     }

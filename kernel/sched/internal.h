@@ -14,6 +14,8 @@
 #include <reliefnt/paging.h>
 #include <reliefnt/pty.h>
 #include <reliefnt/sched.h>
+#include <reliefnt/uts.h>
+#include <reliefnt/net_namespace.h>
 #include <reliefnt/drm.h>
 #include <reliefnt/loadavg.h>
 #include <reliefnt/permissions.h>
@@ -505,6 +507,10 @@ bool sched_current_cpu_needs_resched(void);
 
 uint64_t sched_user_task_count(uint32_t uid);
 
+/** @brief Check a task against the global per-UID process quota.
+ * @param task Borrowed task under scheduler_lock, nullable.
+ * @return True at the soft limit unless the global root UID or an initial namespace capability exempts it.
+ */
 bool task_nproc_denied_locked(const struct task *task);
 
 uint64_t sched_all_cpu_mask(void);
@@ -579,7 +585,8 @@ void task_copy_path(struct task *task, const char *path);
 void task_copy_identity_text(char *dst, size_t cap, const char *src);
 
 /**
- * @brief Strip admin flag, uid, role, session, username, and home, leaving an anonymous task.
+ * @brief Clear task identity and capabilities while retaining its owning user namespace.
+ * @param task Execution-owned task, nullable. Releases supplemental groups.
  */
 void task_clear_identity(struct task *task);
 
@@ -587,7 +594,8 @@ void task_clear_identity(struct task *task);
  * @brief Inherit identity and independent held root/cwd paths from a parent.
  * @param task New task with private filesystem state under execution ownership.
  * @param parent Stable source task; NULL leaves the destination unchanged.
- * Retains group and path references; caller serializes task publication.
+ * Retains groups, the owning user namespace and path references. The destination
+ * initially has no owned credential references. Caller serializes publication.
  */
 void task_copy_identity_from_parent(struct task *task, const struct task *parent);
 
@@ -607,7 +615,8 @@ void task_zero(struct task *task);
 
 void cpu_accounting_settle(uint32_t cpu);
 
-void cpu_accounting_sync(void);
+/** @copydoc sched_cpu_accounting_sync_locked */
+void sched_cpu_accounting_sync_locked(void);
 
 /** @brief Transfer a recycled nonleader's CPU time to its published leader.
  * @param task Borrowed fully retired task, or NULL. Its counters are consumed.
@@ -640,6 +649,7 @@ uint32_t task_allocate_pid(void);
  * @return Borrowed unpublished task slot, or NULL on allocation/size failure.
  * Caller holds scheduler_lock. Invalidates old PID identities before reuse;
  * does not perform filesystem/device resource teardown or backend I/O.
+ * Recycling releases the retired task's owning user namespace reference.
  */
 struct task *alloc_task_slot(void);
 
@@ -651,9 +661,10 @@ struct task *alloc_task_slot(void);
 struct task *sched_create_kernel_task(const char *name,uint64_t entry,uint64_t low,uint64_t top,uint32_t cpu);
 
 /**
- * @brief Allocate a user task, build its address space and stack, and inherit cwd/identity from parent.
+ * @brief Prepare an unpublished user task and its address space; return PID or negative errno.
+ * A prepared child retains its parent's owning user namespace.
  */
-uint32_t sched_create_user_task(const char *name, uint64_t entry, uint64_t stack_top,
+int64_t sched_create_user_task(const char *name, uint64_t entry, uint64_t stack_top,
                                 uint32_t parent_pid, uint32_t flags);
 
 /**
@@ -682,9 +693,21 @@ void vfork_parent_exit_locked(struct task *parent);
  */
 void sched_vfork_child_done(struct task *child);
 
-int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flags,
-                           uint64_t stack, uint64_t parent_tid,
-                           uint64_t child_tid, uint64_t tls);
+/** @brief Prepare independent paths in a new managed mount namespace.
+ * @param task Source task whose filesystem state is borrowed.
+ * @param owner Borrowed user scope retained by the new graph, NULL for initial.
+ * @param out Empty output that owns the new namespace, root and cwd on success.
+ * @return Zero or the original VFS error, leaving the source and output intact.
+ * Requires execution ownership without scheduler_lock; rollback can put mounts.
+ */
+int sched_task_fs_snapshot(const struct task *task, struct user_namespace *owner,
+                           struct task_fs_paths *out);
+
+/** @brief Detach and release owned namespace and path references.
+ * @param paths Owned state to clear before final provider puts.
+ * Requires execution ownership without scheduler_lock if state is not empty.
+ */
+void sched_task_fs_paths_put(struct task_fs_paths *paths);
 
 int64_t sched_fork_current(const struct trap_frame *frame);
 
@@ -777,6 +800,13 @@ void sched_signalfd_reconfigure(struct task *updater);
 
 void sched_wake_process_signal(uint32_t tgid, uint64_t bit);
 
+/** @brief Report a waitable group exit once to its current parent.
+ * @param leader Group leader, nullable. Caller holds scheduler_lock.
+ */
+void sched_notify_parent_exit_locked(struct task *leader);
+/** @brief Report group exit after a member finishes cleanup.
+ * @param task Retiring member, retained by caller. Takes scheduler_lock.
+ */
 void sched_notify_parent_exit(struct task *task);
 
 void sched_itimer_task(struct task *task, const struct linux_itimerval *value, struct linux_itimerval *old);
@@ -1013,6 +1043,7 @@ int64_t sched_process_group_session(uint32_t process_group);
 
 int sched_process_group_orphaned(uint32_t process_group);
 
+/** @brief Send to a process group after checking CAP_KILL in each target's namespace. */
 int sched_signal_process_group(uint32_t sender_pid, uint32_t process_group,
                                int signal_number);
 

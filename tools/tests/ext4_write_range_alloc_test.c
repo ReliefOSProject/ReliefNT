@@ -76,6 +76,14 @@ int storage_ext4_cache_read_blocks(struct storage_volume *v, uint64_t physical,
     assert(v == &volume && blocks == 1 && active);
     ++reads; memcpy(out, block(physical), volume.ext4.block_size); return 0;
 }
+/* This mapping-only fixture leaves speculation to the real cache suite. */
+int storage_ext4_cache_read_window(struct storage_volume *v, uint64_t first,
+                                   uint32_t count, uint32_t window, void *out)
+{
+    assert(window >= count);
+    return storage_ext4_cache_read_blocks(v, first, count, out);
+}
+
 
 void storage_ext4_cache_finish(struct storage_volume *v, uint64_t physical,
                                const uint8_t *data)

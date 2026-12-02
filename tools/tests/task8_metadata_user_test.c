@@ -10,10 +10,12 @@
 #include <limits.h>
 #include "../../kernel/syscall/fs/metadata.c"
 #include <reliefnt/swap.h>
+#include <reliefnt/user_namespace.h>
 static struct task current;
 static struct task_file file;
 static struct storage_node node;
 static int64_t provider_size=123;
+static uint32_t provider_uid,provider_gid;
 static struct vfs_namespace namespace;
 static struct task_lookup_path result_slot;
 static uint64_t swapped;
@@ -78,33 +80,138 @@ struct task_file *task_file_for_io(struct task *task,int fd)
 { assert(task==&current);return fd==3 ? &file : NULL; }
 struct task_pty_fd *task_pty_for_io(struct task *task,int fd)
 { (void)task;(void)fd;return NULL; }
-int task_pty_node_for_fd(struct task *task,int fd,struct storage_node *out,const char **path)
-{ (void)task;(void)fd;(void)out;(void)path;return -RELIEFOS_EBADF; }
+/** @brief Reject unexpected live-table access from the metadata retry fixture. */
+struct task_file *task_file_for_fd(struct task *task,int fd)
+{ (void)task;(void)fd;abort(); }
+/** @brief Reject unexpected live PTY access from the metadata retry fixture. */
+struct task_pty_fd *task_pty_fd_for_fd(struct task *task,int fd)
+{ (void)task;(void)fd;abort(); }
+/** @brief The fixture has no PTY to describe. */
+int task_pty_node_from_endpoint(const struct task_pty_fd *endpoint,uint32_t implicit,
+                                  struct storage_node *out,const char **path)
+{ (void)endpoint;(void)implicit;(void)out;(void)path;abort(); }
+/** @brief Supply a mount-root identity for the pathname stat fixture. */
+bool vfs_path_is_mount_root(const struct vfs_path *path)
+{ (void)path;return true; }
+/** @brief Supply the retained pathname attachment's mount ID. */
+uint64_t vfs_path_mount_id(const struct vfs_path *path)
+{ (void)path;return 17; }
 int task_pty_stream_for_fd(struct task *task,int fd)
 { (void)task;(void)fd;return -1; }
 const struct storage_node *vfs_path_node(const struct vfs_path *path)
 { (void)path;return &node; }
-int linux_stat_from_node(struct linux_stat_abi *out,const struct reliefos_stat *st,const struct storage_node *n)
-{ (void)out;(void)st;(void)n;assert(0);return 0; }
-void linux_stat_fd_type(struct linux_stat_abi *out,const struct task_file *f)
-{ (void)out;assert(f==&file); }
+/** @brief Reject inode/device metadata outside the held regular-path fixture. */
+int storage_inode_stat(const struct storage_node *n,struct linux_stat_abi *out)
+{ (void)n;(void)out;abort(); }
+uint64_t storage_volume_device(uint32_t volume)
+{ (void)volume;abort(); }
+void devfs_stat_identity(struct linux_stat_abi *out,const struct storage_node *n)
+{ (void)out;(void)n;abort(); }
 int fs_virtual_permissions(const char *path,const struct storage_node *n,struct reliefos_permissions *out,bool write)
 { (void)path;(void)n;(void)out;(void)write;assert(0);return 0; }
-int linux_stat_from_path(struct linux_stat_abi *out,const struct vfs_path *path)
+int vfs_path_stat(const struct vfs_path *path,struct linux_stat_abi *out)
 {
     (void)path;++callbacks;provider_owned=true;
     if(pending_once){pending_once=false;return -RELIEFOS_EAGAIN;}
-    provider_completed=true;*out=(struct linux_stat_abi){.st_size=provider_size};return 0;
+    provider_completed=true;*out=(struct linux_stat_abi){.st_size=provider_size,
+        .st_mode=LINUX_S_IFREG|0640,.st_ino=73,.st_nlink=2,
+        .st_uid=provider_uid,.st_gid=provider_gid};return 0;
 }
 int vfs_path_statfs(const struct vfs_path *path,struct linux_statfs_abi *out)
 { (void)path;(void)out;assert(0);return 0; }
-void linux_statx_from_legacy(struct linux_statx *out,const struct linux_stat_abi *st,uint32_t mask)
-{ (void)out;(void)st;(void)mask;assert(0); }
 static void reset_fixture(void)
 {
     free(result_slot.name);result_slot=(struct task_lookup_path){0};
     callbacks=prepares=snapshots=releases=file_prepares=0;swapped=cold_file=0;contended=provider_owned=provider_completed=pending_once=false;
     strcpy(provider_result,"destination");provider_size=123;
+    provider_uid=provider_gid=0;
+}
+
+/** @brief Catch global-ID copyout and repeated conversion of cached results. */
+static void test_namespace_stat(void)
+{
+    struct task root={.cap_effective=UINT64_MAX};
+    struct user_namespace *ns=NULL;
+    struct user_namespace_file control;
+    uint32_t written;
+    assert(!user_namespace_create(&root,&ns));
+    const char uid_map[]="0 1000 8\n",gid_map[]="0 3000 8\n";
+    assert(!user_namespace_file_open(ns,&root,USER_NAMESPACE_UID_MAP,true,&control));
+    assert(!user_namespace_file_write(&control,&root,0,uid_map,sizeof(uid_map)-1,&written));
+    user_namespace_file_close(&control);
+    assert(!user_namespace_file_open(ns,&root,USER_NAMESPACE_GID_MAP,true,&control));
+    assert(!user_namespace_file_write(&control,&root,0,gid_map,sizeof(gid_map)-1,&written));
+    user_namespace_file_close(&control);
+    current.user_ns=ns;
+    const uint64_t numbers[]={LINUX_SYS_STAT,LINUX_SYS_LSTAT,LINUX_SYS_FSTAT,
+        LINUX_SYS_NEWFSTATAT,LINUX_SYS_STATX};
+    for(unsigned i=0;i<sizeof(numbers)/sizeof(numbers[0]);++i) {
+        reset_fixture();provider_uid=1002;provider_gid=3005;
+        struct linux_stat_abi st={0};struct linux_statx sx={0};
+        uint64_t name=(uintptr_t)"original",output=(uintptr_t)&st;
+        int64_t rc;
+        if(numbers[i]==LINUX_SYS_FSTAT)
+            rc=syscall_metadata(&namespace,&current,numbers[i],3,output,0,0,0);
+        else if(numbers[i]==LINUX_SYS_NEWFSTATAT)
+            rc=syscall_metadata(&namespace,&current,numbers[i],LINUX_AT_FDCWD,name,output,0,0);
+        else if(numbers[i]==LINUX_SYS_STATX)
+            rc=syscall_metadata(&namespace,&current,numbers[i],LINUX_AT_FDCWD,name,0,
+                LINUX_STATX_BASIC_STATS,(uintptr_t)&sx);
+        else rc=syscall_metadata(&namespace,&current,numbers[i],name,output,0,0,0);
+        assert(!rc);
+        if(numbers[i]==LINUX_SYS_STATX) {
+            assert(sx.stx_uid==2 && sx.stx_gid==5 && sx.stx_ino==73 && sx.stx_size==123);
+            assert((sx.stx_mask&LINUX_STATX_MNT_ID) && sx.stx_mnt_id==17);
+            assert(sx.stx_attributes&LINUX_STATX_ATTR_MOUNT_ROOT);
+        } else assert(st.st_uid==2 && st.st_gid==5 && st.st_ino==73 && st.st_size==123);
+        assert(callbacks==1 && releases==1);
+    }
+    reset_fixture();provider_uid=1002;provider_gid=3005;
+    struct linux_stat_abi st;
+    assert(!linux_stat_from_fd(&current,3,false,&st));
+    assert(st.st_uid==1002 && st.st_gid==3005);
+    storage_release_task_io(current.pid);
+
+    for(unsigned extended=0;extended<2;++extended) {
+        reset_fixture();provider_uid=1002;provider_gid=3005;
+        _Alignas(struct linux_statx) unsigned char bytes[sizeof(struct linux_statx)+2];
+        memset(bytes,0xa5,sizeof(bytes));
+        uint64_t output=(uintptr_t)(bytes+1);
+        cold_file=output;contended=true;
+        for(unsigned retry=0;retry<2;++retry) {
+            int64_t rc=extended ? syscall_metadata(&namespace,&current,LINUX_SYS_STATX,
+                LINUX_AT_FDCWD,(uintptr_t)"original",0,LINUX_STATX_BASIC_STATS,output) :
+                syscall_metadata(&namespace,&current,LINUX_SYS_FSTAT,3,output,0,0,0);
+            assert(rc==KERNEL_SYSCALL_SWAP_CONTENDED && callbacks==1 && releases==1);
+            struct metadata_stat_result retained;
+            assert(result_slot.name && result_slot.dirfd==sizeof(retained));
+            memcpy(&retained,result_slot.name,sizeof(retained));
+            assert(retained.stat.st_uid==1002 && retained.stat.st_gid==3005);
+            provider_uid=9000;provider_gid=9999;provider_size=999;
+        }
+        contended=false;
+        assert(!(extended ? syscall_metadata(&namespace,&current,LINUX_SYS_STATX,
+            LINUX_AT_FDCWD,(uintptr_t)"original",0,LINUX_STATX_BASIC_STATS,output) :
+            syscall_metadata(&namespace,&current,LINUX_SYS_FSTAT,3,output,0,0,0)));
+        size_t size=extended ? sizeof(struct linux_statx) : sizeof(st);
+        assert(bytes[0]==0xa5 && bytes[size+1]==0xa5);
+        if(extended) {
+            struct linux_statx sx;memcpy(&sx,bytes+1,sizeof(sx));
+            assert(sx.stx_uid==2 && sx.stx_gid==5 && sx.stx_size==123);
+        } else {
+            memcpy(&st,bytes+1,sizeof(st));
+            assert(st.st_uid==2 && st.st_gid==5 && st.st_size==123);
+        }
+        assert(callbacks==1 && releases==1);
+    }
+    reset_fixture();provider_uid=9000;provider_gid=9999;
+    assert(!syscall_metadata(&namespace,&current,LINUX_SYS_FSTAT,3,(uintptr_t)&st,0,0,0));
+    assert(st.st_uid==65534 && st.st_gid==65534);
+    reset_fixture();current.user_ns=NULL;provider_uid=1002;provider_gid=3005;
+    assert(!syscall_metadata(&namespace,&current,LINUX_SYS_FSTAT,3,(uintptr_t)&st,0,0,0));
+    assert(st.st_uid==1002 && st.st_gid==3005);
+    reset_fixture();user_namespace_put(ns);
+    puts("PASS namespace stat: all frontdoors, overflow, global retained snapshots and unaligned retry output");
 }
 int main(void)
 {
@@ -167,4 +274,5 @@ int main(void)
     assert(!memcmp(output,"destination",11) && !strcmp(resolved,"original") && callbacks==1 && releases==1);
     reset_fixture();puts("PASS metadata: pending owner, retained result, bounded output and late EFAULT");
     puts("PASS cold file metadata output: foreign owner wait preserves completed stat/readlink without provider replay");
+    test_namespace_stat();
 }

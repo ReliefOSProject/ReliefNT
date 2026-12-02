@@ -7,13 +7,11 @@ does not implement a call. Export only the headers_install whitelist.
 
 Private task state, pointers and helpers remain under include/reliefnt.
 Public structures, ioctl values, sizes and flags must match the implemented
-wire contract. Never patch musl constants to conceal a divergent kernel.
+wire contract. Never patch libc constants to conceal a divergent kernel.
 Declarations, host compilation and guest behavior are separate checks.
 
-The musl runtime uses /lib/ld-musl-x86_64.so.1 and libreliefos.so.2.
-libleonos.so.2 is a separately linked compatibility SONAME, not a symlink
-substitute. Do not mix its FILE, errno, TLS or allocator objects with the
-retired Picolibc runtime. Old private ABI binaries may need rebuilding.
+The glibc runtime uses /lib64/ld-linux-x86-64.so.2 and libreliefos.so.2.
+Applications use the native Linux ABI and the exported ReliefOS headers.
 
 UID/GID and Linux mode bits are independent of desktop roles. O_CREAT/mkdir
 mode zero means no permissions. Accounts use passwd/shadow/group/gshadow and

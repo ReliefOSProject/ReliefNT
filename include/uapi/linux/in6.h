@@ -50,6 +50,7 @@ struct in6_ifreq { struct in6_addr ifr6_addr; uint32_t ifr6_prefixlen; int32_t i
 #define IPV6_DONTFRAG 62
 #define IPV6_RECVTCLASS 66
 #define IPV6_TCLASS 67
+#define IPV6_UNICAST_IF 76
 #define IPV6_PMTUDISC_DONT 0
 #define IPV6_PMTUDISC_WANT 1
 #define IPV6_PMTUDISC_DO 2

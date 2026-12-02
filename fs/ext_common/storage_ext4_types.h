@@ -218,6 +218,15 @@ struct storage_ext4_handle {
     bool active;
 };
 #define EXT4_JOURNAL_CREDITS 32u
+
+/* A bounded truncate slice removes at most 32 data blocks plus tree nodes.
+ * Within one edit, physical frees stay unavailable for reallocation until
+ * the edit and its group are durable. */
+#define EXT4_JOURNAL_FREE_RANGES (2u * EXT4_JOURNAL_CREDITS)
+struct storage_ext4_free_range {
+    uint64_t first;
+    uint64_t end;
+};
 #define EXT4_INDEX_FL 0x1000u
 int storage_ext4_dir_hash(struct storage_volume *,const char *,unsigned,uint32_t *);
 struct storage_ext4_dirent { uint64_t ino; uint8_t type, name_len; char name[256]; };
@@ -261,6 +270,9 @@ struct storage_ext4_state {
     uint32_t backup_bgs[2];
     uint8_t flex_log_groups;
     uint8_t fs_error;
+    bool order_on_stop;
+    uint32_t journal_free_count;
+    struct storage_ext4_free_range journal_frees[EXT4_JOURNAL_FREE_RANGES];
     uint64_t next_goal_block;
     uint64_t reserved_window_end;
     uint64_t read_bytes, read_commands, read_blocks, read_cache_hits;

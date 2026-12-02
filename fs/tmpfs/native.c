@@ -58,6 +58,16 @@ static int tmpfs_native_readdir(struct storage_volume *volume,const struct stora
 {
     return tmpfs_readdir_with_flags(volume->tmpfs,node->first_cluster,cursor,entry,mount_flags);
 }
+/** @brief Read a full Linux component from a retained tmpfs directory.
+ * @param volume Borrowed instance. @param node Directory. @param cursor Entry cookie.
+ * @param name Output buffer. @param capacity Name buffer size. @param mount_flags Access flags.
+ * @return One entry, zero EOF, or negative errno. Execution ownership required.
+ */
+static int tmpfs_native_readdir_name(struct storage_volume *volume, const struct storage_node *node,
+                                      uint64_t *cursor, char *name, size_t capacity, uint64_t mount_flags)
+{
+    return tmpfs_readdir_name(volume->tmpfs, node->first_cluster, cursor, name, capacity, mount_flags);
+}
 /** @brief Query/store authorized builtin memory inode ownership and mode.
  * @param volume Borrowed pinned instance. @param node Actual retained inode.
  * @param value Required result or authorized metadata. @param write Store if true.
@@ -150,6 +160,20 @@ static int tmpfs_native_create(struct storage_volume *volume,const struct storag
 {
     return tmpfs_create_child(volume->tmpfs,parent->first_cluster,name,mode,target,value,out);
 }
+/** @brief Create a tmpfs character or block inode with its final device number.
+ * @param volume Borrowed selected instance. @param parent Actual directory.
+ * @param name Literal component. @param mode Authorized type and permissions.
+ * @param value Authorized ownership. @param device Encoded Linux rdev.
+ * @param out Required metadata result.
+ * @return Zero or native errno. Execution and mutation admission are required;
+ * failed creation publishes no inode.
+ */
+static int tmpfs_native_create_device(struct storage_volume *volume,const struct storage_node *parent,const char *name,
+                                      uint32_t mode,const struct reliefos_permissions *value,uint32_t device,
+                                      struct storage_node *out)
+{
+    return tmpfs_mknod_child(volume->tmpfs,parent->first_cluster,name,mode,device,value,out);
+}
 /** @brief Remove the exact verified native member, retaining open inode backing.
  * @param volume Borrowed selected/pinned instance. @param parent Actual directory.
  * @param name Literal component. @param node Verified victim metadata.
@@ -188,6 +212,7 @@ static int tmpfs_native_link(struct storage_volume *volume,const struct storage_
 const struct storage_filesystem_ops storage_tmpfs_ops={
     .flags=STORAGE_FS_LOOKUP_EPOCH,
     .create=tmpfs_native_create,
+    .create_device=tmpfs_native_create_device,
     .remove=tmpfs_native_remove,
     .rename=tmpfs_native_rename,
     .link=tmpfs_native_link,
@@ -203,6 +228,7 @@ const struct storage_filesystem_ops storage_tmpfs_ops={
     .utimens=tmpfs_native_utimens,
     .read=tmpfs_native_read,
     .readdir=tmpfs_native_readdir,
+    .readdir_name=tmpfs_native_readdir_name,
     .root=tmpfs_native_root,
     .lookup=tmpfs_native_lookup,
     .readlink=tmpfs_native_readlink

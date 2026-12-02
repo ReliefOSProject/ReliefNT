@@ -28,13 +28,13 @@
 #include "audio_device_fixture.h"
 
 /* Host allocator boundary; descriptor growth stays in the real scheduler. */
-#ifdef TASK12_FORK_RECLAIM_FIXTURE
-extern bool task12_fork_heap_admit(uint64_t size);
+#ifdef RELIEFNT_TEST_HEAP_ALLOC_GATE
+extern bool RELIEFNT_TEST_HEAP_ALLOC_GATE(uint64_t size);
 #endif
 void *kernel_malloc(uint64_t size)
 {
-#ifdef TASK12_FORK_RECLAIM_FIXTURE
-    if (!task12_fork_heap_admit(size)) return NULL;
+#ifdef RELIEFNT_TEST_HEAP_ALLOC_GATE
+    if (!RELIEFNT_TEST_HEAP_ALLOC_GATE(size)) return NULL;
 #endif
     return malloc(size);
 }

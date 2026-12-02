@@ -2,19 +2,36 @@
 #include "../../block/core/storage_internal.h"
 #include "internal.h"
 
-/** @brief Choose a FAT32 cluster size preserving the ESP minimum cluster count.
- * @param total_sectors Validated extent size in 512-byte sectors.
- * @return Sectors per cluster. Pure layout choice, no allocation or I/O.
+/** @brief Find a FAT32 layout with the largest permissible clusters up to 4 KiB.
+ * @param total Total sectors in the new filesystem.
+ * @param reserved Sectors before the first FAT.
+ * @param copies Number of mirrored FATs.
+ * @param fat_size Output sectors per FAT.
+ * @param clusters Output number of data clusters, including the root.
+ * @return Sectors per cluster, or zero if the extent cannot be FAT32.
  */
-static uint32_t install_choose_fat32_spc(uint64_t total_sectors)
+static uint32_t install_fat32_layout(uint32_t total, uint32_t reserved, uint32_t copies,
+                                    uint32_t *fat_size, uint32_t *clusters)
 {
-    uint64_t bytes = total_sectors * SECTOR_SIZE;
-    /* The ESP is intentionally small but must still meet the FAT32 minimum
-     * cluster-count rule. One KiB clusters keep a 128 MiB ESP standards-sized;
-     * the normal high-volume data path uses the separate exFAT root. */
-    if (bytes <= 128ULL * 1024ULL * 1024ULL) return 2u;
-    if (bytes <= 512ULL * 1024ULL * 1024ULL) return 4u;
-    return 8u;
+    const uint32_t entries_per_sector = SECTOR_SIZE / sizeof(uint32_t);
+    if (total <= reserved) return 0;
+    for (uint32_t spc = 4096 / SECTOR_SIZE; spc; spc >>= 1) {
+        /* Solve floor((total-reserved-copies*fat)/spc)+2 <= entries*fat
+         * directly. Iterating in both directions around a rounding boundary
+         * can oscillate and leave the final data count and FAT size out of sync. */
+        uint32_t divisor = copies + entries_per_sector * spc;
+        uint32_t fat = ((uint64_t)(total - reserved) + spc + divisor) / divisor;
+        uint32_t overhead = reserved + copies * fat;
+        if (total <= overhead) continue;
+        uint32_t count = (total - overhead) / spc;
+        /* FAT type is determined by data cluster count, not the BPB label.
+         * Cluster numbers start at 2 and must not enter the reserved range. */
+        if (count < 65525u || count > 0x0fffffeeu) continue;
+        *fat_size = fat;
+        *clusters = count;
+        return spc;
+    }
+    return 0;
 }
 
 /** @brief Write native FAT32 metadata into an authorized unmounted extent.
@@ -29,33 +46,15 @@ int install_format_fat32(struct install_disk_state *disk, uint64_t start_lba,
     const uint32_t reserved = 32;
     const uint32_t fat_count = 2;
     uint32_t total_sectors;
-    uint32_t sectors_per_cluster;
-    uint32_t fat_size = 1;
-    uint32_t data_start;
-    uint32_t data_sectors;
-    uint32_t clusters = 0;
+    uint32_t sectors_per_cluster, fat_size, data_start, clusters;
     if (!disk || sector_count > 0xffffffffULL || sector_count < 65536ULL) {
         return -28;
     }
     total_sectors = (uint32_t)sector_count;
-    sectors_per_cluster = install_choose_fat32_spc(sector_count);
-    for (uint32_t i = 0; i < 16; ++i) {
-        uint32_t next_fat_size;
-        if (total_sectors <= reserved + fat_count * fat_size) {
-            return -28;
-        }
-        data_sectors = total_sectors - reserved - fat_count * fat_size;
-        clusters = data_sectors / sectors_per_cluster;
-        next_fat_size = ((clusters + 2u) * 4u + SECTOR_SIZE - 1u) / SECTOR_SIZE;
-        if (next_fat_size == fat_size) {
-            break;
-        }
-        fat_size = next_fat_size;
-    }
+    sectors_per_cluster = install_fat32_layout(total_sectors, reserved, fat_count,
+                                               &fat_size, &clusters);
+    if (!sectors_per_cluster) return -28;
     data_start = reserved + fat_count * fat_size;
-    if (clusters < 2 || data_start >= total_sectors) {
-        return -28;
-    }
 
     int ret = install_clear_sectors(disk, start_lba, (uint64_t)data_start + sectors_per_cluster);
     if (ret < 0) {

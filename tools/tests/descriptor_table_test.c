@@ -9,6 +9,8 @@
 #include <reliefnt/sched.h>
 #include <reliefnt/time.h>
 #include <reliefnt/wait.h>
+#include <reliefnt/user_namespace.h>
+#include <reliefnt/net_namespace.h>
 #include "../../fs/fs_internal.h"
 #include <reliefnt/devfs.h>
 /** @brief Keep device discovery outside this descriptor-table fixture.
@@ -22,6 +24,8 @@ int devfs_lookup_rdev(uint32_t type,uint64_t device,struct storage_node *out)
 static struct storage_inode_ref descriptor_inode;
 static unsigned descriptor_truncates;
 static int descriptor_truncate_error,descriptor_inode_get_error;
+static bool descriptor_pty_permissions_enabled;
+static struct reliefos_permissions descriptor_pty_permissions;
 
 static struct task *descriptor_dispatch_task;
 static unsigned transfer_pipe_mode,transfer_pipe_calls,transfer_pipe_bytes;
@@ -71,6 +75,7 @@ static int64_t descriptor_dispatch_vfork(const struct trap_frame *frame);
 #define sched_fork_current descriptor_dispatch_fork
 #define sched_vfork_current descriptor_dispatch_vfork
 #define RELIEFOS_SYSCALL_FRAME_DISPATCH descriptor_dispatch_regs
+#include "../../block/core/storage_wait.c"
 #include "modules/syscall_dispatch.h"
 #undef RELIEFOS_SYSCALL_FRAME_DISPATCH
 #undef sched_vfork_current
@@ -85,6 +90,10 @@ static int64_t descriptor_dispatch_vfork(const struct trap_frame *frame);
 void drm_file_close(struct task_file *file)
 { if (file) file->drm_file = NULL; }
 void drm_prime_file_close(struct task_file *file) { (void)file; }
+/** @brief Require the descriptor fixture to close only card/PRIME files.
+ * @param file Borrowed closing description, with no modeled sync fences. */
+void drm_sync_close(struct task_file *file)
+{ assert(file->kind != TASK_FILE_KIND_DRM_SYNC); }
 /* This fixture models only file operations, not device discovery/publication.
  * Real service admission/DRM publication is linked by drm_core_test and covered
  * by the native DRM coordinator; no broker implementation is stubbed here. */
@@ -181,6 +190,8 @@ static int64_t descriptor_dispatch_regs(struct task *task, uint64_t number,
     }
     if (number == LINUX_SYS_INIT_MODULE || number == LINUX_SYS_FINIT_MODULE)
         return -RELIEFOS_EAGAIN; /* The initializer's final Linux errno. */
+    if (number == LINUX_SYS_FCNTL)
+        return syscall_legacy_descriptors(number, a0, a1, a2, a3, a4, a5);
     assert((number == LINUX_SYS_READ || number == LINUX_SYS_READV) &&
            task == descriptor_dispatch_task);
     struct task_file *file = task_file_for_io(task, (int)a0);
@@ -297,14 +308,22 @@ long driver_manager_audio_write_bound(uint32_t generation, const void *data,
 { (void)generation; (void)data; (void)count; (void)status; abort(); }
 int driver_manager_audio_state_bound(uint32_t generation, struct reliefos_audio_state *state)
 { (void)generation; (void)state; abort(); }
-/* These newly linked open/stat branches are forbidden in this regular-file
- * provider fixture. Real DAC is linked; unrelated hardware/PTY/shmem entry
- * points fail loudly instead of standing in for regular namespace behavior. */
+/* Real DAC is linked. PTY metadata is enabled only by the ownership fixture.
+ * Unrelated hardware/shmem entry points fail loudly at the provider boundary. */
 uint64_t storage_volume_device(uint32_t volume){assert(!volume);return 1;}
 int storage_inode_stat(const struct storage_node *node,struct linux_stat_abi *out){(void)node;(void)out;abort();}
-int pty_get_node(uint32_t id,struct storage_node *node){(void)id;(void)node;abort();}
+int pty_get_node(uint32_t id,struct storage_node *node)
+{
+    assert(descriptor_pty_permissions_enabled && id==1);
+    *node=(struct storage_node){.type=RELIEFOS_FS_TYPE_DEVICE,
+        .flags=STORAGE_NODE_FLAG_PTY,.first_cluster=1};return 0;
+}
 int pty_inode_permissions(const struct storage_node *node,struct reliefos_permissions *value,bool write)
-{(void)node;(void)value;(void)write;abort();}
+{
+    assert(descriptor_pty_permissions_enabled && node->first_cluster==1);
+    if(write)descriptor_pty_permissions=*value;else *value=descriptor_pty_permissions;
+    return 0;
+}
 int32_t pty_create(uint32_t owner){(void)owner;abort();}
 int pty_destroy(uint32_t owner,uint32_t id){(void)owner;(void)id;abort();}
 void pty_open_controlling(uint32_t id,uint32_t caller,int readable){(void)id;(void)caller;(void)readable;abort();}
@@ -414,6 +433,8 @@ void task_shm_release(struct task_file *file) { (void)file; }
 void task_packet_release(struct task_file *file) { (void)file; abort(); }
 void task_udp_release(struct task_file *file) { (void)file; abort(); }
 void net_socket_release_fd(int32_t handle) { (void)handle; abort(); }
+struct net_namespace *net_socket_namespace(int32_t handle)
+{ (void)handle; abort(); }
 int64_t syscall_socket_mmsg(bool receiving, int fd, uint64_t vector,
                             uint32_t length, uint32_t flags, uint64_t timeout)
 { (void)receiving; (void)fd; (void)vector; (void)length; (void)flags; (void)timeout; abort(); }
@@ -442,6 +463,8 @@ int pty_lookup_vt_path(const char *path, struct storage_node *node)
 int task_fifo_open(struct task *task, const struct storage_node *node,
                    uint32_t flags, const char *path)
 { (void)task; (void)node; (void)flags; (void)path; abort(); }
+int task_pipe_open(struct task *task, const struct vfs_path *path, uint32_t flags)
+{ (void)task; (void)path; (void)flags; abort(); }
 int syscall_ipc_pipe(uint64_t user_ptr) { (void)user_ptr; abort(); }
 int syscall_ipc_pipe2(uint64_t user_ptr, uint64_t flags)
 { (void)user_ptr; (void)flags; abort(); }
@@ -475,6 +498,17 @@ int task_udp_recv(struct task_file *file, void *data, uint32_t length,
 int task_udp_send(struct task_file *file, const void *data, uint32_t length,
                   uint32_t flags, uint64_t address, uint32_t address_length)
 { (void)file; (void)data; (void)length; (void)flags; (void)address; (void)address_length; abort(); }
+int task_udp_send_ex(struct task_file *file, const void *data, uint32_t length,
+                     uint32_t flags, uint64_t address, uint32_t address_length,
+                     const struct net_udp_tx_info *info)
+{ (void)file; (void)data; (void)length; (void)flags; (void)address; (void)address_length; (void)info; abort(); }
+struct net_namespace *task_udp_namespace(const struct task_file *file)
+{ (void)file; abort(); }
+uint32_t net_interface_for_ipv4(struct net_namespace *ns, uint32_t ip)
+{ (void)ns; (void)ip; abort(); }
+int net_interface_get_config(struct net_namespace *ns, uint32_t index,
+                             struct reliefos_net_config *out)
+{ (void)ns; (void)index; (void)out; abort(); }
 short net_socket_poll_fd(int32_t handle, uint32_t owner, short events)
 { (void)handle; (void)owner; (void)events; abort(); }
 uint32_t drm_prime_file_poll(const struct task_file *file, uint32_t events)
@@ -520,6 +554,9 @@ uint32_t pty_vt_id(uint32_t number) { return number >= 1 && number <= 6 ? number
 int pty_is_active(uint32_t id)
 { return id == 7 || id == 65536u || id == 0x7fffffffu; }
 int pty_slave_open_allowed(uint32_t id) { return id == 7; }
+/** @brief Identify the fixture's legacy PTY endpoints.
+ * @param id Unused endpoint ID. @return Zero for the modeled legacy endpoints. */
+int pty_is_devpts(uint32_t id) { (void)id; return 0; }
 int pty_transfer_get(uint32_t id, uint32_t endpoint)
 {
     assert(endpoint == TASK_PTY_ENDPOINT_SLAVE);
@@ -595,12 +632,16 @@ static int descriptor_control_write(void *opaque, uint32_t control,
     return 0;
 }
 
+/** @brief Allocate a fixture task with descriptor capacity and unlimited file size.
+ * @param pid Fixture task identifier.
+ * @return Owned zero-initialized task with the modeled resource limits set. */
 static struct task *descriptor_audio_task(uint32_t pid)
 {
     struct task *task = calloc(1, sizeof(*task));
     assert(task);
     task->pid = pid;
     task->limits.nofile.rlim_cur = 64;
+    task->limits.fsize.rlim_cur = LINUX_RLIM_INFINITY;
     return task;
 }
 
@@ -610,7 +651,7 @@ static void test_unix_socket_registry_growth(void)
     enum { SOCKETS = 40 };
     struct unix_socket *sockets[SOCKETS];
     for (unsigned i = 0; i < SOCKETS; ++i) {
-        sockets[i] = unix_alloc(1000u + i, SOCK_DGRAM);
+        sockets[i] = unix_alloc(1000u + i, SOCK_DGRAM, NULL);
         assert(sockets[i]);
         for (unsigned j = 0; j < i; ++j) {
             assert(sockets[i] != sockets[j]);
@@ -621,6 +662,113 @@ static void test_unix_socket_registry_growth(void)
         unix_release_handle(sockets[i]->handle);
     assert(!unix_sockets);
     puts("PASS AF_UNIX registry grows beyond the former 32 sockets and releases stable handles");
+}
+
+/** @brief Preserve counted abstract names and socket scope across task changes. */
+static void test_unix_network_namespace(void)
+{
+    struct task *task = descriptor_audio_task(1802);
+    struct user_namespace *owner = NULL;
+    struct net_namespace *first = NULL, *second = NULL;
+    assert(!user_namespace_create(task, &owner));
+    assert(!net_namespace_create(owner, &first));
+    assert(!net_namespace_create(NULL, &second));
+    assert(owner->references == 2 && first->references == 1 && second->references == 1);
+    assert(net_namespace_create(owner, NULL) == -LINUX_EINVAL);
+    struct net_namespace *failed = first;
+    fail_allocation = 1;
+    assert(net_namespace_create(owner, &failed) == -LINUX_ENOMEM && !failed);
+    fail_allocation = 0;
+    assert(owner->references == 2 && first->references == 1);
+
+    descriptor_socket_task = task;
+    struct sockaddr_un address = {.sun_family = AF_UNIX};
+    const char name[] = "scope\0counted";
+    memcpy(address.sun_path + 1, name, sizeof(name) - 1);
+    socklen_t length = offsetof(struct sockaddr_un, sun_path) + sizeof(name);
+    int initial_fd = (int)syscall_socket_dispatch(__NR_socket, AF_UNIX, SOCK_DGRAM, 0, 0, 0, 0);
+    assert(initial_fd >= 0);
+    assert(!syscall_socket_dispatch(__NR_bind, initial_fd, (uintptr_t)&address, length, 0, 0, 0));
+
+    task->net_ns = net_namespace_get(first);
+    int first_fd = (int)syscall_socket_dispatch(__NR_socket, AF_UNIX, SOCK_DGRAM, 0, 0, 0, 0);
+    assert(first_fd >= 0);
+    assert(!syscall_socket_dispatch(__NR_bind, first_fd, (uintptr_t)&address, length, 0, 0, 0));
+    int duplicate_fd = (int)syscall_socket_dispatch(__NR_socket, AF_UNIX, SOCK_DGRAM, 0, 0, 0, 0);
+    assert(duplicate_fd >= 0);
+    assert(syscall_socket_dispatch(__NR_bind, duplicate_fd, (uintptr_t)&address, length, 0, 0, 0) == -LINUX_EADDRINUSE);
+
+    net_namespace_put(task->net_ns);
+    task->net_ns = net_namespace_get(second);
+    int second_fd = (int)syscall_socket_dispatch(__NR_socket, AF_UNIX, SOCK_DGRAM, 0, 0, 0, 0);
+    assert(second_fd >= 0);
+    struct unix_socket *first_socket = unix_from_file(task_file_for_fd(task, first_fd));
+    struct unix_socket *second_socket = unix_from_file(task_file_for_fd(task, second_fd));
+    struct unix_socket *peer = NULL;
+    assert(unix_packet_peer(second_socket, &address, length, &peer) == -LINUX_ECONNREFUSED);
+    assert(!syscall_socket_dispatch(__NR_bind, second_fd, (uintptr_t)&address, length, 0, 0, 0));
+    assert(!unix_packet_peer(first_socket, &address, length, &peer) && peer == first_socket);
+    assert(!unix_packet_peer(second_socket, &address, length, &peer) && peer == second_socket);
+
+    /* Transferring the OFD preserves its creator scope in a different task. */
+    struct task_file transferred = {0};
+    assert(!task_file_reference(&transferred, task_file_for_fd(task, first_fd)));
+    struct task *receiver = descriptor_audio_task(1803);
+    receiver->net_ns = net_namespace_get(second);
+    descriptor_socket_task = receiver;
+    assert(!unix_packet_peer(unix_from_file(task_file_description(&transferred)), &address, length, &peer));
+    assert(peer == first_socket);
+    clear_task_file(&transferred);
+    net_namespace_put(receiver->net_ns);
+    free(receiver);
+    descriptor_socket_task = task;
+
+    char proc[2048] = {0}, visible[64], hidden[64];
+    struct text_stream stream = {.buffer = proc, .capacity = sizeof(proc) - 1};
+    unix_proc_emit(&stream);
+    snprintf(visible, sizeof(visible), " %llu ", (unsigned long long)((1ULL << 60) | second_socket->handle));
+    snprintf(hidden, sizeof(hidden), " %llu ", (unsigned long long)((1ULL << 60) | first_socket->handle));
+    assert(strstr(proc, visible) && !strstr(proc, hidden));
+
+    /* A listener keeps its original scope even after its owner changes scope. */
+    address.sun_path[1] = 'l';
+    int listener_fd = (int)syscall_socket_dispatch(__NR_socket, AF_UNIX, SOCK_STREAM, 0, 0, 0, 0);
+    int client_fd = (int)syscall_socket_dispatch(__NR_socket, AF_UNIX, SOCK_STREAM, 0, 0, 0, 0);
+    assert(listener_fd >= 0 && client_fd >= 0);
+    assert(!syscall_socket_dispatch(__NR_bind, listener_fd, (uintptr_t)&address, length, 0, 0, 0));
+    assert(!syscall_socket_dispatch(__NR_listen, listener_fd, 1, 0, 0, 0, 0));
+    net_namespace_put(task->net_ns);
+    task->net_ns = net_namespace_get(first);
+    assert(!syscall_socket_dispatch(__NR_connect, client_fd, (uintptr_t)&address, length, 0, 0, 0));
+    int accepted_fd = (int)syscall_socket_dispatch(__NR_accept, listener_fd, 0, 0, 0, 0, 0);
+    assert(accepted_fd >= 0);
+    memset(proc, 0, sizeof(proc));
+    stream = (struct text_stream){.buffer = proc, .capacity = sizeof(proc) - 1};
+    unix_proc_emit(&stream);
+    snprintf(hidden, sizeof(hidden), " %llu ", (unsigned long long)task_file_for_fd(task, accepted_fd)->socket_ino);
+    assert(!strstr(proc, hidden));
+
+    uint64_t references = first->references;
+    fail_allocation = 1;
+    assert(syscall_socket_dispatch(__NR_socket, AF_UNIX, SOCK_STREAM, 0, 0, 0, 0) == -LINUX_ENOMEM);
+    fail_allocation = 0;
+    assert(first->references == references);
+    struct task_file *occupied;
+    while (task_allocate_fd(task, 0, &occupied) >= 0) {}
+    assert(syscall_socket_dispatch(__NR_socket, AF_UNIX, SOCK_STREAM, 0, 0, 0, 0) == -LINUX_EMFILE);
+    assert(first->references == references);
+    syscall_release_task_files(task);
+    assert(!unix_sockets && first->references == 2 && second->references == 1);
+    net_namespace_put(task->net_ns);
+    task->net_ns = NULL;
+    net_namespace_put(first);
+    net_namespace_put(second);
+    assert(owner->references == 1);
+    user_namespace_put(owner);
+    sched_task_file_release(task);
+    descriptor_socket_task = NULL;
+    free(task);
+    puts("PASS network namespace owner, counted UNIX isolation, OFD transfer, accept scope and rollback");
 }
 
 /** @brief Verify Linux AF_UNIX backlog zero, one, and negative boundaries. */
@@ -935,8 +1083,8 @@ static void test_audio_pcm_descriptions(void)
 static void descriptor_socket_pair(struct task *sender, struct task *receiver,
                                     int *send_fd, int *receive_fd)
 {
-    struct unix_socket *left = unix_alloc(sender->pid, SOCK_DGRAM);
-    struct unix_socket *right = unix_alloc(receiver->pid, SOCK_DGRAM);
+    struct unix_socket *left = unix_alloc(sender->pid, SOCK_DGRAM, sender->net_ns);
+    struct unix_socket *right = unix_alloc(receiver->pid, SOCK_DGRAM, receiver->net_ns);
     assert(left && right);
     left->state = right->state = UNIX_SOCKET_CONNECTED;
     left->peer_handle = right->handle;
@@ -1213,6 +1361,22 @@ static void test_standard_character_stat(void)
     puts("PASS Linux devfs identities and independent native inode rdev");
 }
 
+/** @brief Publish nonidentity maps through the real captured proc controls. */
+static struct user_namespace *descriptor_user_namespace(void)
+{
+    struct task root={.cap_effective=UINT64_MAX};
+    struct user_namespace *ns=NULL;struct user_namespace_file control;uint32_t written;
+    assert(!user_namespace_create(&root,&ns));
+    const char *maps[]={"0 1000 8\n","0 3000 8\n"};
+    for(unsigned group=0;group<2;++group) {
+        assert(!user_namespace_file_open(ns,&root,group ? USER_NAMESPACE_GID_MAP :
+            USER_NAMESPACE_UID_MAP,true,&control));
+        assert(!user_namespace_file_write(&control,&root,0,maps[group],strlen(maps[group]),&written));
+        user_namespace_file_close(&control);
+    }
+    return ns;
+}
+
 static void test_materialized_console_permissions(void)
 {
     struct task *task=calloc(1,sizeof(*task));assert(task);
@@ -1220,10 +1384,10 @@ static void test_materialized_console_permissions(void)
     assert(!console_references && !task_console_materialize_stdio(task));
     struct task_file *file=task_file_for_fd(task,0);assert(file && !file->path_ref.mount);
     struct linux_stat_abi original,changed;
-    assert(!metadata_fd_stat(task,0,&original));
+    assert(!linux_stat_from_fd(task,0,false,&original));
     assert(!syscall_permissions(NULL,task,LINUX_SYS_FCHMOD,0,0600,0,0,0));
     assert(!syscall_permissions(NULL,task,LINUX_SYS_FCHOWN,0,123,456,0,0));
-    assert(!metadata_fd_stat(task,0,&changed) && (changed.st_mode&07777)==0600 &&
+    assert(!linux_stat_from_fd(task,0,false,&changed) && (changed.st_mode&07777)==0600 &&
         changed.st_uid==123 && changed.st_gid==456);
     task->cap_effective=0;task->fsuid=789;
     assert(syscall_permissions(NULL,task,LINUX_SYS_FCHMOD,0,0666,0,0,0)==-RELIEFOS_EPERM);
@@ -1231,9 +1395,15 @@ static void test_materialized_console_permissions(void)
     file->flags|=TASK_FILE_FLAG_PATH;
     assert(syscall_permissions(NULL,task,LINUX_SYS_FCHMOD,0,0666,0,0,0)==-RELIEFOS_EBADF);
     file->flags&=~TASK_FILE_FLAG_PATH;
+    assert(!syscall_permissions(NULL,task,LINUX_SYS_FCHOWN,0,1002,3003,0,0));
+    task->user_ns=descriptor_user_namespace();task->fsuid=1002;task->fsgid=3003;
+    assert(!syscall_permissions(NULL,task,LINUX_SYS_FCHOWN,0,2,3,0,0));
+    assert(!linux_stat_from_fd(task,0,false,&changed) && changed.st_uid==1002 && changed.st_gid==3003);
+    assert(syscall_permissions(NULL,task,LINUX_SYS_FCHOWN,0,8,3,0,0)==-RELIEFOS_EINVAL);
+    user_namespace_put(task->user_ns);task->user_ns=NULL;task->fsuid=task->fsgid=0;
     assert(!syscall_permissions(NULL,task,LINUX_SYS_FCHOWN,0,original.st_uid,original.st_gid,0,0));
     assert(!syscall_permissions(NULL,task,LINUX_SYS_FCHMOD,0,original.st_mode&07777,0,0,0));
-    assert(!metadata_fd_stat(task,0,&changed) && changed.st_mode==original.st_mode &&
+    assert(!linux_stat_from_fd(task,0,false,&changed) && changed.st_mode==original.st_mode &&
         changed.st_uid==original.st_uid && changed.st_gid==original.st_gid);
     for(int fd=0;fd<3;++fd)task_discard_file_fd(task,fd);
     assert(!console_references);free(task);
@@ -1284,6 +1454,7 @@ static void test_finit_preflight_retires_other_io(void)
 /* One regular inode provider boundary around the actual namespace, DAC,
  * canonical OFD, open/truncate and stat dispatch implementations. */
 static unsigned writer_path_pins;
+static struct reliefos_permissions writer_file_permissions={0644,0,0};
 static int writer_path_lookup(void *context,const struct storage_node *parent,const char *name,struct storage_node *out)
 {
     (void)context;assert(parent->type==RELIEFOS_FS_TYPE_DIR);
@@ -1297,7 +1468,11 @@ static bool writer_path_same(void *context,const struct storage_node *one,const 
 {(void)context;return one->first_cluster==two->first_cluster && one->type==two->type;}
 static int writer_path_permissions(void *context,const struct vfs_path *path,struct reliefos_permissions *value,bool write)
 {
-    (void)context;assert(!write);*value=(struct reliefos_permissions){vfs_path_node(path)->type==RELIEFOS_FS_TYPE_DIR ? 0755 : 0644,0,0};return 0;
+    (void)context;
+    if(vfs_path_node(path)->type==RELIEFOS_FS_TYPE_DIR) {
+        assert(!write);*value=(struct reliefos_permissions){0755,0,0};
+    } else if(write)writer_file_permissions=*value;else *value=writer_file_permissions;
+    return 0;
 }
 static int writer_path_truncate(void *context,struct storage_node *node,uint64_t size)
 {(void)context;return storage_truncate_held_node(node,size);}
@@ -1315,6 +1490,149 @@ static void writer_namespace_close(struct vfs_namespace *ns,struct task *task,st
     vfs_path_put(&task->fs_paths.root);vfs_path_put(&task->fs_paths.cwd);vfs_path_put(root);
     assert(!vfs_namespace_destroy(ns) && !writer_path_pins);
 }
+
+/** @brief Resolve shared filesystem socket inodes across network scopes. */
+static void test_unix_network_namespace_path(void)
+{
+    struct task *task = descriptor_audio_task(1804);
+    struct net_namespace *first = NULL, *second = NULL;
+    assert(!net_namespace_create(NULL, &first));
+    assert(!net_namespace_create(NULL, &second));
+    descriptor_inode = (struct storage_inode_ref){.references = 1,
+        .node = {.type = RELIEFOS_FS_TYPE_SOCKET, .first_cluster = 502}};
+    struct vfs_namespace ns = {0};
+    struct vfs_path root = {0}, path = {0}, alias = {0};
+    writer_namespace_open(&ns, task, &root);
+    assert(!vfs_path_lookup(&ns, &root, &root, "module.ko", 0, &path));
+    vfs_path_get(&path, &alias);
+    struct unix_socket *socket = unix_alloc(task->pid, SOCK_DGRAM, first);
+    assert(socket);
+    socket->bound = true;
+    socket->path_len = sizeof("module.ko");
+    memcpy(socket->path, "module.ko", socket->path_len);
+    vfs_path_get(&path, &socket->bound_inode);
+    assert(unix_find_path(second, "module.ko", sizeof("module.ko"), &alias) == socket);
+    assert(unix_find_path(NULL, "renamed", sizeof("renamed"), &alias) == socket);
+    assert(!unix_find_path(second, "module.ko", sizeof("module.ko"), NULL));
+    unix_release_handle(socket->handle);
+    assert(first->references == 1 && second->references == 1);
+    vfs_path_put(&alias);
+    vfs_path_put(&path);
+    writer_namespace_close(&ns, task, &root);
+    net_namespace_put(first);
+    net_namespace_put(second);
+    sched_task_file_release(task);
+    free(task);
+    puts("PASS filesystem UNIX inode identity remains reachable across network scopes");
+}
+
+/** @brief Catch raw local chown IDs, partial mutation and changed lookup errors. */
+static void test_namespace_chown(void)
+{
+    struct task *task=calloc(1,sizeof(*task));assert(task);
+    task->limits.nofile.rlim_cur=64;task->cap_effective=UINT64_MAX;
+    task->fsuid=1002;task->fsgid=3003;task->user_ns=descriptor_user_namespace();
+    const uint32_t group=3004;assert(!task_groups_set(task,&group,1));
+    descriptor_inode=(struct storage_inode_ref){.references=1,
+        .node={.type=RELIEFOS_FS_TYPE_FILE,.flags=STORAGE_NODE_FLAG_TMPFS,.first_cluster=501}};
+    writer_file_permissions=(struct reliefos_permissions){06755,1002,3003};
+    struct vfs_namespace ns={0};struct vfs_path root={0};writer_namespace_open(&ns,task,&root);
+    uint64_t name=(uintptr_t)"/module.ko",empty=(uintptr_t)"";
+    int fd=syscall_open_object(&ns,task,LINUX_AT_FDCWD,name,LINUX_O_RDONLY,0);
+    int pathfd=syscall_open_object(&ns,task,LINUX_AT_FDCWD,name,LINUX_O_PATH,0);
+    assert(fd>=0 && pathfd>=0);
+    struct {
+        uint64_t number,a0,a1,a2,a3,a4;
+    } calls[]={
+        {LINUX_SYS_CHOWN,name,2,4,0,0},
+        {LINUX_SYS_LCHOWN,name,2,4,0,0},
+        {LINUX_SYS_FCHOWNAT,LINUX_AT_FDCWD,name,2,4,0},
+        {LINUX_SYS_FCHOWN,fd,2,4,0,0},
+        {LINUX_SYS_FCHOWNAT,pathfd,empty,2,4,LINUX_AT_EMPTY_PATH},
+    };
+    for(unsigned i=0;i<sizeof(calls)/sizeof(calls[0]);++i) {
+        writer_file_permissions=(struct reliefos_permissions){06755,1002,3003};
+        assert(!syscall_permissions(&ns,task,calls[i].number,calls[i].a0,calls[i].a1,
+            calls[i].a2,calls[i].a3,calls[i].a4));
+        assert(writer_file_permissions.uid==1002 && writer_file_permissions.gid==3004 &&
+            writer_file_permissions.mode==0755);
+        const uint32_t invalid[][2]={{8,4},{2,8},{UINT32_MAX,8},{8,UINT32_MAX}};
+        for(unsigned j=0;j<sizeof(invalid)/sizeof(invalid[0]);++j) {
+            writer_file_permissions=(struct reliefos_permissions){06755,1002,3003};
+            bool at=calls[i].number==LINUX_SYS_FCHOWNAT;
+            assert(syscall_permissions(&ns,task,calls[i].number,calls[i].a0,
+                at ? calls[i].a1 : invalid[j][0],at ? invalid[j][0] : invalid[j][1],
+                at ? invalid[j][1] : 0,calls[i].a4)==-RELIEFOS_EINVAL);
+            assert(writer_file_permissions.uid==1002 && writer_file_permissions.gid==3003 &&
+                writer_file_permissions.mode==06755);
+        }
+    }
+    assert(!syscall_permissions(&ns,task,LINUX_SYS_FCHOWN,fd,UINT32_MAX,4,0,0));
+    assert(writer_file_permissions.uid==1002 && writer_file_permissions.gid==3004);
+    assert(!syscall_permissions(&ns,task,LINUX_SYS_FCHOWN,fd,2,UINT32_MAX,0,0));
+    assert(writer_file_permissions.uid==1002 && writer_file_permissions.gid==3004);
+    assert(!syscall_permissions(&ns,task,LINUX_SYS_FCHOWN,fd,UINT32_MAX,UINT32_MAX,0,0));
+    writer_file_permissions.uid=1007;
+    assert(syscall_permissions(&ns,task,LINUX_SYS_FCHOWN,fd,2,4,0,0)==-RELIEFOS_EPERM);
+    assert(writer_file_permissions.uid==1007 && writer_file_permissions.gid==3004);
+    assert(syscall_permissions(&ns,task,LINUX_SYS_CHOWN,(uintptr_t)"/missing",8,8,0,0)==-RELIEFOS_ENOENT);
+    assert(syscall_permissions(&ns,task,LINUX_SYS_FCHOWN,-1,8,8,0,0)==-RELIEFOS_EBADF);
+    assert(syscall_permissions(&ns,task,LINUX_SYS_FCHOWN,pathfd,8,8,0,0)==-RELIEFOS_EBADF);
+    assert(!vfs_path_bind_remount(&root,MS_RDONLY));
+    for(unsigned i=0;i<sizeof(calls)/sizeof(calls[0]);++i) {
+        bool at=calls[i].number==LINUX_SYS_FCHOWNAT;
+        assert(syscall_permissions(&ns,task,calls[i].number,calls[i].a0,
+            at ? calls[i].a1 : 8,8,at ? 8 : 0,calls[i].a4)==-RELIEFOS_EROFS);
+    }
+    assert(!vfs_path_bind_remount(&root,0));
+    struct task_file *anonymous;int anonymous_fd=task_allocate_fd(task,3,&anonymous);assert(anonymous_fd>=0);
+    assert(syscall_permissions(&ns,task,LINUX_SYS_FCHOWN,anonymous_fd,8,8,0,0)==-RELIEFOS_EOPNOTSUPP);
+    task_discard_file_fd(task,anonymous_fd);task_discard_file_fd(task,pathfd);task_discard_file_fd(task,fd);
+    writer_namespace_close(&ns,task,&root);writer_file_permissions=(struct reliefos_permissions){0644,0,0};
+
+    descriptor_pty_permissions_enabled=true;task->pty_id=1;
+    descriptor_pty_permissions=(struct reliefos_permissions){0600,1002,3003};
+    sched_task_fds(task)->closed_stdio_mask=0;
+    assert(!syscall_permissions(NULL,task,LINUX_SYS_FCHOWN,0,2,4,0,0));
+    assert(descriptor_pty_permissions.uid==1002 && descriptor_pty_permissions.gid==3004);
+    assert(syscall_permissions(NULL,task,LINUX_SYS_FCHOWN,0,8,4,0,0)==-RELIEFOS_EINVAL);
+    assert(descriptor_pty_permissions.uid==1002 && descriptor_pty_permissions.gid==3004);
+    descriptor_pty_permissions_enabled=false;task->pty_id=0;
+    task_groups_put(task->groups);user_namespace_put(task->user_ns);
+    sched_task_file_release(task);free(task);
+    puts("PASS namespace chown: paths, held/O_PATH FDs, terminal ownership, sentinels, atomic rejection and lookup precedence");
+}
+
+/** @brief Let a caller detect O_PATH via F_GETFL without admitting I/O. */
+static void test_path_status_flags(void)
+{
+    struct task *task=calloc(1,sizeof(*task));assert(task);
+    task->limits.nofile.rlim_cur=64;descriptor_dispatch_task=task;
+    struct vfs_namespace ns={0};struct vfs_path root={0};
+    writer_namespace_open(&ns,task,&root);
+    const uint32_t status=LINUX_O_PATH|LINUX_O_DIRECTORY|LINUX_O_NOFOLLOW;
+    const uint32_t input=status|LINUX_O_CLOEXEC|LINUX_O_RDWR|LINUX_O_TRUNC|LINUX_O_NONBLOCK;
+    int fd=syscall_open_object(&ns,task,LINUX_AT_FDCWD,(uintptr_t)"/",input,0);
+    assert(fd>=0 && (task_file_for_fd(task,fd)->flags&TASK_FILE_FLAG_PATH));
+    assert(syscall_legacy_descriptors(LINUX_SYS_FCNTL,fd,LINUX_F_GETFL,0,0,0,0)==status);
+    assert(syscall_legacy_descriptors(LINUX_SYS_FCNTL,fd,LINUX_F_GETFD,0,0,0,0)==LINUX_FD_CLOEXEC);
+    int alias=syscall_legacy_descriptors(LINUX_SYS_FCNTL,fd,LINUX_F_DUPFD,0,0,0,0);
+    assert(alias>=0 && alias!=fd && !task_fd_descriptor_flags(task,alias));
+    task_discard_file_fd(task,fd);
+    assert(syscall_legacy_descriptors(LINUX_SYS_FCNTL,alias,LINUX_F_GETFL,0,0,0,0)==status);
+    assert(syscall_legacy_descriptors(LINUX_SYS_FCNTL,alias,LINUX_F_SETFL,LINUX_O_NONBLOCK,0,0,0)==-EBADF);
+    assert(syscall_ioctl_resolve_fd(task,alias)==-EBADF);
+    task_discard_file_fd(task,alias);
+
+    fd=syscall_open_object(&ns,task,LINUX_AT_FDCWD,(uintptr_t)"/",LINUX_O_PATH,0);
+    assert(fd>=0 && !task_fd_descriptor_flags(task,fd));
+    assert(syscall_legacy_descriptors(LINUX_SYS_FCNTL,fd,LINUX_F_GETFL,0,0,0,0)==LINUX_O_PATH);
+    task_discard_file_fd(task,fd);
+    writer_namespace_close(&ns,task,&root);
+    sched_task_file_release(task);descriptor_dispatch_task=NULL;free(task);
+    puts("PASS O_PATH status is observable via F_GETFL, survives dup, and denies F_SETFL/ioctl");
+}
+
 static void test_regular_inode_writer_ofd_lifetime(void)
 {
     struct task *task=calloc(1,sizeof(*task));assert(task);
@@ -1593,6 +1911,379 @@ static void test_flock_promotion(void)
     puts("PASS flock owner promotion: exclusive/shared, ENOMEM rollback and final close");
 }
 
+/** @brief Exercise device-node flock admission and console OFD lifetime through real descriptors. */
+static void test_console_flock(void)
+{
+    const uint32_t access_modes[] = {RELIEFOS_O_RDONLY, RELIEFOS_O_WRONLY, RELIEFOS_O_RDWR};
+    const struct storage_node console = {
+        .type = RELIEFOS_FS_TYPE_DEVICE,
+        .flags = STORAGE_NODE_FLAG_DEV_NODE,
+        .first_cluster = STORAGE_DEV_KIND_CONSOLE,
+        .volume_id = STORAGE_VOLUME_ROOT,
+    };
+    struct storage_node null_device = console;
+    null_device.first_cluster = STORAGE_DEV_KIND_NULL;
+
+    for (unsigned i = 0; i < sizeof(access_modes) / sizeof(access_modes[0]); ++i) {
+        struct task *task = calloc(1, sizeof(*task));
+        assert(task);
+        task->limits.nofile.rlim_cur = 64;
+        descriptor_dispatch_task = task;
+        int owner = alloc_task_fd(task, &console,
+            TASK_FILE_FLAG_DEV_NODE | access_modes[i] | LINUX_O_NOCTTY, "/dev/console");
+        int contender = alloc_task_fd(task, &console,
+            TASK_FILE_FLAG_DEV_NODE | RELIEFOS_O_RDONLY, "/dev/console");
+        int independent = alloc_task_fd(task, &null_device,
+            TASK_FILE_FLAG_DEV_NODE | TASK_FILE_FLAG_DEV_NULL | RELIEFOS_O_RDONLY, "/dev/null");
+        int path_only = alloc_task_fd(task, &console,
+            TASK_FILE_FLAG_DEV_NODE | TASK_FILE_FLAG_PATH, "/dev/console");
+        int anonymous = syscall_eventfd_create(0, 0);
+        assert(owner >= 0 && contender >= 0 && independent >= 0 && path_only >= 0 &&
+               anonymous >= 0);
+        assert(syscall_flock(anonymous, RELIEFOS_FLOCK_EX | RELIEFOS_FLOCK_NB) == -RELIEFOS_EBADF);
+
+        int64_t result = syscall_legacy_descriptors(LINUX_SYS_FLOCK, owner,
+            RELIEFOS_FLOCK_EX, 0, 0, 0, 0);
+        if (result != 0)
+            fprintf(stderr, "FAIL console flock access=%u returned %lld, expected 0\n",
+                    access_modes[i], (long long)result);
+        assert(result == 0);
+        assert(syscall_flock(contender, RELIEFOS_FLOCK_EX | RELIEFOS_FLOCK_NB) == -RELIEFOS_EWOULDBLOCK);
+        assert(syscall_flock(contender, RELIEFOS_FLOCK_SH | RELIEFOS_FLOCK_NB) == -RELIEFOS_EWOULDBLOCK);
+        assert(syscall_flock(independent, RELIEFOS_FLOCK_EX | RELIEFOS_FLOCK_NB) == 0);
+        assert(syscall_flock(path_only, RELIEFOS_FLOCK_EX | RELIEFOS_FLOCK_NB) == -RELIEFOS_EBADF);
+        assert(syscall_flock(path_only, RELIEFOS_FLOCK_SH | RELIEFOS_FLOCK_NB) == -RELIEFOS_EBADF);
+        assert(syscall_flock(path_only, RELIEFOS_FLOCK_UN) == -RELIEFOS_EBADF);
+        assert(syscall_flock(UINT32_MAX, RELIEFOS_FLOCK_EX | RELIEFOS_FLOCK_NB) == -RELIEFOS_EBADF);
+
+        int duplicate = task_duplicate_file_fd(task, owner, 0, 0);
+        assert(duplicate >= 0);
+        task_discard_file_fd(task, owner);
+        assert(syscall_flock(contender, RELIEFOS_FLOCK_EX | RELIEFOS_FLOCK_NB) == -RELIEFOS_EWOULDBLOCK);
+        assert(syscall_flock(duplicate, RELIEFOS_FLOCK_UN) == 0);
+        assert(syscall_flock(contender, RELIEFOS_FLOCK_SH | RELIEFOS_FLOCK_NB) == 0);
+        assert(syscall_flock(duplicate, RELIEFOS_FLOCK_SH | RELIEFOS_FLOCK_NB) == 0);
+        task_discard_file_fd(task, duplicate);
+        assert(syscall_flock(contender, RELIEFOS_FLOCK_EX | RELIEFOS_FLOCK_NB) == 0);
+        task_discard_file_fd(task, contender);
+        int reopened = alloc_task_fd(task, &console,
+            TASK_FILE_FLAG_DEV_NODE | RELIEFOS_O_RDONLY, "/dev/console");
+        assert(reopened >= 0);
+        assert(syscall_flock(reopened, RELIEFOS_FLOCK_EX | RELIEFOS_FLOCK_NB) == 0);
+
+        descriptor_dispatch_task = NULL;
+        syscall_release_task_files(task);
+        free(task);
+        assert(console_references == 0);
+    }
+    puts("PASS console flock: read/write access, independent opens/devices, shared locks, dup/final close and O_PATH/anonymous EBADF");
+}
+
+/** @brief Expose two console-device inodes and one alias in a fixture filesystem. */
+static int flock_device_lookup(void *context, const struct storage_node *parent,
+                               const char *name, struct storage_node *out)
+{
+    (void)context;
+    assert(parent->type == RELIEFOS_FS_TYPE_DIR);
+    if (strcmp(name, "console") && strcmp(name, "alias") && strcmp(name, "other"))
+        return -ENOENT;
+    *out = (struct storage_node){
+        .type = RELIEFOS_FS_TYPE_DEVICE,
+        .flags = STORAGE_NODE_FLAG_DEV_NODE | STORAGE_NODE_FLAG_RDEV,
+        .first_cluster = strcmp(name, "other") ? 71 : 72,
+    };
+    return 0;
+}
+
+/** @brief Keep device locks on actual inodes across aliases and distinct mounts. */
+static void test_device_flock_identity(void)
+{
+    static const struct vfs_backend_ops ops = {
+        .lookup = flock_device_lookup, .retain = writer_path_retain,
+        .release = writer_path_release, .same_node = writer_path_same,
+    };
+    struct storage_node root_node = {.type = RELIEFOS_FS_TYPE_DIR, .first_cluster = 1};
+    struct storage_node console = {
+        .type = RELIEFOS_FS_TYPE_DEVICE, .flags = STORAGE_NODE_FLAG_DEV_NODE,
+        .first_cluster = STORAGE_DEV_KIND_CONSOLE, .volume_id = STORAGE_VOLUME_ROOT,
+    };
+    int contexts[2] = {0};
+    struct vfs_mount *mounts[3] = {0};
+    struct vfs_path roots[3] = {0};
+    assert(!vfs_mount_new(&ops, &contexts[0], NULL, &root_node, &mounts[0]));
+    assert(!vfs_mount_detached_root(mounts[0], &roots[0]));
+    assert(!vfs_mount_clone_root(&roots[0], &mounts[1]));
+    assert(!vfs_mount_detached_root(mounts[1], &roots[1]));
+    assert(!vfs_mount_new(&ops, &contexts[1], NULL, &root_node, &mounts[2]));
+    assert(!vfs_mount_detached_root(mounts[2], &roots[2]));
+    struct task *task = calloc(1, sizeof(*task));
+    assert(task);
+    task->limits.nofile.rlim_cur = 64;
+    descriptor_dispatch_task = task;
+    const char *names[] = {"console", "alias", "other", "console", "console"};
+    const unsigned mount_indices[] = {0, 0, 0, 1, 2};
+    int fds[5];
+    for (unsigned i = 0; i < 5; ++i) {
+        struct vfs_path path = {0};
+        assert(!vfs_path_lookup_child(&roots[mount_indices[i]], names[i], &path));
+        fds[i] = alloc_task_fd(task, &console, TASK_FILE_FLAG_DEV_NODE | RELIEFOS_O_RDWR,
+                              "/diagnostic-console");
+        assert(fds[i] >= 0);
+        task_file_bind_path(task_file_for_fd(task, fds[i]), &path);
+        vfs_path_put(&path);
+    }
+    assert(!syscall_flock(fds[0], RELIEFOS_FLOCK_EX | RELIEFOS_FLOCK_NB));
+    assert(syscall_flock(fds[1], RELIEFOS_FLOCK_EX | RELIEFOS_FLOCK_NB) == -EWOULDBLOCK);
+    assert(syscall_flock(fds[3], RELIEFOS_FLOCK_EX | RELIEFOS_FLOCK_NB) == -EWOULDBLOCK);
+    assert(!syscall_flock(fds[2], RELIEFOS_FLOCK_EX | RELIEFOS_FLOCK_NB));
+    assert(!syscall_flock(fds[4], RELIEFOS_FLOCK_EX | RELIEFOS_FLOCK_NB));
+    task_discard_file_fd(task, fds[0]);
+    assert(!syscall_flock(fds[1], RELIEFOS_FLOCK_SH | RELIEFOS_FLOCK_NB));
+    assert(syscall_flock(fds[3], RELIEFOS_FLOCK_EX | RELIEFOS_FLOCK_NB) == -EWOULDBLOCK);
+    task_discard_file_fd(task, fds[1]);
+    assert(!syscall_flock(fds[3], RELIEFOS_FLOCK_EX | RELIEFOS_FLOCK_NB));
+    syscall_release_task_files(task);
+    descriptor_dispatch_task = NULL;
+    free(task);
+    for (unsigned i = 3; i > 0; --i) {
+        vfs_path_put(&roots[i - 1]);
+        vfs_mount_put(mounts[i - 1]);
+    }
+    assert(!console_references && !writer_path_pins);
+    puts("PASS device flock identity: inode aliases, bind identity, separate mknod and filesystem instances");
+}
+
+struct descriptor_record_lock {
+    int16_t type, whence;
+    int32_t padding;
+    int64_t start, length;
+    int32_t pid, trailing_padding;
+};
+
+/** @brief Socket identity must admit POSIX/OFD locks and survive descriptor reuse. */
+static void test_socket_record_locks(void)
+{
+    extern struct task *current_task[];
+    const unsigned commands[] = {LINUX_F_SETLKW, LINUX_F_OFD_SETLKW};
+    for (unsigned mode = 0; mode < 2; ++mode) {
+        struct task *parent = calloc(1, sizeof(*parent));
+        struct task *child = calloc(1, sizeof(*child));
+        assert(parent && child);
+        parent->pid = parent->tgid = 1390;
+        child->pid = child->tgid = 1391;
+        parent->limits.nofile.rlim_cur = child->limits.nofile.rlim_cur = 32;
+        /* Scalar socket descriptors isolate locking from transport protocols. */
+        const uint64_t identities[] = {0x100000010000002aULL, 0x100000010000002aULL,
+                                     0x100000020000002aULL, 0x100000010000002bULL};
+        for (unsigned i = 0; i < 4; ++i) {
+            struct task_file *file;
+            assert(task_allocate_fd(parent, 3, &file) == (int)i + 3);
+            file->flags = TASK_FILE_FLAG_SOCKET | RELIEFOS_O_RDWR;
+            file->socket_ino = identities[i];
+            file->node.type = RELIEFOS_FS_TYPE_SOCKET;
+        }
+        current_task[0] = descriptor_dispatch_task = parent;
+        struct descriptor_record_lock lock = {.type = LINUX_F_WRLCK, .length = 1};
+        int64_t result = syscall_legacy_descriptors(LINUX_SYS_FCNTL, 3, commands[mode],
+                                                   (uintptr_t)&lock, 0, 0, 0);
+        if (result)
+            fprintf(stderr, "FAIL socket fcntl command=%u returned %lld, expected 0\n",
+                    commands[mode], (long long)result);
+        assert(result == 0);
+        /* Socket SEEK_END is based on zero and must avoid storage refresh. */
+        lock.whence = 2;
+        assert(!syscall_record_lock(3, commands[mode], (uintptr_t)&lock));
+        lock.whence = 0;
+        int alias = task_duplicate_file_fd(parent, 3, 7, 0);
+        assert(alias == 7);
+        child->fd_table = parent->fd_table;
+        child->fd_table.lock_owner = 0;
+        assert(!syscall_clone_task_files(parent, child));
+        current_task[0] = descriptor_dispatch_task = child;
+        const unsigned set = mode ? LINUX_F_OFD_SETLK : LINUX_F_SETLK;
+        assert(syscall_record_lock(4, set, (uintptr_t)&lock) == -RELIEFOS_EAGAIN);
+        struct descriptor_record_lock query = lock;
+        assert(!syscall_record_lock(4, mode ? LINUX_F_OFD_GETLK : LINUX_F_GETLK,
+                                    (uintptr_t)&query));
+        assert(query.type == LINUX_F_WRLCK && query.pid == (mode ? -1 : 1390));
+        assert(!syscall_record_lock(5, set, (uintptr_t)&lock));
+        assert(!syscall_record_lock(6, set, (uintptr_t)&lock));
+        struct task_file *path;
+        assert(task_allocate_fd(child, 8, &path) == 8);
+        path->flags = TASK_FILE_FLAG_SOCKET | TASK_FILE_FLAG_PATH | RELIEFOS_O_RDWR;
+        path->socket_ino = identities[0];
+        path->node.type = RELIEFOS_FS_TYPE_SOCKET;
+        assert(syscall_record_lock(8, set, (uintptr_t)&lock) == -RELIEFOS_EBADF);
+        task_discard_file_fd(child, 8);
+        current_task[0] = descriptor_dispatch_task = parent;
+        /* POSIX close drops this task's lock even while another alias remains. */
+        task_discard_file_fd(parent, alias);
+        current_task[0] = descriptor_dispatch_task = child;
+        assert(syscall_record_lock(4, set, (uintptr_t)&lock) ==
+               (mode ? -RELIEFOS_EAGAIN : 0));
+        if (!mode) {
+            lock.type = LINUX_F_UNLCK;
+            assert(!syscall_record_lock(4, set, (uintptr_t)&lock));
+            lock.type = LINUX_F_WRLCK;
+        }
+        current_task[0] = descriptor_dispatch_task = parent;
+        task_discard_file_fd(parent, 3);
+        struct task_file *reused;
+        assert(task_allocate_fd(parent, 3, &reused) == 3);
+        reused->flags = TASK_FILE_FLAG_SOCKET | RELIEFOS_O_RDWR;
+        reused->socket_ino = 0x100000030000002aULL;
+        reused->node.type = RELIEFOS_FS_TYPE_SOCKET;
+        assert(!syscall_record_lock(3, set, (uintptr_t)&lock));
+        task_discard_file_fd(parent, 3);
+        current_task[0] = descriptor_dispatch_task = child;
+        if (mode) {
+            assert(syscall_record_lock(4, set, (uintptr_t)&lock) == -RELIEFOS_EAGAIN);
+            task_discard_file_fd(child, 3);
+            assert(syscall_record_lock(4, set, (uintptr_t)&lock) == -RELIEFOS_EAGAIN);
+            task_discard_file_fd(child, alias);
+        }
+        assert(!syscall_record_lock(4, set, (uintptr_t)&lock));
+        clear_task_files(parent);
+        clear_task_files(child);
+        sched_task_file_release(parent);
+        sched_task_file_release(child);
+        current_task[0] = descriptor_dispatch_task = NULL;
+        free(parent);
+        free(child);
+    }
+    puts("PASS socket record locks: POSIX/OFD, full inode identity, task conflict, dup/fork/close, O_PATH and FD reuse");
+}
+
+/** @brief Exercise OFD locks through actual fcntl, dup/fork and final cleanup. */
+static void test_ofd_record_lock_lifetime(void)
+{
+    extern struct task *current_task[];
+    struct task *parent = calloc(1, sizeof(*parent)), *child = calloc(1, sizeof(*child));
+    assert(parent && child);
+    parent->pid = parent->tgid = 1388;
+    child->pid = child->tgid = 1389;
+    parent->limits.nofile.rlim_cur = child->limits.nofile.rlim_cur = 32;
+    descriptor_dispatch_task = parent;
+    current_task[0] = parent;
+    struct task_file *source, *observer;
+    int fd = task_allocate_fd(parent, 3, &source);
+    int other = task_allocate_fd(parent, 3, &observer);
+    assert(fd == 3 && other == 4);
+    source->flags = observer->flags = RELIEFOS_O_RDWR;
+    source->node = observer->node = (struct storage_node){
+        .type = RELIEFOS_FS_TYPE_FILE, .volume_id = 1, .first_cluster = 8801};
+    struct descriptor_record_lock lock = {.type = LINUX_F_WRLCK, .start = 10, .length = 20};
+    assert(!syscall_legacy_descriptors(LINUX_SYS_FCNTL, fd, LINUX_F_OFD_SETLK,
+                                     (uintptr_t)&lock, 0, 0, 0));
+    fail_allocation = 1;
+    assert(task_duplicate_file_fd(parent, fd, 5, 0) == -RELIEFOS_ENOMEM);
+    fail_allocation = 0;
+    assert(!source->description && source->record_lock_owner);
+    int alias = task_duplicate_file_fd(parent, fd, 5, 0);
+    assert(alias == 5 && source->description);
+    struct task_file *held = task_file_get(source);
+    assert(held && held->record_lock_owner);
+    child->fd_table = parent->fd_table;
+    assert(!syscall_clone_task_files(parent, child));
+    assert(!syscall_legacy_descriptors(LINUX_SYS_CLOSE, fd, 0, 0, 0, 0, 0));
+    assert(task_allocate_fd(parent, 3, &source) == fd);
+    source->flags = RELIEFOS_O_RDWR;
+    source->node = observer->node;
+    ++source->node.first_cluster;
+    assert(!syscall_legacy_descriptors(LINUX_SYS_CLOSE, fd, 0, 0, 0, 0, 0));
+    assert(!syscall_legacy_descriptors(LINUX_SYS_FCNTL, alias, LINUX_F_OFD_SETLK,
+                                     (uintptr_t)&lock, 0, 0, 0));
+
+    descriptor_dispatch_sleep_count = 0;
+    struct trap_frame frame = {.rax = LINUX_SYS_FCNTL, .rdi = other,
+        .rsi = (1ULL << 32) | LINUX_F_OFD_SETLK, .rdx = (uintptr_t)&lock,
+        .rip = 0x7002, .rsp = 0x8000};
+    syscall_dispatch_frame(&frame);
+    assert((int64_t)frame.rax == -RELIEFOS_EAGAIN && frame.rip == 0x7002);
+    assert(!parent->syscall_file && !parent->restart_syscall && !descriptor_dispatch_sleep_count);
+    assert(!syscall_legacy_descriptors(LINUX_SYS_CLOSE, alias, 0, 0, 0, 0, 0));
+    clear_task_files(child);
+    assert(!syscall_legacy_descriptors(LINUX_SYS_FCNTL, other, LINUX_F_OFD_GETLK,
+                                     (uintptr_t)&lock, 0, 0, 0));
+    assert(lock.type == LINUX_F_WRLCK && lock.pid == -1);
+    task_file_put(held);
+    lock.pid = 0;
+    assert(!syscall_legacy_descriptors(LINUX_SYS_FCNTL, other, LINUX_F_OFD_GETLK,
+                                     (uintptr_t)&lock, 0, 0, 0));
+    assert(lock.type == LINUX_F_UNLCK);
+    clear_task_files(parent);
+    sched_task_file_release(parent);
+    sched_task_file_release(child);
+    current_task[0] = descriptor_dispatch_task = NULL;
+    free(parent);
+    free(child);
+    puts("PASS OFD lock lifetime: inline promotion, dup/fork, unrelated close, FD reuse, retained reference, final release and nonblocking fcntl frame");
+}
+
+/** @brief Keep a blocked lock operation on its original OFD across fd reuse. */
+static void test_record_lock_retry_description(void)
+{
+    extern struct task *current_task[];
+    struct task *owner = calloc(1, sizeof(*owner)), *waiter = calloc(1, sizeof(*waiter));
+    assert(owner && waiter);
+    owner->pid = owner->tgid = 1386;
+    waiter->pid = waiter->tgid = 1387;
+    owner->limits.nofile.rlim_cur = waiter->limits.nofile.rlim_cur = 32;
+    struct task_file *source, *waiting;
+    assert(task_allocate_fd(owner, 3, &source) == 3);
+    assert(task_allocate_fd(waiter, 3, &waiting) == 3);
+    source->flags = waiting->flags = RELIEFOS_O_RDWR;
+    source->node = waiting->node = (struct storage_node){
+        .type = RELIEFOS_FS_TYPE_FILE, .volume_id = 1, .first_cluster = 8802};
+    fail_allocation = 1;
+    assert(!task_begin_syscall_io(waiter, LINUX_SYS_FCNTL, 3, LINUX_F_GETFD));
+    assert(!waiter->syscall_file);
+    assert(task_begin_syscall_io(waiter, LINUX_SYS_FCNTL, 3, LINUX_F_OFD_SETLKW) == -RELIEFOS_ENOMEM);
+    assert(!waiter->syscall_file && !waiting->description);
+    fail_allocation = 0;
+    const unsigned commands[] = {LINUX_F_GETLK, LINUX_F_SETLK, LINUX_F_SETLKW,
+        LINUX_F_OFD_GETLK, LINUX_F_OFD_SETLK, LINUX_F_OFD_SETLKW};
+    for (unsigned i = 0; i < sizeof(commands) / sizeof(commands[0]); ++i) {
+        assert(!task_begin_syscall_io(waiter, LINUX_SYS_FCNTL, 3, commands[i]));
+        assert(waiter->syscall_file == task_file_for_fd(waiter, 3));
+        task_release_syscall_file(waiter);
+    }
+    struct descriptor_record_lock lock = {.type = LINUX_F_WRLCK, .length = 1};
+    current_task[0] = descriptor_dispatch_task = owner;
+    assert(!syscall_record_lock(3, LINUX_F_OFD_SETLK, (uintptr_t)&lock));
+    current_task[0] = descriptor_dispatch_task = waiter;
+    assert(!task_begin_syscall_io(waiter, LINUX_SYS_FCNTL, 3, LINUX_F_OFD_SETLKW));
+    assert(syscall_record_lock(3, LINUX_F_OFD_SETLKW, (uintptr_t)&lock) == KERNEL_SYSCALL_BLOCKED);
+    struct task_file *held = waiter->syscall_file;
+    assert(waiter->waiting_queue);
+    assert(!syscall_legacy_descriptors(LINUX_SYS_CLOSE, 3, 0, 0, 0, 0, 0));
+    assert(task_allocate_fd(waiter, 3, &waiting) == 3);
+    waiting->flags = RELIEFOS_O_RDWR;
+    waiting->node = source->node;
+    ++waiting->node.first_cluster;
+    current_task[0] = descriptor_dispatch_task = owner;
+    lock.type = LINUX_F_UNLCK;
+    assert(!syscall_record_lock(3, LINUX_F_OFD_SETLK, (uintptr_t)&lock));
+    current_task[0] = descriptor_dispatch_task = waiter;
+    lock.type = LINUX_F_WRLCK;
+    assert(!task_begin_syscall_io(waiter, LINUX_SYS_FCNTL, 3, LINUX_F_OFD_SETLKW));
+    assert(task_file_for_io(waiter, 3) == held && held->node.first_cluster == 8802);
+    assert(!syscall_record_lock(3, LINUX_F_OFD_SETLKW, (uintptr_t)&lock));
+    assert(!waiter->waiting_queue && !waiting->record_lock_owner);
+    current_task[0] = descriptor_dispatch_task = owner;
+    assert(syscall_record_lock(3, LINUX_F_OFD_SETLK, (uintptr_t)&lock) == -RELIEFOS_EAGAIN);
+    task_release_syscall_file(waiter);
+    assert(!syscall_record_lock(3, LINUX_F_OFD_SETLK, (uintptr_t)&lock));
+    clear_task_files(owner);
+    clear_task_files(waiter);
+    sched_task_file_release(owner);
+    sched_task_file_release(waiter);
+    current_task[0] = descriptor_dispatch_task = NULL;
+    free(owner);
+    free(waiter);
+    puts("PASS record-lock admission: six commands, OOM rollback, GETFD, blocked close/reuse and final pinned release");
+}
+
 static void test_pty_descriptions(void)
 {
     struct task *parent = calloc(1, sizeof(*parent)), *child = calloc(1, sizeof(*child));
@@ -1805,6 +2496,7 @@ static void test_epoll_open_file_description_lifetime(void)
     assert(epfd == 4);
     target->flags = TASK_FILE_FLAG_EPOLL | RELIEFOS_O_RDWR;
     target->aux = (uint64_t)(uintptr_t)epoll;
+    assert(syscall_legacy_descriptors(LINUX_SYS_FCNTL,epfd,LINUX_F_GETFL,0,0,0,0)==LINUX_O_RDWR);
     int duplicate = task_duplicate_file_fd(task, original, 5, 0);
     assert(duplicate == 5 && task_file_for_fd(task, duplicate) == task_file_for_fd(task, original));
 
@@ -2977,6 +3669,9 @@ static void test_proc_ofd_lifetime(void)
 
 int main(void)
 {
+    test_socket_record_locks();
+    test_ofd_record_lock_lifetime();
+    test_record_lock_retry_description();
     test_proc_ofd_lifetime();
     assert(!audio_character_init());
     assert(!drm_character_init());
@@ -2997,12 +3692,16 @@ int main(void)
     test_mmap_retry_description();
     test_standard_character_stat();
     test_materialized_console_permissions();
+    test_namespace_chown();
     test_finit_preflight_before_allocation();
     test_finit_preflight_retires_other_io();
     test_regular_inode_writer_ofd_lifetime();
+    test_path_status_flags();
     test_nonblocking_drm_read_dispatch();
     test_audio_write_batch();
     kernel_objects_init();
+    test_unix_network_namespace();
+    test_unix_network_namespace_path();
     test_unix_socket_registry_growth();
     test_unix_listener_backlog_boundaries();
     test_unix_listener_backlog_growth();
@@ -3042,6 +3741,8 @@ int main(void)
     assert(device_stat.st_mode == 0020660 && device_stat.st_rdev == 1);
     puts("PASS stat pipe endpoints report FIFO; character devices remain unchanged");
     test_flock_promotion();
+    test_console_flock();
+    test_device_flock_identity();
     test_epoll_open_file_description_lifetime();
     test_epoll_eventfd_dup_readiness();
     test_epoll_clone_description_lifetime();

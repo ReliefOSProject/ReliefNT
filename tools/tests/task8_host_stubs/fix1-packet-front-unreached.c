@@ -17,8 +17,6 @@ __attribute__((noreturn)) void kernel_object_remove(void) { __builtin_trap(); }
 /** @brief Trap an unrelated branch. */
 __attribute__((noreturn)) void kernel_objects(void) { __builtin_trap(); }
 /** @brief Trap an unrelated branch. */
-__attribute__((noreturn)) void kernel_poll_readiness_notify(void) { __builtin_trap(); }
-/** @brief Trap an unrelated branch. */
 __attribute__((noreturn)) void kernel_wait_queue_add(void) { __builtin_trap(); }
 /** @brief Trap an unrelated branch. */
 __attribute__((noreturn)) void kernel_wait_queue_init(void) { __builtin_trap(); }
@@ -102,3 +100,19 @@ __attribute__((noreturn)) void task_pty_release_entry(void) { __builtin_trap(); 
 __attribute__((noreturn)) void task_udp_send(void) { __builtin_trap(); }
 /** @brief Trap an unrelated branch. */
 __attribute__((noreturn)) void vfs_system_namespace(void) { __builtin_trap(); }
+
+#define UNREACHED(name) __attribute__((noreturn)) void name(void) { __builtin_trap(); }
+UNREACHED(clear_task_file)
+UNREACHED(proc_account_file)
+UNREACHED(syscall_netlink)
+UNREACHED(task_netlink_cancel_wait)
+UNREACHED(task_netlink_passcred)
+UNREACHED(task_netlink_pktinfo)
+UNREACHED(task_netlink_recv)
+UNREACHED(task_netlink_recv_staged)
+UNREACHED(task_netlink_send)
+UNREACHED(task_udp_address_size)
+UNREACHED(task_udp_recv_ex)
+UNREACHED(task_udp_send_ex)
+UNREACHED(task_udp_namespace)
+UNREACHED(net_interface_get_config)

@@ -30,9 +30,11 @@ static unsigned console_calls_while_locked;
 static char console_log_buffer[4096];
 static size_t console_log_len;
 
-uint32_t smp_current_cpu(void) { return 0; }
-uint32_t smp_cpu_count(void) { return 1; }
-bool smp_cpu_online(uint32_t cpu) { return cpu == 0; }
+static uint32_t fixture_current_cpu;
+static uint32_t fixture_online_cpus = 1;
+uint32_t smp_current_cpu(void) { return fixture_current_cpu; }
+uint32_t smp_cpu_count(void) { return fixture_online_cpus; }
+bool smp_cpu_online(uint32_t cpu) { return cpu < fixture_online_cpus; }
 uint64_t paging_kernel_cr3(void) { return 0x1000; }
 void paging_load_cr3(uint64_t cr3) { assert(cr3 == 0x1000); }
 uint64_t time_uptime_us(void) { return 0; }
@@ -128,7 +130,9 @@ void device_mapping_put(struct device_mapping *mapping)
 void task_file_put(struct task_file *description)
 { (void)description; abort(); }
 int storage_inode_put(struct storage_inode_ref *reference) { (void)reference; return 0; }
+#ifndef RELIEFNT_FIXTURE_REAL_GROUPS
 void task_groups_release(struct task *task) { (void)task; }
+#endif
 __attribute__((noreturn)) void bugcheck_panic(const char *message)
 {
     (void)message;
@@ -303,7 +307,8 @@ static void check_retired_thread_usage(void)
     struct task_identity *identity;
     uint64_t ino;
     sched_task_identity_bind(leader, sched_task_identity_prepare());
-    assert(sched_task_pidfd_get(leader, &identity, &ino) == 0);
+    identity = leader->identity_token;
+    assert(sched_task_pidfd_get(identity, &ino) == 0);
     struct linux_rusage before, after;
     assert(sched_wait_identity(parent->pid, identity, LINUX_WEXITED | LINUX_WNOWAIT,
                                NULL, &before) == leader->pid);

@@ -73,7 +73,9 @@ struct e1k_device {
     volatile struct e1k_tx_descriptor *tx;
     uint8_t *rx_data, *tx_data;
     unsigned rx_next, tx_next, tx_clean;
-    struct kernel_spinlock rx_lock, tx_lock;
+    uint64_t carrier_tick;
+    bool carrier_valid, carrier_up;
+    struct kernel_spinlock rx_lock, tx_lock, carrier_lock;
 };
 
 /** @brief Read one aligned device register through the owned UC mapping.

@@ -68,6 +68,7 @@ int64_t syscall_openat2(uint64_t dirfd, uint64_t pathname,
  * across metadata waits, including a directory renamed while the call waits.
  * No diagnostic name replay or graph/module lock spans provider I/O; times
  * are rounded to the existing backend's whole-second timestamp resolution.
+ * CAP_FOWNER is checked in the initial user namespace.
  */
 int64_t syscall_update_path_times(struct task *task, int32_t dirfd, uint64_t path_ptr,
                                          const struct linux_timespec times[2], uint32_t flags,
@@ -82,15 +83,15 @@ int64_t syscall_update_path_times(struct task *task, int32_t dirfd, uint64_t pat
         if (flags) return -RELIEFOS_EINVAL;
         struct task_file *file = task_file_for_io(task, dirfd);
         if (!file || (file->flags & TASK_FILE_FLAG_PATH)) return -RELIEFOS_EBADF;
-        ret=resolve_kernel_object_at_flags(vfs_system_namespace(),task,dirfd,"",true,false,0,&found);
+        ret=resolve_kernel_object_at_flags(task_lookup_namespace(task), task,dirfd,"",true,false,0,&found);
     } else {
-        ret=resolve_user_object_at_flags(vfs_system_namespace(),task,dirfd,path_ptr,
+        ret=resolve_user_object_at_flags(task_lookup_namespace(task), task,dirfd,path_ptr,
             (flags&LINUX_AT_EMPTY_PATH)!=0,false,flags&LINUX_AT_SYMLINK_NOFOLLOW ? 0 : VFS_LOOKUP_FOLLOW,&found);
     }
     if (ret < 0) return ret;
     struct reliefos_permissions perms;
     ret = vfs_path_permissions(&found.path,&perms,false);
-    if (!ret && task && task->fsuid != perms.uid && !(task->cap_effective&(1ULL<<CAP_FOWNER))) {
+    if (!ret && task && task->fsuid != perms.uid && !(task_initial_capabilities(task)&(1ULL<<CAP_FOWNER))) {
         bool explicit_time = false;
         if (times_supplied) {
             explicit_time = (times[0].tv_nsec != 1073741823 && times[0].tv_nsec != 1073741822) ||

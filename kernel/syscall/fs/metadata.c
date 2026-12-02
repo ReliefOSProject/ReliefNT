@@ -1,6 +1,15 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "../internal.h"
 #include <reliefnt/swap.h>
+#include <reliefnt/user_namespace.h>
+
+/* Retain attachment metadata alongside the completed inode snapshot while
+ * preparing user output. These values are not collected again on copyout retry. */
+struct metadata_stat_result {
+    struct linux_stat_abi stat;
+    uint64_t mount_id;
+    bool mount_root;
+};
 
 /** @brief Borrow this operation's private, cancellation-owned result slot.
  * @param task Matching syscall owner. @param kind Expected result class.
@@ -123,14 +132,14 @@ static int metadata_fd_statfs(struct task *task,int fd,struct linux_statfs_abi *
  * @param dirfd Base descriptor or AT_FDCWD.
  * @param pathname Retained kernel snapshot, including any allowed empty name.
  * @param flags Validated AT_SYMLINK_NOFOLLOW/AT_EMPTY_PATH policy.
- * @param out Caller-owned stat result.
+ * @param out Caller-owned inode and attachment snapshot.
  * @param slot Receives the optional retry-owned result slot.
  * @return Zero or negative errno. The common retry scope keeps the completed
- * operand across metadata waits. Pathless descriptors have no yielding name
- * operation and are inspected directly, never via proc display strings.
+ * operand across metadata waits. Mount ID and root status describe the actual
+ * resolved path, not a proc link standing in for a pathless descriptor.
  */
 static int metadata_at_stat(struct vfs_namespace *ns,struct task *task,int32_t dirfd,
-                              const char *pathname,uint32_t flags,struct linux_stat_abi *out,
+                              const char *pathname,uint32_t flags,struct metadata_stat_result *out,
                               struct task_lookup_path **slot)
 {
     struct vfs_lookup_result found={0};
@@ -144,9 +153,16 @@ static int metadata_at_stat(struct vfs_namespace *ns,struct task *task,int32_t d
             if((*slot)->dirfd!=(int32_t)sizeof(*out))rc=-RELIEFOS_EINVAL;
             else __builtin_memcpy(out,(*slot)->name,sizeof(*out));
         } else if(!rc) {
-            if(found.has_stat)*out=found.stat;
-            else rc=fallback ? linux_stat_from_fd(task,dirfd,false,out) : linux_stat_from_path(out,&found.path);
-            if(!rc)storage_release_task_io(task->pid);
+            if(found.has_stat)out->stat=found.stat;
+            else rc=fallback ? linux_stat_from_fd(task,dirfd,false,&out->stat) :
+                               linux_stat_from_path(&out->stat,&found.path);
+            if(!rc) {
+                if(!found.has_stat && !fallback) {
+                    out->mount_id=vfs_path_mount_id(&found.path);
+                    out->mount_root=vfs_path_is_mount_root(&found.path);
+                }
+                storage_release_task_io(task->pid);
+            }
         }
     }
     vfs_path_put(&found.path);return rc;
@@ -163,7 +179,11 @@ static int metadata_at_stat(struct vfs_namespace *ns,struct task *task,int32_t d
  * @param a4 Statx output address.
  * @return Zero or negative errno. Outputs are copied only after successful
  * metadata retrieval and writable-range validation. Provider waits retain the
- * original inode/OFD; no graph/module spinlock spans I/O.
+ * original inode/OFD; no graph/module spinlock spans I/O. Statx advertises
+ * mount-root detection and reports the legacy mount ID when available,
+ * regardless of the requested mask. Ownership is retained as global IDs across
+ * output-page waits, then mapped into the caller's user namespace at copyout.
+ * Unmapped IDs use 65534 and unaligned stat/statx output is supported.
  */
 int64_t syscall_metadata(struct vfs_namespace *ns,struct task *task,uint64_t number,
                            uint64_t a0,uint64_t a1,uint64_t a2,uint64_t a3,uint64_t a4)
@@ -195,14 +215,15 @@ int64_t syscall_metadata(struct vfs_namespace *ns,struct task *task,uint64_t num
         *(struct linux_statfs_abi *)(uintptr_t)a1=value;return 0;
     }
     const uint32_t result_kind=METADATA_RESULT_STAT;
-    struct linux_stat_abi value;struct task_lookup_path *slot=NULL;uint64_t output=a1;int rc;
+    struct metadata_stat_result value={0};
+    struct task_lookup_path *slot=NULL;uint64_t output=a1;int rc;
     if(number==LINUX_SYS_FSTAT) {
         rc=metadata_result_slot(task,result_kind,&slot);
         if(!rc && slot && slot->name) {
             if(slot->dirfd!=(int32_t)sizeof(value))rc=-RELIEFOS_EINVAL;
             else __builtin_memcpy(&value,slot->name,sizeof(value));
         } else if(!rc) {
-            rc=linux_stat_from_fd(task,(int32_t)a0,false,&value);
+            rc=linux_stat_from_fd(task,(int32_t)a0,false,&value.stat);
             if(!rc)storage_release_task_io(task->pid);
         }
     }
@@ -227,19 +248,24 @@ int64_t syscall_metadata(struct vfs_namespace *ns,struct task *task,uint64_t num
         if(at)output=number==LINUX_SYS_STATX ? a4 : a2;
     }
     if(rc)return rc;
-    if(number==LINUX_SYS_STATX) {
+    bool statx=number==LINUX_SYS_STATX;
+    size_t output_size=statx ? sizeof(struct linux_statx) : sizeof(value.stat);
+    rc=metadata_prepare_result(task,output,output_size,slot,result_kind,&value,sizeof(value),NULL);
+    if(rc)return rc;
+    if(!user_range_writable(output,output_size))return -RELIEFOS_EFAULT;
+    value.stat.st_uid=user_namespace_id_from_kernel_munged(task->user_ns,false,value.stat.st_uid);
+    value.stat.st_gid=user_namespace_id_from_kernel_munged(task->user_ns,true,value.stat.st_gid);
+    if(statx) {
         struct linux_statx extended;
-        linux_statx_from_legacy(&extended,&value,LINUX_STATX_BASIC_STATS);
-        rc=metadata_prepare_result(task,output,sizeof(extended),slot,result_kind,&value,sizeof(value),NULL);
-        if(rc)return rc;
-        if(!user_range_writable(output,sizeof(extended)))return -RELIEFOS_EFAULT;
-        *(struct linux_statx *)(uintptr_t)output=extended;
-    } else {
-        rc=metadata_prepare_result(task,output,sizeof(value),slot,result_kind,&value,sizeof(value),NULL);
-        if(rc)return rc;
-        if(!user_range_writable(output,sizeof(value)))return -RELIEFOS_EFAULT;
-        *(struct linux_stat_abi *)(uintptr_t)output=value;
-    }
+        linux_statx_from_legacy(&extended,&value.stat,LINUX_STATX_BASIC_STATS);
+        if(value.mount_id) {
+            extended.stx_mask |= LINUX_STATX_MNT_ID;
+            extended.stx_mnt_id=value.mount_id;
+        }
+        extended.stx_attributes_mask |= LINUX_STATX_ATTR_MOUNT_ROOT;
+        if(value.mount_root)extended.stx_attributes |= LINUX_STATX_ATTR_MOUNT_ROOT;
+        __builtin_memcpy((void *)(uintptr_t)output,&extended,sizeof(extended));
+    } else __builtin_memcpy((void *)(uintptr_t)output,&value.stat,sizeof(value.stat));
     return 0;
 }
 

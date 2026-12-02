@@ -39,6 +39,14 @@ class ModuleConfiguration(unittest.TestCase):
         for symbol in ("DRM", "SND", "VMXNET3", "RTL8139", "FAT_FS", "EXFAT_FS", "EXT2_FS", "EXT3_FS", "EXT4_FS", "EXT_FS_COMMON", "ISO9660_FS"):
             self.assertIn("CONFIG_" + symbol + "=y\n", text)
 
+    def test_initramfs_capability_survives_configuration_updates(self):
+        self.assertIn("CONFIG_BLK_DEV_INITRD=y\n", (self.output / ".config").read_text())
+        output = self.directory / "initramfs"
+        output.mkdir()
+        (output / ".config").write_text("# CONFIG_BLK_DEV_INITRD is not set\n")
+        run_config(["make", "-s", "-C", str(ROOT), "O=" + str(output), "olddefconfig"])
+        self.assertIn("CONFIG_BLK_DEV_INITRD=y\n", (output / ".config").read_text())
+
     def test_native_dependency_and_disabled_modules(self):
         fixture = self.directory / "Kconfig.fixture"
         fixture.write_text(f'source "{ROOT}/kernel/module/Kconfig"\n'

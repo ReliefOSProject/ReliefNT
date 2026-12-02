@@ -21,6 +21,17 @@ vDSO 的 ELF 符号版本、辅助向量、vvar 邻接映射及时间读取均�
 接口修改同步内核、导出头、用户态包装、消费者和必要验证，不以更新 golden
 替代布局或语义审查。
 
+timerfd 时钟
+============
+
+``timerfd_create()`` 支持 ``CLOCK_REALTIME``、``CLOCK_MONOTONIC`` 和
+``CLOCK_BOOTTIME``，接受 ``TFD_CLOEXEC`` 与 ``TFD_NONBLOCK``。绝对截止时间
+按创建时选定的时钟解释，周期到期累计可读次数。``timerfd_settime()`` 的
+``it_value`` 为零时解除定时器，包括 ``TFD_TIMER_ABSTIME`` 模式。
+
+``CLOCK_BOOTTIME`` 使用现有启动时间时钟，当前与单调时钟共用计时来源。
+官方 systemd 的 DHCP 重传定时器通过该接口运行。
+
 按任务选择 uname 系统名
 ========================
 
@@ -34,18 +45,344 @@ vDSO 的 ELF 符号版本、辅助向量、vvar 邻接映射及时间读取均�
 非法值及非零保留参数返回 EINVAL，状态不变。新任务默认使用 ReliefNT；
 fork、vfork、clone 复制调用任务的选择，exec 保留选择。已经存在的其他任务
 不受影响，线程也可独立设置该值。该开关仅将 ``uname(2)`` 返回的
-``sysname`` 改为 Linux，其余字段、全局 UTS 状态及 procfs 均不改变。
+``sysname`` 改为 Linux，其余字段、UTS 命名空间状态及 procfs 均不改变。
 使用标准 libc prctl 包装或原始系统调用均可；不改变 personality 数值语义。
 
-目录 bind mount
-===============
+孤儿进程接管
+============
 
-``mount(source, target, NULL, MS_BIND, NULL)`` 支持非递归目录绑定。
-新挂载保留源目录的实际 inode、父链和文件系统生命周期，继承源挂载的
-只读、nosuid、nodev 等策略。``/proc/self/mountinfo`` 的 root 字段报告源目录
+``PR_SET_CHILD_SUBREAPER`` 的第二个参数为非零时启用，为零时清除。
+``PR_GET_CHILD_SUBREAPER`` 将当前状态（0 或 1）写入第二个参数指向的用户态
+``int``。不需要特权。同一进程内的线程共享该状态；fork 和创建新进程的 clone
+不继承该状态，exec 保留。
+
+创建子进程的线程退出时，若其进程仍有活动线程，则不改变子进程的可见父进程。
+最后一个活动线程退出后，最近的仍存活且已启用接管的祖先进程成为新父进程；
+没有这种祖先则回退到 PID 1。新父进程可等待被接管的子进程，并按 SIGCHLD 规则
+接收退出通知。当前不提供独立的 PID 命名空间。
+
+创建挂载命名空间
+================
+
+``unshare(CLONE_NEWNS)`` 为调用任务复制挂载树并隐含 ``CLONE_FS``；显式同时
+传入两位也是有效的。``unshare(CLONE_FS)`` 只取消 root、cwd 和 umask 的共享，
+不复制挂载树。零标志不改变状态。不支持的标志（包括 64 位参数的未知高位）
+返回 ``EINVAL``，不会部分应用请求。
+
+``clone()`` 和 ``clone3()`` 的 ``CLONE_NEWNS`` 只为子任务复制挂载树，不能与
+``CLONE_FS`` 同用，否则返回 ``EINVAL``。单独创建挂载命名空间要求当前
+用户空间中有效的 ``CAP_SYS_ADMIN``，没有该能力时返回 ``EPERM``。
+
+新旧挂载树共享文件内容。root 和 cwd 保留原目录身份，既有打开文件不会被重新
+绑定。新图由创建者的当前用户空间拥有。相同 owner 的快照保留共享传播；
+跨 owner 时 shared 转为 slave，只接收原上游事件，并锁定继承的覆盖关系和
+只读、nosuid、nodev、noexec、atime 限制。可用 ``MS_REC | MS_PRIVATE``
+使子树停止传播。
+
+创建用户命名空间
+================
+
+``clone()`` 和 ``clone3()`` 的 ``CLONE_NEWUSER`` 为子任务建立独立用户空间，
+不能与 ``CLONE_FS`` 或 ``CLONE_THREAD`` 组合。``unshare(CLONE_NEWUSER)``
+在当前任务建立用户空间并隐含取消文件系统状态共享；允许同时指定 ``CLONE_FS``
+或 ``CLONE_THREAD``，活动多线程组返回 ``EINVAL``。
+
+创建者的有效 UID 和 GID 必须在其当前用户空间有映射，真实 root 必须等于当前
+挂载树的根，否则返回 ``EPERM``。最多嵌套 32 层，超过时返回 ``ENOSPC``。
+新空间初始 UID/GID 映射为空，通过 :doc:`procfs` 的映射文件建立映射。
+
+内部 UID/GID、补充组和 no_new_privs 保留。新空间内 permitted、effective 和
+bounding 能力集包含全部已支持能力，inheritable、ambient 和 securebits 清零。
+能力按空间作用域检查，新空间内能力作用于本空间及后代。unshare 保留 dumpability
+与父死亡信号。准备失败保留原凭据、文件系统共享状态及进程发布状态。
+组合 ``CLONE_NEWUSER | CLONE_NEWNS`` 以新用户空间作为新挂载图 owner，
+使用新空间的能力完成挂载图创建；候选空间或快照准备失败均整体回滚。
+
+UTS 命名空间与主机名
+====================
+
+``clone()`` 和 ``clone3()`` 的 ``CLONE_NEWUTS`` 为子任务复制调用者当前的
+hostname 和 NIS domainname，``unshare(CLONE_NEWUTS)`` 为调用任务创建同样的
+副本。新空间由调用者当前用户空间拥有，同时指定 ``CLONE_NEWUSER`` 时由新建
+用户空间拥有。单独创建 UTS 空间要求当前用户空间的 ``CAP_SYS_ADMIN``，缺少
+时返回 ``EPERM``。普通 fork 和未指定 ``CLONE_NEWUTS`` 的 clone 共享原 UTS
+空间。UTS 创建可与 ``CLONE_FS`` 共享并用，单独 unshare UTS 保留文件系统共享。
+
+``uname()`` 的 ``nodename`` 和 ``domainname`` 来自调用任务的 UTS 空间。
+``sethostname()`` 和 ``setdomainname()`` 要求该 UTS 空间 owner 用户空间的
+``CAP_SYS_ADMIN``，缺少时返回 ``EPERM``。长度为 0 至 64 字节，超出返回
+``EINVAL``。名称按长度复制，保留换行及内嵌 NUL，尾部补零。
+
+``/proc/sys/kernel/hostname`` 和 ``/proc/sys/kernel/domainname`` 的权限为
+``0644``，归全局 UID/GID 0 所有。写打开及每次写入要求调用者的全局有效 UID
+为 0，缺少时返回 ``EACCES``，该判断独立于 fsuid 和 DAC capabilities，执行权限
+检查返回 ``EACCES``。写入按当时调用者的 UTS 空间立即生效，已经打开
+或经 dup、fork 继承的 FD 也使用实际写入者的当前空间。只读 proc 挂载或只读
+bind 挂载上的写入返回 ``EROFS``。
+
+这两个 sysctl 读取名称至首个 NUL，并追加换行。写入最多保留 64 字节的名称，
+在首个换行或 NUL 处停止并补零，成功时报告接受的输入字节数。零长度写入保留
+名称。它们与 ``uname()`` 及主机名系统调用访问同一份 UTS 名称。
+
+当前位置超过名称末尾时，写入保留名称并报告接受的输入字节数，文件偏移仍按通用
+文件 I/O 规则推进。此处尚未实现 Linux strict sysctl 对忽略写入保留偏移的行为。
+
+创建网络命名空间
+================
+
+``clone()`` 和 ``clone3()`` 的 ``CLONE_NEWNET`` 为子任务建立独立网络空间，
+``unshare(CLONE_NEWNET)`` 为调用任务建立独立网络空间。单独创建要求当前用户
+空间的 ``CAP_SYS_ADMIN``，缺少时返回 ``EPERM``。同时指定 ``CLONE_NEWUSER``
+时，新网络由候选用户空间拥有。普通 fork 及未指定该标志的 clone 共享原网络。
+
+新网络仅包含默认 down 的 ``lo``，置为 up 时配置回环地址。接口、路由、IPv6
+协议状态和套接字匹配按网络隔离。已有套接字保留创建时的网络，任务切换后也
+继续使用该网络。单独创建或切换网络保留文件系统共享状态。组合创建先准备全部
+候选状态，准备失败保留原空间、凭据、路径和进程发布状态。内部生命周期和已
+实现网络范围见 :doc:`../core-api/mount-namespaces`。
+
+加入命名空间
+============
+
+``setns(fd, 0)`` 和 ``setns(fd, CLONE_NEWNS)`` 接受以普通只读方式打开的
+``/proc/<pid>/ns/mnt`` 句柄。调用者需要当前用户空间中有效的 ``CAP_SYS_ADMIN``
+和 ``CAP_SYS_CHROOT``，以及目标挂载图 owner 的 ``CAP_SYS_ADMIN``，否则
+返回 ``EPERM``。仍与其他任务共享 ``CLONE_FS``
+状态时返回 ``EINVAL``。
+
+切换后 root 和 cwd 均为目标挂载图的可见根，已有 FD 和 umask 保持不变。句柄
+仍可在原进程退出或切换命名空间后使用。
+
+``setns(fd, 0)`` 和 ``setns(fd, CLONE_NEWUSER)`` 接受普通只读的
+``/proc/<pid>/ns/user`` 句柄。加入当前用户空间、存在活动的同组线程或与其他
+任务共享文件系统状态时返回 ``EINVAL``。调用者需要目标用户空间的
+``CAP_SYS_ADMIN``，否则返回 ``EPERM``。所属空间的祖先无法通过这项权限检查。
+
+成功加入用户空间后，全局 UID/GID、补充组、no_new_privs、root、cwd 和 umask
+保留。permitted、effective 和 bounding 包含全部已支持能力，inheritable、
+ambient 和 securebits 清零。作用域权限增加时清除父死亡信号并限制可转储状态。
+检查失败保留原凭据与文件系统状态。
+
+``setns(fd, 0)`` 和 ``setns(fd, CLONE_NEWUTS)`` 接受普通只读的
+``/proc/<pid>/ns/uts`` 句柄。调用者需要当前用户空间和目标 UTS owner 用户
+空间两侧的 ``CAP_SYS_ADMIN``，缺少时返回 ``EPERM``。切换允许共享
+``CLONE_FS`` 状态，root、cwd 和 umask 保留。句柄持有目标 UTS 空间的引用，
+目标进程退出或切换空间后仍可使用。
+
+``setns(fd, 0)`` 和 ``setns(fd, CLONE_NEWNET)`` 接受普通只读的
+``/proc/<pid>/ns/net`` 句柄。调用者需要当前用户空间和目标网络 owner 用户
+空间两侧的 ``CAP_SYS_ADMIN``，缺少时返回 ``EPERM``。成功后替换任务网络
+引用，root、cwd、umask 和已有套接字的创建网络保留。允许共享 ``CLONE_FS``，
+句柄继续保留目标网络，权限或类型检查失败时保留调用者原网络。
+
+无效 FD 或 ``O_PATH`` FD 返回 ``EBADF``。非 nsfs FD、类型不匹配和不支持的
+类型返回 ``EINVAL``。当前支持 mount、user、UTS 与 network 句柄，pidfd 和 nsfs 句柄的 bind
+mount 仍未接通。参见 :doc:`../core-api/mount-namespaces`。
+
+nsfs 句柄提供元数据与 ioctl。写入方式或带 ``O_TRUNC`` 的打开返回 ``EPERM``，
+``O_PATH`` 忽略这些打开标志。普通 FD 的标量、定位和向量读返回 ``EINVAL``，
+写返回 ``EBADF``，合法 ``whence`` 的 ``lseek()`` 返回 ``ESPIPE``。
+``NS_GET_NSTYPE`` 按实际句柄返回 ``CLONE_NEWNS``、``CLONE_NEWUSER``、
+``CLONE_NEWUTS`` 或 ``CLONE_NEWNET``。
+``FIONREAD`` 写回零，不支持的
+namespace ioctl 返回 ``ENOTTY``。``O_PATH`` FD 可用于元数据查询，但不能
+读写、定位或执行 ioctl。
+
+bind mount
+==========
+
+``mount(source, target, NULL, MS_BIND, NULL)`` 支持非递归目录与文件绑定。
+源和目标必须同为目录或同为非目录，不匹配时返回 ``ENOTDIR``。普通文件、
+设备和 FIFO 等非目录对象可以相互作为源或目标。新挂载保留源的实际 inode、
+父链和文件系统生命周期，继承源挂载的只读、nosuid、nodev 等策略。
+``/proc/self/mountinfo`` 的 root 字段报告源
 在文件系统内的路径；命名空间路径、``..`` 和 chroot 边界按新挂载计算。
-源文件系统在绑定仍存在时不能卸载，解绑不销毁源文件系统。
-递归绑定、文件绑定和 bind remount 尚不支持，返回明确错误。
+源文件系统在绑定仍存在时不能正常卸载，解绑不销毁源文件系统。
+
+``MS_BIND | MS_REC`` 还会复制源目录下的挂载拓扑，对非目录源则只绑定该对象。
+子挂载在目的树中拥有新的
+挂载 ID 和独立策略，但仍共享各自的源 inode 和文件系统。源目录之外的挂载和
+unbindable 子树不复制。准备失败时目的树和现有挂载保持原样。
+
+bind、bind-remount、move、传播类型修改及卸载要求挂载图 owner 的
+``CAP_SYS_ADMIN``。继承自其他 owner 的覆盖挂载不能单独移动或卸载，普通与
+lazy unmount 均返回 ``EINVAL``。非递归 bind 遗漏锁定子挂载返回 ``EINVAL``，
+递归 bind 剪除锁定的 unbindable 子树返回 ``EPERM``。新 bind 根与跨 owner
+传播的新根允许整树摘除，后代的覆盖锁继续有效。
+
+``mount(NULL, target, NULL, MS_BIND | MS_REMOUNT | MS_RDONLY, NULL)``
+只更新目标挂载点的策略，不读取源、类型或文件系统选项。源挂载、子挂载和共享
+文件系统保持原样。省略 atime 选项时保留原策略；共享文件系统只读时，清除
+挂载点的只读标志不会使其可写。
+
+清除继承的只读、nosuid、nodev、noexec，或改变锁定的 atime 选择时，返回
+``EPERM``，保留附件策略。新建 tmpfs/devpts 使用调用者用户空间的文件系统
+owner，其他后端使用初始用户空间 owner。共享后端 remount 要求文件系统
+owner 的 ``CAP_SYS_ADMIN``，bind 别名保留同一 owner。
+
+只读转换在目标挂载上仍有以写入模式打开的普通文件时返回 EBUSY，且不改变策略。
+dup、fork 和文件映射持有的同一打开文件描述也会延续这项限制。其他挂载上的写者
+或仅持有 O_PATH 不会阻止此转换。
+
+文件挂载的目标本身是挂载根，也可独立重新挂载、移动和卸载。移动时源挂载根
+与目标必须同为目录或同为非目录，不匹配返回 ``EINVAL``。卸载后目标重新显示
+被覆盖的原对象；原 inode、挂载 ID 和访问策略在移动期间保持不变。
+
+文件系统上下文和游离挂载
+========================
+
+``fsopen("tmpfs", FSOPEN_CLOEXEC)`` 创建文件系统上下文，捕获打开者的用户
+空间作为文件系统 owner。``fsopen``、``fsmount`` 和 ``move_mount`` 要求
+挂载图 owner 的 ``CAP_SYS_ADMIN``。``fsconfig`` 的 ``FSCONFIG_SET_STRING`` 接受现有 tmpfs
+选项，包括 ``size``、``nr_blocks``、``nr_inodes``、``mode``、``uid`` 和
+``gid``。``FSCONFIG_SET_FLAG`` 接受 ``ro`` 和 ``rw``。
+``FSCONFIG_CMD_CREATE`` 要求上下文 owner 的 ``CAP_SYS_ADMIN``，使用已设置
+选项创建文件系统，创建失败可重试。
+上下文由打开文件描述持有，dup 或 fork 后共享，最后一个引用释放时清理。
+
+tmpfs、devtmpfs、devpts 的 ``uid/gid`` 和 proc 的 ``gid`` 在 mount、remount
+或 ``FSCONFIG_SET_STRING`` 时按实际写入者的用户空间转换为全局 ID。tmpfs
+和 devtmpfs 还要求该 ID 能在文件系统 owner 空间表示。十进制输入支持前导零，
+未映射、溢出或无效 ID 返回 ``EINVAL``。上下文保存转换后的值，CREATE 和
+RECONFIGURE 使用这些值；参数写入只要求有效上下文描述符，失败保留原配置。
+
+由 ``mount(2)`` 或文件系统上下文创建的 tmpfs 实例，以及启动时的
+``/dev/shm``，不占用磁盘卷槽。不同实例使用不同的匿名设备号；``stat`` 和
+mountinfo 报告同一设备号，绑定挂载则沿用原实例的设备号。最后的挂载和
+inode 引用释放且相关缓存回收后，设备号才能重用。
+
+tmpfs 支持最长 255 字节的路径分量。 ``statfs`` 报告该上限，
+``getdents`` 和 ``getdents64`` 返回完整名称。旧 ReliefOS 目录接口只枚举固定字段
+可以容纳的名称。
+
+``fsopen("proc", FSOPEN_CLOEXEC)`` 也可创建独立 proc 上下文，随后通过
+``FSCONFIG_CMD_CREATE``、``fsmount`` 和 ``move_mount`` 创建并接入挂载。
+``FSCONFIG_SET_STRING`` 接受支持的 ``hidepid`` 和 ``gid`` 参数，挂载属性由
+``fsmount`` 指定。proc 的全局 PID 视图保留初始用户空间 owner，CREATE 要求
+该 owner 的 ``CAP_SYS_ADMIN``。策略及重配置语义见 :doc:`procfs`。
+
+``fsopen("sysfs", FSOPEN_CLOEXEC)`` 同时保留当前网络空间及其 user owner，并要求该 owner 的 ``CAP_SYS_ADMIN``。CREATE 再次检查捕获的 owner，并使用捕获的网络创建 sysfs 视图。上下文传递或调用者随后切换网络时，这两项捕获继续生效。传统 sysfs mount 同样使用挂载时的网络及其 owner。sysfs 上下文接受通用 ``source``、``ro`` 和 ``rw`` 参数，未知私有选项返回 ``EINVAL``。CREATE 的只读设置由共享后端保留，RECONFIGURE 可更新该状态，``fsmount`` 的独立只读属性继续约束对应挂载。分配、描述符安装或创建失败时释放候选引用并允许重试。
+
+sysfs 已公开的 block、PCI 和 DRM 设备 ``uevent`` 控制由 kernel UID 0 所有，模式为 0644，权限检查沿用现有 DAC 与 kernel UID 语义。支持 ``O_TRUNC`` 的零长度截断，截断本身不发布事件。写入直接提交事件，action 与可选 UUID 的格式同网络 ``uevent``，见 :doc:`ipv6`。非法输入、只读挂载或权限检查失败均不发布事件。
+
+已注册的块文件系统也支持 ``fsopen``、``fsconfig``、``fsmount`` 和 ``move_mount``。
+上下文持有文件系统提供者引用，CREATE 要求初始用户空间的 ``CAP_SYS_ADMIN``。
+``source`` 必须为非空设备路径，在 CREATE 时按调用者的实际 root、cwd 和目录搜索权限
+解析并跟随符号链接；非块设备返回 ``ENOTBLK``。支持 ``ro``、``rw``，vfat/exfat
+接受既有 ``uid``、``gid``、``umask``、``fmask`` 和 ``dmask`` 参数，ext3 接受
+``data=ordered``。只读设备拒绝可写创建，调用者可在同一上下文设置 ``ro`` 后重试。
+创建或描述符安装失败保留配置，释放所有候选挂载；``fsmount`` 的独立挂载属性继续
+受共享后端只读状态约束。最后一个上下文引用关闭时释放提供者引用。
+
+tmpfs、proc 和 sysfs 上下文均接受 ``FSCONFIG_SET_STRING`` 的 ``source`` 参数。其值
+最多为 255 字节，可为空并可包含逗号，未设置时来源显示为 ``none``。同一配置
+阶段重复设置返回 ``EINVAL``。成功创建后到 ``fsmount`` 成功前，设置参数返回
+``EBUSY``。成功 ``fsmount`` 后和每次成功重配置后，均可为下一配置阶段设置新的
+``source``；重配置不会改变已有挂载在 mountinfo 中的来源。创建或重配置失败时
+待处理的来源保留，调用方可重试。
+
+``fsmount`` 返回指向游离挂载根的 ``O_PATH`` 描述符，支持 ``FSMOUNT_CLOEXEC``
+以及只读、nosuid、nodev、noexec 和 atime 属性。可通过该描述符相对访问文件，
+也可通过 ``/proc/self/fd`` 重新打开目录。成功后，上下文可使用 ``fsconfig``
+设置新选项并通过 ``FSCONFIG_CMD_RECONFIGURE`` 更新共享文件系统。配置失败时
+待处理选项保留，关闭阻止只读转换的写入描述符后可重试。RECONFIGURE 要求
+实际文件系统 owner 的 ``CAP_SYS_ADMIN``，上下文传递后也执行此权限检查。
+
+``move_mount`` 将持有的挂载根接入目标，支持来源和目标的空路径及符号链接标志。
+目标所在挂载为共享挂载时，附着遵循既有传播规则。``MOUNT_ATTR_NOSYMFOLLOW``
+和 ``MOVE_MOUNT_BENEATH`` 返回 ``EINVAL``，调用方可使用对应的兼容回退。
+
+statx 挂载标识和根属性
+======================
+
+``statx()`` 成功时在 ``stx_attributes_mask`` 中报告支持
+``STATX_ATTR_MOUNT_ROOT``。只有实际查询到的路径是其所在挂载的根时，才在
+``stx_attributes`` 中设置该位。因此，目录绑定的目标是挂载根，同一 inode
+经原挂载查询时不一定是。``AT_EMPTY_PATH`` 使用描述符持有的路径，不重新查找
+可见名称；没有路径的匿名描述符不设置该属性。
+
+实际路径有挂载 ID 时，``statx()`` 在 ``stx_mask`` 中设置 ``STATX_MNT_ID``，
+并在 ``stx_mnt_id`` 中返回与 ``/proc/self/mountinfo`` 一致的 ID，即使请求掩码
+未指定该位。同一 inode 经不同挂载访问时可得到不同 ID。只有合成元数据、没有
+实际挂载路径的对象不报告 ID。不支持 ``STATX_MNT_ID_UNIQUE``，不会将旧式 ID
+标记为唯一 ID。输出页争用后重试时沿用同一份已完成的 inode 元数据、ID 和属性。
+
+挂载传播
+==================
+
+``mount(NULL, target, NULL, MS_SHARED, NULL)`` 为尚未共享的目标创建一个对等组。
+``MS_SLAVE`` 使共享挂载离开对等组，并从剩余组成员接收传播；没有剩余成员时
+继承原上游组，若无上游则变成 private。对非共享挂载执行 ``MS_SLAVE`` 不改变
+其类型。slave 可再设为 shared，保留其上游关系。bind 副本继承源的传播关系。
+
+``MS_PRIVATE`` 清除目标的对等组和上游关系；``MS_UNBINDABLE`` 还禁止把目标作为
+bind 源，并使递归 bind 跳过该子树。上游组失去最后一个成员时，其下游改接到该组
+原来的上游组，若无上游则不再接收传播。
+
+``MS_REC`` 对目标及其现有子挂载应用所选类型；不会把不同子挂载合并到同一组，
+也不会更改已经共享的组号。类型变更要求 ``CAP_SYS_ADMIN`` 且目标为挂载根，
+不改变挂载访问策略或文件系统状态。对等组号在 VFS 中全局分配。挂载信息报告
+``shared:<id>``、``master:<id>`` 或 ``unbindable``。对 slave，``master:<id>``
+始终指向即时上游组；如果查看根下可见的最近上游组与该组不同，另报告
+``propagate_from:<id>``。如果没有可见上游组，则不报告 ``propagate_from``。
+
+在共享父挂载下创建挂载或 bind（包括递归 bind）时，对等挂载和下游 slave 在
+相同目录对象处接收副本，不向上游传播。目标在接收方 bind 根之外时跳过该接收方，
+但不阻断有相应目录的下游挂载。同一接收对等组内的副本共享组号，并跟随最近的
+上游副本组。接收方可以位于其他活动挂载命名空间。非共享父挂载下创建的新文件
+系统挂载默认是 private。所有副本一起发布；分配失败不留下部分挂载。接收位置
+已有挂载时，副本插入已有挂载下方，原可见内容保持不变。
+
+``MS_MOVE`` 移入共享父挂载时保留原子树的挂载 ID、已有对等组、上游关系和持有路径，
+为尚未共享的原挂载分别创建对等组，并向接收方复制整个子树。分配失败时位置、组和
+接收方覆盖层都不变。移出共享父挂载，或把含有 unbindable 挂载的子树移入共享父挂载，
+返回 EINVAL。
+
+卸载从目标挂载的父挂载传播到对应位置；普通卸载在任一选中的挂载仍有忙引用，
+或最终后端拒绝卸载时失败，且不移除任何挂载。与事件无关的子挂载通常使该接收
+分支保留；但覆盖副本根的挂载不阻止移除该副本，且仍然可见。延迟卸载为目标
+子树中的每个挂载传播事件，不因打开路径阻塞，同样保留接收方的无关挂载。接收方
+保留的挂载可以继续使用其后端，即使发起挂载已被摘除。
+
+延迟卸载
+========
+
+``umount2(target, MNT_DETACH)`` 立即移除目标挂载及其子挂载的命名空间连接，
+不等待持有者或同步刷盘。新的路径查找会看到原挂载点下的内容，挂载表不再列出
+已摘除的挂载。永久的命名空间基准根不可摘除。
+
+已打开的文件及持有的目录仍可使用，子挂载的独立引用亦有效。从保留的目录开始
+查找时不再跨越被摘除的挂载边，``..`` 不越过已摘除的挂载根。当工作目录不再
+连接到任务根时，原始 ``getcwd`` 返回以 ``(unreachable)`` 开头的路径。
+最后的引用释放后由 VFS 工作队列完成文件系统清理。
+
+字节范围文件锁
+==============
+
+``fcntl`` 支持 ``F_GETLK``、``F_SETLK``、``F_SETLKW`` 及
+``F_OFD_GETLK``、``F_OFD_SETLK``、``F_OFD_SETLKW``。POSIX 锁归描述符表
+所有，关闭该表中指向同一 inode 的任意描述符会释放其 POSIX 锁。OFD 锁归打开
+文件描述所有，dup 和 fork 共享锁，最后一个引用释放时清锁并唤醒等待者。
+在途系统调用和传递中的描述符引用也会延长 OFD 锁的生命周期。
+
+普通文件和 socket 均可使用这些锁命令。socket 按完整的匿名 inode 编号识别，
+同一端点的别名共享冲突范围，不同端点的锁独立。socket 的 ``SEEK_END`` 基准
+为零，``O_PATH`` 描述符返回 ``EBADF``。关闭 socket 的 POSIX 锁释放规则与
+普通文件相同，OFD 锁持续到最后一个引用释放。
+
+两类锁使用同一 inode 和范围冲突规则，包括同一进程持有的不同类型锁。相同 OFD
+上的锁可转换、拆分和合并。OFD 请求的 ``l_pid`` 必须为零，否则返回
+``EINVAL``。查询到 OFD 冲突时 ``l_pid`` 为 -1，查询到 POSIX 冲突时为持锁
+进程的 PID。``F_OFD_SETLK`` 遇到冲突返回 ``EAGAIN``。
+
+``F_OFD_SETLKW`` 等待锁释放，信号处理沿用现有系统调用中断和重启规则。
+OFD 等待不参与 POSIX 锁的死锁检测。六种锁命令均保留实际 OFD，阻塞期间其他
+线程关闭并复用数字 FD 后，重试仍使用原打开文件描述。任务退出或调用取消会
+移除待处理的锁请求，最终 OFD 引用释放后才能回收其锁。
+
+``tools/test_record_locks.py`` 和 ``tools/test_linux_descriptors.py`` 覆盖范围
+变更、冲突查询、内存不足回滚、dup/fork、最终引用释放及阻塞期间的 FD 复用。
+``tools/tests/record_locks_runtime_probe.c`` 提供原生用户态运行探针。
 
 glibc 线程与 CPU 状态兼容
 =========================

@@ -31,12 +31,6 @@ void storage_format_u32(char *out, uint32_t cap, const char *prefix,
  */
 const char *storage_root_filesystem_name(void);
 
-/**
- * @brief Report whether the current runtime root is the installer RAM image.
- * @return True for an active reserved installer root, false for disk/absent root.
- * Execution-owned observation only; retains no pointer or module reference.
- */
-bool storage_installer_root_active(void);
 
 
 

@@ -259,11 +259,11 @@ static void expect_metadata_contract(void)
 {
     int memory=(int)syscall(SYS_memfd_create,"module-metadata-contract",2u);
     require(memory>=0 && write(memory,"meta",4)==4,"populate metadata anonymous inode");
-    struct linux_statx extended;
+    struct statx extended;
     require(!syscall(SYS_statx,memory,"",AT_EMPTY_PATH,0,&extended) &&
-        (extended.stx_mask&LINUX_STATX_BASIC_STATS)==LINUX_STATX_BASIC_STATS &&
+        (extended.stx_mask&STATX_BASIC_STATS)==STATX_BASIC_STATS &&
         extended.stx_size==4,"statx accepts zero mask and reports available fields");
-    require(!syscall(SYS_statx,memory,NULL,AT_EMPTY_PATH,LINUX_STATX_SIZE,&extended) && extended.stx_size==4,
+    require(!syscall(SYS_statx,memory,NULL,AT_EMPTY_PATH,STATX_SIZE,&extended) && extended.stx_size==4,
         "statx null empty-path descriptor");
     errno=0;require(syscall(SYS_statx,memory,"",AT_EMPTY_PATH,0x80000000u,&extended)==-1 && errno==EINVAL,
         "statx reserved mask rejected");

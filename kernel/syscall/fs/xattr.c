@@ -62,6 +62,7 @@ static int xattr_fd_path(struct task *task,int fd,const struct vfs_path **path)
  * @param a4 Flags for set operations.
  * @return Byte count or negative errno, including EROFS for mutation on readonly mounts.
  * An internal retry may be requested by path resolution or demand paging.
+ * Trusted attributes require CAP_SYS_ADMIN in the initial user namespace.
  */
 int64_t syscall_xattr(struct vfs_namespace *ns,struct task *task,uint64_t number,
                       uint64_t a0,uint64_t a1,uint64_t a2,uint64_t a3,uint64_t a4)
@@ -95,7 +96,7 @@ int64_t syscall_xattr(struct vfs_namespace *ns,struct task *task,uint64_t number
     uint32_t capacity=size>XATTR_BUFFER_MAX ? XATTR_BUFFER_MAX : (uint32_t)size;
     uint32_t length=0;
     void *buffer=NULL;
-    bool privileged=(task->cap_effective&(1ull<<CAP_SYS_ADMIN))!=0;
+    bool privileged=(task_initial_capabilities(task)&(1ull<<CAP_SYS_ADMIN))!=0;
     if (!rc && mutation)
         rc=(vfs_path_mount_flags(path)&MS_RDONLY) ? -RELIEFOS_EROFS : -RELIEFOS_EOPNOTSUPP;
     if (!rc && !list) rc=xattr_get_permission(task,path,name.text,privileged);

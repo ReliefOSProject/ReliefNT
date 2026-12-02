@@ -169,12 +169,12 @@ uint64_t mm_locked_bytes(struct task *task)
     return total;
 }
 
-/** @brief Admit Linux lock operations by effective capability and memlock limit.
+/** @brief Admit Linux lock operations by initial-scope capability and memlock limit.
  * @param task Borrowed current user task. @return True when locking is permitted.
  */
 static bool mm_can_lock(const struct task *task)
 {
-    return task && ((task->cap_effective & (1ULL << CAP_IPC_LOCK)) ||
+    return task && ((task_initial_capabilities(task) & (1ULL << CAP_IPC_LOCK)) ||
                     sched_task_limits(task)->memlock.rlim_cur != 0);
 }
 
@@ -257,11 +257,12 @@ static int mm_lock_prepare_slices(struct task *task, uint64_t start, uint64_t en
  * @param task Execution-owned user task. @param low Faulting new low page.
  * @param old_low Previously admitted low page. @param mode Future policy bits.
  * @return Zero or negative ENOMEM; new metadata and pages roll back on failure.
+ * A memlock quota override requires initial user namespace CAP_IPC_LOCK.
  */
 int mm_lock_future_stack(struct task *task, uint64_t low, uint64_t old_low, uint32_t mode)
 {
     uint64_t length = old_low - low;
-    if (!(task->cap_effective & (1ULL << CAP_IPC_LOCK))) {
+    if (!(task_initial_capabilities(task) & (1ULL << CAP_IPC_LOCK))) {
         uint64_t limit = sched_task_limits(task)->memlock.rlim_cur & ~(PAGE_SIZE - 1ULL);
         uint64_t held = mm_locked_bytes(task);
         if (held > limit || length > limit - held) return -RELIEFOS_ENOMEM;
@@ -294,6 +295,7 @@ int mm_lock_future_stack(struct task *task, uint64_t low, uint64_t old_low, uint
  * @param populate Perform checked eager population for an ordinary mlock.
  * @return Zero or a negative Linux errno. Capacity and quota are checked before
  *         VMA mutation; checked eager population precedes policy publication.
+ * A memlock quota override requires initial user namespace CAP_IPC_LOCK.
  */
 static int mm_lock_range(struct task *task, uint64_t addr, uint64_t len,
                          bool lock, bool onfault, bool check_quota, bool populate)
@@ -353,7 +355,7 @@ static int mm_lock_range(struct task *task, uint64_t addr, uint64_t len,
         if (piece_end < vma->end) ++splits;
         cursor = piece_end;
     }
-    if (lock && check_quota && !(task->cap_effective & (1ULL << CAP_IPC_LOCK))) {
+    if (lock && check_quota && !(task_initial_capabilities(task) & (1ULL << CAP_IPC_LOCK))) {
         uint64_t limit = sched_task_limits(task)->memlock.rlim_cur & ~(PAGE_SIZE - 1ULL);
         if (current > limit || length - already > limit - current) return -RELIEFOS_ENOMEM;
     }
@@ -484,6 +486,7 @@ int64_t syscall_mm_munlock(uint64_t addr, uint64_t len)
 
 /** @brief Set current and future lock policy for the current task.
  * @param flags Linux mlockall mode. @return Zero or a negative errno.
+ * A memlock quota override requires initial user namespace CAP_IPC_LOCK.
  */
 int64_t syscall_mm_mlockall(uint64_t flags)
 {
@@ -492,7 +495,7 @@ int64_t syscall_mm_mlockall(uint64_t flags)
     if ((mode & ~(LINUX_MCL_CURRENT | LINUX_MCL_FUTURE | LINUX_MCL_ONFAULT)) ||
         !(mode & (LINUX_MCL_CURRENT | LINUX_MCL_FUTURE))) return -RELIEFOS_EINVAL;
     if (!mm_can_lock(task)) return -RELIEFOS_EPERM;
-    if ((mode & LINUX_MCL_CURRENT) && !(task->cap_effective & (1ULL << CAP_IPC_LOCK)) &&
+    if ((mode & LINUX_MCL_CURRENT) && !(task_initial_capabilities(task) & (1ULL << CAP_IPC_LOCK)) &&
         task_vma_total_bytes(task) > (sched_task_limits(task)->memlock.rlim_cur & ~(PAGE_SIZE - 1ULL)))
         return -RELIEFOS_ENOMEM;
     if (mm_context_ensure(sched_task_as(task)) < 0) return -RELIEFOS_ENOMEM;

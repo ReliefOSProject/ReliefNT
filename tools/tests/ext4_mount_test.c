@@ -497,18 +497,23 @@ static void test_cache_semantics(const char *image)
     /* Pinned entries are never evicted; exhaustion returns -ENOMEM. */
     storage_ext4_cache_invalidate(volume);
     {
-        uint8_t *pinned[EXT4_BLOCK_CACHE_ENTRIES];
-        for (uint32_t i = 0; i < EXT4_BLOCK_CACHE_ENTRIES; ++i)
-            assert(storage_ext4_cache_get(volume, 200 + i, &pinned[i], true) == 0);
-        assert(storage_ext4_cache_get(volume, 200 + EXT4_BLOCK_CACHE_ENTRIES, &data, true) ==
-               -RELIEFOS_ENOMEM);
-        assert(storage_ext4_cache_read(volume, 200 + EXT4_BLOCK_CACHE_ENTRIES, buf) ==
-               -RELIEFOS_ENOMEM);
+        struct ext4_cache_table *table = &ext4_cache_tables[EXT4_CACHE_TABLE_BLOCK];
+        struct ext4_cache_set_range set = ext4_cache_set(table, volume, 200);
+        uint8_t *first_pinned = NULL;
+        uint64_t block = 200;
+        for (uint32_t i = set.first; i < set.end; ++i) {
+            while (ext4_cache_set(table, volume, block).first != set.first) ++block;
+            assert(storage_ext4_cache_get(volume, block++, &data, true) == 0);
+            if (i == set.first) first_pinned = data;
+        }
+        while (ext4_cache_set(table, volume, block).first != set.first) ++block;
+        assert(storage_ext4_cache_get(volume, block, &data, true) == -RELIEFOS_ENOMEM);
+        assert(storage_ext4_cache_read(volume, block, buf) == -RELIEFOS_ENOMEM);
         /* mark_dirty releases the pin and marks the entry dirty: the next
          * insert evicts it and writes the modification back first. */
-        memset(pinned[0], 'A', 16);
+        memset(first_pinned, 'A', 16);
         assert(storage_ext4_cache_mark_dirty(volume, 200) == 0);
-        assert(storage_ext4_cache_get(volume, 300, &data, true) == 0);
+        assert(storage_ext4_cache_get(volume, block, &data, true) == 0);
         assert(disk_bytes[200 * (uint64_t)bs] == 'A');
     }
     /* flush() also releases outstanding pins (transaction end). */

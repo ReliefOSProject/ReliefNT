@@ -1,17 +1,22 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Existing whole VFS composition supplies the real tmpfs/inode adapters and
  * physical-I/O boundary stubs. Production code is independently compiled. */
+#include <inttypes.h>
+
 #define RELIEFNT_FIXTURE_REGISTER_TYPES
 #define RELIEFNT_FIXTURE_OWN_IRQ_LOCKS
 #define RELIEFNT_FIXTURE_ISO_READER
 #define RELIEFNT_FIXTURE_SECTOR_STATS
 #define RELIEFNT_FIXTURE_REAL_DAC
+#define RELIEFNT_FIXTURE_REAL_PTY
 #define RELIEFNT_FIXTURE_PTY_METADATA
 #define RELIEFNT_FIXTURE_UNMAPPED_TRUNCATE
 #define RELIEFNT_FIXTURE_SEPARATE_JOURNAL
 #define RELIEFNT_FIXTURE_DEVICE_FLUSH
 #define main storage_mkdir_reference_main
+#define sched_current_task storage_fixture_current_task
 #include "storage_mkdir_mount_test.c"
+#undef sched_current_task
 #undef main
 static unsigned file_size_signals;
 /** @brief Observe FSIZE delivery while keeping the VFS fixture alive.
@@ -25,18 +30,33 @@ int kernel_signal_queue_task(struct task *task,int signal_number)
 #include <reliefnt/exec_file.h>
 #include <reliefnt/module.h>
 #include <reliefnt/devfs.h>
+#include <reliefnt/devpts.h>
+#include <reliefnt/cgroup.h>
+#include <reliefnt/deferred.h>
+#include <reliefnt/fsnotify.h>
+#include <reliefnt/fsnotify_vfs.h>
+#include <reliefnt/nsfs.h>
+#include <reliefnt/net_namespace.h>
+#include <reliefnt/pty.h>
+#include <reliefnt/pseudo_fs.h>
+#include <reliefnt/console.h>
 #include <reliefnt/permissions.h>
 #include <reliefnt/procfs.h>
+#include <reliefnt/text_stream.h>
 #include <reliefnt/inventory.h>
 #include "../../kernel/syscall/internal.h"
 #include "../../kernel/syscall/ipc/unix_path.h"
 #include "../../kernel/exec/runtime.h"
 #include "../../kernel/exec/pending.h"
 #include <reliefnt/kernel_file.h>
+#include <linux/nsfs.h>
+#include <linux/sched.h>
 #include <linux/socket.h>
 #include "../../fs/vfs/mount_internal.h"
 #include "../../fs/operations.h"
 #include "cluster_provider_trace.h"
+
+static void runtime_block_mount_api(const uint8_t *bytes, uint32_t sectors, const char *type);
 
 /** @brief Model the absent audio registry in this filesystem-only fixture.
  * @param token Unmodelled card identity.
@@ -151,7 +171,6 @@ static void real_instance_dispatch(struct storage_volume *volume)
     volume->fs_ops=counted_provider;
 }
 
-uint64_t mm_total_memory_kib(void){return 65536;}
 /** @brief Check mountinfo against fixture-provided native or anonymous dev_t.
  * @param ns Actual namespace. @param root Retained root path.
  * @param type Expected filesystem type. @param flags Expected attachment policy.
@@ -160,14 +179,16 @@ uint64_t mm_total_memory_kib(void){return 65536;}
 static void real_mount_description(struct vfs_namespace *ns,const struct vfs_path *root,
                                    const char *type,const char *flags)
 {
-    char text[1024],wanted[80];uint32_t count=0;
+    char text[1024],wanted[128];uint32_t count=0;
     assert(!vfs_read_mount_table(ns,root,true,0,text,sizeof(text)-1,&count));text[count]=0;
     uint32_t major=0,minor=1;
     if(strcmp(type,"tmpfs")) {
         const struct test_memory_disk *disk=test_memory_disk(vfs_path_context(root));
         major=1;minor=disk->registration.info.controller;
     }
-    snprintf(wanted,sizeof(wanted),"1 1 %u:%u / / %s - %s ",major,minor,flags,type);
+    const uint64_t id=vfs_path_mount_id(root);
+    snprintf(wanted,sizeof(wanted),"%" PRIu64 " %" PRIu64 " %u:%u / / %s - %s ",
+             id,id,major,minor,flags,type);
     assert(strstr(text,wanted));
 }
 /* This inode-only fixture creates no VMAs. Observe the real tmpfs resize
@@ -178,11 +199,113 @@ void sched_truncate_file_mappings(const struct storage_node *node,uint64_t size)
     assert(node && (node->flags&STORAGE_NODE_FLAG_TMPFS) && size<=INT64_MAX);
     ++unmapped_truncate_notifications;
 }
-int pty_inode_permissions(const struct storage_node *node,struct reliefos_permissions *value,bool write)
-{(void)node;(void)value;(void)write;return -EOPNOTSUPP;}
+/* PTYs use the production core and descriptors. This fixture has one actor,
+ * no asynchronous console hardware and no other scheduler terminal owners. */
+static struct task *devpts_actor;
+static struct task *cgroup_tasks[2];
+struct kernel_spinlock scheduler_lock;
+/** @brief The synchronous VFS fixture has no elapsed CPU time or CPU owners. */
+void sched_cpu_accounting_sync_locked(void) { assert(scheduler_lock.state); }
+bool console_vga_text_mode;
+/** @brief Reject an unexpected blocked scheduler actor in the synchronous fixture.
+ * @param task Unexpected waiter. */
+void sched_wake_interruptible(struct task *task) { (void)task; abort(); }
+const struct framebuffer *framebuffer_get(void) { return NULL; }
+void kernel_spin_init(struct kernel_spinlock *lock) { lock->state = 0; }
+void console_vt_write(uint32_t number, const char *text, size_t count)
+{ (void)number; (void)text; (void)count; }
+/** @brief Return the cgroup scenario's current actor; other cases run as kernel. */
+struct task *sched_current_task(void) { return cgroup_tasks[0]; }
+/** @brief Enumerate the two user threads enrolled in the cgroup scenario. */
+struct task *sched_task_at(uint32_t index) { return index < 2 ? cgroup_tasks[index] : NULL; }
+/** @brief Resolve a modeled PID without changing scheduler ownership. */
+struct task *sched_find(uint32_t pid)
+{
+    for (uint32_t i = 0; i < 2; ++i)
+        if (cgroup_tasks[i] && cgroup_tasks[i]->pid == pid) return cgroup_tasks[i];
+    return devpts_actor && devpts_actor->pid == pid ? devpts_actor : NULL;
+}
+/** @brief Model the deferred-service handoff; never wake while holding the task lock. */
+void kernel_deferred_request(enum kernel_deferred_service service)
+{ assert(service == DEFERRED_VFS && !scheduler_lock.state); }
+uint32_t sched_pty_reference_count(uint32_t id) { return pty_transfer_count(id, 0); }
+uint32_t sched_pty_master_reference_count(uint32_t id) { return pty_transfer_count(id, 1); }
+int sched_hangup_user_tasks_for_pty(uint32_t id, uint32_t owner)
+{ (void)id; (void)owner; return 0; }
+int sched_signal_kernel_group(uint32_t group, int signal)
+{ (void)group; (void)signal; return 0; }
+int sched_signal_user_process(uint32_t pid, int signal)
+{ (void)pid; (void)signal; return 0; }
+int sched_process_group_orphaned(uint32_t group) { (void)group; return 0; }
+void sched_set_controlling_pty(uint32_t pid, uint32_t id)
+{ assert(devpts_actor && devpts_actor->pid == pid); devpts_actor->controlling_pty_id = id; }
+void task_epoll_remove_pty_description(struct task_pty_description *description)
+{ (void)description; }
+/** @brief Clear the fixture actor's controlling-terminal identity on hangup.
+ * @param id Internal session being detached. */
+void sched_clear_controlling_pty(uint32_t id)
+{ if (devpts_actor && devpts_actor->controlling_pty_id == id) devpts_actor->controlling_pty_id = 0; }
+/** @brief Model the empty advisory-lock and epoll registries in this fixture.
+ * @param owner Borrowed open description with no registered watches or locks. */
+void syscall_flock_release_owner(struct task_file *owner) { (void)owner; }
+/** @brief Observe close against an empty record-lock registry.
+ * @param task Borrowed actor. @param descriptor Borrowed descriptor. */
+void syscall_record_locks_close(struct task *task, struct task_file *descriptor)
+{ (void)task; (void)descriptor; }
+/** @brief Observe final close against the empty OFD lock registry.
+ * @param file Borrowed retiring description. */
+void syscall_record_locks_release(struct task_file *file) { (void)file; }
+/** @brief Retire an unwatched description in this fixture.
+ * @param description Borrowed open description. */
+void task_epoll_remove_file_description(struct task_file *description) { (void)description; }
+/** @brief Reject use of an unmodelled epoll object.
+ * @param epoll Unexpected owned object. */
+void task_epoll_destroy(struct task_epoll *epoll) { (void)epoll; abort(); }
+/** @brief Reject use of an unmodelled pidfd identity.
+ * @param identity Unexpected owned identity. */
+void sched_task_pidfd_put(struct task_identity *identity) { (void)identity; abort(); }
+/** @brief Reject release of an unmodelled input grab.
+ * @param kind Unexpected device kind. @param token Unexpected grab identity. */
+void input_evdev_release(uint32_t kind, uint64_t token) { (void)kind; (void)token; abort(); }
+/** @brief Check that generic close has no pipe resource to release.
+ * @param file Borrowed fixture description. */
+void task_pipe_release(struct task_file *file) { assert(!(file->flags & TASK_FILE_FLAG_PIPE)); }
+/** @brief Check that generic close has no Unix socket resource to release.
+ * @param file Borrowed fixture description. */
+void task_socket_release(struct task_file *file) { assert(!(file->flags & TASK_FILE_FLAG_SOCKET_UNIX)); }
+/** @brief Check that generic close has no Internet socket resource to release.
+ * @param file Borrowed fixture description. */
+void task_inet_release(struct task_file *file) { assert(!(file->flags & TASK_FILE_FLAG_SOCKET_INET)); }
+/** @brief Check that generic close has no shared-memory device to release.
+ * @param file Borrowed fixture description. */
+void task_shm_release(struct task_file *file) { assert(!task_device_is(file, STORAGE_DEV_KIND_SHM)); }
+/** @brief Model the empty queued-socket collector. */
+void task_socket_collect(void) {}
+/* The device entry point must route these tests to a real PTY endpoint. */
+int task_shm_attach(struct task_file *file, uint32_t size)
+{ (void)file; (void)size; abort(); }
+/** @brief Reject anonymous shmem in the regular-file mount fixture.
+ * @param file Unexpected destination OFD. @param path Unexpected memfd path.
+ * @return Does not return; the fixture does not create a memfd.
+ */
+int task_shm_reopen(struct task_file *file,const struct vfs_path *path)
+{ (void)file; (void)path; abort(); }
+/** @brief Reject FIFO rendezvous in the regular-file mount fixture.
+ * @param task Unexpected caller. @param node Unexpected FIFO, nullable on retry.
+ * @param flags Unexpected open flags. @param path Unexpected diagnostic name.
+ * @return Does not return; the fixture does not open FIFOs.
+ */
+int task_fifo_open(struct task *task,const struct storage_node *node,uint32_t flags,const char *path)
+{ (void)task; (void)node; (void)flags; (void)path; abort(); }
+int task_pipe_open(struct task *task,const struct vfs_path *path,uint32_t flags)
+{ (void)task; (void)path; (void)flags; abort(); }
+uint64_t input_evdev_cursor_now(void) { abort(); }
+uint32_t task_evdev_vt_hint(const struct task *task) { (void)task; abort(); }
+
 static uint64_t filesystem_sector_reads;
 static uintptr_t lookup_user_base;
 static size_t lookup_user_bytes;
+static uintptr_t statx_wait_output;
 bool user_range_ok(uint64_t address,uint64_t length)
 {
     if(!length)return true;
@@ -215,6 +338,12 @@ void sched_block_current(void){abort();}
 void sched_sleep_current_until(uint64_t wake_tick){(void)wake_tick;abort();}
 bool user_range_writable(uint64_t address,uint64_t length)
 {return user_range_ok(address,length);}
+/** @brief Model a resident input and one contended statx output page. */
+int user_range_readable(uint64_t address,uint64_t length)
+{
+    if(statx_wait_output && address==statx_wait_output)return -EAGAIN;
+    return user_range_ok(address,length) ? 0 : -EFAULT;
+}
 static unsigned readlink_waits;
 static struct storage_node sync_expected;
 static unsigned sync_errors;
@@ -251,6 +380,9 @@ static struct block_device_registration retirement_registration={
  * all disk-format, journal, cache and metadata code remains production code. */
 static bool metadata_async_read_probe;
 static unsigned metadata_commit_reads,metadata_resumable_reads;
+/* With a virtio-style resumable read, journal loading must not fall back to read-only. */
+static bool mount_journal_read_probe;
+static unsigned mount_journal_reads;
 static bool access_stat_failure;
 static unsigned access_stat_failures;
 int __real_storage_inode_stat(const struct storage_node *node,struct linux_stat_abi *value);
@@ -265,6 +397,10 @@ int __wrap_storage_read_device(const struct storage_volume *volume,uint64_t lba,
     if(metadata_async_read_probe) {
         ++metadata_commit_reads;
         if(storage_async_can_yield()){++metadata_resumable_reads;return -EAGAIN;}
+    }
+    if(mount_journal_read_probe && volume->ext4.journal) {
+        ++mount_journal_reads;
+        if(storage_async_can_yield())return -EAGAIN;
     }
     return __real_storage_read_device(volume,lba,count,buffer);
 }
@@ -337,8 +473,11 @@ int storage_read_iso_blocks(uint64_t lba,uint32_t blocks,void *buffer)
     if(offset>iso_image_size || length>iso_image_size-offset)return -5;
     memcpy(buffer,iso_image+offset,length);return 0;
 }
-/* Exercise the production initial attachment with the real optical parser.
- * The image owns /media but deliberately has no numbered optical directory. */
+/** @brief Exercise real ISO9660 boot attachments with and without /media.
+ * @return None. Boot without /media neither creates that directory nor mounts
+ * the disc. With /media present, bootstrap creates and covers the numbered
+ * target, exposing the exact read-only payload. Restores all fixture volumes.
+ */
 static void initial_optical_namespace(void)
 {
     assert(!storage_inode_purge_volume(0));
@@ -352,12 +491,23 @@ static void initial_optical_namespace(void)
         g_volumes[slot]=(struct storage_volume){.volume_id=slot,.kind=STORAGE_VOLUME_ANONYMOUS,
             .ready=true,.filesystem=STORAGE_FILESYSTEM_TMPFS,.fs_ops=&storage_tmpfs_ops,.tmpfs=fs};
     }
-    const char *directories[]={"/dev","/proc","/sys","/media"};
+    const char *directories[]={"/dev","/proc","/sys"};
+    struct tmpfs_super *fs=g_volumes[0].tmpfs;
     for(size_t i=0;i<sizeof(directories)/sizeof(directories[0]);++i)
-        assert(!tmpfs_create(g_volumes[0].tmpfs,directories[i],LINUX_S_IFDIR|0755,NULL,NULL));
-    assert(!storage_namespace_bootstrap());
+        assert(!tmpfs_create(fs,directories[i],LINUX_S_IFDIR|0755,NULL,NULL));
+    assert(!storage_namespace_bootstrap(true));
+    struct vfs_namespace *without_media=vfs_system_namespace();assert(without_media);
+    struct vfs_path root={0},node={0};assert(!vfs_namespace_root(without_media,&root));
+    assert(!vfs_path_lookup(without_media,&root,&root,"/dev/shm",0,&node));
+    vfs_path_put(&node);vfs_path_put(&root);
+    assert(tmpfs_lookup(fs,"/media",&(struct storage_node){0})==-ENOENT);
+    assert(g_volumes[3].ready && !g_volumes[3].vfs_mounts);
+    assert(!vfs_namespace_destroy(without_media));
+
+    assert(!tmpfs_create(fs,"/media",LINUX_S_IFDIR|0755,NULL,NULL));
+    assert(!storage_namespace_bootstrap(true));
     struct vfs_namespace *ns=vfs_system_namespace();assert(ns);
-    struct vfs_path root={0},optical={0};assert(!vfs_namespace_root(ns,&root));
+    struct vfs_path optical={0};assert(!vfs_namespace_root(ns,&root));
     assert(!vfs_path_lookup(ns,&root,&root,"/media/cdrom0",0,&optical));
     assert(vfs_path_context(&optical)==&g_volumes[3]);
     assert(vfs_path_mount_flags(&optical)&MS_RDONLY);
@@ -371,7 +521,7 @@ static void initial_optical_namespace(void)
         if(g_volumes[slot].tmpfs)tmpfs_destroy(g_volumes[slot].tmpfs);
         g_volumes[slot]=(struct storage_volume){0};
     }
-    puts("PASS initial optical attachment: real ISO, absent numbered target, explicit role and readonly exact payload");
+    puts("PASS initial optical attachment: real ISO, missing /media skipped, numbered target created when parent exists, readonly exact payload");
 }
 static void iso_filesystem(const char *input)
 {
@@ -558,6 +708,24 @@ static void create_held_file(const struct vfs_path *directory,bool visible)
                 assert(!vfs_path_remove(directory->mount->ns,&published,false));vfs_path_put(&published);
             }
         }
+        for(int budget=0;budget<12;++budget) {
+            struct vfs_path published={0},lookup={0};
+            test_fail_heap_after=budget;
+            int rc=vfs_path_create_device(directory,"atomic-device",LINUX_S_IFCHR,&atomic_mode,0xabcabcde,&published);
+            test_fail_heap_after=-1;
+            if(rc) {
+                assert(rc==-ENOMEM && !published.mount);
+                assert(vfs_path_lookup_child(directory,"atomic-device",&lookup)==-ENOENT);
+            } else {
+                assert(!vfs_path_remove(directory->mount->ns,&published,false));vfs_path_put(&published);
+            }
+        }
+        struct vfs_path rejected=*directory;
+        assert(vfs_path_create_node(directory,"invalid-device",LINUX_S_IFCHR,&atomic_mode,NULL,&rejected)==-EOPNOTSUPP);
+        assert(!rejected.mount && !rejected.dentry);
+        rejected=*directory;
+        assert(vfs_path_create_device(directory,"invalid-device",LINUX_S_IFREG,&atomic_mode,0,&rejected)==-EINVAL);
+        assert(!rejected.mount && !rejected.dentry);
     }
     if(vfs_path_node(directory)->flags&STORAGE_NODE_FLAG_EXT2) {
         no_post_create_volume=&g_volumes[vfs_path_node(directory)->volume_id];
@@ -1029,6 +1197,37 @@ static void held_task_paths(struct vfs_namespace *ns,const struct vfs_path *root
     struct vfs_path made={0};
     assert(!vfs_path_lookup_child(old_dir,"via-held-dir",&made));
     assert(!vfs_path_stat(&made,&resized) && (resized.st_mode&07777)==02750 && resized.st_uid==0 && resized.st_gid==97);
+    char device_name[32]="zero-device";
+    lookup_user_base=(uintptr_t)device_name;lookup_user_bytes=sizeof(device_name);
+    assert(!syscall_mknod_object(ns,&actor,3,(uintptr_t)device_name,LINUX_S_IFCHR|0666,0));
+    struct vfs_path device={0};
+    assert(!vfs_path_lookup_child(old_dir,device_name,&device));
+    assert(!vfs_path_stat(&device,&resized) && resized.st_mode==(LINUX_S_IFCHR|0640) &&
+           resized.st_uid==0 && resized.st_gid==97 && !resized.st_rdev);
+    assert(syscall_mknod_object(ns,&actor,3,(uintptr_t)device_name,LINUX_S_IFCHR|0666,0)==-EEXIST);
+    assert(!vfs_path_remove(ns,&device,false));vfs_path_put(&device);
+    strcpy(device_name,"wide-char");
+    assert(syscall_mknod_object(ns,&actor,3,(uintptr_t)device_name,LINUX_S_IFCHR|0666,0xabcabcde)==-EPERM);
+    assert(vfs_path_lookup_child(old_dir,device_name,&device)==-ENOENT);
+    strcpy(device_name,"zero-block");
+    assert(syscall_mknod_object(ns,&actor,3,(uintptr_t)device_name,LINUX_S_IFBLK|0666,0)==-EPERM);
+    actor.cap_effective=1ULL<<CAP_MKNOD;
+    const uint32_t device_types[]={LINUX_S_IFCHR,LINUX_S_IFBLK};
+    const char *device_names[]={"wide-char","wide-block"};
+    for(unsigned i=0;i<2;++i) {
+        strcpy(device_name,device_names[i]);
+        assert(!syscall_mknod_object(ns,&actor,3,(uintptr_t)device_name,device_types[i]|0666,0xabcabcde));
+        assert(!vfs_path_lookup_child(old_dir,device_name,&device));
+        assert(!vfs_path_stat(&device,&resized) && resized.st_mode==(device_types[i]|0640) &&
+               resized.st_uid==0 && resized.st_gid==97 && resized.st_rdev==0xabcabcde);
+        assert((vfs_path_node(&device)->flags&(STORAGE_NODE_FLAG_DEV_NODE|STORAGE_NODE_FLAG_RDEV))==
+               (STORAGE_NODE_FLAG_DEV_NODE|STORAGE_NODE_FLAG_RDEV));
+        assert(!vfs_path_remove(ns,&device,false));vfs_path_put(&device);
+    }
+    strcpy(device_name,"invalid-type");
+    assert(syscall_mknod_object(ns,&actor,3,(uintptr_t)device_name,LINUX_S_IFDIR|0755,0)==-EPERM);
+    assert(syscall_mknod_object(ns,&actor,3,(uintptr_t)device_name,LINUX_S_IFLNK|0777,0)==-EINVAL);
+    actor.cap_effective=0;
     struct {char old[32],name[32];} rename_names={"via-held-dir","renamed-held-dir"};
     lookup_user_base=(uintptr_t)&rename_names;lookup_user_bytes=sizeof(rename_names);
     assert(!syscall_rename_object(ns,&actor,3,(uintptr_t)rename_names.old,3,(uintptr_t)rename_names.name,0));
@@ -1290,12 +1489,39 @@ static int initial_devices(void *context,struct vfs_mount **out)
 {
     (void)context;assert(!vfs_system_namespace());return devfs_create_vfs_mount(out);
 }
+/** @brief Verify that boot rollback releases graph-owned native inode pins.
+ * @return None. Uses real managed native backends for the root and a child;
+ * a later missing required target must preserve ENOENT and retire both slot
+ * owners before returning, without leaving work for the deferred worker.
+ */
+static void initial_managed_rollback(void)
+{
+    struct storage_volume *root=&g_volumes[3],*child=&g_volumes[4];
+    for(unsigned slot=3;slot<=4;++slot) {
+        struct tmpfs_super *fs=NULL;assert(!g_volumes[slot].ready);
+        assert(!tmpfs_new(slot,0,NULL,0,0,&fs));
+        g_volumes[slot]=(struct storage_volume){.volume_id=slot,.kind=STORAGE_VOLUME_ANONYMOUS,
+            .ready=true,.filesystem=STORAGE_FILESYSTEM_TMPFS,.fs_ops=&storage_tmpfs_ops,
+            .tmpfs=fs,.vfs_managed=true};
+    }
+    assert(!tmpfs_create(root->tmpfs,"/child",LINUX_S_IFDIR|0755,NULL,NULL));
+    const struct vfs_boot_mount mounts[]={
+        {.target="/child",.create=initial_volume,.context=child},
+        {.target="/absent",.create=initial_devices}
+    };
+    assert(vfs_system_bootstrap(initial_volume,root,mounts,2)==-ENOENT);
+    assert(!vfs_system_namespace() && !vfs_reclaim_pending());
+    assert(!root->ready && !root->vfs_mounts && !storage_inode_volume_busy(3));
+    assert(!child->ready && !child->vfs_mounts && !storage_inode_volume_busy(4));
+    puts("PASS initial managed mount rollback: preserves ENOENT and retires child and root after dropping graph-owned pins");
+}
+
 static void initial_namespace(void)
 {
     struct vfs_boot_mount mounts[]={
-        {"/mnt",initial_volume,&g_volumes[2]},
-        {"/devices",initial_devices,NULL},
-        {"/absent",initial_devices,NULL}
+        {.target="/mnt",.create=initial_volume,.context=&g_volumes[2]},
+        {.target="/devices",.create=initial_devices},
+        {.target="/absent",.create=initial_devices}
     };
     assert(!vfs_system_namespace());
     assert(vfs_system_bootstrap(initial_volume,&g_volumes[0],mounts,3)==-ENOENT);
@@ -1324,11 +1550,11 @@ static void initial_namespace(void)
         assert(!storage_inode_volume_busy(0) && !storage_inode_volume_busy(2));
     }
     assert(succeeded);
-    struct vfs_boot_mount generated={"/initial-generated",initial_devices,NULL,true};
-    struct vfs_boot_mount missing_parent={"/initial-missing/child",initial_devices,NULL,true};
+    struct vfs_boot_mount generated={.target="/initial-generated",.create=initial_devices,.create_directory=true};
+    struct vfs_boot_mount missing_parent={.target="/initial-missing/child",.create=initial_devices,.create_directory=true};
     assert(vfs_system_bootstrap(initial_volume,&g_volumes[0],&missing_parent,1)==-ENOENT);
     assert(!tmpfs_create(g_volumes[0].tmpfs,"/initial-not-directory",LINUX_S_IFREG|0600,NULL,NULL));
-    struct vfs_boot_mount not_directory={"/initial-not-directory",initial_devices,NULL,true};
+    struct vfs_boot_mount not_directory={.target="/initial-not-directory",.create=initial_devices,.create_directory=true};
     assert(vfs_system_bootstrap(initial_volume,&g_volumes[0],&not_directory,1)==-ENOTDIR);
     assert(!tmpfs_unlink(g_volumes[0].tmpfs,"/initial-not-directory",false));
     bool generated_success=false;
@@ -1363,15 +1589,47 @@ static void initial_namespace(void)
 
 /* Only these two factory boundaries use independent RAM roots in this storage
  * bootstrap fixture. The procfs/inventory suites exercise the real providers;
- * this test composes the real root/devfs/volume/shm builder and its rollback. */
+ * this test composes the real root/devtmpfs/volume/shm builder and rollback. */
 static bool initial_sysfs_error;
-int proc_create_vfs_mount(struct vfs_mount **out)
-{assert(!vfs_system_namespace());return storage_create_vfs_mount(&g_volumes[4],NULL,out);}
-int sysfs_create_vfs_mount(struct vfs_mount **out)
+static char proc_fixture_options[128];
+static struct storage_volume *boot_device_volume;
+/** @brief Check boot rollback retires every temporary runtime instance.
+ * @return None. The shared device backing retains exactly one private mount.
+ */
+static void initial_runtime_retired(void)
+{
+    assert(boot_device_volume && boot_device_volume->vfs_mounts==1);
+    for(uint32_t id=STORAGE_RUNTIME_TMPFS_FIRST;id<=STORAGE_RUNTIME_TMPFS_LAST;++id)
+        assert(storage_mounted_volume(id)==
+            (id==boot_device_volume->volume_id ? boot_device_volume : NULL));
+}
+/** @brief Validate the proc options used by this constructor-boundary fixture. */
+int proc_validate_mount_options(const char *options)
+{
+    return !strcmp(options,"hidepid=invisible") || !strcmp(options,"gid=77") ? 0 : -EINVAL;
+}
+/** @brief Capture proc options before the independent RAM-root fixture is built. */
+int proc_create_vfs_mount_options(const char *options,struct vfs_mount **out)
 {
     assert(!vfs_system_namespace());
+    assert(strlen(options)<sizeof(proc_fixture_options));
+    strcpy(proc_fixture_options,options);
+    return storage_create_vfs_mount(&g_volumes[4],NULL,out);
+}
+int proc_create_vfs_mount(struct vfs_mount **out)
+{return proc_create_vfs_mount_options("",out);}
+static struct net_namespace *sysfs_fixture_network;
+int sysfs_create_vfs_mount_in_net(struct net_namespace *network,struct vfs_mount **out)
+{
+    assert(!vfs_system_namespace());
+    sysfs_fixture_network=network;
     if(initial_sysfs_error){*out=NULL;return -EIO;}
     return storage_create_vfs_mount(&g_volumes[5],NULL,out);
+}
+int sysfs_create_vfs_mount(struct vfs_mount **out)
+{
+    const struct task *task=sched_current_task();
+    return sysfs_create_vfs_mount_in_net(task ? task->net_ns : NULL,out);
 }
 /** @brief Verify default and explicit access policy on actual boot attachments.
  * @return None. Uses the production bootstrap/tmpfs graph, restores raw volume
@@ -1400,7 +1658,7 @@ static void initial_root_access_policy(void)
         g_volumes[0].mount_flags=cases[i].input;
         g_volumes[0].fs_ops=cases[i].forced_readonly==1 ? &readonly_ops : saved_ops;
         g_volumes[0].read_only_reason=cases[i].forced_readonly==2 ? STORAGE_EXT4_READ_ONLY_JOURNAL_CORRUPT : saved_readonly;
-        assert(!storage_namespace_bootstrap());
+        assert(!storage_namespace_bootstrap(true));
         struct vfs_namespace *ns=vfs_system_namespace();assert(ns);
         struct vfs_path root={0},file={0};assert(!vfs_namespace_root(ns,&root));
         assert((vfs_path_mount_flags(&root)&VFS_MOUNT_POLICY_MASK)==cases[i].policy);
@@ -1435,8 +1693,7 @@ static void initial_root_access_policy(void)
             }
         }
         vfs_path_put(&file);vfs_path_put(&root);assert(!vfs_namespace_destroy(ns));
-        assert(g_volumes[3].ready && g_volumes[3].tmpfs && !storage_inode_volume_busy(3));
-        tmpfs_destroy(g_volumes[3].tmpfs);g_volumes[3]=(struct storage_volume){0};
+        initial_runtime_retired();
     }
     g_volumes[0].mount_flags=saved_flags;g_volumes[0].fs_ops=saved_ops;
     g_volumes[0].read_only_reason=saved_readonly;test_wall_seconds=saved_clock;
@@ -1444,6 +1701,9 @@ static void initial_root_access_policy(void)
     puts("PASS boot root default relatime, explicit noatime/strictatime, statfs, cross-second reads and unchanged volume flags");
 }
 
+/** @brief Verify writable boot devices and rollback with every disk slot occupied.
+ * @param rootfs Borrowed base tmpfs for the boot mountpoints.
+ */
 static void production_initial_namespace(struct tmpfs_super *rootfs)
 {
     assert(!tmpfs_create(rootfs,"/boot",LINUX_S_IFDIR|0755,NULL,NULL));
@@ -1455,13 +1715,18 @@ static void production_initial_namespace(struct tmpfs_super *rootfs)
         struct tmpfs_super *fs=NULL;assert(!tmpfs_new(slot,0,"size=0,nr_inodes=0",0,0,&fs));
         g_volumes[slot]=(struct storage_volume){.volume_id=slot,.kind=STORAGE_VOLUME_ANONYMOUS,.ready=true,.filesystem=STORAGE_FILESYSTEM_TMPFS,.fs_ops=&storage_tmpfs_ops,.tmpfs=fs};
     }
+    /* Occupied non-optical disk slots are not themselves boot attachments. */
+    for(unsigned slot=STORAGE_VOLUME_DYNAMIC_FIRST;slot<STORAGE_MAX_VOLUMES;++slot)
+        if(!g_volumes[slot].ready)
+            g_volumes[slot]=(struct storage_volume){.volume_id=slot,.ready=true};
 
     initial_sysfs_error=true;
-    assert(storage_namespace_bootstrap()==-EIO && !vfs_system_namespace());
-    assert(!g_volumes[3].ready && !g_volumes[3].tmpfs);initial_sysfs_error=false;
+    assert(storage_namespace_bootstrap(true)==-EIO && !vfs_system_namespace());
+    boot_device_volume=storage_mounted_volume(STORAGE_RUNTIME_TMPFS_FIRST);
+    initial_runtime_retired();initial_sysfs_error=false;
     bool success=false;
     for(int budget=0;budget<80;++budget) {
-        test_fail_heap_after=budget;int rc=storage_namespace_bootstrap();test_fail_heap_after=-1;
+        test_fail_heap_after=budget;int rc=storage_namespace_bootstrap(true);test_fail_heap_after=-1;
         if(rc)assert(rc==-ENOMEM && !vfs_system_namespace());
         else {
             struct vfs_namespace *ns=vfs_system_namespace();assert(ns);
@@ -1477,14 +1742,39 @@ static void production_initial_namespace(struct tmpfs_super *rootfs)
             assert(!vfs_path_lookup(ns,&root,&root,"/mnt",0,&alias_point));
             assert(!storage_create_vfs_mount(&g_volumes[2],NULL,&alias_mount));
             assert(!vfs_mount_attach(ns,alias_mount,&alias_point));vfs_mount_put(alias_mount);vfs_path_put(&alias_point);
+            struct vfs_path devices={0},journal_link={0};
+            struct reliefos_permissions link_mode={0777,0,0};
+            const char *journal_target="/run/systemd/journal/dev-log";
+            assert(!vfs_path_lookup(ns,&root,&root,"/dev",0,&devices));
+            assert(!strcmp(devices.mount->filesystem,"devtmpfs"));
+            assert(vfs_path_context(&devices)==boot_device_volume);
+            assert(!(vfs_path_mount_flags(&devices)&MS_RDONLY));
+            assert(!vfs_path_create_node(&devices,"log",LINUX_S_IFLNK,&link_mode,
+                journal_target,&journal_link));
+            char target[64]={0};size_t target_length=0;
+            assert(!vfs_path_readlink(&journal_link,target,sizeof(target),&target_length));
+            assert(target_length==strlen(journal_target) && !memcmp(target,journal_target,target_length));
+            struct vfs_mount *device_alias=NULL;struct vfs_path alias_root={0},alias_link={0};
+            assert(!devtmpfs_create_vfs_mount(NULL,0,NULL,&device_alias));
+            assert(!vfs_mount_detached_root(device_alias,&alias_root));vfs_mount_put(device_alias);
+            assert(!vfs_path_lookup_child(&alias_root,"log",&alias_link));
+            assert(vfs_path_same_inode(&journal_link,&alias_link));
+            vfs_path_put(&alias_link);vfs_path_put(&alias_root);
+            assert(!vfs_path_remove(ns,&journal_link,false));
+            vfs_path_put(&journal_link);vfs_path_put(&devices);
             assert(!vfs_path_lookup(ns,&root,&root,"/dev/null",0,&node));
-            assert(vfs_path_node(&node)->first_cluster==STORAGE_DEV_KIND_NULL);vfs_path_put(&node);
+            struct linux_stat_abi device_status;
+            assert(!vfs_path_stat(&node,&device_status));
+            assert((device_status.st_mode&LINUX_S_IFMT)==LINUX_S_IFCHR && device_status.st_rdev==0x103);
+            vfs_path_put(&node);
             assert(!vfs_path_lookup(ns,&root,&root,"/proc",0,&node));assert(vfs_path_node(&node)->volume_id==4);vfs_path_put(&node);
             assert(!vfs_path_lookup(ns,&root,&root,"/sys",0,&node));assert(vfs_path_node(&node)->volume_id==5);vfs_path_put(&node);
             assert(!vfs_path_lookup(ns,&root,&root,"/mnt/new",0,&node));assert(vfs_path_node(&node)->volume_id==2);vfs_path_put(&node);
             assert(!vfs_path_lookup(ns,&root,&root,"/dev/shm",0,&node));
             assert(vfs_path_node(&node)->flags&STORAGE_NODE_FLAG_TMPFS);
-            assert(vfs_path_context(&node)==&g_volumes[3]);
+            uint32_t shm_id=vfs_path_node(&node)->volume_id;
+            assert(shm_id>=STORAGE_RUNTIME_TMPFS_FIRST &&
+                vfs_path_context(&node)==storage_mounted_volume(shm_id));
             struct reliefos_permissions mode;assert(!vfs_path_permissions(&node,&mode,false));
             assert(mode.mode==01777 && !mode.uid && !mode.gid);
             create_held_file(&node,true);vfs_path_put(&node);
@@ -1500,16 +1790,19 @@ static void production_initial_namespace(struct tmpfs_super *rootfs)
             g_volumes[2].data_partition_mount=false;g_volumes[2].source_disk_id=0;g_volumes[2].source_partition_index=0;
             vfs_path_put(&mounted);vfs_path_put(&destination);vfs_path_put(&root);
             assert(!vfs_namespace_destroy(ns));
-            assert(g_volumes[3].ready && g_volumes[3].tmpfs && !storage_inode_volume_busy(3));
-            tmpfs_destroy(g_volumes[3].tmpfs);g_volumes[3]=(struct storage_volume){0};success=true;
+            assert(!storage_mounted_volume(shm_id));success=true;
         }
-        assert(!g_volumes[3].ready && !g_volumes[3].tmpfs);
+        initial_runtime_retired();
+        for(unsigned slot=STORAGE_VOLUME_DYNAMIC_FIRST;slot<STORAGE_MAX_VOLUMES;++slot)
+            assert(g_volumes[slot].ready);
         for(unsigned slot=0;slot<STORAGE_MAX_VOLUMES;++slot)assert(!storage_inode_volume_busy(slot));
     }
     assert(success);
     initial_root_access_policy();
-    for(unsigned slot=4;slot<=5;++slot){tmpfs_destroy(g_volumes[slot].tmpfs);g_volumes[slot]=(struct storage_volume){0};}
-    puts("PASS storage initial namespace adapter: explicit root/devfs/providers/volume/shm, sticky volatile storage,80 allocation budgets and failed-provider rollback");
+    for(unsigned slot=STORAGE_VOLUME_DYNAMIC_FIRST;slot<STORAGE_MAX_VOLUMES;++slot) {
+        tmpfs_destroy(g_volumes[slot].tmpfs);g_volumes[slot]=(struct storage_volume){0};
+    }
+    puts("PASS storage initial namespace adapter: shared writable devtmpfs, journal symlink, device identity, sticky shm,80 allocation budgets and failed-provider rollback");
 }
 
 #include "mount_fixture_ops.h"
@@ -1674,6 +1967,7 @@ static void cluster_filesystem(const char *input,const char *output,bool extende
     uint8_t *image=calloc(1,(size_t)bytes+512);assert(image);
     test_memory_bind(volume,image,(uint64_t)bytes+512);
     assert(fread(test_memory_bytes(volume)+512,1,(size_t)bytes,file)==(size_t)bytes && !fclose(file));
+    runtime_block_mount_api(image+512, (uint32_t)((uint64_t)bytes/512), extended ? "exfat" : "vfat");
     if(!extended)readonly_fat_mounts(image+512,(uint32_t)((uint64_t)bytes/512));
     g_active_volume=volume;assert(!(extended ? exfat_mount() : fat32_mount()));
     volume->fs_ops=extended ? &storage_exfat_ops : &storage_fat_ops;
@@ -1923,7 +2217,7 @@ static void initial_disk_root_access(struct vfs_namespace *existing,struct stora
         g_volumes[slot]=(struct storage_volume){.volume_id=slot,.kind=STORAGE_VOLUME_ANONYMOUS,
             .ready=true,.filesystem=STORAGE_FILESYSTEM_TMPFS,.fs_ops=&storage_tmpfs_ops,.tmpfs=fs};
     }
-    assert(!g_volumes[3].ready && !storage_namespace_bootstrap());
+    assert(!g_volumes[3].ready && !storage_namespace_bootstrap(true));
     struct vfs_namespace *ns=vfs_system_namespace();assert(ns);
     struct vfs_path root={0},file={0};assert(!vfs_namespace_root(ns,&root));
     assert(vfs_path_context(&root)==volume && (vfs_path_mount_flags(&root)&MS_RELATIME));
@@ -1941,7 +2235,8 @@ static void initial_disk_root_access(struct vfs_namespace *existing,struct stora
     assert(volume->mount_flags==original_flags);
     assert(vfs_path_mount_flags(&existing_root)==existing_policy);vfs_path_put(&existing_root);
     vfs_path_put(&file);vfs_path_put(&root);assert(!vfs_namespace_destroy(ns));
-    for(unsigned slot=3;slot<=5;++slot) {
+    initial_runtime_retired();
+    for(unsigned slot=4;slot<=5;++slot) {
         assert(g_volumes[slot].ready && g_volumes[slot].tmpfs && !storage_inode_volume_busy(slot));
         tmpfs_destroy(g_volumes[slot].tmpfs);g_volumes[slot]=(struct storage_volume){0};
     }
@@ -1955,6 +2250,8 @@ static void ext_family(const char *input,const char *output)
 {
     load_volume(input,0);
     struct storage_volume *volume=&g_volumes[0];
+    runtime_block_mount_api(test_memory_bytes(volume), (uint32_t)(test_memory_length(volume)/512),
+        volume->filesystem==STORAGE_FILESYSTEM_EXT4 ? "ext4" : "ext2");
     assert(!storage_ext4_ops.mkdir(volume,"/kept"));
     struct storage_node created;
     assert(!storage_ext4_ops.create(volume,"/kept/file",0100644,1000,1000,&created));
@@ -1967,6 +2264,28 @@ static void ext_family(const char *input,const char *output)
     struct vfs_path root={0},directory={0},file={0},link={0};
     assert(!vfs_namespace_root(&ns,&root));
     real_mount_description(&ns,&root,volume->filesystem==STORAGE_FILESYSTEM_EXT4 ? "ext4" : "ext2","rw");
+    const char *existing_names[]={"legacy-char","wide-existing-block"};
+    const uint32_t existing_types[]={LINUX_S_IFCHR,LINUX_S_IFBLK};
+    const uint32_t existing_devices[]={0x103,0xabcabcde};
+    struct vfs_path device={0};struct linux_stat_abi device_status;
+    for(unsigned i=0;i<2;++i) {
+        assert(!vfs_path_lookup_child(&root,existing_names[i],&device));
+        assert(!vfs_path_stat(&device,&device_status));
+        assert((device_status.st_mode&LINUX_S_IFMT)==existing_types[i] &&
+               device_status.st_rdev==existing_devices[i]);
+        assert((vfs_path_node(&device)->flags&(STORAGE_NODE_FLAG_DEV_NODE|STORAGE_NODE_FLAG_RDEV))==
+               (STORAGE_NODE_FLAG_DEV_NODE|STORAGE_NODE_FLAG_RDEV));
+        vfs_path_put(&device);
+    }
+    const char *new_names[]={"new-wide-char","new-wide-block"};
+    const struct reliefos_permissions device_mode={0640,1901,2901};
+    for(unsigned i=0;i<2;++i) {
+        assert(!vfs_path_create_device(&root,new_names[i],existing_types[i],&device_mode,0xabcabcde,&device));
+        assert(!vfs_path_stat(&device,&device_status));
+        assert(device_status.st_mode==(existing_types[i]|0640) && device_status.st_uid==1901 &&
+               device_status.st_gid==2901 && device_status.st_rdev==0xabcabcde);
+        vfs_path_put(&device);
+    }
     create_held_file(&root,true);
     assert(!vfs_path_lookup(&ns,&root,&root,"kept",VFS_LOOKUP_FOLLOW,&directory));
     assert(!vfs_path_lookup(&ns,&root,&directory,"file",VFS_LOOKUP_FOLLOW,&file));
@@ -2004,6 +2323,21 @@ static void ext_family(const char *input,const char *output)
     assert(!fclose(result));
     storage_ext4_journal_close(volume);test_memory_release(volume);
     *volume=(struct storage_volume){0};storage_cache_invalidate();
+    load_volume(output,0);
+    assert(!storage_create_vfs_mount(volume,NULL,&mount));
+    assert(!vfs_namespace_init(&ns,mount));vfs_mount_put(mount);
+    assert(!vfs_namespace_root(&ns,&root));
+    for(unsigned i=0;i<2;++i) {
+        assert(!vfs_path_lookup_child(&root,new_names[i],&device));
+        assert(!vfs_path_stat(&device,&device_status));
+        assert(device_status.st_mode==(existing_types[i]|0640) && device_status.st_uid==1901 &&
+               device_status.st_gid==2901 && device_status.st_rdev==0xabcabcde);
+        vfs_path_put(&device);
+    }
+    vfs_path_put(&root);assert(!vfs_namespace_destroy(&ns) && !storage_inode_volume_busy(0));
+    storage_ext4_journal_close(volume);test_memory_release(volume);
+    *volume=(struct storage_volume){0};storage_cache_invalidate();
+    puts("PASS real ext-family device inodes: legacy and wide rdev reads, creation and reload");
     puts("PASS real ext-family mount backend: inode-relative namei, native symlinks and held-unlink/removed-directory lifetime");
 }
 
@@ -2046,6 +2380,59 @@ static void device_mount_objects(struct vfs_namespace *ns,const struct vfs_path 
     puts("PASS real devfs mount: independent attachment/flag, null/input/shm nodes, directory iteration and MS_MOVE");
 }
 
+/** @brief Keep many isolated tmpfs backends alive without borrowing disk slots. */
+static void runtime_tmpfs_capacity(void)
+{
+    enum { count = STORAGE_MAX_VOLUMES + 12 };
+    struct vfs_path roots[count] = {0}, files[count] = {0};
+    uint64_t devices[count] = {0};
+    unsigned disk_slots = 0;
+    for (unsigned i = STORAGE_VOLUME_DYNAMIC_FIRST; i < STORAGE_MAX_VOLUMES; ++i)
+        disk_slots += g_volumes[i].ready;
+    for (unsigned i = 0; i < count; ++i) {
+        struct vfs_mount *mount = NULL;
+        assert(!storage_new_tmpfs_mount("private", MS_NOSUID, NULL, 0, 0, &mount));
+        assert(!vfs_mount_detached_root(mount, &roots[i]));
+        struct linux_stat_abi st;
+        assert(!vfs_path_stat(&roots[i], &st));
+        assert(st.st_dev && st.st_dev == mount->device && !(st.st_dev & 0xfff00u));
+        devices[i] = st.st_dev;
+        for (unsigned j = 0; j < i; ++j)
+            assert(devices[i] != devices[j]);
+        vfs_mount_put(mount);
+
+        struct reliefos_permissions mode = {0600, 0, 0};
+        assert(!vfs_path_new_file(&roots[i], "same-name", &mode, &files[i]));
+        uint32_t bytes = 0; unsigned char value = i;
+        assert(!vfs_path_write(&files[i], 0, &value, 1, &bytes) && bytes == 1);
+    }
+    unsigned used = 0;
+    for (unsigned i = STORAGE_VOLUME_DYNAMIC_FIRST; i < STORAGE_MAX_VOLUMES; ++i)
+        used += g_volumes[i].ready;
+    assert(disk_slots == used);
+    for (unsigned i = 0; i < count; ++i) {
+        const struct storage_node *node = vfs_path_node(&files[i]);
+        uint64_t flags = 0;
+        assert(!storage_node_mount_flags(node, &flags) && (flags & MS_NOSUID));
+        assert(storage_volume_device(node->volume_id) == devices[i]);
+        assert(!vfs_path_sync(&files[i], true, false));
+
+        unsigned char value = 0; uint32_t bytes = 0;
+        assert(!vfs_path_read(&files[i], 0, &value, 1, &bytes) && bytes == 1 && value == i);
+        struct linux_stat_abi st;
+        assert(!vfs_path_stat(&files[i], &st) && st.st_dev == devices[i]);
+        uint32_t id = node->volume_id;
+        vfs_path_put(&files[i]);
+        vfs_path_put(&roots[i]);
+        assert(!storage_volume_device(id) && storage_sync_volume(id) == -ENODEV);
+    }
+    struct vfs_mount *replacement = NULL;
+    assert(!storage_new_tmpfs_mount("replacement", 0, NULL, 0, 0, &replacement));
+    assert(replacement->device == devices[0]); /* the now-retired ID is reusable */
+    vfs_mount_put(replacement);
+    puts("PASS runtime tmpfs capacity: independent identities and data, disk slots untouched, final release");
+}
+
 /* Runtime backends belong to graph attachments. No target pathname is stored
  * in the volume, and a bare inode writer/root pin must also prevent teardown. */
 static void runtime_mount_objects(struct vfs_namespace *ns,const struct vfs_path *root,struct tmpfs_super *fs)
@@ -2068,7 +2455,7 @@ static void runtime_mount_objects(struct vfs_namespace *ns,const struct vfs_path
         if(rc)assert(rc==-ENOMEM && !mount);
         else {assert(mount);vfs_mount_put(mount);mount=NULL;}
         unsigned after=0;for(unsigned i=0;i<STORAGE_MAX_VOLUMES;++i)after+=g_volumes[i].ready;
-        assert(after==before);
+        assert(after==before && !storage_mounted_volume(STORAGE_RUNTIME_TMPFS_FIRST));
     }
     assert(!storage_new_tmpfs_mount("runtime source",MS_NOSUID|MS_NODEV,"size=8192,nr_inodes=16,mode=0750",1700,2700,&mount));
     assert(!vfs_mount_attach(ns,mount,&point));vfs_mount_put(mount);
@@ -2087,6 +2474,7 @@ static void runtime_mount_objects(struct vfs_namespace *ns,const struct vfs_path
     assert(!vfs_path_remount(&mounted,MS_RDONLY|MS_NOSUID|MS_NODEV));
     uint32_t written=99;
     assert(vfs_path_write(&file,0,"x",1,&written)==-EROFS && !written);
+    assert(vfs_path_create_device(&mounted,"readonly-device",LINUX_S_IFCHR,&mode,0x103,NULL)==-EROFS);
     /* The backend's original held physical identity still governs remounts,
      * including after disconnect; reject before changing either policy. */
     struct block_device_registration physical={.info={.device=block_device_allocate_number(false),
@@ -2115,8 +2503,9 @@ static void runtime_mount_objects(struct vfs_namespace *ns,const struct vfs_path
     assert(vfs_mount_unmount(ns,&mounted)==-EBUSY);assert(!storage_inode_put(root_pin));
     assert(!vfs_path_sync(&mounted,true,false));
     assert(!vfs_mount_unmount(ns,&mounted));
+    uint32_t id=volume->volume_id;
     assert(volume->ready); /* final held path still owns the detached backend */
-    vfs_path_put(&mounted);assert(!volume->ready);
+    vfs_path_put(&mounted);assert(!storage_mounted_volume(id));
     vfs_path_put(&point);vfs_path_put(&destination);
     puts("PASS owned runtime tmpfs mounts: allocation rollback, root credentials, held writer/raw-inode busy checks, remount, MS_MOVE and final backend release");
 }
@@ -2124,6 +2513,7 @@ static void runtime_mount_objects(struct vfs_namespace *ns,const struct vfs_path
 /* Test the real storage finish/discard path, not only a synthetic backend's
  * callback. A detached final mount must not abandon a retained raw inode or
  * lose the backing context after a controller flush failure. */
+/** @brief Keep a runtime ID reserved until VFS finish and the final put succeed. */
 static void runtime_failed_teardown(void)
 {
     for(unsigned mode=0;mode<3;++mode) {
@@ -2156,10 +2546,61 @@ static void runtime_failed_teardown(void)
             assert(vfs_reclaim_mounts(8)==1);
             if(mode==1)assert(retirement_flush_calls==3);
         }
-        assert(!volume->ready && !volume->vfs_mounts && !vfs_reclaim_mounts(8));
+        assert(!storage_mounted_volume(slot) && !vfs_reclaim_mounts(8));
         if(mode==1)assert(!unregister_block_device(&retirement_registration));
     }
     puts("PASS actual backend deferred teardown: raw-inode wait, failed device flush, no allocation, slot retention, revived membership and final retry");
+}
+
+/** @brief Exercise access, failed publication and final lifetime of a detached mount. */
+static void runtime_detached_mount(struct vfs_namespace *ns,const struct vfs_path *root)
+{
+    struct vfs_mount *mount=NULL;
+    struct vfs_path detached={0},file={0},found={0},point={0},mounted={0};
+    assert(!storage_new_tmpfs_mount("detached",MS_NOSUID,
+        "size=8192,nr_inodes=16,mode=0700",1000,1000,&mount));
+    uint32_t id=mount->root->node.volume_id;
+    struct vfs_path private_root={mount,mount->root};
+    assert(vfs_path_lookup(ns,root,&private_root,".",0,&found)==-EXDEV);
+    assert(!vfs_mount_detached_root(mount,&detached));
+    assert(vfs_mount_set_flags(mount,0)==-EBUSY);
+    assert(vfs_mount_describe(mount,"changed","tmpfs",0)==-EBUSY);
+    assert(!vfs_path_lookup(ns,root,&detached,".",0,&found));
+    assert(vfs_path_equal(&detached,&found));vfs_path_put(&found);
+    struct reliefos_permissions mode={0600,1000,1000};
+    assert(!vfs_path_new_file(&detached,"credential",&mode,&file));
+    assert(!vfs_path_lookup(ns,root,&detached,"credential",0,&found));
+    assert(vfs_path_equal(&file,&found));vfs_path_put(&found);
+    char name[64];
+    assert(!vfs_path_format_link(NULL,NULL,&file,name,sizeof(name)) && !strcmp(name,"/credential"));
+    assert(!vfs_path_getcwd(ns,root,&detached,name,sizeof(name)) && !strcmp(name,"(unreachable)/"));
+    assert(vfs_path_remount_options(&detached,MS_RDONLY|MS_NOSUID,"size=invalid")==-EINVAL);
+    assert(!(vfs_path_mount_flags(&detached)&MS_RDONLY));
+    struct storage_inode_ref *writer=NULL;
+    assert(!storage_inode_get(vfs_path_node(&file),&writer));
+    assert(!storage_inode_write_get(writer));
+    assert(vfs_path_remount(&detached,MS_RDONLY|MS_NOSUID)==-EBUSY);
+    storage_inode_write_put(writer);assert(!storage_inode_put(writer));
+    assert(!vfs_path_remount(&detached,MS_RDONLY|MS_NOSUID));
+    uint32_t written=0;
+    assert(vfs_path_write(&file,0,"x",1,&written)==-EROFS && !written);
+    assert(!vfs_path_lookup(ns,root,root,"/mnt/old",0,&point));
+    assert(vfs_mount_attach(ns,mount,&point)==-ENOTDIR);
+    vfs_path_put(&point);
+    assert(!vfs_path_lookup(ns,root,&detached,"credential",0,&found));
+    vfs_path_put(&found);
+    assert(!vfs_path_lookup(ns,root,root,"/runtime-source",0,&point));
+    assert(!vfs_mount_attach(ns,mount,&point));
+    assert(vfs_mount_detached_root(mount,&found)==-EBUSY);
+    vfs_mount_put(mount);
+    assert(!vfs_path_lookup(ns,root,root,"/runtime-source",0,&mounted));
+    assert(vfs_path_equal(&mounted,&detached));
+    assert(vfs_path_mount_flags(&mounted)&MS_RDONLY);
+    vfs_path_put(&file);vfs_path_put(&detached);
+    assert(!vfs_mount_unmount(ns,&mounted));
+    vfs_path_put(&mounted);vfs_path_put(&point);
+    assert(!storage_mounted_volume(id));
+    puts("PASS detached tmpfs access: reconfigure rollback, failed attachment, publication and final release");
 }
 
 /* Linux keeps nosuid/nodev/noexec/atime on each attachment while the backing
@@ -2173,6 +2614,7 @@ static void runtime_attachment_policies(struct vfs_namespace *ns,const struct vf
     struct vfs_mount *first=NULL,*second=NULL;
     assert(!storage_new_tmpfs_mount("policy",MS_NOSUID|MS_NODEV|MS_RELATIME,NULL,1700,2700,&first));
     struct storage_volume *volume=first->context;
+    uint32_t id=volume->volume_id;
     assert(!storage_create_vfs_mount(volume,NULL,&second));
     assert(!vfs_mount_set_flags(second,MS_NOEXEC|MS_NOATIME));
     assert(!vfs_mount_attach(ns,first,&a) && !vfs_mount_attach(ns,second,&b));
@@ -2223,7 +2665,7 @@ static void runtime_attachment_policies(struct vfs_namespace *ns,const struct vf
     assert(!vfs_path_read(&alias,0,bytes,sizeof(bytes),&done) && done==4 && !memcmp(bytes,"kept",4));
     assert(vfs_path_mount_flags(&two)==(MS_NOEXEC|MS_NOATIME));
     vfs_path_put(&alias);assert(!vfs_mount_unmount(ns,&two));vfs_path_put(&two);
-    assert(!volume->ready);vfs_path_put(&a);vfs_path_put(&b);
+    assert(!storage_mounted_volume(id));vfs_path_put(&a);vfs_path_put(&b);
     puts("PASS independent attachment policy/statfs/atime with shared readonly backing and last-mount lifetime");
 }
 
@@ -2278,6 +2720,13 @@ static void runtime_boot_objects(struct vfs_namespace *ns,const struct vfs_path 
     puts("PASS boot runtime actual objects: RAM root, >5KiB depth, literal symlink removal, same-FS mount boundary, modes and OOM cleanup");
 }
 
+/** @brief Invoke a mount syscall with the production lookup retry scope.
+ * @param ns Borrowed mount graph. @param task Execution-owned fixture actor.
+ * @param number Linux syscall number. @param a0 First syscall operand.
+ * @param a1 Second syscall operand. @param a2 Third syscall operand.
+ * @param a3 Fourth syscall operand. @param a4 Fifth syscall operand.
+ * @return Syscall result; EAGAIN retains the scope for a later retry.
+ */
 static int64_t scoped_mount_call(struct vfs_namespace *ns,struct task *task,uint64_t number,
                                    uint64_t a0,uint64_t a1,uint64_t a2,uint64_t a3,uint64_t a4)
 {
@@ -2287,6 +2736,1402 @@ static int64_t scoped_mount_call(struct vfs_namespace *ns,struct task *task,uint
     if(rc!=-EAGAIN)task_lookup_scope_cancel(task);
     return rc;
 }
+
+/** @brief Mount a real registered read-only block image through fsopen and move_mount.
+ * @param bytes Borrowed native filesystem image. @param sectors Image size in sectors.
+ * @param type Registered filesystem name. All descriptors, devices and mounts retire.
+ */
+static void runtime_block_mount_api(const uint8_t *bytes, uint32_t sectors, const char *type)
+{
+    static const struct block_device_operations operations={.read=readonly_fat_read};
+    struct readonly_fat_image image={.bytes=bytes,.sectors=sectors};
+    struct block_device_registration device={.info={.device=block_device_allocate_number(false),
+        .blocks=sectors,.block_size=512,.max_blocks=128,.flags=BLOCK_DEVICE_READ_ONLY,
+        .transport=BLOCK_TRANSPORT_USB},.operations=&operations,.context=&image};
+    assert(!register_block_device(&device));
+    uint32_t disk=readonly_disk_slot(device.info.device);
+    struct vfs_mount *mount=NULL;
+    struct vfs_namespace ns={0};
+    struct vfs_path root={0},node={0};
+    assert(!storage_new_tmpfs_mount("none",0,"",0,0,&mount));
+    assert(!vfs_namespace_init(&ns,mount));vfs_mount_put(mount);
+    assert(!vfs_namespace_root(&ns,&root));
+    struct reliefos_permissions mode={0755,0,0};
+    assert(!vfs_path_create_node(&root,"target",LINUX_S_IFDIR,&mode,NULL,&node));vfs_path_put(&node);
+    assert(!vfs_path_create_device(&root,"source",LINUX_S_IFBLK,&mode,
+        storage_block_rdev(STORAGE_BLOCK_VOLUME_ID(disk,-1)),&node));vfs_path_put(&node);
+    assert(!vfs_path_create_node(&root,"disk",LINUX_S_IFLNK,&mode,"source",&node));vfs_path_put(&node);
+    assert(!vfs_path_create_device(&root,"character",LINUX_S_IFCHR,&mode,0x103,&node));vfs_path_put(&node);
+    struct {
+        char type[16],source[8],device[16],ro[4],rw[4],uid[4],value[8],unknown[16],empty[1],target[16];
+    } user={"","source","/disk","ro","rw","uid","42","unknown","","/target"};
+    strcpy(user.type,type);
+    struct task actor={.pid=913,.cap_effective=1ULL<<CAP_SYS_ADMIN};
+    sched_task_limits(&actor)->nofile.rlim_cur=32;
+    vfs_path_get(&root,&actor.fs_paths.root);vfs_path_get(&root,&actor.fs_paths.cwd);
+    lookup_user_base=(uintptr_t)&user;lookup_user_bytes=sizeof(user);
+    sched_task_limits(&actor)->nofile.rlim_cur=0;
+    assert(scoped_mount_call(&ns,&actor,__NR_fsopen,(uintptr_t)user.type,0,0,0,0)==-EMFILE);
+    sched_task_limits(&actor)->nofile.rlim_cur=32;
+    int context=scoped_mount_call(&ns,&actor,__NR_fsopen,(uintptr_t)user.type,1,0,0,0);
+    assert(context>=0);
+    assert(scoped_mount_call(&ns,&actor,__NR_fsconfig,context,6,0,0,0)==-EINVAL);
+    assert(!scoped_mount_call(&ns,&actor,__NR_fsconfig,context,1,(uintptr_t)user.source,(uintptr_t)user.device,0));
+    assert(scoped_mount_call(&ns,&actor,__NR_fsconfig,context,1,
+        (uintptr_t)user.source,(uintptr_t)user.device,0)==-EINVAL);
+    assert(scoped_mount_call(&ns,&actor,__NR_fsconfig,context,0,(uintptr_t)user.unknown,0,0)==-EINVAL);
+    if(!strcmp(type,"vfat") || !strcmp(type,"exfat"))
+        assert(!scoped_mount_call(&ns,&actor,__NR_fsconfig,context,1,(uintptr_t)user.uid,(uintptr_t)user.value,0));
+    /* A read-only transport rejects rw; the same context can then be retried ro. */
+    assert(scoped_mount_call(&ns,&actor,__NR_fsconfig,context,6,0,0,0)==-EROFS);
+    assert(!scoped_mount_call(&ns,&actor,__NR_fsconfig,context,0,(uintptr_t)user.ro,0,0));
+    test_fail_heap_after=0;
+    assert(scoped_mount_call(&ns,&actor,__NR_fsconfig,context,6,0,0,0)==-ENOMEM);
+    test_fail_heap_after=-1;
+    bool journaled=!strcmp(type,"ext4");
+    if(journaled) {
+        mount_journal_read_probe=true;
+        mount_journal_reads=0;
+        storage_set_io_async_context(true);
+    }
+    assert(!scoped_mount_call(&ns,&actor,__NR_fsconfig,context,6,0,0,0));
+    if(journaled) {
+        assert(mount_journal_reads && storage_async_can_yield());
+        mount_journal_read_probe=false;
+        storage_set_io_async_context(false);
+    }
+    sched_task_limits(&actor)->nofile.rlim_cur=0;
+    assert(scoped_mount_call(&ns,&actor,__NR_fsmount,context,0,0,0,0)==-EMFILE);
+    sched_task_limits(&actor)->nofile.rlim_cur=32;
+    int fd=scoped_mount_call(&ns,&actor,__NR_fsmount,context,1,0,0,0);
+    assert(fd>=0);
+    struct task_file *file=task_file_for_fd(&actor,fd);
+    struct linux_statfs_abi status;
+    assert(!vfs_path_statfs(&file->path_ref,&status) && (status.f_flags&LINUX_ST_RDONLY));
+    assert(!strcmp(file->path_ref.mount->source,"/disk"));
+    if(journaled) {
+        const struct storage_volume *mounted=vfs_path_context(&file->path_ref);
+        assert(mounted && !mounted->read_only_reason && mounted->ext4.journal);
+        puts("PASS ext4 fsconfig: no false journal corruption under resumable transport");
+    }
+    if(!strcmp(type,"vfat") || !strcmp(type,"exfat")) {
+        struct reliefos_permissions permissions;
+        assert(!vfs_path_permissions(&file->path_ref,&permissions,false) && permissions.uid==42);
+    }
+    assert(!scoped_mount_call(&ns,&actor,__NR_move_mount,fd,(uintptr_t)user.empty,
+        (uint32_t)LINUX_AT_FDCWD,(uintptr_t)user.target,4));
+    task_discard_file_fd(&actor,context);task_discard_file_fd(&actor,fd);
+    assert(!scoped_mount_call(&ns,&actor,LINUX_SYS_UMOUNT2,(uintptr_t)user.target,0,0,0,0));
+    context=scoped_mount_call(&ns,&actor,__NR_fsopen,(uintptr_t)user.type,0,0,0,0);
+    assert(context>=0);
+    strcpy(user.device,"/character");
+    assert(!scoped_mount_call(&ns,&actor,__NR_fsconfig,context,1,(uintptr_t)user.source,(uintptr_t)user.device,0));
+    assert(scoped_mount_call(&ns,&actor,__NR_fsconfig,context,6,0,0,0)==-ENOTBLK);
+    task_discard_file_fd(&actor,context);
+    lookup_user_base=lookup_user_bytes=0;
+    sched_task_fs_release(&actor);vfs_path_put(&root);
+    assert(!vfs_namespace_destroy(&ns));
+    while(vfs_reclaim_pending())vfs_reclaim_mounts(UINT32_MAX);
+    assert(!unregister_block_device(&device));
+    printf("PASS %s filesystem context: real block source, symlink, options, readonly, retries and lifetime\n",type);
+}
+
+/** @brief Check graph-owner authority through real mount syscall entry points.
+ * @param ns Borrowed initial-scope graph. @param root Retained graph root.
+ * @param fs Initial graph's writable tmpfs, used for fixture directories.
+ */
+static void runtime_mount_user_authority(struct vfs_namespace *ns,const struct vfs_path *root,
+                                         struct tmpfs_super *fs)
+{
+    struct {char source[32],target[32],next[32],type[8],root[2];} user={
+        "/userns-source","/userns-target","/userns-next","tmpfs","/"};
+    assert(!tmpfs_create(fs,user.source,LINUX_S_IFDIR|0755,NULL,NULL));
+    assert(!tmpfs_create(fs,user.target,LINUX_S_IFDIR|0755,NULL,NULL));
+    assert(!tmpfs_create(fs,user.next,LINUX_S_IFDIR|0755,NULL,NULL));
+    struct task creator={.euid=5000};
+    struct user_namespace *owner=NULL;
+    assert(!user_namespace_create(&creator,&owner));
+    struct task actor={.pid=911,.user_ns=owner,.euid=5000,.fsuid=1000,.fsgid=1000,
+        .cap_effective=1ULL<<CAP_SYS_ADMIN};
+    vfs_path_get(root,&actor.fs_paths.root);vfs_path_get(root,&actor.fs_paths.cwd);
+    struct vfs_namespace *owned=NULL;
+    assert(!vfs_namespace_clone_owned(ns,owner,&actor.fs_paths.root,&actor.fs_paths.cwd,&owned));
+    lookup_user_base=(uintptr_t)&user;lookup_user_bytes=sizeof(user);
+    uint64_t source=(uintptr_t)user.source,target=(uintptr_t)user.target,next=(uintptr_t)user.next;
+
+    /* Local capabilities cannot modify the inherited ancestor-owned graph. */
+    assert(scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,UINT64_MAX,UINT64_MAX,0,MS_BIND,0)==-EPERM);
+    actor.cap_effective=0;
+    assert(scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,source,target,0,MS_BIND,0)==-EPERM);
+    assert(scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,source,target,0,MS_MOVE,0)==-EPERM);
+    assert(scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,0,target,0,MS_PRIVATE,0)==-EPERM);
+    assert(scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,0,target,0,MS_BIND|MS_REMOUNT,0)==-EPERM);
+    assert(scoped_mount_call(owned,&actor,LINUX_SYS_UMOUNT2,target,MNT_DETACH,0,0,0)==-EPERM);
+    actor.cap_effective=1ULL<<CAP_SYS_ADMIN;
+    assert(!scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,source,target,0,MS_BIND,0));
+    assert(!scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,0,target,0,MS_BIND|MS_REMOUNT|MS_RDONLY,0));
+    assert(!scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,0,target,0,MS_PRIVATE,0));
+    assert(!scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,target,next,0,MS_MOVE,0));
+
+    /* An inherited backend still belongs to its original user scope. */
+    assert(scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,0,next,0,MS_REMOUNT,0)==-EPERM);
+    assert(scoped_mount_call(owned,&actor,LINUX_SYS_UMOUNT2,(uintptr_t)user.root,0,0,0,0)==-EINVAL);
+    assert(scoped_mount_call(owned,&actor,LINUX_SYS_UMOUNT2,(uintptr_t)user.root,MNT_DETACH,0,0,0)==-EINVAL);
+    assert(!scoped_mount_call(owned,&actor,LINUX_SYS_UMOUNT2,next,0,0,0,0));
+    assert(!scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,source,target,0,MS_BIND,0));
+    assert(!scoped_mount_call(owned,&actor,LINUX_SYS_UMOUNT2,target,MNT_DETACH,0,0,0));
+
+    lookup_user_base=lookup_user_bytes=0;
+    vfs_path_put(&actor.fs_paths.cwd);vfs_path_put(&actor.fs_paths.root);
+    vfs_namespace_put(owned);user_namespace_put(owner);
+    assert(!tmpfs_unlink(fs,user.next,true));
+    assert(!tmpfs_unlink(fs,user.target,true));
+    assert(!tmpfs_unlink(fs,user.source,true));
+    puts("PASS mount syscall authority: graph owner, local capabilities, inherited coverage and backend boundary");
+}
+
+/** @brief Exercise scoped backends, mapped options and transferred contexts.
+ * @param ns Initial graph. @param root Retained initial root.
+ * @param fs Writable initial tmpfs for fixture mountpoints.
+ */
+static void runtime_mount_user_backends(struct vfs_namespace *ns,const struct vfs_path *root,
+                                        struct tmpfs_super *fs)
+{
+    struct {
+        char target[32],alias[32],pts[32],tmpfs[8],devpts[8],proc[8],device[16];
+        char options[96],uid[4],gid[4],value[32],empty[1],root[2];
+    } user={"/userfs-target","/userfs-alias","/userfs-pts","tmpfs","devpts","proc",
+            "devtmpfs","uid=1,gid=2,mode=0750","uid","gid","3","","/"};
+    const char *directories[]={user.target,user.alias,user.pts};
+    for(unsigned i=0;i<3;++i)assert(!tmpfs_create(fs,directories[i],LINUX_S_IFDIR|0755,NULL,NULL));
+    struct task creator={.euid=5000,.cap_effective=UINT64_MAX};
+    struct user_namespace *owner=NULL,*sibling=NULL;
+    assert(!user_namespace_create(&creator,&owner));
+    assert(!user_namespace_create(&creator,&sibling));
+    for(unsigned group=0;group<2;++group) {
+        struct user_namespace_file control;
+        assert(!user_namespace_file_open(owner,&creator,
+            group ? USER_NAMESPACE_GID_MAP : USER_NAMESPACE_UID_MAP,true,&control));
+        uint32_t written=0;
+        assert(!user_namespace_file_write(&control,&creator,0,"0 1000 32\n",10,&written) && written==10);
+        user_namespace_file_close(&control);
+    }
+    struct task actor={.pid=912,.user_ns=owner,.euid=1000,.fsuid=1000,.fsgid=1000,
+        .cap_effective=1ULL<<CAP_SYS_ADMIN};
+    sched_task_limits(&actor)->nofile.rlim_cur=32;
+    vfs_path_get(root,&actor.fs_paths.root);vfs_path_get(root,&actor.fs_paths.cwd);
+    struct vfs_namespace *owned=NULL;
+    assert(!vfs_namespace_clone_owned(ns,owner,&actor.fs_paths.root,&actor.fs_paths.cwd,&owned));
+    lookup_user_base=(uintptr_t)&user;lookup_user_bytes=sizeof(user);
+    uint64_t target=(uintptr_t)user.target,alias=(uintptr_t)user.alias,options=(uintptr_t)user.options;
+    uint64_t type=(uintptr_t)user.tmpfs;
+
+    /* The former initial-scope gate prevents this real tmpfs publication. */
+    assert(!scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,0,target,type,0,options));
+    struct vfs_path mounted={0},bound={0};
+    assert(!vfs_path_lookup(owned,&actor.fs_paths.root,&actor.fs_paths.cwd,user.target,0,&mounted));
+    struct reliefos_permissions permissions;
+    assert(!vfs_path_permissions(&mounted,&permissions,false));
+    assert(permissions.uid==1001 && permissions.gid==1002 && permissions.mode==0750);
+    assert(!scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,target,alias,0,MS_BIND,0));
+    assert(!vfs_path_lookup(owned,&actor.fs_paths.root,&actor.fs_paths.cwd,user.alias,0,&bound));
+    assert(!scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,0,alias,0,MS_REMOUNT|MS_RDONLY,options));
+    assert(vfs_path_mount_flags(&mounted)&MS_RDONLY);
+    strcpy(user.options,"uid=32");
+    assert(scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,0,alias,0,MS_REMOUNT,options)==-EINVAL);
+    assert(vfs_path_mount_flags(&bound)&MS_RDONLY);
+    strcpy(user.options,"uid=0,gid=0");
+    assert(!scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,0,alias,0,MS_REMOUNT,options));
+    assert(!vfs_path_permissions(&mounted,&permissions,false) && permissions.uid==1001);
+    struct vfs_path device={0};
+    struct reliefos_permissions device_mode={0666,1000,1000};
+    assert(!vfs_path_create_device(&mounted,"null",LINUX_S_IFCHR,&device_mode,0x103,&device));
+    assert(task_open_device_path(&actor,&device,LINUX_O_RDWR,NULL)==-EACCES);
+    vfs_path_put(&device);
+    assert(!scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,0,alias,0,MS_BIND|MS_REMOUNT,0));
+    assert(!vfs_path_lookup_child(&bound,"null",&device));
+    assert(task_open_device_path(&actor,&device,LINUX_O_RDWR,NULL)==-EACCES);
+    vfs_path_put(&device);
+    vfs_path_put(&mounted);vfs_path_put(&bound);
+    assert(!scoped_mount_call(owned,&actor,LINUX_SYS_UMOUNT2,alias,0,0,0,0));
+    assert(!scoped_mount_call(owned,&actor,LINUX_SYS_UMOUNT2,target,0,0,0,0));
+
+    /* Invalid local IDs and allocation failures leave the mountpoint uncovered. */
+    const char *invalid[]={"uid=32","gid=4294967295","uid=4294967296","uid=-1","uid=1x"};
+    for(unsigned i=0;i<sizeof(invalid)/sizeof(invalid[0]);++i) {
+        strcpy(user.options,invalid[i]);
+        assert(scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,0,target,type,0,options)==-EINVAL);
+    }
+    strcpy(user.options,",uid=00001,,gid=2,mode=0700,");
+    bool completed=false;
+    for(int budget=0;budget<40 && !completed;++budget) {
+        test_fail_heap_after=budget;
+        int rc=scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,0,target,type,0,options);
+        test_fail_heap_after=-1;
+        assert(!rc || rc==-ENOMEM);
+        completed=!rc;
+        if(!rc)assert(!scoped_mount_call(owned,&actor,LINUX_SYS_UMOUNT2,target,0,0,0,0));
+    }
+    assert(completed);
+    assert(scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,0,target,(uintptr_t)user.proc,0,0)==-EPERM);
+    assert(scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,0,target,(uintptr_t)user.device,0,0)==-EPERM);
+
+    /* An independent devpts uses the caller's local uid/gid for slave metadata. */
+    strcpy(user.options,"uid=3,gid=4,mode=0620,ptmxmode=0666");
+    assert(!scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,0,(uintptr_t)user.pts,
+        (uintptr_t)user.devpts,0,options));
+    assert(!vfs_path_lookup(owned,&actor.fs_paths.root,&actor.fs_paths.cwd,"/userfs-pts/ptmx",0,&mounted));
+    int master=task_open_device_path(&actor,&mounted,LINUX_O_RDWR|LINUX_O_NOCTTY,NULL);
+    assert(master>=0);
+    task_pty_release_entry(task_pty_fd_for_fd(&actor,master));
+    uint32_t pty_id=0;
+    assert(!devpts_new_pty(&mounted,actor.pid,1000,1000,&pty_id));
+    assert(!vfs_path_lookup(owned,&actor.fs_paths.root,&actor.fs_paths.cwd,"/userfs-pts/0",0,&bound));
+    assert(!vfs_path_permissions(&bound,&permissions,false));
+    assert(permissions.uid==1003 && permissions.gid==1004 && permissions.mode==0620);
+    assert(!pty_destroy(actor.pid,pty_id));vfs_path_put(&bound);vfs_path_put(&mounted);
+    assert(!scoped_mount_call(owned,&actor,LINUX_SYS_UMOUNT2,(uintptr_t)user.pts,0,0,0,0));
+
+    uint64_t references=owner->references;
+    sched_task_limits(&actor)->nofile.rlim_cur=0;
+    assert(scoped_mount_call(owned,&actor,__NR_fsopen,type,0,0,0,0)==-EMFILE);
+    assert(owner->references==references);
+    sched_task_limits(&actor)->nofile.rlim_cur=32;
+    int context=scoped_mount_call(owned,&actor,__NR_fsopen,type,0,0,0,0);
+    assert(context>=0 && owner->references==references+1);
+    assert(!scoped_mount_call(owned,&actor,__NR_fsconfig,context,1,(uintptr_t)user.uid,(uintptr_t)user.value,0));
+    strcpy(user.value,"32");
+    assert(scoped_mount_call(owned,&actor,__NR_fsconfig,context,1,(uintptr_t)user.gid,(uintptr_t)user.value,0)==-EINVAL);
+
+    /* Parameters use the writer's mapping, while CREATE retains the opener scope. */
+    actor.user_ns=NULL;actor.cap_effective=0;
+    strcpy(user.value,"42");
+    assert(scoped_mount_call(owned,&actor,__NR_fsconfig,context,1,(uintptr_t)user.uid,(uintptr_t)user.value,0)==-EINVAL);
+    strcpy(user.value,"1005");
+    assert(!scoped_mount_call(owned,&actor,__NR_fsconfig,context,1,(uintptr_t)user.gid,(uintptr_t)user.value,0));
+    assert(scoped_mount_call(owned,&actor,__NR_fsconfig,context,6,0,0,0)==-EPERM);
+    actor.user_ns=sibling;actor.cap_effective=1ULL<<CAP_SYS_ADMIN;
+    assert(scoped_mount_call(owned,&actor,__NR_fsconfig,context,6,0,0,0)==-EPERM);
+    actor.user_ns=owner;
+    assert(!scoped_mount_call(owned,&actor,__NR_fsconfig,context,6,0,0,0));
+    int mountfd=scoped_mount_call(owned,&actor,__NR_fsmount,context,0,0,0,0);
+    assert(mountfd>=0);
+    struct task_file *file=task_file_for_fd(&actor,mountfd);
+    assert(!vfs_path_permissions(&file->path_ref,&permissions,false));
+    assert(permissions.uid==1003 && permissions.gid==1005);
+    actor.user_ns=sibling;
+    assert(scoped_mount_call(owned,&actor,__NR_fsconfig,context,7,0,0,0)==-EPERM);
+    actor.user_ns=owner;actor.cap_effective=0;
+    assert(scoped_mount_call(owned,&actor,__NR_fsconfig,context,7,0,0,0)==-EPERM);
+    actor.cap_effective=1ULL<<CAP_SYS_ADMIN;
+    assert(!scoped_mount_call(owned,&actor,__NR_fsconfig,context,7,0,0,0));
+    assert(!scoped_mount_call(owned,&actor,__NR_move_mount,mountfd,(uintptr_t)user.empty,
+        (uint32_t)LINUX_AT_FDCWD,target,4));
+    task_discard_file_fd(&actor,mountfd);task_discard_file_fd(&actor,context);
+    assert(!scoped_mount_call(owned,&actor,LINUX_SYS_UMOUNT2,target,0,0,0,0));
+
+    /* proc's shared PID view still needs its initial user owner at CREATE. */
+    context=scoped_mount_call(owned,&actor,__NR_fsopen,(uintptr_t)user.proc,0,0,0,0);
+    assert(context>=0);
+    assert(scoped_mount_call(owned,&actor,__NR_fsconfig,context,6,0,0,0)==-EPERM);
+    task_discard_file_fd(&actor,context);
+    lookup_user_base=lookup_user_bytes=0;
+    sched_task_pty_release(&actor);
+    vfs_path_put(&actor.fs_paths.cwd);vfs_path_put(&actor.fs_paths.root);
+    vfs_namespace_put(owned);
+    while(vfs_reclaim_pending())vfs_reclaim_mounts(UINT32_MAX);
+    assert(owner->references==1);
+    user_namespace_put(owner);user_namespace_put(sibling);
+    for(unsigned i=0;i<3;++i)assert(!tmpfs_unlink(fs,directories[i],true));
+    puts("PASS scoped filesystems: mapped tmpfs/devpts, backend remount, context transfer, rollback and lifetime");
+}
+
+/** @brief Exercise the detached tmpfs lifecycle used by systemd credentials. */
+static void runtime_new_mount_api(struct vfs_namespace *ns,const struct vfs_path *root,
+                                  struct tmpfs_super *fs)
+{
+    struct {
+        char type[8],other_type[8],inodes[16],size[8],mode[8],noswap[8],ro[4];
+        char count[8],bytes[16],permissions[8],target[32],empty[1],dot[2],credential[16];
+        char source[8],label[32],later[32],next[32],long_source[257];
+    } user={"tmpfs","ramfs","nr_inodes","size","mode","noswap","ro",
+            "1024","1048576","0700","/new-mount-api","",".","credential",
+            "source","example, source","later, source","next"};
+    struct task actor={.pid=906,.fsuid=1000,.fsgid=1000,.cap_effective=1ULL<<CAP_SYS_ADMIN};
+    sched_task_limits(&actor)->nofile.rlim_cur=32;
+    vfs_path_get(root,&actor.fs_paths.root);vfs_path_get(root,&actor.fs_paths.cwd);
+    lookup_user_base=(uintptr_t)&user;lookup_user_bytes=sizeof(user);
+    assert(!tmpfs_create(fs,user.target,LINUX_S_IFDIR|0755,NULL,NULL));
+
+    assert(scoped_mount_call(ns,&actor,__NR_fsopen,(uintptr_t)user.other_type,0,0,0,0)==-ENODEV);
+    assert(scoped_mount_call(ns,&actor,__NR_fsopen,(uintptr_t)user.type,2,0,0,0)==-EINVAL);
+    assert(scoped_mount_call(ns,&actor,__NR_fsconfig,31,6,0,0,0)==-EBADF);
+    actor.cap_effective=0;
+    assert(scoped_mount_call(ns,&actor,__NR_fsopen,(uintptr_t)user.type,0,0,0,0)==-EPERM);
+    actor.cap_effective=1ULL<<CAP_SYS_ADMIN;
+
+    /* A pending syscall retains its context when the descriptor is reused. */
+    int context=scoped_mount_call(ns,&actor,__NR_fsopen,(uintptr_t)user.type,1,0,0,0);
+    assert(context>=0);
+    assert(task_descriptor_for_fd(&actor,context)->fd_flags & RELIEFOS_FD_CLOEXEC);
+    int duplicate=task_duplicate_file_fd(&actor,context,0,0);
+    assert(duplicate>=0);
+    struct task_file *pin=task_file_get(task_file_for_fd(&actor,context));
+    assert(pin);
+    actor.syscall_fd=context;actor.syscall_file=pin;actor.syscall_file_number=__NR_fsconfig;
+    task_discard_file_fd(&actor,context);
+    int replacement=scoped_mount_call(ns,&actor,__NR_fsopen,(uintptr_t)user.type,0,0,0,0);
+    assert(replacement==context && task_file_for_fd(&actor,replacement)!=pin);
+    assert(task_file_for_fd(&actor,duplicate)==pin);
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,1,(uintptr_t)user.inodes,(uintptr_t)user.count,0));
+    actor.syscall_file=NULL;task_file_put(pin);
+    task_discard_file_fd(&actor,replacement);
+    context=duplicate;
+    assert(scoped_mount_call(ns,&actor,__NR_fsmount,context,0,0,0,0)==-EINVAL);
+    assert(scoped_mount_call(ns,&actor,__NR_fsconfig,context,0,(uintptr_t)user.source,0,0)==-EINVAL);
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,1,
+        (uintptr_t)user.source,(uintptr_t)user.label,0));
+    assert(scoped_mount_call(ns,&actor,__NR_fsconfig,context,1,
+        (uintptr_t)user.source,(uintptr_t)user.later,0)==-EINVAL);
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,1,(uintptr_t)user.size,(uintptr_t)user.bytes,0));
+    assert(scoped_mount_call(ns,&actor,__NR_fsconfig,context,0,(uintptr_t)user.noswap,0,0)==-EINVAL);
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,1,(uintptr_t)user.mode,(uintptr_t)user.permissions,0));
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,6,0,0,0));
+    assert(scoped_mount_call(ns,&actor,__NR_fsconfig,context,6,0,0,0)==-EBUSY);
+    assert(scoped_mount_call(ns,&actor,__NR_fsconfig,context,1,
+        (uintptr_t)user.source,(uintptr_t)user.later,0)==-EBUSY);
+    test_fail_heap_after=0;
+    assert(scoped_mount_call(ns,&actor,__NR_fsmount,context,1,0x0e,0,0)==-ENOMEM);
+    test_fail_heap_after=-1;
+    sched_task_limits(&actor)->nofile.rlim_cur=0;
+    assert(scoped_mount_call(ns,&actor,__NR_fsmount,context,1,0x0e,0,0)==-EMFILE);
+    sched_task_limits(&actor)->nofile.rlim_cur=32;
+    /* NOSYMFOLLOW is optional and systemd retries after EINVAL. */
+    assert(scoped_mount_call(ns,&actor,__NR_fsmount,context,1,0x20000e,0,0)==-EINVAL);
+    int mountfd=scoped_mount_call(ns,&actor,__NR_fsmount,context,1,0x0e,0,0);
+    assert(mountfd>=0);
+    struct task_file *mount_file=task_file_for_fd(&actor,mountfd);
+    assert(mount_file && vfs_path_node(&mount_file->path_ref));
+    assert(!strcmp(mount_file->path_ref.mount->source,user.label));
+    assert((vfs_path_mount_flags(&mount_file->path_ref)&(MS_NODEV|MS_NOSUID|MS_NOEXEC))==
+           (MS_NODEV|MS_NOSUID|MS_NOEXEC));
+    int reopened=syscall_open_object(ns,&actor,mountfd,(uintptr_t)user.dot,LINUX_O_DIRECTORY,0);
+    assert(reopened>=0);
+    assert(vfs_path_equal(&task_file_for_fd(&actor,reopened)->path_ref,&mount_file->path_ref));
+    struct vfs_path file={0};struct reliefos_permissions mode={0600,1000,1000};uint32_t done=0;
+    assert(!vfs_path_new_file(&mount_file->path_ref,"credential",&mode,&file));
+    assert(!vfs_path_write(&file,0,"secret",6,&done) && done==6);
+    task_discard_file_fd(&actor,reopened);
+    int writer=syscall_open_object(ns,&actor,mountfd,(uintptr_t)user.credential,LINUX_O_RDWR,0);
+    assert(writer>=0);
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,1,
+        (uintptr_t)user.source,(uintptr_t)user.later,0));
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,0,(uintptr_t)user.ro,0,0));
+    assert(scoped_mount_call(ns,&actor,__NR_fsconfig,context,7,0,0,0)==-EBUSY);
+    assert(scoped_mount_call(ns,&actor,__NR_fsconfig,context,1,
+        (uintptr_t)user.source,(uintptr_t)user.next,0)==-EINVAL);
+    assert(!vfs_path_write(&file,0,"s",1,&done));
+    task_discard_file_fd(&actor,writer);
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,7,0,0,0));
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,1,
+        (uintptr_t)user.source,(uintptr_t)user.next,0));
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,7,0,0,0));
+    assert(!strcmp(mount_file->path_ref.mount->source,user.label));
+    assert(vfs_path_write(&file,0,"x",1,&done)==-EROFS);
+    assert(scoped_mount_call(ns,&actor,__NR_move_mount,mountfd,(uintptr_t)user.empty,
+        (uint32_t)LINUX_AT_FDCWD,(uintptr_t)user.target,0x204)==-EINVAL);
+    assert(!scoped_mount_call(ns,&actor,__NR_move_mount,mountfd,(uintptr_t)user.empty,
+        (uint32_t)LINUX_AT_FDCWD,(uintptr_t)user.target,4));
+    struct vfs_path attached={0},found={0};
+    assert(!vfs_path_lookup(ns,root,root,user.target,0,&attached));
+    assert(vfs_path_equal(&attached,&mount_file->path_ref));
+    char table[4096];uint32_t table_count=0;
+    assert(!vfs_read_mount_table(ns,root,true,0,table,sizeof(table)-1,&table_count));
+    table[table_count]=0;
+    assert(strstr(table," - tmpfs example,\\040source "));
+    assert(!vfs_path_lookup(ns,root,&attached,"credential",0,&found));
+    char text[8];assert(!vfs_path_read(&found,0,text,sizeof(text),&done) && done==6 && !memcmp(text,"secret",6));
+    vfs_path_put(&found);vfs_path_put(&file);
+    task_discard_file_fd(&actor,context);task_discard_file_fd(&actor,mountfd);
+    assert(!vfs_mount_unmount(ns,&attached));vfs_path_put(&attached);
+    assert(!tmpfs_unlink(fs,user.target,true));
+
+    context=scoped_mount_call(ns,&actor,__NR_fsopen,(uintptr_t)user.type,0,0,0,0);
+    assert(context>=0);
+    memset(user.long_source,'x',256);user.long_source[256]=0;
+    assert(scoped_mount_call(ns,&actor,__NR_fsconfig,context,1,
+        (uintptr_t)user.source,(uintptr_t)user.long_source,0)==-EINVAL);
+    user.long_source[255]=0;
+    test_fail_heap_after=2;
+    assert(scoped_mount_call(ns,&actor,__NR_fsconfig,context,1,
+        (uintptr_t)user.source,(uintptr_t)user.long_source,0)==-ENOMEM);
+    test_fail_heap_after=-1;
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,1,
+        (uintptr_t)user.source,(uintptr_t)user.long_source,0));
+    task_discard_file_fd(&actor,context);
+    context=scoped_mount_call(ns,&actor,__NR_fsopen,(uintptr_t)user.type,0,0,0,0);
+    assert(context>=0);
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,1,
+        (uintptr_t)user.source,(uintptr_t)user.empty,0));
+    assert(scoped_mount_call(ns,&actor,__NR_fsconfig,context,1,
+        (uintptr_t)user.source,(uintptr_t)user.later,0)==-EINVAL);
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,6,0,0,0));
+    mountfd=scoped_mount_call(ns,&actor,__NR_fsmount,context,0,0,0,0);
+    assert(mountfd>=0 && !strcmp(task_file_for_fd(&actor,mountfd)->path_ref.mount->source,""));
+    task_discard_file_fd(&actor,context);task_discard_file_fd(&actor,mountfd);
+    vfs_path_put(&actor.fs_paths.root);vfs_path_put(&actor.fs_paths.cwd);
+    lookup_user_base=lookup_user_bytes=0;
+    puts("PASS new mount API: source, FD reuse, failed publication, readonly retry, reopen and attach");
+}
+
+/** @brief Exercise proc context and legacy mount option forwarding. */
+static void runtime_proc_mount_api(struct vfs_namespace *ns,const struct vfs_path *root,
+                                   struct tmpfs_super *fs)
+{
+    struct tmpfs_super *proc_fixture=NULL;
+    assert(!g_volumes[4].ready);
+    assert(!tmpfs_new(4,0,NULL,0,0,&proc_fixture));
+    g_volumes[4]=(struct storage_volume){.volume_id=4,.kind=STORAGE_VOLUME_ANONYMOUS,
+        .ready=true,.filesystem=STORAGE_FILESYSTEM_TMPFS,.fs_ops=&storage_tmpfs_ops,
+        .tmpfs=proc_fixture};
+    struct {
+        char type[8], size[8], bytes[16], hidepid[8], invisible[16], gid[8], group[8];
+        char options[40], target[32], empty[1], source[8];
+    } user={"proc","size","1048576","hidepid","invisible","gid","77",
+            "hidepid=invisible,gid=77","/proc-new-api","","source"};
+    struct task actor={.pid=907,.cap_effective=1ULL<<CAP_SYS_ADMIN};
+    sched_task_limits(&actor)->nofile.rlim_cur=32;
+    vfs_path_get(root,&actor.fs_paths.root);vfs_path_get(root,&actor.fs_paths.cwd);
+    lookup_user_base=(uintptr_t)&user;lookup_user_bytes=sizeof(user);
+    assert(!tmpfs_create(fs,user.target,LINUX_S_IFDIR|0755,NULL,NULL));
+
+    int context=scoped_mount_call(ns,&actor,__NR_fsopen,(uintptr_t)user.type,1,0,0,0);
+    assert(context>=0);
+    assert(task_descriptor_for_fd(&actor,context)->fd_flags & RELIEFOS_FD_CLOEXEC);
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,1,
+        (uintptr_t)user.source,(uintptr_t)user.type,0));
+    assert(scoped_mount_call(ns,&actor,__NR_fsconfig,context,1,
+        (uintptr_t)user.size,(uintptr_t)user.bytes,0)==-EINVAL);
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,1,
+        (uintptr_t)user.hidepid,(uintptr_t)user.invisible,0));
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,1,
+        (uintptr_t)user.gid,(uintptr_t)user.group,0));
+    test_fail_heap_after=0;
+    assert(scoped_mount_call(ns,&actor,__NR_fsconfig,context,6,0,0,0)==-ENOMEM);
+    test_fail_heap_after=-1;
+    assert(scoped_mount_call(ns,&actor,__NR_fsmount,context,0,0,0,0)==-EINVAL);
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,6,0,0,0));
+    assert(!strcmp(proc_fixture_options,"hidepid=invisible,gid=77"));
+    assert(scoped_mount_call(ns,&actor,__NR_fsconfig,context,6,0,0,0)==-EBUSY);
+    int mountfd=scoped_mount_call(ns,&actor,__NR_fsmount,context,1,0x0e,0,0);
+    assert(mountfd>=0);
+    struct task_file *mount_file=task_file_for_fd(&actor,mountfd);
+    assert(mount_file && vfs_path_node(&mount_file->path_ref)->volume_id==4);
+    assert(!strcmp(mount_file->path_ref.mount->source,"proc"));
+    assert((vfs_path_mount_flags(&mount_file->path_ref)&(MS_NODEV|MS_NOSUID|MS_NOEXEC))==
+           (MS_NODEV|MS_NOSUID|MS_NOEXEC));
+    assert(!scoped_mount_call(ns,&actor,__NR_move_mount,mountfd,(uintptr_t)user.empty,
+        (uint32_t)LINUX_AT_FDCWD,(uintptr_t)user.target,4));
+    struct vfs_path attached={0};
+    assert(!vfs_path_lookup(ns,root,root,user.target,0,&attached));
+    assert(vfs_path_equal(&attached,&mount_file->path_ref));
+    task_discard_file_fd(&actor,context);task_discard_file_fd(&actor,mountfd);
+    assert(!vfs_mount_unmount(ns,&attached));vfs_path_put(&attached);
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,(uintptr_t)user.type,
+        (uintptr_t)user.target,(uintptr_t)user.type,0,(uintptr_t)user.options));
+    assert(!strcmp(proc_fixture_options,user.options));
+    assert(!vfs_path_lookup(ns,root,root,user.target,0,&attached));
+    assert(!vfs_mount_unmount(ns,&attached));vfs_path_put(&attached);
+    assert(!tmpfs_unlink(fs,user.target,true));
+    vfs_path_put(&actor.fs_paths.root);vfs_path_put(&actor.fs_paths.cwd);
+    assert(!g_volumes[4].vfs_mounts && !storage_inode_volume_busy(4));
+    tmpfs_destroy(proc_fixture);g_volumes[4]=(struct storage_volume){0};
+    lookup_user_base=lookup_user_bytes=0;
+    puts("PASS proc mount API: parameter validation, create retry, legacy options and attachment");
+}
+
+/** @brief Check captured network-owner authority and failed context publication. */
+static void runtime_sysfs_owner_mount_api(struct vfs_namespace *ns,const struct vfs_path *root,
+                                          const char *type,const char *target)
+{
+    struct task creator={.euid=5000};
+    struct user_namespace *owner=NULL,*sibling=NULL;
+    assert(!user_namespace_create(&creator,&owner));
+    assert(!user_namespace_create(&creator,&sibling));
+    struct net_namespace *network=NULL;
+    assert(!net_namespace_create(owner,&network));
+    struct task actor={.pid=909,.user_ns=owner,.euid=5000,
+        .cap_effective=1ULL<<CAP_SYS_ADMIN};
+    sched_task_limits(&actor)->nofile.rlim_cur=32;
+    vfs_path_get(root,&actor.fs_paths.root);vfs_path_get(root,&actor.fs_paths.cwd);
+    struct vfs_namespace *owned=NULL;
+    assert(!vfs_namespace_clone_owned(ns,owner,&actor.fs_paths.root,&actor.fs_paths.cwd,&owned));
+    uint64_t references=owner->references;
+    assert(scoped_mount_call(owned,&actor,__NR_fsopen,(uintptr_t)type,0,0,0,0)==-EPERM);
+    assert(scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,(uintptr_t)type,
+        (uintptr_t)target,(uintptr_t)type,0,0)==-EPERM);
+    assert(owner->references==references);
+
+    actor.net_ns=network;
+    sched_task_limits(&actor)->nofile.rlim_cur=0;
+    assert(scoped_mount_call(owned,&actor,__NR_fsopen,(uintptr_t)type,0,0,0,0)==-EMFILE);
+    assert(owner->references==references && network->references==1);
+    sched_task_limits(&actor)->nofile.rlim_cur=32;
+    bool opened=false;
+    int context=-1;
+    for(int budget=0;budget<16 && !opened;++budget) {
+        test_fail_heap_after=budget;
+        context=scoped_mount_call(owned,&actor,__NR_fsopen,(uintptr_t)type,0,0,0,0);
+        test_fail_heap_after=-1;
+        opened=context>=0;
+        if(!opened) {
+            assert(context==-ENOMEM);
+            assert(owner->references==references && network->references==1);
+        }
+    }
+    assert(opened && owner->references==references+1 && network->references==2);
+    assert(!(task_descriptor_for_fd(&actor,context)->fd_flags & RELIEFOS_FD_CLOEXEC));
+    actor.cap_effective=0;
+    assert(scoped_mount_call(owned,&actor,__NR_fsconfig,context,6,0,0,0)==-EPERM);
+    actor.cap_effective=1ULL<<CAP_SYS_ADMIN;
+    actor.user_ns=sibling;actor.net_ns=NULL;
+    assert(scoped_mount_call(owned,&actor,__NR_fsconfig,context,6,0,0,0)==-EPERM);
+    assert(owner->references==references+1);
+    actor.user_ns=owner;
+    /* Moving networks cannot replace the owner captured when the context opened. */
+    initial_sysfs_error=true;
+    assert(scoped_mount_call(owned,&actor,__NR_fsconfig,context,6,0,0,0)==-EIO);
+    initial_sysfs_error=false;
+    assert(owner->references==references+1);
+    assert(sysfs_fixture_network==network && network->references==2);
+    assert(!scoped_mount_call(owned,&actor,__NR_fsconfig,context,6,0,0,0));
+    assert(sysfs_fixture_network==network);
+    int mountfd=scoped_mount_call(owned,&actor,__NR_fsmount,context,0,0,0,0);
+    assert(mountfd>=0);
+    struct task_file *mount_file=task_file_for_fd(&actor,mountfd);
+    assert(vfs_path_user_namespace(&mount_file->path_ref)==owner);
+    assert(!strcmp(mount_file->path_ref.mount->source,"none"));
+    assert(!(task_descriptor_for_fd(&actor,mountfd)->fd_flags & RELIEFOS_FD_CLOEXEC));
+    task_discard_file_fd(&actor,context);task_discard_file_fd(&actor,mountfd);
+    while(vfs_reclaim_pending())vfs_reclaim_mounts(UINT32_MAX);
+    assert(owner->references==references);
+
+    actor.net_ns=network;
+    assert(!scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,(uintptr_t)type,
+        (uintptr_t)target,(uintptr_t)type,0,0));
+    struct vfs_path attached={0};
+    assert(!vfs_path_lookup(owned,&actor.fs_paths.root,&actor.fs_paths.cwd,target,0,&attached));
+    assert(vfs_path_user_namespace(&attached)==owner);
+    assert(!vfs_mount_unmount(owned,&attached));vfs_path_put(&attached);
+    actor.net_ns=NULL;
+    vfs_path_put(&actor.fs_paths.root);vfs_path_put(&actor.fs_paths.cwd);
+    vfs_namespace_put(owned);
+    while(vfs_reclaim_pending())vfs_reclaim_mounts(UINT32_MAX);
+    assert(network->references==1);
+    net_namespace_put(network);
+    assert(owner->references==1 && sibling->references==1);
+    user_namespace_put(owner);user_namespace_put(sibling);
+    puts("PASS sysfs network owner admission, captured CREATE authority and reference rollback");
+}
+
+/** @brief Exercise sysfs creation and attachment in the initial user namespace. */
+static void runtime_sysfs_mount_api(struct vfs_namespace *ns,const struct vfs_path *root,
+                                    struct tmpfs_super *fs)
+{
+    struct tmpfs_super *sysfs_fixture=NULL;
+    assert(!g_volumes[5].ready);
+    assert(!tmpfs_new(5,0,NULL,0,0,&sysfs_fixture));
+    g_volumes[5]=(struct storage_volume){.volume_id=5,.kind=STORAGE_VOLUME_ANONYMOUS,
+        .ready=true,.filesystem=STORAGE_FILESYSTEM_TMPFS,.fs_ops=&storage_tmpfs_ops,
+        .tmpfs=sysfs_fixture};
+    struct {
+        char type[8],source[8],label[24],unknown[16],value[8],ro[4],rw[4];
+        char target[32],empty[1];
+    } user={"sysfs","source","sysfs fixture","unknown","1","ro","rw",
+            "/sysfs-new-api",""};
+    struct task actor={.pid=908,.cap_effective=1ULL<<CAP_SYS_ADMIN};
+    sched_task_limits(&actor)->nofile.rlim_cur=32;
+    vfs_path_get(root,&actor.fs_paths.root);vfs_path_get(root,&actor.fs_paths.cwd);
+    lookup_user_base=(uintptr_t)&user;lookup_user_bytes=sizeof(user);
+    assert(!tmpfs_create(fs,user.target,LINUX_S_IFDIR|0755,NULL,NULL));
+
+    actor.cap_effective=0;
+    assert(scoped_mount_call(ns,&actor,__NR_fsopen,(uintptr_t)user.type,0,0,0,0)==-EPERM);
+    actor.cap_effective=1ULL<<CAP_SYS_ADMIN;
+    assert(scoped_mount_call(ns,&actor,__NR_fsopen,(uintptr_t)user.type,2,0,0,0)==-EINVAL);
+    int context=scoped_mount_call(ns,&actor,__NR_fsopen,(uintptr_t)user.type,1,0,0,0);
+    if(context<0)fprintf(stderr,"sysfs mount API fsopen returned %d, expected a descriptor\n",context);
+    assert(context>=0);
+    assert(task_descriptor_for_fd(&actor,context)->fd_flags & RELIEFOS_FD_CLOEXEC);
+    assert(scoped_mount_call(ns,&actor,__NR_fsmount,context,0,0,0,0)==-EINVAL);
+    assert(scoped_mount_call(ns,&actor,__NR_fsconfig,context,0,(uintptr_t)user.source,0,0)==-EINVAL);
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,1,
+        (uintptr_t)user.source,(uintptr_t)user.label,0));
+    assert(scoped_mount_call(ns,&actor,__NR_fsconfig,context,1,
+        (uintptr_t)user.source,(uintptr_t)user.type,0)==-EINVAL);
+    assert(scoped_mount_call(ns,&actor,__NR_fsconfig,context,1,
+        (uintptr_t)user.unknown,(uintptr_t)user.value,0)==-EINVAL);
+    assert(scoped_mount_call(ns,&actor,__NR_fsconfig,context,0,(uintptr_t)user.unknown,0,0)==-EINVAL);
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,0,(uintptr_t)user.ro,0,0));
+    actor.cap_effective=0;
+    assert(scoped_mount_call(ns,&actor,__NR_fsconfig,context,6,0,0,0)==-EPERM);
+    actor.cap_effective=1ULL<<CAP_SYS_ADMIN;
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,6,0,0,0));
+    assert(scoped_mount_call(ns,&actor,__NR_fsconfig,context,6,0,0,0)==-EBUSY);
+    actor.cap_effective=0;
+    assert(scoped_mount_call(ns,&actor,__NR_fsmount,context,1,0x0e,0,0)==-EPERM);
+    actor.cap_effective=1ULL<<CAP_SYS_ADMIN;
+    assert(scoped_mount_call(ns,&actor,__NR_fsmount,context,2,0,0,0)==-EINVAL);
+    int mountfd=scoped_mount_call(ns,&actor,__NR_fsmount,context,1,0x0e,0,0);
+    assert(mountfd>=0);
+    assert(task_descriptor_for_fd(&actor,mountfd)->fd_flags & RELIEFOS_FD_CLOEXEC);
+    struct task_file *mount_file=task_file_for_fd(&actor,mountfd);
+    assert(mount_file && vfs_path_node(&mount_file->path_ref)->volume_id==5);
+    assert(!strcmp(mount_file->path_ref.mount->source,user.label));
+    assert(!vfs_path_user_namespace(&mount_file->path_ref));
+    assert((vfs_path_mount_flags(&mount_file->path_ref)&(MS_RDONLY|MS_NODEV|MS_NOSUID|MS_NOEXEC))==
+           (MS_RDONLY|MS_NODEV|MS_NOSUID|MS_NOEXEC));
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,0,(uintptr_t)user.rw,0,0));
+    actor.cap_effective=0;
+    assert(scoped_mount_call(ns,&actor,__NR_fsconfig,context,7,0,0,0)==-EPERM);
+    assert(vfs_path_mount_flags(&mount_file->path_ref)&MS_RDONLY);
+    actor.cap_effective=1ULL<<CAP_SYS_ADMIN;
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,7,0,0,0));
+    assert(!(vfs_path_mount_flags(&mount_file->path_ref)&MS_RDONLY));
+    assert(!strcmp(mount_file->path_ref.mount->source,user.label));
+    actor.cap_effective=0;
+    assert(scoped_mount_call(ns,&actor,__NR_move_mount,mountfd,(uintptr_t)user.empty,
+        (uint32_t)LINUX_AT_FDCWD,(uintptr_t)user.target,4)==-EPERM);
+    actor.cap_effective=1ULL<<CAP_SYS_ADMIN;
+    assert(!scoped_mount_call(ns,&actor,__NR_move_mount,mountfd,(uintptr_t)user.empty,
+        (uint32_t)LINUX_AT_FDCWD,(uintptr_t)user.target,4));
+    struct vfs_path attached={0};
+    assert(!vfs_path_lookup(ns,root,root,user.target,0,&attached));
+    assert(vfs_path_equal(&attached,&mount_file->path_ref));
+    task_discard_file_fd(&actor,context);task_discard_file_fd(&actor,mountfd);
+    assert(!vfs_mount_unmount(ns,&attached));vfs_path_put(&attached);
+    /* Explicit attachment readonly survives a shared backend rw transition. */
+    context=scoped_mount_call(ns,&actor,__NR_fsopen,(uintptr_t)user.type,0,0,0,0);
+    assert(context>=0);
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,0,(uintptr_t)user.ro,0,0));
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,6,0,0,0));
+    mountfd=scoped_mount_call(ns,&actor,__NR_fsmount,context,0,MS_RDONLY,0,0);
+    assert(mountfd>=0);
+    mount_file=task_file_for_fd(&actor,mountfd);
+    assert(vfs_path_mount_flags(&mount_file->path_ref)&MS_RDONLY);
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,0,(uintptr_t)user.rw,0,0));
+    assert(!scoped_mount_call(ns,&actor,__NR_fsconfig,context,7,0,0,0));
+    assert(vfs_path_mount_flags(&mount_file->path_ref)&MS_RDONLY);
+    task_discard_file_fd(&actor,context);task_discard_file_fd(&actor,mountfd);
+    runtime_sysfs_owner_mount_api(ns,root,user.type,user.target);
+    assert(!tmpfs_unlink(fs,user.target,true));
+    vfs_path_put(&actor.fs_paths.root);vfs_path_put(&actor.fs_paths.cwd);
+    assert(!g_volumes[5].vfs_mounts && !storage_inode_volume_busy(5));
+    tmpfs_destroy(sysfs_fixture);g_volumes[5]=(struct storage_volume){0};
+    lookup_user_base=lookup_user_bytes=0;
+    puts("PASS sysfs mount API source, options, CLOEXEC, authority and attachment");
+}
+
+/** @brief Read a generated cgroup control by its retained inode and check exact bytes. */
+static void cgroup_check_text(const struct vfs_path *directory,const char *name,const char *expected)
+{
+    struct vfs_path file={0};char data[80];uint32_t count=0;
+    assert(!vfs_path_lookup_child(directory,name,&file));
+    assert(!vfs_path_read(&file,0,data,sizeof(data),&count));
+    assert(count==strlen(expected) && !memcmp(data,expected,count));
+    vfs_path_put(&file);
+}
+
+/** @brief Write one command through a real VFS control and check completion semantics. */
+static void cgroup_write_text(const struct vfs_path *directory,const char *name,const char *text,int status)
+{
+    struct vfs_path file={0};uint32_t count=UINT32_MAX;
+    assert(!vfs_path_lookup_child(directory,name,&file));
+    assert(vfs_path_write(&file,0,text,strlen(text),&count)==status);
+    assert(count==(status ? 0 : strlen(text)));
+    vfs_path_put(&file);
+}
+
+/** @brief Verify one nameless inode notification from the real inotify core. */
+static void cgroup_expect_event(struct fsnotify_instance *instance,int wd,uint32_t mask)
+{
+    const struct inotify_event *event=NULL;
+    assert(fsnotify_peek(instance,&event)==sizeof(*event));
+    assert(event->wd==wd && event->mask==mask && !event->cookie && !event->len);
+    fsnotify_pop(instance);
+}
+
+/** @brief Change a delegated directory and its controls through normal DAC. */
+static void cgroup_control_metadata(struct task *actor,const struct vfs_path *group,
+                                    const struct vfs_path *alias)
+{
+    uint64_t saved_caps=actor->cap_effective;
+    struct task delegate={.kind=TASK_KIND_USER,.fsuid=1500,.fsgid=1500};
+    struct task outsider={.kind=TASK_KIND_USER,.fsuid=1501,.fsgid=1501};
+    struct vfs_path procs={0},procs_ro={0},events={0},subtree={0},pids={0};
+    struct linux_stat_abi stat;
+    assert(!vfs_path_lookup_child(group,"cgroup.procs",&procs));
+    assert(!vfs_path_lookup_child(alias,"cgroup.procs",&procs_ro));
+    assert(!vfs_path_lookup_child(group,"cgroup.events",&events));
+    assert(!vfs_path_lookup_child(group,"cgroup.subtree_control",&subtree));
+    assert(!vfs_path_lookup_child(group,"pids.max",&pids));
+
+    actor->cap_effective|=(1ULL<<CAP_CHOWN)|(1ULL<<CAP_FOWNER);
+    assert(!fs_permissions_chown_path(actor,group,1500,1500));
+    assert(!vfs_path_stat(&pids,&stat) && stat.st_uid==0 && stat.st_gid==0);
+    assert(!vfs_path_stat(&procs,&stat) && stat.st_uid==0 && stat.st_gid==0);
+    assert(!fs_permissions_chown_path(actor,&procs,1500,1500));
+    assert(!fs_permissions_chown_path(actor,&events,1500,1500));
+    assert(!fs_permissions_chown_path(actor,&subtree,1500,1500));
+    assert(!vfs_path_stat(&procs_ro,&stat) && stat.st_uid==1500 && stat.st_gid==1500);
+    assert(!vfs_path_stat(&events,&stat) && stat.st_mode==(LINUX_S_IFREG|0444));
+    assert(!vfs_path_stat(&pids,&stat) && stat.st_uid==0 && stat.st_gid==0);
+    assert(!fs_permissions_check_path(&delegate,&procs,FS_ACCESS_WRITE,false));
+    assert(fs_permissions_check_path(&delegate,&pids,FS_ACCESS_WRITE,false)==-EACCES);
+    assert(fs_permissions_chmod_path(&outsider,&procs,0666)==-EPERM);
+    assert(fs_permissions_chmod_path(&delegate,&procs_ro,0666)==-EROFS);
+    assert(fs_permissions_chown_path(&delegate,&procs,1501,UINT32_MAX)==-EPERM);
+    assert(!fs_permissions_chmod_path(&delegate,&procs,0000));
+    assert(!vfs_path_stat(&procs_ro,&stat) && stat.st_mode==LINUX_S_IFREG);
+    assert(!vfs_path_stat(&subtree,&stat) && stat.st_mode==(LINUX_S_IFREG|0644));
+    assert(!fs_permissions_chown_path(actor,&pids,1500,1500));
+    assert(!vfs_path_stat(&pids,&stat) && stat.st_uid==1500 && stat.st_gid==1500);
+    actor->cap_effective=saved_caps;
+
+    vfs_path_put(&pids);vfs_path_put(&subtree);vfs_path_put(&events);
+    vfs_path_put(&procs_ro);vfs_path_put(&procs);
+    puts("PASS cgroup control metadata: exact inode ownership and mode, readonly and DAC");
+}
+
+/** @brief Write a user command through the original opened description and real staged I/O. */
+static void cgroup_fd_command(struct task *actor,int fd,char *buffer,const char *command,int status)
+{
+    extern uint64_t mount_backend_write_page;
+    struct task_file *file=task_file_for_fd(actor,fd);
+    assert(file && file_can_write(file));
+    strcpy(buffer,command);
+    mount_backend_write_page=(uintptr_t)buffer & ~4095ULL;
+    int64_t rc=syscall_regular_io(actor,file,(uintptr_t)buffer,strlen(buffer),0,true,false);
+    mount_backend_write_page=0;
+    assert(rc==(status ? status : (int64_t)strlen(buffer)));
+}
+
+/** @brief Verify ownership-based delegation, including OFD credential lifetime and containment. */
+static void cgroup_delegation(struct vfs_namespace *ns,struct task *actor,
+                              const struct vfs_path *rw,const struct vfs_path *ro)
+{
+    const uint64_t admin=actor->cap_effective|(1ULL<<CAP_CHOWN);
+    const struct reliefos_permissions root_mode={0755,0,0};
+    struct vfs_path owned={0},peer={0},owned_ro={0},scope={0},procs={0},control={0};
+    assert(!vfs_path_create_node(rw,"managed",LINUX_S_IFDIR,&root_mode,NULL,&owned));
+    assert(!vfs_path_create_node(rw,"peer",LINUX_S_IFDIR,&root_mode,NULL,&peer));
+    assert(!vfs_path_lookup_child(ro,"managed",&owned_ro));
+    actor->cap_effective=admin;
+    assert(!fs_permissions_chown_path(actor,&owned,1500,1500));
+    assert(!fs_permissions_chown_path(actor,&peer,1500,1500));
+    assert(!vfs_path_lookup_child(&peer,"cgroup.procs",&control));
+    assert(!fs_permissions_chown_path(actor,&control,1500,1500));vfs_path_put(&control);
+    assert(!vfs_path_lookup_child(&owned,"cgroup.procs",&procs));
+    assert(!fs_permissions_chown_path(actor,&procs,0,5010));
+    assert(!fs_permissions_chmod_path(actor,&procs,0664));
+    assert(!vfs_path_lookup_child(&owned,"cgroup.subtree_control",&control));
+    assert(!fs_permissions_chown_path(actor,&control,1500,1500));vfs_path_put(&control);
+    assert(!vfs_path_lookup_child(&owned,"pids.max",&control));
+    assert(!fs_permissions_chown_path(actor,&control,1500,1500));vfs_path_put(&control);
+
+    _Alignas(4096) struct {
+        char command[16], child[40], outside[40], on_ro[40];
+        char child_procs[64], parent_procs[64], peer_procs[64], ro_procs[64];
+        char subtree[64], pids_max[64], peer_max[64], ro_max[64], threads[64];
+    } user={.child="/cgroup/managed/init.scope",.outside="/cgroup/forbidden",
+        .on_ro="/cgroup-ro/managed/forbidden",.child_procs="/cgroup/managed/init.scope/cgroup.procs",
+        .parent_procs="/cgroup/managed/cgroup.procs",.peer_procs="/cgroup/peer/cgroup.procs",
+        .ro_procs="/cgroup-ro/managed/cgroup.procs",.subtree="/cgroup/managed/cgroup.subtree_control",
+        .pids_max="/cgroup/managed/pids.max",.peer_max="/cgroup/peer/pids.max",
+        .ro_max="/cgroup-ro/managed/pids.max",.threads="/cgroup/managed/init.scope/cgroup.threads"};
+    uintptr_t saved_base=lookup_user_base;size_t saved_bytes=lookup_user_bytes;
+    lookup_user_base=(uintptr_t)&user;lookup_user_bytes=sizeof(user);
+    actor->fsuid=actor->fsgid=1500;actor->cap_effective=0;
+    assert(!syscall_create_object(ns,actor,LINUX_AT_FDCWD,(uintptr_t)user.child,LINUX_S_IFDIR,0755,NULL));
+    assert(syscall_create_object(ns,actor,LINUX_AT_FDCWD,(uintptr_t)user.outside,LINUX_S_IFDIR,0755,NULL)==-EACCES);
+    assert(syscall_create_object(ns,actor,LINUX_AT_FDCWD,(uintptr_t)user.on_ro,LINUX_S_IFDIR,0755,NULL)==-EROFS);
+    assert(vfs_path_create_node(rw,"forbidden",LINUX_S_IFDIR,&root_mode,NULL,NULL)==-EACCES);
+    assert(vfs_path_remove(ns,&peer,true)==-EACCES);
+    assert(!vfs_path_lookup_child(&owned,"init.scope",&scope));
+    struct linux_stat_abi attributes;
+    assert(!vfs_path_stat(&scope,&attributes) && attributes.st_uid==1500 && attributes.st_gid==1500);
+
+    const uint32_t delegated_gid=5010;
+    assert(!task_groups_set(actor,&delegated_gid,1));
+    int fd=syscall_open_object(ns,actor,LINUX_AT_FDCWD,(uintptr_t)user.child_procs,LINUX_O_WRONLY|LINUX_O_TRUNC,0);
+    assert(fd>=0);
+    int moved_fd=task_duplicate_file_fd(actor,fd,0,0);assert(moved_fd>=0);
+    task_discard_file_fd(actor,fd);
+    cgroup_fd_command(actor,moved_fd,user.command,"0",-EACCES);
+    assert(!actor->cgroup && !cgroup_tasks[1]->cgroup);
+
+    /* A later writer's raised credentials must not widen the existing OFD. */
+    actor->fsuid=actor->fsgid=0;actor->cap_effective=admin;
+    cgroup_fd_command(actor,moved_fd,user.command,"0",-EACCES);
+    cgroup_write_text(&owned,"cgroup.procs","0",0);
+    actor->fsuid=actor->fsgid=1500;actor->cap_effective=0;
+
+    /* The original supplementary group authorizes the common ancestor,
+     * even after the opener replaces its live group list. */
+    assert(!task_groups_set(actor,NULL,0));
+    assert(syscall_open_object(ns,actor,LINUX_AT_FDCWD,(uintptr_t)user.parent_procs,LINUX_O_WRONLY,0)==-EACCES);
+    cgroup_fd_command(actor,moved_fd,user.command,"904\n",0);
+    cgroup_check_text(&scope,"cgroup.procs","903\n");
+    cgroup_check_text(&scope,"cgroup.threads","903\n904\n");
+    assert(!task_groups_set(actor,&delegated_gid,1));
+    assert(syscall_open_object(ns,actor,LINUX_AT_FDCWD,(uintptr_t)user.ro_procs,LINUX_O_WRONLY,0)==-EROFS);
+    fd=syscall_open_object(ns,actor,LINUX_AT_FDCWD,(uintptr_t)user.peer_procs,LINUX_O_WRONLY,0);assert(fd>=0);
+    cgroup_fd_command(actor,fd,user.command,"0",-EACCES);task_discard_file_fd(actor,fd);
+    cgroup_check_text(&scope,"cgroup.procs","903\n");
+    cgroup_check_text(&peer,"cgroup.procs","");
+
+    fd=syscall_open_object(ns,actor,LINUX_AT_FDCWD,(uintptr_t)user.subtree,LINUX_O_WRONLY|LINUX_O_TRUNC,0);assert(fd>=0);
+    cgroup_fd_command(actor,fd,user.command,"+pids",0);task_discard_file_fd(actor,fd);
+    cgroup_check_text(&scope,"pids.current","2\n");
+    assert(syscall_open_object(ns,actor,LINUX_AT_FDCWD,(uintptr_t)user.peer_max,LINUX_O_WRONLY,0)==-EACCES);
+    assert(syscall_open_object(ns,actor,LINUX_AT_FDCWD,(uintptr_t)user.ro_max,LINUX_O_WRONLY,0)==-EROFS);
+    fd=syscall_open_object(ns,actor,LINUX_AT_FDCWD,(uintptr_t)user.pids_max,LINUX_O_WRONLY,0);assert(fd>=0);
+    cgroup_fd_command(actor,fd,user.command,"0",0);
+    cgroup_check_text(&owned,"pids.max","0\n");
+    cgroup_fd_command(actor,fd,user.command,"invalid",-EINVAL);
+    cgroup_check_text(&owned,"pids.max","0\n");
+    assert(!vfs_path_lookup_child(&owned,"pids.max",&control));
+    assert(!fs_permissions_chmod_path(actor,&control,0444));
+    actor->fsuid=actor->fsgid=1501;
+    assert(syscall_open_object(ns,actor,LINUX_AT_FDCWD,(uintptr_t)user.pids_max,LINUX_O_WRONLY,0)==-EACCES);
+    cgroup_write_text(&owned,"pids.max","max",-EACCES);
+    cgroup_fd_command(actor,fd,user.command,"max",0);task_discard_file_fd(actor,fd);
+    cgroup_check_text(&owned,"pids.max","max\n");
+    actor->fsuid=actor->fsgid=1500;
+    assert(!fs_permissions_chmod_path(actor,&control,0644));vfs_path_put(&control);
+    assert(!vfs_path_lookup_child(&scope,"cgroup.threads",&control));
+    assert(!fs_permissions_chmod_path(actor,&control,0644));vfs_path_put(&control);
+    fd=syscall_open_object(ns,actor,LINUX_AT_FDCWD,(uintptr_t)user.threads,LINUX_O_WRONLY,0);assert(fd>=0);
+    cgroup_fd_command(actor,fd,user.command,"0",-EPERM);task_discard_file_fd(actor,fd);
+
+    fd=syscall_open_object(ns,actor,LINUX_AT_FDCWD,(uintptr_t)user.parent_procs,LINUX_O_WRONLY,0);assert(fd>=0);
+    actor->fsuid=0;assert(!fs_permissions_chmod_path(actor,&procs,0644));actor->fsuid=1500;
+    cgroup_fd_command(actor,fd,user.command,"0",-EACCES);
+    actor->fsuid=0;assert(!fs_permissions_chmod_path(actor,&procs,0664));actor->fsuid=1500;
+    cgroup_fd_command(actor,fd,user.command,"0",0);task_discard_file_fd(actor,fd);
+    assert(vfs_path_remove(ns,&owned_ro,true)==-EROFS);
+    assert(!syscall_remove_object(ns,actor,LINUX_AT_FDCWD,(uintptr_t)user.child,true));
+    cgroup_fd_command(actor,moved_fd,user.command,"0",-ENODEV);
+    task_discard_file_fd(actor,moved_fd);
+    task_groups_release(actor);
+
+    actor->fsuid=actor->fsgid=0;actor->cap_effective=admin;
+    cgroup_write_text(rw,"cgroup.procs","0",0);
+    assert(!vfs_path_remove(ns,&owned,true) && !vfs_path_remove(ns,&peer,true));
+    vfs_path_put(&procs);vfs_path_put(&scope);vfs_path_put(&owned_ro);
+    vfs_path_put(&peer);vfs_path_put(&owned);
+    lookup_user_base=saved_base;lookup_user_bytes=saved_bytes;
+    puts("PASS cgroup2 delegation: writable child, opener DAC, containment, readonly and protected controls");
+}
+
+/** @brief Exercise cgroup attachments, generated controls, migration and inode lifetime. */
+static void cgroup_mount_syscalls(struct vfs_namespace *ns,const struct vfs_path *root)
+{
+    assert(!vfs_kernel_mkdir(ns,"/cgroup",0755));
+    assert(!vfs_kernel_mkdir(ns,"/cgroup-ro",0755));
+    const uint64_t admin=(1ULL<<CAP_SYS_ADMIN)|(1ULL<<CAP_DAC_OVERRIDE);
+    struct task actor={.pid=903,.kind=TASK_KIND_USER,.state=TASK_RUNNING,.cap_effective=admin};
+    struct task thread={.pid=904,.tgid=903,.kind=TASK_KIND_USER,.state=TASK_READY};
+    sched_task_limits(&actor)->nofile.rlim_cur=32;
+    cgroup_tasks[0]=&actor;cgroup_tasks[1]=&thread;
+    vfs_path_get(root,&actor.fs_paths.root);vfs_path_get(root,&actor.fs_paths.cwd);
+    struct {char source[16],target[32],type[16],options[40];} user={
+        "cgroup2","/cgroup","cgroup2","nsdelegate,memory_recursiveprot"};
+    lookup_user_base=(uintptr_t)&user;lookup_user_bytes=sizeof(user);
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,(uintptr_t)user.source,
+        (uintptr_t)user.target,(uintptr_t)user.type,MS_NODEV|MS_NOSUID,(uintptr_t)user.options));
+    strcpy(user.target,"/cgroup-ro");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,(uintptr_t)user.source,
+        (uintptr_t)user.target,(uintptr_t)user.type,MS_NOSUID|MS_RDONLY,(uintptr_t)user.options));
+    struct vfs_path rw={0},ro={0},group={0},alias={0},old={0},fresh={0},events={0};
+    assert(!vfs_path_lookup(ns,root,root,"/cgroup",0,&rw));
+    assert(!vfs_path_lookup(ns,root,root,user.target,0,&ro));
+    struct linux_statfs_abi fs;
+    assert(!vfs_path_statfs(&ro,&fs) && fs.f_type==0x63677270 && (fs.f_flags&LINUX_ST_RDONLY));
+    assert(!vfs_path_statfs(&rw,&fs) && fs.f_type==0x63677270 && !(fs.f_flags&LINUX_ST_RDONLY));
+    cgroup_check_text(&rw,"cgroup.controllers","pids\n");
+    cgroup_check_text(&rw,"cgroup.subtree_control","");
+    struct reliefos_permissions mode={.mode=0755};
+    assert(vfs_path_create_node(&ro,"jobs",LINUX_S_IFDIR,&mode,NULL,&group)==-EROFS);
+    test_fail_heap_after=2;
+    assert(vfs_path_create_node(&rw,"jobs",LINUX_S_IFDIR,&mode,NULL,&group)==-ENOMEM);
+    test_fail_heap_after=-1;
+    assert(vfs_path_lookup_child(&ro,"jobs",&group)==-ENOENT);
+    assert(!vfs_path_create_node(&rw,"jobs",LINUX_S_IFDIR,&mode,NULL,&group));
+    assert(!vfs_path_lookup_child(&ro,"jobs",&alias));
+    struct linux_stat_abi a,b;
+    assert(!vfs_path_stat(&group,&a) && !vfs_path_stat(&alias,&b));
+    assert(a.st_dev==b.st_dev && a.st_ino==b.st_ino);
+    cgroup_check_text(&alias,"cgroup.controllers","");
+    assert(vfs_path_lookup_child(&alias,"pids.max",&fresh)==-ENOENT);
+    cgroup_write_text(&ro,"cgroup.subtree_control","+pids",-EROFS);
+    cgroup_write_text(&rw,"cgroup.subtree_control","+pids +nope",-EINVAL);
+    cgroup_check_text(&rw,"cgroup.subtree_control","");
+    cgroup_write_text(&rw,"cgroup.subtree_control","+pids\n",0);
+    assert(!vfs_path_lookup_child(&alias,"pids.max",&old));
+    assert(!vfs_path_lookup_child(&alias,"cgroup.events",&events));
+    cgroup_control_metadata(&actor,&group,&alias);
+    cgroup_delegation(ns,&actor,&rw,&ro);
+    struct fsnotify_instance *watch=NULL;
+    struct fsnotify_key key;
+    assert(!fsnotify_create(0,NULL,NULL,&watch));
+    assert(!vfs_notify_key(&events,&key));
+    int population=fsnotify_add_watch(watch,&key,IN_MODIFY);assert(population>0);
+    assert(!vfs_notify_key(&old,&key));
+    int removed=fsnotify_add_watch(watch,&key,IN_DELETE_SELF);assert(removed>0);
+
+    cgroup_write_text(&group,"pids.max","0",0);
+    actor.cap_effective=0;
+    cgroup_write_text(&group,"cgroup.procs","904",-EACCES);
+    actor.cap_effective=admin;
+    cgroup_write_text(&group,"cgroup.procs","904\n",0);
+    cgroup_check_text(&alias,"cgroup.procs","903\n");
+    cgroup_check_text(&alias,"cgroup.threads","903\n904\n");
+    cgroup_check_text(&alias,"pids.current","2\n");
+    cgroup_check_text(&alias,"pids.peak","2\n");
+    cgroup_check_text(&alias,"cgroup.events","populated 1\nfrozen 0\n");
+    char membership[32]={0};
+    struct text_stream output={.offset=3,.buffer=membership,.capacity=sizeof(membership)-1};
+    cgroup2_proc_emit(&thread,&output);assert(!strcmp(membership,"/jobs\n"));
+    assert(!fsnotify_ready(watch));cgroup2_service(16);
+    cgroup_expect_event(watch,population,IN_MODIFY);
+    assert(vfs_path_remove(ns,&group,true)==-EBUSY);
+    cgroup_write_text(&rw,"cgroup.procs","0",0);
+    cgroup2_service(16);cgroup_expect_event(watch,population,IN_MODIFY);
+    cgroup_check_text(&group,"pids.current","0\n");
+
+    cgroup_write_text(&rw,"cgroup.subtree_control","-pids",0);
+    cgroup_expect_event(watch,removed,IN_DELETE_SELF);
+    cgroup_expect_event(watch,removed,IN_IGNORED);
+    cgroup_write_text(&rw,"cgroup.subtree_control","+pids",0);
+    cgroup_check_text(&alias,"pids.max","max\n");
+    assert(!vfs_path_lookup_child(&alias,"pids.max",&fresh));
+    assert(!vfs_path_stat(&old,&a) && !a.st_nlink && !vfs_path_stat(&fresh,&b) && a.st_ino!=b.st_ino);
+    assert(b.st_uid==0 && b.st_gid==0 && b.st_mode==(LINUX_S_IFREG|0644));
+    char byte;uint32_t count=0;
+    assert(vfs_path_read(&old,0,&byte,1,&count)==-ENODEV && !count);
+    assert(vfs_path_write(&old,0,"0",1,&count)==-EROFS && !count);
+    assert(vfs_path_remove(ns,&alias,true)==-EROFS);
+    assert(!vfs_path_remove(ns,&group,true));
+    assert(!vfs_path_stat(&events,&a) && !a.st_nlink);
+    assert(vfs_path_read(&events,0,&byte,1,&count)==-ENODEV && !count);
+    struct vfs_path recreated={0};
+    assert(!vfs_path_create_node(&rw,"jobs",LINUX_S_IFDIR,&mode,NULL,&recreated));
+    assert(!vfs_path_stat(&group,&a) && !a.st_nlink);
+    assert(!vfs_path_stat(&recreated,&b) && b.st_nlink==2 && a.st_ino!=b.st_ino);
+    assert(!vfs_path_remove(ns,&recreated,true));vfs_path_put(&recreated);
+    vfs_path_put(&fresh);vfs_path_put(&old);vfs_path_put(&events);
+    vfs_path_put(&alias);vfs_path_put(&group);
+    cgroup_write_text(&rw,"cgroup.subtree_control","-pids",0);
+    fsnotify_put(watch);cgroup2_service(16);
+    assert(!vfs_mount_unmount(ns,&ro));vfs_path_put(&ro);
+    assert(!vfs_mount_unmount(ns,&rw));vfs_path_put(&rw);
+    vfs_path_put(&actor.fs_paths.root);vfs_path_put(&actor.fs_paths.cwd);
+    cgroup_tasks[0]=cgroup_tasks[1]=NULL;
+    lookup_user_base=lookup_user_bytes=0;
+    puts("PASS cgroup2 mount syscall: shared hierarchy, readonly, TID migration, notifications and retired inode keys");
+}
+/** @brief Exercise publication, allocation retry and userspace inode ownership.
+ * @param ns Live fixture namespace. @param root Its retained root path.
+ * DRM availability models the provider's real inventory transitions.
+ */
+static void devtmpfs_device_lifecycle(struct vfs_namespace *ns,const struct vfs_path *root)
+{
+    bool saved_registered=test_drm_registered,saved_render=test_drm_render_ready;
+    struct vfs_path directory={0},node={0};
+    test_drm_registered=true;
+    test_drm_render_ready=true;
+    devtmpfs_notify();
+    assert(devtmpfs_pending() && !devtmpfs_refresh() && !devtmpfs_pending());
+    assert(!vfs_path_lookup(ns,root,root,"/devtmp-one/dri",0,&directory));
+    assert(!vfs_path_lookup(ns,root,root,"/devtmp-one/dri/renderD128",0,&node));
+    struct linux_stat_abi status;
+    assert(!vfs_path_stat(&node,&status));
+    assert(status.st_mode==(LINUX_S_IFCHR|0600) && status.st_rdev==0xe280);
+    struct reliefos_permissions mode={0660,1000,44};
+    assert(!vfs_path_permissions(&node,&mode,true));
+    uint64_t inode=status.st_ino;
+    vfs_path_put(&node);
+    devtmpfs_notify();
+    assert(!devtmpfs_refresh());
+    assert(!vfs_path_lookup(ns,root,root,"/devtmp-one/dri/renderD128",0,&node));
+    assert(!vfs_path_stat(&node,&status) && status.st_ino==inode);
+    assert(!vfs_path_permissions(&node,&mode,false) && mode.mode==0660 && mode.uid==1000 && mode.gid==44);
+    vfs_path_put(&node);
+
+    test_drm_render_ready=false;
+    devtmpfs_notify();
+    test_fail_heap_after=0;
+    assert(devtmpfs_refresh()==-ENOMEM && devtmpfs_pending());
+    test_fail_heap_after=-1;
+    assert(!vfs_path_lookup(ns,root,root,"/devtmp-one/dri/renderD128",0,&node));
+    vfs_path_put(&node);
+    assert(!devtmpfs_refresh() && !devtmpfs_pending());
+    assert(vfs_path_lookup(ns,root,root,"/devtmp-one/dri/renderD128",0,&node)==-ENOENT);
+
+    assert(!vfs_path_lookup(ns,root,root,"/devtmp-one/dri/card0",0,&node));
+    assert(!vfs_path_remove(ns,&node,false));
+    vfs_path_put(&node);
+    devtmpfs_notify();
+    assert(!devtmpfs_refresh());
+    assert(vfs_path_lookup(ns,root,root,"/devtmp-one/dri/card0",0,&node)==-ENOENT);
+    mode=(struct reliefos_permissions){0640,1000,1000};
+    assert(!vfs_path_new_file(&directory,"card0",&mode,&node));
+    assert(!vfs_path_stat(&node,&status));
+    inode=status.st_ino;
+    vfs_path_put(&node);
+    test_drm_registered=false;
+    devtmpfs_notify();
+    assert(!devtmpfs_refresh());
+    assert(!vfs_path_lookup(ns,root,root,"/devtmp-one/dri/card0",0,&node));
+    assert(!vfs_path_stat(&node,&status) && status.st_ino==inode && (status.st_mode&LINUX_S_IFMT)==LINUX_S_IFREG);
+    assert(!vfs_path_remove(ns,&node,false));
+    vfs_path_put(&node);
+    assert(!vfs_path_remove(ns,&directory,true));
+    vfs_path_put(&directory);
+    test_drm_registered=saved_registered;
+    test_drm_render_ready=saved_render;
+    devtmpfs_notify();
+    assert(!devtmpfs_refresh());
+    puts("PASS devtmpfs lifecycle: hotplug, stable metadata, snapshot OOM retry, user deletion and replacement");
+}
+#define REREAD_FIXTURE_SECTORS 128u
+
+/** @brief Read registered memory-disk sectors without using the host's devices.
+ * @param media Borrowed fixed-size disk image. @param first First sector.
+ * @param count Number of sectors. @param out Writable sector buffer.
+ * @return Zero after a bounded copy.
+ */
+static int reread_fixture_read(void *media,uint64_t first,uint32_t count,void *out)
+{
+    assert(first+count<=REREAD_FIXTURE_SECTORS);
+    memcpy(out,(uint8_t *)media+first*512,count*512);
+    return 0;
+}
+
+/** @brief Write registered memory-disk sectors through the raw block path.
+ * @param media Borrowed fixed-size disk image. @param first First sector.
+ * @param count Number of sectors. @param in Readable sector data.
+ * @return Zero after a bounded copy.
+ */
+static int reread_fixture_write(void *media,uint64_t first,uint32_t count,const void *in)
+{
+    assert(first+count<=REREAD_FIXTURE_SECTORS);
+    memcpy((uint8_t *)media+first*512,in,count*512);
+    return 0;
+}
+
+/** @brief Publish a new GPT partition on an existing devtmpfs after a reread.
+ * @param devices Existing mounted devtmpfs root, not a fresh snapshot.
+ */
+static void devtmpfs_block_reread(const struct vfs_path *devices)
+{
+    static const struct block_device_operations ops={.read=reread_fixture_read,.write=reread_fixture_write};
+    uint8_t *media=calloc(REREAD_FIXTURE_SECTORS,512);assert(media);
+    struct block_device_registration device={.info={
+        .device=block_device_allocate_number(false),.blocks=REREAD_FIXTURE_SECTORS,
+        .block_size=512,.max_blocks=32,.flags=BLOCK_DEVICE_WRITE_THROUGH,
+        .transport=BLOCK_TRANSPORT_USB},.operations=&ops,.context=media};
+    assert(!register_block_device(&device));
+    uint32_t disk=readonly_disk_slot(device.info.device),done;
+    char name[64];
+    assert(!storage_disk_device_name(disk,0,name,sizeof(name)));
+    assert(!devtmpfs_refresh() && !devtmpfs_pending());
+    struct vfs_path node={0};
+    assert(vfs_path_lookup_child(devices,name+5,&node)==-ENOENT);
+
+    /* Userspace writes a GPT to the raw disk, not via the native GPT editor. */
+    uint8_t gpt[2][512]={0};
+    const struct gpt_entry entry={.type_guid={1},.unique_guid={2},.first_lba=34,.last_lba=63};
+    struct gpt_header header={.signature=0x5452415020494645ULL,.revision=0x00010000,
+        .header_size=sizeof(header),.current_lba=1,.backup_lba=127,
+        .first_usable_lba=34,.last_usable_lba=94,.disk_guid={3},
+        .partition_entries_lba=2,.partition_entry_count=1,.partition_entry_size=sizeof(entry),
+        .partition_entries_crc32=storage_crc32(&entry,sizeof(entry))};
+    header.header_crc32=storage_crc32(&header,sizeof(header));
+    memcpy(gpt[0],&header,sizeof(header));
+    memcpy(gpt[1],&entry,sizeof(entry));
+    assert(!storage_disk_block_write(disk,-1,512,gpt,sizeof(gpt),&done) && done==sizeof(gpt));
+    assert(!storage_disk_block_reread(disk));
+    assert(!devtmpfs_refresh());
+    assert(!vfs_path_lookup_child(devices,name+5,&node));
+    struct linux_stat_abi stat;
+    assert(!vfs_path_stat(&node,&stat) && stat.st_mode==(LINUX_S_IFBLK|0600));
+    assert(stat.st_rdev==storage_block_rdev(STORAGE_BLOCK_VOLUME_ID(disk,0)));
+    vfs_path_put(&node);
+
+    /* A second reread must retire the stale node even while the disk remains. */
+    memset(gpt,0,sizeof(gpt));
+    assert(!storage_disk_block_write(disk,-1,512,gpt,sizeof(gpt),&done) && done==sizeof(gpt));
+    assert(!storage_disk_block_reread(disk) && !devtmpfs_refresh());
+    assert(vfs_path_lookup_child(devices,name+5,&node)==-ENOENT);
+    assert(!unregister_block_device(&device) && !devtmpfs_refresh());
+    free(media);
+    puts("PASS GPT reread: existing devtmpfs publishes and retires raw-written partition nodes");
+}
+
+/* udev needs real writable inodes, shared across independent devtmpfs mounts. */
+static void devtmpfs_mount_syscalls(struct vfs_namespace *ns,const struct vfs_path *root,struct tmpfs_super *fs)
+{
+    assert(!tmpfs_create(fs,"/devtmp-one",LINUX_S_IFDIR|0755,NULL,NULL));
+    assert(!tmpfs_create(fs,"/devtmp-two",LINUX_S_IFDIR|0755,NULL,NULL));
+    struct task actor={.pid=902,.cap_effective=1ULL<<CAP_SYS_ADMIN};
+    vfs_path_get(root,&actor.fs_paths.root);vfs_path_get(root,&actor.fs_paths.cwd);
+    struct {char source[16],target[32],type[16],options[32];} user={
+        "udev","/devtmp-one","devtmpfs","mode=0755"};
+    lookup_user_base=(uintptr_t)&user;lookup_user_bytes=sizeof(user);
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,(uintptr_t)user.source,
+        (uintptr_t)user.target,(uintptr_t)user.type,MS_NOSUID,(uintptr_t)user.options));
+    struct vfs_path one={0},two={0},node={0},alias={0};
+    assert(!vfs_path_lookup(ns,root,root,user.target,0,&one));
+    strcpy(user.target,"/devtmp-two");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,(uintptr_t)user.source,
+        (uintptr_t)user.target,(uintptr_t)user.type,MS_NOEXEC,0));
+    assert(!vfs_path_lookup(ns,root,root,user.target,0,&two));
+    assert(vfs_path_context(&one)==vfs_path_context(&two));
+    assert(vfs_path_mount_flags(&one)&MS_NOSUID);
+    assert(vfs_path_mount_flags(&two)&MS_NOEXEC);
+    assert(!strcmp(one.mount->filesystem,"devtmpfs"));
+    assert(!vfs_path_lookup(ns,root,root,"/devtmp-one/null",0,&node));
+    struct linux_stat_abi status;
+    assert(!vfs_path_stat(&node,&status));
+    assert((status.st_mode&LINUX_S_IFMT)==LINUX_S_IFCHR && status.st_rdev==0x103);
+    struct reliefos_permissions mode={0660,123,456};
+    assert(!vfs_path_permissions(&node,&mode,true));
+    assert(!vfs_path_lookup(ns,root,root,"/devtmp-two/null",0,&alias));
+    mode=(struct reliefos_permissions){0};
+    assert(!vfs_path_permissions(&alias,&mode,false));
+    assert(mode.mode==0660 && mode.uid==123 && mode.gid==456);
+    vfs_path_put(&node);vfs_path_put(&alias);
+    assert(!vfs_path_lookup(ns,root,root,"/devtmp-one/stdin",0,&node));
+    char link[64]={0};size_t length=0;
+    assert(!vfs_path_readlink(&node,link,sizeof(link),&length));
+    assert(length==15 && !memcmp(link,"/proc/self/fd/0",15));
+    vfs_path_put(&node);
+    mode=(struct reliefos_permissions){0600,0,0};
+    assert(!vfs_path_new_file(&one,"udev-data",&mode,&node));
+    vfs_path_put(&node);
+    devtmpfs_device_lifecycle(ns,root);
+    devtmpfs_block_reread(&one);
+    assert(!vfs_mount_unmount(ns,&one));vfs_path_put(&one);
+    assert(!vfs_path_lookup(ns,root,root,"/devtmp-two/udev-data",0,&node));
+    vfs_path_put(&node);
+    assert(!vfs_mount_unmount(ns,&two));vfs_path_put(&two);
+    vfs_path_put(&actor.fs_paths.root);vfs_path_put(&actor.fs_paths.cwd);
+    lookup_user_base=lookup_user_bytes=0;
+    puts("PASS devtmpfs mount syscall: shared writable device inodes, metadata, fd symlinks and independent mount policy");
+}
+
+/** @brief Exercise mounted PTYs through the actual device-open/FD lifecycle.
+ * @param ns Real fixture namespace. @param root Its retained root path.
+ * @param fs Tmpfs hosting the mountpoints. No asynchronous hardware is used. */
+static void devpts_mount_syscalls(struct vfs_namespace *ns, const struct vfs_path *root,
+                                  struct tmpfs_super *fs)
+{
+    const char *invalid[] = {"uid=", "uid=-1", "gid=4294967295", "mode=08",
+        "ptmxmode=10000", "max=1048577", "max=-1", "newinstance=1", "unknown=1"};
+    struct vfs_mount *detached = NULL;
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        assert(devpts_create_vfs_mount(NULL, 0, invalid[i], 0, 0, &detached) == -EINVAL);
+        assert(!detached);
+    }
+    bool created = false;
+    for (int budget = 0; budget < 20; ++budget) {
+        test_fail_heap_after = budget;
+        int rc = devpts_create_vfs_mount(NULL, 0, NULL, 0, 0, &detached);
+        test_fail_heap_after = -1;
+        if (!rc) {
+            vfs_mount_put(detached);
+            created = true;
+            break;
+        }
+        assert(rc == -ENOMEM && !detached);
+    }
+    assert(created);
+    assert(!tmpfs_create(fs, "/pts-one", LINUX_S_IFDIR | 0755, NULL, NULL));
+    assert(!tmpfs_create(fs, "/pts-two", LINUX_S_IFDIR | 0755, NULL, NULL));
+    assert(!tmpfs_create(fs, "/ptys", LINUX_S_IFDIR | 0755, NULL, NULL));
+    assert(!tmpfs_create(fs, "/ptys/pts", LINUX_S_IFDIR | 0755, NULL, NULL));
+    struct storage_node directory;
+    struct reliefos_permissions device_mode = {0666, 1000, 1000};
+    assert(!tmpfs_lookup(fs, "/ptys", &directory));
+    assert(!tmpfs_mknod_child(fs, directory.first_cluster, "ptmx", LINUX_S_IFCHR | 0666,
+        0x502, &device_mode, NULL));
+    assert(!tmpfs_mknod_child(fs, directory.first_cluster, "copied-slave", LINUX_S_IFCHR | 0666,
+        136u << 8, &device_mode, NULL));
+    assert(!tmpfs_create(fs, "/ptys/link", LINUX_S_IFLNK | 0777, "pts/ptmx", NULL));
+    struct task actor = {.pid = 903, .fsuid = 1000, .fsgid = 1000,
+        .cap_effective = 1ULL << CAP_SYS_ADMIN};
+    devpts_actor = &actor;
+    sched_task_limits(&actor)->nofile.rlim_cur = 64;
+    vfs_path_get(root, &actor.fs_paths.root);
+    vfs_path_get(root, &actor.fs_paths.cwd);
+    struct { char source[16], target[32], type[16], options[96]; } user = {
+        "devpts", "/pts-one", "devpts", "newinstance,uid=123,gid=456,mode=0620,ptmxmode=0666,max=2"};
+    lookup_user_base = (uintptr_t)&user;
+    lookup_user_bytes = sizeof(user);
+    assert(!scoped_mount_call(ns, &actor, LINUX_SYS_MOUNT, (uintptr_t)user.source,
+        (uintptr_t)user.target, (uintptr_t)user.type, MS_NOSUID, (uintptr_t)user.options));
+    struct vfs_path one = {0}, two = {0}, first = {0}, second = {0}, slave = {0};
+    assert(!vfs_path_lookup(ns, root, root, "/pts-one/ptmx", 0, &one));
+    strcpy(user.target, "/pts-two");
+    assert(!scoped_mount_call(ns, &actor, LINUX_SYS_MOUNT, (uintptr_t)user.source,
+        (uintptr_t)user.target, (uintptr_t)user.type, 0, 0));
+    assert(!vfs_path_lookup(ns, root, root, "/pts-two/ptmx", 0, &two));
+    struct linux_stat_abi status, other;
+    assert(!vfs_path_stat(&one, &status) && (status.st_mode & 0777) == 0666);
+    assert(!vfs_path_stat(&two, &other) && (other.st_mode & 0777) == 0);
+    assert(status.st_rdev == 0x502 && other.st_rdev == 0x502 && status.st_dev != other.st_dev);
+    int master = task_open_device_path(&actor, &one, LINUX_O_RDWR | LINUX_O_NOCTTY, NULL);
+    assert(master >= 0);
+    uint32_t id = task_pty_fd_for_fd(&actor, master)->pty_id;
+    assert(pty_is_devpts(id) && pty_number(id) == 0);
+    assert(vfs_path_equal(&task_pty_fd_for_fd(&actor, master)->description->path_ref, &one));
+    int another = task_open_device_path(&actor, &two, LINUX_O_RDWR | LINUX_O_NOCTTY, NULL);
+    assert(another >= 0);
+    uint32_t other_id = task_pty_fd_for_fd(&actor, another)->pty_id;
+    assert(id != other_id && pty_number(other_id) == 0);
+    assert(!vfs_path_lookup(ns, root, root, "/pts-one/0", 0, &first));
+    assert(!vfs_path_lookup(ns, root, root, "/pts-two/0", 0, &second));
+    assert(!vfs_path_stat(&first, &status) && status.st_uid == 123 && status.st_gid == 456);
+    assert((status.st_mode & 0777) == 0620);
+    assert(!vfs_path_stat(&second, &other) && other.st_uid == 1000 && other.st_gid == 1000);
+    assert(status.st_rdev == other.st_rdev && status.st_dev != other.st_dev);
+    assert(task_open_device_path(&actor, &first, LINUX_O_RDWR | LINUX_O_NOCTTY, NULL) == -EIO);
+    assert(!pty_set_lock(id, 0) && !pty_set_lock(other_id, 0));
+    int fd = task_open_device_path(&actor, &first, LINUX_O_RDWR | LINUX_O_NOCTTY, NULL);
+    assert(fd >= 0 && task_pty_fd_for_fd(&actor, fd)->pty_id == id);
+    int other_fd = task_open_device_path(&actor, &second, LINUX_O_RDWR | LINUX_O_NOCTTY, NULL);
+    assert(other_fd >= 0 && task_pty_fd_for_fd(&actor, other_fd)->pty_id == other_id);
+    assert(pty_write_input(actor.pid, id, "one\n", 4) == 4);
+    char input[8] = {0};
+    assert(pty_read_input(other_id, input, sizeof(input)) == -EAGAIN);
+    assert(pty_read_input(id, input, sizeof(input)) == 4 && !memcmp(input, "one\n", 4));
+    assert(!vfs_path_lookup(ns, root, root, "/pts-one", 0, &slave));
+    struct vfs_path target = {0}, bound = {0};
+    assert(!vfs_path_lookup(ns, root, root, "/ptys/pts", 0, &target));
+    assert(!vfs_mount_bind(ns, &slave, &target));
+    vfs_path_put(&target);
+    assert(!vfs_path_lookup(ns, root, root, "/ptys/pts/0", 0, &bound));
+    uint32_t bound_id = 0;
+    assert(!devpts_slave_pty(&bound, &bound_id) && bound_id == id);
+    vfs_path_put(&bound);
+    const char *multiplexors[] = {"/ptys/ptmx", "/ptys/link"};
+    for (size_t i = 0; i < sizeof(multiplexors) / sizeof(multiplexors[0]); ++i) {
+        assert(!vfs_path_lookup(ns, root, root, multiplexors[i], VFS_LOOKUP_FOLLOW, &bound));
+        int alias = task_open_device_path(&actor, &bound, LINUX_O_RDWR, NULL);
+        assert(alias >= 0);
+        struct task_pty_fd *endpoint = task_pty_fd_for_fd(&actor, alias);
+        assert(pty_number(endpoint->pty_id) == 1 && pty_is_devpts(endpoint->pty_id));
+        assert(vfs_path_context(&endpoint->description->path_ref) == vfs_path_context(&one));
+        task_pty_release_entry(endpoint);
+        vfs_path_put(&bound);
+    }
+    assert(!vfs_path_lookup(ns, root, root, "/ptys/copied-slave", 0, &bound));
+    assert(task_open_device_path(&actor, &bound, LINUX_O_RDWR, NULL) == -ENXIO);
+    vfs_path_put(&bound);
+    assert(!vfs_path_lookup(ns, root, root, "/ptys/pts", 0, &target));
+    assert(!vfs_mount_unmount(ns, &target));
+    vfs_path_put(&target);
+    vfs_path_put(&slave);
+    /* Failed option parsing preserves policy and metadata. Remount defaults
+     * apply to new slaves, while existing slave owners and modes survive. */
+    assert(!vfs_path_lookup(ns, root, root, "/pts-one", 0, &target));
+    assert(vfs_path_remount_options(&target, MS_NODEV, "ptmxmode=0600,unknown=1") == -EINVAL);
+    assert(!(vfs_path_mount_flags(&one) & MS_NODEV));
+    assert(!vfs_path_stat(&one, &status) && (status.st_mode & 07777) == 0666);
+    assert(!vfs_path_remount_options(&target, MS_NODEV, ",mode=06720,ptmxmode=01666,max=2,"));
+    assert(!vfs_path_stat(&one, &status) && (status.st_mode & 07777) == 01666);
+    assert(task_open_device_path(&actor, &one, LINUX_O_RDWR, NULL) == -EACCES);
+    assert(task_open_device_path(&actor, &first, LINUX_O_RDWR, NULL) == -EACCES);
+    assert(!vfs_path_remount_options(&target, MS_NOSUID, NULL));
+    assert(!vfs_path_stat(&one, &status) && (status.st_mode & 07777) == 0);
+    int defaults = task_open_device_path(&actor, &one, LINUX_O_RDWR, NULL);
+    assert(defaults >= 0);
+    assert(!vfs_path_lookup(ns, root, root, "/pts-one/1", 0, &slave));
+    assert(!vfs_path_stat(&slave, &status) && (status.st_mode & 07777) == 0600);
+    assert(status.st_uid == actor.fsuid && status.st_gid == actor.fsgid);
+    task_pty_release_entry(task_pty_fd_for_fd(&actor, defaults));
+    vfs_path_put(&slave);
+    assert(!vfs_path_stat(&first, &status) && (status.st_mode & 07777) == 0620);
+    assert(status.st_uid == 123 && status.st_gid == 456);
+    assert(!vfs_path_remount_options(&target, MS_NOSUID,
+        "uid=123,gid=456,mode=0620,ptmxmode=0666,max=2"));
+    vfs_path_put(&target);
+    bool opened = false;
+    for (int budget = 0; budget < 20; ++budget) {
+        test_fail_heap_after = budget;
+        int rc = task_open_device_path(&actor, &one, LINUX_O_RDWR, NULL);
+        test_fail_heap_after = -1;
+        if (rc >= 0) {
+            assert(pty_number(task_pty_fd_for_fd(&actor, rc)->pty_id) == 1);
+            task_pty_release_entry(task_pty_fd_for_fd(&actor, rc));
+            opened = true;
+            break;
+        }
+        assert(rc == -ENOMEM);
+        assert(vfs_path_lookup(ns, root, root, "/pts-one/1", 0, &slave) == -ENOENT);
+    }
+    assert(opened);
+    /* A failed FD reservation must retire the new name and instance quota. */
+    sched_task_limits(&actor)->nofile.rlim_cur = 0;
+    assert(task_open_device_path(&actor, &one, LINUX_O_RDWR, NULL) == -EMFILE);
+    sched_task_limits(&actor)->nofile.rlim_cur = 64;
+    assert(vfs_path_lookup(ns, root, root, "/pts-one/1", 0, &slave) == -ENOENT);
+    int extra = task_open_device_path(&actor, &one, LINUX_O_RDWR, NULL);
+    assert(extra >= 0 && pty_number(task_pty_fd_for_fd(&actor, extra)->pty_id) == 1);
+    assert(task_open_device_path(&actor, &one, LINUX_O_RDWR, NULL) == -ENOSPC);
+    task_pty_release_entry(task_pty_fd_for_fd(&actor, extra));
+    task_pty_release_entry(task_pty_fd_for_fd(&actor, master));
+    assert(vfs_path_lookup(ns, root, root, "/pts-one/0", 0, &slave) == -ENOENT);
+    assert(task_open_device_path(&actor, &first, LINUX_O_RDWR, NULL) == -EIO);
+    assert(!vfs_path_stat(&first, &status) && status.st_nlink == 0);
+    assert(pty_read_input(id, input, sizeof(input)) == 0);
+    extra = task_open_device_path(&actor, &one, LINUX_O_RDWR, NULL);
+    assert(extra >= 0 && pty_number(task_pty_fd_for_fd(&actor, extra)->pty_id) == 1);
+    task_pty_release_entry(task_pty_fd_for_fd(&actor, extra));
+    task_pty_release_entry(task_pty_fd_for_fd(&actor, fd));
+    uint64_t old_ino = status.st_ino;
+    /* A retained inode alone must allow index/quota reuse after endpoints close. */
+    extra = task_open_device_path(&actor, &one, LINUX_O_RDWR, NULL);
+    assert(extra >= 0 && pty_number(task_pty_fd_for_fd(&actor, extra)->pty_id) == 0);
+    assert(!vfs_path_lookup(ns, root, root, "/pts-one/0", 0, &slave));
+    assert(!vfs_path_stat(&slave, &status) && status.st_ino != old_ino);
+    assert(task_open_device_path(&actor, &first, LINUX_O_RDWR, NULL) == -EIO);
+    task_pty_release_entry(task_pty_fd_for_fd(&actor, extra));
+    vfs_path_put(&slave);
+    vfs_path_put(&first);
+    /* Ordinary unmount stays busy while endpoints or inode paths are retained. */
+    assert(!vfs_path_lookup(ns, root, root, "/pts-two", 0, &target));
+    assert(vfs_mount_unmount(ns, &target) == -EBUSY);
+    task_pty_release_entry(task_pty_fd_for_fd(&actor, another));
+    task_pty_release_entry(task_pty_fd_for_fd(&actor, other_fd));
+    vfs_path_put(&second);
+    vfs_path_put(&two);
+    assert(!vfs_mount_unmount(ns, &target));
+    vfs_path_put(&target);
+    vfs_path_put(&one);
+    assert(!vfs_path_lookup(ns, root, root, "/pts-one", 0, &target));
+    assert(!vfs_mount_unmount(ns, &target));
+    vfs_path_put(&target);
+    vfs_path_put(&actor.fs_paths.root);
+    vfs_path_put(&actor.fs_paths.cwd);
+    sched_task_pty_release(&actor);
+    lookup_user_base = lookup_user_bytes = 0;
+    devpts_actor = NULL;
+    puts("PASS devpts: independent zero-based indices, metadata, exact device opens, bind identity, max, FD rollback, hangup and reuse");
+}
+
 static void runtime_mount_syscalls(struct vfs_namespace *ns,const struct vfs_path *root,struct tmpfs_super *fs)
 {
     assert(!tmpfs_create(fs,"/syscall-source",LINUX_S_IFDIR|0755,NULL,NULL));
@@ -2303,11 +4148,18 @@ static void runtime_mount_syscalls(struct vfs_namespace *ns,const struct vfs_pat
     assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,source,target,type,MS_NOSUID|MS_NODEV|MS_SILENT|MS_MGC_VAL,options));
     struct vfs_path mounted={0};assert(!vfs_path_lookup(ns,root,root,user.target,0,&mounted));
     struct storage_volume *volume=vfs_path_context(&mounted);
+    uint32_t id=volume->volume_id;
     assert(volume->tmpfs);
     assert((vfs_path_mount_flags(&mounted)&(MS_RELATIME|MS_NOSUID|MS_NODEV))==(MS_RELATIME|MS_NOSUID|MS_NODEV));
     strcpy(user.options,"data=ordered");
     assert(scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,UINT64_MAX,target,UINT64_MAX,
-                            MS_REMOUNT|MS_NOSUID|MS_NODEV,options)==-EOPNOTSUPP);
+                            MS_REMOUNT|MS_NOSUID|MS_NODEV,options)==-EINVAL);
+    assert(!(vfs_path_mount_flags(&mounted)&MS_RDONLY));
+    strcpy(user.options,"size=16384,nr_inodes=32,mode=0755");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,UINT64_MAX,target,UINT64_MAX,
+                             MS_REMOUNT|MS_NOSUID|MS_NODEV,options));
+    struct reliefos_permissions retained_mode;
+    assert(!vfs_path_permissions(&mounted,&retained_mode,false) && retained_mode.mode==0700);
     user.options[0]=0;
     assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,UINT64_MAX,target,UINT64_MAX,
                              MS_REMOUNT|MS_NOSUID|MS_NODEV,options));
@@ -2318,7 +4170,6 @@ static void runtime_mount_syscalls(struct vfs_namespace *ns,const struct vfs_pat
     assert(vfs_path_mount_flags(&mounted)&MS_RDONLY);
     assert(vfs_path_mount_flags(&mounted)&MS_RELATIME);vfs_path_put(&mounted);
     strcpy(user.source,"/syscall-source");strcpy(user.target,"/syscall-destination");
-    assert(scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,source,target,UINT64_MAX,MS_BIND|MS_REC,UINT64_MAX)==-EOPNOTSUPP);
     assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,source,target,UINT64_MAX,MS_BIND|MS_SILENT,UINT64_MAX));
     assert(!vfs_path_lookup(ns,root,root,user.target,0,&mounted));
     assert(vfs_path_context(&mounted)==volume);
@@ -2332,11 +4183,11 @@ static void runtime_mount_syscalls(struct vfs_namespace *ns,const struct vfs_pat
     assert(!vfs_path_lookup(ns,root,root,user.target,0,&mounted));
     assert(vfs_path_context(&mounted)==volume && (vfs_path_mount_flags(&mounted)&MS_RDONLY));vfs_path_put(&mounted);
     assert(scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,target,0x100,0,0,0)==-EINVAL);
-    assert(scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,target,MNT_DETACH,0,0,0)==-EOPNOTSUPP);
+    assert(scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,target,MNT_FORCE,0,0,0)==-EOPNOTSUPP);
     strcpy(user.source,"/syscall-link");
     assert(scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,source,UMOUNT_NOFOLLOW,0,0,0)==-EINVAL);
     assert(!scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,source,0,0,0,0));
-    assert(!volume->ready && !actor.lookup_scope.armed);
+    assert(!storage_mounted_volume(id) && !actor.lookup_scope.armed);
     strcpy(user.source,"/syscall-source");
     strcpy(user.type,"ext3");
     strcpy(user.options,"data=ordered");
@@ -2352,15 +4203,1027 @@ static void runtime_mount_syscalls(struct vfs_namespace *ns,const struct vfs_pat
     puts("PASS actual mount/remount/MS_MOVE/umount syscalls: scoped objects, capability, busy refs, atime preservation, ignored remount source/type and nofollow");
 }
 
-/** @brief Check real deferred-script rewriting, final DAC and OOM ownership.
- * @param fs Borrowed initial memory filesystem with no published namespace.
- * @return None. Uses actual namei/inodes/script parser, retires every task
- * argument and path on success/error, and leaves no global namespace behind.
+/** @brief Exercise file bind mounts through the actual mount syscall path.
+ * @param ns Borrowed test namespace. @param root Held namespace root.
+ * @param fs Base tmpfs used for source and destination objects.
+ */
+static void runtime_file_bind(struct vfs_namespace *ns,const struct vfs_path *root,
+                              struct tmpfs_super *fs)
+{
+    struct {
+        char source[32],target[32],moved[32],directory[32],other_directory[32],fifo[32];
+    } user={"/file-bind-source","/file-bind-target","/file-bind-moved",
+            "/file-bind-directory","/file-bind-other-directory","/file-bind-fifo"};
+    assert(!tmpfs_create(fs,user.source,LINUX_S_IFREG|0644,NULL,NULL));
+    assert(!tmpfs_create(fs,user.target,LINUX_S_IFREG|0644,NULL,NULL));
+    assert(!tmpfs_create(fs,user.moved,LINUX_S_IFREG|0644,NULL,NULL));
+    assert(!tmpfs_create(fs,user.directory,LINUX_S_IFDIR|0755,NULL,NULL));
+    assert(!tmpfs_create(fs,user.other_directory,LINUX_S_IFDIR|0755,NULL,NULL));
+    assert(!tmpfs_create(fs,user.fifo,LINUX_S_IFIFO|0644,NULL,NULL));
+    struct task actor={.pid=906,.fsuid=1000,.fsgid=1000,.cap_effective=1ULL<<CAP_SYS_ADMIN};
+    sched_task_limits(&actor)->nofile.rlim_cur=32;
+    vfs_path_get(root,&actor.fs_paths.root);vfs_path_get(root,&actor.fs_paths.cwd);
+    lookup_user_base=(uintptr_t)&user;lookup_user_bytes=sizeof(user);
+    uint64_t source=(uintptr_t)user.source,target=(uintptr_t)user.target;
+    uint64_t moved=(uintptr_t)user.moved,directory=(uintptr_t)user.directory;
+    uint64_t other_directory=(uintptr_t)user.other_directory,fifo=(uintptr_t)user.fifo;
+    struct vfs_path original={0},covered={0},destination={0},bound={0},found={0};
+    assert(!vfs_path_lookup(ns,root,root,user.source,0,&original));
+    assert(!vfs_path_lookup(ns,root,root,user.target,0,&covered));
+    assert(!vfs_path_lookup(ns,root,root,user.moved,0,&destination));
+    uint32_t count=0;
+    assert(!vfs_path_write(&original,0,"source",6,&count) && count==6);
+
+    for(unsigned recursive=0;recursive<2;++recursive) {
+        uint64_t flags=MS_BIND|(recursive ? MS_REC : 0);
+        uint64_t next_id=vfs_mount_next_id();
+        assert(scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,source,directory,0,flags,0)==-ENOTDIR);
+        assert(scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,directory,target,0,flags,0)==-ENOTDIR);
+        assert(vfs_mount_next_id()==next_id);
+        assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,source,target,0,flags,0));
+        assert(!vfs_path_lookup(ns,root,root,user.target,0,&bound));
+        assert(vfs_path_is_mount_root(&bound) && vfs_path_same_inode(&bound,&original));
+        assert(!vfs_path_same_inode(&bound,&covered));
+        assert(vfs_path_mount_id(&bound)!=vfs_path_mount_id(&original));
+        char bytes[8]={0};
+        assert(!vfs_path_read(&bound,0,bytes,sizeof(bytes),&count) && count==6 && !memcmp(bytes,"source",6));
+        char table[4096];
+        assert(!vfs_read_mount_table(ns,root,true,0,table,sizeof(table)-1,&count));table[count]=0;
+        assert(strstr(table," /file-bind-source /file-bind-target "));
+
+        struct vfs_namespace snapshot={0};struct vfs_path snapshot_root={0},snapshot_file={0};
+        assert(!vfs_namespace_snapshot(&snapshot,ns,NULL,NULL));
+        assert(!vfs_namespace_root(&snapshot,&snapshot_root));
+        assert(!vfs_path_lookup(&snapshot,&snapshot_root,&snapshot_root,user.target,0,&snapshot_file));
+        assert(vfs_path_is_mount_root(&snapshot_file) && vfs_path_same_inode(&snapshot_file,&original));
+        vfs_path_put(&snapshot_file);vfs_path_put(&snapshot_root);
+        assert(!vfs_namespace_destroy(&snapshot));
+
+        assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,0,target,0,MS_BIND|MS_REMOUNT|MS_RDONLY,0));
+        assert(vfs_path_mount_flags(&bound)&MS_RDONLY);
+        assert(syscall_open_object(ns,&actor,LINUX_AT_FDCWD,target,LINUX_O_WRONLY,0)==-EROFS);
+        assert(scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,target,directory,0,MS_MOVE,0)==-EINVAL);
+        assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,target,moved,0,MS_MOVE,0));
+        assert(!vfs_path_lookup(ns,root,root,user.target,0,&found));
+        assert(vfs_path_equal(&found,&covered));vfs_path_put(&found);
+        assert(!vfs_path_lookup(ns,root,root,user.moved,0,&found));
+        assert(vfs_path_equal(&found,&bound));vfs_path_put(&found);vfs_path_put(&bound);
+        assert(!scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,moved,0,0,0,0));
+        assert(!vfs_path_lookup(ns,root,root,user.moved,0,&found));
+        assert(vfs_path_equal(&found,&destination));vfs_path_put(&found);
+    }
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,source,fifo,0,MS_BIND,0));
+    assert(!vfs_path_lookup(ns,root,root,user.fifo,0,&bound));
+    assert(vfs_path_same_inode(&bound,&original));vfs_path_put(&bound);
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,fifo,0,0,0,0));
+    assert(!vfs_path_lookup(ns,root,root,user.fifo,0,&found));
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,fifo,target,0,MS_BIND,0));
+    assert(!vfs_path_lookup(ns,root,root,user.target,0,&bound));
+    assert(vfs_path_same_inode(&bound,&found));vfs_path_put(&bound);vfs_path_put(&found);
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,target,0,0,0,0));
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,directory,other_directory,0,MS_BIND,0));
+    assert(scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,other_directory,target,0,MS_MOVE,0)==-EINVAL);
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,other_directory,0,0,0,0));
+    vfs_path_put(&original);vfs_path_put(&covered);vfs_path_put(&destination);
+    vfs_path_put(&actor.fs_paths.root);vfs_path_put(&actor.fs_paths.cwd);
+    lookup_user_base=lookup_user_bytes=0;
+    puts("PASS file bind: recursive and ordinary, type checks, identity, mountinfo, snapshot, remount, move and unmount");
+}
+
+/** @brief Check root-scoped propagation changes and unbindable bind pruning.
+ * @param ns Borrowed test namespace. @param root Retained namespace root.
+ * @param actor Privileged task with the fixture paths.
+ * @param source Writable user-path slot for the bind source.
+ * @param target Writable user-path slot for the mount/bind target.
+ * @param peer Held original bindable sibling for inode comparison.
+ */
+static void runtime_unbindable(struct vfs_namespace *ns,const struct vfs_path *root,
+                               struct task *actor,char *source,char *target,
+                               const struct vfs_path *peer)
+{
+    const uint64_t from=(uintptr_t)source,to=(uintptr_t)target;
+    const uint64_t ignored=UINT64_MAX;
+    strcpy(target,"/rbind-source/view");
+    assert(scoped_mount_call(ns,actor,LINUX_SYS_MOUNT,ignored,to,ignored,MS_PRIVATE,ignored)==-EINVAL);
+    strcpy(target,"/rbind-source/view/child");
+    assert(scoped_mount_call(ns,actor,LINUX_SYS_MOUNT,ignored,to,ignored,MS_UNBINDABLE|MS_PRIVATE,ignored)==-EINVAL);
+    actor->cap_effective=0;
+    assert(scoped_mount_call(ns,actor,LINUX_SYS_MOUNT,ignored,to,ignored,MS_UNBINDABLE,ignored)==-EPERM);
+    actor->cap_effective=1ULL<<CAP_SYS_ADMIN;
+    assert(!scoped_mount_call(ns,actor,LINUX_SYS_MOUNT,ignored,to,ignored,MS_UNBINDABLE|MS_REC,ignored));
+    assert(!scoped_mount_call(ns,actor,LINUX_SYS_MOUNT,ignored,to,ignored,MS_PRIVATE,ignored));
+    char table[3072];uint32_t count=0;
+    assert(!vfs_read_mount_table(ns,root,true,0,table,sizeof(table)-1,&count));table[count]=0;
+    assert(strstr(table," /rbind-source/view/child rw,nosuid - tmpfs "));
+    assert(strstr(table," /rbind-source/view/child/deep rw,nodev unbindable - tmpfs "));
+    assert(!scoped_mount_call(ns,actor,LINUX_SYS_MOUNT,ignored,to,ignored,MS_UNBINDABLE,ignored));
+    /* Making an already nonshared mount a slave preserves its type. */
+    assert(!scoped_mount_call(ns,actor,LINUX_SYS_MOUNT,ignored,to,ignored,MS_SLAVE,ignored));
+
+    strcpy(source,"/rbind-source/view/child");strcpy(target,"/rbind-target");
+    uint64_t before=vfs_mount_next_id();
+    for(unsigned i=0;i<2;++i)
+        assert(scoped_mount_call(ns,actor,LINUX_SYS_MOUNT,from,to,ignored,MS_BIND|(i ? MS_REC : 0),ignored)==-EINVAL);
+    assert(vfs_mount_next_id()==before);
+    strcpy(source,"/rbind-source/view");
+    assert(!scoped_mount_call(ns,actor,LINUX_SYS_MOUNT,from,to,ignored,MS_BIND|MS_REC,ignored));
+    assert(vfs_mount_next_id()==before+2);
+    struct vfs_path found={0};
+    assert(vfs_path_lookup(ns,root,root,"/rbind-target/child/deep",0,&found)==-ENOENT);
+    assert(!vfs_path_lookup(ns,root,root,"/rbind-target/peer",0,&found));
+    assert(vfs_path_same_inode(&found,peer));
+    assert(!vfs_mount_unmount(ns,&found));vfs_path_put(&found);
+    assert(!vfs_path_lookup(ns,root,root,target,0,&found));
+    assert(!vfs_mount_unmount(ns,&found));vfs_path_put(&found);
+
+    strcpy(target,"/rbind-source/view/child");
+    assert(!scoped_mount_call(ns,actor,LINUX_SYS_MOUNT,ignored,to,ignored,MS_PRIVATE|MS_REC,ignored));
+    assert(!vfs_read_mount_table(ns,root,true,0,table,sizeof(table)-1,&count));table[count]=0;
+    assert(!strstr(table," unbindable - "));
+    puts("PASS mount propagation types: root and capability checks, recursive private, unbindable mountinfo and bind pruning");
+}
+
+/** @brief Verify statx mount metadata against mountinfo, including a bind of the same inode.
+ * @param ns Test-owned namespace. @param actor Calling task with held root and cwd.
+ */
+static void runtime_statx_mount_metadata(struct vfs_namespace *ns,struct task *actor)
+{
+    struct {
+        const char source[32],bind[32],mounted[40],empty[1];
+        struct linux_statx result;
+    } user={"/rbind-source/view","/rbind-target","/rbind-source/view/child","",{0}};
+    const char *mountpoints[]={"/",user.bind,user.mounted};
+    uint64_t ids[3]={0};char table[6144];uint32_t count=0;
+    assert(!vfs_read_mount_table(ns,&actor->fs_paths.root,true,0,table,sizeof(table)-1,&count));table[count]=0;
+    for(const char *row=table;*row;) {
+        char point[128];uint64_t id;
+        assert(sscanf(row,"%" SCNu64 " %*s %*s %*s %127s",&id,point)==2);
+        for(unsigned i=0;i<3;++i)if(!strcmp(point,mountpoints[i]))ids[i]=id;
+        row=strchr(row,'\n');assert(row);++row;
+    }
+    assert(ids[0] && ids[1] && ids[2] && ids[0]!=ids[1]);
+    const uint64_t root_attr=LINUX_STATX_ATTR_MOUNT_ROOT;
+    const uint32_t mask=LINUX_STATX_TYPE|LINUX_STATX_INO|LINUX_STATX_MNT_ID;
+    const uint32_t unique=0x00004000u; /* STATX_MNT_ID_UNIQUE, not implemented. */
+    const uint32_t flags=LINUX_AT_NO_AUTOMOUNT|LINUX_AT_STATX_DONT_SYNC;
+    uintptr_t previous_base=lookup_user_base;size_t previous_bytes=lookup_user_bytes;
+    lookup_user_base=(uintptr_t)&user;lookup_user_bytes=sizeof(user);
+    const uint64_t out=(uintptr_t)&user.result;
+    assert(!syscall_metadata(ns,actor,LINUX_SYS_STATX,LINUX_AT_FDCWD,(uintptr_t)user.source,flags,mask,out));
+    assert((user.result.stx_mask&mask)==mask && user.result.stx_mnt_id==ids[0]);
+    assert((user.result.stx_attributes_mask&root_attr) && !(user.result.stx_attributes&root_attr));
+    struct linux_statx source=user.result;
+    assert(!syscall_metadata(ns,actor,LINUX_SYS_STATX,LINUX_AT_FDCWD,(uintptr_t)user.bind,flags,mask|unique,out));
+    assert((user.result.stx_mask&(mask|unique))==mask && user.result.stx_mnt_id==ids[1]);
+    assert((user.result.stx_attributes_mask&root_attr) && (user.result.stx_attributes&root_attr));
+    assert(user.result.stx_ino==source.stx_ino && user.result.stx_dev_major==source.stx_dev_major &&
+           user.result.stx_dev_minor==source.stx_dev_minor);
+    assert(!syscall_metadata(ns,actor,LINUX_SYS_STATX,LINUX_AT_FDCWD,(uintptr_t)user.mounted,flags,unique,out));
+    assert((user.result.stx_mask&(LINUX_STATX_MNT_ID|unique))==LINUX_STATX_MNT_ID &&
+           user.result.stx_mnt_id==ids[2]);
+    assert((user.result.stx_attributes_mask&root_attr) && (user.result.stx_attributes&root_attr));
+
+    int fd=syscall_open_object(ns,actor,LINUX_AT_FDCWD,(uintptr_t)user.bind,LINUX_O_PATH,0);
+    assert(fd>=0);
+    assert(!syscall_metadata(ns,actor,LINUX_SYS_STATX,fd,0,LINUX_AT_EMPTY_PATH,0,out));
+    struct linux_statx expected=user.result;user.result=(struct linux_statx){0};
+    assert((expected.stx_attributes_mask&root_attr) && (expected.stx_attributes&root_attr));
+    assert(expected.stx_ino==source.stx_ino);
+    assert((expected.stx_mask&LINUX_STATX_MNT_ID) && expected.stx_mnt_id==ids[1]);
+
+    struct trap_frame frame={.rax=LINUX_SYS_STATX,.rdi=fd,.rsi=(uintptr_t)user.empty,
+        .rdx=LINUX_AT_EMPTY_PATH,.r8=out};
+    task_lookup_scope_begin(actor,&frame);statx_wait_output=out;
+    assert(syscall_metadata(ns,actor,frame.rax,frame.rdi,frame.rsi,frame.rdx,frame.r10,frame.r8)==
+           KERNEL_SYSCALL_SWAP_CONTENDED);
+    assert(!user.result.stx_attributes_mask);
+    statx_wait_output=0;access_stat_failure=true;
+    task_lookup_scope_begin(actor,&frame);
+    assert(!syscall_metadata(ns,actor,frame.rax,frame.rdi,frame.rsi,frame.rdx,frame.r10,frame.r8));
+    assert(!memcmp(&user.result,&expected,sizeof(expected)));
+    access_stat_failure=false;task_lookup_scope_cancel(actor);task_discard_file_fd(actor,fd);
+
+    struct task_file *anonymous;
+    fd=task_allocate_fd(actor,3,&anonymous);
+    assert(fd>=0);anonymous->node.type=RELIEFOS_FS_TYPE_FILE;
+    assert(!syscall_metadata(ns,actor,LINUX_SYS_STATX,fd,0,LINUX_AT_EMPTY_PATH,mask,out));
+    assert((user.result.stx_attributes_mask&root_attr) && !(user.result.stx_attributes&root_attr));
+    assert(!(user.result.stx_mask&LINUX_STATX_MNT_ID) && !user.result.stx_mnt_id);
+    task_discard_file_fd(actor,fd);
+    lookup_user_base=previous_base;lookup_user_bytes=previous_bytes;
+    puts("PASS statx mount metadata: mountinfo IDs, bind identity, O_PATH and cached copyout");
+}
+
+/** @brief Clone only the selected directory's mount topology, or publish none of it.
+ * @param ns Borrowed test-owned namespace. @param root Held root in that namespace.
+ * @param fs Base tmpfs in which to prepare the source, target and sibling points.
+ */
+static void runtime_recursive_bind(struct vfs_namespace *ns,const struct vfs_path *root,
+                                   struct tmpfs_super *fs)
+{
+    const char *directories[]={"/rbind-source","/rbind-source/view","/rbind-source/view/child",
+        "/rbind-source/view/peer","/rbind-source/outside","/rbind-target"};
+    for(unsigned i=0;i<sizeof(directories)/sizeof(directories[0]);++i)
+        assert(!tmpfs_create(fs,directories[i],LINUX_S_IFDIR|0755,NULL,NULL));
+    const char *original_names[]={"/rbind-source/view/child","/rbind-source/view/child/deep",
+        "/rbind-source/view/peer","/rbind-source/outside"};
+    const uint64_t flags[]={MS_NOSUID,MS_NODEV,MS_NOEXEC,0};
+    struct vfs_path original[4]={0},point={0};
+    const struct reliefos_permissions mode={0755,1000,1000};
+    for(unsigned i=0;i<4;++i) {
+        struct vfs_mount *mount=NULL;
+        assert(!vfs_path_lookup(ns,root,root,original_names[i],0,&point));
+        assert(!storage_new_tmpfs_mount("rbind fixture",flags[i],NULL,1000,1000,&mount));
+        assert(!vfs_mount_attach(ns,mount,&point));
+        vfs_path_put(&point);vfs_mount_put(mount);
+        assert(!vfs_path_lookup(ns,root,root,original_names[i],0,&original[i]));
+        if(!i)assert(!vfs_path_create_node(&original[i],"deep",LINUX_S_IFDIR,&mode,NULL,NULL));
+    }
+    struct task actor={.pid=902,.fsuid=1000,.fsgid=1000,.cap_effective=1ULL<<CAP_SYS_ADMIN};
+    vfs_path_get(root,&actor.fs_paths.root);vfs_path_get(root,&actor.fs_paths.cwd);
+    struct {char source[48],target[48];} user={"/rbind-source/view","/rbind-target"};
+    lookup_user_base=(uintptr_t)&user;lookup_user_bytes=sizeof(user);
+    uint64_t source=(uintptr_t)user.source,target=(uintptr_t)user.target;
+    assert(!vfs_path_lookup(ns,root,root,user.target,0,&point));
+    const uint64_t next_id=vfs_mount_next_id();
+    bool attached=false;
+    for(int budget=0;budget<64;++budget) {
+        test_fail_heap_after=budget;
+        int64_t rc=scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,source,target,UINT64_MAX,
+                                    MS_BIND|MS_REC,UINT64_MAX);
+        test_fail_heap_after=-1;
+        if(!rc){attached=true;break;}
+        assert(rc==-ENOMEM);
+        struct vfs_path unchanged={0};
+        assert(vfs_mount_next_id()==next_id && !actor.lookup_scope.armed);
+        assert(!vfs_path_lookup(ns,root,root,user.target,0,&unchanged));
+        assert(vfs_path_equal(&unchanged,&point));vfs_path_put(&unchanged);
+    }
+    assert(attached && vfs_mount_next_id()==next_id+4);
+    struct vfs_path bound={0},copy[3]={0};
+    const char *copy_names[]={"/rbind-target/child","/rbind-target/child/deep","/rbind-target/peer"};
+    assert(!vfs_path_lookup(ns,root,root,user.target,0,&bound));
+    for(unsigned i=0;i<3;++i) {
+        assert(!vfs_path_lookup(ns,root,root,copy_names[i],0,&copy[i]));
+        assert(vfs_path_same_inode(&copy[i],&original[i]));
+        assert(vfs_path_mount_id(&copy[i])!=vfs_path_mount_id(&original[i]));
+        assert(vfs_path_mount_flags(&copy[i])==vfs_path_mount_flags(&original[i]));
+    }
+    assert(vfs_path_lookup(ns,root,root,"/rbind-target/outside",0,&(struct vfs_path){0})==-ENOENT);
+    sched_task_limits(&actor)->nofile.rlim_cur=32;
+    runtime_statx_mount_metadata(ns,&actor);
+    assert(vfs_mount_unmount(ns,&bound)==-EBUSY);
+    assert(!vfs_mount_unmount(ns,&copy[1]));vfs_path_put(&copy[1]);
+    assert(!vfs_mount_unmount(ns,&copy[0]));vfs_path_put(&copy[0]);
+    assert(!vfs_mount_unmount(ns,&copy[2]));vfs_path_put(&copy[2]);
+    assert(!vfs_mount_unmount(ns,&bound));vfs_path_put(&bound);
+    runtime_unbindable(ns,root,&actor,user.source,user.target,&original[2]);
+    for(unsigned i=4;i>0;--i) {
+        assert(!vfs_mount_unmount(ns,&original[i-1]));vfs_path_put(&original[i-1]);
+    }
+    vfs_path_put(&point);vfs_path_put(&actor.fs_paths.root);vfs_path_put(&actor.fs_paths.cwd);
+    lookup_user_base=lookup_user_bytes=0;
+    puts("PASS recursive bind: subdirectory boundary, sibling/nested topology, distinct policies and OOM rollback");
+}
+
+/** @brief Read one optional numeric mountinfo field from an exact mountpoint.
+ * @param ns Borrowed namespace. @param root Retained mount table viewer root.
+ * @param point Expected absolute mountpoint, with no mountinfo escapes.
+ * @param tag Optional field prefix, including a leading space and colon.
+ * @return The parsed group ID or zero if the field is absent.
+ */
+static unsigned long long fixture_mount_tag(struct vfs_namespace *ns,const struct vfs_path *root,
+                                             const char *point,const char *tag)
+{
+    char table[6144],field[128];uint32_t count=0;
+    assert(!vfs_read_mount_table(ns,root,true,0,table,sizeof(table)-1,&count));table[count]=0;
+    for(char *row=table;*row;) {
+        char *end=strchr(row,'\n');assert(end);*end=0;
+        assert(sscanf(row,"%*s %*s %*s %*s %127s",field)==1);
+        if(!strcmp(field,point)) {
+            char *separator=strstr(row," - ");assert(separator);*separator=0;
+            const char *found=strstr(row,tag);
+            return found ? strtoull(found+strlen(tag),NULL,10) : 0;
+        }
+        row=end+1;
+    }
+    assert(!"missing mountinfo row");return 0;
+}
+
+/** @brief Read a fixture mount's peer group. @param ns Borrowed namespace.
+ * @param root Retained viewer root. @param point Absolute mountpoint.
+ * @return Group ID or zero for a nonshared mount.
+ */
+static unsigned long long fixture_shared_id(struct vfs_namespace *ns,const struct vfs_path *root,
+                                             const char *point)
+{
+    return fixture_mount_tag(ns,root,point," shared:");
+}
+
+/** @brief Exercise shared groups and propagated mount transactions via actual paths.
+ * @param ns Borrowed fixture namespace. @param root Retained namespace root.
+ */
+static void runtime_shared_mounts(struct vfs_namespace *ns,const struct vfs_path *root)
+{
+    assert(!vfs_kernel_mkdir(ns,"/shared-a",0755));
+    assert(!vfs_kernel_mkdir(ns,"/shared-b",0755));
+    assert(!vfs_kernel_mkdir(ns,"/shared-narrow",0755));
+    assert(!vfs_kernel_mkdir(ns,"/shared-source",0755));
+    assert(!vfs_kernel_mkdir(ns,"/shared-source-copy",0755));
+    struct task actor={.pid=908,.fsuid=1000,.fsgid=1000,.cap_effective=1ULL<<CAP_SYS_ADMIN};
+    vfs_path_get(root,&actor.fs_paths.root);vfs_path_get(root,&actor.fs_paths.cwd);
+    struct {char source[64],target[64],type[8];} user={"shared fixture","/shared-a","tmpfs"};
+    const uint64_t from=(uintptr_t)user.source,to=(uintptr_t)user.target,type=(uintptr_t)user.type;
+    lookup_user_base=(uintptr_t)&user;lookup_user_bytes=sizeof(user);
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,from,to,type,0,0));
+    assert(!vfs_kernel_mkdir(ns,"/shared-a/p",0755));
+    assert(!vfs_kernel_mkdir(ns,"/shared-a/outside",0755));
+    assert(!vfs_kernel_mkdir(ns,"/shared-a/p/event",0755));
+    assert(!vfs_kernel_mkdir(ns,"/shared-a/covered",0755));
+    strcpy(user.target,"/shared-a/covered");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,from,to,type,0,0));
+    assert(!vfs_kernel_mkdir(ns,"/shared-a/covered/local",0755));
+    strcpy(user.target,"/shared-a");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,UINT64_MAX,to,UINT64_MAX,MS_SHARED,UINT64_MAX));
+    unsigned long long group=fixture_shared_id(ns,root,"/shared-a");assert(group);
+    strcpy(user.source,"/shared-a");strcpy(user.target,"/shared-b");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,from,to,UINT64_MAX,MS_BIND,0));
+    strcpy(user.source,"/shared-a/p");strcpy(user.target,"/shared-narrow");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,from,to,UINT64_MAX,MS_BIND,0));
+    assert(fixture_shared_id(ns,root,"/shared-b")==group && fixture_shared_id(ns,root,"/shared-narrow")==group);
+
+    struct vfs_path a={0},b={0},point={0},found={0};struct vfs_mount *mount=NULL;
+    struct reliefos_permissions file_mode={0644,1000,1000};
+    assert(!vfs_path_lookup(ns,root,root,"/shared-a/p",0,&point));
+    assert(!vfs_path_create_node(&point,"file-source",LINUX_S_IFREG,&file_mode,NULL,&a));
+    assert(!vfs_path_create_node(&point,"file-target",LINUX_S_IFREG,&file_mode,NULL,NULL));
+    vfs_path_put(&point);
+    struct vfs_namespace snapshot={0};struct vfs_path snapshot_root={0};
+    assert(!vfs_namespace_snapshot(&snapshot,ns,NULL,NULL));
+    assert(!vfs_namespace_root(&snapshot,&snapshot_root));
+    strcpy(user.source,"/shared-a/p/file-source");strcpy(user.target,"/shared-a/p/file-target");
+    uint64_t origin_generation=ns->mount_generation,snapshot_generation=snapshot.mount_generation;
+    test_fail_heap_after=0;
+    assert(scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,from,to,0,MS_BIND|MS_REC,0)==-ENOMEM);
+    test_fail_heap_after=-1;
+    assert(ns->mount_generation==origin_generation && snapshot.mount_generation==snapshot_generation);
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,from,to,0,MS_BIND|MS_REC,0));
+    assert(ns->mount_generation!=origin_generation && snapshot.mount_generation!=snapshot_generation);
+    const char *file_peers[]={"/shared-a/p/file-target","/shared-b/p/file-target","/shared-narrow/file-target"};
+    for(unsigned i=0;i<sizeof(file_peers)/sizeof(file_peers[0]);++i) {
+        assert(!vfs_path_lookup(ns,root,root,file_peers[i],0,&found));
+        assert(vfs_path_is_mount_root(&found) && vfs_path_same_inode(&found,&a));
+        uint64_t original_id=vfs_path_mount_id(&found);vfs_path_put(&found);
+        assert(!vfs_path_lookup(&snapshot,&snapshot_root,&snapshot_root,file_peers[i],0,&found));
+        assert(vfs_path_is_mount_root(&found) && vfs_path_same_inode(&found,&a));
+        assert(vfs_path_mount_id(&found)!=original_id);vfs_path_put(&found);
+    }
+    origin_generation=ns->mount_generation;snapshot_generation=snapshot.mount_generation;
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,to,0,0,0,0));
+    assert(ns->mount_generation!=origin_generation && snapshot.mount_generation!=snapshot_generation);
+    for(unsigned i=0;i<sizeof(file_peers)/sizeof(file_peers[0]);++i) {
+        assert(!vfs_path_lookup(&snapshot,&snapshot_root,&snapshot_root,file_peers[i],0,&found));
+        assert(!vfs_path_is_mount_root(&found) && !vfs_path_same_inode(&found,&a));
+        vfs_path_put(&found);
+    }
+    vfs_path_put(&a);vfs_path_put(&snapshot_root);
+    assert(!vfs_namespace_destroy(&snapshot));
+
+    strcpy(user.target,"/shared-b/covered");
+    assert(!vfs_path_lookup(ns,root,root,"/shared-a/covered",0,&a));
+    assert(!vfs_path_lookup(ns,root,root,user.target,0,&point));
+    assert(!storage_new_tmpfs_mount("stacked event",0,NULL,1000,1000,&mount));
+    struct vfs_path detached={0};
+    assert(!vfs_mount_detached_root(mount,&detached));
+    const uint64_t covered_id=vfs_mount_next_id(),covered_peer_id=vfs_mount_next_peer_id();
+    test_fail_heap_after=1;
+    assert(vfs_mount_attach(ns,mount,&point)==-ENOMEM);
+    test_fail_heap_after=-1;
+    assert(vfs_mount_next_id()==covered_id && vfs_mount_next_peer_id()==covered_peer_id);
+    assert(!vfs_path_lookup(ns,root,&detached,".",0,&found));
+    assert(vfs_path_equal(&detached,&found));vfs_path_put(&found);
+    assert(!vfs_path_lookup(ns,root,root,"/shared-a/covered",0,&found));
+    assert(vfs_path_equal(&a,&found));vfs_path_put(&found);
+    assert(!vfs_mount_attach(ns,mount,&point));
+    vfs_path_put(&detached);vfs_mount_put(mount);vfs_path_put(&point);
+    assert(vfs_mount_next_id()==covered_id+2 && vfs_mount_next_peer_id()==covered_peer_id+1);
+    assert(!vfs_kernel_mkdir(ns,"/shared-b/covered/incoming",0755));
+    assert(vfs_path_lookup(ns,root,root,"/shared-a/covered/incoming",0,&found)==-ENOENT);
+    assert(!vfs_path_lookup(ns,root,root,"/shared-a/covered",0,&found));
+    assert(vfs_path_equal(&a,&found));vfs_path_put(&found);
+    assert(!vfs_path_lookup(ns,root,root,user.target,0,&b));
+    struct vfs_path interior={0};
+    vfs_path_get(&a.mount->point,&interior);
+    assert(vfs_path_same_inode(&interior,&b));vfs_path_put(&b);
+    assert(scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,to,0,0,0,0)==-EBUSY);
+    vfs_path_put(&interior);
+    /* A held path to the unrelated top mount is not a busy reference on
+     * the inserted event. Unmount removes only the event, not the cover. */
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,to,0,0,0,0));
+    assert(!vfs_path_lookup(ns,root,root,"/shared-a/covered/local",0,&found));vfs_path_put(&found);
+    assert(vfs_path_lookup(ns,root,root,"/shared-a/covered/incoming",0,&found)==-ENOENT);
+    vfs_path_put(&a);
+    strcpy(user.target,"/shared-a/covered");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,to,0,0,0,0));
+
+    assert(!vfs_path_lookup(ns,root,root,"/shared-a/outside",0,&point));
+    assert(!storage_new_tmpfs_mount("shared event",0,NULL,1000,1000,&mount));
+    const uint64_t next_id=vfs_mount_next_id(),peer_id=vfs_mount_next_peer_id();
+    test_fail_heap_after=1;
+    assert(vfs_mount_attach(ns,mount,&point)==-ENOMEM);
+    test_fail_heap_after=-1;
+    assert(vfs_mount_next_id()==next_id && vfs_mount_next_peer_id()==peer_id);
+    assert(!vfs_path_lookup(ns,root,root,"/shared-a/outside",0,&found));
+    assert(vfs_path_equal(&found,&point));vfs_path_put(&found);
+    assert(!vfs_path_lookup(ns,root,root,"/shared-b/outside",0,&found));
+    assert(vfs_path_same_inode(&found,&point));vfs_path_put(&found);
+    assert(!vfs_mount_attach(ns,mount,&point));vfs_mount_put(mount);vfs_path_put(&point);
+    assert(vfs_mount_next_id()==next_id+2);
+    unsigned long long event=fixture_shared_id(ns,root,"/shared-a/outside");
+    assert(event && event!=group && fixture_shared_id(ns,root,"/shared-b/outside")==event);
+    assert(vfs_path_lookup(ns,root,root,"/shared-narrow/outside",0,&found)==-ENOENT);
+    assert(!vfs_path_lookup(ns,root,root,"/shared-b/outside",0,&b));
+    strcpy(user.target,"/shared-a/outside");
+    assert(scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,to,0,0,0,0)==-EBUSY);
+    vfs_path_put(&b);
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,to,0,0,0,0));
+    assert(!vfs_path_lookup(ns,root,root,"/shared-b/outside",0,&b));
+    assert(!vfs_path_lookup(ns,root,root,"/shared-a/outside",0,&a));
+    assert(vfs_path_same_inode(&a,&b));vfs_path_put(&a);vfs_path_put(&b);
+    assert(!vfs_kernel_mkdir(ns,"/shared-b/outside/after",0755));
+
+    strcpy(user.source,"shared source");strcpy(user.target,"/shared-source");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,from,to,type,0,0));
+    assert(!vfs_kernel_mkdir(ns,"/shared-source/child",0755));
+    strcpy(user.target,"/shared-source/child");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,from,to,type,0,0));
+    assert(!vfs_kernel_mkdir(ns,"/shared-source/child/nested",0755));
+    assert(!vfs_path_lookup(ns,root,root,"/shared-source",0,&a));
+    assert(!vfs_path_lookup(ns,root,root,"/shared-a/p/event",0,&point));
+    const uint64_t bind_id=vfs_mount_next_id(),bind_peer_id=vfs_mount_next_peer_id();
+    /* The first tree and one receiver tree fit, but not the final receiver. */
+    test_fail_heap_after=8;
+    assert(vfs_mount_bind_recursive(ns,&a,&point)==-ENOMEM);
+    test_fail_heap_after=-1;
+    assert(vfs_mount_next_id()==bind_id && vfs_mount_next_peer_id()==bind_peer_id);
+    assert(!fixture_shared_id(ns,root,"/shared-source"));
+    assert(vfs_path_lookup(ns,root,root,"/shared-a/p/event/child",0,&found)==-ENOENT);
+    assert(vfs_path_lookup(ns,root,root,"/shared-b/p/event/child",0,&found)==-ENOENT);
+    assert(vfs_path_lookup(ns,root,root,"/shared-narrow/event/child",0,&found)==-ENOENT);
+    vfs_path_put(&point);vfs_path_put(&a);
+    strcpy(user.source,"/shared-source");strcpy(user.target,"/shared-a/p/event");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,from,to,UINT64_MAX,MS_BIND|MS_REC,0));
+    unsigned long long child=fixture_shared_id(ns,root,"/shared-a/p/event/child");
+    assert(child && child==fixture_shared_id(ns,root,"/shared-b/p/event/child") &&
+        child==fixture_shared_id(ns,root,"/shared-narrow/event/child"));
+    assert(!fixture_shared_id(ns,root,"/shared-source/child"));
+    strcpy(user.source,"nested event");strcpy(user.target,"/shared-narrow/event/child/nested");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,from,to,type,0,0));
+    assert(!vfs_path_lookup(ns,root,root,"/shared-a/p/event/child/nested",0,&a));
+    assert(!vfs_path_lookup(ns,root,root,"/shared-b/p/event/child/nested",0,&b));
+    assert(vfs_path_same_inode(&a,&b));vfs_path_put(&a);
+    strcpy(user.target,"/shared-a/p/event");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,to,MNT_DETACH,0,0,0));
+    assert(vfs_path_lookup(ns,root,root,"/shared-b/p/event/child",0,&found)==-ENOENT);
+    assert(vfs_path_lookup(ns,root,root,"/shared-narrow/event/child",0,&found)==-ENOENT);
+    assert(!vfs_path_namespace(&b));vfs_path_put(&b);
+    while(vfs_reclaim_mounts(32)){}
+
+    for(unsigned lazy=0;lazy<2;++lazy) {
+        strcpy(user.source,"peer with local child");strcpy(user.target,"/shared-a/p/event");
+        assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,from,to,type,0,0));
+        assert(!vfs_kernel_mkdir(ns,"/shared-b/p/event/local",0755));
+        strcpy(user.target,"/shared-b/p/event");
+        assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,0,to,0,MS_PRIVATE,0));
+        strcpy(user.target,"/shared-b/p/event/local");
+        assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,from,to,type,0,0));
+        strcpy(user.source,"/shared-a/p/event");strcpy(user.target,"/shared-source-copy");
+        assert(scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,from,to,0,MS_MOVE,0)==-EINVAL);
+        strcpy(user.target,"/shared-a/p/event");
+        assert(!scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,to,lazy ? MNT_DETACH : 0,0,0,0));
+        assert(vfs_path_lookup(ns,root,root,"/shared-a/p/event/local",0,&found)==-ENOENT);
+        assert(vfs_path_lookup(ns,root,root,"/shared-narrow/event/local",0,&found)==-ENOENT);
+        assert(!vfs_path_lookup(ns,root,root,"/shared-b/p/event/local",0,&b));vfs_path_put(&b);
+        assert(!vfs_kernel_mkdir(ns,"/shared-b/p/event/still-writable",0755));
+        while(vfs_reclaim_mounts(32)){}
+        strcpy(user.target,"/shared-b/p/event/local");
+        assert(!scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,to,0,0,0,0));
+        strcpy(user.target,"/shared-b/p/event");
+        if(!lazy) {
+            /* A last live replica still has to check native backing users. */
+            struct storage_inode_ref *pin=NULL;
+            assert(!vfs_path_lookup(ns,root,root,user.target,0,&b));
+            assert(!storage_inode_get(vfs_path_node(&b),&pin) && pin);vfs_path_put(&b);
+            assert(scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,to,0,0,0,0)==-EBUSY);
+            assert(!storage_inode_put(pin));
+        }
+        assert(!scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,to,0,0,0,0));
+        while(vfs_reclaim_mounts(32)){}
+    }
+
+    strcpy(user.source,"/shared-source");strcpy(user.target,"/shared-source");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,0,to,0,MS_SHARED|MS_REC,0));
+    unsigned long long source_group=fixture_shared_id(ns,root,"/shared-source");
+    unsigned long long source_child=fixture_shared_id(ns,root,"/shared-source/child");
+    assert(source_group && source_child && source_group!=source_child);
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,0,to,0,MS_SHARED|MS_REC,0));
+    assert(fixture_shared_id(ns,root,"/shared-source")==source_group);
+    assert(fixture_shared_id(ns,root,"/shared-source/child")==source_child);
+    strcpy(user.target,"/shared-source-copy");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,from,to,0,MS_BIND|MS_REC,0));
+    assert(fixture_shared_id(ns,root,"/shared-source-copy")==source_group);
+    assert(fixture_shared_id(ns,root,"/shared-source-copy/child")==source_child);
+    strcpy(user.target,"/shared-source/child");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,to,0,0,0,0));
+    assert(vfs_path_lookup(ns,root,root,"/shared-source-copy/child/nested",0,&found)==-ENOENT);
+
+    strcpy(user.target,"/shared-b");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,0,to,0,MS_PRIVATE,0));
+    assert(!fixture_shared_id(ns,root,"/shared-b") && fixture_shared_id(ns,root,"/shared-a")==group);
+    const char *cleanup[]={"/shared-source-copy","/shared-source","/shared-narrow","/shared-b","/shared-a"};
+    for(unsigned i=0;i<sizeof(cleanup)/sizeof(cleanup[0]);++i) {
+        strcpy(user.target,cleanup[i]);
+        assert(!scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,to,0,0,0,0));
+    }
+    vfs_path_put(&actor.fs_paths.root);vfs_path_put(&actor.fs_paths.cwd);
+    lookup_user_base=lookup_user_bytes=0;
+    puts("PASS shared propagation: bounded peers, covered receiver insertion, rollback, busy peers and recursive detach");
+}
+
+/** @brief Verify one-way and transitive mount propagation through slave groups.
+ * @param ns Borrowed fixture namespace. @param root Retained namespace root.
+ */
+static void runtime_slave_mounts(struct vfs_namespace *ns,const struct vfs_path *root)
+{
+    const char *outer[]={"/slave-a","/slave-b","/slave-c","/slave-d","/slave-source","/slave-peer"};
+    for(unsigned i=0;i<sizeof(outer)/sizeof(outer[0]);++i)assert(!vfs_kernel_mkdir(ns,outer[i],0755));
+    struct task actor={.pid=909,.fsuid=1000,.fsgid=1000,.cap_effective=1ULL<<CAP_SYS_ADMIN};
+    vfs_path_get(root,&actor.fs_paths.root);vfs_path_get(root,&actor.fs_paths.cwd);
+    struct {char source[64],target[64],type[8];} user={"slave fixture","/slave-a","tmpfs"};
+    const uint64_t from=(uintptr_t)user.source,to=(uintptr_t)user.target,type=(uintptr_t)user.type;
+    lookup_user_base=(uintptr_t)&user;lookup_user_bytes=sizeof(user);
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,from,to,type,0,0));
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,0,to,0,MS_SHARED,0));
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,UINT64_MAX,to,UINT64_MAX,MS_SLAVE,UINT64_MAX));
+    assert(!fixture_shared_id(ns,root,"/slave-a") && !fixture_mount_tag(ns,root,"/slave-a"," master:"));
+
+    const char *child[]={"/slave-a/old","/slave-a/event","/slave-a/rec","/slave-a/local","/slave-a/late",
+        "/slave-a/narrow","/slave-a/narrow/slot","/slave-a/post-cover"};
+    for(unsigned i=0;i<sizeof(child)/sizeof(child[0]);++i)assert(!vfs_kernel_mkdir(ns,child[i],0755));
+    strcpy(user.target,"/slave-a/old");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,from,to,type,0,0));
+    strcpy(user.target,"/slave-a");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,0,to,0,MS_SHARED|MS_REC,0));
+    const unsigned long long upstream=fixture_shared_id(ns,root,"/slave-a");
+    strcpy(user.source,"/slave-a");strcpy(user.target,"/slave-b");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,from,to,0,MS_BIND|MS_REC,0));
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,0,to,0,MS_SLAVE|MS_REC,0));
+    assert(!fixture_shared_id(ns,root,"/slave-b") && !fixture_shared_id(ns,root,"/slave-b/old"));
+    assert(fixture_mount_tag(ns,root,"/slave-b/old"," master:")==fixture_shared_id(ns,root,"/slave-a/old"));
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,0,to,0,MS_SHARED,0));
+    const unsigned long long middle=fixture_shared_id(ns,root,"/slave-b");
+    assert(middle && middle!=upstream && fixture_mount_tag(ns,root,"/slave-b"," master:")==upstream);
+    strcpy(user.source,"/slave-b");strcpy(user.target,"/slave-c");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,from,to,0,MS_BIND,0));
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,0,to,0,MS_SLAVE,0));
+    strcpy(user.source,"/slave-c");strcpy(user.target,"/slave-d");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,from,to,0,MS_BIND,0));
+    assert(!fixture_shared_id(ns,root,"/slave-c") && !fixture_shared_id(ns,root,"/slave-d"));
+    assert(fixture_mount_tag(ns,root,"/slave-c"," master:")==middle);
+    assert(fixture_mount_tag(ns,root,"/slave-d"," master:")==middle);
+
+    strcpy(user.target,"/slave-c/local");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,0,to,type,0,0));
+    assert(!vfs_kernel_mkdir(ns,"/slave-c/local/only",0755));
+    struct vfs_path a={0},b={0},found={0};
+    assert(vfs_path_lookup(ns,root,root,"/slave-a/local/only",0,&found)==-ENOENT);
+    assert(vfs_path_lookup(ns,root,root,"/slave-b/local/only",0,&found)==-ENOENT);
+    assert(vfs_path_lookup(ns,root,root,"/slave-d/local/only",0,&found)==-ENOENT);
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,to,0,0,0,0));
+
+    strcpy(user.target,"/slave-a/event");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,0,to,type,0,0));
+    const unsigned long long up_event=fixture_shared_id(ns,root,"/slave-a/event");
+    const unsigned long long mid_event=fixture_shared_id(ns,root,"/slave-b/event");
+    assert(up_event && mid_event && up_event!=mid_event);
+    assert(fixture_mount_tag(ns,root,"/slave-b/event"," master:")==up_event);
+    assert(fixture_mount_tag(ns,root,"/slave-c/event"," master:")==mid_event);
+    assert(fixture_mount_tag(ns,root,"/slave-d/event"," master:")==mid_event);
+    assert(!vfs_path_lookup(ns,root,root,"/slave-d/event",0,&b));
+    assert(scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,to,0,0,0,0)==-EBUSY);
+    vfs_path_put(&b);
+    assert(!vfs_kernel_mkdir(ns,"/slave-a/event/down",0755));
+    strcpy(user.target,"/slave-b/event/down");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,0,to,type,0,0));
+    assert(!vfs_kernel_mkdir(ns,"/slave-c/event/down/only",0755));
+    assert(vfs_path_lookup(ns,root,root,"/slave-a/event/down/only",0,&found)==-ENOENT);
+    assert(!vfs_path_lookup(ns,root,root,"/slave-d/event/down/only",0,&b));vfs_path_put(&b);
+    strcpy(user.target,"/slave-c/event/down");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,to,0,0,0,0));
+    assert(!vfs_path_lookup(ns,root,root,"/slave-b/event/down/only",0,&b));vfs_path_put(&b);
+    strcpy(user.target,"/slave-b/event/down");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,to,0,0,0,0));
+    assert(vfs_path_lookup(ns,root,root,"/slave-d/event/down/only",0,&found)==-ENOENT);
+    strcpy(user.target,"/slave-a/event");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,to,0,0,0,0));
+    assert(vfs_path_lookup(ns,root,root,"/slave-d/event/down",0,&found)==-ENOENT);
+
+    strcpy(user.target,"/slave-a/post-cover");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,0,to,type,0,0));
+    assert(!vfs_kernel_mkdir(ns,"/slave-a/post-cover/incoming",0755));
+    strcpy(user.target,"/slave-d/post-cover");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,0,to,type,0,0));
+    assert(!vfs_kernel_mkdir(ns,"/slave-d/post-cover/local",0755));
+    strcpy(user.target,"/slave-a/post-cover");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,to,0,0,0,0));
+    assert(!vfs_path_lookup(ns,root,root,"/slave-d/post-cover/local",0,&b));vfs_path_put(&b);
+    strcpy(user.target,"/slave-d/post-cover");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,to,0,0,0,0));
+    assert(vfs_path_lookup(ns,root,root,"/slave-d/post-cover/incoming",0,&found)==-ENOENT);
+
+    strcpy(user.target,"/slave-source");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,0,to,type,0,0));
+    assert(!vfs_kernel_mkdir(ns,"/slave-source/child",0755));
+    strcpy(user.target,"/slave-source/child");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,0,to,type,0,0));
+    assert(!vfs_kernel_mkdir(ns,"/slave-source/child/inside",0755));
+    strcpy(user.target,"/slave-source");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,0,to,0,MS_SHARED|MS_REC,0));
+    /* A slave's local stack survives propagation and lazy detach of a
+     * recursive bind underneath it, including the bind's child mounts. */
+    strcpy(user.target,"/slave-d/rec");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,0,to,type,0,0));
+    assert(!vfs_kernel_mkdir(ns,"/slave-d/rec/local",0755));
+    assert(!vfs_path_lookup(ns,root,root,"/slave-source",0,&a));
+    assert(!vfs_path_lookup(ns,root,root,"/slave-a/rec",0,&b));
+    const uint64_t id=vfs_mount_next_id(),group=vfs_mount_next_peer_id();
+    test_fail_heap_after=9;
+    assert(vfs_mount_bind_recursive(ns,&a,&b)==-ENOMEM);
+    test_fail_heap_after=-1;
+    assert(vfs_mount_next_id()==id && vfs_mount_next_peer_id()==group);
+    assert(vfs_path_lookup(ns,root,root,"/slave-d/rec/child",0,&found)==-ENOENT);
+    vfs_path_put(&a);vfs_path_put(&b);
+    strcpy(user.source,"/slave-source");strcpy(user.target,"/slave-a/rec");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,from,to,0,MS_BIND|MS_REC,0));
+    const unsigned long long src_child=fixture_shared_id(ns,root,"/slave-source/child");
+    const unsigned long long slave_child=fixture_shared_id(ns,root,"/slave-b/rec/child");
+    assert(src_child && slave_child && src_child!=slave_child);
+    assert(fixture_shared_id(ns,root,"/slave-a/rec/child")==src_child);
+    assert(fixture_mount_tag(ns,root,"/slave-b/rec/child"," master:")==src_child);
+    assert(fixture_mount_tag(ns,root,"/slave-c/rec/child"," master:")==slave_child);
+    assert(fixture_mount_tag(ns,root,"/slave-d/rec/child"," master:")==slave_child);
+    assert(!vfs_path_lookup(ns,root,root,"/slave-d/rec/local",0,&b));vfs_path_put(&b);
+    assert(vfs_path_lookup(ns,root,root,"/slave-d/rec/child/inside",0,&found)==-ENOENT);
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,to,MNT_DETACH,0,0,0));
+    assert(!vfs_path_lookup(ns,root,root,"/slave-d/rec/local",0,&b));vfs_path_put(&b);
+    strcpy(user.target,"/slave-d/rec");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,to,0,0,0,0));
+    assert(vfs_path_lookup(ns,root,root,"/slave-d/rec/child/inside",0,&found)==-ENOENT);
+    while(vfs_reclaim_mounts(32)){}
+
+    /* If only a narrower peer survives, events outside its view can still
+     * reach deeper slaves. In-range events use the surviving intermediate group. */
+    strcpy(user.source,"/slave-b/narrow");strcpy(user.target,"/slave-peer");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,from,to,0,MS_BIND,0));
+    strcpy(user.target,"/slave-b");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,0,to,0,MS_PRIVATE,0));
+    assert(!fixture_mount_tag(ns,root,"/slave-b"," master:"));
+    assert(fixture_mount_tag(ns,root,"/slave-c"," master:")==middle);
+    strcpy(user.target,"/slave-a/narrow/slot");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,0,to,type,0,0));
+    const unsigned long long narrowed=fixture_shared_id(ns,root,"/slave-peer/slot");
+    assert(narrowed && fixture_mount_tag(ns,root,"/slave-d/narrow/slot"," master:")==narrowed);
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,to,0,0,0,0));
+    strcpy(user.target,"/slave-a/late");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,0,to,type,0,0));
+    assert(fixture_mount_tag(ns,root,"/slave-d/late"," master:")==fixture_shared_id(ns,root,"/slave-a/late"));
+    assert(!vfs_kernel_mkdir(ns,"/slave-c/late/forwarded",0755));
+    assert(vfs_path_lookup(ns,root,root,"/slave-b/late/forwarded",0,&found)==-ENOENT);
+    assert(!vfs_path_lookup(ns,root,root,"/slave-d/late/forwarded",0,&b));vfs_path_put(&b);
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,to,0,0,0,0));
+    strcpy(user.target,"/slave-peer");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,to,MNT_DETACH,0,0,0));
+    assert(fixture_mount_tag(ns,root,"/slave-c"," master:")==upstream);
+    strcpy(user.target,"/slave-a");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,to,MNT_DETACH,0,0,0));
+    assert(!fixture_mount_tag(ns,root,"/slave-c"," master:") && !fixture_mount_tag(ns,root,"/slave-d"," master:"));
+    const char *cleanup[]={"/slave-d","/slave-c","/slave-b","/slave-source"};
+    for(unsigned i=0;i<sizeof(cleanup)/sizeof(cleanup[0]);++i) {
+        strcpy(user.target,cleanup[i]);
+        assert(!scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,to,MNT_DETACH,0,0,0));
+    }
+    while(vfs_reclaim_mounts(32)){}
+    vfs_path_put(&actor.fs_paths.root);vfs_path_put(&actor.fs_paths.cwd);
+    lookup_user_base=lookup_user_bytes=0;
+    puts("PASS slave propagation: recursive demotion, directional propagation, covered and lazy detach, bind rollback");
+}
+
+/** @brief Relocate a live tree and its propagation receivers in one transaction.
+ * @param ns Borrowed fixture namespace. @param root Retained namespace root.
+ */
+static void runtime_shared_move(struct vfs_namespace *ns,const struct vfs_path *root)
+{
+    const char *outer[]={"/move-a","/move-b","/move-s","/move-t","/move-src","/move-up"};
+    for(unsigned i=0;i<sizeof(outer)/sizeof(outer[0]);++i)assert(!vfs_kernel_mkdir(ns,outer[i],0755));
+    struct task actor={.pid=910,.fsuid=1000,.fsgid=1000,.cap_effective=1ULL<<CAP_SYS_ADMIN};
+    vfs_path_get(root,&actor.fs_paths.root);vfs_path_get(root,&actor.fs_paths.cwd);
+    struct {char source[64],target[64],type[8];} user={"move fixture","/move-a","tmpfs"};
+    const uint64_t from=(uintptr_t)user.source,to=(uintptr_t)user.target,type=(uintptr_t)user.type;
+    lookup_user_base=(uintptr_t)&user;lookup_user_bytes=sizeof(user);
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,from,to,type,0,0));
+    assert(!vfs_kernel_mkdir(ns,"/move-a/slot",0755));
+    assert(!vfs_kernel_mkdir(ns,"/move-a/relocate",0755));
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,0,to,0,MS_SHARED,0));
+    strcpy(user.source,"/move-a");
+    for(unsigned i=1;i<=3;++i) {
+        strcpy(user.target,outer[i]);
+        assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,from,to,0,MS_BIND,0));
+        if(i>1)assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,0,to,0,MS_SLAVE,0));
+    }
+    strcpy(user.source,"move fixture");strcpy(user.target,"/move-s/slot");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,from,to,type,0,0));
+    struct vfs_path cover={0},original={0},child={0},target={0},found={0};
+    assert(!vfs_path_lookup(ns,root,root,user.target,0,&cover));
+    strcpy(user.target,"/move-up");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,from,to,type,MS_NODEV,0));
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,0,to,0,MS_SHARED,0));
+    const unsigned long long upstream=fixture_shared_id(ns,root,"/move-up");
+    strcpy(user.source,"/move-up");strcpy(user.target,"/move-src");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,from,to,0,MS_BIND,0));
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,0,to,0,MS_SLAVE,0));
+    assert(!vfs_kernel_mkdir(ns,"/move-src/child",0755));
+    strcpy(user.source,"move child");strcpy(user.target,"/move-src/child");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,from,to,type,MS_NOSUID,0));
+    assert(!vfs_kernel_mkdir(ns,"/move-src/child/data",0755));
+    assert(!vfs_path_lookup(ns,root,root,"/move-src",0,&original));
+    assert(!vfs_path_lookup(ns,root,root,"/move-src/child",0,&child));
+    assert(!vfs_path_lookup(ns,root,root,"/move-a/slot",0,&target));
+    const uint64_t id=vfs_path_mount_id(&original),child_id=vfs_path_mount_id(&child);
+    const uint64_t next=vfs_mount_next_id(),next_group=vfs_mount_next_peer_id();
+    strcpy(user.source,"/move-src");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,0,to,0,MS_UNBINDABLE,0));
+    strcpy(user.target,"/move-a/slot");
+    assert(scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,from,to,0,MS_MOVE,0)==-EINVAL);
+    strcpy(user.target,"/move-src/child");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,0,to,0,MS_PRIVATE,0));
+
+    /* Force failure after a receiver tree has been partially prepared. */
+    test_fail_heap_after=5;
+    assert(vfs_mount_move(ns,&original,&target)==-ENOMEM);
+    test_fail_heap_after=-1;
+    assert(vfs_mount_next_id()==next && vfs_mount_next_peer_id()==next_group);
+    assert(!fixture_shared_id(ns,root,"/move-src") && !fixture_shared_id(ns,root,"/move-src/child"));
+    assert(fixture_mount_tag(ns,root,"/move-src"," master:")==upstream);
+    assert(!vfs_path_lookup(ns,root,root,"/move-a/slot",0,&found) && vfs_path_equal(&found,&target));
+    vfs_path_put(&found);vfs_path_put(&target);
+    assert(vfs_path_lookup(ns,root,root,"/move-b/slot/child",0,&found)==-ENOENT);
+
+    strcpy(user.target,"/move-a/slot");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,from,to,UINT64_MAX,MS_MOVE,UINT64_MAX));
+    assert(vfs_mount_next_id()==next+6 && vfs_mount_next_peer_id()==next_group+2);
+    assert(!vfs_path_lookup(ns,root,root,"/move-a/slot",0,&found));
+    assert(vfs_path_equal(&found,&original) && vfs_path_mount_id(&found)==id);vfs_path_put(&found);
+    assert(!vfs_path_lookup(ns,root,root,"/move-a/slot/child",0,&found));
+    assert(vfs_path_equal(&found,&child) && vfs_path_mount_id(&found)==child_id);vfs_path_put(&found);
+    char name[64];
+    assert(!vfs_path_format_link(ns,root,&child,name,sizeof(name)) && !strcmp(name,"/move-a/slot/child"));
+    assert(vfs_path_lookup(ns,root,root,"/move-src/child",0,&found)==-ENOENT);
+    assert(!vfs_path_lookup(ns,root,root,"/move-b/slot/child",0,&found));
+    assert(vfs_path_mount_id(&found)!=child_id && vfs_path_same_inode(&found,&child));
+    assert(vfs_path_mount_flags(&found)&MS_NOSUID);vfs_path_put(&found);
+    assert(!vfs_path_lookup(ns,root,root,"/move-t/slot/child/data",0,&found));vfs_path_put(&found);
+    assert(!vfs_path_lookup(ns,root,root,"/move-s/slot",0,&found) && vfs_path_equal(&found,&cover));
+    vfs_path_put(&found);
+    const unsigned long long group=fixture_shared_id(ns,root,"/move-a/slot");
+    const unsigned long long child_group=fixture_shared_id(ns,root,"/move-a/slot/child");
+    assert(group && child_group && group!=child_group);
+    assert(fixture_shared_id(ns,root,"/move-b/slot")==group);
+    assert(fixture_shared_id(ns,root,"/move-b/slot/child")==child_group);
+    assert(fixture_mount_tag(ns,root,"/move-a/slot"," master:")==upstream);
+    assert(fixture_mount_tag(ns,root,"/move-b/slot"," master:")==upstream);
+    assert(fixture_mount_tag(ns,root,"/move-t/slot"," master:")==group);
+    assert(fixture_mount_tag(ns,root,"/move-t/slot/child"," master:")==child_group);
+    strcpy(user.source,"/move-a/slot");strcpy(user.target,"/move-src");
+    assert(scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,from,to,0,MS_MOVE,0)==-EINVAL);
+    vfs_path_put(&original);vfs_path_put(&child);
+    strcpy(user.target,"/move-a/slot");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,to,MNT_DETACH,0,0,0));
+    assert(vfs_path_lookup(ns,root,root,"/move-b/slot/child",0,&found)==-ENOENT);
+    assert(!vfs_path_lookup(ns,root,root,"/move-s/slot",0,&found) && vfs_path_equal(&found,&cover));
+    vfs_path_put(&found);vfs_path_put(&cover);
+    strcpy(user.target,"/move-s/slot");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,to,0,0,0,0));
+    while(vfs_reclaim_mounts(32)){}
+
+    /* The source can itself occupy the receiver slot it is about to vacate. */
+    strcpy(user.target,"/move-s/relocate");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,0,to,type,0,0));
+    assert(!vfs_path_lookup(ns,root,root,user.target,0,&original));
+    strcpy(user.source,user.target);strcpy(user.target,"/move-a/relocate");
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,from,to,0,MS_MOVE,0));
+    assert(!vfs_path_lookup(ns,root,root,user.target,0,&found) && vfs_path_equal(&found,&original));
+    vfs_path_put(&found);
+    assert(!vfs_path_lookup(ns,root,root,"/move-s/relocate",0,&found));
+    assert(!vfs_path_equal(&found,&original) && vfs_path_same_inode(&found,&original));
+    vfs_path_put(&found);vfs_path_put(&original);
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,to,0,0,0,0));
+    for(unsigned i=sizeof(outer)/sizeof(outer[0]);i--;) {
+        if(i==4)continue;
+        strcpy(user.target,outer[i]);assert(!scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,to,0,0,0,0));
+    }
+    vfs_path_put(&actor.fs_paths.root);vfs_path_put(&actor.fs_paths.cwd);
+    lookup_user_base=lookup_user_bytes=0;
+    puts("PASS shared MS_MOVE: subtree identity, peer/slave replicas, covered slots and atomic failure");
+}
+
+/** @brief Verify lazy detach hides a mount tree without revoking retained paths.
+ * @param ns Borrowed namespace under fixture execution ownership.
+ * @param root Retained namespace anchor. @param fs Base tmpfs for the fixture.
+ */
+static void runtime_lazy_unmount(struct vfs_namespace *ns,const struct vfs_path *root,
+                                 struct tmpfs_super *fs)
+{
+    const struct reliefos_permissions mode={0755,1000,1000};
+    const struct reliefos_permissions file_mode={0644,1000,1000};
+    assert(!tmpfs_create(fs,"/lazy-root",LINUX_S_IFDIR|0755,NULL,NULL));
+    assert(!tmpfs_create(fs,"/lazy-link",LINUX_S_IFLNK|0777,"lazy-root",NULL));
+    struct vfs_path cover={0},top={0},point={0},child={0},alias={0},result={0};
+    assert(!vfs_path_lookup(ns,root,root,"/lazy-root",0,&cover));
+    struct vfs_mount *mount=NULL;
+    assert(!storage_new_tmpfs_mount("lazy-parent",0,NULL,1000,1000,&mount));
+    assert(!vfs_mount_attach(ns,mount,&cover));vfs_mount_put(mount);
+    assert(!vfs_path_lookup(ns,root,root,"/lazy-root",0,&top));
+    struct storage_volume *outer=vfs_path_context(&top);
+    uint32_t outer_id=outer->volume_id;
+    assert(!vfs_path_create_node(&top,"child",LINUX_S_IFDIR,&mode,NULL,&point));
+    assert(!storage_new_tmpfs_mount("lazy-child",0,NULL,1000,1000,&mount));
+    assert(!vfs_mount_attach(ns,mount,&point));vfs_mount_put(mount);
+    vfs_path_put(&point);
+    assert(!vfs_path_lookup(ns,root,&top,"child",0,&child));
+    struct storage_volume *inner=vfs_path_context(&child);
+    uint32_t inner_id=inner->volume_id;
+    struct vfs_path source={0};
+    assert(!vfs_path_create_node(&child,"view",LINUX_S_IFDIR,&mode,NULL,&source));
+    assert(!vfs_path_create_node(&child,"alias",LINUX_S_IFDIR,&mode,NULL,&point));
+    assert(!vfs_path_new_file(&source,"data",&file_mode,&result));
+    uint32_t count=0;
+    assert(!vfs_path_write(&result,0,"old",3,&count) && count==3);
+    vfs_path_put(&result);
+    assert(!vfs_mount_bind(ns,&source,&point));
+    vfs_path_put(&source);vfs_path_put(&point);
+    assert(!vfs_path_lookup(ns,root,&child,"alias",0,&alias));
+
+    struct task actor={.pid=904,.fsuid=1000,.fsgid=1000};
+    sched_task_limits(&actor)->nofile.rlim_cur=32;
+    vfs_path_get(root,&actor.fs_paths.root);vfs_path_get(&alias,&actor.fs_paths.cwd);
+    struct {char target[24],link[24],base[4],file[8],cwd[64];} user={
+        .target="/lazy-root",.link="/lazy-link",.base="/",.file="data"};
+    lookup_user_base=(uintptr_t)&user;lookup_user_bytes=sizeof(user);
+    const uint64_t target=(uintptr_t)user.target,link=(uintptr_t)user.link;
+    assert(scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,target,MNT_DETACH,0,0,0)==-EPERM);
+    actor.cap_effective=1ULL<<CAP_SYS_ADMIN;
+    assert(scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,target,0,0,0,0)==-EBUSY);
+    assert(scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,link,MNT_DETACH|UMOUNT_NOFOLLOW,0,0,0)==-EINVAL);
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,link,MNT_DETACH,0,0,0));
+    assert(!actor.lookup_scope.armed && outer->ready && inner->ready);
+    assert(scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,target,MNT_DETACH|MNT_EXPIRE,0,0,0)==-EINVAL);
+    assert(scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,(uintptr_t)user.base,MNT_DETACH,0,0,0)==-EBUSY);
+    assert(scoped_mount_call(ns,&actor,LINUX_SYS_UMOUNT2,target,MNT_DETACH,0,0,0)==-EINVAL);
+    assert(!vfs_path_namespace(&top) && !vfs_path_namespace(&child) && !vfs_path_namespace(&alias));
+    assert(!vfs_path_lookup(ns,root,root,user.target,0,&result) && vfs_path_equal(&result,&cover));
+    vfs_path_put(&result);
+    assert(vfs_path_lookup(ns,root,root,"/lazy-root/child",0,&result)==-ENOENT);
+    assert(!vfs_path_lookup(ns,root,&top,"child",0,&result));
+    assert(vfs_path_same_filesystem(&result,&top));vfs_path_put(&result);
+    char text[4096];
+    assert(!vfs_read_mount_table(ns,root,true,0,text,sizeof(text)-1,&count));text[count]=0;
+    assert(!strstr(text,"lazy-root") && !strstr(text,"lazy-child"));
+    assert(!vfs_path_lookup(ns,root,&alias,"..",0,&result) && vfs_path_equal(&result,&alias));
+    vfs_path_put(&result);
+    assert(syscall_directory(ns,&actor,LINUX_SYS_GETCWD,(uintptr_t)user.cwd,sizeof(user.cwd))==(int64_t)sizeof("(unreachable)/"));
+    assert(!strcmp(user.cwd,"(unreachable)/"));
+
+    int fd=syscall_open_object(ns,&actor,LINUX_AT_FDCWD,(uintptr_t)user.file,LINUX_O_RDONLY,0);
+    assert(fd>=0);
+    const struct vfs_path *file=&task_file_for_fd(&actor,fd)->path_ref;
+    assert(!vfs_path_read(file,0,text,sizeof(text),&count) && count==3 && !memcmp(text,"old",3));
+    assert(!vfs_path_format_link(NULL,NULL,file,text,sizeof(text)) && !strcmp(text,"/data"));
+    assert(!vfs_path_rename(ns,file,&alias,"renamed"));
+    assert(!vfs_path_link(ns,file,&alias,"hardlink"));
+    assert(!vfs_path_remove(ns,file,false));
+    assert(!vfs_path_read(file,0,text,sizeof(text),&count) && count==3 && !memcmp(text,"old",3));
+    vfs_path_put(&actor.fs_paths.root);vfs_path_put(&actor.fs_paths.cwd);
+    vfs_path_put(&cover);vfs_path_put(&top);vfs_path_put(&child);vfs_path_put(&alias);
+    assert(inner->ready);task_discard_file_fd(&actor,fd);
+    assert(outer->ready && inner->ready && vfs_reclaim_pending());
+    for(unsigned attempt=0;attempt<3 && vfs_reclaim_pending();++attempt)
+        assert(vfs_reclaim_mounts(8));
+    assert(!vfs_reclaim_pending());
+    assert(!storage_mounted_volume(outer_id) && !storage_mounted_volume(inner_id));
+    lookup_user_base=lookup_user_bytes=0;
+    puts("PASS lazy unmount: immediate subtree removal, held paths, mount-root boundary and deferred cleanup");
+}
+
+/** @brief Exercise per-attachment bind remount and canonical OFD writer lifetime.
+ * @param ns Borrowed test namespace with both source and destination visible.
+ * @param root Held namespace root. @param fs Base tmpfs for fixture mountpoints.
+ */
+static void runtime_bind_remount(struct vfs_namespace *ns,const struct vfs_path *root,
+                                 struct tmpfs_super *fs)
+{
+    struct {
+        char source[32],target[32],source_file[40],target_file[40];
+    } user={"/bind-remount-source","/bind-remount-target",
+        "/bind-remount-source/data","/bind-remount-target/data"};
+    assert(!tmpfs_create(fs,user.source,LINUX_S_IFDIR|0755,NULL,NULL));
+    assert(!tmpfs_create(fs,user.target,LINUX_S_IFDIR|0755,NULL,NULL));
+    struct task actor={.pid=905,.fsuid=1000,.fsgid=1000,.cap_effective=1ULL<<CAP_SYS_ADMIN};
+    sched_task_limits(&actor)->nofile.rlim_cur=32;
+    vfs_path_get(root,&actor.fs_paths.root);vfs_path_get(root,&actor.fs_paths.cwd);
+    lookup_user_base=(uintptr_t)&user;lookup_user_bytes=sizeof(user);
+    uint64_t source=(uintptr_t)user.source,target=(uintptr_t)user.target;
+    const uint64_t remount=MS_BIND|MS_REMOUNT;
+    struct vfs_path point={0},original={0},bound={0},child={0};
+    struct vfs_mount *mount=NULL;
+    assert(!vfs_path_lookup(ns,root,root,user.source,0,&point));
+    assert(!storage_new_tmpfs_mount("bind-fixture",MS_NOATIME,"size=32768",1000,1000,&mount));
+    assert(!vfs_mount_attach(ns,mount,&point));vfs_mount_put(mount);vfs_path_put(&point);
+    assert(!vfs_path_lookup(ns,root,root,user.source,0,&original));
+    struct reliefos_permissions mode={0600,1000,1000};
+    assert(!vfs_path_new_file(&original,"data",&mode,&point));vfs_path_put(&point);
+    mode.mode=0755;
+    assert(!vfs_path_create_node(&original,"child",LINUX_S_IFDIR,&mode,NULL,&point));
+    assert(!storage_new_tmpfs_mount("bind-child",MS_RELATIME,NULL,1000,1000,&mount));
+    assert(!vfs_mount_attach(ns,mount,&point));vfs_mount_put(mount);vfs_path_put(&point);
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,source,target,UINT64_MAX,MS_BIND|MS_REC,UINT64_MAX));
+    assert(!vfs_path_lookup(ns,root,root,user.target,0,&bound));
+    assert(!vfs_path_lookup(ns,root,&bound,"child",0,&child));
+
+    int source_fd=syscall_open_object(ns,&actor,LINUX_AT_FDCWD,(uintptr_t)user.source_file,LINUX_O_RDWR,0);
+    int path_fd=syscall_open_object(ns,&actor,LINUX_AT_FDCWD,(uintptr_t)user.target_file,LINUX_O_PATH,0);
+    assert(source_fd>=0 && path_fd>=0);
+    const uint64_t policy=MS_RDONLY|MS_NOSUID|MS_NODEV|MS_NOEXEC;
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,UINT64_MAX,target,UINT64_MAX,
+                             remount|policy|MS_SYNCHRONOUS|MS_REC,UINT64_MAX));
+    assert(vfs_path_mount_flags(&bound)==(policy|MS_NOATIME));
+    assert(vfs_path_mount_flags(&original)==MS_NOATIME && vfs_path_mount_flags(&child)==MS_RELATIME);
+    struct linux_statfs_abi stats;
+    assert(!vfs_path_statfs(&bound,&stats) && stats.f_blocks==8 &&
+        (stats.f_flags&~LINUX_ST_VALID)==(policy|MS_NOATIME));
+    char table[4096];uint32_t count=0;
+    assert(!vfs_read_mount_table(ns,root,true,0,table,sizeof(table)-1,&count));table[count]=0;
+    assert(strstr(table," /bind-remount-target ro,nosuid,nodev,noexec,noatime - tmpfs bind-fixture rw\n"));
+    struct task_file *origin=task_file_for_fd(&actor,source_fd);
+    assert(!vfs_path_write(&origin->path_ref,0,"x",1,&count) && count==1);
+    assert(syscall_open_object(ns,&actor,LINUX_AT_FDCWD,(uintptr_t)user.target_file,LINUX_O_WRONLY,0)==-EROFS);
+    assert(scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,0,(uintptr_t)user.target_file,0,remount,0)==-EINVAL);
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,0,target,0,remount|MS_NODIRATIME,0));
+    assert(vfs_path_mount_flags(&bound)==(MS_NODIRATIME|MS_RELATIME));
+
+    int fd=syscall_open_object(ns,&actor,LINUX_AT_FDCWD,(uintptr_t)user.target_file,LINUX_O_RDWR,0);
+    assert(fd>=0 && !task_file_for_fd(&actor,fd)->provider_file);
+    int duplicate=task_duplicate_file_fd(&actor,fd,0,0);
+    assert(duplicate>=0 && duplicate!=fd);
+    /* A mapping retains the canonical OFD with the same get/put pair. */
+    struct task_file *mapping_pin=task_file_get(task_file_for_fd(&actor,duplicate));assert(mapping_pin);
+    task_discard_file_fd(&actor,fd);
+    assert(scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,0,target,0,remount|policy,0)==-EBUSY);
+    task_discard_file_fd(&actor,duplicate);
+    assert(scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,0,target,0,remount|policy,0)==-EBUSY);
+    assert(vfs_path_mount_flags(&bound)==(MS_NODIRATIME|MS_RELATIME));
+    task_file_put(mapping_pin);
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,0,target,0,remount|policy|MS_STRICTATIME,0));
+    assert(vfs_path_mount_flags(&bound)==policy);
+    task_discard_file_fd(&actor,source_fd);task_discard_file_fd(&actor,path_fd);
+
+    assert(!vfs_path_remount(&original,MS_RDONLY));
+    assert(!scoped_mount_call(ns,&actor,LINUX_SYS_MOUNT,0,target,0,remount,0));
+    assert(vfs_path_mount_flags(&bound)==MS_RDONLY && vfs_path_mount_flags(&child)==MS_RELATIME);
+    assert(!vfs_path_remount(&original,0));
+    assert(!(vfs_path_mount_flags(&bound)&MS_RDONLY));
+    assert(!vfs_mount_unmount(ns,&child));vfs_path_put(&child);
+    assert(!vfs_mount_unmount(ns,&bound));vfs_path_put(&bound);
+    assert(!vfs_path_lookup(ns,root,&original,"child",0,&child));
+    assert(!vfs_mount_unmount(ns,&child));vfs_path_put(&child);
+    assert(!vfs_mount_unmount(ns,&original));vfs_path_put(&original);
+    vfs_path_put(&actor.fs_paths.root);vfs_path_put(&actor.fs_paths.cwd);
+    lookup_user_base=lookup_user_bytes=0;
+    puts("PASS bind remount: local policy, shared readonly, and stateless writer until final OFD put");
+}
+
+/** @brief Resolve pending scripts and their interpreters in a noninitial task graph.
+ * @param fs Borrowed memory filesystem with no global namespace published.
+ * Uses actual namei/inodes/script parser, tests final DAC, and retires every
+ * task argument and path on success or allocation failure.
  */
 static void pending_script_launch(struct tmpfs_super *fs)
 {
-    assert(!vfs_system_bootstrap(initial_volume,&g_volumes[0],NULL,0));
-    struct vfs_namespace *ns=vfs_system_namespace();struct vfs_path root={0},script={0},interpreter={0};
+    struct vfs_namespace graph={0},*ns=&graph;
+    struct vfs_mount *base=NULL;
+    assert(!vfs_system_namespace());
+    assert(!initial_volume(&g_volumes[0],&base));
+    assert(!vfs_namespace_init(ns,base));vfs_mount_put(base);
+    struct vfs_path root={0},script={0},interpreter={0};
     assert(!vfs_namespace_root(ns,&root));
     struct reliefos_permissions mode={0755,1000,1000};
     assert(!vfs_path_create_node(&root,"init-script",LINUX_S_IFREG,&mode,NULL,&script));
@@ -2409,6 +5272,123 @@ static void pending_script_launch(struct tmpfs_super *fs)
     puts("PASS pending /init scripts share execve parsing, one optional argument, final script/interpreter DAC and complete OOM ownership");
 }
 
+static struct vfs_namespace *namespace_handle_target;
+
+/** @brief Model a proc magic link and its searchable parent directory. */
+static int namespace_handle_lookup(const char *name, struct storage_node *node)
+{
+    bool root = !strcmp(name, "/handles");
+    if (!root && strcmp(name, "/handles/mnt") && strcmp(name, "/handles/user")) return -ENOENT;
+    *node = (struct storage_node){.type = root ? RELIEFOS_FS_TYPE_DIR : RELIEFOS_FS_TYPE_SYMLINK,
+        .flags = STORAGE_NODE_FLAG_PROC | (root ? 0 : STORAGE_NODE_FLAG_MAGIC_LINK)};
+    return 0;
+}
+
+/** @brief Resolve the fixture magic link to a real anonymous nsfs inode. */
+static int namespace_handle_follow(const char *name, struct vfs_path *out)
+{
+    if (!strcmp(name, "/handles/user")) return nsfs_create_user_path(NULL, out);
+    assert(!strcmp(name, "/handles/mnt"));
+    return nsfs_create_path(namespace_handle_target, out);
+}
+
+/** @brief Open a retained nsfs handle through real pathname, DAC and FD logic. */
+static void runtime_namespace_handle_open(struct vfs_namespace *ns, const struct vfs_path *root,
+                                          bool user)
+{
+    static const struct vfs_pseudo_provider provider = {
+        .root = "/handles", .lookup = namespace_handle_lookup, .follow = namespace_handle_follow,
+        .permissions = fs_virtual_permissions};
+    struct reliefos_permissions mode = {0755, 1000, 1000};
+    struct vfs_path point = {0}, top = {0};
+    struct vfs_mount *mount = NULL;
+    assert(!vfs_path_create_node(root, "namespace-handles", LINUX_S_IFDIR, &mode, NULL, &point));
+    assert(!vfs_pseudo_mount_new(&provider, &mount));
+    assert(!vfs_mount_attach(ns, mount, &point));
+    vfs_mount_put(mount);
+    assert(!vfs_path_lookup(ns, root, root, "/namespace-handles", VFS_LOOKUP_FOLLOW, &top));
+    assert(top.mount == mount);
+
+    struct task actor = {.pid = 905, .fsuid = 1000, .fsgid = 1000};
+    sched_task_limits(&actor)->nofile.rlim_cur = 32;
+    vfs_path_get(root, &actor.fs_paths.root);
+    vfs_path_get(root, &actor.fs_paths.cwd);
+    char name[32];
+    strcpy(name, user ? "/namespace-handles/user" : "/namespace-handles/mnt");
+    lookup_user_base = (uintptr_t)name;
+    lookup_user_bytes = sizeof(name);
+    namespace_handle_target = ns;
+    unsigned refs = ns->references;
+    int fd = syscall_open_object(ns, &actor, LINUX_AT_FDCWD, (uintptr_t)name, LINUX_O_RDONLY | LINUX_O_CLOEXEC, 0);
+    int pathfd = syscall_open_object(ns, &actor, LINUX_AT_FDCWD, (uintptr_t)name,
+                                     LINUX_O_PATH | LINUX_O_RDWR | LINUX_O_TRUNC, 0);
+    assert(fd >= 0 && pathfd >= 0 && fd != pathfd);
+    struct task_file *handle = task_file_for_fd(&actor, fd);
+    assert(nsfs_path_namespace(&handle->path_ref) == (user ? NULL : ns));
+    assert(nsfs_path_namespace(&task_file_for_fd(&actor, pathfd)->path_ref) == (user ? NULL : ns));
+    assert(nsfs_path_type(&handle->path_ref) == (user ? CLONE_NEWUSER : CLONE_NEWNS));
+    struct user_namespace *scope = (void *)1;
+    assert(nsfs_path_user_namespace(&handle->path_ref, &scope) == user && !scope);
+    assert(task_fd_descriptor_flags(&actor, fd) == RELIEFOS_FD_CLOEXEC);
+    assert(task_file_for_fd(&actor, pathfd)->flags & TASK_FILE_FLAG_PATH);
+
+    const uint64_t reads[] = {LINUX_SYS_READ, LINUX_SYS_PREAD64, LINUX_SYS_READV, LINUX_SYS_PREADV, LINUX_SYS_PREADV2};
+    const uint64_t writes[] = {LINUX_SYS_WRITE, LINUX_SYS_PWRITE64, LINUX_SYS_WRITEV, LINUX_SYS_PWRITEV, LINUX_SYS_PWRITEV2};
+    assert(!cgroup_tasks[0]);
+    cgroup_tasks[0] = &actor;
+    for (unsigned i = 0; i < sizeof(reads) / sizeof(reads[0]); ++i) {
+        assert(syscall_legacy_io(reads[i], fd, 0, 0, 0, 0, 0) == -EINVAL);
+        assert(syscall_legacy_io(reads[i], pathfd, 0, 0, 0, 0, 0) == -EBADF);
+        assert(syscall_legacy_io(writes[i], fd, 0, 0, 0, 0, 0) == -EBADF);
+        assert(syscall_legacy_io(writes[i], pathfd, 0, 0, 0, 0, 0) == -EBADF);
+    }
+    actor.syscall_fd = fd;
+    actor.syscall_file = handle;
+    actor.syscall_file_number = LINUX_SYS_LSEEK;
+    assert(syscall_legacy_io(LINUX_SYS_LSEEK, fd, 0, RELIEFOS_SEEK_SET, 0, 0, 0) == -ESPIPE);
+    assert(syscall_legacy_io(LINUX_SYS_LSEEK, fd, 0, 6, 0, 0, 0) == -EINVAL);
+    assert(!handle->offset && !handle->io_owner);
+    actor.syscall_file = NULL;
+    assert(syscall_legacy_io(LINUX_SYS_LSEEK, pathfd, 0, RELIEFOS_SEEK_SET, 0, 0, 0) == -EBADF);
+    cgroup_tasks[0] = NULL;
+
+    int64_t result = 0;
+    assert(syscall_ioctl_front(&actor, fd, NS_GET_NSTYPE, UINT64_MAX, &result) &&
+           result == (user ? CLONE_NEWUSER : CLONE_NEWNS));
+    assert(syscall_ioctl_front(&actor, fd, NSIO << 8 | 0xff, 0, &result) && result == -ENOTTY);
+    assert(syscall_ioctl_front(&actor, fd, FIONREAD, UINT64_MAX, &result) && result == -EFAULT);
+    int32_t value = 1;
+    lookup_user_base = (uintptr_t)&value;
+    lookup_user_bytes = sizeof(value);
+    assert(syscall_ioctl_front(&actor, fd, FIONBIO, (uintptr_t)&value, &result) && !result);
+    assert(handle->flags & LINUX_O_NONBLOCK);
+    assert(syscall_ioctl_front(&actor, fd, FIONREAD, (uintptr_t)&value, &result) && !result && !value);
+    assert(syscall_ioctl_front(&actor, fd, FIONCLEX, UINT64_MAX, &result) && !result);
+    assert(!task_fd_descriptor_flags(&actor, fd));
+    assert(syscall_ioctl_front(&actor, pathfd, NS_GET_NSTYPE, 0, &result) && result == -EBADF);
+
+    lookup_user_base = (uintptr_t)name;
+    lookup_user_bytes = sizeof(name);
+    const uint32_t denied[] = {LINUX_O_WRONLY, LINUX_O_RDWR, LINUX_O_RDONLY | LINUX_O_TRUNC};
+    unsigned opened_refs = ns->references;
+    for (unsigned i = 0; i < sizeof(denied) / sizeof(denied[0]); ++i)
+        assert(syscall_open_object(ns, &actor, LINUX_AT_FDCWD, (uintptr_t)name, denied[i], 0) == -EPERM);
+    assert(ns->references == opened_refs);
+    task_discard_file_fd(&actor, pathfd);
+    task_discard_file_fd(&actor, fd);
+    assert(ns->references == refs);
+
+    namespace_handle_target = NULL;
+    lookup_user_base = lookup_user_bytes = 0;
+    sched_task_fs_release(&actor);
+    assert(!vfs_mount_unmount(ns, &top));
+    vfs_path_put(&top);
+    assert(!vfs_path_remove(ns, &point, true));
+    vfs_path_put(&point);
+    puts(user ? "PASS user nsfs descriptors: open, I/O, seek, ioctl and initial scope"
+              : "PASS mount nsfs descriptors: open, I/O, seek, ioctl and graph release");
+}
+
 int main(int argc,char **argv)
 {
     storage_fixture_register_filesystems();
@@ -2439,6 +5419,8 @@ int main(int argc,char **argv)
     assert(!vfs_namespace_init(&ns,mount));vfs_mount_put(mount);
     struct vfs_path root={0},old_dir={0},old_file={0},top={0},file={0};
     assert(!vfs_namespace_root(&ns,&root));
+    runtime_namespace_handle_open(&ns, &root, false);
+    runtime_namespace_handle_open(&ns, &root, true);
     real_mount_description(&ns,&root,"tmpfs","rw");
     /* A registered storage codec without the audited epoch capability must
      * remain live even when it uses the common native VFS adapter. */
@@ -2453,10 +5435,24 @@ int main(int argc,char **argv)
     assert(!tmpfs_unlink(fs,"/dynamic-codec",false));g_volumes[0].fs_ops=audited;
     assert(root.mount->ops->lookup_generation(root.mount->context));
     runtime_boot_objects(&ns,&root,fs);
+    runtime_tmpfs_capacity();
     runtime_mount_objects(&ns,&root,fs);
     runtime_failed_teardown();
+    runtime_detached_mount(&ns,&root);
+    runtime_new_mount_api(&ns,&root,fs);
+    runtime_proc_mount_api(&ns,&root,fs);
+    runtime_sysfs_mount_api(&ns,&root,fs);
     runtime_attachment_policies(&ns,&root);
     runtime_mount_syscalls(&ns,&root,fs);
+    runtime_mount_user_authority(&ns,&root,fs);
+    runtime_mount_user_backends(&ns,&root,fs);
+    runtime_file_bind(&ns,&root,fs);
+    runtime_recursive_bind(&ns,&root,fs);
+    runtime_shared_mounts(&ns,&root);
+    runtime_slave_mounts(&ns,&root);
+    runtime_shared_move(&ns,&root);
+    runtime_bind_remount(&ns,&root,fs);
+    runtime_lazy_unmount(&ns,&root,fs);
     device_mount_objects(&ns,&root,fs);
     assert(!vfs_path_lookup(&ns,&root,&root,"mnt",VFS_LOOKUP_FOLLOW,&old_dir));
     assert(!vfs_path_lookup(&ns,&root,&old_dir,"old",VFS_LOOKUP_FOLLOW,&old_file));
@@ -2518,6 +5514,7 @@ int main(int argc,char **argv)
     assert(!vfs_namespace_destroy(&ns));
     assert(!storage_inode_volume_busy(0) && !storage_inode_volume_busy(2));
     assert(!tmpfs_create(fs,"/mnt",LINUX_S_IFDIR|0755,NULL,NULL));
+    initial_managed_rollback();
     initial_namespace();
     production_initial_namespace(fs);
     tmpfs_destroy(fs);tmpfs_destroy(second);
@@ -2525,6 +5522,21 @@ int main(int argc,char **argv)
     if(argc==3)ext_family(argv[1],argv[2]);
     if(argc==2)iso_filesystem(argv[1]);
     if(argc==4)cluster_filesystem(argv[1],argv[2],!strcmp(argv[3],"exfat"));
+    /* The boot device backing survives namespace teardown. Further mounts
+     * exercise the same retained filesystem through the ordinary syscall. */
+    assert(!tmpfs_new(0,0,"size=0,nr_inodes=0",0,0,&fs));
+    g_volumes[0]=(struct storage_volume){.volume_id=0,.kind=STORAGE_VOLUME_ANONYMOUS,
+        .ready=true,.filesystem=STORAGE_FILESYSTEM_TMPFS,.fs_ops=&storage_tmpfs_ops,.tmpfs=fs};
+    ns=(struct vfs_namespace){0};
+    assert(!storage_create_vfs_mount(&g_volumes[0],NULL,&mount));
+    assert(!vfs_namespace_init(&ns,mount));vfs_mount_put(mount);
+    assert(!vfs_namespace_root(&ns,&root));
+    cgroup_mount_syscalls(&ns,&root);
+    devtmpfs_mount_syscalls(&ns,&root,fs);
+    devpts_mount_syscalls(&ns,&root,fs);
+    vfs_path_put(&root);
+    assert(!vfs_namespace_destroy(&ns) && !storage_inode_volume_busy(0));
+    tmpfs_destroy(fs);g_volumes[0]=(struct storage_volume){0};
     puts("PASS real tmpfs mount backend: inode-relative lookup, covered cwd, symlink traversal, removed objects retained through final path, no text-prefix routing");
     return 0;
 }

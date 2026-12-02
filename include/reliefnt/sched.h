@@ -7,6 +7,7 @@
 
 #include <reliefnt/task/types.h>
 #include <reliefnt/task/accessors.h>
+#include <reliefnt/user_namespace.h>
 
 /**
  * @brief Initialize the scheduler, its run queue, and the tick bookkeeping.
@@ -20,10 +21,15 @@ void sched_init(void);
  */
 struct task *sched_create_kernel_task(const char *name,uint64_t entry,uint64_t low,uint64_t top,uint32_t cpu);
 /**
- * @brief Create a user task named name with the given entry, stack, parent, and flags; returns pid.
+ * @brief Prepare a blocked user task with inherited identity but no cgroup charge.
+ * @return Prepared PID or negative errno. Caller finishes with sched_publish_user_task().
+ * A prepared child retains its parent's owning user namespace.
  */
-uint32_t sched_create_user_task(const char *name, uint64_t entry, uint64_t stack_top,
+int64_t sched_create_user_task(const char *name, uint64_t entry, uint64_t stack_top,
                                 uint32_t parent_pid, uint32_t flags);
+/** @brief Publish a prepared task under the scheduler lock with current cgroup admission.
+ * @return Zero or negative errno. Failed admission leaves the launch uncharged. */
+int sched_publish_user_task(uint32_t pid);
 /**
  * @brief Wake (or release) task's CLONE_VFORK child as exec/exit completes.
  *
@@ -122,6 +128,7 @@ void sched_exit(uint32_t pid, uint64_t code);
  * @brief Release a quiescent user's resources once and invalidate OOM snapshots.
  * @param task Execution-owned task, nullable. Running or released tasks remain
  * unchanged; caller must not hold scheduler_lock across resource teardown.
+ * Drops nonwaitable cgroup ownership after the CPU's final accounting settlement.
  */
 void sched_release_task_resources(struct task *task);
 /**
@@ -449,6 +456,8 @@ int sched_signal_action(uint32_t pid, int signal_number, uint32_t operation,
  * @param process_group Target process group identifier.
  * @param signal_number POSIX signal number.
  * @return Number of signalled tasks, or a negative scheduler error.
+ * CAP_KILL is checked in each target's owning user namespace.
+ * Each queued record maps the sender's real UID into that receiver's namespace.
  */
 int sched_signal_process_group(uint32_t sender_pid, uint32_t process_group,
                                int signal_number);

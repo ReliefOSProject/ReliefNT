@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise actual vDSO mapping, physical references and initial auxv layout."""
+"""Exercise vDSO mapping, initial auxv and namespace exec credentials."""
 from pathlib import Path
 import os
 import subprocess
@@ -21,7 +21,8 @@ def main():
                 "-Iinclude", "-Iinclude",
                 "-Iinclude/uapi",
                 "-Iinclude",
-                f"tools/tests/{name}_test.c", "-o", str(binary),
+                f"tools/tests/{name}_test.c", "kernel/sched/user_namespace.c",
+                "-o", str(binary),
             ], cwd=ROOT, check=True)
             subprocess.run([str(binary)], cwd=ROOT, check=True, timeout=30)
 

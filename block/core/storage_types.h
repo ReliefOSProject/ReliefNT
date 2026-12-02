@@ -36,6 +36,11 @@
 #define STORAGE_VOLUME_TARGET_ROOT 1u
 #define STORAGE_VOLUME_BOOT 2u
 #define STORAGE_VOLUME_DYNAMIC_FIRST 3u
+/* Runtime tmpfs uses major 0, minors 0x101..0x10000. Leave the low IDs to
+ * the disk table, pseudo filesystems and internal shmem, and higher minors
+ * to devpts instances. The native volume ID is one less than the minor. */
+#define STORAGE_RUNTIME_TMPFS_FIRST 0x100u
+#define STORAGE_RUNTIME_TMPFS_LAST 0xffffu
 #define STORAGE_INSTALL_DISK_INITIAL_CAPACITY RELIEFOS_INSTALL_MAX_DISKS
 #define STORAGE_DIR_INDEX_ENTRIES 512u
 #define INSTALL_ESP_FIRST_LBA 2048ULL
@@ -98,8 +103,9 @@ struct storage_volume {
     struct fat_mount_options fat_options;
     struct storage_read_cursor fat_read_cursor;
     uint64_t vfs_mounts;
+    struct storage_volume *runtime_next; /* Runtime tmpfs registry linkage. */
+    uint32_t volume_id;
     bool vfs_managed; /* Last graph attachment owns backend/cache teardown. */
-    uint8_t volume_id;
     uint8_t kind;
     uint8_t filesystem;
     uint8_t bus;
@@ -243,7 +249,6 @@ extern struct install_disk_state *g_install_disks;
 extern uint32_t g_install_disk_capacity;
 extern uint32_t g_install_disk_count;
 extern uint8_t g_devfs_enabled;
-extern uint8_t g_installer_root_active;
 
 /* AHCI uses shared command RAM and IDE PIO owns channel registers while an
  * operation is in flight.  NVMe has a queue per controller, but it shares a

@@ -43,8 +43,9 @@ ${HOSTCC:-cc} -std=c11 -O1 -g -fsanitize=address,undefined \
     "$kernel/tools/tests/procfs_directories_test.c" \
     "$kernel/fs/vfs/mount_tree.c" "$kernel/fs/vfs/lookup_cache.c" "$kernel/fs/vfs/mount_table.c" "$kernel/fs/vfs/path.c" \
     "$kernel/fs/vfs/file.c" "$kernel/fs/vfs/open.c" "$kernel/fs/vfs/pseudo.c" \
-    "$kernel/fs/vfs/attributes.c" "$kernel/fs/proc/mount.c" "$kernel/fs/proc/views.c" \
+    "$kernel/fs/vfs/attributes.c" "$kernel/fs/proc/mount.c" "$kernel/fs/nsfs/namespace.c" "$kernel/fs/proc/views.c" \
     "$kernel/kernel/syscall/fd/proc.c" "$kernel/fs/vfs/exec_file.c" \
-    "$kernel/kernel/sched/identity.c" "$kernel/fs/security/access.c" -o "$work/procfs"
+    "$kernel/kernel/sched/identity.c" "$kernel/kernel/sched/user_namespace.c" "$kernel/fs/security/access.c" \
+    "$kernel/kernel/init/uts.c" "$kernel/net/namespace/namespace.c" "$kernel/net/ipv6/state.c" -o "$work/procfs"
 "$work/procfs"
 printf 'kernel version renderer: base, suffixes, ABI, no-op, reset, validation and procfs passed\n'

@@ -44,6 +44,7 @@ int main(void)
     assert(!vfs_path_lookup(&ns,&root,&root,"/proc",0,&point));
     assert(!proc_create_vfs_mount(&proc) && !vfs_mount_attach(&ns,proc,&point));vfs_mount_put(proc);
     assert(!vfs_path_lookup(&ns,&root,&root,"/home/test",0,&cwd));
+    current.fs_paths.ns=vfs_namespace_get(&ns);
     vfs_path_get(&root,&current.fs_paths.root);vfs_path_get(&cwd,&current.fs_paths.cwd);
     strcpy(sched_task_cwd(&current),"/deliberately-stale-name");
     const char *inputs[]={"/etc/mtab","/proc/self/mountinfo","/proc/self/cwd","/proc/self"};
@@ -57,6 +58,7 @@ int main(void)
         vfs_path_put(&found.path);
     }
     vfs_path_put(&current.fs_paths.root);vfs_path_put(&current.fs_paths.cwd);
+    vfs_namespace_put(current.fs_paths.ns);current.fs_paths.ns=NULL;
     vfs_path_put(&cwd);vfs_path_put(&point);vfs_path_put(&root);
     assert(!vfs_namespace_destroy(&ns));sched_task_identity_detach(&current);
     assert(!proc_path_pins && proc_allocations==before);

@@ -60,7 +60,7 @@ static void load_modalias(void)
     closedir(directory);if(!alias[0])fail("find actual VirtIO-GPU PCI alias");
     alias[strcspn(alias,"\r\n")]=0;
     pid_t child=fork();if(child<0)fail("fork alias modprobe");
-    if(!child){execl("/qa-busybox","busybox","modprobe","-b",alias,(char *)NULL);_exit(127);}
+    if(!child){execl("/usr/bin/kmod","kmod","modprobe","-b",alias,(char *)NULL);_exit(127);}
     int status;if(waitpid(child,&status,0)!=child || !WIFEXITED(status) || WEXITSTATUS(status))fail("native PCI alias modprobe");
 }
 /** @brief Let real queues progress until nonblocking unload succeeds or times out.

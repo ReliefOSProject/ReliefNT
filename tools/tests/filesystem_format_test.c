@@ -13,7 +13,8 @@
 static struct module owner;
 static struct install_disk_state owned_disk;
 static uint8_t *backing;
-static const uint64_t first=2048,sectors=262144;
+static const uint64_t first=2048;
+static uint64_t sectors=262144;
 static unsigned writes,allocations;
 static bool fail_write;
 /** @brief Reject unexpected journal flushes in this ext2/ext4-only fixture.
@@ -44,15 +45,23 @@ static int forbidden_mount(const struct fs_mount_request *request,struct vfs_mou
 { (void)request;(void)out;abort(); }
 int main(int argc,char **argv)
 {
-    assert(argc==3);
+    storage_memzero(NULL,0);
+    storage_memcpy(NULL,NULL,0);
+    assert(argc==3 || argc==4);
+    if (argc==4) {
+        char *end;
+        sectors=strtoull(argv[3],&end,10);
+        assert(!*end && sectors && sectors<=1048576);
+    }
     int (*format)(struct install_disk_state *,uint64_t,uint64_t)=
         !strcmp(argv[1],"vfat") ? install_format_fat32 :
         !strcmp(argv[1],"exfat") ? install_format_exfat :
         !strcmp(argv[1],"ext2") ? install_format_ext2 :
         !strcmp(argv[1],"ext4") ? install_format_ext4 : NULL;
     assert(format);
-    backing=malloc((size_t)(first+sectors+2048)*512);assert(backing);
-    memset(backing,0xa5,(size_t)(first+sectors+2048)*512);
+    backing=calloc((size_t)(first+sectors+2048),512);assert(backing);
+    memset(backing,0xa5,(size_t)first*512);
+    memset(backing+(first+sectors)*512,0xa5,2048*512);
     owned_disk=(struct install_disk_state){.present=true,.sector_count=first+sectors+2048};
     struct module_runtime *runtime=kernel_malloc(sizeof(*runtime));assert(runtime);
     strcpy(runtime->name,"formatfs");strcpy(owner.name,"formatfs");
@@ -68,7 +77,17 @@ int main(int argc,char **argv)
     for(uint64_t i=0;i<first*512;++i)assert(backing[i]==0xa5);
     for(uint64_t i=(first+sectors)*512;i<(first+sectors+2048)*512;++i)assert(backing[i]==0xa5);
     FILE *output=fopen(argv[2],"wb");assert(output);
-    assert(fwrite(backing+first*512,512,sectors,output)==sectors && !fclose(output));
+    /* Format metadata is at the front for these fixtures (plus sparse
+     * backup superblocks in ext). Keep the rest of the image sparse. */
+    for (uint64_t i=0;i<sectors;i+=8) {
+        uint64_t count=sectors-i<8 ? sectors-i : 8;
+        const uint8_t zero[4096]={0};
+        uint8_t *data=backing+(first+i)*512;
+        if (memcmp(data,zero,count*512))
+            assert(!fseek(output,(long)(i*512),SEEK_SET) && fwrite(data,512,count,output)==count);
+    }
+    assert(!fseek(output,(long)(sectors*512-1),SEEK_SET) &&
+           fputc(backing[(first+sectors)*512-1],output)!=EOF && !fclose(output));
     fs_type_put(&ref);assert(!module_unload("formatfs",0) && !allocations);
     free(backing);puts("PASS native format: real bytes, sector bounds, COMING admission, owner held through error and deregistration");
 }

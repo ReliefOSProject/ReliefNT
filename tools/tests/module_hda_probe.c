@@ -60,13 +60,13 @@ static void playback(void)
     int status;require(waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status),"ALSA playback child");
 }
 /** @brief Exercise actual target modprobe dependency resolution against this release.
- * Guest-only task context. The staged BusyBox and indexed module tree are real
+ * Guest-only task context. The staged kmod and indexed module tree are real
  * production artifacts; the probe provides no substitute module dependency map.
  */
 static void modprobe_hda(void)
 {
     pid_t child=fork();require(child>=0,"fork native modprobe");
-    if(!child){execl("/qa-busybox","busybox","modprobe","hda",(char *)NULL);_exit(127);}
+    if(!child){execl("/usr/bin/kmod","kmod","modprobe","hda",(char *)NULL);_exit(127);}
     int status;require(waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status),"native modprobe hard dependency");
 }
 /** @brief Test real sound-core/HDA ownership through playback and final VMA release.

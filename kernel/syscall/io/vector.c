@@ -150,7 +150,8 @@ static int64_t regular_vector_io(struct task *task,struct task_file *file,uint64
  * @param a5 Low32bit v2 RWF flags, ignored for older variants.
  * @return Accepted bytes, negative errno or internal retry. Ordinary FS files
  * own imported iovec metadata and accepted progress until completion/common
- * cancellation. Specialized device/socket APIs preserve their own handling.
+ * cancellation. Namespace and O_PATH descriptors reject even empty vectors.
+ * Specialized device/socket APIs preserve their own handling.
  * All backend work runs under execution ownership without graph/module locks.
  */
 int64_t syscall_vector_io(struct task *task,uint64_t number,uint64_t a0,uint64_t a1,uint64_t a2,
@@ -184,6 +185,9 @@ int64_t syscall_vector_io(struct task *task,uint64_t number,uint64_t a0,uint64_t
     }
     if (positional && !current_position && (int64_t)position < 0)
         return -RELIEFOS_EINVAL;
+    if (file && (file->flags & TASK_FILE_FLAG_PATH)) return -LINUX_EBADF;
+    if (file && (file->node.flags & STORAGE_NODE_FLAG_NSFS))
+        return writing ? -LINUX_EBADF : -LINUX_EINVAL;
     if (positional_flags && !provider_readv)
         return -RELIEFOS_EOPNOTSUPP;
     if (file ? !(writing ? file_can_write(file) : file_can_read(file)) :

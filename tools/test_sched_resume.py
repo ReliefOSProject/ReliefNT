@@ -14,11 +14,13 @@ def run_host_fixture() -> None:
     compiler = shutil.which("clang") or shutil.which("cc")
     if compiler is None:
         raise RuntimeError("a C compiler is required for the scheduler host fixture")
+    temporary = Path(os.environ.get("TMPDIR", ROOT / "out" / "tmp"))
+    temporary.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="reliefos-sched-resume-",
-                                     dir=ROOT / "out" / "tmp") as directory:
+                                     dir=temporary) as directory:
         executable = str(Path(directory) / "sched-resume")
         env = os.environ.copy()
-        env["TMPDIR"] = str(ROOT / "out" / "tmp")
+        env["TMPDIR"] = str(temporary)
         subprocess.run([
             compiler, "-std=c11", "-O1", "-g", "-fsanitize=address,undefined",
             "-fno-omit-frame-pointer", "-ffunction-sections", "-fdata-sections",

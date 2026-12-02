@@ -56,3 +56,6 @@ msgstr ""
 "independent failures; passing targeted tests cannot be called full ABI or POSIX certification. CPU"
 " statistics still have 10 ms precision and do not include separate IRQ, softirq, iowait, or "
 "complete child-process statistics."
+
+msgid "资源限制接口对尚未实现的 ``RLIMIT_CPU``、``RLIMIT_RSS``、``RLIMIT_LOCKS``、 ``RLIMIT_MSGQUEUE``、``RLIMIT_NICE`` 和 ``RLIMIT_RTTIME`` 返回 ``EINVAL``。 用户态可以跳过这些项目；内核不接受或执行这些限制。"
+msgstr "The resource-limit interfaces return ``EINVAL`` for the unimplemented ``RLIMIT_CPU``, ``RLIMIT_RSS``, ``RLIMIT_LOCKS``, ``RLIMIT_MSGQUEUE``, ``RLIMIT_NICE`` and ``RLIMIT_RTTIME``. Userspace can skip these resources; the kernel does not accept or enforce their limits."

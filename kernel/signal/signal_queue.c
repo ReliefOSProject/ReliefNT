@@ -44,6 +44,7 @@ bool kernel_signal_default_ignored(int sig)
 
 int kernel_signal_fatal_pending(const struct task *task)
 {
+    if (sched_task_tgid(task) == 1) return 0;
     uint64_t pending = sched_task_pending(task) & ~task->blocked_signals;
     if (sched_task_pending(task) & (1ULL << 8)) return 9;
     /* Linux complete_signal starts group exit for default non-core signals.
@@ -332,14 +333,37 @@ int kernel_signal_import_info(struct task *caller, uint64_t pointer, int sig,
  * @param sig Requested signal; SIGCONT also admits the same-session exception.
  * @return True when the sender is authorized, false for NULL tasks or denial.
  * Takes no locks or references and does not queue a signal.
+ * The CAP_KILL override is scoped to the target's owning user namespace.
  */
 bool kernel_signal_may_send(const struct task *caller, const struct task *target, int sig)
 {
     return caller && target && (sched_task_tgid(caller) == sched_task_tgid(target) ||
-        (caller->cap_effective & (1ULL << CAP_KILL)) ||
+        task_ns_capable(caller, target->user_ns, CAP_KILL) ||
         caller->uid == target->uid || caller->uid == target->suid ||
         caller->euid == target->uid || caller->euid == target->suid ||
         (sig == 18 && caller->process_session == target->process_session));
+}
+
+/** @copydoc kernel_signal_translate_user_info */
+void kernel_signal_translate_user_info(const struct task *sender, const struct task *target,
+                                       struct linux_siginfo *info)
+{
+    if (sender->user_ns == target->user_ns) return;
+    int code = info->code;
+    if (code == LINUX_SI_TIMER || code == -5) return;
+    if (code > 0 && code < LINUX_SI_KERNEL && !(info->signo == 17 && code <= 6)) {
+        /* Positive codes through six use fault, syscall or poll payloads.
+         * Larger defined fault codes still overlap the sender UID field. */
+        int limit = 6;
+        switch (info->signo) {
+        case 4: limit = 11; break;
+        case 8: limit = 15; break;
+        case 11: limit = 10; break;
+        }
+        if (code <= limit) return;
+    }
+    uint32_t uid = user_namespace_id_to_kernel(sender->user_ns, false, info->fields.sender.uid);
+    info->fields.sender.uid = user_namespace_id_from_kernel_munged(target->user_ns, false, uid);
 }
 
 /** @brief Import and send a user-queued signal through numeric PID/TID lookup.
@@ -371,6 +395,7 @@ int64_t kernel_signal_queueinfo(int32_t tgid, int32_t tid, int sig,
     if (sig < 0 || sig >= LINUX_NSIG) return -LINUX_EINVAL;
     if (info.code <= 0 && !kernel_signal_may_send(caller, target, sig)) return -LINUX_EPERM;
     if (!sig) return 0;
+    kernel_signal_translate_user_info(caller, target, &info);
     if (thread)
         return target->state == TASK_EXITED ? 0 : kernel_signal_queue_task_info(target, sig, &info);
     return sched_signal_user_process_info((uint32_t)tgid, sig, &info);

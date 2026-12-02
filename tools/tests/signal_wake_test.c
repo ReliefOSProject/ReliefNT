@@ -386,10 +386,47 @@ static void test_pi_signal_restart(void)
     discard_fixture();
 }
 
+/** @brief Check init's default, blocked and caught signal dispositions. */
+static void test_init_signal_dispositions(void)
+{
+    struct task *task = start_fixture();
+    task->pid = 1;
+    task->tgid = 1;
+    current_pid[0] = 1;
+
+    const int defaults[] = {9, 12, 15, 19};
+    for (size_t i = 0; i < sizeof(defaults) / sizeof(defaults[0]); ++i) {
+        assert(kernel_signal_queue_task(task, defaults[i]) == 0);
+        assert(sched_signal_user_process(1, defaults[i]) == 0);
+        assert(task->state == TASK_RUNNING && !sched_task_pending(task));
+    }
+
+    const uint64_t term = 1ULL << (15 - 1);
+    struct linux_siginfo info;
+    task->blocked_signals = term;
+    assert(sched_signal_user_process(1, 15) == 0);
+    assert(sched_task_pending(task) & term);
+    assert(kernel_signal_dequeue(task, term, &info) == 15);
+    assert(kernel_signal_queue_task(task, 15) == 0);
+    assert(kernel_signal_dequeue(task, term, &info) == 15);
+
+    task->blocked_signals = 0;
+    sched_task_actions(task)[15] = (struct kernel_signal_action){
+        .handler = RELIEFNT_USER_BASE + 0x2000,
+        .restorer = RELIEFNT_USER_BASE + 0x3000,
+    };
+    struct trap_frame frame = task->frame;
+    assert(kernel_signal_queue_task(task, 15) == 0);
+    assert(kernel_signal_deliver_pending(task, &frame) == 1);
+    assert(frame.rip == RELIEFNT_USER_BASE + 0x2000 && frame.rdi == 15);
+    discard_fixture();
+}
+
 int main(void)
 {
     test_running_signal_then_untimed_futex_park();
     test_pi_signal_restart();
+    test_init_signal_dispositions();
     puts("PASS signal delivery wakes a parked SA_RESTART untimed private futex and preserves scheduler ownership");
     return 0;
 }

@@ -22,6 +22,8 @@ void kernel_spin_unlock_irqrestore(struct kernel_spinlock *lock, uint64_t flags)
 { (void)flags; assert(lock->state); lock->state = 0; }
 struct task *sched_current_task(void) { return current; }
 struct task *sched_find(uint32_t pid) { return pid == 10 ? &readers[0] : pid == 11 ? &readers[1] : NULL; }
+int sched_signal_user_process_info(uint32_t pid, int sig, const struct linux_siginfo *info)
+{ return kernel_signal_enqueue(sched_find(pid), true, sig, info); }
 void sched_alarm_rearm(struct task *task) { (void)task; }
 void sched_exit_group(uint32_t pid, uint64_t code) { (void)pid; (void)code; assert(0); }
 void sched_signal_job_control(uint32_t pid, int sig) { (void)pid; (void)sig; assert(0); }
@@ -165,5 +167,28 @@ int main(void)
     output[0] = signalfd_info(&sent);
     assert(output[0].call_address == 0x12345678 && output[0].syscall == 44 && output[0].arch == 0xc000003e);
     assert(!allocations);
-    puts("PASS real signalfd/queues: masks, reader identity, FIFO, readv records, copy faults, blocking wake, siginfo layouts");
+    struct task root = {.cap_effective = (UINT64_C(1) << (CAP_LAST_CAP + 1)) - 1};
+    struct user_namespace *ns;
+    struct user_namespace_file control;
+    uint32_t written;
+    const char map[] = "40 1000 8\n";
+    assert(!user_namespace_create(&root, &ns));
+    assert(!user_namespace_file_open(ns, &root, USER_NAMESPACE_UID_MAP, true, &control));
+    assert(!user_namespace_file_write(&control, &root, 0, map, sizeof(map) - 1, &written));
+    user_namespace_file_close(&control);
+    readers[0].uid = readers[1].uid = 1002;
+    readers[1].user_ns = ns;
+    readers[1].blocked_signals = UINT64_MAX;
+    current = &readers[0];
+    sent = (struct linux_siginfo){.signo = 35, .code = LINUX_SI_QUEUE,
+        .fields.realtime = {.pid = 123, .uid = 1002, .value = 456}};
+    assert(!kernel_signal_queueinfo(readers[1].tgid, 11, 35, (uintptr_t)&sent, true));
+    current = &readers[1];
+    descriptor.aux = UINT64_C(1) << 34;
+    assert(task_signalfd_read(current, &descriptor, (uintptr_t)output, sizeof(output[0])) == 128);
+    assert(output[0].uid == 42 && output[0].pid == 123 && output[0].value_ptr == 456);
+    readers[1].user_ns = NULL;
+    user_namespace_put(ns);
+    assert(!allocations);
+    puts("PASS real signalfd/queues: masks, reader identity, FIFO, readv records, copy faults, blocking wake, siginfo layouts, namespace UIDs");
 }

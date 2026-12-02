@@ -3,6 +3,7 @@
  * c_check is the specified unsigned byte sum, not a CRC polynomial. */
 #include "archive.h"
 #include <linux/errno.h>
+#include <linux/limits.h>
 #include <linux/stat.h>
 
 /** @brief Compare exactly a known wire-field extent without reading its terminator.
@@ -51,14 +52,16 @@ static bool archive_type_valid(uint32_t mode,uint32_t size)
         type==LINUX_S_IFBLK || type==LINUX_S_IFIFO || type==LINUX_S_IFSOCK);
 }
 
-/** @brief Walk bounded newc/crc records and optional exact archive-end markers.
+/** @brief Walk bounded newc/crc records with NUL-padded names and archive markers.
  * @param image Stable length-byte input, nullable only for empty input.
  * @param length Complete source length. @param visitor Optional pinned callback;
  * NULL entry signals trailer, nonNULL fields borrow exact source bytes.
  * @param context Borrowed caller callback state.
  * @return Zero or input/format/checksum/unsupported/callback errno. No archive
  * writes, allocation, lock or I/O. A callback error terminates immediately;
- * callers own rollback, source lifetime and any hard-link tuple allocations.
+ * Filename fields may include trailing NUL padding up to Linux PATH_MAX;
+ * callbacks receive the actual name length. Callers own rollback, source
+ * lifetime and any hard-link tuple allocations.
  */
 int initramfs_scan(const void *image,size_t length,
                       int (*visitor)(void *,const struct initramfs_entry *),void *context)
@@ -76,16 +79,18 @@ int initramfs_scan(const void *image,size_t length,
         uint32_t field[13];
         for(unsigned i=0;i<13;++i)if(!archive_hex(bytes+header+6+i*8,&field[i]))return -ENOEXEC;
         uint32_t names=field[11],size=field[6];
-        if(!names || names>remaining-110)return -ENOEXEC;
+        if(!names || names>LINUX_PATH_MAX || names>remaining-110)return -ENOEXEC;
         const uint8_t *name=bytes+header+110;
-        if(name[names-1])return -ENOEXEC;
-        for(uint32_t i=0;i+1<names;++i)if(!name[i])return -ENOEXEC;
+        uint32_t name_length=0;
+        while(name_length<names && name[name_length])++name_length;
+        if(name_length==names)return -ENOEXEC;
+        for(uint32_t i=name_length+1;i<names;++i)if(name[i])return -ENOEXEC;
         size_t name_end=110u+(size_t)names;
         if(name_end>SIZE_MAX-3)return -ENOEXEC;
         size_t data_relative=(name_end+3)&~(size_t)3;
         if(data_relative>remaining || size>remaining-data_relative)return -ENOEXEC;
         const uint8_t *data=bytes+header+data_relative;
-        bool trailer=names==11 && archive_equal(name,"TRAILER!!!",10);
+        bool trailer=name_length==10 && archive_equal(name,"TRAILER!!!",10);
         if(trailer ? size!=0 : !archive_type_valid(field[1],size))return -ENOEXEC;
         if(!crc && field[12])return -ENOEXEC;
         if(crc) {
@@ -93,7 +98,7 @@ int initramfs_scan(const void *image,size_t length,
             for(uint32_t i=0;i<size;++i)checksum+=data[i];
             if(checksum!=field[12])return -EBADMSG;
         }
-        struct initramfs_entry entry={.name=(const char *)name,.name_length=names-1,.data=data,.size=size,
+        struct initramfs_entry entry={.name=(const char *)name,.name_length=name_length,.data=data,.size=size,
             .inode=field[0],.mode=field[1],.uid=field[2],.gid=field[3],.links=field[4],.mtime=field[5],
             .device_major=field[7],.device_minor=field[8],.rdevice_major=field[9],.rdevice_minor=field[10]};
         if(visitor) {

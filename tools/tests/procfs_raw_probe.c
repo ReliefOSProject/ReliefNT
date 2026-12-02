@@ -4,10 +4,14 @@
  * -no-pie -Wl,-e,_start -Wl,-Ttext-segment=0x400000 -Iinclude/uapi.
  * PID 1 remains parked after its result; other invocations exit normally. */
 #include <stddef.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <linux/syscall.h>
+#include <linux/mman.h>
 
-static char contents[65536];
+static char initial_contents[65536];
+static char *contents = initial_contents;
+static size_t contents_capacity = sizeof(initial_contents);
 static long output = 1;
 static unsigned char thread_stack[32768] __attribute__((aligned(16)));
 static int thread_complete;
@@ -135,16 +139,33 @@ static int udp_has_data(const char *text)
     return 0;
 }
 
-/** @brief Open, read in seven-byte pieces, rewind and close an actual proc file.
- * @param path Intrinsic path. @return Bytes in contents, including binary data.
+/** @brief Read a complete proc file in seven-byte pieces, then rewind and close.
+ * Anonymous buffers grow for host-wide tables and replace prior buffers only
+ * after successful allocation. @param path Intrinsic path.
+ * @param immutable Require identical bytes after rewind for immutable data.
+ * @return Bytes retained in contents, including binary data.
  */
-static size_t read_file(const char *path)
+static size_t read_file(const char *path, bool immutable)
 {
     long fd = call(__NR_open, (long)path, 0, 0, 0, 0, 0);
     require(fd >= 0, path);
     size_t used = 0;
     for (;;) {
-        require(used + 8 < sizeof(contents), "snapshot capacity");
+        if (contents_capacity - used < 8) {
+            require(contents_capacity <= SIZE_MAX / 2, "snapshot capacity overflow");
+            size_t capacity = contents_capacity * 2;
+            long address = call(__NR_mmap, 0, (long)capacity, LINUX_PROT_READ | LINUX_PROT_WRITE,
+                                LINUX_MAP_PRIVATE | LINUX_MAP_ANONYMOUS, -1, 0);
+            require(address >= 0, "snapshot allocation");
+            char *next = (char *)address;
+            for (size_t i = 0; i < used; ++i)
+                next[i] = contents[i];
+            if (contents != initial_contents)
+                require(call(__NR_munmap, (long)contents, (long)contents_capacity,
+                             0, 0, 0, 0) == 0, "snapshot release");
+            contents = next;
+            contents_capacity = capacity;
+        }
         long n = call(__NR_read, fd, (long)(contents + used), 7, 0, 0, 0);
         require(n >= 0 && n <= 7, path);
         if (!n)
@@ -156,8 +177,11 @@ static size_t read_file(const char *path)
     char first[7];
     long n = call(__NR_read, fd, (long)first, sizeof(first), 0, 0, 0);
     require(n >= 0 && n <= 7, "read after rewind");
-    for (long i = 0; i < n; ++i)
-        require(first[i] == contents[i], "stable snapshot");
+    if (immutable) {
+        require(n == (long)(used < sizeof(first) ? used : sizeof(first)), "immutable length");
+        for (long i = 0; i < n; ++i)
+            require(first[i] == contents[i], "immutable contents");
+    }
     require(call(__NR_close, fd, 0, 0, 0, 0, 0) == 0, "close snapshot");
     return used;
 }
@@ -196,7 +220,7 @@ __attribute__((used, noreturn)) static void child_probe(void)
     require(bytes == (long)length(expected), "thread-self link length");
     for (long i = 0; i < bytes; ++i)
         require(actual[i] == expected[i], "thread-self TID");
-    read_file("/proc/thread-self/status");
+    read_file("/proc/thread-self/status", false);
     descriptor_path(expected, "Pid:\t", (unsigned)call(__NR_gettid, 0, 0, 0, 0, 0, 0));
     require(contains(contents, expected), "thread status PID");
     __atomic_store_n(&thread_complete, 1, __ATOMIC_RELEASE);
@@ -258,20 +282,20 @@ __attribute__((used, noreturn)) static void probe_main(void)
                            "/proc/self/limits",
                            "/proc/self/io"};
     for (size_t i = 0; i < sizeof(paths) / sizeof(*paths); ++i)
-        read_file(paths[i]);
+        read_file(paths[i], false);
     print("PASS raw proc nodes, short reads, seek and EOF\n");
-    read_file("/proc/self/maps");
+    read_file("/proc/self/maps", false);
     require(contains(contents, "r-xp"), "executable map");
-    read_file("/proc/self/smaps_rollup");
+    read_file("/proc/self/smaps_rollup", false);
     require(contains(contents, "Pss:"), "PSS rollup");
-    read_file("/proc/thread-self/status");
+    read_file("/proc/thread-self/status", false);
     require(contains(contents, "Threads:"), "thread-self status");
     long tasks = call(__NR_open, (long)"/proc/self/task", 0, 0, 0, 0, 0);
     require(tasks >= 0, "task directory");
-    require(call(__NR_getdents64, tasks, (long)contents, sizeof(contents), 0, 0, 0) > 0,
+    require(call(__NR_getdents64, tasks, (long)contents, (long)contents_capacity, 0, 0, 0) > 0,
             "task entries");
     call(__NR_close, tasks, 0, 0, 0, 0, 0);
-    size_t bytes = read_file("/proc/self/auxv");
+    size_t bytes = read_file("/proc/self/auxv", true);
     require(bytes && !(bytes % 16), "binary auxv size");
     int pages = 0, end = 0;
     for (size_t at = 0; at + 16 <= bytes; at += 16) {
@@ -293,7 +317,7 @@ __attribute__((used, noreturn)) static void probe_main(void)
     call(__NR_close, fd, 0, 0, 0, 0, 0);
     char path[64];
     descriptor_path(path, "/proc/self/fdinfo/", (unsigned)alias);
-    read_file(path);
+    read_file(path, false);
     require(contains(contents, "pos:") && contains(contents, "flags:"), "fdinfo alias");
     call(__NR_close, alias, 0, 0, 0, 0, 0);
     long socket = call(__NR_socket, 2, 2 | 0x800, 0, 0, 0, 0);
@@ -307,10 +331,10 @@ __attribute__((used, noreturn)) static void probe_main(void)
     require(call(__NR_bind, socket, (long)&address, sizeof(address), 0, 0, 0) == 0, "UDP bind");
     require(call(__NR_sendto, socket, (long)"hello", 5, 0, (long)&address, sizeof(address)) == 5,
             "UDP local send");
-    read_file("/proc/net/udp");
+    read_file("/proc/net/udp", false);
     require(udp_has_data(contents), "UDP live queue");
     descriptor_path(path, "/proc/self/fdinfo/", (unsigned)socket);
-    read_file(path);
+    read_file(path, false);
     require(contains(contents, "ino:"), "socket inode");
     call(__NR_close, socket, 0, 0, 0, 0, 0);
     require(create_thread(thread_stack + sizeof(thread_stack)) > 0, "clone thread");

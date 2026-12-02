@@ -355,7 +355,8 @@ endef
 $(eval $(call RELIEFNT_NATIVE_HOST_TESTS,plain,$(O)/host/tests,$(HOST_CFLAGS),))
 $(eval $(call RELIEFNT_NATIVE_HOST_TESTS,sanitised,$(O)/host/tests-sanitised,$(RELIEFNT_TEST_SANITISE) -g -O1,$(RELIEFNT_TEST_SANITISE) -g -O1))
 
-test-tools: $(RELIEFNT_TEST_HOST_BINS) $(RELIEFNT_TEST_HOST_SANITISED)
+test-tools: tools $(RELIEFNT_TEST_HOST_BINS) $(RELIEFNT_TEST_HOST_SANITISED)
+	$(Q)sh $(RELIEFNT_SRC)/tools/tests/test-fetch.sh $(O)/tools/host/manifest/reliefos-deps
 	$(Q)set -eu; for test_binary in $(RELIEFNT_TEST_HOST_BINS); do "$$test_binary"; done
 	$(Q)set -eu; for test_binary in $(RELIEFNT_TEST_HOST_SANITISED); do \
 		ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \

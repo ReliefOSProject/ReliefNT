@@ -2,6 +2,14 @@
 #include "mount_internal.h"
 #include <linux/mount.h>
 
+/** @copydoc vfs_path_access */
+int vfs_path_access(const struct vfs_path *path,const struct task *task,uint32_t access)
+{
+    if (!vfs_path_valid(path)) return -EINVAL;
+    const struct vfs_backend_ops *ops = path->mount->ops;
+    return ops->access ? ops->access(path->mount->context, path, task, access) : -EOPNOTSUPP;
+}
+
 int vfs_stat_basic(const struct storage_node *node,struct linux_stat_abi *out)
 {
     if(node->size>INT64_MAX)return -EOVERFLOW;
@@ -54,20 +62,43 @@ int vfs_path_statfs(const struct vfs_path *path,struct linux_statfs_abi *out)
     return rc;
 }
 
-int vfs_path_write(const struct vfs_path *path,uint64_t offset,const void *bytes,
-                      uint32_t length,uint32_t *written)
+/** @brief Enforce common positional write policy for path or captured I/O.
+ * @param path Borrowed actual inode; equals the capture path when provided.
+ * @param file Optional borrowed private open state, already write-authorized.
+ * @param offset Byte position. @param bytes Kernel source, nullable at zero length.
+ * @param length Byte count. @param written Actual count, cleared on failure before I/O.
+ * @return Provider status or negative validation/mount errno.
+ */
+static int vfs_write_path(const struct vfs_path *path,struct vfs_open_file *file,uint64_t offset,
+                          const void *bytes,uint32_t length,uint32_t *written)
 {
     if(!written)return -EINVAL;*written=0;
     if(!vfs_path_valid(path) || (length && !bytes))return -EINVAL;
     if(path->dentry->node.type==RELIEFOS_FS_TYPE_DIR)return -EISDIR;
     if(vfs_path_mount_flags(path)&MS_RDONLY)return -EROFS;
-    if(!path->mount->ops->write)return -EOPNOTSUPP;
-    char empty;int rc=path->mount->ops->write(path->mount->context,&path->dentry->node,offset,
-                                               bytes ? bytes : &empty,length,written);
+    const struct vfs_backend_ops *ops=path->mount->ops;
+    char empty;int rc;
+    if(file && ops->file_write)
+        rc=ops->file_write(path->mount->context,&path->dentry->node,file->state,offset,
+                           bytes ? bytes : &empty,length,written);
+    else if(ops->write)
+        rc=ops->write(path->mount->context,&path->dentry->node,offset,
+                      bytes ? bytes : &empty,length,written);
+    else return -EOPNOTSUPP;
     if(*written>length){*written=0;return -EIO;}
     if(*written && vfs_notify_event)vfs_notify_event(path,IN_MODIFY);
     return rc;
 }
+
+/** @copydoc vfs_path_write */
+int vfs_path_write(const struct vfs_path *path,uint64_t offset,const void *bytes,
+                    uint32_t length,uint32_t *written)
+{return vfs_write_path(path,NULL,offset,bytes,length,written);}
+
+/** @copydoc vfs_file_write */
+int vfs_file_write(struct vfs_open_file *file,uint64_t offset,const void *bytes,
+                   uint32_t length,uint32_t *written)
+{return vfs_write_path(file ? &file->path : NULL,file,offset,bytes,length,written);}
 
 int vfs_path_truncate(const struct vfs_path *path,uint64_t length)
 {

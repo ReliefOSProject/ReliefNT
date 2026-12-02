@@ -59,6 +59,15 @@ static int process_prepare_user(struct task *task, uint64_t address, uint64_t si
  * @brief Implement Linux get/set/prlimit ordering and process-wide limit updates.
  * Input is captured before an overlapping old-limit output is written. Linux
  * commits the update before reporting an old-limit copy fault; preserve that.
+ * RTPRIO is stored and inherited even while realtime scheduling is unavailable.
+ * Limit identifiers not implemented by this kernel return EINVAL so userspace
+ * can distinguish them from an unavailable syscall.
+ * @param number Resource-limit syscall number.
+ * @param a0 First syscall argument. @param a1 Second syscall argument.
+ * @param a2 Third syscall argument. @param a3 Fourth syscall argument.
+ * @return Zero on success, or a negative Linux errno or retry sentinel.
+ * Cross-process overrides use the target's owning user namespace.
+ * Increasing a hard limit requires CAP_SYS_RESOURCE in the initial user namespace.
  */
 static int64_t process_resource_limit(uint64_t number, uint64_t a0, uint64_t a1,
                                       uint64_t a2, uint64_t a3)
@@ -103,7 +112,7 @@ static int64_t process_resource_limit(uint64_t number, uint64_t a0, uint64_t a1,
 #endif
         target=combined && (uint32_t)a0 ? sched_find((uint32_t)a0) : caller;
     if (!target) return -LINUX_ESRCH;
-    if (combined && caller != target && !(caller->cap_effective & (1ULL << CAP_SYS_RESOURCE)) &&
+    if (combined && caller != target && !task_ns_capable(caller, target->user_ns, CAP_SYS_RESOURCE) &&
         (caller->uid != target->uid || caller->uid != target->euid || caller->uid != target->suid ||
          caller->gid != target->gid || caller->gid != target->egid || caller->gid != target->sgid))
         return -LINUX_EPERM;
@@ -124,9 +133,10 @@ static int64_t process_resource_limit(uint64_t number, uint64_t a0, uint64_t a1,
     else if (resource == LINUX_RLIMIT_CORE) stored = &limits->core;
     else if (resource == LINUX_RLIMIT_MEMLOCK) stored = &limits->memlock;
     else if (resource == LINUX_RLIMIT_FSIZE) stored = &limits->fsize;
-    else return -LINUX_ENOSYS;
+    else if (resource == LINUX_RLIMIT_RTPRIO) stored = &limits->rtprio;
+    else return -LINUX_EINVAL;
     if (setting && next.rlim_max > stored->rlim_max &&
-        !(caller->cap_effective & (1ULL << CAP_SYS_RESOURCE))) return -LINUX_EPERM;
+        !(task_initial_capabilities(caller) & (1ULL << CAP_SYS_RESOURCE))) return -LINUX_EPERM;
     if ((old_pointer || number == LINUX_SYS_GETRLIMIT) &&
         process_prepare_user(caller, old_pointer, sizeof(previous), true) ==
             KERNEL_SYSCALL_SWAP_CONTENDED) {
@@ -151,19 +161,27 @@ static int64_t process_resource_limit(uint64_t number, uint64_t a0, uint64_t a1,
     return 0;
 }
 
-/* Linux v6.12 security/commoncap.c:cap_emulate_setxuid. */
+/** @brief Commit global UIDs with namespace-root capability transitions.
+ * @param task Execution-owned caller retaining its user namespace.
+ * @param real Next global real UID. @param effective Next global effective UID.
+ * @param saved Next global saved UID.
+ * Filesystem UID follows the effective UID. securebits govern capability
+ * changes, while process-count accounting retains global real-UID identity.
+ */
 static void process_commit_uids(struct task *task, uint32_t real, uint32_t effective,
                                  uint32_t saved)
 {
     uint64_t permitted = task->cap_permitted;
     uint64_t caps = task->cap_effective;
+    uint32_t root = user_namespace_id_to_kernel(task->user_ns, false, 0);
     if (!(task->securebits & SECBIT_NO_SETUID_FIXUP)) {
-        if ((!task->uid || !task->euid || !task->suid) && real && effective && saved) {
+        if ((task->uid == root || task->euid == root || task->suid == root) &&
+            real != root && effective != root && saved != root) {
             if (!(task->securebits & SECBIT_KEEP_CAPS)) permitted = caps = 0;
             task->cap_ambient = 0;
         }
-        if (!task->euid && effective) caps = 0;
-        if (task->euid && !effective) caps = permitted;
+        if (task->euid == root && effective != root) caps = 0;
+        if (task->euid != root && effective == root) caps = permitted;
     }
     if (task->uid != real)
         task->nproc_exceeded = real && sched_user_task_count(real) > sched_task_limits(task)->nproc.rlim_cur;
@@ -175,6 +193,11 @@ static void process_commit_uids(struct task *task, uint32_t real, uint32_t effec
     task->cap_effective = caps;
 }
 
+/** @brief Commit validated global GIDs and reset filesystem GID.
+ * @param task Execution-owned caller. @param real Next global real GID.
+ * @param effective Next global effective GID. @param saved Next global saved GID.
+ * Credential preparation clears dumpability and parent-death signals as needed.
+ */
 static void process_commit_gids(struct task *task, uint32_t real, uint32_t effective,
                                  uint32_t saved)
 {
@@ -338,6 +361,7 @@ int64_t syscall_linux_signal(uint64_t number, uint64_t signal_number,
  * @param arg5 Selector-specific value; reserved for uname selection.
  * @return Operation result or negative errno. Uname selection needs no
  * capability and affects only this task and subsequently created descendants.
+ * Child subreaper selection is unprivileged and shared by the thread group.
  */
 int64_t syscall_process_prctl(uint64_t option, uint64_t arg2, uint64_t arg3,
                               uint64_t arg4, uint64_t arg5)
@@ -387,6 +411,23 @@ int64_t syscall_process_prctl(uint64_t option, uint64_t arg2, uint64_t arg3,
         if (arg2 > 1) return -RELIEFOS_EINVAL;
         sched_task_mm(task)->nondumpable = !arg2;
         return 0;
+    case LINUX_PR_SET_CHILD_SUBREAPER:
+    case LINUX_PR_GET_CHILD_SUBREAPER: {
+        /* Execution ownership pins this process's group leader, even if its
+         * own thread has exited; adoption can sample the flag under scheduler_lock. */
+        struct task *leader = sched_find(sched_task_tgid(task));
+        if (!leader) return -LINUX_ESRCH;
+        if ((uint32_t)option == LINUX_PR_SET_CHILD_SUBREAPER) {
+            __atomic_store_n(&leader->child_subreaper, arg2 != 0, __ATOMIC_RELAXED);
+            return 0;
+        }
+        int prep = process_prepare_user(task, arg2, sizeof(int), true);
+        if (prep) return prep;
+        if (!user_range_writable(arg2, sizeof(int))) return -LINUX_EFAULT;
+        int active = __atomic_load_n(&leader->child_subreaper, __ATOMIC_RELAXED);
+        __builtin_memcpy((void *)(uintptr_t)arg2, &active, sizeof(active));
+        return 0;
+    }
     case LINUX_PR_SET_NO_NEW_PRIVS:
         if (arg2 != 1 || arg3 || arg4 || arg5) return -RELIEFOS_EINVAL;
         task->no_new_privs = true;
@@ -448,6 +489,7 @@ int64_t syscall_process_prctl(uint64_t option, uint64_t arg2, uint64_t arg3,
     }
 }
 
+/** @copydoc syscall_process_control */
 int64_t syscall_process_control(uint64_t number, uint64_t a0,
                                        uint64_t a1, uint64_t a2, uint64_t a3)
 {
@@ -574,23 +616,23 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
     (void)a3;
     if (number == LINUX_SYS_GETUID) {
         struct task *task = sched_current_task();
-        return task ? (int64_t)task->uid : 0;
+        return task ? user_namespace_id_from_kernel_munged(task->user_ns, false, task->uid) : 0;
     }
     if (number == LINUX_SYS_GETEUID) {
         struct task *task = sched_current_task();
-        return task ? (int64_t)task->euid : 0;
+        return task ? user_namespace_id_from_kernel_munged(task->user_ns, false, task->euid) : 0;
     }
     if (number == LINUX_SYS_GETGID) {
         struct task *task = sched_current_task();
-        return task ? (int64_t)task->gid : 0;
+        return task ? user_namespace_id_from_kernel_munged(task->user_ns, true, task->gid) : 0;
     }
     if (number == LINUX_SYS_GETEGID) {
         struct task *task = sched_current_task();
-        return task ? (int64_t)task->egid : 0;
+        return task ? user_namespace_id_from_kernel_munged(task->user_ns, true, task->egid) : 0;
     }
     if (number == LINUX_SYS_SETUID) {
         struct task *task = sched_current_task();
-        uint32_t target = (uint32_t)a0;
+        uint32_t target = user_namespace_id_to_kernel(task ? task->user_ns : NULL, false, (uint32_t)a0);
         if (target == UINT32_MAX) return -RELIEFOS_EINVAL;
         if (!task) return -RELIEFOS_EPERM;
         bool privileged = (task->cap_effective & (1ULL << CAP_SETUID)) != 0;
@@ -601,7 +643,7 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
     }
     if (number == LINUX_SYS_SETGID) {
         struct task *task = sched_current_task();
-        uint32_t target = (uint32_t)a0;
+        uint32_t target = user_namespace_id_to_kernel(task ? task->user_ns : NULL, true, (uint32_t)a0);
         if (target == UINT32_MAX) return -RELIEFOS_EINVAL;
         if (!task) return -RELIEFOS_EPERM;
         bool privileged = (task->cap_effective & (1ULL << CAP_SETGID)) != 0;
@@ -629,6 +671,9 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
             values[1] = task->egid;
             values[2] = task->sgid;
         }
+        for (unsigned i = 0; i < 3; ++i)
+            values[i] = user_namespace_id_from_kernel_munged(task->user_ns,
+                number == LINUX_SYS_GETRESGID, values[i]);
         __builtin_memcpy((void *)(uintptr_t)a0, &values[0], sizeof(values[0]));
         __builtin_memcpy((void *)(uintptr_t)a1, &values[1], sizeof(values[1]));
         __builtin_memcpy((void *)(uintptr_t)a2, &values[2], sizeof(values[2]));
@@ -636,10 +681,13 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
     }
     if (number == LINUX_SYS_SETREUID || number == LINUX_SYS_SETREGID) {
         struct task *task = sched_current_task();
-        uint32_t real = (uint32_t)a0;
-        uint32_t effective = (uint32_t)a1;
         uint32_t current_real, current_effective, saved;
         if (!task) return -LINUX_ESRCH;
+        bool group = number == LINUX_SYS_SETREGID;
+        uint32_t real = user_namespace_id_to_kernel(task->user_ns, group, (uint32_t)a0);
+        uint32_t effective = user_namespace_id_to_kernel(task->user_ns, group, (uint32_t)a1);
+        if (((uint32_t)a0 != UINT32_MAX && real == UINT32_MAX) ||
+            ((uint32_t)a1 != UINT32_MAX && effective == UINT32_MAX)) return -LINUX_EINVAL;
         if (number == LINUX_SYS_SETREUID) {
             current_real = task->uid;
             current_effective = task->euid;
@@ -671,6 +719,12 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
         uint32_t values[3] = {(uint32_t)a0, (uint32_t)a1, (uint32_t)a2};
         uint32_t current[3];
         if (!task) return -LINUX_ESRCH;
+        for (unsigned i = 0; i < 3; ++i) {
+            uint32_t requested = values[i];
+            values[i] = user_namespace_id_to_kernel(task->user_ns,
+                number == LINUX_SYS_SETRESGID, requested);
+            if (requested != UINT32_MAX && values[i] == UINT32_MAX) return -LINUX_EINVAL;
+        }
         if (number == LINUX_SYS_SETRESUID) {
             current[0] = task->uid; current[1] = task->euid; current[2] = task->suid;
         } else {
@@ -697,9 +751,10 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
     }
     if (number == LINUX_SYS_SETFSUID || number == LINUX_SYS_SETFSGID) {
         struct task *task = sched_current_task();
-        uint32_t requested = (uint32_t)a0;
         uint32_t old;
         if (!task) return -LINUX_ESRCH;
+        uint32_t requested = user_namespace_id_to_kernel(task->user_ns,
+            number == LINUX_SYS_SETFSGID, (uint32_t)a0);
         if (number == LINUX_SYS_SETFSUID) {
             old = task->fsuid;
             if (requested != UINT32_MAX && ((task->cap_effective & (1ULL << CAP_SETUID)) || requested == task->uid ||
@@ -711,8 +766,9 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
                     (1ULL << CAP_FOWNER) | (1ULL << CAP_FSETID) |
                     (1ULL << CAP_MAC_OVERRIDE) | (1ULL << CAP_LINUX_IMMUTABLE);
                 if (!(task->securebits & SECBIT_NO_SETUID_FIXUP)) {
-                    if (!old && requested) task->cap_effective &= ~fs_caps;
-                    if (old && !requested) task->cap_effective |= task->cap_permitted & fs_caps;
+                    uint32_t root = user_namespace_id_to_kernel(task->user_ns, false, 0);
+                    if (old == root && requested != root) task->cap_effective &= ~fs_caps;
+                    if (old != root && requested == root) task->cap_effective |= task->cap_permitted & fs_caps;
                 }
                 task->fsuid = requested;
             }
@@ -725,7 +781,8 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
                 task->fsgid = requested;
             }
         }
-        return old;
+        return user_namespace_id_from_kernel_munged(task->user_ns,
+            number == LINUX_SYS_SETFSGID, old);
     }
     if (number == LINUX_SYS_SCHED_GET_PRIORITY_MAX ||
         number == LINUX_SYS_SCHED_GET_PRIORITY_MIN) {
@@ -877,7 +934,8 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
         struct task *task = sched_current_task();
         char captured[RELIEFOS_UTSNAME_LEN] = {0};
         int32_t length = (int32_t)a1; /* native syscall takes int, not size_t */
-        if (!task || !(task->cap_effective & (1ULL << CAP_SYS_ADMIN))) return -RELIEFOS_EPERM;
+        if (!task || !task_ns_capable(task, task->uts_ns ? task->uts_ns->user_ns : NULL,
+                                      CAP_SYS_ADMIN)) return -RELIEFOS_EPERM;
         if (length < 0 || length >= (int32_t)RELIEFOS_UTSNAME_LEN) return -RELIEFOS_EINVAL;
         if (length) { int prep=process_prepare_user(task,a0,(uint32_t)length,false);if(prep)return prep; }
         if (length && !user_range_ok(a0, (uint32_t)length)) return -RELIEFOS_EFAULT;
@@ -951,7 +1009,7 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
     }
     if (number == LINUX_SYS_SETTIMEOFDAY) {
         struct task *task = sched_current_task();
-        if (!task || !(task->cap_effective & (1ULL << CAP_SYS_TIME))) return -RELIEFOS_EPERM;
+        if (!task || !(task_initial_capabilities(task) & (1ULL << CAP_SYS_TIME))) return -RELIEFOS_EPERM;
         if (a0) { int prep=process_prepare_user(task,a0,16,false);if(prep)return prep; }
         if (!a0 || !user_range_ok(a0, 16u)) return -RELIEFOS_EFAULT;
         int64_t sec = ((const int64_t *)(uintptr_t)a0)[0], usec = ((const int64_t *)(uintptr_t)a0)[1];
@@ -963,7 +1021,7 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
     if (number == LINUX_SYS_CLOCK_SETTIME) {
         struct task *task = sched_current_task();
         struct linux_timespec value;
-        if (!task || !(task->cap_effective & (1ULL << CAP_SYS_TIME))) return -RELIEFOS_EPERM;
+        if (!task || !(task_initial_capabilities(task) & (1ULL << CAP_SYS_TIME))) return -RELIEFOS_EPERM;
         if ((int32_t)a0 != LINUX_CLOCK_REALTIME) return -RELIEFOS_EINVAL;
         if (a1) { int prep=process_prepare_user(task,a1,sizeof(value),false);if(prep)return prep; }
         if (!a1 || !user_range_ok(a1, sizeof(value))) return -RELIEFOS_EFAULT;
@@ -1075,7 +1133,7 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
     }
     if (number == LINUX_SYS_REBOOT) {
         struct task *task = sched_current_task();
-        if (!task || !(task->cap_effective & (1ULL << CAP_SYS_BOOT))) return -RELIEFOS_EPERM;
+        if (!task || !(task_initial_capabilities(task) & (1ULL << CAP_SYS_BOOT))) return -RELIEFOS_EPERM;
         /* Linux reboot(int magic1, int magic2, unsigned int cmd, void *arg). */
         uint32_t magic1 = (uint32_t)a0;
         uint32_t magic2 = (uint32_t)a1;
@@ -1132,12 +1190,13 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
             (number == LINUX_SYS_TGKILL && sched_task_tgid(target) != (uint32_t)a0))
             return -LINUX_ESRCH;
         if (!sender || (sched_task_tgid(sender) != sched_task_tgid(target) &&
-            !(sender->cap_effective & (1ULL << CAP_KILL)) && sender->uid != target->uid &&
+            !task_ns_capable(sender, target->user_ns, CAP_KILL) && sender->uid != target->uid &&
             sender->uid != target->suid && sender->euid != target->uid &&
             sender->euid != target->suid && !(sig == 18 && sender->process_session == target->process_session)))
             return -RELIEFOS_EPERM;
         struct linux_siginfo info = {.signo = sig, .code = LINUX_SI_TKILL,
-            .fields.sender = {.pid = (int32_t)sched_task_tgid(sender), .uid = sender->uid}};
+            .fields.sender = {.pid = (int32_t)sched_task_tgid(sender),
+                .uid = user_namespace_id_from_kernel_munged(target->user_ns, false, sender->uid)}};
         return kernel_signal_queue_task_info(target, sig, &info);
     }
     if (number == LINUX_SYS_KILL) {
@@ -1161,12 +1220,13 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
         if (!target || target->kind != TASK_KIND_USER || sched_task_tgid(target) != (uint32_t)requested_pid)
             return -LINUX_ESRCH;
         if (sched_task_tgid(current) != sched_task_tgid(target) &&
-            !(current->cap_effective & (1ULL << CAP_KILL)) &&
+            !task_ns_capable(current, target->user_ns, CAP_KILL) &&
             current->uid != target->uid && current->uid != target->suid &&
             current->euid != target->uid && current->euid != target->suid &&
             !(signal_number == 18 && current->process_session == target->process_session)) return -RELIEFOS_EPERM;
         struct linux_siginfo info = {.signo = signal_number, .code = LINUX_SI_USER,
-            .fields.sender = {.pid = (int32_t)sched_task_tgid(current), .uid = current->uid}};
+            .fields.sender = {.pid = (int32_t)sched_task_tgid(current),
+                .uid = user_namespace_id_from_kernel_munged(target->user_ns, false, current->uid)}};
         return sched_signal_user_process_info((uint32_t)requested_pid, signal_number, &info);
     }
     if (number == RELIEFOS_SYS_NICE) {
@@ -1202,7 +1262,7 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
              * a renice child to lower its same-owner parent's priority; PID
              * inequality alone is not a privilege boundary. RLIMIT_NICE is
              * currently unsupported, so raising requires CAP_SYS_NICE. */
-            bool privileged = (current->cap_effective & (1ULL << CAP_SYS_NICE)) != 0;
+            bool privileged = task_ns_capable(current, selected->user_ns, CAP_SYS_NICE);
             if (!privileged && current->euid != selected->uid &&
                 current->euid != selected->euid) return -LINUX_EPERM;
             if (!privileged && requested < selected->priority) return -LINUX_EACCES;

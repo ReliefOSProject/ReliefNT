@@ -167,9 +167,51 @@ static void long_link_payload(void)
     tmpfs_destroy(fs);
     puts("PASS tmpfs Linux PATH_MAX symlink payload, exact readlink and failure quota rollback");
 }
+/** @brief Exercise Linux NAME_MAX, including package download suffixes. */
+static void long_component(void)
+{
+    struct tmpfs_super *fs;
+    struct storage_node root, file, found;
+    struct linux_statfs_abi space;
+    char path[LINUX_NAME_MAX + 3];
+    path[0] = '/';
+    memset(path + 1, 'a', LINUX_NAME_MAX);
+    path[LINUX_NAME_MAX + 1] = '\0';
+    assert(!tmpfs_new(9, 0, "", 0, 0, &fs));
+    assert(!tmpfs_lookup(fs, "/", &root));
+    assert(!tmpfs_create(fs, path, LINUX_S_IFREG | 0600, NULL, &file));
+    assert(!tmpfs_lookup_child(fs, root.first_cluster, path + 1, &found));
+    assert(found.first_cluster == file.first_cluster);
+    char name[LINUX_NAME_MAX + 1];
+    uint64_t cursor = 2;
+    assert(tmpfs_readdir_name(fs, root.first_cluster, &cursor, name, LINUX_NAME_MAX, 0) == -36);
+    assert(cursor == 2);
+    assert(tmpfs_readdir_name(fs, root.first_cluster, &cursor, name, sizeof(name), 0) == 1);
+    assert(!strcmp(name, path + 1));
+    assert(!tmpfs_readdir_name(fs, root.first_cluster, &cursor, name, sizeof(name), 0));
+    tmpfs_statfs(fs, &space);
+    assert(space.f_namelen == LINUX_NAME_MAX);
+    path[LINUX_NAME_MAX + 1] = 'b';
+    path[LINUX_NAME_MAX + 2] = '\0';
+    assert(tmpfs_create(fs, path, LINUX_S_IFREG | 0600, NULL, NULL) == -36);
+    assert(tmpfs_rename_child(fs, root.first_cluster, path + 1, root.first_cluster, "short") == -36);
+    path[LINUX_NAME_MAX + 1] = '\0';
+    assert(!tmpfs_rename(fs, path, "/short"));
+    assert(!tmpfs_link(fs, "/short", path));
+    struct reliefos_dir_entry legacy;
+    cursor = 2;
+    assert(tmpfs_readdir(fs, root.first_cluster, &cursor, &legacy) == 1);
+    assert(!strcmp(legacy.name, "short"));
+    assert(!tmpfs_readdir(fs, root.first_cluster, &cursor, &legacy));
+    assert(!tmpfs_unlink(fs, path, false));
+    assert(!tmpfs_unlink(fs, "/short", false));
+    tmpfs_destroy(fs);
+    puts("PASS tmpfs Linux NAME_MAX component and exact mutation boundary");
+}
 int main(void)
 {
     long_link_payload();
+    long_component();
     real_preallocation();
     retained_directory_mutations();
     struct tmpfs_super *fs = NULL;

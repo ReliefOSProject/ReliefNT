@@ -1,5 +1,14 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Unreached host-fixture dependencies trap if invoked. */
+#include <reliefnt/types.h>
+
+struct net_namespace;
+/** @brief Trap if the block-only fixture reaches PTY number lookup. */
+__attribute__((noreturn)) uint32_t pty_number(uint32_t pty_id)
+{
+    (void)pty_id;
+    __builtin_trap();
+}
 /** @brief Trap if the block-only fixture reaches pipe byte accounting. */
 __attribute__((noreturn)) void task_pipe_available(void) { __builtin_trap(); }
 /** @brief Trap if the block-only fixture reaches network interface control. */
@@ -7,7 +16,14 @@ __attribute__((noreturn)) void net_interface_ioctl(void) { __builtin_trap(); }
 /** @brief Trap if the block-only fixture reaches Internet socket family lookup. */
 __attribute__((noreturn)) void task_inet_family(void) { __builtin_trap(); }
 /** @brief Trap if the block-only fixture reaches IPv6 interface control. */
-__attribute__((noreturn)) void net_ipv6_interface_ioctl(void) { __builtin_trap(); }
+__attribute__((noreturn)) int net_ipv6_interface_ioctl(struct net_namespace *ns,
+                                                       uint32_t request, uint64_t address)
+{
+    (void)ns;
+    (void)request;
+    (void)address;
+    __builtin_trap();
+}
 /** @brief Trap if the size-only fixture reaches registered block geometry. */
 __attribute__((noreturn)) void block_device_info(void) { __builtin_trap(); }
 /** @brief Trap if the size-only fixture reaches block sequence querying. */

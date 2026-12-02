@@ -30,6 +30,7 @@ class Initramfs(unittest.TestCase):
                 "tools/tests/initramfs_test.c", "fs/initramfs/archive.c", "fs/initramfs/unpack.c",
                 "fs/initramfs/view.c", "fs/initramfs/records.c", "fs/tmpfs/core.c", "mm/physical/proc.c",
                 "fs/vfs/mount_tree.c", "fs/vfs/lookup_cache.c", "fs/vfs/path.c", "fs/vfs/dentry.c",
+                "kernel/sched/user_namespace.c",
                 "-o", str(binary)], cwd=ROOT, check=True)
             subprocess.run([str(binary), str(archive)], check=True, timeout=30)
 

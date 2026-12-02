@@ -13,6 +13,25 @@ struct trap_frame;
 struct task_lookup_path;
 struct storage_inode_ref;
 
+/** @brief Unshare filesystem state through either Linux syscall dispatcher.
+ * @param task Current execution-owned task, required.
+ * @param flags Full native unsigned long flag word, without truncation.
+ * @return Zero, EINVAL for unsupported flags, EPERM without effective
+ * CAP_SYS_ADMIN for CLONE_NEWNS, or the original snapshot error.
+ * Mount graph creation requires authority in the initial user namespace.
+ */
+int64_t syscall_unshare(struct task *task, uint64_t flags);
+
+/** @brief Join the mount namespace pinned by a normal nsfs descriptor.
+ * @param task Live caller under exclusive kernel execution ownership.
+ * @param fd Native descriptor number, already reduced to 32 bits.
+ * @param type Zero or CLONE_NEWNS, already reduced to 32 bits.
+ * @return Zero, EBADF for an invalid/O_PATH FD, EINVAL for an unsupported
+ * type, FD or shared filesystem state, or EPERM for missing capabilities.
+ * Mount graph entry checks capabilities in the initial user namespace.
+ */
+int64_t syscall_setns(struct task *task, int32_t fd, uint32_t type);
+
 /* Entry-private marker for a retryable mmap file-metadata operation. */
 #define KERNEL_MMAP_FILE_IO_RETRY (-4098LL)
 /* A competing task owns storage; no swap I/O was queued or accepted. */
@@ -43,7 +62,7 @@ bool syscall_resume_parked(struct task *task);
  * @param task Current task under sole outer execution ownership.
  * @param frame Original syscall registers, borrowed only for this call.
  * @return Zero to retry, a blocked marker, or terminal ENOMEM. The scoped
- * root/cwd references remain owned through waits and cancellation.
+ * graph and root/cwd references remain owned through waits and cancellation.
  */
 int64_t syscall_open_path_reclaim(struct task *task, const struct trap_frame *frame);
 /** @brief Reclaim before a scalar regular read's unsubmitted output slice.
@@ -105,7 +124,7 @@ int task_transfer_prepare_interrupt(struct task *task);
  * @param task Current task under execution ownership, nullable.
  * @param frame Borrowed current syscall registers, required with a task.
  * Matching number/arguments reset the operand cursor while retaining copied
- * names and exact root/dirfd objects. A different call retires former operands.
+ * names, the graph and exact root/dirfd objects. A different call retires them.
  * Non-path calls allocate/pin nothing. No scheduler/module lock may span final
  * retirement callbacks; this function performs no new filesystem I/O.
  */
@@ -163,7 +182,7 @@ _Static_assert(METADATA_RESULT_STATFS < SOCKET_BATCH_META_KIND &&
  * @param state Owned private scope, nullable; no stale MM pointer is followed.
  */
 void task_process_vm_scope_release(void *state);
-/** @brief Retire all copied lookup inputs and held directory objects once.
+/** @brief Retire copied lookup inputs, held paths and the graph once.
  * @param task Owner under execution ownership, nullable; empty scopes are cheap.
  * Detaches state before releasing references, so signals, changed calls, exit
  * and final syscall return share one cleanup. Final backend puts may perform
@@ -171,7 +190,7 @@ void task_process_vm_scope_release(void *state);
  */
 void task_lookup_scope_cancel(struct task *task);
 /** @brief Resolve a kernel-owned at-path using actual task root/cwd/OFD objects.
- * @param ns Shared live namespace under execution ownership.
+ * @param ns Initial live namespace under execution ownership; retained by a scope.
  * @param task Borrowed current task with initialized root/cwd references.
  * @param dirfd Linux descriptor or AT_FDCWD, ignored for absolute input.
  * @param raw Borrowed NUL-terminated kernel input, bounded by VFS_PATH_MAX.
@@ -184,8 +203,8 @@ void task_lookup_scope_cancel(struct task *task);
  * the unresolved component and trailing-slash state.
  * @return Zero or negative errno with no references transferred on error.
  * Directory search checks run before consuming components, including dot-dot.
- * An active syscall scope owns an independent input/root/dirfd snapshot across
- * EAGAIN, retiring it through task_release_syscall_file on final return/cancel.
+ * An active syscall scope owns the graph and a snapshot of the input, root and
+ * starting path across EAGAIN; final return or cancellation releases them.
  * No pathname display cache or global text-prefix routing participates.
  */
 int resolve_kernel_object_at_flags(struct vfs_namespace *ns,struct task *task,int32_t dirfd,
@@ -281,9 +300,11 @@ int task_file_reference(struct task_file *destination, struct task_file *source)
 struct task_file *task_file_get(struct task_file *source);
 
 /** @brief Bind an authorized held path to the canonical open-file description.
- * @param file Live descriptor or canonical OFD under execution ownership.
+ * @param file Live descriptor or canonical OFD under execution ownership,
+ * without an active attachment writer charge.
  * @param path Borrowed path; NULL clears the previous binding.
- * Takes the new reference before dropping the old one, without allocation.
+ * Ignores descriptions with an active writer charge. Otherwise takes the
+ * new reference before dropping the old one, without allocation.
  * Dup/fork/in-flight/VMA references share this one OFD-owned mount lifetime;
  * final close releases it after file/device callbacks. No graph lock is held.
  */
@@ -304,6 +325,18 @@ void task_file_put(struct task_file *description);
 struct task_file *task_file_for_io(struct task *task, int fd);
 
 #include <reliefnt/sched.h>
+
+/** @brief Borrow the graph for current or resumed syscall pathname operations.
+ * @param task Execution-owned caller, or NULL.
+ * @return The retained scope graph, or the caller's filesystem graph before
+ * its first captured operand. A caller that cancels the scope must first pin
+ * the graph if it still needs it. No I/O or reference transfer occurs here.
+ */
+static inline struct vfs_namespace *task_lookup_namespace(const struct task *task)
+{
+    if(task && task->lookup_scope.ns)return task->lookup_scope.ns;
+    return sched_task_namespace(task);
+}
 
 /**
  * @brief Transfer regular-file or genuine block-node data, retaining progress across retries.
@@ -466,6 +499,14 @@ int storage_errno(int ret);
  * @return Descriptor, negative errno, or KERNEL_SYSCALL_BLOCKED for an interruptible wait.
  */
 int task_fifo_open(struct task *task, const struct storage_node *node, uint32_t flags, const char *path);
+/** @brief Open an authorized anonymous pipe through its retained VFS identity.
+ * @param task Current descriptor owner under execution ownership.
+ * @param path Held anonymous-pipe inode, already access checked by the caller.
+ * @param flags Linux open flags, excluding O_PATH.
+ * @return New descriptor or negative errno. No FIFO partner rendezvous occurs.
+ * A metadata-only retained inode can start a new, empty pipe after last close.
+ */
+int task_pipe_open(struct task *task, const struct vfs_path *path, uint32_t flags);
 /**
  * @brief Cancel an unpublished FIFO endpoint on signal, exit or failed open.
  * @param task Task whose pending FIFO open should be released; may be NULL.
@@ -579,11 +620,17 @@ short task_socket_poll(const struct task_file *file, short events);
  */
 uint64_t task_socket_event_generation(const struct task_file *file);
 /**
+ * @brief Snapshot peer send-buffer retirement or space recovery for UNIX stream edges.
+ * @param file Retained socket open file description, or NULL.
+ * @return Monotonic transmit wake generation, or zero for other sockets.
+ */
+uint64_t task_socket_write_generation(const struct task_file *file);
+/**
  * @brief Handle Unix socket ioctls with native usercopy and error semantics.
  * @param file Retained Unix socket open file description.
- * @param request Linux ioctl number.
- * @param address User result pointer.
- * @return Zero or a negative Linux errno.
+ * @param request FIONREAD, stream SIOCOUTQ (TIOCOUTQ), or FIONBIO.
+ * @param address User pointer to the 32-bit output or input flag.
+ * @return Zero, a negative Linux errno, or a private usercopy retry status.
  */
 int task_socket_ioctl(struct task_file *file, uint64_t request, uint64_t address);
 int64_t syscall_socket_dispatch(uint64_t number, uint64_t a0, uint64_t a1,
@@ -739,14 +786,30 @@ void task_pty_release_entry(struct task_pty_fd *entry);
 int task_pty_export_fd(struct task *task, int fd, struct task_pty_fd *out);
 int task_pty_import_fd(struct task *task, const struct task_pty_fd *source, uint32_t flags);
 void clear_task_file(struct task_file *file);
+/** @brief Query/update POSIX or OFD byte-range locks using the syscall OFD pin.
+ * @param fd Signed descriptor number. @param command F_*LK or F_OFD_*LK command.
+ * @param pointer User native flock input/output, with l_pid=0 for OFD requests.
+ * @return Zero, blocking retry token or negative errno, under execution ownership. */
 int64_t syscall_record_lock(int fd, uint32_t command, uint64_t pointer);
+/** @brief Release a descriptor table's POSIX locks for the closing inode.
+ * @param task Execution-owned table owner, nullable.
+ * @param descriptor Borrowed closing descriptor/OFD, nullable. Wakes waiters. */
 void syscall_record_locks_close(struct task *task, struct task_file *descriptor);
+/** @brief Release OFD locks at final description close and wake waiters.
+ * @param file Retiring canonical OFD, nullable, under execution ownership. */
+void syscall_record_locks_release(struct task_file *file);
+/** @brief Cancel a task's pending byte-range lock request.
+ * @param task Execution-owned task, nullable. Does not release held locks. */
 void syscall_record_lock_cancel(struct task *task);
 
-/** @brief Execute a native realtime clock discipline request. */
+/** @brief Execute a native realtime clock discipline request.
+ * Clock adjustments require initial user namespace CAP_SYS_TIME.
+ */
 int64_t syscall_adjtimex(int32_t clock, uint64_t address);
 
-/** @brief Check CAP_SYS_MODULE and execute a native driver control request. */
+/** @brief Check CAP_SYS_MODULE and execute a native driver control request.
+ * Check CAP_SYS_MODULE in the initial user namespace.
+ */
 int64_t syscall_driver_control(uint32_t request, uint64_t address);
 
 /** @brief Execute authorized module operations with copied userspace inputs.
@@ -755,6 +818,7 @@ int64_t syscall_driver_control(uint32_t request, uint64_t address);
  * @param a1 Image length, delete flags or parameters user address.
  * @param a2 Parameters user address or finit flags.
  * @return Linux result/negative errno; execution transaction held by caller.
+ * Uses CAP_SYS_MODULE in the initial user namespace.
  */
 int64_t syscall_modules(uint64_t number,uint64_t a0,uint64_t a1,uint64_t a2);
 
@@ -763,6 +827,7 @@ int64_t syscall_modules(uint64_t number,uint64_t a0,uint64_t a1,uint64_t a2);
  * @param flags Linux finit flags in the low 32 bits.
  * @return Zero or Linux errno, including ENOSYS before task lookup when disabled.
  * Task context under execution ownership; no usercopy, I/O or ref transfer.
+ * Uses CAP_SYS_MODULE in the initial user namespace.
  */
 int syscall_module_file_prepare(uint64_t fd,uint64_t flags);
 

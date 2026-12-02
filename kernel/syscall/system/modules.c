@@ -188,6 +188,7 @@ static int module_copy_arguments(struct task *task,uint64_t address,char **out,v
  * @param flags Linux finit_module flags, consumed as unsigned 32 bits.
  * @return Zero or Linux errno. Task/execution context, no usercopy, I/O or
  * reference transfer. The caller retains the transaction through OFD pinning.
+ * The caller must hold CAP_SYS_MODULE in the initial user namespace.
  */
 int syscall_module_file_prepare(uint64_t fd,uint64_t flags)
 {
@@ -195,7 +196,7 @@ int syscall_module_file_prepare(uint64_t fd,uint64_t flags)
     (void)fd;(void)flags;return -ENOSYS;
 #else
     struct task *task=sched_current_task();
-    if(!task || !(task->cap_effective&(1ULL<<CAP_SYS_MODULE))) return -EPERM;
+    if(!task || !(task_initial_capabilities(task)&(1ULL<<CAP_SYS_MODULE))) return -EPERM;
     return module_file_validate(task_file_for_io(task,(int32_t)fd),(unsigned int)flags);
 #endif
 }
@@ -208,6 +209,7 @@ int syscall_module_file_prepare(uint64_t fd,uint64_t flags)
  * @return Linux result/errno or private MODULE_FILE_IO_RETRY consumed by frame
  * entry before return. Never exposes user storage to the ELF parser.
  * Task context; OFDs and image snapshots remain owned through every failure path.
+ * The caller must hold CAP_SYS_MODULE in the initial user namespace.
  */
 int64_t syscall_modules(uint64_t number,uint64_t a0,uint64_t a1,uint64_t a2)
 {
@@ -218,7 +220,7 @@ int64_t syscall_modules(uint64_t number,uint64_t a0,uint64_t a1,uint64_t a2)
     if(number==LINUX_SYS_DELETE_MODULE) return -ENOSYS;
 #endif
     struct task *task=sched_current_task();
-    if(!task || !(task->cap_effective&(1ULL<<CAP_SYS_MODULE))) return -EPERM;
+    if(!task || !(task_initial_capabilities(task)&(1ULL<<CAP_SYS_MODULE))) return -EPERM;
     if(number==LINUX_SYS_DELETE_MODULE) {
 #ifdef CONFIG_SWAP
         char *name=NULL;void *allocation=NULL;

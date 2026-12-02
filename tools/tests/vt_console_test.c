@@ -230,19 +230,19 @@ int main(void)
     assert(full_clear_count == boot_clear_count);
     assert(vt_text[0].length == boot_history_length + 5u);
     assert(memcmp(vt_text[0].bytes + boot_history_length, "init\n", 5) == 0);
-    static const char openrc_output[] = "\033[1;32mOpenRC\033[0m starting\r\n";
-    size_t before_openrc = vt_text[0].length;
-    uint32_t before_openrc_present = text_present_count;
-    console_vt_write(1, openrc_output, sizeof(openrc_output) - 1u);
+    static const char init_output[] = "\033[1;32msystemd\033[0m starting\r\n";
+    size_t before_init = vt_text[0].length;
+    uint32_t before_init_present = text_present_count;
+    console_vt_write(1, init_output, sizeof(init_output) - 1u);
     size_t before_serial_log = log_len;
-    console_serial_write_len(openrc_output, sizeof(openrc_output) - 1u);
+    console_serial_write_len(init_output, sizeof(init_output) - 1u);
     assert(log_len == before_serial_log);
-    size_t startup_history_length = before_openrc + sizeof(openrc_output) - 1u;
+    size_t startup_history_length = before_init + sizeof(init_output) - 1u;
     assert(vt_text[0].length == startup_history_length);
-    assert(memcmp(vt_text[0].bytes + before_openrc, openrc_output,
-                  sizeof(openrc_output) - 1u) == 0);
-    assert(strstr(serial_output, openrc_output) != NULL);
-    assert(text_present_count == before_openrc_present + 1u);
+    assert(memcmp(vt_text[0].bytes + before_init, init_output,
+                  sizeof(init_output) - 1u) == 0);
+    assert(strstr(serial_output, init_output) != NULL);
+    assert(text_present_count == before_init_present + 1u);
     assert(fb_col == 0 && fb_console_fg_color == console_fg());
     assert(full_clear_count == boot_clear_count);
     uint32_t init_col = fb_col;
@@ -254,7 +254,7 @@ int main(void)
     console_vt_activate(1, false);
     assert(vt_text[0].length == startup_history_length);
     assert(strstr(vt_text[0].bytes, "[INFO] [reliefnt] boot ready\ninit\n") != NULL);
-    assert(strstr(vt_text[0].bytes, openrc_output) != NULL);
+    assert(strstr(vt_text[0].bytes, init_output) != NULL);
     console_vt_activate(2, false);
     assert(fb_console_tty_cursor_visible && fb_console_tty_cursor_x == 0);
     console_vt_write(2, "a", 1);
@@ -285,7 +285,7 @@ int main(void)
     assert(memcmp(before, pixels, sizeof(pixels)) == 0);
     assert(strstr(vt_text[0].bytes, graphical_output) != NULL);
     console_vt_activate(1, false);
-    assert(strstr(vt_text[0].bytes, openrc_output) != NULL);
+    assert(strstr(vt_text[0].bytes, init_output) != NULL);
     assert(strstr(vt_text[0].bytes, service_output) != NULL);
     assert(strstr(vt_text[0].bytes, graphical_output) != NULL);
     char key[8];

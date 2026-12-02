@@ -336,8 +336,6 @@ int storage_read_iso_blocks(uint64_t lba,uint32_t block_count,void *buffer)
 int storage_write_sectors(uint64_t lba, uint32_t sector_count, const void *buffer)
 {
     const uint8_t *src = (const uint8_t *)buffer;
-    /* RAM-backed installer roots are a writable live environment. Changes
-     * affect the in-memory FAT image only and disappear when it reboots. */
     /* From this point the caller may have changed filesystem metadata.  Do
      * not return EAGAIN and replay a partially completed mutation. */
     storage_begin_mutation();
@@ -479,8 +477,7 @@ int gpt_find_esp(void)
                 basic_data_candidate_found = 1;
                 basic_data_candidate_lba = entry->first_lba;
             }
-            canonical_name = storage_gpt_name_matches(entry->name, "RELIEFOS_ROOT") ||
-                             storage_gpt_name_matches(entry->name, "LEONOS4_ROOT");
+            canonical_name = storage_gpt_name_matches(entry->name, "RELIEFOS_ROOT");
             signature_ret = storage_probe_exfat_signature(entry->first_lba);
             is_exfat = signature_ret > 0;
             if (!fat32_candidate_found && storage_probe_fat32_signature(entry->first_lba) > 0) {

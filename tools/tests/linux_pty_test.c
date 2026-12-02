@@ -12,7 +12,7 @@ int console_prepare_vt(bool graphics) { (void)graphics; return 0; }
 
 static struct task owner;
 static unsigned signals;
-static unsigned blocked, awakened;
+static unsigned blocked, awakened, poll_wakes;
 void *kernel_malloc(size_t size) { return malloc(size); }
 void kernel_free(void *memory) { free(memory); }
 void kernel_spin_init(struct kernel_spinlock *lock) { lock->state = 0; }
@@ -25,7 +25,8 @@ void kernel_wait_queue_init(struct kernel_wait_queue *q) { memset(q, 0, sizeof(*
 void kernel_wait_queue_remove(struct kernel_wait_queue *q, struct task *t) { (void)q; (void)t; }
 void kernel_wait_queue_block_current(struct kernel_wait_queue *q) { (void)q; ++blocked; }
 uint32_t kernel_wait_queue_wake_all(struct kernel_wait_queue *q) { (void)q; ++awakened; return 1; }
-void kernel_poll_readiness_notify(void) { }
+/** @brief Count readiness wakeups sent by the real PTY implementation. */
+void kernel_poll_readiness_notify(void) { ++poll_wakes; }
 static unsigned descriptor_refs = 1;
 static uint8_t keyboard_caps, keyboard_num;
 uint8_t input_caps_lock_active(void) { return keyboard_caps; }
@@ -76,6 +77,35 @@ void console_log(enum console_log_level level, const char *format, ...)
     (void)level; (void)format;
 }
 void console_write_len(const char *text, size_t count) { (void)text; (void)count; }
+
+static unsigned devpts_hangups;
+/** @brief Observe the binding removal after hangup is visible.
+ * @param binding Borrowed counter retained until callback delivery.
+ */
+static void test_devpts_hangup(void *binding)
+{
+    assert(binding == &devpts_hangups);
+    ++devpts_hangups;
+}
+
+/** @brief Exercise public numbering, legacy isolation and one-shot hangup. */
+static void test_devpts_binding(void)
+{
+    pty_init();
+    descriptor_refs = 0;
+    int id = pty_create(owner.pid);
+    assert(id > 0 && pty_number(id) == (uint32_t)id);
+    assert(!pty_transfer_get(id, TASK_PTY_ENDPOINT_MASTER));
+    assert(!pty_bind_devpts(id, 0, &devpts_hangups, test_devpts_hangup));
+    assert(pty_is_devpts(id) && pty_number(id) == 0);
+    assert(pty_bind_devpts(id, 1, &devpts_hangups, test_devpts_hangup) == -LINUX_EBUSY);
+    char name[32];
+    snprintf(name, sizeof(name), "/dev/pts/%u", id);
+    assert(pty_lookup_path(name, NULL) == -LINUX_ENOENT);
+    pty_transfer_put(id, TASK_PTY_ENDPOINT_MASTER);
+    assert(devpts_hangups == 1 && !pty_is_active(id));
+    descriptor_refs = 1;
+}
 
 static void test_queue_boundaries(void)
 {
@@ -312,6 +342,14 @@ int main(void)
         assert(pty_read_input(1,response_bytes,sizeof(response_bytes))==4);
         assert(!memcmp(response_bytes,"\033[0n",4) && vt_written_len==echoed_before);
         assert(!find_session(1)->canonical_length);
+        const char cursor_reply[] = "\033[67;240R";
+        char cursor_bytes[sizeof(cursor_reply) - 1];
+        pty_vt_reply(1, cursor_reply, sizeof(cursor_reply) - 1);
+        assert(pty_read_input(1, cursor_bytes, 6) == 6);
+        for (size_t i = 6; i < sizeof(cursor_bytes); ++i)
+            assert(pty_read_input(1, cursor_bytes + i, 1) == 1);
+        assert(!memcmp(cursor_bytes, cursor_reply, sizeof(cursor_bytes)));
+        assert(pty_read_input(1, response_bytes, 1) == -LINUX_EAGAIN);
         pty_vt_reply(7,"ignored",7);
     }
     assert(pty_slave_open_allowed(id));
@@ -423,6 +461,8 @@ int main(void)
            node.first_cluster == (uint32_t)last_user_pty);
     assert(pty_lookup_path("/dev/pts/33", &node) == 0 &&
            node.first_cluster == (uint32_t)last_user_pty);
+    /* vconsole-setup selects Unicode before the console keymap is loaded. */
+    assert(pty_vt_set_keyboard_mode(1, K_UNICODE) == 0);
     pty_console_key_event(29, 1); /* Ctrl */
     pty_console_key_event(56, 1); /* Alt */
     pty_console_key_event(60, 1); /* F2 */
@@ -450,8 +490,12 @@ int main(void)
     assert(pty_vt_wait_active(2) == KERNEL_SYSCALL_BLOCKED && blocked == 1);
     unsigned before_wake = awakened;
     uint64_t generation = pty_vt_generation();
+    uint64_t foreground = pty_vt_foreground_generation();
+    unsigned before_poll_wake = poll_wakes;
     assert(pty_vt_switch(2) == 0 && awakened == before_wake + 1);
+    assert(poll_wakes == before_poll_wake + 1);
     assert(pty_vt_generation() == generation + 1);
+    assert(pty_vt_foreground_generation() == foreground + 1);
     assert(pty_vt_wait_active(2) == 0);
     assert(pty_vt_switch(1) == 0);
     assert(pty_vt_switch(0) == -22 && pty_vt_active() == 1);
@@ -466,16 +510,20 @@ int main(void)
         owner.process_group = owner.pid;
         owner.controlling_pty_id = 1;
         assert(pty_vt_set_mode(1, &controller) == 0);
+        foreground = pty_vt_foreground_generation();
         assert(pty_vt_set_graphics(1, 1) == 0);
         signals = 0;
         assert(pty_vt_switch(2) == 0);
         assert(pty_vt_active() == 1 && pty_vt_graphical_active()); /* held */
         assert(signals == 1);                                      /* relsig */
+        assert(pty_vt_foreground_generation() == foreground);
         assert(pty_vt_release_display(1, 0) == 0);                 /* refuse */
         assert(pty_vt_active() == 1 && pty_vt_graphical_active());
         assert(pty_vt_switch(2) == 0);
         assert(signals == 2);
+        assert(pty_vt_foreground_generation() == foreground);
         assert(pty_vt_release_display(1, 1) == 0);                 /* grant */
+        assert(pty_vt_foreground_generation() == foreground + 1);
         assert(pty_vt_active() == 2 && !pty_vt_graphical_active());
         assert(pty_vt_get_mode(2, &probe) == 0 && probe.mode == VT_AUTO);
         signals = 0;
@@ -556,6 +604,7 @@ int main(void)
         assert(pty_write_output(1, "h\ni", 3) == 3);
         assert(vt_written_len == 4 && !memcmp(vt_written, "h\r\ni", 4));
     }
+    test_devpts_binding();
     test_queue_boundaries();
     test_cooked_echo();
     puts("PASS native PTY modes, OPOST output post-processing, controlling-session isolation and queued-rights lifetime");

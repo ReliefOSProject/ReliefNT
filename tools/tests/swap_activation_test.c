@@ -27,7 +27,9 @@ extern int swap_activate_user(uint64_t path,uint32_t flags) __attribute__((weak)
 /** @brief Resolve and deactivate a backing. @param path User pointer.
  * @return Zero or negative errno. */
 extern int swap_deactivate_user(uint64_t path) __attribute__((weak));
-static struct task task={.kind=TASK_KIND_USER,.pid=3,.cap_effective=1ULL<<CAP_SYS_ADMIN};
+static struct vfs_namespace swap_namespace;
+static struct task task={.kind=TASK_KIND_USER,.pid=3,.cap_effective=1ULL<<CAP_SYS_ADMIN,
+    .fs_paths.ns=&swap_namespace};
 static struct fake_file { struct storage_node node; bool claimed,unwritten[4];uint64_t physical;unsigned writers; } files[3];
 static uint8_t disk[512*512];
 static unsigned allocations,refs,paths,opens,suspends,flushes,conversions;
@@ -127,15 +129,13 @@ int kernel_execution_resume_irqsave(struct kernel_execution_suspend_token *t)
 { assert(t && t->active);t->active=0;return 0; }
 /** @brief Fail invariant. @param message Diagnostic. */
 __attribute__((noreturn)) void panic(const char *message) { fprintf(stderr,"%s\n",message);abort(); }
-/** @brief Shared namespace. @return Non-NULL namespace. */
-struct vfs_namespace *vfs_system_namespace(void) { return (void *)(uintptr_t)1; }
 /** @brief Resolve and retain a test path. @param ns Namespace. @param t Task.
  * @param dirfd Directory. @param user User string. @param empty Empty policy.
  * @param ids Real ID policy. @param flags Lookup flags. @param out Result. @return Status. */
 int resolve_kernel_object_at_flags(struct vfs_namespace *ns,struct task *t,int32_t dirfd,
     const char *name,bool empty,bool ids,uint32_t flags,struct vfs_lookup_result *out)
 {
-    assert(ns && t==&task && dirfd==LINUX_AT_FDCWD && !empty && !ids && flags==VFS_LOOKUP_FOLLOW);
+    assert(ns==&swap_namespace && t==&task && dirfd==LINUX_AT_FDCWD && !empty && !ids && flags==VFS_LOOKUP_FOLLOW);
     if(!name)return -EFAULT;
     int i=!strcmp(name,"one") || !strcmp(name,"alias") ? 0 : !strcmp(name,"two") ? 1 :
         !strcmp(name,"raw") ? 2 : -1;

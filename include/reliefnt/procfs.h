@@ -10,4 +10,18 @@
  * inside proc remain independent of namespace attachment, overmount or MS_MOVE.
  */
 int proc_create_vfs_mount(struct vfs_mount **out);
+
+/** @brief Validate proc mount options without changing an instance.
+ * @param options Comma-separated options, nullable for defaults.
+ * @return Zero or EINVAL for an unsupported or malformed option.
+ */
+int proc_validate_mount_options(const char *options);
+
+/** @brief Create an independent proc filesystem with selected visibility policy.
+ * @param options Comma-separated proc options, nullable for defaults.
+ * @param out Empty output receiving a detached mount, empty on failure.
+ * @return Zero or negative errno with all mount and identity references balanced.
+ * Task context under execution ownership; cloned attachments share the policy.
+ */
+int proc_create_vfs_mount_options(const char *options,struct vfs_mount **out);
 #endif

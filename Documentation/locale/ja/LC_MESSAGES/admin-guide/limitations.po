@@ -47,3 +47,6 @@ msgstr ""
 "バイトです。追加フィールドは独立したフィクスチャで検査し、旧バージョンの記述子は初期化前に拒否します。元の golden "
 "データは再生成せず、失敗を隠すために音声対応一覧を変更することもありません。一部の旧フィクスチャと総合テストには独立した失敗があり、対象を絞ったテストの合格を完全な ABI 認証や POSIX "
 "認証とは呼べません。CPU 統計の精度は依然として 10 ms で、独立した IRQ、softirq、iowait、完全な子プロセス統計は含みません。"
+
+msgid "资源限制接口对尚未实现的 ``RLIMIT_CPU``、``RLIMIT_RSS``、``RLIMIT_LOCKS``、 ``RLIMIT_MSGQUEUE``、``RLIMIT_NICE`` 和 ``RLIMIT_RTTIME`` 返回 ``EINVAL``。 用户态可以跳过这些项目；内核不接受或执行这些限制。"
+msgstr "リソース制限インターフェースは、未実装の ``RLIMIT_CPU``、``RLIMIT_RSS``、``RLIMIT_LOCKS``、``RLIMIT_MSGQUEUE``、``RLIMIT_NICE``、``RLIMIT_RTTIME`` に対して ``EINVAL`` を返します。ユーザー空間はこれらの項目をスキップでき、カーネルはこれらの制限を受け付けず、適用もしません。"

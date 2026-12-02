@@ -215,7 +215,7 @@ int task_evdev_ioctl(struct task_file *file, uint64_t request,
         const char *value;
         if (_IOC_NR(request) == 0x06) {
             value = device_kind == STORAGE_DEV_KIND_KEYBOARD
-                        ? "LeonOS PS/2 Keyboard" : "LeonOS PS/2 Mouse";
+                        ? "ReliefOS PS/2 Keyboard" : "ReliefOS PS/2 Mouse";
         } else if (_IOC_NR(request) == 0x07) {
             value = device_kind == STORAGE_DEV_KIND_KEYBOARD
                         ? "platform/i8042/serio0" : "platform/i8042/serio1";

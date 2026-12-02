@@ -13,6 +13,8 @@ extern void memory_wait_cancel(struct task *) __attribute__((weak));
 
 /* Standalone descriptor fixtures may omit the inotify core. */
 extern void fsnotify_put(struct fsnotify_instance *) __attribute__((weak));
+/* Standalone descriptor fixtures may omit the filesystem context implementation. */
+extern void syscall_fs_context_release(void *) __attribute__((weak));
 
 static uint64_t proc_files;
 
@@ -47,9 +49,11 @@ static void clear_task_files(struct task *task);
  * @param file Descriptor slot or stable OFD to clear; null and unused entries are ignored.
  * @return Backing inode release result, or zero when no inode release is needed.
  * @note A final canonical release detaches weak epoll watches before releasing
- * OFD-owned resources. SCM queue and in-flight I/O references use this same path.
+ * OFD-owned resources, including byte-range locks. SCM queue and in-flight I/O
+ * references use this same path, keeping locks until the last reference ends.
  * Captured provider state closes before its inode/path/code can retire. Caller
- * holds execution ownership without graph/scheduler/module locks across cleanup.
+ * holds execution ownership without graph/scheduler/module locks across cleanup;
+ * the attachment writer charge ends before its OFD-owned path is released.
  */
 int clear_task_file_result(struct task_file *file)
 {
@@ -74,6 +78,7 @@ int clear_task_file_result(struct task_file *file)
     }
     if (file->references == 0) task_epoll_remove_file_description(file);
     syscall_flock_release_owner(file);
+    syscall_record_locks_release(file);
     if (file->notify_open && file->path_ref.mount && vfs_notify_event) {
         vfs_notify_event(&file->path_ref, file_can_write(file) ? IN_CLOSE_WRITE : IN_CLOSE_NOWRITE);
         file->notify_open = false;
@@ -106,12 +111,16 @@ int clear_task_file_result(struct task_file *file)
         fsnotify_put((struct fsnotify_instance *)(uintptr_t)file->aux);
     if (file->kind == TASK_FILE_KIND_PIDFD)
         sched_task_pidfd_put((struct task_identity *)(uintptr_t)file->aux);
+    if (file->kind == TASK_FILE_KIND_FS_CONTEXT && file->aux && syscall_fs_context_release)
+        syscall_fs_context_release((void *)(uintptr_t)file->aux);
     if ((file->flags & TASK_FILE_FLAG_DEV_NODE) &&
         (file->node.first_cluster == STORAGE_DEV_KIND_KEYBOARD ||
          file->node.first_cluster == STORAGE_DEV_KIND_MOUSE) &&
         file->aux2 != 0) {
         input_evdev_release(file->node.first_cluster, file->aux2);
     }
+    if(file->mount_write_access)vfs_path_write_put(&file->path_ref);
+    file->mount_write_access=false;
     vfs_path_put(&file->path_ref);
     file->used = 0;
     file->kind = 0;
@@ -221,14 +230,15 @@ struct task_file *task_file_get(struct task_file *source)
 }
 
 /** @brief Give a canonical OFD an independent reference to its actual path.
- * @param file Live descriptor or canonical OFD, borrowed under execution ownership.
+ * @param file Live descriptor or canonical OFD without an attachment writer
+ * charge, borrowed under execution ownership.
  * @param path Borrowed held path or NULL to detach a former binding.
  * Retains before releasing, so rebinding to the same pair is safe. No allocation;
  * final backend release may perform I/O and runs without a mount graph lock.
  */
 void task_file_bind_path(struct task_file *file,const struct vfs_path *path)
 {
-    file=task_file_description(file);if(!file || !file->used)return;
+    file=task_file_description(file);if(!file || !file->used || file->mount_write_access)return;
     struct vfs_path next={0};vfs_path_get(path,&next);
     struct vfs_path old=file->path_ref;file->path_ref=next;vfs_path_put(&old);
 }
@@ -509,7 +519,7 @@ void task_fifo_cancel(struct task *task)
  * any provider reference can retire. Retires imported vectors after draining.
  * Drains/retires a two-OFD transfer and its staging bytes before copied
  * lookup text and root/dirfd references, then cancels module
- * read denial before releasing the OFD/inode; final resource
+ * read denial and pending record-lock waits before releasing the OFD/inode; final resource
  * callbacks may perform I/O. Signals, call replacement and exit share this path.
  */
 void task_release_syscall_file(struct task *task)
@@ -532,6 +542,7 @@ void task_release_syscall_file(struct task *task)
     task_transfer_cancel(task);
     task_lookup_scope_cancel(task);
     module_file_cancel(task);
+    syscall_record_lock_cancel(task);
     task_sysv_msg_cancel(task);
     task_sysv_sem_cancel(task);
     task_fifo_cancel(task);

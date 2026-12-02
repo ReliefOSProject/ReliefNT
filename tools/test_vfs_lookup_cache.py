@@ -19,6 +19,7 @@ class LookupCache(unittest.TestCase):
                 "-fno-pie", "-no-pie", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
                 "-Iinclude", "-Iinclude/uapi", "tools/tests/vfs_lookup_cache_test.c",
                 "fs/vfs/mount_tree.c", "fs/vfs/mount_table.c", "fs/vfs/path.c", "fs/vfs/lookup_cache.c",
+                "kernel/sched/user_namespace.c",
                 "-o", str(binary),
             ], cwd=ROOT, check=True)
             for case in ("positive", "negative", "generation", "parents", "dynamic", "stale_retain", "errors",

@@ -15,7 +15,10 @@
 /** @brief Dispatch network socket ioctls against the pinned open description.
  * @param file Borrowed socket OFD under execution ownership.
  * @param request Native ioctl number. @param address User argument address.
- * @return Zero, negative errno, or a user-memory prerequisite wait marker. */
+ * @return Zero, negative errno, or a user-memory prerequisite wait marker.
+ * Netlink, UDP, TCP and raw/packet interface operations use the retained creation
+ * network and its user owner. Private global control in other networks returns EOPNOTSUPP.
+ */
 int task_net_control(struct task_file *file, uint32_t request, uint64_t address)
 {
     if (!file || !(file->flags & TASK_FILE_FLAG_SOCKET_INET)) return -LINUX_ENOTTY;
@@ -37,9 +40,18 @@ int task_net_control(struct task_file *file, uint32_t request, uint64_t address)
         *(int *)(uintptr_t)address = bytes;
         return 0;
     }
-    if (request >= 0x8900 && request <= 0x89ff)
-        return net_interface_ioctl(request, address);
+    struct net_namespace *ns = NULL;
+    if (file->kind == TASK_FILE_KIND_UDP) ns = task_udp_namespace(file);
+    else if (file->kind == TASK_FILE_KIND_PACKET) ns = task_packet_namespace(file);
+    else if (file->kind != TASK_FILE_KIND_PACKET && file->kind != TASK_FILE_KIND_NETLINK)
+        ns = net_socket_namespace((int32_t)file->aux);
+    if (request >= 0x8900 && request <= 0x89ff) {
+        if (file->kind == TASK_FILE_KIND_NETLINK)
+            return task_netlink_ioctl(file, request, address);
+        return net_interface_ioctl(ns, request, address);
+    }
     if (request != RELIEFOS_NET_CONTROL_IOCTL) return -LINUX_ENOTTY;
+    if (ns) return -LINUX_EOPNOTSUPP;
     struct reliefos_net_control control;
     int rc=socket_user_import(task,address,&control,sizeof(control));if(rc)return rc;
     rc=socket_user_prepare(task,address,sizeof(control),true);if(rc)return rc;
@@ -49,7 +61,7 @@ int task_net_control(struct task_file *file, uint32_t request, uint64_t address)
     bool change = control.operation == RELIEFOS_NET_CONTROL_DHCP ||
         (control.operation == RELIEFOS_NET_CONTROL_DNS_POLICY &&
          control.data.dns_policy.mode != RELIEFOS_NET_DNS_MODE_QUERY);
-    if (change && !(task->cap_effective & (1ULL << CAP_NET_ADMIN))) return -LINUX_EPERM;
+    if (change && !(task_initial_capabilities(task) & (1ULL << CAP_NET_ADMIN))) return -LINUX_EPERM;
     switch (control.operation) {
     case RELIEFOS_NET_CONTROL_CONFIG:
         control.result = net_get_config(&control.data.config);

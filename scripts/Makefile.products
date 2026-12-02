@@ -37,7 +37,7 @@ $(obj)/include/generated/build_info.h: \
 quiet_cmd_reliefnt_module_abi = GEN     $@
 cmd_reliefnt_module_abi = $(CONFIG_SHELL) $(srctree)/scripts/module-abi.sh \
     '$(srctree)' '$(objtree)' '$(RELIEFNT_MODULE_ABI_POLICY)' \
-    '$(EXTRAVERSION)' '$(LOCALVERSION)'
+    '$(EXTRAVERSION)' '$(LOCALVERSION)' '$(RELIEFNT_SOURCE_ID)' '$(SOURCE_DATE_EPOCH)'
 
 $(obj)/include/generated/module_abi.h: FORCE
 	$(call cmd,reliefnt_module_abi)

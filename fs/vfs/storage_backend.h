@@ -12,6 +12,11 @@ bool storage_inode_volume_writers(uint32_t volume);
  * Caller owns the execution transaction.
  */
 bool storage_inode_volume_swap_active(uint32_t volume);
+/** @brief Drop a native mount membership after its VFS finish succeeds.
+ * @param volume Borrowed live context, nullable. The last managed membership
+ * can retire the context; the caller must not use it after the put.
+ * Caller holds execution ownership; no graph/module lock spans cleanup.
+ */
 void storage_volume_mount_put(struct storage_volume *volume);
 /** @brief Look up one component in an already selected filesystem directory.
  * @param context Borrowed storage volume, pinned by its VFS mount.
@@ -73,6 +78,16 @@ int storage_backend_store_child(struct storage_volume *volume,const struct stora
  */
 int storage_backend_create_node(void *context,const struct storage_node *parent,const char *name,uint32_t type,
                                    const struct reliefos_permissions *value,const char *target,struct storage_node *out,void **pin);
+/** @brief Create an authorized device inode with the normal publication rollback.
+ * @param context Borrowed native instance. @param parent Actual directory.
+ * @param name Validated component. @param type S_IFCHR or S_IFBLK.
+ * @param value Final owner/mode. @param device Encoded Linux rdev.
+ * @param out Required created node. @param pin Optional owned inode pin.
+ * @return Zero or negative errno. Execution ownership is required, and no
+ * graph lock spans provider I/O. Failure rolls back an unpublished member.
+ */
+int storage_backend_create_device(void *context,const struct storage_node *parent,const char *name,uint32_t type,
+                                  const struct reliefos_permissions *value,uint32_t device,struct storage_node *out,void **pin);
 /**
  * @brief Best-effort native disk access-time update for this exact attachment.
  * @param context Borrowed live native storage instance pinned by its mount.

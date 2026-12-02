@@ -24,21 +24,48 @@ void netdev_get_info(uint32_t index, struct e1000_info *out)
                                .active = index < 4 && carrier[index]};
     memcpy(out->mac, netdev_mac(index), 6);
 }
-int net_ipv6_link_changed_on(uint32_t index, bool up) { (void)index; (void)up; return 0; }
+int net_ipv6_link_changed_on(struct net_namespace *ns, uint32_t index, bool up) { (void)ns; (void)index; (void)up; return 0; }
+/** @brief Supply the default IPv6 policy for the interface-only netlink fixture. */
+int net_ipv6_control_get(struct net_namespace *ns, uint32_t index,
+                         enum net_ipv6_control control, int *value)
+{ (void)ns; (void)index; (void)control; *value = 0; return 0; }
+/** @brief Leave protocol policy to the dedicated IPv6 core fixture. */
+int net_ipv6_control_set(struct net_namespace *ns, uint32_t index,
+                         enum net_ipv6_control control, int value)
+{ (void)ns; (void)index; (void)control; (void)value; return 0; }
 uint64_t time_uptime_ms(void) { return 1000; }
 void kernel_poll_readiness_notify(void) { }
-uint32_t net_ipv6_addresses(struct net_ipv6_address *out, uint32_t capacity)
-{ (void)out; (void)capacity; return 0; }
-uint32_t net_ipv6_routes(struct net_ipv6_route *out, uint32_t capacity)
-{ (void)out; (void)capacity; return 0; }
-int net_ipv6_address_update(const struct net_ipv6_address *address, bool remove)
-{ (void)address; (void)remove; return 0; }
-int net_ipv6_route_update(const struct net_ipv6_route *route, bool remove)
-{ (void)route; (void)remove; return 0; }
+uint32_t net_ipv6_addresses(struct net_namespace *ns, struct net_ipv6_address *out, uint32_t capacity)
+{ (void)ns; (void)out; (void)capacity; return 0; }
+uint32_t net_ipv6_routes(struct net_namespace *ns, struct net_ipv6_route *out, uint32_t capacity)
+{ (void)ns; (void)out; (void)capacity; return 0; }
+
+/** @brief Model an empty IPv4 neighbor snapshot for interface and netlink tests.
+ * @param ns Borrowed network scope. @param out Optional snapshot storage.
+ * @param capacity Available entries. @return Zero entries without writing storage. */
+uint32_t net_ipv4_neighbors(struct net_namespace *ns, struct net_ipv4_neighbor *out, uint32_t capacity)
+{ (void)ns; (void)out; (void)capacity; return 0; }
+
+/** @brief Model an empty IPv6 neighbor snapshot for interface and netlink tests.
+ * @param ns Borrowed network scope. @param out Optional snapshot storage.
+ * @param capacity Available entries. @return Zero entries without writing storage. */
+uint32_t net_ipv6_neighbors(struct net_namespace *ns, struct net_ipv6_neighbor *out, uint32_t capacity)
+{ (void)ns; (void)out; (void)capacity; return 0; }
+int net_ipv6_address_update(struct net_namespace *ns, const struct net_ipv6_address *address, bool remove)
+{ (void)ns; (void)address; (void)remove; return 0; }
+int net_ipv6_route_update(struct net_namespace *ns, const struct net_ipv6_route *route, bool remove)
+{ (void)ns; (void)route; (void)remove; return 0; }
+/** @brief Model the fixture's empty IPv6 route table during nexthop changes.
+ * @param ns Borrowed network. @param id Changed nexthop ID.
+ * @param value Nullable replacement. No protocol routes are retained here.
+ */
+void net_ipv6_nexthop_changed(struct net_namespace *ns, uint32_t id,
+                              const struct net_nexthop *value)
+{ (void)ns; (void)id; (void)value; }
 void net_arp_cache_clear_on(uint32_t index) { (void)index; }
 
 static int call(unsigned command, struct ifreq *req)
-{ return net_interface_ioctl(command, (uintptr_t)req); }
+{ return net_interface_ioctl(NULL, command, (uintptr_t)req); }
 static int netlink_request_error(const struct nlmsghdr *request)
 {
     struct netlink_message *message=kernel_malloc(sizeof(*message)+NL_MESSAGE_MAX);
@@ -64,7 +91,7 @@ static void set_address(const char *name, unsigned command, uint32_t ip)
 int main(void)
 {
     struct ifconf conf = {0};
-    assert(net_interface_ioctl(SIOCGIFCONF, (uintptr_t)&conf) == 0);
+    assert(net_interface_ioctl(NULL, SIOCGIFCONF, (uintptr_t)&conf) == 0);
     assert(conf.ifc_len == sizeof(struct ifreq));
     assert(!net_interface_register(2) && !net_interface_register(3));
     struct { struct nlmsghdr header; struct ifinfomsg info; } link={
@@ -72,10 +99,10 @@ int main(void)
                  .nlmsg_flags=NLM_F_REQUEST|NLM_F_ACK},
         .info={.ifi_family=AF_UNSPEC,.ifi_index=3,.ifi_change=IFF_UP}};
     assert(netlink_request_error(&link.header)==-LINUX_EPERM);
-    assert(net_interface_is_up(2) && net_interface_is_up(3));
+    assert(net_interface_is_up(NULL, 2) && net_interface_is_up(NULL, 3));
     current.cap_effective=1ULL << CAP_NET_ADMIN;
     assert(!netlink_request_error(&link.header));
-    assert(net_interface_is_up(2) && !net_interface_is_up(3));
+    assert(net_interface_is_up(NULL, 2) && !net_interface_is_up(NULL, 3));
     struct { struct nlmsghdr header; struct ifinfomsg info;
              struct rtattr name; char value[8]; struct rtattr mtu; uint32_t size; } named_link={
         .header={.nlmsg_len=sizeof(named_link),.nlmsg_type=19,
@@ -84,15 +111,15 @@ int main(void)
         .name={.rta_len=RTA_LENGTH(5),.rta_type=IFLA_IFNAME},.value="eth1",
         .mtu={.rta_len=RTA_LENGTH(4),.rta_type=IFLA_MTU},.size=1500};
     assert(!netlink_request_error(&named_link.header));
-    assert(net_interface_is_up(3));
+    assert(net_interface_is_up(NULL, 3));
     named_link.size=1400;
     named_link.info.ifi_flags=0;
     assert(netlink_request_error(&named_link.header)==-LINUX_EOPNOTSUPP);
-    assert(net_interface_is_up(3));
+    assert(net_interface_is_up(NULL, 3));
     named_link.size=1500;
     named_link.mtu.rta_type=IFLA_ADDRESS;
     assert(netlink_request_error(&named_link.header)==-LINUX_EOPNOTSUPP);
-    assert(net_interface_is_up(3));
+    assert(net_interface_is_up(NULL, 3));
     current.cap_effective=0;
     struct ifreq req = {.ifr_name = "eth1"};
     assert(!call(SIOCGIFINDEX, &req) && req.data.value == 3);
@@ -108,7 +135,7 @@ int main(void)
         .address={.ifa_family=AF_INET6,.ifa_prefixlen=64,.ifa_index=3},
         .local={.rta_len=RTA_LENGTH(16),.rta_type=IFA_LOCAL},.ip={0x20,1,0xdb,8},
         .label={.rta_len=RTA_LENGTH(5),.rta_type=IFA_LABEL},.name="eth1"};
-    assert(!nl_change_address(&address6.header,false));
+    assert(!nl_change_address(NULL, &address6.header,false));
     strcpy(req.ifr_name, "eth01");
     assert(call(SIOCGIFINDEX, &req) == -LINUX_ENODEV);
 
@@ -124,28 +151,28 @@ int main(void)
     set_address("eth1", SIOCSIFNETMASK, 0xffffff00u);
     struct ifreq list[3];
     conf = (struct ifconf){.ifc_len = sizeof(list), .ifc_buf = (uintptr_t)list};
-    assert(!net_interface_ioctl(SIOCGIFCONF, (uintptr_t)&conf));
+    assert(!net_interface_ioctl(NULL, SIOCGIFCONF, (uintptr_t)&conf));
     assert(conf.ifc_len == sizeof(list));
     assert(!strcmp(list[0].ifr_name, "lo") && !strcmp(list[1].ifr_name, "eth0") &&
            !strcmp(list[2].ifr_name, "eth1"));
     assert(net_get_u32((uint8_t *)&list[1].data.addr + 4) == 0x0a00020fu);
     assert(net_get_u32((uint8_t *)&list[2].data.addr + 4) == 0xc0a8070fu);
     conf.ifc_len = 2 * sizeof(struct ifreq) + 1;
-    assert(!net_interface_ioctl(SIOCGIFCONF, (uintptr_t)&conf));
+    assert(!net_interface_ioctl(NULL, SIOCGIFCONF, (uintptr_t)&conf));
     assert(conf.ifc_len == 2 * sizeof(struct ifreq));
 
     struct net_ipv4_path path;
-    assert(!net_ipv4_route_lookup(0xc0a80732u, 0x0a00020fu, 0, &path));
+    assert(!net_ipv4_route_lookup(NULL, 0xc0a80732u, 0x0a00020fu, 0, &path));
     assert(path.ifindex == 3 && path.source == 0x0a00020fu && path.next_hop == 0xc0a80732u);
     char eth1[] = "eth1";
     struct rtentry route = {.rt_dst.sa_family = AF_INET, .rt_gateway.sa_family = AF_INET,
         .rt_flags = RTF_UP | RTF_GATEWAY, .rt_dev = (uintptr_t)eth1};
     net_put_u32((uint8_t *)&route.rt_gateway + 4, 0xc0a80701u);
-    assert(!net_interface_ioctl(SIOCADDRT, (uintptr_t)&route));
-    assert(!net_ipv4_route_lookup(0x08080808u, 0, 0, &path));
+    assert(!net_interface_ioctl(NULL, SIOCADDRT, (uintptr_t)&route));
+    assert(!net_ipv4_route_lookup(NULL, 0x08080808u, 0, 0, &path));
     assert(path.ifindex == 3 && path.source == 0xc0a8070fu && path.next_hop == 0xc0a80701u);
-    assert(!net_interface_ioctl(SIOCDELRT, (uintptr_t)&route));
-    assert(net_ipv4_route_lookup(0x08080808u, 0, 0, &path) == -LINUX_ENETUNREACH);
+    assert(!net_interface_ioctl(NULL, SIOCDELRT, (uintptr_t)&route));
+    assert(net_ipv4_route_lookup(NULL, 0x08080808u, 0, 0, &path) == -LINUX_ENETUNREACH);
 
     struct {
         struct nlmsghdr header;
@@ -156,9 +183,9 @@ int main(void)
                 .address={.ifa_family=AF_INET,.ifa_prefixlen=24,.ifa_index=3},
                 .local={.rta_len=RTA_LENGTH(4),.rta_type=IFA_LOCAL},
                 .ip=__builtin_bswap32(0xc0a8080fu)};
-    assert(!nl_change_address(&change.header, false));
-    assert(net_interface_get(3)->config.local_ip == 0xc0a8080fu);
-    assert(net_interface_get(3)->config.subnet_mask == 0xffffff00u);
+    assert(!nl_change_address(NULL, &change.header, false));
+    assert(net_interface_get(NULL, 3)->config.local_ip == 0xc0a8080fu);
+    assert(net_interface_get(NULL, 3)->config.subnet_mask == 0xffffff00u);
     struct {
         struct nlmsghdr header;
         struct rtmsg route;
@@ -173,25 +200,27 @@ int main(void)
         .destination={.rta_len=RTA_LENGTH(4),.rta_type=RTA_DST},.dst=__builtin_bswap32(0xc6330000u),
         .gateway={.rta_len=RTA_LENGTH(4),.rta_type=RTA_GATEWAY},.gw=__builtin_bswap32(0xc0a80801u),
         .output={.rta_len=RTA_LENGTH(4),.rta_type=RTA_OIF},.ifindex=3};
-    assert(!nl_change_route(&route_change.header,false));
-    assert(!net_ipv4_route_lookup(0xc6336409u,0,0,&path));
+    assert(!nl_change_route(NULL, &route_change.header,false));
+    assert(!net_ipv4_route_lookup(NULL, 0xc6336409u,0,0,&path));
     assert(path.ifindex==3 && path.next_hop==0xc0a80801u);
 
-    net_interface_get(2)->config.local_ip = 0;
-    assert(!net_ipv4_route_lookup(UINT32_MAX, 0, 2, &path));
+    net_interface_get(NULL, 2)->config.local_ip = 0;
+    assert(!net_ipv4_route_lookup(NULL, UINT32_MAX, 0, 2, &path));
     assert(path.ifindex == 2 && path.source == 0);
-    struct netlink_socket listener={.groups=RTMGRP_LINK};
+    assert(!net_ipv4_route_lookup(NULL, 0xe00000fb, 0, 2, &path));
+    assert(path.ifindex == 2 && path.source == 0 && path.next_hop == 0xe00000fb);
+    struct netlink_socket listener={.groups=RTMGRP_LINK,.rcvbuf=NL_BUFFER_DEFAULT};
     netlink_sockets=&listener;
-    assert(!nl_initial_snapshot());
+    assert(!nl_initial_snapshot(NULL));
     net_interface_remove(3);
-    netlink_ipv6_changed();
+    netlink_ipv6_changed(NULL);
     assert(listener.head && ((struct nlmsghdr *)(void *)listener.head->data)->nlmsg_type==RTM_DELLINK);
     struct ifinfomsg *event=(void *)(listener.head->data+sizeof(struct nlmsghdr));
     assert(event->ifi_index==3);
     kernel_free(listener.head); listener.head=listener.tail=NULL;
-    nl_forget_snapshot(); netlink_sockets=NULL;
+    nl_forget_snapshot(NULL); netlink_sockets=NULL;
     net_interface_remove(2);
-    assert(net_interface_next(1) == 0 && net_interface_index("eth0") == 0);
+    assert(net_interface_next(NULL, 1) == 0 && net_interface_index(NULL, "eth0") == 0);
     puts("PASS multi-interface IPv4 configuration, enumeration, routes, weak-host source and broadcast");
     return 0;
 }

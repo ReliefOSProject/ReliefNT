@@ -18,29 +18,66 @@ struct block_device;
 
 int storage_ext4_journal_open(struct storage_volume *);
 /**
- * @brief Admit a non-replayable metadata transaction and finish prior journal work.
+ * @brief Open an operation savepoint in an ordered metadata group.
  * @param v Borrowed live ext-family instance under storage execution ownership.
- * @param credits Positive maximum block-image count, bounded by journal capacity.
- * @param h Required caller-owned handle, empty on validation/admission failure.
- * @return Zero with an active handle requiring stop, or negative validation,
- * readonly, recovery, commit/checkpoint or I/O error. No module/graph lock may
- * span this call. Admission latches storage mutation before any old-journal
- * read or write: a resumable read must not be mistaken for journal corruption.
- * The latch stays set on failure; native metadata is not replayed after yield.
+ * @param credits Maximum distinct blocks edited by this operation.
+ * @param h Required caller-owned handle, empty on admission failure.
+ * @return Zero with an active handle requiring stop, or negative errno.
+ * Nested handles share the outer operation. Complete the preceding group
+ * only for capacity, an ordering barrier or an expired commit deadline.
+ * Latch mutation before any disk I/O, which must not unwind for replay.
  */
 int storage_ext4_journal_start(struct storage_volume *v, uint32_t credits, struct storage_ext4_handle *h);
 int storage_ext4_journal_dirty(struct storage_ext4_handle *, uint64_t);
-int storage_ext4_journal_stop(struct storage_ext4_handle *);
+/**
+ * @brief Close a handle, publishing or discarding the outer operation's edits.
+ * @param h Active caller-owned handle, consumed by this call.
+ * @return Zero or the operation/journal errno.
+ * Earlier successful operations survive rollback; ordinary success is visible
+ * in memory, not necessarily durable. Synchronous mount policy settles the
+ * group before returning. Execution ownership required throughout.
+ */
+int storage_ext4_journal_stop(struct storage_ext4_handle *h);
 void storage_ext4_journal_abort(struct storage_ext4_handle *, int);
 int storage_ext4_journal_commit(struct storage_volume *, bool);
-int storage_ext4_journal_checkpoint(struct storage_volume *);
+/**
+ * @brief Settle a pending metadata group once its commit deadline expires.
+ * @param v Borrowed live ext volume.
+ * @param now Current boot tick, in the same time domain as journal admission.
+ * @return Zero when clean, not yet due, or written; otherwise journal errno.
+ * Idle worker holds storage execution ownership and synchronous I/O context.
+ */
+int storage_ext4_journal_writeback(struct storage_volume *v,uint64_t now);
+/**
+ * @brief Checkpoint committed metadata and mark a healthy empty journal clean.
+ * @param v Live ext-family volume under storage execution ownership.
+ * @return Zero or the journal/transport error. Explicit synchronization may
+ * clear RECOVER only after the home metadata and empty log are durable.
+ */
+int storage_ext4_journal_checkpoint(struct storage_volume *v);
 int storage_ext4_journal_replay(struct storage_volume *);
 void storage_ext4_journal_close(struct storage_volume *);
-/* Cache integration: capture before exposing writable bytes, publish after
- * modification, retain ownership until checkpoint or rollback. */
-int storage_ext4_journal_capture(struct storage_volume *, uint64_t, const uint8_t *);
-int storage_ext4_journal_publish(struct storage_volume *, uint64_t, const uint8_t *);
-bool storage_ext4_journal_owns(const struct storage_volume *, uint64_t);
+/** @brief Save a block before exposing writable cache bytes.
+ * @param v Live volume under storage execution ownership. @param block Block number.
+ * @param data Original block bytes. @return Zero or operation/cache admission errno.
+ */
+int storage_ext4_journal_capture(struct storage_volume *v,uint64_t block,const uint8_t *data);
+/** @brief Stage a captured block's latest explicit write in the active operation.
+ * @param v Live volume under storage execution ownership. @param block Block number.
+ * @param data Updated block bytes. @return Zero or operation errno; no disk I/O.
+ */
+int storage_ext4_journal_publish(struct storage_volume *v,uint64_t block,const uint8_t *data);
+/** @brief Check if a journal group owns an image for a filesystem block.
+ * @param v Borrowed volume, nullable. @param block Filesystem block number.
+ * @return True for an overlay hit under storage execution ownership.
+ */
+bool storage_ext4_journal_owns(const struct storage_volume *v,uint64_t block);
+/** @brief Read a pending journal image independently of shared cache eviction.
+ * @param v Borrowed volume. @param block Filesystem block number.
+ * @param out Writable block-sized output. @return True if copied.
+ * Execution ownership required; excludes cache write edits not yet published.
+ */
+bool storage_ext4_journal_read(const struct storage_volume *v,uint64_t block,void *out);
 void storage_ext4_cache_finish(struct storage_volume *, uint64_t, const uint8_t *);
 /** @brief Evict clean sector-overlapping cache aliases of the same block identity.
  * @param writer Optional borrowed instance. @param device Optional exact identity;
@@ -106,10 +143,36 @@ int storage_ext4_remove_range_observed(struct storage_volume *v,uint64_t ino,uin
  * reached EOF, not merely because the output capacity was exhausted. */
 int storage_ext4_fiemap(struct storage_volume *, uint64_t, uint64_t, uint64_t,
                         struct storage_ext4_fiemap_extent *, uint32_t, uint32_t *);
-int storage_ext4_read_file_range(struct storage_volume *, uint64_t,
-                                const struct ext4_inode_view *, uint64_t,
-                                void *, uint32_t, uint32_t *);
+/** @brief Copy a file range using its validated inode and extent mappings.
+ * @param v Borrowed mounted volume held under storage execution ownership.
+ * @param ino File inode number used to validate block mappings.
+ * @param in Borrowed inode view, stable throughout this synchronous call.
+ * @param offset First requested byte in the file.
+ * @param buffer Caller-owned writable storage for len bytes, nullable for zero len.
+ * @param len Requested byte count, clamped to the inode's EOF.
+ * @param out_read Optional output for bytes copied, including a prefix on error.
+ * @return Zero at EOF or after success, otherwise a negative validation or I/O
+ * errno. Holes and unwritten extents yield zeros. Small complete-block reads
+ * can populate a bounded initialized extent window during synchronous I/O.
+ * Optional read-ahead failures retry the required range. No caller pointer is
+ * retained and asynchronous request identity follows only required blocks.
+ */
+int storage_ext4_read_file_range(struct storage_volume *v, uint64_t ino,
+                                const struct ext4_inode_view *in, uint64_t offset,
+                                void *buffer, uint32_t len, uint32_t *out_read);
 int storage_ext4_cache_read_blocks(struct storage_volume *, uint64_t, uint32_t, void *);
+/** @brief Read required blocks and optionally cache a bounded initialized file window.
+ * @param v Borrowed volume under storage execution ownership.
+ * @param first First mapped physical block.
+ * @param count Required blocks fitting out.
+ * @param window Initialized mapped blocks before EOF, at most 16 KiB.
+ * @param out Writable count times block_size bytes.
+ * @return Zero or the required read's errno. Speculation is synchronous only,
+ * optional under cache pressure, and tail failures retry the required range.
+ * No caller buffer is retained and asynchronous request identity is unchanged.
+ */
+int storage_ext4_cache_read_window(struct storage_volume *v, uint64_t first,
+                                   uint32_t count, uint32_t window, void *out);
 int storage_ext4_dir_iterate(struct storage_volume *,uint64_t,uint64_t *,struct storage_ext4_dirent *);
 int storage_ext4_dir_lookup(struct storage_volume *,uint64_t,const char *,uint64_t *,uint8_t *);
 /** @brief Search one directory using a preallocated three-block workspace.
@@ -124,7 +187,7 @@ int storage_ext4_dir_lookup_prepared(struct storage_volume *v,uint64_t ino,const
 int storage_ext4_dir_insert(struct storage_volume *,uint64_t,const char *,uint64_t,uint8_t);
 int storage_ext4_dir_remove(struct storage_volume *,uint64_t,const char *,uint64_t *);
 int storage_ext4_create(struct storage_volume *,uint64_t,const char *,uint16_t,uint32_t,uint32_t,const char *,uint64_t *);
-int storage_ext4_create_node(struct storage_volume *,uint64_t,const char *,uint16_t,uint32_t,uint32_t,const char *,struct storage_node *);
+int storage_ext4_create_node(struct storage_volume *,uint64_t,const char *,uint16_t,uint32_t,uint32_t,const char *,uint32_t,struct storage_node *);
 int storage_ext4_link(struct storage_volume *,uint64_t,const char *,uint64_t);
 int storage_ext4_unlink(struct storage_volume *,uint64_t,const char *,bool);
 int storage_ext4_rename(struct storage_volume *,uint64_t,const char *,uint64_t,const char *);

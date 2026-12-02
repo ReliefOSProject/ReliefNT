@@ -20,6 +20,12 @@ struct rtmsg { uint8_t rtm_family, rtm_dst_len, rtm_src_len, rtm_tos;
 #define RTM_NEWROUTE 24
 #define RTM_DELROUTE 25
 #define RTM_GETROUTE 26
+#define RTM_NEWNEIGH 28
+#define RTM_DELNEIGH 29
+#define RTM_GETNEIGH 30
+#define RTM_NEWNEXTHOP 104
+#define RTM_DELNEXTHOP 105
+#define RTM_GETNEXTHOP 106
 #define RTA_DST 1
 #define RTA_SRC 2
 #define RTA_IIF 3
@@ -28,6 +34,10 @@ struct rtmsg { uint8_t rtm_family, rtm_dst_len, rtm_src_len, rtm_tos;
 #define RTA_PRIORITY 6
 #define RTA_PREFSRC 7
 #define RTA_TABLE 15
+#define RTA_PREF 20
+#define RTA_EXPIRES 23
+#define RTA_NH_ID 30
+#define RTNH_F_ONLINK 4
 #define RTN_UNICAST 1
 #define RTN_LOCAL 2
 #define RTPROT_KERNEL 2
@@ -41,9 +51,23 @@ struct rtmsg { uint8_t rtm_family, rtm_dst_len, rtm_src_len, rtm_tos;
 #define RT_TABLE_MAIN 254
 #define RT_TABLE_LOCAL 255
 #define RTMGRP_LINK 0x1
+#define RTMGRP_NEIGH 0x4
+#define RTMGRP_TC 0x8
+#define RTMGRP_IPV4_IFADDR 0x10
+#define RTMGRP_IPV4_ROUTE 0x40
+#define RTMGRP_IPV4_RULE 0x80
 #define RTMGRP_IPV6_IFADDR 0x100
 #define RTMGRP_IPV6_ROUTE 0x400
 #define RTNLGRP_LINK 1
+#define RTNLGRP_NEIGH 3
+#define RTNLGRP_TC 4
+#define RTNLGRP_IPV4_IFADDR 5
+#define RTNLGRP_IPV4_ROUTE 7
+#define RTNLGRP_IPV4_RULE 8
 #define RTNLGRP_IPV6_IFADDR 9
 #define RTNLGRP_IPV6_ROUTE 11
+#define RTNLGRP_IPV6_RULE 19
+#define RTNLGRP_NEXTHOP 32
+#define RTNLGRP_STATS 36
+#define RTNLGRP_MAX RTNLGRP_STATS
 #endif

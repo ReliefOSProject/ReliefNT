@@ -7,13 +7,15 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 
 def main():
-    with tempfile.TemporaryDirectory(prefix="reliefos-openrc-network-") as directory:
+    with tempfile.TemporaryDirectory(prefix="reliefnt-network-time-") as directory:
         for name in ("net_interface", "net_packet", "time_discipline", "timekeeper_discipline", "driver_control"):
             binary = Path(directory) / name
-            subprocess.run(["cc", "-std=c11", "-O1", "-g", "-fsanitize=address,undefined",
+            subprocess.run(["clang", "-std=c11", "-O1", "-g", "-fsanitize=address,undefined",
                 "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
-                "-Iinclude", "-Iinclude", "-Iinclude/uapi", "-Iinclude",
+                "-Iinclude", "-Iinclude/uapi",
                 f"tools/tests/{name}_test.c",
+                *(["net/socket/filter.c", "net/namespace/namespace.c", "net/ipv6/state.c",
+                   "kernel/sched/user_namespace.c"] if name == "net_packet" else []),
                 *(["kernel/time/time_discipline.c"] if name == "timekeeper_discipline" else []),
                 "-o", str(binary)], cwd=ROOT, check=True)
             subprocess.run([str(binary)], check=True, timeout=15)

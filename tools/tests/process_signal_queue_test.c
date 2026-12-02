@@ -1,6 +1,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include "modules/scheduler.h"
 #include "sysv_shm_fixture_stubs.h"
 #include "../../kernel/syscall/time/time.c"
@@ -40,6 +41,50 @@ void kernel_spin_lock_irqsave(struct kernel_spinlock *lock, uint64_t *flags)
 { assert(!lock->state); lock->state = 1; *flags = 0; }
 void kernel_spin_unlock_irqrestore(struct kernel_spinlock *lock, uint64_t flags)
 { (void)flags; assert(lock->state); lock->state = 0; }
+
+/** @brief Build a distinct receiver mapping using production UID-map controls. */
+static struct user_namespace *group_signal_namespace(const char *map)
+{
+    struct task root = {.cap_effective = (UINT64_C(1) << (CAP_LAST_CAP + 1)) - 1};
+    struct user_namespace *ns;
+    struct user_namespace_file control;
+    uint32_t written;
+    assert(!user_namespace_create(&root, &ns));
+    assert(!user_namespace_file_open(ns, &root, USER_NAMESPACE_UID_MAP, true, &control));
+    assert(!user_namespace_file_write(&control, &root, 0, map, strlen(map), &written));
+    user_namespace_file_close(&control);
+    return ns;
+}
+
+/** @brief Each process-group receiver observes its own namespace's sender UID. */
+static void check_group_signal_namespaces(void)
+{
+    for (unsigned i = 0; i < 3; ++i) {
+        kernel_signal_flush(&members[i], false, UINT64_MAX);
+        kernel_signal_flush(&members[i], true, UINT64_MAX);
+    }
+    memset(members, 0, sizeof(members));
+    for (unsigned i = 0; i < 3; ++i) {
+        members[i] = (struct task){.pid = 10 + i, .tgid = 10 + i,
+            .kind = TASK_KIND_USER, .state = TASK_READY, .process_group = 10,
+            .uid = 1002, .euid = 1002, .suid = 1002, .blocked_signals = UINT64_MAX};
+    }
+    members[1].user_ns = group_signal_namespace("0 1000 8\n");
+    members[2].user_ns = group_signal_namespace("40 1000 8\n");
+    const uint32_t expected[] = {1002, 2, 42};
+    for (unsigned round = 0; round < 2; ++round) {
+        assert(sched_signal_process_group(10, 10, 12) == 3);
+        for (unsigned i = 0; i < 3; ++i) {
+            struct linux_siginfo info;
+            assert(kernel_signal_dequeue(&members[i], UINT64_MAX, &info) == 12);
+            assert(info.fields.sender.uid == expected[i] && info.fields.sender.pid == 10);
+        }
+    }
+    user_namespace_put(members[1].user_ns);
+    user_namespace_put(members[2].user_ns);
+    members[1].user_ns = members[2].user_ns = NULL;
+    assert(!signal_accounts);
+}
 
 int main(void)
 {
@@ -250,5 +295,6 @@ int main(void)
     assert(members[1].state == TASK_READY && !members[1].vfork_child);
     kernel_signal_flush(&members[1], false, UINT64_MAX);
     kernel_signal_flush(&members[1], true, UINT64_MAX);
-    puts("PASS process signals/itimer/exit: shared pending, exited leader, stop/continue, alarm, periodic rearm, final-thread parent notification");
+    check_group_signal_namespaces();
+    puts("PASS process signals/itimer/exit: shared pending, exited leader, stop/continue, alarm, periodic rearm, final-thread parent notification, namespace UIDs");
 }

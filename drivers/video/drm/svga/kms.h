@@ -140,6 +140,12 @@ int svga_atomic_ioctl(struct task *task, struct drm_file *file, const struct drm
 void svga_kms_init(void);
 bool svga_output_connected(unsigned unit);
 int svga_layout_check(const struct drm_vmw_rect *rects, unsigned count);
+/** @brief Set the shared SVGA layout as device master or initial user namespace admin.
+ * @param task Borrowed caller credentials and user memory context.
+ * @param file Open DRM file for the caller's device.
+ * @param arg Validated request with optional user rectangle array.
+ * @return Zero or negative errno. Publishes the layout after full validation.
+ */
 int svga_update_layout(struct task *task, struct drm_file *file,
                        const struct drm_vmw_update_layout_arg *arg);
 uint32_t svga_cursor_limit(void);

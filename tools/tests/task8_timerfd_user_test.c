@@ -17,14 +17,17 @@ static uint64_t unmapped;
 static bool contended;
 static unsigned prepares, allocations;
 static char saved_name[250];
+static uint64_t current_tick = 100;
+static struct linux_timespec clock_now;
+static int32_t last_clock;
 struct task *sched_current_task(void) { return &current; }
 struct task_file *task_file_for_fd(struct task *task,int fd)
 { assert(task==&current); return fd==3 ? &file : NULL; }
 struct task_file *task_file_for_io(struct task *task,int fd)
 { return task->syscall_file && task->syscall_fd==fd ? task->syscall_file : task_file_for_fd(task,fd); }
-uint64_t time_ticks(void) { return 100; }
+uint64_t time_ticks(void) { return current_tick; }
 int time_clock_get(int32_t clock,struct linux_timespec *value)
-{ (void)clock; *value=(struct linux_timespec){0}; return 0; }
+{ last_clock=clock; *value=clock_now; return 0; }
 int swap_prepare_user_range(struct task *task,uint64_t address,uint64_t length,bool writing)
 {
     (void)writing; assert(task==&current && length<=250); ++prepares;

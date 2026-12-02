@@ -12,6 +12,7 @@
 #pragma clang diagnostic pop
 #undef main
 #include <reliefnt/swap.h>
+#include <reliefnt/net_namespace.h>
 #include <reliefnt/syscall.h>
 #include <reliefnt/syscall_internal.h>
 #include <reliefos/net_control.h>
@@ -19,6 +20,18 @@
 static uint64_t blocked;
 static bool block_output;
 static struct task_file net_file={.used=1,.flags=TASK_FILE_FLAG_SOCKET_INET};
+static struct net_namespace *udp_creating_ns;
+static struct net_namespace *packet_creating_ns;
+struct net_namespace *task_packet_namespace(const struct task_file *file)
+{
+    assert(file == &net_file);
+    return packet_creating_ns;
+}
+struct net_namespace *task_udp_namespace(const struct task_file *file)
+{
+    assert(file == &net_file);
+    return udp_creating_ns;
+}
 void *kernel_malloc(size_t size) { return malloc(size); }
 void kernel_free(void *memory) { free(memory); }
 int swap_prepare_user_range(struct task *task,uint64_t address,uint64_t length,bool output)
@@ -72,6 +85,44 @@ int main(void)
     assert(!scoped(SIOCADDRT,(uintptr_t)&route) && net_config.gateway_ip==0x0a000202);
     task_lookup_scope_cancel(&current);
     assert(scoped(0x89fe,1)==-LINUX_ENOTTY);task_lookup_scope_cancel(&current);
+    struct net_namespace *creating, *moved;
+    assert(!net_namespace_create(NULL, &creating));
+    assert(!net_namespace_create(NULL, &moved));
+    assert(!net_interface_set_up(creating, NET_IF_LOOPBACK, true));
+    udp_creating_ns = creating;
+    net_file.kind = TASK_FILE_KIND_UDP;
+    current.net_ns = moved;
+    req = (struct ifreq){.ifr_name = "lo"};
+    assert(!scoped(SIOCGIFFLAGS, (uintptr_t)&req) && (req.data.flags & IFF_UP));
+    task_lookup_scope_cancel(&current);
+    req = (struct ifreq){.ifr_name = "eth0"};
+    assert(scoped(SIOCGIFINDEX, (uintptr_t)&req) == -LINUX_ENODEV);
+    task_lookup_scope_cancel(&current);
+    ctrl = (struct reliefos_net_control){.version = RELIEFOS_NET_CONTROL_VERSION,
+        .operation = RELIEFOS_NET_CONTROL_CONFIG};
+    assert(scoped(RELIEFOS_NET_CONTROL_IOCTL, (uintptr_t)&ctrl) == -LINUX_EOPNOTSUPP);
+    task_lookup_scope_cancel(&current);
+    packet_creating_ns = creating;
+    net_file.kind = TASK_FILE_KIND_PACKET;
+    req = (struct ifreq){.ifr_name = "lo"};
+    assert(!scoped(SIOCGIFFLAGS, (uintptr_t)&req) && (req.data.flags & IFF_UP));
+    task_lookup_scope_cancel(&current);
+    req = (struct ifreq){.ifr_name = "eth0"};
+    assert(scoped(SIOCGIFINDEX, (uintptr_t)&req) == -LINUX_ENODEV);
+    task_lookup_scope_cancel(&current);
+    assert(scoped(RELIEFOS_NET_CONTROL_IOCTL, (uintptr_t)&ctrl) == -LINUX_EOPNOTSUPP);
+    task_lookup_scope_cancel(&current);
+    packet_creating_ns = NULL;
+    net_file.kind = TASK_FILE_KIND_UDP;
+    udp_creating_ns = NULL;
+    req = (struct ifreq){.ifr_name = "eth0"};
+    assert(!scoped(SIOCGIFINDEX, (uintptr_t)&req) && req.data.value == 2);
+    task_lookup_scope_cancel(&current);
+    current.net_ns = NULL;
+    net_file.kind = 0;
+    net_namespace_put(creating);
+    net_namespace_put(moved);
+    puts("PASS UDP/raw/AF_PACKET creating-net ioctl after task movement and scoped private-control rejection");
     puts("PASS INET ioctls: fixed and nested output waits, immutable inputs, ignored unknown operand");
     return 0;
 }

@@ -236,9 +236,10 @@ static const struct drm_ioctl_desc *drm_ioctl_find(const struct drm_file *file,
     return NULL;
 }
 
+/** @brief Require initial user namespace CAP_SYS_ADMIN for privileged DRM ioctls. */
 static bool drm_ioctl_is_admin(const struct task *task)
 {
-    return task && (task->cap_effective & (1ULL << CAP_SYS_ADMIN));
+    return task && (task_initial_capabilities(task) & (1ULL << CAP_SYS_ADMIN));
 }
 
 static bool drm_file_is_current_master(const struct drm_file *file)

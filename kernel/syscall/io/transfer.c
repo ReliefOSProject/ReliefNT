@@ -84,7 +84,8 @@ static int transfer_offset(struct task *task,uint64_t address,uint64_t *position
  * @param args Six kernel-owned native argument values, required.
  * @return Zero or negative fd/access/type/allocation/input errno. Failure
  * retires every acquired pin; no provider callback runs before both OFDs are
- * retained. Matching retries use original objects after close/fd reuse.
+ * retained. Namespace handles are not sendfile sources, even for count zero.
+ * Matching retries use original objects after close/fd reuse.
  */
 static int transfer_begin(struct task *task,bool range,const uint64_t args[6])
 {
@@ -108,6 +109,7 @@ static int transfer_begin(struct task *task,bool range,const uint64_t args[6])
     if(range && (input->node.type==RELIEFOS_FS_TYPE_DIR || output->node.type==RELIEFOS_FS_TYPE_DIR))return -EISDIR;
     if(!file_can_read(input) || !file_can_write(output))return -EBADF;
     if(input->node.type!=RELIEFOS_FS_TYPE_FILE || (input->node.flags&STORAGE_NODE_FLAG_PROC))return -EINVAL;
+    if(!range && (input->node.flags&STORAGE_NODE_FLAG_NSFS))return -EINVAL;
     if(range && output->node.type!=RELIEFOS_FS_TYPE_FILE)return -EINVAL;
     if(!range && output->node.type!=RELIEFOS_FS_TYPE_FILE &&
        !(output->flags&(TASK_FILE_FLAG_PIPE|TASK_FILE_FLAG_SOCKET_UNIX|TASK_FILE_FLAG_SOCKET_INET)))return -EINVAL;
@@ -149,6 +151,7 @@ capture_offsets:
  * @return Zero or negative busy/metadata/range errno. EAGAIN retains original
  * offsets and provider pins. No partial new reservation is acquired when the
  * peer OFD is owned by another task. Provider metadata I/O is synchronous.
+ * Do not apply stored-file growth limits to generated control destinations.
  */
 static int transfer_prepare(struct task *task)
 {
@@ -176,7 +179,7 @@ static int transfer_prepare(struct task *task)
        state->output_position<state->input_position+state->count &&
        state->input_position<state->output_position+state->count)return -EINVAL;
     if(state->output->node.type==RELIEFOS_FS_TYPE_FILE &&
-       !(state->output->node.flags&(STORAGE_NODE_FLAG_PROC|STORAGE_NODE_FLAG_SYSFS))) {
+       !(state->output->node.flags&(STORAGE_NODE_FLAG_PROC|STORAGE_NODE_FLAG_SYSFS|STORAGE_NODE_FLAG_CGROUP))) {
         rc=task_file_limit_write(task,state->output_position,&state->count,true);
         if(rc)return rc;
     }
@@ -293,7 +296,8 @@ static int64_t transfer_complete(struct task *task)
 /** @brief Copy retained source bytes to the original output description.
  * @param state Owned transfer metadata with unread buffered bytes, required.
  * @param written Required output count, cleared before dispatch.
- * @return Zero or provider/stream errno, preserving short accepted progress.
+ * @return Zero or provider/stream errno, preserving short accepted progress
+ * and the original destination's per-open write authority.
  * Callbacks run under execution ownership without graph/module locks; the
  * state owns provider code and stable kernel staging bytes through waits.
  */
@@ -303,7 +307,8 @@ static int transfer_output(struct task_transfer_state *state,uint32_t *written)
     const void *bytes=state->bytes+state->consumed;
     uint32_t count=state->buffered-state->consumed;*written=0;
     if(output->node.type==RELIEFOS_FS_TYPE_FILE)
-        return vfs_path_write(&output->path_ref,state->output_position,bytes,count,written);
+        return output->provider_file ? vfs_file_write(output->provider_file,state->output_position,bytes,count,written) :
+            vfs_path_write(&output->path_ref,state->output_position,bytes,count,written);
     int rc=output->flags&TASK_FILE_FLAG_PIPE ? task_pipe_write(output,bytes,count) :
         output->flags&TASK_FILE_FLAG_SOCKET_UNIX ? task_socket_write(output,bytes,count) :
         task_inet_write(output,bytes,count);

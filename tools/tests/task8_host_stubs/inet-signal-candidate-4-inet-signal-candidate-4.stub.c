@@ -166,5 +166,7 @@ __attribute__((noreturn)) void vfs_path_stat(void) { __builtin_trap(); }
 __attribute__((noreturn)) void vfs_path_sync_after_write(void) { __builtin_trap(); }
 /** @brief Trap if the fixture reaches unmodeled vfs_path_write. */
 __attribute__((noreturn)) void vfs_path_write(void) { __builtin_trap(); }
+/** @brief Trap if the fixture reaches a captured filesystem write. */
+__attribute__((noreturn)) void vfs_file_write(void) { __builtin_trap(); }
 /** @brief Trap if the fixture reaches unmodeled vfs_system_namespace. */
 __attribute__((noreturn)) void vfs_system_namespace(void) { __builtin_trap(); }

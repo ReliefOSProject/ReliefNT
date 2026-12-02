@@ -16,6 +16,8 @@ with tempfile.TemporaryDirectory(prefix="reliefos-threads-") as tmp:
             "-Iinclude", "-Iinclude", "-Iinclude/uapi", "-Iinclude",
             *(["-D_GNU_SOURCE"] if test == "signal_address_space" else []),
         f"tools/tests/{test}_test.c", "kernel/syscall/ipc/sysv_sem.c",
+        *(["kernel/sched/user_namespace.c"] if test in
+          ("signal_info_queue", "signalfd", "signal_address_space", "user_gp_dispatch") else []),
         *(["kernel/sched/rseq.c"] if test == "rseq" else []),
         *(["kernel/ipc/futex_pi.c"] if test in ("futex_queue", "futex_pi") else []),
         *(["arch/x86_64/cpu/barrier.c"] if test == "membarrier_cpu" else []),

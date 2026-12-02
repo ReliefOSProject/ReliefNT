@@ -16,6 +16,9 @@
  * @param a5 Sixth native ABI argument.
  * @return Original result, negative errno, or internal blocking/retry status.
  * @note The caller retains the kernel execution transaction and descriptor pins.
+ * F_GETFL on a path-only descriptor translates the private kind to O_PATH.
+ * Duplication and descriptor flag operations still work; status changes and
+ * other commands requiring an open file description reject O_PATH with EBADF.
  */
 int64_t syscall_legacy_descriptors(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
 {
@@ -92,7 +95,9 @@ int64_t syscall_legacy_descriptors(uint64_t number, uint64_t a0, uint64_t a1, ui
         struct task *task = sched_current_task();
         /* fcntl's command is unsigned int; its argument remains unsigned long. */
         if (number == LINUX_SYS_FCNTL) a1 = (uint32_t)a1;
-        if (number == LINUX_SYS_FCNTL && (a1 == LINUX_F_GETLK || a1 == LINUX_F_SETLK || a1 == LINUX_F_SETLKW))
+        if (number == LINUX_SYS_FCNTL &&
+            ((a1 >= LINUX_F_GETLK && a1 <= LINUX_F_SETLKW) ||
+             (a1 >= LINUX_F_OFD_GETLK && a1 <= LINUX_F_OFD_SETLKW)))
             return syscall_record_lock((int32_t)a0, (uint32_t)a1, a2);
         if (number == LINUX_SYS_DUP) {
             struct task_file *source = task_file_for_fd(task, (int)a0);
@@ -133,6 +138,11 @@ int64_t syscall_legacy_descriptors(uint64_t number, uint64_t a0, uint64_t a1, ui
             if (a1 == RELIEFOS_F_SETFD) {
                 int ret = task_fd_set_descriptor_flags(task, (int)a0, (uint32_t)a2);
                 return ret < 0 ? ret : 0;
+            }
+            if (file_fd && (file_fd->flags & TASK_FILE_FLAG_PATH)) {
+                if (a1 == RELIEFOS_F_GETFL)
+                    return LINUX_O_PATH | (file_fd->flags & (LINUX_O_DIRECTORY | LINUX_O_NOFOLLOW));
+                return -RELIEFOS_EBADF;
             }
             if (!file_fd && !pty_fd && task_pty_stream_for_fd(task, (int)a0) < 0) {
                 return -RELIEFOS_EBADF;

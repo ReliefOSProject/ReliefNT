@@ -120,7 +120,7 @@ int main(int argc,char **argv)
         assert(rc==-12);assert(!host_live_heap && !host_live_maps);assert(fail<200);
     }
     /* Linux 6.12 ignores delete_module flag bits with force-unload disabled.
-     * BusyBox supplies O_EXCL by default; none may bypass real external users. */
+     * O_EXCL must not bypass real external users. */
     const unsigned unload_flags[]={0x800u|0x80u,0x200u,0x80000000u,~0u};
     for(unsigned flag=0;flag<sizeof(unload_flags)/sizeof(unload_flags[0]);++flag) {
         assert(!load(0));struct module *held=module_get_by_name("provider");assert(held);

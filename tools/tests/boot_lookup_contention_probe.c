@@ -1,7 +1,7 @@
 /* Cold pathname pages racing an independent SATA read transaction.
  *
  * Build a static executable and copy it to a disk-backed guest filesystem:
- *   x86_64-linux-musl-gcc -O2 -Wall -Wextra -static -no-pie \
+ *   gcc -O2 -Wall -Wextra -static -no-pie \
  *       tools/tests/boot_lookup_contention_probe.c -o boot-lookup-contention-probe
  * Run against a read-only mounted installed ESP (or its instance directory):
  *   /path/boot-lookup-contention-probe /mnt/esp /dev/sda 100 45

@@ -146,6 +146,7 @@ int oom_adj_get(struct task *task)
  * @param caller Capability-bearing task; both tasks remain execution-pinned.
  * @return Zero or -EINVAL/-ESRCH/-EDEADLK/-EACCES. Sole outer writer required;
  * no task reference transfers and no memory is allocated.
+ * Lowering the minimum requires initial user namespace CAP_SYS_RESOURCE.
  */
 int oom_adj_set(struct task *task, int value, struct task *caller)
 {
@@ -153,7 +154,7 @@ int oom_adj_set(struct task *task, int value, struct task *caller)
     if (!task || !task->pid || task->kind != TASK_KIND_USER || !caller) return -ESRCH;
     if (!kernel_execution_is_outermost()) return -EDEADLK;
     int minimum; sched_oom_policy_get(task, NULL, &minimum);
-    bool privileged = (caller->cap_effective & (1ULL << CAP_SYS_RESOURCE)) != 0;
+    bool privileged = (task_initial_capabilities(caller) & (1ULL << CAP_SYS_RESOURCE)) != 0;
     if (value < minimum && !privileged) return -EACCES;
     uint32_t group = sched_task_tgid(task);
     uint64_t cr3 = sched_task_as(task)->cr3;

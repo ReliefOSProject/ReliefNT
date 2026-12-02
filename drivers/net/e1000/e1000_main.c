@@ -2,6 +2,7 @@
 
 #include <reliefnt/pci.h>
 #include <reliefnt/heap.h>
+#include <reliefnt/lock.h>
 #include <reliefnt/net_device.h>
 
 static const struct reliefos_driver_kernel_api *kernel_api;
@@ -55,6 +56,7 @@ static void e1000_log(enum console_log_level level, const char *message)
 #define E1000_REGISTER_BYTES (E1000_REG_RAH + sizeof(uint32_t))
 #define E1000_CTRL_SLU (1u << 6)
 #define E1000_CTRL_RST (1u << 26)
+#define E1000_STATUS_LINK (1u << 1)
 
 #define E1000_RCTL_EN (1u << 1)
 #define E1000_RCTL_UPE (1u << 3)
@@ -133,6 +135,10 @@ struct e1000_state {
     uint8_t *tx_buf[E1000_TX_COUNT];
     uint32_t rx_index;
     uint32_t tx_tail;
+    struct kernel_spinlock carrier_lock;
+    uint64_t carrier_tick;
+    bool carrier_valid;
+    bool carrier_up;
     uint8_t mac[6];
 };
 
@@ -391,10 +397,30 @@ static void e1000_hardware_init(struct e1000_state *d)
     e1000_log(CONSOLE_LOG_INFO, "descriptor rings initialized; hardware MAC loaded");
 }
 
+/**
+ * @brief Report link readiness using at most one STATUS read per tick.
+ * @param context Pinned controller whose callbacks are still admitted.
+ * @return Nonzero for carrier up. A caller without a tick service reads the
+ * register directly; polling and descriptor handling otherwise remain independent.
+ */
 static int e1000_device_is_ready(void *context)
 {
-    struct e1000_state *d=context;
-    return d->active && (e1000_reg_read(d, E1000_REG_STATUS) & (1u << 1));
+    struct e1000_state *d = context;
+    if (!d->active) return 0;
+    if (!kernel_api->ticks)
+        return (e1000_reg_read(d, E1000_REG_STATUS) & E1000_STATUS_LINK) != 0;
+
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&d->carrier_lock, &flags);
+    uint64_t now = kernel_api->ticks();
+    if (!d->carrier_valid || d->carrier_tick != now) {
+        d->carrier_up = (e1000_reg_read(d, E1000_REG_STATUS) & E1000_STATUS_LINK) != 0;
+        d->carrier_tick = now;
+        d->carrier_valid = true;
+    }
+    bool up = d->carrier_up;
+    kernel_spin_unlock_irqrestore(&d->carrier_lock, flags);
+    return up;
 }
 
 static const uint8_t *e1000_device_mac(void *context)

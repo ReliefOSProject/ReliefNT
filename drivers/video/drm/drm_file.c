@@ -7,9 +7,10 @@
 #include <reliefnt/time.h>
 #include <reliefnt/syscall.h>
 
+/** @brief Check initial user namespace authority over the shared DRM device. */
 static bool drm_task_admin(const struct task *task)
 {
-    return task && (task->cap_effective & (1ULL << CAP_SYS_ADMIN));
+    return task && (task_initial_capabilities(task) & (1ULL << CAP_SYS_ADMIN));
 }
 
 static void drm_master_release_device(struct drm_file *file)

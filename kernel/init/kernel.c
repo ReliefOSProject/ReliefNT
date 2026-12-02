@@ -21,7 +21,6 @@
 #include <reliefnt/multiboot2.h>
 #include <reliefnt/module.h>
 #include "../../fs/initramfs/boot.h"
-#include <reliefnt/boot_block.h>
 #include <reliefnt/panic.h>
 #include <reliefnt/net.h>
 #include <reliefnt/platform.h>
@@ -190,14 +189,12 @@ static int boot_capture_efi_acpi(struct boot_info *boot)
 static uint32_t boot_load_ui_theme(void)
 {
     static const char reliefos_path[] = "/reliefos/config/display.conf";
-    static const char legacy_path[] = "/leonos/config/display.conf";
     static const char win95[] = "theme=win95";
     char data[4096];
     size_t len = 0;
     const char *config;
 
-    if (efi_fs_read_file_into(reliefos_path, data, sizeof(data), &len) < 0 &&
-        efi_fs_read_file_into(legacy_path, data, sizeof(data), &len) < 0) {
+    if (efi_fs_read_file_into(reliefos_path, data, sizeof(data), &len) < 0) {
         return 1u;
     }
     config = data;
@@ -385,14 +382,6 @@ static void kernel_start(uint32_t magic, uintptr_t multiboot_info)
         if(parameter_ret<0)console_error("[boot] builtin parameter error ret=%d\n",parameter_ret);
     }
     {
-        uint64_t memory_device;
-        int memory_ret=block_boot_image_register(&boot,&memory_device);
-        if(memory_ret<0) {
-            console_fatal("[boot] reserved root image invalid ret=%d; boot stopped\n",memory_ret);
-            kernel_idle_loop();
-        }
-    }
-    {
         uint64_t block_flags;
         kernel_execution_lock_irqsave(&block_flags);
         int block_ret=module_run_block_initcalls();
@@ -404,28 +393,24 @@ static void kernel_start(uint32_t magic, uintptr_t multiboot_info)
         if(filesystem_ret<0)
             console_error("[boot] filesystem registration failed ret=%d\n",filesystem_ret);
     }
+    bool direct_root = cmdline_has(&boot, "reliefos.direct_root=1") &&
+        storage_try_direct_root(&boot);
     {
-        int memory_root=storage_initramfs_boot(&boot);
+        int memory_root = direct_root ? 0 : storage_initramfs_boot(&boot);
         if(memory_root<0) {
             console_fatal("[boot] initial archive failed ret=%d; boot stopped\n",memory_root);
             kernel_idle_loop();
         }
-        bool ramdisk_root = cmdline_has(&boot, "mode=installer") ||
-                            cmdline_has(&boot, "mode=live");
         console_info("[boot] selecting root source=%s modules=%u\n",
-                     memory_root ? "initramfs" : ramdisk_root ? "installer/live ramdisk" : "physical disk",
+                     direct_root ? "direct ext4" : memory_root ? "initramfs" : "physical disk",
                      boot.module_count);
-        if(!memory_root)storage_mount_boot_root(&boot, ramdisk_root);
-        if (!memory_root && ramdisk_root && !storage_ready()) {
-            console_warn("[reliefnt] installer ramdisk root not ready, retrying installer module\n");
-            storage_init_installer_root(&boot);
-        }
+        if (!memory_root && !direct_root) storage_mount_boot_root(&boot);
         console_log(storage_ready() ? CONSOLE_LOG_INFO : CONSOLE_LOG_ERROR,
                     "[boot] root_ready=%u filesystem=%s\n", (unsigned)storage_ready(),
                     storage_root_filesystem_name());
     }
     if(storage_ready()) {
-        int namespace_ret=storage_namespace_bootstrap();
+        int namespace_ret=storage_namespace_bootstrap(!direct_root);
         if(namespace_ret<0) {
             console_fatal("[reliefnt] initial mount namespace failed ret=%d\n",namespace_ret);
             kernel_idle_loop();

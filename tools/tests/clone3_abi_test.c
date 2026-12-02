@@ -36,7 +36,7 @@ static long clone3_child_stack(struct clone_args *args, uint64_t *observed)
     return result;
 }
 
-/* ReliefNT has no user, PID, or network namespaces. Check both clone entry
+/* ReliefNT has no PID or network namespaces. Check both clone entry
  * points because legacy clone passes the low-byte exit signal in flags. */
 static int clone_unavailable_namespaces(void)
 {
@@ -46,7 +46,8 @@ static int clone_unavailable_namespaces(void)
     uint64_t effective = caps[0].effective | ((uint64_t)caps[1].effective << 32);
     int privileged_error = effective & (1ULL << CAP_SYS_ADMIN) ? EINVAL : EPERM;
     const struct { uint64_t flags; int error; } cases[] = {
-        {CLONE_NEWUSER, EINVAL},
+        {CLONE_NEWUSER | CLONE_FS, EINVAL},
+        {CLONE_NEWUSER | CLONE_VM | CLONE_SIGHAND | CLONE_THREAD, EINVAL},
         {CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET, EINVAL},
         {CLONE_NEWPID, privileged_error},
         {CLONE_NEWPID | CLONE_NEWNET, privileged_error},
@@ -67,10 +68,39 @@ static int clone_unavailable_namespaces(void)
     return 0;
 }
 
+/** @brief Check empty user mappings and child-local capability initialization. */
+static int clone_user_namespaces(void)
+{
+    uid_t uid = getuid(), euid = geteuid();
+    gid_t gid = getgid(), egid = getegid();
+    for (unsigned versioned = 0; versioned < 2; ++versioned) {
+        struct clone_args args = {.flags = CLONE_NEWUSER, .exit_signal = SIGCHLD};
+        long child = versioned ? syscall(SYS_clone3, &args, sizeof(args)) :
+            syscall(SYS_clone, CLONE_NEWUSER | SIGCHLD, 0UL, 0UL, 0UL, 0UL);
+        CHECK(child >= 0);
+        if (!child) {
+            struct __user_cap_header_struct header = {.version = _LINUX_CAPABILITY_VERSION_3};
+            struct __user_cap_data_struct caps[_LINUX_CAPABILITY_U32S_3] = {0};
+            if (getuid() != 65534 || geteuid() != 65534 ||
+                getgid() != 65534 || getegid() != 65534 ||
+                syscall(SYS_capget, &header, caps)) _exit(1);
+            uint64_t effective = caps[0].effective | ((uint64_t)caps[1].effective << 32);
+            uint64_t permitted = caps[0].permitted | ((uint64_t)caps[1].permitted << 32);
+            _exit(!(effective & (1ULL << CAP_SYS_ADMIN)) || permitted != effective ||
+                  caps[0].inheritable || caps[1].inheritable);
+        }
+        int status;
+        CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+        CHECK(getuid() == uid && geteuid() == euid && getgid() == gid && getegid() == egid);
+    }
+    return 0;
+}
+
 static int thread_clone3(void)
 {
     _Static_assert(sizeof(struct clone_args) == 88, "Linux clone_args size");
     if (clone_unavailable_namespaces()) return 1;
+    if (clone_user_namespaces()) return 1;
     struct { struct clone_args args; uint64_t tail; } input = {0};
     struct clone_args *args = &input.args;
     CHECK(syscall(SYS_clone3, NULL, 4097) == -1 && errno == E2BIG);

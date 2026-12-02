@@ -3,6 +3,14 @@
 #include <reliefnt/permissions.h>
 #include <linux/errno.h>
 
+/** @copydoc sysfs_uevent_key */
+bool sysfs_uevent_key(const char *path)
+{
+    if(__builtin_strncmp(path,"/sys/devices/",13))return false;
+    size_t length=__builtin_strlen(path);
+    return length>=20 && !__builtin_strcmp(path+length-7,"/uevent");
+}
+
 /** @brief Decode a generated parameter key without global pathname routing.
  * @param path Borrowed intrinsic sysfs key.
  * @param module Required fixed-size module output.
@@ -57,6 +65,7 @@ int sysfs_parameter_write(const char *path,uint64_t offset,const void *buffer,ui
  */
 int sysfs_parameter_truncate(const char *path,uint64_t length)
 {
+    if(sysfs_uevent_key(path))return length ? -EINVAL : 0;
     struct module_parameter_info info;int rc=sysfs_parameter_info(path,&info);
     if(rc)return rc==-ENOENT ? -EROFS : rc;
     if(!(info.permissions&0222u))return -EIO;
@@ -73,6 +82,10 @@ int sysfs_parameter_truncate(const char *path,uint64_t length)
 int sysfs_parameter_permissions(const char *path,const struct storage_node *node,struct reliefos_permissions *value,bool write)
 {
     if(write)return -EROFS;
+    if(sysfs_uevent_key(path)) {
+        *value=(struct reliefos_permissions){0644,0,0};
+        return 0;
+    }
     char module[MODULE_NAME_LEN];const char *name;
     if(!sysfs_parameter_key(path,module,&name))return fs_virtual_permissions(path,node,value,false);
     struct module_parameter_info info;int rc=sysfs_parameter_info(path,&info);

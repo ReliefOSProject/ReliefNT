@@ -47,7 +47,7 @@ static void net_process_frame(uint32_t ifindex, const uint8_t *frame, uint32_t l
     } else if (type == ETH_TYPE_IPV4) {
         net_handle_ipv4_on(ifindex, frame, len, ping_wait, udp_wait, tcp_wait);
     } else if (type == 0x86dd) {
-        net_ipv6_input_on(ifindex, frame, len);
+        net_ipv6_input_on(NULL, ifindex, frame, len);
     }
 }
 
@@ -72,10 +72,10 @@ void net_poll_once(struct net_arp_wait *arp_wait,
     uint32_t ifindex = netdev_next(previous);
     if (!ifindex) ifindex = netdev_next(0);
     previous = ifindex;
-    if (ifindex && net_interface_is_up(ifindex)) {
+    if (ifindex && net_interface_is_up(NULL, ifindex)) {
         int ret = netdev_poll(ifindex, frame, sizeof(frame), &len);
         if (ret > 0 && len) {
-            net_packet_input_on(ifindex, frame, len);
+            net_packet_input_on(NULL, ifindex, frame, len);
             net_process_frame(ifindex, frame, len, arp_wait, ping_wait, udp_wait, tcp_wait);
         }
     }
@@ -112,8 +112,8 @@ void net_poll_rx_budget(uint32_t budget)
             uint32_t length=0;
             int result=netdev_poll_notified(id,frame,sizeof(frame),&length);
             more=result>0 || result==-90 || result==-74;
-            if (result>0 && length && net_interface_is_up(id)) {
-                net_packet_input_on(id,frame,length);
+            if (result>0 && length && net_interface_is_up(NULL, id)) {
+                net_packet_input_on(NULL,id,frame,length);
                 net_process_frame(id,frame,length,NULL,NULL,NULL,NULL);
             }
             if (!more) break;

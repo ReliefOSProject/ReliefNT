@@ -1,6 +1,6 @@
 /*
  * ReliefOS ELF loader interface: declares executable image validation/loading.
- * Describes legacy static images and dynamic PIE startup metadata.
+ * Describes static images, PIE and dynamic interpreter startup metadata.
  */
 #ifndef RELIEFNT_ELF_H
 #define RELIEFNT_ELF_H
@@ -11,6 +11,12 @@
 struct address_space;
 struct vfs_path;
 struct task;
+
+/** Linux auxiliary-vector inputs and entropy for one executable image. */
+struct reliefos_dynamic_launch {
+    uint64_t main_base, main_entry, main_phdr, interp_base, interp_entry;
+    unsigned char random[16];
+};
 
 struct elf_image_info {
     bool valid;
@@ -25,7 +31,6 @@ struct elf_image_info {
     uint64_t program_data_size; /* Main ELF data interval used by brk(2). */
     uint64_t phdr_vaddr;
     uint64_t interpreter_entry;
-    uint32_t abi_major;
     char interp[RELIEFOS_FS_PATH_LEN];
 };
 
@@ -40,7 +45,9 @@ bool elf64_load_address_space(struct address_space *as, const void *image, size_
                               struct elf_image_info *out);
 /**
  * @brief Map an executable and PT_INTERP from retained filesystem objects.
- * @param task Staged task owning its MM and actual root/cwd, required.
+ * @param task Staged task owning the new MM, required.
+ * @param lookup_task Task providing the graph, credentials and retry scope:
+ * the real exec caller, or the unpublished task for a delayed launch.
  * @param image Borrowed main executable path retaining its provider.
  * @param out Receives successful entry/auxiliary-vector metadata.
  * @return Zero or negative executable/provider/permission errno. Caller rolls
@@ -48,6 +55,6 @@ bool elf64_load_address_space(struct address_space *as, const void *image, size_
  * provider source. Execution/loader ownership is required; no graph/module
  * lock spans I/O. Interpreter operands survive active syscall retries.
  */
-int elf64_map_task_image(struct task *task, const struct vfs_path *image,
+int elf64_map_task_image(struct task *task, struct task *lookup_task, const struct vfs_path *image,
                           struct elf_image_info *out);
 #endif

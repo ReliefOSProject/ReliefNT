@@ -126,57 +126,102 @@ uint64_t vfs_path_mount_flags(const struct vfs_path *path)
 }
 
 /** @brief Configure a detached attachment without mutating its shared backend.
- * @param mount Owned unpublished mount, required.
+ * @param mount Owned mount never exposed or published in a namespace.
  * @param flags Only per-mount bits and optional strictatime selector.
  * @return Zero or negative state/unsupported errno, preserving state on error.
+ * A lazily detached attachment keeps its policy until retirement.
+ * Inherited policy-lock changes return EPERM before publication.
  * Pure execution-owned publication, no callbacks/allocation/ownership change.
  */
 int vfs_mount_set_flags(struct vfs_mount *mount,uint64_t flags)
 {
     if(!mount || !mount->references)return -EINVAL;
-    if(mount->ns || mount->point.mount)return -EBUSY;
+    if(mount->ns || mount->point.mount || mount->lazy_detached || mount->exposed_detached)return -EBUSY;
     if(flags&~(VFS_MOUNT_POLICY_MASK|MS_STRICTATIME))return -EOPNOTSUPP;
-    mount->policy=vfs_policy_bits(flags);return 0;
+    uint64_t policy=vfs_policy_bits(flags);
+    if((policy^mount->policy)&mount->locked_policy)return -EPERM;
+    mount->policy=policy;return 0;
+}
+
+/** @brief Change only the exact attached root's policy for MS_BIND|MS_REMOUNT.
+ * @param path Borrowed retained mount root, not an interior dentry.
+ * @param flags Remount flags without MS_BIND and MS_REMOUNT. Supported shared
+ * policy bits and MS_REC are ignored; no submount or superblock is changed.
+ * @return Zero, EINVAL for a non-mount root, EOPNOTSUPP for unsupported flags,
+ * or EBUSY for a readonly transition with local writers. Validation and
+ * policy publication are serialized by execution ownership, with no backend
+ * reconfiguration. Omitted atime flags preserve the attachment's selection.
+ * Inherited restriction or atime-lock changes return EPERM before mutation.
+ */
+int vfs_path_bind_remount(const struct vfs_path *path,uint64_t flags)
+{
+    if(!vfs_path_valid(path) || !path->mount->ns || path->dentry!=path->mount->root)return -EINVAL;
+    if(flags&~(VFS_MOUNT_POLICY_MASK|VFS_SUPER_POLICY_MASK|MS_STRICTATIME|MS_REC))return -EOPNOTSUPP;
+    struct vfs_mount *mount=path->mount;
+    const uint64_t atime=MS_NOATIME|MS_NODIRATIME|MS_RELATIME;
+    if(!(flags&(atime|MS_STRICTATIME)))flags|=mount->policy&atime;
+    else if(flags&MS_NOATIME)flags&=~MS_RELATIME;
+    else flags|=MS_RELATIME;
+    uint64_t policy=vfs_policy_bits(flags);
+    if((policy^mount->policy)&mount->locked_policy)return -EPERM;
+    if(mount->writers && (policy&MS_RDONLY) && !(vfs_path_mount_flags(path)&MS_RDONLY))return -EBUSY;
+    mount->policy=policy;
+    vfs_namespace_changed(mount->ns);
+    return 0;
 }
 
 /** @brief Reconfigure the selected attachment after shared backend preparation.
- * @param path Borrowed actual attached filesystem root, required.
+ * @param path Borrowed attached or exposed unpublished filesystem root.
  * @param flags Requested supported MS flags; omitted atime preserves old bits.
+ * @param options Optional copied filesystem-specific configuration.
  * @return Zero or input/unsupported/readonly/backend errno. Failed preparation
  * leaves mount policy unchanged. Execution ownership required; no graph/module
  * lock spans the optional shared-policy callback. Strictatime clears noatime
  * and relatime. All other attachment policy changes affect this mount alone.
+ * Inherited lock violations return EPERM before any backend callback.
  */
-int vfs_path_remount(const struct vfs_path *path,uint64_t flags)
+static int vfs_remount(const struct vfs_path *path,uint64_t flags,const char *options)
 {
-    if(!vfs_path_valid(path) || !path->mount->ns || path->dentry!=path->mount->root)return -EINVAL;
+    if(!vfs_path_valid(path) || (!path->mount->ns && !path->mount->exposed_detached) ||
+       path->dentry!=path->mount->root)return -EINVAL;
     if(flags&~(VFS_MOUNT_POLICY_MASK|VFS_SUPER_POLICY_MASK|MS_STRICTATIME))return -EOPNOTSUPP;
     struct vfs_mount *mount=path->mount;
     const uint64_t atime=MS_NOATIME|MS_NODIRATIME|MS_RELATIME;
     uint64_t policy=vfs_policy_bits(flags),shared=flags&VFS_SUPER_POLICY_MASK;
     if(!(flags&(atime|MS_STRICTATIME)))policy|=mount->policy&atime;
+    if((policy^mount->policy)&mount->locked_policy)return -EPERM;
     int rc=0;
-    if(mount->ops->remount)rc=mount->ops->remount(mount->context,shared);
+    if(mount->ops->remount_options)
+        rc=mount->ops->remount_options(mount->context,shared,options);
+    else if(options && options[0])rc=-EOPNOTSUPP;
+    else if(mount->ops->remount)rc=mount->ops->remount(mount->context,shared);
     else if(shared!=vfs_super_flags(mount))rc=(vfs_super_flags(mount)&MS_RDONLY) && !(shared&MS_RDONLY) ? -EROFS : -EOPNOTSUPP;
-    if(!rc)mount->policy=policy;return rc;
+    if(!rc) {
+        mount->policy=policy;
+        vfs_namespace_changed(mount->ns);
+    }
+    return rc;
 }
 
-/** @brief Accept an unchanged ext3 ordered mode on the actual selected mount.
- * @param path Retained mounted filesystem root, required.
- * @param flags Requested final mount and filesystem policy.
- * @param options Optional copied filesystem data, empty or data=ordered.
- * @return Zero or negative option/type/provider errno. Option validation occurs
- * before policy changes. Execution ownership retains metadata and provider code.
+/** @brief Remount an attached or exposed unpublished filesystem.
+ * @param path Retained filesystem root. @param flags Requested Linux mount policy.
+ * @return Zero or negative errno, preserving policy on failure.
+ */
+int vfs_path_remount(const struct vfs_path *path,uint64_t flags)
+{
+    return vfs_remount(path,flags,NULL);
+}
+
+/** @brief Reconfigure backend options and mount policy in one transaction.
+ * @param path Retained attached or exposed unpublished filesystem root.
+ * @param flags Requested Linux mount policy.
+ * @param options Optional filesystem-specific data, validated by its backend.
+ * @return Zero or negative errno, preserving options and policy on failure.
+ * Execution ownership retains the provider and serializes validation/commit.
  */
 int vfs_path_remount_options(const struct vfs_path *path,uint64_t flags,const char *options)
 {
-    if (!vfs_path_valid(path)) return -EINVAL;
-    if (options && options[0]) {
-        const char *filesystem=path->mount->filesystem;
-        if (!filesystem || __builtin_strcmp(filesystem,"ext3") ||
-            __builtin_strcmp(options,"data=ordered")) return -EOPNOTSUPP;
-    }
-    return vfs_path_remount(path,flags);
+    return vfs_remount(path,flags,options);
 }
 
 int vfs_path_dirent_stat(const struct vfs_path *directory,const char *name,struct linux_stat_abi *out)
@@ -198,8 +243,18 @@ int vfs_path_new_file(const struct vfs_path *parent,const char *name,
                          const struct reliefos_permissions *value,struct vfs_path *out)
 {return !out ? -EINVAL : vfs_path_create_node(parent,name,LINUX_S_IFREG,value,NULL,out);}
 
-int vfs_path_create_node(const struct vfs_path *parent,const char *name,uint32_t type,
-                            const struct reliefos_permissions *value,const char *target,struct vfs_path *out)
+/** @brief Create one member with the provider's ordinary or device callback.
+ * @param parent Held directory and attachment. @param name Literal component.
+ * @param type Linux inode type. @param value Final ownership and permissions.
+ * @param target Symlink target, otherwise NULL. @param device Encoded rdev.
+ * @param create_device Select device creation and validate its inode type.
+ * @param out Optional retained created path.
+ * @return Zero or negative errno. Reserve publication state before mutation;
+ * failures leave no dentry and provider pin failures roll back the inode.
+ */
+static int vfs_create_member(const struct vfs_path *parent,const char *name,uint32_t type,
+                             const struct reliefos_permissions *value,const char *target,
+                             uint32_t device,bool create_device,struct vfs_path *out)
 {
     if(out)*out=(struct vfs_path){0};
     if(!vfs_path_valid(parent) || !name || !name[0] || !value ||
@@ -211,11 +266,16 @@ int vfs_path_create_node(const struct vfs_path *parent,const char *name,uint32_t
     }
     if(parent->dentry->node.type!=RELIEFOS_FS_TYPE_DIR)return -ENOTDIR;
     if(parent->dentry->disconnected)return -ENOENT;
-    if(type!=LINUX_S_IFREG && type!=LINUX_S_IFDIR && type!=LINUX_S_IFLNK &&
+    bool special=type==LINUX_S_IFCHR || type==LINUX_S_IFBLK;
+    if(create_device && !special)return -EINVAL;
+    if(!create_device && special)return -EOPNOTSUPP;
+    if(!special && type!=LINUX_S_IFREG && type!=LINUX_S_IFDIR && type!=LINUX_S_IFLNK &&
        type!=LINUX_S_IFIFO && type!=LINUX_S_IFSOCK)return -EOPNOTSUPP;
     if(type==LINUX_S_IFLNK && (!target || !target[0]))return -ENOENT;
     if(type!=LINUX_S_IFLNK && target)return -EINVAL;
-    if(!parent->mount->ops->create_node)return -EROFS;
+    if(vfs_path_mount_flags(parent)&MS_RDONLY)return -EROFS;
+    if(special && !parent->mount->ops->create_device)return -EOPNOTSUPP;
+    if(!special && !parent->mount->ops->create_node)return -EROFS;
     struct vfs_dentry *reserved=NULL;
     if(out) {
         reserved=kernel_malloc(sizeof(*reserved));if(!reserved)return -ENOMEM;
@@ -225,8 +285,10 @@ int vfs_path_create_node(const struct vfs_path *parent,const char *name,uint32_t
         __builtin_memcpy(reserved->name,name,length+1);
     }
     struct storage_node node;void *pin=NULL;
-    int rc=parent->mount->ops->create_node(parent->mount->context,&parent->dentry->node,name,type,value,target,&node,
-        reserved ? &pin : NULL);
+    int rc=special ? parent->mount->ops->create_device(parent->mount->context,&parent->dentry->node,
+                    name,type,value,device,&node,reserved ? &pin : NULL) :
+        parent->mount->ops->create_node(parent->mount->context,&parent->dentry->node,name,type,value,target,&node,
+                    reserved ? &pin : NULL);
     if(rc) {
         if(reserved){kernel_free(reserved->name);kernel_free(reserved);}
         return rc;
@@ -238,4 +300,28 @@ int vfs_path_create_node(const struct vfs_path *parent,const char *name,uint32_t
     reserved->next=parent->dentry->children;parent->dentry->children=reserved;
     if(vfs_notify_dentry_created)vfs_notify_dentry_created(parent->mount,reserved);
     struct vfs_path created={parent->mount,reserved};vfs_path_get(&created,out);return 0;
+}
+
+/** @brief Create a non-device member through the retained parent.
+ * @param parent Held directory and attachment. @param name Literal component.
+ * @param type Linux inode type. @param value Authorized owner and permissions.
+ * @param target Symlink target, otherwise NULL. @param out Optional retained path.
+ * @return Zero or negative errno. Failure publishes no child.
+ */
+int vfs_path_create_node(const struct vfs_path *parent,const char *name,uint32_t type,
+                         const struct reliefos_permissions *value,const char *target,struct vfs_path *out)
+{
+    return vfs_create_member(parent,name,type,value,target,0,false,out);
+}
+
+/** @brief Create a character or block member through the retained parent.
+ * @param parent Held directory and attachment. @param name Literal component.
+ * @param type Linux device inode type. @param value Authorized owner and permissions.
+ * @param device Encoded Linux rdev. @param out Optional retained path.
+ * @return Zero or negative errno. Failure publishes no child.
+ */
+int vfs_path_create_device(const struct vfs_path *parent,const char *name,uint32_t type,
+                           const struct reliefos_permissions *value,uint32_t device,struct vfs_path *out)
+{
+    return vfs_create_member(parent,name,type,value,NULL,device,true,out);
 }

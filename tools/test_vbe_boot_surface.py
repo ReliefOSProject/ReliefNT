@@ -14,3 +14,5 @@ with tempfile.TemporaryDirectory(prefix="reliefnt-vbe-boot-") as work:
                     "-o", binary], cwd=root, check=True)
     subprocess.run([binary], cwd=root, check=True, timeout=20)
     subprocess.run([binary, "high"], cwd=root, check=True, timeout=20)
+    subprocess.run([binary, "packed"], cwd=root, check=True, timeout=20)
+    subprocess.run([binary, "fixed"], cwd=root, check=True, timeout=20)

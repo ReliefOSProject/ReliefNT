@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
-"""Build and run the task-exit logging contract fixture.
+"""Build and run the task-exit logging and subreaper contract fixtures.
 
-The fixture compiles the real scheduler exit path and the userland exit stub
-against a host harness, so a failure means the kernel no longer emits exactly
-one exit event per task, emits it while holding the scheduler lock, or loses the
-pid/name/code snapshot it captured under that lock.
+The fixtures compile the real scheduler exit path, covering the one-time
+unlocked diagnostic and the new owner's SIGCHLD and wait after reparenting.
 """
 from pathlib import Path
 import subprocess
@@ -20,17 +18,20 @@ INCLUDES = [
 
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="reliefos-exit-log-") as directory:
-        binary = Path(directory) / "task-exit-logging"
-        subprocess.run(
-            ["clang", "-std=c11", "-g", "-O1",
-             "-ffunction-sections", "-fdata-sections",
-             "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
-             *INCLUDES, "-Wl,--gc-sections",
-             "tools/tests/task_exit_logging_test.c", "fs/vfs/lookup_cache.c", "-o", str(binary)],
-            cwd=ROOT, check=True)
-        result = subprocess.run([str(binary)], cwd=ROOT, timeout=30)
-        print("task-exit-logging: " + ("PASS" if result.returncode == 0 else "FAIL"))
-        return result.returncode
+        for fixture in ("task_exit_logging", "task_subreaper"):
+            binary = Path(directory) / fixture
+            subprocess.run(
+                ["clang", "-std=c11", "-g", "-O1",
+                 "-ffunction-sections", "-fdata-sections",
+                 "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                 *INCLUDES, "-Wl,--gc-sections",
+                 f"tools/tests/{fixture}_test.c", "fs/vfs/lookup_cache.c", "-o", str(binary)],
+                cwd=ROOT, check=True)
+            result = subprocess.run([str(binary)], cwd=ROOT, timeout=30)
+            print(f"{fixture}: " + ("PASS" if result.returncode == 0 else "FAIL"))
+            if result.returncode:
+                return result.returncode
+        return 0
 
 
 if __name__ == "__main__":

@@ -3,6 +3,8 @@
 extern int64_t task_inotify_fionread(struct task *, const struct task_file *, uint64_t) __attribute__((weak));
 #include <reliefnt/swap.h>
 #include <reliefnt/net_ipv6.h>
+#include <reliefnt/net_udp.h>
+#include <reliefnt/net_packet.h>
 #include <linux/if.h>
 #include <linux/socket.h>
 
@@ -318,6 +320,9 @@ blit_out:
  * @param a5 Sixth native ABI argument.
  * @return Original result, negative errno, or internal blocking/retry status.
  * @note The caller retains the kernel execution transaction and descriptor pins.
+ * TIOCGPTN returns the master session's instance-local devpts index.
+ * Privileged device and console controls require capabilities in the initial user namespace.
+ * UDP IPv6 network controls select the pinned socket's creation network and user owner.
  */
 int64_t syscall_legacy_ioctl(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
 {
@@ -344,16 +349,14 @@ int64_t syscall_legacy_ioctl(uint64_t number, uint64_t a0, uint64_t a1, uint64_t
             /* Generic ioctl requests have already been handled. */
             return -LINUX_ENOTTY;
         }
-        /* Linux interface ioctls are independent of socket protocol. musl
-         * uses an AF_UNIX datagram socket for if_nametoindex/if_indextoname. */
-        if (file && (file->flags & TASK_FILE_FLAG_SOCKET_UNIX) &&
-            a1 >= 0x8900 && a1 <= 0x89ff)
-            return net_interface_ioctl((uint32_t)a1, a2);
         if (file && (file->flags & TASK_FILE_FLAG_SOCKET_UNIX))
             return task_socket_ioctl(file, a1, a2);
         if (file && (file->flags & TASK_FILE_FLAG_SOCKET_INET) && task_inet_family(file) == AF_INET6 &&
             (a1 == SIOCSIFADDR || a1 == SIOCDIFADDR || a1 == SIOCADDRT || a1 == SIOCDELRT))
-            return net_ipv6_interface_ioctl((uint32_t)a1, a2);
+            return net_ipv6_interface_ioctl(file->kind == TASK_FILE_KIND_UDP ?
+                                             task_udp_namespace(file) :
+                                             file->kind == TASK_FILE_KIND_PACKET ? task_packet_namespace(file) :
+                                             net_socket_namespace((int32_t)file->aux), (uint32_t)a1, a2);
         if (file && (file->flags & TASK_FILE_FLAG_SOCKET_INET))
             return task_net_control(file, (uint32_t)a1, a2);
         if (file && (file->node.flags & STORAGE_NODE_FLAG_DEV_NODE) &&
@@ -422,7 +425,7 @@ int64_t syscall_legacy_ioctl(uint64_t number, uint64_t a0, uint64_t a1, uint64_t
             }
             if (a1 == BLKRRPART) {
                 /* Linux requires CAP_SYS_ADMIN for partition-table rescans. */
-                if (!task || !(task->cap_effective & (1ULL << CAP_SYS_ADMIN))) {
+                if (!task || !(task_initial_capabilities(task) & (1ULL << CAP_SYS_ADMIN))) {
                     return -RELIEFOS_EACCES;
                 }
                 if (partition_index >= 0) return -RELIEFOS_EINVAL;
@@ -633,19 +636,19 @@ int64_t syscall_legacy_ioctl(uint64_t number, uint64_t a0, uint64_t a1, uint64_t
         }
         if (a1 == VT_SETMODE) {
             if (task->controlling_pty_id != id &&
-                !(task->cap_effective & (1ULL << CAP_SYS_TTY_CONFIG))) return -RELIEFOS_EPERM;
+                !(task_initial_capabilities(task) & (1ULL << CAP_SYS_TTY_CONFIG))) return -RELIEFOS_EPERM;
             IOCTL_PREPARE(a2, sizeof(struct vt_mode), false, -RELIEFOS_EFAULT);
             if (!user_range_ok(a2, sizeof(struct vt_mode))) return -RELIEFOS_EFAULT;
             return pty_vt_set_mode(id, (const struct vt_mode *)(uintptr_t)a2);
         }
         if (a1 == VT_RELDISP) {
             if (task->controlling_pty_id != id &&
-                !(task->cap_effective & (1ULL << CAP_SYS_TTY_CONFIG))) return -RELIEFOS_EPERM;
+                !(task_initial_capabilities(task) & (1ULL << CAP_SYS_TTY_CONFIG))) return -RELIEFOS_EPERM;
             return pty_vt_release_display(id, (int)a2);
         }
         if (a1 == VT_ACTIVATE || a1 == VT_WAITACTIVE) {
             if (task->controlling_pty_id != id &&
-                !(task->cap_effective & (1ULL << CAP_SYS_TTY_CONFIG))) return -RELIEFOS_EPERM;
+                !(task_initial_capabilities(task) & (1ULL << CAP_SYS_TTY_CONFIG))) return -RELIEFOS_EPERM;
             if (a2 < 1 || a2 > 6) return -RELIEFOS_EINVAL;
             return a1 == VT_ACTIVATE ? pty_vt_switch((uint32_t)a2)
                                     : pty_vt_wait_active((uint32_t)a2);
@@ -663,14 +666,14 @@ int64_t syscall_legacy_ioctl(uint64_t number, uint64_t a0, uint64_t a1, uint64_t
         }
         if (a1 == KDSKBMODE) {
             if (task->controlling_pty_id != id &&
-                !(task->cap_effective & (1ULL << CAP_SYS_TTY_CONFIG))) return -RELIEFOS_EPERM;
+                !(task_initial_capabilities(task) & (1ULL << CAP_SYS_TTY_CONFIG))) return -RELIEFOS_EPERM;
             return pty_vt_set_keyboard_mode(id, (int)a2);
         }
         /* KDSETMODE changes who owns the display, so it follows the same rule
          * as the other VT ioctls: the controlling terminal or the
          * CAP_SYS_TTY_CONFIG capability. */
         if (task->controlling_pty_id != id &&
-            !(task->cap_effective & (1ULL << CAP_SYS_TTY_CONFIG)))
+            !(task_initial_capabilities(task) & (1ULL << CAP_SYS_TTY_CONFIG)))
             return -RELIEFOS_EPERM;
         if (a2 != KD_TEXT && a2 != KD_GRAPHICS) return -RELIEFOS_EINVAL;
         return pty_vt_set_graphics(id, a2 == KD_GRAPHICS);
@@ -747,7 +750,7 @@ int64_t syscall_legacy_ioctl(uint64_t number, uint64_t a0, uint64_t a1, uint64_t
             if (!endpoint || endpoint->endpoint != TASK_PTY_ENDPOINT_MASTER) return -RELIEFOS_EINVAL;
             IOCTL_PREPARE(a2, sizeof(uint32_t), true, -RELIEFOS_EINVAL);
             if (!user_range_writable(a2, sizeof(uint32_t))) return -RELIEFOS_EINVAL;
-            *(uint32_t *)(uintptr_t)a2 = pty_id;
+            *(uint32_t *)(uintptr_t)a2 = pty_number(pty_id);
             return 0;
         }
         if (a1 == TIOCSPTLCK) {

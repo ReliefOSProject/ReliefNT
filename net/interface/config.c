@@ -1,46 +1,8 @@
-#include <reliefnt/kernel_file.h>
 #include <reliefnt/socket_usercopy.h>
 #include <reliefnt/net_ipv6.h>
+#include <reliefnt/net_namespace.h>
 #include <linux/ipv6_route.h>
 #include "../internal.h"
-
-/**
- * Net line value.
- * @param line Value supplied by the caller.
- * @param len Maximum number of elements available in the related buffer.
- * @param key Value supplied by the caller.
- * @param out_value Value supplied by the caller.
- * @param out_len Value supplied by the caller.
- * @return The value or status produced by the operation.
- */
-static int net_line_value(const char *line, uint32_t len, const char *key,
-                          const char **out_value, uint32_t *out_len);
-
-/**
- * Net value eq.
- * @param value Value supplied by the caller.
- * @param len Maximum number of elements available in the related buffer.
- * @param expected Value supplied by the caller.
- * @return The value or status produced by the operation.
- */
-static int net_value_eq(const char *value, uint32_t len, const char *expected);
-
-/**
- * Net parse ipv4.
- * @param text NUL-terminated text supplied by the caller.
- * @param len Maximum number of elements available in the related buffer.
- * @param out_ip Value supplied by the caller.
- * @return The value or status produced by the operation.
- */
-static int net_parse_ipv4(const char *text, uint32_t len, uint32_t *out_ip);
-
-/**
- * @brief Parse bounded DNS policy through one retained namespace/open instance.
- * @param path Absolute trusted configuration filename, required.
- * @return Zero or minus one for lookup/type/read failure. Runs synchronously
- * under execution ownership; no bare inode or pathname escapes the reader.
- */
-static int net_load_dns_policy_file(const char *path);
 
 /**
  * Net effective dns ip.
@@ -55,146 +17,6 @@ static uint32_t net_dns_mode = RELIEFOS_NET_DNS_MODE_DHCP;
 static uint32_t net_dns_custom_ip;
 static uint32_t net_dhcp_dns_ip;
 static uint64_t net_dhcp_acquired_ms;
-/**
- * Net line value.
- * @param line Value supplied by the caller.
- * @param len Maximum number of elements available in the related buffer.
- * @param key Value supplied by the caller.
- * @param out_value Value supplied by the caller.
- * @param out_len Value supplied by the caller.
- * @return The value or status produced by the operation.
- */
-static int net_line_value(const char *line, uint32_t len, const char *key,
-                          const char **out_value, uint32_t *out_len)
-{
-    uint32_t key_len = net_strlen(key, NET_NETWORK_CONFIG_MAX);
-    if (!line || !key || !out_value || !out_len || !key_len || len <= key_len ||
-        line[key_len] != '=' || !net_text_eq_len(line, key, key_len)) {
-        return 0;
-    }
-    *out_value = line + key_len + 1u;
-    *out_len = len - key_len - 1u;
-    return 1;
-}
-
-/**
- * Net value eq.
- * @param value Value supplied by the caller.
- * @param len Maximum number of elements available in the related buffer.
- * @param expected Value supplied by the caller.
- * @return The value or status produced by the operation.
- */
-static int net_value_eq(const char *value, uint32_t len, const char *expected)
-{
-    uint32_t index = 0;
-    while (expected && expected[index]) {
-        if (index >= len || value[index] != expected[index]) {
-            return 0;
-        }
-        ++index;
-    }
-    return index == len;
-}
-
-/**
- * Net parse ipv4.
- * @param text NUL-terminated text supplied by the caller.
- * @param len Maximum number of elements available in the related buffer.
- * @param out_ip Value supplied by the caller.
- * @return The value or status produced by the operation.
- */
-static int net_parse_ipv4(const char *text, uint32_t len, uint32_t *out_ip)
-{
-    uint32_t ip = 0;
-    uint32_t pos = 0;
-    for (uint32_t octet = 0; octet < 4u; ++octet) {
-        uint32_t value = 0;
-        uint32_t digits = 0;
-        while (pos < len && text[pos] >= '0' && text[pos] <= '9') {
-            value = value * 10u + (uint32_t)(text[pos] - '0');
-            if (value > 255u || ++digits > 3u) {
-                return 0;
-            }
-            ++pos;
-        }
-        if (!digits) {
-            return 0;
-        }
-        ip = (ip << 8) | value;
-        if (octet != 3u) {
-            if (pos >= len || text[pos++] != '.') {
-                return 0;
-            }
-        }
-    }
-    if (pos != len || ip == 0 || ip == 0xffffffffu) {
-        return 0;
-    }
-    *out_ip = ip;
-    return 1;
-}
-
-/**
- * @brief Parse bounded DNS policy through one retained namespace/open instance.
- * @param path Absolute trusted configuration filename, required.
- * @return Zero or minus one for lookup/type/read failure. Runs synchronously
- * under execution ownership; no bare inode or pathname escapes the reader.
- */
-static int net_load_dns_policy_file(const char *path)
-{
-    char cfg[NET_NETWORK_CONFIG_MAX];
-    uint32_t got = 0;
-    uint32_t pos = 0;
-
-    if (vfs_kernel_read(vfs_system_namespace(),path,0,cfg,sizeof(cfg)-1u,&got)<0) {
-        return -1;
-    }
-    cfg[got] = 0;
-    while (pos < got) {
-        const char *value;
-        uint32_t value_len;
-        uint32_t start = pos;
-        uint32_t line_len;
-        while (pos < got && cfg[pos] != '\n' && cfg[pos] != '\r') {
-            ++pos;
-        }
-        line_len = pos - start;
-        while (pos < got && (cfg[pos] == '\n' || cfg[pos] == '\r')) {
-            ++pos;
-        }
-        if (net_line_value(cfg + start, line_len, "dns_mode", &value, &value_len)) {
-            if (net_value_eq(value, value_len, "dhcp")) {
-                net_dns_mode = RELIEFOS_NET_DNS_MODE_DHCP;
-            } else if (net_value_eq(value, value_len, "custom")) {
-                net_dns_mode = RELIEFOS_NET_DNS_MODE_CUSTOM;
-            } else if (net_value_eq(value, value_len, "cloudflare")) {
-                net_dns_mode = RELIEFOS_NET_DNS_MODE_CLOUDFLARE;
-            }
-        } else if (net_line_value(cfg + start, line_len, "dns_custom", &value, &value_len)) {
-            uint32_t parsed_ip;
-            if (net_parse_ipv4(value, value_len, &parsed_ip)) {
-                net_dns_custom_ip = parsed_ip;
-            }
-        }
-    }
-    return 0;
-}
-
-/**
- * Net load dns policy.
- */
-void net_load_dns_policy(void)
-{
-    net_dns_mode = RELIEFOS_NET_DNS_MODE_DHCP;
-    net_dns_custom_ip = 0;
-    if (net_load_dns_policy_file(NET_NETWORK_CONFIG_PATH) < 0) {
-        (void)net_load_dns_policy_file(NET_NETWORK_CONFIG_BACKUP_PATH);
-    }
-    if (net_dns_mode == RELIEFOS_NET_DNS_MODE_CUSTOM && !net_dns_custom_ip) {
-        net_dns_mode = RELIEFOS_NET_DNS_MODE_CLOUDFLARE;
-    }
-}
-
 /**
  * Net effective dns ip.
  * @param dhcp_dns_ip Value supplied by the caller.
@@ -234,10 +56,14 @@ void net_update_config_flags(void)
  */
 void net_set_static_fallback(void)
 {
-    uint32_t index = net_interface_next(NET_IF_LOOPBACK);
-    struct net_interface *iface = net_interface_get(index);
+    uint32_t index = net_interface_next(NULL, NET_IF_LOOPBACK);
+    struct net_interface *iface = net_interface_get(NULL, index);
     net_arp_cache_clear_on(index);
-    if (iface) { iface->broadcast = 0; iface->default_metric = 0; }
+    if (iface) {
+        iface->broadcast = 0;
+        iface->default_metric = 0;
+        iface->ipv4_address = (struct net_ipv4_address_state){0};
+    }
     net_dhcp_dns_ip = 0;
     net_dhcp_acquired_ms = 0;
     net_config = (struct reliefos_net_config){
@@ -266,14 +92,15 @@ static void net_expire_lease(void)
  */
 void net_apply_dhcp_offer(const struct net_dhcp_offer *offer)
 {
-    uint32_t index = net_interface_next(NET_IF_LOOPBACK);
-    struct net_interface *iface = net_interface_get(index);
+    uint32_t index = net_interface_next(NULL, NET_IF_LOOPBACK);
+    struct net_interface *iface = net_interface_get(NULL, index);
     net_arp_cache_clear_on(index);
     net_config.local_ip = offer->yiaddr;
     net_config.subnet_mask = offer->subnet_mask ? offer->subnet_mask : RELIEFOS_NET_DEFAULT_SUBNET_MASK;
     if (iface) {
         iface->broadcast = net_config.local_ip | ~net_config.subnet_mask;
         iface->default_metric = 0;
+        iface->ipv4_address = (struct net_ipv4_address_state){0};
     }
     net_config.gateway_ip = offer->router_ip;
     net_dhcp_dns_ip = offer->dns_ip;
@@ -450,18 +277,20 @@ void net_device_info(uint32_t *flags, uint64_t *mac_value, uint32_t *local_ip)
 }
 
 /** @brief Apply Linux IPv6 address and route ioctls for an IPv6 socket.
+ * @param ns Borrowed socket network, NULL for the initial network.
  * @param request Supported address or route mutation command.
  * @param address User pointer to a native in6_ifreq or in6_rtmsg.
  * @return Zero or negative errno. The current task must hold CAP_NET_ADMIN;
  * imported bytes are owned locally and no user reference crosses a wait.
+ * Authority is checked against the creating network's user namespace.
  */
-int net_ipv6_interface_ioctl(uint32_t request, uint64_t address)
+int net_ipv6_interface_ioctl(struct net_namespace *ns, uint32_t request, uint64_t address)
 {
     struct task *task = sched_current_task();
     if (request != SIOCSIFADDR && request != SIOCDIFADDR &&
         request != SIOCADDRT && request != SIOCDELRT)
-        return net_interface_ioctl(request, address);
-    if (!task || !(task->cap_effective & (1ULL << CAP_NET_ADMIN))) return -LINUX_EPERM;
+        return net_interface_ioctl(ns, request, address);
+    if (!task || !task_ns_capable(task, ns ? ns->user_ns : NULL, CAP_NET_ADMIN)) return -LINUX_EPERM;
     if (request == SIOCSIFADDR || request == SIOCDIFADDR) {
         struct in6_ifreq input;
         int rc = socket_user_import(task, address, &input, sizeof(input));
@@ -476,7 +305,7 @@ int net_ipv6_interface_ioctl(uint32_t request, uint64_t address)
         else if (!__builtin_memcmp(entry.address.s6_addr,
                     (const uint8_t[16]){0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1},16))
             entry.scope = 254;
-        return net_ipv6_address_update(&entry, request == SIOCDIFADDR);
+        return net_ipv6_address_update(ns, &entry, request == SIOCDIFADDR);
     }
     struct in6_rtmsg input;
     int rc = socket_user_import(task, address, &input, sizeof(input));
@@ -491,5 +320,5 @@ int net_ipv6_interface_ioctl(uint32_t request, uint64_t address)
     struct net_ipv6_route route = {.destination = input.rtmsg_dst, .gateway = input.rtmsg_gateway,
         .prefix_length = input.rtmsg_dst_len, .ifindex = (uint32_t)input.rtmsg_ifindex,
         .metric = input.rtmsg_metric, .flags = input.rtmsg_flags, .valid_until = UINT64_MAX};
-    return net_ipv6_route_update(&route, request == SIOCDELRT);
+    return net_ipv6_route_update(ns, &route, request == SIOCDELRT);
 }

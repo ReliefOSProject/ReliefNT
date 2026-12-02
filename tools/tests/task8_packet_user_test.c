@@ -14,6 +14,8 @@
 
 static uint64_t blocked;
 static bool contended;
+int user_range_readable(uint64_t address, uint64_t length)
+{ return user_range_ok(address, length) ? 0 : -LINUX_EFAULT; }
 struct task_file *task_file_for_io(struct task *task, int fd)
 { return task->syscall_file && task->syscall_fd == fd ? task->syscall_file : task_file_for_fd(task, fd); }
 int swap_prepare_user_range(struct task *task, uint64_t address, uint64_t length, bool output)

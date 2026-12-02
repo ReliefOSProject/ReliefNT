@@ -6,7 +6,8 @@
  * @param fd Signed low-32-bit descriptor, resolved through syscall admission.
  * @param offset Signed Linux byte offset or opaque directory position cookie.
  * @param whence Linux SEEK_SET/CUR/END/DATA/HOLE selector, low 32 bits.
- * @return New position, negative errno or internal metadata retry. Directories
+ * @return New position, negative errno or internal metadata retry. Namespace
+ * handles return ESPIPE for valid whence. Directories
  * preserve backend cookies without record-size conversion. Ordinary END/DATA/
  * HOLE use fresh actual-provider metadata, with the conservative permitted
  * all-data/EOF-hole interpretation. The OFD position is reserved before any
@@ -21,6 +22,7 @@ int64_t syscall_seek_object(struct task *task,int32_t fd,int64_t offset,uint32_t
     bool directory=file->node.type==RELIEFOS_FS_TYPE_DIR;
     if(!directory && file->node.type!=RELIEFOS_FS_TYPE_FILE)return -LINUX_ESPIPE;
     if(whence>4 || (directory && whence>RELIEFOS_SEEK_CUR))return -RELIEFOS_EINVAL;
+    if(file->node.flags&STORAGE_NODE_FLAG_NSFS)return -LINUX_ESPIPE;
     if(file->io_owner && file->io_owner!=task->pid)return -RELIEFOS_EAGAIN;
     file->io_owner=task->pid;
     int64_t base=whence==RELIEFOS_SEEK_CUR ? (int64_t)file->offset : 0;

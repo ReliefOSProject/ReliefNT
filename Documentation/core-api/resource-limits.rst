@@ -207,7 +207,7 @@ fbdev 的 ``smem_start`` 与用户设备映射的 PFN 保持物理地址语义�
 
 ``tools/tests/resource_capacity_runtime_probe.c`` 是原生 Linux ABI 容量探针，
 ``tools/tests/tcp_runtime_probe.c`` 连接测试编排提供的本地 TCP 对端。
-二者可用 musl 静态构建。完整镜像、私有磁盘和 QEMU 编排归 ReliefOS 持有，
+二者可用 glibc 静态构建。完整镜像、私有磁盘和 QEMU 编排归 ReliefOS 持有，
 宿主 Linux 上通过只证明参考行为，不能代替 ReliefOS 来宾验证。
 
 ``tools/tests/kmodules/memory_layout_probe`` 是独立 Apache-2.0 外部模块，

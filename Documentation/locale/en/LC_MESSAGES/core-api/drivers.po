@@ -328,3 +328,6 @@ msgid "现代 VirtIO PCI 块设备，提供 ``/dev/vd*``。传输、4Kn 与根�
 msgstr ""
 "Modern VirtIO PCI block devices, exposed as ``/dev/vd*``. See :doc"
 ":`virtio-blk` for the transport, 4Kn, and root-device support boundaries."
+
+msgid "Bochs VBE 后端在启动初始化时将可编程的 24 位表面切换为原尺寸的 XRGB8888， 使 fbdev 首次公布的像素布局与后续模式设置保持一致。固定固件表面保留原生 24 位布局。原启动表面与 VBE 显存的物理预留范围均保留到稀疏映射完成。"
+msgstr "During boot initialization the Bochs VBE backend changes a programmable 24-bit surface to XRGB8888 at the same dimensions, keeping the initial fbdev pixel layout consistent with subsequent mode setting. Fixed firmware surfaces retain their native 24-bit layout. Physical reservations for both the original boot surface and VBE video memory survive sparse-map construction."

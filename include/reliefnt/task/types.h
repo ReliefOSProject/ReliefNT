@@ -12,7 +12,7 @@
 #include <reliefnt/eevdf.h>
 #include <reliefnt/heap.h>
 #include <reliefos/auth_abi.h>
-#include <reliefos/elf_abi.h>
+#include <reliefnt/elf.h>
 #include <linux/resource.h>
 #include <linux/time.h>
 #include <linux/uio.h>
@@ -27,6 +27,7 @@ struct drm_file;
 struct drm_prime_file;
 struct task_epoll_watch;
 struct task_identity;
+struct cgroup;
 struct vfs_exec_source;
 struct task_transfer_state;
 struct seccomp_filter;
@@ -118,9 +119,11 @@ struct task_file {
     uint32_t scm_gc_seen;
     bool proc_counted;
     uint64_t socket_ino; /* Numeric socket identity, never a pointer. */
+    uint64_t socket_cookie; /* Lazily assigned SO_COOKIE on the canonical OFD. */
     uint32_t flags;
     uint32_t fd_flags;
     uint32_t flock_type;
+    uint64_t record_lock_owner; /* Stable OFD lock serial, preserved on promotion. */
     uint32_t kind;
     uint32_t io_owner;
     /* Epoll watches borrow this stable OFD identity and detach before final free. */
@@ -133,6 +136,7 @@ struct task_file {
     struct vfs_open_file *provider_file; /* Optional state shared by this canonical OFD. */
     struct character_file *character_file; /* Exact character provider owned once per canonical OFD. */
     bool inode_write_access; /* One writable lease per canonical OFD. */
+    bool mount_write_access; /* Writer charge against path_ref's attachment. */
     bool notify_open; /* OPEN was published for this OFD; emit CLOSE only once. */
     uint64_t offset;
     uint64_t aux;
@@ -167,6 +171,7 @@ struct task_file {
 #define TASK_FILE_KIND_INOTIFY 5u
 #define TASK_FILE_KIND_DRM_SYNC 6u /* aux: OFD-owned Linux sync_file. */
 #define TASK_FILE_KIND_PIDFD 7u   /* aux: owned task_identity, aux2: identity inode. */
+#define TASK_FILE_KIND_FS_CONTEXT 8u /* aux: OFD-owned filesystem configuration. */
 
 static inline struct task_file *task_file_description(struct task_file *file)
 {
@@ -250,6 +255,8 @@ enum task_kind {
 #define TASK_FLAG_FORK_NOEXEC 0x00000100u
 #define TASK_FLAG_ORPHAN_NOTIFY 0x00000200u
 #define TASK_FLAG_PDEATH_NOTIFY 0x00000400u
+/* Internal launch has a PID but is not published as a runnable cgroup member. */
+#define TASK_FLAG_LAUNCH_PREPARING 0x00000800u
 
 /* A stopped or continued child retains its task slot until its parent has
  * observed the state transition through waitpid. */
@@ -335,6 +342,7 @@ struct task_fd_table_state {
 };
 
 struct task_fs_paths {
+    struct vfs_namespace *ns; /* Owned independently of root/cwd attachment membership. */
     struct vfs_path root,cwd;
 };
 
@@ -371,7 +379,7 @@ struct task_signal_state {
 
 /* Linux POSIX timers are per-process objects, but the native task table is
  * also the ownership boundary for this kernel.  Timer ids are small integers
- * scoped to the task that created them, matching the ids exposed by musl. */
+ * scoped to their creating task and exposed through the Linux syscall ABI. */
 struct task_posix_timer {
     uint32_t used;
     uint32_t id;
@@ -393,6 +401,7 @@ struct task_groups {
 };
 
 struct task_credentials_state {
+    struct user_namespace *user_ns; /**< Owning user namespace; NULL is the initial namespace. */
     uint32_t uid;
     uint32_t gid;
     uint32_t euid;
@@ -451,6 +460,7 @@ struct task_rlimit_state {
     struct linux_rlimit64 core;
     struct linux_rlimit64 memlock;
     struct linux_rlimit64 fsize;
+    struct linux_rlimit64 rtprio;
 };
 
 struct sysv_sem_array;
@@ -514,6 +524,7 @@ struct task_lookup_extra;
 struct task_lookup_scope {
     struct task_lookup_path paths[2];
     struct task_lookup_extra *extra;
+    struct vfs_namespace *ns; /* Owned from the first retained pathname operand. */
     uint64_t number,args[6];
     uint64_t ioctl_deadline_us; /* Absolute deadline of a suspended driver wait. */
     uint64_t ioctl_target_sequence;
@@ -524,6 +535,12 @@ struct task_lookup_scope {
 struct task {
     /* Lazily allocated PID identity, retained independently by proc inodes. */
     struct task_identity *identity_token;
+    /* Owned UTS scope, retained across exec and until task retirement. */
+    struct uts_namespace *uts_ns;
+    /* Owned network scope, retained independently by each created socket. */
+    struct net_namespace *net_ns;
+    /* Owned non-root membership or zombie charge, protected by scheduler_lock. */
+    struct cgroup *cgroup;
     uint64_t proc_read_chars, proc_write_chars, proc_read_calls, proc_write_calls;
     uint64_t proc_read_bytes, proc_write_bytes;
     /* Group-leader CPU time retained when retired thread slots are reused.
@@ -535,6 +552,8 @@ struct task {
     bool nproc_exceeded;
     /* Copied by fork/clone and retained by exec; only uname.sysname changes. */
     bool uname_linux;
+    /* Process property on the thread-group leader; accessed atomically at runtime. */
+    bool child_subreaper;
 #ifdef CONFIG_SECCOMP_FILTER
     struct seccomp_filter *seccomp_filter;
     uint32_t seccomp_count; /* Last published count, also visible for zombies. */
@@ -718,6 +737,7 @@ struct task {
     union {
         struct task_credentials_state credentials;
         struct {
+            struct user_namespace *user_ns;
             uint32_t uid;
             uint32_t gid;
             uint32_t euid;

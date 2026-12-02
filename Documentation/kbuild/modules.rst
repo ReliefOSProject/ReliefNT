@@ -35,6 +35,10 @@ O/include/config/module.abi。安装目录为 /lib/modules/<release>/kernel/，
 和用户模块。覆盖已修改的受管文件会导致明确错误；不再生成的旧文件若被
 用户修改则予以保留，不将它作为陈旧产物删除。
 
+内核构建标识及 SOURCE_DATE_EPOCH 纳入 ABI 摘要，构建信息变化会产生新的
+release。要从不包含 Git 元数据的源码归档重现原有 release，需要向 make
+提供相同的 RELIEFNT_SOURCE_ID 和 SOURCE_DATE_EPOCH。
+
 模块元数据
 ==========
 
@@ -93,7 +97,7 @@ OBJCOPY。改变内核架构、PROFILE、编译策略或头文件应从完整源
 加载器校验完整 vermagic、类型 CRC、依赖和参数，并实现 Linux 编号的
 init_module、finit_module、delete_module；调用者需要 CAP_SYS_MODULE。
 finit_module 不支持的装载标志明确返回错误。delete_module 与 Linux 6.12
-禁用强制卸载的配置一致，接受 BusyBox 使用的 O_EXCL，并忽略额外位；
+禁用强制卸载的配置一致，接受用户态模块工具传入的 O_EXCL，并忽略额外位；
 O_TRUNC 也不会绕过引用、exit 或硬件停止检查。finit_module 使用独立文件快照，不移动共享
 文件偏移；已有可写文件描述会阻止快照，快照期间也不能新增可写打开。
 

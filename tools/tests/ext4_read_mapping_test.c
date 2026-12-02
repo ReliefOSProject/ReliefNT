@@ -55,6 +55,14 @@ int storage_ext4_cache_read_blocks(struct storage_volume *v, uint64_t physical,
     memcpy(out, media + physical * v->ext4.block_size, blocks * v->ext4.block_size);
     memset(scratch, 0xee, sizeof(scratch)); return 0;
 }
+/* This mapping-only fixture leaves speculation to the real cache suite. */
+int storage_ext4_cache_read_window(struct storage_volume *v, uint64_t first,
+                                   uint32_t count, uint32_t window, void *out)
+{
+    assert(window >= count);
+    return storage_ext4_cache_read_blocks(v, first, count, out);
+}
+
 
 static uint8_t oracle(uint64_t byte)
 {

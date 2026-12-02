@@ -26,6 +26,8 @@ struct reliefos_permissions {
     uint32_t gid;
 };
 /** @brief Assemble the initial shared namespace from explicit boot roles.
+ * @param mount_boot_esp True to attach the discovered ESP at /boot. False
+ * leaves boot mount policy to the real root's fstab.
  * @return Zero or negative errno. Called once after root/controller probing,
  * before kernel configuration readers, runtime-directory preparation or PID1,
  * under exclusive execution ownership with synchronous storage. Publishes
@@ -34,7 +36,7 @@ struct reliefos_permissions {
  * Failure retires unpublished mounts and this call's new shm context; existing
  * backends are never destroyed. No graph/module lock spans provider callbacks.
  */
-int storage_namespace_bootstrap(void);
+int storage_namespace_bootstrap(bool mount_boot_esp);
 
 /* Legacy installation records are internal-only while boot storage is being
  * simplified.  They are deliberately absent from the public SDK; userland
@@ -107,9 +109,10 @@ struct vfs_mount;
  * @param uid Root inode owner filesystem UID.
  * @param gid Root inode owner filesystem GID.
  * @param out Receives one owned detached mount; empty on every failure.
- * @return Zero or negative option/quota/allocation/capacity errno. No target
- * pathname is stored. Final path/mount put destroys the owned backend after
- * all inode pins retire. Caller holds execution ownership, no graph locks.
+ * @return Zero or negative option/quota/allocation/capacity errno. Runtime
+ * tmpfs uses a separate RAM-only ID registry, not a disk slot. No target
+ * pathname is stored. Final retirement destroys the backend and releases its
+ * ID once all mount/inode pins retire. Caller holds execution, no graph locks.
  */
 int storage_new_tmpfs_mount(const char *source,uint64_t flags,const char *options,
                                uint32_t uid,uint32_t gid,struct vfs_mount **out);
@@ -194,7 +197,12 @@ struct storage_ext4_fiemap_extent { uint64_t logical,physical,length; uint32_t f
 int storage_fallocate_node(struct storage_node *node,uint32_t mode,uint64_t offset,uint64_t length);
 int storage_fiemap_node(const struct storage_node *,uint64_t,uint64_t,
                        struct storage_ext4_fiemap_extent *,uint32_t,uint32_t *);
-int storage_node_mount_flags(const struct storage_node *node, uint64_t *flags);
+/** @brief Read native mount flags without acquiring disk I/O ownership.
+ * @param node Required live native node. @param mount_flags Output flags.
+ * @return Zero or negative input/absent-volume errno. Takes execution exclusion
+ * and supports both disk-table instances and private/public tmpfs.
+ */
+int storage_node_mount_flags(const struct storage_node *node, uint64_t *mount_flags);
 int storage_tmpfs_get_page(const struct storage_node *node, uint64_t offset, uint64_t *phys);
 /** @brief Query tmpfs inode page residency without allocating it.
  * @param node Borrowed backing identity. @param offset Page-aligned byte offset.
@@ -224,17 +232,24 @@ int storage_tmpfs_fallocate(struct storage_node *node,uint32_t mode,uint64_t off
 int storage_shmem_create(uint32_t uid, uint32_t gid, struct storage_node *node,
                           struct storage_inode_ref **reference);
 /** @brief Settle native filesystem writeback before its registered device flush.
- * @param volume_id Existing native volume slot.
+ * @param volume_id Existing disk-table or runtime tmpfs volume ID.
  * @return Zero or first writeback/transport errno; absent/not-ready is ENODEV.
  * Acquires execution exclusion, saves/restores async state and pins provider
  * code through callbacks without holding any filesystem/device registry lock.
  */
 int storage_sync_volume(uint32_t volume_id);
-/** @brief Sync every ready volume while retaining the first observed error.
+/** @brief Sync the ready disk-table volumes, retaining the first error.
  * @return Zero or first native writeback/transport errno; later instances are
  * still attempted. Acquires execution exclusion, delegates per-volume ordering.
+ * Runtime tmpfs has no persistent writeback; namespace sync uses actual mounts.
  */
 int storage_sync_all(void);
+/** @brief Service due native writeback without taking over another task's I/O.
+ * @param now Current monotonic boot tick.
+ * Called from the permanent worker under execution ownership, without graph,
+ * module or transport locks. Active mounted volumes pin their providers.
+ */
+void storage_writeback_expired(uint64_t now);
 int storage_sync_disk(uint32_t disk_id);
 int storage_write_held_node(struct storage_node *node, uint64_t offset,
                             const void *buffer, uint32_t length, uint32_t *written);
@@ -293,6 +308,14 @@ struct storage_read_cursor {
 /* Native inode carrying st_rdev; first_cluster remains its inode identity. */
 #define STORAGE_NODE_FLAG_RDEV 0x00100000u
 #define STORAGE_NODE_FLAG_SQUASHFS 0x00200000u
+/* Instance-bound devpts inode, resolved before global rdev dispatch. */
+#define STORAGE_NODE_FLAG_DEVPTS 0x00400000u
+/* Generated cgroup2 controls, not regular-file data for RLIMIT_FSIZE. */
+#define STORAGE_NODE_FLAG_CGROUP 0x00800000u
+/* Metadata-only nsfs inode. Authority to join comes from the held VFS path. */
+#define STORAGE_NODE_FLAG_NSFS 0x01000000u
+/* Anonymous pipe inode, whose retained backend owns its stream identity. */
+#define STORAGE_NODE_FLAG_PIPEFS 0x02000000u
 #define STORAGE_SYSFS_DEVICE 202u
 #define STORAGE_NODE_FLAG_DEV_LINK 0x00000200u
 /* Anonymous filesystem device numbers, also exported in proc mountinfo. */
@@ -301,8 +324,8 @@ struct storage_read_cursor {
 
 /**
  * @brief Read the Linux device identity of a mounted filesystem under the mount lock.
- * @param volume_id Mounted-volume slot, distinct from a block device's encoded ID.
- * @return Linux dev_t matching mountinfo and stat, or zero for an unavailable slot.
+ * @param volume_id Disk-table or runtime tmpfs volume ID, not a block dev_t.
+ * @return Linux dev_t matching mountinfo and stat, or zero for an unavailable ID.
  */
 uint64_t storage_volume_device(uint32_t volume_id);
 
@@ -398,27 +421,17 @@ void storage_release_task_io(uint32_t pid);
  */
 void storage_drain_task_io(uint32_t pid);
 /**
- * @brief Mount the installer's root filesystem from boot info.
- * @param boot Parsed Multiboot module list; may be NULL.
- * @return Nothing. Missing or invalid module data is logged and leaves the
- *         root volume cleared.
- * @context Boot setup before storage syscalls are available. The selected
- *          module remains reserved for the mounted volume's lifetime.
+ * @brief Probe the physical root using the kernel boot selector.
+ * @param boot Decoded Multiboot handoff, or NULL for default discovery.
  */
-void storage_init_installer_root(const struct boot_info *boot);
-/**
- * @brief Mount the root filesystem for this boot.
- * @param boot Parsed Multiboot modules and kernel command line; the installer
- *             RAM disk is located by module name within it.
- * @param ramdisk_root True for an installer or live session, whose root is the
- *                     `reliefos-installer-root` module (or its legacy tag)
- *                     instead of a partition.
- * @return Nothing. A failed RAM-root mount leaves no root ready; the caller
- *         retries through storage_init_installer_root() to report why.
- * @context Boot phase, before any task can issue storage syscalls. Probes and
- *          writes disks through the storage subsystem's own locking.
+void storage_mount_boot_root(const struct boot_info *boot);
+
+/** @brief Attempt the explicitly named plain ext4 root before loading initramfs.
+ * @param boot Borrowed handoff with a root=PARTUUID selector.
+ * @return True with a validated ext4 root ready for namespace construction.
+ * False leaves no attempted mount published. BSP exclusive boot context.
  */
-void storage_mount_boot_root(const struct boot_info *boot, bool ramdisk_root);
+bool storage_try_direct_root(const struct boot_info *boot);
 /**
  * @brief Report whether the reserved runtime-root filesystem instance is ready.
  * @return True after successful native root discovery, false before or on failure.
@@ -430,21 +443,6 @@ bool storage_ready(void);
  * @return Stable lowercase filesystem name, or "none" before a root mounts.
  */
 const char *storage_root_filesystem_name(void);
-/**
- * @brief Report whether the current runtime root is the installer RAM image.
- * @return True for an active reserved installer root, false for disk/absent root.
- * Execution-owned observation only; retains no pointer or module reference.
- */
-bool storage_installer_root_active(void);
-/** @brief Mount a reserved boot-module image through the standard RAM block device.
- * @param image_phys Reserved physical start; mapped only by the boot transport.
- * @param len Sector-aligned bytes, held through shutdown.
- * @return Zero or source/geometry/allocation/provider errno; failure clears the
- * unpublished root. BSP exclusive setup, before namespace users. The transport
- * borrows the direct map, never copies the whole image, and writes only session
- * memory. Filesystem/device ownership survives until final native retirement.
- */
-int storage_mount_ramdisk_root(uint64_t image_phys, uint64_t len);
 /**
  * @brief Read len bytes of node from offset into buf, reporting bytes read in out_read.
  */
@@ -520,7 +518,7 @@ int storage_disk_block_write(uint32_t disk_id, int32_t partition_index,
  * @return Zero or negative ownership/discovery/protected-root/busy errno.
  * Storage execution ownership required; no namespace or module lock spans
  * preparation I/O. Actual volume memberships, including detached held ones,
- * keep the disk busy. Cache invalidation does not transfer device ownership.
+ * keep the disk busy. A successful reread queues shared devtmpfs reconciliation.
  */
 int storage_disk_block_reread(uint32_t disk_id);
 /**

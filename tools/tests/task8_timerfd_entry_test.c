@@ -21,6 +21,8 @@ static uint64_t blocked;
 static unsigned sleeps,releases;
 struct task *sched_current_task(void){return &current;}
 uint32_t sched_current_pid(void){return current.pid;}
+void sched_account_mode(bool kernel){(void)kernel;}
+uint64_t storage_wait_begin(void){assert(locked);return 0;}
 struct task *sched_exec_staged(const struct task *t){(void)t;return NULL;}
 void kernel_execution_lock_irqsave(uint64_t *flags){assert(!locked);locked=true;*flags=0;}
 void kernel_execution_unlock_irqrestore(uint64_t flags){(void)flags;assert(locked);locked=false;}
@@ -37,6 +39,8 @@ void task_lookup_scope_begin(struct task *t,const struct trap_frame *f){assert(t
 void storage_set_io_async_context(bool value){assert(locked);(void)value;}
 uint64_t time_ticks(void){return 100;}
 void sched_sleep_current_until(uint64_t t){assert(locked && t==101);current.state=TASK_BLOCKED;++sleeps;}
+void storage_wait_sleep(uint64_t generation)
+{ assert(locked && !generation);sched_sleep_current_until(time_ticks()+1); }
 void storage_release_task_io(uint32_t pid){assert(locked && pid==current.pid);}
 void task_release_syscall_file(struct task *t)
 {

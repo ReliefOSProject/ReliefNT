@@ -7,7 +7,7 @@ e1000e 实现与验证计划
 
 为 Intel 82574L/82574IT（8086:10d3）和 82583V（8086:150c）提供独立的
 原生 PCIe 以太网驱动。沿用现有单 eth0 网络服务、Linux socket/ioctl ABI
-及原生模块 owner 管理，不修改 BusyBox 或公开 ABI。其他 e1000e 家族设备
+及原生模块 owner 管理，沿用公开 Linux 网络 ABI。其他 e1000e 家族设备
 不在本次设备表中。默认内置，允许配置为 e1000e.ko。
 
 实现采用本项目 Apache-2.0 源码，依据 Intel 寄存器手册；不复制 Linux GPL

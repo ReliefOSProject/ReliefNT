@@ -1,4 +1,5 @@
 #include "internal.h"
+#include <reliefnt/cgroup.h>
 #include <reliefnt/proc_stats.h>
 
 static uint64_t cpu_accounting_add(uint64_t value, uint64_t delta);
@@ -14,6 +15,10 @@ static uint64_t cpu_accounting_add(uint64_t value, uint64_t delta)
     return delta > UINT64_MAX - value ? UINT64_MAX : value + delta;
 }
 
+/** @brief Settle elapsed ticks once to the reserved CPU owner and its cgroup.
+ * @param cpu Online CPU index below SMP_MAX_CPUS.
+ * Caller holds scheduler_lock. Keeps billing blocked, ready and exited owners
+ * until reservation retirement, with no allocation or reference transfer. */
 void cpu_accounting_settle(uint32_t cpu)
 {
     if (!smp_cpu_online(cpu)) {
@@ -34,6 +39,8 @@ void cpu_accounting_settle(uint32_t cpu)
     if (owner && owner->pid && owner->pid == current_pid[cpu] && owner->running_cpu == cpu) {
         cpu_accounting[cpu].busy_ticks = cpu_accounting_add(cpu_accounting[cpu].busy_ticks, delta);
         owner->cpu_ticks = cpu_accounting_add(owner->cpu_ticks, delta);
+        if (delta && cgroup2_account_cpu)
+            cgroup2_account_cpu(owner, delta, cpu_accounting[cpu].kernel_mode);
         if (cpu_accounting[cpu].kernel_mode) {
             cpu_accounting[cpu].system_ticks =
                 cpu_accounting_add(cpu_accounting[cpu].system_ticks, delta);
@@ -48,7 +55,8 @@ void cpu_accounting_settle(uint32_t cpu)
     }
 }
 
-void cpu_accounting_sync(void)
+/** @copydoc sched_cpu_accounting_sync_locked */
+void sched_cpu_accounting_sync_locked(void)
 {
     uint32_t count = smp_cpu_count();
     if (count > SMP_MAX_CPUS) count = SMP_MAX_CPUS;
@@ -83,7 +91,7 @@ void sched_cpu_ticks(uint64_t *busy_ticks, uint64_t *idle_ticks)
 {
     uint64_t flags;
     kernel_spin_lock_irqsave(&scheduler_lock, &flags);
-    cpu_accounting_sync();
+    sched_cpu_accounting_sync_locked();
     uint64_t busy = 0, idle = 0;
     for (uint32_t cpu = 0; cpu < SMP_MAX_CPUS; ++cpu) {
         busy = cpu_accounting_add(busy, cpu_accounting[cpu].busy_ticks);
@@ -104,7 +112,7 @@ void sched_cpu_ticks_per_cpu(uint64_t *busy_ticks, uint64_t *idle_ticks,
     uint64_t flags;
     uint32_t count = capacity < SMP_MAX_CPUS ? capacity : SMP_MAX_CPUS;
     kernel_spin_lock_irqsave(&scheduler_lock, &flags);
-    cpu_accounting_sync();
+    sched_cpu_accounting_sync_locked();
     for (uint32_t i = 0; i < count; ++i) {
         if (busy_ticks) {
             busy_ticks[i] = cpu_accounting[i].busy_ticks;
@@ -123,7 +131,7 @@ void sched_cpu_runtime_snapshot(uint64_t *busy_ticks, uint64_t *idle_ticks,
     uint64_t flags;
     uint32_t count = capacity < SMP_MAX_CPUS ? capacity : SMP_MAX_CPUS;
     kernel_spin_lock_irqsave(&scheduler_lock, &flags);
-    cpu_accounting_sync();
+    sched_cpu_accounting_sync_locked();
     for (uint32_t cpu = 0; cpu < count; ++cpu) {
         if (busy_ticks) {
             busy_ticks[cpu] = cpu_accounting[cpu].busy_ticks;
@@ -151,7 +159,7 @@ uint64_t sched_task_cpu_ticks(const struct task *task, bool process)
 {
     uint64_t flags, result = 0;
     kernel_spin_lock_irqsave(&scheduler_lock, &flags);
-    cpu_accounting_sync();
+    sched_cpu_accounting_sync_locked();
     if (task && !process) result = task->cpu_ticks;
     else if (task) {
         uint32_t group = sched_task_tgid(task);
@@ -224,7 +232,7 @@ uint32_t sched_snapshot(struct task_snapshot_info *out, uint32_t capacity, uint6
     uint64_t flags;
     uint32_t result;
     kernel_spin_lock_irqsave(&scheduler_lock, &flags);
-    cpu_accounting_sync();
+    sched_cpu_accounting_sync_locked();
     if (tick) {
         *tick = scheduler_ticks;
     }
@@ -303,7 +311,7 @@ void sched_cpu_times(uint64_t *user, uint64_t *system, uint64_t *idle, uint32_t 
 {
     uint64_t flags;
     kernel_spin_lock_irqsave(&scheduler_lock, &flags);
-    cpu_accounting_sync();
+    sched_cpu_accounting_sync_locked();
     for (uint32_t i = 0; i < capacity && i < SMP_MAX_CPUS; ++i) {
         user[i] = cpu_accounting[i].user_ticks;
         system[i] = cpu_accounting[i].system_ticks;
@@ -340,7 +348,7 @@ void cpu_accounting_retire_thread(struct task *task)
 void cpu_accounting_task_times_locked(const struct task *task, bool process,
                                       uint64_t *user, uint64_t *system)
 {
-    cpu_accounting_sync();
+    sched_cpu_accounting_sync_locked();
     *user = *system = 0;
     for (uint32_t i = 0; task && task->pid && i < task_count; ++i) {
         const struct task *t = tasks[i];

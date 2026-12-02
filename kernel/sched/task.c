@@ -1,4 +1,5 @@
 #include "internal.h"
+#include <reliefnt/cgroup.h>
 #ifdef CONFIG_SWAP
 /** @brief Cancel a task's optional pressure-refill state and its owned queue link.
  * @param task Execution-owned task, nullable; borrowed without ownership transfer.
@@ -101,10 +102,11 @@ uint64_t sched_user_task_count(uint32_t uid)
     return count;
 }
 
+/** @copydoc task_nproc_denied_locked */
 bool task_nproc_denied_locked(const struct task *task)
 {
     return task && task->uid &&
-        !(task->cap_effective & ((1ULL << CAP_SYS_RESOURCE) | (1ULL << CAP_SYS_ADMIN))) &&
+        !(task_initial_capabilities(task) & ((1ULL << CAP_SYS_RESOURCE) | (1ULL << CAP_SYS_ADMIN))) &&
         user_task_count_locked(task->uid) >= sched_task_limits(task)->nproc.rlim_cur;
 }
 
@@ -134,7 +136,8 @@ void task_release_limits(struct task *task)
 }
 
 /**
- * @brief Initialize native resource defaults without allocating shared limit state.
+ * @brief Initialize native resource defaults, including a zero realtime limit.
+ * Does not allocate shared limit state.
  * @param task Fresh task whose private limits receive memory-scaled defaults.
  */
 static void task_init_limits(struct task *task)
@@ -151,6 +154,8 @@ static void task_init_limits(struct task *task)
         /* INIT_RLIMITS includes CORE even when CONFIG_COREDUMP is disabled. */
         .core = {0, LINUX_RLIM_INFINITY},
         .fsize = {LINUX_RLIM_INFINITY, LINUX_RLIM_INFINITY},
+        /* Linux's initial realtime-priority limit is zero. */
+        .rtprio = {0, 0},
         /* Linux v6.14 resource.h MLOCK_LIMIT / INIT_RLIMITS. */
         .memlock = {8ULL * 1024ULL * 1024ULL, 8ULL * 1024ULL * 1024ULL},
         .as = {LINUX_RLIM_INFINITY, LINUX_RLIM_INFINITY},
@@ -190,6 +195,7 @@ uint32_t task_allocate_pid(void)
  * Caller holds scheduler_lock. Retires old PID identities before reuse so held
  * proc inodes cannot retarget. Preserves recycled thread CPU time on its still
  * published group leader; releases no filesystem or device resources here.
+ * Recycling releases the old task's user and UTS namespace references.
  */
 struct task *alloc_task_slot(void)
 {
@@ -203,6 +209,12 @@ struct task *alloc_task_slot(void)
             task_release_limits(tasks[i]);
             fair_forget(tasks[i]);
             sched_task_identity_detach(tasks[i]);
+            user_namespace_put(tasks[i]->user_ns);
+            tasks[i]->user_ns = NULL;
+            uts_namespace_put(tasks[i]->uts_ns);
+            tasks[i]->uts_ns = NULL;
+            net_namespace_put(tasks[i]->net_ns);
+            tasks[i]->net_ns = NULL;
             struct sched_task_object *object = (struct sched_task_object *)tasks[i];
             object->futex_exit = (struct futex_exit_cursor){0};
             object->exec_prepared = NULL;
@@ -419,27 +431,30 @@ struct task *sched_create_kernel_task(const char *name,uint64_t entry,uint64_t l
  * @brief Allocate a user task, build its address space and stack, and inherit cwd/identity from parent.
  * @param name Borrowed NUL-terminated task name. @param entry User entry address.
  * @param stack_top Initial exclusive stack top. @param parent_pid Inheriting parent.
- * @param flags Initial task flags. @return Published PID, or zero on failure.
- * Prepares PID identity before scheduler locking and retains root state for the task.
+ * @param flags Initial task flags. @return Prepared PID or negative errno.
+ * Prepares the address space and PID identity but neither charges cgroups nor
+ * makes the task runnable. Execution ownership required through final publication.
+ * The prepared child retains the parent's owning user namespace.
  */
-uint32_t sched_create_user_task(const char *name, uint64_t entry, uint64_t stack_top,
+int64_t sched_create_user_task(const char *name, uint64_t entry, uint64_t stack_top,
                                 uint32_t parent_pid, uint32_t flags)
 {
     struct task_identity *identity = sched_task_identity_prepare();
-    if (!identity) return 0;
+    if (!identity) return -LINUX_ENOMEM;
     uint64_t lock_flags;
     kernel_spin_lock_irqsave(&scheduler_lock, &lock_flags);
-    if (task_nproc_denied_locked(sched_find(parent_pid))) {
+    struct task *real_parent = parent_pid ? sched_find(parent_pid) : NULL;
+    if (task_nproc_denied_locked(real_parent)) {
         kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
         sched_task_identity_put(identity);
-        return 0;
+        return -LINUX_EAGAIN;
     }
     struct task *task = alloc_task_slot();
     uint32_t pid;
     if (!task) {
         kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
         sched_task_identity_put(identity);
-        return 0;
+        return -LINUX_ENOMEM;
     }
     pid = task_allocate_pid();
     if (!pid) {
@@ -447,12 +462,11 @@ uint32_t sched_create_user_task(const char *name, uint64_t entry, uint64_t stack
         task->state = TASK_EXITED;
         kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
         sched_task_identity_put(identity);
-        return 0;
+        return -LINUX_ENOMEM;
     }
     task_zero(task);
     task->pid = pid;
     task->start_uptime_ms = time_uptime_ms();
-    struct task *real_parent = parent_pid ? sched_find(parent_pid) : NULL;
     task->parent_pid = real_parent ? sched_task_tgid(real_parent) : parent_pid;
     task->pdeath_parent_pid = parent_pid;
     task->parent_exit_signal = 17;
@@ -485,7 +499,7 @@ uint32_t sched_create_user_task(const char *name, uint64_t entry, uint64_t stack
         task->flags = TASK_FLAG_RESOURCES_RELEASED;
         kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
         sched_task_identity_put(identity);
-        return 0;
+        return -LINUX_ENOMEM;
     }
     task->frame.rip = entry;
     task->frame.cs = RELIEFNT_USER_CS;
@@ -498,7 +512,7 @@ uint32_t sched_create_user_task(const char *name, uint64_t entry, uint64_t stack
     task->state = TASK_BLOCKED;
     task->running_cpu = SCHED_CPU_NONE;
     task->kind = TASK_KIND_USER;
-    task->flags = flags;
+    task->flags = flags | TASK_FLAG_LAUNCH_PREPARING;
     sched_task_identity_bind(task, identity);
     task_clear_identity(task);
     task_copy_cwd(task, "/");
@@ -532,7 +546,6 @@ uint32_t sched_create_user_task(const char *name, uint64_t entry, uint64_t stack
                    (unsigned long long)task->entry,
                    (unsigned long long)task->stack_top,
                    task->flags);
-    ++proc_created;
     kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
     /* The task is still unpublished to its caller; prepare the root identity
      * after dropping scheduler_lock. Reclaim can use its reserve fallback if
@@ -542,18 +555,138 @@ uint32_t sched_create_user_task(const char *name, uint64_t entry, uint64_t stack
     return task->pid;
 }
 
+/** @brief Admit a fully prepared launch and make it runnable in one transaction.
+ * @param pid Prepared task's PID. @return Zero, -ESRCH or -EAGAIN on quota denial.
+ * Caller owns execution and must retire the still uncharged task on failure.
+ * Inherit cgroup membership only from a published, live user parent.
+ */
+int sched_publish_user_task(uint32_t pid)
+{
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    struct task *task = pid ? sched_find(pid) : NULL;
+    int rc = -LINUX_ESRCH;
+    if (task && task->state != TASK_EXITED && (task->flags & TASK_FLAG_LAUNCH_PREPARING)) {
+        const struct task *parent = task->pdeath_parent_pid ? sched_find(task->pdeath_parent_pid) : NULL;
+        if (parent && (parent->kind != TASK_KIND_USER || parent->state == TASK_EXITED ||
+                       (parent->flags & TASK_FLAG_LAUNCH_PREPARING))) parent = NULL;
+        if (cgroup2_fork_allowed && !cgroup2_fork_allowed(parent)) rc = -LINUX_EAGAIN;
+        else {
+            if (cgroup2_fork_commit) cgroup2_fork_commit(task, parent);
+            task->flags &= ~TASK_FLAG_LAUNCH_PREPARING;
+            task->state = TASK_READY;
+            ++proc_created;
+            sched_request_reschedule_all_online();
+            rc = 0;
+        }
+    }
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    if (cgroup2_kick) cgroup2_kick();
+    return rc;
+}
+
+/** @brief Choose a living reaper thread, preferring the process leader.
+ * @param leader Borrowed process leader, nullable.
+ * @return Borrowed live member, or NULL. Caller holds scheduler_lock.
+ * Already exited threads awaiting remote CPU or resource retirement cannot reap.
+ */
+static const struct task *sched_live_reaper_thread_locked(const struct task *leader)
+{
+    if (!leader || leader->kind != TASK_KIND_USER ||
+        (leader->flags & TASK_FLAG_LAUNCH_PREPARING)) return NULL;
+    if (leader->state != TASK_EXITED) return leader;
+    for (uint32_t i = 0; i < task_count; ++i) {
+        const struct task *member = tasks[i];
+        if (member->pid && member->state != TASK_EXITED && sched_task_tgid(member) == leader->pid)
+            return member;
+    }
+    return NULL;
+}
+
+/** @brief Choose the nearest live ancestor subreaper, otherwise PID 1.
+ * @param exiting Task in a process that has no living thread.
+ * @return Borrowed live reaper thread, or NULL before init exists.
+ * Caller holds scheduler_lock; the current kernel has one PID namespace.
+ */
+static const struct task *sched_ancestor_reaper_locked(const struct task *exiting)
+{
+    uint32_t ancestor_pid = exiting->parent_pid;
+    for (uint32_t depth = 0; ancestor_pid > 1 && depth < task_count; ++depth) {
+        const struct task *ancestor = sched_find(ancestor_pid);
+        if (!ancestor) break;
+        if (__atomic_load_n(&ancestor->child_subreaper, __ATOMIC_RELAXED)) {
+            const struct task *reaper = sched_live_reaper_thread_locked(ancestor);
+            if (reaper) return reaper;
+        }
+        ancestor_pid = ancestor->parent_pid;
+    }
+    return sched_live_reaper_thread_locked(sched_find(1));
+}
+
+/** @brief Update process and creating-thread parent links after a first exit.
+ * @param exiting Just-exited task, still retained in the task table.
+ * Caller holds scheduler_lock. A live sibling retains process parentage.
+ * A fully adopted zombie is notified under the same lock as its new parent
+ * assignment, so a later reaper exit cannot redirect a stale signal.
+ */
+static void sched_reparent_on_exit_locked(const struct task *exiting)
+{
+    uint32_t tgid = sched_task_tgid(exiting);
+    const struct task *leader = exiting->pid == tgid ? exiting : sched_find(tgid);
+    const struct task *sibling = sched_live_reaper_thread_locked(leader);
+    const struct task *reaper = sibling;
+    bool resolved = sibling != NULL;
+    if (!sibling) {
+        const struct task *old_parent = sched_find(exiting->parent_pid);
+        if (old_parent && old_parent->process_group != exiting->process_group &&
+            old_parent->process_session == exiting->process_session)
+            sched_mark_orphaned_group(exiting->process_group);
+    }
+    for (uint32_t i = 0; i < task_count; ++i) {
+        struct task *child = tasks[i];
+        if (!child->pid) continue;
+        bool lost_thread = child->pdeath_parent_pid == exiting->pid;
+        bool lost_process = !sibling && child->parent_pid == tgid;
+        if (!lost_thread && !lost_process) continue;
+        if (!resolved) {
+            reaper = sched_ancestor_reaper_locked(exiting);
+            resolved = true;
+        }
+        if (lost_thread) {
+            if (child->pdeath_signal) child->flags |= TASK_FLAG_PDEATH_NOTIFY;
+            child->pdeath_parent_pid = reaper ? reaper->pid : 0;
+        }
+        if (!lost_process) continue;
+        child->parent_pid = reaper ? sched_task_tgid(reaper) : 0;
+        if (!reaper) {
+            child->flags &= ~TASK_FLAG_WAITABLE_CHILD;
+            if (child->state == TASK_EXITED && cgroup2_task_reap) cgroup2_task_reap(child);
+        } else if (child->pid == sched_task_tgid(child) &&
+                   !(child->flags & TASK_FLAG_LAUNCH_PREPARING)) {
+            child->parent_exit_signal = 17; /* SIGCHLD */
+            child->parent_exit_notified = 0;
+            child->flags |= TASK_FLAG_WAITABLE_CHILD;
+            if (child->flags & TASK_FLAG_RESOURCES_RELEASED) sched_notify_parent_exit_locked(child);
+        }
+        /* The new parent may still connect a stopped group to its session. */
+        if (child->process_session == exiting->process_session &&
+            child->process_group != exiting->process_group)
+            sched_mark_orphaned_group(child->process_group);
+    }
+}
+
 /**
- * @brief Publish terminal task state and log its first exit after releasing the scheduler lock.
+ * @brief Publish terminal task state, hand over children and log the first exit.
  * @param pid Task identifier; PID 1 panics and an absent PID has no exit event.
  * @param code Exit status; repeated calls retain the existing status-update and cleanup semantics.
  * The caller must not hold scheduler_lock. Capture a bounded diagnostic under
- * that lock; defer resource release until the CPU reservation is quiescent.
+ * that lock, update cgroup population and parent links once, and defer resource
+ * release until the CPU reservation is quiescent.
  */
 void sched_exit(uint32_t pid, uint64_t code)
 {
     uint64_t flags;
     bool gpu_owner_quiescent = false;
-    bool adopted_zombie = false;
     bool exit_event = false;
     uint32_t exit_pid = 0;
     uint64_t exit_code = 0;
@@ -570,6 +703,7 @@ void sched_exit(uint32_t pid, uint64_t code)
             exiting = tasks[i];
             exit_event = tasks[i]->state != TASK_EXITED;
             if (exit_event) {
+                if (cgroup2_task_exit) cgroup2_task_exit(exiting);
                 exit_pid = tasks[i]->pid;
                 exit_code = code;
                 task_copy_identity_text(exit_name, sizeof(exit_name), tasks[i]->name);
@@ -582,63 +716,7 @@ void sched_exit(uint32_t pid, uint64_t code)
             break;
         }
     }
-    if (exiting && !thread_group_pending(sched_task_tgid(exiting), exiting)) {
-        const struct task *parent = sched_find(exiting->parent_pid);
-        if (parent && parent->process_group != exiting->process_group &&
-            parent->process_session == exiting->process_session)
-            sched_mark_orphaned_group(exiting->process_group);
-    }
-    for (uint32_t i = 0; i < task_count; ++i) {
-        if (exiting && !thread_group_pending(sched_task_tgid(exiting), exiting) &&
-            tasks[i]->parent_pid == sched_task_tgid(exiting)) {
-            if (tasks[i]->process_session == exiting->process_session &&
-                tasks[i]->process_group != exiting->process_group)
-                sched_mark_orphaned_group(tasks[i]->process_group);
-            struct task *reaper = sched_find(1);
-            if (reaper && reaper != exiting && reaper->state != TASK_EXITED) {
-                tasks[i]->parent_pid = 1;
-                /* Thread siblings follow the parent relationship, but only
-                 * process leaders become waitable children of PID 1. */
-                if (tasks[i]->pid == sched_task_tgid(tasks[i])) {
-                    tasks[i]->parent_exit_signal = 17;
-                    tasks[i]->parent_exit_notified = 0;
-                    tasks[i]->flags |= TASK_FLAG_WAITABLE_CHILD;
-                    if (tasks[i]->state == TASK_EXITED &&
-                        tasks[i]->running_cpu == SCHED_CPU_NONE &&
-                        !thread_group_pending(tasks[i]->pid, tasks[i])) adopted_zombie = true;
-                }
-            } else {
-                tasks[i]->parent_pid = 0;
-                tasks[i]->flags &= ~TASK_FLAG_WAITABLE_CHILD;
-            }
-        }
-    }
-    if (exiting && exit_event) {
-        /* Reparent the real-parent link within the surviving thread group
-         * first. Only a dying group hands children to init. This link also
-         * determines which thread can wait with __WNOTHREAD. */
-        uint32_t reaper_pid = 0;
-        if (exiting->kind == TASK_KIND_USER) {
-            uint32_t group = sched_task_tgid(exiting);
-            for (uint32_t i = 0; i < task_count; ++i) {
-                const struct task *candidate = tasks[i];
-                if (candidate->pid && candidate->state != TASK_EXITED &&
-                    sched_task_tgid(candidate) == group) {
-                    reaper_pid = candidate->pid;
-                    break;
-                }
-            }
-        }
-        if (!reaper_pid) {
-            const struct task *init = sched_find(1);
-            if (init && init->state != TASK_EXITED) reaper_pid = 1;
-        }
-        for (uint32_t i = 0; i < task_count; ++i) {
-            if (tasks[i]->pdeath_parent_pid != exit_pid) continue;
-            if (tasks[i]->pdeath_signal) tasks[i]->flags |= TASK_FLAG_PDEATH_NOTIFY;
-            tasks[i]->pdeath_parent_pid = reaper_pid;
-        }
-    }
+    if (exit_event) sched_reparent_on_exit_locked(exiting);
     if (exiting) {
         /* Detach a dying parent before its task slot can be reused. */
         vfork_parent_exit_locked(exiting);
@@ -646,15 +724,12 @@ void sched_exit(uint32_t pid, uint64_t code)
          * after retirement and the mm_release futex work below. */
     }
     kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    if (cgroup2_kick) cgroup2_kick();
     if (exit_event) {
         console_debug("[reliefnt] scheduler task exited pid=%u name=%s code=%llu\n",
                        exit_pid,
                        exit_name,
                        (unsigned long long)exit_code);
-    }
-    if (adopted_zombie) {
-        struct task *reaper = sched_find(1);
-        if (reaper && reaper->state != TASK_EXITED) sched_signal_user_process(1, 17);
     }
     /* Signal delivery takes scheduler locks itself and may terminate a group. */
     for (uint32_t i = 0; i < task_count; ++i) {
@@ -698,6 +773,7 @@ static void sched_release_task_signals(struct task *task)
  * CLONE_FS paths retire only at the final shared holder. Backend cleanup can
  * perform I/O, so the caller must not hold scheduler_lock across this call.
  * Successful release invalidates bounded OOM holder eligibility snapshots.
+ * Nonwaitable tasks release their cgroup pin only after final CPU settlement.
  */
 void sched_release_task_resources(struct task *task)
 {
@@ -712,6 +788,14 @@ void sched_release_task_resources(struct task *task)
     if (!kernel_execution_is_outermost()) return;
     ((struct sched_task_object *)task)->fork_cow_reclaim = (struct fork_cow_reclaim_state){0};
 #endif
+    if (cgroup2_task_reap) {
+        uint64_t cgroup_flags;
+        kernel_spin_lock_irqsave(&scheduler_lock, &cgroup_flags);
+        if (!(task->flags & TASK_FLAG_WAITABLE_CHILD) || !task->parent_pid)
+            cgroup2_task_reap(task);
+        kernel_spin_unlock_irqrestore(&scheduler_lock, cgroup_flags);
+        if (cgroup2_kick) cgroup2_kick();
+    }
     storage_drain_task_io(task->pid);
 #ifdef CONFIG_SWAP
     if(memory_headroom_cancel)memory_headroom_cancel(task);

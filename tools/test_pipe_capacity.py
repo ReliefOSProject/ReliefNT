@@ -13,7 +13,9 @@ with tempfile.TemporaryDirectory(prefix="pipe-capacity-", dir=temporary) as work
     subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-g", "-O1",
                     "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
                     "-fsanitize=address,undefined", "-Iinclude", "-Iinclude/uapi",
-                    "tools/tests/pipe_capacity_test.c", "fs/vfs/object.c", "-o", binary],
+                    "tools/tests/pipe_capacity_test.c", "fs/vfs/object.c",
+                    "fs/vfs/mount_tree.c", "fs/vfs/file.c", "fs/vfs/attributes.c",
+                    "-o", binary],
                    cwd=root, check=True)
     subprocess.run([binary], check=True, timeout=20)
     probe = str(Path(work) / "fionread")
