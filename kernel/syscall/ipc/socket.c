@@ -26,6 +26,7 @@
 #include <reliefnt/time.h>
 #include <reliefnt/permissions.h>
 #include <reliefnt/pty.h>
+#include <reliefnt/pidfd.h>
 #include <reliefos/fs_abi.h>
 #include <reliefos/net_abi.h>
 #include <linux/socket.h>
@@ -143,7 +144,7 @@ struct unix_socket {
     uint32_t state;
     uint32_t type;
     uint32_t peer_handle;
-    uint32_t peer_pid;
+    struct task_identity *peer_identity; /* Held process identity for peer PIDFD. */
     uint32_t shutdown_read;
     uint32_t shutdown_write;
     int32_t error;
@@ -462,6 +463,31 @@ static int unix_address_out(const struct unix_socket *socket, uint64_t address, 
     return unix_name_out(socket ? socket->path : NULL, socket ? socket->path_len : 0, address, length);
 }
 
+/** @brief Borrow the caller's process identity under execution ownership. */
+static struct task_identity *unix_process_identity(struct task *task)
+{
+    uint32_t tgid = sched_task_tgid(task);
+    struct task *leader = tgid == task->pid ? task : sched_find(tgid);
+    return leader ? leader->identity_token : NULL;
+}
+
+/** @brief Replace one socket's owned peer identity without a numeric PID lookup.
+ * @param socket Stable destination endpoint. @param identity Borrowed PID object
+ * or NULL. A missing identity leaves SO_PEERPIDFD unavailable.
+ * @return Zero or an overflow error before modifying the endpoint.
+ */
+static int unix_set_peer_identity(struct unix_socket *socket,
+                                  struct task_identity *identity)
+{
+    if (identity) {
+        int rc = sched_task_identity_retain(identity);
+        if (rc) return rc;
+    }
+    sched_task_identity_put(socket->peer_identity);
+    socket->peer_identity = identity;
+    return 0;
+}
+
 /**
  * @brief Allocate and register a stable AF_UNIX socket object.
  * @param owner_pid Socket owner process identifier.
@@ -590,6 +616,7 @@ static void unix_release_handle(uint32_t handle)
     while (*link && *link != socket) link = &(*link)->registry_next;
     if (*link == socket) *link = socket->registry_next;
     vfs_path_put(&socket->bound_inode);
+    sched_task_identity_put(socket->peer_identity);
     net_namespace_put(socket->net_ns);
     kernel_free(socket);
 }
@@ -3115,12 +3142,18 @@ static int64_t unix_socket_dispatch(uint64_t number, uint64_t a0, uint64_t a1,
             unix_release_handle(left->handle);
             return -RELIEFOS_ENOMEM;
         }
+        struct task_identity *identity = unix_process_identity(task);
+        int ret = unix_set_peer_identity(left, identity);
+        if (!ret) ret = unix_set_peer_identity(right, identity);
+        if (ret) {
+            unix_release_handle(left->handle);
+            unix_release_handle(right->handle);
+            return ret;
+        }
         left->state = UNIX_SOCKET_CONNECTED;
         right->state = UNIX_SOCKET_CONNECTED;
         left->peer_handle = right->handle;
         right->peer_handle = left->handle;
-        left->peer_pid = task->pid;
-        right->peer_pid = task->pid;
         left->peer_credentials = right->credentials;
         right->peer_credentials = left->credentials;
         left_fd = unix_alloc_fd(task, left);
@@ -3160,6 +3193,8 @@ static int64_t unix_socket_dispatch(uint64_t number, uint64_t a0, uint64_t a1,
         uint32_t requested_backlog = (uint32_t)(int32_t)a1;
         if (socket->type == SOCK_DGRAM) return -LINUX_EOPNOTSUPP;
         if (!socket->path_len || socket->state == UNIX_SOCKET_CONNECTED) return -RELIEFOS_EINVAL;
+        int ret = unix_set_peer_identity(socket, unix_process_identity(task));
+        if (ret) return ret;
         if (requested_backlog > UNIX_SOCKET_BACKLOG_MAX)
             requested_backlog = UNIX_SOCKET_BACKLOG_MAX;
         socket->backlog = requested_backlog;
@@ -3167,6 +3202,7 @@ static int64_t unix_socket_dispatch(uint64_t number, uint64_t a0, uint64_t a1,
         socket->pending_limit = requested_backlog + 1u;
         socket->state = UNIX_SOCKET_LISTEN;
         socket->credentials = (struct ucred){(int32_t)sched_task_tgid(task), task->euid, task->egid};
+        socket->peer_credentials = socket->credentials;
         kernel_poll_readiness_notify();
         return 0;
     }
@@ -3213,14 +3249,18 @@ static int64_t unix_socket_dispatch(uint64_t number, uint64_t a0, uint64_t a1,
         if (ret < 0) return ret;
         server = unix_alloc(listener->owner_pid, listener->type, listener->net_ns);
         if (!server) return -RELIEFOS_ENOMEM;
+        ret = unix_set_peer_identity(server, unix_process_identity(task));
+        if (!ret) ret = unix_set_peer_identity(socket, listener->peer_identity);
+        if (ret) {
+            unix_release_handle(server->handle);
+            return ret;
+        }
         server->state = UNIX_SOCKET_CONNECTED;
         server->passcred = listener->passcred;
         server->unaccepted = 1;
         socket->state = UNIX_SOCKET_CONNECTED;
         socket->peer_handle = server->handle;
-        socket->peer_pid = listener->owner_pid;
         server->peer_handle = socket->handle;
-        server->peer_pid = task->pid;
         server->peer_credentials = (struct ucred){(int32_t)sched_task_tgid(task), task->euid, task->egid};
         socket->peer_credentials = listener->credentials;
         server->credentials = listener->credentials;
@@ -3429,6 +3469,66 @@ static int unix_socket_option(struct unix_socket *socket, bool setting, int leve
 }
 
 /**
+ * @brief Return the native 64-bit identifier of an open socket.
+ * @param task Current userspace task under the syscall execution transaction.
+ * @param file Borrowed canonical socket description, preserved across aliases.
+ * @param address User buffer for the cookie.
+ * @param length User pointer to the buffer capacity and resulting length.
+ * @return Zero, a user copy error, or EINVAL for a buffer below eight bytes.
+ * The execution transaction serializes lazy issuance across all socket families.
+ */
+static int socket_cookie_out(struct task *task, struct task_file *file,
+                             uint64_t address, uint64_t length)
+{
+    static uint64_t last_cookie;
+    socklen_t capacity;
+    int ret = socket_user_length(task, length, &capacity);
+    if (ret) return ret;
+    if ((int32_t)capacity < (int32_t)sizeof(file->socket_cookie))
+        return -LINUX_EINVAL;
+    ret = socket_user_prepare(task, address, sizeof(file->socket_cookie), true);
+    if (ret) return ret;
+    if (!user_range_writable(address, sizeof(file->socket_cookie))) return -LINUX_EFAULT;
+
+    if (!file->socket_cookie) {
+        if (++last_cookie == 0) ++last_cookie;
+        file->socket_cookie = last_cookie;
+    }
+    __builtin_memcpy((void *)(uintptr_t)address, &file->socket_cookie,
+                     sizeof(file->socket_cookie));
+    *(socklen_t *)(uintptr_t)length = sizeof(file->socket_cookie);
+    return 0;
+}
+
+/** @brief Copy out a close-on-exec pidfd for the retained peer identity.
+ * @param task Current userspace task, serialized against descriptor changes.
+ * @param peer Borrowed socket's peer identity, nullable.
+ * @param address User buffer for the native integer result.
+ * @param length In/out Linux socklen_t pointer.
+ * @return Zero, ENODATA for absent peer identity, or copy/descriptor errno.
+ * Prepare both user operands before publishing any new descriptor.
+ */
+static int socket_peer_pidfd_out(struct task *task, struct task_identity *peer,
+                                 uint64_t address, uint64_t length)
+{
+    socklen_t capacity;
+    int ret = socket_user_length(task, length, &capacity);
+    if (ret) return ret;
+    if ((int32_t)capacity < 0) return -LINUX_EINVAL;
+    if (!peer) return -LINUX_ENODATA;
+
+    socklen_t size = capacity < sizeof(int) ? capacity : sizeof(int);
+    ret = socket_user_prepare(task, address, size, true);
+    if (ret) return ret;
+    if (size && !user_range_writable(address, size)) return -LINUX_EFAULT;
+    int fd = task_pidfd_install(task, peer, 0);
+    if (fd < 0) return fd;
+    if (size) __builtin_memcpy((void *)(uintptr_t)address, &fd, size);
+    *(socklen_t *)(uintptr_t)length = size;
+    return 0;
+}
+
+/**
  * @brief Route native socket syscalls to UNIX, TCP, UDP, raw and netlink handlers.
  * @param number Linux syscall number.
  * @param a0 First native syscall argument.
@@ -3462,7 +3562,13 @@ int64_t syscall_socket_dispatch(uint64_t number, uint64_t a0, uint64_t a1,
         task = sched_current_task();
         file = task_file_for_io(task, (int)a0);
         if (!file) return -RELIEFOS_EBADF;
+        if (number == __NR_getsockopt && (int)a1 == SOL_SOCKET && (int)a2 == SO_COOKIE &&
+            (file->flags & TASK_FILE_FLAG_SOCKET))
+            return socket_cookie_out(task, file, a3, a4);
         struct unix_socket *socket = unix_from_file(file);
+        if (number == __NR_getsockopt && (int)a1 == SOL_SOCKET && (int)a2 == SO_PEERPIDFD &&
+            (file->flags & TASK_FILE_FLAG_SOCKET))
+            return socket_peer_pidfd_out(task, socket ? socket->peer_identity : NULL, a3, a4);
         if (socket) return unix_socket_option(socket, number == __NR_setsockopt,
                                              (int)a1, (int)a2, a3, a4);
         if (file->flags & TASK_FILE_FLAG_SOCKET_INET)

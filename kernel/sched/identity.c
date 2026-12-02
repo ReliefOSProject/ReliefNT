@@ -41,6 +41,15 @@ void sched_task_identity_bind(struct task *task, struct task_identity *identity)
     if (sched_oom_membership_changed) sched_oom_membership_changed();
 }
 
+/** @copydoc sched_task_identity_retain */
+int sched_task_identity_retain(struct task_identity *identity)
+{
+    if (!identity) return -ESRCH;
+    if (identity->references == UINT64_MAX) return -EOVERFLOW;
+    ++identity->references;
+    return 0;
+}
+
 /** @brief Retain only a previously prepared PID identity, without heap work.
  * @param task Execution-owned task. @param out Empty required identity output.
  * @return Zero with one owned reference or -EINVAL/-ESRCH/-EOVERFLOW.
@@ -50,27 +59,20 @@ int sched_task_identity_get_existing(struct task *task, struct task_identity **o
     if(!out)return -EINVAL;
     *out=NULL;
     if(!task || !task->pid || !task->identity_token)return -ESRCH;
-    struct task_identity *identity=task->identity_token;
-    if (identity->references==UINT64_MAX) return -EOVERFLOW;
-    ++identity->references;*out=identity;return 0;
+    int rc = sched_task_identity_retain(task->identity_token);
+    if (!rc) *out = task->identity_token;
+    return rc;
 }
 
-/** @brief Retain one OFD-owned PID identity and assign its stable inode number.
- * @param task Borrowed published target under execution ownership.
- * @param out Required output receiving one reference, NULL on failure.
- * @param ino Required kernel output receiving the identity's inode number.
- * @return Zero, or -EINVAL/-ESRCH/-EOVERFLOW without an acquired reference.
- * Does not allocate or take locks; the caller serializes identity access.
- */
-int sched_task_pidfd_get(struct task *task, struct task_identity **out, uint64_t *ino)
+/** @copydoc sched_task_pidfd_get */
+int sched_task_pidfd_get(struct task_identity *identity, uint64_t *ino)
 {
-    int rc = sched_task_identity_get_existing(task, out);
+    if (!ino) return -EINVAL;
+    int rc = sched_task_identity_retain(identity);
     if (rc) return rc;
-    struct task_identity *identity = *out;
     if (!identity->pidfd_inode) {
         if (last_pidfd_inode == UINT64_MAX) {
             sched_task_identity_put(identity);
-            *out = NULL;
             return -EOVERFLOW;
         }
         identity->pidfd_inode = ++last_pidfd_inode;

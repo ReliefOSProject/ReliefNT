@@ -307,7 +307,8 @@ static void check_retired_thread_usage(void)
     struct task_identity *identity;
     uint64_t ino;
     sched_task_identity_bind(leader, sched_task_identity_prepare());
-    assert(sched_task_pidfd_get(leader, &identity, &ino) == 0);
+    identity = leader->identity_token;
+    assert(sched_task_pidfd_get(identity, &ino) == 0);
     struct linux_rusage before, after;
     assert(sched_wait_identity(parent->pid, identity, LINUX_WEXITED | LINUX_WNOWAIT,
                                NULL, &before) == leader->pid);

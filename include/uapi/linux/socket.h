@@ -72,6 +72,8 @@ struct sockaddr_un {
 #define SO_TIMESTAMP SO_TIMESTAMP_OLD
 #define SO_PROTOCOL 38
 #define SO_DOMAIN 39
+#define SO_COOKIE 57
+#define SO_PEERPIDFD 77
 
 #define SCM_RIGHTS 1
 #define SCM_CREDENTIALS 2

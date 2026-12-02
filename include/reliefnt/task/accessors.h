@@ -11,19 +11,23 @@
  * its own reference until reap/recycle; proc inodes keep independent references.
  */
 int sched_task_identity_get(struct task *task,struct task_identity **out);
+/** @brief Retain a borrowed PID object even after its task has been reaped.
+ * @param identity Caller-pinned PID object. No allocation or locking.
+ * @return Zero with an independent reference, or -ESRCH/-EOVERFLOW.
+ */
+int sched_task_identity_retain(struct task_identity *identity);
 /** @brief Retain an already prepared PID identity without allocating.
  * @param task Execution-owned live task. @param out Empty identity output.
  * @return Zero or -EINVAL/-ESRCH/-EOVERFLOW; success transfers one reference.
  */
 int sched_task_identity_get_existing(struct task *task, struct task_identity **out);
 /** @brief Retain one OFD-owned PID reference and its stable anonymous inode.
- * @param task Borrowed published target under execution ownership.
- * @param out Required output receiving one reference, NULL on failure.
+ * @param identity Borrowed PID object under execution ownership.
  * @param ino Required kernel output receiving the stable inode number.
  * @return Zero, or -EINVAL/-ESRCH/-EOVERFLOW without retaining a reference.
  * Caller serializes identity access; no allocation or lock acquisition.
  */
-int sched_task_pidfd_get(struct task *task, struct task_identity **out, uint64_t *ino);
+int sched_task_pidfd_get(struct task_identity *identity, uint64_t *ino);
 /** @brief Release one OFD's watch and retained PID reference on final close.
  * @param identity Owned pidfd reference, or NULL, under execution ownership.
  * Frees only the final reference; no I/O or additional locking.

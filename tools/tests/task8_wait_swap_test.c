@@ -79,7 +79,8 @@ static void check_pidfd_wait_swap(struct task *child)
     struct task_identity *identity;
     uint64_t ino;
     sched_task_identity_bind(child, sched_task_identity_prepare());
-    assert(!sched_task_pidfd_get(child, &identity, &ino));
+    identity = child->identity_token;
+    assert(!sched_task_pidfd_get(identity, &ino));
     waited_pidfd = (struct task_file){.kind = TASK_FILE_KIND_PIDFD,
                                     .aux = (uintptr_t)identity, .aux2 = ino};
     struct linux_siginfo info = {0};

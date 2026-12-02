@@ -449,3 +449,6 @@ msgstr "``AF_UNIX`` abstract addresses match within the network namespace where 
 
 msgid "文件系统套接字通过路径解析取得的真实 inode 身份匹配，具有相应路径权限的其他网络空间可连接同一 inode。硬链接和 bind 别名共享端点身份，移除后重新创建的同名节点拥有独立身份。套接字持有的 inode 与网络空间引用随最后一个打开文件描述释放。"
 msgstr "Filesystem sockets match the actual inode identity obtained by path resolution. Other network namespaces with the required path permissions can connect to the same inode. Hard links and bind aliases share endpoint identity. A same-name node recreated after removal has an independent identity. The socket releases its inode and network namespace references when its final open file description is released."
+
+msgid "``SOL_SOCKET/SO_COOKIE`` 返回原生 64 位套接字标识。复制或传递描述符时保留标识， 新套接字和接受的连接各有独立标识。缓冲区小于 8 字节时返回 ``EINVAL``。 ``SO_PEERPIDFD`` 返回连接时记录的对端进程描述符，并设置 ``FD_CLOEXEC``。 对端进程退出后仍可观察原进程的退出状态。缺少对端身份时返回 ``ENODATA``。"
+msgstr "``SOL_SOCKET/SO_COOKIE`` returns the native 64-bit socket identifier. Duplicating or passing a descriptor preserves the identifier. Each new socket and accepted connection gets its own identifier. A buffer shorter than eight bytes returns ``EINVAL``. ``SO_PEERPIDFD`` returns an ``FD_CLOEXEC`` process descriptor for the peer identity recorded at connection time. It can still report the original peer's exit after that process terminates. A socket without a captured identity returns ``ENODATA``."

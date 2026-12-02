@@ -16,6 +16,28 @@ static struct task_identity *pidfd_identity(const struct task_file *file)
     return file && file->kind == TASK_FILE_KIND_PIDFD ? (void *)(uintptr_t)file->aux : NULL;
 }
 
+/** @copydoc task_pidfd_install */
+int task_pidfd_install(struct task *caller, struct task_identity *identity,
+                       uint32_t flags)
+{
+    struct task_file *file;
+    uint64_t ino;
+    int rc = sched_task_pidfd_get(identity, &ino);
+    if (rc) return rc;
+    int fd = task_allocate_fd(caller, 0, &file);
+    if (fd < 0) {
+        sched_task_pidfd_put(identity);
+        return fd;
+    }
+    file->kind = TASK_FILE_KIND_PIDFD;
+    file->flags = LINUX_O_RDWR | flags;
+    file->fd_flags = LINUX_FD_CLOEXEC;
+    __builtin_memcpy(file->path, "anon_inode:[pidfd]", sizeof("anon_inode:[pidfd]"));
+    file->aux = (uint64_t)(uintptr_t)identity;
+    file->aux2 = ino;
+    return fd;
+}
+
 /** @brief Open a close-on-exec descriptor retaining one stable PID object.
  * @param caller Calling task under execution ownership. @param pid Positive PID or TID.
  * @param flags Linux pidfd_open flags. @return New descriptor or negative Linux errno.
@@ -33,23 +55,7 @@ int64_t syscall_pidfd_open(struct task *caller, int32_t pid, uint32_t flags)
          (!leader && (target->flags & TASK_FLAG_RESOURCES_RELEASED)))) return -LINUX_ESRCH;
     if (!thread && !leader) return -LINUX_EINVAL;
 
-    struct task_identity *identity;
-    struct task_file *file;
-    uint64_t ino;
-    int rc = sched_task_pidfd_get(target, &identity, &ino);
-    if (rc) return rc;
-    int fd = task_allocate_fd(caller, 0, &file);
-    if (fd < 0) {
-        sched_task_pidfd_put(identity);
-        return fd;
-    }
-    file->kind = TASK_FILE_KIND_PIDFD;
-    file->flags = LINUX_O_RDWR | flags;
-    file->fd_flags = LINUX_FD_CLOEXEC;
-    __builtin_memcpy(file->path, "anon_inode:[pidfd]", sizeof("anon_inode:[pidfd]"));
-    file->aux = (uint64_t)(uintptr_t)identity;
-    file->aux2 = ino;
-    return fd;
+    return task_pidfd_install(caller, target->identity_token, flags);
 }
 
 /** @copydoc syscall_pidfd_send_signal */

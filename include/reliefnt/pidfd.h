@@ -6,6 +6,16 @@
 
 struct task;
 struct task_file;
+struct task_identity;
+
+/** @brief Install a close-on-exec descriptor for a pinned PID identity.
+ * @param caller Descriptor table owner under execution ownership.
+ * @param identity Borrowed PID object, which may outlive the original task.
+ * @param flags Validated Linux PIDFD_NONBLOCK/PIDFD_THREAD flags.
+ * @return New descriptor or negative Linux errno. The caller keeps its pin.
+ */
+int task_pidfd_install(struct task *caller, struct task_identity *identity,
+                       uint32_t flags);
 
 /** @brief Open a close-on-exec descriptor retaining one stable PID object.
  * @param caller Calling task, borrowed under execution ownership.

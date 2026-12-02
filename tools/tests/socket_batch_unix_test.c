@@ -577,6 +577,29 @@ static void check_interface_ioctl_scope(void)
     puts("PASS UNIX interface ioctl dispatch: moved caller and retained socket network scope");
 }
 
+/** @brief Check socket identity and the Linux-width copyout contract. */
+static void check_socket_cookie(void)
+{
+    uint64_t values[2] = {0, UINT64_MAX};
+    socklen_t size = sizeof(values[0]) - 1;
+    assert(socket_cookie_out(&current, &endpoints[0], (uintptr_t)values,
+                             (uintptr_t)&size) == -LINUX_EINVAL);
+    assert(!endpoints[0].socket_cookie && !values[0]);
+    size = sizeof(values);
+    assert(socket_cookie_out(&current, &endpoints[0], 0,
+                             (uintptr_t)&size) == -LINUX_EFAULT);
+    assert(!endpoints[0].socket_cookie && size == sizeof(values));
+    assert(!socket_cookie_out(&current, &endpoints[0], (uintptr_t)values,
+                              (uintptr_t)&size));
+    assert(size == sizeof(values[0]) && values[0] && values[1] == UINT64_MAX);
+    assert(!socket_cookie_out(&current, &endpoints[0], (uintptr_t)&values[1],
+                              (uintptr_t)&size));
+    assert(values[0] == values[1]);
+    assert(!socket_cookie_out(&current, &endpoints[1], (uintptr_t)&values[1],
+                              (uintptr_t)&size));
+    assert(values[1] && values[0] != values[1]);
+}
+
 int main(void)
 {
     current.kind = TASK_KIND_USER;
@@ -763,6 +786,7 @@ int main(void)
         assert(unix_message_rights(&current, &m, &held, &credential, &explicit) == credential_cases[i].error);
         assert(!held && !allocations);
     }
+    check_socket_cookie();
     check_unix_stream_outq();
     check_namespace_credentials();
     check_netlink_packet_info();
