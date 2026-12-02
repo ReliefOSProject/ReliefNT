@@ -957,7 +957,7 @@ static void check_netlink_metadata_options(void)
     puts("PASS netlink metadata options: per-OFD state, short buffers and membership lifecycle");
 }
 
-/** @brief Route processed device notifications without exposing the kernel group. */
+/** @brief Verify privileged uevents, sender metadata and burst queue capacity. */
 static void check_uevent_userspace_delivery(void)
 {
     int sender = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK, NETLINK_KOBJECT_UEVENT, 0, 0);
@@ -982,12 +982,29 @@ static void check_uevent_userspace_delivery(void)
     assert(!call(__NR_bind, sender, (uintptr_t)&sender_address, sizeof(sender_address), 0, 0));
     assert(!call(__NR_bind, worker, (uintptr_t)&worker_address, sizeof(worker_address), 0, 0));
 
+    char output[64];
+    int32_t capacity = 1024 * 1024;
+    assert(call(__NR_setsockopt, kernel, SOL_SOCKET, SO_RCVBUFFORCE,
+                (uintptr_t)&capacity, sizeof(capacity)) == -LINUX_EPERM);
+    for (unsigned i = 0; i < 64; ++i)
+        netlink_uevent_device("add", "/devices/coldplug", "block", "", 0);
+    for (unsigned i = 0; i < 64; ++i)
+        assert(receive(kernel, output, sizeof(output)) == sizeof(output));
+    assert(!nl_socket(&files[kernel])->queued_bytes);
+    assert(receive(kernel, output, sizeof(output)) == -LINUX_EAGAIN);
+
     const char payload[] = "processed-device";
     assert(task_netlink_send(&files[sender], payload, sizeof(payload), 0,
                             (uintptr_t)&udev_address, sizeof(udev_address)) == -LINUX_EPERM);
     assert(task_netlink_send(&files[sender], payload, sizeof(payload), 0,
                             (uintptr_t)&worker_address, sizeof(worker_address)) == -LINUX_EPERM);
     current.cap_effective = 1ULL << CAP_NET_ADMIN;
+    uint32_t capacity_size = sizeof(capacity);
+    assert(!call(__NR_setsockopt, kernel, SOL_SOCKET, SO_RCVBUFFORCE,
+                 (uintptr_t)&capacity, sizeof(capacity)));
+    assert(!call(__NR_getsockopt, kernel, SOL_SOCKET, SO_RCVBUF,
+                 (uintptr_t)&capacity, (uintptr_t)&capacity_size));
+    assert(capacity == 2 * 1024 * 1024);
     assert(task_netlink_send(&files[sender], payload, sizeof(payload), 0,
                             (uintptr_t)&kernel_address, sizeof(kernel_address)) == -LINUX_EPERM);
     assert(task_netlink_send(&files[sender], payload, sizeof(payload), 0,
@@ -998,7 +1015,6 @@ static void check_uevent_userspace_delivery(void)
                             (uintptr_t)&udev_address, sizeof(udev_address)) == sizeof(payload));
     current.uid = 2000;
     current.gid = 2001;
-    char output[64];
     assert(receive(kernel, output, sizeof(output)) == -LINUX_EAGAIN);
     assert(receive(sender, output, sizeof(output)) == -LINUX_EAGAIN);
     assert(receive(worker, output, sizeof(output)) == -LINUX_EAGAIN);
@@ -1055,7 +1071,7 @@ static void check_uevent_userspace_delivery(void)
     }
     current = (struct task){0};
     assert(!allocations);
-    puts("PASS kobject uevent: userspace group isolation, privileged delivery and sender metadata");
+    puts("PASS kobject uevent: coldplug bursts, receive budgets, group isolation and sender metadata");
 }
 
 /** @brief Exercise filter installation and message delivery on both netlink protocols. */

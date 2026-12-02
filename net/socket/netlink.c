@@ -110,6 +110,18 @@ static bool nl_queue_room(const struct netlink_socket *s, uint32_t bytes)
     return bytes <= s->rcvbuf && s->queued_bytes <= s->rcvbuf - bytes;
 }
 
+/** @brief Compute the receive-buffer charge for a queued datagram.
+ * @param s Borrowed recipient socket.
+ * @param length Stored payload length after socket filtering.
+ * @return Actual uevent allocation size or the bounded route/control message slot.
+ */
+static uint32_t nl_message_charge(const struct netlink_socket *s, uint32_t length)
+{
+    if (s->protocol == NETLINK_KOBJECT_UEVENT)
+        return sizeof(struct netlink_message) + length;
+    return NL_MESSAGE_MAX;
+}
+
 /** @brief Test a nonzero port against bound endpoints in the creating scope.
  * @param port Proposed ID. @param except Socket excluded from the comparison.
  * @return True when another socket in the same namespace and protocol owns it. */
@@ -632,7 +644,8 @@ static int nl_queue_datagram(struct netlink_socket *s, uint32_t port, uint32_t g
     uint32_t admitted = socket_filter_run(s->filter, data, length);
     if (!admitted)
         return 0;
-    if (!nl_queue_room(s, NL_MESSAGE_MAX))
+    uint32_t charge = nl_message_charge(s, admitted);
+    if (!nl_queue_room(s, charge))
         return -LINUX_EAGAIN;
     struct netlink_message *message = kernel_malloc(sizeof(*message) + admitted);
     if (!message)
@@ -646,7 +659,7 @@ static int nl_queue_datagram(struct netlink_socket *s, uint32_t port, uint32_t g
     else
         s->head = message;
     s->tail = message;
-    s->queued_bytes += NL_MESSAGE_MAX;
+    s->queued_bytes += charge;
     return (int)admitted;
 }
 
@@ -1901,7 +1914,7 @@ static int nl_receive(struct task_file *file,void *data,uint32_t length,uint32_t
     int result=(flags & MSG_TRUNC) ? (int)m->length : (int)copied;
     if (!(flags & MSG_PEEK)) {
         s->head=m->next; if (!s->head) s->tail=NULL;
-        s->queued_bytes-=NL_MESSAGE_MAX; kernel_free(m);
+        s->queued_bytes-=nl_message_charge(s, m->length); kernel_free(m);
     }
     return result;
 }
@@ -1945,7 +1958,7 @@ short task_netlink_poll(const struct task_file *file,short events)
     struct netlink_socket *s=nl_socket(file);
     if (!s) return POLLNVAL;
     return (s->overrun ? POLLERR : 0) | (s->head ? events&POLLIN : 0) |
-        (nl_queue_room(s, NL_MESSAGE_MAX) ? events&POLLOUT : 0);
+        (nl_queue_room(s, nl_message_charge(s, 0)) ? events&POLLOUT : 0);
 }
 
 /** @brief Return the next queued netlink datagram size.
@@ -2070,6 +2083,8 @@ static int nl_protocol_option(struct task *task, struct netlink_socket *s, bool 
  * @note SO_REUSEADDR stores per-socket state without allowing duplicate ports.
  * SO_SNDBUF/SO_RCVBUF clamp unsigned requests before doubling, enforce minima,
  * and preserve queued messages when shrinking. Getters return effective sizes.
+ * SO_RCVBUFFORCE accepts a larger receive budget from initial-namespace
+ * CAP_NET_ADMIN without allocating that budget up front.
  * Published sockets retain their creating namespace after FD allocation succeeds.
  * Filter replacement is published only after the candidate is fully validated. */
 int64_t syscall_netlink(uint64_t number,uint64_t a0,uint64_t a1,uint64_t a2,
@@ -2152,7 +2167,8 @@ int64_t syscall_netlink(uint64_t number,uint64_t a0,uint64_t a1,uint64_t a2,
                 s->filter = NULL;
                 return 0;
             }
-            if (a2 != SO_REUSEADDR && a2 != SO_SNDBUF && a2 != SO_RCVBUF &&
+            bool forced = a2 == SO_RCVBUFFORCE;
+            if (a2 != SO_REUSEADDR && a2 != SO_SNDBUF && a2 != SO_RCVBUF && !forced &&
                 (a2 != SO_PASSCRED || s->protocol != NETLINK_KOBJECT_UEVENT))
                 return -LINUX_ENOPROTOOPT;
             if ((int32_t)a4 < (int32_t)sizeof(int32_t))
@@ -2160,9 +2176,12 @@ int64_t syscall_netlink(uint64_t number,uint64_t a0,uint64_t a1,uint64_t a2,
             int32_t value;
             int ret = socket_user_import(task, a3, &value, sizeof(value));
             if (ret) return ret;
-            if (a2 == SO_SNDBUF || a2 == SO_RCVBUF) {
-                uint32_t size = (uint32_t)value;
-                if (size > NL_BUFFER_REQUEST_MAX) size = NL_BUFFER_REQUEST_MAX;
+            if (a2 == SO_SNDBUF || a2 == SO_RCVBUF || forced) {
+                if (forced && !(task_initial_capabilities(task) & (1ULL << CAP_NET_ADMIN)))
+                    return -LINUX_EPERM;
+                uint32_t limit = forced ? INT32_MAX / 2u : NL_BUFFER_REQUEST_MAX;
+                uint32_t size = forced && value < 0 ? 0 : (uint32_t)value;
+                if (size > limit) size = limit;
                 size *= 2u;
                 uint32_t minimum = a2 == SO_SNDBUF ? NL_SNDBUF_MIN : NL_RCVBUF_MIN;
                 if (size < minimum) size = minimum;
