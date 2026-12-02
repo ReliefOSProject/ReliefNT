@@ -51,7 +51,7 @@ Linux 网络管理入口覆盖按名称、索引查询，IPv4/IPv6 地址和路�
    ip route add default via 192.0.2.1 dev eth1 metric 100
    ip -6 addr add 2001:db8:1::10/64 dev eth1
    ip -6 route add default via fe80::1 dev eth1
-   udhcpc -i eth1
+   networkctl renew eth1  # Interface managed by systemd-networkd with DHCP enabled.
    cat /proc/net/dev /proc/net/route /proc/net/arp /proc/net/if_inet6
 
 ``/proc/net/dev`` 列举所有已登记接口，包括未分配 IPv4 地址或行政关闭的设备。
