@@ -8,7 +8,8 @@
  * may re-derive a URL by string concatenation.
  *
  * The fetch list carries the id as well as the digest, url and cache name, so
- * the downloader can name the dependency it could not satisfy.
+ * the downloader can name the dependency it could not satisfy. An optional
+ * final column gives a backup URL for the same file and digest.
  *
  * Usage:
  *   reliefos-deps --lock PATH [--root DIR] --check
@@ -144,7 +145,7 @@ static const char *field(const json_value *entry, const char *name)
 static const char *const known_fields[] = {
     "id", "kind", "version", "commit", "url", "sha256", "directory", "patches",
     "script", "license", "license_in_source", "target", "checksum_source", "note",
-    "feature",
+    "feature", "fallback_url",
 };
 
 static int is_known_field(const char *name)
@@ -187,10 +188,18 @@ static int has_query_or_fragment(const char *url)
     return strchr(url, '?') != NULL || strchr(url, '#') != NULL;
 }
 
+/**
+ * @brief Validate one lock entry, including an optional same-file HTTPS fallback.
+ * @param entry Dependency object from the lock.
+ * @param root_dir Optional tree for verifying referenced local files.
+ * @param index Position used in diagnostics for entries without a valid ID.
+ * @return 0 for a valid entry or 2 after reporting invalid content.
+ */
 static int validate_entry(const json_value *entry, const char *root_dir, int index)
 {
     const char *id = field(entry, "id");
     const char *kind = field(entry, "kind");
+    const json_value *fallback = json_member(entry, "fallback_url");
     size_t child;
 
     if (id == NULL || !is_valid_id(id)) {
@@ -249,10 +258,25 @@ static int validate_entry(const json_value *entry, const char *root_dir, int ind
         if (!is_lowercase_hex(digest, 64)) {
             return report("%s: \"sha256\" must be 64 lowercase hex digits", id);
         }
+        if (fallback != NULL) {
+            const char *alternate = json_text(fallback);
+
+            if (alternate == NULL || strncmp(alternate, "https://", 8) != 0
+                || strpbrk(alternate, " \t\r\n") != NULL || has_query_or_fragment(alternate)
+                || url_basename(alternate) == NULL
+                || strcmp(url_basename(url), url_basename(alternate)) != 0
+                || strcmp(url, alternate) == 0) {
+                return report("%s: \"fallback_url\" must be a distinct https URL for the same file name"
+                    " with no query or whitespace", id);
+            }
+        }
     } else {
         const char *commit = field(entry, "commit");
         const char *directory = field(entry, "directory");
 
+        if (fallback != NULL) {
+            return report("%s: \"fallback_url\" applies only to downloaded dependencies", id);
+        }
         if (!is_lowercase_hex(commit, 40)) {
             return report("%s: submodules pin \"commit\" with 40 lowercase hex digits",
                 id);
@@ -535,6 +559,11 @@ static int list_entries(const json_value *lock)
     return 0;
 }
 
+/**
+ * @brief Print tab-separated download records with an optional final fallback URL.
+ * @param lock Validated dependency lock.
+ * @return 0 on success or 1 if the entry list could not be allocated.
+ */
 static int fetch_list(const json_value *lock)
 {
     const json_value **entries;
@@ -549,13 +578,19 @@ static int fetch_list(const json_value *lock)
     for (index = 0; index < count; index++) {
         const json_value *entry = entries[index];
         const char *url;
+        const char *fallback_url;
 
         if (!is_downloaded(field(entry, "kind"))) {
             continue;
         }
         url = field(entry, "url");
-        printf("%s\t%s\t%s\t%s\n", field(entry, "id"), field(entry, "sha256"), url,
+        fallback_url = field(entry, "fallback_url");
+        printf("%s\t%s\t%s\t%s", field(entry, "id"), field(entry, "sha256"), url,
             url_basename(url));
+        if (fallback_url != NULL) {
+            printf("\t%s", fallback_url);
+        }
+        putchar('\n');
     }
     free((void *)entries);
     return 0;

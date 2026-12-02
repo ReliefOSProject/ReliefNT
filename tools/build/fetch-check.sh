@@ -3,11 +3,10 @@
 # the ones that no longer answer.
 #
 # fetch.sh is the stage that moves bytes; this script only asks each locked URL
-# whether it still serves, so a 404 or a vanished mirror surfaces before a
-# build ever has to stop for missing cache bytes.  The URL list comes from the
-# same reliefos-deps --fetch-list contract fetch.sh consumes, so a check covers
-# exactly the packages `make fetch` would download and nothing else.  Nothing
-# is downloaded here: probes are HEAD requests, confirmed by a one-byte ranged
+# whether it still serves, using a locked fallback when needed, so a failure
+# surfaces before a build stops for missing cache bytes. Both scripts use the
+# reliefos-deps --fetch-list contract to cover the same packages. No files are
+# saved: probes are HEAD requests, confirmed by a one-byte ranged
 # GET only when a mirror refuses HEAD.
 set -eu
 
@@ -31,8 +30,8 @@ while [ "$#" -gt 0 ]; do
             printf '%s\n' \
                 'usage: fetch-check.sh --deps PATH --lock PATH [--only id[,id]]' \
                 '' \
-                'Probe every URL fetch.sh would download and fail when one answers' \
-                'with an HTTP error or not at all.  Nothing is downloaded.' >&2
+                'Probe the locked download sources and fail if neither the primary' \
+                'nor a configured fallback answers. Nothing is downloaded.' >&2
             exit 2 ;;
         *) printf 'fetch-check: unknown argument: %s\n' "$1" >&2; exit 2 ;;
     esac
@@ -58,22 +57,22 @@ probe() {
     probe_url=$1
     probe_code=000
     probe_status=0
-    probe_code=$(curl --silent --location --proto '=https' --tlsv1.2 --head \
+    probe_code=$(curl --silent --location --proto '=https' --proto-redir '=https' --tlsv1.2 --head \
         --output /dev/null --write-out '%{http_code}' \
         --connect-timeout 10 --max-time 20 --retry 1 --retry-delay 1 \
         "$probe_url") || probe_status=$?
-    [ -n "$probe_code" ] || probe_code=000
+    [ "$probe_status" -eq 0 ] && [ -n "$probe_code" ] || probe_code=000
     case "$probe_code" in
         [23]??) probe_result="HTTP $probe_code"; return 0 ;;
     esac
     probe_attempt=1
     while :; do
         probe_status=0
-        probe_code=$(curl --silent --location --proto '=https' --tlsv1.2 \
+        probe_code=$(curl --silent --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
             --range 0-0 --output /dev/null --write-out '%{http_code}' \
             --connect-timeout 10 --max-time 20 --retry 1 --retry-delay 1 \
             "$probe_url") || probe_status=$?
-        [ -n "$probe_code" ] || probe_code=000
+        [ "$probe_status" -eq 0 ] && [ -n "$probe_code" ] || probe_code=000
         case "$probe_code" in
             [23]??) probe_result="HTTP $probe_code"; return 0 ;;
             000)
@@ -95,7 +94,7 @@ probe() {
 TAB=$(printf '\t')
 checked=0
 failed=""
-while IFS=$TAB read -r id digest url name; do
+while IFS=$TAB read -r id _digest url _name fallback_url; do
     [ -n "$id" ] || continue
     if [ -n "$selected" ]; then
         case ",$selected," in
@@ -106,10 +105,18 @@ while IFS=$TAB read -r id digest url name; do
     checked=$((checked + 1))
     if probe "$url"; then
         reliefos_log OK "$id ($probe_result)"
-    else
-        reliefos_log FAIL "$id ($probe_result) $url"
-        failed="$failed $id"
+        continue
     fi
+    if [ -n "$fallback_url" ]; then
+        reliefos_log RETRY "$id ($probe_result) $url; trying $fallback_url"
+        url=$fallback_url
+        if probe "$url"; then
+            reliefos_log OK "$id (fallback, $probe_result)"
+            continue
+        fi
+    fi
+    reliefos_log FAIL "$id ($probe_result) $url"
+    failed="$failed $id"
 done <<EOF
 $wanted
 EOF
