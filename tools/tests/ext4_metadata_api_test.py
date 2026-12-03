@@ -3,6 +3,7 @@ import argparse
 from pathlib import Path
 import re
 import subprocess
+import struct
 import tempfile
 import sys
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
@@ -17,7 +18,7 @@ def main():
              "-Iinclude/uapi","-Iinclude",
              "-include",str(STORAGE/"core/storage_internal.h"),"tools/tests/ext4_xattr_test.c",
              *[str(FS/"ext_common"/f"{n}.c") for n in
-               ("format","checksum","cache","alloc","extent","ops","journal","dir","xattr")],"-o",str(binary)])
+               ("format","checksum","cache","alloc","extent","ops","journal","dir","xattr","acl")],"-o",str(binary)])
         for bs in (1024,4096):
             for kind,features in (("ext2","none,filetype,ext_attr"),
                 ("ext4","none,filetype,extents,64bit,metadata_csum,extra_isize,ext_attr,has_journal")):
@@ -35,6 +36,14 @@ def main():
                 value.unlink()
                 run(["debugfs","-R",f"ea_get -f {value} /payload user.linux",str(result)],capture_output=True)
                 assert value.read_bytes()==b"replaced"
+                value.unlink()
+                run(["debugfs","-R",f"ea_get -f {value} /payload system.posix_acl_access",str(result)],capture_output=True)
+                observed=value.read_bytes()
+                # debugfs fills unused qualifiers with zero when exporting an ACL.
+                expected=struct.pack("<IHHIHHIHHIHHIHHI",2,
+                    1,6,0,2,4,1000,4,0,0,16,4,0,32,0,0)
+                assert observed==expected,(observed.hex(),expected.hex())
+                value.unlink()
                 print(f"PASS independent Linux xattr oracle {kind} bs={bs}",flush=True)
     print("PASS ext4 metadata API suite")
 if __name__=="__main__":main()

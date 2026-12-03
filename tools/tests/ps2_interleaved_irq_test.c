@@ -73,6 +73,8 @@ void time_on_tick(void) {}
 /* No COM1 is present in this fixture. */
 void serial_tx_tick(void) {}
 void serial_tx_irq(void) { assert(0 && "unexpected COM1 interrupt"); }
+/** @brief Reject timer-only notifications during keyboard and mouse interrupts. */
+void kmsg_notify_readers(void) { assert(0 && "unexpected kernel log notification"); }
 uint64_t time_uptime_us(void) { return 0; }
 uint8_t input_caps_lock_active(void) { return 0; }
 struct task *userland_schedule_from_frame(struct trap_frame *frame)

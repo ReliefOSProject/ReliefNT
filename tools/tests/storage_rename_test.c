@@ -151,6 +151,7 @@ int storage_ext4_device_flush(const struct storage_volume *v) { (void)v; return 
 #include "../../fs/ext_common/extent.c"
 #include "../../fs/ext_common/ops.c"
 #include "../../fs/ext_common/xattr.c"
+#include "../../fs/ext_common/acl.c"
 #include "../../fs/ext_common/journal.c"
 #include "../../fs/ext_common/dir.c"
 #include "../../fs/ext_common/mount.c"

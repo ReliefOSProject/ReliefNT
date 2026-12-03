@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "../../kernel/syscall/event/epoll.c"
+#include "modules/kmsg.h"
 #include <reliefnt/swap.h>
 static struct task current;
 static struct epoll_event output[2];

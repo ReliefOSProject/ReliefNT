@@ -10,6 +10,16 @@ int vfs_path_access(const struct vfs_path *path,const struct task *task,uint32_t
     return ops->access ? ops->access(path->mount->context, path, task, access) : -EOPNOTSUPP;
 }
 
+/** @copydoc vfs_path_getxattr */
+int vfs_path_getxattr(const struct vfs_path *path,const char *name,void *value,
+                      uint32_t capacity,uint32_t *length)
+{
+    if (!vfs_path_valid(path) || !name || !length || (capacity && !value)) return -EINVAL;
+    const struct vfs_mount *mount=path->mount;
+    if (!mount->ops->getxattr) return -EOPNOTSUPP;
+    return mount->ops->getxattr(mount->context,&path->dentry->node,name,value,capacity,length);
+}
+
 int vfs_stat_basic(const struct storage_node *node,struct linux_stat_abi *out)
 {
     if(node->size>INT64_MAX)return -EOVERFLOW;

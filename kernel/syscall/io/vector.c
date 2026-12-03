@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "../internal.h"
 #include "vector_internal.h"
+#include <reliefnt/kmsg.h>
 #include <reliefnt/net_udp.h>
 #include <reliefnt/net_packet.h>
 #include <reliefnt/netlink.h>
@@ -8,6 +9,30 @@
 
 /* Standalone vector fixtures may omit the anonymous inotify provider. */
 extern short task_inotify_poll(const struct task_file *) __attribute__((weak));
+
+/** @brief Gather a kmsg writev into one record before publishing it.
+ * @param task Borrowed caller under execution ownership.
+ * @param iov Imported vector. @param count Number of elements.
+ * @param length Sum of the component byte counts.
+ * @return Accepted bytes or a validation/import errno; no partial records.
+ */
+static int64_t write_kmsg_vector(struct task *task,const struct iovec *iov,
+                                  uint32_t count,uint64_t length)
+{
+    if(length>KMSG_MESSAGE_MAX)return -LINUX_EINVAL;
+    char record[KMSG_MESSAGE_MAX];
+    size_t at=0;
+    for(uint32_t i=0;i<count;++i) {
+        if(!iov[i].iov_len)continue;
+        uint64_t address=(uintptr_t)iov[i].iov_base;
+        int rc=swap_prepare_user_range(task,address,iov[i].iov_len,false);
+        if(rc==SWAP_STORAGE_CONTENDED)return KERNEL_SYSCALL_SWAP_CONTENDED;
+        if(rc || !user_range_ok(address,iov[i].iov_len))return -LINUX_EFAULT;
+        __builtin_memcpy(record+at,iov[i].iov_base,iov[i].iov_len);
+        at+=iov[i].iov_len;
+    }
+    return kmsg_write_record(record,at);
+}
 /** @brief Canonicalize only ABI arguments consumed by a vector syscall.
  * @param number Native operation selector.
  * @param raw Borrowed six-register argument array.
@@ -253,6 +278,10 @@ int64_t syscall_vector_io(struct task *task,uint64_t number,uint64_t a0,uint64_t
     if(provider_readv)return character_file_readv(file->character_file,task,file,iov,a2,
         positional && !current_position,position,positional_flags);
     if (!requested) return 0;
+    if (writing && task_device_is(file,STORAGE_DEV_KIND_KMSG)) {
+        if (positional && !current_position) return -LINUX_ESPIPE;
+        return write_kmsg_vector(task,iov,(uint32_t)a2,requested);
+    }
     if (positional && !current_position) {
         if (!file) return -RELIEFOS_EINVAL;
         if (file->node.type != RELIEFOS_FS_TYPE_FILE) return -RELIEFOS_ESPIPE;

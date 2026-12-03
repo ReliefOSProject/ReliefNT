@@ -50,6 +50,7 @@
 #include "../../fs/ext_common/extent.c"
 #include "../../fs/ext_common/ops.c"
 #include "../../fs/ext_common/xattr.c"
+#include "../../fs/ext_common/acl.c"
 #ifndef RELIEFNT_FIXTURE_SEPARATE_JOURNAL
 #include "../../fs/ext_common/journal.c"
 #endif

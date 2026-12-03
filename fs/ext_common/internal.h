@@ -103,6 +103,24 @@ int storage_ext4_destroy_inode(struct storage_volume *, uint64_t);
 int storage_ext4_getxattr(struct storage_volume *,uint64_t,const char *,void *,uint32_t,uint32_t *);
 int storage_ext4_setxattr(struct storage_volume *,uint64_t,const char *,const void *,uint32_t,uint32_t);
 int storage_ext4_removexattr(struct storage_volume *,uint64_t,const char *);
+/** @brief List exposed user and ACL names, or report their byte count. */
+int storage_ext4_listxattr(struct storage_volume *,uint64_t,void *,uint32_t,uint32_t *);
+/** @brief Allocate the compact on-disk ACL for a known inode, or return ENODATA. */
+int storage_ext4_read_acl(struct storage_volume *,uint64_t,const struct ext4_inode_view *,
+                          bool,void **,uint32_t *);
+/** @brief Commit a compact ACL (or remove it) together with an optional new inode mode. */
+int storage_ext4_write_acl(struct storage_volume *,uint64_t,bool,const void *,uint32_t,const uint16_t *);
+/** @brief Read a native ACL and export it in Linux's userspace xattr format. */
+int storage_ext4_get_acl(struct storage_volume *,uint64_t,const struct ext4_inode_view *,
+                         bool,void *,uint32_t,uint32_t *);
+/** @brief Validate and store a Linux ACL; update mode atomically for access ACLs. */
+int storage_ext4_set_acl(struct storage_volume *,uint64_t,const struct ext4_inode_view *,
+                         bool,const void *,uint32_t,bool);
+/** @brief Adjust an existing access ACL for chmod, or return ENODATA if absent. */
+int storage_ext4_chmod_acl(struct storage_volume *,uint64_t,const struct ext4_inode_view *,uint16_t);
+/** @brief Store a new inode using a default ACL or umask in its creation transaction. */
+int storage_ext4_init_acl(struct storage_volume *,uint64_t,const struct ext4_inode_view *,
+                          uint64_t,struct ext4_inode_view *,uint32_t);
 int storage_ext4_drop_xattrs(struct storage_volume *,uint64_t,struct ext4_inode_view *);
 int storage_ext4_recover_orphans(struct storage_volume *);
 int storage_ext4_fallocate(struct storage_volume *, uint64_t, uint32_t, uint64_t, uint64_t);
@@ -187,7 +205,7 @@ int storage_ext4_dir_lookup_prepared(struct storage_volume *v,uint64_t ino,const
 int storage_ext4_dir_insert(struct storage_volume *,uint64_t,const char *,uint64_t,uint8_t);
 int storage_ext4_dir_remove(struct storage_volume *,uint64_t,const char *,uint64_t *);
 int storage_ext4_create(struct storage_volume *,uint64_t,const char *,uint16_t,uint32_t,uint32_t,const char *,uint64_t *);
-int storage_ext4_create_node(struct storage_volume *,uint64_t,const char *,uint16_t,uint32_t,uint32_t,const char *,uint32_t,struct storage_node *);
+int storage_ext4_create_node(struct storage_volume *,uint64_t,const char *,uint16_t,uint32_t,uint32_t,const char *,uint32_t,uint32_t,struct storage_node *);
 int storage_ext4_link(struct storage_volume *,uint64_t,const char *,uint64_t);
 int storage_ext4_unlink(struct storage_volume *,uint64_t,const char *,bool);
 int storage_ext4_rename(struct storage_volume *,uint64_t,const char *,uint64_t,const char *);

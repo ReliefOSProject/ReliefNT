@@ -1205,9 +1205,8 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
         int32_t requested_pid = (int32_t)a0;
         struct task *target;
         if (signal_number < 0 || signal_number >= LINUX_NSIG) return -RELIEFOS_EINVAL;
-        if (!current || requested_pid == -1) {
-            return -RELIEFOS_EINVAL;
-        }
+        if (!current) return -LINUX_ESRCH;
+        if (requested_pid == -1) return sched_signal_broadcast(current, signal_number);
         if (requested_pid <= 0) {
             uint32_t process_group = requested_pid == 0
                                          ? current->process_group

@@ -315,6 +315,40 @@ int sched_signal_kernel_group(uint32_t process_group, int signal_number)
     return count ? count : -LINUX_ESRCH;
 }
 
+/** @brief Send SI_USER siginfo to an eligible process using the sender's real UID.
+ * @param sender Borrowed caller with stable execution ownership.
+ * @param target Borrowed process leader whose namespace governs permission.
+ * @param signum Valid Linux signal number or zero.
+ * @return Zero on acceptance, EPERM for denied sends, or the queue error.
+ */
+static int signal_user_from(struct task *sender, struct task *target, int signum)
+{
+    if (!kernel_signal_may_send(sender, target, signum)) return -LINUX_EPERM;
+    struct linux_siginfo info = {.signo = signum, .code = LINUX_SI_USER,
+        .fields.sender = {.pid = (int32_t)sched_task_tgid(sender),
+            .uid = user_namespace_id_from_kernel_munged(target->user_ns, false, sender->uid)}};
+    return sched_signal_user_process_target(target, signum, &info);
+}
+
+/** @copydoc sched_signal_broadcast */
+int sched_signal_broadcast(struct task *sender, int signal_number)
+{
+    uint32_t tgid = sched_task_tgid(sender);
+    bool found = false;
+    int result = 0;
+    for (uint32_t i = 0; i < task_count; ++i) {
+        struct task *task = tasks[i];
+        if (!task || task->kind != TASK_KIND_USER || task->pid <= 1 || task->pid == tgid ||
+            task->pid != sched_task_tgid(task) ||
+            (task->state == TASK_EXITED && !(task->flags & TASK_FLAG_WAITABLE_CHILD))) continue;
+        int rc = signal_user_from(sender, task, signal_number);
+        found = true;
+        /* Linux broadcast ignores individual permission denials. */
+        if (rc != -LINUX_EPERM) result = rc;
+    }
+    return found ? result : -LINUX_ESRCH;
+}
+
 /** @copydoc sched_signal_process_group */
 int sched_signal_process_group(uint32_t sender_pid, uint32_t process_group,
                                int signal_number)
@@ -328,18 +362,11 @@ int sched_signal_process_group(uint32_t sender_pid, uint32_t process_group,
         if (!task || !task->pid || task->kind != TASK_KIND_USER ||
             task->process_group != process_group || task->pid != sched_task_tgid(task) ||
             (task->state == TASK_EXITED && !(task->flags & TASK_FLAG_WAITABLE_CHILD))) continue;
-        if (sched_task_tgid(sender) != sched_task_tgid(task) &&
-            !task_ns_capable(sender, task->user_ns, CAP_KILL) &&
-            sender->uid != task->uid && sender->uid != task->suid &&
-            sender->euid != task->uid && sender->euid != task->suid &&
-            !(signal_number == 18 && sender->process_session == task->process_session)) {
+        int result = signal_user_from(sender, task, signal_number);
+        if (result == -LINUX_EPERM) {
             if (error == -LINUX_ESRCH) error = -LINUX_EPERM;
             continue;
         }
-        struct linux_siginfo info = {.signo = signal_number, .code = LINUX_SI_USER,
-            .fields.sender = {.pid = (int32_t)sched_task_tgid(sender),
-                .uid = user_namespace_id_from_kernel_munged(task->user_ns, false, sender->uid)}};
-        int result = sched_signal_user_process_info(task->pid, signal_number, &info);
         if (result >= 0) ++count;
         else error = result;
     }

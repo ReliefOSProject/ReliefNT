@@ -76,12 +76,9 @@ void fsnotify_delete(const struct fsnotify_key *key) { (void)key; abort(); }
 /** @brief Create and pin a child through the mounted cgroup backend. */
 static struct vfs_path make_group(const struct vfs_path *parent, const char *name)
 {
-    struct storage_node node = {0};
     const struct reliefos_permissions mode = {.mode = 0755};
     struct vfs_path path;
-    assert(!parent->mount->ops->create_node(parent->mount->context, vfs_path_node(parent),
-                                           name, LINUX_S_IFDIR, &mode, NULL, &node, NULL));
-    assert(!vfs_path_lookup_child(parent, name, &path));
+    assert(!vfs_path_create_node(parent, name, LINUX_S_IFDIR, &mode, NULL, &path));
     return path;
 }
 

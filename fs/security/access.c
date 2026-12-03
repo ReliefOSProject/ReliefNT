@@ -4,6 +4,7 @@
 #include <reliefnt/syscall.h>
 #include <reliefnt/syscall_internal.h>
 #include <reliefnt/heap.h>
+#include <reliefnt/posix_acl.h>
 #include <reliefnt/pty.h>
 #include <linux/mount.h>
 
@@ -131,7 +132,8 @@ static int device_metadata(const struct storage_node *node,
     }
     if (!write) {
         uint32_t mode = node->type == RELIEFOS_FS_TYPE_DIR ? 0755 : 0666;
-        if (node->flags & STORAGE_NODE_FLAG_DEV_BLOCK) mode = 0600;
+        if ((node->flags & STORAGE_NODE_FLAG_DEV_BLOCK) ||
+            node->first_cluster == STORAGE_DEV_KIND_KMSG) mode = 0600;
         uint32_t gid = 0;
         if (node->first_cluster == STORAGE_DEV_KIND_DRM_CARD0) {
             mode = 0660;
@@ -197,18 +199,78 @@ struct fs_access_cred fs_access_credentials(const struct task *task,bool real_id
         .caps=real_ids ? ((task->user_ns || task->uid) ? 0 : task->cap_permitted) : task_initial_capabilities(task)};
 }
 
+/** @brief Check DAC override capabilities after ordinary permission denial. */
+static bool fs_permissions_override(const struct fs_access_cred *cred,bool directory,
+                                    uint32_t mode,uint32_t access)
+{
+    if ((cred->caps & (1ULL << CAP_DAC_OVERRIDE)) &&
+        (!(access & FS_ACCESS_EXEC) || directory || (mode & 0111u))) return true;
+    return (cred->caps & (1ULL << CAP_DAC_READ_SEARCH)) &&
+        (directory ? !(access & FS_ACCESS_WRITE) : access == FS_ACCESS_READ);
+}
+
 /** @copydoc fs_permissions_check_mode */
 int fs_permissions_check_mode(const struct fs_access_cred *cred,bool directory,
                               const struct reliefos_permissions *value,uint32_t access)
 {
     uint32_t shift=cred->uid==value->uid ? 6 :
         cred->gid==value->gid || group_list_contains(cred->groups,value->gid) ? 3 : 0;
-    if (((value->mode >> shift) & access) == access) return 0;
-    if ((cred->caps & (1ULL << CAP_DAC_OVERRIDE)) &&
-        (!(access & FS_ACCESS_EXEC) || directory || (value->mode & 0111u))) return 0;
-    if ((cred->caps & (1ULL << CAP_DAC_READ_SEARCH)) &&
-        (directory ? !(access & FS_ACCESS_WRITE) : access == FS_ACCESS_READ)) return 0;
+    if (((value->mode >> shift) & access) == access ||
+        fs_permissions_override(cred,directory,value->mode,access)) return 0;
     return -RELIEFOS_EACCES;
+}
+
+/** @brief Enforce an access ACL for a caller outside the owning-user class.
+ * @param acl Validated provider ACL. @param length Size of the xattr.
+ * @param cred Stable effective or real DAC credentials.
+ * @param value Inode ownership and mode. @param access Requested rwx bits.
+ * @return Zero on grant; EACCES on denial.
+ */
+static int fs_acl_permission(const struct posix_acl_xattr *acl,uint32_t length,
+                             const struct fs_access_cred *cred,const struct reliefos_permissions *value,
+                             uint32_t access)
+{
+    uint32_t count=(length-sizeof(*acl))/sizeof(acl->entries[0]);
+    unsigned mask=(value->mode>>3)&7u;
+    bool group_found=false;
+    for(uint32_t i=1;i<count;++i) {
+        const struct posix_acl_entry *entry=&acl->entries[i];
+        if(entry->tag==ACL_USER && entry->id==cred->uid)
+            return ((entry->perm&mask)&access)==access ? 0 : -RELIEFOS_EACCES;
+        if(entry->tag==ACL_GROUP_OBJ || entry->tag==ACL_GROUP) {
+            uint32_t group=entry->tag==ACL_GROUP_OBJ ? value->gid : entry->id;
+            if(group==cred->gid || group_list_contains(cred->groups,group)) {
+                group_found=true;
+                if(((entry->perm&mask)&access)==access)return 0;
+            }
+        }
+        if(entry->tag==ACL_OTHER)
+            return !group_found && (entry->perm&access)==access ? 0 : -RELIEFOS_EACCES;
+    }
+    return -RELIEFOS_EIO;
+}
+
+/** @brief Read and check the native access ACL when it can affect DAC.
+ * @return Zero or negative errno. ENODATA means to use ordinary mode bits.
+ */
+static int fs_check_access_acl(const struct vfs_path *path,const struct fs_access_cred *cred,
+                              const struct reliefos_permissions *value,uint32_t access)
+{
+    uint32_t small[33],length=0;
+    void *acl=small;
+    int rc=vfs_path_getxattr(path,POSIX_ACL_ACCESS_NAME,acl,sizeof(small),&length);
+    if(rc==-LINUX_ERANGE && length>sizeof(small)) {
+        acl=kernel_malloc(length);
+        if(!acl)return -RELIEFOS_ENOMEM;
+        rc=vfs_path_getxattr(path,POSIX_ACL_ACCESS_NAME,acl,length,&length);
+    }
+    if(!rc) {
+        if(length<sizeof(struct posix_acl_xattr)+3*sizeof(struct posix_acl_entry))
+            rc=-RELIEFOS_EIO;
+        else rc=fs_acl_permission(acl,length,cred,value,access);
+    }
+    if(acl!=small)kernel_free(acl);
+    return rc;
 }
 
 /** @copydoc fs_permissions_check_path */
@@ -231,7 +293,14 @@ int fs_permissions_check_path(const struct task *task,const struct vfs_path *pat
     struct reliefos_permissions value;ret=vfs_path_permissions(path,&value,false);
     if(ret<0)return ret;
     struct fs_access_cred cred=fs_access_credentials(task,real_ids);
-    return fs_permissions_check_mode(&cred,node->type==RELIEFOS_FS_TYPE_DIR,&value,access);
+    bool directory=node->type==RELIEFOS_FS_TYPE_DIR;
+    if(access && cred.uid!=value.uid && (value.mode&0070u) &&
+       (node->flags&STORAGE_NODE_FLAG_EXT_FAMILY) && node->type!=RELIEFOS_FS_TYPE_SYMLINK) {
+        ret=fs_check_access_acl(path,&cred,&value,access);
+        if(ret==-RELIEFOS_EACCES && fs_permissions_override(&cred,directory,value.mode,access))return 0;
+        if(ret!=-LINUX_ENODATA && ret!=-RELIEFOS_EOPNOTSUPP)return ret;
+    }
+    return fs_permissions_check_mode(&cred,directory,&value,access);
 }
 
 /** @brief Apply the common chmod policy without performing metadata I/O.

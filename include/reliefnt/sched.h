@@ -461,6 +461,14 @@ int sched_signal_action(uint32_t pid, int signal_number, uint32_t operation,
  */
 int sched_signal_process_group(uint32_t sender_pid, uint32_t process_group,
                                int signal_number);
+/**
+ * @brief Broadcast a kill(2) signal to eligible user processes once per group.
+ * @param sender Calling task retained under execution ownership.
+ * @param signal_number Valid Linux signal number or zero for a probe.
+ * @return Linux kill(-1) result, including ESRCH when there are no candidates.
+ * The sender's thread group and PID 1 are excluded; per-target DAC still applies.
+ */
+int sched_signal_broadcast(struct task *sender, int signal_number);
 /* Terminal-generated signals originate in the kernel, independent of UID. */
 int sched_signal_kernel_group(uint32_t process_group, int signal_number);
 int64_t sched_process_group_session(uint32_t process_group);

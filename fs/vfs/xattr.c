@@ -1,14 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "mount_internal.h"
-
-int vfs_path_getxattr(const struct vfs_path *path,const char *name,void *value,
-                      uint32_t capacity,uint32_t *length)
-{
-    if (!vfs_path_valid(path) || !name || !length || (capacity && !value)) return -EINVAL;
-    const struct vfs_mount *mount=path->mount;
-    if (!mount->ops->getxattr) return -EOPNOTSUPP;
-    return mount->ops->getxattr(mount->context,&path->dentry->node,name,value,capacity,length);
-}
+#include <linux/mount.h>
 
 int vfs_path_listxattr(const struct vfs_path *path,void *names,uint32_t capacity,
                        uint32_t *length,bool include_trusted)
@@ -17,4 +9,17 @@ int vfs_path_listxattr(const struct vfs_path *path,void *names,uint32_t capacity
     const struct vfs_mount *mount=path->mount;
     if (!mount->ops->listxattr) return -EOPNOTSUPP;
     return mount->ops->listxattr(mount->context,&path->dentry->node,names,capacity,length,include_trusted);
+}
+
+/** @copydoc vfs_path_set_acl */
+int vfs_path_set_acl(const struct vfs_path *path,const char *name,const void *value,
+                     uint32_t length,bool clear_setgid)
+{
+    if (!vfs_path_valid(path) || !name || (length && !value)) return -EINVAL;
+    if (vfs_path_mount_flags(path)&MS_RDONLY) return -EROFS;
+    const struct vfs_mount *mount=path->mount;
+    if (!mount->ops->set_acl) return -EOPNOTSUPP;
+    int rc=mount->ops->set_acl(mount->context,&path->dentry->node,name,value,length,clear_setgid);
+    if (!rc && vfs_notify_event) vfs_notify_event(path,IN_ATTRIB);
+    return rc;
 }

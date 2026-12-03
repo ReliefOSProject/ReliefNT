@@ -2,6 +2,7 @@
 #include "../internal.h"
 #include <reliefnt/devfs.h>
 #include <reliefnt/devpts.h>
+#include <reliefnt/kmsg.h>
 
 /** @brief Bind a newly created PTY description to its held device path.
  * @param task Current fd-table owner under execution ownership.
@@ -135,6 +136,7 @@ int task_open_device_path(struct task *task,const struct vfs_path *path,uint32_t
         if(!rc)rc=character_file_open(status.st_rdev,task,file,&file->character_file);
     }
     if(!rc && node->first_cluster==STORAGE_DEV_KIND_SHM)rc=task_shm_attach(file,0);
+    if(!rc && node->first_cluster==STORAGE_DEV_KIND_KMSG)file->aux=kmsg_first_sequence();
     if(!rc && (node->first_cluster==STORAGE_DEV_KIND_KEYBOARD || node->first_cluster==STORAGE_DEV_KIND_MOUSE)) {
         file->aux=input_evdev_cursor_now();file->input_vt=task_evdev_vt_hint(task);
     }

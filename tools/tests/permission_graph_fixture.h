@@ -85,13 +85,15 @@ static int fixture_link_bytes(void *context,const struct storage_node *node,char
 static int fixture_remount(void *context,uint64_t flags)
 {assert(context==entries);(void)flags;return 0;}
 static int fixture_create(void *context,const struct storage_node *parent,const char *name,uint32_t type,
-                          const struct reliefos_permissions *value,const char *target,struct storage_node *out,void **pin)
+                          const struct reliefos_permissions *value,const char *target,uint32_t umask,
+                          struct storage_node *out,void **pin)
 {
     assert(context==entries);struct storage_node existing;
     if(!fixture_lookup(context,parent,name,&existing))return -EEXIST;
     if(entry_count==sizeof(entries)/sizeof(entries[0]))return -ENOSPC;
     unsigned index=entry_count++;struct fixture *f=&entries[index];
     *f=(struct fixture){.parent=parent->inode_generation,.value=*value,.target=target};
+    if(type!=LINUX_S_IFLNK)f->value.mode&=~umask;
     f->type=type==LINUX_S_IFDIR ? RELIEFOS_FS_TYPE_DIR :
         type==LINUX_S_IFLNK ? RELIEFOS_FS_TYPE_SYMLINK : RELIEFOS_FS_TYPE_FILE;
     assert(strlen(name)<sizeof(f->name));strcpy(f->name,name);*out=entry_node(index);
@@ -185,6 +187,6 @@ static int create_file(struct task *task,const char *name,uint32_t type,uint32_t
 {
     struct vfs_lookup_result parent={0};int rc=file_resolve(task,"/",name,false,VFS_LOOKUP_PARENT,&parent);
     struct reliefos_permissions value;if(!rc)rc=syscall_creation_mode(task,&parent.path,type,mode,&value);
-    if(!rc)rc=vfs_path_create_node(&parent.path,parent.last,type,&value,target,NULL);
+    if(!rc)rc=vfs_path_create_masked(&parent.path,parent.last,type,&value,target,0,*sched_task_umask(task),NULL);
     vfs_path_put(&parent.path);return rc;
 }

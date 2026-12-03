@@ -6,6 +6,7 @@
 #include <reliefnt/export.h>
 #include <reliefnt/module.h>
 #include <reliefnt/page_cache.h>
+#include <reliefnt/posix_acl.h>
 #include <reliefnt/fs_type.h>
 #include <reliefnt/syscall_internal.h>
 
@@ -144,9 +145,15 @@ static int ext_native_permissions(struct storage_volume *volume,const struct sto
     ret = storage_ext4_check_node(volume, node, &inode);
     if (ret < 0) return ret;
     if (write) {
+        uint16_t mode = (inode.mode & LINUX_S_IFMT) | (value->mode & 07777u);
+        if (((inode.mode ^ mode) & 0777u) && inode.uid == value->uid && inode.gid == value->gid &&
+            (inode.inline_xattrs || inode.file_acl)) {
+            ret = storage_ext4_chmod_acl(volume,node->first_cluster,&inode,mode);
+            if (ret != -ENODATA) return ret;
+        }
         struct reliefos_time_info now;
         if (time_wall_clock(&now) == 0) inode.ctime = (uint32_t)now.unix_seconds;
-        inode.mode = (inode.mode & 0170000u) | (value->mode & 07777u);
+        inode.mode = mode;
         inode.uid = value->uid;
         inode.gid = value->gid;
         ret = ext_native_store_inode(volume, node->first_cluster, &inode);
@@ -310,37 +317,94 @@ static int ext_native_truncate(struct storage_volume *volume,struct storage_node
  * @param volume Borrowed selected/pinned instance. @param parent Actual directory.
  * @param name Validated literal component. @param mode Authorized type/mode.
  * @param value Borrowed authorized ownership/mode. @param target Optional symlink target.
+ * @param umask Mask applied if the directory has no default ACL.
  * @param out Required created metadata output.
  * @return Zero or native validation/allocation/I/O errno. Execution/mutation
  * admission required; no callback lock. Core stores sidecar attributes and
  * acquires publication pins before the new VFS dentry becomes observable.
  */
 static int ext_native_create(struct storage_volume *volume,const struct storage_node *parent,const char *name,uint32_t mode,
-                                    const struct reliefos_permissions *value,const char *target,struct storage_node *out)
+                                    const struct reliefos_permissions *value,const char *target,uint32_t umask,
+                                    struct storage_node *out)
 {
     struct ext4_inode_view directory;int rc=storage_ext4_check_node(volume,parent,&directory);
     if(!rc && (directory.mode&LINUX_S_IFMT)!=LINUX_S_IFDIR)rc=-ENOTDIR;
     if(!rc && !directory.links_count)rc=-ENOENT;
-    if(!rc)rc=storage_ext4_create_node(volume,parent->first_cluster,name,(uint16_t)mode,value->uid,value->gid,target,0,out);
+    if(!rc)rc=storage_ext4_create_node(volume,parent->first_cluster,name,(uint16_t)mode,value->uid,value->gid,
+                                       target,0,umask,out);
     return rc;
 }
 /** @brief Create a device inode and store its rdev in the creation transaction.
  * @param volume Borrowed selected instance. @param parent Actual directory.
  * @param name Literal component. @param mode Authorized type and permissions.
  * @param value Authorized ownership. @param device Encoded Linux rdev.
+ * @param umask Mask applied if the directory has no default ACL.
  * @param out Required metadata result.
  * @return Zero or native errno. Execution/mutation admission is required;
  * device metadata is written before the directory transaction commits.
  */
 static int ext_native_create_device(struct storage_volume *volume,const struct storage_node *parent,const char *name,
-                                    uint32_t mode,const struct reliefos_permissions *value,uint32_t device,
+                                    uint32_t mode,const struct reliefos_permissions *value,uint32_t device,uint32_t umask,
                                     struct storage_node *out)
 {
     struct ext4_inode_view directory;int rc=storage_ext4_check_node(volume,parent,&directory);
     if(!rc && (directory.mode&LINUX_S_IFMT)!=LINUX_S_IFDIR)rc=-ENOTDIR;
     if(!rc && !directory.links_count)rc=-ENOENT;
-    if(!rc)rc=storage_ext4_create_node(volume,parent->first_cluster,name,(uint16_t)mode,value->uid,value->gid,NULL,device,out);
+    if(!rc)rc=storage_ext4_create_node(volume,parent->first_cluster,name,(uint16_t)mode,value->uid,value->gid,
+                                       NULL,device,umask,out);
     return rc;
+}
+
+/** @brief Read an exposed extended attribute from the exact held ext inode.
+ * @param volume Selected volume. @param node Retained inode identity.
+ * @param name Linux attribute name. @param value Writable output if capacity is nonzero.
+ * @param capacity Output size or zero for a size query. @param length Result size.
+ * @return Zero or a negative provider error, including ERANGE for a short buffer.
+ */
+static int ext_native_getxattr(struct storage_volume *volume,const struct storage_node *node,
+                               const char *name,void *value,uint32_t capacity,uint32_t *length)
+{
+    struct ext4_inode_view inode;
+    int rc=storage_ext4_check_node(volume,node,&inode);
+    if(rc)return rc;
+    if(posix_acl_name(name))
+        return storage_ext4_get_acl(volume,node->first_cluster,&inode,
+                                    !__builtin_strcmp(name,POSIX_ACL_DEFAULT_NAME),value,capacity,length);
+    return storage_ext4_getxattr(volume,node->first_cluster,name,value,capacity,length);
+}
+
+/** @brief List ext user and ACL attributes for the retained inode.
+ * @param volume Selected volume. @param node Retained inode identity.
+ * @param names Writable output if capacity is nonzero.
+ * @param capacity Output size or zero for a size query. @param length Result size.
+ * @param include_trusted Unused because this provider only exposes user and ACL names.
+ * @return Zero or negative errno.
+ */
+static int ext_native_listxattr(struct storage_volume *volume,const struct storage_node *node,
+                                void *names,uint32_t capacity,uint32_t *length,bool include_trusted)
+{
+    (void)include_trusted;
+    struct ext4_inode_view inode;
+    int rc=storage_ext4_check_node(volume,node,&inode);
+    if(rc)return rc;
+    return storage_ext4_listxattr(volume,node->first_cluster,names,capacity,length);
+}
+
+/** @brief Set or remove an authorized ACL on the exact held ext inode.
+ * @param volume Selected volume. @param node Retained inode identity.
+ * @param name Recognized Linux ACL xattr name. @param value Borrowed ACL bytes.
+ * @param length ACL byte count or zero to remove.
+ * @param clear_setgid Whether the caller lacks permission to retain setgid.
+ * @return Zero or negative errno; mode changes are part of the ACL transaction.
+ */
+static int ext_native_set_acl(struct storage_volume *volume,const struct storage_node *node,
+                               const char *name,const void *value,uint32_t length,bool clear_setgid)
+{
+    struct ext4_inode_view inode;
+    int rc=storage_ext4_check_node(volume,node,&inode);
+    if(rc)return rc;
+    return storage_ext4_set_acl(volume,node->first_cluster,&inode,
+                                !__builtin_strcmp(name,POSIX_ACL_DEFAULT_NAME),value,length,clear_setgid);
 }
 /** @brief Remove the exact verified native member, retaining open inode backing.
  * @param volume Borrowed selected/pinned instance. @param parent Actual directory.
@@ -534,7 +598,10 @@ const struct storage_filesystem_ops storage_ext_ops={
     .readdir=ext_native_readdir,
     .root=ext_native_root,
     .lookup=ext_native_lookup,
-    .readlink=ext_native_readlink
+    .readlink=ext_native_readlink,
+    .getxattr=ext_native_getxattr,
+    .listxattr=ext_native_listxattr,
+    .set_acl=ext_native_set_acl
 };
 
 

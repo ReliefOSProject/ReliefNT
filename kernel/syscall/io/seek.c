@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "../internal.h"
+#include <reliefnt/kmsg.h>
 
 /** @brief Seek one admitted ordinary inode using its shared OFD position.
  * @param task Execution-owned caller retaining the admitted OFD until cleanup.
@@ -7,7 +8,8 @@
  * @param offset Signed Linux byte offset or opaque directory position cookie.
  * @param whence Linux SEEK_SET/CUR/END/DATA/HOLE selector, low 32 bits.
  * @return New position, negative errno or internal metadata retry. Namespace
- * handles return ESPIPE for valid whence. Directories
+ * handles return ESPIPE for valid whence. The kmsg stream selects a record
+ * cursor with zero-offset SET, END or DATA. Directories
  * preserve backend cookies without record-size conversion. Ordinary END/DATA/
  * HOLE use fresh actual-provider metadata, with the conservative permitted
  * all-data/EOF-hole interpretation. The OFD position is reserved before any
@@ -19,6 +21,16 @@ int64_t syscall_seek_object(struct task *task,int32_t fd,int64_t offset,uint32_t
     struct task_file *file=task_file_for_io(task,fd);
     if(!task || !file || (file->flags&TASK_FILE_FLAG_PATH) || task->syscall_file!=file ||
        task->syscall_file_number!=LINUX_SYS_LSEEK)return -RELIEFOS_EBADF;
+    if(task_device_is(file,STORAGE_DEV_KIND_KMSG)) {
+        if(whence>4)return -LINUX_EINVAL;
+        if(offset)return -LINUX_ESPIPE;
+        switch(whence) {
+        case RELIEFOS_SEEK_SET: file->aux=kmsg_first_sequence();return 0;
+        case RELIEFOS_SEEK_END: file->aux=kmsg_next_sequence();return 0;
+        case 3: file->aux=0;return 0; /* SEEK_DATA: no SYSLOG_ACTION_CLEAR has occurred. */
+        default: return -LINUX_EINVAL;
+        }
+    }
     bool directory=file->node.type==RELIEFOS_FS_TYPE_DIR;
     if(!directory && file->node.type!=RELIEFOS_FS_TYPE_FILE)return -LINUX_ESPIPE;
     if(whence>4 || (directory && whence>RELIEFOS_SEEK_CUR))return -RELIEFOS_EINVAL;

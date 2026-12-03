@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "internal.h"
 #include <reliefnt/export.h>
+#include <reliefnt/kmsg.h>
 #include <reliefnt/serial.h>
 
 #define CONSOLE_LOG_MESSAGE_BYTES 768u
@@ -279,9 +280,17 @@ static void publish_line(enum console_log_level level, uint64_t uptime,
     }
 }
 
-static void console_publish(enum console_log_level level, const char *text, size_t length)
+/** @brief Publish formatted lines to the kernel log and enabled display sinks.
+ * @param level Native log severity. @param text Borrowed formatted bytes.
+ * @param length Number of formatted bytes. @param kernel_record Retain native
+ * records in kmsg even when quiet. Userspace writes already have a record.
+ */
+static void console_publish(enum console_log_level level, const char *text, size_t length,
+                            bool kernel_record)
 {
     uint64_t uptime = time_uptime_us();
+    bool display = console_log_enabled(level);
+    if (!display && !kernel_record) return;
     uint64_t flags = kernel_irq_save();
     uint32_t cpu = smp_current_cpu();
     bool acquired = false;
@@ -304,7 +313,8 @@ static void console_publish(enum console_log_level level, const char *text, size
         while (end < length && text[end] != '\n') ++end;
         size_t line_length = end - from;
         if (line_length && text[end - 1u] == '\r') --line_length;
-        publish_line(level, uptime, text + from, line_length, owned);
+        if (kernel_record && owned) kmsg_append(priorities[level], uptime, text + from, line_length);
+        if (display) publish_line(level, uptime, text + from, line_length, owned);
         from = end + 1u;
     }
     if (acquired) __atomic_store_n(&console_log_owner, UINT32_MAX, __ATOMIC_RELEASE);
@@ -313,16 +323,15 @@ static void console_publish(enum console_log_level level, const char *text, size
 
 void console_vlog(enum console_log_level level, const char *fmt, va_list arguments)
 {
-    if (!console_log_enabled(level) || !fmt || !*fmt) return;
+    if (!fmt || !*fmt) return;
     char message[CONSOLE_LOG_MESSAGE_BYTES];
     struct log_format output = {.data = message, .capacity = sizeof(message)};
     format_message(&output, fmt, arguments);
-    console_publish(normalize_level(level), message, output.length);
+    console_publish(normalize_level(level), message, output.length, true);
 }
 
 void console_log(enum console_log_level level, const char *fmt, ...)
 {
-    if (!console_log_enabled(level)) return;
     va_list arguments;
     va_start(arguments, fmt);
     console_vlog(level, fmt, arguments);
@@ -363,7 +372,7 @@ void console_write_len(const char *text, size_t length)
     while (length) {
         size_t chunk = length < sizeof(data) ? length : sizeof(data);
         __builtin_memcpy(data, text, chunk);
-        console_publish(CONSOLE_LOG_INFO, data, chunk);
+        console_publish(CONSOLE_LOG_INFO, data, chunk, false);
         text += chunk;
         length -= chunk;
     }

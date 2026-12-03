@@ -33,6 +33,7 @@
 
 #define EXT4_SUPERBLOCK_OFFSET 1024u
 #define EXT4_SUPERBLOCK_SIZE 1024u
+#define EXT4_XATTR_MAGIC 0xea020000u
 /* On-disk offset of s_checksum_seed (linux/fs/ext4/ext4.h:1369).  Named
  * here so storage_ext4_parse_super and the host tests share one spelling;
  * keep the replacement list token-identical to the tests' local copy. */
@@ -203,6 +204,7 @@ struct ext4_inode_view {
     uint32_t uid, gid, flags, generation;
     uint32_t atime, ctime, mtime, dtime;
     uint16_t mode, links_count, extra_isize;
+    bool inline_xattrs;
     uint8_t i_block_raw[60];
 };
 struct storage_ext4_map_result {

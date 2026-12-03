@@ -171,15 +171,18 @@ struct vfs_backend_ops {
     /* Pure shared-state query. Initial creation also snapshots legacy/default
      * attachment bits once; later policy queries use only shared flags. */
     uint64_t (*mount_flags)(void *context);
-    /* Create one member with final type/metadata before returning. Optional
+    /* Create one member with final type/metadata before returning. Apply
+     * the supplied umask unless inheriting an ACL (symlinks keep 0777). Optional
      * pin receives one owned native retain, or the new member is rolled back
      * on failure. No namespace routing or EAGAIN after mutation commits. */
     int (*create_node)(void *context,const struct storage_node *parent,const char *name,uint32_t type,
-                       const struct reliefos_permissions *value,const char *target,struct storage_node *out,void **pin);
+                       const struct reliefos_permissions *value,const char *target,uint32_t umask,
+                       struct storage_node *out,void **pin);
     /* Create a character/block inode with its independent Linux device number.
      * The same publication and rollback contract as create_node applies. */
     int (*create_device)(void *context,const struct storage_node *parent,const char *name,uint32_t type,
-                         const struct reliefos_permissions *value,uint32_t device,struct storage_node *out,void **pin);
+                         const struct reliefos_permissions *value,uint32_t device,uint32_t umask,
+                         struct storage_node *out,void **pin);
     int (*getattr)(void *context,const struct vfs_path *path,struct linux_stat_abi *out);
     int (*statfs)(void *context,const struct storage_node *node,struct linux_statfs_abi *out);
     int (*write)(void *context,struct storage_node *node,uint64_t offset,
@@ -208,6 +211,8 @@ struct vfs_backend_ops {
                     void *value,uint32_t capacity,uint32_t *length);
     int (*listxattr)(void *context,const struct storage_node *node,void *names,
                      uint32_t capacity,uint32_t *length,bool include_trusted);
+    int (*set_acl)(void *context,const struct storage_node *node,const char *name,
+                   const void *value,uint32_t length,bool clear_setgid);
     /* Linux getdents accepts up to NAME_MAX bytes regardless of the legacy ABI. */
     int (*readdir_name)(void *context,const struct storage_node *node,uint64_t *cursor,
                         char *name,size_t capacity,uint64_t mount_flags);
@@ -934,6 +939,15 @@ int vfs_path_getxattr(const struct vfs_path *path,const char *name,void *value,
  */
 int vfs_path_listxattr(const struct vfs_path *path,void *names,uint32_t capacity,
                       uint32_t *length,bool include_trusted);
+/** @brief Set a Linux ACL using authorized, namespace-translated xattr bytes.
+ * @param path Held actual inode. @param name Borrowed Linux ACL attribute.
+ * @param value Borrowed ACL bytes, optional when removing.
+ * @param length ACL length, zero for removal.
+ * @param clear_setgid Clear setgid when setting a new access ACL.
+ * @return Zero or negative errno. Readonly mounts reject changes.
+ */
+int vfs_path_set_acl(const struct vfs_path *path,const char *name,const void *value,
+                     uint32_t length,bool clear_setgid);
 /** @brief Query or update metadata through an owned filesystem object.
  * @param path Borrowed retained path; its provider stays pinned.
  * @param value Writable result or borrowed new mode/uid/gid.
@@ -998,6 +1012,17 @@ int vfs_path_create_node(const struct vfs_path *parent,const char *name,uint32_t
  */
 int vfs_path_create_device(const struct vfs_path *parent,const char *name,uint32_t type,
                               const struct reliefos_permissions *value,uint32_t device,struct vfs_path *out);
+/** @brief Create an authorized member with its umask and parent ACL policy.
+ * @param parent Held actual directory. @param name Literal child component.
+ * @param type Linux inode type. @param value Requested mode and authorized IDs.
+ * @param target Symlink target or NULL. @param device Encoded rdev for device types.
+ * @param umask Mask for backends or parents without ACL inheritance.
+ * @param out Optional retained created path.
+ * @return Zero on publication or negative errno on failure.
+ */
+int vfs_path_create_masked(const struct vfs_path *parent,const char *name,uint32_t type,
+                          const struct reliefos_permissions *value,const char *target,
+                          uint32_t device,uint32_t umask,struct vfs_path *out);
 /** @brief Unlink/rmdir the exact retained directory member.
  * @param ns Borrowed shared namespace under execution ownership.
  * @param path Borrowed victim path retaining its parent, inode and provider.

@@ -32,7 +32,8 @@ int syscall_unix_path(struct vfs_namespace *ns,struct task *task,const char *nam
         vfs_path_put(&existing);
         struct reliefos_permissions mode;
         if(!rc)rc=syscall_creation_mode(task,&found.path,LINUX_S_IFSOCK,0777,&mode);
-        if(!rc)rc=vfs_path_create_node(&found.path,found.last,LINUX_S_IFSOCK,&mode,NULL,out);
+        if(!rc)rc=vfs_path_create_masked(&found.path,found.last,LINUX_S_IFSOCK,&mode,NULL,0,
+                                          *sched_task_umask(task),out);
         if(rc==-RELIEFOS_EEXIST)rc=-RELIEFOS_EADDRINUSE;
     } else {
         rc=fs_permissions_check_path(task,&found.path,FS_ACCESS_WRITE,false);

@@ -13,7 +13,7 @@
  */
 void console_init(void);
 /**
- * @brief Append length-delimited input as INFO records in the kernel log.
+ * @brief Mirror length-delimited diagnostic input to the console sinks.
  * @param s Bytes to write; need not be NUL-terminated.
  * @param len Number of bytes to write.
  */
@@ -83,7 +83,7 @@ void console_printf(const char *fmt, ...);
 void console_log_configure(const char *cmdline);
 /** @brief Check the immutable boot logging policy without taking a lock.
  * @param level Severity of the proposed record.
- * @return True when the record should be formatted.
+ * @return True when the severity is enabled for console presentation.
  */
 bool console_log_enabled(enum console_log_level level);
 /** @brief Format and publish bounded kernel records to enabled sinks.

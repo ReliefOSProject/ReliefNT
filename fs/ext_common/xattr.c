@@ -1,8 +1,14 @@
 /* Inline and single-block ext4 extended attributes, including shared-block
- * copy-on-write. Namespace authorization belongs to the VFS/LSM owner; this
- * backend exposes user.* and preserves other on-disk namespaces unchanged. */
+ * copy-on-write. The syscall layer authorizes user.* queries and ACL changes. */
 #include "../../block/core/storage_internal.h"
-#define AX_MAGIC 0xea020000u
+#include <reliefnt/posix_acl.h>
+#include <linux/errno.h>
+
+#define AX_USER 1u
+#define AX_ACL_ACCESS 2u
+#define AX_ACL_DEFAULT 3u
+#define AX_REMOVE 4u
+#define AX_REMOVE_IF_PRESENT 8u
 struct ax_item { const uint8_t *name,*value; uint32_t size; uint8_t index,len; };
 struct ax_context {
     struct ext4_inode_view in;
@@ -50,9 +56,20 @@ static int ax_parse(struct storage_volume *v,struct ax_context *c,const uint8_t 
     }
     return 0;
 }
-static int ax_load(struct storage_volume *v,uint64_t ino,struct ax_context *c)
+/** @brief Load and parse the attributes of an inode under storage ownership.
+ * @param v Selected volume. @param ino Inode number.
+ * @param c Output context; always release with ax_free.
+ * @param inode Optional previously read inode view from the same transaction.
+ * @return Zero or negative metadata/I/O errno.
+ */
+static int ax_load(struct storage_volume *v,uint64_t ino,struct ax_context *c,
+                   const struct ext4_inode_view *inode)
 {
-    *c=(struct ax_context){0}; int ret=storage_ext4_read_inode(v,ino,&c->in); if (ret<0) return ret;
+    *c=(struct ax_context){0};
+    int ret=0;
+    if (inode) c->in=*inode;
+    else ret=storage_ext4_read_inode(v,ino,&c->in);
+    if (ret<0) return ret;
     unsigned size=v->ext4.inode_size,bs=v->ext4.block_size;
     c->capacity=(size+bs)/16+1; c->raw=kernel_malloc(size); c->external=kernel_malloc(bs);
     c->items=kernel_malloc(c->capacity*sizeof(*c->items));
@@ -69,13 +86,13 @@ static int ax_load(struct storage_volume *v,uint64_t ino,struct ax_context *c)
         storage_memcpy(c->raw+first,data,size-first);
     }
     c->body=128+c->in.extra_isize;
-    if (c->body+8<=size && ext4_get_le32(c->raw+c->body)==AX_MAGIC) {
+    if (c->in.inline_xattrs) {
         ret=ax_parse(v,c,c->raw,size,c->body+4,c->body+4); if (ret<0) return ret;
     }
     if (c->in.file_acl) {
         if (c->in.file_acl<=v->ext4.first_data_block || c->in.file_acl>=v->ext4.blocks_count) return ax_bad(v);
         ret=storage_ext4_cache_read_blocks(v,c->in.file_acl,1,c->external); if (ret<0) return ret;
-        if (ext4_get_le32(c->external)!=AX_MAGIC || !ext4_get_le32(c->external+4) ||
+        if (ext4_get_le32(c->external)!=EXT4_XATTR_MAGIC || !ext4_get_le32(c->external+4) ||
             ext4_get_le32(c->external+4)>1024 || ext4_get_le32(c->external+8)!=1) return ax_bad(v);
         if ((v->ext4.super_view.feature_ro_compat&EXT4_FEATURE_RO_COMPAT_METADATA_CSUM) &&
             ax_block_checksum(v,c->in.file_acl,c->external)!=ext4_get_le32(c->external+16)) return ax_bad(v);
@@ -93,18 +110,19 @@ static int ax_name(const char *name,unsigned *len)
 }
 static bool ax_equal(const uint8_t *a,const uint8_t *b,unsigned n)
 { for (unsigned i=0;i<n;i++) if (a[i]!=b[i]) return false; return true; }
-static int ax_find(struct ax_context *c,const char *name,unsigned len)
+/** @brief Find an exact namespace and short name in the loaded inode. */
+static int ax_find(const struct ax_context *c,unsigned index,const char *name,unsigned len)
 {
-    for (unsigned i=0;i<c->count;i++) if (c->items[i].index==1 && c->items[i].len==len &&
-        ax_equal(c->items[i].name,(const uint8_t *)name+5,len)) return (int)i;
+    for (unsigned i=0;i<c->count;i++) if (c->items[i].index==index && c->items[i].len==len &&
+        ax_equal(c->items[i].name,(const uint8_t *)name,len)) return (int)i;
     return -1;
 }
 int storage_ext4_getxattr(struct storage_volume *v,uint64_t ino,const char *name,void *value,uint32_t size,uint32_t *len)
 {
     unsigned n; int ret=ax_name(name,&n); if (ret<0 || !len) return ret<0?ret:-RELIEFOS_EINVAL;
-    *len=0; struct ax_context c; ret=ax_load(v,ino,&c);
+    *len=0; struct ax_context c; ret=ax_load(v,ino,&c,NULL);
     if (!ret) {
-        int i=ax_find(&c,name,n);
+        int i=ax_find(&c,AX_USER,name+5,n);
         if (i<0) ret=-61;
         else {
             *len=c.items[i].size;
@@ -144,6 +162,7 @@ static int ax_write_inode(struct storage_volume *v,uint64_t ino,struct ax_contex
 {
     unsigned size=v->ext4.inode_size,bs=v->ext4.block_size,first=size<bs-c->offset?size:bs-c->offset;
     uint64_t blocks=c->in.blocks; if (c->in.flags&EXT4_HUGE_FILE_FL) blocks/=bs/512;
+    ext4_put_le16(raw,c->in.mode);
     ext4_put_le32(raw+104,c->in.file_acl); ext4_put_le16(raw+118,c->in.file_acl>>32);
     ext4_put_le32(raw+28,blocks); ext4_put_le16(raw+116,blocks>>32);
     struct reliefos_time_info now; if (!time_wall_clock(&now)) ext4_put_le32(raw+12,now.unix_seconds);
@@ -156,19 +175,30 @@ static int ax_write_inode(struct storage_volume *v,uint64_t ino,struct ax_contex
     }
     return ret;
 }
-static int ax_set(struct storage_volume *v,uint64_t ino,const char *name,const void *value,uint32_t size,uint32_t flags)
+/** @brief Change one xattr and optionally the inode mode in one transaction.
+ * @param v Selected volume. @param ino Inode number.
+ * @param item Borrowed namespace, short name and new value.
+ * @param flags Create/replace or internal remove action.
+ * @param mode Optional replacement inode type and mode.
+ * @return Zero or negative errno; failed journaled updates roll back together.
+ */
+static int ax_set(struct storage_volume *v,uint64_t ino,struct ax_item item,uint32_t flags,
+                  const uint16_t *mode)
 {
-    unsigned n; int ret=ax_name(name,&n); if (ret<0) return ret;
-    if ((flags&~7u) || flags==3 || ((flags&4) && flags!=4) || (size && !value)) return -RELIEFOS_EINVAL;
-    if (size>v->ext4.block_size) return -RELIEFOS_ENOSPC;
-    struct storage_ext4_handle h; ret=storage_ext4_journal_start(v,EXT4_JOURNAL_CREDITS,&h); if (ret<0) return ret;
-    struct ax_context c; ret=ax_load(v,ino,&c); uint8_t *packed=NULL;
+    if (flags==3 || (item.size && !item.value)) return -RELIEFOS_EINVAL;
+    if (item.size>v->ext4.block_size) return -RELIEFOS_ENOSPC;
+    struct storage_ext4_handle h;
+    int ret=storage_ext4_journal_start(v,EXT4_JOURNAL_CREDITS,&h); if (ret<0) return ret;
+    struct ax_context c; ret=ax_load(v,ino,&c,NULL); uint8_t *packed=NULL;
     if (ret<0) goto done;
-    int found=ax_find(&c,name,n);
+    int found=ax_find(&c,item.index,(const char *)item.name,item.len);
+    bool remove=flags==AX_REMOVE || flags==AX_REMOVE_IF_PRESENT;
     if (found>=0 && flags==1) { ret=-17; goto done; }
-    if (found<0 && (flags==2 || flags==4)) { ret=-61; goto done; }
+    if (found<0 && (flags==2 || flags==AX_REMOVE)) { ret=-ENODATA; goto done; }
+    if (found<0 && remove && !mode) goto done;
+    if (mode) c.in.mode=*mode;
     if (found>=0) { for (unsigned i=found;i+1<c.count;i++) c.items[i]=c.items[i+1]; c.count--; }
-    if (flags!=4) c.items[c.count++]=(struct ax_item){(const uint8_t *)name+5,value,size,1,n};
+    if (!remove) c.items[c.count++]=item;
     /* External entries require canonical namespace/length/name ordering. */
     for (unsigned i=1;i<c.count;i++) {
         struct ax_item item=c.items[i]; unsigned j=i;
@@ -190,10 +220,10 @@ static int ax_set(struct storage_volume *v,uint64_t ino,const char *name,const v
         else if (ax_pack(packed+is,bs,0,&be,&bv,&c.items[i],true)) block=true;
         else { ret=-RELIEFOS_ENOSPC; goto done; }
     }
-    if (body) ext4_put_le32(packed+c.body,AX_MAGIC);
+    if (body) ext4_put_le32(packed+c.body,EXT4_XATTR_MAGIC);
     uint64_t old=c.in.file_acl,newblock=old;
     if (block) {
-        uint8_t *raw=packed+is; ext4_put_le32(raw,AX_MAGIC); ext4_put_le32(raw+4,1); ext4_put_le32(raw+8,1);
+        uint8_t *raw=packed+is; ext4_put_le32(raw,EXT4_XATTR_MAGIC); ext4_put_le32(raw+4,1); ext4_put_le32(raw+8,1);
         uint32_t hash=0;
         for (unsigned at=32;at<be;at+=ax_align(16+raw[at])) {
             uint32_t item=ext4_get_le32(raw+at+12); if (!item) { hash=0; break; }
@@ -225,13 +255,93 @@ done:
     int stop=storage_ext4_journal_stop(&h); return ret<0?ret:stop;
 }
 int storage_ext4_setxattr(struct storage_volume *v,uint64_t ino,const char *name,const void *value,uint32_t size,uint32_t flags)
-{ if (flags&~3u) return -RELIEFOS_EINVAL; return ax_set(v,ino,name,value,size,flags); }
+{
+    unsigned n; int rc=ax_name(name,&n);
+    if (rc) return rc;
+    if (flags&~3u) return -RELIEFOS_EINVAL;
+    return ax_set(v,ino,(struct ax_item){(const uint8_t *)name+5,value,size,AX_USER,n},flags,NULL);
+}
 int storage_ext4_removexattr(struct storage_volume *v,uint64_t ino,const char *name)
-{ return ax_set(v,ino,name,NULL,0,4); }
+{
+    unsigned n; int rc=ax_name(name,&n);
+    if (rc) return rc;
+    return ax_set(v,ino,(struct ax_item){.name=(const uint8_t *)name+5,.index=AX_USER,.len=n},AX_REMOVE,NULL);
+}
+
+/** @copydoc storage_ext4_listxattr */
+int storage_ext4_listxattr(struct storage_volume *v,uint64_t ino,void *names,
+                          uint32_t capacity,uint32_t *length)
+{
+    *length=0;
+    struct ext4_inode_view in;
+    int rc=storage_ext4_read_inode(v,ino,&in);
+    if (rc || (!in.inline_xattrs && !in.file_acl)) return rc;
+    struct ax_context ctx;
+    rc=ax_load(v,ino,&ctx,&in);
+    for (unsigned i=0; !rc && i<ctx.count; ++i) {
+        const struct ax_item *item=&ctx.items[i];
+        const char *prefix;
+        switch (item->index) {
+        case AX_USER: prefix="user."; break;
+        case AX_ACL_ACCESS: prefix=POSIX_ACL_ACCESS_NAME; break;
+        case AX_ACL_DEFAULT: prefix=POSIX_ACL_DEFAULT_NAME; break;
+        default: continue;
+        }
+        size_t prefix_length=__builtin_strlen(prefix);
+        uint32_t bytes=(uint32_t)prefix_length+item->len+1;
+        if (capacity && bytes>capacity-*length) { rc=-ERANGE; break; }
+        if (capacity) {
+            char *name=(char *)names+*length;
+            storage_memcpy(name,prefix,prefix_length);
+            storage_memcpy(name+prefix_length,item->name,item->len);
+            name[bytes-1]=0;
+        }
+        *length+=bytes;
+    }
+    ax_free(&ctx);
+    return rc;
+}
+
+/** @copydoc storage_ext4_read_acl */
+int storage_ext4_read_acl(struct storage_volume *v,uint64_t ino,
+                           const struct ext4_inode_view *in,bool is_default,
+                           void **value,uint32_t *length)
+{
+    *value=NULL;
+    *length=0;
+    if (!in->inline_xattrs && !in->file_acl) return -ENODATA;
+    struct ax_context ctx;
+    int rc=ax_load(v,ino,&ctx,in);
+    if (!rc) {
+        int index=ax_find(&ctx,is_default ? AX_ACL_DEFAULT : AX_ACL_ACCESS,"",0);
+        if (index<0) rc=-ENODATA;
+        else {
+            *length=ctx.items[index].size;
+            if (!*length) rc=-EIO;
+            else {
+                *value=kernel_malloc(*length);
+                if (!*value) rc=-ENOMEM;
+                else storage_memcpy(*value,ctx.items[index].value,*length);
+            }
+        }
+    }
+    ax_free(&ctx);
+    return rc;
+}
+
+/** @copydoc storage_ext4_write_acl */
+int storage_ext4_write_acl(struct storage_volume *v,uint64_t ino,bool is_default,
+                            const void *value,uint32_t length,const uint16_t *mode)
+{
+    struct ax_item item={.name=(const uint8_t *)"",.value=value,.size=length,
+        .index=is_default ? AX_ACL_DEFAULT : AX_ACL_ACCESS};
+    return ax_set(v,ino,item,value ? 0 : AX_REMOVE_IF_PRESENT,mode);
+}
+
 int storage_ext4_drop_xattrs(struct storage_volume *v,uint64_t ino,struct ext4_inode_view *in)
 {
     if (!in->file_acl) return 0;
-    struct ax_context c; int ret=ax_load(v,ino,&c);
+    struct ax_context c; int ret=ax_load(v,ino,&c,in);
     if (!ret) {
         if (in->blocks<v->ext4.block_size/512) ret=ax_bad(v);
         else {

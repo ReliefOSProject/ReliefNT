@@ -1,4 +1,5 @@
 #include "../internal.h"
+#include <reliefnt/kmsg.h>
 #include <reliefnt/swap.h>
 
 /**
@@ -24,6 +25,8 @@ static uint64_t epoll_event_generation(const struct task_file *file, uint32_t *p
          file->node.first_cluster == STORAGE_DEV_KIND_KEYBOARD))
         return input_evdev_event_generation_vt(file->node.first_cluster,
                                                file->aux2, file->input_vt);
+    if (file && (file->flags & TASK_FILE_FLAG_DEV_NODE) &&
+        file->node.first_cluster == STORAGE_DEV_KIND_KMSG) return kmsg_next_sequence();
     return task_socket_event_generation(file);
 }
 
