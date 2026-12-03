@@ -8,6 +8,7 @@ static uint8_t controller_status, controller_byte;
 static unsigned data_reads, input_events, eois;
 static unsigned apic_eois, timer_entries, timer_pic_eois, timer_apic_eois;
 static unsigned frame_entries, local_ticks, global_ticks;
+static unsigned kmsg_notifications;
 static uint32_t fixture_cpu;
 static uint8_t last_key, last_pressed;
 
@@ -33,6 +34,8 @@ void time_on_tick(void) { ++global_ticks; }
 /* No COM1 is present in this fixture. */
 void serial_tx_tick(void) {}
 void serial_tx_irq(void) { assert(0 && "unexpected COM1 interrupt"); }
+/** @brief Count kernel log notifications from the global timer. */
+void kmsg_notify_readers(void) { ++kmsg_notifications; }
 uint64_t time_uptime_us(void) { return 0; }
 uint8_t input_caps_lock_active(void) { return 0; }
 struct task *userland_schedule_from_frame(struct trap_frame *frame)
@@ -93,9 +96,10 @@ int main(void)
     assert(irq_dispatch(&frame) == NULL && local_ticks == 2);
     fixture_cpu = 1;
     assert(irq_dispatch(&frame) == NULL && local_ticks == 3);
-    assert(!global_ticks && timer_entries == saved_timers + 2);
+    assert(!global_ticks && !kmsg_notifications && timer_entries == saved_timers + 2);
     fixture_cpu = 0; frame.vector = 0x20; keyboard_led.applied = 0;
     assert(irq_dispatch(&frame) == NULL && global_ticks == 1);
+    assert(kmsg_notifications == 1);
     puts("PASS local preemption on BSP/AP: no extra public clock ticks");
     puts("PASS IRQ1: no empty/AUX read, real key make/break and ACK handling preserved");
     puts("PASS reschedule IRQ: LAPIC EOI, deferred kernel return, user scheduling without timer accounting");
