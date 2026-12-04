@@ -841,9 +841,10 @@ void net_socket_acknowledge(struct net_socket *socket, uint32_t ack);
 
 /**
  * @brief Retry active TCP handshakes, queued data, RTOs, persist probes, and FINs.
- * @note Called from each network poll pass; services at most four queued sockets.
+ * @return True if new sequence space or loopback was serviced, or the batch
+ * did not reach every active socket. One turn services at most four sockets.
  */
-void net_tcp_service_sockets(void);
+bool net_tcp_service_sockets(void);
 
 /**
  * @brief Check the active TCP work queue without scanning the socket registry.
@@ -876,8 +877,6 @@ void net_init(void);
  * @return The value or status produced by the operation.
  */
 int net_is_ready(void);
-
-void net_poll_packets(void);
 
 /**
  * @brief Send raw IPv4 using the configured route and Ethernet transport.

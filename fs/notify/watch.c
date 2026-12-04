@@ -4,6 +4,32 @@
 #define FSNOTIFY_STORED_FLAGS (IN_EXCL_UNLINK|IN_ONESHOT)
 
 static uint64_t watch_total;
+#define PIPE_WATCH_BUCKETS 64u
+static uint64_t pipe_io_watches[PIPE_WATCH_BUCKETS];
+
+/** @copydoc fsnotify_pipe_io_watched */
+bool fsnotify_pipe_io_watched(const struct storage_node *node)
+{
+    return pipe_io_watches[node->entry_id % PIPE_WATCH_BUCKETS] != 0;
+}
+
+/** @brief Update the pipe I/O watch summary under the execution writer.
+ * @param key Watch's retained value identity.
+ * @param old_mask Previous event mask, or zero for a new watch.
+ * @param new_mask Updated event mask, or zero when removing the watch.
+ */
+static void fsnotify_pipe_io_update(const struct fsnotify_key *key,
+                                     uint32_t old_mask,uint32_t new_mask)
+{
+    if (!(key->node.flags & STORAGE_NODE_FLAG_PIPEFS)) return;
+    bool before = (old_mask & (IN_ACCESS | IN_MODIFY)) != 0;
+    bool after = (new_mask & (IN_ACCESS | IN_MODIFY)) != 0;
+    uint64_t *count = &pipe_io_watches[key->node.entry_id % PIPE_WATCH_BUCKETS];
+    if (before != after) {
+        if (after) ++*count;
+        else --*count;
+    }
+}
 
 /** @brief Check the global watch count without walking open instances.
  * @return True if at least one watch is live. Execution writer is required;
@@ -60,8 +86,9 @@ int fsnotify_add_watch(struct fsnotify_instance *instance,const struct fsnotify_
     for(struct fsnotify_watch *watch=instance->watches;watch;watch=watch->next) {
         if(!fsnotify_key_same(&watch->key,key))continue;
         if(mask & IN_MASK_CREATE)return -EEXIST;
-        if(mask & IN_MASK_ADD)watch->mask|=requested;
-        else watch->mask=requested;
+        if(mask & IN_MASK_ADD)requested|=watch->mask;
+        fsnotify_pipe_io_update(&watch->key,watch->mask,requested);
+        watch->mask=requested;
         return watch->wd;
     }
     int rc=fsnotify_account_watch_acquire(instance->account);if(rc)return rc;
@@ -70,6 +97,7 @@ int fsnotify_add_watch(struct fsnotify_instance *instance,const struct fsnotify_
     int wd=fsnotify_allocate_wd(instance);
     if(wd<0){kernel_free(watch);fsnotify_account_watch_release(instance->account);return wd;}
     *watch=(struct fsnotify_watch){.next=instance->watches,.key=*key,.mask=requested,.wd=wd};
+    fsnotify_pipe_io_update(key,0,requested);
     instance->watches=watch;++watch_total;return wd;
 }
 
@@ -84,6 +112,7 @@ void fsnotify_watch_remove(struct fsnotify_instance *instance,struct fsnotify_wa
 {
     struct fsnotify_watch *watch=*link;
     *link=watch->next;
+    fsnotify_pipe_io_update(&watch->key,watch->mask,0);
     if(ignored)fsnotify_queue_event(instance,watch->wd,IN_IGNORED,0,NULL);
     fsnotify_account_watch_release(instance->account);
     --watch_total;kernel_free(watch);

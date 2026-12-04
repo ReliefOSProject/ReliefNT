@@ -56,7 +56,7 @@ void e1k_enable_rings(struct e1k_device *d)
     uint32_t tx_policy=(1u<<24)|(1u<<16);
     if (d->pci.device_id==0x10d3) tx_policy|=1u<<22; /* 82574 required reserved-bit value. */
     e1k_write(d,E1K_TX_BASE+0x28,tx_policy);
-    d->rx_next=d->tx_next=d->tx_clean=0;
+    d->rx_next=d->rx_refill_count=d->tx_next=d->tx_clean=0;
     __atomic_thread_fence(__ATOMIC_RELEASE);
     e1k_write(d,E1K_RX_BASE+0x18,E1K_RX_COUNT-1);
     e1k_write(d,E1K_TIPG,8u|(2u<<10)|(10u<<20));
@@ -102,8 +102,7 @@ int e1k_send(struct e1k_device *d, const void *frame, uint32_t length)
         return -11;
     }
     uint8_t *buffer=d->tx_data+index*E1K_BUFFER;
-    const uint8_t *input=frame;
-    for (unsigned i=0;i<length;++i) buffer[i]=input[i];
+    __builtin_memcpy(buffer,frame,length);
     d->tx[index].length=(uint16_t)length;
     d->tx[index].checksum_start=0;
     d->tx[index].command=0x0b; /* EOP | IFCS | RS, no checksum/segmentation offload. */
@@ -116,7 +115,19 @@ int e1k_send(struct e1k_device *d, const void *frame, uint32_t length)
     return 0;
 }
 
-/** @brief Consume one RX descriptor, rejecting malformed and fragmented frames.
+/** @brief Publish all recycled descriptors while holding the RX ring lock.
+ * @param d Pinned active controller.
+ */
+static void e1k_refill_rx(struct e1k_device *d)
+{
+    if (!d->rx_refill_count) return;
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    unsigned tail=(d->rx_next+E1K_RX_COUNT-1u)%E1K_RX_COUNT;
+    e1k_write(d,E1K_RX_BASE+0x18,tail);
+    d->rx_refill_count=0;
+}
+
+/** @brief Consume one RX descriptor and batch descriptor tail notifications.
  * @param d Active pinned device. @param frame Writable capacity-byte output.
  * @param capacity Output buffer size. @param length Optional output, reset on error/empty.
  * @return One for a complete frame, zero if empty, or negative input/size/frame errno.
@@ -132,6 +143,8 @@ int e1k_receive(struct e1k_device *d, void *frame, uint32_t capacity, uint32_t *
     unsigned index=d->rx_next;
     uint8_t status=d->rx[index].status;
     if (!(status&1)) {
+        e1k_refill_rx(d);
+        e1k_interrupt_complete(d);
         kernel_spin_unlock_irqrestore(&d->rx_lock,flags);
         return 0;
     }
@@ -144,15 +157,14 @@ int e1k_receive(struct e1k_device *d, void *frame, uint32_t capacity, uint32_t *
     d->dropping_fragments=!(status&2);
     if (rc==1) {
         const uint8_t *buffer=d->rx_data+index*E1K_BUFFER;
-        uint8_t *output=frame;
-        for (unsigned i=0;i<bytes;++i) output[i]=buffer[i];
+        __builtin_memcpy(frame,buffer,bytes);
         if (length) *length=bytes;
     }
     d->rx[index].length=0; d->rx[index].checksum=0;
     d->rx[index].status=0; d->rx[index].errors=0; d->rx[index].special=0;
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    e1k_write(d,E1K_RX_BASE+0x18,index);
     d->rx_next=(index+1)%E1K_RX_COUNT;
+    if (++d->rx_refill_count==E1K_RX_REFILL_BATCH || !(d->rx[d->rx_next].status&1))
+        e1k_refill_rx(d);
     kernel_spin_unlock_irqrestore(&d->rx_lock,flags);
     return rc;
 }

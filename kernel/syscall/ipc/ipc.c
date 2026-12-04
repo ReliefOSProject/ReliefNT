@@ -48,6 +48,7 @@ struct task_pipe {
     uint32_t reader_generation, writer_generation;
     uint32_t handle;
     bool named;
+    bool poll_seen;
     struct storage_node node;
     uint32_t head;
     uint32_t tail;
@@ -290,6 +291,17 @@ static struct task_pipe *task_pipe_for_file(const struct task_file *file)
                                                     KERNEL_OBJECT_PIPE);
 }
 
+/** @brief Count buffered bytes from the pipe's bounded ring cursors.
+ * @param pipe Live pipe under exclusive execution ownership or its data lock.
+ * @return Current byte count. The ring has one spare byte to distinguish full
+ * from empty, and each cursor is strictly below capacity plus one.
+ */
+static uint32_t pipe_buffered(const struct task_pipe *pipe)
+{
+    uint32_t head = pipe->head, tail = pipe->tail;
+    return head >= tail ? head - tail : pipe->capacity + 1u - tail + head;
+}
+
 /** @brief Apply Linux pipe sizing while retaining byte order and per-UID accounting.
  * @param file Pinned pipe open-file description under execution ownership.
  * @param setting True to set capacity, false to query it.
@@ -306,7 +318,7 @@ int64_t task_pipe_capacity(struct task_file *file, bool setting, uint32_t bytes)
     uint32_t capacity = TASK_PIPE_PAGE;
     while (capacity < bytes) capacity <<= 1;
     if (!task_pipe_privileged() && capacity > TASK_PIPE_USER_MAX) return -RELIEFOS_EPERM;
-    uint32_t used = (pipe->head + pipe->capacity + 1u - pipe->tail) % (pipe->capacity + 1u);
+    uint32_t used = pipe_buffered(pipe);
     if (used > capacity) return -RELIEFOS_EBUSY;
     if (capacity == pipe->capacity) return capacity;
     if (capacity > pipe->capacity && pipe->owner && !task_pipe_privileged() &&
@@ -423,15 +435,6 @@ int task_pipe_open(struct task *task, const struct vfs_path *path, uint32_t flag
     return fd;
 }
 
-/** @brief Count buffered bytes with the pipe data lock held.
- * @param pipe Live pipe protected by execution ownership and data_lock.
- * @return Current buffered byte count; no waits or reference changes.
- */
-static uint32_t pipe_buffered(const struct task_pipe *pipe)
-{
-    return (pipe->head + pipe->capacity + 1u - pipe->tail) % (pipe->capacity + 1u);
-}
-
 /** @brief Snapshot unread pipe bytes without consuming data or waiting.
  * @param file Borrowed read or write endpoint, pinned by execution ownership.
  * @return Buffered byte count or -EBADF for a stale/nonpipe description.
@@ -450,41 +453,32 @@ int task_pipe_available(const struct task_file *file)
 
 /** @brief Copy buffered bytes while serializing this pipe's ring only.
  * @param pipe Live data-locked pipe. @param buffer Prepared writable memory.
- * @param length Available destination bytes. @return Bytes consumed.
+ * @param count Committed byte count, no larger than the buffered data.
  * Caller prevents page faults while holding data_lock; no wait or allocation.
  */
-static uint32_t pipe_copy_read(struct task_pipe *pipe, void *buffer, uint32_t length)
+static void pipe_copy_read(struct task_pipe *pipe, void *buffer, uint32_t count)
 {
-    uint32_t count = 0;
-    while (pipe->tail != pipe->head && count < length) {
-        uint32_t chunk = pipe->tail < pipe->head ? pipe->head - pipe->tail
-                                                : pipe->capacity + 1u - pipe->tail;
-        if (chunk > length - count) chunk = length - count;
-        __builtin_memcpy((uint8_t *)buffer + count, pipe->data + pipe->tail, chunk);
-        pipe->tail = (pipe->tail + chunk) % (pipe->capacity + 1u);
-        count += chunk;
-    }
-    return count;
+    if (!count) return;
+    uint32_t to_end = pipe->capacity + 1u - pipe->tail;
+    uint32_t first = count < to_end ? count : to_end;
+    __builtin_memcpy(buffer, pipe->data + pipe->tail, first);
+    if (count > first) __builtin_memcpy((uint8_t *)buffer + first, pipe->data, count - first);
+    pipe->tail = count < to_end ? pipe->tail + count : count - to_end;
 }
 
 /** @brief Copy a bounded accepted write while holding one pipe's data lock.
  * @param pipe Live data-locked pipe. @param buffer Prepared readable bytes.
- * @param length Requested bytes; caller has checked atomic-write admission.
- * @return Bytes published, capped by free space. No wait or allocation;
- * caller prevents page faults and keeps the entire atomic record locked.
+ * @param count Accepted bytes, no larger than the available space.
+ * Caller prevents page faults and keeps the entire atomic record locked.
  */
-static uint32_t pipe_copy_write(struct task_pipe *pipe, const void *buffer, uint32_t length)
+static void pipe_copy_write(struct task_pipe *pipe, const void *buffer, uint32_t count)
 {
-    uint32_t count = 0, available = pipe->capacity - pipe_buffered(pipe);
-    if (length > available) length = available;
-    while (count < length) {
-        uint32_t chunk = pipe->capacity + 1u - pipe->head;
-        if (chunk > length - count) chunk = length - count;
-        __builtin_memcpy(pipe->data + pipe->head, (const uint8_t *)buffer + count, chunk);
-        pipe->head = (pipe->head + chunk) % (pipe->capacity + 1u);
-        count += chunk;
-    }
-    return count;
+    if (!count) return;
+    uint32_t to_end = pipe->capacity + 1u - pipe->head;
+    uint32_t first = count < to_end ? count : to_end;
+    __builtin_memcpy(pipe->data + pipe->head, buffer, first);
+    if (count > first) __builtin_memcpy(pipe->data, (const uint8_t *)buffer + first, count - first);
+    pipe->head = count < to_end ? pipe->head + count : count - to_end;
 }
 
 /** @brief Complete a ready anonymous-pipe transfer under shared execution ownership.
@@ -516,16 +510,18 @@ bool task_pipe_try_io(struct task_file *file, void *buffer, uint32_t length,
         kernel_spin_unlock_irqrestore(&pipe->data_lock, flags);
         return false;
     }
-    uint32_t count = writing ? pipe_copy_write(pipe, buffer, length) : pipe_copy_read(pipe, buffer, length);
-    available = pipe->capacity - pipe_buffered(pipe);
+    uint32_t limit = writing ? available : used;
+    uint32_t count = length < limit ? length : limit;
+    if (writing) pipe_copy_write(pipe, buffer, count);
+    else pipe_copy_read(pipe, buffer, count);
     kernel_spin_unlock_irqrestore(&pipe->data_lock, flags);
     if (count) {
         if (writing) {
             (void)kernel_wait_queue_wake_all(&pipe->wait_read);
-            kernel_poll_readiness_notify();
+            if (pipe->poll_seen) kernel_poll_readiness_notify();
         } else {
-            (void)kernel_wait_queue_wake_satisfied(&pipe->wait_write, available);
-            if (used == pipe->capacity) kernel_poll_readiness_notify();
+            (void)kernel_wait_queue_wake_satisfied(&pipe->wait_write, available + count);
+            if (pipe->poll_seen && used == pipe->capacity) kernel_poll_readiness_notify();
         }
     }
     *result = (int)count;
@@ -547,13 +543,13 @@ int task_pipe_read(struct task_file *file, void *buffer, uint32_t length)
     kernel_wait_queue_remove(&pipe->wait_read, sched_current_task());
     uint64_t flags;
     kernel_spin_lock_irqsave(&pipe->data_lock, &flags);
-    bool was_full = pipe_buffered(pipe) == pipe->capacity;
-    uint32_t count = pipe_copy_read(pipe, buffer, length);
-    uint32_t available = pipe->capacity - pipe_buffered(pipe);
+    uint32_t used = pipe_buffered(pipe);
+    uint32_t count = length < used ? length : used;
+    pipe_copy_read(pipe, buffer, count);
     kernel_spin_unlock_irqrestore(&pipe->data_lock, flags);
     if (count) {
-        (void)kernel_wait_queue_wake_satisfied(&pipe->wait_write, available);
-        if (was_full) kernel_poll_readiness_notify();
+        (void)kernel_wait_queue_wake_satisfied(&pipe->wait_write, pipe->capacity - used + count);
+        if (pipe->poll_seen && used == pipe->capacity) kernel_poll_readiness_notify();
         return (int)count;
     }
     if (!pipe->writers) return 0;
@@ -590,11 +586,12 @@ int task_pipe_write(struct task_file *file, const void *buffer, uint32_t length)
         kernel_wait_queue_block_current_minimum(&pipe->wait_write, length);
         return -RELIEFOS_EAGAIN;
     }
-    uint32_t count = pipe_copy_write(pipe, buffer, length);
+    uint32_t count = length < available ? length : available;
+    pipe_copy_write(pipe, buffer, count);
     kernel_spin_unlock_irqrestore(&pipe->data_lock, flags);
     if (count) {
         (void)kernel_wait_queue_wake_all(&pipe->wait_read);
-        kernel_poll_readiness_notify();
+        if (pipe->poll_seen) kernel_poll_readiness_notify();
         return (int)count;
     }
     if (file->flags & RELIEFOS_O_NONBLOCK) return -RELIEFOS_EAGAIN;
@@ -603,26 +600,26 @@ int task_pipe_write(struct task_file *file, const void *buffer, uint32_t length)
 }
 
 /**
- * @brief Report endpoint readiness and FIFO writer-generation HUP semantics.
- * @param file Pinned description under the kernel execution lock.
+ * @brief Report readiness and mark this pipe for subsequent data notifications.
+ * @param file Pinned description under the exclusive execution gate.
  * @param events Requested poll events.
  * @return Ready bits and unconditional HUP/ERR/NVAL notifications.
  */
 short task_pipe_poll(const struct task_file *file, short events)
 {
-    const struct task_pipe *pipe = task_pipe_for_file(file);
+    struct task_pipe *pipe = task_pipe_for_file(file);
     short result = 0;
     if (!pipe) {
         return POLLNVAL;
     }
+    /* Every poll/epoll scan reaches here before sleeping. The execution gate
+     * orders this first scan against data transfers on the same pipe. */
+    pipe->poll_seen = true;
     if ((file->flags & RELIEFOS_O_ACCMODE) != RELIEFOS_O_RDONLY) {
         if (pipe->readers == 0) {
             result |= POLLERR;
-        } else if (events & POLLOUT) {
-            uint32_t next = (pipe->head + 1U) % (pipe->capacity + 1u);
-            if (next != pipe->tail) {
-                result |= POLLOUT;
-            }
+        } else if ((events & POLLOUT) && pipe_buffered(pipe) < pipe->capacity) {
+            result |= POLLOUT;
         }
     }
     if ((file->flags & RELIEFOS_O_ACCMODE) != RELIEFOS_O_WRONLY) {

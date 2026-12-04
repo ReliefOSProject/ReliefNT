@@ -38,6 +38,12 @@ uint32_t netdev_next(uint32_t after);
  * publication are retained, and no module/context pointer is queued.
  */
 void netdev_rx_notify(uint32_t ifindex);
+/** @brief Check whether a live NIC still relies on synchronous receive polling.
+ * @param ifindex Stable NIC identity.
+ * @return True for a published NIC that has never registered a receive hint.
+ * IRQ-driven providers notify once after arming their interrupt source.
+ */
+bool netdev_rx_is_polling(uint32_t ifindex);
 /** @brief Claim a pending visible NIC using circular index order.
  * @param after Previous serviced identity. @return Pending ID or zero.
  * Task context under network execution; consumers revalidate with netdev_poll.

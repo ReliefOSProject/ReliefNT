@@ -250,6 +250,33 @@ static void test_limits_lifetime_and_faults(void)
     assert(c != 0 && fsnotify_next_cookie() != c);
 }
 
+/** @brief Keep the pipe I/O hint in sync with changes to live watches. */
+static void test_pipe_io_watches(void)
+{
+    struct fsnotify_instance *i = instance(100);
+    struct fsnotify_key pipe = key(3, 11, RELIEFOS_FS_TYPE_FIFO);
+    pipe.node.flags = STORAGE_NODE_FLAG_PIPEFS;
+    pipe.node.entry_id = 7;
+    struct storage_node other = pipe.node;
+    other.entry_id++;
+    int wd = fsnotify_add_watch(i, &pipe, IN_ATTRIB);
+    assert(wd > 0 && !fsnotify_pipe_io_watched(&pipe.node));
+    assert(fsnotify_add_watch(i, &pipe, IN_ACCESS | IN_MASK_ADD) == wd);
+    assert(fsnotify_pipe_io_watched(&pipe.node) && !fsnotify_pipe_io_watched(&other));
+    assert(fsnotify_add_watch(i, &pipe, IN_MODIFY | IN_ONESHOT) == wd);
+    fsnotify_emit(&pipe, IN_MODIFY, 0, NULL, false);
+    assert(!fsnotify_pipe_io_watched(&pipe.node));
+    expect_event(i, wd, IN_MODIFY, 0, NULL, 0);
+    expect_event(i, wd, IN_IGNORED, 0, NULL, 0);
+    wd = fsnotify_add_watch(i, &pipe, IN_ACCESS);
+    assert(wd > 0 && fsnotify_pipe_io_watched(&pipe.node));
+    assert(fsnotify_add_watch(i, &pipe, IN_ATTRIB) == wd);
+    assert(!fsnotify_pipe_io_watched(&pipe.node));
+    assert(fsnotify_add_watch(i, &pipe, IN_MODIFY) == wd);
+    fsnotify_put(i);
+    assert(!fsnotify_pipe_io_watched(&pipe.node));
+}
+
 int main(void)
 {
     assert(sizeof(struct inotify_event) == 16);
@@ -257,6 +284,7 @@ int main(void)
     test_oneshot_exclusion_and_lifecycle();
     test_overflow_and_allocation_failure();
     test_limits_lifetime_and_faults();
+    test_pipe_io_watches();
     assert(wakeups > 0 && allocations == 0);
     puts("inotify core: all tests passed");
     return 0;

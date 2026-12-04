@@ -13,13 +13,8 @@ temporary = Path(os.environ.get("TMPDIR", str(ROOT / "out/tmp")))
 temporary.mkdir(parents=True, exist_ok=True)
 with tempfile.TemporaryDirectory(prefix="pipe-parallel-", dir=temporary) as directory:
     work = Path(directory)
-    if "static bool syscall_try_pipe_io(" in source:
-        bodies = [function(source, name) for name in (
-            "syscall_trace_task", "syscall_pipe_buffer_resident", "syscall_try_pipe_io")]
-    else:
-        # Old kernels route every pipe transaction through the exclusive gate.
-        bodies = ["static bool syscall_try_pipe_io(struct trap_frame *f, struct task **r) "
-                  "{ (void)f; (void)r; return false; }"]
+    bodies = [function(source, name) for name in (
+        "file_can_write", "syscall_trace_task", "syscall_buffer_resident", "syscall_try_shared")]
     (work / "pipe_entry.inc").write_text("\n\n".join(bodies))
     binary = work / "pipes"
     subprocess.run(["clang", "-std=gnu11", "-O1", "-g", "-pthread", "-Wall", "-Wextra",

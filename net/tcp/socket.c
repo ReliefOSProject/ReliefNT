@@ -688,25 +688,28 @@ transmit: ;
     net_socket_touch(socket);
 }
 
-/**
- * @brief Service a bounded rotating batch of active TCP sockets.
- * @note The work queue contains only sockets with protocol work, so idle open
- *       sockets never add cost to packet polling or periodic maintenance.
- */
-void net_tcp_service_sockets(void)
+/** @copydoc net_tcp_service_sockets */
+bool net_tcp_service_sockets(void)
 {
+    bool progressed = net_tcp_loop_pending();
     net_tcp_loop_service();
     uint32_t service_limit = net_tcp_work_count;
-    if (service_limit > NET_TCP_SOCKET_SERVICE_BUDGET)
+    if (service_limit > NET_TCP_SOCKET_SERVICE_BUDGET) {
         service_limit = NET_TCP_SOCKET_SERVICE_BUDGET;
+        progressed = true;
+    }
     for (uint32_t serviced = 0; serviced < service_limit &&
          net_tcp_work_head; ++serviced) {
         struct net_socket *socket = net_tcp_work_head;
+        uint32_t previous_seq = socket->local_seq;
         net_socket_work_remove(socket);
         net_socket_service(socket);
+        progressed |= socket->local_seq != previous_seq;
         net_socket_work_schedule(socket);
     }
+    progressed |= net_tcp_loop_pending();
     net_tcp_loop_service();
+    return progressed;
 }
 
 /**

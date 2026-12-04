@@ -171,6 +171,7 @@ uint16_t net_checksum_finish(uint32_t sum)
 { while(sum>>16)sum=(sum&65535)+(sum>>16);return (uint16_t)~sum; }
 /** @brief Return fake timer ticks. @return Tick count. */
 uint64_t time_ticks(void) { return now_ms/10; }
+uint64_t time_work_counter_us(void) { return now_ms*1000; }
 /** @brief Fetch one queued fixture NIC frame. @param frame Output. @param capacity Bytes available.
  * @param len Output length. @return One for a frame. */
 int e1000_poll(void *frame,uint32_t capacity,uint32_t *len)
@@ -181,6 +182,7 @@ int netdev_poll(uint32_t index,void *frame,uint32_t capacity,uint32_t *len)
 /* This fixture models poll-only NICs; IRQ admission has a separate host suite. */
 uint32_t netdev_rx_take(uint32_t after) { (void)after;return 0; }
 void netdev_rx_notify(uint32_t index) { (void)index; }
+bool netdev_rx_is_polling(uint32_t index) { return index==2; }
 int netdev_poll_notified(uint32_t index,void *frame,uint32_t capacity,uint32_t *len)
 { return netdev_poll(index,frame,capacity,len); }
 /** @brief Ignore packet socket mirroring. @param frame Bytes. @param length Byte length. */
@@ -203,7 +205,7 @@ void net_handle_ipv4_on(uint32_t index,const uint8_t *frame,uint32_t length,stru
 /** @brief No IPv4 TCP work is active. @return False. */
 bool net_tcp_maintenance_pending(void) { return false; }
 /** @brief Ignore empty IPv4 TCP maintenance. */
-void net_tcp_service_sockets(void) { }
+bool net_tcp_service_sockets(void) { return false; }
 
 #ifdef IPV6_NO_IMPLEMENTATION
 /** @brief Exercise the expected absent implementation failure. */

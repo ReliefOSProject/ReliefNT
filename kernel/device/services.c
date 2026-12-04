@@ -27,7 +27,7 @@ struct netdev_binding {
     struct reliefnt_netdev_ops ops;
     void *context;
     uint32_t owner, ifindex;
-    bool published, rx_pending;
+    bool published, rx_pending, rx_notifies;
     uint8_t mac_cache[6];
     struct net_proc_counters counters;
 };
@@ -484,12 +484,32 @@ void netdev_rx_notify(uint32_t ifindex)
 {
     bool visible=false;
     uint64_t flags; kernel_spin_lock_irqsave(&manager_service_lock,&flags);
-    for (struct netdev_binding *b=netdev_bindings; b; b=b->next)
-        if (b->ifindex==ifindex) { b->rx_pending=true; visible=b->published; break; }
+    for (struct netdev_binding *b=netdev_bindings; b; b=b->next) {
+        if (b->ifindex != ifindex) continue;
+        b->rx_notifies = true;
+        b->rx_pending = true;
+        visible = b->published;
+        break;
+    }
     kernel_spin_unlock_irqrestore(&manager_service_lock,flags);
     if (visible) kernel_deferred_schedule(DEFERRED_NET_RX);
 }
 EXPORT_SYMBOL(netdev_rx_notify);
+
+/** @copydoc netdev_rx_is_polling */
+bool netdev_rx_is_polling(uint32_t ifindex)
+{
+    uint64_t flags;
+    bool polling = false;
+    kernel_spin_lock_irqsave(&manager_service_lock, &flags);
+    for (struct netdev_binding *b = netdev_bindings; b; b = b->next) {
+        if (b->ifindex != ifindex) continue;
+        polling = b->published && !b->rx_notifies;
+        break;
+    }
+    kernel_spin_unlock_irqrestore(&manager_service_lock, flags);
+    return polling;
+}
 
 /** @brief Claim one pending published identity in round-robin index order.
  * @param after Previously serviced index, or zero to start at the first NIC.
@@ -578,12 +598,14 @@ static int netdev_receive(uint32_t ifindex, void *frame, uint32_t capacity,
         return -19;
     }
     int ret=b->ops.poll(b->context,frame,capacity,&length);
-    uint64_t flags; kernel_spin_lock_irqsave(&manager_service_lock, &flags);
-    if (ret>0) { b->counters.rx_bytes+=length; ++b->counters.rx_packets;
-        proc_nic.rx_bytes+=length; ++proc_nic.rx_packets; }
-    else if (ret<0) { ++b->counters.rx_errors; ++proc_nic.rx_errors;
-        if (ret==-90 || ret==-74) { ++b->counters.rx_drops; ++proc_nic.rx_drops; } }
-    kernel_spin_unlock_irqrestore(&manager_service_lock, flags);
+    if (ret) {
+        uint64_t flags; kernel_spin_lock_irqsave(&manager_service_lock, &flags);
+        if (ret>0) { b->counters.rx_bytes+=length; ++b->counters.rx_packets;
+            proc_nic.rx_bytes+=length; ++proc_nic.rx_packets; }
+        else { ++b->counters.rx_errors; ++proc_nic.rx_errors;
+            if (ret==-90 || ret==-74) { ++b->counters.rx_drops; ++proc_nic.rx_drops; } }
+        kernel_spin_unlock_irqrestore(&manager_service_lock, flags);
+    }
     if (out_length) *out_length=length;
     driver_manager_service_unpin(owner); return ret;
 }

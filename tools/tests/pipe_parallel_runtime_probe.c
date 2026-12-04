@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/inotify.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -95,6 +96,33 @@ static void destinations(void)
     puts("[pipe-parallel] lazy/COW destinations preserved");
 }
 
+/** @brief Observe scalar transfers through the pipefs inode in /proc/self/fd. */
+static void pipe_notifications(void)
+{
+    int pair[2];
+    if (pipe(pair)) { CHECK(0); return; }
+    int events = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    char name[48], byte = 0;
+    snprintf(name, sizeof(name), "/proc/self/fd/%d", pair[0]);
+    int wd = inotify_add_watch(events, name, IN_ACCESS | IN_MODIFY);
+    CHECK(wd >= 0);
+    CHECK(write(pair[1], "p", 1) == 1 && read(pair[0], &byte, 1) == 1 && byte == 'p');
+    struct inotify_event records[2];
+    ssize_t bytes = read(events, records, sizeof(records));
+    CHECK(bytes == sizeof(records));
+    if (bytes == sizeof(records)) {
+        CHECK(records[0].wd == wd && records[0].mask == IN_MODIFY && !records[0].len);
+        CHECK(records[1].wd == wd && records[1].mask == IN_ACCESS && !records[1].len);
+    }
+    CHECK(inotify_rm_watch(events, wd) == 0);
+    CHECK(write(pair[1], "q", 1) == 1 && read(pair[0], &byte, 1) == 1 && byte == 'q');
+    CHECK(read(events, records, sizeof(records)) == sizeof(records[0]) &&
+          records[0].mask == IN_IGNORED);
+    close(events);
+    close(pair[0]);
+    close(pair[1]);
+}
+
 /** @brief Query a monotonic timestamp in nanoseconds. */
 static uint64_t now(void)
 {
@@ -142,7 +170,7 @@ int main(int argc,char **argv)
 {
     setvbuf(stdout,NULL,_IONBF,0);alarm(25);
     if(argc==2 && !strcmp(argv[1],"--pty"))return terminal();
-    records(64);records(4096);destinations();
+    records(64);records(4096);destinations();pipe_notifications();
     printf("[pipe-parallel] DONE failures=%u\n",failures);
     return failures ? 1 : 0;
 }

@@ -21,6 +21,36 @@ void kernel_spin_lock_irqsave(struct kernel_spinlock *lock, uint64_t *flags)
 void kernel_spin_unlock_irqrestore(struct kernel_spinlock *lock, uint64_t flags)
 { (void)lock; (void)flags; }
 
+/** @brief Wake on the former idle CPU and keep the local running task on CPU. */
+static void test_idle_cpu_wake(void)
+{
+    fixture_cpus = 2;
+    ipis[1] = 0;
+    sched_resched_pending[0] = sched_resched_pending[1] = 0;
+    struct task blocked = {.pid = 8, .kind = TASK_KIND_USER, .state = TASK_BLOCKED,
+        .running_cpu = SCHED_CPU_NONE, .last_cpu = 1, .affinity_mask = 3};
+    sched_wake_interruptible(&blocked);
+    assert(blocked.state == TASK_READY && blocked.running_cpu == SCHED_CPU_NONE);
+    assert(ipis[1] == 1 && sched_resched_pending[1] && !sched_resched_pending[0]);
+
+    blocked.state = TASK_BLOCKED;
+    blocked.running_cpu = 1;
+    current_task[1] = &blocked;
+    sched_resched_pending[1] = 0;
+    sched_wake_interruptible(&blocked);
+    assert(blocked.state == TASK_READY && blocked.running_cpu == 1);
+    assert(ipis[1] == 2 && sched_resched_pending[1] && !sched_resched_pending[0]);
+
+    struct task other = {.pid = 9, .state = TASK_RUNNING};
+    blocked.state = TASK_BLOCKED;
+    blocked.running_cpu = SCHED_CPU_NONE;
+    current_task[1] = &other;
+    sched_resched_pending[1] = 0;
+    sched_wake_interruptible(&blocked);
+    assert(blocked.state == TASK_READY && sched_resched_pending[0] && ipis[1] == 3);
+    current_task[1] = NULL;
+}
+
 int main(void)
 {
     /* A wakeup must interrupt remote CPUs without waiting for a timer. */
@@ -68,5 +98,6 @@ int main(void)
     assert(sched_set_task_affinity(7,1)==-22 && task.affinity_mask==1);
     task.kind=TASK_KIND_USER;assert(!sched_set_task_affinity(7,1));
     tasks=NULL;task_count=0;
+    test_idle_cpu_wake();
     puts("PASS scheduler wake: remote interrupt, coalescing, offline/UP, ownership and stopped/vfork state");
 }

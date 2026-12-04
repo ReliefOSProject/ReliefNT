@@ -116,6 +116,7 @@ struct task_file *task_file_for_fd(struct task *task, int fd)
 int net_get_config(struct reliefos_net_config *config)
 { *config = (struct reliefos_net_config){.local_ip = 0x0a00020f}; return 0; }
 void net_poll_packets(void) {}
+void net_poll_datagram_reply(uint32_t ifindex) { (void)ifindex; }
 #ifndef IPV6_TRANSPORT_FIXTURE
 __attribute__((weak)) void net_tcp6_proc_emit(struct net_namespace *ns, struct text_stream *stream)
 { (void)ns; (void)stream; abort(); }

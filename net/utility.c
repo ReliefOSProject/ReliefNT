@@ -15,32 +15,23 @@ void net_cpu_relax(void)
 #endif
 }
 
-/**
- * Net memcpy.
- * @param dst Value supplied by the caller.
- * @param src Value supplied by the caller.
- * @param len Maximum number of elements available in the related buffer.
+/** @brief Copy a packet field or payload with the kernel memory primitive.
+ * @param dst Writable destination.
+ * @param src Readable source that does not overlap the destination.
+ * @param len Exact byte length. Zero length permits null pointers.
  */
 void net_memcpy(void *dst, const void *src, uint32_t len)
 {
-    uint8_t *d = (uint8_t *)dst;
-    const uint8_t *s = (const uint8_t *)src;
-    while (len--) {
-        *d++ = *s++;
-    }
+    if (len) __builtin_memcpy(dst, src, len);
 }
 
-/**
- * Net memzero.
- * @param dst Value supplied by the caller.
- * @param len Maximum number of elements available in the related buffer.
+/** @brief Clear a packet field or payload with the kernel memory primitive.
+ * @param dst Writable destination.
+ * @param len Exact byte length. Zero length permits a null pointer.
  */
 void net_memzero(void *dst, uint32_t len)
 {
-    uint8_t *d = (uint8_t *)dst;
-    while (len--) {
-        *d++ = 0;
-    }
+    if (len) __builtin_memset(dst, 0, len);
 }
 
 /**

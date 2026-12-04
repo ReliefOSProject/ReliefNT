@@ -56,7 +56,7 @@ __attribute__((noreturn)) void net_ipv6_input_on(struct net_namespace *ns, uint3
     __builtin_trap();
 }
 /** @brief Trap if the ioctl-only fixture runs IPv6 discovery maintenance. */
-__attribute__((noreturn)) void net_ipv6_poll(void) { __builtin_trap(); }
+__attribute__((noreturn)) bool net_ipv6_poll(void) { __builtin_trap(); }
 /** @brief Trap if the ioctl-only fixture selects an IPv6 transport route. */
 __attribute__((noreturn)) int net_ipv6_route(struct net_namespace *ns,
                                            const struct in6_addr *destination, uint32_t scope,

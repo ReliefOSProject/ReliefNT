@@ -1,4 +1,22 @@
+#include <reliefnt/types.h>
+#include <reliefnt/kmsg.h>
+
+/* The fixture only installs sockets, so device classification is always false. */
+struct task_file;
+int task_device_is(const struct task_file *file, uint32_t kind)
+{
+    (void)file;
+    (void)kind;
+    return 0;
+}
+
 /* Unused fixture dependencies trap if reached. */
+int kmsg_write_record(const char *buffer, size_t length)
+{
+    (void)buffer;
+    (void)length;
+    __builtin_trap();
+}
 __attribute__((noreturn)) void task_netlink_recv(void) { __builtin_trap(); }
 __attribute__((noreturn)) void task_netlink_recv_staged(void) { __builtin_trap(); }
 __attribute__((noreturn)) void task_netlink_send(void) { __builtin_trap(); }

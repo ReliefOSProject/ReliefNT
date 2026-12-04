@@ -501,6 +501,13 @@ uint32_t scheduler_cpu_index(void);
  */
 void sched_request_reschedule_all_online(void);
 
+/** @brief Kick a newly woken task's frame owner or idle previous CPU.
+ * @param task Live READY task under scheduler_lock after a blocked-task wake.
+ * Broadcast when neither target can service the task. Selection still uses
+ * the normal affinity, run-queue and work-stealing rules.
+ */
+void sched_request_reschedule_for_wake(const struct task *task);
+
 void sched_notify_runnable(void);
 
 bool sched_current_cpu_needs_resched(void);

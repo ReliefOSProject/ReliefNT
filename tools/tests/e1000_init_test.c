@@ -215,11 +215,23 @@ int main(void)
     assert(e1000_device_is_ready(devices));
     unsigned char frame[2048];
     uint32_t length;
+    memset(frame,0x5a,sizeof(frame));
+    /* The simulated device does not complete DMA until the fixture asks it to. */
+    assert(e1000_device_send(devices, frame, 64)==0);
+    assert(*(uint32_t *)(registers+E1000_REG_TDT)==1 &&
+           g_e1000.tx[0].status==0 && !memcmp(g_e1000.tx_buf[0],frame,64));
+    for (unsigned packet=1; packet<E1000_TX_COUNT-1; ++packet)
+        assert(e1000_device_send(devices, frame, 64)==0);
+    assert(e1000_device_send(devices, frame, 64)<0);
+    assert(*(uint32_t *)(registers+E1000_REG_TDT)==E1000_TX_COUNT-1);
+    g_e1000.tx[0].status=E1000_TX_STATUS_DD;
+    assert(e1000_device_send(devices, frame, 64)==0);
     g_e1000.rx[0].length = 65535;
     g_e1000.rx[0].status = E1000_RX_STATUS_DD | E1000_RX_STATUS_EOP;
     assert(e1000_device_poll(devices, frame, sizeof(frame), &length) == -90 && length == 0);
     /* A full TCP window arrives before the next poll, including ring wrap. */
     for (unsigned burst = 0; burst < 5; ++burst) {
+        unsigned previous_tail = *(uint32_t *)(registers + E1000_REG_RDT);
         unsigned queued = 0;
         for (unsigned packet = 0; packet < 64; ++packet) {
             unsigned index = (g_e1000.rx_index + packet) % E1000_RX_COUNT;
@@ -232,6 +244,7 @@ int main(void)
         assert(queued == 64);
         for (unsigned packet = 0; packet < queued; ++packet) {
             assert(e1000_device_poll(devices, frame, sizeof(frame), &length) == 1 && length == 1460);
+            if (!packet) assert(*(uint32_t *)(registers + E1000_REG_RDT) == previous_tail);
             for (unsigned byte = 0; byte < length; ++byte) assert(frame[byte] == packet);
         }
         assert(e1000_device_poll(devices, frame, sizeof(frame), &length) == 0 && length == 0);

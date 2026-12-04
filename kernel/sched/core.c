@@ -55,6 +55,17 @@ static void sched_request_reschedule_cpu(uint32_t cpu)
         __atomic_store_n(&sched_resched_pending[cpu], 1, __ATOMIC_RELEASE);
 }
 
+/** @brief Queue a reschedule for one online CPU, sending at most one IPI.
+ * @param cpu Destination below SMP_MAX_CPUS.
+ * @param current CPU running the caller, whose return checks its own flag.
+ */
+static void sched_kick_cpu(uint32_t cpu, uint32_t current)
+{
+    uint32_t pending = __atomic_exchange_n(&sched_resched_pending[cpu], 1,
+                                           __ATOMIC_ACQ_REL);
+    if (cpu != current && !pending) smp_send_reschedule(cpu);
+}
+
 /** @brief Publish runnable work and interrupt remote CPUs once per pending flag.
  * IRQ/task callers serialize the readiness transition with scheduler_lock or
  * execution ownership. Local returns observe their own flag without an IPI;
@@ -68,11 +79,23 @@ void sched_request_reschedule_all_online(void)
     if (count > SMP_MAX_CPUS) count = SMP_MAX_CPUS;
     for (uint32_t cpu = 0; cpu < count; ++cpu) {
         if (cpu != current && !smp_cpu_online(cpu)) continue;
-        uint32_t pending = __atomic_exchange_n(&sched_resched_pending[cpu], 1,
-                                               __ATOMIC_ACQ_REL);
-        if (cpu != current && !pending) smp_send_reschedule(cpu);
+        sched_kick_cpu(cpu, current);
     }
     if (current >= count) sched_request_reschedule_cpu(current);
+}
+
+/** @copydoc sched_request_reschedule_for_wake */
+void sched_request_reschedule_for_wake(const struct task *task)
+{
+    uint32_t owner = task->running_cpu;
+    uint32_t cpu = owner == SCHED_CPU_NONE ? task->last_cpu : owner;
+    if (task->kind == TASK_KIND_USER && cpu < SMP_MAX_CPUS && smp_cpu_online(cpu) &&
+        task_cpu_allowed(task, cpu) &&
+        (owner == SCHED_CPU_NONE ? !current_task[cpu] : current_task[cpu] == task)) {
+        sched_kick_cpu(cpu, scheduler_cpu_index());
+        return;
+    }
+    sched_request_reschedule_all_online();
 }
 
 void sched_notify_runnable(void)

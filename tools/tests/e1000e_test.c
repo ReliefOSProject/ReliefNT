@@ -30,6 +30,10 @@ static uint64_t tick;
 static struct allocation { uint64_t address; unsigned pages; void *bytes; } memory[8];
 static unsigned live, allocation_limit = 8, maps, unmaps, nvm_reads, mdio_accesses;
 static int mapping_failure, reset_stuck, nvm_stuck, phy_stuck, registration_error, stop_error;
+static void (*irq_handler)(void *);
+static void *irq_context;
+static unsigned rx_notifications, irq_frees;
+static int irq_error;
 static const struct reliefnt_netdev_ops *network;
 static void *network_context;
 void *kernel_malloc(size_t size) { return calloc(1, size); }
@@ -150,6 +154,31 @@ int driver_register_netdev(const struct reliefnt_netdev_ops *ops, void *context,
     return 0;
 }
 static void report_failure(int error) { stop_error=error; }
+/** @brief Model optional MSI allocation and retain the driver's actual ISR. */
+static int request_irq(const struct reliefos_driver_pci_device *device,
+                       void (*handler)(void *), void *context, uint32_t *handle)
+{
+    assert(device->vendor_id == 0x8086 && device->slot == 3 && !irq_handler);
+    if (irq_error) return irq_error;
+    irq_handler = handler;
+    irq_context = context;
+    *handle = 21;
+    return 0;
+}
+/** @brief Require the source to be masked before destroying the lease. */
+static void free_irq(uint32_t handle)
+{
+    assert(handle == 21 && irq_handler && (REG(0xd8) & (1u << 7)));
+    irq_handler = NULL;
+    irq_context = NULL;
+    ++irq_frees;
+}
+/** @brief Record requests to schedule the exact published interface. */
+void netdev_rx_notify(uint32_t ifindex)
+{
+    assert(ifindex == 2 && irq_handler);
+    ++rx_notifications;
+}
 static uint64_t read_ticks(void) { return tick; }
 static void log_text(enum console_log_level level, const char *format, ...)
 { (void)level; (void)format; }
@@ -260,6 +289,17 @@ int main(void)
         assert(!memcmp(output,bytes,1500) && !rx[i].status && REG(0x2818)==i);
     }
     unsigned i=(rx_count*2+3)%rx_count;
+    for (unsigned n=0; n<10; ++n) {
+        unsigned slot=(i+n)%rx_count;
+        rx[slot].length=64; rx[slot].status=3;
+    }
+    for (unsigned n=0; n<10; ++n) {
+        uint32_t received=0;
+        assert(network->poll(network_context,output,sizeof(output),&received)==1 && received==64);
+        unsigned last=n<7 ? i+rx_count-1 : n<9 ? i+7 : i+9;
+        assert(REG(0x2818)==last%rx_count);
+    }
+    i=(i+10)%rx_count;
     rx[i].length=65535; rx[i].status=3;
     uint32_t length=99;
     assert(network->poll(network_context, output,sizeof(output),&length)==-90 && !length);
@@ -306,6 +346,24 @@ int main(void)
     assert(networks[1]->poll(contexts[1],output,sizeof(output),&length)==1 && output[0]==0xb2);
     assert(networks[0]->poll(contexts[0],output,sizeof(output),&length)==1 && output[0]==0xa1);
     active_registers=0; finish(); assert(command_second==7);
+    struct reliefos_driver_kernel_api irq_api = api;
+    irq_api.request_pci_irq = request_irq;
+    irq_api.free_pci_irq = free_irq;
+    reset_fixture();
+    assert(!e1000e_driver_module.init(&irq_api));
+    assert(irq_handler && rx_notifications == 1 && (REG(0xd0) & (1u << 7)));
+    irq_handler(irq_context);
+    assert(rx_notifications == 2 && (REG(0xd8) & (1u << 7)));
+    REG(0xd0) = 0;
+    assert(!network->poll(network_context, output, sizeof(output), &length));
+    assert(!length && (REG(0xd0) & (1u << 7)));
+    finish();
+    assert(!irq_handler && !irq_context && irq_frees == 1);
+    reset_fixture();
+    irq_error = -95;
+    assert(!e1000e_driver_module.init(&irq_api));
+    assert(!irq_handler && rx_notifications == 2 && !REG(0xd0));
+    finish();
     puts("PASS e1000e: PCI IDs, high BAR/DMA, MAC/NVM, PHY, bounded TX, RX wrap/errors, rollback and retained failed STOP");
     return 0;
 }

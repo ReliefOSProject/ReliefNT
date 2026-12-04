@@ -96,6 +96,13 @@ uint32_t fsnotify_next_cookie(void);
  * @return True if at least one watch exists. Execution writer required.
  */
 bool fsnotify_has_watches(void);
+/** @brief Check whether pipe I/O may need to deliver an inode event.
+ * @param node Borrowed anonymous pipefs inode identity.
+ * @return False when neither access nor modification has a watch in the
+ * inode's bucket. Collisions conservatively return true. Shared or exclusive
+ * execution ownership is sufficient; no callback or reference is acquired.
+ */
+bool fsnotify_pipe_io_watched(const struct storage_node *node);
 /** @brief Check whether a watched native cache generation needs preservation.
  * @param node Borrowed FAT/exFAT storage identity with nonzero generation.
  * @return True for matching filesystem, volume, mount and inode generation among watches.
