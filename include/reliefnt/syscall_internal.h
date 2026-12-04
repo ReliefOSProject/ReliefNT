@@ -13,6 +13,9 @@ struct trap_frame;
 struct task_lookup_path;
 struct storage_inode_ref;
 
+/* Linux MAX_RW_COUNT: a signed-int byte count rounded down to a page. */
+#define LINUX_MAX_RW_COUNT 0x7ffff000u
+
 /** @brief Unshare filesystem state through either Linux syscall dispatcher.
  * @param task Current execution-owned task, required.
  * @param flags Full native unsigned long flag word, without truncation.
@@ -545,8 +548,8 @@ int task_pipe_write(struct task_file *file, const void *buffer, uint32_t length)
  */
 bool task_pipe_try_io(struct task_file *file, void *buffer, uint32_t length,
                        bool writing, int *result);
-/** @brief Query readiness without parking; include terminal HUP/ERR conditions.
- * @param file Pinned description under execution ownership.
+/** @brief Query readiness and enable subsequent poll notifications for this pipe.
+ * @param file Pinned description under exclusive execution ownership.
  * @param events Requested Linux poll bits.
  * @return Ready event bits or POLLNVAL for a stale/nonpipe description.
  */

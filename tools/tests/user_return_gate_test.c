@@ -293,7 +293,7 @@ static int64_t backend(struct task *task, uint64_t nr, uint64_t a0,
     return backend_result;
 }
 /* Pipe reader admission is tested against real concurrent rings separately. */
-static bool syscall_try_pipe_io(struct trap_frame *frame,struct task **resume)
+static bool syscall_try_shared(struct trap_frame *frame,struct task **resume)
 {(void)frame;(void)resume;return false;}
 #define RELIEFOS_SYSCALL_FRAME_DISPATCH backend
 #include "syscall_return_body.inc"

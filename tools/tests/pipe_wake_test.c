@@ -88,9 +88,11 @@ void kernel_free(void *memory)
     (void)memory;
 }
 
-/** @brief Reject VFS access in the wait-queue fixture. */
+#ifndef PIPE_WAKE_REAL_VFS
+/** @brief Reject VFS access in the standalone wait-queue fixture. */
 const struct storage_node *vfs_path_node(const struct vfs_path *path)
 { (void)path; abort(); }
+#endif
 
 int storage_inode_put(struct storage_inode_ref *reference)
 {
@@ -260,6 +262,8 @@ static int test_full_to_nonfull_read_notifies_global_poll_waiters(void)
 {
     reset_pipe();
     if (fill_pipe(TASK_PIPE_CAP)) return 1;
+    REQUIRE(task_pipe_poll(&write_end, POLLOUT) == 0,
+            "poll must inspect the full pipe before waiting for writable space");
     if (block_global_poll_waiter(4u)) return 1;
     uint64_t generation = kernel_poll_readiness_generation();
 

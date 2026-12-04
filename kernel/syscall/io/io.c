@@ -232,7 +232,7 @@ int64_t syscall_io_write(uint64_t a0, uint64_t a1, uint64_t a2)
     if ((file->flags & TASK_FILE_FLAG_DEV_NULL) ||
         task_device_is(file, STORAGE_DEV_KIND_NULL)) {
         if (!file_can_write(file)) return -RELIEFOS_EBADF;
-        return (int64_t)(a2 > 0x7ffff000u ? 0x7ffff000u : a2);
+        return (int64_t)(a2 > LINUX_MAX_RW_COUNT ? LINUX_MAX_RW_COUNT : a2);
     }
     if (file->flags & TASK_FILE_FLAG_DEV_NODE) {
         if (!file_can_write(file)) return -RELIEFOS_EBADF;

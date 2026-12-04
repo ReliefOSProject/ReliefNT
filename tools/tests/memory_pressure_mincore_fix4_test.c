@@ -101,11 +101,11 @@ void task_release_syscall_file(struct task *task)
 #endif
 void task_process_vm_scope_release(void *state) { (void)state; abort(); }
 void sched_task_identity_put(struct task_identity *identity) { (void)identity; abort(); }
-/** @brief No fixture descriptor belongs to a pipe.
+/** @brief Route this fixture's reclaim calls through exclusive dispatch.
  * @param frame Borrowed syscall frame. @param resume Unchanged task output.
  * @return False so the production slow dispatcher executes the tested syscall.
  */
-static bool syscall_try_pipe_io(struct trap_frame *frame,struct task **resume)
+static bool syscall_try_shared(struct trap_frame *frame,struct task **resume)
 { (void)frame; (void)resume; return false; }
 int64_t kernel_signal_rt_sigreturn(struct task *t,struct trap_frame *f)
 { (void)t; (void)f; abort(); }

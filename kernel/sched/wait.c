@@ -27,9 +27,9 @@ void sched_block_current(void)
 
 /** @brief Wake a blocked task without reviving stopped/exited/vfork-wait tasks.
  * @param task Borrowed task pinned by execution/wait lifetime, nullable.
- * IRQ/task safe scheduler-lock transaction; requests remote rescheduling only
- * after publishing readiness. No allocation, callback or ownership transfer;
- * running_cpu keeps an unretired frame from being claimed by another CPU.
+ * IRQ/task safe scheduler-lock transaction; publishes readiness before
+ * notifying the frame owner or an idle CPU where possible. No allocation,
+ * callback or ownership transfer.
  */
 void sched_wake_interruptible(struct task *task)
 {
@@ -38,7 +38,7 @@ void sched_wake_interruptible(struct task *task)
     if (task && task->state == TASK_BLOCKED && !task->vfork_child) {
         task->wake_tick = 0;
         task->state = TASK_READY;
-        sched_request_reschedule_all_online();
+        sched_request_reschedule_for_wake(task);
     }
     /* running_cpu prevents another CPU from claiming a not-yet-retired frame. */
     kernel_spin_unlock_irqrestore(&scheduler_lock, flags);

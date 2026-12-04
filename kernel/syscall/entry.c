@@ -4,6 +4,7 @@
 #include <reliefnt/proc_stats.h>
 #include <reliefnt/module.h>
 #include <reliefnt/usb.h>
+#include <reliefnt/fsnotify.h>
 #include <reliefnt/fsnotify_vfs.h>
 #include <reliefnt/seccomp.h>
 #include <reliefnt/storage_wait.h>
@@ -224,34 +225,37 @@ static int task_begin_syscall_io(struct task *task, uint64_t number, int32_t fd,
 /** @brief Check current private-MM user pages without faulting or allocating.
  * @param task Current task pinned by execution read ownership.
  * @param address User buffer address. @param length Bounded bytes to copy.
- * @param writing True for a pipe write/source, false for a read/destination.
+ * @param writable True for a destination, false for an input buffer.
  * @return True only when every page is already accessible with the needed
- * permission; a missing/COW page falls back before taking a pipe data lock.
+ * permission. Missing pages and COW use the ordinary faultable path.
  */
-static bool syscall_pipe_buffer_resident(struct task *task, uint64_t address,
-                                          uint32_t length, bool writing)
+static bool syscall_buffer_resident(struct task *task, uint64_t address,
+                                      uint32_t length, bool writable)
 {
     for (uint64_t page = address & ~4095ULL, end = address + length;
          length && page < end; page += 4096u) {
-        if (!address_space_user_page_copyable(sched_task_as(task), page, !writing)) return false;
+        if (!address_space_user_page_copyable(sched_task_as(task), page, writable)) return false;
     }
     return true;
 }
 
-/** @brief Admit ready scalar anonymous-pipe I/O without the exclusive gate.
+/** @brief Admit ready pipe I/O, a null write or a monotonic snapshot under the reader.
  * @param frame Current syscall frame, changed only after completing an I/O.
  * @param resume Required output; NULL retains ordinary return scheduling.
- * @return True after completing the call, false without consuming user bytes.
+ * @return True after completing the call, false without modifying user bytes.
  * The reader gate pins the task, private MM, descriptor/OFD and pipe ring
  * against close, resizing and reclaim. Per-pipe locks serialize data only;
  * missing pages, shared MM, tracing and every suspended call retain the full
  * dispatcher. Queued writers reject admission, preserving lifecycle progress.
- * No user fault, allocator, inode notification or provider callback is allowed.
+ * Watched pipefs inodes use the writer to deliver notifications. No user
+ * fault, allocation or provider callback is allowed under the reader.
  */
-static bool syscall_try_pipe_io(struct trap_frame *frame, struct task **resume)
+static bool syscall_try_shared(struct trap_frame *frame, struct task **resume)
 {
     bool writing = frame->rax == LINUX_SYS_WRITE;
-    if (!writing && frame->rax != LINUX_SYS_READ) return false;
+    bool clock = frame->rax == LINUX_SYS_CLOCK_GETTIME &&
+                 (int32_t)frame->rdi == LINUX_CLOCK_MONOTONIC;
+    if (!writing && !clock && frame->rax != LINUX_SYS_READ) return false;
     uint64_t flags;
     if (!kernel_execution_try_read_lock_scoped_irqsave(&flags,
             lock_profile_syscall_scope(frame->rax))) return false;
@@ -260,28 +264,48 @@ static bool syscall_try_pipe_io(struct trap_frame *frame, struct task **resume)
     if (!task || task->kind != TASK_KIND_USER || task->state != TASK_RUNNING ||
         task->running_cpu != smp_current_cpu() || task->shared_mm ||
         (task->flags & TASK_FLAG_PENDING_LOAD) || task->syscall_file || task->syscall_pty.used ||
-        task->restart_syscall || task->fifo_open_file || task->waiting_queue || syscall_trace_task(task)) goto out;
+        task->restart_syscall || task->fifo_open_file || task->waiting_queue ||
+        task->sysv_sem.ops || task->sysv_msg.queue || syscall_trace_task(task)) goto out;
 #ifdef CONFIG_SECCOMP_FILTER
     /* This reader cannot queue signals or retire tasks. In particular, inspect
      * seccomp state under the gate shared with TSYNC and fork publication. */
     if (seccomp_active(task)) goto out;
 #endif
-    struct task_file *file = task_file_for_fd(task, (int32_t)frame->rdi);
-    if (!file || !(file->flags & TASK_FILE_FLAG_PIPE) || (file->flags & TASK_FILE_FLAG_PATH) ||
-        file->character_file || file->path_ref.mount) goto out;
-    uint64_t address = frame->rsi, count = frame->rdx;
+    uint64_t address = frame->rsi;
+    uint64_t count = clock ? sizeof(struct linux_timespec) : frame->rdx;
     if (count && (address < RELIEFNT_USER_BASE || address >= RELIEFNT_USER_TOP ||
                   count > RELIEFNT_USER_TOP - address)) goto out;
-    uint32_t length = count > 32768u ? 32768u : (uint32_t)count;
-    if (!syscall_pipe_buffer_resident(task, address, length, writing)) goto out;
     int result;
-    if (!task_pipe_try_io(file, (void *)(uintptr_t)address, length, writing, &result)) goto out;
-    if (writing) {
-        task->proc_write_chars += (uint64_t)result;
-        ++task->proc_write_calls;
+    if (clock) {
+        struct linux_timespec value;
+        if (!syscall_buffer_resident(task, address, sizeof(value), true)) goto out;
+        /* Reuse the syscall clock's locked snapshot and monotonic floor on
+         * machines whose vDSO must fall back to the kernel. */
+        result = time_clock_get(LINUX_CLOCK_MONOTONIC, &value);
+        if (!result) *(struct linux_timespec *)(uintptr_t)address = value;
     } else {
-        task->proc_read_chars += (uint64_t)result;
-        ++task->proc_read_calls;
+        struct task_file *file = task_file_for_fd(task, (int32_t)frame->rdi);
+        if (!file || (file->flags & TASK_FILE_FLAG_PATH) || file->character_file) goto out;
+        if (file->flags & TASK_FILE_FLAG_PIPE) {
+            if (file->path_ref.mount && (!(file->node.flags & STORAGE_NODE_FLAG_PIPEFS) ||
+                fsnotify_pipe_io_watched(&file->node))) goto out;
+            uint32_t length = count > 32768u ? 32768u : (uint32_t)count;
+            if (!syscall_buffer_resident(task, address, length, !writing) ||
+                !task_pipe_try_io(file, (void *)(uintptr_t)address, length, writing, &result))
+                goto out;
+        } else {
+            if (!writing || !(file->flags & TASK_FILE_FLAG_DEV_NULL) ||
+                !file_can_write(file)) goto out;
+            /* Discard the bytes without accessing the user buffer. */
+            result = (int)(count > LINUX_MAX_RW_COUNT ? LINUX_MAX_RW_COUNT : count);
+        }
+        if (writing) {
+            task->proc_write_chars += (uint64_t)result;
+            ++task->proc_write_calls;
+        } else {
+            task->proc_read_chars += (uint64_t)result;
+            ++task->proc_read_calls;
+        }
     }
     frame->rax = (uint64_t)result;
     *resume = NULL;
@@ -515,9 +539,14 @@ static bool syscall_execute_locked(struct task *calling_task, struct trap_frame 
                               number == LINUX_SYS_PREADV2 || number == LINUX_SYS_GETDENTS ||
                               number == LINUX_SYS_GETDENTS64) && result >= 0;
         struct task_file *access_file = calling_task->syscall_file;
-        if ((scalar_access || vector_access) && access_file && access_file->path_ref.mount &&
-            !(access_file->flags & TASK_FILE_FLAG_PATH) && vfs_notify_event)
-            vfs_notify_event(&access_file->path_ref, IN_ACCESS);
+        if (access_file && access_file->path_ref.mount &&
+            !(access_file->flags & TASK_FILE_FLAG_PATH) && vfs_notify_event) {
+            if (scalar_access || vector_access)
+                vfs_notify_event(&access_file->path_ref, IN_ACCESS);
+            else if (result > 0 && (number == LINUX_SYS_WRITE || number == LINUX_SYS_WRITEV) &&
+                     (access_file->flags & TASK_FILE_FLAG_PIPE))
+                vfs_notify_event(&access_file->path_ref, IN_MODIFY);
+        }
     }
     if (restored_signal_frame) {
         /* sigreturn and successful exec already supplied the user context. */
@@ -572,7 +601,7 @@ struct task *syscall_dispatch_frame(struct trap_frame *frame)
     if (!frame) return NULL;
     sched_account_mode(true);
     struct task *resume = NULL;
-    if (syscall_try_pipe_io(frame, &resume)) return resume;
+    if (syscall_try_shared(frame, &resume)) return resume;
     /* Several storage and GUI services still own global scratch buffers. */
     kernel_execution_lock_scoped_irqsave(&lock_flags, lock_profile_syscall_scope(frame->rax));
 #ifdef CONFIG_SWAP

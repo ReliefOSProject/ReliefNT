@@ -39,7 +39,9 @@ def main():
               "-Wl,--gc-sections", "-I" + str(directory), "-Iinclude", "-Iinclude/uapi"]
     sources = ["tools/tests/memory_pressure_regular_read_test.c", "kernel/exec/usercopy.c",
                "tools/tests/task8_host_stubs/device_page_unreached.c",
-               "kernel/syscall/fs/lookup_state.c", "kernel/sched/core.c", "kernel/sched/accounting.c",
+               "kernel/syscall/fs/lookup_state.c", "kernel/syscall/fs/locks.c",
+               "kernel/sched/core.c", "kernel/sched/accounting.c",
+               "kernel/sched/user_namespace.c",
                "kernel/sched/wait.c",
                "kernel/sched/oom.c", "kernel/sync/wait.c", "block/core/storage_wait.c", "mm/reclaim/pressure.c",
                "mm/reclaim/wait.c", "mm/cache/page_cache.c", "fs/vfs/mount_tree.c", "fs/vfs/lookup_cache.c",

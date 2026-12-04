@@ -3,9 +3,11 @@
  * The fixture checks descriptor selection, validation and pipe/eventfd/null
  * results; full dispatcher routing is covered separately in the guest. */
 #include <assert.h>
+#define PIPE_WAKE_REAL_VFS
 #define main pipe_wake_regressions
 #include "pipe_wake_test.c"
 #undef main
+#undef PIPE_WAKE_REAL_VFS
 #include <reliefos/auth_abi.h>
 #include <reliefos/text.h>
 #include <reliefnt/pty.h>
@@ -13,6 +15,7 @@
 #include <reliefnt/net_udp.h>
 #include <reliefnt/net_packet.h>
 #include <reliefnt/netlink.h>
+#include <reliefnt/kmsg.h>
 #include <reliefnt/syscall.h>
 
 static _Noreturn int io_unexpected(const char *name, ...)

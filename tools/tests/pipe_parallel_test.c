@@ -7,6 +7,7 @@
 #include <string.h>
 #include <time.h>
 #include "../../kernel/syscall/internal.h"
+#include <reliefnt/fsnotify.h>
 #include "../../kernel/sync/lock.c"
 #include "../../kernel/sync/wait.c"
 
@@ -28,6 +29,7 @@ static pthread_mutex_t rendezvous = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
 static const void *held_source;
 static bool copying, independent_finished;
+static bool watched;
 
 uint64_t kernel_irq_save(void) { uint64_t saved=irq;irq=0;return saved; }
 void kernel_irq_restore(uint64_t flags) { irq=flags; }
@@ -53,6 +55,18 @@ bool address_space_user_page_copyable(const struct address_space *as,uint64_t pa
 bool sched_try_resume_current_user_frame(const struct trap_frame *frame)
 { assert(__atomic_load_n(&execution_readers,__ATOMIC_ACQUIRE) && !irq);if(resume_ok)owner.frame=*frame;return resume_ok; }
 void arch_set_user_fs(uint64_t base) { assert(__atomic_load_n(&execution_readers,__ATOMIC_ACQUIRE) && base==owner.fs_base); }
+
+/** @brief Supply inotify admission for the retained anonymous inode. */
+bool fsnotify_pipe_io_watched(const struct storage_node *node)
+{ assert(node->flags == STORAGE_NODE_FLAG_PIPEFS && node->entry_id == 7); return watched; }
+
+/** @brief Supply the monotonic clock's protected snapshot to the entry fixture. */
+int time_clock_get(int32_t clock, struct linux_timespec *value)
+{
+    assert(clock == LINUX_CLOCK_MONOTONIC && !irq && execution_readers);
+    *value = (struct linux_timespec){.tv_sec = 7, .tv_nsec = 56};
+    return 0;
+}
 
 #include "pipe_entry.inc"
 
@@ -84,7 +98,7 @@ static bool invoke(bool writing,unsigned pipe,void *buffer,size_t length,int64_t
     struct trap_frame frame={.rax=writing ? LINUX_SYS_WRITE : LINUX_SYS_READ,
         .rdi=3+2*pipe+writing,.rsi=(uintptr_t)buffer,.rdx=length};
     struct trap_frame before=frame;struct task *resume=NULL;
-    bool done=syscall_try_pipe_io(&frame,&resume);
+    bool done=syscall_try_shared(&frame,&resume);
     assert(!irq);
     if(done) { *result=(int64_t)frame.rax;assert(resume==(resume_ok ? &owner : NULL)); }
     else assert(!memcmp(&before,&frame,sizeof(frame)) && !resume);
@@ -165,7 +179,28 @@ int main(void)
     pipes[0].named=true;assert(!invoke(true,0,bytes,64,&result));pipes[0].named=false;
     ends[0][1].path_ref.mount=(void *)1;assert(!invoke(true,0,bytes,64,&result));
     ends[0][1].path_ref.mount=NULL;
+
+    for (unsigned end = 0; end < 2; ++end) {
+        ends[0][end].path_ref.mount = (void *)1;
+        ends[0][end].node = (struct storage_node){.type = RELIEFOS_FS_TYPE_FIFO,
+            .flags = STORAGE_NODE_FLAG_PIPEFS, .entry_id = 7};
+    }
+    watched = true;
+    assert(!invoke(true,0,bytes,64,&result) && !invoke(false,0,out,64,&result));
+    watched = false;
+    uint64_t generation = kernel_poll_readiness_generation();
+    if (!invoke(true,0,bytes,64,&result) || result != 64 ||
+        !invoke(false,0,out,64,&result) || result != 64 || memcmp(bytes,out,64)) {
+        fputs("FAIL: a retained anonymous pipefs inode disabled parallel I/O\n",stderr);
+        return 1;
+    }
+    assert(kernel_poll_readiness_generation() == generation);
+    uint64_t flags;
+    kernel_execution_lock_irqsave(&flags);
+    assert(!task_pipe_poll(&ends[0][0], POLLIN));
+    kernel_execution_unlock_irqrestore(flags);
     assert(invoke(true,0,bytes,32768,&result) && result==32768);
+    assert(kernel_poll_readiness_generation() != generation);
     assert(invoke(true,0,bytes,32768,&result) && result==32768);
     assert(!invoke(true,0,bytes,64,&result));
     assert(invoke(false,0,out,1,&result) && result==1);
@@ -173,10 +208,42 @@ int main(void)
     ends[0][1].flags|=RELIEFOS_O_NONBLOCK;
     assert(!invoke(true,0,bytes,64,&result));
     assert(invoke(true,0,bytes,8192,&result) && result==1); /* Large nonblocking short write. */
-    uint64_t flags;kernel_execution_lock_irqsave(&flags);
+    kernel_execution_lock_irqsave(&flags);
     assert(!invoke(true,0,bytes,64,&result));kernel_execution_unlock_irqrestore(flags);
 
-    reset();unsigned char a[64],b[64];memset(a,0xa5,64);memset(b,0x5a,64);
+    ends[1][1].flags = TASK_FILE_FLAG_DEV_NULL | RELIEFOS_O_WRONLY;
+    resident = false;
+    if (!invoke(true,1,(void *)RELIEFNT_USER_BASE,0x80000000u,&result) ||
+        result != 0x7ffff000u) {
+        fputs("FAIL: discard-only writes entered the exclusive I/O path\n",stderr);
+        return 1;
+    }
+    assert(!invoke(true,1,(void *)(RELIEFNT_USER_TOP-1),2,&result));
+    assert(invoke(true,1,NULL,0,&result) && result==0);
+    ends[1][1].flags |= TASK_FILE_FLAG_PATH;
+    assert(!invoke(true,1,bytes,64,&result));
+    ends[1][1].flags = TASK_FILE_FLAG_DEV_NULL | RELIEFOS_O_RDONLY;
+    assert(!invoke(true,1,bytes,64,&result));
+
+    reset();
+    struct linux_timespec time = {0};
+    struct trap_frame clock = {.rax = LINUX_SYS_CLOCK_GETTIME, .rdi = LINUX_CLOCK_MONOTONIC,
+        .rsi = (uintptr_t)&time};
+    struct task *resume = NULL;
+    if (!syscall_try_shared(&clock, &resume)) {
+        fputs("FAIL: a resident monotonic time query entered the exclusive dispatcher\n",stderr);
+        return 1;
+    }
+    assert(clock.rax == 0 && resume == &owner && time.tv_sec == 7 && time.tv_nsec == 56);
+    assert(!owner.proc_read_calls && !owner.proc_write_calls);
+    clock.rax = LINUX_SYS_CLOCK_GETTIME;
+    writable = false;
+    assert(!syscall_try_shared(&clock, &resume));
+    writable = true;
+    clock.rdi = LINUX_CLOCK_THREAD_CPUTIME_ID;
+    assert(!syscall_try_shared(&clock, &resume));
+
+    unsigned char a[64],b[64];memset(a,0xa5,64);memset(b,0x5a,64);
     held_source=a;pthread_t first,second;
     struct operation operations[]={{1,0,a,true},{2,1,b,false}};
     assert(!pthread_create(&first,NULL,independent,&operations[0]));

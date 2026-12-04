@@ -46,6 +46,7 @@ def main():
     sources = ["tools/tests/memory_pressure_mincore_fix4_test.c", "kernel/exec/usercopy.c",
                "kernel/syscall/fs/lookup_state.c",
                "kernel/sched/core.c", "kernel/sched/accounting.c", "kernel/sched/wait.c",
+               "kernel/sched/user_namespace.c",
                "kernel/sched/oom.c", "kernel/sync/wait.c", "block/core/storage_wait.c",
                "mm/reclaim/pressure.c", "mm/reclaim/wait.c", "mm/cache/page_cache.c",
                "fs/vfs/mount_tree.c", "fs/vfs/lookup_cache.c", "fs/vfs/file.c", "fs/vfs/open.c", "fs/vfs/attributes.c",
