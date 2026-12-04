@@ -80,6 +80,7 @@ static void e1000_log(enum console_log_level level, const char *message)
 
 /* Linux e1000's default accommodates receive bursts while a task is running. */
 #define E1000_RX_COUNT 256u
+#define E1000_RX_REFILL_BATCH 8u
 #define E1000_TX_COUNT 16u
 #define E1000_BUFFER_SIZE 2048u
 #define E1000_TX_WAIT_SPINS 250000u
@@ -134,6 +135,7 @@ struct e1000_state {
     uint8_t *rx_buf[E1000_RX_COUNT];
     uint8_t *tx_buf[E1000_TX_COUNT];
     uint32_t rx_index;
+    uint32_t rx_refill_count;
     uint32_t tx_tail;
     struct kernel_spinlock carrier_lock;
     uint64_t carrier_tick;
@@ -154,15 +156,6 @@ static void e1000_memzero(void *dst, uint32_t len)
     uint8_t *p = (uint8_t *)dst;
     while (len--) {
         *p++ = 0;
-    }
-}
-
-static void e1000_memcpy(void *dst, const void *src, uint32_t len)
-{
-    uint8_t *d = (uint8_t *)dst;
-    const uint8_t *s = (const uint8_t *)src;
-    while (len--) {
-        *d++ = *s++;
     }
 }
 
@@ -309,6 +302,7 @@ static void e1000_configure_rx_tx(struct e1000_state *d)
     e1000_reg_write(d, E1000_REG_RDH, 0);
     e1000_reg_write(d, E1000_REG_RDT, E1000_RX_COUNT - 1u);
     d->rx_index = 0;
+    d->rx_refill_count = 0;
 
     e1000_reg_write(d, E1000_REG_TDBAL, (uint32_t)d->tx_phys);
     e1000_reg_write(d, E1000_REG_TDBAH, (uint32_t)(d->tx_phys >> 32));
@@ -429,6 +423,11 @@ static const uint8_t *e1000_device_mac(void *context)
     return d->mac;
 }
 
+/** @brief Publish one frame to the TX ring, waiting only for reusable space.
+ * @param context Active controller under network execution ownership.
+ * @param frame Borrowed Ethernet frame. @param len Frame bytes excluding hardware FCS.
+ * @return Zero when DMA owns the frame, or a negative input or ring-full error.
+ */
 static int e1000_device_send(void *context, const void *frame, uint32_t len)
 {
     struct e1000_state *d=context;
@@ -438,8 +437,12 @@ static int e1000_device_send(void *context, const void *frame, uint32_t len)
         return -1;
     }
     index = d->tx_tail;
+    next = (index + 1u) % E1000_TX_COUNT;
+    /* The tail must never catch an outstanding head. Reserve one slot to
+     * distinguish a full ring from an empty one. */
     for (uint32_t spin = 0; spin < E1000_TX_WAIT_SPINS; ++spin) {
-        if (d->tx[index].status & E1000_TX_STATUS_DD) {
+        if ((d->tx[index].status & E1000_TX_STATUS_DD) &&
+            (d->tx[next].status & E1000_TX_STATUS_DD)) {
             break;
         }
         if (spin + 1u == E1000_TX_WAIT_SPINS) {
@@ -447,7 +450,8 @@ static int e1000_device_send(void *context, const void *frame, uint32_t len)
         }
         e1000_cpu_relax();
     }
-    e1000_memcpy(d->tx_buf[index], frame, len);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    __builtin_memcpy(d->tx_buf[index], frame, len);
     d->tx[index].length = (uint16_t)len;
     d->tx[index].cso = 0;
     d->tx[index].cmd = E1000_TX_CMD_EOP | E1000_TX_CMD_IFCS | E1000_TX_CMD_RS;
@@ -455,18 +459,29 @@ static int e1000_device_send(void *context, const void *frame, uint32_t len)
     d->tx[index].css = 0;
     d->tx[index].special = 0;
     __atomic_thread_fence(__ATOMIC_RELEASE);
-    next = (index + 1u) % E1000_TX_COUNT;
     d->tx_tail = next;
     e1000_reg_write(d, E1000_REG_TDT, next);
-    for (uint32_t spin = 0; spin < E1000_TX_WAIT_SPINS; ++spin) {
-        if (d->tx[index].status & E1000_TX_STATUS_DD) {
-            return 0;
-        }
-        e1000_cpu_relax();
-    }
-    return -1;
+    return 0;
 }
 
+/** @brief Return every recycled RX descriptor to hardware in one tail update.
+ * @param d Active controller under network execution ownership.
+ */
+static void e1000_rx_refill(struct e1000_state *d)
+{
+    if (!d->rx_refill_count) return;
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    uint32_t tail = (d->rx_index + E1000_RX_COUNT - 1u) % E1000_RX_COUNT;
+    e1000_reg_write(d, E1000_REG_RDT, tail);
+    d->rx_refill_count = 0;
+}
+
+/** @brief Consume one frame and amortize RX tail updates across a ready burst.
+ * @param context Active controller under network execution ownership.
+ * @param frame Writable receive buffer. @param capacity Buffer bytes.
+ * @param out_len Optional frame length, cleared when no data is returned.
+ * @return One for a frame, zero for no frame, or a negative descriptor error.
+ */
 static int e1000_device_poll(void *context, void *frame, uint32_t capacity, uint32_t *out_len)
 {
     struct e1000_state *d=context;
@@ -483,6 +498,7 @@ static int e1000_device_poll(void *context, void *frame, uint32_t capacity, uint
     index = d->rx_index;
     status = d->rx[index].status;
     if ((status & E1000_RX_STATUS_DD) == 0) {
+        e1000_rx_refill(d);
         return 0;
     }
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
@@ -492,20 +508,18 @@ static int e1000_device_poll(void *context, void *frame, uint32_t capacity, uint
         receive_error = len > capacity ? -90 : -74;
         len = 0;
     }
-    if (len > capacity) {
-        len = capacity;
-    }
     if (len) {
-        e1000_memcpy(frame, d->rx_buf[index], len);
+        __builtin_memcpy(frame, d->rx_buf[index], len);
     }
     d->rx[index].length = 0;
     d->rx[index].checksum = 0;
     d->rx[index].status = 0;
     d->rx[index].errors = 0;
     d->rx[index].special = 0;
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    e1000_reg_write(d, E1000_REG_RDT, index);
     d->rx_index = (index + 1u) % E1000_RX_COUNT;
+    if (++d->rx_refill_count == E1000_RX_REFILL_BATCH ||
+        !(d->rx[d->rx_index].status & E1000_RX_STATUS_DD))
+        e1000_rx_refill(d);
     if (out_len) {
         *out_len = len;
     }

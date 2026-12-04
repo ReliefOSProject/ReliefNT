@@ -14,6 +14,8 @@
 #define E1K_FCAH       0x002cu
 #define E1K_FCT        0x0030u
 #define E1K_ICR        0x00c0u
+#define E1K_ITR        0x00c4u
+#define E1K_IMS        0x00d0u
 #define E1K_IMC        0x00d8u
 #define E1K_RCTL       0x0100u
 #define E1K_TCTL       0x0400u
@@ -37,6 +39,7 @@
 #define E1K_DRV_LOAD   (1u << 28)
 #define E1K_SW_OWN     (1u << 5)
 #define E1K_RX_COUNT   256u
+#define E1K_RX_REFILL_BATCH 8u
 #define E1K_TX_COUNT   64u
 #define E1K_BUFFER     2048u
 #define E1K_MAX_FRAME  1518u
@@ -72,10 +75,12 @@ struct e1k_device {
     volatile struct e1k_rx_descriptor *rx;
     volatile struct e1k_tx_descriptor *tx;
     uint8_t *rx_data, *tx_data;
-    unsigned rx_next, tx_next, tx_clean;
+    unsigned rx_next, rx_refill_count, tx_next, tx_clean;
     uint64_t carrier_tick;
     bool carrier_valid, carrier_up;
-    struct kernel_spinlock rx_lock, tx_lock, carrier_lock;
+    uint32_t irq_handle, irq_ifindex;
+    bool irq_masked;
+    struct kernel_spinlock rx_lock, tx_lock, carrier_lock, irq_lock;
 };
 
 /** @brief Read one aligned device register through the owned UC mapping.
@@ -135,4 +140,17 @@ int e1k_send(struct e1k_device *d, const void *frame, uint32_t length);
  * @return One for a frame, zero for an empty ring, or negative malformed/size error.
  */
 int e1k_receive(struct e1k_device *d, void *frame, uint32_t capacity, uint32_t *length);
+/** @brief Enable receive MSI on a registered controller if a vector is available.
+ * @param d Active device with all interrupt sources masked.
+ * @param ifindex Registered interface, which may still await publication.
+ */
+void e1k_interrupt_start(struct e1k_device *d, uint32_t ifindex);
+/** @brief Rearm MSI after the receive queue drains and check for a raced frame.
+ * @param d Pinned controller with rx_lock held.
+ */
+void e1k_interrupt_complete(struct e1k_device *d);
+/** @brief Mask the receive source and drain callbacks before teardown.
+ * @param d Owned controller with normal data callbacks already drained.
+ */
+void e1k_interrupt_stop(struct e1k_device *d);
 #endif

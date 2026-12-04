@@ -1483,18 +1483,21 @@ static void ipv6_loop_deliver(struct net_ipv6_state *state, struct ipv6_pending 
 }
 /** @brief Advance bounded address, neighbor, listener, reassembly and deferred-loopback work.
  * @param state Borrowed protocol owner under network execution ownership.
+ * @return True if at least one queued loopback packet was processed.
  */
-static void ipv6_poll_state(struct net_ipv6_state *state)
+static bool ipv6_poll_state(struct net_ipv6_state *state)
 {
-    if(!state->initialized)return;
+    if(!state->initialized)return false;
     for(uint32_t i=state->net_ns?0:netdev_next(0);i;i=netdev_next(i)){
         struct ipv6_link *link=ipv6_link(state,i,false);
         bool up=net_interface_is_ready(state->net_ns, i) && !ipv6_control(state,i,NET_IPV6_DISABLE);
         if((link && link->up)!=up)(void)net_ipv6_link_changed_on(state->net_ns, i,up);
     }
     uint64_t now=time_uptime_ms();
+    bool delivered = false;
     for(uint32_t i=0;i<IPV6_PENDING_MAX;i++)if(state->pending[i].used && state->pending[i].loopback){
-        struct ipv6_pending p=state->pending[i];state->pending[i].used=false;ipv6_loop_deliver(state,&p);kernel_free(p.data);}
+        struct ipv6_pending p=state->pending[i];state->pending[i].used=false;ipv6_loop_deliver(state,&p);kernel_free(p.data);
+        delivered = true;}
     for(struct ipv6_link *link=state->links;link;link=link->next)
         if(link->up && now>=link->reachable_refresh)ipv6_refresh_reachable(link);
     /* Report a new solicited-node membership before sending its DAD probe. */
@@ -1552,19 +1555,22 @@ static void ipv6_poll_state(struct net_ipv6_state *state)
                 n->value.state==IPV6_NUD_PROBE?n->value.mac:0);++n->probes;n->deadline=now+link->retrans_ms;}
         }
     }
+    return delivered;
 }
 
 /** @copydoc net_ipv6_poll */
-void net_ipv6_poll(void)
+bool net_ipv6_poll(void)
 {
+    bool delivered = false;
     struct net_ipv6_state *state = net_ipv6_state_get(NULL);
     while (state) {
         struct net_namespace *ns = net_namespace_get(state->net_ns);
         net_interface_ipv4_poll(ns);
-        ipv6_poll_state(state);
+        delivered |= ipv6_poll_state(state);
         struct net_ipv6_state *next = state->next;
         /* Read the successor before final put can unlink this state. */
         net_namespace_put(ns);
         state = next;
     }
+    return delivered;
 }

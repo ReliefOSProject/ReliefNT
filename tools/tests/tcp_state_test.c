@@ -31,7 +31,7 @@ __attribute__((weak)) int net_ipv6_output(struct net_namespace *ns, const struct
                                            uint32_t length,int hops,uint32_t flowinfo,bool df,bool loop)
 { (void)ns; (void)path; (void)protocol; (void)data; (void)length; (void)hops; (void)flowinfo; (void)df; (void)loop; return ipv6_passive_options ? 0 : -LINUX_ENETUNREACH; }
 __attribute__((weak)) bool net_ipv6_maintenance_pending(void) { return false; }
-__attribute__((weak)) void net_ipv6_poll(void) {}
+__attribute__((weak)) bool net_ipv6_poll(void) { return false; }
 __attribute__((weak)) void net_ipv6_input(const uint8_t *frame,uint32_t length) { (void)frame; (void)length; }
 __attribute__((weak)) void net_ipv6_transport_proc_emit(struct text_stream *stream,const char *leaf)
 { (void)stream; (void)leaf; }

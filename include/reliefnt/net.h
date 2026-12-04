@@ -40,7 +40,17 @@ void net_tcp_maintenance(void);
  * @brief Copy the current interface configuration (IP, MAC, flags) into config; 0 on success.
  */
 int net_get_config(struct reliefos_net_config *config);
+/** @brief Pump synchronous packet work until a full idle NIC sweep or the turn budget.
+ * Receive drops and protocol progress keep the pump running. Task context
+ * under network execution ownership, including when no Ethernet NIC exists.
+ */
 void net_poll_packets(void);
+/** @brief Briefly recheck one polling NIC for a reply to a recently sent datagram.
+ * @param ifindex Stable outbound Ethernet NIC. IRQ-driven NICs need no recheck.
+ * Task context under network execution ownership. The work is bounded per
+ * request and globally per tick, with no sleep, allocation or retained lease.
+ */
+void net_poll_datagram_reply(uint32_t ifindex);
 /** @brief Drain IRQ-notified NICs using bounded, fair receive slices.
  * @param budget Maximum descriptor attempts, including drops and empty polls.
  * Task context with network execution ownership; full queues request another

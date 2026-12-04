@@ -121,9 +121,10 @@ void net_ipv6_link_changed(bool up);
  * Before initialization, state is applied later by the initialization scan. */
 int net_ipv6_link_changed_on(struct net_namespace *ns, uint32_t ifindex,bool up);
 /** @brief Advance protocol timers and deferred loopback work in every live network.
+ * @return True if at least one queued loopback packet was processed.
  * Pins the servicing network across transport callbacks under execution ownership.
  */
-void net_ipv6_poll(void);
+bool net_ipv6_poll(void);
 /** @brief Indicate receive/timer work requiring the task-context network pump.
  * @return True when bounded maintenance should remain enabled. */
 bool net_ipv6_maintenance_pending(void);

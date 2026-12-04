@@ -78,6 +78,8 @@ struct udp_socket {
     int ifindex;
     int error;
     uint64_t receive_timeout;
+    uint64_t tx_tick;
+    uint32_t tx_ifindex;
     uint32_t queued;
     struct udp_packet *head, *tail;
     uint32_t errors_queued;
@@ -89,6 +91,28 @@ static uint64_t proc_udp_ino, loopback_bytes, loopback_packets;
 static uint16_t next_port = 49152;
 static uint16_t swap16(uint16_t x) { return __builtin_bswap16(x); }
 static uint32_t swap32(uint32_t x) { return __builtin_bswap32(x); }
+
+/** @brief Remember a unicast Ethernet send until the next read attempt.
+ * @param s Execution-owned UDP socket.
+ * @param ifindex Outbound interface, or zero for a non-unicast send.
+ */
+static void udp_remember_transmit(struct udp_socket *s, uint32_t ifindex)
+{
+    s->tx_ifindex = !s->net_ns && ifindex > NET_IF_LOOPBACK ? ifindex : 0;
+    if (s->tx_ifindex) s->tx_tick = time_ticks();
+}
+
+/** @brief Use one short receive recheck following a recent Ethernet send.
+ * @param s Execution-owned UDP socket whose normal receive queue was just polled.
+ */
+static void udp_check_reply(struct udp_socket *s)
+{
+    uint32_t ifindex = s->tx_ifindex;
+    s->tx_ifindex = 0;
+    if (ifindex && !s->head && !s->error && time_ticks() - s->tx_tick <= 1)
+        net_poll_datagram_reply(ifindex);
+}
+
 static struct udp_socket *udp_from_file(struct task_file *file)
 { return file && file->kind == TASK_FILE_KIND_UDP ? (void *)(uintptr_t)file->aux : NULL; }
 
@@ -612,6 +636,7 @@ static int udp4_send(struct udp_socket *s, uint32_t ip, uint16_t port,
         }
         net_udp_input_ex(s->net_ns, path.source, ip, s->port, port, data, length,
                            (int)path.ifindex, (uint8_t)ttl);
+        udp_remember_transmit(s, 0);
         return (int)length;
     }
     if (multicast && (!ttl || path.ifindex == NET_IF_LOOPBACK)) ret = 0;
@@ -622,6 +647,7 @@ static int udp4_send(struct udp_socket *s, uint32_t ip, uint16_t port,
     if (ret >= 0 && multicast && s->ipv4_multicast_loop)
         net_udp_input_ex(s->net_ns, path.source, ip, s->port, port, data, length,
                            (int)path.ifindex, (uint8_t)ttl);
+    if (ret >= 0) udp_remember_transmit(s, !multicast && ip != UINT32_MAX ? path.ifindex : 0);
     return ret < 0 ? ret : (int)length;
 }
 
@@ -681,6 +707,7 @@ static int udp6_send(struct udp_socket *s, const void *data, uint32_t length,
     ret = net_ipv6_output(s->net_ns, &path, 17, packet, length + 8, hops, to.sin6_flowinfo,
                           s->dont_fragment || s->mtu_discover == IPV6_PMTUDISC_DO, s->multicast_loop);
     kernel_free(packet);
+    if (ret >= 0) udp_remember_transmit(s, to.sin6_addr.s6_addr[0] == 0xff ? 0 : path.ifindex);
     return ret < 0 ? ret : (int)length;
 }
 
@@ -747,7 +774,10 @@ static int udp_recv(struct task_file *file, void *data, uint32_t length,
                               source, source_length, info);
     if (s->error) { int error = s->error; s->error = 0; return -error; }
     net_poll_packets();
+    if (!(file->flags & RELIEFOS_O_NONBLOCK) && !(flags & MSG_DONTWAIT) &&
+        !s->receive_timeout_immediate) udp_check_reply(s);
     if (!s->head) {
+        if (s->error) { int error = s->error; s->error = 0; return -error; }
         if ((file->flags & RELIEFOS_O_NONBLOCK) || (flags & MSG_DONTWAIT)) return -LINUX_EAGAIN;
         struct task *task = sched_current_task();
         uint64_t now = time_ticks();
@@ -1014,6 +1044,7 @@ short task_udp_poll(struct task_file *file, short events)
     struct udp_socket *s = udp_from_file(file);
     if (!s) return POLLNVAL;
     net_poll_packets();
+    if (events & POLLIN) udp_check_reply(s);
     return (events & POLLOUT) | (s->head ? (events & POLLIN) : 0) |
            (s->error || s->errors_head ? POLLERR : 0);
 }

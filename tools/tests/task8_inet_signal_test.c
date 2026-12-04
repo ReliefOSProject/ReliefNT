@@ -26,6 +26,7 @@ int task_allocate_fd(struct task *task,int minimum,struct task_file **out)
 int net_get_config(struct reliefos_net_config *config)
 { *config=(struct reliefos_net_config){.local_ip=0x0a00020f};return 0; }
 void net_poll_packets(void) {}
+void net_poll_datagram_reply(uint32_t ifindex) { (void)ifindex; }
 int net_ipv4_send_udp(uint32_t s,uint32_t d,uint16_t sp,uint16_t dp,const void *b,uint32_t n)
 { (void)s;(void)d;(void)sp;(void)dp;(void)b;(void)n;return -LINUX_ENETDOWN; }
 void sched_sleep_current_until(uint64_t tick) { (void)tick;assert(0); }

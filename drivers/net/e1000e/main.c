@@ -66,6 +66,7 @@ static const struct reliefnt_netdev_ops ops={
  */
 static int stop_device(struct e1k_device *d)
 {
+    e1k_interrupt_stop(d);
     int rc=e1k_hardware_stop(d);
     if (rc) return rc;
     e1k_free_rings(d);
@@ -107,11 +108,11 @@ static int start(const struct reliefos_driver_kernel_api *api)
         *d=(struct e1k_device){.api=api,.pci=pci,.next=devices}; devices=d;
         rc=e1k_hardware_start(d);
         if (!rc) rc=e1k_allocate_rings(d);
+        uint32_t ifindex;
         if (!rc) {
             uint16_t command=api->pci_read16(pci.bus,pci.slot,pci.function,4);
             api->pci_write16(pci.bus,pci.slot,pci.function,4,command|6u);
             e1k_enable_rings(d); d->active=true;
-            uint32_t ifindex;
             rc=driver_register_netdev(&ops,d,&ifindex);
         }
         if (rc) {
@@ -123,11 +124,12 @@ static int start(const struct reliefos_driver_kernel_api *api)
         }
         e1k_write(d,E1K_CTRL_EXT,e1k_read(d,E1K_CTRL_EXT)|E1K_DRV_LOAD);
         e1k_flush(d); ++registered;
+        e1k_interrupt_start(d, ifindex);
         api->console_log(CONSOLE_LOG_INFO,
-            "[e1000e] %02x:%02x.%u Intel %04x:%04x MAC=%02x:%02x:%02x:%02x:%02x:%02x; link=%s\n",
+            "[e1000e] %02x:%02x.%u Intel %04x:%04x MAC=%02x:%02x:%02x:%02x:%02x:%02x; link=%s irq=%s\n",
             pci.bus,pci.slot,pci.function,pci.vendor_id,pci.device_id,
             d->mac[0],d->mac[1],d->mac[2],d->mac[3],d->mac[4],d->mac[5],
-            ready(d)?"up":"negotiating/down");
+            ready(d)?"up":"negotiating/down", d->irq_handle?"msi":"poll");
     }
     return registered ? 0 : first_error ? first_error : -19;
 }

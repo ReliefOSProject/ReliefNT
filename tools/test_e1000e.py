@@ -7,7 +7,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = ["tools/tests/e1000e_test.c", *[
-    "drivers/net/e1000e/" + name + ".c" for name in ("main", "hardware", "link", "rings")]]
+    "drivers/net/e1000e/" + name + ".c" for name in ("main", "hardware", "link", "rings", "interrupt")]]
 
 
 def main():

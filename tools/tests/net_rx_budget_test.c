@@ -9,7 +9,11 @@
 extern void net_poll_rx_budget(uint32_t) __attribute__((weak));
 static unsigned frames[2], pending[2], delivered[2], attempts, timers;
 static unsigned dropped;
+static unsigned transmit_turns;
+static unsigned arrive_after;
+static uint64_t ticks, work_us;
 static bool down;
+static bool polling;
 uint32_t netdev_rx_take(uint32_t after)
 {
     for (unsigned pass=0;pass<2;++pass) for (unsigned i=0;i<2;++i)
@@ -17,11 +21,13 @@ uint32_t netdev_rx_take(uint32_t after)
     return 0;
 }
 void netdev_rx_notify(uint32_t id) { assert(id>=2 && id<=3); pending[id-2]=1; }
+bool netdev_rx_is_polling(uint32_t id) { return id==2 && polling; }
 uint32_t netdev_next(uint32_t after) { return after<2 ? 2 : after==2 ? 3 : 0; }
 bool net_interface_is_up(struct net_namespace *ns, uint32_t id) { (void)ns; return id>=2 && id<=3 && !down; }
 int netdev_poll(uint32_t id,void *frame,uint32_t capacity,uint32_t *length)
 {
     assert(id>=2 && id<=3 && capacity>=64); ++attempts; *length=0;
+    if (id==2 && arrive_after && !--arrive_after) ++frames[0];
     if (!frames[id-2]) return 0;
     --frames[id-2];
     if (dropped) { --dropped; return -74; }
@@ -38,13 +44,20 @@ void net_handle_arp_on(uint32_t id,const uint8_t *p,uint32_t n,struct net_arp_wa
 void net_handle_ipv4_on(uint32_t id,const uint8_t *p,uint32_t n,struct net_ping_wait *a,
     struct net_udp_wait *b,struct net_tcp_wait *c) { (void)id;(void)p;(void)n;(void)a;(void)b;(void)c; }
 void net_ipv6_input_on(struct net_namespace *ns, uint32_t id,const uint8_t *p,uint32_t n) { (void)ns; (void)id;(void)p;(void)n; }
-void net_tcp_service_sockets(void) { ++timers; }
-void net_ipv6_poll(void) {}
+bool net_tcp_service_sockets(void)
+{
+    ++timers;
+    if (!transmit_turns) return false;
+    --transmit_turns;
+    return true;
+}
+bool net_ipv6_poll(void) { return false; }
 void net_device_retry_registration(void) {}
 bool net_device_registration_pending(void) { return false; }
 bool net_tcp_maintenance_pending(void) { return false; }
 bool net_ipv6_maintenance_pending(void) { return false; }
-uint64_t time_ticks(void) { return 0; }
+uint64_t time_ticks(void) { return ticks; }
+uint64_t time_work_counter_us(void) { work_us+=10; return work_us; }
 int main(void)
 {
     if (!net_poll_rx_budget) { fputs("FAIL: budgeted IRQ receive service is unavailable\n",stderr); return 1; }
@@ -58,6 +71,29 @@ int main(void)
     dropped=0; frames[0]=frames[1]=0;
     before=attempts; net_poll_rx_budget(32);
     assert(attempts-before==2 && !pending[0] && !pending[1]);
+    before=attempts; net_poll_packets();
+    if (attempts-before!=2) {
+        fputs("FAIL: empty synchronous poll repeated already-drained NICs\n",stderr);
+        return 1;
+    }
+    before=attempts; transmit_turns=5;
+    net_poll_packets();
+    assert(attempts-before==7 && transmit_turns==0);
+    before=attempts; frames[0]=frames[1]=40;
+    net_poll_packets();
+    assert(attempts-before==32 && frames[0]==24 && frames[1]==24);
+    frames[0]=frames[1]=0;
+    before=attempts; net_poll_datagram_reply(2);
+    assert(attempts==before); /* Notification-driven devices need no recheck. */
+    polling=true; arrive_after=4;
+    net_poll_datagram_reply(2);
+    assert(attempts-before==4 && !frames[0]);
+    for (unsigned i=0; i<16; ++i) net_poll_datagram_reply(2);
+    before=attempts; net_poll_datagram_reply(2);
+    assert(attempts==before); /* Empty polls exhaust the shared tick budget. */
+    ++ticks; net_poll_datagram_reply(2);
+    assert(attempts>before);
+
     before=attempts; net_poll_rx_budget(32); assert(attempts==before);
     net_poll_rx_budget(0); assert(attempts==before);
     down=true; frames[0]=1; pending[0]=1;
