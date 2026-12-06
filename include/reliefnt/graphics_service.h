@@ -7,7 +7,7 @@ struct task;
 /* A copied, pointer-free snapshot for permanent sysfs consumers. */
 #define GRAPHICS_CONNECTOR_MODES 16u
 struct graphics_connector_info {
-    bool connected,enabled;
+    bool connected,enabled,edp;
     uint32_t mode_count,edid_size;
     uint32_t widths[GRAPHICS_CONNECTOR_MODES],heights[GRAPHICS_CONNECTOR_MODES];
     uint8_t edid[1024];

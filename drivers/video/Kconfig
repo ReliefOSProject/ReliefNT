@@ -27,3 +27,12 @@ config DRM_VMWARE_SVGA
       Support the VMware SVGA II PCI graphics adapter. The driver is included
       in drm.ko when DRM is modular. A supported VirtIO-GPU takes priority
       when both backends are configured and their devices are present.
+
+config DRM_INTEL_HD520
+    bool "Intel HD 520 firmware-mode DRM/KMS (experimental)"
+    depends on DRM
+    default n
+    help
+      Support PCI 8086:1916 with a firmware-configured linear single-screen
+      eDP mode. Use the Skylake blitter for framebuffer updates and the
+      primary plane for synchronized flips. Included in drm.ko when modular.

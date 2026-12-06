@@ -88,7 +88,7 @@ static int sys_emit(sys_visit visit, void *ctx, const char *path, enum attribute
     struct sys_node n = {.path=path, .attr=attr, .index=index, .target=target};
     return visit(&n, ctx);
 }
-/** @brief Enumerate every provider connector using Linux Virtual-N naming.
+/** @brief Enumerate each provider connector with its Linux connector name.
  * @param visit Visitor. @param ctx Visitor context. @param pci PCI index.
  * @return Visitor result; execution-owned, only copied provider data escapes.
  */
@@ -99,15 +99,17 @@ static int sys_drm_connectors(sys_visit visit,void *ctx,uint32_t pci)
     for(uint32_t output=0;output<16;++output) {
         struct graphics_connector_info info;
         if(graphics_service_connector_info(output,&info))break;
+        const char *device_name = info.edp ? "/drm/card0/card0-eDP-" : "/drm/card0/card0-Virtual-";
+        const char *class_name = info.edp ? "/sys/class/drm/card0-eDP-" : "/sys/class/drm/card0-Virtual-";
         char path[RELIEFOS_FS_PATH_LEN],suffix[RELIEFOS_FS_PATH_LEN],target[RELIEFOS_FS_PATH_LEN];
         for(unsigned j=0;j<sizeof(attrs)/sizeof(attrs[0]);++j) {
-            sys_path(suffix,"/drm/card0/card0-Virtual-",output+1,suffixes[j]);
+            sys_path(suffix,device_name,output+1,suffixes[j]);
             sys_pci_path(path,"/sys/devices/pci0000:00/",pci,suffix);
             int rc=sys_emit(visit,ctx,path,attrs[j],output,NULL);if(rc)return rc;
         }
-        sys_path(suffix,"/drm/card0/card0-Virtual-",output+1,"");
+        sys_path(suffix,device_name,output+1,"");
         sys_pci_path(target,"../../devices/pci0000:00/",pci,suffix);
-        sys_path(path,"/sys/class/drm/card0-Virtual-",output+1,"");
+        sys_path(path,class_name,output+1,"");
         int rc=sys_emit(visit,ctx,path,A_LINK,output,target);if(rc)return rc;
     }
     return 0;

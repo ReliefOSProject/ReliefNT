@@ -22,6 +22,7 @@ FIXTURES = [
     ("tests/host/svga_exec.c", "svga-exec"),
     ("tests/host/svga_mksstat.c", "svga-mksstat"),
     ("tests/host/svga_screen.c", "svga-screen"),
+    ("tests/host/intel_hd520.c", "intel-hd520"),
     ("tools/tests/drm_core_test.c", "drm-core"),
     ("tools/tests/drm_vma_clear_test.c", "drm-vma-clear"),
     ("tools/tests/drm_runtime_sysfs_test.c", "drm-runtime-sysfs"),
@@ -69,6 +70,10 @@ def main() -> int:
                 command[1:1] = ["drivers/video/drm/svga/mksstat.c"]
             if name == "svga-screen":
                 command[1:1] = ["drivers/video/drm/svga/screen.c"]
+            if name == "intel-hd520":
+                command[1:1] = ["drivers/video/drm/drm_kms.c", *(
+                    f"drivers/video/drm/intel/{part}.c"
+                    for part in ("device", "display", "ggtt", "blitter", "kms"))]
             if name == "drm-core":
                 command[1:1] = ['-DKBUILD_MODNAME="drm"', "kernel/params/value.c", "kernel/params/arguments.c",
                                 "kernel/device/service.c", "kernel/device/graphics_service.c",

@@ -27,6 +27,7 @@ struct vg_kms_fb;
 struct vg_event;
 struct svga_file;
 struct svga_render_file;
+struct hd520_file;
 struct graphics_connector_info;
 
 #ifdef CONFIG_SWAP
@@ -95,6 +96,7 @@ struct drm_file {
     bool universal_planes, atomic_modeset, cursor_hotspot;
     struct svga_file *svga;
     struct svga_render_file *svga_render;
+    struct hd520_file *hd520;
 };
 
 enum drm_ioctl_permission {

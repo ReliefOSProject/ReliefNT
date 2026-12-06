@@ -1,0 +1,41 @@
+# ReliefNT core API documentation translations.
+# Copyright (C) 2021-2026, ReliefOS contributors
+# This file is distributed under the same license as the ReliefNT package.
+msgid ""
+msgstr ""
+"Project-Id-Version: ReliefNT 5.4.0\n"
+"Report-Msgid-Bugs-To: EMAIL@ADDRESS\n"
+"POT-Creation-Date: 2026-12-06 04:33+0000\n"
+"PO-Revision-Date: 2026-12-06 04:33+0000\n"
+"Last-Translator: ReliefOS contributors\n"
+"Language: en\n"
+"Language-Team: English\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Generated-By: Babel 2.18.0\n"
+
+msgid "Intel HD Graphics 520"
+msgstr "Intel HD Graphics 520"
+
+msgid "启用与探测"
+msgstr "Configuration and probing"
+
+msgid "实验性驱动仅匹配 Skylake Intel HD Graphics 520（PCI ``8086:1916``）。 在内核配置中打开 ``CONFIG_DRM_INTEL_HD520``，该选项默认关闭。 ReliefOS 源码树可使用 ``make kernel-menuconfig`` 编辑对应输出目录的内核配置。 驱动随 ``CONFIG_DRM=y`` 内置，随 ``CONFIG_DRM=m`` 打包到 ``drm.ko``。 VirtIO-GPU 和 VMware SVGA II 在同一 DRM 提供者中优先探测。"
+msgstr "The experimental driver matches Skylake Intel HD Graphics 520 (PCI ``8086:1916``). Enable ``CONFIG_DRM_INTEL_HD520`` in the kernel configuration. It is off by default. In the ReliefOS source tree, run ``make kernel-menuconfig`` to edit the kernel configuration for the selected output directory. The driver is built in with ``CONFIG_DRM=y`` and included in ``drm.ko`` with ``CONFIG_DRM=m``. The same DRM provider probes VirtIO-GPU and VMware SVGA II first."
+
+msgid "使用由 UEFI 初始化的 eDP 内屏。驱动接管固件在 Pipe A 上留下的线性 XRGB8888 模式，并用 ACPI PM 计数器测量帧周期。固件模式必须匹配启动 framebuffer。探测还检查显示电源、GGTT 映射和 BCS 命令环所有权， 并在私有缓冲区中通过硬件复制和像素回读自检。 设备通过探测后，内核日志出现 ``[intel-hd520]`` 和 ``BCS self-test passed``，DRM 暴露 ``/dev/dri/card0`` 和 ``/sys/class/drm/card0-eDP-1``。探测未通过且硬件能安全停止时保留固件 framebuffer，日志记录拒绝接管的阶段。"
+msgstr "Use the internal eDP panel initialized by UEFI. The driver takes over the linear XRGB8888 mode that the firmware left on Pipe A and measures its frame period with the ACPI PM counter. The firmware mode must match the boot framebuffer. Probe checks display power, GGTT mappings and BCS ring ownership, then runs a hardware copy and pixel readback self-test in private memory. After successful probe, the kernel log reports ``[intel-hd520]`` and ``BCS self-test passed``, and DRM exposes ``/dev/dri/card0`` and ``/sys/class/drm/card0-eDP-1``. If probe fails and hardware can safely stop, the firmware framebuffer stays available and the kernel log identifies the failed stage."
+
+msgid "桌面与显示范围"
+msgstr "Desktop and display support"
+
+msgid "DRM/KMS 提供一个固件模式、32 bpp dumb buffer、``DIRTYFB`` 更新和 legacy page-flip 完成事件。更新合并后由 BCS 复制到私有的双缓冲区， 显示控制器锁存地址后才完成翻页。ReliefOS 的 Xorg 启动脚本选择 ``modesetting`` 和软件渲染，经 ``DIRTYFB`` 使用硬件复制。 这一版本仅加速向内屏提交画面的复制。OpenGL、Vulkan 和 Minecraft 的 GPU 渲染需要额外的渲染驱动及用户态支持。"
+msgstr "DRM/KMS supplies one firmware mode, 32 bpp dumb buffers, ``DIRTYFB`` updates and legacy page-flip completion events. BCS copies coalesced updates into private double buffers. A flip completes after the display controller latches the address. The ReliefOS Xorg launcher selects ``modesetting`` with software rendering and uses ``DIRTYFB`` for hardware copies. This version accelerates copies to the internal display. GPU rendering for OpenGL, Vulkan and Minecraft requires additional rendering-driver and userspace support."
+
+msgid "关闭 DRM 会话或切回文本 VT 时恢复固件画面。拷贝引擎或显示控制器仍可能 访问的页会继续保留，直到分别确认 fence 完成和固件扫描地址恢复。 固件模式决定分辨率和刷新率。本驱动的显示范围为单个 eDP 内屏， 外接输出、热插拔、动态模式切换和待机恢复尚待实现。"
+msgstr "Closing the DRM session or switching to a text VT restores the firmware image. Pages still accessible by the copy engine or display controller stay allocated until the fence completes and the firmware scanout address is restored. The firmware mode determines the resolution and refresh rate. The display path covers a single internal eDP panel. External outputs, hotplug, dynamic modesetting and resume support remain to be implemented."
+
+msgid "源码来源为 XJ380m-gpu 的 Skylake 后端，固定于提交 ``339e78b55823877ccdb09ba9485a512e64ab715c``。许可证与归属见仓库根目录的 ``NOTICE``。宿主 DRM 测试验证固件帧时序、损伤更新、翻页事件和超时后的 映射保留，实际输出和 VT 切换由 HD 520 实机验证。"
+msgstr "The source is adapted from the XJ380m-gpu Skylake backend at commit ``339e78b55823877ccdb09ba9485a512e64ab715c``. See ``NOTICE`` in the repository root for licensing and attribution. The host DRM test checks frame timing, damage updates, flip events, and mapping retention on timeout. Physical display output and VT switching require validation on an HD 520 system."

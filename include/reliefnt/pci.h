@@ -161,4 +161,14 @@ void *pci_map_firmware_bar0(const struct pci_device *device, uint64_t phys);
  */
 void *pci_map_xhci_firmware_cap_page(const struct pci_device *device,
                                       uint64_t phys, uint32_t offset, uint32_t limit);
+
+/** @brief Map one documented section of the live HD 520 GTTMMADR BAR.
+ * @param device Exact PCI 8086:1916 display function.
+ * @param offset Zero for the MMIO registers, or 8 MiB for the GGTT.
+ * @param bytes 2 MiB for registers, or the GGTT size from the GGC mirror.
+ * @return Owned UC mapping lease or NULL. No BAR sizing or decode changes.
+ * Callers serialize device ownership and release via pci_unmap_mmio().
+ */
+void *pci_map_hd520_gttmmadr(const struct pci_device *device,
+                             uint32_t offset, uint32_t bytes);
 #endif
