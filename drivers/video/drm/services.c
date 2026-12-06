@@ -10,6 +10,9 @@ extern const struct drm_driver vg_driver;
 #ifdef CONFIG_DRM_VMWARE_SVGA
 extern const struct drm_driver svga_driver;
 #endif
+#ifdef CONFIG_DRM_INTEL_HD520
+extern const struct drm_driver intel_hd520_driver;
+#endif
 
 static const struct drm_driver *const drivers[] = {
 #ifdef CONFIG_DRM_VIRTIO_GPU
@@ -17,6 +20,9 @@ static const struct drm_driver *const drivers[] = {
 #endif
 #ifdef CONFIG_DRM_VMWARE_SVGA
     &svga_driver,
+#endif
+#ifdef CONFIG_DRM_INTEL_HD520
+    &intel_hd520_driver,
 #endif
     NULL,
 };

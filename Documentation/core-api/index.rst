@@ -28,3 +28,4 @@
    ext3
    usb
    virtio-gpu
+   intel-hd520

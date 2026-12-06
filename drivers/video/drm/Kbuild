@@ -8,4 +8,7 @@ drm-$(CONFIG_DRM_VIRTIO_GPU) += $(addprefix virtio/,$(drm-virtio-y))
 include $(src)/svga/Kbuild
 drm-$(CONFIG_DRM_VMWARE_SVGA) += $(addprefix svga/,$(drm-svga-y))
 
+include $(src)/intel/Kbuild
+drm-$(CONFIG_DRM_INTEL_HD520) += $(addprefix intel/,$(drm-intel-hd520-y))
+
 include $(srctree)/scripts/Makefile.module

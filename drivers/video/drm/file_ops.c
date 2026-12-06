@@ -136,3 +136,6 @@ MODULE_DESCRIPTION("ReliefNT DRM/KMS provider");
 #ifdef CONFIG_DRM_VIRTIO_GPU
 MODULE_ALIAS("pci:v00001AF4d00001050sv*sd*bc*sc*i*");
 #endif
+#ifdef CONFIG_DRM_INTEL_HD520
+MODULE_ALIAS("pci:v00008086d00001916sv*sd*bc03sc*i*");
+#endif

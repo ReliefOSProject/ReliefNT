@@ -672,6 +672,37 @@ void *pci_map_xhci_firmware_cap_page(const struct pci_device *device,
     kernel_spin_unlock_irqrestore(&pci_config_lock,flags);
     return valid ? pci_map_mmio_lease(phys+page,4096) : NULL;
 }
+
+/** @brief Use the documented Skylake GTTMMADR layout without sizing a live BAR.
+ * Firmware continues scanning out through this function while the OS probes.
+ */
+void *pci_map_hd520_gttmmadr(const struct pci_device *device,
+                             uint32_t offset, uint32_t bytes)
+{
+    const uint32_t mib = 1024u * 1024u;
+    if (!device || device->vendor_id != 0x8086 || device->device_id != 0x1916 ||
+        device->class_code != 3 || (offset != 0 && offset != 8 * mib))
+        return NULL;
+
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&pci_config_lock, &flags);
+    uint8_t bus = device->bus, slot = device->slot, function = device->function;
+    uint32_t identity = pci_raw_read32(bus, slot, function, 0);
+    uint32_t command = pci_raw_read32(bus, slot, function, 4);
+    uint32_t class_reg = pci_raw_read32(bus, slot, function, 8);
+    uint32_t header = pci_raw_read32(bus, slot, function, 0x0c);
+    uint32_t low = pci_raw_read32(bus, slot, function, 0x10);
+    uint32_t high = pci_raw_read32(bus, slot, function, 0x14);
+    uint32_t ggms = (pci_raw_read32(bus, slot, function, 0x50) >> 6) & 3;
+    uint64_t base = ((uint64_t)high << 32) | (low & ~15u);
+    bool valid = identity == 0x19168086u && class_reg >> 24 == 3 &&
+        !(header & 0x007f0000u) && (command & 2) && (low & 15u) == 4 &&
+        high != UINT32_MAX && base && !(base & (16 * mib - 1)) &&
+        base <= UINT64_MAX - 16 * mib && ggms &&
+        bytes == (offset ? (1u << ggms) * mib : 2 * mib);
+    kernel_spin_unlock_irqrestore(&pci_config_lock, flags);
+    return valid ? pci_map_mmio_lease(base + offset, bytes) : NULL;
+}
 /** @brief Release one exact PCI MMIO lease after the device/users have stopped.
  * @param ptr Owned original pointer; wrong/stale pointers are ignored.
  * @param bytes Original requested byte count, must match the lease.
@@ -708,6 +739,7 @@ EXPORT_SYMBOL(pci_map_mmio);
 EXPORT_SYMBOL(pci_map_device_bar);
 EXPORT_SYMBOL(pci_map_firmware_bar0);
 EXPORT_SYMBOL(pci_map_xhci_firmware_cap_page);
+EXPORT_SYMBOL(pci_map_hd520_gttmmadr);
 
 EXPORT_SYMBOL(pci_read_device);
 EXPORT_SYMBOL(pci_find_device);
