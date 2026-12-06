@@ -180,9 +180,10 @@ int storage_inode_put(struct storage_inode_ref *inode) { (void)inode; assert(0);
 void task_process_vm_scope_release(void *state) { (void)state; assert(0); }
 #endif
 struct task *sched_find(uint32_t pid) { (void)pid; return &target; }
+struct task *sched_task_at(uint32_t index) { return index == 0 ? &target : NULL; }
 void sched_exit_group(uint32_t pid, uint64_t code)
 {
-    assert(pid == 1 && code == 139); target.state = TASK_EXITED; ++exits;
+    assert(pid == 2 && code == 139); target.state = TASK_EXITED; ++exits;
 #ifdef TASK8_REAL_SYSV_SIGNAL
     task_sysv_msg_cancel(&target);
 #endif
@@ -335,7 +336,7 @@ int main(void)
     memset(previous_stack, 0xa5, sizeof(target_pages));
     memset(target_pages, 0x5a, sizeof(target_pages));
     target.kind = TASK_KIND_USER;
-    target.pid = 1;
+    target.pid = target.tgid = 2;
     target.state = TASK_READY;
     target.stack_low = STACK_ADDRESS;
     target.limits.sigpending.rlim_cur = 8;

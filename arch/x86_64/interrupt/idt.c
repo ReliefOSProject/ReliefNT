@@ -296,7 +296,19 @@ struct task *breakpoint_dispatch(struct trap_frame *frame)
     if (!task || task->kind != TASK_KIND_USER) {
         bugcheck_trap("User Breakpoint without user task", frame, 0);
     }
-    kernel_signal_force_fault(task, LINUX_SIGTRAP, LINUX_SI_KERNEL, 0);
+    if (!ptrace_trap(task, frame))
+        kernel_signal_force_fault(task, LINUX_SIGTRAP, LINUX_SI_KERNEL, 0);
+    return userland_schedule_from_frame(frame);
+}
+
+/** @brief Deliver a user debug/single-step exception to ptrace or SIGTRAP. */
+struct task *debug_dispatch(struct trap_frame *frame)
+{
+    struct task *task=sched_current_task();
+    if (!frame || (frame->cs & 3u) != 3u || !task || task->kind != TASK_KIND_USER)
+        bugcheck_trap("Kernel Debug Exception",frame,0);
+    if (!ptrace_trap(task,frame))
+        kernel_signal_force_fault(task,LINUX_SIGTRAP,LINUX_SI_KERNEL,0);
     return userland_schedule_from_frame(frame);
 }
 
@@ -535,6 +547,7 @@ static void user_fault_event_enter(struct trap_frame *frame, uint64_t address)
  */
 static int user_fault_pressure(struct task *task, struct trap_frame *frame, uint64_t address)
 {
+    if (kernel_signal_fatal_pending(task)) return 1;
     memory_reclaim_fault_scope_begin(task, frame->rip, address);
     int result = memory_fault_oom(task, address);
     memory_reclaim_fault_scope_end();
@@ -647,6 +660,14 @@ struct task *page_fault_dispatch(struct trap_frame *frame)
         }
         if (handled == SYSCALL_PRIVATE_FAULT_OOM) {
             int pressure = user_fault_pressure(task, frame, cr2);
+            if (pressure == 1) {
+                memory_wait_cancel(task);
+#ifdef CONFIG_SWAP
+                memory_headroom_cancel(task);
+#endif
+                kernel_execution_unlock_irqrestore(execution_flags);
+                return userland_schedule_from_frame(frame);
+            }
             if (pressure != 0 && pressure != -EAGAIN) {
                 memory_wait_cancel(task);
 #ifdef CONFIG_SWAP

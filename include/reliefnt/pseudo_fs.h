@@ -19,28 +19,38 @@ struct vfs_pseudo_provider {
     int (*truncate)(const char *name,uint64_t length);
     /* Whether a successful write is fully committed without a later flush. */
     bool (*immediate_write)(const char *name);
+    bool (*immediate_write_instance)(void *instance,const char *name);
     int (*readdir)(const char *name,uint64_t *cursor,struct reliefos_dir_entry *entry);
     int (*readlink)(const char *name,char *buffer,uint32_t capacity);
     /* Optional identity trio: get transfers an owned pin on success, NULL for
      * an identity-free inode. Equal pins identify the same object; alive must
      * detect retirement without retargeting a reused identifier. */
     int (*get_identity)(const char *name,void **pin,bool *magic);
+    int (*get_identity_instance)(void *instance,const char *name,void **pin,bool *magic);
     bool (*identity_alive)(void *pin);
     void (*put_identity)(void *pin);
     /* Authorize and transfer an exact target for a marked magic link. */
     int (*follow)(const char *name,struct vfs_path *out);
+    int (*follow_instance)(void *instance,const char *name,struct vfs_path *out);
     /* Authorized pathless target metadata; EOPNOTSUPP requests path following. */
     int (*stat_link)(const char *name,struct linux_stat_abi *out);
+    int (*stat_link_instance)(void *instance,const char *name,struct linux_stat_abi *out);
     int (*permissions)(const char *intrinsic,const struct storage_node *node,
                         struct reliefos_permissions *value,bool write);
+    int (*permissions_instance)(void *instance,const char *intrinsic,
+                        const struct storage_node *node,struct reliefos_permissions *value,
+                        bool write);
     /* Optional intrinsic-key DAC; EOPNOTSUPP selects ordinary inode mode DAC. */
     int (*access)(const char *intrinsic,const struct task *task,uint32_t access);
+    int (*access_instance)(void *instance,const char *intrinsic,const struct task *task,
+                           uint32_t access);
     /* Optional nonblocking per-open capture. An owned state is consumed by
      * close even on failed open; NULL means ordinary stateless reads. Reads
      * through captured state remain valid after the inode identity retires.
      * write_open is optional; EOPNOTSUPP selects the live stateless write
      * unless owns_write_open identifies this capture as the write target. */
     int (*open)(const char *intrinsic,uint32_t flags,void **state);
+    int (*open_instance)(void *instance,const char *intrinsic,uint32_t flags,void **state);
     int (*read_open)(void *state,uint64_t offset,void *buffer,uint32_t capacity,uint32_t *read);
     int (*write_open)(void *state,uint64_t offset,const void *buffer,uint32_t length,uint32_t *written);
     /** @brief Identify captures whose write results are terminal, including EOPNOTSUPP.
@@ -54,6 +64,8 @@ struct vfs_pseudo_provider {
     /* Optional provider-specific attributes after generic metadata is filled.
      * The intrinsic key and its identity remain valid during the call. */
     void (*getattr)(const char *name,struct linux_stat_abi *out);
+    void (*getattr_instance)(void *instance,const char *name,struct linux_stat_abi *out);
+    int (*truncate_instance)(void *instance,const char *name,uint64_t length);
     /* Optional instance policy. authorize returns zero or an access error;
      * identity is NULL before a new key has acquired its provider pin.
      * entry_visible returns false to skip an enumerated entry. */

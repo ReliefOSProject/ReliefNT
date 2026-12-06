@@ -1,0 +1,361 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+#include "internal.h"
+#include <reliefnt/usercopy.h>
+#include <reliefnt/user_namespace.h>
+#include <reliefnt/pid_namespace.h>
+#include <reliefnt/lock.h>
+#include <linux/capability.h>
+#include <linux/errno.h>
+#include <linux/ptrace.h>
+#include <linux/signal.h>
+
+extern struct kernel_spinlock scheduler_lock;
+
+struct linux_user_regs {
+    uint64_t r15, r14, r13, r12, rbp, rbx;
+    uint64_t r11, r10, r9, r8, rax, rcx, rdx, rsi, rdi;
+    uint64_t orig_rax, rip, cs, eflags, rsp, ss;
+    uint64_t fs_base, gs_base, ds, es, fs, gs;
+};
+_Static_assert(sizeof(struct linux_user_regs) == 216, "Linux x86-64 user_regs_struct");
+
+struct ptrace_iovec { uint64_t base, length; };
+
+static bool ptrace_may_access(const struct task *tracer, const struct task *tracee)
+{
+    if (!tracer || !tracee) return false;
+    if (task_ns_capable(tracer, tracee->user_ns, CAP_SYS_PTRACE)) return true;
+    return tracer->user_ns == tracee->user_ns &&
+        !(tracee->cap_permitted & ~tracer->cap_permitted) &&
+        tracer->uid == tracee->uid && tracer->euid == tracee->euid &&
+        tracer->suid == tracee->suid && tracer->gid == tracee->gid &&
+        tracer->egid == tracee->egid && tracer->sgid == tracee->sgid &&
+        !sched_task_mm(tracee)->nondumpable;
+}
+
+static void ptrace_regs_read(const struct task *task, struct linux_user_regs *regs)
+{
+    const struct trap_frame *frame = &task->frame;
+    *regs = (struct linux_user_regs){
+        .r15=frame->r15, .r14=frame->r14, .r13=frame->r13, .r12=frame->r12,
+        .rbp=frame->rbp, .rbx=frame->rbx, .r11=frame->r11, .r10=frame->r10,
+        .r9=frame->r9, .r8=frame->r8, .rax=frame->rax, .rcx=frame->rcx,
+        .rdx=frame->rdx, .rsi=frame->rsi, .rdi=frame->rdi,
+        .orig_rax=task->ptrace_orig_rax, .rip=frame->rip, .cs=frame->cs,
+        .eflags=frame->rflags, .rsp=frame->rsp, .ss=frame->ss,
+        .fs_base=task->fs_base,
+    };
+}
+
+static int ptrace_regs_write(struct task *task, const struct linux_user_regs *regs)
+{
+    if (regs->rip < RELIEFNT_USER_BASE || regs->rip >= RELIEFNT_USER_TOP ||
+        regs->rsp < RELIEFNT_USER_BASE || regs->rsp >= RELIEFNT_USER_TOP ||
+        regs->fs_base >= RELIEFNT_USER_TOP) return -LINUX_EIO;
+    struct trap_frame *frame = &task->frame;
+    frame->r15=regs->r15; frame->r14=regs->r14; frame->r13=regs->r13;
+    frame->r12=regs->r12; frame->rbp=regs->rbp; frame->rbx=regs->rbx;
+    frame->r11=regs->r11; frame->r10=regs->r10; frame->r9=regs->r9;
+    frame->r8=regs->r8; frame->rax=regs->rax; frame->rcx=regs->rcx;
+    frame->rdx=regs->rdx; frame->rsi=regs->rsi; frame->rdi=regs->rdi;
+    task->ptrace_orig_rax=regs->orig_rax;
+    frame->rip=regs->rip; frame->rsp=regs->rsp;
+    /* Linux's x86 ptrace path sanitizes privileged RFLAGS bits on copyout. */
+    frame->rflags=(regs->eflags & 0x0000000000254dd5ULL) | 0x202ULL;
+    task->fs_base=regs->fs_base;
+    return 0;
+}
+
+static bool ptrace_stop(struct task *task, int signal_number, bool syscall_stop,
+                        uint32_t event)
+{
+    struct task *tracer = NULL;
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    if (task->ptrace_tracer_pid && task->state != TASK_EXITED) {
+        task->state = TASK_STOPPED;
+        task->wake_tick = 0;
+        task->stop_signal = (uint32_t)signal_number;
+        task->child_event = TASK_CHILD_EVENT_STOPPED;
+        task->ptrace_stop_syscall = syscall_stop;
+        task->ptrace_event = event;
+        tracer = sched_find(task->ptrace_tracer_pid);
+        sched_request_reschedule_all_online();
+    }
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    if (tracer) (void)sched_signal_user_process(tracer->pid, LINUX_SIGCHLD);
+    return tracer != NULL;
+}
+
+/** @brief Stop at a traced syscall entry and rewind the saved syscall frame. */
+bool ptrace_syscall_enter(struct task *task, struct trap_frame *frame)
+{
+    if (!task || !frame || !task->ptrace_tracer_pid || !task->ptrace_syscall) return false;
+    task->ptrace_orig_rax = frame->rax;
+    if (task->ptrace_entry_resume) {
+        task->ptrace_entry_resume = false;
+        return false;
+    }
+    task->ptrace_stop_syscall_entry = true;
+    frame->rip -= 2;
+    if (ptrace_stop(task, LINUX_SIGTRAP, true, 0)) return true;
+    frame->rip += 2;
+    task->ptrace_stop_syscall_entry = false;
+    return false;
+}
+
+/** @brief Publish the post-syscall stop after the result is in the user frame. */
+bool ptrace_syscall_exit(struct task *task)
+{
+    if (!task || !task->ptrace_tracer_pid || !task->ptrace_syscall) return false;
+    if (task->state == TASK_STOPPED) return true;
+    task->ptrace_stop_syscall_entry = false;
+    return ptrace_stop(task, LINUX_SIGTRAP, true, 0);
+}
+
+/** @brief Handle an instruction breakpoint or single-step trap. */
+bool ptrace_trap(struct task *task, struct trap_frame *frame)
+{
+    if (!task || !frame || !task->ptrace_tracer_pid) return false;
+    frame->rflags &= ~(1ULL << 8);
+    task->ptrace_single_step = false;
+    return ptrace_stop(task, LINUX_SIGTRAP, false, 0);
+}
+
+/** @brief Publish the Linux exec SIGTRAP or PTRACE_EVENT_EXEC stop. */
+bool ptrace_exec_event(struct task *task)
+{
+    if (!task || !task->ptrace_tracer_pid) return false;
+    uint32_t event = task->ptrace_options & LINUX_PTRACE_O_TRACEEXEC ?
+        LINUX_PTRACE_EVENT_EXEC : 0;
+    task->ptrace_event_message = 0;
+    if (ptrace_stop(task, LINUX_SIGTRAP, false, event)) {
+        task->ptrace_entry_resume = false;
+        task->ptrace_stop_syscall_entry = false;
+        return true;
+    }
+    return false;
+}
+
+static int ptrace_resume(struct task *tracer, struct task *tracee, uint64_t request,
+                         uint64_t signal_arg)
+{
+    if (tracee->ptrace_tracer_pid != sched_task_tgid(tracer)) return -LINUX_ESRCH;
+    if (tracee->state != TASK_STOPPED) return -LINUX_EIO;
+    if (signal_arg >= KERNEL_SIGNAL_ACTION_MAX) return -LINUX_EIO;
+    tracee->ptrace_syscall = request == LINUX_PTRACE_SYSCALL;
+    tracee->ptrace_entry_resume = tracee->ptrace_syscall && tracee->ptrace_stop_syscall_entry;
+    if (tracee->ptrace_stop_syscall_entry)
+        tracee->frame.rax = tracee->ptrace_orig_rax;
+    tracee->ptrace_single_step = request == LINUX_PTRACE_SINGLESTEP;
+    if (tracee->ptrace_single_step) tracee->frame.rflags |= 1ULL << 8;
+    else tracee->frame.rflags &= ~(1ULL << 8);
+    tracee->child_event = TASK_CHILD_EVENT_NONE;
+    tracee->stop_signal = 0;
+    tracee->ptrace_event = 0;
+    tracee->ptrace_stop_syscall = false;
+    if (signal_arg && sched_signal_user_task(tracee->pid, (int)signal_arg)) return -LINUX_EIO;
+    if (tracee->state == TASK_STOPPED && tracee->child_event == TASK_CHILD_EVENT_NONE) {
+        tracee->wake_tick = 0;
+        tracee->state = TASK_READY;
+    }
+    sched_request_reschedule_all_online();
+    return 0;
+}
+
+static bool ptrace_options_valid(uint64_t options)
+{
+    const uint32_t supported = LINUX_PTRACE_O_TRACESYSGOOD |
+        LINUX_PTRACE_O_TRACEEXEC;
+    return options <= UINT32_MAX && !((uint32_t)options & ~supported);
+}
+
+static int ptrace_attach(struct task *tracer, struct task *tracee, bool seize)
+{
+    if (tracer == tracee || !ptrace_may_access(tracer, tracee)) return -LINUX_EPERM;
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    if (tracee->ptrace_tracer_pid || tracee->state == TASK_EXITED) {
+        kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+        return tracee->state == TASK_EXITED ? -LINUX_ESRCH : -LINUX_EPERM;
+    }
+    tracee->ptrace_tracer_pid = sched_task_tgid(tracer);
+    tracee->ptrace_seized = seize;
+    tracee->ptrace_options = 0;
+    tracee->ptrace_event = 0;
+    tracee->ptrace_stop_syscall = false;
+    if (!seize) {
+        tracee->state = TASK_STOPPED;
+        tracee->stop_signal = LINUX_SIGSTOP;
+        tracee->child_event = TASK_CHILD_EVENT_STOPPED;
+        sched_request_reschedule_all_online();
+    }
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    if (!seize) (void)sched_signal_user_process(tracer->pid, LINUX_SIGCHLD);
+    return 0;
+}
+
+static int ptrace_copy_regs(struct task *tracee, uint64_t address, bool write)
+{
+    struct linux_user_regs regs;
+    if (write) {
+        if (user_copy_from_task(sched_current_task(), &regs, address, sizeof(regs)))
+            return -LINUX_EFAULT;
+        return ptrace_regs_write(tracee, &regs);
+    }
+    ptrace_regs_read(tracee, &regs);
+    return user_copy_to_task(sched_current_task(), address, &regs, sizeof(regs))
+        ? -LINUX_EFAULT : 0;
+}
+
+/** @brief Identify legacy x86-64 user-area words that Linux permits to change. */
+static bool ptrace_user_word_writable(uint64_t offset)
+{
+    return offset < 16u * sizeof(uint64_t) ||
+        offset == __builtin_offsetof(struct linux_user_regs, rip) ||
+        offset == __builtin_offsetof(struct linux_user_regs, eflags) ||
+        offset == __builtin_offsetof(struct linux_user_regs, rsp) ||
+        offset == __builtin_offsetof(struct linux_user_regs, fs_base);
+}
+
+/** @brief Read or update one aligned general-register word in the Linux user area. */
+static int64_t ptrace_user_word(struct task *tracer, struct task *tracee, uint64_t offset,
+                                uint64_t value, bool write)
+{
+    struct linux_user_regs regs;
+    if ((offset & (sizeof(uint64_t) - 1u)) ||
+        offset > sizeof(regs) - sizeof(value)) return -LINUX_EIO;
+    ptrace_regs_read(tracee, &regs);
+    if (write) {
+        if (!ptrace_user_word_writable(offset)) return -LINUX_EIO;
+        __builtin_memcpy((uint8_t *)&regs + offset, &value, sizeof(value));
+        return ptrace_regs_write(tracee, &regs);
+    }
+    uint64_t word;
+    __builtin_memcpy(&word, (const uint8_t *)&regs + offset, sizeof(word));
+    return user_copy_to_task(tracer, value, &word, sizeof(word)) ? -LINUX_EFAULT : 0;
+}
+
+static int64_t ptrace_regset(struct task *tracee, uint64_t address, uint64_t data, bool write)
+{
+    if (address != LINUX_NT_PRSTATUS) return -LINUX_EIO;
+    struct task *caller=sched_current_task();
+    struct ptrace_iovec iov;
+    if (user_copy_from_task(caller, &iov, data, sizeof(iov))) return -LINUX_EFAULT;
+    struct linux_user_regs regs;
+    uint64_t length=iov.length;
+    if (length > sizeof(regs)) length=sizeof(regs);
+    if (write) {
+        ptrace_regs_read(tracee, &regs);
+        if (user_copy_from_task(caller, &regs, iov.base, length)) return -LINUX_EFAULT;
+        int rc=ptrace_regs_write(tracee, &regs);
+        if (rc) return rc;
+    } else {
+        ptrace_regs_read(tracee, &regs);
+        if (user_copy_to_task(caller, iov.base, &regs, length)) return -LINUX_EFAULT;
+    }
+    iov.length=length;
+    return user_copy_to_task(caller, data, &iov, sizeof(iov)) ? -LINUX_EFAULT : 0;
+}
+
+static int ptrace_stopped(struct task *tracer, struct task *tracee)
+{
+    return tracee->ptrace_tracer_pid == sched_task_tgid(tracer) &&
+        tracee->state == TASK_STOPPED && tracee->running_cpu == UINT32_MAX
+        ? 0 : -LINUX_ESRCH;
+}
+
+/** @brief Implement the Linux x86-64 ptrace requests used by debuggers/tracers. */
+int64_t syscall_ptrace(struct task *tracer, uint64_t request, uint64_t pid,
+                       uint64_t address, uint64_t data)
+{
+    if (request == LINUX_PTRACE_TRACEME) {
+        struct task *parent=tracer ? sched_find(tracer->parent_pid) : NULL;
+        if (!tracer || tracer->ptrace_tracer_pid) return -LINUX_EPERM;
+        tracer->ptrace_tracer_pid=parent ? sched_task_tgid(parent) : 0;
+        return tracer->ptrace_tracer_pid ? 0 : -LINUX_EPERM;
+    }
+    if (!tracer || !pid || pid > INT32_MAX) return -LINUX_ESRCH;
+    struct task *tracee=pid_namespace_find_task(tracer->pid_ns, (uint32_t)pid, true);
+    if (!tracee || tracee->kind != TASK_KIND_USER || tracee->state == TASK_EXITED)
+        return -LINUX_ESRCH;
+    if (request == LINUX_PTRACE_ATTACH || request == LINUX_PTRACE_SEIZE) {
+        if (request == LINUX_PTRACE_SEIZE && !ptrace_options_valid(data))
+            return -LINUX_EINVAL;
+        int rc = ptrace_attach(tracer, tracee, request == LINUX_PTRACE_SEIZE);
+        if (!rc && request == LINUX_PTRACE_SEIZE) tracee->ptrace_options = (uint32_t)data;
+        return rc;
+    }
+    if (request == LINUX_PTRACE_INTERRUPT) {
+        if (tracee->ptrace_tracer_pid != sched_task_tgid(tracer)) return -LINUX_ESRCH;
+        if (!tracee->ptrace_seized) return -LINUX_EIO;
+        if (tracee->state == TASK_STOPPED) return -LINUX_EIO;
+        return ptrace_stop(tracee, LINUX_SIGTRAP, false, LINUX_PTRACE_EVENT_STOP) ?
+            0 : -LINUX_ESRCH;
+    }
+    if (request == LINUX_PTRACE_DETACH) {
+        int rc=ptrace_stopped(tracer,tracee);
+        if (rc) return rc;
+        if (data >= KERNEL_SIGNAL_ACTION_MAX) return -LINUX_EIO;
+        tracee->ptrace_tracer_pid=0;
+        tracee->ptrace_options=0;
+        tracee->ptrace_event=0;
+        tracee->ptrace_syscall=false;
+        tracee->ptrace_stop_syscall=false;
+        tracee->ptrace_entry_resume=false;
+        tracee->ptrace_stop_syscall_entry=false;
+        tracee->ptrace_single_step=false;
+        tracee->frame.rflags &= ~(1ULL << 8);
+        tracee->child_event=TASK_CHILD_EVENT_NONE;
+        tracee->stop_signal=0;
+        if (data && sched_signal_user_task(tracee->pid, (int)data)) return -LINUX_EIO;
+        if (tracee->state == TASK_STOPPED && tracee->child_event == TASK_CHILD_EVENT_NONE) {
+            tracee->wake_tick=0;
+            tracee->state=TASK_READY;
+        }
+        sched_request_reschedule_all_online();
+        return 0;
+    }
+    if (request == LINUX_PTRACE_CONT || request == LINUX_PTRACE_SYSCALL ||
+        request == LINUX_PTRACE_SINGLESTEP)
+        return ptrace_resume(tracer,tracee,request,data);
+    int rc=ptrace_stopped(tracer,tracee);
+    if (rc) return rc;
+    switch (request) {
+    case LINUX_PTRACE_PEEKTEXT: case LINUX_PTRACE_PEEKDATA: {
+        uint64_t word;
+        if (user_copy_from_task(tracee,&word,address,sizeof(word))) return -LINUX_EIO;
+        return user_copy_to_task(tracer, data, &word, sizeof(word)) ? -LINUX_EFAULT : 0;
+    }
+    case LINUX_PTRACE_POKETEXT: case LINUX_PTRACE_POKEDATA:
+        return user_ptrace_write_task(tracee,address,&data,sizeof(data)) ? -LINUX_EIO : 0;
+    case LINUX_PTRACE_PEEKUSER:
+        return ptrace_user_word(tracer, tracee, address, data, false);
+    case LINUX_PTRACE_POKEUSER:
+        return ptrace_user_word(tracer, tracee, address, data, true);
+    case LINUX_PTRACE_GETREGS: return ptrace_copy_regs(tracee,data,false);
+    case LINUX_PTRACE_SETREGS: return ptrace_copy_regs(tracee,data,true);
+    case LINUX_PTRACE_GETREGSET: return ptrace_regset(tracee,address,data,false);
+    case LINUX_PTRACE_SETREGSET: return ptrace_regset(tracee,address,data,true);
+    case LINUX_PTRACE_SETOPTIONS: {
+        if (!ptrace_options_valid(data)) return -LINUX_EINVAL;
+        tracee->ptrace_options=(uint32_t)data;
+        return 0;
+    }
+    case LINUX_PTRACE_GETEVENTMSG:
+        return user_copy_to_task(tracer,data,&tracee->ptrace_event_message,
+                                 sizeof(tracee->ptrace_event_message)) ? -LINUX_EFAULT : 0;
+    case LINUX_PTRACE_GETSIGINFO: {
+        struct linux_siginfo info={.signo=(int32_t)(tracee->stop_signal & 0x7fu),
+                                   .code=LINUX_SI_KERNEL};
+        if (tracee->ptrace_event)
+            info.code = (int32_t)((tracee->ptrace_event << 8) | LINUX_SIGTRAP);
+        return user_copy_to_task(tracer,data,&info,sizeof(info)) ? -LINUX_EFAULT : 0;
+    }
+    case LINUX_PTRACE_KILL:
+        return sched_signal_user_process(tracee->pid,LINUX_SIGKILL) ? -LINUX_ESRCH : 0;
+    case LINUX_PTRACE_LISTEN:
+        return -LINUX_EIO;
+    default: return -LINUX_EIO;
+    }
+}

@@ -83,6 +83,7 @@ void signal_fixture_job_control(uint32_t tgid, int signal_number)
     fixture_task->state = TASK_STOPPED;
 }
 void storage_drain_task_io(uint32_t pid) { (void)pid; }
+void storage_pause_task_io(uint32_t pid) { (void)pid; }
 void kernel_wait_queue_remove(struct kernel_wait_queue *queue, struct task *task)
 { (void)queue; (void)task; assert(0); }
 void syscall_record_lock_cancel(struct task *task) { (void)task; }

@@ -2,6 +2,7 @@
  * UID charges outlive credential changes, thread exit and exec leadership changes. */
 #include <reliefnt/signal.h>
 #include <reliefnt/sched.h>
+#include <reliefnt/pid_namespace.h>
 #include <reliefnt/heap.h>
 #include <reliefnt/lock.h>
 #include <reliefnt/usercopy.h>
@@ -337,7 +338,12 @@ int kernel_signal_import_info(struct task *caller, uint64_t pointer, int sig,
  */
 bool kernel_signal_may_send(const struct task *caller, const struct task *target, int sig)
 {
-    return caller && target && (sched_task_tgid(caller) == sched_task_tgid(target) ||
+    if (!caller || !target) return false;
+    if (sig > 0 && (unsigned)sig < KERNEL_SIGNAL_ACTION_MAX &&
+        caller->pid_ns == target->pid_ns &&
+        pid_namespace_tgid_nr(target, caller->pid_ns) == 1 &&
+        sched_task_actions(target)[sig].handler <= 1) return false;
+    return (sched_task_tgid(caller) == sched_task_tgid(target) ||
         task_ns_capable(caller, target->user_ns, CAP_KILL) ||
         caller->uid == target->uid || caller->uid == target->suid ||
         caller->euid == target->uid || caller->euid == target->suid ||
@@ -348,9 +354,11 @@ bool kernel_signal_may_send(const struct task *caller, const struct task *target
 void kernel_signal_translate_user_info(const struct task *sender, const struct task *target,
                                        struct linux_siginfo *info)
 {
-    if (sender->user_ns == target->user_ns) return;
     int code = info->code;
     if (code == LINUX_SI_TIMER || code == -5) return;
+    if (code == LINUX_SI_USER || code == LINUX_SI_TKILL)
+        info->fields.sender.pid = (int32_t)pid_namespace_tgid_nr(sender, target->pid_ns);
+    if (sender->user_ns == target->user_ns) return;
     if (code > 0 && code < LINUX_SI_KERNEL && !(info->signo == 17 && code <= 6)) {
         /* Positive codes through six use fault, syscall or poll payloads.
          * Larger defined fault codes still overlap the sender UID field. */
@@ -387,16 +395,21 @@ int64_t kernel_signal_queueinfo(int32_t tgid, int32_t tid, int sig,
     if (thread && (tgid <= 0 || tid <= 0)) return -LINUX_EINVAL;
     if (!caller) return -LINUX_ESRCH;
     int32_t pid = thread ? tid : tgid;
-    if ((info.code >= 0 || info.code == LINUX_SI_TKILL) && caller->pid != (uint32_t)pid)
+    if ((info.code >= 0 || info.code == LINUX_SI_TKILL) &&
+        pid_namespace_task_nr(caller, caller->pid_ns) != (uint32_t)pid)
         return -LINUX_EPERM;
-    struct task *target = pid > 0 ? sched_find((uint32_t)pid) : NULL;
+    struct task *target = pid > 0 ? pid_namespace_find_task(caller->pid_ns,
+        (uint32_t)pid, thread) : NULL;
+    struct task *group = thread && tgid > 0 ? pid_namespace_find_task(caller->pid_ns,
+        (uint32_t)tgid, false) : target;
     if (!target || target->kind != TASK_KIND_USER ||
-        (thread && sched_task_tgid(target) != (uint32_t)tgid)) return -LINUX_ESRCH;
+        (thread && (!group || sched_task_tgid(target) != sched_task_tgid(group))))
+        return -LINUX_ESRCH;
     if (sig < 0 || sig >= LINUX_NSIG) return -LINUX_EINVAL;
     if (info.code <= 0 && !kernel_signal_may_send(caller, target, sig)) return -LINUX_EPERM;
     if (!sig) return 0;
     kernel_signal_translate_user_info(caller, target, &info);
     if (thread)
         return target->state == TASK_EXITED ? 0 : kernel_signal_queue_task_info(target, sig, &info);
-    return sched_signal_user_process_info((uint32_t)tgid, sig, &info);
+    return sched_signal_user_process_info(sched_task_tgid(target), sig, &info);
 }

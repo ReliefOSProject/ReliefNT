@@ -7,14 +7,20 @@
 
 #define CGROUP_PIDS_MAX 4194304u
 #define CGROUP_PIDS_UNLIMITED UINT64_MAX
-#define CGROUP_PIDS_EPOCH_MAX (UINT32_MAX >> 4)
+#define CGROUP_PIDS_EPOCH_MAX (UINT32_MAX >> 5)
 #define CGROUP_DEVICE 203u
 #define CGROUP_MAGIC 0x63677270u
 
 enum cgroup_file {
     CG_DIR, CG_PROCS, CG_THREADS, CG_CONTROLLERS, CG_SUBTREE, CG_TYPE, CG_EVENTS, CG_STAT,
-    CG_CPU_STAT, CG_PIDS_MAX, CG_PIDS_CURRENT, CG_PIDS_PEAK, CG_PIDS_EVENTS, CG_PIDS_LOCAL, CG_FILE_COUNT,
+    CG_CPU_STAT, CG_CPU_MAX, CG_MEMORY_CURRENT, CG_MEMORY_MAX, CG_MEMORY_EVENTS, CG_MEMORY_EVENTS_LOCAL,
+    CG_PIDS_MAX, CG_PIDS_CURRENT, CG_PIDS_PEAK, CG_PIDS_EVENTS, CG_PIDS_LOCAL, CG_FILE_COUNT,
 };
+
+#define CGROUP_CTL_CPU    0x01u
+#define CGROUP_CTL_MEMORY 0x02u
+#define CGROUP_CTL_PIDS   0x04u
+#define CGROUP_CTL_ALL (CGROUP_CTL_CPU | CGROUP_CTL_MEMORY | CGROUP_CTL_PIDS)
 
 struct cgroup_control_metadata;
 struct fs_access_cred;
@@ -26,9 +32,17 @@ struct cgroup {
     struct cgroup *parent, *children, *sibling, *index_next, *work_next;
     uint64_t refs, live, charged, limit, peak, events, local_events;
     uint64_t cpu_user_usec, cpu_system_usec;
-    uint32_t id, pids_epoch, descendants, dying;
-    uint16_t path_length, depth, pending;
-    bool linked, subtree_pids, queued;
+    uint64_t cpu_quota_usec, cpu_period_usec, cpu_window_usec, cpu_period_start_usec;
+    uint64_t cpu_nr_periods, cpu_nr_throttled, cpu_throttled_usec, cpu_throttle_start_usec;
+    uint64_t memory_max_bytes, memory_peak_bytes, memory_reserved_bytes;
+    uint64_t memory_max_events, memory_oom_events;
+    uint64_t memory_oom_kill_events, memory_local_max_events, memory_local_oom_events;
+    uint64_t memory_local_oom_kill_events;
+    uint32_t id, pids_epoch, cpu_epoch, memory_epoch, descendants, dying;
+    uint16_t path_length, depth;
+    uint32_t pending;
+    uint8_t subtree_control;
+    bool linked, cpu_throttled, queued;
     struct reliefos_permissions mode;
     struct cgroup_control_metadata *metadata;
     uint32_t control_uid, control_gid, pids_uid, pids_gid;
@@ -51,6 +65,12 @@ void cgroup_get_locked(struct cgroup *group);
 void cgroup_put_locked(struct cgroup *group);
 /** @brief Test controller availability while holding scheduler_lock. */
 bool cgroup_pids_enabled(const struct cgroup *group);
+/** @brief Test whether the CPU controller is available at this group. */
+bool cgroup_cpu_enabled(const struct cgroup *group);
+/** @brief Test whether the memory controller is available at this group. */
+bool cgroup_memory_enabled(const struct cgroup *group);
+uint64_t cgroup_memory_current_locked(const struct cgroup *group);
+void cgroup_cpu_period_sync_locked(struct cgroup *group, uint64_t now_usec);
 /** @brief Switch child controller visibility atomically with fork admission.
  * @param group Borrowed live group under scheduler_lock.
  * @param enabled Whether to enable pids in its children.
@@ -58,7 +78,8 @@ bool cgroup_pids_enabled(const struct cgroup *group);
  * @param gid Filesystem GID assigned to newly published pids controls.
  * @return Zero or negative errno without a partial controller change.
  */
-int cgroup_set_subtree_locked(struct cgroup *group, bool enabled, uint32_t uid, uint32_t gid);
+int cgroup_set_subtree_locked(struct cgroup *group, uint32_t enable, uint32_t disable,
+                              uint32_t uid, uint32_t gid);
 /** @brief Check write DAC on the common ancestor's actual cgroup.procs inode.
  * @param group Live ancestor held by the hierarchy under execution ownership.
  * @param cred Borrowed opener credentials (current credentials for path I/O).

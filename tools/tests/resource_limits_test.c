@@ -14,6 +14,9 @@ int kernel_signal_queue_task(struct task *task, int signal_number)
 { assert(task == &caller && signal_number == 25); ++file_signals; return 0; }
 struct task *sched_current_task(void) { return &caller; }
 struct task *sched_find(uint32_t pid) { return pid == 7 ? &target : NULL; }
+struct task *pid_namespace_find_task(const struct pid_namespace *ns, uint32_t pid,
+                                     bool include_threads)
+{ (void)ns; (void)include_threads; return sched_find(pid); }
 bool user_range_ok(uint64_t address, uint64_t length)
 { return address >= 4096 && address + length >= address; }
 bool user_range_writable(uint64_t address, uint64_t length)

@@ -3,17 +3,22 @@
 #include <reliefnt/deferred.h>
 #include <reliefnt/heap.h>
 #include <reliefnt/mount.h>
+#include <reliefnt/paging.h>
+#include <reliefnt/pid_namespace.h>
 #include <reliefnt/proc_stats.h>
 #include <reliefnt/sched.h>
 #include <reliefnt/text_stream.h>
 #include <reliefnt/time.h>
 #include <linux/errno.h>
+#include <linux/signal.h>
 
 #define CGROUP_INDEX_BUCKETS 256u
 #define CGROUP_FILE_BIT(file) (1u << (file))
 #define CGROUP_PIDS_EVENT_BITS (CGROUP_FILE_BIT(CG_PIDS_EVENTS) | CGROUP_FILE_BIT(CG_PIDS_LOCAL))
 
-struct cgroup cgroup_root = {.id=1,.refs=1,.linked=true,.mode={0755,0,0}};
+struct cgroup cgroup_root = {.id=1,.refs=1,.linked=true,.mode={0755,0,0},
+    .cpu_quota_usec=CGROUP_PIDS_UNLIMITED,.cpu_period_usec=100000,
+    .memory_max_bytes=CGROUP_PIDS_UNLIMITED};
 static struct cgroup *index[CGROUP_INDEX_BUCKETS];
 static uint32_t last_id = 1;
 static struct cgroup *work_head, **work_tail = &work_head;
@@ -29,7 +34,7 @@ struct cgroup *cgroup_find(uint32_t id)
 }
 
 /** @brief Coalesce a group's work without allocation or a scheduler wakeup. */
-static void queue_locked(struct cgroup *g, uint16_t bits)
+static void queue_locked(struct cgroup *g, uint32_t bits)
 {
     g->pending |= bits;
     if (g->queued) return;
@@ -71,6 +76,8 @@ int cgroup_mkdir(struct cgroup *parent, const char *name, const struct reliefos_
     struct cgroup *g = kernel_malloc(sizeof(*g) + n + 1);
     if (!g) return -ENOMEM;
     *g = (struct cgroup){.parent=parent,.refs=1,.linked=true,.limit=CGROUP_PIDS_UNLIMITED,
+        .cpu_quota_usec=CGROUP_PIDS_UNLIMITED,.cpu_period_usec=100000,
+        .memory_max_bytes=CGROUP_PIDS_UNLIMITED,
         .mode={mode->mode & 07777u,mode->uid,mode->gid},.id=++last_id,
         .control_uid=mode->uid,.control_gid=mode->gid,.pids_uid=mode->uid,.pids_gid=mode->gid,
         .path_length=(uint16_t)(parent->path_length+1+n),.depth=(uint16_t)(parent->depth+1)};
@@ -111,30 +118,234 @@ int cgroup_rmdir(struct cgroup *g)
 
 /** @brief Return whether pids files and enforcement are enabled at this group. */
 bool cgroup_pids_enabled(const struct cgroup *g)
-{ return g->parent && g->parent->subtree_pids; }
+{ return g->parent && (g->parent->subtree_control & CGROUP_CTL_PIDS); }
+
+bool cgroup_cpu_enabled(const struct cgroup *g)
+{ return g == &cgroup_root || (g->parent && (g->parent->subtree_control & CGROUP_CTL_CPU)); }
+
+bool cgroup_memory_enabled(const struct cgroup *g)
+{ return g == &cgroup_root || (g->parent && (g->parent->subtree_control & CGROUP_CTL_MEMORY)); }
 
 /** @copydoc cgroup_set_subtree_locked */
-int cgroup_set_subtree_locked(struct cgroup *g, bool enabled, uint32_t uid, uint32_t gid)
+int cgroup_set_subtree_locked(struct cgroup *g, uint32_t enable, uint32_t disable,
+                              uint32_t uid, uint32_t gid)
 {
-    if (g->subtree_pids == enabled) return 0;
-    if (enabled && g->parent && !cgroup_pids_enabled(g)) return -ENOENT;
-    if (enabled && g->pids_epoch == CGROUP_PIDS_EPOCH_MAX) return -ENOSPC;
-    if (!enabled)
-        for (struct cgroup *child = g->children; child; child = child->sibling)
-            if (child->subtree_pids) return -EBUSY;
+    if ((enable | disable) & ~CGROUP_CTL_ALL || (enable & disable)) return -EINVAL;
+    uint32_t changed = ((~g->subtree_control) & enable & CGROUP_CTL_ALL) |
+        (g->subtree_control & disable);
+    if (!changed) return 0;
+    if (enable && g != &cgroup_root && g->live) return -EBUSY;
+    if (g->parent && (enable & ~g->parent->subtree_control)) return -ENOENT;
+    for (struct cgroup *child = g->children; child; child = child->sibling)
+        if (child->subtree_control & disable) return -EBUSY;
+    if (((changed & CGROUP_CTL_PIDS) && g->pids_epoch == CGROUP_PIDS_EPOCH_MAX) ||
+        ((changed & CGROUP_CTL_CPU) && g->cpu_epoch == CGROUP_PIDS_EPOCH_MAX) ||
+        ((changed & CGROUP_CTL_MEMORY) && g->memory_epoch == CGROUP_PIDS_EPOCH_MAX)) return -ENOSPC;
     for (struct cgroup *child = g->children; child; child = child->sibling) {
-        child->pending &= ~CGROUP_PIDS_EVENT_BITS;
-        child->limit = CGROUP_PIDS_UNLIMITED;
-        child->events = child->local_events = 0;
-        child->peak = child->charged;
-        if (enabled) {
-            child->pids_uid = uid;
-            child->pids_gid = gid;
+        if (changed & CGROUP_CTL_PIDS) {
+            child->pending &= ~CGROUP_PIDS_EVENT_BITS;
+            child->limit = CGROUP_PIDS_UNLIMITED;
+            child->events = child->local_events = 0;
+            child->peak = child->charged;
+            ++child->pids_epoch;
+            if (enable & CGROUP_CTL_PIDS) {
+                child->pids_uid = uid;
+                child->pids_gid = gid;
+            }
+        }
+        if (changed & CGROUP_CTL_CPU) {
+            ++child->cpu_epoch;
+            child->cpu_quota_usec = CGROUP_PIDS_UNLIMITED;
+            child->cpu_period_usec = 100000;
+            child->cpu_window_usec = 0;
+            child->cpu_period_start_usec = time_uptime_us();
+            child->cpu_throttled = false;
+            if (enable & CGROUP_CTL_CPU) {
+                child->pids_uid = uid;
+                child->pids_gid = gid;
+            }
+        }
+        if (changed & CGROUP_CTL_MEMORY) {
+            ++child->memory_epoch;
+            child->memory_max_bytes = CGROUP_PIDS_UNLIMITED;
+            child->memory_peak_bytes = 0;
+            child->memory_reserved_bytes = 0;
+            child->memory_max_events = child->memory_oom_events = 0;
+            child->memory_oom_kill_events = 0;
+            child->memory_local_max_events = child->memory_local_oom_events = 0;
+            child->memory_local_oom_kill_events = 0;
+            if (enable & CGROUP_CTL_MEMORY) {
+                child->pids_uid = uid;
+                child->pids_gid = gid;
+            }
         }
     }
-    if (enabled) ++g->pids_epoch;
-    g->subtree_pids = enabled;
+    g->subtree_control = (g->subtree_control | enable) & ~disable;
     return 0;
+}
+
+/** @brief Advance one quota window and finish any completed throttle interval.
+ * Caller holds scheduler_lock. The wall-clock period is shared by all tasks
+ * and CPUs in this cgroup, as required by cpu.max bandwidth accounting.
+ */
+void cgroup_cpu_period_sync_locked(struct cgroup *g, uint64_t now)
+{
+    if (!g->cpu_period_start_usec) {
+        g->cpu_period_start_usec = now ? now : 1;
+        return;
+    }
+    if (now < g->cpu_period_start_usec || now - g->cpu_period_start_usec < g->cpu_period_usec) return;
+    uint64_t periods = (now - g->cpu_period_start_usec) / g->cpu_period_usec;
+    uint64_t boundary = g->cpu_period_start_usec + periods * g->cpu_period_usec;
+    if (g->cpu_throttled && boundary > g->cpu_throttle_start_usec) {
+        uint64_t duration = boundary - g->cpu_throttle_start_usec;
+        g->cpu_throttled_usec = duration > UINT64_MAX - g->cpu_throttled_usec ?
+            UINT64_MAX : g->cpu_throttled_usec + duration;
+    }
+    g->cpu_nr_periods = periods > UINT64_MAX - g->cpu_nr_periods ?
+        UINT64_MAX : g->cpu_nr_periods + periods;
+    g->cpu_period_start_usec = boundary;
+    g->cpu_window_usec = 0;
+    g->cpu_throttled = false;
+}
+
+/** @brief Enforce every enabled ancestor's cpu.max before a fair task runs. */
+bool cgroup2_cpu_allowed(const struct task *task)
+{
+    uint64_t now = time_uptime_us();
+    for (struct cgroup *g = task && task->cgroup ? task->cgroup : &cgroup_root; g; g = g->parent) {
+        if (!cgroup_cpu_enabled(g)) continue;
+        cgroup_cpu_period_sync_locked(g, now);
+        if (g->cpu_quota_usec == CGROUP_PIDS_UNLIMITED || g->cpu_window_usec < g->cpu_quota_usec)
+            continue;
+        if (!g->cpu_throttled) {
+            g->cpu_throttled = true;
+            g->cpu_throttle_start_usec = now;
+            if (g->cpu_nr_throttled != UINT64_MAX) ++g->cpu_nr_throttled;
+        }
+        return false;
+    }
+    return true;
+}
+
+/** @brief Test whether a task still belongs to a group's memory subtree. */
+static bool memory_group_contains_task(const struct cgroup *group, const struct task *task)
+{
+    struct cgroup *member = task->cgroup ? task->cgroup : &cgroup_root;
+    for (const struct cgroup *ancestor = member; ancestor; ancestor = ancestor->parent)
+        if (ancestor == group) return true;
+    return false;
+}
+
+/** @brief Sum unique live process address spaces below a group.
+ * Caller holds scheduler_lock. The charge is based on resident user pages,
+ * excluding shared threads and borrowed device mappings.
+ */
+uint64_t cgroup_memory_current_locked(const struct cgroup *group)
+{
+    uint64_t bytes = 0;
+    for (uint32_t i = 0;; ++i) {
+        const struct task *task = sched_task_at(i);
+        if (!task) break;
+        if (!task->pid || task->kind != TASK_KIND_USER ||
+            (task->flags & (TASK_FLAG_LAUNCH_PREPARING | TASK_FLAG_RESOURCES_RELEASED)) ||
+            (task->state == TASK_EXITED && task->running_cpu == UINT32_MAX) ||
+            !memory_group_contains_task(group, task)) continue;
+        uint32_t tgid = sched_task_tgid(task);
+        if (task->pid != tgid) {
+            const struct task *leader = sched_find(tgid);
+            if (leader && !(leader->flags & (TASK_FLAG_LAUNCH_PREPARING | TASK_FLAG_RESOURCES_RELEASED)) &&
+                (leader->state != TASK_EXITED || leader->running_cpu != UINT32_MAX) &&
+                memory_group_contains_task(group, leader)) continue;
+            bool earlier_thread = false;
+            for (uint32_t j = 0; j < i; ++j) {
+                const struct task *prior = sched_task_at(j);
+                if (prior && prior->pid && prior->kind == TASK_KIND_USER &&
+                    sched_task_tgid(prior) == tgid &&
+                    !(prior->flags & (TASK_FLAG_LAUNCH_PREPARING | TASK_FLAG_RESOURCES_RELEASED)) &&
+                    (prior->state != TASK_EXITED || prior->running_cpu != UINT32_MAX) &&
+                    memory_group_contains_task(group, prior)) {
+                    earlier_thread = true;
+                    break;
+                }
+            }
+            if (earlier_thread) continue;
+        }
+        uint64_t kib = address_space_user_resident_kib(sched_task_as(task));
+        uint64_t resident = kib > UINT64_MAX / 1024 ? UINT64_MAX : kib * 1024;
+        bytes = resident > UINT64_MAX - bytes ? UINT64_MAX : bytes + resident;
+    }
+    if (bytes > group->memory_peak_bytes) ((struct cgroup *)group)->memory_peak_bytes = bytes;
+    return bytes;
+}
+
+/** @brief Reject an over-limit user page and terminate the allocating process. */
+int cgroup2_memory_fault_reserve(struct task *task, struct cgroup **reservation)
+{
+    if (reservation) *reservation = NULL;
+    if (!task || !reservation) return 0;
+    bool denied = false;
+    uint32_t tgid = sched_task_tgid(task);
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    struct cgroup *member = task->cgroup ? task->cgroup : &cgroup_root;
+    for (struct cgroup *group = member; group; group = group->parent) {
+        if (!cgroup_memory_enabled(group) || group->memory_max_bytes == CGROUP_PIDS_UNLIMITED)
+            continue;
+        uint64_t current = cgroup_memory_current_locked(group);
+        if (current <= group->memory_max_bytes && group->memory_reserved_bytes <= group->memory_max_bytes - current &&
+            4096 <= group->memory_max_bytes - current - group->memory_reserved_bytes)
+            continue;
+        denied = true;
+        if (group->memory_max_events != UINT64_MAX) ++group->memory_max_events;
+        if (group->memory_oom_events != UINT64_MAX) ++group->memory_oom_events;
+        if (group->memory_local_max_events != UINT64_MAX) ++group->memory_local_max_events;
+        if (group->memory_local_oom_events != UINT64_MAX) ++group->memory_local_oom_events;
+        queue_locked(group, CGROUP_FILE_BIT(CG_MEMORY_EVENTS) |
+            CGROUP_FILE_BIT(CG_MEMORY_EVENTS_LOCAL));
+    }
+    if (!denied) {
+        for (struct cgroup *group = member; group; group = group->parent) {
+            if (group->memory_reserved_bytes > UINT64_MAX - 4096) {
+                denied = true;
+                break;
+            }
+        }
+    }
+    if (!denied) {
+        for (struct cgroup *group = member; group; group = group->parent)
+            group->memory_reserved_bytes += 4096;
+        cgroup_get_locked(member);
+        *reservation = member;
+    } else {
+        for (struct cgroup *group = member; group; group = group->parent) {
+            if (!cgroup_memory_enabled(group) || group->memory_max_bytes == CGROUP_PIDS_UNLIMITED)
+                continue;
+            if (group->memory_oom_kill_events != UINT64_MAX) ++group->memory_oom_kill_events;
+            if (group->memory_local_oom_kill_events != UINT64_MAX) ++group->memory_local_oom_kill_events;
+        }
+    }
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    if (denied) {
+        (void)sched_signal_user_process(tgid, LINUX_SIGKILL);
+        cgroup2_kick();
+        return -ENOMEM;
+    }
+    return 0;
+}
+
+void cgroup2_memory_fault_complete(struct cgroup *reservation)
+{
+    if (!reservation) return;
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    for (struct cgroup *group = reservation; group; group = group->parent) {
+        group->memory_reserved_bytes = group->memory_reserved_bytes >= 4096 ?
+            group->memory_reserved_bytes - 4096 : 0;
+    }
+    cgroup_put_locked(reservation);
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    cgroup2_kick();
 }
 
 /** @brief Apply signed task/population deltas below (but not including) stop.
@@ -181,9 +392,15 @@ void cgroup2_account_cpu(const struct task *task, uint64_t ticks, bool kernel)
 {
     const uint64_t usec_per_tick = 1000000ULL / RELIEFNT_TICK_HZ;
     uint64_t usec = ticks > UINT64_MAX / usec_per_tick ? UINT64_MAX : ticks * usec_per_tick;
+    uint64_t now = time_uptime_us();
     for (struct cgroup *g = task->cgroup ? task->cgroup : &cgroup_root; g; g = g->parent) {
         uint64_t *counter = kernel ? &g->cpu_system_usec : &g->cpu_user_usec;
         *counter = usec > UINT64_MAX - *counter ? UINT64_MAX : *counter + usec;
+        if (cgroup_cpu_enabled(g)) {
+            cgroup_cpu_period_sync_locked(g, now);
+            g->cpu_window_usec = usec > UINT64_MAX - g->cpu_window_usec ?
+                UINT64_MAX : g->cpu_window_usec + usec;
+        }
     }
 }
 
@@ -231,7 +448,8 @@ static struct cgroup *common_ancestor(struct cgroup *a, struct cgroup *b)
 int cgroup_move_locked(struct cgroup *destination, uint32_t pid, const struct fs_access_cred *cred)
 {
     if (!destination->linked) return -ENODEV;
-    struct task *target = pid ? sched_find(pid) : sched_current_task();
+    struct task *caller = sched_current_task();
+    struct task *target = pid ? (caller ? pid_namespace_find_task(caller->pid_ns, pid, true) : NULL) : caller;
     if (!target || !target->pid || target->kind != TASK_KIND_USER) return -ESRCH;
     uint32_t tgid = sched_task_tgid(target);
     if (!cgroup_live_task(target) && target->pid != tgid) return -ESRCH;
@@ -312,9 +530,8 @@ void cgroup2_service(unsigned budget)
         }
         g->work_next = NULL;
         g->queued = false;
-        uint16_t pending = g->linked ? g->pending : 0;
+        uint32_t pending = g->linked ? g->pending : 0;
         g->pending = 0;
-        uint32_t epoch = g->parent ? g->parent->pids_epoch : 0;
         bool free_group = g->refs == 0;
         if (free_group) retire_locked(g);
         uint32_t id = g->id;
@@ -324,6 +541,8 @@ void cgroup2_service(unsigned budget)
         const struct cgroup key = {.id=id};
         for (enum cgroup_file file = CG_EVENTS; pending && file < CG_FILE_COUNT; ++file) {
             if (!(pending & CGROUP_FILE_BIT(file))) continue;
+            uint32_t epoch = file == CG_CPU_MAX ? g->cpu_epoch :
+                file >= CG_MEMORY_CURRENT && file <= CG_MEMORY_EVENTS_LOCAL ? g->memory_epoch : g->pids_epoch;
             struct storage_node node = cgroup_node(&key, file, epoch);
             cgroup_notify(&node, false);
         }

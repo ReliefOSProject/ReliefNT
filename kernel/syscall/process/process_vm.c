@@ -6,6 +6,7 @@
 #include <reliefnt/mm.h>
 #include <reliefnt/page_cache.h>
 #include <reliefnt/heap.h>
+#include <reliefnt/pid_namespace.h>
 #include <reliefnt/swap.h>
 #include <linux/capability.h>
 #include <linux/errno.h>
@@ -268,7 +269,8 @@ int64_t syscall_process_vm(int32_t pid,uint64_t local_pointer,uint64_t local_cou
         held_pages=kernel_malloc(capacity*sizeof(*held_pages));
         if(!held_pages){held_pages=stack_pages;result=-LINUX_ENOMEM;goto done;}
     }
-    struct task *target=state->target_identity?sched_task_identity_task(state->target_identity):sched_find((uint32_t)pid);
+    struct task *target=state->target_identity?sched_task_identity_task(state->target_identity):
+        caller ? pid_namespace_find_task(caller->pid_ns, (uint32_t)pid, true) : NULL;
     result=-LINUX_ESRCH;
     if(!caller || !target || target->kind!=TASK_KIND_USER || target->state==TASK_EXITED || !sched_task_as(target)->cr3)goto done;
     if(state->target_identity && (sched_task_as(target)->cr3!=state->target_root ||
@@ -472,7 +474,8 @@ int64_t syscall_process_vm(int32_t pid, uint64_t local_pointer, uint64_t local_c
         pages = kernel_malloc(capacity * sizeof(*pages));
         if (!pages) { result = -LINUX_ENOMEM; goto done; }
     }
-    struct task *caller = sched_current_task(), *target = sched_find((uint32_t)pid);
+    struct task *caller = sched_current_task(), *target = caller ?
+        pid_namespace_find_task(caller->pid_ns, (uint32_t)pid, true) : NULL;
     result = -LINUX_ESRCH;
     if (!caller || !target || target->kind != TASK_KIND_USER || target->state == TASK_EXITED ||
         !sched_task_as(target)->cr3) goto free_pages;

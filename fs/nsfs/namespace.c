@@ -4,6 +4,7 @@
 #include <reliefnt/user_namespace.h>
 #include <reliefnt/uts.h>
 #include <reliefnt/net_namespace.h>
+#include <reliefnt/pid_namespace.h>
 #include <linux/sched.h>
 #include <linux/stat.h>
 #include <linux/statfs.h>
@@ -22,10 +23,12 @@ struct nsfs_context {
         struct user_namespace *user;
         struct uts_namespace *uts;
         struct net_namespace *net;
+        struct pid_namespace *pid;
     } ns;
 };
 
-static uint64_t next_inode = 1, initial_user_inode, initial_uts_inode, initial_net_inode;
+static uint64_t next_inode = 1, initial_user_inode, initial_uts_inode, initial_net_inode,
+    initial_pid_inode;
 
 static const struct vfs_backend_ops nsfs_ops;
 
@@ -47,7 +50,7 @@ static bool nsfs_inode(const struct nsfs_context *context, const struct storage_
 }
 
 /** @brief Render a typed namespace identity without allocating a path.
- * @param type CLONE_NEWNS, CLONE_NEWUSER, CLONE_NEWUTS or CLONE_NEWNET.
+ * @param type Namespace clone flag.
  * @param inode Assigned identity.
  * @param buffer Required output. @param capacity Maximum bytes, without NUL.
  * @return Copied byte count or -EOVERFLOW for an exhausted identity allocator.
@@ -61,6 +64,7 @@ static int nsfs_label(uint32_t type, uint64_t inode, char *buffer, size_t capaci
     if (type == CLONE_NEWUSER) prefix = "user:[";
     if (type == CLONE_NEWUTS) prefix = "uts:[";
     if (type == CLONE_NEWNET) prefix = "net:[";
+    if (type == CLONE_NEWPID) prefix = "pid:[";
     text_string(&text, prefix);
     text_unsigned(&text, inode);
     text_string(&text, "]");
@@ -93,6 +97,12 @@ int nsfs_net_readlink(struct net_namespace *ns, char *buffer, size_t capacity)
 {
     return nsfs_label(CLONE_NEWNET,
         nsfs_identity(ns ? &ns->nsfs_inode : &initial_net_inode), buffer, capacity);
+}
+
+int nsfs_pid_readlink(struct pid_namespace *ns, char *buffer, size_t capacity)
+{
+    return nsfs_label(CLONE_NEWPID,
+        nsfs_identity(ns ? &ns->nsfs_inode : &initial_pid_inode), buffer, capacity);
 }
 
 /** @brief A detached namespace backend has no named children. */
@@ -133,6 +143,7 @@ static void nsfs_destroy(void *context)
     if (capture->type == CLONE_NEWUSER) user_namespace_put(capture->ns.user);
     else if (capture->type == CLONE_NEWUTS) uts_namespace_put(capture->ns.uts);
     else if (capture->type == CLONE_NEWNET) net_namespace_put(capture->ns.net);
+    else if (capture->type == CLONE_NEWPID) pid_namespace_put(capture->ns.pid);
     else vfs_namespace_put(capture->ns.mount);
     kernel_free(capture);
 }
@@ -216,6 +227,7 @@ static int nsfs_create_handle(const struct nsfs_context *value, struct vfs_path 
     if (context->type == CLONE_NEWUSER) user_namespace_get(context->ns.user);
     else if (context->type == CLONE_NEWUTS) uts_namespace_get(context->ns.uts);
     else if (context->type == CLONE_NEWNET) net_namespace_get(context->ns.net);
+    else if (context->type == CLONE_NEWPID) pid_namespace_get(context->ns.pid);
     else vfs_namespace_get(context->ns.mount);
     struct storage_node root = {.type = RELIEFOS_FS_TYPE_DIR};
     struct storage_node node = {.type = RELIEFOS_FS_TYPE_FILE,
@@ -260,6 +272,13 @@ int nsfs_create_net_path(struct net_namespace *ns, struct vfs_path *out)
 {
     const struct nsfs_context value = {.type = CLONE_NEWNET,
         .inode = nsfs_identity(ns ? &ns->nsfs_inode : &initial_net_inode), .ns.net = ns};
+    return nsfs_create_handle(&value, out);
+}
+
+int nsfs_create_pid_path(struct pid_namespace *ns, struct vfs_path *out)
+{
+    const struct nsfs_context value = {.type = CLONE_NEWPID,
+        .inode = nsfs_identity(ns ? &ns->nsfs_inode : &initial_pid_inode), .ns.pid = ns};
     return nsfs_create_handle(&value, out);
 }
 
@@ -309,6 +328,15 @@ bool nsfs_path_net_namespace(const struct vfs_path *path, struct net_namespace *
     *out = NULL;
     if (!context || context->type != CLONE_NEWNET) return false;
     *out = context->ns.net;
+    return true;
+}
+
+bool nsfs_path_pid_namespace(const struct vfs_path *path, struct pid_namespace **out)
+{
+    struct nsfs_context *context = nsfs_path_context(path);
+    *out = NULL;
+    if (!context || context->type != CLONE_NEWPID) return false;
+    *out = context->ns.pid;
     return true;
 }
 

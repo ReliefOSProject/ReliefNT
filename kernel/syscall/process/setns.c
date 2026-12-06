@@ -3,14 +3,15 @@
 #include <reliefnt/nsfs.h>
 #include <reliefnt/uts.h>
 #include <reliefnt/net_namespace.h>
+#include <reliefnt/pid_namespace.h>
 #include <linux/capability.h>
 #include <linux/errno.h>
 #include <linux/sched.h>
 
-/** @brief Join a mount, user, UTS or network scope through an authentic namespace FD.
+/** @brief Join a mount, user, UTS, network or PID scope through an authentic namespace FD.
  * @param task Live caller; execution ownership keeps its FD table stable.
  * @param fd Descriptor number (not O_PATH or a pidfd).
- * @param type Zero or the matching CLONE_NEWNS/NEWUSER/NEWUTS/NEWNET flag.
+ * @param type Zero or the matching namespace clone flag.
  * @return Zero or a negative descriptor, capability or namespace error.
  * Mount graph entry requires current-scope CAP_SYS_ADMIN and CAP_SYS_CHROOT,
  * plus CAP_SYS_ADMIN in the target graph's owning user scope.
@@ -46,6 +47,13 @@ int64_t syscall_setns(struct task *task, int32_t fd, uint32_t type)
         task->net_ns = net_namespace_get(net);
         net_namespace_put(old);
         return 0;
+    }
+    struct pid_namespace *pid_ns = NULL;
+    if (nsfs_path_pid_namespace(&file->path_ref, &pid_ns)) {
+        if (!pid_ns) return -LINUX_EINVAL;
+        if (!task_ns_capable(task, task->user_ns, CAP_SYS_ADMIN) ||
+            !task_ns_capable(task, pid_ns->owner, CAP_SYS_ADMIN)) return -LINUX_EPERM;
+        return sched_task_pid_namespace_join(task, pid_ns);
     }
     struct vfs_namespace *ns = nsfs_path_namespace(&file->path_ref);
     if (!ns) return -LINUX_EINVAL;

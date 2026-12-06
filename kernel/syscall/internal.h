@@ -1784,6 +1784,11 @@ struct task *syscall_dispatch_frame(struct trap_frame *frame);
  */
 int64_t syscall_dispatch_regs(struct task *task, uint64_t number, uint64_t a0, uint64_t a1,
                               uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5);
+int64_t syscall_ptrace(struct task *tracer, uint64_t request, uint64_t pid,
+                       uint64_t address, uint64_t data);
+bool ptrace_syscall_enter(struct task *task, struct trap_frame *frame);
+bool ptrace_syscall_exit(struct task *task);
+bool ptrace_trap(struct task *task, struct trap_frame *frame);
 
 /** @brief Enumerate one directory using the selected native Linux record ABI.
  * @param task Current execution-owned task with dispatcher-pinned directory OFD.

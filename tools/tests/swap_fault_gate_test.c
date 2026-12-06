@@ -20,6 +20,9 @@ static bool gate_contended;
 static unsigned gate_sleeps;
 
 #ifndef PRESSURE_REAL_FIXTURE
+int kernel_signal_fatal_pending(const struct task *task)
+{ (void)task; return 0; }
+
 /* The storage-contention control models one wait with the dispatcher unlocked. */
 int memory_fault_storage_wait(struct task *task, uint64_t observed)
 {

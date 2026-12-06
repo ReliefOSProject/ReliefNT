@@ -1,4 +1,5 @@
 #include "internal.h"
+#include <reliefnt/cgroup.h>
 #include <reliefnt/power.h>
 
 static struct task *fair_task(struct eevdf_entity *entity);
@@ -61,6 +62,7 @@ static bool fair_runnable(const struct task *task)
     return task->kind == TASK_KIND_USER &&
         !(task->flags & TASK_FLAG_LAUNCH_PREPARING) &&
         (task->state == TASK_READY || task->state == TASK_RUNNING) &&
+        (!cgroup2_cpu_allowed || cgroup2_cpu_allowed(task)) &&
         (!task->vfork_child || kernel_signal_fatal_pending(task)) &&
         (task->entry || (task->image && task->image_len) || (task->flags & TASK_FLAG_PENDING_LOAD)) &&
         task->stack_top && sched_task_as(task)->cr3;

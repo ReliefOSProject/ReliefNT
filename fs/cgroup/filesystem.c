@@ -5,13 +5,15 @@
 #include <reliefnt/mount.h>
 #include <reliefnt/permissions.h>
 #include <reliefnt/proc_stats.h>
+#include <reliefnt/pid_namespace.h>
 #include <reliefnt/sched.h>
 #include <reliefnt/text_stream.h>
+#include <reliefnt/time.h>
 #include <linux/errno.h>
 #include <linux/fcntl.h>
 #include <linux/statfs.h>
 
-#define CGROUP_FILE_SHIFT 4u
+#define CGROUP_FILE_SHIFT 5u
 #define CGROUP_COMMAND_MAX 4095u
 _Static_assert(CG_FILE_COUNT <= (1u << CGROUP_FILE_SHIFT), "cgroup inode file bits");
 
@@ -35,17 +37,38 @@ static const struct cgroup_control {
     [CG_CONTROLLERS] = {"cgroup.controllers", false}, [CG_SUBTREE] = {"cgroup.subtree_control", true},
     [CG_TYPE] = {"cgroup.type", false}, [CG_EVENTS] = {"cgroup.events", false},
     [CG_STAT] = {"cgroup.stat", false}, [CG_CPU_STAT] = {"cpu.stat", false},
+    [CG_CPU_MAX] = {"cpu.max", true},
+    [CG_MEMORY_CURRENT] = {"memory.current", false}, [CG_MEMORY_MAX] = {"memory.max", true},
+    [CG_MEMORY_EVENTS] = {"memory.events", false},
+    [CG_MEMORY_EVENTS_LOCAL] = {"memory.events.local", false},
     [CG_PIDS_MAX] = {"pids.max", true},
     [CG_PIDS_CURRENT] = {"pids.current", false}, [CG_PIDS_PEAK] = {"pids.peak", false},
     [CG_PIDS_EVENTS] = {"pids.events", false}, [CG_PIDS_LOCAL] = {"pids.events.local", false},
 };
+
+static uint32_t control_epoch(const struct cgroup *group, enum cgroup_file file)
+{
+    if (file == CG_CPU_MAX) return group->cpu_epoch;
+    if (file >= CG_MEMORY_CURRENT && file <= CG_MEMORY_EVENTS_LOCAL) return group->memory_epoch;
+    if (file >= CG_PIDS_MAX) return group->pids_epoch;
+    return 0;
+}
+
+static uint32_t file_controller(enum cgroup_file file)
+{
+    if (file == CG_CPU_MAX) return CGROUP_CTL_CPU;
+    if (file >= CG_MEMORY_CURRENT && file <= CG_MEMORY_EVENTS_LOCAL) return CGROUP_CTL_MEMORY;
+    if (file >= CG_PIDS_MAX) return CGROUP_CTL_PIDS;
+    return 0;
+}
 
 /** @brief Encode group, file and controller incarnation into a stable inode key. */
 struct storage_node cgroup_node(const struct cgroup *g, enum cgroup_file file, uint32_t epoch)
 {
     return (struct storage_node){.type = file == CG_DIR ? RELIEFOS_FS_TYPE_DIR : RELIEFOS_FS_TYPE_FILE,
         .flags = STORAGE_NODE_FLAG_CGROUP, .first_cluster = g->id,
-        .entry_id = ((uint64_t)g->id << 32) | (file >= CG_PIDS_MAX ? epoch << CGROUP_FILE_SHIFT : 0) | file};
+        .entry_id = ((uint64_t)g->id << 32) |
+            (file_controller(file) ? (uint64_t)epoch << CGROUP_FILE_SHIFT : 0) | file};
 }
 
 /** @brief Publish an event on the shared hierarchy, or retire an unlinked inode's watch. */
@@ -64,7 +87,10 @@ static enum cgroup_file node_file(const struct storage_node *node)
 static bool file_visible(const struct cgroup *g, enum cgroup_file file)
 {
     if (!g->linked || file >= CG_FILE_COUNT) return false;
-    if (file >= CG_PIDS_MAX) return cgroup_pids_enabled(g);
+    uint32_t controller = file_controller(file);
+    if (controller == CGROUP_CTL_CPU) return cgroup_cpu_enabled(g);
+    if (controller == CGROUP_CTL_MEMORY) return cgroup_memory_enabled(g);
+    if (controller == CGROUP_CTL_PIDS) return cgroup_pids_enabled(g);
     return g->parent || (file != CG_TYPE && file != CG_EVENTS);
 }
 
@@ -73,7 +99,7 @@ static bool node_live(const struct cgroup *g, const struct storage_node *node)
 {
     enum cgroup_file file = node_file(node);
     return g && file_visible(g, file) &&
-        node->entry_id == cgroup_node(g, file, g->parent ? g->parent->pids_epoch : 0).entry_id;
+        node->entry_id == cgroup_node(g, file, control_epoch(g, file)).entry_id;
 }
 
 /** @brief Look up one live directory or control file with no text-path replay. */
@@ -86,7 +112,7 @@ static int cgroup_lookup(void *context, const struct storage_node *parent, const
     if (node_file(parent) != CG_DIR) return -ENOTDIR;
     for (enum cgroup_file file = CG_PROCS; file < CG_FILE_COUNT; ++file) {
         if (!file_visible(g, file) || __builtin_strcmp(controls[file].name, name)) continue;
-        *out = cgroup_node(g, file, g->parent ? g->parent->pids_epoch : 0);
+        *out = cgroup_node(g, file, control_epoch(g, file));
         return 0;
     }
     for (struct cgroup *child = g->children; child; child = child->sibling) {
@@ -115,9 +141,10 @@ static struct cgroup_control_metadata **cgroup_metadata_slot(struct cgroup *grou
 static struct reliefos_permissions cgroup_control_default(const struct cgroup *group,
                                                           enum cgroup_file file)
 {
+    bool controller = file_controller(file) != 0;
     return (struct reliefos_permissions){controls[file].writable ? 0644u : 0444u,
-        file < CG_PIDS_MAX ? group->control_uid : group->pids_uid,
-        file < CG_PIDS_MAX ? group->control_gid : group->pids_gid};
+        controller ? group->pids_uid : group->control_uid,
+        controller ? group->pids_gid : group->control_gid};
 }
 
 /** @brief Pin the group and, for controls, shared exact-inode metadata. */
@@ -317,10 +344,11 @@ static int cgroup_create(void *context, const struct storage_node *parent, const
  * @param g Owning group. @param first First retired selector.
  * @param epoch Controller generation at removal, before re-publication.
  */
-static void cgroup_remove_files(struct cgroup *g, enum cgroup_file first, uint32_t epoch)
+static void cgroup_remove_files(struct cgroup *g, enum cgroup_file first, enum cgroup_file last,
+                               uint32_t epoch)
 {
     bool watches = fsnotify_has_watches();
-    for (enum cgroup_file file = first; file < CG_FILE_COUNT; ++file) {
+    for (enum cgroup_file file = first; file <= last; ++file) {
         struct storage_node key = cgroup_node(g, file, epoch);
         struct cgroup_control_metadata *meta = *cgroup_metadata_slot(g, key.entry_id);
         if (meta) cgroup_metadata_drop(g, &key, meta);
@@ -347,7 +375,12 @@ static int cgroup_remove(void *context, const struct vfs_path *path, bool direct
     if ((parent->mode & 01000u) && cred.uid != parent->uid && cred.uid != g->mode.uid &&
         !(cred.caps & (1ULL << CAP_FOWNER))) return -EPERM;
     rc = cgroup_rmdir(g);
-    if (!rc) cgroup_remove_files(g, CG_DIR, g->parent->pids_epoch);
+    if (!rc) {
+        cgroup_remove_files(g, CG_DIR, CG_STAT, 0);
+        cgroup_remove_files(g, CG_CPU_MAX, CG_CPU_MAX, g->cpu_epoch);
+        cgroup_remove_files(g, CG_MEMORY_CURRENT, CG_MEMORY_EVENTS_LOCAL, g->memory_epoch);
+        cgroup_remove_files(g, CG_PIDS_MAX, CG_PIDS_LOCAL, g->pids_epoch);
+    }
     return rc;
 }
 
@@ -429,12 +462,14 @@ static bool cgroup_matches(const struct cgroup *g, const struct task *task)
 static int cgroup_read_members(const struct cgroup *g, bool threads, struct text_stream *text)
 {
     if (!text->capacity) return 0;
+    const struct task *viewer = sched_current_task();
+    const struct pid_namespace *pid_ns = viewer ? viewer->pid_ns : NULL;
     uint64_t flags;
     size_t capacity = 0;
     const struct task *task;
     kernel_spin_lock_irqsave(&scheduler_lock, &flags);
     for (uint32_t i = 0; (task = sched_task_at(i)); ++i)
-        if (cgroup_matches(g, task)) ++capacity;
+        if (cgroup_matches(g, task) && pid_namespace_task_nr(task, pid_ns)) ++capacity;
     kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
     if (!capacity) return 0;
     if (capacity > SIZE_MAX / sizeof(uint32_t)) return -ENOMEM;
@@ -447,8 +482,10 @@ static int cgroup_read_members(const struct cgroup *g, bool threads, struct text
     for (uint32_t i = 0; count < capacity; ++i) {
         const struct task *task = sched_task_at(i);
         if (!task) break;
-        if (cgroup_matches(g, task))
-            ids[count++] = threads ? task->pid : sched_task_tgid(task);
+        if (!cgroup_matches(g, task)) continue;
+        uint32_t visible = threads ? pid_namespace_task_nr(task, pid_ns) :
+            pid_namespace_tgid_nr(task, pid_ns);
+        if (visible) ids[count++] = visible;
     }
     kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
     if (!threads) sort_ids(ids, count, 1u << 31);
@@ -482,12 +519,22 @@ static int cgroup_read(void *context, const struct storage_node *node, uint64_t 
     kernel_spin_lock_irqsave(&scheduler_lock, &flags);
     switch (file) {
     case CG_TYPE: text_string(&text, "domain\n"); break;
-    case CG_CONTROLLERS:
-        if (!g->parent || cgroup_pids_enabled(g)) text_string(&text, "pids\n");
+    case CG_CONTROLLERS: case CG_SUBTREE: {
+        bool have = false;
+        uint32_t available = file == CG_CONTROLLERS ?
+            (g->parent ? g->parent->subtree_control : CGROUP_CTL_ALL) : g->subtree_control;
+        const struct { uint32_t bit; const char *name; } names[] = {
+            {CGROUP_CTL_CPU, "cpu"}, {CGROUP_CTL_MEMORY, "memory"}, {CGROUP_CTL_PIDS, "pids"},
+        };
+        for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+            if (!(available & names[i].bit)) continue;
+            if (have) text_string(&text, " ");
+            text_string(&text, names[i].name);
+            have = true;
+        }
+        if (have) text_string(&text, "\n");
         break;
-    case CG_SUBTREE:
-        if (g->subtree_pids) text_string(&text, "pids\n");
-        break;
+    }
     case CG_EVENTS: text_string(&text, g->live ? "populated 1\nfrozen 0\n" : "populated 0\nfrozen 0\n"); break;
     case CG_STAT:
         text_string(&text, "nr_descendants "); text_unsigned(&text, g->descendants);
@@ -495,12 +542,48 @@ static int cgroup_read(void *context, const struct storage_node *node, uint64_t 
         text_string(&text, "\n"); break;
     case CG_CPU_STAT:
         sched_cpu_accounting_sync_locked();
+        cgroup_cpu_period_sync_locked(g, time_uptime_us());
         text_string(&text, "usage_usec ");
         text_unsigned(&text, g->cpu_system_usec > UINT64_MAX - g->cpu_user_usec ? UINT64_MAX :
                              g->cpu_user_usec + g->cpu_system_usec);
         text_string(&text, "\nuser_usec "); text_unsigned(&text, g->cpu_user_usec);
         text_string(&text, "\nsystem_usec "); text_unsigned(&text, g->cpu_system_usec);
+        text_string(&text, "\n");
+        if (cgroup_cpu_enabled(g)) {
+            text_string(&text, "nr_periods "); text_unsigned(&text, g->cpu_nr_periods);
+            text_string(&text, "\nnr_throttled "); text_unsigned(&text, g->cpu_nr_throttled);
+            uint64_t throttled = g->cpu_throttled_usec;
+            uint64_t now = time_uptime_us();
+            if (g->cpu_throttled && now > g->cpu_throttle_start_usec) {
+                uint64_t active = now - g->cpu_throttle_start_usec;
+                throttled = active > UINT64_MAX - throttled ? UINT64_MAX : throttled + active;
+            }
+            text_string(&text, "\nthrottled_usec "); text_unsigned(&text, throttled);
+            text_string(&text, "\n");
+        }
+        break;
+    case CG_CPU_MAX:
+        if (g->cpu_quota_usec == CGROUP_PIDS_UNLIMITED) text_string(&text, "max ");
+        else { text_unsigned(&text, g->cpu_quota_usec); text_string(&text, " "); }
+        text_unsigned(&text, g->cpu_period_usec); text_string(&text, "\n"); break;
+    case CG_MEMORY_CURRENT: {
+        uint64_t current = cgroup_memory_current_locked(g);
+        text_unsigned(&text, current); text_string(&text, "\n"); break;
+    }
+    case CG_MEMORY_MAX:
+        if (g->memory_max_bytes == CGROUP_PIDS_UNLIMITED) text_string(&text, "max");
+        else text_unsigned(&text, g->memory_max_bytes);
         text_string(&text, "\n"); break;
+    case CG_MEMORY_EVENTS: case CG_MEMORY_EVENTS_LOCAL: {
+        bool local = file == CG_MEMORY_EVENTS_LOCAL;
+        text_string(&text, "low 0\nhigh 0\nmax ");
+        text_unsigned(&text, local ? g->memory_local_max_events : g->memory_max_events);
+        text_string(&text, "\noom ");
+        text_unsigned(&text, local ? g->memory_local_oom_events : g->memory_oom_events);
+        text_string(&text, "\noom_kill ");
+        text_unsigned(&text, local ? g->memory_local_oom_kill_events : g->memory_oom_kill_events);
+        text_string(&text, "\noom_group_kill 0\n"); break;
+    }
     case CG_PIDS_MAX:
         if (g->limit == CGROUP_PIDS_UNLIMITED) text_string(&text, "max");
         else text_unsigned(&text, g->limit);
@@ -545,17 +628,63 @@ static int command_number(const char *text, size_t length, uint32_t maximum, uin
 }
 
 /** @brief Validate every controller token before changing any child file or limit. */
-static int command_subtree(const char *text, size_t length, int *enable)
+static int command_subtree(const char *text, size_t length, uint32_t *enable, uint32_t *disable)
 {
-    *enable = -1;
+    *enable = *disable = 0;
     for (size_t i = 0; i < length;) {
         if (command_space(text[i])) { ++i; continue; }
-        if (length - i < 5 || (text[i] != '+' && text[i] != '-') ||
-            __builtin_memcmp(text+i+1, "pids", 4) ||
-            (length - i > 5 && !command_space(text[i+5]))) return -EINVAL;
-        *enable = text[i] == '+';
-        i += 5;
+        if (text[i] != '+' && text[i] != '-') return -EINVAL;
+        bool adding = text[i++] == '+';
+        size_t start = i;
+        while (i < length && !command_space(text[i])) ++i;
+        size_t token_length = i - start;
+        uint32_t bit = token_length == 3 && !__builtin_memcmp(text + start, "cpu", 3) ? CGROUP_CTL_CPU :
+            token_length == 6 && !__builtin_memcmp(text + start, "memory", 6) ? CGROUP_CTL_MEMORY :
+            token_length == 4 && !__builtin_memcmp(text + start, "pids", 4) ? CGROUP_CTL_PIDS : 0;
+        if (!bit) return -EINVAL;
+        if (adding) { *enable |= bit; *disable &= ~bit; }
+        else { *disable |= bit; *enable &= ~bit; }
     }
+    return 0;
+}
+
+/** @brief Parse one complete unsigned decimal integer, rejecting signs and suffixes. */
+static int command_u64(const char *text, size_t length, uint64_t *out)
+{
+    if (!length) return -EINVAL;
+    uint64_t value = 0;
+    for (size_t i = 0; i < length; ++i) {
+        unsigned char c = text[i];
+        if (c < '0' || c > '9') return -EINVAL;
+        uint32_t digit = c - '0';
+        if (value > (UINT64_MAX - digit) / 10) return -EINVAL;
+        value = value * 10 + digit;
+    }
+    *out = value;
+    return 0;
+}
+
+/** @brief Parse cpu.max's quota and period tuple. */
+static int command_cpu_max(const char *text, size_t length, uint64_t *quota, uint64_t *period)
+{
+    size_t split = 0;
+    while (split < length && !command_space(text[split])) ++split;
+    if (!split || split == length) return -EINVAL;
+    size_t second = split;
+    while (second < length && command_space(text[second])) ++second;
+    size_t end = second;
+    while (end < length && !command_space(text[end])) ++end;
+    size_t tail = end;
+    while (tail < length && command_space(text[tail])) ++tail;
+    if (second == end || tail != length) return -EINVAL;
+    int rc;
+    if (split == 3 && !__builtin_memcmp(text, "max", 3)) *quota = CGROUP_PIDS_UNLIMITED;
+    else {
+        rc = command_u64(text, split, quota);
+        if (rc || *quota < 1000) return -EINVAL;
+    }
+    rc = command_u64(text + second, end - second, period);
+    if (rc || *period < 1000 || *period > 1000000) return -EINVAL;
     return 0;
 }
 
@@ -577,30 +706,51 @@ static int cgroup_write_command(struct cgroup *g, enum cgroup_file file, const s
     size_t count = length;
     while (count && command_space(*text)) { ++text; --count; }
     while (count && command_space(text[count-1])) --count;
-    int enable = -1, rc = 0;
+    uint32_t enable = 0, disable = 0;
+    int rc = 0;
     uint32_t value = 0;
     uint64_t limit = CGROUP_PIDS_UNLIMITED;
-    if (file == CG_SUBTREE) rc = command_subtree(text, count, &enable);
+    uint64_t quota = CGROUP_PIDS_UNLIMITED, period = 100000;
+    if (file == CG_SUBTREE) rc = command_subtree(text, count, &enable, &disable);
     else if (file == CG_PROCS) rc = command_number(text, count, INT32_MAX, &value);
-    else if (count != 3 || __builtin_memcmp(text, "max", 3)) {
+    else if (file == CG_CPU_MAX) rc = command_cpu_max(text, count, &quota, &period);
+    else if (file == CG_MEMORY_MAX) {
+        if (count != 3 || __builtin_memcmp(text, "max", 3)) rc = command_u64(text, count, &limit);
+    }
+    else if (file == CG_PIDS_MAX && (count != 3 || __builtin_memcmp(text, "max", 3))) {
         rc = command_number(text, count, CGROUP_PIDS_MAX, &value);
         limit = value;
     }
     if (rc) return rc;
     uint64_t flags;
     kernel_spin_lock_irqsave(&scheduler_lock, &flags);
-    uint32_t retired_epoch = !enable && g->subtree_pids ? g->pids_epoch : 0;
-    if (file == CG_SUBTREE && enable >= 0) {
+    uint32_t old_subtree_control = g->subtree_control;
+    if (file == CG_SUBTREE && (enable || disable)) {
         const struct task *caller = sched_current_task();
-        rc = cgroup_set_subtree_locked(g, enable, caller ? caller->fsuid : 0, caller ? caller->fsgid : 0);
+        rc = cgroup_set_subtree_locked(g, enable, disable,
+            caller ? caller->fsuid : 0, caller ? caller->fsgid : 0);
     }
     else if (file == CG_PROCS) rc = cgroup_move_locked(g, value, cred);
     else if (file == CG_PIDS_MAX) g->limit = limit;
+    else if (file == CG_CPU_MAX) {
+        g->cpu_quota_usec = quota;
+        g->cpu_period_usec = period;
+        g->cpu_window_usec = 0;
+        g->cpu_period_start_usec = time_uptime_us();
+        g->cpu_throttled = false;
+    }
+    else if (file == CG_MEMORY_MAX) g->memory_max_bytes = limit;
     kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
     if (rc) return rc;
-    if (retired_epoch)
-        for (struct cgroup *child = g->children; child; child = child->sibling)
-            cgroup_remove_files(child, CG_PIDS_MAX, retired_epoch);
+    uint32_t removed = old_subtree_control & ~g->subtree_control;
+    for (struct cgroup *child = g->children; removed && child; child = child->sibling) {
+        if (removed & CGROUP_CTL_CPU)
+            cgroup_remove_files(child, CG_CPU_MAX, CG_CPU_MAX, child->cpu_epoch - 1);
+        if (removed & CGROUP_CTL_MEMORY)
+            cgroup_remove_files(child, CG_MEMORY_CURRENT, CG_MEMORY_EVENTS_LOCAL, child->memory_epoch - 1);
+        if (removed & CGROUP_CTL_PIDS)
+            cgroup_remove_files(child, CG_PIDS_MAX, CG_PIDS_LOCAL, child->pids_epoch - 1);
+    }
     cgroup2_kick();
     *written = length;
     return 0;

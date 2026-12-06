@@ -91,6 +91,7 @@ pipe_wake tools/test_pipe_wake.py
 poll_wakeup tools/test_poll_wakeup.py
 power tools/test_power.py
 procfs tools/test_procfs.py
+ptrace_pid_namespace tools/test_ptrace_pid_namespace.py
 task_identity tools/test_task_identity.py
 tcp_runtime_peer tools/test_tcp_runtime_peer.py
 record_locks tools/test_record_locks.py

@@ -10,7 +10,8 @@ with tempfile.TemporaryDirectory(prefix="reliefos-process-vm-") as directory:
     subprocess.run(["cc", "-std=c11", "-O1", "-g", "-fsanitize=address,undefined",
                     "-fno-sanitize-recover=all", "-ffunction-sections", "-fdata-sections",
                     "-Wl,--gc-sections", "-fno-pie", "-no-pie", "-Iinclude", "-Iinclude", "-Iinclude/uapi",
-                    "-Iinclude", "tools/tests/process_vm_test.c", "-o", output],
+                    "-Iinclude", "tools/tests/process_vm_test.c",
+                    "kernel/sched/pid_namespace.c", "-o", output],
                    cwd=root, check=True)
     subprocess.run([output], cwd=root, check=True, timeout=20)
     output = str(Path(directory) / "process_vm_abi")

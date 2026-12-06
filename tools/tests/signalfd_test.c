@@ -22,6 +22,7 @@ void kernel_spin_unlock_irqrestore(struct kernel_spinlock *lock, uint64_t flags)
 { (void)flags; assert(lock->state); lock->state = 0; }
 struct task *sched_current_task(void) { return current; }
 struct task *sched_find(uint32_t pid) { return pid == 10 ? &readers[0] : pid == 11 ? &readers[1] : NULL; }
+struct task *sched_task_at(uint32_t index) { return index < 2 ? &readers[index] : NULL; }
 int sched_signal_user_process_info(uint32_t pid, int sig, const struct linux_siginfo *info)
 { return kernel_signal_enqueue(sched_find(pid), true, sig, info); }
 void sched_alarm_rearm(struct task *task) { (void)task; }

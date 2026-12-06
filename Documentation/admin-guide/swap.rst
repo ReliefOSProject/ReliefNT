@@ -27,7 +27,8 @@ will succeed.  These are implementation boundaries, not Linux/POSIX coverage
 or a guarantee of a particular victim or response time.
 
 The kernel accepts the Linux version 1 swap header on a regular native ext
-file or an unmounted block partition/disk backed by an audited AHCI SATA disk.
+file or an unmounted block partition/disk backed by an audited AHCI SATA,
+NVMe or VirtIO-Block device.
 The header must fit the backing, its bad-page entries must be distinct and in
 range, and every file block through the declared last page must be allocated.
 Holes and unsupported inode encodings are rejected.  Allocated unwritten ext
@@ -55,9 +56,9 @@ files continue.  Raw swap backing similarly excludes overlapping raw writes,
 mounts and partition-table changes; raw reads are not excluded.  Existing open
 file descriptions do not bypass these checks.
 
-Only AHCI SATA currently advertises the required bounded synchronous storage
-contract.  NVMe, USB, memory block providers and other unreviewed devices do
-not advertise it and are not supported for swap activation.  A storage
+AHCI SATA, NVMe and VirtIO-Block advertise the required bounded synchronous
+storage contract. USB, memory block providers and other unreviewed devices do
+not advertise it and are not supported for swap activation. A storage
 operation already owned by another task is not stolen or retried indefinitely;
 activation or slot I/O can return ``EBUSY``.  Fixed-block slot I/O allocates no
 memory and does not enter filesystem allocation or journaling.  It uses the

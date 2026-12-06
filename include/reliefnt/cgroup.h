@@ -42,6 +42,22 @@ void cgroup2_task_reap(struct task *task) __attribute__((weak));
  * Caller holds scheduler_lock. Uses saturating microseconds without allocation,
  * additional locks, I/O or reference transfer. Unassigned tasks charge the root. */
 void cgroup2_account_cpu(const struct task *task, uint64_t ticks, bool kernel) __attribute__((weak));
+/** @brief Test whether cpu.max bandwidth permits a task to run.
+ * @param task Borrowed task. Caller holds scheduler_lock.
+ * @return True when this task and every controlled ancestor remain in quota.
+ */
+bool cgroup2_cpu_allowed(const struct task *task) __attribute__((weak));
+struct cgroup;
+/** @brief Admit one user page fault against memory.max and issue cgroup OOM kill.
+ * @param task Faulting live task.
+ * @param reservation Receives a pin on the membership group charged at reserve.
+ * Called without scheduler_lock.
+ * @return Zero if the page may be charged, or a negative error after rejection.
+ */
+int cgroup2_memory_fault_reserve(struct task *task, struct cgroup **reservation)
+    __attribute__((weak));
+/** @brief Finish one successful or rolled-back memory fault reservation. */
+void cgroup2_memory_fault_complete(struct cgroup *reservation) __attribute__((weak));
 /** @brief Request a worker turn if changes are pending; never under scheduler_lock. */
 void cgroup2_kick(void) __attribute__((weak));
 /** @brief Write a task's unified membership line, including deleted ancestry.

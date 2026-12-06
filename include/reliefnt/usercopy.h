@@ -17,6 +17,9 @@ struct paging_writable_alias;
  * @return Zero, or -EFAULT for range, demand paging or COW failure.
  */
 int user_copy_to_task(struct task *task, uint64_t address, const void *source, uint64_t size);
+/** @brief Write tracee memory while preserving its original VMA permissions. */
+int user_ptrace_write_task(struct task *task, uint64_t address,
+                           const void *source, uint64_t size);
 
 /**
  * @brief Copy through the target's page tables rather than the current CR3.

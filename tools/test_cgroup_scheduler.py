@@ -14,6 +14,7 @@ def main() -> None:
             "clang", "-std=c11", "-O1", "-g", "-ffunction-sections", "-fdata-sections",
             "-Wl,--gc-sections", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
             "-Iinclude", "-Iinclude/uapi", "tools/tests/cgroup_scheduler_test.c",
+            "kernel/sched/pid_namespace.c",
             "fs/cgroup/hierarchy.c", "fs/cgroup/filesystem.c", "fs/security/access.c", "fs/vfs/lookup_cache.c",
             "fs/vfs/file.c", "-o", str(binary),
         ], cwd=ROOT, check=True)

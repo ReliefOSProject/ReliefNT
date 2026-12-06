@@ -3,6 +3,7 @@
  * priorities, and resource limits.
  */
 #include <reliefnt/sched.h>
+#include <reliefnt/pid_namespace.h>
 #include <reliefnt/seccomp.h>
 #include <reliefnt/signal.h>
 #include <reliefnt/console.h>
@@ -41,6 +42,13 @@
      MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED | MEMBARRIER_CMD_PRIVATE_EXPEDITED | \
      MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED | MEMBARRIER_CMD_GET_REGISTRATIONS | \
      MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE | MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE)
+
+/** @brief Resolve a native PID/TID in the caller's active PID namespace. */
+static struct task *process_find_pid(struct task *caller, uint32_t pid, bool include_threads)
+{
+    if (!pid) return caller;
+    return caller ? pid_namespace_find_task(caller->pid_ns, pid, include_threads) : NULL;
+}
 
 /** @brief Prepare a small signal or process operand before its first access.
  * @param task Current user task. @param address User address. @param size Bytes.
@@ -110,7 +118,7 @@ static int64_t process_resource_limit(uint64_t number, uint64_t a0, uint64_t a1,
         target=sched_task_identity_task((struct task_identity *)identity_slot->name);
     else
 #endif
-        target=combined && (uint32_t)a0 ? sched_find((uint32_t)a0) : caller;
+        target=combined && (uint32_t)a0 ? process_find_pid(caller, (uint32_t)a0, false) : caller;
     if (!target) return -LINUX_ESRCH;
     if (combined && caller != target && !task_ns_capable(caller, target->user_ns, CAP_SYS_RESOURCE) &&
         (caller->uid != target->uid || caller->uid != target->euid || caller->uid != target->suid ||
@@ -494,12 +502,13 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
                                        uint64_t a1, uint64_t a2, uint64_t a3)
 {
     if (number == LINUX_SYS_CAPGET || number == LINUX_SYS_CAPSET) {
-        struct task *task = sched_current_task();
+        struct task *caller = sched_current_task();
+        struct task *task = caller;
         struct __user_cap_header_struct header;
         struct __user_cap_data_struct data[2] = {{0}};
         uint32_t words;
         uint64_t requested;
-        if (!task || !a0) return -LINUX_EFAULT;
+        if (!caller || !a0) return -LINUX_EFAULT;
         int prep=process_prepare_user(task,a0,sizeof(header),false);if(prep)return prep;
         if (!user_range_ok(a0, sizeof(header))) return -LINUX_EFAULT;
         __builtin_memcpy(&header, (const void *)(uintptr_t)a0, sizeof(header));
@@ -517,11 +526,11 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
         if (number == LINUX_SYS_CAPGET) {
             if (!a1) return 0;
             if (header.pid < 0) return -LINUX_EINVAL;
-            if (header.pid && (uint32_t)header.pid != task->pid) {
-                task = sched_find((uint32_t)header.pid);
+            if (header.pid) {
+                task = process_find_pid(caller, (uint32_t)header.pid, true);
                 if (!task) return -LINUX_ESRCH;
             }
-            prep=process_prepare_user(sched_current_task(),a1,words*sizeof(data[0]),true);if(prep)return prep;
+            prep=process_prepare_user(caller,a1,words*sizeof(data[0]),true);if(prep)return prep;
             if (!user_range_writable(a1, words * sizeof(data[0]))) return -LINUX_EFAULT;
             data[0].effective = (uint32_t)task->cap_effective;
             data[0].permitted = (uint32_t)task->cap_permitted;
@@ -534,8 +543,10 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
             __builtin_memcpy((void *)(uintptr_t)a1, data, words * sizeof(data[0]));
             return 0;
         }
-        if (header.pid && (uint32_t)header.pid != task->pid) return -LINUX_EPERM;
-        prep=process_prepare_user(task,a1,words*sizeof(data[0]),false);if(prep)return prep;
+        if (header.pid < 0) return -LINUX_EINVAL;
+        if (header.pid && process_find_pid(caller, (uint32_t)header.pid, true) != caller)
+            return -LINUX_EPERM;
+        prep=process_prepare_user(caller,a1,words*sizeof(data[0]),false);if(prep)return prep;
         if (!user_range_ok(a1, words * sizeof(data[0]))) return -LINUX_EFAULT;
         __builtin_memcpy(data, (const void *)(uintptr_t)a1, words * sizeof(data[0]));
         requested = (uint64_t)data[0].permitted | ((uint64_t)data[1].permitted << 32);
@@ -795,7 +806,7 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
     }
     if (number == LINUX_SYS_SCHED_GETPARAM || number == LINUX_SYS_SCHED_GETSCHEDULER) {
         struct task *current = sched_current_task();
-        struct task *target = a0 ? sched_find((uint32_t)a0) : current;
+        struct task *target = process_find_pid(current, (uint32_t)a0, true);
         if (!target || target->state == TASK_EXITED) return -LINUX_ESRCH;
         if (number == LINUX_SYS_SCHED_GETSCHEDULER) return SCHED_OTHER;
         int prep=process_prepare_user(current,a1,sizeof(int32_t),true);if(prep)return prep;
@@ -806,7 +817,7 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
     if (number == LINUX_SYS_SCHED_SETPARAM || number == LINUX_SYS_SCHED_SETSCHEDULER) {
         struct task *current = sched_current_task();
         uint32_t pid = (uint32_t)a0;
-        struct task *target = pid ? sched_find(pid) : current;
+        struct task *target = process_find_pid(current, pid, true);
         uint64_t param_ptr = number == LINUX_SYS_SCHED_SETPARAM ? a1 : a2;
         int32_t policy = number == LINUX_SYS_SCHED_SETSCHEDULER ? (int32_t)a1 : SCHED_OTHER;
         int32_t priority;
@@ -824,7 +835,7 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
     }
     if (number == LINUX_SYS_SCHED_RR_GET_INTERVAL) {
         struct task *current = sched_current_task();
-        struct task *target = a0 ? sched_find((uint32_t)a0) : current;
+        struct task *target = process_find_pid(current, (uint32_t)a0, true);
         uint64_t tick_ns = 1000000000ULL / RELIEFNT_TICK_HZ;
         if (!current || !target || target->state == TASK_EXITED) return -LINUX_ESRCH;
         int prep=process_prepare_user(current,a1,sizeof(struct linux_timespec),true);if(prep)return prep;
@@ -835,7 +846,7 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
     }
     if (number == LINUX_SYS_SCHED_GETATTR) {
         struct task *current = sched_current_task();
-        struct task *target = a0 ? sched_find((uint32_t)a0) : current;
+        struct task *target = process_find_pid(current, (uint32_t)a0, true);
         struct sched_attr attr = {0};
         uint32_t user_size = (uint32_t)a2;
         uint32_t copy_size;
@@ -859,7 +870,7 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
     }
     if (number == LINUX_SYS_SCHED_SETATTR) {
         struct task *current = sched_current_task();
-        struct task *target = a0 ? sched_find((uint32_t)a0) : current;
+        struct task *target = process_find_pid(current, (uint32_t)a0, true);
         struct sched_attr attr = {0};
         uint32_t user_size = 0;
         uint32_t copy_size;
@@ -1035,6 +1046,8 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
         uint64_t mask = 0;
         uint32_t length = (uint32_t)a1;
         uint32_t pid = (uint32_t)a0;
+        uint32_t global_pid = pid ? pid_namespace_translate_pid(current ? current->pid_ns : NULL,
+            pid, true) : 0;
         int ret;
         if (!current) return -LINUX_ESRCH;
         if (number == LINUX_SYS_SCHED_GETAFFINITY) {
@@ -1043,7 +1056,7 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
              * libc is responsible for clearing any larger userspace tail. */
             if (length < sizeof(mask) || (length & (sizeof(mask) - 1)) || !(length * 8u))
                 return -RELIEFOS_EINVAL;
-            ret = sched_get_task_affinity(pid, &mask);
+            ret = pid && !global_pid ? -2 : sched_get_task_affinity(global_pid, &mask);
             if (ret < 0) return ret == -2 ? -LINUX_ESRCH : -RELIEFOS_EINVAL;
             int prep=process_prepare_user(current,a2,sizeof(mask),true);if(prep)return prep;
             if (!user_range_writable(a2, sizeof(mask))) return -RELIEFOS_EFAULT;
@@ -1057,11 +1070,11 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
         if (copied && !user_range_ok(a2, copied)) return -RELIEFOS_EFAULT;
         for (uint32_t i = 0; i < copied; ++i)
             ((uint8_t *)&mask)[i] = ((const uint8_t *)(uintptr_t)a2)[i];
-        struct task *target = pid ? sched_find(pid) : current;
+        struct task *target = pid ? sched_find(global_pid) : current;
         if (!target || target->state == TASK_EXITED) return -LINUX_ESRCH;
         if (current->euid && current->euid != target->uid && current->euid != target->euid)
             return -RELIEFOS_EPERM;
-        ret = sched_set_task_affinity(pid, mask);
+        ret = sched_set_task_affinity(global_pid, mask);
         if (ret < 0) return ret == -2 ? -LINUX_ESRCH : -RELIEFOS_EINVAL;
         return 0;
     }
@@ -1086,7 +1099,8 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
         return 0;
     }
     if (number == LINUX_SYS_GETTID) {
-        return (int64_t)sched_current_pid();
+        struct task *task = sched_current_task();
+        return task ? (int64_t)pid_namespace_task_nr(task, task->pid_ns) : 0;
     }
     if (number == LINUX_SYS_SET_ROBUST_LIST) {
         struct task *task = sched_current_task();
@@ -1097,7 +1111,7 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
     }
     if (number == LINUX_SYS_GET_ROBUST_LIST) {
         struct task *caller = sched_current_task();
-        struct task *target = a0 ? sched_find((uint32_t)a0) : caller;
+        struct task *target = process_find_pid(caller, (uint32_t)a0, true);
         if (!target || target->state == TASK_EXITED) return -LINUX_ESRCH;
         if (!caller || (caller->euid && caller->euid != target->uid)) return -LINUX_EPERM;
         int prep=process_prepare_user(caller,a1,8,true);if(prep)return prep;
@@ -1112,7 +1126,7 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
         if (!task) return -RELIEFOS_EPERM;
         /* Linux only registers this pointer. Exit performs a fault-tolerant write. */
         task->clear_child_tid = a0;
-        return (int64_t)task->pid;
+        return (int64_t)pid_namespace_task_nr(task, task->pid_ns);
     }
     if (number == LINUX_SYS_ARCH_PRCTL) {
         struct task *task = sched_current_task();
@@ -1153,27 +1167,62 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
     }
     if (number == LINUX_SYS_GETPID) {
         struct task *task = sched_current_task();
-        return task ? (int64_t)sched_task_tgid(task) : 0;
+        return task ? (int64_t)pid_namespace_tgid_nr(task, task->pid_ns) : 0;
     }
     if (number == LINUX_SYS_GETPPID) {
         struct task *task = sched_current_task();
-        return task ? (int64_t)task->parent_pid : 0;
+        return task ? (int64_t)pid_namespace_parent_nr(task, task->pid_ns) : 0;
     }
     if (number == LINUX_SYS_GETPGRP) {
-        return sched_get_process_group(0);
+        struct task *task = sched_current_task();
+        int64_t group = sched_get_process_group(0);
+        return group < 0 || !task ? group : pid_namespace_group_nr(task->pid_ns, (uint32_t)group);
     }
     if (number == LINUX_SYS_GETPGID) {
-        return sched_get_process_group((uint32_t)a0);
+        struct task *caller = sched_current_task();
+        int32_t requested = (int32_t)a0;
+        if (requested < 0 || !caller) return -LINUX_ESRCH;
+        uint32_t target_pid = requested ? pid_namespace_translate_pid(caller->pid_ns,
+            (uint32_t)requested, false) : 0;
+        if (requested && !target_pid) return -LINUX_ESRCH;
+        int64_t group = sched_get_process_group(target_pid);
+        return group < 0 ? group : pid_namespace_group_nr(caller->pid_ns, (uint32_t)group);
     }
     if (number == LINUX_SYS_GETSID) {
-        return sched_get_process_session((uint32_t)a0);
+        struct task *caller = sched_current_task();
+        int32_t requested = (int32_t)a0;
+        if (requested < 0 || !caller) return -LINUX_ESRCH;
+        uint32_t target_pid = requested ? pid_namespace_translate_pid(caller->pid_ns,
+            (uint32_t)requested, false) : 0;
+        if (requested && !target_pid) return -LINUX_ESRCH;
+        int64_t session = sched_get_process_session(target_pid);
+        return session < 0 ? session : pid_namespace_group_nr(caller->pid_ns, (uint32_t)session);
     }
     if (number == LINUX_SYS_SETPGID) {
-        return sched_set_process_group(sched_current_pid(), (uint32_t)a0, (uint32_t)a1);
+        struct task *caller = sched_current_task();
+        if (!caller || (int32_t)a0 < 0 || (int32_t)a1 < 0) return -LINUX_EINVAL;
+        uint32_t requested_pid = (uint32_t)a0;
+        uint32_t requested_group = (uint32_t)a1;
+        uint32_t target_pid = requested_pid ? pid_namespace_translate_pid(caller->pid_ns,
+            requested_pid, false) : 0;
+        uint32_t target_global_pid = target_pid ? target_pid : sched_task_tgid(caller);
+        if (requested_pid && !target_pid) return -LINUX_ESRCH;
+        uint32_t global_group = 0;
+        if (requested_group) {
+            uint32_t target_visible = requested_pid ? requested_pid :
+                pid_namespace_tgid_nr(caller, caller->pid_ns);
+            global_group = requested_group == target_visible &&
+                (target_pid || !requested_pid)
+                ? target_global_pid : pid_namespace_group_global(caller->pid_ns, requested_group);
+            if (!global_group) return -LINUX_ESRCH;
+        }
+        return sched_set_process_group(sched_current_pid(), target_pid, global_group);
     }
     if (number == LINUX_SYS_SETSID) {
         int64_t result = sched_create_process_session(sched_current_pid());
-        return result > 0 ? result : -RELIEFOS_EPERM;
+        struct task *task = sched_current_task();
+        return result > 0 && task ? pid_namespace_group_nr(task->pid_ns, (uint32_t)result) :
+            result == -LINUX_EPERM ? result : -LINUX_ESRCH;
     }
     if (number == LINUX_SYS_RT_SIGQUEUEINFO)
         return kernel_signal_queueinfo((int32_t)a0, 0, (int32_t)a1, a2, false);
@@ -1185,18 +1234,20 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
         if (tid <= 0 || sig < 0 || sig >= LINUX_NSIG ||
             (number == LINUX_SYS_TGKILL && (int32_t)a0 <= 0)) return -RELIEFOS_EINVAL;
         struct task *sender = sched_current_task();
-        struct task *target = sched_find((uint32_t)tid);
+        struct task *target = sender ? pid_namespace_find_task(sender->pid_ns,
+            (uint32_t)tid, true) : NULL;
+        struct task *group = number == LINUX_SYS_TGKILL && sender
+            ? pid_namespace_find_task(sender->pid_ns, (uint32_t)a0, false) : target;
         if (!target || target->state == TASK_EXITED ||
-            (number == LINUX_SYS_TGKILL && sched_task_tgid(target) != (uint32_t)a0))
+            (number == LINUX_SYS_TGKILL && (!group ||
+             sched_task_tgid(target) != sched_task_tgid(group))))
             return -LINUX_ESRCH;
-        if (!sender || (sched_task_tgid(sender) != sched_task_tgid(target) &&
-            !task_ns_capable(sender, target->user_ns, CAP_KILL) && sender->uid != target->uid &&
-            sender->uid != target->suid && sender->euid != target->uid &&
-            sender->euid != target->suid && !(sig == 18 && sender->process_session == target->process_session)))
+        if (!kernel_signal_may_send(sender, target, sig))
             return -RELIEFOS_EPERM;
         struct linux_siginfo info = {.signo = sig, .code = LINUX_SI_TKILL,
             .fields.sender = {.pid = (int32_t)sched_task_tgid(sender),
                 .uid = user_namespace_id_from_kernel_munged(target->user_ns, false, sender->uid)}};
+        kernel_signal_translate_user_info(sender, target, &info);
         return kernel_signal_queue_task_info(target, sig, &info);
     }
     if (number == LINUX_SYS_KILL) {
@@ -1208,25 +1259,22 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
         if (!current) return -LINUX_ESRCH;
         if (requested_pid == -1) return sched_signal_broadcast(current, signal_number);
         if (requested_pid <= 0) {
-            uint32_t process_group = requested_pid == 0
-                                         ? current->process_group
-                                         : (uint32_t)(-(int64_t)requested_pid);
+            uint32_t process_group = requested_pid == 0 ? current->process_group :
+                pid_namespace_group_global(current->pid_ns, (uint32_t)(-(int64_t)requested_pid));
+            if (requested_pid < 0 && !process_group) return -LINUX_ESRCH;
             int result = sched_signal_process_group(current->pid, process_group,
                                                     signal_number);
             return result >= 0 ? 0 : result;
         }
-        target = sched_find((uint32_t)requested_pid);
-        if (!target || target->kind != TASK_KIND_USER || sched_task_tgid(target) != (uint32_t)requested_pid)
+        target = pid_namespace_find_task(current->pid_ns, (uint32_t)requested_pid, false);
+        if (!target || target->kind != TASK_KIND_USER || target->pid != sched_task_tgid(target))
             return -LINUX_ESRCH;
-        if (sched_task_tgid(current) != sched_task_tgid(target) &&
-            !task_ns_capable(current, target->user_ns, CAP_KILL) &&
-            current->uid != target->uid && current->uid != target->suid &&
-            current->euid != target->uid && current->euid != target->suid &&
-            !(signal_number == 18 && current->process_session == target->process_session)) return -RELIEFOS_EPERM;
+        if (!kernel_signal_may_send(current, target, signal_number)) return -RELIEFOS_EPERM;
         struct linux_siginfo info = {.signo = signal_number, .code = LINUX_SI_USER,
             .fields.sender = {.pid = (int32_t)sched_task_tgid(current),
                 .uid = user_namespace_id_from_kernel_munged(target->user_ns, false, current->uid)}};
-        return sched_signal_user_process_info((uint32_t)requested_pid, signal_number, &info);
+        kernel_signal_translate_user_info(current, target, &info);
+        return sched_signal_user_process_info(target->pid, signal_number, &info);
     }
     if (number == RELIEFOS_SYS_NICE) {
         struct task *task = sched_current_task();
@@ -1243,19 +1291,18 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
     }
     if (number == LINUX_SYS_GETPRIORITY || number == LINUX_SYS_SETPRIORITY) {
         struct task *current = sched_current_task();
-        uint32_t target = (uint32_t)a1;
+        uint32_t requested_pid = (uint32_t)a1;
         if (a0 != 0) {
             return -RELIEFOS_EINVAL;
         }
-        if (target == 0 && current) {
-            target = current->pid;
-        }
+        uint32_t target = requested_pid ? pid_namespace_translate_pid(current ? current->pid_ns : NULL,
+            requested_pid, false) : current ? current->pid : 0;
         struct task *selected = sched_find(target);
         if (!current || !selected || selected->kind != TASK_KIND_USER ||
             selected->state == TASK_EXITED) return -LINUX_ESRCH;
-        int requested = (int)a2;
-        if (requested < -20) requested = -20;
-        if (requested > 19) requested = 19;
+        int requested_priority = (int)a2;
+        if (requested_priority < -20) requested_priority = -20;
+        if (requested_priority > 19) requested_priority = 19;
         if (number == LINUX_SYS_SETPRIORITY) {
             /* Execution ownership pins credentials/lifetime. Linux permits
              * a renice child to lower its same-owner parent's priority; PID
@@ -1264,10 +1311,10 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
             bool privileged = task_ns_capable(current, selected->user_ns, CAP_SYS_NICE);
             if (!privileged && current->euid != selected->uid &&
                 current->euid != selected->euid) return -LINUX_EPERM;
-            if (!privileged && requested < selected->priority) return -LINUX_EACCES;
+            if (!privileged && requested_priority < selected->priority) return -LINUX_EACCES;
         }
         {
-            int priority = sched_task_priority(target, requested,
+            int priority = sched_task_priority(target, requested_priority,
                                                 number == LINUX_SYS_SETPRIORITY);
             if (priority < -20 || priority > 19) {
                 return -RELIEFOS_ENOENT;

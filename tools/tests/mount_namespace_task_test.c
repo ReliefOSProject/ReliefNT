@@ -99,6 +99,8 @@ static void retire_child(struct task *child)
     sched_task_vma_release(child);
     syscall_release_task_files(child);
     task_groups_release(child);
+    pid_namespace_put(child->pid_ns);
+    pid_namespace_put(child->pid_ns_for_children);
     kernel_free(child->exec_argv);
     kernel_free(child->exec_envp);
     kernel_free(child->exec_data);
@@ -121,7 +123,9 @@ static void check_unshare(struct task *task, const struct task *unpublished)
     assert(syscall_unshare(task, CLONE_NEWNS) == -LINUX_EPERM);
     task->cap_effective = capability;
     assert(syscall_unshare(task, CLONE_NEWNS | (1ULL << 40)) == -LINUX_EINVAL);
-    assert(syscall_unshare(task, CLONE_NEWNS | CLONE_NEWPID) == -LINUX_EINVAL);
+    /* Linux permits selecting a future PID namespace together with a mount
+     * namespace. The caller remains in its current PID namespace. */
+    assert(!syscall_unshare(task, CLONE_NEWNS | CLONE_NEWPID));
     assert(!task_promote_shared(task, CLONE_FS));
     struct task sibling = {.shared_fs = task->shared_fs};
     ++sibling.shared_fs->references;
@@ -906,6 +910,9 @@ int main(void)
     assert(parent->net_ns == network && network->references == 1);
     parent->net_ns = NULL;
     net_namespace_put(network);
+    pid_namespace_put(parent->pid_ns);
+    pid_namespace_put(parent->pid_ns_for_children);
+    parent->pid_ns = parent->pid_ns_for_children = NULL;
     sched_task_fs_release(parent);
     /* Retiring nsfs captures can enqueue their graphs and backing mounts. */
     while (vfs_reclaim_mounts(16)) {}

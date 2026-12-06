@@ -115,11 +115,13 @@ int main(void)
     prepare(0, 0, 1024); /* BLK_SIZE absent: use the protocol default. */
     assert(disk.registration.info.block_size == 512 && disk.registration.info.blocks == 1024);
     assert(disk.registration.info.flags & BLOCK_DEVICE_WRITE_THROUGH);
+    assert(disk.registration.info.flags & BLOCK_DEVICE_SWAP_SAFE);
     assert(!ops->flush(&disk) && !disk.queue.available[1]);
 
     prepare((1ull << 6) | (1ull << 9), 4096, 1024);
     assert(disk.registration.info.block_size == 4096 && disk.registration.info.blocks == 128);
     assert(!(disk.registration.info.flags & BLOCK_DEVICE_WRITE_THROUGH));
+    assert(disk.registration.info.flags & BLOCK_DEVICE_SWAP_SAFE);
     assert(ops->read(&disk, 128, 1, buf) == -EINVAL && !disk.queue.available[1]);
     complete_on_poll = true;
     expect(0, 24, sizeof(buf));
@@ -139,6 +141,7 @@ int main(void)
 
     prepare(1ull << 5, 0, 1024);
     assert(disk.registration.info.flags & BLOCK_DEVICE_READ_ONLY);
+    assert(!(disk.registration.info.flags & BLOCK_DEVICE_SWAP_SAFE));
     assert(ops->write(&disk, 0, 1, buf) == -EROFS && !disk.queue.available[1]);
 
     prepare((1ull << 6) | (1ull << 1) | (1ull << 2), 4096, 1024);

@@ -32,12 +32,13 @@ static size_t console_log_len;
 
 static uint32_t fixture_current_cpu;
 static uint32_t fixture_online_cpus = 1;
+uint64_t fixture_uptime_us;
 uint32_t smp_current_cpu(void) { return fixture_current_cpu; }
 uint32_t smp_cpu_count(void) { return fixture_online_cpus; }
 bool smp_cpu_online(uint32_t cpu) { return cpu < fixture_online_cpus; }
 uint64_t paging_kernel_cr3(void) { return 0x1000; }
 void paging_load_cr3(uint64_t cr3) { assert(cr3 == 0x1000); }
-uint64_t time_uptime_us(void) { return 0; }
+uint64_t time_uptime_us(void) { return fixture_uptime_us; }
 uint64_t time_uptime_ms(void) { return 0; }
 
 #ifndef PRESSURE_WAIT_FIXTURE

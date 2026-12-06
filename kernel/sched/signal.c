@@ -1,4 +1,5 @@
 #include <reliefnt/export.h>
+#include <reliefnt/pid_namespace.h>
 #include "internal.h"
 
 
@@ -333,7 +334,8 @@ static int signal_user_from(struct task *sender, struct task *target, int signum
     if (!kernel_signal_may_send(sender, target, signum)) return -LINUX_EPERM;
     struct linux_siginfo info = {.signo = signum, .code = LINUX_SI_USER,
         .fields.sender = {.pid = (int32_t)sched_task_tgid(sender),
-            .uid = user_namespace_id_from_kernel_munged(target->user_ns, false, sender->uid)}};
+            .uid = sender->uid}};
+    kernel_signal_translate_user_info(sender, target, &info);
     return sched_signal_user_process_target(target, signum, &info);
 }
 
@@ -345,7 +347,8 @@ int sched_signal_broadcast(struct task *sender, int signal_number)
     int result = 0;
     for (uint32_t i = 0; i < task_count; ++i) {
         struct task *task = tasks[i];
-        if (!task || task->kind != TASK_KIND_USER || task->pid <= 1 || task->pid == tgid ||
+        uint32_t visible_pid = task ? pid_namespace_tgid_nr(task, sender->pid_ns) : 0;
+        if (!task || task->kind != TASK_KIND_USER || visible_pid <= 1 || task->pid == tgid ||
             task->pid != sched_task_tgid(task) ||
             (task->state == TASK_EXITED && !(task->flags & TASK_FLAG_WAITABLE_CHILD))) continue;
         int rc = signal_user_from(sender, task, signal_number);
@@ -367,6 +370,7 @@ int sched_signal_process_group(uint32_t sender_pid, uint32_t process_group,
     for (uint32_t i = 0; i < task_count; ++i) {
         struct task *task = tasks[i];
         if (!task || !task->pid || task->kind != TASK_KIND_USER ||
+            !pid_namespace_tgid_nr(task, sender->pid_ns) ||
             task->process_group != process_group || task->pid != sched_task_tgid(task) ||
             (task->state == TASK_EXITED && !(task->flags & TASK_FLAG_WAITABLE_CHILD))) continue;
         int result = signal_user_from(sender, task, signal_number);

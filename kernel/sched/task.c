@@ -11,6 +11,7 @@ extern void memory_headroom_cancel(struct task *) __attribute__((weak));
 #include <reliefnt/lock_profile.h>
 #include <reliefnt/seccomp.h>
 #include <reliefnt/userland.h>
+#include <linux/signal.h>
 
 /** @brief Invalidate OOM holder snapshots after final task resource release.
  * Production supplies the allocation-free notifier; standalone scheduler
@@ -121,6 +122,7 @@ void task_zero(struct task *task)
     for (size_t i = 0; i < sizeof(*task); ++i) {
         ((uint8_t *)task)[i] = 0;
     }
+    task->ptrace_orig_rax = UINT64_MAX;
     task_fair_bind(task);
 }
 
@@ -211,6 +213,11 @@ struct task *alloc_task_slot(void)
             sched_task_identity_detach(tasks[i]);
             user_namespace_put(tasks[i]->user_ns);
             tasks[i]->user_ns = NULL;
+            pid_namespace_put(tasks[i]->pid_ns);
+            tasks[i]->pid_ns = NULL;
+            pid_namespace_put(tasks[i]->pid_ns_for_children);
+            tasks[i]->pid_ns_for_children = NULL;
+            tasks[i]->pid_map_count = 0;
             uts_namespace_put(tasks[i]->uts_ns);
             tasks[i]->uts_ns = NULL;
             net_namespace_put(tasks[i]->net_ns);
@@ -513,6 +520,22 @@ int64_t sched_create_user_task(const char *name, uint64_t entry, uint64_t stack_
     task->running_cpu = SCHED_CPU_NONE;
     task->kind = TASK_KIND_USER;
     task->flags = flags | TASK_FLAG_LAUNCH_PREPARING;
+    int pid_ns_rc = pid_namespace_assign_task_locked(task, real_parent,
+        real_parent ? real_parent->pid_ns_for_children : NULL, false);
+    if (pid_ns_rc) {
+        address_space_destroy(sched_task_as(task));
+        pid_namespace_unassign_task_locked(task);
+        pid_namespace_put(task->pid_ns);
+        pid_namespace_put(task->pid_ns_for_children);
+        task->pid_ns = task->pid_ns_for_children = NULL;
+        task->pid_map_count = 0;
+        task->pid = 0;
+        task->state = TASK_EXITED;
+        task->flags = TASK_FLAG_RESOURCES_RELEASED;
+        kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
+        sched_task_identity_put(identity);
+        return pid_ns_rc;
+    }
     sched_task_identity_bind(task, identity);
     task_clear_identity(task);
     task_copy_cwd(task, "/");
@@ -614,11 +637,17 @@ static const struct task *sched_ancestor_reaper_locked(const struct task *exitin
     for (uint32_t depth = 0; ancestor_pid > 1 && depth < task_count; ++depth) {
         const struct task *ancestor = sched_find(ancestor_pid);
         if (!ancestor) break;
-        if (__atomic_load_n(&ancestor->child_subreaper, __ATOMIC_RELAXED)) {
+        if (pid_namespace_tgid_nr(ancestor, exiting->pid_ns) &&
+            __atomic_load_n(&ancestor->child_subreaper, __ATOMIC_RELAXED)) {
             const struct task *reaper = sched_live_reaper_thread_locked(ancestor);
             if (reaper) return reaper;
         }
         ancestor_pid = ancestor->parent_pid;
+    }
+    if (exiting->pid_ns) {
+        const struct task *reaper = sched_live_reaper_thread_locked(
+            sched_find(exiting->pid_ns->child_reaper_pid));
+        return reaper && pid_namespace_tgid_nr(reaper, exiting->pid_ns) == 1 ? reaper : NULL;
     }
     return sched_live_reaper_thread_locked(sched_find(1));
 }
@@ -675,6 +704,39 @@ static void sched_reparent_on_exit_locked(const struct task *exiting)
     }
 }
 
+/** @brief Release every ptrace relationship owned by a task group leaving the system.
+ * Caller holds scheduler_lock. A tracee stopped solely for ptrace is made
+ * runnable again, while exited tasks remain untouched.
+ */
+static void sched_ptrace_tracer_exit_locked(uint32_t tracer_tgid)
+{
+    bool wake = false;
+    for (uint32_t i = 0; i < task_count; ++i) {
+        struct task *tracee = tasks[i];
+        if (!tracee || tracee->ptrace_tracer_pid != tracer_tgid) continue;
+        bool ptrace_stopped = tracee->state == TASK_STOPPED &&
+            tracee->child_event == TASK_CHILD_EVENT_STOPPED;
+        tracee->ptrace_tracer_pid = 0;
+        tracee->ptrace_options = 0;
+        tracee->ptrace_event = 0;
+        tracee->ptrace_event_message = 0;
+        tracee->ptrace_seized = false;
+        tracee->ptrace_syscall = false;
+        tracee->ptrace_stop_syscall = false;
+        tracee->ptrace_entry_resume = false;
+        tracee->ptrace_stop_syscall_entry = false;
+        tracee->ptrace_single_step = false;
+        tracee->frame.rflags &= ~(1ULL << 8);
+        if (!ptrace_stopped) continue;
+        tracee->child_event = TASK_CHILD_EVENT_NONE;
+        tracee->stop_signal = 0;
+        tracee->wake_tick = 0;
+        tracee->state = TASK_READY;
+        wake = true;
+    }
+    if (wake) sched_request_reschedule_all_online();
+}
+
 /**
  * @brief Publish terminal task state, hand over children and log the first exit.
  * @param pid Task identifier; PID 1 panics and an absent PID has no exit event.
@@ -692,6 +754,7 @@ void sched_exit(uint32_t pid, uint64_t code)
     uint64_t exit_code = 0;
     char exit_name[SCHED_TASK_NAME_LEN];
     struct task *exiting = NULL;
+    struct pid_namespace *shutdown_namespace = NULL;
     if (pid == 1) bugcheck_panic("Attempted to exit PID 1");
 
     /* Publish the terminal state atomically, but preserve running_cpu until
@@ -716,7 +779,15 @@ void sched_exit(uint32_t pid, uint64_t code)
             break;
         }
     }
-    if (exit_event) sched_reparent_on_exit_locked(exiting);
+    if (exiting && exiting->pid_ns &&
+        pid_namespace_tgid_nr(exiting, exiting->pid_ns) == 1 &&
+        !thread_group_pending(sched_task_tgid(exiting), exiting))
+        shutdown_namespace = pid_namespace_get(exiting->pid_ns);
+    if (exit_event) {
+        sched_reparent_on_exit_locked(exiting);
+        if (!thread_group_pending(sched_task_tgid(exiting), exiting))
+            sched_ptrace_tracer_exit_locked(sched_task_tgid(exiting));
+    }
     if (exiting) {
         /* Detach a dying parent before its task slot can be reused. */
         vfork_parent_exit_locked(exiting);
@@ -724,6 +795,10 @@ void sched_exit(uint32_t pid, uint64_t code)
          * after retirement and the mm_release futex work below. */
     }
     kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    if (shutdown_namespace) {
+        pid_namespace_shutdown(shutdown_namespace, pid);
+        pid_namespace_put(shutdown_namespace);
+    }
     if (cgroup2_kick) cgroup2_kick();
     if (exit_event) {
         console_debug("[reliefnt] scheduler task exited pid=%u name=%s code=%llu\n",

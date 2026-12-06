@@ -3,8 +3,10 @@
 #include <reliefnt/cgroup.h>
 #include <linux/resource.h>
 #include <linux/wait.h>
+#include <linux/ptrace.h>
 
-static void sched_wait_info(struct linux_siginfo *info, const struct task *task, int status);
+static void sched_wait_info(struct linux_siginfo *info, const struct task *task, int status,
+                            const struct pid_namespace *viewer);
 
 
 /**
@@ -118,17 +120,18 @@ void sched_sleep_current_until(uint64_t wake_tick)
  * Caller holds scheduler_lock; performs no allocation or reference transfer.
  * The UID remains kernel-global for conversion at the final userspace boundary.
  */
-static void sched_wait_info(struct linux_siginfo *info, const struct task *task, int status)
+static void sched_wait_info(struct linux_siginfo *info, const struct task *task, int status,
+                            const struct pid_namespace *viewer)
 {
     if (!info) return;
     *info = (struct linux_siginfo){.signo = 17};
-    info->fields.child.pid = (int32_t)task->pid;
+    info->fields.child.pid = (int32_t)pid_namespace_task_nr(task, viewer);
     info->fields.child.uid = task->uid;
     if (status == 0xffff) {
         info->code = 6; /* CLD_CONTINUED */
         info->fields.child.status = 18;
     } else if ((status & 0xff) == 0x7f) {
-        info->code = 5; /* CLD_STOPPED */
+        info->code = task->ptrace_tracer_pid ? 4 : 5; /* CLD_TRAPPED / CLD_STOPPED */
         info->fields.child.status = status >> 8;
     } else if (status & 0x7f) {
         info->code = status & 0x80 ? 3 : 2;
@@ -186,6 +189,7 @@ static int64_t sched_wait_child(uint32_t waiter_pid, int32_t wanted_pid,
     int found_child = 0;
     bool reap_event = false;
     bool notify_pidfd = false;
+    bool match_group = false;
     uint32_t wanted_group = 0;
     kernel_spin_lock_irqsave(&scheduler_lock, &lock_flags);
     waiter = sched_find(waiter_pid);
@@ -200,8 +204,10 @@ static int64_t sched_wait_child(uint32_t waiter_pid, int32_t wanted_pid,
     }
     if (!identity && wanted_pid < -1) {
         wanted_group = (uint32_t)(-(int64_t)wanted_pid);
+        match_group = true;
     } else if (!identity && wanted_pid == 0) {
-        wanted_group = waiter->process_group;
+        wanted_group = pid_namespace_group_nr(waiter->pid_ns, waiter->process_group);
+        match_group = true;
     }
     for (uint32_t i = 0; i < task_count; ++i) {
         struct task *task = tasks[i];
@@ -209,15 +215,19 @@ static int64_t sched_wait_child(uint32_t waiter_pid, int32_t wanted_pid,
         if (task->pid == 0 || task->kind != TASK_KIND_USER || (task->flags & TASK_FLAG_LAUNCH_PREPARING)) {
             continue;
         }
-        if (task->pid != sched_task_tgid(task)) continue;
-        if (task->parent_pid != sched_task_tgid(waiter) && waiter_pid != 0) {
+        if (!pid_namespace_task_nr(task, waiter->pid_ns)) continue;
+        bool traced_child = task->ptrace_tracer_pid == sched_task_tgid(waiter);
+        if (task->pid != sched_task_tgid(task) && !traced_child && !(options & LINUX_WALL)) continue;
+        if (task->parent_pid != sched_task_tgid(waiter) && !traced_child && waiter_pid != 0) {
             continue;
         }
         if ((options & LINUX_WNOTHREAD) && task->pdeath_parent_pid != waiter_pid) continue;
-        if (wanted_pid > 0 && task->pid != (uint32_t)wanted_pid) {
+        if (wanted_pid > 0 && pid_namespace_task_nr(task, waiter->pid_ns) !=
+            (uint32_t)wanted_pid) {
             continue;
         }
-        if (wanted_group && task->process_group != wanted_group) {
+        if (match_group && pid_namespace_group_nr(waiter->pid_ns, task->process_group) !=
+            wanted_group) {
             continue;
         }
         if (!(options & LINUX_WALL) &&
@@ -232,7 +242,7 @@ static int64_t sched_wait_child(uint32_t waiter_pid, int32_t wanted_pid,
             reap_pid = task->pid;
             reap_status = task->exit_signal ? (int)(task->exit_signal & 0x7fU) :
                 (int)((task->exit_code & 0xffU) << 8);
-            sched_wait_info(info, task, reap_status);
+            sched_wait_info(info, task, reap_status, waiter->pid_ns);
             if ((options & LINUX_WNOWAIT)
 #ifdef CONFIG_SWAP
                 && (task->flags & TASK_FLAG_RESOURCES_RELEASED)
@@ -241,31 +251,39 @@ static int64_t sched_wait_child(uint32_t waiter_pid, int32_t wanted_pid,
                 sched_wait_usage(usage, task);
                 if (status) *status = reap_status;
                 kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
-                return reap_pid;
+                return pid_namespace_task_nr(reap_task, waiter->pid_ns);
             }
             task->flags |= TASK_FLAG_REAP_IN_PROGRESS;
             break;
         }
-        if (task->child_event == TASK_CHILD_EVENT_STOPPED && (options & 2U)) {
-            int stopped_status = (int)(((task->stop_signal & 0xffU) << 8) | 0x7fU);
-            sched_wait_info(info, task, stopped_status);
+        if (task->child_event == TASK_CHILD_EVENT_STOPPED &&
+            ((options & 2U) || traced_child) && task->running_cpu == SCHED_CPU_NONE) {
+            uint32_t signal = task->stop_signal & 0xffU;
+            if (task->ptrace_stop_syscall &&
+                (task->ptrace_options & LINUX_PTRACE_O_TRACESYSGOOD)) signal |= 0x80u;
+            int stopped_status = (int)((signal << 8) | 0x7fU |
+                ((task->ptrace_event & 0xffu) << 16));
+            sched_wait_info(info, task, stopped_status, waiter->pid_ns);
             sched_wait_usage(usage, task);
             if (status) {
                 *status = stopped_status;
             }
-            if (!(options & LINUX_WNOWAIT)) task->child_event = TASK_CHILD_EVENT_NONE;
+            if (!(options & LINUX_WNOWAIT)) {
+                task->child_event = TASK_CHILD_EVENT_NONE;
+                task->ptrace_event = 0;
+            }
             kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
-            return task->pid;
+            return pid_namespace_task_nr(task, waiter->pid_ns);
         }
         if (task->child_event == TASK_CHILD_EVENT_CONTINUED && (options & 8U)) {
-            sched_wait_info(info, task, 0xffff);
+            sched_wait_info(info, task, 0xffff, waiter->pid_ns);
             sched_wait_usage(usage, task);
             if (status) {
                 *status = 0xffff;
             }
             if (!(options & LINUX_WNOWAIT)) task->child_event = TASK_CHILD_EVENT_NONE;
             kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
-            return task->pid;
+            return pid_namespace_task_nr(task, waiter->pid_ns);
         }
     }
     if (reap_task) {
@@ -287,10 +305,12 @@ static int64_t sched_wait_child(uint32_t waiter_pid, int32_t wanted_pid,
             if (options & LINUX_WNOWAIT) {
                 reap_task->flags &= ~TASK_FLAG_REAP_IN_PROGRESS;
                 if (status) *status = reap_status;
+                uint32_t visible_pid = pid_namespace_task_nr(reap_task, waiter->pid_ns);
                 kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
-                return reap_pid;
+                return visible_pid;
             }
             if (cgroup2_task_reap) cgroup2_task_reap(reap_task);
+            uint32_t waited_pid = pid_namespace_task_nr(reap_task, waiter->pid_ns);
             reap_task->parent_pid = 0;
             notify_pidfd = sched_task_pidfd_watched(reap_task);
             sched_task_identity_detach(reap_task);
@@ -300,6 +320,11 @@ static int64_t sched_wait_child(uint32_t waiter_pid, int32_t wanted_pid,
             reap_task->uts_ns = NULL;
             net_namespace_put(reap_task->net_ns);
             reap_task->net_ns = NULL;
+            pid_namespace_unassign_task_locked(reap_task);
+            pid_namespace_put(reap_task->pid_ns);
+            reap_task->pid_ns = NULL;
+            pid_namespace_put(reap_task->pid_ns_for_children);
+            reap_task->pid_ns_for_children = NULL;
             task_release_limits(reap_task);
             reap_task->flags &= ~(TASK_FLAG_WAITABLE_CHILD | TASK_FLAG_REAP_IN_PROGRESS);
             task_copy_name(reap_task, "reaped");
@@ -318,6 +343,7 @@ static int64_t sched_wait_child(uint32_t waiter_pid, int32_t wanted_pid,
              * scheduler lock as reaping so kill(pid, 0) returns ESRCH now. */
             reap_task->pid = 0;
             reap_event = true;
+            reap_pid = waited_pid;
         }
         kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
         if (notify_pidfd) kernel_poll_readiness_notify();

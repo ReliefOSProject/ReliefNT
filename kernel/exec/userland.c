@@ -1188,6 +1188,7 @@ static int userland_commit_prepared(struct task *task, struct task *prepared)
     prepared->exec_argv=prepared->exec_envp=NULL;prepared->exec_data=NULL;
     kernel_signal_reset_handlers(task);
     task->frame = prepared->frame;
+    (void)ptrace_exec_event(task);
     uint32_t preserved = task->flags & (TASK_FLAG_ELEVATED_ADMIN | TASK_FLAG_WAITABLE_CHILD);
     task->flags = preserved | TASK_FLAG_STARTED;
     copy_text(task->name_storage, sizeof(task->name_storage), prepared->name_storage);

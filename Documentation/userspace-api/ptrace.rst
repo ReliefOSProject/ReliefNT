@@ -1,0 +1,40 @@
+=================
+进程跟踪与 ptrace
+=================
+
+``ptrace(2)`` 是 Linux 扩展，不属于 POSIX。内核实现 x86-64 Linux ptrace syscall
+入口，调试器应使用 libc 提供的 ``ptrace()`` 包装，使 PEEK 请求的返回值和 errno
+按 libc 约定处理。
+
+跟踪关系与停止
+==============
+
+支持 ``PTRACE_TRACEME``、``PTRACE_ATTACH``、``PTRACE_SEIZE``、
+``PTRACE_INTERRUPT`` 和 ``PTRACE_DETACH``。访问权限按目标的 dumpable 状态、UID/GID
+匹配和目标 user namespace 中的 ``CAP_SYS_PTRACE`` 检查。attach 目标进入
+``SIGSTOP`` 停止；seize 不立即停止目标，interrupt 产生 ``PTRACE_EVENT_STOP``。
+跟踪者通过 ``waitpid()`` 或 ``waitid()`` 观察停止状态。
+
+``PTRACE_CONT``、``PTRACE_SYSCALL`` 和 ``PTRACE_SINGLESTEP`` 可恢复停止的目标，
+并允许注入一个有效信号。单步陷阱和 syscall 进入/退出停止通过 wait 状态报告。
+``PTRACE_O_TRACESYSGOOD`` 将 syscall 停止信号标记为 ``SIGTRAP | 0x80``。
+exec 产生 ``SIGTRAP``；设置 ``PTRACE_O_TRACEEXEC`` 时报告
+``PTRACE_EVENT_EXEC``。
+
+寄存器与内存
+============
+
+支持 ``PTRACE_GETREGS``、``PTRACE_SETREGS``、``PTRACE_GETREGSET`` 和
+``PTRACE_SETREGSET``。regset 仅接受 ``NT_PRSTATUS``，布局与 x86-64 Linux
+``user_regs_struct`` 一致，大小为 216 字节。``PTRACE_PEEKDATA``、
+``PTRACE_PEEKTEXT`` 和对应的 POKE 请求访问目标任务地址空间；写入会保留 VMA
+原保护，并对私有文件映射执行 COW。
+
+``PTRACE_PEEKUSER`` 和 ``PTRACE_POKEUSER`` 支持对齐的 x86-64 通用寄存器字。
+不可写的段寄存器和未实现的 user-area 字段返回 ``EIO``。请求中无法识别的操作
+返回 ``EIO``；无效选项位返回 ``EINVAL``。只有明确列出的选项
+``PTRACE_O_TRACESYSGOOD`` 与 ``PTRACE_O_TRACEEXEC`` 可用。
+
+其余 ptrace 请求和选项尚未实现，包括 fork/clone/exit/seccomp 事件、
+``PTRACE_LISTEN``、``PTRACE_SETSIGINFO``、``PTRACE_O_EXITKILL`` 和硬件断点寄存器。
+未实现的选项不会被接受后伪装成功。

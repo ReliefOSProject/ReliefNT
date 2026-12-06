@@ -10,6 +10,7 @@ struct vfs_path;
 struct user_namespace;
 struct uts_namespace;
 struct net_namespace;
+struct pid_namespace;
 
 /** @brief Create a detached nsfs path retaining the actual mount graph.
  * @param ns Borrowed live graph, stable under execution ownership.
@@ -41,6 +42,8 @@ int nsfs_create_uts_path(struct uts_namespace *ns, struct vfs_path *out);
  * Execution ownership required. Final path release drops the retained network.
  */
 int nsfs_create_net_path(struct net_namespace *ns, struct vfs_path *out);
+/** @brief Create an authentic nsfs handle retaining a PID namespace. */
+int nsfs_create_pid_path(struct pid_namespace *ns, struct vfs_path *out);
 
 /** @brief Identify the mount graph from an authentic retained nsfs inode.
  * @param path Borrowed held path under execution ownership, nullable.
@@ -72,10 +75,13 @@ bool nsfs_path_uts_namespace(const struct vfs_path *path, struct uts_namespace *
  * The held path keeps the returned network live.
  */
 bool nsfs_path_net_namespace(const struct vfs_path *path, struct net_namespace **out);
+/** @brief Identify a PID namespace handle, including the initial namespace. */
+bool nsfs_path_pid_namespace(const struct vfs_path *path, struct pid_namespace **out);
 
 /** @brief Authenticate an nsfs inode and query its namespace type.
  * @param path Borrowed held path under execution ownership, nullable.
- * @return CLONE_NEWNS, CLONE_NEWUSER, CLONE_NEWUTS, CLONE_NEWNET, or zero for another inode.
+ * @return CLONE_NEWNS, CLONE_NEWUSER, CLONE_NEWUTS, CLONE_NEWNET, CLONE_NEWPID,
+ * or zero for another inode.
  * No allocation, references, user access or textual name resolution.
  */
 uint32_t nsfs_path_type(const struct vfs_path *path);
@@ -112,4 +118,6 @@ int nsfs_uts_readlink(struct uts_namespace *ns, char *buffer, size_t capacity);
  * Execution ownership serializes lazy inode identity assignment.
  */
 int nsfs_net_readlink(struct net_namespace *ns, char *buffer, size_t capacity);
+/** @brief Render a PID namespace magic-link label without allocating. */
+int nsfs_pid_readlink(struct pid_namespace *ns, char *buffer, size_t capacity);
 #endif

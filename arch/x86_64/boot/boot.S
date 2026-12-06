@@ -322,8 +322,8 @@ arch_enter_user_frame:
 .endm
 
 ISR_NOERR isr0_stub 0
-ISR_NOERR isr1_stub 1
 ISR_NOERR isr2_stub 2
+ISR_NOERR isr1_kernel_stub 1
 ISR_NOERR isr3_kernel_stub 3
 ISR_NOERR isr4_stub 4
 ISR_NOERR isr5_stub 5
@@ -427,6 +427,19 @@ isr3_stub:
     call breakpoint_dispatch
     jmp .Lrestore_user_exception
 .size isr3_stub, .-isr3_stub
+
+/* #DB is the architectural single-step completion used by PTRACE_SINGLESTEP. */
+.global isr1_stub
+.type isr1_stub, @function
+isr1_stub:
+    testb $3, 8(%rsp)
+    jz isr1_kernel_stub
+    PUSH_TRAP_FRAME 1 0
+    cld
+    mov %rsp, %rdi
+    call debug_dispatch
+    jmp .Lrestore_user_exception
+.size isr1_stub, .-isr1_stub
 
 /**
  * @brief Handle a CPU-delivered vector-13 fault without normal return.

@@ -134,6 +134,7 @@ struct storage_node;
 #define LINUX_SYS_EXIT __NR_exit
 #define LINUX_SYS_WAIT4 __NR_wait4
 #define LINUX_SYS_WAITID __NR_waitid
+#define LINUX_SYS_PTRACE __NR_ptrace
 #define LINUX_SYS_KILL __NR_kill
 #define LINUX_SYS_TKILL __NR_tkill
 #define LINUX_SYS_TGKILL __NR_tgkill
@@ -379,6 +380,8 @@ int64_t syscall_dispatch(const struct syscall_frame *frame);
  * must run userland_schedule_from_frame() for signals or full scheduling.
  */
 struct task *syscall_dispatch_frame(struct trap_frame *frame);
+bool ptrace_trap(struct task *task, struct trap_frame *frame);
+bool ptrace_exec_event(struct task *task);
 /**
  * @brief Validate an extensible Linux clone3 request and create its child.
  * @param frame Live parent trap frame, copied into the child with rax zero.

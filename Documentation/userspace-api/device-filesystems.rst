@@ -187,8 +187,8 @@ cgroup v2
 保留的 inode 不会指向后来创建的同名组或文件。仍保留成员引用的僵尸显示
 `` (deleted)`` 后缀。
 
-CPU 使用统计
-------------
+CPU 控制器与用量
+----------------
 
 每个组始终提供只读的 ``cpu.stat``，依次输出 ``usage_usec``、``user_usec``
 和 ``system_usec`` 三行。总量为用户态与内核态时间之和，每项均以微秒表示，
@@ -201,15 +201,40 @@ CPU 使用统计
 
 任务进入就绪、阻塞或退出状态后，仍持有 CPU 归属的最后一段执行继续计入原组，
 直至 CPU 归属退休。删除子组后，祖先保留已累计的历史；同名新组从零开始。
-CPU 使用统计作为基础控制文件提供，``cgroup.controllers`` 反映实际可用的
-调度控制器。
+``cpu`` 控制器由根组向下启用后，子组出现可写 ``cpu.max``，并在
+``cpu.stat`` 中增加 ``nr_periods``、``nr_throttled`` 和 ``throttled_usec``。
+``cpu.max`` 接受 ``max <period>`` 或 ``<quota> <period>``，时间单位为微秒，
+period 范围为 1,000 至 1,000,000，有限 quota 至少为 1,000。默认不限制 CPU。
+达到配额的组在当前周期余量内不会被公平调度器选中。CPU 时间分辨率为
+10,000 微秒，配额窗口由单调时钟推进。
+
+CPU 计量和节流适用于当前公平调度用户任务。``cpu.stat`` 的基础用量行始终可见，
+扩展节流计数仅在该组启用 CPU 控制器时出现。
+
+内存控制器
+----------
+
+``memory`` 控制器由根组向下启用后，子组提供 ``memory.current``、可写
+``memory.max``、``memory.events`` 和 ``memory.events.local``。默认上限为
+``max``。限额按字节设置，成功的用户页 fault 会记入所属组和所有启用内存控制器
+的祖先。线程组只按一个地址空间计数，设备映射不计入。到达上限后新的用户页
+分配失败，内核记录 ``max`` 和 ``oom`` 事件，并向申请任务发送 ``SIGKILL``。
+调低上限不会立即回收已有页面。
+
+目前内存统计覆盖任务地址空间中的受管用户驻留页。全局页缓存和内核内存尚未
+纳入 ``memory.current``，也没有实现 ``memory.high``、主动回收、swap 限额及
+``memory.oom.group``。该控制器为 MemoryMax 提供页 fault 边界，尚未覆盖 Linux
+完整 memory controller 的全部记账和回收语义。
 
 PID 配额
 --------
 
-``pids`` 是唯一支持的控制器。向 ``cgroup.subtree_control`` 写 ``+pids``，
-可为直接子组启用 ``pids.max``、``pids.current``、``pids.peak`` 和事件计数。
-非根组必须先从父组继承控制器，才能向下启用。已经向下启用的控制器须从下往上停用。
+``cgroup.controllers`` 在根组列出 ``cpu memory pids``。向
+``cgroup.subtree_control`` 写入可独立启用这三个控制器，例如 ``+cpu +memory +pids``。
+非根组必须先从父组继承相应控制器，才能向下启用。含有活任务的非根组不能
+新启用控制器，返回 ``EBUSY``。已经向下启用的控制器须从下往上停用。
+
+``pids`` 控制器向子组提供 ``pids.max``、``pids.current``、``pids.peak`` 和事件计数。
 ``pids.max`` 默认为 ``max``。降低上限或迁移线程可以使计数超过上限；以后创建的
 线程若超过本组或祖先的上限，则返回 ``EAGAIN``。
 
@@ -218,7 +243,7 @@ PID 配额
 归属已退休。带 ``WNOWAIT`` 的等待不回收配额。
 ``pids.events.local`` 记录本组触发的拒绝，``pids.events`` 还累计后代的拒绝。
 
-不支持 cgroup v1、threaded 模式、cgroup namespace 或其他控制器。
+不支持 cgroup v1、threaded 模式或 cgroup namespace。
 ``nsdelegate``、``memory_recursiveprot`` 只接受为兼容性挂载参数，不启用相应功能。
 通知仅支持 inotify，不支持通过 ``POLLPRI`` 订阅状态变化。
 
@@ -230,6 +255,6 @@ PID 配额
 选项、绑定、端点生命周期、编号回收及失败回滚。``tools/test_linux_pty.py``
 覆盖 PTY ABI、会话与主端挂断行为。控制组挂载、委派边界及 inotify 也由
 ``tools/test_mount_backend.py`` 覆盖；``tools/test_cgroup_scheduler.py`` 检查真实
-调度器的配额拒绝、创建回滚、退出及回收，以及双 CPU 用户态与内核态统计、
-迁移结算、退出尾段、空闲 CPU 和已删除子组的历史。来宾启动、udev 和 systemd
-集成需要另行验证。
+调度器的 PID 配额拒绝、创建回滚、退出及回收，双 CPU 用户态与内核态统计、
+迁移结算、退出尾段、空闲 CPU 和已删除子组的历史，以及 ``cpu.max`` 节流和
+``memory.max`` 页 fault 限额。来宾启动、udev 和 systemd 集成需要另行验证。

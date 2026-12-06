@@ -75,6 +75,8 @@ void x86_64_invlpg(uint64_t p) { (void)p; }
 void smp_flush_user_tlb(void) {}
 struct task *sched_current_task(void) { return &caller; }
 struct task *sched_find(uint32_t pid) { return pid == 10 ? &caller : pid == 20 ? &target : NULL; }
+struct task *sched_task_at(uint32_t index)
+{ return index == 0 ? &caller : index == 1 ? &target : NULL; }
 uint32_t sched_task_vma_capacity(const struct task *task) { (void)task; return SCHED_TASK_VMA_MAX; }
 struct task_vma *sched_task_vma_at(struct task *task, uint32_t i) { return &sched_task_mm(task)->vmas[i]; }
 bool user_range_ok(uint64_t p, uint64_t n) { return p >= 4096 && n <= UINT64_MAX - p; }

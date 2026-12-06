@@ -150,6 +150,8 @@ void sched_yield_current(void);
  *       alter scheduler accounting, task state, or remote CPU flags.
  */
 void sched_request_reschedule_current(void);
+/** @brief Request scheduling on every online CPU after a remote task-state change. */
+void sched_request_reschedule_all_online(void);
 /**
  * @brief Fix interrupted rseq state and publish the selected task's CPU identity.
  * @param task Pinned user task under execution ownership, without scheduler_lock.

@@ -60,8 +60,10 @@ static int pseudo_key_lookup(struct pseudo_mount *context,const char *name,struc
         provider->lookup(name,&node);
     if(rc){return rc;}
     void *identity=NULL;bool magic=false;
-    if(provider->get_identity) {
-        rc=provider->get_identity(name,&identity,&magic);
+    if(provider->get_identity_instance || provider->get_identity) {
+        rc=provider->get_identity_instance ?
+            provider->get_identity_instance(context->instance,name,&identity,&magic) :
+            provider->get_identity(name,&identity,&magic);
         if(rc){return rc;}
     }
     for(struct pseudo_key *key=context->keys;key;key=key->next)
@@ -129,7 +131,9 @@ static int pseudo_node_follow(void *value,const struct storage_node *node,struct
     *out=(struct vfs_path){0};struct pseudo_mount *context=value;struct pseudo_key *key=pseudo_key_find(context,node->entry_id);
     if(!pseudo_key_live(context,key))return -ENOENT;
     int access=pseudo_key_authorize(context,key);if(access)return access;
-    return context->provider->follow ? context->provider->follow(key->name,out) : -EOPNOTSUPP;
+    return context->provider->follow_instance ?
+        context->provider->follow_instance(context->instance,key->name,out) :
+        context->provider->follow ? context->provider->follow(key->name,out) : -EOPNOTSUPP;
 }
 /** @brief Read a live generated inode without fabricating filesystem atime.
  * @param value Borrowed pinned pseudo context. @param node Retained intrinsic key.
@@ -163,7 +167,9 @@ static int pseudo_file_open(void *value,const struct storage_node *node,uint32_t
     struct pseudo_key *key=pseudo_key_find(context,node->entry_id);
     if(!pseudo_key_live(context,key))return -ENOENT;
     int access=pseudo_key_authorize(context,key);if(access)return access;
-    return context->provider->open ? context->provider->open(key->name,flags,state) : 0;
+    return context->provider->open_instance ?
+        context->provider->open_instance(context->instance,key->name,flags,state) :
+        context->provider->open ? context->provider->open(key->name,flags,state) : 0;
 }
 
 /** @brief Write only through a live retained generated inode's provider.
@@ -219,8 +225,9 @@ bool vfs_pseudo_immediate_control(const struct vfs_path *path)
     if (!vfs_path_valid(path) || path->mount->ops->write != pseudo_node_write) return false;
     struct pseudo_mount *context = path->mount->context;
     struct pseudo_key *key = pseudo_key_find(context, path->dentry->node.entry_id);
-    return key && context->provider->immediate_write &&
-           context->provider->immediate_write(key->name);
+    return key && (context->provider->immediate_write_instance ?
+           context->provider->immediate_write_instance(context->instance,key->name) :
+           context->provider->immediate_write && context->provider->immediate_write(key->name));
 }
 
 /** @brief Forward truncation only to the exact live generated provider.
@@ -235,7 +242,9 @@ static int pseudo_node_truncate(void *value,struct storage_node *node,uint64_t l
     struct pseudo_mount *context=value;struct pseudo_key *key=pseudo_key_find(context,node->entry_id);
     if(!pseudo_key_live(context,key))return -ENOENT;
     int access=pseudo_key_authorize(context,key);if(access)return access;
-    return context->provider->truncate ? context->provider->truncate(key->name,length) : -EROFS;
+    return context->provider->truncate_instance ?
+        context->provider->truncate_instance(context->instance,key->name,length) :
+        context->provider->truncate ? context->provider->truncate(key->name,length) : -EROFS;
 }
 
 /** @brief Read captured state without consulting a subsequently retired PID.
@@ -327,8 +336,10 @@ static int pseudo_node_permissions(void *value,const struct vfs_path *path,
     struct pseudo_key *key=pseudo_key_find(context,node->entry_id);
     if(!pseudo_key_live(context,key))return -ENOENT;
     int access=pseudo_key_authorize(context,key);if(access)return access;
-    return context->provider->permissions ?
-        context->provider->permissions(key->name,node,permissions,write) : -EOPNOTSUPP;
+    return context->provider->permissions_instance ?
+        context->provider->permissions_instance(context->instance,key->name,node,permissions,write) :
+        context->provider->permissions ?
+            context->provider->permissions(key->name,node,permissions,write) : -EOPNOTSUPP;
 }
 
 /** @brief Apply provider-specific DAC to a live intrinsic inode identity.
@@ -345,7 +356,10 @@ static int pseudo_node_access(void *value,const struct vfs_path *path,
     if (!pseudo_key_live(context, key)) return -ENOENT;
     int rc = pseudo_key_authorize(context, key);
     if (rc) return rc;
-    return context->provider->access ? context->provider->access(key->name, task, access) : -EOPNOTSUPP;
+    return context->provider->access_instance ?
+        context->provider->access_instance(context->instance,key->name,task,access) :
+        context->provider->access ? context->provider->access(key->name, task, access) :
+            -EOPNOTSUPP;
 }
 
 /** @brief Read the shared policy retained by a generated filesystem instance.
@@ -409,7 +423,9 @@ static int pseudo_node_stat_link(void *value,const struct storage_node *node,str
     struct pseudo_key *key=pseudo_key_find(context,node->entry_id);
     if(!pseudo_key_live(context,key))return -ENOENT;
     int access=pseudo_key_authorize(context,key);if(access)return access;
-    return context->provider->stat_link ? context->provider->stat_link(key->name,out) : -EOPNOTSUPP;
+    return context->provider->stat_link_instance ?
+        context->provider->stat_link_instance(context->instance,key->name,out) :
+        context->provider->stat_link ? context->provider->stat_link(key->name,out) : -EOPNOTSUPP;
 }
 
 static int pseudo_node_getattr(void *value,const struct vfs_path *path,struct linux_stat_abi *out)
@@ -427,7 +443,9 @@ static int pseudo_node_getattr(void *value,const struct vfs_path *path,struct li
         out->st_dev=node->flags&STORAGE_NODE_FLAG_SYSFS ? STORAGE_SYSFS_DEVICE :
             node->flags&STORAGE_NODE_FLAG_PROC ? STORAGE_PROCFS_DEVICE : STORAGE_DEVFS_DEVICE;
         out->st_mode|=mode.mode&07777;out->st_uid=mode.uid;out->st_gid=mode.gid;
-        if(context->provider->getattr)context->provider->getattr(key->name,out);
+        if(context->provider->getattr_instance)
+            context->provider->getattr_instance(context->instance,key->name,out);
+        else if(context->provider->getattr)context->provider->getattr(key->name,out);
     }
     return rc;
 }
@@ -458,7 +476,8 @@ int vfs_pseudo_mount_new_with_state(const struct vfs_pseudo_provider *provider,
        (!provider->lookup && !provider->lookup_instance) ||
        (!!provider->get_instance != !!provider->put_instance) ||
        (size && !initial) || size>SIZE_MAX-sizeof(struct pseudo_mount) ||
-       (provider->get_identity && (!provider->identity_alive || !provider->put_identity)) ||
+       ((provider->get_identity || provider->get_identity_instance) &&
+        (!provider->identity_alive || !provider->put_identity)) ||
        ((provider->open || provider->read_open || provider->write_open || provider->close) &&
         (!provider->open || !provider->read_open || !provider->close)))return -EINVAL;
     if(!try_module_get(provider->owner))return -ENODEV;

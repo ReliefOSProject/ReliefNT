@@ -332,6 +332,7 @@ static bool syscall_execute_locked(struct task *calling_task, struct trap_frame 
     int restored_signal_frame = 0;
     int eagain_from_nonblocking = 0;
     bool trace = syscall_trace_task(calling_task);
+    if (ptrace_syscall_enter(calling_task, frame)) return false;
     if (trace) console_info("[syscall-trace] pid=%u nr=%llu args=%llx,%llx,%llx,%llx,%llx,%llx\n",
         calling_task->pid, (unsigned long long)number,
         (unsigned long long)frame->rdi, (unsigned long long)frame->rsi,
@@ -567,6 +568,7 @@ static bool syscall_execute_locked(struct task *calling_task, struct trap_frame 
         frame->rax = (uint64_t)result;
     }
     task_release_syscall_file(calling_task);
+    if (ptrace_syscall_exit(calling_task)) return false;
     return true;
 }
 
@@ -585,6 +587,7 @@ bool syscall_resume_parked(struct task *task)
     task->frame.rax = task->restart_syscall - 1;
     task->restart_syscall = 0;
     task->frame.rip += 2u;
+    task->ptrace_entry_resume = task->ptrace_tracer_pid && task->ptrace_syscall;
     return syscall_execute_locked(task, &task->frame);
 }
 #endif

@@ -8,6 +8,7 @@
 #include <reliefnt/deferred.h>
 #include <reliefnt/fsnotify.h>
 #include <reliefnt/text_stream.h>
+#include "../../fs/cgroup/internal.h"
 
 static bool fail_clone_setup;
 
@@ -16,6 +17,9 @@ uint64_t mm_total_memory_kib(void) { return 65536; }
 /** @brief Give each modeled address space a nonzero root; no pages are accessed. */
 bool address_space_create(struct address_space *as)
 { as->cr3 = 0x2000; return true; }
+/** @brief Count fixture-owned mapped pages for memory.current assertions. */
+uint64_t address_space_user_resident_kib(const struct address_space *as)
+{ return as ? as->user_page_count * 4 : 0; }
 /** @brief Accept only a stack on a created address space. */
 bool address_space_map_user_stack(struct address_space *as, uint64_t top)
 { assert(as->cr3 && top); return true; }
@@ -94,7 +98,11 @@ static void control(const struct vfs_path *group, const char *name, const char *
         assert(!path.mount->ops->write(path.mount->context, &node, 0, text, strlen(text), &count));
     else
         assert(!path.mount->ops->read(path.mount->context, &node, 0, bytes, sizeof(bytes), &count, 0));
-    assert(count == strlen(text) && (write || !memcmp(bytes, text, count)));
+    if (count != strlen(text) || (!write && memcmp(bytes, text, count))) {
+        fprintf(stderr, "cgroup control %s returned %u bytes '%.*s', expected '%s'\n",
+                name, count, (int)count, bytes, text);
+        abort();
+    }
     vfs_path_put(&path);
 }
 
@@ -114,7 +122,14 @@ static void cpu_stat(const struct vfs_path *group, uint64_t user, uint64_t syste
     snprintf(expected, sizeof(expected), "usage_usec %llu\nuser_usec %llu\nsystem_usec %llu\n",
              (unsigned long long)(user + system), (unsigned long long)user,
              (unsigned long long)system);
-    control(group, "cpu.stat", expected, false);
+    struct vfs_path path;
+    char bytes[256];
+    uint32_t count = 0;
+    assert(!vfs_path_lookup_child(group, "cpu.stat", &path));
+    assert(!path.mount->ops->read(path.mount->context, vfs_path_node(&path), 0,
+                                  bytes, sizeof(bytes), &count, 0));
+    assert(count >= strlen(expected) && !memcmp(bytes, expected, strlen(expected)));
+    vfs_path_put(&path);
 }
 
 /** @brief Exercise SMP settlement, migration, exit tails and retained ancestor history. */
@@ -205,6 +220,70 @@ static void check_cpu_accounting(const struct vfs_path *root, struct task *actor
     puts("PASS cgroup2 CPU: SMP user/system, migration, retirement, idle and deleted history");
 }
 
+/** @brief Exercise cpu.max throttling and memory.max page-charge events. */
+static void check_resource_controllers(const struct vfs_path *root, struct task *actor)
+{
+    control(root, "cgroup.controllers", "cpu memory pids\n", false);
+    control(root, "cgroup.subtree_control", "+cpu +memory", true);
+    struct vfs_path group = make_group(root, "limited");
+    control(&group, "cgroup.controllers", "cpu memory pids\n", false);
+    control(&group, "cpu.max", "10000 100000", true);
+    control(&group, "cpu.max", "10000 100000\n", false);
+    control(&group, "memory.max", "8192", true);
+    control(&group, "memory.max", "8192\n", false);
+    control(&group, "cgroup.procs", "0", true);
+
+    fixture_uptime_us = 1000000;
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    cgroup2_account_cpu(actor, 1, false);
+    assert(!cgroup2_cpu_allowed(actor));
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    fixture_uptime_us += 100000;
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    assert(cgroup2_cpu_allowed(actor));
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    struct vfs_path cpu_stat_path;
+    char cpu_stat_text[256] = {0};
+    uint32_t cpu_stat_bytes = 0;
+    assert(!vfs_path_lookup_child(&group, "cpu.stat", &cpu_stat_path));
+    assert(!cpu_stat_path.mount->ops->read(cpu_stat_path.mount->context,
+        vfs_path_node(&cpu_stat_path), 0, cpu_stat_text, sizeof(cpu_stat_text) - 1,
+        &cpu_stat_bytes, 0));
+    cpu_stat_text[cpu_stat_bytes] = 0;
+    assert(strstr(cpu_stat_text, "nr_periods ") && strstr(cpu_stat_text, "nr_throttled ") &&
+           strstr(cpu_stat_text, "throttled_usec "));
+    vfs_path_put(&cpu_stat_path);
+
+    sched_task_as(actor)->user_page_count = 1;
+    control(&group, "memory.current", "4096\n", false);
+    struct task rejected = *actor;
+    rejected.pid = rejected.tgid = INT32_MAX;
+    /* The fixture has no task at this ID, so the rejection records the event
+     * without injecting a signal into the live actor. */
+    rejected.cgroup = actor->cgroup;
+    control(&group, "memory.max", "4096", true);
+    struct cgroup *reservation = NULL;
+    assert(cgroup2_memory_fault_reserve(&rejected, &reservation) == -ENOMEM);
+    assert(!reservation);
+    control(&group, "memory.events",
+        "low 0\nhigh 0\nmax 1\noom 1\noom_kill 1\noom_group_kill 0\n", false);
+    control(&group, "memory.events.local",
+        "low 0\nhigh 0\nmax 1\noom 1\noom_kill 1\noom_group_kill 0\n", false);
+    control(&group, "memory.max", "8192", true);
+    struct cgroup *member = actor->cgroup;
+    assert(member && !cgroup2_memory_fault_reserve(actor, &reservation));
+    assert(reservation == member && member->memory_reserved_bytes == 4096);
+    control(root, "cgroup.procs", "0", true);
+    assert(actor->cgroup != member && member->memory_reserved_bytes == 4096);
+    cgroup2_memory_fault_complete(reservation);
+    assert(!member->memory_reserved_bytes);
+    sched_task_as(actor)->user_page_count = 0;
+    assert(!group.mount->ops->remove_node(group.mount->context, &group, true));
+    vfs_path_put(&group);
+    puts("PASS cgroup2 cpu.max throttling and memory.max resident-page enforcement");
+}
+
 /** @brief Check fork, internal publication, exit and reap against a real hierarchy. */
 int main(void)
 {
@@ -292,6 +371,7 @@ int main(void)
     vfs_path_put(&caller);
     vfs_path_put(&parent);
     check_cpu_accounting(&root, actor);
+    check_resource_controllers(&root, actor);
     vfs_path_put(&root);
     assert(!vfs_namespace_destroy(&ns));
     cgroup2_service(16);

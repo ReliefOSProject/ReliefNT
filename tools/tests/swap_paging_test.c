@@ -40,6 +40,8 @@ static struct task *fixture_extra_task;
 struct task *sched_task_at(uint32_t index)
 { return index == 0 ? current_task : index == 1 ? fixture_extra_task : NULL; }
 #endif
+int kernel_signal_fatal_pending(const struct task *task)
+{ (void)task; return 0; }
 
 /** @brief Read fixture PMM reference counts without changing ownership.
  * @param physical Aligned fixture frame. @return Current count or zero.

@@ -33,5 +33,6 @@ ReliefNT 在原生 x86-64 Linux 系统调用 ABI 中支持 ``pidfd_open(2)`` 和
 目前置零，且不累计已由该子进程回收的后代的用量。没有事件时不写入该结构。
 
 当前不支持 ``pidfd_getfd``、``CLONE_PIDFD``、``PIDFD_SIGNAL_PROCESS_GROUP``
-或 PID 命名空间相关的 pidfs ioctl。不要将头文件中已有的系统调用号或
-clone 标志视为这些功能已实现。
+或 PID 命名空间专用的 pidfs ioctl。不要将头文件中已有的系统调用号或
+clone 标志视为这些功能已实现。PID 命名空间编号转换见
+:doc:`pid-namespaces`。

@@ -806,6 +806,10 @@ static void test_proc_mount_namespace_handles(void)
     assert(entry.type == RELIEFOS_FS_TYPE_SYMLINK && !strcmp(entry.name, "uts"));
     assert(proc_readdir("/proc/43/ns", &cursor, &entry) == 1);
     assert(entry.type == RELIEFOS_FS_TYPE_SYMLINK && !strcmp(entry.name, "net"));
+    assert(proc_readdir("/proc/43/ns", &cursor, &entry) == 1);
+    assert(entry.type == RELIEFOS_FS_TYPE_SYMLINK && !strcmp(entry.name, "pid"));
+    assert(proc_readdir("/proc/43/ns", &cursor, &entry) == 1);
+    assert(entry.type == RELIEFOS_FS_TYPE_SYMLINK && !strcmp(entry.name, "pid_for_children"));
     assert(!proc_readdir("/proc/43/ns", &cursor, &entry));
     cursor = 0;
     bool listed = false;

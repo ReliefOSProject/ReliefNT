@@ -3,8 +3,55 @@
 #include "procfs_directories_test.c"
 #undef main
 #include "../../kernel/syscall/internal.h"
+#include <reliefnt/pid_namespace.h>
 
 static char output[32768], sliced[32768];
+
+static void mounted_pid_namespace(void)
+{
+    struct pid_namespace *pid_ns = NULL;
+    assert(!pid_namespace_create(NULL, NULL, &pid_ns));
+    current.pid_ns = pid_ns;
+    current.pid_ns_for_children = pid_ns;
+    current.pid_map_count = 1;
+    current.pid_numbers[0] = (struct task_pid_number){
+        .namespace = pid_ns, .tid = 1, .tgid = 1};
+    extra_tasks[0] = (struct task){.pid = 100, .tgid = 100, .name = "nested",
+        .pid_map_count = 1,
+        .pid_numbers = {{.namespace = pid_ns, .tid = 2, .tgid = 2}}};
+    visible_tasks = 2;
+
+    struct vfs_mount *mount = NULL;
+    struct vfs_namespace ns = {0};
+    struct vfs_path root = {0}, path = {0};
+    struct vfs_open_file *file = NULL;
+    assert(!proc_create_vfs_mount(&mount));
+    assert(!vfs_namespace_init(&ns, mount));
+    vfs_mount_put(mount);
+    current.pid_ns = NULL;
+    assert(!vfs_namespace_root(&ns, &root));
+    assert(!vfs_path_lookup(&ns, &root, &root, "2/status", 0, &path));
+    assert(!vfs_file_open(&path, 0, &file));
+    uint32_t bytes = 0;
+    assert(!vfs_file_read(file, 0, output, sizeof(output) - 1, &bytes));
+    output[bytes] = 0;
+    assert(strstr(output, "Pid:\t2\n") && strstr(output, "NSpid:\t2\n"));
+    vfs_file_close(file);
+    vfs_path_put(&path);
+    assert(vfs_path_lookup(&ns, &root, &root, "100/status", 0, &path) == -ENOENT);
+    vfs_path_put(&root);
+    assert(!vfs_namespace_destroy(&ns));
+
+    current.pid_ns = NULL;
+    current.pid_ns_for_children = NULL;
+    current.pid_map_count = 0;
+    current.pid_numbers[0] = (struct task_pid_number){0};
+    sched_task_identity_detach(&extra_tasks[0]);
+    extra_tasks[0] = (struct task){0};
+    visible_tasks = 1;
+    assert(pid_ns->references == 1);
+    pid_namespace_put(pid_ns);
+}
 
 static size_t read_all(const char *path)
 {
@@ -357,6 +404,7 @@ static void long_snapshots(void)
 
 int main(void)
 {
+    mounted_pid_namespace();
     namespace_status();
     thread_paths();
     thread_directory_links();

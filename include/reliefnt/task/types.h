@@ -10,6 +10,7 @@
 #include <reliefnt/trap.h>
 #include <reliefnt/types.h>
 #include <reliefnt/eevdf.h>
+#include <reliefnt/pid_namespace.h>
 #include <reliefnt/heap.h>
 #include <reliefos/auth_abi.h>
 #include <reliefnt/elf.h>
@@ -539,6 +540,11 @@ struct task {
     struct uts_namespace *uts_ns;
     /* Owned network scope, retained independently by each created socket. */
     struct net_namespace *net_ns;
+    /* Active PID namespace and namespace selected for future children. */
+    struct pid_namespace *pid_ns;
+    struct pid_namespace *pid_ns_for_children;
+    uint8_t pid_map_count;
+    struct task_pid_number pid_numbers[PID_NAMESPACE_MAX_LEVEL];
     /* Owned non-root membership or zombie charge, protected by scheduler_lock. */
     struct cgroup *cgroup;
     uint64_t proc_read_chars, proc_write_chars, proc_read_calls, proc_write_calls;
@@ -554,6 +560,19 @@ struct task {
     bool uname_linux;
     /* Process property on the thread-group leader; accessed atomically at runtime. */
     bool child_subreaper;
+    /* Linux ptrace relationship and resume state, protected by the execution
+     * writer and scheduler_lock where task scheduling state is changed. */
+    uint32_t ptrace_tracer_pid;
+    uint32_t ptrace_options;
+    uint32_t ptrace_event;
+    uint64_t ptrace_event_message;
+    uint64_t ptrace_orig_rax;
+    bool ptrace_seized;
+    bool ptrace_syscall;
+    bool ptrace_stop_syscall;
+    bool ptrace_entry_resume;
+    bool ptrace_stop_syscall_entry;
+    bool ptrace_single_step;
 #ifdef CONFIG_SECCOMP_FILTER
     struct seccomp_filter *seccomp_filter;
     uint32_t seccomp_count; /* Last published count, also visible for zombies. */
