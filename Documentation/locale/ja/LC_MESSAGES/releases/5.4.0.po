@@ -1,0 +1,98 @@
+# Japanese translations for ReliefNT.
+# Copyright (C) 2026 ReliefOS contributors
+# This file is distributed under the same license as the ReliefNT project.
+# FIRST AUTHOR <EMAIL@ADDRESS>, 2026.
+#
+msgid ""
+msgstr ""
+"Project-Id-Version: ReliefNT 5.4.0\n"
+"Report-Msgid-Bugs-To: EMAIL@ADDRESS\n"
+"POT-Creation-Date: 2026-12-06 02:19+0000\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language: ja\n"
+"Language-Team: ja <LL@li.org>\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Generated-By: Babel 2.18.0\n"
+
+msgid "ReliefNT 5.4.0"
+msgstr "ReliefNT 5.4.0"
+
+msgid "更新内容"
+msgstr "変更内容"
+
+msgid ""
+"增加挂载、用户、UTS 和网络命名空间的创建和切换，提供 procfs 句柄、UID/GID "
+"映射及按命名空间检查能力的机制。挂载支持递归绑定、传播、延迟卸载和新的文件系统上下文接口。网络命名空间分别管理套接字、回环接口和路由，物理网卡仍归初始网络命名空间。"
+msgstr ""
+"マウント、ユーザー、UTS、ネットワークの各名前空間の作成と切り替えに対応しました。procfs のハンドル、UID/GID "
+"マッピング、名前空間単位のケーパビリティ検査を提供します。マウントは再帰バインド、伝播、遅延アンマウント、新しいファイルシステムコンテキスト API "
+"に対応します。ネットワーク名前空間はソケット、ループバックインターフェース、経路を個別に管理し、物理 NIC は初期ネットワーク名前空間に残ります。"
+
+msgid ""
+"增加 cgroup v2 统一层级、pids 控制器、分层 CPU 用量统计和子树委派。加入可写 devtmpfs、独立 devpts 实例、udev 事件传递和启动 ID，补齐 "
+"systemd、logind 及 glibc 所需的部分进程、文件描述符、锁、日志及关机行为。"
+msgstr ""
+"cgroup v2 の統合階層、pids コントローラー、階層的な CPU 使用量計測、サブツリーの委譲を追加しました。書き込み可能な devtmpfs、独立した devpts "
+"インスタンス、udev イベント配信、ブート ID を追加し、systemd、logind、glibc が利用するプロセス、ファイル記述子、ロック、ログ、シャットダウンの動作を補いました。"
+
+msgid ""
+"扩展 rtnetlink、IPv6 地址和路由、组播及 ping 错误队列，支持 systemd-networkd 和 systemd-resolved "
+"所需的网络操作。改进以太网收包批处理、套接字轮询和可并行的管道读写，减少不必要的唤醒。"
+msgstr ""
+"rtnetlink、IPv6 アドレスと経路、マルチキャスト、ping エラーキューを拡張し、systemd-networkd と systemd-resolved "
+"が必要とするネットワーク操作に対応しました。Ethernet の受信バッチ処理、ソケットポーリング、パイプの並列入出力を改善し、不要なウェイクアップを削減しました。"
+
+msgid ""
+"支持 dracut 未压缩 CPIO 的文件名填充，并为块文件系统提供文件系统上下文。新增可选的 ext4 直接根启动，失败后回到 initramfs。改进 ext4 "
+"日志与小读批处理、分区表重读后的设备节点发布，以及 Bochs VBE 的初始像素格式。"
+msgstr ""
+"dracut が生成する非圧縮 CPIO のファイル名パディングと、ブロックファイルシステムのコンテキストに対応しました。必要に応じて ext4 ルートから直接起動し、失敗時は "
+"initramfs にフォールバックできます。ext4 のジャーナル処理と小規模読み込みのバッチ処理、パーティションテーブル再読込後のデバイスノード公開、Bochs VBE "
+"の初期ピクセル形式を改善しました。"
+
+msgid "破坏性更新"
+msgstr "破壊的変更"
+
+msgid ""
+"**是，涉及旧引导介质、私有 ABI 和内核模块。** 移除旧的安装器块 RAM 盘入口及部分私有用户态接口。自制介质应使用当前 Multiboot2 和 initramfs "
+"交接方式，私有接口的调用者应迁移到对应的 Linux 接口。旧版原生模块及其 SDK 需要针对本版重建。"
+msgstr ""
+"**あり。旧起動メディア、独自 ABI、カーネルモジュールに影響します。** 旧インストーラーのブロック RAM "
+"ディスク用エントリーポイントと、一部の独自ユーザー空間インターフェースを削除しました。独自メディアでは現在の Multiboot2 と initramfs "
+"の引き渡し方法を使い、独自インターフェースの呼び出しは対応する Linux インターフェースに移行してください。古いネイティブモジュールと SDK は本版向けに再ビルドが必要です。"
+
+msgid "更新与迁移注意事项"
+msgstr "更新と移行の注意事項"
+
+msgid ""
+"本次为**源码发布**。保留可启动的旧内核与配套 initramfs，对自定义配置运行 ``olddefconfig``，配套重建内核、模块和 initramfs。Multiboot 的 "
+"``initramfs`` 模块使用未压缩的 newc 或 crc CPIO。"
+msgstr ""
+"今回は **ソースリリース** です。起動可能な旧カーネルと対応する initramfs を残し、独自設定に ``olddefconfig`` を実行してカーネル、モジュール、initramfs"
+" をまとめて再ビルドしてください。Multiboot の ``initramfs`` モジュールは非圧縮の newc または crc CPIO を使用します。"
+
+msgid ""
+"版本检查覆盖内核版本字符串、数字宏和版本后缀。ABI 布局检查仍会报告先前移除的 ``reliefos_dynamic_launch`` 和 "
+"``reliefos_elf_abi_note``。本次未执行 QEMU、VMware 或实体硬件启动验收。"
+msgstr ""
+"カーネルのバージョン文字列、数値マクロ、サフィックスを検証しました。ABI レイアウト検査では、以前に削除された ``reliefos_dynamic_launch`` と "
+"``reliefos_elf_abi_note`` が引き続き報告されます。今回は QEMU、VMware、実機での起動検証を行っていません。"
+
+msgid "开发者提示"
+msgstr "開発者向け情報"
+
+msgid ""
+"``configs/build-version`` 的基准值为 **5.4.0**，生成数字字段为 **5/4/0**。生成的完整内核版本仍受 31 "
+"字节限制，构建外部模块时请使用该内核的导出头文件和匹配的 ABI 标识。"
+msgstr ""
+"``configs/build-version`` の基本値は **5.4.0**、生成される数値フィールドは **5/4/0** です。生成される完全なカーネルバージョンは引き続き 31 "
+"バイト以内です。外部モジュールには対象カーネルのエクスポート済みヘッダーと対応する ABI 識別子を使用してください。"
+
+msgid "发布范围从上一版本提交 ``1b79554d2604ba3b771ef83150e79791fd517fcd`` 之后起，至本次版本提交止，涵盖 ReliefNT 仓库中生效的变更。"
+msgstr ""
+"前回のバージョンコミット ``1b79554d2604ba3b771ef83150e79791fd517fcd`` の直後から今回のバージョンコミットまでに ReliefNT "
+"で有効となった変更を対象とします。"
