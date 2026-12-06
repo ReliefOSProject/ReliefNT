@@ -50,10 +50,10 @@ def main():
         for case in cases:
             if case.startswith('trap-') or case == 'vfork-fault':
                 sources = ['tools/tests/memory_pressure_vfork_fault_test.c' if case == 'vfork-fault'
-                           else 'tools/tests/memory_pressure_no_victim_test.c', 'kernel/sched/core.c',
+                           else 'tools/tests/memory_pressure_no_victim_test.c', 'kernel/sched/accounting.c', 'kernel/sched/core.c',
                     'kernel/sched/wait.c', 'kernel/sched/identity.c', 'kernel/sched/oom.c',
-                    'kernel/sync/wait.c', 'mm/reclaim/pressure.c', 'mm/reclaim/wait.c',
-                    'mm/reclaim/oom.c', 'mm/cache/page_cache.c', 'fs/vfs/mount_tree.c', 'fs/vfs/lookup_cache.c',
+                    'kernel/sync/wait.c', 'mm/reclaim/pressure.c', 'mm/reclaim/wait.c', 'block/core/storage_wait.c',
+                    'mm/reclaim/oom.c', 'mm/cache/page_cache.c', 'fs/vfs/mount_tree.c', 'kernel/sched/user_namespace.c', 'fs/vfs/lookup_cache.c',
                     'fs/vfs/file.c', 'fs/vfs/open.c', 'fs/vfs/attributes.c', 'fs/vfs/exec_file.c',
                     'mm/swap/area.c', 'mm/swap/slot.c', 'mm/swap/paging.c',
                     '-Wl,--wrap=vfs_exec_source_get', '-Wl,--wrap=vfs_exec_source_put']
@@ -71,6 +71,7 @@ def main():
                 argument = None
             elif case == 'lifecycle':
                 sources = ['-UCONFIG_SWAP', 'tools/tests/memory_pressure_oom_lifecycle_test.c', 'kernel/signal/signal_queue.c',
+                           'fs/vfs/lookup_cache.c',
                            'kernel/sched/oom.c', 'mm/reclaim/oom.c']
                 argument = None
             elif case in ('old-fault', 'old-fault-integration'):
@@ -78,8 +79,8 @@ def main():
                            else 'tools/tests/memory_pressure_fault_test.c', 'kernel/sched/core.c']
                 if case.endswith('integration'):
                     sources += ['kernel/sched/wait.c', 'kernel/sched/oom.c', 'kernel/sync/wait.c',
-                                'mm/reclaim/pressure.c', 'mm/reclaim/wait.c']
-                sources += ['mm/cache/page_cache.c', 'fs/vfs/mount_tree.c', 'fs/vfs/lookup_cache.c', 'fs/vfs/file.c',
+                                'mm/reclaim/pressure.c', 'mm/reclaim/wait.c', 'block/core/storage_wait.c']
+                sources += ['kernel/sched/accounting.c', 'mm/cache/page_cache.c', 'fs/vfs/mount_tree.c', 'kernel/sched/user_namespace.c', 'fs/vfs/lookup_cache.c', 'fs/vfs/file.c',
                             'fs/vfs/open.c', 'fs/vfs/attributes.c', 'fs/vfs/exec_file.c',
                             'mm/swap/area.c', 'mm/swap/slot.c', 'mm/swap/paging.c',
                             '-Wl,--wrap=vfs_exec_source_get', '-Wl,--wrap=vfs_exec_source_put']

@@ -147,7 +147,6 @@ static int fail_page_after = -1;
 static unsigned emergency_page_attempts;
 static unsigned page_retains;
 static bool allow_shared_write_grant;
-static unsigned shared_write_grants;
 static unsigned user_tlb_flush_calls;
 static uint64_t user_tlb_flush_probe_page;
 static uint64_t retired_probe_page;
@@ -227,8 +226,6 @@ int page_cache_retain(uint64_t page) { (void)page; return -1; }
 int page_cache_lookup(const struct storage_node *node, uint64_t offset, uint64_t *phys)
 { (void)node; (void)offset; (void)phys; return -1; }
 void page_cache_release(uint64_t page) { (void)page; abort(); }
-void page_cache_mark_shared_writable(uint64_t page)
-{ assert(allow_shared_write_grant && page); ++shared_write_grants; }
 /** @brief Reject unexpected file I/O. @param node Ignored file. @param offset Offset.
  * @param loader Ignored loader. @param context Ignored state. @param phys Unused output.
  * @return Never returns.
@@ -1082,10 +1079,11 @@ static void test_effective_revision_boundaries(void)
     assert(address_space_map_user_page(as, address, frame, RELIEFNT_PAGE_NOEXEC |
                                        RELIEFNT_PAGE_WRITE_NOTIFY | RELIEFNT_PAGE_SHARED));
     rev = mm_context_vma_revision(as);
-    allow_shared_write_grant = true; shared_write_grants = 0;
+    allow_shared_write_grant = true;
     assert(!syscall_mm_mprotect(address, 4096, 3));
     allow_shared_write_grant = false;
-    assert(shared_write_grants == 1 && mm_context_vma_revision(as) == rev);
+    assert(mm_context_vma_revision(as) == rev);
+    assert(address_space_user_page_flags(as,address) & RELIEFNT_PAGE_WRITE_NOTIFY);
     assert(address_space_user_page_phys(as, address) == frame && as->user_page_count == 1);
     assert(task_vma_containing(current, address, address + 2 * 4096));
     teardown();

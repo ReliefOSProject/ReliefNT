@@ -190,7 +190,6 @@ int64_t syscall_mm_mprotect(uint64_t addr, uint64_t len, uint64_t prot)
                 !(vma->flags & (TASK_VMA_FLAG_DEVICE | TASK_VMA_FLAG_SYSV_SHM)) &&
                 !(vma->file_node.flags & STORAGE_NODE_FLAG_TMPFS) && page_cache_owns(phys)) {
                 if (prot & LINUX_PROT_WRITE) {
-                    page_cache_mark_shared_writable(phys);
                     leaf_flags=(leaf_flags&~RELIEFNT_PAGE_WRITABLE)|RELIEFNT_PAGE_WRITE_NOTIFY;
                 }
             }

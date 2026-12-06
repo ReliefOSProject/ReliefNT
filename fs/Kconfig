@@ -5,8 +5,23 @@ config BLK_DEV_INITRD
     bool
     default y
     help
-      Build the early memory-root loader for uncompressed newc and crc
-      archives supplied as the initramfs Multiboot module.
+      Load Linux newc and crc initramfs archives supplied as a Multiboot module.
+
+config RD_GZIP
+    bool "Support gzip-compressed initramfs"
+    depends on BLK_DEV_INITRD
+    default y
+
+config RD_ZSTD
+    bool "Support Zstandard-compressed initramfs"
+    depends on BLK_DEV_INITRD
+    default y
+
+config RELIEFNT_INFLATE
+    def_bool RD_GZIP || SQUASHFS
+
+config RELIEFNT_ZSTD_DECOMPRESS
+    def_bool RD_ZSTD || SQUASHFS
 
 config RELIEFNT_INITRAMFS_PADDED_NAMES
     def_bool BLK_DEV_INITRD

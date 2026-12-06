@@ -63,13 +63,14 @@ static void audio_work(struct kernel_work *work,void *context)
  */
 static void network_rx_work(struct kernel_work *work,void *context)
 { (void)work;(void)context;net_poll_rx_budget(32); }
-/** @brief Service aged metadata groups even when there are no later writers.
+/** @brief Service dirty mapped pages and aged native metadata.
  * @param work Permanent storage work. @param context Unused NULL.
  */
 static void storage_work(struct kernel_work *work,void *context)
 {
-    (void)context;storage_writeback_expired(time_ticks());
-    (void)kernel_queue_delayed_work(work,RELIEFNT_TICK_HZ);
+    (void)context;
+    bool wrote = storage_writeback_expired(time_ticks());
+    (void)kernel_queue_delayed_work(work, wrote ? 1 : RELIEFNT_TICK_HZ);
 }
 static struct kernel_work storage=KERNEL_WORK_INIT(storage_work,NULL);
 static struct kernel_work network=KERNEL_WORK_INIT(network_work,NULL);

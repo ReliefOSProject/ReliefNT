@@ -31,6 +31,8 @@ int user_copy_to_task(struct task *task, uint64_t address, const void *source, u
 bool user_range_ok(uint64_t address, uint64_t size)
 { return address >= 4096 && address + size >= address; }
 bool user_range_writable(uint64_t address, uint64_t size) { return user_range_ok(address, size); }
+/** @brief Job-control boundary for a fixture with no native storage. */
+void storage_pause_task_io(uint32_t pid) { assert(pid); }
 int kernel_signal_queue_task(struct task *task, int sig)
 { assert(task && sig); ++direct_calls; return 0; }
 int kernel_signal_queue_task_info(struct task *task, int sig, const struct linux_siginfo *info)

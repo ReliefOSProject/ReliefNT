@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "internal.h"
 #include "codecs/interface.h"
+#include "../../lib/decompress/inflate.h"
 #include <reliefnt/mount.h>
 
 #define SQFS_COMP_OPTIONS 0x0400u
@@ -102,7 +103,7 @@ static int parse_tables(struct storage_volume *volume, const uint8_t *header)
 int sqfs_decompress(struct sqfs_super *fs, const uint8_t *src, uint32_t stored,
                     uint8_t *dst, uint32_t capacity, uint32_t *size)
 {
-    if (fs->compression == SQFS_GZIP) return sqfs_inflate(src, stored, dst, capacity, size);
+    if (fs->compression == SQFS_GZIP) return zlib_inflate(src, stored, dst, capacity, size);
     return sqfs_codec_decode(fs->compression, fs->codec, src, stored, dst, capacity, size);
 }
 

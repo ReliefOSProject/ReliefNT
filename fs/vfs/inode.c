@@ -3,6 +3,7 @@
 #include <reliefnt/page_cache.h>
 #include <reliefnt/permissions.h>
 #include <reliefnt/fsnotify_vfs.h>
+#include <reliefnt/sched.h>
 
 /* Reference backing objects independently of directory links. The storage
  * execution lock protects this list, lookup, unlink and inode allocation. */
@@ -351,15 +352,25 @@ int storage_write_held_node(struct storage_node *node, uint64_t offset,
     struct storage_volume *previous = NULL;
     kernel_execution_lock_irqsave(&flags);
     int ret = storage_select_node_volume(node, &previous);
+    uint32_t committed = 0;
     if (!ret) {
         storage_begin_mutation();
         ret = storage_inode_mutation_allowed(node);
+        struct storage_node before = *node;
+        bool cached = !(node->flags & STORAGE_NODE_FLAG_TMPFS) && page_cache_has_inode(node);
+        if (!ret && cached) ret = storage_inode_refresh(&before);
         if(!ret) {
             const struct storage_filesystem_ops *ops=g_storage.fs_ops;
-            ret=ops && ops->write ? ops->write(&g_storage,node,offset,buffer,length,written) : -EOPNOTSUPP;
+            ret=ops && ops->write ? ops->write(&g_storage,node,offset,buffer,length,&committed) : -EOPNOTSUPP;
+            if (committed > length) { committed = 0; ret = -EIO; }
+            if (cached && committed) {
+                if (offset > before.size) page_cache_zero_range(node, before.size, offset - before.size);
+                page_cache_write_update(node, offset, buffer, committed);
+            }
         }
     }
     storage_restore_volume(previous);
+    if (written) *written = committed;
     kernel_execution_unlock_irqrestore(flags);
     return ret;
 }
@@ -378,12 +389,26 @@ int storage_truncate_held_node(struct storage_node *node, uint64_t length)
     struct storage_volume *previous = NULL;
     kernel_execution_lock_irqsave(&flags);
     int ret = storage_select_node_volume(node, &previous);
+    struct storage_node before = *node;
+    bool disk_file = node->type == RELIEFOS_FS_TYPE_FILE && !(node->flags & STORAGE_NODE_FLAG_TMPFS);
     if (!ret) {
         storage_begin_mutation();
         ret=storage_inode_mutation_allowed(node);
+        if (!ret && disk_file) ret = storage_inode_refresh(&before);
         if(!ret) {
             const struct storage_filesystem_ops *ops=g_storage.fs_ops;
             ret=ops && ops->truncate ? ops->truncate(&g_storage,node,length) : -EOPNOTSUPP;
+            if (disk_file) {
+                uint64_t size = length;
+                if (ret) {
+                    /* Clustered backends may publish EOF before retiring old blocks. */
+                    struct storage_node after = *node;
+                    size = storage_inode_refresh(&after) ? before.size : after.size;
+                }
+                if (size < before.size) sched_truncate_file_mappings(node, size);
+                if (size > before.size && page_cache_has_inode(node))
+                    page_cache_zero_range(node, before.size, size - before.size);
+            }
         }
     }
     if (!ret) node->size = length;

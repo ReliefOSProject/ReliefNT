@@ -157,6 +157,10 @@ void sched_signal_discard(struct task *task, int signal_number)
         if (sched_task_tgid(tasks[i]) == sched_task_tgid(task)) kernel_signal_flush(tasks[i], false, bit);
 }
 
+/** @brief Stop or resume the thread group and release replayable stopped I/O.
+ * @param tgid Target group under execution ownership.
+ * @param signal_number Job-control stop signal or SIGCONT.
+ */
 void sched_signal_job_control(uint32_t tgid, int signal_number)
 {
     const uint64_t stopped = (1ULL << 18) | (1ULL << 19) | (1ULL << 20) | (1ULL << 21);
@@ -193,7 +197,10 @@ void sched_signal_job_control(uint32_t tgid, int signal_number)
         }
         task->wake_tick = 0;
         kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
-        if (signal_number != 18) task_sysv_sem_stop(task);
+        if (signal_number != 18) {
+            storage_pause_task_io(task->pid);
+            task_sysv_sem_stop(task);
+        }
     }
 }
 

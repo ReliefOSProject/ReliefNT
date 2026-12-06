@@ -15,6 +15,7 @@
 #include <reliefnt/pty.h>
 #include <reliefnt/sched.h>
 #include <reliefnt/smp.h>
+#include <reliefnt/storage_wait.h>
 #include <reliefnt/syscall.h>
 #include <reliefnt/swap.h>
 #include <reliefnt/time.h>
@@ -670,22 +671,16 @@ struct task *page_fault_dispatch(struct trap_frame *frame)
             return userland_schedule_from_frame(frame);
         }
     }
+    bool user_fault = frame && (frame->cs & 3ULL) == 3ULL;
+    uint64_t storage_generation = user_fault ? storage_wait_begin() : 0;
     /* Ring-3 entry owns exactly the outer writer here, with neither the fault
      * spinlock nor a reader/loader/usercopy transaction held. The current
      * backend completes one slot transfer synchronously under this boundary. */
-    if (frame && (frame->cs & 3ULL) == 3ULL) {
+    if (user_fault) {
         int swap_result = swap_resolve_fault(sched_current_task(), cr2, frame->error);
         if (swap_result != 0) {
             if (swap_result == SWAP_STORAGE_CONTENDED) {
-                /* No slot request exists. Wait without cancelling the owner,
-                 * and terminate a stopped owner's repeated no-progress case. */
-                struct task *task = sched_current_task();
-                int wait = memory_fault_storage_wait(task, cr2);
-                if (wait != -EAGAIN) {
-                    memory_wait_cancel(task);
-                    if (task) task->page_fault_signal = 7;
-                    signal_user_page_fault(frame, cr2);
-                }
+                memory_fault_storage_wait(sched_current_task(), storage_generation);
                 kernel_execution_unlock_irqrestore(execution_flags);
                 return userland_schedule_from_frame(frame);
             }
@@ -736,19 +731,13 @@ struct task *page_fault_dispatch(struct trap_frame *frame)
         kernel_execution_unlock_irqrestore(execution_flags);
         return userland_schedule_from_frame(frame);
     }
-    if (frame && (frame->cs & 3ULL) == 3ULL && fault_result == -EAGAIN) {
+    if (user_fault && fault_result == -EAGAIN) {
         /* A foreign asynchronous disk owner may prevent a valid file page-in
          * even though this fault forces synchronous reads. Let that owner run;
          * never sleep with the fault/loader lock or a newly allocated frame.
          * Re-entering the fault revalidates its VMA, permissions and PTE. */
-        struct task *task = sched_current_task();
         kernel_spin_unlock(&user_page_fault_lock);
-        int wait = memory_fault_storage_wait(task, cr2);
-        if (wait != -EAGAIN) {
-            memory_wait_cancel(task);
-            if (task) task->page_fault_signal = 7;
-            signal_user_page_fault(frame, cr2);
-        }
+        memory_fault_storage_wait(sched_current_task(), storage_generation);
         kernel_execution_unlock_irqrestore(execution_flags);
         return userland_schedule_from_frame(frame);
     }

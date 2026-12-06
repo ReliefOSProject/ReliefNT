@@ -554,6 +554,8 @@ bool address_space_user_page_writable(const struct address_space *as, uint64_t v
  * provider I/O, sleep, reference transfer or remote TLB flush is performed.
  */
 bool address_space_shared_write_fault(struct address_space *as, uint64_t vaddr);
+/** @brief Restore first-write notification on a writable shared cache leaf. */
+bool address_space_rearm_shared_write(struct address_space *as, uint64_t vaddr);
 bool address_space_user_page_is_device(const struct address_space *as, uint64_t vaddr);
 /**
  * @brief Report the address space's accounted user page mappings.

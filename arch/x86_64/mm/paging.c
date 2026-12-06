@@ -2837,6 +2837,29 @@ bool address_space_shared_write_fault(struct address_space *as, uint64_t vaddr)
     x86_64_invlpg(page); paging_note_mm_change(); return true;
 }
 
+/** @brief Rearm dirty tracking on a selected shared file PTE.
+ * @param as Address space stabilized by the execution writer.
+ * @param vaddr Page-aligned user address whose cache page is already dirty.
+ * @return True if changed. The caller must complete a TLB shootdown before I/O.
+ */
+bool address_space_rearm_shared_write(struct address_space *as, uint64_t vaddr)
+{
+    uint64_t *pte = address_space_pte(as, vaddr);
+    if (!pte) return false;
+    const uint64_t required = RELIEFNT_PAGE_USER | RELIEFNT_PAGE_SHARED;
+    uint64_t entry = __atomic_load_n(pte, __ATOMIC_SEQ_CST);
+    uint64_t replacement;
+    do {
+        if ((entry & required) != required || (entry & RELIEFNT_PAGE_DEVICE) ||
+            !(entry & (RELIEFNT_PAGE_WRITABLE | RELIEFNT_PAGE_DIRTY)))
+            return false;
+        replacement = entry & ~(RELIEFNT_PAGE_WRITABLE | RELIEFNT_PAGE_DIRTY);
+        if (entry & RELIEFNT_PAGE_WRITABLE) replacement |= RELIEFNT_PAGE_WRITE_NOTIFY;
+    } while (!__atomic_compare_exchange_n(pte, &entry, replacement,
+                                           false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));
+    return true;
+}
+
 /** @brief Test whether a user leaf is a borrowed device PFN mapping.
  * @param as Address space to inspect.
  * @param vaddr Address within the mapping.

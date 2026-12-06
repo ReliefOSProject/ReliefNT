@@ -56,6 +56,9 @@
 #endif
 #include "../../fs/ext_common/dir.c"
 #include "../../block/core/storage_sync.c"
+void syscall_mm_writeprotect_file(uint32_t volume, const struct storage_node *node,
+                                 uint64_t start, uint64_t end)
+{ (void)volume; (void)node; (void)start; (void)end; }
 #include "../../fs/iso9660/iso.c"
 #include "../../fs/iso9660/native.c"
 #include "modules/fat32.h"
@@ -120,7 +123,7 @@ void mm_free_pages(uint64_t address,uint32_t pages)
 { (void)pages;free((void *)(uintptr_t)address); }
 #ifndef RELIEFNT_FIXTURE_UNMAPPED_TRUNCATE
 void sched_truncate_file_mappings(const struct storage_node *node, uint64_t size)
-{ (void)node; (void)size; abort(); }
+{ assert(node); (void)size; /* This fixture has no mapped task PTEs. */ }
 #endif
 uint64_t mm_alloc_pages(uint32_t pages)
 { return test_fail_cache_alloc ? 0 : (uint64_t)(uintptr_t)calloc(pages, 4096); }
@@ -162,6 +165,20 @@ bool task_in_group(const struct task *task, uint32_t gid, bool real)
  * @param node Borrowed inode. @return Zero.
  */
 int page_cache_has_inode(const struct storage_node *node) { (void)node; return 0; }
+void page_cache_read_overlay(const struct storage_node *node, uint64_t offset,
+                             void *buffer, uint32_t length)
+{ (void)node; (void)offset; (void)buffer; (void)length; }
+void page_cache_write_update(const struct storage_node *node, uint64_t offset,
+                             const void *buffer, uint32_t length)
+{ (void)node; (void)offset; (void)buffer; (void)length; }
+int page_cache_writeback(uint32_t volume, const struct storage_node *node,
+                         uint64_t start, uint64_t end, uint32_t budget,
+                         const struct page_cache_writeback_ops *ops, void *context)
+{
+    (void)volume; (void)node; (void)start; (void)end; (void)budget;
+    assert(ops && context);
+    return 0; /* No mapped file pages in this fixture. */
+}
 /** @brief Accept a volume purge in the cache-free fixture. @param volume Slot. */
 void page_cache_forget_volume(uint32_t volume) { (void)volume; }
 /** @brief Accept a resize in the cache-free fixture.

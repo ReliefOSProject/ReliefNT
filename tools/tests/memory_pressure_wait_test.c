@@ -7,27 +7,29 @@
 #undef main
 #include "../../mm/reclaim/internal.h"
 #include <reliefnt/memory_pressure.h>
+#include <reliefnt/storage_wait.h>
 #include <linux/errno.h>
 
 static unsigned queue_depth;
 static uint64_t free_pages = 64, ticks = 100;
 static bool outer = true;
+static struct kernel_spinlock *locks[3];
 static int reclaim_result = -EAGAIN;
 static unsigned reclaim_calls;
 static enum pressure_stall_cause stall_cause;
-static uint64_t storage_progress;
+
 
 void kernel_spin_init(struct kernel_spinlock *lock) { lock->state = 0; }
 void kernel_spin_lock_irqsave(struct kernel_spinlock *lock, uint64_t *flags)
 {
     *flags = interrupts_enabled; interrupts_enabled = false;
     if (lock == &scheduler_lock) { assert(!scheduler_lock_depth); scheduler_lock_depth = 1; }
-    else { assert(!queue_depth && !scheduler_lock_depth); queue_depth = 1; }
+    else { assert(queue_depth < 3 && !scheduler_lock_depth); locks[queue_depth++] = lock; }
 }
 void kernel_spin_unlock_irqrestore(struct kernel_spinlock *lock, uint64_t flags)
 {
     if (lock == &scheduler_lock) { assert(scheduler_lock_depth); scheduler_lock_depth = 0; }
-    else { assert(queue_depth && !scheduler_lock_depth); queue_depth = 0; }
+    else { assert(queue_depth && locks[queue_depth - 1] == lock && !scheduler_lock_depth); --queue_depth; }
     interrupts_enabled = flags != 0;
 }
 bool kernel_execution_is_outermost(void) { return outer; }
@@ -39,7 +41,7 @@ int memory_try_reclaim_fault(uint32_t pages)
 int memory_try_reclaim_no_oom(uint64_t pages)
 { assert(pages > 5 && outer && !scheduler_lock_depth && !queue_depth); ++reclaim_calls; return reclaim_result; }
 enum pressure_stall_cause memory_reclaim_stall_cause(void) { return stall_cause; }
-uint64_t storage_completion_generation(void) { return storage_progress; }
+
 
 static void run_as(struct task *task)
 {
@@ -63,17 +65,23 @@ int main(void)
     assert(!memory_fault_oom(a, 0x5000) && !a->waiting_queue);
 
     reclaim_result = -EAGAIN; stall_cause = PRESSURE_STALL_STORAGE;
-    /* A different owner can hold the global storage transaction while making
-     * repeated bounded I/O progress. That must restart this waiter's stall
-     * budget instead of converting a valid fault into SIGBUS. */
-    for (unsigned round = 0; round < 3; ++round) {
-        for (unsigned i = 0; i < 499; ++i) {
-            ++ticks; run_as(a);
-            assert(memory_fault_storage_wait(a, 0x6100) == -EAGAIN && a->waiting_queue);
+    /* Temporary storage contention may last beyond the old fault stall budget. */
+    for (unsigned i = 0; i < 1502; ++i) {
+        ++ticks;
+        run_as(a);
+        uint64_t generation = storage_wait_begin();
+        assert(memory_fault_storage_wait(a, generation) == -EAGAIN && a->waiting_queue);
+        assert(a->state == TASK_BLOCKED);
+        if (i == 1501) {
+            storage_completion_notify();
+            assert(a->state == TASK_READY && !a->waiting_queue);
         }
-        ++storage_progress; ++ticks; run_as(a);
-        assert(memory_fault_storage_wait(a, 0x6100) == -EAGAIN && a->waiting_queue);
     }
+    run_as(a);
+    uint64_t observed = storage_wait_begin();
+    storage_completion_notify(); /* Completion before registration cannot be lost. */
+    assert(memory_fault_storage_wait(a, observed) == -EAGAIN && !a->waiting_queue);
+    assert(a->state == TASK_RUNNING);
     memory_wait_cancel(a);
     for (unsigned i = 0; i < 12; ++i) {
         run_as(a); assert(memory_fault_oom(a, 0x6000) == -EAGAIN && a->waiting_queue);
@@ -84,13 +92,6 @@ int main(void)
     }
     ++ticks;
     run_as(a); assert(memory_fault_oom(a, 0x6000) == -EBUSY && !a->waiting_queue);
-    unsigned before_reclaim = reclaim_calls;
-    for (unsigned i = 0; i < 500; ++i) {
-        ++ticks; run_as(a); assert(memory_fault_storage_wait(a, 0x6100) == -EAGAIN && a->waiting_queue);
-    }
-    ++ticks;
-    run_as(a); assert(memory_fault_storage_wait(a, 0x6100) == -EBUSY && !a->waiting_queue);
-    assert(reclaim_calls == before_reclaim);
     stall_cause = PRESSURE_STALL_VICTIM;
     for (unsigned i = 0; i < 3000; ++i) {
         ++ticks; run_as(a); assert(memory_fault_oom(a, 0x7000) == -EAGAIN && a->waiting_queue);

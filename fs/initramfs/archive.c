@@ -52,68 +52,114 @@ static bool archive_type_valid(uint32_t mode,uint32_t size)
         type==LINUX_S_IFBLK || type==LINUX_S_IFIFO || type==LINUX_S_IFSOCK);
 }
 
-/** @brief Walk bounded newc/crc records with NUL-padded names and archive markers.
- * @param image Stable length-byte input, nullable only for empty input.
- * @param length Complete source length. @param visitor Optional pinned callback;
- * NULL entry signals trailer, nonNULL fields borrow exact source bytes.
- * @param context Borrowed caller callback state.
- * @return Zero or input/format/checksum/unsupported/callback errno. No archive
- * writes, allocation, lock or I/O. A callback error terminates immediately;
- * Filename fields may include trailing NUL padding up to Linux PATH_MAX;
- * callbacks receive the actual name length. Callers own rollback, source
- * lifetime and any hard-link tuple allocations.
- */
-int initramfs_scan(const void *image,size_t length,
-                      int (*visitor)(void *,const struct initramfs_entry *),void *context)
+#define CPIO_HEADER_SIZE 110u
+
+/** @brief Decode fixed newc metadata after all 110 header bytes are present. */
+static int parse_header(struct initramfs_parser *parser)
 {
-    if(!image && length)return -EINVAL;
-    const uint8_t *bytes=image;size_t position=0;
-    while(position<length) {
-        while(position<length && !bytes[position])++position;
-        if(position==length)return 0;
-        size_t header=position,remaining=length-header;
-        if(remaining>=2 && bytes[header]==0x1f && bytes[header+1]==0x8b)return -EOPNOTSUPP;
-        if(remaining<110)return -ENOEXEC;
-        bool crc=archive_equal(bytes+header,"070702",6);
-        if(!crc && !archive_equal(bytes+header,"070701",6))return -ENOEXEC;
-        uint32_t field[13];
-        for(unsigned i=0;i<13;++i)if(!archive_hex(bytes+header+6+i*8,&field[i]))return -ENOEXEC;
-        uint32_t names=field[11],size=field[6];
-        if(!names || names>LINUX_PATH_MAX || names>remaining-110)return -ENOEXEC;
-        const uint8_t *name=bytes+header+110;
-        uint32_t name_length=0;
-        while(name_length<names && name[name_length])++name_length;
-        if(name_length==names)return -ENOEXEC;
-        for(uint32_t i=name_length+1;i<names;++i)if(name[i])return -ENOEXEC;
-        size_t name_end=110u+(size_t)names;
-        if(name_end>SIZE_MAX-3)return -ENOEXEC;
-        size_t data_relative=(name_end+3)&~(size_t)3;
-        if(data_relative>remaining || size>remaining-data_relative)return -ENOEXEC;
-        const uint8_t *data=bytes+header+data_relative;
-        bool trailer=name_length==10 && archive_equal(name,"TRAILER!!!",10);
-        if(trailer ? size!=0 : !archive_type_valid(field[1],size))return -ENOEXEC;
-        if(!crc && field[12])return -ENOEXEC;
-        if(crc) {
-            uint32_t checksum=0;
-            for(uint32_t i=0;i<size;++i)checksum+=data[i];
-            if(checksum!=field[12])return -EBADMSG;
+    const uint8_t *bytes = parser->field;
+    parser->crc = archive_equal(bytes, "070702", 6);
+    if (!parser->crc && !archive_equal(bytes, "070701", 6)) return -ENOEXEC;
+    uint32_t field[13];
+    for (unsigned i = 0; i < 13; ++i)
+        if (!archive_hex(bytes + 6 + i * 8, &field[i])) return -ENOEXEC;
+    uint32_t names = field[11];
+    if (!names || names > LINUX_PATH_MAX || (!parser->crc && field[12]))
+        return -ENOEXEC;
+    parser->entry = (struct initramfs_entry){
+        .name = (const char *)parser->field,
+        .size = field[6], .inode = field[0], .mode = field[1],
+        .uid = field[2], .gid = field[3], .links = field[4], .mtime = field[5],
+        .device_major = field[7], .device_minor = field[8],
+        .rdevice_major = field[9], .rdevice_minor = field[10],
+    };
+    parser->names = names;
+    parser->name_extent = ((CPIO_HEADER_SIZE + names + 3) & ~3u) - CPIO_HEADER_SIZE;
+    parser->expected_sum = field[12];
+    parser->data_sum = 0;
+    parser->used = 0;
+    parser->state = INITRAMFS_NAME;
+    return 0;
+}
+
+/** @brief Validate a newc name, including dracut's optional NUL padding. */
+static int parse_name(struct initramfs_parser *parser)
+{
+    uint32_t length = 0;
+    while (length < parser->names && parser->field[length]) ++length;
+    if (length == parser->names) return -ENOEXEC;
+    for (uint32_t i = length + 1; i < parser->names; ++i)
+        if (parser->field[i]) return -ENOEXEC;
+    parser->entry.name_length = length;
+    parser->trailer = length == 10 && archive_equal(parser->field, "TRAILER!!!", 10);
+    if (parser->trailer ? parser->entry.size != 0 :
+        !archive_type_valid(parser->entry.mode, parser->entry.size)) return -ENOEXEC;
+    parser->used = 0;
+    parser->state = INITRAMFS_BODY;
+    if (!parser->visitor || !parser->visitor->start) return 0;
+    return parser->visitor->start(parser->context, parser->trailer ? NULL : &parser->entry);
+}
+
+int initramfs_feed(struct initramfs_parser *parser, const uint8_t *input,
+                   size_t *length, bool outer)
+{
+    size_t size = *length, position = 0;
+    while (position < size ||
+           (parser->state == INITRAMFS_BODY && parser->used == parser->entry.size)) {
+        if (parser->state == INITRAMFS_PADDING) {
+            if (!input[position]) {
+                if (parser->padding) --parser->padding;
+                ++position;
+                continue;
+            }
+            if (parser->padding) return -ENOEXEC;
+            if (input[position] != '0') {
+                if (!outer) return -ENOEXEC;
+                parser->alignment = (parser->alignment + position) & 3u;
+                *length = position;
+                return 1;
+            }
+            if ((parser->alignment + position) & 3u) return -ENOEXEC;
+            parser->state = INITRAMFS_HEADER;
         }
-        struct initramfs_entry entry={.name=(const char *)name,.name_length=name_length,.data=data,.size=size,
-            .inode=field[0],.mode=field[1],.uid=field[2],.gid=field[3],.links=field[4],.mtime=field[5],
-            .device_major=field[7],.device_minor=field[8],.rdevice_major=field[9],.rdevice_minor=field[10]};
-        if(visitor) {
-            int rc=visitor(context,trailer ? NULL : &entry);
-            if(rc)return rc<0 ? rc : -EINVAL;
+
+        if (parser->state == INITRAMFS_HEADER || parser->state == INITRAMFS_NAME) {
+            bool header = parser->state == INITRAMFS_HEADER;
+            uint32_t take = (header ? CPIO_HEADER_SIZE : parser->name_extent) - parser->used;
+            if (take > size - position) take = size - position;
+            __builtin_memcpy(parser->field + parser->used, input + position, take);
+            parser->used += take;
+            position += take;
+            if (parser->used != (header ? CPIO_HEADER_SIZE : parser->name_extent)) break;
+            int rc = header ? parse_header(parser) : parse_name(parser);
+            if (rc) return rc < 0 ? rc : -EINVAL;
+            continue;
         }
-        size_t end_relative=data_relative+(size_t)size;
-        position=header+end_relative;
-        size_t padding=(0u-end_relative)&3u;
-        /* EOF may terminate an archive without a trailer. Any following record
-         * still requires its complete zero alignment before a new header. */
-        while(padding && position<length) {
-            if(bytes[position])return -ENOEXEC;
-            ++position;--padding;
+
+        uint32_t take = parser->entry.size - parser->used;
+        if (take > size - position) take = size - position;
+        if (take) {
+            if (parser->crc)
+                for (uint32_t i = 0; i < take; ++i) parser->data_sum += input[position + i];
+            if (parser->visitor && parser->visitor->data) {
+                int rc = parser->visitor->data(parser->context, parser->used, input + position, take);
+                if (rc) return rc < 0 ? rc : -EINVAL;
+            }
+            parser->used += take;
+            position += take;
+        }
+        if (parser->used == parser->entry.size) {
+            if (parser->crc && parser->data_sum != parser->expected_sum) return -EBADMSG;
+            if (!parser->trailer && parser->visitor && parser->visitor->end) {
+                int rc = parser->visitor->end(parser->context, &parser->entry);
+                if (rc) return rc < 0 ? rc : -EINVAL;
+            }
+            parser->padding = (0u - parser->entry.size) & 3u;
+            parser->used = 0;
+            parser->state = INITRAMFS_PADDING;
         }
     }
+    parser->alignment = (parser->alignment + position) & 3u;
+    *length = position;
     return 0;
 }

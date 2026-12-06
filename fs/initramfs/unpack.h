@@ -3,7 +3,7 @@
 #define RELIEFNT_INITRAMFS_UNPACK_H
 #include <reliefnt/types.h>
 struct tmpfs_super;
-/** @brief Construct a private memory root from an uncompressed newc stream.
+/** @brief Construct a private memory root from Linux initramfs members.
  * @param image Stable readable length-byte archive, NULL permitted at length0.
  * @param length Complete archive extent; no borrowed archive bytes escape.
  * @param volume Reserved native identity for the resulting filesystem.

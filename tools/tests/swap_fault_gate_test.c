@@ -20,11 +20,10 @@ static bool gate_contended;
 static unsigned gate_sleeps;
 
 #ifndef PRESSURE_REAL_FIXTURE
-/* The storage-contention control models one timed wait; queue ownership and
- * the finite retry limit are exercised by the real pressure-wait fixture. */
-int memory_fault_storage_wait(struct task *task, uint64_t address)
+/* The storage-contention control models one wait with the dispatcher unlocked. */
+int memory_fault_storage_wait(struct task *task, uint64_t observed)
 {
-    assert(task == current && address == fault_address && !user_page_fault_lock.state &&
+    assert(task == current && observed == 0 && !user_page_fault_lock.state &&
            writer_owned() && execution_depth[cpu] == 1 && !reader_owned());
     sched_sleep_current_until(time_ticks() + 1u); return -EAGAIN;
 }

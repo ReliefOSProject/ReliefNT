@@ -14,7 +14,7 @@
  * report a missing API as a test failure rather than a linker error. */
 extern uint64_t page_cache_reclaim(uint64_t) __attribute__((weak));
 extern uint64_t page_cache_reclaimable_pages(void) __attribute__((weak));
-extern void page_cache_mark_shared_writable(uint64_t) __attribute__((weak));
+extern void page_cache_note_write(uint64_t) __attribute__((weak));
 
 #define SLOTS 4096u
 static atomic_uint live_pages, live_metadata, allocations, loads;
@@ -149,10 +149,10 @@ static void test_irq_reclaim(void)
  */
 static void test_budget(void)
 {
-    assert(page_cache_reclaim && page_cache_reclaimable_pages && page_cache_mark_shared_writable);
+    assert(page_cache_reclaim && page_cache_reclaimable_pages && page_cache_note_write);
     uint64_t a=load(0), b=load(1), c=load(2);
     page_cache_release(a); page_cache_release(b);
-    page_cache_mark_shared_writable(b); *(unsigned char *)(uintptr_t)b=0xab;
+    page_cache_note_write(b); *(unsigned char *)(uintptr_t)b=0xab;
     struct storage_node unknown=node; unknown.first_cluster=12; unknown.flags=STORAGE_NODE_FLAG_TMPFS;
     struct request req={.offset=0};
     assert(!page_cache_load(&unknown,0,loader,&req,&req.phys)); page_cache_release(req.phys);
@@ -209,8 +209,8 @@ static void test_metadata_failure(void)
  */
 static void test_dirty_replacement(void)
 {
-    assert(page_cache_mark_shared_writable && page_cache_reclaim);
-    uint64_t *pages=fill(); page_cache_mark_shared_writable(pages[0]);
+    assert(page_cache_note_write && page_cache_reclaim);
+    uint64_t *pages=fill(); page_cache_note_write(pages[0]);
     *(unsigned char *)(uintptr_t)pages[0]=0xad; page_cache_release(pages[0]);
     page_cache_release(pages[1]);
     uint64_t newer=load(SLOTS); check_page(0,pages[0],0xad);
@@ -226,10 +226,10 @@ static void test_dirty_replacement(void)
  */
 static void test_dirty_overflow(void)
 {
-    assert(page_cache_mark_shared_writable && page_cache_reclaim);
+    assert(page_cache_note_write && page_cache_reclaim);
     uint64_t *pages=fill();
     uint64_t extra=load(SLOTS); assert(atomic_load(&live_metadata)>0);
-    page_cache_mark_shared_writable(extra); *(unsigned char *)(uintptr_t)extra=0xbe;
+    page_cache_note_write(extra); *(unsigned char *)(uintptr_t)extra=0xbe;
     page_cache_release(extra); page_cache_release(extra);
     assert(page_cache_reclaim(UINT64_MAX)==0); check_page(SLOTS,extra,0xbe);
     for (unsigned i=0;i<SLOTS;++i) page_cache_release(pages[i]);
@@ -241,7 +241,7 @@ static void test_dirty_overflow(void)
 static void test_retired_overflow(void)
 {
     uint64_t *pages=fill(), old=load(SLOTS), alias=0;
-    page_cache_mark_shared_writable(old); *(unsigned char *)(uintptr_t)old=0xce;
+    page_cache_note_write(old); *(unsigned char *)(uintptr_t)old=0xce;
     page_cache_forget_node(&node);
     assert(page_cache_lookup(&node,0,&alias));
     assert(page_cache_lookup(&node,(uint64_t)SLOTS*4096,&alias));
@@ -330,7 +330,7 @@ static void test_cluster_identity(void)
 {
     node.flags=STORAGE_NODE_FLAG_EXFAT|STORAGE_NODE_FLAG_EXFAT_NOFAT;
     node.inode_generation=57; node.mount_generation=4; node.entry_id=11;
-    uint64_t first=load(0),alias=0; page_cache_mark_shared_writable(first);
+    uint64_t first=load(0),alias=0; page_cache_note_write(first);
     ((unsigned char *)(uintptr_t)first)[8]=0x62;
     struct storage_node changed=node; changed.flags=STORAGE_NODE_FLAG_EXFAT;
     changed.first_cluster=99; changed.entry_id=44; changed.size+=4096;
@@ -356,7 +356,7 @@ static int growth_loader(uint64_t phys,void *opaque)
 static void test_growth_failure(void)
 {
     node.size=1000; struct storage_node smaller=node;
-    uint64_t first=load(0),alias=0; page_cache_mark_shared_writable(first);
+    uint64_t first=load(0),alias=0; page_cache_note_write(first);
     ((uint8_t *)(uintptr_t)first)[3]=0x71; node.size=2000;
     bool fail=true;
     assert(page_cache_load(&node,0,growth_loader,&fail,&alias)<0 && !alias);

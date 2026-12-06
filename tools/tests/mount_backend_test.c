@@ -196,12 +196,12 @@ static void real_mount_description(struct vfs_namespace *ns,const struct vfs_pat
              id,id,major,minor,flags,type);
     assert(strstr(text,wanted));
 }
-/* This inode-only fixture creates no VMAs. Observe the real tmpfs resize
+/* This inode-only fixture creates no VMAs. Observe the real resize
  * notification at the MM boundary; mapped truncation has separate VM tests. */
 static unsigned unmapped_truncate_notifications;
 void sched_truncate_file_mappings(const struct storage_node *node,uint64_t size)
 {
-    assert(node && (node->flags&STORAGE_NODE_FLAG_TMPFS) && size<=INT64_MAX);
+    assert(node && node->type==RELIEFOS_FS_TYPE_FILE && size<=INT64_MAX);
     ++unmapped_truncate_notifications;
 }
 /* PTYs use the production core and descriptors. This fixture has one actor,

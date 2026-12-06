@@ -153,6 +153,8 @@ void kernel_execution_unlock_irqrestore(uint64_t flags)
 }
 void storage_drain_task_io(uint32_t pid)
 { (void)pid; assert(!scheduler_lock_depth); ++io_drains; }
+void storage_pause_task_io(uint32_t pid)
+{ (void)pid; assert(!scheduler_lock_depth); }
 void syscall_record_lock_cancel(struct task *task) { (void)task; }
 #ifndef PRESSURE_WAIT_FIXTURE
 void kernel_wait_queue_remove(struct kernel_wait_queue *queue, struct task *task)

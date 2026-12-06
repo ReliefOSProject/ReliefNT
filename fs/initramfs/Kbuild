@@ -1,4 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
 obj-$(CONFIG_RELIEFNT_INITRAMFS_PADDED_NAMES) := archive.o
-obj-y += unpack.o view.o records.o source.o boot.o
+obj-y += decode.o unpack.o view.o records.o source.o boot.o
 include $(srctree)/scripts/Makefile.module

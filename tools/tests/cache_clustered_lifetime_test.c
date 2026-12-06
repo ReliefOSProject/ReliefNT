@@ -80,7 +80,7 @@ static void test_rename(struct vfs_namespace *ns,const struct storage_node *root
     (void)create_member(root,"old-file.bin");
     struct vfs_lookup_result old={0},newer={0}; struct storage_node a,b;
     uint64_t first=map_shared(ns,"/old-file.bin",&old,&a);
-    ((unsigned char *)(uintptr_t)first)[3]=0x73;
+    page_cache_note_write(first); ((unsigned char *)(uintptr_t)first)[3]=0x73;
     assert(!mount_fixture_rename(ns,"/old-file.bin","/moved-identity-long-file.bin"));
     uint64_t second=map_shared(ns,"/moved-identity-long-file.bin",&newer,&b);
     assert(a.entry_id!=b.entry_id && a.inode_generation==b.inode_generation);
@@ -97,7 +97,7 @@ static void test_eviction(struct vfs_namespace *ns,const struct storage_node *ro
     (void)create_member(root,"eviction.bin");
     struct vfs_lookup_result old={0},newer={0}; struct storage_node a,b;
     uint64_t first=map_shared(ns,"/eviction.bin",&old,&a);
-    ((unsigned char *)(uintptr_t)first)[7]=0x6b;
+    page_cache_note_write(first); ((unsigned char *)(uintptr_t)first)[7]=0x6b;
     page_cache_release(first); vfs_path_put(&old.path);
     fill_inode_cache(root->flags & (STORAGE_NODE_FLAG_FAT32|STORAGE_NODE_FLAG_EXFAT),1000,1);
     assert(!storage_backend_lookup(&g_volumes[0],root,"eviction.bin",&b));
@@ -115,7 +115,7 @@ static void test_delete(struct vfs_namespace *ns,const struct storage_node *root
     (void)create_member(root,"delete.bin");
     struct vfs_lookup_result old={0},newer={0}; struct storage_node a,b;
     uint64_t first=map_shared(ns,"/delete.bin",&old,&a);
-    ((unsigned char *)(uintptr_t)first)[5]=0x44;
+    page_cache_note_write(first); ((unsigned char *)(uintptr_t)first)[5]=0x44;
     if(!held) { page_cache_release(first); vfs_path_put(&old.path); }
     int rc=(root->flags&STORAGE_NODE_FLAG_FAT32) ? fat32_remove_child(root,"delete.bin",false) :
                                                   exfat_remove_child(root,"delete.bin",false);
@@ -138,7 +138,7 @@ static void test_replace(struct vfs_namespace *ns,const struct storage_node *roo
     (void)create_member(root,"source.bin"); (void)create_member(root,"target.bin");
     struct vfs_lookup_result source={0},target={0},result={0}; struct storage_node a,b,c;
     uint64_t src=map_shared(ns,"/source.bin",&source,&a),old=map_shared(ns,"/target.bin",&target,&b);
-    ((uint8_t *)(uintptr_t)src)[4]=0x68; ((uint8_t *)(uintptr_t)old)[4]=0x49;
+    page_cache_note_write(src); ((uint8_t *)(uintptr_t)src)[4]=0x68; page_cache_note_write(old); ((uint8_t *)(uintptr_t)old)[4]=0x49;
     if(!held) { page_cache_release(old); vfs_path_put(&target.path); }
     assert(!mount_fixture_rename(ns,"/source.bin","/target.bin"));
     if(held) assert(page_cache_owns(old) && ((uint8_t *)(uintptr_t)old)[4]==0x49);
@@ -158,7 +158,7 @@ static void test_growth(struct vfs_namespace *ns,const struct storage_node *root
     assert(!storage_truncate_held_node(&created,1000));
     struct vfs_lookup_result old={0},newer={0}; struct storage_node a,b;
     uint64_t first=map_shared(ns,"/growth.bin",&old,&a);
-    assert(a.size==1000); ((uint8_t *)(uintptr_t)first)[3]=0x73;
+    assert(a.size==1000); page_cache_note_write(first); ((uint8_t *)(uintptr_t)first)[3]=0x73;
     uint8_t byte=0x6a; uint32_t written=0;
     assert(!storage_write_held_node(&a,1500,&byte,1,&written) && written==1);
     uint64_t second=map_shared(ns,"/growth.bin",&newer,&b);
@@ -182,7 +182,7 @@ static void test_purge(uint32_t flags)
     assert(!storage_inode_cache_node(&item));
     uint64_t held=0,found=0;
     assert(!page_cache_load(&item,0,purge_loader,NULL,&held));
-    page_cache_mark_shared_writable(held); ((uint8_t *)(uintptr_t)held)[3]=0x73;
+    page_cache_note_write(held); ((uint8_t *)(uintptr_t)held)[3]=0x73;
     assert(!storage_inode_purge_volume(0));
     assert(page_cache_lookup(&item,0,&found) && page_cache_owns(held));
     struct storage_node replacement=item; replacement.inode_generation=0;
@@ -199,7 +199,7 @@ static void test_teardown(struct vfs_namespace *ns,const struct storage_node *ro
     (void)create_member(root,"teardown.bin");
     struct vfs_lookup_result held={0}; struct storage_node item;
     uint64_t frame=map_shared(ns,"/teardown.bin",&held,&item);
-    ((uint8_t *)(uintptr_t)frame)[4]=0x59; page_cache_release(frame);
+    page_cache_note_write(frame); ((uint8_t *)(uintptr_t)frame)[4]=0x59; page_cache_release(frame);
     assert(vfs_namespace_destroy(ns)==-EBUSY);
     uint64_t found=0; assert(!page_cache_lookup(&item,0,&found) && found==frame);
     assert(((uint8_t *)(uintptr_t)found)[4]==0x59); page_cache_release(found);
@@ -219,7 +219,7 @@ static void test_teardown_failure(struct vfs_namespace *ns,const struct storage_
     (void)create_member(root,"retry.bin");
     struct vfs_lookup_result held={0}; struct storage_node item,again;
     uint64_t frame=map_shared(ns,"/retry.bin",&held,&item);
-    ((uint8_t *)(uintptr_t)frame)[4]=0x59; page_cache_release(frame);
+    page_cache_note_write(frame); ((uint8_t *)(uintptr_t)frame)[4]=0x59; page_cache_release(frame);
     const struct storage_filesystem_ops *original=g_storage.fs_ops;
     struct storage_filesystem_ops failing=*original; failing.sync=fail_teardown_sync;
     g_storage.fs_ops=&failing; vfs_path_put(&held.path); vfs_path_put(root_path);

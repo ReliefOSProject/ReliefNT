@@ -67,7 +67,7 @@ static void test_partial_growth(struct storage_volume *volume,struct storage_nod
                                 struct ext4_inode_view *inode,struct ext_page_request *request,
                                 uint64_t first,uint64_t second,bool dirty,bool fail_loader)
 {
-    if (dirty) { page_cache_mark_shared_writable(first); ((uint8_t *)(uintptr_t)first)[3]=0x73; }
+    if (dirty) { page_cache_note_write(first); ((uint8_t *)(uintptr_t)first)[3]=0x73; }
     assert(!storage_truncate_held_node(node,1000));
     ((uint8_t *)(uintptr_t)first)[1500]=0x7c; /* Prior out-of-EOF padding. */
     struct test_memory_disk *disk=test_memory_disk(volume); disk->write_failure_lba=0;
@@ -106,7 +106,7 @@ static void test_independent_observation(struct storage_volume *volume,struct st
     struct vfs_namespace ns={0}; struct vfs_path root={0}; struct vfs_lookup_result held={0};
     assert(!mount_fixture_begin(&ns,volume,&root));
     if (!lookup) assert(!vfs_kernel_lookup(&ns,"/payload",0,&held));
-    page_cache_mark_shared_writable(first); ((uint8_t *)(uintptr_t)first)[3]=0x73;
+    page_cache_note_write(first); ((uint8_t *)(uintptr_t)first)[3]=0x73;
     assert(!storage_truncate_held_node(node,1000));
     ((uint8_t *)(uintptr_t)first)[1500]=0x7c;
     struct test_memory_disk *disk=test_memory_disk(volume); disk->write_failure_lba=0;
@@ -167,7 +167,7 @@ int main(int argc,char **argv)
     assert(!page_cache_load(&node,4096,ext_page_loader,&request,&second));
     bool dirty=strstr(argv[2],"dirty")!=NULL;
     if(dirty) {
-        page_cache_mark_shared_writable(first); page_cache_mark_shared_writable(second);
+        page_cache_note_write(first); page_cache_note_write(second);
         ((uint8_t *)(uintptr_t)first)[3]=0x73; ((uint8_t *)(uintptr_t)second)[1500]=0x74;
     }
     struct test_memory_disk *disk=test_memory_disk(volume);
@@ -180,7 +180,7 @@ int main(int argc,char **argv)
         return 0;
     }
     if(!strcmp(argv[2],"resize")) {
-        page_cache_mark_shared_writable(first); ((uint8_t *)(uintptr_t)first)[3]=0x73;
+        page_cache_note_write(first); ((uint8_t *)(uintptr_t)first)[3]=0x73;
         assert(!storage_truncate_held_node(&node,1000));
         assert(((uint8_t *)(uintptr_t)first)[3]==0x73 && !((uint8_t *)(uintptr_t)first)[1500]);
         uint8_t byte=0x6a; uint32_t written=0;
@@ -196,7 +196,7 @@ int main(int argc,char **argv)
         assert(!ext_native_fallocate(volume,&node,3,0,4096));
         assert(!((uint8_t *)(uintptr_t)first)[0] && !((uint8_t *)(uintptr_t)first)[4095]);
         assert(((uint8_t *)(uintptr_t)second)[0]==0x5a);
-        page_cache_mark_shared_writable(first); ((uint8_t *)(uintptr_t)first)[24]=0x6b;
+        page_cache_note_write(first); ((uint8_t *)(uintptr_t)first)[24]=0x6b;
         assert(!ext_native_fallocate(volume,&node,16,20,50));
         assert(!((uint8_t *)(uintptr_t)first)[24]);
         page_cache_release(first); page_cache_release(second);

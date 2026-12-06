@@ -187,8 +187,12 @@ static int storage_vfs_remount(void *context,uint64_t flags)
         int rc=block_device_info(&volume->device_ref,&info);if(rc)return rc;
         if(info.flags&BLOCK_DEVICE_READ_ONLY)return -EROFS;
     }
-    if((flags&MS_RDONLY) && !(volume->mount_flags&MS_RDONLY) &&
-       (storage_inode_volume_writers(volume->volume_id) || storage_inode_volume_swap_active(volume->volume_id)))return -EBUSY;
+    if ((flags & MS_RDONLY) && !(volume->mount_flags & MS_RDONLY)) {
+        if (storage_inode_volume_writers(volume->volume_id) ||
+            storage_inode_volume_swap_active(volume->volume_id)) return -EBUSY;
+        int rc = storage_sync_volume(volume->volume_id);
+        if (rc) return rc;
+    }
     volume->mount_flags=flags;if(volume->tmpfs)tmpfs_set_flags(volume->tmpfs,flags);return 0;
 }
 /** @brief Validate backend mount data before committing shared policy.

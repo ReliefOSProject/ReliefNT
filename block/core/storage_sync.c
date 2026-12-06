@@ -1,6 +1,9 @@
 #include <reliefnt/export.h>
 #include <reliefnt/console.h>
 #include <reliefnt/storage_context.h>
+#include <reliefnt/page_cache.h>
+#include <reliefnt/syscall.h>
+#include <linux/errno.h>
 #include "storage_internal.h"
 /** @brief Flush a held block identity after native writeback, retaining errors.
  * @param volume Stable instance retaining its device reference, required.
@@ -39,18 +42,31 @@ int storage_ext4_device_flush(const struct storage_volume *volume)
     return ret;
 }
 
-/** @copydoc storage_sync_volume */
-int storage_sync_volume(uint32_t volume_id)
+/** @brief Persist an already authorized cache page within the live inode size. */
+static int write_cached_page(const struct storage_node *node, uint64_t offset,
+                             const void *bytes, uint32_t length)
 {
-    uint64_t flags;
-    kernel_execution_lock_irqsave(&flags);
-    struct storage_volume *volume = storage_mounted_volume(volume_id);
-    if (!volume) {
-        kernel_execution_unlock_irqrestore(flags);
-        return -19;
+    struct storage_volume *previous = NULL;
+    struct storage_node inode = *node;
+    int rc = storage_select_node_volume(&inode, &previous);
+    if (!rc) rc = storage_inode_refresh(&inode);
+    if (!rc && offset < inode.size) {
+        if (length > inode.size - offset) length = inode.size - offset;
+        const struct storage_filesystem_ops *ops = g_storage.fs_ops;
+        uint32_t written = 0;
+        storage_begin_mutation();
+        rc = ops && ops->write ? ops->write(&g_storage, &inode, offset, bytes, length, &written) :
+            -EOPNOTSUPP;
+        if (!rc && written != length) rc = -EIO;
     }
-    bool saved_async = storage_io_async_context;
-    storage_io_async_context = false;
+    storage_restore_volume(previous);
+    return rc;
+}
+
+/** @brief Wait for native journal and device caches in persistence order. */
+static int sync_native_volume(void *context)
+{
+    struct storage_volume *volume = context;
     /* Native writeback precedes the transport lock and physical cache flush. */
     const struct storage_filesystem_ops *ops=volume->fs_ops;
     int ret=ops && ops->sync ? ops->sync(volume) : 0;
@@ -62,9 +78,47 @@ int storage_sync_volume(uint32_t volume_id)
         kernel_spin_unlock(&storage_transport_lock);
     }
     if (ret == 0) ret = transport_ret;
-    storage_io_async_context = saved_async;
-    kernel_execution_unlock_irqrestore(flags);
     return ret;
+}
+
+static const struct page_cache_writeback_ops cache_writeback_ops = {
+    .protect = syscall_mm_writeprotect_file,
+    .write = write_cached_page,
+    .sync = sync_native_volume,
+};
+
+/** @brief Synchronize a selected range while preserving caller I/O admission. */
+static int sync_range(uint32_t volume_id, const struct storage_node *node,
+                      uint64_t start, uint64_t end)
+{
+    uint64_t flags;
+    kernel_execution_lock_irqsave(&flags);
+    struct storage_volume *volume = storage_mounted_volume(volume_id);
+    struct storage_io_context saved;
+    storage_kernel_context_enter(&saved);
+    int rc = !volume ? -ENODEV : volume->tmpfs && !volume->device_ref.device ?
+        0 : storage_acquire_task_io();
+    if (!rc) {
+        if (!volume->tmpfs)
+            rc = page_cache_writeback(volume_id, node, start, end, UINT32_MAX,
+                                      &cache_writeback_ops, volume);
+        if (!rc) rc = sync_native_volume(volume);
+        else if (rc > 0) rc = 0;
+    }
+    storage_kernel_context_leave(&saved);
+    kernel_execution_unlock_irqrestore(flags);
+    return rc;
+}
+
+/** @copydoc storage_sync_volume */
+int storage_sync_volume(uint32_t volume_id)
+{ return sync_range(volume_id, NULL, 0, UINT64_MAX); }
+
+/** @copydoc storage_sync_file */
+int storage_sync_file(const struct storage_node *node, uint64_t start, uint64_t end)
+{
+    if (node->flags & STORAGE_NODE_FLAG_TMPFS) return 0;
+    return sync_range(node->volume_id, node, start, end);
 }
 
 /** @copydoc storage_sync_all */
@@ -83,18 +137,23 @@ int storage_sync_all(void)
 }
 
 /** @copydoc storage_writeback_expired */
-void storage_writeback_expired(uint64_t now)
+bool storage_writeback_expired(uint64_t now)
 {
-    if (storage_task_io_owner) return;
+    if (storage_task_io_owner) return false;
     struct storage_io_context saved;
     storage_kernel_context_enter(&saved);
+    bool wrote = false;
     if (!storage_acquire_task_io()) for (uint32_t i=0;i<STORAGE_MAX_VOLUMES;i++) {
         struct storage_volume *volume=storage_mounted_volume(i);
-        if (!volume || !volume->fs_ops || !volume->fs_ops->writeback) continue;
-        int rc=volume->fs_ops->writeback(volume,now);
+        if (!volume || !volume->fs_ops || volume->tmpfs) continue;
+        int rc = page_cache_writeback(i, NULL, 0, UINT64_MAX, 16,
+                                      &cache_writeback_ops, volume);
+        if (rc > 0) wrote = true;
+        if (!rc && volume->fs_ops->writeback) rc=volume->fs_ops->writeback(volume,now);
         if (rc<0) console_error("[storage] background writeback volume=%u rc=%d\n",i,rc);
     }
     storage_kernel_context_leave(&saved);
+    return wrote;
 }
 
 /* Native filesystem modules share this core-owned interface; CRC/release

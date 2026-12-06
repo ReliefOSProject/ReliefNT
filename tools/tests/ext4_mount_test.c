@@ -184,6 +184,20 @@ int block_device_info(const struct block_device_ref *ref,struct block_device_inf
 #include "../../fs/ext_common/mount.c"
 #include "../../block/core/storage_sync.c"
 
+/* This fixture exercises the native metadata/transport barrier with no VMAs. */
+void syscall_mm_writeprotect_file(uint32_t volume, const struct storage_node *node,
+                                 uint64_t start, uint64_t end)
+{ (void)volume; (void)node; (void)start; (void)end; abort(); }
+int storage_acquire_task_io(void) { return 0; }
+int storage_select_node_volume(const struct storage_node *node, struct storage_volume **old)
+{ (void)node; (void)old; abort(); }
+void storage_restore_volume(struct storage_volume *old) { (void)old; abort(); }
+int storage_inode_refresh(struct storage_node *node) { (void)node; abort(); }
+int page_cache_writeback(uint32_t volume, const struct storage_node *node,
+                         uint64_t start, uint64_t end, uint32_t budget,
+                         const struct page_cache_writeback_ops *ops, void *context)
+{ (void)volume; (void)node; (void)start; (void)end; (void)budget; assert(ops && context); return 0; }
+
 static const struct storage_filesystem_ops fixture_sync_ops={.sync=storage_ext4_sync};
 
 /* ---- fixture helpers -------------------------------------------------- */

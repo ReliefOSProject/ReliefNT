@@ -21,6 +21,7 @@ struct page_cache_entry {
     uint8_t retired;
     uint8_t size_authoritative;
     uint8_t dirty;
+    uint8_t writeback;
     uint32_t refs;
     uint32_t valid_bytes;
     uint64_t phys;
@@ -29,6 +30,7 @@ struct page_cache_entry {
     struct storage_node node;
     struct page_cache_overflow *owner;
     struct page_cache_entry *free_next;
+    struct page_cache_entry *dirty_next, *dirty_prev;
     struct cache_tree_link key_tree, phys_tree;
 };
 
@@ -46,6 +48,7 @@ static struct page_cache_entry entries[PAGE_CACHE_MAX];
 static struct page_cache_overflow *overflow;
 static struct page_cache_overflow *available_overflow;
 static struct page_cache_entry *fixed_free, *key_root, *phys_root;
+static struct page_cache_entry *dirty_head, *dirty_tail;
 static struct page_cache_report cache_report;
 #ifdef RELIEFNT_CACHE_PROBE
 /** @brief Test-only observer for cache work; absent from production builds.
@@ -96,7 +99,7 @@ static uint32_t clustered_kind(uint32_t flags)
 /** @brief Compare stable inode incarnations, ignoring mutable clustered fields.
  * @param a First key. @param b Second key. @return Nonzero for one incarnation.
  */
-static int node_same_inode(const struct storage_node *a, const struct storage_node *b)
+int page_cache_same_inode(const struct storage_node *a, const struct storage_node *b)
 {
     if (!a || !b || a->type != b->type || a->volume_id != b->volume_id ||
         a->mount_generation != b->mount_generation) return 0;
@@ -107,10 +110,36 @@ static int node_same_inode(const struct storage_node *a, const struct storage_no
            a->inode_generation == b->inode_generation && a->entry_id == b->entry_id;
 }
 
+/** @brief Remove an entry from the writeback list while holding cache_lock. */
+static void clear_dirty(struct page_cache_entry *entry)
+{
+    if (!entry->dirty) return;
+    if (entry->dirty_prev) entry->dirty_prev->dirty_next = entry->dirty_next;
+    else dirty_head = entry->dirty_next;
+    if (entry->dirty_next) entry->dirty_next->dirty_prev = entry->dirty_prev;
+    else dirty_tail = entry->dirty_prev;
+    entry->dirty_next = entry->dirty_prev = NULL;
+    entry->dirty = 0;
+    --cache_report.dirty;
+}
+
+/** @brief Move a failed page behind its peers for bounded background retry. */
+static void defer_dirty(struct page_cache_entry *entry)
+{
+    if (entry == dirty_tail) return;
+    if (entry->dirty_prev) entry->dirty_prev->dirty_next = entry->dirty_next;
+    else dirty_head = entry->dirty_next;
+    entry->dirty_next->dirty_prev = entry->dirty_prev;
+    entry->dirty_prev = dirty_tail;
+    entry->dirty_next = NULL;
+    dirty_tail->dirty_next = entry;
+    dirty_tail = entry;
+}
+
 /* Both indexes are intrusive AVL trees, so a lookup/insert/removal holds the
  * IRQ-safe lock for logarithmic rather than capacity-proportional work. The
  * identity ordering deliberately normalizes exactly the clustered identities
- * which node_same_inode treats as equal; mutable file sizes are not keys. */
+ * which page_cache_same_inode treats as equal; mutable file sizes are not keys. */
 /** @brief Compare unsigned scalar keys without subtraction overflow.
  * @param a First key value. @param b Second key value.
  * @return Negative, zero or positive according to key order. No state changes.
@@ -119,7 +148,7 @@ static int compare_u64(uint64_t a, uint64_t b) { return a < b ? -1 : a > b; }
 /** @brief Order stable inode identities and aligned file-page offsets.
  * @param a Nonnull borrowed first inode key. @param ao Its aligned byte offset.
  * @param b Nonnull borrowed second inode key. @param bo Its aligned byte offset.
- * @return Negative, zero or positive; equality matches node_same_inode plus
+ * @return Negative, zero or positive; equality matches page_cache_same_inode plus
  * offset. Callers stabilize keys; cache_lock protects resident entry keys.
  * Mutable file size is ignored and no ownership or data changes occur.
  */
@@ -297,6 +326,21 @@ static struct page_cache_entry *find_entry(const struct storage_node *node,
     return NULL;
 }
 
+/** @brief Find the first cached page of an inode at or beyond offset. */
+static struct page_cache_entry *find_at_or_after(const struct storage_node *node,
+                                                  uint64_t offset)
+{
+    struct page_cache_entry *entry = key_root, *first = NULL;
+    while (entry) {
+        CACHE_PROBE(1);
+        if (compare_key(&entry->node, entry->offset, node, offset) >= 0) {
+            first = entry;
+            entry = entry->key_tree.left;
+        } else entry = entry->key_tree.right;
+    }
+    return first && page_cache_same_inode(&first->node, node) ? first : NULL;
+}
+
 /** @brief Bound an inode size to the valid prefix of one file page.
  * @param size Logical file size. @param offset Aligned file page offset.
  * @return Number of bytes within EOF, at most one page.
@@ -332,14 +376,7 @@ int page_cache_has_inode(const struct storage_node *node)
     /* The lower bound of (inode, 0) is either this inode's first cached page
      * or a different inode. There need not be a page at offset zero: sparse
      * mappings, overflow slots and pinned/dirty pages all use the same index. */
-    struct page_cache_entry *entry = key_root, *first = NULL;
-    while (entry) {
-        CACHE_PROBE(1);
-        int order = compare_key(&entry->node, entry->offset, node, 0);
-        if (order >= 0) { first = entry; entry = entry->key_tree.left; }
-        else entry = entry->key_tree.right;
-    }
-    found = first && node_same_inode(&first->node, node);
+    found = find_at_or_after(node, 0) != NULL;
     kernel_spin_unlock_irqrestore(&cache_lock, flags);
     return found;
 }
@@ -470,7 +507,7 @@ static uint64_t detach_entry(struct page_cache_entry *entry, bool idle_clean)
     struct page_cache_overflow *owner=entry->owner;
     --cache_report.resident;
     if (idle_clean) --cache_report.reclaimable;
-    if (entry->dirty) --cache_report.dirty;
+    clear_dirty(entry);
     if (!entry->retired) key_root=tree_remove(key_root,entry,false);
     phys_root=tree_remove(phys_root,entry,true);
     if (owner) {
@@ -536,6 +573,7 @@ void page_cache_init(void)
 {
     kernel_spin_init(&cache_lock);
     overflow = available_overflow = NULL; fixed_free=key_root=phys_root=NULL;
+    dirty_head = dirty_tail = NULL;
     cache_report=(struct page_cache_report){0}; cache_hits = 0; cache_serial = 0;
     pressure_chunk = NULL; pressure_fixed_index = pressure_chunk_index = 0;
     pressure_in_overflow = pressure_cycle_pending = false;
@@ -577,7 +615,7 @@ static int merge_loaded_tail(const struct storage_node *node,uint64_t existing,u
     if (!destination || !source) return -1;
     uint64_t flags; kernel_spin_lock_irqsave(&cache_lock,&flags);
     struct page_cache_entry *entry=find_phys(existing);
-    if (!entry || entry->retired || !node_same_inode(&entry->node,node)) {
+    if (!entry || entry->retired || !page_cache_same_inode(&entry->node,node)) {
         kernel_spin_unlock_irqrestore(&cache_lock,flags); return -1;
     }
     uint32_t end=requested_bytes(entry,node);
@@ -796,20 +834,6 @@ int page_cache_owns(uint64_t phys)
     return found;
 }
 
-/** @brief Mark a cache page potentially modified before granting shared write.
- * @param phys Frame retained by the caller. @return None; non-cache frames are ignored.
- * The downgrade is permanent until an explicit future writeback protocol exists.
- */
-void page_cache_mark_shared_writable(uint64_t phys)
-{
-    uint64_t flags;
-    if (!phys) return;
-    kernel_spin_lock_irqsave(&cache_lock, &flags);
-    struct page_cache_entry *entry = find_phys(phys);
-    if (entry) { if (reclaimable(entry)) --cache_report.reclaimable; entry->clean = 0; }
-    kernel_spin_unlock_irqrestore(&cache_lock, flags);
-}
-
 /** @brief Record an actual write or admitted shared-cache write fault.
  * @param phys Aligned held frame; zero and non-cache frames are ignored. For a
  * fault the caller marks dirty before writable publication. The cache lock
@@ -820,12 +844,133 @@ void page_cache_note_write(uint64_t phys)
     if (!phys) return;
     uint64_t flags; kernel_spin_lock_irqsave(&cache_lock, &flags);
     struct page_cache_entry *entry = find_phys(phys);
-    if (entry) {
+    if (entry && !entry->retired) {
         if (reclaimable(entry)) --cache_report.reclaimable;
-        if (!entry->dirty) { entry->dirty = 1; ++cache_report.dirty; }
+        if (!entry->dirty) {
+            entry->dirty = 1;
+            entry->dirty_prev = dirty_tail;
+            if (dirty_tail) dirty_tail->dirty_next = entry;
+            else dirty_head = entry;
+            dirty_tail = entry;
+            ++cache_report.dirty;
+        }
         entry->clean = 0;
     }
     kernel_spin_unlock_irqrestore(&cache_lock, flags);
+}
+
+/** @brief Reconcile resident pages with a committed native file transfer. */
+static void copy_cached_range(const struct storage_node *node, uint64_t offset,
+                              void *read, const void *write, uint32_t length)
+{
+    if (!length || length > UINT64_MAX - offset || !reloadable_node(node)) return;
+    uint64_t end = offset + length;
+    uint64_t cursor = offset & ~(PAGE_CACHE_PAGE_SIZE - 1);
+    while (cursor < end) {
+        uint64_t flags;
+        kernel_spin_lock_irqsave(&cache_lock, &flags);
+        struct page_cache_entry *entry = read && !dirty_head ? NULL :
+            find_at_or_after(node, cursor);
+        if (!entry || entry->offset >= end) {
+            kernel_spin_unlock_irqrestore(&cache_lock, flags);
+            return;
+        }
+        uint64_t first = offset > entry->offset ? offset : entry->offset;
+        uint64_t page_end = entry->offset + (read ? entry->valid_bytes :
+                                              page_valid_bytes(end, entry->offset));
+        uint64_t last = page_end < end ? page_end : end;
+        if (first < last && (write || entry->dirty)) {
+            retain_entry(entry);
+            uint64_t physical = entry->phys;
+            size_t at = first - offset, in_page = first - entry->offset;
+            uint64_t base = entry->offset;
+            kernel_spin_unlock_irqrestore(&cache_lock, flags);
+            uint8_t *cached = mm_phys_to_virt(physical);
+            if (read) {
+                __builtin_memmove((uint8_t *)read + at, cached + in_page, last - first);
+            } else {
+                __builtin_memmove(cached + in_page, (const uint8_t *)write + at, last - first);
+                kernel_spin_lock_irqsave(&cache_lock, &flags);
+                if (in_page <= entry->valid_bytes && last - entry->offset > entry->valid_bytes)
+                    entry->valid_bytes = last - entry->offset;
+                kernel_spin_unlock_irqrestore(&cache_lock, flags);
+            }
+            page_cache_release(physical);
+            cursor = base > UINT64_MAX - PAGE_CACHE_PAGE_SIZE ? end :
+                base + PAGE_CACHE_PAGE_SIZE;
+            continue;
+        }
+        cursor = entry->offset > UINT64_MAX - PAGE_CACHE_PAGE_SIZE ? end :
+            entry->offset + PAGE_CACHE_PAGE_SIZE;
+        kernel_spin_unlock_irqrestore(&cache_lock, flags);
+    }
+}
+
+void page_cache_read_overlay(const struct storage_node *node, uint64_t offset,
+                             void *buffer, uint32_t length)
+{ copy_cached_range(node, offset, buffer, NULL, length); }
+
+void page_cache_write_update(const struct storage_node *node, uint64_t offset,
+                             const void *buffer, uint32_t length)
+{ copy_cached_range(node, offset, NULL, buffer, length); }
+
+bool page_cache_writeback_pending(uint64_t phys)
+{
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&cache_lock, &flags);
+    struct page_cache_entry *entry = find_phys(phys);
+    bool pending = entry && entry->writeback;
+    kernel_spin_unlock_irqrestore(&cache_lock, flags);
+    return pending;
+}
+
+int page_cache_writeback(uint32_t volume, const struct storage_node *node,
+                         uint64_t start, uint64_t end, uint32_t budget,
+                         const struct page_cache_writeback_ops *ops, void *context)
+{
+    uint64_t flags;
+    uint32_t selected = 0;
+    kernel_spin_lock_irqsave(&cache_lock, &flags);
+    for (struct page_cache_entry *entry = dirty_head; entry && selected < budget;
+         entry = entry->dirty_next) {
+        if (entry->retired || !reloadable_node(&entry->node) || entry->node.volume_id != volume || entry->offset >= end ||
+            (entry->offset < start && start - entry->offset >= PAGE_CACHE_PAGE_SIZE) ||
+            (node && !page_cache_same_inode(node, &entry->node))) continue;
+        entry->writeback = 1;
+        ++selected;
+    }
+    kernel_spin_unlock_irqrestore(&cache_lock, flags);
+    if (!selected) return 0;
+
+    /* The execution writer excludes new write faults across the shootdown and
+     * I/O. Dirty entries cannot be reclaimed and the writer pins their keys. */
+    ops->protect(volume, node, start, end);
+    int error = 0;
+    for (struct page_cache_entry *entry = dirty_head; entry; entry = entry->dirty_next) {
+        if (!entry->writeback) continue;
+        const void *bytes = mm_phys_to_virt(entry->phys);
+        int rc = entry->valid_bytes ?
+            ops->write(&entry->node, entry->offset, bytes, entry->valid_bytes) : 0;
+        if (!rc) entry->writeback = 2;
+        else if (!error) error = rc;
+    }
+    int sync_error = ops->sync(context);
+
+    kernel_spin_lock_irqsave(&cache_lock, &flags);
+    struct page_cache_entry *last = dirty_tail;
+    for (struct page_cache_entry *entry = dirty_head, *next; entry; entry = next) {
+        next = entry->dirty_next;
+        bool was_last = entry == last;
+        if (entry->writeback == 2 && !sync_error) {
+            clear_dirty(entry);
+            entry->clean = !entry->retired && reloadable_node(&entry->node);
+            if (reclaimable(entry)) ++cache_report.reclaimable;
+        } else if (entry->writeback) defer_dirty(entry);
+        entry->writeback = 0;
+        if (was_last) break;
+    }
+    kernel_spin_unlock_irqrestore(&cache_lock, flags);
+    return error ? error : sync_error ? sync_error : 1;
 }
 
 /** @brief Read incrementally maintained frame domains without equating unknown with dirty.
@@ -992,7 +1137,7 @@ void page_cache_invalidate_node(const struct storage_node *node)
         uint64_t flags, phys = 0;
         kernel_spin_lock_irqsave(&cache_lock, &flags);
         for (uint32_t i = 0; i < PAGE_CACHE_MAX; ++i) {
-            if (reclaimable(&entries[i]) && node_same_inode(&entries[i].node, node)) {
+            if (reclaimable(&entries[i]) && page_cache_same_inode(&entries[i].node, node)) {
                 phys = detach_entry(&entries[i],true); break;
             }
         }
@@ -1000,7 +1145,7 @@ void page_cache_invalidate_node(const struct storage_node *node)
             for (struct page_cache_overflow *chunk = overflow; chunk && !phys; chunk = chunk->next) {
                 for (uint32_t i = 0; i < PAGE_CACHE_OVERFLOW_ENTRIES; ++i) {
                     struct page_cache_entry *entry = &chunk->entries[i];
-                    if (reclaimable(entry) && node_same_inode(&entry->node, node)) {
+                    if (reclaimable(entry) && page_cache_same_inode(&entry->node, node)) {
                         phys = detach_entry(entry,true); break;
                     }
                 }
@@ -1058,10 +1203,10 @@ void page_cache_forget_node(const struct storage_node *node)
     uint64_t flags;
     kernel_spin_lock_irqsave(&cache_lock, &flags);
     for (uint32_t i = 0; i < PAGE_CACHE_MAX; ++i)
-        if (entries[i].used && node_same_inode(&entries[i].node, node)) retire_entry(&entries[i]);
+        if (entries[i].used && page_cache_same_inode(&entries[i].node, node)) retire_entry(&entries[i]);
     for (struct page_cache_overflow *chunk = overflow; chunk; chunk = chunk->next)
         for (uint32_t i = 0; i < PAGE_CACHE_OVERFLOW_ENTRIES; ++i)
-            if (chunk->entries[i].used && node_same_inode(&chunk->entries[i].node, node))
+            if (chunk->entries[i].used && page_cache_same_inode(&chunk->entries[i].node, node))
                 retire_entry(&chunk->entries[i]);
     kernel_spin_unlock_irqrestore(&cache_lock, flags);
     release_retired_entries();
@@ -1106,7 +1251,7 @@ static struct page_cache_entry *next_zero_entry(const struct storage_node *node,
                 struct page_cache_entry *entry = &array[i];
                 if (!entry->used || entry->retired || entry->serial <= after ||
                     entry->serial > cutoff || (best && entry->serial >= best->serial) ||
-                    !node_same_inode(&entry->node, node) || entry->offset >= end ||
+                    !page_cache_same_inode(&entry->node, node) || entry->offset >= end ||
                     (entry->offset < start && start - entry->offset >= PAGE_CACHE_PAGE_SIZE))
                     continue;
                 best = entry;
@@ -1146,6 +1291,12 @@ void page_cache_zero_range(const struct storage_node *node, uint64_t offset, uin
         if (end - (base + first) < bytes) bytes = end - (base + first);
         void *mapping = mm_phys_to_virt(phys);
         __builtin_memset((uint8_t *)mapping + first, 0, (size_t)bytes);
+        kernel_spin_lock_irqsave(&cache_lock, &flags);
+        uint32_t valid = page_valid_bytes(entry->node.size, entry->offset);
+        uint32_t initialized = first + bytes < valid ? first + bytes : valid;
+        if (first <= entry->valid_bytes && initialized > entry->valid_bytes)
+            entry->valid_bytes = initialized;
+        kernel_spin_unlock_irqrestore(&cache_lock, flags);
         page_cache_release(phys);
     }
 }
@@ -1171,7 +1322,7 @@ void page_cache_resize_node(const struct storage_node *node,uint64_t old_size,ui
             uint32_t count=pass ? PAGE_CACHE_OVERFLOW_ENTRIES : PAGE_CACHE_MAX;
             for (uint32_t i=0;i<count;++i) {
                 struct page_cache_entry *entry=&array[i];
-                if (!entry->used || entry->retired || !node_same_inode(&entry->node,node)) continue;
+                if (!entry->used || entry->retired || !page_cache_same_inode(&entry->node,node)) continue;
                 if (entry->node.size>new_size) shrink=true;
                 entry->node.size=new_size; entry->size_authoritative=1;
                 uint32_t valid=page_valid_bytes(new_size,entry->offset);

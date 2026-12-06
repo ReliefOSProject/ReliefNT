@@ -5,7 +5,7 @@
 #include "lzma/LzmaDec.h"
 #include "xz/xz_config.h"
 #define ZSTD_STATIC_LINKING_ONLY
-#include "zstd/zstd.h"
+#include "../../../lib/decompress/zstd/zstd.h"
 
 #define SQFS_LZMA 2u
 #define SQFS_LZO 3u

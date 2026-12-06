@@ -13,7 +13,7 @@ static uint8_t media[2][MEDIA_BYTES], expected[MEDIA_BYTES], user[MEDIA_BYTES];
 static struct block_device_registration registrations[2];
 static struct disk_block_partition_cache partitions[2];
 static unsigned reads,writes,read_sectors,write_sectors,allocations;
-static unsigned fail_read,fail_write,pending_read,cancels;
+static unsigned fail_read,fail_write,pending_read,cancels,completion_notifications;
 static uint32_t pid=7;
 static void *pending_buffer;
 static uint64_t pending_first;
@@ -22,6 +22,7 @@ static unsigned pending_disk;
 static bool nested_probe;
 
 uint32_t sched_current_pid(void) {return pid;}
+void storage_completion_notify(void) { ++completion_notifications; }
 struct task *sched_current_task(void) {return NULL;}
 uint64_t time_uptime_ms(void) {return 0;}
 void console_log(enum console_log_level level,const char *format,...)
@@ -216,7 +217,11 @@ int main(int argc,char **argv)
     storage_drain_task_io(7);
     reset_counters();storage_set_io_async_context(true);pending_read=1;
     assert(storage_disk_block_read(0,-1,0,user,65536,&done)==-11 && !done);
-    storage_drain_task_io(7);assert(!pending_buffer && !storage_task_io_owner);
+    unsigned observed = completion_notifications;
+    storage_pause_task_io(8);assert(pending_buffer && storage_task_io_owner==7);
+    assert(completion_notifications == observed);
+    storage_pause_task_io(7);assert(!pending_buffer && !storage_task_io_owner);
+    assert(completion_notifications == observed + 1);
     assert(!storage_disk_block_read(1,-1,0,user,65536,&done) && !memcmp(user,media[1],65536));
     storage_release_task_io(7);
 cleanup:

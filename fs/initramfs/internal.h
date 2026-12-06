@@ -22,6 +22,9 @@ struct unpack_context {
     struct vfs_path root;
     struct unpack_link *links;
     struct unpack_time *times;
+    struct storage_node member;
+    struct unpack_link *member_link;
+    char *symlink;
 };
 /** @brief Retain a private namei-only mount for a caller-owned fresh tmpfs.
  * @param context Exclusive zero-initialized state with a live fs pointer.

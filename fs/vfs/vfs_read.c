@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "internal.h"
+#include <reliefnt/page_cache.h>
 
 /** @brief Validate/bound one inode read before entering its selected provider.
  * @param node Borrowed retained native inode. @param offset Byte offset.
@@ -27,8 +28,12 @@ static int storage_read_node_cursor_unlocked(const struct storage_node *node,uin
     int rc=storage_select_node_volume(node,&previous);if(rc)return rc;
     if(len>node->size-offset)len=(uint32_t)(node->size-offset);
     const struct storage_filesystem_ops *ops=g_storage.fs_ops;
-    rc=ops && ops->read ? ops->read(&g_storage,node,offset,buf,len,out_read,cursor,
+    uint32_t read=0;
+    rc=ops && ops->read ? ops->read(&g_storage,node,offset,buf,len,&read,cursor,
         policy ? *policy : g_storage.mount_flags) : -EOPNOTSUPP;
+    if (read > len) { rc = -EIO; read = 0; }
+    page_cache_read_overlay(node, offset, buf, read);
+    if (out_read) *out_read=read;
     storage_restore_volume(previous);return rc;
 }
 

@@ -62,7 +62,7 @@ uint32_t ext4_get_le32(const uint8_t *bytes)
 static void test_growth(void)
 {
     struct storage_volume volume={0}; node.size=disk_size=4096;
-    uint64_t old=load(0); page_cache_mark_shared_writable(old);
+    uint64_t old=load(0); page_cache_note_write(old);
     *(unsigned char *)(uintptr_t)old=0x73; page_cache_release(old);
     struct storage_node previous=node;
     probe_phys=old; probe_byte=0x73;
@@ -81,7 +81,7 @@ static void test_range(uint32_t mode,int fail_kind)
     struct storage_volume volume={0}; node.size=disk_size=3*4096;
     uint64_t frames[3];
     for (unsigned i=0;i<3;++i) {
-        frames[i]=load(i); page_cache_mark_shared_writable(frames[i]);
+        frames[i]=load(i); page_cache_note_write(frames[i]);
         memset((void *)(uintptr_t)frames[i],0x61+(int)i,4096);
         if (i!=1) page_cache_release(frames[i]);
     }
@@ -107,7 +107,7 @@ static void test_range(uint32_t mode,int fail_kind)
 static void test_terminal(void)
 {
     struct storage_volume volume={0}; node.size=disk_size=4096;
-    uint64_t old=load(0); page_cache_mark_shared_writable(old);
+    uint64_t old=load(0); page_cache_note_write(old);
     *(unsigned char *)(uintptr_t)old=0x7c;
     assert(!ext_native_put_inode(&volume,&node,true));
     uint64_t alias=0; assert(page_cache_lookup(&node,0,&alias));
@@ -124,7 +124,7 @@ static void test_terminal(void)
 static void test_terminal_failure(void)
 {
     struct storage_volume volume={0}; node.size=disk_size=4096;
-    uint64_t old=load(0); page_cache_mark_shared_writable(old);
+    uint64_t old=load(0); page_cache_note_write(old);
     *(unsigned char *)(uintptr_t)old=0x7c; page_cache_release(old);
     destroy_error=-5; assert(ext_native_put_inode(&volume,&node,true)==-5);
     check_page(0,old,0x7c);
@@ -138,8 +138,8 @@ static void test_size_aliases(void)
     uint64_t old=load(1);
     node.size=disk_size=12288;
     uint64_t newer=load(1); assert(old==newer);
-    page_cache_mark_shared_writable(old); memset((void *)(uintptr_t)old,0x77,4096);
-    page_cache_mark_shared_writable(newer); ((unsigned char *)(uintptr_t)newer)[100]=0x88;
+    page_cache_note_write(old); memset((void *)(uintptr_t)old,0x77,4096);
+    page_cache_note_write(newer); ((unsigned char *)(uintptr_t)newer)[100]=0x88;
     assert(!ext_native_fallocate(&volume,&node,16,4096+10,50));
     unsigned char *a=(void *)(uintptr_t)old, *b=(void *)(uintptr_t)newer;
     for (unsigned i=0;i<4096;++i) {
@@ -157,7 +157,7 @@ static void test_size_aliases(void)
 static void test_error_growth(bool fail_read,bool committed,uint32_t mode)
 {
     struct storage_volume volume={0}; node.size=disk_size=2000;
-    uint64_t frame=load(0); page_cache_mark_shared_writable(frame);
+    uint64_t frame=load(0); page_cache_note_write(frame);
     ((uint8_t *)(uintptr_t)frame)[3]=0x73;
     page_cache_resize_node(&node,2000,1000); node.size=disk_size=1000;
     ((uint8_t *)(uintptr_t)frame)[1500]=0x7c;
@@ -182,7 +182,7 @@ static void test_error_growth(bool fail_read,bool committed,uint32_t mode)
 static void test_growth_stat_failure(void)
 {
     struct storage_volume volume={0}; node.size=disk_size=2000;
-    uint64_t frame=load(0); page_cache_mark_shared_writable(frame);
+    uint64_t frame=load(0); page_cache_note_write(frame);
     ((uint8_t *)(uintptr_t)frame)[3]=0x73;
     page_cache_resize_node(&node,2000,1000); node.size=disk_size=1000;
     ((uint8_t *)(uintptr_t)frame)[1500]=0x7c; inode_error=-12;
@@ -200,7 +200,7 @@ static void test_growth_stat_failure(void)
 static void test_error_growth_smaller(void)
 {
     struct storage_volume volume={0}; node.size=disk_size=1000;
-    uint64_t frame=load(0); page_cache_mark_shared_writable(frame);
+    uint64_t frame=load(0); page_cache_note_write(frame);
     ((uint8_t *)(uintptr_t)frame)[700]=0x6c;
     operation_error=-5; error_committed_size=500;
     assert(ext_native_fallocate(&volume,&node,0,1000,1000)==-5 && inode_reads==1);
@@ -213,7 +213,7 @@ static void test_error_growth_smaller(void)
 static void test_error_growth_generation(void)
 {
     struct storage_volume volume={0}; node.size=disk_size=1000;
-    uint64_t frame=load(0); page_cache_mark_shared_writable(frame);
+    uint64_t frame=load(0); page_cache_note_write(frame);
     ((uint8_t *)(uintptr_t)frame)[700]=0x6c;
     operation_error=-5; error_committed_size=2000; inode_read_generation=1;
     assert(ext_native_fallocate(&volume,&node,0,1000,1000)==-5 && inode_reads==1);
@@ -226,7 +226,7 @@ static void test_error_growth_generation(void)
 static void test_error_growth_known_size(void)
 {
     struct storage_volume volume={0}; node.size=disk_size=1000;
-    uint64_t frame=load(0); page_cache_mark_shared_writable(frame);
+    uint64_t frame=load(0); page_cache_note_write(frame);
     ((uint8_t *)(uintptr_t)frame)[3]=0x73;
     page_cache_resize_node(&node,2000,1000); ((uint8_t *)(uintptr_t)frame)[1500]=0x7c;
     node.size=disk_size=2000; operation_error=-5;
@@ -242,7 +242,7 @@ static void test_error_growth_known_size(void)
 static void test_error_growth_independent_stat(void)
 {
     struct storage_volume volume={0}; node.size=disk_size=2000;
-    uint64_t frame=load(0); page_cache_mark_shared_writable(frame);
+    uint64_t frame=load(0); page_cache_note_write(frame);
     ((uint8_t *)(uintptr_t)frame)[3]=0x73;
     page_cache_resize_node(&node,2000,1000); node.size=disk_size=1000;
     ((uint8_t *)(uintptr_t)frame)[1500]=0x7c;
@@ -264,7 +264,7 @@ static void test_error_growth_independent_stat(void)
 static void test_independent_stat_shrink(void)
 {
     struct storage_volume volume={0}; node.size=disk_size=2000;
-    uint64_t frame=load(0); page_cache_mark_shared_writable(frame);
+    uint64_t frame=load(0); page_cache_note_write(frame);
     ((uint8_t *)(uintptr_t)frame)[3]=0x73; ((uint8_t *)(uintptr_t)frame)[1500]=0x7c;
     disk_size=1000; struct linux_stat_abi status;
     assert(!ext_native_stat(&volume,&node,&status) && status.st_size==1000);

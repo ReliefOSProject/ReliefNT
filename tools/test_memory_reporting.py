@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-FAULT_CASES = ("cache-prefix", "cache-interleaved", "budget-cold", "budget-refresh", "budget-full", "retry-log", "backing-log", "actual-events", "dirty-cache", "dirty-policy", "prefault-shortage", "usercopy-shortage", "ring0-log", "prefault-terminal", "prefault-contention", "stale-shared", "stale-supervisor", "stale-negative", "file-timed-wait")
+FAULT_CASES = ("cache-prefix", "cache-interleaved", "budget-cold", "budget-refresh", "budget-full", "retry-log", "backing-log", "actual-events", "dirty-cache", "dirty-policy", "prefault-shortage", "usercopy-shortage", "ring0-log", "prefault-terminal", "prefault-contention", "stale-shared", "stale-supervisor", "stale-negative", "file-timed-wait", "shared-writeback")
 PROC_CASES = ("proc-empty-swaps", "proc-meminfo", "proc-vmstat", "proc-oom")
 RESOURCE_CASES = ("sysinfo", "swap-stream", "oom-events")
 CASES = FAULT_CASES + PROC_CASES + RESOURCE_CASES
@@ -91,7 +91,7 @@ def run_cases(output, cases):
               "-fno-omit-frame-pointer", "-ffunction-sections", "-fdata-sections", "-DCONFIG_SWAP=1", "-DRELIEFNT_CACHE_PROBE=1", "-DRELIEFNT_DIRTY_PROBE=1",
               "-fno-pie", "-no-pie", "-Wl,--gc-sections", "-Iinclude", "-Iinclude/uapi"]
     sources = ["tools/tests/memory_reporting_test.c", "kernel/sched/core.c", "kernel/sched/accounting.c", "kernel/sched/wait.c",
-               "kernel/sched/oom.c", "kernel/sched/user_namespace.c", "kernel/sync/wait.c", "mm/reclaim/pressure.c", "mm/reclaim/wait.c",
+               "kernel/sched/oom.c", "kernel/sched/user_namespace.c", "kernel/sync/wait.c", "mm/reclaim/pressure.c", "mm/reclaim/wait.c", "block/core/storage_wait.c",
                "mm/cache/page_cache.c", "mm/reclaim/stats.c", "kernel/exec/usercopy.c", "kernel/exec/usercopy_task.c", "fs/vfs/mount_tree.c", "fs/vfs/lookup_cache.c", "fs/vfs/file.c", "fs/vfs/open.c",
                "fs/vfs/attributes.c", "fs/vfs/exec_file.c", "mm/swap/area.c", "mm/swap/slot.c",
                "mm/swap/paging.c", "-Wl,--wrap=vfs_exec_source_get", "-Wl,--wrap=vfs_exec_source_put",

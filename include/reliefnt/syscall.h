@@ -451,6 +451,9 @@ enum syscall_private_fault_result syscall_handle_private_page_fault(
 int syscall_handle_task_page_fault(struct task *task, uint64_t fault_addr, uint64_t error);
 int syscall_page_fault_signal_code(struct task *task, uint64_t address);
 void syscall_mm_truncate_file(struct task *task, const struct storage_node *node, uint64_t size);
+/** @brief Rearm write notification across aliases selected for writeback. */
+void syscall_mm_writeprotect_file(uint32_t volume, const struct storage_node *node,
+                                 uint64_t start, uint64_t end);
 int64_t syscall_poll(uint64_t fds_ptr, uint64_t count, int64_t timeout_ms);
 int64_t syscall_linux_signal(uint64_t number, uint64_t signal_number,
                              uint64_t action_ptr, uint64_t old_action_ptr,

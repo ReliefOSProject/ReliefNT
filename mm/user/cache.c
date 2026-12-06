@@ -28,14 +28,51 @@ void syscall_mm_truncate_file(struct task *task, const struct storage_node *node
     uint64_t hole = align_up_page(size);
     for (uint32_t i = 0; i < sched_task_vma_capacity(task); ++i) {
         struct task_vma *vma = sched_task_vma_at(task, i);
-        if (!vma || !vma->used || !(vma->flags & TASK_VMA_FLAG_FILE) ||
-            vma->file_node.volume_id != node->volume_id ||
-            vma->file_node.first_cluster != node->first_cluster ||
-            ((vma->file_node.flags ^ node->flags) & ~STORAGE_NODE_FLAG_MEMFD)) continue;
+        if (!vma || !vma->used || !(vma->flags & TASK_VMA_FLAG_FILE)) continue;
+        const struct storage_node *file = &vma->file_node;
+        if (node->flags & STORAGE_NODE_FLAG_TMPFS) {
+            if (file->volume_id != node->volume_id || file->first_cluster != node->first_cluster ||
+                ((file->flags ^ node->flags) & ~STORAGE_NODE_FLAG_MEMFD)) continue;
+        } else if (!page_cache_same_inode(file, node)) continue;
         uint64_t skip = hole > vma->file_offset ? hole - vma->file_offset : 0;
         if (skip < vma->end - vma->start)
             task_unmap_pages(task, vma->start + skip, vma->end);
     }
+}
+
+/** @brief Protect every resident alias of a cache page selected for writeback.
+ * Holds the execution writer across PTE changes and the final TLB shootdown.
+ * A mapped process can only resume writing after the next dirty notification.
+ */
+void syscall_mm_writeprotect_file(uint32_t volume, const struct storage_node *node,
+                                 uint64_t start, uint64_t end)
+{
+    bool changed = false;
+    for (uint32_t t = 0; ; ++t) {
+        struct task *task = sched_task_at(t);
+        if (!task) break;
+        if (task->kind != TASK_KIND_USER || (task->flags & TASK_FLAG_RESOURCES_RELEASED))
+            continue;
+        struct address_space *as = sched_task_as(task);
+        for (uint32_t i = 0; i < sched_task_vma_capacity(task); ++i) {
+            const struct task_vma *vma = sched_task_vma_at(task, i);
+            if (!vma || !vma->used || !(vma->flags & TASK_VMA_FLAG_SHARED_FILE) ||
+                !(vma->flags & TASK_VMA_FLAG_SHARED) ||
+                vma->file_node.volume_id != volume ||
+                (node && !page_cache_same_inode(&vma->file_node, node))) continue;
+            uint64_t offset = vma->file_offset, size = vma->end - vma->start;
+            if (end <= offset || (start > offset && start - offset >= size)) continue;
+            uint64_t cursor = vma->start + (start > offset ? align_down_page(start - offset) : 0);
+            uint64_t limit = vma->start + (end - offset < size ? end - offset : size);
+            uint64_t page, phys;
+            while (address_space_user_entry_next(as, cursor, limit, &page, &phys, NULL)) {
+                if (phys && page_cache_writeback_pending(phys))
+                    changed |= address_space_rearm_shared_write(as, page);
+                cursor = page + PAGE_SIZE;
+            }
+        }
+    }
+    if (changed) smp_flush_user_tlb();
 }
 
 /** @brief Check a rounded residency interval and its implicit stack coverage.
@@ -66,9 +103,13 @@ static int mm_validate_range(struct task *task, uint64_t addr, uint64_t len,
     return 0;
 }
 
+/** @brief Synchronize the file offsets covered by the requested user interval.
+ * Linux allows flags zero and uses the page cache for deferred MS_ASYNC.
+ */
 int64_t syscall_mm_msync(uint64_t addr, uint64_t len, uint64_t flags)
 {
     struct task *task = sched_current_task();
+    flags = (uint32_t)flags;
     if ((addr & (PAGE_SIZE - 1)) || (flags & ~(uint64_t)(LINUX_MS_ASYNC | LINUX_MS_INVALIDATE |
                                         LINUX_MS_SYNC)) ||
         ((flags & LINUX_MS_ASYNC) && (flags & LINUX_MS_SYNC))) {
@@ -78,21 +119,42 @@ int64_t syscall_mm_msync(uint64_t addr, uint64_t len, uint64_t flags)
     uint64_t mapped_len = align_up_page(len);
     if (mapped_len > UINT64_MAX - addr) return -RELIEFOS_ENOMEM;
     if (!mapped_len) return 0;
-    if (!task || addr < RELIEFNT_USER_BASE || addr + mapped_len > RELIEFNT_USER_TOP)
-        return -RELIEFOS_ENOMEM;
+    if (!task) return -RELIEFOS_ENOMEM;
+    uint64_t end = addr + mapped_len;
+    const struct task_address_space_state *mm = sched_task_mm(task);
+    uint64_t stack_low = mm->initial_stack_low ? mm->initial_stack_low : task->stack_low;
+    uint64_t stack_top = mm->initial_stack_top ? mm->initial_stack_top : task->stack_top;
     int ret = 0;
-    for (uint64_t page = addr; page < addr + mapped_len;) {
+    for (uint64_t page = addr; page < end && page < RELIEFNT_USER_TOP;) {
         struct task_vma *vma = task_vma_containing(task, page, page + PAGE_SIZE);
-        if (!vma) { ret = -RELIEFOS_ENOMEM; page += PAGE_SIZE; continue; }
+        if (!vma) {
+            if (stack_low && page >= stack_low && page < stack_top) {
+                page = stack_top;
+                continue;
+            }
+            ret = -RELIEFOS_ENOMEM;
+            if (flags == LINUX_MS_ASYNC) return ret;
+            uint64_t next = stack_low > page && stack_low < end ? stack_low : end;
+            for (uint32_t i = 0; i < sched_task_vma_capacity(task); ++i) {
+                const struct task_vma *other = sched_task_vma_at(task, i);
+                if (other && other->used && other->start > page && other->start < next)
+                    next = other->start;
+            }
+            page = next;
+            continue;
+        }
         if ((flags & LINUX_MS_INVALIDATE) && (vma->flags & TASK_VMA_FLAG_LOCKED))
             return -RELIEFOS_EBUSY;
+        uint64_t next = vma->end < end ? vma->end : end;
         if ((flags & LINUX_MS_SYNC) && (vma->flags & TASK_VMA_FLAG_SHARED_FILE) &&
-            !(vma->file_node.flags & STORAGE_NODE_FLAG_TMPFS)) return -RELIEFOS_EOPNOTSUPP;
-        /* tmpfs mappings already address the inode's pages. Its fsync is
-         * noop_fsync in Linux; there is no separate dirty copy to write back. */
-        page = vma->end;
+            (vma->flags & TASK_VMA_FLAG_SHARED)) {
+            uint64_t first = vma->file_offset + (page - vma->start);
+            int rc = storage_sync_file(&vma->file_node, first, first + (next - page));
+            if (rc) return rc;
+        }
+        page = next;
     }
-    return ret;
+    return end > RELIEFNT_USER_TOP ? -RELIEFOS_ENOMEM : ret;
 }
 
 #ifdef CONFIG_SWAP

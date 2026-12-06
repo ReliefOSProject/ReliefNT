@@ -54,12 +54,12 @@ int memory_try_reclaim(uint32_t pages, uint32_t flags);
  * may cross the wait; a foreign storage operation is never cancelled.
  */
 int memory_fault_oom(struct task *task, uint64_t address);
-/** @brief Bound a fault retry while another accepted storage operation owns I/O.
- * @param task Current execution-owned user task. @param address Fault address.
- * @return -EAGAIN after timed blocking, or terminal negative errno. Does not
- * cancel the other owner's request or submit a replacement file/slot operation.
+/** @brief Park a fault for retry when an accepted storage operation owns I/O.
+ * @param task Current execution-owned user task.
+ * @param observed Completion generation sampled before trying the read.
+ * @return -EAGAIN to retry, or negative admission errno. The fault owns no DMA.
  */
-int memory_fault_storage_wait(struct task *task, uint64_t address);
+int memory_fault_storage_wait(struct task *task, uint64_t observed);
 /** @brief Scope current-instruction page exclusions to one reclaim attempt.
  * @param task Current execution-owned task. @param rip Interrupted user RIP.
  * @param address Current fault byte address. No pointer survives scope end.

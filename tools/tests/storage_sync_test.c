@@ -22,6 +22,34 @@ void kernel_spin_unlock(struct kernel_spinlock *lock){assert(lock->state);lock->
 void kernel_spin_lock_irqsave(struct kernel_spinlock *l,uint64_t *f){*f=0;kernel_spin_lock(l);}
 void kernel_spin_unlock_irqrestore(struct kernel_spinlock *l,uint64_t f){(void)f;kernel_spin_unlock(l);}
 #include "../../block/core/storage_sync.c"
+void storage_kernel_context_enter(struct storage_io_context *saved)
+{
+    *saved = (struct storage_io_context){storage_io_async_context, storage_io_write_started};
+    storage_io_async_context = false;
+    storage_io_write_started = true;
+}
+void storage_kernel_context_leave(const struct storage_io_context *saved)
+{
+    storage_io_async_context = saved->asynchronous;
+    storage_io_write_started = saved->write_started;
+}
+int storage_acquire_task_io(void) { return 0; }
+int storage_select_node_volume(const struct storage_node *node, struct storage_volume **old)
+{ (void)node; (void)old; abort(); }
+void storage_restore_volume(struct storage_volume *old) { (void)old; abort(); }
+int storage_inode_refresh(struct storage_node *node) { (void)node; abort(); }
+void storage_begin_mutation(void) { abort(); }
+void syscall_mm_writeprotect_file(uint32_t volume, const struct storage_node *node,
+                                 uint64_t start, uint64_t end)
+{ (void)volume; (void)node; (void)start; (void)end; abort(); }
+int page_cache_writeback(uint32_t volume, const struct storage_node *node,
+                         uint64_t start, uint64_t end, uint32_t budget,
+                         const struct page_cache_writeback_ops *ops, void *context)
+{
+    assert(!storage_io_async_context && context && ops && budget);
+    (void)volume; (void)node; (void)start; (void)end;
+    return 0;
+}
 static int unreachable_read(void *c,uint64_t first,uint32_t count,void *buffer)
 {(void)c;(void)first;(void)count;(void)buffer;abort();}
 static int unreachable_write(void *c,uint64_t first,uint32_t count,const void *buffer)

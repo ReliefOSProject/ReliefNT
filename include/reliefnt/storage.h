@@ -238,6 +238,8 @@ int storage_shmem_create(uint32_t uid, uint32_t gid, struct storage_node *node,
  * code through callbacks without holding any filesystem/device registry lock.
  */
 int storage_sync_volume(uint32_t volume_id);
+/** @brief Persist a retained inode's dirty pages in the half-open file interval. */
+int storage_sync_file(const struct storage_node *node, uint64_t start, uint64_t end);
 /** @brief Sync the ready disk-table volumes, retaining the first error.
  * @return Zero or first native writeback/transport errno; later instances are
  * still attempted. Acquires execution exclusion, delegates per-volume ordering.
@@ -249,7 +251,7 @@ int storage_sync_all(void);
  * Called from the permanent worker under execution ownership, without graph,
  * module or transport locks. Active mounted volumes pin their providers.
  */
-void storage_writeback_expired(uint64_t now);
+bool storage_writeback_expired(uint64_t now);
 int storage_sync_disk(uint32_t disk_id);
 int storage_write_held_node(struct storage_node *node, uint64_t offset,
                             const void *buffer, uint32_t length, uint32_t *written);
@@ -420,6 +422,8 @@ void storage_release_task_io(uint32_t pid);
  * and quarantined by the controller, independently of the task's address space.
  */
 void storage_drain_task_io(uint32_t pid);
+/** @brief Retire a stopped task's replayable read under execution ownership. */
+void storage_pause_task_io(uint32_t pid);
 /**
  * @brief Probe the physical root using the kernel boot selector.
  * @param boot Decoded Multiboot handoff, or NULL for default discovery.

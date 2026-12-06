@@ -175,6 +175,10 @@ void storage_inode_retain(struct storage_inode_ref *reference) { (void)reference
 int storage_inode_get(const struct storage_node *node, struct storage_inode_ref **out)
 { (void)node; *out = NULL; return 0; }
 int storage_inode_refresh(struct storage_node *node) { (void)node;fputs("unexpected bare mmap metadata refresh\n",stderr);abort(); }
+int storage_sync_file(const struct storage_node *node, uint64_t start, uint64_t end)
+{ (void)node; (void)start; (void)end; abort(); }
+int page_cache_same_inode(const struct storage_node *a, const struct storage_node *b)
+{ (void)a; (void)b; abort(); }
 int storage_node_mount_flags(const struct storage_node *node, uint64_t *flags)
 { (void)node;(void)flags;fputs("unexpected bare mmap mount policy\n",stderr);abort(); }
 void storage_set_io_async_context(bool requested){mmap_async_requested=requested;}

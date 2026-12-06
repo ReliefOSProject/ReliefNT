@@ -2114,7 +2114,7 @@ static int socket_pin_output(struct task *task,struct socket_send_stage *stage,u
         if(!cache) {
             if(!mm_page_refcount(physical))return -LINUX_EFAULT;
             mm_retain_page(physical);
-        } else page_cache_mark_shared_writable(physical);
+        }
         struct socket_output_pin *pin=&stage->pins[stage->pin_count++];
         *pin=(struct socket_output_pin){.physical=physical,.offset=offset,.length=length,
                                        .region=index,.cache=cache};

@@ -11,10 +11,10 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = ["fs/squashfs/io.c", "fs/squashfs/inode.c", "fs/squashfs/directory.c",
-           "fs/squashfs/file.c", "fs/squashfs/inflate.c", "fs/squashfs/super.c", "fs/squashfs/xattr.c",
+           "fs/squashfs/file.c", "lib/decompress/inflate.c", "fs/squashfs/super.c", "fs/squashfs/xattr.c",
            "fs/squashfs/codecs/codec.c", "fs/squashfs/codecs/lzo.c",
            "fs/squashfs/codecs/lz4/lz4.c", "fs/squashfs/codecs/lzma/LzmaDec.c",
-           "fs/squashfs/codecs/zstd/zstddeclib.c"]
+           "lib/decompress/zstd/zstddeclib.c"]
 SOURCES += [f"fs/squashfs/codecs/xz/{name}.c" for name in (
     "xz_crc32", "xz_crc64", "xz_sha256", "xz_dec_bcj", "xz_dec_lzma2", "xz_dec_stream")]
 
