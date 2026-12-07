@@ -32,6 +32,8 @@ UNREACHED(void, task_timerfd_update, (struct task_timerfd *timer))
 UNREACHED(int, task_shm_read, (struct task_file *f, void *b, uint32_t n))
 UNREACHED(int, task_shm_write, (struct task_file *f, const void *b, uint32_t n))
 UNREACHED(int, kernel_random_fill, (void *b, size_t n))
+UNREACHED(int, kernel_random_wait, (bool nonblocking))
+UNREACHED(void, kernel_random_mix, (const void *buffer, size_t length))
 UNREACHED(void, task_evdev_bind_vt, (struct task *t, struct task_file *f))
 UNREACHED(int, input_evdev_read_vt,
           (uint32_t kind, uint64_t *cursor, void *b, uint32_t n, uint64_t grab, uint32_t vt))

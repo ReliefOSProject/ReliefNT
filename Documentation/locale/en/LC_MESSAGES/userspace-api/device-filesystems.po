@@ -614,3 +614,7 @@ msgstr ""
 #~ "base control file, while "
 #~ "``cgroup.controllers`` lists the available "
 #~ "scheduling controllers."
+
+#: ../../userspace-api/device-filesystems.rst:48
+msgid "x86-64 优先使用可用的 ``RDSEED`` 或 ``RDRAND``，也可用通过健康检查的 CPU 执行时间抖动初始化 ChaCha20 随机数生成器。内核会定期尝试重新播种。 随机源尚未就绪时，``getrandom()`` 默认等待，带 ``GRND_NONBLOCK`` 返回 ``EAGAIN``。``GRND_INSECURE`` 和读取 ``/dev/urandom`` 可取得早期输出。 向两个随机设备写入数据会混入生成器状态，写入的数据不计入熵。"
+msgstr "On x86-64, the ChaCha20 random number generator is seeded from available ``RDSEED`` or ``RDRAND`` output, or from CPU execution timing jitter that passes health tests. The kernel periodically attempts to reseed. Before the generator is ready, ``getrandom()`` waits by default, while ``GRND_NONBLOCK`` returns ``EAGAIN``. ``GRND_INSECURE`` and reads from ``/dev/urandom`` can obtain early output. Writes to either random device mix data into the generator state without crediting entropy."

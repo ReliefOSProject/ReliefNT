@@ -1,38 +1,51 @@
 #include <assert.h>
-#include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
-static bool available;
-static unsigned calls, succeed_at, fail_from;
-static bool random_hardware_available(void) { return available; }
-static bool random_hardware_word(uint64_t *value)
+#include "../../kernel/random/internal.h"
+
+static void test_sha3(void)
 {
-    ++calls;
-    *value = UINT64_C(0x8877665544332211);
-    return calls >= succeed_at && (!fail_from || calls < fail_from);
+    static const uint8_t empty_digest[32] = {
+        0xa7, 0xff, 0xc6, 0xf8, 0xbf, 0x1e, 0xd7, 0x66, 0x51, 0xc1, 0x47, 0x56, 0xa0, 0x61, 0xd6, 0x62,
+        0xf5, 0x80, 0xff, 0x4d, 0xe4, 0x3b, 0x49, 0xfa, 0x82, 0xd8, 0x0a, 0x4b, 0x80, 0xf8, 0x43, 0x4a,
+    };
+    static const uint8_t abc_digest[32] = {
+        0x3a, 0x98, 0x5d, 0xa7, 0x4f, 0xe2, 0x25, 0xb2, 0x04, 0x5c, 0x17, 0x2d, 0x6b, 0xd3, 0x90, 0xbd,
+        0x85, 0x5f, 0x08, 0x6e, 0x3e, 0x9d, 0x52, 0x5b, 0x46, 0xbf, 0xe2, 0x45, 0x11, 0x43, 0x15, 0x32,
+    };
+    struct sha3_256 hash = {0};
+    uint8_t result[32];
+    sha3_256_final(&hash, result);
+    assert(!memcmp(result, empty_digest, sizeof(result)));
+    sha3_256_update(&hash, "a", 1);
+    sha3_256_update(&hash, "bc", 2);
+    sha3_256_final(&hash, result);
+    assert(!memcmp(result, abc_digest, sizeof(result)));
 }
-#define RELIEFOS_RANDOM_TEST
-#include "../../kernel/random/random.c"
+
+static void test_chacha(void)
+{
+    /* RFC 8439 Appendix A.1, test vector #1. */
+    static const uint8_t expected[64] = {
+        0x76, 0xb8, 0xe0, 0xad, 0xa0, 0xf1, 0x3d, 0x90, 0x40, 0x5d, 0x6a, 0xe5, 0x53, 0x86, 0xbd, 0x28,
+        0xbd, 0xd2, 0x19, 0xb8, 0xa0, 0x8d, 0xed, 0x1a, 0xa8, 0x36, 0xef, 0xcc, 0x8b, 0x77, 0x0d, 0xc7,
+        0xda, 0x41, 0x59, 0x7c, 0x51, 0x57, 0x48, 0x8d, 0x77, 0x24, 0xe0, 0x3f, 0xb8, 0xd8, 0x4a, 0x37,
+        0x6a, 0x43, 0xb8, 0xf4, 0x15, 0x18, 0xa1, 0x1c, 0xc3, 0x87, 0xb6, 0x69, 0xb2, 0xee, 0x65, 0x86,
+    };
+    uint8_t key[32] = {0};
+    uint8_t result[64];
+    random_chacha_block(key, 0, result);
+    assert(!memcmp(result, expected, sizeof(result)));
+    random_chacha_block(key, 1, result);
+    assert(memcmp(result, expected, sizeof(result)));
+}
 
 int main(void)
 {
-    unsigned char bytes[19];
-    memset(bytes, 0xa5, sizeof(bytes));
-    assert(kernel_random_fill(NULL, 0) == 0);
-    assert(kernel_random_fill(NULL, 1) == -14);
-    assert(kernel_random_fill(bytes, 8) == -5 && calls == 0 && bytes[0] == 0xa5);
-    available = true;
-    succeed_at = 10;
-    assert(kernel_random_fill(bytes, 9) == 0 && calls == 11);
-    assert(bytes[0] == 0x11 && bytes[7] == 0x88 && bytes[8] == 0x11 && bytes[9] == 0xa5);
-    calls = 0;
-    succeed_at = 11;
-    assert(kernel_random_fill(bytes, 8) == -5 && calls == 10);
-    calls = 0;
-    succeed_at = 1;
-    fail_from = 2;
-    assert(kernel_random_fill(bytes, 19) == -5 && calls == 11);
-    for (unsigned i = 0; i < 8; ++i) assert(bytes[i] == 0);
+    test_sha3();
+    test_chacha();
+    puts("PASS kernel SHA3-256 and ChaCha20 known-answer tests");
     return 0;
 }

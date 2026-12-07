@@ -109,6 +109,7 @@ static int syscall_eagain_is_nonblocking_device(struct task *task,
              task_device_is(file, STORAGE_DEV_KIND_MOUSE) ||
              task_device_is(file, STORAGE_DEV_KIND_CONSOLE) ||
              task_device_is(file, STORAGE_DEV_KIND_KMSG) ||
+             task_device_is(file, STORAGE_DEV_KIND_RANDOM) ||
              task_device_is(file, STORAGE_DEV_KIND_SERIAL) ||
              task_device_is(file, STORAGE_DEV_KIND_AUDIO) ||
              (file->node.flags & (STORAGE_NODE_FLAG_AUDIO_CONTROL |
@@ -444,6 +445,7 @@ static bool syscall_execute_locked(struct task *calling_task, struct trap_frame 
      * A separate mmap marker keeps the existing file-metadata retry intact. */
     if (result == -RELIEFOS_EAGAIN && !prerequisite_retry &&
         (number == LINUX_SYS_SWAPON || number == LINUX_SYS_SWAPOFF ||
+         number == LINUX_SYS_GETRANDOM ||
          number == LINUX_SYS_MLOCK || number == LINUX_SYS_MLOCK2 ||
          number == LINUX_SYS_MREMAP || (number == LINUX_SYS_MMAP && !mmap_file_io_retry)))
         eagain_from_nonblocking = 1;

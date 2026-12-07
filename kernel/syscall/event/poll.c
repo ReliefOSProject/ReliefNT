@@ -128,6 +128,12 @@ static int64_t syscall_poll_impl_core(struct task *task, struct pollfd *fds,
                 fds[i].revents = kmsg_readiness(file->aux) & (events | POLLERR);
                 if (fds[i].revents) ++ready;
                 continue;
+            } else if (task_device_is(file, STORAGE_DEV_KIND_RANDOM)) {
+                short random_events = kernel_random_ready() ? POLLIN | POLLRDNORM : POLLOUT | POLLWRNORM;
+                revents |= events & random_events;
+                fds[i].revents = revents;
+                if (revents) ++ready;
+                continue;
             } else if (task_device_is(file, STORAGE_DEV_KIND_SERIAL)) {
                 if (!serial_com1_available()) revents |= POLLERR;
                 else {

@@ -88,6 +88,10 @@ int task_device_read(struct task *task, struct task_file *file,
     }
     if (task_device_is(file, STORAGE_DEV_KIND_RANDOM) ||
         task_device_is(file, STORAGE_DEV_KIND_URANDOM)) {
+        if (task_device_is(file, STORAGE_DEV_KIND_RANDOM)) {
+            int status = kernel_random_wait((file->flags & LINUX_O_NONBLOCK) != 0);
+            if (status) return status;
+        }
         int ret = kernel_random_fill(buffer, length);
         return ret < 0 ? ret : (int)length;
     }
@@ -153,9 +157,13 @@ int task_device_write(struct task *task, struct task_file *file,
         return ret < 0 ? ret : (int)wrote;
     }
     if (task_device_is(file, STORAGE_DEV_KIND_NULL) ||
-        task_device_is(file, STORAGE_DEV_KIND_ZERO) ||
-        task_device_is(file, STORAGE_DEV_KIND_RANDOM) ||
-        task_device_is(file, STORAGE_DEV_KIND_URANDOM)) return (int)length;
+        task_device_is(file, STORAGE_DEV_KIND_ZERO)) return (int)length;
+    if (task_device_is(file, STORAGE_DEV_KIND_RANDOM) ||
+        task_device_is(file, STORAGE_DEV_KIND_URANDOM)) {
+        if (length && !buffer) return -LINUX_EFAULT;
+        kernel_random_mix(buffer, length);
+        return (int)length;
+    }
     if (task_device_is(file, STORAGE_DEV_KIND_FULL)) return -RELIEFOS_ENOSPC;
     if (task_device_is(file, STORAGE_DEV_KIND_TTY)) {
         if (!buffer) return -RELIEFOS_EFAULT;

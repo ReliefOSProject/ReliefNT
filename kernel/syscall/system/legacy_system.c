@@ -1,4 +1,5 @@
 #include "../internal.h"
+#include <reliefnt/swap.h>
 
 
 
@@ -122,10 +123,21 @@ int64_t syscall_legacy_system(uint64_t number, uint64_t a0, uint64_t a1, uint64_
     }
 
     if (number == LINUX_SYS_GETRANDOM) {
+        enum { GRND_NONBLOCK = 1, GRND_RANDOM = 2, GRND_INSECURE = 4 };
         uint32_t flags = (uint32_t)a2;
-        if ((flags & ~7u) || (flags & 6u) == 6u) return -RELIEFOS_EINVAL;
+        const uint32_t valid = GRND_NONBLOCK | GRND_RANDOM | GRND_INSECURE;
+        if ((flags & ~valid) || (flags & (GRND_RANDOM | GRND_INSECURE)) ==
+                                (GRND_RANDOM | GRND_INSECURE)) return -RELIEFOS_EINVAL;
+        if (!(flags & GRND_INSECURE)) {
+            int status = kernel_random_wait((flags & GRND_NONBLOCK) != 0);
+            if (status) return status;
+        }
         uint64_t length = a1 > 0x7ffff000ULL ? 0x7ffff000ULL : a1;
-        if (length && !user_range_writable(a0, length)) return -RELIEFOS_EFAULT;
+        if (length) {
+            int status = swap_prepare_user_range(sched_current_task(), a0, length, true);
+            if (status == SWAP_STORAGE_CONTENDED) return KERNEL_SYSCALL_SWAP_CONTENDED;
+            if (status < 0 || !user_range_writable(a0, length)) return -RELIEFOS_EFAULT;
+        }
         int ret = kernel_random_fill((void *)(uintptr_t)a0, (size_t)length);
         return ret < 0 ? ret : (int64_t)length;
     }

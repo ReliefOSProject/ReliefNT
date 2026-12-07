@@ -22,6 +22,11 @@ that file merely because it is distributed in the same repository or image.
 Third-party components in this repository
 -----------------------------------------
 
+* Jitterentropy 3.4.0 noise source in kernel/random/jitterentropy.c,
+  adapted from crypto/jitterentropy.c in Linux v6.12 commit
+  adc218676eef25575469234709c2d87185ca223a under its BSD-3-Clause option.
+  Copyright Stephan Mueller, 2015–2023. The source contains the complete
+  license. ReliefNT supplies the SHA3-256 conditioning and kernel adapter.
 * Linux v6.12 VirtIO-GPU and sync_file userspace headers, taken unchanged
   from torvalds/linux commit adc218676eef25575469234709c2d87185ca223a:
   include/uapi/linux/virtio_gpu.h retains Red Hat's 2013-2014 BSD notice;

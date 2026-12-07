@@ -125,6 +125,7 @@ xorg_vt_handoff tools/test_xorg_vt_handoff.py
 ext4_dma tools/test_ext4_dma.py
 security_regressions tools/test_security_regressions.py --strict
 boot_policy tools/test_boot_policy.py
+random_source tools/test_random_source.py
 brand_identity tools/test_brand_identity.py
 ext4_vfs_ext2 tools/test_ext4_vfs.py --filesystem ext2
 ext4_mount tools/tests/ext4_mount_test.py
