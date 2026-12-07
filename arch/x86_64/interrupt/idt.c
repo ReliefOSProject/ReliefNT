@@ -307,8 +307,10 @@ struct task *debug_dispatch(struct trap_frame *frame)
     struct task *task=sched_current_task();
     if (!frame || (frame->cs & 3u) != 3u || !task || task->kind != TASK_KIND_USER)
         bugcheck_trap("Kernel Debug Exception",frame,0);
-    if (!ptrace_trap(task,frame))
-        kernel_signal_force_fault(task,LINUX_SIGTRAP,LINUX_SI_KERNEL,0);
+    uint64_t status = arch_user_debug_status ? arch_user_debug_status() : 0;
+    if (!ptrace_debug_trap || !ptrace_debug_trap(task, frame, status))
+        kernel_signal_force_fault(task, LINUX_SIGTRAP,
+            (status & 0xfu) ? LINUX_TRAP_HWBKPT : LINUX_TRAP_TRACE, frame->rip);
     return userland_schedule_from_frame(frame);
 }
 

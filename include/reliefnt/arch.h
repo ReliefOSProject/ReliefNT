@@ -59,6 +59,14 @@ uint64_t arch_fpu_xstate_mask(void);
 
 /** @brief Return the hardware MXCSR bits permitted in user FPU images. */
 uint32_t arch_fpu_mxcsr_mask(void);
+/** @brief Enable per-task debug register handling in user entry and return. */
+void arch_user_debug_enable(void) __attribute__((weak));
+/** @brief Restore hardware breakpoints for the reserved task on user return. */
+void arch_user_debug_restore(void);
+/** @brief Read and clear this CPU's hardware debug exception status.
+ * @return The original x86 DR6 value. Called only by the user #DB entry.
+ */
+uint64_t arch_user_debug_status(void) __attribute__((weak));
 /** Run a bounded kernel callback on a scheduler-owned alternate ring-0 stack. */
 void arch_call_on_stack(void *stack_top, void (*callback)(void *), void *argument);
 /**

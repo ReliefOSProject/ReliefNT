@@ -23,6 +23,8 @@ _Static_assert(sizeof(struct linux_user_regs) == 216, "Linux x86-64 user_regs_st
 struct ptrace_iovec { uint64_t base, length; };
 
 enum {
+    X86_USER_DEBUG_OFFSET = 848,
+    X86_USER_SIZE = 912,
     X86_FXSAVE_MXCSR = 24,
     X86_FXSAVE_XMM = 160,
     X86_FXSAVE_RESERVED = 416,
@@ -77,7 +79,7 @@ static int ptrace_regs_write(struct task *task, const struct linux_user_regs *re
 }
 
 static bool ptrace_stop(struct task *task, int signal_number, bool syscall_stop,
-                        uint32_t event)
+                        uint32_t event, int code)
 {
     struct task *tracer = NULL;
     uint64_t flags;
@@ -89,6 +91,7 @@ static bool ptrace_stop(struct task *task, int signal_number, bool syscall_stop,
         task->child_event = TASK_CHILD_EVENT_STOPPED;
         task->ptrace_stop_syscall = syscall_stop;
         task->ptrace_event = event;
+        task->ptrace_trap_code = code;
         tracer = sched_find(task->ptrace_tracer_pid);
         sched_request_reschedule_all_online();
     }
@@ -108,7 +111,7 @@ bool ptrace_syscall_enter(struct task *task, struct trap_frame *frame)
     }
     task->ptrace_stop_syscall_entry = true;
     frame->rip -= 2;
-    if (ptrace_stop(task, LINUX_SIGTRAP, true, 0)) return true;
+    if (ptrace_stop(task, LINUX_SIGTRAP, true, 0, LINUX_SI_KERNEL)) return true;
     frame->rip += 2;
     task->ptrace_stop_syscall_entry = false;
     return false;
@@ -120,26 +123,47 @@ bool ptrace_syscall_exit(struct task *task)
     if (!task || !task->ptrace_tracer_pid || !task->ptrace_syscall) return false;
     if (task->state == TASK_STOPPED) return true;
     task->ptrace_stop_syscall_entry = false;
-    return ptrace_stop(task, LINUX_SIGTRAP, true, 0);
+    return ptrace_stop(task, LINUX_SIGTRAP, true, 0, LINUX_SI_KERNEL);
 }
 
-/** @brief Handle an instruction breakpoint or single-step trap. */
-bool ptrace_trap(struct task *task, struct trap_frame *frame)
+/** @brief Stop the tracee at a user debug exception and consume single-step.
+ * @param task Current task. @param frame Live user registers.
+ * @param code Linux SIGTRAP si_code. @return True if the task stopped.
+ */
+static bool ptrace_exception(struct task *task, struct trap_frame *frame, int code)
 {
     if (!task || !frame || !task->ptrace_tracer_pid) return false;
     frame->rflags &= ~(1ULL << 8);
     task->ptrace_single_step = false;
-    return ptrace_stop(task, LINUX_SIGTRAP, false, 0);
+    return ptrace_stop(task, LINUX_SIGTRAP, false, 0, code);
+}
+
+/** @brief Stop an attached task at the x86 INT3 instruction. */
+bool ptrace_trap(struct task *task, struct trap_frame *frame)
+{
+    return ptrace_exception(task, frame, LINUX_SI_KERNEL);
+}
+
+/** @copydoc ptrace_debug_trap */
+bool ptrace_debug_trap(struct task *task, struct trap_frame *frame, uint64_t status)
+{
+    if (!task) return false;
+    task->ptrace_dr6 = status & 0x400fu;
+    return ptrace_exception(task, frame,
+                            (status & 0xfu) ? LINUX_TRAP_HWBKPT : LINUX_TRAP_TRACE);
 }
 
 /** @brief Publish the Linux exec SIGTRAP or PTRACE_EVENT_EXEC stop. */
 bool ptrace_exec_event(struct task *task)
 {
-    if (!task || !task->ptrace_tracer_pid) return false;
+    if (!task) return false;
+    __builtin_memset(task->ptrace_debug_address, 0, sizeof(task->ptrace_debug_address));
+    task->ptrace_dr6 = task->ptrace_dr7 = 0;
+    if (!task->ptrace_tracer_pid) return false;
     uint32_t event = task->ptrace_options & LINUX_PTRACE_O_TRACEEXEC ?
         LINUX_PTRACE_EVENT_EXEC : 0;
     task->ptrace_event_message = 0;
-    if (ptrace_stop(task, LINUX_SIGTRAP, false, event)) {
+    if (ptrace_stop(task, LINUX_SIGTRAP, false, event, LINUX_SI_KERNEL)) {
         task->ptrace_entry_resume = false;
         task->ptrace_stop_syscall_entry = false;
         return true;
@@ -150,8 +174,9 @@ bool ptrace_exec_event(struct task *task)
 static int ptrace_resume(struct task *tracer, struct task *tracee, uint64_t request,
                          uint64_t signal_arg)
 {
-    if (tracee->ptrace_tracer_pid != sched_task_tgid(tracer)) return -LINUX_ESRCH;
-    if (tracee->state != TASK_STOPPED) return -LINUX_EIO;
+    if (tracee->ptrace_tracer_pid != sched_task_tgid(tracer) ||
+        tracee->state != TASK_STOPPED || tracee->running_cpu != UINT32_MAX)
+        return -LINUX_ESRCH;
     if (signal_arg >= KERNEL_SIGNAL_ACTION_MAX) return -LINUX_EIO;
     tracee->ptrace_syscall = request == LINUX_PTRACE_SYSCALL;
     tracee->ptrace_entry_resume = tracee->ptrace_syscall && tracee->ptrace_stop_syscall_entry;
@@ -193,6 +218,7 @@ static int ptrace_attach(struct task *tracer, struct task *tracee, bool seize)
     tracee->ptrace_seized = seize;
     tracee->ptrace_options = 0;
     tracee->ptrace_event = 0;
+    tracee->ptrace_trap_code = LINUX_SI_KERNEL;
     tracee->ptrace_stop_syscall = false;
     if (!seize) {
         tracee->state = TASK_STOPPED;
@@ -228,13 +254,65 @@ static bool ptrace_user_word_writable(uint64_t offset)
         offset == __builtin_offsetof(struct linux_user_regs, fs_base);
 }
 
-/** @brief Read or update one aligned general-register word in the Linux user area. */
+/** @brief Check one enabled DR7 slot against the requested address and type.
+ * @param control The tracee's virtual DR7. @param index DR0 through DR3.
+ * @param address Linear address in the user range. @return True if valid.
+ */
+static bool ptrace_debug_address_valid(uint64_t control, unsigned index, uint64_t address)
+{
+    if (address >= RELIEFNT_USER_TOP) return false;
+    if (!(control & (3u << (2 * index)))) return true;
+    unsigned mode = (control >> (16 + 4 * index)) & 15u;
+    unsigned type = mode & 3u, encoded_length = mode >> 2;
+    const unsigned lengths[] = {1, 2, 8, 4};
+    unsigned length = lengths[encoded_length];
+    return type != 2 && (type || length == 1) &&
+        !(address & (length - 1)) && address <= RELIEFNT_USER_TOP - length;
+}
+
+/** @brief Read or update the virtual debug register array in struct user.
+ * @param tracer Caller supplying or receiving a word. @param tracee Stopped task.
+ * @param index Debug register number. @param value Data or caller output address.
+ * @param write True for POKEUSER. @return Zero or negative Linux errno.
+ */
+static int64_t ptrace_debug_word(struct task *tracer, struct task *tracee, unsigned index,
+                                 uint64_t value, bool write)
+{
+    if (!write) {
+        uint64_t word = 0;
+        if (index < 4) word = tracee->ptrace_debug_address[index];
+        if (index == 6) word = tracee->ptrace_dr6 ^ 0xffff0ff0u;
+        if (index == 7) word = tracee->ptrace_dr7;
+        return user_copy_to_task(tracer, value, &word, sizeof(word)) ? -LINUX_EFAULT : 0;
+    }
+    if (index < 4) {
+        if (!ptrace_debug_address_valid(tracee->ptrace_dr7, index, value)) return -LINUX_EINVAL;
+        tracee->ptrace_debug_address[index] = value;
+    } else if (index == 6) {
+        tracee->ptrace_dr6 = value ^ 0xffff0ff0u;
+    } else if (index == 7) {
+        for (unsigned i = 0; i < 4; ++i)
+            if (!ptrace_debug_address_valid(value, i, tracee->ptrace_debug_address[i])) return -LINUX_EINVAL;
+        if ((value & 0xffu) && arch_user_debug_enable) arch_user_debug_enable();
+        tracee->ptrace_dr7 = value;
+    } else return -LINUX_EIO;
+    return 0;
+}
+
+/** @brief Read or update a word in the Linux x86-64 user area. */
 static int64_t ptrace_user_word(struct task *tracer, struct task *tracee, uint64_t offset,
                                 uint64_t value, bool write)
 {
     struct linux_user_regs regs;
-    if ((offset & (sizeof(uint64_t) - 1u)) ||
-        offset > sizeof(regs) - sizeof(value)) return -LINUX_EIO;
+    if ((offset & (sizeof(uint64_t) - 1u)) || offset >= X86_USER_SIZE) return -LINUX_EIO;
+    if (offset >= X86_USER_DEBUG_OFFSET)
+        return ptrace_debug_word(tracer, tracee, (offset - X86_USER_DEBUG_OFFSET) / sizeof(value),
+                                  value, write);
+    if (offset >= sizeof(regs)) {
+        if (write) return -LINUX_EIO;
+        const uint64_t zero = 0;
+        return user_copy_to_task(tracer, value, &zero, sizeof(zero)) ? -LINUX_EFAULT : 0;
+    }
     ptrace_regs_read(tracee, &regs);
     if (write) {
         if (!ptrace_user_word_writable(offset)) return -LINUX_EIO;
@@ -390,7 +468,7 @@ int64_t syscall_ptrace(struct task *tracer, uint64_t request, uint64_t pid,
         if (tracee->ptrace_tracer_pid != sched_task_tgid(tracer)) return -LINUX_ESRCH;
         if (!tracee->ptrace_seized) return -LINUX_EIO;
         if (tracee->state == TASK_STOPPED) return -LINUX_EIO;
-        return ptrace_stop(tracee, LINUX_SIGTRAP, false, LINUX_PTRACE_EVENT_STOP) ?
+        return ptrace_stop(tracee, LINUX_SIGTRAP, false, LINUX_PTRACE_EVENT_STOP, LINUX_SI_KERNEL) ?
             0 : -LINUX_ESRCH;
     }
     if (request == LINUX_PTRACE_DETACH) {
@@ -450,9 +528,11 @@ int64_t syscall_ptrace(struct task *tracer, uint64_t request, uint64_t pid,
                                  sizeof(tracee->ptrace_event_message)) ? -LINUX_EFAULT : 0;
     case LINUX_PTRACE_GETSIGINFO: {
         struct linux_siginfo info={.signo=(int32_t)(tracee->stop_signal & 0x7fu),
-                                   .code=LINUX_SI_KERNEL};
+                                   .code=tracee->ptrace_trap_code};
         if (tracee->ptrace_event)
             info.code = (int32_t)((tracee->ptrace_event << 8) | LINUX_SIGTRAP);
+        else if (info.code == LINUX_TRAP_HWBKPT || info.code == LINUX_TRAP_TRACE)
+            info.fields.fault.address = tracee->frame.rip;
         return user_copy_to_task(tracer,data,&info,sizeof(info)) ? -LINUX_EFAULT : 0;
     }
     case LINUX_PTRACE_KILL:

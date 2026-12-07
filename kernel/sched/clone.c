@@ -385,6 +385,9 @@ int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flag
     child->ptrace_event = 0;
     child->ptrace_event_message = 0;
     child->ptrace_orig_rax = UINT64_MAX;
+    __builtin_memset(child->ptrace_debug_address, 0, sizeof(child->ptrace_debug_address));
+    child->ptrace_dr6 = child->ptrace_dr7 = 0;
+    child->ptrace_trap_code = 0;
     child->ptrace_seized = false;
     child->ptrace_syscall = false;
     child->ptrace_stop_syscall = false;

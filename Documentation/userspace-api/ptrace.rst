@@ -34,10 +34,13 @@ exec 产生 ``SIGTRAP``；设置 ``PTRACE_O_TRACEEXEC`` 时报告
 原保护，并对私有文件映射执行 COW。
 
 ``PTRACE_PEEKUSER`` 和 ``PTRACE_POKEUSER`` 支持对齐的 x86-64 通用寄存器字。
-不可写的段寄存器和未实现的 user-area 字段返回 ``EIO``。请求中无法识别的操作
-返回 ``EIO``；无效选项位返回 ``EINVAL``。只有明确列出的选项
+通过 ``struct user.u_debugreg`` 可设置四个指令断点或数据监视点。命中时调试器
+收到 ``SIGTRAP``，可通过 ``PTRACE_GETSIGINFO`` 读取 ``TRAP_HWBKPT``，并通过
+DR6 确定命中的槽。调试寄存器在用户态返回时装载，在进入内核时禁用。
+不可写的段寄存器返回 ``EIO``。请求中无法识别的操作返回 ``EIO``；无效选项位
+返回 ``EINVAL``。只有明确列出的选项
 ``PTRACE_O_TRACESYSGOOD`` 与 ``PTRACE_O_TRACEEXEC`` 可用。
 
 其余 ptrace 请求和选项尚未实现，包括 fork/clone/exit/seccomp 事件、
-``PTRACE_LISTEN``、``PTRACE_SETSIGINFO``、``PTRACE_O_EXITKILL`` 和硬件断点寄存器。
+``PTRACE_LISTEN``、``PTRACE_SETSIGINFO`` 和 ``PTRACE_O_EXITKILL``。
 未实现的选项不会被接受后伪装成功。

@@ -381,6 +381,13 @@ int64_t syscall_dispatch(const struct syscall_frame *frame);
  */
 struct task *syscall_dispatch_frame(struct trap_frame *frame);
 bool ptrace_trap(struct task *task, struct trap_frame *frame);
+/** @brief Report a user #DB trap and record its architectural status.
+ * @param task Current user task. @param frame Live interrupted registers.
+ * @param status Hardware DR6 read and cleared by the #DB dispatcher.
+ * @return True when the task entered a ptrace stop.
+ */
+bool ptrace_debug_trap(struct task *task, struct trap_frame *frame,
+                       uint64_t status) __attribute__((weak));
 bool ptrace_exec_event(struct task *task);
 /**
  * @brief Validate an extensible Linux clone3 request and create its child.

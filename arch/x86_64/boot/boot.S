@@ -264,12 +264,38 @@ arch_enter_user:
     iretq
 
 /* Load the task's CR3 and switch to its stack, then pop its trap frame. */
+/* The saved CS is at offset 144 in struct trap_frame. All user GPRs have
+ * been saved before clearing DR7, including on the native syscall path. */
+.macro DISARM_USER_DEBUG
+    cmpb $0, arch_user_debug_enabled(%rip)
+    je .Ldebug_disarmed\@
+    testb $3, 144(%rsp)
+    jz .Ldebug_disarmed\@
+    mov $0x400, %eax
+    mov %rax, %dr7
+.Ldebug_disarmed\@:
+.endm
+
+/* Call on the live kernel stack, before rsp can point into a task object. */
+.macro RESTORE_USER_DEBUG frame
+    cmpb $0, arch_user_debug_enabled(%rip)
+    je .Ldebug_restored\@
+    testb $3, 144(\frame)
+    jz .Ldebug_restored\@
+    mov %rsp, %r15
+    andq $-16, %rsp
+    call arch_user_debug_restore
+    mov %r15, %rsp
+.Ldebug_restored\@:
+.endm
+
 .global arch_enter_user_frame
 .type arch_enter_user_frame, @function
 arch_enter_user_frame:
     mov %rdi, %r14
     mov %rsi, %rdi
     call paging_load_cr3_if_changed
+    RESTORE_USER_DEBUG %r14
     mov %r14, %rsp
     jmp trap_restore_frame
 
@@ -373,6 +399,7 @@ isr14_stub:
     pushq %r13
     pushq %r14
     pushq %r15
+    DISARM_USER_DEBUG
     mov %rsp, %rdi
     call page_fault_dispatch
     test %rax, %rax
@@ -390,9 +417,11 @@ isr14_stub:
     mov %rdi, %r14
     mov %rsi, %rdi
     call paging_load_cr3_if_changed
+    RESTORE_USER_DEBUG %r14
     mov %r14, %rsp
     jmp trap_restore_frame
 1:
+    RESTORE_USER_DEBUG %rsp
     jmp trap_restore_frame
 
 .macro PUSH_TRAP_FRAME vector error
@@ -413,6 +442,7 @@ isr14_stub:
     pushq %r13
     pushq %r14
     pushq %r15
+    DISARM_USER_DEBUG
 .endm
 
 /* INT3 supplies the next RIP and no error code. Ring 0 retains the fatal entry. */
@@ -475,6 +505,7 @@ isr13_stub:
     pushq %r13
     pushq %r14
     pushq %r15
+    DISARM_USER_DEBUG
     mov %rsp, %rdi
     call general_protection_dispatch
 .Lrestore_user_exception:
@@ -493,6 +524,7 @@ isr13_stub:
     mov %rdi, %r14
     mov %rsi, %rdi
     call paging_load_cr3_if_changed
+    RESTORE_USER_DEBUG %r14
     mov %r14, %rsp
     jmp trap_restore_frame
 1:
@@ -524,9 +556,11 @@ isr13_stub:
     mov %rdi, %r14
     mov %rsi, %rdi
     call paging_load_cr3_if_changed
+    RESTORE_USER_DEBUG %r14
     mov %r14, %rsp
     jmp trap_restore_frame
 1:
+    RESTORE_USER_DEBUG %rsp
     jmp trap_restore_frame
 .endm
 
@@ -592,6 +626,7 @@ isr80_stub:
     mov %rdi, %r14
     mov %rsi, %rdi
     call paging_load_cr3_if_changed
+    RESTORE_USER_DEBUG %r14
     mov %r14, %rsp
     jmp trap_restore_frame
 1:
@@ -636,6 +671,7 @@ x86_64_syscall_entry:
     pushq %r13
     pushq %r14
     pushq %r15
+    DISARM_USER_DEBUG
     mov %rsp, %rdi
     call int80_dispatch
     test %rax, %rax
@@ -657,6 +693,7 @@ x86_64_syscall_entry:
     mov %rdi, %r14
     mov %rsi, %rdi
     call paging_load_cr3_if_changed
+    RESTORE_USER_DEBUG %r14
     mov %r14, %rsp
     jmp syscall_trap_restore_frame
 2:

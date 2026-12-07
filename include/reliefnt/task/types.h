@@ -556,6 +556,9 @@ struct task {
     uint32_t ptrace_event;
     uint64_t ptrace_event_message;
     uint64_t ptrace_orig_rax;
+    uint64_t ptrace_debug_address[4];
+    uint64_t ptrace_dr6, ptrace_dr7;
+    int32_t ptrace_trap_code;
     bool ptrace_seized;
     bool ptrace_syscall;
     bool ptrace_stop_syscall;
