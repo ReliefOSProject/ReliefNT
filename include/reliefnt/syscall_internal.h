@@ -497,6 +497,7 @@ int64_t syscall_rt_sigtimedwait(uint64_t mask, uint64_t info, uint64_t timeout, 
  * Execution-owned task context. Keep table ownership through use or take an independent task_file_get reference before permitting concurrent close.
  */
 struct task_file *task_file_for_fd(struct task *task, int fd);
+int task_fd_descriptor_flags(struct task *task, int fd);
 /**
  * @brief Check the retained file access mode without acquiring a reference.
  * @param file Borrowed stable OFD; NULL preserves the legacy read-only default.

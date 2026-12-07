@@ -108,13 +108,12 @@ static int net_send_tcp_to_mac_on(struct net_namespace *ns, uint32_t ifindex, co
         return -1;
     }
     bool local = net_interface_for_ipv4(ns, dst_ip) != 0;
-    if (!local && ns) return -LINUX_ENETUNREACH;
     if (!net_interface_is_ready(ns, ifindex)) return -LINUX_ENETDOWN;
     tcp_len = (uint16_t)(tcp_header_len + payload_len);
     total_len = (uint16_t)(20u + tcp_len);
     net_memzero(frame, 34u + tcp_header_len + payload_len);
     if (local) net_put_u16(frame + 12, ETH_TYPE_IPV4);
-    else net_write_eth_on(ifindex, frame, dst_mac, ETH_TYPE_IPV4);
+    else net_write_eth_on(ns, ifindex, frame, dst_mac, ETH_TYPE_IPV4);
     ip[0] = 0x45;
     ip[1] = 0;
     net_put_u16(ip + 2, total_len);
@@ -163,7 +162,7 @@ static int net_send_tcp_to_mac_on(struct net_namespace *ns, uint32_t ifindex, co
         queued->ifindex = ifindex;
         net_memcpy(queued->bytes, frame, queued->length);
         ++tcp_loop_count; result = (int)queued->length;
-    } else result = netdev_send(ifindex, frame, 14u + total_len);
+    } else result = net_interface_transmit(ns, ifindex, frame, 14u + total_len);
     if (result >= 0 && receiver && (flags & TCP_FLAG_ACK)) {
         receiver->rx_window_ack = ack;
         receiver->rx_window = window;
@@ -201,11 +200,10 @@ int net_send_tcp_socket(struct net_socket *socket, uint32_t seq, uint32_t ack,
         if (result < 0) return result;
         bool local = net_interface_for_ipv4(socket->net_ns, socket->remote_ip) != 0;
         if (!local) {
-            if (socket->net_ns) return -LINUX_ENETUNREACH;
             if (socket->ifindex != path.ifindex || socket->next_hop != path.next_hop ||
                 net_mac_is_zero(socket->dst_mac)) {
                 socket->resolving_neighbor = true;
-                result = net_resolve_mac_on(path.ifindex, path.next_hop, 1000, socket->dst_mac);
+                result = net_resolve_mac_on(socket->net_ns, path.ifindex, path.next_hop, 1000, socket->dst_mac);
                 socket->resolving_neighbor = false;
                 if (result < 0) return result;
             }

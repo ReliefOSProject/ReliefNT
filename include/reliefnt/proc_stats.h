@@ -111,7 +111,8 @@ struct net_proc_counters {
 void net_device_counters(struct net_proc_counters *out);
 /** @brief Emit cached ARP neighbours under execution ownership, without probing.
  * @param s Required output stream. */
-void net_arp_proc_emit(struct text_stream *s);
+struct net_namespace;
+void net_arp_proc_emit(struct net_namespace *ns, struct text_stream *s);
 struct mm_proc_stats {
     uint64_t allocated, freed, faults;
 };

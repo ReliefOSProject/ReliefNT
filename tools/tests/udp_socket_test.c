@@ -10,25 +10,25 @@
 /** @brief Capture a real UDP wire frame on a modeled hardware link.
  * @param index Output interface. @param frame Borrowed frame. @param length Bytes.
  * @return Zero during capture or ENETDOWN for the default disconnected fixture. */
-static int fixture_udp_wire_send(uint32_t index, const void *frame, uint32_t length);
+static int fixture_udp_wire_send(struct net_namespace *ns, uint32_t index, const void *frame, uint32_t length);
 /** @brief Supply a deterministic Ethernet header for the wire builder.
  * @param index Output interface. @param frame Writable Ethernet header.
  * @param mac Destination MAC. @param type Host-order EtherType. */
-static void fixture_udp_write_eth(uint32_t index, uint8_t *frame, const uint8_t *mac, uint16_t type);
+static void fixture_udp_write_eth(struct net_namespace *ns, uint32_t index, uint8_t *frame, const uint8_t *mac, uint16_t type);
 /** @brief Borrow the modeled hardware interface for IPv4 broadcast selection.
  * @param ns Creating network. @param index Requested link. @return Interface or NULL. */
 static struct net_interface *fixture_udp_interface_get(struct net_namespace *ns, uint32_t index);
 /** @brief Resolve a peer on one of the two modeled Ethernet links.
  * @param index Output link. @param ip Peer address. @param timeout_ms Bounded wait.
  * @param mac Writable six-byte result. @return Zero or ENETUNREACH. */
-static int fixture_udp_resolve_mac(uint32_t index, uint32_t ip, uint32_t timeout_ms, uint8_t mac[6]);
+static int fixture_udp_resolve_mac(struct net_namespace *ns, uint32_t index, uint32_t ip, uint32_t timeout_ms, uint8_t mac[6]);
 static uint16_t fixture_udp_ipv4_id;
 static const uint8_t fixture_udp_broadcast_mac[6] = {255,255,255,255,255,255};
 /* Keep hardware receive parsing real alongside controlled transmit routing. */
 #define net_ipv4_send_udp_on fixture_hardware_send_udp_on
 #define net_ipv4_send_udp fixture_hardware_send_udp
 #define net_ipv4_send_udp_options fixture_hardware_send_udp_options
-#define netdev_send fixture_udp_wire_send
+#define net_interface_transmit fixture_udp_wire_send
 #define net_write_eth_on fixture_udp_write_eth
 #define net_interface_get fixture_udp_interface_get
 #define net_resolve_mac_on fixture_udp_resolve_mac
@@ -38,7 +38,7 @@ static const uint8_t fixture_udp_broadcast_mac[6] = {255,255,255,255,255,255};
 #undef net_ipv4_send_udp
 #undef net_ipv4_send_udp_on
 #undef net_ipv4_send_udp_options
-#undef netdev_send
+#undef net_interface_transmit
 #undef net_write_eth_on
 #undef net_interface_get
 #undef net_resolve_mac_on
@@ -221,8 +221,9 @@ int net_ipv4_send_udp_options(struct net_namespace *ns, uint32_t index, uint32_t
 }
 
 /** @copydoc fixture_udp_wire_send */
-static int fixture_udp_wire_send(uint32_t index, const void *frame, uint32_t length)
+static int fixture_udp_wire_send(struct net_namespace *ns, uint32_t index, const void *frame, uint32_t length)
 {
+    assert(!ns);
     if (!capture_udp_wire) return -LINUX_ENETDOWN;
     assert(index >= 2 && index <= 3 && length <= sizeof(udp_wire_frame));
     memcpy(udp_wire_frame, frame, length);
@@ -232,8 +233,9 @@ static int fixture_udp_wire_send(uint32_t index, const void *frame, uint32_t len
 }
 
 /** @copydoc fixture_udp_write_eth */
-static void fixture_udp_write_eth(uint32_t index, uint8_t *frame, const uint8_t *mac, uint16_t type)
+static void fixture_udp_write_eth(struct net_namespace *ns, uint32_t index, uint8_t *frame, const uint8_t *mac, uint16_t type)
 {
+    assert(!ns);
     const uint8_t source[6] = {2, 0, 0, 0, 0, (uint8_t)index};
     memcpy(frame, mac, 6);
     memcpy(frame + 6, source, 6);
@@ -250,10 +252,11 @@ static struct net_interface *fixture_udp_interface_get(struct net_namespace *ns,
 }
 
 /** @copydoc fixture_udp_resolve_mac */
-static int fixture_udp_resolve_mac(uint32_t index, uint32_t ip, uint32_t timeout_ms, uint8_t mac[6])
+static int fixture_udp_resolve_mac(struct net_namespace *ns, uint32_t index, uint32_t ip, uint32_t timeout_ms, uint8_t mac[6])
 {
     (void)ip;
     (void)timeout_ms;
+    assert(!ns);
     if (index < 2 || index > 3) return -LINUX_ENETUNREACH;
     const uint8_t peer[6] = {2, 0, 0, 0, 1, (uint8_t)index};
     memcpy(mac, peer, sizeof(peer));
@@ -661,7 +664,7 @@ struct net_socket;
 struct net_socket *net_sockets;
 void netdev_counters(uint32_t index, struct net_proc_counters *out)
 { (void)index; *out = (struct net_proc_counters){0}; }
-void net_arp_proc_emit(struct text_stream *stream) { (void)stream; }
+void net_arp_proc_emit(struct net_namespace *ns, struct text_stream *stream) { (void)ns; (void)stream; }
 __attribute__((weak)) void unix_proc_emit(struct text_stream *stream) { (void)stream; }
 uint32_t net_ipv4_routes(struct net_namespace *ns, struct net_ipv4_route *out, uint32_t capacity)
 { (void)ns; (void)out; (void)capacity; return 0; }
@@ -775,7 +778,7 @@ static void test_udp_namespace_bind(void)
     net_put_u16(packet + 24, 12);
     memcpy(packet + 28, "wire", 4);
     current.net_ns = first;
-    net_handle_udp_on(2, packet, sizeof(packet), 20, 0x0a000202, NULL);
+    net_handle_udp_on(NULL, 2, packet, sizeof(packet), 20, 0x0a000202, NULL);
     assert(task_udp_recv(&files[initial], data, sizeof(data), 0, 0, 0) == 4);
     assert(!memcmp(data, "wire", 4));
     assert(!task_udp_available(&files[first_wildcard]) && !task_udp_available(&files[second_wildcard]));
@@ -1155,7 +1158,7 @@ static void test_udp_icmp_error_queue(void)
     net_put_u16(quote + 24, 12); memcpy(quote + 28, "dns!", 4);
     net_put_u16(icmp + 2, net_checksum(icmp, 40));
     unsigned retained = allocations;
-    net_handle_ipv4_on(2, frame, sizeof(frame), NULL, NULL, NULL);
+    net_handle_ipv4_on(NULL, 2, frame, sizeof(frame), NULL, NULL, NULL);
     assert(task_udp_poll(&files[fd], 0) & POLLERR);
     assert(!(task_udp_poll(&files[isolated], 0) & POLLERR));
     char bytes[8] = {0};
@@ -1179,22 +1182,22 @@ static void test_udp_icmp_error_queue(void)
     assert(!(task_udp_poll(&files[fd], 0) & POLLERR) && allocations == retained);
     /* Corrupt checksums and wrong ingress links cannot inject errors. */
     icmp[2] ^= 1;
-    net_handle_ipv4_on(2, frame, sizeof(frame), NULL, NULL, NULL);
+    net_handle_ipv4_on(NULL, 2, frame, sizeof(frame), NULL, NULL, NULL);
     assert(!(task_udp_poll(&files[fd], 0) & POLLERR));
     icmp[2] ^= 1;
     int index = 3;
     assert(!call(__NR_setsockopt, fd, SOL_SOCKET, SO_BINDTOIFINDEX, (uintptr_t)&index, sizeof(index)));
-    net_handle_ipv4_on(2, frame, sizeof(frame), NULL, NULL, NULL);
+    net_handle_ipv4_on(NULL, 2, frame, sizeof(frame), NULL, NULL, NULL);
     assert(!(task_udp_poll(&files[fd], 0) & POLLERR));
     index = 0;
     assert(!call(__NR_setsockopt, fd, SOL_SOCKET, SO_BINDTOIFINDEX, (uintptr_t)&index, sizeof(index)));
     allocation_fail_after = 0;
-    net_handle_ipv4_on(2, frame, sizeof(frame), NULL, NULL, NULL);
+    net_handle_ipv4_on(NULL, 2, frame, sizeof(frame), NULL, NULL, NULL);
     allocation_fail_after = -1;
     assert(allocations == retained && (task_udp_poll(&files[fd], 0) & POLLERR));
     assert(task_udp_recv(&files[fd], bytes, sizeof(bytes), MSG_ERRQUEUE, 0, 0) == -LINUX_EAGAIN);
     /* Disabling error delivery frees records while preserving pending SO_ERROR. */
-    net_handle_ipv4_on(2, frame, sizeof(frame), NULL, NULL, NULL);
+    net_handle_ipv4_on(NULL, 2, frame, sizeof(frame), NULL, NULL, NULL);
     enabled = 0;
     assert(!call(__NR_setsockopt, fd, SOL_IP, IP_RECVERR, (uintptr_t)&enabled, sizeof(enabled)));
     assert(allocations == retained && (task_udp_poll(&files[fd], 0) & POLLERR));
@@ -1317,3 +1320,6 @@ int main(void)
     puts("PASS UDP bind, connect, datagram boundaries, source address, truncation/peek, zero length, options and cleanup");
     return 0;
 }
+
+void net_interface_counters(struct net_namespace *ns, uint32_t index, struct net_proc_counters *out)
+{ (void)ns; netdev_counters(index, out); }

@@ -165,17 +165,17 @@ hostname 和 domainname 的复制、读取及更新由短时 UTS 自旋锁保护
 网络空间生命周期
 ================
 
-``net_namespace_create()`` 创建带不可变用户 owner 的引用计数网络空间，``NULL`` 表示永久初始网络空间。任务在 fork 时共享该空间，exec 和身份清理保留引用，wait 回收或槽位重用时释放引用。每个 Unix、netlink、UDP、TCP、raw 和 AF_PACKET 套接字独立持有创建时的网络空间，服务端连接继承监听端空间。UDP、raw 和 AF_PACKET 分配内存或安装 FD 失败时释放候选对象，最后关闭时先移除 registry，再释放多播成员、接收队列和网络引用。TCP 分配或新建 FD 安装失败释放候选对象及网络引用，已绑定或协议活跃的端点在关闭描述并完成协议回收后释放网络。
+``net_namespace_create()`` 创建带不可变用户 owner 的引用计数网络空间，``NULL`` 表示永久初始网络空间。任务在 fork 时共享该空间，exec 和身份清理保留引用，wait 回收或槽位重用时释放引用。每个 Unix、netlink、UDP、TCP、raw 和 AF_PACKET 套接字独立持有创建时的网络空间，服务端连接继承监听端空间。UDP、raw 和 AF_PACKET 分配内存或安装 FD 失败时释放候选对象，最后关闭时先移除 registry，再释放多播成员、接收队列和网络引用。TCP 在最后关闭描述符时释放网络引用。关闭后仍需完成协议处理的连接和待接收连接由网络空间管理。
 
 每个网络空间独立持有 loopback、接口列表、显式 IPv4 路由及 IPv6 协议状态。新空间的 ``lo`` 默认 down 且无地址，首次置为 up 时配置 ``127.0.0.1/8``、``::1/128`` 和 IPv6 host route。物理 NIC 注册和 ingress 仍归初始网络空间。最后一个空间引用释放接口列表、显式 IPv4 路由、IPv6 协议资源和 owner 引用。
 
 网络空间为 Unix 抽象地址、proc 枚举、netlink 端口及消息投递提供作用域。接口、IPv4/IPv6 地址和路由的 netlink 查询与修改使用 socket 创建时保留的网络 scope，修改要求该 scope 的 user owner 的 ``CAP_NET_ADMIN``。IPv6 地址、路由、邻居、多播、待发包、重组、PMTU、分片编号和 ICMP 错误限速按网络隔离。网络维护遍历活跃协议状态，执行期间持有被服务空间的引用。初始网络重新初始化保留其他活跃空间。UDP 的端口冲突、IPv4/IPv6 与映射地址收发、ICMPv6 错误、多播和设备选项按创建网络匹配，传递 OFD 或切换任务网络后继续使用创建网络。特权端口需要该网络 owner 的 ``CAP_NET_BIND_SERVICE``，本地发送检查该空间的路由及接口就绪状态。非初始 UDP socket 的 ReliefOS 私有全局网络控制返回 ``EOPNOTSUPP``。
 
-raw 和 AF_PACKET 的创建按网络 user owner 的 ``CAP_NET_RAW`` 授权。收包、地址绑定、设备选项、接口 ioctl、IPv6 路由、多播、错误和 ICMPv6 ping ID 冲突按创建网络匹配。传递 OFD 或切换任务网络后仍使用创建网络，非初始 socket 的私有全局控制返回 ``EOPNOTSUPP``。物理 ingress 和设备移除只作用于初始网络。AF_PACKET 的 loopback 发送返回 ``EOPNOTSUPP``。raw IPv4 先查询创建网络的路由，非初始或 loopback 路由返回 ``ENETUNREACH``，其物理发送仅在初始网络执行。
+raw 和 AF_PACKET 的创建按网络 user owner 的 ``CAP_NET_RAW`` 授权。收包、地址绑定、设备选项、接口 ioctl、IPv6 路由、多播、错误和 ICMPv6 ping ID 冲突按创建网络匹配。传递 OFD 或切换任务网络后仍使用创建网络，非初始 socket 的私有全局控制返回 ``EOPNOTSUPP``。物理 ingress 和设备移除只作用于初始网络。AF_PACKET 的 loopback 发送返回 ``EOPNOTSUPP``。raw IPv4 先查询创建网络的路由，使用选中的以太网接口发送。loopback 路由返回 ``ENETUNREACH``。
 
 TCP 的端口冲突、IPv4/IPv6 和映射地址握手、接收连接、收发、ICMPv6 错误与设备选项按创建网络隔离。接收连接保留监听端网络，IPv4 延迟回环队列持有网络引用，投递或丢弃后释放。发送先查询该空间的路由与接口状态，物理输出归初始网络。特权端口按网络 owner 的 ``CAP_NET_BIND_SERVICE`` 授权，接口 ioctl 与 ``SO_BINDTODEVICE`` 使用创建网络。非初始 TCP 的私有全局网络控制返回 ``EOPNOTSUPP``，旧连接入口接受数值 IPv4 目标，主机名解析限于初始网络。
 
-``/proc/net/dev``、``route``、``if_inet6``、``ipv6_route``、``udp``、``udp6``、``tcp``、``tcp6``、``raw6`` 和 ``unix`` 按调用者当前网络 scope 输出。UDP、TCP 和 raw IPv6 端点输出实际接收队列和数值 inode，IPv4 本地 UDP 投递计数属于对应网络。非初始空间的 ``arp`` 仅输出表头。
+``/proc/net/dev``、``arp``、``route``、``if_inet6``、``ipv6_route``、``udp``、``udp6``、``tcp``、``tcp6``、``raw6`` 和 ``unix`` 按调用者当前网络 scope 输出。UDP、TCP 和 raw IPv6 端点输出实际接收队列和数值 inode，IPv4 本地 UDP 投递计数属于对应网络。
 
 ``clone()``、``clone3()`` 和 ``unshare()`` 接受 ``CLONE_NEWNET``。单独创建要求当前用户空间的 ``CAP_SYS_ADMIN``，与 ``CLONE_NEWUSER`` 组合时由候选用户空间拥有新网络。候选网络在 scheduler lock 外准备，失败时与其他候选状态一同释放，成功时将一个引用交给任务。单独 unshare 网络保留文件系统共享状态。``setns()`` 通过真实 nsfs 句柄认证类型并检查当前与目标 owner 两侧权限，成功时切换任务引用。接口与套接字继续遵循各自的网络归属。
 

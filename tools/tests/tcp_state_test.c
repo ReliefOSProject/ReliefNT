@@ -199,7 +199,7 @@ static void test_proc_network(struct net_socket *socket)
     assert(strstr(text, "eth0\t0000250a\t00000000\t0001") && strstr(text, "00ffffff"));
     assert(strstr(text, "eth0\t00000000\t0200250a\t0003"));
     const uint8_t mac[] = {2, 3, 4, 5, 6, 7};
-    net_arp_store_on(2, 0x0a250002, mac);
+    net_arp_store_on(NULL, 2, 0x0a250002, mac);
     memset(text, 0, sizeof(text));
     stream = (struct text_stream){.buffer = text, .capacity = sizeof(text) - 1};
     assert(!net_proc_emit(&stream, "arp") && strstr(text, "10.37.0.2"));
@@ -302,7 +302,7 @@ static void test_window_edges(struct net_socket *s)
 
 static void test_nonblocking_tcp_send_without_ack(void)
 {
-    struct net_socket *socket = net_socket_alloc(NULL, 7, 1000);
+    struct net_socket *socket = net_socket_alloc(NULL, 7, 1000, true);
     struct task_file file = {0};
     uint8_t payload[70000];
     unsigned sent_before;
@@ -401,7 +401,7 @@ static void test_nonblocking_tcp_send_without_ack(void)
 
 static void test_tcp_peer_window_and_persist(void)
 {
-    struct net_socket *socket = net_socket_alloc(NULL, 8, 1000);
+    struct net_socket *socket = net_socket_alloc(NULL, 8, 1000, true);
     struct reliefos_net_socket_io request = {0};
     uint8_t payload[5000];
     unsigned before;
@@ -441,7 +441,7 @@ static void test_tcp_peer_window_and_persist(void)
     assert(socket->peer_window == 0 && socket->tx_sent == 1900);
 
     net_socket_clear(socket);
-    socket = net_socket_alloc(NULL, 8, 1000);
+    socket = net_socket_alloc(NULL, 8, 1000, true);
     assert(socket);
     assert(!net_socket_nodelay(socket->handle, true, &nodelay));
     socket->state = RELIEFOS_NET_TCP_ESTABLISHED;
@@ -505,7 +505,7 @@ static void test_tcp_peer_window_and_persist(void)
  */
 static void test_tcp_nodelay(void)
 {
-    struct net_socket *socket = net_socket_alloc(NULL, 36, 1000);
+    struct net_socket *socket = net_socket_alloc(NULL, 36, 1000, true);
     assert(socket);
     socket->state = RELIEFOS_NET_TCP_ESTABLISHED;
     socket->local_ip = 0x0a25000f; socket->remote_ip = 0x0a250002;
@@ -574,7 +574,7 @@ static void test_tcp_nodelay(void)
 
 static void test_tcp_timeouts_and_read_errors(void)
 {
-    struct net_socket *socket = net_socket_alloc(NULL, 9, 1000);
+    struct net_socket *socket = net_socket_alloc(NULL, 9, 1000, true);
     struct task_file file = {0};
     struct linux_timeval timeout = {.tv_sec = 0, .tv_usec = 25000};
     struct linux_timeval observed = {0};
@@ -650,7 +650,7 @@ static void test_tcp_timeouts_and_read_errors(void)
 
 static void test_negative_socket_timeout_seconds_clamp_to_immediate(void)
 {
-    struct net_socket *inet = net_socket_alloc(NULL, 35, 1000);
+    struct net_socket *inet = net_socket_alloc(NULL, 35, 1000, true);
     struct kernel_wait_queue unix_wait = {0};
     struct task_file unix_file = {0};
     struct unix_socket unix = {
@@ -742,7 +742,7 @@ static void test_socket_registry_growth_and_legacy_snapshot(void)
     };
     struct task viewer = {.role = RELIEFOS_AUTH_ROLE_ADMIN};
     for (unsigned i = 0; i < 24; ++i) {
-        sockets[i] = net_socket_alloc(NULL, 100u + i, 1000u);
+        sockets[i] = net_socket_alloc(NULL, 100u + i, 1000u, true);
         assert(sockets[i]);
         for (unsigned j = 0; j < i; ++j) {
             assert(sockets[i] != sockets[j]);
@@ -765,7 +765,7 @@ static void test_tcp_release_then_owner_exit_drains_queued_bytes(void)
 {
     const uint32_t owner_pid = 27;
     uint8_t payload[NET_TCP_MSS * 4u + 37u];
-    struct net_socket *socket = net_socket_alloc(NULL, owner_pid, 1000);
+    struct net_socket *socket = net_socket_alloc(NULL, owner_pid, 1000, true);
     struct task_file file = {0};
     struct reliefos_net_socket_io request = {0};
     uint32_t initial_seq = 71000;
@@ -847,7 +847,7 @@ static void test_tcp_release_then_owner_exit_drains_queued_bytes(void)
 
 static void test_tcp_fin_retransmit_ack_and_half_close(void)
 {
-    struct net_socket *socket = net_socket_alloc(NULL, 31, 1000);
+    struct net_socket *socket = net_socket_alloc(NULL, 31, 1000, true);
     struct reliefos_net_socket_io request = {0};
     uint8_t received[8] = {0};
     uint8_t peer_data[] = {0x41, 0x42, 0x43};
@@ -946,7 +946,7 @@ static void test_tcp_fin_retransmit_ack_and_half_close(void)
 
 static void test_tcp_peer_half_close_allows_reply(void)
 {
-    struct net_socket *socket = net_socket_alloc(NULL, 34, 1000);
+    struct net_socket *socket = net_socket_alloc(NULL, 34, 1000, true);
     struct reliefos_net_socket_io request = {0};
     uint8_t reply[] = {0x51, 0x52, 0x53, 0x54};
     uint8_t received = 0;
@@ -1028,7 +1028,7 @@ static void test_tcp_peer_half_close_allows_reply(void)
 
 static void test_tcp_unacknowledged_fin_is_not_reclaimed(void)
 {
-    struct net_socket *socket = net_socket_alloc(NULL, 32, 1000);
+    struct net_socket *socket = net_socket_alloc(NULL, 32, 1000, true);
     int32_t handle;
     assert(socket);
     socket->state = RELIEFOS_NET_TCP_ESTABLISHED;
@@ -1064,7 +1064,7 @@ static void test_tcp_unacknowledged_fin_is_not_reclaimed(void)
 
 static void test_tcp_out_of_window_segment_cannot_ack_data(void)
 {
-    struct net_socket *socket = net_socket_alloc(NULL, 33, 1000);
+    struct net_socket *socket = net_socket_alloc(NULL, 33, 1000, true);
     uint32_t original_seq;
     uint32_t original_ack;
     uint32_t original_window;
@@ -1106,9 +1106,9 @@ static void test_tcp_route_gateway_change(void)
     const uint8_t first_mac[6] = {2,1,2,3,4,5};
     const uint8_t second_mac[6] = {2,6,7,8,9,10};
     net_config.gateway_ip = 0x0a250002;
-    net_arp_store_on(2, 0x0a250002, first_mac);
-    net_arp_store_on(2, 0x0a250003, second_mac);
-    struct net_socket *socket = net_socket_alloc(NULL, 7, 1000);
+    net_arp_store_on(NULL, 2, 0x0a250002, first_mac);
+    net_arp_store_on(NULL, 2, 0x0a250003, second_mac);
+    struct net_socket *socket = net_socket_alloc(NULL, 7, 1000, true);
     assert(socket);
     socket->local_ip = net_config.local_ip;
     socket->remote_ip = 0x08080808;
@@ -1127,8 +1127,8 @@ static void test_tcp_route_gateway_change(void)
 
 static void test_tcp_bound_device_local_delivery(void)
 {
-    struct net_socket *listener = net_socket_alloc(NULL, 7, 1000);
-    struct net_socket *client = net_socket_alloc(NULL, 7, 1000);
+    struct net_socket *listener = net_socket_alloc(NULL, 7, 1000, true);
+    struct net_socket *client = net_socket_alloc(NULL, 7, 1000, true);
     assert(listener && client);
     uint32_t index = 2;
     assert(!net_socket_bound_device(listener->handle, true, &index));
@@ -1149,8 +1149,8 @@ static void test_tcp_bound_device_local_delivery(void)
 
 static void test_tcp_matching_and_scope_isolation(void)
 {
-    struct net_socket *first = net_socket_alloc(NULL, 7, 1000);
-    struct net_socket *second = net_socket_alloc(NULL, 7, 1000);
+    struct net_socket *first = net_socket_alloc(NULL, 7, 1000, true);
+    struct net_socket *second = net_socket_alloc(NULL, 7, 1000, true);
     assert(first && second);
     first->state = second->state = RELIEFOS_NET_TCP_ESTABLISHED;
     first->local_ip = second->local_ip = 0x0a25000f;
@@ -1168,7 +1168,7 @@ static void test_tcp_matching_and_scope_isolation(void)
     assert(sent_count == before);
     net_socket_clear(second);
     net_socket_clear(first);
-    first = net_socket_alloc(NULL, 7,1000);
+    first = net_socket_alloc(NULL, 7,1000, true);
     assert(first && !net_socket_set_ipv6(first->handle,true));
     uint32_t index=2;
     assert(!net_socket_bound_device(first->handle,true,&index));
@@ -1376,7 +1376,7 @@ static void test_tcp_namespace_failures_and_owner(void)
     int before_socket = buffers;
     for (int fail = 0; fail < 3; ++fail) {
         allocation_fail_after = fail;
-        assert(!net_socket_alloc(ns, 7, 1000));
+        assert(!net_socket_alloc(ns, 7, 1000, true));
         allocation_fail_after = -1;
         assert(ns->references == 1 && buffers == before_socket && !net_sockets);
     }
@@ -1463,7 +1463,7 @@ static void test_tcp_listener_restart_releases_binding(void)
 static void test_tcp_ipv6_receive_options(void)
 {
     int baseline = buffers;
-    struct net_socket *socket = net_socket_alloc(NULL, 7, 1000);
+    struct net_socket *socket = net_socket_alloc(NULL, 7, 1000, true);
     assert(socket);
     int value = 1;
     assert(net_socket_ipv6_option(socket->handle, true, IPV6_RECVPKTINFO, &value) == -LINUX_ENOPROTOOPT);
@@ -1486,7 +1486,7 @@ static void test_tcp_ipv6_receive_options(void)
     assert(!net_socket_ipv6_option(socket->handle, true, IPV6_RECVPKTINFO, &value));
     assert(!net_socket_ipv6_option(socket->handle, true, IPV6_RECVHOPLIMIT, &value));
     net_socket_clear(socket);
-    socket = net_socket_alloc(NULL, 7, 1000);
+    socket = net_socket_alloc(NULL, 7, 1000, true);
     assert(socket);
     socket->ipv6 = true;
     for (unsigned i = 0; i < 2; ++i)
@@ -1500,7 +1500,7 @@ static void test_tcp_ipv6_receive_options(void)
 static void test_tcp_ipv4_options(void)
 {
     int baseline = buffers;
-    struct net_socket *socket = net_socket_alloc(NULL, 7, 1000);
+    struct net_socket *socket = net_socket_alloc(NULL, 7, 1000, true);
     assert(socket);
     int handle = socket->handle, value = -7;
     assert(!net_socket_ipv4_option(handle, false, IP_TTL, &value) && value == 64);
@@ -1625,7 +1625,7 @@ int main(void)
     static struct net_interface test_interface = {.index=2, .up=true,
         .config={.local_ip=0x0a25000f,.subnet_mask=0xffffff00,.gateway_ip=0x0a250002}};
     interfaces = &test_interface;
-    struct net_socket *s = net_socket_alloc(NULL, 7, 1000);
+    struct net_socket *s = net_socket_alloc(NULL, 7, 1000, true);
     bool interface_was_up = net_interface_up;
     assert(s);
     net_interface_up = true;
@@ -1685,9 +1685,9 @@ int main(void)
     net_socket_gc();
     assert(buffers == 0);
     allocation_failure = 1;
-    assert(net_socket_alloc(NULL, 7, 1000) == NULL && buffers == 0);
+    assert(net_socket_alloc(NULL, 7, 1000, true) == NULL && buffers == 0);
     allocation_failure = 0;
-    s = net_socket_alloc(NULL, 7, 1000);
+    s = net_socket_alloc(NULL, 7, 1000, true);
     assert(s && buffers == 3);
     net_socket_clear(s);
     assert(buffers == 0);

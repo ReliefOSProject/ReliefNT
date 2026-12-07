@@ -86,7 +86,7 @@ int sysfs_network_walk(struct net_namespace *ns,sys_visit visit,void *context)
            (rc=network_emit(visit,context,base,"/device",A_LINK,0,"../..")))return rc;
 
         bool loopback=index==NET_IF_LOOPBACK;
-        bool carrier=loopback || netdev_is_ready(index);
+        bool carrier=net_interface_carrier(ns,index);
         uint32_t flags=loopback ? IFF_LOOPBACK : IFF_BROADCAST|IFF_MULTICAST;
         if(iface->up)flags|=IFF_UP;
         if(iface->up && carrier)flags|=IFF_RUNNING;
@@ -95,13 +95,14 @@ int sysfs_network_walk(struct net_namespace *ns,sys_visit visit,void *context)
         text=(struct text_stream){.buffer=flag_text,.capacity=sizeof(flag_text)-1};
         text_string(&text,"0x");text_hex(&text,flags,flags>65535 ? 5 : 4);flag_text[text.written]=0;
         static const uint8_t zero[6],all[6]={255,255,255,255,255,255};
-        network_address(address,loopback ? zero : iface->device.mac);
+        network_address(address,loopback ? zero : iface->peer ? iface->mac : iface->device.mac);
         network_address(broadcast,loopback ? zero : all);
         text=(struct text_stream){.buffer=event,.capacity=sizeof(event)-1};
         text_string(&text,"INTERFACE=");text_string(&text,name);
         text_string(&text,"\nIFINDEX=");text_unsigned(&text,index);event[text.written]=0;
         const char *operstate="down";
-        if(iface->up)operstate=loopback ? "unknown" : carrier ? "up" : "down";
+        if(iface->up)operstate=loopback ? "unknown" : carrier ? "up" :
+            iface->peer ? "lowerlayerdown" : "down";
         const struct {
             const char *suffix;
             enum attribute type;
@@ -109,12 +110,12 @@ int sysfs_network_walk(struct net_namespace *ns,sys_visit visit,void *context)
             const char *text;
         } attributes[]={
             {"/ifindex",A_BLOCK_NUMBER,index,NULL},
-            {"/iflink",A_BLOCK_NUMBER,index,NULL},
+            {"/iflink",A_BLOCK_NUMBER,iface->peer ? iface->peer->index : index,NULL},
             {"/address",A_BLOCK_TEXT,0,address},
             {"/broadcast",A_BLOCK_TEXT,0,broadcast},
             {"/addr_len",A_BLOCK_NUMBER,6,NULL},
             {"/type",A_BLOCK_NUMBER,loopback ? 772 : 1,NULL},
-            {"/mtu",A_BLOCK_NUMBER,loopback ? 65536 : 1500,NULL},
+            {"/mtu",A_BLOCK_NUMBER,net_interface_mtu(iface),NULL},
             {"/flags",A_BLOCK_TEXT,0,flag_text},
             {"/operstate",A_BLOCK_TEXT,0,operstate},
             {"/carrier",iface->up ? A_BLOCK_NUMBER : A_ERROR,iface->up ? carrier : EINVAL,NULL},

@@ -28,6 +28,13 @@ struct reliefnt_netdev_ops {
 int driver_register_netdev(const struct reliefnt_netdev_ops *ops, void *context,
                            uint32_t *out_ifindex);
 
+/** @brief Reserve a software link index using the hardware registry's allocator.
+ * @param requested Exact positive index, or zero for an allocated index.
+ * @param out_ifindex Selected index. @return Zero, -EBUSY or -EOVERFLOW.
+ * An exact index may be used only if no currently registered hardware claims it.
+ */
+int netdev_allocate_ifindex(uint32_t requested, uint32_t *out_ifindex);
+
 /** @brief Return the smallest live NIC index greater than after.
  * @param after Previous index, or zero. @return The next index or zero.
  */

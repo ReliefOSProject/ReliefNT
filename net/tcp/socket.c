@@ -48,7 +48,8 @@ static struct net_socket *net_socket_find(int32_t handle, uint32_t owner_pid,
  * @param owner_uid Value supplied by the caller.
  * @return The value or status produced by the operation.
  */
-static struct net_socket *net_socket_alloc(struct net_namespace *ns, uint32_t owner_pid, uint32_t owner_uid);
+static struct net_socket *net_socket_alloc(struct net_namespace *ns, uint32_t owner_pid,
+                                             uint32_t owner_uid, bool retain_net);
 
 /**
  * Net socket clamp timeout.
@@ -188,9 +189,29 @@ static void net_socket_clear(struct net_socket *socket)
         (void)kernel_wait_queue_wake_all(&socket->wait_read);
         kernel_free(socket->rx);
         kernel_free(socket->tx);
-        net_namespace_put(socket->net_ns);
+        if (socket->owns_net_ns) net_namespace_put(socket->net_ns);
+        else if (socket->net_ns) --socket->net_ns->tcp_orphans;
         kernel_free(socket);
     }
+}
+
+void net_tcp_namespace_exit(struct net_namespace *ns)
+{
+    struct net_socket *socket = net_sockets;
+    while (socket) {
+        struct net_socket *next = socket->registry_next;
+        if (socket->net_ns == ns) net_socket_clear(socket);
+        socket = next;
+    }
+}
+
+/** @brief Leave transport retirement to the creating namespace after close. */
+static void net_socket_orphan(struct net_socket *socket)
+{
+    if (!socket->owns_net_ns) return;
+    socket->owns_net_ns = false;
+    if (socket->net_ns) ++socket->net_ns->tcp_orphans;
+    net_namespace_put(socket->net_ns);
 }
 
 /**
@@ -294,7 +315,8 @@ int net_socket_trace_tls(const struct net_socket *socket)
  * @param owner_uid User identifier used for connection visibility.
  * @return New registered socket, or null when memory allocation fails.
  */
-static struct net_socket *net_socket_alloc(struct net_namespace *ns, uint32_t owner_pid, uint32_t owner_uid)
+static struct net_socket *net_socket_alloc(struct net_namespace *ns, uint32_t owner_pid,
+                                             uint32_t owner_uid, bool retain_net)
 {
     struct net_socket *slot;
     int32_t handle;
@@ -319,7 +341,10 @@ static struct net_socket *net_socket_alloc(struct net_namespace *ns, uint32_t ow
         if (handle > 0 && !net_socket_find(handle, 0, 1)) break;
     }
     slot->handle = handle;
-    slot->net_ns = net_namespace_get(ns);
+    slot->net_ns = ns;
+    slot->owns_net_ns = retain_net;
+    if (retain_net) net_namespace_get(ns);
+    else if (ns) ++ns->tcp_orphans;
     slot->owner_pid = owner_pid;
     slot->owner_uid = owner_uid;
     slot->state = RELIEFOS_NET_TCP_CLOSED;
@@ -703,6 +728,10 @@ bool net_tcp_service_sockets(void)
         struct net_socket *socket = net_tcp_work_head;
         uint32_t previous_seq = socket->local_seq;
         net_socket_work_remove(socket);
+        /* Protocol-owned sockets may outlive the last external namespace ref
+         * until the deferred cleanup runs. The protocol tables are gone. */
+        if (socket->net_ns && !__atomic_load_n(&socket->net_ns->references, __ATOMIC_ACQUIRE))
+            continue;
         net_socket_service(socket);
         progressed |= socket->local_seq != previous_seq;
         net_socket_work_schedule(socket);
@@ -736,7 +765,7 @@ int net_socket_open(struct reliefos_net_socket_open *request, uint32_t owner_pid
         return 0;
     }
     struct task *task = sched_current_task();
-    socket = net_socket_alloc(task ? task->net_ns : NULL, owner_pid, owner_uid);
+    socket = net_socket_alloc(task ? task->net_ns : NULL, owner_pid, owner_uid, true);
     if (!socket) {
         request->status = RELIEFOS_NET_STATUS_SOCKET_LIMIT;
         return 0;
@@ -781,12 +810,8 @@ static uint32_t net_socket_connect_ip(struct net_socket *socket,
     socket->next_hop = path.next_hop;
     if (net_interface_for_ipv4(socket->net_ns, remote_ip)) net_memzero(dst_mac, sizeof(dst_mac));
     else {
-        if (socket->net_ns) {
-            socket->error = LINUX_ENETUNREACH;
-            return RELIEFOS_NET_STATUS_NO_ADDRESS;
-        }
         arp_ip = path.next_hop;
-        ret = net_resolve_mac_on(path.ifindex, arp_ip, timeout_ms, dst_mac);
+        ret = net_resolve_mac_on(socket->net_ns, path.ifindex, arp_ip, timeout_ms, dst_mac);
         if (ret < 0) return ret == -1 ? RELIEFOS_NET_STATUS_TX_FAILED : RELIEFOS_NET_STATUS_ARP_TIMEOUT;
     }
 
@@ -1318,6 +1343,7 @@ void net_socket_release_fd(int32_t handle)
     (void)net_socket_close(&request, 0);
     s->fd_owned = false;
     if (s->state == RELIEFOS_NET_TCP_CLOSED && (!s->bound || !s->remote_port)) net_socket_clear(s);
+    else net_socket_orphan(s);
 }
 
 /** @copydoc net_socket_namespace */
@@ -1515,7 +1541,11 @@ int net_socket_accept_commit(int32_t handle, int32_t child)
     struct net_socket *listener = net_socket_find(handle, 0, 1);
     struct net_socket *s = net_socket_find(child, 0, 1);
     if (!listener || !s || s->listener != listener || !tcp_child_ready(s)) return -LINUX_EINVAL;
-    s->listener = NULL; s->fd_owned = true;
+    s->listener = NULL;
+    s->fd_owned = true;
+    s->owns_net_ns = true;
+    net_namespace_get(s->net_ns);
+    if (s->net_ns) --s->net_ns->tcp_orphans;
     return 0;
 }
 
@@ -1688,7 +1718,7 @@ struct net_socket *net_tcp_passive6(struct net_socket *listener,const struct in6
     struct net_ipv6_path path;
     uint32_t scope = source->s6_addr[0] == 0xfe && (source->s6_addr[1] & 0xc0) == 0x80 ? ifindex : 0;
     if (net_ipv6_route(listener->net_ns, source, scope, destination, &path) < 0) return NULL;
-    struct net_socket *s = net_socket_alloc(listener->net_ns, listener->owner_pid, listener->owner_uid);
+    struct net_socket *s = net_socket_alloc(listener->net_ns, listener->owner_pid, listener->owner_uid, false);
     if (!s) return NULL;
     s->ifindex = ifindex; s->bound_ifindex = listener->bound_ifindex;
     s->ipv6 = true; s->v6only = listener->v6only; s->bound = true; s->listener = listener;
@@ -1725,7 +1755,7 @@ struct net_socket *net_tcp_passive4_on(uint32_t ifindex, struct net_socket *list
 {
     if (!listener || listener->state != NET_TCP_LISTEN || tcp_pending(listener, false) >= listener->backlog) return NULL;
     if (!source_mac && !net_interface_for_ipv4(listener->net_ns, source)) return NULL;
-    struct net_socket *s = net_socket_alloc(listener->net_ns, listener->owner_pid, listener->owner_uid);
+    struct net_socket *s = net_socket_alloc(listener->net_ns, listener->owner_pid, listener->owner_uid, false);
     if (!s) return NULL;
     s->ifindex = ifindex; s->bound_ifindex = listener->bound_ifindex;
     s->ipv6 = listener->ipv6; s->mapped = listener->ipv6; s->v6only = listener->v6only;
@@ -1804,8 +1834,9 @@ void net_close_owner_sockets(uint32_t owner_pid)
         return;
     }
     for (struct net_socket *socket = net_sockets; socket; socket = socket->registry_next) {
-        if (!socket->used || socket->fd_owned || socket->owner_pid != owner_pid ||
-            socket->state == RELIEFOS_NET_TCP_CLOSED) continue;
+        if (!socket->used || socket->fd_owned || socket->owner_pid != owner_pid) continue;
+        net_socket_orphan(socket);
+        if (socket->state == RELIEFOS_NET_TCP_CLOSED) continue;
         if (socket->state == RELIEFOS_NET_TCP_TIME_WAIT || socket->fin_pending ||
             socket->fin_sent || socket->tx_len || socket->tx_sent) {
             if (net_socket_write_open(socket)) {

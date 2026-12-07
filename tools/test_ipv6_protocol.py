@@ -9,7 +9,7 @@ output = Path(os.environ.get("RELIEFNT_TEST_OUT", root / "out/ipv6/protocol")).r
 output.mkdir(parents=True, exist_ok=True)
 source = root / "net" / "ipv6" / "core.c"
 cmd = [os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
-       "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
+       "-g", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections", "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
        "-I" + str(root / "include"), "-I" + str(root / "include/uapi"),
        str(root / "tools/tests/ipv6_protocol_test.c")]
 if source.exists():

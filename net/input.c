@@ -1,5 +1,6 @@
 #include "internal.h"
 #include <reliefnt/net_ipv6.h>
+#include <reliefnt/net_namespace.h>
 
 #define NET_TCP_MAINTENANCE_POLL_BUDGET 4u
 #define NET_SYNC_POLL_BUDGET 32u
@@ -22,40 +23,47 @@ static uint32_t net_rx_reply_used_us;
  * @param udp_wait Value supplied by the caller.
  * @param tcp_wait Value supplied by the caller.
  */
-static void net_process_frame(uint32_t ifindex, const uint8_t *frame, uint32_t len,
-                              struct net_arp_wait *arp_wait,
-                              struct net_ping_wait *ping_wait,
-                              struct net_udp_wait *udp_wait,
-                              struct net_tcp_wait *tcp_wait);
-
-
-/**
- * Net process frame.
- * @param frame Value supplied by the caller.
- * @param len Maximum number of elements available in the related buffer.
- * @param arp_wait Value supplied by the caller.
- * @param ping_wait Value supplied by the caller.
- * @param udp_wait Value supplied by the caller.
- * @param tcp_wait Value supplied by the caller.
- */
-static void net_process_frame(uint32_t ifindex, const uint8_t *frame, uint32_t len,
+static void net_process_frame(struct net_namespace *ns, uint32_t ifindex, const uint8_t *frame, uint32_t len,
                               struct net_arp_wait *arp_wait,
                               struct net_ping_wait *ping_wait,
                               struct net_udp_wait *udp_wait,
                               struct net_tcp_wait *tcp_wait)
 {
     uint16_t type;
-    if (len < 14 || !net_frame_for_us_on(ifindex, frame)) {
+    if (len < 14 || !net_frame_for_us_on(ns, ifindex, frame)) {
         return;
     }
     type = net_get_u16(frame + 12);
     if (type == ETH_TYPE_ARP) {
-        net_handle_arp_on(ifindex, frame, len, arp_wait);
+        net_handle_arp_on(ns, ifindex, frame, len, arp_wait);
     } else if (type == ETH_TYPE_IPV4) {
-        net_handle_ipv4_on(ifindex, frame, len, ping_wait, udp_wait, tcp_wait);
+        net_handle_ipv4_on(ns, ifindex, frame, len, ping_wait, udp_wait, tcp_wait);
     } else if (type == 0x86dd) {
-        net_ipv6_input_on(NULL, ifindex, frame, len);
+        net_ipv6_input_on(ns, ifindex, frame, len);
     }
+}
+
+/** @brief Deliver one deferred veth frame under network execution ownership. */
+static bool net_poll_veth(struct net_arp_wait *arp_wait)
+{
+    struct net_veth_frame *frame = net_veth_receive();
+    if (!frame) return false;
+    struct net_interface *iface = frame->receiver;
+    struct net_namespace *ns = iface->net_ns;
+    uint32_t index = iface->index;
+    if ((!ns || __atomic_load_n(&ns->references, __ATOMIC_ACQUIRE)) &&
+        net_interface_is_ready(ns, index)) {
+        net_namespace_get(ns);
+        ++iface->counters.rx_packets;
+        iface->counters.rx_bytes += frame->length;
+        net_packet_input_on(ns, index, frame->data, frame->length);
+        net_process_frame(ns, index, frame->data, frame->length, arp_wait, NULL, NULL, NULL);
+        net_namespace_put(ns);
+    } else {
+        ++iface->counters.rx_drops;
+    }
+    kernel_free(frame);
+    return true;
 }
 
 /** @brief Find the next live NIC in circular order.
@@ -87,7 +95,7 @@ static bool net_poll_frame(uint32_t ifindex, struct net_arp_wait *arp_wait,
     int ret = netdev_poll(ifindex, frame, sizeof(frame), &len);
     if (ret > 0 && len) {
         net_packet_input_on(NULL, ifindex, frame, len);
-        net_process_frame(ifindex, frame, len, arp_wait, ping_wait, udp_wait, tcp_wait);
+        net_process_frame(NULL, ifindex, frame, len, arp_wait, ping_wait, udp_wait, tcp_wait);
     }
     return ret > 0 || ret == -LINUX_EMSGSIZE || ret == -LINUX_EBADMSG;
 }
@@ -101,6 +109,7 @@ void net_poll_once(struct net_arp_wait *arp_wait, struct net_ping_wait *ping_wai
 {
     net_device_retry_registration();
     (void)net_poll_frame(net_poll_next(net_poll_previous), arp_wait, ping_wait, udp_wait, tcp_wait);
+    (void)net_poll_veth(arp_wait);
     (void)net_tcp_service_sockets();
     (void)net_ipv6_poll();
 }
@@ -113,6 +122,7 @@ void net_poll_packets(void)
     uint32_t id = net_poll_next(net_poll_previous);
     for (unsigned turn = 0; turn < NET_SYNC_POLL_BUDGET; ++turn) {
         bool progressed = net_poll_frame(id, NULL, NULL, NULL, NULL);
+        progressed |= net_poll_veth(NULL);
         progressed |= net_tcp_service_sockets();
         progressed |= net_ipv6_poll();
         if (progressed) first_idle = 0;
@@ -178,7 +188,7 @@ void net_poll_rx_budget(uint32_t budget)
             more=result>0 || result==-90 || result==-74;
             if (result>0 && length && net_interface_is_up(NULL, id)) {
                 net_packet_input_on(NULL,id,frame,length);
-                net_process_frame(id,frame,length,NULL,NULL,NULL,NULL);
+                net_process_frame(NULL, id,frame,length,NULL,NULL,NULL,NULL);
             }
             if (!more) break;
         }
@@ -197,7 +207,7 @@ void net_poll_rx_budget(uint32_t budget)
 bool net_tcp_maintenance_due(void)
 {
     return (net_device_registration_pending() || net_tcp_maintenance_pending() ||
-            net_ipv6_maintenance_pending()) &&
+            net_ipv6_maintenance_pending() || net_veth_pending()) &&
         (!net_tcp_maintenance_tick_valid ||
          time_ticks() != net_tcp_maintenance_last_tick);
 }
@@ -215,7 +225,8 @@ void net_tcp_maintenance(void)
     net_tcp_maintenance_last_tick = time_ticks();
 
     for (uint32_t i = 0; i < NET_TCP_MAINTENANCE_POLL_BUDGET &&
-         (net_device_registration_pending() || net_tcp_maintenance_pending() || net_ipv6_maintenance_pending()); ++i) {
+         (net_device_registration_pending() || net_tcp_maintenance_pending() ||
+          net_ipv6_maintenance_pending() || net_veth_pending()); ++i) {
         net_poll_once(0, 0, 0, 0);
     }
 }

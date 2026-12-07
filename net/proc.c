@@ -113,7 +113,7 @@ int net_proc_emit(struct text_stream *s, const char *leaf)
             struct net_proc_counters c;
             char name[NET_IF_NAME_LEN];
             if (!net_interface_name(ns, index,name)) continue;
-            netdev_counters(index,&c);
+            net_interface_counters(ns, index, &c);
             text_string(s, "  "); text_string(s,name); text_string(s, ":");
             uint64_t fields[] = {c.rx_bytes, c.rx_packets, c.rx_errors, c.rx_drops, 0, 0, 0, 0,
                                  c.tx_bytes, c.tx_packets, c.tx_errors, 0,          0, 0, 0, 0};
@@ -143,8 +143,7 @@ int net_proc_emit(struct text_stream *s, const char *leaf)
         }
         kernel_free(routes);
     } else if (!__builtin_strcmp(leaf, "arp")) {
-        if (!ns) net_arp_proc_emit(s);
-        else text_string(s, "IP address       HW type     Flags       HW address            Mask     Device\n");
+        net_arp_proc_emit(ns, s);
     } else if (!__builtin_strcmp(leaf, "udp")) {
         net_udp_proc_emit(ns, s);
     } else if (!__builtin_strcmp(leaf, "unix"))

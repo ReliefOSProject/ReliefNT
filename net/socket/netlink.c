@@ -9,6 +9,8 @@
 #include <reliefnt/net_interface.h>
 #include <reliefnt/net_namespace.h>
 #include <reliefnt/net_nexthop.h>
+#include <reliefnt/nsfs.h>
+#include <reliefnt/pid_namespace.h>
 #include <reliefnt/user_namespace.h>
 #include <reliefnt/futex.h>
 #include <reliefnt/heap.h>
@@ -30,6 +32,7 @@
 #include <linux/nexthop.h>
 #include <linux/poll.h>
 #include <linux/rtnetlink.h>
+#include <linux/veth.h>
 
 /* Dump data and its terminal NLMSG_DONE use separate, bounded datagrams.
  * A linked registry has no artificial process/socket count limit. */
@@ -72,7 +75,7 @@ static uint32_t netlink_auto_port = 0x80000000u;
 static uint64_t netlink_ino;
 static uint64_t uevent_seqnum;
 struct nl_link_state {
-    uint32_t index;
+    uint32_t index, mtu, peer_index;
     uint32_t address, mask, broadcast;
     struct net_ipv4_address_state policy;
     char name[NET_IF_NAME_LEN];
@@ -267,12 +270,31 @@ static int nl_link_snapshot(struct nl_builder *b, uint32_t seq, bool multi,
         (link->active ? 0x10000u : 0);
     if (index == NET_IF_LOOPBACK && !link->up) m->ifi_flags = IFF_LOOPBACK;
     m->ifi_change = UINT32_MAX;
-    uint32_t mtu = index == 1 ? 65536 : 1500;
     uint8_t zero[6] = {0}, broadcast[6] = {255,255,255,255,255,255};
     if (nl_attr(b,start,IFLA_IFNAME,link->name,__builtin_strlen(link->name)+1) ||
-        nl_attr(b,start,IFLA_MTU,&mtu,sizeof(mtu)) ||
+        nl_attr(b,start,IFLA_MTU,&link->mtu,sizeof(link->mtu)) ||
         nl_attr(b,start,IFLA_ADDRESS,index == 1 ? zero : link->mac,6) ||
         nl_attr(b,start,IFLA_BROADCAST,index == 1 ? zero : broadcast,6)) return -LINUX_ENOBUFS;
+    if (link->peer_index) {
+        const struct {
+            struct rtattr kind;
+            char value[8];
+        } info = {.kind = {.rta_len = RTA_LENGTH(5), .rta_type = IFLA_INFO_KIND}, .value = "veth"};
+        uint8_t carrier = link->active;
+        uint8_t operstate = !link->up ? 2 : link->active ? 6 : 3;
+        if (nl_attr(b, start, IFLA_LINK, &link->peer_index, sizeof(link->peer_index)) ||
+            nl_attr(b, start, IFLA_LINKINFO | NLA_F_NESTED, &info, sizeof(info)) ||
+            nl_attr(b, start, IFLA_CARRIER, &carrier, sizeof(carrier)) ||
+            nl_attr(b, start, IFLA_OPERSTATE, &operstate, sizeof(operstate))) return -LINUX_ENOBUFS;
+        if (seq) {
+            struct net_proc_counters counters;
+            net_interface_counters(b->net_ns, index, &counters);
+            uint64_t stats[25] = {counters.rx_packets, counters.tx_packets,
+                counters.rx_bytes, counters.tx_bytes, counters.rx_errors,
+                counters.tx_errors, counters.rx_drops};
+            if (nl_attr(b, start, IFLA_STATS64, stats, sizeof(stats))) return -LINUX_ENOBUFS;
+        }
+    }
     struct {
         struct rtattr family, mode;
         uint8_t value, padding[3];
@@ -283,24 +305,42 @@ static int nl_link_snapshot(struct nl_builder *b, uint32_t seq, bool multi,
     return nl_attr(b, start, IFLA_AF_SPEC | NLA_F_NESTED, &ipv6, sizeof(ipv6));
 }
 
-/** @brief Emit a live interface with current hardware state.
- * @param b Builder. @param seq Sequence. @param index Interface index.
- * @param multi Multipart flag. @return Zero or errno. */
+static int nl_read_link(struct net_namespace *ns, uint32_t index, struct nl_link_state *link)
+{
+    struct net_interface *iface = net_interface_get(ns, index);
+    if (!iface) return -LINUX_ENODEV;
+    *link = (struct nl_link_state){
+        .index = index, .mtu = net_interface_mtu(iface),
+        .peer_index = iface->peer ? iface->peer->index : 0,
+        .address = iface->config.local_ip, .mask = iface->config.subnet_mask,
+        .broadcast = iface->broadcast, .policy = iface->ipv4_address,
+        .up = iface->up,
+    };
+    if (!net_interface_name(ns, index, link->name)) return -LINUX_ENODEV;
+    int mode;
+    int rc = net_ipv6_control_get(ns, index, NET_IPV6_ADDR_GEN_MODE, &mode);
+    if (rc) return rc;
+    link->addr_gen_mode = (uint8_t)mode;
+    if (index != NET_IF_LOOPBACK) {
+        if (iface->peer) {
+            link->active = net_interface_carrier(ns, index);
+            __builtin_memcpy(link->mac, iface->mac, sizeof(link->mac));
+        } else {
+            struct e1000_info info = {0};
+            netdev_get_info(index, &info);
+            link->active = info.active != 0;
+            __builtin_memcpy(link->mac, info.mac, sizeof(link->mac));
+        }
+    }
+    return 0;
+}
+
+/** @brief Emit a live interface with current hardware state. */
 static int nl_link(struct nl_builder *b, uint32_t seq, int index, bool multi)
 {
-    struct nl_link_state link = {.index=(uint32_t)index};
-    if (!net_interface_name(b->net_ns, link.index,link.name)) return -LINUX_ENODEV;
-    int mode;
-    int rc = net_ipv6_control_get(b->net_ns, link.index, NET_IPV6_ADDR_GEN_MODE, &mode);
-    if (rc) return rc;
-    link.addr_gen_mode = (uint8_t)mode;
-    link.up = net_interface_is_up(b->net_ns, link.index);
-    if (link.index != NET_IF_LOOPBACK) {
-        struct e1000_info info = {0}; netdev_get_info(link.index,&info);
-        link.active = info.active != 0;
-        __builtin_memcpy(link.mac,info.mac,sizeof(link.mac));
-    }
-    return nl_link_snapshot(b,seq,multi,RTM_NEWLINK,&link);
+    struct nl_link_state link;
+    int rc = nl_read_link(b->net_ns, (uint32_t)index, &link);
+    return rc ? rc : nl_link_snapshot(b, seq, multi, RTM_NEWLINK, &link);
 }
 
 /** @brief Emit a copied IPv4 address even after its interface has been detached.
@@ -499,24 +539,8 @@ static int nl_links(struct net_namespace *ns, struct nl_link_state **out, uint32
     uint32_t used=0;
     for (uint32_t index=net_interface_next(ns, 0);index;index=net_interface_next(ns, index)) {
         if (used==*count) { kernel_free(links); return -LINUX_EAGAIN; }
-        struct nl_link_state *link=&links[used++];
-        __builtin_memset(link,0,sizeof(*link)); link->index=index;
-        if (!net_interface_name(ns, index,link->name)) { kernel_free(links); return -LINUX_EAGAIN; }
-        struct net_interface *iface = net_interface_get(ns, index);
-        if (!iface) { kernel_free(links); return -LINUX_EAGAIN; }
-        link->address = iface->config.local_ip;
-        link->mask = iface->config.subnet_mask;
-        link->broadcast = iface->broadcast;
-        link->policy = iface->ipv4_address;
-        int mode;
-        int rc = net_ipv6_control_get(ns, index, NET_IPV6_ADDR_GEN_MODE, &mode);
+        int rc = nl_read_link(ns, index, &links[used++]);
         if (rc) { kernel_free(links); return rc; }
-        link->addr_gen_mode = (uint8_t)mode;
-        link->up=net_interface_is_up(ns, index);
-        if (index!=NET_IF_LOOPBACK) {
-            struct e1000_info info={0}; netdev_get_info(index,&info);
-            link->active=info.active!=0; __builtin_memcpy(link->mac,info.mac,sizeof(link->mac));
-        }
     }
     *out=links; *count=used; return 0;
 }
@@ -836,6 +860,9 @@ void netlink_nexthop_changed(struct net_namespace *ns, const struct net_nexthop 
  * @param b Request builder. @param h Complete GETNEXTHOP request.
  * @return Zero or negative errno. Requires execution ownership. */
 static int nl_get_nexthop(struct nl_builder *b, const struct nlmsghdr *h);
+static int nl_parse_attrs(const uint8_t *data, uint32_t length,
+                          const struct rtattr **attrs, uint32_t slots);
+static int nl_link_name(const struct rtattr *attr, char name[NET_IF_NAME_LEN]);
 
 /** @copydoc netlink_network_changed */
 void netlink_network_changed(struct net_namespace *ns)
@@ -916,6 +943,7 @@ void netlink_network_changed(struct net_namespace *ns)
         for (uint32_t j=0;j<snapshot->link_count;++j)
             if (snapshot->links[j].index==links[i].index) { old=&snapshot->links[j]; break; }
         if (!old || old->up!=links[i].up || old->active!=links[i].active ||
+            old->mtu!=links[i].mtu || old->peer_index!=links[i].peer_index ||
             old->addr_gen_mode!=links[i].addr_gen_mode ||
             __builtin_memcmp(old->mac,links[i].mac,sizeof(old->mac)) ||
             __builtin_strcmp(old->name,links[i].name))
@@ -1025,7 +1053,17 @@ static int nl_dump(struct nl_builder *b, const struct nlmsghdr *h)
         if (req.ifi_family != AF_UNSPEC && req.ifi_family != AF_PACKET &&
             req.ifi_family != AF_INET && req.ifi_family != AF_INET6) return -LINUX_EAFNOSUPPORT;
         if (!multi) {
-            if (req.ifi_index <= 0 || !net_interface_exists(b->net_ns, (uint32_t)req.ifi_index)) return -LINUX_ENODEV;
+            if (!req.ifi_index) {
+                const struct rtattr *attrs[IFLA_NET_NS_FD + 1] = {0};
+                int rc = nl_parse_attrs((const uint8_t *)(h + 1) + sizeof(req),
+                    payload - sizeof(req), attrs, IFLA_NET_NS_FD + 1);
+                if (rc) return rc;
+                char name[NET_IF_NAME_LEN] = {0};
+                rc = nl_link_name(attrs[IFLA_IFNAME], name);
+                if (rc) return rc;
+                req.ifi_index = net_interface_index(b->net_ns, name);
+            }
+            if (req.ifi_index <= 0) return -LINUX_ENODEV;
             return nl_link(b,h->nlmsg_seq,req.ifi_index,false);
         }
         for (uint32_t index=net_interface_next(b->net_ns, 0);index;index=net_interface_next(b->net_ns, index)) {
@@ -1219,11 +1257,115 @@ static int nl_change_nexthop(struct net_namespace *ns, const struct nlmsghdr *h,
     return net_nexthop_update(ns,&value,false,replace,(h->nlmsg_flags & NLM_F_CREATE)!=0);
 }
 
-/** @brief Apply an authorized administrative change to one network's interface.
- * @param ns Borrowed creating network, NULL for the initial network.
- * @param h Validated request header and bounded attributes.
- * @return Zero or negative errno. Changes notify this network's subscribers.
- */
+static int nl_link_name(const struct rtattr *attr, char name[NET_IF_NAME_LEN])
+{
+    if (!attr) return 0;
+    uint32_t length = attr->rta_len - sizeof(*attr);
+    const char *value = (const char *)(attr + 1);
+    if (length > NET_IF_NAME_LEN) return -LINUX_EINVAL;
+    for (unsigned i = 0; i < length; ++i) {
+        name[i] = value[i];
+        if (!value[i]) return 0;
+    }
+    return -LINUX_EINVAL;
+}
+
+/** @brief Find the target named by a native netns descriptor or visible PID. */
+static int nl_link_target(struct net_namespace *source, const struct rtattr **attrs,
+                          struct net_namespace **target)
+{
+    const struct rtattr *fd_attr = attrs[IFLA_NET_NS_FD];
+    const struct rtattr *pid_attr = attrs[IFLA_NET_NS_PID];
+    *target = source;
+    if (!fd_attr && !pid_attr) return 0;
+    if (fd_attr && pid_attr) return -LINUX_EINVAL;
+
+    struct task *task = sched_current_task();
+    int32_t value;
+    int rc = nl_copy_attr(fd_attr ? fd_attr : pid_attr, &value, sizeof(value));
+    if (rc) return rc;
+    if (fd_attr) {
+        if (value < 0 || task_fd_descriptor_flags(task, value) < 0) return -LINUX_EBADF;
+        const struct task_file *file = task_file_for_fd(task, value);
+        if (!file || !nsfs_path_net_namespace(&file->path_ref, target)) return -LINUX_EINVAL;
+    } else {
+        struct task *owner = value > 0 ? pid_namespace_find_task(task->pid_ns, value, true) : NULL;
+        if (!owner || owner->state == TASK_EXITED) return -LINUX_ESRCH;
+        *target = owner->net_ns;
+    }
+    return task_ns_capable(task, *target ? (*target)->user_ns : NULL, CAP_NET_ADMIN) ?
+        0 : -LINUX_EPERM;
+}
+
+static int nl_veth_config(struct net_namespace *source, const struct ifinfomsg *request,
+                           const struct rtattr **attrs, const char *name,
+                           struct net_veth_config *config)
+{
+    if (request->ifi_index < 0 || (request->ifi_change & ~IFF_UP)) return -LINUX_EINVAL;
+    *config = (struct net_veth_config){
+        .name = name && name[0] ? name : NULL,
+        .index = (uint32_t)request->ifi_index,
+        .up = (request->ifi_flags & IFF_UP) != 0,
+    };
+    int rc = nl_link_target(source, attrs, &config->net_ns);
+    if (rc) return rc;
+    rc = nl_copy_attr(attrs[IFLA_MTU], &config->mtu, sizeof(config->mtu));
+    if (rc) return rc;
+    if (attrs[IFLA_MTU] && !config->mtu) return -LINUX_EINVAL;
+    if (attrs[IFLA_ADDRESS]) {
+        if (attrs[IFLA_ADDRESS]->rta_len != RTA_LENGTH(6)) return -LINUX_EINVAL;
+        config->mac = (const uint8_t *)(attrs[IFLA_ADDRESS] + 1);
+    }
+    return 0;
+}
+
+static int nl_create_veth(struct net_namespace *ns, const struct ifinfomsg *req,
+                          const struct rtattr **attrs, const char *name)
+{
+    const struct rtattr *info = attrs[IFLA_LINKINFO];
+    const struct rtattr *link[IFLA_INFO_DATA + 1] = {0};
+    int rc = nl_parse_attrs((const void *)(info + 1), info->rta_len - sizeof(*info),
+                            link, IFLA_INFO_DATA + 1);
+    if (rc) return rc;
+    const struct rtattr *kind = link[IFLA_INFO_KIND];
+    if (!kind || kind->rta_len != RTA_LENGTH(5) || __builtin_memcmp(kind + 1, "veth", 5))
+        return -LINUX_EOPNOTSUPP;
+    struct net_veth_config first, second;
+    rc = nl_veth_config(ns, req, attrs, name, &first);
+    if (rc) return rc;
+
+    const struct rtattr *data = link[IFLA_INFO_DATA];
+    const struct rtattr *peer_data[VETH_INFO_PEER + 1] = {0};
+    if (data) {
+        rc = nl_parse_attrs((const void *)(data + 1), data->rta_len - sizeof(*data),
+                            peer_data, VETH_INFO_PEER + 1);
+        if (rc) return rc;
+    }
+    const struct rtattr *peer = peer_data[VETH_INFO_PEER];
+    if (!peer) {
+        second = (struct net_veth_config){.net_ns = first.net_ns, .mtu = first.mtu};
+        return net_veth_create(&first, &second);
+    }
+    struct ifinfomsg peer_request;
+    if (peer->rta_len < RTA_LENGTH(sizeof(peer_request))) return -LINUX_EINVAL;
+    __builtin_memcpy(&peer_request, peer + 1, sizeof(peer_request));
+    const uint8_t *peer_attrs = (const uint8_t *)(peer + 1) + sizeof(peer_request);
+    const struct rtattr *peer_link[IFLA_NET_NS_FD + 1] = {0};
+    rc = nl_parse_attrs(peer_attrs, peer->rta_len - RTA_LENGTH(sizeof(peer_request)),
+                        peer_link, IFLA_NET_NS_FD + 1);
+    if (rc) return rc;
+    for (unsigned i = 0; i <= IFLA_NET_NS_FD; ++i)
+        if (peer_link[i] && i != IFLA_IFNAME && i != IFLA_ADDRESS && i != IFLA_MTU &&
+            i != IFLA_NET_NS_FD && i != IFLA_NET_NS_PID) return -LINUX_EOPNOTSUPP;
+    char peer_name[NET_IF_NAME_LEN] = {0};
+    rc = nl_link_name(peer_link[IFLA_IFNAME], peer_name);
+    if (rc) return rc;
+    rc = nl_veth_config(ns, &peer_request, peer_link, peer_name, &second);
+    if (rc) return rc;
+    return net_veth_create(&first, &second);
+}
+
+/** @brief Create, move, configure or delete a link in an authorized network. */
 static int nl_change_link(struct net_namespace *ns, const struct nlmsghdr *h)
 {
     if (h->nlmsg_len < sizeof(*h)+sizeof(struct ifinfomsg)) return -LINUX_EINVAL;
@@ -1233,33 +1375,55 @@ static int nl_change_link(struct net_namespace *ns, const struct nlmsghdr *h)
         req.ifi_family!=AF_INET && req.ifi_family!=AF_INET6) return -LINUX_EAFNOSUPPORT;
     if (req.ifi_index<0) return -LINUX_EINVAL;
     if (req.ifi_change & ~IFF_UP) return -LINUX_EOPNOTSUPP;
-    const struct rtattr *attrs[IFLA_AF_SPEC + 1]={0};
+    const struct rtattr *attrs[IFLA_NET_NS_FD + 1]={0};
     int rc=nl_parse_attrs((const uint8_t *)(h+1)+sizeof(req),
-                          h->nlmsg_len-sizeof(*h)-sizeof(req),attrs,IFLA_AF_SPEC + 1);
+                          h->nlmsg_len-sizeof(*h)-sizeof(req),attrs,IFLA_NET_NS_FD + 1);
     if (rc) return rc;
-    for (unsigned i=0;i<=IFLA_AF_SPEC;++i)
-        if (attrs[i] && i!=IFLA_IFNAME && i!=IFLA_MTU && i!=IFLA_AF_SPEC) return -LINUX_EOPNOTSUPP;
+    for (unsigned i=0;i<=IFLA_NET_NS_FD;++i)
+        if (attrs[i] && i!=IFLA_IFNAME && i!=IFLA_MTU && i!=IFLA_AF_SPEC &&
+            i!=IFLA_LINKINFO && i!=IFLA_ADDRESS && i!=IFLA_NET_NS_FD && i!=IFLA_NET_NS_PID)
+            return -LINUX_EOPNOTSUPP;
     int addr_gen_mode;
     rc = nl_link_addrgen(attrs[IFLA_AF_SPEC], &addr_gen_mode);
     if (rc) return rc;
     uint32_t index=(uint32_t)req.ifi_index;
     char name[NET_IF_NAME_LEN]={0};
-    if (attrs[IFLA_IFNAME]) {
-        uint32_t n=attrs[IFLA_IFNAME]->rta_len-sizeof(struct rtattr);
-        const char *input=(const char *)(attrs[IFLA_IFNAME]+1);
-        if (!n || n>NET_IF_NAME_LEN) return -LINUX_EINVAL;
-        bool terminated=false;
-        for (uint32_t i=0;i<n;++i) if (!input[i]) { terminated=true; break; }
-        if (!terminated) return -LINUX_EINVAL;
-        __builtin_memcpy(name,input,n);
-        if (!index) index=net_interface_index(ns, name);
+    rc = nl_link_name(attrs[IFLA_IFNAME], name);
+    if (rc) return rc;
+    if (h->nlmsg_type == RTM_NEWLINK && (h->nlmsg_flags & NLM_F_CREATE)) {
+        if (!attrs[IFLA_LINKINFO] || addr_gen_mode >= 0) return -LINUX_EOPNOTSUPP;
+        return nl_create_veth(ns, &req, attrs, name);
     }
+    if (!index && name[0]) index = net_interface_index(ns, name);
     if (!index) return attrs[IFLA_IFNAME] ? -LINUX_ENODEV : -LINUX_EINVAL;
-    if (!net_interface_exists(ns, index)) return -LINUX_ENODEV;
+    struct net_interface *iface = net_interface_get(ns, index);
+    if (!iface) return -LINUX_ENODEV;
+    if (h->nlmsg_type == RTM_DELLINK) {
+        if (attrs[IFLA_NET_NS_FD] || attrs[IFLA_NET_NS_PID]) return -LINUX_EINVAL;
+        return net_veth_delete(iface);
+    }
+    if (attrs[IFLA_LINKINFO]) return -LINUX_EOPNOTSUPP;
+    struct net_namespace *target;
+    rc = nl_link_target(ns, attrs, &target);
+    if (rc) return rc;
+    if (target != ns) {
+        if (attrs[IFLA_MTU] || attrs[IFLA_ADDRESS] || addr_gen_mode >= 0 || req.ifi_change)
+            return -LINUX_EOPNOTSUPP;
+        return net_veth_move(iface, target, req.ifi_index && name[0] ? name : NULL);
+    }
+    uint32_t mtu = net_interface_mtu(iface);
+    uint8_t mac[6];
+    rc = nl_copy_attr(attrs[IFLA_MTU], &mtu, sizeof(mtu));
+    if (rc) return rc;
+    rc = nl_copy_attr(attrs[IFLA_ADDRESS], mac, sizeof(mac));
+    if (rc) return rc;
     if (attrs[IFLA_MTU]) {
-        uint32_t mtu;
-        rc=nl_copy_attr(attrs[IFLA_MTU],&mtu,sizeof(mtu)); if (rc) return rc;
-        if (mtu!=(index==NET_IF_LOOPBACK ? 65536u : 1500u)) return -LINUX_EOPNOTSUPP;
+        rc = net_interface_set_mtu(iface, mtu);
+        if (rc) return rc;
+    }
+    if (attrs[IFLA_ADDRESS]) {
+        rc = net_interface_set_mac(iface, mac);
+        if (rc) return rc;
     }
     if (addr_gen_mode >= 0) {
         rc = net_ipv6_control_set(ns, index, NET_IPV6_ADDR_GEN_MODE, addr_gen_mode);
@@ -1273,9 +1437,9 @@ static int nl_change_link(struct net_namespace *ns, const struct nlmsghdr *h)
         bool up=(req.ifi_flags & IFF_UP)!=0;
         if (net_interface_is_up(ns, index)!=up) {
             rc=net_interface_set_up(ns, index,up); if (rc) return rc;
-            netlink_network_changed(ns);
         }
     }
+    netlink_network_changed(ns);
     return 0;
 }
 
@@ -1576,7 +1740,7 @@ static int nl_request(struct nl_builder *b, const struct nlmsghdr *h)
     else if (h->nlmsg_type==RTM_GETLINK || h->nlmsg_type==RTM_GETADDR || h->nlmsg_type==RTM_GETROUTE ||
              h->nlmsg_type==RTM_GETNEIGH || h->nlmsg_type==RTM_GETNEXTHOP)
         rc=nl_dump(b,h);
-    else if (h->nlmsg_type==RTM_NEWLINK || h->nlmsg_type==RTM_SETLINK ||
+    else if (h->nlmsg_type==RTM_NEWLINK || h->nlmsg_type==RTM_SETLINK || h->nlmsg_type==RTM_DELLINK ||
              h->nlmsg_type==RTM_NEWADDR || h->nlmsg_type==RTM_DELADDR ||
              h->nlmsg_type==RTM_NEWROUTE || h->nlmsg_type==RTM_DELROUTE ||
              h->nlmsg_type==RTM_NEWNEXTHOP || h->nlmsg_type==RTM_DELNEXTHOP) {
@@ -1585,7 +1749,7 @@ static int nl_request(struct nl_builder *b, const struct nlmsghdr *h)
         else if ((h->nlmsg_flags & NLM_F_ECHO) ||
                  ((h->nlmsg_flags & NLM_F_APPEND) && h->nlmsg_type!=RTM_NEWROUTE))
             rc=-LINUX_EOPNOTSUPP;
-        else if (h->nlmsg_type==RTM_NEWLINK || h->nlmsg_type==RTM_SETLINK)
+        else if (h->nlmsg_type==RTM_NEWLINK || h->nlmsg_type==RTM_SETLINK || h->nlmsg_type==RTM_DELLINK)
             rc=nl_change_link(ns, h);
         else if (h->nlmsg_type==RTM_NEWADDR || h->nlmsg_type==RTM_DELADDR)
             rc=nl_change_address(ns, h,h->nlmsg_type==RTM_DELADDR);

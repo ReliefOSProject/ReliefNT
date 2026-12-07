@@ -8,6 +8,7 @@
 #include <reliefnt/graphics_service.h>
 #include <reliefnt/driver_manager_phase.h>
 #include <reliefnt/net.h>
+#include <reliefnt/net_namespace.h>
 #include <reliefnt/input.h>
 #include <reliefnt/export.h>
 #include <reliefnt/kthread.h>
@@ -22,7 +23,12 @@
  * Poll-only NICs and IPv6 discovery need this heartbeat without syscalls.
  */
 static void network_work(struct kernel_work *work,void *context)
-{ (void)context;net_tcp_maintenance();(void)kernel_queue_delayed_work(work,1); }
+{
+    (void)context;
+    net_namespace_reap();
+    net_tcp_maintenance();
+    (void)kernel_queue_delayed_work(work, 1);
+}
 /** @brief Service coalesced USB hosts, retrying busy manager admission later.
  * @param work Permanent USB work. @param context Unused NULL.
  */
