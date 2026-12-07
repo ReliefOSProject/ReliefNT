@@ -150,19 +150,22 @@ void arch_fpu_init(void)
     cr4 |= X86_CR4_OSFXSR | X86_CR4_OSXMMEXCPT;
     arch_cpuid(0, 0, maximum);
     arch_cpuid(1, 0, features);
-    if (maximum[0] >= 0x0d &&
-        (features[2] & (X86_CPUID_XSAVE | X86_CPUID_AVX)) ==
-            (X86_CPUID_XSAVE | X86_CPUID_AVX)) {
+    if (maximum[0] >= 0x0d && (features[2] & X86_CPUID_XSAVE)) {
         arch_cpuid(0x0d, 0, xstate);
-        arch_cpuid(0x0d, 2, ymm);
+        if (features[2] & X86_CPUID_AVX) arch_cpuid(0x0d, 2, ymm);
     }
-    bool avx = (xstate[0] & 7u) == 7u && ymm[0] == 256u && ymm[1] == 576u;
-    if (first_cpu && avx) {
-        fpu_xstate_mask = X86_XCR0_X87 | X86_XCR0_SSE | X86_XCR0_AVX;
-        fpu_state_size = ymm[1] + ymm[0];
+    uint64_t supported = 0;
+    if ((xstate[0] & 3u) == 3u) {
+        supported = X86_XCR0_X87 | X86_XCR0_SSE;
+        if ((xstate[0] & 4u) && ymm[0] == 256u && ymm[1] == 576u)
+            supported |= X86_XCR0_AVX;
     }
-    if (fpu_xstate_mask && !avx) {
-        console_error("[reliefnt] CPU lacks the boot CPU XSAVE/AVX contract\n");
+    if (first_cpu && supported) {
+        fpu_xstate_mask = supported;
+        fpu_state_size = supported & X86_XCR0_AVX ? ymm[1] + ymm[0] : 576u;
+    }
+    if (fpu_xstate_mask & ~supported) {
+        console_error("[reliefnt] CPU lacks the boot CPU XSAVE features\n");
         for (;;) __asm__ volatile("cli; hlt");
     }
     cr4 = (cr4 & ~X86_CR4_OSXSAVE) | (fpu_xstate_mask ? X86_CR4_OSXSAVE : 0);

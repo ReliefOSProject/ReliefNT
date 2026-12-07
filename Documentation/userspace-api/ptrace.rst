@@ -24,9 +24,12 @@ exec 产生 ``SIGTRAP``；设置 ``PTRACE_O_TRACEEXEC`` 时报告
 寄存器与内存
 ============
 
-支持 ``PTRACE_GETREGS``、``PTRACE_SETREGS``、``PTRACE_GETREGSET`` 和
-``PTRACE_SETREGSET``。regset 仅接受 ``NT_PRSTATUS``，布局与 x86-64 Linux
-``user_regs_struct`` 一致，大小为 216 字节。``PTRACE_PEEKDATA``、
+支持 ``PTRACE_GETREGS``、``PTRACE_SETREGS``、``PTRACE_GETFPREGS``、
+``PTRACE_SETFPREGS``、``PTRACE_GETREGSET`` 和 ``PTRACE_SETREGSET``。
+``NT_PRSTATUS`` 的 216 字节布局与 x86-64 Linux ``user_regs_struct`` 一致。
+``NT_PRFPREG`` 提供 512 字节的 FXSAVE 映像。在启用 XSAVE 的机器上，
+``NT_X86_XSTATE`` 还提供标准 XSAVE 格式的全部已启用状态，包括 AVX 寄存器。
+``PTRACE_PEEKDATA``、
 ``PTRACE_PEEKTEXT`` 和对应的 POKE 请求访问目标任务地址空间；写入会保留 VMA
 原保护，并对私有文件映射执行 COW。
 

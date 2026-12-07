@@ -48,7 +48,7 @@ void arch_fpu_save(void *state);
 void arch_fpu_restore(const void *state);
 /**
  * @brief Return the active user FPU image size.
- * @return 512 for legacy FXSAVE or 832 for the x87/SSE/AVX XSAVE subset.
+ * @return 512 for FXSAVE, 576 for x87/SSE XSAVE, or 832 with AVX state.
  */
 uint32_t arch_fpu_state_size(void);
 /**

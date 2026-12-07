@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "internal.h"
+#include <reliefnt/arch.h>
 #include <reliefnt/usercopy.h>
 #include <reliefnt/user_namespace.h>
 #include <reliefnt/pid_namespace.h>
@@ -20,6 +21,15 @@ struct linux_user_regs {
 _Static_assert(sizeof(struct linux_user_regs) == 216, "Linux x86-64 user_regs_struct");
 
 struct ptrace_iovec { uint64_t base, length; };
+
+enum {
+    X86_FXSAVE_MXCSR = 24,
+    X86_FXSAVE_XMM = 160,
+    X86_FXSAVE_RESERVED = 416,
+    X86_XSAVE_FEATURES = 464,
+    X86_XSAVE_HEADER = 512,
+    X86_XSAVE_YMM = 576,
+};
 
 static bool ptrace_may_access(const struct task *tracer, const struct task *tracee)
 {
@@ -236,25 +246,115 @@ static int64_t ptrace_user_word(struct task *tracer, struct task *tracee, uint64
     return user_copy_to_task(tracer, value, &word, sizeof(word)) ? -LINUX_EFAULT : 0;
 }
 
-static int64_t ptrace_regset(struct task *tracee, uint64_t address, uint64_t data, bool write)
+/** @brief Copy the architectural FPU image to the Linux ptrace regset layout.
+ * @param task Stopped task with its CPU reservation retired.
+ * @param image Output buffer of at least arch_fpu_state_size() bytes.
+ * @param extended True for an XSAVE regset, false for the FXSAVE prefix.
+ */
+static void ptrace_fpu_export(struct task *task, uint8_t *image, bool extended)
 {
-    if (address != LINUX_NT_PRSTATUS) return -LINUX_EIO;
-    struct task *caller=sched_current_task();
+    uint64_t features = arch_fpu_xstate_mask(), present = 0;
+    uint8_t *state = sched_task_fpu_state(task);
+    uint32_t length = extended ? arch_fpu_state_size() : RELIEFNT_FPU_LEGACY_STATE_SIZE;
+    __builtin_memcpy(image, state, length);
+    __builtin_memset(image + X86_FXSAVE_RESERVED, 0,
+                     X86_XSAVE_HEADER - X86_FXSAVE_RESERVED);
+    if (!features) return;
+
+    __builtin_memcpy(&present, state + X86_XSAVE_HEADER, sizeof(present));
+    /* XSAVE leaves components in their initial state unwritten. */
+    if (!(present & 1u)) {
+        const uint16_t control = 0x037f;
+        __builtin_memset(image, 0, X86_FXSAVE_MXCSR);
+        __builtin_memcpy(image, &control, sizeof(control));
+        __builtin_memset(image + 32, 0, X86_FXSAVE_XMM - 32);
+    }
+    if (!(present & 6u)) {
+        const uint32_t mxcsr = 0x1f80, mask = arch_fpu_mxcsr_mask();
+        __builtin_memcpy(image + X86_FXSAVE_MXCSR, &mxcsr, sizeof(mxcsr));
+        __builtin_memcpy(image + X86_FXSAVE_MXCSR + sizeof(mxcsr), &mask, sizeof(mask));
+    }
+    if (!(present & 2u))
+        __builtin_memset(image + X86_FXSAVE_XMM, 0, X86_FXSAVE_RESERVED - X86_FXSAVE_XMM);
+    if (!extended) return;
+    if (!(present & 4u)) __builtin_memset(image + X86_XSAVE_YMM, 0, length - X86_XSAVE_YMM);
+    __builtin_memcpy(image + X86_XSAVE_FEATURES, &features, sizeof(features));
+    __builtin_memset(image + X86_XSAVE_HEADER + sizeof(present), 0,
+                     X86_XSAVE_YMM - X86_XSAVE_HEADER - sizeof(present));
+}
+
+/** @brief Transfer the stopped task's FPU state without committing invalid input.
+ * @param tracer Calling task supplying or receiving bytes. @param tracee Stopped task.
+ * @param data User buffer address. @param length Regset length in bytes.
+ * @param extended True for standard XSAVE. @param write True to replace state.
+ * @return Zero or a negative Linux errno.
+ */
+static int ptrace_fpu(struct task *tracer, struct task *tracee, uint64_t data,
+                       uint64_t length, bool extended, bool write)
+{
+    uint8_t image[RELIEFNT_FPU_STATE_MAX_SIZE];
+    uint64_t features = arch_fpu_xstate_mask(), present = 0;
+    uint32_t size = extended ? arch_fpu_state_size() : RELIEFNT_FPU_LEGACY_STATE_SIZE;
+    if (extended && !features) return -LINUX_ENODEV;
+    if (!write) {
+        ptrace_fpu_export(tracee, image, extended);
+        return user_copy_to_task(tracer, data, image, length) ? -LINUX_EFAULT : 0;
+    }
+    if (length != size) return extended ? -LINUX_EFAULT : -LINUX_EINVAL;
+    if (user_copy_from_task(tracer, image, data, length)) return -LINUX_EFAULT;
+    uint32_t mxcsr;
+    __builtin_memcpy(&mxcsr, image + X86_FXSAVE_MXCSR, sizeof(mxcsr));
+    if (mxcsr & ~arch_fpu_mxcsr_mask()) return -LINUX_EINVAL;
+    uint8_t *state = sched_task_fpu_state(tracee);
+    if (extended) {
+        __builtin_memcpy(&present, image + X86_XSAVE_HEADER, sizeof(present));
+        if (present & ~features) return -LINUX_EINVAL;
+        for (unsigned i = X86_XSAVE_HEADER + sizeof(present); i < X86_XSAVE_YMM; ++i)
+            if (image[i]) return -LINUX_EINVAL;
+    } else if (features) {
+        __builtin_memcpy(&present, state + X86_XSAVE_HEADER, sizeof(present));
+        present |= 3u;
+        __builtin_memcpy(state + X86_XSAVE_HEADER, &present, sizeof(present));
+    }
+    __builtin_memset(image + X86_FXSAVE_RESERVED, 0,
+                     X86_XSAVE_HEADER - X86_FXSAVE_RESERVED);
+    __builtin_memcpy(state, image, size);
+    return 0;
+}
+
+/** @brief Apply ptrace's native register set selection and versioned iovec.
+ * @param tracee Stopped task. @param type ELF note type.
+ * @param data Caller iovec address. @param write True to update the tracee.
+ * @return Zero or the Linux errno for the regset or user copy.
+ */
+static int64_t ptrace_regset(struct task *tracee, uint64_t type, uint64_t data, bool write)
+{
+    struct task *caller = sched_current_task();
     struct ptrace_iovec iov;
     if (user_copy_from_task(caller, &iov, data, sizeof(iov))) return -LINUX_EFAULT;
+    if (iov.length % sizeof(uint64_t)) return -LINUX_EINVAL;
+    uint64_t size;
+    switch (type) {
+    case LINUX_NT_PRSTATUS: size = sizeof(struct linux_user_regs); break;
+    case LINUX_NT_PRFPREG: size = RELIEFNT_FPU_LEGACY_STATE_SIZE; break;
+    case LINUX_NT_X86_XSTATE: size = arch_fpu_state_size(); break;
+    default: return -LINUX_EINVAL;
+    }
+    if (iov.length > size) iov.length = size;
+    if (type != LINUX_NT_PRSTATUS) {
+        int rc = ptrace_fpu(caller, tracee, iov.base, iov.length, type == LINUX_NT_X86_XSTATE, write);
+        if (rc) return rc;
+        return user_copy_to_task(caller, data, &iov, sizeof(iov)) ? -LINUX_EFAULT : 0;
+    }
     struct linux_user_regs regs;
-    uint64_t length=iov.length;
-    if (length > sizeof(regs)) length=sizeof(regs);
+    ptrace_regs_read(tracee, &regs);
     if (write) {
-        ptrace_regs_read(tracee, &regs);
-        if (user_copy_from_task(caller, &regs, iov.base, length)) return -LINUX_EFAULT;
+        if (user_copy_from_task(caller, &regs, iov.base, iov.length)) return -LINUX_EFAULT;
         int rc=ptrace_regs_write(tracee, &regs);
         if (rc) return rc;
     } else {
-        ptrace_regs_read(tracee, &regs);
-        if (user_copy_to_task(caller, iov.base, &regs, length)) return -LINUX_EFAULT;
+        if (user_copy_to_task(caller, iov.base, &regs, iov.length)) return -LINUX_EFAULT;
     }
-    iov.length=length;
     return user_copy_to_task(caller, data, &iov, sizeof(iov)) ? -LINUX_EFAULT : 0;
 }
 
@@ -335,6 +435,9 @@ int64_t syscall_ptrace(struct task *tracer, uint64_t request, uint64_t pid,
         return ptrace_user_word(tracer, tracee, address, data, true);
     case LINUX_PTRACE_GETREGS: return ptrace_copy_regs(tracee,data,false);
     case LINUX_PTRACE_SETREGS: return ptrace_copy_regs(tracee,data,true);
+    case LINUX_PTRACE_GETFPREGS: case LINUX_PTRACE_SETFPREGS:
+        return ptrace_fpu(tracer, tracee, data, RELIEFNT_FPU_LEGACY_STATE_SIZE,
+                           false, request == LINUX_PTRACE_SETFPREGS);
     case LINUX_PTRACE_GETREGSET: return ptrace_regset(tracee,address,data,false);
     case LINUX_PTRACE_SETREGSET: return ptrace_regset(tracee,address,data,true);
     case LINUX_PTRACE_SETOPTIONS: {

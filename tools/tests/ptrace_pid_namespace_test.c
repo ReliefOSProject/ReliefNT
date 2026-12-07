@@ -26,6 +26,11 @@ int mm_context_ensure_generation(struct address_space *as, uint64_t *generation)
 { assert(as->cr3 && !scheduler_lock_depth); *generation = 1; return 0; }
 void arch_fpu_task_init(void *state) { assert(state); }
 void arch_fpu_save(void *state) { assert(state); }
+static uint64_t fpu_features;
+uint32_t arch_fpu_state_size(void)
+{ return fpu_features ? 832u : RELIEFNT_FPU_LEGACY_STATE_SIZE; }
+uint64_t arch_fpu_xstate_mask(void) { return fpu_features; }
+uint32_t arch_fpu_mxcsr_mask(void) { return 0xffbfu; }
 bool user_range_writable(uint64_t address, uint64_t length)
 { (void)address; (void)length; return false; }
 bool address_space_user_page_writable(const struct address_space *as, uint64_t address)
@@ -161,6 +166,30 @@ static void check_ptrace(struct task *tracer)
     assert(!syscall_ptrace(tracer, LINUX_PTRACE_GETREGSET, tracee->pid,
                            LINUX_NT_PRSTATUS, (uint64_t)(uintptr_t)&iov));
     assert(iov.length == sizeof(regs) && regs.rax == 91);
+
+    uint8_t fpstate[RELIEFNT_FPU_STATE_MAX_SIZE] = {0};
+    iov = (struct test_iovec){(uintptr_t)fpstate, sizeof(fpstate)};
+    assert(syscall_ptrace(tracer, LINUX_PTRACE_GETREGSET, tracee->pid,
+                          LINUX_NT_X86_XSTATE, (uintptr_t)&iov) == -LINUX_ENODEV);
+    fpu_features = 7;
+    memset(sched_task_fpu_state(tracee), 0, sizeof(fpstate));
+    assert(!syscall_ptrace(tracer, LINUX_PTRACE_GETREGSET, tracee->pid,
+                           LINUX_NT_X86_XSTATE, (uintptr_t)&iov));
+    assert(iov.length == arch_fpu_state_size() && fpstate[464] == 7 && fpstate[0] == 0x7f);
+    fpstate[512] = 7;
+    fpstate[576] = 0x42;
+    assert(!syscall_ptrace(tracer, LINUX_PTRACE_SETREGSET, tracee->pid,
+                           LINUX_NT_X86_XSTATE, (uintptr_t)&iov));
+    fpstate[520] = 0x80;
+    fpstate[576] = 0xff;
+    assert(syscall_ptrace(tracer, LINUX_PTRACE_SETREGSET, tracee->pid,
+                          LINUX_NT_X86_XSTATE, (uintptr_t)&iov) == -LINUX_EINVAL);
+    assert(sched_task_fpu_state(tracee)[576] == 0x42);
+    assert(!syscall_ptrace(tracer, LINUX_PTRACE_GETFPREGS, tracee->pid, 0, (uintptr_t)fpstate));
+    fpstate[160] = 0xf3;
+    assert(!syscall_ptrace(tracer, LINUX_PTRACE_SETFPREGS, tracee->pid, 0, (uintptr_t)fpstate));
+    assert(sched_task_fpu_state(tracee)[160] == 0xf3 && sched_task_fpu_state(tracee)[576] == 0x42);
+    fpu_features = 0;
 
     uint64_t memory_word = UINT64_MAX;
     assert(!syscall_ptrace(tracer, LINUX_PTRACE_PEEKDATA, tracee->pid,
