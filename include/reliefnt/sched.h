@@ -158,7 +158,8 @@ void sched_request_reschedule_all_online(void);
  * @param frame Saved user registers, rewritten to the abort handler when needed.
  * @param cpu Logical CPU that will resume the task.
  * @param fixup True on preemption or signal delivery, false on syscall return.
- * @return Zero or a negative errno requiring synchronous SIGSEGV delivery.
+ * @return Zero, SWAP_STORAGE_CONTENDED if the return must wait, or a
+ * negative errno requiring synchronous SIGSEGV delivery.
  */
 int sched_rseq_notify(struct task *task, struct trap_frame *frame,
                        uint32_t cpu, bool fixup);

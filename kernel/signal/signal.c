@@ -297,8 +297,6 @@ static int signal_setup_frame(struct task *task, int sig,
                                 ? task->sigsuspend_saved_mask
                                 : task->blocked_signals;
     user_frame.info = *info;
-    if (sched_rseq_notify(task, frame, smp_current_cpu(), true) < 0)
-        return -LINUX_EFAULT;
     if (task->restart_syscall) {
         uint64_t nr = task->restart_syscall - 1;
 #ifdef CONFIG_SWAP
@@ -542,6 +540,7 @@ static int signal_deliver_pending_locked(struct task *task, struct trap_frame *f
     int sig;
     for (;;) {
         uint64_t allowed = ~(task->blocked_signals | task->sigwait_mask);
+        int rseq_result = 0;
         if (prepare) {
             sig = kernel_signal_peek(task, allowed);
             if (!sig) break;
@@ -549,6 +548,8 @@ static int signal_deliver_pending_locked(struct task *task, struct trap_frame *f
             if (action && action->handler && action->handler != 1) {
                 ret = signal_prepare_frame(task, action, frame);
                 if (ret == SWAP_STORAGE_CONTENDED) return ret;
+                rseq_result = sched_rseq_notify(task, frame, smp_current_cpu(), true);
+                if (rseq_result == SWAP_STORAGE_CONTENDED) return rseq_result;
             }
             /* Do not consume a newly queued, unprepared signal. */
             allowed &= 1ULL << (sig - 1);
@@ -562,7 +563,8 @@ static int signal_deliver_pending_locked(struct task *task, struct trap_frame *f
             if (task->state == TASK_EXITED || task->state == TASK_STOPPED) return 0;
             continue;
         }
-        ret = signal_setup_frame(task, sig, action, frame, &info);
+        if (!prepare) rseq_result = sched_rseq_notify(task, frame, smp_current_cpu(), true);
+        ret = rseq_result < 0 ? rseq_result : signal_setup_frame(task, sig, action, frame, &info);
         if (ret < 0) {
             /* Linux force_sigsegv(): a broken signal stack must not silently
              * discard the signal and return to the interrupted program. */

@@ -954,8 +954,15 @@ retry:
         kernel_execution_unlock_irqrestore(execution_flags);
         return NULL;
     }
-    if (sched_rseq_notify(next, &next->frame, smp_current_cpu(),
-                           next->frame.vector != 0x80) < 0)
+    int rseq_result = sched_rseq_notify(next, &next->frame, smp_current_cpu(),
+                                        next->frame.vector != 0x80);
+    if (rseq_result == SWAP_STORAGE_CONTENDED) {
+        sched_sleep_current_until(time_ticks() + 1);
+        (void)sched_capture_current_user_frame(&next->frame);
+        frame = NULL;
+        goto retry;
+    }
+    if (rseq_result < 0)
         kernel_signal_force_fault(next, 11, LINUX_SI_KERNEL, next->rseq_area);
     if (kernel_signal_deliver_pending_outer(next, &next->frame) == SWAP_STORAGE_CONTENDED)
         sched_sleep_current_until(time_ticks() + 1);
