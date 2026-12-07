@@ -1,10 +1,10 @@
 #include "memory_internal.h"
 #include <reliefnt/heap.h>
 #include <reliefnt/swap.h>
+#include <linux/errno.h>
 #ifdef CONFIG_SWAP
 #include <reliefnt/memory_pressure.h>
 #include <reliefnt/futex.h>
-#include <linux/errno.h>
 #endif
 
 /** @brief Validate a mincore interval against VMAs and the implicit stack.
@@ -300,6 +300,96 @@ int64_t syscall_mm_mincore_reclaim(struct task *task, const struct trap_frame *f
 }
 #endif
 
+/** @brief Set a core-dump opt-out on exactly one mapped interval.
+ * @param task Current task with execution ownership. @param start First page.
+ * @param end Exclusive end. @param vma Covering explicit VMA, or NULL for the stack.
+ * @param omit True for MADV_DONTDUMP, false for MADV_DODUMP.
+ * @return Zero or negative errno. Unpublished splits never change the original.
+ */
+static int madvise_dump_piece(struct task *task, uint64_t start, uint64_t end,
+                              struct task_vma *vma, bool omit)
+{
+    const uint32_t flag = TASK_VMA_FLAG_DONTDUMP;
+    if (!vma) {
+        if (!omit) return 0;
+        vma = task_vma_free_slot(task);
+        if (!vma) return -LINUX_ENOMEM;
+        mm_context_vma_changed(sched_task_as(task));
+        *vma = (struct task_vma){.used = 1, .start = start, .end = end,
+            .flags = TASK_VMA_FLAG_ANON | TASK_VMA_FLAG_PRIVATE | flag,
+            .prot = LINUX_PROT_READ | LINUX_PROT_WRITE, .max_prot = LINUX_PROT_READ | LINUX_PROT_WRITE};
+        return 0;
+    }
+    if (!omit && (vma->flags & (TASK_VMA_FLAG_DEVICE | TASK_VMA_FLAG_VVAR)))
+        return -LINUX_EINVAL;
+    if (!!(vma->flags & flag) == omit) return 0;
+
+    struct task_vma original = *vma;
+    bool left = start > original.start, right = end < original.end;
+    if ((left || right) && (original.flags & TASK_VMA_FLAG_DEVICE) &&
+        (!original.device_mapping || !device_mapping_info(original.device_mapping)->can_split))
+        return -LINUX_EINVAL;
+
+    struct task_vma *slices[2] = {0};
+    uint64_t bounds[2][2] = {{original.start, start}, {end, original.end}};
+    /* Table growth can move existing slots. Reserve capacity before copying. */
+    uint32_t free_slots = 0, needed = (uint32_t)left + (uint32_t)right;
+    for (uint32_t i = 0; needed && i < sched_task_vma_capacity(task); ++i)
+        if (!sched_task_vma_at(task, i)->used) ++free_slots;
+    while (free_slots < needed) {
+        if (!sched_task_vma_at(task, sched_task_vma_capacity(task))) return -LINUX_ENOMEM;
+        ++free_slots;
+    }
+    vma = task_vma_containing(task, start, start + PAGE_SIZE);
+    mm_context_vma_changed(sched_task_as(task));
+    for (unsigned i = 0; i < 2; ++i) {
+        if (bounds[i][0] == bounds[i][1]) continue;
+        struct task_vma *slot = task_vma_free_slot(task);
+        *slot = original;
+        slot->mapping_file = NULL;
+        slot->exec_source = NULL;
+        slot->device_mapping = NULL;
+        slot->inode = NULL;
+        slot->sysv_shm_attachment = NULL;
+        slices[i] = slot;
+        int rc = sched_task_vma_retain_file(slot, &original);
+        if (!rc && original.device_mapping) {
+            rc = device_mapping_get(original.device_mapping);
+            if (!rc) slot->device_mapping = original.device_mapping;
+        }
+        if (rc) {
+            for (unsigned j = 0; j <= i; ++j)
+                if (slices[j]) task_vma_clear(slices[j]);
+            return rc;
+        }
+        slot->inode = original.inode;
+        storage_inode_retain(slot->inode);
+        slot->start = bounds[i][0];
+        slot->end = bounds[i][1];
+        uint64_t offset = slot->start - original.start;
+        if (slot->flags & TASK_VMA_FLAG_FILE) slot->file_offset += offset;
+        if (slot->device_mapping) {
+            slot->device_map_offset += offset;
+            slot->device_physical = device_mapping_physical(slot->device_mapping, slot->device_map_offset);
+        }
+    }
+    for (unsigned i = 0; i < 2; ++i) {
+        if (!slices[i]) continue;
+        slices[i]->sysv_shm_attachment = original.sysv_shm_attachment;
+        sysv_shm_vma_split(slices[i]);
+    }
+    vma->start = start;
+    vma->end = end;
+    uint64_t offset = start - original.start;
+    if (vma->flags & TASK_VMA_FLAG_FILE) vma->file_offset += offset;
+    if (vma->device_mapping) {
+        vma->device_map_offset += offset;
+        vma->device_physical = device_mapping_physical(vma->device_mapping, vma->device_map_offset);
+    }
+    vma->flags = omit ? original.flags | flag : original.flags & ~flag;
+    return 0;
+}
+
 /** @brief Discard mapped leaves or apply a supported non-destructive hint.
  * @param addr Aligned first user page. @param len Requested byte length.
  * @param advice Low 32-bit Linux advice. @return Zero or a negative errno;
@@ -315,6 +405,8 @@ int64_t syscall_mm_madvise(uint64_t addr, uint64_t len, uint64_t advice)
     case LINUX_MADV_SEQUENTIAL:
     case LINUX_MADV_WILLNEED:
     case LINUX_MADV_DONTNEED:
+    case LINUX_MADV_DONTDUMP:
+    case LINUX_MADV_DODUMP:
         break;
     case LINUX_MADV_FREE:
     case LINUX_MADV_DONTFORK:
@@ -323,8 +415,6 @@ int64_t syscall_mm_madvise(uint64_t addr, uint64_t len, uint64_t advice)
     case LINUX_MADV_UNMERGEABLE:
     case LINUX_MADV_HUGEPAGE:
     case LINUX_MADV_NOHUGEPAGE:
-    case LINUX_MADV_DONTDUMP:
-    case LINUX_MADV_DODUMP:
     case LINUX_MADV_WIPEONFORK:
     case LINUX_MADV_KEEPONFORK:
     case LINUX_MADV_COLD:
@@ -346,6 +436,7 @@ int64_t syscall_mm_madvise(uint64_t addr, uint64_t len, uint64_t advice)
     uint64_t end = addr + length;
     uint64_t cursor = addr;
     bool hole = false;
+    bool dump_hint = behavior == LINUX_MADV_DONTDUMP || behavior == LINUX_MADV_DODUMP;
     while (cursor < end) {
         struct task_vma *vma = task_vma_containing(task, cursor, cursor + PAGE_SIZE);
         const struct task_address_space_state *mm = sched_task_mm(task);
@@ -354,6 +445,10 @@ int64_t syscall_mm_madvise(uint64_t addr, uint64_t len, uint64_t advice)
         uint64_t piece_end;
         if (vma) {
             piece_end = vma->end < end ? vma->end : end;
+            if (dump_hint) {
+                int rc = madvise_dump_piece(task, cursor, piece_end, vma, behavior == LINUX_MADV_DONTDUMP);
+                if (rc) return rc;
+            }
             if (behavior == LINUX_MADV_DONTNEED) {
                 if (vma->flags & (TASK_VMA_FLAG_LOCKED | TASK_VMA_FLAG_DEVICE |
                                   TASK_VMA_FLAG_VDSO | TASK_VMA_FLAG_VVAR))
@@ -368,6 +463,10 @@ int64_t syscall_mm_madvise(uint64_t addr, uint64_t len, uint64_t advice)
                     piece_end = next->start;
             }
             if (behavior == LINUX_MADV_DONTNEED) task_unmap_pages(task, cursor, piece_end);
+            if (dump_hint) {
+                int rc = madvise_dump_piece(task, cursor, piece_end, NULL, behavior == LINUX_MADV_DONTDUMP);
+                if (rc) return rc;
+            }
         } else {
             hole = true;
             piece_end = end;

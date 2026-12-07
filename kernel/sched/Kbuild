@@ -1,4 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-obj-y := accounting.o clone.o core.o exec.o fair.o fs.o identity.o kthread.o lookup.o oom.o pid_namespace.o rseq.o session.o signal.o tables.o task.o timers.o user_namespace.o user_namespace_task.o wait.o
+obj-y := accounting.o clone.o core.o coredump.o exec.o fair.o fs.o identity.o kthread.o lookup.o oom.o pid_namespace.o rseq.o session.o signal.o tables.o task.o timers.o user_namespace.o user_namespace_task.o wait.o
 
 include $(srctree)/scripts/Makefile.module

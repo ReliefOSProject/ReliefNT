@@ -1,5 +1,6 @@
 #include "internal.h"
 #include <reliefnt/cgroup.h>
+#include <reliefnt/coredump.h>
 #ifdef CONFIG_SWAP
 /** @brief Cancel a task's optional pressure-refill state and its owned queue link.
  * @param task Execution-owned task, nullable; borrowed without ownership transfer.
@@ -869,6 +870,7 @@ void sched_release_task_resources(struct task *task)
     if (!kernel_execution_is_outermost()) return;
     ((struct sched_task_object *)task)->fork_cow_reclaim = (struct fork_cow_reclaim_state){0};
 #endif
+    if (task->core_dump && coredump_release_ready && !coredump_release_ready(task)) return;
     if (cgroup2_task_reap) {
         uint64_t cgroup_flags;
         kernel_spin_lock_irqsave(&scheduler_lock, &cgroup_flags);
@@ -956,7 +958,6 @@ void sched_release_task_resources(struct task *task)
  */
 void sched_cleanup_poll(uint32_t budget)
 {
-#ifdef CONFIG_SWAP
     static uint32_t cursor;
     if (!kernel_execution_is_outermost() || !task_count) return;
     if (budget > task_count) budget = task_count;
@@ -970,9 +971,6 @@ void sched_cleanup_poll(uint32_t budget)
             break;
         }
     }
-#else
-    (void)budget;
-#endif
 }
 
 void sched_exit_group(uint32_t tgid, uint64_t code)

@@ -32,6 +32,7 @@ struct cgroup;
 struct vfs_exec_source;
 struct task_transfer_state;
 struct seccomp_filter;
+struct core_dump;
 
 #define SCHED_TASK_NAME_LEN 32u
 /* Initial task-table capacity; the scheduler grows beyond this value. */
@@ -80,6 +81,7 @@ static inline uint32_t sched_exec_argument_limit(uint64_t stack_limit)
 #define TASK_VMA_FLAG_VDSO    0x00000800u
 #define TASK_VMA_FLAG_VVAR    0x00001000u
 #define TASK_VMA_FLAG_LOCKONFAULT 0x00002000u
+#define TASK_VMA_FLAG_DONTDUMP 0x00004000u
 
 #define TASK_VMA_PROT_READ  0x1u
 #define TASK_VMA_PROT_WRITE 0x2u
@@ -568,6 +570,8 @@ struct task {
     bool ptrace_entry_resume;
     bool ptrace_stop_syscall_entry;
     bool ptrace_single_step;
+    struct core_dump *core_dump;
+    bool core_dumped;
 #ifdef CONFIG_SECCOMP_FILTER
     struct seccomp_filter *seccomp_filter;
     uint32_t seccomp_count; /* Last published count, also visible for zombies. */

@@ -52,3 +52,18 @@ DR6 确定命中的槽。调试寄存器在用户态返回时装载，在进入�
 
 ``PTRACE_O_TRACEEXIT``、``PTRACE_O_TRACESECCOMP``、``PTRACE_LISTEN``、
 ``PTRACE_SETSIGINFO`` 和 ``PTRACE_O_EXITKILL`` 尚未实现。
+
+进程崩溃转储
+============
+
+默认处置包含转储的信号终止进程时，内核可在故障线程的当前目录中生成
+Linux x86-64 ELF ``core`` 文件。文件包含各线程的通用寄存器和浮点寄存器、
+故障信号信息、辅助向量和文件映射。程序的堆栈、匿名映射和符合默认筛选
+条件的文件页可由 GDB 读取。可通过 ``MADV_DONTDUMP`` 排除映射中的页，
+再通过 ``MADV_DODUMP`` 恢复默认筛选。
+
+内核检查进程的 dumpable 状态、目录权限、``RLIMIT_CORE`` 和
+``RLIMIT_FSIZE``，并验证输出文件的类型、所有者和权限。完成转储后，
+``waitpid()`` 的状态包含 ``WCOREDUMP``，``waitid()`` 返回 ``CLD_DUMPED``。
+目前文件名固定为 ``core``，尚无 ``core_pattern``、管道处理器或
+``/proc/PID/coredump_filter`` 接口。

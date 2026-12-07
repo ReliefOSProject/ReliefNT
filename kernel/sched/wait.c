@@ -246,10 +246,11 @@ static int64_t sched_wait_child(uint32_t waiter_pid, int32_t wanted_pid,
             reap_task = task;
             reap_pid = task->pid;
             reap_external_tracer = traced_child && leader && task->parent_pid != sched_task_tgid(waiter);
-            reap_status = task->exit_signal ? (int)(task->exit_signal & 0x7fU) :
+            reap_status = task->exit_signal ?
+                (int)((task->exit_signal & 0x7fU) | (task->core_dumped ? 0x80u : 0u)) :
                 (int)((task->exit_code & 0xffU) << 8);
             sched_wait_info(info, task, reap_status, waiter->pid_ns);
-            if ((options & LINUX_WNOWAIT)
+            if ((options & LINUX_WNOWAIT) && !task->core_dump
 #ifdef CONFIG_SWAP
                 && (task->flags & TASK_FLAG_RESOURCES_RELEASED)
 #endif
@@ -304,6 +305,8 @@ static int64_t sched_wait_child(uint32_t waiter_pid, int32_t wanted_pid,
                 kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
                 return -RELIEFOS_EAGAIN;
             }
+            if (reap_task->exit_signal && reap_task->core_dumped) reap_status |= 0x80;
+            sched_wait_info(info, reap_task, reap_status, waiter->pid_ns);
             sched_wait_usage(usage, reap_task);
             if (options & LINUX_WNOWAIT) {
                 reap_task->flags &= ~TASK_FLAG_REAP_IN_PROGRESS;

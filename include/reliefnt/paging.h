@@ -519,6 +519,11 @@ bool address_space_user_page_next(const struct address_space *as, uint64_t start
 bool address_space_user_entry_next(const struct address_space *as, uint64_t start,
                                    uint64_t end, uint64_t *out_page,
                                    uint64_t *out_phys, uint64_t *out_flags);
+
+/** @brief Read the mapping mutation revision without allocation.
+ * @param as Execution-owned address space. @return Revision, zero if absent.
+ */
+uint64_t mm_context_vma_revision(struct address_space *as);
 /**
  * @brief Test whether a valid user interval has no backed page-table leaves.
  * @param as Address space whose owned page tables are searched.

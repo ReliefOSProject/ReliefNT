@@ -74,3 +74,11 @@ msgstr "``PTRACE_PEEKUSER`` と ``PTRACE_POKEUSER`` は、x86-64 のアライン
 
 msgid "``PTRACE_O_TRACEEXIT``、``PTRACE_O_TRACESECCOMP``、``PTRACE_LISTEN``、 ``PTRACE_SETSIGINFO`` 和 ``PTRACE_O_EXITKILL`` 尚未实现。"
 msgstr "``PTRACE_O_TRACEEXIT``、``PTRACE_O_TRACESECCOMP``、``PTRACE_LISTEN``、``PTRACE_SETSIGINFO``、``PTRACE_O_EXITKILL`` は未実装です。"
+msgid "进程崩溃转储"
+msgstr "プロセスのコアダンプ"
+
+msgid "默认处置包含转储的信号终止进程时，内核可在故障线程的当前目录中生成 Linux x86-64 ELF ``core`` 文件。文件包含各线程的通用寄存器和浮点寄存器、 故障信号信息、辅助向量和文件映射。程序的堆栈、匿名映射和符合默认筛选 条件的文件页可由 GDB 读取。可通过 ``MADV_DONTDUMP`` 排除映射中的页， 再通过 ``MADV_DODUMP`` 恢复默认筛选。"
+msgstr "既定の動作がダンプを伴うシグナルでプロセスが終了すると、カーネルは障害が発生したスレッドの作業ディレクトリに Linux x86-64 ELF ``core`` ファイルを生成できます。ダンプには各スレッドの汎用レジスタと浮動小数点レジスタ、シグナル情報、補助ベクトル、ファイルマッピングが含まれます。GDB ではスタック、匿名マッピング、既定のフィルターで選択されたファイルページを参照できます。``MADV_DONTDUMP`` でページを除外でき、``MADV_DODUMP`` で既定のフィルターに戻せます。"
+
+msgid "内核检查进程的 dumpable 状态、目录权限、``RLIMIT_CORE`` 和 ``RLIMIT_FSIZE``，并验证输出文件的类型、所有者和权限。完成转储后， ``waitpid()`` 的状态包含 ``WCOREDUMP``，``waitid()`` 返回 ``CLD_DUMPED``。 目前文件名固定为 ``core``，尚无 ``core_pattern``、管道处理器或 ``/proc/PID/coredump_filter`` 接口。"
+msgstr "カーネルはダンプ許可、ディレクトリの権限、``RLIMIT_CORE``、``RLIMIT_FSIZE`` と、出力ファイルの種類・所有者・権限を検証します。ダンプ後は ``waitpid()`` のステータスで ``WCOREDUMP`` が設定され、``waitid()`` は ``CLD_DUMPED`` を報告します。出力名は ``core`` です。``core_pattern``、パイプハンドラー、``/proc/PID/coredump_filter`` は現在利用できません。"

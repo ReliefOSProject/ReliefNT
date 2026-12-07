@@ -5,6 +5,7 @@
 #include <reliefnt/user_namespace.h>
 #include <reliefnt/pid_namespace.h>
 #include <reliefnt/lock.h>
+#include <reliefnt/x86_user.h>
 #include <linux/capability.h>
 #include <linux/errno.h>
 #include <linux/ptrace.h>
@@ -13,12 +14,6 @@
 
 extern struct kernel_spinlock scheduler_lock;
 
-struct linux_user_regs {
-    uint64_t r15, r14, r13, r12, rbp, rbx;
-    uint64_t r11, r10, r9, r8, rax, rcx, rdx, rsi, rdi;
-    uint64_t orig_rax, rip, cs, eflags, rsp, ss;
-    uint64_t fs_base, gs_base, ds, es, fs, gs;
-};
 _Static_assert(sizeof(struct linux_user_regs) == 216, "Linux x86-64 user_regs_struct");
 
 struct ptrace_iovec { uint64_t base, length; };
@@ -46,7 +41,8 @@ static bool ptrace_may_access(const struct task *tracer, const struct task *trac
         !sched_task_mm(tracee)->nondumpable;
 }
 
-static void ptrace_regs_read(const struct task *task, struct linux_user_regs *regs)
+/** @copydoc x86_user_regs_export */
+void x86_user_regs_export(const struct task *task, struct linux_user_regs *regs)
 {
     const struct trap_frame *frame = &task->frame;
     *regs = (struct linux_user_regs){
@@ -336,7 +332,7 @@ static int ptrace_copy_regs(struct task *tracee, uint64_t address, bool write)
             return -LINUX_EFAULT;
         return ptrace_regs_write(tracee, &regs);
     }
-    ptrace_regs_read(tracee, &regs);
+    x86_user_regs_export(tracee, &regs);
     return user_copy_to_task(sched_current_task(), address, &regs, sizeof(regs))
         ? -LINUX_EFAULT : 0;
 }
@@ -410,7 +406,7 @@ static int64_t ptrace_user_word(struct task *tracer, struct task *tracee, uint64
         const uint64_t zero = 0;
         return user_copy_to_task(tracer, value, &zero, sizeof(zero)) ? -LINUX_EFAULT : 0;
     }
-    ptrace_regs_read(tracee, &regs);
+    x86_user_regs_export(tracee, &regs);
     if (write) {
         if (!ptrace_user_word_writable(offset)) return -LINUX_EIO;
         __builtin_memcpy((uint8_t *)&regs + offset, &value, sizeof(value));
@@ -421,12 +417,8 @@ static int64_t ptrace_user_word(struct task *tracer, struct task *tracee, uint64
     return user_copy_to_task(tracer, value, &word, sizeof(word)) ? -LINUX_EFAULT : 0;
 }
 
-/** @brief Copy the architectural FPU image to the Linux ptrace regset layout.
- * @param task Stopped task with its CPU reservation retired.
- * @param image Output buffer of at least arch_fpu_state_size() bytes.
- * @param extended True for an XSAVE regset, false for the FXSAVE prefix.
- */
-static void ptrace_fpu_export(struct task *task, uint8_t *image, bool extended)
+/** @copydoc x86_user_fpu_export */
+void x86_user_fpu_export(struct task *task, uint8_t *image, bool extended)
 {
     uint64_t features = arch_fpu_xstate_mask(), present = 0;
     uint8_t *state = sched_task_fpu_state(task);
@@ -472,7 +464,7 @@ static int ptrace_fpu(struct task *tracer, struct task *tracee, uint64_t data,
     uint32_t size = extended ? arch_fpu_state_size() : RELIEFNT_FPU_LEGACY_STATE_SIZE;
     if (extended && !features) return -LINUX_ENODEV;
     if (!write) {
-        ptrace_fpu_export(tracee, image, extended);
+        x86_user_fpu_export(tracee, image, extended);
         return user_copy_to_task(tracer, data, image, length) ? -LINUX_EFAULT : 0;
     }
     if (length != size) return extended ? -LINUX_EFAULT : -LINUX_EINVAL;
@@ -522,7 +514,7 @@ static int64_t ptrace_regset(struct task *tracee, uint64_t type, uint64_t data, 
         return user_copy_to_task(caller, data, &iov, sizeof(iov)) ? -LINUX_EFAULT : 0;
     }
     struct linux_user_regs regs;
-    ptrace_regs_read(tracee, &regs);
+    x86_user_regs_export(tracee, &regs);
     if (write) {
         if (user_copy_from_task(caller, &regs, iov.base, iov.length)) return -LINUX_EFAULT;
         int rc=ptrace_regs_write(tracee, &regs);

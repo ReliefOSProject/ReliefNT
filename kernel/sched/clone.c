@@ -401,6 +401,8 @@ int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flag
     child->ptrace_entry_resume = false;
     child->ptrace_stop_syscall_entry = false;
     child->ptrace_single_step = false;
+    child->core_dump = NULL;
+    child->core_dumped = false;
     child->nanosleep_deadline = child->nanosleep_remaining = 0;
     child->sigwait_deadline = child->sigwait_mask = 0;
     child->signalfd_waiting = false;

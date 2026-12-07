@@ -216,6 +216,23 @@ int resolve_kernel_object_at_flags(struct vfs_namespace *ns,struct task *task,in
                                      const char *raw,bool allow_empty,bool real_ids,
                                      uint32_t lookup_flags,struct vfs_lookup_result *out);
 
+struct reliefos_permissions;
+
+/** @brief Derive authorized creation metadata from a retained parent directory.
+ * @param task Caller with stable filesystem credentials. @param parent Containing directory.
+ * @param type Native inode type. @param mode Requested permissions.
+ * @param out Output mode and owner before applying the creation umask or ACL.
+ * @return Zero or negative Linux errno.
+ */
+int syscall_creation_mode(struct task *task, const struct vfs_path *parent,
+                          uint32_t type, uint32_t mode, struct reliefos_permissions *out);
+/** @brief Check directory write/search and sticky-directory removal permission.
+ * @param task Caller with stable credentials. @param parent Containing directory.
+ * @param member Optional removal target. @return Zero or negative Linux errno.
+ */
+int syscall_mutation_parent(struct task *task, const struct vfs_path *parent,
+                            const struct vfs_path *member);
+
 struct task_user_text {const char *text;char *allocation;};
 /** @brief Resume a scoped pathname/text import from its accepted byte prefix.
  * @param task Current execution-owned task. @param slot Optional owned slot.

@@ -12,6 +12,7 @@
 #endif
 
 #include <reliefnt/arch.h>
+#include <reliefnt/coredump.h>
 #include <reliefnt/smp.h>
 #include <reliefnt/futex.h>
 #include <reliefnt/wait.h>
@@ -91,7 +92,23 @@ static void signal_context_restore(struct trap_frame *frame,
     frame->ss = 0x1b;
 }
 
-static void signal_default_action(struct task *task, int sig)
+/** @brief Identify signals whose default Linux disposition includes a core dump.
+ * @param sig Native signal number. @return True for a core-producing disposition.
+ */
+static bool signal_coredump(int sig)
+{
+    const uint32_t mask = (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) |
+        (1u << 7) | (1u << 8) | (1u << 11) | (1u << 24) | (1u << 25) | (1u << 31);
+    return sig > 0 && sig < 32 && (mask & (1u << sig));
+}
+
+/** @brief Apply the default Linux disposition to an admitted signal.
+ * @param task Target task. @param sig Native signal number.
+ * @param frame Live or saved user context, nullable outside signal delivery.
+ * @param info Delivered siginfo, nullable outside signal delivery.
+ */
+static void signal_default_action(struct task *task, int sig,
+                                  const struct trap_frame *frame, const struct linux_siginfo *info)
 {
     if (!task || task->state == TASK_EXITED) return;
     /* The global init process survives default signal actions.  Caught
@@ -112,6 +129,8 @@ static void signal_default_action(struct task *task, int sig)
     case 28: /* SIGWINCH */
         return;
     default:
+        if (frame && info && signal_coredump(sig) && coredump_start)
+            coredump_start(task, frame, info);
         task->exit_signal = (uint32_t)sig;
         {
             struct task *leader = sched_find(sched_task_tgid(task));
@@ -175,7 +194,7 @@ int kernel_signal_queue_task_info(struct task *task, int signal_number,
     if (signal_number == 0) return 0;
     bit = 1ULL << (uint32_t)(signal_number - 1);
     action = signal_action(task, signal_number);
-    if (signal_number == 18) signal_default_action(task, signal_number);
+    if (signal_number == 18) signal_default_action(task, signal_number, NULL, NULL);
     if (signal_number >= 19 && signal_number <= 22)
         sched_signal_discard(task, 18);
 
@@ -217,11 +236,12 @@ int kernel_signal_queue_task_info(struct task *task, int signal_number,
 
     if (sched_vfork_waiting(task)) {
         int fatal = kernel_signal_fatal_pending(task);
-        if (fatal) signal_default_action(task, fatal);
+        if (fatal) signal_default_action(task, fatal, NULL, NULL);
         return 0;
     }
+    if (coredump_defer_signal && signal_coredump(signal_number) && coredump_defer_signal(task)) return 0;
     kernel_signal_flush(task, false, bit);
-    signal_default_action(task, signal_number);
+    signal_default_action(task, signal_number, NULL, NULL);
     return 0;
 }
 
@@ -504,7 +524,7 @@ static int signal_deliver_pending_locked(struct task *task, struct trap_frame *f
     }
     if (sched_vfork_waiting(task)) {
         int fatal = kernel_signal_fatal_pending(task);
-        if (fatal) signal_default_action(task, fatal);
+        if (fatal) signal_default_action(task, fatal, NULL, NULL);
         return 0;
     }
     /* A completed PI acquisition owns its user lock word. Consume the result
@@ -538,7 +558,7 @@ static int signal_deliver_pending_locked(struct task *task, struct trap_frame *f
         uint64_t bit = 1ULL << (uint32_t)(sig - 1);
         action = signal_action(task, sig);
         if (!action || action->handler == 0 || action->handler == 1) {
-            if (!action || action->handler != 1) signal_default_action(task, sig);
+            if (!action || action->handler != 1) signal_default_action(task, sig, frame, &info);
             if (task->state == TASK_EXITED || task->state == TASK_STOPPED) return 0;
             continue;
         }
@@ -611,7 +631,7 @@ int kernel_signal_deliver_pending_outer(struct task *task, struct trap_frame *fr
             }
             struct linux_siginfo info;
             if (kernel_signal_dequeue(task, bit, &info) && (!action || !action->handler))
-                signal_default_action(task, sig);
+                signal_default_action(task, sig, NULL, NULL);
             if (task->state == TASK_EXITED || task->state == TASK_STOPPED) break;
         }
         return 0;

@@ -12,6 +12,20 @@ struct address_space;
 struct vfs_path;
 struct task;
 
+struct elf64_ehdr {
+    unsigned char e_ident[16];
+    uint16_t e_type, e_machine;
+    uint32_t e_version;
+    uint64_t e_entry, e_phoff, e_shoff;
+    uint32_t e_flags;
+    uint16_t e_ehsize, e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx;
+};
+
+struct elf64_phdr {
+    uint32_t p_type, p_flags;
+    uint64_t p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align;
+};
+
 /** Linux auxiliary-vector inputs and entropy for one executable image. */
 struct reliefos_dynamic_launch {
     uint64_t main_base, main_entry, main_phdr, interp_base, interp_entry;

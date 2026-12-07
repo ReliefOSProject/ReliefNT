@@ -3,6 +3,7 @@
  * Creates user tasks, maps executables, and enters the Ring-3 scheduler path.
  */
 #include <reliefnt/arch.h>
+#include <reliefnt/coredump.h>
 #include <reliefnt/console.h>
 #include <reliefnt/elf.h>
 #include <reliefnt/input.h>
@@ -931,6 +932,8 @@ retry:
         }
     }
     if (current && current->kind == TASK_KIND_USER && current->state == TASK_EXITED) {
+        if (!live_fpu_saved && current->core_dump && coredump_capture)
+            coredump_capture(current, frame);
         /* Stop using the retiring page tables before releasing the last mm
          * reference. Other threads retain their own reference to shared mm. */
         paging_load_cr3(paging_kernel_cr3());

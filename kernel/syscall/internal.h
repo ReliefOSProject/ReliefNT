@@ -1218,18 +1218,6 @@ int resolve_user_object_at_flags(struct vfs_namespace *ns,struct task *task,int3
                                    uint64_t user_ptr,bool allow_empty,bool real_ids,
                                    uint32_t lookup_flags,struct vfs_lookup_result *out);
 
-/** @brief Derive authorized creation metadata from the actual parent inode.
- * @param task Borrowed current task and stable filesystem credentials.
- * @param parent Borrowed retained directory, never resolved by display name.
- * @param type Linux S_IF* inode type.
- * @param mode Requested permissions subject to set-ID policy. The creation
- * provider applies the caller's umask or the parent's default ACL.
- * @param out Required metadata output on success.
- * @return Zero or negative errno. Checks parent write/search, fsuid/fsgid,
- * SGID inheritance and capabilities; symlinks keep0777. No graph lock spans I/O.
- */
-int syscall_creation_mode(struct task *task,const struct vfs_path *parent,uint32_t type,
-                             uint32_t mode,struct reliefos_permissions *out);
 
 /** @brief Create a directory/regular/special/link member through its held parent.
  * @param ns Borrowed shared namespace under execution ownership.
@@ -1256,15 +1244,6 @@ int64_t syscall_create_object(struct vfs_namespace *ns,struct task *task,int32_t
 int64_t syscall_mknod_object(struct vfs_namespace *ns,struct task *task,int32_t dirfd,
                              uint64_t pathname,uint32_t mode,uint32_t device);
 
-/** @brief Check actual parent write/search and optional sticky target ownership.
- * @param task Borrowed caller with stable filesystem credentials.
- * @param parent Held containing directory, retained across provider callbacks.
- * @param member Held target, NULL for a new name without sticky checks.
- * @return Zero or negative errno. CAP_FOWNER bypasses only sticky ownership;
- * no graph/module lock spans metadata I/O and no pathname replay is performed.
- */
-int syscall_mutation_parent(struct task *task,const struct vfs_path *parent,
-                               const struct vfs_path *member);
 
 /** @brief Unlink or remove a directory through the original retained parent.
  * @param ns Borrowed shared namespace under execution ownership.
