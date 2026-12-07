@@ -104,7 +104,17 @@ int cgroup_mkdir(struct cgroup *parent, const char *name, const struct reliefos_
     if (last_id == UINT32_MAX) return -ENOSPC;
     struct cgroup *g = kernel_malloc(sizeof(*g) + n + 1);
     if (!g) return -ENOMEM;
-    *g = (struct cgroup){.parent=parent,.refs=1,.linked=true,.limit=CGROUP_PIDS_UNLIMITED,
+    uint32_t cpus = smp_cpu_count();
+    if (!cpus || cpus > SMP_MAX_CPUS) cpus = SMP_MAX_CPUS;
+    struct fair_group *fair = kernel_malloc(sizeof(*fair) + cpus * sizeof(*fair->cpus));
+    if (!fair) { kernel_free(g); return -ENOMEM; }
+    *fair = (struct fair_group){.parent = parent->fair, .shares = FAIR_GROUP_WEIGHT_DEFAULT,
+        .cpu_count = cpus};
+    for (uint32_t cpu = 0; cpu < cpus; ++cpu) {
+        struct fair_group_cpu *local = &fair->cpus[cpu];
+        *local = (struct fair_group_cpu){.group = fair, .queue = {.group_entity = &local->entity}};
+    }
+    *g = (struct cgroup){.parent=parent,.fair=fair,.refs=1,.linked=true,.limit=CGROUP_PIDS_UNLIMITED,
         .cpu_quota_usec=CGROUP_PIDS_UNLIMITED,.cpu_period_usec=100000,
         .memory_max_bytes=CGROUP_PIDS_UNLIMITED,
         .mode={mode->mode & 07777u,mode->uid,mode->gid},.id=++last_id,
@@ -151,6 +161,13 @@ bool cgroup_pids_enabled(const struct cgroup *g)
 
 bool cgroup_cpu_enabled(const struct cgroup *g)
 { return g == &cgroup_root || (g->parent && (g->parent->subtree_control & CGROUP_CTL_CPU)); }
+
+struct fair_group *cgroup2_fair_group(const struct task *task)
+{
+    for (struct cgroup *g = task->cgroup; g; g = g->parent)
+        if (cgroup_cpu_enabled(g)) return g->fair;
+    return NULL;
+}
 
 bool cgroup_memory_enabled(const struct cgroup *g)
 { return g == &cgroup_root || (g->parent && (g->parent->subtree_control & CGROUP_CTL_MEMORY)); }
@@ -221,6 +238,9 @@ int cgroup_set_subtree_locked(struct cgroup *g, uint32_t enable, uint32_t disabl
         }
         if (changed & CGROUP_CTL_CPU) {
             ++child->cpu_epoch;
+            if (sched_fair_group_reweight)
+                sched_fair_group_reweight(child->fair, FAIR_GROUP_WEIGHT_DEFAULT);
+            else child->fair->shares = FAIR_GROUP_WEIGHT_DEFAULT;
             child->cpu_quota_usec = CGROUP_PIDS_UNLIMITED;
             child->cpu_period_usec = 100000;
             child->cpu_window_usec = 0;
@@ -248,6 +268,10 @@ int cgroup_set_subtree_locked(struct cgroup *g, uint32_t enable, uint32_t disabl
         }
     }
     g->subtree_control = (g->subtree_control | enable) & ~disable;
+    if ((changed & CGROUP_CTL_CPU) && sched_fair_reparent) {
+        struct task *task;
+        for (uint32_t i = 0; (task = sched_task_at(i)); ++i) sched_fair_reparent(task);
+    }
     return 0;
 }
 
@@ -540,6 +564,7 @@ void cgroup2_task_reap(struct task *task)
 {
     struct cgroup *g = task->cgroup;
     if (!g || task->running_cpu != UINT32_MAX) return;
+    if (sched_fair_detach) sched_fair_detach(task);
     task->cgroup = NULL;
     adjust_locked(g, NULL, -1, 0);
     cgroup_put_locked(g);
@@ -601,6 +626,7 @@ int cgroup_move_locked(struct cgroup *destination, uint32_t pid, const struct fs
         if (task->cgroup) cgroup_put_locked(task->cgroup);
         task->cgroup = destination->parent ? destination : NULL;
         if (task->cgroup) cgroup_get_locked(task->cgroup);
+        if (sched_fair_reparent) sched_fair_reparent(task);
         ++moved;
     }
     if (!moved) return -ESRCH;
@@ -704,12 +730,12 @@ void cgroup2_service(unsigned budget)
         if (free_group) retire_locked(g);
         uint32_t id = g->id;
         kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
-        if (free_group) { kernel_free(g); continue; }
+        if (free_group) { kernel_free(g->fair); kernel_free(g); continue; }
         /* Delivery can wake waiters; keep no borrowed group across callbacks. */
         const struct cgroup key = {.id=id};
         for (enum cgroup_file file = CG_EVENTS; pending && file < CG_FILE_COUNT; ++file) {
             if (!(pending & CGROUP_FILE_BIT(file))) continue;
-            uint32_t epoch = file == CG_CPU_MAX ? g->cpu_epoch :
+            uint32_t epoch = file >= CG_CPU_MAX && file <= CG_CPU_WEIGHT_NICE ? g->cpu_epoch :
                 file >= CG_MEMORY_CURRENT && file <= CG_MEMORY_EVENTS_LOCAL ? g->memory_epoch : g->pids_epoch;
             struct storage_node node = cgroup_node(&key, file, epoch);
             cgroup_notify(&node, false);

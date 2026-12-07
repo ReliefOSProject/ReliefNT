@@ -55,6 +55,7 @@ static const struct cgroup_control {
     [CG_TYPE] = {"cgroup.type", false}, [CG_EVENTS] = {"cgroup.events", false},
     [CG_STAT] = {"cgroup.stat", false}, [CG_CPU_STAT] = {"cpu.stat", false},
     [CG_CPU_MAX] = {"cpu.max", true},
+    [CG_CPU_WEIGHT] = {"cpu.weight", true}, [CG_CPU_WEIGHT_NICE] = {"cpu.weight.nice", true},
     [CG_MEMORY_CURRENT] = {"memory.current", false}, [CG_MEMORY_MAX] = {"memory.max", true},
     [CG_MEMORY_EVENTS] = {"memory.events", false},
     [CG_MEMORY_EVENTS_LOCAL] = {"memory.events.local", false},
@@ -65,7 +66,7 @@ static const struct cgroup_control {
 
 static uint32_t control_epoch(const struct cgroup *group, enum cgroup_file file)
 {
-    if (file == CG_CPU_MAX) return group->cpu_epoch;
+    if (file >= CG_CPU_MAX && file <= CG_CPU_WEIGHT_NICE) return group->cpu_epoch;
     if (file >= CG_MEMORY_CURRENT && file <= CG_MEMORY_EVENTS_LOCAL) return group->memory_epoch;
     if (file >= CG_PIDS_MAX) return group->pids_epoch;
     return 0;
@@ -73,7 +74,7 @@ static uint32_t control_epoch(const struct cgroup *group, enum cgroup_file file)
 
 static uint32_t file_controller(enum cgroup_file file)
 {
-    if (file == CG_CPU_MAX) return CGROUP_CTL_CPU;
+    if (file >= CG_CPU_MAX && file <= CG_CPU_WEIGHT_NICE) return CGROUP_CTL_CPU;
     if (file >= CG_MEMORY_CURRENT && file <= CG_MEMORY_EVENTS_LOCAL) return CGROUP_CTL_MEMORY;
     if (file >= CG_PIDS_MAX) return CGROUP_CTL_PIDS;
     return 0;
@@ -105,7 +106,7 @@ static bool file_visible(const struct cgroup *g, enum cgroup_file file)
 {
     if (!g->linked || file >= CG_FILE_COUNT) return false;
     uint32_t controller = file_controller(file);
-    if (controller == CGROUP_CTL_CPU) return cgroup_cpu_enabled(g);
+    if (controller == CGROUP_CTL_CPU) return g->parent && cgroup_cpu_enabled(g);
     if (controller == CGROUP_CTL_MEMORY) return cgroup_memory_enabled(g);
     if (controller == CGROUP_CTL_PIDS) return cgroup_pids_enabled(g);
     return g->parent || (file != CG_TYPE && file != CG_EVENTS);
@@ -589,6 +590,21 @@ static int cgroup_read(void *context, const struct storage_node *node, uint64_t 
         if (g->cpu_quota_usec == CGROUP_PIDS_UNLIMITED) text_string(&text, "max ");
         else { text_unsigned(&text, g->cpu_quota_usec); text_string(&text, " "); }
         text_unsigned(&text, g->cpu_period_usec); text_string(&text, "\n"); break;
+    case CG_CPU_WEIGHT:
+        text_unsigned(&text, (g->fair->shares * 100 + FAIR_GROUP_WEIGHT_DEFAULT / 2) /
+                      FAIR_GROUP_WEIGHT_DEFAULT);
+        text_string(&text, "\n"); break;
+    case CG_CPU_WEIGHT_NICE: {
+        int nice = -20;
+        int previous = INT32_MAX;
+        for (; nice <= 19; ++nice) {
+            int delta = (int)eevdf_weight(nice) - (int)g->fair->shares;
+            if (delta < 0) delta = -delta;
+            if (delta >= previous) break;
+            previous = delta;
+        }
+        text_signed(&text, nice - 1); text_string(&text, "\n"); break;
+    }
     case CG_MEMORY_CURRENT: {
         uint64_t current = cgroup_memory_current_locked(g);
         text_unsigned(&text, current); text_string(&text, "\n"); break;
@@ -627,8 +643,8 @@ static int cgroup_read(void *context, const struct storage_node *node, uint64_t 
 static bool command_space(char c)
 { return c == ' ' || (c >= '\t' && c <= '\r'); }
 
-/** @brief Parse a complete unsigned base-0 integer with a bounded target range. */
-static int command_number(const char *text, size_t length, uint32_t maximum, uint32_t *out)
+/** @brief Parse a complete unsigned base-0 integer. */
+static int command_base0(const char *text, size_t length, uint64_t *out)
 {
     if (length && *text == '+') { ++text; --length; }
     if (!length) return -EINVAL;
@@ -638,15 +654,46 @@ static int command_number(const char *text, size_t length, uint32_t maximum, uin
         else base = 8;
     }
     if (!length) return -EINVAL;
-    uint32_t value = 0;
+    uint64_t value = 0;
     for (size_t i = 0; i < length; ++i) {
         unsigned char c = text[i];
         unsigned digit = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 :
             c >= 'A' && c <= 'F' ? c - 'A' + 10 : base;
-        if (digit >= base || value > (maximum - digit) / base) return -EINVAL;
+        if (digit >= base) return -EINVAL;
+        if (value > (UINT64_MAX - digit) / base) return -ERANGE;
         value = value * base + digit;
     }
     *out = value;
+    return 0;
+}
+
+/** @brief Apply the existing process and pids control range rules. */
+static int command_number(const char *text, size_t length, uint32_t maximum, uint32_t *out)
+{
+    uint64_t value;
+    if (command_base0(text, length, &value) || value > maximum) return -EINVAL;
+    *out = value;
+    return 0;
+}
+
+static int command_cpu_weight(const char *text, size_t length, bool nice, uint32_t *shares)
+{
+    bool negative = nice && length && *text == '-';
+    if (negative) {
+        ++text;
+        --length;
+        if (length && *text == '+') return -EINVAL;
+    }
+    uint64_t value;
+    int rc = command_base0(text, length, &value);
+    if (rc) return rc;
+    if (nice) {
+        if (value > (negative ? 20u : 19u)) return -ERANGE;
+        *shares = eevdf_weight(negative ? -(int)value : (int)value);
+    } else {
+        if (value < 1 || value > 10000) return -ERANGE;
+        *shares = (value * FAIR_GROUP_WEIGHT_DEFAULT + 50) / 100;
+    }
     return 0;
 }
 
@@ -741,6 +788,8 @@ static int cgroup_write_command(struct cgroup *g, enum cgroup_file file,
     if (file == CG_SUBTREE) rc = command_subtree(text, count, &enable, &disable);
     else if (file == CG_PROCS) rc = command_number(text, count, INT32_MAX, &value);
     else if (file == CG_CPU_MAX) rc = command_cpu_max(text, count, &quota, &period);
+    else if (file == CG_CPU_WEIGHT || file == CG_CPU_WEIGHT_NICE)
+        rc = command_cpu_weight(text, count, file == CG_CPU_WEIGHT_NICE, &value);
     else if (file == CG_MEMORY_MAX) {
         if (count != 3 || __builtin_memcmp(text, "max", 3)) rc = command_u64(text, count, &limit);
     }
@@ -762,6 +811,11 @@ static int cgroup_write_command(struct cgroup *g, enum cgroup_file file,
     }
     else if (file == CG_PROCS) rc = cgroup_move_locked(g, value, cred, ns);
     else if (file == CG_PIDS_MAX) g->limit = limit;
+    else if (file == CG_CPU_WEIGHT || file == CG_CPU_WEIGHT_NICE) {
+        if (sched_fair_group_reweight) sched_fair_group_reweight(g->fair, value);
+        else g->fair->shares = value;
+        sched_request_reschedule_all_online();
+    }
     else if (file == CG_CPU_MAX) {
         sched_cpu_accounting_sync_locked();
         uint64_t now = fair_now();
@@ -785,7 +839,7 @@ static int cgroup_write_command(struct cgroup *g, enum cgroup_file file,
     uint32_t removed = old_subtree_control & ~g->subtree_control;
     for (struct cgroup *child = g->children; removed && child; child = child->sibling) {
         if (removed & CGROUP_CTL_CPU)
-            cgroup_remove_files(child, CG_CPU_MAX, CG_CPU_MAX, child->cpu_epoch - 1);
+            cgroup_remove_files(child, CG_CPU_MAX, CG_CPU_WEIGHT_NICE, child->cpu_epoch - 1);
         if (removed & CGROUP_CTL_MEMORY)
             cgroup_remove_files(child, CG_MEMORY_CURRENT, CG_MEMORY_EVENTS_LOCAL, child->memory_epoch - 1);
         if (removed & CGROUP_CTL_PIDS)

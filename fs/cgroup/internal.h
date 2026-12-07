@@ -2,6 +2,7 @@
 #ifndef RELIEFNT_CGROUP_INTERNAL_H
 #define RELIEFNT_CGROUP_INTERNAL_H
 #include <reliefnt/cgroup.h>
+#include <reliefnt/fair_group.h>
 #include <reliefnt/lock.h>
 #include <reliefnt/storage.h>
 
@@ -13,7 +14,8 @@
 
 enum cgroup_file {
     CG_DIR, CG_PROCS, CG_THREADS, CG_CONTROLLERS, CG_SUBTREE, CG_TYPE, CG_EVENTS, CG_STAT,
-    CG_CPU_STAT, CG_CPU_MAX, CG_MEMORY_CURRENT, CG_MEMORY_MAX, CG_MEMORY_EVENTS, CG_MEMORY_EVENTS_LOCAL,
+    CG_CPU_STAT, CG_CPU_MAX, CG_CPU_WEIGHT, CG_CPU_WEIGHT_NICE,
+    CG_MEMORY_CURRENT, CG_MEMORY_MAX, CG_MEMORY_EVENTS, CG_MEMORY_EVENTS_LOCAL,
     CG_PIDS_MAX, CG_PIDS_CURRENT, CG_PIDS_PEAK, CG_PIDS_EVENTS, CG_PIDS_LOCAL, CG_FILE_COUNT,
 };
 
@@ -33,6 +35,7 @@ struct fs_access_cred;
  * serialized by scheduler_lock, including updates from remote task exit. */
 struct cgroup {
     struct cgroup *parent, *children, *sibling, *index_next, *work_next;
+    struct fair_group *fair;
     uint64_t refs, live, charged, limit, peak, events, local_events;
     uint64_t cpu_user_usec, cpu_system_usec;
     uint64_t cpu_quota_usec, cpu_period_usec, cpu_window_usec, cpu_period_start_usec;

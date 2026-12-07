@@ -169,6 +169,7 @@ void sched_init(void)
     for (unsigned i = 0; i < 3; ++i) scheduler_loads[i] = 0;
     for (uint32_t i = 0; i < SMP_MAX_CPUS; ++i) {
         fair_queues[i] = (struct eevdf_queue){0};
+        fair_active_tasks[i] = 0;
         fair_running[i] = NULL;
         fair_started[i] = 0;
         cpu_accounting[i] = (struct cpu_runtime_accounting){
@@ -257,7 +258,7 @@ void sched_set_running(uint32_t pid)
         }
     }
     if (selected->fair.queued && selected->fair.cpu != cpu)
-        eevdf_dequeue(&fair_queues[selected->fair.cpu], &selected->fair);
+        sched_fair_detach(selected);
     fair_sync(NULL);
     fair_running[cpu] = selected;
     fair_started[cpu] = fair_now();
@@ -647,7 +648,7 @@ int sched_task_priority(uint32_t pid, int priority, int set)
         if (priority > 19) priority = 19;
         task->priority = priority;
         if (task->fair.initialized)
-            eevdf_reweight(&fair_queues[task->fair.cpu], &task->fair, priority);
+            fair_reweight_task(task);
     }
     int result = task->priority;
     kernel_spin_unlock_irqrestore(&scheduler_lock, flags);

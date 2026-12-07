@@ -27,6 +27,7 @@
 #include <reliefnt/lock.h>
 #include <reliefnt/memory_pressure.h>
 #include <reliefnt/smp.h>
+#include <reliefnt/fair_group.h>
 #include <reliefnt/usercopy.h>
 #include <linux/sched.h>
 #include <reliefnt/futex.h>
@@ -479,6 +480,7 @@ extern uint64_t scheduler_loads[3];
 extern struct cpu_runtime_accounting cpu_accounting[SMP_MAX_CPUS];
 extern struct kernel_spinlock scheduler_lock;
 extern struct eevdf_queue fair_queues[SMP_MAX_CPUS];
+extern uint32_t fair_active_tasks[SMP_MAX_CPUS];
 extern struct task *fair_running[SMP_MAX_CPUS];
 extern uint64_t fair_started[SMP_MAX_CPUS];
 extern uint64_t fair_clock;
@@ -540,6 +542,7 @@ void fair_account_cpu(uint32_t cpu, uint64_t now);
 void fair_stop_cpu(uint32_t cpu);
 
 void fair_forget(struct task *task);
+void fair_reweight_task(struct task *task);
 
 void fair_sync(uint64_t *refill);
 
