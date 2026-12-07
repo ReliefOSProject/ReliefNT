@@ -19,7 +19,11 @@
 
 struct kernel_sigqueue_entry {
     struct kernel_sigqueue_entry *next, *account_next;
+    struct kernel_sigqueue *queue;
+    uint64_t *pending;
     uint32_t charged_uid;
+    int32_t timer_last_overrun;
+    bool timer_reserved;
     struct linux_siginfo info;
 };
 
@@ -35,6 +39,121 @@ static void signal_entry_free(struct kernel_sigqueue_entry *entry)
     while (*link != entry) link = &(*link)->account_next;
     *link = entry->account_next;
     kernel_free(entry);
+}
+
+/** @brief Check the receiver UID's charge against the caller's soft limit. */
+static bool signal_uid_has_room(struct task *task)
+{
+    uint64_t count = 0;
+    for (const struct kernel_sigqueue_entry *entry = signal_accounts; entry; entry = entry->account_next)
+        if (entry->charged_uid == task->uid) ++count;
+    return count < sched_task_limits(task)->sigpending.rlim_cur;
+}
+
+/** @brief Append and publish a signal under the signal queue lock. */
+static void signal_entry_append(struct kernel_sigqueue *queue, struct kernel_sigqueue_entry *entry)
+{
+    if (queue->tail) queue->tail->next = entry;
+    else queue->head = entry;
+    queue->tail = entry;
+}
+
+/** @brief Retire a dequeued entry or return it to its owning timer. */
+static void signal_entry_unqueued(struct kernel_sigqueue_entry *entry)
+{
+    if (!entry->timer_reserved) {
+        signal_entry_free(entry);
+        return;
+    }
+    entry->queue = NULL;
+    entry->pending = NULL;
+    entry->next = NULL;
+}
+
+/** @copydoc kernel_signal_timer_reserve */
+struct kernel_sigqueue_entry *kernel_signal_timer_reserve(struct task *task,
+                                                         const struct linux_siginfo *info)
+{
+    struct kernel_sigqueue_entry *entry = kernel_malloc(sizeof(*entry));
+    if (!entry) return NULL;
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&signal_queue_lock, &flags);
+    if (!signal_uid_has_room(task)) {
+        kernel_spin_unlock_irqrestore(&signal_queue_lock, flags);
+        kernel_free(entry);
+        return NULL;
+    }
+    *entry = (struct kernel_sigqueue_entry){
+        .account_next = signal_accounts, .charged_uid = task->uid,
+        .timer_reserved = true, .info = *info,
+    };
+    signal_accounts = entry;
+    kernel_spin_unlock_irqrestore(&signal_queue_lock, flags);
+    return entry;
+}
+
+/** @copydoc kernel_signal_timer_queue */
+void kernel_signal_timer_queue(struct task *task, bool process,
+                               struct kernel_sigqueue_entry *entry, uint64_t expirations)
+{
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&signal_queue_lock, &flags);
+    uint64_t overruns = expirations;
+    if (!entry->queue) {
+        entry->queue = process ? sched_task_process_signal_queue(task) : &task->signal_queue;
+        entry->pending = process ? sched_task_process_pending(task) : &task->pending_signals;
+        signal_entry_append(entry->queue, entry);
+        --overruns;
+    } else {
+        overruns += (uint32_t)entry->info.fields.timer.overrun;
+    }
+    entry->info.fields.timer.overrun = overruns > INT32_MAX ? INT32_MAX : (int32_t)overruns;
+    __atomic_fetch_or(entry->pending, 1ULL << (entry->info.signo - 1), __ATOMIC_SEQ_CST);
+    kernel_spin_unlock_irqrestore(&signal_queue_lock, flags);
+}
+
+/** @copydoc kernel_signal_timer_release */
+void kernel_signal_timer_release(struct kernel_sigqueue_entry *entry, bool discard)
+{
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&signal_queue_lock, &flags);
+    struct kernel_sigqueue *queue = entry->queue;
+    entry->timer_reserved = false;
+    if (queue && discard) {
+        struct kernel_sigqueue_entry **link = &queue->head, *previous = NULL;
+        while (*link != entry) {
+            previous = *link;
+            link = &(*link)->next;
+        }
+        *link = entry->next;
+        if (queue->tail == entry) queue->tail = previous;
+        struct kernel_sigqueue_entry *other = queue->head;
+        while (other && other->info.signo != entry->info.signo) other = other->next;
+        if (!other)
+            __atomic_fetch_and(entry->pending, ~(1ULL << (entry->info.signo - 1)), __ATOMIC_SEQ_CST);
+        queue = NULL;
+    }
+    if (!queue) signal_entry_free(entry);
+    kernel_spin_unlock_irqrestore(&signal_queue_lock, flags);
+}
+
+/** @copydoc kernel_signal_timer_overrun */
+int kernel_signal_timer_overrun(struct kernel_sigqueue_entry *entry)
+{
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&signal_queue_lock, &flags);
+    int overrun = entry->timer_last_overrun;
+    kernel_spin_unlock_irqrestore(&signal_queue_lock, flags);
+    return overrun;
+}
+
+/** @copydoc kernel_signal_timer_reset */
+void kernel_signal_timer_reset(struct kernel_sigqueue_entry *entry)
+{
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&signal_queue_lock, &flags);
+    entry->timer_last_overrun = 0;
+    kernel_spin_unlock_irqrestore(&signal_queue_lock, flags);
 }
 
 /** @brief Return whether SIG_DFL discards this native Linux signal. */
@@ -85,11 +204,8 @@ int kernel_signal_enqueue(struct task *task, bool process, int sig,
     }
     struct kernel_sigqueue_entry *entry = NULL;
     if (sig != 9) {
-        uint64_t count = 0;
-        for (struct kernel_sigqueue_entry *q = signal_accounts; q; q = q->account_next)
-            if (q->charged_uid == task->uid) ++count;
         bool override = sig < LINUX_SIGRTMIN && (!info || info->code >= 0);
-        if (override || count < sched_task_limits(task)->sigpending.rlim_cur)
+        if (override || signal_uid_has_room(task))
             entry = kernel_malloc(sizeof(*entry));
         if (!entry && sig >= LINUX_SIGRTMIN && info && info->code != LINUX_SI_USER) {
             kernel_spin_unlock_irqrestore(&signal_queue_lock, flags);
@@ -103,9 +219,7 @@ int kernel_signal_enqueue(struct task *task, bool process, int sig,
         entry->info.signo = sig;
         entry->account_next = signal_accounts;
         signal_accounts = entry;
-        if (queue->tail) queue->tail->next = entry;
-        else queue->head = entry;
-        queue->tail = entry;
+        signal_entry_append(queue, entry);
     }
     __atomic_fetch_or(pending, bit, __ATOMIC_SEQ_CST);
     kernel_spin_unlock_irqrestore(&signal_queue_lock, flags);
@@ -151,7 +265,7 @@ void kernel_signal_flush(struct task *task, bool process, uint64_t mask)
         if (mask & (1ULL << (entry->info.signo - 1))) {
             *link = entry->next;
             if (queue->tail == entry) queue->tail = previous;
-            signal_entry_free(entry);
+            signal_entry_unqueued(entry);
         } else {
             previous = entry;
             link = &entry->next;
@@ -232,15 +346,8 @@ int kernel_signal_dequeue(struct task *task, uint64_t allowed, struct linux_sigi
             *info = entry->info;
             *link = entry->next;
             if (queue->tail == entry) queue->tail = previous;
-            signal_entry_free(entry);
-        } else {
-            /* Preserve legacy timer notifications until their producer moves
-             * to preallocated, per-timer siginfo records. */
-            struct task *owner = process ? sched_find(sched_task_tgid(task)) : task;
-            if (owner && (owner->timer_pending_signals & bit)) {
-                info->code = LINUX_SI_TIMER;
-                owner->timer_pending_signals &= ~bit;
-            }
+            if (entry->timer_reserved) entry->timer_last_overrun = info->fields.timer.overrun;
+            signal_entry_unqueued(entry);
         }
         bool more = false;
         for (struct kernel_sigqueue_entry *entry = queue->head; entry; entry = entry->next)

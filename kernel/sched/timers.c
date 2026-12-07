@@ -1,13 +1,34 @@
 #include "internal.h"
+#include <reliefnt/pid_namespace.h>
+
+#define TIMER_NS_PER_SEC 1000000000ULL
+#define TIMER_TICK_NS (TIMER_NS_PER_SEC / RELIEFNT_TICK_HZ)
+#define TIMER_CLOCK_TAI 11
+#define TIMER_CPU_VIRT 1u
+
+enum timer_notify_mode {
+    TIMER_NOTIFY_DEFAULT = -1,
+    TIMER_NOTIFY_SIGNAL = 0,
+    TIMER_NOTIFY_NONE = 1,
+    TIMER_NOTIFY_THREAD = 2,
+    TIMER_NOTIFY_THREAD_ID = 4,
+};
+
+struct task_posix_timer {
+    struct task_posix_timer *next, *active_next, **active_link;
+    struct task *owner;
+    struct task_identity *recipient;
+    struct task_identity *cpu_target;
+    struct kernel_sigqueue_entry *signal;
+    int32_t id, clockid, deadline_clock, notify, signo;
+    unsigned cpu_kind;
+    bool cpu_process;
+    uint64_t expiry_ns, interval_ns;
+};
+
+static struct task_posix_timer *active_timers;
 
 static uint64_t timeval_ns(struct linux_timeval value);
-
-static uint64_t timer_timespec_ticks(const struct linux_timespec *value);
-
-static void timer_ticks_timespec(uint64_t ticks, struct linux_timespec *value);
-
-static struct task_posix_timer *task_timer(struct task *task, int32_t timerid);
-
 
 static uint64_t timeval_ns(struct linux_timeval value)
 {
@@ -102,201 +123,382 @@ void sched_alarm_expire(void)
     }
 }
 
-static uint64_t timer_timespec_ticks(const struct linux_timespec *value)
+/** @brief Convert a nonnegative native time to Linux's saturated duration. */
+static uint64_t timer_timespec_ns(struct linux_timespec value)
 {
-    uint64_t seconds, ns;
-    uint64_t tick_ns = 1000000000ULL / RELIEFNT_TICK_HZ;
-    if (!value || value->tv_sec < 0 || value->tv_nsec < 0 || value->tv_nsec >= 1000000000LL)
-        return UINT64_MAX;
-    seconds = (uint64_t)value->tv_sec;
-    if (seconds > UINT64_MAX / 1000000000ULL) return UINT64_MAX;
-    ns = seconds * 1000000000ULL + (uint64_t)value->tv_nsec;
-    if (ns < seconds * 1000000000ULL) return UINT64_MAX;
-    return ns / tick_ns + (ns % tick_ns != 0);
+    if (value.tv_sec < 0) return 0;
+    if ((uint64_t)value.tv_sec > INT64_MAX / TIMER_NS_PER_SEC) return INT64_MAX;
+    uint64_t ns = (uint64_t)value.tv_sec * TIMER_NS_PER_SEC;
+    return (uint64_t)value.tv_nsec > INT64_MAX - ns ? INT64_MAX : ns + value.tv_nsec;
 }
 
-static void timer_ticks_timespec(uint64_t ticks, struct linux_timespec *value)
+/** @brief Check native itimerspec values before changing timer state. */
+static bool timer_valid_time(struct linux_timespec value)
 {
-    if (!value) return;
-    value->tv_sec = (int64_t)(ticks / RELIEFNT_TICK_HZ);
-    value->tv_nsec = (int64_t)((ticks % RELIEFNT_TICK_HZ) * (1000000000ULL / RELIEFNT_TICK_HZ));
+    return value.tv_sec >= 0 && value.tv_nsec >= 0 && (uint64_t)value.tv_nsec < TIMER_NS_PER_SEC;
 }
 
-static struct task_posix_timer *task_timer(struct task *task, int32_t timerid)
+/** @brief Resolve the pinned CPU clock target while its lifetime is serialized.
+ * @param timer Timer with a CPU clock. @return Live thread or group leader, or NULL.
+ */
+static struct task *timer_cpu_task(const struct task_posix_timer *timer)
+{
+    struct task *task = sched_task_identity_task(timer->cpu_target);
+    if (task && (task->state != TASK_EXITED ||
+        (timer->cpu_process && thread_group_pending(task->pid, task)))) return task;
+    return NULL;
+}
+
+/** @brief Sample a timer's clock under scheduler_lock, after settling CPU time.
+ * @param timer Timer to sample. @param cpu_task Resolved CPU target for a CPU clock.
+ * @return Current time in nanoseconds, limited to the signed time range.
+ */
+static uint64_t timer_now(const struct task_posix_timer *timer, const struct task *cpu_task)
+{
+    if (timer->cpu_target) {
+        uint64_t user, system;
+        cpu_accounting_task_times_cached_locked(cpu_task, timer->cpu_process, &user, &system);
+        uint64_t maximum = INT64_MAX / TIMER_TICK_NS;
+        uint64_t ticks = user;
+        if (timer->cpu_kind != TIMER_CPU_VIRT) {
+            if (system > maximum || user > maximum - system) return INT64_MAX;
+            ticks += system;
+        }
+        return ticks > maximum ? INT64_MAX : ticks * TIMER_TICK_NS;
+    }
+    struct linux_timespec now = {0};
+    time_clock_get(timer->deadline_clock, &now);
+    return timer_timespec_ns(now);
+}
+
+/** @brief Look up a timer through its thread group's retained leader. */
+static struct task_posix_timer **timer_slot(struct task *leader, int32_t id)
+{
+    struct task_posix_timer **link = &leader->timers;
+    while (*link && (*link)->id < id) link = &(*link)->next;
+    return link;
+}
+
+/** @brief Borrow the identified POSIX timer under scheduler_lock. */
+static struct task_posix_timer *task_timer(struct task *task, int32_t id)
 {
     struct task *leader = task ? sched_find(sched_task_tgid(task)) : NULL;
-    if (!leader || timerid < 0 || timerid >= (int32_t)SCHED_TASK_TIMER_MAX) return NULL;
-    struct task_posix_timer *timer = &leader->timers[timerid];
-    return timer->used ? timer : NULL;
+    if (!leader || id < 0) return NULL;
+    struct task_posix_timer *timer = *timer_slot(leader, id);
+    return timer && timer->id == id ? timer : NULL;
 }
 
+/** @brief Unlink an armed timer from tick processing without changing its specification. */
+static void timer_unlink_active(struct task_posix_timer *timer)
+{
+    if (!timer->active_link) return;
+    *timer->active_link = timer->active_next;
+    if (timer->active_next) timer->active_next->active_link = timer->active_link;
+    timer->active_link = NULL;
+}
+
+/** @brief Schedule the next expiry scan, including checks on stepped clocks. */
+static void timer_include_deadline(const struct task_posix_timer *timer, uint64_t now)
+{
+    uint64_t remaining = timer->expiry_ns > now ? timer->expiry_ns - now : 0;
+    uint64_t ticks = (remaining + TIMER_TICK_NS - 1) / TIMER_TICK_NS;
+    if (timer->cpu_target || timer->deadline_clock == LINUX_CLOCK_REALTIME ||
+        timer->deadline_clock == TIMER_CLOCK_TAI)
+        ticks = 1;
+    sched_deadline_include(&scheduler_next_posix_timer_tick, scheduler_ticks + (ticks ? ticks : 1));
+}
+
+/** @brief Link a notifying armed timer for expiry processing. */
+static void timer_activate(struct task_posix_timer *timer, uint64_t now)
+{
+    if (!timer->expiry_ns || timer->notify == TIMER_NOTIFY_NONE) return;
+    timer->active_next = active_timers;
+    timer->active_link = &active_timers;
+    if (active_timers) active_timers->active_link = &timer->active_next;
+    active_timers = timer;
+    timer_include_deadline(timer, now);
+}
+
+/** @brief Advance past all elapsed periods and return the number of expiries. */
+static uint64_t timer_forward(struct task_posix_timer *timer, uint64_t now)
+{
+    if (!timer->expiry_ns || timer->expiry_ns > now) return 0;
+    if (!timer->interval_ns) {
+        timer->expiry_ns = 0;
+        return 1;
+    }
+    uint64_t elapsed = now - timer->expiry_ns;
+    uint64_t count = elapsed / timer->interval_ns + 1;
+    uint64_t left = timer->interval_ns - elapsed % timer->interval_ns;
+    timer->expiry_ns = now == INT64_MAX ? 0 : left > INT64_MAX - now ? INT64_MAX : now + left;
+    return count;
+}
+
+/** @brief Create a POSIX timer with a reserved notification charged to RLIMIT_SIGPENDING.
+ * @param task Creator. @param clockid Linux clock ID. @param notify Sigevent mode.
+ * @param signo Signal number. @param target_pid Namespace-local notification TID.
+ * @param value Native sigval. @param timerid Receives the process-local ID.
+ * @return Zero or negative errno. Values with notify=-1 use the default sigevent.
+ */
 int sched_timer_create(struct task *task, int32_t clockid, int32_t notify,
                        int32_t signo, int32_t target_pid, uint64_t value,
                        int32_t *timerid)
 {
-    uint64_t flags;
+    bool default_event = notify == TIMER_NOTIFY_DEFAULT;
+    if (default_event) notify = TIMER_NOTIFY_SIGNAL;
     if (!task || !timerid || task->state == TASK_EXITED ||
-        (clockid != LINUX_CLOCK_REALTIME && clockid != LINUX_CLOCK_MONOTONIC &&
-         clockid != LINUX_CLOCK_BOOTTIME) ||
-        (notify != 0 && notify != 1 && notify != 4) ||
-        (notify != 1 && (signo <= 0 || signo >= LINUX_NSIG))) return -LINUX_EINVAL;
-    if (notify == 4) {
-        struct task *target = sched_find((uint32_t)target_pid);
-        if (!target || target->state == TASK_EXITED || sched_task_tgid(target) != sched_task_tgid(task))
-            return -LINUX_EINVAL;
-    }
+        (notify != TIMER_NOTIFY_SIGNAL && notify != TIMER_NOTIFY_NONE &&
+         notify != TIMER_NOTIFY_THREAD && notify != TIMER_NOTIFY_THREAD_ID) ||
+        (notify != TIMER_NOTIFY_NONE && (signo <= 0 || signo >= LINUX_NSIG)))
+        return -LINUX_EINVAL;
+    if (clockid == LINUX_CLOCK_MONOTONIC_RAW || clockid == LINUX_CLOCK_REALTIME_COARSE ||
+        clockid == LINUX_CLOCK_MONOTONIC_COARSE) return -LINUX_EOPNOTSUPP;
+    bool cpu_clock = clockid < 0 || clockid == LINUX_CLOCK_PROCESS_CPUTIME_ID ||
+        clockid == LINUX_CLOCK_THREAD_CPUTIME_ID;
+    if (!cpu_clock && clockid != LINUX_CLOCK_REALTIME && clockid != LINUX_CLOCK_MONOTONIC &&
+        clockid != LINUX_CLOCK_BOOTTIME && clockid != TIMER_CLOCK_TAI) return -LINUX_EINVAL;
+
     struct task *owner = sched_find(sched_task_tgid(task));
     if (!owner) return -LINUX_ESRCH;
-    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
-    for (int32_t id = 0; id < (int32_t)SCHED_TASK_TIMER_MAX; ++id) {
-        if (owner->timers[id].used) continue;
-        owner->timers[id] = (struct task_posix_timer){
-            .used = 1, .id = (uint32_t)id, .clockid = clockid,
-            .notify = notify, .signo = signo,
-            .target_pid = notify == 4 ? target_pid : (int32_t)task->pid,
-            .value_data = value,
-        };
-        *timerid = id;
+    struct task *recipient = NULL, *cpu_task = NULL;
+    bool cpu_process = false;
+    unsigned cpu_kind = 0;
+    uint64_t flags;
+    if (notify == TIMER_NOTIFY_THREAD_ID) {
+        recipient = pid_namespace_find_task(task->pid_ns, (uint32_t)target_pid, true);
+        if (!recipient || recipient->state == TASK_EXITED ||
+            sched_task_tgid(recipient) != owner->pid) return -LINUX_EINVAL;
+    }
+    if (cpu_clock) {
+        kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+        cpu_task = cpu_clock_task_locked(task, clockid, true, &cpu_process, &cpu_kind);
         kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
-        return 0;
+        if (!cpu_task) return -LINUX_EINVAL;
+    }
+    struct task_posix_timer *timer = kernel_malloc(sizeof(*timer));
+    if (!timer) return -LINUX_EAGAIN;
+    *timer = (struct task_posix_timer){
+        .owner = owner, .clockid = clockid, .deadline_clock = clockid,
+        .notify = notify, .signo = signo, .cpu_kind = cpu_kind, .cpu_process = cpu_process,
+    };
+    if ((recipient && sched_task_identity_get(recipient, &timer->recipient)) ||
+        (cpu_task && sched_task_identity_get(cpu_task, &timer->cpu_target))) goto fail;
+
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    int32_t id = (int32_t)owner->next_posix_timer_id;
+    struct task_posix_timer **link = timer_slot(owner, id);
+    while (*link && (*link)->id == id) {
+        id = id == INT32_MAX ? 0 : id + 1;
+        if ((uint32_t)id == owner->next_posix_timer_id) break;
+        link = id ? &(*link)->next : &owner->timers;
+    }
+    if (!*link || (*link)->id != id) {
+        struct linux_siginfo info = {
+            .signo = signo, .code = LINUX_SI_TIMER,
+            .fields.timer = {.id = id, .value = default_event ? (uint64_t)id : value},
+        };
+        timer->signal = kernel_signal_timer_reserve(task, &info);
+    }
+    if (timer->signal) {
+        timer->id = id;
+        timer->next = *link;
+        *link = timer;
+        owner->next_posix_timer_id = id == INT32_MAX ? 0 : (uint32_t)id + 1;
+        *timerid = id;
     }
     kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    if (timer->signal) return 0;
+fail:
+    sched_task_identity_put(timer->recipient);
+    sched_task_identity_put(timer->cpu_target);
+    kernel_free(timer);
     return -LINUX_EAGAIN;
 }
 
-int sched_timer_delete(struct task *task, int32_t timerid)
+/** @brief Drop one timer and retire its reservation under scheduler_lock. */
+static void timer_destroy(struct task_posix_timer *timer, bool discard)
 {
-    uint64_t flags;
-    if (!task) return -LINUX_EINVAL;
-    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
-    struct task_posix_timer *timer = task_timer(task, timerid);
-    if (!timer) {
-        kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
-        return -LINUX_EINVAL;
-    }
-    *timer = (struct task_posix_timer){0};
-    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
-    return 0;
+    timer_unlink_active(timer);
+    kernel_signal_timer_release(timer->signal, discard);
+    sched_task_identity_put(timer->recipient);
+    sched_task_identity_put(timer->cpu_target);
+    kernel_free(timer);
 }
 
-int sched_timer_settime(struct task *task, int32_t timerid, uint32_t flags,
-                        const struct linux_itimerspec *value,
-                        struct linux_itimerspec *old)
+/** @brief Delete a process-local timer, preserving a signal already queued by it. */
+int sched_timer_delete(struct task *task, int32_t timerid)
 {
-    uint64_t lock_flags;
+    struct task *leader = task ? sched_find(sched_task_tgid(task)) : NULL;
+    if (!leader || timerid < 0) return -LINUX_EINVAL;
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    struct task_posix_timer **link = timer_slot(leader, timerid);
+    struct task_posix_timer *timer = *link;
+    int result = -LINUX_EINVAL;
+    if (timer && timer->id == timerid) {
+        *link = timer->next;
+        timer_destroy(timer, false);
+        result = 0;
+    }
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    return result;
+}
+
+/** @copydoc sched_timer_clear */
+void sched_timer_clear(struct task *task)
+{
+    struct task *leader = task ? sched_find(sched_task_tgid(task)) : NULL;
+    if (!leader) return;
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    while (leader->timers) {
+        struct task_posix_timer *timer = leader->timers;
+        leader->timers = timer->next;
+        timer_destroy(timer, true);
+    }
+    leader->next_posix_timer_id = 0;
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+}
+
+/** @brief Return the native interval and remaining time at the sampled clock value. */
+static void timer_remaining(struct task_posix_timer *timer, uint64_t now,
+                            struct linux_itimerspec *out)
+{
+    if (timer->notify == TIMER_NOTIFY_NONE) timer_forward(timer, now);
+    uint64_t ns = timer->expiry_ns > now ? timer->expiry_ns - now : 0;
+    if (!ns && timer->expiry_ns) ns = 1;
+    out->it_value = (struct linux_timespec){ns / TIMER_NS_PER_SEC, ns % TIMER_NS_PER_SEC};
+    ns = timer->interval_ns;
+    out->it_interval = (struct linux_timespec){ns / TIMER_NS_PER_SEC, ns % TIMER_NS_PER_SEC};
+}
+
+/** @brief Arm, disarm or replace a timer against its selected clock. */
+int sched_timer_settime(struct task *task, int32_t timerid, uint32_t flags,
+                        const struct linux_itimerspec *value, struct linux_itimerspec *old)
+{
     if (!task || !value || (flags & ~LINUX_TIMER_ABSTIME) ||
-        value->it_value.tv_sec < 0 || value->it_value.tv_nsec < 0 ||
-        value->it_value.tv_nsec >= 1000000000LL || value->it_interval.tv_sec < 0 ||
-        value->it_interval.tv_nsec < 0 || value->it_interval.tv_nsec >= 1000000000LL)
+        !timer_valid_time(value->it_value) || !timer_valid_time(value->it_interval))
         return -LINUX_EINVAL;
-    uint64_t initial = timer_timespec_ticks(&value->it_value);
-    uint64_t interval = timer_timespec_ticks(&value->it_interval);
-    if (initial == UINT64_MAX || interval == UINT64_MAX) return -LINUX_EINVAL;
+    uint64_t lock_flags;
     kernel_spin_lock_irqsave(&scheduler_lock, &lock_flags);
     struct task_posix_timer *timer = task_timer(task, timerid);
     if (!timer) {
         kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
         return -LINUX_EINVAL;
     }
-    if (old) {
-        uint64_t remaining = timer->expiry_tick > scheduler_ticks ? timer->expiry_tick - scheduler_ticks : 0;
-        timer_ticks_timespec(remaining, &old->it_value);
-        timer_ticks_timespec(timer->interval_ticks, &old->it_interval);
+    struct task *cpu_task = NULL;
+    if (timer->cpu_target) {
+        cpu_task = timer_cpu_task(timer);
+        if (!cpu_task) {
+            kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
+            return -LINUX_ESRCH;
+        }
+        sched_cpu_accounting_sync_locked();
     }
-    timer->interval_ticks = interval;
-    timer->overrun = 0;
-    timer->expiry_tick = initial ? ((flags & LINUX_TIMER_ABSTIME) ? initial : scheduler_ticks + initial) : 0;
-    sched_deadline_include(&scheduler_next_posix_timer_tick, timer->expiry_tick);
+    if (old) timer_remaining(timer, timer_now(timer, cpu_task), old);
+    timer_unlink_active(timer);
+    bool absolute = (flags & LINUX_TIMER_ABSTIME) != 0;
+    timer->deadline_clock = !absolute && timer->clockid == LINUX_CLOCK_REALTIME
+        ? LINUX_CLOCK_MONOTONIC : timer->clockid;
+    uint64_t now = timer_now(timer, cpu_task);
+    uint64_t initial = timer_timespec_ns(value->it_value);
+    if (initial && !absolute) initial = initial > INT64_MAX - now ? INT64_MAX : now + initial;
+    timer->expiry_ns = initial;
+    timer->interval_ns = initial ? timer_timespec_ns(value->it_interval) : 0;
+    kernel_signal_timer_reset(timer->signal);
+    timer_activate(timer, now);
     kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
     return 0;
 }
 
-int sched_timer_gettime(struct task *task, int32_t timerid,
-                        struct linux_itimerspec *value)
+/** @brief Read the current interval and remaining time of one POSIX timer. */
+int sched_timer_gettime(struct task *task, int32_t timerid, struct linux_itimerspec *value)
 {
     uint64_t flags;
     if (!task || !value) return -LINUX_EINVAL;
     kernel_spin_lock_irqsave(&scheduler_lock, &flags);
     struct task_posix_timer *timer = task_timer(task, timerid);
-    if (!timer) {
-        kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
-        return -LINUX_EINVAL;
+    if (timer) {
+        *value = (struct linux_itimerspec){0};
+        struct task *cpu_task = timer->cpu_target ? timer_cpu_task(timer) : NULL;
+        if (!timer->cpu_target || cpu_task) {
+            if (cpu_task) sched_cpu_accounting_sync_locked();
+            timer_remaining(timer, timer_now(timer, cpu_task), value);
+        }
     }
-    uint64_t remaining = timer->expiry_tick > scheduler_ticks ? timer->expiry_tick - scheduler_ticks : 0;
-    timer_ticks_timespec(remaining, &value->it_value);
-    timer_ticks_timespec(timer->interval_ticks, &value->it_interval);
     kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
-    return 0;
+    return timer ? 0 : -LINUX_EINVAL;
 }
 
+/** @brief Return the overrun count associated with the last delivered signal. */
 int sched_timer_getoverrun(struct task *task, int32_t timerid)
 {
     uint64_t flags;
-    if (!task) return -LINUX_EINVAL;
     kernel_spin_lock_irqsave(&scheduler_lock, &flags);
     struct task_posix_timer *timer = task_timer(task, timerid);
-    int result = timer ? (timer->overrun > INT32_MAX ? INT32_MAX : (int)timer->overrun) : -LINUX_EINVAL;
+    int result = timer ? kernel_signal_timer_overrun(timer->signal) : -LINUX_EINVAL;
     kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
     return result;
 }
 
-/**
- * @brief Expire due POSIX timers while skipping scans before the next deadline.
- * Caller holds scheduler_lock; arming and periodic rearming update the same
- * conservative hint. Cancellation/exec need no queue removal or allocation.
- * Existing notification, overrun, signal and task-reservation rules remain.
- */
+/** @brief Choose a live timer recipient, even after a process leader exits. */
+static struct task *timer_recipient(const struct task_posix_timer *timer)
+{
+    if (timer->recipient) {
+        struct task *task = sched_task_identity_task(timer->recipient);
+        return task && task->state != TASK_EXITED ? task : NULL;
+    }
+    struct task *first = NULL;
+    uint64_t bit = 1ULL << (timer->signo - 1);
+    for (uint32_t i = 0; i < task_count; ++i) {
+        struct task *task = tasks[i];
+        if (sched_task_tgid(task) != timer->owner->pid || task->state == TASK_EXITED) continue;
+        if (!first) first = task;
+        if ((~task->blocked_signals | task->sigwait_mask) & bit) return task;
+    }
+    return first;
+}
+
+/** @brief Queue a reserved timer signal and wake its eligible recipient. */
+static void timer_notify(struct task_posix_timer *timer, uint64_t periods)
+{
+    struct task *target = timer_recipient(timer);
+    if (!target) return;
+    int sig = timer->signo;
+    uint64_t bit = 1ULL << (sig - 1);
+    uint64_t handler = sched_task_actions(target)[sig].handler;
+    if (!((target->blocked_signals | target->sigwait_mask) & bit) &&
+        (handler == 1 || (!handler && (kernel_signal_default_ignored(sig) ||
+                                      sched_task_tgid(target) == 1)))) return;
+    kernel_signal_timer_queue(target, !timer->recipient, timer->signal, periods);
+    if (!timer->recipient) {
+        sched_wake_process_signal(timer->owner->pid, bit);
+    } else if (target->state == TASK_BLOCKED &&
+               (((~target->blocked_signals | target->sigwait_mask) & bit) || target->signalfd_waiting) &&
+               (!target->vfork_child || kernel_signal_fatal_pending(target))) {
+        target->wake_tick = 0;
+        target->state = TASK_READY;
+        sched_request_reschedule_all_online();
+    }
+}
+
+/** @brief Process due timers under scheduler_lock after settling current CPU time. */
 void sched_posix_timer_expire(void)
 {
     if (scheduler_ticks < scheduler_next_posix_timer_tick) return;
     scheduler_next_posix_timer_tick = UINT64_MAX;
-    for (uint32_t i = 0; i < task_count; ++i) {
-        struct task *owner = tasks[i];
-        if (!owner || owner->state == TASK_EXITED) continue;
-        for (uint32_t j = 0; j < SCHED_TASK_TIMER_MAX; ++j) {
-            struct task_posix_timer *timer = &owner->timers[j];
-            if (!timer->used || !timer->expiry_tick) continue;
-            if (timer->expiry_tick > scheduler_ticks) {
-                sched_deadline_include(&scheduler_next_posix_timer_tick, timer->expiry_tick);
-                continue;
-            }
-            if (timer->notify != 1) {
-                uint64_t bit = 1ULL << (uint32_t)(timer->signo - 1);
-                if (timer->notify == 4) {
-                    /* SIGEV_THREAD_ID is the one notification mode that is
-                     * thread-directed on Linux. */
-                    struct task *target = sched_find((uint32_t)timer->target_pid);
-                    if (target && target->state != TASK_EXITED &&
-                        sched_task_tgid(target) == sched_task_tgid(owner)) {
-                        if (sched_task_pending(target) & bit) ++timer->overrun;
-                        target->timer_pending_signals |= bit;
-                        __atomic_fetch_or(&target->pending_signals, bit, __ATOMIC_SEQ_CST);
-                        if (target->state == TASK_BLOCKED &&
-                            (!target->vfork_child || kernel_signal_fatal_pending(target))) {
-                            target->wake_tick = 0;
-                            target->state = TASK_READY;
-                            sched_request_reschedule_all_online();
-                        }
-                    }
-                } else {
-                    /* SIGEV_SIGNAL is process-directed.  Keep it in the
-                     * shared process queue so any eligible thread can
-                     * receive it, matching kill(2)/Linux signal selection. */
-                    uint64_t *pending = sched_task_process_pending(owner);
-                    if ((*pending & bit) != 0) ++timer->overrun;
-                    owner->timer_pending_signals |= bit;
-                    __atomic_fetch_or(pending, bit, __ATOMIC_SEQ_CST);
-                    sched_wake_process_signal(sched_task_tgid(owner), bit);
-                }
-            }
-            if (!timer->interval_ticks) {
-                timer->expiry_tick = 0;
-            } else {
-                uint64_t periods = (scheduler_ticks - timer->expiry_tick) / timer->interval_ticks + 1;
-                if (periods > 1) timer->overrun += periods - 1;
-                timer->expiry_tick += periods * timer->interval_ticks;
-                sched_deadline_include(&scheduler_next_posix_timer_tick, timer->expiry_tick);
-            }
+    for (struct task_posix_timer *timer = active_timers, *next; timer; timer = next) {
+        next = timer->active_next;
+        struct task *cpu_task = timer->cpu_target ? timer_cpu_task(timer) : NULL;
+        if (timer->cpu_target && !cpu_task) {
+            timer->expiry_ns = timer->interval_ns = 0;
+            timer_unlink_active(timer);
+            continue;
         }
+        uint64_t now = timer_now(timer, cpu_task);
+        uint64_t expirations = timer_forward(timer, now);
+        if (expirations) timer_notify(timer, expirations);
+        if (timer->expiry_ns) timer_include_deadline(timer, now);
+        else timer_unlink_active(timer);
     }
 }

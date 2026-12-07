@@ -1,5 +1,6 @@
 #include "internal.h"
 #include <reliefnt/cgroup.h>
+#include <reliefnt/pid_namespace.h>
 #include <reliefnt/proc_stats.h>
 
 static uint64_t cpu_accounting_add(uint64_t value, uint64_t delta);
@@ -345,10 +346,9 @@ void cpu_accounting_retire_thread(struct task *task)
  * Caller holds scheduler_lock. Settles per-CPU accounting without allocation,
  * additional locking or retaining task references.
  */
-void cpu_accounting_task_times_locked(const struct task *task, bool process,
-                                      uint64_t *user, uint64_t *system)
+void cpu_accounting_task_times_cached_locked(const struct task *task, bool process,
+                                             uint64_t *user, uint64_t *system)
 {
-    sched_cpu_accounting_sync_locked();
     *user = *system = 0;
     for (uint32_t i = 0; task && task->pid && i < task_count; ++i) {
         const struct task *t = tasks[i];
@@ -362,6 +362,14 @@ void cpu_accounting_task_times_locked(const struct task *task, bool process,
             }
         }
     }
+}
+
+/** @copydoc cpu_accounting_task_times_locked */
+void cpu_accounting_task_times_locked(const struct task *task, bool process,
+                                      uint64_t *user, uint64_t *system)
+{
+    sched_cpu_accounting_sync_locked();
+    cpu_accounting_task_times_cached_locked(task, process, user, system);
 }
 
 /** @brief Snapshot a thread's CPU time or its group's full retained CPU time.
@@ -381,6 +389,7 @@ void sched_task_cpu_times(const struct task *task, bool process, uint64_t *user,
 }
 
 /** @brief Resolve a Linux CPU clock while the scheduler table is locked.
+ * @param caller Calling thread, with its active PID namespace.
  * @param clock Fixed POSIX selector or Linux encoded process/thread selector.
  * @param resolution Select Linux getres target-validation rules.
  * @param process Receives whether to aggregate a thread group.
@@ -388,28 +397,28 @@ void sched_task_cpu_times(const struct task *task, bool process, uint64_t *user,
  * @return Borrowed published task, or NULL for an invalid clock/target.
  * No references escape scheduler_lock and no userspace memory is accessed.
  */
-static const struct task *cpu_clock_task_locked(int32_t clock, bool resolution,
-                                               bool *process, unsigned *kind)
+struct task *cpu_clock_task_locked(struct task *caller, int32_t clock, bool resolution,
+                                   bool *process, unsigned *kind)
 {
-    const struct task *caller = sched_current_task();
     if (!caller || !caller->pid) return NULL;
     *kind = 2;
     if (clock == LINUX_CLOCK_PROCESS_CPUTIME_ID ||
         clock == LINUX_CLOCK_THREAD_CPUTIME_ID) {
         *process = clock == LINUX_CLOCK_PROCESS_CPUTIME_ID;
-        return caller;
+        return *process ? sched_find(sched_task_tgid(caller)) : caller;
     }
     if (clock >= 0 || ((uint32_t)clock & 3U) == 3U) return NULL;
     *kind = (uint32_t)clock & 3U;
     *process = !((uint32_t)clock & 4U);
     uint32_t pid = (uint32_t)~clock >> 3;
-    if (!pid) return caller;
-    const struct task *target = sched_find(pid);
+    if (!pid) return *process ? sched_find(sched_task_tgid(caller)) : caller;
+    struct task *target = caller->pid_ns ? pid_namespace_find_task(caller->pid_ns, pid, true) :
+        sched_find(pid);
     if (!target || target->kind != TASK_KIND_USER) return NULL;
     if (!*process)
         return sched_task_tgid(target) == sched_task_tgid(caller) ? target : NULL;
-    if (pid == sched_task_tgid(target) || (!resolution && target == caller))
-        return target;
+    if (target->pid == sched_task_tgid(target)) return target;
+    if (!resolution && target == caller) return sched_find(sched_task_tgid(target));
     return NULL;
 }
 
@@ -426,7 +435,8 @@ int sched_cpu_clock_get(int32_t clock, bool resolution, struct linux_timespec *v
     kernel_spin_lock_irqsave(&scheduler_lock, &flags);
     bool process;
     unsigned kind;
-    const struct task *task = cpu_clock_task_locked(clock, resolution, &process, &kind);
+    const struct task *task = cpu_clock_task_locked(sched_current_task(), clock, resolution,
+                                                    &process, &kind);
     if (!task) {
         kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
         return -LINUX_EINVAL;

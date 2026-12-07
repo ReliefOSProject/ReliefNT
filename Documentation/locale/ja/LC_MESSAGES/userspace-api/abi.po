@@ -48,6 +48,23 @@ msgstr ""
 "に見せかけてはなりません。利用可能とみなせるのは実装済みのインターフェースだけで、ヘッダーの存在は完全な実行時認証の代わりにはなりません。インターフェース変更はカーネル、公開ヘッダー、ユーザー空間ラッパー、利用側、必要な検証に同期して反映し、golden"
 " データの更新でレイアウトや意味の審査を代替しません。"
 
+msgid "POSIX 定时器"
+msgstr "POSIX タイマー"
+
+msgid ""
+"``timer_create()`` 创建由线程组共享的定时器，并为每个定时器保留通知所需的 "
+"信号队列空间。预留计入调用者实际 UID 的 ``RLIMIT_SIGPENDING``，耗尽时返回 "
+"``EAGAIN``。支持 ``CLOCK_REALTIME``、``CLOCK_MONOTONIC``、``CLOCK_BOOTTIME``、 "
+"``CLOCK_TAI`` 及进程、线程 CPU 时钟。内核通过 ``SI_TIMER`` 传递通知值和超期次数。 "
+"子进程通过 ``fork()`` 启动时拥有空的定时器集合，成功的 ``execve()`` 会删除旧定时器。 "
+"CPU 时钟及定时器到期检查使用当前调度节拍。"
+msgstr ""
+"``timer_create()`` はスレッドグループで共有するタイマーを作成し、通知用のシグナルキュー枠を予約します。"
+"予約は実 UID の ``RLIMIT_SIGPENDING`` に計上され、上限に達すると ``EAGAIN`` を返します。"
+"``CLOCK_REALTIME``、``CLOCK_MONOTONIC``、``CLOCK_BOOTTIME``、``CLOCK_TAI`` とプロセスおよびスレッドの CPU クロックに対応します。"
+"``SI_TIMER`` で通知値と超過回数を渡します。``fork()`` 後の子のタイマー集合は空で、``execve()`` が成功すると以前のタイマーが削除されます。"
+"CPU クロックとタイマーの満了確認は現在のスケジューラティックを使用します。"
+
 msgid "timerfd 时钟"
 msgstr "timerfd のクロック"
 

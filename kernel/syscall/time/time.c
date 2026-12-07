@@ -14,7 +14,7 @@ struct linux_kernel_sigevent {
     int32_t signo;
     int32_t notify;
     int32_t notify_thread_id;
-    int32_t reserved;
+    uint8_t padding[44];
 };
 
 /** @brief Prepare a bounded time/signal operand at the outer syscall gate.
@@ -118,10 +118,15 @@ int64_t syscall_nanosleep(int32_t clock, uint32_t flags, uint64_t request, uint6
     return KERNEL_SYSCALL_BLOCKED;
 }
 
+/** @brief Import a native sigevent and publish one process-local timer ID.
+ * @param clockid Linux clock selector. @param sevp Optional 64-byte native sigevent.
+ * @param timerid User pointer to the resulting signed 32-bit ID.
+ * @return Zero, a negative errno, or the prefault retry marker.
+ */
 int64_t syscall_timer_create(uint64_t clockid, uint64_t sevp, uint64_t timerid)
 {
     struct task *task = sched_current_task();
-    struct linux_kernel_sigevent event = {.signo = 14, .notify = 0};
+    struct linux_kernel_sigevent event = {.signo = 14, .notify = -1};
     int32_t id;
     int prep=time_prepare_user(task,timerid,sizeof(id),true,false);
     if(prep)return prep;
@@ -131,12 +136,9 @@ int64_t syscall_timer_create(uint64_t clockid, uint64_t sevp, uint64_t timerid)
         if(prep)return prep;
         if (!user_range_ok(sevp, sizeof(event))) return -LINUX_EFAULT;
         event = *(const struct linux_kernel_sigevent *)(uintptr_t)sevp;
+        if (event.notify < 0) return -LINUX_EINVAL;
     }
     if (event.notify == 1) event.signo = 0;
-    if (event.notify != 0 && event.notify != 1 && event.notify != 4)
-        return -LINUX_EINVAL;
-    if (event.notify != 1 && (event.signo <= 0 || event.signo >= LINUX_NSIG))
-        return -LINUX_EINVAL;
     int ret = sched_timer_create(task, (int32_t)clockid, event.notify,
                                  event.signo, event.notify_thread_id,
                                  event.value, &id);

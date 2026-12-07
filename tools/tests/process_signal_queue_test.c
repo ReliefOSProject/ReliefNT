@@ -286,8 +286,11 @@ int main(void)
     sched_signal_job_control(members[1].tgid, 18);
     assert(members[1].state == TASK_BLOCKED && members[1].vfork_child);
     members[1].signal_actions[10].handler = 0x410000;
-    members[1].timers[0] = (struct task_posix_timer){.used = 1,
-        .expiry_tick = scheduler_ticks, .notify = 4, .signo = 10, .target_pid = 11};
+    int32_t timer_id;
+    assert(!sched_timer_create(&members[1], LINUX_CLOCK_MONOTONIC, 4, 10, 11, 0, &timer_id));
+    struct linux_itimerspec alarm = {.it_value.tv_nsec = 1};
+    assert(!sched_timer_settime(&members[1], timer_id, LINUX_TIMER_ABSTIME, &alarm, NULL));
+    ++scheduler_ticks;
     sched_posix_timer_expire();
     assert(members[1].state == TASK_BLOCKED && members[1].vfork_child);
     assert(members[1].pending_signals & (1ULL << 9));
@@ -295,6 +298,8 @@ int main(void)
     assert(members[1].state == TASK_BLOCKED);
     vfork_child_done_locked(&members[2]);
     assert(members[1].state == TASK_READY && !members[1].vfork_child);
+    assert(!sched_timer_delete(&members[1], timer_id));
+    sched_task_identity_detach(&members[1]);
     kernel_signal_flush(&members[1], false, UINT64_MAX);
     kernel_signal_flush(&members[1], true, UINT64_MAX);
     check_group_signal_namespaces();

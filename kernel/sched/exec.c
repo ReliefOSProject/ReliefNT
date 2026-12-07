@@ -143,11 +143,6 @@ int sched_prepare_exec_current(struct task *task)
     }
     uint32_t group = sched_task_tgid(task);
     struct task *leader = sched_find(group);
-    if (leader) {
-        /* Linux discards POSIX timers across execve. */
-        for (uint32_t i = 0; i < SCHED_TASK_TIMER_MAX; ++i)
-            leader->timers[i] = (struct task_posix_timer){0};
-    }
     bool pending = false;
     for (uint32_t i = 0; i < task_count; ++i) {
         struct task *other = tasks[i];
@@ -172,6 +167,7 @@ int sched_prepare_exec_current(struct task *task)
     futex_task_exit(task);
 #endif
     task->robust_list = 0;
+    sched_timer_clear(task);
     uint64_t signal_flags;
     kernel_spin_lock_irqsave(&scheduler_lock, &signal_flags);
     kernel_signal_detach_process(task);

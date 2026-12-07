@@ -362,7 +362,6 @@ struct task_sighand_state {
 
 struct task_signal_state {
     uint64_t pending_signals;
-    uint64_t timer_pending_signals;
     uint64_t blocked_signals;
     uint64_t sigsuspend_saved_mask;
     uint32_t sigsuspend_active;
@@ -378,22 +377,7 @@ struct task_signal_state {
     uint64_t ignored_signals;
 };
 
-/* Linux POSIX timers are per-process objects, but the native task table is
- * also the ownership boundary for this kernel.  Timer ids are small integers
- * scoped to their creating task and exposed through the Linux syscall ABI. */
-struct task_posix_timer {
-    uint32_t used;
-    uint32_t id;
-    int32_t clockid;
-    int32_t notify;
-    int32_t signo;
-    int32_t target_pid;
-    uint64_t value;
-    uint64_t expiry_tick;
-    uint64_t interval_ticks;
-    uint64_t overrun;
-    uint64_t value_data;
-};
+struct task_posix_timer;
 
 struct task_groups {
     uint32_t references;
@@ -626,7 +610,8 @@ struct task {
     uint64_t signalfd_vector_bytes;
     uint32_t signalfd_vector_count, signalfd_read_flags;
     uint32_t sigwait_active;
-    struct task_posix_timer timers[SCHED_TASK_TIMER_MAX];
+    struct task_posix_timer *timers; /* Owned by the thread-group leader. */
+    uint32_t next_posix_timer_id;
     struct kernel_wait_queue *waiting_queue; /* Owns the links below while linked. */
     struct task *wait_next; /* Intrusive queue successor; protected by queue->lock. */
     struct task *wait_prev; /* Intrusive queue predecessor; protected by queue->lock. */
@@ -737,7 +722,6 @@ struct task {
         struct task_signal_state signal_state;
         struct {
             uint64_t pending_signals;
-            uint64_t timer_pending_signals;
             uint64_t blocked_signals;
             uint64_t sigsuspend_saved_mask;
             uint32_t sigsuspend_active;

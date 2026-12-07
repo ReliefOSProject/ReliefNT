@@ -21,6 +21,16 @@ vDSO 的 ELF 符号版本、辅助向量、vvar 邻接映射及时间读取均�
 接口修改同步内核、导出头、用户态包装、消费者和必要验证，不以更新 golden
 替代布局或语义审查。
 
+POSIX 定时器
+============
+
+``timer_create()`` 创建由线程组共享的定时器，并为每个定时器保留通知所需的
+信号队列空间。预留计入调用者实际 UID 的 ``RLIMIT_SIGPENDING``，耗尽时返回
+``EAGAIN``。支持 ``CLOCK_REALTIME``、``CLOCK_MONOTONIC``、``CLOCK_BOOTTIME``、
+``CLOCK_TAI`` 及进程、线程 CPU 时钟。内核通过 ``SI_TIMER`` 传递通知值和超期次数。
+子进程通过 ``fork()`` 启动时拥有空的定时器集合，成功的 ``execve()`` 会删除旧定时器。
+CPU 时钟及定时器到期检查使用当前调度节拍。
+
 timerfd 时钟
 ============
 

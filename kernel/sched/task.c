@@ -406,7 +406,6 @@ struct task *sched_create_kernel_task(const char *name,uint64_t entry,uint64_t l
     task->priority = 0;
     task->affinity_mask = 1ULL << cpu;
     task->pending_signals = 0;
-    task->timer_pending_signals = 0;
     task_init_limits(task);
     (*sched_task_umask(task)) = 022;
     task->exit_code = 0;
@@ -488,7 +487,6 @@ int64_t sched_create_user_task(const char *name, uint64_t entry, uint64_t stack_
     task->priority = 0;
     task->affinity_mask = sched_all_cpu_mask();
     task->pending_signals = 0;
-    task->timer_pending_signals = 0;
     task_init_limits(task);
     (*sched_task_umask(task)) = 022;
     task->exit_code = 0;
@@ -837,8 +835,10 @@ void sched_exit(uint32_t pid, uint64_t code)
 static void sched_release_task_signals(struct task *task)
 {
     kernel_signal_flush(task, false, UINT64_MAX);
-    if (!thread_group_pending(sched_task_tgid(task), task))
+    if (!thread_group_pending(sched_task_tgid(task), task)) {
+        sched_timer_clear(task);
         kernel_signal_flush(task, true, UINT64_MAX);
+    }
 }
 
 /**

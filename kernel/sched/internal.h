@@ -642,6 +642,22 @@ void cpu_accounting_retire_thread(struct task *task);
  */
 void cpu_accounting_task_times_locked(const struct task *task, bool process,
                                       uint64_t *user, uint64_t *system);
+/** @brief Read settled CPU ticks without resampling the running CPUs.
+ * @param task Clock target. @param process True for thread-group CPU time.
+ * @param user Output for user ticks. @param system Output for system ticks.
+ * Caller holds scheduler_lock and has settled CPU accounting for this sample.
+ */
+void cpu_accounting_task_times_cached_locked(const struct task *task, bool process,
+                                             uint64_t *user, uint64_t *system);
+/** @brief Resolve a native CPU clock to a task under scheduler_lock.
+ * @param caller Calling thread. @param clock Fixed or encoded CPU clock ID.
+ * @param resolution Require the target rules for getres and timer creation.
+ * @param process True on return for a process clock.
+ * @param kind Receives PROF (0), VIRT (1), or SCHED (2).
+ * @return Borrowed task, or NULL when the clock cannot name the target.
+ */
+struct task *cpu_clock_task_locked(struct task *caller, int32_t clock, bool resolution,
+                                   bool *process, unsigned *kind);
 
 /** @brief Drop the resource-limit reference only when a task is reaped/recycled. */
 void task_release_limits(struct task *task);

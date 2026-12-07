@@ -447,6 +447,7 @@ static bool syscall_execute_locked(struct task *calling_task, struct trap_frame 
     if (result == -RELIEFOS_EAGAIN && !prerequisite_retry &&
         (number == LINUX_SYS_SWAPON || number == LINUX_SYS_SWAPOFF ||
          number == LINUX_SYS_GETRANDOM ||
+         number == LINUX_SYS_TIMER_CREATE ||
          number == LINUX_SYS_MLOCK || number == LINUX_SYS_MLOCK2 ||
          number == LINUX_SYS_MREMAP || (number == LINUX_SYS_MMAP && !mmap_file_io_retry)))
         eagain_from_nonblocking = 1;

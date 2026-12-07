@@ -308,12 +308,6 @@ void sched_pressure_fault_pages(const struct task *task, uint64_t rip,
  */
 void sched_set_memory_release_notify(void (*notify)(void));
 
-static inline uint64_t *sched_task_timer_pending(const struct task *task)
-{
-    struct task *leader = task ? sched_find(sched_task_tgid(task)) : NULL;
-    return leader ? &leader->timer_pending_signals : NULL;
-}
-
 struct task *sched_find_by_name(const char *name);
 struct task *sched_find_by_path(const char *path);
 struct task *sched_find_by_path_basename(const char *basename);
@@ -442,6 +436,10 @@ int sched_timer_settime(struct task *task, int32_t timerid, uint32_t flags,
 int sched_timer_gettime(struct task *task, int32_t timerid,
                         struct linux_itimerspec *value);
 int sched_timer_getoverrun(struct task *task, int32_t timerid);
+/** @brief Drop all POSIX timers owned by the task's thread group.
+ * @param task Execution-owned thread undergoing exec or final group cleanup.
+ */
+void sched_timer_clear(struct task *task);
 /**
  * @brief Read or update a task's default/ignored signal disposition.
  * @param pid Target user-task ID.

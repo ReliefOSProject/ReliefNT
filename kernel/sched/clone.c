@@ -400,8 +400,8 @@ int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flag
     child->sigwait_active = 0;
     /* POSIX timers are process objects; a forked child starts with none and
      * a CLONE_THREAD child resolves timer operations through its leader. */
-    for (uint32_t i = 0; i < SCHED_TASK_TIMER_MAX; ++i)
-        child->timers[i] = (struct task_posix_timer){0};
+    child->timers = NULL;
+    child->next_posix_timer_id = 0;
     child->waiting_queue = NULL;
     child->wait_next = NULL;
     child->wait_prev = NULL;
@@ -457,7 +457,6 @@ int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flag
     child->exit_code = 0;
     child->cpu_ticks = 0;
     child->pending_signals = 0;
-    child->timer_pending_signals = 0;
     child->frame = *parent_frame;
     child->frame.rax = 0;
     if (stack) {

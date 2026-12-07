@@ -2,9 +2,11 @@
 #define _GNU_SOURCE
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include "modules/scheduler.h"
+#include "../../kernel/signal/signal_queue.c"
 
 static struct task members[3];
 static struct task *table[3];
@@ -13,13 +15,20 @@ uint32_t smp_current_cpu(void) { return 0; }
 uint32_t smp_cpu_count(void) { return 2; }
 bool smp_cpu_online(uint32_t cpu) { return cpu < 2; }
 uint64_t time_uptime_us(void) { return scheduler_ticks * 10000; }
+int time_clock_get(int32_t clock, struct linux_timespec *out)
+{
+    assert(clock == LINUX_CLOCK_MONOTONIC);
+    out->tv_sec = scheduler_ticks / RELIEFNT_TICK_HZ;
+    out->tv_nsec = scheduler_ticks % RELIEFNT_TICK_HZ * TIMER_TICK_NS;
+    return 0;
+}
 void kernel_spin_init(struct kernel_spinlock *lock) { lock->state = 0; }
 void kernel_spin_lock_irqsave(struct kernel_spinlock *lock, uint64_t *flags)
 { assert(!lock->state); lock->state = 1; *flags = 0; }
 void kernel_spin_unlock_irqrestore(struct kernel_spinlock *lock, uint64_t flags)
 { (void)flags; assert(lock->state); lock->state = 0; }
-int kernel_signal_fatal_pending(const struct task *task)
-{ (void)task; return 0; }
+void *kernel_malloc(size_t size) { return malloc(size); }
+void kernel_free(void *memory) { free(memory); }
 void console_log(enum console_log_level level, const char *format, ...)
 { (void)level; (void)format; }
 
@@ -35,6 +44,8 @@ static void reset_world(void)
         members[i].state = TASK_RUNNING;
         members[i].kind = TASK_KIND_USER;
         members[i].running_cpu = i ? SCHED_CPU_NONE : 0;
+        members[i].limits.references = 1;
+        members[i].limits.sigpending.rlim_cur = 256;
     }
     current_task[0] = &members[0];
     current_pid[0] = members[0].pid;
@@ -151,9 +162,12 @@ static void test_vfork_deadline_retirement(void)
 static void test_posix_timer_deadlines(void)
 {
     reset_world();
+    const int signal = 10;
+    const uint64_t bit = 1ULL << (signal - 1);
+    members[0].blocked_signals = members[1].blocked_signals = bit;
     int32_t a, b;
-    assert(!sched_timer_create(&members[0], LINUX_CLOCK_MONOTONIC, 1, 0, 0, 0, &a));
-    assert(!sched_timer_create(&members[1], LINUX_CLOCK_MONOTONIC, 1, 0, 0, 0, &b));
+    assert(!sched_timer_create(&members[0], LINUX_CLOCK_MONOTONIC, 0, signal, 0, 0, &a));
+    assert(!sched_timer_create(&members[1], LINUX_CLOCK_MONOTONIC, 0, signal, 0, 0, &b));
     struct linux_itimerspec spec = {.it_value.tv_nsec = 50000000,
                                    .it_interval.tv_nsec = 30000000};
     assert(!sched_timer_settime(&members[0], a, 0, &spec, NULL));
@@ -162,12 +176,16 @@ static void test_posix_timer_deadlines(void)
     assert(!sched_timer_settime(&members[1], b, 0, &spec, NULL));
     assert(scheduler_next_posix_timer_tick == 3);
     tick_to(3);
-    assert(!members[1].timers[b].expiry_tick && scheduler_next_posix_timer_tick == 6);
+    assert(!sched_timer_gettime(&members[1], b, &spec));
+    assert(!spec.it_value.tv_nsec && scheduler_next_posix_timer_tick == 6);
     tick_to(6);
-    assert(members[0].timers[a].expiry_tick == 9 && scheduler_next_posix_timer_tick == 9);
+    assert(scheduler_next_posix_timer_tick == 9);
     scheduler_ticks = 16; /* A delayed scan retains periodic catch-up semantics. */
     sched_posix_timer_expire();
-    assert(members[0].timers[a].expiry_tick == 18 && members[0].timers[a].overrun == 2);
+    struct linux_siginfo info;
+    assert(kernel_signal_dequeue(&members[0], bit, &info) == signal);
+    assert(info.code == LINUX_SI_TIMER && info.fields.timer.id == a &&
+           info.fields.timer.overrun == 3 && sched_timer_getoverrun(&members[0], a) == 3);
     assert(scheduler_next_posix_timer_tick == 18);
     assert(!sched_timer_delete(&members[0], a));
     tick_to(18);
@@ -194,12 +212,14 @@ static void test_posix_timer_deadlines(void)
     assert(scheduler_next_posix_timer_tick == UINT64_MAX);
 
     /* An absolute deadline in the past must tighten an empty hint, too. */
-    assert(!sched_timer_create(&members[0], LINUX_CLOCK_MONOTONIC, 1, 0, 0, 0, &a));
+    assert(!sched_timer_create(&members[0], LINUX_CLOCK_MONOTONIC, 0, signal, 0, 0, &a));
     spec = (struct linux_itimerspec){.it_value.tv_nsec = 10000000};
     assert(!sched_timer_settime(&members[0], a, LINUX_TIMER_ABSTIME, &spec, NULL));
-    assert(scheduler_next_posix_timer_tick == 1);
+    assert(scheduler_next_posix_timer_tick == 21);
     tick_to(21);
-    assert(!members[0].timers[a].expiry_tick);
+    assert(!sched_timer_gettime(&members[0], a, &spec) && !spec.it_value.tv_nsec);
+    for (unsigned i = 0; i < 3; ++i) sched_timer_clear(&members[i]);
+    sched_task_identity_detach(&members[2]);
 }
 
 static void test_no_due_deadline_does_not_scan(void)
@@ -209,7 +229,7 @@ static void test_no_due_deadline_does_not_scan(void)
     void *guard = mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     assert(guard != MAP_FAILED);
     /* Any table dereference faults, proving that empty/future timer windows
-     * do not walk sleeping tasks, alarms or all 32 POSIX timer slots. */
+     * do not walk sleeping tasks, alarms or armed POSIX timers. */
     tasks = guard;
     task_count = 4096;
     scheduler_ticks = 100; /* Avoid the independent five-second load sample. */

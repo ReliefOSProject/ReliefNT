@@ -315,7 +315,7 @@ static void status(struct task *t, struct text_stream *s,
     }
     const char *labels[] = {"SigPnd:\t", "ShdPnd:\t", "SigBlk:\t", "SigIgn:\t", "SigCgt:\t",
                             "CapInh:\t", "CapPrm:\t", "CapEff:\t", "CapBnd:\t", "CapAmb:\t"};
-    uint64_t masks[] = {t->pending_signals | t->timer_pending_signals,
+    uint64_t masks[] = {t->pending_signals,
                         *sched_task_process_pending(t),
                         t->blocked_signals,
                         ignored,
