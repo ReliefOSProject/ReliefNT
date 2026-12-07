@@ -10,6 +10,7 @@
 #include <reliefnt/sched.h>
 #include <reliefnt/swap.h>
 #ifdef CONFIG_SWAP
+#include <reliefnt/shmem_page.h>
 #include <reliefnt/swap_internal.h>
 #endif
 #include <linux/errno.h>
@@ -18,7 +19,7 @@
  * kernel links stats.o and its proc consumers unconditionally. */
 extern void memory_event_add(enum memory_event, uint64_t) __attribute__((weak));
 
-enum pressure_stage { PRESSURE_CACHE, PRESSURE_SWAP, PRESSURE_OOM };
+enum pressure_stage { PRESSURE_CACHE, PRESSURE_SWAP, PRESSURE_OOM, PRESSURE_SHMEM };
 /* Serialized by the outer execution writer; no borrowed MM pointer persists. */
 static struct pressure_cursor foreground_cursor, foreground_no_oom_cursor, background_cursor;
 static bool pressure_active, background_active;
@@ -161,9 +162,15 @@ static int pressure_batch(struct pressure_cursor *cursor, uint64_t target, uint3
             if (released_count) *released_count = count;
             if (released_count && count == release_limit) return -EAGAIN;
             budget -= inspected;
-            if (complete && pressure_cache_cycle_seen(cursor))
+            if (complete && pressure_cache_cycle_seen(cursor)) {
                 cursor->stage = (flags & MEMORY_RECLAIM_NOIO) ? PRESSURE_OOM : PRESSURE_SWAP;
-            else if (!inspected) return -EAGAIN;
+#ifdef CONFIG_SWAP
+                if (cursor->stage == PRESSURE_SWAP && swap_shmem_resident_count) {
+                    cursor->shared_remaining = swap_shmem_resident_count();
+                    if (cursor->shared_remaining) cursor->stage = PRESSURE_SHMEM;
+                }
+#endif
+            } else if (!inspected) return -EAGAIN;
             continue;
         }
         if (cursor->stage == PRESSURE_SWAP) {
@@ -223,6 +230,37 @@ static int pressure_batch(struct pressure_cursor *cursor, uint64_t target, uint3
 #endif
             continue;
         }
+#ifdef CONFIG_SWAP
+        if (cursor->stage == PRESSURE_SHMEM) {
+            if (!cursor->shared_remaining || !swap_shmem_reclaim) {
+                cursor->stage = PRESSURE_SWAP;
+                continue;
+            }
+            if (swap_storage_busy()) { last_stall = PRESSURE_STALL_STORAGE; return -EAGAIN; }
+            struct task *self = (flags & MEMORY_RECLAIM_NO_SELF_MM) ? sched_current_task() : NULL;
+            --budget;
+            --cursor->shared_remaining;
+            int rc = swap_shmem_reclaim(pressure_fault_excluded, self ? sched_task_as(self) : NULL);
+            if (rc == -EBUSY || rc == SWAP_STORAGE_CONTENDED) {
+                last_stall = PRESSURE_STALL_STORAGE;
+                return -EAGAIN;
+            }
+            if (rc == -ENOSPC) { cursor->stage = PRESSURE_OOM; continue; }
+            if (rc < 0) return rc;
+            if (memory_event_add) {
+                bool background = cursor == &background_cursor;
+                memory_event_add(background ? MEMORY_EVENT_PGSCAN_KSWAPD : MEMORY_EVENT_PGSCAN_DIRECT, 1);
+                if (rc) memory_event_add(background ? MEMORY_EVENT_PGSTEAL_KSWAPD : MEMORY_EVENT_PGSTEAL_DIRECT, 1);
+            }
+            if (rc) {
+                released = true;
+                ++count;
+                if (released_count) *released_count = count;
+                if (released_count && count == release_limit) return -EAGAIN;
+            }
+            continue;
+        }
+#endif
         if (!pressure_cache_cycle_seen(cursor)) {
             cursor->stage = PRESSURE_CACHE;
             continue;
@@ -240,7 +278,7 @@ static int pressure_batch(struct pressure_cursor *cursor, uint64_t target, uint3
          * advance through the MM instead of rescanning the entire cache and
          * address-space prefix before every page.  A complete nonproductive
          * wrap is still required before selecting OOM. */
-        if (cursor->stage != PRESSURE_SWAP)
+        if (cursor->stage != PRESSURE_SWAP && cursor->stage != PRESSURE_SHMEM)
             *cursor = (struct pressure_cursor){.flags = flags};
         return 0;
     }
@@ -280,7 +318,8 @@ static int memory_try_reclaim_internal(uint64_t pages, uint32_t flags,
         cursor->fault_page != fault_scope.fault_page || cursor->fault_rip != fault_scope.rip)) {
         /* A productive swap walk may continue across faults, but before its
          * terminal result this fault still requires its own full cache pass. */
-        if (cursor->stage != PRESSURE_SWAP) *cursor = (struct pressure_cursor){.flags = flags};
+        if (cursor->stage != PRESSURE_SWAP && cursor->stage != PRESSURE_SHMEM)
+            *cursor = (struct pressure_cursor){.flags = flags};
         cursor->cache_attempt = true;
         cursor->cache_start = page_cache_pressure_epoch();
         cursor->fault_cr3 = fault_scope.cr3;

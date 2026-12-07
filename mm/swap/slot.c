@@ -27,6 +27,15 @@ static struct swap_area *find_area(uint64_t token)
     return NULL;
 }
 
+struct swap_area *swap_area_for_token(uint64_t token)
+{
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&swap_lock, &flags);
+    struct swap_area *area = find_area(token);
+    kernel_spin_unlock_irqrestore(&swap_lock, flags);
+    return area;
+}
+
 /** @brief Publish preallocated slot metadata with a never-reused identity.
  * @param area Owned prepared area. @return Zero or negative errno.
  */

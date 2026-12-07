@@ -15,16 +15,14 @@ and preserve any data before using it.  Check ``/proc/swaps`` after activation;
 ReliefOS new installations may separately opt in to creating a swap file;
 that installer option defaults to off.
 
-Under memory pressure the reclaim path can swap eligible exclusive private
-anonymous pages, including private COW copies.  Shared anonymous, SysV,
-shared-file, device, locked, pinned, and cache-owned pages are not candidates.
-Clean, proven reloadable file-cache pages may be discarded. Dirty pages of
-native disk files remain in the page cache until filesystem writeback completes.
-When reclaim cannot make sufficient progress, OOM selection can publish a kill
-signal to an eligible user address space; that publication does not itself
-prove that all of its resources have already retired or that every allocation
-will succeed.  These are implementation boundaries, not Linux/POSIX coverage
-or a guarantee of a particular victim or response time.
+Under memory pressure, reclaim can swap eligible exclusive private anonymous
+pages, including private COW copies, and pages belonging to tmpfs and memfd
+inodes. A tmpfs page has one backing slot across all its mappings. Reads,
+writes, and faults recover the same bytes. ``swapoff`` also restores inode
+pages with no active mappings. Device, locked, and pinned pages stay resident.
+Clean, reloadable disk-file cache pages can be discarded, and dirty pages
+become eligible after writeback. If reclaim cannot free enough memory, OOM
+selection can signal an eligible process and wait for its resources to retire.
 
 The kernel accepts the Linux version 1 swap header on a regular native ext
 file or an unmounted block partition/disk backed by an audited AHCI SATA,

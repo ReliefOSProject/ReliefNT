@@ -3,6 +3,7 @@
 #include <reliefnt/swap.h>
 #include <reliefnt/futex.h>
 #include <reliefnt/swap_internal.h>
+#include <reliefnt/shmem_page.h>
 #include <reliefnt/export.h>
 #include <linux/errno.h>
 
@@ -122,7 +123,10 @@ int swap_resolve_fault(struct task *task, uint64_t address, uint64_t error)
     if (!task || task->kind != TASK_KIND_USER) return 0;
     uint64_t page = address & ~(PAGE_SIZE - 1ULL);
     struct address_space *as = sched_task_as(task);
-    if (paging_user_entry_kind(as, page) != PAGING_USER_ENTRY_SWAP) return 0;
+    enum paging_user_entry_kind kind = paging_user_entry_kind(as, page);
+    if (kind != PAGING_USER_ENTRY_SWAP)
+        return kind == PAGING_USER_ENTRY_EMPTY && swap_shmem_fault ?
+            swap_shmem_fault(task, page, error, false) : 0;
     if (!kernel_execution_is_outermost()) return -EDEADLK;
     if (!swap_fault_allowed(task, page, error) ||
         (address_space_user_page_flags(as, page) & RELIEFNT_PAGE_PROTNONE)) return -EACCES;
@@ -186,8 +190,14 @@ int swap_prepare_user_range(struct task *task, uint64_t address, uint64_t length
         return -EFAULT;
     uint64_t end = address + length;
     for (uint64_t page = address & ~(PAGE_SIZE - 1ULL); page < end; page += PAGE_SIZE) {
-        if (paging_user_entry_kind(sched_task_as(task), page) != PAGING_USER_ENTRY_SWAP) continue;
-        int ret = swap_resolve_fault(task, page, 4u | (write_access ? 2u : 0u));
+        enum paging_user_entry_kind kind = paging_user_entry_kind(sched_task_as(task), page);
+        uint64_t error = 4u | (write_access ? 2u : 0u);
+        if (kind == PAGING_USER_ENTRY_EMPTY && swap_shmem_fault) {
+            int ret = swap_shmem_fault(task, page, error, true);
+            if (ret < 0) return ret;
+        }
+        if (kind != PAGING_USER_ENTRY_SWAP) continue;
+        int ret = swap_resolve_fault(task, page, error);
         if (ret < 0) return ret;
         if (!ret) return -EIO;
     }

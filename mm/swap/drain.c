@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "../user/memory_internal.h"
 #include "internal.h"
+#include <reliefnt/shmem_page.h>
 #include <linux/errno.h>
 
 /** @brief Evacuate a bounded number of candidate leaves for one area.
@@ -18,6 +19,15 @@ int swap_drain_step(struct swap_area *area, struct swap_drain_cursor *cursor,
         budget < 2 || budget > 32) return -EINVAL;
     if (!kernel_execution_is_outermost()) return -EDEADLK;
     while (*work < budget) {
+        if (area->shared_pages && swap_shmem_drain) {
+            if (budget - *work < 2) return 0;
+            *work += 2;
+            int rc = swap_shmem_drain(area);
+            if (rc <= 0) return rc ? rc : -EIO;
+            if (cursor->restored != UINT64_MAX) ++cursor->restored;
+            cursor->pass_progress = true;
+            continue;
+        }
         struct task *task = sched_task_at(cursor->task_index);
         if (!task) {
             ++*work;

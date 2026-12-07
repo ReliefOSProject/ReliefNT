@@ -337,6 +337,11 @@ int64_t syscall_regular_io(struct task *task, struct task_file *file, uint64_t b
         }
         if (resumable)
             task->regular_io.done = done;
+        if (ret == SWAP_STORAGE_CONTENDED) {
+            if (resumable && (!stage || stage->consumed < stage->length))
+                return KERNEL_SYSCALL_SWAP_CONTENDED;
+            ret = -LINUX_EBUSY;
+        }
         if (ret == -LINUX_EAGAIN || ret == KERNEL_SYSCALL_BLOCKED) {
             if (resumable && (!stage || stage->consumed < stage->length)) return ret;
             if (stage) storage_drain_task_io(task->pid);

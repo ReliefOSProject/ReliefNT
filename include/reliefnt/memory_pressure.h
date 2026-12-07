@@ -10,6 +10,7 @@ struct pressure_cursor {
     uint32_t stage, task_index, pid, flags;
     uint64_t cr3, generation, page;
     uint64_t cache_start, fault_cr3, fault_page, fault_rip;
+    uint64_t shared_remaining;
     bool swap_progress, cache_attempt;
 };
 

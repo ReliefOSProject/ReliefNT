@@ -14,10 +14,13 @@ struct swap_area {
     struct swap_slot_block **blocks;
     uint32_t block_count, initialized_blocks, last_page, free_head, serial;
     uint64_t total, free, last_allocation;
+    struct shmem_page *shared_pages;
     int32_t priority;
     bool published, draining;
     void *backend;
 };
+/* The caller's slot reference keeps the returned area published. */
+struct swap_area *swap_area_for_token(uint64_t token);
 /** @brief Copy one published area's listing counters under the slot lock.
  * @param area Execution-owned published area. @param total Usable capacity.
  * @param used Allocated/in-flight slots. @param priority Signed priority.
