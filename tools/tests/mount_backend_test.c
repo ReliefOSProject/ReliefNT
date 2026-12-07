@@ -211,6 +211,10 @@ static struct task *cgroup_tasks[2];
 struct kernel_spinlock scheduler_lock;
 /** @brief The synchronous VFS fixture has no elapsed CPU time or CPU owners. */
 void sched_cpu_accounting_sync_locked(void) { assert(scheduler_lock.state); }
+/** @brief Read the fixture clock while the cgroup code owns the scheduler lock. */
+uint64_t fair_now(void) { assert(scheduler_lock.state); return time_uptime_us(); }
+/** @brief Record a scheduler invalidation without sending an IPI in the fixture. */
+void sched_request_reschedule_all_online(void) { assert(scheduler_lock.state); }
 bool console_vga_text_mode;
 /** @brief Reject an unexpected blocked scheduler actor in the synchronous fixture.
  * @param task Unexpected waiter. */

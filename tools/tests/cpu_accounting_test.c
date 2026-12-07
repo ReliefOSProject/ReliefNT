@@ -17,6 +17,13 @@ bool smp_cpu_online(uint32_t cpu)
 { return cpu < fixture_cpu_count && (fixture_online_mask & (1ULL << cpu)); }
 uint64_t time_uptime_us(void) { return fixture_us; }
 uint64_t time_ticks(void) { return fixture_us / 10000; }
+int time_clock_get(int32_t clock, struct linux_timespec *value)
+{ (void)clock; (void)value; abort(); }
+bool kernel_signal_default_ignored(int signal_number)
+{ (void)signal_number; abort(); }
+void kernel_signal_timer_queue(struct task *task, bool process,
+                                struct kernel_sigqueue_entry *entry, uint64_t expirations)
+{ (void)task; (void)process; (void)entry; (void)expirations; abort(); }
 uint64_t paging_kernel_cr3(void) { return 0x1000; }
 void paging_load_cr3(uint64_t cr3) { assert(cr3 == 0x1000); }
 void kernel_spin_init(struct kernel_spinlock *lock) { lock->state = 0; }
@@ -28,6 +35,9 @@ void *kernel_malloc(size_t size) { return malloc(size); }
 void kernel_free(void *memory) { free(memory); }
 int kernel_signal_fatal_pending(const struct task *task)
 { (void)task; return 0; }
+int kernel_signal_enqueue(struct task *task, bool process, int signal_number,
+                          const struct linux_siginfo *info)
+{ (void)task; (void)process; (void)signal_number; (void)info; abort(); }
 void console_log(enum console_log_level level, const char *format, ...)
 { (void)level; (void)format; }
 

@@ -36,6 +36,7 @@ struct cgroup {
     uint64_t refs, live, charged, limit, peak, events, local_events;
     uint64_t cpu_user_usec, cpu_system_usec;
     uint64_t cpu_quota_usec, cpu_period_usec, cpu_window_usec, cpu_period_start_usec;
+    uint64_t cpu_previous_window_usec;
     uint64_t cpu_nr_periods, cpu_nr_throttled, cpu_throttled_usec, cpu_throttle_start_usec;
     uint64_t memory_max_bytes, memory_peak_bytes, memory_reserved_bytes;
     uint64_t memory_max_events, memory_oom_events;

@@ -26,7 +26,7 @@ uint32_t apic_test_read(uint32_t reg)
         uint64_t elapsed = fixture_us - armed_us;
         if (reversed_counter) return (uint32_t)(1000 + elapsed);
         uint64_t delta = elapsed * fixture_rate / 1000000;
-        return delta >= UINT32_MAX ? 0 : UINT32_MAX - (uint32_t)delta;
+        return delta >= programmed_count ? 0 : (uint32_t)(programmed_count - delta);
     }
     return 0;
 }
@@ -146,11 +146,27 @@ static void test_single_pm_wrap_pause(void)
         assert_periodic(1000000);
     }
 }
+
+static void test_advance_one_interrupt(void)
+{
+    reset();
+    apic_timer_init(0x40, 250, 1000000);
+    const uint32_t periodic = programmed_count;
+    apic_timer_advance(1000);
+    assert(programmed_lvt == 0x40u && programmed_count == (periodic + 3) / 4);
+    const uint32_t early = programmed_count;
+    apic_timer_advance(2000);
+    assert(programmed_count == early);
+    apic_timer_complete();
+    assert_periodic(periodic);
+}
+
 int main(void)
 {
     test_measured_period_and_wrap();
     test_bounded_failures();
     test_single_pm_wrap_pause();
+    test_advance_one_interrupt();
     puts("PASS APIC timer: physical PM clock, IRQ bursts, 24/32-bit wrap, bounded faults and fallback");
     return 0;
 }

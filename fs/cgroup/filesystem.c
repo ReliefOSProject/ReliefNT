@@ -8,7 +8,6 @@
 #include <reliefnt/pid_namespace.h>
 #include <reliefnt/sched.h>
 #include <reliefnt/text_stream.h>
-#include <reliefnt/time.h>
 #include <linux/errno.h>
 #include <linux/fcntl.h>
 #include <linux/statfs.h>
@@ -545,9 +544,10 @@ static int cgroup_read(void *context, const struct storage_node *node, uint64_t 
         text_string(&text, "nr_descendants "); text_unsigned(&text, g->descendants);
         text_string(&text, "\nnr_dying_descendants "); text_unsigned(&text, g->dying);
         text_string(&text, "\n"); break;
-    case CG_CPU_STAT:
+    case CG_CPU_STAT: {
         sched_cpu_accounting_sync_locked();
-        cgroup_cpu_period_sync_locked(g, time_uptime_us());
+        uint64_t now = fair_now();
+        cgroup_cpu_period_sync_locked(g, now);
         text_string(&text, "usage_usec ");
         text_unsigned(&text, g->cpu_system_usec > UINT64_MAX - g->cpu_user_usec ? UINT64_MAX :
                              g->cpu_user_usec + g->cpu_system_usec);
@@ -558,7 +558,6 @@ static int cgroup_read(void *context, const struct storage_node *node, uint64_t 
             text_string(&text, "nr_periods "); text_unsigned(&text, g->cpu_nr_periods);
             text_string(&text, "\nnr_throttled "); text_unsigned(&text, g->cpu_nr_throttled);
             uint64_t throttled = g->cpu_throttled_usec;
-            uint64_t now = time_uptime_us();
             if (g->cpu_throttled && now > g->cpu_throttle_start_usec) {
                 uint64_t active = now - g->cpu_throttle_start_usec;
                 throttled = active > UINT64_MAX - throttled ? UINT64_MAX : throttled + active;
@@ -567,6 +566,7 @@ static int cgroup_read(void *context, const struct storage_node *node, uint64_t 
             text_string(&text, "\n");
         }
         break;
+    }
     case CG_CPU_MAX:
         if (g->cpu_quota_usec == CGROUP_PIDS_UNLIMITED) text_string(&text, "max ");
         else { text_unsigned(&text, g->cpu_quota_usec); text_string(&text, " "); }
@@ -674,20 +674,21 @@ static int command_cpu_max(const char *text, size_t length, uint64_t *quota, uin
 {
     size_t split = 0;
     while (split < length && !command_space(text[split])) ++split;
-    if (!split || split == length) return -EINVAL;
+    if (!split) return -EINVAL;
     size_t second = split;
     while (second < length && command_space(text[second])) ++second;
     size_t end = second;
     while (end < length && !command_space(text[end])) ++end;
     size_t tail = end;
     while (tail < length && command_space(text[tail])) ++tail;
-    if (second == end || tail != length) return -EINVAL;
+    if (tail != length) return -EINVAL;
     int rc;
     if (split == 3 && !__builtin_memcmp(text, "max", 3)) *quota = CGROUP_PIDS_UNLIMITED;
     else {
         rc = command_u64(text, split, quota);
-        if (rc || *quota < 1000) return -EINVAL;
+        if (rc || *quota < 1000 || *quota > ((1ULL << 44) - 1) / 1000) return -EINVAL;
     }
+    if (split == length) return 0;
     rc = command_u64(text + second, end - second, period);
     if (rc || *period < 1000 || *period > 1000000) return -EINVAL;
     return 0;
@@ -715,7 +716,7 @@ static int cgroup_write_command(struct cgroup *g, enum cgroup_file file, const s
     int rc = 0;
     uint32_t value = 0;
     uint64_t limit = CGROUP_PIDS_UNLIMITED;
-    uint64_t quota = CGROUP_PIDS_UNLIMITED, period = 100000;
+    uint64_t quota = CGROUP_PIDS_UNLIMITED, period = g->cpu_period_usec;
     if (file == CG_SUBTREE) rc = command_subtree(text, count, &enable, &disable);
     else if (file == CG_PROCS) rc = command_number(text, count, INT32_MAX, &value);
     else if (file == CG_CPU_MAX) rc = command_cpu_max(text, count, &quota, &period);
@@ -732,17 +733,30 @@ static int cgroup_write_command(struct cgroup *g, enum cgroup_file file, const s
     uint32_t old_subtree_control = g->subtree_control;
     if (file == CG_SUBTREE && (enable || disable)) {
         const struct task *caller = sched_current_task();
+        if ((enable | disable) & CGROUP_CTL_CPU) sched_cpu_accounting_sync_locked();
         rc = cgroup_set_subtree_locked(g, enable, disable,
             caller ? caller->fsuid : 0, caller ? caller->fsgid : 0);
+        if (!rc && (old_subtree_control ^ g->subtree_control) & CGROUP_CTL_CPU)
+            sched_request_reschedule_all_online();
     }
     else if (file == CG_PROCS) rc = cgroup_move_locked(g, value, cred);
     else if (file == CG_PIDS_MAX) g->limit = limit;
     else if (file == CG_CPU_MAX) {
+        sched_cpu_accounting_sync_locked();
+        uint64_t now = fair_now();
+        cgroup_cpu_period_sync_locked(g, now);
+        if (g->cpu_throttled) {
+            uint64_t elapsed = now - g->cpu_throttle_start_usec;
+            g->cpu_throttled_usec = elapsed > UINT64_MAX - g->cpu_throttled_usec ?
+                UINT64_MAX : g->cpu_throttled_usec + elapsed;
+        }
         g->cpu_quota_usec = quota;
         g->cpu_period_usec = period;
         g->cpu_window_usec = 0;
-        g->cpu_period_start_usec = time_uptime_us();
+        g->cpu_previous_window_usec = 0;
+        g->cpu_period_start_usec = now;
         g->cpu_throttled = false;
+        sched_request_reschedule_all_online();
     }
     else if (file == CG_MEMORY_MAX) g->memory_max_bytes = limit;
     kernel_spin_unlock_irqrestore(&scheduler_lock, flags);

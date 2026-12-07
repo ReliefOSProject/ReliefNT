@@ -35,18 +35,27 @@ void cgroup2_task_exit(struct task *task) __attribute__((weak));
  * @param task Borrowed exited task whose wait is being consumed or is not waitable.
  * Caller holds scheduler_lock. An outstanding CPU reservation defers release. */
 void cgroup2_task_reap(struct task *task) __attribute__((weak));
-/** @brief Charge actual CPU ticks to a task's current group and all ancestors.
+/** @brief Charge measured CPU time to a task's current group and all ancestors.
  * @param task Borrowed CPU owner whose group pin survives through retirement.
- * @param ticks Newly settled user or kernel ticks, never an absolute counter.
+ * @param start Start of this reservation's newly settled interval in microseconds.
+ * @param end End of the interval in the same monotonic clock domain.
  * @param kernel True for system time, false for user time.
  * Caller holds scheduler_lock. Uses saturating microseconds without allocation,
  * additional locks, I/O or reference transfer. Unassigned tasks charge the root. */
-void cgroup2_account_cpu(const struct task *task, uint64_t ticks, bool kernel) __attribute__((weak));
-/** @brief Test whether cpu.max bandwidth permits a task to run.
- * @param task Borrowed task. Caller holds scheduler_lock.
- * @return True when this task and every controlled ancestor remain in quota.
+void cgroup2_account_cpu(const struct task *task, uint64_t start, uint64_t end,
+                         bool kernel) __attribute__((weak));
+/** @brief Sample applicable CPU bandwidth and the deadline of a throttled task.
+ * @param task Borrowed task under scheduler_lock. @param now Scheduler microseconds.
+ * @param running Optional vector of currently reserved CPUs, including this task
+ * when it is about to run, used to apportion a shared budget.
+ * @param count Number of entries in running, or zero for an admission-only sample.
+ * @param refill Optional output for the earliest refill needed by the runnable set.
+ * @return Available runtime in microseconds, with zero while throttled and
+ * UINT64_MAX for unlimited bandwidth.
  */
-bool cgroup2_cpu_allowed(const struct task *task) __attribute__((weak));
+uint64_t cgroup2_cpu_budget(const struct task *task, uint64_t now,
+                            struct task *const *running, uint32_t count,
+                            uint64_t *refill) __attribute__((weak));
 struct cgroup;
 /** @brief Admit one user page fault against memory.max and issue cgroup OOM kill.
  * @param task Faulting live task.

@@ -4,7 +4,7 @@
 
 static struct task *fair_task(struct eevdf_entity *entity);
 
-static bool fair_runnable(const struct task *task);
+static bool fair_runnable(const struct task *task, uint64_t now, uint64_t *refill);
 
 static uint32_t fair_count(uint32_t cpu);
 
@@ -57,15 +57,15 @@ static struct task *fair_task(struct eevdf_entity *entity)
 }
 
 /** @brief Admit runnable user tasks only after their launch has been published. */
-static bool fair_runnable(const struct task *task)
+static bool fair_runnable(const struct task *task, uint64_t now, uint64_t *refill)
 {
     return task->kind == TASK_KIND_USER &&
         !(task->flags & TASK_FLAG_LAUNCH_PREPARING) &&
         (task->state == TASK_READY || task->state == TASK_RUNNING) &&
-        (!cgroup2_cpu_allowed || cgroup2_cpu_allowed(task)) &&
         (!task->vfork_child || kernel_signal_fatal_pending(task)) &&
         (task->entry || (task->image && task->image_len) || (task->flags & TASK_FLAG_PENDING_LOAD)) &&
-        task->stack_top && sched_task_as(task)->cr3;
+        task->stack_top && sched_task_as(task)->cr3 &&
+        (!cgroup2_cpu_budget || cgroup2_cpu_budget(task, now, NULL, 0, refill));
 }
 
 void fair_account_cpu(uint32_t cpu, uint64_t now)
@@ -110,14 +110,14 @@ void fair_forget(struct task *task)
         if (fair_running[cpu] == task) fair_running[cpu] = NULL;
 }
 
-void fair_sync(void)
+void fair_sync(uint64_t *refill)
 {
     uint64_t now = fair_now();
     for (uint32_t cpu = 0; cpu < SMP_MAX_CPUS; ++cpu) fair_account_cpu(cpu, now);
     for (uint32_t i = 0; i < task_count; ++i) {
         struct task *task = tasks[i];
         struct eevdf_entity *e = &task->fair;
-        bool runnable = fair_runnable(task);
+        bool runnable = fair_runnable(task, now, refill);
         if (e->queued && !runnable) {
             if (task->state == TASK_EXITED) eevdf_dequeue(&fair_queues[e->cpu], e);
             else if (!e->delayed) eevdf_sleep(&fair_queues[e->cpu], e);
@@ -148,9 +148,9 @@ static struct task *fair_pick_cpu(uint32_t cpu)
     return task;
 }
 
-struct task *fair_select(uint32_t cpu)
+struct task *fair_select(uint32_t cpu, uint64_t *refill)
 {
-    fair_sync();
+    fair_sync(refill);
     struct task *task = fair_pick_cpu(cpu);
     if (task) return task;
     /* Idle CPUs pull runnable, unreserved work. Transfer bounded lag, not an

@@ -38,7 +38,14 @@ uint32_t smp_cpu_count(void) { return fixture_online_cpus; }
 bool smp_cpu_online(uint32_t cpu) { return cpu < fixture_online_cpus; }
 uint64_t paging_kernel_cr3(void) { return 0x1000; }
 void paging_load_cr3(uint64_t cr3) { assert(cr3 == 0x1000); }
-uint64_t time_uptime_us(void) { return fixture_uptime_us; }
+uint64_t time_uptime_us(void)
+{
+#ifdef RELIEFNT_FIXTURE_REAL_GROUPS
+    return fixture_uptime_us + scheduler_ticks * (1000000 / RELIEFNT_TICK_HZ);
+#else
+    return fixture_uptime_us;
+#endif
+}
 uint64_t time_uptime_ms(void) { return 0; }
 
 #ifndef PRESSURE_WAIT_FIXTURE
@@ -195,6 +202,8 @@ void pty_process_exit(uint32_t pid) { (void)pid; }
 #ifndef PRESSURE_REAL_SIGNAL
 void kernel_signal_flush(struct task *task, bool process, uint64_t mask)
 { (void)task; (void)process; (void)mask; }
+void kernel_signal_timer_release(struct kernel_sigqueue_entry *entry, bool discard)
+{ (void)discard; assert(!entry); }
 int kernel_signal_enqueue(struct task *task, bool process, int sig,
                           const struct linux_siginfo *info)
 { (void)task; (void)process; (void)sig; (void)info; return 0; }

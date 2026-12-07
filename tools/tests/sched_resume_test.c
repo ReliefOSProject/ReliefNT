@@ -27,6 +27,7 @@ void kernel_spin_unlock_irqrestore(struct kernel_spinlock *lock, uint64_t flags)
 { (void)lock; (void)flags; }
 void kernel_spin_init(struct kernel_spinlock *lock) { if (lock) lock->state = 0; }
 int kernel_signal_fatal_pending(const struct task *task) { (void)task; return 0; }
+void pid_namespace_put(struct pid_namespace *ns) { assert(!ns); }
 void *kernel_malloc(size_t size) { return malloc(size); }
 void kernel_free(void *memory) { free(memory); }
 void console_log(enum console_log_level level, const char *format, ...)

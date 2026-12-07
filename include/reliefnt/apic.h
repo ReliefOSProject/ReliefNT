@@ -39,6 +39,12 @@ void apic_enable_legacy_pic(void);
  * and scheduler initialization; APs call after the scheduler-start barrier.
  */
 void apic_timer_init(uint8_t vector, uint32_t hz, uint32_t fallback_count);
+/** @brief Advance the current CPU's next scheduler IRQ to a shorter deadline.
+ * @param usec Microseconds from now. Local interrupts must be disabled.
+ */
+void apic_timer_advance(uint64_t usec) __attribute__((weak));
+/** @brief Restore the local scheduler period after an advanced timer IRQ. */
+void apic_timer_complete(void) __attribute__((weak));
 void apic_eoi(void);
 void apic_send_init(uint32_t destination);
 void apic_send_startup(uint32_t destination, uint8_t vector);

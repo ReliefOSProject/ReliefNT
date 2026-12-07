@@ -8,7 +8,6 @@
 #include <reliefnt/proc_stats.h>
 #include <reliefnt/sched.h>
 #include <reliefnt/text_stream.h>
-#include <reliefnt/time.h>
 #include <linux/errno.h>
 #include <linux/signal.h>
 
@@ -195,7 +194,8 @@ int cgroup_set_subtree_locked(struct cgroup *g, uint32_t enable, uint32_t disabl
             child->cpu_quota_usec = CGROUP_PIDS_UNLIMITED;
             child->cpu_period_usec = 100000;
             child->cpu_window_usec = 0;
-            child->cpu_period_start_usec = time_uptime_us();
+            child->cpu_previous_window_usec = 0;
+            child->cpu_period_start_usec = fair_now();
             child->cpu_throttled = false;
             if (enable & CGROUP_CTL_CPU) {
                 child->pids_uid = uid;
@@ -227,42 +227,67 @@ int cgroup_set_subtree_locked(struct cgroup *g, uint32_t enable, uint32_t disabl
  */
 void cgroup_cpu_period_sync_locked(struct cgroup *g, uint64_t now)
 {
-    if (!g->cpu_period_start_usec) {
-        g->cpu_period_start_usec = now ? now : 1;
-        return;
-    }
+    if (g->cpu_quota_usec == CGROUP_PIDS_UNLIMITED) return;
     if (now < g->cpu_period_start_usec || now - g->cpu_period_start_usec < g->cpu_period_usec) return;
     uint64_t periods = (now - g->cpu_period_start_usec) / g->cpu_period_usec;
     uint64_t boundary = g->cpu_period_start_usec + periods * g->cpu_period_usec;
-    if (g->cpu_throttled && boundary > g->cpu_throttle_start_usec) {
-        uint64_t duration = boundary - g->cpu_throttle_start_usec;
+    if (g->cpu_throttled) {
+        uint64_t duration = g->cpu_period_start_usec + g->cpu_period_usec - g->cpu_throttle_start_usec;
         g->cpu_throttled_usec = duration > UINT64_MAX - g->cpu_throttled_usec ?
             UINT64_MAX : g->cpu_throttled_usec + duration;
     }
     g->cpu_nr_periods = periods > UINT64_MAX - g->cpu_nr_periods ?
         UINT64_MAX : g->cpu_nr_periods + periods;
+    uint64_t skipped = periods - 1;
+    uint64_t previous = skipped > g->cpu_window_usec / g->cpu_quota_usec ? 0 :
+        g->cpu_window_usec - skipped * g->cpu_quota_usec;
+    g->cpu_previous_window_usec = previous;
     g->cpu_period_start_usec = boundary;
-    g->cpu_window_usec = 0;
+    /* A delayed interrupt can leave a negative budget. Repay it out of the
+     * next grant so repeated late interrupts cannot increase bandwidth. */
+    g->cpu_window_usec = previous > g->cpu_quota_usec ? previous - g->cpu_quota_usec : 0;
     g->cpu_throttled = false;
 }
 
-/** @brief Enforce every enabled ancestor's cpu.max before a fair task runs. */
-bool cgroup2_cpu_allowed(const struct task *task)
+/** @brief Count currently reserved CPUs that can draw on this CPU bandwidth.
+ * @param group Controlled ancestor. @param running Current CPU owners.
+ * @param count Number of CPU slots. @return At least one, including the caller.
+ */
+static uint32_t cgroup_cpu_consumers(const struct cgroup *group, struct task *const *running,
+                                     uint32_t count)
 {
-    uint64_t now = time_uptime_us();
-    for (struct cgroup *g = task && task->cgroup ? task->cgroup : &cgroup_root; g; g = g->parent) {
-        if (!cgroup_cpu_enabled(g)) continue;
-        cgroup_cpu_period_sync_locked(g, now);
-        if (g->cpu_quota_usec == CGROUP_PIDS_UNLIMITED || g->cpu_window_usec < g->cpu_quota_usec)
-            continue;
-        if (!g->cpu_throttled) {
-            g->cpu_throttled = true;
-            g->cpu_throttle_start_usec = now;
-            if (g->cpu_nr_throttled != UINT64_MAX) ++g->cpu_nr_throttled;
+    uint32_t consumers = 0;
+    for (uint32_t cpu = 0; cpu < count; ++cpu) {
+        const struct task *task = running[cpu];
+        for (const struct cgroup *g = task ? task->cgroup : NULL; g; g = g->parent) {
+            if (g == group) { ++consumers; break; }
         }
-        return false;
     }
-    return true;
+    return consumers ? consumers : 1;
+}
+
+/** @copydoc cgroup2_cpu_budget */
+uint64_t cgroup2_cpu_budget(const struct task *task, uint64_t now,
+                            struct task *const *running, uint32_t count, uint64_t *refill)
+{
+    uint64_t budget = UINT64_MAX, deadline = 0;
+    for (struct cgroup *g = task && task->cgroup ? task->cgroup : &cgroup_root; g; g = g->parent) {
+        if (!cgroup_cpu_enabled(g) || g->cpu_quota_usec == CGROUP_PIDS_UNLIMITED) continue;
+        cgroup_cpu_period_sync_locked(g, now);
+        if (g->cpu_window_usec >= g->cpu_quota_usec) {
+            uint64_t next = g->cpu_period_start_usec + g->cpu_period_usec;
+            if (next > deadline) deadline = next;
+            budget = 0;
+        } else {
+            uint64_t available = g->cpu_quota_usec - g->cpu_window_usec;
+            available = (available - 1) / cgroup_cpu_consumers(g, running, count) + 1;
+            uint64_t until_refill = g->cpu_period_usec - (now - g->cpu_period_start_usec);
+            if (running && until_refill < available) available = until_refill;
+            if (available < budget) budget = available;
+        }
+    }
+    if (refill && deadline && deadline < *refill) *refill = deadline;
+    return budget;
 }
 
 /** @brief Test whether a task still belongs to a group's memory subtree. */
@@ -425,20 +450,51 @@ void cgroup2_fork_commit(struct task *child, const struct task *parent)
 }
 
 /** @copydoc cgroup2_account_cpu */
-void cgroup2_account_cpu(const struct task *task, uint64_t ticks, bool kernel)
+void cgroup2_account_cpu(const struct task *task, uint64_t start, uint64_t end, bool kernel)
 {
-    const uint64_t usec_per_tick = 1000000ULL / RELIEFNT_TICK_HZ;
-    uint64_t usec = ticks > UINT64_MAX / usec_per_tick ? UINT64_MAX : ticks * usec_per_tick;
-    uint64_t now = time_uptime_us();
+    uint64_t usec = end - start;
+    bool exhausted = false;
     for (struct cgroup *g = task->cgroup ? task->cgroup : &cgroup_root; g; g = g->parent) {
         uint64_t *counter = kernel ? &g->cpu_system_usec : &g->cpu_user_usec;
         *counter = usec > UINT64_MAX - *counter ? UINT64_MAX : *counter + usec;
-        if (cgroup_cpu_enabled(g)) {
-            cgroup_cpu_period_sync_locked(g, now);
-            g->cpu_window_usec = usec > UINT64_MAX - g->cpu_window_usec ?
-                UINT64_MAX : g->cpu_window_usec + usec;
+        if (!cgroup_cpu_enabled(g) || g->cpu_quota_usec == CGROUP_PIDS_UNLIMITED) continue;
+        uint64_t charge_start = start;
+        uint64_t boundary = g->cpu_period_start_usec + g->cpu_period_usec;
+        if (charge_start < boundary && end >= boundary) {
+            uint64_t from = charge_start > g->cpu_period_start_usec ? charge_start : g->cpu_period_start_usec;
+            uint64_t elapsed = boundary - from;
+            g->cpu_window_usec = elapsed > UINT64_MAX - g->cpu_window_usec ? UINT64_MAX :
+                g->cpu_window_usec + elapsed;
+            charge_start = boundary;
+        }
+        cgroup_cpu_period_sync_locked(g, end);
+        if (charge_start < g->cpu_period_start_usec) {
+            uint64_t previous_start = g->cpu_period_start_usec >= g->cpu_period_usec ?
+                g->cpu_period_start_usec - g->cpu_period_usec : 0;
+            uint64_t from = charge_start > previous_start ? charge_start : previous_start;
+            uint64_t elapsed = g->cpu_period_start_usec - from;
+            uint64_t before = g->cpu_previous_window_usec;
+            uint64_t after = elapsed > UINT64_MAX - before ? UINT64_MAX : before + elapsed;
+            g->cpu_previous_window_usec = after;
+            uint64_t floor = before > g->cpu_quota_usec ? before : g->cpu_quota_usec;
+            uint64_t overrun = after > floor ? after - floor : 0;
+            g->cpu_window_usec = overrun > UINT64_MAX - g->cpu_window_usec ? UINT64_MAX :
+                g->cpu_window_usec + overrun;
+        }
+        uint64_t from = charge_start > g->cpu_period_start_usec ? charge_start : g->cpu_period_start_usec;
+        if (from < end) {
+            uint64_t in_window = end - from;
+            g->cpu_window_usec = in_window > UINT64_MAX - g->cpu_window_usec ?
+                UINT64_MAX : g->cpu_window_usec + in_window;
+        }
+        if (g->cpu_window_usec >= g->cpu_quota_usec && !g->cpu_throttled) {
+            g->cpu_throttled = true;
+            g->cpu_throttle_start_usec = end;
+            if (g->cpu_nr_throttled != UINT64_MAX) ++g->cpu_nr_throttled;
+            exhausted = true;
         }
     }
+    if (exhausted) sched_request_reschedule_all_online();
 }
 
 /** @brief Separate live population from waitable and unretired CPU ownership. */
@@ -517,6 +573,7 @@ int cgroup_move_locked(struct cgroup *destination, uint32_t pid, const struct fs
     if (!moved) return -ESRCH;
     adjust_locked(old, ancestor, -moved, -moved);
     adjust_locked(destination, ancestor, moved, moved);
+    sched_request_reschedule_all_online();
     return 0;
 }
 

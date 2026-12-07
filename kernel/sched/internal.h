@@ -438,11 +438,13 @@ static inline void sched_oom_policy_inherit(struct task *child, const struct tas
 
 struct cpu_runtime_accounting {
     uint64_t last_tick;
+    uint64_t last_usec;
     uint64_t busy_ticks;
     uint64_t idle_ticks;
     uint64_t user_ticks, system_ticks;
     bool kernel_mode;
     bool started;
+    bool dispatching;
 };
 
 extern struct task **tasks;
@@ -539,9 +541,9 @@ void fair_stop_cpu(uint32_t cpu);
 
 void fair_forget(struct task *task);
 
-void fair_sync(void);
+void fair_sync(uint64_t *refill);
 
-struct task *fair_select(uint32_t cpu);
+struct task *fair_select(uint32_t cpu, uint64_t *refill);
 
 struct task_vma *sched_task_vma_at(struct task *task, uint32_t index);
 
@@ -621,6 +623,10 @@ void task_fair_reset(struct task *task);
 void task_zero(struct task *task);
 
 void cpu_accounting_settle(uint32_t cpu);
+/** @brief Account and arm the next CPU bandwidth check under scheduler_lock.
+ * @param cpu Current CPU. @return True if its task has bandwidth to run.
+ */
+bool cpu_accounting_user_return_locked(uint32_t cpu);
 
 /** @copydoc sched_cpu_accounting_sync_locked */
 void sched_cpu_accounting_sync_locked(void);

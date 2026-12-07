@@ -1,4 +1,5 @@
 #include "internal.h"
+#include <reliefnt/apic.h>
 #include <reliefnt/cgroup.h>
 #include <reliefnt/pid_namespace.h>
 #include <reliefnt/proc_stats.h>
@@ -16,11 +17,12 @@ static uint64_t cpu_accounting_add(uint64_t value, uint64_t delta)
     return delta > UINT64_MAX - value ? UINT64_MAX : value + delta;
 }
 
-/** @brief Settle elapsed ticks once to the reserved CPU owner and its cgroup.
+/** @brief Settle elapsed ticks and microseconds to the reserved CPU owner.
  * @param cpu Online CPU index below SMP_MAX_CPUS.
+ * @param now Current shared scheduler time in microseconds.
  * Caller holds scheduler_lock. Keeps billing blocked, ready and exited owners
- * until reservation retirement, with no allocation or reference transfer. */
-void cpu_accounting_settle(uint32_t cpu)
+ * until reservation retirement. No allocation or reference transfer. */
+static void cpu_accounting_settle_at(uint32_t cpu, uint64_t now)
 {
     if (!smp_cpu_online(cpu)) {
         cpu_accounting[cpu].started = false;
@@ -28,11 +30,14 @@ void cpu_accounting_settle(uint32_t cpu)
     }
     if (!cpu_accounting[cpu].started) {
         cpu_accounting[cpu].last_tick = scheduler_ticks;
+        cpu_accounting[cpu].last_usec = now;
         cpu_accounting[cpu].started = true;
         return;
     }
     uint64_t delta = scheduler_ticks - cpu_accounting[cpu].last_tick;
+    uint64_t start = cpu_accounting[cpu].last_usec;
     cpu_accounting[cpu].last_tick = scheduler_ticks;
+    cpu_accounting[cpu].last_usec = now;
     struct task *owner = current_task[cpu];
     /* BLOCKED/READY/EXITED can still own the live CPU until its syscall or
      * interrupt handoff retires the reservation. Bill that interval to the
@@ -40,8 +45,8 @@ void cpu_accounting_settle(uint32_t cpu)
     if (owner && owner->pid && owner->pid == current_pid[cpu] && owner->running_cpu == cpu) {
         cpu_accounting[cpu].busy_ticks = cpu_accounting_add(cpu_accounting[cpu].busy_ticks, delta);
         owner->cpu_ticks = cpu_accounting_add(owner->cpu_ticks, delta);
-        if (delta && cgroup2_account_cpu)
-            cgroup2_account_cpu(owner, delta, cpu_accounting[cpu].kernel_mode);
+        if (!cpu_accounting[cpu].dispatching && now > start && cgroup2_account_cpu)
+            cgroup2_account_cpu(owner, start, now, cpu_accounting[cpu].kernel_mode);
         if (cpu_accounting[cpu].kernel_mode) {
             cpu_accounting[cpu].system_ticks =
                 cpu_accounting_add(cpu_accounting[cpu].system_ticks, delta);
@@ -56,12 +61,45 @@ void cpu_accounting_settle(uint32_t cpu)
     }
 }
 
+/** @copydoc cpu_accounting_settle */
+void cpu_accounting_settle(uint32_t cpu)
+{
+    cpu_accounting_settle_at(cpu, cgroup2_account_cpu ? fair_now() : 0);
+}
+
 /** @copydoc sched_cpu_accounting_sync_locked */
 void sched_cpu_accounting_sync_locked(void)
 {
     uint32_t count = smp_cpu_count();
     if (count > SMP_MAX_CPUS) count = SMP_MAX_CPUS;
-    for (uint32_t cpu = 0; cpu < count; ++cpu) cpu_accounting_settle(cpu);
+    uint64_t now = cgroup2_account_cpu ? fair_now() : 0;
+    for (uint32_t cpu = 0; cpu < count; ++cpu) cpu_accounting_settle_at(cpu, now);
+}
+
+/** @copydoc cpu_accounting_user_return_locked */
+bool cpu_accounting_user_return_locked(uint32_t cpu)
+{
+    if (cgroup2_cpu_budget) {
+        struct task *task = current_task[cpu];
+        uint64_t now = fair_now();
+        uint64_t budget = cgroup2_cpu_budget(task, now, NULL, 0, NULL);
+        if (budget != UINT64_MAX) {
+            uint32_t cpus = smp_cpu_count();
+            if (cpus > SMP_MAX_CPUS) cpus = SMP_MAX_CPUS;
+            struct task *running[SMP_MAX_CPUS];
+            for (uint32_t i = 0; i < cpus; ++i) {
+                cpu_accounting_settle_at(i, now);
+                running[i] = smp_cpu_online(i) && (!cpu_accounting[i].dispatching || i == cpu) ?
+                    current_task[i] : NULL;
+            }
+            budget = cgroup2_cpu_budget(task, now, running, cpus, NULL);
+            if (!budget) return false;
+            if (apic_timer_advance) apic_timer_advance(budget);
+        }
+    }
+    cpu_accounting[cpu].dispatching = false;
+    cpu_accounting[cpu].kernel_mode = false;
+    return true;
 }
 
 /**
@@ -303,6 +341,30 @@ void sched_account_mode(bool kernel)
     cpu_accounting_settle(cpu);
     cpu_accounting[cpu].kernel_mode = kernel;
     kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+}
+
+/** @copydoc sched_account_schedule */
+void sched_account_schedule(void)
+{
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    uint32_t cpu = scheduler_cpu_index();
+    cpu_accounting_settle(cpu);
+    cpu_accounting[cpu].kernel_mode = true;
+    cpu_accounting[cpu].dispatching = true;
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+}
+
+/** @copydoc sched_account_user_return */
+bool sched_account_user_return(void)
+{
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    uint32_t cpu = scheduler_cpu_index();
+    cpu_accounting_settle(cpu);
+    bool allowed = cpu_accounting_user_return_locked(cpu);
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    return allowed;
 }
 /** @brief Snapshot actual user/system/idle scheduler ticks per CPU.
  * @param user User output. @param system Kernel output. @param idle Idle output.

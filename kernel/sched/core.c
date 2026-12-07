@@ -1,4 +1,7 @@
 #include <reliefnt/export.h>
+#include <reliefnt/apic.h>
+#include <reliefnt/cgroup.h>
+#include <reliefnt/user_namespace.h>
 #include "internal.h"
 
 static void sched_request_reschedule_cpu(uint32_t cpu);
@@ -255,7 +258,7 @@ void sched_set_running(uint32_t pid)
     }
     if (selected->fair.queued && selected->fair.cpu != cpu)
         eevdf_dequeue(&fair_queues[selected->fair.cpu], &selected->fair);
-    fair_sync();
+    fair_sync(NULL);
     fair_running[cpu] = selected;
     fair_started[cpu] = fair_now();
     if (made_ready) sched_request_reschedule_all_online();
@@ -472,6 +475,7 @@ bool sched_try_resume_current_user_frame(const struct trap_frame *frame)
 
     kernel_spin_lock_irqsave(&scheduler_lock, &flags);
     struct task *current = current_task[cpu];
+    cpu_accounting_settle(cpu);
     if (current && current->pid == current_pid[cpu] &&
         current->kind == TASK_KIND_USER && current->state == TASK_RUNNING &&
         current->running_cpu == cpu && !(current->flags & TASK_FLAG_PENDING_LOAD) &&
@@ -479,10 +483,9 @@ bool sched_try_resume_current_user_frame(const struct trap_frame *frame)
            __atomic_load_n(sched_task_process_pending(current), __ATOMIC_ACQUIRE)) &
           ~current->blocked_signals) &&
         !__atomic_load_n(&sched_resched_pending[cpu], __ATOMIC_ACQUIRE) &&
-        task_cpu_allowed(current, cpu) && task_frame_valid(current, frame)) {
+        task_cpu_allowed(current, cpu) && task_frame_valid(current, frame) &&
+        cpu_accounting_user_return_locked(cpu)) {
         current->frame = *frame;
-        cpu_accounting_settle(cpu);
-        cpu_accounting[cpu].kernel_mode = false;
         resume = true;
     }
     kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
@@ -534,8 +537,9 @@ struct task *sched_select_next_user(void)
     uint32_t cpu = scheduler_cpu_index();
     struct task *old = sched_find(current_pid[cpu]);
     fair_stop_cpu(cpu);
-    best = fair_select(cpu);
-    cpu_accounting_settle(cpu);
+    sched_cpu_accounting_sync_locked();
+    uint64_t refill = UINT64_MAX;
+    best = fair_select(cpu, &refill);
     if (best != old)
         ++proc_switches;
     cpu_accounting[cpu].kernel_mode = true;
@@ -559,6 +563,10 @@ struct task *sched_select_next_user(void)
         current_task[cpu] = best;
         fair_running[cpu] = best;
         fair_started[cpu] = fair_now();
+    }
+    if (refill != UINT64_MAX && apic_timer_advance) {
+        uint64_t now = fair_now();
+        apic_timer_advance(refill > now ? refill - now : 1);
     }
     __atomic_store_n(&sched_resched_pending[cpu], 0, __ATOMIC_RELEASE);
     kernel_spin_unlock_irqrestore(&scheduler_lock, flags);

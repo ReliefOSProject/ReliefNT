@@ -864,7 +864,7 @@ static struct task *wait_for_runnable_task(uint64_t *execution_flags)
 static struct task *userland_schedule_entry(struct trap_frame *frame, bool timer)
 {
     uint64_t execution_flags;
-    sched_account_mode(true);
+    sched_account_schedule();
     kernel_execution_lock_scoped_irqsave(&execution_flags, LOCK_SCOPE_SCHED);
     if (timer) sched_run_pressure_maintenance(frame);
     /* Pure-CPU user tasks reach this scheduler boundary from timer return. */
@@ -1014,7 +1014,11 @@ retry:
     /* Even the original task may have run elsewhere while this CPU idled.
      * Only its saved image is authoritative after ownership was released. */
     arch_fpu_restore(sched_task_fpu_state(next));
-    sched_account_mode(false);
+    if (!sched_account_user_return()) {
+        (void)sched_capture_current_user_frame(&next->frame);
+        frame = NULL;
+        goto retry;
+    }
     kernel_execution_unlock_irqrestore(execution_flags);
     return next;
 }
