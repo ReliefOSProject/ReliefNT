@@ -423,9 +423,7 @@ int main(void)
     assert(get(IPC_PRIVATE, 4096, 0600) == -LINUX_ENOMEM);
     shm_fail_heap = 1;
     assert(get(IPC_PRIVATE, 4096, 0600) == -LINUX_ENOMEM);
-    shm_fail_heap = -1; shm_fail_page = 1;
-    assert(get(IPC_PRIVATE, 8192, 0600) == -LINUX_ENOMEM);
-    shm_fail_page = -1;
+    shm_fail_heap = -1;
     assert(live_pages() == empty && !shm_heap_live && !initial_shared_memory.ids.count);
     int id = (int)get(0x1123, 3 * 4096 - 1, IPC_CREAT | 0600);
     assert(id >= 0 && get(0x1123, 0, 0) == id);
@@ -442,6 +440,13 @@ int main(void)
     shm_fail_heap = -1;
     long base = attach(id, 0, 0);
     assert(base > 0 && !ctl(id, IPC_STAT, &stat) && stat.shm_nattch == 1);
+    struct shm_info initial_info;
+    assert(ctl(0, SHM_INFO, &initial_info) >= 0 && !initial_info.shm_rss && initial_info.shm_tot == 3);
+    assert(!address_space_user_page_phys(sched_task_as(parent), base));
+    shm_fail_page = 0;
+    assert(!syscall_handle_task_page_fault(parent, base, 6));
+    shm_fail_page = -1;
+    assert(syscall_handle_task_page_fault(parent, base, 6));
     uint64_t backing = address_space_user_page_phys(sched_task_as(parent), base);
     assert(backing && address_space_user_page_writable(sched_task_as(parent), base));
     for (unsigned i = 0; i < 4096; ++i) assert(!((uint8_t *)mm_phys_to_virt(backing))[i]);
@@ -550,6 +555,7 @@ int main(void)
     assert(!detach(readonly));
     assert(!syscall_mm_mprotect(base + 4096, 4096, LINUX_PROT_NONE));
     assert(!ctl(id, IPC_STAT, &stat) && stat.shm_nattch == 3);
+    assert(syscall_handle_task_page_fault(parent, base + 8192, 6));
     uint64_t right_backing = address_space_user_page_phys(sched_task_as(parent), base + 8192);
     assert(right_backing && right_backing != backing);
     *(uint8_t *)mm_phys_to_virt(right_backing) = 0x85;
@@ -617,6 +623,7 @@ int main(void)
     id = (int)get(IPC_PRIVATE, 4096, 0600);
     base = attach(id, crossing, 0);
     assert(base == (long)crossing);
+    assert(syscall_handle_task_page_fault(parent, base, 6));
     backing = address_space_user_page_phys(sched_task_as(parent), base);
     *(uint8_t *)mm_phys_to_virt(backing) = 0x77;
     replacement = (int)get(IPC_PRIVATE, 8192, 0600);
@@ -744,6 +751,7 @@ int main(void)
     id = (int)get(IPC_PRIVATE, 4096, 0600);
     base = attach(id, 0, 0);
     assert(base > 0 && !ctl(id, IPC_RMID, NULL));
+    assert(syscall_handle_task_page_fault(parent, base, 6));
     /* Real CLONE_VM promotion retains the initial stack, even when a peer
      * receives a different supplied thread stack. */
     uint64_t stack_top = RELIEFNT_USER_TOP - 4096;

@@ -137,6 +137,7 @@ int swap_shmem_drain(struct swap_area *area)
 
 static struct shmem_page *lookup_page(const struct task_vma *vma, uint64_t page)
 {
+    if (vma->flags & TASK_VMA_FLAG_SYSV_SHM) return sysv_shm_backing_page(vma, page);
     if ((vma->flags & TASK_VMA_FLAG_FILE) && (vma->file_node.flags & STORAGE_NODE_FLAG_TMPFS) &&
         storage_tmpfs_shmem_page)
         return storage_tmpfs_shmem_page(&vma->file_node, vma->file_offset + page - vma->start);

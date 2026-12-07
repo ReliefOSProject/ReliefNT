@@ -16,10 +16,12 @@ ReliefOS new installations may separately opt in to creating a swap file;
 that installer option defaults to off.
 
 Under memory pressure, reclaim can swap eligible exclusive private anonymous
-pages, including private COW copies, and pages belonging to tmpfs and memfd
-inodes. A tmpfs page has one backing slot across all its mappings. Reads,
-writes, and faults recover the same bytes. ``swapoff`` also restores inode
-pages with no active mappings. Device, locked, and pinned pages stay resident.
+pages, including private COW copies. It also swaps eligible tmpfs, memfd, and SysV shared memory pages. Each shared page has one
+backing slot across its mappings. Reads, writes, and faults recover the same
+bytes. ``swapoff`` restores shared pages with no active mappings. Device,
+locked, and pinned pages stay resident. SysV ``SHM_INFO`` reports resident
+and swapped pages separately.
+
 Clean, reloadable disk-file cache pages can be discarded, and dirty pages
 become eligible after writeback. If reclaim cannot free enough memory, OOM
 selection can signal an eligible process and wait for its resources to retire.

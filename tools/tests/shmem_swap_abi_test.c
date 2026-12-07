@@ -7,6 +7,7 @@
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
+#include <sys/shm.h>
 #include <sys/stat.h>
 #include <sys/swap.h>
 #include <sys/syscall.h>
@@ -67,6 +68,12 @@ int main(void)
     int memfd = memfd_create("swap-abi", MFD_CLOEXEC);
     int unmapped = memfd_create("swapoff-abi", MFD_CLOEXEC);
     uint64_t *backing = new_mapping(unmapped, test_size);
+#ifdef TEST_SYSV_SHM_SWAP
+    int segment = shmget(IPC_PRIVATE, test_size, IPC_CREAT | 0600);
+    assert(segment >= 0);
+    uint64_t *extra = shmat(segment, NULL, 0);
+    assert(extra != (void *)-1);
+#endif
     uint64_t *disk_map = new_mapping(file, test_size);
     uint64_t *anon_file_map = new_mapping(memfd, test_size);
     assert(unlink("/run/shmem/data") == 0);
@@ -75,6 +82,9 @@ int main(void)
         disk_map[i * stride] = pattern(i);
         anon_file_map[i * stride] = pattern(test_pages + i);
         backing[i * stride] = pattern(2 * test_pages + i);
+#ifdef TEST_SYSV_SHM_SWAP
+        extra[i * stride] = pattern(3 * test_pages + i);
+#endif
     }
     assert(munmap(backing, test_size) == 0);
     assert(mlock(anon_file_map, page_size) == 0);
@@ -90,8 +100,14 @@ int main(void)
         for (unsigned i = 0; i < test_pages; ++i) {
             assert(disk_map[i * stride] == pattern(i));
             assert(anon_file_map[i * stride] == pattern(test_pages + i));
+#ifdef TEST_SYSV_SHM_SWAP
+            assert(extra[i * stride] == pattern(3 * test_pages + i));
+#endif
         }
         anon_file_map[17 * stride] = 47;
+#ifdef TEST_SYSV_SHM_SWAP
+        extra[37 * stride] = 51;
+#endif
         _exit(0);
     }
     char byte;
@@ -99,7 +115,7 @@ int main(void)
     struct sysinfo status;
     assert(sysinfo(&status) == 0);
     uint64_t initial_swap = (uint64_t)status.freeswap * status.mem_unit;
-    size_t pressure_size = (size_t)status.freeram * status.mem_unit + 12 * 1024 * 1024;
+    size_t pressure_size = (size_t)status.freeram * status.mem_unit + 20 * 1024 * 1024;
     pressure_size &= ~(size_t)(page_size - 1);
     assert(pressure_size < 180 * 1024 * 1024);
     int filler = memfd_create("pressure", MFD_CLOEXEC);
@@ -110,6 +126,17 @@ int main(void)
     unsigned swapped = count_nonresident(disk_map, 0) + count_nonresident(anon_file_map, 1);
     dprintf(STDOUT_FILENO, "%u tmpfs and memfd pages became nonresident\n", swapped);
     assert(swapped > 0);
+#ifdef TEST_SYSV_SHM_SWAP
+    unsigned nonresident = count_nonresident(extra, 0);
+    dprintf(STDOUT_FILENO, "%u SysV SHM pages became nonresident\n", nonresident);
+    assert(nonresident > 0);
+#endif
+#ifdef TEST_SYSV_SHM_SWAP
+    struct shm_info info;
+    assert(shmctl(0, SHM_INFO, (struct shmid_ds *)&info) >= 0 && info.shm_tot == test_pages);
+    assert(info.shm_swp >= nonresident && info.shm_rss + info.shm_swp == test_pages);
+    assert(shmctl(segment, IPC_RMID, NULL) == 0);
+#endif
     assert(munmap((void *)pressure, pressure_size) == 0 && close(filler) == 0);
 
     assert(write(wake[1], "x", 1) == 1);
@@ -118,9 +145,15 @@ int main(void)
         assert(pread(file, &value, sizeof(value), i * page_size) == sizeof(value));
         assert(value == pattern(i));
     }
-    int exit_status;
-    assert(waitpid(child, &exit_status, 0) == child && WIFEXITED(exit_status) && WEXITSTATUS(exit_status) == 0);
+    int exit_status = 0;
+    assert(waitpid(child, &exit_status, 0) == child);
+    if (!WIFEXITED(exit_status) || WEXITSTATUS(exit_status) != 0)
+        dprintf(STDERR_FILENO, "alias reader exited with wait status %#x\n", exit_status);
+    assert(WIFEXITED(exit_status) && WEXITSTATUS(exit_status) == 0);
     assert(anon_file_map[17 * stride] == 47);
+#ifdef TEST_SYSV_SHM_SWAP
+    assert(extra[37 * stride] == 51);
+#endif
     assert(ftruncate(file, test_size - page_size + 1) == 0);
     assert(ftruncate(file, test_size) == 0);
     uint64_t tail;
@@ -136,6 +169,11 @@ int main(void)
         assert(value == pattern(2 * test_pages + i));
     }
     assert(anon_file_map[31 * stride] == pattern(test_pages + 31));
+#ifdef TEST_SYSV_SHM_SWAP
+    assert(shmdt(extra) == 0);
+    assert(shmctl(0, SHM_INFO, (struct shmid_ds *)&info) >= 0 && !info.used_ids);
+    dprintf(STDOUT_FILENO, "PASS Linux SysV shared memory swap and IPC_RMID lifetime\n");
+#endif
     dprintf(STDOUT_FILENO, "PASS Linux tmpfs and memfd swap, aliases, locked page and truncate\n");
     reboot(RB_POWER_OFF);
     return 0;

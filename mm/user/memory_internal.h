@@ -587,6 +587,6 @@ int64_t syscall_mm_madvise(uint64_t addr, uint64_t len, uint64_t advice);
  */
 int64_t syscall_mm_map_sysv_shm(struct task *task, uint64_t address, uint64_t length,
     uint32_t prot, uint32_t max_prot, bool remap,
-    struct sysv_shm_attachment *attachment, const uint64_t *pages);
+    struct sysv_shm_attachment *attachment, struct shmem_page *const *pages);
 
 #endif

@@ -1098,13 +1098,14 @@ static void test_failed_sysv_reservation_revision(void)
     struct address_space *as = sched_task_as(current);
     assert(!mm_context_ensure(as));
     const uint64_t address = 0x4000000000ULL;
-    uint64_t page = mm_alloc_page();
+    struct shmem_page backing = {.physical = mm_alloc_page()};
+    struct shmem_page *pages[] = {&backing};
     uint64_t rev = mm_context_vma_revision(as);
     unsigned before = as->user_page_count;
     struct sysv_shm_attachment *attachment = (struct sysv_shm_attachment *)(uintptr_t)1;
     fail_page = true;
     int64_t ret = syscall_mm_map_sysv_shm(current, address, 4096, 3, 3, false,
-                                          attachment, &page);
+                                          attachment, pages);
     fail_page = false;
     fprintf(stderr, "failed SysV preparation: result=%lld revision_delta=%llu leaves=%u\n",
             (long long)ret, (unsigned long long)(mm_context_vma_revision(as) - rev),
@@ -1114,11 +1115,11 @@ static void test_failed_sysv_reservation_revision(void)
     assert(!address_space_user_page_phys(as, address));
     assert(mm_context_vma_revision(as) == rev);
     assert(syscall_mm_map_sysv_shm(current, address, 4096, 3, 3, false,
-                                   attachment, &page) == (int64_t)address);
+                                   attachment, pages) == (int64_t)address);
     assert(mm_context_vma_revision(as) > rev);
-    assert(address_space_user_page_phys(as, address) == page);
+    assert(address_space_user_page_phys(as, address) == backing.physical);
     assert(!syscall_mm_munmap(address, 4096));
-    mm_free_page(page);
+    mm_free_page(backing.physical);
     teardown();
     puts("PASS failed SysV reservation preserves revision; publication invalidates");
 }

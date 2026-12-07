@@ -21,9 +21,11 @@ static int mm_lock_population_error(int error)
  */
 static int mm_lock_prepare_swap(struct task *task, uint64_t page)
 {
-    if (paging_user_entry_kind(sched_task_as(task), page) != PAGING_USER_ENTRY_SWAP) return 0;
+    enum paging_user_entry_kind kind = paging_user_entry_kind(sched_task_as(task), page);
+    if (kind != PAGING_USER_ENTRY_SWAP && kind != PAGING_USER_ENTRY_EMPTY) return 0;
     int ret = swap_resolve_fault(task, page, 4u);
-    return ret > 0 ? 0 : ret ? ret : -RELIEFOS_EIO;
+    if (kind == PAGING_USER_ENTRY_SWAP && !ret) return -RELIEFOS_EIO;
+    return ret < 0 ? ret : 0;
 }
 
 /** @brief Fault pages and inspect VMA slots in bounded transactions.

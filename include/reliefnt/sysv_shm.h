@@ -5,6 +5,7 @@
 struct task;
 struct task_vma;
 struct sysv_shm_attachment;
+struct shmem_page;
 
 /** @brief Execute a native shared-memory syscall under execution ownership.
  * @param number Native syscall number. @param a0 First raw argument.
@@ -41,15 +42,17 @@ int sysv_shm_fault_page(struct task *task, struct task_vma *vma, uint64_t page);
  * @return True when the backing page exists; does not create or pin a PTE.
  */
 bool sysv_shm_page_resident(struct task_vma *vma, uint64_t page);
+struct shmem_page *sysv_shm_backing_page(const struct task_vma *vma, uint64_t page);
+int sysv_shm_populate_locked(struct sysv_shm_attachment *attachment) __attribute__((weak));
 /** @brief Map retained shared pages through the existing VMA/page-table manager.
  * @param task Current user task. @param address Exact address, or zero for allocation.
  * @param length Page-rounded nonzero bytes. @param prot Initial Linux protection.
  * @param max_prot Maximum protection. @param remap Replace exact existing ranges.
  * @param attachment Prepared identity, published only on success; borrowed here.
- * @param pages Registry-owned page vector. Every mapped PTE acquires its own reference.
+ * @param pages Registry-owned sparse page vector. Each resident PTE acquires its own reference.
  * @return User address or negative errno. Failure releases all acquired PTE references.
  */
 int64_t syscall_mm_map_sysv_shm(struct task *task, uint64_t address, uint64_t length,
     uint32_t prot, uint32_t max_prot, bool remap,
-    struct sysv_shm_attachment *attachment, const uint64_t *pages);
+    struct sysv_shm_attachment *attachment, struct shmem_page *const *pages);
 #endif

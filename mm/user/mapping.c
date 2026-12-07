@@ -1,4 +1,5 @@
 #include "memory_internal.h"
+#include <reliefnt/shmem_page.h>
 
 /**
  * Task mmap top.
@@ -965,7 +966,7 @@ int64_t syscall_mm_mremap(uint64_t old_addr, uint64_t old_len, uint64_t new_len,
  */
 int64_t syscall_mm_map_sysv_shm(struct task *task, uint64_t address, uint64_t length,
     uint32_t prot, uint32_t max_prot, bool remap,
-    struct sysv_shm_attachment *attachment, const uint64_t *pages)
+    struct sysv_shm_attachment *attachment, struct shmem_page *const *pages)
 {
     if (!task || task != sched_current_task() || task->kind != TASK_KIND_USER ||
         !length || (length & (PAGE_SIZE - 1)) || !attachment || !pages)
@@ -981,6 +982,11 @@ int64_t syscall_mm_map_sysv_shm(struct task *task, uint64_t address, uint64_t le
     if (!task_address_space_can_map(task, start, end, 0)) return -RELIEFOS_ENOMEM;
     uint32_t vma_flags = TASK_VMA_FLAG_SHARED | TASK_VMA_FLAG_SYSV_SHM;
     if (task_future_lock_mapping(task, start, end, &vma_flags) < 0) return -RELIEFOS_EAGAIN;
+    if ((vma_flags & (TASK_VMA_FLAG_LOCKED | TASK_VMA_FLAG_LOCKONFAULT)) == TASK_VMA_FLAG_LOCKED &&
+        sysv_shm_populate_locked) {
+        int result = sysv_shm_populate_locked(attachment);
+        if (result) return result;
+    }
     /* Reserve the metadata slot by index; SHM_REMAP may grow vma_extra. */
     uint32_t slot_index;
     if (task_vma_free_slot_index(task, &slot_index) < 0) return -RELIEFOS_ENOMEM;
@@ -1010,7 +1016,9 @@ int64_t syscall_mm_map_sysv_shm(struct task *task, uint64_t address, uint64_t le
     if (!(prot & LINUX_PROT_EXEC)) page_flags |= RELIEFNT_PAGE_NOEXEC;
     uint64_t mapped = 0;
     for (; mapped < length; mapped += PAGE_SIZE) {
-        uint64_t physical = pages[mapped / PAGE_SIZE];
+        struct shmem_page *page = pages[mapped / PAGE_SIZE];
+        uint64_t physical = page ? page->physical : 0;
+        if (!physical) continue;
         mm_retain_page(physical);
         if (!address_space_map_user_page(sched_task_as(task), start + mapped,
                                          physical, page_flags)) {
