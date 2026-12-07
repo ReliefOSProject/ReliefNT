@@ -11,6 +11,7 @@
 #include <reliefnt/types.h>
 #include <reliefnt/eevdf.h>
 #include <reliefnt/pid_namespace.h>
+#include <reliefnt/ipc_namespace.h>
 #include <reliefnt/heap.h>
 #include <reliefos/auth_abi.h>
 #include <reliefnt/elf.h>
@@ -531,6 +532,8 @@ struct task {
     struct uts_namespace *uts_ns;
     /* Owned network scope, retained independently by each created socket. */
     struct net_namespace *net_ns;
+    /* Owned IPC scope until namespace replacement or resource release. */
+    struct ipc_namespace *ipc_ns;
     /* Active PID namespace and namespace selected for future children. */
     struct pid_namespace *pid_ns;
     struct pid_namespace *pid_ns_for_children;

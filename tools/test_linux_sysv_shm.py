@@ -19,7 +19,8 @@ with tempfile.TemporaryDirectory(prefix="reliefos-sysv-shm-") as directory:
                     "-fno-sanitize-recover=all", "-ffunction-sections", "-fdata-sections",
                     "-Wl,--gc-sections", "-fno-pie", "-no-pie", *COMMON,
                     "tools/tests/sysv_shm_test.c", "kernel/device/mapping.c", "fs/security/access.c",
-                    "fs/vfs/lookup_cache.c", "-o", output], cwd=ROOT, check=True)
+                    "fs/vfs/lookup_cache.c", "kernel/sched/pid_namespace.c", "-o", output],
+                   cwd=ROOT, check=True)
     subprocess.run([output], cwd=ROOT, check=True, timeout=20)
     layouts = []
     for name, includes in [('target', COMMON), ('reference', ['-I' + str(FIXTURE), *COMMON])]:

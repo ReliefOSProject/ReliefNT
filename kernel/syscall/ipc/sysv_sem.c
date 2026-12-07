@@ -13,8 +13,8 @@
 #include <linux/capability.h>
 #include <linux/errno.h>
 #include "sysv_permissions.h"
+#include "sysv_ids.h"
 
-#define SEM_ID_SLOTS 32768u
 #define SEM_FAST_IO 256u
 
 struct sysv_sem_wait_list { struct task_sysv_sem_state *first, *last; };
@@ -42,9 +42,12 @@ struct sysv_sem_array {
     struct sysv_sem_wait_list alter, constant;
     struct sysv_sem_value values[];
 };
-static struct sysv_sem_array *sem_ids[SEM_ID_SLOTS];
-static uint32_t sem_count, sem_used, sem_cursor, sem_sequence;
-static int32_t sem_last_index = -1;
+static struct sysv_sem_state initial_semaphores;
+
+static struct sysv_sem_state *sem_state(const struct task *task)
+{
+    return task->ipc_ns ? task->ipc_ns->semaphores : &initial_semaphores;
+}
 
 /** @brief Read realtime seconds for ctime/otime. */
 static int64_t sem_wall_time(void)
@@ -114,7 +117,7 @@ static int sem_prepare_output(struct task *task, uint64_t pointer, uint64_t leng
 #endif
 
 /** @brief Apply ipcperms using effective UID, fsgid and supplementary groups.
- * The CAP_IPC_OWNER override is checked in the initial user namespace.
+ * The override is checked in the IPC namespace's owning user namespace.
  */
 static bool sem_permitted(const struct task *task, const struct sysv_sem_array *a, uint32_t flags)
 {
@@ -125,14 +128,16 @@ static bool sem_permitted(const struct task *task, const struct sysv_sem_array *
         if (task->groups->ids[i] == p->gid || task->groups->ids[i] == p->cgid) group = true;
     if (task->euid == p->uid || task->euid == p->cuid) mode >>= 6;
     else if (group) mode >>= 3;
-    return !(requested & ~mode) || (task_initial_capabilities(task) & (1ULL << CAP_IPC_OWNER));
+    return !(requested & ~mode) ||
+        task_ns_capable(task, ipc_namespace_owner(task->ipc_ns), CAP_IPC_OWNER);
 }
 
 /** @brief Look up a native ID, optionally ignoring its generation for SEM_STAT. */
-static struct sysv_sem_array *sem_find(int32_t id, bool generation)
+static struct sysv_sem_array *sem_find(const struct sysv_sem_state *state, int32_t id,
+                                      bool generation)
 {
-    if (id < 0) return NULL;
-    struct sysv_sem_array *a = sem_ids[(uint32_t)id & (SEM_ID_SLOTS - 1)];
+    if (id < 0 || (!generation && (uint32_t)id >= IPC_ID_SLOTS)) return NULL;
+    struct sysv_sem_array *a = ipc_id_get(&state->ids, (uint32_t)id & IPC_ID_MASK);
     return a && (!generation || a->id == id) ? a : NULL;
 }
 
@@ -342,7 +347,7 @@ static struct sysv_sem_undo *sem_get_undo(struct task *task, int32_t id, int *er
         }
         link = &u->task_next;
     }
-    struct sysv_sem_array *a = sem_find(id, true);
+    struct sysv_sem_array *a = sem_find(sem_state(task), id, true);
     if (!a) { *error = -LINUX_EINVAL; return NULL; }
     size_t bytes = sizeof(*u) + a->stat.sem_nsems * sizeof(u->adjustments[0]);
     u = kernel_malloc(bytes);
@@ -404,11 +409,13 @@ void task_sysv_sem_exit(struct task *task)
 /** @brief Create a zero-valued semaphore array or find an existing key. */
 static int64_t sem_get(struct task *task, int32_t key, int32_t nsems, uint32_t flags)
 {
+    struct sysv_sem_state *state = sem_state(task);
     if (nsems < 0 || nsems > LINUX_SEMMSL) return -LINUX_EINVAL;
     if (key) {
-        for (uint32_t i = 0; i < SEM_ID_SLOTS; ++i) {
-            struct sysv_sem_array *a = sem_ids[i];
-            if (!a || a->stat.sem_perm.key != key) continue;
+        uint32_t cursor = 0;
+        struct sysv_sem_array *a;
+        while ((a = ipc_id_next(&state->ids, &cursor))) {
+            if (a->stat.sem_perm.key != key) continue;
             if ((flags & (LINUX_IPC_CREAT | LINUX_IPC_EXCL)) ==
                 (LINUX_IPC_CREAT | LINUX_IPC_EXCL)) return -LINUX_EEXIST;
             if ((uint64_t)nsems > a->stat.sem_nsems) return -LINUX_EINVAL;
@@ -417,25 +424,23 @@ static int64_t sem_get(struct task *task, int32_t key, int32_t nsems, uint32_t f
         if (!(flags & LINUX_IPC_CREAT)) return -LINUX_ENOENT;
     }
     if (!nsems) return -LINUX_EINVAL;
-    if (sem_used + (uint32_t)nsems > LINUX_SEMMNS) return -LINUX_ENOSPC;
+    if (state->semaphores + (uint32_t)nsems > LINUX_SEMMNS ||
+        state->ids.count >= LINUX_SEMMNI) return -LINUX_ENOSPC;
     size_t bytes = sizeof(struct sysv_sem_array) + nsems * sizeof(struct sysv_sem_value);
     struct sysv_sem_array *a = kernel_malloc(bytes);
     if (!a) return -LINUX_ENOMEM;
-    if (sem_count >= LINUX_SEMMNI) { kernel_free(a); return -LINUX_ENOSPC; }
     __builtin_memset(a, 0, bytes);
-    uint32_t limit = sem_count * 3 / 2;
-    if (limit < 64) limit = 64;
-    if (limit > SEM_ID_SLOTS) limit = SEM_ID_SLOTS;
-    uint32_t index = sem_cursor < limit ? sem_cursor : 0;
-    while (sem_ids[index]) if (++index == limit) index = 0;
-    sem_cursor = index + 1;
-    if ((int32_t)index <= sem_last_index && ++sem_sequence >= (INT32_MAX >> 15)) sem_sequence = 0;
-    sem_last_index = index;
-    a->id = (int32_t)((sem_sequence << 15) | index); a->references = 1;
+    int32_t id = ipc_id_add(&state->ids, a);
+    if (id < 0) {
+        kernel_free(a);
+        return id;
+    }
+    a->id = id;
+    a->references = 1;
     a->stat.sem_perm = (struct linux_ipc64_perm){.key = key, .uid = task->euid, .cuid = task->euid,
-        .gid = task->egid, .cgid = task->egid, .mode = flags & 0777, .seq = sem_sequence};
+        .gid = task->egid, .cgid = task->egid, .mode = flags & 0777, .seq = state->ids.sequence};
     a->stat.sem_ctime = sem_wall_time(); a->stat.sem_nsems = nsems;
-    sem_ids[index] = a; ++sem_count; sem_used += nsems;
+    state->semaphores += nsems;
     return a->id;
 }
 
@@ -515,7 +520,7 @@ static int64_t sem_operate(struct task *task, uint32_t number, int32_t id,
         w->alter |= w->ops[i].sem_op != 0;
     }
     if (undo) { w->undo = sem_get_undo(task, id, &result); if (!w->undo) goto finish; }
-    struct sysv_sem_array *a = sem_find(id, true);
+    struct sysv_sem_array *a = sem_find(sem_state(task), id, true);
     if (!a) { result = -LINUX_EINVAL; goto finish; }
     if (max >= a->stat.sem_nsems) { result = -LINUX_EFBIG; goto finish; }
     if (!sem_permitted(task, a, w->alter ? 0222 : 0444)) { result = -LINUX_EACCES; goto finish; }
@@ -543,7 +548,7 @@ finish:
 }
 
 /** @brief Remove the ID, invalidate undo entries, and complete all old waiters with EIDRM. */
-static void sem_remove(struct sysv_sem_array *a)
+static void sem_remove(struct sysv_sem_state *state, struct sysv_sem_array *a)
 {
     a->removed = true;
     while (a->constant.first) sem_complete(a->constant.first, -LINUX_EIDRM);
@@ -553,9 +558,16 @@ static void sem_remove(struct sysv_sem_array *a)
         while (a->values[i].alter.first) sem_complete(a->values[i].alter.first, -LINUX_EIDRM);
     }
     while (a->undos) sem_remove_undo(a->undos);
-    sem_ids[(uint32_t)a->id & (SEM_ID_SLOTS - 1)] = NULL;
-    --sem_count; sem_used -= a->stat.sem_nsems;
+    ipc_id_remove(&state->ids, (uint32_t)a->id & IPC_ID_MASK);
+    state->semaphores -= a->stat.sem_nsems;
     sem_put(a);
+}
+
+void sysv_sem_namespace_clear(struct sysv_sem_state *state)
+{
+    uint32_t cursor = 0;
+    struct sysv_sem_array *a;
+    while ((a = ipc_id_next(&state->ids, &cursor))) sem_remove(state, a);
 }
 
 /** @brief Count only the first unsatisfied operation in each waiting vector. */
@@ -610,15 +622,16 @@ out:
  */
 static int64_t sem_control(struct task *task, int32_t id, int32_t index, int32_t cmd, uint64_t arg)
 {
+    struct sysv_sem_state *state = sem_state(task);
     if (id < 0) return -LINUX_EINVAL;
     if (cmd == LINUX_IPC_INFO || cmd == LINUX_SEM_INFO) {
         struct linux_seminfo info = {.semmap = LINUX_SEMMNS, .semmni = LINUX_SEMMNI,
             .semmns = LINUX_SEMMNS, .semmnu = LINUX_SEMMNS, .semmsl = LINUX_SEMMSL,
             .semopm = LINUX_SEMOPM, .semume = LINUX_SEMOPM,
-            .semusz = cmd == LINUX_SEM_INFO ? (int32_t)sem_count : 20,
-            .semvmx = LINUX_SEMVMX, .semaem = cmd == LINUX_SEM_INFO ? (int32_t)sem_used : LINUX_SEMVMX};
-        int32_t maximum = SEM_ID_SLOTS - 1;
-        while (maximum > 0 && !sem_ids[maximum]) --maximum;
+            .semusz = cmd == LINUX_SEM_INFO ? (int32_t)state->ids.count : 20,
+            .semvmx = LINUX_SEMVMX,
+            .semaem = cmd == LINUX_SEM_INFO ? (int32_t)state->semaphores : LINUX_SEMVMX};
+        int32_t maximum = ipc_id_max(&state->ids);
 #ifdef CONFIG_SWAP
         int prep = sem_prepare_output(task, arg, sizeof(info));
         if (prep) return prep;
@@ -636,14 +649,16 @@ static int64_t sem_control(struct task *task, int32_t id, int32_t index, int32_t
     }
     int32_t value = (int32_t)arg;
     if (cmd == LINUX_SETVAL && (value < 0 || value > LINUX_SEMVMX)) return -LINUX_ERANGE;
-    struct sysv_sem_array *a = sem_find(id, cmd != LINUX_SEM_STAT && cmd != LINUX_SEM_STAT_ANY);
+    struct sysv_sem_array *a = sem_find(state, id,
+        cmd != LINUX_SEM_STAT && cmd != LINUX_SEM_STAT_ANY);
     if (!a) return -LINUX_EINVAL;
     if (cmd == LINUX_SETVAL && (index < 0 || (uint32_t)index >= a->stat.sem_nsems)) return -LINUX_EINVAL;
     struct linux_ipc64_perm *p = &a->stat.sem_perm;
     if (owner) {
         if (task->euid != p->uid && task->euid != p->cuid &&
-            !(task_initial_capabilities(task) & (1ULL << CAP_SYS_ADMIN))) return -LINUX_EPERM;
-        if (cmd == LINUX_IPC_RMID) { sem_remove(a); return 0; }
+            !task_ns_capable(task, ipc_namespace_owner(task->ipc_ns), CAP_SYS_ADMIN))
+            return -LINUX_EPERM;
+        if (cmd == LINUX_IPC_RMID) { sem_remove(state, a); return 0; }
         int error = sysv_permissions_update(task, &input.sem_perm, p);
         if (error) return error;
         a->stat.sem_ctime = sem_wall_time();

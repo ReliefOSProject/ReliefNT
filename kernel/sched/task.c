@@ -891,6 +891,9 @@ void sched_release_task_resources(struct task *task)
     task_socket_cancel_receive(task);
     task_release_syscall_file(task);
     task_sysv_sem_exit(task);
+    struct ipc_namespace *ipc = task->ipc_ns;
+    task->ipc_ns = NULL;
+    ipc_namespace_put(ipc);
 #ifndef CONFIG_SWAP
     futex_task_exit(task);
 #endif

@@ -5,6 +5,7 @@
 #include <reliefnt/uts.h>
 #include <reliefnt/net_namespace.h>
 #include <reliefnt/pid_namespace.h>
+#include <reliefnt/ipc_namespace.h>
 #include <linux/sched.h>
 #include <linux/stat.h>
 #include <linux/statfs.h>
@@ -24,11 +25,12 @@ struct nsfs_context {
         struct uts_namespace *uts;
         struct net_namespace *net;
         struct pid_namespace *pid;
+        struct ipc_namespace *ipc;
     } ns;
 };
 
 static uint64_t next_inode = 1, initial_user_inode, initial_uts_inode, initial_net_inode,
-    initial_pid_inode;
+    initial_pid_inode, initial_ipc_inode;
 
 static const struct vfs_backend_ops nsfs_ops;
 
@@ -65,6 +67,7 @@ static int nsfs_label(uint32_t type, uint64_t inode, char *buffer, size_t capaci
     if (type == CLONE_NEWUTS) prefix = "uts:[";
     if (type == CLONE_NEWNET) prefix = "net:[";
     if (type == CLONE_NEWPID) prefix = "pid:[";
+    if (type == CLONE_NEWIPC) prefix = "ipc:[";
     text_string(&text, prefix);
     text_unsigned(&text, inode);
     text_string(&text, "]");
@@ -103,6 +106,13 @@ int nsfs_pid_readlink(struct pid_namespace *ns, char *buffer, size_t capacity)
 {
     return nsfs_label(CLONE_NEWPID,
         nsfs_identity(ns ? &ns->nsfs_inode : &initial_pid_inode), buffer, capacity);
+}
+
+/** @copydoc nsfs_ipc_readlink */
+int nsfs_ipc_readlink(struct ipc_namespace *ns, char *buffer, size_t capacity)
+{
+    return nsfs_label(CLONE_NEWIPC,
+        nsfs_identity(ns ? &ns->nsfs_inode : &initial_ipc_inode), buffer, capacity);
 }
 
 /** @brief A detached namespace backend has no named children. */
@@ -144,6 +154,7 @@ static void nsfs_destroy(void *context)
     else if (capture->type == CLONE_NEWUTS) uts_namespace_put(capture->ns.uts);
     else if (capture->type == CLONE_NEWNET) net_namespace_put(capture->ns.net);
     else if (capture->type == CLONE_NEWPID) pid_namespace_put(capture->ns.pid);
+    else if (capture->type == CLONE_NEWIPC) ipc_namespace_put(capture->ns.ipc);
     else vfs_namespace_put(capture->ns.mount);
     kernel_free(capture);
 }
@@ -228,6 +239,7 @@ static int nsfs_create_handle(const struct nsfs_context *value, struct vfs_path 
     else if (context->type == CLONE_NEWUTS) uts_namespace_get(context->ns.uts);
     else if (context->type == CLONE_NEWNET) net_namespace_get(context->ns.net);
     else if (context->type == CLONE_NEWPID) pid_namespace_get(context->ns.pid);
+    else if (context->type == CLONE_NEWIPC) ipc_namespace_get(context->ns.ipc);
     else vfs_namespace_get(context->ns.mount);
     struct storage_node root = {.type = RELIEFOS_FS_TYPE_DIR};
     struct storage_node node = {.type = RELIEFOS_FS_TYPE_FILE,
@@ -279,6 +291,14 @@ int nsfs_create_pid_path(struct pid_namespace *ns, struct vfs_path *out)
 {
     const struct nsfs_context value = {.type = CLONE_NEWPID,
         .inode = nsfs_identity(ns ? &ns->nsfs_inode : &initial_pid_inode), .ns.pid = ns};
+    return nsfs_create_handle(&value, out);
+}
+
+/** @copydoc nsfs_create_ipc_path */
+int nsfs_create_ipc_path(struct ipc_namespace *ns, struct vfs_path *out)
+{
+    const struct nsfs_context value = {.type = CLONE_NEWIPC,
+        .inode = nsfs_identity(ns ? &ns->nsfs_inode : &initial_ipc_inode), .ns.ipc = ns};
     return nsfs_create_handle(&value, out);
 }
 
@@ -337,6 +357,16 @@ bool nsfs_path_pid_namespace(const struct vfs_path *path, struct pid_namespace *
     *out = NULL;
     if (!context || context->type != CLONE_NEWPID) return false;
     *out = context->ns.pid;
+    return true;
+}
+
+/** @copydoc nsfs_path_ipc_namespace */
+bool nsfs_path_ipc_namespace(const struct vfs_path *path, struct ipc_namespace **out)
+{
+    struct nsfs_context *context = nsfs_path_context(path);
+    *out = NULL;
+    if (!context || context->type != CLONE_NEWIPC) return false;
+    *out = context->ns.ipc;
     return true;
 }
 

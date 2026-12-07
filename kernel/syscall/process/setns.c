@@ -8,7 +8,7 @@
 #include <linux/errno.h>
 #include <linux/sched.h>
 
-/** @brief Join a mount, user, UTS, network or PID scope through an authentic namespace FD.
+/** @brief Join a mount, user, UTS, network, IPC or PID scope through an authentic namespace FD.
  * @param task Live caller; execution ownership keeps its FD table stable.
  * @param fd Descriptor number (not O_PATH or a pidfd).
  * @param type Zero or the matching namespace clone flag.
@@ -46,6 +46,14 @@ int64_t syscall_setns(struct task *task, int32_t fd, uint32_t type)
         struct net_namespace *old = task->net_ns;
         task->net_ns = net_namespace_get(net);
         net_namespace_put(old);
+        return 0;
+    }
+    struct ipc_namespace *ipc = NULL;
+    if (nsfs_path_ipc_namespace(&file->path_ref, &ipc)) {
+        if (!task_ns_capable(task, task->user_ns, CAP_SYS_ADMIN) ||
+            !task_ns_capable(task, ipc_namespace_owner(ipc), CAP_SYS_ADMIN))
+            return -LINUX_EPERM;
+        ipc_namespace_install(task, ipc_namespace_get(ipc));
         return 0;
     }
     struct pid_namespace *pid_ns = NULL;

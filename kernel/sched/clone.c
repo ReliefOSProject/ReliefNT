@@ -142,10 +142,11 @@ int sched_clone_validate_flags(uint64_t flags,uint64_t tls)
 {
     const uint64_t supported = CSIGNAL | CLONE_VM | CLONE_VFORK | CLONE_FS |
         CLONE_FILES | CLONE_SIGHAND | CLONE_PARENT | CLONE_THREAD | CLONE_SYSVSEM |
-        CLONE_NEWNS | CLONE_NEWUSER | CLONE_NEWUTS | CLONE_NEWNET | CLONE_NEWPID |
+        CLONE_NEWNS | CLONE_NEWUSER | CLONE_NEWUTS | CLONE_NEWNET | CLONE_NEWPID | CLONE_NEWIPC |
         CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID |
         CLONE_DETACHED | CLONE_UNTRACED | CLONE_CHILD_SETTID | CLONE_CLEAR_SIGHAND;
     if ((flags & CLONE_NEWNS) && (flags & CLONE_FS)) return -LINUX_EINVAL;
+    if ((flags & CLONE_NEWIPC) && (flags & CLONE_SYSVSEM)) return -LINUX_EINVAL;
     if ((flags & CLONE_NEWUSER) && (flags & (CLONE_FS | CLONE_THREAD))) return -LINUX_EINVAL;
     if ((flags & CLONE_CLEAR_SIGHAND) && (flags & CLONE_SIGHAND)) return -22;
     if ((flags & CLONE_THREAD) && !(flags & CLONE_SIGHAND)) return -22;
@@ -156,7 +157,7 @@ int sched_clone_validate_flags(uint64_t flags,uint64_t tls)
     const struct task *parent = sched_current_task();
     if ((flags & CLONE_THREAD) && parent && parent->pid_ns_for_children != parent->pid_ns)
         return -LINUX_EINVAL;
-    if ((flags & (CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWNET | CLONE_NEWPID)) &&
+    if ((flags & (CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWNET | CLONE_NEWPID | CLONE_NEWIPC)) &&
         !(flags & CLONE_NEWUSER)) {
         if (!parent || !task_ns_capable(parent, parent->user_ns, CAP_SYS_ADMIN)) return -LINUX_EPERM;
     }
@@ -218,6 +219,7 @@ int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flag
     struct pid_namespace *pid_ns = NULL;
     struct uts_namespace *uts_ns = NULL;
     struct net_namespace *net_ns = NULL;
+    struct ipc_namespace *ipc_ns = NULL;
     if (!parent || !parent_frame || parent->kind != TASK_KIND_USER ||
         parent->state == TASK_EXITED || !(*sched_task_as(parent)).cr3) {
         kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
@@ -231,7 +233,8 @@ int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flag
         return -LINUX_EAGAIN;
     }
     parent->nproc_exceeded = false;
-    if (flags & (CLONE_NEWNS | CLONE_NEWUSER | CLONE_NEWUTS | CLONE_NEWNET | CLONE_NEWPID)) {
+    if (flags & (CLONE_NEWNS | CLONE_NEWUSER | CLONE_NEWUTS | CLONE_NEWNET |
+                 CLONE_NEWPID | CLONE_NEWIPC)) {
         /* Execution ownership keeps admission and the source stable. VFS can
          * call into providers on failure, so take no scheduler lock or PID. */
         kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
@@ -243,11 +246,14 @@ int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flag
             rc = uts_namespace_create(parent->uts_ns, user_ns ? user_ns : parent->user_ns, &uts_ns);
         if (!rc && (flags & CLONE_NEWNET))
             rc = net_namespace_create(user_ns ? user_ns : parent->user_ns, &net_ns);
+        if (!rc && (flags & CLONE_NEWIPC))
+            rc = ipc_namespace_create(user_ns ? user_ns : parent->user_ns, &ipc_ns);
         if (!rc && (flags & CLONE_NEWNS))
             rc = sched_task_fs_snapshot(parent, user_ns ? user_ns : parent->user_ns, &snapshot);
         if (rc) {
             pid_namespace_put(pid_ns);
             net_namespace_put(net_ns);
+            ipc_namespace_put(ipc_ns);
             uts_namespace_put(uts_ns);
             user_namespace_put(user_ns);
             sched_task_identity_put(identity);
@@ -270,8 +276,10 @@ int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flag
     child->user_ns = user_namespace_get(parent->user_ns);
     child->uts_ns = flags & CLONE_NEWUTS ? uts_ns : uts_namespace_get(parent->uts_ns);
     child->net_ns = flags & CLONE_NEWNET ? net_ns : net_namespace_get(parent->net_ns);
+    child->ipc_ns = flags & CLONE_NEWIPC ? ipc_ns : ipc_namespace_get(parent->ipc_ns);
     net_ns = NULL;
     uts_ns = NULL;
+    ipc_ns = NULL;
     if (user_ns) {
         sched_task_user_namespace_install(child, user_ns);
         user_ns = NULL;
@@ -674,6 +682,8 @@ fail:
     child->uts_ns = NULL;
     net_namespace_put(child->net_ns);
     child->net_ns = NULL;
+    ipc_namespace_put(child->ipc_ns);
+    child->ipc_ns = NULL;
     if (!child->shared_mm) {
         address_space_destroy(sched_task_as(child));
         sched_task_vma_release(child);
@@ -702,6 +712,7 @@ fail_prepare:
     sched_task_fs_paths_put(&snapshot);
     pid_namespace_put(pid_ns);
     net_namespace_put(net_ns);
+    ipc_namespace_put(ipc_ns);
     uts_namespace_put(uts_ns);
     user_namespace_put(user_ns);
     sched_task_identity_put(identity);

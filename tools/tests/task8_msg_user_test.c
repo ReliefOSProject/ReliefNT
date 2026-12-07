@@ -50,7 +50,7 @@ int main(void)
     task_lookup_scope_cancel(current);
     blocked=(uintptr_t)&output;contended=true;
     assert(recv_scoped(q,&output,8,LINUX_IPC_NOWAIT)==KERNEL_SYSCALL_SWAP_CONTENDED);
-    assert(msg_find(q,true)->stat.msg_qnum==1);
+    assert(msg_find(msg_state(current),q,true)->stat.msg_qnum==1);
     contended=false;assert(recv_scoped(q,&output,8,LINUX_IPC_NOWAIT)==8);
     assert(output.type==7 && !memcmp(output.data,"original",8));task_lookup_scope_cancel(current);
     current=&tasks[1];memset(&output,0,sizeof(output));
@@ -83,7 +83,8 @@ int main(void)
     struct sysv_message *candidate=kernel_malloc(sizeof(*candidate)+8);assert(candidate);
     *candidate=(struct sysv_message){.type=5,.size=8};memcpy(candidate->data,"boundary",8);
     queue->first=queue->last=candidate;queue->stat.msg_qnum=1;queue->stat.msg_cbytes=8;
-    ++msg_total_headers;msg_total_bytes+=8;
+    ++initial_messages.messages;
+    initial_messages.bytes += 8;
     contended=true;assert(recv_scoped(q,&output,8,0)==KERNEL_SYSCALL_SWAP_CONTENDED);
     current=&tasks[0];assert(!control(q,LINUX_IPC_RMID,NULL));
     current=&tasks[1];contended=false;

@@ -146,7 +146,7 @@ int64_t syscall_clone3(const struct trap_frame *frame, uint64_t arguments, uint6
 int64_t syscall_unshare(struct task *task, uint64_t flags)
 {
     uint64_t supported = CLONE_NEWNS | CLONE_NEWUSER | CLONE_NEWUTS | CLONE_NEWNET |
-        CLONE_NEWPID | CLONE_FS;
+        CLONE_NEWPID | CLONE_NEWIPC | CLONE_FS | CLONE_SYSVSEM;
     if (flags & CLONE_NEWUSER) supported |= CLONE_THREAD;
     if (!task || (flags & ~supported)) return -LINUX_EINVAL;
     if (!flags) return 0;

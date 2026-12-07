@@ -23,8 +23,10 @@ int time_clock_get(int32_t id,struct linux_timespec *out)
 int main(void)
 {
     current.kind=TASK_KIND_USER;current.euid=100;
-    struct sysv_shm_segment segment={.id=1,.slot=1,.stat.shm_perm={.uid=100,.cuid=100,.mode=0600}};
-    sysv_shm_ids[1]=&segment;sysv_shm_used=1;
+    struct sysv_shm_segment segment={.id=1,.state=&initial_shared_memory,
+        .stat.shm_perm={.uid=100,.cuid=100,.mode=0600}};
+    initial_shared_memory.ids.cursor = 1;
+    assert(ipc_id_add(&initial_shared_memory.ids, &segment) == segment.id);
     struct shminfo64 info={0};contended=true;
     assert(sysv_shm_control(&current,1,IPC_INFO,(uintptr_t)&info)==KERNEL_SYSCALL_SWAP_CONTENDED);
     contended=false;assert(sysv_shm_control(&current,1,IPC_INFO,(uintptr_t)&info)==1);
@@ -53,6 +55,7 @@ int main(void)
     assert(sysv_shm_control(&current, 1, IPC_SET, (uintptr_t)&input) == -LINUX_EINVAL);
     assert(!memcmp(&snapshot, &segment.stat, sizeof(snapshot)));
     current.user_ns = NULL;
+    sysv_shm_unpublish(&segment);
     puts("PASS shmctl: bounded swapped input/output, no early mutation, ignored invalid command");
     return 0;
 }

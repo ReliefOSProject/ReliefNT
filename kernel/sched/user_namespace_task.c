@@ -55,13 +55,15 @@ int sched_task_namespaces_unshare(struct task *task, uint64_t flags)
     bool new_pid = (flags & CLONE_NEWPID) != 0;
     bool new_uts = (flags & CLONE_NEWUTS) != 0;
     bool new_net = (flags & CLONE_NEWNET) != 0;
+    bool new_ipc = (flags & CLONE_NEWIPC) != 0;
     if (new_user && thread_group_pending(sched_task_tgid(task), task)) return -LINUX_EINVAL;
-    if (!new_user && (new_mount || new_pid || new_uts || new_net) &&
+    if (!new_user && (new_mount || new_pid || new_uts || new_net || new_ipc) &&
         !task_ns_capable(task, task->user_ns, CAP_SYS_ADMIN)) return -LINUX_EPERM;
     struct user_namespace *ns = NULL;
     struct pid_namespace *pid_ns = NULL;
     struct uts_namespace *uts = NULL;
     struct net_namespace *net = NULL;
+    struct ipc_namespace *ipc = NULL;
     int rc = new_user ? sched_task_user_namespace_create(task, &ns) : 0;
     if (!rc && new_pid)
         rc = pid_namespace_create(task->pid_ns, new_user ? ns : task->user_ns, &pid_ns);
@@ -69,15 +71,20 @@ int sched_task_namespaces_unshare(struct task *task, uint64_t flags)
         rc = uts_namespace_create(task->uts_ns, new_user ? ns : task->user_ns, &uts);
     if (!rc && new_net)
         rc = net_namespace_create(new_user ? ns : task->user_ns, &net);
+    if (!rc && new_ipc)
+        rc = ipc_namespace_create(new_user ? ns : task->user_ns, &ipc);
     if (!rc && (flags & (CLONE_NEWUSER | CLONE_NEWNS | CLONE_FS)))
         rc = sched_task_fs_unshare(task, new_mount, new_user ? ns : task->user_ns);
     if (rc) {
         pid_namespace_put(pid_ns);
         net_namespace_put(net);
+        ipc_namespace_put(ipc);
         uts_namespace_put(uts);
         user_namespace_put(ns);
         return rc;
     }
+    if (new_ipc || (flags & CLONE_SYSVSEM))
+        ipc_namespace_install(task, new_ipc ? ipc : ipc_namespace_get(task->ipc_ns));
     if (new_user) sched_task_user_namespace_install(task, ns);
     if (new_pid) {
         struct pid_namespace *old = task->pid_ns_for_children;

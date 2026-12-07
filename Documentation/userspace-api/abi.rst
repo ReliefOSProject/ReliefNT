@@ -224,14 +224,14 @@ ambient 和 securebits 清零。作用域权限增加时清除父死亡信号并
 句柄继续保留目标网络，权限或类型检查失败时保留调用者原网络。
 
 无效 FD 或 ``O_PATH`` FD 返回 ``EBADF``。非 nsfs FD、类型不匹配和不支持的
-类型返回 ``EINVAL``。当前支持 mount、user、UTS 与 network 句柄，pidfd 和 nsfs 句柄的 bind
+类型返回 ``EINVAL``。当前支持 mount、user、UTS、network、PID 和 IPC 句柄，pidfd 和 nsfs 句柄的 bind
 mount 仍未接通。参见 :doc:`../core-api/mount-namespaces`。
 
 nsfs 句柄提供元数据与 ioctl。写入方式或带 ``O_TRUNC`` 的打开返回 ``EPERM``，
 ``O_PATH`` 忽略这些打开标志。普通 FD 的标量、定位和向量读返回 ``EINVAL``，
 写返回 ``EBADF``，合法 ``whence`` 的 ``lseek()`` 返回 ``ESPIPE``。
 ``NS_GET_NSTYPE`` 按实际句柄返回 ``CLONE_NEWNS``、``CLONE_NEWUSER``、
-``CLONE_NEWUTS`` 或 ``CLONE_NEWNET``。
+``CLONE_NEWUTS``、``CLONE_NEWNET``、``CLONE_NEWPID`` 或 ``CLONE_NEWIPC``。
 ``FIONREAD`` 写回零，不支持的
 namespace ioctl 返回 ``ENOTTY``。``O_PATH`` FD 可用于元数据查询，但不能
 读写、定位或执行 ioctl。

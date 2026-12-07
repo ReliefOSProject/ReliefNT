@@ -65,6 +65,7 @@ void task_copy_identity_from_parent(struct task *task, const struct task *parent
     task->user_ns = user_namespace_get(parent->user_ns);
     task->uts_ns = uts_namespace_get(parent->uts_ns);
     task->net_ns = net_namespace_get(parent->net_ns);
+    task->ipc_ns = ipc_namespace_get(parent->ipc_ns);
     task->uid = parent->uid;
     task->gid = parent->gid;
     task->euid = parent->euid;
