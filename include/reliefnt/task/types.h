@@ -379,6 +379,11 @@ struct task_signal_state {
 
 struct task_posix_timer;
 
+struct task_cpu_itimer {
+    uint64_t expiry_ns;
+    uint64_t interval_ns;
+};
+
 struct task_groups {
     uint32_t references;
     uint32_t count;
@@ -577,6 +582,7 @@ struct task {
     uint64_t alarm_deadline;
     uint64_t alarm_interval_ns;
     uint64_t alarm_last_expiry;
+    struct task_cpu_itimer cpu_itimers[2]; /* ITIMER_VIRTUAL and ITIMER_PROF of the group leader. */
     struct task_address_space_state *shared_mm;
     /* CLONE_VFORK links: the child points at its waiting parent and the
      * parent points at the child whose exec/exit releases it.  Both fields

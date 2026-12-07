@@ -359,6 +359,7 @@ int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flag
         sched_task_process_signal_queue(parent) : NULL;
     child->alarm_deadline = 0;
     child->alarm_interval_ns = child->alarm_last_expiry = 0;
+    __builtin_memset(child->cpu_itimers, 0, sizeof(child->cpu_itimers));
     /* The leader's task storage survives until the last group member exits. */
     child->shared_process_pending = flags & CLONE_THREAD ? sched_task_process_pending(parent) : NULL;
     child->parent_pid = flags & (CLONE_THREAD | CLONE_PARENT)

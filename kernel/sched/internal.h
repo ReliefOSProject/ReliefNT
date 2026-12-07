@@ -840,6 +840,13 @@ void sched_alarm_rearm(struct task *task);
 
 void sched_alarm_expire(void);
 
+/** @brief Check active process interval timers after settling CPU time under scheduler_lock. */
+void sched_cpu_itimers_expire(void);
+/** @brief Retire the process interval timers when the last thread exits.
+ * @param task Last thread, under execution ownership.
+ */
+void sched_cpu_itimers_exit(struct task *task);
+
 int sched_timer_create(struct task *task, int32_t clockid, int32_t notify,
                        int32_t signo, int32_t target_pid, uint64_t value,
                        int32_t *timerid);

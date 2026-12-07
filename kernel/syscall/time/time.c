@@ -32,6 +32,12 @@ static int time_prepare_user(struct task *task, uint64_t address, uint64_t size,
     return ret < 0 && !late ? -LINUX_EFAULT : 0;
 }
 
+/** @brief Copy and apply a native process interval timer request.
+ * @param setting True for setitimer. @param which Linux ITIMER selector.
+ * @param value User input for setitimer or output for getitimer.
+ * @param old_value Optional user output for setitimer.
+ * @return Zero, a negative errno, or the prefault retry marker.
+ */
 int64_t syscall_itimer(bool setting, int32_t which, uint64_t value, uint64_t old_value)
 {
     struct linux_itimerval requested = {0}, old;
@@ -45,7 +51,6 @@ int64_t syscall_itimer(bool setting, int32_t which, uint64_t value, uint64_t old
             (uint64_t)requested.it_interval.tv_usec >= 1000000) return -LINUX_EINVAL;
     }
     if (which < LINUX_ITIMER_REAL || which > LINUX_ITIMER_PROF) return -LINUX_EINVAL;
-    if (which != LINUX_ITIMER_REAL) return -LINUX_ENOSYS;
     struct task *task = sched_current_task();
     if (!task) return -LINUX_ESRCH;
     uint64_t output = setting ? old_value : value;
@@ -53,7 +58,8 @@ int64_t syscall_itimer(bool setting, int32_t which, uint64_t value, uint64_t old
         int prep=time_prepare_user(task,output,sizeof(old),true,true);
         if(prep)return prep;
     }
-    sched_itimer_task(task, setting ? &requested : NULL, &old);
+    if (which == LINUX_ITIMER_REAL) sched_itimer_task(task, setting ? &requested : NULL, &old);
+    else sched_cpu_itimer_task(task, which, setting ? &requested : NULL, &old);
     /* Linux commits setitimer before attempting the optional old-value copy. */
     if (!setting || output) {
         if (!user_range_writable(output, sizeof(old))) return -LINUX_EFAULT;

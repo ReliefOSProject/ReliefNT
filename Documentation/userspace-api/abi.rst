@@ -31,6 +31,10 @@ POSIX 定时器
 子进程通过 ``fork()`` 启动时拥有空的定时器集合，成功的 ``execve()`` 会删除旧定时器。
 CPU 时钟及定时器到期检查使用当前调度节拍。
 
+``setitimer()`` 和 ``getitimer()`` 支持 ``ITIMER_REAL``、``ITIMER_VIRTUAL``、
+``ITIMER_PROF``。后两者分别累计线程组的用户 CPU 时间及用户与内核 CPU 时间，到期发送
+``SIGVTALRM`` 与 ``SIGPROF``。这三类间隔定时器跨 ``execve()`` 保留，子进程不继承。
+
 timerfd 时钟
 ============
 

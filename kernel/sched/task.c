@@ -837,6 +837,7 @@ static void sched_release_task_signals(struct task *task)
     kernel_signal_flush(task, false, UINT64_MAX);
     if (!thread_group_pending(sched_task_tgid(task), task)) {
         sched_timer_clear(task);
+        sched_cpu_itimers_exit(task);
         kernel_signal_flush(task, true, UINT64_MAX);
     }
 }

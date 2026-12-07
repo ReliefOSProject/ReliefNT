@@ -65,6 +65,15 @@ msgstr ""
 "``SI_TIMER`` で通知値と超過回数を渡します。``fork()`` 後の子のタイマー集合は空で、``execve()`` が成功すると以前のタイマーが削除されます。"
 "CPU クロックとタイマーの満了確認は現在のスケジューラティックを使用します。"
 
+msgid ""
+"``setitimer()`` 和 ``getitimer()`` 支持 ``ITIMER_REAL``、``ITIMER_VIRTUAL``、 "
+"``ITIMER_PROF``。后两者分别累计线程组的用户 CPU 时间及用户与内核 CPU 时间，到期发送 "
+"``SIGVTALRM`` 与 ``SIGPROF``。这三类间隔定时器跨 ``execve()`` 保留，子进程不继承。"
+msgstr ""
+"``setitimer()`` と ``getitimer()`` は ``ITIMER_REAL``、``ITIMER_VIRTUAL``、``ITIMER_PROF`` に対応します。"
+"後者 2 つはスレッドグループのユーザー CPU 時間とユーザーおよびカーネルの合計 CPU 時間をそれぞれ計測し、"
+"満了時に ``SIGVTALRM`` と ``SIGPROF`` を送信します。3 種類とも ``execve()`` 後に保持され、子プロセスには継承されません。"
+
 msgid "timerfd 时钟"
 msgstr "timerfd のクロック"
 

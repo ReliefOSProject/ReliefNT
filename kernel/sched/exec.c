@@ -191,6 +191,8 @@ int sched_prepare_exec_current(struct task *task)
         leader->process_pending_signals = 0;
         leader->alarm_deadline = 0;
         leader->alarm_interval_ns = leader->alarm_last_expiry = 0;
+        __builtin_memcpy(task->cpu_itimers, leader->cpu_itimers, sizeof(task->cpu_itimers));
+        __builtin_memset(leader->cpu_itimers, 0, sizeof(leader->cpu_itimers));
         sched_task_identity_swap(task,leader);
         leader->pid = old_tid;
         task->pid = group;

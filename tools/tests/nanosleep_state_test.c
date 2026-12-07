@@ -23,6 +23,9 @@ bool user_range_ok(uint64_t address, uint64_t size)
 bool user_range_writable(uint64_t address, uint64_t size) { return user_range_ok(address, size); }
 void sched_itimer_task(struct task *task, const struct linux_itimerval *value, struct linux_itimerval *old)
 { (void)task; (void)value; (void)old; assert(0); }
+void sched_cpu_itimer_task(struct task *task, int32_t which,
+                           const struct linux_itimerval *value, struct linux_itimerval *old)
+{ (void)task; (void)which; (void)value; (void)old; assert(0); }
 void sched_sleep_current_until(uint64_t until)
 { current.wake_tick = until; ++blocked; }
 int time_clock_get(int32_t clock, struct linux_timespec *value)

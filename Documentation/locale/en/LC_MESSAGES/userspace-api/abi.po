@@ -74,6 +74,16 @@ msgstr ""
 "without any timers. A successful ``execve()`` removes the old timers. CPU clocks and timer expiry "
 "checks use the current scheduler tick."
 
+msgid ""
+"``setitimer()`` 和 ``getitimer()`` 支持 ``ITIMER_REAL``、``ITIMER_VIRTUAL``、 "
+"``ITIMER_PROF``。后两者分别累计线程组的用户 CPU 时间及用户与内核 CPU 时间，到期发送 "
+"``SIGVTALRM`` 与 ``SIGPROF``。这三类间隔定时器跨 ``execve()`` 保留，子进程不继承。"
+msgstr ""
+"``setitimer()`` and ``getitimer()`` support ``ITIMER_REAL``, ``ITIMER_VIRTUAL``, and "
+"``ITIMER_PROF``. The latter two count user CPU time and combined user and kernel CPU time "
+"for the thread group, delivering ``SIGVTALRM`` and ``SIGPROF`` at expiry, respectively. "
+"All three interval timers survive ``execve()``. Child processes start without them."
+
 msgid "timerfd 时钟"
 msgstr "timerfd clocks"
 

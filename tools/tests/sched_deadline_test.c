@@ -127,6 +127,35 @@ static void test_alarm_deadlines(void)
     assert(!members[0].alarm_deadline);
 }
 
+static void test_cpu_interval_clocks(void)
+{
+    reset_world();
+    struct task *leader = &members[1], *thread = &members[2];
+    thread->tgid = leader->pid;
+    thread->shared_process_pending = &leader->process_pending_signals;
+    thread->shared_process_signal_queue = &leader->process_signal_queue;
+    const uint64_t virtual_bit = 1ULL << (LINUX_SIGVTALRM - 1);
+    const uint64_t profile_bit = 1ULL << (LINUX_SIGPROF - 1);
+    leader->blocked_signals = thread->blocked_signals = virtual_bit | profile_bit;
+    struct linux_itimerval value = {.it_value.tv_usec = 20000};
+    sched_cpu_itimer_task(leader, LINUX_ITIMER_VIRTUAL, &value, NULL);
+    sched_cpu_itimer_task(leader, LINUX_ITIMER_PROF, &value, NULL);
+    current_task[0] = thread;
+    current_pid[0] = thread->pid;
+    thread->running_cpu = 0;
+    cpu_accounting[0].kernel_mode = true;
+    tick_to(4);
+    struct linux_siginfo info;
+    assert(kernel_signal_dequeue(leader, profile_bit | virtual_bit, &info) == LINUX_SIGPROF);
+    assert(info.code == LINUX_SI_KERNEL);
+    assert(!kernel_signal_dequeue(leader, virtual_bit, &info));
+    cpu_accounting[0].kernel_mode = false;
+    tick_to(7);
+    assert(kernel_signal_dequeue(leader, profile_bit | virtual_bit, &info) == LINUX_SIGVTALRM);
+    assert(info.code == LINUX_SI_KERNEL);
+    assert(!active_cpu_itimers);
+}
+
 static void test_vfork_deadline_retirement(void)
 {
     reset_world();
@@ -251,6 +280,7 @@ int main(void)
 {
     test_sleep_deadlines();
     test_alarm_deadlines();
+    test_cpu_interval_clocks();
     test_vfork_deadline_retirement();
     test_posix_timer_deadlines();
     test_no_due_deadline_does_not_scan();

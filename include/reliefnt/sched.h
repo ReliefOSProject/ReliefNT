@@ -424,6 +424,13 @@ void sched_signal_discard(struct task *task, int signal_number);
 uint32_t sched_alarm_task(struct task *task, uint32_t seconds);
 struct linux_itimerval;
 void sched_itimer_task(struct task *task, const struct linux_itimerval *value, struct linux_itimerval *old);
+/** @brief Read or update a process-wide virtual or profiling interval timer.
+ * @param task Calling thread. @param which ITIMER_VIRTUAL or ITIMER_PROF.
+ * @param value Validated new setting, or NULL for a read.
+ * @param old Output receiving the previous setting, or NULL to skip the read.
+ */
+void sched_cpu_itimer_task(struct task *task, int32_t which,
+                           const struct linux_itimerval *value, struct linux_itimerval *old);
 void sched_alarm_rearm(struct task *task);
 struct linux_itimerspec;
 int sched_timer_create(struct task *task, int32_t clockid, int32_t notify,

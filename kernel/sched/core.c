@@ -300,6 +300,7 @@ void sched_on_tick(void)
         }
     }
     sched_alarm_expire();
+    sched_cpu_itimers_expire();
     sched_posix_timer_expire();
     if (woke) sched_request_reschedule_all_online();
     kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
