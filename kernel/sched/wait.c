@@ -150,7 +150,7 @@ static void sched_wait_usage(struct linux_rusage *out, const struct task *task)
 {
     if (!out) return;
     uint64_t user, system;
-    cpu_accounting_task_times_locked(task, true, &user, &system);
+    cpu_accounting_task_times_locked(task, task->pid == sched_task_tgid(task), &user, &system);
     *out = (struct linux_rusage){
         .ru_utime = {(int64_t)(user / RELIEFNT_TICK_HZ),
                      (int64_t)((user % RELIEFNT_TICK_HZ) * (1000000ULL / RELIEFNT_TICK_HZ))},
@@ -188,6 +188,7 @@ static int64_t sched_wait_child(uint32_t waiter_pid, int32_t wanted_pid,
     int reap_status = 0;
     int found_child = 0;
     bool reap_event = false;
+    bool reap_external_tracer = false;
     bool notify_pidfd = false;
     bool match_group = false;
     uint32_t wanted_group = 0;
@@ -217,7 +218,8 @@ static int64_t sched_wait_child(uint32_t waiter_pid, int32_t wanted_pid,
         }
         if (!pid_namespace_task_nr(task, waiter->pid_ns)) continue;
         bool traced_child = task->ptrace_tracer_pid == sched_task_tgid(waiter);
-        if (task->pid != sched_task_tgid(task) && !traced_child && !(options & LINUX_WALL)) continue;
+        bool leader = task->pid == sched_task_tgid(task);
+        if (!leader && !traced_child) continue;
         if (task->parent_pid != sched_task_tgid(waiter) && !traced_child && waiter_pid != 0) {
             continue;
         }
@@ -230,16 +232,20 @@ static int64_t sched_wait_child(uint32_t waiter_pid, int32_t wanted_pid,
             wanted_group) {
             continue;
         }
-        if (!(options & LINUX_WALL) &&
+        if (!traced_child && !(options & LINUX_WALL) &&
             ((task->parent_exit_signal != 17) != ((options & LINUX_WCLONE) != 0))) continue;
+        bool group_pending = leader && task->state == TASK_EXITED &&
+            thread_group_pending(sched_task_tgid(task), task);
         if (task->state == TASK_EXITED && !(options & 4u) &&
-            !thread_group_pending(sched_task_tgid(task), task)) continue;
+            !group_pending) continue;
         found_child = 1;
+        if (task->ptrace_tracer_pid && !traced_child) continue;
         if ((options & 4u) && task->state == TASK_EXITED && task->running_cpu == SCHED_CPU_NONE &&
-            !thread_group_pending(sched_task_tgid(task), task) &&
+            !group_pending &&
             !(task->flags & TASK_FLAG_REAP_IN_PROGRESS)) {
             reap_task = task;
             reap_pid = task->pid;
+            reap_external_tracer = traced_child && leader && task->parent_pid != sched_task_tgid(waiter);
             reap_status = task->exit_signal ? (int)(task->exit_signal & 0x7fU) :
                 (int)((task->exit_code & 0xffU) << 8);
             sched_wait_info(info, task, reap_status, waiter->pid_ns);
@@ -268,10 +274,7 @@ static int64_t sched_wait_child(uint32_t waiter_pid, int32_t wanted_pid,
             if (status) {
                 *status = stopped_status;
             }
-            if (!(options & LINUX_WNOWAIT)) {
-                task->child_event = TASK_CHILD_EVENT_NONE;
-                task->ptrace_event = 0;
-            }
+            if (!(options & LINUX_WNOWAIT)) task->child_event = TASK_CHILD_EVENT_NONE;
             kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
             return pid_namespace_task_nr(task, waiter->pid_ns);
         }
@@ -309,8 +312,17 @@ static int64_t sched_wait_child(uint32_t waiter_pid, int32_t wanted_pid,
                 kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
                 return visible_pid;
             }
-            if (cgroup2_task_reap) cgroup2_task_reap(reap_task);
             uint32_t waited_pid = pid_namespace_task_nr(reap_task, waiter->pid_ns);
+            reap_task->ptrace_tracer_pid = 0;
+            if (reap_external_tracer) {
+                reap_task->flags &= ~TASK_FLAG_REAP_IN_PROGRESS;
+                sched_notify_parent_exit_locked(reap_task);
+                if (status) *status = reap_status;
+                kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
+                return waited_pid;
+            }
+            if (cgroup2_task_reap) cgroup2_task_reap(reap_task);
+            cpu_accounting_retire_thread(reap_task);
             reap_task->parent_pid = 0;
             notify_pidfd = sched_task_pidfd_watched(reap_task);
             sched_task_identity_detach(reap_task);

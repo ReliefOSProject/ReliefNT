@@ -8,6 +8,7 @@
 #include <linux/capability.h>
 #include <linux/errno.h>
 #include <linux/ptrace.h>
+#include <linux/sched.h>
 #include <linux/signal.h>
 
 extern struct kernel_spinlock scheduler_lock;
@@ -78,33 +79,112 @@ static int ptrace_regs_write(struct task *task, const struct linux_user_regs *re
     return 0;
 }
 
+/** @brief Make a trace stop visible to wait and save its siginfo and message.
+ * @param task Live tracee with an attached tracer under scheduler_lock.
+ * @param signal_number Signal reported in the wait status.
+ * @param syscall_stop True for a syscall boundary. @param event Linux event number.
+ * @param code Base siginfo code. @param message Linux PTRACE_GETEVENTMSG value.
+ */
+static void ptrace_stop_locked(struct task *task, int signal_number, bool syscall_stop,
+                               uint32_t event, int code, uint64_t message)
+{
+    task->state = TASK_STOPPED;
+    task->wake_tick = 0;
+    task->stop_signal = (uint32_t)signal_number;
+    task->child_event = TASK_CHILD_EVENT_STOPPED;
+    task->ptrace_stop_syscall = syscall_stop;
+    task->ptrace_event = event;
+    task->ptrace_trap_code = code;
+    task->ptrace_event_message = message;
+    sched_request_reschedule_all_online();
+}
+
+/** @copydoc ptrace_notify_stop */
+void ptrace_notify_stop(uint32_t tracer_pid)
+{
+    if (tracer_pid) (void)sched_signal_user_process(tracer_pid, LINUX_SIGCHLD);
+}
+
+/** @brief Publish a stop with no event message at a regular trap boundary. */
 static bool ptrace_stop(struct task *task, int signal_number, bool syscall_stop,
                         uint32_t event, int code)
 {
-    struct task *tracer = NULL;
+    uint32_t tracer_pid = 0;
     uint64_t flags;
     kernel_spin_lock_irqsave(&scheduler_lock, &flags);
     if (task->ptrace_tracer_pid && task->state != TASK_EXITED) {
-        task->state = TASK_STOPPED;
-        task->wake_tick = 0;
-        task->stop_signal = (uint32_t)signal_number;
-        task->child_event = TASK_CHILD_EVENT_STOPPED;
-        task->ptrace_stop_syscall = syscall_stop;
-        task->ptrace_event = event;
-        task->ptrace_trap_code = code;
-        tracer = sched_find(task->ptrace_tracer_pid);
-        sched_request_reschedule_all_online();
+        ptrace_stop_locked(task, signal_number, syscall_stop, event, code, 0);
+        tracer_pid = task->ptrace_tracer_pid;
     }
     kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
-    if (tracer) (void)sched_signal_user_process(tracer->pid, LINUX_SIGCHLD);
-    return tracer != NULL;
+    ptrace_notify_stop(tracer_pid);
+    return tracer_pid != 0;
+}
+
+/** @copydoc ptrace_fork_locked */
+uint32_t ptrace_fork_locked(struct task *parent, struct task *child, uint64_t flags)
+{
+    if (!parent->ptrace_tracer_pid || (flags & CLONE_UNTRACED)) return 0;
+
+    uint32_t event = LINUX_PTRACE_EVENT_CLONE;
+    if (flags & CLONE_VFORK) event = LINUX_PTRACE_EVENT_VFORK;
+    else if ((flags & CSIGNAL) == LINUX_SIGCHLD) event = LINUX_PTRACE_EVENT_FORK;
+    if (!(parent->ptrace_options & (1u << event))) return 0;
+
+    const struct task *tracer = sched_find(parent->ptrace_tracer_pid);
+    if (!tracer) return 0;
+    uint32_t child_pid = pid_namespace_task_nr(child, tracer->pid_ns);
+    if (!child_pid) return 0;
+    child->ptrace_tracer_pid = parent->ptrace_tracer_pid;
+    child->ptrace_options = parent->ptrace_options;
+    child->ptrace_seized = parent->ptrace_seized;
+    ptrace_stop_locked(child, child->ptrace_seized ? LINUX_SIGTRAP : LINUX_SIGSTOP,
+        false, child->ptrace_seized ? LINUX_PTRACE_EVENT_STOP : 0, LINUX_SI_KERNEL, 0);
+    ptrace_stop_locked(parent, LINUX_SIGTRAP, false, event, LINUX_SI_KERNEL, child_pid);
+    return parent->ptrace_tracer_pid;
+}
+
+/** @brief Publish pending vfork and syscall-exit stops in Linux return order.
+ * @param task Resuming tracee under scheduler_lock.
+ * @return True if the tracee stopped again before it can return to userspace.
+ */
+static bool ptrace_pending_stop_locked(struct task *task)
+{
+    if (task->vfork_child) return false;
+    if (task->ptrace_vfork_done_pid) {
+        uint32_t pid = task->ptrace_vfork_done_pid;
+        task->ptrace_vfork_done_pid = 0;
+        ptrace_stop_locked(task, LINUX_SIGTRAP, false, LINUX_PTRACE_EVENT_VFORK_DONE,
+                           LINUX_SI_KERNEL, pid);
+        return true;
+    }
+    if (!task->ptrace_wait_syscall_exit) return false;
+    task->ptrace_wait_syscall_exit = false;
+    if (!task->ptrace_syscall) return false;
+    ptrace_stop_locked(task, LINUX_SIGTRAP, true, 0, LINUX_SI_KERNEL, 0);
+    return true;
+}
+
+/** @copydoc ptrace_vfork_done_locked */
+uint32_t ptrace_vfork_done_locked(struct task *parent, struct task *child)
+{
+    if (!parent->ptrace_tracer_pid || parent->state == TASK_EXITED) return 0;
+    if (parent->ptrace_options & LINUX_PTRACE_O_TRACEVFORKDONE) {
+        const struct task *tracer = sched_find(parent->ptrace_tracer_pid);
+        if (tracer)
+            parent->ptrace_vfork_done_pid = pid_namespace_task_nr(child, tracer->pid_ns);
+    }
+    return parent->state == TASK_BLOCKED && ptrace_pending_stop_locked(parent)
+        ? parent->ptrace_tracer_pid : 0;
 }
 
 /** @brief Stop at a traced syscall entry and rewind the saved syscall frame. */
 bool ptrace_syscall_enter(struct task *task, struct trap_frame *frame)
 {
-    if (!task || !frame || !task->ptrace_tracer_pid || !task->ptrace_syscall) return false;
+    if (!task || !frame || !task->ptrace_tracer_pid) return false;
     task->ptrace_orig_rax = frame->rax;
+    task->ptrace_stop_syscall_entry = false;
+    if (!task->ptrace_syscall) return false;
     if (task->ptrace_entry_resume) {
         task->ptrace_entry_resume = false;
         return false;
@@ -120,8 +200,15 @@ bool ptrace_syscall_enter(struct task *task, struct trap_frame *frame)
 /** @brief Publish the post-syscall stop after the result is in the user frame. */
 bool ptrace_syscall_exit(struct task *task)
 {
-    if (!task || !task->ptrace_tracer_pid || !task->ptrace_syscall) return false;
+    if (!task || !task->ptrace_tracer_pid) return false;
+    if (task->vfork_child || (task->state == TASK_STOPPED &&
+        task->ptrace_event >= LINUX_PTRACE_EVENT_FORK &&
+        task->ptrace_event <= LINUX_PTRACE_EVENT_CLONE)) {
+        task->ptrace_wait_syscall_exit = true;
+        return true;
+    }
     if (task->state == TASK_STOPPED) return true;
+    if (!task->ptrace_syscall) return false;
     task->ptrace_stop_syscall_entry = false;
     return ptrace_stop(task, LINUX_SIGTRAP, true, 0, LINUX_SI_KERNEL);
 }
@@ -190,18 +277,28 @@ static int ptrace_resume(struct task *tracer, struct task *tracee, uint64_t requ
     tracee->ptrace_event = 0;
     tracee->ptrace_stop_syscall = false;
     if (signal_arg && sched_signal_user_task(tracee->pid, (int)signal_arg)) return -LINUX_EIO;
+    uint64_t flags;
+    uint32_t tracer_pid = 0;
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
     if (tracee->state == TASK_STOPPED && tracee->child_event == TASK_CHILD_EVENT_NONE) {
-        tracee->wake_tick = 0;
-        tracee->state = TASK_READY;
+        if (ptrace_pending_stop_locked(tracee)) tracer_pid = tracee->ptrace_tracer_pid;
+        else {
+            tracee->wake_tick = 0;
+            tracee->state = tracee->vfork_child ? TASK_BLOCKED : TASK_READY;
+        }
     }
     sched_request_reschedule_all_online();
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    ptrace_notify_stop(tracer_pid);
     return 0;
 }
 
 static bool ptrace_options_valid(uint64_t options)
 {
     const uint32_t supported = LINUX_PTRACE_O_TRACESYSGOOD |
-        LINUX_PTRACE_O_TRACEEXEC;
+        LINUX_PTRACE_O_TRACEEXEC | LINUX_PTRACE_O_TRACEFORK |
+        LINUX_PTRACE_O_TRACEVFORK | LINUX_PTRACE_O_TRACECLONE |
+        LINUX_PTRACE_O_TRACEVFORKDONE;
     return options <= UINT32_MAX && !((uint32_t)options & ~supported);
 }
 
@@ -483,13 +580,15 @@ int64_t syscall_ptrace(struct task *tracer, uint64_t request, uint64_t pid,
         tracee->ptrace_entry_resume=false;
         tracee->ptrace_stop_syscall_entry=false;
         tracee->ptrace_single_step=false;
+        tracee->ptrace_vfork_done_pid=0;
+        tracee->ptrace_wait_syscall_exit=false;
         tracee->frame.rflags &= ~(1ULL << 8);
         tracee->child_event=TASK_CHILD_EVENT_NONE;
         tracee->stop_signal=0;
         if (data && sched_signal_user_task(tracee->pid, (int)data)) return -LINUX_EIO;
         if (tracee->state == TASK_STOPPED && tracee->child_event == TASK_CHILD_EVENT_NONE) {
             tracee->wake_tick=0;
-            tracee->state=TASK_READY;
+            tracee->state=tracee->vfork_child ? TASK_BLOCKED : TASK_READY;
         }
         sched_request_reschedule_all_online();
         return 0;

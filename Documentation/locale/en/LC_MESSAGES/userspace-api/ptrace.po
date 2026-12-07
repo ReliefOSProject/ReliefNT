@@ -61,14 +61,20 @@ msgstr ""
 "0x80``. Exec produces ``SIGTRAP``; with ``PTRACE_O_TRACEEXEC`` enabled, "
 "it reports ``PTRACE_EVENT_EXEC``."
 
+msgid "``PTRACE_O_TRACEFORK``、``PTRACE_O_TRACEVFORK`` 和 ``PTRACE_O_TRACECLONE`` 按 clone 标志和退出信号报告创建事件，并自动跟踪新建的进程或线程。 ``PTRACE_GETEVENTMSG`` 返回跟踪者 PID 命名空间中的新任务 ID。新任务在 执行用户代码前停止，seize 关系报告 ``PTRACE_EVENT_STOP``，普通关系报告 ``SIGSTOP``。使用 ``CLONE_UNTRACED`` 时跳过自动跟踪。 ``PTRACE_O_TRACEVFORKDONE`` 在子任务 exec 或退出并解除共享地址空间后， 于父任务返回用户态前报告完成事件。"
+msgstr "``PTRACE_O_TRACEFORK``, ``PTRACE_O_TRACEVFORK`` and ``PTRACE_O_TRACECLONE`` report creation events based on the clone flags and exit signal and automatically trace the new process or thread. ``PTRACE_GETEVENTMSG`` returns the new task ID in the tracer's PID namespace. The new task stops before running user code with ``PTRACE_EVENT_STOP`` for a seized tracee, or ``SIGSTOP`` otherwise. ``CLONE_UNTRACED`` skips automatic attachment. ``PTRACE_O_TRACEVFORKDONE`` reports completion after the child releases the shared address space on exec or exit, before the parent returns to user mode."
+
+msgid "跟踪者可以等待被跟踪线程的停止和退出，无需指定 ``__WALL``。 跟踪者与自然父进程不同时，退出先报告给跟踪者，然后由自然父进程回收。"
+msgstr "A tracer can wait for a traced thread to stop or exit without ``__WALL``. When the tracer and real parent differ, the tracer observes exit first and the real parent reaps the task afterward."
+
 msgid "寄存器与内存"
 msgstr "Registers and memory"
 
 msgid "支持 ``PTRACE_GETREGS``、``PTRACE_SETREGS``、``PTRACE_GETFPREGS``、 ``PTRACE_SETFPREGS``、``PTRACE_GETREGSET`` 和 ``PTRACE_SETREGSET``。 ``NT_PRSTATUS`` 的 216 字节布局与 x86-64 Linux ``user_regs_struct`` 一致。 ``NT_PRFPREG`` 提供 512 字节的 FXSAVE 映像。在启用 XSAVE 的机器上， ``NT_X86_XSTATE`` 还提供标准 XSAVE 格式的全部已启用状态，包括 AVX 寄存器。 ``PTRACE_PEEKDATA``、 ``PTRACE_PEEKTEXT`` 和对应的 POKE 请求访问目标任务地址空间；写入会保留 VMA 原保护，并对私有文件映射执行 COW。"
 msgstr "The kernel supports ``PTRACE_GETREGS``, ``PTRACE_SETREGS``, ``PTRACE_GETFPREGS``, ``PTRACE_SETFPREGS``, ``PTRACE_GETREGSET`` and ``PTRACE_SETREGSET``. ``NT_PRSTATUS`` follows the 216-byte x86-64 Linux ``user_regs_struct`` layout. ``NT_PRFPREG`` exposes a 512-byte FXSAVE image. When XSAVE is enabled, ``NT_X86_XSTATE`` exposes the enabled components in standard XSAVE format, including AVX registers. ``PTRACE_PEEKDATA``, ``PTRACE_PEEKTEXT`` and the matching POKE requests access the tracee's address space. Writes preserve VMA protections and apply copy-on-write to private file mappings."
 
-msgid "``PTRACE_PEEKUSER`` 和 ``PTRACE_POKEUSER`` 支持对齐的 x86-64 通用寄存器字。 通过 ``struct user.u_debugreg`` 可设置四个指令断点或数据监视点。命中时调试器 收到 ``SIGTRAP``，可通过 ``PTRACE_GETSIGINFO`` 读取 ``TRAP_HWBKPT``，并通过 DR6 确定命中的槽。调试寄存器在用户态返回时装载，在进入内核时禁用。 不可写的段寄存器返回 ``EIO``。请求中无法识别的操作返回 ``EIO``；无效选项位 返回 ``EINVAL``。只有明确列出的选项 ``PTRACE_O_TRACESYSGOOD`` 与 ``PTRACE_O_TRACEEXEC`` 可用。"
-msgstr "The x86-64 user area supports aligned general-purpose register words in ``PTRACE_PEEKUSER`` and ``PTRACE_POKEUSER``. The ``struct user.u_debugreg`` array exposes four instruction breakpoints or data watchpoints. A hit reports ``SIGTRAP``; ``PTRACE_GETSIGINFO`` supplies ``TRAP_HWBKPT`` and DR6 identifies the slot. The kernel loads debug registers on user return and disables them on entry. Writes to read-only segment registers and unknown requests return ``EIO``. Invalid option bits return ``EINVAL``. Supported options are ``PTRACE_O_TRACESYSGOOD`` and ``PTRACE_O_TRACEEXEC``."
+msgid "``PTRACE_PEEKUSER`` 和 ``PTRACE_POKEUSER`` 支持对齐的 x86-64 通用寄存器字。 通过 ``struct user.u_debugreg`` 可设置四个指令断点或数据监视点。命中时调试器 收到 ``SIGTRAP``，可通过 ``PTRACE_GETSIGINFO`` 读取 ``TRAP_HWBKPT``，并通过 DR6 确定命中的槽。调试寄存器在用户态返回时装载，在进入内核时禁用。 不可写的段寄存器和无法识别的请求返回 ``EIO``。无效选项位返回 ``EINVAL``。"
+msgstr "The x86-64 user area supports aligned general-purpose register words in ``PTRACE_PEEKUSER`` and ``PTRACE_POKEUSER``. The ``struct user.u_debugreg`` array exposes four instruction breakpoints or data watchpoints. A hit reports ``SIGTRAP``; ``PTRACE_GETSIGINFO`` supplies ``TRAP_HWBKPT`` and DR6 identifies the slot. The kernel loads debug registers on user return and disables them on entry. Writes to read-only segment registers and unknown requests return ``EIO``. Invalid option bits return ``EINVAL``."
 
-msgid "其余 ptrace 请求和选项尚未实现，包括 fork/clone/exit/seccomp 事件、 ``PTRACE_LISTEN``、``PTRACE_SETSIGINFO`` 和 ``PTRACE_O_EXITKILL``。 未实现的选项不会被接受后伪装成功。"
-msgstr "Other pending requests and options include fork, clone, exit and seccomp events, ``PTRACE_LISTEN``, ``PTRACE_SETSIGINFO`` and ``PTRACE_O_EXITKILL``."
+msgid "``PTRACE_O_TRACEEXIT``、``PTRACE_O_TRACESECCOMP``、``PTRACE_LISTEN``、 ``PTRACE_SETSIGINFO`` 和 ``PTRACE_O_EXITKILL`` 尚未实现。"
+msgstr "``PTRACE_O_TRACEEXIT``, ``PTRACE_O_TRACESECCOMP``, ``PTRACE_LISTEN``, ``PTRACE_SETSIGINFO`` and ``PTRACE_O_EXITKILL`` are pending."

@@ -205,6 +205,7 @@ struct task *alloc_task_slot(void)
         if (tasks[i] && tasks[i]->state == TASK_EXITED &&
             tasks[i]->running_cpu == SCHED_CPU_NONE &&
             (tasks[i]->flags & TASK_FLAG_RESOURCES_RELEASED) &&
+            !tasks[i]->ptrace_tracer_pid &&
             !thread_group_pending(sched_task_tgid(tasks[i]), tasks[i]) &&
             (!(tasks[i]->flags & TASK_FLAG_WAITABLE_CHILD) || tasks[i]->parent_pid == 0)) {
             cpu_accounting_retire_thread(tasks[i]);
@@ -718,6 +719,8 @@ static void sched_ptrace_tracer_exit_locked(uint32_t tracer_tgid)
         tracee->ptrace_options = 0;
         tracee->ptrace_event = 0;
         tracee->ptrace_event_message = 0;
+        tracee->ptrace_vfork_done_pid = 0;
+        tracee->ptrace_wait_syscall_exit = false;
         tracee->ptrace_seized = false;
         tracee->ptrace_syscall = false;
         tracee->ptrace_stop_syscall = false;
@@ -725,11 +728,13 @@ static void sched_ptrace_tracer_exit_locked(uint32_t tracer_tgid)
         tracee->ptrace_stop_syscall_entry = false;
         tracee->ptrace_single_step = false;
         tracee->frame.rflags &= ~(1ULL << 8);
+        if (tracee->state == TASK_EXITED && (tracee->flags & TASK_FLAG_RESOURCES_RELEASED))
+            sched_notify_parent_exit_locked(tracee);
         if (!ptrace_stopped) continue;
         tracee->child_event = TASK_CHILD_EVENT_NONE;
         tracee->stop_signal = 0;
         tracee->wake_tick = 0;
-        tracee->state = TASK_READY;
+        tracee->state = tracee->vfork_child ? TASK_BLOCKED : TASK_READY;
         wake = true;
     }
     if (wake) sched_request_reschedule_all_online();
@@ -893,8 +898,9 @@ void sched_release_task_resources(struct task *task)
         uint64_t vfork_flags;
         kernel_spin_lock_irqsave(&scheduler_lock, &vfork_flags);
         vfork_parent_exit_locked(task);
-        vfork_child_done_locked(task);
+        uint32_t tracer_pid = vfork_child_done_locked(task);
         kernel_spin_unlock_irqrestore(&scheduler_lock, vfork_flags);
+        if (ptrace_notify_stop) ptrace_notify_stop(tracer_pid);
     }
     sched_release_task_signals(task);
 #ifdef CONFIG_SECCOMP_FILTER

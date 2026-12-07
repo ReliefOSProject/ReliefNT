@@ -57,14 +57,20 @@ msgstr ""
 " として識別します。exec では ``SIGTRAP`` が発生し、``PTRACE_O_TRACEEXEC`` を有効にした場合は "
 "``PTRACE_EVENT_EXEC`` を報告します。"
 
+msgid "``PTRACE_O_TRACEFORK``、``PTRACE_O_TRACEVFORK`` 和 ``PTRACE_O_TRACECLONE`` 按 clone 标志和退出信号报告创建事件，并自动跟踪新建的进程或线程。 ``PTRACE_GETEVENTMSG`` 返回跟踪者 PID 命名空间中的新任务 ID。新任务在 执行用户代码前停止，seize 关系报告 ``PTRACE_EVENT_STOP``，普通关系报告 ``SIGSTOP``。使用 ``CLONE_UNTRACED`` 时跳过自动跟踪。 ``PTRACE_O_TRACEVFORKDONE`` 在子任务 exec 或退出并解除共享地址空间后， 于父任务返回用户态前报告完成事件。"
+msgstr "``PTRACE_O_TRACEFORK``、``PTRACE_O_TRACEVFORK``、``PTRACE_O_TRACECLONE`` は clone のフラグと終了シグナルに応じて作成イベントを報告し、新しいプロセスやスレッドを自動的にトレースします。``PTRACE_GETEVENTMSG`` はトレーサーの PID 名前空間における新しいタスクの ID を返します。新しいタスクはユーザーコードを実行する前に停止し、seize でトレースした場合は ``PTRACE_EVENT_STOP``、それ以外は ``SIGSTOP`` を報告します。``CLONE_UNTRACED`` を指定すると自動アタッチを省略します。``PTRACE_O_TRACEVFORKDONE`` は子タスクが exec または終了で共有アドレス空間を解放した後、親がユーザーモードに戻る前に完了を報告します。"
+
+msgid "跟踪者可以等待被跟踪线程的停止和退出，无需指定 ``__WALL``。 跟踪者与自然父进程不同时，退出先报告给跟踪者，然后由自然父进程回收。"
+msgstr "トレーサーは ``__WALL`` を指定せずにトレース対象のスレッドの停止や終了を待つことができます。トレーサーと実際の親プロセスが異なる場合、トレーサーが先に終了を確認し、その後で親プロセスがタスクを回収します。"
+
 msgid "寄存器与内存"
 msgstr "レジスターとメモリー"
 
 msgid "支持 ``PTRACE_GETREGS``、``PTRACE_SETREGS``、``PTRACE_GETFPREGS``、 ``PTRACE_SETFPREGS``、``PTRACE_GETREGSET`` 和 ``PTRACE_SETREGSET``。 ``NT_PRSTATUS`` 的 216 字节布局与 x86-64 Linux ``user_regs_struct`` 一致。 ``NT_PRFPREG`` 提供 512 字节的 FXSAVE 映像。在启用 XSAVE 的机器上， ``NT_X86_XSTATE`` 还提供标准 XSAVE 格式的全部已启用状态，包括 AVX 寄存器。 ``PTRACE_PEEKDATA``、 ``PTRACE_PEEKTEXT`` 和对应的 POKE 请求访问目标任务地址空间；写入会保留 VMA 原保护，并对私有文件映射执行 COW。"
 msgstr "``PTRACE_GETREGS``、``PTRACE_SETREGS``、``PTRACE_GETFPREGS``、``PTRACE_SETFPREGS``、``PTRACE_GETREGSET``、``PTRACE_SETREGSET`` に対応しています。``NT_PRSTATUS`` は x86-64 Linux の 216 バイトの ``user_regs_struct`` レイアウトに従います。``NT_PRFPREG`` は 512 バイトの FXSAVE イメージを公開します。XSAVE が有効な場合、``NT_X86_XSTATE`` は AVX レジスターを含む有効な状態を標準 XSAVE 形式で公開します。``PTRACE_PEEKDATA``、``PTRACE_PEEKTEXT`` と対応する POKE 要求は対象タスクのアドレス空間にアクセスします。書き込みは VMA の保護を維持し、プライベートなファイルマッピングにコピーオンライトを適用します。"
 
-msgid "``PTRACE_PEEKUSER`` 和 ``PTRACE_POKEUSER`` 支持对齐的 x86-64 通用寄存器字。 通过 ``struct user.u_debugreg`` 可设置四个指令断点或数据监视点。命中时调试器 收到 ``SIGTRAP``，可通过 ``PTRACE_GETSIGINFO`` 读取 ``TRAP_HWBKPT``，并通过 DR6 确定命中的槽。调试寄存器在用户态返回时装载，在进入内核时禁用。 不可写的段寄存器返回 ``EIO``。请求中无法识别的操作返回 ``EIO``；无效选项位 返回 ``EINVAL``。只有明确列出的选项 ``PTRACE_O_TRACESYSGOOD`` 与 ``PTRACE_O_TRACEEXEC`` 可用。"
-msgstr "``PTRACE_PEEKUSER`` と ``PTRACE_POKEUSER`` は、x86-64 のアラインされた汎用レジスターのワードに対応しています。``struct user.u_debugreg`` で、四つの命令ブレークポイントまたはデータウォッチポイントを設定できます。ヒット時は ``SIGTRAP`` が報告され、``PTRACE_GETSIGINFO`` で ``TRAP_HWBKPT`` を、DR6 でスロット番号を取得できます。デバッグレジスターはユーザー空間への復帰時にロードされ、カーネルへの進入時に無効になります。読み取り専用のセグメントレジスターへの書き込みと未知の要求は ``EIO``、無効なオプションビットは ``EINVAL`` を返します。``PTRACE_O_TRACESYSGOOD`` と ``PTRACE_O_TRACEEXEC`` が使用できます。"
+msgid "``PTRACE_PEEKUSER`` 和 ``PTRACE_POKEUSER`` 支持对齐的 x86-64 通用寄存器字。 通过 ``struct user.u_debugreg`` 可设置四个指令断点或数据监视点。命中时调试器 收到 ``SIGTRAP``，可通过 ``PTRACE_GETSIGINFO`` 读取 ``TRAP_HWBKPT``，并通过 DR6 确定命中的槽。调试寄存器在用户态返回时装载，在进入内核时禁用。 不可写的段寄存器和无法识别的请求返回 ``EIO``。无效选项位返回 ``EINVAL``。"
+msgstr "``PTRACE_PEEKUSER`` と ``PTRACE_POKEUSER`` は、x86-64 のアラインされた汎用レジスターのワードに対応しています。``struct user.u_debugreg`` で、四つの命令ブレークポイントまたはデータウォッチポイントを設定できます。ヒット時は ``SIGTRAP`` が報告され、``PTRACE_GETSIGINFO`` で ``TRAP_HWBKPT`` を、DR6 でスロット番号を取得できます。デバッグレジスターはユーザー空間への復帰時にロードされ、カーネルへの進入時に無効になります。読み取り専用のセグメントレジスターへの書き込みと未知の要求は ``EIO``、無効なオプションビットは ``EINVAL`` を返します。"
 
-msgid "其余 ptrace 请求和选项尚未实现，包括 fork/clone/exit/seccomp 事件、 ``PTRACE_LISTEN``、``PTRACE_SETSIGINFO`` 和 ``PTRACE_O_EXITKILL``。 未实现的选项不会被接受后伪装成功。"
-msgstr "残りの要求やオプションには、fork、clone、exit、seccomp イベント、``PTRACE_LISTEN``、``PTRACE_SETSIGINFO``、``PTRACE_O_EXITKILL`` があります。"
+msgid "``PTRACE_O_TRACEEXIT``、``PTRACE_O_TRACESECCOMP``、``PTRACE_LISTEN``、 ``PTRACE_SETSIGINFO`` 和 ``PTRACE_O_EXITKILL`` 尚未实现。"
+msgstr "``PTRACE_O_TRACEEXIT``、``PTRACE_O_TRACESECCOMP``、``PTRACE_LISTEN``、``PTRACE_SETSIGINFO``、``PTRACE_O_EXITKILL`` は未実装です。"

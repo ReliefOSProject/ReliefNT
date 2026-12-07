@@ -705,7 +705,7 @@ int64_t sched_create_user_task(const char *name, uint64_t entry, uint64_t stack_
  * simply loses the stale child pointer and invalidates OOM snapshots.
  * @param child Execution-owned child, nullable, under scheduler_lock.
  */
-void vfork_child_done_locked(struct task *child);
+uint32_t vfork_child_done_locked(struct task *child);
 
 /** @brief Drop a dying parent's vfork link and invalidate OOM snapshots.
  * @param parent Execution-owned parent, nullable, under scheduler_lock.

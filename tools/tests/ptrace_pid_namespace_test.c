@@ -160,7 +160,7 @@ static void check_ptrace(struct task *tracer)
     assert(tracee->frame.rax == 91);
     assert(syscall_ptrace(tracer, LINUX_PTRACE_PEEKUSER, tracee->pid, 1, 0) == -LINUX_EIO);
     assert(syscall_ptrace(tracer, LINUX_PTRACE_SETOPTIONS, tracee->pid, 0,
-                          LINUX_PTRACE_O_TRACEFORK) == -LINUX_EINVAL);
+                          LINUX_PTRACE_O_TRACESECCOMP) == -LINUX_EINVAL);
 
     struct test_iovec iov = {(uint64_t)(uintptr_t)&regs, sizeof(regs)};
     assert(!syscall_ptrace(tracer, LINUX_PTRACE_GETREGSET, tracee->pid,

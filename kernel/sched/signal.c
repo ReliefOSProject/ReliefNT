@@ -53,26 +53,42 @@ void sched_wake_process_signal(uint32_t tgid, uint64_t bit)
     if (woke) sched_request_reschedule_all_online();
 }
 
-/** @brief Notify the current parent of a waitable group exit if not yet reported.
- * @param leader Group leader, nullable. Caller holds scheduler_lock.
+/** @brief Queue a scheduler-generated child notification and wake eligible waiters.
+ * @param tgid Internal recipient group ID.
+ * @param sig Signal selected by the exit relationship.
+ * Caller holds scheduler_lock.
  */
-void sched_notify_parent_exit_locked(struct task *leader)
+static void sched_notify_child_locked(uint32_t tgid, unsigned sig)
 {
-    if (!leader || leader->state != TASK_EXITED || leader->running_cpu != SCHED_CPU_NONE ||
-        thread_group_pending(leader->pid, leader) || leader->parent_exit_notified) return;
-    leader->parent_exit_notified = 1;
-    unsigned sig = leader->parent_exit_signal;
-    if (leader->parent_pid && sig && sig < KERNEL_SIGNAL_ACTION_MAX) {
-        for (uint32_t i = 0; i < task_count; ++i) {
-            struct task *parent = tasks[i];
-            if (sched_task_tgid(parent) != leader->parent_pid || parent->state == TASK_EXITED) continue;
-            if (sched_task_actions(parent)[sig].handler != 1) {
-                uint64_t bit = 1ULL << (sig - 1);
-                __atomic_fetch_or(sched_task_process_pending(parent), bit, __ATOMIC_SEQ_CST);
-                sched_wake_process_signal(leader->parent_pid, bit);
-            }
-            break;
+    if (!tgid || !sig || sig >= KERNEL_SIGNAL_ACTION_MAX) return;
+    for (uint32_t i = 0; i < task_count; ++i) {
+        struct task *parent = tasks[i];
+        if (sched_task_tgid(parent) != tgid || parent->state == TASK_EXITED) continue;
+        if (sched_task_actions(parent)[sig].handler != 1) {
+            uint64_t bit = 1ULL << (sig - 1);
+            __atomic_fetch_or(sched_task_process_pending(parent), bit, __ATOMIC_SEQ_CST);
+            sched_wake_process_signal(tgid, bit);
         }
+        break;
+    }
+}
+
+/** @brief Notify the tracer or natural parent of an eligible exit.
+ * @param task Retired task, nullable. Caller holds scheduler_lock.
+ */
+void sched_notify_parent_exit_locked(struct task *task)
+{
+    if (!task || task->state != TASK_EXITED || task->running_cpu != SCHED_CPU_NONE) return;
+    bool leader = task->pid == sched_task_tgid(task);
+    if (leader && thread_group_pending(task->pid, task)) return;
+    if (task->ptrace_tracer_pid) {
+        if (!task->ptrace_exit_notified) {
+            task->ptrace_exit_notified = true;
+            sched_notify_child_locked(task->ptrace_tracer_pid, LINUX_SIGCHLD);
+        }
+    } else if (leader && !task->parent_exit_notified) {
+        task->parent_exit_notified = 1;
+        sched_notify_child_locked(task->parent_pid, task->parent_exit_signal);
     }
 }
 
@@ -84,7 +100,9 @@ void sched_notify_parent_exit(struct task *task)
 {
     uint64_t flags;
     kernel_spin_lock_irqsave(&scheduler_lock, &flags);
-    sched_notify_parent_exit_locked(sched_find(sched_task_tgid(task)));
+    sched_notify_parent_exit_locked(task);
+    if (task->pid != sched_task_tgid(task))
+        sched_notify_parent_exit_locked(sched_find(sched_task_tgid(task)));
     kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
 }
 

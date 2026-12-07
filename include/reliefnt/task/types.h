@@ -559,6 +559,9 @@ struct task {
     uint64_t ptrace_debug_address[4];
     uint64_t ptrace_dr6, ptrace_dr7;
     int32_t ptrace_trap_code;
+    uint32_t ptrace_vfork_done_pid;
+    bool ptrace_wait_syscall_exit;
+    bool ptrace_exit_notified;
     bool ptrace_seized;
     bool ptrace_syscall;
     bool ptrace_stop_syscall;

@@ -21,6 +21,17 @@
 exec 产生 ``SIGTRAP``；设置 ``PTRACE_O_TRACEEXEC`` 时报告
 ``PTRACE_EVENT_EXEC``。
 
+``PTRACE_O_TRACEFORK``、``PTRACE_O_TRACEVFORK`` 和 ``PTRACE_O_TRACECLONE``
+按 clone 标志和退出信号报告创建事件，并自动跟踪新建的进程或线程。
+``PTRACE_GETEVENTMSG`` 返回跟踪者 PID 命名空间中的新任务 ID。新任务在
+执行用户代码前停止，seize 关系报告 ``PTRACE_EVENT_STOP``，普通关系报告
+``SIGSTOP``。使用 ``CLONE_UNTRACED`` 时跳过自动跟踪。
+``PTRACE_O_TRACEVFORKDONE`` 在子任务 exec 或退出并解除共享地址空间后，
+于父任务返回用户态前报告完成事件。
+
+跟踪者可以等待被跟踪线程的停止和退出，无需指定 ``__WALL``。
+跟踪者与自然父进程不同时，退出先报告给跟踪者，然后由自然父进程回收。
+
 寄存器与内存
 ============
 
@@ -37,10 +48,7 @@ exec 产生 ``SIGTRAP``；设置 ``PTRACE_O_TRACEEXEC`` 时报告
 通过 ``struct user.u_debugreg`` 可设置四个指令断点或数据监视点。命中时调试器
 收到 ``SIGTRAP``，可通过 ``PTRACE_GETSIGINFO`` 读取 ``TRAP_HWBKPT``，并通过
 DR6 确定命中的槽。调试寄存器在用户态返回时装载，在进入内核时禁用。
-不可写的段寄存器返回 ``EIO``。请求中无法识别的操作返回 ``EIO``；无效选项位
-返回 ``EINVAL``。只有明确列出的选项
-``PTRACE_O_TRACESYSGOOD`` 与 ``PTRACE_O_TRACEEXEC`` 可用。
+不可写的段寄存器和无法识别的请求返回 ``EIO``。无效选项位返回 ``EINVAL``。
 
-其余 ptrace 请求和选项尚未实现，包括 fork/clone/exit/seccomp 事件、
-``PTRACE_LISTEN``、``PTRACE_SETSIGINFO`` 和 ``PTRACE_O_EXITKILL``。
-未实现的选项不会被接受后伪装成功。
+``PTRACE_O_TRACEEXIT``、``PTRACE_O_TRACESECCOMP``、``PTRACE_LISTEN``、
+``PTRACE_SETSIGINFO`` 和 ``PTRACE_O_EXITKILL`` 尚未实现。

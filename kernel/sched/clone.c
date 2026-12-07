@@ -82,19 +82,22 @@ static int task_promote_shared(struct task *task, uint64_t flags)
  * was concurrently killed or stopped keeps its terminal/job-control state and
  * simply loses the stale child pointer. Invalidates OOM holder validation.
  * @param child Execution-owned vfork child, nullable, under scheduler_lock.
+ * @return Internal tracer PID if completion published a new stop, or zero.
  */
-void vfork_child_done_locked(struct task *child)
+uint32_t vfork_child_done_locked(struct task *child)
 {
     struct task *parent = child ? child->vfork_parent : NULL;
-    if (!parent) return;
+    if (!parent) return 0;
     child->vfork_parent = NULL;
     if (parent->vfork_child == child) parent->vfork_child = NULL;
     if (sched_oom_membership_changed) sched_oom_membership_changed();
+    uint32_t tracer_pid = ptrace_vfork_done_locked ? ptrace_vfork_done_locked(parent, child) : 0;
     if (parent->state == TASK_BLOCKED) {
         parent->wake_tick = 0;
         parent->state = TASK_READY;
         sched_request_reschedule_all_online();
     }
+    return tracer_pid;
 }
 
 /** @brief Drop a dying parent's vfork link and invalidate OOM holder validation.
@@ -123,8 +126,9 @@ void sched_vfork_child_done(struct task *child)
     if (!child) return;
     uint64_t flags;
     kernel_spin_lock_irqsave(&scheduler_lock, &flags);
-    vfork_child_done_locked(child);
+    uint32_t tracer_pid = vfork_child_done_locked(child);
     kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    if (ptrace_notify_stop) ptrace_notify_stop(tracer_pid);
 }
 
 /** @brief Validate clone flags and namespace privilege before TID outputs.
@@ -388,6 +392,9 @@ int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flag
     __builtin_memset(child->ptrace_debug_address, 0, sizeof(child->ptrace_debug_address));
     child->ptrace_dr6 = child->ptrace_dr7 = 0;
     child->ptrace_trap_code = 0;
+    child->ptrace_vfork_done_pid = 0;
+    child->ptrace_wait_syscall_exit = false;
+    child->ptrace_exit_notified = false;
     child->ptrace_seized = false;
     child->ptrace_syscall = false;
     child->ptrace_stop_syscall = false;
@@ -631,8 +638,10 @@ int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flag
     if (cgroup2_fork_commit) cgroup2_fork_commit(child, parent);
     ++proc_created;
     child->state = TASK_READY;
+    uint32_t tracer_pid = ptrace_fork_locked ? ptrace_fork_locked(parent, child, flags) : 0;
     sched_request_reschedule_all_online();
     kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
+    if (ptrace_notify_stop) ptrace_notify_stop(tracer_pid);
     if (cgroup2_kick) cgroup2_kick();
     /* Execution ownership keeps the published child stable while this
      * non-scheduler-locked healthy-path MM identity preparation runs. */

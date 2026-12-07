@@ -389,6 +389,26 @@ bool ptrace_trap(struct task *task, struct trap_frame *frame);
 bool ptrace_debug_trap(struct task *task, struct trap_frame *frame,
                        uint64_t status) __attribute__((weak));
 bool ptrace_exec_event(struct task *task);
+/** @brief Publish the parent event and the automatically attached child's stop.
+ * @param parent Creating tracee under scheduler_lock.
+ * @param child Fully initialized child before either task can run.
+ * @param flags Linux clone flags, including the exit signal.
+ * @return Internal tracer PID to notify after unlocking, or zero.
+ */
+uint32_t ptrace_fork_locked(struct task *parent, struct task *child,
+                            uint64_t flags) __attribute__((weak));
+/** @brief Report vfork completion before the parent's user return.
+ * @param parent Parent whose vfork link was cleared under scheduler_lock.
+ * @param child Completing child with its PID mapping still intact.
+ * @return Internal tracer PID if a new stop is now visible, or zero.
+ */
+uint32_t ptrace_vfork_done_locked(struct task *parent,
+                                  struct task *child) __attribute__((weak));
+/** @brief Send the SIGCHLD notification for a published ptrace stop.
+ * @param tracer_pid Internal tracer thread-group ID, or zero for no stop.
+ * Caller holds execution ownership without scheduler_lock.
+ */
+void ptrace_notify_stop(uint32_t tracer_pid) __attribute__((weak));
 /**
  * @brief Validate an extensible Linux clone3 request and create its child.
  * @param frame Live parent trap frame, copied into the child with rax zero.
