@@ -63,6 +63,9 @@ msgstr ""
 "をサポートします。絶対期限は作成時に選択したクロックで解釈され、周期的な満了は読み取り可能な回数に累積されます。``timerfd_settime()``"
 " の ``it_value`` がゼロの場合、``TFD_TIMER_ABSTIME`` モードでもタイマーを解除します。"
 
+msgid "``CLOCK_REALTIME`` 的相对定时器按单调时间运行。绝对定时器随实时时钟跳变 调整剩余时间。使用 ``TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET`` 时， 跳变会使描述符可读，下一次读取返回 ``ECANCELED``。取消仍待处理时用同样 的标志重新设定，系统调用会应用新期限并返回 ``ECANCELED``。"
+msgstr "相対 ``CLOCK_REALTIME`` タイマーは単調時刻で動作します。絶対タイマーは実時間のジャンプに追従します。``TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET`` を指定すると、ジャンプで記述子が読み取り可能になり、次の読み取りは ``ECANCELED`` を返します。キャンセルが保留中に同じフラグで再設定すると、新しい期限を設定して ``ECANCELED`` を返します。"
+
 msgid ""
 "``CLOCK_BOOTTIME`` 使用现有启动时间时钟，当前与单调时钟共用计时来源。 官方 systemd 的 DHCP "
 "重传定时器通过该接口运行。"

@@ -2,6 +2,8 @@
 #include <assert.h>
 #include <stdio.h>
 #include "../../kernel/time/time.c"
+
+void kernel_poll_readiness_notify(void) { }
 static unsigned held;
 /** @brief Supply scheduler-owned CPU times and check timekeeper lock ordering. */
 int sched_cpu_clock_get(int32_t clock, bool resolution, struct linux_timespec *value)

@@ -254,6 +254,11 @@ int time_clock_get(int clock, struct linux_timespec *out)
 }
 static struct fixture_pte {
     const struct address_space *as;
+uint64_t time_realtime_snapshot(struct linux_timespec *value)
+{
+    time_clock_get(LINUX_CLOCK_REALTIME, value);
+    return 0;
+}
     uint64_t page, phys, flags;
 } fixture_ptes[32];
 static unsigned fixture_pte_count;

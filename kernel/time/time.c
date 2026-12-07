@@ -18,6 +18,7 @@
 #include <reliefnt/smp.h>
 #include <reliefnt/vdso_data.h>
 #include <reliefnt/lock.h>
+#include <reliefnt/wait.h>
 #include <linux/errno.h>
 
 #include "../../arch/x86_64/port.h"
@@ -43,6 +44,7 @@ static uint64_t wall_unix_seconds;
 static uint64_t monotonic_seconds, monotonic_ns;
 static struct kernel_spinlock clock_lock = KERNEL_SPINLOCK_INIT;
 static uint64_t wall_fraction_ns;
+static uint64_t realtime_sequence;
 static uint8_t wall_clock_valid;
 static volatile uint16_t pit_divisor;
 /* TSC interpolation replaces the PIT counter port reads on the steady-state
@@ -819,6 +821,20 @@ int time_clock_get(int32_t clock, struct linux_timespec *value)
     return result;
 }
 
+/** @brief Return a realtime timestamp and its step sequence from one sample.
+ * @param value Writable clock result.
+ * @return Sequence protected by the clock lock.
+ */
+uint64_t time_realtime_snapshot(struct linux_timespec *value)
+{
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&clock_lock, &flags);
+    time_clock_get_locked(LINUX_CLOCK_REALTIME, value);
+    uint64_t sequence = realtime_sequence;
+    kernel_spin_unlock_irqrestore(&clock_lock, flags);
+    return sequence;
+}
+
 /**
  * @brief Validate a supported Linux clock and copy its current resolution.
  * @param clock Linux clock selector.
@@ -1038,6 +1054,10 @@ int time_set_wall_clock_ns(uint64_t unix_seconds, uint32_t nanoseconds)
     }
     uint64_t flags;
     kernel_spin_lock_irqsave(&clock_lock, &flags);
+    struct linux_timespec previous;
+    time_clock_get_locked(LINUX_CLOCK_REALTIME, &previous);
+    bool stepped = (uint64_t)previous.tv_sec != unix_seconds ||
+                   (uint32_t)previous.tv_nsec != nanoseconds;
     uint64_t sample = time_rdtsc();
     time_hres_refresh_safety_locked(sample);
     if (tsc_trusted) time_hres_settle_locked(sample);
@@ -1046,11 +1066,13 @@ int time_set_wall_clock_ns(uint64_t unix_seconds, uint32_t nanoseconds)
     wall_clock_valid = 1;
     hres_realtime.sec = (int64_t)unix_seconds;
     hres_realtime.nsec = nanoseconds;
+    if (stepped) ++realtime_sequence;
     time_discipline_clear();
     if (tsc_trusted) time_hres_configure_locked(sample, time_discipline_peek_tick_ns());
     time_hres_refresh_safety_locked(sample);
     time_vdso_publish_locked();
     kernel_spin_unlock_irqrestore(&clock_lock, flags);
+    if (stepped) kernel_poll_readiness_notify();
     console_info("[reliefnt] wall clock set %u-%u-%u %u:%u:%u\n",
                    info.year, info.month, info.day, info.hour,
                    info.minute, info.second);

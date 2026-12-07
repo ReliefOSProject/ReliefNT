@@ -28,7 +28,7 @@ UNREACHED(int64_t, task_signalfd_read, (struct task *t, struct task_file *f, uin
 UNREACHED(int64_t, task_signalfd_readv,
           (struct task *t, struct task_file *f, uint64_t a, uint64_t n, uint32_t flags))
 UNREACHED(int, sched_signal_user_task, (uint32_t pid, int sig))
-UNREACHED(void, task_timerfd_update, (struct task_timerfd *timer))
+UNREACHED(int, task_timerfd_take, (struct task_timerfd *timer, uint64_t *out))
 UNREACHED(int, task_shm_read, (struct task_file *f, void *b, uint32_t n))
 UNREACHED(int, task_shm_write, (struct task_file *f, const void *b, uint32_t n))
 UNREACHED(int, kernel_random_fill, (void *b, size_t n))

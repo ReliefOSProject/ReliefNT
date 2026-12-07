@@ -20,7 +20,7 @@ class ProcfsTests(unittest.TestCase):
                                 f"tools/tests/{fixture}.c", "fs/vfs/mount_tree.c", "fs/vfs/lookup_cache.c", "fs/vfs/mount_table.c",
                                 "fs/vfs/path.c", "fs/vfs/file.c", "fs/vfs/open.c", "fs/vfs/pseudo.c",
                                 "fs/vfs/attributes.c", "fs/proc/mount.c", "fs/nsfs/namespace.c", "fs/proc/views.c",
-                                "kernel/syscall/fd/proc.c", "fs/vfs/exec_file.c",
+                                "kernel/syscall/fd/proc.c", "kernel/syscall/event/timerfd.c", "fs/vfs/exec_file.c",
                                 "kernel/sched/identity.c", "kernel/sched/user_namespace.c",
                                 "kernel/sched/pid_namespace.c", "kernel/init/uts.c",
                                 "fs/security/access.c", "net/namespace/namespace.c",

@@ -3,15 +3,15 @@
 #include <reliefnt/proc_stats.h>
 
 /** @brief Emit a Linux timerfd duration as a seconds/nanoseconds pair.
- * @param s Required output. @param ticks Monotonic remaining/interval ticks.
+ * @param s Required output. @param value Remaining duration or interval.
  * No allocation, timer update, or reference ownership change.
  */
-static void proc_timer_duration(struct text_stream *s, uint64_t ticks)
+static void proc_timer_duration(struct text_stream *s, struct linux_timespec value)
 {
     text_string(s, "(");
-    text_unsigned(s, ticks / RELIEFNT_TICK_HZ);
+    text_unsigned(s, value.tv_sec);
     text_string(s, ", ");
-    text_unsigned(s, (ticks % RELIEFNT_TICK_HZ) * (1000000000ULL / RELIEFNT_TICK_HZ));
+    text_unsigned(s, value.tv_nsec);
     text_string(s, ")\n");
 }
 
@@ -41,25 +41,18 @@ int proc_fd_details(struct task_file *file, struct text_stream *s)
     }
     if ((file->flags & TASK_FILE_FLAG_TIMERFD) && file->aux) {
         const struct task_timerfd *t = (const void *)(uintptr_t)file->aux;
-        uint64_t now = time_ticks(), expirations = t->expirations,
-                 remaining = t->expiry_tick > now ? t->expiry_tick - now : 0;
-        if (t->expiry_tick && t->expiry_tick <= now) {
-            uint64_t periods =
-                t->interval_ticks ? (now - t->expiry_tick) / t->interval_ticks + 1 : 1;
-            expirations = periods > UINT64_MAX - expirations ? UINT64_MAX : expirations + periods;
-            if (t->interval_ticks)
-                remaining = t->interval_ticks - (now - t->expiry_tick) % t->interval_ticks;
-        }
+        struct linux_itimerspec value;
+        uint64_t expirations = task_timerfd_info(t, &value);
         text_string(s, "clockid: ");
         text_signed(s, t->clockid);
         text_string(s, "\nticks: ");
         text_unsigned(s, expirations);
-        text_string(s, "\nsettime flags: ");
-        text_hex(s, t->flags, 8);
+        text_string(s, "\nsettime flags: 0");
+        text_unsigned(s, t->settime_flags);
         text_string(s, "\nit_value: ");
-        proc_timer_duration(s, remaining);
+        proc_timer_duration(s, value.it_value);
         text_string(s, "it_interval: ");
-        proc_timer_duration(s, t->interval_ticks);
+        proc_timer_duration(s, value.it_interval);
     }
     if ((file->flags & TASK_FILE_FLAG_EPOLL) && file->aux) {
         const struct task_epoll *epoll = (const void *)(uintptr_t)file->aux;

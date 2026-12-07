@@ -20,6 +20,10 @@ static uint64_t epoll_event_generation(const struct task_file *file, uint32_t *p
         *progress_events |= EPOLLERR;
         return generation;
     }
+    if (file && (file->flags & TASK_FILE_FLAG_TIMERFD) && file->aux) {
+        const struct task_timerfd *timer = (const void *)(uintptr_t)file->aux;
+        return timer->event_generation;
+    }
     if (file && (file->flags & TASK_FILE_FLAG_DEV_NODE) &&
         (file->node.first_cluster == STORAGE_DEV_KIND_MOUSE ||
          file->node.first_cluster == STORAGE_DEV_KIND_KEYBOARD))

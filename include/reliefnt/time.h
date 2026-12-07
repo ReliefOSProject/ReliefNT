@@ -21,6 +21,11 @@ int time_adjust(struct linux_timex *value, bool privileged);
  * the IRQ-safe clock lock. No allocation, scheduling or hardware wait.
  */
 int time_clock_get(int32_t clock, struct linux_timespec *value);
+/** @brief Sample realtime and its discontinuous-change sequence under one lock.
+ * @param value Writable realtime timestamp.
+ * @return Sequence incremented on each discontinuous change to realtime.
+ */
+uint64_t time_realtime_snapshot(struct linux_timespec *value);
 /**
  * @brief Validate a supported Linux clock and copy its current resolution.
  * @param clock Linux clock selector.

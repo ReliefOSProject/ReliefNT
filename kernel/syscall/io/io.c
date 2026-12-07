@@ -371,12 +371,9 @@ int64_t syscall_io_read_iter(uint64_t a0, uint64_t a1, uint64_t a2, enum pty_rea
         struct task_timerfd *timer = (struct task_timerfd *)(uintptr_t)file->aux;
         uint64_t value;
         if (a2 < sizeof(uint64_t)) return -RELIEFOS_EINVAL;
-        task_timerfd_update(timer);
-        if (!timer || !timer->expirations) return -RELIEFOS_EAGAIN;
-        value = timer->expirations;
-        timer->expirations = 0;
-        *(uint64_t *)(uintptr_t)a1 = value;
-        return sizeof(uint64_t);
+        int result = task_timerfd_take(timer, &value);
+        if (result > 0) *(uint64_t *)(uintptr_t)a1 = value;
+        return result;
     }
     if (file->flags & TASK_FILE_FLAG_DEV_SHM) {
 #ifdef CONFIG_SWAP

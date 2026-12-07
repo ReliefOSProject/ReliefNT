@@ -95,9 +95,15 @@
 
 struct task_timerfd {
     int32_t clockid;
-    uint32_t flags;
-    uint64_t expiry_tick;
-    uint64_t interval_ticks;
+    int32_t deadline_clock;
+    uint32_t settime_flags;
+    bool cancel_on_set;
+    bool canceled;
+    bool expired;
+    uint64_t realtime_sequence;
+    uint64_t event_generation;
+    uint64_t expiry_ns;
+    uint64_t interval_ns;
     uint64_t expirations;
 };
 
@@ -883,7 +889,20 @@ int task_pty_endpoint_path(const char *path, uint32_t *pty_id);
 
 int64_t syscall_eventfd_create(uint64_t initial, uint32_t flags);
 
+/** @brief Latch any clock cancellation or expiry while holding task execution ownership. */
 void task_timerfd_update(struct task_timerfd *timer);
+/** @brief Consume one cancellation or counter from the timer.
+ * @param timer Retained timer under execution ownership.
+ * @param out Writable counter on a successful read.
+ * @return Eight bytes, -ECANCELED or -EAGAIN.
+ */
+int task_timerfd_take(struct task_timerfd *timer, uint64_t *out);
+/** @brief Sample fdinfo without consuming readiness or rearming the timer.
+ * @param timer Retained timer under execution ownership.
+ * @param value Writable remaining time and interval.
+ * @return Number of pending expiry and cancellation notifications.
+ */
+uint64_t task_timerfd_info(const struct task_timerfd *timer, struct linux_itimerspec *value);
 
 /**
  * @brief Create an independent REALTIME, MONOTONIC or BOOTTIME timer descriptor.

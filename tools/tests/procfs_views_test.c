@@ -325,12 +325,13 @@ static void fd_details(void)
     read_all("/proc/self/fdinfo/4");
     assert(strstr(output, "pos:\t123\n") && strstr(output, "flags:\t02002\n"));
     struct task_timerfd timer = {
-        .clockid = 1, .expiry_tick = 120, .interval_ticks = 10, .expirations = 2};
+        .clockid = 1, .deadline_clock = 1, .expiry_ns = 99900000000ULL,
+        .interval_ns = 100000000, .expirations = 2};
     f->flags = TASK_FILE_FLAG_TIMERFD;
     f->aux = (uintptr_t)&timer;
     read_all("/proc/self/fdinfo/3");
-    assert(strstr(output, "ticks: 3\n") && strstr(output, "it_value: (0, 70000000)\n"));
-    assert(timer.expirations == 2 && timer.expiry_tick == 120);
+    assert(strstr(output, "ticks: 3\n") && strstr(output, "it_value: (0, 0)\n"));
+    assert(timer.expirations == 2 && timer.expiry_ns == 99900000000ULL);
     f->socket_ino = (1ULL << 60) | 123;
     f->flags = TASK_FILE_FLAG_SOCKET;
     f->aux = 123;

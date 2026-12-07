@@ -63,7 +63,7 @@ static int64_t io_regular_backend(struct task *task,struct task_file *file,uint6
 #define task_device_write_length IO_UNAVAILABLE
 #define task_device_write IO_UNAVAILABLE
 #define task_device_read IO_UNAVAILABLE
-#define task_timerfd_update IO_UNAVAILABLE
+#define task_timerfd_take IO_UNAVAILABLE
 #define proc_readdir IO_UNAVAILABLE
 #define proc_read IO_UNAVAILABLE
 #define storage_readdir_node IO_UNAVAILABLE

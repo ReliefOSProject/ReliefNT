@@ -29,6 +29,11 @@ timerfd 时钟
 按创建时选定的时钟解释，周期到期累计可读次数。``timerfd_settime()`` 的
 ``it_value`` 为零时解除定时器，包括 ``TFD_TIMER_ABSTIME`` 模式。
 
+``CLOCK_REALTIME`` 的相对定时器按单调时间运行。绝对定时器随实时时钟跳变
+调整剩余时间。使用 ``TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET`` 时，
+跳变会使描述符可读，下一次读取返回 ``ECANCELED``。取消仍待处理时用同样
+的标志重新设定，系统调用会应用新期限并返回 ``ECANCELED``。
+
 ``CLOCK_BOOTTIME`` 使用现有启动时间时钟，当前与单调时钟共用计时来源。
 官方 systemd 的 DHCP 重传定时器通过该接口运行。
 

@@ -116,8 +116,7 @@ static int64_t syscall_poll_impl_core(struct task *task, struct pollfd *fds,
         } else if (file && (file->flags & TASK_FILE_FLAG_TIMERFD)) {
             struct task_timerfd *timer = (struct task_timerfd *)(uintptr_t)file->aux;
             task_timerfd_update(timer);
-            if ((events & (POLLIN | POLLRDNORM)) && timer && timer->expirations)
-                revents |= POLLIN | POLLRDNORM;
+            if (timer && (timer->canceled || timer->expirations)) revents |= events & POLLIN;
         } else if (file && vfs_file_poll(file->provider_file, events, consume,
                                          NULL, &revents)) {
             /* Captured providers supply their own readiness and error bits. */

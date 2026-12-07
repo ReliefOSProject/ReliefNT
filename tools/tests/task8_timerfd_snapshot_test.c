@@ -23,14 +23,14 @@ int storage_inode_put(struct storage_inode_ref *inode){(void)inode;abort();}
 int main(void)
 {
     current.pid=42;current.kind=TASK_KIND_USER;
-    timer=(struct task_timerfd){.expiry_tick=150};file.flags=TASK_FILE_FLAG_TIMERFD;file.aux=(uintptr_t)&timer;
+    timer=(struct task_timerfd){.expiry_ns=1500000000ULL};file.flags=TASK_FILE_FLAG_TIMERFD;file.aux=(uintptr_t)&timer;
     struct linux_itimerspec input={.it_value={.tv_sec=2}},old={0};
     struct trap_frame f={.rax=LINUX_SYS_TIMERFD_SETTIME,.rdi=3,.rdx=(uintptr_t)&input,.r10=(uintptr_t)&old};
     swapped=(uintptr_t)&old;contended=true;task_lookup_scope_begin(&current,&f);
     assert(syscall_timerfd_settime(3,0,f.rdx,f.r10)==KERNEL_SYSCALL_SWAP_CONTENDED);
     input.it_value.tv_sec=7;unmapped=(uintptr_t)&input;contended=false;task_lookup_scope_begin(&current,&f);
     assert(!syscall_timerfd_settime(3,0,f.rdx,f.r10));
-    assert(timer.expiry_tick==300);
+    assert(timer.expiry_ns==3000000000ULL);
     task_lookup_scope_cancel(&current);assert(allocations==frees);
     /* The old timer overlaps the admitted input but extends into a second
      * page. Output contention must retain the original input and no update. */
@@ -38,14 +38,14 @@ int main(void)
     uint64_t in=(uintptr_t)pages+4096-sizeof(input);
     uint64_t out=(uintptr_t)pages+4096-sizeof(input)/2;
     input=(struct linux_itimerspec){.it_value={.tv_sec=3}};
-    memcpy((void *)(uintptr_t)in,&input,sizeof(input));timer.expiry_tick=150;
+    memcpy((void *)(uintptr_t)in,&input,sizeof(input));timer.expiry_ns=1500000000ULL;
     f.rdx=in;f.r10=out;unmapped=0;swapped=out;contended=true;task_lookup_scope_begin(&current,&f);
     assert(syscall_timerfd_settime(3,0,in,out)==KERNEL_SYSCALL_SWAP_CONTENDED);
-    assert(timer.expiry_tick==150);
+    assert(timer.expiry_ns==1500000000ULL);
     memset((void *)(uintptr_t)in,0x7f,sizeof(input));unmapped=in;contended=false;
     task_lookup_scope_begin(&current,&f);
     assert(!syscall_timerfd_settime(3,0,in,out));
-    assert(timer.expiry_tick==400);
+    assert(timer.expiry_ns==4000000000ULL);
     memcpy(&old,(void *)(uintptr_t)out,sizeof(old));assert(!old.it_value.tv_sec && old.it_value.tv_nsec==500000000);
     task_lookup_scope_cancel(&current);assert(allocations==frees);
     /* Cancellation before output readiness releases the accepted input and
@@ -55,6 +55,6 @@ int main(void)
     task_lookup_scope_begin(&current,&f);
     assert(syscall_timerfd_settime(3,0,in,out)==KERNEL_SYSCALL_SWAP_CONTENDED);
     task_lookup_scope_cancel(&current);task_lookup_scope_cancel(&current);
-    assert(timer.expiry_tick==400 && allocations==frees);
+    assert(timer.expiry_ns==4000000000ULL && allocations==frees);
     puts("PASS timer input survives retry and scope cancellation");return 0;
 }
