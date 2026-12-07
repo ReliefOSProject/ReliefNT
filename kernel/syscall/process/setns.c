@@ -56,6 +56,16 @@ int64_t syscall_setns(struct task *task, int32_t fd, uint32_t type)
         ipc_namespace_install(task, ipc_namespace_get(ipc));
         return 0;
     }
+    struct cgroup_namespace *cgroup = NULL;
+    if (nsfs_path_cgroup_namespace(&file->path_ref, &cgroup)) {
+        if (!task_ns_capable(task, task->user_ns, CAP_SYS_ADMIN) ||
+            !task_ns_capable(task, cgroup_namespace_owner(cgroup), CAP_SYS_ADMIN))
+            return -LINUX_EPERM;
+        struct cgroup_namespace *old = task->cgroup_ns;
+        task->cgroup_ns = cgroup_namespace_get(cgroup);
+        cgroup_namespace_put(old);
+        return 0;
+    }
     struct pid_namespace *pid_ns = NULL;
     if (nsfs_path_pid_namespace(&file->path_ref, &pid_ns)) {
         if (!pid_ns) return -LINUX_EINVAL;

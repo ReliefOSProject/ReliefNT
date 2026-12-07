@@ -6,6 +6,7 @@
 #include <reliefnt/net_namespace.h>
 #include <reliefnt/pid_namespace.h>
 #include <reliefnt/ipc_namespace.h>
+#include <reliefnt/cgroup_namespace.h>
 #include <linux/sched.h>
 #include <linux/stat.h>
 #include <linux/statfs.h>
@@ -13,7 +14,7 @@
 
 #define NSFS_DEVICE 204u
 #define NSFS_MAGIC 0x6e736673
-#define NSFS_LABEL_BYTES (sizeof("user:[]") + 20u)
+#define NSFS_LABEL_BYTES (sizeof("cgroup:[]") + 20u)
 
 /** @brief Typed backend capture retaining one namespace until final release. */
 struct nsfs_context {
@@ -26,11 +27,12 @@ struct nsfs_context {
         struct net_namespace *net;
         struct pid_namespace *pid;
         struct ipc_namespace *ipc;
+        struct cgroup_namespace *cgroup;
     } ns;
 };
 
 static uint64_t next_inode = 1, initial_user_inode, initial_uts_inode, initial_net_inode,
-    initial_pid_inode, initial_ipc_inode;
+    initial_pid_inode, initial_ipc_inode, initial_cgroup_inode;
 
 static const struct vfs_backend_ops nsfs_ops;
 
@@ -68,6 +70,7 @@ static int nsfs_label(uint32_t type, uint64_t inode, char *buffer, size_t capaci
     if (type == CLONE_NEWNET) prefix = "net:[";
     if (type == CLONE_NEWPID) prefix = "pid:[";
     if (type == CLONE_NEWIPC) prefix = "ipc:[";
+    if (type == CLONE_NEWCGROUP) prefix = "cgroup:[";
     text_string(&text, prefix);
     text_unsigned(&text, inode);
     text_string(&text, "]");
@@ -115,6 +118,13 @@ int nsfs_ipc_readlink(struct ipc_namespace *ns, char *buffer, size_t capacity)
         nsfs_identity(ns ? &ns->nsfs_inode : &initial_ipc_inode), buffer, capacity);
 }
 
+/** @copydoc nsfs_cgroup_readlink */
+int nsfs_cgroup_readlink(struct cgroup_namespace *ns, char *buffer, size_t capacity)
+{
+    return nsfs_label(CLONE_NEWCGROUP,
+        nsfs_identity(ns ? &ns->nsfs_inode : &initial_cgroup_inode), buffer, capacity);
+}
+
 /** @brief A detached namespace backend has no named children. */
 static int nsfs_lookup(void *context, const struct storage_node *parent,
                        const char *name, struct storage_node *out)
@@ -155,6 +165,7 @@ static void nsfs_destroy(void *context)
     else if (capture->type == CLONE_NEWNET) net_namespace_put(capture->ns.net);
     else if (capture->type == CLONE_NEWPID) pid_namespace_put(capture->ns.pid);
     else if (capture->type == CLONE_NEWIPC) ipc_namespace_put(capture->ns.ipc);
+    else if (capture->type == CLONE_NEWCGROUP) cgroup_namespace_put(capture->ns.cgroup);
     else vfs_namespace_put(capture->ns.mount);
     kernel_free(capture);
 }
@@ -240,6 +251,7 @@ static int nsfs_create_handle(const struct nsfs_context *value, struct vfs_path 
     else if (context->type == CLONE_NEWNET) net_namespace_get(context->ns.net);
     else if (context->type == CLONE_NEWPID) pid_namespace_get(context->ns.pid);
     else if (context->type == CLONE_NEWIPC) ipc_namespace_get(context->ns.ipc);
+    else if (context->type == CLONE_NEWCGROUP) cgroup_namespace_get(context->ns.cgroup);
     else vfs_namespace_get(context->ns.mount);
     struct storage_node root = {.type = RELIEFOS_FS_TYPE_DIR};
     struct storage_node node = {.type = RELIEFOS_FS_TYPE_FILE,
@@ -299,6 +311,14 @@ int nsfs_create_ipc_path(struct ipc_namespace *ns, struct vfs_path *out)
 {
     const struct nsfs_context value = {.type = CLONE_NEWIPC,
         .inode = nsfs_identity(ns ? &ns->nsfs_inode : &initial_ipc_inode), .ns.ipc = ns};
+    return nsfs_create_handle(&value, out);
+}
+
+/** @copydoc nsfs_create_cgroup_path */
+int nsfs_create_cgroup_path(struct cgroup_namespace *ns, struct vfs_path *out)
+{
+    const struct nsfs_context value = {.type = CLONE_NEWCGROUP,
+        .inode = nsfs_identity(ns ? &ns->nsfs_inode : &initial_cgroup_inode), .ns.cgroup = ns};
     return nsfs_create_handle(&value, out);
 }
 
@@ -367,6 +387,16 @@ bool nsfs_path_ipc_namespace(const struct vfs_path *path, struct ipc_namespace *
     *out = NULL;
     if (!context || context->type != CLONE_NEWIPC) return false;
     *out = context->ns.ipc;
+    return true;
+}
+
+/** @copydoc nsfs_path_cgroup_namespace */
+bool nsfs_path_cgroup_namespace(const struct vfs_path *path, struct cgroup_namespace **out)
+{
+    struct nsfs_context *context = nsfs_path_context(path);
+    *out = NULL;
+    if (!context || context->type != CLONE_NEWCGROUP) return false;
+    *out = context->ns.cgroup;
     return true;
 }
 

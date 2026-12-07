@@ -12,6 +12,7 @@
 #include <reliefnt/eevdf.h>
 #include <reliefnt/pid_namespace.h>
 #include <reliefnt/ipc_namespace.h>
+#include <reliefnt/cgroup_namespace.h>
 #include <reliefnt/heap.h>
 #include <reliefos/auth_abi.h>
 #include <reliefnt/elf.h>
@@ -534,6 +535,7 @@ struct task {
     struct net_namespace *net_ns;
     /* Owned IPC scope until namespace replacement or resource release. */
     struct ipc_namespace *ipc_ns;
+    struct cgroup_namespace *cgroup_ns;
     /* Active PID namespace and namespace selected for future children. */
     struct pid_namespace *pid_ns;
     struct pid_namespace *pid_ns_for_children;

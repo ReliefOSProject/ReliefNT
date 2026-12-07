@@ -907,7 +907,7 @@ static bool proc_namespace_link(const char *file)
     return proc_text_eq(file, "ns/mnt") || proc_text_eq(file, "ns/user") ||
            proc_text_eq(file, "ns/uts") || proc_text_eq(file, "ns/net") ||
            proc_text_eq(file, "ns/pid") || proc_text_eq(file, "ns/pid_for_children") ||
-           proc_text_eq(file, "ns/ipc");
+           proc_text_eq(file, "ns/ipc") || proc_text_eq(file, "ns/cgroup");
 }
 
 /** @brief Retain the proc key's PID identity and classify exact magic links.
@@ -993,6 +993,9 @@ int proc_mount_magic_target_ns(const char *name,struct vfs_path *out,
     if (proc_text_eq(file, "ns/ipc"))
         return (task->flags & TASK_FLAG_RESOURCES_RELEASED) ? -RELIEFOS_ENOENT :
             nsfs_create_ipc_path(task->ipc_ns, out);
+    if (proc_text_eq(file, "ns/cgroup"))
+        return (task->flags & TASK_FLAG_RESOURCES_RELEASED) ? -RELIEFOS_ENOENT :
+            nsfs_create_cgroup_path(task->cgroup_ns, out);
     if (proc_text_eq(file, "ns/pid")) return nsfs_create_pid_path(task->pid_ns, out);
     if (proc_text_eq(file, "ns/pid_for_children"))
         return nsfs_create_pid_path(task->pid_ns_for_children, out);
@@ -1353,7 +1356,10 @@ int proc_read_ns(const char *path, uint64_t offset, void *buffer, uint32_t lengt
         const struct task *task=sched_find(pid);
         if (!pid || !task || task->kind != TASK_KIND_USER) return -ENOENT;
         struct text_stream stream={.offset=offset,.buffer=buffer,.capacity=length};
-        if (cgroup2_proc_emit) cgroup2_proc_emit(task,&stream);
+        if (cgroup2_proc_emit) {
+            int rc = cgroup2_proc_emit(task, &stream);
+            if (rc) return rc;
+        }
         else text_string(&stream,"0::/\n");
         if(out_read)*out_read=stream.written;
         return 0;
@@ -1481,6 +1487,9 @@ int proc_readlink_ns(const char *path, char *buffer, uint32_t capacity,
         if (proc_text_eq(file, "ns/ipc"))
             return (task->flags & TASK_FLAG_RESOURCES_RELEASED) ? -RELIEFOS_ENOENT :
                 nsfs_ipc_readlink(task->ipc_ns, buffer, capacity);
+        if (proc_text_eq(file, "ns/cgroup"))
+            return (task->flags & TASK_FLAG_RESOURCES_RELEASED) ? -RELIEFOS_ENOENT :
+                nsfs_cgroup_readlink(task->cgroup_ns, buffer, capacity);
         if (proc_text_eq(file, "ns/pid")) return nsfs_pid_readlink(task->pid_ns, buffer, capacity);
         if (proc_text_eq(file, "ns/pid_for_children"))
             return nsfs_pid_readlink(task->pid_ns_for_children, buffer, capacity);
@@ -1625,7 +1634,7 @@ int proc_readdir_ns(const char *path, uint64_t *offset, struct reliefos_dir_entr
         if ((kind == 2 || kind == 3) && proc_text_eq(file, "ns")) {
             if (!sched_find(pid)) return -RELIEFOS_ENOENT;
             static const char *const namespaces[] = {"mnt", "user", "uts", "net", "pid",
-                                                      "pid_for_children", "ipc"};
+                                                      "pid_for_children", "ipc", "cgroup"};
             if (*offset >= sizeof(namespaces) / sizeof(namespaces[0])) return 0;
             *entry = (struct reliefos_dir_entry){.type = RELIEFOS_FS_TYPE_SYMLINK};
             proc_copy(entry->name, sizeof(entry->name), namespaces[(*offset)++]);

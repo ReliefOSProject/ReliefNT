@@ -55,6 +55,7 @@ struct cgroup {
 
 extern struct kernel_spinlock scheduler_lock;
 extern struct cgroup cgroup_root;
+extern bool cgroup_nsdelegate;
 
 /** @brief Borrow an ID-indexed object under VFS execution ownership. */
 struct cgroup *cgroup_find(uint32_t id);
@@ -102,7 +103,8 @@ int cgroup_procs_may_write(struct cgroup *group, const struct fs_access_cred *cr
  * @return Zero or negative errno before any move. VFS execution ownership
  * and scheduler_lock cover both authorization and the membership update.
  */
-int cgroup_move_locked(struct cgroup *destination, uint32_t pid, const struct fs_access_cred *cred);
+int cgroup_move_locked(struct cgroup *destination, uint32_t pid, const struct fs_access_cred *cred,
+                       const struct cgroup_namespace *ns);
 /** @brief Identify a live, published user thread in the locked task table. */
 bool cgroup_live_task(const struct task *task);
 /** @brief Export an inode's globally unique key for a borrowed group and epoch. */

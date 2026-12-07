@@ -894,6 +894,9 @@ void sched_release_task_resources(struct task *task)
     struct ipc_namespace *ipc = task->ipc_ns;
     task->ipc_ns = NULL;
     ipc_namespace_put(ipc);
+    struct cgroup_namespace *cgroup_ns = task->cgroup_ns;
+    task->cgroup_ns = NULL;
+    cgroup_namespace_put(cgroup_ns);
 #ifndef CONFIG_SWAP
     futex_task_exit(task);
 #endif

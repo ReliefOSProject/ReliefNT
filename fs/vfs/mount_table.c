@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "mount_internal.h"
+#include <reliefnt/cgroup.h>
 #include <linux/mount.h>
 
 
@@ -77,7 +78,11 @@ static int mount_line(const struct vfs_namespace *ns,const struct vfs_path *root
     rc=vfs_path_format(ns,root,&mounted_root,point,VFS_PATH_MAX);
     if(rc==-ENOENT)return 0;
     if(rc)return rc;
-    rc=vfs_path_backend_name(&mounted_root,backing,VFS_PATH_MAX);
+    const struct storage_node *node = vfs_path_node(&mounted_root);
+    if (info && (node->flags & STORAGE_NODE_FLAG_CGROUP) && cgroup2_mount_path)
+        rc = cgroup2_mount_path(node->first_cluster, backing, VFS_PATH_MAX);
+    else
+        rc=vfs_path_backend_name(&mounted_root,backing,VFS_PATH_MAX);
     if(rc==-ENOENT && mount->bind_source.mount) {
         struct vfs_path native=mounted_root;
         while(native.mount->bind_source.mount)native.mount=native.mount->bind_source.mount;
@@ -89,6 +94,8 @@ static int mount_line(const struct vfs_namespace *ns,const struct vfs_path *root
     uint64_t flags=vfs_path_mount_flags(&path);
     const char *source=mount->source ? mount->source : "none";
     const char *filesystem=mount->filesystem ? mount->filesystem : "none";
+    bool delegate = (node->flags & STORAGE_NODE_FLAG_CGROUP) &&
+        cgroup2_namespace_delegation_enabled && cgroup2_namespace_delegation_enabled();
     if(info) {
         mount_number(text,mount->id);mount_emit(text," ");
         mount_number(text,mount->point.mount ? mount->point.mount->id : mount->id);mount_emit(text," ");
@@ -107,10 +114,14 @@ static int mount_line(const struct vfs_namespace *ns,const struct vfs_path *root
             }
         }
         mount_emit(text," - ");mount_emit(text,filesystem);mount_emit(text," ");
-        mount_field(text,source);mount_emit(text," ");mount_options(text,vfs_super_flags(mount),true,true);mount_emit(text,"\n");
+        mount_field(text,source);mount_emit(text," ");mount_options(text,vfs_super_flags(mount),true,true);
+        if (delegate) mount_emit(text, ",nsdelegate");
+        mount_emit(text,"\n");
     } else {
         mount_field(text,source);mount_emit(text," ");mount_field(text,point);mount_emit(text," ");
-        mount_emit(text,filesystem);mount_emit(text," ");mount_options(text,flags,false,false);mount_emit(text," 0 0\n");
+        mount_emit(text,filesystem);mount_emit(text," ");mount_options(text,flags,false,false);
+        if (delegate) mount_emit(text, ",nsdelegate");
+        mount_emit(text," 0 0\n");
     }
     return 0;
 }

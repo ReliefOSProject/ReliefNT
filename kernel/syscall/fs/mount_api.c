@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "../internal.h"
+#include <reliefnt/cgroup.h>
 #include <reliefnt/devfs.h>
 #include <reliefnt/fat_options.h>
 #include <reliefnt/fs_type.h>
@@ -12,6 +13,7 @@ enum syscall_fs_type {
     SYSCALL_FS_TMPFS,
     SYSCALL_FS_PROC,
     SYSCALL_FS_SYSFS,
+    SYSCALL_FS_CGROUP2,
     SYSCALL_FS_BLOCK,
 };
 
@@ -20,6 +22,7 @@ struct syscall_fs_context {
     struct vfs_path root;
     struct user_namespace *user_ns;
     struct net_namespace *net_ns;
+    struct cgroup_namespace *cgroup_ns;
     struct fs_type_ref registered;
     char *source;
     uint32_t uid, gid;
@@ -37,6 +40,7 @@ void syscall_fs_context_release(void *object)
     vfs_path_put(&context->root);
     user_namespace_put(context->user_ns);
     net_namespace_put(context->net_ns);
+    cgroup_namespace_put(context->cgroup_ns);
     fs_type_put(&context->registered);
     kernel_free(context->source);
     kernel_free(context);
@@ -60,6 +64,7 @@ static int64_t mount_api_open(struct task *task, uint64_t type_user, uint32_t fl
     struct fs_type_ref registered = {0};
     if (!__builtin_strcmp(type.text, "proc")) filesystem = SYSCALL_FS_PROC;
     else if (!__builtin_strcmp(type.text, "sysfs")) filesystem = SYSCALL_FS_SYSFS;
+    else if (!__builtin_strcmp(type.text, "cgroup2")) filesystem = SYSCALL_FS_CGROUP2;
     else if (__builtin_strcmp(type.text, "tmpfs")) {
         filesystem = SYSCALL_FS_BLOCK;
         rc = fs_type_get(type.text, &registered);
@@ -67,6 +72,7 @@ static int64_t mount_api_open(struct task *task, uint64_t type_user, uint32_t fl
     }
     struct user_namespace *owner = NULL;
     if (filesystem == SYSCALL_FS_TMPFS) owner = task->user_ns;
+    else if (filesystem == SYSCALL_FS_CGROUP2) owner = cgroup_namespace_owner(task->cgroup_ns);
     else if (filesystem == SYSCALL_FS_SYSFS) {
         owner = task->net_ns ? task->net_ns->user_ns : NULL;
         if (!rc && !task_ns_capable(task, owner, CAP_SYS_ADMIN)) rc = -RELIEFOS_EPERM;
@@ -80,6 +86,8 @@ static int64_t mount_api_open(struct task *task, uint64_t type_user, uint32_t fl
         *context = (struct syscall_fs_context){.uid = task->fsuid, .gid = task->fsgid,
             .type = filesystem, .user_ns = user_namespace_get(owner),
             .registered = registered,
+            .cgroup_ns = filesystem == SYSCALL_FS_CGROUP2 ?
+                cgroup_namespace_get(task->cgroup_ns) : NULL,
             .net_ns = filesystem == SYSCALL_FS_SYSFS ? net_namespace_get(task->net_ns) : NULL};
         registered = (struct fs_type_ref){0};
         struct task_file *file = NULL;
@@ -137,7 +145,21 @@ static int mount_api_parameter(struct task *task, struct syscall_fs_context *con
         if (context->type == SYSCALL_FS_PROC) rc = -RELIEFOS_EINVAL;
         else if (!__builtin_strcmp(key.text, "ro")) context->readonly_change = 1;
         else if (!__builtin_strcmp(key.text, "rw")) context->readonly_change = -1;
+        else if (context->type == SYSCALL_FS_CGROUP2 &&
+                 (!__builtin_strcmp(key.text, "nsdelegate") ||
+                  !__builtin_strcmp(key.text, "memory_recursiveprot")))
+            rc = cgroup2_validate_options(key.text);
         else rc = -RELIEFOS_EINVAL;
+        if (rc || context->type != SYSCALL_FS_CGROUP2) goto done;
+        if (!__builtin_strcmp(key.text, "ro") || !__builtin_strcmp(key.text, "rw")) goto done;
+        size_t used = __builtin_strlen(context->options);
+        size_t extra = __builtin_strlen(key.text);
+        if (used + (used != 0) + extra + 1 > sizeof(context->options)) {
+            rc = -RELIEFOS_EINVAL;
+            goto done;
+        }
+        if (used) context->options[used++] = ',';
+        __builtin_memcpy(context->options + used, key.text, extra + 1);
         goto done;
     }
     if (source) {
@@ -155,7 +177,7 @@ static int mount_api_parameter(struct task *task, struct syscall_fs_context *con
         context->source = copy;
         goto done;
     }
-    if (context->type == SYSCALL_FS_SYSFS) {
+    if (context->type == SYSCALL_FS_SYSFS || context->type == SYSCALL_FS_CGROUP2) {
         rc = -RELIEFOS_EINVAL;
         goto done;
     }
@@ -267,6 +289,9 @@ static int mount_api_commit(struct vfs_namespace *ns, struct task *task,
             rc = proc_create_vfs_mount_options(context->options,&mount);
         else if (context->type == SYSCALL_FS_SYSFS)
             rc = sysfs_create_vfs_mount_in_net(context->net_ns,&mount);
+        else if (context->type == SYSCALL_FS_CGROUP2)
+            rc = cgroup2_create_vfs_mount_in_namespace(context->cgroup_ns, context->source,
+                                                       flags, context->options, &mount);
         else if (context->type == SYSCALL_FS_BLOCK)
             rc = mount_api_block_tree(ns, task, context, flags, &mount);
         else

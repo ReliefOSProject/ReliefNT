@@ -27,6 +27,24 @@ struct cgroup_control_metadata {
     struct reliefos_permissions mode;
 };
 
+struct cgroup_control_open {
+    struct fs_access_cred cred;
+    struct cgroup_namespace *ns;
+};
+
+bool cgroup_nsdelegate;
+
+bool cgroup2_namespace_delegation_enabled(void)
+{
+    return cgroup_nsdelegate;
+}
+
+static struct cgroup_namespace *cgroup_current_namespace(void)
+{
+    const struct task *caller = sched_current_task();
+    return caller ? caller->cgroup_ns : NULL;
+}
+
 static const struct vfs_backend_ops cgroup_ops;
 static const struct cgroup_control {
     const char *name;
@@ -703,10 +721,13 @@ static int command_cpu_max(const char *text, size_t length, uint64_t *quota, uin
  * @return Zero or negative errno. Task membership and pids state changes hold
  * scheduler_lock; notifications run only after it is released.
  */
-static int cgroup_write_command(struct cgroup *g, enum cgroup_file file, const struct fs_access_cred *cred,
+static int cgroup_write_command(struct cgroup *g, enum cgroup_file file,
+                                const struct fs_access_cred *cred, const struct cgroup_namespace *ns,
                                 const void *bytes, uint32_t length, uint32_t *written)
 {
     if (!length) return 0;
+    if (cgroup_nsdelegate && ns && g == ns->root && file != CG_PROCS && file != CG_SUBTREE)
+        return -EPERM;
     if (length > CGROUP_COMMAND_MAX) return -E2BIG;
     const char *text = bytes;
     size_t count = length;
@@ -739,7 +760,7 @@ static int cgroup_write_command(struct cgroup *g, enum cgroup_file file, const s
         if (!rc && (old_subtree_control ^ g->subtree_control) & CGROUP_CTL_CPU)
             sched_request_reschedule_all_online();
     }
-    else if (file == CG_PROCS) rc = cgroup_move_locked(g, value, cred);
+    else if (file == CG_PROCS) rc = cgroup_move_locked(g, value, cred, ns);
     else if (file == CG_PIDS_MAX) g->limit = limit;
     else if (file == CG_CPU_MAX) {
         sched_cpu_accounting_sync_locked();
@@ -785,7 +806,8 @@ static int cgroup_write(void *context, struct storage_node *node, uint64_t offse
     if (!node_live(g, node)) return -ENODEV;
     struct fs_access_cred cred = cgroup_caller_cred();
     int rc = cgroup_control_access(g, node, &cred);
-    return rc ? rc : cgroup_write_command(g, node_file(node), &cred, bytes, length, written);
+    return rc ? rc : cgroup_write_command(g, node_file(node), &cred, cgroup_current_namespace(),
+                                           bytes, length, written);
 }
 
 /** @brief Capture write authority for a writable control's canonical OFD.
@@ -806,10 +828,11 @@ static int cgroup_file_open(void *context, const struct storage_node *node, uint
     struct fs_access_cred cred = cgroup_caller_cred();
     int rc = cgroup_control_access(g, node, &cred);
     if (rc) return rc;
-    struct fs_access_cred *snapshot = kernel_malloc(sizeof(*snapshot));
+    struct cgroup_control_open *snapshot = kernel_malloc(sizeof(*snapshot));
     if (!snapshot) return -ENOMEM;
     task_groups_retain(cred.groups);
-    *snapshot = cred;
+    *snapshot = (struct cgroup_control_open){.cred = cred,
+        .ns = cgroup_namespace_get(cgroup_current_namespace())};
     *state = snapshot;
     return 0;
 }
@@ -828,16 +851,18 @@ static int cgroup_file_write(void *context, struct storage_node *node, void *sta
     if (!node_live(g, node)) return -ENODEV;
     enum cgroup_file file = node_file(node);
     if (!controls[file].writable) return -EPERM;
-    return cgroup_write_command(g, file, state, bytes, length, written);
+    const struct cgroup_control_open *snapshot = state;
+    return cgroup_write_command(g, file, &snapshot->cred, snapshot->ns, bytes, length, written);
 }
 
 /** @brief Release the opener's snapshot and its optional supplementary groups. */
 static void cgroup_file_close(void *context, const struct storage_node *node, void *state)
 {
     (void)context; (void)node;
-    struct fs_access_cred *cred = state;
-    task_groups_put(cred->groups);
-    kernel_free(cred);
+    struct cgroup_control_open *snapshot = state;
+    task_groups_put(snapshot->cred.groups);
+    cgroup_namespace_put(snapshot->ns);
+    kernel_free(snapshot);
 }
 
 /** @brief Accept zero-length truncation on authorized writable controls as a no-op. */
@@ -852,21 +877,36 @@ static int cgroup_truncate(void *context, struct storage_node *node, uint64_t le
     return length ? -EINVAL : 0;
 }
 
-/** @brief Validate attachment options without claiming controller or namespace delegation support. */
-static int cgroup_remount(void *context, uint64_t flags, const char *options)
+static int cgroup_parse_options(const char *options, bool *delegate)
 {
-    (void)context;
-    if (flags & ~MS_RDONLY) return -EOPNOTSUPP;
+    *delegate = false;
     for (const char *start = options; start && *start;) {
         const char *end = start;
         while (*end && *end != ',') ++end;
         size_t n = (size_t)(end - start);
-        if (n && !(n == sizeof("nsdelegate") - 1 && !__builtin_memcmp(start, "nsdelegate", n)) &&
-                 !(n == sizeof("memory_recursiveprot") - 1 &&
-                   !__builtin_memcmp(start, "memory_recursiveprot", n))) return -EINVAL;
+        if (n == sizeof("nsdelegate") - 1 && !__builtin_memcmp(start, "nsdelegate", n))
+            *delegate = true;
+        else if (n && !(n == sizeof("memory_recursiveprot") - 1 &&
+                        !__builtin_memcmp(start, "memory_recursiveprot", n))) return -EINVAL;
         start = *end ? end + 1 : end;
     }
     return 0;
+}
+
+int cgroup2_validate_options(const char *options)
+{
+    bool delegate;
+    return cgroup_parse_options(options, &delegate);
+}
+
+static int cgroup_remount(void *context, uint64_t flags, const char *options)
+{
+    (void)context;
+    if (flags & ~MS_RDONLY) return -EOPNOTSUPP;
+    bool delegate;
+    int rc = cgroup_parse_options(options, &delegate);
+    if (!rc && !cgroup_current_namespace()) cgroup_nsdelegate = delegate;
+    return rc;
 }
 
 /** @brief Generated controls apply synchronously; no backing data require a flush. */
@@ -885,19 +925,28 @@ static const struct vfs_backend_ops cgroup_ops = {
     .sync = cgroup_sync, .remove_node = cgroup_remove,
 };
 
-/** @brief Construct a new attachment of the permanent unified cgroup hierarchy. */
-int cgroup2_create_vfs_mount(const char *source, uint64_t flags, const char *options, struct vfs_mount **out)
+/** @brief Attach the unified hierarchy at the filesystem context's retained root. */
+int cgroup2_create_vfs_mount_in_namespace(const struct cgroup_namespace *ns,
+        const char *source, uint64_t flags, const char *options, struct vfs_mount **out)
 {
     if (!out) return -EINVAL;
     *out = NULL;
     if (flags & ~(VFS_MOUNT_POLICY_MASK | MS_STRICTATIME)) return -EOPNOTSUPP;
-    int rc = cgroup_remount(&cgroup_root, flags & MS_RDONLY, options);
+    bool delegate;
+    int rc = cgroup_parse_options(options, &delegate);
     if (rc) return rc;
-    struct storage_node root = cgroup_node(&cgroup_root, CG_DIR, 0);
+    struct storage_node root = cgroup_node(ns ? ns->root : &cgroup_root, CG_DIR, 0);
     rc = vfs_mount_new(&cgroup_ops, &cgroup_root, NULL, &root, out);
     if (rc) return rc;
     rc = vfs_mount_set_flags(*out, flags);
     if (!rc) rc = vfs_mount_describe(*out, source && *source ? source : "cgroup2", "cgroup2", CGROUP_DEVICE);
     if (rc) { vfs_mount_put(*out); *out = NULL; }
+    else if (!cgroup_current_namespace()) cgroup_nsdelegate = delegate;
     return rc;
+}
+
+int cgroup2_create_vfs_mount(const char *source, uint64_t flags, const char *options,
+                            struct vfs_mount **out)
+{
+    return cgroup2_create_vfs_mount_in_namespace(cgroup_current_namespace(), source, flags, options, out);
 }

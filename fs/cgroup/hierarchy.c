@@ -8,6 +8,7 @@
 #include <reliefnt/proc_stats.h>
 #include <reliefnt/sched.h>
 #include <reliefnt/text_stream.h>
+#include <reliefnt/user_namespace.h>
 #include <linux/errno.h>
 #include <linux/signal.h>
 
@@ -57,6 +58,35 @@ void cgroup_get_locked(struct cgroup *g) { ++g->refs; }
 void cgroup_put_locked(struct cgroup *g)
 {
     if (!--g->refs) queue_locked(g, 0);
+}
+
+/** @copydoc cgroup_namespace_create */
+int cgroup_namespace_create(const struct task *task, struct user_namespace *owner,
+                            struct cgroup_namespace **out)
+{
+    *out = NULL;
+    struct cgroup_namespace *ns = kernel_malloc(sizeof(*ns));
+    if (!ns) return -ENOMEM;
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    struct cgroup *root = task->cgroup ? task->cgroup : &cgroup_root;
+    cgroup_get_locked(root);
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    *ns = (struct cgroup_namespace){.references = 1, .root = root,
+        .owner = user_namespace_get(owner)};
+    *out = ns;
+    return 0;
+}
+
+void cgroup_namespace_destroy(struct cgroup_namespace *ns)
+{
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    cgroup_put_locked(ns->root);
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    user_namespace_put(ns->owner);
+    kernel_free(ns);
+    cgroup2_kick();
 }
 
 /** @brief Construct and publish an empty child with a name safe for procfs records. */
@@ -538,7 +568,8 @@ static struct cgroup *common_ancestor(struct cgroup *a, struct cgroup *b)
  * An exited leader with surviving threads still identifies that process.
  * Settles all CPUs before changing the first member's accounting ownership.
  * Migration may exceed a limit; subsequent fork admission enforces it. */
-int cgroup_move_locked(struct cgroup *destination, uint32_t pid, const struct fs_access_cred *cred)
+int cgroup_move_locked(struct cgroup *destination, uint32_t pid, const struct fs_access_cred *cred,
+                       const struct cgroup_namespace *ns)
 {
     if (!destination->linked) return -ENODEV;
     struct task *caller = sched_current_task();
@@ -558,6 +589,8 @@ int cgroup_move_locked(struct cgroup *destination, uint32_t pid, const struct fs
             ancestor = common_ancestor(old, destination);
             int rc = cgroup_procs_may_write(ancestor, cred);
             if (rc) return rc;
+            if (cgroup_nsdelegate && ns && common_ancestor(ancestor, ns->root) != ns->root)
+                return -ENOENT;
             if (cgroup_domain_locked(destination) == CGROUP_DOMAIN_INVALID) return -EOPNOTSUPP;
             if (destination->parent && destination->subtree_control &&
                 ((destination->subtree_control & CGROUP_CTL_MEMORY) ||
@@ -577,28 +610,65 @@ int cgroup_move_locked(struct cgroup *destination, uint32_t pid, const struct fs
     return 0;
 }
 
-/** @brief Produce a Linux unified membership record without resolving mounts. */
-void cgroup2_proc_emit(const struct task *task, struct text_stream *stream)
+/** @brief Format the relative path between retained groups under scheduler_lock. */
+static int cgroup_relative_path(struct cgroup *root, struct cgroup *group,
+                                char *path, size_t capacity)
 {
-    char path[VFS_PATH_MAX];
-    unsigned start = sizeof(path);
+    struct cgroup *ancestor = common_ancestor(root, group);
+    size_t upwards = root->depth - ancestor->depth;
+    size_t down_bytes = group->path_length - ancestor->path_length;
+    size_t length = upwards * 3 + down_bytes;
+    if (!length) length = 1;
+    if (length >= capacity) return -ENAMETOOLONG;
+    path[0] = '/';
+    for (size_t i = 0; i < upwards; ++i) {
+        path[i * 3] = '/';
+        path[i * 3 + 1] = path[i * 3 + 2] = '.';
+    }
+    path[length] = 0;
+    size_t index = length;
+    for (const struct cgroup *entry = group; entry != ancestor; entry = entry->parent) {
+        size_t component = entry->path_length - entry->parent->path_length - 1;
+        index -= component;
+        __builtin_memcpy(path + index, entry->name, component);
+        path[--index] = '/';
+    }
+    return 0;
+}
+
+static struct cgroup *cgroup_reader_root(void)
+{
+    const struct task *caller = sched_current_task();
+    return caller && caller->cgroup_ns ? caller->cgroup_ns->root : &cgroup_root;
+}
+
+int cgroup2_mount_path(uint32_t group_id, char *path, size_t capacity)
+{
+    struct cgroup *group = cgroup_find(group_id);
+    if (!group) return -ENOENT;
     uint64_t flags;
     kernel_spin_lock_irqsave(&scheduler_lock, &flags);
-    const struct cgroup *g = task->cgroup;
-    bool deleted = g && !g->linked;
-    while (g && g->parent) {
-        unsigned n = g->path_length - g->parent->path_length - 1u;
-        start -= n;
-        __builtin_memcpy(path+start, g->name, n);
-        path[--start] = '/';
-        g = g->parent;
-    }
+    int rc = cgroup_relative_path(cgroup_reader_root(), group, path, capacity);
     kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    return rc;
+}
+
+/** @brief Produce a unified membership record relative to the reader's namespace. */
+int cgroup2_proc_emit(const struct task *task, struct text_stream *stream)
+{
+    char path[VFS_PATH_MAX];
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    struct cgroup *group = task->cgroup ? task->cgroup : &cgroup_root;
+    bool deleted = !group->linked;
+    int rc = cgroup_relative_path(cgroup_reader_root(), group, path, sizeof(path));
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    if (rc) return rc;
     text_string(stream, "0::");
-    if (start == sizeof(path)) text_string(stream, "/");
-    else text_bytes(stream, path+start, sizeof(path)-start);
+    text_string(stream, path);
     if (deleted) text_string(stream, " (deleted)");
     text_string(stream, "\n");
+    return 0;
 }
 
 /** @brief Remove a zero-ref group from the index and release its retained ancestry.
