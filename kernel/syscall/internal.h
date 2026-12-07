@@ -1495,6 +1495,15 @@ void syscall_fs_context_release(void *context);
  */
 int64_t syscall_open_object(struct vfs_namespace *ns,struct task *task,int32_t dirfd,
                                uint64_t pathname,uint32_t flags,uint32_t mode);
+/** @brief Open through the usual descriptor path with additional VFS lookup policy.
+ * @param ns Caller namespace. @param task Descriptor and credential owner.
+ * @param dirfd Lookup anchor. @param pathname User pathname.
+ * @param flags Open flags. @param mode Creation mode. @param lookup_policy VFS restrictions.
+ * @return Descriptor, a retry marker, or negative errno.
+ */
+int64_t syscall_open_object_resolve(struct vfs_namespace *ns,struct task *task,int32_t dirfd,
+                                  uint64_t pathname,uint32_t flags,uint32_t mode,
+                                  unsigned lookup_policy);
 
 /** @brief Initialize a device open selected by retained inode identity.
  * @param task Current task under execution ownership.

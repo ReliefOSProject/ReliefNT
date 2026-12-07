@@ -52,6 +52,8 @@ int64_t syscall_setns(struct task *task, int32_t fd, uint32_t type);
 #define VFS_NATIVE_LOOKUP_RECLAIM (-4107)
 /* AF_UNIX connect is waiting for pathname I/O before checking the listener. */
 #define KERNEL_SYSCALL_UNIX_CONNECT_IO_WAIT (-4108LL)
+/* The caller must retry a cache-only or concurrently displaced scoped walk. */
+#define KERNEL_SYSCALL_PATH_RETRY (-4109LL)
 #ifdef CONFIG_SECCOMP_FILTER
 /** @brief Complete or repark an already admitted syscall inside the scheduler.
  * @param task Current CPU's selected task with a kernel rewind marker, active

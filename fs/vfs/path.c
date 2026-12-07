@@ -48,6 +48,7 @@ static int vfs_walk_new(struct vfs_namespace *ns,const struct vfs_path *root,
     if(!vfs_path_walkable(ns,root) || !vfs_path_walkable(ns,start))return -EXDEV;
     size_t length=vfs_path_length(name);if(length>=VFS_PATH_MAX)return -ENAMETOOLONG;
     if(!length)return -ENOENT;
+    if ((flags & VFS_LOOKUP_BENEATH) && name[0] == '/') return -EXDEV;
     struct vfs_walk *walk=kernel_malloc(sizeof(*walk));
     if(!walk){return -ENOMEM;}
     *walk=(struct vfs_walk){.flags=flags};
@@ -55,6 +56,7 @@ static int vfs_walk_new(struct vfs_namespace *ns,const struct vfs_path *root,
     if(!walk->pending){kernel_free(walk);return -ENOMEM;}
     walk->ns=vfs_namespace_get(ns);
     __builtin_memcpy(walk->pending,name,length+1);
+    if (flags & VFS_LOOKUP_SCOPED) root = start;
     vfs_path_get(root,&walk->root);vfs_path_get(name[0]=='/' ? root : start,&walk->current);
     *state=walk;return 0;
 }
@@ -67,11 +69,14 @@ int vfs_path_resolve_resume(struct vfs_namespace *ns,const struct vfs_path *root
     if(!state || !result)return -EINVAL;
     *result=(struct vfs_lookup_result){0};
     unsigned flags=policy ? policy->flags : VFS_LOOKUP_FOLLOW;
-    int rc=flags&~(VFS_LOOKUP_FOLLOW|VFS_LOOKUP_PARENT|VFS_LOOKUP_MISSING|VFS_LOOKUP_STAT) ? -EINVAL : 0;
+    int rc = (flags & ~VFS_LOOKUP_VALID) || (flags & VFS_LOOKUP_SCOPED) == VFS_LOOKUP_SCOPED
+        ? -EINVAL : 0;
     if(!rc && *state && (*state)->flags!=flags)rc=-EINVAL;
     if(!rc && !*state)rc=vfs_walk_new(ns,root,start,name,flags,state);
     if(rc){vfs_walk_cancel(state);return rc;}
     struct vfs_walk *walk=*state;bool done=false;
+    if ((flags & VFS_LOOKUP_SCOPED) && !vfs_path_within(&walk->root, &walk->current))
+        rc = KERNEL_SYSCALL_PATH_RETRY;
     while(!rc && !done) {
         switch(walk->phase) {
         case VFS_WALK_SCAN: {
@@ -86,6 +91,11 @@ int vfs_path_resolve_resume(struct vfs_namespace *ns,const struct vfs_path *root
             walk->phase=VFS_WALK_SEARCH;break;
         }
         case VFS_WALK_SEARCH: {
+            if ((flags & VFS_LOOKUP_CACHED) &&
+                !(walk->current.dentry->node.flags & STORAGE_NODE_FLAG_TMPFS)) {
+                rc = KERNEL_SYSCALL_PATH_RETRY;
+                break;
+            }
             if(policy && policy->search)rc=policy->search(policy->context,&walk->current);
             if(rc)break;
             size_t used=0;
@@ -106,13 +116,23 @@ int vfs_path_resolve_resume(struct vfs_namespace *ns,const struct vfs_path *root
                 walk->cursor=walk->after;walk->phase=VFS_WALK_SCAN;break;
             }
             if(used==2 && walk->component[0]=='.' && walk->component[1]=='.') {
+                if ((flags & VFS_LOOKUP_BENEATH) && vfs_path_equal(&walk->root, &walk->current)) {
+                    rc = -EXDEV;
+                    break;
+                }
+                struct vfs_mount *mount = walk->current.mount;
                 vfs_path_parent(&walk->root,&walk->current);
+                if ((flags & VFS_LOOKUP_NO_XDEV) && walk->current.mount != mount) {
+                    rc = -EXDEV;
+                    break;
+                }
                 walk->cursor=walk->after;walk->phase=VFS_WALK_SCAN;break;
             }
             walk->phase=VFS_WALK_LOOKUP;break;
         }
         case VFS_WALK_LOOKUP: {
-            rc=vfs_path_lookup_child_for_walk(&walk->current,walk->component,&walk->child);
+            rc=vfs_path_lookup_child_for_walk(&walk->current,walk->component,
+                                               (flags&VFS_LOOKUP_CACHED)!=0,&walk->child);
             if(rc==VFS_NATIVE_LOOKUP_RECLAIM) {
                 /* No current-component lookup I/O ran. Retain earlier
                  * traversal and recheck search permission before resuming. */
@@ -124,8 +144,13 @@ int vfs_path_resolve_resume(struct vfs_namespace *ns,const struct vfs_path *root
             }
             if(rc)break;
             vfs_follow_mounts(walk->ns,&walk->child);
+            if ((flags & VFS_LOOKUP_NO_XDEV) && walk->child.mount != walk->current.mount) {
+                rc = -EXDEV;
+                break;
+            }
             if(walk->child.dentry->node.type==RELIEFOS_FS_TYPE_SYMLINK &&
                (walk->pending[walk->after] || flags&VFS_LOOKUP_FOLLOW)) {
+                if (flags & VFS_LOOKUP_NO_SYMLINKS) {rc=-ELOOP;break;}
                 if(++walk->links>VFS_SYMLINK_MAX){rc=-ELOOP;break;}
                 walk->phase=VFS_WALK_LINK;break;
             }
@@ -134,6 +159,9 @@ int vfs_path_resolve_resume(struct vfs_namespace *ns,const struct vfs_path *root
         }
         case VFS_WALK_LINK: {
             if(walk->child.dentry->node.flags&STORAGE_NODE_FLAG_MAGIC_LINK) {
+                if (flags & VFS_LOOKUP_NO_MAGICLINKS) {rc=-ELOOP;break;}
+                if (flags & VFS_LOOKUP_SCOPED) {rc=-EXDEV;break;}
+                if (flags & VFS_LOOKUP_CACHED) {rc=KERNEL_SYSCALL_PATH_RETRY;break;}
                 if((flags&VFS_LOOKUP_STAT) && walk->child.mount->ops->stat_link) {
                     struct linux_stat_abi attributes;
                     rc=walk->child.mount->ops->stat_link(walk->child.mount->context,
@@ -151,11 +179,18 @@ int vfs_path_resolve_resume(struct vfs_namespace *ns,const struct vfs_path *root
                 rc=walk->child.mount->ops->follow_link ? walk->child.mount->ops->follow_link(
                     walk->child.mount->context,&walk->child.dentry->node,&target) : -EOPNOTSUPP;
                 if(!rc && !vfs_path_valid(&target))rc=-EINVAL;
+                if (!rc && (flags & VFS_LOOKUP_NO_XDEV) && target.mount != walk->current.mount)
+                    rc = -EXDEV;
                 if(rc){vfs_path_put(&target);break;}
                 /* Like nd_jump_link, an authorized magic target is exact:
                  * never redirect an already retained FD through a cover. */
                 vfs_path_put(&walk->child);vfs_path_put(&walk->current);walk->current=target;
                 walk->cursor=walk->after;walk->phase=VFS_WALK_SCAN;break;
+            }
+            if ((flags & VFS_LOOKUP_CACHED) &&
+                !(walk->child.dentry->node.flags & STORAGE_NODE_FLAG_TMPFS)) {
+                rc = KERNEL_SYSCALL_PATH_RETRY;
+                break;
             }
             if(!walk->child.mount->ops->readlink){rc=-EINVAL;break;}
             if(!walk->replacement)walk->replacement=kernel_malloc(VFS_PATH_MAX);
@@ -170,6 +205,11 @@ int vfs_path_resolve_resume(struct vfs_namespace *ns,const struct vfs_path *root
             }
             __builtin_memcpy(walk->replacement+length,walk->pending+walk->after,suffix+1);
             if(walk->replacement[0]=='/') {
+                if ((flags & VFS_LOOKUP_BENEATH) ||
+                    ((flags & VFS_LOOKUP_NO_XDEV) && walk->current.mount != walk->root.mount)) {
+                    rc = -EXDEV;
+                    break;
+                }
                 vfs_path_put(&walk->current);vfs_path_get(&walk->root,&walk->current);
             }
             vfs_path_put(&walk->child);kernel_free(walk->pending);
@@ -178,7 +218,10 @@ int vfs_path_resolve_resume(struct vfs_namespace *ns,const struct vfs_path *root
         }
         }
     }
+    if (rc == -EAGAIN && (flags & VFS_LOOKUP_CACHED)) rc = KERNEL_SYSCALL_PATH_RETRY;
     if(rc==-EAGAIN)return rc;
+    if (!rc && (flags & VFS_LOOKUP_SCOPED) && !vfs_path_within(&walk->root, &walk->current))
+        rc = KERNEL_SYSCALL_PATH_RETRY;
     if(!rc){result->path=walk->current;walk->current=(struct vfs_path){0};}
     vfs_walk_cancel(state);return rc;
 }

@@ -3,8 +3,7 @@
 
 
 /**
- * @brief Implements the validated Linux openat2 argument block and delegates
- * the supported no-resolve path to the existing openat object allocator.
+ * @brief Validate Linux open_how and apply its restrictions in the VFS walk.
  * @param dirfd Directory descriptor used for relative resolution.
  * @param pathname User pathname pointer.
  * @param how_ptr User open_how pointer.
@@ -14,25 +13,32 @@
 int64_t syscall_openat2(uint64_t dirfd, uint64_t pathname,
                                uint64_t how_ptr, uint64_t size)
 {
-    struct task *opening_task = sched_current_task();
-    if (opening_task && opening_task->fifo_open_file)
-        return task_fifo_open(opening_task, NULL, 0, NULL);
+    struct task *task = sched_current_task();
+    if (!task) return -LINUX_ESRCH;
+    if (task->fifo_open_file)
+        return syscall_open_object(task_lookup_namespace(task), task, (int32_t)dirfd, pathname, 0, 0);
     struct open_how how;
     const uint64_t supported_flags = LINUX_O_RDONLY | LINUX_O_WRONLY | LINUX_O_RDWR |
         LINUX_O_CREAT | LINUX_O_EXCL | LINUX_O_NOCTTY | LINUX_O_TRUNC |
-        LINUX_O_APPEND | LINUX_O_NONBLOCK | LINUX_O_CLOEXEC | LINUX_O_DIRECTORY;
-    const uint64_t valid_flags = supported_flags | LINUX_O_DSYNC | LINUX_O_SYNC |
-        LINUX_O_ASYNC | LINUX_O_DIRECT | LINUX_O_LARGEFILE | LINUX_O_NOFOLLOW |
-        LINUX_O_NOATIME | LINUX_O_PATH | LINUX_O_TMPFILE;
+        LINUX_O_APPEND | LINUX_O_NONBLOCK | LINUX_O_CLOEXEC | LINUX_O_DIRECTORY |
+        LINUX_O_NOFOLLOW | LINUX_O_DSYNC | LINUX_O_SYNC |
+        LINUX_O_LARGEFILE | LINUX_O_NOATIME | LINUX_O_PATH;
+    const uint64_t valid_flags = supported_flags | LINUX_O_ASYNC | LINUX_O_DIRECT | LINUX_O_TMPFILE;
     const uint64_t valid_resolve = RESOLVE_NO_XDEV | RESOLVE_NO_MAGICLINKS |
         RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH | RESOLVE_IN_ROOT | RESOLVE_CACHED;
     if (size < sizeof(how)) return -RELIEFOS_EINVAL;
     if (size > 4096u) return -RELIEFOS_E2BIG;
-    if (!user_range_ok(how_ptr, size)) return -RELIEFOS_EFAULT;
-    __builtin_memcpy(&how, (const void *)(uintptr_t)how_ptr, sizeof(how));
+    struct task_user_text snapshot;
+    int error = task_lookup_user_bytes(task, how_ptr, (uint32_t)size, &snapshot);
+    if (error) return error;
     for (uint64_t offset = sizeof(how); offset < size; ++offset) {
-        if (((const uint8_t *)(uintptr_t)how_ptr)[offset] != 0) return -RELIEFOS_E2BIG;
+        if (snapshot.text[offset] != 0) {
+            kernel_free(snapshot.allocation);
+            return -RELIEFOS_E2BIG;
+        }
     }
+    __builtin_memcpy(&how, snapshot.text, sizeof(how));
+    kernel_free(snapshot.allocation);
     /* Linux strips __FMODE_NONOTIFY before checking valid open flags. */
     how.flags &= ~0x04000000ULL;
     if (how.flags & ~valid_flags) return -RELIEFOS_EINVAL;
@@ -50,10 +56,18 @@ int64_t syscall_openat2(uint64_t dirfd, uint64_t pathname,
         ~(uint64_t)(LINUX_O_PATH | LINUX_O_CLOEXEC | LINUX_O_DIRECTORY | LINUX_O_NOFOLLOW)))
         return -RELIEFOS_EINVAL;
     if (how.flags & ~supported_flags) return -RELIEFOS_EOPNOTSUPP;
-    if (how.resolve) return -RELIEFOS_EOPNOTSUPP;
-    return syscall_dispatch_regs_legacy(LINUX_SYS_OPENAT, dirfd, pathname,
-                                         (uint32_t)how.flags, (uint32_t)how.mode,
-                                         0, 0);
+    if ((how.resolve & RESOLVE_CACHED) && (tmpfile || (how.flags & (LINUX_O_CREAT | LINUX_O_TRUNC))))
+        return KERNEL_SYSCALL_PATH_RETRY;
+    unsigned lookup = 0;
+    if (how.resolve & RESOLVE_NO_XDEV) lookup |= VFS_LOOKUP_NO_XDEV;
+    if (how.resolve & RESOLVE_NO_MAGICLINKS) lookup |= VFS_LOOKUP_NO_MAGICLINKS;
+    if (how.resolve & RESOLVE_NO_SYMLINKS) lookup |= VFS_LOOKUP_NO_SYMLINKS;
+    if (how.resolve & RESOLVE_BENEATH) lookup |= VFS_LOOKUP_BENEATH;
+    if (how.resolve & RESOLVE_IN_ROOT) lookup |= VFS_LOOKUP_IN_ROOT;
+    if (how.resolve & RESOLVE_CACHED) lookup |= VFS_LOOKUP_CACHED;
+    if (how.flags & (LINUX_O_SYNC & ~LINUX_O_DSYNC)) how.flags |= LINUX_O_DSYNC;
+    return syscall_open_object_resolve(task_lookup_namespace(task), task, (int32_t)dirfd,
+                                       pathname, (uint32_t)how.flags, (uint32_t)how.mode, lookup);
 }
 
 /**

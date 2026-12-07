@@ -1360,7 +1360,14 @@ int vfs_namespace_destroy(struct vfs_namespace *ns)
     *ns=(struct vfs_namespace){0};user_namespace_put(owner);return 0;
 }
 
-int vfs_path_lookup_child_for_walk(const struct vfs_path *parent,const char *name,struct vfs_path *out)
+/** @brief Look up a component, optionally using only the resident name cache.
+ * @param parent Retained directory. @param name Literal component.
+ * @param cached_only Forbid revalidation and providers that may read storage.
+ * @param out Receives the owned child path on success.
+ * @return Zero, kernel retry marker for an unresolved cache-only name, or errno.
+ */
+int vfs_path_lookup_child_for_walk(const struct vfs_path *parent,const char *name,
+                                  bool cached_only,struct vfs_path *out)
 {
     if(!out)return -EINVAL;*out=(struct vfs_path){0};
     if(!vfs_path_valid(parent) || !name || !name[0] || !__builtin_strcmp(name,".") || !__builtin_strcmp(name,".."))
@@ -1375,6 +1382,8 @@ int vfs_path_lookup_child_for_walk(const struct vfs_path *parent,const char *nam
     uint64_t generation=mount->ops->lookup_generation ? mount->ops->lookup_generation(mount->context) : 0;
     int cached=vfs_lookup_cache_get(parent,name,generation,&node);
     if(cached<0)return cached;
+    if (cached_only && (!cached || !(node.flags & STORAGE_NODE_FLAG_TMPFS)))
+        return KERNEL_SYSCALL_PATH_RETRY;
     if(cached) {
         int rc=vfs_bind_child(parent,name,&node,out);
         if(rc!=-ENOENT && rc!=-ESTALE)return rc;
@@ -1382,6 +1391,7 @@ int vfs_path_lookup_child_for_walk(const struct vfs_path *parent,const char *nam
          * without changing the directory. Revalidate the name rather than
          * exposing a stale cached incarnation as a missing existing file. */
         vfs_lookup_cache_purge(mount);
+        if (cached_only) return KERNEL_SYSCALL_PATH_RETRY;
         generation=mount->ops->lookup_generation(mount->context);
     }
     int rc=mount->ops->lookup(mount->context,&parent->dentry->node,name,&node);
@@ -1394,7 +1404,7 @@ int vfs_path_lookup_child_for_walk(const struct vfs_path *parent,const char *nam
 
 int vfs_path_lookup_child(const struct vfs_path *parent,const char *name,struct vfs_path *out)
 {
-    int rc=vfs_path_lookup_child_for_walk(parent,name,out);
+    int rc=vfs_path_lookup_child_for_walk(parent,name,false,out);
     return rc==VFS_NATIVE_LOOKUP_RECLAIM ? -ENOMEM : rc;
 }
 
@@ -1443,4 +1453,21 @@ void vfs_path_parent(const struct vfs_path *root,struct vfs_path *path)
     if(!vfs_path_equal(root,&next) && next.dentry!=next.mount->root && next.dentry->parent)
         next.dentry=next.dentry->parent;
     struct vfs_path owned={0};vfs_path_get(&next,&owned);vfs_path_put(path);*path=owned;
+}
+
+/** @copydoc vfs_path_within */
+bool vfs_path_within(const struct vfs_path *root,const struct vfs_path *path)
+{
+    if (!vfs_path_valid(root) || !vfs_path_valid(path)) return false;
+    struct vfs_path current = *path;
+    while (!vfs_path_equal(root, &current)) {
+        if (current.dentry == current.mount->root) {
+            if (!current.mount->point.mount) return false;
+            current = current.mount->point;
+        } else {
+            if (!current.dentry->parent) return false;
+            current.dentry = current.dentry->parent;
+        }
+    }
+    return true;
 }

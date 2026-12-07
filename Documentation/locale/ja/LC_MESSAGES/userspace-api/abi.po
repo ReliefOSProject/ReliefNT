@@ -73,6 +73,15 @@ msgstr ""
 "``CLOCK_BOOTTIME`` は既存の起動時刻クロックを使用し、現在は単調クロックと時刻源を共有します。公式 systemd の DHCP"
 " 再送タイマーはこのインターフェースを使用します。"
 
+msgid "openat2 路径解析"
+msgstr "openat2 のパス解決"
+
+msgid "resolve 掩码在 VFS 中按实际目录、挂载和链接逐步检查。 ``RESOLVE_BENEATH`` 拒绝绝对路径和越过 dirfd 的父目录，``RESOLVE_IN_ROOT`` 将 dirfd 用作临时根。 ``RESOLVE_NO_XDEV`` 拒绝跨越挂载点，包括 bind mount。禁用链接的标志仍允许 ``O_PATH | O_NOFOLLOW`` 获取末尾链接自身的描述符。"
+msgstr "VFS はディレクトリ、マウント、リンクごとに resolve マスクを確認します。``RESOLVE_BENEATH`` は絶対パスと dirfd の外への移動を拒否し、``RESOLVE_IN_ROOT`` は dirfd を一時ルートとして扱います。``RESOLVE_NO_XDEV`` は bind mount を含むマウント境界をまたぐ移動を拒否します。リンクを禁止する指定でも、``O_PATH | O_NOFOLLOW`` で末尾のリンク自体を開けます。"
+
+msgid "``RESOLVE_CACHED`` 可使用有效的 tmpfs 名称缓存。遇到需要查找或重新验证的组件， 或者请求创建、截断文件时，调用立即向用户态返回 ``EAGAIN``。"
+msgstr "``RESOLVE_CACHED`` は有効な tmpfs 名前キャッシュを利用できます。検索や再検証が必要な要素がある場合や、ファイルの作成や切り詰めを要求した場合は、直ちにユーザー空間へ ``EAGAIN`` を返します。"
+
 msgid "按任务选择 uname 系统名"
 msgstr "タスクごとの uname システム名の選択"
 

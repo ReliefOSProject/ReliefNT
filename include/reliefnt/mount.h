@@ -504,6 +504,16 @@ int vfs_path_readlink(const struct vfs_path *path,char *buffer,size_t capacity,s
 /* Metadata-only lookup may finish at a pathless magic-link target. The result
  * owns the link path and a target-attribute snapshot, never a usable target path. */
 #define VFS_LOOKUP_STAT 8u
+#define VFS_LOOKUP_NO_XDEV       (1u << 4)
+#define VFS_LOOKUP_NO_MAGICLINKS (1u << 5)
+#define VFS_LOOKUP_NO_SYMLINKS   (1u << 6)
+#define VFS_LOOKUP_BENEATH       (1u << 7)
+#define VFS_LOOKUP_IN_ROOT       (1u << 8)
+#define VFS_LOOKUP_CACHED        (1u << 9)
+#define VFS_LOOKUP_SCOPED (VFS_LOOKUP_BENEATH | VFS_LOOKUP_IN_ROOT)
+#define VFS_LOOKUP_VALID (VFS_LOOKUP_FOLLOW | VFS_LOOKUP_PARENT | VFS_LOOKUP_MISSING | \
+    VFS_LOOKUP_STAT | VFS_LOOKUP_NO_XDEV | VFS_LOOKUP_NO_MAGICLINKS | VFS_LOOKUP_NO_SYMLINKS | \
+    VFS_LOOKUP_SCOPED | VFS_LOOKUP_CACHED)
 #define VFS_PATH_MAX 4096u
 #define VFS_NAME_MAX 255u
 #define VFS_SYMLINK_MAX 40u
@@ -845,6 +855,11 @@ void vfs_path_put(struct vfs_path *path);
  * @return True for the same valid object pair. Caller keeps both stable.
  */
 bool vfs_path_equal(const struct vfs_path *left,const struct vfs_path *right);
+/** @brief Check ancestry through actual dentry and mount attachment edges.
+ * @param root Retained boundary. @param path Retained candidate.
+ * @return True for the root itself or a descendant, under execution ownership.
+ */
+bool vfs_path_within(const struct vfs_path *root,const struct vfs_path *path);
 /** @brief Test whether the held dentry is the root of its own attachment.
  * @param path Borrowed path under execution ownership, nullable.
  * @return True for a mount root, including bind roots and retained detached roots.

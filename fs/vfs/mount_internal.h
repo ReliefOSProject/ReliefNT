@@ -192,7 +192,7 @@ struct vfs_rename {
  * pre-I/O native-workspace marker. The walker owns final normalization.
  */
 int vfs_path_lookup_child_for_walk(const struct vfs_path *parent,const char *name,
-                                   struct vfs_path *out);
+                                   bool cached_only,struct vfs_path *out);
 /** @brief Recognize an immediate-commit control by retained provider/key.
  * @param path Borrowed valid inode path, protected by execution ownership.
  * @return True only when its live provider promises immediate commit. */

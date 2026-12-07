@@ -78,6 +78,7 @@ static int open_inode_path(struct task *task,const struct vfs_path *path,uint32_
  * @param pathname User text, copied once by the syscall lookup scope.
  * @param flags User open/openat flags; unknown bits are ignored as on Linux.
  * @param mode Permission bits used only when creating a regular file.
+ * @param lookup_policy Restrictions already validated by openat2, or zero.
  * @return Descriptor, negative errno or FIFO blocking sentinel. Existing
  * O_CREAT files keep their metadata; dangling links create at their actual
  * target, O_EXCL never follows the final link, and O_PATH avoids inode/device
@@ -86,8 +87,9 @@ static int open_inode_path(struct task *task,const struct vfs_path *path,uint32_
  * selected attachment until the last reference retires.
  * Preserving set-ID bits on truncate requires initial user namespace CAP_FSETID.
  */
-int64_t syscall_open_object(struct vfs_namespace *ns,struct task *task,int32_t dirfd,
-                               uint64_t pathname,uint32_t flags,uint32_t mode)
+int64_t syscall_open_object_resolve(struct vfs_namespace *ns,struct task *task,int32_t dirfd,
+                                  uint64_t pathname,uint32_t flags,uint32_t mode,
+                                  unsigned lookup_policy)
 {
     if(!task)return -RELIEFOS_ESRCH;
     if(task->fifo_open_file) {
@@ -107,11 +109,17 @@ int64_t syscall_open_object(struct vfs_namespace *ns,struct task *task,int32_t d
     flags=(flags&~(uint32_t)(LINUX_O_PATH|TASK_FILE_FLAG_PATH))|
         (flags&LINUX_O_PATH ? TASK_FILE_FLAG_PATH : 0);
     bool exclusive=(flags&(LINUX_O_CREAT|LINUX_O_EXCL))==(LINUX_O_CREAT|LINUX_O_EXCL);
-    unsigned lookup=flags&LINUX_O_NOFOLLOW || exclusive ? 0 : VFS_LOOKUP_FOLLOW;
+    unsigned lookup=lookup_policy |
+        (flags&LINUX_O_NOFOLLOW || exclusive ? 0 : VFS_LOOKUP_FOLLOW);
     if(flags&LINUX_O_CREAT)lookup|=VFS_LOOKUP_MISSING;
     struct vfs_lookup_result found={0};
     int rc=resolve_user_object_at_flags(ns,task,dirfd,pathname,false,false,lookup,&found);
     if(rc){return rc;}
+    if ((lookup & VFS_LOOKUP_CACHED) &&
+        !(vfs_path_node(&found.path)->flags & STORAGE_NODE_FLAG_TMPFS)) {
+        vfs_path_put(&found.path);
+        return KERNEL_SYSCALL_PATH_RETRY;
+    }
     bool created=false;
     if(found.missing) {
         struct reliefos_permissions value;
@@ -163,4 +171,11 @@ int64_t syscall_open_object(struct vfs_namespace *ns,struct task *task,int32_t d
     }
     if(rc >= 0)inotify_open_published(task,rc);
     vfs_path_put(&found.path);return rc;
+}
+
+/** @copydoc syscall_open_object */
+int64_t syscall_open_object(struct vfs_namespace *ns,struct task *task,int32_t dirfd,
+                            uint64_t pathname,uint32_t flags,uint32_t mode)
+{
+    return syscall_open_object_resolve(ns,task,dirfd,pathname,flags,mode,0);
 }

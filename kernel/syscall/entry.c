@@ -416,6 +416,7 @@ static bool syscall_execute_locked(struct task *calling_task, struct trap_frame 
 #endif
     bool module_file_io_retry=number==LINUX_SYS_FINIT_MODULE && result==MODULE_FILE_IO_RETRY;
     bool mmap_file_io_retry=number==LINUX_SYS_MMAP && result==KERNEL_MMAP_FILE_IO_RETRY;
+    bool path_retry=number==LINUX_SYS_OPENAT2 && result==KERNEL_SYSCALL_PATH_RETRY;
     bool prerequisite_retry=result==KERNEL_SYSCALL_SWAP_CONTENDED ||
                             result==KERNEL_SYSCALL_UNIX_CONNECT_IO_WAIT;
     bool exec_commit_retry=result==KERNEL_SYSCALL_EXEC_COMMIT_WAIT;
@@ -427,6 +428,7 @@ static bool syscall_execute_locked(struct task *calling_task, struct trap_frame 
     if(mmap_file_io_retry) result=-RELIEFOS_EAGAIN;
     if(prerequisite_retry) result=-RELIEFOS_EAGAIN;
     if(exec_commit_retry) result=-RELIEFOS_EAGAIN;
+    if(path_retry) result=-LINUX_EAGAIN;
     if ((number == LINUX_SYS_EXECVE || number == LINUX_SYS_EXECVEAT) && result == 0 && calling_task) {
         *frame = calling_task->frame;
         /* The fresh image frame is not a SYSCALL stub frame; drop the
@@ -437,9 +439,8 @@ static bool syscall_execute_locked(struct task *calling_task, struct trap_frame 
     if (trace) console_info("[syscall-trace] pid=%u nr=%llu result=%lld\n",
         calling_task->pid, (unsigned long long)number, (long long)result);
     eagain_from_nonblocking =
-        result == -RELIEFOS_EAGAIN &&
-        syscall_eagain_is_nonblocking_device(sched_current_task(),
-                                             number, frame->rdi);
+        path_retry || (result == -RELIEFOS_EAGAIN &&
+        syscall_eagain_is_nonblocking_device(sched_current_task(),number,frame->rdi));
     if (prerequisite_retry || exec_commit_retry) eagain_from_nonblocking = 0;
     /* Memory quota, provider and checked-prefault EAGAINs are final errors.
      * A separate mmap marker keeps the existing file-metadata retry intact. */

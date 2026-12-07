@@ -37,6 +37,17 @@ timerfd 时钟
 ``CLOCK_BOOTTIME`` 使用现有启动时间时钟，当前与单调时钟共用计时来源。
 官方 systemd 的 DHCP 重传定时器通过该接口运行。
 
+openat2 路径解析
+================
+
+resolve 掩码在 VFS 中按实际目录、挂载和链接逐步检查。
+``RESOLVE_BENEATH`` 拒绝绝对路径和越过 dirfd 的父目录，``RESOLVE_IN_ROOT`` 将 dirfd 用作临时根。
+``RESOLVE_NO_XDEV`` 拒绝跨越挂载点，包括 bind mount。禁用链接的标志仍允许
+``O_PATH | O_NOFOLLOW`` 获取末尾链接自身的描述符。
+
+``RESOLVE_CACHED`` 可使用有效的 tmpfs 名称缓存。遇到需要查找或重新验证的组件，
+或者请求创建、截断文件时，调用立即向用户态返回 ``EAGAIN``。
+
 按任务选择 uname 系统名
 ========================
 

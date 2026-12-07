@@ -82,6 +82,15 @@ msgstr ""
 "shares its time source with the monotonic clock. Official systemd DHCP "
 "retransmission timers use this interface."
 
+msgid "openat2 路径解析"
+msgstr "openat2 path resolution"
+
+msgid "resolve 掩码在 VFS 中按实际目录、挂载和链接逐步检查。 ``RESOLVE_BENEATH`` 拒绝绝对路径和越过 dirfd 的父目录，``RESOLVE_IN_ROOT`` 将 dirfd 用作临时根。 ``RESOLVE_NO_XDEV`` 拒绝跨越挂载点，包括 bind mount。禁用链接的标志仍允许 ``O_PATH | O_NOFOLLOW`` 获取末尾链接自身的描述符。"
+msgstr "The VFS checks the resolve mask at each directory, mount, and link. ``RESOLVE_BENEATH`` rejects absolute paths and escapes above dirfd. ``RESOLVE_IN_ROOT`` treats dirfd as the temporary root. ``RESOLVE_NO_XDEV`` rejects mount crossings, including bind mounts. The link restrictions allow ``O_PATH | O_NOFOLLOW`` to open the final link itself."
+
+msgid "``RESOLVE_CACHED`` 可使用有效的 tmpfs 名称缓存。遇到需要查找或重新验证的组件， 或者请求创建、截断文件时，调用立即向用户态返回 ``EAGAIN``。"
+msgstr "``RESOLVE_CACHED`` can use valid tmpfs name cache entries. Calls return ``EAGAIN`` immediately when a component requires lookup or revalidation, or when the request creates or truncates a file."
+
 msgid "按任务选择 uname 系统名"
 msgstr "Selecting the uname system name per task"
 
