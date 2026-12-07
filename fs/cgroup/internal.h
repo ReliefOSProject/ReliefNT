@@ -20,7 +20,10 @@ enum cgroup_file {
 #define CGROUP_CTL_CPU    0x01u
 #define CGROUP_CTL_MEMORY 0x02u
 #define CGROUP_CTL_PIDS   0x04u
-#define CGROUP_CTL_ALL (CGROUP_CTL_CPU | CGROUP_CTL_MEMORY | CGROUP_CTL_PIDS)
+#define CGROUP_CTL_THREADED (CGROUP_CTL_CPU | CGROUP_CTL_PIDS)
+#define CGROUP_CTL_ALL (CGROUP_CTL_THREADED | CGROUP_CTL_MEMORY)
+
+enum cgroup_domain_type {CGROUP_DOMAIN, CGROUP_DOMAIN_THREADED, CGROUP_DOMAIN_INVALID};
 
 struct cgroup_control_metadata;
 struct fs_access_cred;
@@ -69,6 +72,11 @@ bool cgroup_pids_enabled(const struct cgroup *group);
 bool cgroup_cpu_enabled(const struct cgroup *group);
 /** @brief Test whether the memory controller is available at this group. */
 bool cgroup_memory_enabled(const struct cgroup *group);
+/** @brief Report the domain type implied by membership and subtree controllers.
+ * @param group Borrowed group under scheduler_lock.
+ * @return Domain, threaded domain, or invalid domain below a threaded domain.
+ */
+enum cgroup_domain_type cgroup_domain_locked(const struct cgroup *group);
 uint64_t cgroup_memory_current_locked(const struct cgroup *group);
 void cgroup_cpu_period_sync_locked(struct cgroup *group, uint64_t now_usec);
 /** @brief Switch child controller visibility atomically with fork admission.

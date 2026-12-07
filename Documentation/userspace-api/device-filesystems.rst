@@ -231,8 +231,12 @@ PID 配额
 
 ``cgroup.controllers`` 在根组列出 ``cpu memory pids``。向
 ``cgroup.subtree_control`` 写入可独立启用这三个控制器，例如 ``+cpu +memory +pids``。
-非根组必须先从父组继承相应控制器，才能向下启用。含有活任务的非根组不能
-新启用控制器，返回 ``EBUSY``。已经向下启用的控制器须从下往上停用。
+非根组必须先从父组继承相应控制器，才能向下启用。非根组有直接成员时，启用
+``memory`` 返回 ``EBUSY``。仅有后代组含成员时可以向下启用控制器。
+非根组可在子组均无成员时，同时保留直接成员并为子组启用 ``cpu`` 或 ``pids``。
+此时 ``cgroup.type`` 为 ``domain threaded``，后代域组显示 ``domain invalid``。
+向无效域迁入进程或在其中启用子组控制器，以及在 ``domain threaded`` 组启用
+``memory``，均返回 ``EOPNOTSUPP``。停用控制器须从下往上进行。
 
 ``pids`` 控制器向子组提供 ``pids.max``、``pids.current``、``pids.peak`` 和事件计数。
 ``pids.max`` 默认为 ``max``。降低上限或迁移线程可以使计数超过上限；以后创建的

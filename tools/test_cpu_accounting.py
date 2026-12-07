@@ -25,7 +25,8 @@ def main() -> None:
             "-fno-omit-frame-pointer", "-ffunction-sections", "-fdata-sections",
             "-Wl,--gc-sections", "-Iinclude", "-Iinclude",
             "-Iinclude/uapi", "-Iinclude",
-            "tools/tests/cpu_accounting_test.c", "-o", executable,
+            "tools/tests/cpu_accounting_test.c", "kernel/sched/pid_namespace.c",
+            "-o", executable,
         ], cwd=ROOT, env=environment, check=True)
         subprocess.run([executable], cwd=ROOT, env=environment,
                        check=True, timeout=30)

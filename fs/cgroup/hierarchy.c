@@ -126,18 +126,55 @@ bool cgroup_cpu_enabled(const struct cgroup *g)
 bool cgroup_memory_enabled(const struct cgroup *g)
 { return g == &cgroup_root || (g->parent && (g->parent->subtree_control & CGROUP_CTL_MEMORY)); }
 
+/** @brief Count live threads in descendant groups under scheduler_lock. */
+static uint64_t cgroup_descendant_live_locked(const struct cgroup *g)
+{
+    uint64_t live = 0;
+    for (const struct cgroup *child = g->children; child; child = child->sibling)
+        live += child->live;
+    return live;
+}
+
+/** @brief Recognize a non-root group with direct tasks and a threaded controller. */
+static bool cgroup_is_thread_root_locked(const struct cgroup *g)
+{
+    return g->parent && (g->subtree_control & CGROUP_CTL_THREADED) && g->live &&
+        g->live != cgroup_descendant_live_locked(g);
+}
+
+/** @copydoc cgroup_domain_locked */
+enum cgroup_domain_type cgroup_domain_locked(const struct cgroup *g)
+{
+    for (const struct cgroup *parent = g->parent; parent; parent = parent->parent)
+        if (cgroup_is_thread_root_locked(parent)) return CGROUP_DOMAIN_INVALID;
+    return cgroup_is_thread_root_locked(g) ? CGROUP_DOMAIN_THREADED : CGROUP_DOMAIN;
+}
+
 /** @copydoc cgroup_set_subtree_locked */
 int cgroup_set_subtree_locked(struct cgroup *g, uint32_t enable, uint32_t disable,
                               uint32_t uid, uint32_t gid)
 {
     if ((enable | disable) & ~CGROUP_CTL_ALL || (enable & disable)) return -EINVAL;
-    uint32_t changed = ((~g->subtree_control) & enable & CGROUP_CTL_ALL) |
-        (g->subtree_control & disable);
+    enable &= ~g->subtree_control;
+    disable &= g->subtree_control;
+    uint32_t changed = enable | disable;
     if (!changed) return 0;
-    if (enable && g != &cgroup_root && g->live) return -EBUSY;
     if (g->parent && (enable & ~g->parent->subtree_control)) return -ENOENT;
-    for (struct cgroup *child = g->children; child; child = child->sibling)
-        if (child->subtree_control & disable) return -EBUSY;
+    if (disable) {
+        for (struct cgroup *child = g->children; child; child = child->sibling)
+            if (child->subtree_control & disable) return -EBUSY;
+    }
+    if (g->parent && enable) {
+        enum cgroup_domain_type type = cgroup_domain_locked(g);
+        if (type == CGROUP_DOMAIN_INVALID ||
+            (type == CGROUP_DOMAIN_THREADED && (enable & CGROUP_CTL_MEMORY)))
+            return -EOPNOTSUPP;
+        uint64_t descendant_live = cgroup_descendant_live_locked(g);
+        /* Linux allows cpu and pids with direct members when the group has
+         * no populated domain children and no domain controller enabled. */
+        bool domain_control = ((g->subtree_control | enable) & CGROUP_CTL_MEMORY) != 0;
+        if (g->live != descendant_live && (domain_control || descendant_live)) return -EBUSY;
+    }
     if (((changed & CGROUP_CTL_PIDS) && g->pids_epoch == CGROUP_PIDS_EPOCH_MAX) ||
         ((changed & CGROUP_CTL_CPU) && g->cpu_epoch == CGROUP_PIDS_EPOCH_MAX) ||
         ((changed & CGROUP_CTL_MEMORY) && g->memory_epoch == CGROUP_PIDS_EPOCH_MAX)) return -ENOSPC;
@@ -465,6 +502,10 @@ int cgroup_move_locked(struct cgroup *destination, uint32_t pid, const struct fs
             ancestor = common_ancestor(old, destination);
             int rc = cgroup_procs_may_write(ancestor, cred);
             if (rc) return rc;
+            if (cgroup_domain_locked(destination) == CGROUP_DOMAIN_INVALID) return -EOPNOTSUPP;
+            if (destination->parent && destination->subtree_control &&
+                ((destination->subtree_control & CGROUP_CTL_MEMORY) ||
+                 cgroup_descendant_live_locked(destination))) return -EBUSY;
             if (destination == old) return 0;
             sched_cpu_accounting_sync_locked();
         }

@@ -518,7 +518,12 @@ static int cgroup_read(void *context, const struct storage_node *node, uint64_t 
     uint64_t flags;
     kernel_spin_lock_irqsave(&scheduler_lock, &flags);
     switch (file) {
-    case CG_TYPE: text_string(&text, "domain\n"); break;
+    case CG_TYPE: {
+        enum cgroup_domain_type type = cgroup_domain_locked(g);
+        text_string(&text, type == CGROUP_DOMAIN_INVALID ? "domain invalid\n" :
+                           type == CGROUP_DOMAIN_THREADED ? "domain threaded\n" : "domain\n");
+        break;
+    }
     case CG_CONTROLLERS: case CG_SUBTREE: {
         bool have = false;
         uint32_t available = file == CG_CONTROLLERS ?

@@ -223,6 +223,9 @@ void console_vt_write(uint32_t number, const char *text, size_t count)
 struct task *sched_current_task(void) { return cgroup_tasks[0]; }
 /** @brief Enumerate the two user threads enrolled in the cgroup scenario. */
 struct task *sched_task_at(uint32_t index) { return index < 2 ? cgroup_tasks[index] : NULL; }
+/** @brief The cgroup fixture does not install resident user mappings. */
+uint64_t address_space_user_resident_kib(const struct address_space *as)
+{ (void)as; return 0; }
 /** @brief Resolve a modeled PID without changing scheduler ownership. */
 struct task *sched_find(uint32_t pid)
 {
@@ -3443,6 +3446,9 @@ static void cgroup_check_text(const struct vfs_path *directory,const char *name,
     struct vfs_path file={0};char data[80];uint32_t count=0;
     assert(!vfs_path_lookup_child(directory,name,&file));
     assert(!vfs_path_read(&file,0,data,sizeof(data),&count));
+    if(count!=strlen(expected) || memcmp(data,expected,count))
+        fprintf(stderr,"cgroup control %s mismatch, expected %zu bytes '%s', got %u bytes '%.*s'\n",
+                name,strlen(expected),expected,count,(int)count,data);
     assert(count==strlen(expected) && !memcmp(data,expected,count));
     vfs_path_put(&file);
 }
@@ -3518,6 +3524,9 @@ static void cgroup_fd_command(struct task *actor,int fd,char *buffer,const char 
     mount_backend_write_page=(uintptr_t)buffer & ~4095ULL;
     int64_t rc=syscall_regular_io(actor,file,(uintptr_t)buffer,strlen(buffer),0,true,false);
     mount_backend_write_page=0;
+    if(rc!=(status ? status : (int64_t)strlen(buffer)))
+        fprintf(stderr,"cgroup fd command '%s' returned %lld, expected %d\n",
+                command,(long long)rc,status ? status : (int)strlen(buffer));
     assert(rc==(status ? status : (int64_t)strlen(buffer)));
 }
 
@@ -3623,6 +3632,18 @@ static void cgroup_delegation(struct vfs_namespace *ns,struct task *actor,
     actor->fsuid=0;assert(!fs_permissions_chmod_path(actor,&procs,0644));actor->fsuid=1500;
     cgroup_fd_command(actor,fd,user.command,"0",-EACCES);
     actor->fsuid=0;assert(!fs_permissions_chmod_path(actor,&procs,0664));actor->fsuid=1500;
+    cgroup_fd_command(actor,fd,user.command,"0",-EBUSY);
+    cgroup_write_text(&owned,"cgroup.subtree_control","+memory",0);
+    cgroup_write_text(&owned,"cgroup.subtree_control","-pids",0);
+    cgroup_fd_command(actor,fd,user.command,"0",-EBUSY);
+    cgroup_write_text(&owned,"cgroup.subtree_control","-memory",0);
+    cgroup_fd_command(actor,fd,user.command,"0",0);
+    cgroup_write_text(&owned,"cgroup.subtree_control","+memory",-EBUSY);
+    cgroup_write_text(&owned,"cgroup.subtree_control","+pids",0);
+    cgroup_check_text(&owned,"cgroup.type","domain threaded\n");
+    cgroup_check_text(&scope,"cgroup.type","domain invalid\n");
+    cgroup_write_text(&owned,"cgroup.subtree_control","+memory",-EOPNOTSUPP);
+    cgroup_fd_command(actor,moved_fd,user.command,"0",-EOPNOTSUPP);
     cgroup_fd_command(actor,fd,user.command,"0",0);task_discard_file_fd(actor,fd);
     assert(vfs_path_remove(ns,&owned_ro,true)==-EROFS);
     assert(!syscall_remove_object(ns,actor,LINUX_AT_FDCWD,(uintptr_t)user.child,true));
@@ -3664,7 +3685,7 @@ static void cgroup_mount_syscalls(struct vfs_namespace *ns,const struct vfs_path
     struct linux_statfs_abi fs;
     assert(!vfs_path_statfs(&ro,&fs) && fs.f_type==0x63677270 && (fs.f_flags&LINUX_ST_RDONLY));
     assert(!vfs_path_statfs(&rw,&fs) && fs.f_type==0x63677270 && !(fs.f_flags&LINUX_ST_RDONLY));
-    cgroup_check_text(&rw,"cgroup.controllers","pids\n");
+    cgroup_check_text(&rw,"cgroup.controllers","cpu memory pids\n");
     cgroup_check_text(&rw,"cgroup.subtree_control","");
     struct reliefos_permissions mode={.mode=0755};
     assert(vfs_path_create_node(&ro,"jobs",LINUX_S_IFDIR,&mode,NULL,&group)==-EROFS);
@@ -3686,7 +3707,9 @@ static void cgroup_mount_syscalls(struct vfs_namespace *ns,const struct vfs_path
     assert(!vfs_path_lookup_child(&alias,"pids.max",&old));
     assert(!vfs_path_lookup_child(&alias,"cgroup.events",&events));
     cgroup_control_metadata(&actor,&group,&alias);
+    cgroup_write_text(&rw,"cgroup.subtree_control","+memory",0);
     cgroup_delegation(ns,&actor,&rw,&ro);
+    cgroup_write_text(&rw,"cgroup.subtree_control","-memory",0);
     struct fsnotify_instance *watch=NULL;
     struct fsnotify_key key;
     assert(!fsnotify_create(0,NULL,NULL,&watch));
