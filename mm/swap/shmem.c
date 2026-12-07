@@ -135,9 +135,12 @@ int swap_shmem_drain(struct swap_area *area)
     return result ? result : 1;
 }
 
-static struct shmem_page *lookup_page(const struct task_vma *vma, uint64_t page)
+static struct shmem_page *lookup_page(struct task *task, const struct task_vma *vma, uint64_t page)
 {
     if (vma->flags & TASK_VMA_FLAG_SYSV_SHM) return sysv_shm_backing_page(vma, page);
+    if ((vma->flags & (TASK_VMA_FLAG_ANON | TASK_VMA_FLAG_SHARED)) ==
+        (TASK_VMA_FLAG_ANON | TASK_VMA_FLAG_SHARED))
+        return mm_shared_backing_page(sched_task_as(task), page);
     if ((vma->flags & TASK_VMA_FLAG_FILE) && (vma->file_node.flags & STORAGE_NODE_FLAG_TMPFS) &&
         storage_tmpfs_shmem_page)
         return storage_tmpfs_shmem_page(&vma->file_node, vma->file_offset + page - vma->start);
@@ -148,7 +151,7 @@ int swap_shmem_fault(struct task *task, uint64_t page, uint64_t error, bool pref
 {
     struct task_vma *vma = task_vma_containing(task, page, page + PAGE_SIZE);
     if (!vma) return 0;
-    struct shmem_page *backing = lookup_page(vma, page);
+    struct shmem_page *backing = lookup_page(task, vma, page);
     if (!backing || !(prefault ? backing->evicted : backing->token != 0)) return 0;
     if (vma->prot == LINUX_PROT_NONE || ((error & 2) && !(vma->prot & LINUX_PROT_WRITE)) ||
         ((error & 16) && !(vma->prot & LINUX_PROT_EXEC)) || (error & 8)) return -EACCES;

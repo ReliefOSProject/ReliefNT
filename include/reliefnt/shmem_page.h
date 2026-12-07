@@ -46,6 +46,7 @@ struct shmem_page *tmpfs_shmem_page(struct tmpfs_super *fs, uint32_t ino, uint64
 struct shmem_page *storage_tmpfs_shmem_page(const struct storage_node *node, uint64_t offset)
     __attribute__((weak));
 #endif
+struct shmem_page *mm_shared_backing_page(struct address_space *as, uint64_t page);
 
 /* The backing owns one PMM reference or one swap-slot reference. The
  * execution writer serializes changes to the page, aliases and swap lists. */

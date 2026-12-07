@@ -68,11 +68,15 @@ int main(void)
     int memfd = memfd_create("swap-abi", MFD_CLOEXEC);
     int unmapped = memfd_create("swapoff-abi", MFD_CLOEXEC);
     uint64_t *backing = new_mapping(unmapped, test_size);
-#ifdef TEST_SYSV_SHM_SWAP
+#if defined(TEST_SYSV_SHM_SWAP)
     int segment = shmget(IPC_PRIVATE, test_size, IPC_CREAT | 0600);
     assert(segment >= 0);
     uint64_t *extra = shmat(segment, NULL, 0);
     assert(extra != (void *)-1);
+#elif defined(TEST_SHARED_ANON_SWAP)
+    uint64_t *extra = mmap(NULL, test_size, PROT_READ | PROT_WRITE,
+                           MAP_ANONYMOUS | MAP_SHARED, -1, 0);
+    assert(extra != MAP_FAILED);
 #endif
     uint64_t *disk_map = new_mapping(file, test_size);
     uint64_t *anon_file_map = new_mapping(memfd, test_size);
@@ -82,7 +86,7 @@ int main(void)
         disk_map[i * stride] = pattern(i);
         anon_file_map[i * stride] = pattern(test_pages + i);
         backing[i * stride] = pattern(2 * test_pages + i);
-#ifdef TEST_SYSV_SHM_SWAP
+#if defined(TEST_SHARED_ANON_SWAP) || defined(TEST_SYSV_SHM_SWAP)
         extra[i * stride] = pattern(3 * test_pages + i);
 #endif
     }
@@ -100,12 +104,12 @@ int main(void)
         for (unsigned i = 0; i < test_pages; ++i) {
             assert(disk_map[i * stride] == pattern(i));
             assert(anon_file_map[i * stride] == pattern(test_pages + i));
-#ifdef TEST_SYSV_SHM_SWAP
+#if defined(TEST_SHARED_ANON_SWAP) || defined(TEST_SYSV_SHM_SWAP)
             assert(extra[i * stride] == pattern(3 * test_pages + i));
 #endif
         }
         anon_file_map[17 * stride] = 47;
-#ifdef TEST_SYSV_SHM_SWAP
+#if defined(TEST_SHARED_ANON_SWAP) || defined(TEST_SYSV_SHM_SWAP)
         extra[37 * stride] = 51;
 #endif
         _exit(0);
@@ -126,9 +130,9 @@ int main(void)
     unsigned swapped = count_nonresident(disk_map, 0) + count_nonresident(anon_file_map, 1);
     dprintf(STDOUT_FILENO, "%u tmpfs and memfd pages became nonresident\n", swapped);
     assert(swapped > 0);
-#ifdef TEST_SYSV_SHM_SWAP
+#if defined(TEST_SHARED_ANON_SWAP) || defined(TEST_SYSV_SHM_SWAP)
     unsigned nonresident = count_nonresident(extra, 0);
-    dprintf(STDOUT_FILENO, "%u SysV SHM pages became nonresident\n", nonresident);
+    dprintf(STDOUT_FILENO, "%u shared anonymous or SysV SHM pages became nonresident\n", nonresident);
     assert(nonresident > 0);
 #endif
 #ifdef TEST_SYSV_SHM_SWAP
@@ -151,7 +155,7 @@ int main(void)
         dprintf(STDERR_FILENO, "alias reader exited with wait status %#x\n", exit_status);
     assert(WIFEXITED(exit_status) && WEXITSTATUS(exit_status) == 0);
     assert(anon_file_map[17 * stride] == 47);
-#ifdef TEST_SYSV_SHM_SWAP
+#if defined(TEST_SHARED_ANON_SWAP) || defined(TEST_SYSV_SHM_SWAP)
     assert(extra[37 * stride] == 51);
 #endif
     assert(ftruncate(file, test_size - page_size + 1) == 0);
@@ -169,10 +173,13 @@ int main(void)
         assert(value == pattern(2 * test_pages + i));
     }
     assert(anon_file_map[31 * stride] == pattern(test_pages + 31));
-#ifdef TEST_SYSV_SHM_SWAP
+#if defined(TEST_SYSV_SHM_SWAP)
     assert(shmdt(extra) == 0);
     assert(shmctl(0, SHM_INFO, (struct shmid_ds *)&info) >= 0 && !info.used_ids);
     dprintf(STDOUT_FILENO, "PASS Linux SysV shared memory swap and IPC_RMID lifetime\n");
+#elif defined(TEST_SHARED_ANON_SWAP)
+    assert(munmap(extra, test_size) == 0);
+    dprintf(STDOUT_FILENO, "PASS Linux shared anonymous swap across forked mappings\n");
 #endif
     dprintf(STDOUT_FILENO, "PASS Linux tmpfs and memfd swap, aliases, locked page and truncate\n");
     reboot(RB_POWER_OFF);
