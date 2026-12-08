@@ -15,7 +15,7 @@
 #define CGROUP_MAGIC 0x63677270u
 
 enum cgroup_file {
-    CG_DIR, CG_PROCS, CG_THREADS, CG_CONTROLLERS, CG_SUBTREE, CG_TYPE, CG_EVENTS, CG_STAT,
+    CG_DIR, CG_PROCS, CG_THREADS, CG_CONTROLLERS, CG_SUBTREE, CG_TYPE, CG_EVENTS, CG_STAT, CG_KILL,
     CG_CPU_STAT, CG_CPU_MAX, CG_CPU_WEIGHT, CG_CPU_WEIGHT_NICE,
     CG_MEMORY_CURRENT, CG_MEMORY_STAT, CG_MEMORY_MAX, CG_MEMORY_EVENTS, CG_MEMORY_EVENTS_LOCAL,
     CG_PIDS_MAX, CG_PIDS_CURRENT, CG_PIDS_PEAK, CG_PIDS_EVENTS, CG_PIDS_LOCAL, CG_FILE_COUNT,
@@ -117,6 +117,11 @@ int cgroup_move_locked(struct cgroup *destination, uint32_t pid, const struct fs
                        const struct cgroup_namespace *ns);
 /** @brief Identify a live, published user thread in the locked task table. */
 bool cgroup_live_task(const struct task *task);
+/** @brief Send process-directed SIGKILL to live members of a non-root subtree.
+ * @param group Borrowed authorized group. Caller holds the execution writer
+ * across membership traversal and signal delivery, with scheduler_lock free.
+ */
+void cgroup_kill_subtree(const struct cgroup *group);
 /** @brief Export an inode's globally unique key for a borrowed group and epoch. */
 struct storage_node cgroup_node(const struct cgroup *group, enum cgroup_file file, uint32_t epoch);
 /** @brief Deliver an event-key snapshot outside scheduler_lock under execution ownership. */

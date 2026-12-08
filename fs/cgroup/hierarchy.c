@@ -12,6 +12,7 @@
 #include <reliefnt/text_stream.h>
 #include <reliefnt/user_namespace.h>
 #include <linux/errno.h>
+#include <linux/signal.h>
 
 #define CGROUP_INDEX_BUCKETS 256u
 #define CGROUP_FILE_BIT(file) (1u << (file))
@@ -728,6 +729,19 @@ void cgroup2_task_reap(struct task *task)
 bool cgroup_live_task(const struct task *task)
 { return task->pid && task->kind == TASK_KIND_USER && task->state != TASK_EXITED &&
     !(task->flags & TASK_FLAG_LAUNCH_PREPARING); }
+
+/** @copydoc cgroup_kill_subtree */
+void cgroup_kill_subtree(const struct cgroup *group)
+{
+    for (uint32_t i=0;; ++i) {
+        struct task *task=sched_task_at(i);
+        if (!task) break;
+        if (!cgroup_live_task(task)) continue;
+        const struct cgroup *member=task->cgroup;
+        while (member && member->depth > group->depth) member=member->parent;
+        if (member == group) (void)sched_signal_user_process_target(task,LINUX_SIGKILL,NULL);
+    }
+}
 
 /** @brief Find the common ancestor so a migration never changes its population. */
 static struct cgroup *common_ancestor(struct cgroup *a, struct cgroup *b)

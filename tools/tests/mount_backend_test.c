@@ -248,6 +248,12 @@ int sched_signal_kernel_group(uint32_t group, int signal)
 { (void)group; (void)signal; return 0; }
 int sched_signal_user_process(uint32_t pid, int signal)
 { (void)pid; (void)signal; return 0; }
+/** @brief Accept process-directed signal delivery from the cgroup backend.
+ * @param target Borrowed process thread. @param signal Linux signal number.
+ * @param info Optional signal metadata. @return Zero for a modeled delivery.
+ */
+int sched_signal_user_process_target(struct task *target, int signal, const struct linux_siginfo *info)
+{ (void)target; (void)signal; (void)info; return 0; }
 int sched_process_group_orphaned(uint32_t group) { (void)group; return 0; }
 void sched_set_controlling_pty(uint32_t pid, uint32_t id)
 { assert(devpts_actor && devpts_actor->pid == pid); devpts_actor->controlling_pty_id = id; }

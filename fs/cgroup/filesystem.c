@@ -53,7 +53,8 @@ static const struct cgroup_control {
     [CG_PROCS] = {"cgroup.procs", true}, [CG_THREADS] = {"cgroup.threads", false},
     [CG_CONTROLLERS] = {"cgroup.controllers", false}, [CG_SUBTREE] = {"cgroup.subtree_control", true},
     [CG_TYPE] = {"cgroup.type", false}, [CG_EVENTS] = {"cgroup.events", false},
-    [CG_STAT] = {"cgroup.stat", false}, [CG_CPU_STAT] = {"cpu.stat", false},
+    [CG_STAT] = {"cgroup.stat", false}, [CG_KILL] = {"cgroup.kill", true},
+    [CG_CPU_STAT] = {"cpu.stat", false},
     [CG_CPU_MAX] = {"cpu.max", true},
     [CG_CPU_WEIGHT] = {"cpu.weight", true}, [CG_CPU_WEIGHT_NICE] = {"cpu.weight.nice", true},
     [CG_MEMORY_CURRENT] = {"memory.current", false}, [CG_MEMORY_STAT] = {"memory.stat", false},
@@ -110,7 +111,7 @@ static bool file_visible(const struct cgroup *g, enum cgroup_file file)
     if (controller == CGROUP_CTL_CPU) return g->parent && cgroup_cpu_enabled(g);
     if (controller == CGROUP_CTL_MEMORY) return g->parent ? cgroup_memory_enabled(g) : file == CG_MEMORY_STAT;
     if (controller == CGROUP_CTL_PIDS) return cgroup_pids_enabled(g);
-    return g->parent || (file != CG_TYPE && file != CG_EVENTS);
+    return g->parent || (file != CG_TYPE && file != CG_EVENTS && file != CG_KILL);
 }
 
 /** @brief Match a visible inode, never a recreated directory or controller generation. */
@@ -161,7 +162,8 @@ static struct reliefos_permissions cgroup_control_default(const struct cgroup *g
                                                           enum cgroup_file file)
 {
     bool controller = file_controller(file) != 0;
-    return (struct reliefos_permissions){controls[file].writable ? 0644u : 0444u,
+    uint32_t mode=file == CG_KILL ? 0200u : controls[file].writable ? 0644u : 0444u;
+    return (struct reliefos_permissions){mode,
         controller ? group->pids_uid : group->control_uid,
         controller ? group->pids_gid : group->control_gid};
 }
@@ -395,7 +397,7 @@ static int cgroup_remove(void *context, const struct vfs_path *path, bool direct
         !(cred.caps & (1ULL << CAP_FOWNER))) return -EPERM;
     rc = cgroup_rmdir(g);
     if (!rc) {
-        cgroup_remove_files(g, CG_DIR, CG_STAT, 0);
+        cgroup_remove_files(g, CG_DIR, CG_KILL, 0);
         cgroup_remove_files(g, CG_CPU_MAX, CG_CPU_MAX, g->cpu_epoch);
         cgroup_remove_files(g, CG_MEMORY_CURRENT, CG_MEMORY_EVENTS_LOCAL, g->memory_epoch);
         cgroup_remove_files(g, CG_PIDS_MAX, CG_PIDS_LOCAL, g->pids_epoch);
@@ -716,6 +718,27 @@ static int command_number(const char *text, size_t length, uint32_t maximum, uin
     return 0;
 }
 
+/** @brief Read the Linux signed base-0 boolean used by core cgroup controls.
+ * @param text Trimmed command. @param length Command length.
+ * @param out Receives the parsed boolean on success.
+ * @return Zero or negative Linux syntax/range errno.
+ */
+static int command_bool(const char *text,size_t length,bool *out)
+{
+    bool negative=length && *text == '-';
+    if (negative) {
+        ++text;
+        --length;
+        if (length && *text == '+') return -EINVAL;
+    }
+    uint64_t value;
+    int rc=command_base0(text,length,&value);
+    if (rc) return rc;
+    if (value > (negative ? 0u : 1u)) return -ERANGE;
+    *out=value != 0;
+    return 0;
+}
+
 static int command_cpu_weight(const char *text, size_t length, bool nice, uint32_t *shares)
 {
     bool negative = nice && length && *text == '-';
@@ -866,6 +889,15 @@ static int cgroup_write_command(struct cgroup *g, enum cgroup_file file,
     size_t count = length;
     while (count && command_space(*text)) { ++text; --count; }
     while (count && command_space(text[count-1])) --count;
+    if (file == CG_KILL) {
+        bool kill;
+        int rc=command_bool(text,count,&kill);
+        if (rc) return rc;
+        if (!kill) return -ERANGE;
+        cgroup_kill_subtree(g);
+        *written=length;
+        return 0;
+    }
     uint32_t enable = 0, disable = 0;
     int rc = 0;
     uint32_t value = 0;
