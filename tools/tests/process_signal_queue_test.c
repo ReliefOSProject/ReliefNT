@@ -206,6 +206,8 @@ int main(void)
     members[0].running_cpu = SCHED_CPU_NONE;
     members[0].parent_pid = 12;
     members[0].parent_exit_signal = 17;
+    members[0].exit_code = 37;
+    members[0].uid = 1002;
     members[1].state = TASK_READY;
     members[1].running_cpu = SCHED_CPU_NONE;
     members[2].tgid = 12;
@@ -224,7 +226,10 @@ int main(void)
     sched_notify_parent_exit(&members[1]);
     assert(members[0].parent_exit_notified && members[2].process_pending_signals == (1ULL << 16));
     assert(members[2].state == TASK_READY);
-    members[2].process_pending_signals = 0;
+    struct linux_siginfo child_exit;
+    assert(kernel_signal_dequeue(&members[2], 1ULL << 16, &child_exit) == 17);
+    assert(child_exit.code == 1 && child_exit.fields.child.pid == 10 &&
+           child_exit.fields.child.uid == 1002 && child_exit.fields.child.status == 37);
     sched_notify_parent_exit(&members[1]);
     assert(!members[2].process_pending_signals);
     /* Linux validates the native sigset width before accessing user memory. */

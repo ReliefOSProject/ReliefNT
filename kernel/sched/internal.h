@@ -832,6 +832,15 @@ void sched_signalfd_reconfigure(struct task *updater);
 
 void sched_wake_process_signal(uint32_t tgid, uint64_t bit);
 
+/** @brief Encode a child's exit status for wait and signal delivery.
+ * @param info Optional output, with the PID translated into viewer.
+ * @param task Child whose exit state is protected by scheduler_lock.
+ * @param viewer Recipient's PID namespace.
+ * @return Native wait status for a normal exit or fatal signal.
+ */
+int sched_child_exit_info(struct linux_siginfo *info, const struct task *task,
+                          const struct pid_namespace *viewer);
+
 /** @brief Report a waitable group exit once to its current parent.
  * @param leader Group leader, nullable. Caller holds scheduler_lock.
  */

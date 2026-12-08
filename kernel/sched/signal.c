@@ -54,20 +54,30 @@ void sched_wake_process_signal(uint32_t tgid, uint64_t bit)
 }
 
 /** @brief Queue a scheduler-generated child notification and wake eligible waiters.
+ * @param child Exited child whose status is under scheduler_lock.
  * @param tgid Internal recipient group ID.
  * @param sig Signal selected by the exit relationship.
  * Caller holds scheduler_lock.
  */
-static void sched_notify_child_locked(uint32_t tgid, unsigned sig)
+static void sched_notify_child_locked(const struct task *child, uint32_t tgid, unsigned sig)
 {
     if (!tgid || !sig || sig >= KERNEL_SIGNAL_ACTION_MAX) return;
     for (uint32_t i = 0; i < task_count; ++i) {
         struct task *parent = tasks[i];
         if (sched_task_tgid(parent) != tgid || parent->state == TASK_EXITED) continue;
         if (sched_task_actions(parent)[sig].handler != 1) {
-            uint64_t bit = 1ULL << (sig - 1);
-            __atomic_fetch_or(sched_task_process_pending(parent), bit, __ATOMIC_SEQ_CST);
-            sched_wake_process_signal(tgid, bit);
+            struct linux_siginfo info;
+            sched_child_exit_info(&info, child, parent->pid_ns);
+            info.signo = sig;
+            info.fields.child.uid = user_namespace_id_from_kernel_munged(parent->user_ns, false,
+                                                                         child->uid);
+            uint64_t user, system;
+            cpu_accounting_task_times_locked(child, child->pid == sched_task_tgid(child),
+                                             &user, &system);
+            info.fields.child.utime = user;
+            info.fields.child.stime = system;
+            if (!kernel_signal_enqueue(parent, true, sig, &info))
+                sched_wake_process_signal(tgid, 1ULL << (sig - 1));
         }
         break;
     }
@@ -84,11 +94,11 @@ void sched_notify_parent_exit_locked(struct task *task)
     if (task->ptrace_tracer_pid) {
         if (!task->ptrace_exit_notified) {
             task->ptrace_exit_notified = true;
-            sched_notify_child_locked(task->ptrace_tracer_pid, LINUX_SIGCHLD);
+            sched_notify_child_locked(task, task->ptrace_tracer_pid, LINUX_SIGCHLD);
         }
     } else if (leader && !task->parent_exit_notified) {
         task->parent_exit_notified = 1;
-        sched_notify_child_locked(task->parent_pid, task->parent_exit_signal);
+        sched_notify_child_locked(task, task->parent_pid, task->parent_exit_signal);
     }
 }
 

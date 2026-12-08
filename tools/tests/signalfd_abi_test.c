@@ -114,6 +114,18 @@ static int signalfd_syscalls(void)
     int status;
     SFD_CHECK(waitpid(child, &status, 0) == child && status == 0);
     SFD_CHECK(syscall(SYS_read, fd, output, 128) == 128 && output[0].ssi_ptr == 4);
+    uint64_t child_mask = 1ULL << (SIGCHLD - 1);
+    SFD_CHECK(syscall(SYS_rt_sigprocmask, SIG_BLOCK, &child_mask, NULL, 8) == 0);
+    SFD_CHECK(syscall(SYS_signalfd, fd, &child_mask, 8) == fd);
+    child = fork();
+    SFD_CHECK(child >= 0);
+    if (!child) _exit(37);
+    SFD_CHECK(syscall(SYS_poll, &poller, 1, 5000) == 1 && poller.revents == POLLIN);
+    SFD_CHECK(syscall(SYS_read, fd, output, 128) == 128);
+    SFD_CHECK(output[0].ssi_signo == SIGCHLD && output[0].ssi_code == CLD_EXITED &&
+              output[0].ssi_pid == (uint32_t)child && output[0].ssi_uid == getuid() &&
+              output[0].ssi_status == 37);
+    SFD_CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 37);
     SFD_CHECK(close(ep) == 0 && close(duplicate) == 0 && close(fd) == 0);
     SFD_CHECK(syscall(SYS_rt_sigprocmask, SIG_SETMASK, &old, NULL, 8) == 0);
     puts("PASS raw Linux signalfd: native ABI, readv, fault consumption, poll/epoll, shared fd and fork queues");

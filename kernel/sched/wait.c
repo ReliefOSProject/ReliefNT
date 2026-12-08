@@ -142,6 +142,17 @@ static void sched_wait_info(struct linux_siginfo *info, const struct task *task,
     }
 }
 
+/** @copydoc sched_child_exit_info */
+int sched_child_exit_info(struct linux_siginfo *info, const struct task *task,
+                          const struct pid_namespace *viewer)
+{
+    int status = task->exit_signal ?
+        (int)((task->exit_signal & 0x7fU) | (task->core_dumped ? 0x80u : 0u)) :
+        (int)((task->exit_code & 0xffU) << 8);
+    sched_wait_info(info, task, status, viewer);
+    return status;
+}
+
 /** @brief Snapshot the CPU counters available for a waitable child's group.
  * @param out Optional kernel rusage destination; untracked counters remain zero.
  * @param task Waitable child under scheduler_lock; no user memory is accessed.
@@ -246,10 +257,7 @@ static int64_t sched_wait_child(uint32_t waiter_pid, int32_t wanted_pid,
             reap_task = task;
             reap_pid = task->pid;
             reap_external_tracer = traced_child && leader && task->parent_pid != sched_task_tgid(waiter);
-            reap_status = task->exit_signal ?
-                (int)((task->exit_signal & 0x7fU) | (task->core_dumped ? 0x80u : 0u)) :
-                (int)((task->exit_code & 0xffU) << 8);
-            sched_wait_info(info, task, reap_status, waiter->pid_ns);
+            reap_status = sched_child_exit_info(info, task, waiter->pid_ns);
             if ((options & LINUX_WNOWAIT) && !task->core_dump
 #ifdef CONFIG_SWAP
                 && (task->flags & TASK_FLAG_RESOURCES_RELEASED)
