@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
+#include <netinet/in.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -18,6 +19,36 @@
 #define MMSG_CHECK(expr) do { if (!(expr)) { \
     printf("mmsg ABI: line %d: %s errno=%d\n", __LINE__, #expr, errno); return 1; \
 } } while (0)
+
+static int udp_batch_syscalls(void)
+{
+    int sender = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    int receiver = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    MMSG_CHECK(sender >= 0 && receiver >= 0);
+    struct sockaddr_in destination = {.sin_family = AF_INET,
+        .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    MMSG_CHECK(bind(receiver, (const struct sockaddr *)&destination, sizeof(destination)) == 0);
+    socklen_t size = sizeof(destination);
+    MMSG_CHECK(getsockname(receiver, (struct sockaddr *)&destination, &size) == 0);
+    char payloads[] = {'a', 'b'};
+    struct iovec vectors[2];
+    struct mmsghdr messages[2] = {0};
+    for (unsigned i = 0; i < 2; ++i) {
+        vectors[i] = (struct iovec){&payloads[i], 1};
+        messages[i].msg_hdr = (struct msghdr){.msg_name = &destination,
+            .msg_namelen = size, .msg_iov = &vectors[i], .msg_iovlen = 1};
+    }
+    MMSG_CHECK(sendmmsg(sender, messages, 2, MSG_NOSIGNAL) == 2);
+    for (unsigned i = 0; i < 2; ++i) {
+        char received;
+        MMSG_CHECK(messages[i].msg_len == 1);
+        MMSG_CHECK(recv(receiver, &received, sizeof(received), 0) == 1);
+        MMSG_CHECK(received == payloads[i]);
+    }
+    MMSG_CHECK(close(sender) == 0 && close(receiver) == 0);
+    puts("PASS UDP sendmmsg sends both datagrams");
+    return 0;
+}
 
 static int socket_batch_syscalls(void)
 {
@@ -92,7 +123,7 @@ static int socket_batch_syscalls(void)
     MMSG_CHECK(close(retained) == 0 && close(pipefd[1]) == 0);
     MMSG_CHECK(close(pair[0]) == 0 && close(pair[1]) == 0);
     puts("PASS raw Linux mmsg ABI: message counts, partial errors, SO_ERROR, output faults, timeout, SCM_RIGHTS");
-    return 0;
+    return udp_batch_syscalls();
 }
 
 #ifndef SOCKET_BATCH_EMBEDDED

@@ -2706,6 +2706,9 @@ static int64_t inet_message(struct task_file *file, uint64_t user_header,
     bool udp = file->kind == TASK_FILE_KIND_UDP;
     bool datagram = udp || packet || netlink;
     bool error_queue = udp || (packet && task_packet_address_size(file) == sizeof(struct sockaddr_in6));
+    /* sendmmsg supplies MSG_BATCH on intermediate messages. These transports
+     * send each message immediately and can ignore the batching hint. */
+    if (!receiving) flags &= ~MSG_BATCH;
     if (flags & ~(MSG_DONTWAIT | MSG_NOSIGNAL | MSG_PEEK | MSG_TRUNC | MSG_WAITALL | MSG_CMSG_CLOEXEC |
                   (receiving && error_queue ? MSG_ERRQUEUE : 0)))
         return -LINUX_EOPNOTSUPP;
