@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "internal.h"
 #include <reliefnt/lock.h>
+#include <reliefnt/memcg.h>
 #include <reliefnt/memory_pressure.h>
 #include <reliefnt/memory_stats.h>
 #include <reliefnt/mm.h>
@@ -18,6 +19,11 @@
 /* Focused standalone fixtures may omit the reporting producer. The native
  * kernel links stats.o and its proc consumers unconditionally. */
 extern void memory_event_add(enum memory_event, uint64_t) __attribute__((weak));
+extern uint64_t address_space_user_page_phys(const struct address_space *, uint64_t)
+    __attribute__((weak));
+#ifdef CONFIG_SWAP
+extern void swap_get_stats(struct swap_stats *) __attribute__((weak));
+#endif
 
 enum pressure_stage { PRESSURE_CACHE, PRESSURE_SWAP, PRESSURE_OOM, PRESSURE_SHMEM };
 /* Serialized by the outer execution writer; no borrowed MM pointer persists. */
@@ -50,7 +56,6 @@ void memory_reclaim_fault_scope_begin(struct task *task, uint64_t rip, uint64_t 
 void memory_reclaim_fault_scope_end(void)
 { fault_scope = (__typeof__(fault_scope)){0}; }
 
-#ifdef CONFIG_SWAP
 /** @brief Test a candidate against this synchronous fault's scoped pages.
  * @param as Execution-owned candidate root. @param page Aligned user address.
  * @return True when this page is excluded for the active fault transaction.
@@ -63,7 +68,6 @@ static bool pressure_fault_excluded(const struct address_space *as, uint64_t pag
             page == fault_scope.recent[1] || page == fault_scope.recent[2] ||
             page == fault_scope.recent[3]);
 }
-#endif
 
 /** @brief Observe the last foreground stop while the writer is still held.
  * @return NONE, STORAGE or VICTIM for the serialized foreground attempt.
@@ -116,7 +120,13 @@ static bool pressure_cache_cycle_seen(const struct pressure_cursor *cursor)
  * @return Zero on target, -EAGAIN for bounded progress/wait, or terminal
  * errno. No borrowed MM survives return.
  */
-static int pressure_batch(struct pressure_cursor *cursor, uint64_t target, uint32_t flags,
+static bool pressure_target_met(struct cgroup *group, uint64_t target)
+{
+    return group ? !cgroup2_memory_reclaim_needed(group, target) : ordinary_free() >= target;
+}
+
+static int pressure_batch(struct pressure_cursor *cursor, struct cgroup *group,
+                          uint64_t target, uint32_t flags,
                           uint32_t budget, bool allow_oom, bool require_release,
                           uint32_t release_limit, uint32_t *released_count)
 {
@@ -125,7 +135,26 @@ static int pressure_batch(struct pressure_cursor *cursor, uint64_t target, uint3
     uint32_t count = 0;
     if (released_count) *released_count = 0;
     if (cursor->flags != flags) *cursor = (struct pressure_cursor){.flags = flags};
-    while (budget && (ordinary_free() < target || (require_release && !released))) {
+    while (budget && (!pressure_target_met(group, target) || (require_release && !released))) {
+        if (cursor->stage == PRESSURE_CACHE && group) {
+            int state = page_cache_reclaim_memcg_step ?
+                page_cache_reclaim_memcg_step(group, &cursor->cache_start, pressure_fault_excluded) : 0;
+            if (state < 0) return state;
+            --budget;
+            if (!state) {
+                cursor->stage = PRESSURE_SWAP;
+#ifdef CONFIG_SWAP
+                struct swap_stats swap = {0};
+                if (swap_get_stats) swap_get_stats(&swap);
+                if (!swap.free) cursor->stage = PRESSURE_OOM;
+                else {
+                    cursor->shared_remaining = swap_shmem_resident_count ? swap_shmem_resident_count() : 0;
+                    if (cursor->shared_remaining) cursor->stage = PRESSURE_SHMEM;
+                }
+#endif
+            }
+            continue;
+        }
         if (cursor->stage == PRESSURE_CACHE) {
             /* Name snapshots have no backing pins and never perform I/O.
              * Charge every eviction to this batch even when its slab page
@@ -209,7 +238,10 @@ static int pressure_batch(struct pressure_cursor *cursor, uint64_t target, uint3
             if (!state) { ++cursor->task_index; cursor->pid = 0; continue; }
             if (state != 2) continue;
             if (memory_event_add) memory_event_add(cursor == &background_cursor ? MEMORY_EVENT_PGSCAN_KSWAPD : MEMORY_EVENT_PGSCAN_DIRECT, 1);
-            if (pressure_fault_excluded(as, page)) continue;
+            if (pressure_fault_excluded(as, page) ||
+                (group && (!address_space_user_page_phys ||
+                           !mm_page_charged_to(address_space_user_page_phys(as, page), group))))
+                continue;
             if (!budget) { cursor->page = page; return -EAGAIN; }
             --budget; /* one completed synchronous slot transaction */
             int rc = swap_try_evict(as, page);
@@ -240,7 +272,7 @@ static int pressure_batch(struct pressure_cursor *cursor, uint64_t target, uint3
             struct task *self = (flags & MEMORY_RECLAIM_NO_SELF_MM) ? sched_current_task() : NULL;
             --budget;
             --cursor->shared_remaining;
-            int rc = swap_shmem_reclaim(pressure_fault_excluded, self ? sched_task_as(self) : NULL);
+            int rc = swap_shmem_reclaim(pressure_fault_excluded, self ? sched_task_as(self) : NULL, group);
             if (rc == -EBUSY || rc == SWAP_STORAGE_CONTENDED) {
                 last_stall = PRESSURE_STALL_STORAGE;
                 return -EAGAIN;
@@ -261,6 +293,10 @@ static int pressure_batch(struct pressure_cursor *cursor, uint64_t target, uint3
             continue;
         }
 #endif
+        if (group) {
+            *cursor = (struct pressure_cursor){0};
+            return -ENOMEM;
+        }
         if (!pressure_cache_cycle_seen(cursor)) {
             cursor->stage = PRESSURE_CACHE;
             continue;
@@ -273,7 +309,7 @@ static int pressure_batch(struct pressure_cursor *cursor, uint64_t target, uint3
         if (oom == -EINPROGRESS) { last_stall = PRESSURE_STALL_VICTIM; return -EAGAIN; }
         return oom;
     }
-    if (ordinary_free() >= target && (!require_release || released)) {
+    if (pressure_target_met(group, target) && (!require_release || released)) {
         /* Retain a productive foreground walk so successive one-page faults
          * advance through the MM instead of rescanning the entire cache and
          * address-space prefix before every page.  A complete nonproductive
@@ -326,11 +362,24 @@ static int memory_try_reclaim_internal(uint64_t pages, uint32_t flags,
         cursor->fault_page = fault_scope.fault_page;
         cursor->fault_rip = fault_scope.rip;
     }
-    int rc = pressure_batch(cursor, pages, flags, 32, allow_oom, require_release,
+    int rc = pressure_batch(cursor, NULL, pages, flags, 32, allow_oom, require_release,
                             release_limit, released_count);
     pressure_active = false;
     if (ordinary_free() > before) memory_pressure_notify();
     return rc;
+}
+
+int memory_try_reclaim_cgroup(struct pressure_cursor *cursor, struct cgroup *group,
+                             uint64_t threshold)
+{
+    if (!kernel_execution_is_outermost() || pressure_active) return -EAGAIN;
+    pressure_active = true;
+    last_stall = PRESSURE_STALL_NONE;
+    uint64_t before = ordinary_free();
+    int result = pressure_batch(cursor, group, threshold, 0, 32, false, false, 0, NULL);
+    pressure_active = false;
+    if (ordinary_free() > before) memory_pressure_notify();
+    return result;
 }
 
 /** @brief Try one bounded, nonrecursive batch at an audited writer boundary.
@@ -511,7 +560,7 @@ void memory_pressure_poll(uint32_t budget_pages)
     if (!background_active) return;
     if (budget_pages > 32) budget_pages = 32;
     pressure_active = true;
-    int rc = pressure_batch(&background_cursor, high, MEMORY_RECLAIM_NO_SELF_MM, budget_pages, false, false, 0, NULL);
+    int rc = pressure_batch(&background_cursor, NULL, high, MEMORY_RECLAIM_NO_SELF_MM, budget_pages, false, false, 0, NULL);
     if (rc == -ENOMEM || ordinary_free() >= high) {
         background_active = false;
         background_cursor = (struct pressure_cursor){0};

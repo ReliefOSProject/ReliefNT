@@ -4,6 +4,7 @@
 #include <reliefnt/console.h>
 #include <reliefnt/lock.h>
 #include <reliefnt/mm.h>
+#include <reliefnt/memcg.h>
 #include "heap_internal.h"
 
 #define KERNEL_PAGE_SIZE 4096u
@@ -34,17 +35,19 @@ void kernel_heap_init(void)
  * @param size Requested payload bytes. @return Owned payload, or NULL on invalid size/ENOMEM.
  * Small allocations use slab slots; larger allocations own a contiguous physical run.
  */
-void *kernel_malloc(size_t size)
+static void *heap_alloc(size_t size, bool accounted)
 {
     uint64_t total, page_count, phys, flags;
     struct kernel_heap_header *header;
     if (!size) return NULL;
-    if (size <= KERNEL_SLAB_MAX) return slab_alloc_zero(size);
+    size_t overhead = accounted ? SLAB_CHARGE_HEADER : 0;
+    if (size <= KERNEL_SLAB_MAX - overhead) return slab_alloc_zero(size, accounted);
     if (size > UINT64_MAX - sizeof(*header)) return NULL;
     total = (uint64_t)size + sizeof(*header);
     page_count = (total - 1u) / KERNEL_PAGE_SIZE + 1u;
     if (page_count > UINT32_MAX) return NULL;
-    phys = mm_alloc_pages((uint32_t)page_count);
+    phys = accounted ? mm_alloc_accounted_pages(NULL, (uint32_t)page_count, MEMCG_KERNEL) :
+        mm_alloc_pages((uint32_t)page_count);
     if (!phys) return NULL;
     header = mm_phys_to_virt(phys);
     if (!header || ((uintptr_t)header & (KERNEL_PAGE_SIZE - 1u))) {
@@ -59,6 +62,16 @@ void *kernel_malloc(size_t size)
     large_allocations = heap_tree_insert(large_allocations, &header->tree);
     kernel_spin_unlock_irqrestore(&large_lock, flags);
     return header + 1;
+}
+
+void *kernel_malloc(size_t size)
+{
+    return heap_alloc(size, false);
+}
+
+void *kernel_malloc_memcg(size_t size)
+{
+    return heap_alloc(size, true);
 }
 
 /** @brief Release one live kernel heap allocation.

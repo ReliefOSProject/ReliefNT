@@ -31,7 +31,8 @@ struct heap_tree_node *heap_tree_find(struct heap_tree_node *root, uintptr_t key
  * @return Owned, at least 16-byte-aligned zeroed payload, or NULL on exhaustion.
  * IRQ/task safe; no PMM calls or zeroing while holding the heap lock.
  */
-void *slab_alloc_zero(size_t size);
+void *slab_alloc_zero(size_t size, bool accounted);
+#define SLAB_CHARGE_HEADER 16u
 /** @brief Consume any pointer into a currently owned slab page.
  * @param memory Candidate pointer, potentially interior, duplicate or invalid.
  * @return True if it belongs to a slab page, including an invalid slot; false otherwise.

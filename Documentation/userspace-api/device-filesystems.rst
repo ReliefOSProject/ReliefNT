@@ -238,17 +238,18 @@ CPU 计量和节流适用于当前公平调度用户任务。``cpu.stat`` 的基
 内存控制器
 ----------
 
-``memory`` 控制器由根组向下启用后，子组提供 ``memory.current``、可写
-``memory.max``、``memory.events`` 和 ``memory.events.local``。默认上限为
-``max``。限额按字节设置，成功的用户页 fault 会记入所属组和所有启用内存控制器
-的祖先。线程组只按一个地址空间计数，设备映射不计入。到达上限后新的用户页
-分配失败，内核记录 ``max`` 和 ``oom`` 事件，并向申请任务发送 ``SIGKILL``。
-调低上限不会立即回收已有页面。
+``memory`` 控制器由根组向下启用后，子组提供 ``memory.current``、
+``memory.stat``、可写的 ``memory.max``、``memory.events`` 和
+``memory.events.local``。内核把匿名页、文件页缓存、共享内存和页表计入
+首次分配所在的组及其祖先。文件对象、任务对象和管道缓冲区等内核分配也计入
+限额。进程迁移后，新分配计入目标组，共享物理页只计一次。原组保留已有分配
+的记账，直至最后一个引用释放。换出页保留原组归属，换入时恢复驻留记账。
 
-目前内存统计覆盖任务地址空间中的受管用户驻留页。全局页缓存和内核内存尚未
-纳入 ``memory.current``，也没有实现 ``memory.high``、主动回收、swap 限额及
-``memory.oom.group``。该控制器为 MemoryMax 提供页 fault 边界，尚未覆盖 Linux
-完整 memory controller 的全部记账和回收语义。
+``memory.max`` 默认是 ``max``，有限值向下按页对齐。达到限额时，内核在
+受限子树内回收文件页或换出匿名页和共享页。回收不足时，在该子树内选择
+OOM 目标。降低限额的阻塞写入会运行回收，使用 ``O_NONBLOCK`` 的写入
+由后续分配触发限额处理。``memory.events`` 累计子树事件，
+``memory.events.local`` 记录本组事件。
 
 PID 配额
 --------
@@ -285,4 +286,6 @@ PID 配额
 ``tools/test_mount_backend.py`` 覆盖；``tools/test_cgroup_scheduler.py`` 检查真实
 调度器的 PID 配额拒绝、创建回滚、退出及回收，双 CPU 用户态与内核态统计、
 迁移结算、退出尾段、空闲 CPU 和已删除子组的历史，以及 ``cpu.max`` 节流和
-``memory.max`` 页 fault 限额。来宾启动、udev 和 systemd 集成需要另行验证。
+``memory.max`` 页记账。``tools/tests/cgroup_memory_abi_test.c`` 对照 Linux 来宾
+验证迁移、共享页归属、祖先限额和降限时的 OOM 行为。udev 和 systemd 集成
+需要另行验证。

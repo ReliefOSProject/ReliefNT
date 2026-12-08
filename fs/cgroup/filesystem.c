@@ -56,7 +56,8 @@ static const struct cgroup_control {
     [CG_STAT] = {"cgroup.stat", false}, [CG_CPU_STAT] = {"cpu.stat", false},
     [CG_CPU_MAX] = {"cpu.max", true},
     [CG_CPU_WEIGHT] = {"cpu.weight", true}, [CG_CPU_WEIGHT_NICE] = {"cpu.weight.nice", true},
-    [CG_MEMORY_CURRENT] = {"memory.current", false}, [CG_MEMORY_MAX] = {"memory.max", true},
+    [CG_MEMORY_CURRENT] = {"memory.current", false}, [CG_MEMORY_STAT] = {"memory.stat", false},
+    [CG_MEMORY_MAX] = {"memory.max", true},
     [CG_MEMORY_EVENTS] = {"memory.events", false},
     [CG_MEMORY_EVENTS_LOCAL] = {"memory.events.local", false},
     [CG_PIDS_MAX] = {"pids.max", true},
@@ -107,7 +108,7 @@ static bool file_visible(const struct cgroup *g, enum cgroup_file file)
     if (!g->linked || file >= CG_FILE_COUNT) return false;
     uint32_t controller = file_controller(file);
     if (controller == CGROUP_CTL_CPU) return g->parent && cgroup_cpu_enabled(g);
-    if (controller == CGROUP_CTL_MEMORY) return cgroup_memory_enabled(g);
+    if (controller == CGROUP_CTL_MEMORY) return g->parent ? cgroup_memory_enabled(g) : file == CG_MEMORY_STAT;
     if (controller == CGROUP_CTL_PIDS) return cgroup_pids_enabled(g);
     return g->parent || (file != CG_TYPE && file != CG_EVENTS);
 }
@@ -517,6 +518,58 @@ static int cgroup_read_members(const struct cgroup *g, bool threads, struct text
     return 0;
 }
 
+static void cgroup_memory_read(struct cgroup *group, enum cgroup_file file,
+                               struct text_stream *text)
+{
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&cgroup_account_lock, &flags);
+    switch (file) {
+    case CG_MEMORY_CURRENT:
+        text_unsigned(text, group->memory_current);
+        text_string(text, "\n");
+        break;
+    case CG_MEMORY_STAT: {
+        const uint64_t *bytes = group->memory_bytes;
+        text_string(text, "anon ");
+        text_unsigned(text, bytes[MEMCG_ANON]);
+        text_string(text, "\nfile ");
+        text_unsigned(text, bytes[MEMCG_FILE] + bytes[MEMCG_SHMEM]);
+        text_string(text, "\nkernel ");
+        text_unsigned(text, bytes[MEMCG_PAGETABLE] + bytes[MEMCG_KERNEL] + bytes[MEMCG_SLAB]);
+        text_string(text, "\npagetables ");
+        text_unsigned(text, bytes[MEMCG_PAGETABLE]);
+        text_string(text, "\nshmem ");
+        text_unsigned(text, bytes[MEMCG_SHMEM]);
+        text_string(text, "\nslab_unreclaimable ");
+        text_unsigned(text, bytes[MEMCG_SLAB]);
+        text_string(text, "\nslab ");
+        text_unsigned(text, bytes[MEMCG_SLAB]);
+        text_string(text, "\n");
+        break;
+    }
+    case CG_MEMORY_MAX:
+        if (group->memory_max_bytes == CGROUP_PIDS_UNLIMITED) text_string(text, "max");
+        else text_unsigned(text, group->memory_max_bytes);
+        text_string(text, "\n");
+        break;
+    case CG_MEMORY_EVENTS: case CG_MEMORY_EVENTS_LOCAL: {
+        const uint64_t *events = file == CG_MEMORY_EVENTS ?
+            group->memory_events : group->memory_local_events;
+        text_string(text, "low 0\nhigh 0\nmax ");
+        text_unsigned(text, events[MEMCG_EVENT_MAX]);
+        text_string(text, "\noom ");
+        text_unsigned(text, events[MEMCG_EVENT_OOM]);
+        text_string(text, "\noom_kill ");
+        text_unsigned(text, events[MEMCG_EVENT_OOM_KILL]);
+        text_string(text, "\noom_group_kill 0\n");
+        break;
+    }
+    default:
+        break;
+    }
+    kernel_spin_unlock_irqrestore(&cgroup_account_lock, flags);
+}
+
 /** @brief Render controls under scheduler_lock, settling all CPUs for cpu.stat.
  * Supports positional text slices without allocation or counter resets. */
 static int cgroup_read(void *context, const struct storage_node *node, uint64_t offset,
@@ -532,6 +585,11 @@ static int cgroup_read(void *context, const struct storage_node *node, uint64_t 
         int rc = cgroup_read_members(g, file == CG_THREADS, &text);
         *read = text.written;
         return rc;
+    }
+    if (file_controller(file) == CGROUP_CTL_MEMORY) {
+        cgroup_memory_read(g, file, &text);
+        *read = text.written;
+        return 0;
     }
     uint64_t flags;
     kernel_spin_lock_irqsave(&scheduler_lock, &flags);
@@ -604,24 +662,6 @@ static int cgroup_read(void *context, const struct storage_node *node, uint64_t 
             previous = delta;
         }
         text_signed(&text, nice - 1); text_string(&text, "\n"); break;
-    }
-    case CG_MEMORY_CURRENT: {
-        uint64_t current = cgroup_memory_current_locked(g);
-        text_unsigned(&text, current); text_string(&text, "\n"); break;
-    }
-    case CG_MEMORY_MAX:
-        if (g->memory_max_bytes == CGROUP_PIDS_UNLIMITED) text_string(&text, "max");
-        else text_unsigned(&text, g->memory_max_bytes);
-        text_string(&text, "\n"); break;
-    case CG_MEMORY_EVENTS: case CG_MEMORY_EVENTS_LOCAL: {
-        bool local = file == CG_MEMORY_EVENTS_LOCAL;
-        text_string(&text, "low 0\nhigh 0\nmax ");
-        text_unsigned(&text, local ? g->memory_local_max_events : g->memory_max_events);
-        text_string(&text, "\noom ");
-        text_unsigned(&text, local ? g->memory_local_oom_events : g->memory_oom_events);
-        text_string(&text, "\noom_kill ");
-        text_unsigned(&text, local ? g->memory_local_oom_kill_events : g->memory_oom_kill_events);
-        text_string(&text, "\noom_group_kill 0\n"); break;
     }
     case CG_PIDS_MAX:
         if (g->limit == CGROUP_PIDS_UNLIMITED) text_string(&text, "max");
@@ -734,6 +774,52 @@ static int command_u64(const char *text, size_t length, uint64_t *out)
     return 0;
 }
 
+/* Linux memparse syntax, with a page-aligned byte result. */
+static int command_memory_limit(const char *text, size_t length, uint64_t *limit)
+{
+    if (length == 3 && !__builtin_memcmp(text, "max", 3)) {
+        *limit = CGROUP_PIDS_UNLIMITED;
+        return 0;
+    }
+    if (!length) return -EINVAL;
+    unsigned shift = 0;
+    switch (text[length - 1] | 0x20) {
+    case 'k': shift = 10; break;
+    case 'm': shift = 20; break;
+    case 'g': shift = 30; break;
+    case 't': shift = 40; break;
+    case 'p': shift = 50; break;
+    case 'e': if (length < 3 || text[0] != '0' || (text[1] | 0x20) != 'x') shift = 60; break;
+    default: break;
+    }
+    if (shift) --length;
+    unsigned base = 10;
+    size_t i = 0;
+    if (length > 1 && text[0] == '0') {
+        base = 8;
+        if ((text[1] | 0x20) == 'x') { base = 16; i = 2; }
+    }
+    if (i >= length) return -EINVAL;
+    uint64_t value = 0;
+    for (; i < length; ++i) {
+        unsigned char c = text[i];
+        unsigned digit;
+        if (c >= '0' && c <= '9') digit = c - '0';
+        else if ((c | 0x20) >= 'a' && (c | 0x20) <= 'f') digit = (c | 0x20) - 'a' + 10u;
+        else return -EINVAL;
+        if (digit >= base || value > (UINT64_MAX - digit) / base) return -EINVAL;
+        value = value * base + digit;
+    }
+    if (value > ((uint64_t)INT64_MAX >> shift)) {
+        *limit = CGROUP_PIDS_UNLIMITED;
+        return 0;
+    }
+    value <<= shift;
+    uint64_t pages = value / MEMCG_PAGE_SIZE;
+    *limit = pages == INT64_MAX / MEMCG_PAGE_SIZE ? CGROUP_PIDS_UNLIMITED : pages * MEMCG_PAGE_SIZE;
+    return 0;
+}
+
 /** @brief Parse cpu.max's quota and period tuple. */
 static int command_cpu_max(const char *text, size_t length, uint64_t *quota, uint64_t *period)
 {
@@ -790,9 +876,7 @@ static int cgroup_write_command(struct cgroup *g, enum cgroup_file file,
     else if (file == CG_CPU_MAX) rc = command_cpu_max(text, count, &quota, &period);
     else if (file == CG_CPU_WEIGHT || file == CG_CPU_WEIGHT_NICE)
         rc = command_cpu_weight(text, count, file == CG_CPU_WEIGHT_NICE, &value);
-    else if (file == CG_MEMORY_MAX) {
-        if (count != 3 || __builtin_memcmp(text, "max", 3)) rc = command_u64(text, count, &limit);
-    }
+    else if (file == CG_MEMORY_MAX) rc = command_memory_limit(text, count, &limit);
     else if (file == CG_PIDS_MAX && (count != 3 || __builtin_memcmp(text, "max", 3))) {
         rc = command_number(text, count, CGROUP_PIDS_MAX, &value);
         limit = value;
@@ -833,9 +917,17 @@ static int cgroup_write_command(struct cgroup *g, enum cgroup_file file,
         g->cpu_throttled = false;
         sched_request_reschedule_all_online();
     }
-    else if (file == CG_MEMORY_MAX) g->memory_max_bytes = limit;
     kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
     if (rc) return rc;
+    if (file == CG_MEMORY_MAX) {
+        struct task *task = sched_current_task();
+        bool file_write = task && task->regular_io.active && task->syscall_file &&
+            (task->syscall_file->node.flags & STORAGE_NODE_FLAG_CGROUP);
+        rc = cgroup_memory_set_limit(g, limit,
+            file_write && (task->syscall_file->flags & LINUX_O_NONBLOCK),
+            file_write ? &task->regular_io.cgroup_limit_applied : NULL);
+        if (rc) return rc;
+    }
     uint32_t removed = old_subtree_control & ~g->subtree_control;
     for (struct cgroup *child = g->children; removed && child; child = child->sibling) {
         if (removed & CGROUP_CTL_CPU)

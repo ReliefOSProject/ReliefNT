@@ -2,6 +2,7 @@
 #include "../user/memory_internal.h"
 #include "internal.h"
 #include <reliefnt/futex.h>
+#include <reliefnt/memcg.h>
 #include <reliefnt/shmem_page.h>
 
 static struct shmem_page *resident_pages, **resident_tail = &resident_pages;
@@ -35,9 +36,10 @@ void swap_shmem_release(struct shmem_page *page)
     *page = (struct shmem_page){0};
 }
 
-int swap_shmem_read(struct shmem_page *page)
+static int read_page(struct shmem_page *page, bool force)
 {
-    uint64_t physical = mm_alloc_page();
+    uint64_t physical = swap_slot_alloc_resident ?
+        swap_slot_alloc_resident(page->token, NULL, force) : mm_alloc_page();
     if (!physical) return -ENOMEM;
     int result = swap_slot_submit_read(page->token, physical);
     if (result) {
@@ -51,6 +53,11 @@ int swap_shmem_read(struct shmem_page *page)
     swap_shmem_track(page);
     if (page->ops->residency) page->ops->residency(page, true);
     return 0;
+}
+
+int swap_shmem_read(struct shmem_page *page)
+{
+    return read_page(page, false);
 }
 
 uint64_t swap_shmem_resident_count(void)
@@ -88,14 +95,15 @@ static bool visit_aliases(struct shmem_page *backing, bool unmap,
 }
 
 int swap_shmem_reclaim(bool (*exclude)(const struct address_space *, uint64_t),
-                       const struct address_space *exclude_mm)
+                       const struct address_space *exclude_mm, const struct cgroup *group)
 {
     struct shmem_page *page = resident_pages;
     if (!page) return 0;
     unlink_page(page);
     swap_shmem_track(page);
     uint64_t physical = page->physical;
-    if ((page->ops->locked && page->ops->locked(page)) || futex_swap_pinned(physical)) return 0;
+    if (!mm_page_charged_to(physical, group) ||
+        (page->ops->locked && page->ops->locked(page)) || futex_swap_pinned(physical)) return 0;
     if (mm_page_refcount(physical) != 1 && !visit_aliases(page, false, exclude, exclude_mm)) return 0;
     uint64_t token = swap_slot_alloc();
     if (!token) return -ENOSPC;
@@ -131,7 +139,7 @@ int swap_shmem_reclaim(bool (*exclude)(const struct address_space *, uint64_t),
 int swap_shmem_drain(struct swap_area *area)
 {
     if (!area->shared_pages) return 0;
-    int result = swap_shmem_read(area->shared_pages);
+    int result = read_page(area->shared_pages, true);
     return result ? result : 1;
 }
 

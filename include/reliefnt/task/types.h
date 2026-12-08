@@ -658,7 +658,7 @@ struct task {
     uint32_t syscall_file_number;
     struct {
         uint64_t buffer, count, position, done;
-        bool active;
+        bool active, cgroup_limit_applied;
     } regular_io;
     struct task_vector_state *vector_io; /* Owned imported ordinary-file iovecs. */
     uint64_t socket_io_deadline;

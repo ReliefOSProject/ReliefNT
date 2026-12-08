@@ -5,8 +5,13 @@
 #include <reliefnt/console.h>
 #include <reliefnt/heap.h>
 #include <reliefnt/mm.h>
+#include <reliefnt/memcg.h>
 #include <reliefnt/page_cache.h>
 #include <linux/errno.h>
+
+extern int storage_sync_file(const struct storage_node *, uint64_t, uint64_t) __attribute__((weak));
+extern bool syscall_mm_unmap_file_page(const struct storage_node *, uint64_t, uint64_t,
+    bool (*exclude)(const struct address_space *, uint64_t)) __attribute__((weak));
 
 #define PAGE_CACHE_MAX 4096u
 #define PAGE_CACHE_OVERFLOW_ENTRIES 64u
@@ -638,8 +643,8 @@ static int refresh_hit(const struct storage_node *node,page_cache_loader loader,
                        uint64_t existing,uint64_t *phys,bool fault)
 {
     if (!loader) { page_cache_release(existing); return -1; }
-    uint64_t loaded=mm_alloc_page();
-    if (!loaded && !fault && page_cache_reclaim(1)) loaded=mm_alloc_page();
+    uint64_t loaded=mm_alloc_accounted_page(NULL, MEMCG_FILE);
+    if (!loaded && !fault && page_cache_reclaim(1)) loaded=mm_alloc_accounted_page(NULL, MEMCG_FILE);
     if (!loaded) { page_cache_release(existing); return -ENOMEM; }
     int ret=loader(loaded,context);
     if (ret>=0) ret=merge_loaded_tail(node,existing,loaded);
@@ -698,11 +703,11 @@ static int page_cache_load_internal(const struct storage_node *node, uint64_t of
         attempted = true;
     }
 
-    page = mm_alloc_page();
+    page = mm_alloc_accounted_page(NULL, MEMCG_FILE);
     if (!page) {
         /* A concurrently published hit needs no frame and must not evict. */
         if (!page_cache_lookup(node, offset, phys)) { kernel_free(spare); return 0; }
-        if (!fault && page_cache_reclaim(1)) page = mm_alloc_page();
+        if (!fault && page_cache_reclaim(1)) page = mm_alloc_accounted_page(NULL, MEMCG_FILE);
         if (!page) { kernel_free(spare); return -ENOMEM; }
     }
     int result = loader(page, context);
@@ -1103,6 +1108,61 @@ uint32_t page_cache_pressure_scan_count(uint32_t budget, uint32_t *inspected,
     if (cycle_complete) *cycle_complete = complete;
     if (candidates) *candidates = resident;
     return freed;
+}
+
+int page_cache_reclaim_memcg_step(struct cgroup *group, uint64_t *after,
+    bool (*exclude)(const struct address_space *, uint64_t))
+{
+    uint64_t flags, physical = 0, offset = 0;
+    struct storage_node node;
+    kernel_spin_lock_irqsave(&cache_lock, &flags);
+    struct page_cache_entry *next = NULL;
+    for (struct page_cache_entry *entry = phys_root; entry;) {
+        if (entry->phys > *after) {
+            next = entry;
+            entry = entry->phys_tree.left;
+        } else entry = entry->phys_tree.right;
+    }
+    if (!next) {
+        kernel_spin_unlock_irqrestore(&cache_lock, flags);
+        return 0;
+    }
+    uint64_t previous = *after;
+    *after = next->phys;
+    if (next->retired || !mm_page_charged_to(next->phys, group)) {
+        kernel_spin_unlock_irqrestore(&cache_lock, flags);
+        return 1;
+    }
+    if (reclaimable(next)) {
+        physical = detach_entry(next, true);
+        kernel_spin_unlock_irqrestore(&cache_lock, flags);
+        return mm_free_page_reclaimed(physical) ? 2 : 1;
+    }
+    if ((!next->clean && !next->dirty) || !reloadable_node(&next->node)) {
+        kernel_spin_unlock_irqrestore(&cache_lock, flags);
+        return 1;
+    }
+    physical = next->phys;
+    node = next->node;
+    offset = next->offset;
+    bool dirty = next->dirty;
+    retain_entry(next);
+    kernel_spin_unlock_irqrestore(&cache_lock, flags);
+    int result = dirty && storage_sync_file ? storage_sync_file(&node, offset,
+        offset + PAGE_CACHE_PAGE_SIZE) : 0;
+    if (!result && syscall_mm_unmap_file_page)
+        syscall_mm_unmap_file_page(&node, offset, physical, exclude);
+    page_cache_release(physical);
+    if (!page_cache_owns(physical)) return 2;
+    if (result == -EBUSY || result == -EAGAIN) {
+        *after = previous;
+        return -EAGAIN;
+    }
+    kernel_spin_lock_irqsave(&cache_lock, &flags);
+    next = find_phys(physical);
+    physical = next && reclaimable(next) ? detach_entry(next, true) : 0;
+    kernel_spin_unlock_irqrestore(&cache_lock, flags);
+    return physical && mm_free_page_reclaimed(physical) ? 2 : 1;
 }
 
 /** @brief Inspect a bounded cache slice without requesting candidate totals.

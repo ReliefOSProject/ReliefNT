@@ -1,6 +1,6 @@
 #include "memory_internal.h"
 #include <reliefnt/exec_file.h>
-#include <reliefnt/cgroup.h>
+#include <reliefnt/memcg.h>
 #include <reliefnt/memory_stats.h>
 #include <reliefnt/storage_context.h>
 #include <linux/errno.h>
@@ -123,16 +123,8 @@ int task_map_anonymous_pages(struct task *task, uint64_t start, uint64_t end,
                                     uint64_t page_flags)
 {
     for (uint64_t page = start; page < end; page += PAGE_SIZE) {
-        struct cgroup *reservation = NULL;
-        bool charged = cgroup2_memory_fault_reserve != NULL;
-        int charge = charged ? cgroup2_memory_fault_reserve(task, &reservation) : 0;
-        if (charge) {
-            task_unmap_pages(task, start, page);
-            return charge;
-        }
-        uint64_t phys = mm_alloc_page();
+        uint64_t phys = mm_alloc_accounted_page(task, MEMCG_ANON);
         if (!phys || !address_space_map_user_page(sched_task_as(task), page, phys, page_flags)) {
-            if (charged) cgroup2_memory_fault_complete(reservation);
             uint64_t mapped_kib = (page - start) / 1024ULL;
             console_warn("[reliefnt] anonymous mmap failed pid=%u range=0x%llx-0x%llx "
                            "at=0x%llx mapped=%llu KiB free=%llu KiB vmas=%u cause=%s\n",
@@ -150,7 +142,6 @@ int task_map_anonymous_pages(struct task *task, uint64_t start, uint64_t end,
             task_unmap_pages(task, start, page);
             return -RELIEFOS_ENOMEM;
         }
-        if (charged) cgroup2_memory_fault_complete(reservation);
     }
     return 0;
 }
@@ -172,22 +163,13 @@ static int task_map_anonymous_page(struct task *task, struct task_vma *vma,
     if (!(vma->prot & LINUX_PROT_EXEC)) flags |= RELIEFNT_PAGE_NOEXEC;
     if (vma->flags & TASK_VMA_FLAG_SHARED)
         return mm_shared_fault(sched_task_as(task), page, flags);
-    struct cgroup *reservation = NULL;
-    bool charged = cgroup2_memory_fault_reserve != NULL;
-    int charge = charged ? cgroup2_memory_fault_reserve(task, &reservation) : 0;
-    if (charge) return charge;
-    phys = mm_alloc_page();
-    if (!phys) {
-        if (charged) cgroup2_memory_fault_complete(reservation);
-        return -RELIEFOS_ENOMEM;
-    }
+    phys = mm_alloc_accounted_page(task, MEMCG_ANON);
+    if (!phys) return -RELIEFOS_ENOMEM;
     zero_phys_page(phys);
     if (!address_space_map_user_page(sched_task_as(task), page, phys, flags)) {
         mm_free_page(phys);
-        if (charged) cgroup2_memory_fault_complete(reservation);
         return -RELIEFOS_ENOMEM;
     }
-    if (charged) cgroup2_memory_fault_complete(reservation);
     return 0;
 }
 
@@ -281,12 +263,12 @@ static int task_map_file_vma_page_observed(struct task *task, const struct task_
          * Private pages follow the normal paging ownership and fork paths. */
         if (result == PAGE_CACHE_FULL && !(vma->flags & TASK_VMA_FLAG_SHARED)) {
             cached = 0;
-            phys = mm_alloc_page();
+            phys = mm_alloc_accounted_page(task, MEMCG_ANON);
         } else if (result < 0) {
             return result == -RELIEFOS_ENOMEM || result == -RELIEFOS_EAGAIN ? result : -RELIEFOS_EIO;
         }
     } else {
-        phys = mm_alloc_page();
+        phys = mm_alloc_accounted_page(task, MEMCG_ANON);
     }
     if (!phys) {
         return -RELIEFOS_ENOMEM;
@@ -331,21 +313,11 @@ static int task_map_file_vma_page_observed(struct task *task, const struct task_
     if (!(vma->prot & LINUX_PROT_EXEC)) {
         page_flags |= RELIEFNT_PAGE_NOEXEC;
     }
-    struct cgroup *reservation = NULL;
-    bool charged = cgroup2_memory_fault_reserve != NULL;
-    int charge = charged ? cgroup2_memory_fault_reserve(task, &reservation) : 0;
-    if (charge) {
-        if (cached) page_cache_release(phys);
-        else mm_free_page(phys);
-        return charge;
-    }
     if (!address_space_map_user_page(sched_task_as(task), page, phys, page_flags)) {
         if (cached) page_cache_release(phys);
         else mm_free_page(phys);
-        if (charged) cgroup2_memory_fault_complete(reservation);
         return -RELIEFOS_ENOMEM;
     }
-    if (charged) cgroup2_memory_fault_complete(reservation);
     return 0;
 }
 
@@ -609,11 +581,7 @@ static int task_private_cow_fault(struct task *task, const struct task_vma *vma,
         uint64_t top = mm->initial_stack_top ? mm->initial_stack_top : task->stack_top;
         if (!low || page < low || page >= top) return 0;
     }
-    struct cgroup *reservation = NULL;
-    bool charged = cgroup2_memory_fault_reserve != NULL;
-    if (charged && cgroup2_memory_fault_reserve(task, &reservation)) return -1;
     bool resolved = address_space_handle_cow_fault(sched_task_as(task), page);
-    if (charged) cgroup2_memory_fault_complete(reservation);
     return resolved ? 1 : -1;
 }
 

@@ -4,8 +4,8 @@
 
 #include <reliefnt/memory_topology.h>
 
-#define MM_METADATA_PAGES_PER_SECTION 952u
-#define MM_METADATA_WORDS 15u
+#define MM_METADATA_PAGES_PER_SECTION 320u
+#define MM_METADATA_WORDS ((MM_METADATA_PAGES_PER_SECTION + 63u) / 64u)
 #define MM_PHYS_PAGE_SIZE 4096ULL
 #define MM_DMA32_PFN (0x100000000ULL / MM_PHYS_PAGE_SIZE)
 
@@ -19,6 +19,7 @@ struct mm_page_section {
     uint64_t usable[MM_METADATA_WORDS]; /**< Pages allowed into the pool. */
     uint64_t free[MM_METADATA_WORDS];   /**< Currently free usable pages. */
     uint32_t refs[MM_METADATA_PAGES_PER_SECTION]; /**< Owned reference counts. */
+    uintptr_t charges[MM_METADATA_PAGES_PER_SECTION]; /**< Optional page cgroup charges. */
     struct mm_page_section *left;  /**< Lower PFN search subtree. */
     struct mm_page_section *right; /**< Higher PFN search subtree. */
 };

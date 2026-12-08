@@ -28,14 +28,14 @@ static int task_promote_shared(struct task *task, uint64_t flags);
 static int task_promote_shared(struct task *task, uint64_t flags)
 {
     if ((flags & CLONE_THREAD) && !task->shared_limits) {
-        struct task_rlimit_state *limits = kernel_malloc(sizeof(*limits));
+        struct task_rlimit_state *limits = kernel_malloc_accounted(sizeof(*limits));
         if (!limits) return -12;
         *limits = task->limits;
         limits->references = 1;
         task->shared_limits = limits;
     }
     if ((flags & CLONE_VM) && !task->shared_mm) {
-        struct task_address_space_state *mm = kernel_malloc(sizeof(*mm));
+        struct task_address_space_state *mm = kernel_malloc_accounted(sizeof(*mm));
         if (!mm) return -12;
         *mm = task->address_space;
         mm->references = 1;
@@ -44,14 +44,14 @@ static int task_promote_shared(struct task *task, uint64_t flags)
         task->shared_mm = mm;
     }
     if ((flags & CLONE_FILES) && !task->shared_files) {
-        struct task_fd_table_state *files = kernel_malloc(sizeof(*files));
+        struct task_fd_table_state *files = kernel_malloc_accounted(sizeof(*files));
         if (!files) return -12;
         *files = task->fd_table;
         files->references = 1;
         task->shared_files = files;
     }
     if ((flags & CLONE_FS) && !task->shared_fs) {
-        struct task_fs_state *fs = kernel_malloc(sizeof(*fs));
+        struct task_fs_state *fs = kernel_malloc_accounted(sizeof(*fs));
         if (!fs) return -12;
         fs->umask = *sched_task_umask(task);
         for (unsigned i = 0; i < sizeof(fs->cwd); ++i) fs->cwd[i] = sched_task_cwd(task)[i];
@@ -64,7 +64,7 @@ static int task_promote_shared(struct task *task, uint64_t flags)
         task->shared_fs = fs;
     }
     if ((flags & CLONE_SIGHAND) && !task->shared_sighand) {
-        struct task_sighand_state *handlers = kernel_malloc(sizeof(*handlers));
+        struct task_sighand_state *handlers = kernel_malloc_accounted(sizeof(*handlers));
         if (!handlers) return -12;
         for (unsigned i = 0; i < KERNEL_SIGNAL_ACTION_MAX; ++i)
             handlers->actions[i] = task->signal_actions[i];

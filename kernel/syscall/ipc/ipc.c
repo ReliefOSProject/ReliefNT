@@ -234,10 +234,10 @@ static struct task_pipe *task_pipe_create(const struct storage_node *node, int *
     }
     uint32_t capacity = !task_pipe_privileged() && owner->pages >= TASK_PIPE_USER_SOFT_PAGES
                             ? 2u * TASK_PIPE_PAGE : TASK_PIPE_CAP;
-    struct task_pipe *pipe = kernel_malloc(sizeof(*pipe));
+    struct task_pipe *pipe = kernel_malloc_accounted(sizeof(*pipe));
     if (!pipe) { if (new_owner) kernel_free(owner); *error = -RELIEFOS_ENOMEM; return NULL; }
     *pipe = (struct task_pipe){.used = 1, .capacity = capacity, .owner = owner};
-    pipe->data = kernel_malloc((size_t)capacity + 1u);
+    pipe->data = kernel_malloc_accounted((size_t)capacity + 1u);
     if (!pipe->data) {
         kernel_free(pipe); if (new_owner) kernel_free(owner);
         *error = -RELIEFOS_ENOMEM; return NULL;
@@ -324,7 +324,7 @@ int64_t task_pipe_capacity(struct task_file *file, bool setting, uint32_t bytes)
     if (capacity > pipe->capacity && pipe->owner && !task_pipe_privileged() &&
         pipe->owner->pages + (capacity - pipe->capacity) / TASK_PIPE_PAGE > TASK_PIPE_USER_SOFT_PAGES)
         return -RELIEFOS_EPERM;
-    uint8_t *data = kernel_malloc((size_t)capacity + 1u);
+    uint8_t *data = kernel_malloc_accounted((size_t)capacity + 1u);
     if (!data) return -RELIEFOS_ENOMEM;
     uint32_t first = pipe->capacity + 1u - pipe->tail;
     if (first > used) first = used;

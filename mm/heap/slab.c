@@ -1,6 +1,7 @@
 /* Page-owned, zero-on-allocation small-object heap. */
 #include <reliefnt/lock.h>
 #include <reliefnt/mm.h>
+#include <reliefnt/memcg.h>
 #include <reliefnt/heap.h>
 #include "heap_internal.h"
 
@@ -15,6 +16,7 @@ struct slab_page {
     struct slab_page *partial_next;
     uint64_t phys;
     uint64_t used[SLAB_BITMAP_WORDS];
+    uint64_t charged[SLAB_BITMAP_WORDS];
     uint16_t class_index;
     uint16_t slot_count;
     uint16_t active;
@@ -77,7 +79,7 @@ static void partial_remove(struct slab_page *page)
 /** @brief Reserve a free slot while excluding page release.
  * @param page Nonfull owned slab under slab_lock. @return Reserved but not yet cleared payload.
  */
-static void *reserve_slot(struct slab_page *page)
+static void *reserve_slot(struct slab_page *page, bool charged)
 {
     for (unsigned word = 0; word * 64u < page->slot_count; ++word) {
         HEAP_PROBE();
@@ -86,7 +88,9 @@ static void *reserve_slot(struct slab_page *page)
         if (remaining < 64u) free &= (UINT64_C(1) << remaining) - 1u;
         if (!free) continue;
         unsigned bit_index = (unsigned)__builtin_ctzll(free);
-        page->used[word] |= UINT64_C(1) << bit_index;
+        uint64_t bit = UINT64_C(1) << bit_index;
+        page->used[word] |= bit;
+        if (charged) page->charged[word] |= bit;
         if (++page->active == page->slot_count) partial_remove(page);
         size_t index = word * 64u + bit_index;
         return (uint8_t *)page + SLAB_DATA_OFFSET + index * slab_sizes[page->class_index];
@@ -98,17 +102,20 @@ static void *reserve_slot(struct slab_page *page)
  * @param size Requested bytes from 1 through 2048. @return Zeroed payload or NULL.
  * Allocates, releases and clears pages outside slab_lock; reserved slots pin their page.
  */
-void *slab_alloc_zero(size_t size)
+void *slab_alloc_zero(size_t size, bool accounted)
 {
-    unsigned c = size_class(size);
+    unsigned c = size_class(size + (accounted ? SLAB_CHARGE_HEADER : 0));
     uint64_t flags, phys = 0;
     struct slab_page *fresh = NULL, *page;
     void *result = NULL;
     if (!size || c == SLAB_CLASS_COUNT) return NULL;
+    uintptr_t charge = 0;
+    if (accounted && cgroup2_memory_charge_slab &&
+        !cgroup2_memory_charge_slab(slab_sizes[c], &charge)) return NULL;
 
     kernel_spin_lock_irqsave(&slab_lock, &flags);
     page = partial[c];
-    if (page) result = reserve_slot(page);
+    if (page) result = reserve_slot(page, charge != 0);
     kernel_spin_unlock_irqrestore(&slab_lock, flags);
     if (result) goto clear;
 
@@ -124,7 +131,8 @@ void *slab_alloc_zero(size_t size)
             fresh->tree.height = 1;
             fresh->partial_prev = fresh->partial_next = NULL;
             fresh->phys = phys;
-            for (unsigned i = 0; i < SLAB_BITMAP_WORDS; ++i) fresh->used[i] = 0;
+            for (unsigned i = 0; i < SLAB_BITMAP_WORDS; ++i)
+                fresh->used[i] = fresh->charged[i] = 0;
             fresh->class_index = (uint16_t)c;
             fresh->slot_count = (uint16_t)((SLAB_PAGE_SIZE - SLAB_DATA_OFFSET) / slab_sizes[c]);
             fresh->active = 0;
@@ -140,13 +148,18 @@ void *slab_alloc_zero(size_t size)
         slab_pages = heap_tree_insert(slab_pages, &page->tree);
         partial_add(page);
     }
-    if (page) result = reserve_slot(page);
+    if (page) result = reserve_slot(page, charge != 0);
     kernel_spin_unlock_irqrestore(&slab_lock, flags);
     if (fresh) mm_free_pages(phys, 1);
-    if (!result) return NULL;
+    if (!result) {
+        if (charge) cgroup2_memory_uncharge_slab(charge, slab_sizes[c]);
+        return NULL;
+    }
 clear:
     __builtin_memset(result, 0, slab_sizes[c]);
-    return result;
+    if (!charge) return result;
+    *(uintptr_t *)result = charge;
+    return (uint8_t *)result + SLAB_CHARGE_HEADER;
 }
 
 /** @brief Consume a pointer in an owned slab, rejecting invalid or duplicate slots.
@@ -158,6 +171,7 @@ bool slab_free(void *memory)
     uintptr_t address = (uintptr_t)memory;
     uintptr_t base = address & ~(uintptr_t)(SLAB_PAGE_SIZE - 1u);
     uint64_t flags, phys = 0;
+    uintptr_t charge = 0;
     kernel_spin_lock_irqsave(&slab_lock, &flags);
     struct slab_page *page = (struct slab_page *)heap_tree_find(slab_pages, base);
     if (!page) {
@@ -168,12 +182,16 @@ bool slab_free(void *memory)
     size_t unit = slab_sizes[page->class_index];
     if (offset >= SLAB_DATA_OFFSET) {
         offset -= SLAB_DATA_OFFSET;
-        if (!(offset % unit) && offset / unit < page->slot_count) {
-            unsigned index = (unsigned)(offset / unit);
+        unsigned index = (unsigned)(offset / unit);
+        if (index < page->slot_count) {
+            unsigned word = index / 64u;
             uint64_t bit = UINT64_C(1) << (index % 64u);
-            if (page->used[index / 64u] & bit) {
+            bool charged = (page->charged[word] & bit) != 0;
+            if ((page->used[word] & bit) && offset % unit == (charged ? SLAB_CHARGE_HEADER : 0)) {
                 bool was_full = page->active == page->slot_count;
-                page->used[index / 64u] &= ~bit;
+                if (charged) charge = *(const uintptr_t *)(address - SLAB_CHARGE_HEADER);
+                page->used[word] &= ~bit;
+                page->charged[word] &= ~bit;
                 --page->active;
                 if (!page->active) {
                     if (!was_full) partial_remove(page);
@@ -184,6 +202,7 @@ bool slab_free(void *memory)
         }
     }
     kernel_spin_unlock_irqrestore(&slab_lock, flags);
+    if (charge) cgroup2_memory_uncharge_slab(charge, unit);
     if (phys) mm_free_pages(phys, 1);
     return true;
 }

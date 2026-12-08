@@ -77,6 +77,8 @@ int swap_slot_submit_write(uint64_t token,uint64_t physical);
  * terminal negative errno. Task context only; acquires the execution lock and
  * may synchronously poll. Destination contents are undefined after failure.
  */
+uint64_t swap_slot_alloc_resident(uint64_t token, struct task *task, bool force)
+    __attribute__((weak));
 int swap_slot_submit_read(uint64_t token,uint64_t physical);
 /** @brief Advance at most budget owned deferred I/O requests.
  * @param budget Maximum requests to progress; zero is a no-op.

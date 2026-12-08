@@ -22,7 +22,7 @@ int vfs_file_open(const struct vfs_path *path,uint32_t flags,struct vfs_open_fil
         if(state)ops->file_close(path->mount->context,&path->dentry->node,state);
         return rc;
     }
-    struct vfs_open_file *file=kernel_malloc(sizeof(*file));
+    struct vfs_open_file *file=kernel_malloc_accounted(sizeof(*file));
     if(!file){ops->file_close(path->mount->context,&path->dentry->node,state);return -ENOMEM;}
     *file=(struct vfs_open_file){.state=state};vfs_path_get(path,&file->path);*out=file;return 0;
 }

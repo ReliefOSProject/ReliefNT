@@ -8,6 +8,7 @@
 #include <reliefnt/sched.h>
 #include <reliefnt/heap.h>
 #include <reliefnt/mm.h>
+#include <reliefnt/memcg.h>
 #include <reliefnt/proc_stats.h>
 #include <reliefnt/shmem_page.h>
 #include <reliefnt/time.h>
@@ -365,7 +366,7 @@ static int sysv_shm_get_page(struct sysv_shm_segment *s, uint64_t index)
     if (page) return shmem_page_restore(page);
     page = kernel_malloc(sizeof(*page));
     if (!page) return -LINUX_ENOMEM;
-    uint64_t physical = mm_alloc_page();
+    uint64_t physical = mm_alloc_accounted_page(NULL, MEMCG_SHMEM);
     void *data = physical ? mm_phys_to_virt(physical) : NULL;
     if (!data) {
         if (physical) mm_free_page(physical);

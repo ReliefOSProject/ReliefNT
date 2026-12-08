@@ -272,7 +272,7 @@ struct task *alloc_task_slot(void)
     }
 
     struct sched_task_object *object =
-        (struct sched_task_object *)kernel_malloc(sizeof(*object));
+        (struct sched_task_object *)kernel_malloc_accounted(sizeof(*object));
     if (!object) {
 
         return NULL;

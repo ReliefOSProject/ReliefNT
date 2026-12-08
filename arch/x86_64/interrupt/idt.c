@@ -9,6 +9,7 @@
 #include <reliefnt/lock.h>
 #include <reliefnt/lock_profile.h>
 #include <reliefnt/memory_pressure.h>
+#include <reliefnt/memcg.h>
 #include <reliefnt/memory_stats.h>
 #include <reliefnt/mm.h>
 #include <reliefnt/paging.h>
@@ -551,7 +552,9 @@ static int user_fault_pressure(struct task *task, struct trap_frame *frame, uint
 {
     if (kernel_signal_fatal_pending(task)) return 1;
     memory_reclaim_fault_scope_begin(task, frame->rip, address);
-    int result = memory_fault_oom(task, address);
+    int result = cgroup2_memory_fault_pressure ? cgroup2_memory_fault_pressure(task) : -ENOENT;
+    if (result == -ENOENT) result = memory_fault_oom(task, address);
+    if (kernel_signal_fatal_pending(task)) result = 1;
     memory_reclaim_fault_scope_end();
     return result;
 }
@@ -620,6 +623,7 @@ struct task *page_fault_dispatch(struct trap_frame *frame)
     if (frame && (frame->cs & 3ULL) == 3ULL) {
         user_fault_event_enter(frame, cr2);
         struct task *task = sched_current_task();
+        if (cgroup2_memory_fault_begin) cgroup2_memory_fault_begin(task);
 #ifdef CONFIG_SWAP
         if(memory_headroom_needed(task)) {
             struct pressure_headroom_state *state=sched_pressure_headroom_state(task);
@@ -714,7 +718,7 @@ struct task *page_fault_dispatch(struct trap_frame *frame)
                  * writer boundary, never under the user-fault spinlock. */
                 if (swap_result == -ENOMEM) {
                     int pressure = user_fault_pressure(task, frame, cr2);
-                    if (pressure == 0 || pressure == -EAGAIN) {
+                    if (pressure == 0 || pressure == -EAGAIN || pressure == 1) {
                         kernel_execution_unlock_irqrestore(execution_flags);
                         return userland_schedule_from_frame(frame);
                     }

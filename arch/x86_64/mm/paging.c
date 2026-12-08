@@ -4,6 +4,7 @@
  * Maps user pages, applies explicit NX/write permissions, and handles protection.
  */
 #include <reliefnt/mm.h>
+#include <reliefnt/memcg.h>
 #include <reliefnt/page_cache.h>
 #include <reliefnt/paging.h>
 #include <reliefnt/smp.h>
@@ -1579,7 +1580,7 @@ bool paging_mmio_writeback_nx(uint64_t phys, uint64_t len)
  */
 static uint64_t alloc_table(void)
 {
-    return mm_alloc_page();
+    return mm_alloc_accounted_page(NULL, MEMCG_PAGETABLE);
 }
 
 /** @brief Resolve a page-table entry's physical address through the kernel alias.
@@ -2160,7 +2161,7 @@ static bool address_space_clone_cow_internal(struct address_space *source,
                     bool copied = !(leaf & (RELIEFNT_PAGE_DEVICE | RELIEFNT_PAGE_SHARED)) &&
                                   paging_has_writable_alias(phys);
                     if(copied) {
-                        uint64_t fresh=mm_alloc_page();
+                        uint64_t fresh=mm_alloc_accounted_page(NULL, MEMCG_ANON);
                         if(!fresh) {
                             fork_cow_note_allocation_failure(allocation_exhausted, failure_free_pages);
                              goto fail;
@@ -2930,7 +2931,7 @@ bool address_space_map_user_stack(struct address_space *as, uint64_t stack_top)
         return false;
     for (uint32_t i = 0; i < RELIEFNT_USER_STACK_PAGES; ++i) {
         uint64_t page = first + (uint64_t)i * PAGE_SIZE;
-        uint64_t phys = mm_alloc_page();
+        uint64_t phys = mm_alloc_accounted_page(NULL, MEMCG_ANON);
         if (!phys || !address_space_map_user_page(as, page, phys,
                 RELIEFNT_PAGE_WRITABLE | RELIEFNT_PAGE_NOEXEC)) {
             if (phys) mm_free_page(phys);
@@ -2956,7 +2957,7 @@ bool address_space_map_user_stack_page(struct address_space *as, uint64_t page)
     uint64_t phys;
     if (!as || (page & (PAGE_SIZE - 1)) || !user_address_valid(page)) return false;
     if (address_space_user_page_phys(as, page)) return true;
-    phys = mm_alloc_page();
+    phys = mm_alloc_accounted_page(NULL, MEMCG_ANON);
     if (!phys) return false;
     if (!address_space_map_user_page(as, page, phys,
                                      RELIEFNT_PAGE_WRITABLE | RELIEFNT_PAGE_NOEXEC)) {
@@ -2986,7 +2987,7 @@ bool address_space_handle_cow_fault(struct address_space *as, uint64_t vaddr)
     if (!(entry & RELIEFNT_PAGE_PRESENT) || !(entry & RELIEFNT_PAGE_COW))
         return false;
     old_phys = entry & RELIEFNT_PHYS_ADDR_MASK;
-    new_phys = mm_alloc_page();
+    new_phys = mm_alloc_accounted_page(NULL, MEMCG_ANON);
     if (!new_phys) return false;
     copy_page(new_phys, old_phys);
     *pte = new_phys | RELIEFNT_PAGE_PRESENT | RELIEFNT_PAGE_USER |

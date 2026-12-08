@@ -1,5 +1,6 @@
 /* Private metadata follows a CR3 lifetime, never a movable inline MM address. */
 #include "memory_internal.h"
+#include <reliefnt/memcg.h>
 #include <reliefnt/heap.h>
 #include <reliefnt/lock.h>
 #include <reliefnt/proc_stats.h>
@@ -789,7 +790,7 @@ int mm_shared_fault(struct address_space *as, uint64_t page, uint64_t flags)
     if (!backing) {
         backing = kernel_malloc(sizeof(*backing));
         if (!backing) return -RELIEFOS_ENOMEM;
-        uint64_t physical = mm_alloc_page();
+        uint64_t physical = mm_alloc_accounted_page(NULL, MEMCG_SHMEM);
         void *data = physical ? mm_phys_to_virt(physical) : NULL;
         if (!data) {
             if (physical) mm_free_page(physical);

@@ -65,17 +65,6 @@ void cgroup2_account_cpu(const struct task *task, uint64_t start, uint64_t end,
 uint64_t cgroup2_cpu_budget(const struct task *task, uint64_t now,
                             struct task *const *running, uint32_t count,
                             uint64_t *refill) __attribute__((weak));
-struct cgroup;
-/** @brief Admit one user page fault against memory.max and issue cgroup OOM kill.
- * @param task Faulting live task.
- * @param reservation Receives a pin on the membership group charged at reserve.
- * Called without scheduler_lock.
- * @return Zero if the page may be charged, or a negative error after rejection.
- */
-int cgroup2_memory_fault_reserve(struct task *task, struct cgroup **reservation)
-    __attribute__((weak));
-/** @brief Finish one successful or rolled-back memory fault reservation. */
-void cgroup2_memory_fault_complete(struct cgroup *reservation) __attribute__((weak));
 /** @brief Request a worker turn if changes are pending; never under scheduler_lock. */
 void cgroup2_kick(void) __attribute__((weak));
 /** @brief Write a task's unified membership line, including deleted ancestry.

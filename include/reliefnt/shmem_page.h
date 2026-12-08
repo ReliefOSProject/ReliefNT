@@ -6,6 +6,7 @@
 #include <linux/errno.h>
 
 struct address_space;
+struct cgroup;
 struct task;
 struct task_vma;
 struct shmem_page;
@@ -38,7 +39,7 @@ void swap_shmem_release(struct shmem_page *page) __attribute__((weak));
 int swap_shmem_read(struct shmem_page *page) __attribute__((weak));
 uint64_t swap_shmem_resident_count(void) __attribute__((weak));
 int swap_shmem_reclaim(bool (*exclude)(const struct address_space *, uint64_t),
-                       const struct address_space *exclude_mm) __attribute__((weak));
+                       const struct address_space *exclude_mm, const struct cgroup *group) __attribute__((weak));
 int swap_shmem_drain(struct swap_area *area) __attribute__((weak));
 int swap_shmem_fault(struct task *task, uint64_t page, uint64_t error, bool prefault)
     __attribute__((weak));

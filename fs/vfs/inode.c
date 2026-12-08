@@ -59,7 +59,7 @@ int storage_inode_cache_node(struct storage_node *node)
     if(unused>=128 && victim) {
         ref=*victim;*victim=ref->next;kernel_free(ref);
     }
-    ref=kernel_malloc(sizeof(*ref));if(!ref)return -12;
+    ref=kernel_malloc_accounted(sizeof(*ref));if(!ref)return -12;
     bool collision;
     do {
         if(!++storage_cluster_generation)++storage_cluster_generation;
@@ -239,7 +239,7 @@ int storage_inode_get(const struct storage_node *node, struct storage_inode_ref 
                 ref->node.first_cluster == node->first_cluster && ref->node.type == node->type) break;
     }
     if (!ref) {
-        ref=kernel_malloc(sizeof(*ref));
+        ref=kernel_malloc_accounted(sizeof(*ref));
         if(!ref){kernel_execution_unlock_irqrestore(flags);return -ENOMEM;}
         struct storage_volume *previous=NULL;int ret=storage_select_node_volume(node,&previous);
         if(!ret) {

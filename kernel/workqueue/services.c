@@ -101,6 +101,7 @@ void kernel_deferred_start(void)
 void kernel_deferred_run(void)
 {
     input_process_pending();
+    cgroup2_kick();
     struct task *caller=sched_current_task();
     if(caller && caller->kind==TASK_KIND_USER)(void)kthread_dispatch_user(1);
     else (void)kthread_dispatch(1);

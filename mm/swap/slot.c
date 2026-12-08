@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "internal.h"
+#include <reliefnt/memcg.h>
 #include <reliefnt/memory_stats.h>
 #include <linux/errno.h>
 
@@ -149,6 +150,8 @@ int swap_slot_get(uint64_t token)
  */
 static void release_slot(struct swap_area *area,struct swap_slot *slot,uint32_t page)
 {
+    if (slot->charge && cgroup2_swap_release) cgroup2_swap_release(slot->charge);
+    slot->charge = 0;
     slot->state=SWAP_SLOT_FREE;slot->next=area->free_head;
     area->free_head=page;++area->free;
 }
@@ -166,6 +169,18 @@ void swap_slot_put(uint64_t token)
     kernel_spin_unlock_irqrestore(&swap_lock,flags);
 }
 
+uint64_t swap_slot_alloc_resident(uint64_t token, struct task *task, bool force)
+{
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&swap_lock, &flags);
+    struct swap_area *area = find_area(token);
+    uint32_t page = (uint32_t)token;
+    struct swap_slot *slot = area && page && page <= area->last_page ? slot_at(area, page) : NULL;
+    uintptr_t charge = slot && slot->refs ? slot->charge : 0;
+    kernel_spin_unlock_irqrestore(&swap_lock, flags);
+    return mm_alloc_swapin_page ? mm_alloc_swapin_page(task, charge, force) : mm_alloc_page();
+}
+
 /** @brief Run one synchronous transfer while holding an independent slot ref.
  * @param token Held slot. @param physical Caller-retained aligned page.
  * @param write True for an initial write, false for a valid read.
@@ -179,7 +194,14 @@ static int submit(uint64_t token,uint64_t physical,bool write)
     struct swap_slot *slot=area && page && page<=area->last_page ? slot_at(area,page) : NULL;
     int rc=!slot || !slot->refs ? -EINVAL : slot->refs==UINT32_MAX ? -EOVERFLOW :
         slot->state!=(write ? SWAP_SLOT_RESERVED : SWAP_SLOT_VALID) ? -EBUSY : 0;
-    if (!rc) {++slot->refs;slot->state=write ? SWAP_SLOT_WRITING : SWAP_SLOT_READING;}
+    if (!rc) {
+        if (write && !slot->charge && mm_page_charge && cgroup2_swap_retain) {
+            slot->charge = mm_page_charge(physical);
+            if (slot->charge) cgroup2_swap_retain(slot->charge);
+        }
+        ++slot->refs;
+        slot->state = write ? SWAP_SLOT_WRITING : SWAP_SLOT_READING;
+    }
     kernel_spin_unlock_irqrestore(&swap_lock,flags);if (rc) return rc;
     rc=swap_backend_page_io(area,page,physical,write);
     /* This backend has no queued request; no EAGAIN may masquerade as pending. */

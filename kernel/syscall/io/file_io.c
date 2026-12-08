@@ -259,6 +259,7 @@ int64_t syscall_regular_io(struct task *task, struct task_file *file, uint64_t b
             task->regular_io.position = position;
             task->regular_io.done = 0;
             task->regular_io.active = true;
+            task->regular_io.cgroup_limit_applied = false;
         }
     }
     if (!positional)

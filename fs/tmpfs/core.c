@@ -2,6 +2,7 @@
 #include <reliefnt/proc_stats.h>
 #include <reliefnt/heap.h>
 #include <reliefnt/mm.h>
+#include <reliefnt/memcg.h>
 #include <reliefnt/time.h>
 #include <reliefnt/page_cache.h>
 #include <reliefnt/sched.h>
@@ -134,7 +135,7 @@ static int tmpfs_alloc_inode(struct tmpfs_super *fs, uint32_t mode, struct tmpfs
 {
     if ((fs->max_inodes && fs->used_inodes >= fs->max_inodes) || !fs->next_ino)
         return -28;
-    struct tmpfs_inode *n = kernel_malloc(sizeof(*n));
+    struct tmpfs_inode *n = kernel_malloc_accounted(sizeof(*n));
     if (!n)
         return -12;
     __builtin_memset(n, 0, sizeof(*n));
@@ -482,7 +483,7 @@ static struct tmpfs_entry *tmpfs_entry_new(struct tmpfs_inode *parent, const cha
     if (parent->next_cookie == UINT64_MAX)
         return NULL;
     size_t bytes = __builtin_strlen(name) + 1;
-    struct tmpfs_entry *e = kernel_malloc(sizeof(*e) + bytes);
+    struct tmpfs_entry *e = kernel_malloc_accounted(sizeof(*e) + bytes);
     if (!e)
         return NULL;
     *e = (struct tmpfs_entry){.inode = n, .cookie = parent->next_cookie++};
@@ -680,9 +681,9 @@ static int tmpfs_page_allocate(struct tmpfs_super *fs,struct tmpfs_inode *n,uint
                                  struct tmpfs_page **out)
 {
     if (fs->max_pages && fs->used_pages >= fs->max_pages) return -28;
-    struct tmpfs_page *p=kernel_malloc(sizeof(*p));
+    struct tmpfs_page *p=kernel_malloc_accounted(sizeof(*p));
     if (!p) return -12;
-    uint64_t physical = mm_alloc_page();
+    uint64_t physical = mm_alloc_accounted_page(NULL, MEMCG_SHMEM);
     if (!physical) {kernel_free(p);return -12;}
     __builtin_memset(mm_phys_to_virt(physical),0,TMPFS_PAGE);
     shmem_page_init(&p->backing, physical, n, index * TMPFS_PAGE, &tmpfs_swap_ops);

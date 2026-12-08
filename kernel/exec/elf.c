@@ -8,6 +8,7 @@
 #include <reliefnt/syscall_internal.h>
 #include <linux/fcntl.h>
 #include <reliefnt/mm.h>
+#include <reliefnt/memcg.h>
 #include <reliefnt/paging.h>
 #include <reliefnt/permissions.h>
 #include <reliefnt/random.h>
@@ -251,7 +252,7 @@ static bool ensure_segment_pages(struct address_space *as, uint64_t start,
         if (address_space_user_page_phys(as, page)) {
             continue;
         }
-        phys = mm_alloc_page();
+        phys = mm_alloc_accounted_page(NULL, MEMCG_ANON);
         if (!phys || !address_space_map_user_page(as, page, phys, flags)) {
             if (phys) {
                 mm_free_page(phys);

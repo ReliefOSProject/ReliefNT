@@ -3,6 +3,7 @@
 #include <reliefnt/console.h>
 #include <reliefnt/export.h>
 #include <reliefnt/lock.h>
+#include <reliefnt/memcg.h>
 #include <reliefnt/mm.h>
 #include <reliefnt/panic.h>
 #include <reliefnt/paging.h>
@@ -363,6 +364,51 @@ uint64_t mm_alloc_pages(uint32_t page_count)
 /** @brief Allocate one zeroed physical page. @return Owned physical address or zero; caller frees. */
 uint64_t mm_alloc_page(void) { return mm_alloc_pages(1); }
 
+static uint64_t allocate_charged_pages(uint32_t pages, uintptr_t charge)
+{
+    uint64_t physical = mm_alloc_pages(pages);
+    if (!physical) {
+        if (charge) cgroup2_memory_uncharge(charge, pages);
+        return 0;
+    }
+    if (charge) {
+        uint64_t flags, first = physical / MM_PHYS_PAGE_SIZE;
+        kernel_spin_lock_irqsave(&mm_lock, &flags);
+        struct mm_page_section *section = mm_metadata_find(&memory, first);
+        for (uint64_t pfn = first; pfn < first + pages; ++pfn) {
+            if (pfn == section->first_pfn + section->pages) section = section->next;
+            section->charges[pfn - section->first_pfn] = charge;
+        }
+        kernel_spin_unlock_irqrestore(&mm_lock, flags);
+    }
+    return physical;
+}
+
+uint64_t mm_alloc_charged_pages(struct task *task, uint32_t pages, enum memcg_kind kind)
+{
+    uintptr_t charge = 0;
+    if (!pages || (cgroup2_memory_charge && !cgroup2_memory_charge(task, pages, kind, &charge)))
+        return 0;
+    return allocate_charged_pages(pages, charge);
+}
+
+uint64_t mm_alloc_swapin_page(struct task *task, uintptr_t old, bool force)
+{
+    uintptr_t charge = 0;
+    if (cgroup2_memory_recharge && !cgroup2_memory_recharge(task, old, force, &charge)) return 0;
+    return allocate_charged_pages(1, charge);
+}
+
+uintptr_t mm_page_charge(uint64_t physical)
+{
+    uint64_t flags, pfn = physical / MM_PHYS_PAGE_SIZE;
+    kernel_spin_lock_irqsave(&mm_lock, &flags);
+    const struct mm_page_section *section = runtime_ready ? mm_metadata_find(&memory, pfn) : NULL;
+    uintptr_t charge = section ? section->charges[pfn - section->first_pfn] : 0;
+    kernel_spin_unlock_irqrestore(&mm_lock, flags);
+    return charge;
+}
+
 /** @brief Allocate one recovery page with explicit emergency reserve authority.
  * @return Owned zeroed page or zero. No reclaim, waits, callbacks or I/O.
  */
@@ -427,6 +473,9 @@ static bool release_page_locked(struct mm_page_section *section, uint64_t pfn)
     uint64_t offset = pfn - section->first_pfn;
     uint32_t *refs = &section->refs[offset];
     if (!*refs || *refs == MM_REF_PINNED || --*refs) return false;
+    uintptr_t charge = section->charges[offset];
+    section->charges[offset] = 0;
+    if (charge) cgroup2_memory_uncharge(charge, 1);
     section->free[offset / 64] |= 1ULL << (offset % 64);
     ++section->free_count; ++free_page_count;
     ++proc_freed;

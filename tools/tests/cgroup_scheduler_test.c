@@ -14,6 +14,7 @@ static bool fail_clone_setup;
 
 /** @brief Supply physical memory for the scheduler's default process limits. */
 uint64_t mm_total_memory_kib(void) { return 65536; }
+uint64_t time_ticks(void) { return scheduler_ticks; }
 /** @brief Give each modeled address space a nonzero root; no pages are accessed. */
 bool address_space_create(struct address_space *as)
 { as->cr3 = 0x2000; return true; }
@@ -264,30 +265,23 @@ static void check_resource_controllers(const struct vfs_path *root, struct task 
            strstr(cpu_stat_text, "throttled_usec "));
     vfs_path_put(&cpu_stat_path);
 
-    sched_task_as(actor)->user_page_count = 1;
+    uintptr_t charge = 0, rejected = 0;
+    assert(cgroup2_memory_charge(actor, 1, MEMCG_ANON, &charge) && charge);
     control(&group, "memory.current", "4096\n", false);
-    struct task rejected = *actor;
-    rejected.pid = rejected.tgid = INT32_MAX;
-    /* The fixture has no task at this ID, so the rejection records the event
-     * without injecting a signal into the live actor. */
-    rejected.cgroup = actor->cgroup;
-    control(&group, "memory.max", "4096", true);
-    struct cgroup *reservation = NULL;
-    assert(cgroup2_memory_fault_reserve(&rejected, &reservation) == -ENOMEM);
-    assert(!reservation);
+    control(&group, "memory.max", "4097", true);
+    control(&group, "memory.max", "4096\n", false);
+    assert(!cgroup2_memory_charge(actor, 1, MEMCG_FILE, &rejected) && !rejected);
     control(&group, "memory.events",
-        "low 0\nhigh 0\nmax 1\noom 1\noom_kill 1\noom_group_kill 0\n", false);
+        "low 0\nhigh 0\nmax 1\noom 0\noom_kill 0\noom_group_kill 0\n", false);
     control(&group, "memory.events.local",
-        "low 0\nhigh 0\nmax 1\noom 1\noom_kill 1\noom_group_kill 0\n", false);
-    control(&group, "memory.max", "8192", true);
+        "low 0\nhigh 0\nmax 1\noom 0\noom_kill 0\noom_group_kill 0\n", false);
     struct cgroup *member = actor->cgroup;
-    assert(member && !cgroup2_memory_fault_reserve(actor, &reservation));
-    assert(reservation == member && member->memory_reserved_bytes == 4096);
+    assert(cgroup2_memory_charge_belongs(charge, member));
     control(root, "cgroup.procs", "0", true);
-    assert(actor->cgroup != member && member->memory_reserved_bytes == 4096);
-    cgroup2_memory_fault_complete(reservation);
-    assert(!member->memory_reserved_bytes);
-    sched_task_as(actor)->user_page_count = 0;
+    assert(actor->cgroup != member);
+    control(&group, "memory.current", "4096\n", false);
+    cgroup2_memory_uncharge(charge, 1);
+    control(&group, "memory.current", "0\n", false);
     assert(!group.mount->ops->remove_node(group.mount->context, &group, true));
     vfs_path_put(&group);
     puts("PASS cgroup2 cpu.max throttling and memory.max resident-page enforcement");

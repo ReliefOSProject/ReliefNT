@@ -141,6 +141,13 @@ uint32_t page_cache_pressure_scan_count(uint32_t budget, uint32_t *inspected,
  * allocation, provider operation or sleeping occurs.
  */
 uint64_t page_cache_pressure_epoch(void);
+
+struct cgroup;
+struct address_space;
+/* Inspect the next physical key under the execution writer. Zero ends a
+ * scan, one advances it, and two reports a released page. */
+int page_cache_reclaim_memcg_step(struct cgroup *group, uint64_t *after,
+    bool (*exclude)(const struct address_space *, uint64_t)) __attribute__((weak));
 /**
  * @brief Drop eligible idle resident pages matching one native backing identity.
  * @param node Borrowed type/volume/inode identity, nullable for a no-op.

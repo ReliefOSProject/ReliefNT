@@ -75,6 +75,35 @@ void syscall_mm_writeprotect_file(uint32_t volume, const struct storage_node *no
     if (changed) smp_flush_user_tlb();
 }
 
+/* The writer excludes new aliases across both passes. Pins and protected
+ * instructions keep their mappings, even when another group owns the page. */
+bool syscall_mm_unmap_file_page(const struct storage_node *node, uint64_t offset,
+    uint64_t physical, bool (*exclude)(const struct address_space *, uint64_t))
+{
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        for (uint32_t t = 0;; ++t) {
+            struct task *task = sched_task_at(t);
+            if (!task) break;
+            if (task->kind != TASK_KIND_USER || (task->flags & TASK_FLAG_RESOURCES_RELEASED))
+                continue;
+            struct address_space *as = sched_task_as(task);
+            for (uint32_t i = 0; i < sched_task_vma_capacity(task); ++i) {
+                const struct task_vma *vma = sched_task_vma_at(task, i);
+                if (!vma || vma->used != 1 || !(vma->flags & TASK_VMA_FLAG_FILE) ||
+                    !page_cache_same_inode(node, &vma->file_node) ||
+                    offset < vma->file_offset || offset - vma->file_offset >= vma->end - vma->start)
+                    continue;
+                uint64_t page = vma->start + offset - vma->file_offset;
+                if (address_space_user_page_phys(as, page) != physical) continue;
+                if (pass) task_unmap_pages(task, page, page + PAGE_SIZE);
+                else if ((exclude && exclude(as, page)) || (vma->flags & TASK_VMA_FLAG_LOCKED) ||
+                    mm_context_lock_intent_intersects(as, page, page + PAGE_SIZE)) return false;
+            }
+        }
+    }
+    return true;
+}
+
 /** @brief Check a rounded residency interval and its implicit stack coverage.
  * @param task Execution-owned user MM. @param addr Aligned first byte.
  * @param len Requested bytes. @param end_out Optional exclusive rounded end.

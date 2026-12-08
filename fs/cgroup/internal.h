@@ -4,6 +4,8 @@
 #include <reliefnt/cgroup.h>
 #include <reliefnt/fair_group.h>
 #include <reliefnt/lock.h>
+#include <reliefnt/memcg.h>
+#include <reliefnt/memory_pressure.h>
 #include <reliefnt/storage.h>
 
 #define CGROUP_PIDS_MAX 4194304u
@@ -15,7 +17,7 @@
 enum cgroup_file {
     CG_DIR, CG_PROCS, CG_THREADS, CG_CONTROLLERS, CG_SUBTREE, CG_TYPE, CG_EVENTS, CG_STAT,
     CG_CPU_STAT, CG_CPU_MAX, CG_CPU_WEIGHT, CG_CPU_WEIGHT_NICE,
-    CG_MEMORY_CURRENT, CG_MEMORY_MAX, CG_MEMORY_EVENTS, CG_MEMORY_EVENTS_LOCAL,
+    CG_MEMORY_CURRENT, CG_MEMORY_STAT, CG_MEMORY_MAX, CG_MEMORY_EVENTS, CG_MEMORY_EVENTS_LOCAL,
     CG_PIDS_MAX, CG_PIDS_CURRENT, CG_PIDS_PEAK, CG_PIDS_EVENTS, CG_PIDS_LOCAL, CG_FILE_COUNT,
 };
 
@@ -26,13 +28,15 @@ enum cgroup_file {
 #define CGROUP_CTL_ALL (CGROUP_CTL_THREADED | CGROUP_CTL_MEMORY)
 
 enum cgroup_domain_type {CGROUP_DOMAIN, CGROUP_DOMAIN_THREADED, CGROUP_DOMAIN_INVALID};
+enum memcg_event {MEMCG_EVENT_MAX, MEMCG_EVENT_OOM, MEMCG_EVENT_OOM_KILL, MEMCG_EVENT_COUNT};
+#define CGROUP_MEMORY_RECLAIM_BIT (1u << 31)
 
 struct cgroup_control_metadata;
 struct fs_access_cred;
 
 /* Topology/index and VFS operations require the execution writer. All task
- * membership, counters, controller state, refs and pending bits are also
- * serialized by scheduler_lock, including updates from remote task exit. */
+ * membership, CPU and pids state are also serialized by scheduler_lock.
+ * The accounting lock protects memory counters, references and pending work. */
 struct cgroup {
     struct cgroup *parent, *children, *sibling, *index_next, *work_next;
     struct fair_group *fair;
@@ -41,10 +45,12 @@ struct cgroup {
     uint64_t cpu_quota_usec, cpu_period_usec, cpu_window_usec, cpu_period_start_usec;
     uint64_t cpu_previous_window_usec;
     uint64_t cpu_nr_periods, cpu_nr_throttled, cpu_throttled_usec, cpu_throttle_start_usec;
-    uint64_t memory_max_bytes, memory_peak_bytes, memory_reserved_bytes;
-    uint64_t memory_max_events, memory_oom_events;
-    uint64_t memory_oom_kill_events, memory_local_max_events, memory_local_oom_events;
-    uint64_t memory_local_oom_kill_events;
+    uint64_t memory_max_bytes, memory_current;
+    uint64_t memory_bytes[MEMCG_KIND_COUNT];
+    uint64_t memory_events[MEMCG_EVENT_COUNT], memory_local_events[MEMCG_EVENT_COUNT];
+    struct pressure_cursor memory_reclaim;
+    struct oom_cursor memory_oom;
+    bool memory_oom_active;
     uint32_t id, pids_epoch, cpu_epoch, memory_epoch, descendants, dying;
     uint16_t path_length, depth;
     uint32_t pending;
@@ -57,6 +63,7 @@ struct cgroup {
 };
 
 extern struct kernel_spinlock scheduler_lock;
+extern struct kernel_spinlock cgroup_account_lock;
 extern struct cgroup cgroup_root;
 extern bool cgroup_nsdelegate;
 
@@ -77,12 +84,12 @@ bool cgroup_pids_enabled(const struct cgroup *group);
 bool cgroup_cpu_enabled(const struct cgroup *group);
 /** @brief Test whether the memory controller is available at this group. */
 bool cgroup_memory_enabled(const struct cgroup *group);
+int cgroup_memory_set_limit(struct cgroup *group, uint64_t bytes, bool nonblocking, bool *applied);
 /** @brief Report the domain type implied by membership and subtree controllers.
  * @param group Borrowed group under scheduler_lock.
  * @return Domain, threaded domain, or invalid domain below a threaded domain.
  */
 enum cgroup_domain_type cgroup_domain_locked(const struct cgroup *group);
-uint64_t cgroup_memory_current_locked(const struct cgroup *group);
 void cgroup_cpu_period_sync_locked(struct cgroup *group, uint64_t now_usec);
 /** @brief Switch child controller visibility atomically with fork admission.
  * @param group Borrowed live group under scheduler_lock.

@@ -49,8 +49,22 @@ uint64_t time_uptime_us(void)
 uint64_t time_uptime_ms(void) { return 0; }
 
 #ifndef PRESSURE_WAIT_FIXTURE
+#ifdef RELIEFNT_FIXTURE_REAL_GROUPS
+extern struct kernel_spinlock cgroup_account_lock;
+static bool account_locked;
+#endif
+
 void kernel_spin_lock_irqsave(struct kernel_spinlock *lock, uint64_t *flags)
 {
+#ifdef RELIEFNT_FIXTURE_REAL_GROUPS
+    assert(!account_locked);
+    if (lock == &cgroup_account_lock) {
+        account_locked = true;
+        *flags = interrupts_enabled;
+        interrupts_enabled = false;
+        return;
+    }
+#endif
     assert(lock == &scheduler_lock);
     assert(scheduler_lock_depth == 0);
     scheduler_lock_depth = 1;
@@ -60,6 +74,15 @@ void kernel_spin_lock_irqsave(struct kernel_spinlock *lock, uint64_t *flags)
 
 void kernel_spin_unlock_irqrestore(struct kernel_spinlock *lock, uint64_t flags)
 {
+#ifdef RELIEFNT_FIXTURE_REAL_GROUPS
+    if (lock == &cgroup_account_lock) {
+        assert(account_locked);
+        account_locked = false;
+        interrupts_enabled = flags != 0;
+        return;
+    }
+    assert(!account_locked);
+#endif
     assert(lock == &scheduler_lock);
     assert(scheduler_lock_depth == 1);
     scheduler_lock_depth = 0;

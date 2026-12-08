@@ -132,7 +132,8 @@ int swap_resolve_fault(struct task *task, uint64_t address, uint64_t error)
         (address_space_user_page_flags(as, page) & RELIEFNT_PAGE_PROTNONE)) return -EACCES;
     uint64_t token = mm_swap_record_lookup(as, page);
     if (!token) return -EIO;
-    uint64_t physical = mm_alloc_page();
+    uint64_t physical = swap_slot_alloc_resident ?
+        swap_slot_alloc_resident(token, task, false) : mm_alloc_page();
     if (!physical) return -ENOMEM;
     if (!mm_phys_to_virt(physical)) { mm_free_page(physical); return -ENOMEM; }
     int ret = swap_slot_submit_read(token, physical);
@@ -160,7 +161,8 @@ int swap_restore_leaf(struct task *task, uint64_t address)
     if (paging_user_entry_kind(as, page) != PAGING_USER_ENTRY_SWAP) return 0;
     uint64_t token = mm_swap_record_lookup(as, page);
     if (!token) return -EIO;
-    uint64_t physical = mm_alloc_page();
+    uint64_t physical = swap_slot_alloc_resident ?
+        swap_slot_alloc_resident(token, task, true) : mm_alloc_page();
     if (!physical) return -ENOMEM;
     if (!mm_phys_to_virt(physical)) { mm_free_page(physical); return -ENOMEM; }
     int ret = swap_slot_submit_read(token, physical);

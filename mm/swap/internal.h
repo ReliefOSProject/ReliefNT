@@ -7,7 +7,11 @@
 
 enum swap_slot_state { SWAP_SLOT_FREE, SWAP_SLOT_RESERVED, SWAP_SLOT_WRITING,
     SWAP_SLOT_VALID, SWAP_SLOT_READING, SWAP_SLOT_DRAINING, SWAP_SLOT_BAD };
-struct swap_slot { uint32_t refs, next; uint8_t state; };
+struct swap_slot {
+    uint32_t refs, next;
+    uintptr_t charge;
+    uint8_t state;
+};
 struct swap_slot_block { struct swap_slot slots[SWAP_SLOTS_PER_BLOCK]; };
 struct swap_area {
     struct swap_area *next;

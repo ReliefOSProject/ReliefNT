@@ -3,6 +3,20 @@
 #define RELIEFNT_MEMORY_PRESSURE_H
 #include <reliefnt/types.h>
 struct task;
+struct cgroup;
+struct task_identity;
+
+enum oom_phase { OOM_PICK, OOM_COUNT, OOM_VERIFY, OOM_FINAL, OOM_SIGNAL, OOM_WAIT };
+struct oom_cursor {
+    enum oom_phase phase;
+    uint32_t next, member, membership_restarts, device_restarts;
+    struct task_identity *candidate, *best;
+    uint64_t candidate_cr3, candidate_generation, best_cr3, best_generation;
+    uint64_t count_cursor, device_pages, device_revision;
+    int64_t candidate_score, best_score;
+    uint64_t victim_epoch, membership_revision;
+    bool denied, sent, reported, wait_live, wait_new, abandon, revision_valid;
+};
 
 /* Scheduler-private reclaim state; no task or address-space ABI field changes.
  * Only scalar page-table identities survive an execution-writer transaction. */
@@ -44,6 +58,10 @@ void memory_pressure_poll(uint32_t budget_pages);
  * selection, or another terminal errno. No allocator lock spans this work.
  */
 int memory_try_reclaim(uint32_t pages, uint32_t flags);
+int memory_try_reclaim_cgroup(struct pressure_cursor *cursor, struct cgroup *group,
+                             uint64_t threshold) __attribute__((weak));
+int memory_cgroup_oom(struct oom_cursor *cursor, struct cgroup *group) __attribute__((weak));
+void memory_cgroup_oom_reset(struct oom_cursor *cursor) __attribute__((weak));
 /** @brief Reclaim or publish a timed fault wait after an admitted allocation failure.
  * @param task Current live user task, borrowed under the sole outer writer.
  * @param address Faulting user byte address for progress accounting.

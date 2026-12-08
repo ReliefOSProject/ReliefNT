@@ -172,7 +172,7 @@ static struct task_file *task_file_promote(struct task_file *source)
 {
     if (source->description) return source->description;
     if (source->references) return source;
-    struct task_file *description = kernel_malloc(sizeof(*description));
+    struct task_file *description = kernel_malloc_accounted(sizeof(*description));
     if (!description) return NULL;
     *description = *source;
     description->references = 1;
@@ -369,7 +369,7 @@ int syscall_unshare_task_files(struct task *task)
     if (!old || old->references == 1) return 0;
     int ret = task_pty_materialize_stdio(task);
     if (ret < 0) return ret;
-    struct task_fd_table_state *copy = kernel_malloc(sizeof(*copy));
+    struct task_fd_table_state *copy = kernel_malloc_accounted(sizeof(*copy));
     if (!copy) return -RELIEFOS_ENOMEM;
     *copy = *old;
     copy->references = 1;
@@ -379,7 +379,7 @@ int syscall_unshare_task_files(struct task *task)
     copy->pty_fd_count = 0;
     copy->pty_fd_capacity = 0;
     if (old->file_extra_capacity) {
-        copy->file_extra = kernel_malloc(old->file_extra_capacity * sizeof(struct task_file));
+        copy->file_extra = kernel_malloc_accounted(old->file_extra_capacity * sizeof(struct task_file));
         if (!copy->file_extra) { kernel_free(copy); return -RELIEFOS_ENOMEM; }
         for (uint32_t i = 0; i < old->file_extra_capacity; ++i) copy->file_extra[i] = old->file_extra[i];
     }
