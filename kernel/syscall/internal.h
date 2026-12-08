@@ -1109,6 +1109,13 @@ int file_can_write(const struct task_file *file);
 
 int task_device_is(const struct task_file *file, uint32_t kind);
 
+/** @brief Identify a file description for a Linux evdev endpoint. */
+static inline bool task_device_is_evdev(const struct task_file *file)
+{
+    return file && (file->flags & TASK_FILE_FLAG_DEV_NODE) &&
+           storage_dev_kind_is_evdev(file->node.first_cluster);
+}
+
 /**
  * @brief Resolve the VT that owns an evdev-opening task.
  * @param task Current task; may be null.

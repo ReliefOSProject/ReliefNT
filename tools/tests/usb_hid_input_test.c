@@ -117,15 +117,44 @@ static void simultaneous_keypad_and_navigation(void)
     usb_hid_boot_keyboard(&state,keypad_only,sizeof(keypad_only));input_process_pending();
     assert(input_evdev_read(STORAGE_DEV_KIND_KEYBOARD,&cursor,events,sizeof(events),0)==3*(int)sizeof(events[0]));
     assert(events[1].code==KEY_UP && !events[1].value);
-    input_evdev_key_state(bits,sizeof(bits));
+    input_evdev_key_state(STORAGE_DEV_KIND_KEYBOARD,bits,sizeof(bits));
     assert(!(bits[KEY_UP/8]&(1u<<(KEY_UP%8))) && (bits[72/8]&(1u<<(72%8))));
     usb_hid_boot_keyboard(&state,released,sizeof(released));input_process_pending();
     assert(input_evdev_read(STORAGE_DEV_KIND_KEYBOARD,&cursor,events,sizeof(events),0)==3*(int)sizeof(events[0]));
     assert(events[1].code==72 && !events[1].value);
 }
+
+static void mouse_motion_wheel_and_disconnect(void)
+{
+    struct usb_hid_state state = {0};
+    const uint8_t packet[] = {1, (uint8_t)-17, 23, (uint8_t)-1};
+    struct input_event events[6];
+    input_init();
+    uint64_t cursor = input_evdev_cursor_now(), absolute_cursor = cursor;
+
+    usb_hid_boot_mouse(&state, packet, sizeof(packet));
+    assert(input_evdev_read(STORAGE_DEV_KIND_MOUSE, &cursor, events, sizeof(events), 0) ==
+           sizeof(events));
+    assert(events[0].type == EV_REL && events[0].code == REL_X && events[0].value == -17);
+    assert(events[1].type == EV_REL && events[1].code == REL_Y && events[1].value == 23);
+    assert(events[2].type == EV_KEY && events[2].code == BTN_LEFT && events[2].value == 1);
+    assert(events[3].type == EV_SYN && events[3].code == SYN_REPORT);
+    assert(events[4].type == EV_REL && events[4].code == REL_WHEEL && events[4].value == -1);
+    assert(events[5].type == EV_SYN && events[5].code == SYN_REPORT);
+
+    usb_hid_boot_release(&state);
+    assert(input_evdev_read(STORAGE_DEV_KIND_MOUSE, &cursor, events, sizeof(events), 0) ==
+           2 * (int)sizeof(*events));
+    assert(events[0].type == EV_KEY && events[0].code == BTN_LEFT && events[0].value == 0);
+    assert(events[1].type == EV_SYN && events[1].code == SYN_REPORT);
+    assert(!input_evdev_available(STORAGE_DEV_KIND_MOUSE_ABSOLUTE, absolute_cursor, 0));
+    puts("PASS USB HID mouse: relative motion, wheel and button release on disconnect");
+}
+
 int main(void)
 {
     keypad_events_and_raw();navigation_events_and_raw();simultaneous_keypad_and_navigation();
     keypad_cooked_and_navigation();keypad_mediumraw();
     puts("PASS USB HID keypad through production evdev and raw/cooked terminal, preserving PS/2 navigation");
+    mouse_motion_wheel_and_disconnect();
 }

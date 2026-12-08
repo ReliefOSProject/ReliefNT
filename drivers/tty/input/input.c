@@ -3,7 +3,6 @@
  * /dev/input/event* exposes independent Linux evdev streams.
  */
 #include <reliefnt/input.h>
-#include <reliefnt/framebuffer.h>
 #include <reliefnt/lock.h>
 #include <reliefnt/pty.h>
 #include <reliefnt/storage.h>
@@ -14,7 +13,7 @@
 
 #define INPUT_QUEUE_CAP 512U
 #define INPUT_EVDEV_QUEUE_CAP 1024U
-#define INPUT_EVDEV_DEVICES 2U
+#define INPUT_EVDEV_DEVICES 3U
 #define INPUT_EVDEV_KEY_BYTES ((KEY_CNT + 7U) / 8U)
 #define INPUT_EVDEV_CURSOR_SYNC_REPORT (1ULL << 63)
 #define INPUT_EVDEV_CURSOR_SEQUENCE_MASK (~INPUT_EVDEV_CURSOR_SYNC_REPORT)
@@ -38,9 +37,11 @@ static uint32_t evdev_next_slot;
 static uint32_t evdev_record_count;
 static uint64_t evdev_last_lost_sequence[INPUT_EVDEV_DEVICES];
 static uint8_t evdev_mouse_buttons;
-static int32_t evdev_mouse_x;
-static int32_t evdev_mouse_y;
-static uint8_t evdev_key_state[INPUT_EVDEV_KEY_BYTES];
+static uint8_t vmmouse_relative_buttons;
+static uint8_t vmmouse_absolute_buttons;
+static uint16_t vmmouse_x, vmmouse_y;
+static bool vmmouse_position_valid;
+static uint8_t evdev_key_state[INPUT_EVDEV_DEVICES][INPUT_EVDEV_KEY_BYTES];
 static uint8_t evdev_present[INPUT_EVDEV_DEVICES];
 static uint32_t evdev_grab_owner[INPUT_EVDEV_DEVICES];
 static uint64_t evdev_grab_token[INPUT_EVDEV_DEVICES];
@@ -201,6 +202,7 @@ static uint32_t evdev_device_index(uint32_t device_kind)
 {
     if (device_kind == STORAGE_DEV_KIND_KEYBOARD) return 0;
     if (device_kind == STORAGE_DEV_KIND_MOUSE) return 1;
+    if (device_kind == STORAGE_DEV_KIND_MOUSE_ABSOLUTE) return 2;
     return INPUT_EVDEV_DEVICES;
 }
 
@@ -219,12 +221,12 @@ uint8_t input_num_lock_active(void)
     return __atomic_load_n(&num_lock_active, __ATOMIC_RELAXED);
 }
 
-static void evdev_set_key(uint16_t code, int32_t value)
+static void evdev_set_key(uint32_t index, uint16_t code, int32_t value)
 {
     if (code < KEY_CNT && value != 0) {
-        evdev_key_state[code / 8U] |= (uint8_t)(1U << (code % 8U));
+        evdev_key_state[index][code / 8U] |= (uint8_t)(1U << (code % 8U));
     } else if (code < KEY_CNT) {
-        evdev_key_state[code / 8U] &= (uint8_t)~(1U << (code % 8U));
+        evdev_key_state[index][code / 8U] &= (uint8_t)~(1U << (code % 8U));
     }
 }
 
@@ -262,7 +264,7 @@ static void evdev_publish(uint32_t device_kind, uint16_t type, uint16_t code,
             .value = value,
         },
     };
-    if (type == EV_KEY) evdev_set_key(code, value);
+    if (type == EV_KEY) evdev_set_key(evdev_device_index(device_kind), code, value);
     evdev_next_sequence = evdev_sequence_next(evdev_next_sequence);
     evdev_next_slot = (evdev_next_slot + 1U) % INPUT_EVDEV_QUEUE_CAP;
 }
@@ -294,19 +296,25 @@ static uint16_t evdev_keycode(uint8_t keycode)
     }
 }
 
-static uint8_t evdev_publish_mouse_buttons(uint8_t buttons)
+static const uint16_t mouse_button_codes[] = {BTN_LEFT, BTN_RIGHT, BTN_MIDDLE};
+
+static bool evdev_key_down(uint32_t index, uint16_t code)
 {
-    static const uint16_t codes[] = {BTN_LEFT, BTN_RIGHT, BTN_MIDDLE};
-    uint8_t changed = (uint8_t)(buttons ^ evdev_mouse_buttons);
-    uint8_t published = 0;
-    for (uint32_t bit = 0; bit < sizeof(codes) / sizeof(codes[0]); ++bit) {
-        if ((changed & (1U << bit)) != 0) {
-            evdev_publish(STORAGE_DEV_KIND_MOUSE, EV_KEY, codes[bit],
-                          (buttons & (1U << bit)) != 0 ? 1 : 0);
-            published = 1;
+    return (evdev_key_state[index][code / 8U] >> (code % 8U)) & 1U;
+}
+
+static bool evdev_publish_mouse_buttons(uint32_t kind, uint8_t buttons, bool snapshot)
+{
+    uint32_t index = evdev_device_index(kind);
+    bool published = false;
+    for (uint32_t bit = 0; bit < sizeof(mouse_button_codes) / sizeof(mouse_button_codes[0]); ++bit) {
+        uint16_t code = mouse_button_codes[bit];
+        bool down = (buttons & (1U << bit)) != 0;
+        if (snapshot || down != evdev_key_down(index, code)) {
+            evdev_publish(kind, EV_KEY, code, down);
+            published = true;
         }
     }
-    evdev_mouse_buttons = buttons;
     return published;
 }
 
@@ -323,13 +331,16 @@ void input_set_graphical_vt(uint32_t number)
     uint32_t previous = input_graphical_vt;
     input_graphical_vt = number;
     if (number && number != previous) {
-        evdev_publish(STORAGE_DEV_KIND_MOUSE, EV_ABS, ABS_X, evdev_mouse_x);
-        evdev_publish(STORAGE_DEV_KIND_MOUSE, EV_ABS, ABS_Y, evdev_mouse_y);
-        const uint16_t codes[] = {BTN_LEFT, BTN_RIGHT, BTN_MIDDLE};
-        for (uint32_t bit = 0; bit < 3; ++bit)
-            evdev_publish(STORAGE_DEV_KIND_MOUSE, EV_KEY, codes[bit],
-                          (evdev_mouse_buttons >> bit) & 1u);
+        evdev_publish_mouse_buttons(STORAGE_DEV_KIND_MOUSE,
+                                    evdev_mouse_buttons | vmmouse_relative_buttons, true);
         evdev_publish(STORAGE_DEV_KIND_MOUSE, EV_SYN, SYN_REPORT, 0);
+        if (vmmouse_position_valid) {
+            evdev_publish(STORAGE_DEV_KIND_MOUSE_ABSOLUTE, EV_ABS, ABS_X, vmmouse_x);
+            evdev_publish(STORAGE_DEV_KIND_MOUSE_ABSOLUTE, EV_ABS, ABS_Y, vmmouse_y);
+        }
+        evdev_publish_mouse_buttons(STORAGE_DEV_KIND_MOUSE_ABSOLUTE,
+                                    vmmouse_absolute_buttons, true);
+        evdev_publish(STORAGE_DEV_KIND_MOUSE_ABSOLUTE, EV_SYN, SYN_REPORT, 0);
         /* Reconcile modifiers released on text VTs without forwarding any
          * printable key that could be part of a password. */
         const uint16_t modifiers[] = {KEY_LEFTSHIFT, KEY_RIGHTSHIFT,
@@ -337,8 +348,7 @@ void input_set_graphical_vt(uint32_t number)
             KEY_LEFTMETA, KEY_RIGHTMETA};
         for (uint32_t i = 0; i < sizeof(modifiers) / sizeof(modifiers[0]); ++i) {
             uint16_t code = modifiers[i];
-            int down = (evdev_key_state[code / 8u] >> (code % 8u)) & 1u;
-            evdev_publish(STORAGE_DEV_KIND_KEYBOARD, EV_KEY, code, down);
+            evdev_publish(STORAGE_DEV_KIND_KEYBOARD, EV_KEY, code, evdev_key_down(0, code));
         }
         evdev_publish(STORAGE_DEV_KIND_KEYBOARD, EV_SYN, SYN_REPORT, 0);
     }
@@ -353,8 +363,10 @@ static void push_event(const struct input_raw_event *event)
         if (queue[prev].type == INPUT_EVENT_MOUSE && queue[prev].buttons == event->buttons) {
             queue[prev].x = event->x;
             queue[prev].y = event->y;
-            queue[prev].dx += event->dx;
-            queue[prev].dy += event->dy;
+            int64_t dx = (int64_t)queue[prev].dx + event->dx;
+            int64_t dy = (int64_t)queue[prev].dy + event->dy;
+            queue[prev].dx = dx > INT32_MAX ? INT32_MAX : dx < INT32_MIN ? INT32_MIN : (int32_t)dx;
+            queue[prev].dy = dy > INT32_MAX ? INT32_MAX : dy < INT32_MIN ? INT32_MIN : (int32_t)dy;
             return;
         }
     }
@@ -387,24 +399,27 @@ void input_init(void)
     evdev_mouse_buttons = 0;
     __atomic_store_n(&caps_lock_active, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&num_lock_active, 0, __ATOMIC_RELAXED);
-    evdev_mouse_x = 0;
-    evdev_mouse_y = 0;
+    vmmouse_relative_buttons = 0;
+    vmmouse_absolute_buttons = 0;
+    vmmouse_x = vmmouse_y = 0;
+    vmmouse_position_valid = false;
     evdev_next_grab_token = 1;
     for (uint32_t i = 0; i < INPUT_EVDEV_DEVICES; ++i) {
         evdev_present[i] = 1;
         evdev_grab_owner[i] = 0;
         evdev_grab_token[i] = 0;
     }
-    for (uint32_t i = 0; i < sizeof(evdev_key_state); ++i) {
-        evdev_key_state[i] = 0;
-    }
+    __builtin_memset(evdev_key_state, 0, sizeof(evdev_key_state));
     kernel_spin_unlock_irqrestore(&input_lock, flags);
 }
 
-/**
- * @brief Publish a normalized pointer packet, preserving its absolute position.
- * Relative axes remain available for existing evdev consumers.
- */
+static bool evdev_publish_relative_axes(int32_t dx, int32_t dy)
+{
+    if (dx) evdev_publish(STORAGE_DEV_KIND_MOUSE, EV_REL, REL_X, dx);
+    if (dy) evdev_publish(STORAGE_DEV_KIND_MOUSE, EV_REL, REL_Y, dy);
+    return dx || dy;
+}
+
 void input_push_mouse(int32_t x, int32_t y, int32_t dx, int32_t dy, uint8_t buttons)
 {
     uint64_t flags;
@@ -418,20 +433,13 @@ void input_push_mouse(int32_t x, int32_t y, int32_t dx, int32_t dy, uint8_t butt
     };
     kernel_spin_lock_irqsave(&input_lock, &flags);
     push_event(&event);
-    if (dx != 0) {
-        evdev_publish(STORAGE_DEV_KIND_MOUSE, EV_REL, REL_X, dx);
-    }
-    if (dy != 0) {
-        evdev_publish(STORAGE_DEV_KIND_MOUSE, EV_REL, REL_Y, dy);
-    }
-    evdev_mouse_x = x;
-    evdev_mouse_y = y;
-    evdev_publish(STORAGE_DEV_KIND_MOUSE, EV_ABS, ABS_X, x);
-    evdev_publish(STORAGE_DEV_KIND_MOUSE, EV_ABS, ABS_Y, y);
-    (void)evdev_publish_mouse_buttons(buttons);
-    evdev_publish(STORAGE_DEV_KIND_MOUSE, EV_SYN, SYN_REPORT, 0);
+    evdev_mouse_buttons = buttons;
+    bool published = evdev_publish_relative_axes(dx, dy);
+    published |= evdev_publish_mouse_buttons(STORAGE_DEV_KIND_MOUSE,
+                                            buttons | vmmouse_relative_buttons, false);
+    if (published) evdev_publish(STORAGE_DEV_KIND_MOUSE, EV_SYN, SYN_REPORT, 0);
     kernel_spin_unlock_irqrestore(&input_lock, flags);
-    kernel_poll_readiness_notify();
+    if (published) kernel_poll_readiness_notify();
 }
 
 void input_push_mouse_wheel(int32_t x, int32_t y, int32_t wheel, uint8_t buttons)
@@ -447,11 +455,13 @@ void input_push_mouse_wheel(int32_t x, int32_t y, int32_t wheel, uint8_t buttons
     };
     kernel_spin_lock_irqsave(&input_lock, &flags);
     push_event(&event);
+    evdev_mouse_buttons = buttons;
     if (wheel != 0) {
         evdev_publish(STORAGE_DEV_KIND_MOUSE, EV_REL, REL_WHEEL, wheel);
         published = 1;
     }
-    if (evdev_publish_mouse_buttons(buttons)) {
+    if (evdev_publish_mouse_buttons(STORAGE_DEV_KIND_MOUSE,
+                                    buttons | vmmouse_relative_buttons, false)) {
         published = 1;
     }
     if (published) {
@@ -460,6 +470,78 @@ void input_push_mouse_wheel(int32_t x, int32_t y, int32_t wheel, uint8_t buttons
     kernel_spin_unlock_irqrestore(&input_lock, flags);
     if (published) kernel_poll_readiness_notify();
 }
+
+/* Keep a VMware button on the device that reported its press through release. */
+static void vmmouse_update_buttons(uint8_t buttons, bool absolute)
+{
+    vmmouse_relative_buttons &= buttons;
+    vmmouse_absolute_buttons &= buttons;
+    uint8_t pressed = buttons & ~(vmmouse_relative_buttons | vmmouse_absolute_buttons);
+    if (absolute) vmmouse_absolute_buttons |= pressed;
+    else vmmouse_relative_buttons |= pressed;
+}
+
+static bool vmmouse_publish_absolute(uint16_t x, uint16_t y)
+{
+    bool changed_x = !vmmouse_position_valid || x != vmmouse_x;
+    bool changed_y = !vmmouse_position_valid || y != vmmouse_y;
+    if (changed_x) evdev_publish(STORAGE_DEV_KIND_MOUSE_ABSOLUTE, EV_ABS, ABS_X, x);
+    if (changed_y) evdev_publish(STORAGE_DEV_KIND_MOUSE_ABSOLUTE, EV_ABS, ABS_Y, y);
+    vmmouse_x = x;
+    vmmouse_y = y;
+    vmmouse_position_valid = true;
+    return changed_x || changed_y;
+}
+
+void input_push_vmmouse(const struct input_vmmouse_packet *packet)
+{
+    uint64_t flags;
+    bool absolute_changed = false, relative_changed = false;
+    kernel_spin_lock_irqsave(&input_lock, &flags);
+    push_event(&packet->motion);
+    if (packet->absolute) {
+        absolute_changed = vmmouse_publish_absolute(packet->absolute_x, packet->absolute_y);
+    } else {
+        relative_changed = evdev_publish_relative_axes(packet->motion.dx, packet->motion.dy);
+        vmmouse_position_valid = false;
+    }
+    if (packet->wheel) {
+        struct input_raw_event wheel = packet->motion;
+        wheel.type = INPUT_EVENT_MOUSE_WHEEL;
+        wheel.dx = 0;
+        wheel.dy = packet->wheel;
+        push_event(&wheel);
+        evdev_publish(STORAGE_DEV_KIND_MOUSE, EV_REL, REL_WHEEL, packet->wheel);
+        relative_changed = true;
+    }
+    vmmouse_update_buttons(packet->motion.buttons, packet->absolute);
+    absolute_changed |= evdev_publish_mouse_buttons(STORAGE_DEV_KIND_MOUSE_ABSOLUTE,
+                                                   vmmouse_absolute_buttons, false);
+    relative_changed |= evdev_publish_mouse_buttons(STORAGE_DEV_KIND_MOUSE,
+                                                   evdev_mouse_buttons | vmmouse_relative_buttons,
+                                                   false);
+    if (absolute_changed) evdev_publish(STORAGE_DEV_KIND_MOUSE_ABSOLUTE, EV_SYN, SYN_REPORT, 0);
+    if (relative_changed) evdev_publish(STORAGE_DEV_KIND_MOUSE, EV_SYN, SYN_REPORT, 0);
+    kernel_spin_unlock_irqrestore(&input_lock, flags);
+    if (absolute_changed || relative_changed) kernel_poll_readiness_notify();
+}
+EXPORT_SYMBOL(input_push_vmmouse);
+
+void input_release_vmmouse(void)
+{
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&input_lock, &flags);
+    vmmouse_relative_buttons = vmmouse_absolute_buttons = 0;
+    vmmouse_position_valid = false;
+    bool absolute_changed = evdev_publish_mouse_buttons(STORAGE_DEV_KIND_MOUSE_ABSOLUTE, 0, false);
+    bool relative_changed = evdev_publish_mouse_buttons(STORAGE_DEV_KIND_MOUSE,
+                                                        evdev_mouse_buttons, false);
+    if (absolute_changed) evdev_publish(STORAGE_DEV_KIND_MOUSE_ABSOLUTE, EV_SYN, SYN_REPORT, 0);
+    if (relative_changed) evdev_publish(STORAGE_DEV_KIND_MOUSE, EV_SYN, SYN_REPORT, 0);
+    kernel_spin_unlock_irqrestore(&input_lock, flags);
+    if (absolute_changed || relative_changed) kernel_poll_readiness_notify();
+}
+EXPORT_SYMBOL(input_release_vmmouse);
 
 void input_push_key(uint8_t keycode, uint8_t pressed)
 {
@@ -471,7 +553,7 @@ void input_push_key(uint8_t keycode, uint8_t pressed)
         .pressed = pressed,
     };
     kernel_spin_lock_irqsave(&input_lock, &flags);
-    int down = (evdev_key_state[code / 8U] >> (code % 8U)) & 1U;
+    bool down = evdev_key_down(0, code);
     if (code == KEY_CAPSLOCK && pressed && !down) {
         __atomic_store_n(&caps_lock_active, !caps_lock_active, __ATOMIC_RELAXED);
     }
@@ -768,20 +850,19 @@ void input_evdev_release(uint32_t device_kind, uint64_t grab_token)
     kernel_spin_unlock_irqrestore(&input_lock, flags);
 }
 
-void input_evdev_key_state(void *buffer, uint32_t length)
+uint32_t input_evdev_key_state(uint32_t device_kind, void *buffer, uint32_t length)
 {
+    uint32_t index = evdev_device_index(device_kind);
     uint64_t flags;
-    uint32_t copy;
-    if (!buffer || !length) return;
-    copy = length < sizeof(evdev_key_state) ? length : sizeof(evdev_key_state);
+    if (!buffer || !length) return 0;
+    uint32_t copy = length < INPUT_EVDEV_KEY_BYTES ? length : INPUT_EVDEV_KEY_BYTES;
     kernel_spin_lock_irqsave(&input_lock, &flags);
-    for (uint32_t i = 0; i < copy; ++i) {
-        ((uint8_t *)buffer)[i] = evdev_key_state[i];
-    }
+    if (index < INPUT_EVDEV_DEVICES)
+        __builtin_memcpy(buffer, evdev_key_state[index], copy);
+    else
+        __builtin_memset(buffer, 0, copy);
     kernel_spin_unlock_irqrestore(&input_lock, flags);
-    for (uint32_t i = copy; i < length; ++i) {
-        ((uint8_t *)buffer)[i] = 0;
-    }
+    return copy;
 }
 
 static void input_evdev_set_cap(uint8_t *bits, uint32_t capacity, uint32_t bit)
@@ -796,7 +877,6 @@ void input_evdev_capabilities(uint32_t device_kind, uint32_t event_type,
                               void *buffer, uint32_t length)
 {
     uint8_t bits[INPUT_EVDEV_KEY_BYTES] = {0};
-    uint64_t flags;
     uint32_t copy = length < sizeof(bits) ? length : sizeof(bits);
     if (!buffer || !length) return;
     if (event_type == 0) {
@@ -805,10 +885,10 @@ void input_evdev_capabilities(uint32_t device_kind, uint32_t event_type,
         if (device_kind == STORAGE_DEV_KIND_KEYBOARD) {
             input_evdev_set_cap(bits, sizeof(bits), EV_LED);
         }
-        if (device_kind == STORAGE_DEV_KIND_MOUSE) {
+        if (device_kind == STORAGE_DEV_KIND_MOUSE)
             input_evdev_set_cap(bits, sizeof(bits), EV_REL);
+        if (device_kind == STORAGE_DEV_KIND_MOUSE_ABSOLUTE)
             input_evdev_set_cap(bits, sizeof(bits), EV_ABS);
-        }
     } else if (event_type == EV_KEY) {
         if (device_kind == STORAGE_DEV_KIND_KEYBOARD) {
             for (uint32_t key = KEY_ESC; key <= KEY_COMPOSE; ++key) {
@@ -826,11 +906,10 @@ void input_evdev_capabilities(uint32_t device_kind, uint32_t event_type,
         input_evdev_set_cap(bits, sizeof(bits), REL_X);
         input_evdev_set_cap(bits, sizeof(bits), REL_Y);
         input_evdev_set_cap(bits, sizeof(bits), REL_WHEEL);
-    } else if (event_type == EV_ABS && device_kind == STORAGE_DEV_KIND_MOUSE) {
+    } else if (event_type == EV_ABS && device_kind == STORAGE_DEV_KIND_MOUSE_ABSOLUTE) {
         input_evdev_set_cap(bits, sizeof(bits), ABS_X);
         input_evdev_set_cap(bits, sizeof(bits), ABS_Y);
     }
-    (void)flags;
     for (uint32_t i = 0; i < copy; ++i) {
         ((uint8_t *)buffer)[i] = bits[i];
     }
@@ -839,18 +918,16 @@ void input_evdev_capabilities(uint32_t device_kind, uint32_t event_type,
     }
 }
 
-/** @brief Report a normalized pointer axis in framebuffer pixels. */
 int input_evdev_absinfo(uint32_t axis, struct input_absinfo *info)
 {
-    const struct framebuffer *fb = framebuffer_get();
     uint64_t flags;
-    uint32_t extent;
-    if (!info || (axis != ABS_X && axis != ABS_Y)) return -22;
-    extent = axis == ABS_X ? fb->width : fb->height;
-    if (!fb->available || !extent) extent = axis == ABS_X ? 1024u : 768u;
-    *info = (struct input_absinfo){.maximum = (int32_t)extent - 1};
+    if (!info || axis > ABS_MAX) return -22;
     kernel_spin_lock_irqsave(&input_lock, &flags);
-    info->value = axis == ABS_X ? evdev_mouse_x : evdev_mouse_y;
+    *info = (struct input_absinfo){0};
+    if (axis == ABS_X || axis == ABS_Y) {
+        info->value = axis == ABS_X ? vmmouse_x : vmmouse_y;
+        info->maximum = INPUT_VMMOUSE_AXIS_MAX;
+    }
     kernel_spin_unlock_irqrestore(&input_lock, flags);
     return 0;
 }

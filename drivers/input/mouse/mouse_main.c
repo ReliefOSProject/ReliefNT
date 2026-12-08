@@ -3,10 +3,15 @@
 #include <reliefnt/console.h>
 #include <reliefnt/framebuffer.h>
 #include <reliefnt/input.h>
+#include <reliefnt/moduleparam.h>
 #include <reliefnt/mouse.h>
 
 static const struct reliefos_driver_kernel_api *kernel_api;
 static struct framebuffer module_framebuffer;
+
+static bool vmmouse = true;
+module_param(vmmouse, bool, 0400);
+MODULE_PARM_DESC(vmmouse, "Use VMware absolute pointer integration when available");
 
 static const struct framebuffer *module_framebuffer_get(void)
 {
@@ -106,7 +111,7 @@ static struct vmware_call_regs vmware_call(uint32_t cmd, uint32_t arg1)
     return regs;
 }
 
-static void mouse_clamp_to_framebuffer(void)
+static void mouse_set_position(int64_t x, int64_t y)
 {
     const struct framebuffer *fb = framebuffer_get();
     int32_t max_x = fb->available ? (int32_t)fb->width - 1 : 1023;
@@ -117,53 +122,29 @@ static void mouse_clamp_to_framebuffer(void)
     if (max_y < 0) {
         max_y = 0;
     }
-    if (state.x < 0) {
-        state.x = 0;
-    }
-    if (state.y < 0) {
-        state.y = 0;
-    }
-    if (state.x > max_x) {
-        state.x = max_x;
-    }
-    if (state.y > max_y) {
-        state.y = max_y;
-    }
+    state.x = x < 0 ? 0 : x > max_x ? max_x : (int32_t)x;
+    state.y = y < 0 ? 0 : y > max_y ? max_y : (int32_t)y;
 }
 
 static void mouse_reset_position(void)
 {
     const struct framebuffer *fb = framebuffer_get();
     if (fb->available) {
-        state.x = (int32_t)(fb->width / 2);
-        state.y = (int32_t)(fb->height / 2);
+        mouse_set_position(fb->width / 2, fb->height / 2);
     } else {
-        state.x = 320;
-        state.y = 240;
+        mouse_set_position(320, 240);
     }
-    mouse_clamp_to_framebuffer();
 }
 
-static void mouse_publish(int32_t new_x, int32_t new_y, uint8_t buttons, const char *tag)
+static void mouse_publish_relative(int32_t dx, int32_t dy, uint8_t buttons)
 {
-    int32_t old_x = state.x;
-    int32_t old_y = state.y;
-    state.x = new_x;
-    state.y = new_y;
-    mouse_clamp_to_framebuffer();
+    mouse_set_position((int64_t)state.x + dx, (int64_t)state.y + dy);
     state.buttons = buttons;
-    (void)tag;
     ++events;
-    input_push_mouse(state.x, state.y, state.x - old_x, state.y - old_y, state.buttons);
+    input_push_mouse(state.x, state.y, dx, dy, state.buttons);
     if (events <= 8) {
-        console_debug("[reliefnt] %s mouse event #%u buttons=%u pos=%d,%d delta=%d,%d\n",
-                       tag,
-                       events,
-                       state.buttons,
-                       state.x,
-                       state.y,
-                       state.x - old_x,
-                       state.y - old_y);
+        console_debug("[reliefnt] ps2 mouse event #%u buttons=%u pos=%d,%d delta=%d,%d\n",
+                      events, state.buttons, state.x, state.y, dx, dy);
     }
 }
 
@@ -188,14 +169,7 @@ static void mouse_publish_wheel(int32_t wheel, const char *tag)
 
 static int32_t vmware_wheel_delta(uint32_t raw_wheel)
 {
-    int8_t wheel = (int8_t)(raw_wheel & 0xffu);
-    if (wheel > 0) {
-        return -1;
-    }
-    if (wheel < 0) {
-        return 1;
-    }
-    return 0;
+    return -(int8_t)(raw_wheel & 0xffu);
 }
 
 static int wait_input_clear(void)
@@ -374,9 +348,38 @@ static bool vmware_enable_absolute(void)
 static int32_t vmware_axis_position(uint32_t value, uint32_t extent)
 {
     if (!extent) return 0;
-    if (value > 0xffffu) value = 0xffffu;
+    if (value > INPUT_VMMOUSE_AXIS_MAX) value = INPUT_VMMOUSE_AXIS_MAX;
     /* Map the pointer hotspot, allowing the cursor image to clip at edges. */
-    return (int32_t)(((uint64_t)value * (extent - 1u)) / 0xffffu);
+    return (int32_t)(((uint64_t)value * (extent - 1u)) / INPUT_VMMOUSE_AXIS_MAX);
+}
+
+static void vmware_publish_packet(const struct vmware_call_regs *data,
+                                  uint32_t width, uint32_t height)
+{
+    struct input_vmmouse_packet packet = {
+        .motion = {.type = INPUT_EVENT_MOUSE, .buttons = vmware_buttons(data->eax)},
+        .wheel = vmware_wheel_delta(data->edx),
+        .absolute = !(data->eax & VMMOUSE_RELATIVE_PACKET),
+    };
+    if (packet.absolute) {
+        int32_t old_x = state.x, old_y = state.y;
+        packet.absolute_x = data->ebx > INPUT_VMMOUSE_AXIS_MAX ? INPUT_VMMOUSE_AXIS_MAX : data->ebx;
+        packet.absolute_y = data->ecx > INPUT_VMMOUSE_AXIS_MAX ? INPUT_VMMOUSE_AXIS_MAX : data->ecx;
+        mouse_set_position(vmware_axis_position(packet.absolute_x, width),
+                           vmware_axis_position(packet.absolute_y, height));
+        packet.motion.dx = state.x - old_x;
+        packet.motion.dy = state.y - old_y;
+    } else {
+        int32_t y = (int32_t)data->ecx;
+        packet.motion.dx = (int32_t)data->ebx;
+        packet.motion.dy = y == INT32_MIN ? INT32_MAX : -y;
+        mouse_set_position((int64_t)state.x + packet.motion.dx, (int64_t)state.y + packet.motion.dy);
+    }
+    packet.motion.x = state.x;
+    packet.motion.y = state.y;
+    state.buttons = packet.motion.buttons;
+    events += 1U + (packet.wheel != 0);
+    input_push_vmmouse(&packet);
 }
 
 static void vmware_drain_events(void)
@@ -396,23 +399,7 @@ static void vmware_drain_events(void)
         }
 
         struct vmware_call_regs data_regs = vmware_call(VMWARE_CMD_ABSPOINTER_DATA, 4);
-        uint32_t status = data_regs.eax;
-        uint8_t buttons = vmware_buttons(status);
-        int32_t wheel = vmware_wheel_delta(data_regs.edx);
-
-        if (status & VMMOUSE_RELATIVE_PACKET) {
-            mouse_publish(state.x + (int32_t)data_regs.ebx,
-                          state.y - (int32_t)data_regs.ecx,
-                          buttons,
-                          "vmware-rel");
-            mouse_publish_wheel(wheel, "vmware-rel");
-            continue;
-        }
-
-        int32_t new_x = vmware_axis_position(data_regs.ebx, width);
-        int32_t new_y = vmware_axis_position(data_regs.ecx, height);
-        mouse_publish(new_x, new_y, buttons, "vmware-abs");
-        mouse_publish_wheel(wheel, "vmware-abs");
+        vmware_publish_packet(&data_regs, width, height);
     }
 }
 
@@ -465,7 +452,7 @@ static void mouse_hardware_init(void)
     int enable_ok = mouse_write_ack(0xf4);
     state.present = defaults_ok && enable_ok;
     vmware_backdoor = vmware_detect();
-    if (vmware_backdoor) {
+    if (vmmouse && vmware_backdoor) {
         vmware_absolute = vmware_enable_absolute();
     }
     (void)scale_ok;
@@ -516,9 +503,10 @@ static void mouse_hardware_poll(void)
         }
         packet_index = 0;
 
-        int dx = (int8_t)packet[1];
-        int dy = (int8_t)packet[2];
-        mouse_publish(state.x + dx, state.y - dy, packet[0] & 0x07, "ps2");
+        /* PS/2 carries each movement sign in the first packet byte. */
+        int dx = packet[1] ? packet[1] - ((packet[0] & 0x10) << 4) : 0;
+        int dy = packet[2] ? packet[2] - ((packet[0] & 0x20) << 3) : 0;
+        mouse_publish_relative(dx, -dy, packet[0] & 0x07);
         if (packet_size == 4) {
             int8_t wheel = (int8_t)(packet[3] & 0x0f);
             if (wheel & 0x08) {
@@ -605,7 +593,10 @@ static void mouse_driver_fini(void)
     if (kernel_api) {
         (void)mouse_write_ack(0xf5);
     }
-    vmware_disable_absolute();
+    if (vmware_absolute) {
+        vmware_disable_absolute();
+        input_release_vmmouse();
+    }
     state.present = false;
 }
 

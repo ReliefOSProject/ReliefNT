@@ -54,6 +54,7 @@ static const struct storage_dev_entry storage_dev_entries[] = {
 static const struct storage_dev_entry storage_dev_input_entries[] = {
     {"event0",    STORAGE_DEV_KIND_KEYBOARD, RELIEFOS_FS_TYPE_DEVICE, 0},
     {"event1",    STORAGE_DEV_KIND_MOUSE,    RELIEFOS_FS_TYPE_DEVICE, 0},
+    {"event2",    STORAGE_DEV_KIND_MOUSE_ABSOLUTE, RELIEFOS_FS_TYPE_DEVICE, 0},
     {"keyboard",  STORAGE_DEV_KIND_KEYBOARD, RELIEFOS_FS_TYPE_DEVICE, 0},
     {"mouse0",    STORAGE_DEV_KIND_MOUSE,    RELIEFOS_FS_TYPE_DEVICE, 0},
     {"mouse",     STORAGE_DEV_KIND_MOUSE,    RELIEFOS_FS_TYPE_DEVICE, 0},

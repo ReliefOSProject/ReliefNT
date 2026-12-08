@@ -24,9 +24,7 @@ static uint64_t epoll_event_generation(const struct task_file *file, uint32_t *p
         const struct task_timerfd *timer = (const void *)(uintptr_t)file->aux;
         return timer->event_generation;
     }
-    if (file && (file->flags & TASK_FILE_FLAG_DEV_NODE) &&
-        (file->node.first_cluster == STORAGE_DEV_KIND_MOUSE ||
-         file->node.first_cluster == STORAGE_DEV_KIND_KEYBOARD))
+    if (task_device_is_evdev(file))
         return input_evdev_event_generation_vt(file->node.first_cluster,
                                                file->aux2, file->input_vt);
     if (file && (file->flags & TASK_FILE_FLAG_DEV_NODE) &&

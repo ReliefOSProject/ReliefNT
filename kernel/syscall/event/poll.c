@@ -142,8 +142,7 @@ static int64_t syscall_poll_impl_core(struct task *task, struct pollfd *fds,
                     if (file_can_write(file) && serial_tx_writable())
                         revents |= events & (POLLOUT | POLLWRNORM);
                 }
-            } else if (task_device_is(file, STORAGE_DEV_KIND_KEYBOARD) ||
-                       task_device_is(file, STORAGE_DEV_KIND_MOUSE)) {
+            } else if (task_device_is_evdev(file)) {
                 task_evdev_bind_vt(task, file);
                 if ((events & POLLIN) &&
                     input_evdev_available_vt(file->node.first_cluster, file->aux,
@@ -160,8 +159,7 @@ static int64_t syscall_poll_impl_core(struct task *task, struct pollfd *fds,
                 revents |= POLLIN;
             }
             if ((events & POLLOUT) && file_can_write(file) &&
-                !task_device_is(file, STORAGE_DEV_KIND_KEYBOARD) &&
-                !task_device_is(file, STORAGE_DEV_KIND_MOUSE) &&
+                !task_device_is_evdev(file) &&
                 !task_device_is(file, STORAGE_DEV_KIND_TTY) &&
                 !task_device_is(file, STORAGE_DEV_KIND_CONSOLE) &&
                 !task_device_is(file, STORAGE_DEV_KIND_AUDIO) &&

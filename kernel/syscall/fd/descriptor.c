@@ -113,10 +113,7 @@ int clear_task_file_result(struct task_file *file)
         sched_task_pidfd_put((struct task_identity *)(uintptr_t)file->aux);
     if (file->kind == TASK_FILE_KIND_FS_CONTEXT && file->aux && syscall_fs_context_release)
         syscall_fs_context_release((void *)(uintptr_t)file->aux);
-    if ((file->flags & TASK_FILE_FLAG_DEV_NODE) &&
-        (file->node.first_cluster == STORAGE_DEV_KIND_KEYBOARD ||
-         file->node.first_cluster == STORAGE_DEV_KIND_MOUSE) &&
-        file->aux2 != 0) {
+    if (task_device_is_evdev(file) && file->aux2 != 0) {
         input_evdev_release(file->node.first_cluster, file->aux2);
     }
     if(file->mount_write_access)vfs_path_write_put(&file->path_ref);

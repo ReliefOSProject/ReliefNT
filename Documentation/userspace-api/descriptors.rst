@@ -90,6 +90,13 @@ PTY 主端支持 Linux 的 ``TIOCPKT`` 和 ``TIOCGPKT``，参数为指向 ``int`
 evdev 与 epoll
 ==============
 
+``/dev/input/event1`` 上报相对鼠标位移 ``REL_X``、``REL_Y`` 及滚轮
+``REL_WHEEL``。移动量保留硬件报文中的值，包括光标已经到达屏幕边缘时。
+``/dev/input/event2`` 接收 VMware 绝对定位的 ``ABS_X``、``ABS_Y``，
+轴范围固定为 0 至 65535。两个设备各自维护 ``EVIOCGKEY`` 查询状态。
+VMware 在按键期间切换坐标模式时，在上报按下的设备上释放该键。
+没有 VMware 绝对输入时，绝对设备不会产生坐标事件。
+
 ``EPOLLET`` 的输入就绪判断包含提供者事件进度。evdev 读取者排空队列后，
 下一批事件即使在再次调用 epoll 之前到达，也会产生新的 ``EPOLLIN``；无需
 先由 epoll 观察一次空队列。未读取且没有新输入时不重复生成边沿，

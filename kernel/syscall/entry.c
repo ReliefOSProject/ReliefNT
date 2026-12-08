@@ -105,8 +105,7 @@ static int syscall_eagain_is_nonblocking_device(struct task *task,
         }
         if (file->kind == TASK_FILE_KIND_SIGNALFD || file->kind == TASK_FILE_KIND_INOTIFY) return 1;
         if ((file->flags & TASK_FILE_FLAG_DEV_NODE) &&
-            (task_device_is(file, STORAGE_DEV_KIND_KEYBOARD) ||
-             task_device_is(file, STORAGE_DEV_KIND_MOUSE) ||
+            (task_device_is_evdev(file) ||
              task_device_is(file, STORAGE_DEV_KIND_CONSOLE) ||
              task_device_is(file, STORAGE_DEV_KIND_KMSG) ||
              task_device_is(file, STORAGE_DEV_KIND_RANDOM) ||

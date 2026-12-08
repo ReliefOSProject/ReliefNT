@@ -103,8 +103,7 @@ int task_device_read(struct task *task, struct task_file *file,
     if (task_device_is(file, STORAGE_DEV_KIND_TTY)) {
         return (int)pty_read_input(task->pty_id, (char *)buffer, length);
     }
-    if (task_device_is(file, STORAGE_DEV_KIND_KEYBOARD) ||
-        task_device_is(file, STORAGE_DEV_KIND_MOUSE)) {
+    if (task_device_is_evdev(file)) {
         task_evdev_bind_vt(task, file);
         int ret = input_evdev_read_vt(file->node.first_cluster, &file->aux,
                                       buffer, length, file->aux2, file->input_vt);
@@ -169,8 +168,7 @@ int task_device_write(struct task *task, struct task_file *file,
         if (!buffer) return -RELIEFOS_EFAULT;
         return (int)pty_write_output(task->pty_id, (const char *)buffer, length);
     }
-    if (task_device_is(file, STORAGE_DEV_KIND_KEYBOARD) ||
-        task_device_is(file, STORAGE_DEV_KIND_MOUSE)) {
+    if (task_device_is_evdev(file)) {
         return input_evdev_write(file->node.first_cluster, buffer, length);
     }
     if (task_device_is(file, STORAGE_DEV_KIND_CONSOLE)) {

@@ -9,11 +9,6 @@ void pty_console_key_event(uint8_t keycode, uint8_t pressed)
 { (void)keycode; (void)pressed; ++console_key_calls; }
 
 uint64_t time_uptime_us(void) { return 0; }
-const struct framebuffer *framebuffer_get(void)
-{
-    static const struct framebuffer fb = {.available = 1, .width = 1280, .height = 800};
-    return &fb;
-}
 void kernel_spin_lock_irqsave(struct kernel_spinlock *lock, uint64_t *flags)
 {
     (void)lock;
@@ -92,37 +87,92 @@ static void test_keyboard_led_protocol(void)
 }
 
 
-static void test_absolute_frames_resynchronize(void)
+static bool has_capability(uint32_t kind, uint32_t type, uint16_t code)
 {
-    struct input_event ev;
-    uint64_t cursor;
-    int saw_x = 0, saw_y = 0, saw_syn = 0;
+    uint8_t bits[(KEY_CNT + 7U) / 8U];
+    input_evdev_capabilities(kind, type, bits, sizeof(bits));
+    return (bits[code / 8U] >> (code % 8U)) & 1U;
+}
+
+static bool has_button(uint32_t kind, uint16_t code)
+{
+    uint8_t bits[(KEY_CNT + 7U) / 8U];
+    input_evdev_key_state(kind, bits, sizeof(bits));
+    return (bits[code / 8U] >> (code % 8U)) & 1U;
+}
+
+static void expect_event(const struct input_event *event, uint16_t type,
+                         uint16_t code, int32_t value)
+{
+    assert(event->type == type && event->code == code && event->value == value);
+}
+
+static void test_pointer_streams(void)
+{
+    const uint32_t relative = STORAGE_DEV_KIND_MOUSE, absolute = STORAGE_DEV_KIND_MOUSE_ABSOLUTE;
+    struct input_event events[8];
     input_init();
-    input_push_mouse(100, 200, 100, 200, 0);
-    /* A reader that misses this frame (a wrapped ring under a VMware-rate
-     * burst) must still resynchronize on the next one: the surviving frame
-     * carries the authoritative absolute position, which is the contract
-     * xorg.conf's IgnoreAbsoluteAxes "false" relies on. A delta-only view of
-     * this frame is (800,500) and can never recover the lost (100,200)
-     * frame. */
-    cursor = input_evdev_cursor_now();
-    input_push_mouse(900, 700, 800, 500, 0);
-    while (input_evdev_read(STORAGE_DEV_KIND_MOUSE, &cursor, &ev, sizeof(ev), 0) ==
-           (int)sizeof(ev)) {
-        if (ev.type == EV_ABS && ev.code == ABS_X) {
-            assert(ev.value == 900);
-            saw_x = 1;
-        }
-        if (ev.type == EV_ABS && ev.code == ABS_Y) {
-            assert(ev.value == 700);
-            saw_y = 1;
-        }
-        if (ev.type == EV_SYN && ev.code == SYN_REPORT) {
-            saw_syn = 1;
-        }
-    }
-    assert(saw_x && saw_y && saw_syn);
-    puts("Absolute resync passed: a lost motion frame heals from the next EV_ABS");
+    assert(has_capability(relative, 0, EV_REL) && !has_capability(relative, 0, EV_ABS));
+    assert(has_capability(absolute, 0, EV_ABS) && !has_capability(absolute, 0, EV_REL));
+    assert(has_capability(relative, EV_REL, REL_WHEEL) && !has_capability(absolute, EV_REL, REL_WHEEL));
+    assert(!has_capability(relative, EV_ABS, ABS_X) && has_capability(absolute, EV_ABS, ABS_X));
+    uint64_t relative_cursor = input_evdev_cursor_now(), absolute_cursor = relative_cursor;
+
+    /* The boot console may be at an edge while Xorg has recentered. */
+    input_push_mouse(0, 799, -7, 15, 0);
+    assert(input_evdev_read(relative, &relative_cursor, events, sizeof(events), 0) ==
+           3 * (int)sizeof(*events));
+    expect_event(&events[0], EV_REL, REL_X, -7);
+    expect_event(&events[1], EV_REL, REL_Y, 15);
+    expect_event(&events[2], EV_SYN, SYN_REPORT, 0);
+    assert(!input_evdev_available(absolute, absolute_cursor, 0));
+
+    struct input_vmmouse_packet packet = {
+        .motion = {.type = INPUT_EVENT_MOUSE, .x = 900, .y = 700, .dx = 900, .buttons = 1},
+        .absolute_x = 50000, .absolute_y = 42000, .wheel = 1, .absolute = true,
+    };
+    input_push_vmmouse(&packet);
+    assert(input_evdev_read(absolute, &absolute_cursor, events, sizeof(events), 0) ==
+           4 * (int)sizeof(*events));
+    expect_event(&events[0], EV_ABS, ABS_X, 50000);
+    expect_event(&events[1], EV_ABS, ABS_Y, 42000);
+    expect_event(&events[2], EV_KEY, BTN_LEFT, 1);
+    expect_event(&events[3], EV_SYN, SYN_REPORT, 0);
+    assert(input_evdev_read(relative, &relative_cursor, events, sizeof(events), 0) ==
+           2 * (int)sizeof(*events));
+    expect_event(&events[0], EV_REL, REL_WHEEL, 1);
+    expect_event(&events[1], EV_SYN, SYN_REPORT, 0);
+    assert(has_button(absolute, BTN_LEFT) && !has_button(relative, BTN_LEFT));
+    struct input_absinfo axis;
+    assert(input_evdev_absinfo(ABS_Y, &axis) == 0);
+    assert(axis.minimum == 0 && axis.maximum == 65535 && axis.value == 42000);
+
+    /* VMware changes mode while a button is held. Release it on the
+     * original device and deliver the relative delta only once. */
+    packet.absolute = false;
+    packet.motion.dx = -12;
+    packet.motion.buttons = 0;
+    packet.wheel = 0;
+    input_push_vmmouse(&packet);
+    assert(input_evdev_read(relative, &relative_cursor, events, sizeof(events), 0) ==
+           2 * (int)sizeof(*events));
+    expect_event(&events[0], EV_REL, REL_X, -12);
+    assert(input_evdev_read(absolute, &absolute_cursor, events, sizeof(events), 0) ==
+           2 * (int)sizeof(*events));
+    expect_event(&events[0], EV_KEY, BTN_LEFT, 0);
+    assert(!has_button(absolute, BTN_LEFT) && !has_button(relative, BTN_LEFT));
+
+    input_set_graphical_vt(1);
+    assert(input_evdev_read(absolute, &absolute_cursor, events, sizeof(events), 0) ==
+           4 * (int)sizeof(*events));
+    for (unsigned i = 0; i < 4; ++i) assert(events[i].type != EV_ABS);
+    packet.absolute = true;
+    packet.motion.buttons = 1;
+    input_push_vmmouse(&packet);
+    input_push_mouse(0, 0, 0, 0, 1);
+    input_release_vmmouse();
+    assert(!has_button(absolute, BTN_LEFT) && has_button(relative, BTN_LEFT));
+    puts("PASS evdev pointer streams: raw relative motion, VMware axes, wheel, buttons and VT restore");
 }
 
 void input_routing_fixture_checks(void)
@@ -134,5 +184,5 @@ void input_routing_fixture_checks(void)
     assert(console_key_calls == 1);
     test_keyboard_led_protocol();
     test_evdev_damaged_records();
-    test_absolute_frames_resynchronize();
+    test_pointer_streams();
 }

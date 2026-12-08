@@ -401,6 +401,14 @@ int storage_disk_block_get(uint32_t disk_id,struct block_device_ref *out);
 #define STORAGE_DEV_KIND_DRI_DIR      33u
 #define STORAGE_DEV_KIND_DRM_CARD0    34u
 #define STORAGE_DEV_KIND_DRM_RENDERD128 35u
+#define STORAGE_DEV_KIND_MOUSE_ABSOLUTE 36u
+
+/** @brief Identify a synthetic Linux evdev device by its devfs kind. */
+static inline bool storage_dev_kind_is_evdev(uint32_t kind)
+{
+    return kind == STORAGE_DEV_KIND_KEYBOARD || kind == STORAGE_DEV_KIND_MOUSE ||
+           kind == STORAGE_DEV_KIND_MOUSE_ABSOLUTE;
+}
 
 struct boot_info;
 
