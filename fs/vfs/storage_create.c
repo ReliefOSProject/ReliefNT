@@ -129,3 +129,40 @@ int storage_backend_create_device(void *context,const struct storage_node *paren
 {
     return storage_backend_create_member(context,parent,name,type,value,NULL,device,umask,out,pin);
 }
+
+/** @brief Create a native zero-link file and retain its orphan cleanup owner.
+ * @param context Borrowed pinned filesystem instance. @param parent Actual directory.
+ * @param value Final requested owner/mode. @param umask Creation mask.
+ * @param out Required inode result. @param pin Receives one owned cleanup pin.
+ * @return Zero or negative validation/readonly/provider/allocation errno.
+ * The native provider creates the inode and obtains its core pin as one
+ * operation. No directory entry is synthesized or published.
+ */
+int storage_backend_create_tmpfile(void *context,const struct storage_node *parent,
+                                      const struct reliefos_permissions *value,uint32_t umask,
+                                      struct storage_node *out,void **pin)
+{
+    if(pin)*pin=NULL;
+    struct storage_volume *volume=context;
+    if(!volume || !parent || !value || !out || !pin || parent->volume_id!=volume->volume_id)return -EINVAL;
+    if(parent->type!=RELIEFOS_FS_TYPE_DIR)return -ENOTDIR;
+    if(volume->mount_flags&MS_RDONLY || (volume->fs_ops && (volume->fs_ops->flags&STORAGE_FS_READONLY)))return -EROFS;
+    const struct storage_filesystem_ops *ops=volume->fs_ops;
+    if(!ops || !ops->create_tmpfile)return -EOPNOTSUPP;
+    struct storage_node directory=*parent;
+    int rc=storage_inode_refresh(&directory);if(rc)return rc;
+    struct reliefos_permissions metadata=*value;
+    if(!ops->set_acl)metadata.mode&=~umask;
+    struct storage_volume *previous=NULL;rc=storage_select_node_volume(&directory,&previous);if(rc)return rc;
+    storage_begin_mutation();
+    struct storage_inode_ref *reference=NULL;
+    rc=ops->create_tmpfile(volume,&directory,&metadata,umask,out,&reference);
+    if(!rc && (!reference || out->type!=RELIEFOS_FS_TYPE_FILE || out->volume_id!=volume->volume_id))rc=-EIO;
+    if(!rc) {
+        *pin=reference;
+        storage_cache_invalidate();
+    } else if(reference) {
+        (void)storage_inode_put(reference);
+    }
+    storage_restore_volume(previous);return rc;
+}

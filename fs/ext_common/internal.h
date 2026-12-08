@@ -206,10 +206,14 @@ int storage_ext4_dir_insert(struct storage_volume *,uint64_t,const char *,uint64
 int storage_ext4_dir_remove(struct storage_volume *,uint64_t,const char *,uint64_t *);
 int storage_ext4_create(struct storage_volume *,uint64_t,const char *,uint16_t,uint32_t,uint32_t,const char *,uint64_t *);
 int storage_ext4_create_node(struct storage_volume *,uint64_t,const char *,uint16_t,uint32_t,uint32_t,const char *,uint32_t,uint32_t,struct storage_node *);
+int storage_ext4_create_tmpfile(struct storage_volume *,uint64_t,uint16_t,uint32_t,uint32_t,uint32_t,
+                                struct storage_node *);
 int storage_ext4_link(struct storage_volume *,uint64_t,const char *,uint64_t);
+int storage_ext4_link_tmpfile(struct storage_volume *,uint64_t,const char *,uint64_t);
 int storage_ext4_unlink(struct storage_volume *,uint64_t,const char *,bool);
 int storage_ext4_rename(struct storage_volume *,uint64_t,const char *,uint64_t,const char *);
 int storage_ext4_orphan_add(struct storage_volume *,uint64_t,struct ext4_inode_view *);
+int storage_ext4_orphan_del(struct storage_volume *,uint64_t,struct ext4_inode_view *);
 /** @brief Remove one directory member and report completed terminal cleanup.
  * @param v Borrowed volume. @param parent Parent inode. @param name Member name.
  * @param directory Require a directory. @param held Keep an unlinked pinned inode.

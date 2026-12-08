@@ -71,6 +71,34 @@ static int open_inode_path(struct task *task,const struct vfs_path *path,uint32_
     return fd;
 }
 
+/** @brief Create and open one Linux O_TMPFILE inode in a retained directory.
+ * @param ns Caller namespace. @param task Descriptor-table/credential owner.
+ * @param dirfd Relative directory descriptor or AT_FDCWD. @param pathname Directory path.
+ * @param flags Validated native open flags. @param mode Requested file mode.
+ * @param lookup_policy Additional restrictions on traversal.
+ * @return Descriptor or negative errno. No visible member is created; path,
+ * inode and provider ownership roll back through their normal final-close path.
+ */
+static int64_t open_tmpfile_object(struct vfs_namespace *ns,struct task *task,int32_t dirfd,
+                                   uint64_t pathname,uint32_t flags,uint32_t mode,
+                                   unsigned lookup_policy)
+{
+    struct vfs_lookup_result directory={0};
+    unsigned lookup=lookup_policy | (flags&LINUX_O_NOFOLLOW ? 0 : VFS_LOOKUP_FOLLOW);
+    int rc=resolve_user_object_at_flags(ns,task,dirfd,pathname,false,false,lookup,&directory);
+    if(rc)return rc;
+    if(vfs_path_node(&directory.path)->type!=RELIEFOS_FS_TYPE_DIR)rc=-RELIEFOS_ENOTDIR;
+    struct reliefos_permissions value;
+    if(!rc)rc=syscall_creation_mode(task,&directory.path,LINUX_S_IFREG,mode,&value);
+    struct vfs_path file_path={0};
+    if(!rc)rc=vfs_path_create_tmpfile(&directory.path,&value,*sched_task_umask(task),
+                                      !(flags&LINUX_O_EXCL),&file_path);
+    if(!rc)rc=open_inode_path(task,&file_path,
+        (flags&~(LINUX_O_EXCL|LINUX_O_TRUNC|LINUX_O_NOCTTY))|LINUX_O_LARGEFILE,"");
+    if(rc>=0)inotify_open_published(task,(int)rc);
+    vfs_path_put(&file_path);vfs_path_put(&directory.path);return rc;
+}
+
 /** @brief Open one user pathname through retained task/mount/inode objects.
  * @param ns Borrowed shared namespace under execution ownership.
  * @param task Current task and descriptor table, required.
@@ -102,12 +130,13 @@ int64_t syscall_open_object_resolve(struct vfs_namespace *ns,struct task *task,i
         LINUX_O_LARGEFILE|LINUX_O_DIRECTORY|LINUX_O_NOFOLLOW|LINUX_O_NOATIME|
         LINUX_O_CLOEXEC|LINUX_O_SYNC|LINUX_O_PATH|LINUX_O_TMPFILE;
     if(flags&LINUX_O_PATH)flags&=LINUX_O_PATH|LINUX_O_DIRECTORY|LINUX_O_NOFOLLOW|LINUX_O_CLOEXEC;
-    else {
-        if(flags&(LINUX_O_TMPFILE&~LINUX_O_DIRECTORY))return -RELIEFOS_EOPNOTSUPP;
-        if((flags&(LINUX_O_CREAT|LINUX_O_DIRECTORY))==(LINUX_O_CREAT|LINUX_O_DIRECTORY))return -RELIEFOS_EINVAL;
-    }
+    bool tmpfile=(flags&(LINUX_O_TMPFILE&~LINUX_O_DIRECTORY))!=0;
+    if(tmpfile && (!(flags&LINUX_O_DIRECTORY) ||
+                   (flags&LINUX_O_ACCMODE)==LINUX_O_RDONLY))return -RELIEFOS_EINVAL;
+    if((flags&(LINUX_O_CREAT|LINUX_O_DIRECTORY))==(LINUX_O_CREAT|LINUX_O_DIRECTORY))return -RELIEFOS_EINVAL;
     flags=(flags&~(uint32_t)(LINUX_O_PATH|TASK_FILE_FLAG_PATH))|
         (flags&LINUX_O_PATH ? TASK_FILE_FLAG_PATH : 0);
+    if(tmpfile)return open_tmpfile_object(ns,task,dirfd,pathname,flags,mode,lookup_policy);
     bool exclusive=(flags&(LINUX_O_CREAT|LINUX_O_EXCL))==(LINUX_O_CREAT|LINUX_O_EXCL);
     unsigned lookup=lookup_policy |
         (flags&LINUX_O_NOFOLLOW || exclusive ? 0 : VFS_LOOKUP_FOLLOW);

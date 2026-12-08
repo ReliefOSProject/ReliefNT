@@ -27,6 +27,7 @@ struct vfs_dentry {
     void *backend_pin;
     uint64_t references;
     bool disconnected,notify_deleted,notify_recheck;
+    bool tmpfile_linkable;
     char *name;
 };
 struct vfs_mount {

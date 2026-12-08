@@ -240,6 +240,22 @@ int tmpfs_create_anonymous(struct tmpfs_super *fs, uint32_t uid, uint32_t gid,
     return 0;
 }
 
+int tmpfs_create_tmpfile(struct tmpfs_super *fs,uint32_t mode,
+                           const struct reliefos_permissions *value,struct storage_node *out)
+{
+    if(!fs || !value || !out || (mode&LINUX_S_IFMT)!=LINUX_S_IFREG)return -22;
+    if(fs->flags&MS_RDONLY)return -30;
+    struct tmpfs_inode *inode;
+    int ret=tmpfs_alloc_inode(fs,LINUX_S_IFREG|(mode&07777),&inode);
+    if(ret)return ret;
+    inode->stat.st_nlink=0;
+    inode->stat.st_uid=value->uid;
+    inode->stat.st_gid=value->gid;
+    inode->refs=1;
+    tmpfs_node(fs,inode,out);
+    return 0;
+}
+
 /** @brief Parsed tmpfs policy prepared before mutating any live instance. */
 struct tmpfs_options {
     uint64_t max_pages, max_inodes;
@@ -1046,6 +1062,29 @@ int tmpfs_link_child(struct tmpfs_super *fs,uint32_t ino,uint32_t parent_ino,con
     ++n->stat.st_nlink;
     tmpfs_attach(parent, e);
     tmpfs_changed(n, false);
+    return 0;
+}
+
+int tmpfs_link_tmpfile_child(struct tmpfs_super *fs,uint32_t ino,uint32_t parent_ino,const char *name)
+{
+    if(!fs)return -22;
+    if(fs->flags&MS_RDONLY)return -30;
+    int ret=tmpfs_validate_name(name);
+    if(ret)return ret;
+    struct tmpfs_inode *parent;
+    ret=tmpfs_mutation_parent(fs,parent_ino,name,&parent);
+    if(ret)return ret;
+    struct tmpfs_inode *inode=tmpfs_inode(fs,ino);
+    if(!inode || inode->stat.st_nlink)return -2;
+    if((inode->stat.st_mode&LINUX_S_IFMT)!=LINUX_S_IFREG)return -1;
+    if(*tmpfs_find(parent,name))return -17;
+    if(inode->stat.st_nlink>=UINT32_MAX)return -31;
+    struct tmpfs_entry *entry=tmpfs_entry_new(parent,name,inode);
+    if(!entry)return -12;
+    inode->stat.st_nlink=1;
+    tmpfs_attach(parent,entry);
+    tmpfs_changed(parent,true);
+    tmpfs_changed(inode,false);
     return 0;
 }
 int tmpfs_link(struct tmpfs_super *fs,const char *old_path,const char *new_path)

@@ -21,9 +21,9 @@ int64_t syscall_openat2(uint64_t dirfd, uint64_t pathname,
     const uint64_t supported_flags = LINUX_O_RDONLY | LINUX_O_WRONLY | LINUX_O_RDWR |
         LINUX_O_CREAT | LINUX_O_EXCL | LINUX_O_NOCTTY | LINUX_O_TRUNC |
         LINUX_O_APPEND | LINUX_O_NONBLOCK | LINUX_O_CLOEXEC | LINUX_O_DIRECTORY |
-        LINUX_O_NOFOLLOW | LINUX_O_DSYNC | LINUX_O_SYNC |
+        LINUX_O_NOFOLLOW | LINUX_O_TMPFILE | LINUX_O_DSYNC | LINUX_O_SYNC |
         LINUX_O_LARGEFILE | LINUX_O_NOATIME | LINUX_O_PATH;
-    const uint64_t valid_flags = supported_flags | LINUX_O_ASYNC | LINUX_O_DIRECT | LINUX_O_TMPFILE;
+    const uint64_t valid_flags = supported_flags | LINUX_O_ASYNC | LINUX_O_DIRECT;
     const uint64_t valid_resolve = RESOLVE_NO_XDEV | RESOLVE_NO_MAGICLINKS |
         RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH | RESOLVE_IN_ROOT | RESOLVE_CACHED;
     if (size < sizeof(how)) return -RELIEFOS_EINVAL;

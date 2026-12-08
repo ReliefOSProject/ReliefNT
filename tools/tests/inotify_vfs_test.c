@@ -78,6 +78,14 @@ static int create(void *ctx,const struct storage_node *parent,const char *name,u
     if(!rc && pin)rc=retain(ctx,out,pin);
     return rc;
 }
+static int create_tmpfile(void *ctx,const struct storage_node *parent,const struct reliefos_permissions *p,
+                          uint32_t umask,struct storage_node *out,void **pin)
+{
+    (void)parent;
+    int rc=tmpfs_create_tmpfile(ctx,LINUX_S_IFREG|((p->mode&07777)&~umask),p,out);
+    if(!rc)*pin=(void *)(uintptr_t)out->first_cluster;
+    return rc;
+}
 static int remove_node(void *ctx,const struct vfs_path *path,bool directory)
 { return tmpfs_unlink_child(ctx,path->dentry->parent->node.first_cluster,path->dentry->name,directory); }
 static bool rename_error_after_commit,write_error_after_commit;
@@ -91,6 +99,8 @@ static int rename_node(void *ctx,const struct vfs_path *source,const struct vfs_
 }
 static int link_node(void *ctx,const struct storage_node *source,const struct storage_node *parent,const char *name)
 { return tmpfs_link_child(ctx,source->first_cluster,parent->first_cluster,name); }
+static int link_tmpfile_node(void *ctx,const struct storage_node *source,const struct storage_node *parent,const char *name)
+{ return tmpfs_link_tmpfile_child(ctx,source->first_cluster,parent->first_cluster,name); }
 static int write_node(void *ctx,struct storage_node *node,uint64_t off,const void *data,uint32_t len,uint32_t *done)
 {
     int rc=tmpfs_write(ctx,node->first_cluster,off,data,len,done);
@@ -112,6 +122,7 @@ static int finish(void *ctx)
 static const struct vfs_backend_ops ops={.lookup=lookup,.retain=retain,.release=release,
     .same_node=same_node,.finish=finish,.permissions=permissions,.getattr=getattr,.create_node=create,
     .remove_node=remove_node,.rename_node=rename_node,.link_node=link_node,
+    .create_tmpfile=create_tmpfile,.link_tmpfile_node=link_tmpfile_node,
     .write=write_node,.truncate=truncate_node,.fallocate=fallocate_node,.utimens=utimens_node};
 
 static struct fsnotify_instance *new_watch(const struct vfs_path *path,uint32_t mask,int *wd)
@@ -178,12 +189,33 @@ int main(void)
     struct tmpfs_super *fs=NULL;struct vfs_mount *mount=new_mount(&fs);
     struct vfs_namespace ns={0};assert(!vfs_namespace_init(&ns,mount));vfs_mount_put(mount);
     struct vfs_path root={0};assert(!vfs_namespace_root(&ns,&root));
+    struct reliefos_permissions tmpfile_mode={0640,12,34};
+    struct vfs_path tmpfile={0},published={0},tmpfile_alias={0};
+    assert(!vfs_path_create_tmpfile(&root,&tmpfile_mode,0,true,&tmpfile));
+    uint32_t tmpfile_ino=vfs_path_node(&tmpfile)->first_cluster;
+    struct linux_stat_abi tmpfile_stat;assert(!vfs_path_stat(&tmpfile,&tmpfile_stat));
+    assert(!tmpfile_stat.st_nlink && (tmpfile_stat.st_mode&LINUX_S_IFMT)==LINUX_S_IFREG &&
+        (tmpfile_stat.st_mode&07777)==0640 && tmpfile_stat.st_uid==12 && tmpfile_stat.st_gid==34);
+    struct vfs_path missing={0};assert(vfs_path_lookup_child(&root,"not-published",&missing)==-ENOENT);
+    uint32_t written=0;assert(!vfs_path_write(&tmpfile,0,"tmpfile",7,&written) && written==7);
+    assert(!vfs_path_link(&ns,&tmpfile,&root,"published"));
+    assert(!vfs_path_stat(&tmpfile,&tmpfile_stat) && tmpfile_stat.st_nlink==1);
+    assert(!vfs_path_link(&ns,&tmpfile,&root,"alias"));
+    assert(!vfs_path_stat(&tmpfile,&tmpfile_stat) && tmpfile_stat.st_nlink==2);
+    assert(!vfs_path_lookup_child(&root,"published",&published));
+    assert(!vfs_path_lookup_child(&root,"alias",&tmpfile_alias));
+    assert(vfs_path_same_inode(&tmpfile,&published) && vfs_path_same_inode(&published,&tmpfile_alias));
+    assert(!vfs_path_remove(&ns,&published,false) && !vfs_path_remove(&ns,&tmpfile_alias,false));
+    assert(!vfs_path_stat(&tmpfile,&tmpfile_stat) && !tmpfile_stat.st_nlink);
+    assert(vfs_path_link(&ns,&tmpfile,&root,"relinked")==-ENOENT);
+    vfs_path_put(&published);vfs_path_put(&tmpfile_alias);vfs_path_put(&tmpfile);
+    assert(tmpfs_stat(fs,tmpfile_ino,&tmpfile_stat)==-ENOENT);
     int dwd,fwd;struct fsnotify_instance *dirs=new_watch(&root,IN_ALL_EVENTS|IN_EXCL_UNLINK,&dwd);
     struct reliefos_permissions mode={0644,0,0};struct vfs_path alpha={0};
     assert(!vfs_path_create_node(&root,"alpha",LINUX_S_IFREG,&mode,NULL,&alpha));
     take(dirs,dwd,IN_CREATE,"alpha");empty(dirs);
     struct fsnotify_instance *files=new_watch(&alpha,IN_ALL_EVENTS,&fwd);
-    uint32_t written=0;assert(!vfs_path_write(&alpha,0,"x",1,&written) && written==1);
+    assert(!vfs_path_write(&alpha,0,"x",1,&written) && written==1);
     take(dirs,dwd,IN_MODIFY,"alpha");take(files,fwd,IN_MODIFY,NULL);
     fail_allocations=true;
     assert(!vfs_path_write(&alpha,0,"q",1,&written) && written==1);

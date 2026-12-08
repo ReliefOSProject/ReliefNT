@@ -335,3 +335,45 @@ int vfs_path_create_masked(const struct vfs_path *parent,const char *name,uint32
     bool special=type==LINUX_S_IFCHR || type==LINUX_S_IFBLK;
     return vfs_create_member(parent,name,type,value,target,device,special,umask&0777u,out);
 }
+
+int vfs_path_create_tmpfile(const struct vfs_path *parent,const struct reliefos_permissions *value,
+                               uint32_t umask,bool linkable,struct vfs_path *out)
+{
+    if(!out)return -EINVAL;*out=(struct vfs_path){0};
+    if(!vfs_path_valid(parent) || !value)return -EINVAL;
+    if(parent->dentry->disconnected)return -ENOENT;
+    if(parent->dentry->node.type!=RELIEFOS_FS_TYPE_DIR)return -ENOTDIR;
+    if(vfs_path_mount_flags(parent)&MS_RDONLY)return -EROFS;
+    if(!parent->mount->ops->create_tmpfile)return -EOPNOTSUPP;
+
+    struct vfs_dentry *dentry=kernel_malloc(sizeof(*dentry));
+    if(!dentry)return -ENOMEM;
+    /* A disconnected diagnostic name is used by /proc/PID/fd readlink. */
+    char *name=kernel_malloc(sizeof("#4294967295"));
+    if(!name){kernel_free(dentry);return -ENOMEM;}
+    *dentry=(struct vfs_dentry){.parent=parent->dentry,.disconnected=true,
+        .tmpfile_linkable=linkable,.name=name};
+    struct storage_node node={0};void *pin=NULL;
+    int rc=parent->mount->ops->create_tmpfile(parent->mount->context,&parent->dentry->node,
+                                               value,umask,&node,&pin);
+    if(rc || !pin || node.type!=RELIEFOS_FS_TYPE_FILE) {
+        if(pin)parent->mount->ops->release(parent->mount->context,&node,pin);
+        kernel_free(name);
+        kernel_free(dentry);
+        return rc ? rc : -EIO;
+    }
+    char digits[10];
+    unsigned count=0;
+    uint32_t ino=node.first_cluster;
+    do {
+        digits[count++]=(char)('0'+ino%10);
+        ino/=10;
+    } while(ino);
+    name[0]='#';
+    for(unsigned i=0;i<count;++i)name[i+1]=digits[count-i-1];
+    name[count+1]=0;
+    dentry->node=node;dentry->backend_pin=pin;++parent->dentry->references;
+    if(vfs_notify_dentry_created)vfs_notify_dentry_created(parent->mount,dentry);
+    struct vfs_path anonymous={parent->mount,dentry};vfs_path_get(&anonymous,out);
+    return 0;
+}

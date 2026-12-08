@@ -575,6 +575,35 @@ int storage_ext4_create_node(struct storage_volume *v,uint64_t parent,const char
                                uint32_t uid,uint32_t gid,const char *target,uint32_t device,
                                uint32_t umask,struct storage_node *out)
 {return !out ? -RELIEFOS_EINVAL : ed_create(v,parent,name,mode,uid,gid,target,device,umask,NULL,out);}
+
+int storage_ext4_create_tmpfile(struct storage_volume *v,uint64_t parent,uint16_t mode,
+                                uint32_t uid,uint32_t gid,uint32_t umask,struct storage_node *out)
+{
+    if(!v || !out || (mode&EXT2_S_IFMT)!=EXT2_S_IFREG)return -RELIEFOS_EINVAL;
+    struct storage_ext4_handle h;
+    int ret=storage_ext4_journal_start(v,EXT4_JOURNAL_CREDITS,&h);if(ret<0)return ret;
+    struct ext4_inode_view directory,inode={0};uint64_t ino=0;
+    ret=ed_get_inode(v,parent,&directory);
+    if(!ret && !directory.links_count)ret=-RELIEFOS_ENOENT;
+    if(!ret)ret=storage_ext4_alloc_inode(v,false,&ino);
+    if(!ret) {
+        inode.mode=mode;inode.uid=uid;inode.gid=gid;inode.links_count=0;
+        ed_touch(&inode);inode.atime=inode.ctime;
+        static uint32_t generation;
+        inode.generation=++generation+inode.ctime;
+        if(v->ext4.inode_size>=160)inode.extra_isize=32;
+        if(v->ext4.super_view.feature_incompat&EXT4_FEATURE_INCOMPAT_EXTENTS) {
+            inode.flags=EXT4_EXTENTS_FL;ext4_put_le16(inode.i_block_raw,0xf30a);
+            ext4_put_le16(inode.i_block_raw+4,4);
+        }
+        ret=storage_ext4_init_acl(v,parent,&directory,ino,&inode,umask);
+        if(!ret)ret=storage_ext4_orphan_add(v,ino,&inode);
+    }
+    ret=ed_stop(&h,ret);
+    if(ret<0)return ret;
+    storage_ext4_node_from_inode(v,ino,&inode,out);
+    return 0;
+}
 int storage_ext4_link(struct storage_volume *v,uint64_t parent,const char *name,uint64_t ino)
 {
     struct storage_ext4_handle h; int ret=storage_ext4_journal_start(v,EXT4_JOURNAL_CREDITS,&h); if (ret<0) return ret;
@@ -583,6 +612,32 @@ int storage_ext4_link(struct storage_volume *v,uint64_t parent,const char *name,
     if (!ret && in.links_count==65535) ret=-31;
     if (!ret) ret=ed_insert_impl(v,parent,name,ino,ed_type(in.mode));
     if (!ret) { in.links_count++; ed_touch(&in); ret=storage_ext4_write_inode(v,ino,&in); }
+    return ed_stop(&h,ret);
+}
+
+int storage_ext4_link_tmpfile(struct storage_volume *v,uint64_t parent,const char *name,uint64_t ino)
+{
+    int ret=ed_name(name,true);if(ret<0)return ret;
+    struct storage_ext4_handle h;
+    ret=storage_ext4_journal_start(v,EXT4_JOURNAL_CREDITS,&h);if(ret<0)return ret;
+    struct ext4_inode_view directory,inode;
+    uint64_t existing=0;
+    ret=ed_get_inode(v,parent,&directory);
+    if(!ret && !directory.links_count)ret=-RELIEFOS_ENOENT;
+    if(!ret) {
+        ret=storage_ext4_dir_lookup(v,parent,name,&existing,NULL);
+        if(!ret)ret=-RELIEFOS_EEXIST;
+        else if(ret==-RELIEFOS_ENOENT)ret=0;
+    }
+    if(!ret)ret=storage_ext4_read_inode(v,ino,&inode);
+    if(!ret && (!inode.mode || inode.links_count || (inode.mode&EXT2_S_IFMT)==EXT2_S_IFDIR))
+        ret=-RELIEFOS_ENOENT;
+    if(!ret)ret=storage_ext4_orphan_del(v,ino,&inode);
+    if(!ret)ret=ed_insert_impl(v,parent,name,ino,ed_type(inode.mode));
+    if(!ret) {
+        inode.links_count=1;ed_touch(&inode);
+        ret=storage_ext4_write_inode(v,ino,&inode);
+    }
     return ed_stop(&h,ret);
 }
 static int ed_empty(struct storage_volume *v,uint64_t ino)

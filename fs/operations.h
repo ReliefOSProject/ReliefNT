@@ -70,11 +70,16 @@ struct storage_filesystem_ops {
     int (*create_device)(struct storage_volume *volume,const struct storage_node *parent,const char *name,uint32_t mode,
                          const struct reliefos_permissions *value,uint32_t device,uint32_t umask,
                          struct storage_node *out);
+    int (*create_tmpfile)(struct storage_volume *volume,const struct storage_node *parent,
+                          const struct reliefos_permissions *value,uint32_t umask,
+                          struct storage_node *out,struct storage_inode_ref **pin);
     int (*remove)(struct storage_volume *volume,const struct storage_node *parent,const char *name,
                      const struct storage_node *node,bool directory);
     int (*rename)(struct storage_volume *volume,const struct storage_rename_args *args);
     int (*link)(struct storage_volume *volume,const struct storage_node *source,
                    const struct storage_node *parent,const char *name);
+    int (*link_tmpfile)(struct storage_volume *volume,const struct storage_node *source,
+                        const struct storage_node *parent,const char *name);
     int (*fallocate)(struct storage_volume *volume,struct storage_node *node,uint32_t mode,uint64_t offset,uint64_t length);
     int (*sync)(struct storage_volume *volume);
     /* Optional deadline-driven writeback; native execution and exact volume

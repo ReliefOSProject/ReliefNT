@@ -327,7 +327,7 @@ int storage_ext4_orphan_add(struct storage_volume *v,uint64_t ino,struct ext4_in
     ret=storage_ext4_write_inode(v,ino,in); if (ret<0) return ret;
     return ext4_ops_orphan_head(v,&head,true);
 }
-static int ext4_ops_orphan_del(struct storage_volume *v,uint64_t ino,struct ext4_inode_view *in)
+int storage_ext4_orphan_del(struct storage_volume *v,uint64_t ino,struct ext4_inode_view *in)
 {
     uint64_t head; int ret=ext4_ops_orphan_head(v,&head,false); if (ret<0) return ret;
     if (head==ino) { head=in->dtime; ret=ext4_ops_orphan_head(v,&head,true); }
@@ -374,7 +374,7 @@ static int ext4_ops_truncate(struct storage_volume *v,uint64_t ino,uint64_t size
     ret=storage_ext4_journal_start(v,EXT4_JOURNAL_CREDITS,&h); if (ret<0) return ret;
     ret=storage_ext4_read_inode(v,ino,&in);
     if (!ret && destroy) ret=storage_ext4_drop_xattrs(v,ino,&in);
-    if (!ret && (in.links_count || destroy)) ret=ext4_ops_orphan_del(v,ino,&in);
+    if (!ret && (in.links_count || destroy)) ret=storage_ext4_orphan_del(v,ino,&in);
     /* The orphan removal and inode-bitmap release must share a transaction:
      * a crash between them must not strand an unreachable allocated inode. */
     if (!ret && destroy) ret=storage_ext4_free_inode(v,ino,(in.mode&EXT2_S_IFMT)==EXT2_S_IFDIR);

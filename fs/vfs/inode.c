@@ -109,6 +109,12 @@ bool storage_inode_unlinked(const struct storage_node *node)
     if(*link)*link=ref->next;kernel_free(ref);return false;
 }
 
+void storage_inode_linked(const struct storage_node *node)
+{
+    struct storage_inode_ref *ref=storage_inode_for_node(node);
+    if(ref && ref->references)ref->unlinked=false;
+}
+
 /** @brief Discard unused cluster inode cache records before volume reuse.
  * @param volume Backend slot, under execution ownership.
  * @return Zero or EBUSY if a held/failed-retirement inode prevents reuse.

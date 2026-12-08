@@ -80,6 +80,9 @@ int storage_backend_store_child(struct storage_volume *volume,const struct stora
 int storage_backend_create_node(void *context,const struct storage_node *parent,const char *name,uint32_t type,
                                    const struct reliefos_permissions *value,const char *target,uint32_t umask,
                                    struct storage_node *out,void **pin);
+int storage_backend_create_tmpfile(void *context,const struct storage_node *parent,
+                                      const struct reliefos_permissions *value,uint32_t umask,
+                                      struct storage_node *out,void **pin);
 /** @brief Create an authorized device inode with the normal publication rollback.
  * @param context Borrowed native instance. @param parent Actual directory.
  * @param name Validated component. @param type S_IFCHR or S_IFBLK.
@@ -150,6 +153,8 @@ int storage_backend_rename_node(void *context,const struct vfs_path *source,cons
  */
 int storage_backend_link_node(void *context,const struct storage_node *source,
                                  const struct storage_node *parent,const char *name);
+int storage_backend_link_tmpfile_node(void *context,const struct storage_node *source,
+                                         const struct storage_node *parent,const char *name);
 /* All codec buffers, inode pins, writer leases and storage capacity are
  * reserved before rename. Commit performs only fixed-size native I/O; finish
  * is mandatory after success, failure or a native rename that did not commit. */

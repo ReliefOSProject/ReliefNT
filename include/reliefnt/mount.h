@@ -183,6 +183,11 @@ struct vfs_backend_ops {
     int (*create_device)(void *context,const struct storage_node *parent,const char *name,uint32_t type,
                          const struct reliefos_permissions *value,uint32_t device,uint32_t umask,
                          struct storage_node *out,void **pin);
+    /* Create a regular inode with no directory link and return one owned
+     * backend pin. The pin carries responsibility for final orphan cleanup. */
+    int (*create_tmpfile)(void *context,const struct storage_node *parent,
+                          const struct reliefos_permissions *value,uint32_t umask,
+                          struct storage_node *out,void **pin);
     int (*getattr)(void *context,const struct vfs_path *path,struct linux_stat_abi *out);
     int (*statfs)(void *context,const struct storage_node *node,struct linux_statfs_abi *out);
     int (*write)(void *context,struct storage_node *node,uint64_t offset,
@@ -206,6 +211,8 @@ struct vfs_backend_ops {
                        const char *name,const struct vfs_path *target,bool *committed);
     int (*link_node)(void *context,const struct storage_node *source,
                      const struct storage_node *parent,const char *name);
+    int (*link_tmpfile_node)(void *context,const struct storage_node *source,
+                             const struct storage_node *parent,const char *name);
     /* A zero capacity obtains the required byte count. */
     int (*getxattr)(void *context,const struct storage_node *node,const char *name,
                     void *value,uint32_t capacity,uint32_t *length);
@@ -1027,6 +1034,18 @@ int vfs_path_create_node(const struct vfs_path *parent,const char *name,uint32_t
  */
 int vfs_path_create_device(const struct vfs_path *parent,const char *name,uint32_t type,
                               const struct reliefos_permissions *value,uint32_t device,struct vfs_path *out);
+/** @brief Create and retain a regular inode without publishing a directory name.
+ * @param parent Held actual directory and filesystem attachment.
+ * @param value Final permission bits and owner/group after credential checks.
+ * @param umask Creation mask for filesystems without inherited ACLs.
+ * @param linkable Permit the first hard link unless O_EXCL was requested.
+ * @param out Empty output receiving the retained anonymous path.
+ * @return Zero or negative readonly, unsupported, allocation or provider errno.
+ * The backend owns the inode until final path/OFD release.
+ */
+int vfs_path_create_tmpfile(const struct vfs_path *parent,
+                               const struct reliefos_permissions *value,uint32_t umask,
+                               bool linkable,struct vfs_path *out);
 /** @brief Create an authorized member with its umask and parent ACL policy.
  * @param parent Held actual directory. @param name Literal child component.
  * @param type Linux inode type. @param value Requested mode and authorized IDs.
@@ -1068,7 +1087,8 @@ int vfs_path_rename(struct vfs_namespace *ns,const struct vfs_path *source,
  * @param parent Held destination directory in the same mounted filesystem.
  * @param name Single non-special destination component.
  * @return Zero or negative errno; directory/readonly/mount/existing-name and
- * zero-link checks precede creation. Filesystem metadata and inode identity
+ * zero-link checks precede creation. A linkable tmpfile is admitted exactly
+ * once with zero links. Filesystem metadata and inode identity
  * are shared, no dentry allocation follows creation. Caller applies DAC;
  * no graph/module lock spans provider callbacks.
  */

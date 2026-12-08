@@ -99,9 +99,8 @@ int64_t syscall_rename_object(struct vfs_namespace *ns,struct task *task,int32_t
  * @param flags AT_SYMLINK_FOLLOW/AT_EMPTY_PATH; all other bits are invalid.
  * @return Zero or negative errno. Empty-source linking requires the documented
  * Linux CAP_DAC_READ_SEARCH capability; ordinary sources do not need read DAC.
- * Directories and zero-link inodes cannot be relinked. No name replay, creation
+ * Allows a first link to a linkable O_TMPFILE inode. No name replay, creation
  * metadata duplication, post-publication allocation or lock across I/O occurs.
- * Linking an FD via AT_EMPTY_PATH requires initial user namespace CAP_DAC_READ_SEARCH.
  */
 int64_t syscall_link_object(struct vfs_namespace *ns,struct task *task,int32_t oldfd,uint64_t oldname,
                                int32_t newfd,uint64_t newname,uint32_t flags)

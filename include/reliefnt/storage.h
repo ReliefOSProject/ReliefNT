@@ -148,6 +148,15 @@ int storage_mount_fat_options(struct vfs_mount *mount,const char *options);
 int storage_inode_get(const struct storage_node *node, struct storage_inode_ref **out);
 void storage_inode_retain(struct storage_inode_ref *reference);
 int storage_inode_put(struct storage_inode_ref *reference);
+/** @brief Mark an inode as eligible for final unlinked-inode cleanup.
+ * @param node Borrowed exact inode identity. @return True when a retained
+ * inode reference exists and was marked. Execution ownership required.
+ */
+bool storage_inode_unlinked(const struct storage_node *node);
+/** @brief Clear the temporary-unlinked state after an O_TMPFILE inode is linked.
+ * @param node Borrowed exact inode identity. Execution ownership required.
+ */
+void storage_inode_linked(const struct storage_node *node);
 int storage_inode_refresh(struct storage_node *node);
 /** @brief Acquire one writable-file lease on a held regular inode.
  * @param reference Caller-owned inode pin, required; not transferred.

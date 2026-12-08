@@ -355,6 +355,45 @@ static int ext_native_create_device(struct storage_volume *volume,const struct s
     return rc;
 }
 
+/** @brief Create and retain a native ext orphan inode for O_TMPFILE.
+ * @param volume Borrowed selected instance. @param parent Actual directory.
+ * @param value Final owner and permission bits. @param umask Creation mask.
+ * @param out Receives the zero-link regular inode. @param pin Owned cleanup pin.
+ * @return Zero or native/resource errno. Failed post-creation setup attempts
+ * to retire the orphan before returning, without publishing a directory name.
+ */
+static int ext_native_create_tmpfile(struct storage_volume *volume,const struct storage_node *parent,
+                                     const struct reliefos_permissions *value,uint32_t umask,
+                                     struct storage_node *out,struct storage_inode_ref **pin)
+{
+    *pin=NULL;
+    struct ext4_inode_view directory;
+    int rc=storage_ext4_check_node(volume,parent,&directory);
+    if(!rc && (directory.mode&LINUX_S_IFMT)!=LINUX_S_IFDIR)rc=-ENOTDIR;
+    if(!rc && !directory.links_count)rc=-ENOENT;
+    bool created=false;
+    if(!rc) {
+        rc=storage_ext4_create_tmpfile(volume,parent->first_cluster,
+            (uint16_t)(LINUX_S_IFREG|(value->mode&07777)),value->uid,value->gid,umask,out);
+        created=!rc;
+    }
+    struct storage_inode_ref *reference=NULL;
+    if(!rc)rc=storage_inode_get(out,&reference);
+    if(!rc && !storage_inode_unlinked(out))rc=-EIO;
+    if(rc) {
+        if(reference)(void)storage_inode_put(reference);
+        if(created) {
+            int cleanup=storage_ext4_destroy_inode(volume,out->first_cluster);
+            if(!cleanup)page_cache_forget_node(out);
+            else console_error("[ext4] O_TMPFILE cleanup failed volume=%u inode=%u ret=%d\n",
+                               out->volume_id,out->first_cluster,cleanup);
+        }
+        return rc;
+    }
+    *pin=reference;
+    return 0;
+}
+
 /** @brief Read an exposed extended attribute from the exact held ext inode.
  * @param volume Selected volume. @param node Retained inode identity.
  * @param name Linux attribute name. @param value Writable output if capacity is nonzero.
@@ -452,6 +491,12 @@ static int ext_native_link(struct storage_volume *volume,const struct storage_no
                                   const struct storage_node *parent,const char *name)
 {
     return storage_ext4_link(volume,parent->first_cluster,name,source->first_cluster);
+}
+/** @brief Atomically remove an ext orphan from the orphan chain and link it. */
+static int ext_native_link_tmpfile(struct storage_volume *volume,const struct storage_node *source,
+                                   const struct storage_node *parent,const char *name)
+{
+    return storage_ext4_link_tmpfile(volume,parent->first_cluster,name,source->first_cluster);
 }
 /** @brief Evict native raw aliases before a physical sector write is submitted.
  * @param writer Optional borrowed volume. @param device Optional borrowed physical
@@ -579,9 +624,11 @@ const struct storage_filesystem_ops storage_ext_ops={
     .invalidate_write=ext_native_invalidate_write,
     .create=ext_native_create,
     .create_device=ext_native_create_device,
+    .create_tmpfile=ext_native_create_tmpfile,
     .remove=ext_native_remove,
     .rename=ext_native_rename,
     .link=ext_native_link,
+    .link_tmpfile=ext_native_link_tmpfile,
     .hold_inode=ext_native_hold_inode,
     .put_inode=ext_native_put_inode,
     .write=ext_native_write,

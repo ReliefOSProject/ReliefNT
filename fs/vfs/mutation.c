@@ -82,19 +82,26 @@ int vfs_path_rename(struct vfs_namespace *ns,const struct vfs_path *source,
 int vfs_path_link(struct vfs_namespace *ns,const struct vfs_path *source,
                      const struct vfs_path *parent,const char *name)
 {
-    if(!ns || !vfs_path_valid(source) || !vfs_path_valid(parent))return -EINVAL;
+    if(!ns || !name || !vfs_path_valid(source) || !vfs_path_valid(parent))return -EINVAL;
     if(source->dentry->node.type==RELIEFOS_FS_TYPE_DIR)return -EPERM;
+    if(parent->dentry->node.type!=RELIEFOS_FS_TYPE_DIR)return -ENOTDIR;
+    if(parent->dentry->disconnected)return -ENOENT;
     if(source->mount!=parent->mount || !vfs_path_walkable(ns,source))return -EXDEV;
     if(vfs_path_mount_flags(source)&MS_RDONLY)return -EROFS;
     struct vfs_path existing={0};int rc=vfs_path_lookup_child(parent,name,&existing);
     if(!rc){vfs_path_put(&existing);return -EEXIST;}
     if(rc!=-ENOENT)return rc;
-    if(!source->mount->ops->link_node)return -EOPNOTSUPP;
     struct linux_stat_abi attributes;
     rc=vfs_path_stat(source,&attributes);
-    if(!rc && !attributes.st_nlink)rc=-ENOENT;
-    if(!rc)rc=source->mount->ops->link_node(source->mount->context,&source->dentry->node,&parent->dentry->node,name);
+    if(rc)return rc;
+    if(!attributes.st_nlink && !source->dentry->tmpfile_linkable)return -ENOENT;
+    int (*link_node)(void *,const struct storage_node *,const struct storage_node *,const char *)=
+        attributes.st_nlink ? source->mount->ops->link_node : source->mount->ops->link_tmpfile_node;
+    if(!link_node)return -EOPNOTSUPP;
+    rc=link_node(source->mount->context,
+        &source->dentry->node,&parent->dentry->node,name);
     if(!rc) {
+        source->dentry->tmpfile_linkable=false;
         if(vfs_notify_inode)vfs_notify_inode(source,IN_ATTRIB);
         if(vfs_notify_child)vfs_notify_child(parent,IN_CREATE,0,name,false);
     }
