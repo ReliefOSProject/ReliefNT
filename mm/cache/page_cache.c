@@ -27,6 +27,7 @@ struct page_cache_entry {
     uint8_t size_authoritative;
     uint8_t dirty;
     uint8_t writeback;
+    bool key_size_uniform;
     uint32_t refs;
     uint32_t valid_bytes;
     uint64_t phys;
@@ -189,15 +190,32 @@ static struct cache_tree_link *tree_link(struct page_cache_entry *entry, bool ph
  */
 static int tree_height(struct page_cache_entry *entry, bool physical)
 { return entry ? tree_link(entry,physical)->height : 0; }
-/** @brief Recompute an AVL node's height from its children under cache_lock.
+/** @brief Record whether a key subtree shares one authoritative EOF.
+ * @param entry Nonnull subtree root under cache_lock.
+ * Only whole pages qualify. A later write can extend the valid byte count
+ * of a partial page, which still needs to be checked on the next refresh.
+ */
+static void update_key_size_uniform(struct page_cache_entry *entry)
+{
+    const struct page_cache_entry *left = entry->key_tree.left;
+    const struct page_cache_entry *right = entry->key_tree.right;
+    entry->key_size_uniform = entry->size_authoritative &&
+        entry->node.size >= entry->offset &&
+        entry->node.size - entry->offset >= PAGE_CACHE_PAGE_SIZE &&
+        (!left || (left->key_size_uniform && left->node.size == entry->node.size)) &&
+        (!right || (right->key_size_uniform && right->node.size == entry->node.size));
+}
+
+/** @brief Recompute AVL metadata from the node's children under cache_lock.
  * @param entry Nonnull borrowed node. @param physical Index selector.
- * Updates only this index's height; does not allocate or move entry ownership.
+ * Updates height and, for the key index, the shared EOF summary.
  */
 static void tree_height_update(struct page_cache_entry *entry, bool physical)
 {
     struct cache_tree_link *link=tree_link(entry,physical);
     int left=tree_height(link->left,physical), right=tree_height(link->right,physical);
     link->height=1+(left>right ? left : right);
+    if (!physical) update_key_size_uniform(entry);
 }
 /** @brief Rotate an AVL subtree left while cache_lock protects its links.
  * @param root Nonnull borrowed root with a right child. @param physical Index selector.
@@ -1361,6 +1379,35 @@ void page_cache_zero_range(const struct storage_node *node, uint64_t offset, uin
     }
 }
 
+/** @brief Refresh the cached pages of one inode in an identity-index subtree.
+ * @param entry Subtree root under cache_lock, nullable.
+ * @param node Stable inode key.
+ * @param new_size Committed file size.
+ * @param shrink In/out flag for a shrink detected against any cached size.
+ */
+static void resize_inode_pages(struct page_cache_entry *entry,
+                               const struct storage_node *node,
+                               uint64_t new_size, bool *shrink)
+{
+    if (!entry) return;
+    CACHE_PROBE(1);
+    /* A stat before each mmap fault can revisit an already refreshed subtree. */
+    if (entry->key_size_uniform && entry->node.size == new_size) return;
+    int order = compare_key(node, 0, &entry->node, 0);
+    if (order <= 0)
+        resize_inode_pages(entry->key_tree.left, node, new_size, shrink);
+    if (order == 0) {
+        if (entry->node.size > new_size) *shrink = true;
+        entry->node.size = new_size;
+        entry->size_authoritative = 1;
+        uint32_t valid = page_valid_bytes(new_size, entry->offset);
+        if (entry->valid_bytes > valid) entry->valid_bytes = valid;
+    }
+    if (order >= 0)
+        resize_inode_pages(entry->key_tree.right, node, new_size, shrink);
+    update_key_size_uniform(entry);
+}
+
 /** @brief Publish an authoritative file size to all resident pages.
  * @param node Stable inode key. @param old_size Prior committed file size.
  * @param new_size New committed file size. @return None.
@@ -1374,24 +1421,7 @@ void page_cache_resize_node(const struct storage_node *node,uint64_t old_size,ui
     if (!node) return;
     bool shrink=new_size<old_size;
     uint64_t flags; kernel_spin_lock_irqsave(&cache_lock,&flags);
-    for (uint32_t pass=0;pass<2;++pass) {
-        struct page_cache_overflow *chunk=pass ? overflow : NULL;
-        if (pass && !chunk) continue;
-        do {
-            struct page_cache_entry *array=pass ? chunk->entries : entries;
-            uint32_t count=pass ? PAGE_CACHE_OVERFLOW_ENTRIES : PAGE_CACHE_MAX;
-            for (uint32_t i=0;i<count;++i) {
-                struct page_cache_entry *entry=&array[i];
-                if (!entry->used || entry->retired || !page_cache_same_inode(&entry->node,node)) continue;
-                if (entry->node.size>new_size) shrink=true;
-                entry->node.size=new_size; entry->size_authoritative=1;
-                uint32_t valid=page_valid_bytes(new_size,entry->offset);
-                if (entry->valid_bytes>valid) entry->valid_bytes=valid;
-            }
-            if (!pass) break;
-            chunk=chunk->next;
-        } while (chunk);
-    }
+    resize_inode_pages(key_root, node, new_size, &shrink);
     kernel_spin_unlock_irqrestore(&cache_lock,flags);
     if (shrink && new_size<UINT64_MAX)
         page_cache_zero_range(node,new_size,UINT64_MAX-new_size);

@@ -68,11 +68,21 @@ int main(void)
     mismatch = key; mismatch.inode_generation = 0;
     expect_inode(&mismatch, 0);
 
+    /* Refresh both pages of a sparse inode, including its overflow slot. */
+    struct request request = {.offset = 4096};
+    assert(!page_cache_load(&key, request.offset, loader, &request, &request.phys));
+    before = index_visits;
+    page_cache_resize_node(&key, key.size, key.size);
+    assert(index_visits > before && index_visits - before <= 32);
+    assert(!*(unsigned char *)(uintptr_t)request.phys);
+    assert(!*(unsigned char *)(uintptr_t)frames[COUNT - 1]);
+    assert(*(unsigned char *)(uintptr_t)frames[COUNT - 2] == (COUNT - 1) % 251);
+    page_cache_release(request.phys);
+
     /* Retired pinned overflow frames remain physically owned but invisible. */
     page_cache_forget_node(&key);
     expect_inode(&key, 0);
     assert(page_cache_owns(frames[COUNT - 1]));
-    struct request request = {.offset = 4096};
     assert(!page_cache_load(&key, request.offset, loader, &request, &request.phys));
     expect_inode(&key, 1);
     page_cache_release(frames[COUNT - 1]);
@@ -92,6 +102,25 @@ int main(void)
     expect_inode(&mismatch, 0);
     page_cache_forget_node(&key);
     expect_inode(&key, 0);
+    page_cache_release(request.phys);
+
+    /* Repeated stat calls must skip pages already refreshed to the same EOF. */
+    enum { LARGE_INODE_PAGES = 1024 };
+    key.inode_generation = COUNT + 1;
+    key.size = (LARGE_INODE_PAGES + 1ULL) * 4096;
+    for (unsigned i = 0; i < LARGE_INODE_PAGES; ++i) {
+        request = (struct request){.offset = i * 4096ULL};
+        assert(!page_cache_load(&key, request.offset, loader, &request, &request.phys));
+        page_cache_release(request.phys);
+    }
+    page_cache_resize_node(&key, key.size, key.size);
+    request = (struct request){.offset = key.size - 4096};
+    assert(!page_cache_load(&key, request.offset, loader, &request, &request.phys));
+    before = index_visits;
+    page_cache_resize_node(&key, key.size, key.size);
+    assert(index_visits - before <= 96);
+    page_cache_resize_node(&key, key.size, request.offset);
+    assert(!*(unsigned char *)(uintptr_t)request.phys);
     page_cache_release(request.phys);
 
     page_cache_forget_volume(node.volume_id);
