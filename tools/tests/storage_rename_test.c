@@ -1,3 +1,4 @@
+#include <linux/time.h>
 #include <reliefnt/console.h>
 #include <assert.h>
 #include <stdio.h>
@@ -22,6 +23,14 @@ static unsigned cache_forgets;
 static uint32_t cache_forgot_inode;
 int time_wall_clock(struct reliefos_time_info *value)
 { value->unix_seconds = 1800000000; return 0; }
+
+int time_clock_get(int32_t clock,struct linux_timespec *out)
+{
+    struct reliefos_time_info wall;
+    if (clock != LINUX_CLOCK_REALTIME || time_wall_clock(&wall)) return -22;
+    *out=(struct linux_timespec){(int64_t)wall.unix_seconds,0};
+    return 0;
+}
 uint64_t mm_alloc_page(void) { return (uintptr_t)aligned_alloc(4096, 4096); }
 void *mm_phys_to_virt(uint64_t physical) { return (void *)(uintptr_t)physical; }
 void mm_free_page(uint64_t p) { free((void *)(uintptr_t)p); }

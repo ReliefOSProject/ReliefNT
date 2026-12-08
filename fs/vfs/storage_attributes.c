@@ -80,12 +80,12 @@ int storage_backend_sync(void *context,const struct storage_node *node,bool file
         storage_sync_volume(volume->volume_id) : storage_sync_file(node, 0, UINT64_MAX);
 }
 
-int storage_backend_utimens(void *context,const struct storage_node *node,int64_t atime,int64_t mtime,
-                               bool set_atime,bool set_mtime)
+int storage_backend_utimens(void *context,const struct storage_node *node,const struct linux_timespec *atime,
+                            const struct linux_timespec *mtime)
 {
     struct storage_volume *volume=context;
     return !volume || !node || node->volume_id!=volume->volume_id ? -EINVAL :
-        storage_inode_utimensat(node,atime,mtime,set_atime,set_mtime);
+        storage_inode_utimensat(node,atime,mtime,true);
 }
 
 /** @brief Dispatch the existing ext allocation API through the held instance.

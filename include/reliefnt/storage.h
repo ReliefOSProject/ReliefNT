@@ -269,8 +269,9 @@ int storage_truncate_held_node(struct storage_node *node, uint64_t length);
 int storage_inode_permissions(const struct storage_node *node,
                               struct reliefos_permissions *value, bool write);
 int storage_inode_stat(const struct storage_node *node, struct linux_stat_abi *value);
-int storage_inode_utimensat(const struct storage_node *node, int64_t atime, int64_t mtime,
-                            bool set_atime, bool set_mtime);
+struct linux_timespec;
+int storage_inode_utimensat(const struct storage_node *node,const struct linux_timespec *atime,
+                            const struct linux_timespec *mtime,bool update_ctime);
 int storage_statfs(const struct storage_node *node, struct linux_statfs_abi *value);
 
 /**

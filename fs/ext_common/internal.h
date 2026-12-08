@@ -96,6 +96,15 @@ int storage_ext4_parse_inode(const uint8_t *, uint32_t,
                              const struct storage_ext4_super_view *, struct ext4_inode_view *);
 int storage_ext4_read_inode(struct storage_volume *, uint64_t, struct ext4_inode_view *);
 int storage_ext4_write_inode(struct storage_volume *, uint64_t, const struct ext4_inode_view *);
+/** @brief Encode a native ext inode timestamp and its optional extra word.
+ * @param low Required on-disk seconds word. @param extra Optional epoch/nanosecond word.
+ * @param time Borrowed normalized timestamp stored at the inode's native resolution.
+ */
+void storage_ext4_encode_time(uint8_t *low,uint8_t *extra,const struct linux_timespec *time);
+/** @brief Stamp a native inode mutation with realtime.
+ * @param inode Writable inode view. @param data Also update modification time.
+ */
+void storage_ext4_touch_inode(struct ext4_inode_view *inode,bool data);
 int storage_ext4_write_file_range(struct storage_volume *, uint64_t, uint64_t,
                                   const void *, uint32_t, uint32_t *);
 int storage_ext4_truncate(struct storage_volume *, uint64_t, uint64_t);

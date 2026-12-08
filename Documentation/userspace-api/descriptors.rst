@@ -32,6 +32,9 @@ POSIX 元数据。共享实例已有挂载时，不同选项返回 ``EBUSY``。�
 重读分区表 BLKRRPART 要求 CAP_SYS_ADMIN，不依赖旧桌面角色。
 utimensat(fd, NULL, times, 0) 更新该 fd 持有的 inode，改名或 unlink 不把它
 重定向到另一个同名文件；O_PATH 应拒绝。
+tmpfs 和带扩展时间字段的 ext inode 保存纳秒精度，``stat`` 和 ``statx`` 返回
+相同的时间。ext 文件系统按磁盘格式保存扩展纪元，旧 inode 按其字段精度保存。
+``UTIME_OMIT`` 保留相应字段，显式更新时间会同步记录 inode 的 ctime。
 
 ``fcntl(F_GETFL)`` 返回 ``O_PATH`` 以及打开时保留的 ``O_DIRECTORY`` 和
 ``O_NOFOLLOW``，不包含由 ``F_GETFD`` 查询的 close-on-exec 标志。复制描述符

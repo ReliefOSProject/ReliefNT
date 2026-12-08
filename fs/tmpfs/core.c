@@ -9,6 +9,7 @@
 #include <reliefnt/shmem_page.h>
 #include <linux/mount.h>
 #include <linux/limits.h>
+#include <linux/time.h>
 
 #define TMPFS_PAGE 4096u
 #define TMPFS_HASH 64u
@@ -39,17 +40,22 @@ struct tmpfs_super {
     uint64_t lookup_generation;
 };
 
-static int64_t tmpfs_now(void)
+static struct linux_timespec tmpfs_now(void)
 {
-    struct reliefos_time_info now;
-    return time_wall_clock(&now) == 0 ? (int64_t)now.unix_seconds : 0;
+    struct linux_timespec now = {0};
+    (void)time_clock_get(LINUX_CLOCK_REALTIME, &now);
+    return now;
 }
 static void tmpfs_changed(struct tmpfs_inode *inode, bool data)
 {
     if(!++inode->owner->lookup_generation)++inode->owner->lookup_generation;
-    inode->stat.ctime_sec = tmpfs_now();
-    if (data)
-        inode->stat.mtime_sec = inode->stat.ctime_sec;
+    struct linux_timespec now = tmpfs_now();
+    inode->stat.ctime_sec = now.tv_sec;
+    inode->stat.ctime_nsec = now.tv_nsec;
+    if (data) {
+        inode->stat.mtime_sec = now.tv_sec;
+        inode->stat.mtime_nsec = now.tv_nsec;
+    }
 }
 static bool tmpfs_dir(const struct tmpfs_inode *inode)
 {
@@ -140,13 +146,15 @@ static int tmpfs_alloc_inode(struct tmpfs_super *fs, uint32_t mode, struct tmpfs
         return -12;
     __builtin_memset(n, 0, sizeof(*n));
     n->owner=fs;
+    struct linux_timespec now = tmpfs_now();
     n->stat = (struct linux_stat_abi){.st_ino = fs->next_ino++,
                                       .st_dev = tmpfs_device_number(fs->volume),
                                       .st_mode = mode,
                                       .st_nlink = (mode & LINUX_S_IFMT) == LINUX_S_IFDIR ? 2 : 1,
                                       .st_blksize = TMPFS_PAGE,
-                                      .atime_sec = tmpfs_now()};
-    n->stat.mtime_sec = n->stat.ctime_sec = n->stat.atime_sec;
+                                      .atime_sec = now.tv_sec, .atime_nsec = now.tv_nsec};
+    n->stat.mtime_sec = n->stat.ctime_sec = now.tv_sec;
+    n->stat.mtime_nsec = n->stat.ctime_nsec = now.tv_nsec;
     if (tmpfs_dir(n))
         n->stat.st_size = 40;
     n->next_cookie = 2;
@@ -796,18 +804,22 @@ int tmpfs_get_page(struct tmpfs_super *fs, uint32_t ino, uint64_t offset, uint64
  * @param inode Borrowed live inode under execution ownership, required.
  * @param flags Effective attachment/SB flags for this access.
  * @return None. Readonly/noatime/nodiratime suppress changes. Relatime updates
- * for older access time or a full day; strict access uses current whole-second
- * filesystem resolution. Pure metadata update, no allocation/I/O/ownership change.
+ * for older access time or a full day; strict access uses current realtime.
+ * Pure metadata update, no allocation/I/O/ownership change.
  */
 static void tmpfs_mark_access(struct tmpfs_inode *inode,uint64_t flags)
 {
     if(flags&(MS_NOATIME|MS_RDONLY))return;
     if(tmpfs_dir(inode) && (flags&MS_NODIRATIME))return;
-    int64_t now=tmpfs_now();
-    if(!(flags&MS_RELATIME) || inode->stat.atime_sec<=inode->stat.mtime_sec ||
-       inode->stat.atime_sec<=inode->stat.ctime_sec ||
-       (now>=inode->stat.atime_sec && (uint64_t)now-(uint64_t)inode->stat.atime_sec>=86400))
-        inode->stat.atime_sec=now;
+    struct linux_timespec now=tmpfs_now();
+    struct linux_stat_abi *st=&inode->stat;
+    if(!(flags&MS_RELATIME) || st->atime_sec<st->mtime_sec || st->atime_sec<st->ctime_sec ||
+       (st->atime_sec==st->mtime_sec && st->atime_nsec<=st->mtime_nsec) ||
+       (st->atime_sec==st->ctime_sec && st->atime_nsec<=st->ctime_nsec) ||
+       (now.tv_sec>=st->atime_sec && (uint64_t)now.tv_sec-(uint64_t)st->atime_sec>=86400)) {
+        st->atime_sec=now.tv_sec;
+        st->atime_nsec=now.tv_nsec;
+    }
 }
 
 /** @brief Read retained RAM pages with attachment-local access-time policy.
@@ -1287,19 +1299,29 @@ int tmpfs_permissions(struct tmpfs_super *fs, uint32_t ino, struct reliefos_perm
         *value = (struct reliefos_permissions){n->stat.st_mode & 07777, n->stat.st_uid, n->stat.st_gid};
     return 0;
 }
-int tmpfs_utimens(struct tmpfs_super *fs, uint32_t ino, int64_t atime, int64_t mtime, bool set_atime,
-                  bool set_mtime)
+/** @brief Update timestamps on a live RAM inode.
+ * @param fs Borrowed filesystem. @param ino Native inode number.
+ * @param atime Access time or NULL. @param mtime Modification time or NULL.
+ * @param update_ctime True for explicit metadata changes.
+ * @return Zero or a negative inode/readonly errno.
+ */
+int tmpfs_utimens(struct tmpfs_super *fs,uint32_t ino,const struct linux_timespec *atime,
+                  const struct linux_timespec *mtime,bool update_ctime)
 {
     struct tmpfs_inode *n = tmpfs_inode(fs, ino);
     if (!n)
         return -2;
     if (fs->flags & MS_RDONLY)
         return -30;
-    if (set_atime)
-        n->stat.atime_sec = atime;
-    if (set_mtime)
-        n->stat.mtime_sec = mtime;
-    if (set_atime || set_mtime)
+    if (atime) {
+        n->stat.atime_sec = atime->tv_sec;
+        n->stat.atime_nsec = atime->tv_nsec;
+    }
+    if (mtime) {
+        n->stat.mtime_sec = mtime->tv_sec;
+        n->stat.mtime_nsec = mtime->tv_nsec;
+    }
+    if (update_ctime && (atime || mtime))
         tmpfs_changed(n, false);
     return 0;
 }

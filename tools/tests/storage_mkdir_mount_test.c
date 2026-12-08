@@ -1,3 +1,4 @@
+#include <linux/time.h>
 #include <reliefnt/graphics_service.h>
 #include <reliefnt/console.h>
 #include <assert.h>
@@ -239,6 +240,14 @@ void storage_wait_hint(uint64_t deadline) { (void)deadline; abort(); }
 static uint64_t test_wall_seconds=1800000000;
 int time_wall_clock(struct reliefos_time_info *info)
 { *info = (struct reliefos_time_info){.unix_seconds = test_wall_seconds}; return 0; }
+
+int time_clock_get(int32_t clock,struct linux_timespec *out)
+{
+    struct reliefos_time_info wall;
+    if (clock != LINUX_CLOCK_REALTIME || time_wall_clock(&wall)) return -22;
+    *out=(struct linux_timespec){(int64_t)wall.unix_seconds,0};
+    return 0;
+}
 static void load_volume(const char *image, unsigned id)
 {
     FILE *file = fopen(image, "rb");

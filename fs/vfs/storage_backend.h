@@ -124,8 +124,8 @@ int storage_backend_write(void *context,struct storage_node *node,uint64_t offse
 int storage_backend_truncate(void *context,struct storage_node *node,uint64_t length);
 int storage_backend_fallocate(void *context,struct storage_node *node,uint32_t mode,uint64_t offset,uint64_t length);
 int storage_backend_sync(void *context,const struct storage_node *node,bool filesystem,bool data_only);
-int storage_backend_utimens(void *context,const struct storage_node *node,int64_t atime,int64_t mtime,
-                               bool set_atime,bool set_mtime);
+int storage_backend_utimens(void *context,const struct storage_node *node,const struct linux_timespec *atime,
+                            const struct linux_timespec *mtime);
 bool storage_backend_same_node(void *context,const struct storage_node *left,const struct storage_node *right);
 /** @brief Remove a verified retained member through its selected native provider.
  * @param context Borrowed pinned instance. @param path Retained victim/parent.

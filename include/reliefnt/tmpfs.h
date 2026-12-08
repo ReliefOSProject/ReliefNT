@@ -204,8 +204,9 @@ int tmpfs_hold(struct tmpfs_super *fs, uint32_t ino);
 void tmpfs_drop(struct tmpfs_super *fs, uint32_t ino);
 int tmpfs_stat(struct tmpfs_super *fs, uint32_t ino, struct linux_stat_abi *out);
 int tmpfs_permissions(struct tmpfs_super *fs, uint32_t ino, struct reliefos_permissions *value, bool write);
-int tmpfs_utimens(struct tmpfs_super *fs, uint32_t ino, int64_t atime, int64_t mtime, bool set_atime,
-                  bool set_mtime);
+struct linux_timespec;
+int tmpfs_utimens(struct tmpfs_super *fs,uint32_t ino,const struct linux_timespec *atime,
+                  const struct linux_timespec *mtime,bool update_ctime);
 void tmpfs_statfs(struct tmpfs_super *fs, struct linux_statfs_abi *out);
 void tmpfs_set_flags(struct tmpfs_super *fs, uint64_t flags);
 #endif

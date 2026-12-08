@@ -86,14 +86,15 @@ static int tmpfs_native_stat(struct storage_volume *volume,const struct storage_
 { return tmpfs_stat(volume->tmpfs,node->first_cluster,out); }
 /** @brief Store authorized times of the actual builtin memory inode.
  * @param volume Borrowed pinned instance. @param node Actual retained inode.
- * @param atime New access seconds. @param mtime New modification seconds.
- * @param set_atime Whether to store access time. @param set_mtime Whether to store modification time.
+ * @param atime New access time or NULL. @param mtime New modification time or NULL.
+ * @param update_ctime Record an explicit metadata change.
  * @return Zero or native inode errno; execution ownership/prior authorization
  * required, no I/O or graph/module lock.
  */
-static int tmpfs_native_utimens(struct storage_volume *volume,const struct storage_node *node,int64_t atime,int64_t mtime,
-                                  bool set_atime,bool set_mtime)
-{ return tmpfs_utimens(volume->tmpfs,node->first_cluster,atime,mtime,set_atime,set_mtime); }
+static int tmpfs_native_utimens(struct storage_volume *volume,const struct storage_node *node,
+                                 const struct linux_timespec *atime,const struct linux_timespec *mtime,
+                                 bool update_ctime)
+{ return tmpfs_utimens(volume->tmpfs,node->first_cluster,atime,mtime,update_ctime); }
 /** @brief Report capacity/identity from the selected native filesystem.
  * @param volume Borrowed selected/pinned instance. @param value Required output
  * initialized with generic flags/name limit/device identity by the caller.

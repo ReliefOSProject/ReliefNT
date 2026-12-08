@@ -1,3 +1,4 @@
+#include <linux/time.h>
 #include "block_description_fixture.h"
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Actual VFS/task resolver/DAC/tmpfs components; no pathname-success stubs. */
@@ -27,6 +28,14 @@ void page_cache_invalidate_node(const struct storage_node *node){(void)node;}
 void page_cache_forget_node(const struct storage_node *node){(void)node;}
 int time_wall_clock(struct reliefos_time_info *out)
 {*out=(struct reliefos_time_info){.unix_seconds=1700000000};return 0;}
+
+int time_clock_get(int32_t clock,struct linux_timespec *out)
+{
+    struct reliefos_time_info wall;
+    if (clock != LINUX_CLOCK_REALTIME || time_wall_clock(&wall)) return -22;
+    *out=(struct linux_timespec){(int64_t)wall.unix_seconds,0};
+    return 0;
+}
 bool user_range_ok(uint64_t address,uint64_t bytes)
 {
     if(address==(uintptr_t)empty_path && bytes<=sizeof(empty_path))return true;
@@ -65,11 +74,12 @@ static bool timestamp_same(void *context,const struct storage_node *left,const s
 {(void)context;return left->first_cluster==right->first_cluster;}
 static int timestamp_permissions(void *context,const struct vfs_path *path,struct reliefos_permissions *value,bool write)
 {return tmpfs_permissions(((struct timestamp_fixture *)context)->fs,vfs_path_node(path)->first_cluster,value,write);}
-static int timestamp_update(void *context,const struct storage_node *node,int64_t atime,int64_t mtime,bool a,bool m)
+static int timestamp_update(void *context,const struct storage_node *node,
+                            const struct linux_timespec *atime,const struct linux_timespec *mtime)
 {
     struct timestamp_fixture *f=context;
     if(f->wait_update){f->wait_update=false;return -RELIEFOS_EAGAIN;}
-    int rc=tmpfs_utimens(f->fs,node->first_cluster,atime,mtime,a,m);if(!rc)++f->updates;return rc;
+    int rc=tmpfs_utimens(f->fs,node->first_cluster,atime,mtime,true);if(!rc)++f->updates;return rc;
 }
 static int timestamp_root(void *context,struct vfs_mount **out)
 {
@@ -98,10 +108,11 @@ int main(void)
     strcpy(file->path,"/deliberately/stale");
     assert(!tmpfs_unlink(fixture.fs,"/original",false));
     unsigned lookups=fixture.lookups;
-    struct linux_timespec times[2]={{123,0},{456,0}};
+    struct linux_timespec times[2]={{123,123456789},{456,987654321}};
     assert(!syscall_update_path_times(task,3,0,times,0,true));
     struct linux_stat_abi stat;
-    assert(!tmpfs_stat(fixture.fs,inode.first_cluster,&stat) && stat.atime_sec==123 && stat.mtime_sec==456 && !stat.st_nlink);
+    assert(!tmpfs_stat(fixture.fs,inode.first_cluster,&stat) && stat.atime_sec==123 && stat.mtime_sec==456 &&
+           stat.atime_nsec==123456789 && stat.mtime_nsec==987654321 && !stat.st_nlink);
     assert(fixture.updates==1 && fixture.lookups==lookups);
     assert(syscall_update_path_times(task,3,0,times,LINUX_AT_SYMLINK_NOFOLLOW,true)==-RELIEFOS_EINVAL);
     assert(syscall_update_path_times(task,4,0,times,0,true)==-RELIEFOS_EBADF);
@@ -115,7 +126,11 @@ int main(void)
     assert(syscall_update_path_times(task,3,0,times,0,true)==-RELIEFOS_EPERM);
     task->cap_effective=1ULL<<CAP_FOWNER;
     assert(!syscall_update_path_times(task,3,0,times,0,true));
-    task->cap_effective=0;times[0].tv_nsec=times[1].tv_nsec=1073741823;
+    task->cap_effective=0;
+    times[0].tv_nsec=LINUX_UTIME_NOW;
+    times[1].tv_nsec=LINUX_UTIME_OMIT;
+    assert(syscall_update_path_times(task,3,0,times,0,true)==-RELIEFOS_EPERM);
+    times[1].tv_nsec=LINUX_UTIME_NOW;
     assert(syscall_update_path_times(task,3,0,times,0,false)==-RELIEFOS_EACCES);
     owner.mode=0666;assert(!tmpfs_permissions(fixture.fs,inode.first_cluster,&owner,true));
     assert(!syscall_update_path_times(task,3,0,times,0,false));

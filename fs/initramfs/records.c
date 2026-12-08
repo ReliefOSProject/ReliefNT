@@ -62,7 +62,8 @@ int initramfs_times_finish(struct unpack_context *context,bool apply)
     while(context->times) {
         struct unpack_time *time=context->times;context->times=time->next;
         if(apply) {
-            int rc=tmpfs_utimens(context->fs,time->node,time->mtime,time->mtime,true,true);
+            struct linux_timespec timestamp={time->mtime,0};
+            int rc=tmpfs_utimens(context->fs,time->node,&timestamp,&timestamp,true);
             if(!result)result=rc;
         }
         tmpfs_drop(context->fs,time->node);kernel_free(time);

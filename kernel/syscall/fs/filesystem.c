@@ -79,8 +79,8 @@ int64_t syscall_openat2(uint64_t dirfd, uint64_t pathname,
  * @param times_supplied Caller explicitly supplied the times vector.
  * @return Zero or negative errno. The common scope retains the exact operand
  * across metadata waits, including a directory renamed while the call waits.
- * No diagnostic name replay or graph/module lock spans provider I/O; times
- * are rounded to the existing backend's whole-second timestamp resolution.
+ * No diagnostic name replay or graph/module lock spans provider I/O. Each
+ * filesystem applies its native range and granularity to the requested times.
  * CAP_FOWNER is checked in the initial user namespace.
  */
 int64_t syscall_update_path_times(struct task *task, int32_t dirfd, uint64_t path_ptr,
@@ -104,21 +104,21 @@ int64_t syscall_update_path_times(struct task *task, int32_t dirfd, uint64_t pat
     if (ret < 0) return ret;
     struct reliefos_permissions perms;
     ret = vfs_path_permissions(&found.path,&perms,false);
+    bool both_now = times[0].tv_nsec == LINUX_UTIME_NOW && times[1].tv_nsec == LINUX_UTIME_NOW;
     if (!ret && task && task->fsuid != perms.uid && !(task_initial_capabilities(task)&(1ULL<<CAP_FOWNER))) {
-        bool explicit_time = false;
-        if (times_supplied) {
-            explicit_time = (times[0].tv_nsec != 1073741823 && times[0].tv_nsec != 1073741822) ||
-                            (times[1].tv_nsec != 1073741823 && times[1].tv_nsec != 1073741822);
-        }
+        bool explicit_time = times_supplied && !both_now;
         ret=explicit_time ? -RELIEFOS_EPERM : fs_permissions_check_path(task,&found.path,FS_ACCESS_WRITE,false);
     }
-    struct reliefos_time_info now;
-    bool need_now=times[0].tv_nsec==1073741823 || times[1].tv_nsec==1073741823;
-    if (!ret && need_now && time_wall_clock(&now)<0)ret=-RELIEFOS_EIO;
     if (!ret) {
-        int64_t atime = times[0].tv_nsec == 1073741823 ? now.unix_seconds : times[0].tv_sec;
-        int64_t mtime = times[1].tv_nsec == 1073741823 ? now.unix_seconds : times[1].tv_sec;
-        ret=vfs_path_utimens(&found.path,atime,mtime,times[0].tv_nsec!=1073741822,times[1].tv_nsec!=1073741822);
+        struct linux_timespec now;
+        const struct linux_timespec *atime = &times[0], *mtime = &times[1];
+        if (atime->tv_nsec == LINUX_UTIME_NOW || mtime->tv_nsec == LINUX_UTIME_NOW)
+            (void)time_clock_get(LINUX_CLOCK_REALTIME,&now);
+        if (atime->tv_nsec == LINUX_UTIME_NOW) atime = &now;
+        else if (atime->tv_nsec == LINUX_UTIME_OMIT) atime = NULL;
+        if (mtime->tv_nsec == LINUX_UTIME_NOW) mtime = &now;
+        else if (mtime->tv_nsec == LINUX_UTIME_OMIT) mtime = NULL;
+        ret=vfs_path_utimens(&found.path,atime,mtime);
     }
     vfs_path_put(&found.path);return ret;
 }

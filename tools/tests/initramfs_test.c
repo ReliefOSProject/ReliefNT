@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+#include <linux/time.h>
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,6 +29,14 @@ void page_cache_invalidate_node(const struct storage_node *node){assert(node->fl
 void page_cache_forget_node(const struct storage_node *node){assert(node->flags&STORAGE_NODE_FLAG_TMPFS);}
 void sched_truncate_file_mappings(const struct storage_node *node,uint64_t length){(void)length;assert(node);}
 int time_wall_clock(struct reliefos_time_info *out){*out=(struct reliefos_time_info){.unix_seconds=5000};return 0;}
+
+int time_clock_get(int32_t clock,struct linux_timespec *out)
+{
+    struct reliefos_time_info wall;
+    if (clock != LINUX_CLOCK_REALTIME || time_wall_clock(&wall)) return -22;
+    *out=(struct linux_timespec){(int64_t)wall.unix_seconds,0};
+    return 0;
+}
 bool try_module_get(struct module *owner){assert(!owner);return true;}
 void module_put(struct module *owner){assert(!owner);}
 

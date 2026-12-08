@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+#include <linux/time.h>
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,6 +40,14 @@ void mm_free_page(uint64_t p)
 uint64_t mm_total_memory_kib(void) { return 65536; }
 int time_wall_clock(struct reliefos_time_info *out)
 { *out=(struct reliefos_time_info){.unix_seconds=1234};return 0; }
+
+int time_clock_get(int32_t clock,struct linux_timespec *out)
+{
+    struct reliefos_time_info wall;
+    if (clock != LINUX_CLOCK_REALTIME || time_wall_clock(&wall)) return -22;
+    *out=(struct linux_timespec){(int64_t)wall.unix_seconds,0};
+    return 0;
+}
 void sched_truncate_file_mappings(const struct storage_node *node,uint64_t length)
 { (void)node;(void)length; }
 void page_cache_invalidate_node(const struct storage_node *node) { (void)node; }
@@ -110,8 +119,9 @@ static int truncate_node(void *ctx,struct storage_node *node,uint64_t size)
 { return tmpfs_truncate(ctx,node->first_cluster,size); }
 static int fallocate_node(void *ctx,struct storage_node *node,uint32_t mode,uint64_t off,uint64_t len)
 { return tmpfs_fallocate(ctx,node->first_cluster,mode,off,len); }
-static int utimens_node(void *ctx,const struct storage_node *node,int64_t a,int64_t m,bool sa,bool sm)
-{ return tmpfs_utimens(ctx,node->first_cluster,a,m,sa,sm); }
+static int utimens_node(void *ctx,const struct storage_node *node,const struct linux_timespec *a,
+                       const struct linux_timespec *m)
+{ return tmpfs_utimens(ctx,node->first_cluster,a,m,true); }
 static unsigned finish_failures;
 static int finish(void *ctx)
 {
@@ -231,11 +241,11 @@ int main(void)
     take(dirs,dwd,IN_MODIFY,"alpha");take(files,fwd,IN_MODIFY,NULL);
     mode.mode=0600;assert(!vfs_path_permissions(&alpha,&mode,true));
     take(dirs,dwd,IN_ATTRIB,"alpha");take(files,fwd,IN_ATTRIB,NULL);
-    assert(!vfs_path_utimens(&alpha,100,200,true,true));
+    assert(!vfs_path_utimens(&alpha,&(struct linux_timespec){100,0},&(struct linux_timespec){200,0}));
     take(dirs,dwd,IN_ATTRIB,"alpha");take(files,fwd,IN_ATTRIB,NULL);
-    assert(!vfs_path_utimens(&alpha,100,200,true,false));
+    assert(!vfs_path_utimens(&alpha,&(struct linux_timespec){100,0},NULL));
     take(dirs,dwd,IN_ACCESS,"alpha");take(files,fwd,IN_ACCESS,NULL);
-    assert(!vfs_path_utimens(&alpha,100,200,false,true));
+    assert(!vfs_path_utimens(&alpha,NULL,&(struct linux_timespec){200,0}));
     take(dirs,dwd,IN_MODIFY,"alpha");take(files,fwd,IN_MODIFY,NULL);
     assert(!vfs_path_link(&ns,&alpha,&root,"beta"));
     take(dirs,dwd,IN_CREATE,"beta");take(files,fwd,IN_ATTRIB,NULL);

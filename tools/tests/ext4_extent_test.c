@@ -2,6 +2,7 @@
  * stale cached reads and per-block I/O regressions using the actual backend.
  * Disk fixture offsets below are taken independently from Linux's disk format;
  * real mke2fs/debugfs images provide the external oracle. */
+#include <linux/time.h>
 #include <reliefnt/console.h>
 #include <assert.h>
 #include <stdio.h>
@@ -32,6 +33,14 @@ void *kernel_malloc(size_t n) { return malloc(n); }
 void kernel_free(void *p) { free(p); }
 int time_wall_clock(struct reliefos_time_info *info)
 { memset(info,0,sizeof(*info)); info->unix_seconds=1790640000; return 0; }
+
+int time_clock_get(int32_t clock,struct linux_timespec *out)
+{
+    struct reliefos_time_info wall;
+    if (clock != LINUX_CLOCK_REALTIME || time_wall_clock(&wall)) return -22;
+    *out=(struct linux_timespec){(int64_t)wall.unix_seconds,0};
+    return 0;
+}
 uint64_t mm_alloc_pages(uint32_t n) { return (uintptr_t)calloc(n, 4096); }
 void *mm_phys_to_virt(uint64_t physical) { return (void *)(uintptr_t)physical; }
 void mm_free_pages(uint64_t physical, uint32_t pages)
@@ -121,6 +130,21 @@ static void checksum_node(uint8_t *node, struct ext4_inode_view *in)
 }
 static void unit(void)
 {
+    uint8_t time_inode[256]={0};
+    struct storage_ext4_super_view super={0};
+    struct ext4_inode_view times;
+    const struct linux_timespec before_epoch={-123,123456789};
+    const struct linux_timespec after_2038={4102444800LL,987654321};
+    w16(time_inode+128,32);
+    storage_ext4_encode_time(time_inode+8,time_inode+140,&before_epoch);
+    storage_ext4_encode_time(time_inode+16,time_inode+136,&after_2038);
+    assert(!storage_ext4_parse_inode(time_inode,sizeof(time_inode),&super,&times));
+    assert(times.atime.tv_sec==before_epoch.tv_sec && times.atime.tv_nsec==before_epoch.tv_nsec);
+    assert(times.mtime.tv_sec==after_2038.tv_sec && times.mtime.tv_nsec==after_2038.tv_nsec);
+    storage_ext4_encode_time(time_inode+16,NULL,&after_2038);
+    assert(!storage_ext4_parse_inode(time_inode,128,&super,&times));
+    assert(times.mtime.tv_sec==INT32_MAX && !times.mtime.tv_nsec);
+
     disk_len = 2 * 1024 * 1024 + 512;
     disk = calloc(1, disk_len); assert(disk);
     volume.ext_start_lba = 1; volume.ext_sector_count = (disk_len-512)/512;

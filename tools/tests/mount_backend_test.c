@@ -98,9 +98,9 @@ static int counted_stat(struct storage_volume *volume,const struct storage_node 
 static int counted_permissions(struct storage_volume *volume,const struct storage_node *node,
                                struct reliefos_permissions *value,bool write)
 { ++provider_permissions;return counted_provider->permissions(volume,node,value,write); }
-static int counted_times(struct storage_volume *volume,const struct storage_node *node,int64_t atime,int64_t mtime,
-                         bool set_atime,bool set_mtime)
-{ ++provider_times;return counted_provider->utimens(volume,node,atime,mtime,set_atime,set_mtime); }
+static int counted_times(struct storage_volume *volume,const struct storage_node *node,
+                         const struct linux_timespec *atime,const struct linux_timespec *mtime,bool update_ctime)
+{ ++provider_times;return counted_provider->utimens(volume,node,atime,mtime,update_ctime); }
 static int counted_statfs(struct storage_volume *volume,struct linux_statfs_abi *out)
 { ++provider_statfs;return counted_provider->statfs(volume,out); }
 static int counted_hold(struct storage_volume *volume,const struct storage_node *node)
@@ -153,7 +153,7 @@ static void real_instance_dispatch(struct storage_volume *volume)
     assert(provider_reads==2 && provider_directories==1);
     struct reliefos_permissions mode={0640,0,0};
     assert(!vfs_path_permissions(&found,&mode,true));
-    assert(!vfs_path_utimens(&found,123,456,true,true));
+    assert(!vfs_path_utimens(&found,&(struct linux_timespec){123,0},&(struct linux_timespec){456,0}));
     struct linux_stat_abi status;
     assert(!vfs_path_stat(&found,&status) && status.st_size==6 && (status.st_mode&07777)==0640);
     assert(status.atime_sec==123 && status.mtime_sec==456);
@@ -830,9 +830,9 @@ static void create_held_file(const struct vfs_path *directory,bool visible)
     assert(!vfs_path_sync(&file,true,false));
     assert(!vfs_path_statfs(&file,&filesystem) && filesystem.f_type && filesystem.f_bsize>0);
     if(vfs_path_node(&file)->flags&(STORAGE_NODE_FLAG_TMPFS|STORAGE_NODE_FLAG_EXT2)) {
-        assert(!vfs_path_utimens(&file,1700000101,1700000202,true,true));
+        assert(!vfs_path_utimens(&file,&(struct linux_timespec){1700000101,0},&(struct linux_timespec){1700000202,0}));
         assert(!vfs_path_stat(&file,&after) && after.atime_sec==1700000101 && after.mtime_sec==1700000202);
-        assert(!vfs_path_utimens(&file,0,1700000303,false,true));
+        assert(!vfs_path_utimens(&file,NULL,&(struct linux_timespec){1700000303,0}));
         assert(!vfs_path_stat(&file,&after) && after.atime_sec==1700000101 && after.mtime_sec==1700000303);
     }
     mode.mode=0000;
@@ -1709,7 +1709,7 @@ static void initial_root_access_policy(void)
             int64_t initial=(int64_t)test_wall_seconds+1;
             /* A future atime is strictly newer than both mtime and ctime, so a
              * relatime read must retain it while strict reads advance each second. */
-            assert(!vfs_path_utimens(&file,initial,1,true,true));
+            assert(!vfs_path_utimens(&file,&(struct linux_timespec){initial,0},&(struct linux_timespec){1,0}));
             for(unsigned second=2;second<5;++second) {
                 test_wall_seconds=saved_clock+i*10+second;
                 char byte=0;uint32_t got=0;struct linux_stat_abi status;
@@ -2169,14 +2169,14 @@ static void disk_access_policy(struct vfs_namespace *ns,const struct vfs_path *r
     uint64_t saved_clock=test_wall_seconds,saved_policy=vfs_path_mount_flags(root),shared=volume->mount_flags;
     assert(!vfs_path_remount(root,MS_RELATIME));
     assert(!vfs_path_remount(&alias,MS_NOATIME|MS_NODIRATIME));
-    assert(!vfs_path_utimens(file,111,222,true,true));
+    assert(!vfs_path_utimens(file,&(struct linux_timespec){111,0},&(struct linux_timespec){222,0}));
     char byte;uint32_t got;struct linux_stat_abi status;
     assert(!vfs_path_read(&alias_file,0,&byte,1,&got) && got==1);
     assert(!vfs_path_stat(file,&status) && status.atime_sec==111);
     assert(!vfs_path_read(file,0,&byte,1,&got) && got==1);
     assert(!vfs_path_stat(&alias_file,&status) && status.atime_sec==(int64_t)test_wall_seconds);
     int64_t future=(int64_t)test_wall_seconds+3600;
-    assert(!vfs_path_utimens(file,future,1,true,true));
+    assert(!vfs_path_utimens(file,&(struct linux_timespec){future,0},&(struct linux_timespec){1,0}));
     assert(!vfs_path_read(file,0,&byte,1,&got) && got==1);
     assert(!vfs_path_stat(file,&status) && status.atime_sec==future);
     /* Equality with ctime is itself a relatime trigger. Advance the controlled
@@ -2192,10 +2192,10 @@ static void disk_access_policy(struct vfs_namespace *ns,const struct vfs_path *r
     assert(!vfs_path_read(file,0,&byte,1,&got) && got==1);
     assert(!vfs_path_stat(file,&status) && status.atime_sec==(int64_t)test_wall_seconds);
     assert(!vfs_path_remount(root,MS_RELATIME));
-    assert(!vfs_path_utimens(file,(int64_t)test_wall_seconds-86400,1,true,true));
+    assert(!vfs_path_utimens(file,&(struct linux_timespec){(int64_t)test_wall_seconds-86400,0},&(struct linux_timespec){1,0}));
     assert(!vfs_path_read(file,0,&byte,1,&got) && got==1);
     assert(!vfs_path_stat(file,&status) && status.atime_sec==(int64_t)test_wall_seconds);
-    assert(!vfs_path_utimens(file,111,222,true,true));
+    assert(!vfs_path_utimens(file,&(struct linux_timespec){111,0},&(struct linux_timespec){222,0}));
     access_stat_failure=true;unsigned failures=access_stat_failures;
     assert(!vfs_path_read(file,0,&byte,1,&got) && got==1);access_stat_failure=false;
     assert(access_stat_failures==failures+1 && !volume->read_only_reason);
@@ -2204,14 +2204,14 @@ static void disk_access_policy(struct vfs_namespace *ns,const struct vfs_path *r
     assert(!vfs_path_stat(file,&status) && status.atime_sec==111);
     assert(!vfs_path_read(file,INT64_MAX,&byte,1,&got) && !got);
     assert(!vfs_path_stat(file,&status) && status.atime_sec==(int64_t)test_wall_seconds);
-    assert(!vfs_path_utimens(root,111,222,true,true));
+    assert(!vfs_path_utimens(root,&(struct linux_timespec){111,0},&(struct linux_timespec){222,0}));
     assert(!vfs_path_remount(&alias,MS_RELATIME|MS_NODIRATIME));
     struct reliefos_dir_entry entry;uint64_t cursor=0;
     assert(vfs_path_readdir(&alias,&cursor,&entry)==1);
     assert(!vfs_path_stat(root,&status) && status.atime_sec==111);
     cursor=0;assert(vfs_path_readdir(root,&cursor,&entry)==1);
     assert(!vfs_path_stat(root,&status) && status.atime_sec==(int64_t)test_wall_seconds);
-    assert(!vfs_path_utimens(file,111,222,true,true));
+    assert(!vfs_path_utimens(file,&(struct linux_timespec){111,0},&(struct linux_timespec){222,0}));
     assert(!vfs_path_remount(&alias,MS_RDONLY|MS_STRICTATIME));
     assert(!vfs_path_read(file,0,&byte,1,&got) && got==1);
     assert(!vfs_path_stat(file,&status) && status.atime_sec==111);
@@ -2257,7 +2257,7 @@ static void initial_disk_root_access(struct vfs_namespace *existing,struct stora
     assert(filesystem.f_flags&LINUX_ST_RELATIME);
     assert(!vfs_path_lookup(ns,&root,&root,"/kept/file",0,&file));
     int64_t initial=(int64_t)test_wall_seconds+1;
-    assert(!vfs_path_utimens(&file,initial,1,true,true));
+    assert(!vfs_path_utimens(&file,&(struct linux_timespec){initial,0},&(struct linux_timespec){1,0}));
     for(unsigned second=2;second<5;++second) {
         test_wall_seconds=saved_clock+second;
         char data[8]={0};uint32_t got;struct linux_stat_abi status;
@@ -2327,7 +2327,7 @@ static void ext_family(const char *input,const char *output)
         metadata_commit_reads=metadata_resumable_reads=0;
         storage_set_io_async_context(true);assert(storage_async_can_yield());
         uint64_t epoch=storage_metadata_generation();metadata_async_read_probe=true;
-        int rc=vfs_path_utimens(&file,111,222,true,true);metadata_async_read_probe=false;
+        int rc=vfs_path_utimens(&file,&(struct linux_timespec){111,0},&(struct linux_timespec){222,0});metadata_async_read_probe=false;
         assert(!rc && !volume->read_only_reason && !volume->ext4.fs_error);
         assert(metadata_commit_reads && !metadata_resumable_reads);
         assert(storage_io_async_context && storage_io_write_started && storage_metadata_generation()!=epoch);
@@ -2668,19 +2668,19 @@ static void runtime_attachment_policies(struct vfs_namespace *ns,const struct vf
     assert((left.f_flags&(MS_NOSUID|MS_NODEV|MS_NOEXEC|LINUX_ST_RELATIME))==
         (MS_NOSUID|MS_NODEV|LINUX_ST_RELATIME));
     assert((right.f_flags&(MS_NOSUID|MS_NODEV|MS_NOEXEC|MS_NOATIME|LINUX_ST_RELATIME))==(MS_NOEXEC|MS_NOATIME));
-    assert(!vfs_path_utimens(&file,111,222,true,true));char bytes[8]={0};struct linux_stat_abi status;
+    assert(!vfs_path_utimens(&file,&(struct linux_timespec){111,0},&(struct linux_timespec){222,0}));char bytes[8]={0};struct linux_stat_abi status;
     assert(!vfs_path_read(&alias,0,bytes,sizeof(bytes),&done) && done==4 && !memcmp(bytes,"kept",4));
     assert(!vfs_path_stat(&file,&status) && status.atime_sec==111);
     assert(!vfs_path_read(&file,0,bytes,sizeof(bytes),&done) && done==4);
     assert(!vfs_path_stat(&alias,&status) && status.atime_sec==1800000000);
-    assert(!vfs_path_utimens(&one,111,222,true,true));
+    assert(!vfs_path_utimens(&one,&(struct linux_timespec){111,0},&(struct linux_timespec){222,0}));
     uint64_t cookie=0;struct reliefos_dir_entry entry;
     assert(vfs_path_readdir(&two,&cookie,&entry)==1 && !vfs_path_stat(&one,&status) && status.atime_sec==111);
     cookie=0;assert(vfs_path_readdir(&one,&cookie,&entry)==1 && !vfs_path_stat(&two,&status) && status.atime_sec==1800000000);
     assert(!vfs_path_remount(&two,MS_NOEXEC|MS_NODIRATIME|MS_RELATIME));
-    assert(!vfs_path_utimens(&one,111,222,true,true));cookie=0;
+    assert(!vfs_path_utimens(&one,&(struct linux_timespec){111,0},&(struct linux_timespec){222,0}));cookie=0;
     assert(vfs_path_readdir(&two,&cookie,&entry)==1 && !vfs_path_stat(&one,&status) && status.atime_sec==111);
-    assert(!vfs_path_utimens(&file,111,222,true,true) && !vfs_path_read(&alias,0,bytes,sizeof(bytes),&done));
+    assert(!vfs_path_utimens(&file,&(struct linux_timespec){111,0},&(struct linux_timespec){222,0}) && !vfs_path_read(&alias,0,bytes,sizeof(bytes),&done));
     assert(!vfs_path_stat(&file,&status) && status.atime_sec==1800000000);
     assert(!vfs_path_remount(&two,MS_NOEXEC|MS_STRICTATIME|MS_NOATIME|MS_RELATIME|MS_NODIRATIME));
     assert(vfs_path_mount_flags(&two)==(MS_NOEXEC|MS_NODIRATIME));

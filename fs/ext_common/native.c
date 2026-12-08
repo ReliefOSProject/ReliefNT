@@ -151,8 +151,7 @@ static int ext_native_permissions(struct storage_volume *volume,const struct sto
             ret = storage_ext4_chmod_acl(volume,node->first_cluster,&inode,mode);
             if (ret != -ENODATA) return ret;
         }
-        struct reliefos_time_info now;
-        if (time_wall_clock(&now) == 0) inode.ctime = (uint32_t)now.unix_seconds;
+        storage_ext4_touch_inode(&inode,false);
         inode.mode = mode;
         inode.uid = value->uid;
         inode.gid = value->gid;
@@ -186,9 +185,12 @@ static int ext_native_stat(struct storage_volume *volume,const struct storage_no
     value->st_size = inode.size;
     value->st_blksize = volume->ext4.block_size;
     value->st_blocks = inode.blocks;
-    value->atime_sec = (int32_t)inode.atime;
-    value->mtime_sec = (int32_t)inode.mtime;
-    value->ctime_sec = (int32_t)inode.ctime;
+    value->atime_sec = inode.atime.tv_sec;
+    value->atime_nsec = inode.atime.tv_nsec;
+    value->mtime_sec = inode.mtime.tv_sec;
+    value->mtime_nsec = inode.mtime.tv_nsec;
+    value->ctime_sec = inode.ctime.tv_sec;
+    value->ctime_nsec = inode.ctime.tv_nsec;
     if ((inode.mode & LINUX_S_IFMT) == LINUX_S_IFCHR || (inode.mode & LINUX_S_IFMT) == LINUX_S_IFBLK) {
         uint32_t dev = ext4_get_le32(inode.i_block_raw);
         if (dev) value->st_rdev = dev;
@@ -198,17 +200,22 @@ static int ext_native_stat(struct storage_volume *volume,const struct storage_no
 }
 /** @brief Store authorized ext access/modification times on the actual inode.
  * @param volume Borrowed pinned instance. @param node Actual retained inode.
- * @param atime New native access seconds. @param mtime New modification seconds.
- * @param set_atime Whether to store access time. @param set_mtime Whether to store modification time.
+ * @param atime New access time or NULL. @param mtime New modification time or NULL.
+ * @param update_ctime Record an explicit metadata change.
  * @return Zero or native inode/journal errno. Execution ownership and prior
  * authorization required; no graph/module lock spans journal I/O.
  */
-static int ext_native_utimens(struct storage_volume *volume,const struct storage_node *node,int64_t atime,int64_t mtime,
-                                bool set_atime,bool set_mtime)
+static int ext_native_utimens(struct storage_volume *volume,const struct storage_node *node,
+                               const struct linux_timespec *atime,const struct linux_timespec *mtime,
+                               bool update_ctime)
 {
     struct ext4_inode_view inode;int rc=storage_ext4_check_node(volume,node,&inode);if(rc)return rc;
-    if(set_atime)inode.atime=(uint32_t)atime;
-    if(set_mtime)inode.mtime=(uint32_t)mtime;
+    if(!update_ctime && atime && !mtime && inode.atime.tv_sec==atime->tv_sec &&
+       (inode.extra_isize<EXT4_ATIME_EXTRA_OFFSET+4-EXT4_GOOD_OLD_INODE_SIZE ||
+        inode.atime.tv_nsec==atime->tv_nsec))return 0;
+    if(atime)inode.atime=*atime;
+    if(mtime)inode.mtime=*mtime;
+    if(update_ctime)storage_ext4_touch_inode(&inode,false);
     return ext_native_store_inode(volume,node->first_cluster,&inode);
 }
 /** @brief Classify ext2 sparse-super groups without backend or namespace state.

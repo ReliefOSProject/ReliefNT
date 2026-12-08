@@ -55,8 +55,8 @@ struct storage_filesystem_ops {
     int (*permissions)(struct storage_volume *volume,const struct storage_node *node,
                           struct reliefos_permissions *value,bool write);
     int (*stat)(struct storage_volume *volume,const struct storage_node *node,struct linux_stat_abi *out);
-    int (*utimens)(struct storage_volume *volume,const struct storage_node *node,int64_t atime,int64_t mtime,
-                      bool set_atime,bool set_mtime);
+    int (*utimens)(struct storage_volume *volume,const struct storage_node *node,
+                   const struct linux_timespec *atime,const struct linux_timespec *mtime,bool update_ctime);
     int (*statfs)(struct storage_volume *volume,struct linux_statfs_abi *out);
     int (*hold_inode)(struct storage_volume *volume,const struct storage_node *node);
     int (*put_inode)(struct storage_volume *volume,const struct storage_node *node,bool unlinked);

@@ -41,21 +41,22 @@ int storage_inode_stat(const struct storage_node *node,struct linux_stat_abi *va
 }
 
 /** @brief Store authorized inode timestamps through the retained instance provider.
- * @param node Borrowed retained native inode. @param atime New access seconds.
- * @param mtime New modification seconds. @param set_atime Store access if true.
- * @param set_mtime Store modification if true.
+ * @param node Borrowed retained native inode. @param atime New access time or NULL.
+ * @param mtime New modification time or NULL.
+ * @param update_ctime Record a metadata change for an explicit timestamp update.
  * @return Zero or negative unsupported/provider errno. Recursively enters
  * execution, restores selection; caller pins code/inode and authorizes change.
  * No graph/module lock spans native journal/metadata I/O.
  */
-int storage_inode_utimensat(const struct storage_node *node,int64_t atime,int64_t mtime,bool set_atime,bool set_mtime)
+int storage_inode_utimensat(const struct storage_node *node,const struct linux_timespec *atime,
+                            const struct linux_timespec *mtime,bool update_ctime)
 {
     if(!node || !(node->flags&(STORAGE_NODE_FLAG_EXT2|STORAGE_NODE_FLAG_TMPFS)))return -EOPNOTSUPP;
     uint64_t flags;kernel_execution_lock_irqsave(&flags);
     struct storage_volume *previous=NULL;int rc=storage_select_node_volume(node,&previous);
     if(!rc) {
         const struct storage_filesystem_ops *ops=g_storage.fs_ops;
-        rc=ops && ops->utimens ? ops->utimens(&g_storage,node,atime,mtime,set_atime,set_mtime) : -EOPNOTSUPP;
+        rc=ops && ops->utimens ? ops->utimens(&g_storage,node,atime,mtime,update_ctime) : -EOPNOTSUPP;
     }
     storage_restore_volume(previous);kernel_execution_unlock_irqrestore(flags);return rc;
 }

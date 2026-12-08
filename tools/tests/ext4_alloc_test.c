@@ -64,6 +64,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include <linux/time.h>
 #include <reliefnt/console.h>
 #include <assert.h>
 #include <errno.h>
@@ -107,6 +108,14 @@ int storage_ext4_device_flush(const struct storage_volume *v) { (void)v; return 
 void kernel_free(void *p) { free(p); }
 int time_wall_clock(struct reliefos_time_info *info)
 { memset(info,0,sizeof(*info)); info->unix_seconds=1790640000; return 0; }
+
+int time_clock_get(int32_t clock,struct linux_timespec *out)
+{
+    struct reliefos_time_info wall;
+    if (clock != LINUX_CLOCK_REALTIME || time_wall_clock(&wall)) return -22;
+    *out=(struct linux_timespec){(int64_t)wall.unix_seconds,0};
+    return 0;
+}
 uint64_t mm_alloc_page(void) { return (uintptr_t)aligned_alloc(4096, 4096); }
 void mm_free_page(uint64_t p) { free((void *)(uintptr_t)p); }
 uint64_t mm_alloc_pages(uint32_t pages)

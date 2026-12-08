@@ -130,7 +130,8 @@ static int unpack_end(void *opaque, const struct initramfs_entry *entry)
     }
     struct reliefos_permissions value = {entry->mode & 07777, entry->uid, entry->gid};
     if (!rc) rc = tmpfs_permissions(context->fs, node->first_cluster, &value, true);
-    if (!rc) rc = tmpfs_utimens(context->fs, node->first_cluster, entry->mtime, entry->mtime, true, true);
+    struct linux_timespec timestamp = {entry->mtime, 0};
+    if (!rc) rc = tmpfs_utimens(context->fs, node->first_cluster, &timestamp, &timestamp, true);
     if (!rc && type == LINUX_S_IFDIR)
         rc = initramfs_directory_time(context, node->first_cluster, entry->mtime);
     if (!rc && type != LINUX_S_IFDIR && entry->links > 1 && !context->member_link)

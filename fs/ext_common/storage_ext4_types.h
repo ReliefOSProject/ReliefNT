@@ -4,6 +4,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <linux/time.h>
 
 /**
  * @file storage_ext4_types.h
@@ -57,6 +58,9 @@
 #define EXT4_MIN_BLOCK_SIZE 1024u
 #define EXT4_MAX_BLOCK_SIZE 4096u
 #define EXT4_GOOD_OLD_INODE_SIZE 128u
+#define EXT4_CTIME_EXTRA_OFFSET 132u
+#define EXT4_MTIME_EXTRA_OFFSET 136u
+#define EXT4_ATIME_EXTRA_OFFSET 140u
 #define EXT4_MIN_DESC_SIZE 32u
 #define EXT4_MAX_DESC_SIZE 256u
 #define EXT4_MAX_EXTENT_DEPTH 5u
@@ -202,7 +206,8 @@ struct storage_ext4_extent_header_view {
 struct ext4_inode_view {
     uint64_t size, blocks, file_acl;
     uint32_t uid, gid, flags, generation;
-    uint32_t atime, ctime, mtime, dtime;
+    uint32_t dtime;
+    struct linux_timespec atime, ctime, mtime;
     uint16_t mode, links_count, extra_isize;
     bool inline_xattrs;
     uint8_t i_block_raw[60];

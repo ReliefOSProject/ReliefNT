@@ -201,8 +201,8 @@ struct vfs_backend_ops {
     /* Optional d_dname-style label for an anonymous held inode. Diagnostic
      * text only, NUL-terminated; the provider remains pinned by its path. */
     int (*display_name)(void *context,const struct storage_node *node,char *buffer,size_t capacity);
-    int (*utimens)(void *context,const struct storage_node *node,int64_t atime,int64_t mtime,
-                   bool set_atime,bool set_mtime);
+    int (*utimens)(void *context,const struct storage_node *node,const struct linux_timespec *atime,
+                   const struct linux_timespec *mtime);
     int (*remove_node)(void *context,const struct vfs_path *path,bool directory);
     /* Rename actual entries, retaining a replaced inode through completion.
      * committed is set once the namespace change happened, including an EIO
@@ -484,15 +484,14 @@ int vfs_path_sync_after_write(const struct vfs_path *path, bool data_only);
 int vfs_namespace_sync(struct vfs_namespace *ns);
 /** @brief Set timestamps on an authorized retained inode.
  * @param path Borrowed path retaining its provider across metadata I/O.
- * @param atime Access time in whole Unix seconds, matching backend resolution.
- * @param mtime Modification time in whole Unix seconds.
- * @param set_atime False to leave the access time unchanged.
- * @param set_mtime False to leave the modification time unchanged.
+ * @param atime Normalized access time, or NULL to leave it unchanged.
+ * @param mtime Normalized modification time, or NULL to leave it unchanged.
  * @return Zero or negative errno; readonly is checked before callbacks.
  * Caller applies owner/write/capability checks under execution ownership;
  * neither namespace lookup nor a graph lock participates in the update.
  */
-int vfs_path_utimens(const struct vfs_path *path,int64_t atime,int64_t mtime,bool set_atime,bool set_mtime);
+int vfs_path_utimens(const struct vfs_path *path,const struct linux_timespec *atime,
+                     const struct linux_timespec *mtime);
 /** @brief Read an actual retained symlink without following it.
  * @param path Borrowed retained symlink.
  * @param buffer Writable byte output; no terminating NUL is added.
