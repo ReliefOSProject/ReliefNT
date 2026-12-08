@@ -184,8 +184,9 @@ static void test_nested_epoll(void)
     int inner = epoll_create1(EPOLL_CLOEXEC);
     int outer = epoll_create1(EPOLL_CLOEXEC);
     CHECK(source >= 0 && inner >= 0 && outer >= 0);
-    struct epoll_event interest = {.events = EPOLLIN, .data.u64 = 0x11};
+    struct epoll_event interest = {.events = EPOLLIN | EPOLLET, .data.u64 = 0x11};
     CHECK(epoll_ctl(inner, EPOLL_CTL_ADD, source, &interest) == 0);
+    interest.events = EPOLLIN;
     interest.data.u64 = 0x22;
     CHECK(epoll_ctl(outer, EPOLL_CTL_ADD, inner, &interest) == 0);
     CHECK(epoll_ctl(inner, EPOLL_CTL_ADD, outer, &interest) == -1 && errno == ELOOP);
@@ -198,7 +199,11 @@ static void test_nested_epoll(void)
     CHECK(poll(&pollfd, 1, 0) == 1 && (pollfd.revents & POLLIN));
     CHECK(epoll_wait(outer, &ready, 1, 200) == 1 && ready.data.u64 == 0x22);
     CHECK(epoll_wait(inner, &ready, 1, 0) == 1 && ready.data.u64 == 0x11);
-    CHECK(read(source, &word, sizeof(word)) == sizeof(word));
+    CHECK(epoll_wait(inner, &ready, 1, 0) == 0);
+    CHECK(write(source, &word, sizeof(word)) == sizeof(word));
+    CHECK(epoll_wait(outer, &ready, 1, 200) == 1 && ready.data.u64 == 0x22);
+    CHECK(epoll_wait(inner, &ready, 1, 0) == 1 && ready.data.u64 == 0x11);
+    CHECK(read(source, &word, sizeof(word)) == sizeof(word) && word == 2);
     CHECK(epoll_wait(outer, &ready, 1, 0) == 0);
     CHECK(epoll_ctl(outer, EPOLL_CTL_DEL, inner, NULL) == 0);
     CHECK(epoll_ctl(inner, EPOLL_CTL_ADD, outer, &interest) == 0);
@@ -206,7 +211,7 @@ static void test_nested_epoll(void)
     CHECK(epoll_wait(inner, &ready, 1, 0) == 0);
     CHECK(close(inner) == 0 && close(source) == 0);
     alarm(0);
-    puts("EPOLL nesting, readiness, cycles and close PASS");
+    puts("EPOLL nesting, repeated eventfd wakes, cycles and close PASS");
 }
 
 /* A proc FD link must return the live object's metadata, not stat its label. */

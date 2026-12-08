@@ -213,6 +213,7 @@ int64_t syscall_io_write(uint64_t a0, uint64_t a1, uint64_t a2)
         if (value == UINT64_MAX) return -RELIEFOS_EINVAL;
         if (UINT64_MAX - 1ULL - file->aux < value) return -RELIEFOS_EAGAIN;
         file->aux += value;
+        ++file->eventfd_read_generation;
         kernel_poll_readiness_notify();
         return sizeof(uint64_t);
     }
@@ -363,6 +364,7 @@ int64_t syscall_io_read_iter(uint64_t a0, uint64_t a1, uint64_t a2, enum pty_rea
         if (!file->aux) return -RELIEFOS_EAGAIN;
         value = file->aux2 ? 1 : file->aux;
         file->aux -= value;
+        ++file->eventfd_write_generation;
         *(uint64_t *)(uintptr_t)a1 = value;
         kernel_poll_readiness_notify();
         return sizeof(uint64_t);

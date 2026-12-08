@@ -38,13 +38,23 @@ static uint64_t epoll_event_generation(const struct task_file *file, uint32_t *p
  * @param file Pinned watched description, or NULL for a PTY.
  * @param ready Current epoll readiness bits.
  * @param generation Receives the current input/provider generation.
- * @param write_generation Receives the current socket write-wake generation.
+ * @param write_generation Receives the current write-wake generation.
  * @return Ready bits not previously delivered or refreshed by provider progress.
  */
 static uint32_t epoll_new_edges(const struct task_epoll_entry *entry,
                                 const struct task_file *file, uint32_t ready,
                                 uint64_t *generation, uint64_t *write_generation)
 {
+    if (file && (file->flags & TASK_FILE_FLAG_EVENTFD)) {
+        /* Linux queues a wake on each eventfd write/read even if the
+         * counter never crosses the readable/writable threshold. */
+        *generation = file->eventfd_read_generation;
+        *write_generation = file->eventfd_write_generation;
+        if (((entry->events & EPOLLIN) && *generation != entry->generation) ||
+            ((entry->events & EPOLLOUT) && *write_generation != entry->write_generation))
+            return ready;
+        return ready & ~entry->ready;
+    }
     uint32_t progress_events;
     *generation = epoll_event_generation(file, &progress_events);
     *write_generation = task_socket_write_generation(file);

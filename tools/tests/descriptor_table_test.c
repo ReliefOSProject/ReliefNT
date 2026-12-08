@@ -11,6 +11,9 @@
 #include <reliefnt/wait.h>
 #include <reliefnt/user_namespace.h>
 #include <reliefnt/net_namespace.h>
+#include <reliefnt/random.h>
+#include <reliefnt/signal.h>
+#include <reliefnt/fsnotify.h>
 #include "../../fs/fs_internal.h"
 #include <reliefnt/devfs.h>
 /** @brief Keep device discovery outside this descriptor-table fixture.
@@ -411,6 +414,20 @@ int task_shm_write(struct task_file *file, const void *buffer, uint32_t length)
 { (void)file; (void)buffer; (void)length; abort(); }
 /* Ordinary-file vectors must never enter unrelated read-device backends. */
 int kernel_random_fill(void *buffer,size_t length){(void)buffer;(void)length;abort();}
+bool kernel_random_ready(void) { return false; }
+int kernel_random_wait(bool nonblocking) { (void)nonblocking; return -LINUX_EAGAIN; }
+void kernel_random_mix(const void *buffer, size_t length) { (void)buffer; (void)length; }
+uint64_t time_realtime_snapshot(struct linux_timespec *value)
+{ if (value) *value = (struct linux_timespec){0}; return 0; }
+bool ptrace_syscall_enter(struct task *task, struct trap_frame *frame)
+{ (void)task; (void)frame; return false; }
+bool ptrace_syscall_exit(struct task *task) { (void)task; return false; }
+bool fsnotify_pipe_io_watched(const struct storage_node *node)
+{ (void)node; return false; }
+int kernel_signal_enqueue(struct task *task, bool process, int signal_number,
+                          const struct linux_siginfo *info)
+{ (void)task; (void)process; (void)signal_number; (void)info; abort(); }
+int kernel_signal_fatal_pending(const struct task *task) { (void)task; return 0; }
 int64_t pty_read_input(uint32_t id,char *buffer,uint32_t length)
 {(void)id;(void)buffer;(void)length;abort();}
 int64_t pty_read_output(uint32_t owner,uint32_t id,char *buffer,uint32_t length,
@@ -2571,7 +2588,7 @@ static void test_epoll_eventfd_dup_readiness(void)
     file->flags = TASK_FILE_FLAG_EPOLL | RELIEFOS_O_RDWR;
     file->aux = (uint64_t)(uintptr_t)epoll;
 
-    event = (struct epoll_event){.events = EPOLLIN, .data = UINT64_C(0x11)};
+    event = (struct epoll_event){.events = EPOLLIN | EPOLLET, .data = UINT64_C(0x11)};
     assert(syscall_epoll_ctl(epfd, EPOLL_CTL_ADD, original,
                              (uint64_t)(uintptr_t)&event) == 0);
     event.data = UINT64_C(0x22);
@@ -2602,6 +2619,10 @@ static void test_epoll_eventfd_dup_readiness(void)
         if (ready[i].data == UINT64_C(0x22)) payloads |= 2u;
     }
     assert(payloads == 3u);
+    assert(syscall_epoll_wait(epfd, (uint64_t)(uintptr_t)ready, 4, 0) == 0);
+    assert(syscall_io_write(duplicate, (uint64_t)(uintptr_t)&increment,
+                            sizeof(increment)) == (int64_t)sizeof(increment));
+    assert(syscall_epoll_wait(epfd, (uint64_t)(uintptr_t)ready, 4, 0) == 2);
 
     assert(syscall_legacy_descriptors(LINUX_SYS_CLOSE, duplicate, 0, 0, 0, 0, 0) == 0);
     assert(syscall_epoll_wait(epfd, (uint64_t)(uintptr_t)ready, 4, 0) == 0);
@@ -2615,7 +2636,7 @@ static void test_epoll_eventfd_dup_readiness(void)
     descriptor_dispatch_task = NULL;
     syscall_release_task_files(task);
     free(task);
-    puts("PASS epoll readiness follows a dup OFD across original close and fd reuse");
+    puts("PASS epoll eventfd edges follow a dup OFD across original close and fd reuse");
 }
 
 static void test_epoll_clone_description_lifetime(void)
