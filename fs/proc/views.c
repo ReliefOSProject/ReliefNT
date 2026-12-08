@@ -153,15 +153,16 @@ static void hex_min(struct text_stream *s, uint64_t value, unsigned minimum)
         ++digits;
     text_hex(s, value, digits > minimum ? digits : minimum);
 }
-/** @brief Emit a name with Linux proc newline/backslash escaping.
+/** @brief Escape newlines and, for task names, backslashes in proc output.
  * @param s Output. @param name Borrowed string. @param length Maximum bytes.
+ * @param escape_backslash True for task names, false for maps paths.
  */
-static void escaped(struct text_stream *s, const char *name, size_t length)
+static void escaped(struct text_stream *s, const char *name, size_t length, bool escape_backslash)
 {
     for (size_t i = 0; name && name[i] && i < length; ++i) {
         if (name[i] == '\n')
             text_string(s, "\\012");
-        else if (name[i] == '\\')
+        else if (name[i] == '\\' && escape_backslash)
             text_string(s, "\\134");
         else
             text_bytes(s, name + i, 1);
@@ -235,7 +236,7 @@ static void status(struct task *t, struct text_stream *s,
 {
     const struct task *viewer = sched_current_task();
     text_string(s, "Name:\t");
-    escaped(s, t->name ? t->name : "?", 15);
+    escaped(s, t->name ? t->name : "?", 15, true);
     const char *state = t->state == TASK_EXITED    ? "Z (zombie)"
                         : t->state == TASK_STOPPED ? "T (stopped)"
                         : t->state == TASK_BLOCKED ? "S (sleeping)"
@@ -357,26 +358,40 @@ static void status(struct task *t, struct text_stream *s,
     text_string(s, "\n");
     proc_task_identity_fields(t, s);
 }
-/** @brief Emit the kernel's stored resource limits, including realtime priority.
+/** @brief Emit every resource limit in Linux /proc/PID/limits order and format.
  * @param t Live target. @param s Required stream; query never changes limits.
  */
 static void limits(struct task *t, struct text_stream *s)
 {
-    struct task_rlimit_state *l = sched_task_limits(t);
-    const char *names[] = {"Max open files",   "Max address space", "Max pending signals",
-                           "Max stack size",   "Max processes",     "Max core file size",
-                           "Max locked memory", "Max file size", "Max realtime priority"};
-    const char *units[] = {"files", "bytes", "signals", "bytes", "processes", "bytes", "bytes", "bytes", ""};
-    struct linux_rlimit64 *values[] = {&l->nofile, &l->as,   &l->sigpending, &l->stack,
-                                       &l->nproc,  &l->core, &l->memlock, &l->fsize,
-                                       &l->rtprio};
-    text_string(s, "Limit                     Soft Limit           Hard Limit           Units\n");
-    for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); ++i) {
-        text_string(s, names[i]);
-        for (size_t p = __builtin_strlen(names[i]); p < 26; ++p)
+    struct linux_rlimit64 snapshot[LINUX_RLIM_NLIMITS];
+    if (sched_task_rlimits_snapshot(t, snapshot)) return;
+    static const struct {
+        const char *name, *units;
+    } rows[LINUX_RLIM_NLIMITS] = {
+        [LINUX_RLIMIT_CPU] = {"Max cpu time", "seconds"},
+        [LINUX_RLIMIT_FSIZE] = {"Max file size", "bytes"},
+        [LINUX_RLIMIT_DATA] = {"Max data size", "bytes"},
+        [LINUX_RLIMIT_STACK] = {"Max stack size", "bytes"},
+        [LINUX_RLIMIT_CORE] = {"Max core file size", "bytes"},
+        [LINUX_RLIMIT_RSS] = {"Max resident set", "bytes"},
+        [LINUX_RLIMIT_NPROC] = {"Max processes", "processes"},
+        [LINUX_RLIMIT_NOFILE] = {"Max open files", "files"},
+        [LINUX_RLIMIT_MEMLOCK] = {"Max locked memory", "bytes"},
+        [LINUX_RLIMIT_AS] = {"Max address space", "bytes"},
+        [LINUX_RLIMIT_LOCKS] = {"Max file locks", "locks"},
+        [LINUX_RLIMIT_SIGPENDING] = {"Max pending signals", "signals"},
+        [LINUX_RLIMIT_MSGQUEUE] = {"Max msgqueue size", "bytes"},
+        [LINUX_RLIMIT_NICE] = {"Max nice priority", NULL},
+        [LINUX_RLIMIT_RTPRIO] = {"Max realtime priority", NULL},
+        [LINUX_RLIMIT_RTTIME] = {"Max realtime timeout", "us"},
+    };
+    text_string(s, "Limit                     Soft Limit           Hard Limit           Units     \n");
+    for (unsigned i = 0; i < LINUX_RLIM_NLIMITS; ++i) {
+        text_string(s, rows[i].name);
+        for (size_t p = __builtin_strlen(rows[i].name); p < 26; ++p)
             text_string(s, " ");
         for (unsigned j = 0; j < 2; ++j) {
-            uint64_t n = j ? values[i]->rlim_max : values[i]->rlim_cur;
+            uint64_t n = j ? snapshot[i].rlim_max : snapshot[i].rlim_cur;
             uint64_t before = s->position;
             if (n == UINT64_MAX)
                 text_string(s, "unlimited");
@@ -386,7 +401,11 @@ static void limits(struct task *t, struct text_stream *s)
             while (used++ < 21)
                 text_string(s, " ");
         }
-        text_string(s, units[i]);
+        if (rows[i].units) {
+            text_string(s, rows[i].units);
+            for (size_t p = __builtin_strlen(rows[i].units); p < 10; ++p)
+                text_string(s, " ");
+        }
         text_string(s, "\n");
     }
 }
@@ -503,14 +522,28 @@ static void region_memory(struct task *t, const struct task_vma *v, struct map_c
             m->locked += 4096;
     }
 }
+/** @brief Append a pathname or label at the Linux maps pathname column.
+ * @param s Output after the inode separator. @param line_start Start of the row.
+ * @param name Borrowed pathname or label. Newlines are escaped.
+ */
+static void map_name(struct text_stream *s, uint64_t line_start, const char *name)
+{
+    const unsigned width = 25 + 6 * sizeof(void *) - 1;
+    while (s->position - line_start < width)
+        text_bytes(s, " ", 1);
+    text_bytes(s, " ", 1);
+    escaped(s, name, SIZE_MAX, false);
+}
+
 /** @brief Render maps header from owned backing, preserving deleted object names.
  * @param t Target. @param v VMA. @param s Output. @return Zero or metadata errno.
  */
 static int map_header(struct task *t, const struct task_vma *v, struct text_stream *s)
 {
-    text_hex(s, v->start, 16);
+    uint64_t line_start = s->position;
+    hex_min(s, v->start, 8);
     text_string(s, "-");
-    text_hex(s, v->end, 16);
+    hex_min(s, v->end, 8);
     text_string(s, " ");
     char perms[] = {(v->prot & 1) ? 'r' : '-', (v->prot & 2) ? 'w' : '-', (v->prot & 4) ? 'x' : '-',
                     (v->flags & TASK_VMA_FLAG_SHARED) ? 's' : 'p', ' '};
@@ -530,15 +563,15 @@ static int map_header(struct task *t, const struct task_vma *v, struct text_stre
     hex_min(s, (st.st_dev & 255u) | ((st.st_dev >> 12) & 0xfffff00u), 2);
     text_string(s, " ");
     text_unsigned(s, st.st_ino);
+    /* Linux emits the inode/path separator even for unnamed mappings. */
+    text_string(s, " ");
     if (path && path->mount) {
         char *name = kernel_malloc(VFS_PATH_MAX + sizeof(" (deleted)"));
         if (!name)
             return -ENOMEM;
         int rc = proc_object_target(path, name, VFS_PATH_MAX + sizeof(" (deleted)"));
-        if (!rc) {
-            text_string(s, " ");
-            escaped(s, name, SIZE_MAX);
-        }
+        if (!rc)
+            map_name(s, line_start, name);
         kernel_free(name);
         if (rc)
             return rc;
@@ -550,10 +583,8 @@ static int map_header(struct task *t, const struct task_vma *v, struct text_stre
                                     sched_task_mm(t)->program_break_base < v->end
                                 ? "[heap]"
                                 : NULL;
-        if (label) {
-            text_string(s, " ");
-            text_string(s, label);
-        }
+        if (label)
+            map_name(s, line_start, label);
     }
     text_string(s, "\n");
     return 0;
@@ -642,10 +673,13 @@ static int maps(struct task *t, const char *leaf, struct text_stream *s)
         }
     }
     if (!rc && rollup && first != UINT64_MAX) {
-        text_hex(s, first, 16);
+        uint64_t line_start = s->position;
+        hex_min(s, first, 8);
         text_string(s, "-");
-        text_hex(s, last, 16);
-        text_string(s, " ---p 00000000 00:00 0 [rollup]\n");
+        hex_min(s, last, 8);
+        text_string(s, " ---p 00000000 00:00 0 ");
+        map_name(s, line_start, "[rollup]");
+        text_string(s, "\n");
         smaps_fields(&total, s);
     }
     kernel_free(counts.entries);

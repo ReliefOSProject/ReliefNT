@@ -232,14 +232,16 @@ static void memory_views(void)
     fixture_pte_count = 4;
     fixture_cached_phys = 0x1000;
     read_all("/proc/self/maps");
-    const char *text = strstr(output, "0000000000400000-0000000000402000 r-xp");
-    const char *data = strstr(output, "0000000000402000-0000000000404000 rw-p");
-    const char *stack = strstr(output, "0000000000409000-000000000040a000 rw-p");
-    assert(text && data > text && stack > data && strstr(stack, "[stack]"));
-    assert(strstr(text, "123456789 00:00 0"));
+    const char *text = strstr(output, "00400000-00402000 r-xp 123456789 00:00 0 \n");
+    const char *data = strstr(output, "00402000-00404000 rw-p 00000000 00:00 0 \n");
+    const char *stack = strstr(output, "00409000-0040a000 rw-p");
+    assert(text && data && stack && data > text && stack > data);
+    assert(strstr(stack, "[stack]\n") == stack + 73);
     read_all("/proc/self/statm");
     assert(!strcmp(output, "5 3 2 2 0 3 0\n"));
     read_all("/proc/self/smaps_rollup");
+    assert(strstr(output, "00400000-0040a000 ---p") == output);
+    assert(strstr(output, "[rollup]\n") == output + 73);
     assert(strstr(output, "Rss: 12 kB\n") && strstr(output, "Pss: 10 kB\n"));
     assert(strstr(output, "Shared_Dirty: 4 kB\n") && strstr(output, "Private_Dirty: 4 kB\n"));
     assert(strstr(output, "Anonymous: 8 kB\n") && strstr(output, "Referenced: 12 kB\n"));
@@ -429,6 +431,11 @@ int main(void)
     assert(!strcmp(output, "2\t0\t18446744073709551615\n"));
     read_all("/proc/self/limits");
     assert(strstr(output, "Max open files"));
+    assert(strstr(output, "Max cpu time") && strstr(output, "Max nice priority"));
+    unsigned limit_lines = 0;
+    for (const char *cursor = output; *cursor; ++cursor)
+        if (*cursor == '\n') ++limit_lines;
+    assert(limit_lines == LINUX_RLIM_NLIMITS + 1);
     const char *realtime = strstr(output, "Max realtime priority");
     unsigned long long realtime_soft, realtime_hard;
     assert(realtime && sscanf(realtime, "Max realtime priority %llu %llu",

@@ -22,7 +22,7 @@ class ProcfsTests(unittest.TestCase):
                                 "fs/vfs/attributes.c", "fs/proc/mount.c", "fs/nsfs/namespace.c", "fs/proc/views.c",
                                 "kernel/syscall/fd/proc.c", "kernel/syscall/event/timerfd.c", "fs/vfs/exec_file.c",
                                 "kernel/sched/identity.c", "kernel/sched/user_namespace.c",
-                                "kernel/sched/pid_namespace.c", "kernel/init/uts.c",
+                                "kernel/sched/pid_namespace.c", "kernel/sched/task.c", "kernel/init/uts.c",
                                 "fs/security/access.c", "net/namespace/namespace.c",
                                 "net/ipv6/state.c", *network_sources, "-o", executable],
                                cwd=ROOT, check=True)

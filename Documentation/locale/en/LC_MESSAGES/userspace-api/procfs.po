@@ -194,10 +194,11 @@ msgstr "Virtual size, RSS, shared mappings, code, and data/stack in units of 409
 msgid "``maps``"
 msgstr "``maps``"
 
-msgid "按地址排序的 VMA、权限、完整文件偏移、实际设备号/inode，以及持有对象的 当前路径或 deleted 后缀；匿名区域标注 heap/stack/vDSO/vvar。"
+msgid "按地址排序的 VMA、权限、完整文件偏移、实际设备号/inode，以及持有对象的 当前路径或 deleted 后缀。匿名区域可标注 heap/stack/vDSO/vvar。 地址宽度、路径对齐和路径换行转义遵循 Linux 格式。"
 msgstr ""
 "Address-sorted VMAs, permissions, full file offsets, actual device numbers/inodes, and current "
-"paths of retained objects or a deleted suffix; anonymous regions are labeled heap/stack/vDSO/vvar."
+"paths of retained objects or a deleted suffix. Anonymous regions can carry heap/stack/vDSO/vvar labels. "
+"Address widths, pathname alignment, and newline escaping in paths follow the Linux format."
 
 msgid "``smaps``、``smaps_rollup``"
 msgstr "``smaps``, ``smaps_rollup``"
@@ -210,12 +211,8 @@ msgstr ""
 msgid "``limits``"
 msgstr "``limits``"
 
-msgid "展示内核支持的九项资源限制：文件数、地址空间、待处理信号、栈、进程数、 core 大小、锁定内存、普通文件大小和实时优先级。实时优先级限制支持查询、 修改与继承，实时调度策略尚未实现。"
-msgstr ""
-"Displays nine resource limits supported by the kernel: file count, address space, pending "
-"signals, stack, process count, core size, locked memory, regular file size, and realtime "
-"priority. The realtime-priority limit can be queried, modified, and inherited. Realtime "
-"scheduling policies have not yet been implemented."
+msgid "按 Linux 顺序展示全部 16 项资源限制。CPU 与 nice 限制已执行。 各项的执行范围见资源限制说明。"
+msgstr "Displays all 16 resource limits in Linux order. CPU and nice limits are enforced. See the resource-limit documentation for the enforcement scope of each entry."
 
 msgid "``auxv``"
 msgstr "``auxv``"

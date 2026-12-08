@@ -18,6 +18,8 @@ int sound_service_card_snapshot(uint32_t index, uint32_t *out_id,
 static unsigned proc_entropy_calls;
 static bool proc_entropy_fails = true;
 static uint8_t proc_entropy_next = 1;
+struct kernel_spinlock scheduler_lock = KERNEL_SPINLOCK_INIT;
+void kernel_poll_readiness_notify(void) {}
 
 /** @brief Supply distinguishable samples for the real proc UUID handlers.
  * @param buffer Writable byte array. @param length Must be 16 bytes.
@@ -252,13 +254,13 @@ int time_clock_get(int clock, struct linux_timespec *out)
     out->tv_nsec = 0;
     return 0;
 }
-static struct fixture_pte {
-    const struct address_space *as;
 uint64_t time_realtime_snapshot(struct linux_timespec *value)
 {
     time_clock_get(LINUX_CLOCK_REALTIME, value);
     return 0;
 }
+static struct fixture_pte {
+    const struct address_space *as;
     uint64_t page, phys, flags;
 } fixture_ptes[32];
 static unsigned fixture_pte_count;
@@ -815,6 +817,10 @@ static void test_proc_mount_namespace_handles(void)
     assert(entry.type == RELIEFOS_FS_TYPE_SYMLINK && !strcmp(entry.name, "pid"));
     assert(proc_readdir("/proc/43/ns", &cursor, &entry) == 1);
     assert(entry.type == RELIEFOS_FS_TYPE_SYMLINK && !strcmp(entry.name, "pid_for_children"));
+    assert(proc_readdir("/proc/43/ns", &cursor, &entry) == 1);
+    assert(entry.type == RELIEFOS_FS_TYPE_SYMLINK && !strcmp(entry.name, "ipc"));
+    assert(proc_readdir("/proc/43/ns", &cursor, &entry) == 1);
+    assert(entry.type == RELIEFOS_FS_TYPE_SYMLINK && !strcmp(entry.name, "cgroup"));
     assert(!proc_readdir("/proc/43/ns", &cursor, &entry));
     cursor = 0;
     bool listed = false;
