@@ -30,6 +30,9 @@ swap 槽引用，不把设备 PFN 当作 RAM。``oom_score_adj`` 的读取和写
 exec 保留既有用量。``RLIMIT_NICE`` 限制无初始用户命名空间 ``CAP_SYS_NICE``
 的调用者提升优先级，目标 nice 值须满足 ``20 - nice <= rlim_cur``。
 ``setpriority`` 和 ``sched_setattr`` 在调度器锁内检查并更新 nice 值。
+``getpriority`` 与 ``setpriority`` 支持单个任务、进程组和实际 UID。
+查询返回匹配任务中最小的 nice 值，进程组和 UID 的批量修改逐个检查权限。
+进程组 ID 按调用者的 PID 命名空间解析，UID 按用户命名空间映射。
 
 ``RLIMIT_DATA`` 接受用户态设置，生效范围由数据段和映射的限额检查确定。
 ``RLIMIT_RSS`` 和 ``RLIMIT_LOCKS`` 的限额值可读写，与现代 Linux 的行为一致。

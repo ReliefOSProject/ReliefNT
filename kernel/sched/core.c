@@ -659,7 +659,7 @@ int sched_task_priority_set(uint32_t pid, int priority, const struct task *calle
     kernel_spin_lock_irqsave(&scheduler_lock, &flags);
     struct task *task = sched_find(pid);
     if (!task || task->pid == 0 || task->kind != TASK_KIND_USER ||
-        task->state == TASK_EXITED) {
+        (task->state == TASK_EXITED && !(task->flags & TASK_FLAG_WAITABLE_CHILD))) {
         kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
         return -LINUX_ESRCH;
     }

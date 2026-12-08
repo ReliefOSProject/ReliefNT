@@ -175,6 +175,61 @@ static bool process_same_owner(const struct task *caller, const struct task *tar
     return caller->euid == target->uid || caller->euid == target->euid;
 }
 
+/** @brief Read or update one task's Linux nice value.
+ * @param caller Execution-owned caller with stable credentials.
+ * @param target Borrowed task or NULL for a missing PID.
+ * @param value Requested nice value for an update.
+ * @param set True to update, false to query.
+ * @return Zero on update, 20 minus the nice value on query, or negative errno.
+ */
+static int process_priority_one(struct task *caller,struct task *target,int32_t value,bool set)
+{
+    if (!target || target->kind != TASK_KIND_USER ||
+        (target->state == TASK_EXITED && !(target->flags & TASK_FLAG_WAITABLE_CHILD)))
+        return -LINUX_ESRCH;
+    if (!set) return 20-target->priority;
+    if (!process_same_owner(caller,target) &&
+        !task_ns_capable(caller,target->user_ns,CAP_SYS_NICE)) return -LINUX_EPERM;
+    return sched_task_priority_set(target->pid,value,caller,NULL);
+}
+
+/** @brief Apply Linux process, process-group or real-UID nice selection.
+ * @param caller Execution-owned caller whose namespaces scope the lookup.
+ * @param which Native PRIO_PROCESS, PRIO_PGRP or PRIO_USER selector.
+ * @param who Namespace-relative ID or zero to select the caller's ID.
+ * @param value Requested nice value for an update.
+ * @param set True to update, false to query.
+ * @return Zero on update, 20 minus the lowest nice value on query, or negative errno.
+ * Group updates continue through permission failures and keep successful changes.
+ */
+static int process_priority(struct task *caller,int32_t which,uint32_t who,int32_t value,bool set)
+{
+    if (which < LINUX_PRIO_PROCESS || which > LINUX_PRIO_USER) return -LINUX_EINVAL;
+    if (!caller) return -LINUX_ESRCH;
+    if (which == LINUX_PRIO_PROCESS)
+        return process_priority_one(caller,process_find_pid(caller,who,true),value,set);
+    uint32_t id;
+    if (which == LINUX_PRIO_PGRP) {
+        id=who ? pid_namespace_group_global(caller->pid_ns,who) : caller->process_group;
+        if (!id) return -LINUX_ESRCH;
+    } else {
+        id=who ? user_namespace_id_to_kernel(caller->user_ns,false,who) : caller->uid;
+        if (id == UINT32_MAX) return -LINUX_ESRCH;
+    }
+    int result=-LINUX_ESRCH;
+    for (uint32_t i=0;; ++i) {
+        struct task *target=sched_task_at(i);
+        if (!target) break;
+        uint32_t task_id=which == LINUX_PRIO_PGRP ? target->process_group : target->uid;
+        if (task_id != id || !pid_namespace_task_nr(target,caller->pid_ns)) continue;
+        int rc=process_priority_one(caller,target,value,set);
+        if (rc == -LINUX_ESRCH) continue;
+        if ((set && (rc < 0 || result == -LINUX_ESRCH)) || (!set && rc > result))
+            result=rc;
+    }
+    return result;
+}
+
 /** @brief Commit global UIDs with namespace-root capability transitions.
  * @param task Execution-owned caller retaining its user namespace.
  * @param real Next global real UID. @param effective Next global effective UID.
@@ -1292,26 +1347,9 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
         if (result) return result == -LINUX_EACCES ? -LINUX_EPERM : result;
         return 20 - priority;
     }
-    if (number == LINUX_SYS_GETPRIORITY || number == LINUX_SYS_SETPRIORITY) {
-        struct task *current = sched_current_task();
-        uint32_t requested_pid = (uint32_t)a1;
-        if (a0 != 0) {
-            return -RELIEFOS_EINVAL;
-        }
-        struct task *selected = process_find_pid(current, requested_pid, true);
-        if (!selected || selected->kind != TASK_KIND_USER ||
-            selected->state == TASK_EXITED) return -LINUX_ESRCH;
-        if (number == LINUX_SYS_SETPRIORITY) {
-            /* Execution ownership pins credentials/lifetime. Linux permits
-             * a renice child to lower its same-owner parent's priority; PID
-             * inequality alone is not a privilege boundary. */
-            if (!process_same_owner(current, selected) &&
-                !task_ns_capable(current, selected->user_ns, CAP_SYS_NICE))
-                return -LINUX_EPERM;
-            return sched_task_priority_set(selected->pid, (int32_t)a2, current, NULL);
-        }
-        return 20 - sched_task_priority(selected->pid, 0, 0);
-    }
+    if (number == LINUX_SYS_GETPRIORITY || number == LINUX_SYS_SETPRIORITY)
+        return process_priority(sched_current_task(),(int32_t)a0,(uint32_t)a1,(int32_t)a2,
+                                number == LINUX_SYS_SETPRIORITY);
     if (number == LINUX_SYS_GETRLIMIT || number == LINUX_SYS_SETRLIMIT || number == LINUX_SYS_PRLIMIT64)
         return process_resource_limit(number, a0, a1, a2, a3);
     return -RELIEFOS_ENOSYS;

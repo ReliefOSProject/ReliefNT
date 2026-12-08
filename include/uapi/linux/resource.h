@@ -4,6 +4,10 @@
 #include <stdint.h>
 #include <linux/time.h>
 
+#define LINUX_PRIO_PROCESS 0
+#define LINUX_PRIO_PGRP 1
+#define LINUX_PRIO_USER 2
+
 struct linux_rlimit64 {
     uint64_t rlim_cur;
     uint64_t rlim_max;
