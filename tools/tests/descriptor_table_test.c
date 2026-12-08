@@ -1645,9 +1645,26 @@ static void test_path_status_flags(void)
     assert(fd>=0 && !task_fd_descriptor_flags(task,fd));
     assert(syscall_legacy_descriptors(LINUX_SYS_FCNTL,fd,LINUX_F_GETFL,0,0,0,0)==LINUX_O_PATH);
     task_discard_file_fd(task,fd);
+
+    const uint32_t sync_modes[] = {LINUX_O_SYNC, LINUX_O_DSYNC};
+    for (size_t i = 0; i < sizeof(sync_modes) / sizeof(sync_modes[0]); ++i) {
+        uint32_t file_status = LINUX_O_RDWR | LINUX_O_NOFOLLOW | sync_modes[i];
+        fd = syscall_open_object(&ns, task, LINUX_AT_FDCWD, (uintptr_t)"/module.ko",
+            file_status | LINUX_O_CLOEXEC | LINUX_O_NOCTTY | LINUX_O_CREAT, 0600);
+        assert(fd >= 0);
+        assert(syscall_legacy_descriptors(LINUX_SYS_FCNTL, fd, LINUX_F_GETFL, 0, 0, 0, 0) == file_status);
+        assert(syscall_legacy_descriptors(LINUX_SYS_FCNTL, fd, LINUX_F_GETFD, 0, 0, 0, 0) == LINUX_FD_CLOEXEC);
+        alias = task_duplicate_file_fd(task, fd, 0, 0);
+        assert(alias >= 0);
+        assert(!syscall_legacy_descriptors(LINUX_SYS_FCNTL, alias, LINUX_F_SETFL, LINUX_O_NONBLOCK, 0, 0, 0));
+        assert(syscall_legacy_descriptors(LINUX_SYS_FCNTL, fd, LINUX_F_GETFL, 0, 0, 0, 0) ==
+            (file_status | LINUX_O_NONBLOCK));
+        task_discard_file_fd(task, alias);
+        task_discard_file_fd(task, fd);
+    }
     writer_namespace_close(&ns,task,&root);
     sched_task_file_release(task);descriptor_dispatch_task=NULL;free(task);
-    puts("PASS O_PATH status is observable via F_GETFL, survives dup, and denies F_SETFL/ioctl");
+    puts("PASS F_GETFL reports O_PATH and shared file status, including O_SYNC and O_DSYNC");
 }
 
 static void test_regular_inode_writer_ofd_lifetime(void)

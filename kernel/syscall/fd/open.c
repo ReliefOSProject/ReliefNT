@@ -129,6 +129,7 @@ int64_t syscall_open_object_resolve(struct vfs_namespace *ns,struct task *task,i
         LINUX_O_APPEND|LINUX_O_NONBLOCK|LINUX_O_DSYNC|LINUX_O_ASYNC|LINUX_O_DIRECT|
         LINUX_O_LARGEFILE|LINUX_O_DIRECTORY|LINUX_O_NOFOLLOW|LINUX_O_NOATIME|
         LINUX_O_CLOEXEC|LINUX_O_SYNC|LINUX_O_PATH|LINUX_O_TMPFILE;
+    if (flags & (LINUX_O_SYNC & ~LINUX_O_DSYNC)) flags |= LINUX_O_DSYNC;
     if(flags&LINUX_O_PATH)flags&=LINUX_O_PATH|LINUX_O_DIRECTORY|LINUX_O_NOFOLLOW|LINUX_O_CLOEXEC;
     bool tmpfile=(flags&(LINUX_O_TMPFILE&~LINUX_O_DIRECTORY))!=0;
     if(tmpfile && (!(flags&LINUX_O_DIRECTORY) ||

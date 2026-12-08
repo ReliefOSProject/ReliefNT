@@ -36,6 +36,8 @@ utimensat(fd, NULL, times, 0) 更新该 fd 持有的 inode，改名或 unlink �
 ``fcntl(F_GETFL)`` 返回 ``O_PATH`` 以及打开时保留的 ``O_DIRECTORY`` 和
 ``O_NOFOLLOW``，不包含由 ``F_GETFD`` 查询的 close-on-exec 标志。复制描述符
 保留同一打开状态；``F_SETFL`` 和 ``ioctl`` 对 ``O_PATH`` 描述符返回 ``EBADF``。
+普通文件通过 ``F_GETFL`` 报告同步打开状态 ``O_SYNC`` 或 ``O_DSYNC``。
+通过副本调用 ``F_SETFL`` 更新非阻塞或追加状态时，同步状态保留在共享打开描述中。
 
 ``flock`` 支持普通文件和实际打开的设备节点，包括 ``/dev/console``。
 设备描述符以只读、只写或读写方式打开时，均可取得共享锁或独占锁。锁使用实际

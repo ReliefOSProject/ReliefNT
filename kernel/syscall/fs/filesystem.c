@@ -65,7 +65,6 @@ int64_t syscall_openat2(uint64_t dirfd, uint64_t pathname,
     if (how.resolve & RESOLVE_BENEATH) lookup |= VFS_LOOKUP_BENEATH;
     if (how.resolve & RESOLVE_IN_ROOT) lookup |= VFS_LOOKUP_IN_ROOT;
     if (how.resolve & RESOLVE_CACHED) lookup |= VFS_LOOKUP_CACHED;
-    if (how.flags & (LINUX_O_SYNC & ~LINUX_O_DSYNC)) how.flags |= LINUX_O_DSYNC;
     return syscall_open_object_resolve(task_lookup_namespace(task), task, (int32_t)dirfd,
                                        pathname, (uint32_t)how.flags, (uint32_t)how.mode, lookup);
 }
