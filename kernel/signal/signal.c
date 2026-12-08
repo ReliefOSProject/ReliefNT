@@ -352,20 +352,17 @@ static int signal_setup_frame(struct task *task, int sig,
         }
         if (sleeping) {
             struct linux_timespec clock_value;
-            uint64_t now = task->nanosleep_deadline;
-            if (!time_clock_get(task->nanosleep_clock, &clock_value)) {
-                const uint64_t tick_ns = 1000000000ULL / RELIEFNT_TICK_HZ;
-                now = (uint64_t)clock_value.tv_sec * RELIEFNT_TICK_HZ +
-                    (uint64_t)clock_value.tv_nsec / tick_ns +
-                    ((uint64_t)clock_value.tv_nsec % tick_ns != 0);
-            }
-            uint64_t ticks = task->nanosleep_deadline > now ? task->nanosleep_deadline - now : 0;
-            struct linux_timespec remaining = {(int64_t)(ticks / RELIEFNT_TICK_HZ),
-                (int64_t)((ticks % RELIEFNT_TICK_HZ) * (1000000000ULL / RELIEFNT_TICK_HZ))};
+            uint64_t deadline = task->nanosleep_deadline_ns;
+            uint64_t now = deadline;
+            if (!time_clock_get(task->nanosleep_clock, &clock_value))
+                now = time_timespec_ns(clock_value.tv_sec, clock_value.tv_nsec);
+            uint64_t left = deadline > now ? deadline - now : 0;
+            struct linux_timespec remaining = {left / RELIEFNT_NSEC_PER_SEC,
+                                               left % RELIEFNT_NSEC_PER_SEC};
             if (task->nanosleep_remaining &&
                 user_copy_to_task(task, task->nanosleep_remaining, &remaining, sizeof(remaining)) < 0)
                 frame->rax = (uint64_t)-14LL;
-            task->nanosleep_deadline = task->nanosleep_remaining = 0;
+            task->nanosleep_deadline_ns = task->nanosleep_remaining = 0;
         }
         if (task->waiting_queue) kernel_wait_queue_remove(task->waiting_queue, task);
         syscall_record_lock_cancel(task);
@@ -776,7 +773,7 @@ void kernel_signal_reset_handlers(struct task *task)
     task->signal_stack_size = 0;
     task->signal_stack_flags = 0;
     task->restart_syscall = 0;
-    task->nanosleep_deadline = task->nanosleep_remaining = 0;
+    task->nanosleep_deadline_ns = task->nanosleep_remaining = 0;
     task->sigwait_deadline = task->sigwait_mask = 0;
     task->sigwait_active = 0;
     for (int sig = 1; sig < LINUX_NSIG; ++sig) {

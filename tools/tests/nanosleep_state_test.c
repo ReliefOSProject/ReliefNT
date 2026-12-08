@@ -6,6 +6,7 @@ static struct task current;
 static uint64_t ticks = 100;
 static uint64_t wall_offset = 100000;
 static int64_t monotonic_offset;
+static uint64_t sub_tick_ns;
 static unsigned blocked;
 struct task *sched_current_task(void) { return &current; }
 struct task *sched_find(uint32_t pid) { (void)pid; return &current; }
@@ -33,7 +34,7 @@ int time_clock_get(int32_t clock, struct linux_timespec *value)
     uint64_t now = clock == LINUX_CLOCK_REALTIME ? ticks + wall_offset :
         (uint64_t)((int64_t)ticks + monotonic_offset);
     *value = (struct linux_timespec){now / RELIEFNT_TICK_HZ,
-                                   (now % RELIEFNT_TICK_HZ) * (1000000000 / RELIEFNT_TICK_HZ)};
+        (now % RELIEFNT_TICK_HZ) * (RELIEFNT_NSEC_PER_SEC / RELIEFNT_TICK_HZ) + sub_tick_ns};
     return 0;
 }
 static long call(int clock, int flags, struct linux_timespec *request, void *remaining)
@@ -53,25 +54,25 @@ int main(void)
     assert(call(0, LINUX_TIMER_ABSTIME, &value, NULL) == 0);
     value.tv_nsec = 15000000;
     assert(call(1, 0, &value, &remaining) == KERNEL_SYSCALL_BLOCKED);
-    assert(current.wake_tick == 102 && current.nanosleep_deadline == 102);
+    assert(current.wake_tick == 102 && current.nanosleep_deadline_ns == 1015000000);
     value.tv_sec = 500;
     ++ticks;
     assert(call(1, 0, &value, &remaining) == KERNEL_SYSCALL_BLOCKED);
-    assert(current.nanosleep_deadline == 102);
+    assert(current.nanosleep_deadline_ns == 1015000000);
     ++ticks;
-    assert(call(1, 0, &value, &remaining) == 0 && !current.nanosleep_deadline);
+    assert(call(1, 0, &value, &remaining) == 0 && !current.nanosleep_deadline_ns);
     assert(remaining.tv_sec == 77 && remaining.tv_nsec == 88);
     value = (struct linux_timespec){1001, 40000000};
     assert(call(0, LINUX_TIMER_ABSTIME, &value, &remaining) == KERNEL_SYSCALL_BLOCKED);
-    assert(current.wake_tick == 104 && !current.nanosleep_remaining);
+    assert(current.wake_tick == 103 && !current.nanosleep_remaining);
     ticks = 104;
     assert(call(0, LINUX_TIMER_ABSTIME, &value, &remaining) == 0);
     value = (struct linux_timespec){INT64_MAX, 999999999};
     assert(call(1, 0, &value, NULL) == KERNEL_SYSCALL_BLOCKED);
-    assert(current.nanosleep_deadline > ticks && current.nanosleep_deadline < UINT64_MAX / 2);
+    assert(current.nanosleep_deadline_ns == INT64_MAX);
     /* NTP disciplines CLOCK_MONOTONIC independently of raw scheduler ticks.
      * A relative wait must neither vanish nor gain that accumulated offset. */
-    current.nanosleep_deadline = 0;
+    current.nanosleep_deadline_ns = 0;
     ticks = 4000;
     monotonic_offset = 4;
     value = (struct linux_timespec){0, 5000000};
@@ -84,5 +85,33 @@ int main(void)
     assert(current.wake_tick == ticks + 1);
     ++ticks;
     assert(call(1, 0, &value, NULL) == 0);
-    puts("PASS nanosleep: raw pointers, timespec validation, zero, rounding, retained deadline, realtime absolute, overflow");
+
+    ticks = 100;
+    monotonic_offset = 0;
+    sub_tick_ns = 6000000;
+    value = (struct linux_timespec){1, 8000000};
+    assert(call(1, LINUX_TIMER_ABSTIME, &value, &remaining) == KERNEL_SYSCALL_BLOCKED);
+    sub_tick_ns = 7999999;
+    assert(call(1, LINUX_TIMER_ABSTIME, &value, &remaining) == KERNEL_SYSCALL_BLOCKED);
+    sub_tick_ns = 8000000;
+    assert(call(1, LINUX_TIMER_ABSTIME, &value, &remaining) == 0);
+    assert(remaining.tv_sec == 77 && remaining.tv_nsec == 88);
+
+    sub_tick_ns = 6000000;
+    value = (struct linux_timespec){0, 10000000};
+    assert(call(1, 0, &value, NULL) == KERNEL_SYSCALL_BLOCKED);
+    ++ticks;
+    sub_tick_ns = 1;
+    assert(call(1, 0, &value, NULL) == KERNEL_SYSCALL_BLOCKED);
+    sub_tick_ns = 5999999;
+    assert(call(1, 0, &value, NULL) == KERNEL_SYSCALL_BLOCKED);
+    sub_tick_ns = 6000000;
+    assert(call(1, 0, &value, NULL) == 0);
+
+    value = (struct linux_timespec){1020, 0};
+    assert(call(0, LINUX_TIMER_ABSTIME, &value, NULL) == KERNEL_SYSCALL_BLOCKED);
+    assert(current.wake_tick == ticks + 1);
+    wall_offset += 2500;
+    assert(call(0, LINUX_TIMER_ABSTIME, &value, NULL) == 0);
+    puts("PASS nanosleep: validation, exact deadlines, rounding, NTP offset, clock step and overflow");
 }

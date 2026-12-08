@@ -627,7 +627,7 @@ struct task {
     uint32_t signal_stack_flags;
     /* Number plus one while the kernel owns a suspended invocation. */
     uint64_t restart_syscall;
-    uint64_t nanosleep_deadline;
+    uint64_t nanosleep_deadline_ns;
     uint64_t nanosleep_remaining;
     int32_t nanosleep_clock;
     uint64_t sigwait_deadline;

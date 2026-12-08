@@ -420,7 +420,7 @@ int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flag
     child->ptrace_single_step = false;
     child->core_dump = NULL;
     child->core_dumped = false;
-    child->nanosleep_deadline = child->nanosleep_remaining = 0;
+    child->nanosleep_deadline_ns = child->nanosleep_remaining = 0;
     child->sigwait_deadline = child->sigwait_mask = 0;
     child->signalfd_waiting = false;
     child->signalfd_wait_mask = 0;
