@@ -25,6 +25,9 @@ GPU 支持限于已实现的设备与能力，不等于通用 Linux DRM 驱动�
 独立失败，定向测试通过不能称为完整 ABI 或 POSIX 认证。
 CPU 统计精度仍为 10 ms，不包含独立 IRQ、softirq、iowait 和完整子进程统计。
 
-资源限制接口对尚未实现的 ``RLIMIT_CPU``、``RLIMIT_RSS``、``RLIMIT_LOCKS``、
-``RLIMIT_MSGQUEUE``、``RLIMIT_NICE`` 和 ``RLIMIT_RTTIME`` 返回 ``EINVAL``。
-用户态可以跳过这些项目；内核不接受或执行这些限制。
+资源限制接口接受 Linux 定义的全部 16 个编号。``RLIMIT_CPU`` 和
+``RLIMIT_NICE`` 已执行；Linux 本身不执行 ``RLIMIT_RSS`` 与 ``RLIMIT_LOCKS``。
+``RLIMIT_MSGQUEUE``、``RLIMIT_RTTIME``、``RLIMIT_RTPRIO`` 和 ``RLIMIT_CORE``
+当前只保留、报告并继承配置，分别因为 POSIX 消息队列、实时调度或 core
+文件生成功能尚未实现而没有作用。其余限制的执行范围见
+``Documentation/core-api/resource-limits.rst``。

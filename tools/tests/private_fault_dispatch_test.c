@@ -188,6 +188,25 @@ struct task *userland_schedule_from_frame(struct trap_frame *frame)
 }
 void kernel_signal_force_fault(struct task *task, int sig, int code, uint64_t addr)
 { assert(task == current && sig && code && addr == fault_address && writer_owned()); atomic_fetch_add(&signals, 1); }
+
+/** @brief The modeled tasks have no pending fatal signals. */
+int kernel_signal_fatal_pending(const struct task *task)
+{ (void)task; return 0; }
+
+/** @brief Fail if this fault fixture reaches CPU-limit signal delivery. */
+int kernel_signal_enqueue(struct task *task, bool process, int signal_number,
+                          const struct linux_siginfo *info)
+{
+    (void)task; (void)process; (void)signal_number; (void)info;
+    abort();
+}
+
+/** @brief Fail if this fixture tries to wake a receiver for a CPU-limit signal. */
+void sched_wake_process_signal(uint32_t tgid, uint64_t bit)
+{
+    (void)tgid; (void)bit;
+    abort();
+}
 __attribute__((noreturn)) void bugcheck_trap(const char *reason, const struct trap_frame *frame, uint64_t address)
 { (void)reason; (void)frame; (void)address; abort(); }
 __attribute__((noreturn)) void bugcheck_exception(uint64_t a, uint64_t b, uint64_t c, uint64_t d,
@@ -366,6 +385,7 @@ static struct task *new_task(void)
     struct task *task = calloc(1, sizeof(*task)); assert(task);
 #endif
     task->kind = TASK_KIND_USER; task->pid = 123;
+    task->limits.cpu = (struct linux_rlimit64){LINUX_RLIM_INFINITY, LINUX_RLIM_INFINITY};
     assert(address_space_create(sched_task_as(task)));
     return task;
 }

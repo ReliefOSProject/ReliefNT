@@ -45,6 +45,8 @@ static void reset_world(void)
         members[i].kind = TASK_KIND_USER;
         members[i].running_cpu = i ? SCHED_CPU_NONE : 0;
         members[i].limits.references = 1;
+        members[i].limits.cpu = (struct linux_rlimit64){LINUX_RLIM_INFINITY,
+                                                         LINUX_RLIM_INFINITY};
         members[i].limits.sigpending.rlim_cur = 256;
     }
     current_task[0] = &members[0];

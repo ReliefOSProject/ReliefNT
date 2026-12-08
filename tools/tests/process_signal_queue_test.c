@@ -14,6 +14,8 @@ uint32_t smp_current_cpu(void) { return 0; }
 uint32_t smp_cpu_count(void) { return 1; }
 bool smp_cpu_online(uint32_t cpu) { return cpu == 0; }
 uint64_t time_ticks(void) { return scheduler_ticks; }
+uint64_t time_uptime_us(void)
+{ return scheduler_ticks * (1000000 / RELIEFNT_TICK_HZ); }
 int time_clock_get(int32_t clock, struct linux_timespec *out)
 {
     (void)clock;

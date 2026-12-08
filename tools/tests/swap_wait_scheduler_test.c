@@ -26,6 +26,14 @@ void kernel_free(void *memory) { free(memory); }
 /** @brief This fixture delivers no fatal signal. @param task Candidate. @return Zero. */
 int kernel_signal_fatal_pending(const struct task *task) { (void)task; return 0; }
 
+/** @brief Fail if a wait test with unlimited CPU time queues a signal. */
+int kernel_signal_enqueue(struct task *task, bool process, int signal_number,
+                          const struct linux_siginfo *info)
+{
+    (void)task; (void)process; (void)signal_number; (void)info;
+    abort();
+}
+
 /** @brief Verify real timed blocking, timer wake, and exit exclusion.
  * @return Zero once the blocked task is woken and an exited task stays exited.
  * CPU ownership survives the block until the real frame-scheduling boundary.

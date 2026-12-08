@@ -315,6 +315,7 @@ int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flag
     task_fair_reset(child);
     child->limits = *sched_task_limits(parent);
     child->limits.references = 1;
+    child->limits.cpu_ticks = 0;
     child->shared_limits = NULL;
     child->shared_mm = NULL;
     child->vfork_parent = NULL;

@@ -634,6 +634,10 @@ int64_t sched_process_identity(uint32_t pid, bool session)
  */
 int sched_task_priority(uint32_t pid, int priority, int set)
 {
+    if (set) {
+        int applied;
+        return sched_task_priority_set(pid, priority, NULL, &applied) ? -1 : applied;
+    }
     uint64_t flags;
     kernel_spin_lock_irqsave(&scheduler_lock, &flags);
     struct task *task = sched_find(pid);
@@ -642,17 +646,44 @@ int sched_task_priority(uint32_t pid, int priority, int set)
         kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
         return -1;
     }
-    if (set) {
-        for (uint32_t cpu = 0; cpu < SMP_MAX_CPUS; ++cpu) fair_account_cpu(cpu, fair_now());
-        if (priority < -20) priority = -20;
-        if (priority > 19) priority = 19;
-        task->priority = priority;
-        if (task->fair.initialized)
-            fair_reweight_task(task);
-    }
     int result = task->priority;
     kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
     return result;
+}
+
+/** @copydoc sched_task_priority_set */
+int sched_task_priority_set(uint32_t pid, int priority, const struct task *caller,
+                            int *applied_priority)
+{
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    struct task *task = sched_find(pid);
+    if (!task || task->pid == 0 || task->kind != TASK_KIND_USER ||
+        task->state == TASK_EXITED) {
+        kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+        return -LINUX_ESRCH;
+    }
+    if (priority < -20) priority = -20;
+    if (priority > 19) priority = 19;
+    if (caller && priority < task->priority &&
+        (uint64_t)(20 - priority) > sched_task_limits(task)->nice.rlim_cur &&
+        !task_ns_capable(caller, NULL, CAP_SYS_NICE)) {
+        kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+        return -LINUX_EACCES;
+    }
+    if (caller && (task->cap_permitted & ~caller->cap_permitted) &&
+        !task_ns_capable(caller, task->user_ns, CAP_SYS_NICE)) {
+        kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+        return -LINUX_EPERM;
+    }
+    for (uint32_t cpu = 0; cpu < SMP_MAX_CPUS; ++cpu)
+        fair_account_cpu(cpu, fair_now());
+    task->priority = priority;
+    if (task->fair.initialized)
+        fair_reweight_task(task);
+    if (applied_priority) *applied_priority = priority;
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    return 0;
 }
 
 /**

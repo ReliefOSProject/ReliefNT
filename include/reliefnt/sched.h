@@ -535,6 +535,42 @@ int64_t sched_get_process_session(uint32_t pid);
  * @return Priority on read/update or a negative error.
  */
 int sched_task_priority(uint32_t pid, int priority, int set);
+/** @brief Atomically enforce RLIMIT_NICE and set a task's nice priority.
+ * @param pid Target task identifier. @param priority New nice value.
+ * @param caller Execution-owned caller credentials, or NULL for a trusted kernel update.
+ * @param applied_priority Optional output receiving the clamped value.
+ * @return Zero, -ESRCH for a missing task, or -EACCES when the target's
+ * RLIMIT_NICE does not permit this priority increase. Returns -EPERM when
+ * the target has additional permitted capabilities and the caller lacks
+ * CAP_SYS_NICE in the target's user namespace.
+ * Syscall callers check target ownership before calling this function.
+ */
+int sched_task_priority_set(uint32_t pid, int priority, const struct task *caller,
+                            int *applied_priority);
+/** @brief Snapshot one Linux resource limit under scheduler serialization.
+ * @param task Stable target task. @param resource Linux RLIMIT identifier.
+ * @param value Output limit. @return Zero or -EINVAL for an invalid argument.
+ */
+int sched_task_rlimit_get(const struct task *task, uint32_t resource,
+                          struct linux_rlimit64 *value);
+/** @brief Snapshot all Linux resource limits in one scheduler transaction.
+ * @param task Stable target task. @param values Output array of LINUX_RLIM_NLIMITS.
+ * @return Zero or -EINVAL for an invalid argument.
+ */
+int sched_task_rlimits_snapshot(const struct task *task,
+                                struct linux_rlimit64 values[LINUX_RLIM_NLIMITS]);
+/** @brief Atomically update a Linux resource limit and return its old value.
+ * @param task Stable target task. @param resource Linux RLIMIT identifier.
+ * @param value New soft and hard limits, with soft no greater than hard.
+ * @param cap_sys_resource True when caller may raise the hard limit.
+ * @param old_value Optional output receiving the previous limit.
+ * @return Zero, -EINVAL for an invalid limit, or -EPERM for an unauthorized
+ * hard-limit increase. Caller holds execution ownership, not scheduler_lock.
+ */
+int sched_task_rlimit_set(struct task *task, uint32_t resource,
+                          const struct linux_rlimit64 *value,
+                          bool cap_sys_resource,
+                          struct linux_rlimit64 *old_value);
 /**
  * @brief Kill every task attached to pty_id except keep_pid; returns the count.
  */

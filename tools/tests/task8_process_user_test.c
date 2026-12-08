@@ -6,6 +6,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#include <reliefnt/lock.h>
 #include "../../kernel/syscall/process/process.c"
 #include <reliefnt/swap.h>
 #include <reliefnt/syscall_internal.h>
@@ -15,18 +16,38 @@ static uint64_t swapped;
 static uint64_t unmapped;
 static bool contended;
 static unsigned prepares, action_changes;
+static bool limits_locked;
+struct kernel_spinlock scheduler_lock = KERNEL_SPINLOCK_INIT;
+
+void kernel_spin_lock_irqsave(struct kernel_spinlock *lock, uint64_t *flags)
+{
+    assert(lock == &scheduler_lock && !limits_locked);
+    limits_locked = true;
+    *flags = 0;
+}
+
+void kernel_spin_unlock_irqrestore(struct kernel_spinlock *lock, uint64_t flags)
+{
+    assert(lock == &scheduler_lock && limits_locked && !flags);
+    limits_locked = false;
+}
+
 struct task *sched_current_task(void) { return &current; }
 struct task *sched_find(uint32_t pid)
 { return pid==current.pid ? &current : external_task && external_task->pid==pid ? external_task : NULL; }
+struct task *sched_task_at(uint32_t index)
+{ return index == 0 ? &current : index == 1 ? external_task : NULL; }
 int swap_prepare_user_range(struct task *task,uint64_t address,uint64_t length,bool writing)
 {
-    (void)writing; assert(task==&current && length<=128);++prepares;
+    (void)writing; assert(task==&current && length<=128 && !limits_locked);++prepares;
     if(address<4096 || address==unmapped)return -LINUX_EFAULT;
     if(address==swapped){if(contended)return SWAP_STORAGE_CONTENDED;swapped=0;}
     return 0;
 }
 bool user_range_ok(uint64_t address,uint64_t length)
 { return address>=4096 && length<=UINT64_MAX-address && address!=swapped && address!=unmapped; }
+int user_range_readable(uint64_t address,uint64_t length)
+{ return user_range_ok(address,length) ? 0 : -LINUX_EFAULT; }
 bool user_range_writable(uint64_t address,uint64_t length) { return user_range_ok(address,length); }
 void sched_block_current(void) { assert(0); }
 int kernel_signal_set_action(struct task *task,int number,uint64_t handler,uint64_t mask,

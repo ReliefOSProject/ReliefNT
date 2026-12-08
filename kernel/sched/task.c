@@ -124,6 +124,8 @@ void task_zero(struct task *task)
         ((uint8_t *)task)[i] = 0;
     }
     task->ptrace_orig_rax = UINT64_MAX;
+    task->limits.cpu = (struct linux_rlimit64){LINUX_RLIM_INFINITY,
+                                             LINUX_RLIM_INFINITY};
     task_fair_bind(task);
 }
 
@@ -151,12 +153,18 @@ static void task_init_limits(struct task *task)
     if (threads < 20) threads = 20;
     if (threads > 0x3fffffff) threads = 0x3fffffff;
     task->limits = (struct task_rlimit_state){.references = 1,
+        .cpu = {LINUX_RLIM_INFINITY, LINUX_RLIM_INFINITY},
         .nofile = {SCHED_TASK_NOFILE_DEFAULT, SCHED_NR_OPEN},
         .sigpending = {threads / 2, threads / 2},
         .nproc = {threads / 2, threads / 2},
         /* INIT_RLIMITS includes CORE even when CONFIG_COREDUMP is disabled. */
         .core = {0, LINUX_RLIM_INFINITY},
         .fsize = {LINUX_RLIM_INFINITY, LINUX_RLIM_INFINITY},
+        .rss = {LINUX_RLIM_INFINITY, LINUX_RLIM_INFINITY},
+        .locks = {LINUX_RLIM_INFINITY, LINUX_RLIM_INFINITY},
+        .msgqueue = {819200, 819200},
+        .rttime = {LINUX_RLIM_INFINITY, LINUX_RLIM_INFINITY},
+        .nice = {0, 0},
         /* Linux's initial realtime-priority limit is zero. */
         .rtprio = {0, 0},
         /* Linux v6.14 resource.h MLOCK_LIMIT / INIT_RLIMITS. */
@@ -165,6 +173,93 @@ static void task_init_limits(struct task *task)
         .data = {LINUX_RLIM_INFINITY, LINUX_RLIM_INFINITY},
         /* include/uapi/linux/resource.h:_STK_LIM and INIT_RLIMITS. */
         .stack = {8ULL * 1024ULL * 1024ULL, LINUX_RLIM_INFINITY}};
+}
+
+/** @brief Resolve a Linux resource number to its stored limit.
+ * @param limits Process limits held under scheduler_lock.
+ * @param resource Linux RLIMIT identifier.
+ * @return Borrowed slot, or NULL for an invalid identifier.
+ */
+static struct linux_rlimit64 *task_rlimit_slot(struct task_rlimit_state *limits,
+                                              uint32_t resource)
+{
+    switch (resource) {
+    case LINUX_RLIMIT_CPU: return &limits->cpu;
+    case LINUX_RLIMIT_FSIZE: return &limits->fsize;
+    case LINUX_RLIMIT_DATA: return &limits->data;
+    case LINUX_RLIMIT_STACK: return &limits->stack;
+    case LINUX_RLIMIT_CORE: return &limits->core;
+    case LINUX_RLIMIT_RSS: return &limits->rss;
+    case LINUX_RLIMIT_NPROC: return &limits->nproc;
+    case LINUX_RLIMIT_NOFILE: return &limits->nofile;
+    case LINUX_RLIMIT_MEMLOCK: return &limits->memlock;
+    case LINUX_RLIMIT_AS: return &limits->as;
+    case LINUX_RLIMIT_LOCKS: return &limits->locks;
+    case LINUX_RLIMIT_SIGPENDING: return &limits->sigpending;
+    case LINUX_RLIMIT_MSGQUEUE: return &limits->msgqueue;
+    case LINUX_RLIMIT_NICE: return &limits->nice;
+    case LINUX_RLIMIT_RTPRIO: return &limits->rtprio;
+    case LINUX_RLIMIT_RTTIME: return &limits->rttime;
+    default: return NULL;
+    }
+}
+
+/** @copydoc sched_task_rlimit_get */
+int sched_task_rlimit_get(const struct task *task, uint32_t resource,
+                          struct linux_rlimit64 *value)
+{
+    if (!task || !value) return -LINUX_EINVAL;
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    struct linux_rlimit64 *stored = task_rlimit_slot(sched_task_limits(task), resource);
+    if (stored) *value = *stored;
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    return stored ? 0 : -LINUX_EINVAL;
+}
+
+/** @copydoc sched_task_rlimits_snapshot */
+int sched_task_rlimits_snapshot(const struct task *task,
+                                struct linux_rlimit64 values[LINUX_RLIM_NLIMITS])
+{
+    if (!task || !values) return -LINUX_EINVAL;
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    struct task_rlimit_state *limits = sched_task_limits(task);
+    for (uint32_t resource = 0; resource < LINUX_RLIM_NLIMITS; ++resource) {
+        struct linux_rlimit64 *stored = task_rlimit_slot(limits, resource);
+        if (!stored) {
+            kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+            return -LINUX_EINVAL;
+        }
+        values[resource] = *stored;
+    }
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    return 0;
+}
+
+/** @copydoc sched_task_rlimit_set */
+int sched_task_rlimit_set(struct task *task, uint32_t resource,
+                          const struct linux_rlimit64 *value,
+                          bool cap_sys_resource,
+                          struct linux_rlimit64 *old_value)
+{
+    if (!task || !value || value->rlim_cur > value->rlim_max)
+        return -LINUX_EINVAL;
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    struct linux_rlimit64 *stored = task_rlimit_slot(sched_task_limits(task), resource);
+    if (!stored) {
+        kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+        return -LINUX_EINVAL;
+    }
+    if (!cap_sys_resource && value->rlim_max > stored->rlim_max) {
+        kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+        return -LINUX_EPERM;
+    }
+    if (old_value) *old_value = *stored;
+    *stored = *value;
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    return 0;
 }
 
 /**
@@ -555,6 +650,7 @@ int64_t sched_create_user_task(const char *name, uint64_t entry, uint64_t stack_
             task->priority = parent->priority;
             task->limits = *sched_task_limits(parent);
             task->limits.references = 1;
+            task->limits.cpu_ticks = 0;
             (*sched_task_umask(task)) = (*sched_task_umask(parent));
             task->process_group = parent->process_group;
             task->process_session = parent->process_session;

@@ -13,6 +13,9 @@ static unsigned long query_walks;
 static bool measure_fault_context;
 static unsigned forbidden_fault_calls;
 static unsigned file_errors, terminal_faults;
+uint64_t fair_now(void) { return 0; }
+int storage_sync_file(const struct storage_node *node, uint64_t start, uint64_t end)
+{ (void)node; (void)start; (void)end; return 0; }
 bool storage_inode_swap_active(const struct storage_inode_ref *inode)
 { (void)inode; return false; }
 static bool measure_cache;

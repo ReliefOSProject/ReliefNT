@@ -67,9 +67,8 @@ static int process_prepare_user(struct task *task, uint64_t address, uint64_t si
  * @brief Implement Linux get/set/prlimit ordering and process-wide limit updates.
  * Input is captured before an overlapping old-limit output is written. Linux
  * commits the update before reporting an old-limit copy fault; preserve that.
- * RTPRIO is stored and inherited even while realtime scheduling is unavailable.
- * Limit identifiers not implemented by this kernel return EINVAL so userspace
- * can distinguish them from an unavailable syscall.
+ * All Linux resource identifiers remain available through the native ABI.
+ * Limits without an enforcement point remain available for queries and updates.
  * @param number Resource-limit syscall number.
  * @param a0 First syscall argument. @param a1 Second syscall argument.
  * @param a2 Third syscall argument. @param a3 Fourth syscall argument.
@@ -118,7 +117,7 @@ static int64_t process_resource_limit(uint64_t number, uint64_t a0, uint64_t a1,
         target=sched_task_identity_task((struct task_identity *)identity_slot->name);
     else
 #endif
-        target=combined && (uint32_t)a0 ? process_find_pid(caller, (uint32_t)a0, false) : caller;
+        target=combined && (uint32_t)a0 ? process_find_pid(caller, (uint32_t)a0, true) : caller;
     if (!target) return -LINUX_ESRCH;
     if (combined && caller != target && !task_ns_capable(caller, target->user_ns, CAP_SYS_RESOURCE) &&
         (caller->uid != target->uid || caller->uid != target->euid || caller->uid != target->suid ||
@@ -128,23 +127,13 @@ static int64_t process_resource_limit(uint64_t number, uint64_t a0, uint64_t a1,
     if (setting && next.rlim_cur > next.rlim_max) return -LINUX_EINVAL;
     if (setting && resource == LINUX_RLIMIT_NOFILE && next.rlim_max > SCHED_NR_OPEN)
         return -LINUX_EPERM;
-    struct task_rlimit_state *limits = sched_task_limits(target);
-    struct linux_rlimit64 *stored;
-    if (resource == LINUX_RLIMIT_NOFILE) stored = &limits->nofile;
-    else if (resource == LINUX_RLIMIT_AS) stored = &limits->as;
-    else if (resource == LINUX_RLIMIT_DATA) stored = &limits->data;
-    else if (resource == LINUX_RLIMIT_SIGPENDING) stored = &limits->sigpending;
-    else if (resource == LINUX_RLIMIT_STACK) stored = &limits->stack;
-    else if (resource == LINUX_RLIMIT_NPROC) stored = &limits->nproc;
-    /* Core-file generation is unavailable, as on Linux CONFIG_COREDUMP=n.
-     * The process limit still has normal query, update and inheritance rules. */
-    else if (resource == LINUX_RLIMIT_CORE) stored = &limits->core;
-    else if (resource == LINUX_RLIMIT_MEMLOCK) stored = &limits->memlock;
-    else if (resource == LINUX_RLIMIT_FSIZE) stored = &limits->fsize;
-    else if (resource == LINUX_RLIMIT_RTPRIO) stored = &limits->rtprio;
-    else return -LINUX_EINVAL;
-    if (setting && next.rlim_max > stored->rlim_max &&
-        !(task_initial_capabilities(caller) & (1ULL << CAP_SYS_RESOURCE))) return -LINUX_EPERM;
+    bool cap_sys_resource =
+        (task_initial_capabilities(caller) & (1ULL << CAP_SYS_RESOURCE)) != 0;
+    if (setting && !cap_sys_resource && old_pointer) {
+        int result = sched_task_rlimit_get(target, resource, &previous);
+        if (result) return result;
+        if (next.rlim_max > previous.rlim_max) return -LINUX_EPERM;
+    }
     if ((old_pointer || number == LINUX_SYS_GETRLIMIT) &&
         process_prepare_user(caller, old_pointer, sizeof(previous), true) ==
             KERNEL_SYSCALL_SWAP_CONTENDED) {
@@ -159,14 +148,31 @@ static int64_t process_resource_limit(uint64_t number, uint64_t a0, uint64_t a1,
 #endif
         return KERNEL_SYSCALL_SWAP_CONTENDED;
     }
-    previous = *stored;
-    if (setting) *stored = next;
+    int limit_result;
+    if (setting)
+        limit_result = sched_task_rlimit_set(target, resource, &next,
+                                             cap_sys_resource, &previous);
+    else if (old_pointer || number == LINUX_SYS_GETRLIMIT)
+        limit_result = sched_task_rlimit_get(target, resource, &previous);
+    else
+        limit_result = 0;
+    if (limit_result) return limit_result;
     if (old_pointer || number == LINUX_SYS_GETRLIMIT) {
         if (!user_range_writable(old_pointer, sizeof(previous))) return -LINUX_EFAULT;
         for (uint32_t i = 0; i < sizeof(previous); ++i)
             ((uint8_t *)(uintptr_t)old_pointer)[i] = ((const uint8_t *)&previous)[i];
     }
     return 0;
+}
+
+/** @brief Check the ownership rule used by Linux priority operations.
+ * @param caller Borrowed credentials supplying the effective UID.
+ * @param target Borrowed credentials supplying the real and effective UIDs.
+ * @return True if the caller's effective UID matches either target UID.
+ */
+static bool process_same_owner(const struct task *caller, const struct task *target)
+{
+    return caller->euid == target->uid || caller->euid == target->euid;
 }
 
 /** @brief Commit global UIDs with namespace-root capability transitions.
@@ -893,16 +899,14 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
         if (attr.sched_policy != SCHED_OTHER || attr.sched_flags != 0 ||
             attr.sched_priority != 0 || attr.sched_runtime != 0 ||
             attr.sched_deadline != 0 || attr.sched_period != 0 ||
-            attr.sched_util_min != 0 || attr.sched_util_max != 0 ||
-            attr.sched_nice < -20 || attr.sched_nice > 19) {
+            attr.sched_util_min != 0 || attr.sched_util_max != 0) {
             return -RELIEFOS_EINVAL;
         }
-        if (current->euid && current != target &&
-            current->euid != target->uid && current->euid != target->euid) {
-            return -RELIEFOS_EPERM;
-        }
-        (void)sched_task_priority(target->pid, attr.sched_nice, 1);
-        return 0;
+        if (!process_same_owner(current, target) &&
+            !task_ns_capable(current, NULL, CAP_SYS_NICE))
+            return -LINUX_EPERM;
+        int rc = sched_task_priority_set(target->pid, attr.sched_nice, current, NULL);
+        return rc == -LINUX_EACCES ? -LINUX_EPERM : rc;
     }
     if (number == LINUX_SYS_PERSONALITY) {
         /* ReliefOS implements the native x86-64 Linux personality only.  The
@@ -1278,15 +1282,14 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
     }
     if (number == RELIEFOS_SYS_NICE) {
         struct task *task = sched_current_task();
-        int current = task ? task->priority : 0;
-        int next = current + (int)a0;
+        if (!task) return -LINUX_ESRCH;
+        int increment = (int32_t)a0;
+        if (increment < -40) increment = -40;
+        if (increment > 40) increment = 40;
         int priority;
-        if (next < -20) next = -20;
-        if (next > 19) next = 19;
-        priority = sched_task_priority(sched_current_pid(), next, 1);
-        if (priority < -20 || priority > 19) {
-            return -RELIEFOS_EINVAL;
-        }
+        int result = sched_task_priority_set(task->pid, task->priority + increment,
+                                             task, &priority);
+        if (result) return result == -LINUX_EACCES ? -LINUX_EPERM : result;
         return 20 - priority;
     }
     if (number == LINUX_SYS_GETPRIORITY || number == LINUX_SYS_SETPRIORITY) {
@@ -1295,35 +1298,19 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
         if (a0 != 0) {
             return -RELIEFOS_EINVAL;
         }
-        uint32_t target = requested_pid ? pid_namespace_translate_pid(current ? current->pid_ns : NULL,
-            requested_pid, false) : current ? current->pid : 0;
-        struct task *selected = sched_find(target);
-        if (!current || !selected || selected->kind != TASK_KIND_USER ||
+        struct task *selected = process_find_pid(current, requested_pid, true);
+        if (!selected || selected->kind != TASK_KIND_USER ||
             selected->state == TASK_EXITED) return -LINUX_ESRCH;
-        int requested_priority = (int)a2;
-        if (requested_priority < -20) requested_priority = -20;
-        if (requested_priority > 19) requested_priority = 19;
         if (number == LINUX_SYS_SETPRIORITY) {
             /* Execution ownership pins credentials/lifetime. Linux permits
              * a renice child to lower its same-owner parent's priority; PID
-             * inequality alone is not a privilege boundary. RLIMIT_NICE is
-             * currently unsupported, so raising requires CAP_SYS_NICE. */
-            bool privileged = task_ns_capable(current, selected->user_ns, CAP_SYS_NICE);
-            if (!privileged && current->euid != selected->uid &&
-                current->euid != selected->euid) return -LINUX_EPERM;
-            if (!privileged && requested_priority < selected->priority) return -LINUX_EACCES;
+             * inequality alone is not a privilege boundary. */
+            if (!process_same_owner(current, selected) &&
+                !task_ns_capable(current, selected->user_ns, CAP_SYS_NICE))
+                return -LINUX_EPERM;
+            return sched_task_priority_set(selected->pid, (int32_t)a2, current, NULL);
         }
-        {
-            int priority = sched_task_priority(target, requested_priority,
-                                                number == LINUX_SYS_SETPRIORITY);
-            if (priority < -20 || priority > 19) {
-                return -RELIEFOS_ENOENT;
-            }
-            if (number == LINUX_SYS_SETPRIORITY) {
-                return 0;
-            }
-            return 20 - priority;
-        }
+        return 20 - sched_task_priority(selected->pid, 0, 0);
     }
     if (number == LINUX_SYS_GETRLIMIT || number == LINUX_SYS_SETRLIMIT || number == LINUX_SYS_PRLIMIT64)
         return process_resource_limit(number, a0, a1, a2, a3);

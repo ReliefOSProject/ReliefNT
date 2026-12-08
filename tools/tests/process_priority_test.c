@@ -19,12 +19,36 @@ int sched_task_priority(uint32_t pid, int priority, int set)
     if (set) { ++updates; task->priority = priority; }
     return task->priority;
 }
+struct task *pid_namespace_find_task(const struct pid_namespace *viewer, uint32_t pid,
+                                    bool include_threads)
+{
+    (void)viewer;
+    struct task *task = sched_find(pid);
+    return task && (include_threads || task->pid == sched_task_tgid(task)) ? task : NULL;
+}
+int sched_task_priority_set(uint32_t pid, int priority, const struct task *requester,
+                            int *applied_priority)
+{
+    assert(requester == &caller);
+    struct task *task = sched_find(pid);
+    if (!task || task->kind != TASK_KIND_USER || task->state == TASK_EXITED)
+        return -LINUX_ESRCH;
+    if (priority < -20) priority = -20;
+    if (priority > 19) priority = 19;
+    if (priority < task->priority && !task_ns_capable(requester, NULL, CAP_SYS_NICE) &&
+        (uint64_t)(20 - priority) > sched_task_limits(task)->nice.rlim_cur)
+        return -LINUX_EACCES;
+    task->priority = priority;
+    ++updates;
+    if (applied_priority) *applied_priority = priority;
+    return 0;
+}
 
 int main(void)
 {
     caller = (struct task){.pid=41, .kind=TASK_KIND_USER, .state=TASK_READY,
         .uid=1000, .euid=1000, .priority=-10};
-    target = (struct task){.pid=42, .kind=TASK_KIND_USER, .state=TASK_READY,
+    target = (struct task){.pid=42, .tgid=40, .kind=TASK_KIND_USER, .state=TASK_READY,
         .uid=1000, .euid=1000, .priority=-10};
     /* The renice child may lower the priority of its same-owner parent. */
     assert(syscall_process_control(LINUX_SYS_SETPRIORITY,0,42,0,0)==0);
@@ -43,12 +67,17 @@ int main(void)
     assert(syscall_process_control(LINUX_SYS_SETPRIORITY,0,42,1,0)==0);
     target.euid=2000;target.uid=1000;
     assert(syscall_process_control(LINUX_SYS_SETPRIORITY,0,42,2,0)==0);
+    target.limits.nice.rlim_cur=20;
+    assert(syscall_process_control(LINUX_SYS_SETPRIORITY,0,42,0,0)==0);
+    assert(target.priority==0);
+    assert(syscall_process_control(LINUX_SYS_SETPRIORITY,0,42,-1,0)==-LINUX_EACCES);
     caller.uid=1000;caller.euid=3000;
     assert(syscall_process_control(LINUX_SYS_SETPRIORITY,0,42,3,0)==-LINUX_EPERM);
     caller.uid=caller.euid=0;
     assert(syscall_process_control(LINUX_SYS_SETPRIORITY,0,42,3,0)==-LINUX_EPERM);
     _Static_assert(CAP_SYS_NICE == 23, "Linux capability number");
     caller.cap_effective=1ULL<<CAP_SYS_NICE;
+    assert(task_ns_capable(&caller, target.user_ns, CAP_SYS_NICE));
     assert(syscall_process_control(LINUX_SYS_SETPRIORITY,0,42,-99,0)==0);
     assert(target.priority==-20);
     assert(syscall_process_control(LINUX_SYS_GETPRIORITY,0,42,0,0)==40);

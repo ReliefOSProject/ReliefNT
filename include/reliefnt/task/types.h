@@ -67,7 +67,6 @@ static inline uint32_t sched_exec_argument_limit(uint64_t stack_limit)
     return (uint32_t)limit;
 }
 #define SCHED_TASK_VMA_MAX 128u
-#define SCHED_TASK_TIMER_MAX 32u
 
 #define TASK_VMA_FLAG_PRIVATE 0x00000001u
 #define TASK_VMA_FLAG_ANON    0x00000002u
@@ -147,6 +146,8 @@ struct task_file {
     uint64_t aux;
     /* Per-descriptor device state; currently the evdev EVIOCGRAB token. */
     uint64_t aux2;
+    uint64_t eventfd_read_generation;
+    uint64_t eventfd_write_generation;
     /* Standard PCM device state owned by the open file description. */
     struct audio_file *audio_file;
     /* ALSA control state owned by the open file description. */
@@ -445,16 +446,23 @@ struct task_loader_state {
 
 struct task_rlimit_state {
     uint32_t references;
+    struct linux_rlimit64 cpu;
     struct linux_rlimit64 nofile;
     struct linux_rlimit64 as;
     struct linux_rlimit64 data;
+    struct linux_rlimit64 rss;
+    struct linux_rlimit64 locks;
+    struct linux_rlimit64 msgqueue;
+    struct linux_rlimit64 rttime;
     struct linux_rlimit64 sigpending;
     struct linux_rlimit64 stack;
     struct linux_rlimit64 nproc;
     struct linux_rlimit64 core;
     struct linux_rlimit64 memlock;
     struct linux_rlimit64 fsize;
+    struct linux_rlimit64 nice;
     struct linux_rlimit64 rtprio;
+    uint64_t cpu_ticks;
 };
 
 struct sysv_sem_array;

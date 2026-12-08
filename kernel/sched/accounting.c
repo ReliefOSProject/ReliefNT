@@ -17,11 +17,47 @@ static uint64_t cpu_accounting_add(uint64_t value, uint64_t delta)
     return delta > UINT64_MAX - value ? UINT64_MAX : value + delta;
 }
 
+/** @brief Queue a CPU-limit signal in the process's shared pending queue.
+ * @param task Live thread used to access the queue under scheduler_lock.
+ * @param signal_number SIGXCPU or SIGKILL.
+ */
+static void cpu_accounting_signal_process(struct task *task, int signal_number)
+{
+    uint64_t bit = 1ULL << (signal_number - 1);
+    if (__atomic_load_n(sched_task_process_pending(task), __ATOMIC_RELAXED) & bit) return;
+    if (signal_number != LINUX_SIGKILL &&
+        !((task->blocked_signals | task->sigwait_mask) & bit) &&
+        sched_task_actions(task)[signal_number].handler == 1) return;
+    if (!kernel_signal_enqueue(task, true, signal_number, NULL))
+        sched_wake_process_signal(sched_task_tgid(task), bit);
+}
+
+/** @brief Enforce process CPU soft/hard limits from accumulated CPU ticks.
+ * @param task CPU owner under scheduler_lock. @param delta Elapsed ticks.
+ * Caller holds scheduler_lock. Thread tasks share one resource state, so CPU
+ * usage across all CPUs and threads contributes to the same limit.
+ */
+static void cpu_accounting_rlimit(struct task *task, uint64_t delta)
+{
+    if (task->kind != TASK_KIND_USER || !delta) return;
+    struct task_rlimit_state *limits = sched_task_limits(task);
+    limits->cpu_ticks = cpu_accounting_add(limits->cpu_ticks, delta);
+    /* Exiting threads can still own a CPU until the final handoff. */
+    if (task->state == TASK_EXITED) return;
+    uint64_t seconds = limits->cpu_ticks / RELIEFNT_TICK_HZ;
+    if (seconds >= limits->cpu.rlim_max) {
+        cpu_accounting_signal_process(task, LINUX_SIGKILL);
+    } else if (seconds >= limits->cpu.rlim_cur) {
+        cpu_accounting_signal_process(task, LINUX_SIGXCPU);
+        ++limits->cpu.rlim_cur;
+    }
+}
+
 /** @brief Settle elapsed ticks and microseconds to the reserved CPU owner.
  * @param cpu Online CPU index below SMP_MAX_CPUS.
  * @param now Current shared scheduler time in microseconds.
  * Caller holds scheduler_lock. Keeps billing blocked, ready and exited owners
- * until reservation retirement. No allocation or reference transfer. */
+ * until reservation retirement. Crossing a CPU limit can queue a signal. */
 static void cpu_accounting_settle_at(uint32_t cpu, uint64_t now)
 {
     if (!smp_cpu_online(cpu)) {
@@ -45,6 +81,7 @@ static void cpu_accounting_settle_at(uint32_t cpu, uint64_t now)
     if (owner && owner->pid && owner->pid == current_pid[cpu] && owner->running_cpu == cpu) {
         cpu_accounting[cpu].busy_ticks = cpu_accounting_add(cpu_accounting[cpu].busy_ticks, delta);
         owner->cpu_ticks = cpu_accounting_add(owner->cpu_ticks, delta);
+        cpu_accounting_rlimit(owner, delta);
         if (!cpu_accounting[cpu].dispatching && now > start && cgroup2_account_cpu)
             cgroup2_account_cpu(owner, start, now, cpu_accounting[cpu].kernel_mode);
         if (cpu_accounting[cpu].kernel_mode) {
@@ -331,7 +368,7 @@ void sched_proc_snapshot(struct sched_proc_stats *out)
 
 /** @brief Settle the local CPU before changing syscall privilege attribution.
  * @param kernel True on entry, false immediately before direct user return.
- * IRQ-safe scheduler lock; no allocation, callbacks or lifetime transfer.
+ * Uses the IRQ-safe scheduler lock to settle usage and check CPU limits.
  */
 void sched_account_mode(bool kernel)
 {

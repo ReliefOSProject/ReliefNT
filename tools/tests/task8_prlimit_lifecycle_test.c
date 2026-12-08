@@ -14,6 +14,8 @@ static bool contended;
 bool kernel_execution_is_outermost(void) { return execution_lock_depth==1; }
 bool user_range_ok(uint64_t address,uint64_t size)
 { return address>=4096 && size<=UINT64_MAX-address; }
+int user_range_readable(uint64_t address,uint64_t size)
+{ return user_range_ok(address,size) ? 0 : -LINUX_EFAULT; }
 bool user_range_writable(uint64_t address,uint64_t size)
 { return user_range_ok(address,size); }
 int swap_prepare_user_range(struct task *task,uint64_t address,uint64_t size,bool writing)

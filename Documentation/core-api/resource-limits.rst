@@ -23,6 +23,20 @@ swap 槽引用，不把设备 PFN 当作 RAM。``oom_score_adj`` 的读取和写
 控制文件不套用普通文件大小配额。OpenSSH 的预认证沙箱可以将此限制降为
 零，不会因此获得不受限制的文件写入能力。
 
+三个系统调用接受 Linux 定义的全部 16 个资源编号。限额由同一进程内的线程
+共享，子进程继承父进程的设置。``RLIMIT_CPU`` 每 10 ms 记账一次，累计该进程
+所有线程的用户态和内核态 CPU 时间。达到软限额时排入 ``SIGXCPU`` 并将软限额
+提高一秒。达到硬限额时排入 ``SIGKILL``。fork 后子进程的 CPU 用量从零开始，
+exec 保留既有用量。``RLIMIT_NICE`` 限制无初始用户命名空间 ``CAP_SYS_NICE``
+的调用者提升优先级，目标 nice 值须满足 ``20 - nice <= rlim_cur``。
+``setpriority`` 和 ``sched_setattr`` 在调度器锁内检查并更新 nice 值。
+
+``RLIMIT_DATA`` 接受用户态设置，生效范围由数据段和映射的限额检查确定。
+``RLIMIT_RSS`` 和 ``RLIMIT_LOCKS`` 的限额值可读写，与现代 Linux 的行为一致。
+POSIX 消息队列、实时调度和 core 文件生成尚未实现，相应的 ``RLIMIT_MSGQUEUE``、
+``RLIMIT_RTPRIO``、``RLIMIT_RTTIME`` 和 ``RLIMIT_CORE`` 可配置并继承。
+``/proc/PID/limits`` 在同一次加锁中读取全部 16 项软、硬限额。
+
 任务枚举直接遍历调度器的任务表。``/proc`` 的进程列表、线程统计以及
 memfd 的可写共享映射检查不截断为前 64 个任务。描述符目录使用实际文件表
 和 PTY 别名，不截断为前 1024 个描述符。
