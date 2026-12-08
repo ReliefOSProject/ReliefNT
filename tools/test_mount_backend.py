@@ -59,6 +59,7 @@ class MountBackend(unittest.TestCase):
             source = Path(directory) / "iso-source"
             source.mkdir()
             (source / "demo.ko").write_bytes(b"native module snapshot data!")
+            (source / "payload.bin").write_bytes(b"".join(bytes([block]) * 2048 for block in range(40)))
             iso = Path(directory) / "readonly.iso"
             subprocess.run(["xorriso", "-as", "mkisofs", "-quiet", "-o", str(iso), str(source)], check=True)
             subprocess.run([str(binary), str(iso)], check=True, timeout=30)

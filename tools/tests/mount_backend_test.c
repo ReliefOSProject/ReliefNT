@@ -478,8 +478,12 @@ int storage_read_sectors(uint64_t lba,uint32_t sectors,void *buffer)
  * inode table, namespace walker and file read implementation. */
 static const uint8_t *iso_image;
 static size_t iso_image_size;
+static unsigned iso_read_requests;
+static uint32_t iso_max_read_blocks;
 int storage_read_iso_blocks(uint64_t lba,uint32_t blocks,void *buffer)
 {
+    ++iso_read_requests;
+    if (iso_max_read_blocks && blocks > iso_max_read_blocks) return -EIO;
     if(lba>SIZE_MAX/2048 || (size_t)blocks>SIZE_MAX/2048)return -5;
     size_t offset=(size_t)lba*2048,length=(size_t)blocks*2048;
     if(offset>iso_image_size || length>iso_image_size-offset)return -5;
@@ -566,6 +570,22 @@ static void iso_filesystem(const char *input)
     const void *copy=NULL;size_t length=0;
     assert(!vfs_kernel_read_file(&ns,"/demo.ko",&copy,&length) && length==28 && !memcmp(copy,content,28));
     vfs_kernel_file_free(copy,length);
+    vfs_path_put(&held);
+    assert(!vfs_path_lookup(&ns,&root,&root,"payload.bin",VFS_LOOKUP_FOLLOW,&held));
+    uint8_t page[4096];
+    unsigned requests = iso_read_requests;
+    assert(!vfs_path_read(&held,0,page,sizeof(page),&got) && got == sizeof(page));
+    assert(page[0] == 0 && page[2047] == 0 && page[2048] == 1 && page[4095] == 1);
+    assert(!vfs_path_read(&held,sizeof(page),page,sizeof(page),&got) && got == sizeof(page));
+    assert(page[0] == 2 && page[2047] == 2 && page[2048] == 3 && page[4095] == 3);
+    assert(iso_read_requests == requests + 1);
+    iso_max_read_blocks = 2;
+    requests = iso_read_requests;
+    assert(!vfs_path_read(&held,32 * 2048,page,sizeof(page),&got) && got == sizeof(page));
+    assert(page[0] == 32 && page[2047] == 32 && page[2048] == 33 && page[4095] == 33);
+    assert(iso_read_requests == requests + 2);
+    iso_max_read_blocks = 0;
+    assert(!vfs_path_read(&held,40 * 2048 - 1,page,sizeof(page),&got) && got == 1 && page[0] == 39);
     vfs_path_put(&held);vfs_path_put(&root);assert(!vfs_namespace_destroy(&ns));
     assert(!storage_inode_volume_busy(0));
     assert(test_memory_detach(volume)==image);initial_optical_namespace();free(image);iso_image=NULL;iso_image_size=0;
