@@ -42,6 +42,13 @@ int task_udp_send(struct task_file *f, const void *b, uint32_t n, uint32_t flags
 { (void)f; (void)b; (void)n; (void)flags; (void)a; (void)l; abort(); }
 short net_socket_poll_fd(int32_t h, uint32_t p, short e)
 { (void)h; (void)p; (void)e; abort(); }
+int net_socket_read_view(int32_t handle, struct net_tcp_read_view *view)
+{ (void)handle; (void)view; abort(); }
+int net_socket_copy_receive(int32_t handle, void *buffer, uint32_t length,
+                            uint32_t offset, bool peek)
+{ (void)handle; (void)buffer; (void)length; (void)offset; (void)peek; abort(); }
+int net_socket_wait_receive(int32_t handle, uint32_t cursor, uint32_t offset)
+{ (void)handle; (void)cursor; (void)offset; abort(); }
 int task_packet_recv(struct task_file *file, void *data, uint32_t length,
                      uint32_t flags, uint64_t address, uint64_t address_length)
 { (void)file; (void)data; (void)length; (void)flags; (void)address; (void)address_length; abort(); }
@@ -153,6 +160,13 @@ int user_range_readable(uint64_t p, uint64_t size)
 bool user_range_writable(uint64_t p, uint64_t size) { return user_range_ok(p, size) && p != readonly; }
 int user_copy_to_task(struct task *task, uint64_t p, const void *source, uint64_t size)
 { assert(task == &current); if (!user_range_writable(p, size)) return -LINUX_EFAULT; memcpy((void *)p, source, size); return 0; }
+int user_copy_from_task(struct task *task, void *destination, uint64_t p, uint64_t size)
+{
+    assert(task == &current);
+    if (!user_range_ok(p, size)) return -LINUX_EFAULT;
+    memcpy(destination, (const void *)p, size);
+    return 0;
+}
 struct kernel_object_table *kernel_objects(void) { return NULL; }
 void *kernel_object_lookup(struct kernel_object_table *table, uint32_t id, enum kernel_object_type type)
 { (void)table; assert(type == KERNEL_OBJECT_SOCKET); return id >= 1 && id <= 2 ? &peers[id - 1] : NULL; }
