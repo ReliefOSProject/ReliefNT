@@ -120,9 +120,12 @@ evdev 进度只取对应设备、VT 和 OFD grab 可见的事件；另一终端�
 自身返回 ``EINVAL``；目标的最后一个打开文件描述引用关闭后移除监视项。
 
 ``EPOLLEXCLUSIVE`` 可在 ``EPOLL_CTL_ADD`` 中用于管道和套接字等支持等待的文件，
-使同一就绪通知最多唤醒一个独占 epoll 等待者。它不能与 ``EPOLLONESHOT``、
-优先级事件或嵌套 epoll 组合。``EPOLL_CTL_MOD`` 可把已有独占项改为普通项，
-但不能在修改时设置 ``EPOLLEXCLUSIVE``。普通轮询等待者仍会收到就绪通知。
+使监视同一目标的 epoll 实例使用独占等待队列唤醒。一次就绪通知可能唤醒一个或多个
+实例，具体数量取决于源等待队列和通知事件。事件掩码只允许 ``EPOLLIN``、``EPOLLOUT``、
+``EPOLLERR``、``EPOLLHUP``、``EPOLLWAKEUP`` 和 ``EPOLLET``；``EPOLLPRI``、
+``EPOLLRDNORM``、``EPOLLRDBAND``、``EPOLLWRNORM``、``EPOLLWRBAND``、``EPOLLMSG``、
+``EPOLLONESHOT`` 和嵌套 epoll 均不允许。独占项不能通过 ``EPOLL_CTL_MOD`` 修改，
+需先删除，再以所需标志重新添加。普通轮询等待者仍会收到就绪通知。
 
 对 ``AF_UNIX`` 流套接字，对端读完一个发送片段或让满队列腾出空间时，边沿触发的
 监听会重新收到 ``EPOLLOUT``，即使两次等待之间没有观察到不可写状态。

@@ -710,6 +710,7 @@ void time_on_tick(void)
     sound_service_tick();
     usb_poll();
     sched_on_tick();
+    kernel_poll_fallback_notify();
     kthread_tick();
     kernel_workqueue_tick();
 }

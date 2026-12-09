@@ -66,6 +66,14 @@ uint64_t time_ticks(void)
     return fake_ticks;
 }
 
+uint64_t time_realtime_snapshot(struct linux_timespec *value)
+{
+    if (value) *value = (struct linux_timespec){0};
+    return 0;
+}
+
+bool kernel_random_ready(void) { return false; }
+
 int time_clock_get(int32_t id, struct linux_timespec *out)
 { assert(id == LINUX_CLOCK_REALTIME); *out = (struct linux_timespec){0}; return 0; }
 
@@ -91,6 +99,13 @@ void sched_wake_interruptible(struct task *task)
         task->wake_tick = 0;
         task->state = TASK_READY;
     }
+}
+
+bool sched_try_wake_interruptible(struct task *task)
+{
+    if (!task || task->state != TASK_BLOCKED || task->vfork_child) return false;
+    sched_wake_interruptible(task);
+    return task->state == TASK_READY;
 }
 
 struct kernel_object_table *kernel_objects(void) { return &objects; }
@@ -288,9 +303,11 @@ static void check_unix_write_edge(struct task_file *writer)
     assert(syscall_epoll_wait(4, (uintptr_t)&event, 1, 0) == 1 && event.events == EPOLLOUT);
     assert(!syscall_epoll_wait(4, (uintptr_t)&event, 1, 0));
 
-    /* Incoming data refreshes only input. Sending nothing cannot refresh output. */
+    /* Linux reports the full current readiness mask when a source callback
+     * queues an edge-triggered watch. A zero-byte send creates no new edge. */
     assert(task_socket_write(&receiver, "x", 1) == 1);
-    assert(syscall_epoll_wait(4, (uintptr_t)&event, 1, 0) == 1 && event.events == EPOLLIN);
+    assert(syscall_epoll_wait(4, (uintptr_t)&event, 1, 0) == 1 &&
+           event.events == (EPOLLIN | EPOLLOUT));
     assert(task_socket_write(writer, "", 0) == 0);
     assert(task_socket_read(writer, bytes, 1) == 1 && bytes[0] == 'x');
     assert(!syscall_epoll_wait(4, (uintptr_t)&event, 1, 0));

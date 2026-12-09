@@ -530,7 +530,7 @@ static struct unix_socket *unix_alloc(uint32_t owner_pid, uint32_t type, struct 
     return socket;
 }
 
-static void unix_wake_peer(struct unix_socket *socket)
+static void unix_wake_peer(struct unix_socket *socket, uint32_t events)
 {
     struct unix_socket *peer;
     if (!socket || !socket->peer_handle) return;
@@ -538,7 +538,9 @@ static void unix_wake_peer(struct unix_socket *socket)
     if (!peer) return;
     (void)kernel_wait_queue_wake_all(&peer->wait_rx);
     (void)kernel_wait_queue_wake_all(&peer->wait_tx);
-    kernel_poll_readiness_notify();
+    if (events)
+        kernel_poll_readiness_notify_source(KERNEL_POLL_SOURCE_UNIX, peer->handle, events);
+    else kernel_poll_readiness_notify();
 }
 
 /**
@@ -604,6 +606,8 @@ static void unix_release_handle(uint32_t handle)
             if (peer->peer_handle == handle) peer->peer_handle = 0;
             (void)kernel_wait_queue_wake_all(&peer->wait_rx);
             (void)kernel_wait_queue_wake_all(&peer->wait_tx);
+            kernel_poll_readiness_notify_source(KERNEL_POLL_SOURCE_UNIX, peer->handle,
+                                                POLLIN | POLLHUP | POLLERR);
         }
     }
     (void)kernel_wait_queue_wake_all(&socket->wait_rx);
@@ -794,7 +798,7 @@ static int unix_read_data(struct task_file *file, void *buffer, uint32_t length,
             ++socket->rx_read;
             kernel_free(p);
             (void)kernel_wait_queue_wake_all(&socket->wait_tx);
-            kernel_poll_readiness_notify();
+            unix_wake_peer(socket, POLLOUT);
         }
         return result;
     }
@@ -834,6 +838,7 @@ static int unix_read_data(struct task_file *file, void *buffer, uint32_t length,
                 if (!ancillary) unix_rights_free(rights);
             }
         }
+        bool writable_edge = false;
         if (flags & MSG_PEEK) socket->rx_tail = tail;
         else {
             socket->rx_read += count;
@@ -846,11 +851,12 @@ static int unix_read_data(struct task_file *file, void *buffer, uint32_t length,
             bool released = unix_stream_retire_tx(socket, socket->rx_read);
             bool was_full = (socket->rx_head + 1u) % UNIX_SOCKET_RX_CAP == tail;
             if (released || was_full) {
+                writable_edge = true;
                 struct unix_socket *peer = unix_from_handle(socket->peer_handle);
                 if (peer) ++peer->tx_generation;
             }
         }
-        unix_wake_peer(socket);
+        unix_wake_peer(socket, writable_edge ? POLLOUT : 0);
         return (int)count;
     }
     struct unix_socket *peer = unix_from_handle(socket->peer_handle);
@@ -999,7 +1005,7 @@ static int unix_send_packet(struct task_file *file, struct unix_socket *peer,
     peer->packet_bytes += length;
     ++peer->rx_written;
     (void)kernel_wait_queue_wake_all(&peer->wait_rx);
-    kernel_poll_readiness_notify();
+    kernel_poll_readiness_notify_source(KERNEL_POLL_SOURCE_UNIX, peer->handle, POLLIN);
     return (int)length;
 }
 
@@ -1073,7 +1079,7 @@ static int unix_write_data(struct task_file *file, const void *buffer, uint32_t 
     peer->stream_tx_tail = tx;
     peer->stream_tx_charge += charge;
     (void)kernel_wait_queue_wake_all(&peer->wait_rx);
-    kernel_poll_readiness_notify();
+    kernel_poll_readiness_notify_source(KERNEL_POLL_SOURCE_UNIX, peer->handle, POLLIN);
     return (int)count;
 }
 
@@ -3381,7 +3387,7 @@ static int64_t unix_socket_dispatch(uint64_t number, uint64_t a0, uint64_t a1,
                 socket->peer_handle = 0;
                 socket->peer_path_len = 0;
                 socket->state = UNIX_SOCKET_OPEN;
-                kernel_poll_readiness_notify();
+                kernel_poll_readiness_notify_source(KERNEL_POLL_SOURCE_UNIX, socket->handle, POLLOUT);
                 return 0;
             }
             struct unix_socket *peer;
@@ -3392,7 +3398,7 @@ static int64_t unix_socket_dispatch(uint64_t number, uint64_t a0, uint64_t a1,
             socket->peer_path_len = peer->path_len;
             for (unsigned i = 0; i < peer->path_len; ++i) socket->peer_path[i] = peer->path[i];
             socket->state = UNIX_SOCKET_CONNECTED;
-            kernel_poll_readiness_notify();
+            kernel_poll_readiness_notify_source(KERNEL_POLL_SOURCE_UNIX, socket->handle, POLLOUT);
             return 0;
         }
         struct unix_address target={0};
@@ -3442,7 +3448,8 @@ static int64_t unix_socket_dispatch(uint64_t number, uint64_t a0, uint64_t a1,
         ++listener->rx_written;
         (void)kernel_wait_queue_wake_one(&listener->wait_accept);
         (void)kernel_wait_queue_wake_one(&listener->wait_connect);
-        kernel_poll_readiness_notify();
+        kernel_poll_readiness_notify_source(KERNEL_POLL_SOURCE_UNIX, listener->handle, POLLIN);
+        kernel_poll_readiness_notify_source(KERNEL_POLL_SOURCE_UNIX, socket->handle, POLLOUT);
         return 0;
     }
     if (number == __NR_accept4) {
@@ -3503,7 +3510,9 @@ static int64_t unix_socket_dispatch(uint64_t number, uint64_t a0, uint64_t a1,
         }
         (void)kernel_wait_queue_wake_all(&socket->wait_rx);
         (void)kernel_wait_queue_wake_all(&socket->wait_tx);
-        unix_wake_peer(socket);
+        kernel_poll_readiness_notify_source(KERNEL_POLL_SOURCE_UNIX, socket->handle,
+                                            POLLIN | POLLHUP);
+        unix_wake_peer(socket, POLLIN | POLLHUP);
         return 0;
     }
     return -RELIEFOS_ENOSYS;

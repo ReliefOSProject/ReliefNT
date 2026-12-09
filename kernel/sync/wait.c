@@ -106,7 +106,6 @@ static bool kernel_wait_queue_unlink_locked(struct kernel_wait_queue *queue,
     task->wait_next = NULL;
     task->wait_prev = NULL;
     task->wait_minimum = 0;
-    task->poll_wait_exclusive = false;
     if (queue->count) --queue->count;
     return true;
 }
@@ -248,6 +247,31 @@ uint32_t kernel_wait_queue_wake_one(struct kernel_wait_queue *queue)
     return kernel_wait_queue_wake_one_raw(queue, UINT32_MAX);
 }
 
+uint32_t kernel_wait_queue_wake_one_interruptible(struct kernel_wait_queue *queue)
+{
+    uint64_t flags;
+    uint32_t woken = 0;
+    if (!queue || !kernel_wait_queue_fast_state(queue)) return 0;
+    kernel_spin_lock_irqsave(&queue->lock, &flags);
+    struct task *task = queue->head;
+    uint32_t remaining = queue->count;
+    while (task && remaining--) {
+        struct task *next = task->wait_next;
+        if (sched_try_wake_interruptible(task)) {
+            (void)kernel_wait_queue_unlink_locked(queue, task);
+            woken = 1;
+            break;
+        }
+        /* Linux ep_poll's autoremove wake function detaches its wait entry
+         * even when the task is already runnable or cannot be woken. */
+        (void)kernel_wait_queue_unlink_locked(queue, task);
+        task = next;
+    }
+    kernel_wait_queue_publish_fast_state(queue);
+    kernel_spin_unlock_irqrestore(&queue->lock, flags);
+    return woken;
+}
+
 /** @brief Detach and wake every currently linked interruptible queue waiter.
  * @param queue Borrowed live queue, nullable for no waiters.
  * @return Number detached and passed to the scheduler. IRQ/task safe with task
@@ -283,36 +307,21 @@ uint64_t kernel_poll_readiness_generation(void)
 }
 
 /**
- * @brief Publish readiness, waking normal pollers and one exclusive poller.
+ * @brief Publish readiness and wake every task registered on the poll queue.
  * @note The queue lock pins task storage while the scheduler wake runs. The
  *       generation changes before locking so scanners can avoid missed wakeups.
- *       Other exclusive waiters stay registered and rely on the existing poll
- *       tick backstop to rescan readiness.
  */
 void kernel_poll_readiness_notify(void)
 {
+    uint32_t count;
     uint64_t flags;
     __atomic_add_fetch(&poll_readiness_generation, 1, __ATOMIC_SEQ_CST);
     kernel_spin_lock_irqsave(&poll_waiters.lock, &flags);
-    struct task *task = poll_waiters.head;
-    uint32_t remaining = poll_waiters.count;
-    bool exclusive_woken = false;
-    while (task && remaining--) {
-        struct task *next = task->wait_next;
-        bool blocked = task->state == TASK_BLOCKED && !task->vfork_child;
-        if (!task->poll_wait_exclusive) {
-            sched_wake_interruptible(task);
-            (void)kernel_wait_queue_unlink_locked(&poll_waiters, task);
-        } else if (blocked && !exclusive_woken) {
-            exclusive_woken = sched_try_wake_interruptible(task);
-            if (exclusive_woken)
-                (void)kernel_wait_queue_unlink_locked(&poll_waiters, task);
-        } else if (task->state != TASK_BLOCKED &&
-                   task->state != TASK_STOPPED) {
-            /* A timed-out or stopped task must not occupy an exclusive slot. */
-            (void)kernel_wait_queue_unlink_locked(&poll_waiters, task);
-        }
-        task = next;
+    count = poll_waiters.count;
+    while (count-- && poll_waiters.head) {
+        struct task *task = poll_waiters.head;
+        sched_wake_interruptible(task);
+        (void)kernel_wait_queue_unlink_locked(&poll_waiters, task);
     }
     kernel_wait_queue_publish_fast_state(&poll_waiters);
     kernel_spin_unlock_irqrestore(&poll_waiters.lock, flags);
@@ -325,8 +334,7 @@ void kernel_poll_readiness_notify(void)
  * @return One when the task was registered and blocked, zero when the
  *         generation changed, or -1 when the task cannot wait.
  */
-static int kernel_poll_wait_current_mode(uint64_t generation, uint64_t wake_tick,
-                                        bool exclusive)
+int kernel_poll_wait_current(uint64_t generation, uint64_t wake_tick)
 {
     struct task *task = sched_current_task();
     uint64_t flags;
@@ -349,22 +357,11 @@ static int kernel_poll_wait_current_mode(uint64_t generation, uint64_t wake_tick
         kernel_wait_queue_publish_busy_fast_state(&poll_waiters);
         kernel_wait_queue_link_locked(&poll_waiters, task, 0);
     }
-    task->poll_wait_exclusive = exclusive;
     kernel_wait_queue_publish_fast_state(&poll_waiters);
     /* Keep registration and the visible blocked state atomic to publishers. */
     sched_sleep_current_until(wake_tick);
     kernel_spin_unlock_irqrestore(&poll_waiters.lock, flags);
     return 1;
-}
-
-int kernel_poll_wait_current(uint64_t generation, uint64_t wake_tick)
-{
-    return kernel_poll_wait_current_mode(generation, wake_tick, false);
-}
-
-int kernel_poll_wait_current_exclusive(uint64_t generation, uint64_t wake_tick)
-{
-    return kernel_poll_wait_current_mode(generation, wake_tick, true);
 }
 
 /**

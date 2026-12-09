@@ -339,7 +339,7 @@ int64_t task_pipe_capacity(struct task_file *file, bool setting, uint32_t bytes)
     pipe->head = used;
     kernel_free(old);
     (void)kernel_wait_queue_wake_all(&pipe->wait_write);
-    kernel_poll_readiness_notify();
+    kernel_poll_readiness_notify_source(KERNEL_POLL_SOURCE_PIPE, pipe->handle, POLLOUT);
     return capacity;
 }
 
@@ -359,7 +359,7 @@ void task_pipe_retain(struct task_file *file)
         ++pipe->readers;
         ++pipe->reader_generation;
     }
-    kernel_poll_readiness_notify();
+    kernel_poll_readiness_notify_source(KERNEL_POLL_SOURCE_PIPE, pipe->handle, 0);
 }
 
 /**
@@ -382,8 +382,13 @@ void task_pipe_release(struct task_file *file)
         (void)kernel_wait_queue_wake_all(&pipe->wait_read);
         (void)kernel_wait_queue_wake_all(&pipe->wait_write);
         task_pipe_destroy(pipe);
+        kernel_poll_readiness_notify();
+    } else {
+        uint32_t events = !pipe->readers ? POLLERR : !pipe->writers ? POLLHUP : 0;
+        if (events)
+            kernel_poll_readiness_notify_source(KERNEL_POLL_SOURCE_PIPE, pipe->handle, events);
+        else kernel_poll_readiness_notify();
     }
-    kernel_poll_readiness_notify();
 }
 
 /** @brief Allocate one descriptor and retain its pipe endpoint on success.
@@ -518,10 +523,12 @@ bool task_pipe_try_io(struct task_file *file, void *buffer, uint32_t length,
     if (count) {
         if (writing) {
             (void)kernel_wait_queue_wake_all(&pipe->wait_read);
-            if (pipe->poll_seen) kernel_poll_readiness_notify();
+            if (pipe->poll_seen)
+                kernel_poll_readiness_notify_source(KERNEL_POLL_SOURCE_PIPE, pipe->handle, POLLIN);
         } else {
             (void)kernel_wait_queue_wake_satisfied(&pipe->wait_write, available + count);
-            if (pipe->poll_seen && used == pipe->capacity) kernel_poll_readiness_notify();
+            if (pipe->poll_seen && used == pipe->capacity)
+                kernel_poll_readiness_notify_source(KERNEL_POLL_SOURCE_PIPE, pipe->handle, POLLOUT);
         }
     }
     *result = (int)count;
@@ -549,7 +556,8 @@ int task_pipe_read(struct task_file *file, void *buffer, uint32_t length)
     kernel_spin_unlock_irqrestore(&pipe->data_lock, flags);
     if (count) {
         (void)kernel_wait_queue_wake_satisfied(&pipe->wait_write, pipe->capacity - used + count);
-        if (pipe->poll_seen && used == pipe->capacity) kernel_poll_readiness_notify();
+        if (pipe->poll_seen && used == pipe->capacity)
+            kernel_poll_readiness_notify_source(KERNEL_POLL_SOURCE_PIPE, pipe->handle, POLLOUT);
         return (int)count;
     }
     if (!pipe->writers) return 0;
@@ -591,7 +599,8 @@ int task_pipe_write(struct task_file *file, const void *buffer, uint32_t length)
     kernel_spin_unlock_irqrestore(&pipe->data_lock, flags);
     if (count) {
         (void)kernel_wait_queue_wake_all(&pipe->wait_read);
-        if (pipe->poll_seen) kernel_poll_readiness_notify();
+        if (pipe->poll_seen)
+            kernel_poll_readiness_notify_source(KERNEL_POLL_SOURCE_PIPE, pipe->handle, POLLIN);
         return (int)count;
     }
     if (file->flags & RELIEFOS_O_NONBLOCK) return -RELIEFOS_EAGAIN;

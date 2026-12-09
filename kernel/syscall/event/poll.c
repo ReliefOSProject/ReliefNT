@@ -18,8 +18,7 @@ static bool syscall_select_bit(const uint64_t *set, uint32_t fd);
  * readiness sources that do not publish notifications.
  */
 int64_t syscall_poll_park(struct task *task, int64_t timeout_ms,
-                          uint64_t generation, bool can_wait_for_readiness,
-                          bool exclusive_waiter)
+                                 uint64_t generation, bool can_wait_for_readiness)
 {
     uint64_t now = time_ticks();
     if (!task->poll_deadline_ticks) {
@@ -31,9 +30,7 @@ int64_t syscall_poll_park(struct task *task, int64_t timeout_ms,
         return 0;
     }
     if (can_wait_for_readiness) {
-        int parked = exclusive_waiter
-            ? kernel_poll_wait_current_exclusive(generation, now + 1u)
-            : kernel_poll_wait_current(generation, now + 1u);
+        int parked = kernel_poll_wait_current(generation, now + 1u);
         if (parked >= 0) {
             /* The syscall epilogue rewinds int $0x80 for this sentinel without
              * sleeping again. On a generation mismatch it retries immediately;
@@ -66,7 +63,7 @@ static int64_t syscall_poll_impl_core(struct task *task, struct pollfd *fds,
     if (!nfds) {
         /* poll(NULL, 0, timeout) is the classic millisecond sleep idiom. */
         if (timeout_ms != 0)
-            return syscall_poll_park(task, timeout_ms, generation, false, false);
+            return syscall_poll_park(task, timeout_ms, generation, false);
         task->poll_deadline_ticks = 0;
         return 0;
     }
@@ -206,7 +203,7 @@ static int64_t syscall_poll_impl_core(struct task *task, struct pollfd *fds,
         task->poll_deadline_ticks = 0;
         return 0;
     }
-    return syscall_poll_park(task, timeout_ms, generation, true, false);
+    return syscall_poll_park(task, timeout_ms, generation, true);
 }
 
 int64_t syscall_poll_impl(struct task *task, struct pollfd *fds,

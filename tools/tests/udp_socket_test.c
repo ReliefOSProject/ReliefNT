@@ -56,6 +56,9 @@ void net_handle_tcp_on(struct net_namespace *ns, uint32_t index, const uint8_t *
 
 static struct task current;
 static struct task_file files[80];
+static unsigned udp_epoll_error_notifications;
+static uintptr_t udp_epoll_last_error_source;
+static bool udp_epoll_error_ready_at_notification;
 static unsigned allocations;
 static int allocation_fail_after = -1;
 static bool fail_fd;
@@ -65,6 +68,18 @@ static bool capture_udp_wire;
 static uint8_t udp_wire_frame[NET_FRAME_MAX];
 static uint32_t udp_wire_length, udp_wire_ifindex;
 struct task *sched_current_task(void) { return &current; }
+void task_epoll_notify_source(enum kernel_poll_source_type type, uintptr_t id,
+                             uint32_t events)
+{
+    if (type != KERNEL_POLL_SOURCE_UDP || !(events & POLLERR)) return;
+    ++udp_epoll_error_notifications;
+    udp_epoll_last_error_source = id;
+    for (unsigned i = 0; i < sizeof(files) / sizeof(files[0]); ++i)
+        if (files[i].used && files[i].kind == TASK_FILE_KIND_UDP &&
+            (uintptr_t)files[i].aux == id)
+            udp_epoll_error_ready_at_notification =
+                (task_udp_poll(&files[i], 0) & POLLERR) != 0;
+}
 void *kernel_malloc(size_t bytes)
 {
     if (allocation_fail_after == 0) return NULL;
@@ -1158,7 +1173,17 @@ static void test_udp_icmp_error_queue(void)
     net_put_u16(quote + 24, 12); memcpy(quote + 28, "dns!", 4);
     net_put_u16(icmp + 2, net_checksum(icmp, 40));
     unsigned retained = allocations;
+    struct udp_socket unmatched = {.port = 55131, .local = 0x0a000299,
+        .bound = true, .registry_next = sockets};
+    sockets = &unmatched;
+    udp_epoll_error_notifications = 0;
+    udp_epoll_last_error_source = 0;
+    udp_epoll_error_ready_at_notification = false;
     net_handle_ipv4_on(NULL, 2, frame, sizeof(frame), NULL, NULL, NULL);
+    sockets = unmatched.registry_next;
+    assert(udp_epoll_error_notifications == 1);
+    assert(udp_epoll_last_error_source == (uintptr_t)files[fd].aux);
+    assert(udp_epoll_error_ready_at_notification);
     assert(task_udp_poll(&files[fd], 0) & POLLERR);
     assert(!(task_udp_poll(&files[isolated], 0) & POLLERR));
     char bytes[8] = {0};

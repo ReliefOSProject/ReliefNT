@@ -51,6 +51,11 @@ void kernel_wait_queue_remove(struct kernel_wait_queue *queue, struct task *task
 /** @brief Wake one eligible task, returning one when a task was woken. */
 uint32_t kernel_wait_queue_wake_one(struct kernel_wait_queue *queue);
 
+/** @brief Wake one interruptible waiter and autoremove stale queue entries.
+ * @return One if a task transitioned to ready, otherwise zero.
+ */
+uint32_t kernel_wait_queue_wake_one_interruptible(struct kernel_wait_queue *queue);
+
 /** @brief Detach and wake every currently linked interruptible queue waiter.
  * @param queue Borrowed live queue, nullable for no waiters.
  * @return Number detached and passed to the scheduler. IRQ/task safe with task
@@ -70,8 +75,50 @@ uint32_t kernel_wait_queue_wake_satisfied(struct kernel_wait_queue *queue, uint3
 /** @brief Read the generation of globally published pollable-readiness changes. */
 uint64_t kernel_poll_readiness_generation(void);
 
-/** @brief Publish a pollable-readiness change and wake all global poll waiters. */
+/** @brief Publish readiness, poll fallback epoll sources, and wake global poll waiters. */
 void kernel_poll_readiness_notify(void);
+
+enum kernel_poll_source_type {
+    KERNEL_POLL_SOURCE_NONE,
+    KERNEL_POLL_SOURCE_PIPE,
+    KERNEL_POLL_SOURCE_FILE,
+    KERNEL_POLL_SOURCE_UNIX,
+    KERNEL_POLL_SOURCE_TCP,
+    KERNEL_POLL_SOURCE_UDP,
+    KERNEL_POLL_SOURCE_PACKET,
+    KERNEL_POLL_SOURCE_NETLINK,
+    KERNEL_POLL_SOURCE_INOTIFY,
+    KERNEL_POLL_SOURCE_FALLBACK_FILE,
+    KERNEL_POLL_SOURCE_FALLBACK_PTY,
+};
+
+/** @brief Queue events for epoll registrations on the identified poll source. */
+void task_epoll_notify_source(enum kernel_poll_source_type type, uintptr_t id,
+                             uint32_t events) __attribute__((weak));
+
+/** @brief Notify fallback epoll source groups for a readiness scan. */
+void task_epoll_notify_fallback_sources(void) __attribute__((weak));
+
+/** @brief Notify only epoll registrations for one provider readiness source. */
+static inline void kernel_poll_source_notify_epoll(enum kernel_poll_source_type type,
+                                                   uintptr_t id, uint32_t events)
+{
+    if (task_epoll_notify_source) task_epoll_notify_source(type, id, events);
+}
+
+/** @brief Wake one exclusive epoll waiter per fallback source group. */
+static inline void kernel_poll_fallback_notify(void)
+{
+    if (task_epoll_notify_fallback_sources) task_epoll_notify_fallback_sources();
+}
+
+/** @brief Publish a provider event and notify ordinary poll/select callers. */
+static inline void kernel_poll_readiness_notify_source(enum kernel_poll_source_type type,
+                                                       uintptr_t id, uint32_t events)
+{
+    kernel_poll_source_notify_epoll(type, id, events);
+    kernel_poll_readiness_notify();
+}
 
 /**
  * @brief Register and block the current task if readiness is unchanged.
@@ -81,9 +128,6 @@ void kernel_poll_readiness_notify(void);
  *         current task cannot wait or is linked to a different queue.
  */
 int kernel_poll_wait_current(uint64_t generation, uint64_t wake_tick);
-
-/** @brief Register the current poller as an exclusive readiness waiter. */
-int kernel_poll_wait_current_exclusive(uint64_t generation, uint64_t wake_tick);
 
 /**
  * @brief Remove a task's poll registration if one is still present.

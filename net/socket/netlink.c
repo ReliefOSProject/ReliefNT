@@ -651,7 +651,11 @@ static int nl_set_groups(struct netlink_socket *s, uint64_t groups)
 static void nl_overrun(struct net_namespace *ns, uint32_t group)
 {
     for (struct netlink_socket *s=netlink_sockets;s;s=s->next)
-        if (s->net_ns == ns && s->protocol == NETLINK_ROUTE && (s->groups & group)) s->overrun=true;
+        if (s->net_ns == ns && s->protocol == NETLINK_ROUTE && (s->groups & group)) {
+            s->overrun=true;
+            kernel_poll_source_notify_epoll(KERNEL_POLL_SOURCE_NETLINK,
+                                            (uintptr_t)s, POLLERR);
+        }
     kernel_poll_readiness_notify();
 }
 
@@ -684,6 +688,8 @@ static int nl_queue_datagram(struct netlink_socket *s, uint32_t port, uint32_t g
         s->head = message;
     s->tail = message;
     s->queued_bytes += charge;
+    kernel_poll_source_notify_epoll(KERNEL_POLL_SOURCE_NETLINK,
+                                    (uintptr_t)s, POLLIN);
     return (int)admitted;
 }
 
@@ -713,8 +719,11 @@ static void nl_multicast(struct net_namespace *ns, int protocol, uint32_t group,
             continue;
         }
         int result = nl_queue_datagram(s, sender ? sender->port : 0, group, data, length, credentials);
-        if (result < 0)
+        if (result < 0) {
             s->overrun = true;
+            kernel_poll_source_notify_epoll(KERNEL_POLL_SOURCE_NETLINK,
+                                            (uintptr_t)s, POLLERR);
+        }
         notified |= result != 0;
     }
     if (notified)
@@ -2037,7 +2046,11 @@ int task_netlink_send(struct task_file *file,const void *data,uint32_t length,ui
         s->tail=reply;
         published = true;
     }
-    if (published) kernel_poll_readiness_notify();
+    if (published) {
+        kernel_poll_source_notify_epoll(KERNEL_POLL_SOURCE_NETLINK,
+                                        (uintptr_t)s, POLLIN);
+        kernel_poll_readiness_notify();
+    }
     return (int)length;
 }
 
@@ -2077,8 +2090,12 @@ static int nl_receive(struct task_file *file,void *data,uint32_t length,uint32_t
     if (copied) __builtin_memcpy(data,m->data,copied);
     int result=(flags & MSG_TRUNC) ? (int)m->length : (int)copied;
     if (!(flags & MSG_PEEK)) {
+        bool was_writable = nl_queue_room(s, nl_message_charge(s, 0));
         s->head=m->next; if (!s->head) s->tail=NULL;
         s->queued_bytes-=nl_message_charge(s, m->length); kernel_free(m);
+        if (!was_writable && nl_queue_room(s, nl_message_charge(s, 0)))
+            kernel_poll_source_notify_epoll(KERNEL_POLL_SOURCE_NETLINK,
+                                            (uintptr_t)s, POLLOUT);
     }
     return result;
 }
@@ -2343,6 +2360,7 @@ int64_t syscall_netlink(uint64_t number,uint64_t a0,uint64_t a1,uint64_t a2,
             if (a2 == SO_SNDBUF || a2 == SO_RCVBUF || forced) {
                 if (forced && !(task_initial_capabilities(task) & (1ULL << CAP_NET_ADMIN)))
                     return -LINUX_EPERM;
+                bool was_writable = nl_queue_room(s, nl_message_charge(s, 0));
                 uint32_t limit = forced ? INT32_MAX / 2u : NL_BUFFER_REQUEST_MAX;
                 uint32_t size = forced && value < 0 ? 0 : (uint32_t)value;
                 if (size > limit) size = limit;
@@ -2351,6 +2369,10 @@ int64_t syscall_netlink(uint64_t number,uint64_t a0,uint64_t a1,uint64_t a2,
                 if (size < minimum) size = minimum;
                 if (a2 == SO_SNDBUF) s->sndbuf = size;
                 else s->rcvbuf = size;
+                if (a2 != SO_SNDBUF && !was_writable &&
+                    nl_queue_room(s, nl_message_charge(s, 0)))
+                    kernel_poll_source_notify_epoll(KERNEL_POLL_SOURCE_NETLINK,
+                                                    (uintptr_t)s, POLLOUT);
                 kernel_poll_readiness_notify();
             } else if (a2 == SO_REUSEADDR) s->reuse_address = value != 0;
             else s->passcred = value != 0;

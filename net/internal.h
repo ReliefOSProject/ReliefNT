@@ -832,6 +832,8 @@ void net_socket_touch(struct net_socket *socket);
  * @note Call while socket lifetime is pinned; the object is not freed here.
  */
 void net_socket_mark_closed(struct net_socket *socket, uint32_t status);
+/** @brief Publish readiness for one TCP socket and ordinary poll/select users. */
+void net_socket_readiness_notify(struct net_socket *socket, uint32_t events);
 
 /**
  * @brief Apply a validated cumulative ACK to queued TCP data or a FIN.

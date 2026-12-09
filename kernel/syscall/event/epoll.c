@@ -1,6 +1,231 @@
 #include "../internal.h"
 #include <reliefnt/kmsg.h>
 #include <reliefnt/swap.h>
+#include <reliefnt/netlink.h>
+#include <reliefnt/net_packet.h>
+#include <reliefnt/net_udp.h>
+
+#define EPOLL_SOURCE_BUCKETS 64u
+
+/* Publishers can run from IRQ or parallel I/O. They only use the stable watch
+ * links, notification counters and scheduler queues, never provider callbacks
+ * or the watch vector. Control operations also hold execution ownership. */
+static struct kernel_spinlock epoll_source_lock = KERNEL_SPINLOCK_INIT;
+struct task_epoll_source {
+    struct task_epoll_source *next;
+    struct task_epoll_watch *watchers;
+    enum kernel_poll_source_type type;
+    uintptr_t id;
+    bool poll_fallback;
+};
+
+static struct task_epoll_source *epoll_sources[EPOLL_SOURCE_BUCKETS];
+static uint32_t epoll_fallback_sources;
+
+struct epoll_source_snapshot {
+    uint64_t notification;
+};
+
+/** @brief Match Linux's exclusive poll-key rule for one epoll callback.
+ * @param watch Registered source interest.
+ * @param events Poll key supplied by the readiness publisher.
+ * @return True when this callback consumes the source's exclusive wake quota.
+ */
+static bool epoll_exclusive_wakeup_matches(const struct task_epoll_watch *watch,
+                                           uint32_t events)
+{
+    switch (events & (POLLIN | POLLOUT)) {
+    case POLLIN:
+        return (watch->source_events & POLLIN) != 0;
+    case POLLOUT:
+        return (watch->source_events & POLLOUT) != 0;
+    case 0:
+        return true;
+    default:
+        /* Linux queues and wakes this epoll, but the combined poll key does
+         * not consume the source wait queue's exclusive wake allowance. */
+        return false;
+    }
+}
+
+static struct task_epoll_source **epoll_source_bucket(
+    enum kernel_poll_source_type type, uintptr_t id)
+{
+    return &epoll_sources[(id ^ (id >> 6) ^ (id >> 12) ^ type) %
+                          EPOLL_SOURCE_BUCKETS];
+}
+
+static struct task_epoll_source *epoll_source_find_locked(
+    enum kernel_poll_source_type type, uintptr_t id)
+{
+    for (struct task_epoll_source *source = *epoll_source_bucket(type, id);
+         source; source = source->next)
+        if (source->type == type && source->id == id) return source;
+    return NULL;
+}
+
+static void epoll_notify_source_locked(struct task_epoll_source *source,
+                                       uint32_t events)
+{
+    if (!source) return;
+    bool exclusive_selected = false;
+    for (struct task_epoll_watch *watch = source->watchers;
+         watch; watch = watch->source_next) {
+        if (events && !(events & watch->source_events)) continue;
+        struct task_epoll *epoll = watch->epoll;
+        if (watch->exclusive) {
+            if (exclusive_selected) continue;
+            watch->ready_pending = true;
+        }
+        ++watch->notification;
+        __atomic_add_fetch(&epoll->notification, 1, __ATOMIC_RELEASE);
+        uint32_t waiter_woken = kernel_wait_queue_wake_one_interruptible(&epoll->waiters);
+        if (watch->exclusive && waiter_woken &&
+            epoll_exclusive_wakeup_matches(watch, events))
+            exclusive_selected = true;
+    }
+}
+
+void task_epoll_notify_source(enum kernel_poll_source_type type, uintptr_t id,
+                             uint32_t events)
+{
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&epoll_source_lock, &flags);
+    epoll_notify_source_locked(epoll_source_find_locked(type, id), events);
+    kernel_spin_unlock_irqrestore(&epoll_source_lock, flags);
+}
+
+/** @brief Wake at most one exclusive epoll instance for each fallback source. */
+void task_epoll_notify_fallback_sources(void)
+{
+    uint64_t flags;
+    if (!__atomic_load_n(&epoll_fallback_sources, __ATOMIC_RELAXED)) return;
+
+    kernel_spin_lock_irqsave(&epoll_source_lock, &flags);
+    for (uint32_t bucket = 0; bucket < EPOLL_SOURCE_BUCKETS; ++bucket) {
+        for (struct task_epoll_source *source = epoll_sources[bucket];
+             source; source = source->next)
+            if (source->poll_fallback) epoll_notify_source_locked(source, 0);
+    }
+    kernel_spin_unlock_irqrestore(&epoll_source_lock, flags);
+}
+
+static int epoll_source_link(struct task_epoll_watch *watch)
+{
+    if (!watch->source_type) return 0;
+    struct task_epoll_source *candidate = NULL;
+    uint64_t flags;
+
+    kernel_spin_lock_irqsave(&epoll_source_lock, &flags);
+    struct task_epoll_source *source =
+        epoll_source_find_locked(watch->source_type, watch->source_id);
+    if (source) {
+        struct task_epoll_watch **link = &source->watchers;
+        if (watch->exclusive)
+            while (*link) link = &(*link)->source_next;
+        watch->source_next = *link;
+        *link = watch;
+        watch->source = source;
+        kernel_spin_unlock_irqrestore(&epoll_source_lock, flags);
+        return 0;
+    }
+    kernel_spin_unlock_irqrestore(&epoll_source_lock, flags);
+
+    candidate = kernel_malloc(sizeof(*candidate));
+    if (!candidate) return -RELIEFOS_ENOMEM;
+    *candidate = (struct task_epoll_source){
+        .type = watch->source_type,
+        .id = watch->source_id,
+        .poll_fallback = watch->poll_fallback,
+    };
+
+    kernel_spin_lock_irqsave(&epoll_source_lock, &flags);
+    source = epoll_source_find_locked(watch->source_type, watch->source_id);
+    if (!source) {
+        struct task_epoll_source **bucket =
+            epoll_source_bucket(watch->source_type, watch->source_id);
+        candidate->next = *bucket;
+        *bucket = candidate;
+        source = candidate;
+        candidate = NULL;
+        if (source->poll_fallback)
+            __atomic_add_fetch(&epoll_fallback_sources, 1, __ATOMIC_RELEASE);
+    }
+    struct task_epoll_watch **link = &source->watchers;
+    if (watch->exclusive)
+        while (*link) link = &(*link)->source_next;
+    watch->source_next = *link;
+    *link = watch;
+    watch->source = source;
+    kernel_spin_unlock_irqrestore(&epoll_source_lock, flags);
+    if (candidate) kernel_free(candidate);
+    return 0;
+}
+
+static void epoll_source_unlink(struct task_epoll_watch *watch)
+{
+    if (!watch->source) return;
+    struct task_epoll_source *source;
+    struct task_epoll_source *retired = NULL;
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&epoll_source_lock, &flags);
+    source = watch->source;
+    struct task_epoll_watch **link = &source->watchers;
+    while (*link && *link != watch) link = &(*link)->source_next;
+    if (*link) {
+        *link = watch->source_next;
+        if (!source->watchers) {
+            struct task_epoll_source **bucket =
+                epoll_source_bucket(source->type, source->id);
+            while (*bucket && *bucket != source) bucket = &(*bucket)->next;
+            if (*bucket) {
+                *bucket = source->next;
+                if (source->poll_fallback)
+                    __atomic_sub_fetch(&epoll_fallback_sources, 1, __ATOMIC_RELEASE);
+                retired = source;
+            }
+        }
+    }
+    watch->source = NULL;
+    watch->source_next = NULL;
+    kernel_spin_unlock_irqrestore(&epoll_source_lock, flags);
+    if (retired) kernel_free(retired);
+}
+
+static void epoll_interest_changed(struct task_epoll *epoll)
+{
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&epoll_source_lock, &flags);
+    __atomic_add_fetch(&epoll->notification, 1, __ATOMIC_RELEASE);
+    (void)kernel_wait_queue_wake_one_interruptible(&epoll->waiters);
+    kernel_spin_unlock_irqrestore(&epoll_source_lock, flags);
+}
+
+/** @brief Sample exclusive notification state before probing its source. */
+static bool epoll_watch_begin_probe(struct task_epoll_watch *watch,
+                                    struct epoll_source_snapshot *snapshot)
+{
+    *snapshot = (struct epoll_source_snapshot){0};
+    if (!watch) return true;
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&epoll_source_lock, &flags);
+    snapshot->notification = watch->notification;
+    bool pending = watch->ready_pending;
+    kernel_spin_unlock_irqrestore(&epoll_source_lock, flags);
+    if (!watch->source_type) return true;
+    return !watch->exclusive || pending;
+}
+
+/** @brief Retire a stale exclusive notification without losing a racing event. */
+static void epoll_watch_clear_pending(struct task_epoll_watch *watch,
+                                     uint64_t notification)
+{
+    if (!watch || !watch->exclusive) return;
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&epoll_source_lock, &flags);
+    if (watch->notification == notification) watch->ready_pending = false;
+    kernel_spin_unlock_irqrestore(&epoll_source_lock, flags);
+}
 
 /**
  * @brief Snapshot input progress for providers with edge-triggered readiness.
@@ -43,17 +268,24 @@ static uint64_t epoll_event_generation(const struct task_file *file, uint32_t *p
  */
 static uint32_t epoll_new_edges(const struct task_epoll_entry *entry,
                                 const struct task_file *file, uint32_t ready,
-                                uint64_t *generation, uint64_t *write_generation)
+                                uint64_t notification, uint64_t *generation,
+                                uint64_t *write_generation)
 {
     if (file && (file->flags & TASK_FILE_FLAG_EVENTFD)) {
         /* Linux queues a wake on each eventfd write/read even if the
          * counter never crosses the readable/writable threshold. */
         *generation = file->eventfd_read_generation;
         *write_generation = file->eventfd_write_generation;
-        if (((entry->events & EPOLLIN) && *generation != entry->generation) ||
-            ((entry->events & EPOLLOUT) && *write_generation != entry->write_generation))
+        uint32_t edge = ready & ~entry->ready;
+        if ((entry->events & EPOLLIN) && *generation != entry->generation)
+            edge |= ready & EPOLLIN;
+        if ((entry->events & EPOLLOUT) && *write_generation != entry->write_generation)
+            edge |= ready & EPOLLOUT;
+        if (entry->watch && entry->watch->source_type &&
+            !entry->watch->poll_fallback &&
+            notification != entry->source_notification)
             return ready;
-        return ready & ~entry->ready;
+        return edge;
     }
     uint32_t progress_events;
     *generation = epoll_event_generation(file, &progress_events);
@@ -61,6 +293,10 @@ static uint32_t epoll_new_edges(const struct task_epoll_entry *entry,
     uint32_t edge = ready & ~entry->ready;
     if (*generation != entry->generation) edge |= ready & progress_events;
     if (*write_generation != entry->write_generation) edge |= ready & EPOLLOUT;
+    if (entry->watch && entry->watch->source_type &&
+        !entry->watch->poll_fallback &&
+        notification != entry->source_notification)
+        edge |= ready;
     return edge;
 }
 
@@ -203,6 +439,7 @@ static void task_epoll_watch_unlink_parent(struct task_epoll_watch *watch)
 static void task_epoll_watch_detach(struct task_epoll_watch *watch)
 {
     if (!watch) return;
+    epoll_source_unlink(watch);
     task_epoll_watch_unlink_parent(watch);
     struct task_epoll_watch **cursor = watch->file ? &watch->file->epoll_watches :
         (watch->pty ? &watch->pty->epoll_watches : NULL);
@@ -223,6 +460,8 @@ static bool task_epoll_watch_clear_entry(struct task_epoll_watch *watch)
     if (!entry->active || entry->watch != watch) return false;
     *entry = (struct task_epoll_entry){0};
     if (epoll->entries) --epoll->entries;
+    if (watch->exclusive) --epoll->exclusive_entries;
+    epoll_interest_changed(epoll);
     return true;
 }
 
@@ -254,6 +493,7 @@ void task_epoll_remove_file_description(struct task_file *description)
     while (description->epoll_watches) {
         struct task_epoll_watch *watch = description->epoll_watches;
         description->epoll_watches = watch->next;
+        epoll_source_unlink(watch);
         task_epoll_watch_unlink_parent(watch);
         watch->file = NULL;
         removed |= task_epoll_watch_clear_entry(watch);
@@ -275,6 +515,7 @@ void task_epoll_remove_pty_description(struct task_pty_description *description)
     while (description->epoll_watches) {
         struct task_epoll_watch *watch = description->epoll_watches;
         description->epoll_watches = watch->next;
+        epoll_source_unlink(watch);
         watch->pty = NULL;
         removed |= task_epoll_watch_clear_entry(watch);
         kernel_free(watch);
@@ -297,6 +538,7 @@ void task_epoll_destroy(struct task_epoll *epoll)
         task_epoll_watch_detach(watch);
         kernel_free(watch);
     }
+    kernel_wait_queue_wake_all(&epoll->waiters);
     kernel_free(epoll->item);
     kernel_free(epoll);
 }
@@ -334,6 +576,72 @@ static uint32_t poll_to_epoll(short events)
     return result;
 }
 
+/** @brief Probe a retained watch without changing the caller's I/O context. */
+static short epoll_probe(struct task *task, const struct task_epoll_entry *entry,
+                         uint64_t generation)
+{
+    const struct task_epoll_watch *watch = entry->watch;
+    struct pollfd pollfd = {.fd = entry->fd, .events = epoll_to_poll(entry->events)};
+    struct task_file *saved_file = task->syscall_file;
+    struct task_pty_fd saved_pty = task->syscall_pty;
+    int saved_fd = task->syscall_fd;
+    uint64_t saved_deadline = task->poll_deadline_ticks;
+
+    task->syscall_fd = entry->fd;
+    task->syscall_file = watch ? watch->file : NULL;
+    task->syscall_pty = watch ? watch->pty_alias : (struct task_pty_fd){0};
+    (void)syscall_poll_probe(task, &pollfd, 1, 0, generation);
+    task->syscall_file = saved_file;
+    task->syscall_pty = saved_pty;
+    task->syscall_fd = saved_fd;
+    task->poll_deadline_ticks = saved_deadline;
+    return pollfd.revents;
+}
+
+static void epoll_configure_source(struct task_epoll_watch *watch, uint32_t events)
+{
+    const struct task_file *file = watch->file;
+    watch->source_events = epoll_to_poll(events) | POLLERR | POLLHUP;
+    if (!file) {
+        if (watch->pty) {
+            watch->source_type = KERNEL_POLL_SOURCE_FALLBACK_PTY;
+            watch->source_id = (uintptr_t)watch->pty;
+            watch->poll_fallback = true;
+        }
+        return;
+    }
+    if (file->flags & TASK_FILE_FLAG_PIPE) {
+        watch->source_type = KERNEL_POLL_SOURCE_PIPE;
+        watch->source_id = file->aux;
+        uint32_t access = file->flags & RELIEFOS_O_ACCMODE;
+        if (access == RELIEFOS_O_RDONLY) watch->source_events &= ~(POLLOUT | POLLERR);
+        if (access == RELIEFOS_O_WRONLY) watch->source_events &= ~(POLLIN | POLLHUP);
+    } else if (file->flags & TASK_FILE_FLAG_EVENTFD) {
+        watch->source_type = KERNEL_POLL_SOURCE_FILE;
+        watch->source_id = (uintptr_t)file;
+    } else if (file->flags & TASK_FILE_FLAG_SOCKET_UNIX) {
+        watch->source_type = KERNEL_POLL_SOURCE_UNIX;
+        watch->source_id = file->aux;
+    } else if (file->flags & TASK_FILE_FLAG_SOCKET_INET) {
+        if (file->kind == TASK_FILE_KIND_NETLINK)
+            watch->source_type = KERNEL_POLL_SOURCE_NETLINK;
+        else if (file->kind == TASK_FILE_KIND_PACKET)
+            watch->source_type = KERNEL_POLL_SOURCE_PACKET;
+        else if (file->kind == TASK_FILE_KIND_UDP)
+            watch->source_type = KERNEL_POLL_SOURCE_UDP;
+        else
+            watch->source_type = KERNEL_POLL_SOURCE_TCP;
+        watch->source_id = file->aux;
+    } else if (file->kind == TASK_FILE_KIND_INOTIFY) {
+        watch->source_type = KERNEL_POLL_SOURCE_INOTIFY;
+        watch->source_id = file->aux;
+    } else {
+        watch->source_type = KERNEL_POLL_SOURCE_FALLBACK_FILE;
+        watch->source_id = (uintptr_t)file;
+        watch->poll_fallback = true;
+    }
+}
+
 /**
  * @brief Resolve a descriptor to an epoll object owned by the task.
  * @param task Descriptor-table owner.
@@ -369,37 +677,24 @@ bool task_epoll_poll_ready(struct task *task, struct task_file *file)
     for (uint32_t i = 0; i < epoll->capacity; ++i) {
         struct task_epoll_entry *entry = &epoll->item[i];
         struct task_epoll_watch *watch = entry->watch;
-        struct pollfd pollfd;
-        struct task_file *saved_file;
-        struct task_pty_fd saved_pty;
-        int saved_fd;
-        uint32_t ready;
         uint64_t generation, write_generation;
 
         if (!entry->active || entry->disabled || !watch ||
             (!watch->file && !watch->pty))
             continue;
-        pollfd = (struct pollfd){
-            .fd = entry->fd,
-            .events = (int16_t)epoll_to_poll(entry->events),
-        };
-        saved_file = task->syscall_file;
-        saved_pty = task->syscall_pty;
-        saved_fd = task->syscall_fd;
-        task->syscall_fd = entry->fd;
-        task->syscall_file = watch->file;
-        task->syscall_pty = watch->pty ? watch->pty_alias : (struct task_pty_fd){0};
-        (void)syscall_poll_probe(task, &pollfd, 1, 0, poll_generation);
-        task->syscall_file = saved_file;
-        task->syscall_pty = saved_pty;
-        task->syscall_fd = saved_fd;
-        task->poll_deadline_ticks = saved_deadline;
-
-        ready = poll_to_epoll(pollfd.revents);
-        if (!ready) continue;
-        if ((entry->events & EPOLLET) &&
-            !epoll_new_edges(entry, watch->file, ready, &generation, &write_generation))
+        struct epoll_source_snapshot source;
+        if (!epoll_watch_begin_probe(watch, &source)) continue;
+        uint32_t ready = poll_to_epoll(epoll_probe(task, entry, poll_generation));
+        if (!ready) {
+            epoll_watch_clear_pending(watch, source.notification);
             continue;
+        }
+        if ((entry->events & EPOLLET) &&
+            !epoll_new_edges(entry, watch->file, ready, source.notification,
+                             &generation, &write_generation)) {
+            epoll_watch_clear_pending(watch, source.notification);
+            continue;
+        }
         return true;
     }
     task->poll_deadline_ticks = saved_deadline;
@@ -426,6 +721,7 @@ int64_t syscall_epoll_create(uint64_t size, uint32_t flags)
     epoll = kernel_malloc(sizeof(*epoll));
     if (!epoll) return -RELIEFOS_ENOMEM;
     *epoll = (struct task_epoll){0};
+    kernel_wait_queue_init(&epoll->waiters);
     fd = alloc_task_fd(task, &node, TASK_FILE_FLAG_EPOLL | RELIEFOS_O_RDWR |
                        (flags & LINUX_O_CLOEXEC), NULL);
     if (fd < 0) {
@@ -452,19 +748,6 @@ static int epoll_event_valid(uint32_t events)
         EPOLLRDNORM | EPOLLRDBAND | EPOLLWRNORM | EPOLLWRBAND | EPOLLMSG |
         EPOLLRDHUP | EPOLLEXCLUSIVE | EPOLLWAKEUP | EPOLLONESHOT | EPOLLET;
     return !(events & ~supported);
-}
-
-/** @brief Return whether an epoll wait only watches exclusive registrations. */
-static bool task_epoll_wait_is_exclusive(const struct task_epoll *epoll)
-{
-    bool found = false;
-    for (uint32_t i = 0; i < epoll->capacity; ++i) {
-        const struct task_epoll_entry *entry = &epoll->item[i];
-        if (!entry->active) continue;
-        found = true;
-        if (!(entry->events & EPOLLEXCLUSIVE)) return false;
-    }
-    return found;
 }
 
 /**
@@ -566,7 +849,17 @@ int64_t syscall_epoll_ctl(uint64_t epfd_arg, uint64_t op_arg,
         if (!watch) { result = -RELIEFOS_ENOMEM; goto out; }
         *watch = (struct task_epoll_watch){.epoll = epoll,
             .file = target_pin, .pty = target_pin ? NULL : pty_snapshot.description,
-            .pty_alias = pty_snapshot, .slot = slot};
+            .pty_alias = pty_snapshot, .slot = slot,
+            .exclusive = (event.events & EPOLLEXCLUSIVE) != 0};
+        epoll_configure_source(watch, event.events);
+        /* Publish the source callback before exposing the final registration.
+         * The following steps cannot fail, and notifications in this interval
+         * remain pending for the entry that is about to become active. */
+        result = epoll_source_link(watch);
+        if (result < 0) {
+            kernel_free(watch);
+            goto out;
+        }
         if (target_pin) {
             watch->next = target_pin->epoll_watches;
             target_pin->epoll_watches = watch;
@@ -584,17 +877,38 @@ int64_t syscall_epoll_ctl(uint64_t epfd_arg, uint64_t op_arg,
             .active = 1, .watch = watch,
         };
         ++epoll->entries;
+        if (watch->exclusive) ++epoll->exclusive_entries;
+        if (watch->exclusive && poll_to_epoll(epoll_probe(task, &epoll->item[slot],
+                                                         kernel_poll_readiness_generation()))) {
+            uint64_t flags;
+            kernel_spin_lock_irqsave(&epoll_source_lock, &flags);
+            watch->ready_pending = true;
+            ++watch->notification;
+            kernel_spin_unlock_irqrestore(&epoll_source_lock, flags);
+        }
+        epoll_interest_changed(epoll);
         kernel_poll_readiness_notify();
         goto out;
     }
     if (op == EPOLL_CTL_MOD) {
         if (found < 0) { result = -RELIEFOS_ENOENT; goto out; }
+        if (epoll->item[found].events & EPOLLEXCLUSIVE) {
+            result = -RELIEFOS_EINVAL;
+            goto out;
+        }
+        uint64_t flags;
+        kernel_spin_lock_irqsave(&epoll_source_lock, &flags);
         epoll->item[found].events = event.events;
         epoll->item[found].data = event.data;
-        epoll->item[found].ready = 0;
-        epoll->item[found].disabled = 0;
-        epoll->item[found].generation = 0;
-        epoll->item[found].write_generation = 0;
+        struct task_epoll_entry *entry = &epoll->item[found];
+        epoll_configure_source(entry->watch, event.events);
+        entry->source_notification = entry->watch->notification;
+        kernel_spin_unlock_irqrestore(&epoll_source_lock, flags);
+        entry->ready = 0;
+        entry->disabled = 0;
+        entry->generation = 0;
+        entry->write_generation = 0;
+        epoll_interest_changed(epoll);
         kernel_poll_readiness_notify();
         goto out;
     }
@@ -605,6 +919,7 @@ int64_t syscall_epoll_ctl(uint64_t epfd_arg, uint64_t op_arg,
         else {
             epoll->item[found] = (struct task_epoll_entry){0};
             --epoll->entries;
+            epoll_interest_changed(epoll);
         }
         kernel_poll_readiness_notify();
         goto out;
@@ -613,6 +928,34 @@ int64_t syscall_epoll_ctl(uint64_t epfd_arg, uint64_t op_arg,
 out:
     if (target_pin) task_file_put(target_pin);
     return result;
+}
+
+static int64_t epoll_park(struct task *task, struct task_epoll *epoll,
+                          int64_t timeout_ms, uint64_t poll_generation,
+                          uint64_t notification)
+{
+    if (!epoll->exclusive_entries)
+        return syscall_poll_park(task, timeout_ms, poll_generation, epoll->entries != 0);
+
+    uint64_t now = time_ticks();
+    if (!task->poll_deadline_ticks)
+    {
+        uint64_t span = timeout_ms < 0 ? UINT64_MAX :
+                        (uint64_t)timeout_ms / 10u + 1u;
+        task->poll_deadline_ticks = span > UINT64_MAX - now
+            ? UINT64_MAX : now + span;
+    }
+    uint64_t wake_tick = task->poll_deadline_ticks;
+    if (wake_tick == UINT64_MAX) wake_tick = 0;
+
+    uint64_t flags;
+    int parked = 0;
+    kernel_spin_lock_irqsave(&epoll_source_lock, &flags);
+    if (__atomic_load_n(&epoll->notification, __ATOMIC_RELAXED) == notification)
+        parked = kernel_wait_queue_sleep_current_until(&epoll->waiters, wake_tick);
+    kernel_spin_unlock_irqrestore(&epoll_source_lock, flags);
+    (void)poll_generation;
+    return parked < 0 ? -RELIEFOS_EAGAIN : KERNEL_SYSCALL_BLOCKED;
 }
 
 /**
@@ -639,49 +982,36 @@ static int64_t syscall_epoll_wait_common(struct task *task, struct task_epoll *e
         capacity > RELIEFNT_USER_TOP - events_ptr)
         return -RELIEFOS_EFAULT;
     if (timeout_ms < -1) return -RELIEFOS_EINVAL;
+    uint64_t epoll_notification = __atomic_load_n(&epoll->notification, __ATOMIC_ACQUIRE);
     uint64_t poll_generation = kernel_poll_readiness_generation();
     for (uint32_t i = 0; i < epoll->capacity && written < maxevents; ++i) {
         struct task_epoll_entry *entry = &epoll->item[i];
-        struct pollfd pollfd;
-        uint32_t ready;
         uint64_t generation = 0, write_generation = 0;
-        uint64_t deadline = task->poll_deadline_ticks;
-        struct task_file *saved_file;
-        struct task_pty_fd saved_pty;
-        int saved_fd;
         if (!entry->active || entry->disabled) continue;
-        pollfd = (struct pollfd){.fd = entry->fd, .events = (int16_t)epoll_to_poll(entry->events)};
-        saved_file = task->syscall_file;
-        saved_pty = task->syscall_pty;
-        saved_fd = task->syscall_fd;
-        task->syscall_fd = entry->fd;
-        task->syscall_file = entry->watch ? entry->watch->file : NULL;
-        task->syscall_pty = entry->watch ? entry->watch->pty_alias : (struct task_pty_fd){0};
-        (void)syscall_poll_probe(task, &pollfd, 1, 0, poll_generation);
-        task->syscall_file = saved_file;
-        task->syscall_pty = saved_pty;
-        task->syscall_fd = saved_fd;
-        /* poll(..., 0) is only a readiness probe here. Its zero-timeout
-         * cleanup must not erase epoll_wait's blocking deadline. */
-        if (timeout_ms != 0 && deadline)
-            task->poll_deadline_ticks = deadline;
-        ready = poll_to_epoll(pollfd.revents);
+        struct task_epoll_watch *watch = entry->watch;
+        struct epoll_source_snapshot source;
+        if (!epoll_watch_begin_probe(watch, &source)) continue;
+        uint32_t ready = poll_to_epoll(epoll_probe(task, entry, poll_generation));
         if (!ready) {
             entry->ready = 0;
             entry->generation = entry->write_generation = 0;
+            entry->source_notification = source.notification;
+            epoll_watch_clear_pending(watch, source.notification);
             continue;
         }
         uint32_t observed_ready=ready;
         if (entry->events & EPOLLET) {
-            /* Per-direction progress also catches a transition that began
-             * and ended between two probes. Input never refreshes output. */
+            /* Provider generations catch transitions between probes. A keyed
+             * poll notification refreshes the full current readiness mask. */
             uint32_t edge = epoll_new_edges(entry,
                     entry->watch ? entry->watch->file : NULL, ready,
-                    &generation, &write_generation);
+                    source.notification, &generation, &write_generation);
             if (!edge) {
                 entry->ready = ready;
                 entry->generation = generation;
                 entry->write_generation = write_generation;
+                entry->source_notification = source.notification;
+                epoll_watch_clear_pending(watch, source.notification);
                 continue;
             }
             ready = edge;
@@ -696,7 +1026,7 @@ static int64_t syscall_epoll_wait_common(struct task *task, struct task_epoll *e
             (struct epoll_event){.events = ready, .data = entry->data};
         if (entry->watch && entry->watch->file) {
             short acknowledged;
-            (void)vfs_file_poll(entry->watch->file->provider_file, pollfd.events,
+            (void)vfs_file_poll(entry->watch->file->provider_file, epoll_to_poll(entry->events),
                                 true, NULL, &acknowledged);
         }
         if (entry->events & EPOLLET) {
@@ -704,6 +1034,7 @@ static int64_t syscall_epoll_wait_common(struct task *task, struct task_epoll *e
             entry->generation = generation;
             entry->write_generation = write_generation;
         } else entry->ready = ready;
+        entry->source_notification = source.notification;
         if (entry->events & EPOLLONESHOT) entry->disabled = 1;
     }
     if (written) {
@@ -715,8 +1046,7 @@ static int64_t syscall_epoll_wait_common(struct task *task, struct task_epoll *e
         task->poll_deadline_ticks = 0;
         return 0;
     }
-    return syscall_poll_park(task, timeout_ms, poll_generation, epoll->entries != 0,
-                             task_epoll_wait_is_exclusive(epoll));
+    return epoll_park(task, epoll, timeout_ms, poll_generation, epoll_notification);
 }
 
 /**
@@ -735,8 +1065,11 @@ int64_t syscall_epoll_wait(uint64_t epfd_arg, uint64_t events_ptr,
     kernel_poll_wait_remove(task);
     if (!task || epfd_arg > INT32_MAX || maxevents_arg > UINT32_MAX)
         return -RELIEFOS_EBADF;
-    epoll = task_epoll_for_fd(task, (int)epfd_arg);
-    if (!epoll) return -RELIEFOS_EBADF;
+    struct task_file *file = task_file_for_io(task, (int)epfd_arg);
+    if (!file || !(file->flags & TASK_FILE_FLAG_EPOLL) || !file->aux)
+        return -RELIEFOS_EBADF;
+    epoll = (struct task_epoll *)(uintptr_t)file->aux;
+    kernel_wait_queue_remove(&epoll->waiters, task);
     return syscall_epoll_wait_common(task, epoll, events_ptr, (uint32_t)maxevents_arg, timeout_ms);
 }
 

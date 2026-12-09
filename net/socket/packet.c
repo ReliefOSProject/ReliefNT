@@ -302,6 +302,8 @@ void net_packet_input_on(struct net_namespace *ns, uint32_t ifindex, const void 
         else s->head = m;
         s->tail = m;
         ++s->queued;
+        kernel_poll_source_notify_epoll(KERNEL_POLL_SOURCE_PACKET,
+                                        (uintptr_t)s, POLLIN);
         kernel_poll_readiness_notify();
     }
 }
@@ -344,7 +346,10 @@ void net_raw6_input(struct net_namespace *ns, const struct in6_addr *source, con
         __builtin_memcpy(m->data, data, admitted);
         packet_timestamp(s, m);
         if (s->tail) s->tail->next = m; else s->head = m;
-        s->tail = m; ++s->queued; kernel_poll_readiness_notify();
+        s->tail = m; ++s->queued;
+        kernel_poll_source_notify_epoll(KERNEL_POLL_SOURCE_PACKET,
+                                        (uintptr_t)s, POLLIN);
+        kernel_poll_readiness_notify();
     }
 }
 
@@ -1056,6 +1061,8 @@ void net_ipv6_socket_extended_error_on(struct net_namespace *ns, uint32_t ifinde
         if (s->type == SOCK_DGRAM && (length < 48 || packet[40] != 128 || packet[41] ||
             (((uint16_t)packet[44] << 8) | packet[45]) != s->ping_id)) continue;
         s->error = (int)error->ee_errno;
+        kernel_poll_source_notify_epoll(KERNEL_POLL_SOURCE_PACKET,
+                                        (uintptr_t)s, POLLERR);
         if (!s->recv_error || s->errors_queued == PACKET_QUEUE_LIMIT) continue;
         uint32_t payload_length = length - 40;
         struct packet_error *record = kernel_malloc(sizeof(*record) + payload_length);
@@ -1147,7 +1154,11 @@ void net_packet_device_detached(uint32_t ifindex)
             }
         }
         if (socket && !socket->net_ns && ((uint32_t)socket->ifindex == ifindex || socket->scope6 == ifindex ||
-                       socket->remote_scope6 == ifindex)) socket->error = LINUX_ENETDOWN;
+                       socket->remote_scope6 == ifindex)) {
+            socket->error = LINUX_ENETDOWN;
+            kernel_poll_source_notify_epoll(KERNEL_POLL_SOURCE_PACKET,
+                                            (uintptr_t)socket, POLLERR);
+        }
     }
     kernel_poll_readiness_notify();
 }

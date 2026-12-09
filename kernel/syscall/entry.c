@@ -167,6 +167,8 @@ static int task_begin_syscall_io(struct task *task, uint64_t number, int32_t fd,
         number == __NR_fsconfig || number == __NR_fsmount || number == __NR_move_mount ||
         number == __NR_pidfd_send_signal || number == LINUX_SYS_WAITID ||
         number == LINUX_SYS_READ || number == LINUX_SYS_WRITE ||
+        number == LINUX_SYS_EPOLL_WAIT || number == LINUX_SYS_EPOLL_PWAIT ||
+        number == LINUX_SYS_EPOLL_PWAIT2 ||
         number == LINUX_SYS_FINIT_MODULE ||
         number == LINUX_SYS_FSTAT || number == LINUX_SYS_FSTATFS ||
         number == LINUX_SYS_FCHMOD || number == LINUX_SYS_FCHOWN || number == LINUX_SYS_FCHDIR ||

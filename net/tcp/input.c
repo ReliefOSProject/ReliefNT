@@ -345,7 +345,9 @@ static void net_socket_handle_tcp(struct net_socket *socket, uint32_t seq,
         socket->state = RELIEFOS_NET_TCP_ESTABLISHED;
         socket->status = RELIEFOS_NET_STATUS_OK; socket->syn_deadline = 0;
         if (socket->listener) (void)kernel_wait_queue_wake_all(&socket->listener->wait_read);
-        kernel_poll_readiness_notify();
+        if (socket->listener)
+            net_socket_readiness_notify(socket->listener, POLLIN);
+        net_socket_readiness_notify(socket, POLLOUT);
     }
     if (socket->state == RELIEFOS_NET_TCP_SYN_SENT) {
         if (flags & TCP_FLAG_RST) {
@@ -372,7 +374,7 @@ static void net_socket_handle_tcp(struct net_socket *socket, uint32_t seq,
             socket->syn_deadline = 0;
             net_socket_touch(socket);
             (void)kernel_wait_queue_wake_all(&socket->wait_write);
-            kernel_poll_readiness_notify();
+            net_socket_readiness_notify(socket, POLLOUT);
             if (net_socket_trace_tls(socket)) {
                 console_debug("[net] tls connected socket=%d local=%u remote=%u\n",
                                socket->handle, socket->local_port,
@@ -435,7 +437,7 @@ static void net_socket_handle_tcp(struct net_socket *socket, uint32_t seq,
                 socket->rx_len += copy_len;
                 socket->rx_bytes += copy_len;
                 (void)kernel_wait_queue_wake_all(&socket->wait_read);
-                kernel_poll_readiness_notify();
+                net_socket_readiness_notify(socket, POLLIN);
             }
             /* Acknowledge only bytes retained. The sender retransmits the
              * suffix once the application opens the receive window again. */
@@ -462,7 +464,7 @@ static void net_socket_handle_tcp(struct net_socket *socket, uint32_t seq,
             socket->status = RELIEFOS_NET_STATUS_OK;
             net_socket_touch(socket);
             (void)kernel_wait_queue_wake_all(&socket->wait_read);
-            kernel_poll_readiness_notify();
+            net_socket_readiness_notify(socket, POLLIN | POLLHUP);
             /* Acknowledge the peer FIN after advancing the receive sequence. */
             (void)net_send_tcp_socket(socket, socket->local_seq,
                                       socket->remote_seq, TCP_FLAG_ACK, 0, 0);

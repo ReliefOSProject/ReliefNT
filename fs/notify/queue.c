@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "internal.h"
+#include <linux/poll.h>
+#include <reliefnt/wait.h>
 
 /** @brief Append a prepared queue record and notify the owning descriptor.
  * @param instance Borrowed live instance that takes the queued record.
@@ -13,6 +15,8 @@ static void fsnotify_queue_append(struct fsnotify_instance *instance,struct fsno
     else instance->head=event;
     instance->tail=event;
     instance->bytes+=sizeof(struct inotify_event)+event->event.len;
+    kernel_poll_source_notify_epoll(KERNEL_POLL_SOURCE_INOTIFY,
+                                    (uintptr_t)instance, POLLIN);
     if(instance->wake)instance->wake(instance->wake_context);
 }
 

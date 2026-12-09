@@ -214,7 +214,7 @@ int64_t syscall_io_write(uint64_t a0, uint64_t a1, uint64_t a2)
         if (UINT64_MAX - 1ULL - file->aux < value) return -RELIEFOS_EAGAIN;
         file->aux += value;
         ++file->eventfd_read_generation;
-        kernel_poll_readiness_notify();
+        kernel_poll_readiness_notify_source(KERNEL_POLL_SOURCE_FILE, (uintptr_t)file, POLLIN);
         return sizeof(uint64_t);
     }
     if (file->flags & TASK_FILE_FLAG_DEV_SHM) {
@@ -366,7 +366,7 @@ int64_t syscall_io_read_iter(uint64_t a0, uint64_t a1, uint64_t a2, enum pty_rea
         file->aux -= value;
         ++file->eventfd_write_generation;
         *(uint64_t *)(uintptr_t)a1 = value;
-        kernel_poll_readiness_notify();
+        kernel_poll_readiness_notify_source(KERNEL_POLL_SOURCE_FILE, (uintptr_t)file, POLLOUT);
         return sizeof(uint64_t);
     }
     if (file->flags & TASK_FILE_FLAG_TIMERFD) {

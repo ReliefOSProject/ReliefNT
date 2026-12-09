@@ -225,6 +225,14 @@ void net_socket_touch(struct net_socket *socket)
     }
 }
 
+/** @brief Publish one TCP endpoint change to epoll and global poll waiters. */
+void net_socket_readiness_notify(struct net_socket *socket, uint32_t events)
+{
+    if (!socket || !socket->used) return;
+    kernel_poll_readiness_notify_source(KERNEL_POLL_SOURCE_TCP,
+                                        (uintptr_t)socket->handle, events);
+}
+
 /**
  * @brief Reclaim unreferenced closed or fully acknowledged sockets after their hold interval.
  * @note A socket with an unacknowledged local FIN remains registered for retries.
@@ -295,7 +303,7 @@ void net_socket_mark_closed(struct net_socket *socket, uint32_t status)
     net_socket_touch(socket);
     (void)kernel_wait_queue_wake_all(&socket->wait_write);
     (void)kernel_wait_queue_wake_all(&socket->wait_read);
-    kernel_poll_readiness_notify();
+    net_socket_readiness_notify(socket, POLLERR | POLLHUP);
 }
 
 /**
@@ -523,7 +531,7 @@ void net_socket_acknowledge(struct net_socket *socket, uint32_t ack)
         socket->tx_retries = 0;
         socket->tx_rto_ms = NET_TCP_INITIAL_RTO_MS;
         (void)kernel_wait_queue_wake_all(&socket->wait_write);
-        kernel_poll_readiness_notify();
+        net_socket_readiness_notify(socket, POLLOUT);
         net_socket_touch(socket);
         return;
     }
@@ -550,7 +558,7 @@ void net_socket_acknowledge(struct net_socket *socket, uint32_t ack)
         ? time_uptime_ms() + socket->tx_rto_ms : 0;
     if (!socket->tx_sent) socket->tx_persist_probe = false;
     (void)kernel_wait_queue_wake_all(&socket->wait_write);
-    kernel_poll_readiness_notify();
+    net_socket_readiness_notify(socket, POLLOUT);
     net_socket_touch(socket);
 }
 
@@ -683,7 +691,7 @@ static void net_socket_service(struct net_socket *socket)
         socket->state = RELIEFOS_NET_TCP_TIME_WAIT;
         socket->status = RELIEFOS_NET_STATUS_OK;
         net_socket_touch(socket);
-        kernel_poll_readiness_notify();
+        net_socket_readiness_notify(socket, POLLOUT);
         return;
     } else return;
 transmit: ;
@@ -1055,7 +1063,7 @@ int net_socket_send(struct reliefos_net_socket_io *request, uint32_t owner_pid)
     net_socket_touch(socket);
     request->transferred = accepted;
     request->status = RELIEFOS_NET_STATUS_OK;
-    if (available == accepted) kernel_poll_readiness_notify();
+    if (available == accepted) net_socket_readiness_notify(socket, POLLOUT);
     net_poll_packets();
     return 0;
 }
@@ -1230,7 +1238,7 @@ int net_socket_close(struct reliefos_net_socket_close *request,
         socket->fin_pending = true;
         net_socket_work_schedule(socket);
         (void)kernel_wait_queue_wake_all(&socket->wait_write);
-        kernel_poll_readiness_notify();
+        net_socket_readiness_notify(socket, POLLOUT);
         net_socket_service(socket);
     } else if (socket->state == RELIEFOS_NET_TCP_SYN_SENT) {
         net_socket_mark_closed(socket, RELIEFOS_NET_STATUS_SOCKET_CLOSED);
@@ -1625,9 +1633,13 @@ void net_tcp6_error_on(struct net_namespace *ns, uint32_t ifindex, const struct 
         if (mtu) { if (mtu < 1280) mtu = 1280; if (!s->mtu6 || mtu < s->mtu6) s->mtu6 = mtu; }
         if (error && error != LINUX_EMSGSIZE) {
             s->error = error;
-            if (s->state == RELIEFOS_NET_TCP_SYN_SENT) net_socket_mark_closed(s, RELIEFOS_NET_STATUS_TCP_FAILED);
-            (void)kernel_wait_queue_wake_all(&s->wait_read); (void)kernel_wait_queue_wake_all(&s->wait_write);
-            kernel_poll_readiness_notify();
+            if (s->state == RELIEFOS_NET_TCP_SYN_SENT) {
+                net_socket_mark_closed(s, RELIEFOS_NET_STATUS_TCP_FAILED);
+            } else {
+                (void)kernel_wait_queue_wake_all(&s->wait_read);
+                (void)kernel_wait_queue_wake_all(&s->wait_write);
+                net_socket_readiness_notify(s, POLLERR);
+            }
         }
         return;
     }
@@ -1840,14 +1852,14 @@ int net_socket_shutdown_fd(int32_t handle, int how)
         s->shutdown_read = true;
         s->rx_len = 0;
         (void)kernel_wait_queue_wake_all(&s->wait_read);
-        kernel_poll_readiness_notify();
+        net_socket_readiness_notify(s, POLLIN);
     }
     if (how != 0 && !s->shutdown_write) {
         s->shutdown_write = true;
         s->fin_pending = true;
         net_socket_work_schedule(s);
         (void)kernel_wait_queue_wake_all(&s->wait_write);
-        kernel_poll_readiness_notify();
+        net_socket_readiness_notify(s, POLLOUT);
         net_socket_service(s);
     }
     return 0;
@@ -1889,7 +1901,7 @@ void net_close_owner_sockets(uint32_t owner_pid)
                 socket->fin_pending = true;
                 net_socket_work_schedule(socket);
                 (void)kernel_wait_queue_wake_all(&socket->wait_write);
-                kernel_poll_readiness_notify();
+                net_socket_readiness_notify(socket, POLLOUT);
             }
             net_socket_service(socket);
             continue;

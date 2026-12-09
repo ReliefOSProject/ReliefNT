@@ -53,9 +53,8 @@ int64_t syscall_poll_probe(struct task *task,struct pollfd *p,uint32_t count,int
         p->revents=POLLIN;
     return 1;
 }
-int64_t syscall_poll_park(struct task *task,int64_t timeout,uint64_t generation,bool wait,
-                          bool exclusive)
-{ (void)task;(void)timeout;(void)generation;(void)wait;(void)exclusive;assert(0);return 0; }
+int64_t syscall_poll_park(struct task *task,int64_t timeout,uint64_t generation,bool wait)
+{ (void)task;(void)timeout;(void)generation;(void)wait;assert(0);return 0; }
 int main(void)
 {
     current.kind=TASK_KIND_USER;

@@ -282,6 +282,8 @@ void net_udp_error_input(struct net_namespace *ns, uint32_t ifindex,
             (s->connected && (s->remote_port != destination_port ||
                 __builtin_memcmp(&s->remote6, &destination6, sizeof(destination6))))) continue;
         s->error = (int)error->ee_errno;
+        kernel_poll_source_notify_epoll(KERNEL_POLL_SOURCE_UDP,
+                                        (uintptr_t)s, POLLERR);
         if (!recverr || s->errors_queued == UDP_QUEUE_LENGTH) continue;
         uint32_t payload_length = length - header - 8;
         struct udp_error *record = kernel_malloc(sizeof(*record) + payload_length);
@@ -407,6 +409,8 @@ void net_udp_input_ex(struct net_namespace *ns, uint32_t source, uint32_t destin
         else s->head = packet;
         s->tail = packet;
         ++s->queued;
+        kernel_poll_source_notify_epoll(KERNEL_POLL_SOURCE_UDP,
+                                        (uintptr_t)s, POLLIN);
         kernel_poll_readiness_notify();
         if (destination != 0xffffffffu && !multicast) break;
     }
@@ -457,6 +461,8 @@ bool net_udp6_input(struct net_namespace *ns, const struct in6_addr *source, con
         else s->head = packet;
         s->tail = packet;
         ++s->queued;
+        kernel_poll_source_notify_epoll(KERNEL_POLL_SOURCE_UDP,
+                                        (uintptr_t)s, POLLIN);
         kernel_poll_readiness_notify();
         delivered = true;
         if (destination->s6_addr[0] != 0xff) break;
@@ -1419,6 +1425,8 @@ void net_udp6_error_on(struct net_namespace *ns, uint32_t ifindex, const struct 
             (s->connected && (s->remote_port != destination_port ||
                               __builtin_memcmp(&s->remote6, destination, sizeof(*destination))))) continue;
         s->error = error;
+        kernel_poll_source_notify_epoll(KERNEL_POLL_SOURCE_UDP,
+                                        (uintptr_t)s, POLLERR);
     }
     kernel_poll_readiness_notify();
 }
@@ -1514,7 +1522,11 @@ void net_udp_device_detached(struct net_namespace *ns, uint32_t ifindex)
     for (struct udp_socket *s = sockets; s; s = s->registry_next) {
         if (s->net_ns != ns) continue;
         if ((uint32_t)s->ifindex == ifindex || s->scope6 == ifindex || s->remote_scope6 == ifindex)
+        {
             s->error = LINUX_ENETDOWN;
+            kernel_poll_source_notify_epoll(KERNEL_POLL_SOURCE_UDP,
+                                            (uintptr_t)s, POLLERR);
+        }
     }
     kernel_poll_readiness_notify();
 }

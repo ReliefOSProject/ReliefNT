@@ -132,6 +132,7 @@ struct task_epoll_entry {
     uint32_t ready;
     uint64_t generation;
     uint64_t write_generation;
+    uint64_t source_notification;
     uint32_t active;
     uint32_t disabled;
     struct task_epoll_watch *watch;
@@ -145,7 +146,10 @@ struct task_epoll_entry {
 struct task_epoll {
     /* Reverse graph links are independent of movable descriptor table entries. */
     struct task_epoll_watch *parents;
+    struct kernel_wait_queue waiters;
+    uint64_t notification;
     uint32_t entries;
+    uint32_t exclusive_entries;
     uint32_t capacity;
     struct task_epoll_entry *item;
 };
@@ -159,11 +163,20 @@ struct task_epoll {
 struct task_epoll_watch {
     struct task_epoll_watch *next;
     struct task_epoll_watch *parent_next;
+    struct task_epoll_watch *source_next;
+    struct task_epoll_source *source;
     struct task_epoll *epoll;
     struct task_file *file;
     struct task_pty_description *pty;
     struct task_pty_fd pty_alias;
     uint32_t slot;
+    enum kernel_poll_source_type source_type;
+    uintptr_t source_id;
+    uint32_t source_events;
+    uint64_t notification;
+    bool ready_pending;
+    bool exclusive;
+    bool poll_fallback;
 };
 
 
@@ -1582,8 +1595,7 @@ int stat_for_fd(int fd, struct task *task, struct reliefos_stat *st);
  * readiness sources that do not publish notifications.
  */
 int64_t syscall_poll_park(struct task *task, int64_t timeout_ms,
-                          uint64_t generation, bool can_wait_for_readiness,
-                          bool exclusive_waiter);
+                                 uint64_t generation, bool can_wait_for_readiness);
 
 /**
  * @brief Poll descriptors using their bound terminal or device readiness.
