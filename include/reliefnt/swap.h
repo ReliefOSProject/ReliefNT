@@ -55,6 +55,12 @@ int swap_prepare_user_cleanup(struct task *task, uint64_t address, uint64_t leng
  * IRQ-safe short metadata lock; no allocation or I/O.
  */
 uint64_t swap_slot_alloc(void);
+/** @brief Reserve a slot and the memory cgroup charge for its resident page.
+ * @param physical Retained source page, or zero for an uncharged reservation.
+ * @param token Receives the owned slot when both space and quota are available.
+ * @return Zero, -ENOSPC on system-wide exhaustion, or -EDQUOT on a group limit.
+ */
+int swap_slot_alloc_page(uint64_t physical, uint64_t *token);
 /** @brief Acquire another reference to an extant allocated slot.
  * @param token Live opaque token. @return Zero or negative errno, including
  * -EOVERFLOW when the reference count cannot grow. No allocation or I/O.

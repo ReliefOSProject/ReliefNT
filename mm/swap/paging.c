@@ -86,9 +86,10 @@ int swap_try_evict(struct address_space *as, uint64_t va)
     if (!physical || (flags & (RELIEFNT_PAGE_DEVICE | RELIEFNT_PAGE_SHARED)) ||
         page_cache_owns(physical) || mm_page_refcount(physical) != 1 ||
         futex_swap_pinned(physical)) return 0;
-    uint64_t token = swap_slot_alloc();
-    if (!token) return -ENOSPC;
-    int ret = mm_swap_record_insert_reclaim(as, page, token);
+    uint64_t token;
+    int ret = swap_slot_alloc_page(physical, &token);
+    if (ret) return ret == -EDQUOT ? 0 : ret;
+    ret = mm_swap_record_insert_reclaim(as, page, token);
     if (ret < 0) { swap_slot_put(token); return ret; }
     uint64_t original = paging_user_swap_freeze(as, page);
     if (!original) { mm_swap_record_remove(as, page); return 0; }

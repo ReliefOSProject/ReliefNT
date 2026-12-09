@@ -19,6 +19,7 @@ enum cgroup_file {
     CG_CPU_STAT, CG_CPU_MAX, CG_CPU_WEIGHT, CG_CPU_WEIGHT_NICE,
     CG_MEMORY_CURRENT, CG_MEMORY_STAT, CG_MEMORY_HIGH, CG_MEMORY_MAX,
     CG_MEMORY_EVENTS, CG_MEMORY_EVENTS_LOCAL,
+    CG_MEMORY_SWAP_CURRENT, CG_MEMORY_SWAP_MAX, CG_MEMORY_SWAP_EVENTS,
     CG_PIDS_MAX, CG_PIDS_CURRENT, CG_PIDS_PEAK, CG_PIDS_EVENTS, CG_PIDS_LOCAL,
     CG_FREEZE, CG_FILE_COUNT,
 };
@@ -55,6 +56,8 @@ struct cgroup {
     uint64_t memory_bytes[MEMCG_KIND_COUNT];
     uint64_t memory_events[MEMCG_EVENT_COUNT], memory_local_events[MEMCG_EVENT_COUNT];
     uint64_t memory_events_generation, memory_local_events_generation;
+    uint64_t memory_swap_current, memory_swap_max_bytes;
+    uint64_t memory_swap_max_events, memory_swap_fail_events, memory_swap_events_generation;
     struct pressure_cursor memory_reclaim;
     struct pressure_cursor memory_high_reclaim;
     struct oom_cursor memory_oom;

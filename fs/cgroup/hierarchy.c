@@ -22,7 +22,8 @@
 
 struct cgroup cgroup_root = {.id=1,.refs=1,.linked=true,.mode={0755,0,0},
     .cpu_quota_usec=CGROUP_PIDS_UNLIMITED,.cpu_period_usec=100000,
-    .memory_high_bytes=CGROUP_PIDS_UNLIMITED,.memory_max_bytes=CGROUP_PIDS_UNLIMITED};
+    .memory_high_bytes=CGROUP_PIDS_UNLIMITED,.memory_max_bytes=CGROUP_PIDS_UNLIMITED,
+    .memory_swap_max_bytes=CGROUP_PIDS_UNLIMITED};
 static struct cgroup *index[CGROUP_INDEX_BUCKETS];
 static uint32_t last_id = 1;
 static struct cgroup *work_head, **work_tail = &work_head;
@@ -150,6 +151,7 @@ int cgroup_mkdir(struct cgroup *parent, const char *name, const struct reliefos_
     *g = (struct cgroup){.parent=parent,.fair=fair,.refs=1,.linked=true,.limit=CGROUP_PIDS_UNLIMITED,
         .cpu_quota_usec=CGROUP_PIDS_UNLIMITED,.cpu_period_usec=100000,
         .memory_high_bytes=CGROUP_PIDS_UNLIMITED,.memory_max_bytes=CGROUP_PIDS_UNLIMITED,
+        .memory_swap_max_bytes=CGROUP_PIDS_UNLIMITED,
         .events_generation=1,
         .mode={mode->mode & 07777u,mode->uid,mode->gid},.id=++last_id,
         .control_uid=mode->uid,.control_gid=mode->gid,.pids_uid=mode->uid,.pids_gid=mode->gid,
@@ -300,11 +302,14 @@ int cgroup_set_subtree_locked(struct cgroup *g, uint32_t enable, uint32_t disabl
             kernel_spin_lock_irqsave(&cgroup_account_lock, &account_flags);
             child->memory_max_bytes = CGROUP_PIDS_UNLIMITED;
             child->memory_high_bytes = CGROUP_PIDS_UNLIMITED;
+            child->memory_swap_max_bytes = CGROUP_PIDS_UNLIMITED;
+            child->memory_swap_max_events = child->memory_swap_fail_events = 0;
             child->memory_high_reclaim = (struct pressure_cursor){0};
             __builtin_memset(child->memory_events, 0, sizeof(child->memory_events));
             __builtin_memset(child->memory_local_events, 0, sizeof(child->memory_local_events));
             child->pending &= ~(CGROUP_MEMORY_RECLAIM_BIT | CGROUP_MEMORY_HIGH_RECLAIM_BIT |
-                                CGROUP_FILE_BIT(CG_MEMORY_EVENTS) | CGROUP_FILE_BIT(CG_MEMORY_EVENTS_LOCAL));
+                                CGROUP_FILE_BIT(CG_MEMORY_EVENTS) | CGROUP_FILE_BIT(CG_MEMORY_EVENTS_LOCAL) |
+                                CGROUP_FILE_BIT(CG_MEMORY_SWAP_EVENTS));
             kernel_spin_unlock_irqrestore(&cgroup_account_lock, account_flags);
             if (enable & CGROUP_CTL_MEMORY) {
                 child->pids_uid = uid;
@@ -534,16 +539,87 @@ bool cgroup2_memory_recharge(struct task *task, uintptr_t old, bool force, uintp
     return allowed;
 }
 
-void cgroup2_swap_retain(uintptr_t charge)
+/** @brief Obtain the nearest online memory domain under cgroup_account_lock. */
+static struct cgroup *memory_swap_owner(uintptr_t resident)
 {
-    struct cgroup *owner = (struct cgroup *)(charge & ~(uintptr_t)MEMCG_KIND_MASK);
-    cgroup_get_locked(owner);
+    struct cgroup *owner = (struct cgroup *)(resident & ~(uintptr_t)MEMCG_KIND_MASK);
+    while (!owner->linked || !cgroup_memory_enabled(owner)) owner = owner->parent;
+    return owner;
 }
 
+/** @brief Report one failed slot allocation to its owner and ancestors. */
+static void memory_swap_failure_locked(struct cgroup *owner, bool quota)
+{
+    for (struct cgroup *group = owner; group->parent; group = group->parent) {
+        if (quota && group->memory_swap_max_events != UINT64_MAX) ++group->memory_swap_max_events;
+        if (group->memory_swap_fail_events != UINT64_MAX) ++group->memory_swap_fail_events;
+        ++group->memory_swap_events_generation;
+        queue_account_locked(group, CGROUP_FILE_BIT(CG_MEMORY_SWAP_EVENTS));
+    }
+}
+
+/** @brief Test one page of swap headroom in the full ancestry under the accounting lock. */
+static bool memory_swap_has_room_locked(const struct cgroup *owner)
+{
+    for (const struct cgroup *group = owner; group->parent; group = group->parent) {
+        uint64_t limit = group->memory_swap_max_bytes;
+        if (limit < MEMCG_PAGE_SIZE || group->memory_swap_current > limit - MEMCG_PAGE_SIZE)
+            return false;
+    }
+    return true;
+}
+
+/** @copydoc cgroup2_swap_has_room */
+bool cgroup2_swap_has_room(const struct cgroup *group)
+{
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&cgroup_account_lock, &flags);
+    bool room = memory_swap_has_room_locked(group);
+    kernel_spin_unlock_irqrestore(&cgroup_account_lock, flags);
+    return room;
+}
+
+/** @copydoc cgroup2_swap_charge */
+bool cgroup2_swap_charge(uintptr_t resident, uintptr_t *charge)
+{
+    *charge = 0;
+    if (!resident) return true;
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&cgroup_account_lock, &flags);
+    struct cgroup *owner = memory_swap_owner(resident);
+    if (!memory_swap_has_room_locked(owner)) {
+        memory_swap_failure_locked(owner, true);
+        kernel_spin_unlock_irqrestore(&cgroup_account_lock, flags);
+        return false;
+    }
+    ++owner->refs;
+    for (struct cgroup *group = owner; group->parent; group = group->parent)
+        group->memory_swap_current += MEMCG_PAGE_SIZE;
+    *charge = (uintptr_t)owner | (resident & MEMCG_KIND_MASK);
+    kernel_spin_unlock_irqrestore(&cgroup_account_lock, flags);
+    return true;
+}
+
+/** @copydoc cgroup2_swap_report_full */
+void cgroup2_swap_report_full(uintptr_t resident)
+{
+    if (!resident) return;
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&cgroup_account_lock, &flags);
+    memory_swap_failure_locked(memory_swap_owner(resident), false);
+    kernel_spin_unlock_irqrestore(&cgroup_account_lock, flags);
+}
+
+/** @copydoc cgroup2_swap_release */
 void cgroup2_swap_release(uintptr_t charge)
 {
     struct cgroup *owner = (struct cgroup *)(charge & ~(uintptr_t)MEMCG_KIND_MASK);
-    cgroup_put_locked(owner);
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&cgroup_account_lock, &flags);
+    for (struct cgroup *group = owner; group->parent; group = group->parent)
+        group->memory_swap_current -= MEMCG_PAGE_SIZE;
+    if (!--owner->refs) queue_account_locked(owner, 0);
+    kernel_spin_unlock_irqrestore(&cgroup_account_lock, flags);
 }
 
 static void memory_uncharge(uintptr_t charge, uint64_t bytes, uint32_t refs)
@@ -1149,10 +1225,11 @@ void cgroup2_service(unsigned budget)
         for (enum cgroup_file file = CG_EVENTS; pending && file < CG_FILE_COUNT; ++file) {
             if (!(pending & CGROUP_FILE_BIT(file))) continue;
             uint32_t epoch = file >= CG_CPU_MAX && file <= CG_CPU_WEIGHT_NICE ? g->cpu_epoch :
-                file >= CG_MEMORY_CURRENT && file <= CG_MEMORY_EVENTS_LOCAL ? g->memory_epoch : g->pids_epoch;
+                file >= CG_MEMORY_CURRENT && file <= CG_MEMORY_SWAP_EVENTS ? g->memory_epoch : g->pids_epoch;
             struct storage_node node = cgroup_node(&key, file, epoch);
             cgroup_notify(&node, false);
-            if (file == CG_EVENTS || file == CG_MEMORY_EVENTS || file == CG_MEMORY_EVENTS_LOCAL)
+            if (file == CG_EVENTS || file == CG_MEMORY_EVENTS || file == CG_MEMORY_EVENTS_LOCAL ||
+                file == CG_MEMORY_SWAP_EVENTS)
                 kernel_poll_readiness_notify();
         }
     }

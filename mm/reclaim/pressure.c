@@ -136,6 +136,11 @@ static int pressure_batch(struct pressure_cursor *cursor, struct cgroup *group,
     if (released_count) *released_count = 0;
     if (cursor->flags != flags) *cursor = (struct pressure_cursor){.flags = flags};
     while (budget && (!pressure_target_met(group, target) || (require_release && !released))) {
+#ifdef CONFIG_SWAP
+        if (group && (cursor->stage == PRESSURE_SWAP || cursor->stage == PRESSURE_SHMEM) &&
+            cgroup2_swap_has_room && !cgroup2_swap_has_room(group))
+            cursor->stage = PRESSURE_OOM;
+#endif
         if (cursor->stage == PRESSURE_CACHE && group) {
             int state = page_cache_reclaim_memcg_step ?
                 page_cache_reclaim_memcg_step(group, &cursor->cache_start, pressure_fault_excluded) : 0;

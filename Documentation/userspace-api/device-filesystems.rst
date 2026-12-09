@@ -266,6 +266,13 @@ OOM 目标。降低限额的阻塞写入会运行回收，使用 ``O_NONBLOCK`` 
 可用 inotify 的 ``IN_MODIFY``、``POLLPRI`` 或 ``EPOLLPRI`` 监听事件变化。
 从偏移 0 读取事件文件会确认当前事件。
 
+启用 ``CONFIG_SWAP`` 时，子组提供 ``memory.swap.current`` 和可写的
+``memory.swap.max``。用量按字节统计本组和后代持有的交换槽，默认上限为
+``max``，有限值向下按页对齐。分配交换槽同时检查页所属组和各级祖先的额度，
+每个共享页的交换槽只计一次。降低上限会限制后续换出，已换出的页保留到原有引用释放。
+``memory.swap.events`` 记录因组上限失败的 ``max`` 事件和全部交换槽分配失败的
+``fail`` 事件，支持与 ``memory.events`` 相同的通知方式。
+
 PID 配额
 --------
 
@@ -306,3 +313,6 @@ PID 配额
 ``tools/tests/cgroup_memory_high_abi_test.c`` 对照 Linux 来宾验证
 ``memory.high`` 的页对齐、阻塞和非阻塞写入、文件页回收、分配者节流、
 层级事件通知以及停用和重新启用控制器时的描述符行为。
+
+``tools/tests/cgroup_swap_max_abi_test.c`` 在 VirtIO-Block 交换区上对照 Linux
+验证组和祖先的 Swap 上限、当前用量、事件，以及私有匿名页和 memfd 页换入后的内容。

@@ -105,8 +105,9 @@ int swap_shmem_reclaim(bool (*exclude)(const struct address_space *, uint64_t),
     if (!mm_page_charged_to(physical, group) ||
         (page->ops->locked && page->ops->locked(page)) || futex_swap_pinned(physical)) return 0;
     if (mm_page_refcount(physical) != 1 && !visit_aliases(page, false, exclude, exclude_mm)) return 0;
-    uint64_t token = swap_slot_alloc();
-    if (!token) return -ENOSPC;
+    uint64_t token;
+    int result = swap_slot_alloc_page(physical, &token);
+    if (result) return result == -EDQUOT ? 0 : result;
     struct swap_area *area = swap_area_for_token(token);
     if (!area) {
         swap_slot_put(token);
@@ -120,7 +121,7 @@ int swap_shmem_reclaim(bool (*exclude)(const struct address_space *, uint64_t),
             return 0;
         }
     }
-    int result = swap_slot_submit_write(token, physical);
+    result = swap_slot_submit_write(token, physical);
     if (result) {
         swap_slot_put(token);
         return result;

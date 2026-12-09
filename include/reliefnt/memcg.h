@@ -21,7 +21,17 @@ bool cgroup2_memory_charge(struct task *task, uint32_t pages, enum memcg_kind ki
                            uintptr_t *charge) __attribute__((weak));
 bool cgroup2_memory_recharge(struct task *task, uintptr_t old, bool force,
                               uintptr_t *charge) __attribute__((weak));
-void cgroup2_swap_retain(uintptr_t charge) __attribute__((weak));
+/** @brief Reserve a hierarchical swap charge for a resident page.
+ * @param resident Retained page's tagged memcg identity.
+ * @param charge Receives the slot's owned tagged identity, or zero if uncharged.
+ * @return False if this charge would exceed an applicable swap limit.
+ */
+bool cgroup2_swap_charge(uintptr_t resident, uintptr_t *charge) __attribute__((weak));
+/** @brief Test whether the selected reclaim domain has room for a swap page. */
+bool cgroup2_swap_has_room(const struct cgroup *group) __attribute__((weak));
+/** @brief Report that a charged resident page could not obtain a system swap slot. */
+void cgroup2_swap_report_full(uintptr_t resident) __attribute__((weak));
+/** @brief Drop the swap charge and its group reference at final slot release. */
 void cgroup2_swap_release(uintptr_t charge) __attribute__((weak));
 bool cgroup2_memory_charge_slab(size_t bytes, uintptr_t *charge) __attribute__((weak));
 void cgroup2_memory_uncharge_slab(uintptr_t charge, size_t bytes) __attribute__((weak));
