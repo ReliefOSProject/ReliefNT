@@ -1582,7 +1582,8 @@ int stat_for_fd(int fd, struct task *task, struct reliefos_stat *st);
  * readiness sources that do not publish notifications.
  */
 int64_t syscall_poll_park(struct task *task, int64_t timeout_ms,
-                                 uint64_t generation, bool can_wait_for_readiness);
+                          uint64_t generation, bool can_wait_for_readiness,
+                          bool exclusive_waiter);
 
 /**
  * @brief Poll descriptors using their bound terminal or device readiness.

@@ -33,17 +33,25 @@ void sched_block_current(void)
  * notifying the frame owner or an idle CPU where possible. No allocation,
  * callback or ownership transfer.
  */
-void sched_wake_interruptible(struct task *task)
+bool sched_try_wake_interruptible(struct task *task)
 {
     uint64_t flags;
+    bool woke = false;
     kernel_spin_lock_irqsave(&scheduler_lock, &flags);
     if (task && task->state == TASK_BLOCKED && !task->vfork_child) {
         task->wake_tick = 0;
         task->state = TASK_READY;
         sched_request_reschedule_for_wake(task);
+        woke = true;
     }
     /* running_cpu prevents another CPU from claiming a not-yet-retired frame. */
     kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    return woke;
+}
+
+void sched_wake_interruptible(struct task *task)
+{
+    (void)sched_try_wake_interruptible(task);
 }
 
 /** @brief Make a stopped or blocked task runnable for an admitted fatal signal.

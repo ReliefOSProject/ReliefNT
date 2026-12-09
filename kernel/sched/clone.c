@@ -445,6 +445,7 @@ int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flag
     child->wait_next = NULL;
     child->wait_prev = NULL;
     child->wait_minimum = 0;
+    child->poll_wait_exclusive = false;
     child->socket_receive_file = NULL;
     child->socket_receive_done = 0;
     child->socket_receive_message = child->socket_receive_control_capacity = 0;

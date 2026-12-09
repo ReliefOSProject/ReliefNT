@@ -130,6 +130,13 @@ void sched_wake_interruptible(struct task *task)
         task->state = TASK_READY;
 }
 
+bool sched_try_wake_interruptible(struct task *task)
+{
+    if (!task || task->state != TASK_BLOCKED || task->vfork_child) return false;
+    sched_wake_interruptible(task);
+    return task->state == TASK_READY;
+}
+
 void sched_block_current(void)
 {
     if (current_task && current_task->state != TASK_EXITED)

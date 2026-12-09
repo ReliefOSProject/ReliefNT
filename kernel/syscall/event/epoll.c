@@ -454,6 +454,19 @@ static int epoll_event_valid(uint32_t events)
     return !(events & ~supported);
 }
 
+/** @brief Return whether an epoll wait only watches exclusive registrations. */
+static bool task_epoll_wait_is_exclusive(const struct task_epoll *epoll)
+{
+    bool found = false;
+    for (uint32_t i = 0; i < epoll->capacity; ++i) {
+        const struct task_epoll_entry *entry = &epoll->item[i];
+        if (!entry->active) continue;
+        found = true;
+        if (!(entry->events & EPOLLEXCLUSIVE)) return false;
+    }
+    return found;
+}
+
 /**
  * @brief Add, modify, or delete one descriptor in an epoll watch set.
  * @param epfd_arg Epoll descriptor number as received from the syscall ABI.
@@ -497,7 +510,11 @@ int64_t syscall_epoll_ctl(uint64_t epfd_arg, uint64_t op_arg,
         return -RELIEFOS_EFAULT;
     if (op != EPOLL_CTL_DEL) {
         event = *(const struct epoll_event *)(uintptr_t)event_ptr;
-        if (!epoll_event_valid(event.events) || (event.events & EPOLLEXCLUSIVE))
+        if (!epoll_event_valid(event.events)) return -RELIEFOS_EINVAL;
+        const uint32_t exclusive_allowed = EPOLLIN | EPOLLOUT | EPOLLERR |
+            EPOLLHUP | EPOLLWAKEUP | EPOLLET | EPOLLEXCLUSIVE;
+        if ((event.events & EPOLLEXCLUSIVE) &&
+            (op != EPOLL_CTL_ADD || (event.events & ~exclusive_allowed)))
             return -RELIEFOS_EINVAL;
     }
     if (target) {
@@ -521,6 +538,11 @@ int64_t syscall_epoll_ctl(uint64_t epfd_arg, uint64_t op_arg,
     int64_t result = 0;
     if (op == EPOLL_CTL_ADD) {
         if (found >= 0) { result = -RELIEFOS_EEXIST; goto out; }
+        if ((event.events & EPOLLEXCLUSIVE) && target_pin &&
+            (target_pin->flags & TASK_FILE_FLAG_EPOLL)) {
+            result = -RELIEFOS_EINVAL;
+            goto out;
+        }
         if (target_pin && (target_pin->flags & TASK_FILE_FLAG_EPOLL)) {
             struct task_epoll *nested = (struct task_epoll *)(uintptr_t)target_pin->aux;
             int below = task_epoll_height(nested, epoll, 0);
@@ -693,7 +715,8 @@ static int64_t syscall_epoll_wait_common(struct task *task, struct task_epoll *e
         task->poll_deadline_ticks = 0;
         return 0;
     }
-    return syscall_poll_park(task, timeout_ms, poll_generation, epoll->entries != 0);
+    return syscall_poll_park(task, timeout_ms, poll_generation, epoll->entries != 0,
+                             task_epoll_wait_is_exclusive(epoll));
 }
 
 /**

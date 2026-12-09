@@ -416,6 +416,8 @@ void sched_signal_wait_current(uint64_t deadline);
  * running_cpu keeps an unretired frame from being claimed by another CPU.
  */
 void sched_wake_interruptible(struct task *task);
+/** @brief Wake an interruptible task and report whether it transitioned to READY. */
+bool sched_try_wake_interruptible(struct task *task);
 /** @brief Wake a stopped or blocked task for an already queued fatal signal.
  * @param task Borrowed task pinned by execution ownership, nullable. Scheduler
  * locking and CPU reservation rules remain in force; no ownership transfers.

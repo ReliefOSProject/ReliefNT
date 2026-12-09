@@ -123,6 +123,13 @@ void sched_wake_interruptible(struct task *task)
                                       __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
 }
 
+bool sched_try_wake_interruptible(struct task *task)
+{
+    if (!task || task->state != TASK_BLOCKED || task->vfork_child) return false;
+    sched_wake_interruptible(task);
+    return task->state == TASK_READY;
+}
+
 static void task_init(struct task *task, uint32_t pid, enum task_state state)
 {
     memset(task, 0, sizeof(*task));

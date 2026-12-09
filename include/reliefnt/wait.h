@@ -82,6 +82,9 @@ void kernel_poll_readiness_notify(void);
  */
 int kernel_poll_wait_current(uint64_t generation, uint64_t wake_tick);
 
+/** @brief Register the current poller as an exclusive readiness waiter. */
+int kernel_poll_wait_current_exclusive(uint64_t generation, uint64_t wake_tick);
+
 /**
  * @brief Remove a task's poll registration if one is still present.
  * @param task Task whose global poll link should be removed; null is ignored.

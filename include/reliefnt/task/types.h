@@ -655,6 +655,7 @@ struct task {
     struct task *wait_next; /* Intrusive queue successor; protected by queue->lock. */
     struct task *wait_prev; /* Intrusive queue predecessor; protected by queue->lock. */
     uint32_t wait_minimum; /* Minimum resource threshold for satisfied wakes. */
+    bool poll_wait_exclusive; /* EPOLLEXCLUSIVE waiter on the global poll queue. */
     struct task_file *socket_receive_file;
     uint64_t socket_receive_done;
     int32_t socket_receive_pid;

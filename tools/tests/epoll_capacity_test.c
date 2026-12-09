@@ -114,12 +114,14 @@ void kernel_spin_lock_irqsave(struct kernel_spinlock *lock, uint64_t *flags)
 void kernel_spin_unlock_irqrestore(struct kernel_spinlock *lock, uint64_t flags)
 { (void)lock; (void)flags; }
 int64_t syscall_poll_park(struct task *task, int64_t timeout_ms,
-                          uint64_t generation, bool can_wait_for_readiness)
+                          uint64_t generation, bool can_wait_for_readiness,
+                          bool exclusive_waiter)
 {
     (void)task;
     (void)timeout_ms;
     (void)generation;
     (void)can_wait_for_readiness;
+    (void)exclusive_waiter;
     return 0;
 }
 
@@ -376,6 +378,47 @@ static void test_provider_error_edges(void)
     puts("PASS epoll provider errors: zero interest mask and repeated generation edges");
 }
 
+/** @brief Check Linux EPOLLEXCLUSIVE add, modify, and mask validation rules. */
+static void test_exclusive_registration(void)
+{
+    struct task_epoll *epoll = calloc(1, sizeof(*epoll));
+    struct task_epoll *nested = calloc(1, sizeof(*nested));
+    struct task_file epoll_fd = {.used = 1, .flags = TASK_FILE_FLAG_EPOLL,
+                                 .aux = (uintptr_t)epoll};
+    struct task_file pipe_fd = {.used = 1, .flags = TASK_FILE_FLAG_PIPE};
+    struct task_file nested_fd = {.used = 1, .flags = TASK_FILE_FLAG_EPOLL,
+                                  .aux = (uintptr_t)nested};
+    struct epoll_event event = {.events = EPOLLIN | EPOLLEXCLUSIVE, .data = 51};
+    assert(epoll && nested);
+    current.limits.nofile.rlim_cur = TEST_FD_MAX;
+    descriptors[40] = &epoll_fd;
+    descriptors[41] = &pipe_fd;
+    descriptors[42] = &nested_fd;
+    assert(syscall_epoll_ctl(40, EPOLL_CTL_ADD, 41, (uintptr_t)&event) == 0);
+    assert(epoll->item[0].events == event.events);
+    assert(syscall_epoll_ctl(40, EPOLL_CTL_MOD, 41, (uintptr_t)&event) ==
+           -RELIEFOS_EINVAL);
+    event.events = EPOLLIN | EPOLLONESHOT | EPOLLEXCLUSIVE;
+    assert(syscall_epoll_ctl(40, EPOLL_CTL_ADD, 42, (uintptr_t)&event) ==
+           -RELIEFOS_EINVAL);
+    event.events = EPOLLIN | EPOLLEXCLUSIVE;
+    assert(syscall_epoll_ctl(40, EPOLL_CTL_ADD, 41, (uintptr_t)&event) ==
+           -RELIEFOS_EEXIST);
+    event.events = EPOLLIN;
+    assert(syscall_epoll_ctl(40, EPOLL_CTL_MOD, 41, (uintptr_t)&event) == 0);
+    assert(epoll->item[0].events == EPOLLIN);
+    event.events = EPOLLIN | EPOLLEXCLUSIVE | EPOLLONESHOT;
+    assert(syscall_epoll_ctl(40, EPOLL_CTL_ADD, 41, (uintptr_t)&event) ==
+           -RELIEFOS_EINVAL);
+    assert(syscall_epoll_ctl(40, EPOLL_CTL_DEL, 41, 0) == 0);
+    task_epoll_destroy(epoll);
+    task_epoll_destroy(nested);
+    descriptors[40] = descriptors[41] = descriptors[42] = NULL;
+    current = (struct task){0};
+    kernel_free_calls = 0;
+    puts("PASS epoll EPOLLEXCLUSIVE flags, target restrictions, and MOD transition");
+}
+
 int main(void)
 {
     struct task_epoll *epoll;
@@ -385,6 +428,7 @@ int main(void)
     test_nested_epoll();
     test_nested_mount_view();
     test_provider_error_edges();
+    test_exclusive_registration();
     test_evdev_edges();
     memset(&current, 0, sizeof(current));
     current.pid = 1;
