@@ -332,15 +332,22 @@ static void ownership(void)
     assert(mm_free_memory_kib() == before && mm_page_refcount(reserved) == 0);
     uint64_t page = mm_alloc_page();
     assert(page == HIGH + 65 * PAGE && mm_page_refcount(page) == 1);
+    assert(!mm_has_lazy_free_pages() && !mm_page_mark_lazy_free(reserved));
+    assert(mm_page_mark_lazy_free(page) && mm_page_lazy_free_exclusive(page));
+    assert(!mm_page_mark_lazy_free(page) && mm_has_lazy_free_pages());
     for (unsigned i = 0; i < 65536; ++i) mm_retain_page(page);
     assert(mm_page_refcount(page) == 65537);
+    assert(!mm_page_lazy_free_exclusive(page) && !mm_page_cancel_lazy_free(page));
     for (unsigned i = 0; i < 65536; ++i) mm_free_page(page);
     assert(mm_page_refcount(page) == 1);
+    assert(mm_page_cancel_lazy_free(page) && !mm_has_lazy_free_pages());
+    assert(mm_page_mark_lazy_free(page));
     assert(mm_free_page_reclaimed);
     mm_retain_page(page);
     assert(!mm_free_page_reclaimed(page) && mm_page_refcount(page) == 1);
     assert(mm_free_memory_kib() == before - 4);
     assert(mm_free_page_reclaimed(page));
+    assert(!mm_has_lazy_free_pages() && !mm_page_lazy_free_exclusive(page));
     assert(!mm_free_page_reclaimed(page));
     assert(!mm_free_page_reclaimed(reserved));
     assert(mm_page_refcount(page) == 0 && mm_free_memory_kib() == before);
@@ -357,6 +364,7 @@ static void ownership(void)
            events_after.freed == events_before.freed + 10);
     clear_watch = block;
     assert(mm_alloc_pages(8) == block && clear_checks == 1 && !clear_watch);
+    assert(!mm_page_lazy_free_exclusive(page));
     /* The unlock hook also allocates and frees one page before zeroing. */
     mm_proc_snapshot(&events_after);
     assert(events_after.allocated == events_before.allocated + 19 &&

@@ -1,11 +1,16 @@
 #include "memory_internal.h"
+#include <reliefnt/futex.h>
 #include <reliefnt/heap.h>
+#include <reliefnt/memory_pressure.h>
+#include <reliefnt/memory_stats.h>
 #include <reliefnt/swap.h>
 #include <linux/errno.h>
-#ifdef CONFIG_SWAP
-#include <reliefnt/memory_pressure.h>
-#include <reliefnt/futex.h>
-#endif
+
+/* Partial standalone memory fixtures may omit the PMM or VM statistics. */
+extern bool mm_page_mark_lazy_free(uint64_t) __attribute__((weak));
+extern bool mm_page_lazy_free_exclusive(uint64_t) __attribute__((weak));
+extern bool mm_page_cancel_lazy_free(uint64_t) __attribute__((weak));
+extern void memory_event_add(enum memory_event, uint64_t) __attribute__((weak));
 
 /** @brief Validate a mincore interval against VMAs and the implicit stack.
  * @param task Pinned user MM. @param addr Aligned first byte.
@@ -419,6 +424,63 @@ static int madvise_dump_piece(struct task *task, uint64_t start, uint64_t end,
     return 0;
 }
 
+/** @brief Preserve resident contents while relinquishing their backing on pressure.
+ * @param task Live address-space owner under the execution writer.
+ * @param start First private anonymous page. @param end Exclusive upper bound.
+ * @return Zero or a negative errno after retiring any changed translations.
+ * Already swapped leaves can release their slots immediately.
+ */
+static int madvise_free_piece(struct task *task, uint64_t start, uint64_t end)
+{
+    struct address_space *as = sched_task_as(task);
+    uint64_t marked = 0;
+    uint64_t page, phys, flags;
+    int result = 0;
+    while (address_space_user_entry_next(as, start, end, &page, &phys, &flags)) {
+        if (!phys) {
+            task_unmap_pages(task, page, page + PAGE_SIZE);
+        } else if (!(flags & (RELIEFNT_PAGE_DEVICE | RELIEFNT_PAGE_SHARED)) &&
+                   !page_cache_owns(phys) && mm_page_mark_lazy_free(phys)) {
+            /* The COW path also mediates write access through kernel aliases.
+             * A retained asynchronous alias already owns a frame reference. */
+            if ((flags & RELIEFNT_PAGE_WRITABLE) &&
+                !address_space_protect_user_page(as, page,
+                    (flags & (RELIEFNT_PAGE_NOEXEC | RELIEFNT_PAGE_PROTNONE)) | RELIEFNT_PAGE_COW)) {
+                mm_page_cancel_lazy_free(phys);
+                result = -RELIEFOS_EACCES;
+                break;
+            }
+            ++marked;
+        }
+        start = page + PAGE_SIZE;
+    }
+    if (marked) {
+        smp_flush_user_tlb();
+        if (memory_event_add) memory_event_add(MEMORY_EVENT_PGLAZYFREE, marked);
+    }
+    return result;
+}
+
+bool memory_reclaim_lazy_free_page(struct task *task, uint64_t page)
+{
+    struct address_space *as = sched_task_as(task);
+    uint64_t phys = address_space_user_page_phys(as, page);
+    if (!mm_page_lazy_free_exclusive || !mm_page_lazy_free_exclusive(phys)) return false;
+    struct task_vma *vma = task_vma_containing(task, page, page + PAGE_SIZE);
+    if ((vma && (vma->flags & TASK_VMA_FLAG_LOCKED)) ||
+        mm_context_lock_intent_intersects(as, page, page + PAGE_SIZE) ||
+        futex_swap_pinned(phys)) return false;
+
+    /* The advice left this leaf write-protected. A writer through another
+     * mapping would hold an extra frame reference or have cancelled advice. */
+    phys = address_space_unmap_user_page(as, page);
+    mm_context_vma_changed(as);
+    smp_flush_user_tlb();
+    bool released = mm_free_page_reclaimed(phys);
+    if (released && memory_event_add) memory_event_add(MEMORY_EVENT_PGLAZYFREED, 1);
+    return released;
+}
+
 /** @brief Discard mapped leaves or apply a supported non-destructive hint.
  * @param addr Aligned first user page. @param len Requested byte length.
  * @param advice Low 32-bit Linux advice. @return Zero or a negative errno;
@@ -438,6 +500,8 @@ int64_t syscall_mm_madvise(uint64_t addr, uint64_t len, uint64_t advice)
     case LINUX_MADV_DODUMP:
         break;
     case LINUX_MADV_FREE:
+        if (!mm_page_mark_lazy_free || !mm_page_cancel_lazy_free) return -RELIEFOS_EOPNOTSUPP;
+        break;
     case LINUX_MADV_DONTFORK:
     case LINUX_MADV_DOFORK:
     case LINUX_MADV_MERGEABLE:
@@ -484,6 +548,15 @@ int64_t syscall_mm_madvise(uint64_t addr, uint64_t len, uint64_t advice)
                     return -RELIEFOS_EINVAL;
                 task_unmap_pages(task, cursor, piece_end);
             }
+            if (behavior == LINUX_MADV_FREE) {
+                const uint32_t invalid = TASK_VMA_FLAG_LOCKED | TASK_VMA_FLAG_SHARED |
+                    TASK_VMA_FLAG_FILE | TASK_VMA_FLAG_DEVICE | TASK_VMA_FLAG_SYSV_SHM |
+                    TASK_VMA_FLAG_VDSO | TASK_VMA_FLAG_VVAR;
+                if (!(vma->flags & TASK_VMA_FLAG_ANON) || (vma->flags & invalid))
+                    return -RELIEFOS_EINVAL;
+                int rc = madvise_free_piece(task, cursor, piece_end);
+                if (rc) return rc;
+            }
         } else if (stack_low && cursor >= stack_low && cursor < stack_top) {
             piece_end = stack_top < end ? stack_top : end;
             for (uint32_t i = 0; i < sched_task_vma_capacity(task); ++i) {
@@ -492,6 +565,10 @@ int64_t syscall_mm_madvise(uint64_t addr, uint64_t len, uint64_t advice)
                     piece_end = next->start;
             }
             if (behavior == LINUX_MADV_DONTNEED) task_unmap_pages(task, cursor, piece_end);
+            if (behavior == LINUX_MADV_FREE) {
+                int rc = madvise_free_piece(task, cursor, piece_end);
+                if (rc) return rc;
+            }
             if (dump_hint) {
                 int rc = madvise_dump_piece(task, cursor, piece_end, NULL, behavior == LINUX_MADV_DONTDUMP);
                 if (rc) return rc;

@@ -58,6 +58,12 @@ void memory_pressure_poll(uint32_t budget_pages);
  * selection, or another terminal errno. No allocator lock spans this work.
  */
 int memory_try_reclaim(uint32_t pages, uint32_t flags);
+/** @brief Discard one advised anonymous page from its live address space.
+ * @param task Current owner of the candidate mapping under the outer writer.
+ * @param page Candidate page address that passed reclaim's scope exclusions.
+ * @return True if an ordinary frame was released without swap I/O.
+ */
+bool memory_reclaim_lazy_free_page(struct task *task, uint64_t page);
 int memory_try_reclaim_cgroup(struct pressure_cursor *cursor, struct cgroup *group,
                              uint64_t threshold) __attribute__((weak));
 int memory_cgroup_oom(struct oom_cursor *cursor, struct cgroup *group) __attribute__((weak));

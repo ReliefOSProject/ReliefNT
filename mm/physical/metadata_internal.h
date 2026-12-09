@@ -18,6 +18,7 @@ struct mm_page_section {
     uint32_t free_count;          /**< Free bits in this section. */
     uint64_t usable[MM_METADATA_WORDS]; /**< Pages allowed into the pool. */
     uint64_t free[MM_METADATA_WORDS];   /**< Currently free usable pages. */
+    uint64_t lazy_free[MM_METADATA_WORDS]; /**< Anonymous pages available for discard. */
     uint32_t refs[MM_METADATA_PAGES_PER_SECTION]; /**< Owned reference counts. */
     uintptr_t charges[MM_METADATA_PAGES_PER_SECTION]; /**< Optional page cgroup charges. */
     struct mm_page_section *left;  /**< Lower PFN search subtree. */

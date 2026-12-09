@@ -159,7 +159,13 @@ RAM backing 对象保持，fork 的不同地址空间持有同一对象；SysV �
 持有，tmpfs 由 inode 持有。丢弃只撤销调用地址空间的 PTE，仍有其他引用的共享数据
 不会因此消失。跨空洞的范围仍处理存在的映射并返回 ``ENOMEM``；锁定页及设备映射
 返回 ``EINVAL``。每批 PTE 撤销后先同步远端用户 TLB，再释放该批 PTE 的物理页或
-缓存引用。``MADV_FREE`` 尚未实现，返回 ``EOPNOTSUPP``，不会被当作立即清零。
+缓存引用。
+
+``MADV_FREE`` 适用于未锁定的私有匿名映射。驻留页在内存压力回收前保留原内容，
+重新写入会撤销该页的丢弃标记。被回收的页在下次访问时补零，已经换出的页可直接
+释放其 swap 槽。回收驻留页无需 swap，存在额外引用或锁定的页会被跳过。
+文件、共享匿名及锁定映射返回 ``EINVAL``，范围内存在空洞时返回 ``ENOMEM``。
+``/proc/vmstat`` 中的 ``pglazyfree`` 和 ``pglazyfreed`` 分别统计新标记页与实际回收页。
 
 ``mincore`` 同时考虑有 backing 的普通和 ``PROT_NONE`` PTE，以及仍驻留的文件缓存、
 tmpfs、SysV 和共享匿名 backing；没有 PTE 不等同于文件或共享 backing 不在 RAM。

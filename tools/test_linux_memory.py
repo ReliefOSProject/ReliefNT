@@ -49,6 +49,26 @@ class LinuxMemoryTests(unittest.TestCase):
                            cwd=ROOT, check=True)
             subprocess.run([executable], cwd=ROOT, check=True, timeout=30)
 
+    def test_madvise_free_linux_reference(self):
+        with tempfile.TemporaryDirectory(prefix="reliefos-madvise-reference-") as tmp:
+            executable = str(Path(tmp) / "madvise-free-runtime")
+            subprocess.run(["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                            "tools/tests/madvise_free_runtime_probe.c", "-o", executable],
+                           cwd=ROOT, check=True)
+            subprocess.run([executable], cwd=ROOT, check=True, timeout=30)
+
+    def test_madvise_free_protection_failure(self):
+        with tempfile.TemporaryDirectory(prefix="reliefnt-madvise-protection-") as tmp:
+            executable = str(Path(tmp) / "madvise-free-protection")
+            subprocess.run([
+                "cc", "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+                "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+                "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
+                "-Iinclude", "-Iinclude/uapi", "tools/tests/madvise_free_protection_test.c",
+                "-o", executable,
+            ], cwd=ROOT, check=True)
+            subprocess.run([executable], cwd=ROOT, check=True, timeout=30)
+
     def test_physical_pages(self):
         """Exercise physical allocation and ownership through production APIs."""
         subprocess.run([sys.executable, "tools/test_physical_metadata.py"], cwd=ROOT, check=True, timeout=30)

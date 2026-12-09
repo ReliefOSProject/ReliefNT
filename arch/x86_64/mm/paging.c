@@ -17,6 +17,8 @@
 
 /* Some standalone page-table fixtures deliberately omit the cache producer. */
 extern void page_cache_note_write(uint64_t) __attribute__((weak));
+/* Standalone paging fixtures can also omit the physical advice producer. */
+extern bool mm_page_cancel_lazy_free(uint64_t phys) __attribute__((weak));
 
 /** @brief Preserve a confirmed shared file write before a leaf is discarded.
  * @param entry Backed user PTE. Caller stabilizes its page-table ownership.
@@ -2970,7 +2972,7 @@ bool address_space_map_user_stack_page(struct address_space *as, uint64_t page)
 /** @brief Resolve a private COW write by copying its backing page.
  * @param as Address space containing the faulting leaf.
  * @param vaddr Faulting virtual byte address.
- * @return True once the new private page is writable on every CPU sharing
+ * @return True once the private page is writable on every CPU sharing
  * this address space. The old frame stays retained through TLB invalidation.
  */
 bool address_space_handle_cow_fault(struct address_space *as, uint64_t vaddr)
@@ -2987,6 +2989,17 @@ bool address_space_handle_cow_fault(struct address_space *as, uint64_t vaddr)
     if (!(entry & RELIEFNT_PAGE_PRESENT) || !(entry & RELIEFNT_PAGE_COW))
         return false;
     old_phys = entry & RELIEFNT_PHYS_ADDR_MASK;
+    if (mm_page_cancel_lazy_free && mm_page_cancel_lazy_free(old_phys)) {
+        uint64_t replacement;
+        do {
+            replacement = (entry & ~RELIEFNT_PAGE_COW) | RELIEFNT_PAGE_WRITABLE;
+        } while (!__atomic_compare_exchange_n(pte, &entry, replacement, false,
+                                               __ATOMIC_SEQ_CST, __ATOMIC_RELAXED));
+        x86_64_invlpg(page);
+        paging_note_mm_change();
+        smp_flush_user_tlb();
+        return true;
+    }
     new_phys = mm_alloc_accounted_page(NULL, MEMCG_ANON);
     if (!new_phys) return false;
     copy_page(new_phys, old_phys);

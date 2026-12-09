@@ -85,6 +85,26 @@ bool mm_phys_is_ram(uint64_t phys, uint64_t bytes);
  * @return Reference count, UINT32_MAX when saturated, or zero for absent/free/reserved pages.
  */
 uint32_t mm_page_refcount(uint64_t phys);
+/** @brief Mark an exclusively owned anonymous frame available for discard.
+ * @param phys Page-aligned frame held by an execution-owned user mapping.
+ * @return True if newly marked. The caller must prevent writes through the
+ * mapping until the advice is cancelled. No allocation or reference changes.
+ */
+bool mm_page_mark_lazy_free(uint64_t phys);
+/** @brief Check if this sole frame reference can be discarded without I/O.
+ * @param phys Page-aligned frame held by the caller's execution transaction.
+ * @return True only for an advised frame with a single owner.
+ */
+bool mm_page_lazy_free_exclusive(uint64_t phys);
+/** @brief Cancel advice for an exclusive frame before granting write access.
+ * @param phys Page-aligned frame held by an execution-owned user mapping.
+ * @return True if the caller can reuse the advised frame for a private write.
+ */
+bool mm_page_cancel_lazy_free(uint64_t phys);
+/** @brief Check for any advised frames, including temporarily pinned frames.
+ * @return True if at least one live frame carries the advice.
+ */
+bool mm_has_lazy_free_pages(void);
 /**
  * @brief Return initial allocatable physical capacity in KiB.
  * @return Pool capacity after metadata reservation, without ownership transfer.
