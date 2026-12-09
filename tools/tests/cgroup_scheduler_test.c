@@ -8,6 +8,7 @@
 #include <reliefnt/deferred.h>
 #include <reliefnt/fsnotify.h>
 #include <reliefnt/text_stream.h>
+#include <linux/poll.h>
 #include "../../fs/cgroup/internal.h"
 
 static bool fail_clone_setup;
@@ -292,18 +293,49 @@ static void check_freezer(const struct vfs_path *root, struct task *actor)
 {
     struct vfs_path parent = make_group(root, "freeze-parent");
     struct vfs_path leaf = make_group(&parent, "freeze-leaf");
+    struct vfs_path event_path;
+    assert(!vfs_path_lookup_child(&parent, "cgroup.events", &event_path));
+    struct storage_node event_node = *vfs_path_node(&event_path);
+    void *event_state = NULL;
+    assert(!event_path.mount->ops->file_open(event_path.mount->context, &event_node,
+                                              LINUX_O_RDONLY, &event_state));
+    assert(event_state);
+    short ready = 0;
+    uint64_t generation = 0;
+    assert(event_path.mount->ops->file_poll(event_path.mount->context, &event_node,
+                                            event_state, POLLPRI, false,
+                                            &generation, &ready));
+    assert(!(ready & POLLPRI));
     control(&leaf, "cgroup.procs", "0", true);
     assert(actor->cgroup && !actor->cgroup->freeze_effective);
     sched_set_running(actor->pid);
     assert(actor->running_cpu == 0 && actor->cgroup->running == 1);
     control(&parent, "cgroup.freeze", "1", true);
     assert(actor->cgroup->freeze_effective);
+    assert(event_path.mount->ops->file_poll(event_path.mount->context, &event_node,
+                                            event_state, POLLPRI, false,
+                                            &generation, &ready));
+    assert(ready & POLLPRI);
+    char events_text[64];
+    uint32_t events_length = 0;
+    assert(!event_path.mount->ops->file_read(event_path.mount->context, &event_node,
+        event_state, 0, events_text, sizeof(events_text), &events_length, 0));
+    assert(event_path.mount->ops->file_poll(event_path.mount->context, &event_node,
+                                            event_state, POLLPRI, false,
+                                            &generation, &ready));
+    assert(!(ready & POLLPRI));
     assert(sched_capture_current_user_frame(&actor->frame));
     assert(!sched_select_next_user());
     assert(actor->running_cpu == SCHED_CPU_NONE && actor->cgroup->running == 0);
     control(&leaf, "cgroup.events", "populated 1\nfrozen 1\n", false);
     control(&parent, "cgroup.freeze", "0", true);
     assert(!actor->cgroup->freeze_effective);
+    assert(event_path.mount->ops->file_poll(event_path.mount->context, &event_node,
+                                            event_state, POLLPRI, false,
+                                            &generation, &ready));
+    assert(ready & POLLPRI);
+    event_path.mount->ops->file_close(event_path.mount->context, &event_node, event_state);
+    vfs_path_put(&event_path);
     assert(sched_select_next_user() == actor);
     assert(actor->running_cpu == 0 && actor->cgroup->running == 1);
     control(root, "cgroup.procs", "0", true);
