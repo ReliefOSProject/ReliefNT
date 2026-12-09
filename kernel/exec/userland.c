@@ -10,6 +10,7 @@
 #include <reliefnt/kernel.h>
 #include <reliefnt/mm.h>
 #include <reliefnt/memory_pressure.h>
+#include <reliefnt/memcg.h>
 #include <reliefnt/pty.h>
 #include <reliefnt/random.h>
 #include <reliefnt/sched.h>
@@ -999,6 +1000,12 @@ retry:
 #endif
 #ifdef CONFIG_SECCOMP_FILTER
     if (next->restart_syscall) {
+        if (cgroup2_memory_high_pending && cgroup2_memory_high_pending(next) &&
+            cgroup2_memory_high_handle && cgroup2_memory_high_handle(next, &next->frame)) {
+            (void)sched_capture_current_user_frame(&next->frame);
+            frame = NULL;
+            goto retry;
+        }
         /* Complete an admitted syscall from this kernel-owned frame. No
          * user instruction can run between the park and the continuation. */
         paging_load_cr3_if_changed(sched_task_cr3(next));
@@ -1017,6 +1024,11 @@ retry:
 #endif
     if (!userland_load_task_image(next)) {
         sched_exit(next->pid, 127);
+        frame = NULL;
+        goto retry;
+    }
+    if (cgroup2_memory_high_handle && cgroup2_memory_high_handle(next, &next->frame)) {
+        (void)sched_capture_current_user_frame(&next->frame);
         frame = NULL;
         goto retry;
     }

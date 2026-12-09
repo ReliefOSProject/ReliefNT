@@ -1,6 +1,7 @@
 #include <reliefnt/export.h>
 #include <reliefnt/apic.h>
 #include <reliefnt/cgroup.h>
+#include <reliefnt/memcg.h>
 #include <reliefnt/user_namespace.h>
 #include "internal.h"
 
@@ -488,6 +489,7 @@ bool sched_try_resume_current_user_frame(const struct trap_frame *frame)
            __atomic_load_n(sched_task_process_pending(current), __ATOMIC_ACQUIRE)) &
           ~current->blocked_signals) &&
         !__atomic_load_n(&sched_resched_pending[cpu], __ATOMIC_ACQUIRE) &&
+        (!cgroup2_memory_high_pending || !cgroup2_memory_high_pending(current)) &&
         (!cgroup2_task_freezing || !cgroup2_task_freezing(current)) &&
         task_cpu_allowed(current, cpu) && task_frame_valid(current, frame) &&
         cpu_accounting_user_return_locked(cpu)) {

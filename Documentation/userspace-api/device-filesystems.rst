@@ -246,7 +246,7 @@ CPU 计量和节流适用于当前公平调度用户任务。``cpu.stat`` 的基
 ----------
 
 ``memory`` 控制器由根组向下启用后，子组提供 ``memory.current``、
-``memory.stat``、可写的 ``memory.max``、``memory.events`` 和
+``memory.stat``、可写的 ``memory.high`` 和 ``memory.max``、``memory.events`` 和
 ``memory.events.local``。内核把匿名页、文件页缓存、共享内存和页表计入
 首次分配所在的组及其祖先。文件对象、任务对象和管道缓冲区等内核分配也计入
 限额。进程迁移后，新分配计入目标组，共享物理页只计一次。原组保留已有分配
@@ -257,6 +257,14 @@ CPU 计量和节流适用于当前公平调度用户任务。``cpu.stat`` 的基
 OOM 目标。降低限额的阻塞写入会运行回收，使用 ``O_NONBLOCK`` 的写入
 由后续分配触发限额处理。``memory.events`` 累计子树事件，
 ``memory.events.local`` 记录本组事件。
+
+``memory.high`` 默认是 ``max``，有限值同样向下按页对齐。用量超过该值时，
+内核在受限子树中尝试回收，回收不足时会节流引起超限的内存分配。
+这是可暂时超过的软限额，回收过程不会触发 OOM。阻塞写入会尝试降到新限额，
+带 ``O_NONBLOCK`` 的写入由后续分配触发回收。分配者超限回收时更新
+``memory.events`` 和 ``memory.events.local`` 的 ``high`` 计数。
+可用 inotify 的 ``IN_MODIFY``、``POLLPRI`` 或 ``EPOLLPRI`` 监听事件变化。
+从偏移 0 读取事件文件会确认当前事件。
 
 PID 配额
 --------
@@ -279,9 +287,7 @@ PID 配额
 归属已退休。带 ``WNOWAIT`` 的等待不回收配额。
 ``pids.events.local`` 记录本组触发的拒绝，``pids.events`` 还累计后代的拒绝。
 
-不支持 cgroup v1、threaded 模式或 cgroup namespace。
-``nsdelegate``、``memory_recursiveprot`` 只接受为兼容性挂载参数，不启用相应功能。
-通知仅支持 inotify，不支持通过 ``POLLPRI`` 订阅状态变化。
+``memory_recursiveprot`` 是兼容性挂载参数。
 
 验证范围
 ========
@@ -296,3 +302,7 @@ PID 配额
 ``memory.max`` 页记账。``tools/tests/cgroup_memory_abi_test.c`` 对照 Linux 来宾
 验证迁移、共享页归属、祖先限额和降限时的 OOM 行为。udev 和 systemd 集成
 需要另行验证。
+
+``tools/tests/cgroup_memory_high_abi_test.c`` 对照 Linux 来宾验证
+``memory.high`` 的页对齐、阻塞和非阻塞写入、文件页回收、分配者节流、
+层级事件通知以及停用和重新启用控制器时的描述符行为。

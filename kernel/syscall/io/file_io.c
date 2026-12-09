@@ -260,6 +260,7 @@ int64_t syscall_regular_io(struct task *task, struct task_file *file, uint64_t b
             task->regular_io.done = 0;
             task->regular_io.active = true;
             task->regular_io.cgroup_limit_applied = false;
+            task->regular_io.cgroup_command_bytes = 0;
         }
     }
     if (!positional)
@@ -338,6 +339,8 @@ int64_t syscall_regular_io(struct task *task, struct task_file *file, uint64_t b
         }
         if (resumable)
             task->regular_io.done = done;
+        if (resumable && transferred)
+            task->regular_io.cgroup_command_bytes = 0;
         if (ret == SWAP_STORAGE_CONTENDED) {
             if (resumable && (!stage || stage->consumed < stage->length))
                 return KERNEL_SYSCALL_SWAP_CONTENDED;

@@ -354,6 +354,7 @@ void kernel_spin_unlock_irqrestore(struct kernel_spinlock *lock,uint64_t flags)
 {assert(lock->state && !flags);lock->state=0;}
 void sched_block_current(void){abort();}
 void sched_sleep_current_until(uint64_t wake_tick){(void)wake_tick;abort();}
+void sched_signal_wait_current(uint64_t deadline){(void)deadline;abort();}
 bool user_range_writable(uint64_t address,uint64_t length)
 {return user_range_ok(address,length);}
 /** @brief Model a resident input and one contended statx output page. */

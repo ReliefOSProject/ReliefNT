@@ -1103,6 +1103,16 @@ msgstr ""
 "validation rules, returning EINVAL for invalid IDs. The current "
 "accounting and reported resolution is 10 ms."
 
+msgid ""
+"``nanosleep()`` 与 ``clock_nanosleep()`` 以所选时钟的完整纳秒时间比较截止值。 调度节拍决定何时再次检查，调用只在达到截止值时成功。相对实时时钟睡眠使用 "
+"单调时钟，绝对实时时钟睡眠每个节拍检查时钟调整。信号中断相对睡眠时， 可返回精确到纳秒表示的剩余时间。绝对睡眠不写入剩余时间参数。"
+msgstr ""
+"``nanosleep()`` and ``clock_nanosleep()`` compare deadlines with the selected clock's full "
+"nanosecond time. The scheduler tick determines when to check again. A sleep succeeds once the "
+"deadline has been reached. Relative realtime sleeps use the monotonic clock. Absolute realtime "
+"sleeps check for clock adjustments at each tick. A signal can interrupt a relative sleep and "
+"return the remaining time in nanoseconds. Absolute sleeps leave that parameter untouched."
+
 msgid "XSAVE 与信号帧"
 msgstr "XSAVE and signal frames"
 

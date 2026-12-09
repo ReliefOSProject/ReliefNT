@@ -18,10 +18,11 @@
 #define CGROUP_INDEX_BUCKETS 256u
 #define CGROUP_FILE_BIT(file) (1u << (file))
 #define CGROUP_PIDS_EVENT_BITS (CGROUP_FILE_BIT(CG_PIDS_EVENTS) | CGROUP_FILE_BIT(CG_PIDS_LOCAL))
+#define MEMORY_HIGH_BATCH_BYTES (32u * MEMCG_PAGE_SIZE)
 
 struct cgroup cgroup_root = {.id=1,.refs=1,.linked=true,.mode={0755,0,0},
     .cpu_quota_usec=CGROUP_PIDS_UNLIMITED,.cpu_period_usec=100000,
-    .memory_max_bytes=CGROUP_PIDS_UNLIMITED};
+    .memory_high_bytes=CGROUP_PIDS_UNLIMITED,.memory_max_bytes=CGROUP_PIDS_UNLIMITED};
 static struct cgroup *index[CGROUP_INDEX_BUCKETS];
 static uint32_t last_id = 1;
 static struct cgroup *work_head, **work_tail = &work_head;
@@ -30,6 +31,7 @@ struct kernel_spinlock cgroup_account_lock = KERNEL_SPINLOCK_INIT;
 
 _Static_assert(_Alignof(struct cgroup) > MEMCG_KIND_MASK, "page charge tag alignment");
 _Static_assert(MEMCG_KIND_COUNT <= MEMCG_KIND_MASK + 1, "page charge tag capacity");
+_Static_assert(CG_FILE_COUNT <= 30, "cgroup control events must not overlap reclaim work");
 
 /** @brief Find one group, including unlinked but retained identities. */
 struct cgroup *cgroup_find(uint32_t id)
@@ -147,7 +149,8 @@ int cgroup_mkdir(struct cgroup *parent, const char *name, const struct reliefos_
     }
     *g = (struct cgroup){.parent=parent,.fair=fair,.refs=1,.linked=true,.limit=CGROUP_PIDS_UNLIMITED,
         .cpu_quota_usec=CGROUP_PIDS_UNLIMITED,.cpu_period_usec=100000,
-        .memory_max_bytes=CGROUP_PIDS_UNLIMITED,.events_generation=1,
+        .memory_high_bytes=CGROUP_PIDS_UNLIMITED,.memory_max_bytes=CGROUP_PIDS_UNLIMITED,
+        .events_generation=1,
         .mode={mode->mode & 07777u,mode->uid,mode->gid},.id=++last_id,
         .control_uid=mode->uid,.control_gid=mode->gid,.pids_uid=mode->uid,.pids_gid=mode->gid,
         .path_length=(uint16_t)(parent->path_length+1+n),.depth=(uint16_t)(parent->depth+1)};
@@ -159,10 +162,13 @@ int cgroup_mkdir(struct cgroup *parent, const char *name, const struct reliefos_
     g->sibling = parent->children;
     parent->children = g;
     for (struct cgroup *p = parent; p; p = p->parent) ++p->descendants;
-    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    uint64_t account_flags;
+    kernel_spin_lock_irqsave(&cgroup_account_lock, &account_flags);
     struct cgroup **bucket = &index[g->id % CGROUP_INDEX_BUCKETS];
     g->index_next = *bucket;
     *bucket = g;
+    kernel_spin_unlock_irqrestore(&cgroup_account_lock, account_flags);
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
     *out = g;
     return 0;
 }
@@ -177,7 +183,10 @@ int cgroup_rmdir(struct cgroup *g)
         struct cgroup **link = &g->parent->children;
         while (*link != g) link = &(*link)->sibling;
         *link = g->sibling;
+        uint64_t account_flags;
+        kernel_spin_lock_irqsave(&cgroup_account_lock, &account_flags);
         g->linked = false;
+        kernel_spin_unlock_irqrestore(&cgroup_account_lock, account_flags);
         for (struct cgroup *p = g->parent; p; p = p->parent) { --p->descendants; ++p->dying; }
         cgroup_put_locked(g);
     }
@@ -290,10 +299,12 @@ int cgroup_set_subtree_locked(struct cgroup *g, uint32_t enable, uint32_t disabl
             ++child->memory_epoch;
             kernel_spin_lock_irqsave(&cgroup_account_lock, &account_flags);
             child->memory_max_bytes = CGROUP_PIDS_UNLIMITED;
+            child->memory_high_bytes = CGROUP_PIDS_UNLIMITED;
+            child->memory_high_reclaim = (struct pressure_cursor){0};
             __builtin_memset(child->memory_events, 0, sizeof(child->memory_events));
             __builtin_memset(child->memory_local_events, 0, sizeof(child->memory_local_events));
-            child->pending &= ~(CGROUP_MEMORY_RECLAIM_BIT | CGROUP_FILE_BIT(CG_MEMORY_EVENTS) |
-                                CGROUP_FILE_BIT(CG_MEMORY_EVENTS_LOCAL));
+            child->pending &= ~(CGROUP_MEMORY_RECLAIM_BIT | CGROUP_MEMORY_HIGH_RECLAIM_BIT |
+                                CGROUP_FILE_BIT(CG_MEMORY_EVENTS) | CGROUP_FILE_BIT(CG_MEMORY_EVENTS_LOCAL));
             kernel_spin_unlock_irqrestore(&cgroup_account_lock, account_flags);
             if (enable & CGROUP_CTL_MEMORY) {
                 child->pids_uid = uid;
@@ -404,9 +415,11 @@ static void memory_event_locked(struct cgroup *group, enum memcg_event event)
     uint32_t global = CGROUP_FILE_BIT(CG_MEMORY_EVENTS);
     uint32_t local = CGROUP_FILE_BIT(CG_MEMORY_EVENTS_LOCAL);
     if (group->memory_local_events[event] != UINT64_MAX) ++group->memory_local_events[event];
+    ++group->memory_local_events_generation;
     queue_account_locked(group, local);
     for (; group->parent; group = group->parent) {
         if (group->memory_events[event] != UINT64_MAX) ++group->memory_events[event];
+        ++group->memory_events_generation;
         queue_account_locked(group, global);
     }
 }
@@ -425,6 +438,29 @@ static bool memory_exceeds_max(const struct cgroup *group, uint64_t wanted)
 {
     return wanted > group->memory_max_bytes ||
            group->memory_current > group->memory_max_bytes - wanted;
+}
+
+/** @brief Track one allocator charge, or queue reclaim for a kernel worker.
+ * Caller holds the accounting lock. An old recorded owner is still reachable
+ * by ID when it retains charges or is waiting to retire on the work queue.
+ */
+static void memory_note_high_locked(struct cgroup *owner, struct task *task, uint64_t bytes)
+{
+    struct memcg_high_work *work = sched_memcg_high_work && task && task->kind == TASK_KIND_USER ?
+        sched_memcg_high_work(task) : NULL;
+    if (work) {
+        if (work->owner_id != owner->id) {
+            struct cgroup *old = cgroup_find(work->owner_id);
+            if (old && old->linked) queue_account_locked(old, CGROUP_MEMORY_HIGH_RECLAIM_BIT);
+            __atomic_store_n(&work->bytes, 0, __ATOMIC_RELAXED);
+        }
+        work->owner_id = owner->id;
+        uint64_t pending = __atomic_load_n(&work->bytes, __ATOMIC_RELAXED);
+        __atomic_store_n(&work->bytes, bytes > UINT64_MAX - pending ? UINT64_MAX : pending + bytes,
+                         __ATOMIC_RELEASE);
+    } else {
+        queue_account_locked(owner, CGROUP_MEMORY_HIGH_RECLAIM_BIT);
+    }
 }
 
 static bool memory_charge_group(struct cgroup *owner, struct task *task, uint64_t bytes,
@@ -447,10 +483,13 @@ static bool memory_charge_group(struct cgroup *owner, struct task *task, uint64_
         return false;
     }
     owner->refs += refs;
+    bool above_high = false;
     for (struct cgroup *group = owner; group; group = group->parent) {
         group->memory_bytes[kind] += bytes;
         group->memory_current += bytes;
+        above_high |= group->memory_current > group->memory_high_bytes;
     }
+    if (above_high) memory_note_high_locked(owner, task, bytes);
     return true;
 }
 
@@ -554,6 +593,100 @@ bool cgroup2_memory_reclaim_needed(struct cgroup *group, uint64_t threshold)
     return needed;
 }
 
+/** @brief Snapshot the current soft-limit overage and optionally report a reclaim event. */
+static uint64_t memory_high_excess(struct cgroup *group, bool report, uint64_t *usage)
+{
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&cgroup_account_lock, &flags);
+    uint64_t current = group->memory_current;
+    uint64_t high = group->memory_high_bytes;
+    uint64_t excess = current > high ? current - high : 0;
+    if (excess && report) memory_event_locked(group, MEMCG_EVENT_HIGH);
+    kernel_spin_unlock_irqrestore(&cgroup_account_lock, flags);
+    if (usage) *usage = current;
+    return excess;
+}
+
+/** @brief Attempt a bounded soft-limit reclaim without selecting an OOM victim. */
+static int memory_reclaim_high(struct cgroup *group, uint64_t target)
+{
+    return memory_try_reclaim_cgroup ?
+        memory_try_reclaim_cgroup(&group->memory_high_reclaim, group, target) : 0;
+}
+
+/** @brief Scale allocator delay by the squared relative overage and bytes charged.
+ * The ratio has ten fractional bits. Cap the inputs before multiplying and
+ * bound one return-to-userspace delay to two seconds.
+ */
+static uint64_t memory_high_delay(const struct cgroup *group, uint64_t excess, uint64_t bytes)
+{
+    uint64_t high = group->memory_high_bytes;
+    if (high < MEMCG_PAGE_SIZE) high = MEMCG_PAGE_SIZE;
+    uint64_t ratio = excess / (high >> 10);
+    if (ratio > (32u << 10)) ratio = 32u << 10;
+    if (bytes > 64u * MEMORY_HIGH_BATCH_BYTES) bytes = 64u * MEMORY_HIGH_BATCH_BYTES;
+    uint64_t ticks = ratio * ratio * bytes * RELIEFNT_TICK_HZ /
+                     ((1ULL << 14) * MEMORY_HIGH_BATCH_BYTES);
+    return ticks < 2 * RELIEFNT_TICK_HZ ? ticks : 2 * RELIEFNT_TICK_HZ;
+}
+
+/** @copydoc cgroup2_memory_high_pending */
+bool cgroup2_memory_high_pending(struct task *task)
+{
+    if (!sched_memcg_high_work) return false;
+    struct memcg_high_work *work = sched_memcg_high_work(task);
+    return work && (work->throttle_until ||
+        __atomic_load_n(&work->bytes, __ATOMIC_ACQUIRE) >= MEMORY_HIGH_BATCH_BYTES);
+}
+
+/** @copydoc cgroup2_memory_high_handle */
+bool cgroup2_memory_high_handle(struct task *task, const struct trap_frame *frame)
+{
+    if (!sched_memcg_high_work || !task || !frame) return false;
+    struct memcg_high_work *pending = sched_memcg_high_work(task);
+    if (pending->throttle_until) {
+        /* Ordinary signal and I/O wakes must not let the allocator bypass
+         * its remaining delay. The scheduler already handles fatal signals. */
+        if (time_ticks() < pending->throttle_until) {
+            sched_sleep_current_until(pending->throttle_until);
+            return true;
+        }
+        pending->throttle_until = 0;
+    }
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&cgroup_account_lock, &flags);
+    struct memcg_high_work work = {
+        .bytes = __atomic_exchange_n(&pending->bytes, 0, __ATOMIC_RELAXED),
+        .owner_id = pending->owner_id,
+    };
+    pending->owner_id = 0;
+    kernel_spin_unlock_irqrestore(&cgroup_account_lock, flags);
+    if (!work.bytes || kernel_signal_fatal_pending(task)) return false;
+
+    uint64_t delay = 0;
+    uint64_t goal = work.bytes > MEMORY_HIGH_BATCH_BYTES ? work.bytes : MEMORY_HIGH_BATCH_BYTES;
+    memory_reclaim_fault_scope_begin(task, frame->rip, frame->rsp);
+    for (struct cgroup *group = cgroup_find(work.owner_id); group && group->parent;
+         group = group->parent) {
+        if (!group->linked || !cgroup_memory_enabled(group)) continue;
+        uint64_t usage;
+        uint64_t excess = memory_high_excess(group, true, &usage);
+        if (!excess) continue;
+        (void)memory_reclaim_high(group, usage - (goal < excess ? goal : excess));
+        uint64_t remaining = memory_high_excess(group, false, NULL);
+        if (remaining < excess) continue;
+        uint64_t ticks = memory_high_delay(group, remaining, work.bytes);
+        if (ticks > delay) delay = ticks;
+    }
+    memory_reclaim_fault_scope_end();
+    cgroup2_kick();
+    if (delay <= RELIEFNT_TICK_HZ / 100 || kernel_signal_fatal_pending(task))
+        return false;
+    pending->throttle_until = time_ticks() + delay + 1;
+    sched_sleep_current_until(pending->throttle_until);
+    return true;
+}
+
 static void memory_oom_done(struct cgroup *group)
 {
     if (!group->memory_oom_active) return;
@@ -625,6 +758,29 @@ int cgroup_memory_set_limit(struct cgroup *group, uint64_t bytes, bool nonblocki
     if (result != -EAGAIN) return 0;
     *applied = true;
     sched_sleep_current_until(time_ticks() + 1);
+    return KERNEL_SYSCALL_BLOCKED;
+}
+
+/** @copydoc cgroup_memory_set_high */
+int cgroup_memory_set_high(struct cgroup *group, uint64_t bytes, bool nonblocking, bool *applied)
+{
+    if (!applied || !*applied) {
+        uint64_t flags;
+        kernel_spin_lock_irqsave(&cgroup_account_lock, &flags);
+        group->memory_high_bytes = bytes;
+        kernel_spin_unlock_irqrestore(&cgroup_account_lock, flags);
+    }
+    if (nonblocking || !memory_high_excess(group, false, NULL)) return 0;
+    if (!applied) {
+        queue_locked(group, CGROUP_MEMORY_HIGH_RECLAIM_BIT);
+        cgroup2_kick();
+        return 0;
+    }
+    const struct task *task = sched_current_task();
+    if (sched_task_pending(task) & ~task->blocked_signals) return 0;
+    if (memory_reclaim_high(group, group->memory_high_bytes) != -EAGAIN) return 0;
+    *applied = true;
+    sched_signal_wait_current(time_ticks() + 1);
     return KERNEL_SYSCALL_BLOCKED;
 }
 
@@ -933,9 +1089,12 @@ int cgroup2_proc_emit(const struct task *task, struct text_stream *stream)
  * the now unreachable record outside the lock. */
 static void retire_locked(struct cgroup *g)
 {
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&cgroup_account_lock, &flags);
     struct cgroup **link = &index[g->id % CGROUP_INDEX_BUCKETS];
     while (*link != g) link = &(*link)->index_next;
     *link = g->index_next;
+    kernel_spin_unlock_irqrestore(&cgroup_account_lock, flags);
     for (struct cgroup *p = g->parent; p; p = p->parent) --p->dying;
     cgroup_put_locked(g->parent);
 }
@@ -977,6 +1136,14 @@ void cgroup2_service(unsigned budget)
             int result = memory_enforce(g, g->memory_max_bytes, 0, true);
             if (result == -EAGAIN) queue_locked(g, CGROUP_MEMORY_RECLAIM_BIT);
         }
+        if (pending & CGROUP_MEMORY_HIGH_RECLAIM_BIT) {
+            for (struct cgroup *group = g; group->parent; group = group->parent) {
+                if (!group->linked || !cgroup_memory_enabled(group)) continue;
+                if (memory_high_excess(group, false, NULL) &&
+                    memory_reclaim_high(group, group->memory_high_bytes) == -EAGAIN)
+                    queue_locked(group, CGROUP_MEMORY_HIGH_RECLAIM_BIT);
+            }
+        }
         /* Delivery can wake waiters; keep no borrowed group across callbacks. */
         const struct cgroup key = {.id=id};
         for (enum cgroup_file file = CG_EVENTS; pending && file < CG_FILE_COUNT; ++file) {
@@ -985,7 +1152,8 @@ void cgroup2_service(unsigned budget)
                 file >= CG_MEMORY_CURRENT && file <= CG_MEMORY_EVENTS_LOCAL ? g->memory_epoch : g->pids_epoch;
             struct storage_node node = cgroup_node(&key, file, epoch);
             cgroup_notify(&node, false);
-            if (file == CG_EVENTS) kernel_poll_readiness_notify();
+            if (file == CG_EVENTS || file == CG_MEMORY_EVENTS || file == CG_MEMORY_EVENTS_LOCAL)
+                kernel_poll_readiness_notify();
         }
     }
     cgroup2_kick();

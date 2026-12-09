@@ -17,7 +17,8 @@
 enum cgroup_file {
     CG_DIR, CG_PROCS, CG_THREADS, CG_CONTROLLERS, CG_SUBTREE, CG_TYPE, CG_EVENTS, CG_STAT, CG_KILL,
     CG_CPU_STAT, CG_CPU_MAX, CG_CPU_WEIGHT, CG_CPU_WEIGHT_NICE,
-    CG_MEMORY_CURRENT, CG_MEMORY_STAT, CG_MEMORY_MAX, CG_MEMORY_EVENTS, CG_MEMORY_EVENTS_LOCAL,
+    CG_MEMORY_CURRENT, CG_MEMORY_STAT, CG_MEMORY_HIGH, CG_MEMORY_MAX,
+    CG_MEMORY_EVENTS, CG_MEMORY_EVENTS_LOCAL,
     CG_PIDS_MAX, CG_PIDS_CURRENT, CG_PIDS_PEAK, CG_PIDS_EVENTS, CG_PIDS_LOCAL,
     CG_FREEZE, CG_FILE_COUNT,
 };
@@ -29,8 +30,10 @@ enum cgroup_file {
 #define CGROUP_CTL_ALL (CGROUP_CTL_THREADED | CGROUP_CTL_MEMORY)
 
 enum cgroup_domain_type {CGROUP_DOMAIN, CGROUP_DOMAIN_THREADED, CGROUP_DOMAIN_INVALID};
-enum memcg_event {MEMCG_EVENT_MAX, MEMCG_EVENT_OOM, MEMCG_EVENT_OOM_KILL, MEMCG_EVENT_COUNT};
+enum memcg_event {MEMCG_EVENT_HIGH, MEMCG_EVENT_MAX, MEMCG_EVENT_OOM, MEMCG_EVENT_OOM_KILL,
+                  MEMCG_EVENT_COUNT};
 #define CGROUP_MEMORY_RECLAIM_BIT (1u << 31)
+#define CGROUP_MEMORY_HIGH_RECLAIM_BIT (1u << 30)
 
 struct cgroup_control_metadata;
 struct fs_access_cred;
@@ -48,10 +51,12 @@ struct cgroup {
     uint64_t cpu_quota_usec, cpu_period_usec, cpu_window_usec, cpu_period_start_usec;
     uint64_t cpu_previous_window_usec;
     uint64_t cpu_nr_periods, cpu_nr_throttled, cpu_throttled_usec, cpu_throttle_start_usec;
-    uint64_t memory_max_bytes, memory_current;
+    uint64_t memory_high_bytes, memory_max_bytes, memory_current;
     uint64_t memory_bytes[MEMCG_KIND_COUNT];
     uint64_t memory_events[MEMCG_EVENT_COUNT], memory_local_events[MEMCG_EVENT_COUNT];
+    uint64_t memory_events_generation, memory_local_events_generation;
     struct pressure_cursor memory_reclaim;
+    struct pressure_cursor memory_high_reclaim;
     struct oom_cursor memory_oom;
     bool memory_oom_active;
     uint32_t id, pids_epoch, cpu_epoch, memory_epoch, descendants, dying;
@@ -89,6 +94,8 @@ bool cgroup_cpu_enabled(const struct cgroup *group);
 /** @brief Test whether the memory controller is available at this group. */
 bool cgroup_memory_enabled(const struct cgroup *group);
 int cgroup_memory_set_limit(struct cgroup *group, uint64_t bytes, bool nonblocking, bool *applied);
+/** @brief Set the soft limit, then reclaim without invoking the OOM killer. */
+int cgroup_memory_set_high(struct cgroup *group, uint64_t bytes, bool nonblocking, bool *applied);
 /** @brief Report the domain type implied by membership and subtree controllers.
  * @param group Borrowed group under scheduler_lock.
  * @return Domain, threaded domain, or invalid domain below a threaded domain.

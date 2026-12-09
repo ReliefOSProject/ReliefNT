@@ -26,6 +26,7 @@
 #include <reliefnt/mm.h>
 #include <reliefnt/lock.h>
 #include <reliefnt/memory_pressure.h>
+#include <reliefnt/memcg.h>
 #include <reliefnt/smp.h>
 #include <reliefnt/fair_group.h>
 #include <reliefnt/usercopy.h>
@@ -195,6 +196,7 @@ struct sched_task_object {
     uint64_t oom_victim_epoch;
     uint64_t pressure_address, pressure_free, pressure_stall_tick;
     uint64_t pressure_storage_generation;
+    struct memcg_high_work memcg_high;
     uint32_t pressure_cause, pressure_stalls;
     uint64_t pressure_fault_cr3, pressure_fault_rip, pressure_fault_pages[4];
     struct pressure_cursor pressure_fault_cursor[2];

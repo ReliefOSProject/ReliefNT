@@ -3,6 +3,16 @@
 
 static uint64_t oom_membership_revision;
 
+/** @brief Locate a task's accumulated soft-limit charges.
+ * @param task Current allocator pinned by execution ownership.
+ * @return Borrowed scheduler-private state for this ownership interval.
+ */
+struct memcg_high_work *sched_memcg_high_work(struct task *task)
+{
+    struct sched_task_object *object = (struct sched_task_object *)task;
+    return object ? &object->memcg_high : NULL;
+}
+
 /** @brief Invalidate bounded OOM membership validation after publication.
  * This atomic notification is safe under scheduler_lock and allocates nothing.
  */

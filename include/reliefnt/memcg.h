@@ -5,6 +5,7 @@
 #include <reliefnt/mm.h>
 
 struct cgroup;
+struct trap_frame;
 
 enum memcg_kind {
     MEMCG_ANON, MEMCG_FILE, MEMCG_SHMEM, MEMCG_PAGETABLE, MEMCG_KERNEL, MEMCG_SLAB,
@@ -33,6 +34,21 @@ bool cgroup2_memory_task_belongs(const struct task *task, const struct cgroup *t
     __attribute__((weak));
 void cgroup2_memory_report_oom_kill(const struct task *task) __attribute__((weak));
 bool cgroup2_memory_reclaim_needed(struct cgroup *group, uint64_t threshold)
+    __attribute__((weak));
+struct memcg_high_work {
+    uint64_t bytes;
+    uint64_t throttle_until;
+    uint32_t owner_id;
+};
+
+/** @brief Borrow the scheduler-private memory.high work of a pinned task. */
+struct memcg_high_work *sched_memcg_high_work(struct task *task) __attribute__((weak));
+/** @brief Test whether allocator work is pending before direct user return. */
+bool cgroup2_memory_high_pending(struct task *task) __attribute__((weak));
+/** @brief Reclaim or delay the selected allocator under the outer writer.
+ * @return True when the current task was parked and needs rescheduling.
+ */
+bool cgroup2_memory_high_handle(struct task *task, const struct trap_frame *frame)
     __attribute__((weak));
 
 uint64_t mm_alloc_charged_pages(struct task *task, uint32_t pages, enum memcg_kind kind)

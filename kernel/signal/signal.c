@@ -337,6 +337,8 @@ static int signal_setup_frame(struct task *task, int sig,
         }
         uint64_t vector_received=task_vector_progress(task);
         if(vector_received)received=vector_received;
+        if (task->regular_io.active)
+            received += task->regular_io.cgroup_command_bytes;
         int64_t transfer_result=task->transfer_io ? task_transfer_interrupt(task) : 0;
         if(transfer_result>0)received=(uint64_t)transfer_result;
         task_release_syscall_file(task);

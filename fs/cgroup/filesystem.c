@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "internal.h"
 #include <reliefnt/fsnotify.h>
+#include <reliefnt/futex.h>
 #include <reliefnt/heap.h>
 #include <reliefnt/mount.h>
 #include <reliefnt/permissions.h>
@@ -61,7 +62,7 @@ static const struct cgroup_control {
     [CG_CPU_MAX] = {"cpu.max", true},
     [CG_CPU_WEIGHT] = {"cpu.weight", true}, [CG_CPU_WEIGHT_NICE] = {"cpu.weight.nice", true},
     [CG_MEMORY_CURRENT] = {"memory.current", false}, [CG_MEMORY_STAT] = {"memory.stat", false},
-    [CG_MEMORY_MAX] = {"memory.max", true},
+    [CG_MEMORY_HIGH] = {"memory.high", true}, [CG_MEMORY_MAX] = {"memory.max", true},
     [CG_MEMORY_EVENTS] = {"memory.events", false},
     [CG_MEMORY_EVENTS_LOCAL] = {"memory.events.local", false},
     [CG_PIDS_MAX] = {"pids.max", true},
@@ -526,8 +527,21 @@ static int cgroup_read_members(const struct cgroup *g, bool threads, struct text
     return 0;
 }
 
+static bool cgroup_memory_events_file(enum cgroup_file file)
+{
+    return file == CG_MEMORY_EVENTS || file == CG_MEMORY_EVENTS_LOCAL;
+}
+
+/* The caller holds the corresponding scheduler or memory accounting lock. */
+static uint64_t cgroup_event_generation(const struct cgroup *group, enum cgroup_file file)
+{
+    if (file == CG_MEMORY_EVENTS) return group->memory_events_generation;
+    if (file == CG_MEMORY_EVENTS_LOCAL) return group->memory_local_events_generation;
+    return group->events_generation;
+}
+
 static void cgroup_memory_read(struct cgroup *group, enum cgroup_file file,
-                               struct text_stream *text)
+                               struct text_stream *text, uint64_t *events_seen)
 {
     uint64_t flags;
     kernel_spin_lock_irqsave(&cgroup_account_lock, &flags);
@@ -555,21 +569,27 @@ static void cgroup_memory_read(struct cgroup *group, enum cgroup_file file,
         text_string(text, "\n");
         break;
     }
-    case CG_MEMORY_MAX:
-        if (group->memory_max_bytes == CGROUP_PIDS_UNLIMITED) text_string(text, "max");
-        else text_unsigned(text, group->memory_max_bytes);
+    case CG_MEMORY_HIGH: case CG_MEMORY_MAX: {
+        uint64_t limit = file == CG_MEMORY_HIGH ? group->memory_high_bytes : group->memory_max_bytes;
+        if (limit == CGROUP_PIDS_UNLIMITED) text_string(text, "max");
+        else text_unsigned(text, limit);
         text_string(text, "\n");
         break;
+    }
     case CG_MEMORY_EVENTS: case CG_MEMORY_EVENTS_LOCAL: {
         const uint64_t *events = file == CG_MEMORY_EVENTS ?
             group->memory_events : group->memory_local_events;
-        text_string(text, "low 0\nhigh 0\nmax ");
+        text_string(text, "low 0\nhigh ");
+        text_unsigned(text, events[MEMCG_EVENT_HIGH]);
+        text_string(text, "\nmax ");
         text_unsigned(text, events[MEMCG_EVENT_MAX]);
         text_string(text, "\noom ");
         text_unsigned(text, events[MEMCG_EVENT_OOM]);
         text_string(text, "\noom_kill ");
         text_unsigned(text, events[MEMCG_EVENT_OOM_KILL]);
         text_string(text, "\noom_group_kill 0\n");
+        if (events_seen && !text->offset && text->capacity)
+            *events_seen = cgroup_event_generation(group, file);
         break;
     }
     default:
@@ -595,7 +615,7 @@ static int cgroup_read_control(const struct storage_node *node, uint64_t offset,
         return rc;
     }
     if (file_controller(file) == CGROUP_CTL_MEMORY) {
-        cgroup_memory_read(g, file, &text);
+        cgroup_memory_read(g, file, &text, events_seen);
         *read = text.written;
         return 0;
     }
@@ -930,7 +950,8 @@ static int cgroup_write_command(struct cgroup *g, enum cgroup_file file,
     else if (file == CG_CPU_MAX) rc = command_cpu_max(text, count, &quota, &period);
     else if (file == CG_CPU_WEIGHT || file == CG_CPU_WEIGHT_NICE)
         rc = command_cpu_weight(text, count, file == CG_CPU_WEIGHT_NICE, &value);
-    else if (file == CG_MEMORY_MAX) rc = command_memory_limit(text, count, &limit);
+    else if (file == CG_MEMORY_MAX || file == CG_MEMORY_HIGH)
+        rc = command_memory_limit(text, count, &limit);
     else if (file == CG_FREEZE) rc = command_bool(text, count, &freeze);
     else if (file == CG_PIDS_MAX && (count != 3 || __builtin_memcmp(text, "max", 3))) {
         rc = command_number(text, count, CGROUP_PIDS_MAX, &value);
@@ -975,21 +996,26 @@ static int cgroup_write_command(struct cgroup *g, enum cgroup_file file,
     }
     kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
     if (rc) return rc;
-    if (file == CG_MEMORY_MAX) {
+    if (file == CG_MEMORY_MAX || file == CG_MEMORY_HIGH) {
         struct task *task = sched_current_task();
         bool file_write = task && task->regular_io.active && task->syscall_file &&
             (task->syscall_file->node.flags & STORAGE_NODE_FLAG_CGROUP);
-        rc = cgroup_memory_set_limit(g, limit,
-            file_write && (task->syscall_file->flags & LINUX_O_NONBLOCK),
-            file_write ? &task->regular_io.cgroup_limit_applied : NULL);
+        bool nonblocking = file_write && (task->syscall_file->flags & LINUX_O_NONBLOCK);
+        bool *applied = file_write ? &task->regular_io.cgroup_limit_applied : NULL;
+        rc = file == CG_MEMORY_HIGH ? cgroup_memory_set_high(g, limit, nonblocking, applied) :
+            cgroup_memory_set_limit(g, limit, nonblocking, applied);
+        if (rc == KERNEL_SYSCALL_BLOCKED && file == CG_MEMORY_HIGH && file_write)
+            task->regular_io.cgroup_command_bytes = length;
         if (rc) return rc;
     }
     uint32_t removed = old_subtree_control & ~g->subtree_control;
     for (struct cgroup *child = g->children; removed && child; child = child->sibling) {
         if (removed & CGROUP_CTL_CPU)
             cgroup_remove_files(child, CG_CPU_MAX, CG_CPU_WEIGHT_NICE, child->cpu_epoch - 1);
-        if (removed & CGROUP_CTL_MEMORY)
+        if (removed & CGROUP_CTL_MEMORY) {
             cgroup_remove_files(child, CG_MEMORY_CURRENT, CG_MEMORY_EVENTS_LOCAL, child->memory_epoch - 1);
+            kernel_poll_readiness_notify();
+        }
         if (removed & CGROUP_CTL_PIDS)
             cgroup_remove_files(child, CG_PIDS_MAX, CG_PIDS_LOCAL, child->pids_epoch - 1);
     }
@@ -1024,7 +1050,8 @@ static int cgroup_file_open(void *context, const struct storage_node *node, uint
     enum cgroup_file file = node_file(node);
     uint32_t access = flags & LINUX_O_ACCMODE;
     bool writing = controls[file].writable && (access == LINUX_O_WRONLY || access == LINUX_O_RDWR);
-    if (!writing && file != CG_EVENTS) return 0;
+    bool memory_events = cgroup_memory_events_file(file);
+    if (!writing && file != CG_EVENTS && !memory_events) return 0;
     struct cgroup *g = cgroup_find(node->first_cluster);
     if (!node_live(g, node)) return -ENODEV;
     struct fs_access_cred cred = {0};
@@ -1038,11 +1065,12 @@ static int cgroup_file_open(void *context, const struct storage_node *node, uint
     task_groups_retain(cred.groups);
     *snapshot = (struct cgroup_control_open){.cred = cred,
         .ns = writing ? cgroup_namespace_get(cgroup_current_namespace()) : NULL};
-    if (file == CG_EVENTS) {
+    if (file == CG_EVENTS || memory_events) {
         uint64_t lock_flags;
-        kernel_spin_lock_irqsave(&scheduler_lock, &lock_flags);
-        snapshot->events_seen = g->events_generation;
-        kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
+        struct kernel_spinlock *lock = memory_events ? &cgroup_account_lock : &scheduler_lock;
+        kernel_spin_lock_irqsave(lock, &lock_flags);
+        snapshot->events_seen = cgroup_event_generation(g, file);
+        kernel_spin_unlock_irqrestore(lock, lock_flags);
     }
     *state = snapshot;
     return 0;
@@ -1064,16 +1092,20 @@ static bool cgroup_file_poll(void *context, const struct storage_node *node, voi
                              short events, bool consume, uint64_t *generation, short *ready)
 {
     (void)context; (void)consume;
-    if (node_file(node) != CG_EVENTS) return false;
+    enum cgroup_file file = node_file(node);
+    bool memory_events = cgroup_memory_events_file(file);
+    if (file != CG_EVENTS && !memory_events) return false;
     const struct cgroup_control_open *snapshot = state;
     const struct cgroup *group = cgroup_find(node->first_cluster);
     uint64_t flags;
-    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    struct kernel_spinlock *lock = memory_events ? &cgroup_account_lock : &scheduler_lock;
+    kernel_spin_lock_irqsave(lock, &flags);
     *ready = events & (POLLIN | POLLRDNORM | POLLOUT | POLLWRNORM);
-    if (!node_live(group, node) || snapshot->events_seen != group->events_generation)
+    uint64_t current = group ? cgroup_event_generation(group, file) : 0;
+    if (!node_live(group, node) || snapshot->events_seen != current)
         *ready |= POLLERR | (events & POLLPRI);
-    if (generation && group) *generation = group->events_generation;
-    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    if (generation) *generation = current;
+    kernel_spin_unlock_irqrestore(lock, flags);
     return true;
 }
 
@@ -1088,8 +1120,17 @@ static int cgroup_file_write(void *context, struct storage_node *node, void *sta
     (void)context; (void)offset;
     *written = 0;
     struct cgroup *g = cgroup_find(node->first_cluster);
-    if (!node_live(g, node)) return -ENODEV;
     enum cgroup_file file = node_file(node);
+    if (!node_live(g, node)) {
+        const struct task *task = sched_current_task();
+        if (file == CG_MEMORY_HIGH && task && task->regular_io.active &&
+            length && task->regular_io.cgroup_command_bytes == length &&
+            task->syscall_file && task->syscall_file->node.entry_id == node->entry_id) {
+            *written = length;
+            return 0;
+        }
+        return -ENODEV;
+    }
     if (!controls[file].writable) return -EPERM;
     const struct cgroup_control_open *snapshot = state;
     return cgroup_write_command(g, file, &snapshot->cred, snapshot->ns, bytes, length, written);

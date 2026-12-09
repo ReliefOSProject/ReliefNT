@@ -673,6 +673,7 @@ struct task {
     struct {
         uint64_t buffer, count, position, done;
         bool active, cgroup_limit_applied;
+        uint32_t cgroup_command_bytes;
     } regular_io;
     struct task_vector_state *vector_io; /* Owned imported ordinary-file iovecs. */
     uint64_t socket_io_deadline;
