@@ -203,8 +203,13 @@ cgroup v2
 不依赖控制组层级挂载在何处。
 
 非根组的 ``cgroup.events`` 中，``populated`` 表示本组或后代是否仍有活线程，
-不包含僵尸。其变化与 ``pids.events``、``pids.events.local`` 的变化由 VFS worker
-合并后发出 inotify ``IN_MODIFY``。被删除的组或已停用的控制器文件不再接受读写；
+不包含僵尸；``frozen`` 表示冻结请求已对本组和后代生效，且本组不再有运行中的线程。
+写入非根组的 ``cgroup.freeze`` 为 ``1`` 会请求冻结整个子树，写入 ``0`` 会清除该组的
+本地请求。读取该文件只报告本地请求，因此父组冻结时，子组可显示 ``0``，而
+``cgroup.events`` 显示 ``frozen 1``。对 ``cgroup.events`` 使用 ``poll`` 或 ``epoll``
+监听 ``POLLPRI`` 可获知 ``populated`` 或 ``frozen`` 的变化；从偏移 0 读取该文件
+会确认当前值。``pids.events``、``pids.events.local`` 的变化由 VFS worker 合并后
+发出 inotify ``IN_MODIFY``。被删除的组或已停用的控制器文件不再接受读写；
 保留的 inode 不会指向后来创建的同名组或文件。仍保留成员引用的僵尸显示
 `` (deleted)`` 后缀。
 

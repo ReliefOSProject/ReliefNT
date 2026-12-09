@@ -18,7 +18,8 @@ enum cgroup_file {
     CG_DIR, CG_PROCS, CG_THREADS, CG_CONTROLLERS, CG_SUBTREE, CG_TYPE, CG_EVENTS, CG_STAT, CG_KILL,
     CG_CPU_STAT, CG_CPU_MAX, CG_CPU_WEIGHT, CG_CPU_WEIGHT_NICE,
     CG_MEMORY_CURRENT, CG_MEMORY_STAT, CG_MEMORY_MAX, CG_MEMORY_EVENTS, CG_MEMORY_EVENTS_LOCAL,
-    CG_PIDS_MAX, CG_PIDS_CURRENT, CG_PIDS_PEAK, CG_PIDS_EVENTS, CG_PIDS_LOCAL, CG_FILE_COUNT,
+    CG_PIDS_MAX, CG_PIDS_CURRENT, CG_PIDS_PEAK, CG_PIDS_EVENTS, CG_PIDS_LOCAL,
+    CG_FREEZE, CG_FILE_COUNT,
 };
 
 #define CGROUP_CTL_CPU    0x01u
@@ -41,6 +42,8 @@ struct cgroup {
     struct cgroup *parent, *children, *sibling, *index_next, *work_next;
     struct fair_group *fair;
     uint64_t refs, live, charged, limit, peak, events, local_events;
+    uint64_t events_generation;
+    uint32_t running;
     uint64_t cpu_user_usec, cpu_system_usec;
     uint64_t cpu_quota_usec, cpu_period_usec, cpu_window_usec, cpu_period_start_usec;
     uint64_t cpu_previous_window_usec;
@@ -56,6 +59,7 @@ struct cgroup {
     uint32_t pending;
     uint8_t subtree_control;
     bool linked, cpu_throttled, queued;
+    bool freeze_requested, freeze_effective;
     struct reliefos_permissions mode;
     struct cgroup_control_metadata *metadata;
     uint32_t control_uid, control_gid, pids_uid, pids_gid;
@@ -122,6 +126,16 @@ bool cgroup_live_task(const struct task *task);
  * across membership traversal and signal delivery, with scheduler_lock free.
  */
 void cgroup_kill_subtree(const struct cgroup *group);
+/** @brief Apply a local freezer request to the group and its descendants.
+ * @param group Live, non-root group under scheduler_lock and execution ownership.
+ * @param freeze New local request. Schedule affected CPUs before returning.
+ */
+void cgroup_freeze_locked(struct cgroup *group, bool freeze);
+/** @brief Report completed effective freezing under scheduler_lock. */
+static inline bool cgroup_frozen_locked(const struct cgroup *group)
+{
+    return group->freeze_effective && !group->running;
+}
 /** @brief Export an inode's globally unique key for a borrowed group and epoch. */
 struct storage_node cgroup_node(const struct cgroup *group, enum cgroup_file file, uint32_t epoch);
 /** @brief Deliver an event-key snapshot outside scheduler_lock under execution ownership. */

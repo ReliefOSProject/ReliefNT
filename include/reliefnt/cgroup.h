@@ -44,6 +44,16 @@ void cgroup2_task_exit(struct task *task) __attribute__((weak));
  * @param task Borrowed exited task whose wait is being consumed or is not waitable.
  * Caller holds scheduler_lock. An outstanding CPU reservation defers release. */
 void cgroup2_task_reap(struct task *task) __attribute__((weak));
+/** @brief Move one CPU reservation between cgroups under scheduler_lock.
+ * @param previous Previous owner, or NULL if the CPU was idle.
+ * @param next New owner, or NULL after retirement to idle.
+ */
+void cgroup2_task_cpu_switch(const struct task *previous, const struct task *next)
+    __attribute__((weak));
+/** @brief Test whether a task must remain outside userspace under scheduler_lock.
+ * @param task Borrowed task. @return True on a local or inherited freezer request.
+ */
+bool cgroup2_task_freezing(const struct task *task) __attribute__((weak));
 /** @brief Charge measured CPU time to a task's current group and all ancestors.
  * @param task Borrowed CPU owner whose group pin survives through retirement.
  * @param start Start of this reservation's newly settled interval in microseconds.

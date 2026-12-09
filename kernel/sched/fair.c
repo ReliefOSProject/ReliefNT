@@ -120,8 +120,9 @@ static bool fair_runnable(const struct task *task, uint64_t now, uint64_t *refil
         (!task->vfork_child || kernel_signal_fatal_pending(task)) &&
         (task->entry || (task->image && task->image_len) || (task->flags & TASK_FLAG_PENDING_LOAD)) &&
         task->stack_top && sched_task_as(task)->cr3 &&
-        (!cgroup2_cpu_budget || cgroup2_cpu_budget(task, now, NULL, 0, refill) ||
-         (sched_task_pending(task) & (1ULL << (LINUX_SIGKILL - 1))));
+        ((sched_task_pending(task) & (1ULL << (LINUX_SIGKILL - 1))) ||
+         ((!cgroup2_task_freezing || !cgroup2_task_freezing(task)) &&
+          (!cgroup2_cpu_budget || cgroup2_cpu_budget(task, now, NULL, 0, refill))));
 }
 
 void fair_account_cpu(uint32_t cpu, uint64_t now)

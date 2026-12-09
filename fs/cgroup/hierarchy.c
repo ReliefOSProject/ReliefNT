@@ -11,6 +11,7 @@
 #include <reliefnt/sched.h>
 #include <reliefnt/text_stream.h>
 #include <reliefnt/user_namespace.h>
+#include <reliefnt/wait.h>
 #include <linux/errno.h>
 #include <linux/signal.h>
 
@@ -56,6 +57,13 @@ static void queue_locked(struct cgroup *g, uint32_t bits)
     kernel_spin_lock_irqsave(&cgroup_account_lock, &flags);
     queue_account_locked(g, bits);
     kernel_spin_unlock_irqrestore(&cgroup_account_lock, flags);
+}
+
+/** @brief Publish changes to the population or completed freezer state. */
+static void events_changed_locked(struct cgroup *group)
+{
+    ++group->events_generation;
+    if (group->linked) queue_locked(group, CGROUP_FILE_BIT(CG_EVENTS));
 }
 
 /** @brief Schedule delivery only after dropping the scheduler lock. */
@@ -139,13 +147,14 @@ int cgroup_mkdir(struct cgroup *parent, const char *name, const struct reliefos_
     }
     *g = (struct cgroup){.parent=parent,.fair=fair,.refs=1,.linked=true,.limit=CGROUP_PIDS_UNLIMITED,
         .cpu_quota_usec=CGROUP_PIDS_UNLIMITED,.cpu_period_usec=100000,
-        .memory_max_bytes=CGROUP_PIDS_UNLIMITED,
+        .memory_max_bytes=CGROUP_PIDS_UNLIMITED,.events_generation=1,
         .mode={mode->mode & 07777u,mode->uid,mode->gid},.id=++last_id,
         .control_uid=mode->uid,.control_gid=mode->gid,.pids_uid=mode->uid,.pids_gid=mode->gid,
         .path_length=(uint16_t)(parent->path_length+1+n),.depth=(uint16_t)(parent->depth+1)};
     __builtin_memcpy(g->name, name, n+1);
     uint64_t flags;
     kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    g->freeze_effective = parent->freeze_effective;
     cgroup_get_locked(parent);
     g->sibling = parent->children;
     parent->children = g;
@@ -628,7 +637,7 @@ static void adjust_locked(struct cgroup *g, const struct cgroup *stop, int64_t c
         g->live += live;
         g->charged += charged;
         if (g->charged > g->peak) g->peak = g->charged;
-        if (populated != (g->live != 0) && g->linked) queue_locked(g, CGROUP_FILE_BIT(CG_EVENTS));
+        if (populated != (g->live != 0)) events_changed_locked(g);
     }
 }
 
@@ -752,6 +761,57 @@ static struct cgroup *common_ancestor(struct cgroup *a, struct cgroup *b)
     return a;
 }
 
+/** @brief Transfer reserved CPUs only below the common ancestor. */
+static void move_running_locked(struct cgroup *old, struct cgroup *next, uint32_t count)
+{
+    struct cgroup *ancestor = common_ancestor(old, next);
+    for (struct cgroup *group = old; group != ancestor; group = group->parent) {
+        group->running -= count;
+        if (cgroup_frozen_locked(group)) events_changed_locked(group);
+    }
+    for (struct cgroup *group = next; group != ancestor; group = group->parent) {
+        if (cgroup_frozen_locked(group)) events_changed_locked(group);
+        group->running += count;
+    }
+}
+
+/** @copydoc cgroup2_task_cpu_switch */
+void cgroup2_task_cpu_switch(const struct task *previous, const struct task *next)
+{
+    struct cgroup *old = previous && previous->cgroup ? previous->cgroup : &cgroup_root;
+    struct cgroup *new = next && next->cgroup ? next->cgroup : &cgroup_root;
+    if (old != new) move_running_locked(old, new, 1);
+}
+
+/** @copydoc cgroup2_task_freezing */
+bool cgroup2_task_freezing(const struct task *task)
+{
+    return task->cgroup && task->cgroup->freeze_effective;
+}
+
+/** @copydoc cgroup_freeze_locked */
+void cgroup_freeze_locked(struct cgroup *group, bool freeze)
+{
+    if (group->freeze_requested == freeze) return;
+    group->freeze_requested = freeze;
+    struct cgroup *child = group;
+    for (;;) {
+        bool effective = child->freeze_requested || child->parent->freeze_effective;
+        if (effective != child->freeze_effective) {
+            child->freeze_effective = effective;
+            if (!child->running) events_changed_locked(child);
+            if (child->children) {
+                child = child->children;
+                continue;
+            }
+        }
+        while (child != group && !child->sibling) child = child->parent;
+        if (child == group) break;
+        child = child->sibling;
+    }
+    sched_request_reschedule_all_online();
+}
+
 /** @brief Authorize and migrate the live process, not an individual thread.
  * @param destination Live group approved by destination inode DAC.
  * @param pid PID or TID; zero selects the current process.
@@ -772,6 +832,7 @@ int cgroup_move_locked(struct cgroup *destination, uint32_t pid, const struct fs
     if (!cgroup_live_task(target) && target->pid != tgid) return -ESRCH;
     struct cgroup *old = NULL, *ancestor = NULL;
     int64_t moved = 0;
+    uint32_t running = 0;
     struct task *task;
     for (uint32_t i = 0; (task = sched_task_at(i)); ++i) {
         if (!cgroup_live_task(task) || sched_task_tgid(task) != tgid) continue;
@@ -795,11 +856,13 @@ int cgroup_move_locked(struct cgroup *destination, uint32_t pid, const struct fs
         task->cgroup = destination->parent ? destination : NULL;
         if (task->cgroup) cgroup_get_locked(task->cgroup);
         if (sched_fair_reparent) sched_fair_reparent(task);
+        if (task->running_cpu != UINT32_MAX) ++running;
         ++moved;
     }
     if (!moved) return -ESRCH;
     adjust_locked(old, ancestor, -moved, -moved);
     adjust_locked(destination, ancestor, moved, moved);
+    if (running) move_running_locked(old, destination, running);
     sched_request_reschedule_all_online();
     return 0;
 }
@@ -922,6 +985,7 @@ void cgroup2_service(unsigned budget)
                 file >= CG_MEMORY_CURRENT && file <= CG_MEMORY_EVENTS_LOCAL ? g->memory_epoch : g->pids_epoch;
             struct storage_node node = cgroup_node(&key, file, epoch);
             cgroup_notify(&node, false);
+            if (file == CG_EVENTS) kernel_poll_readiness_notify();
         }
     }
     cgroup2_kick();

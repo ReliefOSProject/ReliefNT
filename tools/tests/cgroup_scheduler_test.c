@@ -287,6 +287,34 @@ static void check_resource_controllers(const struct vfs_path *root, struct task 
     puts("PASS cgroup2 cpu.max throttling and memory.max resident-page enforcement");
 }
 
+/** @brief Ensure a cgroup freezer removes CPU reservations and resumes on thaw. */
+static void check_freezer(const struct vfs_path *root, struct task *actor)
+{
+    struct vfs_path parent = make_group(root, "freeze-parent");
+    struct vfs_path leaf = make_group(&parent, "freeze-leaf");
+    control(&leaf, "cgroup.procs", "0", true);
+    assert(actor->cgroup && !actor->cgroup->freeze_effective);
+    sched_set_running(actor->pid);
+    assert(actor->running_cpu == 0 && actor->cgroup->running == 1);
+    control(&parent, "cgroup.freeze", "1", true);
+    assert(actor->cgroup->freeze_effective);
+    assert(sched_capture_current_user_frame(&actor->frame));
+    assert(!sched_select_next_user());
+    assert(actor->running_cpu == SCHED_CPU_NONE && actor->cgroup->running == 0);
+    control(&leaf, "cgroup.events", "populated 1\nfrozen 1\n", false);
+    control(&parent, "cgroup.freeze", "0", true);
+    assert(!actor->cgroup->freeze_effective);
+    assert(sched_select_next_user() == actor);
+    assert(actor->running_cpu == 0 && actor->cgroup->running == 1);
+    control(root, "cgroup.procs", "0", true);
+    assert(!actor->cgroup);
+    assert(!leaf.mount->ops->remove_node(leaf.mount->context, &leaf, true));
+    assert(!parent.mount->ops->remove_node(parent.mount->context, &parent, true));
+    vfs_path_put(&leaf);
+    vfs_path_put(&parent);
+    puts("PASS cgroup2 freezer: inherited requests, CPU retirement and thaw");
+}
+
 /** @brief Check fork, internal publication, exit and reap against a real hierarchy. */
 int main(void)
 {
@@ -375,6 +403,7 @@ int main(void)
     vfs_path_put(&parent);
     check_cpu_accounting(&root, actor);
     check_resource_controllers(&root, actor);
+    check_freezer(&root, actor);
     vfs_path_put(&root);
     assert(!vfs_namespace_destroy(&ns));
     cgroup2_service(16);

@@ -233,6 +233,8 @@ void sched_set_running(uint32_t pid)
         }
     }
     if (!selected || selected->kind != TASK_KIND_USER ||
+        (selected->running_cpu != SCHED_CPU_NONE && selected->running_cpu != cpu) ||
+        (cgroup2_task_freezing && cgroup2_task_freezing(selected)) ||
         selected->state == TASK_EXITED || !(*sched_task_as(selected)).cr3 ||
         !selected->frame.rip || (selected->frame.cs & 3ULL) != 3ULL ||
         (selected->frame.ss & 3ULL) != 3ULL ||
@@ -244,6 +246,7 @@ void sched_set_running(uint32_t pid)
     cpu_accounting_settle(cpu);
     if (current_pid[cpu] != pid)
         ++proc_switches;
+    if (cgroup2_task_cpu_switch) cgroup2_task_cpu_switch(current_task[cpu], selected);
     current_pid[cpu] = pid;
     current_task[cpu] = selected;
     for (uint32_t i = 0; i < task_count; ++i) {
@@ -264,6 +267,7 @@ void sched_set_running(uint32_t pid)
     fair_started[cpu] = fair_now();
     if (made_ready) sched_request_reschedule_all_online();
     kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    if (cgroup2_kick) cgroup2_kick();
 }
 
 /** @brief Account a tick and queue expirations; signal actions run on return to user mode. */
@@ -484,6 +488,7 @@ bool sched_try_resume_current_user_frame(const struct trap_frame *frame)
            __atomic_load_n(sched_task_process_pending(current), __ATOMIC_ACQUIRE)) &
           ~current->blocked_signals) &&
         !__atomic_load_n(&sched_resched_pending[cpu], __ATOMIC_ACQUIRE) &&
+        (!cgroup2_task_freezing || !cgroup2_task_freezing(current)) &&
         task_cpu_allowed(current, cpu) && task_frame_valid(current, frame) &&
         cpu_accounting_user_return_locked(cpu)) {
         current->frame = *frame;
@@ -513,6 +518,8 @@ void sched_quiesce_exited_current(void)
         if (tasks[i]->pid == pid && tasks[i]->state == TASK_EXITED) {
             if (tasks[i]->running_cpu == cpu ||
                 tasks[i]->running_cpu == SCHED_CPU_NONE) {
+                if (tasks[i]->running_cpu == cpu && cgroup2_task_cpu_switch)
+                    cgroup2_task_cpu_switch(tasks[i], NULL);
                 tasks[i]->running_cpu = SCHED_CPU_NONE;
                 ++proc_switches;
                 current_pid[cpu] = 0;
@@ -522,6 +529,7 @@ void sched_quiesce_exited_current(void)
         }
     }
     kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    if (cgroup2_kick) cgroup2_kick();
 }
 
 /**
@@ -549,7 +557,9 @@ struct task *sched_select_next_user(void)
          * Switch CR3 before publishing the old task to remote CPUs/reapers,
          * including the no-runnable-task path that enters the idle loop. */
         paging_load_cr3(paging_kernel_cr3());
-        if (old && old->running_cpu == cpu) old->running_cpu = SCHED_CPU_NONE;
+        bool retire = old && old->running_cpu == cpu;
+        if (cgroup2_task_cpu_switch) cgroup2_task_cpu_switch(retire ? old : NULL, best);
+        if (retire) old->running_cpu = SCHED_CPU_NONE;
         current_pid[cpu] = 0;
         current_task[cpu] = NULL;
     }
@@ -571,6 +581,7 @@ struct task *sched_select_next_user(void)
     }
     __atomic_store_n(&sched_resched_pending[cpu], 0, __ATOMIC_RELEASE);
     kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    if (cgroup2_kick) cgroup2_kick();
     return best;
 }
 

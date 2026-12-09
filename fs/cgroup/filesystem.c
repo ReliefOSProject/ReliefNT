@@ -8,8 +8,10 @@
 #include <reliefnt/pid_namespace.h>
 #include <reliefnt/sched.h>
 #include <reliefnt/text_stream.h>
+#include <reliefnt/wait.h>
 #include <linux/errno.h>
 #include <linux/fcntl.h>
+#include <linux/poll.h>
 #include <linux/statfs.h>
 
 #define CGROUP_FILE_SHIFT 5u
@@ -30,6 +32,7 @@ struct cgroup_control_metadata {
 struct cgroup_control_open {
     struct fs_access_cred cred;
     struct cgroup_namespace *ns;
+    uint64_t events_seen;
 };
 
 bool cgroup_nsdelegate;
@@ -64,13 +67,14 @@ static const struct cgroup_control {
     [CG_PIDS_MAX] = {"pids.max", true},
     [CG_PIDS_CURRENT] = {"pids.current", false}, [CG_PIDS_PEAK] = {"pids.peak", false},
     [CG_PIDS_EVENTS] = {"pids.events", false}, [CG_PIDS_LOCAL] = {"pids.events.local", false},
+    [CG_FREEZE] = {"cgroup.freeze", true},
 };
 
 static uint32_t control_epoch(const struct cgroup *group, enum cgroup_file file)
 {
     if (file >= CG_CPU_MAX && file <= CG_CPU_WEIGHT_NICE) return group->cpu_epoch;
     if (file >= CG_MEMORY_CURRENT && file <= CG_MEMORY_EVENTS_LOCAL) return group->memory_epoch;
-    if (file >= CG_PIDS_MAX) return group->pids_epoch;
+    if (file >= CG_PIDS_MAX && file <= CG_PIDS_LOCAL) return group->pids_epoch;
     return 0;
 }
 
@@ -78,7 +82,7 @@ static uint32_t file_controller(enum cgroup_file file)
 {
     if (file >= CG_CPU_MAX && file <= CG_CPU_WEIGHT_NICE) return CGROUP_CTL_CPU;
     if (file >= CG_MEMORY_CURRENT && file <= CG_MEMORY_EVENTS_LOCAL) return CGROUP_CTL_MEMORY;
-    if (file >= CG_PIDS_MAX) return CGROUP_CTL_PIDS;
+    if (file >= CG_PIDS_MAX && file <= CG_PIDS_LOCAL) return CGROUP_CTL_PIDS;
     return 0;
 }
 
@@ -111,7 +115,7 @@ static bool file_visible(const struct cgroup *g, enum cgroup_file file)
     if (controller == CGROUP_CTL_CPU) return g->parent && cgroup_cpu_enabled(g);
     if (controller == CGROUP_CTL_MEMORY) return g->parent ? cgroup_memory_enabled(g) : file == CG_MEMORY_STAT;
     if (controller == CGROUP_CTL_PIDS) return cgroup_pids_enabled(g);
-    return g->parent || (file != CG_TYPE && file != CG_EVENTS && file != CG_KILL);
+    return g->parent || (file != CG_TYPE && file != CG_EVENTS && file != CG_KILL && file != CG_FREEZE);
 }
 
 /** @brief Match a visible inode, never a recreated directory or controller generation. */
@@ -398,6 +402,8 @@ static int cgroup_remove(void *context, const struct vfs_path *path, bool direct
     rc = cgroup_rmdir(g);
     if (!rc) {
         cgroup_remove_files(g, CG_DIR, CG_KILL, 0);
+        cgroup_remove_files(g, CG_FREEZE, CG_FREEZE, 0);
+        kernel_poll_readiness_notify();
         cgroup_remove_files(g, CG_CPU_MAX, CG_CPU_MAX, g->cpu_epoch);
         cgroup_remove_files(g, CG_MEMORY_CURRENT, CG_MEMORY_EVENTS_LOCAL, g->memory_epoch);
         cgroup_remove_files(g, CG_PIDS_MAX, CG_PIDS_LOCAL, g->pids_epoch);
@@ -574,10 +580,10 @@ static void cgroup_memory_read(struct cgroup *group, enum cgroup_file file,
 
 /** @brief Render controls under scheduler_lock, settling all CPUs for cpu.stat.
  * Supports positional text slices without allocation or counter resets. */
-static int cgroup_read(void *context, const struct storage_node *node, uint64_t offset,
-                       void *buffer, uint32_t capacity, uint32_t *read, uint64_t mount_flags)
+static int cgroup_read_control(const struct storage_node *node, uint64_t offset,
+                               void *buffer, uint32_t capacity, uint32_t *read,
+                               uint64_t *events_seen)
 {
-    (void)context; (void)mount_flags;
     *read = 0;
     struct cgroup *g = cgroup_find(node->first_cluster);
     if (!node_live(g, node)) return -ENODEV;
@@ -618,7 +624,14 @@ static int cgroup_read(void *context, const struct storage_node *node, uint64_t 
         if (have) text_string(&text, "\n");
         break;
     }
-    case CG_EVENTS: text_string(&text, g->live ? "populated 1\nfrozen 0\n" : "populated 0\nfrozen 0\n"); break;
+    case CG_EVENTS:
+        text_string(&text, g->live ? "populated 1\n" : "populated 0\n");
+        text_string(&text, cgroup_frozen_locked(g) ? "frozen 1\n" : "frozen 0\n");
+        if (events_seen && !offset && capacity) *events_seen = g->events_generation;
+        break;
+    case CG_FREEZE:
+        text_string(&text, g->freeze_requested ? "1\n" : "0\n");
+        break;
     case CG_STAT:
         text_string(&text, "nr_descendants "); text_unsigned(&text, g->descendants);
         text_string(&text, "\nnr_dying_descendants "); text_unsigned(&text, g->dying);
@@ -679,6 +692,14 @@ static int cgroup_read(void *context, const struct storage_node *node, uint64_t 
     kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
     *read = text.written;
     return 0;
+}
+
+/** @brief Read a control through its retained inode without an open snapshot. */
+static int cgroup_read(void *context, const struct storage_node *node, uint64_t offset,
+                       void *buffer, uint32_t capacity, uint32_t *read, uint64_t mount_flags)
+{
+    (void)context; (void)mount_flags;
+    return cgroup_read_control(node, offset, buffer, capacity, read, NULL);
 }
 
 /** @brief Recognize ASCII whitespace in a userspace control write. */
@@ -901,6 +922,7 @@ static int cgroup_write_command(struct cgroup *g, enum cgroup_file file,
     uint32_t enable = 0, disable = 0;
     int rc = 0;
     uint32_t value = 0;
+    bool freeze = false;
     uint64_t limit = CGROUP_PIDS_UNLIMITED;
     uint64_t quota = CGROUP_PIDS_UNLIMITED, period = g->cpu_period_usec;
     if (file == CG_SUBTREE) rc = command_subtree(text, count, &enable, &disable);
@@ -909,6 +931,7 @@ static int cgroup_write_command(struct cgroup *g, enum cgroup_file file,
     else if (file == CG_CPU_WEIGHT || file == CG_CPU_WEIGHT_NICE)
         rc = command_cpu_weight(text, count, file == CG_CPU_WEIGHT_NICE, &value);
     else if (file == CG_MEMORY_MAX) rc = command_memory_limit(text, count, &limit);
+    else if (file == CG_FREEZE) rc = command_bool(text, count, &freeze);
     else if (file == CG_PIDS_MAX && (count != 3 || __builtin_memcmp(text, "max", 3))) {
         rc = command_number(text, count, CGROUP_PIDS_MAX, &value);
         limit = value;
@@ -927,6 +950,7 @@ static int cgroup_write_command(struct cgroup *g, enum cgroup_file file,
     }
     else if (file == CG_PROCS) rc = cgroup_move_locked(g, value, cred, ns);
     else if (file == CG_PIDS_MAX) g->limit = limit;
+    else if (file == CG_FREEZE) cgroup_freeze_locked(g, freeze);
     else if (file == CG_CPU_WEIGHT || file == CG_CPU_WEIGHT_NICE) {
         if (sched_fair_group_reweight) sched_fair_group_reweight(g->fair, value);
         else g->fair->shares = value;
@@ -988,7 +1012,7 @@ static int cgroup_write(void *context, struct storage_node *node, uint64_t offse
                                            bytes, length, written);
 }
 
-/** @brief Capture write authority for a writable control's canonical OFD.
+/** @brief Capture write authority or per-open event state for a control.
  * @param context Borrowed hierarchy context. @param node Authorized live inode.
  * @param flags Native open flags. @param state Receives an owned snapshot or NULL.
  * @return Zero or negative errno; a writable open must not proceed without its snapshot.
@@ -999,20 +1023,58 @@ static int cgroup_file_open(void *context, const struct storage_node *node, uint
     *state = NULL;
     enum cgroup_file file = node_file(node);
     uint32_t access = flags & LINUX_O_ACCMODE;
-    if (!controls[file].writable ||
-        (access != LINUX_O_WRONLY && access != LINUX_O_RDWR)) return 0;
+    bool writing = controls[file].writable && (access == LINUX_O_WRONLY || access == LINUX_O_RDWR);
+    if (!writing && file != CG_EVENTS) return 0;
     struct cgroup *g = cgroup_find(node->first_cluster);
     if (!node_live(g, node)) return -ENODEV;
-    struct fs_access_cred cred = cgroup_caller_cred();
-    int rc = cgroup_control_access(g, node, &cred);
-    if (rc) return rc;
+    struct fs_access_cred cred = {0};
+    if (writing) {
+        cred = cgroup_caller_cred();
+        int rc = cgroup_control_access(g, node, &cred);
+        if (rc) return rc;
+    }
     struct cgroup_control_open *snapshot = kernel_malloc(sizeof(*snapshot));
     if (!snapshot) return -ENOMEM;
     task_groups_retain(cred.groups);
     *snapshot = (struct cgroup_control_open){.cred = cred,
-        .ns = cgroup_namespace_get(cgroup_current_namespace())};
+        .ns = writing ? cgroup_namespace_get(cgroup_current_namespace()) : NULL};
+    if (file == CG_EVENTS) {
+        uint64_t lock_flags;
+        kernel_spin_lock_irqsave(&scheduler_lock, &lock_flags);
+        snapshot->events_seen = g->events_generation;
+        kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
+    }
     *state = snapshot;
     return 0;
+}
+
+/** @brief Read an open control, acknowledging cgroup.events when read from the start. */
+static int cgroup_file_read(void *context, const struct storage_node *node, void *state,
+                            uint64_t offset, void *buffer, uint32_t capacity,
+                            uint32_t *read, uint64_t mount_flags)
+{
+    (void)context; (void)mount_flags;
+    struct cgroup_control_open *snapshot = state;
+    return cgroup_read_control(node, offset, buffer, capacity, read,
+                               snapshot ? &snapshot->events_seen : NULL);
+}
+
+/** @brief Return Linux kernfs event readiness until the open snapshot is read. */
+static bool cgroup_file_poll(void *context, const struct storage_node *node, void *state,
+                             short events, bool consume, uint64_t *generation, short *ready)
+{
+    (void)context; (void)consume;
+    if (node_file(node) != CG_EVENTS) return false;
+    const struct cgroup_control_open *snapshot = state;
+    const struct cgroup *group = cgroup_find(node->first_cluster);
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    *ready = events & (POLLIN | POLLRDNORM | POLLOUT | POLLWRNORM);
+    if (!node_live(group, node) || snapshot->events_seen != group->events_generation)
+        *ready |= POLLERR | (events & POLLPRI);
+    if (generation && group) *generation = group->events_generation;
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    return true;
 }
 
 /** @brief Use an opened control's original authority for the live inode.
@@ -1099,7 +1161,8 @@ static const struct vfs_backend_ops cgroup_ops = {
     .remount_options = cgroup_remount, .read = cgroup_read, .readdir = cgroup_readdir,
     .readdir_name = cgroup_readdir_name, .permissions = cgroup_permissions, .create_node = cgroup_create,
     .getattr = cgroup_stat, .statfs = cgroup_statfs, .write = cgroup_write, .truncate = cgroup_truncate,
-    .file_open = cgroup_file_open, .file_write = cgroup_file_write, .file_close = cgroup_file_close,
+    .file_open = cgroup_file_open, .file_read = cgroup_file_read, .file_write = cgroup_file_write,
+    .file_close = cgroup_file_close, .file_poll = cgroup_file_poll,
     .sync = cgroup_sync, .remove_node = cgroup_remove,
 };
 
