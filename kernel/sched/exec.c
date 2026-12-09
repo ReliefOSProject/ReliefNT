@@ -148,13 +148,11 @@ int sched_prepare_exec_current(struct task *task)
         struct task *other = tasks[i];
         if (other == task || sched_task_tgid(other) != group) continue;
         if (other->state != TASK_EXITED) sched_exit(other->pid, 0);
-        if (other->running_cpu != SCHED_CPU_NONE) pending = true;
-#ifdef CONFIG_SWAP
+        if (other->state != TASK_EXITED || other->running_cpu != SCHED_CPU_NONE) pending = true;
         else if (!(other->flags & TASK_FLAG_RESOURCES_RELEASED)) {
             sched_release_task_resources(other);
             if (!(other->flags & TASK_FLAG_RESOURCES_RELEASED)) pending = true;
         }
-#endif
     }
     /* Remote members retire at their next kernel boundary before mm changes. */
     if (pending) return -11;
@@ -177,6 +175,8 @@ int sched_prepare_exec_current(struct task *task)
         task->alarm_interval_ns = leader->alarm_interval_ns;
         task->alarm_last_expiry = leader->alarm_last_expiry;
     }
+    const struct task *tracer = sched_find(task->ptrace_tracer_pid);
+    task->ptrace_exec_old_tid = tracer ? pid_namespace_task_nr(task, tracer->pid_ns) : 0;
     if (leader && leader != task) {
         uint64_t flags;
         kernel_spin_lock_irqsave(&scheduler_lock, &flags);
@@ -196,6 +196,21 @@ int sched_prepare_exec_current(struct task *task)
         sched_task_identity_swap(task,leader);
         leader->pid = old_tid;
         task->pid = group;
+        /* de_thread() consumes the retired leader without a second zombie
+         * notification under the exec caller's former TID. Namespace IDs
+         * and held proc/pidfd identities follow the surviving process. */
+        pid_namespace_unassign_task_locked(task);
+        task->pid_map_count = leader->pid_map_count;
+        __builtin_memcpy(task->pid_numbers, leader->pid_numbers, sizeof(task->pid_numbers));
+        leader->pid_map_count = 0;
+        __builtin_memset(leader->pid_numbers, 0, sizeof(leader->pid_numbers));
+        sched_ptrace_unlink_locked(leader);
+        sched_task_identity_detach(leader);
+        task->retired_user_ticks = leader->retired_user_ticks;
+        task->retired_system_ticks = leader->retired_system_ticks;
+        leader->retired_user_ticks = leader->retired_system_ticks = 0;
+        cpu_accounting_retire_thread(leader);
+        leader->pid = 0;
         /* A tick may have rescanned while this task was still a nonleader.
          * Publish the transferred alarm with its new process identity. */
         sched_deadline_include(&scheduler_next_alarm_tick, task->alarm_deadline);

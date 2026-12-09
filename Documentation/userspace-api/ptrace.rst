@@ -16,10 +16,13 @@
 跟踪者通过 ``waitpid()`` 或 ``waitid()`` 观察停止状态。
 
 ``PTRACE_CONT``、``PTRACE_SYSCALL`` 和 ``PTRACE_SINGLESTEP`` 可恢复停止的目标，
-并允许注入一个有效信号。单步陷阱和 syscall 进入/退出停止通过 wait 状态报告。
+信号递送停止允许抑制、保留或替换信号，``PTRACE_DETACH`` 也遵循这一规则。
+``PTRACE_GETSIGINFO`` 保留原始信号的发送者、来源和附带数据。
+事件停止和 syscall 停止忽略恢复请求中的信号参数。``SIGKILL`` 直接终止目标。
+单步陷阱和 syscall 进入/退出停止通过 wait 状态报告。
 ``PTRACE_O_TRACESYSGOOD`` 将 syscall 停止信号标记为 ``SIGTRAP | 0x80``。
 exec 产生 ``SIGTRAP``；设置 ``PTRACE_O_TRACEEXEC`` 时报告
-``PTRACE_EVENT_EXEC``。
+``PTRACE_EVENT_EXEC``，事件消息返回跟踪者 PID 命名空间中的 exec 前线程 ID。
 
 ``PTRACE_O_TRACEFORK``、``PTRACE_O_TRACEVFORK`` 和 ``PTRACE_O_TRACECLONE``
 按 clone 标志和退出信号报告创建事件，并自动跟踪新建的进程或线程。
@@ -32,6 +35,17 @@ exec 产生 ``SIGTRAP``；设置 ``PTRACE_O_TRACEEXEC`` 时报告
 跟踪关系由发起请求的线程持有。跟踪者线程组可以等待被跟踪线程的停止和退出，
 无需指定 ``__WALL``。``__WNOTHREAD`` 将等待限制为调用线程持有的跟踪关系。
 跟踪者与自然父进程不同时，退出先报告给跟踪者，然后由自然父进程回收。
+
+``PTRACE_O_TRACEEXIT`` 在退出清理前报告 ``PTRACE_EVENT_EXIT``，正常退出、
+信号终止、线程组退出和 exec 清理兄弟线程均经过此停止。
+``PTRACE_GETEVENTMSG`` 返回 Linux wait 编码的退出状态，并包含已生成 core 文件的标志。
+停止期间保留寄存器、地址空间和打开的文件，跟踪者恢复或脱离后完成退出。
+退出事件已固定的状态在停止期间收到 ``SIGKILL`` 后继续保留。
+
+非主线程 exec 会接管原主线程的进程 ID，并使原线程 ID 消失。
+跟踪者可依次观察原主线程的退出停止、新进程 ID 下的 exec 事件和后续退出。
+``vfork`` 子任务的退出停止完成并释放共享地址空间后，父任务才报告
+``PTRACE_EVENT_VFORK_DONE``。
 
 ``PTRACE_O_EXITKILL`` 使跟踪者线程退出时向仍由它跟踪的目标发送 ``SIGKILL``。
 可在 ``PTRACE_SEIZE`` 时设置，也可通过 ``PTRACE_SETOPTIONS`` 设置或清除。
@@ -55,7 +69,7 @@ DR6 确定命中的槽。调试寄存器在用户态返回时装载，在进入�
 不可写的段寄存器和无法识别的请求返回 ``EIO``。``PTRACE_SETOPTIONS`` 的无效
 选项位返回 ``EINVAL``。``PTRACE_SEIZE`` 的无效选项位或非零地址返回 ``EIO``。
 
-``PTRACE_O_TRACEEXIT``、``PTRACE_O_TRACESECCOMP``、``PTRACE_LISTEN`` 和
+``PTRACE_O_TRACESECCOMP``、``PTRACE_LISTEN`` 和
 ``PTRACE_SETSIGINFO`` 尚未实现。
 
 进程崩溃转储

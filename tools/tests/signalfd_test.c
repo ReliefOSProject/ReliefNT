@@ -47,6 +47,7 @@ int task_allocate_fd(struct task *task, int minimum, struct task_file **out)
 { (void)task; assert(!minimum); if (descriptor.used) return -LINUX_EMFILE; descriptor.used = 1; *out = &descriptor; return 3; }
 void sched_signalfd_reconfigure(struct task *task) { assert(task == current); ++reconfigured; }
 void sched_notify_runnable(void) { ++runnable_notifications; }
+void sched_wake_interruptible(struct task *task) { (void)task; assert(0); }
 void sched_signal_wait_current(uint64_t deadline)
 { assert(!deadline); ++sleeps; current->state = TASK_BLOCKED; }
 

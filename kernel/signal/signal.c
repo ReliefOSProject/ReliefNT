@@ -192,6 +192,7 @@ int kernel_signal_queue_task_info(struct task *task, int signal_number,
         return -1;
     }
     if (signal_number == 0) return 0;
+    if (task->ptrace_exit_pending && signal_number != LINUX_SIGKILL) return 0;
     bit = 1ULL << (uint32_t)(signal_number - 1);
     action = signal_action(task, signal_number);
     if (signal_number == 18) signal_default_action(task, signal_number, NULL, NULL);
@@ -202,7 +203,7 @@ int kernel_signal_queue_task_info(struct task *task, int signal_number,
         !((task->blocked_signals | task->sigwait_mask) & bit)) {
         return 0;
     }
-    if (signal_number != 9 && signal_number != 19 &&
+    if (!task->ptrace_tracer_pid && signal_number != 9 && signal_number != 19 &&
         !((task->blocked_signals | task->sigwait_mask) & bit) && action &&
         (action->handler == 1 || (!action->handler && kernel_signal_default_ignored(signal_number)))) {
         return 0;
@@ -217,6 +218,10 @@ int kernel_signal_queue_task_info(struct task *task, int signal_number,
     }
     if (signal_number != 9 && signal_number != 19 &&
         (task->blocked_signals & bit) && !(task->sigwait_mask & bit)) {
+        return 0;
+    }
+    if (task->ptrace_tracer_pid && signal_number != LINUX_SIGKILL) {
+        sched_wake_interruptible(task);
         return 0;
     }
     if (signal_number != 9 && signal_number != 19 &&
@@ -520,7 +525,7 @@ static int signal_deliver_pending_locked(struct task *task, struct trap_frame *f
             signal_default_action(task, LINUX_SIGKILL, NULL, NULL);
         return 0;
     }
-    if (task->ptrace_stopped) return 0;
+    if (task->ptrace_stopped || task->ptrace_exit_pending) return 0;
     if (sched_vfork_waiting(task)) {
         int fatal = kernel_signal_fatal_pending(task);
         if (fatal) signal_default_action(task, fatal, NULL, NULL);
@@ -542,26 +547,40 @@ static int signal_deliver_pending_locked(struct task *task, struct trap_frame *f
     for (;;) {
         uint64_t allowed = ~(task->blocked_signals | task->sigwait_mask);
         int rseq_result = 0;
-        if (prepare) {
-            sig = kernel_signal_peek(task, allowed);
-            if (!sig) break;
-            action = signal_action(task, sig);
-            if (action && action->handler && action->handler != 1) {
+        bool resumed = task->ptrace_signal_ready;
+        sig = resumed ? task->ptrace_signal_info.signo : kernel_signal_peek(task, allowed);
+        if (!sig) break;
+        uint64_t bit = 1ULL << (uint32_t)(sig - 1);
+        if (resumed && (task->blocked_signals & bit)) {
+            ret = kernel_signal_enqueue(task, false, sig, &task->ptrace_signal_info);
+            if (ret) return SWAP_STORAGE_CONTENDED;
+            task->ptrace_signal_ready = false;
+            continue;
+        }
+        action = signal_action(task, sig);
+        bool tracing = !resumed && task->ptrace_tracer_pid && ptrace_signal_stop;
+        if (prepare && !tracing) {
+            if (action && action->handler > 1) {
                 ret = signal_prepare_frame(task, action, frame);
                 if (ret == SWAP_STORAGE_CONTENDED) return ret;
                 rseq_result = sched_rseq_notify(task, frame, smp_current_cpu(), true);
                 if (rseq_result == SWAP_STORAGE_CONTENDED) return rseq_result;
             }
-            /* Do not consume a newly queued, unprepared signal. */
-            allowed &= 1ULL << (sig - 1);
         }
-        sig = kernel_signal_dequeue(task, allowed, &info);
-        if (!sig) { if (prepare) continue; break; }
-        uint64_t bit = 1ULL << (uint32_t)(sig - 1);
+        if (resumed) {
+            info = task->ptrace_signal_info;
+            task->ptrace_signal_ready = false;
+        } else {
+            /* Do not consume a newly queued, unprepared signal. */
+            sig = kernel_signal_dequeue(task, allowed & bit, &info);
+            if (!sig) continue;
+            if (tracing && ptrace_signal_stop(task, &info)) return 0;
+        }
         action = signal_action(task, sig);
         if (!action || action->handler == 0 || action->handler == 1) {
             if (!action || action->handler != 1) signal_default_action(task, sig, frame, &info);
-            if (task->state == TASK_EXITED || task->state == TASK_STOPPED) return 0;
+            if (task->state == TASK_EXITED || task->state == TASK_STOPPED ||
+                task->ptrace_exit_pending) return 0;
             continue;
         }
         if (!prepare) rseq_result = sched_rseq_notify(task, frame, smp_current_cpu(), true);
@@ -621,6 +640,9 @@ int kernel_signal_deliver_pending_outer(struct task *task, struct trap_frame *fr
         (sched_exec_staged(task) || task_socket_stage_receive_accepted(task) ||
                  task_socket_batch_accepted(task) ||
                  (task->restart_syscall && task->sysv_msg.completed))) {
+        /* Traced signals remain pending until the admitted operation reaches
+         * its return boundary, where signal-delivery stops are safe. */
+        if (task->ptrace_tracer_pid) return 0;
         /* A committed exec cannot return to the old handler image; an
          * accepted socket or SysV message must finish its bounded copy first. Keep
          * caught signals queued; preserve ignore and default actions. */

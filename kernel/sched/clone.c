@@ -413,6 +413,10 @@ int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flag
     child->ptrace_vfork_done_pid = 0;
     child->ptrace_wait_syscall_exit = false;
     child->ptrace_exit_notified = false;
+    child->ptrace_exit_pending = false;
+    child->ptrace_exit_reported = false;
+    child->ptrace_exit_signal = 0;
+    child->ptrace_exec_old_tid = 0;
     child->ptrace_seized = false;
     child->ptrace_stopped = false;
     child->ptrace_syscall = false;
@@ -420,6 +424,9 @@ int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flag
     child->ptrace_entry_resume = false;
     child->ptrace_stop_syscall_entry = false;
     child->ptrace_single_step = false;
+    child->ptrace_signal_stopped = false;
+    child->ptrace_signal_ready = false;
+    child->ptrace_signal_info = (struct linux_siginfo){0};
     child->core_dump = NULL;
     child->core_dumped = false;
     child->nanosleep_deadline_ns = child->nanosleep_remaining = 0;

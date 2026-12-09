@@ -579,6 +579,10 @@ struct task {
     uint32_t ptrace_vfork_done_pid;
     bool ptrace_wait_syscall_exit;
     bool ptrace_exit_notified;
+    bool ptrace_exit_pending; /* Retain registers/MM until the exit event resumes. */
+    bool ptrace_exit_reported;
+    uint32_t ptrace_exit_signal; /* Exit status is fixed before entering the exit stop. */
+    uint32_t ptrace_exec_old_tid; /* Pre-exec TID in the tracer's PID namespace. */
     bool ptrace_seized;
     bool ptrace_stopped; /* Persists after wait consumes the stop notification. */
     bool ptrace_syscall;
@@ -586,6 +590,9 @@ struct task {
     bool ptrace_entry_resume;
     bool ptrace_stop_syscall_entry;
     bool ptrace_single_step;
+    bool ptrace_signal_stopped;
+    bool ptrace_signal_ready; /* A tracer-approved signal awaiting frame preparation. */
+    struct linux_siginfo ptrace_signal_info;
     struct core_dump *core_dump;
     bool core_dumped;
 #ifdef CONFIG_SECCOMP_FILTER

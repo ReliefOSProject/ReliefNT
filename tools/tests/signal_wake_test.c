@@ -91,6 +91,8 @@ void task_release_syscall_file(struct task *task)
 { task->syscall_file = NULL; }
 uint64_t task_socket_cancel_receive(struct task *task)
 { uint64_t done = task->socket_receive_done; task->socket_receive_done = 0; return done; }
+int task_socket_signal_finish(struct task *task)
+{ assert(task == fixture_task); return 0; }
 int64_t task_socket_mmsg_interrupt(struct task *task, uint64_t received)
 { (void)task; (void)received; return -LINUX_EINTR; }
 /* This fixture has no file-transfer continuation. Keep that boundary explicit

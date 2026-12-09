@@ -54,6 +54,7 @@ struct task *sched_task_at(uint32_t index)
 { return index < 3 ? &people[index] : NULL; }
 void sched_alarm_rearm(struct task *task) { (void)task; }
 void sched_notify_runnable(void) { }
+void sched_wake_interruptible(struct task *task) { (void)task; assert(0); }
 uint64_t time_ticks(void) { return ticks; }
 bool user_range_ok(uint64_t p, uint64_t n)
 {

@@ -200,7 +200,8 @@ void sched_signal_job_control(uint32_t tgid, int signal_number)
         struct task *task = tasks[i];
         uint64_t flags;
         kernel_spin_lock_irqsave(&scheduler_lock, &flags);
-        if (sched_task_tgid(task) != tgid || task->state == TASK_EXITED) {
+        if (sched_task_tgid(task) != tgid || task->state == TASK_EXITED ||
+            task->ptrace_exit_pending) {
             kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
             continue;
         }
@@ -297,7 +298,8 @@ int sched_signal_user_process_target(struct task *leader, int signal_number,
     struct kernel_signal_action *action = &sched_task_actions(live)[signal_number];
     /* Ignore only when the addressed task has neither blocked nor waited for
      * this signal, matching Linux sig_ignored() and real_blocked semantics. */
-    if (!((leader->blocked_signals | leader->sigwait_mask) & bit) &&
+    if (!leader->ptrace_tracer_pid &&
+        !((leader->blocked_signals | leader->sigwait_mask) & bit) &&
         (action->handler == 1 || (!action->handler &&
          (tgid == 1 || kernel_signal_default_ignored(signal_number)))))
         return 0;

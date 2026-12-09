@@ -246,7 +246,8 @@ void sched_set_running(uint32_t pid)
     if (!selected || selected->kind != TASK_KIND_USER ||
         (selected->running_cpu != SCHED_CPU_NONE && selected->running_cpu != cpu) ||
         (cgroup2_task_freezing && cgroup2_task_freezing(selected)) ||
-        selected->state == TASK_EXITED || !(*sched_task_as(selected)).cr3 ||
+        selected->state == TASK_EXITED || selected->ptrace_exit_pending ||
+        !(*sched_task_as(selected)).cr3 ||
         !selected->frame.rip || (selected->frame.cs & 3ULL) != 3ULL ||
         (selected->frame.ss & 3ULL) != 3ULL ||
         !(selected->frame.rflags & (1ULL << 9))) {
@@ -492,7 +493,9 @@ bool sched_try_resume_current_user_frame(const struct trap_frame *frame)
     cpu_accounting_settle(cpu);
     if (current && current->pid == current_pid[cpu] &&
         current->kind == TASK_KIND_USER && current->state == TASK_RUNNING &&
-        current->running_cpu == cpu && !(current->flags & TASK_FLAG_PENDING_LOAD) &&
+        current->running_cpu == cpu && !current->ptrace_exit_pending &&
+        !current->ptrace_signal_ready &&
+        !(current->flags & TASK_FLAG_PENDING_LOAD) &&
         !((__atomic_load_n(&current->pending_signals, __ATOMIC_ACQUIRE) |
            __atomic_load_n(sched_task_process_pending(current), __ATOMIC_ACQUIRE)) &
           ~current->blocked_signals) &&

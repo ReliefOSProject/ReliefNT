@@ -236,6 +236,62 @@ static void check_ptrace(struct task *tracer)
     puts("PASS ptrace: seize, interrupt, registers, memory, syscall stops, single-step, exec and detach");
 }
 
+static void poll_traced_exit(void)
+{
+    uint64_t flags;
+    kernel_execution_lock_irqsave(&flags);
+    sched_cleanup_poll(task_count);
+    kernel_execution_unlock_irqrestore(flags);
+}
+
+bool kernel_execution_is_outermost(void)
+{
+    return execution_lock_depth == 1;
+}
+
+static void check_ptrace_exit(struct task *tracer)
+{
+    const unsigned requests[] = {LINUX_PTRACE_CONT, LINUX_PTRACE_DETACH,
+        LINUX_PTRACE_SYSCALL, LINUX_PTRACE_SINGLESTEP};
+    for (unsigned i = 0; i < sizeof(requests) / sizeof(requests[0]); ++i) {
+        struct task *tracee = create_child(tracer, "trace-exit");
+        assert(!syscall_ptrace(tracer, LINUX_PTRACE_SEIZE, tracee->pid, 0,
+                               LINUX_PTRACE_O_TRACEEXIT));
+        tracee->frame.rax = 42;
+        tracee->running_cpu = 1;
+        unsigned releases = file_releases;
+        sched_exit(tracee->pid, 23);
+        assert(tracee->ptrace_exit_pending && tracee->state == TASK_BLOCKED);
+        poll_traced_exit();
+        assert(!tracee->ptrace_stopped && !tracee->ptrace_exit_reported);
+        assert(file_releases == releases);
+        tracee->running_cpu = SCHED_CPU_NONE;
+        poll_traced_exit();
+        assert(tracee->ptrace_stopped && tracee->ptrace_exit_reported);
+        assert(tracee->ptrace_event == LINUX_PTRACE_EVENT_EXIT);
+        assert(tracee->ptrace_event_message == (23u << 8));
+        int status;
+        assert(sched_wait_reap(tracer->pid, tracee->pid, LINUX_WEXITED, &status, NULL)
+               == tracee->pid);
+        assert(status == ((LINUX_PTRACE_EVENT_EXIT << 16) | (LINUX_SIGTRAP << 8) | 0x7f));
+        struct test_user_regs regs;
+        assert(!syscall_ptrace(tracer, LINUX_PTRACE_GETREGS, tracee->pid, 0, (uintptr_t)&regs));
+        assert(regs.rax == 42);
+        sched_release_task_resources(tracee);
+        sched_exit(tracee->pid, 99);
+        poll_traced_exit();
+        assert(tracee->exit_code == 23 && tracee->ptrace_stopped && file_releases == releases);
+        assert(!syscall_ptrace(tracer, requests[i], tracee->pid, 0, 15));
+        assert(tracee->state == TASK_BLOCKED && !(tracee->frame.rflags & (1u << 8)));
+        poll_traced_exit();
+        assert(tracee->state == TASK_EXITED && !tracee->ptrace_exit_pending);
+        assert(tracee->exit_code == 23);
+        assert(sched_wait_reap(tracer->pid, tracee->pid, LINUX_WEXITED, &status, NULL) > 0);
+        assert(status == (23 << 8));
+    }
+    puts("PASS ptrace: quiescent pre-exit stop, retained resources, resume modes and detach");
+}
+
 int main(void)
 {
     next_pid = 500;
@@ -249,6 +305,7 @@ int main(void)
 
     check_pid_namespace(root);
     check_ptrace(root);
+    check_ptrace_exit(root);
 
     sched_exit(root->pid, 0);
     sched_quiesce_exited_current();

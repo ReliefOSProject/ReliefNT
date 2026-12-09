@@ -171,14 +171,14 @@ __attribute__((noreturn)) void bugcheck_panic(const char *message)
 }
 void kernel_execution_lock_irqsave(uint64_t *flags)
 {
-    assert(!scheduler_lock_depth && !execution_lock_depth);
+    assert(!scheduler_lock_depth);
     ++execution_lock_depth;
     *flags = interrupts_enabled;
     interrupts_enabled = false;
 }
 void kernel_execution_unlock_irqrestore(uint64_t flags)
 {
-    assert(execution_lock_depth == 1);
+    assert(execution_lock_depth >= 1);
     --execution_lock_depth;
     interrupts_enabled = flags != 0;
 }

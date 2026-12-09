@@ -39,6 +39,7 @@ struct task *sched_find(uint32_t pid)
 struct task *sched_task_at(uint32_t index)
 { return index == 0 ? &current_task : index == 1 ? &next_task : NULL; }
 void sched_alarm_rearm(struct task *task) { (void)task; }
+void sched_wake_interruptible(struct task *task) { (void)task; assert(0); }
 
 struct task *userland_schedule_from_frame(struct trap_frame *frame)
 {

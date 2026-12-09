@@ -19,6 +19,7 @@
 #include <reliefos/syscall_abi.h>
 
 struct storage_node;
+struct linux_siginfo;
 
 #define LINUX_SYS_INIT_MODULE __NR_init_module
 #define LINUX_SYS_DELETE_MODULE __NR_delete_module
@@ -389,6 +390,14 @@ bool ptrace_trap(struct task *task, struct trap_frame *frame);
 bool ptrace_debug_trap(struct task *task, struct trap_frame *frame,
                        uint64_t status) __attribute__((weak));
 bool ptrace_exec_event(struct task *task);
+/** @brief Stop before applying a dequeued signal's disposition.
+ * @param task Receiving task retained under execution ownership.
+ * @param info Dequeued native siginfo, copied before returning.
+ * @return True when a signal-delivery stop was published to the tracer.
+ * SIGKILL bypasses this stop. Takes scheduler_lock and notifies after unlock.
+ */
+bool ptrace_signal_stop(struct task *task,
+                         const struct linux_siginfo *info) __attribute__((weak));
 /** @brief Publish the parent event and the automatically attached child's stop.
  * @param parent Creating tracee under scheduler_lock.
  * @param child Fully initialized child before either task can run.
@@ -404,6 +413,12 @@ uint32_t ptrace_fork_locked(struct task *parent, struct task *child,
  */
 uint32_t ptrace_vfork_done_locked(struct task *parent,
                                   struct task *child) __attribute__((weak));
+/** @brief Publish the pre-cleanup Linux exit event of a quiescent tracee.
+ * @param task Exiting task with saved registers, under scheduler_lock.
+ * @return Internal tracer TID to notify after unlocking, or zero.
+ * The caller retains the task's address space and resources until resumption.
+ */
+uint32_t ptrace_exit_locked(struct task *task) __attribute__((weak));
 /** @brief Send the SIGCHLD notification for a published ptrace stop.
  * @param tracer_pid Internal tracer thread ID, or zero for no stop.
  * Caller holds execution ownership without scheduler_lock.

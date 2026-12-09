@@ -807,6 +807,9 @@ static void sched_reparent_on_exit_locked(const struct task *exiting)
 void sched_ptrace_unlink_locked(struct task *tracee)
 {
     bool resume = tracee->ptrace_stopped && tracee->state == TASK_STOPPED;
+    if (tracee->ptrace_signal_stopped && !tracee->ptrace_exit_pending)
+        tracee->ptrace_signal_ready = true;
+    tracee->ptrace_signal_stopped = false;
     tracee->ptrace_tracer_pid = 0;
     tracee->ptrace_options = 0;
     tracee->ptrace_event = 0;
@@ -828,7 +831,8 @@ void sched_ptrace_unlink_locked(struct task *tracee)
         tracee->child_event = TASK_CHILD_EVENT_NONE;
         tracee->stop_signal = 0;
         tracee->wake_tick = 0;
-        tracee->state = tracee->vfork_child ? TASK_BLOCKED : TASK_READY;
+        tracee->state = tracee->vfork_child || tracee->ptrace_exit_pending
+            ? TASK_BLOCKED : TASK_READY;
         sched_request_reschedule_for_wake(tracee);
     }
     if (tracee->state == TASK_EXITED && (tracee->flags & TASK_FLAG_RESOURCES_RELEASED))
@@ -862,14 +866,14 @@ static void sched_ptrace_tracer_exit_locked(uint32_t tracer_pid)
 }
 
 /**
- * @brief Publish terminal task state, hand over children and log the first exit.
+ * @brief Commit terminal state after the ptrace exit stop has completed.
  * @param pid Task identifier; PID 1 panics and an absent PID has no exit event.
  * @param code Exit status; repeated calls retain the existing status-update and cleanup semantics.
  * The caller must not hold scheduler_lock. Capture a bounded diagnostic under
  * that lock, update cgroup population and parent links once, and defer resource
  * release until the CPU reservation is quiescent.
  */
-void sched_exit(uint32_t pid, uint64_t code)
+static void sched_exit_finish(uint32_t pid, uint64_t code)
 {
     uint64_t flags;
     bool gpu_owner_quiescent = false;
@@ -896,6 +900,8 @@ void sched_exit(uint32_t pid, uint64_t code)
                 task_copy_identity_text(exit_name, sizeof(exit_name), tasks[i]->name);
             }
             tasks[i]->state = TASK_EXITED;
+            tasks[i]->ptrace_exit_pending = false;
+            tasks[i]->ptrace_signal_ready = false;
             tasks[i]->exit_code = code;
             tasks[i]->child_event = TASK_CHILD_EVENT_NONE;
             tasks[i]->stop_signal = 0;
@@ -953,6 +959,65 @@ void sched_exit(uint32_t pid, uint64_t code)
     }
 }
 
+/** @copydoc sched_exit */
+void sched_exit(uint32_t pid, uint64_t code)
+{
+    if (pid == 1) bugcheck_panic("Attempted to exit PID 1");
+    struct task *task = sched_find(pid);
+    if (!task || task->state == TASK_EXITED ||
+        (!task->ptrace_exit_pending && !(task->ptrace_tracer_pid &&
+          (task->ptrace_options & LINUX_PTRACE_O_TRACEEXIT)))) {
+        sched_exit_finish(pid, code);
+        return;
+    }
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    /* Linux do_exit() has already committed its local exit status at this
+     * point. SIGKILL releases the stop without replacing that status. */
+    if (!task->ptrace_exit_pending || task->exit_signal == LINUX_SIGKILL) {
+        if (!task->ptrace_exit_pending) {
+            task->exit_code = code;
+            task->ptrace_exit_signal = task->exit_signal;
+        }
+        task->exit_signal = task->ptrace_exit_signal;
+        task->ptrace_exit_pending = true;
+        task->ptrace_stopped = false;
+        task->ptrace_signal_stopped = false;
+        task->ptrace_signal_ready = false;
+        task->child_event = TASK_CHILD_EVENT_NONE;
+        task->stop_signal = 0;
+        task->wake_tick = 0;
+        task->state = TASK_BLOCKED;
+    }
+    sched_request_reschedule_all_online();
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+}
+
+/** @brief Advance a traced exit only after its last live CPU frame is saved.
+ * @param task Quiescent exiting task retained by outer execution ownership.
+ * Completes a core dump before reporting its status, then waits for tracer
+ * resumption or detachment. No task resources are released while stopped.
+ */
+static void sched_ptrace_exit_continue(struct task *task)
+{
+    if (sched_task_pending(task) & (1ULL << (LINUX_SIGKILL - 1))) {
+        kernel_signal_flush(task, false, 1ULL << (LINUX_SIGKILL - 1));
+        kernel_signal_flush(task, true, 1ULL << (LINUX_SIGKILL - 1));
+        struct task *leader = sched_find(sched_task_tgid(task));
+        if (leader) leader->exit_signal = LINUX_SIGKILL;
+        sched_exit_group(sched_task_tgid(task), 128 + LINUX_SIGKILL);
+    }
+    if (task->ptrace_stopped) return;
+    if (task->core_dump && coredump_release_ready && !coredump_release_ready(task)) return;
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    uint32_t tracer_pid = ptrace_exit_locked ? ptrace_exit_locked(task) : 0;
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    if (tracer_pid) {
+        if (ptrace_notify_stop) ptrace_notify_stop(tracer_pid);
+    } else sched_exit_finish(task->pid, task->exit_code);
+}
+
 /**
  * @brief Release private queued signals and shared signals only after the last thread retires.
  * @param task Exited, quiescent task under the kernel execution lock.
@@ -978,7 +1043,7 @@ static void sched_release_task_signals(struct task *task)
  */
 void sched_release_task_resources(struct task *task)
 {
-    if (!task || task->kind != TASK_KIND_USER ||
+    if (!task || task->kind != TASK_KIND_USER || task->state != TASK_EXITED ||
         task->running_cpu != SCHED_CPU_NONE ||
         (task->flags & TASK_FLAG_RESOURCES_RELEASED)) {
         return;
@@ -1089,6 +1154,10 @@ void sched_cleanup_poll(uint32_t budget)
     while (budget--) {
         if (cursor >= task_count) cursor = 0;
         struct task *task = tasks[cursor++];
+        if (task && task->ptrace_exit_pending && task->running_cpu == SCHED_CPU_NONE) {
+            sched_ptrace_exit_continue(task);
+            continue;
+        }
         if (task && task->kind == TASK_KIND_USER && task->state == TASK_EXITED &&
             task->running_cpu == SCHED_CPU_NONE &&
             !(task->flags & (TASK_FLAG_RESOURCES_RELEASED | TASK_FLAG_REAP_IN_PROGRESS))) {
@@ -1100,10 +1169,13 @@ void sched_cleanup_poll(uint32_t budget)
 
 void sched_exit_group(uint32_t tgid, uint64_t code)
 {
+    struct task *leader = sched_find(tgid);
+    uint32_t signal = leader ? leader->exit_signal : 0;
     for (uint32_t i = 0; i < task_count; ++i) {
         struct task *task = tasks[i];
-        if (task && sched_task_tgid(task) == tgid && task->state != TASK_EXITED)
+        if (task && sched_task_tgid(task) == tgid && task->state != TASK_EXITED) {
+            task->exit_signal = signal;
             sched_exit(task->pid, code);
-        else if (task && task->pid == tgid) task->exit_code = code;
+        } else if (task && task->pid == tgid) task->exit_code = code;
     }
 }

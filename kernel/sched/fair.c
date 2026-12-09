@@ -115,6 +115,7 @@ void sched_fair_group_reweight(struct fair_group *group, uint32_t shares)
 static bool fair_runnable(const struct task *task, uint64_t now, uint64_t *refill)
 {
     return task->kind == TASK_KIND_USER &&
+        !task->ptrace_exit_pending &&
         !(task->flags & TASK_FLAG_LAUNCH_PREPARING) &&
         (task->state == TASK_READY || task->state == TASK_RUNNING) &&
         (!task->vfork_child || kernel_signal_fatal_pending(task)) &&

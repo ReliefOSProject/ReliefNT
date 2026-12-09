@@ -119,11 +119,12 @@ void sched_create_idle_task(void);
  */
 void sched_set_running(uint32_t pid);
 /**
- * @brief Publish terminal task state and log its first exit after releasing the scheduler lock.
+ * @brief Begin exit, preserving traced registers and resources until the exit stop resumes.
  * @param pid Task identifier; PID 1 panics and an absent PID has no exit event.
- * @param code Exit status; repeated calls retain the existing status-update and cleanup semantics.
- * The caller must not hold scheduler_lock. Capture a bounded diagnostic under
- * that lock; defer resource release until the CPU reservation is quiescent.
+ * @param code Exit status. A pending ptrace exit retains its first status.
+ * The caller owns execution without scheduler_lock. Quiescent cleanup publishes
+ * PTRACE_EVENT_EXIT before terminal state. Untraced and completed exits preserve
+ * the existing repeated-status semantics. PID 1 panics.
  */
 void sched_exit(uint32_t pid, uint64_t code);
 /**
@@ -616,6 +617,14 @@ int sched_hangup_user_tasks_for_pty(uint32_t pty_id, uint32_t keep_pid);
  */
 int sched_kill_user_tasks_for_logout(uint32_t uid, uint32_t session_id,
                                      uint32_t keep_pid, uint64_t code);
+/** @brief Encode a child's exit status for wait, ptrace and signal delivery.
+ * @param info Optional output, with the PID translated into viewer.
+ * @param task Child whose exit state is protected by scheduler_lock.
+ * @param viewer Recipient's PID namespace, nullable when info is NULL.
+ * @return Native wait status for a normal exit or fatal signal.
+ */
+int sched_child_exit_info(struct linux_siginfo *info, const struct task *task,
+                          const struct pid_namespace *viewer);
 /**
  * @brief Observe child events or consume a quiescent zombie, logging a successful reap after unlock.
  * @param waiter_pid Waiting task identifier.

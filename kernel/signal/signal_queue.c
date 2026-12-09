@@ -167,6 +167,7 @@ int kernel_signal_fatal_pending(const struct task *task)
     if (sched_task_tgid(task) == 1) return 0;
     uint64_t pending = sched_task_pending(task) & ~task->blocked_signals;
     if (sched_task_pending(task) & (1ULL << 8)) return 9;
+    if (task->ptrace_tracer_pid) return 0;
     /* Linux complete_signal starts group exit for default non-core signals.
      * Core-dumping signals await normal delivery, even in TASK_KILLABLE. */
     const uint64_t core = (1ULL << 2) | (1ULL << 3) | (1ULL << 4) |
