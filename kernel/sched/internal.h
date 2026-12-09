@@ -507,12 +507,26 @@ uint32_t scheduler_cpu_index(void);
  */
 void sched_request_reschedule_all_online(void);
 
-/** @brief Kick a newly woken task's frame owner or idle previous CPU.
+/** @brief Kick a newly woken task's frame owner or eligible CPUs.
  * @param task Live READY task under scheduler_lock after a blocked-task wake.
- * Broadcast when neither target can service the task. Selection still uses
- * the normal affinity, run-queue and work-stealing rules.
+ * Batch tasks only prompt selection on their own CPU reservation or an idle
+ * CPU. Selection still uses the normal affinity and work-stealing rules.
  */
 void sched_request_reschedule_for_wake(const struct task *task);
+
+/** @brief Inherit the parent's policy, nice value and custom fair slice.
+ * @param child Unpublished child with its own run-queue entity.
+ * @param parent Stable parent under scheduler_lock.
+ * Reset-on-fork also clears a custom fair slice and the child's reset flag.
+ */
+static inline void task_inherit_sched(struct task *child, const struct task *parent)
+{
+    child->sched_policy = parent->sched_policy;
+    child->priority = parent->sched_reset_on_fork && parent->priority < 0
+        ? 0 : parent->priority;
+    child->fair.slice_ns = parent->sched_reset_on_fork ? 0 : parent->fair.slice_ns;
+    child->sched_reset_on_fork = false;
+}
 
 void sched_notify_runnable(void);
 

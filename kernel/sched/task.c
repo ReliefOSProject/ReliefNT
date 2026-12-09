@@ -650,7 +650,7 @@ int64_t sched_create_user_task(const char *name, uint64_t entry, uint64_t stack_
 #ifdef CONFIG_SECCOMP_FILTER
             seccomp_inherit(task, parent);
 #endif
-            task->priority = parent->priority;
+            task_inherit_sched(task, parent);
             task->limits = *sched_task_limits(parent);
             task->limits.references = 1;
             task->limits.cpu_ticks = 0;
@@ -698,7 +698,7 @@ int sched_publish_user_task(uint32_t pid)
             task->flags &= ~TASK_FLAG_LAUNCH_PREPARING;
             task->state = TASK_READY;
             ++proc_created;
-            sched_request_reschedule_all_online();
+            sched_request_reschedule_for_wake(task);
             rc = 0;
         }
     }

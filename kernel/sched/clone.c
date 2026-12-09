@@ -95,7 +95,7 @@ uint32_t vfork_child_done_locked(struct task *child)
     if (parent->state == TASK_BLOCKED) {
         parent->wake_tick = 0;
         parent->state = TASK_READY;
-        sched_request_reschedule_all_online();
+        sched_request_reschedule_for_wake(parent);
     }
     return tracer_pid;
 }
@@ -313,6 +313,7 @@ int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flag
     child->exec_envp = NULL;
     child->exec_data = NULL;
     task_fair_reset(child);
+    task_inherit_sched(child, parent);
     child->limits = *sched_task_limits(parent);
     child->limits.references = 1;
     child->limits.cpu_ticks = 0;
@@ -660,7 +661,7 @@ int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flag
     ++proc_created;
     child->state = TASK_READY;
     uint32_t tracer_pid = ptrace_fork_locked ? ptrace_fork_locked(parent, child, flags) : 0;
-    sched_request_reschedule_all_online();
+    if (child->state == TASK_READY) sched_request_reschedule_for_wake(child);
     kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
     if (ptrace_notify_stop) ptrace_notify_stop(tracer_pid);
     if (cgroup2_kick) cgroup2_kick();

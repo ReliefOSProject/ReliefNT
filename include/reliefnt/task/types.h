@@ -557,6 +557,8 @@ struct task {
      * Protected by scheduler_lock; excluded from per-thread CPU clocks. */
     uint64_t retired_user_ticks, retired_system_ticks;
     struct eevdf_entity fair;
+    uint32_t sched_policy;
+    bool sched_reset_on_fork;
     uint64_t start_uptime_ms;
     bool no_new_privs;
     bool nproc_exceeded;

@@ -9,6 +9,8 @@
 #include <reliefnt/task/accessors.h>
 #include <reliefnt/user_namespace.h>
 
+struct sched_attr;
+
 /**
  * @brief Initialize the scheduler, its run queue, and the tick bookkeeping.
  */
@@ -551,6 +553,28 @@ int sched_task_priority(uint32_t pid, int priority, int set);
  */
 int sched_task_priority_set(uint32_t pid, int priority, const struct task *caller,
                             int *applied_priority);
+/** @brief Snapshot one thread's scheduling parameters under scheduler_lock.
+ * @param task Target pinned by the execution transaction.
+ * @param attr Writable native scheduling attribute snapshot.
+ * @return Zero or -ESRCH if the thread is no longer visible.
+ */
+int sched_task_policy_get(const struct task *task, struct sched_attr *attr);
+/** @brief Snapshot the policy's round-robin interval under scheduler_lock.
+ * @param task Target pinned by the execution transaction.
+ * @param interval Writable native timespec output.
+ * @return Zero or -ESRCH if the thread is no longer visible.
+ */
+int sched_task_rr_interval_get(const struct task *task, struct linux_timespec *interval);
+/** @brief Set one thread's policy and parameters as a scheduler transaction.
+ * @param task Target pinned by the execution transaction.
+ * @param caller Execution-owned thread supplying credentials.
+ * @param attr Captured native policy, flags and parameter request.
+ * @param legacy True for sched_setparam/sched_setscheduler, which preserve
+ * the target's nice value and custom slice.
+ * @return Zero or negative Linux errno. No user addresses are accessed.
+ */
+int sched_task_policy_set(struct task *task, const struct task *caller,
+                          const struct sched_attr *attr, bool legacy);
 /** @brief Snapshot one Linux resource limit under scheduler serialization.
  * @param task Stable target task. @param resource Linux RLIMIT identifier.
  * @param value Output limit. @return Zero or -EINVAL for an invalid argument.

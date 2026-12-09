@@ -51,6 +51,26 @@ static void test_idle_cpu_wake(void)
     current_task[1] = NULL;
 }
 
+/** @brief Batch wakeups select idle CPUs without preempting busy fair tasks. */
+static void test_batch_wake(void)
+{
+    struct task busy = {.pid = 10, .kind = TASK_KIND_USER, .state = TASK_RUNNING};
+    struct task batch = {.pid = 11, .kind = TASK_KIND_USER, .state = TASK_BLOCKED,
+        .running_cpu = SCHED_CPU_NONE, .last_cpu = 0, .affinity_mask = 3,
+        .sched_policy = SCHED_BATCH};
+    fixture_cpus = 2;
+    current_task[0] = current_task[1] = &busy;
+    ipis[1] = 0;
+    sched_resched_pending[0] = sched_resched_pending[1] = 0;
+    sched_wake_interruptible(&batch);
+    assert(batch.state == TASK_READY && !sched_resched_pending[0] && !ipis[1]);
+    batch.state = TASK_BLOCKED;
+    current_task[1] = NULL;
+    sched_wake_interruptible(&batch);
+    assert(batch.state == TASK_READY && !sched_resched_pending[0] && ipis[1] == 1);
+    current_task[0] = current_task[1] = NULL;
+}
+
 int main(void)
 {
     /* A wakeup must interrupt remote CPUs without waiting for a timer. */
@@ -99,5 +119,6 @@ int main(void)
     task.kind=TASK_KIND_USER;assert(!sched_set_task_affinity(7,1));
     tasks=NULL;task_count=0;
     test_idle_cpu_wake();
+    test_batch_wake();
     puts("PASS scheduler wake: remote interrupt, coalescing, offline/UP, ownership and stopped/vfork state");
 }

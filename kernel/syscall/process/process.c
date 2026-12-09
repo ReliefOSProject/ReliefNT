@@ -867,101 +867,104 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
     }
     if (number == LINUX_SYS_SCHED_GETPARAM || number == LINUX_SYS_SCHED_GETSCHEDULER) {
         struct task *current = sched_current_task();
+        if ((int32_t)a0 < 0 || (number == LINUX_SYS_SCHED_GETPARAM && !a1))
+            return -LINUX_EINVAL;
         struct task *target = process_find_pid(current, (uint32_t)a0, true);
-        if (!target || target->state == TASK_EXITED) return -LINUX_ESRCH;
-        if (number == LINUX_SYS_SCHED_GETSCHEDULER) return SCHED_OTHER;
-        int prep=process_prepare_user(current,a1,sizeof(int32_t),true);if(prep)return prep;
+        struct sched_attr attr;
+        int rc = sched_task_policy_get(target, &attr);
+        if (rc) return rc;
+        if (number == LINUX_SYS_SCHED_GETSCHEDULER)
+            return attr.sched_policy | (attr.sched_flags & SCHED_FLAG_RESET_ON_FORK
+                ? SCHED_RESET_ON_FORK : 0);
+        int prep = process_prepare_user(current, a1, sizeof(int32_t), true);
+        if (prep) return prep;
         if (!user_range_writable(a1, sizeof(int32_t))) return -LINUX_EFAULT;
-        *(int32_t *)(uintptr_t)a1 = 0;
+        *(int32_t *)(uintptr_t)a1 = attr.sched_priority;
         return 0;
     }
     if (number == LINUX_SYS_SCHED_SETPARAM || number == LINUX_SYS_SCHED_SETSCHEDULER) {
         struct task *current = sched_current_task();
-        uint32_t pid = (uint32_t)a0;
-        struct task *target = process_find_pid(current, pid, true);
         uint64_t param_ptr = number == LINUX_SYS_SCHED_SETPARAM ? a1 : a2;
         int32_t policy = number == LINUX_SYS_SCHED_SETSCHEDULER ? (int32_t)a1 : SCHED_OTHER;
         int32_t priority;
-        if (!current || !target || target->state == TASK_EXITED) return -LINUX_ESRCH;
-        if (policy != SCHED_OTHER) return -RELIEFOS_EINVAL;
-        if (current->euid && current != target && current->euid != target->uid &&
-            current->euid != target->euid) return -RELIEFOS_EPERM;
-        int prep=process_prepare_user(current,param_ptr,sizeof(priority),false);if(prep)return prep;
+        if ((int32_t)a0 < 0 || policy < 0 || !param_ptr) return -LINUX_EINVAL;
+        int prep = process_prepare_user(current, param_ptr, sizeof(priority), false);
+        if (prep) return prep;
         if (!user_range_ok(param_ptr, sizeof(priority))) return -RELIEFOS_EFAULT;
         priority = *(const int32_t *)(uintptr_t)param_ptr;
-        if (priority != 0) return -RELIEFOS_EINVAL;
-        /* ReliefOS currently schedules every task as SCHED_OTHER.  The native
-         * Linux contract for this policy is a zero realtime priority. */
-        return number == LINUX_SYS_SCHED_SETSCHEDULER ? SCHED_OTHER : 0;
+        struct sched_attr attr = {.sched_policy = (uint32_t)policy & ~SCHED_RESET_ON_FORK,
+            .sched_priority = (uint32_t)priority};
+        if (number == LINUX_SYS_SCHED_SETPARAM) attr.sched_flags = SCHED_FLAG_KEEP_POLICY;
+        else if (policy & SCHED_RESET_ON_FORK) attr.sched_flags = SCHED_FLAG_RESET_ON_FORK;
+        struct task *target = process_find_pid(current, (uint32_t)a0, true);
+        return sched_task_policy_set(target, current, &attr, true);
     }
     if (number == LINUX_SYS_SCHED_RR_GET_INTERVAL) {
         struct task *current = sched_current_task();
+        if ((int32_t)a0 < 0) return -LINUX_EINVAL;
         struct task *target = process_find_pid(current, (uint32_t)a0, true);
-        uint64_t tick_ns = 1000000000ULL / RELIEFNT_TICK_HZ;
-        if (!current || !target || target->state == TASK_EXITED) return -LINUX_ESRCH;
-        int prep=process_prepare_user(current,a1,sizeof(struct linux_timespec),true);if(prep)return prep;
-        if (!user_range_writable(a1, sizeof(struct linux_timespec))) return -RELIEFOS_EFAULT;
-        ((struct linux_timespec *)(uintptr_t)a1)->tv_sec = 0;
-        ((struct linux_timespec *)(uintptr_t)a1)->tv_nsec = (int64_t)tick_ns;
+        struct linux_timespec interval;
+        int rc = sched_task_rr_interval_get(target, &interval);
+        if (rc) return rc;
+        int prep = process_prepare_user(current, a1, sizeof(interval), true);
+        if (prep) return prep;
+        if (!user_range_writable(a1, sizeof(interval))) return -LINUX_EFAULT;
+        *(struct linux_timespec *)(uintptr_t)a1 = interval;
         return 0;
     }
     if (number == LINUX_SYS_SCHED_GETATTR) {
         struct task *current = sched_current_task();
-        struct task *target = process_find_pid(current, (uint32_t)a0, true);
         struct sched_attr attr = {0};
         uint32_t user_size = (uint32_t)a2;
         uint32_t copy_size;
-        if (!current || !target || target->state == TASK_EXITED) return -LINUX_ESRCH;
-        if (a3 != 0) return -RELIEFOS_EINVAL;
-        if (user_size < SCHED_ATTR_SIZE_VER0) return -RELIEFOS_EINVAL;
-        if (user_size > 4096U) return -RELIEFOS_E2BIG;
-        int prep=process_prepare_user(current,a1,user_size,true);if(prep)return prep;
-        if (!user_range_writable(a1, user_size)) return -RELIEFOS_EFAULT;
-        attr.size = sizeof(attr);
-        attr.sched_policy = SCHED_OTHER;
-        attr.sched_nice = target->priority;
+        if ((int32_t)a0 < 0 || !a1 || (uint32_t)a3 || user_size < SCHED_ATTR_SIZE_VER0 ||
+            user_size > 4096U) return -LINUX_EINVAL;
+        struct task *target = process_find_pid(current, (uint32_t)a0, true);
+        int rc = sched_task_policy_get(target, &attr);
+        if (rc) return rc;
         copy_size = user_size < sizeof(attr) ? user_size : sizeof(attr);
+        int prep = process_prepare_user(current, a1, copy_size, true);
+        if (prep) return prep;
+        if (!user_range_writable(a1, copy_size)) return -RELIEFOS_EFAULT;
+        attr.size = copy_size;
         for (uint32_t i = 0; i < copy_size; ++i)
             ((uint8_t *)(uintptr_t)a1)[i] = ((const uint8_t *)&attr)[i];
-        /* Linux zero-fills forward-compatible fields when userspace passes a
-         * larger buffer. Never expose uninitialized kernel bytes. */
-        for (uint32_t i = copy_size; i < user_size; ++i)
-            ((uint8_t *)(uintptr_t)a1)[i] = 0;
         return 0;
     }
     if (number == LINUX_SYS_SCHED_SETATTR) {
         struct task *current = sched_current_task();
-        struct task *target = process_find_pid(current, (uint32_t)a0, true);
         struct sched_attr attr = {0};
         uint32_t user_size = 0;
         uint32_t copy_size;
-        if (!current || !target || target->state == TASK_EXITED) return -LINUX_ESRCH;
-        if (a2 != 0) return -RELIEFOS_EINVAL;
-        int prep=process_prepare_user(current,a1,SCHED_ATTR_SIZE_VER0,false);if(prep)return prep;
-        if (!user_range_ok(a1, SCHED_ATTR_SIZE_VER0)) return -RELIEFOS_EFAULT;
-        for (uint32_t i = 0; i < SCHED_ATTR_SIZE_VER0; ++i)
-            ((uint8_t *)&attr)[i] = ((const uint8_t *)(uintptr_t)a1)[i];
-        user_size = attr.size;
-        if (user_size < SCHED_ATTR_SIZE_VER0) return -RELIEFOS_EINVAL;
-        if (user_size > 4096U) return -RELIEFOS_E2BIG;
-        prep=process_prepare_user(current,a1,user_size,false);if(prep)return prep;
-        if (!user_range_ok(a1, user_size)) return -RELIEFOS_EFAULT;
-        copy_size = user_size < sizeof(attr) ? user_size : sizeof(attr);
-        for (uint32_t i = SCHED_ATTR_SIZE_VER0; i < copy_size; ++i)
-            ((uint8_t *)&attr)[i] = ((const uint8_t *)(uintptr_t)a1)[i];
-        if (attr.size < SCHED_ATTR_SIZE_VER0 || attr.size > user_size ||
-            attr.size > sizeof(attr)) return -RELIEFOS_E2BIG;
-        if (attr.sched_policy != SCHED_OTHER || attr.sched_flags != 0 ||
-            attr.sched_priority != 0 || attr.sched_runtime != 0 ||
-            attr.sched_deadline != 0 || attr.sched_period != 0 ||
-            attr.sched_util_min != 0 || attr.sched_util_max != 0) {
-            return -RELIEFOS_EINVAL;
+        if ((int32_t)a0 < 0 || !a1 || (uint32_t)a2) return -LINUX_EINVAL;
+        int prep = process_prepare_user(current, a1, sizeof(user_size), false);
+        if (prep) return prep;
+        if (!user_range_ok(a1, sizeof(user_size))) return -LINUX_EFAULT;
+        user_size = *(const uint32_t *)(uintptr_t)a1;
+        if (!user_size) user_size = SCHED_ATTR_SIZE_VER0;
+        bool bad_size = user_size < SCHED_ATTR_SIZE_VER0 || user_size > 4096U;
+        if (!bad_size) {
+            prep = process_prepare_user(current, a1, user_size, false);
+            if (prep) return prep;
+            if (!user_range_ok(a1, user_size)) return -LINUX_EFAULT;
+            for (uint32_t i = sizeof(attr); i < user_size; ++i)
+                if (((const uint8_t *)(uintptr_t)a1)[i]) bad_size = true;
         }
-        if (!process_same_owner(current, target) &&
-            !task_ns_capable(current, NULL, CAP_SYS_NICE))
-            return -LINUX_EPERM;
-        int rc = sched_task_priority_set(target->pid, attr.sched_nice, current, NULL);
-        return rc == -LINUX_EACCES ? -LINUX_EPERM : rc;
+        if (bad_size) {
+            prep = process_prepare_user(current, a1, sizeof(user_size), true);
+            if (prep == KERNEL_SYSCALL_SWAP_CONTENDED) return prep;
+            if (!prep && user_range_writable(a1, sizeof(user_size)))
+                *(uint32_t *)(uintptr_t)a1 = sizeof(attr);
+            return -LINUX_E2BIG;
+        }
+        copy_size = user_size < sizeof(attr) ? user_size : sizeof(attr);
+        for (uint32_t i = 0; i < copy_size; ++i)
+            ((uint8_t *)&attr)[i] = ((const uint8_t *)(uintptr_t)a1)[i];
+        if ((int32_t)attr.sched_policy < 0 ||
+            ((attr.sched_flags & SCHED_FLAG_UTIL_CLAMP) && user_size < SCHED_ATTR_SIZE_VER1))
+            return -LINUX_EINVAL;
+        struct task *target = process_find_pid(current, (uint32_t)a0, true);
+        return sched_task_policy_set(target, current, &attr, false);
     }
     if (number == LINUX_SYS_PERSONALITY) {
         /* ReliefOS implements the native x86-64 Linux personality only.  The

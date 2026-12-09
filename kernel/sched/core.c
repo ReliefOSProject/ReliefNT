@@ -99,6 +99,16 @@ void sched_request_reschedule_for_wake(const struct task *task)
         sched_kick_cpu(cpu, scheduler_cpu_index());
         return;
     }
+    if (task->sched_policy == SCHED_BATCH) {
+        uint32_t count = smp_cpu_count();
+        uint32_t current = scheduler_cpu_index();
+        for (cpu = 0; cpu < count && cpu < SMP_MAX_CPUS; ++cpu) {
+            if (smp_cpu_online(cpu) && task_cpu_allowed(task, cpu) &&
+                (!current_task[cpu] || current_task[cpu] == task))
+                sched_kick_cpu(cpu, current);
+        }
+        return;
+    }
     sched_request_reschedule_all_online();
 }
 
@@ -274,7 +284,6 @@ void sched_set_running(uint32_t pid)
 /** @brief Account a tick and queue expirations; signal actions run on return to user mode. */
 void sched_on_tick(void)
 {
-    bool woke = false;
     uint64_t flags;
     kernel_spin_lock_irqsave(&scheduler_lock, &flags);
     /* Each CPU owns its reschedule request; another CPU's scheduler round must
@@ -302,7 +311,7 @@ void sched_on_tick(void)
             }
             task->wake_tick = 0;
             task->state = TASK_READY;
-            woke = true;
+            sched_request_reschedule_for_wake(task);
             /* A blocked task may still be reserved by the CPU that is
              * finishing its syscall. Preserve that reservation until the
              * owner reclaims it or retires its live frame. */
@@ -311,7 +320,6 @@ void sched_on_tick(void)
     sched_alarm_expire();
     sched_cpu_itimers_expire();
     sched_posix_timer_expire();
-    if (woke) sched_request_reschedule_all_online();
     kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
 }
 
@@ -697,6 +705,120 @@ int sched_task_priority_set(uint32_t pid, int priority, const struct task *calle
     if (applied_priority) *applied_priority = priority;
     kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
     return 0;
+}
+
+/** @brief Identify user threads whose PID is still visible, including zombies.
+ * @param task Borrowed candidate under scheduler_lock, nullable.
+ * @return True when Linux scheduling syscalls can still find the thread.
+ */
+static bool sched_policy_target(const struct task *task)
+{
+    return task && task->pid && task->kind == TASK_KIND_USER &&
+        (task->state != TASK_EXITED || (task->flags & TASK_FLAG_WAITABLE_CHILD));
+}
+
+/** @copydoc sched_task_policy_get */
+int sched_task_policy_get(const struct task *task, struct sched_attr *attr)
+{
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    if (!sched_policy_target(task)) {
+        kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+        return -LINUX_ESRCH;
+    }
+    *attr = (struct sched_attr){
+        .size = sizeof(*attr),
+        .sched_policy = task->sched_policy,
+        .sched_flags = task->sched_reset_on_fork ? SCHED_FLAG_RESET_ON_FORK : 0,
+        .sched_nice = task->priority,
+        .sched_runtime = task->fair.slice_ns ? task->fair.slice_ns : EEVDF_SLICE_US * 1000,
+    };
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    return 0;
+}
+
+/** @copydoc sched_task_rr_interval_get */
+int sched_task_rr_interval_get(const struct task *task, struct linux_timespec *interval)
+{
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    if (!sched_policy_target(task)) {
+        kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+        return -LINUX_ESRCH;
+    }
+    uint64_t ns = 0;
+    if (task->fair.node && task->fair.node->queue && task->fair.node->queue->load) {
+        ns = task->fair.slice_ns ? task->fair.slice_ns : EEVDF_SLICE_US * 1000;
+        uint64_t tick_ns = 1000000000ULL / RELIEFNT_TICK_HZ;
+        ns = ns / tick_ns * tick_ns;
+    }
+    *interval = (struct linux_timespec){.tv_sec = ns / 1000000000ULL,
+        .tv_nsec = ns % 1000000000ULL};
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    return 0;
+}
+
+/** @copydoc sched_task_policy_set */
+int sched_task_policy_set(struct task *task, const struct task *caller,
+                          const struct sched_attr *attr, bool legacy)
+{
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    int error = -LINUX_ESRCH;
+    if (!sched_policy_target(task)) goto out;
+
+    bool keep_policy = attr->sched_flags & SCHED_FLAG_KEEP_POLICY;
+    bool keep_params = attr->sched_flags & SCHED_FLAG_KEEP_PARAMS;
+    uint32_t policy = keep_policy ? task->sched_policy : attr->sched_policy;
+    bool reset = keep_policy ? task->sched_reset_on_fork :
+        (attr->sched_flags & SCHED_FLAG_RESET_ON_FORK) != 0;
+    int nice = legacy || keep_params ? task->priority : attr->sched_nice;
+    if (nice < -20) nice = -20;
+    if (nice > 19) nice = 19;
+    error = -LINUX_EINVAL;
+    if ((policy != SCHED_OTHER && policy != SCHED_BATCH) ||
+        attr->sched_priority || (attr->sched_flags & ~SCHED_FLAG_ALL))
+        goto out;
+    error = -LINUX_EPERM;
+    if (!task_ns_capable(caller, NULL, CAP_SYS_NICE) &&
+        ((caller->euid != task->uid && caller->euid != task->euid) ||
+         (nice < task->priority && (uint64_t)(20 - nice) > sched_task_limits(task)->nice.rlim_cur) ||
+         (task->sched_reset_on_fork && !reset)))
+        goto out;
+    if (!((caller->user_ns == task->user_ns) &&
+          !(task->cap_permitted & ~caller->cap_permitted)) &&
+        !task_ns_capable(caller, task->user_ns, CAP_SYS_NICE))
+        goto out;
+    error = -LINUX_EOPNOTSUPP;
+    if (attr->sched_flags & SCHED_FLAG_UTIL_CLAMP) goto out;
+
+    if (keep_params) policy = task->sched_policy;
+    uint64_t slice = legacy || keep_params ? task->fair.slice_ns : attr->sched_runtime;
+    if (slice && slice < 100000) slice = 100000;
+    if (slice > 100000000) slice = 100000000;
+    bool reschedule = nice != task->priority || policy != task->sched_policy ||
+        slice != task->fair.slice_ns;
+    if (nice != task->priority || slice != task->fair.slice_ns) {
+        uint64_t now = fair_now();
+        for (uint32_t cpu = 0; cpu < SMP_MAX_CPUS; ++cpu) fair_account_cpu(cpu, now);
+        bool slice_changed = slice != task->fair.slice_ns;
+        task->fair.slice_ns = (uint32_t)slice;
+        task->priority = nice;
+        if (task->fair.initialized) {
+            fair_reweight_task(task);
+            if (slice_changed && task->fair.queued) {
+                task->fair.deadline = task->fair.vruntime + eevdf_slice(&task->fair);
+                eevdf_refresh(&task->fair);
+            }
+        }
+    }
+    task->sched_policy = policy;
+    task->sched_reset_on_fork = reset;
+    if (reschedule) sched_request_reschedule_all_online();
+    error = 0;
+out:
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    return error;
 }
 
 /**

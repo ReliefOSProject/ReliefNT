@@ -86,7 +86,7 @@ void sched_mark_ready(uint32_t pid)
     /* A newly runnable task must be considered for scheduling on the next
      * return-to-user boundary; the syscall fast-path skips the scheduler round
      * only while this is clear (plus the per-tick re-evaluation below). */
-    sched_request_reschedule_all_online();
+    sched_request_reschedule_for_wake(task);
     kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
 }
 

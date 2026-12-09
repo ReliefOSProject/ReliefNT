@@ -1057,6 +1057,7 @@ static void proc_task_stat(struct task *task, struct text_stream *s, bool proces
     values[32] = task->blocked_signals & 0x7fffffff;
     values[38] = task->parent_exit_signal;
     values[39] = task->last_cpu;
+    values[41] = task->sched_policy;
     values[47] = mm->program_break_base;
     values[48] = mm->arg_start;
     values[49] = mm->arg_end;

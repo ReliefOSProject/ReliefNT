@@ -12,7 +12,7 @@ def main():
     temporary = Path(os.environ.get("TMPDIR", ROOT / "out/tmp"))
     temporary.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="sched-wakeup-", dir=temporary) as directory:
-        for name in ("sched_wakeup", "smp_reschedule", "sched_clock", "sched_deadline"):
+        for name in ("sched_wakeup", "smp_reschedule", "sched_clock", "sched_deadline", "sched_policy"):
             binary = Path(directory) / name
             sources = [f"tools/tests/{name}_test.c"]
             if name == "sched_deadline":

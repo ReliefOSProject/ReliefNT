@@ -14,6 +14,7 @@ struct eevdf_entity {
     uint64_t remainder, runtime;
     uint32_t weight, cpu;
     bool initialized, queued, delayed, is_group;
+    uint32_t slice_ns; /* Zero uses the scheduler's default request size. */
 };
 struct eevdf_queue {
     struct eevdf_entity *head;
@@ -61,7 +62,10 @@ static inline uint32_t eevdf_weight(int nice)
     return weights[nice + 20];
 }
 static inline int64_t eevdf_slice(const struct eevdf_entity *e)
-{ return (int64_t)(EEVDF_SLICE_US * 1024 / e->weight); }
+{
+    uint64_t ns = e->slice_ns ? e->slice_ns : EEVDF_SLICE_US * 1000;
+    return (int64_t)(ns * 1024 / (1000ULL * e->weight));
+}
 
 static inline int64_t eevdf_average(struct eevdf_queue *q, uint64_t *load)
 {

@@ -461,6 +461,23 @@ rseq
 注册保留用户提供的临界区指针及 flags。glibc 可直接读取其 TLS rseq 区域以
 实现 ``sched_getcpu``，并可按其自身配置关闭 rseq 使用。
 
+公平调度策略
+------------
+
+``SCHED_OTHER`` 与 ``SCHED_BATCH`` 使用 EEVDF 公平调度及 Linux nice 权重。
+``SCHED_BATCH`` 的唤醒通知只触发空闲 CPU 或仍保留该线程执行帧的 CPU。
+``sched_setscheduler``、``sched_setparam``、``sched_setattr`` 及对应查询接口
+维护每线程策略，公平策略的实时优先级必须为零。
+``sched_attr.sched_runtime`` 可指定 0.1 至 100 ms 的公平时间片，零值使用默认值。
+旧版设置接口保留已有 nice 和自定义时间片，``/proc/PID/stat`` 报告实际策略。
+
+``SCHED_RESET_ON_FORK`` 沿查询接口报告，fork 后子线程清除该标志。
+启用时，子线程的负 nice 值重置为零，自定义公平时间片恢复默认值。
+调整负 nice 和清除重置标志遵守 ``RLIMIT_NICE``、属主和 ``CAP_SYS_NICE``
+规则。``sched_setattr`` 支持版本化结构大小、零扩展、``KEEP_POLICY`` 和
+``KEEP_PARAMS``，``sched_getattr`` 只写双方支持的前缀并报告其大小。
+``tools/tests/sched_policy_runtime_probe.c`` 提供原生 ABI 回归探针。
+
 PI futex
 --------
 
@@ -474,7 +491,7 @@ CLOCK_MONOTONIC，可通过 ``FUTEX_CLOCK_REALTIME`` 选择实时钟。
 PI 等待被信号打断后按 Linux 规则重启，包括未设置 ``SA_RESTART`` 的处理器。
 已完成的锁所有权交接先结束该次等待，再交付待处理信号。
 
-当前调度器仅接纳 SCHED_OTHER，PI 队列按相同有效优先级的 FIFO 顺序交接。
+公平策略的 PI 队列按相同有效优先级的 FIFO 顺序交接。
 SCHED_FIFO、SCHED_RR 的实时调度与优先级提升仍需对应调度策略支持。
 ``FUTEX_WAIT_REQUEUE_PI`` 和 ``FUTEX_CMP_REQUEUE_PI`` 尚未实现，返回 ENOSYS。
 
