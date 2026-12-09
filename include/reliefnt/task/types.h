@@ -656,6 +656,11 @@ struct task {
     uint32_t socket_receive_flags, socket_receive_path_length;
     uint64_t socket_receive_name;
     unsigned char socket_receive_path[111];
+    struct {
+        uint64_t name_length_pointer;
+        uint32_t peek_cursor, peek_offset;
+        bool active, complete;
+    } tcp_receive;
     struct task_file *syscall_file;
     /* Owned inode/read-deny lease across finit_module snapshot I/O retries. */
     struct storage_inode_ref *module_file_inode;

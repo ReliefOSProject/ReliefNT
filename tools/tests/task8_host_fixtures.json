@@ -3953,6 +3953,8 @@
         "tools/tests/task8_host_stubs/inet_available_unreached.c",
         "tools/tests/task8_host_stubs/device_page_unreached.c",
         "kernel/sched/user_namespace.c",
+        "net/namespace/namespace.c",
+        "net/ipv6/state.c",
         "-o",
         "{tmp}/fix1-inet-from-empty"
       ]
@@ -4039,6 +4041,8 @@
         "tools/tests/task8_host_stubs/inet_available_unreached.c",
         "tools/tests/task8_host_stubs/device_page_unreached.c",
         "kernel/sched/user_namespace.c",
+        "net/namespace/namespace.c",
+        "net/ipv6/state.c",
         "-o",
         "{tmp}/fix1-inet-from-short"
       ]
@@ -4125,6 +4129,8 @@
         "tools/tests/task8_host_stubs/inet_available_unreached.c",
         "tools/tests/task8_host_stubs/device_page_unreached.c",
         "kernel/sched/user_namespace.c",
+        "net/namespace/namespace.c",
+        "net/ipv6/state.c",
         "-o",
         "{tmp}/fix1-inet-msg-empty"
       ]
@@ -4211,6 +4217,8 @@
         "tools/tests/task8_host_stubs/inet_available_unreached.c",
         "tools/tests/task8_host_stubs/device_page_unreached.c",
         "kernel/sched/user_namespace.c",
+        "net/namespace/namespace.c",
+        "net/ipv6/state.c",
         "-o",
         "{tmp}/fix1-inet-msg-short"
       ]
@@ -4464,6 +4472,8 @@
         "tools/tests/task8_host_stubs/inet_available_unreached.c",
         "tools/tests/task8_host_stubs/device_page_unreached.c",
         "kernel/sched/user_namespace.c",
+        "net/namespace/namespace.c",
+        "net/ipv6/state.c",
         "-o",
         "{tmp}/fix1-inet-from-zero"
       ]
@@ -4550,6 +4560,8 @@
         "tools/tests/task8_host_stubs/inet_available_unreached.c",
         "tools/tests/task8_host_stubs/device_page_unreached.c",
         "kernel/sched/user_namespace.c",
+        "net/namespace/namespace.c",
+        "net/ipv6/state.c",
         "-o",
         "{tmp}/fix1-inet-msg-zero"
       ]
@@ -4581,6 +4593,7 @@
         "net/namespace/namespace.c",
         "net/ipv6/state.c",
         "tools/tests/task8_host_stubs/fix1-tcp-front-unreached.c",
+        "tools/tests/task8_host_stubs/no_prlimit_identity.c",
         "kernel/sched/user_namespace.c",
         "-o",
         "{tmp}/fix1-inet-tcp-probe"
@@ -4646,6 +4659,7 @@
         "tools/tests/task8_host_stubs/packet-user-candidate-1-packet-user-candidate-1.stub.c",
         "tools/tests/task8_host_stubs/no_prlimit_identity.c",
         "tools/tests/task8_host_stubs/packet_tcp_unreached.c",
+        "tools/tests/task8_host_stubs/inet_available_unreached.c",
         "tools/tests/task8_host_stubs/fix1-packet-front-unreached.c",
         "kernel/sched/user_namespace.c",
         "net/namespace/namespace.c",
@@ -5017,13 +5031,18 @@
         "-Iinclude/uapi",
         "tools/tests/task8_socket_noswap_aperture_test.c",
         "fs/vfs/mount_tree.c",
+        "fs/vfs/lookup_cache.c",
         "fs/vfs/path.c",
         "fs/vfs/file.c",
         "fs/vfs/open.c",
         "fs/vfs/initial.c",
         "kernel/syscall/ipc/unix_name.c",
         "kernel/syscall/fs/lookup_state.c",
-        "tools/tests/task8_host_stubs/socket-send-receive-integration-candidate-2-socket_dispatch_stubs.c",
+        "net/namespace/namespace.c",
+        "net/ipv6/state.c",
+        "tools/tests/task8_host_stubs/socket-receive-collector-green-2-socket_dispatch_stubs.c",
+        "tools/tests/task8_host_stubs/inet_available_unreached.c",
+        "tools/tests/task8_host_stubs/no_prlimit_identity.c",
         "kernel/sched/user_namespace.c",
         "-o",
         "{tmp}/fix1-unix-aperture-noswap"

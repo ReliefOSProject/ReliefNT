@@ -536,6 +536,7 @@ void task_release_syscall_file(struct task *task)
 #ifdef CONFIG_SWAP
     task_socket_stage_cancel(task);
 #endif
+    if (task->tcp_receive.active) task_socket_cancel_receive(task);
     task_transfer_cancel(task);
     task_lookup_scope_cancel(task);
     module_file_cancel(task);

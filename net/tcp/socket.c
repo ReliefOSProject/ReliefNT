@@ -1060,6 +1060,47 @@ int net_socket_send(struct reliefos_net_socket_io *request, uint32_t owner_pid)
     return 0;
 }
 
+/** @brief Transfer bytes from the receive ring and update TCP flow control.
+ * @param socket Borrowed endpoint under execution ownership.
+ * @param buffer Writable destination, or NULL for MSG_TRUNC.
+ * @param length Available byte count.
+ * @param offset Offset into queued data. @param peek Preserve queued bytes.
+ */
+static void tcp_copy_receive(struct net_socket *socket, void *buffer, uint32_t length,
+                             uint32_t offset, bool peek)
+{
+    if (!length) return;
+    if (buffer) {
+        uint32_t start = (socket->rx_head + offset) % NET_SOCKET_RX_CAP;
+        uint32_t first = NET_SOCKET_RX_CAP - start;
+        if (first > length) first = length;
+        net_memcpy(buffer, socket->rx + start, first);
+        net_memcpy((uint8_t *)buffer + first, socket->rx, length - first);
+    }
+    if (peek) return;
+    socket->rx_head = (socket->rx_head + length) % NET_SOCKET_RX_CAP;
+    socket->rx_len -= length;
+    uint32_t remaining = net_socket_receive_window(socket);
+    uint32_t window = net_socket_select_window(socket);
+    /* Reopen a zero window or advertise a significant increase. */
+    if (socket->state == RELIEFOS_NET_TCP_ESTABLISHED && !socket->fin_received &&
+        window > remaining && window >= 2u * remaining)
+        (void)net_send_tcp_socket(socket, socket->local_seq, socket->remote_seq,
+                                  TCP_FLAG_ACK, NULL, 0);
+}
+
+/** @copydoc net_socket_copy_receive */
+int net_socket_copy_receive(int32_t handle, void *buffer, uint32_t length,
+                            uint32_t offset, bool peek)
+{
+    struct net_socket *socket = net_socket_find(handle, 0, 1);
+    if (!socket) return -LINUX_EBADF;
+    if ((!peek && offset) || offset > socket->rx_len ||
+        length > socket->rx_len - offset) return -LINUX_EINVAL;
+    tcp_copy_receive(socket, buffer, length, offset, peek);
+    return (int)length;
+}
+
 /**
  * @brief Copy queued TCP bytes with optional consumption, or report EOF/status.
  * @param request Socket, destination buffer, requested length, and output status.
@@ -1073,7 +1114,6 @@ static int net_socket_receive(struct reliefos_net_socket_io *request, uint32_t o
                                bool consume)
 {
     struct net_socket *socket;
-    uint8_t *dst;
     uint32_t timeout_ms;
     uint64_t start;
     uint32_t spins = 0;
@@ -1099,7 +1139,6 @@ static int net_socket_receive(struct reliefos_net_socket_io *request, uint32_t o
                               : RELIEFOS_NET_STATUS_SOCKET_NOT_CONNECTED;
         return 0;
     }
-    dst = (uint8_t *)request->buffer;
     timeout_ms = net_socket_clamp_timeout(request->timeout_ms);
     start = time_uptime_ms();
     while (socket->rx_len == 0 && !socket->fin_received &&
@@ -1113,24 +1152,7 @@ static int net_socket_receive(struct reliefos_net_socket_io *request, uint32_t o
         if (copy_len > socket->rx_len) {
             copy_len = socket->rx_len;
         }
-        if (copy_len) {
-            uint32_t first = NET_SOCKET_RX_CAP - socket->rx_head;
-            if (first > copy_len) first = copy_len;
-            net_memcpy(dst, socket->rx + socket->rx_head, first);
-            net_memcpy(dst + first, socket->rx, copy_len - first);
-            if (consume) {
-                socket->rx_head = (socket->rx_head + copy_len) % NET_SOCKET_RX_CAP;
-                socket->rx_len -= copy_len;
-                uint32_t remaining = net_socket_receive_window(socket);
-                uint32_t window = net_socket_select_window(socket);
-                /* Linux tcp_cleanup_rbuf() sends a window update after a
-                 * significant increase, including reopening a zero window. */
-                if (!socket->fin_received && window > remaining && window >= 2u * remaining) {
-                    (void)net_send_tcp_socket(socket, socket->local_seq,
-                                          socket->remote_seq, TCP_FLAG_ACK, 0, 0);
-                }
-            }
-        }
+        tcp_copy_receive(socket, request->buffer, copy_len, 0, !consume);
         request->transferred = copy_len;
         request->status = RELIEFOS_NET_STATUS_OK;
         return 0;
@@ -1366,6 +1388,24 @@ int net_socket_available(int32_t handle)
 {
     struct net_socket *s = net_socket_find(handle, 0, 1);
     return s ? (int)s->rx_len : -LINUX_EBADF;
+}
+
+/** @copydoc net_socket_read_view */
+int net_socket_read_view(int32_t handle, struct net_tcp_read_view *view)
+{
+    net_poll_packets();
+    const struct net_socket *socket = net_socket_find(handle, 0, 1);
+    if (!socket) return -LINUX_EBADF;
+    if (socket->state == NET_TCP_LISTEN) return -LINUX_ENOTCONN;
+    bool closed = socket->state == RELIEFOS_NET_TCP_CLOSED;
+    if (closed && !socket->remote_port && !socket->error) return -LINUX_ENOTCONN;
+    *view = (struct net_tcp_read_view){
+        .queued = socket->rx_len,
+        .cursor = socket->rx_bytes - socket->rx_len,
+        .error = socket->error,
+        .eof = closed || socket->fin_received || socket->shutdown_read,
+    };
+    return 0;
 }
 
 /** @brief Start an IPv4 TCP connection through the endpoint's creation network.
@@ -1796,7 +1836,12 @@ int net_socket_shutdown_fd(int32_t handle, int how)
     if (how < 0 || how > 2) return -LINUX_EINVAL;
     if (s->state != RELIEFOS_NET_TCP_ESTABLISHED && s->state != RELIEFOS_NET_TCP_TIME_WAIT)
         return -LINUX_ENOTCONN;
-    if (how != 1) { s->shutdown_read = true; s->rx_len = 0; }
+    if (how != 1) {
+        s->shutdown_read = true;
+        s->rx_len = 0;
+        (void)kernel_wait_queue_wake_all(&s->wait_read);
+        kernel_poll_readiness_notify();
+    }
     if (how != 0 && !s->shutdown_write) {
         s->shutdown_write = true;
         s->fin_pending = true;
@@ -1912,12 +1957,8 @@ int net_socket_wait_writable(int32_t handle)
     return 1;
 }
 
-/**
- * @brief Park a blocking stream reader until data, EOF, or an error is available.
- * @param handle Internal socket handle.
- * @return One while parked, zero when it should retry, or a negative errno.
- */
-int net_socket_wait_readable(int32_t handle)
+/** @copydoc net_socket_wait_receive */
+int net_socket_wait_receive(int32_t handle, uint32_t cursor, uint32_t offset)
 {
     struct task *task = sched_current_task();
     struct net_socket *socket;
@@ -1930,7 +1971,9 @@ int net_socket_wait_readable(int32_t handle)
     net_poll_packets();
     socket = net_socket_find(handle, 0, 1);
     if (!socket) return -LINUX_EBADF;
-    if ((socket->state == NET_TCP_LISTEN && tcp_pending(socket, true)) || socket->rx_len || socket->fin_received ||
+    if ((socket->state == NET_TCP_LISTEN && tcp_pending(socket, true)) ||
+        socket->rx_len > offset || (offset && cursor != socket->rx_bytes - socket->rx_len) ||
+        socket->error || socket->fin_received || socket->shutdown_read ||
         socket->state == RELIEFOS_NET_TCP_CLOSED) return 0;
 
     now = time_ticks();
@@ -1948,6 +1991,12 @@ int net_socket_wait_readable(int32_t handle)
     /* RX is poll-driven on this NIC, so one-tick polling complements the queue. */
     sched_sleep_current_until(wake_tick);
     return 1;
+}
+
+/** @copydoc net_socket_wait_readable */
+int net_socket_wait_readable(int32_t handle)
+{
+    return net_socket_wait_receive(handle, 0, 0);
 }
 
 /**

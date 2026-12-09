@@ -140,10 +140,12 @@ ppoll 与信号掩码
 
 TCP 的 ``recvfrom/recvmsg`` 支持 ``MSG_PEEK``：重复预读保留相同的未读字节，
 不前移接收游标，也不为尚未消费的数据重新通告接收窗口。``MSG_DONTWAIT``
-只影响当前调用，不修改共享 OFD 的 ``O_NONBLOCK``。无数据时返回 ``EAGAIN``，
-有序关闭且队列排空时返回零。未实现的 TCP 接收标志，包括 ``MSG_WAITALL``、
-``MSG_OOB`` 与 ``MSG_TRUNC``，明确返回 ``EOPNOTSUPP``；不能静默消耗数据
-或把短读冒充所请求的完整语义。UDP、packet 和 UNIX 的标志支持由各协议处理。
+只影响当前调用。非阻塞接收在队列为空时返回 ``EAGAIN``，有序关闭且队列排空时返回零。
+``MSG_WAITALL`` 支持标量与向量接收，等待请求的全部字节。非阻塞接收、对端关闭、
+超时或信号中断可返回已传输的字节数。与 ``MSG_PEEK`` 组合时保留接收队列。
+与 ``MSG_TRUNC`` 组合时计算传输的字节数并跳过缓冲区写入。
+TCP 对 ``MSG_OOB`` 以及单独使用的 ``MSG_TRUNC`` 返回 ``EOPNOTSUPP``。
+UDP、packet 和 UNIX 的标志支持由各协议处理。
 标志定义参见 `POSIX socket 头文件 <https://pubs.opengroup.org/onlinepubs/9799919799.2024edition/basedefs/sys_socket.h.html>`_。
 
 ``AF_UNIX`` 和 ``AF_NETLINK`` 的 ``SOL_SOCKET/SO_REUSEADDR`` 使用原生 32 位

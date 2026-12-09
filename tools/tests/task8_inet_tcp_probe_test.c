@@ -13,6 +13,18 @@ static uintptr_t blocked_byte;
 static struct task_file tcp_file;
 struct task_file *task_file_for_io(struct task *task,int fd)
 { assert(task==&current_task && fd==3);return &tcp_file; }
+int user_copy_from_task(struct task *task, void *out, uint64_t address, uint64_t length)
+{
+    assert(task == &current_task && user_range_ok(address, length));
+    memcpy(out, (const void *)(uintptr_t)address, length);
+    return 0;
+}
+int user_copy_to_task(struct task *task, uint64_t address, const void *bytes, uint64_t length)
+{
+    assert(task == &current_task && user_range_writable(address, length));
+    memcpy((void *)(uintptr_t)address, bytes, length);
+    return 0;
+}
 int swap_prepare_user_range(struct task *task,uint64_t address,uint64_t length,bool writing)
 {
     assert(task==&current_task);
@@ -128,7 +140,7 @@ int main(void)
 {
     current_task.kind=TASK_KIND_USER;current_task.pid=7;
     test_tcp_fd_creation_rollback();
-    struct net_socket *socket=net_socket_alloc(NULL, 7,1000);assert(socket);
+    struct net_socket *socket=net_socket_alloc(NULL, 7,1000,true);assert(socket);
     socket->state=RELIEFOS_NET_TCP_ESTABLISHED;
     struct task_file *file=&tcp_file;
     *file=(struct task_file){.flags=TASK_FILE_FLAG_SOCKET|TASK_FILE_FLAG_SOCKET_INET|RELIEFOS_O_NONBLOCK,
@@ -162,6 +174,27 @@ int main(void)
     socket->fin_received=true;blocked_byte=(uintptr_t)out;
     assert(!syscall_socket_dispatch(__NR_recvfrom,3,(uintptr_t)out,sizeof(out),0,0,0));
     current_task.socket_receive_file=NULL;
+    socket->fin_received = false;
+    socket->rx_head = 0;
+    socket->rx_len = socket->rx_bytes = 3;
+    memcpy(socket->rx, "abc", 3);
+    file->flags &= ~RELIEFOS_O_NONBLOCK;
+    blocked_byte = 0;
+    assert(syscall_socket_dispatch(__NR_recvfrom, 3, (uintptr_t)out, 6, MSG_WAITALL, 0, 0) == KERNEL_SYSCALL_BLOCKED);
+    assert(current_task.socket_receive_done == 3 && !memcmp(out, "abc", 3) && !socket->rx_len);
+    socket->rx_len = 3;
+    socket->rx_bytes += 3;
+    memcpy(socket->rx + socket->rx_head, "def", 3);
+    blocked_byte = (uintptr_t)out + 3;
+    assert(syscall_socket_dispatch(__NR_recvfrom, 3, (uintptr_t)out, 6, MSG_WAITALL, 0, 0) == KERNEL_SYSCALL_SWAP_CONTENDED);
+    assert(current_task.socket_receive_done == 3 && socket->rx_len == 3);
+    blocked_byte = 0;
+    socklen_t peer_length = 16;
+    char peer[16];
+    assert(syscall_socket_dispatch(__NR_recvfrom, 3, (uintptr_t)out, 6, MSG_WAITALL,
+                                  (uintptr_t)peer, (uintptr_t)&peer_length) == 6);
+    assert(!current_task.socket_receive_done && !socket->rx_len && !memcmp(out, "abcdef", 6));
+    assert(peer_length == 0);
     net_socket_clear(socket);assert(!buffers);
     puts("PASS real TCP peek readiness, EOF, short prefix and error consumption");return 0;
 }

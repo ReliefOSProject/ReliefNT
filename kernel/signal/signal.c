@@ -329,11 +329,7 @@ static int signal_setup_frame(struct task *task, int sig,
             restart = true;
         uint64_t received = task->socket_receive_done;
         bool batch = task->mmsg.active;
-#ifdef CONFIG_SWAP
-        int socket_output_error=batch?0:task_socket_signal_finish(task);
-#else
-        int socket_output_error=0;
-#endif
+        int socket_output_error = batch ? 0 : task_socket_signal_finish(task);
         int64_t batch_result = batch ? task_socket_mmsg_interrupt(task, received) : 0;
         received = task_socket_cancel_receive(task);
         if (task->regular_io.active) {

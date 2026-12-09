@@ -394,7 +394,7 @@ bool task_socket_stage_receive_accepted(const struct task *task);
 bool task_socket_batch_accepted(struct task *task);
 /** @brief Prepare bounded interrupted-receive metadata before signal dequeue. */
 int task_socket_signal_prepare(struct task *task);
-/** @brief Publish interrupted non-batch UNIX receive metadata once. */
+/** @brief Publish interrupted non-batch receive metadata once. */
 int task_socket_signal_finish(struct task *task);
 /** @brief Prepare bounded interrupted batch length/timeout output. */
 int task_socket_batch_signal_prepare(struct task *task);

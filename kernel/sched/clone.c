@@ -442,6 +442,7 @@ int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flag
     child->socket_receive_name_capacity = 0;
     child->socket_receive_flags = child->socket_receive_path_length = 0;
     child->socket_receive_name = 0;
+    __builtin_memset(&child->tcp_receive, 0, sizeof(child->tcp_receive));
     child->mmsg = (struct task_mmsg_state){0};
     child->sysv_msg = (struct task_sysv_msg_state){0};
     child->sysv_sem = (struct task_sysv_sem_state){0};
