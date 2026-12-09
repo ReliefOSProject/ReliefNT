@@ -513,6 +513,12 @@ static int signal_deliver_pending_locked(struct task *task, struct trap_frame *f
         task->state == TASK_EXITED) {
         return 0;
     }
+    if (sched_task_pending(task) & (1ULL << (LINUX_SIGKILL - 1))) {
+        if (kernel_signal_dequeue(task, 1ULL << (LINUX_SIGKILL - 1), &info))
+            signal_default_action(task, LINUX_SIGKILL, NULL, NULL);
+        return 0;
+    }
+    if (task->ptrace_stopped) return 0;
     if (sched_vfork_waiting(task)) {
         int fatal = kernel_signal_fatal_pending(task);
         if (fatal) signal_default_action(task, fatal, NULL, NULL);
@@ -608,7 +614,9 @@ int kernel_signal_deliver_pending_outer(struct task *task, struct trap_frame *fr
 {
     if (!kernel_execution_is_outermost()) return -EDEADLK;
 #ifdef CONFIG_SWAP
-    if (task && (sched_exec_staged(task) || task_socket_stage_receive_accepted(task) ||
+    if (task && !task->ptrace_stopped &&
+        !(sched_task_pending(task) & (1ULL << (LINUX_SIGKILL - 1))) &&
+        (sched_exec_staged(task) || task_socket_stage_receive_accepted(task) ||
                  task_socket_batch_accepted(task) ||
                  (task->restart_syscall && task->sysv_msg.completed))) {
         /* A committed exec cannot return to the old handler image; an

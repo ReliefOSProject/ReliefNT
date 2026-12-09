@@ -263,6 +263,7 @@ static bool syscall_try_shared(struct trap_frame *frame, struct task **resume)
     struct task *task = sched_current_task();
     if (!task || task->kind != TASK_KIND_USER || task->state != TASK_RUNNING ||
         task->running_cpu != smp_current_cpu() || task->shared_mm ||
+        task->ptrace_syscall || (sched_task_pending(task) & (1ULL << (LINUX_SIGKILL - 1))) ||
         (task->flags & TASK_FLAG_PENDING_LOAD) || task->syscall_file || task->syscall_pty.used ||
         task->restart_syscall || task->fifo_open_file || task->waiting_queue ||
         task->sysv_sem.ops || task->sysv_msg.queue || syscall_trace_task(task)) goto out;
@@ -610,6 +611,9 @@ struct task *syscall_dispatch_frame(struct trap_frame *frame)
     if (syscall_try_shared(frame, &resume)) return resume;
     /* Several storage and GUI services still own global scratch buffers. */
     kernel_execution_lock_scoped_irqsave(&lock_flags, lock_profile_syscall_scope(frame->rax));
+    struct task *calling_task = sched_current_task();
+    if (calling_task && (calling_task->state == TASK_EXITED || calling_task->ptrace_stopped ||
+        (sched_task_pending(calling_task) & (1ULL << (LINUX_SIGKILL - 1))))) goto unlock;
 #ifdef CONFIG_SWAP
     /* A committed exec belongs to the scheduler; an old image cannot resume. */
     struct task *committed_task = sched_current_task();
@@ -620,7 +624,6 @@ struct task *syscall_dispatch_frame(struct trap_frame *frame)
     }
 #endif
     input_process_pending();
-    struct task *calling_task = sched_current_task();
     if (calling_task && calling_task->state == TASK_EXITED) goto unlock;
 #ifdef CONFIG_SECCOMP_FILTER
     if (seccomp_active(calling_task) && !seccomp_admit_syscall(calling_task, frame)) {

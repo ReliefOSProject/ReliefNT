@@ -12,6 +12,7 @@ extern void memory_headroom_cancel(struct task *) __attribute__((weak));
 #include <reliefnt/lock_profile.h>
 #include <reliefnt/seccomp.h>
 #include <reliefnt/userland.h>
+#include <linux/ptrace.h>
 #include <linux/signal.h>
 
 /** @brief Invalidate OOM holder snapshots after final task resource release.
@@ -800,41 +801,62 @@ static void sched_reparent_on_exit_locked(const struct task *exiting)
     }
 }
 
-/** @brief Release every ptrace relationship owned by a task group leaving the system.
- * Caller holds scheduler_lock. A tracee stopped solely for ptrace is made
- * runnable again, while exited tasks remain untouched.
- */
-static void sched_ptrace_tracer_exit_locked(uint32_t tracer_tgid)
+/** @copydoc sched_ptrace_unlink_locked */
+void sched_ptrace_unlink_locked(struct task *tracee)
 {
-    bool wake = false;
-    for (uint32_t i = 0; i < task_count; ++i) {
-        struct task *tracee = tasks[i];
-        if (!tracee || tracee->ptrace_tracer_pid != tracer_tgid) continue;
-        bool ptrace_stopped = tracee->state == TASK_STOPPED &&
-            tracee->child_event == TASK_CHILD_EVENT_STOPPED;
-        tracee->ptrace_tracer_pid = 0;
-        tracee->ptrace_options = 0;
-        tracee->ptrace_event = 0;
-        tracee->ptrace_event_message = 0;
-        tracee->ptrace_vfork_done_pid = 0;
-        tracee->ptrace_wait_syscall_exit = false;
-        tracee->ptrace_seized = false;
-        tracee->ptrace_syscall = false;
-        tracee->ptrace_stop_syscall = false;
-        tracee->ptrace_entry_resume = false;
-        tracee->ptrace_stop_syscall_entry = false;
-        tracee->ptrace_single_step = false;
-        tracee->frame.rflags &= ~(1ULL << 8);
-        if (tracee->state == TASK_EXITED && (tracee->flags & TASK_FLAG_RESOURCES_RELEASED))
-            sched_notify_parent_exit_locked(tracee);
-        if (!ptrace_stopped) continue;
+    bool resume = tracee->ptrace_stopped && tracee->state == TASK_STOPPED;
+    tracee->ptrace_tracer_pid = 0;
+    tracee->ptrace_options = 0;
+    tracee->ptrace_event = 0;
+    tracee->ptrace_event_message = 0;
+    tracee->ptrace_vfork_done_pid = 0;
+    tracee->ptrace_wait_syscall_exit = false;
+    tracee->ptrace_seized = false;
+    tracee->ptrace_stopped = false;
+    tracee->ptrace_syscall = false;
+    tracee->ptrace_stop_syscall = false;
+    tracee->ptrace_entry_resume = false;
+    if (tracee->ptrace_stop_syscall_entry) tracee->frame.rax = tracee->ptrace_orig_rax;
+    tracee->ptrace_stop_syscall_entry = false;
+    if (tracee->ptrace_single_step || resume) tracee->frame.rflags &= ~(1ULL << 8);
+    tracee->ptrace_single_step = false;
+    __builtin_memset(tracee->ptrace_debug_address, 0, sizeof(tracee->ptrace_debug_address));
+    tracee->ptrace_dr6 = tracee->ptrace_dr7 = 0;
+    if (resume) {
         tracee->child_event = TASK_CHILD_EVENT_NONE;
         tracee->stop_signal = 0;
         tracee->wake_tick = 0;
         tracee->state = tracee->vfork_child ? TASK_BLOCKED : TASK_READY;
-        wake = true;
+        sched_request_reschedule_for_wake(tracee);
     }
-    if (wake) sched_request_reschedule_all_online();
+    if (tracee->state == TASK_EXITED && (tracee->flags & TASK_FLAG_RESOURCES_RELEASED))
+        sched_notify_parent_exit_locked(tracee);
+}
+
+/** @brief Remove a departing tracer thread's relationships and queue EXITKILL.
+ * @param tracer_pid Internal TID of the exiting tracer under scheduler_lock.
+ * SIGKILL is allocation-free. Queue it with the relationship still pinned;
+ * the next scheduler boundary performs group exit outside scheduler_lock.
+ */
+static void sched_ptrace_tracer_exit_locked(uint32_t tracer_pid)
+{
+    for (uint32_t i = 0; i < task_count; ++i) {
+        struct task *tracee = tasks[i];
+        if (!tracee || tracee->ptrace_tracer_pid != tracer_pid) continue;
+        bool kill = tracee->state != TASK_EXITED && sched_task_tgid(tracee) != 1 &&
+            (tracee->ptrace_options & LINUX_PTRACE_O_EXITKILL);
+        if (kill) (void)kernel_signal_enqueue(tracee, true, LINUX_SIGKILL, NULL);
+        sched_ptrace_unlink_locked(tracee);
+        if (!kill) continue;
+        /* A blocked tracee, including a vfork parent, must reach delivery. */
+        if (tracee->state == TASK_STOPPED || tracee->state == TASK_BLOCKED) {
+            tracee->child_event = TASK_CHILD_EVENT_NONE;
+            tracee->stop_signal = 0;
+            tracee->wake_tick = 0;
+            tracee->state = TASK_READY;
+        }
+        sched_request_reschedule_all_online();
+    }
 }
 
 /**
@@ -885,8 +907,7 @@ void sched_exit(uint32_t pid, uint64_t code)
         shutdown_namespace = pid_namespace_get(exiting->pid_ns);
     if (exit_event) {
         sched_reparent_on_exit_locked(exiting);
-        if (!thread_group_pending(sched_task_tgid(exiting), exiting))
-            sched_ptrace_tracer_exit_locked(sched_task_tgid(exiting));
+        sched_ptrace_tracer_exit_locked(exiting->pid);
     }
     if (exiting) {
         /* Detach a dying parent before its task slot can be reused. */

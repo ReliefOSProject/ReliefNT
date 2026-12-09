@@ -1,5 +1,6 @@
 #include <reliefnt/export.h>
 #include <reliefnt/pid_namespace.h>
+#include <linux/ptrace.h>
 #include "internal.h"
 
 
@@ -94,7 +95,9 @@ void sched_notify_parent_exit_locked(struct task *task)
     if (task->ptrace_tracer_pid) {
         if (!task->ptrace_exit_notified) {
             task->ptrace_exit_notified = true;
-            sched_notify_child_locked(task, task->ptrace_tracer_pid, LINUX_SIGCHLD);
+            const struct task *tracer = sched_find(task->ptrace_tracer_pid);
+            if (tracer)
+                sched_notify_child_locked(task, sched_task_tgid(tracer), LINUX_SIGCHLD);
         }
     } else if (leader && !task->parent_exit_notified) {
         task->parent_exit_notified = 1;
@@ -204,6 +207,10 @@ void sched_signal_job_control(uint32_t tgid, int signal_number)
         uint64_t discard = signal_number == 18 ? stopped : 1ULL << 17;
         kernel_signal_flush(task, false, discard);
         kernel_signal_flush(task, true, discard);
+        if (task->ptrace_stopped) {
+            kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+            continue;
+        }
         if (signal_number == 18) {
             if (task->state != TASK_STOPPED) {
                 kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
@@ -223,6 +230,14 @@ void sched_signal_job_control(uint32_t tgid, int signal_number)
             task->state = TASK_STOPPED;
             task->stop_signal = (uint32_t)signal_number;
             task->child_event = TASK_CHILD_EVENT_STOPPED;
+            if (task->ptrace_tracer_pid) {
+                task->ptrace_stopped = true;
+                task->ptrace_stop_syscall = false;
+                task->ptrace_event = task->ptrace_seized ? LINUX_PTRACE_EVENT_STOP : 0;
+                task->ptrace_event_message = 0;
+                task->ptrace_trap_code = LINUX_SI_KERNEL;
+                sched_request_reschedule_all_online();
+            }
         }
         task->wake_tick = 0;
         kernel_spin_unlock_irqrestore(&scheduler_lock, flags);

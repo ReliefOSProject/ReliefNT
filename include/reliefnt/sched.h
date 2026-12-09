@@ -386,6 +386,10 @@ int sched_signal_user_task(uint32_t pid, int signal_number);
 int sched_signal_user_process(uint32_t tgid, int signal_number);
 /** @brief Send to a thread group's shared queue, preserving the supplied siginfo. */
 int sched_signal_user_process_info(uint32_t tgid, int sig, const struct linux_siginfo *info);
+/** @brief Drop a tracing relationship and resume a ptrace-stopped task.
+ * @param tracee Borrowed task under scheduler_lock and execution ownership.
+ */
+void sched_ptrace_unlink_locked(struct task *tracee);
 /** @brief Signal an identity-checked member's group without numeric PID lookup.
  * @param target Borrowed addressed member, which need not be the leader.
  * @param sig Native signal number, or zero for an existence check.

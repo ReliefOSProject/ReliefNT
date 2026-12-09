@@ -566,7 +566,7 @@ struct task {
     bool child_subreaper;
     /* Linux ptrace relationship and resume state, protected by the execution
      * writer and scheduler_lock where task scheduling state is changed. */
-    uint32_t ptrace_tracer_pid;
+    uint32_t ptrace_tracer_pid;  /* Internal TID of the owning tracer thread. */
     uint32_t ptrace_options;
     uint32_t ptrace_event;
     uint64_t ptrace_event_message;
@@ -578,6 +578,7 @@ struct task {
     bool ptrace_wait_syscall_exit;
     bool ptrace_exit_notified;
     bool ptrace_seized;
+    bool ptrace_stopped; /* Persists after wait consumes the stop notification. */
     bool ptrace_syscall;
     bool ptrace_stop_syscall;
     bool ptrace_entry_resume;

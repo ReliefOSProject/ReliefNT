@@ -405,7 +405,7 @@ uint32_t ptrace_fork_locked(struct task *parent, struct task *child,
 uint32_t ptrace_vfork_done_locked(struct task *parent,
                                   struct task *child) __attribute__((weak));
 /** @brief Send the SIGCHLD notification for a published ptrace stop.
- * @param tracer_pid Internal tracer thread-group ID, or zero for no stop.
+ * @param tracer_pid Internal tracer thread ID, or zero for no stop.
  * Caller holds execution ownership without scheduler_lock.
  */
 void ptrace_notify_stop(uint32_t tracer_pid) __attribute__((weak));

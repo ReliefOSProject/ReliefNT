@@ -53,7 +53,7 @@ void sched_wake_fatal(struct task *task)
 {
     uint64_t flags;
     kernel_spin_lock_irqsave(&scheduler_lock, &flags);
-    if (task && !task->vfork_child &&
+    if (task && !task->vfork_child && !task->ptrace_stopped &&
         (task->state == TASK_BLOCKED || task->state == TASK_STOPPED)) {
         task->wake_tick = 0;
         task->state = TASK_READY;
@@ -67,7 +67,7 @@ void sched_mark_ready(uint32_t pid)
     uint64_t flags;
     kernel_spin_lock_irqsave(&scheduler_lock, &flags);
     struct task *task = sched_find(pid);
-    if (!task || task->state == TASK_EXITED || task->vfork_child) {
+    if (!task || task->state == TASK_EXITED || task->ptrace_stopped || task->vfork_child) {
         kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
         return;
     }
@@ -131,7 +131,7 @@ static void sched_wait_info(struct linux_siginfo *info, const struct task *task,
         info->code = 6; /* CLD_CONTINUED */
         info->fields.child.status = 18;
     } else if ((status & 0xff) == 0x7f) {
-        info->code = task->ptrace_tracer_pid ? 4 : 5; /* CLD_TRAPPED / CLD_STOPPED */
+        info->code = task->ptrace_stopped ? 4 : 5; /* CLD_TRAPPED / CLD_STOPPED */
         info->fields.child.status = status >> 8;
     } else if (status & 0x7f) {
         info->code = status & 0x80 ? 3 : 2;
@@ -228,13 +228,16 @@ static int64_t sched_wait_child(uint32_t waiter_pid, int32_t wanted_pid,
             continue;
         }
         if (!pid_namespace_task_nr(task, waiter->pid_ns)) continue;
-        bool traced_child = task->ptrace_tracer_pid == sched_task_tgid(waiter);
+        const struct task *tracer = task->ptrace_tracer_pid ? sched_find(task->ptrace_tracer_pid) : NULL;
+        bool traced_child = tracer && sched_task_tgid(tracer) == sched_task_tgid(waiter) &&
+            (!(options & LINUX_WNOTHREAD) || tracer == waiter);
         bool leader = task->pid == sched_task_tgid(task);
         if (!leader && !traced_child) continue;
         if (task->parent_pid != sched_task_tgid(waiter) && !traced_child && waiter_pid != 0) {
             continue;
         }
-        if ((options & LINUX_WNOTHREAD) && task->pdeath_parent_pid != waiter_pid) continue;
+        if (!traced_child && (options & LINUX_WNOTHREAD) && task->pdeath_parent_pid != waiter_pid)
+            continue;
         if (wanted_pid > 0 && pid_namespace_task_nr(task, waiter->pid_ns) !=
             (uint32_t)wanted_pid) {
             continue;

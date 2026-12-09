@@ -29,8 +29,12 @@ exec 产生 ``SIGTRAP``；设置 ``PTRACE_O_TRACEEXEC`` 时报告
 ``PTRACE_O_TRACEVFORKDONE`` 在子任务 exec 或退出并解除共享地址空间后，
 于父任务返回用户态前报告完成事件。
 
-跟踪者可以等待被跟踪线程的停止和退出，无需指定 ``__WALL``。
+跟踪关系由发起请求的线程持有。跟踪者线程组可以等待被跟踪线程的停止和退出，
+无需指定 ``__WALL``。``__WNOTHREAD`` 将等待限制为调用线程持有的跟踪关系。
 跟踪者与自然父进程不同时，退出先报告给跟踪者，然后由自然父进程回收。
+
+``PTRACE_O_EXITKILL`` 使跟踪者线程退出时向仍由它跟踪的目标发送 ``SIGKILL``。
+可在 ``PTRACE_SEIZE`` 时设置，也可通过 ``PTRACE_SETOPTIONS`` 设置或清除。
 
 寄存器与内存
 ============
@@ -48,10 +52,11 @@ exec 产生 ``SIGTRAP``；设置 ``PTRACE_O_TRACEEXEC`` 时报告
 通过 ``struct user.u_debugreg`` 可设置四个指令断点或数据监视点。命中时调试器
 收到 ``SIGTRAP``，可通过 ``PTRACE_GETSIGINFO`` 读取 ``TRAP_HWBKPT``，并通过
 DR6 确定命中的槽。调试寄存器在用户态返回时装载，在进入内核时禁用。
-不可写的段寄存器和无法识别的请求返回 ``EIO``。无效选项位返回 ``EINVAL``。
+不可写的段寄存器和无法识别的请求返回 ``EIO``。``PTRACE_SETOPTIONS`` 的无效
+选项位返回 ``EINVAL``。``PTRACE_SEIZE`` 的无效选项位或非零地址返回 ``EIO``。
 
-``PTRACE_O_TRACEEXIT``、``PTRACE_O_TRACESECCOMP``、``PTRACE_LISTEN``、
-``PTRACE_SETSIGINFO`` 和 ``PTRACE_O_EXITKILL`` 尚未实现。
+``PTRACE_O_TRACEEXIT``、``PTRACE_O_TRACESECCOMP``、``PTRACE_LISTEN`` 和
+``PTRACE_SETSIGINFO`` 尚未实现。
 
 进程崩溃转储
 ============

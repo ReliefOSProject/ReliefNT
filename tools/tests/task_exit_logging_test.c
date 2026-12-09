@@ -224,12 +224,20 @@ void address_space_destroy(struct address_space *as)
 void pty_process_exit(uint32_t pid) { (void)pid; }
 #ifndef PRESSURE_REAL_SIGNAL
 void kernel_signal_flush(struct task *task, bool process, uint64_t mask)
-{ (void)task; (void)process; (void)mask; }
+{
+    uint64_t *pending = process ? sched_task_process_pending(task) : &task->pending_signals;
+    *pending &= ~mask;
+}
 void kernel_signal_timer_release(struct kernel_sigqueue_entry *entry, bool discard)
 { (void)discard; assert(!entry); }
 int kernel_signal_enqueue(struct task *task, bool process, int sig,
                           const struct linux_siginfo *info)
-{ (void)task; (void)process; (void)sig; (void)info; return 0; }
+{
+    (void)info;
+    uint64_t *pending = process ? sched_task_process_pending(task) : &task->pending_signals;
+    *pending |= UINT64_C(1) << (sig - 1);
+    return 0;
+}
 #endif
 int kernel_signal_queue_task(struct task *task, int signal_number)
 { (void)task; (void)signal_number; return 0; }

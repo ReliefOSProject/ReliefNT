@@ -413,6 +413,7 @@ int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flag
     child->ptrace_wait_syscall_exit = false;
     child->ptrace_exit_notified = false;
     child->ptrace_seized = false;
+    child->ptrace_stopped = false;
     child->ptrace_syscall = false;
     child->ptrace_stop_syscall = false;
     child->ptrace_entry_resume = false;
