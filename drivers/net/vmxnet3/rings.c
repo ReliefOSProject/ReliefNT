@@ -23,8 +23,8 @@ int vmx_allocate(struct vmx_device *d)
 {
     d->shared_pa = d->api->alloc_dma(1, UINT64_MAX);
     d->rings_pa = d->api->alloc_dma(VMX_RING_PAGES, UINT64_MAX);
-    d->tx_data_pa = d->api->alloc_dma(VMX_DATA_PAGES, UINT64_MAX);
-    d->rx_data_pa = d->api->alloc_dma(VMX_DATA_PAGES, UINT64_MAX);
+    d->tx_data_pa = d->api->alloc_dma(VMX_TX_DATA_PAGES, UINT64_MAX);
+    d->rx_data_pa = d->api->alloc_dma(VMX_RX_DATA_PAGES, UINT64_MAX);
     if (!d->shared_pa || !d->rings_pa || !d->tx_data_pa || !d->rx_data_pa)
         return -12;
     d->shared = d->api->phys_to_virt(d->shared_pa);
@@ -112,9 +112,9 @@ void vmx_free(struct vmx_device *d)
     if (d->rings_pa)
         d->api->free_dma(d->rings_pa, VMX_RING_PAGES);
     if (d->tx_data_pa)
-        d->api->free_dma(d->tx_data_pa, VMX_DATA_PAGES);
+        d->api->free_dma(d->tx_data_pa, VMX_TX_DATA_PAGES);
     if (d->rx_data_pa)
-        d->api->free_dma(d->rx_data_pa, VMX_DATA_PAGES);
+        d->api->free_dma(d->rx_data_pa, VMX_RX_DATA_PAGES);
     d->shared_pa = d->rings_pa = d->tx_data_pa = d->rx_data_pa = 0;
 }
 
