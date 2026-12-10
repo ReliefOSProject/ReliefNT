@@ -82,14 +82,6 @@ static struct platform_dmi_info platform_dmi_data;
 /** @brief Handoff used to validate all firmware-data spans during BSP capture. */
 static const struct boot_info *platform_boot;
 
-const void *platform_efi_runtime_data(const struct boot_info *boot, uint64_t address,
-                                     uint64_t bytes)
-{
-    if (!boot || !boot->efi_boot_services_active || !boot->efi_identity_amd64 ||
-        !firmware_identity_span(boot, address, bytes, true)) return NULL;
-    return (const void *)(uintptr_t)address;
-}
-
 /**
  * @brief Return 1 if the two EFI GUIDs are identical.
  */

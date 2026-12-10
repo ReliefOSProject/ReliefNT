@@ -13,14 +13,6 @@
  * BSP before the kernel root switch; unavailable spans remain absent.
  */
 void platform_identity_init(const struct boot_info *boot);
-/** @brief Resolve an EFI runtime-data span before leaving the loader mappings.
- * @param boot Borrowed active EFI handoff with a fresh memory map.
- * @param address Physical start supplied by firmware.
- * @param bytes Complete byte length to verify.
- * @return Borrowed identity alias or NULL if the span cannot be proven.
- */
-const void *platform_efi_runtime_data(const struct boot_info *boot, uint64_t address,
-                                     uint64_t bytes);
 #define PLATFORM_DMI_FIELDS 15u
 struct platform_dmi_info {
     /* bios vendor/version/date; system vendor/name/version/serial/uuid/sku/family;

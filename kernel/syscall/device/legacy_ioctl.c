@@ -1,4 +1,5 @@
 #include "../internal.h"
+#include <reliefnt/block_map.h>
 /* Standalone ioctl fixtures may omit the anonymous inotify provider. */
 extern int64_t task_inotify_fionread(struct task *, const struct task_file *, uint64_t) __attribute__((weak));
 #include <reliefnt/swap.h>
@@ -30,6 +31,34 @@ static int legacy_ioctl_prepare(uint64_t address, uint64_t size, bool writing, i
     if (result_) return result_; \
 } while (0)
 
+/** @brief Publish a descriptor-owned read-only map after checking all operands.
+ * @param task Current caller, authorized in the initial user namespace.
+ * @param file Pinned open description for the source block device.
+ * @param partition Nonnegative for partitions, negative for the whole disk.
+ * @param address In/out userspace map descriptor.
+ * @return Zero, a negative errno or a prerequisite-wait marker.
+ */
+static int optical_map_ioctl(struct task *task, struct task_file *file,
+                             int32_t partition, uint64_t address)
+{
+    if (!task || !(task_initial_capabilities(task) & (1ULL << CAP_SYS_ADMIN)))
+        return -RELIEFOS_EPERM;
+    if (partition >= 0) return -RELIEFOS_EINVAL;
+    struct reliefos_block_map args;
+    IOCTL_PREPARE(address, sizeof(args), true, -RELIEFOS_EFAULT);
+    if (!user_range_ok(address, sizeof(args)) || !user_range_writable(address, sizeof(args)))
+        return -RELIEFOS_EFAULT;
+    __builtin_memcpy(&args, (const void *)(uintptr_t)address, sizeof(args));
+    if (args.device || args.reserved || !args.count || args.count > RELIEFOS_BLK_MAP_MAX_EXTENTS)
+        return -RELIEFOS_EINVAL;
+    size_t length = args.count * sizeof(struct reliefos_block_extent);
+    IOCTL_PREPARE(args.extents, length, false, -RELIEFOS_EFAULT);
+    if (!user_range_ok(args.extents, length)) return -RELIEFOS_EFAULT;
+    int rc = block_map_create(&file->block_ref, (const void *)(uintptr_t)args.extents,
+                              args.count, &args.device);
+    if (!rc) __builtin_memcpy((void *)(uintptr_t)address, &args, sizeof(args));
+    return rc;
+}
 
 static uint16_t reliefos_fb_palette[4][256];
 static uint32_t reliefos_fb_blank;
@@ -379,6 +408,8 @@ int64_t syscall_legacy_ioctl(uint64_t number, uint64_t a0, uint64_t a1, uint64_t
         uint64_t sector_count;
 #endif
         if (task_block_device(file, &disk_id, &partition_index)) {
+            if (a1 == RELIEFOS_BLK_MAP_CREATE)
+                return optical_map_ioctl(task, file, partition_index, a2);
             if (a1 == BLKGETDISKSEQ) {
                 IOCTL_PREPARE(a2, sizeof(uint64_t), true, -RELIEFOS_EFAULT);
                 if (!a2 || !user_range_writable(a2, sizeof(uint64_t))) return -RELIEFOS_EFAULT;

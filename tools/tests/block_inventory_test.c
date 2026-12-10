@@ -86,11 +86,13 @@ static void boot_media_flags(void)
     assert(!(g_install_disks[slot].flags & BLOCK_DEVICE_READ_ONLY));
     struct block_device_ref ref = {0};
     assert(!block_device_get(source.info.device, &ref));
-    assert(!register_block_boot_media(&optical, &ref, block_device_lookup_generation(&ref)));
+    assert(!register_block_readonly_map(&optical, &ref, block_device_lookup_generation(&ref), NULL));
     assert(!storage_refresh_disks());
     assert(g_install_disks[slot].flags & BLOCK_DEVICE_READ_ONLY);
     block_device_put(&ref);
     assert(!unregister_block_device(&optical));
+    assert(!storage_refresh_disks());
+    assert(!(g_install_disks[slot].flags & BLOCK_DEVICE_READ_ONLY));
     assert(!unregister_block_device(&source));
     assert(!storage_refresh_disks());
 }

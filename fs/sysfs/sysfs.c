@@ -6,6 +6,7 @@
 #include <reliefnt/inventory.h>
 #include <reliefnt/pci.h>
 #include <reliefnt/platform.h>
+#include <reliefnt/power.h>
 #include <reliefnt/pty.h>
 #include <reliefnt/smp.h>
 #include <reliefnt/storage.h>
@@ -87,6 +88,26 @@ static int sys_emit(sys_visit visit, void *ctx, const char *path, enum attribute
 {
     struct sys_node n = {.path=path, .attr=attr, .index=index, .target=target};
     return visit(&n, ctx);
+}
+
+static int sys_acpi_tables(sys_visit visit, void *ctx)
+{
+    for (uint32_t i = 0; i < power_acpi_resource_count(); ++i) {
+        char path[RELIEFOS_FS_PATH_LEN] = SYSFS_ACPI_TABLES "/";
+        const size_t prefix = sizeof(SYSFS_ACPI_TABLES);
+        uint32_t instance, bytes;
+        const void *table = power_acpi_table(i, path + prefix, &instance, &bytes);
+        if (!table) continue;
+        struct text_stream name = {.buffer = path + prefix + 4,
+                                   .capacity = sizeof(path) - prefix - 5};
+        if (instance) text_unsigned(&name, instance);
+        path[prefix + 4 + name.written] = 0;
+        struct sys_node node = {.path = path, .attr = A_ACPI_TABLE,
+                                .target = table, .value = bytes};
+        int rc = visit(&node, ctx);
+        if (rc) return rc;
+    }
+    return 0;
 }
 /** @brief Enumerate each provider connector with its Linux connector name.
  * @param visit Visitor. @param ctx Visitor context. @param pci PCI index.
@@ -439,11 +460,16 @@ static int sys_walk(struct net_namespace *ns, sys_visit visit, void *ctx)
                                  "/sys/class",
                                  "/sys/class/dmi",
                                  "/sys/class/graphics",
-                                 "/sys/class/drm"};
+                                 "/sys/class/drm",
+                                 "/sys/firmware",
+                                 "/sys/firmware/acpi",
+                                 SYSFS_ACPI_TABLES};
     int ret;
     for (uint32_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i)
         if ((ret = sys_emit(visit, ctx, dirs[i], A_DIR, 0, 0)))
             return ret;
+    if ((ret = sys_acpi_tables(visit, ctx)))
+        return ret;
     if ((ret = sys_emit(visit, ctx, "/sys/class/dmi/id", A_LINK, 0, "../../devices/virtual/dmi/id")))
         return ret;
     uint32_t foreground = pty_vt_active();
@@ -880,7 +906,8 @@ static int sys_match(const struct sys_node *n, void *context)
     if (r->node)
         *r->node = (struct storage_node){.type = type,
                                          .flags = STORAGE_NODE_FLAG_PROC | STORAGE_NODE_FLAG_SYSFS,
-                                         .size = n->attr == A_PCI_CONFIG       ? 256
+                                         .size = n->attr == A_ACPI_TABLE ? n->value
+                                                 : n->attr == A_PCI_CONFIG ? 256
                                                  : type == RELIEFOS_FS_TYPE_FILE ? 4096
                                                  : n->attr == A_LINK ? __builtin_strlen(n->target)
                                                                      : 0};
@@ -899,7 +926,10 @@ static int sys_match(const struct sys_node *n, void *context)
             int rc=module_parameter_read(n->target,n->parameter,r->stream.offset,r->stream.buffer,r->stream.capacity,&r->stream.written);
             return rc ? rc : 1;
         }
-        sys_value(n, &r->stream);
+        if (n->attr == A_ACPI_TABLE)
+            text_bytes(&r->stream, n->target, n->value);
+        else
+            sys_value(n, &r->stream);
     }
     return 1;
 }

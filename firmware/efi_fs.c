@@ -11,7 +11,6 @@
 #define EFI_BUFFER_TOO_SMALL 0x8000000000000005ULL
 #define EFI_INVALID_PARAMETER 0x8000000000000002ULL
 #define EFI_NOT_FOUND 0x8000000000000014ULL
-#define EFI_RUNTIME_SERVICES_SIGNATURE 0x56524553544e5552ULL
 
 struct efi_guid {
     uint32_t data1;
@@ -64,14 +63,6 @@ typedef efi_status_t (__attribute__((ms_abi)) *efi_get_memory_map_fn)(
 typedef efi_status_t (__attribute__((ms_abi)) *efi_free_pool_fn)(void *buffer);
 typedef efi_status_t (__attribute__((ms_abi)) *efi_exit_boot_services_fn)(
     efi_handle_t image_handle, uint64_t map_key);
-
-struct efi_runtime_services {
-    struct efi_table_header hdr;
-    void *get_time, *set_time, *get_wakeup_time, *set_wakeup_time;
-    void *set_virtual_address_map, *convert_pointer;
-    efi_status_t (__attribute__((ms_abi)) *get_variable)(
-        const uint16_t *, struct efi_guid *, uint32_t *, uint64_t *, void *);
-};
 
 struct efi_boot_services {
     struct efi_table_header hdr;
@@ -212,23 +203,6 @@ static int status_to_errno(efi_status_t status)
         return -12;
     }
     return -22;
-}
-
-/** @brief Call the firmware GetVariable entry using the EFI x64 ABI. */
-int efi_boot_get_variable(uint64_t system_table_addr, const uint16_t *name,
-                          const uint8_t guid[16], void *data, uint64_t *size,
-                          uint32_t *attributes)
-{
-    if (!system_table_addr || !name || !guid || !data || !size) return -22;
-    const struct efi_system_table *system = (const void *)(uintptr_t)system_table_addr;
-    const struct efi_runtime_services *runtime = system->runtime_services;
-    if (!runtime || runtime->hdr.signature != EFI_RUNTIME_SERVICES_SIGNATURE ||
-        runtime->hdr.header_size < sizeof(*runtime) || !runtime->get_variable)
-        return -22;
-    struct efi_guid vendor;
-    __builtin_memcpy(&vendor, guid, sizeof(vendor));
-    efi_status_t status = runtime->get_variable(name, &vendor, attributes, size, data);
-    return status == EFI_SUCCESS ? 0 : status_to_errno(status);
 }
 
 static void copy_ascii(char *dst, uint32_t cap, const uint16_t *src)

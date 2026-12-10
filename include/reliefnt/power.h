@@ -43,6 +43,14 @@ uint32_t power_acpi_resource_count(void);
  * @return True for an existing span, false for invalid arguments or index.
  */
 bool power_acpi_resource(uint32_t index, uint64_t *start, uint64_t *bytes);
+/** @brief Borrow a validated, reserved ACPI table and its sysfs name components.
+ * @param index Physical resource index. Untabled resources yield NULL.
+ * @param signature Four-byte output without a terminator.
+ * @param instance Zero for a unique signature, otherwise its one-based suffix.
+ * @param bytes Exact table size including its header.
+ */
+const void *power_acpi_table(uint32_t index, char signature[4], uint32_t *instance,
+                             uint32_t *bytes);
 /** Read the optional ACPI PM timer through its validated System-I/O GAS or
  * legacy port. Returns false when unavailable/unsupported; count is masked
  * to the FADT's 24/32-bit width. The read changes no timer or power state. */

@@ -39,7 +39,6 @@
 #include <reliefnt/usb.h>
 #include <reliefnt/userland.h>
 #include <reliefnt/version.h>
-#include <reliefnt/ventoy.h>
 
 #include "../../arch/x86_64/idt.h"
 
@@ -238,7 +237,6 @@ static void kernel_start(uint32_t magic, uintptr_t multiboot_info)
     }
     boot.bios_identity_4g = boot_via_bios != 0;
     boot.efi_identity_amd64 = !boot.bios_identity_4g && boot.efi_boot_services_active;
-    bool install_media = cmdline_has(&boot, "reliefos.install_media=1");
     console_log_configure(boot.cmdline);
     const struct reliefos_system_info *system = reliefnt_system_info();
     console_info("ReliefOS %s %s booting\n",
@@ -278,7 +276,6 @@ static void kernel_start(uint32_t magic, uintptr_t multiboot_info)
         efi_fs_shutdown();
         if (boot_capture_efi_acpi(&boot) < 0)
             panic("Unable to capture EFI ACPI mapping");
-        if (install_media) ventoy_boot_media_capture_efi(&boot);
         /* GetMemoryMap uses the explicit table argument and does not need the
          * filesystem handle. Capture after close but before replacing firmware
          * mappings so any released pool pages are reflected in the allocator. */
@@ -291,7 +288,6 @@ static void kernel_start(uint32_t magic, uintptr_t multiboot_info)
  */
     console_debug("[boot] discovering ACPI power controls and SMBIOS identity\n");
     power_init(&boot);
-    if (install_media) ventoy_boot_media_capture_acpi();
     if (power_acpi_capture_resources() < 0)
         panic("Unable to preserve ACPI boot resources");
     if (!platform_captured) platform_identity_init(&boot);
@@ -434,7 +430,6 @@ static void kernel_start(uint32_t magic, uintptr_t multiboot_info)
     console_debug("[boot] virtual terminals tty1-tty6 ready; preparing PID 1\n");
     userland_init(&boot);
     kernel_random_start_worker();
-    if (install_media) ventoy_boot_media_start();
     /* The PM clock and task table are ready, with no shared locks held.
      * Give the BSP the same local preemption checks as the APs while the PIT
      * remains the sole source of the public 100 Hz tick clock. */

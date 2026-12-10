@@ -1,8 +1,26 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Unreached host-fixture dependencies trap if invoked. */
 #include <reliefnt/types.h>
+#include <reliefnt/net.h>
+#include <reliefnt/net_packet.h>
+#include <reliefnt/net_udp.h>
 
 struct net_namespace;
+struct net_namespace *task_udp_namespace(const struct task_file *file)
+{
+    (void)file;
+    __builtin_trap();
+}
+struct net_namespace *task_packet_namespace(const struct task_file *file)
+{
+    (void)file;
+    __builtin_trap();
+}
+struct net_namespace *net_socket_namespace(int32_t handle)
+{
+    (void)handle;
+    __builtin_trap();
+}
 /** @brief Trap if the block-only fixture reaches PTY number lookup. */
 __attribute__((noreturn)) uint32_t pty_number(uint32_t pty_id)
 {
@@ -12,7 +30,13 @@ __attribute__((noreturn)) uint32_t pty_number(uint32_t pty_id)
 /** @brief Trap if the block-only fixture reaches pipe byte accounting. */
 __attribute__((noreturn)) void task_pipe_available(void) { __builtin_trap(); }
 /** @brief Trap if the block-only fixture reaches network interface control. */
-__attribute__((noreturn)) void net_interface_ioctl(void) { __builtin_trap(); }
+int net_interface_ioctl(struct net_namespace *ns, uint32_t request, uint64_t address)
+{
+    (void)ns;
+    (void)request;
+    (void)address;
+    __builtin_trap();
+}
 /** @brief Trap if the block-only fixture reaches Internet socket family lookup. */
 __attribute__((noreturn)) void task_inet_family(void) { __builtin_trap(); }
 /** @brief Trap if the block-only fixture reaches IPv6 interface control. */

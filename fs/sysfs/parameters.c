@@ -82,6 +82,10 @@ int sysfs_parameter_truncate(const char *path,uint64_t length)
 int sysfs_parameter_permissions(const char *path,const struct storage_node *node,struct reliefos_permissions *value,bool write)
 {
     if(write)return -EROFS;
+    if(!__builtin_strncmp(path, SYSFS_ACPI_TABLES "/", sizeof(SYSFS_ACPI_TABLES))) {
+        *value=(struct reliefos_permissions){0400,0,0};
+        return 0;
+    }
     if(sysfs_uevent_key(path)) {
         *value=(struct reliefos_permissions){0644,0,0};
         return 0;

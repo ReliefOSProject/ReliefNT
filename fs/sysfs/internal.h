@@ -9,6 +9,7 @@
 enum attribute {
     A_DIR,
     A_LINK,
+    A_ACPI_TABLE,
     A_DMI,
     A_CPUSET,
     A_CPU_ONLINE,
@@ -62,6 +63,7 @@ struct sysfs_instance {
 };
 
 #define SYSFS_TTY0_ACTIVE "/sys/devices/virtual/tty/tty0/active"
+#define SYSFS_ACPI_TABLES "/sys/firmware/acpi/tables"
 
 /** @brief Decode an intrinsic sysfs module parameter key.
  * @param path Borrowed provider-internal path, never a global routing input.
