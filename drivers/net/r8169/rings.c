@@ -79,13 +79,10 @@ int rtl_send(struct rtl_device *d, const void *frame, uint32_t length)
         return -11;
     }
     uint8_t *output = d->tx_data + index * RTL_BUFFER_SIZE;
-    const uint8_t *input = frame;
-    for (unsigned i = 0; i < length; ++i)
-        output[i] = input[i];
+    __builtin_memcpy(output, frame, length);
     /* Explicit zero padding avoids exposing previously transmitted packet bytes. */
     unsigned wire_length = length < 60 ? 60 : length;
-    for (unsigned i = length; i < wire_length; ++i)
-        output[i] = 0;
+    __builtin_memset(output + length, 0, wire_length - length);
     d->tx[index].options = 0;
     __atomic_thread_fence(__ATOMIC_RELEASE);
     d->tx[index].command = RTL_DESC_OWN | RTL_DESC_FIRST | RTL_DESC_LAST | wire_length |
@@ -136,9 +133,7 @@ int rtl_receive(struct rtl_device *d, void *frame, uint32_t capacity, uint32_t *
     d->dropping_fragments = !(status & RTL_DESC_LAST);
     if (rc == 1) {
         const uint8_t *input = d->rx_data + index * RTL_BUFFER_SIZE;
-        uint8_t *output = frame;
-        for (unsigned i = 0; i < bytes; ++i)
-            output[i] = input[i];
+        __builtin_memcpy(frame, input, bytes);
         if (length)
             *length = bytes;
     }

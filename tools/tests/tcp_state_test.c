@@ -9,8 +9,10 @@
 #include "../../kernel/syscall/ipc/socket.c"
 #include "../../net/proc.c"
 
-/* Native IPv6 routing is enabled only for passive option inheritance checks. */
+/* Native IPv6 routing is enabled only for focused transport fixtures. */
 static bool ipv6_passive_options;
+static uint8_t ipv6_sent_segment[NET_FRAME_MAX];
+static uint32_t ipv6_sent_segment_length;
 /* IPv4-only legacy state fixture: native IPv6 transport has its own link model. */
 __attribute__((weak)) uint32_t net_ipv6_addresses(struct net_namespace *ns, struct net_ipv6_address *out,uint32_t cap)
 { (void)ns; (void)out; (void)cap; return 0; }
@@ -29,7 +31,14 @@ __attribute__((weak)) uint16_t net_ipv6_checksum(const struct in6_addr *src,cons
 { (void)src; (void)dst; (void)protocol; (void)data; (void)length; return 0; }
 __attribute__((weak)) int net_ipv6_output(struct net_namespace *ns, const struct net_ipv6_path *path,uint8_t protocol,const void *data,
                                            uint32_t length,int hops,uint32_t flowinfo,bool df,bool loop)
-{ (void)ns; (void)path; (void)protocol; (void)data; (void)length; (void)hops; (void)flowinfo; (void)df; (void)loop; return ipv6_passive_options ? 0 : -LINUX_ENETUNREACH; }
+{
+    (void)ns; (void)path; (void)hops; (void)flowinfo; (void)df; (void)loop;
+    if (protocol == 6 && length <= sizeof(ipv6_sent_segment)) {
+        memcpy(ipv6_sent_segment, data, length);
+        ipv6_sent_segment_length = length;
+    }
+    return ipv6_passive_options ? 0 : -LINUX_ENETUNREACH;
+}
 __attribute__((weak)) bool net_ipv6_maintenance_pending(void) { return false; }
 __attribute__((weak)) bool net_ipv6_poll(void) { return false; }
 __attribute__((weak)) void net_ipv6_input(const uint8_t *frame,uint32_t length) { (void)frame; (void)length; }
@@ -304,7 +313,7 @@ static void test_nonblocking_tcp_send_without_ack(void)
 {
     struct net_socket *socket = net_socket_alloc(NULL, 7, 1000, true);
     struct task_file file = {0};
-    uint8_t payload[70000];
+    uint8_t payload[NET_SOCKET_TX_CAP + 1u];
     unsigned sent_before;
     assert(socket);
     socket->state = RELIEFOS_NET_TCP_ESTABLISHED;
@@ -1142,9 +1151,175 @@ static void test_tcp_bound_device_local_delivery(void)
     assert(child_handle > 0);
     struct net_socket *child = net_socket_find(child_handle, 0, 1);
     assert(child && child->bound_ifindex == 2 && child->ifindex == 2);
+    assert(client->window_scale_negotiated && client->peer_window_scale == 3);
+    assert(child->window_scale_negotiated && child->peer_window_scale == 3);
+    assert(client->rx_window <= NET_SOCKET_RX_CAP &&
+           client->rx_window >= NET_SOCKET_RX_CAP - NET_TCP_MSS);
+    assert(child->peer_window == client->rx_window);
+    assert(net_send_tcp_socket(child, child->local_seq, child->remote_seq,
+                               TCP_FLAG_ACK, NULL, 0) >= 0);
+    assert(child->rx_window <= NET_SOCKET_RX_CAP &&
+           child->rx_window >= NET_SOCKET_RX_CAP - NET_TCP_MSS);
+    net_socket_handle_tcp(child, child->remote_seq, child->local_seq, 1,
+                          TCP_FLAG_ACK, NULL, 0);
+    assert(child->peer_window == 8);
     net_socket_clear(child);
     net_socket_clear(client);
     net_socket_clear(listener);
+}
+
+/** @brief Validate option framing, shift clamping, and absent-scale behavior. */
+static void test_tcp_window_scale_options(void)
+{
+    uint8_t tcp[28] = {0};
+    uint16_t mss;
+    uint8_t shift;
+    bool present;
+
+    tcp[20] = 2;
+    tcp[21] = 4;
+    net_put_u16(tcp + 22, 1440);
+    tcp[24] = 1;
+    tcp[25] = 3;
+    tcp[26] = 3;
+    tcp[27] = UINT8_MAX;
+    assert(net_tcp_parse_syn_options(tcp, sizeof(tcp), &mss, &shift,
+                                     &present));
+    assert(mss == 1440 && shift == NET_TCP_WINDOW_SCALE_MAX && present);
+
+    tcp[20] = 1;
+    tcp[21] = 3;
+    tcp[22] = 0;
+    assert(!net_tcp_parse_syn_options(tcp, 24, &mss, &shift, &present));
+
+    tcp[20] = 3;
+    tcp[21] = 4;
+    tcp[22] = 0;
+    tcp[23] = 3;
+    assert(net_tcp_parse_syn_options(tcp, 24, &mss, &shift, &present));
+    assert(mss == 1220 && !shift && !present);
+}
+
+/** @brief Exercise active and passive IPv6 Window Scale negotiation. */
+static void test_tcp_ipv6_window_scale(void)
+{
+    const struct in6_addr local = {.s6_addr =
+        {0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}};
+    const struct in6_addr peer = {.s6_addr =
+        {0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2}};
+    uint8_t segment[28] = {0};
+    ipv6_passive_options = true;
+
+    struct net_socket *active = net_socket_alloc(NULL, 45, 1000, true);
+    assert(active);
+    active->ipv6 = true;
+    active->state = RELIEFOS_NET_TCP_SYN_SENT;
+    active->local6 = local;
+    active->remote6 = peer;
+    active->local_port = 51061;
+    active->remote_port = 443;
+    active->local_seq = 1001;
+    active->acked_seq = 1000;
+    active->ifindex = 2;
+    active->mtu6 = 1280;
+    assert(net_send_tcp_socket(active, 1000, 0, TCP_FLAG_SYN, NULL, 0) >= 0);
+    assert(ipv6_sent_segment_length == 28 && ipv6_sent_segment[12] == 0x70);
+    assert(ipv6_sent_segment[25] == 3 && ipv6_sent_segment[26] == 3 &&
+           ipv6_sent_segment[27] == NET_TCP_DEFAULT_WINDOW_SCALE);
+
+    net_put_u16(segment, active->remote_port);
+    net_put_u16(segment + 2, active->local_port);
+    net_put_u32(segment + 4, 7000);
+    net_put_u32(segment + 8, active->local_seq);
+    segment[12] = 0x70;
+    segment[13] = TCP_FLAG_SYN | TCP_FLAG_ACK;
+    net_put_u16(segment + 14, UINT16_MAX);
+    segment[20] = 2;
+    segment[21] = 4;
+    net_put_u16(segment + 22, 1200);
+    segment[24] = 1;
+    segment[25] = 3;
+    segment[26] = 3;
+    segment[27] = 5;
+    net_tcp6_input(NULL, &peer, &local, segment, 28, 2);
+    assert(active->state == RELIEFOS_NET_TCP_ESTABLISHED);
+    assert(active->window_scale_negotiated && active->peer_window_scale == 5);
+    assert(ipv6_sent_segment_length == 20);
+    assert((uint32_t)net_get_u16(ipv6_sent_segment + 14) <<
+           NET_TCP_DEFAULT_WINDOW_SCALE <= NET_SOCKET_RX_CAP);
+
+    __builtin_memset(segment, 0, 20);
+    net_put_u16(segment, active->remote_port);
+    net_put_u16(segment + 2, active->local_port);
+    net_put_u32(segment + 4, 7001);
+    net_put_u32(segment + 8, active->local_seq);
+    segment[12] = 0x50;
+    segment[13] = TCP_FLAG_ACK;
+    net_put_u16(segment + 14, 1);
+    net_tcp6_input(NULL, &peer, &local, segment, 20, 2);
+    assert(active->peer_window == 32);
+    net_socket_clear(active);
+
+    struct net_socket *unscaled = net_socket_alloc(NULL, 45, 1000, true);
+    assert(unscaled);
+    unscaled->ipv6 = true;
+    unscaled->state = RELIEFOS_NET_TCP_SYN_SENT;
+    unscaled->local6 = local;
+    unscaled->remote6 = peer;
+    unscaled->local_port = 51062;
+    unscaled->remote_port = 443;
+    unscaled->local_seq = 2001;
+    unscaled->acked_seq = 2000;
+    unscaled->ifindex = 2;
+    unscaled->mtu6 = 1280;
+    __builtin_memset(segment, 0, 24);
+    net_put_u16(segment, unscaled->remote_port);
+    net_put_u16(segment + 2, unscaled->local_port);
+    net_put_u32(segment + 4, 8000);
+    net_put_u32(segment + 8, unscaled->local_seq);
+    segment[12] = 0x60;
+    segment[13] = TCP_FLAG_SYN | TCP_FLAG_ACK;
+    net_put_u16(segment + 14, UINT16_MAX);
+    segment[20] = 2;
+    segment[21] = 4;
+    net_put_u16(segment + 22, 1200);
+    net_tcp6_input(NULL, &peer, &local, segment, 24, 2);
+    assert(unscaled->state == RELIEFOS_NET_TCP_ESTABLISHED);
+    assert(!unscaled->window_scale_negotiated && !unscaled->peer_window_scale);
+    __builtin_memset(segment, 0, 20);
+    net_put_u16(segment, unscaled->remote_port);
+    net_put_u16(segment + 2, unscaled->local_port);
+    net_put_u32(segment + 4, 8001);
+    net_put_u32(segment + 8, unscaled->local_seq);
+    segment[12] = 0x50;
+    segment[13] = TCP_FLAG_ACK;
+    net_put_u16(segment + 14, 1);
+    net_tcp6_input(NULL, &peer, &local, segment, 20, 2);
+    assert(unscaled->peer_window == 1);
+    net_socket_clear(unscaled);
+
+    struct net_socket *listener = net_socket_alloc(NULL, 45, 1000, true);
+    assert(listener);
+    listener->ipv6 = true;
+    listener->state = NET_TCP_LISTEN;
+    listener->local6 = local;
+    listener->local_port = 51063;
+    listener->backlog = 2;
+    struct net_socket *passive = net_tcp_passive6(listener, &peer, &local,
+        443, 2, 9000, UINT16_MAX, 1200, 4, true);
+    assert(passive && passive->window_scale_negotiated &&
+           passive->peer_window_scale == 4);
+    assert(ipv6_sent_segment_length == 28 && ipv6_sent_segment[12] == 0x70);
+    assert(ipv6_sent_segment[25] == 3 && ipv6_sent_segment[27] ==
+           NET_TCP_DEFAULT_WINDOW_SCALE);
+    assert(net_get_u16(ipv6_sent_segment + 14) == UINT16_MAX);
+    net_socket_handle_tcp(passive, 9001, passive->local_seq, 1,
+                          TCP_FLAG_ACK, NULL, 0);
+    assert(passive->state == RELIEFOS_NET_TCP_ESTABLISHED &&
+           passive->peer_window == 16);
+    net_socket_clear(passive);
+    net_socket_clear(listener);
+    ipv6_passive_options = false;
 }
 
 static void test_tcp_matching_and_scope_isolation(void)
@@ -1573,11 +1748,13 @@ static void test_tcp_ipv4_options(void)
             const struct in6_addr peer = {.s6_addr = {0x20, 1, 0xdb, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2}};
             const struct in6_addr local = {.s6_addr = {0x20, 1, 0xdb, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}};
             ipv6_passive_options = true;
-            child = net_tcp_passive6(socket, &peer, &local, 50001, 2, 1, 65535, 1000);
+            child = net_tcp_passive6(socket, &peer, &local, 50001, 2, 1,
+                                     65535, 1000, 0, false);
             ipv6_passive_options = false;
         } else {
             child = net_tcp_passive4_on(2, socket, 0x0a250002, net_config.local_ip,
-                                        50001, e1000_mac(), 1, 65535, 1000);
+                                        50001, e1000_mac(), 1, 65535, 1000,
+                                        0, false);
         }
         assert(child);
         const uint32_t options[] = {IP_TTL, IP_MTU_DISCOVER, IP_PKTINFO, IP_RECVTTL};
@@ -1695,7 +1872,9 @@ int main(void)
     test_tcp_listener_restart_releases_binding();
     test_tcp_ipv6_receive_options();
     test_tcp_ipv4_options();
+    test_tcp_ipv6_window_scale();
     test_tcp_route_gateway_change();
+    test_tcp_window_scale_options();
     test_tcp_bound_device_local_delivery();
     test_tcp_matching_and_scope_isolation();
     test_tcp_nodelay();

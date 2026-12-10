@@ -81,7 +81,7 @@ static void e1000_log(enum console_log_level level, const char *message)
 /* Linux e1000's default accommodates receive bursts while a task is running. */
 #define E1000_RX_COUNT 256u
 #define E1000_RX_REFILL_BATCH 8u
-#define E1000_TX_COUNT 16u
+#define E1000_TX_COUNT 128u
 #define E1000_BUFFER_SIZE 2048u
 #define E1000_TX_WAIT_SPINS 250000u
 
@@ -106,6 +106,8 @@ struct e1000_tx_desc {
 
 _Static_assert(E1000_RX_COUNT * sizeof(struct e1000_rx_desc) <= 4096,
                "RX descriptors must fit their allocated page");
+_Static_assert(E1000_TX_COUNT * sizeof(struct e1000_tx_desc) <= 4096,
+               "TX descriptors must fit their allocated page");
 
 struct module_e1000_info {
     uint32_t present;

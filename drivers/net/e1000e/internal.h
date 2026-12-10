@@ -40,7 +40,7 @@
 #define E1K_SW_OWN     (1u << 5)
 #define E1K_RX_COUNT   256u
 #define E1K_RX_REFILL_BATCH 8u
-#define E1K_TX_COUNT   64u
+#define E1K_TX_COUNT   256u
 #define E1K_BUFFER     2048u
 #define E1K_MAX_FRAME  1518u
 #define E1K_RX_PAGES   (E1K_RX_COUNT * E1K_BUFFER / 4096u)
@@ -61,7 +61,7 @@ struct e1k_tx_descriptor {
 _Static_assert(sizeof(struct e1k_rx_descriptor)==16, "Intel legacy RX descriptor");
 _Static_assert(sizeof(struct e1k_tx_descriptor)==16, "Intel legacy TX descriptor");
 _Static_assert(E1K_RX_COUNT*sizeof(struct e1k_rx_descriptor)==4096, "RX ring page");
-_Static_assert(E1K_TX_COUNT*sizeof(struct e1k_tx_descriptor)<=4096, "TX ring page");
+_Static_assert(E1K_TX_COUNT*sizeof(struct e1k_tx_descriptor)==4096, "TX ring page");
 
 struct e1k_device {
     struct e1k_device *next;

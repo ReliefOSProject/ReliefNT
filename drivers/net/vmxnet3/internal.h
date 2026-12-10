@@ -6,7 +6,7 @@
 
 /* VMXNET3 revision 1 / UPT 1: x86_64 little-endian wire fields. */
 #define VMX_BAR_BYTES 4096u
-#define VMX_TX_COUNT 64u
+#define VMX_TX_COUNT 128u
 #define VMX_RX_COUNT 64u
 #define VMX_RX_BODY_COUNT 32u
 #define VMX_RXC_COUNT (VMX_RX_COUNT + VMX_RX_BODY_COUNT)
@@ -16,10 +16,10 @@
 #define VMX_RING_PAGES 2u
 #define VMX_QUEUE_OFFSET 1024u
 #define VMX_TX_OFFSET 0u
-#define VMX_TXC_OFFSET 1024u
-#define VMX_RX_OFFSET 2048u
-#define VMX_RX_BODY_OFFSET 3072u
-#define VMX_RXC_OFFSET 3584u
+#define VMX_TXC_OFFSET 2048u
+#define VMX_RX_OFFSET 4096u
+#define VMX_RX_BODY_OFFSET 5120u
+#define VMX_RXC_OFFSET 5632u
 #define VMX_REVISION 0u
 #define VMX_UPT 8u
 #define VMX_DS_LOW 0x10u

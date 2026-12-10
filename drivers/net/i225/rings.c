@@ -172,12 +172,9 @@ int i225_send(struct i225_device *d, const void *frame, uint32_t length)
         return -11;
     }
     uint8_t *output = d->tx_data + index * I225_BUFFER_BYTES;
-    const uint8_t *input = frame;
-    for (unsigned i = 0; i < length; ++i)
-        output[i] = input[i];
+    __builtin_memcpy(output, frame, length);
     uint32_t wire_length = length < I225_MIN_FRAME ? I225_MIN_FRAME : length;
-    for (unsigned i = length; i < wire_length; ++i)
-        output[i] = 0;
+    __builtin_memset(output + length, 0, wire_length - length);
     d->tx[index].read.address = d->tx_data_physical + (uint64_t)index * I225_BUFFER_BYTES;
     d->tx[index].read.command = I225_TX_DTYP_DATA | I225_TX_DEXT | I225_TX_IFCS |
                                 I225_TX_EOP | I225_TX_RS | wire_length;
@@ -218,9 +215,7 @@ int i225_receive(struct i225_device *d, void *frame, uint32_t capacity, uint32_t
     d->dropping_fragments = !(status & I225_RX_EOP);
     if (rc == 1) {
         const uint8_t *input = d->rx_data + index * I225_BUFFER_BYTES;
-        uint8_t *output = frame;
-        for (unsigned i = 0; i < bytes; ++i)
-            output[i] = input[i];
+        __builtin_memcpy(frame, input, bytes);
         if (length)
             *length = bytes;
     }

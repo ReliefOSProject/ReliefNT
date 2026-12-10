@@ -848,6 +848,8 @@ static uint32_t net_socket_connect_ip(struct net_socket *socket,
     socket->peer_window_seq = 0;
     socket->peer_window_ack = 0;
     socket->peer_window_valid = false;
+    socket->peer_window_scale = 0;
+    socket->window_scale_negotiated = false;
     socket->tx_cwnd = 3u * NET_TCP_MSS;
     socket->tx_ssthresh = NET_SOCKET_TX_CAP;
     socket->tx_rto_ms = NET_TCP_INITIAL_RTO_MS;
@@ -1760,11 +1762,13 @@ int net_socket_nodelay(int32_t handle, bool set, int *value)
 /** @brief Retain a listener's creation network in an IPv6 child and send SYN/ACK.
  * @param listener Listening socket. @param source Peer address. @param destination Local address.
  * @param source_port Peer port. @param ifindex Interface. @param seq Peer sequence.
- * @param window Peer window. @param mss Advertised peer MSS or zero.
+ * @param window Peer window. @param mss Peer MSS. @param peer_window_scale Peer shift.
+ * @param peer_window_scale_present Whether the peer offered Window Scale.
  * @return Child or null on a full queue, route failure, allocation or transmit failure. */
 struct net_socket *net_tcp_passive6(struct net_socket *listener,const struct in6_addr *source,
                                     const struct in6_addr *destination,uint16_t source_port,
-                                    uint32_t ifindex,uint32_t seq,uint16_t window,uint16_t mss)
+                                    uint32_t ifindex,uint32_t seq,uint16_t window,uint16_t mss,
+                                    uint8_t peer_window_scale,bool peer_window_scale_present)
 {
     if (!listener || listener->state != NET_TCP_LISTEN || tcp_pending(listener, false) >= listener->backlog) return NULL;
     struct net_ipv6_path path;
@@ -1783,6 +1787,8 @@ struct net_socket *net_tcp_passive6(struct net_socket *listener,const struct in6
     s->recv_hoplimit = listener->recv_hoplimit;
     s->local6 = *destination; s->remote6 = *source; s->remote_scope6 = scope; s->mtu6 = path.mtu;
     s->local_port = listener->local_port; s->remote_port = source_port; s->peer_mss = mss;
+    s->peer_window_scale = peer_window_scale;
+    s->window_scale_negotiated = peer_window_scale_present;
     s->remote_seq = seq + 1; s->peer_window = window; s->peer_window_seq = seq; s->peer_window_valid = true;
     s->state = NET_TCP_SYN_RECEIVED; s->status = RELIEFOS_NET_STATUS_TCP_TIMEOUT;
     s->local_seq = 0x4c4e0000u ^ (net_sequence++ << 8) ^ (uint32_t)time_uptime_ms();
@@ -1800,10 +1806,13 @@ struct net_socket *net_tcp_passive6(struct net_socket *listener,const struct in6
  * @param listener Listening socket. @param source Peer IPv4 host order.
  * @param destination Local IPv4 host order. @param source_port Peer port.
  * @param source_mac Borrowed next-hop MAC, null for loopback. @param seq Peer sequence.
- * @param window Peer window. @param mss Advertised MSS. @return Child or null on failure. */
+ * @param window Peer window. @param mss Peer MSS. @param peer_window_scale Peer shift.
+ * @param peer_window_scale_present Whether the peer offered Window Scale.
+ * @return Child or null on failure. */
 struct net_socket *net_tcp_passive4_on(uint32_t ifindex, struct net_socket *listener,uint32_t source,uint32_t destination,
                                     uint16_t source_port,const uint8_t *source_mac,
-                                    uint32_t seq,uint16_t window,uint16_t mss)
+                                    uint32_t seq,uint16_t window,uint16_t mss,
+                                    uint8_t peer_window_scale,bool peer_window_scale_present)
 {
     if (!listener || listener->state != NET_TCP_LISTEN || tcp_pending(listener, false) >= listener->backlog) return NULL;
     if (!source_mac && !net_interface_for_ipv4(listener->net_ns, source)) return NULL;
@@ -1822,6 +1831,8 @@ struct net_socket *net_tcp_passive4_on(uint32_t ifindex, struct net_socket *list
     s->bound = true; s->listener = listener; s->local_ip = destination; s->remote_ip = source;
     s->local6 = tcp6_map(destination); s->remote6 = tcp6_map(source);
     s->local_port = listener->local_port; s->remote_port = source_port; s->peer_mss = mss;
+    s->peer_window_scale = peer_window_scale;
+    s->window_scale_negotiated = peer_window_scale_present;
     if (source_mac) net_memcpy(s->dst_mac, source_mac, 6);
     s->remote_seq = seq + 1; s->peer_window = window; s->peer_window_seq = seq; s->peer_window_valid = true;
     s->state = NET_TCP_SYN_RECEIVED; s->status = RELIEFOS_NET_STATUS_TCP_TIMEOUT;
@@ -2050,7 +2061,7 @@ struct net_socket *net_tcp_passive4(struct net_socket *listener, uint32_t source
 {
     uint32_t index = source_mac ? net_interface_for_ipv4(listener ? listener->net_ns : NULL, destination) : 1;
     return net_tcp_passive4_on(index, listener, source, destination, source_port,
-                               source_mac, seq, window, mss);
+                               source_mac, seq, window, mss, 0, false);
 }
 /** @brief Forward an old ICMPv6 error call without an interface filter.
  * @param source Local. @param destination Peer. @param source_port Local port.

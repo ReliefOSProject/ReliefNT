@@ -68,7 +68,7 @@ static void audio_work(struct kernel_work *work,void *context)
  * A full NIC slice coalesces a successor; all callbacks use netdev owner pins.
  */
 static void network_rx_work(struct kernel_work *work,void *context)
-{ (void)work;(void)context;net_poll_rx_budget(32); }
+{ (void)work;(void)context;net_poll_rx_budget(64); }
 /** @brief Service dirty mapped pages and aged native metadata.
  * @param work Permanent storage work. @param context Unused NULL.
  */

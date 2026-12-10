@@ -181,7 +181,7 @@ void net_poll_rx_budget(uint32_t budget)
         previous=id;
         unsigned slice=0;
         bool more=false;
-        while (used<budget && slice<8) {
+        while (used<budget && slice<16) {
             ++used; ++slice;
             uint32_t length=0;
             int result=netdev_poll_notified(id,frame,sizeof(frame),&length);

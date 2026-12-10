@@ -64,6 +64,8 @@
 #define NET_BOOT_DHCP_ATTEMPTS 3u
 #define NET_BOOT_DHCP_TIMEOUT_MS 4000u
 #define NET_TCP_MSS 1460u
+#define NET_TCP_WINDOW_SCALE_MAX 14u
+#define NET_TCP_DEFAULT_WINDOW_SCALE 3u
 #define NET_TCP_LISTEN 4u
 #define NET_TCP_SYN_RECEIVED 5u
 #define NET_TCP_SYN_RETRANSMIT_MS 500u
@@ -73,9 +75,9 @@
 #define NET_ARP_CACHE_SIZE 8u
 #define NET_HTTP_DEFAULT_TIMEOUT_MS 8000u
 #define NET_HTTP_MAX_TIMEOUT_MS 10000u
-/* The full unscaled TCP window; scaling is not negotiated yet. */
-#define NET_SOCKET_RX_CAP 65535u
-#define NET_SOCKET_TX_CAP 65535u
+/* Scaling permits a 256 KiB socket window on low-latency LAN paths. */
+#define NET_SOCKET_RX_CAP (256u * 1024u)
+#define NET_SOCKET_TX_CAP (256u * 1024u)
 #ifndef NET_TCP_TRACE
 #define NET_TCP_TRACE 0
 #endif
@@ -175,6 +177,8 @@ struct net_socket {
     struct in6_addr local6, remote6;
     uint32_t scope6, remote_scope6, mtu6;
     uint16_t peer_mss;
+    uint8_t peer_window_scale;
+    bool window_scale_negotiated;
     bool ipv6, mapped, v6only, bound, reuse, dont_fragment;
     bool nodelay;
     int unicast_hops, mtu_discover;
@@ -717,7 +721,8 @@ uint32_t net_socket_mss(const struct net_socket *socket);
  * @return Child on successful SYN/ACK submission, otherwise null. */
 struct net_socket *net_tcp_passive6(struct net_socket *listener,const struct in6_addr *source,
                                     const struct in6_addr *destination,uint16_t source_port,
-                                    uint32_t ifindex,uint32_t seq,uint16_t window,uint16_t mss);
+                                    uint32_t ifindex,uint32_t seq,uint16_t window,uint16_t mss,
+                                    uint8_t peer_window_scale,bool peer_window_scale_present);
 /** @brief Create an IPv4 or mapped passive child without resolving ARP in receive context.
  * @param listener Listening endpoint. @param source Peer IPv4. @param destination Local IPv4.
  * @param source_port Peer port. @param source_mac Received next-hop Ethernet address.
@@ -1153,7 +1158,8 @@ void net_handle_tcp_on(struct net_namespace *ns, uint32_t ifindex, const uint8_t
  * @param window Peer window. @param mss MSS. @return Child or NULL. */
 struct net_socket *net_tcp_passive4_on(uint32_t ifindex, struct net_socket *listener,
     uint32_t source, uint32_t destination, uint16_t source_port, const uint8_t *source_mac,
-    uint32_t seq, uint16_t window, uint16_t mss);
+    uint32_t seq, uint16_t window, uint16_t mss, uint8_t peer_window_scale,
+    bool peer_window_scale_present);
 /** @brief Build and send a UDP frame on an explicit link.
  * @param ifindex Egress. @param mac Peer MAC. @param source Local. @param destination Peer.
  * @param source_port Local port. @param destination_port Peer port. @param payload Bytes.

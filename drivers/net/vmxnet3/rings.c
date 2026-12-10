@@ -184,9 +184,7 @@ int vmx_send(struct vmx_device *d, const void *frame, uint32_t length)
         return -11;
     }
     uint8_t *buffer = d->tx_data + index * VMX_BUFFER_BYTES;
-    const uint8_t *src = frame;
-    for (unsigned i = 0; i < length; ++i)
-        buffer[i] = src[i];
+    __builtin_memcpy(buffer, frame, length);
     d->tx[index].address = d->tx_data_pa + (uint64_t)index * VMX_BUFFER_BYTES;
     d->tx[index].b = (1u << 12) | (1u << 13); /* EOP, completion requested; no offloads. */
     __atomic_thread_fence(__ATOMIC_RELEASE);
@@ -241,9 +239,7 @@ int vmx_receive(struct vmx_device *d, void *frame, uint32_t capacity, uint32_t *
         rc = -74;
     if (rc == 1) {
         const uint8_t *source = d->rx_data + index * VMX_BUFFER_BYTES;
-        uint8_t *out = frame;
-        for (unsigned i = 0; i < bytes; ++i)
-            out[i] = source[i];
+        __builtin_memcpy(frame, source, bytes);
         if (length)
             *length = bytes;
     }

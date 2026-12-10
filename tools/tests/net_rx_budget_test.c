@@ -62,10 +62,10 @@ int main(void)
 {
     if (!net_poll_rx_budget) { fputs("FAIL: budgeted IRQ receive service is unavailable\n",stderr); return 1; }
     frames[0]=frames[1]=100; pending[0]=pending[1]=1;
-    net_poll_rx_budget(32);
-    assert(attempts==32 && delivered[0] && delivered[1]);
-    assert(delivered[0]+delivered[1]==32 && pending[0] && pending[1]);
-    assert(timers && timers<=32);
+    net_poll_rx_budget(64);
+    assert(attempts==64 && delivered[0]==32 && delivered[1]==32);
+    assert(pending[0] && pending[1]);
+    assert(timers && timers<=64);
     dropped=100; unsigned before=attempts;
     net_poll_rx_budget(32); assert(attempts-before==32);
     dropped=0; frames[0]=frames[1]=0;

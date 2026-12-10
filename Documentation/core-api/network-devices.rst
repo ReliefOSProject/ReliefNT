@@ -99,7 +99,7 @@ Validation
 ==========
 
 ``tools/test_net_device.py`` 验证多个 owner、独立回调、计数和索引生命周期。
-``tools/test_net_rx_budget.py`` 验证中断收包的公平调度、同步空轮询退出和 UDP
+``tools/test_net_rx_budget.py`` 验证 64 包中断收包预算、公平调度、同步空轮询退出和 UDP
 收包复查预算。e1000 与 e1000e 的宿主测试检查 DMA 环、描述符发布及 MSI 回退。
 ``tools/test_net_multi_interface.py`` 验证 ioctl、rtnetlink 和逐接口选路。
 ``tools/test_net_multinic_data.py`` 验证 ARP、UDP 输出和 AF_PACKET 隔离。

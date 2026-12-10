@@ -21,6 +21,60 @@ static struct net_interface devices[2] = {
 };
 static uint8_t wire[1514];
 static uint32_t wire_length, wire_index, transmissions;
+
+static uint32_t reference_checksum_partial(uint32_t sum, const uint8_t *data,
+                                           uint32_t length)
+{
+    while (length > 1) {
+        sum += net_get_u16(data);
+        data += 2;
+        length -= 2;
+    }
+    if (length)
+        sum += (uint16_t)data[0] << 8;
+    return sum;
+}
+
+static uint16_t reference_checksum_finish(uint32_t sum)
+{
+    while (sum >> 16)
+        sum = (sum & 0xffffu) + (sum >> 16);
+    return (uint16_t)~sum;
+}
+
+static void test_checksum_blocks(void)
+{
+    static const uint32_t lengths[] = {
+        0, 1, 2, 3, 7, 8, 9, 63, 64, 65, 1459, 1460, 1461, 4096,
+        65534, 65535
+    };
+    static const uint32_t seeds[] = {0, 0x12345678u, 0xfedcba98u};
+    uint8_t data[65543];
+    for (uint32_t i = 0; i < sizeof(data); ++i)
+        data[i] = (uint8_t)(i * 37u + 11u);
+
+    for (uint32_t offset = 0; offset < 8; ++offset) {
+        for (uint32_t length = 0; length <= 256; ++length) {
+            uint32_t expected = reference_checksum_partial(0, data + offset,
+                                                           length);
+            assert(net_checksum(data + offset, length) ==
+                   reference_checksum_finish(expected));
+        }
+        for (uint32_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); ++i) {
+            uint32_t length = lengths[i];
+            for (uint32_t j = 0; j < sizeof(seeds) / sizeof(seeds[0]); ++j) {
+                uint32_t expected = reference_checksum_partial(seeds[j],
+                    data + offset, length);
+                assert(net_checksum_partial(seeds[j], data + offset, length) ==
+                       expected);
+                assert(net_checksum_finish(net_checksum_partial(seeds[j],
+                    data + offset, length)) ==
+                       reference_checksum_finish(expected));
+            }
+        }
+    }
+}
+
 uint64_t time_uptime_ms(void) { return clock_ms; }
 uint32_t netdev_next(uint32_t after) { return after < 2 ? 2 : after == 2 ? 3 : 0; }
 const uint8_t *netdev_mac(uint32_t index) { assert(index==2 || index==3); return device_macs[index-2]; }
@@ -69,6 +123,7 @@ static void neighbor(uint32_t index, uint32_t ip, const uint8_t mac[6], uint16_t
 }
 int main(void)
 {
+    test_checksum_blocks();
     /* The same next-hop address is valid on two separate Ethernet links. */
     const uint32_t peer=0x0a000002;
     neighbor(2,peer,peer_macs[0],ARP_OPER_REPLY);

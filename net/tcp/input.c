@@ -25,7 +25,7 @@ static struct net_socket *net_socket_match(struct net_namespace *ns, uint32_t if
  * @note Accepted data and FINs wake blocked readers and notify poll readiness.
  */
 static void net_socket_handle_tcp(struct net_socket *socket, uint32_t seq,
-                                  uint32_t ack, uint16_t window,
+                                  uint32_t ack, uint32_t window,
                                   uint8_t flags,
                                   const uint8_t *payload,
                                   uint32_t payload_len);
@@ -42,23 +42,37 @@ int net_tcp_seq_after_or_equal(uint32_t a, uint32_t b)
     return (int32_t)(a - b) >= 0;
 }
 
-/** @brief Parse an MSS option from a validated TCP SYN header.
+/** @brief Parse MSS and Window Scale options from a validated TCP SYN header.
  * @param tcp Borrowed TCP header. @param header Header length in bytes.
- * @return Peer MSS, or 1220 when no valid MSS option is supplied. */
-static uint16_t net_tcp6_syn_mss(const uint8_t *tcp, uint32_t header)
+ * @param mss Receives peer MSS, or 1220 when none is valid.
+ * @param window_scale Receives the clamped peer scaling shift.
+ * @param window_scale_present Receives whether a valid Window Scale was offered.
+ * @return False when an option's framing is malformed. */
+static bool net_tcp_parse_syn_options(const uint8_t *tcp, uint32_t header,
+                                      uint16_t *mss, uint8_t *window_scale,
+                                      bool *window_scale_present)
 {
+    *mss = 1220;
+    *window_scale = 0;
+    *window_scale_present = false;
     for (uint32_t i = 20; i < header;) {
         uint8_t kind = tcp[i];
         if (!kind) break;
         if (kind == 1) { ++i; continue; }
-        if (i + 1 >= header || tcp[i + 1] < 2 || tcp[i + 1] > header - i) break;
+        if (i + 1 >= header || tcp[i + 1] < 2 || tcp[i + 1] > header - i)
+            return false;
         if (kind == 2 && tcp[i + 1] == 4) {
-            uint16_t mss = net_get_u16(tcp + i + 2);
-            return mss ? mss : 1220;
+            uint16_t offered_mss = net_get_u16(tcp + i + 2);
+            if (offered_mss) *mss = offered_mss;
+        } else if (kind == 3 && tcp[i + 1] == 3) {
+            uint8_t shift = tcp[i + 2];
+            *window_scale = shift > NET_TCP_WINDOW_SCALE_MAX
+                ? NET_TCP_WINDOW_SCALE_MAX : shift;
+            *window_scale_present = true;
         }
         i += tcp[i + 1];
     }
-    return 1220;
+    return true;
 }
 
 /** @brief Match and deliver a validated IPv6 TCP segment to the shared state machine.
@@ -90,9 +104,17 @@ void net_tcp6_input(struct net_namespace *ns, const struct in6_addr *source, con
                    !__builtin_memcmp(&s->local6, destination, sizeof(*destination)) &&
                    (!s->remote_scope6 || s->remote_scope6 == ifindex)) { match = s; break; }
     }
-    uint16_t mss = (flags & TCP_FLAG_SYN) ? net_tcp6_syn_mss(tcp, header) : 0;
+    uint16_t mss = 0;
+    uint8_t peer_window_scale = 0;
+    bool peer_window_scale_present = false;
+    if ((flags & TCP_FLAG_SYN) &&
+        !net_tcp_parse_syn_options(tcp, header, &mss, &peer_window_scale,
+                                   &peer_window_scale_present))
+        return;
     if (!match && listener && (flags & (TCP_FLAG_SYN | TCP_FLAG_ACK | TCP_FLAG_RST)) == TCP_FLAG_SYN) {
-        (void)net_tcp_passive6(listener, source, destination, source_port, ifindex, seq, window, mss);
+        (void)net_tcp_passive6(listener, source, destination, source_port,
+            ifindex, seq, window, mss, peer_window_scale,
+            peer_window_scale_present);
         return;
     }
     if (!match) {
@@ -107,7 +129,15 @@ void net_tcp6_input(struct net_namespace *ns, const struct in6_addr *source, con
         }
         return;
     }
-    if (mss) match->peer_mss = mss;
+    if (flags & TCP_FLAG_SYN) {
+        match->peer_mss = mss;
+        if (match->state == RELIEFOS_NET_TCP_SYN_SENT &&
+            (flags & (TCP_FLAG_SYN | TCP_FLAG_ACK)) ==
+                (TCP_FLAG_SYN | TCP_FLAG_ACK) && ack == match->local_seq) {
+            match->peer_window_scale = peer_window_scale;
+            match->window_scale_negotiated = peer_window_scale_present;
+        }
+    }
     net_socket_handle_tcp(match, seq, ack, window, flags, tcp + header, length - header);
 }
 
@@ -200,13 +230,34 @@ void net_handle_tcp_on(struct net_namespace *ns, uint32_t ifindex, const uint8_t
                 (__builtin_memcmp(&listener->local6, &any, sizeof(any)) &&
                  __builtin_memcmp(listener->local6.s6_addr, mapped_prefix, sizeof(mapped_prefix))))) continue;
             listening = true;
-            (void)net_tcp_passive4_on(ifindex, listener, src_ip, dst_ip, src_port, source_mac, seq, window,
-                                   net_tcp6_syn_mss(tcp, hdr_len));
+            uint16_t mss;
+            uint8_t peer_window_scale;
+            bool peer_window_scale_present;
+            if (!net_tcp_parse_syn_options(tcp, hdr_len, &mss,
+                    &peer_window_scale, &peer_window_scale_present))
+                return;
+            (void)net_tcp_passive4_on(ifindex, listener, src_ip, dst_ip,
+                src_port, source_mac, seq, window, mss, peer_window_scale,
+                peer_window_scale_present);
             break;
         }
     }
     if (matched) {
-        if (matched && (flags & TCP_FLAG_SYN)) matched->peer_mss = net_tcp6_syn_mss(tcp, hdr_len);
+        if (flags & TCP_FLAG_SYN) {
+            uint16_t mss;
+            uint8_t peer_window_scale;
+            bool peer_window_scale_present;
+            if (!net_tcp_parse_syn_options(tcp, hdr_len, &mss,
+                    &peer_window_scale, &peer_window_scale_present))
+                return;
+            matched->peer_mss = mss;
+            if (matched->state == RELIEFOS_NET_TCP_SYN_SENT &&
+                (flags & (TCP_FLAG_SYN | TCP_FLAG_ACK)) ==
+                    (TCP_FLAG_SYN | TCP_FLAG_ACK) && ack == matched->local_seq) {
+                matched->peer_window_scale = peer_window_scale;
+                matched->window_scale_negotiated = peer_window_scale_present;
+            }
+        }
         net_socket_handle_tcp(matched, seq, ack, window, flags, tcp + hdr_len, payload_len);
     } else if (!listening && !(flags & TCP_FLAG_RST) && source_mac) {
         struct net_socket reply = {.net_ns=ns,.ifindex=ifindex,.local_ip=dst_ip,.remote_ip=src_ip,.local_port=dst_port,.remote_port=src_port};
@@ -320,7 +371,7 @@ static struct net_socket *net_socket_match(struct net_namespace *ns, uint32_t if
  * @note Accepted data and FINs wake blocked readers and notify poll readiness.
  */
 static void net_socket_handle_tcp(struct net_socket *socket, uint32_t seq,
-                                  uint32_t ack, uint16_t window,
+                                  uint32_t ack, uint32_t window,
                                   uint8_t flags,
                                   const uint8_t *payload,
                                   uint32_t payload_len)
@@ -328,6 +379,8 @@ static void net_socket_handle_tcp(struct net_socket *socket, uint32_t seq,
     if (!socket) {
         return;
     }
+    if (!(flags & TCP_FLAG_SYN) && socket->window_scale_negotiated)
+        window <<= socket->peer_window_scale;
     if (net_socket_trace_tls(socket)) {
         console_debug("[net] tls rx socket=%d state=%u flags=0x%x seq=%u ack=%u payload=%u expected=%u\n",
                        socket->handle, socket->state, flags, seq, ack,
