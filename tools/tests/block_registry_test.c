@@ -35,6 +35,7 @@ static int budget=-1;
 static bool probe_registration=true;
 static unsigned reads,writes,flushes,stops,releases,exits;
 static int read_result,flush_result;
+static bool probe_boot_media_during_write;
 static bool stop_ready=true;
 static unsigned char media[4096];
 
@@ -74,7 +75,19 @@ static int read_blocks(void *context,uint64_t first,uint32_t count,void *output)
     memcpy(output,media+first*512,count*512);return 0;
 }
 static int write_blocks(void *context,uint64_t first,uint32_t count,const void *input)
-{assert(context==media && owner.runtime->executing);++writes;memcpy(media+first*512,input,count*512);return 0;}
+{
+    assert(context==media && owner.runtime->executing);
+    if (probe_boot_media_during_write) {
+        struct block_device_ref source = {0};
+        assert(!block_device_get(registration.info.device, &source));
+        uint64_t generation = block_device_lookup_generation(&source);
+        assert(register_block_boot_media(&builtin, &source, generation) == -EBUSY);
+        block_device_put(&source);
+    }
+    ++writes;
+    memcpy(media+first*512,input,count*512);
+    return 0;
+}
 static int flush_blocks(void *context)
 {assert(context==media && owner.runtime->executing);++flushes;return flush_result;}
 static int stop_controller(void *context)
@@ -89,6 +102,42 @@ static struct module_runtime *start_owner(void)
     owner.init=init_owner;owner.exit=exit_owner;owner.runtime=runtime;
     runtime->owner=&owner;runtime->state=MODULE_COMING;module_list=runtime;
     return runtime;
+}
+
+static void test_boot_media(void)
+{
+    struct module_runtime *runtime = start_owner();
+    runtime->state = MODULE_LIVE;
+    struct block_device_ref source = {0}, optical = {0};
+    struct block_device_info info;
+    unsigned char bytes[2048] = {0};
+    assert(!register_block_device(&registration));
+    assert(!block_device_get(registration.info.device, &source));
+    uint64_t generation = block_device_lookup_generation(&source);
+    probe_boot_media_during_write = true;
+    assert(!block_device_write(&source, 0, 1, bytes));
+    probe_boot_media_during_write = false;
+    assert(register_block_boot_media(&builtin, &source, generation) == -EAGAIN);
+    assert(block_device_get(builtin.info.device, &optical) == -ENODEV);
+    assert(!block_device_info(&source, &info) && !(info.flags & BLOCK_DEVICE_READ_ONLY));
+
+    generation = block_device_lookup_generation(&source);
+    assert(!register_block_boot_media(&builtin, &source, generation));
+    assert(!block_device_get(builtin.info.device, &optical));
+    assert(!block_device_info(&source, &info) && (info.flags & BLOCK_DEVICE_READ_ONLY));
+    unsigned previous_writes = writes;
+    assert(block_device_write(&source, 0, 1, bytes) == -EROFS && writes == previous_writes);
+    assert(block_device_lookup_generation(&source) == generation);
+    assert(!block_device_read(&optical, 0, 1, bytes) && !memcmp(bytes, media, sizeof(bytes)));
+
+    assert(!disconnect_block_device(&registration));
+    assert(block_device_read(&optical, 0, 1, bytes) == -ENODEV);
+    assert(!block_device_lookup_generation(&optical));
+    block_device_put(&source);
+    assert(!unregister_block_device(&registration));
+    assert(!module_unload("test_block", 0));
+    block_device_put(&optical);
+    assert(!unregister_block_device(&builtin) && !allocations);
 }
 
 int main(void)
@@ -194,5 +243,6 @@ int main(void)
         assert(block_device_get(0x801,&ref)==-ENODEV);
         assert(!module_unload("test_block",0) && !allocations && failure<10);
     }
-    puts("PASS block registry: actual module/I/O pins, COMING, bounds, read-only, callbacks unlocked, STOP retry and OOM cleanup");
+    test_boot_media();
+    puts("PASS block registry: module/I/O pins, boot-media protection, disconnect, STOP retry and OOM cleanup");
 }

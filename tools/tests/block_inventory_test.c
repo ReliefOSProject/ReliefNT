@@ -8,6 +8,7 @@
 #include <string.h>
 #include <strings.h>
 #include <reliefnt/proc_stats.h>
+#include <reliefnt/storage_cache.h>
 /* This transport-only fixture has no scheduled caller or elapsed clock. */
 struct task *sched_current_task(void)
 {
@@ -20,6 +21,14 @@ uint32_t sched_current_pid(void)
 uint64_t time_uptime_ms(void)
 {
     return 0;
+}
+void storage_filesystem_cache_event_device(const struct block_device *device,
+                                           uint64_t lba, uint32_t sectors)
+{
+    (void)device;
+    (void)lba;
+    (void)sectors;
+    abort();
 }
 static unsigned allocations;
 static bool fail_allocation;
@@ -55,6 +64,36 @@ static int no_read(void *context,uint64_t first,uint32_t count,void *bytes)
 static int no_write(void *context,uint64_t first,uint32_t count,const void *bytes)
 {(void)context;(void)first;(void)count;(void)bytes;abort();}
 static const struct block_device_operations ops={.read=no_read,.write=no_write};
+static void boot_media_flags(void)
+{
+    static const struct block_device_operations optical_ops = {.read = no_read};
+    struct block_device_registration source = {
+        .info = {.device = block_device_allocate_number(false), .blocks = 4096,
+                 .block_size = 512, .max_blocks = 64, .transport = STORAGE_TRANSPORT_USB,
+                 .flags = BLOCK_DEVICE_WRITE_THROUGH},
+        .operations = &ops,
+    };
+    struct block_device_registration optical = {
+        .info = {.device = block_device_allocate_number(true), .blocks = 1024,
+                 .block_size = 2048, .max_blocks = 32,
+                 .flags = BLOCK_DEVICE_READ_ONLY | BLOCK_DEVICE_OPTICAL},
+        .operations = &optical_ops,
+    };
+    uint32_t slot = g_install_disk_count;
+    assert(!register_block_device(&source));
+    assert(!storage_refresh_disks());
+    assert(g_install_disks[slot].device == source.info.device);
+    assert(!(g_install_disks[slot].flags & BLOCK_DEVICE_READ_ONLY));
+    struct block_device_ref ref = {0};
+    assert(!block_device_get(source.info.device, &ref));
+    assert(!register_block_boot_media(&optical, &ref, block_device_lookup_generation(&ref)));
+    assert(!storage_refresh_disks());
+    assert(g_install_disks[slot].flags & BLOCK_DEVICE_READ_ONLY);
+    block_device_put(&ref);
+    assert(!unregister_block_device(&optical));
+    assert(!unregister_block_device(&source));
+    assert(!storage_refresh_disks());
+}
 static void replug_names(uint8_t transport)
 {
     struct block_device_registration old[4],fresh[4];struct block_device_ref held[4]={0};
@@ -161,6 +200,7 @@ int main(void)
     uint32_t remaining=99;assert(!storage_install_list_disks(NULL,0,&remaining) && !remaining);
     assert(g_install_disk_count==67 && allocations==1); /* One permanent metadata array, no registry leak. */
     replug_names(STORAGE_TRANSPORT_USB);
+    boot_media_flags();
     replug_names(STORAGE_TRANSPORT_IDE_PIO);
     puts("PASS actual inventory64 reloads: same physical name, new dev_t, stale IDs never alias and no sixteen-cycle exhaustion");
 }

@@ -41,6 +41,18 @@ bool efi_fs_ready(void);
 int efi_boot_memory_map(uint64_t system_table_addr, void *buffer,
                         uint64_t buffer_bytes, uint64_t *out_entry_size,
                         uint32_t *out_entry_count);
+/** @brief Read a firmware variable while the loader's EFI mappings are active.
+ * @param system_table_addr Reachable live EFI system table.
+ * @param name NUL-terminated UTF-16 variable name.
+ * @param guid Sixteen bytes of the EFI vendor GUID in wire order.
+ * @param data Caller-owned writable buffer.
+ * @param size In/out buffer capacity and returned data size.
+ * @param attributes Optional output for the EFI variable attributes.
+ * @return Zero on success or a negative errno. Does not use EFI filesystem state.
+ */
+int efi_boot_get_variable(uint64_t system_table_addr, const uint16_t *name,
+                          const uint8_t guid[16], void *data, uint64_t *size,
+                          uint32_t *attributes);
 /**
  * @brief Capture the final map and end live EFI boot services with its map key.
  * @param system_table_addr Reachable live EFI system table.
