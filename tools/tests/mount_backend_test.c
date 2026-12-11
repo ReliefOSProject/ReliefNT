@@ -3745,7 +3745,7 @@ static void devtmpfs_block_reread(const struct vfs_path *devices)
     memcpy(gpt[1],&entry,sizeof(entry));
     assert(!storage_disk_block_write(disk,-1,512,gpt,sizeof(gpt),&done) && done==sizeof(gpt));
     assert(!storage_disk_block_reread(disk));
-    assert(!devtmpfs_refresh());
+    assert(!devtmpfs_pending());
     assert(!vfs_path_lookup_child(devices,name+5,&node));
     struct linux_stat_abi stat;
     assert(!vfs_path_stat(&node,&stat) && stat.st_mode==(LINUX_S_IFBLK|0600));
@@ -3755,7 +3755,7 @@ static void devtmpfs_block_reread(const struct vfs_path *devices)
     /* A second reread must retire the stale node even while the disk remains. */
     memset(gpt,0,sizeof(gpt));
     assert(!storage_disk_block_write(disk,-1,512,gpt,sizeof(gpt),&done) && done==sizeof(gpt));
-    assert(!storage_disk_block_reread(disk) && !devtmpfs_refresh());
+    assert(!storage_disk_block_reread(disk) && !devtmpfs_pending());
     assert(vfs_path_lookup_child(devices,name+5,&node)==-ENOENT);
     assert(!unregister_block_device(&device) && !devtmpfs_refresh());
     free(media);

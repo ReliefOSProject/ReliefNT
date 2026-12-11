@@ -516,12 +516,12 @@ int storage_disk_block_write(uint32_t disk_id, int32_t partition_index,
                              uint64_t offset, const void *buffer, uint32_t length,
                              uint32_t *out_written);
 /**
- * @brief Invalidate a discovered disk's partition cache after excluding active mounts.
+ * @brief Rescan a discovered disk and publish its partition devices.
  * @param disk_id Borrowed registered whole-disk identifier.
- * @return Zero or negative ownership/discovery/protected-root/busy errno.
+ * @return Zero after publication or a negative errno.
  * Storage execution ownership required; no namespace or module lock spans
  * preparation I/O. Actual volume memberships, including detached held ones,
- * keep the disk busy. A successful reread queues shared devtmpfs reconciliation.
+ * keep the disk busy. The kernel updates any live devtmpfs before returning success.
  */
 int storage_disk_block_reread(uint32_t disk_id);
 /**
