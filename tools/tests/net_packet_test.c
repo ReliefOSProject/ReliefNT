@@ -68,6 +68,16 @@ uint32_t net_interface_index(struct net_namespace *ns, const char *name)
 bool net_interface_name(struct net_namespace *ns, uint32_t index, char out[16])
 { if (!net_interface_exists(ns, index)) return false; strcpy(out,index == 1 ? "lo" : index == 2 ? "eth0" : "eth1"); return true; }
 uint32_t net_interface_for_ipv4(struct net_namespace *ns, uint32_t ip) { return (ip >> 24) == 127 ? 1 : 0; }
+int net_ipv4_route_lookup(struct net_namespace *ns, uint32_t destination,
+                          uint32_t source, uint32_t scope, struct net_ipv4_path *path)
+{
+    (void)ns;
+    (void)destination;
+    (void)source;
+    (void)scope;
+    (void)path;
+    return -LINUX_ENETUNREACH;
+}
 uint32_t netdev_next(uint32_t after) { return after < 2 ? 2 : after == 2 ? 3 : 0; }
 uint32_t net_interface_next(struct net_namespace *ns, uint32_t after)
 { return after < NET_IF_LOOPBACK ? NET_IF_LOOPBACK : ns ? 0 : netdev_next(after); }
@@ -88,35 +98,49 @@ static void test_packet_namespace_owner(void)
     assert(!user_namespace_create(&current, &owner));
     assert(!user_namespace_create(&current, &sibling));
     assert(!net_namespace_create(owner, &ns));
-    const int families[] = {AF_INET, AF_INET6, AF_PACKET, AF_INET6};
-    for (unsigned i = 0; i < 4; ++i) {
-        int type = i == 3 ? SOCK_DGRAM : SOCK_RAW;
-        int protocol = i == 3 ? IPPROTO_ICMPV6 : 1;
+    const int families[] = {AF_INET, AF_INET6, AF_PACKET};
+    for (unsigned i = 0; i < sizeof(families) / sizeof(families[0]); ++i) {
         current.user_ns = owner;
         current.net_ns = ns;
         current.cap_effective = 1ULL << CAP_NET_RAW;
         unsigned before = allocations;
         allocation_fail_after = 0;
-        assert(syscall_packet(__NR_socket, families[i], type, protocol, 0, 0, 0) == -LINUX_ENOMEM);
+        assert(syscall_packet(__NR_socket, families[i], SOCK_RAW, 1, 0, 0, 0) == -LINUX_ENOMEM);
         allocation_fail_after = -1;
         assert(allocations == before && ns->references == 1);
         fail_fd = true;
-        assert(syscall_packet(__NR_socket, families[i], type, protocol, 0, 0, 0) == -LINUX_EMFILE);
+        assert(syscall_packet(__NR_socket, families[i], SOCK_RAW, 1, 0, 0, 0) == -LINUX_EMFILE);
         fail_fd = false;
         assert(allocations == before && ns->references == 1);
-        assert(syscall_packet(__NR_socket, families[i], type, protocol, 0, 0, 0) == 3);
+        assert(syscall_packet(__NR_socket, families[i], SOCK_RAW, 1, 0, 0, 0) == 3);
         assert(task_packet_namespace(&description) == ns && ns->references == 2);
         task_packet_release(&description);
         assert(ns->references == 1 && allocations == before);
         current.user_ns = sibling;
-        assert(syscall_packet(__NR_socket, families[i], type, protocol, 0, 0, 0) == -LINUX_EPERM);
+        assert(syscall_packet(__NR_socket, families[i], SOCK_RAW, 1, 0, 0, 0) == -LINUX_EPERM);
         current.user_ns = owner;
         current.cap_effective = 0;
-        assert(syscall_packet(__NR_socket, families[i], type, protocol, 0, 0, 0) == -LINUX_EPERM);
+        assert(syscall_packet(__NR_socket, families[i], SOCK_RAW, 1, 0, 0, 0) == -LINUX_EPERM);
         current.cap_effective = 1ULL << CAP_NET_RAW;
         current.net_ns = NULL;
-        assert(syscall_packet(__NR_socket, families[i], type, protocol, 0, 0, 0) == -LINUX_EPERM);
+        assert(syscall_packet(__NR_socket, families[i], SOCK_RAW, 1, 0, 0, 0) == -LINUX_EPERM);
     }
+    const uint32_t allowed_groups[] = {1000, 1000};
+    current.net_ns = ns;
+    current.user_ns = owner;
+    current.egid = 1000;
+    assert(syscall_packet(__NR_socket, AF_INET6, SOCK_DGRAM, IPPROTO_ICMPV6, 0, 0, 0) == -LINUX_EACCES);
+    net_ping_group_set(ns, allowed_groups);
+    current.cap_effective = 0;
+    assert(syscall_packet(__NR_socket, AF_INET, SOCK_DGRAM, IPPROTO_ICMP, 0, 0, 0) == 3);
+    assert(task_packet_namespace(&description) == ns);
+    task_packet_release(&description);
+    assert(syscall_packet(__NR_socket, AF_INET6, SOCK_DGRAM, IPPROTO_ICMPV6, 0, 0, 0) == 3);
+    assert(task_packet_namespace(&description) == ns);
+    task_packet_release(&description);
+    current.net_ns = NULL;
+    assert(syscall_packet(__NR_socket, AF_INET, SOCK_DGRAM, IPPROTO_ICMP, 0, 0, 0) == -LINUX_EACCES);
+    assert(ns->references == 1);
     current = saved;
     net_namespace_put(ns);
     user_namespace_put(owner);

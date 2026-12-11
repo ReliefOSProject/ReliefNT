@@ -26,7 +26,6 @@ DRIVER_V2 = ROOT / "tools/tests/fixtures/driver-api-v2.json"
 # Headers that hold user/kernel wire contracts (pre- and post-split).
 WIRE_HEADERS = [
     "uapi/reliefos/auth_user.h", "uapi/reliefos/fs_abi.h",
-    "uapi/reliefos/rootfs.h", "uapi/reliefos/syscall_abi.h",
     "reliefos/audio.h", "reliefos/auth.h", "reliefos/device.h",
     "reliefos/driver.h", "reliefos/elf_abi.h", "reliefos/gpu.h", "reliefos/inputm.h",
     "reliefos/net.h", "reliefos/pty.h", "reliefos/signal.h",
@@ -41,7 +40,6 @@ WIRE_HEADERS = [
 
 # Numeric constants whose value is ABI (ioctl/magic/version/enum encodings).
 CONSTANTS = [
-    "RELIEFOS_SYS_NICE",
     "RELIEFOS_DRIVER_MODULE_MAGIC", "RELIEFOS_DRIVER_ABI_VERSION",
     "RELIEFOS_DRIVER_CONTROL_IOCTL",
     "RELIEFOS_VT_GETGENERATION", "RELIEFOS_EVIOCSVT",

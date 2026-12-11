@@ -1338,18 +1338,6 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
         kernel_signal_translate_user_info(current, target, &info);
         return sched_signal_user_process_info(target->pid, signal_number, &info);
     }
-    if (number == RELIEFOS_SYS_NICE) {
-        struct task *task = sched_current_task();
-        if (!task) return -LINUX_ESRCH;
-        int increment = (int32_t)a0;
-        if (increment < -40) increment = -40;
-        if (increment > 40) increment = 40;
-        int priority;
-        int result = sched_task_priority_set(task->pid, task->priority + increment,
-                                             task, &priority);
-        if (result) return result == -LINUX_EACCES ? -LINUX_EPERM : result;
-        return 20 - priority;
-    }
     if (number == LINUX_SYS_GETPRIORITY || number == LINUX_SYS_SETPRIORITY)
         return process_priority(sched_current_task(),(int32_t)a0,(uint32_t)a1,(int32_t)a2,
                                 number == LINUX_SYS_SETPRIORITY);

@@ -16,7 +16,6 @@
 #include <linux/prctl.h>
 #include <linux/membarrier.h>
 #include <linux/openat2.h>
-#include <reliefos/syscall_abi.h>
 
 struct storage_node;
 struct linux_siginfo;
