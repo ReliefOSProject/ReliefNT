@@ -38,7 +38,6 @@ enum attribute {
     A_PCI_UEVENT,
     A_BLOCK_NUMBER,
     A_BLOCK_TEXT,
-    A_BLOCK_FS_TEXT,
     A_DRM_DEV,
     A_DRM_UEVENT,
     A_DRM_RENDER_DEV,
