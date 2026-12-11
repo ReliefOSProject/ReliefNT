@@ -247,19 +247,6 @@ static int proc_userns_key(const char *name, struct task **target,
     return kind;
 }
 
-/** @brief Preserve the established private status fields alongside Linux fields.
- * @param task Borrowed live task. @param stream Required output stream.
- * Execution-owned metadata only; no allocation or retained references.
- */
-void proc_task_identity_fields(const struct task *task, struct text_stream *stream)
-{
-    text_string(stream, "ReliefOSRole:\t");
-    text_unsigned(stream, task->role);
-    text_string(stream, "\nReliefOSFlags:\t");
-    text_unsigned(stream, task->flags);
-    text_string(stream, "\n");
-}
-
 /** @brief Resolve a live task-relative OOM control key.
  * @param name Intrinsic key. @param task Optional borrowed live target output.
  * @return One for oom_score_adj, two for oom_score, or zero for other keys.

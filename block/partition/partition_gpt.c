@@ -63,7 +63,7 @@ static int disk_partition_export(uint32_t disk_id, struct install_disk_state *di
                                  struct reliefos_disk_partition *out);
 
 /**
- * @brief Formats a validated data extent using the selected ReliefOS filesystem.
+ * @brief Formats a validated data extent using the selected filesystem.
  * @param disk Prepared block-disk state.
  * @param entry GPT partition entry defining the data extent.
  * @param filesystem Selected RELIEFOS_DISK_FILESYSTEM value.
@@ -334,10 +334,6 @@ int disk_partition_mutable(const struct install_disk_state *disk)
     /* The legacy GPT/format editor writes fixed-size sector images. A native
      * 4Kn disk is usable through block nodes, not this custom writer. */
     if (disk_logical_block_size(disk) != SECTOR_SIZE) return -EOPNOTSUPP;
-    /* When booted from the installer ISO, / is the writable RAM root and the
-     * physical disks are installation targets, even if probing them first
-     * found an existing ReliefOS root. Keep the boot-disk guard for normal disk
-     * boots while allowing the ISO's advanced environment to manage targets. */
 #ifdef CONFIG_SWAP
     if (disk->device) {
         struct block_device_ref ref={0};int rc=block_device_get(disk->device,&ref);
@@ -364,7 +360,7 @@ int disk_filesystem_format_supported(uint32_t filesystem)
 }
 
 /**
- * @brief Formats a validated data extent using the selected ReliefOS filesystem.
+ * @brief Formats a validated data extent using the selected filesystem.
  * @param disk Prepared block-disk state.
  * @param entry GPT partition entry defining the data extent.
  * @param filesystem Selected RELIEFOS_DISK_FILESYSTEM value.

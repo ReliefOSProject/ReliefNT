@@ -127,6 +127,8 @@ static void namespace_status(void)
     assert(strstr(output, "Uid:\t0\t1\t2\t65534\n"));
     assert(strstr(output, "Gid:\t40\t41\t42\t65534\n"));
     assert(strstr(output, "Groups:\t40 43 65534 \n"));
+    assert(!strstr(output, "\nReliefOSRole:"));
+    assert(!strstr(output, "\nReliefOSFlags:"));
     read_all("/proc/100/task/100/status");
     assert(strstr(output, "Uid:\t0\t1\t2\t65534\n"));
 

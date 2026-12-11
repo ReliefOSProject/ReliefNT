@@ -323,7 +323,7 @@ static void test_parse_super_valid(void)
     assert(storage_ext4_parse_super(raw, 1024, &view) == 0);
     for (int i = 0; i < 16; i++)
         assert(view.uuid[i] == (uint8_t)(0xa0 + i));
-    assert(strcmp(view.volume_name, "RELIEFOS") == 0);
+    assert(view.volume_name[0] == '\0');
     puts("PASS parse_super identity");
 
     /* raw_len larger than the superblock is fine. */

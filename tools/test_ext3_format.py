@@ -160,7 +160,7 @@ def exercise_replay(work, format_binary):
     run([cc, *flags, "-D_GNU_SOURCE", "-DRELIEFOS_STORAGE_STANDALONE_TU",
          "-include", storage, "tools/tests/ext4_journal_test.c", *sources, "-o", journal_test])
     run([cc, *flags, "tools/tests/ext4_vfs_read_test.c", "fs/tmpfs/core.c",
-         "mm/physical/proc.c", "lib/text_utf16.c", "-o", vfs_read])
+         "mm/physical/proc.c", "lib/text_utf16.c", "drivers/storage/nvme/queue.c", "-o", vfs_read])
     print(run([journal_test, base, match[1], "0", committed, prefix]), end="")
     run(["e2fsck", "-f", "-n", str(committed) + ".clean"])
     expected = bytes.fromhex("c03b3998") + b"c" * (BLOCK - 4) + original[BLOCK:]

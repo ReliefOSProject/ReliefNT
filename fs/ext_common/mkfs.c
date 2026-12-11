@@ -372,7 +372,6 @@ static int install_format_ext_family(struct install_disk_state *disk, uint64_t s
     super.feature_compat = ext3_volume ? EXT4_FEATURE_COMPAT_HAS_JOURNAL : 0u;
     super.feature_incompat = EXT2_FEATURE_INCOMPAT_FILETYPE |
                              (ext4 ? EXT4_FEATURE_INCOMPAT_EXTENTS : 0u);
-    storage_memcpy(super.volume_name, "RELIEFOS", 8u);
 
     if (ext3_volume) {
         /* Invalidate old primary and backup copies before changing group data. */
