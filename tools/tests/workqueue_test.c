@@ -80,8 +80,14 @@ int main(void)
     assert(notifications==1);
     assert(kernel_workqueue_due() && pump()==1 && calls==1 && !kernel_workqueue_due());
     assert(kernel_queue_delayed_work(&first,3));assert(!pump());
-    ticks=2;kernel_workqueue_tick();assert(!kernel_workqueue_due());
-    ticks=3;kernel_workqueue_tick();assert(kernel_workqueue_due() && pump()==1 && calls==2);
+    unsigned wakes=notifications;
+    ticks=2;kernel_workqueue_tick();assert(!kernel_workqueue_due() && notifications==wakes);
+    ticks=3;kernel_workqueue_tick();assert(kernel_workqueue_due() && notifications==wakes+1);
+    /* A worker can consume the wake without claiming this due generation. */
+    ticks=4;kernel_workqueue_tick();assert(notifications==wakes+2);
+    assert(pump()==1 && calls==2);
+    wakes=notifications;
+    ticks=5;kernel_workqueue_tick();assert(!kernel_workqueue_due() && notifications==wakes);
     assert(kernel_queue_delayed_work(&first,10));assert(!kernel_work_cancel_sync(&first));
     ticks=30;assert(!pump() && calls==2);
     assert(kernel_queue_delayed_work(&first,100));assert(!kernel_work_flush(&first));
