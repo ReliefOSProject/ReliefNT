@@ -28,19 +28,7 @@ struct reliefos_permissions {
 /** @brief Publish the initial root and virtual system filesystems. */
 int storage_namespace_bootstrap(void);
 
-/* Legacy installation records are internal-only while boot storage is being
- * simplified.  They are deliberately absent from the public SDK; userland
- * reaches disks exclusively through /dev and Linux-compatible interfaces. */
-#define RELIEFOS_INSTALL_MAX_DISKS 8U
-#define RELIEFOS_INSTALL_DISK_FLAG_BOOT_ROOT 0x00000001U
-#define RELIEFOS_INSTALL_DISK_FLAG_TARGET_MOUNTED 0x00000002U
 #define RELIEFOS_DISK_MAX_PARTITIONS 128U
-#define RELIEFOS_DISK_PARTITION_NAME_LEN 72U
-#define RELIEFOS_DISK_PARTITION_TYPE_BASIC_DATA 1U
-#define RELIEFOS_DISK_PARTITION_TYPE_ESP 2U
-#define RELIEFOS_DISK_PARTITION_TYPE_LINUX 3U
-#define RELIEFOS_DISK_PARTITION_EDIT_TYPE 0x00000001U
-#define RELIEFOS_DISK_PARTITION_EDIT_NAME 0x00000002U
 #define RELIEFOS_DISK_FILESYSTEM_UNKNOWN 0U
 #define RELIEFOS_DISK_FILESYSTEM_FAT32 1U
 #define RELIEFOS_DISK_FILESYSTEM_EXT2 2U
@@ -49,33 +37,6 @@ int storage_namespace_bootstrap(void);
 #define RELIEFOS_DISK_FILESYSTEM_EXT4 5U
 #define RELIEFOS_DISK_FILESYSTEM_EXT3 6U
 #define RELIEFOS_DISK_FILESYSTEM_SQUASHFS 7U
-#define RELIEFOS_DISK_PARTITION_FLAG_ESP 0x00000001U
-#define RELIEFOS_DISK_PARTITION_FLAG_BOOT_ROOT 0x00000002U
-#define RELIEFOS_DISK_PARTITION_FLAG_TARGET_MOUNTED 0x00000004U
-#define RELIEFOS_DISK_PARTITION_FLAG_PROTECTED 0x00000008U
-#define RELIEFOS_DISK_PARTITION_FLAG_MOUNTED 0x00000010U
-#define RELIEFOS_DISK_GPT_INITIALIZE_FORCE 0x00000001U
-
-struct reliefos_install_disk {
-    uint32_t id, port, sector_size, flags;
-    uint64_t sector_count;
-    char name[32];
-};
-struct reliefos_disk_partition {
-    uint32_t disk_id, index, filesystem, flags;
-    char mount_path[RELIEFOS_FS_PATH_LEN];
-    uint64_t first_lba, sector_count;
-    uint8_t type_guid[16];
-    char name[RELIEFOS_DISK_PARTITION_NAME_LEN];
-};
-struct reliefos_disk_partition_format { uint32_t disk_id, partition_index, filesystem, reserved; };
-struct reliefos_disk_partition_delete { uint32_t disk_id, partition_index, reserved0, reserved1; };
-struct reliefos_disk_partition_create { uint32_t disk_id, filesystem, size_mib, reserved; char name[RELIEFOS_DISK_PARTITION_NAME_LEN]; };
-struct reliefos_disk_partition_mount { uint32_t disk_id, partition_index; char mount_path[RELIEFOS_FS_PATH_LEN]; };
-struct reliefos_disk_partition_unmount { uint32_t disk_id, partition_index, reserved0, reserved1; };
-struct reliefos_disk_partition_edit { uint32_t disk_id, partition_index, edit_mask, type, reserved; char name[RELIEFOS_DISK_PARTITION_NAME_LEN]; };
-struct reliefos_disk_gpt_initialize { uint32_t disk_id, flags; };
-
 struct storage_node {
     uint32_t type;
     uint32_t flags;
@@ -471,35 +432,14 @@ int storage_readdir_node(const struct storage_node *node, uint64_t *cursor,
                          struct reliefos_dir_entry *entry);
 /** @brief Return a GPT UUID in a 37-byte buffer under the storage lock, or negative errno. */
 int storage_disk_partition_uuid(uint32_t disk_id, uint32_t partition_index, char uuid[37]);
-/**
- * @brief Copy discovered installer disk identities without inventing mount state.
- * @param disks Writable array of capacity entries; NULL permitted at capacity zero.
- * @param capacity Maximum records to copy, clamped to the discovered disk count.
- * @param out_count Required total-count output, including omitted records.
- * @return Zero or -EINVAL/-EAGAIN. A disk with unknown size may be identified.
- * @par Context Storage execution ownership; callers retain their output memory.
- * Actual filesystem attachments are queried through VFS, never a disk flag.
+/** @brief Enumerate present ordinary block disks, including RAM and mapped devices.
+ * @param cursor Required inventory cursor, initialized to zero to refresh and begin.
+ * @param disk_id Required output, set only when a disk is returned.
+ * @return One if a disk is returned, zero at end, or a negative errno.
+ * The caller holds execution ownership throughout the walk. No storage I/O
+ * occurs and no device reference escapes. Optical devices have a separate walk.
  */
-int storage_install_list_disks(struct reliefos_install_disk *disks,
-                               uint32_t capacity, uint32_t *out_count);
-/** @brief Copy all present registered disk identities, including ephemeral RAM media.
- * @param disks Caller array, nullable at zero capacity. @param capacity Entry capacity.
- * @param out_count Required complete count, including records omitted by capacity.
- * @return Zero or validation/execution/inventory errno. Execution ownership
- * required; scalar snapshots transfer no native pointers or provider references.
- */
-int storage_list_block_disks(struct reliefos_install_disk *disks,uint32_t capacity,uint32_t *out_count);
-/**
- * @brief Lists GPT partitions on a detected block disk exposed to disk management.
- * @param disk_id Detected AHCI, IDE/PATA, or NVMe disk identifier.
- * @param partitions Caller buffer receiving partition metadata.
- * @param capacity Number of partition records available in @p partitions.
- * @param out_count Receives the complete number of usable GPT entries.
- * @return Zero on success or a negative errno-style storage error.
- */
-int storage_disk_list_partitions(uint32_t disk_id,
-                                 struct reliefos_disk_partition *partitions,
-                                 uint32_t capacity, uint32_t *out_count);
+int storage_disk_next(uint32_t *cursor, uint32_t *disk_id);
 /** Returns the range of a whole-disk or partition node in 512-byte sectors. */
 int storage_disk_block_info(uint32_t disk_id, int32_t partition_index,
                             uint64_t *out_first_lba, uint64_t *out_sector_count);
@@ -524,44 +464,4 @@ int storage_disk_block_write(uint32_t disk_id, int32_t partition_index,
  * keep the disk busy. The kernel updates any live devtmpfs before returning success.
  */
 int storage_disk_block_reread(uint32_t disk_id);
-/**
- * @brief Formats an unprotected GPT partition as FAT32, exFAT, ext4, or legacy ext2.
- * @param request Partition selector and requested filesystem.
- * @return Zero on success or a negative errno-style storage error.
- */
-int storage_disk_format_partition(const struct reliefos_disk_partition_format *request);
-/**
- * @brief Removes one unprotected GPT partition entry without wiping its data area.
- * @param request Partition selector.
- * @return Zero on success or a negative errno-style storage error.
- */
-int storage_disk_delete_partition(const struct reliefos_disk_partition_delete *request);
-/**
- * @brief Creates and formats one GPT data partition in an unallocated disk range.
- * @param request Disk, filesystem, size, and display-name request.
- * @return Zero on success or a negative errno-style storage error.
- */
-int storage_disk_create_partition(const struct reliefos_disk_partition_create *request);
-/**
- * @brief Returns the mounted path for a runtime data partition.
- * @param disk_id AHCI, IDE/PATA, or NVMe disk identifier.
- * @param partition_index Zero-based GPT entry index.
- * @param out_path Receives the mounted absolute path.
- * @return Zero when mounted, or a negative errno-style storage error.
- */
-int storage_disk_partition_mount_path(uint32_t disk_id, uint32_t partition_index,
-                                      char *out_path, uint32_t capacity);
-/** Returns the internal mounted-volume identity for kernel busy checks. */
-int storage_disk_partition_volume_id(uint32_t disk_id, uint32_t partition_index,
-                                     uint32_t *out_volume_id);
-/**
- * @brief Tears down one runtime data-partition mount after the kernel checks usage.
- * @param request Disk and GPT-entry selector.
- * @return Zero on success or a negative errno-style storage error.
- */
-int storage_disk_unmount_partition(const struct reliefos_disk_partition_unmount *request);
-/** Edit GPT partition type GUID and/or UTF-16 name metadata. */
-int storage_disk_edit_partition(const struct reliefos_disk_partition_edit *request);
-/** Initialize an empty primary/backup GPT on a managed disk. */
-int storage_disk_initialize_gpt(const struct reliefos_disk_gpt_initialize *request);
 #endif

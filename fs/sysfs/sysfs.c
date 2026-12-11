@@ -175,30 +175,28 @@ static int sys_block_pci_parent(uint32_t disk)
 /** @brief Visit block geometry, class membership and the same identity as devfs.
  * @param visit Borrowed synchronous attribute consumer. @param ctx Consumer context.
  * @return Zero or enumeration/consumer errno. Execution ownership stabilizes
- * inventory and native reads; memory images remain visible despite installer
- * filtering. Scalar metadata escapes only through the visitor's borrowed node.
+ * inventory and native reads. Scalar metadata escapes only through the
+ * visitor's borrowed node.
  */
 static int sys_blocks(sys_visit visit, void *ctx)
 {
-    struct reliefos_install_disk disks[RELIEFOS_INSTALL_MAX_DISKS];
-    uint32_t count = 0;
-    bool pci_block_emitted[SYSFS_PCI_MAX]={0};
-    int ret = storage_list_block_disks(disks, RELIEFOS_INSTALL_MAX_DISKS, &count);
-    if (ret < 0) return ret;
-    if (count > RELIEFOS_INSTALL_MAX_DISKS) return -5;
-    for (uint32_t i = 0; i < count; ++i) {
+    bool pci_block_emitted[SYSFS_PCI_MAX] = {0};
+    uint32_t cursor = 0, disk_id;
+    int next;
+    while ((next = storage_disk_next(&cursor, &disk_id)) > 0) {
+        int ret;
         char diskpath[RELIEFOS_FS_PATH_LEN];
         char diskname[RELIEFOS_FS_PATH_LEN];
-        if (sys_block_name(diskname, disks[i].id, -1) < 0) return -2;
+        if (sys_block_name(diskname, disk_id, -1) < 0) return -2;
         struct block_device_ref reference = {0};
         struct block_device_info info;
-        ret = storage_disk_block_get(disks[i].id, &reference);
+        ret = storage_disk_block_get(disk_id, &reference);
         if (ret) return ret;
         ret = block_device_info(&reference, &info);
         uint64_t sequence = block_device_sequence(&reference);
         block_device_put(&reference);
         if (ret) return ret;
-        int pci=sys_block_pci_parent(disks[i].id);
+        int pci=sys_block_pci_parent(disk_id);
         if (pci>=0) {
             char prefix[RELIEFOS_FS_PATH_LEN];
             sys_pci_path(prefix,"/sys/devices/pci0000:00/",(uint32_t)pci,"/block");
@@ -213,20 +211,20 @@ static int sys_blocks(sys_visit visit, void *ctx)
         for (int32_t part = -1; part < (int32_t)RELIEFOS_DISK_MAX_PARTITIONS; ++part) {
             uint64_t start = 0, sectors = info.blocks * (info.block_size / 512u);
             if (part >= 0) {
-                ret = storage_disk_block_info(disks[i].id, part, &start, &sectors);
+                ret = storage_disk_block_info(disk_id, part, &start, &sectors);
                 if (ret == -2 || ret == -22) continue; /* No GPT entry/table. */
                 if (ret < 0) return ret;
             }
             char name[RELIEFOS_FS_PATH_LEN], base[RELIEFOS_FS_PATH_LEN];
             char path[RELIEFOS_FS_PATH_LEN], target[RELIEFOS_FS_PATH_LEN], number[64], event[256];
-            if (sys_block_name(name, disks[i].id, part) < 0) return -2;
+            if (sys_block_name(name, disk_id, part) < 0) return -2;
             const char *devname = name + 5; /* Skip the /dev/ prefix. */
             sys_path(base, diskpath, -1, part < 0 ? "" : "/");
             if (part >= 0) {
                 sys_path(path, base, -1, devname);
                 sys_path(base, path, -1, "");
             }
-            uint64_t device=storage_block_rdev(STORAGE_BLOCK_VOLUME_ID(disks[i].id,part));
+            uint64_t device=storage_block_rdev(STORAGE_BLOCK_VOLUME_ID(disk_id,part));
             uint32_t major=(device>>8)&4095u;
             uint32_t minor=(device&255u)|((device>>12)&0xfffff00u);
             struct text_stream s = {.buffer=number, .capacity=sizeof(number)-1};
@@ -281,7 +279,7 @@ static int sys_blocks(sys_visit visit, void *ctx)
             }
         }
     }
-    return 0;
+    return next;
 }
 /** @brief Enumerate the same namespace used by lookup/readlink/readdir. */
 #define SYSFS_MODULE_PATH_LEN (MODULE_NAME_LEN+MODULE_PARAMETER_NAME_LEN+32)

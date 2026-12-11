@@ -1696,12 +1696,10 @@ static void production_initial_namespace(struct tmpfs_super *rootfs)
             assert(!vfs_path_lookup(ns,&root,&root,"/mnt",0,&mounted));
             assert(!vfs_path_lookup(ns,&root,&root,"/mount-label-destination",0,&destination));
             assert(!g_volumes[2].data_partition_mount && !g_volumes[2].source_disk_id && !g_volumes[2].source_partition_index);
-            g_volumes[2].data_partition_mount=true;g_volumes[2].source_disk_id=77;g_volumes[2].source_partition_index=3;
-            assert(!storage_disk_partition_mount_path(77,3,diagnostic,sizeof(diagnostic)) && !strcmp(diagnostic,"/mnt"));
+            assert(!vfs_namespace_context_mountpoint(ns,&g_volumes[2],diagnostic,sizeof(diagnostic)) && !strcmp(diagnostic,"/mnt"));
             assert(!vfs_mount_move(ns,&mounted,&destination));
-            assert(!storage_disk_partition_mount_path(77,3,diagnostic,sizeof(diagnostic)) && !strcmp(diagnostic,"/mount-label-destination"));
-            assert(storage_disk_partition_mount_path(77,3,diagnostic,3)==-ENAMETOOLONG && !diagnostic[0]);
-            g_volumes[2].data_partition_mount=false;g_volumes[2].source_disk_id=0;g_volumes[2].source_partition_index=0;
+            assert(!vfs_namespace_context_mountpoint(ns,&g_volumes[2],diagnostic,sizeof(diagnostic)) && !strcmp(diagnostic,"/mount-label-destination"));
+            assert(vfs_namespace_context_mountpoint(ns,&g_volumes[2],diagnostic,3)==-ENAMETOOLONG && !diagnostic[0]);
             vfs_path_put(&mounted);vfs_path_put(&destination);vfs_path_put(&root);
             assert(!vfs_namespace_destroy(ns));
             assert(!storage_mounted_volume(shm_id));success=true;

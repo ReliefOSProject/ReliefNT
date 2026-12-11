@@ -270,8 +270,8 @@ static int audio_timer_ioctl_file(struct audio_timer_file *timer,
             .card = audio_card_index(timer->card),
             .resolution = timer->resolution,
         };
-        audio_timer_text(info->id, sizeof(info->id), "reliefos-pcm");
-        audio_timer_text(info->name, sizeof(info->name), "ReliefOS PCM period timer");
+        audio_timer_text(info->id, sizeof(info->id), "reliefnt-pcm");
+        audio_timer_text(info->name, sizeof(info->name), "ReliefNT PCM period timer");
         return 0;
     }
     if (request == SNDRV_TIMER_IOCTL_PARAMS) {

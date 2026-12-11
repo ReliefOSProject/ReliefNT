@@ -165,9 +165,10 @@ int main(void)
         assert(!storage_refresh_disks());
         uint32_t slot=1;while(slot<g_install_disk_count && g_install_disks[slot].device!=disk.info.device)++slot;
         assert(slot<g_install_disk_count && g_install_disks[slot].present);
-        uint32_t current_count=0;struct reliefos_install_disk current[2];
-        assert(!storage_install_list_disks(current,2,&current_count) && current_count==2 &&
-            current[0].id==0 && current[1].id==slot);
+        uint32_t cursor = 0, id;
+        assert(storage_disk_next(&cursor, &id) == 1 && id == 0);
+        assert(storage_disk_next(&cursor, &id) == 1 && id == slot);
+        assert(storage_disk_next(&cursor, &id) == 0);
         assert(g_install_disks[slot].name_index==1); /* Same physical slot keeps /dev/sdb after reload. */
         if(previous) {
             assert(storage_block_rdev(STORAGE_BLOCK_VOLUME_ID(old_slot,-1))==previous);
@@ -182,9 +183,10 @@ int main(void)
     struct block_device_registration ram={.info={.device=block_device_make_number(1,0),.blocks=4096,
         .block_size=512,.max_blocks=128,.flags=BLOCK_DEVICE_WRITE_THROUGH,.transport=STORAGE_TRANSPORT_MEMORY},.operations=&ops};
     assert(!register_block_device(&ram) && !storage_refresh_disks());
-    uint32_t all_count=0,install_count=0;struct reliefos_install_disk all[2],install[2];
-    assert(!storage_list_block_disks(all,2,&all_count) && all_count==2 && all[1].id==65);
-    assert(!storage_install_list_disks(install,2,&install_count) && install_count==1 && install[0].id==0);
+    uint32_t cursor = 0, id;
+    assert(storage_disk_next(&cursor, &id) == 1 && id == 0);
+    assert(storage_disk_next(&cursor, &id) == 1 && id == 65);
+    assert(storage_disk_next(&cursor, &id) == 0);
     assert(g_install_disks[65].name_index==0 && storage_block_rdev(STORAGE_BLOCK_VOLUME_ID(65,-1))==0x100);
     struct block_device_registration next=root;next.info.device=block_device_allocate_number(false);next.info.port=1;
     assert(!register_block_device(&next) && !storage_refresh_disks());
@@ -199,7 +201,8 @@ int main(void)
     assert(!block_proc_emit(&stream, true) && strstr(proc, "sda 0 0 0 0 0 0 0 0 0 0 0\n"));
     assert(!unregister_block_device(&next) && !unregister_block_device(&ram));
     assert(!unregister_block_device(&root));storage_refresh_disks();
-    uint32_t remaining=99;assert(!storage_install_list_disks(NULL,0,&remaining) && !remaining);
+    cursor = 0;
+    assert(storage_disk_next(&cursor, &id) == 0);
     assert(g_install_disk_count==67 && allocations==1); /* One permanent metadata array, no registry leak. */
     replug_names(STORAGE_TRANSPORT_USB);
     boot_media_flags();

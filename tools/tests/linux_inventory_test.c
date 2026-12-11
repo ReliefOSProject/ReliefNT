@@ -102,6 +102,7 @@ static bool fixture_drm_present;
 static bool fixture_render_present;
 static bool fixture_kms_enabled;
 static bool fixture_ram;
+static uint32_t fixture_extra_ram;
 static bool fixture_block_pci;
 static bool fixture_second_pci;
 static uint32_t fixture_transport=BLOCK_TRANSPORT_AHCI;
@@ -109,7 +110,7 @@ static uint8_t fixture_slot=3;
 static unsigned fixture_refs;
 int storage_disk_block_get(uint32_t disk,struct block_device_ref *out)
 {
-    if (disk && !(disk == 1 && fixture_second_pci) && !(disk == 7 && fixture_ram))
+    if (disk && !(disk == 1 && fixture_second_pci) && !(fixture_ram && disk >= 7 && disk <= 7 + fixture_extra_ram))
         return -LINUX_ENODEV;
     out->device=(void *)(uintptr_t)(disk + 1);++fixture_refs;return 0;
 }
@@ -117,7 +118,7 @@ int block_device_info(const struct block_device_ref *ref,struct block_device_inf
 {
     assert(ref && ref->device);
     *out=(struct block_device_info){.transport=fixture_block_pci &&
-                                    (uintptr_t)ref->device != 8 ? fixture_transport : 0,
+                                    (uintptr_t)ref->device < 8 ? fixture_transport : 0,
                                     .bus=0,.slot=fixture_slot,.function=0,
                                     .blocks=(uintptr_t)ref->device == 1 ? 131072 : 65536,.block_size=512,
                                     .flags=BLOCK_DEVICE_SWAP_SAFE};
@@ -128,17 +129,20 @@ uint64_t block_device_sequence(const struct block_device_ref *ref)
 { assert(ref && ref->device); return (uintptr_t)ref->device + 15; }
 void block_device_put(struct block_device_ref *ref)
 { assert(ref && ref->device && fixture_refs);ref->device=NULL;--fixture_refs; }
-int storage_list_block_disks(struct reliefos_install_disk *disks, uint32_t capacity, uint32_t *count)
+int storage_disk_next(uint32_t *cursor, uint32_t *disk_id)
 {
-    *count = fixture_ram || fixture_second_pci ? 2 : 1;
-    if (capacity) *disks = (struct reliefos_install_disk){.id=0, .sector_size=512, .sector_count=131072};
-    if(fixture_ram && capacity>1)disks[1]=(struct reliefos_install_disk){.id=7,.sector_size=512,.sector_count=65536};
-    if(fixture_second_pci && capacity>1)disks[1]=(struct reliefos_install_disk){.id=1,.sector_size=512,.sector_count=65536};
+    while (*cursor <= 7 + fixture_extra_ram) {
+        uint32_t id = (*cursor)++;
+        if (id == 0 || (id == 1 && fixture_second_pci) || (id >= 7 && fixture_ram)) {
+            *disk_id = id;
+            return 1;
+        }
+    }
     return 0;
 }
 /* The fixture supplies one major-259 disk and its GPT partition. */
 uint64_t storage_block_rdev(uint32_t value)
-{ return STORAGE_BLOCK_DISK_ID(value)==7 ? block_device_make_number(1,0) :
+{ return STORAGE_BLOCK_DISK_ID(value)>=7 ? block_device_make_number(1,STORAGE_BLOCK_DISK_ID(value)-7) :
     STORAGE_BLOCK_DISK_ID(value)==1 ? block_device_make_number(259,128+STORAGE_BLOCK_PARTITION(value)+1) :
     block_device_make_number(259,STORAGE_BLOCK_MINOR(value)); }
 int storage_disk_block_info(uint32_t disk, int32_t part, uint64_t *start, uint64_t *count)
@@ -162,7 +166,10 @@ int storage_disk_block_read(uint32_t disk, int32_t part, uint64_t offset,
 int storage_disk_device_name(uint32_t disk, int32_t part, char *out, uint32_t capacity)
 {
     int written;
-    if(disk==7 && part==-1 && capacity>=10){memcpy(out,"/dev/ram0",10);return 0;}
+    if (disk >= 7 && part == -1) {
+        written = snprintf(out, capacity, "/dev/ram%u", disk - 7);
+        return written < 0 || (uint32_t)written >= capacity ? -22 : 0;
+    }
     if(disk==1 && part==-1 && capacity>=9){memcpy(out,"/dev/sdb",9);return 0;}
     if (!out || capacity == 0 || disk != 0 || part < -1 || part >= 128) return -2;
     written = snprintf(out, capacity, "/dev/sda%s", part < 0 ? "" : "1");
@@ -781,6 +788,11 @@ int main(void)
     read_value("/sys/devices/virtual/block/ram0/uevent",value,sizeof(value));
     assert(strstr(value,"MAJOR=1\nMINOR=0\nDEVNAME=ram0\n"));
     assert(proc_lookup("/sys/dev/block/1:0",&node)==0 && node.type==RELIEFOS_FS_TYPE_SYMLINK);
+    fixture_extra_ram = 7; /* Nine whole disks exceed the former installer list capacity. */
+    read_value("/sys/devices/virtual/block/ram7/dev", value, sizeof(value));
+    assert(!strcmp(value, "1:7\n"));
+    assert(proc_lookup("/sys/class/block/ram7", &node) == 0 && node.type == RELIEFOS_FS_TYPE_SYMLINK);
+    fixture_extra_ram = 0;
     walk("/sys", 0);
     fixture_cpus=4;
     inventory[2]=inventory[0]; inventory[2].core_id=inventory[0].core_id+1;

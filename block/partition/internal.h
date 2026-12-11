@@ -115,16 +115,6 @@ int storage_disk_block_write(uint32_t disk_id, int32_t partition_index,
                              uint32_t *out_written);
 
 /**
- * @brief Invalidate a discovered disk's partition cache after excluding active mounts.
- * @param disk_id Borrowed registered whole-disk identifier.
- * @return Zero or negative ownership/discovery/protected-root/busy errno.
- * Storage execution ownership required; no namespace or module lock spans
- * preparation I/O. Actual volume memberships, including detached held ones,
- * keep the disk busy. Cache invalidation does not transfer device ownership.
- */
-int storage_disk_block_reread(uint32_t disk_id);
-
-/**
  * @brief Validates all populated GPT entries and rejects overlapping ranges.
  * @param table Loaded GPT table metadata.
  * @return Zero on success or a negative errno-style storage error.
@@ -144,102 +134,11 @@ int disk_partition_filesystem(struct install_disk_state *disk,
                                      uint32_t *out_filesystem);
 
 /**
- * @brief Checks whether an operation may mutate a disk-management partition.
- * @param disk Block-disk state that owns the partition.
- * @return Zero or -EINVAL/-EBUSY for an invalid/protected startup disk.
- * @par Context Execution-owned precheck only; callers separately exclude
- * actual mounted volume memberships before mutating a partition.
- */
-int disk_partition_mutable(const struct install_disk_state *disk);
-
-/**
  * @brief Checks whether a runtime data mount belongs to a block disk.
  * @param disk_id Block-disk identifier to test.
  * @return Nonzero when a dynamic data mount references @p disk_id.
  */
 int storage_disk_has_data_mount(uint32_t disk_id);
-
-
-
-/**
- * @brief Tests a user-visible filesystem selection accepted by the formatter.
- * @param filesystem RELIEFOS_DISK_FILESYSTEM value.
- * @return Nonzero when the selection is FAT32, exFAT, ext4, or legacy ext2.
- */
-int disk_filesystem_format_supported(uint32_t filesystem);
-
-/**
- * @brief Lists GPT partitions for an administrator-facing disk-management client.
- * @param disk_id Detected block-disk identifier.
- * @param partitions Caller buffer receiving public partition records.
- * @param capacity Number of records available in @p partitions.
- * @param out_count Receives the total number of used GPT entries.
- * @return Zero on success or a negative errno-style storage error.
- */
-int storage_disk_list_partitions(uint32_t disk_id,
-                                 struct reliefos_disk_partition *partitions,
-                                 uint32_t capacity, uint32_t *out_count);
-
-/**
- * @brief Initializes a protective MBR and empty primary/backup GPT pair.
- *
- * This is intentionally separate from the normal GPT editor.  The editor
- * requires a valid table, while this operation is the explicit destructive
- * entry point used by the installer ISO's gptinit utility.
- */
-int storage_disk_initialize_gpt(const struct reliefos_disk_gpt_initialize *request);
-
-/**
- * @brief Formats an existing unprotected GPT partition as FAT32, exFAT, ext4,
- *        or legacy ext2.
- * @param request Validated disk-management format request.
- * @return Zero on success or a negative errno-style storage error.
- */
-int storage_disk_format_partition(const struct reliefos_disk_partition_format *request);
-
-/**
- * @brief Deletes an unprotected GPT partition entry while leaving its data intact.
- * @param request Validated disk-management delete request.
- * @return Zero on success or a negative errno-style storage error.
- */
-int storage_disk_delete_partition(const struct reliefos_disk_partition_delete *request);
-
-/** Edit standard GPT type and/or printable partition name in both GPT copies. */
-int storage_disk_edit_partition(const struct reliefos_disk_partition_edit *request);
-
-/**
- * @brief Creates and formats a data partition in the first suitable free GPT range.
- * @param request Validated disk-management create request.
- * @return Zero on success or a negative errno-style storage error.
- */
-int storage_disk_create_partition(const struct reliefos_disk_partition_create *request);
-
-int storage_disk_partition_volume_id(uint32_t disk_id, uint32_t partition_index,
-                                     uint32_t *out_volume_id);
-
-/** @brief Format the partition backend's actual live mountpoint for display.
- * @param disk_id Inventory disk identifier, unchanged.
- * @param partition_index Zero-based partition in the volume registry.
- * @param out_path Required diagnostic output, empty on absent/format error.
- * @param capacity Bytes including NUL; no truncation is reported as success.
- * @return Zero or negative errno. Execution-owned pure graph query; no I/O,
- * ownership transfer, or authority for backend selection/unmount operations.
- */
-int storage_disk_partition_mount_path(uint32_t disk_id, uint32_t partition_index,
-                                      char *out_path, uint32_t capacity);
-
-/**
- * @brief Copy discovered installer disk identities without inventing mount state.
- * @param disks Writable array of capacity entries; NULL permitted at capacity zero.
- * @param capacity Maximum records to copy, clamped to the discovered disk count.
- * @param out_count Required total-count output, including omitted records.
- * @return Zero or -EINVAL/-EAGAIN. A disk with unknown size may be identified.
- * @par Context Storage execution ownership; callers retain their output memory.
- * Actual filesystem attachments are queried through VFS, never a disk flag.
- */
-int storage_install_list_disks(struct reliefos_install_disk *disks,
-                               uint32_t capacity, uint32_t *out_count);
-
 
 
 
