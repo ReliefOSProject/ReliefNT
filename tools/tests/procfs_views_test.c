@@ -7,6 +7,38 @@
 
 static char output[32768], sliced[32768];
 
+static void initial_pid_namespace_inode(void)
+{
+    const uint64_t initial_inode = UINT64_C(0xeffffffc);
+    const char *const aliases[] = {"self/ns/pid", "self/ns/pid_for_children"};
+    struct vfs_mount *mount = NULL;
+    struct vfs_namespace ns = {0};
+    struct vfs_path root = {0}, path = {0};
+    struct linux_stat_abi st;
+    char label[64];
+    const char initial_label[] = "pid:[4026531836]";
+    unsigned before = proc_allocations;
+
+    assert(!proc_create_vfs_mount(&mount));
+    assert(!vfs_namespace_init(&ns, mount));
+    vfs_mount_put(mount);
+    assert(!vfs_namespace_root(&ns, &root));
+    for (size_t i = 0; i < sizeof(aliases) / sizeof(aliases[0]); ++i) {
+        assert(!vfs_path_lookup(&ns, &root, &root, aliases[i], 0, &path));
+        size_t length;
+        assert(!vfs_path_readlink(&path, label, sizeof(label), &length));
+        assert(length == sizeof(initial_label) - 1 && !memcmp(label, initial_label, length));
+        vfs_path_put(&path);
+        assert(!vfs_path_lookup(&ns, &root, &root, aliases[i], VFS_LOOKUP_FOLLOW, &path));
+        assert(!vfs_path_stat(&path, &st) && st.st_ino == initial_inode);
+        vfs_path_put(&path);
+    }
+    vfs_path_put(&root);
+    assert(!vfs_namespace_destroy(&ns));
+    sched_task_identity_detach(&current);
+    assert(proc_allocations == before);
+}
+
 static void mounted_pid_namespace(void)
 {
     struct pid_namespace *pid_ns = NULL;
@@ -30,6 +62,10 @@ static void mounted_pid_namespace(void)
     vfs_mount_put(mount);
     current.pid_ns = NULL;
     assert(!vfs_namespace_root(&ns, &root));
+    assert(!vfs_path_lookup(&ns, &root, &root, "1/ns/pid_for_children", VFS_LOOKUP_FOLLOW, &path));
+    struct linux_stat_abi st;
+    assert(!vfs_path_stat(&path, &st) && st.st_ino != UINT64_C(0xeffffffc));
+    vfs_path_put(&path);
     assert(!vfs_path_lookup(&ns, &root, &root, "2/status", 0, &path));
     assert(!vfs_file_open(&path, 0, &file));
     uint32_t bytes = 0;
@@ -407,6 +443,7 @@ static void long_snapshots(void)
 
 int main(void)
 {
+    initial_pid_namespace_inode();
     mounted_pid_namespace();
     namespace_status();
     thread_paths();
