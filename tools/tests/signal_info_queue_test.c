@@ -50,8 +50,11 @@ void kernel_spin_unlock_irqrestore(struct kernel_spinlock *lock, uint64_t flags)
 struct task *sched_current_task(void) { return current; }
 struct task *sched_find(uint32_t pid)
 { for (unsigned i = 0; i < 3; ++i) if (people[i].pid == pid) return &people[i]; return NULL; }
+struct task *sched_task_at(uint32_t index)
+{ return index < 3 ? &people[index] : NULL; }
 void sched_alarm_rearm(struct task *task) { (void)task; }
 void sched_notify_runnable(void) { }
+void sched_wake_interruptible(struct task *task) { (void)task; assert(0); }
 uint64_t time_ticks(void) { return ticks; }
 bool user_range_ok(uint64_t p, uint64_t n)
 {
@@ -153,6 +156,8 @@ static void check_namespace_siginfo(void)
             .fields.realtime = {.pid = 567, .uid = 2, .value = UINT64_C(0x123456789abcdef0)}};
         struct linux_siginfo expected = original;
         if (layouts[i].uid) expected.fields.sender.uid = 42;
+        if (layouts[i].code == LINUX_SI_USER)
+            expected.fields.sender.pid = (int32_t)sender->tgid;
         kernel_signal_translate_user_info(sender, target, &original);
         assert(!memcmp(&original, &expected, sizeof(original)));
     }

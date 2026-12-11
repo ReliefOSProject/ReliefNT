@@ -95,9 +95,15 @@
 
 struct task_timerfd {
     int32_t clockid;
-    uint32_t flags;
-    uint64_t expiry_tick;
-    uint64_t interval_ticks;
+    int32_t deadline_clock;
+    uint32_t settime_flags;
+    bool cancel_on_set;
+    bool canceled;
+    bool expired;
+    uint64_t realtime_sequence;
+    uint64_t event_generation;
+    uint64_t expiry_ns;
+    uint64_t interval_ns;
     uint64_t expirations;
 };
 
@@ -126,6 +132,7 @@ struct task_epoll_entry {
     uint32_t ready;
     uint64_t generation;
     uint64_t write_generation;
+    uint64_t source_notification;
     uint32_t active;
     uint32_t disabled;
     struct task_epoll_watch *watch;
@@ -139,7 +146,10 @@ struct task_epoll_entry {
 struct task_epoll {
     /* Reverse graph links are independent of movable descriptor table entries. */
     struct task_epoll_watch *parents;
+    struct kernel_wait_queue waiters;
+    uint64_t notification;
     uint32_t entries;
+    uint32_t exclusive_entries;
     uint32_t capacity;
     struct task_epoll_entry *item;
 };
@@ -153,11 +163,20 @@ struct task_epoll {
 struct task_epoll_watch {
     struct task_epoll_watch *next;
     struct task_epoll_watch *parent_next;
+    struct task_epoll_watch *source_next;
+    struct task_epoll_source *source;
     struct task_epoll *epoll;
     struct task_file *file;
     struct task_pty_description *pty;
     struct task_pty_fd pty_alias;
     uint32_t slot;
+    enum kernel_poll_source_type source_type;
+    uintptr_t source_id;
+    uint32_t source_events;
+    uint64_t notification;
+    bool ready_pending;
+    bool exclusive;
+    bool poll_fallback;
 };
 
 
@@ -883,7 +902,20 @@ int task_pty_endpoint_path(const char *path, uint32_t *pty_id);
 
 int64_t syscall_eventfd_create(uint64_t initial, uint32_t flags);
 
+/** @brief Latch any clock cancellation or expiry while holding task execution ownership. */
 void task_timerfd_update(struct task_timerfd *timer);
+/** @brief Consume one cancellation or counter from the timer.
+ * @param timer Retained timer under execution ownership.
+ * @param out Writable counter on a successful read.
+ * @return Eight bytes, -ECANCELED or -EAGAIN.
+ */
+int task_timerfd_take(struct task_timerfd *timer, uint64_t *out);
+/** @brief Sample fdinfo without consuming readiness or rearming the timer.
+ * @param timer Retained timer under execution ownership.
+ * @param value Writable remaining time and interval.
+ * @return Number of pending expiry and cancellation notifications.
+ */
+uint64_t task_timerfd_info(const struct task_timerfd *timer, struct linux_itimerspec *value);
 
 /**
  * @brief Create an independent REALTIME, MONOTONIC or BOOTTIME timer descriptor.
@@ -1090,6 +1122,13 @@ int file_can_write(const struct task_file *file);
 
 int task_device_is(const struct task_file *file, uint32_t kind);
 
+/** @brief Identify a file description for a Linux evdev endpoint. */
+static inline bool task_device_is_evdev(const struct task_file *file)
+{
+    return file && (file->flags & TASK_FILE_FLAG_DEV_NODE) &&
+           storage_dev_kind_is_evdev(file->node.first_cluster);
+}
+
 /**
  * @brief Resolve the VT that owns an evdev-opening task.
  * @param task Current task; may be null.
@@ -1199,18 +1238,6 @@ int resolve_user_object_at_flags(struct vfs_namespace *ns,struct task *task,int3
                                    uint64_t user_ptr,bool allow_empty,bool real_ids,
                                    uint32_t lookup_flags,struct vfs_lookup_result *out);
 
-/** @brief Derive authorized creation metadata from the actual parent inode.
- * @param task Borrowed current task and stable filesystem credentials.
- * @param parent Borrowed retained directory, never resolved by display name.
- * @param type Linux S_IF* inode type.
- * @param mode Requested permissions subject to set-ID policy. The creation
- * provider applies the caller's umask or the parent's default ACL.
- * @param out Required metadata output on success.
- * @return Zero or negative errno. Checks parent write/search, fsuid/fsgid,
- * SGID inheritance and capabilities; symlinks keep0777. No graph lock spans I/O.
- */
-int syscall_creation_mode(struct task *task,const struct vfs_path *parent,uint32_t type,
-                             uint32_t mode,struct reliefos_permissions *out);
 
 /** @brief Create a directory/regular/special/link member through its held parent.
  * @param ns Borrowed shared namespace under execution ownership.
@@ -1237,15 +1264,6 @@ int64_t syscall_create_object(struct vfs_namespace *ns,struct task *task,int32_t
 int64_t syscall_mknod_object(struct vfs_namespace *ns,struct task *task,int32_t dirfd,
                              uint64_t pathname,uint32_t mode,uint32_t device);
 
-/** @brief Check actual parent write/search and optional sticky target ownership.
- * @param task Borrowed caller with stable filesystem credentials.
- * @param parent Held containing directory, retained across provider callbacks.
- * @param member Held target, NULL for a new name without sticky checks.
- * @return Zero or negative errno. CAP_FOWNER bypasses only sticky ownership;
- * no graph/module lock spans metadata I/O and no pathname replay is performed.
- */
-int syscall_mutation_parent(struct task *task,const struct vfs_path *parent,
-                               const struct vfs_path *member);
 
 /** @brief Unlink or remove a directory through the original retained parent.
  * @param ns Borrowed shared namespace under execution ownership.
@@ -1476,6 +1494,15 @@ void syscall_fs_context_release(void *context);
  */
 int64_t syscall_open_object(struct vfs_namespace *ns,struct task *task,int32_t dirfd,
                                uint64_t pathname,uint32_t flags,uint32_t mode);
+/** @brief Open through the usual descriptor path with additional VFS lookup policy.
+ * @param ns Caller namespace. @param task Descriptor and credential owner.
+ * @param dirfd Lookup anchor. @param pathname User pathname.
+ * @param flags Open flags. @param mode Creation mode. @param lookup_policy VFS restrictions.
+ * @return Descriptor, a retry marker, or negative errno.
+ */
+int64_t syscall_open_object_resolve(struct vfs_namespace *ns,struct task *task,int32_t dirfd,
+                                  uint64_t pathname,uint32_t flags,uint32_t mode,
+                                  unsigned lookup_policy);
 
 /** @brief Initialize a device open selected by retained inode identity.
  * @param task Current task under execution ownership.
@@ -1784,6 +1811,11 @@ struct task *syscall_dispatch_frame(struct trap_frame *frame);
  */
 int64_t syscall_dispatch_regs(struct task *task, uint64_t number, uint64_t a0, uint64_t a1,
                               uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5);
+int64_t syscall_ptrace(struct task *tracer, uint64_t request, uint64_t pid,
+                       uint64_t address, uint64_t data);
+bool ptrace_syscall_enter(struct task *task, struct trap_frame *frame);
+bool ptrace_syscall_exit(struct task *task);
+bool ptrace_trap(struct task *task, struct trap_frame *frame);
 
 /** @brief Enumerate one directory using the selected native Linux record ABI.
  * @param task Current execution-owned task with dispatcher-pinned directory OFD.

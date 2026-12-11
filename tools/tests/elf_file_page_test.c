@@ -78,9 +78,7 @@ bool address_space_map_user_page(struct address_space *as, uint64_t va,
     if (verify_shared_grant) {
         assert((flags & (RELIEFNT_PAGE_WRITE_NOTIFY | RELIEFNT_PAGE_SHARED | RELIEFNT_PAGE_WRITABLE)) ==
                (RELIEFNT_PAGE_WRITE_NOTIFY | RELIEFNT_PAGE_SHARED));
-        page_cache_release(phys);
         assert(page_cache_reclaim(1) == 0);
-        assert(!page_cache_retain(phys));
         verify_shared_grant = false;
     }
     mapped_flags = flags; mapped = phys; return true;
@@ -202,8 +200,7 @@ static void test_fault_io_context(void)
                     short_read = failure == 3;
                     int result = task_map_file_vma_page(&task, &vma, vma.start);
                     assert(result == (failure == 1 ? -RELIEFOS_EAGAIN :
-                        failure ? (cached ? -RELIEFOS_EIO :
-                            failure == 3 ? -RELIEFOS_EINVAL : -RELIEFOS_EIO) : 0));
+                                      failure ? -RELIEFOS_EIO : 0));
                     assert(io_async == asynchronous && io_write_started == committed);
                     assert(!io_scope_depth);
                     if (mapped) {

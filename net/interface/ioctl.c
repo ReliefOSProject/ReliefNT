@@ -242,7 +242,7 @@ int net_interface_ioctl(struct net_namespace *ns, uint32_t request, uint64_t add
     case SIOCGIFHWADDR:
         net_memzero(&req.data, sizeof(req.data));
         req.data.addr.sa_family = loop ? 772 : 1;
-        if (!loop) net_memcpy(req.data.addr.sa_data, netdev_mac(index), 6);
+        if (!loop) net_memcpy(req.data.addr.sa_data, net_interface_mac(ns, index), 6);
         break;
     case SIOCGIFFLAGS:
         req.data.flags = (loop ? IFF_LOOPBACK : IFF_BROADCAST | IFF_MULTICAST) |
@@ -263,9 +263,12 @@ int net_interface_ioctl(struct net_namespace *ns, uint32_t request, uint64_t add
     /* Frames go directly to the driver's bounded DMA ring. There is no
      * separate software transmit backlog to report through this ioctl. */
     case SIOCGIFTXQLEN: req.data.value = 0; break;
-    case SIOCGIFMTU: req.data.value = loop ? 65536 : 1500; break;
+    case SIOCGIFMTU: req.data.value = (int32_t)net_interface_mtu(iface); break;
     case SIOCSIFMTU:
-        if (req.data.value != (loop ? 65536 : 1500)) return -LINUX_EOPNOTSUPP;
+        if (req.data.value < 0) return -LINUX_EINVAL;
+        rc = net_interface_set_mtu(iface, (uint32_t)req.data.value);
+        if (rc) return rc;
+        netlink_network_changed(ns);
         break;
     default: {
         struct reliefos_net_config config;

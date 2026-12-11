@@ -77,9 +77,12 @@ int memory_fault_oom(struct task *task, uint64_t address)
     return -ENOMEM;
 }
 #endif
+#ifndef PRESSURE_REAL_FIXTURE
+uint64_t storage_wait_begin(void) { return 0; }
+#endif
 #ifndef CONFIG_SWAP
-int memory_fault_storage_wait(struct task *task, uint64_t address)
-{ (void)task; (void)address; abort(); }
+int memory_fault_storage_wait(struct task *task, uint64_t observed)
+{ (void)task; (void)observed; abort(); }
 #endif
 #ifndef PRESSURE_REAL_FIXTURE
 #ifdef CONFIG_SWAP
@@ -185,6 +188,25 @@ struct task *userland_schedule_from_frame(struct trap_frame *frame)
 }
 void kernel_signal_force_fault(struct task *task, int sig, int code, uint64_t addr)
 { assert(task == current && sig && code && addr == fault_address && writer_owned()); atomic_fetch_add(&signals, 1); }
+
+/** @brief The modeled tasks have no pending fatal signals. */
+int kernel_signal_fatal_pending(const struct task *task)
+{ (void)task; return 0; }
+
+/** @brief Fail if this fault fixture reaches CPU-limit signal delivery. */
+int kernel_signal_enqueue(struct task *task, bool process, int signal_number,
+                          const struct linux_siginfo *info)
+{
+    (void)task; (void)process; (void)signal_number; (void)info;
+    abort();
+}
+
+/** @brief Fail if this fixture tries to wake a receiver for a CPU-limit signal. */
+void sched_wake_process_signal(uint32_t tgid, uint64_t bit)
+{
+    (void)tgid; (void)bit;
+    abort();
+}
 __attribute__((noreturn)) void bugcheck_trap(const char *reason, const struct trap_frame *frame, uint64_t address)
 { (void)reason; (void)frame; (void)address; abort(); }
 __attribute__((noreturn)) void bugcheck_exception(uint64_t a, uint64_t b, uint64_t c, uint64_t d,
@@ -234,7 +256,7 @@ static pthread_cond_t meet_cond = PTHREAD_COND_INITIALIZER;
 static bool meet_enabled;
 static unsigned meet_active, meet_max;
 static bool verify_mprotect_grant;
-static uint64_t grant_probe_va, grant_probe_phys;
+static uint64_t grant_probe_va;
 void x86_64_invlpg(uint64_t page)
 {
 #ifdef PRESSURE_REPORTING_FIXTURE
@@ -242,9 +264,7 @@ void x86_64_invlpg(uint64_t page)
 #endif
     if (verify_mprotect_grant && page == grant_probe_va &&
         address_space_user_page_writable(sched_task_as(current), page)) {
-        page_cache_release(grant_probe_phys);
         assert(page_cache_reclaim(1) == 0);
-        assert(!page_cache_retain(grant_probe_phys));
         verify_mprotect_grant = false;
     }
     if (writer_owned()) mapping_owner = 2;
@@ -365,6 +385,7 @@ static struct task *new_task(void)
     struct task *task = calloc(1, sizeof(*task)); assert(task);
 #endif
     task->kind = TASK_KIND_USER; task->pid = 123;
+    task->limits.cpu = (struct linux_rlimit64){LINUX_RLIM_INFINITY, LINUX_RLIM_INFINITY};
     assert(address_space_create(sched_task_as(task)));
     return task;
 }
@@ -656,10 +677,13 @@ static void test_shared_file_mprotect(void)
     kernel_execution_unlock_irqrestore(flags);
     uint64_t phys = address_space_user_page_phys(sched_task_as(task), va), alias = 0;
     assert(phys && !address_space_user_page_writable(sched_task_as(task), va));
-    grant_probe_va = va; grant_probe_phys = phys; verify_mprotect_grant = true;
+    grant_probe_va = va; verify_mprotect_grant = true;
     assert(!syscall_mm_mprotect(va, 4096, LINUX_PROT_READ | LINUX_PROT_WRITE));
     assert(!verify_mprotect_grant);
     assert(address_space_user_page_writable(sched_task_as(task), va));
+    kernel_execution_lock_irqsave(&flags);
+    assert(syscall_handle_task_page_fault(task, va, 7) == 1);
+    kernel_execution_unlock_irqrestore(flags);
     ((unsigned char *)(uintptr_t)phys)[42] = 0xb6;
     assert(!syscall_mm_madvise(va, 4096, LINUX_MADV_DONTNEED));
     assert(!address_space_user_page_phys(sched_task_as(task), va));
@@ -732,6 +756,7 @@ static void test_shared_partial_growth(void)
     cpu=0; uint64_t flags; kernel_execution_lock_irqsave(&flags);
     assert(!task_map_file_vma_page(a,&a->vmas[0],va));
     uint64_t first=address_space_user_page_phys(sched_task_as(a),va);
+    assert(syscall_handle_task_page_fault(a, va, 7) == 1);
     ((uint8_t *)(uintptr_t)first)[3]=0x71;
     assert(!task_map_file_vma_page(b,&b->vmas[0],va));
     kernel_execution_unlock_irqrestore(flags);

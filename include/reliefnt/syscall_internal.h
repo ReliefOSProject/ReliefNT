@@ -52,6 +52,8 @@ int64_t syscall_setns(struct task *task, int32_t fd, uint32_t type);
 #define VFS_NATIVE_LOOKUP_RECLAIM (-4107)
 /* AF_UNIX connect is waiting for pathname I/O before checking the listener. */
 #define KERNEL_SYSCALL_UNIX_CONNECT_IO_WAIT (-4108LL)
+/* The caller must retry a cache-only or concurrently displaced scoped walk. */
+#define KERNEL_SYSCALL_PATH_RETRY (-4109LL)
 #ifdef CONFIG_SECCOMP_FILTER
 /** @brief Complete or repark an already admitted syscall inside the scheduler.
  * @param task Current CPU's selected task with a kernel rewind marker, active
@@ -214,6 +216,23 @@ int resolve_kernel_object_at_flags(struct vfs_namespace *ns,struct task *task,in
                                      const char *raw,bool allow_empty,bool real_ids,
                                      uint32_t lookup_flags,struct vfs_lookup_result *out);
 
+struct reliefos_permissions;
+
+/** @brief Derive authorized creation metadata from a retained parent directory.
+ * @param task Caller with stable filesystem credentials. @param parent Containing directory.
+ * @param type Native inode type. @param mode Requested permissions.
+ * @param out Output mode and owner before applying the creation umask or ACL.
+ * @return Zero or negative Linux errno.
+ */
+int syscall_creation_mode(struct task *task, const struct vfs_path *parent,
+                          uint32_t type, uint32_t mode, struct reliefos_permissions *out);
+/** @brief Check directory write/search and sticky-directory removal permission.
+ * @param task Caller with stable credentials. @param parent Containing directory.
+ * @param member Optional removal target. @return Zero or negative Linux errno.
+ */
+int syscall_mutation_parent(struct task *task, const struct vfs_path *parent,
+                            const struct vfs_path *member);
+
 struct task_user_text {const char *text;char *allocation;};
 /** @brief Resume a scoped pathname/text import from its accepted byte prefix.
  * @param task Current execution-owned task. @param slot Optional owned slot.
@@ -375,7 +394,7 @@ bool task_socket_stage_receive_accepted(const struct task *task);
 bool task_socket_batch_accepted(struct task *task);
 /** @brief Prepare bounded interrupted-receive metadata before signal dequeue. */
 int task_socket_signal_prepare(struct task *task);
-/** @brief Publish interrupted non-batch UNIX receive metadata once. */
+/** @brief Publish interrupted non-batch receive metadata once. */
 int task_socket_signal_finish(struct task *task);
 /** @brief Prepare bounded interrupted batch length/timeout output. */
 int task_socket_batch_signal_prepare(struct task *task);
@@ -478,6 +497,7 @@ int64_t syscall_rt_sigtimedwait(uint64_t mask, uint64_t info, uint64_t timeout, 
  * Execution-owned task context. Keep table ownership through use or take an independent task_file_get reference before permitting concurrent close.
  */
 struct task_file *task_file_for_fd(struct task *task, int fd);
+int task_fd_descriptor_flags(struct task *task, int fd);
 /**
  * @brief Check the retained file access mode without acquiring a reference.
  * @param file Borrowed stable OFD; NULL preserves the legacy read-only default.

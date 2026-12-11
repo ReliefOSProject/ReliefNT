@@ -319,10 +319,6 @@ bool mm_context_lock_intent_intersects(struct address_space *as, uint64_t start,
  * before writing live VMA slots or VMA permissions. This includes new mappings,
  * merges, splits, lock policy and unmapping; unpublished exec/fork roots have
  * no concurrent walker. A future VMA mutator must follow the same boundary. */
-/** @brief Read a live root's population-relevant mutation revision without allocation.
- * @param as Execution-owned address space. @return Revision, zero if absent.
- */
-uint64_t mm_context_vma_revision(struct address_space *as);
 /** @brief Mark a VMA or resident-leaf mutation for suspended walkers.
  * @param as Execution-owned address space. Writers hold the execution gate;
  * no allocation occurs. VMA creators, splitters, modifiers and removers mark
@@ -591,6 +587,6 @@ int64_t syscall_mm_madvise(uint64_t addr, uint64_t len, uint64_t advice);
  */
 int64_t syscall_mm_map_sysv_shm(struct task *task, uint64_t address, uint64_t length,
     uint32_t prot, uint32_t max_prot, bool remap,
-    struct sysv_shm_attachment *attachment, const uint64_t *pages);
+    struct sysv_shm_attachment *attachment, struct shmem_page *const *pages);
 
 #endif

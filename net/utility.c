@@ -148,19 +148,7 @@ void net_put_u32(uint8_t *p, uint32_t value)
  */
 uint16_t net_checksum(const uint8_t *data, uint32_t len)
 {
-    uint32_t sum = 0;
-    while (len > 1) {
-        sum += net_get_u16(data);
-        data += 2;
-        len -= 2;
-    }
-    if (len) {
-        sum += (uint16_t)data[0] << 8;
-    }
-    while (sum >> 16) {
-        sum = (sum & 0xffffu) + (sum >> 16);
-    }
-    return (uint16_t)~sum;
+    return net_checksum_finish(net_checksum_partial(0, data, len));
 }
 
 /**
@@ -173,6 +161,20 @@ uint16_t net_checksum(const uint8_t *data, uint32_t len)
 uint32_t net_checksum_partial(uint32_t sum, const uint8_t *data,
                                      uint32_t len)
 {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    /* Convert each unaligned load into two network-order checksum words. */
+    while (len >= 8) {
+        uint32_t first, second;
+        __builtin_memcpy(&first, data, sizeof(first));
+        __builtin_memcpy(&second, data + sizeof(first), sizeof(second));
+        first = __builtin_bswap32(first);
+        second = __builtin_bswap32(second);
+        sum += (first >> 16) + (first & 0xffffu) +
+               (second >> 16) + (second & 0xffffu);
+        data += 8;
+        len -= 8;
+    }
+#endif
     while (len > 1) {
         sum += net_get_u16(data);
         data += 2;

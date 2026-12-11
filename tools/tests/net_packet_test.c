@@ -390,3 +390,19 @@ int main(void)
     for (unsigned i=0;i<PACKET_LIMIT;i++) assert(!sockets[i]);
     puts("PASS real packet socket CAP_NET_RAW, descriptor flags, wire frame, receive/peek/trunc and release");
 }
+
+const uint8_t *net_interface_mac(struct net_namespace *ns, uint32_t index)
+{ assert(!ns); return netdev_mac(index); }
+int net_interface_transmit(struct net_namespace *ns, uint32_t index, const void *data, uint32_t length)
+{ assert(!ns); return netdev_send(index, data, length); }
+
+struct net_interface *net_interface_get(struct net_namespace *ns, uint32_t index)
+{
+    static struct net_interface ethernet = {.index = 2, .up = true};
+    return !ns && index >= 2 ? &ethernet : NULL;
+}
+uint32_t net_interface_mtu(const struct net_interface *iface)
+{ assert(iface); return 1500; }
+
+bool net_interface_is_up(struct net_namespace *ns, uint32_t index)
+{ return net_interface_is_ready(ns, index); }

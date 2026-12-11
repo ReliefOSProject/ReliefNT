@@ -26,7 +26,9 @@
 #include <reliefnt/mm.h>
 #include <reliefnt/lock.h>
 #include <reliefnt/memory_pressure.h>
+#include <reliefnt/memcg.h>
 #include <reliefnt/smp.h>
+#include <reliefnt/fair_group.h>
 #include <reliefnt/usercopy.h>
 #include <linux/sched.h>
 #include <reliefnt/futex.h>
@@ -194,6 +196,7 @@ struct sched_task_object {
     uint64_t oom_victim_epoch;
     uint64_t pressure_address, pressure_free, pressure_stall_tick;
     uint64_t pressure_storage_generation;
+    struct memcg_high_work memcg_high;
     uint32_t pressure_cause, pressure_stalls;
     uint64_t pressure_fault_cr3, pressure_fault_rip, pressure_fault_pages[4];
     struct pressure_cursor pressure_fault_cursor[2];
@@ -438,11 +441,13 @@ static inline void sched_oom_policy_inherit(struct task *child, const struct tas
 
 struct cpu_runtime_accounting {
     uint64_t last_tick;
+    uint64_t last_usec;
     uint64_t busy_ticks;
     uint64_t idle_ticks;
     uint64_t user_ticks, system_ticks;
     bool kernel_mode;
     bool started;
+    bool dispatching;
 };
 
 extern struct task **tasks;
@@ -477,6 +482,7 @@ extern uint64_t scheduler_loads[3];
 extern struct cpu_runtime_accounting cpu_accounting[SMP_MAX_CPUS];
 extern struct kernel_spinlock scheduler_lock;
 extern struct eevdf_queue fair_queues[SMP_MAX_CPUS];
+extern uint32_t fair_active_tasks[SMP_MAX_CPUS];
 extern struct task *fair_running[SMP_MAX_CPUS];
 extern uint64_t fair_started[SMP_MAX_CPUS];
 extern uint64_t fair_clock;
@@ -501,12 +507,26 @@ uint32_t scheduler_cpu_index(void);
  */
 void sched_request_reschedule_all_online(void);
 
-/** @brief Kick a newly woken task's frame owner or idle previous CPU.
+/** @brief Kick a newly woken task's frame owner or eligible CPUs.
  * @param task Live READY task under scheduler_lock after a blocked-task wake.
- * Broadcast when neither target can service the task. Selection still uses
- * the normal affinity, run-queue and work-stealing rules.
+ * Batch tasks only prompt selection on their own CPU reservation or an idle
+ * CPU. Selection still uses the normal affinity and work-stealing rules.
  */
 void sched_request_reschedule_for_wake(const struct task *task);
+
+/** @brief Inherit the parent's policy, nice value and custom fair slice.
+ * @param child Unpublished child with its own run-queue entity.
+ * @param parent Stable parent under scheduler_lock.
+ * Reset-on-fork also clears a custom fair slice and the child's reset flag.
+ */
+static inline void task_inherit_sched(struct task *child, const struct task *parent)
+{
+    child->sched_policy = parent->sched_policy;
+    child->priority = parent->sched_reset_on_fork && parent->priority < 0
+        ? 0 : parent->priority;
+    child->fair.slice_ns = parent->sched_reset_on_fork ? 0 : parent->fair.slice_ns;
+    child->sched_reset_on_fork = false;
+}
 
 void sched_notify_runnable(void);
 
@@ -538,10 +558,11 @@ void fair_account_cpu(uint32_t cpu, uint64_t now);
 void fair_stop_cpu(uint32_t cpu);
 
 void fair_forget(struct task *task);
+void fair_reweight_task(struct task *task);
 
-void fair_sync(void);
+void fair_sync(uint64_t *refill);
 
-struct task *fair_select(uint32_t cpu);
+struct task *fair_select(uint32_t cpu, uint64_t *refill);
 
 struct task_vma *sched_task_vma_at(struct task *task, uint32_t index);
 
@@ -621,6 +642,10 @@ void task_fair_reset(struct task *task);
 void task_zero(struct task *task);
 
 void cpu_accounting_settle(uint32_t cpu);
+/** @brief Account and arm the next CPU bandwidth check under scheduler_lock.
+ * @param cpu Current CPU. @return True if its task has bandwidth to run.
+ */
+bool cpu_accounting_user_return_locked(uint32_t cpu);
 
 /** @copydoc sched_cpu_accounting_sync_locked */
 void sched_cpu_accounting_sync_locked(void);
@@ -642,6 +667,22 @@ void cpu_accounting_retire_thread(struct task *task);
  */
 void cpu_accounting_task_times_locked(const struct task *task, bool process,
                                       uint64_t *user, uint64_t *system);
+/** @brief Read settled CPU ticks without resampling the running CPUs.
+ * @param task Clock target. @param process True for thread-group CPU time.
+ * @param user Output for user ticks. @param system Output for system ticks.
+ * Caller holds scheduler_lock and has settled CPU accounting for this sample.
+ */
+void cpu_accounting_task_times_cached_locked(const struct task *task, bool process,
+                                             uint64_t *user, uint64_t *system);
+/** @brief Resolve a native CPU clock to a task under scheduler_lock.
+ * @param caller Calling thread. @param clock Fixed or encoded CPU clock ID.
+ * @param resolution Require the target rules for getres and timer creation.
+ * @param process True on return for a process clock.
+ * @param kind Receives PROF (0), VIRT (1), or SCHED (2).
+ * @return Borrowed task, or NULL when the clock cannot name the target.
+ */
+struct task *cpu_clock_task_locked(struct task *caller, int32_t clock, bool resolution,
+                                   bool *process, unsigned *kind);
 
 /** @brief Drop the resource-limit reference only when a task is reaped/recycled. */
 void task_release_limits(struct task *task);
@@ -683,7 +724,7 @@ int64_t sched_create_user_task(const char *name, uint64_t entry, uint64_t stack_
  * simply loses the stale child pointer and invalidates OOM snapshots.
  * @param child Execution-owned child, nullable, under scheduler_lock.
  */
-void vfork_child_done_locked(struct task *child);
+uint32_t vfork_child_done_locked(struct task *child);
 
 /** @brief Drop a dying parent's vfork link and invalidate OOM snapshots.
  * @param parent Execution-owned parent, nullable, under scheduler_lock.
@@ -823,6 +864,13 @@ uint32_t sched_alarm_task(struct task *task, uint32_t seconds);
 void sched_alarm_rearm(struct task *task);
 
 void sched_alarm_expire(void);
+
+/** @brief Check active process interval timers after settling CPU time under scheduler_lock. */
+void sched_cpu_itimers_expire(void);
+/** @brief Retire the process interval timers when the last thread exits.
+ * @param task Last thread, under execution ownership.
+ */
+void sched_cpu_itimers_exit(struct task *task);
 
 int sched_timer_create(struct task *task, int32_t clockid, int32_t notify,
                        int32_t signo, int32_t target_pid, uint64_t value,

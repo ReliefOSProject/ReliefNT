@@ -10,6 +10,7 @@
 #include <reliefnt/exec_file.h>
 #include <reliefnt/page_cache.h>
 #include <reliefnt/user_namespace.h>
+#include <reliefnt/pid_namespace.h>
 #include <linux/errno.h>
 #include <linux/fcntl.h>
 #include <linux/pidfd.h>
@@ -67,7 +68,7 @@ static struct task_file *view_file(struct task *t, int fd, struct task_pty_fd **
  * @param path Borrowed key. @return File=1, directory=2, link=3, unknown=0.
  * Execution-owned; absent tasks or descriptors do not become phantom nodes.
  */
-int proc_extra_kind(const char *path)
+int proc_extra_kind_ns(const char *path, const struct pid_namespace *pid_ns)
 {
     if (!path)
         return 0;
@@ -100,7 +101,7 @@ int proc_extra_kind(const char *path)
     if (member(path, system, sizeof(system) / sizeof(*system)))
         return 1;
     const char *leaf = NULL;
-    struct task *t = proc_view_task(path, &leaf);
+    struct task *t = proc_view_task(path, &leaf, pid_ns);
     if (!t || !leaf)
         return 0;
     if (!__builtin_strcmp(leaf, "task") || !__builtin_strcmp(leaf, "fdinfo"))
@@ -112,6 +113,11 @@ int proc_extra_kind(const char *path)
     if (fd >= 0 && (view_file(t, fd, &pty) || (pty && pty->used)))
         return 1;
     return 0;
+}
+int proc_extra_kind(const char *path)
+{
+    struct task *caller = sched_current_task();
+    return proc_extra_kind_ns(path, caller ? caller->pid_ns : NULL);
 }
 /** @brief Emit a label, integer and unit as one complete proc field.
  * @param s Required stream. @param label Prefix. @param n Value. @param unit Suffix.
@@ -147,15 +153,16 @@ static void hex_min(struct text_stream *s, uint64_t value, unsigned minimum)
         ++digits;
     text_hex(s, value, digits > minimum ? digits : minimum);
 }
-/** @brief Emit a name with Linux proc newline/backslash escaping.
+/** @brief Escape newlines and, for task names, backslashes in proc output.
  * @param s Output. @param name Borrowed string. @param length Maximum bytes.
+ * @param escape_backslash True for task names, false for maps paths.
  */
-static void escaped(struct text_stream *s, const char *name, size_t length)
+static void escaped(struct text_stream *s, const char *name, size_t length, bool escape_backslash)
 {
     for (size_t i = 0; name && name[i] && i < length; ++i) {
         if (name[i] == '\n')
             text_string(s, "\\012");
-        else if (name[i] == '\\')
+        else if (name[i] == '\\' && escape_backslash)
             text_string(s, "\\134");
         else
             text_bytes(s, name + i, 1);
@@ -174,15 +181,21 @@ static uint32_t threads(struct task *t)
     return n;
 }
 
-void proc_getattr(const char *path, struct linux_stat_abi *out)
+void proc_getattr_ns(const char *path, struct linux_stat_abi *out,
+                     const struct pid_namespace *pid_ns)
 {
     if ((out->st_mode & LINUX_S_IFMT) != LINUX_S_IFDIR)
         return;
     const char *leaf = NULL;
-    struct task *task = proc_view_task(path, &leaf);
+    struct task *task = proc_view_task(path, &leaf, pid_ns);
     /* Linux counts both directory links and every thread subdirectory. */
     if (task && leaf && !__builtin_strcmp(leaf, "task"))
         out->st_nlink = 2 + (uint64_t)threads(task);
+}
+void proc_getattr(const char *path, struct linux_stat_abi *out)
+{
+    struct task *caller = sched_current_task();
+    proc_getattr_ns(path, out, caller ? caller->pid_ns : NULL);
 }
 
 struct memory_totals {
@@ -218,20 +231,54 @@ static void virtual_totals(struct task *t, struct memory_totals *out)
  * @param s Required output, execution-owned. Open views retain rendered bytes.
  * Mapping is allocation-free and leaves all target credentials unchanged.
  */
-static void status(struct task *t, struct text_stream *s)
+static void status(struct task *t, struct text_stream *s,
+                   const struct pid_namespace *pid_ns)
 {
+    const struct task *viewer = sched_current_task();
     text_string(s, "Name:\t");
-    escaped(s, t->name ? t->name : "?", 15);
+    escaped(s, t->name ? t->name : "?", 15, true);
     const char *state = t->state == TASK_EXITED    ? "Z (zombie)"
                         : t->state == TASK_STOPPED ? "T (stopped)"
                         : t->state == TASK_BLOCKED ? "S (sleeping)"
                                                    : "R (running)";
     text_string(s, "\nState:\t");
     text_string(s, state);
-    field(s, "\nTgid:\t", sched_task_tgid(t), "\n");
-    field(s, "Pid:\t", t->pid, "\n");
-    field(s, "PPid:\t", t->parent_pid, "\n");
-    const struct task *viewer = sched_current_task();
+    field(s, "\nTgid:\t", pid_namespace_tgid_nr(t, pid_ns), "\n");
+    field(s, "Pid:\t", pid_namespace_task_nr(t, pid_ns), "\n");
+    field(s, "PPid:\t", pid_namespace_parent_nr(t, pid_ns), "\n");
+    uint32_t pid_map_start = 0;
+    if (pid_ns) {
+        while (pid_map_start < t->pid_map_count &&
+               t->pid_numbers[pid_map_start].namespace != pid_ns)
+            ++pid_map_start;
+    }
+    text_string(s, "NStgid:\t");
+    if (!pid_ns) text_unsigned(s, sched_task_tgid(t));
+    for (uint32_t i = pid_ns ? pid_map_start : 0; i < t->pid_map_count; ++i) {
+        if (!pid_ns || i > pid_map_start) text_string(s, " ");
+        text_unsigned(s, t->pid_numbers[i].tgid);
+    }
+    text_string(s, "\nNSpid:\t");
+    if (!pid_ns) text_unsigned(s, t->pid);
+    for (uint32_t i = pid_ns ? pid_map_start : 0; i < t->pid_map_count; ++i) {
+        if (!pid_ns || i > pid_map_start) text_string(s, " ");
+        text_unsigned(s, t->pid_numbers[i].tid);
+    }
+    text_string(s, "\nNSpgid:\t");
+    if (!pid_ns) text_unsigned(s, t->process_group);
+    for (uint32_t i = pid_ns ? pid_map_start : 0; i < t->pid_map_count; ++i) {
+        if (!pid_ns || i > pid_map_start) text_string(s, " ");
+        text_unsigned(s, pid_namespace_group_nr(t->pid_numbers[i].namespace,
+                                                 t->process_group));
+    }
+    text_string(s, "\nNSsid:\t");
+    if (!pid_ns) text_unsigned(s, t->process_session);
+    for (uint32_t i = pid_ns ? pid_map_start : 0; i < t->pid_map_count; ++i) {
+        if (!pid_ns || i > pid_map_start) text_string(s, " ");
+        text_unsigned(s, pid_namespace_group_nr(t->pid_numbers[i].namespace,
+                                                 t->process_session));
+    }
+    text_string(s, "\n");
     const struct user_namespace *user_ns = viewer ? viewer->user_ns : NULL;
     uint32_t ids[] = {t->uid, t->euid, t->suid, t->fsuid, t->gid, t->egid, t->sgid, t->fsgid};
     for (unsigned i = 0; i < 8; ++i) {
@@ -269,7 +316,7 @@ static void status(struct task *t, struct text_stream *s)
     }
     const char *labels[] = {"SigPnd:\t", "ShdPnd:\t", "SigBlk:\t", "SigIgn:\t", "SigCgt:\t",
                             "CapInh:\t", "CapPrm:\t", "CapEff:\t", "CapBnd:\t", "CapAmb:\t"};
-    uint64_t masks[] = {t->pending_signals | t->timer_pending_signals,
+    uint64_t masks[] = {t->pending_signals,
                         *sched_task_process_pending(t),
                         t->blocked_signals,
                         ignored,
@@ -311,26 +358,40 @@ static void status(struct task *t, struct text_stream *s)
     text_string(s, "\n");
     proc_task_identity_fields(t, s);
 }
-/** @brief Emit the kernel's stored resource limits, including realtime priority.
+/** @brief Emit every resource limit in Linux /proc/PID/limits order and format.
  * @param t Live target. @param s Required stream; query never changes limits.
  */
 static void limits(struct task *t, struct text_stream *s)
 {
-    struct task_rlimit_state *l = sched_task_limits(t);
-    const char *names[] = {"Max open files",   "Max address space", "Max pending signals",
-                           "Max stack size",   "Max processes",     "Max core file size",
-                           "Max locked memory", "Max file size", "Max realtime priority"};
-    const char *units[] = {"files", "bytes", "signals", "bytes", "processes", "bytes", "bytes", "bytes", ""};
-    struct linux_rlimit64 *values[] = {&l->nofile, &l->as,   &l->sigpending, &l->stack,
-                                       &l->nproc,  &l->core, &l->memlock, &l->fsize,
-                                       &l->rtprio};
-    text_string(s, "Limit                     Soft Limit           Hard Limit           Units\n");
-    for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); ++i) {
-        text_string(s, names[i]);
-        for (size_t p = __builtin_strlen(names[i]); p < 26; ++p)
+    struct linux_rlimit64 snapshot[LINUX_RLIM_NLIMITS];
+    if (sched_task_rlimits_snapshot(t, snapshot)) return;
+    static const struct {
+        const char *name, *units;
+    } rows[LINUX_RLIM_NLIMITS] = {
+        [LINUX_RLIMIT_CPU] = {"Max cpu time", "seconds"},
+        [LINUX_RLIMIT_FSIZE] = {"Max file size", "bytes"},
+        [LINUX_RLIMIT_DATA] = {"Max data size", "bytes"},
+        [LINUX_RLIMIT_STACK] = {"Max stack size", "bytes"},
+        [LINUX_RLIMIT_CORE] = {"Max core file size", "bytes"},
+        [LINUX_RLIMIT_RSS] = {"Max resident set", "bytes"},
+        [LINUX_RLIMIT_NPROC] = {"Max processes", "processes"},
+        [LINUX_RLIMIT_NOFILE] = {"Max open files", "files"},
+        [LINUX_RLIMIT_MEMLOCK] = {"Max locked memory", "bytes"},
+        [LINUX_RLIMIT_AS] = {"Max address space", "bytes"},
+        [LINUX_RLIMIT_LOCKS] = {"Max file locks", "locks"},
+        [LINUX_RLIMIT_SIGPENDING] = {"Max pending signals", "signals"},
+        [LINUX_RLIMIT_MSGQUEUE] = {"Max msgqueue size", "bytes"},
+        [LINUX_RLIMIT_NICE] = {"Max nice priority", NULL},
+        [LINUX_RLIMIT_RTPRIO] = {"Max realtime priority", NULL},
+        [LINUX_RLIMIT_RTTIME] = {"Max realtime timeout", "us"},
+    };
+    text_string(s, "Limit                     Soft Limit           Hard Limit           Units     \n");
+    for (unsigned i = 0; i < LINUX_RLIM_NLIMITS; ++i) {
+        text_string(s, rows[i].name);
+        for (size_t p = __builtin_strlen(rows[i].name); p < 26; ++p)
             text_string(s, " ");
         for (unsigned j = 0; j < 2; ++j) {
-            uint64_t n = j ? values[i]->rlim_max : values[i]->rlim_cur;
+            uint64_t n = j ? snapshot[i].rlim_max : snapshot[i].rlim_cur;
             uint64_t before = s->position;
             if (n == UINT64_MAX)
                 text_string(s, "unlimited");
@@ -340,7 +401,11 @@ static void limits(struct task *t, struct text_stream *s)
             while (used++ < 21)
                 text_string(s, " ");
         }
-        text_string(s, units[i]);
+        if (rows[i].units) {
+            text_string(s, rows[i].units);
+            for (size_t p = __builtin_strlen(rows[i].units); p < 10; ++p)
+                text_string(s, " ");
+        }
         text_string(s, "\n");
     }
 }
@@ -457,14 +522,28 @@ static void region_memory(struct task *t, const struct task_vma *v, struct map_c
             m->locked += 4096;
     }
 }
+/** @brief Append a pathname or label at the Linux maps pathname column.
+ * @param s Output after the inode separator. @param line_start Start of the row.
+ * @param name Borrowed pathname or label. Newlines are escaped.
+ */
+static void map_name(struct text_stream *s, uint64_t line_start, const char *name)
+{
+    const unsigned width = 25 + 6 * sizeof(void *) - 1;
+    while (s->position - line_start < width)
+        text_bytes(s, " ", 1);
+    text_bytes(s, " ", 1);
+    escaped(s, name, SIZE_MAX, false);
+}
+
 /** @brief Render maps header from owned backing, preserving deleted object names.
  * @param t Target. @param v VMA. @param s Output. @return Zero or metadata errno.
  */
 static int map_header(struct task *t, const struct task_vma *v, struct text_stream *s)
 {
-    text_hex(s, v->start, 16);
+    uint64_t line_start = s->position;
+    hex_min(s, v->start, 8);
     text_string(s, "-");
-    text_hex(s, v->end, 16);
+    hex_min(s, v->end, 8);
     text_string(s, " ");
     char perms[] = {(v->prot & 1) ? 'r' : '-', (v->prot & 2) ? 'w' : '-', (v->prot & 4) ? 'x' : '-',
                     (v->flags & TASK_VMA_FLAG_SHARED) ? 's' : 'p', ' '};
@@ -484,15 +563,15 @@ static int map_header(struct task *t, const struct task_vma *v, struct text_stre
     hex_min(s, (st.st_dev & 255u) | ((st.st_dev >> 12) & 0xfffff00u), 2);
     text_string(s, " ");
     text_unsigned(s, st.st_ino);
+    /* Linux emits the inode/path separator even for unnamed mappings. */
+    text_string(s, " ");
     if (path && path->mount) {
         char *name = kernel_malloc(VFS_PATH_MAX + sizeof(" (deleted)"));
         if (!name)
             return -ENOMEM;
         int rc = proc_object_target(path, name, VFS_PATH_MAX + sizeof(" (deleted)"));
-        if (!rc) {
-            text_string(s, " ");
-            escaped(s, name, SIZE_MAX);
-        }
+        if (!rc)
+            map_name(s, line_start, name);
         kernel_free(name);
         if (rc)
             return rc;
@@ -504,10 +583,8 @@ static int map_header(struct task *t, const struct task_vma *v, struct text_stre
                                     sched_task_mm(t)->program_break_base < v->end
                                 ? "[heap]"
                                 : NULL;
-        if (label) {
-            text_string(s, " ");
-            text_string(s, label);
-        }
+        if (label)
+            map_name(s, line_start, label);
     }
     text_string(s, "\n");
     return 0;
@@ -596,10 +673,13 @@ static int maps(struct task *t, const char *leaf, struct text_stream *s)
         }
     }
     if (!rc && rollup && first != UINT64_MAX) {
-        text_hex(s, first, 16);
+        uint64_t line_start = s->position;
+        hex_min(s, first, 8);
         text_string(s, "-");
-        text_hex(s, last, 16);
-        text_string(s, " ---p 00000000 00:00 0 [rollup]\n");
+        hex_min(s, last, 8);
+        text_string(s, " ---p 00000000 00:00 0 ");
+        map_name(s, line_start, "[rollup]");
+        text_string(s, "\n");
         smaps_fields(&total, s);
     }
     kernel_free(counts.entries);
@@ -609,7 +689,8 @@ static int maps(struct task *t, const char *leaf, struct text_stream *s)
  * @param path Intrinsic key. @param s Validated output slice.
  * @return Zero, ENOENT or real authorization/backend failure; execution-owned.
  */
-int proc_extra_emit(const char *path, struct text_stream *s)
+int proc_extra_emit_ns(const char *path, struct text_stream *s,
+                       const struct pid_namespace *pid_ns)
 {
     if (proc_network_kind && proc_network_kind(path) == 1)
         return proc_network_emit(path, s);
@@ -716,7 +797,7 @@ int proc_extra_emit(const char *path, struct text_stream *s)
         return 0;
     }
     const char *leaf = NULL;
-    struct task *t = proc_view_task(path, &leaf);
+    struct task *t = proc_view_task(path, &leaf, pid_ns);
     if (!t || !leaf)
         return -ENOENT;
     bool sensitive = !__builtin_strcmp(leaf, "maps") || !__builtin_strcmp(leaf, "smaps") ||
@@ -725,7 +806,7 @@ int proc_extra_emit(const char *path, struct text_stream *s)
     if (sensitive && !proc_stat_mm_visible(sched_current_task(), t))
         return -EACCES;
     if (!__builtin_strcmp(leaf, "status")) {
-        status(t, s);
+        status(t, s, pid_ns);
         return 0;
     }
     if (!__builtin_strcmp(leaf, "limits")) {
@@ -835,6 +916,11 @@ int proc_extra_emit(const char *path, struct text_stream *s)
     }
     return -ENOENT;
 }
+int proc_extra_emit(const char *path, struct text_stream *s)
+{
+    struct task *caller = sched_current_task();
+    return proc_extra_emit_ns(path, s, caller ? caller->pid_ns : NULL);
+}
 /** @brief Enumerate a fixed list with deterministic rewind/EOF handling.
  * @param names Table. @param count Entries. @param offset In/out. @param entry Output.
  * @return One or EOF; no allocation or resource lifetime changes.
@@ -854,7 +940,9 @@ static int entries(const char *const *names, size_t count, uint64_t *offset,
  * @param path Key. @param offset Required cookie. @param entry Required output.
  * @return Entry/EOF/errno; ENOTDIR delegates unrelated directories to legacy code.
  */
-int proc_extra_readdir(const char *path, uint64_t *offset, struct reliefos_dir_entry *entry)
+int proc_extra_readdir_ns(const char *path, uint64_t *offset,
+                          struct reliefos_dir_entry *entry,
+                          const struct pid_namespace *pid_ns)
 {
     if (proc_network_readdir) {
         int rc = proc_network_readdir(path, offset, entry);
@@ -877,21 +965,27 @@ int proc_extra_readdir(const char *path, uint64_t *offset, struct reliefos_dir_e
     }
 #endif
     const char *leaf = NULL;
-    struct task *t = proc_view_task(path, &leaf);
+    struct task *t = proc_view_task(path, &leaf, pid_ns);
     if (!t || !leaf)
         return -ENOTDIR;
     if (!__builtin_strcmp(leaf, "task")) {
         struct task *selected = NULL, *p;
-        for (uint32_t i = 0; (p = sched_task_at(i)); ++i)
-            if (p->pid && p->pid >= *offset && sched_task_tgid(p) == sched_task_tgid(t) &&
-                (!selected || p->pid < selected->pid))
-                selected = p;
+        uint32_t selected_tid=0;
+        for (uint32_t i = 0; (p = sched_task_at(i)); ++i) {
+            if (!p->pid || sched_task_tgid(p) != sched_task_tgid(t)) continue;
+            uint32_t visible_tid=pid_namespace_task_nr(p,pid_ns);
+            if (visible_tid && visible_tid >= *offset &&
+                (!selected || visible_tid < selected_tid)) {
+                selected=p;
+                selected_tid=visible_tid;
+            }
+        }
         if (!selected)
             return 0;
         *entry = (struct reliefos_dir_entry){.type = RELIEFOS_FS_TYPE_DIR};
         struct text_stream s = {.buffer = entry->name, .capacity = sizeof(entry->name) - 1};
-        text_unsigned(&s, selected->pid);
-        *offset = (uint64_t)selected->pid + 1;
+        text_unsigned(&s, selected_tid);
+        *offset = (uint64_t)selected_tid + 1;
         return 1;
     }
     if (!__builtin_strcmp(leaf, "fdinfo")) {
@@ -916,4 +1010,10 @@ int proc_extra_readdir(const char *path, uint64_t *offset, struct reliefos_dir_e
         return 0;
     }
     return -ENOTDIR;
+}
+int proc_extra_readdir(const char *path, uint64_t *offset,
+                       struct reliefos_dir_entry *entry)
+{
+    struct task *caller = sched_current_task();
+    return proc_extra_readdir_ns(path, offset, entry, caller ? caller->pid_ns : NULL);
 }

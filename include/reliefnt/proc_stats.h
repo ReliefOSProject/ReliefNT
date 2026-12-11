@@ -14,10 +14,20 @@ int proc_fd_details(struct task_file *file, struct text_stream *s);
 /** @brief Settle local runtime before entering/leaving syscall execution.
  * @param kernel True at entry; false at direct user return. IRQ-safe lock. */
 void sched_account_mode(bool kernel);
+/** @brief Settle task runtime before entering the scheduler dispatcher. */
+void sched_account_schedule(void);
+/** @brief Check CPU bandwidth and resume charging the selected task on user return.
+ * @return True when the task may return to userspace.
+ */
+bool sched_account_user_return(void);
 /** @brief Settle every online CPU to its current owner and cgroup before a snapshot or move.
  * Caller holds scheduler_lock. Charges each elapsed interval once, including
  * tasks awaiting CPU retirement. No allocation, I/O or reference transfer. */
 void sched_cpu_accounting_sync_locked(void);
+/** @brief Read the scheduler's nondecreasing shared clock under scheduler_lock.
+ * @return Microseconds in the scheduler clock domain.
+ */
+uint64_t fair_now(void);
 /** @brief Snapshot user/system/idle ticks in caller-owned per-CPU arrays.
  * @param user User ticks. @param system Kernel ticks. @param idle Idle ticks.
  * @param capacity Array length, clamped to CPU maximum; IRQ-safe, no allocation. */
@@ -101,7 +111,8 @@ struct net_proc_counters {
 void net_device_counters(struct net_proc_counters *out);
 /** @brief Emit cached ARP neighbours under execution ownership, without probing.
  * @param s Required output stream. */
-void net_arp_proc_emit(struct text_stream *s);
+struct net_namespace;
+void net_arp_proc_emit(struct net_namespace *ns, struct text_stream *s);
 struct mm_proc_stats {
     uint64_t allocated, freed, faults;
 };

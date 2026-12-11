@@ -80,6 +80,16 @@ void storage_drain_task_io(uint32_t pid)
     storage_release_task_io(pid);
 }
 
+/** @brief Free transport ownership when a read continuation cannot run.
+ * @param pid Stopped task under the execution writer, zero ignored.
+ * A request retained across a scheduler boundary is a replayable read;
+ * the driver discards its private DMA result and the syscall can reissue it.
+ */
+void storage_pause_task_io(uint32_t pid)
+{
+    if (pid && storage_task_io_owner == pid) storage_drain_task_io(pid);
+}
+
 void storage_release_task_io(uint32_t pid)
 {
     if (pid && storage_task_io_owner == pid) {

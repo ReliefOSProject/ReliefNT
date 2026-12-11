@@ -18,6 +18,12 @@ void kernel_heap_init(void);
  * objects use contiguous physical pages. Release with kernel_free.
  */
 void *kernel_malloc(size_t size);
+/* Charge a process-owned kernel allocation until kernel_free releases it. */
+void *kernel_malloc_memcg(size_t size) __attribute__((weak));
+static inline void *kernel_malloc_accounted(size_t size)
+{
+    return kernel_malloc_memcg ? kernel_malloc_memcg(size) : kernel_malloc(size);
+}
 /** @brief Bound fresh slab pages for independent equal-sized small objects.
  * @param size Object bytes, at most 2048. @param count Object count.
  * @return Upper bound assuming no existing free slots, or UINT64_MAX if the

@@ -77,6 +77,7 @@ linux_time tools/test_linux_time.py
 linux_vfork_stack tools/test_linux_vfork_stack.py
 loadavg tools/test_loadavg.py
 network tools/test_network.py
+net_rx_budget tools/test_net_rx_budget.py
 ipv6_protocol tools/test_ipv6_protocol.py
 ipv6_transport tools/test_ipv6_transport.py
 ipv6_control tools/test_ipv6_control.py
@@ -91,6 +92,7 @@ pipe_wake tools/test_pipe_wake.py
 poll_wakeup tools/test_poll_wakeup.py
 power tools/test_power.py
 procfs tools/test_procfs.py
+ptrace_pid_namespace tools/test_ptrace_pid_namespace.py
 task_identity tools/test_task_identity.py
 tcp_runtime_peer tools/test_tcp_runtime_peer.py
 record_locks tools/test_record_locks.py
@@ -124,6 +126,7 @@ xorg_vt_handoff tools/test_xorg_vt_handoff.py
 ext4_dma tools/test_ext4_dma.py
 security_regressions tools/test_security_regressions.py --strict
 boot_policy tools/test_boot_policy.py
+random_source tools/test_random_source.py
 brand_identity tools/test_brand_identity.py
 ext4_vfs_ext2 tools/test_ext4_vfs.py --filesystem ext2
 ext4_mount tools/tests/ext4_mount_test.py
@@ -225,6 +228,5 @@ physical_metadata tools/test_physical_metadata.py
 heap_slab tools/test_heap_slab.py
 vfs_lookup_cache tools/test_vfs_lookup_cache.py
 net_device tools/test_net_device.py
-net_rx_budget tools/test_net_rx_budget.py
 net_multi_interface tools/test_net_multi_interface.py
 net_multinic_data tools/test_net_multinic_data.py

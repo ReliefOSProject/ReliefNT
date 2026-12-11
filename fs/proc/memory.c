@@ -119,7 +119,8 @@ int proc_memory_read(void *value, uint64_t offset, void *buffer, uint32_t capaci
         event_field(&s, "pgalloc_normal", view->physical.allocated);
         event_field(&s, "pgfree", view->physical.freed);
         static const char *const names[MEMORY_EVENT_COUNT] = {"pgfault", "pgmajfault", "pswpin",
-            "pswpout", "pgscan_direct", "pgscan_kswapd", "pgsteal_direct", "pgsteal_kswapd", "oom_kill"};
+            "pswpout", "pgscan_direct", "pgscan_kswapd", "pgsteal_direct", "pgsteal_kswapd",
+            "oom_kill", "pglazyfree", "pglazyfreed"};
         for (unsigned i = 0; i < MEMORY_EVENT_COUNT; ++i) event_field(&s, names[i], view->events.value[i]);
     } else if (view->kind == MEMORY_VIEW_SWAPS) {
         text_string(&s, "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n");

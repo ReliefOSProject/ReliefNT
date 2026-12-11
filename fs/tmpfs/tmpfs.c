@@ -1,4 +1,18 @@
 #include "../../block/core/storage_internal.h"
+#include <reliefnt/shmem_page.h>
+
+#ifdef CONFIG_SWAP
+struct shmem_page *storage_tmpfs_shmem_page(const struct storage_node *node, uint64_t offset)
+{
+    if (!node || !(node->flags & STORAGE_NODE_FLAG_TMPFS)) return NULL;
+    struct storage_volume *previous = NULL;
+    int result = storage_select_node_volume(node, &previous);
+    struct shmem_page *page = !result && g_storage.tmpfs ?
+        tmpfs_shmem_page(g_storage.tmpfs, node->first_cluster, offset) : NULL;
+    storage_restore_volume(previous);
+    return page;
+}
+#endif
 /** @brief Query a selected tmpfs inode without populating a sparse page.
  * @param node Borrowed tmpfs identity. @param offset Aligned file offset.
  * @return True when the selected inode owns a page at that offset.

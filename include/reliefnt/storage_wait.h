@@ -3,7 +3,11 @@
 #define RELIEFNT_STORAGE_WAIT_H
 #include <stdint.h>
 
-/** @brief Begin an execution-owned syscall's storage completion observation.
+struct task;
+
+/** @brief Unlink a task's storage wait without changing its accepted I/O. */
+void storage_wait_cancel(struct task *task);
+/** @brief Begin an execution-owned operation's storage completion observation.
  * @return Completion generation sampled before any provider condition check.
  * Removes this task's expired registration; resets only the caller's wait hint.
  * The kernel-owned wait queue outlives every loadable transport and task.
@@ -22,9 +26,9 @@ void storage_completion_notify(void);
  * @return Current completion/owner-release generation; safe from IRQ/task context.
  */
 uint64_t storage_completion_generation(void);
-/** @brief Park a retrying syscall only if no completion raced its condition check.
+/** @brief Park a retrying operation only if no completion raced its condition check.
  * @param generation Snapshot returned by storage_wait_begin before the operation.
- * Execution-owned syscall epilogue only, after all transport locks unwind.
+ * Execution ownership required, after fault and transport locks unwind.
  * Uses the provider timeout hint, otherwise a one-tick polling fallback.
  */
 void storage_wait_sleep(uint64_t generation);

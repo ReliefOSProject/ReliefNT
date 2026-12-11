@@ -75,51 +75,77 @@ static int unpack_path(struct unpack_context *context,const struct initramfs_ent
     vfs_path_put(&found.path);return rc;
 }
 
-/** @brief Construct one inode/link and store wire contents and ownership.
- * @param opaque Exclusive construction state, borrowed during scanning.
- * @param entry Borrowed record; NULL resets tuple state at TRAILER!!!.
- * @return Zero or negative construction errno. Per-entry paths/buffers retire
- * before return; ledger holds survive until trailer/final cleanup. A nonempty
- * later hardlink overwrites shared data; empty later links preserve contents.
- * No global publication, device callbacks, graph locks or disk I/O occurs.
- */
-static int unpack_entry(void *opaque,const struct initramfs_entry *entry)
+/** @brief Begin a member or reset the hard-link ledger at its trailer. */
+static int unpack_start(void *opaque, const struct initramfs_entry *entry)
 {
-    struct unpack_context *context=opaque;
-    if(!entry){initramfs_links_clear(context);return 0;}
-    uint32_t type=entry->mode&LINUX_S_IFMT;
-    struct unpack_link *link=type!=LINUX_S_IFDIR && entry->links>1 ? initramfs_link_find(context,entry) : NULL;
-    if(link && link->type!=type)return -EINVAL;
-    char *target=NULL;int rc=0;
-    if(type==LINUX_S_IFLNK) {
-        if(entry->size>=VFS_PATH_MAX)return -ENAMETOOLONG;
-        for(uint32_t i=0;i<entry->size;++i)if(!entry->data[i])return -EINVAL;
-        target=kernel_malloc((size_t)entry->size+1);if(!target)return -ENOMEM;
-        __builtin_memcpy(target,entry->data,entry->size);target[entry->size]=0;
+    struct unpack_context *context = opaque;
+    if (!entry) {
+        initramfs_links_clear(context);
+        return 0;
     }
-    struct storage_node node;
-    rc=unpack_path(context,entry,link,target,&node);
-    if(!rc && type==LINUX_S_IFLNK && link)rc=tmpfs_rewrite_symlink(context->fs,node.first_cluster,target);
-    kernel_free(target);
-    if(!rc && type==LINUX_S_IFREG && (!link || entry->size)) {
-        rc=tmpfs_truncate(context->fs,node.first_cluster,0);
-        uint32_t written=0;
-        if(!rc && entry->size) {
-            rc=tmpfs_write(context->fs,node.first_cluster,0,entry->data,entry->size,&written);
-            if(!rc && written!=entry->size)rc=-EIO;
-        }
+    uint32_t type = entry->mode & LINUX_S_IFMT;
+    context->member_link = type != LINUX_S_IFDIR && entry->links > 1 ?
+        initramfs_link_find(context, entry) : NULL;
+    if (context->member_link && context->member_link->type != type) return -EINVAL;
+    if (type == LINUX_S_IFLNK) {
+        if (entry->size >= VFS_PATH_MAX) return -ENAMETOOLONG;
+        context->symlink = kernel_malloc((size_t)entry->size + 1);
+        return context->symlink ? 0 : -ENOMEM;
     }
-    struct reliefos_permissions value={entry->mode&07777,entry->uid,entry->gid};
-    if(!rc)rc=tmpfs_permissions(context->fs,node.first_cluster,&value,true);
-    if(!rc)rc=tmpfs_utimens(context->fs,node.first_cluster,entry->mtime,entry->mtime,true,true);
-    if(!rc && type==LINUX_S_IFDIR)rc=initramfs_directory_time(context,node.first_cluster,entry->mtime);
-    if(!rc && type!=LINUX_S_IFDIR && entry->links>1 && !link)rc=initramfs_link_add(context,entry,&node);
+    int rc = unpack_path(context, entry, context->member_link, NULL, &context->member);
+    if (!rc && type == LINUX_S_IFREG && (!context->member_link || entry->size))
+        rc = tmpfs_truncate(context->fs, context->member.first_cluster, 0);
     return rc;
 }
 
+/** @brief Store a body chunk directly in its inode, or in a bounded symlink target. */
+static int unpack_data(void *opaque, uint32_t offset, const uint8_t *bytes, uint32_t length)
+{
+    struct unpack_context *context = opaque;
+    if (context->symlink) {
+        for (uint32_t i = 0; i < length; ++i)
+            if (!bytes[i]) return -EINVAL;
+        __builtin_memcpy(context->symlink + offset, bytes, length);
+        return 0;
+    }
+    uint32_t written = 0;
+    int rc = tmpfs_write(context->fs, context->member.first_cluster, offset, bytes, length, &written);
+    return rc ? rc : written == length ? 0 : -EIO;
+}
+
+/** @brief Commit metadata and tuple ownership after the complete member validates. */
+static int unpack_end(void *opaque, const struct initramfs_entry *entry)
+{
+    struct unpack_context *context = opaque;
+    struct storage_node *node = &context->member;
+    uint32_t type = entry->mode & LINUX_S_IFMT;
+    int rc = 0;
+    if (context->symlink) {
+        context->symlink[entry->size] = 0;
+        rc = unpack_path(context, entry, context->member_link, context->symlink, node);
+        if (!rc && context->member_link)
+            rc = tmpfs_rewrite_symlink(context->fs, node->first_cluster, context->symlink);
+        kernel_free(context->symlink);
+        context->symlink = NULL;
+    }
+    struct reliefos_permissions value = {entry->mode & 07777, entry->uid, entry->gid};
+    if (!rc) rc = tmpfs_permissions(context->fs, node->first_cluster, &value, true);
+    struct linux_timespec timestamp = {entry->mtime, 0};
+    if (!rc) rc = tmpfs_utimens(context->fs, node->first_cluster, &timestamp, &timestamp, true);
+    if (!rc && type == LINUX_S_IFDIR)
+        rc = initramfs_directory_time(context, node->first_cluster, entry->mtime);
+    if (!rc && type != LINUX_S_IFDIR && entry->links > 1 && !context->member_link)
+        rc = initramfs_link_add(context, entry, node);
+    return rc;
+}
+
+static const struct initramfs_visitor unpack_visitor = {
+    .start = unpack_start, .data = unpack_data, .end = unpack_end,
+};
+
 /** @brief Transfer a memory root only after the entire archive is constructed.
  * @param image Stable readable length-byte stream, NULL permitted at length0.
- * @param length Complete newc extent. @param volume Reserved native identity.
+ * @param length Complete boot archive extent. @param volume Reserved native identity.
  * @param out Required owned output, NULL on ordinary construction failures.
  * @return Zero or negative decode/path/type/device/allocation/quota errno.
  * All failed construction state is destroyed before return; bytes are copied
@@ -132,7 +158,8 @@ int initramfs_unpack(const void *image,size_t length,uint32_t volume,struct tmpf
     struct unpack_context context={0};
     int rc=tmpfs_new(volume,0,"size=0,nr_inodes=0,mode=0755",0,0,&context.fs);
     if(!rc)rc=initramfs_view_start(&context);
-    if(!rc)rc=initramfs_scan(image,length,unpack_entry,&context);
+    if(!rc)rc=initramfs_decode(image,length,&unpack_visitor,&context);
+    kernel_free(context.symlink);
     initramfs_links_clear(&context);
     int times=initramfs_times_finish(&context,!rc);if(!rc)rc=times;
     int stop=context.ns.root ? initramfs_view_stop(&context) : 0;

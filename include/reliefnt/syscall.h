@@ -19,6 +19,7 @@
 #include <reliefos/syscall_abi.h>
 
 struct storage_node;
+struct linux_siginfo;
 
 #define LINUX_SYS_INIT_MODULE __NR_init_module
 #define LINUX_SYS_DELETE_MODULE __NR_delete_module
@@ -134,6 +135,7 @@ struct storage_node;
 #define LINUX_SYS_EXIT __NR_exit
 #define LINUX_SYS_WAIT4 __NR_wait4
 #define LINUX_SYS_WAITID __NR_waitid
+#define LINUX_SYS_PTRACE __NR_ptrace
 #define LINUX_SYS_KILL __NR_kill
 #define LINUX_SYS_TKILL __NR_tkill
 #define LINUX_SYS_TGKILL __NR_tgkill
@@ -379,6 +381,49 @@ int64_t syscall_dispatch(const struct syscall_frame *frame);
  * must run userland_schedule_from_frame() for signals or full scheduling.
  */
 struct task *syscall_dispatch_frame(struct trap_frame *frame);
+bool ptrace_trap(struct task *task, struct trap_frame *frame);
+/** @brief Report a user #DB trap and record its architectural status.
+ * @param task Current user task. @param frame Live interrupted registers.
+ * @param status Hardware DR6 read and cleared by the #DB dispatcher.
+ * @return True when the task entered a ptrace stop.
+ */
+bool ptrace_debug_trap(struct task *task, struct trap_frame *frame,
+                       uint64_t status) __attribute__((weak));
+bool ptrace_exec_event(struct task *task);
+/** @brief Stop before applying a dequeued signal's disposition.
+ * @param task Receiving task retained under execution ownership.
+ * @param info Dequeued native siginfo, copied before returning.
+ * @return True when a signal-delivery stop was published to the tracer.
+ * SIGKILL bypasses this stop. Takes scheduler_lock and notifies after unlock.
+ */
+bool ptrace_signal_stop(struct task *task,
+                         const struct linux_siginfo *info) __attribute__((weak));
+/** @brief Publish the parent event and the automatically attached child's stop.
+ * @param parent Creating tracee under scheduler_lock.
+ * @param child Fully initialized child before either task can run.
+ * @param flags Linux clone flags, including the exit signal.
+ * @return Internal tracer PID to notify after unlocking, or zero.
+ */
+uint32_t ptrace_fork_locked(struct task *parent, struct task *child,
+                            uint64_t flags) __attribute__((weak));
+/** @brief Report vfork completion before the parent's user return.
+ * @param parent Parent whose vfork link was cleared under scheduler_lock.
+ * @param child Completing child with its PID mapping still intact.
+ * @return Internal tracer PID if a new stop is now visible, or zero.
+ */
+uint32_t ptrace_vfork_done_locked(struct task *parent,
+                                  struct task *child) __attribute__((weak));
+/** @brief Publish the pre-cleanup Linux exit event of a quiescent tracee.
+ * @param task Exiting task with saved registers, under scheduler_lock.
+ * @return Internal tracer TID to notify after unlocking, or zero.
+ * The caller retains the task's address space and resources until resumption.
+ */
+uint32_t ptrace_exit_locked(struct task *task) __attribute__((weak));
+/** @brief Send the SIGCHLD notification for a published ptrace stop.
+ * @param tracer_pid Internal tracer thread ID, or zero for no stop.
+ * Caller holds execution ownership without scheduler_lock.
+ */
+void ptrace_notify_stop(uint32_t tracer_pid) __attribute__((weak));
 /**
  * @brief Validate an extensible Linux clone3 request and create its child.
  * @param frame Live parent trap frame, copied into the child with rax zero.
@@ -451,6 +496,9 @@ enum syscall_private_fault_result syscall_handle_private_page_fault(
 int syscall_handle_task_page_fault(struct task *task, uint64_t fault_addr, uint64_t error);
 int syscall_page_fault_signal_code(struct task *task, uint64_t address);
 void syscall_mm_truncate_file(struct task *task, const struct storage_node *node, uint64_t size);
+/** @brief Rearm write notification across aliases selected for writeback. */
+void syscall_mm_writeprotect_file(uint32_t volume, const struct storage_node *node,
+                                 uint64_t start, uint64_t end);
 int64_t syscall_poll(uint64_t fds_ptr, uint64_t count, int64_t timeout_ms);
 int64_t syscall_linux_signal(uint64_t number, uint64_t signal_number,
                              uint64_t action_ptr, uint64_t old_action_ptr,

@@ -530,7 +530,7 @@ static struct unix_socket *unix_alloc(uint32_t owner_pid, uint32_t type, struct 
     return socket;
 }
 
-static void unix_wake_peer(struct unix_socket *socket)
+static void unix_wake_peer(struct unix_socket *socket, uint32_t events)
 {
     struct unix_socket *peer;
     if (!socket || !socket->peer_handle) return;
@@ -538,7 +538,9 @@ static void unix_wake_peer(struct unix_socket *socket)
     if (!peer) return;
     (void)kernel_wait_queue_wake_all(&peer->wait_rx);
     (void)kernel_wait_queue_wake_all(&peer->wait_tx);
-    kernel_poll_readiness_notify();
+    if (events)
+        kernel_poll_readiness_notify_source(KERNEL_POLL_SOURCE_UNIX, peer->handle, events);
+    else kernel_poll_readiness_notify();
 }
 
 /**
@@ -604,6 +606,8 @@ static void unix_release_handle(uint32_t handle)
             if (peer->peer_handle == handle) peer->peer_handle = 0;
             (void)kernel_wait_queue_wake_all(&peer->wait_rx);
             (void)kernel_wait_queue_wake_all(&peer->wait_tx);
+            kernel_poll_readiness_notify_source(KERNEL_POLL_SOURCE_UNIX, peer->handle,
+                                                POLLIN | POLLHUP | POLLERR);
         }
     }
     (void)kernel_wait_queue_wake_all(&socket->wait_rx);
@@ -794,7 +798,7 @@ static int unix_read_data(struct task_file *file, void *buffer, uint32_t length,
             ++socket->rx_read;
             kernel_free(p);
             (void)kernel_wait_queue_wake_all(&socket->wait_tx);
-            kernel_poll_readiness_notify();
+            unix_wake_peer(socket, POLLOUT);
         }
         return result;
     }
@@ -834,6 +838,7 @@ static int unix_read_data(struct task_file *file, void *buffer, uint32_t length,
                 if (!ancillary) unix_rights_free(rights);
             }
         }
+        bool writable_edge = false;
         if (flags & MSG_PEEK) socket->rx_tail = tail;
         else {
             socket->rx_read += count;
@@ -846,11 +851,12 @@ static int unix_read_data(struct task_file *file, void *buffer, uint32_t length,
             bool released = unix_stream_retire_tx(socket, socket->rx_read);
             bool was_full = (socket->rx_head + 1u) % UNIX_SOCKET_RX_CAP == tail;
             if (released || was_full) {
+                writable_edge = true;
                 struct unix_socket *peer = unix_from_handle(socket->peer_handle);
                 if (peer) ++peer->tx_generation;
             }
         }
-        unix_wake_peer(socket);
+        unix_wake_peer(socket, writable_edge ? POLLOUT : 0);
         return (int)count;
     }
     struct unix_socket *peer = unix_from_handle(socket->peer_handle);
@@ -875,6 +881,7 @@ uint64_t task_socket_cancel_receive(struct task *task)
     task->socket_receive_name_capacity = 0;
     task->socket_receive_flags = task->socket_receive_path_length = 0;
     task->socket_receive_name = 0;
+    __builtin_memset(&task->tcp_receive, 0, sizeof(task->tcp_receive));
     if (file) task_file_put(file);
     return count;
 }
@@ -998,7 +1005,7 @@ static int unix_send_packet(struct task_file *file, struct unix_socket *peer,
     peer->packet_bytes += length;
     ++peer->rx_written;
     (void)kernel_wait_queue_wake_all(&peer->wait_rx);
-    kernel_poll_readiness_notify();
+    kernel_poll_readiness_notify_source(KERNEL_POLL_SOURCE_UNIX, peer->handle, POLLIN);
     return (int)length;
 }
 
@@ -1072,7 +1079,7 @@ static int unix_write_data(struct task_file *file, const void *buffer, uint32_t 
     peer->stream_tx_tail = tx;
     peer->stream_tx_charge += charge;
     (void)kernel_wait_queue_wake_all(&peer->wait_rx);
-    kernel_poll_readiness_notify();
+    kernel_poll_readiness_notify_source(KERNEL_POLL_SOURCE_UNIX, peer->handle, POLLIN);
     return (int)count;
 }
 
@@ -1742,6 +1749,164 @@ static int unix_message_vectors(struct msghdr *message, uint64_t *total)
     return 0;
 }
 
+/** @brief Identify the TCP descriptions handled by the stream receive path.
+ * @param file Borrowed INET description. @return True for a TCP endpoint.
+ */
+static bool inet_is_tcp(const struct task_file *file)
+{
+    return file->kind != TASK_FILE_KIND_UDP && file->kind != TASK_FILE_KIND_PACKET &&
+           file->kind != TASK_FILE_KIND_NETLINK;
+}
+
+/** @brief Prepare or publish native TCP receive metadata through the target MM.
+ * @param task Live receiver with TCP progress owned by the current syscall.
+ * @param prepare Resolve swapped output only, preserving any private retry.
+ * @return Zero, negative errno, or SWAP_STORAGE_CONTENDED in preparation.
+ */
+static int tcp_receive_output(struct task *task, bool prepare)
+{
+    uint64_t header = task->socket_receive_message;
+    uint64_t no_control = 0;
+    uint32_t no_name = 0;
+    struct tcp_receive_field {
+        uint64_t address;
+        const void *value;
+        uint32_t size;
+    } outputs[3];
+    uint32_t count = 0;
+    if (task->socket_receive_name) {
+        uint64_t length = header ? header + __builtin_offsetof(struct msghdr, msg_namelen) :
+                                  task->tcp_receive.name_length_pointer;
+        outputs[count++] = (struct tcp_receive_field){length, &no_name, sizeof(no_name)};
+    }
+    if (header) {
+        outputs[count++] = (struct tcp_receive_field){header + __builtin_offsetof(struct msghdr, msg_flags),
+                                                     &task->socket_receive_flags, sizeof(uint32_t)};
+        outputs[count++] = (struct tcp_receive_field){header + __builtin_offsetof(struct msghdr, msg_controllen),
+                                                     &no_control, sizeof(no_control)};
+    }
+    if (!prepare && !header && count) {
+        int32_t capacity;
+        if (user_copy_from_task(task, &capacity, outputs[0].address, sizeof(capacity)))
+            return -LINUX_EFAULT;
+        if (capacity < 0) return -LINUX_EINVAL;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        int rc = prepare ? swap_prepare_user_range(task, outputs[i].address, outputs[i].size, true) :
+                           user_copy_to_task(task, outputs[i].address, outputs[i].value, outputs[i].size);
+        if (rc) return rc;
+    }
+    return 0;
+}
+
+/** @brief Fill a TCP MSG_WAITALL receive across packets, waits, and user pages.
+ * @param task Admitted syscall owner; common admission pins the socket OFD.
+ * @param file Admitted TCP description. @param message Imported vectors and
+ * optional name. @param total Bounded aggregate vector capacity.
+ * @param flags Native receive flags. @param header Original recvmsg header or
+ * zero. @param name_length Optional recvfrom socklen output pointer.
+ * @return Copied byte count, errno or an internal continuation marker.
+ */
+static int tcp_receive_waitall(struct task *task, struct task_file *file,
+                               const struct msghdr *message, uint32_t total,
+                               uint32_t flags, uint64_t header, uint64_t name_length)
+{
+    if (flags & ~(MSG_WAITALL | MSG_PEEK | MSG_DONTWAIT | MSG_TRUNC |
+                  MSG_NOSIGNAL | MSG_CMSG_CLOEXEC))
+        return -LINUX_EOPNOTSUPP;
+    int32_t handle = (int32_t)file->aux;
+    bool peek = (flags & MSG_PEEK) != 0;
+    bool discard = (flags & MSG_TRUNC) != 0;
+    bool nonblock = (flags & MSG_DONTWAIT) || (file->flags & RELIEFOS_O_NONBLOCK);
+    uint32_t done = (uint32_t)task->socket_receive_done;
+    if (done > total) {
+        task_socket_cancel_receive(task);
+        return -LINUX_EINVAL;
+    }
+    uint32_t index = 0, vector_offset = done;
+    while (index < message->msg_iovlen && vector_offset >= message->msg_iov[index].iov_len)
+        vector_offset -= (uint32_t)message->msg_iov[index++].iov_len;
+
+    task->tcp_receive.active = true;
+    task->tcp_receive.name_length_pointer = name_length;
+    task->socket_receive_message = header;
+    task->socket_receive_name = (uintptr_t)message->msg_name;
+    task->socket_receive_flags = flags & MSG_CMSG_CLOEXEC;
+    int result = 0;
+    while (!task->tcp_receive.complete) {
+        struct net_tcp_read_view view;
+        result = net_socket_read_view(handle, &view);
+        if (result < 0) break;
+        if (peek && task->tcp_receive.peek_cursor != view.cursor) {
+            task->tcp_receive.peek_cursor = view.cursor;
+            task->tcp_receive.peek_offset = 0;
+        }
+        uint32_t offset = task->tcp_receive.peek_offset;
+        uint32_t available = view.queued > offset ? view.queued - offset : 0;
+        if (available) {
+            while (available && done < total) {
+                const struct iovec *vector = &message->msg_iov[index];
+                if (vector_offset == vector->iov_len) {
+                    ++index;
+                    vector_offset = 0;
+                    continue;
+                }
+                uint64_t address = (uintptr_t)vector->iov_base + vector_offset;
+                uint32_t length = (uint32_t)vector->iov_len - vector_offset;
+                if (length > available) length = available;
+                void *destination = NULL;
+                if (!discard) {
+                    uint32_t page_left = 4096u - (address & 4095u);
+                    if (length > page_left) length = page_left;
+                    result = socket_user_prepare(task, address, length, true);
+                    if (result == KERNEL_SYSCALL_SWAP_CONTENDED) return result;
+                    if (result || !user_range_writable(address, length)) {
+                        result = -LINUX_EFAULT;
+                        goto finish_data;
+                    }
+                    destination = (void *)(uintptr_t)address;
+                }
+                result = net_socket_copy_receive(handle, destination, length, offset, peek);
+                if (result < 0) goto finish_data;
+                done += length;
+                task->socket_receive_done = done;
+                if (peek) task->tcp_receive.peek_offset = offset += length;
+                vector_offset += length;
+                available -= length;
+            }
+            result = 0;
+            if (done == total || nonblock) break;
+        }
+        if (view.error) {
+            if (!done) result = -net_socket_error(handle, true);
+            break;
+        }
+        if (view.eof) break;
+        if (nonblock) {
+            result = -LINUX_EAGAIN;
+            break;
+        }
+        result = net_socket_wait_receive(handle, view.cursor, offset);
+        if (result == 1) return KERNEL_SYSCALL_BLOCKED;
+        if (result < 0) {
+            if (result == -LINUX_EAGAIN && !total) result = 0;
+            break;
+        }
+    }
+
+finish_data:
+    if (result >= 0 || done) {
+        task->tcp_receive.complete = true;
+        result = tcp_receive_output(task, true);
+        if (result == SWAP_STORAGE_CONTENDED) return KERNEL_SYSCALL_SWAP_CONTENDED;
+        if (result < 0) result = -LINUX_EFAULT;
+        else result = tcp_receive_output(task, false);
+        if (!result) result = (int)done;
+    }
+    task_socket_cancel_receive(task);
+    return result;
+}
+
 /** @brief Convert a global credential snapshot for one userspace copyout.
  * @param task Receiving caller, nullable for the initial user namespace.
  * @param credentials Global UID/GID snapshot, passed by value.
@@ -2114,7 +2279,7 @@ static int socket_pin_output(struct task *task,struct socket_send_stage *stage,u
         if(!cache) {
             if(!mm_page_refcount(physical))return -LINUX_EFAULT;
             mm_retain_page(physical);
-        } else page_cache_mark_shared_writable(physical);
+        }
         struct socket_output_pin *pin=&stage->pins[stage->pin_count++];
         *pin=(struct socket_output_pin){.physical=physical,.offset=offset,.length=length,
                                        .region=index,.cache=cache};
@@ -2413,6 +2578,8 @@ int task_socket_vector_user(struct task *task,struct task_file *file,uint64_t ad
  */
 int task_socket_signal_prepare(struct task *task)
 {
+    if (task && task->tcp_receive.active && task->socket_receive_done)
+        return tcp_receive_output(task, true);
     struct socket_send_stage *stage=task?sched_socket_stage(task):NULL;
     if(!stage || !stage->receiving || stage->accepted || !task->socket_receive_done)return 0;
     uint64_t addresses[4]={0},lengths[4]={0};uint32_t count=0;
@@ -2433,12 +2600,16 @@ int task_socket_signal_prepare(struct task *task)
     }
     return 0;
 }
+#endif
 
 /** @brief Publish non-batch interrupted WAITALL metadata once before cleanup.
  * @param task Live execution-owned receive owner. @return Zero or late EFAULT.
  */
 int task_socket_signal_finish(struct task *task)
 {
+    if (task && task->tcp_receive.active && task->socket_receive_done)
+        return tcp_receive_output(task, false);
+#ifdef CONFIG_SWAP
     struct socket_send_stage *stage=task?sched_socket_stage(task):NULL;
     if(!stage || !stage->receiving || stage->accepted || !task->socket_receive_done)return 0;
     if(stage->name_address) {
@@ -2454,9 +2625,9 @@ int task_socket_signal_finish(struct task *task)
            user_copy_to_task(task,stage->receive_header+__builtin_offsetof(struct msghdr,msg_controllen),&no_control,sizeof(no_control))<0)
             return -LINUX_EFAULT;
     }
+#endif
     return 0;
 }
-#endif
 
 #ifndef CONFIG_SWAP
 /** @brief Receive UNIX data and ancillary items into validated native buffers.
@@ -2706,6 +2877,9 @@ static int64_t inet_message(struct task_file *file, uint64_t user_header,
     bool udp = file->kind == TASK_FILE_KIND_UDP;
     bool datagram = udp || packet || netlink;
     bool error_queue = udp || (packet && task_packet_address_size(file) == sizeof(struct sockaddr_in6));
+    /* sendmmsg supplies MSG_BATCH on intermediate messages. These transports
+     * send each message immediately and can ignore the batching hint. */
+    if (!receiving) flags &= ~MSG_BATCH;
     if (flags & ~(MSG_DONTWAIT | MSG_NOSIGNAL | MSG_PEEK | MSG_TRUNC | MSG_WAITALL | MSG_CMSG_CLOEXEC |
                   (receiving && error_queue ? MSG_ERRQUEUE : 0)))
         return -LINUX_EOPNOTSUPP;
@@ -2989,16 +3163,16 @@ int64_t task_socket_message(struct task *task, struct task_file *file, uint64_t 
     if (!file) return -LINUX_EBADF;
     if (!(file->flags & TASK_FILE_FLAG_SOCKET)) return -LINUX_ENOTSOCK;
     if (!(file->flags & (TASK_FILE_FLAG_SOCKET_UNIX | TASK_FILE_FLAG_SOCKET_INET))) return -LINUX_EOPNOTSUPP;
+    bool tcp_waitall = receiving && (flags & MSG_WAITALL) &&
+        (file->flags & TASK_FILE_FLAG_SOCKET_INET) && inet_is_tcp(file);
     struct msghdr imported;
-    if(receiving) {
+    bool snapshot = !receiving || tcp_waitall;
 #ifdef CONFIG_SWAP
-        struct task_user_text header={0};
-        int rc=task_lookup_user_bytes(task,message,sizeof(imported),&header);if(rc)return inet_user_wait(task,file,rc);
-        __builtin_memcpy(&imported,header.text,sizeof(imported));kernel_free(header.allocation);
-#else
+    snapshot = true;
+#endif
+    if (!snapshot) {
         if(!user_range_ok(message,sizeof(imported)))return -LINUX_EFAULT;
         __builtin_memcpy(&imported,(const void *)(uintptr_t)message,sizeof(imported));
-#endif
     } else {
         struct task_user_text header={0};
         int rc=task_lookup_user_bytes(task,message,sizeof(imported),&header);
@@ -3020,11 +3194,7 @@ int64_t task_socket_message(struct task *task, struct task_file *file, uint64_t 
         if (!vectors) return -LINUX_ENOMEM;
     }
     int64_t status = -LINUX_EFAULT;
-    if(size
-#ifndef CONFIG_SWAP
-       && !receiving
-#endif
-       ) {
+    if (size && snapshot) {
         struct task_user_text copied={0};
         int rc=task_lookup_user_bytes(task,(uintptr_t)imported.msg_iov,size,&copied);
         if(rc){if(vectors!=fast)kernel_free(vectors);
@@ -3035,19 +3205,20 @@ int64_t task_socket_message(struct task *task, struct task_file *file, uint64_t 
 #endif
         }
         __builtin_memcpy(vectors,copied.text,size);kernel_free(copied.allocation);
-    }
-#ifndef CONFIG_SWAP
-    if(receiving && size) {
+    } else if (size) {
         if(!user_range_ok((uintptr_t)imported.msg_iov,size)) {
             if(vectors!=fast)kernel_free(vectors);return -LINUX_EFAULT;
         }
         __builtin_memcpy(vectors,imported.msg_iov,size);
     }
-#endif
     imported.msg_iov = vectors;
     uint64_t total;
     status = unix_message_vectors(&imported, &total);
-    if (!status && (file->flags & TASK_FILE_FLAG_SOCKET_INET))
+    if (!status && tcp_waitall) {
+        result->requested = total;
+        result->flags = flags & MSG_CMSG_CLOEXEC;
+        status = tcp_receive_waitall(task, file, &imported, (uint32_t)total, flags, message, 0);
+    } else if (!status && (file->flags & TASK_FILE_FLAG_SOCKET_INET))
         status = inet_message(file, message, imported, flags, receiving, total, result);
     else if (!status) status = receiving ?
 #ifdef CONFIG_SWAP
@@ -3216,7 +3387,7 @@ static int64_t unix_socket_dispatch(uint64_t number, uint64_t a0, uint64_t a1,
                 socket->peer_handle = 0;
                 socket->peer_path_len = 0;
                 socket->state = UNIX_SOCKET_OPEN;
-                kernel_poll_readiness_notify();
+                kernel_poll_readiness_notify_source(KERNEL_POLL_SOURCE_UNIX, socket->handle, POLLOUT);
                 return 0;
             }
             struct unix_socket *peer;
@@ -3227,7 +3398,7 @@ static int64_t unix_socket_dispatch(uint64_t number, uint64_t a0, uint64_t a1,
             socket->peer_path_len = peer->path_len;
             for (unsigned i = 0; i < peer->path_len; ++i) socket->peer_path[i] = peer->path[i];
             socket->state = UNIX_SOCKET_CONNECTED;
-            kernel_poll_readiness_notify();
+            kernel_poll_readiness_notify_source(KERNEL_POLL_SOURCE_UNIX, socket->handle, POLLOUT);
             return 0;
         }
         struct unix_address target={0};
@@ -3277,7 +3448,8 @@ static int64_t unix_socket_dispatch(uint64_t number, uint64_t a0, uint64_t a1,
         ++listener->rx_written;
         (void)kernel_wait_queue_wake_one(&listener->wait_accept);
         (void)kernel_wait_queue_wake_one(&listener->wait_connect);
-        kernel_poll_readiness_notify();
+        kernel_poll_readiness_notify_source(KERNEL_POLL_SOURCE_UNIX, listener->handle, POLLIN);
+        kernel_poll_readiness_notify_source(KERNEL_POLL_SOURCE_UNIX, socket->handle, POLLOUT);
         return 0;
     }
     if (number == __NR_accept4) {
@@ -3338,7 +3510,9 @@ static int64_t unix_socket_dispatch(uint64_t number, uint64_t a0, uint64_t a1,
         }
         (void)kernel_wait_queue_wake_all(&socket->wait_rx);
         (void)kernel_wait_queue_wake_all(&socket->wait_tx);
-        unix_wake_peer(socket);
+        kernel_poll_readiness_notify_source(KERNEL_POLL_SOURCE_UNIX, socket->handle,
+                                            POLLIN | POLLHUP);
+        unix_wake_peer(socket, POLLIN | POLLHUP);
         return 0;
     }
     return -RELIEFOS_ENOSYS;
@@ -3664,6 +3838,20 @@ int64_t syscall_socket_dispatch(uint64_t number, uint64_t a0, uint64_t a1,
         struct task *task = sched_current_task();
         struct task_file *file = task->socket_receive_file ? task->socket_receive_file : task_file_for_io(task, (int)a0);
         if (!file) return -RELIEFOS_EBADF;
+        if ((a3 & MSG_WAITALL) && (file->flags & TASK_FILE_FLAG_SOCKET_INET) && inet_is_tcp(file)) {
+            uint32_t length = a2 > LINUX_MAX_RW_COUNT ? LINUX_MAX_RW_COUNT : (uint32_t)a2;
+            if (length && (a1 >= RELIEFNT_USER_TOP || length > RELIEFNT_USER_TOP - a1))
+                return -LINUX_EFAULT;
+            struct iovec vector = {.iov_base = (void *)(uintptr_t)a1, .iov_len = length};
+            struct msghdr message = {.msg_iov = &vector, .msg_iovlen = 1,
+                                     .msg_name = (void *)(uintptr_t)a4};
+            int result = tcp_receive_waitall(task, file, &message, length, (uint32_t)a3, 0, a5);
+#ifdef CONFIG_SWAP
+            return inet_user_wait(task, file, result);
+#else
+            return result;
+#endif
+        }
 #ifdef CONFIG_SWAP
         if(file->flags & TASK_FILE_FLAG_SOCKET_UNIX)
             return task_socket_receive_user(task,file,a1,a2,(uint32_t)a3,a4,a5);

@@ -3,12 +3,14 @@
  * Creates user tasks, maps executables, and enters the Ring-3 scheduler path.
  */
 #include <reliefnt/arch.h>
+#include <reliefnt/coredump.h>
 #include <reliefnt/console.h>
 #include <reliefnt/elf.h>
 #include <reliefnt/input.h>
 #include <reliefnt/kernel.h>
 #include <reliefnt/mm.h>
 #include <reliefnt/memory_pressure.h>
+#include <reliefnt/memcg.h>
 #include <reliefnt/pty.h>
 #include <reliefnt/random.h>
 #include <reliefnt/sched.h>
@@ -864,7 +866,7 @@ static struct task *wait_for_runnable_task(uint64_t *execution_flags)
 static struct task *userland_schedule_entry(struct trap_frame *frame, bool timer)
 {
     uint64_t execution_flags;
-    sched_account_mode(true);
+    sched_account_schedule();
     kernel_execution_lock_scoped_irqsave(&execution_flags, LOCK_SCOPE_SCHED);
     if (timer) sched_run_pressure_maintenance(frame);
     /* Pure-CPU user tasks reach this scheduler boundary from timer return. */
@@ -931,6 +933,8 @@ retry:
         }
     }
     if (current && current->kind == TASK_KIND_USER && current->state == TASK_EXITED) {
+        if (!live_fpu_saved && current->core_dump && coredump_capture)
+            coredump_capture(current, frame);
         /* Stop using the retiring page tables before releasing the last mm
          * reference. Other threads retain their own reference to shared mm. */
         paging_load_cr3(paging_kernel_cr3());
@@ -951,8 +955,15 @@ retry:
         kernel_execution_unlock_irqrestore(execution_flags);
         return NULL;
     }
-    if (sched_rseq_notify(next, &next->frame, smp_current_cpu(),
-                           next->frame.vector != 0x80) < 0)
+    int rseq_result = sched_rseq_notify(next, &next->frame, smp_current_cpu(),
+                                        next->frame.vector != 0x80);
+    if (rseq_result == SWAP_STORAGE_CONTENDED) {
+        sched_sleep_current_until(time_ticks() + 1);
+        (void)sched_capture_current_user_frame(&next->frame);
+        frame = NULL;
+        goto retry;
+    }
+    if (rseq_result < 0)
         kernel_signal_force_fault(next, 11, LINUX_SI_KERNEL, next->rseq_area);
     if (kernel_signal_deliver_pending_outer(next, &next->frame) == SWAP_STORAGE_CONTENDED)
         sched_sleep_current_until(time_ticks() + 1);
@@ -989,6 +1000,12 @@ retry:
 #endif
 #ifdef CONFIG_SECCOMP_FILTER
     if (next->restart_syscall) {
+        if (cgroup2_memory_high_pending && cgroup2_memory_high_pending(next) &&
+            cgroup2_memory_high_handle && cgroup2_memory_high_handle(next, &next->frame)) {
+            (void)sched_capture_current_user_frame(&next->frame);
+            frame = NULL;
+            goto retry;
+        }
         /* Complete an admitted syscall from this kernel-owned frame. No
          * user instruction can run between the park and the continuation. */
         paging_load_cr3_if_changed(sched_task_cr3(next));
@@ -1010,11 +1027,20 @@ retry:
         frame = NULL;
         goto retry;
     }
+    if (cgroup2_memory_high_handle && cgroup2_memory_high_handle(next, &next->frame)) {
+        (void)sched_capture_current_user_frame(&next->frame);
+        frame = NULL;
+        goto retry;
+    }
     arch_set_user_fs(next->fs_base);
     /* Even the original task may have run elsewhere while this CPU idled.
      * Only its saved image is authoritative after ownership was released. */
     arch_fpu_restore(sched_task_fpu_state(next));
-    sched_account_mode(false);
+    if (!sched_account_user_return()) {
+        (void)sched_capture_current_user_frame(&next->frame);
+        frame = NULL;
+        goto retry;
+    }
     kernel_execution_unlock_irqrestore(execution_flags);
     return next;
 }
@@ -1188,6 +1214,7 @@ static int userland_commit_prepared(struct task *task, struct task *prepared)
     prepared->exec_argv=prepared->exec_envp=NULL;prepared->exec_data=NULL;
     kernel_signal_reset_handlers(task);
     task->frame = prepared->frame;
+    (void)ptrace_exec_event(task);
     uint32_t preserved = task->flags & (TASK_FLAG_ELEVATED_ADMIN | TASK_FLAG_WAITABLE_CHILD);
     task->flags = preserved | TASK_FLAG_STARTED;
     copy_text(task->name_storage, sizeof(task->name_storage), prepared->name_storage);

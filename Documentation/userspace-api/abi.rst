@@ -21,6 +21,25 @@ vDSO 的 ELF 符号版本、辅助向量、vvar 邻接映射及时间读取均�
 接口修改同步内核、导出头、用户态包装、消费者和必要验证，不以更新 golden
 替代布局或语义审查。
 
+POSIX 定时器
+============
+
+``timer_create()`` 创建由线程组共享的定时器，并为每个定时器保留通知所需的
+信号队列空间。预留计入调用者实际 UID 的 ``RLIMIT_SIGPENDING``，耗尽时返回
+``EAGAIN``。支持 ``CLOCK_REALTIME``、``CLOCK_MONOTONIC``、``CLOCK_BOOTTIME``、
+``CLOCK_TAI`` 及进程、线程 CPU 时钟。内核通过 ``SI_TIMER`` 传递通知值和超期次数。
+子进程通过 ``fork()`` 启动时拥有空的定时器集合，成功的 ``execve()`` 会删除旧定时器。
+CPU 时钟及定时器到期检查使用当前调度节拍。
+
+``setitimer()`` 和 ``getitimer()`` 支持 ``ITIMER_REAL``、``ITIMER_VIRTUAL``、
+``ITIMER_PROF``。后两者分别累计线程组的用户 CPU 时间及用户与内核 CPU 时间，到期发送
+``SIGVTALRM`` 与 ``SIGPROF``。这三类间隔定时器跨 ``execve()`` 保留，子进程不继承。
+
+``nanosleep()`` 与 ``clock_nanosleep()`` 以所选时钟的完整纳秒时间比较截止值。
+调度节拍决定何时再次检查，调用只在达到截止值时成功。相对实时时钟睡眠使用
+单调时钟，绝对实时时钟睡眠每个节拍检查时钟调整。信号中断相对睡眠时，
+可返回精确到纳秒表示的剩余时间。绝对睡眠不写入剩余时间参数。
+
 timerfd 时钟
 ============
 
@@ -29,8 +48,24 @@ timerfd 时钟
 按创建时选定的时钟解释，周期到期累计可读次数。``timerfd_settime()`` 的
 ``it_value`` 为零时解除定时器，包括 ``TFD_TIMER_ABSTIME`` 模式。
 
+``CLOCK_REALTIME`` 的相对定时器按单调时间运行。绝对定时器随实时时钟跳变
+调整剩余时间。使用 ``TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET`` 时，
+跳变会使描述符可读，下一次读取返回 ``ECANCELED``。取消仍待处理时用同样
+的标志重新设定，系统调用会应用新期限并返回 ``ECANCELED``。
+
 ``CLOCK_BOOTTIME`` 使用现有启动时间时钟，当前与单调时钟共用计时来源。
 官方 systemd 的 DHCP 重传定时器通过该接口运行。
+
+openat2 路径解析
+================
+
+resolve 掩码在 VFS 中按实际目录、挂载和链接逐步检查。
+``RESOLVE_BENEATH`` 拒绝绝对路径和越过 dirfd 的父目录，``RESOLVE_IN_ROOT`` 将 dirfd 用作临时根。
+``RESOLVE_NO_XDEV`` 拒绝跨越挂载点，包括 bind mount。禁用链接的标志仍允许
+``O_PATH | O_NOFOLLOW`` 获取末尾链接自身的描述符。
+
+``RESOLVE_CACHED`` 可使用有效的 tmpfs 名称缓存。遇到需要查找或重新验证的组件，
+或者请求创建、截断文件时，调用立即向用户态返回 ``EAGAIN``。
 
 按任务选择 uname 系统名
 ========================
@@ -59,7 +94,7 @@ fork、vfork、clone 复制调用任务的选择，exec 保留选择。已经存
 创建子进程的线程退出时，若其进程仍有活动线程，则不改变子进程的可见父进程。
 最后一个活动线程退出后，最近的仍存活且已启用接管的祖先进程成为新父进程；
 没有这种祖先则回退到 PID 1。新父进程可等待被接管的子进程，并按 SIGCHLD 规则
-接收退出通知。当前不提供独立的 PID 命名空间。
+接收退出通知。独立 PID 命名空间见 :doc:`pid-namespaces`。
 
 广播进程信号
 ============
@@ -159,6 +194,11 @@ bind 挂载上的写入返回 ``EROFS``。
 候选状态，准备失败保留原空间、凭据、路径和进程发布状态。内部生命周期和已
 实现网络范围见 :doc:`../core-api/mount-namespaces`。
 
+``RTM_NEWLINK`` 支持嵌套的 ``IFLA_INFO_KIND="veth"`` 和 ``VETH_INFO_PEER`` 来创建
+一对虚拟以太网接口。可通过网络命名空间 FD 或 PID 指定端点所在网络，也可移动既有
+端点。创建和移动需要源网络及目标网络 owner 的 ``CAP_NET_ADMIN``。两个端点均为
+up 时可双向传输以太网帧。删除任一端点或销毁其中一个网络会移除整对接口。
+
 加入命名空间
 ============
 
@@ -194,14 +234,14 @@ ambient 和 securebits 清零。作用域权限增加时清除父死亡信号并
 句柄继续保留目标网络，权限或类型检查失败时保留调用者原网络。
 
 无效 FD 或 ``O_PATH`` FD 返回 ``EBADF``。非 nsfs FD、类型不匹配和不支持的
-类型返回 ``EINVAL``。当前支持 mount、user、UTS 与 network 句柄，pidfd 和 nsfs 句柄的 bind
+类型返回 ``EINVAL``。当前支持 mount、user、UTS、network、PID 和 IPC 句柄，pidfd 和 nsfs 句柄的 bind
 mount 仍未接通。参见 :doc:`../core-api/mount-namespaces`。
 
 nsfs 句柄提供元数据与 ioctl。写入方式或带 ``O_TRUNC`` 的打开返回 ``EPERM``，
 ``O_PATH`` 忽略这些打开标志。普通 FD 的标量、定位和向量读返回 ``EINVAL``，
 写返回 ``EBADF``，合法 ``whence`` 的 ``lseek()`` 返回 ``ESPIPE``。
 ``NS_GET_NSTYPE`` 按实际句柄返回 ``CLONE_NEWNS``、``CLONE_NEWUSER``、
-``CLONE_NEWUTS`` 或 ``CLONE_NEWNET``。
+``CLONE_NEWUTS``、``CLONE_NEWNET``、``CLONE_NEWPID`` 或 ``CLONE_NEWIPC``。
 ``FIONREAD`` 写回零，不支持的
 namespace ioctl 返回 ``ENOTTY``。``O_PATH`` FD 可用于元数据查询，但不能
 读写、定位或执行 ioctl。
@@ -421,6 +461,23 @@ rseq
 注册保留用户提供的临界区指针及 flags。glibc 可直接读取其 TLS rseq 区域以
 实现 ``sched_getcpu``，并可按其自身配置关闭 rseq 使用。
 
+公平调度策略
+------------
+
+``SCHED_OTHER`` 与 ``SCHED_BATCH`` 使用 EEVDF 公平调度及 Linux nice 权重。
+``SCHED_BATCH`` 的唤醒通知只触发空闲 CPU 或仍保留该线程执行帧的 CPU。
+``sched_setscheduler``、``sched_setparam``、``sched_setattr`` 及对应查询接口
+维护每线程策略，公平策略的实时优先级必须为零。
+``sched_attr.sched_runtime`` 可指定 0.1 至 100 ms 的公平时间片，零值使用默认值。
+旧版设置接口保留已有 nice 和自定义时间片，``/proc/PID/stat`` 报告实际策略。
+
+``SCHED_RESET_ON_FORK`` 沿查询接口报告，fork 后子线程清除该标志。
+启用时，子线程的负 nice 值重置为零，自定义公平时间片恢复默认值。
+调整负 nice 和清除重置标志遵守 ``RLIMIT_NICE``、属主和 ``CAP_SYS_NICE``
+规则。``sched_setattr`` 支持版本化结构大小、零扩展、``KEEP_POLICY`` 和
+``KEEP_PARAMS``，``sched_getattr`` 只写双方支持的前缀并报告其大小。
+``tools/tests/sched_policy_runtime_probe.c`` 提供原生 ABI 回归探针。
+
 PI futex
 --------
 
@@ -434,7 +491,7 @@ CLOCK_MONOTONIC，可通过 ``FUTEX_CLOCK_REALTIME`` 选择实时钟。
 PI 等待被信号打断后按 Linux 规则重启，包括未设置 ``SA_RESTART`` 的处理器。
 已完成的锁所有权交接先结束该次等待，再交付待处理信号。
 
-当前调度器仅接纳 SCHED_OTHER，PI 队列按相同有效优先级的 FIFO 顺序交接。
+公平策略的 PI 队列按相同有效优先级的 FIFO 顺序交接。
 SCHED_FIFO、SCHED_RR 的实时调度与优先级提升仍需对应调度策略支持。
 ``FUTEX_WAIT_REQUEUE_PI`` 和 ``FUTEX_CMP_REQUEUE_PI`` 尚未实现，返回 ENOSYS。
 

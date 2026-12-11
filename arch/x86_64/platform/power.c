@@ -63,7 +63,11 @@ static const struct acpi_rsdp *acpi_root_rsdp;
 /** @brief Borrowed boot map while the loader's physical identity map is active. */
 static const struct boot_info *acpi_early_boot;
 #define ACPI_RESOURCE_MAX 4096u
-struct acpi_boot_resource { uint64_t start, bytes; };
+struct acpi_boot_resource {
+    uint64_t start, bytes;
+    char signature[4];
+    uint32_t instance;
+};
 static struct acpi_boot_resource acpi_resources[ACPI_RESOURCE_MAX];
 static uint32_t acpi_resource_count;
 static uint16_t acpi_pm_timer_port;
@@ -434,7 +438,7 @@ static const struct acpi_sdt_header *acpi_find_table(const struct acpi_rsdp *rsd
 
 /** @brief Record one verified nonempty ACPI physical span without allocation.
  * @param start Physical start. @param bytes Complete byte length.
- * @return 0, -EINVAL or -ENOSPC; duplicate exact spans do not consume slots.
+ * @return Resource index or a negative errno. Duplicate spans share the index.
  */
 static int acpi_resource_add(uint64_t start, uint64_t bytes)
 {
@@ -442,10 +446,32 @@ static int acpi_resource_add(uint64_t start, uint64_t bytes)
         bytes > RELIEFNT_KERNEL_DIRECT_MAP_SIZE - start || !paging_phys_addressable(start, bytes))
         return -EINVAL;
     for (uint32_t i = 0; i < acpi_resource_count; ++i)
-        if (acpi_resources[i].start == start && acpi_resources[i].bytes == bytes) return 0;
+        if (acpi_resources[i].start == start && acpi_resources[i].bytes == bytes) return i;
     if (acpi_resource_count == ACPI_RESOURCE_MAX) return -ENOSPC;
-    acpi_resources[acpi_resource_count++] = (struct acpi_boot_resource){start, bytes};
-    return 0;
+    uint32_t index = acpi_resource_count++;
+    acpi_resources[index] = (struct acpi_boot_resource){.start = start, .bytes = bytes};
+    return index;
+}
+
+/** @brief Record the Linux-style name of a verified static ACPI table. */
+static void acpi_resource_name(uint32_t index, const struct acpi_sdt_header *header)
+{
+    struct acpi_boot_resource *resource = &acpi_resources[index];
+    if (resource->signature[0] || acpi_bytes_equal(header->signature, "RSDT", 4) ||
+        acpi_bytes_equal(header->signature, "XSDT", 4)) return;
+    for (uint32_t i = 0; i < sizeof(resource->signature); ++i) {
+        char c = header->signature[i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9') || c == '_' || c == '!')) return;
+    }
+    if (!acpi_checksum_valid((const uint8_t *)header, header->length)) return;
+    __builtin_memcpy(resource->signature, header->signature, sizeof(resource->signature));
+    for (uint32_t i = 0; i < index; ++i) {
+        struct acpi_boot_resource *other = &acpi_resources[i];
+        if (!acpi_bytes_equal(other->signature, resource->signature, 4)) continue;
+        if (!other->instance) other->instance = 1;
+        resource->instance = other->instance + 1;
+    }
 }
 
 /** @brief Record a bounded ACPI table if its complete physical extent is readable.
@@ -458,8 +484,9 @@ static int acpi_resource_table(uint64_t address, const struct acpi_sdt_header **
     const struct acpi_sdt_header *header = acpi_physical_span(address, sizeof(*header));
     if (!header || header->length < sizeof(*header) || header->length > 16U * 1024U * 1024U ||
         !acpi_physical_span(address, header->length)) return 0;
-    int rc = acpi_resource_add(address, header->length);
-    if (rc) return rc;
+    int index = acpi_resource_add(address, header->length);
+    if (index < 0) return index;
+    acpi_resource_name(index, header);
     if (table) *table = header;
     return 1;
 }
@@ -476,7 +503,7 @@ int power_acpi_capture_resources(void)
     if (!rsdp) return 0;
     uint64_t rsdp_bytes = rsdp->revision >= 2 ? rsdp->length : 20;
     int rc = acpi_resource_add((uintptr_t)rsdp, rsdp_bytes);
-    if (rc) return rc;
+    if (rc < 0) return rc;
     for (unsigned which = 0; which < 2; ++which) {
         uint64_t physical = which ? rsdp->rsdt_address :
             (rsdp->revision >= 2 ? rsdp->xsdt_address : 0);
@@ -521,6 +548,19 @@ bool power_acpi_resource(uint32_t index, uint64_t *start, uint64_t *bytes)
     *start = acpi_resources[index].start;
     *bytes = acpi_resources[index].bytes;
     return true;
+}
+
+const void *power_acpi_table(uint32_t index, char signature[4], uint32_t *instance,
+                             uint32_t *bytes)
+{
+    if (index >= acpi_resource_count || !acpi_resources[index].signature[0]) return NULL;
+    const struct acpi_boot_resource *resource = &acpi_resources[index];
+    const void *data = acpi_physical_span(resource->start, resource->bytes);
+    if (!data) return NULL;
+    __builtin_memcpy(signature, resource->signature, 4);
+    *instance = resource->instance;
+    *bytes = resource->bytes;
+    return data;
 }
 
 /**

@@ -2,10 +2,16 @@
 #include <stdio.h>
 #include "../../kernel/syscall/process/process.c"
 #include <reliefnt/file_limits.h>
+#include <reliefnt/lock.h>
 
 static struct task caller, target;
 static uint64_t readonly;
 static unsigned file_signals;
+struct kernel_spinlock scheduler_lock = KERNEL_SPINLOCK_INIT;
+void kernel_spin_lock_irqsave(struct kernel_spinlock *lock, uint64_t *flags)
+{ (void)lock; if (flags) *flags = 0; }
+void kernel_spin_unlock_irqrestore(struct kernel_spinlock *lock, uint64_t flags)
+{ (void)lock; (void)flags; }
 /** @brief Count the file-size signal without modifying fixture task state.
  * @param task Expected caller. @param signal_number Required SIGXFSZ.
  * @return Zero after recording the delivery.
@@ -14,39 +20,37 @@ int kernel_signal_queue_task(struct task *task, int signal_number)
 { assert(task == &caller && signal_number == 25); ++file_signals; return 0; }
 struct task *sched_current_task(void) { return &caller; }
 struct task *sched_find(uint32_t pid) { return pid == 7 ? &target : NULL; }
+struct task *pid_namespace_find_task(const struct pid_namespace *ns, uint32_t pid,
+                                     bool include_threads)
+{ (void)ns; return include_threads ? sched_find(pid) : NULL; }
 bool user_range_ok(uint64_t address, uint64_t length)
 { return address >= 4096 && address + length >= address; }
 bool user_range_writable(uint64_t address, uint64_t length)
 { return user_range_ok(address, length) && address != readonly; }
 
 /**
- * @brief Exercise the complete getrlimit probe used by the stock PAM stack.
- * @note Unavailable limits are skipped on EINVAL; they must not appear
- * supported or make an otherwise usable prlimit64 syscall look unavailable.
+ * @brief Verify every Linux resource identifier supports query and update.
  */
 static void test_limit_discovery(void)
 {
-    const uint32_t unavailable = (1u << LINUX_RLIMIT_CPU) | (1u << LINUX_RLIMIT_RSS) |
-        (1u << LINUX_RLIMIT_LOCKS) | (1u << LINUX_RLIMIT_MSGQUEUE) |
-        (1u << LINUX_RLIMIT_NICE) | (1u << LINUX_RLIMIT_RTTIME);
     for (uint32_t resource = 0; resource < LINUX_RLIM_NLIMITS; ++resource) {
-        const bool missing = (unavailable & (1u << resource)) != 0;
-        const struct linux_rlimit64 finite = {1, 2};
         struct linux_rlimit64 out = {UINT64_MAX, UINT64_MAX};
-        int expected = missing ? -LINUX_EINVAL : 0;
         assert(process_resource_limit(LINUX_SYS_PRLIMIT64, 0, resource, 0,
-                                      (uintptr_t)&out) == expected);
+                                      (uintptr_t)&out) == 0);
         assert(process_resource_limit(LINUX_SYS_GETRLIMIT, resource,
-                                      (uintptr_t)&out, 0, 0) == expected);
-        if (missing) {
-            assert(out.rlim_cur == UINT64_MAX && out.rlim_max == UINT64_MAX);
-            assert(process_resource_limit(LINUX_SYS_SETRLIMIT, resource,
-                                          (uintptr_t)&finite, 0, 0) == -LINUX_EINVAL);
-        } else {
-            assert(out.rlim_cur == 0 && out.rlim_max == 0);
-        }
+                                      (uintptr_t)&out, 0, 0) == 0);
+        assert(out.rlim_cur == 0 && out.rlim_max == 0);
+        caller.cap_effective = 1ULL << CAP_SYS_RESOURCE;
+        struct linux_rlimit64 value = {1, 2}, old;
+        assert(process_resource_limit(LINUX_SYS_PRLIMIT64, 0, resource,
+            (uintptr_t)&value, (uintptr_t)&old) == 0);
+        assert(old.rlim_cur == 0 && old.rlim_max == 0);
+        assert(process_resource_limit(LINUX_SYS_GETRLIMIT, resource,
+            (uintptr_t)&out, 0, 0) == 0);
+        assert(out.rlim_cur == 1 && out.rlim_max == 2);
     }
-    puts("PASS PAM resource discovery: implemented values and distinct unavailable limits");
+    caller.cap_effective = 0;
+    puts("PASS Linux resource-limit ABI: all 16 identifiers query and update");
 }
 
 int main(void)

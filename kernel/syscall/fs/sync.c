@@ -15,6 +15,7 @@ int64_t syscall_sync_object(struct vfs_namespace *ns,struct task *task,uint64_t 
 {
     if(number==LINUX_SYS_SYNC) {
         int rc=vfs_namespace_sync(ns);
+        if(rc == -RELIEFOS_EAGAIN) return rc;
         if(rc)console_error("[vfs] sync failed ret=%d\n",rc);
         return 0;
     }

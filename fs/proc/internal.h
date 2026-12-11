@@ -3,6 +3,7 @@
 #define RELIEFNT_PROC_INTERNAL_H
 #include <reliefnt/procfs.h>
 struct task_identity;
+struct pid_namespace;
 /** @brief Test whether an intrinsic proc key names a memory snapshot file.
  * @param name Borrowed key, nullable. @return True for swaps, meminfo or vmstat.
  */
@@ -28,6 +29,9 @@ void proc_memory_close(void *view);
  */
 int proc_control_permissions(const char *name, const struct storage_node *node,
                              struct reliefos_permissions *value, bool write);
+int proc_control_permissions_ns(const char *name, const struct storage_node *node,
+                             struct reliefos_permissions *value, bool write,
+                             const struct pid_namespace *pid_ns);
 /** @brief Apply UTS sysctl DAC using global effective identity.
  * @param name Intrinsic retained key. @param task Borrowed caller credentials.
  * @param access Validated FS_ACCESS mask. @return Zero, -EACCES, or
@@ -41,14 +45,20 @@ int proc_control_access(const char *name,const struct task *task,uint32_t access
  */
 int proc_control_write(const char *name, uint64_t offset, const void *buffer,
                        uint32_t length, uint32_t *written);
+int proc_control_write_ns(const char *name, uint64_t offset, const void *buffer,
+                       uint32_t length, uint32_t *written,
+                       const struct pid_namespace *pid_ns);
 /** @brief Admit zero truncation on writable proc controls for shell redirection.
  * @param name Intrinsic key. @param length Requested size. @return Zero or errno.
  */
 int proc_control_truncate(const char *name, uint64_t length);
+int proc_control_truncate_ns(const char *name, uint64_t length,
+                             const struct pid_namespace *pid_ns);
 /** @brief Identify controls whose successful write needs no subsequent flush.
  * @param name Intrinsic key. @return True for a supported immediate control.
  */
 bool proc_control_immediate(const char *name);
+bool proc_control_immediate_ns(const char *name, const struct pid_namespace *pid_ns);
 struct task;
 struct text_stream;
 /* Production always links network.o. Older standalone proc fixtures may omit it. */
@@ -137,7 +147,8 @@ int proc_inotify_write(const char *name, uint64_t offset, const void *buffer,
 /** @brief Resolve a validated proc process/thread path; no references escape.
  * @param path Intrinsic path. @param leaf Required borrowed remaining name.
  * @return Borrowed live task or NULL, under caller execution ownership. */
-struct task *proc_view_task(const char *path, const char **leaf);
+struct task *proc_view_task(const char *path, const char **leaf,
+                            const struct pid_namespace *pid_ns);
 /** @brief Append the existing private task identity fields for ABI compatibility.
  * @param task Borrowed live task. @param stream Required output stream.
  * Caller holds execution ownership; no allocation or reference changes.
@@ -153,19 +164,27 @@ int proc_object_target(const struct vfs_path *object, char *target, uint32_t cap
 /** @brief Identify supported streaming proc leaves without generating content.
  * @param path Intrinsic path. @return File=1, directory=2, symlink=3, absent=0. */
 int proc_extra_kind(const char *path);
+int proc_extra_kind_ns(const char *path, const struct pid_namespace *pid_ns);
 
 /** @brief Fill dynamic Linux stat attributes for a retained proc node.
  * @param path Intrinsic proc key. @param out Generic stat data to augment.
  */
 void proc_getattr(const char *path, struct linux_stat_abi *out);
+void proc_getattr_ns(const char *path, struct linux_stat_abi *out,
+                     const struct pid_namespace *pid_ns);
 /** @brief Render a supported proc slice from actual subsystem state.
  * @param path Intrinsic key. @param s Required validated stream.
  * @return Zero or native errno, ENOENT if not owned; execution ownership held. */
 int proc_extra_emit(const char *path, struct text_stream *s);
+int proc_extra_emit_ns(const char *path, struct text_stream *s,
+                       const struct pid_namespace *pid_ns);
 /** @brief Enumerate extra directories with stable numeric cookies.
  * @param path Intrinsic path. @param offset In/out cookie. @param entry Output.
  * @return Entry=1, EOF=0, or errno; ENOTDIR means legacy directory handling. */
 int proc_extra_readdir(const char *path, uint64_t *offset, struct reliefos_dir_entry *entry);
+int proc_extra_readdir_ns(const char *path, uint64_t *offset,
+                          struct reliefos_dir_entry *entry,
+                          const struct pid_namespace *pid_ns);
 
 /** @brief Capture a mount view, generated leaf or diagnostic snapshot at open.
  * @param name Required borrowed NUL-terminated intrinsic inode key.
@@ -176,6 +195,8 @@ int proc_extra_readdir(const char *path, uint64_t *offset, struct reliefos_dir_e
  * exit, namespace controls retain credentials, and byte snapshots remain fixed. Partition
  * metadata can perform I/O; no graph lock spans renderer callbacks. */
 int proc_file_open(const char *name,uint32_t flags,void **out);
+int proc_file_open_ns(const char *name,uint32_t flags,void **out,
+                      const struct pid_namespace *pid_ns);
 /** @brief Read a captured mount graph or fixed diagnostic snapshot.
  * @param value Required borrowed open capture, independent of later PID reuse.
  * @param offset Byte position in the rendered view.
@@ -243,11 +264,25 @@ int proc_lock_stats_permissions(const char *name, const struct storage_node *nod
                                 struct reliefos_permissions *value, bool write);
 #endif
 int proc_mount_node_identity(const char *name,struct task_identity **out,bool *magic);
+int proc_mount_node_identity_ns(const char *name,struct task_identity **out,bool *magic,
+                                const struct pid_namespace *pid_ns);
 int proc_mount_magic_target(const char *name,struct vfs_path *out);
+int proc_mount_magic_target_ns(const char *name,struct vfs_path *out,
+                               const struct pid_namespace *pid_ns);
 /** @brief Read authorized metadata for a live pathless proc FD magic link.
  * @param name Retained intrinsic proc key. @param out Required stat output.
  * @return Zero, EOPNOTSUPP for path-backed targets, or negative access/FD errno.
  * Execution-owned; no graph lock, provider I/O or descriptor transfer.
  */
 int proc_mount_magic_stat(const char *name,struct linux_stat_abi *out);
+int proc_mount_magic_stat_ns(const char *name,struct linux_stat_abi *out,
+                             const struct pid_namespace *pid_ns);
+int proc_lookup_ns(const char *path,struct storage_node *node,
+                   const struct pid_namespace *pid_ns);
+int proc_read_ns(const char *path,uint64_t offset,void *buffer,uint32_t capacity,
+                 uint32_t *read,const struct pid_namespace *pid_ns);
+int proc_readdir_ns(const char *path,uint64_t *offset,struct reliefos_dir_entry *entry,
+                    const struct pid_namespace *pid_ns);
+int proc_readlink_ns(const char *path,char *buffer,uint32_t capacity,
+                     const struct pid_namespace *pid_ns);
 #endif

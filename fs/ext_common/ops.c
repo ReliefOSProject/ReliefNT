@@ -56,8 +56,12 @@ int storage_ext4_write_inode(struct storage_volume *v, uint64_t ino,
     if (blocks>>48 || in->file_acl>>48) { ret=-RELIEFOS_EFBIG; goto out; }
     ext4_put_le16(raw,in->mode); ext4_put_le16(raw+2,in->uid);
     ext4_put_le32(raw+4,in->size); ext4_put_le32(raw+108,in->size>>32);
-    ext4_put_le32(raw+8,in->atime); ext4_put_le32(raw+12,in->ctime);
-    ext4_put_le32(raw+16,in->mtime); ext4_put_le32(raw+20,in->dtime);
+    uint32_t body=EXT4_GOOD_OLD_INODE_SIZE+in->extra_isize;
+    if (body>size) { ret=-RELIEFOS_EINVAL; goto out; }
+    storage_ext4_encode_time(raw+8,body>=EXT4_ATIME_EXTRA_OFFSET+4 ? raw+EXT4_ATIME_EXTRA_OFFSET : NULL,&in->atime);
+    storage_ext4_encode_time(raw+12,body>=EXT4_CTIME_EXTRA_OFFSET+4 ? raw+EXT4_CTIME_EXTRA_OFFSET : NULL,&in->ctime);
+    storage_ext4_encode_time(raw+16,body>=EXT4_MTIME_EXTRA_OFFSET+4 ? raw+EXT4_MTIME_EXTRA_OFFSET : NULL,&in->mtime);
+    ext4_put_le32(raw+20,in->dtime);
     ext4_put_le16(raw+24,in->gid); ext4_put_le16(raw+26,in->links_count);
     ext4_put_le32(raw+28,blocks); ext4_put_le32(raw+32,in->flags);
     storage_memcpy(raw+40,in->i_block_raw,60);
@@ -186,10 +190,11 @@ static int ext4_ops_stop(struct storage_ext4_handle *h,int ret)
     if (ret<0) storage_ext4_journal_abort(h,ret);
     int stop=storage_ext4_journal_stop(h); return ret<0?ret:stop;
 }
-static void ext4_ops_touch(struct ext4_inode_view *in)
+/** @copydoc storage_ext4_touch_inode */
+void storage_ext4_touch_inode(struct ext4_inode_view *inode,bool data)
 {
-    struct reliefos_time_info now;
-    if (!time_wall_clock(&now)) in->mtime=in->ctime=(uint32_t)now.unix_seconds;
+    if (!time_clock_get(LINUX_CLOCK_REALTIME,&inode->ctime) && data)
+        inode->mtime=inode->ctime;
 }
 /** @brief Stage contiguous file blocks in bounded native-device submissions.
  * @param v Borrowed mounted volume, held under storage execution ownership.
@@ -271,7 +276,7 @@ int storage_ext4_write_file_range(struct storage_volume *v,uint64_t ino,uint64_t
             if (ret<0) goto step;
         }
         if (pos+take>in.size) in.size=pos+take;
-        ext4_ops_touch(&in);
+        storage_ext4_touch_inode(&in,true);
         ret=storage_ext4_write_inode(v,ino,&in);
 step:
         /* Without a journal, a failed tree insertion must at least return the
@@ -327,7 +332,7 @@ int storage_ext4_orphan_add(struct storage_volume *v,uint64_t ino,struct ext4_in
     ret=storage_ext4_write_inode(v,ino,in); if (ret<0) return ret;
     return ext4_ops_orphan_head(v,&head,true);
 }
-static int ext4_ops_orphan_del(struct storage_volume *v,uint64_t ino,struct ext4_inode_view *in)
+int storage_ext4_orphan_del(struct storage_volume *v,uint64_t ino,struct ext4_inode_view *in)
 {
     uint64_t head; int ret=ext4_ops_orphan_head(v,&head,false); if (ret<0) return ret;
     if (head==ino) { head=in->dtime; ret=ext4_ops_orphan_head(v,&head,true); }
@@ -358,12 +363,12 @@ static int ext4_ops_truncate(struct storage_volume *v,uint64_t ino,uint64_t size
     if (destroy && in.links_count) return ext4_ops_stop(&h,-RELIEFOS_EINVAL);
     if (size>in.size) {
         if (in.size%bs) ret=ext4_ops_zero_edge(v,ino,in.size,(in.size/bs+1)*bs);
-        if (!ret) { in.size=size; ext4_ops_touch(&in); ret=storage_ext4_write_inode(v,ino,&in); }
+        if (!ret) { in.size=size; storage_ext4_touch_inode(&in,true); ret=storage_ext4_write_inode(v,ino,&in); }
         return ext4_ops_stop(&h,ret);
     }
     if (!no_data && size%bs) ret=ext4_ops_zero_edge(v,ino,size,(size/bs+1)*bs);
     if (no_data && !size) storage_memzero(in.i_block_raw,60);
-    if (!ret) { in.size=size; ext4_ops_touch(&in); ret=storage_ext4_orphan_add(v,ino,&in); }
+    if (!ret) { in.size=size; storage_ext4_touch_inode(&in,true); ret=storage_ext4_orphan_add(v,ino,&in); }
     if (!ret && v->ext4.journal) v->ext4.order_on_stop=true;
     ret=ext4_ops_stop(&h,ret); if (ret<0) return ret;
     uint64_t end=EXT4_MAX_LOGICAL_BLOCK+1ULL;
@@ -374,7 +379,7 @@ static int ext4_ops_truncate(struct storage_volume *v,uint64_t ino,uint64_t size
     ret=storage_ext4_journal_start(v,EXT4_JOURNAL_CREDITS,&h); if (ret<0) return ret;
     ret=storage_ext4_read_inode(v,ino,&in);
     if (!ret && destroy) ret=storage_ext4_drop_xattrs(v,ino,&in);
-    if (!ret && (in.links_count || destroy)) ret=ext4_ops_orphan_del(v,ino,&in);
+    if (!ret && (in.links_count || destroy)) ret=storage_ext4_orphan_del(v,ino,&in);
     /* The orphan removal and inode-bitmap release must share a transaction:
      * a crash between them must not strand an unreachable allocated inode. */
     if (!ret && destroy) ret=storage_ext4_free_inode(v,ino,(in.mode&EXT2_S_IFMT)==EXT2_S_IFDIR);

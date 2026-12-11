@@ -61,7 +61,7 @@ int net_ipv4_route_lookup(struct net_namespace *ns, uint32_t destination,uint32_
 int e1000_is_ready(void) { return 0; }
 int e1000_send(const void *data, uint32_t length) { (void)data; (void)length; return -LINUX_ENETDOWN; }
 int net_resolve_mac(uint32_t ip, uint32_t timeout, uint8_t *out) { (void)ip; (void)timeout; (void)out; return -1; }
-int net_resolve_mac_on(uint32_t index,uint32_t ip,uint32_t timeout,uint8_t *out)
+int net_resolve_mac_on(struct net_namespace *ns, uint32_t index,uint32_t ip,uint32_t timeout,uint8_t *out)
 { (void)index;return net_resolve_mac(ip,timeout,out); }
 uint32_t net_route_arp_ip(uint32_t ip) { return ip; }
 uint32_t net_ensure_ipv4_config(uint32_t timeout, int dns) { (void)timeout; (void)dns; return RELIEFOS_NET_STATUS_OK; }
@@ -69,7 +69,7 @@ void net_poll_once(struct net_arp_wait *a, struct net_ping_wait *p, struct net_u
 { (void)a; (void)p; (void)u; (void)t; }
 void net_write_eth(uint8_t *frame, const uint8_t *mac, uint16_t type)
 { (void)frame; (void)mac; (void)type; }
-void net_write_eth_on(uint32_t index,uint8_t *frame,const uint8_t *mac,uint16_t type)
+void net_write_eth_on(struct net_namespace *ns, uint32_t index,uint8_t *frame,const uint8_t *mac,uint16_t type)
 { (void)index;net_write_eth(frame,mac,type); }
 uint32_t net_ipv6_addresses(struct net_namespace *ns, struct net_ipv6_address *out,uint32_t cap)
 { if (ns && !ns->loopback.config.local_ip) return 0; if (cap) out[0] = (struct net_ipv6_address){.address=loop6,.ifindex=1}; return 1; }
@@ -393,7 +393,7 @@ void net_udp_proc_emit(struct net_namespace *ns, struct text_stream *s) { (void)
 void net_udp6_proc_emit(struct net_namespace *ns, struct text_stream *s) { (void)ns; (void)s; abort(); }
 void net_loopback_proc_emit(struct net_namespace *ns, struct text_stream *s) { (void)ns; (void)s; abort(); }
 void net_device_counters(struct net_proc_counters *out) { (void)out; abort(); }
-void net_arp_proc_emit(struct text_stream *s) { (void)s; abort(); }
+void net_arp_proc_emit(struct net_namespace *ns, struct text_stream *s) { (void)ns; (void)s; abort(); }
 void unix_proc_emit(struct text_stream *s) { (void)s; abort(); }
 void net_udp6_error_on(struct net_namespace *ns, uint32_t index,
                        const struct in6_addr *src, const struct in6_addr *dst,
@@ -406,3 +406,22 @@ void net_udp_error_input(struct net_namespace *ns, uint32_t index,
 
 void netdev_counters(uint32_t index, struct net_proc_counters *out)
 { (void)index; *out = (struct net_proc_counters){0}; }
+
+struct net_interface *net_interface_get(struct net_namespace *ns, uint32_t index)
+{
+    static struct net_interface ethernet = {.index = 2, .up = true};
+    return !ns && index >= 2 ? &ethernet : NULL;
+}
+uint32_t net_interface_mtu(const struct net_interface *iface)
+{ assert(iface); return 1500; }
+
+const uint8_t *net_interface_mac(struct net_namespace *ns, uint32_t index)
+{ assert(!ns); return netdev_mac(index); }
+int net_interface_transmit(struct net_namespace *ns, uint32_t index, const void *data, uint32_t length)
+{ assert(!ns); return netdev_send(index, data, length); }
+
+void net_interface_counters(struct net_namespace *ns, uint32_t index, struct net_proc_counters *out)
+{ (void)ns; netdev_counters(index, out); }
+
+const uint8_t *netdev_mac(uint32_t index)
+{ (void)index; static const uint8_t mac[6]; return mac; }

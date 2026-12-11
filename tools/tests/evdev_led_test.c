@@ -14,7 +14,6 @@ bool user_range_writable(uint64_t address, uint64_t length)
 { return output_writable && user_range_ok(address, length); }
 uint32_t sched_current_pid(void) { return 1; }
 uint64_t time_uptime_us(void) { return 0; }
-const struct framebuffer *framebuffer_get(void) { return NULL; }
 void kernel_spin_lock_irqsave(struct kernel_spinlock *lock, uint64_t *flags)
 { (void)lock; *flags = 0; }
 void kernel_spin_unlock_irqrestore(struct kernel_spinlock *lock, uint64_t flags)
@@ -55,6 +54,20 @@ int main(void)
     file.node.first_cluster = STORAGE_DEV_KIND_MOUSE;
     assert(task_evdev_ioctl(&file, EVIOCGLED(1), (uintptr_t)buffer) == 1);
     assert(buffer[0] == 0);
+    struct input_absinfo axis = {.value = -1};
+    assert(task_evdev_ioctl(&file, EVIOCGABS(ABS_X), (uintptr_t)&axis) == -RELIEFOS_EINVAL);
+    assert(axis.value == -1);
+    file.node.first_cluster = STORAGE_DEV_KIND_MOUSE_ABSOLUTE;
+    const struct input_vmmouse_packet motion = {
+        .motion.type = INPUT_EVENT_MOUSE, .absolute = true, .absolute_x = 45000,
+    };
+    input_push_vmmouse(&motion);
+    assert(task_evdev_ioctl(&file, EVIOCGABS(ABS_X), (uintptr_t)&axis) == 0);
+    assert(axis.value == 45000 && axis.minimum == 0 && axis.maximum == 65535);
+    assert(task_evdev_ioctl(&file, EVIOCGABS(ABS_Z), (uintptr_t)&axis) == 0);
+    assert(axis.value == 0 && axis.maximum == 0);
+    output_writable = false;
+    assert(task_evdev_ioctl(&file, EVIOCGABS(ABS_X), (uintptr_t)&axis) == -RELIEFOS_EFAULT);
     puts("EVIOCGLED passed: real input state, bitmap size, untouched tail and EFAULT");
     return 0;
 }

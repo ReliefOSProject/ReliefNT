@@ -81,14 +81,14 @@ flush 的独立统计行/扩展字段。同步统计不分配内存；异步记�
      - 以 4096 字节页为单位的虚拟量、RSS、共享映射、代码与数据/栈。
    * - ``maps``
      - 按地址排序的 VMA、权限、完整文件偏移、实际设备号/inode，以及持有对象的
-       当前路径或 deleted 后缀；匿名区域标注 heap/stack/vDSO/vvar。
+       当前路径或 deleted 后缀。匿名区域可标注 heap/stack/vDSO/vvar。
+       地址宽度、路径对齐和路径换行转义遵循 Linux 格式。
    * - ``smaps``、``smaps_rollup``
      - 逐区域或汇总的 RSS/PSS、共享/私有 clean/dirty、Referenced、Anonymous、
        Locked；swap 和未支持的匿名大页统计为零。
    * - ``limits``
-     - 展示内核支持的九项资源限制：文件数、地址空间、待处理信号、栈、进程数、
-       core 大小、锁定内存、普通文件大小和实时优先级。实时优先级限制支持查询、
-       修改与继承，实时调度策略尚未实现。
+     - 按 Linux 顺序展示全部 16 项资源限制。CPU 与 nice 限制已执行。
+       各项的执行范围见资源限制说明。
    * - ``auxv``
      - exec 构造的二进制 ``uint64_t type, value`` 数组，包括 ``AT_NULL``；
        不是文本，也不重新读取可能被用户修改的栈。

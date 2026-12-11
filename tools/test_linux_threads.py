@@ -15,7 +15,12 @@ with tempfile.TemporaryDirectory(prefix="reliefos-threads-") as tmp:
             "-Wl,--gc-sections", "-fno-pie", "-no-pie",
             "-Iinclude", "-Iinclude", "-Iinclude/uapi", "-Iinclude",
             *(["-D_GNU_SOURCE"] if test == "signal_address_space" else []),
+            *(["-DCONFIG_SWAP"] if test == "rseq" else []),
         f"tools/tests/{test}_test.c", "kernel/syscall/ipc/sysv_sem.c",
+        *(["kernel/sched/task.c"] if test == "resource_limits" else []),
+        *(["kernel/sched/pid_namespace.c"] if test in
+          ("process_signal_queue", "signal_info_queue", "signalfd", "signal_address_space",
+           "signal_wake", "user_gp_dispatch") else []),
         *(["kernel/sched/user_namespace.c"] if test in
           ("signal_info_queue", "signalfd", "signal_address_space", "user_gp_dispatch") else []),
         *(["kernel/sched/rseq.c"] if test == "rseq" else []),

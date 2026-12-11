@@ -32,17 +32,39 @@ static size_t console_log_len;
 
 static uint32_t fixture_current_cpu;
 static uint32_t fixture_online_cpus = 1;
+uint64_t fixture_uptime_us;
 uint32_t smp_current_cpu(void) { return fixture_current_cpu; }
 uint32_t smp_cpu_count(void) { return fixture_online_cpus; }
 bool smp_cpu_online(uint32_t cpu) { return cpu < fixture_online_cpus; }
 uint64_t paging_kernel_cr3(void) { return 0x1000; }
 void paging_load_cr3(uint64_t cr3) { assert(cr3 == 0x1000); }
-uint64_t time_uptime_us(void) { return 0; }
+uint64_t time_uptime_us(void)
+{
+#ifdef RELIEFNT_FIXTURE_REAL_GROUPS
+    return fixture_uptime_us + scheduler_ticks * (1000000 / RELIEFNT_TICK_HZ);
+#else
+    return fixture_uptime_us;
+#endif
+}
 uint64_t time_uptime_ms(void) { return 0; }
 
 #ifndef PRESSURE_WAIT_FIXTURE
+#ifdef RELIEFNT_FIXTURE_REAL_GROUPS
+extern struct kernel_spinlock cgroup_account_lock;
+static bool account_locked;
+#endif
+
 void kernel_spin_lock_irqsave(struct kernel_spinlock *lock, uint64_t *flags)
 {
+#ifdef RELIEFNT_FIXTURE_REAL_GROUPS
+    assert(!account_locked);
+    if (lock == &cgroup_account_lock) {
+        account_locked = true;
+        *flags = interrupts_enabled;
+        interrupts_enabled = false;
+        return;
+    }
+#endif
     assert(lock == &scheduler_lock);
     assert(scheduler_lock_depth == 0);
     scheduler_lock_depth = 1;
@@ -52,6 +74,15 @@ void kernel_spin_lock_irqsave(struct kernel_spinlock *lock, uint64_t *flags)
 
 void kernel_spin_unlock_irqrestore(struct kernel_spinlock *lock, uint64_t flags)
 {
+#ifdef RELIEFNT_FIXTURE_REAL_GROUPS
+    if (lock == &cgroup_account_lock) {
+        assert(account_locked);
+        account_locked = false;
+        interrupts_enabled = flags != 0;
+        return;
+    }
+    assert(!account_locked);
+#endif
     assert(lock == &scheduler_lock);
     assert(scheduler_lock_depth == 1);
     scheduler_lock_depth = 0;
@@ -140,19 +171,21 @@ __attribute__((noreturn)) void bugcheck_panic(const char *message)
 }
 void kernel_execution_lock_irqsave(uint64_t *flags)
 {
-    assert(!scheduler_lock_depth && !execution_lock_depth);
+    assert(!scheduler_lock_depth);
     ++execution_lock_depth;
     *flags = interrupts_enabled;
     interrupts_enabled = false;
 }
 void kernel_execution_unlock_irqrestore(uint64_t flags)
 {
-    assert(execution_lock_depth == 1);
+    assert(execution_lock_depth >= 1);
     --execution_lock_depth;
     interrupts_enabled = flags != 0;
 }
 void storage_drain_task_io(uint32_t pid)
 { (void)pid; assert(!scheduler_lock_depth); ++io_drains; }
+void storage_pause_task_io(uint32_t pid)
+{ (void)pid; assert(!scheduler_lock_depth); }
 void syscall_record_lock_cancel(struct task *task) { (void)task; }
 #ifndef PRESSURE_WAIT_FIXTURE
 void kernel_wait_queue_remove(struct kernel_wait_queue *queue, struct task *task)
@@ -191,10 +224,20 @@ void address_space_destroy(struct address_space *as)
 void pty_process_exit(uint32_t pid) { (void)pid; }
 #ifndef PRESSURE_REAL_SIGNAL
 void kernel_signal_flush(struct task *task, bool process, uint64_t mask)
-{ (void)task; (void)process; (void)mask; }
+{
+    uint64_t *pending = process ? sched_task_process_pending(task) : &task->pending_signals;
+    *pending &= ~mask;
+}
+void kernel_signal_timer_release(struct kernel_sigqueue_entry *entry, bool discard)
+{ (void)discard; assert(!entry); }
 int kernel_signal_enqueue(struct task *task, bool process, int sig,
                           const struct linux_siginfo *info)
-{ (void)task; (void)process; (void)sig; (void)info; return 0; }
+{
+    (void)info;
+    uint64_t *pending = process ? sched_task_process_pending(task) : &task->pending_signals;
+    *pending |= UINT64_C(1) << (sig - 1);
+    return 0;
+}
 #endif
 int kernel_signal_queue_task(struct task *task, int signal_number)
 { (void)task; (void)signal_number; return 0; }

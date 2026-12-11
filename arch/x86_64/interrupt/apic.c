@@ -82,6 +82,11 @@ static bool ioapic_present;
 static uintptr_t local_apic_base;
 static uint64_t local_apic_phys;
 static uint32_t bsp_apic_id;
+static struct apic_scheduler_timer {
+    uint32_t count, hz;
+    uint8_t vector;
+    bool advanced;
+} scheduler_timers[256];
 static uint32_t cpu_apic_ids[SMP_DISCOVERED_MAX];
 static uint32_t cpu_count;
 static struct ioapic_info ioapics[IOAPIC_MAX];
@@ -423,6 +428,9 @@ program_periodic:
     lapic_write(APIC_REG_TIMER_DIVIDE, APIC_TIMER_DIVIDE_16);
     lapic_write(APIC_REG_LVT_TIMER, vector | APIC_TIMER_PERIODIC);
     lapic_write(APIC_REG_TIMER_INITIAL, initial_count);
+    scheduler_timers[apic_id()] = (struct apic_scheduler_timer){
+        .count = initial_count, .hz = hz, .vector = vector,
+    };
     /* Serialize only the completed result with user-console transactions.
      * Calibration itself holds no execution/scheduler lock. Lock admission
      * also polls membarriers while this AP still has interrupts masked. */
@@ -436,6 +444,31 @@ program_periodic:
         (unsigned)samples[0].count, (unsigned)samples[2].count,
         (unsigned)(APIC_TIMER_CALIBRATION_POLL_LIMIT - budget));
     kernel_execution_unlock_irqrestore(log_flags);
+}
+
+/** @copydoc apic_timer_advance */
+void apic_timer_advance(uint64_t usec)
+{
+    if (!local_apic_enabled) return;
+    struct apic_scheduler_timer *timer = &scheduler_timers[apic_id()];
+    if (!timer->count || usec >= 1000000ULL / timer->hz) return;
+    uint64_t count = (usec * timer->hz * timer->count + 999999) / 1000000;
+    if (count < APIC_TIMER_MIN_COUNT) count = APIC_TIMER_MIN_COUNT;
+    if (count >= lapic_read(APIC_REG_TIMER_CURRENT)) return;
+    if (!timer->advanced) lapic_write(APIC_REG_LVT_TIMER, timer->vector);
+    lapic_write(APIC_REG_TIMER_INITIAL, (uint32_t)count);
+    timer->advanced = true;
+}
+
+/** @copydoc apic_timer_complete */
+void apic_timer_complete(void)
+{
+    if (!local_apic_enabled) return;
+    struct apic_scheduler_timer *timer = &scheduler_timers[apic_id()];
+    if (!timer->advanced) return;
+    lapic_write(APIC_REG_LVT_TIMER, timer->vector | APIC_TIMER_PERIODIC);
+    lapic_write(APIC_REG_TIMER_INITIAL, timer->count);
+    timer->advanced = false;
 }
 
 void apic_eoi(void)

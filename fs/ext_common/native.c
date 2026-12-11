@@ -151,8 +151,7 @@ static int ext_native_permissions(struct storage_volume *volume,const struct sto
             ret = storage_ext4_chmod_acl(volume,node->first_cluster,&inode,mode);
             if (ret != -ENODATA) return ret;
         }
-        struct reliefos_time_info now;
-        if (time_wall_clock(&now) == 0) inode.ctime = (uint32_t)now.unix_seconds;
+        storage_ext4_touch_inode(&inode,false);
         inode.mode = mode;
         inode.uid = value->uid;
         inode.gid = value->gid;
@@ -186,9 +185,12 @@ static int ext_native_stat(struct storage_volume *volume,const struct storage_no
     value->st_size = inode.size;
     value->st_blksize = volume->ext4.block_size;
     value->st_blocks = inode.blocks;
-    value->atime_sec = (int32_t)inode.atime;
-    value->mtime_sec = (int32_t)inode.mtime;
-    value->ctime_sec = (int32_t)inode.ctime;
+    value->atime_sec = inode.atime.tv_sec;
+    value->atime_nsec = inode.atime.tv_nsec;
+    value->mtime_sec = inode.mtime.tv_sec;
+    value->mtime_nsec = inode.mtime.tv_nsec;
+    value->ctime_sec = inode.ctime.tv_sec;
+    value->ctime_nsec = inode.ctime.tv_nsec;
     if ((inode.mode & LINUX_S_IFMT) == LINUX_S_IFCHR || (inode.mode & LINUX_S_IFMT) == LINUX_S_IFBLK) {
         uint32_t dev = ext4_get_le32(inode.i_block_raw);
         if (dev) value->st_rdev = dev;
@@ -198,17 +200,22 @@ static int ext_native_stat(struct storage_volume *volume,const struct storage_no
 }
 /** @brief Store authorized ext access/modification times on the actual inode.
  * @param volume Borrowed pinned instance. @param node Actual retained inode.
- * @param atime New native access seconds. @param mtime New modification seconds.
- * @param set_atime Whether to store access time. @param set_mtime Whether to store modification time.
+ * @param atime New access time or NULL. @param mtime New modification time or NULL.
+ * @param update_ctime Record an explicit metadata change.
  * @return Zero or native inode/journal errno. Execution ownership and prior
  * authorization required; no graph/module lock spans journal I/O.
  */
-static int ext_native_utimens(struct storage_volume *volume,const struct storage_node *node,int64_t atime,int64_t mtime,
-                                bool set_atime,bool set_mtime)
+static int ext_native_utimens(struct storage_volume *volume,const struct storage_node *node,
+                               const struct linux_timespec *atime,const struct linux_timespec *mtime,
+                               bool update_ctime)
 {
     struct ext4_inode_view inode;int rc=storage_ext4_check_node(volume,node,&inode);if(rc)return rc;
-    if(set_atime)inode.atime=(uint32_t)atime;
-    if(set_mtime)inode.mtime=(uint32_t)mtime;
+    if(!update_ctime && atime && !mtime && inode.atime.tv_sec==atime->tv_sec &&
+       (inode.extra_isize<EXT4_ATIME_EXTRA_OFFSET+4-EXT4_GOOD_OLD_INODE_SIZE ||
+        inode.atime.tv_nsec==atime->tv_nsec))return 0;
+    if(atime)inode.atime=*atime;
+    if(mtime)inode.mtime=*mtime;
+    if(update_ctime)storage_ext4_touch_inode(&inode,false);
     return ext_native_store_inode(volume,node->first_cluster,&inode);
 }
 /** @brief Classify ext2 sparse-super groups without backend or namespace state.
@@ -355,6 +362,45 @@ static int ext_native_create_device(struct storage_volume *volume,const struct s
     return rc;
 }
 
+/** @brief Create and retain a native ext orphan inode for O_TMPFILE.
+ * @param volume Borrowed selected instance. @param parent Actual directory.
+ * @param value Final owner and permission bits. @param umask Creation mask.
+ * @param out Receives the zero-link regular inode. @param pin Owned cleanup pin.
+ * @return Zero or native/resource errno. Failed post-creation setup attempts
+ * to retire the orphan before returning, without publishing a directory name.
+ */
+static int ext_native_create_tmpfile(struct storage_volume *volume,const struct storage_node *parent,
+                                     const struct reliefos_permissions *value,uint32_t umask,
+                                     struct storage_node *out,struct storage_inode_ref **pin)
+{
+    *pin=NULL;
+    struct ext4_inode_view directory;
+    int rc=storage_ext4_check_node(volume,parent,&directory);
+    if(!rc && (directory.mode&LINUX_S_IFMT)!=LINUX_S_IFDIR)rc=-ENOTDIR;
+    if(!rc && !directory.links_count)rc=-ENOENT;
+    bool created=false;
+    if(!rc) {
+        rc=storage_ext4_create_tmpfile(volume,parent->first_cluster,
+            (uint16_t)(LINUX_S_IFREG|(value->mode&07777)),value->uid,value->gid,umask,out);
+        created=!rc;
+    }
+    struct storage_inode_ref *reference=NULL;
+    if(!rc)rc=storage_inode_get(out,&reference);
+    if(!rc && !storage_inode_unlinked(out))rc=-EIO;
+    if(rc) {
+        if(reference)(void)storage_inode_put(reference);
+        if(created) {
+            int cleanup=storage_ext4_destroy_inode(volume,out->first_cluster);
+            if(!cleanup)page_cache_forget_node(out);
+            else console_error("[ext4] O_TMPFILE cleanup failed volume=%u inode=%u ret=%d\n",
+                               out->volume_id,out->first_cluster,cleanup);
+        }
+        return rc;
+    }
+    *pin=reference;
+    return 0;
+}
+
 /** @brief Read an exposed extended attribute from the exact held ext inode.
  * @param volume Selected volume. @param node Retained inode identity.
  * @param name Linux attribute name. @param value Writable output if capacity is nonzero.
@@ -452,6 +498,12 @@ static int ext_native_link(struct storage_volume *volume,const struct storage_no
                                   const struct storage_node *parent,const char *name)
 {
     return storage_ext4_link(volume,parent->first_cluster,name,source->first_cluster);
+}
+/** @brief Atomically remove an ext orphan from the orphan chain and link it. */
+static int ext_native_link_tmpfile(struct storage_volume *volume,const struct storage_node *source,
+                                   const struct storage_node *parent,const char *name)
+{
+    return storage_ext4_link_tmpfile(volume,parent->first_cluster,name,source->first_cluster);
 }
 /** @brief Evict native raw aliases before a physical sector write is submitted.
  * @param writer Optional borrowed volume. @param device Optional borrowed physical
@@ -579,9 +631,11 @@ const struct storage_filesystem_ops storage_ext_ops={
     .invalidate_write=ext_native_invalidate_write,
     .create=ext_native_create,
     .create_device=ext_native_create_device,
+    .create_tmpfile=ext_native_create_tmpfile,
     .remove=ext_native_remove,
     .rename=ext_native_rename,
     .link=ext_native_link,
+    .link_tmpfile=ext_native_link_tmpfile,
     .hold_inode=ext_native_hold_inode,
     .put_inode=ext_native_put_inode,
     .write=ext_native_write,

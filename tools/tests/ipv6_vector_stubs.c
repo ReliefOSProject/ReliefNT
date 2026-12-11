@@ -28,6 +28,11 @@ __attribute__((noreturn)) void net_socket_poll_fd(void) { __builtin_trap(); }
 __attribute__((noreturn)) void net_socket_recv(void) { __builtin_trap(); }
 __attribute__((noreturn)) void net_socket_peek(void) { __builtin_trap(); }
 __attribute__((noreturn)) void net_socket_send(void) { __builtin_trap(); }
+__attribute__((noreturn)) void net_interface_is_up(void) { __builtin_trap(); }
+__attribute__((noreturn)) void net_interface_get(void) { __builtin_trap(); }
+__attribute__((noreturn)) void net_interface_mtu(void) { __builtin_trap(); }
+__attribute__((noreturn)) void net_interface_mac(void) { __builtin_trap(); }
+__attribute__((noreturn)) void net_interface_transmit(void) { __builtin_trap(); }
 __attribute__((noreturn)) void net_socket_wait_readable(void) { __builtin_trap(); }
 __attribute__((noreturn)) void net_socket_wait_writable(void) { __builtin_trap(); }
 __attribute__((noreturn)) void address_space_user_page_flags(void) { __builtin_trap(); }

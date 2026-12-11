@@ -28,7 +28,7 @@ int64_t syscall_timestamp_object(struct task *task,uint64_t number,uint64_t a0,u
         rc=task_lookup_user_bytes(task,input,number==LINUX_SYS_UTIME ? 16 : 32,&copy);
         if(rc)return rc;
     }
-    const int64_t now=1073741823,omit=1073741822;
+    const int64_t now=LINUX_UTIME_NOW,omit=LINUX_UTIME_OMIT;
     struct linux_timespec times[2]={{0,now},{0,now}};
     if(input && number==LINUX_SYS_UTIMENSAT)__builtin_memcpy(times,copy.text,sizeof(times));
     else if(input && number==LINUX_SYS_UTIME) {

@@ -80,6 +80,9 @@ int virtio_blk_configure(struct virtio_blk *disk)
     /* No CONFIG_WCE negotiation: without FLUSH the device is write-through. */
     if (!(disk->transport.features & VIRTIO_BLK_F_FLUSH))
         info->flags |= BLOCK_DEVICE_WRITE_THROUGH;
+    /* The synchronous path uses the fixed DMA buffer, has a finite completion
+     * timeout, and resets or quarantines resources after a lost completion. */
+    if (!(info->flags & BLOCK_DEVICE_READ_ONLY)) info->flags |= BLOCK_DEVICE_SWAP_SAFE;
     disk->config_generation = geo.generation;
     return 0;
 }

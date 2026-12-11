@@ -1,8 +1,13 @@
 /* Private metadata follows a CR3 lifetime, never a movable inline MM address. */
 #include "memory_internal.h"
+#include <reliefnt/memcg.h>
 #include <reliefnt/heap.h>
 #include <reliefnt/lock.h>
+#include <reliefnt/proc_stats.h>
+#include <reliefnt/shmem_page.h>
 #include <reliefnt/swap.h>
+
+extern void tmpfs_account_pages(int delta) __attribute__((weak));
 
 #ifdef RELIEFNT_MM_TEST_STATS
 static uint64_t mm_shared_test_steps;
@@ -27,7 +32,7 @@ _Static_assert(RELIEFNT_USER_TOP / PAGE_SIZE <=
                (1ULL << (MM_PAGE_RADIX_BITS * MM_PAGE_RADIX_LEVELS)),
                "shared page index must cover the complete user offset range");
 struct mm_page_node {
-    union { struct mm_page_node *branch; uint64_t phys; } slot[MM_PAGE_RADIX_SIZE];
+    union { struct mm_page_node *branch; struct shmem_page *page; } slot[MM_PAGE_RADIX_SIZE];
     unsigned used;
 };
 
@@ -453,27 +458,27 @@ int mm_swap_clone_leaf(struct address_space *source, struct address_space *targe
     return mm_swap_copy_record(source, target, page, page);
 }
 
-/** @brief Look up a shared frame by object page index.
- * @param object Borrowed object. @param index Page index. @return Physical page or zero.
+/** @brief Look up shared backing by object page index.
+ * @param object Borrowed object. @param index Page index. @return Borrowed page or NULL.
  */
-static uint64_t mm_page_lookup(const struct mm_shared_object *object, uint64_t index)
+static struct shmem_page *mm_page_lookup(const struct mm_shared_object *object, uint64_t index)
 {
     if (index >= (1ULL << (MM_PAGE_RADIX_BITS * MM_PAGE_RADIX_LEVELS))) return 0;
     struct mm_page_node *node = object->pages;
     for (int level = MM_PAGE_RADIX_LEVELS - 1; node && level >= 0; --level) {
         MM_SHARED_STEP();
         unsigned slot = (unsigned)((index >> (level * MM_PAGE_RADIX_BITS)) & (MM_PAGE_RADIX_SIZE - 1));
-        if (!level) return node->slot[slot].phys;
+        if (!level) return node->slot[slot].page;
         node = node->slot[slot].branch;
     }
     return 0;
 }
 
-/** @brief Insert one owned frame without publishing partially allocated paths.
- * @param object Borrowed object. @param index Page index. @param phys Owned frame.
- * @return True on success; false leaves the frame with the caller.
+/** @brief Insert one owned backing page without publishing partially allocated paths.
+ * @param object Borrowed object. @param index Page index. @param page Owned backing.
+ * @return True on success; false leaves the backing with the caller.
  */
-static bool mm_page_insert(struct mm_shared_object *object, uint64_t index, uint64_t phys)
+static bool mm_page_insert(struct mm_shared_object *object, uint64_t index, struct shmem_page *page)
 {
     if (index >= (1ULL << (MM_PAGE_RADIX_BITS * MM_PAGE_RADIX_LEVELS))) return false;
     struct mm_page_node **link = &object->pages, *parent = NULL;
@@ -495,7 +500,7 @@ static bool mm_page_insert(struct mm_shared_object *object, uint64_t index, uint
                 staged[i]->slot[slot].branch = staged[i - 1];
                 staged[i]->used = 1;
             }
-            staged[0]->slot[index & (MM_PAGE_RADIX_SIZE - 1)].phys = phys;
+            staged[0]->slot[index & (MM_PAGE_RADIX_SIZE - 1)].page = page;
             staged[0]->used = 1;
             *link = staged[level];
             if (parent) ++parent->used;
@@ -504,8 +509,8 @@ static bool mm_page_insert(struct mm_shared_object *object, uint64_t index, uint
         struct mm_page_node *node = *link;
         unsigned slot = (unsigned)((index >> (level * MM_PAGE_RADIX_BITS)) & (MM_PAGE_RADIX_SIZE - 1));
         if (!level) {
-            if (node->slot[slot].phys) return false;
-            node->slot[slot].phys = phys;
+            if (node->slot[slot].page) return false;
+            node->slot[slot].page = page;
             ++node->used;
             return true;
         }
@@ -513,6 +518,13 @@ static bool mm_page_insert(struct mm_shared_object *object, uint64_t index, uint
         link = &node->slot[slot].branch;
     }
     return false;
+}
+
+static void mm_shared_drop_page(struct shmem_page *page)
+{
+    if (page->physical && tmpfs_account_pages) tmpfs_account_pages(-1);
+    shmem_page_release(page);
+    kernel_free(page);
 }
 
 /** @brief Release every frame and node in a radix subtree.
@@ -524,7 +536,7 @@ static void mm_page_destroy(struct mm_page_node *node, int level)
     for (unsigned i = 0; i < MM_PAGE_RADIX_SIZE; ++i) {
         MM_SHARED_STEP();
         if (level) mm_page_destroy(node->slot[i].branch, level - 1);
-        else if (node->slot[i].phys) mm_free_page(node->slot[i].phys);
+        else if (node->slot[i].page) mm_shared_drop_page(node->slot[i].page);
     }
     kernel_free(node);
 }
@@ -552,10 +564,10 @@ static struct mm_page_node *mm_page_prune(struct mm_shared_object *object,
             node->slot[i].branch = mm_page_prune(object, node->slot[i].branch,
                                                  level - 1, index, first, last);
             if (!node->slot[i].branch) --node->used;
-        } else if (node->slot[i].phys &&
+        } else if (node->slot[i].page &&
                    !mm_index_overlap(object->spans, index * PAGE_SIZE, (index + 1) * PAGE_SIZE)) {
-            mm_free_page(node->slot[i].phys);
-            node->slot[i].phys = 0;
+            mm_shared_drop_page(node->slot[i].page);
+            node->slot[i].page = NULL;
             --node->used;
         }
     }
@@ -716,28 +728,86 @@ int mm_shared_clone(struct address_space *src, struct address_space *dst)
     return 0;
 }
 
+static struct mm_shared_span *mm_shared_span_at(struct address_space *as, uint64_t page)
+{
+    struct mm_context *ctx = mm_context_borrow(as);
+    struct mm_index_node *found = ctx ? mm_index_overlap(ctx->shared, page, page + PAGE_SIZE) : NULL;
+    return found ? found->owner : NULL;
+}
+
+struct shmem_page *mm_shared_backing_page(struct address_space *as, uint64_t page)
+{
+    struct mm_shared_span *span = mm_shared_span_at(as, page);
+    return span ? mm_page_lookup(span->object, (span->offset + page - span->start) / PAGE_SIZE) : NULL;
+}
+
+#ifdef CONFIG_SWAP
+static uint64_t mm_shared_swap_alias(const struct shmem_page *backing, struct task *task,
+                                    const struct task_vma *vma, uint64_t start)
+{
+    if ((vma->flags & (TASK_VMA_FLAG_ANON | TASK_VMA_FLAG_SHARED)) !=
+        (TASK_VMA_FLAG_ANON | TASK_VMA_FLAG_SHARED)) return 0;
+    struct mm_context *ctx = mm_context_borrow(sched_task_as(task));
+    if (!ctx) return 0;
+    struct mm_index_node *found;
+    while ((found = mm_index_overlap(ctx->shared, start, vma->end))) {
+        const struct mm_shared_span *span = found->owner;
+        if (span->object == backing->owner && backing->offset >= span->offset) {
+            uint64_t delta = backing->offset - span->offset;
+            if (delta < span->end - span->start) {
+                uint64_t address = span->start + delta;
+                if (address >= start && address < vma->end) return address;
+            }
+        }
+        start = span->end;
+    }
+    return 0;
+}
+
+static void mm_shared_swap_residency(struct shmem_page *page, bool resident)
+{
+    (void)page;
+    if (tmpfs_account_pages) tmpfs_account_pages(resident ? 1 : -1);
+}
+
+static const struct shmem_page_ops mm_shared_swap_ops = {
+    .alias = mm_shared_swap_alias, .residency = mm_shared_swap_residency,
+};
+#else
+static const struct shmem_page_ops mm_shared_swap_ops = {0};
+#endif
+
 /** @brief Install a shared-anonymous page while retaining its backing owner.
  * @param as Pinned root. @param page Aligned virtual address. @param flags PTE flags.
  * @return Zero, -ENOENT for a non-owned range, or -ENOMEM on allocation failure.
  */
 int mm_shared_fault(struct address_space *as, uint64_t page, uint64_t flags)
 {
-    struct mm_context *ctx = mm_context_borrow(as);
-    struct mm_index_node *found = ctx ? mm_index_overlap(ctx->shared, page, page + PAGE_SIZE) : NULL;
-    if (!found) return -RELIEFOS_ENOENT;
-    struct mm_shared_span *span = found->owner;
+    struct mm_shared_span *span = mm_shared_span_at(as, page);
+    if (!span) return -RELIEFOS_ENOENT;
     uint64_t index = (span->offset + page - span->start) / PAGE_SIZE;
-    uint64_t phys = mm_page_lookup(span->object, index);
-    if (!phys) {
-        phys = mm_alloc_page();
-        void *data = phys ? mm_phys_to_virt(phys) : NULL;
-        if (!data) { if (phys) mm_free_page(phys); return -RELIEFOS_ENOMEM; }
+    struct shmem_page *backing = mm_page_lookup(span->object, index);
+    if (!backing) {
+        backing = kernel_malloc(sizeof(*backing));
+        if (!backing) return -RELIEFOS_ENOMEM;
+        uint64_t physical = mm_alloc_accounted_page(NULL, MEMCG_SHMEM);
+        void *data = physical ? mm_phys_to_virt(physical) : NULL;
+        if (!data) {
+            if (physical) mm_free_page(physical);
+            kernel_free(backing);
+            return -RELIEFOS_ENOMEM;
+        }
         __builtin_memset(data, 0, PAGE_SIZE);
-        if (!mm_page_insert(span->object, index, phys)) {
-            mm_free_page(phys);
+        shmem_page_init(backing, physical, span->object, index * PAGE_SIZE, &mm_shared_swap_ops);
+        if (tmpfs_account_pages) tmpfs_account_pages(1);
+        if (!mm_page_insert(span->object, index, backing)) {
+            mm_shared_drop_page(backing);
             return -RELIEFOS_ENOMEM;
         }
     }
+    int result = shmem_page_restore(backing);
+    if (result) return result;
+    uint64_t phys = backing->physical;
     mm_retain_page(phys);
     if (!address_space_map_user_page(as, page, phys, flags | RELIEFNT_PAGE_SHARED)) {
         mm_free_page(phys);
@@ -751,11 +821,8 @@ int mm_shared_fault(struct address_space *as, uint64_t page, uint64_t flags)
  */
 bool mm_shared_resident(struct address_space *as, uint64_t page)
 {
-    struct mm_context *ctx = mm_context_borrow(as);
-    struct mm_index_node *found = ctx ? mm_index_overlap(ctx->shared, page, page + PAGE_SIZE) : NULL;
-    if (!found) return false;
-    struct mm_shared_span *span = found->owner;
-    return mm_page_lookup(span->object, (span->offset + page - span->start) / PAGE_SIZE) != 0;
+    struct shmem_page *backing = mm_shared_backing_page(as, page);
+    return backing && backing->physical;
 }
 
 /** @brief Retain source backing objects at the moved virtual offsets.

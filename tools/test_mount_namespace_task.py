@@ -13,6 +13,7 @@ with tempfile.TemporaryDirectory(prefix="reliefnt-mount-namespace-task-") as dir
         "-fno-sanitize-recover=all", "-ffunction-sections", "-fdata-sections",
         "-Wl,--gc-sections", "-fno-pie", "-no-pie", "-Iinclude", "-Iinclude/uapi",
         "tools/tests/mount_namespace_task_test.c", "kernel/syscall/process/clone.c",
+        "kernel/sched/pid_namespace.c",
         "kernel/syscall/process/setns.c", "kernel/device/mapping.c", "fs/security/access.c",
         "fs/vfs/lookup_cache.c", "fs/vfs/attributes.c", "fs/nsfs/namespace.c",
         "-o", output,

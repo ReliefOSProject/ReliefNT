@@ -24,9 +24,11 @@ int main(void)
     sched_init();
     uint64_t first = fair_now();
     struct task running[2] = {0};
+    struct eevdf_node nodes[2];
     for (unsigned cpu = 0; cpu < 2; ++cpu) {
         running[cpu].fair = (struct eevdf_entity){.weight = 1024,
             .initialized = true, .deadline = 10000};
+        eevdf_bind(&running[cpu].fair, &nodes[cpu]);
         fair_running[cpu] = &running[cpu]; fair_started[cpu] = first;
     }
     reference += ACPI_PM_TIMER_HZ / 20u;

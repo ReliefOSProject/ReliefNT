@@ -2,6 +2,7 @@
 #include "../internal.h"
 #include <reliefnt/pidfd.h>
 #include <reliefnt/swap.h>
+#include <reliefnt/pid_namespace.h>
 #include <linux/errno.h>
 #include <linux/pidfd.h>
 #include <linux/resource.h>
@@ -46,7 +47,8 @@ int64_t syscall_pidfd_open(struct task *caller, int32_t pid, uint32_t flags)
 {
     if (pid <= 0 || (flags & ~(PIDFD_NONBLOCK | PIDFD_THREAD))) return -LINUX_EINVAL;
     if (!caller) return -LINUX_ESRCH;
-    struct task *target = sched_find((uint32_t)pid);
+    struct task *target = pid_namespace_find_task(caller->pid_ns, (uint32_t)pid,
+        (flags & PIDFD_THREAD) != 0);
     if (!target || target->kind != TASK_KIND_USER) return -LINUX_ESRCH;
     bool thread = (flags & PIDFD_THREAD) != 0;
     bool leader = target->pid == sched_task_tgid(target);
@@ -85,11 +87,6 @@ int64_t syscall_pidfd_send_signal(struct task *caller, int fd, int sig,
         return -LINUX_ESRCH;
     if (!kernel_signal_may_send(caller, target, sig)) return -LINUX_EPERM;
     if (!sig) return 0;
-    /* Linux protects the initial namespace's init from unhandled user
-     * signals, including SIGKILL and SIGSTOP. Do not enter ReliefNT's
-     * legacy numeric kill/power path through this new handle API. */
-    if (sched_task_tgid(target) == 1 && sched_task_actions(target)[sig].handler <= 1)
-        return 0;
     if (pointer) kernel_signal_translate_user_info(caller, target, &info);
     else info.fields.sender.uid = user_namespace_id_from_kernel_munged(target->user_ns, false,
                                                                        caller->uid);

@@ -13,16 +13,18 @@ struct eevdf_entity {
     int64_t vruntime, deadline, lag;
     uint64_t remainder, runtime;
     uint32_t weight, cpu;
-    bool initialized, queued, delayed;
+    bool initialized, queued, delayed, is_group;
+    uint32_t slice_ns; /* Zero uses the scheduler's default request size. */
 };
 struct eevdf_queue {
     struct eevdf_entity *head;
     int64_t clock;
     struct eevdf_node *root, *tail;
-    uint64_t load, next_order;
+    uint64_t load, active_load, next_order;
     /* Sum of (vruntime - clock) * weight, keeping uptime out of products. */
     int64_t weighted_sum;
     uint32_t nr_queued, nr_active;
+    struct eevdf_entity *group_entity;
 };
 struct eevdf_node {
     struct eevdf_node *left, *right, *parent;
@@ -60,7 +62,10 @@ static inline uint32_t eevdf_weight(int nice)
     return weights[nice + 20];
 }
 static inline int64_t eevdf_slice(const struct eevdf_entity *e)
-{ return (int64_t)(EEVDF_SLICE_US * 1024 / e->weight); }
+{
+    uint64_t ns = e->slice_ns ? e->slice_ns : EEVDF_SLICE_US * 1000;
+    return (int64_t)(ns * 1024 / (1000ULL * e->weight));
+}
 
 static inline int64_t eevdf_average(struct eevdf_queue *q, uint64_t *load)
 {
@@ -91,6 +96,8 @@ static inline void eevdf_refresh(struct eevdf_entity *e)
         ((__int128)n->cached_vruntime - q->clock) * n->cached_weight +
         ((__int128)e->vruntime - q->clock) * e->weight);
     q->load = q->load - n->cached_weight + e->weight;
+    if (!n->cached_delayed) q->active_load -= n->cached_weight;
+    if (!e->delayed) q->active_load += e->weight;
     if (n->cached_delayed != e->delayed) {
         if (e->delayed) --q->nr_active;
         else ++q->nr_active;
@@ -125,7 +132,10 @@ static inline void eevdf_dequeue(struct eevdf_queue *q, struct eevdf_entity *e)
         weighted_sum -= ((__int128)n->cached_vruntime - q->clock) * n->cached_weight;
         q->load -= n->cached_weight;
         --q->nr_queued;
-        if (!n->cached_delayed) --q->nr_active;
+        if (!n->cached_delayed) {
+            q->active_load -= n->cached_weight;
+            --q->nr_active;
+        }
         if (n->previous) n->previous->next = n->next;
         else q->head = n->next ? n->next->entity : NULL;
         if (n->next) n->next->previous = n->previous;
@@ -142,11 +152,11 @@ static inline void eevdf_dequeue(struct eevdf_queue *q, struct eevdf_entity *e)
     q->clock = average;
 }
 
-static inline void eevdf_enqueue(struct eevdf_queue *q, struct eevdf_entity *e, int nice)
+static inline void eevdf_enqueue_weight(struct eevdf_queue *q, struct eevdf_entity *e, uint32_t weight)
 {
     uint64_t load;
     int64_t average = eevdf_average(q, &load);
-    e->weight = eevdf_weight(nice);
+    e->weight = weight;
     int64_t lag = e->initialized && load ? e->lag : 0;
     if (load) lag += lag * e->weight / (int64_t)load;
     e->vruntime = average - lag;
@@ -179,9 +189,15 @@ static inline void eevdf_enqueue(struct eevdf_queue *q, struct eevdf_entity *e, 
     q->weighted_sum = (int64_t)((__int128)q->weighted_sum +
         ((__int128)e->vruntime - q->clock) * e->weight);
     q->load += e->weight;
+    q->active_load += e->weight;
     ++q->nr_queued;
     ++q->nr_active;
     eevdf_tree_insert(q, n);
+}
+
+static inline void eevdf_enqueue(struct eevdf_queue *q, struct eevdf_entity *e, int nice)
+{
+    eevdf_enqueue_weight(q, e, eevdf_weight(nice));
 }
 
 static inline void eevdf_account(struct eevdf_entity *e, uint64_t delta)
@@ -207,9 +223,9 @@ static inline void eevdf_yield(struct eevdf_entity *e)
     eevdf_refresh(e);
 }
 
-static inline void eevdf_reweight(struct eevdf_queue *q, struct eevdf_entity *e, int nice)
+static inline void eevdf_reweight_shares(struct eevdf_queue *q, struct eevdf_entity *e, uint32_t weight)
 {
-    uint32_t weight = eevdf_weight(nice), old = e->weight;
+    uint32_t old = e->weight;
     if (weight == old) return;
     if (!e->queued) {
         /* Stored lag is in virtual units of the previous weight. */
@@ -222,10 +238,15 @@ static inline void eevdf_reweight(struct eevdf_queue *q, struct eevdf_entity *e,
     bool delayed = e->delayed;
     eevdf_dequeue(q, e);
     e->lag = e->lag * old / weight;
-    eevdf_enqueue(q, e, nice);
+    eevdf_enqueue_weight(q, e, weight);
     e->deadline = e->vruntime + remaining * old / weight;
     e->delayed = delayed;
     eevdf_refresh(e);
+}
+
+static inline void eevdf_reweight(struct eevdf_queue *q, struct eevdf_entity *e, int nice)
+{
+    eevdf_reweight_shares(q, e, eevdf_weight(nice));
 }
 
 static inline struct eevdf_entity *eevdf_pick(struct eevdf_queue *q)

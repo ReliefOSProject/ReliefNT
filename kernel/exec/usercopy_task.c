@@ -6,6 +6,7 @@
 #include <reliefnt/page_cache.h>
 #include <reliefnt/syscall.h>
 #include <linux/errno.h>
+#include <linux/mman.h>
 
 extern void page_cache_note_write(uint64_t) __attribute__((weak));
 
@@ -38,6 +39,69 @@ int user_copy_to_task(struct task *task, uint64_t address, const void *source, u
         __builtin_memcpy(destination_map, (const uint8_t *)source + copied, take);
         if (page_cache_note_write) page_cache_note_write(phys);
         copied += take;
+    }
+    return 0;
+}
+
+/** @brief Encode VMA access as the page-table protection bits used on x86. */
+static uint64_t user_ptrace_page_flags(uint32_t protection)
+{
+    uint64_t flags = (protection & LINUX_PROT_WRITE) ? RELIEFNT_PAGE_WRITABLE : 0;
+    if (!(protection & LINUX_PROT_EXEC)) flags |= RELIEFNT_PAGE_NOEXEC;
+    if (protection == LINUX_PROT_NONE) flags |= RELIEFNT_PAGE_PROTNONE;
+    return flags;
+}
+
+/** @brief Locate the VMA covering one address without retaining list pointers. */
+static struct task_vma *user_ptrace_vma(struct task *task, uint64_t address)
+{
+    uint32_t count = sched_task_vma_capacity(task);
+    for (uint32_t index = 0; index < count; ++index) {
+        struct task_vma *vma = sched_task_vma_at(task, index);
+        if (vma && vma->used && vma->start <= address && address < vma->end)
+            return vma;
+    }
+    return NULL;
+}
+
+/** @brief Force one checked ptrace write through a temporary writable VMA.
+ * The task execution lock pins the VMA store. Existing private file pages are
+ * made COW before the write, so debugger breakpoints never modify the backing
+ * file cache. Each page regains its original VMA protection before returning.
+ */
+int user_ptrace_write_task(struct task *task, uint64_t address,
+                           const void *source, uint64_t size)
+{
+    if (!size) return 0;
+    if (!task || !source || address < RELIEFNT_USER_BASE ||
+        address >= RELIEFNT_USER_TOP || size > RELIEFNT_USER_TOP - address)
+        return -LINUX_EFAULT;
+    for (uint64_t copied = 0; copied < size;) {
+        uint64_t current = address + copied;
+        uint64_t page = current & ~4095ULL;
+        uint64_t page_bytes = 4096ULL - (current & 4095ULL);
+        if (page_bytes > size - copied) page_bytes = size - copied;
+        struct task_vma *vma = user_ptrace_vma(task, current);
+        if (!vma || (vma->flags & (TASK_VMA_FLAG_DEVICE | TASK_VMA_FLAG_VDSO |
+                                   TASK_VMA_FLAG_VVAR))) return -LINUX_EFAULT;
+        uint32_t old_protection = vma->prot;
+        vma->prot |= LINUX_PROT_WRITE;
+        struct address_space *as = sched_task_as(task);
+        if (address_space_user_page_phys(as, page) &&
+            !address_space_protect_user_page(as, page,
+                user_ptrace_page_flags(vma->prot))) {
+            vma->prot = old_protection;
+            return -LINUX_EFAULT;
+        }
+        int result = user_copy_to_task(task, current,
+                                       (const uint8_t *)source + copied, page_bytes);
+        vma->prot = old_protection;
+        if (address_space_user_page_phys(as, page) &&
+            !address_space_protect_user_page(as, page,
+                user_ptrace_page_flags(old_protection)) && !result)
+            result = -LINUX_EFAULT;
+        if (result) return result;
+        copied += page_bytes;
     }
     return 0;
 }
@@ -120,5 +184,6 @@ void user_unpin_read_page(struct paging_writable_alias *pin)
 
 EXPORT_SYMBOL(user_copy_from_task);
 EXPORT_SYMBOL(user_copy_to_task);
+EXPORT_SYMBOL(user_ptrace_write_task);
 EXPORT_SYMBOL(user_pin_read_page);
 EXPORT_SYMBOL(user_unpin_read_page);

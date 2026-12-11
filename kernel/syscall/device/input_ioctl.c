@@ -109,9 +109,7 @@ int task_evdev_ioctl(struct task_file *file, uint64_t request,
 {
     uint32_t device_kind;
     uint32_t size;
-    if (!file || !(file->flags & TASK_FILE_FLAG_DEV_NODE) ||
-        (file->node.first_cluster != STORAGE_DEV_KIND_KEYBOARD &&
-         file->node.first_cluster != STORAGE_DEV_KIND_MOUSE)) {
+    if (!task_device_is_evdev(file)) {
         return -RELIEFOS_ENOTTY;
     }
     device_kind = file->node.first_cluster;
@@ -134,11 +132,13 @@ int task_evdev_ioctl(struct task_file *file, uint64_t request,
         *(int *)(uintptr_t)user_arg = 0x00010001;
         return 0;
     }
+    bool absolute = device_kind == STORAGE_DEV_KIND_MOUSE_ABSOLUTE;
     if (request == EVIOCGID) {
         struct input_id id = {
             .bustype = BUS_I8042,
             .vendor = 0x0001,
-            .product = device_kind == STORAGE_DEV_KIND_KEYBOARD ? 0x0001 : 0x0002,
+            .product = device_kind == STORAGE_DEV_KIND_KEYBOARD ? 0x0001 :
+                       absolute ? 0x0003 : 0x0002,
             .version = 0x0100,
         };
         int rc = input_ioctl_prepare(user_arg, sizeof(id), true);
@@ -199,10 +199,28 @@ int task_evdev_ioctl(struct task_file *file, uint64_t request,
         return (int)count;
     }
     uint32_t nr = _IOC_NR(request);
+    if (nr == 0x18 && _IOC_DIR(request) == _IOC_READ) {
+        uint32_t bitmap_size = (KEY_CNT + 7U) / 8U;
+        uint32_t count = size < bitmap_size ? size : bitmap_size;
+        int rc = input_ioctl_prepare(user_arg, count, true);
+        if (rc) return rc;
+        if (count && !user_range_writable(user_arg, count)) return -RELIEFOS_EFAULT;
+        return (int)input_evdev_key_state(device_kind, (void *)(uintptr_t)user_arg, count);
+    }
+    if (nr >= 0x40 && nr <= 0x40 + ABS_MAX && _IOC_DIR(request) == _IOC_READ) {
+        struct input_absinfo info;
+        if (!absolute) return -RELIEFOS_EINVAL;
+        int rc = input_evdev_absinfo(nr - 0x40, &info);
+        if (rc) return rc;
+        uint32_t count = size < sizeof(info) ? size : sizeof(info);
+        rc = input_ioctl_prepare(user_arg, count, true);
+        if (rc) return rc;
+        if (count && !user_range_writable(user_arg, count)) return -RELIEFOS_EFAULT;
+        if (count) __builtin_memcpy((void *)(uintptr_t)user_arg, &info, count);
+        return 0;
+    }
     bool writes = nr == 0x06 || nr == 0x07 || nr == 0x08 || nr == 0x09 || nr == 0x0a ||
-                  nr == 0x18 || (nr >= 0x20 && nr <= 0x20 + EV_MAX) ||
-                  (nr >= 0x40 && nr < 0x80 && device_kind == STORAGE_DEV_KIND_MOUSE &&
-                   size == sizeof(struct input_absinfo));
+                  (nr >= 0x20 && nr <= 0x20 + EV_MAX);
     if (size && writes) {
         int rc = input_ioctl_prepare(user_arg, size, true);
         if (rc) return rc;
@@ -215,10 +233,12 @@ int task_evdev_ioctl(struct task_file *file, uint64_t request,
         const char *value;
         if (_IOC_NR(request) == 0x06) {
             value = device_kind == STORAGE_DEV_KIND_KEYBOARD
-                        ? "ReliefOS PS/2 Keyboard" : "ReliefOS PS/2 Mouse";
+                        ? "ReliefOS PS/2 Keyboard" :
+                          absolute ? "VMware absolute pointer" : "ReliefOS relative mouse";
         } else if (_IOC_NR(request) == 0x07) {
             value = device_kind == STORAGE_DEV_KIND_KEYBOARD
-                        ? "platform/i8042/serio0" : "platform/i8042/serio1";
+                        ? "platform/i8042/serio0" :
+                          absolute ? "platform/i8042/serio1/input1" : "platform/i8042/serio1";
         } else {
             /* EVIOCGUNIQ: the virtual devices carry no unique serial. */
             value = "";
@@ -232,16 +252,6 @@ int task_evdev_ioctl(struct task_file *file, uint64_t request,
         for (uint32_t i = 0; i < size; ++i)
             ((uint8_t *)(uintptr_t)user_arg)[i] = 0;
         return (int)size;
-    }
-    if (_IOC_NR(request) == 0x18) {
-        input_evdev_key_state((void *)(uintptr_t)user_arg, size);
-        return 0;
-    }
-    if (_IOC_NR(request) >= 0x40 && _IOC_NR(request) < 0x80) {
-        if (device_kind != STORAGE_DEV_KIND_MOUSE || size != sizeof(struct input_absinfo))
-            return -RELIEFOS_EINVAL;
-        return input_evdev_absinfo(_IOC_NR(request) - 0x40,
-                                   (struct input_absinfo *)(uintptr_t)user_arg);
     }
     if (_IOC_NR(request) >= 0x20 && _IOC_NR(request) <= 0x20 + EV_MAX) {
         uint32_t event_type = _IOC_NR(request) - 0x20U;

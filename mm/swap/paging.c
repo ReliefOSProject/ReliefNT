@@ -3,6 +3,7 @@
 #include <reliefnt/swap.h>
 #include <reliefnt/futex.h>
 #include <reliefnt/swap_internal.h>
+#include <reliefnt/shmem_page.h>
 #include <reliefnt/export.h>
 #include <linux/errno.h>
 
@@ -85,9 +86,10 @@ int swap_try_evict(struct address_space *as, uint64_t va)
     if (!physical || (flags & (RELIEFNT_PAGE_DEVICE | RELIEFNT_PAGE_SHARED)) ||
         page_cache_owns(physical) || mm_page_refcount(physical) != 1 ||
         futex_swap_pinned(physical)) return 0;
-    uint64_t token = swap_slot_alloc();
-    if (!token) return -ENOSPC;
-    int ret = mm_swap_record_insert_reclaim(as, page, token);
+    uint64_t token;
+    int ret = swap_slot_alloc_page(physical, &token);
+    if (ret) return ret == -EDQUOT ? 0 : ret;
+    ret = mm_swap_record_insert_reclaim(as, page, token);
     if (ret < 0) { swap_slot_put(token); return ret; }
     uint64_t original = paging_user_swap_freeze(as, page);
     if (!original) { mm_swap_record_remove(as, page); return 0; }
@@ -122,13 +124,17 @@ int swap_resolve_fault(struct task *task, uint64_t address, uint64_t error)
     if (!task || task->kind != TASK_KIND_USER) return 0;
     uint64_t page = address & ~(PAGE_SIZE - 1ULL);
     struct address_space *as = sched_task_as(task);
-    if (paging_user_entry_kind(as, page) != PAGING_USER_ENTRY_SWAP) return 0;
+    enum paging_user_entry_kind kind = paging_user_entry_kind(as, page);
+    if (kind != PAGING_USER_ENTRY_SWAP)
+        return kind == PAGING_USER_ENTRY_EMPTY && swap_shmem_fault ?
+            swap_shmem_fault(task, page, error, false) : 0;
     if (!kernel_execution_is_outermost()) return -EDEADLK;
     if (!swap_fault_allowed(task, page, error) ||
         (address_space_user_page_flags(as, page) & RELIEFNT_PAGE_PROTNONE)) return -EACCES;
     uint64_t token = mm_swap_record_lookup(as, page);
     if (!token) return -EIO;
-    uint64_t physical = mm_alloc_page();
+    uint64_t physical = swap_slot_alloc_resident ?
+        swap_slot_alloc_resident(token, task, false) : mm_alloc_page();
     if (!physical) return -ENOMEM;
     if (!mm_phys_to_virt(physical)) { mm_free_page(physical); return -ENOMEM; }
     int ret = swap_slot_submit_read(token, physical);
@@ -156,7 +162,8 @@ int swap_restore_leaf(struct task *task, uint64_t address)
     if (paging_user_entry_kind(as, page) != PAGING_USER_ENTRY_SWAP) return 0;
     uint64_t token = mm_swap_record_lookup(as, page);
     if (!token) return -EIO;
-    uint64_t physical = mm_alloc_page();
+    uint64_t physical = swap_slot_alloc_resident ?
+        swap_slot_alloc_resident(token, task, true) : mm_alloc_page();
     if (!physical) return -ENOMEM;
     if (!mm_phys_to_virt(physical)) { mm_free_page(physical); return -ENOMEM; }
     int ret = swap_slot_submit_read(token, physical);
@@ -186,8 +193,14 @@ int swap_prepare_user_range(struct task *task, uint64_t address, uint64_t length
         return -EFAULT;
     uint64_t end = address + length;
     for (uint64_t page = address & ~(PAGE_SIZE - 1ULL); page < end; page += PAGE_SIZE) {
-        if (paging_user_entry_kind(sched_task_as(task), page) != PAGING_USER_ENTRY_SWAP) continue;
-        int ret = swap_resolve_fault(task, page, 4u | (write_access ? 2u : 0u));
+        enum paging_user_entry_kind kind = paging_user_entry_kind(sched_task_as(task), page);
+        uint64_t error = 4u | (write_access ? 2u : 0u);
+        if (kind == PAGING_USER_ENTRY_EMPTY && swap_shmem_fault) {
+            int ret = swap_shmem_fault(task, page, error, true);
+            if (ret < 0) return ret;
+        }
+        if (kind != PAGING_USER_ENTRY_SWAP) continue;
+        int ret = swap_resolve_fault(task, page, error);
         if (ret < 0) return ret;
         if (!ret) return -EIO;
     }

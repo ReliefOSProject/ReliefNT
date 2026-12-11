@@ -53,7 +53,7 @@ extern const struct reliefos_driver_module i225_driver_module __attribute__((wea
 #define RLPML 0x05004u
 #define MRQC 0x05818u
 #define RX_COUNT 256u
-#define TX_COUNT 64u
+#define TX_COUNT 256u
 #define RX_DD 1u
 #define RX_EOP 2u
 #define TX_DD 1u

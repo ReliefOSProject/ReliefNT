@@ -32,12 +32,41 @@ class LinuxMemoryTests(unittest.TestCase):
                            cwd=ROOT, check=True)
             subprocess.run([executable], cwd=ROOT, check=True, timeout=30)
 
+    def test_msync_linux_reference(self):
+        with tempfile.TemporaryDirectory(prefix="reliefos-msync-reference-") as tmp:
+            work = Path(tmp)
+            executable = work / "msync-runtime"
+            subprocess.run(["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                            "tools/tests/msync_runtime_probe.c", "-o", executable],
+                           cwd=ROOT, check=True)
+            subprocess.run([executable, work / "mapped-file"], cwd=ROOT, check=True, timeout=30)
+
     def test_jit_memory_linux_reference(self):
         with tempfile.TemporaryDirectory(prefix="reliefos-jit-reference-") as tmp:
             executable = str(Path(tmp) / "jit-memory-runtime")
             subprocess.run(["cc", "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror",
                             "tools/tests/jit_memory_runtime_probe.c", "-o", executable],
                            cwd=ROOT, check=True)
+            subprocess.run([executable], cwd=ROOT, check=True, timeout=30)
+
+    def test_madvise_free_linux_reference(self):
+        with tempfile.TemporaryDirectory(prefix="reliefos-madvise-reference-") as tmp:
+            executable = str(Path(tmp) / "madvise-free-runtime")
+            subprocess.run(["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                            "tools/tests/madvise_free_runtime_probe.c", "-o", executable],
+                           cwd=ROOT, check=True)
+            subprocess.run([executable], cwd=ROOT, check=True, timeout=30)
+
+    def test_madvise_free_protection_failure(self):
+        with tempfile.TemporaryDirectory(prefix="reliefnt-madvise-protection-") as tmp:
+            executable = str(Path(tmp) / "madvise-free-protection")
+            subprocess.run([
+                "cc", "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+                "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+                "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
+                "-Iinclude", "-Iinclude/uapi", "tools/tests/madvise_free_protection_test.c",
+                "-o", executable,
+            ], cwd=ROOT, check=True)
             subprocess.run([executable], cwd=ROOT, check=True, timeout=30)
 
     def test_physical_pages(self):
@@ -51,7 +80,7 @@ class LinuxMemoryTests(unittest.TestCase):
         ]
         cases = (("paging_protection", []),
                  ("private_anon_fault", ["kernel/exec/usercopy.c"]),
-                 ("memfd_truncate", ["mm/user/cache.c", "mm/user/mapping.c"]), ("elf_interpreter", []),
+                 ("memfd_truncate", ["mm/user/cache.c", "mm/user/mapping.c", "mm/cache/page_cache.c"]), ("elf_interpreter", []),
                  ("elf_sparse_reservation", [*mount_vfs_sources, "fs/vfs/exec_file.c"]),
                  ("elf_file_page", ["mm/cache/page_cache.c", *mount_vfs_sources, "fs/vfs/exec_file.c"]),
                  ("user_mmap_arena", []),

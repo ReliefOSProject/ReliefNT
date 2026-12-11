@@ -272,6 +272,8 @@ int64_t syscall_mount_control(struct vfs_namespace *ns,struct task *task,uint64_
             owner=task->user_ns;
         else if(!__builtin_strcmp(type.text,"sysfs"))
             owner=task->net_ns ? task->net_ns->user_ns : NULL;
+        else if(!__builtin_strcmp(type.text,"cgroup2"))
+            owner=cgroup_namespace_owner(task->cgroup_ns);
         if(!task_ns_capable(task,owner,CAP_SYS_ADMIN))rc=-RELIEFOS_EPERM;
     }
     if(!rc)rc=task_lookup_user_text(task,a0,VFS_PATH_MAX,true,&source);

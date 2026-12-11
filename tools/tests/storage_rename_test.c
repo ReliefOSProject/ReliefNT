@@ -1,3 +1,4 @@
+#include <linux/time.h>
 #include <reliefnt/console.h>
 #include <assert.h>
 #include <stdio.h>
@@ -22,11 +23,19 @@ static unsigned cache_forgets;
 static uint32_t cache_forgot_inode;
 int time_wall_clock(struct reliefos_time_info *value)
 { value->unix_seconds = 1800000000; return 0; }
+
+int time_clock_get(int32_t clock,struct linux_timespec *out)
+{
+    struct reliefos_time_info wall;
+    if (clock != LINUX_CLOCK_REALTIME || time_wall_clock(&wall)) return -22;
+    *out=(struct linux_timespec){(int64_t)wall.unix_seconds,0};
+    return 0;
+}
 uint64_t mm_alloc_page(void) { return (uintptr_t)aligned_alloc(4096, 4096); }
 void *mm_phys_to_virt(uint64_t physical) { return (void *)(uintptr_t)physical; }
 void mm_free_page(uint64_t p) { free((void *)(uintptr_t)p); }
 void sched_truncate_file_mappings(const struct storage_node *node, uint64_t size)
-{ (void)node; (void)size; abort(); }
+{ assert(node && node->type == RELIEFOS_FS_TYPE_FILE && size <= INT64_MAX); }
 struct task *sched_current_task(void) { return writer; }
 bool task_in_group(const struct task *task, uint32_t gid, bool real)
 { assert(task && !real); return task->fsgid == gid; }
@@ -117,6 +126,10 @@ void page_cache_forget_node(const struct storage_node *node)
 }
 void page_cache_zero_range(const struct storage_node *node,uint64_t offset,uint64_t length)
 { (void)node; (void)offset; (void)length; abort(); }
+/** @brief Writes in this fixture have no mapped aliases. */
+void page_cache_write_update(const struct storage_node *node, uint64_t offset,
+                             const void *buffer, uint32_t length)
+{ (void)node; (void)offset; (void)buffer; (void)length; abort(); }
 int storage_select_node_volume(const struct storage_node *node, struct storage_volume **previous)
 { *previous = g_active_volume; return node->volume_id == g_storage.volume_id ? 0 : -2; }
 void storage_restore_volume(struct storage_volume *previous) { g_active_volume = previous; }

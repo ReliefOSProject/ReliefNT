@@ -28,6 +28,7 @@
 #include <reliefnt/paging.h>
 #include <reliefnt/pat.h>
 #include <reliefnt/pty.h>
+#include <reliefnt/random.h>
 #include <reliefnt/page_cache.h>
 #include <reliefnt/object.h>
 #include <reliefnt/sched.h>
@@ -354,6 +355,7 @@ static void kernel_start(uint32_t magic, uintptr_t multiboot_info)
     page_cache_init();
     kernel_objects_init();
     time_init();
+    kernel_random_init();
     input_init();
     vga_console_configure(boot.cmdline, !boot.efi_system_table);
     pty_init();
@@ -427,6 +429,7 @@ static void kernel_start(uint32_t magic, uintptr_t multiboot_info)
     }
     console_debug("[boot] virtual terminals tty1-tty6 ready; preparing PID 1\n");
     userland_init(&boot);
+    kernel_random_start_worker();
     /* The PM clock and task table are ready, with no shared locks held.
      * Give the BSP the same local preemption checks as the APs while the PIT
      * remains the sole source of the public 100 Hz tick clock. */

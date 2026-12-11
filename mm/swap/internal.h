@@ -7,17 +7,24 @@
 
 enum swap_slot_state { SWAP_SLOT_FREE, SWAP_SLOT_RESERVED, SWAP_SLOT_WRITING,
     SWAP_SLOT_VALID, SWAP_SLOT_READING, SWAP_SLOT_DRAINING, SWAP_SLOT_BAD };
-struct swap_slot { uint32_t refs, next; uint8_t state; };
+struct swap_slot {
+    uint32_t refs, next;
+    uintptr_t charge;
+    uint8_t state;
+};
 struct swap_slot_block { struct swap_slot slots[SWAP_SLOTS_PER_BLOCK]; };
 struct swap_area {
     struct swap_area *next;
     struct swap_slot_block **blocks;
     uint32_t block_count, initialized_blocks, last_page, free_head, serial;
     uint64_t total, free, last_allocation;
+    struct shmem_page *shared_pages;
     int32_t priority;
     bool published, draining;
     void *backend;
 };
+/* The caller's slot reference keeps the returned area published. */
+struct swap_area *swap_area_for_token(uint64_t token);
 /** @brief Copy one published area's listing counters under the slot lock.
  * @param area Execution-owned published area. @param total Usable capacity.
  * @param used Allocated/in-flight slots. @param priority Signed priority.

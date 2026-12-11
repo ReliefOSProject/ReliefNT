@@ -15,10 +15,23 @@
 void *memset(void *dst, int value, size_t len)
 {
     void *result = dst;
-    /* Exact byte counts keep unaligned and page-boundary callers safe. */
+    unsigned char byte = (unsigned char)value;
+
+    /* Store whole words first so large fills also make progress on CPUs
+     * and emulators without accelerated byte string instructions. */
+    if (len >= 64) {
+        size_t words = len / sizeof(uint64_t);
+        uint64_t fill = UINT64_C(0x0101010101010101) * byte;
+        __asm__ volatile("cld; rep stosq"
+                         : "+D"(dst), "+c"(words)
+                         : "a"(fill)
+                         : "memory", "cc");
+        len %= sizeof(uint64_t);
+    }
+    /* The tail must not cross the caller's exact byte range. */
     __asm__ volatile("cld; rep stosb"
                      : "+D"(dst), "+c"(len)
-                     : "a"((unsigned char)value)
+                     : "a"(byte)
                      : "memory", "cc");
     return result;
 }
@@ -35,6 +48,14 @@ void *memcpy(void *dst, const void *src, size_t len)
 {
     void *result = dst;
     /* No SIMD state is touched, including on interrupt and syscall paths. */
+    if (len >= 64) {
+        size_t words = len / sizeof(uint64_t);
+        __asm__ volatile("cld; rep movsq"
+                         : "+D"(dst), "+S"(src), "+c"(words)
+                         :
+                         : "memory", "cc");
+        len %= sizeof(uint64_t);
+    }
     __asm__ volatile("cld; rep movsb"
                      : "+D"(dst), "+S"(src), "+c"(len)
                      :

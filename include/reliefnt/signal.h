@@ -53,6 +53,30 @@ int kernel_signal_queue_task_info(struct task *task, int sig, const struct linux
  * @return Zero on success or a negative Linux errno.
  */
 int kernel_signal_enqueue(struct task *task, bool process, int sig, const struct linux_siginfo *info);
+/** @brief Reserve one timer notification and charge its creator's real UID.
+ * @param task Timer creator. @param info Native SI_TIMER payload.
+ * @return Owned reservation or NULL if allocation or RLIMIT_SIGPENDING fails.
+ */
+struct kernel_sigqueue_entry *kernel_signal_timer_reserve(struct task *task,
+                                                         const struct linux_siginfo *info);
+/** @brief Queue a reserved notification, or accumulate overruns on it.
+ * @param task Live recipient. @param process Select the shared queue.
+ * @param entry Timer-owned reservation. @param expirations Elapsed periods.
+ */
+void kernel_signal_timer_queue(struct task *task, bool process,
+                               struct kernel_sigqueue_entry *entry, uint64_t expirations);
+/** @brief Release a timer reservation, optionally discarding its queued signal.
+ * @param entry Timer-owned reservation. @param discard Drop pending on exec/exit.
+ */
+void kernel_signal_timer_release(struct kernel_sigqueue_entry *entry, bool discard);
+/** @brief Read the overrun count last delivered from a timer's reservation.
+ * @param entry Timer-owned reservation. @return Nonnegative count capped at INT32_MAX.
+ */
+int kernel_signal_timer_overrun(struct kernel_sigqueue_entry *entry);
+/** @brief Reset overrun accounting after changing a timer's expiration.
+ * @param entry Timer-owned reservation.
+ */
+void kernel_signal_timer_reset(struct kernel_sigqueue_entry *entry);
 #ifdef CONFIG_SECCOMP_FILTER
 /** @brief Publish a synchronous, thread-directed SIGSYS without allocating.
  * @param task Current thread with an unblocked SIGSYS handler, writer-owned.

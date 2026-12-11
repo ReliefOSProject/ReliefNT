@@ -62,7 +62,7 @@ static int object_lookup_run(struct vfs_namespace *ns,struct task *task,int32_t 
 {
     if(!out)return -RELIEFOS_EINVAL;
     *out=(struct vfs_lookup_result){0};
-    if(!task || lookup_flags&~(VFS_LOOKUP_FOLLOW|VFS_LOOKUP_PARENT|VFS_LOOKUP_MISSING|VFS_LOOKUP_STAT))return -RELIEFOS_EINVAL;
+    if(!task || lookup_flags&~VFS_LOOKUP_VALID)return -RELIEFOS_EINVAL;
     if(saved && task->lookup_scope.ns)ns=task->lookup_scope.ns;
     if(!ns || !ns->root)return -RELIEFOS_ENODEV;
     const struct vfs_path *root,*start;
@@ -76,6 +76,9 @@ static int object_lookup_run(struct vfs_namespace *ns,struct task *task,int32_t 
         if(saved->dirfd!=dirfd || saved->flags!=lookup_flags || saved->allow_empty!=allow_empty ||
            saved->real_ids!=real_ids)return -RELIEFOS_EINVAL;
         if(saved->complete) {
+            if ((lookup_flags & VFS_LOOKUP_SCOPED) &&
+                !vfs_path_within(&saved->start, &saved->result.path))
+                return KERNEL_SYSCALL_PATH_RETRY;
             *out=saved->result;out->path=(struct vfs_path){0};
             vfs_path_get(&saved->result.path,&out->path);return 0;
         }
@@ -91,7 +94,8 @@ static int object_lookup_run(struct vfs_namespace *ns,struct task *task,int32_t 
         start=pinned_import ? &saved->start : &paths->cwd;
         if(!vfs_path_node(root) || !vfs_path_node(start))return -RELIEFOS_ENODEV;
         if(!raw[0] && !allow_empty)return -RELIEFOS_ENOENT;
-        if(raw[0]!='/' && dirfd!=LINUX_AT_FDCWD) {
+        if ((lookup_flags & VFS_LOOKUP_BENEATH) && raw[0] == '/') return -LINUX_EXDEV;
+        if ((raw[0]!='/' || (lookup_flags & VFS_LOOKUP_IN_ROOT)) && dirfd!=LINUX_AT_FDCWD) {
             struct task_file *file=task_file_for_io(task,dirfd);
             if(file) {
                 if(raw[0] && file->node.type!=RELIEFOS_FS_TYPE_DIR)return -RELIEFOS_ENOTDIR;

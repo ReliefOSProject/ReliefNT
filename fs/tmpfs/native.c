@@ -86,14 +86,15 @@ static int tmpfs_native_stat(struct storage_volume *volume,const struct storage_
 { return tmpfs_stat(volume->tmpfs,node->first_cluster,out); }
 /** @brief Store authorized times of the actual builtin memory inode.
  * @param volume Borrowed pinned instance. @param node Actual retained inode.
- * @param atime New access seconds. @param mtime New modification seconds.
- * @param set_atime Whether to store access time. @param set_mtime Whether to store modification time.
+ * @param atime New access time or NULL. @param mtime New modification time or NULL.
+ * @param update_ctime Record an explicit metadata change.
  * @return Zero or native inode errno; execution ownership/prior authorization
  * required, no I/O or graph/module lock.
  */
-static int tmpfs_native_utimens(struct storage_volume *volume,const struct storage_node *node,int64_t atime,int64_t mtime,
-                                  bool set_atime,bool set_mtime)
-{ return tmpfs_utimens(volume->tmpfs,node->first_cluster,atime,mtime,set_atime,set_mtime); }
+static int tmpfs_native_utimens(struct storage_volume *volume,const struct storage_node *node,
+                                 const struct linux_timespec *atime,const struct linux_timespec *mtime,
+                                 bool update_ctime)
+{ return tmpfs_utimens(volume->tmpfs,node->first_cluster,atime,mtime,update_ctime); }
 /** @brief Report capacity/identity from the selected native filesystem.
  * @param volume Borrowed selected/pinned instance. @param value Required output
  * initialized with generic flags/name limit/device identity by the caller.
@@ -179,6 +180,32 @@ static int tmpfs_native_create_device(struct storage_volume *volume,const struct
     (void)umask;
     return tmpfs_mknod_child(volume->tmpfs,parent->first_cluster,name,mode,device,value,out);
 }
+/** @brief Create an anonymous regular inode and transfer its cleanup pin.
+ * @param volume Borrowed selected instance. @param parent Existing directory.
+ * @param value Final permissions/ownership. @param umask Already applied.
+ * @param out Created zero-link inode. @param pin Receives its owned core pin.
+ * @return Zero or native/resource errno. The temporary tmpfs hold is consumed
+ * on all paths, while the core pin retains the inode for final cleanup.
+ */
+static int tmpfs_native_create_tmpfile(struct storage_volume *volume,const struct storage_node *parent,
+                                       const struct reliefos_permissions *value,uint32_t umask,
+                                       struct storage_node *out,struct storage_inode_ref **pin)
+{
+    (void)parent;(void)umask;
+    *pin=NULL;
+    int rc=tmpfs_create_tmpfile(volume->tmpfs,LINUX_S_IFREG|(value->mode&07777),value,out);
+    if(rc)return rc;
+    struct storage_inode_ref *reference=NULL;
+    rc=storage_inode_get(out,&reference);
+    if(!rc && !storage_inode_unlinked(out))rc=-RELIEFOS_EIO;
+    tmpfs_drop(volume->tmpfs,out->first_cluster);
+    if(rc) {
+        if(reference)(void)storage_inode_put(reference);
+        return rc;
+    }
+    *pin=reference;
+    return 0;
+}
 /** @brief Remove the exact verified native member, retaining open inode backing.
  * @param volume Borrowed selected/pinned instance. @param parent Actual directory.
  * @param name Literal component. @param node Verified victim metadata.
@@ -214,13 +241,21 @@ static int tmpfs_native_link(struct storage_volume *volume,const struct storage_
 {
     return tmpfs_link_child(volume->tmpfs,source->first_cluster,parent->first_cluster,name);
 }
+/** @brief Publish the first link for a tmpfs O_TMPFILE inode. */
+static int tmpfs_native_link_tmpfile(struct storage_volume *volume,const struct storage_node *source,
+                                     const struct storage_node *parent,const char *name)
+{
+    return tmpfs_link_tmpfile_child(volume->tmpfs,source->first_cluster,parent->first_cluster,name);
+}
 const struct storage_filesystem_ops storage_tmpfs_ops={
     .flags=STORAGE_FS_LOOKUP_EPOCH,
     .create=tmpfs_native_create,
     .create_device=tmpfs_native_create_device,
+    .create_tmpfile=tmpfs_native_create_tmpfile,
     .remove=tmpfs_native_remove,
     .rename=tmpfs_native_rename,
     .link=tmpfs_native_link,
+    .link_tmpfile=tmpfs_native_link_tmpfile,
     .hold_inode=tmpfs_native_hold_inode,
     .put_inode=tmpfs_native_put_inode,
     .write=tmpfs_native_write,

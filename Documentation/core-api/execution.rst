@@ -39,11 +39,12 @@ IPI 确认本地 APIC 后，用户帧进入正常调度检查，内核帧在安�
 
 ``setpriority(PRIO_PROCESS, tid, nice)`` 允许有效 UID 与目标真实/有效 UID
 相同的调用者降低目标的调度优先级，因此用户态 ``renice`` 子进程可以把
-同属主的父进程从 nice=-10 恢复到 0。提高优先级或修改其他属主需要
-``CAP_SYS_NICE``；仅有 uid=0 不绕过 capability 检查。值钳制到 -20..19，
-目标缺失返回 ESRCH，内核 ``getpriority`` 保持 Linux 的 20-nice 编码。
-这里不新增尚不支持的 PRIO_PGRP、PRIO_USER 或 RLIMIT_NICE 接口。
-权限与编码参考 `Linux setpriority(2)
+同属主的父进程从 nice=-10 恢复到 0。提升优先级需要初始用户命名空间的
+``CAP_SYS_NICE`` 或满足目标的 ``RLIMIT_NICE``。目标属主不同，或目标的
+permitted capability 集合包含调用者未持有的位时，调用者需要在目标的用户
+命名空间拥有 ``CAP_SYS_NICE``。值钳制到 -20..19，目标缺失返回 ESRCH，
+内核 ``getpriority`` 保持 Linux 的 20-nice 编码。PRIO_PGRP 和 PRIO_USER
+尚未实现。权限与编码参考 `Linux setpriority(2)
 <https://man7.org/linux/man-pages/man2/setpriority.2.html>`_。
 
 停驻与 I/O

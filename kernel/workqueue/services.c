@@ -8,6 +8,7 @@
 #include <reliefnt/graphics_service.h>
 #include <reliefnt/driver_manager_phase.h>
 #include <reliefnt/net.h>
+#include <reliefnt/net_namespace.h>
 #include <reliefnt/input.h>
 #include <reliefnt/export.h>
 #include <reliefnt/kthread.h>
@@ -22,7 +23,12 @@
  * Poll-only NICs and IPv6 discovery need this heartbeat without syscalls.
  */
 static void network_work(struct kernel_work *work,void *context)
-{ (void)context;net_tcp_maintenance();(void)kernel_queue_delayed_work(work,1); }
+{
+    (void)context;
+    net_namespace_reap();
+    net_tcp_maintenance();
+    (void)kernel_queue_delayed_work(work, 1);
+}
 /** @brief Service coalesced USB hosts, retrying busy manager admission later.
  * @param work Permanent USB work. @param context Unused NULL.
  */
@@ -62,14 +68,15 @@ static void audio_work(struct kernel_work *work,void *context)
  * A full NIC slice coalesces a successor; all callbacks use netdev owner pins.
  */
 static void network_rx_work(struct kernel_work *work,void *context)
-{ (void)work;(void)context;net_poll_rx_budget(32); }
-/** @brief Service aged metadata groups even when there are no later writers.
+{ (void)work;(void)context;net_poll_rx_budget(64); }
+/** @brief Service dirty mapped pages and aged native metadata.
  * @param work Permanent storage work. @param context Unused NULL.
  */
 static void storage_work(struct kernel_work *work,void *context)
 {
-    (void)context;storage_writeback_expired(time_ticks());
-    (void)kernel_queue_delayed_work(work,RELIEFNT_TICK_HZ);
+    (void)context;
+    bool wrote = storage_writeback_expired(time_ticks());
+    (void)kernel_queue_delayed_work(work, wrote ? 1 : RELIEFNT_TICK_HZ);
 }
 static struct kernel_work storage=KERNEL_WORK_INIT(storage_work,NULL);
 static struct kernel_work network=KERNEL_WORK_INIT(network_work,NULL);
@@ -94,6 +101,7 @@ void kernel_deferred_start(void)
 void kernel_deferred_run(void)
 {
     input_process_pending();
+    cgroup2_kick();
     struct task *caller=sched_current_task();
     if(caller && caller->kind==TASK_KIND_USER)(void)kthread_dispatch_user(1);
     else (void)kthread_dispatch(1);

@@ -3,8 +3,55 @@
 #include "procfs_directories_test.c"
 #undef main
 #include "../../kernel/syscall/internal.h"
+#include <reliefnt/pid_namespace.h>
 
 static char output[32768], sliced[32768];
+
+static void mounted_pid_namespace(void)
+{
+    struct pid_namespace *pid_ns = NULL;
+    assert(!pid_namespace_create(NULL, NULL, &pid_ns));
+    current.pid_ns = pid_ns;
+    current.pid_ns_for_children = pid_ns;
+    current.pid_map_count = 1;
+    current.pid_numbers[0] = (struct task_pid_number){
+        .namespace = pid_ns, .tid = 1, .tgid = 1};
+    extra_tasks[0] = (struct task){.pid = 100, .tgid = 100, .name = "nested",
+        .pid_map_count = 1,
+        .pid_numbers = {{.namespace = pid_ns, .tid = 2, .tgid = 2}}};
+    visible_tasks = 2;
+
+    struct vfs_mount *mount = NULL;
+    struct vfs_namespace ns = {0};
+    struct vfs_path root = {0}, path = {0};
+    struct vfs_open_file *file = NULL;
+    assert(!proc_create_vfs_mount(&mount));
+    assert(!vfs_namespace_init(&ns, mount));
+    vfs_mount_put(mount);
+    current.pid_ns = NULL;
+    assert(!vfs_namespace_root(&ns, &root));
+    assert(!vfs_path_lookup(&ns, &root, &root, "2/status", 0, &path));
+    assert(!vfs_file_open(&path, 0, &file));
+    uint32_t bytes = 0;
+    assert(!vfs_file_read(file, 0, output, sizeof(output) - 1, &bytes));
+    output[bytes] = 0;
+    assert(strstr(output, "Pid:\t2\n") && strstr(output, "NSpid:\t2\n"));
+    vfs_file_close(file);
+    vfs_path_put(&path);
+    assert(vfs_path_lookup(&ns, &root, &root, "100/status", 0, &path) == -ENOENT);
+    vfs_path_put(&root);
+    assert(!vfs_namespace_destroy(&ns));
+
+    current.pid_ns = NULL;
+    current.pid_ns_for_children = NULL;
+    current.pid_map_count = 0;
+    current.pid_numbers[0] = (struct task_pid_number){0};
+    sched_task_identity_detach(&extra_tasks[0]);
+    extra_tasks[0] = (struct task){0};
+    visible_tasks = 1;
+    assert(pid_ns->references == 1);
+    pid_namespace_put(pid_ns);
+}
 
 static size_t read_all(const char *path)
 {
@@ -185,14 +232,16 @@ static void memory_views(void)
     fixture_pte_count = 4;
     fixture_cached_phys = 0x1000;
     read_all("/proc/self/maps");
-    const char *text = strstr(output, "0000000000400000-0000000000402000 r-xp");
-    const char *data = strstr(output, "0000000000402000-0000000000404000 rw-p");
-    const char *stack = strstr(output, "0000000000409000-000000000040a000 rw-p");
-    assert(text && data > text && stack > data && strstr(stack, "[stack]"));
-    assert(strstr(text, "123456789 00:00 0"));
+    const char *text = strstr(output, "00400000-00402000 r-xp 123456789 00:00 0 \n");
+    const char *data = strstr(output, "00402000-00404000 rw-p 00000000 00:00 0 \n");
+    const char *stack = strstr(output, "00409000-0040a000 rw-p");
+    assert(text && data && stack && data > text && stack > data);
+    assert(strstr(stack, "[stack]\n") == stack + 73);
     read_all("/proc/self/statm");
     assert(!strcmp(output, "5 3 2 2 0 3 0\n"));
     read_all("/proc/self/smaps_rollup");
+    assert(strstr(output, "00400000-0040a000 ---p") == output);
+    assert(strstr(output, "[rollup]\n") == output + 73);
     assert(strstr(output, "Rss: 12 kB\n") && strstr(output, "Pss: 10 kB\n"));
     assert(strstr(output, "Shared_Dirty: 4 kB\n") && strstr(output, "Private_Dirty: 4 kB\n"));
     assert(strstr(output, "Anonymous: 8 kB\n") && strstr(output, "Referenced: 12 kB\n"));
@@ -278,12 +327,13 @@ static void fd_details(void)
     read_all("/proc/self/fdinfo/4");
     assert(strstr(output, "pos:\t123\n") && strstr(output, "flags:\t02002\n"));
     struct task_timerfd timer = {
-        .clockid = 1, .expiry_tick = 120, .interval_ticks = 10, .expirations = 2};
+        .clockid = 1, .deadline_clock = 1, .expiry_ns = 99900000000ULL,
+        .interval_ns = 100000000, .expirations = 2};
     f->flags = TASK_FILE_FLAG_TIMERFD;
     f->aux = (uintptr_t)&timer;
     read_all("/proc/self/fdinfo/3");
-    assert(strstr(output, "ticks: 3\n") && strstr(output, "it_value: (0, 70000000)\n"));
-    assert(timer.expirations == 2 && timer.expiry_tick == 120);
+    assert(strstr(output, "ticks: 3\n") && strstr(output, "it_value: (0, 0)\n"));
+    assert(timer.expirations == 2 && timer.expiry_ns == 99900000000ULL);
     f->socket_ino = (1ULL << 60) | 123;
     f->flags = TASK_FILE_FLAG_SOCKET;
     f->aux = 123;
@@ -357,6 +407,7 @@ static void long_snapshots(void)
 
 int main(void)
 {
+    mounted_pid_namespace();
     namespace_status();
     thread_paths();
     thread_directory_links();
@@ -380,6 +431,11 @@ int main(void)
     assert(!strcmp(output, "2\t0\t18446744073709551615\n"));
     read_all("/proc/self/limits");
     assert(strstr(output, "Max open files"));
+    assert(strstr(output, "Max cpu time") && strstr(output, "Max nice priority"));
+    unsigned limit_lines = 0;
+    for (const char *cursor = output; *cursor; ++cursor)
+        if (*cursor == '\n') ++limit_lines;
+    assert(limit_lines == LINUX_RLIM_NLIMITS + 1);
     const char *realtime = strstr(output, "Max realtime priority");
     unsigned long long realtime_soft, realtime_hard;
     assert(realtime && sscanf(realtime, "Max realtime priority %llu %llu",

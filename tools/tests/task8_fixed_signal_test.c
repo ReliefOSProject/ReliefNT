@@ -13,6 +13,12 @@
 #include "../../kernel/syscall/process/process.c"
 #include "../../kernel/syscall/event/timerfd.c"
 
+uint64_t time_realtime_snapshot(struct linux_timespec *value)
+{ time_clock_get(LINUX_CLOCK_REALTIME, value); return 0; }
+void kernel_poll_readiness_notify(void) { assert(0); }
+struct task_pty_fd *task_pty_for_io(struct task *task, int fd)
+{ (void)task; (void)fd; assert(0); return NULL; }
+
 void task_regular_io_stage_cancel(struct task *task) { assert(task==&target); }
 void task_socket_stage_cancel(struct task *task) { assert(task==&target); }
 
@@ -32,7 +38,7 @@ int main(int argc,char **argv)
     target.limits.sigpending.rlim_cur=8;target.limits.core=(struct linux_rlimit64){2,10};
     target.signal_actions[2]=(struct kernel_signal_action){.handler=0x410000,
         .restorer=0x420000,.flags=LINUX_SA_SIGINFO};
-    struct task_timerfd timer={.expiry_tick=150};
+    struct task_timerfd timer={.expiry_ns=1500000000ULL};
     struct task_file timerfile={.used=1,.references=2,.flags=TASK_FILE_FLAG_TIMERFD,.aux=(uintptr_t)&timer};
     uint64_t input=(uintptr_t)user+64,old=(uintptr_t)user+128;
     struct trap_frame call={0};
@@ -53,14 +59,14 @@ int main(int argc,char **argv)
         call.rax==LINUX_SYS_PRLIMIT64 ? process_resource_limit(call.rax,0,LINUX_RLIMIT_CORE,input,old) :
         syscall_timerfd_settime(3,0,input,old);
     assert(rc==KERNEL_SYSCALL_SWAP_CONTENDED && target.lookup_scope.armed && signal_allocations);
-    assert(!target.blocked_signals && target.limits.core.rlim_cur==2 && timer.expiry_tick==150);
+    assert(!target.blocked_signals && target.limits.core.rlim_cur==2 && timer.expiry_ns==1500000000ULL);
     target.restart_syscall=call.rax+1;signal_inet_blocked=0;
     assert(!kernel_signal_queue_task(&target,2));
     struct trap_frame frame={.rsp=STACK_ADDRESS+4896,.rip=0x430000,.cs=0x23};
     assert(kernel_signal_deliver_pending_outer(&target,&frame)==1);
     assert(!target.lookup_scope.armed && !target.syscall_file && !signal_allocations);
     assert(!target.blocked_signals || target.blocked_signals==(1ULL<<1));
-    assert(target.limits.core.rlim_cur==2 && timer.expiry_tick==150 && timerfile.references==1+(call.rax!=LINUX_SYS_TIMERFD_SETTIME));
+    assert(target.limits.core.rlim_cur==2 && timer.expiry_ns==1500000000ULL && timerfile.references==1+(call.rax!=LINUX_SYS_TIMERFD_SETTIME));
     task_release_syscall_file(&target);assert(!signal_allocations);
     munmap(user,sizeof(target_pages));
     puts("PASS actual caught signal and descriptor cleanup retire fixed input once without committing");return 0;

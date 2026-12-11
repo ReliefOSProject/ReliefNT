@@ -142,6 +142,8 @@ void futex_task_exit(struct task *task)
 { assert(task && !task->futex_state && !task->futex_next && !task->futex_waitv_count); }
 void kernel_signal_detach_process(struct task *task)
 { assert(task && !task->shared_process_pending && !task->shared_process_signal_queue); }
+void kernel_signal_timer_release(struct kernel_sigqueue_entry *entry, bool discard)
+{ (void)entry; (void)discard; abort(); }
 int task_sysv_sem_clone(struct task *parent, struct task *child, uint64_t flags)
 {
     assert(empty_clone_boundary && parent && child && !parent->sysv_undo && !child->sysv_undo);
@@ -313,7 +315,7 @@ static void check_shm_namespace_permissions(struct task *parent)
     assert(!ctl(id, SHM_LOCK, NULL));
     struct shmid64_ds output, input, before;
     const int commands[] = {IPC_STAT, SHM_STAT, SHM_STAT_ANY};
-    int slot = id & (SYSV_SHM_SLOTS - 1);
+    int slot = id & IPC_ID_MASK;
     for (unsigned i = 0; i < 3; ++i) {
         assert(ctl(i ? slot : id, commands[i], &output) == (i ? id : 0));
         assert(output.shm_perm.uid == 0 && output.shm_perm.cuid == 0);
@@ -358,7 +360,7 @@ static void check_shm_namespace_permissions(struct task *parent)
     id = get(IPC_PRIVATE, 4096, 0600);
     assert(id >= 0);
     parent->user_ns = ns;
-    assert(ctl(id & (SYSV_SHM_SLOTS - 1), SHM_STAT_ANY, &output) == id);
+    assert(ctl(id & IPC_ID_MASK, SHM_STAT_ANY, &output) == id);
     assert(output.shm_perm.uid == 65534 && output.shm_perm.cuid == 65534);
     assert(output.shm_perm.gid == 65534 && output.shm_perm.cgid == 65534);
     assert(!ctl(id, IPC_RMID, NULL));
@@ -421,10 +423,8 @@ int main(void)
     assert(get(IPC_PRIVATE, 4096, 0600) == -LINUX_ENOMEM);
     shm_fail_heap = 1;
     assert(get(IPC_PRIVATE, 4096, 0600) == -LINUX_ENOMEM);
-    shm_fail_heap = -1; shm_fail_page = 1;
-    assert(get(IPC_PRIVATE, 8192, 0600) == -LINUX_ENOMEM);
-    shm_fail_page = -1;
-    assert(live_pages() == empty && !shm_heap_live && !sysv_shm_used);
+    shm_fail_heap = -1;
+    assert(live_pages() == empty && !shm_heap_live && !initial_shared_memory.ids.count);
     int id = (int)get(0x1123, 3 * 4096 - 1, IPC_CREAT | 0600);
     assert(id >= 0 && get(0x1123, 0, 0) == id);
     assert(get(0x1123, 20000, IPC_CREAT | IPC_EXCL) == -LINUX_EEXIST);
@@ -440,6 +440,13 @@ int main(void)
     shm_fail_heap = -1;
     long base = attach(id, 0, 0);
     assert(base > 0 && !ctl(id, IPC_STAT, &stat) && stat.shm_nattch == 1);
+    struct shm_info initial_info;
+    assert(ctl(0, SHM_INFO, &initial_info) >= 0 && !initial_info.shm_rss && initial_info.shm_tot == 3);
+    assert(!address_space_user_page_phys(sched_task_as(parent), base));
+    shm_fail_page = 0;
+    assert(!syscall_handle_task_page_fault(parent, base, 6));
+    shm_fail_page = -1;
+    assert(syscall_handle_task_page_fault(parent, base, 6));
     uint64_t backing = address_space_user_page_phys(sched_task_as(parent), base);
     assert(backing && address_space_user_page_writable(sched_task_as(parent), base));
     for (unsigned i = 0; i < 4096; ++i) assert(!((uint8_t *)mm_phys_to_virt(backing))[i]);
@@ -548,6 +555,7 @@ int main(void)
     assert(!detach(readonly));
     assert(!syscall_mm_mprotect(base + 4096, 4096, LINUX_PROT_NONE));
     assert(!ctl(id, IPC_STAT, &stat) && stat.shm_nattch == 3);
+    assert(syscall_handle_task_page_fault(parent, base + 8192, 6));
     uint64_t right_backing = address_space_user_page_phys(sched_task_as(parent), base + 8192);
     assert(right_backing && right_backing != backing);
     *(uint8_t *)mm_phys_to_virt(right_backing) = 0x85;
@@ -581,7 +589,7 @@ int main(void)
     assert(*(uint8_t *)mm_phys_to_virt(
         address_space_user_page_phys(sched_task_as(parent), removed)) == 0x2a);
     assert(!detach(removed) && !detach(base));
-    assert(ctl(id, IPC_STAT, &stat) == -LINUX_EINVAL && !sysv_shm_used && !shm_heap_live);
+    assert(ctl(id, IPC_STAT, &stat) == -LINUX_EINVAL && !initial_shared_memory.ids.count && !shm_heap_live);
     assert(detach(base) == -LINUX_EINVAL);
     assert(!ctl(0, IPC_INFO, &(struct shminfo64){0}));
     struct shm_info info;
@@ -590,7 +598,7 @@ int main(void)
     base = attach(id, 0, 0);
     assert(base > 0 && !ctl(id, IPC_RMID, NULL));
     assert(attach(id, base, SHM_REMAP) == base);
-    assert(!detach(base) && !sysv_shm_used && !shm_heap_live);
+    assert(!detach(base) && !initial_shared_memory.ids.count && !shm_heap_live);
     id = (int)get(IPC_PRIVATE, 12288, 0600);
     base = attach(id, 0, 0);
     int replacement = (int)get(IPC_PRIVATE, 4096, 0600);
@@ -615,6 +623,7 @@ int main(void)
     id = (int)get(IPC_PRIVATE, 4096, 0600);
     base = attach(id, crossing, 0);
     assert(base == (long)crossing);
+    assert(syscall_handle_task_page_fault(parent, base, 6));
     backing = address_space_user_page_phys(sched_task_as(parent), base);
     *(uint8_t *)mm_phys_to_virt(backing) = 0x77;
     replacement = (int)get(IPC_PRIVATE, 8192, 0600);
@@ -637,9 +646,9 @@ int main(void)
     parent->limits.memlock.rlim_cur = 65536;
     id = (int)get(0x5566, 8192, IPC_CREAT | 0640 | SHM_NORESERVE);
     assert(id >= 0 && !ctl(id, IPC_STAT, &stat));
-    int slot = id & (SYSV_SHM_SLOTS - 1);
+    int slot = id & IPC_ID_MASK;
     assert(ctl(slot, SHM_STAT, &stat) == id && ctl(slot, SHM_STAT_ANY, &stat) == id);
-    parent->euid = 2000; parent->egid = 200;
+    parent->euid = 2000; parent->egid = parent->fsgid = 200;
     assert(get(0x5566, 0, 0400) == -LINUX_EACCES);
     assert(attach(id, 0, SHM_RDONLY) == -LINUX_EACCES);
     assert(ctl(id, IPC_STAT, &stat) == -LINUX_EACCES);
@@ -659,7 +668,7 @@ int main(void)
     parent->cap_effective = 1ULL << CAP_SYS_ADMIN;
     stat.shm_perm.mode = 0700;
     assert(!ctl(id, IPC_SET, &stat));
-    parent->cap_effective = 0; parent->euid = 1000; parent->egid = 100;
+    parent->cap_effective = 0; parent->euid = 1000; parent->egid = parent->fsgid = 100;
     base = attach(id, 0, SHM_RDONLY | SHM_EXEC);
     assert(base > 0 && !address_space_user_page_writable(sched_task_as(parent), base));
     assert(!detach(base));
@@ -709,7 +718,7 @@ int main(void)
     bool reused = false;
     for (unsigned i = 0; i < SYSV_SHM_SLOTS; ++i) {
         replacement = (int)get(IPC_PRIVATE, 4096, 0600);
-        if ((replacement & (SYSV_SHM_SLOTS - 1)) == (id & (SYSV_SHM_SLOTS - 1))) {
+        if ((replacement & IPC_ID_MASK) == (id & IPC_ID_MASK)) {
             assert(replacement != id);
             assert(ctl(id, IPC_STAT, &stat) == -LINUX_EINVAL);
             assert(attach(id, 0, 0) == -LINUX_EINVAL);
@@ -717,7 +726,7 @@ int main(void)
         }
         assert(!ctl(replacement, IPC_RMID, NULL));
     }
-    assert(reused && !sysv_shm_used && !sysv_shm_pages && !shm_heap_live);
+    assert(reused && !initial_shared_memory.ids.count && !initial_shared_memory.pages && !shm_heap_live);
     id = (int)get(IPC_PRIVATE, 8192, 0600);
     crossing = RELIEFNT_USER_BASE + 16 * (2ULL * 1024ULL * 1024ULL) - 4096;
     before_tables = live_pages();
@@ -742,6 +751,7 @@ int main(void)
     id = (int)get(IPC_PRIVATE, 4096, 0600);
     base = attach(id, 0, 0);
     assert(base > 0 && !ctl(id, IPC_RMID, NULL));
+    assert(syscall_handle_task_page_fault(parent, base, 6));
     /* Real CLONE_VM promotion retains the initial stack, even when a peer
      * receives a different supplied thread stack. */
     uint64_t stack_top = RELIEFNT_USER_TOP - 4096;

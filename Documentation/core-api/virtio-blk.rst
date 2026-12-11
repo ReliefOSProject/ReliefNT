@@ -41,7 +41,8 @@ PCI capability 的过渡设备 ``1af4:1001``。两者均需协商 ``VIRTIO_F_VER
 内存写入。
 
 当前不提供在线扩容、热插拔、多队列、packed ring、discard/TRIM、
-write-zeroes、分区格式化器的 4Kn 支持或 VirtIO-Block swap。
+write-zeroes 或分区格式化器的 4Kn 支持。具备可写能力并声明 write-through
+或 flush 语义的设备可作为 swap 后端，其同步请求仍使用有界轮询和复位协议。
 块设备几何变化时，旧实例停止 I/O，不把变化后的容量作为原设备继续使用。
 
 验证与参考

@@ -927,7 +927,8 @@ static int nvme_register_namespace(struct nvme_controller *controller,uint32_t n
     struct nvme_namespace *ns=kernel_malloc(sizeof(*ns));if(!ns)return -12;
     *ns=(struct nvme_namespace){.controller=controller,.nsid=nsid,.registration={
         .info={.device=block_device_allocate_number(false),.blocks=sectors,.block_size=512,
-            .max_blocks=controller->max_sectors,.transport=STORAGE_TRANSPORT_NVME,
+            .max_blocks=controller->max_sectors,.flags=BLOCK_DEVICE_SWAP_SAFE,
+            .transport=STORAGE_TRANSPORT_NVME,
             .bus=controller->bus,.slot=controller->slot,.function=controller->function,
             .port=nsid<256 ? nsid : 255,.controller=controller->controller_index,.namespace_id=nsid},
         .operations=&nvme_operations,.context=ns,.owner=THIS_MODULE}};

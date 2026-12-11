@@ -40,6 +40,7 @@
 #define RELIEFOS_DEV_FB0 "/dev/fb0"
 #define RELIEFOS_DEV_INPUT_EVENT0 "/dev/input/event0"
 #define RELIEFOS_DEV_INPUT_EVENT1 "/dev/input/event1"
+#define RELIEFOS_DEV_INPUT_EVENT2 "/dev/input/event2"
 /* Query uint64 display invalidation generation on a fixed VT descriptor. */
 #define RELIEFOS_VT_GETGENERATION 0x800856f0UL
 

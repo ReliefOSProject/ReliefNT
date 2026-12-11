@@ -8,6 +8,8 @@
 #include <reliefnt/vdso_data.h>
 #include "../../kernel/time/time.c"
 
+void kernel_poll_readiness_notify(void) { }
+
 static unsigned held;
 /** @brief Keep CPU-clock dispatch independent of the timekeeper fixture. */
 int sched_cpu_clock_get(int32_t clock, bool resolution, struct linux_timespec *value)

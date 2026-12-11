@@ -497,11 +497,11 @@ static int ipv6_send_frame(struct net_ipv6_state *state, uint32_t ifindex,const 
     if(!link || !link->up || !net_interface_is_ready(state->net_ns, ifindex))return -LINUX_ENETDOWN;
     if(length>IPV6_LINK_MTU-40)return -LINUX_EMSGSIZE;
     uint8_t frame[14+IPV6_LINK_MTU];uint8_t *ip=frame+14;const uint8_t *flow=(const uint8_t *)&flowinfo;
-    net_memcpy(frame,mac,6);net_memcpy(frame+6,netdev_mac(ifindex),6);net_put_u16(frame+12,IPV6_ETHERTYPE);ip[0]=(uint8_t)(0x60|(flow[0]&15));
+    net_memcpy(frame,mac,6);net_memcpy(frame+6,net_interface_mac(state->net_ns, ifindex),6);net_put_u16(frame+12,IPV6_ETHERTYPE);ip[0]=(uint8_t)(0x60|(flow[0]&15));
     ip[1]=flow[1];ip[2]=flow[2];ip[3]=flow[3];net_put_u16(ip+4,(uint16_t)length);
     ip[6]=next;ip[7]=hops;net_memcpy(ip+8,source->s6_addr,16);net_memcpy(ip+24,destination->s6_addr,16);
     if(length)net_memcpy(ip+40,payload,length);
-    return netdev_send(ifindex,frame,14+40+length);
+    return net_interface_transmit(state->net_ns, ifindex, frame, 14+40+length);
 }
 /** @brief Derive an Ethernet destination from an IPv6 multicast group. @param mac Six-byte output.
  * @param address Multicast destination. */
@@ -546,7 +546,7 @@ static int ipv6_send_ns(struct net_ipv6_state *state, uint32_t ifindex,const str
     struct in6_addr dest;uint8_t mac[6],ns[32]={0};uint32_t len=24;
     if(unicast){dest=*target;net_memcpy(mac,unicast,6);}else{ipv6_solicited(&dest,target);ipv6_multicast_mac(mac,&dest);}
     ns[0]=135;net_memcpy(ns+8,target->s6_addr,16);
-    if(!ipv6_unspecified(source)){ns[24]=1;ns[25]=1;net_memcpy(ns+26,netdev_mac(ifindex),6);len=32;}
+    if(!ipv6_unspecified(source)){ns[24]=1;ns[25]=1;net_memcpy(ns+26,net_interface_mac(state->net_ns, ifindex),6);len=32;}
     net_put_u16(ns+2,net_ipv6_checksum(source,&dest,58,ns,len));
     return ipv6_send_frame(state,ifindex,mac,source,&dest,58,255,0,ns,len);
 }
@@ -558,7 +558,7 @@ static int ipv6_send_ns(struct net_ipv6_state *state, uint32_t ifindex,const str
 static int ipv6_send_rs(struct net_ipv6_state *state, uint32_t ifindex,const struct in6_addr *source)
 {
     uint8_t mac[6],rs[16]={133,0,0,0,0,0,0,0,1,1};ipv6_multicast_mac(mac,&ipv6_all_routers);
-    net_memcpy(rs+10,netdev_mac(ifindex),6);net_put_u16(rs+2,net_ipv6_checksum(source,&ipv6_all_routers,58,rs,16));
+    net_memcpy(rs+10,net_interface_mac(state->net_ns, ifindex),6);net_put_u16(rs+2,net_ipv6_checksum(source,&ipv6_all_routers,58,rs,16));
     return ipv6_send_frame(state,ifindex,mac,source,&ipv6_all_routers,58,255,0,rs,16);
 }
 /** @brief Transmit one datagram, fragmenting at the source when necessary. @param state Borrowed protocol owner under network execution ownership.
@@ -712,7 +712,7 @@ static void ipv6_send_na(struct net_ipv6_state *state, uint32_t ifindex,const st
                          const uint8_t mac[6],bool solicited)
 {
     uint8_t na[32]={136,0,0,0,0,0,0,0};na[4]=(uint8_t)(0x20|(solicited?0x40:0));
-    net_memcpy(na+8,target->s6_addr,16);na[24]=2;na[25]=1;net_memcpy(na+26,netdev_mac(ifindex),6);
+    net_memcpy(na+8,target->s6_addr,16);na[24]=2;na[25]=1;net_memcpy(na+26,net_interface_mac(state->net_ns, ifindex),6);
     net_put_u16(na+2,net_ipv6_checksum(target,destination,58,na,32));
     (void)ipv6_send_frame(state,ifindex,mac,target,destination,58,255,0,na,32);
 }
@@ -760,7 +760,7 @@ static void ipv6_auto_route(struct net_ipv6_state *state, uint32_t ifindex,const
 static void ipv6_slaac(struct net_ipv6_state *state, uint32_t ifindex,const uint8_t *prefix,uint32_t valid,uint32_t preferred)
 {
     struct in6_addr address;net_memcpy(address.s6_addr,prefix,8);
-    const uint8_t *mac=netdev_mac(ifindex);address.s6_addr[8]=mac[0]^2;address.s6_addr[9]=mac[1];address.s6_addr[10]=mac[2];
+    const uint8_t *mac=net_interface_mac(state->net_ns, ifindex);address.s6_addr[8]=mac[0]^2;address.s6_addr[9]=mac[1];address.s6_addr[10]=mac[2];
     address.s6_addr[11]=0xff;address.s6_addr[12]=0xfe;address.s6_addr[13]=mac[3];address.s6_addr[14]=mac[4];address.s6_addr[15]=mac[5];
     struct ipv6_address_slot *slot=ipv6_find_address(state,&address,ifindex);uint64_t now=time_uptime_ms();
     uint64_t valid_until=ipv6_deadline(valid),preferred_until=ipv6_deadline(preferred);
@@ -927,7 +927,7 @@ static void ipv6_icmp(struct net_ipv6_state *state, const uint8_t *ip,uint32_t i
                 if(mac || !ipv6_equal(&dst,&group))return;}
             else if(mac)ipv6_learn_neighbor(state,ifindex,&src,mac,false,true);
             struct ipv6_address_slot *slot=ipv6_find_address(state,&target,ifindex);if(!slot)return;
-            if(slot->value.flags&NET_IPV6_ADDR_TENTATIVE){if(!net_memeq(ethernet_mac,netdev_mac(ifindex),6))ipv6_dad_failed(state,slot);return;}
+            if(slot->value.flags&NET_IPV6_ADDR_TENTATIVE){if(!net_memeq(ethernet_mac,net_interface_mac(state->net_ns, ifindex),6))ipv6_dad_failed(state,slot);return;}
             if(slot->value.flags&NET_IPV6_ADDR_DADFAILED)return;
             if(ipv6_unspecified(&src)){uint8_t allmac[6];ipv6_multicast_mac(allmac,&ipv6_all_nodes);
                 ipv6_send_na(state,ifindex,&target,&ipv6_all_nodes,allmac,false);}
@@ -935,7 +935,7 @@ static void ipv6_icmp(struct net_ipv6_state *state, const uint8_t *ip,uint32_t i
         }else{
             if(ipv6_unspecified(&src) || (ipv6_multicast(&dst) && (icmp[4]&0x40)))return;
             struct ipv6_address_slot *slot=ipv6_find_address(state,&target,ifindex);
-            if(slot && slot->value.flags&NET_IPV6_ADDR_TENTATIVE){if(!net_memeq(ethernet_mac,netdev_mac(ifindex),6))ipv6_dad_failed(state,slot);return;}
+            if(slot && slot->value.flags&NET_IPV6_ADDR_TENTATIVE){if(!net_memeq(ethernet_mac,net_interface_mac(state->net_ns, ifindex),6))ipv6_dad_failed(state,slot);return;}
             if(mac && ipv6_find_neighbor(state,ifindex,&target))ipv6_learn_neighbor(state,ifindex,&target,mac,(icmp[4]&0x40)!=0,(icmp[4]&0x20)!=0);
         }
     }
@@ -1234,9 +1234,9 @@ static int ipv6_loopback_up(struct net_ipv6_state *state)
 /** @brief Build the EUI64 link-local address for one Ethernet interface.
  * @param ifindex Live Ethernet index. @return Copied permanent address with DAD.
  */
-static struct net_ipv6_address ipv6_link_local(uint32_t ifindex)
+static struct net_ipv6_address ipv6_link_local(struct net_ipv6_state *state, uint32_t ifindex)
 {
-    const uint8_t *mac = netdev_mac(ifindex);
+    const uint8_t *mac = net_interface_mac(state->net_ns, ifindex);
     struct net_ipv6_address address = {.address = {.s6_addr = {0xfe, 0x80}},
         .ifindex = ifindex, .prefix_length = 64, .flags = NET_IPV6_ADDR_PERMANENT,
         .preferred_until = IPV6_FOREVER, .valid_until = IPV6_FOREVER};
@@ -1259,7 +1259,7 @@ static void ipv6_activation_needs(struct net_ipv6_state *state, uint32_t ifindex
     if (!loopback && mode == 1) return;
     struct net_ipv6_address address = loopback ?
         (struct net_ipv6_address){.address = ipv6_loop, .prefix_length = 128} :
-        ipv6_link_local(ifindex);
+        ipv6_link_local(state, ifindex);
     if (!ipv6_find_address(state, &address.address, ifindex)) {
         ++needed[0];
         struct in6_addr group;
@@ -1300,7 +1300,7 @@ static int ipv6_activation_capacity(struct net_ipv6_state *state, const uint32_t
 static int ipv6_configure_link_local(struct net_ipv6_state *state, struct ipv6_link *link)
 {
     if (link->controls[NET_IPV6_ADDR_GEN_MODE] == 1) return 0;
-    struct net_ipv6_address address = ipv6_link_local(link->ifindex);
+    struct net_ipv6_address address = ipv6_link_local(state, link->ifindex);
     if (ipv6_find_address(state, &address.address, link->ifindex)) return 0;
     return net_ipv6_address_update(state->net_ns, &address, false);
 }
@@ -1317,7 +1317,8 @@ int net_ipv6_link_changed_on(struct net_namespace *ns, uint32_t ifindex,bool up)
     struct net_ipv6_state *state = net_ipv6_state_get(ns);
     if(!state->initialized)return 0;
     if(!net_interface_exists(state->net_ns, ifindex))return -LINUX_ENODEV;
-    bool enabled=up && (ifindex == NET_IPV6_IF_LOOPBACK || netdev_is_ready(ifindex));
+    struct net_interface *iface = net_interface_get(ns, ifindex);
+    bool enabled = up && ((iface && iface->peer) || net_interface_carrier(ns, ifindex));
     struct ipv6_link *link=ipv6_link(state,ifindex,enabled);
     if(!link)return enabled?-LINUX_ENOMEM:0;
     enabled = enabled && !link->controls[NET_IPV6_DISABLE];
@@ -1462,6 +1463,7 @@ bool net_ipv6_maintenance_pending(void)
         for (uint32_t index = net_interface_next(state->net_ns, 0); index;
              index = net_interface_next(state->net_ns, index)) {
             struct net_interface *iface = net_interface_get(state->net_ns, index);
+            if (iface && iface->peer && iface->up) return true;
             if (iface && iface->config.local_ip && iface->ipv4_address.valid_until &&
                 iface->ipv4_address.valid_until != UINT64_MAX) return true;
         }
@@ -1488,10 +1490,14 @@ static void ipv6_loop_deliver(struct net_ipv6_state *state, struct ipv6_pending 
 static bool ipv6_poll_state(struct net_ipv6_state *state)
 {
     if(!state->initialized)return false;
-    for(uint32_t i=state->net_ns?0:netdev_next(0);i;i=netdev_next(i)){
-        struct ipv6_link *link=ipv6_link(state,i,false);
-        bool up=net_interface_is_ready(state->net_ns, i) && !ipv6_control(state,i,NET_IPV6_DISABLE);
-        if((link && link->up)!=up)(void)net_ipv6_link_changed_on(state->net_ns, i,up);
+    struct net_namespace *ns = state->net_ns;
+    for (uint32_t index = net_interface_next(ns, NET_IF_LOOPBACK); index;
+         index = net_interface_next(ns, index)) {
+        struct net_interface *iface = net_interface_get(ns, index);
+        struct ipv6_link *link = ipv6_link(state, index, false);
+        bool up = net_interface_is_up(ns, index) && ((iface && iface->peer) || net_interface_carrier(ns, index)) &&
+            !ipv6_control(state, index, NET_IPV6_DISABLE);
+        if ((link && link->up) != up) (void)net_ipv6_link_changed_on(ns, index, up);
     }
     uint64_t now=time_uptime_ms();
     bool delivered = false;

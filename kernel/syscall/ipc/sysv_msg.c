@@ -1,4 +1,4 @@
-/* Native Linux v6.12 ipc/msg.c and ipc/util.c; one system IPC namespace. */
+/* Native Linux v6.12 ipc/msg.c and ipc/util.c. */
 #include <reliefnt/syscall_internal.h>
 #include <reliefnt/syscall.h>
 #include <reliefnt/futex.h>
@@ -13,8 +13,7 @@
 #include <linux/capability.h>
 #include <linux/errno.h>
 #include "sysv_permissions.h"
-
-#define MSG_ID_SLOTS 32768u
+#include "sysv_ids.h"
 
 struct sysv_message {
     struct sysv_message *previous, *next;
@@ -33,10 +32,12 @@ struct sysv_msg_queue {
 };
 
 /* All mutations and task cancellation use the existing kernel execution lock. */
-static struct sysv_msg_queue *msg_ids[MSG_ID_SLOTS];
-static uint32_t msg_queue_count, msg_cursor, msg_sequence;
-static int32_t msg_last_index = -1;
-static uint64_t msg_total_bytes, msg_total_headers;
+static struct sysv_msg_state initial_messages;
+
+static struct sysv_msg_state *msg_state(const struct task *task)
+{
+    return task->ipc_ns ? task->ipc_ns->messages : &initial_messages;
+}
 
 /** @brief Read the wall clock used by SysV status timestamps. */
 static int64_t msg_now(void)
@@ -98,7 +99,7 @@ static bool msg_in_group(const struct task *task, uint32_t group)
 }
 
 /** @brief Check ipcperms owner/creator, group and CAP_IPC_OWNER access.
- * The CAP_IPC_OWNER override is checked in the initial user namespace.
+ * The override is checked in the user namespace that owns the queue's IPC namespace.
  */
 static bool msg_permitted(struct task *task, struct sysv_msg_queue *queue, uint32_t requested)
 {
@@ -107,14 +108,16 @@ static bool msg_permitted(struct task *task, struct sysv_msg_queue *queue, uint3
     requested = (requested | (requested >> 3) | (requested >> 6)) & 7;
     if (task->euid == p->uid || task->euid == p->cuid) granted >>= 6;
     else if (msg_in_group(task, p->gid) || msg_in_group(task, p->cgid)) granted >>= 3;
-    return !(requested & ~granted) || (task_initial_capabilities(task) & (1ULL << CAP_IPC_OWNER));
+    return !(requested & ~granted) ||
+        task_ns_capable(task, ipc_namespace_owner(task->ipc_ns), CAP_IPC_OWNER);
 }
 
 /** @brief Resolve an IPC ID with optional sequence validation for STAT index commands. */
-static struct sysv_msg_queue *msg_find(int32_t id, bool check_sequence)
+static struct sysv_msg_queue *msg_find(const struct sysv_msg_state *state, int32_t id,
+                                      bool check_sequence)
 {
-    if (id < 0) return NULL;
-    struct sysv_msg_queue *q = msg_ids[(uint32_t)id & (MSG_ID_SLOTS - 1)];
+    if (id < 0 || (!check_sequence && (uint32_t)id >= IPC_ID_SLOTS)) return NULL;
+    struct sysv_msg_queue *q = ipc_id_get(&state->ids, (uint32_t)id & IPC_ID_MASK);
     return q && (!check_sequence || q->id == id) ? q : NULL;
 }
 
@@ -214,32 +217,30 @@ static void msg_begin_wait(struct task *task, struct sysv_msg_queue *q, uint32_t
 /** @brief Create or look up a keyed queue using Linux's default ID cycling policy. */
 static int64_t msg_get(struct task *task, int32_t key, uint32_t flags)
 {
+    struct sysv_msg_state *state = msg_state(task);
     if (key) {
-        for (uint32_t i = 0; i < MSG_ID_SLOTS; ++i) {
-            struct sysv_msg_queue *q = msg_ids[i];
-            if (!q || q->stat.msg_perm.key != key) continue;
+        uint32_t cursor = 0;
+        struct sysv_msg_queue *q;
+        while ((q = ipc_id_next(&state->ids, &cursor))) {
+            if (q->stat.msg_perm.key != key) continue;
             if ((flags & (LINUX_IPC_CREAT | LINUX_IPC_EXCL)) ==
                 (LINUX_IPC_CREAT | LINUX_IPC_EXCL)) return -LINUX_EEXIST;
             return msg_permitted(task, q, flags) ? q->id : -LINUX_EACCES;
         }
         if (!(flags & LINUX_IPC_CREAT)) return -LINUX_ENOENT;
     }
+    if (state->ids.count >= LINUX_MSGMNI) return -LINUX_ENOSPC;
     struct sysv_msg_queue *q = kernel_malloc(sizeof(*q));
     if (!q) return -LINUX_ENOMEM;
-    if (msg_queue_count >= LINUX_MSGMNI) { kernel_free(q); return -LINUX_ENOSPC; }
-    uint32_t maximum = msg_queue_count * 3 / 2;
-    if (maximum < 64) maximum = 64;
-    if (maximum > MSG_ID_SLOTS) maximum = MSG_ID_SLOTS;
-    uint32_t index = msg_cursor < maximum ? msg_cursor : 0;
-    while (msg_ids[index]) if (++index == maximum) index = 0;
-    msg_cursor = index + 1;
-    if ((int32_t)index <= msg_last_index && ++msg_sequence >= (INT32_MAX >> 15)) msg_sequence = 0;
-    msg_last_index = (int32_t)index;
-    *q = (struct sysv_msg_queue){.id = (int32_t)((msg_sequence << 15) | index), .references = 1};
+    int32_t id = ipc_id_add(&state->ids, q);
+    if (id < 0) {
+        kernel_free(q);
+        return id;
+    }
+    *q = (struct sysv_msg_queue){.id = id, .references = 1};
     q->stat.msg_perm = (struct linux_ipc64_perm){.key = key, .uid = task->euid, .cuid = task->euid,
-        .gid = task->egid, .cgid = task->egid, .mode = flags & 0777, .seq = msg_sequence};
+        .gid = task->egid, .cgid = task->egid, .mode = flags & 0777, .seq = state->ids.sequence};
     q->stat.msg_ctime = msg_now(); q->stat.msg_qbytes = LINUX_MSGMNB;
-    msg_ids[index] = q; ++msg_queue_count;
     return q->id;
 }
 
@@ -289,6 +290,7 @@ static struct sysv_message *msg_load(uint64_t address, uint64_t size, int *error
 /** @brief Send, block with captured input, or return the real nonblocking EAGAIN. */
 static int64_t msg_send(struct task *task, int32_t id, uint64_t buffer, uint64_t size, uint32_t flags)
 {
+    struct sysv_msg_state *state = msg_state(task);
     struct task_sysv_msg_state *w = &task->sysv_msg;
     struct sysv_msg_queue *q;
     struct sysv_message *m;
@@ -306,7 +308,7 @@ static int64_t msg_send(struct task *task, int32_t id, uint64_t buffer, uint64_t
         m = msg_load(buffer + 8, size, &error);
         if (!m) return error;
         m->type = type;
-        q = msg_find(id, true);
+        q = msg_find(state, id, true);
         if (!q) { kernel_free(m); return -LINUX_EINVAL; }
     }
     if (!msg_permitted(task, q, 0222)) error = -LINUX_EACCES;
@@ -325,7 +327,8 @@ static int64_t msg_send(struct task *task, int32_t id, uint64_t buffer, uint64_t
             else q->first = m;
             q->last = m;
             q->stat.msg_cbytes += size; ++q->stat.msg_qnum;
-            msg_total_bytes += size; ++msg_total_headers;
+            state->bytes += size;
+            ++state->messages;
         }
     } else kernel_free(m);
     w->message = NULL;
@@ -347,6 +350,7 @@ static int64_t msg_fill(struct task *task, struct sysv_message *m, uint64_t buff
 static int64_t msg_receive(struct task *task, int32_t id, uint64_t buffer, uint64_t size,
                             int64_t type, uint32_t flags)
 {
+    struct sysv_msg_state *state = msg_state(task);
     struct task_sysv_msg_state *w = &task->sysv_msg;
     struct sysv_msg_queue *q;
     struct sysv_message *copy = NULL, *found = NULL;
@@ -375,7 +379,7 @@ static int64_t msg_receive(struct task *task, int32_t id, uint64_t buffer, uint6
             copy = msg_load(buffer, size < LINUX_MSGMAX ? size : LINUX_MSGMAX, &error);
             if (!copy) return error;
         }
-        q = msg_find(id, true);
+        q = msg_find(state, id, true);
         if (!q) { if (copy) kernel_free(copy); return -LINUX_EINVAL; }
     }
     if (!msg_permitted(task, q, 0444)) error = -LINUX_EACCES;
@@ -411,7 +415,8 @@ static int64_t msg_receive(struct task *task, int32_t id, uint64_t buffer, uint6
                     if (found->next) found->next->previous = found->previous;
                     else q->last = found->previous;
                     --q->stat.msg_qnum; q->stat.msg_cbytes -= found->size;
-                    --msg_total_headers; msg_total_bytes -= found->size;
+                    --state->messages;
+                    state->bytes -= found->size;
                     q->stat.msg_lrpid = sched_task_tgid(task); q->stat.msg_rtime = msg_now();
                     msg_wake_senders(q);
                 }
@@ -428,11 +433,10 @@ static int64_t msg_receive(struct task *task, int32_t id, uint64_t buffer, uint6
 }
 
 /** @brief Delete an ID and wake its waiters, retaining objects already handed to receivers. */
-static void msg_remove(struct sysv_msg_queue *q)
+static void msg_remove(struct sysv_msg_state *state, struct sysv_msg_queue *q)
 {
     q->removed = true;
-    msg_ids[(uint32_t)q->id & (MSG_ID_SLOTS - 1)] = NULL;
-    --msg_queue_count;
+    ipc_id_remove(&state->ids, (uint32_t)q->id & IPC_ID_MASK);
     while (q->senders || q->receivers) {
         struct task_sysv_msg_state *w = q->senders ? q->senders : q->receivers;
         msg_unlink_wait(w); w->completed = true; w->result = -LINUX_EIDRM;
@@ -441,13 +445,21 @@ static void msg_remove(struct sysv_msg_queue *q)
     while (q->first) {
         struct sysv_message *m = q->first; q->first = m->next; kernel_free(m);
     }
-    msg_total_bytes -= q->stat.msg_cbytes; msg_total_headers -= q->stat.msg_qnum;
+    state->bytes -= q->stat.msg_cbytes;
+    state->messages -= q->stat.msg_qnum;
     q->last = NULL; q->stat.msg_cbytes = q->stat.msg_qnum = 0;
     msg_put_queue(q);
 }
 
+void sysv_msg_namespace_clear(struct sysv_msg_state *state)
+{
+    uint32_t cursor = 0;
+    struct sysv_msg_queue *q;
+    while ((q = ipc_id_next(&state->ids, &cursor))) msg_remove(state, q);
+}
+
 /** @brief Implement native msgctl with namespace-local identity input/output.
- * The global queue's owner and capacity overrides use initial user namespace capabilities.
+ * The ownership override uses the IPC namespace owner.
  * @param task Execution-owned caller credentials and output address space.
  * @param id Native ID or MSG_STAT slot. @param command Native command.
  * @param buffer User control structure, ignored for IPC_RMID.
@@ -455,17 +467,18 @@ static void msg_remove(struct sysv_msg_queue *q)
  */
 static int64_t msg_control(struct task *task, int32_t id, int32_t command, uint64_t buffer)
 {
+    struct sysv_msg_state *state = msg_state(task);
     if (id < 0 || command < 0) return -LINUX_EINVAL;
     if (command == LINUX_IPC_INFO || command == LINUX_MSG_INFO) {
         struct linux_msginfo info = {.msgpool = LINUX_MSGMNI * LINUX_MSGMNB / 1024,
             .msgmap = LINUX_MSGMNB, .msgmax = LINUX_MSGMAX, .msgmnb = LINUX_MSGMNB,
             .msgmni = LINUX_MSGMNI, .msgssz = 16, .msgtql = LINUX_MSGMNB, .msgseg = 65535};
         if (command == LINUX_MSG_INFO) {
-            info.msgpool = msg_queue_count; info.msgmap = (int32_t)msg_total_headers;
-            info.msgtql = (int32_t)msg_total_bytes;
+            info.msgpool = state->ids.count;
+            info.msgmap = (int32_t)state->messages;
+            info.msgtql = (int32_t)state->bytes;
         }
-        int32_t maximum = MSG_ID_SLOTS - 1;
-        while (maximum > 0 && !msg_ids[maximum]) --maximum;
+        int32_t maximum = ipc_id_max(&state->ids);
 #ifdef CONFIG_SWAP
         int prep = msg_prepare_output(task, buffer, sizeof(info));
         if (prep) return prep;
@@ -480,7 +493,8 @@ static int64_t msg_control(struct task *task, int32_t id, int32_t command, uint6
         int error = msg_copy_in(&input, buffer, sizeof(input));
         if (error) return error;
     }
-    struct sysv_msg_queue *q = msg_find(id, command != LINUX_MSG_STAT && command != LINUX_MSG_STAT_ANY);
+    struct sysv_msg_queue *q = msg_find(state, id,
+        command != LINUX_MSG_STAT && command != LINUX_MSG_STAT_ANY);
     if (!q) return -LINUX_EINVAL;
     if (command == LINUX_IPC_STAT || command == LINUX_MSG_STAT || command == LINUX_MSG_STAT_ANY) {
         if (command != LINUX_MSG_STAT_ANY && !msg_permitted(task, q, 0444)) return -LINUX_EACCES;
@@ -495,8 +509,8 @@ static int64_t msg_control(struct task *task, int32_t id, int32_t command, uint6
     }
     struct linux_ipc64_perm *p = &q->stat.msg_perm;
     if (task->euid != p->uid && task->euid != p->cuid &&
-        !(task_initial_capabilities(task) & (1ULL << CAP_SYS_ADMIN))) return -LINUX_EPERM;
-    if (command == LINUX_IPC_RMID) { msg_remove(q); return 0; }
+        !task_ns_capable(task, ipc_namespace_owner(task->ipc_ns), CAP_SYS_ADMIN)) return -LINUX_EPERM;
+    if (command == LINUX_IPC_RMID) { msg_remove(state, q); return 0; }
     /* msgctl_down takes int even though the native input field is unsigned long. */
     int32_t bytes = (int32_t)input.msg_qbytes;
     if ((uint32_t)bytes > LINUX_MSGMNB && !(task_initial_capabilities(task) & (1ULL << CAP_SYS_RESOURCE))) return -LINUX_EPERM;

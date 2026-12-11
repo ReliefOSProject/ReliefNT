@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "kms.h"
 #include "render.h"
+#include <reliefnt/user_namespace.h>
 #include <linux/capability.h>
 
 unsigned svga_num_outputs;

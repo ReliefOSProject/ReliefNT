@@ -8,14 +8,20 @@
 #include <reliefnt/deferred.h>
 #include <reliefnt/fsnotify.h>
 #include <reliefnt/text_stream.h>
+#include <linux/poll.h>
+#include "../../fs/cgroup/internal.h"
 
 static bool fail_clone_setup;
 
 /** @brief Supply physical memory for the scheduler's default process limits. */
 uint64_t mm_total_memory_kib(void) { return 65536; }
+uint64_t time_ticks(void) { return scheduler_ticks; }
 /** @brief Give each modeled address space a nonzero root; no pages are accessed. */
 bool address_space_create(struct address_space *as)
 { as->cr3 = 0x2000; return true; }
+/** @brief Count fixture-owned mapped pages for memory.current assertions. */
+uint64_t address_space_user_resident_kib(const struct address_space *as)
+{ return as ? as->user_page_count * 4 : 0; }
 /** @brief Accept only a stack on a created address space. */
 bool address_space_map_user_stack(struct address_space *as, uint64_t top)
 { assert(as->cr3 && top); return true; }
@@ -94,7 +100,11 @@ static void control(const struct vfs_path *group, const char *name, const char *
         assert(!path.mount->ops->write(path.mount->context, &node, 0, text, strlen(text), &count));
     else
         assert(!path.mount->ops->read(path.mount->context, &node, 0, bytes, sizeof(bytes), &count, 0));
-    assert(count == strlen(text) && (write || !memcmp(bytes, text, count)));
+    if (count != strlen(text) || (!write && memcmp(bytes, text, count))) {
+        fprintf(stderr, "cgroup control %s returned %u bytes '%.*s', expected '%s'\n",
+                name, count, (int)count, bytes, text);
+        abort();
+    }
     vfs_path_put(&path);
 }
 
@@ -114,7 +124,14 @@ static void cpu_stat(const struct vfs_path *group, uint64_t user, uint64_t syste
     snprintf(expected, sizeof(expected), "usage_usec %llu\nuser_usec %llu\nsystem_usec %llu\n",
              (unsigned long long)(user + system), (unsigned long long)user,
              (unsigned long long)system);
-    control(group, "cpu.stat", expected, false);
+    struct vfs_path path;
+    char bytes[256];
+    uint32_t count = 0;
+    assert(!vfs_path_lookup_child(group, "cpu.stat", &path));
+    assert(!path.mount->ops->read(path.mount->context, vfs_path_node(&path), 0,
+                                  bytes, sizeof(bytes), &count, 0));
+    assert(count >= strlen(expected) && !memcmp(bytes, expected, strlen(expected)));
+    vfs_path_put(&path);
 }
 
 /** @brief Exercise SMP settlement, migration, exit tails and retained ancestor history. */
@@ -205,6 +222,131 @@ static void check_cpu_accounting(const struct vfs_path *root, struct task *actor
     puts("PASS cgroup2 CPU: SMP user/system, migration, retirement, idle and deleted history");
 }
 
+/** @brief Exercise cpu.max throttling and memory.max page-charge events. */
+static void check_resource_controllers(const struct vfs_path *root, struct task *actor)
+{
+    control(root, "cgroup.controllers", "cpu memory pids\n", false);
+    control(root, "cgroup.subtree_control", "+cpu +memory", true);
+    struct vfs_path group = make_group(root, "limited");
+    control(&group, "cgroup.controllers", "cpu memory pids\n", false);
+    control(&group, "cpu.max", "1000 5000", true);
+    control(&group, "cpu.max", "1000", true);
+    control(&group, "cpu.max", "1000 5000\n", false);
+    control(&group, "memory.max", "8192", true);
+    control(&group, "memory.max", "8192\n", false);
+    control(&group, "cgroup.procs", "0", true);
+
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    uint64_t now = fair_now(), refill = UINT64_MAX;
+    struct task *parallel[] = {actor, actor};
+    assert(cgroup2_cpu_budget(actor, now, parallel, 2, NULL) == 500);
+    fixture_uptime_us += 625;
+    cgroup2_account_cpu(actor, now, now + 625, false);
+    assert(cgroup2_cpu_budget(actor, now + 625, NULL, 0, &refill) == 375);
+    fixture_uptime_us += 375;
+    cgroup2_account_cpu(actor, now + 625, now + 1000, true);
+    assert(!cgroup2_cpu_budget(actor, now + 1000, NULL, 0, &refill));
+    assert(refill == now + 5000);
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    fixture_uptime_us += 4250;
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    cgroup2_account_cpu(actor, now + 4750, now + 5250, false);
+    assert(cgroup2_cpu_budget(actor, now + 5250, NULL, 0, NULL) == 500);
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    struct vfs_path cpu_stat_path;
+    char cpu_stat_text[256] = {0};
+    uint32_t cpu_stat_bytes = 0;
+    assert(!vfs_path_lookup_child(&group, "cpu.stat", &cpu_stat_path));
+    assert(!cpu_stat_path.mount->ops->read(cpu_stat_path.mount->context,
+        vfs_path_node(&cpu_stat_path), 0, cpu_stat_text, sizeof(cpu_stat_text) - 1,
+        &cpu_stat_bytes, 0));
+    cpu_stat_text[cpu_stat_bytes] = 0;
+    assert(strstr(cpu_stat_text, "nr_periods ") && strstr(cpu_stat_text, "nr_throttled ") &&
+           strstr(cpu_stat_text, "throttled_usec "));
+    vfs_path_put(&cpu_stat_path);
+
+    uintptr_t charge = 0, rejected = 0;
+    assert(cgroup2_memory_charge(actor, 1, MEMCG_ANON, &charge) && charge);
+    control(&group, "memory.current", "4096\n", false);
+    control(&group, "memory.max", "4097", true);
+    control(&group, "memory.max", "4096\n", false);
+    assert(!cgroup2_memory_charge(actor, 1, MEMCG_FILE, &rejected) && !rejected);
+    control(&group, "memory.events",
+        "low 0\nhigh 0\nmax 1\noom 0\noom_kill 0\noom_group_kill 0\n", false);
+    control(&group, "memory.events.local",
+        "low 0\nhigh 0\nmax 1\noom 0\noom_kill 0\noom_group_kill 0\n", false);
+    struct cgroup *member = actor->cgroup;
+    assert(cgroup2_memory_charge_belongs(charge, member));
+    control(root, "cgroup.procs", "0", true);
+    assert(actor->cgroup != member);
+    control(&group, "memory.current", "4096\n", false);
+    cgroup2_memory_uncharge(charge, 1);
+    control(&group, "memory.current", "0\n", false);
+    assert(!group.mount->ops->remove_node(group.mount->context, &group, true));
+    vfs_path_put(&group);
+    puts("PASS cgroup2 cpu.max throttling and memory.max resident-page enforcement");
+}
+
+/** @brief Ensure a cgroup freezer removes CPU reservations and resumes on thaw. */
+static void check_freezer(const struct vfs_path *root, struct task *actor)
+{
+    struct vfs_path parent = make_group(root, "freeze-parent");
+    struct vfs_path leaf = make_group(&parent, "freeze-leaf");
+    struct vfs_path event_path;
+    assert(!vfs_path_lookup_child(&parent, "cgroup.events", &event_path));
+    struct storage_node event_node = *vfs_path_node(&event_path);
+    void *event_state = NULL;
+    assert(!event_path.mount->ops->file_open(event_path.mount->context, &event_node,
+                                              LINUX_O_RDONLY, &event_state));
+    assert(event_state);
+    short ready = 0;
+    uint64_t generation = 0;
+    assert(event_path.mount->ops->file_poll(event_path.mount->context, &event_node,
+                                            event_state, POLLPRI, false,
+                                            &generation, &ready));
+    assert(!(ready & POLLPRI));
+    control(&leaf, "cgroup.procs", "0", true);
+    assert(actor->cgroup && !actor->cgroup->freeze_effective);
+    sched_set_running(actor->pid);
+    assert(actor->running_cpu == 0 && actor->cgroup->running == 1);
+    control(&parent, "cgroup.freeze", "1", true);
+    assert(actor->cgroup->freeze_effective);
+    assert(event_path.mount->ops->file_poll(event_path.mount->context, &event_node,
+                                            event_state, POLLPRI, false,
+                                            &generation, &ready));
+    assert(ready & POLLPRI);
+    char events_text[64];
+    uint32_t events_length = 0;
+    assert(!event_path.mount->ops->file_read(event_path.mount->context, &event_node,
+        event_state, 0, events_text, sizeof(events_text), &events_length, 0));
+    assert(event_path.mount->ops->file_poll(event_path.mount->context, &event_node,
+                                            event_state, POLLPRI, false,
+                                            &generation, &ready));
+    assert(!(ready & POLLPRI));
+    assert(sched_capture_current_user_frame(&actor->frame));
+    assert(!sched_select_next_user());
+    assert(actor->running_cpu == SCHED_CPU_NONE && actor->cgroup->running == 0);
+    control(&leaf, "cgroup.events", "populated 1\nfrozen 1\n", false);
+    control(&parent, "cgroup.freeze", "0", true);
+    assert(!actor->cgroup->freeze_effective);
+    assert(event_path.mount->ops->file_poll(event_path.mount->context, &event_node,
+                                            event_state, POLLPRI, false,
+                                            &generation, &ready));
+    assert(ready & POLLPRI);
+    event_path.mount->ops->file_close(event_path.mount->context, &event_node, event_state);
+    vfs_path_put(&event_path);
+    assert(sched_select_next_user() == actor);
+    assert(actor->running_cpu == 0 && actor->cgroup->running == 1);
+    control(root, "cgroup.procs", "0", true);
+    assert(!actor->cgroup);
+    assert(!leaf.mount->ops->remove_node(leaf.mount->context, &leaf, true));
+    assert(!parent.mount->ops->remove_node(parent.mount->context, &parent, true));
+    vfs_path_put(&leaf);
+    vfs_path_put(&parent);
+    puts("PASS cgroup2 freezer: inherited requests, CPU retirement and thaw");
+}
+
 /** @brief Check fork, internal publication, exit and reap against a real hierarchy. */
 int main(void)
 {
@@ -292,6 +434,8 @@ int main(void)
     vfs_path_put(&caller);
     vfs_path_put(&parent);
     check_cpu_accounting(&root, actor);
+    check_resource_controllers(&root, actor);
+    check_freezer(&root, actor);
     vfs_path_put(&root);
     assert(!vfs_namespace_destroy(&ns));
     cgroup2_service(16);

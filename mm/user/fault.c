@@ -1,7 +1,9 @@
 #include "memory_internal.h"
 #include <reliefnt/exec_file.h>
+#include <reliefnt/memcg.h>
 #include <reliefnt/memory_stats.h>
 #include <reliefnt/storage_context.h>
+#include <linux/errno.h>
 
 extern void memory_event_add(enum memory_event, uint64_t) __attribute__((weak));
 extern bool sched_fault_event_major(struct task *) __attribute__((weak));
@@ -32,6 +34,25 @@ static int file_vma_read(const struct task_vma *vma,uint64_t offset,void *buffer
     }
     storage_kernel_context_leave(&saved);
     return result;
+}
+
+/** @brief Get the live file size from a mmap's retained file description. */
+static int mmap_source_size(const struct task_vma *vma, uint64_t *size)
+{
+    const struct task_file *file = task_file_description(vma->mapping_file);
+    if (!file || !vfs_path_node(&file->path_ref)) {
+        *size = vma->file_node.size;
+        return 0;
+    }
+    struct storage_io_context saved;
+    struct linux_stat_abi status;
+    storage_kernel_context_enter(&saved);
+    int rc = vfs_path_stat(&file->path_ref, &status);
+    storage_kernel_context_leave(&saved);
+    if (rc) return rc;
+    if (status.st_size < 0) return -RELIEFOS_EIO;
+    *size = status.st_size;
+    return 0;
 }
 
 /**
@@ -102,7 +123,7 @@ int task_map_anonymous_pages(struct task *task, uint64_t start, uint64_t end,
                                     uint64_t page_flags)
 {
     for (uint64_t page = start; page < end; page += PAGE_SIZE) {
-        uint64_t phys = mm_alloc_page();
+        uint64_t phys = mm_alloc_accounted_page(task, MEMCG_ANON);
         if (!phys || !address_space_map_user_page(sched_task_as(task), page, phys, page_flags)) {
             uint64_t mapped_kib = (page - start) / 1024ULL;
             console_warn("[reliefnt] anonymous mmap failed pid=%u range=0x%llx-0x%llx "
@@ -142,7 +163,7 @@ static int task_map_anonymous_page(struct task *task, struct task_vma *vma,
     if (!(vma->prot & LINUX_PROT_EXEC)) flags |= RELIEFNT_PAGE_NOEXEC;
     if (vma->flags & TASK_VMA_FLAG_SHARED)
         return mm_shared_fault(sched_task_as(task), page, flags);
-    phys = mm_alloc_page();
+    phys = mm_alloc_accounted_page(task, MEMCG_ANON);
     if (!phys) return -RELIEFOS_ENOMEM;
     zero_phys_page(phys);
     if (!address_space_map_user_page(sched_task_as(task), page, phys, flags)) {
@@ -211,6 +232,15 @@ static int task_map_file_vma_page_observed(struct task *task, const struct task_
     uint64_t file_offset = vma->file_offset + (page - vma->start);
     bool tmpfs = (vma->file_node.flags & STORAGE_NODE_FLAG_TMPFS) &&
                   (vma->flags & TASK_VMA_FLAG_MMAP);
+    struct task_vma current;
+    if ((vma->flags & TASK_VMA_FLAG_MMAP) && !tmpfs) {
+        current = *vma;
+        int rc = mmap_source_size(vma, &current.file_node.size);
+        if (rc) return rc;
+        if (file_offset >= current.file_node.size) return -LINUX_ENXIO;
+        current.file_limit = current.file_node.size;
+        vma = &current;
+    }
     uint64_t cache_end = file_offset + PAGE_SIZE;
     if (cache_end > vma->file_node.size) cache_end = vma->file_node.size;
     /* Cache keys describe file pages, not ELF segment limits. A segment's
@@ -233,12 +263,12 @@ static int task_map_file_vma_page_observed(struct task *task, const struct task_
          * Private pages follow the normal paging ownership and fork paths. */
         if (result == PAGE_CACHE_FULL && !(vma->flags & TASK_VMA_FLAG_SHARED)) {
             cached = 0;
-            phys = mm_alloc_page();
+            phys = mm_alloc_accounted_page(task, MEMCG_ANON);
         } else if (result < 0) {
             return result == -RELIEFOS_ENOMEM || result == -RELIEFOS_EAGAIN ? result : -RELIEFOS_EIO;
         }
     } else {
-        phys = mm_alloc_page();
+        phys = mm_alloc_accounted_page(task, MEMCG_ANON);
     }
     if (!phys) {
         return -RELIEFOS_ENOMEM;
@@ -263,7 +293,7 @@ static int task_map_file_vma_page_observed(struct task *task, const struct task_
         if (ret < 0 || got != want) {
             if (cached) page_cache_release(phys);
             else mm_free_page(phys);
-            return ret < 0 ? storage_errno(ret) : -RELIEFOS_EINVAL;
+            return ret < 0 ? storage_errno(ret) : -RELIEFOS_EIO;
         }
         if (did_read) *did_read = true;
     }
@@ -274,7 +304,6 @@ static int task_map_file_vma_page_observed(struct task *task, const struct task_
     if (cached && (vma->prot & LINUX_PROT_WRITE)) {
         if (vma->flags & TASK_VMA_FLAG_SHARED)
         {
-            page_cache_mark_shared_writable(phys);
             page_flags = RELIEFNT_PAGE_WRITE_NOTIFY;
         }
         else
@@ -552,7 +581,8 @@ static int task_private_cow_fault(struct task *task, const struct task_vma *vma,
         uint64_t top = mm->initial_stack_top ? mm->initial_stack_top : task->stack_top;
         if (!low || page < low || page >= top) return 0;
     }
-    return address_space_handle_cow_fault(sched_task_as(task), page) ? 1 : -1;
+    bool resolved = address_space_handle_cow_fault(sched_task_as(task), page);
+    return resolved ? 1 : -1;
 }
 
 /** @brief Install an already-resident immutable executable cache page.
@@ -815,11 +845,10 @@ static int task_page_fault_detailed(struct task *task, uint64_t fault_addr, uint
         if (record_major && did_read && memory_event_add && sched_fault_event_major &&
             sched_fault_event_major(task)) memory_event_add(MEMORY_EVENT_PGMAJFAULT, 1);
         if (ret < 0) {
-            if ((vma->file_node.flags & STORAGE_NODE_FLAG_TMPFS) &&
-                (vma->flags & TASK_VMA_FLAG_MMAP) &&
-                (ret == -RELIEFOS_EINVAL || ret == -RELIEFOS_ENOSPC))
+            if (ret != -RELIEFOS_EAGAIN && ret != -RELIEFOS_ENOMEM)
                 task->page_fault_signal = LINUX_SIGBUS;
-            if (ret != -RELIEFOS_EAGAIN && (!defer_oom_diagnostic || ret != -RELIEFOS_ENOMEM))
+            if (ret != -RELIEFOS_EAGAIN && ret != -LINUX_ENXIO &&
+                (!defer_oom_diagnostic || ret != -RELIEFOS_ENOMEM))
                 console_error("[reliefnt] lazy file map failed pid=%u page=0x%llx "
                            "fault=0x%llx error=0x%llx vma=0x%llx-0x%llx "
                            "flags=0x%x file_off=0x%llx file_limit=0x%llx ret=%d\n",

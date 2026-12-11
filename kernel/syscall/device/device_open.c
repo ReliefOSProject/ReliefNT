@@ -137,7 +137,7 @@ int task_open_device_path(struct task *task,const struct vfs_path *path,uint32_t
     }
     if(!rc && node->first_cluster==STORAGE_DEV_KIND_SHM)rc=task_shm_attach(file,0);
     if(!rc && node->first_cluster==STORAGE_DEV_KIND_KMSG)file->aux=kmsg_first_sequence();
-    if(!rc && (node->first_cluster==STORAGE_DEV_KIND_KEYBOARD || node->first_cluster==STORAGE_DEV_KIND_MOUSE)) {
+    if(!rc && task_device_is_evdev(file)) {
         file->aux=input_evdev_cursor_now();file->input_vt=task_evdev_vt_hint(task);
     }
     if(rc){task_discard_file_fd(task,fd);return rc;}

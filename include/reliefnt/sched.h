@@ -9,6 +9,8 @@
 #include <reliefnt/task/accessors.h>
 #include <reliefnt/user_namespace.h>
 
+struct sched_attr;
+
 /**
  * @brief Initialize the scheduler, its run queue, and the tick bookkeeping.
  */
@@ -117,11 +119,12 @@ void sched_create_idle_task(void);
  */
 void sched_set_running(uint32_t pid);
 /**
- * @brief Publish terminal task state and log its first exit after releasing the scheduler lock.
+ * @brief Begin exit, preserving traced registers and resources until the exit stop resumes.
  * @param pid Task identifier; PID 1 panics and an absent PID has no exit event.
- * @param code Exit status; repeated calls retain the existing status-update and cleanup semantics.
- * The caller must not hold scheduler_lock. Capture a bounded diagnostic under
- * that lock; defer resource release until the CPU reservation is quiescent.
+ * @param code Exit status. A pending ptrace exit retains its first status.
+ * The caller owns execution without scheduler_lock. Quiescent cleanup publishes
+ * PTRACE_EVENT_EXIT before terminal state. Untraced and completed exits preserve
+ * the existing repeated-status semantics. PID 1 panics.
  */
 void sched_exit(uint32_t pid, uint64_t code);
 /**
@@ -150,13 +153,16 @@ void sched_yield_current(void);
  *       alter scheduler accounting, task state, or remote CPU flags.
  */
 void sched_request_reschedule_current(void);
+/** @brief Request scheduling on every online CPU after a remote task-state change. */
+void sched_request_reschedule_all_online(void);
 /**
  * @brief Fix interrupted rseq state and publish the selected task's CPU identity.
  * @param task Pinned user task under execution ownership, without scheduler_lock.
  * @param frame Saved user registers, rewritten to the abort handler when needed.
  * @param cpu Logical CPU that will resume the task.
  * @param fixup True on preemption or signal delivery, false on syscall return.
- * @return Zero or a negative errno requiring synchronous SIGSEGV delivery.
+ * @return Zero, SWAP_STORAGE_CONTENDED if the return must wait, or a
+ * negative errno requiring synchronous SIGSEGV delivery.
  */
 int sched_rseq_notify(struct task *task, struct trap_frame *frame,
                        uint32_t cpu, bool fixup);
@@ -306,12 +312,6 @@ void sched_pressure_fault_pages(const struct task *task, uint64_t rip,
  */
 void sched_set_memory_release_notify(void (*notify)(void));
 
-static inline uint64_t *sched_task_timer_pending(const struct task *task)
-{
-    struct task *leader = task ? sched_find(sched_task_tgid(task)) : NULL;
-    return leader ? &leader->timer_pending_signals : NULL;
-}
-
 struct task *sched_find_by_name(const char *name);
 struct task *sched_find_by_path(const char *path);
 struct task *sched_find_by_path_basename(const char *basename);
@@ -389,6 +389,10 @@ int sched_signal_user_task(uint32_t pid, int signal_number);
 int sched_signal_user_process(uint32_t tgid, int signal_number);
 /** @brief Send to a thread group's shared queue, preserving the supplied siginfo. */
 int sched_signal_user_process_info(uint32_t tgid, int sig, const struct linux_siginfo *info);
+/** @brief Drop a tracing relationship and resume a ptrace-stopped task.
+ * @param tracee Borrowed task under scheduler_lock and execution ownership.
+ */
+void sched_ptrace_unlink_locked(struct task *tracee);
 /** @brief Signal an identity-checked member's group without numeric PID lookup.
  * @param target Borrowed addressed member, which need not be the leader.
  * @param sig Native signal number, or zero for an existence check.
@@ -412,6 +416,8 @@ void sched_signal_wait_current(uint64_t deadline);
  * running_cpu keeps an unretired frame from being claimed by another CPU.
  */
 void sched_wake_interruptible(struct task *task);
+/** @brief Wake an interruptible task and report whether it transitioned to READY. */
+bool sched_try_wake_interruptible(struct task *task);
 /** @brief Wake a stopped or blocked task for an already queued fatal signal.
  * @param task Borrowed task pinned by execution ownership, nullable. Scheduler
  * locking and CPU reservation rules remain in force; no ownership transfers.
@@ -428,6 +434,13 @@ void sched_signal_discard(struct task *task, int signal_number);
 uint32_t sched_alarm_task(struct task *task, uint32_t seconds);
 struct linux_itimerval;
 void sched_itimer_task(struct task *task, const struct linux_itimerval *value, struct linux_itimerval *old);
+/** @brief Read or update a process-wide virtual or profiling interval timer.
+ * @param task Calling thread. @param which ITIMER_VIRTUAL or ITIMER_PROF.
+ * @param value Validated new setting, or NULL for a read.
+ * @param old Output receiving the previous setting, or NULL to skip the read.
+ */
+void sched_cpu_itimer_task(struct task *task, int32_t which,
+                           const struct linux_itimerval *value, struct linux_itimerval *old);
 void sched_alarm_rearm(struct task *task);
 struct linux_itimerspec;
 int sched_timer_create(struct task *task, int32_t clockid, int32_t notify,
@@ -440,6 +453,10 @@ int sched_timer_settime(struct task *task, int32_t timerid, uint32_t flags,
 int sched_timer_gettime(struct task *task, int32_t timerid,
                         struct linux_itimerspec *value);
 int sched_timer_getoverrun(struct task *task, int32_t timerid);
+/** @brief Drop all POSIX timers owned by the task's thread group.
+ * @param task Execution-owned thread undergoing exec or final group cleanup.
+ */
+void sched_timer_clear(struct task *task);
 /**
  * @brief Read or update a task's default/ignored signal disposition.
  * @param pid Target user-task ID.
@@ -527,6 +544,64 @@ int64_t sched_get_process_session(uint32_t pid);
  * @return Priority on read/update or a negative error.
  */
 int sched_task_priority(uint32_t pid, int priority, int set);
+/** @brief Atomically enforce RLIMIT_NICE and set a task's nice priority.
+ * @param pid Target task identifier. @param priority New nice value.
+ * @param caller Execution-owned caller credentials, or NULL for a trusted kernel update.
+ * @param applied_priority Optional output receiving the clamped value.
+ * @return Zero, -ESRCH for a missing task, or -EACCES when the target's
+ * RLIMIT_NICE does not permit this priority increase. Returns -EPERM when
+ * the target has additional permitted capabilities and the caller lacks
+ * CAP_SYS_NICE in the target's user namespace.
+ * Syscall callers check target ownership before calling this function.
+ */
+int sched_task_priority_set(uint32_t pid, int priority, const struct task *caller,
+                            int *applied_priority);
+/** @brief Snapshot one thread's scheduling parameters under scheduler_lock.
+ * @param task Target pinned by the execution transaction.
+ * @param attr Writable native scheduling attribute snapshot.
+ * @return Zero or -ESRCH if the thread is no longer visible.
+ */
+int sched_task_policy_get(const struct task *task, struct sched_attr *attr);
+/** @brief Snapshot the policy's round-robin interval under scheduler_lock.
+ * @param task Target pinned by the execution transaction.
+ * @param interval Writable native timespec output.
+ * @return Zero or -ESRCH if the thread is no longer visible.
+ */
+int sched_task_rr_interval_get(const struct task *task, struct linux_timespec *interval);
+/** @brief Set one thread's policy and parameters as a scheduler transaction.
+ * @param task Target pinned by the execution transaction.
+ * @param caller Execution-owned thread supplying credentials.
+ * @param attr Captured native policy, flags and parameter request.
+ * @param legacy True for sched_setparam/sched_setscheduler, which preserve
+ * the target's nice value and custom slice.
+ * @return Zero or negative Linux errno. No user addresses are accessed.
+ */
+int sched_task_policy_set(struct task *task, const struct task *caller,
+                          const struct sched_attr *attr, bool legacy);
+/** @brief Snapshot one Linux resource limit under scheduler serialization.
+ * @param task Stable target task. @param resource Linux RLIMIT identifier.
+ * @param value Output limit. @return Zero or -EINVAL for an invalid argument.
+ */
+int sched_task_rlimit_get(const struct task *task, uint32_t resource,
+                          struct linux_rlimit64 *value);
+/** @brief Snapshot all Linux resource limits in one scheduler transaction.
+ * @param task Stable target task. @param values Output array of LINUX_RLIM_NLIMITS.
+ * @return Zero or -EINVAL for an invalid argument.
+ */
+int sched_task_rlimits_snapshot(const struct task *task,
+                                struct linux_rlimit64 values[LINUX_RLIM_NLIMITS]);
+/** @brief Atomically update a Linux resource limit and return its old value.
+ * @param task Stable target task. @param resource Linux RLIMIT identifier.
+ * @param value New soft and hard limits, with soft no greater than hard.
+ * @param cap_sys_resource True when caller may raise the hard limit.
+ * @param old_value Optional output receiving the previous limit.
+ * @return Zero, -EINVAL for an invalid limit, or -EPERM for an unauthorized
+ * hard-limit increase. Caller holds execution ownership, not scheduler_lock.
+ */
+int sched_task_rlimit_set(struct task *task, uint32_t resource,
+                          const struct linux_rlimit64 *value,
+                          bool cap_sys_resource,
+                          struct linux_rlimit64 *old_value);
 /**
  * @brief Kill every task attached to pty_id except keep_pid; returns the count.
  */
@@ -544,6 +619,14 @@ int sched_hangup_user_tasks_for_pty(uint32_t pty_id, uint32_t keep_pid);
  */
 int sched_kill_user_tasks_for_logout(uint32_t uid, uint32_t session_id,
                                      uint32_t keep_pid, uint64_t code);
+/** @brief Encode a child's exit status for wait, ptrace and signal delivery.
+ * @param info Optional output, with the PID translated into viewer.
+ * @param task Child whose exit state is protected by scheduler_lock.
+ * @param viewer Recipient's PID namespace, nullable when info is NULL.
+ * @return Native wait status for a normal exit or fatal signal.
+ */
+int sched_child_exit_info(struct linux_siginfo *info, const struct task *task,
+                          const struct pid_namespace *viewer);
 /**
  * @brief Observe child events or consume a quiescent zombie, logging a successful reap after unlock.
  * @param waiter_pid Waiting task identifier.

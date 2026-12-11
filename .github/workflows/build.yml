@@ -49,6 +49,7 @@ jobs:
             pkg-config \
             libncurses-dev \
             gzip \
+            zstd \
             squashfs-tools \
             e2fsprogs \
             dosfstools \

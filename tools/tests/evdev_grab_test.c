@@ -40,6 +40,9 @@ int storage_disk_block_read(uint32_t disk_id, int32_t partition_index,
 { (void)disk_id; (void)partition_index; (void)offset; (void)buffer; (void)length; (void)out_read; return -5; }
 int kernel_random_fill(void *buffer, size_t length)
 { (void)buffer; (void)length; return -5; }
+int kernel_random_wait(bool nonblocking) { (void)nonblocking; abort(); }
+void kernel_random_mix(const void *buffer, size_t length)
+{ (void)buffer; (void)length; abort(); }
 int64_t pty_read_input(uint32_t pty_id, char *buffer, uint32_t length)
 { (void)pty_id; (void)buffer; (void)length; return 0; }
 void task_pipe_release(struct task_file *f) { (void)f; }

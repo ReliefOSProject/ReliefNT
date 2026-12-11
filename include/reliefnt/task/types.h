@@ -10,6 +10,9 @@
 #include <reliefnt/trap.h>
 #include <reliefnt/types.h>
 #include <reliefnt/eevdf.h>
+#include <reliefnt/pid_namespace.h>
+#include <reliefnt/ipc_namespace.h>
+#include <reliefnt/cgroup_namespace.h>
 #include <reliefnt/heap.h>
 #include <reliefos/auth_abi.h>
 #include <reliefnt/elf.h>
@@ -31,6 +34,7 @@ struct cgroup;
 struct vfs_exec_source;
 struct task_transfer_state;
 struct seccomp_filter;
+struct core_dump;
 
 #define SCHED_TASK_NAME_LEN 32u
 /* Initial task-table capacity; the scheduler grows beyond this value. */
@@ -63,7 +67,6 @@ static inline uint32_t sched_exec_argument_limit(uint64_t stack_limit)
     return (uint32_t)limit;
 }
 #define SCHED_TASK_VMA_MAX 128u
-#define SCHED_TASK_TIMER_MAX 32u
 
 #define TASK_VMA_FLAG_PRIVATE 0x00000001u
 #define TASK_VMA_FLAG_ANON    0x00000002u
@@ -79,6 +82,7 @@ static inline uint32_t sched_exec_argument_limit(uint64_t stack_limit)
 #define TASK_VMA_FLAG_VDSO    0x00000800u
 #define TASK_VMA_FLAG_VVAR    0x00001000u
 #define TASK_VMA_FLAG_LOCKONFAULT 0x00002000u
+#define TASK_VMA_FLAG_DONTDUMP 0x00004000u
 
 #define TASK_VMA_PROT_READ  0x1u
 #define TASK_VMA_PROT_WRITE 0x2u
@@ -142,6 +146,8 @@ struct task_file {
     uint64_t aux;
     /* Per-descriptor device state; currently the evdev EVIOCGRAB token. */
     uint64_t aux2;
+    uint64_t eventfd_read_generation;
+    uint64_t eventfd_write_generation;
     /* Standard PCM device state owned by the open file description. */
     struct audio_file *audio_file;
     /* ALSA control state owned by the open file description. */
@@ -361,7 +367,6 @@ struct task_sighand_state {
 
 struct task_signal_state {
     uint64_t pending_signals;
-    uint64_t timer_pending_signals;
     uint64_t blocked_signals;
     uint64_t sigsuspend_saved_mask;
     uint32_t sigsuspend_active;
@@ -377,21 +382,11 @@ struct task_signal_state {
     uint64_t ignored_signals;
 };
 
-/* Linux POSIX timers are per-process objects, but the native task table is
- * also the ownership boundary for this kernel.  Timer ids are small integers
- * scoped to their creating task and exposed through the Linux syscall ABI. */
-struct task_posix_timer {
-    uint32_t used;
-    uint32_t id;
-    int32_t clockid;
-    int32_t notify;
-    int32_t signo;
-    int32_t target_pid;
-    uint64_t value;
-    uint64_t expiry_tick;
-    uint64_t interval_ticks;
-    uint64_t overrun;
-    uint64_t value_data;
+struct task_posix_timer;
+
+struct task_cpu_itimer {
+    uint64_t expiry_ns;
+    uint64_t interval_ns;
 };
 
 struct task_groups {
@@ -451,16 +446,23 @@ struct task_loader_state {
 
 struct task_rlimit_state {
     uint32_t references;
+    struct linux_rlimit64 cpu;
     struct linux_rlimit64 nofile;
     struct linux_rlimit64 as;
     struct linux_rlimit64 data;
+    struct linux_rlimit64 rss;
+    struct linux_rlimit64 locks;
+    struct linux_rlimit64 msgqueue;
+    struct linux_rlimit64 rttime;
     struct linux_rlimit64 sigpending;
     struct linux_rlimit64 stack;
     struct linux_rlimit64 nproc;
     struct linux_rlimit64 core;
     struct linux_rlimit64 memlock;
     struct linux_rlimit64 fsize;
+    struct linux_rlimit64 nice;
     struct linux_rlimit64 rtprio;
+    uint64_t cpu_ticks;
 };
 
 struct sysv_sem_array;
@@ -539,6 +541,14 @@ struct task {
     struct uts_namespace *uts_ns;
     /* Owned network scope, retained independently by each created socket. */
     struct net_namespace *net_ns;
+    /* Owned IPC scope until namespace replacement or resource release. */
+    struct ipc_namespace *ipc_ns;
+    struct cgroup_namespace *cgroup_ns;
+    /* Active PID namespace and namespace selected for future children. */
+    struct pid_namespace *pid_ns;
+    struct pid_namespace *pid_ns_for_children;
+    uint8_t pid_map_count;
+    struct task_pid_number pid_numbers[PID_NAMESPACE_MAX_LEVEL];
     /* Owned non-root membership or zombie charge, protected by scheduler_lock. */
     struct cgroup *cgroup;
     uint64_t proc_read_chars, proc_write_chars, proc_read_calls, proc_write_calls;
@@ -547,6 +557,8 @@ struct task {
      * Protected by scheduler_lock; excluded from per-thread CPU clocks. */
     uint64_t retired_user_ticks, retired_system_ticks;
     struct eevdf_entity fair;
+    uint32_t sched_policy;
+    bool sched_reset_on_fork;
     uint64_t start_uptime_ms;
     bool no_new_privs;
     bool nproc_exceeded;
@@ -554,6 +566,35 @@ struct task {
     bool uname_linux;
     /* Process property on the thread-group leader; accessed atomically at runtime. */
     bool child_subreaper;
+    /* Linux ptrace relationship and resume state, protected by the execution
+     * writer and scheduler_lock where task scheduling state is changed. */
+    uint32_t ptrace_tracer_pid;  /* Internal TID of the owning tracer thread. */
+    uint32_t ptrace_options;
+    uint32_t ptrace_event;
+    uint64_t ptrace_event_message;
+    uint64_t ptrace_orig_rax;
+    uint64_t ptrace_debug_address[4];
+    uint64_t ptrace_dr6, ptrace_dr7;
+    int32_t ptrace_trap_code;
+    uint32_t ptrace_vfork_done_pid;
+    bool ptrace_wait_syscall_exit;
+    bool ptrace_exit_notified;
+    bool ptrace_exit_pending; /* Retain registers/MM until the exit event resumes. */
+    bool ptrace_exit_reported;
+    uint32_t ptrace_exit_signal; /* Exit status is fixed before entering the exit stop. */
+    uint32_t ptrace_exec_old_tid; /* Pre-exec TID in the tracer's PID namespace. */
+    bool ptrace_seized;
+    bool ptrace_stopped; /* Persists after wait consumes the stop notification. */
+    bool ptrace_syscall;
+    bool ptrace_stop_syscall;
+    bool ptrace_entry_resume;
+    bool ptrace_stop_syscall_entry;
+    bool ptrace_single_step;
+    bool ptrace_signal_stopped;
+    bool ptrace_signal_ready; /* A tracer-approved signal awaiting frame preparation. */
+    struct linux_siginfo ptrace_signal_info;
+    struct core_dump *core_dump;
+    bool core_dumped;
 #ifdef CONFIG_SECCOMP_FILTER
     struct seccomp_filter *seccomp_filter;
     uint32_t seccomp_count; /* Last published count, also visible for zombies. */
@@ -574,6 +615,7 @@ struct task {
     uint64_t alarm_deadline;
     uint64_t alarm_interval_ns;
     uint64_t alarm_last_expiry;
+    struct task_cpu_itimer cpu_itimers[2]; /* ITIMER_VIRTUAL and ITIMER_PROF of the group leader. */
     struct task_address_space_state *shared_mm;
     /* CLONE_VFORK links: the child points at its waiting parent and the
      * parent points at the child whose exec/exit releases it.  Both fields
@@ -595,7 +637,7 @@ struct task {
     uint32_t signal_stack_flags;
     /* Number plus one while the kernel owns a suspended invocation. */
     uint64_t restart_syscall;
-    uint64_t nanosleep_deadline;
+    uint64_t nanosleep_deadline_ns;
     uint64_t nanosleep_remaining;
     int32_t nanosleep_clock;
     uint64_t sigwait_deadline;
@@ -607,7 +649,8 @@ struct task {
     uint64_t signalfd_vector_bytes;
     uint32_t signalfd_vector_count, signalfd_read_flags;
     uint32_t sigwait_active;
-    struct task_posix_timer timers[SCHED_TASK_TIMER_MAX];
+    struct task_posix_timer *timers; /* Owned by the thread-group leader. */
+    uint32_t next_posix_timer_id;
     struct kernel_wait_queue *waiting_queue; /* Owns the links below while linked. */
     struct task *wait_next; /* Intrusive queue successor; protected by queue->lock. */
     struct task *wait_prev; /* Intrusive queue predecessor; protected by queue->lock. */
@@ -623,6 +666,11 @@ struct task {
     uint32_t socket_receive_flags, socket_receive_path_length;
     uint64_t socket_receive_name;
     unsigned char socket_receive_path[111];
+    struct {
+        uint64_t name_length_pointer;
+        uint32_t peek_cursor, peek_offset;
+        bool active, complete;
+    } tcp_receive;
     struct task_file *syscall_file;
     /* Owned inode/read-deny lease across finit_module snapshot I/O retries. */
     struct storage_inode_ref *module_file_inode;
@@ -633,7 +681,8 @@ struct task {
     uint32_t syscall_file_number;
     struct {
         uint64_t buffer, count, position, done;
-        bool active;
+        bool active, cgroup_limit_applied;
+        uint32_t cgroup_command_bytes;
     } regular_io;
     struct task_vector_state *vector_io; /* Owned imported ordinary-file iovecs. */
     uint64_t socket_io_deadline;
@@ -718,7 +767,6 @@ struct task {
         struct task_signal_state signal_state;
         struct {
             uint64_t pending_signals;
-            uint64_t timer_pending_signals;
             uint64_t blocked_signals;
             uint64_t sigsuspend_saved_mask;
             uint32_t sigsuspend_active;

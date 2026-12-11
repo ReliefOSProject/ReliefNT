@@ -3,6 +3,7 @@
 #include <reliefnt/heap.h>
 #include <reliefnt/export.h>
 #include <reliefnt/deferred.h>
+#include <linux/errno.h>
 #include "manager_internal.h"
 
 /**
@@ -373,6 +374,29 @@ void serial_write(const char *text)
     }
     if (ops) driver_manager_service_unpin(owner);
     if (text) serial_tx_record(text, __builtin_strlen(text), true);
+}
+
+int netdev_allocate_ifindex(uint32_t requested, uint32_t *out_ifindex)
+{
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&manager_service_lock, &flags);
+    int rc = 0;
+    if (requested) {
+        for (struct netdev_binding *binding = netdev_bindings; binding; binding = binding->next) {
+            if (binding->ifindex == requested) {
+                rc = -LINUX_EBUSY;
+                break;
+            }
+        }
+    }
+    uint32_t index = requested ? requested : netdev_next_ifindex;
+    if (index > INT32_MAX) rc = -LINUX_EOVERFLOW;
+    if (!rc) {
+        if (netdev_next_ifindex <= index) netdev_next_ifindex = index + 1;
+        *out_ifindex = index;
+    }
+    kernel_spin_unlock_irqrestore(&manager_service_lock, flags);
+    return rc;
 }
 
 /** @brief Register a provider context without exposing it before init succeeds.

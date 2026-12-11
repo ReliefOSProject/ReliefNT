@@ -25,7 +25,8 @@ def main() -> int:
                  "-ffunction-sections", "-fdata-sections",
                  "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
                  *INCLUDES, "-Wl,--gc-sections",
-                 f"tools/tests/{fixture}_test.c", "fs/vfs/lookup_cache.c", "-o", str(binary)],
+                 f"tools/tests/{fixture}_test.c", "fs/vfs/lookup_cache.c",
+                 "kernel/sched/pid_namespace.c", "-o", str(binary)],
                 cwd=ROOT, check=True)
             result = subprocess.run([str(binary)], cwd=ROOT, timeout=30)
             print(f"{fixture}: " + ("PASS" if result.returncode == 0 else "FAIL"))

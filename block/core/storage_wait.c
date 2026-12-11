@@ -13,12 +13,18 @@ static uint64_t generation;
 /* Per execution transaction, never accessed by an interrupt. */
 static uint64_t wait_deadline;
 
+void storage_wait_cancel(struct task *task)
+{
+    if (task && task->waiting_queue == &waiters)
+        kernel_wait_queue_remove(&waiters, task);
+}
+
 /** @brief Snapshot completion publication before a serialized syscall checks I/O.
  * @return Current generation. Removes this task's expired storage wait only.
  */
 uint64_t storage_wait_begin(void)
 {
-    kernel_wait_queue_remove(&waiters,sched_current_task());
+    storage_wait_cancel(sched_current_task());
     wait_deadline=0;
     return __atomic_load_n(&generation,__ATOMIC_ACQUIRE);
 }

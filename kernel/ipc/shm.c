@@ -213,9 +213,9 @@ static int task_shm_path_display(void *context,const struct storage_node *node,c
  * @return Zero or negative backing errno, with no label lookup or ownership
  * transfer. Caller holds execution ownership without graph locks during I/O.
  */
-static int task_shm_path_utimens(void *context,const struct storage_node *node,int64_t atime,int64_t mtime,
-                                   bool set_atime,bool set_mtime)
-{(void)context;return storage_inode_utimensat(node,atime,mtime,set_atime,set_mtime);}
+static int task_shm_path_utimens(void *context,const struct storage_node *node,
+                                 const struct linux_timespec *atime,const struct linux_timespec *mtime)
+{(void)context;return storage_inode_utimensat(node,atime,mtime,true);}
 
 /** @brief Obtain an owned anonymous path on the builtin internal shmem mount.
  * @param node Live anonymous inode whose registry entry already exists.

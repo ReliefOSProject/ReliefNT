@@ -283,6 +283,7 @@ struct task *irq_dispatch(struct trap_frame *frame)
          * Only the BSP's vector 0x20 advances global time and CPU tick stats;
          * this vector requests scheduling without manufacturing wall time. */
         apic_eoi();
+        if (apic_timer_complete) apic_timer_complete();
         sched_on_cpu_tick();
         if (from_user) {
             struct task *next = userland_schedule_from_timer(frame);

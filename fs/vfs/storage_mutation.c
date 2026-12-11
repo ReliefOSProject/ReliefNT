@@ -120,3 +120,28 @@ int storage_backend_link_node(void *context,const struct storage_node *source,
     if(!rc)storage_cache_invalidate();
     storage_restore_volume(previous);return rc;
 }
+
+int storage_backend_link_tmpfile_node(void *context,const struct storage_node *source,
+                                         const struct storage_node *parent,const char *name)
+{
+    struct storage_volume *volume=context;
+    if(!volume || !source || !parent || !name || source->volume_id!=volume->volume_id ||
+       parent->volume_id!=volume->volume_id)return -EINVAL;
+    if(!storage_inode_is_unlinked(source))return -ENOENT;
+    if(storage_inode_swap_busy(source))return -EPERM;
+    if(volume->mount_flags&MS_RDONLY || (volume->fs_ops && (volume->fs_ops->flags&STORAGE_FS_READONLY)))return -EROFS;
+    const struct storage_filesystem_ops *ops=volume->fs_ops;
+    if(!ops || !ops->link_tmpfile)return -EOPNOTSUPP;
+    struct storage_node inode=*source,directory=*parent;
+    int rc=storage_inode_refresh(&inode);
+    if(!rc)rc=storage_inode_refresh(&directory);
+    if(rc)return rc;
+    struct storage_volume *previous=NULL;rc=storage_select_node_volume(&directory,&previous);if(rc)return rc;
+    storage_begin_mutation();
+    rc=ops->link_tmpfile(volume,&inode,&directory,name);
+    if(!rc) {
+        storage_inode_linked(&inode);
+        storage_cache_invalidate();
+    }
+    storage_restore_volume(previous);return rc;
+}

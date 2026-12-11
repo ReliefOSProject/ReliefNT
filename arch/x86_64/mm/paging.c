@@ -4,6 +4,7 @@
  * Maps user pages, applies explicit NX/write permissions, and handles protection.
  */
 #include <reliefnt/mm.h>
+#include <reliefnt/memcg.h>
 #include <reliefnt/page_cache.h>
 #include <reliefnt/paging.h>
 #include <reliefnt/smp.h>
@@ -16,6 +17,8 @@
 
 /* Some standalone page-table fixtures deliberately omit the cache producer. */
 extern void page_cache_note_write(uint64_t) __attribute__((weak));
+/* Standalone paging fixtures can also omit the physical advice producer. */
+extern bool mm_page_cancel_lazy_free(uint64_t phys) __attribute__((weak));
 
 /** @brief Preserve a confirmed shared file write before a leaf is discarded.
  * @param entry Backed user PTE. Caller stabilizes its page-table ownership.
@@ -1579,7 +1582,7 @@ bool paging_mmio_writeback_nx(uint64_t phys, uint64_t len)
  */
 static uint64_t alloc_table(void)
 {
-    return mm_alloc_page();
+    return mm_alloc_accounted_page(NULL, MEMCG_PAGETABLE);
 }
 
 /** @brief Resolve a page-table entry's physical address through the kernel alias.
@@ -2160,7 +2163,7 @@ static bool address_space_clone_cow_internal(struct address_space *source,
                     bool copied = !(leaf & (RELIEFNT_PAGE_DEVICE | RELIEFNT_PAGE_SHARED)) &&
                                   paging_has_writable_alias(phys);
                     if(copied) {
-                        uint64_t fresh=mm_alloc_page();
+                        uint64_t fresh=mm_alloc_accounted_page(NULL, MEMCG_ANON);
                         if(!fresh) {
                             fork_cow_note_allocation_failure(allocation_exhausted, failure_free_pages);
                              goto fail;
@@ -2837,6 +2840,29 @@ bool address_space_shared_write_fault(struct address_space *as, uint64_t vaddr)
     x86_64_invlpg(page); paging_note_mm_change(); return true;
 }
 
+/** @brief Rearm dirty tracking on a selected shared file PTE.
+ * @param as Address space stabilized by the execution writer.
+ * @param vaddr Page-aligned user address whose cache page is already dirty.
+ * @return True if changed. The caller must complete a TLB shootdown before I/O.
+ */
+bool address_space_rearm_shared_write(struct address_space *as, uint64_t vaddr)
+{
+    uint64_t *pte = address_space_pte(as, vaddr);
+    if (!pte) return false;
+    const uint64_t required = RELIEFNT_PAGE_USER | RELIEFNT_PAGE_SHARED;
+    uint64_t entry = __atomic_load_n(pte, __ATOMIC_SEQ_CST);
+    uint64_t replacement;
+    do {
+        if ((entry & required) != required || (entry & RELIEFNT_PAGE_DEVICE) ||
+            !(entry & (RELIEFNT_PAGE_WRITABLE | RELIEFNT_PAGE_DIRTY)))
+            return false;
+        replacement = entry & ~(RELIEFNT_PAGE_WRITABLE | RELIEFNT_PAGE_DIRTY);
+        if (entry & RELIEFNT_PAGE_WRITABLE) replacement |= RELIEFNT_PAGE_WRITE_NOTIFY;
+    } while (!__atomic_compare_exchange_n(pte, &entry, replacement,
+                                           false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));
+    return true;
+}
+
 /** @brief Test whether a user leaf is a borrowed device PFN mapping.
  * @param as Address space to inspect.
  * @param vaddr Address within the mapping.
@@ -2907,7 +2933,7 @@ bool address_space_map_user_stack(struct address_space *as, uint64_t stack_top)
         return false;
     for (uint32_t i = 0; i < RELIEFNT_USER_STACK_PAGES; ++i) {
         uint64_t page = first + (uint64_t)i * PAGE_SIZE;
-        uint64_t phys = mm_alloc_page();
+        uint64_t phys = mm_alloc_accounted_page(NULL, MEMCG_ANON);
         if (!phys || !address_space_map_user_page(as, page, phys,
                 RELIEFNT_PAGE_WRITABLE | RELIEFNT_PAGE_NOEXEC)) {
             if (phys) mm_free_page(phys);
@@ -2933,7 +2959,7 @@ bool address_space_map_user_stack_page(struct address_space *as, uint64_t page)
     uint64_t phys;
     if (!as || (page & (PAGE_SIZE - 1)) || !user_address_valid(page)) return false;
     if (address_space_user_page_phys(as, page)) return true;
-    phys = mm_alloc_page();
+    phys = mm_alloc_accounted_page(NULL, MEMCG_ANON);
     if (!phys) return false;
     if (!address_space_map_user_page(as, page, phys,
                                      RELIEFNT_PAGE_WRITABLE | RELIEFNT_PAGE_NOEXEC)) {
@@ -2946,7 +2972,7 @@ bool address_space_map_user_stack_page(struct address_space *as, uint64_t page)
 /** @brief Resolve a private COW write by copying its backing page.
  * @param as Address space containing the faulting leaf.
  * @param vaddr Faulting virtual byte address.
- * @return True once the new private page is writable on every CPU sharing
+ * @return True once the private page is writable on every CPU sharing
  * this address space. The old frame stays retained through TLB invalidation.
  */
 bool address_space_handle_cow_fault(struct address_space *as, uint64_t vaddr)
@@ -2963,7 +2989,18 @@ bool address_space_handle_cow_fault(struct address_space *as, uint64_t vaddr)
     if (!(entry & RELIEFNT_PAGE_PRESENT) || !(entry & RELIEFNT_PAGE_COW))
         return false;
     old_phys = entry & RELIEFNT_PHYS_ADDR_MASK;
-    new_phys = mm_alloc_page();
+    if (mm_page_cancel_lazy_free && mm_page_cancel_lazy_free(old_phys)) {
+        uint64_t replacement;
+        do {
+            replacement = (entry & ~RELIEFNT_PAGE_COW) | RELIEFNT_PAGE_WRITABLE;
+        } while (!__atomic_compare_exchange_n(pte, &entry, replacement, false,
+                                               __ATOMIC_SEQ_CST, __ATOMIC_RELAXED));
+        x86_64_invlpg(page);
+        paging_note_mm_change();
+        smp_flush_user_tlb();
+        return true;
+    }
+    new_phys = mm_alloc_accounted_page(NULL, MEMCG_ANON);
     if (!new_phys) return false;
     copy_page(new_phys, old_phys);
     *pte = new_phys | RELIEFNT_PAGE_PRESENT | RELIEFNT_PAGE_USER |

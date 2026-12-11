@@ -28,14 +28,33 @@ POSIX 元数据。共享实例已有挂载时，不同选项返回 ``EBUSY``。�
 授权与身份
 ==========
 
+只读区段映射可以通过 ``RELIEFOS_BLK_MAP_CREATE`` 在整盘描述符上创建，
+调用者须拥有初始用户命名空间的 ``CAP_SYS_ADMIN``。该 ReliefNT ioctl
+接受 ``<reliefos/block_map.h>`` 中的区段数组，按数组顺序拼接区段。
+源设备须使用 512 字节逻辑扇区，映射总长度须对齐到 2048 字节。
+成功时返回映射的 ``dev_t``，对应 ``/dev/srN`` 只读光驱节点。
+
+每个源盘可以有一个映射。映射发布和源盘写保护同时生效，正在写入或已有映射
+时返回 ``EBUSY``，准备期间发生写入时返回 ``EAGAIN``。非法区段返回
+``EINVAL``，失效的源盘返回 ``ENODEV``。创建者关闭描述符后，映射保留至最后
+一个引用释放，包括已挂载文件系统。源盘拔出时映射立即停止接受 I/O。
+
+有效的静态 ACPI 表以原始字节只读导出到 ``/sys/firmware/acpi/tables``。
+文件名使用表签名，重复签名追加从 1 开始的序号。读取需要 root 权限。
+
 打开时执行 DAC，读写检查描述符访问模式，O_PATH 不能进行普通读写。
 重读分区表 BLKRRPART 要求 CAP_SYS_ADMIN，不依赖旧桌面角色。
 utimensat(fd, NULL, times, 0) 更新该 fd 持有的 inode，改名或 unlink 不把它
 重定向到另一个同名文件；O_PATH 应拒绝。
+tmpfs 和带扩展时间字段的 ext inode 保存纳秒精度，``stat`` 和 ``statx`` 返回
+相同的时间。ext 文件系统按磁盘格式保存扩展纪元，旧 inode 按其字段精度保存。
+``UTIME_OMIT`` 保留相应字段，显式更新时间会同步记录 inode 的 ctime。
 
 ``fcntl(F_GETFL)`` 返回 ``O_PATH`` 以及打开时保留的 ``O_DIRECTORY`` 和
 ``O_NOFOLLOW``，不包含由 ``F_GETFD`` 查询的 close-on-exec 标志。复制描述符
 保留同一打开状态；``F_SETFL`` 和 ``ioctl`` 对 ``O_PATH`` 描述符返回 ``EBADF``。
+普通文件通过 ``F_GETFL`` 报告同步打开状态 ``O_SYNC`` 或 ``O_DSYNC``。
+通过副本调用 ``F_SETFL`` 更新非阻塞或追加状态时，同步状态保留在共享打开描述中。
 
 ``flock`` 支持普通文件和实际打开的设备节点，包括 ``/dev/console``。
 设备描述符以只读、只写或读写方式打开时，均可取得共享锁或独占锁。锁使用实际
@@ -90,6 +109,13 @@ PTY 主端支持 Linux 的 ``TIOCPKT`` 和 ``TIOCGPKT``，参数为指向 ``int`
 evdev 与 epoll
 ==============
 
+``/dev/input/event1`` 上报相对鼠标位移 ``REL_X``、``REL_Y`` 及滚轮
+``REL_WHEEL``。移动量保留硬件报文中的值，包括光标已经到达屏幕边缘时。
+``/dev/input/event2`` 接收 VMware 绝对定位的 ``ABS_X``、``ABS_Y``，
+轴范围固定为 0 至 65535。两个设备各自维护 ``EVIOCGKEY`` 查询状态。
+VMware 在按键期间切换坐标模式时，在上报按下的设备上释放该键。
+没有 VMware 绝对输入时，绝对设备不会产生坐标事件。
+
 ``EPOLLET`` 的输入就绪判断包含提供者事件进度。evdev 读取者排空队列后，
 下一批事件即使在再次调用 epoll 之前到达，也会产生新的 ``EPOLLIN``；无需
 先由 epoll 观察一次空队列。未读取且没有新输入时不重复生成边沿，
@@ -106,6 +132,14 @@ evdev 进度只取对应设备、VT 和 OFD grab 可见的事件；另一终端�
 读就绪，但等待外层不会消费内层事件。每条链最多包含四条 epoll 到 epoll 的
 监视关系；形成环或超出深度时返回 ``ELOOP``。直接或经 ``dup`` 别名监视
 自身返回 ``EINVAL``；目标的最后一个打开文件描述引用关闭后移除监视项。
+
+``EPOLLEXCLUSIVE`` 可在 ``EPOLL_CTL_ADD`` 中用于管道和套接字等支持等待的文件，
+使监视同一目标的 epoll 实例使用独占等待队列唤醒。一次就绪通知可能唤醒一个或多个
+实例，具体数量取决于源等待队列和通知事件。事件掩码只允许 ``EPOLLIN``、``EPOLLOUT``、
+``EPOLLERR``、``EPOLLHUP``、``EPOLLWAKEUP`` 和 ``EPOLLET``；``EPOLLPRI``、
+``EPOLLRDNORM``、``EPOLLRDBAND``、``EPOLLWRNORM``、``EPOLLWRBAND``、``EPOLLMSG``、
+``EPOLLONESHOT`` 和嵌套 epoll 均不允许。独占项不能通过 ``EPOLL_CTL_MOD`` 修改，
+需先删除，再以所需标志重新添加。普通轮询等待者仍会收到就绪通知。
 
 对 ``AF_UNIX`` 流套接字，对端读完一个发送片段或让满队列腾出空间时，边沿触发的
 监听会重新收到 ``EPOLLOUT``，即使两次等待之间没有观察到不可写状态。
@@ -128,10 +162,12 @@ ppoll 与信号掩码
 
 TCP 的 ``recvfrom/recvmsg`` 支持 ``MSG_PEEK``：重复预读保留相同的未读字节，
 不前移接收游标，也不为尚未消费的数据重新通告接收窗口。``MSG_DONTWAIT``
-只影响当前调用，不修改共享 OFD 的 ``O_NONBLOCK``。无数据时返回 ``EAGAIN``，
-有序关闭且队列排空时返回零。未实现的 TCP 接收标志，包括 ``MSG_WAITALL``、
-``MSG_OOB`` 与 ``MSG_TRUNC``，明确返回 ``EOPNOTSUPP``；不能静默消耗数据
-或把短读冒充所请求的完整语义。UDP、packet 和 UNIX 的标志支持由各协议处理。
+只影响当前调用。非阻塞接收在队列为空时返回 ``EAGAIN``，有序关闭且队列排空时返回零。
+``MSG_WAITALL`` 支持标量与向量接收，等待请求的全部字节。非阻塞接收、对端关闭、
+超时或信号中断可返回已传输的字节数。与 ``MSG_PEEK`` 组合时保留接收队列。
+与 ``MSG_TRUNC`` 组合时计算传输的字节数并跳过缓冲区写入。
+TCP 对 ``MSG_OOB`` 以及单独使用的 ``MSG_TRUNC`` 返回 ``EOPNOTSUPP``。
+UDP、packet 和 UNIX 的标志支持由各协议处理。
 标志定义参见 `POSIX socket 头文件 <https://pubs.opengroup.org/onlinepubs/9799919799.2024edition/basedefs/sys_socket.h.html>`_。
 
 ``AF_UNIX`` 和 ``AF_NETLINK`` 的 ``SOL_SOCKET/SO_REUSEADDR`` 使用原生 32 位

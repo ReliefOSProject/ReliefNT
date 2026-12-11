@@ -31,6 +31,10 @@ void kernel_spin_lock_irqsave(struct kernel_spinlock *lock, uint64_t *flags)
 void kernel_spin_unlock_irqrestore(struct kernel_spinlock *lock, uint64_t flags)
 { (void)lock; (void)flags; }
 int kernel_signal_fatal_pending(const struct task *task) { (void)task; return 0; }
+int kernel_signal_enqueue(struct task *task, bool process, int signal_number,
+                          const struct linux_siginfo *info)
+{ (void)task; (void)process; (void)signal_number; (void)info; return 0; }
+void pid_namespace_put(struct pid_namespace *ns) { assert(!ns); }
 void *kernel_malloc(size_t size)
 { return fail_kernel_allocation ? NULL : malloc(size); }
 void kernel_free(void *memory) { free(memory); }

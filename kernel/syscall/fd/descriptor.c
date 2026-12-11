@@ -113,10 +113,7 @@ int clear_task_file_result(struct task_file *file)
         sched_task_pidfd_put((struct task_identity *)(uintptr_t)file->aux);
     if (file->kind == TASK_FILE_KIND_FS_CONTEXT && file->aux && syscall_fs_context_release)
         syscall_fs_context_release((void *)(uintptr_t)file->aux);
-    if ((file->flags & TASK_FILE_FLAG_DEV_NODE) &&
-        (file->node.first_cluster == STORAGE_DEV_KIND_KEYBOARD ||
-         file->node.first_cluster == STORAGE_DEV_KIND_MOUSE) &&
-        file->aux2 != 0) {
+    if (task_device_is_evdev(file) && file->aux2 != 0) {
         input_evdev_release(file->node.first_cluster, file->aux2);
     }
     if(file->mount_write_access)vfs_path_write_put(&file->path_ref);
@@ -172,7 +169,7 @@ static struct task_file *task_file_promote(struct task_file *source)
 {
     if (source->description) return source->description;
     if (source->references) return source;
-    struct task_file *description = kernel_malloc(sizeof(*description));
+    struct task_file *description = kernel_malloc_accounted(sizeof(*description));
     if (!description) return NULL;
     *description = *source;
     description->references = 1;
@@ -369,7 +366,7 @@ int syscall_unshare_task_files(struct task *task)
     if (!old || old->references == 1) return 0;
     int ret = task_pty_materialize_stdio(task);
     if (ret < 0) return ret;
-    struct task_fd_table_state *copy = kernel_malloc(sizeof(*copy));
+    struct task_fd_table_state *copy = kernel_malloc_accounted(sizeof(*copy));
     if (!copy) return -RELIEFOS_ENOMEM;
     *copy = *old;
     copy->references = 1;
@@ -379,7 +376,7 @@ int syscall_unshare_task_files(struct task *task)
     copy->pty_fd_count = 0;
     copy->pty_fd_capacity = 0;
     if (old->file_extra_capacity) {
-        copy->file_extra = kernel_malloc(old->file_extra_capacity * sizeof(struct task_file));
+        copy->file_extra = kernel_malloc_accounted(old->file_extra_capacity * sizeof(struct task_file));
         if (!copy->file_extra) { kernel_free(copy); return -RELIEFOS_ENOMEM; }
         for (uint32_t i = 0; i < old->file_extra_capacity; ++i) copy->file_extra[i] = old->file_extra[i];
     }
@@ -539,6 +536,7 @@ void task_release_syscall_file(struct task *task)
 #ifdef CONFIG_SWAP
     task_socket_stage_cancel(task);
 #endif
+    if (task->tcp_receive.active) task_socket_cancel_receive(task);
     task_transfer_cancel(task);
     task_lookup_scope_cancel(task);
     module_file_cancel(task);

@@ -6,6 +6,46 @@
 #include <string.h>
 #include <linux/errno.h>
 #include <linux/limits.h>
+/* Drive the production parser at arbitrary chunk boundaries. */
+struct probe_visitor {
+    int (*visit)(void *, const struct initramfs_entry *, const uint8_t *);
+    void *context;
+    uint8_t data[128];
+};
+static int probe_start(void *opaque, const struct initramfs_entry *entry)
+{
+    struct probe_visitor *probe = opaque;
+    return entry ? 0 : probe->visit(probe->context, NULL, NULL);
+}
+static int probe_data(void *opaque, uint32_t offset, const uint8_t *bytes, uint32_t size)
+{
+    struct probe_visitor *probe = opaque;
+    assert(offset + size <= sizeof(probe->data));
+    memcpy(probe->data + offset, bytes, size);
+    return 0;
+}
+static int probe_end(void *opaque, const struct initramfs_entry *entry)
+{
+    struct probe_visitor *probe = opaque;
+    return probe->visit(probe->context, entry, probe->data);
+}
+static int scan(const void *image, size_t length,
+                int (*visit)(void *, const struct initramfs_entry *, const uint8_t *), void *context)
+{
+    if (!image && length) return -EINVAL;
+    const struct initramfs_visitor visitor = {probe_start, probe_data, probe_end};
+    struct probe_visitor probe = {.visit = visit, .context = context};
+    struct initramfs_parser parser = {.visitor = visit ? &visitor : NULL, .context = &probe};
+    const uint8_t *input = image;
+    while (length) {
+        size_t chunk = length > 79 ? 79 : length;
+        int rc = initramfs_feed(&parser, input, &chunk, false);
+        if (rc) return rc;
+        input += chunk;
+        length -= chunk;
+    }
+    return parser.state == INITRAMFS_PADDING ? 0 : -ENOEXEC;
+}
 static unsigned entries,trailers,gnu_entries,gnu_hard_data;
 static int stop_at;
 static void hex(char *at,uint32_t value)
@@ -37,22 +77,22 @@ static size_t append_padded(unsigned char *out, const char *name, uint32_t names
     memset(out + end, 0, total - end);
     return total;
 }
-static int visit(void *context,const struct initramfs_entry *entry)
+static int visit(void *context,const struct initramfs_entry *entry,const uint8_t *data)
 {
     assert(context==&entries);if(!entry){++trailers;return 0;}
     ++entries;if(stop_at && entries==(unsigned)stop_at)return -EAGAIN;
     assert(entry->inode==123 && entry->uid==42 && entry->gid==43 && entry->mtime==888 && entry->links==2);
     assert(!strcmp(entry->name,"sample") && entry->name_length==6 && entry->mode==0100640 &&
-        entry->size==6 && !memcmp(entry->data,"hello\n",6));return 0;
+        entry->size==6 && !memcmp(data,"hello\n",6));return 0;
 }
-static int visit_gnu(void *context,const struct initramfs_entry *entry)
+static int visit_gnu(void *context,const struct initramfs_entry *entry,const uint8_t *data)
 {
     (void)context;if(!entry){++trailers;return 0;}++gnu_entries;
     if(!strcmp(entry->name,"sample") || !strcmp(entry->name,"hard")) {
         assert(entry->links==2 && (entry->mode&0777)==0640);
-        if(entry->size){assert(entry->size==6 && !memcmp(entry->data,"hello\n",6));++gnu_hard_data;}
-    } else if(!strcmp(entry->name,"alias"))assert(entry->size==6 && !memcmp(entry->data,"sample",6));
-    else if(!strcmp(entry->name,"dir/中文"))assert(entry->size==4 && !memcmp(entry->data,"utf8",4));
+        if(entry->size){assert(entry->size==6 && !memcmp(data,"hello\n",6));++gnu_hard_data;}
+    } else if(!strcmp(entry->name,"alias"))assert(entry->size==6 && !memcmp(data,"sample",6));
+    else if(!strcmp(entry->name,"dir/中文"))assert(entry->size==4 && !memcmp(data,"utf8",4));
     else assert(!strcmp(entry->name,"dir") && !entry->size && (entry->mode&0170000)==0040000);
     return 0;
 }
@@ -60,47 +100,53 @@ int main(int argc,char **argv)
 {
     assert(argc==2);unsigned char image[8192],invalid[8192];
     size_t size=append(image,"sample",0100640,"hello\n",6,false);
-    assert(!initramfs_scan(image,size,visit,&entries) && entries==1 && !trailers);
-    assert(!initramfs_scan(image,size,NULL,NULL));
-    for(size_t length=1;length<110;++length)assert(initramfs_scan(image,length,NULL,NULL)==-ENOEXEC);
-    assert(!initramfs_scan(NULL,0,NULL,NULL));assert(initramfs_scan(NULL,1,NULL,NULL)==-EINVAL);
-    memcpy(invalid,image,size);invalid[6]='q';assert(initramfs_scan(invalid,size,NULL,NULL)==-ENOEXEC);
-    memcpy(invalid,image,size);hex((char *)invalid+94,0);assert(initramfs_scan(invalid,size,NULL,NULL)==-ENOEXEC);
-    memcpy(invalid,image,size);invalid[116]='x';assert(initramfs_scan(invalid,size,NULL,NULL)==-ENOEXEC);
-    memcpy(invalid,image,size);hex((char *)invalid+54,UINT32_MAX);assert(initramfs_scan(invalid,size,NULL,NULL)==-ENOEXEC);
+    assert(!scan(image,size,visit,&entries) && entries==1 && !trailers);
+    assert(!scan(image,size,NULL,NULL));
+    for(size_t length=1;length<110;++length)assert(scan(image,length,NULL,NULL)==-ENOEXEC);
+    assert(!scan(NULL,0,NULL,NULL));assert(scan(NULL,1,NULL,NULL)==-EINVAL);
+    memcpy(invalid,image,size);invalid[6]='q';assert(scan(invalid,size,NULL,NULL)==-ENOEXEC);
+    memcpy(invalid,image,size);hex((char *)invalid+94,0);assert(scan(invalid,size,NULL,NULL)==-ENOEXEC);
+    memcpy(invalid,image,size);invalid[116]='x';assert(scan(invalid,size,NULL,NULL)==-ENOEXEC);
+    memcpy(invalid,image,size);hex((char *)invalid+54,UINT32_MAX);assert(scan(invalid,size,NULL,NULL)==-ENOEXEC);
     size_t crc_size=append(invalid,"sample",0100640,"hello\n",6,true);
-    assert(!initramfs_scan(invalid,crc_size,NULL,NULL));invalid[120]^=1;
-    assert(initramfs_scan(invalid,crc_size,NULL,NULL)==-EBADMSG);
-    size_t bad=append(invalid,"dir",0040755,"x",1,false);assert(initramfs_scan(invalid,bad,NULL,NULL)==-ENOEXEC);
-    bad=append(invalid,"link",0120777,NULL,0,false);assert(initramfs_scan(invalid,bad,NULL,NULL)==-ENOEXEC);
-    entries=0;stop_at=1;assert(initramfs_scan(image,size,visit,&entries)==-EAGAIN && entries==1);stop_at=0;
+    assert(!scan(invalid,crc_size,NULL,NULL));invalid[120]^=1;
+    assert(scan(invalid,crc_size,NULL,NULL)==-EBADMSG);
+    size_t bad=append(invalid,"dir",0040755,"x",1,false);assert(scan(invalid,bad,NULL,NULL)==-ENOEXEC);
+    bad=append(invalid,"link",0120777,NULL,0,false);assert(scan(invalid,bad,NULL,NULL)==-ENOEXEC);
+    entries=0;stop_at=1;assert(scan(image,size,visit,&entries)==-EAGAIN && entries==1);stop_at=0;
     size_t total=size+append(image+size,"TRAILER!!!",0,NULL,0,false);
     image[total++]=0;image[total++]=0;image[total++]=0;
-    total+=append(image+total,"sample",0100640,"hello\n",6,true);
-    entries=trailers=0;assert(!initramfs_scan(image,total,visit,&entries) && entries==2 && trailers==1);
+    size_t next=total+1;
+    size_t member=append(image+next,"sample",0100640,"hello\n",6,true);
+    memcpy(invalid,image,total);
+    memcpy(invalid+total,image+next,member);
+    assert(scan(invalid,total+member,NULL,NULL)==-ENOEXEC);
+    image[total++]=0;
+    total+=member;
+    entries=trailers=0;assert(!scan(image,total,visit,&entries) && entries==2 && trailers==1);
     /* dracut-cpio aligns file data with extra NULs inside c_namesize. */
     size_t padded = append_padded(image, "sample", 4096 - 110,
                                   0100640, "hello\n", 6, false);
     entries = trailers = 0;
-    assert(!initramfs_scan(image, padded, visit, &entries) && entries == 1);
+    assert(!scan(image, padded, visit, &entries) && entries == 1);
     image[117] = 'x';
-    assert(initramfs_scan(image, padded, NULL, NULL) == -ENOEXEC);
+    assert(scan(image, padded, NULL, NULL) == -ENOEXEC);
     padded = append_padded(image, "sample", LINUX_PATH_MAX,
                            0100640, "hello\n", 6, true);
     entries = 0;
-    assert(!initramfs_scan(image, padded, visit, &entries) && entries == 1);
+    assert(!scan(image, padded, visit, &entries) && entries == 1);
     padded = append_padded(image, "sample", LINUX_PATH_MAX + 1,
                            0100640, "hello\n", 6, false);
-    assert(initramfs_scan(image, padded, NULL, NULL) == -ENOEXEC);
+    assert(scan(image, padded, NULL, NULL) == -ENOEXEC);
     total = append_padded(image, "TRAILER!!!", 64, 0, NULL, 0, false);
     total += append_padded(image + total, "sample", 128,
                             0100640, "hello\n", 6, true);
     entries = trailers = 0;
-    assert(!initramfs_scan(image, total, visit, &entries) && entries == 1 && trailers == 1);
-    unsigned char gzip[]={0x1f,0x8b,0x08,0};assert(initramfs_scan(gzip,sizeof(gzip),NULL,NULL)==-EOPNOTSUPP);
+    assert(!scan(image, total, visit, &entries) && entries == 1 && trailers == 1);
+    unsigned char gzip[]={0x1f,0x8b,0x08,0};assert(scan(gzip,sizeof(gzip),NULL,NULL)==-ENOEXEC);
     FILE *file=fopen(argv[1],"rb");assert(file && !fseek(file,0,SEEK_END));long length=ftell(file);
     assert(length>0 && !fseek(file,0,SEEK_SET));unsigned char *gnu=malloc(length);assert(gnu);
     assert(fread(gnu,1,length,file)==(size_t)length && !fclose(file));
-    trailers=0;assert(!initramfs_scan(gnu,length,visit_gnu,NULL) && gnu_entries==5 && gnu_hard_data==1 && trailers==1);free(gnu);
+    trailers=0;assert(!scan(gnu,length,visit_gnu,NULL) && gnu_entries==5 && gnu_hard_data==1 && trailers==1);free(gnu);
     puts("PASS actual newc decoder: bounds/hex/NUL/type/CRC, padded names/trailers, PATH_MAX, concatenation, callback errors and independent GNU UTF8/hardlinks");
 }

@@ -12,6 +12,7 @@
 #endif
 
 #include <reliefnt/arch.h>
+#include <reliefnt/coredump.h>
 #include <reliefnt/smp.h>
 #include <reliefnt/futex.h>
 #include <reliefnt/wait.h>
@@ -91,7 +92,23 @@ static void signal_context_restore(struct trap_frame *frame,
     frame->ss = 0x1b;
 }
 
-static void signal_default_action(struct task *task, int sig)
+/** @brief Identify signals whose default Linux disposition includes a core dump.
+ * @param sig Native signal number. @return True for a core-producing disposition.
+ */
+static bool signal_coredump(int sig)
+{
+    const uint32_t mask = (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) |
+        (1u << 7) | (1u << 8) | (1u << 11) | (1u << 24) | (1u << 25) | (1u << 31);
+    return sig > 0 && sig < 32 && (mask & (1u << sig));
+}
+
+/** @brief Apply the default Linux disposition to an admitted signal.
+ * @param task Target task. @param sig Native signal number.
+ * @param frame Live or saved user context, nullable outside signal delivery.
+ * @param info Delivered siginfo, nullable outside signal delivery.
+ */
+static void signal_default_action(struct task *task, int sig,
+                                  const struct trap_frame *frame, const struct linux_siginfo *info)
 {
     if (!task || task->state == TASK_EXITED) return;
     /* The global init process survives default signal actions.  Caught
@@ -112,6 +129,8 @@ static void signal_default_action(struct task *task, int sig)
     case 28: /* SIGWINCH */
         return;
     default:
+        if (frame && info && signal_coredump(sig) && coredump_start)
+            coredump_start(task, frame, info);
         task->exit_signal = (uint32_t)sig;
         {
             struct task *leader = sched_find(sched_task_tgid(task));
@@ -173,9 +192,10 @@ int kernel_signal_queue_task_info(struct task *task, int signal_number,
         return -1;
     }
     if (signal_number == 0) return 0;
+    if (task->ptrace_exit_pending && signal_number != LINUX_SIGKILL) return 0;
     bit = 1ULL << (uint32_t)(signal_number - 1);
     action = signal_action(task, signal_number);
-    if (signal_number == 18) signal_default_action(task, signal_number);
+    if (signal_number == 18) signal_default_action(task, signal_number, NULL, NULL);
     if (signal_number >= 19 && signal_number <= 22)
         sched_signal_discard(task, 18);
 
@@ -183,7 +203,7 @@ int kernel_signal_queue_task_info(struct task *task, int signal_number,
         !((task->blocked_signals | task->sigwait_mask) & bit)) {
         return 0;
     }
-    if (signal_number != 9 && signal_number != 19 &&
+    if (!task->ptrace_tracer_pid && signal_number != 9 && signal_number != 19 &&
         !((task->blocked_signals | task->sigwait_mask) & bit) && action &&
         (action->handler == 1 || (!action->handler && kernel_signal_default_ignored(signal_number)))) {
         return 0;
@@ -198,6 +218,10 @@ int kernel_signal_queue_task_info(struct task *task, int signal_number,
     }
     if (signal_number != 9 && signal_number != 19 &&
         (task->blocked_signals & bit) && !(task->sigwait_mask & bit)) {
+        return 0;
+    }
+    if (task->ptrace_tracer_pid && signal_number != LINUX_SIGKILL) {
+        sched_wake_interruptible(task);
         return 0;
     }
     if (signal_number != 9 && signal_number != 19 &&
@@ -217,11 +241,12 @@ int kernel_signal_queue_task_info(struct task *task, int signal_number,
 
     if (sched_vfork_waiting(task)) {
         int fatal = kernel_signal_fatal_pending(task);
-        if (fatal) signal_default_action(task, fatal);
+        if (fatal) signal_default_action(task, fatal, NULL, NULL);
         return 0;
     }
+    if (coredump_defer_signal && signal_coredump(signal_number) && coredump_defer_signal(task)) return 0;
     kernel_signal_flush(task, false, bit);
-    signal_default_action(task, signal_number);
+    signal_default_action(task, signal_number, NULL, NULL);
     return 0;
 }
 
@@ -277,8 +302,6 @@ static int signal_setup_frame(struct task *task, int sig,
                                 ? task->sigsuspend_saved_mask
                                 : task->blocked_signals;
     user_frame.info = *info;
-    if (sched_rseq_notify(task, frame, smp_current_cpu(), true) < 0)
-        return -LINUX_EFAULT;
     if (task->restart_syscall) {
         uint64_t nr = task->restart_syscall - 1;
 #ifdef CONFIG_SWAP
@@ -311,11 +334,7 @@ static int signal_setup_frame(struct task *task, int sig,
             restart = true;
         uint64_t received = task->socket_receive_done;
         bool batch = task->mmsg.active;
-#ifdef CONFIG_SWAP
-        int socket_output_error=batch?0:task_socket_signal_finish(task);
-#else
-        int socket_output_error=0;
-#endif
+        int socket_output_error = batch ? 0 : task_socket_signal_finish(task);
         int64_t batch_result = batch ? task_socket_mmsg_interrupt(task, received) : 0;
         received = task_socket_cancel_receive(task);
         if (task->regular_io.active) {
@@ -323,6 +342,8 @@ static int signal_setup_frame(struct task *task, int sig,
         }
         uint64_t vector_received=task_vector_progress(task);
         if(vector_received)received=vector_received;
+        if (task->regular_io.active)
+            received += task->regular_io.cgroup_command_bytes;
         int64_t transfer_result=task->transfer_io ? task_transfer_interrupt(task) : 0;
         if(transfer_result>0)received=(uint64_t)transfer_result;
         task_release_syscall_file(task);
@@ -334,20 +355,17 @@ static int signal_setup_frame(struct task *task, int sig,
         }
         if (sleeping) {
             struct linux_timespec clock_value;
-            uint64_t now = task->nanosleep_deadline;
-            if (!time_clock_get(task->nanosleep_clock, &clock_value)) {
-                const uint64_t tick_ns = 1000000000ULL / RELIEFNT_TICK_HZ;
-                now = (uint64_t)clock_value.tv_sec * RELIEFNT_TICK_HZ +
-                    (uint64_t)clock_value.tv_nsec / tick_ns +
-                    ((uint64_t)clock_value.tv_nsec % tick_ns != 0);
-            }
-            uint64_t ticks = task->nanosleep_deadline > now ? task->nanosleep_deadline - now : 0;
-            struct linux_timespec remaining = {(int64_t)(ticks / RELIEFNT_TICK_HZ),
-                (int64_t)((ticks % RELIEFNT_TICK_HZ) * (1000000000ULL / RELIEFNT_TICK_HZ))};
+            uint64_t deadline = task->nanosleep_deadline_ns;
+            uint64_t now = deadline;
+            if (!time_clock_get(task->nanosleep_clock, &clock_value))
+                now = time_timespec_ns(clock_value.tv_sec, clock_value.tv_nsec);
+            uint64_t left = deadline > now ? deadline - now : 0;
+            struct linux_timespec remaining = {left / RELIEFNT_NSEC_PER_SEC,
+                                               left % RELIEFNT_NSEC_PER_SEC};
             if (task->nanosleep_remaining &&
                 user_copy_to_task(task, task->nanosleep_remaining, &remaining, sizeof(remaining)) < 0)
                 frame->rax = (uint64_t)-14LL;
-            task->nanosleep_deadline = task->nanosleep_remaining = 0;
+            task->nanosleep_deadline_ns = task->nanosleep_remaining = 0;
         }
         if (task->waiting_queue) kernel_wait_queue_remove(task->waiting_queue, task);
         syscall_record_lock_cancel(task);
@@ -502,9 +520,15 @@ static int signal_deliver_pending_locked(struct task *task, struct trap_frame *f
         task->state == TASK_EXITED) {
         return 0;
     }
+    if (sched_task_pending(task) & (1ULL << (LINUX_SIGKILL - 1))) {
+        if (kernel_signal_dequeue(task, 1ULL << (LINUX_SIGKILL - 1), &info))
+            signal_default_action(task, LINUX_SIGKILL, NULL, NULL);
+        return 0;
+    }
+    if (task->ptrace_stopped || task->ptrace_exit_pending) return 0;
     if (sched_vfork_waiting(task)) {
         int fatal = kernel_signal_fatal_pending(task);
-        if (fatal) signal_default_action(task, fatal);
+        if (fatal) signal_default_action(task, fatal, NULL, NULL);
         return 0;
     }
     /* A completed PI acquisition owns its user lock word. Consume the result
@@ -522,27 +546,45 @@ static int signal_deliver_pending_locked(struct task *task, struct trap_frame *f
     int sig;
     for (;;) {
         uint64_t allowed = ~(task->blocked_signals | task->sigwait_mask);
-        if (prepare) {
-            sig = kernel_signal_peek(task, allowed);
-            if (!sig) break;
-            action = signal_action(task, sig);
-            if (action && action->handler && action->handler != 1) {
-                ret = signal_prepare_frame(task, action, frame);
-                if (ret == SWAP_STORAGE_CONTENDED) return ret;
-            }
-            /* Do not consume a newly queued, unprepared signal. */
-            allowed &= 1ULL << (sig - 1);
-        }
-        sig = kernel_signal_dequeue(task, allowed, &info);
-        if (!sig) { if (prepare) continue; break; }
+        int rseq_result = 0;
+        bool resumed = task->ptrace_signal_ready;
+        sig = resumed ? task->ptrace_signal_info.signo : kernel_signal_peek(task, allowed);
+        if (!sig) break;
         uint64_t bit = 1ULL << (uint32_t)(sig - 1);
-        action = signal_action(task, sig);
-        if (!action || action->handler == 0 || action->handler == 1) {
-            if (!action || action->handler != 1) signal_default_action(task, sig);
-            if (task->state == TASK_EXITED || task->state == TASK_STOPPED) return 0;
+        if (resumed && (task->blocked_signals & bit)) {
+            ret = kernel_signal_enqueue(task, false, sig, &task->ptrace_signal_info);
+            if (ret) return SWAP_STORAGE_CONTENDED;
+            task->ptrace_signal_ready = false;
             continue;
         }
-        ret = signal_setup_frame(task, sig, action, frame, &info);
+        action = signal_action(task, sig);
+        bool tracing = !resumed && task->ptrace_tracer_pid && ptrace_signal_stop;
+        if (prepare && !tracing) {
+            if (action && action->handler > 1) {
+                ret = signal_prepare_frame(task, action, frame);
+                if (ret == SWAP_STORAGE_CONTENDED) return ret;
+                rseq_result = sched_rseq_notify(task, frame, smp_current_cpu(), true);
+                if (rseq_result == SWAP_STORAGE_CONTENDED) return rseq_result;
+            }
+        }
+        if (resumed) {
+            info = task->ptrace_signal_info;
+            task->ptrace_signal_ready = false;
+        } else {
+            /* Do not consume a newly queued, unprepared signal. */
+            sig = kernel_signal_dequeue(task, allowed & bit, &info);
+            if (!sig) continue;
+            if (tracing && ptrace_signal_stop(task, &info)) return 0;
+        }
+        action = signal_action(task, sig);
+        if (!action || action->handler == 0 || action->handler == 1) {
+            if (!action || action->handler != 1) signal_default_action(task, sig, frame, &info);
+            if (task->state == TASK_EXITED || task->state == TASK_STOPPED ||
+                task->ptrace_exit_pending) return 0;
+            continue;
+        }
+        if (!prepare) rseq_result = sched_rseq_notify(task, frame, smp_current_cpu(), true);
+        ret = rseq_result < 0 ? rseq_result : signal_setup_frame(task, sig, action, frame, &info);
         if (ret < 0) {
             /* Linux force_sigsegv(): a broken signal stack must not silently
              * discard the signal and return to the interrupted program. */
@@ -593,9 +635,14 @@ int kernel_signal_deliver_pending_outer(struct task *task, struct trap_frame *fr
 {
     if (!kernel_execution_is_outermost()) return -EDEADLK;
 #ifdef CONFIG_SWAP
-    if (task && (sched_exec_staged(task) || task_socket_stage_receive_accepted(task) ||
+    if (task && !task->ptrace_stopped &&
+        !(sched_task_pending(task) & (1ULL << (LINUX_SIGKILL - 1))) &&
+        (sched_exec_staged(task) || task_socket_stage_receive_accepted(task) ||
                  task_socket_batch_accepted(task) ||
                  (task->restart_syscall && task->sysv_msg.completed))) {
+        /* Traced signals remain pending until the admitted operation reaches
+         * its return boundary, where signal-delivery stops are safe. */
+        if (task->ptrace_tracer_pid) return 0;
         /* A committed exec cannot return to the old handler image; an
          * accepted socket or SysV message must finish its bounded copy first. Keep
          * caught signals queued; preserve ignore and default actions. */
@@ -611,7 +658,7 @@ int kernel_signal_deliver_pending_outer(struct task *task, struct trap_frame *fr
             }
             struct linux_siginfo info;
             if (kernel_signal_dequeue(task, bit, &info) && (!action || !action->handler))
-                signal_default_action(task, sig);
+                signal_default_action(task, sig, NULL, NULL);
             if (task->state == TASK_EXITED || task->state == TASK_STOPPED) break;
         }
         return 0;
@@ -754,7 +801,7 @@ void kernel_signal_reset_handlers(struct task *task)
     task->signal_stack_size = 0;
     task->signal_stack_flags = 0;
     task->restart_syscall = 0;
-    task->nanosleep_deadline = task->nanosleep_remaining = 0;
+    task->nanosleep_deadline_ns = task->nanosleep_remaining = 0;
     task->sigwait_deadline = task->sigwait_mask = 0;
     task->sigwait_active = 0;
     for (int sig = 1; sig < LINUX_NSIG; ++sig) {

@@ -169,14 +169,16 @@ int vfs_namespace_sync(struct vfs_namespace *ns)
     return error;
 }
 
-int vfs_path_utimens(const struct vfs_path *path,int64_t atime,int64_t mtime,bool set_atime,bool set_mtime)
+int vfs_path_utimens(const struct vfs_path *path,const struct linux_timespec *atime,
+                     const struct linux_timespec *mtime)
 {
     if(!vfs_path_valid(path))return -EINVAL;
+    if(!atime && !mtime)return 0;
     if(vfs_path_mount_flags(path)&MS_RDONLY)return -EROFS;
     int rc=path->mount->ops->utimens ?
-        path->mount->ops->utimens(path->mount->context,&path->dentry->node,atime,mtime,set_atime,set_mtime) : -EOPNOTSUPP;
-    if(!rc && vfs_notify_event && (set_atime || set_mtime)) {
-        uint32_t event=set_atime && set_mtime ? IN_ATTRIB : set_atime ? IN_ACCESS : IN_MODIFY;
+        path->mount->ops->utimens(path->mount->context,&path->dentry->node,atime,mtime) : -EOPNOTSUPP;
+    if(!rc && vfs_notify_event) {
+        uint32_t event=atime && mtime ? IN_ATTRIB : atime ? IN_ACCESS : IN_MODIFY;
         vfs_notify_event(path,event);
     }
     return rc;

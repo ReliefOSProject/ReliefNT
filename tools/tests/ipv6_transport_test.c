@@ -580,3 +580,19 @@ int netdev_send(uint32_t index, const void *frame, uint32_t length)
 int net_ipv4_send_raw_on(struct net_namespace *ns, uint32_t index, uint32_t destination, uint32_t source,
     uint8_t protocol, bool hdrincl, const void *data, uint32_t length)
 { (void)index; if (ns) return -LINUX_ENETUNREACH; return net_ipv4_send_raw(destination,source,protocol,hdrincl,data,length); }
+
+struct net_interface *net_interface_get(struct net_namespace *ns, uint32_t index)
+{
+    static struct net_interface ethernet = {.index = 2, .up = true};
+    return !ns && index >= 2 ? &ethernet : NULL;
+}
+uint32_t net_interface_mtu(const struct net_interface *iface)
+{ assert(iface); return 1500; }
+
+bool net_interface_is_up(struct net_namespace *ns, uint32_t index)
+{ return net_interface_is_ready(ns, index); }
+
+const uint8_t *net_interface_mac(struct net_namespace *ns, uint32_t index)
+{ assert(!ns); return netdev_mac(index); }
+int net_interface_transmit(struct net_namespace *ns, uint32_t index, const void *data, uint32_t length)
+{ assert(!ns); return netdev_send(index, data, length); }

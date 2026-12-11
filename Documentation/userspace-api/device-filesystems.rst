@@ -44,6 +44,12 @@ tmpfs 挂载，根目录归 root，权限为 ``01777``。初始命名空间组�
 ``stderr`` 使用指向 ``/proc/self/fd`` 及对应描述符的符号链接。
 ``pts`` 和 ``shm`` 提供独立文件系统的挂载目录。
 
+x86-64 优先使用可用的 ``RDSEED`` 或 ``RDRAND``，也可用通过健康检查的 CPU
+执行时间抖动初始化 ChaCha20 随机数生成器。内核会定期尝试重新播种。
+随机源尚未就绪时，``getrandom()`` 默认等待，带 ``GRND_NONBLOCK`` 返回
+``EAGAIN``。``GRND_INSECURE`` 和读取 ``/dev/urandom`` 可取得早期输出。
+向两个随机设备写入数据会混入生成器状态，写入的数据不计入熵。
+
 devtmpfs 挂载选项
 -----------------
 
@@ -154,6 +160,19 @@ cgroup v2
 ``chmod``/``chown`` 变更某个 inode 不会影响同组的其他 inode；只读挂载
 拒绝变更。控制器停用并重新启用时生成新的控制文件，旧文件的权限不会继承。
 
+命名空间
+--------
+
+``CLONE_NEWCGROUP`` 将调用者当前所属控制组设为新命名空间的根。
+``/proc/<pid>/cgroup`` 相对于读取进程的命名空间根显示路径。新建 cgroup2 挂载
+从该根显示子树，``fsopen()`` 创建的配置描述符保留当时的命名空间。
+``setns()`` 接受 ``/proc/<pid>/ns/cgroup`` 句柄，要求调用方和目标所有者的用户
+命名空间都授予 ``CAP_SYS_ADMIN``。
+
+初始 cgroup 命名空间可以启用 ``nsdelegate``。启用后，通过控制文件发起的迁移
+要求源组和目的组都位于打开文件时的命名空间根以下。该根的控制文件仅允许
+写入用于委派的接口，包括 ``cgroup.procs`` 和 ``cgroup.subtree_control``。
+
 权限委派
 --------
 
@@ -166,6 +185,8 @@ cgroup v2
 可写控制文件在打开时检查其精确 inode 的权限，成功打开的描述符保留写入授权。
 随后更改权限或调用者凭据不撤销该描述符的授权；重新打开及直接路径写入检查
 当时的权限。非法配额命令返回 ``EINVAL`` 并保留原上限，只读挂载返回 ``EROFS``。
+非根组的 ``cgroup.kill`` 是只写控制文件。写入 ``1`` 会向该组及所有后代
+组中的进程发送进程级 ``SIGKILL``。
 
 迁移进程需要对目的组的 ``cgroup.procs`` 有写权限，也需要对源组与目的组最近
 共同祖先的 ``cgroup.procs`` 有写权限。共同祖先可以是源组或目的组自身。
@@ -182,18 +203,23 @@ cgroup v2
 不依赖控制组层级挂载在何处。
 
 非根组的 ``cgroup.events`` 中，``populated`` 表示本组或后代是否仍有活线程，
-不包含僵尸。其变化与 ``pids.events``、``pids.events.local`` 的变化由 VFS worker
-合并后发出 inotify ``IN_MODIFY``。被删除的组或已停用的控制器文件不再接受读写；
+不包含僵尸；``frozen`` 表示冻结请求已对本组和后代生效，且本组不再有运行中的线程。
+写入非根组的 ``cgroup.freeze`` 为 ``1`` 会请求冻结整个子树，写入 ``0`` 会清除该组的
+本地请求。读取该文件只报告本地请求，因此父组冻结时，子组可显示 ``0``，而
+``cgroup.events`` 显示 ``frozen 1``。对 ``cgroup.events`` 使用 ``poll`` 或 ``epoll``
+监听 ``POLLPRI`` 可获知 ``populated`` 或 ``frozen`` 的变化；从偏移 0 读取该文件
+会确认当前值。``pids.events``、``pids.events.local`` 的变化由 VFS worker 合并后
+发出 inotify ``IN_MODIFY``。被删除的组或已停用的控制器文件不再接受读写；
 保留的 inode 不会指向后来创建的同名组或文件。仍保留成员引用的僵尸显示
 `` (deleted)`` 后缀。
 
-CPU 使用统计
-------------
+CPU 控制器与用量
+----------------
 
 每个组始终提供只读的 ``cpu.stat``，依次输出 ``usage_usec``、``user_usec``
 和 ``system_usec`` 三行。总量为用户态与内核态时间之和，每项均以微秒表示，
-达到 64 位无符号上限时饱和。当前时钟为 100 Hz，统计分辨率为 10,000 微秒；
-多个 CPU 的实际运行时间累加。
+达到 64 位无符号上限时饱和。组内任务的实际运行时间使用调度器的单调时钟以微秒结算，
+在多个 CPU 上并行运行的时间分别累加。
 
 每段 CPU 时间计入当时所属的组及其所有祖先；根组同时统计直接归属根组的任务。
 读取先在调度器锁下结算所有在线 CPU，重复读取仅累计新增的时间。进程迁移先
@@ -201,15 +227,65 @@ CPU 使用统计
 
 任务进入就绪、阻塞或退出状态后，仍持有 CPU 归属的最后一段执行继续计入原组，
 直至 CPU 归属退休。删除子组后，祖先保留已累计的历史；同名新组从零开始。
-CPU 使用统计作为基础控制文件提供，``cgroup.controllers`` 反映实际可用的
-调度控制器。
+``cpu`` 控制器由根组向下启用后，子组出现可写 ``cpu.max``，并在
+``cpu.stat`` 中增加 ``nr_periods``、``nr_throttled`` 和 ``throttled_usec``。
+``cpu.max`` 接受 ``max <period>`` 或 ``<quota> <period>``，时间单位为微秒。
+省略 period 时保留当前周期。period 范围为 1,000 至 1,000,000，有限 quota
+至少为 1,000，默认为无限。组内各 CPU 共用配额，超出配额的任务等到下一周期。
+本地 APIC 可以提前触发调度，在短配额用尽和空闲 CPU 等待配额补充时使用。
+
+``cpu.weight`` 默认为 100，允许设置 1 至 10,000。兄弟组竞争 CPU 时，公平调度器
+按权重分配时间，组内任务继续按 nice 值竞争。多核上的组权重按各 CPU 的就绪负载
+分配，嵌套组在父组的份额内竞争。``cpu.weight.nice`` 可用 -20 至 19 设置同一个
+权重，读取时返回最接近的 nice 值。根组没有这两个控制文件。
+
+CPU 计量和节流适用于当前公平调度用户任务。``cpu.stat`` 的基础用量行始终可见，
+扩展节流计数仅在该组启用 CPU 控制器时出现。
+
+内存控制器
+----------
+
+``memory`` 控制器由根组向下启用后，子组提供 ``memory.current``、
+``memory.stat``、可写的 ``memory.high`` 和 ``memory.max``、``memory.events`` 和
+``memory.events.local``。内核把匿名页、文件页缓存、共享内存和页表计入
+首次分配所在的组及其祖先。文件对象、任务对象和管道缓冲区等内核分配也计入
+限额。进程迁移后，新分配计入目标组，共享物理页只计一次。原组保留已有分配
+的记账，直至最后一个引用释放。换出页保留原组归属，换入时恢复驻留记账。
+
+``memory.max`` 默认是 ``max``，有限值向下按页对齐。达到限额时，内核在
+受限子树内回收文件页或换出匿名页和共享页。回收不足时，在该子树内选择
+OOM 目标。降低限额的阻塞写入会运行回收，使用 ``O_NONBLOCK`` 的写入
+由后续分配触发限额处理。``memory.events`` 累计子树事件，
+``memory.events.local`` 记录本组事件。
+
+``memory.high`` 默认是 ``max``，有限值同样向下按页对齐。用量超过该值时，
+内核在受限子树中尝试回收，回收不足时会节流引起超限的内存分配。
+这是可暂时超过的软限额，回收过程不会触发 OOM。阻塞写入会尝试降到新限额，
+带 ``O_NONBLOCK`` 的写入由后续分配触发回收。分配者超限回收时更新
+``memory.events`` 和 ``memory.events.local`` 的 ``high`` 计数。
+可用 inotify 的 ``IN_MODIFY``、``POLLPRI`` 或 ``EPOLLPRI`` 监听事件变化。
+从偏移 0 读取事件文件会确认当前事件。
+
+启用 ``CONFIG_SWAP`` 时，子组提供 ``memory.swap.current`` 和可写的
+``memory.swap.max``。用量按字节统计本组和后代持有的交换槽，默认上限为
+``max``，有限值向下按页对齐。分配交换槽同时检查页所属组和各级祖先的额度，
+每个共享页的交换槽只计一次。降低上限会限制后续换出，已换出的页保留到原有引用释放。
+``memory.swap.events`` 记录因组上限失败的 ``max`` 事件和全部交换槽分配失败的
+``fail`` 事件，支持与 ``memory.events`` 相同的通知方式。
 
 PID 配额
 --------
 
-``pids`` 是唯一支持的控制器。向 ``cgroup.subtree_control`` 写 ``+pids``，
-可为直接子组启用 ``pids.max``、``pids.current``、``pids.peak`` 和事件计数。
-非根组必须先从父组继承控制器，才能向下启用。已经向下启用的控制器须从下往上停用。
+``cgroup.controllers`` 在根组列出 ``cpu memory pids``。向
+``cgroup.subtree_control`` 写入可独立启用这三个控制器，例如 ``+cpu +memory +pids``。
+非根组必须先从父组继承相应控制器，才能向下启用。非根组有直接成员时，启用
+``memory`` 返回 ``EBUSY``。仅有后代组含成员时可以向下启用控制器。
+非根组可在子组均无成员时，同时保留直接成员并为子组启用 ``cpu`` 或 ``pids``。
+此时 ``cgroup.type`` 为 ``domain threaded``，后代域组显示 ``domain invalid``。
+向无效域迁入进程或在其中启用子组控制器，以及在 ``domain threaded`` 组启用
+``memory``，均返回 ``EOPNOTSUPP``。停用控制器须从下往上进行。
+
+``pids`` 控制器向子组提供 ``pids.max``、``pids.current``、``pids.peak`` 和事件计数。
 ``pids.max`` 默认为 ``max``。降低上限或迁移线程可以使计数超过上限；以后创建的
 线程若超过本组或祖先的上限，则返回 ``EAGAIN``。
 
@@ -218,9 +294,7 @@ PID 配额
 归属已退休。带 ``WNOWAIT`` 的等待不回收配额。
 ``pids.events.local`` 记录本组触发的拒绝，``pids.events`` 还累计后代的拒绝。
 
-不支持 cgroup v1、threaded 模式、cgroup namespace 或其他控制器。
-``nsdelegate``、``memory_recursiveprot`` 只接受为兼容性挂载参数，不启用相应功能。
-通知仅支持 inotify，不支持通过 ``POLLPRI`` 订阅状态变化。
+``memory_recursiveprot`` 是兼容性挂载参数。
 
 验证范围
 ========
@@ -230,6 +304,15 @@ PID 配额
 选项、绑定、端点生命周期、编号回收及失败回滚。``tools/test_linux_pty.py``
 覆盖 PTY ABI、会话与主端挂断行为。控制组挂载、委派边界及 inotify 也由
 ``tools/test_mount_backend.py`` 覆盖；``tools/test_cgroup_scheduler.py`` 检查真实
-调度器的配额拒绝、创建回滚、退出及回收，以及双 CPU 用户态与内核态统计、
-迁移结算、退出尾段、空闲 CPU 和已删除子组的历史。来宾启动、udev 和 systemd
-集成需要另行验证。
+调度器的 PID 配额拒绝、创建回滚、退出及回收，双 CPU 用户态与内核态统计、
+迁移结算、退出尾段、空闲 CPU 和已删除子组的历史，以及 ``cpu.max`` 节流和
+``memory.max`` 页记账。``tools/tests/cgroup_memory_abi_test.c`` 对照 Linux 来宾
+验证迁移、共享页归属、祖先限额和降限时的 OOM 行为。udev 和 systemd 集成
+需要另行验证。
+
+``tools/tests/cgroup_memory_high_abi_test.c`` 对照 Linux 来宾验证
+``memory.high`` 的页对齐、阻塞和非阻塞写入、文件页回收、分配者节流、
+层级事件通知以及停用和重新启用控制器时的描述符行为。
+
+``tools/tests/cgroup_swap_max_abi_test.c`` 在 VirtIO-Block 交换区上对照 Linux
+验证组和祖先的 Swap 上限、当前用量、事件，以及私有匿名页和 memfd 页换入后的内容。

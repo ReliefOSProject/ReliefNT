@@ -1,6 +1,7 @@
 /* Real range writer and inode codec; allocation-free journal/map/cache seams
  * expose scratch lifetime without counting unrelated cache/journal workspaces.
  * The independent image write suite covers those implementations together. */
+#include <linux/time.h>
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -45,6 +46,14 @@ void storage_memcpy(void *out, const void *in, size_t bytes) { memcpy(out, in, b
 void storage_memzero(void *out, size_t bytes) { memset(out, 0, bytes); }
 int time_wall_clock(struct reliefos_time_info *now)
 { *now = (struct reliefos_time_info){.unix_seconds = 1790640000}; return 0; }
+
+int time_clock_get(int32_t clock,struct linux_timespec *out)
+{
+    struct reliefos_time_info wall;
+    if (clock != LINUX_CLOCK_REALTIME || time_wall_clock(&wall)) return -22;
+    *out=(struct linux_timespec){(int64_t)wall.unix_seconds,0};
+    return 0;
+}
 
 static uint8_t *block(uint64_t physical)
 {

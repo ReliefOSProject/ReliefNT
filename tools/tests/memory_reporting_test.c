@@ -13,6 +13,9 @@ static unsigned long query_walks;
 static bool measure_fault_context;
 static unsigned forbidden_fault_calls;
 static unsigned file_errors, terminal_faults;
+uint64_t fair_now(void) { return 0; }
+int storage_sync_file(const struct storage_node *node, uint64_t start, uint64_t end)
+{ (void)node; (void)start; (void)end; return 0; }
 bool storage_inode_swap_active(const struct storage_inode_ref *inode)
 { (void)inode; return false; }
 static bool measure_cache;
@@ -739,6 +742,71 @@ static void file_fault_after_timed_wait(void)
     puts("PASS data/fetch file faults replace expired syscall waits without SIGBUS or disturbing peer waiters");
 }
 
+static int fixture_flush_error;
+static unsigned fixture_writebacks;
+static int fixture_writeback(const struct storage_node *node, uint64_t offset,
+                             const void *bytes, uint32_t length)
+{
+    assert(node->volume_id == 3 && writer_owned() && offset + length <= sizeof(file_bytes));
+    memcpy(file_bytes + offset, bytes, length);
+    ++fixture_writebacks;
+    return 0;
+}
+
+static int fixture_writeback_sync(void *context)
+{
+    assert(!context && writer_owned());
+    return fixture_flush_error;
+}
+
+/** @brief Exercise actual PTE rearming and dirty retention across failed and repeated sync. */
+static void shared_writeback(void)
+{
+    const uint64_t address = 0x30000000;
+    uint64_t lock;
+    kernel_execution_lock_irqsave(&lock);
+    struct storage_node node;
+    struct vfs_exec_source *source;
+    struct task *task = stale_shared_task(&node, &source, address);
+    uint64_t phys = address_space_user_page_phys(sched_task_as(task), address);
+    assert(syscall_handle_user_page_fault_detailed(address, 7, true) == 1);
+    *(uint8_t *)mm_phys_to_virt(phys) = 0x70;
+    const struct page_cache_writeback_ops ops = {
+        syscall_mm_writeprotect_file, fixture_writeback, fixture_writeback_sync,
+    };
+    fixture_flush_error = -EIO;
+    assert(page_cache_writeback(3, &node, 4096, 8192, UINT32_MAX, &ops, NULL) == 0);
+    assert(page_cache_writeback(3, &node, 0, 1, UINT32_MAX, &ops, NULL) == -EIO);
+    struct page_cache_report report;
+    page_cache_report(&report);
+    assert(report.dirty == 1 && fixture_writebacks == 1 && file_bytes[0] == 0x70);
+    uint64_t flags = address_space_user_page_flags(sched_task_as(task), address);
+    assert((flags & RELIEFNT_PAGE_WRITE_NOTIFY) && !(flags & RELIEFNT_PAGE_WRITABLE));
+    assert(syscall_handle_user_page_fault_detailed(address, 7, true) == 1);
+    *(uint8_t *)mm_phys_to_virt(phys) = 0x71;
+    fixture_flush_error = 0;
+    assert(page_cache_writeback(3, &node, 0, 4096, UINT32_MAX, &ops, NULL) == 1);
+    page_cache_report(&report);
+    assert(!report.dirty && fixture_writebacks == 2 && file_bytes[0] == 0x71);
+    assert(syscall_handle_user_page_fault_detailed(address, 7, true) == 1);
+    *(uint8_t *)mm_phys_to_virt(phys) = 0x72;
+    uint8_t data = 0;
+    page_cache_read_overlay(&node, 0, &data, 1);
+    assert(data == 0x72);
+    data = 0x73;
+    page_cache_write_update(&node, 1, &data, 1);
+    assert(((uint8_t *)mm_phys_to_virt(phys))[1] == 0x73);
+    assert(page_cache_writeback(3, &node, 0, 4096, UINT32_MAX, &ops, NULL) == 1);
+    assert(file_bytes[0] == 0x72 && file_bytes[1] == 0x73);
+    kernel_execution_unlock_irqrestore(lock);
+    destroy_task(task);
+    assert(page_cache_reclaimable_pages() == 1);
+    assert(page_cache_reclaim(1) == 1);
+    vfs_exec_source_put(source);
+    assert(!live_pages);
+    puts("PASS shared cache writeback range, flush failure, redirty, coherence and reclaim");
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 3); nx_enabled = true; page_cache_init();
@@ -762,6 +830,7 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "stale-supervisor")) stale_supervisor();
     else if (!strcmp(argv[1], "stale-negative")) stale_negative();
     else if (!strcmp(argv[1], "file-timed-wait")) file_fault_after_timed_wait();
+    else if (!strcmp(argv[1], "shared-writeback")) shared_writeback();
     else abort();
     return 0;
 }

@@ -60,9 +60,9 @@ static bool lookup_path_call(uint64_t number)
     case __NR_fsopen: case __NR_fsconfig: case __NR_fsmount: case __NR_move_mount:
     case __NR_statfs: case __NR_fstatfs: case __NR_execve: case __NR_execveat:
     case __NR_bind: case __NR_connect: case __NR_sendto: case __NR_sendmsg: case __NR_sendmmsg:
-    case __NR_ppoll:
+    case __NR_ppoll: case __NR_recvmsg: case __NR_recvmmsg:
 #ifdef CONFIG_SWAP
-    case __NR_recvfrom: case __NR_recvmsg: case __NR_recvmmsg: case __NR_mincore:
+    case __NR_recvfrom: case __NR_mincore:
     case __NR_prlimit64: case __NR_rt_sigprocmask: case __NR_timerfd_settime:
     case __NR_memfd_create: case __NR_swapon: case __NR_swapoff: case __NR_clone3:
     case __NR_process_vm_readv: case __NR_process_vm_writev:

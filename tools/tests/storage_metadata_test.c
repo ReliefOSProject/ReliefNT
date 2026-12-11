@@ -1,3 +1,4 @@
+#include <linux/time.h>
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,6 +15,14 @@ static long inode_offset;
 void kernel_execution_lock_irqsave(uint64_t *flags) { assert(!locked); locked = 1; *flags = 17; }
 void kernel_execution_unlock_irqrestore(uint64_t flags) { assert(locked && flags == 17); locked = 0; }
 int time_wall_clock(struct reliefos_time_info *value) { value->unix_seconds = 1800000000; return 0; }
+
+int time_clock_get(int32_t clock,struct linux_timespec *out)
+{
+    struct reliefos_time_info wall;
+    if (clock != LINUX_CLOCK_REALTIME || time_wall_clock(&wall)) return -22;
+    *out=(struct linux_timespec){(int64_t)wall.unix_seconds,0};
+    return 0;
+}
 void storage_memcpy(void *dst, const void *src, size_t count) { memcpy(dst, src, count); }
 int storage_select_node_volume(const struct storage_node *node, struct storage_volume **previous)
 { assert(locked && node->volume_id == 0); *previous = g_active_volume; return 0; }

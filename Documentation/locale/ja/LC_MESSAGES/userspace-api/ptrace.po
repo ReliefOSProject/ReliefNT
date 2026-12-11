@@ -1,0 +1,107 @@
+# Japanese translations for ReliefNT.
+# Copyright (C) 2026 ORGANIZATION
+# This file is distributed under the same license as the ReliefNT project.
+# FIRST AUTHOR <EMAIL@ADDRESS>, 2026.
+#
+msgid ""
+msgstr ""
+"Project-Id-Version: ReliefNT 5.4.0\n"
+"Report-Msgid-Bugs-To: EMAIL@ADDRESS\n"
+"POT-Creation-Date: 2026-12-06 18:51+0000\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language: ja\n"
+"Language-Team: ja <LL@li.org>\n"
+"Plural-Forms: nplurals=1; plural=0\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Generated-By: Babel 2.8.0\n"
+
+msgid "进程跟踪与 ptrace"
+msgstr "プロセストレースと ptrace"
+
+msgid ""
+"``ptrace(2)`` 是 Linux 扩展，不属于 POSIX。内核实现 x86-64 Linux ptrace syscall "
+"入口，调试器应使用 libc 提供的 ``ptrace()`` 包装，使 PEEK 请求的返回值和 errno 按 libc 约定处理。"
+msgstr ""
+"``ptrace(2)`` は Linux の拡張機能であり、POSIX には含まれません。カーネルは x86-64 Linux の ptrace"
+" システムコール入口を実装しています。PEEK 要求の戻り値と ``errno`` を libc の規約どおりに処理するため、デバッガーは "
+"libc の ``ptrace()`` ラッパーを使用してください。"
+
+msgid "跟踪关系与停止"
+msgstr "トレース関係と停止"
+
+msgid ""
+"支持 ``PTRACE_TRACEME``、``PTRACE_ATTACH``、``PTRACE_SEIZE``、 "
+"``PTRACE_INTERRUPT`` 和 ``PTRACE_DETACH``。访问权限按目标的 dumpable 状态、UID/GID "
+"匹配和目标 user namespace 中的 ``CAP_SYS_PTRACE`` 检查。attach 目标进入 ``SIGSTOP`` "
+"停止；seize 不立即停止目标，interrupt 产生 ``PTRACE_EVENT_STOP``。 跟踪者通过 ``waitpid()`` "
+"或 ``waitid()`` 观察停止状态。"
+msgstr ""
+"``PTRACE_TRACEME``、``PTRACE_ATTACH``、``PTRACE_SEIZE``、``PTRACE_INTERRUPT``、``PTRACE_DETACH``"
+" に対応しています。アクセス権は対象の dumpable 状態、UID/GID の一致、対象の user namespace における "
+"``CAP_SYS_PTRACE`` に基づいて検査します。attach された対象は ``SIGSTOP`` で停止します。seize "
+"は直ちに対象を停止せず、interrupt は ``PTRACE_EVENT_STOP`` を発生させます。トレーサーは "
+"``waitpid()`` または ``waitid()`` で停止を確認します。"
+
+msgid ""
+"``PTRACE_CONT``、``PTRACE_SYSCALL`` 和 ``PTRACE_SINGLESTEP`` 可恢复停止的目标， "
+"信号递送停止允许抑制、保留或替换信号，``PTRACE_DETACH`` 也遵循这一规则。 ``PTRACE_GETSIGINFO`` 保留原始信号的发送者、来源和附带数据。 事件停止和 "
+"syscall 停止忽略恢复请求中的信号参数。``SIGKILL`` 直接终止目标。 单步陷阱和 syscall 进入/退出停止通过 wait 状态报告。 "
+"``PTRACE_O_TRACESYSGOOD`` 将 syscall 停止信号标记为 ``SIGTRAP | 0x80``。 exec 产生 ``SIGTRAP``；设置 "
+"``PTRACE_O_TRACEEXEC`` 时报告 ``PTRACE_EVENT_EXEC``，事件消息返回跟踪者 PID 命名空间中的 exec 前线程 ID。"
+msgstr ""
+"``PTRACE_CONT``、``PTRACE_SYSCALL``、``PTRACE_SINGLESTEP`` "
+"は停止中の対象を再開します。シグナル配送停止では、``PTRACE_DETACH`` を含め、シグナルを抑制、保持、置換できます。``PTRACE_GETSIGINFO`` "
+"は元の送信者、発生元、付随データを保持します。イベント停止と syscall 停止では再開要求のシグナル引数を無視し、``SIGKILL`` は対象を直接終了します。単一ステップと "
+"syscall の入口・出口停止は wait 状態で報告します。``PTRACE_O_TRACESYSGOOD`` は syscall 停止を ``SIGTRAP | 0x80`` "
+"で識別します。exec は ``SIGTRAP`` を生成し、``PTRACE_O_TRACEEXEC`` を設定すると ``PTRACE_EVENT_EXEC`` と、トレーサーの PID "
+"名前空間における exec 前のスレッド ID を報告します。"
+
+msgid "``PTRACE_O_TRACEFORK``、``PTRACE_O_TRACEVFORK`` 和 ``PTRACE_O_TRACECLONE`` 按 clone 标志和退出信号报告创建事件，并自动跟踪新建的进程或线程。 ``PTRACE_GETEVENTMSG`` 返回跟踪者 PID 命名空间中的新任务 ID。新任务在 执行用户代码前停止，seize 关系报告 ``PTRACE_EVENT_STOP``，普通关系报告 ``SIGSTOP``。使用 ``CLONE_UNTRACED`` 时跳过自动跟踪。 ``PTRACE_O_TRACEVFORKDONE`` 在子任务 exec 或退出并解除共享地址空间后， 于父任务返回用户态前报告完成事件。"
+msgstr "``PTRACE_O_TRACEFORK``、``PTRACE_O_TRACEVFORK``、``PTRACE_O_TRACECLONE`` は clone のフラグと終了シグナルに応じて作成イベントを報告し、新しいプロセスやスレッドを自動的にトレースします。``PTRACE_GETEVENTMSG`` はトレーサーの PID 名前空間における新しいタスクの ID を返します。新しいタスクはユーザーコードを実行する前に停止し、seize でトレースした場合は ``PTRACE_EVENT_STOP``、それ以外は ``SIGSTOP`` を報告します。``CLONE_UNTRACED`` を指定すると自動アタッチを省略します。``PTRACE_O_TRACEVFORKDONE`` は子タスクが exec または終了で共有アドレス空間を解放した後、親がユーザーモードに戻る前に完了を報告します。"
+
+msgid "跟踪关系由发起请求的线程持有。跟踪者线程组可以等待被跟踪线程的停止和退出， 无需指定 ``__WALL``。``__WNOTHREAD`` 将等待限制为调用线程持有的跟踪关系。 跟踪者与自然父进程不同时，退出先报告给跟踪者，然后由自然父进程回收。"
+msgstr "要求を開始したスレッドがトレース関係を所有します。トレーサーのスレッドグループは ``__WALL`` を指定せずに対象スレッドの停止や終了を待てます。``__WNOTHREAD`` を指定すると、呼び出し元スレッドが所有する関係だけを待てます。トレーサーと実際の親プロセスが異なる場合、トレーサーが先に終了を確認し、その後で親プロセスがタスクを回収します。"
+
+msgid ""
+"``PTRACE_O_TRACEEXIT`` 在退出清理前报告 ``PTRACE_EVENT_EXIT``，正常退出、 信号终止、线程组退出和 exec 清理兄弟线程均经过此停止。 "
+"``PTRACE_GETEVENTMSG`` 返回 Linux wait 编码的退出状态，并包含已生成 core 文件的标志。 "
+"停止期间保留寄存器、地址空间和打开的文件，跟踪者恢复或脱离后完成退出。 退出事件已固定的状态在停止期间收到 ``SIGKILL`` 后继续保留。"
+msgstr ""
+"``PTRACE_O_TRACEEXIT`` は正常終了、致命的シグナル、スレッドグループ終了、exec に伴う兄弟スレッドの終了について、後処理前に ``PTRACE_EVENT_EXIT``"
+" を報告します。``PTRACE_GETEVENTMSG`` は Linux の wait "
+"形式の終了状態を返し、コアファイルが生成された場合はそのフラグを含めます。トレーサーが再開またはデタッチするまで、レジスター、アドレス空間、開いたファイルを保持します。この停止中の "
+"``SIGKILL`` は確定済みの終了状態を保持します。"
+
+msgid ""
+"非主线程 exec 会接管原主线程的进程 ID，并使原线程 ID 消失。 跟踪者可依次观察原主线程的退出停止、新进程 ID 下的 exec 事件和后续退出。 ``vfork`` "
+"子任务的退出停止完成并释放共享地址空间后，父任务才报告 ``PTRACE_EVENT_VFORK_DONE``。"
+msgstr ""
+"非リーダースレッドの exec は元のリーダーのプロセス ID を引き継ぎ、旧スレッド ID を削除します。トレーサーはリーダーの終了停止、プロセス ID での exec "
+"イベント、その後の終了を順に観測できます。vfork の親は子の終了停止が完了して共有アドレス空間が解放された後に ``PTRACE_EVENT_VFORK_DONE`` を報告します。"
+
+msgid "``PTRACE_O_EXITKILL`` 使跟踪者线程退出时向仍由它跟踪的目标发送 ``SIGKILL``。 可在 ``PTRACE_SEIZE`` 时设置，也可通过 ``PTRACE_SETOPTIONS`` 设置或清除。"
+msgstr "``PTRACE_O_EXITKILL`` を設定すると、トレーサーのスレッドが終了した時点でトレース中の対象に ``SIGKILL`` が送信されます。``PTRACE_SEIZE`` で設定し、``PTRACE_SETOPTIONS`` で設定や解除ができます。"
+
+msgid "寄存器与内存"
+msgstr "レジスターとメモリー"
+
+msgid "支持 ``PTRACE_GETREGS``、``PTRACE_SETREGS``、``PTRACE_GETFPREGS``、 ``PTRACE_SETFPREGS``、``PTRACE_GETREGSET`` 和 ``PTRACE_SETREGSET``。 ``NT_PRSTATUS`` 的 216 字节布局与 x86-64 Linux ``user_regs_struct`` 一致。 ``NT_PRFPREG`` 提供 512 字节的 FXSAVE 映像。在启用 XSAVE 的机器上， ``NT_X86_XSTATE`` 还提供标准 XSAVE 格式的全部已启用状态，包括 AVX 寄存器。 ``PTRACE_PEEKDATA``、 ``PTRACE_PEEKTEXT`` 和对应的 POKE 请求访问目标任务地址空间；写入会保留 VMA 原保护，并对私有文件映射执行 COW。"
+msgstr "``PTRACE_GETREGS``、``PTRACE_SETREGS``、``PTRACE_GETFPREGS``、``PTRACE_SETFPREGS``、``PTRACE_GETREGSET``、``PTRACE_SETREGSET`` に対応しています。``NT_PRSTATUS`` は x86-64 Linux の 216 バイトの ``user_regs_struct`` レイアウトに従います。``NT_PRFPREG`` は 512 バイトの FXSAVE イメージを公開します。XSAVE が有効な場合、``NT_X86_XSTATE`` は AVX レジスターを含む有効な状態を標準 XSAVE 形式で公開します。``PTRACE_PEEKDATA``、``PTRACE_PEEKTEXT`` と対応する POKE 要求は対象タスクのアドレス空間にアクセスします。書き込みは VMA の保護を維持し、プライベートなファイルマッピングにコピーオンライトを適用します。"
+
+msgid "``PTRACE_PEEKUSER`` 和 ``PTRACE_POKEUSER`` 支持对齐的 x86-64 通用寄存器字。 通过 ``struct user.u_debugreg`` 可设置四个指令断点或数据监视点。命中时调试器 收到 ``SIGTRAP``，可通过 ``PTRACE_GETSIGINFO`` 读取 ``TRAP_HWBKPT``，并通过 DR6 确定命中的槽。调试寄存器在用户态返回时装载，在进入内核时禁用。 不可写的段寄存器和无法识别的请求返回 ``EIO``。``PTRACE_SETOPTIONS`` 的无效 选项位返回 ``EINVAL``。``PTRACE_SEIZE`` 的无效选项位或非零地址返回 ``EIO``。"
+msgstr "``PTRACE_PEEKUSER`` と ``PTRACE_POKEUSER`` は、x86-64 のアラインされた汎用レジスターのワードに対応しています。``struct user.u_debugreg`` で、四つの命令ブレークポイントまたはデータウォッチポイントを設定できます。ヒット時は ``SIGTRAP`` が報告され、``PTRACE_GETSIGINFO`` で ``TRAP_HWBKPT`` を、DR6 でスロット番号を取得できます。デバッグレジスターはユーザー空間への復帰時にロードされ、カーネルへの進入時に無効になります。読み取り専用のセグメントレジスターへの書き込みと未知の要求は ``EIO`` を返します。``PTRACE_SETOPTIONS`` の無効なオプションは ``EINVAL``、``PTRACE_SEIZE`` の無効なオプションまたは非ゼロのアドレスは ``EIO`` になります。"
+
+msgid "``PTRACE_O_TRACESECCOMP``、``PTRACE_LISTEN`` 和 ``PTRACE_SETSIGINFO`` 尚未实现。"
+msgstr "``PTRACE_O_TRACESECCOMP``、``PTRACE_LISTEN``、``PTRACE_SETSIGINFO`` は未実装です。"
+
+msgid "进程崩溃转储"
+msgstr "プロセスのコアダンプ"
+
+msgid "默认处置包含转储的信号终止进程时，内核可在故障线程的当前目录中生成 Linux x86-64 ELF ``core`` 文件。文件包含各线程的通用寄存器和浮点寄存器、 故障信号信息、辅助向量和文件映射。程序的堆栈、匿名映射和符合默认筛选 条件的文件页可由 GDB 读取。可通过 ``MADV_DONTDUMP`` 排除映射中的页， 再通过 ``MADV_DODUMP`` 恢复默认筛选。"
+msgstr "既定の動作がダンプを伴うシグナルでプロセスが終了すると、カーネルは障害が発生したスレッドの作業ディレクトリに Linux x86-64 ELF ``core`` ファイルを生成できます。ダンプには各スレッドの汎用レジスタと浮動小数点レジスタ、シグナル情報、補助ベクトル、ファイルマッピングが含まれます。GDB ではスタック、匿名マッピング、既定のフィルターで選択されたファイルページを参照できます。``MADV_DONTDUMP`` でページを除外でき、``MADV_DODUMP`` で既定のフィルターに戻せます。"
+
+msgid "内核检查进程的 dumpable 状态、目录权限、``RLIMIT_CORE`` 和 ``RLIMIT_FSIZE``，并验证输出文件的类型、所有者和权限。完成转储后， ``waitpid()`` 的状态包含 ``WCOREDUMP``，``waitid()`` 返回 ``CLD_DUMPED``。 目前文件名固定为 ``core``，尚无 ``core_pattern``、管道处理器或 ``/proc/PID/coredump_filter`` 接口。"
+msgstr "カーネルはダンプ許可、ディレクトリの権限、``RLIMIT_CORE``、``RLIMIT_FSIZE`` と、出力ファイルの種類・所有者・権限を検証します。ダンプ後は ``waitpid()`` のステータスで ``WCOREDUMP`` が設定され、``waitid()`` は ``CLD_DUMPED`` を報告します。出力名は ``core`` です。``core_pattern``、パイプハンドラー、``/proc/PID/coredump_filter`` は現在利用できません。"

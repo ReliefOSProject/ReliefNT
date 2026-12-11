@@ -37,12 +37,12 @@ int netdev_poll_notified(uint32_t id,void *frame,uint32_t capacity,uint32_t *len
 { return netdev_poll(id,frame,capacity,length); }
 void net_packet_input_on(struct net_namespace *ns, uint32_t id,const void *frame,uint32_t length)
 { assert(!ns); assert(frame && length==64); ++delivered[id-2]; }
-int net_frame_for_us_on(uint32_t id,const uint8_t *frame) { (void)id;(void)frame;return 0; }
+int net_frame_for_us_on(struct net_namespace *ns, uint32_t id,const uint8_t *frame) { assert(!ns); (void)id;(void)frame;return 0; }
 uint16_t net_get_u16(const uint8_t *data) { return (uint16_t)data[0]<<8|data[1]; }
-void net_handle_arp_on(uint32_t id,const uint8_t *p,uint32_t n,struct net_arp_wait *w)
-{ (void)id;(void)p;(void)n;(void)w; }
-void net_handle_ipv4_on(uint32_t id,const uint8_t *p,uint32_t n,struct net_ping_wait *a,
-    struct net_udp_wait *b,struct net_tcp_wait *c) { (void)id;(void)p;(void)n;(void)a;(void)b;(void)c; }
+void net_handle_arp_on(struct net_namespace *ns, uint32_t id,const uint8_t *p,uint32_t n,struct net_arp_wait *w)
+{ assert(!ns); (void)id;(void)p;(void)n;(void)w; }
+void net_handle_ipv4_on(struct net_namespace *ns, uint32_t id,const uint8_t *p,uint32_t n,struct net_ping_wait *a,
+    struct net_udp_wait *b,struct net_tcp_wait *c) { assert(!ns); (void)id;(void)p;(void)n;(void)a;(void)b;(void)c; }
 void net_ipv6_input_on(struct net_namespace *ns, uint32_t id,const uint8_t *p,uint32_t n) { (void)ns; (void)id;(void)p;(void)n; }
 bool net_tcp_service_sockets(void)
 {
@@ -62,10 +62,10 @@ int main(void)
 {
     if (!net_poll_rx_budget) { fputs("FAIL: budgeted IRQ receive service is unavailable\n",stderr); return 1; }
     frames[0]=frames[1]=100; pending[0]=pending[1]=1;
-    net_poll_rx_budget(32);
-    assert(attempts==32 && delivered[0] && delivered[1]);
-    assert(delivered[0]+delivered[1]==32 && pending[0] && pending[1]);
-    assert(timers && timers<=32);
+    net_poll_rx_budget(64);
+    assert(attempts==64 && delivered[0]==32 && delivered[1]==32);
+    assert(pending[0] && pending[1]);
+    assert(timers && timers<=64);
     dropped=100; unsigned before=attempts;
     net_poll_rx_budget(32); assert(attempts-before==32);
     dropped=0; frames[0]=frames[1]=0;
@@ -103,3 +103,12 @@ int main(void)
     puts("PASS network IRQ polling: bounded bursts, NIC fairness, drops and idle completion");
     return 0;
 }
+
+bool net_veth_pending(void) { return false; }
+struct net_veth_frame *net_veth_receive(void) { return NULL; }
+
+bool net_interface_is_ready(struct net_namespace *ns, uint32_t index)
+{ return net_interface_is_up(ns, index); }
+struct net_namespace *net_namespace_get(struct net_namespace *ns) { assert(!ns); return NULL; }
+void net_namespace_put(struct net_namespace *ns) { assert(!ns); }
+void kernel_free(void *p) { (void)p; }

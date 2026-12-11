@@ -21,6 +21,7 @@
 #include <reliefnt/random.h>
 #include <reliefnt/cgroup.h>
 #include <reliefnt/nsfs.h>
+#include <reliefnt/pid_namespace.h>
 #include <reliefnt/user_namespace.h>
 #include <reliefnt/pty.h>
 #include <reliefos/fs_abi.h>
@@ -139,7 +140,8 @@ static bool proc_thread_path(const char *path)
  * @param pid Optional resolved PID/TID output, cleared on failure.
  * @return Two for a valid task-shaped key, zero otherwise; no lifetime transfer.
  */
-static int proc_path_kind(const char *path, const char **file_name, uint32_t *pid)
+static int proc_path_kind(const char *path, const char **file_name, uint32_t *pid,
+                          const struct pid_namespace *pid_ns)
 {
     if (pid)
         *pid = 0;
@@ -154,12 +156,12 @@ static int proc_path_kind(const char *path, const char **file_name, uint32_t *pi
     if (!__builtin_strncmp(p, "self", 4) && (!p[4] || p[4] == '/')) {
         task = sched_current_task();
         if (task)
-            value = sched_task_tgid(task);
+            value = pid_namespace_tgid_nr(task, pid_ns);
         p += 4;
     } else if (!__builtin_strncmp(p, "thread-self", 11) && (!p[11] || p[11] == '/')) {
         task = sched_current_task();
         if (task)
-            value = task->pid;
+            value = pid_namespace_task_nr(task, pid_ns);
         p += 11;
         thread_view = true;
     } else {
@@ -176,14 +178,15 @@ static int proc_path_kind(const char *path, const char **file_name, uint32_t *pi
     }
     if (!value)
         return 0;
-    task = sched_find(value);
+    task = pid_namespace_find_task(pid_ns, value, true);
+    if (!task) return 0;
     if (task && task->pid != sched_task_tgid(task))
         thread_view = true;
     if (thread_view &&
         (*p && (!__builtin_strcmp(p, "/task") || !__builtin_strncmp(p, "/task/", 6))))
         return 0;
     if (*p == '/' && !__builtin_strncmp(p + 1, "task/", 5)) {
-        struct task *leader = sched_find(value);
+        struct task *leader = pid_namespace_find_task(pid_ns, value, false);
         p += 6;
         uint32_t tid = 0;
         if (!leader || *p < '1' || *p > '9')
@@ -196,7 +199,7 @@ static int proc_path_kind(const char *path, const char **file_name, uint32_t *pi
         }
         if (*p && *p != '/')
             return 0;
-        task = sched_find(tid);
+        task = pid_namespace_find_task(pid_ns, tid, true);
         if (!task || sched_task_tgid(task) != sched_task_tgid(leader))
             return 0;
         value = tid;
@@ -204,19 +207,26 @@ static int proc_path_kind(const char *path, const char **file_name, uint32_t *pi
             return 0;
     }
     if (pid)
-        *pid = value;
+        *pid = task->pid;
     if (file_name && *p == '/')
         *file_name = p + 1;
     return 2;
 }
 
+static const struct pid_namespace *proc_current_pid_namespace(void)
+{
+    struct task *task = sched_current_task();
+    return task ? task->pid_ns : NULL;
+}
+
 /** @brief Borrow a validated task and leaf while execution prevents reaping.
  * @param path Proc key. @param leaf Required output. @return Task or NULL.
  */
-struct task *proc_view_task(const char *path, const char **leaf)
+struct task *proc_view_task(const char *path, const char **leaf,
+                            const struct pid_namespace *pid_ns)
 {
     uint32_t pid = 0;
-    return proc_path_kind(path, leaf, &pid) ? sched_find(pid) : NULL;
+    return proc_path_kind(path, leaf, &pid, pid_ns) ? sched_find(pid) : NULL;
 }
 
 /** @brief Classify a namespace control on an intrinsic proc inode key.
@@ -225,7 +235,8 @@ struct task *proc_view_task(const char *path, const char **leaf)
  * validate the task path while execution ownership prevents reaping. Without
  * it, classify the retained leaf after PID retirement for immediate commit.
  */
-static int proc_userns_key(const char *name, struct task **target)
+static int proc_userns_key(const char *name, struct task **target,
+                           const struct pid_namespace *pid_ns)
 {
     const char *leaf = name;
     for (const char *p = name; *p; ++p)
@@ -233,7 +244,7 @@ static int proc_userns_key(const char *name, struct task **target)
     int kind = proc_text_eq(leaf, "uid_map") ? USER_NAMESPACE_UID_MAP + 1 :
         proc_text_eq(leaf, "gid_map") ? USER_NAMESPACE_GID_MAP + 1 :
         proc_text_eq(leaf, "setgroups") ? USER_NAMESPACE_SETGROUPS + 1 : 0;
-    if (kind && target) *target = proc_view_task(name, &leaf);
+    if (kind && target) *target = proc_view_task(name, &leaf, pid_ns);
     return kind;
 }
 
@@ -256,10 +267,11 @@ void proc_task_identity_fields(const struct task *task, struct text_stream *stre
  * Execution ownership pins a returned target; retained proc inode identity
  * must be checked by the pseudo provider before calling this helper.
  */
-static int proc_oom_key(const char *name, struct task **task)
+static int proc_oom_key(const char *name, struct task **task,
+                        const struct pid_namespace *pid_ns)
 {
     const char *file = NULL; uint32_t pid = 0;
-    int kind = proc_path_kind(name, &file, &pid);
+    int kind = proc_path_kind(name, &file, &pid, pid_ns);
     if ((kind != 2 && kind != 3) || !file) return 0;
     int which = proc_text_eq(file, "oom_score_adj") ? 1 : proc_text_eq(file, "oom_score") ? 2 : 0;
     if (which && task) *task = kind == 3 ? sched_current_task() : sched_find(pid);
@@ -364,6 +376,11 @@ static int proc_fill_content(const char *path, char *buffer, uint32_t capacity)
         return 0;
     }
     return -2;
+}
+
+int proc_lookup(const char *path, struct storage_node *out)
+{
+    return proc_lookup_ns(path, out, proc_current_pid_namespace());
 }
 
 /**
@@ -499,13 +516,13 @@ static int proc_fd_target(struct task *task, int fd, char *target,uint32_t capac
  * @return One for mounts, two for mountinfo, zero otherwise. The caller holds
  * execution ownership; task identity is separately pinned by the proc inode.
  */
-static int proc_mount_view(const char *path,struct task **target)
+static int proc_mount_view(const char *path,struct task **target,
+                           const struct pid_namespace *pid_ns)
 {
     if(target)*target=NULL;
     const char *file = NULL;
     uint32_t pid = 0;
-    int kind = proc_path_kind(path, &file, &pid);
-    if (kind == 3) pid = sched_current_pid();
+    int kind = proc_path_kind(path, &file, &pid, pid_ns);
     struct task *task=pid ? sched_find(pid) : NULL;
     if ((kind != 2 && kind != 3) || !file || !task) return 0;
     int view=proc_text_eq(file, "mounts") ? 1 : proc_text_eq(file, "mountinfo") ? 2 : 0;
@@ -543,7 +560,8 @@ struct proc_open_view {
  * path even after task exit. Execution-owned, without graph locks across
  * renderers; partition metadata may perform I/O and return its native errno.
  */
-int proc_file_open(const char *name,uint32_t flags,void **out)
+int proc_file_open_ns(const char *name,uint32_t flags,void **out,
+                      const struct pid_namespace *pid_ns)
 {
     (void)flags;if(!out)return -RELIEFOS_EINVAL;*out=NULL;
     if (proc_uts_key(name) && (flags & LINUX_O_ACCMODE) != LINUX_O_RDONLY) {
@@ -551,7 +569,7 @@ int proc_file_open(const char *name,uint32_t flags,void **out)
         if (!caller || caller->euid) return -EACCES;
     }
     struct task *namespace_task = NULL;
-    int namespace_kind = proc_userns_key(name, &namespace_task);
+    int namespace_kind = proc_userns_key(name, &namespace_task, pid_ns);
     if (namespace_kind) {
         if (!namespace_task || (namespace_task->flags & TASK_FLAG_RESOURCES_RELEASED)) return -ESRCH;
         struct proc_open_view *state = kernel_malloc(sizeof(*state));
@@ -606,7 +624,7 @@ int proc_file_open(const char *name,uint32_t flags,void **out)
         *out = state; return 0;
     }
     struct task *score_task = NULL;
-    if (proc_oom_key(name, &score_task) == 2) {
+    if (proc_oom_key(name, &score_task, pid_ns) == 2) {
         int score = oom_proc_score_for_task(score_task);
         if (score < 0) return score;
         struct proc_open_view *state = kernel_malloc(sizeof(*state));
@@ -615,7 +633,7 @@ int proc_file_open(const char *name,uint32_t flags,void **out)
         *out = state; return 0;
     }
 
-    if (proc_extra_kind(name) == 1) {
+    if (proc_extra_kind_ns(name, pid_ns) == 1) {
         struct proc_open_view *state = kernel_malloc(sizeof(*state));
         if (!state)
             return -RELIEFOS_ENOMEM;
@@ -628,7 +646,7 @@ int proc_file_open(const char *name,uint32_t flags,void **out)
                 return -RELIEFOS_ENOMEM;
             }
             struct text_stream stream = {.buffer = state->text, .capacity = capacity};
-            int rc = proc_extra_emit(name, &stream);
+            int rc = proc_extra_emit_ns(name, &stream, pid_ns);
             if (rc) {
                 kernel_free(state->text);
                 kernel_free(state);
@@ -649,13 +667,18 @@ int proc_file_open(const char *name,uint32_t flags,void **out)
         *out = state;
         return 0;
     }
-    struct task *task=NULL;int view=proc_mount_view(name,&task);if(!view)return 0;
+    struct task *task=NULL;int view=proc_mount_view(name,&task,pid_ns);if(!view)return 0;
     const struct task_fs_paths *paths=sched_task_paths(task);
     if(!paths->ns || !vfs_path_node(&paths->root))return -RELIEFOS_ENOENT;
     struct proc_open_view *state=kernel_malloc(sizeof(*state));if(!state)return -RELIEFOS_ENOMEM;
     *state=(struct proc_open_view){.ns=vfs_namespace_get(paths->ns),.mountinfo=view==2,
                                    .mount_generation=paths->ns->mount_generation};
     vfs_path_get(&paths->root,&state->root);*out=state;return 0;
+}
+
+int proc_file_open(const char *name, uint32_t flags, void **out)
+{
+    return proc_file_open_ns(name, flags, out, proc_current_pid_namespace());
 }
 
 /** @brief Read a captured mount view, live control or diagnostic snapshot.
@@ -878,12 +901,22 @@ int proc_fd_get_path(struct task *target,int fd,struct vfs_path *out)
     vfs_path_get(path,out);return 0;
 }
 
+/** @brief Match one of the per-task namespace magic links. */
+static bool proc_namespace_link(const char *file)
+{
+    return proc_text_eq(file, "ns/mnt") || proc_text_eq(file, "ns/user") ||
+           proc_text_eq(file, "ns/uts") || proc_text_eq(file, "ns/net") ||
+           proc_text_eq(file, "ns/pid") || proc_text_eq(file, "ns/pid_for_children") ||
+           proc_text_eq(file, "ns/ipc") || proc_text_eq(file, "ns/cgroup");
+}
+
 /** @brief Retain the proc key's PID identity and classify exact magic links.
  * @param name Intrinsic proc key. @param out Receives the owned identity, if any.
  * @param magic True for a link followed by object identity rather than text.
  * @return Zero or negative errno. Reused PIDs cannot retarget a retained key.
  */
-int proc_mount_node_identity(const char *name,struct task_identity **out,bool *magic)
+int proc_mount_node_identity_ns(const char *name,struct task_identity **out,bool *magic,
+                               const struct pid_namespace *pid_ns)
 {
     if(!out || !magic)return -RELIEFOS_EINVAL;
     *out=NULL;*magic=false;
@@ -891,16 +924,19 @@ int proc_mount_node_identity(const char *name,struct task_identity **out,bool *m
      * up a cached proc inode. Numeric and resolved thread paths stay pinned. */
     if (proc_text_eq(name, "/proc/self") || proc_text_eq(name, "/proc/thread-self")) return 0;
     const char *file=NULL;uint32_t pid=0;
-    int kind=proc_path_kind(name,&file,&pid);
+    int kind=proc_path_kind(name,&file,&pid,pid_ns);
     if(kind!=2 && !(kind==3 && file))return 0;
     struct task *task=kind==3 ? sched_current_task() : sched_find(pid);
     int rc=sched_task_identity_get(task,out);
     if(rc)return rc==-ESRCH ? -RELIEFOS_ENOENT : rc;
     *magic = file && (proc_fd_number(file) >= 0 || proc_text_eq(file, "cwd") ||
                      proc_text_eq(file, "root") || proc_text_eq(file, "exe") ||
-                     proc_text_eq(file, "ns/mnt") || proc_text_eq(file, "ns/user") ||
-                     proc_text_eq(file, "ns/uts") || proc_text_eq(file, "ns/net"));
+                     proc_namespace_link(file));
     return 0;
+}
+int proc_mount_node_identity(const char *name,struct task_identity **out,bool *magic)
+{
+    return proc_mount_node_identity_ns(name,out,magic,proc_current_pid_namespace());
 }
 
 /** @brief Read metadata for a proc FD whose live object has no retained path.
@@ -909,10 +945,11 @@ int proc_mount_node_identity(const char *name,struct task_identity **out,bool *m
  * Authorizes before inspecting descriptors, under execution ownership. Pathless
  * stat is synchronous and does not retain/replay a diagnostic link label.
  */
-int proc_mount_magic_stat(const char *name,struct linux_stat_abi *out)
+int proc_mount_magic_stat_ns(const char *name,struct linux_stat_abi *out,
+                             const struct pid_namespace *pid_ns)
 {
     const char *file_name=NULL;uint32_t pid=0;
-    int kind=proc_path_kind(name,&file_name,&pid);
+    int kind=proc_path_kind(name,&file_name,&pid,pid_ns);
     if((kind!=2 && kind!=3) || !file_name)return -RELIEFOS_EOPNOTSUPP;
     int fd=proc_fd_number(file_name);
     if(fd<0)return -RELIEFOS_EOPNOTSUPP;
@@ -927,18 +964,23 @@ int proc_mount_magic_stat(const char *name,struct linux_stat_abi *out)
     int rc=linux_stat_from_fd(task,fd,true,out);
     return rc==-RELIEFOS_EBADF ? -RELIEFOS_ENOENT : rc;
 }
+int proc_mount_magic_stat(const char *name,struct linux_stat_abi *out)
+{
+    return proc_mount_magic_stat_ns(name,out,proc_current_pid_namespace());
+}
 
 /** @brief Follow an authorized proc magic link to an owned object path.
  * @param name Live intrinsic proc key, already checked against its retained PID.
  * @param out Receives one owned path; empty on failure.
  * @return Zero or negative errno. A namespace link captures the target's
- * current mount, user, UTS or network namespace. The proc link retains PID identity.
+ * current namespace. The proc link retains the task's PID identity.
  */
-int proc_mount_magic_target(const char *name,struct vfs_path *out)
+int proc_mount_magic_target_ns(const char *name,struct vfs_path *out,
+                               const struct pid_namespace *pid_ns)
 {
     if(!out)return -RELIEFOS_EINVAL;
     *out=(struct vfs_path){0};
-    const char *file=NULL;uint32_t pid=0;int kind=proc_path_kind(name,&file,&pid);
+    const char *file=NULL;uint32_t pid=0;int kind=proc_path_kind(name,&file,&pid,pid_ns);
     if((kind!=2 && kind!=3) || !file)return -RELIEFOS_EINVAL;
     struct task *task=kind==3 ? sched_current_task() : sched_find(pid);
     if(!task)return -RELIEFOS_ENOENT;
@@ -948,12 +990,25 @@ int proc_mount_magic_target(const char *name,struct vfs_path *out)
     if (proc_text_eq(file, "ns/user")) return nsfs_create_user_path(task->user_ns, out);
     if (proc_text_eq(file, "ns/uts")) return nsfs_create_uts_path(task->uts_ns, out);
     if (proc_text_eq(file, "ns/net")) return nsfs_create_net_path(task->net_ns, out);
+    if (proc_text_eq(file, "ns/ipc"))
+        return (task->flags & TASK_FLAG_RESOURCES_RELEASED) ? -RELIEFOS_ENOENT :
+            nsfs_create_ipc_path(task->ipc_ns, out);
+    if (proc_text_eq(file, "ns/cgroup"))
+        return (task->flags & TASK_FLAG_RESOURCES_RELEASED) ? -RELIEFOS_ENOENT :
+            nsfs_create_cgroup_path(task->cgroup_ns, out);
+    if (proc_text_eq(file, "ns/pid")) return nsfs_create_pid_path(task->pid_ns, out);
+    if (proc_text_eq(file, "ns/pid_for_children"))
+        return nsfs_create_pid_path(task->pid_ns_for_children, out);
     struct task_fs_paths *paths=sched_task_paths(task);
     if(proc_text_eq(file,"cwd"))vfs_path_get(&paths->cwd,out);
     else if(proc_text_eq(file,"root"))vfs_path_get(&paths->root,out);
     else if(proc_text_eq(file,"exe"))vfs_path_get(&sched_task_mm(task)->executable_path,out);
     else return -RELIEFOS_EINVAL;
     return out->mount ? 0 : -RELIEFOS_ENOENT;
+}
+int proc_mount_magic_target(const char *name,struct vfs_path *out)
+{
+    return proc_mount_magic_target_ns(name,out,proc_current_pid_namespace());
 }
 /** @brief Emit Linux's ordered 52 stat fields using available task accounting.
  * Legacy private uid/role fields belong in status rather than Linux stat positions.
@@ -962,7 +1017,8 @@ int proc_mount_magic_target(const char *name,struct vfs_path *out)
  * Controlling devpts terminals encode their instance-local public number.
  * Execution ownership protects task/VMA metadata; CPU counters use their lock.
  */
-static void proc_task_stat(struct task *task, struct text_stream *s, bool process)
+static void proc_task_stat(struct task *task, struct text_stream *s, bool process,
+                           const struct pid_namespace *pid_ns)
 {
     uint64_t values[53] = {0};
     struct task_address_space_state *mm = sched_task_mm(task);
@@ -980,10 +1036,10 @@ static void proc_task_stat(struct task *task, struct text_stream *s, bool proces
         values[7] = vt ? (4u << 8) | vt : (136u << 8) |
             (number & 255u) | ((uint64_t)(number & ~255u) << 12);
     }
-    values[4] = task->parent_pid;
-    values[5] = task->process_group;
-    values[6] = task->process_session;
-    values[8] = values[7] ? foreground : (uint64_t)-1;
+    values[4] = pid_namespace_parent_nr(task,pid_ns);
+    values[5] = pid_namespace_group_nr(pid_ns,task->process_group);
+    values[6] = pid_namespace_group_nr(pid_ns,task->process_session);
+    values[8] = values[7] ? pid_namespace_group_nr(pid_ns,foreground) : (uint64_t)-1;
     sched_task_cpu_times(task, process, &values[14], &values[15]);
     values[18] = 20 + task->priority;
     values[19] = task->priority;
@@ -1001,6 +1057,7 @@ static void proc_task_stat(struct task *task, struct text_stream *s, bool proces
     values[32] = task->blocked_signals & 0x7fffffff;
     values[38] = task->parent_exit_signal;
     values[39] = task->last_cpu;
+    values[41] = task->sched_policy;
     values[47] = mm->program_break_base;
     values[48] = mm->arg_start;
     values[49] = mm->arg_end;
@@ -1014,7 +1071,7 @@ static void proc_task_stat(struct task *task, struct text_stream *s, bool proces
         for (uint32_t field = 45; field <= 52; ++field)
             values[field] = 0;
     }
-    text_unsigned(s, task->pid);
+    text_unsigned(s, pid_namespace_task_nr(task, pid_ns));
     text_string(s, " (");
     const char *name = task->name ? task->name : "?";
     uint32_t length = 0;
@@ -1045,9 +1102,10 @@ static void proc_task_stat(struct task *task, struct text_stream *s, bool proces
  * @return Zero or negative errno; access to magic-link targets is checked
  * separately at follow/readlink time.
  */
-int proc_lookup(const char *path, struct storage_node *out)
+int proc_lookup_ns(const char *path, struct storage_node *out,
+                   const struct pid_namespace *pid_ns)
 {
-    int extra = proc_extra_kind(path);
+    int extra = proc_extra_kind_ns(path, pid_ns);
     if (extra) {
         if (out)
             *out = (struct storage_node){.type = extra == 2   ? RELIEFOS_FS_TYPE_DIR
@@ -1109,7 +1167,7 @@ int proc_lookup(const char *path, struct storage_node *out)
         return 0;
     }
 #endif
-    if (proc_memory_is_file(path) || proc_mount_view(path,NULL) ||
+    if (proc_memory_is_file(path) || proc_mount_view(path,NULL,pid_ns) ||
         proc_text_eq(path, PROCFS_BOOT_ID) || proc_text_eq(path, PROCFS_UUID) ||
         proc_text_eq(path,"/proc/cpuinfo") ||
         proc_text_eq(path,"/proc/reliefos-drivers")) {
@@ -1149,11 +1207,9 @@ int proc_lookup(const char *path, struct storage_node *out)
     {
         const char *file = 0;
         uint32_t pid = 0;
-        int kind = proc_path_kind(path, &file, &pid);
+        int kind = proc_path_kind(path, &file, &pid, pid_ns);
         if ((kind == 2 || kind == 3) &&
-            (proc_text_eq(file, "ns") || proc_text_eq(file, "ns/mnt") ||
-             proc_text_eq(file, "ns/user") || proc_text_eq(file, "ns/uts") ||
-             proc_text_eq(file, "ns/net"))) {
+            (proc_text_eq(file, "ns") || proc_namespace_link(file))) {
             if (!(kind == 3 ? sched_current_task() : sched_find(pid))) return -RELIEFOS_ENOENT;
             if (out) *out = (struct storage_node){.flags = STORAGE_NODE_FLAG_PROC,
                 .type = proc_text_eq(file, "ns") ? RELIEFOS_FS_TYPE_DIR : RELIEFOS_FS_TYPE_SYMLINK};
@@ -1231,15 +1287,15 @@ int proc_lookup(const char *path, struct storage_node *out)
  * A cgroup membership record reflects a single locked ancestry snapshot;
  * boot_id remains fixed throughout the boot, whereas each in-range nonempty
  * random/uuid read generates a new UUID before slicing at the requested offset. */
-int proc_read(const char *path, uint64_t offset, void *buffer, uint32_t length,
-              uint32_t *out_read)
+int proc_read_ns(const char *path, uint64_t offset, void *buffer, uint32_t length,
+                 uint32_t *out_read, const struct pid_namespace *pid_ns)
 {
     if (out_read)
         *out_read = 0;
     if (!path || (!buffer && length))
         return -RELIEFOS_EINVAL;
     struct task *namespace_task = NULL;
-    int namespace_kind = proc_userns_key(path, &namespace_task);
+    int namespace_kind = proc_userns_key(path, &namespace_task, pid_ns);
     if (namespace_kind) {
         if (!namespace_task || (namespace_task->flags & TASK_FLAG_RESOURCES_RELEASED)) return -ESRCH;
         struct user_namespace_file file;
@@ -1255,9 +1311,9 @@ int proc_read(const char *path, uint64_t offset, void *buffer, uint32_t length,
         return proc_uuid_read(true, offset, buffer, length, out_read);
     if (proc_text_eq(path, PROCFS_UUID))
         return proc_uuid_read(false, offset, buffer, length, out_read);
-    if (proc_extra_kind(path) == 1) {
+    if (proc_extra_kind_ns(path, pid_ns) == 1) {
         struct text_stream stream = {.offset = offset, .buffer = buffer, .capacity = length};
-        int rc = proc_extra_emit(path, &stream);
+        int rc = proc_extra_emit_ns(path, &stream, pid_ns);
         if (!rc && out_read)
             *out_read = stream.written;
         return rc;
@@ -1295,13 +1351,16 @@ int proc_read(const char *path, uint64_t offset, void *buffer, uint32_t length,
         if (out_read) *out_read = length;
         return 0;
     }
-    const char *file=0; uint32_t pid=0; int kind=proc_path_kind(path,&file,&pid);
+    const char *file=0; uint32_t pid=0; int kind=proc_path_kind(path,&file,&pid,pid_ns);
     if(kind==3) pid=sched_current_pid();
     if ((kind == 2 || kind == 3) && file && proc_text_eq(file,"cgroup")) {
         const struct task *task=sched_find(pid);
         if (!pid || !task || task->kind != TASK_KIND_USER) return -ENOENT;
         struct text_stream stream={.offset=offset,.buffer=buffer,.capacity=length};
-        if (cgroup2_proc_emit) cgroup2_proc_emit(task,&stream);
+        if (cgroup2_proc_emit) {
+            int rc = cgroup2_proc_emit(task, &stream);
+            if (rc) return rc;
+        }
         else text_string(&stream,"0::/\n");
         if(out_read)*out_read=stream.written;
         return 0;
@@ -1330,14 +1389,15 @@ int proc_read(const char *path, uint64_t offset, void *buffer, uint32_t length,
         else if(proc_text_eq(file,"cmdline")) ret=proc_mm_strings(task,&stream,false);
         else if (proc_text_eq(file, "stat"))
             proc_task_stat(task, &stream,
-                           sched_task_tgid(task) == task->pid && !proc_thread_path(path));
+                           sched_task_tgid(task) == task->pid && !proc_thread_path(path),
+                           pid_ns);
         else { const char *name=task->name?task->name:"?"; uint32_t n=0; while(name[n] && n<15) ++n;
             text_bytes(&stream,name,n); text_string(&stream,"\n"); }
         if (out_read) *out_read = stream.written;
         return ret;
     }
     struct task *mount_task=NULL;
-    int view=proc_mount_view(path,&mount_task);
+    int view=proc_mount_view(path,&mount_task,pid_ns);
     if(view) {
         const struct task_fs_paths *paths=sched_task_paths(mount_task);
         if(!paths->ns || !vfs_path_node(&paths->root))return -RELIEFOS_ENOENT;
@@ -1360,6 +1420,13 @@ int proc_read(const char *path, uint64_t offset, void *buffer, uint32_t length,
     return 0;
 }
 
+int proc_read(const char *path, uint64_t offset, void *buffer, uint32_t length,
+              uint32_t *out_read)
+{
+    return proc_read_ns(path, offset, buffer, length, out_read,
+                        proc_current_pid_namespace());
+}
+
 /** @brief Read a proc link with truncation and no terminating NUL.
  * @param path Absolute kernel pathname whose final component is not followed.
  * @param buffer Kernel destination.
@@ -1373,7 +1440,8 @@ int proc_read(const char *path, uint64_t offset, void *buffer, uint32_t length,
  * @return Bytes written or negative errno. Namespace labels reflect the live
  * target's current mount graph without taking an open handle reference.
  */
-int proc_readlink(const char *path, char *buffer, uint32_t capacity)
+int proc_readlink_ns(const char *path, char *buffer, uint32_t capacity,
+                     const struct pid_namespace *pid_ns)
 {
     const char *file = NULL;
     uint32_t pid = 0;
@@ -1392,42 +1460,51 @@ int proc_readlink(const char *path, char *buffer, uint32_t capacity)
         if (!caller)
             return -RELIEFOS_ENOENT;
         struct text_stream stream = {.buffer = buffer, .capacity = capacity};
-        text_unsigned(&stream, sched_task_tgid(caller));
+        text_unsigned(&stream, pid_namespace_tgid_nr(caller, pid_ns));
         if (proc_text_eq(path, "/proc/thread-self")) {
             text_string(&stream, "/task/");
-            text_unsigned(&stream, caller->pid);
+            text_unsigned(&stream, pid_namespace_task_nr(caller, pid_ns));
         }
         return stream.written;
     }
-    int kind = proc_path_kind(path, &file, &pid);
+    int kind = proc_path_kind(path, &file, &pid, pid_ns);
     if (kind != 2 && kind != 3) return -RELIEFOS_ENOENT;
     if (kind == 3 && !file) {
         char target[16] = {0};
         if (!caller) return -RELIEFOS_ENOENT;
-        proc_append_u64(target, &length, sizeof(target), sched_task_tgid(caller));
+        proc_append_u64(target, &length, sizeof(target),
+                        pid_namespace_tgid_nr(caller, pid_ns));
         if (length > capacity) length = capacity;
         for (uint32_t i = 0; i < length; ++i) buffer[i] = target[i];
         return (int)length;
     }
     task = kind == 3 ? caller : sched_find(pid);
     if (!task) return -RELIEFOS_ENOENT;
-    if (proc_text_eq(file, "ns/mnt") || proc_text_eq(file, "ns/user") ||
-        proc_text_eq(file, "ns/uts") || proc_text_eq(file, "ns/net")) {
+    if (proc_namespace_link(file)) {
         if (!proc_stat_mm_visible(caller, task)) return -RELIEFOS_EACCES;
         if (proc_text_eq(file, "ns/user")) return nsfs_user_readlink(task->user_ns, buffer, capacity);
         if (proc_text_eq(file, "ns/uts")) return nsfs_uts_readlink(task->uts_ns, buffer, capacity);
         if (proc_text_eq(file, "ns/net")) return nsfs_net_readlink(task->net_ns, buffer, capacity);
+        if (proc_text_eq(file, "ns/ipc"))
+            return (task->flags & TASK_FLAG_RESOURCES_RELEASED) ? -RELIEFOS_ENOENT :
+                nsfs_ipc_readlink(task->ipc_ns, buffer, capacity);
+        if (proc_text_eq(file, "ns/cgroup"))
+            return (task->flags & TASK_FLAG_RESOURCES_RELEASED) ? -RELIEFOS_ENOENT :
+                nsfs_cgroup_readlink(task->cgroup_ns, buffer, capacity);
+        if (proc_text_eq(file, "ns/pid")) return nsfs_pid_readlink(task->pid_ns, buffer, capacity);
+        if (proc_text_eq(file, "ns/pid_for_children"))
+            return nsfs_pid_readlink(task->pid_ns_for_children, buffer, capacity);
         return nsfs_readlink(sched_task_namespace(task), buffer, capacity);
     }
     if (!file || (!proc_text_eq(file, "exe") && !proc_text_eq(file, "cwd") && !proc_text_eq(file, "root") && proc_fd_number(file) < 0))
-        return proc_lookup(path, NULL) == 0 ? -RELIEFOS_EINVAL : -RELIEFOS_ENOENT;
+        return proc_lookup_ns(path, NULL, pid_ns) == 0 ? -RELIEFOS_EINVAL : -RELIEFOS_ENOENT;
     if (!proc_stat_mm_visible(caller,task)) return -RELIEFOS_EACCES;
     uint32_t text_capacity=VFS_PATH_MAX+sizeof(" (deleted)");
     char *text=kernel_malloc(text_capacity);if(!text)return -RELIEFOS_ENOMEM;
     int fd=proc_fd_number(file),rc;
     if(fd>=0)rc=proc_fd_target(task,fd,text,text_capacity);
     else {
-        struct vfs_path object={0};rc=proc_mount_magic_target(path,&object);
+        struct vfs_path object={0};rc=proc_mount_magic_target_ns(path,&object,pid_ns);
         if(!rc)rc=proc_object_target(&object,text,text_capacity);
         vfs_path_put(&object);
     }
@@ -1436,6 +1513,11 @@ int proc_readlink(const char *path, char *buffer, uint32_t capacity)
         __builtin_memcpy(buffer,text,size);rc=(int)size;
     }
     kernel_free(text);return rc;
+}
+
+int proc_readlink(const char *path, char *buffer, uint32_t capacity)
+{
+    return proc_readlink_ns(path, buffer, capacity, proc_current_pid_namespace());
 }
 
 /** @brief Enumerate generated proc entries using stable numeric process cookies.
@@ -1452,7 +1534,8 @@ int proc_readlink(const char *path, char *buffer, uint32_t capacity)
  * @param entry Required output for the next entry.
  * @return One for an entry, zero at end, or negative errno.
  */
-int proc_readdir(const char *path, uint64_t *offset, struct reliefos_dir_entry *entry)
+int proc_readdir_ns(const char *path, uint64_t *offset, struct reliefos_dir_entry *entry,
+                    const struct pid_namespace *pid_ns)
 {
     uint32_t index;
     static const char *files[] = {"uptime",
@@ -1485,7 +1568,7 @@ int proc_readdir(const char *path, uint64_t *offset, struct reliefos_dir_entry *
 #endif
     };
     if (!path || !offset || !entry) return -22;
-    int extra = proc_extra_readdir(path, offset, entry);
+    int extra = proc_extra_readdir_ns(path, offset, entry, pid_ns);
     if (extra != -20)
         return extra;
     if (!__builtin_strncmp(path,"/sys",4) && (!path[4] || path[4]=='/')) return sysfs_readdir(path,offset,entry);
@@ -1548,11 +1631,11 @@ int proc_readdir(const char *path, uint64_t *offset, struct reliefos_dir_entry *
     if (!proc_text_eq(path, "/proc")) {
         const char *file = NULL;
         uint32_t pid;
-        int kind = proc_path_kind(path, &file, &pid);
-        if (kind == 3) pid = sched_current_pid();
+        int kind = proc_path_kind(path, &file, &pid, pid_ns);
         if ((kind == 2 || kind == 3) && proc_text_eq(file, "ns")) {
             if (!sched_find(pid)) return -RELIEFOS_ENOENT;
-            static const char *const namespaces[] = {"mnt", "user", "uts", "net"};
+            static const char *const namespaces[] = {"mnt", "user", "uts", "net", "pid",
+                                                      "pid_for_children", "ipc", "cgroup"};
             if (*offset >= sizeof(namespaces) / sizeof(namespaces[0])) return 0;
             *entry = (struct reliefos_dir_entry){.type = RELIEFOS_FS_TYPE_SYMLINK};
             proc_copy(entry->name, sizeof(entry->name), namespaces[(*offset)++]);
@@ -1620,16 +1703,21 @@ int proc_readdir(const char *path, uint64_t *offset, struct reliefos_dir_entry *
         uint64_t minimum=*offset-fixed_count;
         if(minimum>UINT32_MAX)return 0;
         struct task *task=NULL,*candidate;
+        uint32_t task_pid=0;
         for(uint32_t slot=0;(candidate=sched_task_at(slot));++slot)
-            if (candidate->pid && sched_task_tgid(candidate) == candidate->pid &&
-                candidate->pid >= minimum && (!task || candidate->pid < task->pid))
-                task = candidate;
+            if (candidate->pid && sched_task_tgid(candidate) == candidate->pid) {
+                uint32_t visible_pid=pid_namespace_tgid_nr(candidate,pid_ns);
+                if (visible_pid && visible_pid >= minimum && (!task || visible_pid < task_pid)) {
+                    task = candidate;
+                    task_pid = visible_pid;
+                }
+            }
         if(task) {
-            *offset=fixed_count+(uint64_t)task->pid+1u;
+            *offset=fixed_count+(uint64_t)task_pid+1u;
             char name[16];
             uint32_t pos = 0;
             proc_copy(name, sizeof(name), "");
-            proc_append_u64(name, &pos, sizeof(name), task->pid);
+            proc_append_u64(name, &pos, sizeof(name), task_pid);
             entry->type = RELIEFOS_FS_TYPE_DIR;
             proc_copy(entry->name, sizeof(entry->name), name);
             return 1;
@@ -1638,14 +1726,20 @@ int proc_readdir(const char *path, uint64_t *offset, struct reliefos_dir_entry *
     return 0;
 }
 
+int proc_readdir(const char *path, uint64_t *offset, struct reliefos_dir_entry *entry)
+{
+    return proc_readdir_ns(path, offset, entry, proc_current_pid_namespace());
+}
+
 /** @brief Report synthetic proc metadata with per-task control ownership.
  * @param name Intrinsic key. @param node Retained generated inode.
  * @param value Required metadata output/proposal. @param write True for an
  * unsupported metadata mutation. @return Zero or negative errno. Execution
  * ownership pins the target; the pseudo provider validates its PID identity.
  */
-int proc_control_permissions(const char *name, const struct storage_node *node,
-                             struct reliefos_permissions *value, bool write)
+int proc_control_permissions_ns(const char *name, const struct storage_node *node,
+                             struct reliefos_permissions *value, bool write,
+                             const struct pid_namespace *pid_ns)
 {
 #ifdef CONFIG_LOCK_STAT
     int rc = proc_lock_stats_permissions(name, node, value, write);
@@ -1654,7 +1748,7 @@ int proc_control_permissions(const char *name, const struct storage_node *node,
 #endif
     if (rc || write) return rc;
     struct task *namespace_task = NULL;
-    int namespace_kind = proc_userns_key(name, &namespace_task);
+    int namespace_kind = proc_userns_key(name, &namespace_task, pid_ns);
     if (namespace_kind) {
         if (!namespace_task || (namespace_task->flags & TASK_FLAG_RESOURCES_RELEASED)) return -ESRCH;
         value->mode = namespace_kind == USER_NAMESPACE_SETGROUPS + 1 ? 0600 : 0644;
@@ -1667,10 +1761,8 @@ int proc_control_permissions(const char *name, const struct storage_node *node,
     if (proc_network_kind && proc_network_kind(name) == 1) value->mode = 0644;
     if (node->type == RELIEFOS_FS_TYPE_DIR || node->type == RELIEFOS_FS_TYPE_SYMLINK) {
         const char *leaf = NULL;
-        struct task *owner = proc_view_task(name, &leaf);
-        if (owner && (proc_text_eq(leaf, "ns") || proc_text_eq(leaf, "ns/mnt") ||
-                      proc_text_eq(leaf, "ns/user") || proc_text_eq(leaf, "ns/uts") ||
-                      proc_text_eq(leaf, "ns/net"))) {
+        struct task *owner = proc_view_task(name, &leaf, pid_ns);
+        if (owner && (proc_text_eq(leaf, "ns") || proc_namespace_link(leaf))) {
             value->mode = node->type == RELIEFOS_FS_TYPE_DIR ? 0511 : 0777;
             if (!sched_task_mm(owner)->nondumpable) {
                 value->uid = owner->euid;
@@ -1678,7 +1770,7 @@ int proc_control_permissions(const char *name, const struct storage_node *node,
             }
         }
     }
-    struct task *task = NULL; int which = proc_oom_key(name, &task);
+    struct task *task = NULL; int which = proc_oom_key(name, &task, pid_ns);
     if (which) {
         if (!task || task->kind != TASK_KIND_USER || (task->flags & TASK_FLAG_RESOURCES_RELEASED))
             return -ESRCH;
@@ -1686,6 +1778,13 @@ int proc_control_permissions(const char *name, const struct storage_node *node,
         if (!sched_task_mm(task)->nondumpable) { value->uid = task->euid; value->gid = task->egid; }
     }
     return 0;
+}
+
+int proc_control_permissions(const char *name, const struct storage_node *node,
+                             struct reliefos_permissions *value, bool write)
+{
+    return proc_control_permissions_ns(name, node, value, write,
+                                       proc_current_pid_namespace());
 }
 
 /** @copydoc proc_control_access */
@@ -1746,11 +1845,16 @@ static int proc_oom_parse(const void *buffer, uint32_t length, int *out)
  */
 bool proc_control_immediate(const char *name)
 {
-    if (proc_userns_key(name, NULL)) return true;
+    return proc_control_immediate_ns(name, proc_current_pid_namespace());
+}
+
+bool proc_control_immediate_ns(const char *name, const struct pid_namespace *pid_ns)
+{
+    if (proc_userns_key(name, NULL, pid_ns)) return true;
     if (proc_uts_key(name)) return true;
     if (proc_inotify_key && proc_inotify_key(name)) return true;
     if (proc_network_kind && proc_network_kind(name) == 1) return true;
-    if (proc_oom_key(name, NULL) == 1) return true;
+    if (proc_oom_key(name, NULL, pid_ns) == 1) return true;
 #ifdef CONFIG_LOCK_STAT
     if (proc_text_eq(name, "/proc/reliefnt/lock_stats")) return true;
 #endif
@@ -1761,18 +1865,24 @@ bool proc_control_immediate(const char *name)
  * @param name Intrinsic live key. @param length Requested size.
  * @return Zero or negative errno. Normal VFS DAC and mount policy precede it.
  */
-int proc_control_truncate(const char *name, uint64_t length)
+int proc_control_truncate_ns(const char *name, uint64_t length,
+                             const struct pid_namespace *pid_ns)
 {
-    if (proc_userns_key(name, NULL)) return length ? -EINVAL : 0;
+    if (proc_userns_key(name, NULL, pid_ns)) return length ? -EINVAL : 0;
     if (proc_uts_key(name)) return length ? -EINVAL : 0;
     if (proc_inotify_key && proc_inotify_key(name)) return length ? -EINVAL : 0;
     if (proc_network_kind && proc_network_kind(name) == 1) return length ? -EINVAL : 0;
-    if (proc_oom_key(name, NULL) == 1) return length ? -EINVAL : 0;
+    if (proc_oom_key(name, NULL, pid_ns) == 1) return length ? -EINVAL : 0;
 #ifdef CONFIG_LOCK_STAT
     return proc_lock_stats_truncate(name, length);
 #else
     return -EROFS;
 #endif
+}
+
+int proc_control_truncate(const char *name, uint64_t length)
+{
+    return proc_control_truncate_ns(name, length, proc_current_pid_namespace());
 }
 
 /** @brief Apply one authorized live proc control write.
@@ -1784,8 +1894,9 @@ int proc_control_truncate(const char *name, uint64_t length)
  * UTS sysctls use global effective-root DAC on every write and select the
  * writer's live UTS scope. Namespace-local capabilities do not bypass this DAC.
  */
-int proc_control_write(const char *name, uint64_t offset, const void *buffer,
-                       uint32_t length, uint32_t *written)
+int proc_control_write_ns(const char *name, uint64_t offset, const void *buffer,
+                       uint32_t length, uint32_t *written,
+                       const struct pid_namespace *pid_ns)
 {
     if (!written) return -EINVAL;
     *written = 0;
@@ -1798,7 +1909,7 @@ int proc_control_write(const char *name, uint64_t offset, const void *buffer,
     if (proc_inotify_key && proc_inotify_key(name))
         return proc_inotify_write(name, offset, buffer, length, written);
     struct task *task = NULL;
-    if (proc_oom_key(name, &task) == 1) {
+    if (proc_oom_key(name, &task, pid_ns) == 1) {
         int value, rc = proc_oom_parse(buffer, length, &value);
         if (rc) return rc;
         if (!task || (task->flags & TASK_FLAG_RESOURCES_RELEASED)) return -ESRCH;
@@ -1812,6 +1923,13 @@ int proc_control_write(const char *name, uint64_t offset, const void *buffer,
     (void)offset;
     return -EROFS;
 #endif
+}
+
+int proc_control_write(const char *name, uint64_t offset, const void *buffer,
+                       uint32_t length, uint32_t *written)
+{
+    return proc_control_write_ns(name, offset, buffer, length, written,
+                                 proc_current_pid_namespace());
 }
 
 #ifdef CONFIG_LOCK_STAT

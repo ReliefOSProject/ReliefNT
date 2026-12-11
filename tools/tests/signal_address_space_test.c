@@ -82,7 +82,6 @@ struct task *sched_exec_staged(const struct task *task)
 bool task_socket_stage_receive_accepted(const struct task *task)
 { assert(task==&target);return signal_socket_pending; }
 int task_socket_signal_prepare(struct task *task) { assert(task==&target);return 0; }
-int task_socket_signal_finish(struct task *task) { assert(task==&target);return 0; }
 #endif
 #ifndef TASK8_REAL_LOOKUP_SCOPE
 struct task_lookup_path *task_lookup_scope_at(struct task *task,uint64_t index)
@@ -143,6 +142,7 @@ void kernel_wait_queue_remove(struct kernel_wait_queue *queue, struct task *task
 { (void)queue; (void)task; assert(0); }
 void futex_cancel_wait(struct task *task) { (void)task; assert(0); }
 #ifndef TASK8_REAL_INET_SIGNAL
+int task_socket_signal_finish(struct task *task) { assert(task == &target); return 0; }
 uint64_t task_socket_cancel_receive(struct task *task)
 { uint64_t n = task->socket_receive_done; task->socket_receive_done = 0; return n; }
 int task_socket_message_error(struct task_file *file, int error, bool setting)
@@ -180,9 +180,10 @@ int storage_inode_put(struct storage_inode_ref *inode) { (void)inode; assert(0);
 void task_process_vm_scope_release(void *state) { (void)state; assert(0); }
 #endif
 struct task *sched_find(uint32_t pid) { (void)pid; return &target; }
+struct task *sched_task_at(uint32_t index) { return index == 0 ? &target : NULL; }
 void sched_exit_group(uint32_t pid, uint64_t code)
 {
-    assert(pid == 1 && code == 139); target.state = TASK_EXITED; ++exits;
+    assert(pid == 2 && code == 139); target.state = TASK_EXITED; ++exits;
 #ifdef TASK8_REAL_SYSV_SIGNAL
     task_sysv_msg_cancel(&target);
 #endif
@@ -335,7 +336,7 @@ int main(void)
     memset(previous_stack, 0xa5, sizeof(target_pages));
     memset(target_pages, 0x5a, sizeof(target_pages));
     target.kind = TASK_KIND_USER;
-    target.pid = 1;
+    target.pid = target.tgid = 2;
     target.state = TASK_READY;
     target.stack_low = STACK_ADDRESS;
     target.limits.sigpending.rlim_cur = 8;
@@ -431,7 +432,7 @@ int main(void)
     target.restart_syscall = __NR_nanosleep + 1;
     target.nanosleep_clock = LINUX_CLOCK_MONOTONIC;
     clock_ticks = 140; /* Disciplined clock is ahead of the raw 100 ticks. */
-    target.nanosleep_deadline = 160;
+    target.nanosleep_deadline_ns = 160 * (RELIEFNT_NSEC_PER_SEC / RELIEFNT_TICK_HZ) + 123;
     target.nanosleep_remaining = STACK_ADDRESS + 64;
     target.signal_actions[2].flags = LINUX_SA_RESTART;
     frame = (struct trap_frame){.rsp = saved_rsp, .rip = 0x430000, .cs = 0x23};
@@ -441,8 +442,8 @@ int main(void)
     assert(saved.uc.context.rip == 0x430002 && (int64_t)saved.uc.context.rax == -4);
     struct linux_timespec remaining;
     memcpy(&remaining, target_pages + 64, sizeof(remaining));
-    assert(remaining.tv_sec == 0 && remaining.tv_nsec == 200000000);
-    assert(!target.nanosleep_deadline && !target.nanosleep_remaining);
+    assert(remaining.tv_sec == 0 && remaining.tv_nsec == 200000123);
+    assert(!target.nanosleep_deadline_ns && !target.nanosleep_remaining);
     clock_ticks = 100;
 #ifdef TASK8_REAL_LOOKUP_SCOPE
     target.blocked_signals = 1ULL << 10;

@@ -68,10 +68,9 @@ int r8139_send(struct r8139_device *d, const void *frame, uint32_t length)
         goto done;
     }
     uint8_t *buffer = d->tx + index * R8139_TX_BYTES;
-    const uint8_t *source = frame;
     unsigned wire_length = length < 60 ? 60 : length;
-    for (unsigned i = 0; i < wire_length; ++i)
-        buffer[i] = i < length ? source[i] : 0;
+    __builtin_memcpy(buffer, frame, length);
+    __builtin_memset(buffer + length, 0, wire_length - length);
     d->tx_pending[index] = true;
     d->tx_submitted[index] = d->api->ticks();
     __atomic_thread_fence(__ATOMIC_RELEASE);
@@ -135,9 +134,13 @@ int r8139_receive(struct r8139_device *d, void *frame, uint32_t capacity, uint32
     } else if (packet_length > capacity) {
         rc = -90;
     } else {
-        uint8_t *output = frame;
-        for (unsigned i = 0; i < packet_length; ++i)
-            output[i] = d->rx[(d->rx_next + 4 + i) & (R8139_RX_BYTES - 1)];
+        uint32_t packet_start = (d->rx_next + 4u) & (R8139_RX_BYTES - 1u);
+        uint32_t first = R8139_RX_BYTES - packet_start;
+        if (first > packet_length)
+            first = packet_length;
+        __builtin_memcpy(frame, d->rx + packet_start, first);
+        __builtin_memcpy((uint8_t *)frame + first, d->rx,
+                         packet_length - first);
         if (length)
             *length = packet_length;
         rc = 1;

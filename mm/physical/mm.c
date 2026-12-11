@@ -3,6 +3,7 @@
 #include <reliefnt/console.h>
 #include <reliefnt/export.h>
 #include <reliefnt/lock.h>
+#include <reliefnt/memcg.h>
 #include <reliefnt/mm.h>
 #include <reliefnt/panic.h>
 #include <reliefnt/paging.h>
@@ -22,6 +23,7 @@ static const struct mm_topology *trusted_topology;
 static struct mm_hint low_hint, high_hint;
 static uint64_t free_page_count, total_kib, emergency_reserve_pages;
 static uint64_t proc_allocated, proc_freed, proc_faults;
+static uint64_t lazy_free_pages;
 static bool runtime_ready;
 static struct kernel_spinlock mm_lock = KERNEL_SPINLOCK_INIT;
 
@@ -363,6 +365,51 @@ uint64_t mm_alloc_pages(uint32_t page_count)
 /** @brief Allocate one zeroed physical page. @return Owned physical address or zero; caller frees. */
 uint64_t mm_alloc_page(void) { return mm_alloc_pages(1); }
 
+static uint64_t allocate_charged_pages(uint32_t pages, uintptr_t charge)
+{
+    uint64_t physical = mm_alloc_pages(pages);
+    if (!physical) {
+        if (charge) cgroup2_memory_uncharge(charge, pages);
+        return 0;
+    }
+    if (charge) {
+        uint64_t flags, first = physical / MM_PHYS_PAGE_SIZE;
+        kernel_spin_lock_irqsave(&mm_lock, &flags);
+        struct mm_page_section *section = mm_metadata_find(&memory, first);
+        for (uint64_t pfn = first; pfn < first + pages; ++pfn) {
+            if (pfn == section->first_pfn + section->pages) section = section->next;
+            section->charges[pfn - section->first_pfn] = charge;
+        }
+        kernel_spin_unlock_irqrestore(&mm_lock, flags);
+    }
+    return physical;
+}
+
+uint64_t mm_alloc_charged_pages(struct task *task, uint32_t pages, enum memcg_kind kind)
+{
+    uintptr_t charge = 0;
+    if (!pages || (cgroup2_memory_charge && !cgroup2_memory_charge(task, pages, kind, &charge)))
+        return 0;
+    return allocate_charged_pages(pages, charge);
+}
+
+uint64_t mm_alloc_swapin_page(struct task *task, uintptr_t old, bool force)
+{
+    uintptr_t charge = 0;
+    if (cgroup2_memory_recharge && !cgroup2_memory_recharge(task, old, force, &charge)) return 0;
+    return allocate_charged_pages(1, charge);
+}
+
+uintptr_t mm_page_charge(uint64_t physical)
+{
+    uint64_t flags, pfn = physical / MM_PHYS_PAGE_SIZE;
+    kernel_spin_lock_irqsave(&mm_lock, &flags);
+    const struct mm_page_section *section = runtime_ready ? mm_metadata_find(&memory, pfn) : NULL;
+    uintptr_t charge = section ? section->charges[pfn - section->first_pfn] : 0;
+    kernel_spin_unlock_irqrestore(&mm_lock, flags);
+    return charge;
+}
+
 /** @brief Allocate one recovery page with explicit emergency reserve authority.
  * @return Owned zeroed page or zero. No reclaim, waits, callbacks or I/O.
  */
@@ -418,6 +465,55 @@ uint32_t mm_page_refcount(uint64_t phys)
     return refs;
 }
 
+enum lazy_free_operation { LAZY_FREE_MARK, LAZY_FREE_CHECK, LAZY_FREE_CANCEL };
+
+/** @brief Inspect or change advice while checking the frame's sole ownership.
+ * @param phys Aligned physical frame with an independently held reference.
+ * @param operation Requested bitmap operation.
+ * @return True for a marked exclusive frame on check or a bit transition.
+ */
+static bool lazy_free_exclusive(uint64_t phys, enum lazy_free_operation operation)
+{
+    if (!phys || (phys & (MM_PHYS_PAGE_SIZE - 1))) return false;
+    uint64_t flags, pfn = phys / MM_PHYS_PAGE_SIZE;
+    bool changed = false;
+    kernel_spin_lock_irqsave(&mm_lock, &flags);
+    struct mm_page_section *section = runtime_ready ? mm_metadata_find(&memory, pfn) : NULL;
+    if (section) {
+        uint64_t offset = pfn - section->first_pfn;
+        uint64_t mask = 1ULL << (offset % 64);
+        uint64_t *word = &section->lazy_free[offset / 64];
+        if (section->refs[offset] == 1) {
+            bool marked = (*word & mask) != 0;
+            if (operation == LAZY_FREE_MARK && !marked) {
+                *word |= mask;
+                __atomic_fetch_add(&lazy_free_pages, 1, __ATOMIC_RELAXED);
+                changed = true;
+            } else if (operation == LAZY_FREE_CANCEL && marked) {
+                *word &= ~mask;
+                __atomic_fetch_sub(&lazy_free_pages, 1, __ATOMIC_RELAXED);
+                changed = true;
+            } else if (operation == LAZY_FREE_CHECK) {
+                changed = marked;
+            }
+        }
+    }
+    kernel_spin_unlock_irqrestore(&mm_lock, flags);
+    return changed;
+}
+
+bool mm_page_mark_lazy_free(uint64_t phys)
+{ return lazy_free_exclusive(phys, LAZY_FREE_MARK); }
+
+bool mm_page_lazy_free_exclusive(uint64_t phys)
+{ return lazy_free_exclusive(phys, LAZY_FREE_CHECK); }
+
+bool mm_page_cancel_lazy_free(uint64_t phys)
+{ return lazy_free_exclusive(phys, LAZY_FREE_CANCEL); }
+
+bool mm_has_lazy_free_pages(void)
+{ return __atomic_load_n(&lazy_free_pages, __ATOMIC_RELAXED) != 0; }
+
 /** @brief Release a reference to a verified usable page under the PMM lock.
  * @param section Metadata section containing pfn. @param pfn Physical page frame.
  * @return True when the page became free.
@@ -427,6 +523,14 @@ static bool release_page_locked(struct mm_page_section *section, uint64_t pfn)
     uint64_t offset = pfn - section->first_pfn;
     uint32_t *refs = &section->refs[offset];
     if (!*refs || *refs == MM_REF_PINNED || --*refs) return false;
+    uint64_t mask = 1ULL << (offset % 64);
+    if (section->lazy_free[offset / 64] & mask) {
+        section->lazy_free[offset / 64] &= ~mask;
+        __atomic_fetch_sub(&lazy_free_pages, 1, __ATOMIC_RELAXED);
+    }
+    uintptr_t charge = section->charges[offset];
+    section->charges[offset] = 0;
+    if (charge) cgroup2_memory_uncharge(charge, 1);
     section->free[offset / 64] |= 1ULL << (offset % 64);
     ++section->free_count; ++free_page_count;
     ++proc_freed;

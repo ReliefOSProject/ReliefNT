@@ -260,7 +260,7 @@ struct net_namespace *task_packet_namespace(const struct task_file *file)
  */
 void net_packet_input_on(struct net_namespace *ns, uint32_t ifindex, const void *input, uint32_t length)
 {
-    if (length < 14 || length > 1514) return;
+    if (length < 14 || length > 65549) return;
     const uint8_t *frame = input;
     uint16_t protocol;
     __builtin_memcpy(&protocol, frame + 12, 2);
@@ -302,6 +302,8 @@ void net_packet_input_on(struct net_namespace *ns, uint32_t ifindex, const void 
         else s->head = m;
         s->tail = m;
         ++s->queued;
+        kernel_poll_source_notify_epoll(KERNEL_POLL_SOURCE_PACKET,
+                                        (uintptr_t)s, POLLIN);
         kernel_poll_readiness_notify();
     }
 }
@@ -344,7 +346,10 @@ void net_raw6_input(struct net_namespace *ns, const struct in6_addr *source, con
         __builtin_memcpy(m->data, data, admitted);
         packet_timestamp(s, m);
         if (s->tail) s->tail->next = m; else s->head = m;
-        s->tail = m; ++s->queued; kernel_poll_readiness_notify();
+        s->tail = m; ++s->queued;
+        kernel_poll_source_notify_epoll(KERNEL_POLL_SOURCE_PACKET,
+                                        (uintptr_t)s, POLLIN);
+        kernel_poll_readiness_notify();
     }
 }
 
@@ -446,23 +451,26 @@ int task_packet_send(struct task_file *file, const void *data, uint32_t length,
     }
     if (to.sll_ifindex <= 0 || !net_interface_exists(s->net_ns, (uint32_t)to.sll_ifindex)) return -LINUX_ENXIO;
     if (to.sll_ifindex == NET_IF_LOOPBACK) return -LINUX_EOPNOTSUPP;
-    if (!net_interface_is_ready(s->net_ns, (uint32_t)to.sll_ifindex)) return -LINUX_ENETDOWN;
-    uint8_t frame[1514];
-    uint32_t total = length;
-    if (s->type == SOCK_DGRAM) {
-        if (length > 1500) return -LINUX_EMSGSIZE;
-        if (to.sll_halen < 6 || to.sll_halen > 8) return -LINUX_EINVAL;
-        __builtin_memcpy(frame, to.sll_addr, 6);
-        __builtin_memcpy(frame + 6, netdev_mac((uint32_t)to.sll_ifindex), 6);
-        __builtin_memcpy(frame + 12, &to.sll_protocol, 2);
-        __builtin_memcpy(frame + 14, data, length);
-        total += 14;
-    } else {
+    uint32_t ifindex = (uint32_t)to.sll_ifindex;
+    if (!net_interface_is_up(s->net_ns, ifindex)) return -LINUX_ENETDOWN;
+    uint32_t mtu = net_interface_mtu(net_interface_get(s->net_ns, ifindex));
+    if (s->type == SOCK_RAW) {
         if (length < 14) return -LINUX_EINVAL;
-        if (length > sizeof(frame)) return -LINUX_EMSGSIZE;
-        __builtin_memcpy(frame, data, length);
+        if (length > mtu + 14) return -LINUX_EMSGSIZE;
+        int rc = net_interface_transmit(s->net_ns, ifindex, data, length);
+        return rc < 0 ? rc : (int)length;
     }
-    int ret = netdev_send((uint32_t)to.sll_ifindex, frame, total);
+    if (length > mtu) return -LINUX_EMSGSIZE;
+    if (to.sll_halen < 6 || to.sll_halen > 8) return -LINUX_EINVAL;
+    uint32_t total = length + 14;
+    uint8_t *frame = kernel_malloc(total);
+    if (!frame) return -LINUX_ENOMEM;
+    __builtin_memcpy(frame, to.sll_addr, 6);
+    __builtin_memcpy(frame + 6, net_interface_mac(s->net_ns, ifindex), 6);
+    __builtin_memcpy(frame + 12, &to.sll_protocol, 2);
+    __builtin_memcpy(frame + 14, data, length);
+    int ret = net_interface_transmit(s->net_ns, ifindex, frame, total);
+    kernel_free(frame);
     return ret < 0 ? ret : (int)length;
 }
 
@@ -1053,6 +1061,8 @@ void net_ipv6_socket_extended_error_on(struct net_namespace *ns, uint32_t ifinde
         if (s->type == SOCK_DGRAM && (length < 48 || packet[40] != 128 || packet[41] ||
             (((uint16_t)packet[44] << 8) | packet[45]) != s->ping_id)) continue;
         s->error = (int)error->ee_errno;
+        kernel_poll_source_notify_epoll(KERNEL_POLL_SOURCE_PACKET,
+                                        (uintptr_t)s, POLLERR);
         if (!s->recv_error || s->errors_queued == PACKET_QUEUE_LIMIT) continue;
         uint32_t payload_length = length - 40;
         struct packet_error *record = kernel_malloc(sizeof(*record) + payload_length);
@@ -1144,7 +1154,11 @@ void net_packet_device_detached(uint32_t ifindex)
             }
         }
         if (socket && !socket->net_ns && ((uint32_t)socket->ifindex == ifindex || socket->scope6 == ifindex ||
-                       socket->remote_scope6 == ifindex)) socket->error = LINUX_ENETDOWN;
+                       socket->remote_scope6 == ifindex)) {
+            socket->error = LINUX_ENETDOWN;
+            kernel_poll_source_notify_epoll(KERNEL_POLL_SOURCE_PACKET,
+                                            (uintptr_t)socket, POLLERR);
+        }
     }
     kernel_poll_readiness_notify();
 }

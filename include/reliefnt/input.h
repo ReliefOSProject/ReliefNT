@@ -44,18 +44,34 @@ struct input_raw_event {
     uint8_t modifiers;
 };
 
+#define INPUT_VMMOUSE_AXIS_MAX 0xffffu
+
+struct input_vmmouse_packet {
+    struct input_raw_event motion;
+    uint16_t absolute_x;
+    uint16_t absolute_y;
+    int32_t wheel;
+    bool absolute;
+};
+
 /**
  * @brief Initialize the input event queue.
  */
 void input_init(void);
 /**
- * @brief Enqueue a mouse move/drag: absolute position (x,y), relative delta (dx,dy), button mask.
+ * @brief Report relative mouse motion and buttons. The position is for the legacy queue.
  */
 void input_push_mouse(int32_t x, int32_t y, int32_t dx, int32_t dy, uint8_t buttons);
 /**
  * @brief Enqueue a mouse wheel event: position (x,y), scroll amount wheel, button mask.
  */
 void input_push_mouse_wheel(int32_t x, int32_t y, int32_t wheel, uint8_t buttons);
+/** @brief Route a VMware packet to the endpoint matching its motion type.
+ * @param packet Normalized console motion and the unchanged VMware axis coordinates.
+ */
+void input_push_vmmouse(const struct input_vmmouse_packet *packet);
+/** @brief Release VMware buttons and retire the cached absolute position on disconnect. */
+void input_release_vmmouse(void);
 /**
  * @brief Enqueue a keyboard event: keycode is the key, pressed is 1 for down / 0 for up.
  */
@@ -150,16 +166,17 @@ int64_t input_evdev_grab(uint32_t device_kind, uint64_t current_token,
  */
 void input_evdev_release(uint32_t device_kind, uint64_t grab_token);
 /**
- * @brief Copy the current key state bitmap for EVIOCGKEY.
+ * @brief Copy the endpoint's current key state bitmap for EVIOCGKEY.
+ * @return Bytes of the bitmap copied.
  */
-void input_evdev_key_state(void *buffer, uint32_t length);
+uint32_t input_evdev_key_state(uint32_t device_kind, void *buffer, uint32_t length);
 /**
  * @brief Copy the supported event/capability bitmap for EVIOCGBIT.
  */
 void input_evdev_capabilities(uint32_t device_kind, uint32_t event_type,
                               void *buffer, uint32_t length);
 struct input_absinfo;
-/** @brief Return the current pointer coordinate and framebuffer axis bounds. */
+/** @brief Return the current VMware coordinate and fixed protocol axis bounds. */
 int input_evdev_absinfo(uint32_t axis, struct input_absinfo *info);
 /**
  * @brief Return non-zero when the event device is currently present.

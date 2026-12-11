@@ -19,12 +19,31 @@ static unsigned gate_reads, gate_writes;
 static bool gate_contended;
 static unsigned gate_sleeps;
 
-#ifndef PRESSURE_REAL_FIXTURE
-/* The storage-contention control models one timed wait; queue ownership and
- * the finite retry limit are exercised by the real pressure-wait fixture. */
-int memory_fault_storage_wait(struct task *task, uint64_t address)
+/** @brief Use the modeled scheduler tick for CPU accounting in trap tests.
+ * @return Elapsed microseconds in the fixture clock.
+ */
+uint64_t fair_now(void)
 {
-    assert(task == current && address == fault_address && !user_page_fault_lock.state &&
+    return time_ticks() * (1000000u / RELIEFNT_TICK_HZ);
+}
+
+/** @brief Reject filesystem writeback in the read/fault-only storage model.
+ * @param node Unexpected inode. @param start First byte. @param end End of range.
+ * @return Never. The fixture does not create dirty file pages.
+ */
+int storage_sync_file(const struct storage_node *node, uint64_t start, uint64_t end)
+{
+    (void)node;
+    (void)start;
+    (void)end;
+    abort();
+}
+
+#ifndef PRESSURE_REAL_FIXTURE
+/* The storage-contention control models one wait with the dispatcher unlocked. */
+int memory_fault_storage_wait(struct task *task, uint64_t observed)
+{
+    assert(task == current && observed == 0 && !user_page_fault_lock.state &&
            writer_owned() && execution_depth[cpu] == 1 && !reader_owned());
     sched_sleep_current_until(time_ticks() + 1u); return -EAGAIN;
 }

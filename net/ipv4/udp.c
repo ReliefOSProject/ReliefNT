@@ -11,7 +11,7 @@
  * @param tos Full IPv4 DSCP and ECN byte, covered by the header checksum.
  * @return Driver result or negative errno. Caller holds network execution ownership.
  */
-static int udp_send_frame(uint32_t ifindex, const uint8_t *dst_mac, uint32_t src_ip,
+static int udp_send_frame(struct net_namespace *ns, uint32_t ifindex, const uint8_t *dst_mac, uint32_t src_ip,
                            uint32_t dst_ip, uint16_t src_port, uint16_t dst_port,
                            const uint8_t *payload, uint32_t payload_len,
                            uint8_t ttl, bool dont_fragment, uint8_t tos)
@@ -27,7 +27,7 @@ static int udp_send_frame(uint32_t ifindex, const uint8_t *dst_mac, uint32_t src
     udp_len = (uint16_t)(8u + payload_len);
     total_len = (uint16_t)(20u + udp_len);
     net_memzero(frame, 42u + payload_len);
-    net_write_eth_on(ifindex, frame, dst_mac, ETH_TYPE_IPV4);
+    net_write_eth_on(ns, ifindex, frame, dst_mac, ETH_TYPE_IPV4);
     ip[0] = 0x45;
     ip[1] = tos;
     net_put_u16(ip + 2, total_len);
@@ -43,7 +43,7 @@ static int udp_send_frame(uint32_t ifindex, const uint8_t *dst_mac, uint32_t src
     net_put_u16(udp + 4, udp_len);
     net_put_u16(udp + 6, 0);
     net_memcpy(udp + 8, payload, payload_len);
-    return net_interface_is_ready(NULL, ifindex) ? netdev_send(ifindex, frame, 42u + payload_len) : -LINUX_ENETDOWN;
+    return net_interface_is_ready(ns, ifindex) ? net_interface_transmit(ns, ifindex, frame, 42u + payload_len) : -LINUX_ENETDOWN;
 }
 
 /** @brief Build a compatibility UDP frame with TOS zero, TTL 64 and fragmentation permitted.
@@ -57,7 +57,7 @@ int net_send_udp_to_mac_on(uint32_t ifindex, const uint8_t *dst_mac, uint32_t sr
                            uint32_t dst_ip, uint16_t src_port, uint16_t dst_port,
                            const uint8_t *payload, uint32_t payload_len)
 {
-    return udp_send_frame(ifindex, dst_mac, src_ip, dst_ip, src_port, dst_port,
+    return udp_send_frame(NULL, ifindex, dst_mac, src_ip, dst_ip, src_port, dst_port,
                             payload, payload_len, 64, false, 0);
 }
 
@@ -69,7 +69,7 @@ int net_send_udp_to_mac_on(uint32_t ifindex, const uint8_t *dst_mac, uint32_t sr
  * @param src_ip Value supplied by the caller.
  * @param udp_wait Value supplied by the caller.
  */
-void net_handle_udp_on(uint32_t ifindex, const uint8_t *ip, uint32_t total_len,
+void net_handle_udp_on(struct net_namespace *ns, uint32_t ifindex, const uint8_t *ip, uint32_t total_len,
                            uint32_t ihl, uint32_t src_ip,
                            struct net_udp_wait *udp_wait)
 {
@@ -93,7 +93,7 @@ void net_handle_udp_on(uint32_t ifindex, const uint8_t *ip, uint32_t total_len,
         sum += IPV4_PROTO_UDP + udp_len;
         if (net_checksum_finish(net_checksum_partial(sum, udp, udp_len))) return;
     }
-    net_udp_input_ex(NULL, src_ip, net_get_u32(ip + 16), src_port, dst_port,
+    net_udp_input_ex(ns, src_ip, net_get_u32(ip + 16), src_port, dst_port,
                        udp + 8, udp_len - 8, (int)ifindex, ip[8]);
     if (!udp_wait || udp_wait->done || (udp_wait->ifindex && udp_wait->ifindex != ifindex)) return;
     if (udp_wait->src_port && src_port != udp_wait->src_port) {
@@ -120,7 +120,7 @@ void net_handle_udp_on(uint32_t ifindex, const uint8_t *ip, uint32_t total_len,
 void net_handle_udp(const uint8_t *ip, uint32_t total_len, uint32_t ihl,
                      uint32_t src_ip, struct net_udp_wait *wait)
 {
-    net_handle_udp_on(netdev_next(0), ip, total_len, ihl, src_ip, wait);
+    net_handle_udp_on(NULL, netdev_next(0), ip, total_len, ihl, src_ip, wait);
 }
 
 /** @copydoc net_ipv4_send_udp_options_tos */
@@ -133,7 +133,7 @@ int net_ipv4_send_udp_options_tos(struct net_namespace *ns, uint32_t ifindex, ui
     struct net_ipv4_path path;
     int result = net_ipv4_route_lookup(ns, destination, source, ifindex, &path);
     if (result < 0) return result;
-    if (ns || path.ifindex == NET_IF_LOOPBACK) return -LINUX_ENETUNREACH;
+    if (path.ifindex == NET_IF_LOOPBACK) return -LINUX_ENETUNREACH;
     uint8_t mac[6];
     struct net_interface *interface = net_interface_get(ns, path.ifindex);
     if (destination == UINT32_MAX || (interface && destination == interface->broadcast))
@@ -143,9 +143,9 @@ int net_ipv4_send_udp_options_tos(struct net_namespace *ns, uint32_t ifindex, ui
             (uint8_t)(destination >> 8), (uint8_t)destination};
         net_memcpy(mac, group_mac, sizeof(group_mac));
     }
-    else if (net_resolve_mac_on(path.ifindex, path.next_hop, 1000, mac) < 0)
+    else if (net_resolve_mac_on(ns, path.ifindex, path.next_hop, 1000, mac) < 0)
         return -LINUX_EHOSTUNREACH;
-    result = udp_send_frame(path.ifindex, mac, path.source, destination,
+    result = udp_send_frame(ns, path.ifindex, mac, path.source, destination,
                               source_port, destination_port, data, length, ttl, dont_fragment, tos);
     return result < 0 ? result : 0;
 }

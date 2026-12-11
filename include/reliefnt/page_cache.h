@@ -63,12 +63,6 @@ int page_cache_owns(uint64_t phys);
  */
 int page_cache_has_inode(const struct storage_node *node);
 /**
- * @brief Mark a retained cache frame potentially modified before shared write.
- * @param phys Owned aligned frame, ignored if it is not cache-owned.
- * The downgrade is permanent until a future writeback protocol exists.
- */
-void page_cache_mark_shared_writable(uint64_t phys);
-/**
  * @brief Snapshot the count of idle, proven reloadable, unmodified frames.
  * @return Number of physical data pages eligible at this instant; no pin is acquired.
  */
@@ -87,6 +81,34 @@ void page_cache_report(struct page_cache_report *out);
  * or admitted a shared-cache write fault before writable PTE publication.
  */
 void page_cache_note_write(uint64_t phys);
+
+/** @brief Copy resident bytes over a completed read or into aliases of a write.
+ * The caller serializes native I/O and supplies a stable kernel buffer.
+ */
+void page_cache_read_overlay(const struct storage_node *node, uint64_t offset,
+                             void *buffer, uint32_t length);
+void page_cache_write_update(const struct storage_node *node, uint64_t offset,
+                             const void *buffer, uint32_t length);
+
+struct page_cache_writeback_ops {
+    void (*protect)(uint32_t volume, const struct storage_node *node,
+                    uint64_t start, uint64_t end);
+    int (*write)(const struct storage_node *node, uint64_t offset,
+                 const void *bytes, uint32_t length);
+    int (*sync)(void *context);
+};
+/** @brief Test whether the current writeback selected this retained frame. */
+bool page_cache_writeback_pending(uint64_t phys);
+/** @brief Check a backing inode incarnation independently of mutable size. */
+int page_cache_same_inode(const struct storage_node *a, const struct storage_node *b);
+/** @brief Write up to budget dirty pages and complete their persistence barrier.
+ * A NULL node selects the volume; start/end describe a half-open byte interval.
+ * The execution writer excludes new faults and file mutations across callbacks.
+ * Returns 0 when nothing matched, 1 on successful writeback, or negative errno.
+ */
+int page_cache_writeback(uint32_t volume, const struct storage_node *node,
+                         uint64_t start, uint64_t end, uint32_t budget,
+                         const struct page_cache_writeback_ops *ops, void *context);
 /**
  * @brief Reclaim no more than the requested number of clean physical data pages.
  * @param budget_pages Maximum pages to release, with zero a no-op.
@@ -119,6 +141,13 @@ uint32_t page_cache_pressure_scan_count(uint32_t budget, uint32_t *inspected,
  * allocation, provider operation or sleeping occurs.
  */
 uint64_t page_cache_pressure_epoch(void);
+
+struct cgroup;
+struct address_space;
+/* Inspect the next physical key under the execution writer. Zero ends a
+ * scan, one advances it, and two reports a released page. */
+int page_cache_reclaim_memcg_step(struct cgroup *group, uint64_t *after,
+    bool (*exclude)(const struct address_space *, uint64_t)) __attribute__((weak));
 /**
  * @brief Drop eligible idle resident pages matching one native backing identity.
  * @param node Borrowed type/volume/inode identity, nullable for a no-op.

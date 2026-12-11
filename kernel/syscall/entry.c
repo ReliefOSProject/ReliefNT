@@ -105,10 +105,10 @@ static int syscall_eagain_is_nonblocking_device(struct task *task,
         }
         if (file->kind == TASK_FILE_KIND_SIGNALFD || file->kind == TASK_FILE_KIND_INOTIFY) return 1;
         if ((file->flags & TASK_FILE_FLAG_DEV_NODE) &&
-            (task_device_is(file, STORAGE_DEV_KIND_KEYBOARD) ||
-             task_device_is(file, STORAGE_DEV_KIND_MOUSE) ||
+            (task_device_is_evdev(file) ||
              task_device_is(file, STORAGE_DEV_KIND_CONSOLE) ||
              task_device_is(file, STORAGE_DEV_KIND_KMSG) ||
+             task_device_is(file, STORAGE_DEV_KIND_RANDOM) ||
              task_device_is(file, STORAGE_DEV_KIND_SERIAL) ||
              task_device_is(file, STORAGE_DEV_KIND_AUDIO) ||
              (file->node.flags & (STORAGE_NODE_FLAG_AUDIO_CONTROL |
@@ -167,6 +167,8 @@ static int task_begin_syscall_io(struct task *task, uint64_t number, int32_t fd,
         number == __NR_fsconfig || number == __NR_fsmount || number == __NR_move_mount ||
         number == __NR_pidfd_send_signal || number == LINUX_SYS_WAITID ||
         number == LINUX_SYS_READ || number == LINUX_SYS_WRITE ||
+        number == LINUX_SYS_EPOLL_WAIT || number == LINUX_SYS_EPOLL_PWAIT ||
+        number == LINUX_SYS_EPOLL_PWAIT2 ||
         number == LINUX_SYS_FINIT_MODULE ||
         number == LINUX_SYS_FSTAT || number == LINUX_SYS_FSTATFS ||
         number == LINUX_SYS_FCHMOD || number == LINUX_SYS_FCHOWN || number == LINUX_SYS_FCHDIR ||
@@ -263,6 +265,7 @@ static bool syscall_try_shared(struct trap_frame *frame, struct task **resume)
     struct task *task = sched_current_task();
     if (!task || task->kind != TASK_KIND_USER || task->state != TASK_RUNNING ||
         task->running_cpu != smp_current_cpu() || task->shared_mm ||
+        task->ptrace_syscall || (sched_task_pending(task) & (1ULL << (LINUX_SIGKILL - 1))) ||
         (task->flags & TASK_FLAG_PENDING_LOAD) || task->syscall_file || task->syscall_pty.used ||
         task->restart_syscall || task->fifo_open_file || task->waiting_queue ||
         task->sysv_sem.ops || task->sysv_msg.queue || syscall_trace_task(task)) goto out;
@@ -332,6 +335,7 @@ static bool syscall_execute_locked(struct task *calling_task, struct trap_frame 
     int restored_signal_frame = 0;
     int eagain_from_nonblocking = 0;
     bool trace = syscall_trace_task(calling_task);
+    if (ptrace_syscall_enter(calling_task, frame)) return false;
     if (trace) console_info("[syscall-trace] pid=%u nr=%llu args=%llx,%llx,%llx,%llx,%llx,%llx\n",
         calling_task->pid, (unsigned long long)number,
         (unsigned long long)frame->rdi, (unsigned long long)frame->rsi,
@@ -414,6 +418,7 @@ static bool syscall_execute_locked(struct task *calling_task, struct trap_frame 
 #endif
     bool module_file_io_retry=number==LINUX_SYS_FINIT_MODULE && result==MODULE_FILE_IO_RETRY;
     bool mmap_file_io_retry=number==LINUX_SYS_MMAP && result==KERNEL_MMAP_FILE_IO_RETRY;
+    bool path_retry=number==LINUX_SYS_OPENAT2 && result==KERNEL_SYSCALL_PATH_RETRY;
     bool prerequisite_retry=result==KERNEL_SYSCALL_SWAP_CONTENDED ||
                             result==KERNEL_SYSCALL_UNIX_CONNECT_IO_WAIT;
     bool exec_commit_retry=result==KERNEL_SYSCALL_EXEC_COMMIT_WAIT;
@@ -425,6 +430,7 @@ static bool syscall_execute_locked(struct task *calling_task, struct trap_frame 
     if(mmap_file_io_retry) result=-RELIEFOS_EAGAIN;
     if(prerequisite_retry) result=-RELIEFOS_EAGAIN;
     if(exec_commit_retry) result=-RELIEFOS_EAGAIN;
+    if(path_retry) result=-LINUX_EAGAIN;
     if ((number == LINUX_SYS_EXECVE || number == LINUX_SYS_EXECVEAT) && result == 0 && calling_task) {
         *frame = calling_task->frame;
         /* The fresh image frame is not a SYSCALL stub frame; drop the
@@ -435,14 +441,15 @@ static bool syscall_execute_locked(struct task *calling_task, struct trap_frame 
     if (trace) console_info("[syscall-trace] pid=%u nr=%llu result=%lld\n",
         calling_task->pid, (unsigned long long)number, (long long)result);
     eagain_from_nonblocking =
-        result == -RELIEFOS_EAGAIN &&
-        syscall_eagain_is_nonblocking_device(sched_current_task(),
-                                             number, frame->rdi);
+        path_retry || (result == -RELIEFOS_EAGAIN &&
+        syscall_eagain_is_nonblocking_device(sched_current_task(),number,frame->rdi));
     if (prerequisite_retry || exec_commit_retry) eagain_from_nonblocking = 0;
     /* Memory quota, provider and checked-prefault EAGAINs are final errors.
      * A separate mmap marker keeps the existing file-metadata retry intact. */
     if (result == -RELIEFOS_EAGAIN && !prerequisite_retry &&
         (number == LINUX_SYS_SWAPON || number == LINUX_SYS_SWAPOFF ||
+         number == LINUX_SYS_GETRANDOM ||
+         number == LINUX_SYS_TIMER_CREATE ||
          number == LINUX_SYS_MLOCK || number == LINUX_SYS_MLOCK2 ||
          number == LINUX_SYS_MREMAP || (number == LINUX_SYS_MMAP && !mmap_file_io_retry)))
         eagain_from_nonblocking = 1;
@@ -567,6 +574,7 @@ static bool syscall_execute_locked(struct task *calling_task, struct trap_frame 
         frame->rax = (uint64_t)result;
     }
     task_release_syscall_file(calling_task);
+    if (ptrace_syscall_exit(calling_task)) return false;
     return true;
 }
 
@@ -585,6 +593,7 @@ bool syscall_resume_parked(struct task *task)
     task->frame.rax = task->restart_syscall - 1;
     task->restart_syscall = 0;
     task->frame.rip += 2u;
+    task->ptrace_entry_resume = task->ptrace_tracer_pid && task->ptrace_syscall;
     return syscall_execute_locked(task, &task->frame);
 }
 #endif
@@ -604,6 +613,9 @@ struct task *syscall_dispatch_frame(struct trap_frame *frame)
     if (syscall_try_shared(frame, &resume)) return resume;
     /* Several storage and GUI services still own global scratch buffers. */
     kernel_execution_lock_scoped_irqsave(&lock_flags, lock_profile_syscall_scope(frame->rax));
+    struct task *calling_task = sched_current_task();
+    if (calling_task && (calling_task->state == TASK_EXITED || calling_task->ptrace_stopped ||
+        (sched_task_pending(calling_task) & (1ULL << (LINUX_SIGKILL - 1))))) goto unlock;
 #ifdef CONFIG_SWAP
     /* A committed exec belongs to the scheduler; an old image cannot resume. */
     struct task *committed_task = sched_current_task();
@@ -614,7 +626,6 @@ struct task *syscall_dispatch_frame(struct trap_frame *frame)
     }
 #endif
     input_process_pending();
-    struct task *calling_task = sched_current_task();
     if (calling_task && calling_task->state == TASK_EXITED) goto unlock;
 #ifdef CONFIG_SECCOMP_FILTER
     if (seccomp_active(calling_task) && !seccomp_admit_syscall(calling_task, frame)) {

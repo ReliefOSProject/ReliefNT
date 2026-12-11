@@ -8,6 +8,7 @@
 struct user_namespace;
 struct net_ipv6_state;
 struct net_nexthop_node;
+struct net_arp_cache;
 
 /** @brief Reference-counted network identity with an immutable user owner.
  * NULL denotes the permanent initial network namespace. Tasks and sockets own
@@ -24,6 +25,9 @@ struct net_namespace {
     struct net_ipv6_state *ipv6;
     uint64_t udp_loopback_bytes;
     uint64_t udp_loopback_packets;
+    struct net_arp_cache *arp;
+    struct net_namespace *retired_next;
+    uint32_t tcp_orphans; /* Protocol-owned sockets with no namespace reference. */
 };
 
 /** @brief Allocate an empty network identity and retain its user owner.
@@ -46,5 +50,11 @@ struct net_namespace *net_namespace_get(struct net_namespace *ns);
  * Does not acquire scheduler or network locks or access task state.
  */
 void net_namespace_put(struct net_namespace *ns);
+
+/** @brief Remove retired namespaces' paired links under execution ownership. */
+void net_namespace_reap(void);
+
+/** @brief Release protocol-owned TCP sockets from a retired namespace. */
+void net_tcp_namespace_exit(struct net_namespace *ns);
 
 #endif

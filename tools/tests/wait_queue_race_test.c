@@ -123,6 +123,13 @@ void sched_wake_interruptible(struct task *task)
                                       __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
 }
 
+bool sched_try_wake_interruptible(struct task *task)
+{
+    if (!task || task->state != TASK_BLOCKED || task->vfork_child) return false;
+    sched_wake_interruptible(task);
+    return task->state == TASK_READY;
+}
+
 static void task_init(struct task *task, uint32_t pid, enum task_state state)
 {
     memset(task, 0, sizeof(*task));
@@ -181,6 +188,42 @@ static int test_queue_wake_at_registration_unlock(void)
     if (unlock_wake_queue || task.state != TASK_READY || queue.count || task.waiting_queue) {
         fprintf(stderr, "FAIL: queue registration wake was lost state=%u count=%u\n",
                 (unsigned)task.state, queue.count);
+        return 1;
+    }
+    return 0;
+}
+
+static int test_exclusive_wait_queue_autoremoves_stale_waiters(void)
+{
+    struct kernel_wait_queue queue;
+    struct task ready, stopped, blocked;
+    kernel_wait_queue_init(&queue);
+    task_init(&ready, 31u, TASK_READY);
+    task_init(&stopped, 32u, TASK_STOPPED);
+    task_init(&blocked, 33u, TASK_BLOCKED);
+    if (kernel_wait_queue_add(&queue, &ready) < 0 ||
+        kernel_wait_queue_add(&queue, &stopped) < 0 ||
+        kernel_wait_queue_add(&queue, &blocked) < 0)
+        return 1;
+
+    if (kernel_wait_queue_wake_one_interruptible(&queue) != 1u ||
+        ready.waiting_queue || stopped.waiting_queue || stopped.state != TASK_STOPPED ||
+        blocked.state != TASK_READY || blocked.waiting_queue || queue.count) {
+        fprintf(stderr, "FAIL: exclusive wake did not autoremove stale waiters\n");
+        return 1;
+    }
+    task_init(&stopped, 34u, TASK_STOPPED);
+    if (kernel_wait_queue_add(&queue, &stopped) < 0 ||
+        kernel_wait_queue_wake_one_interruptible(&queue) != 0u ||
+        stopped.state != TASK_STOPPED || stopped.waiting_queue || queue.count) {
+        fprintf(stderr, "FAIL: stale stopped waiter consumed the exclusive wake quota\n");
+        return 1;
+    }
+    task_init(&ready, 35u, TASK_READY);
+    if (kernel_wait_queue_add(&queue, &ready) < 0 ||
+        kernel_wait_queue_wake_one_interruptible(&queue) != 0u ||
+        ready.state != TASK_READY || ready.waiting_queue || queue.count) {
+        fprintf(stderr, "FAIL: stale runnable waiter consumed the exclusive wake quota\n");
         return 1;
     }
     return 0;
@@ -523,12 +566,13 @@ int main(void)
     puts("PASS storage completion-before-sleep, IRQ wake, provider timeout, polling fallback and retry unlink");
     if (test_poll_stale_generation_does_not_sleep()) return EXIT_FAILURE;
     if (test_queue_wake_at_registration_unlock()) return EXIT_FAILURE;
+    if (test_exclusive_wait_queue_autoremoves_stale_waiters()) return EXIT_FAILURE;
     if (test_poll_notify_race(POLL_NOTIFY_BEFORE_BLOCKED)) return EXIT_FAILURE;
     if (test_poll_notify_race(POLL_NOTIFY_AFTER_BLOCKED)) return EXIT_FAILURE;
     if (test_threshold_stop_and_unconditional_wake()) return EXIT_FAILURE;
     if (test_more_than_64_sleepers()) return EXIT_FAILURE;
     if (test_concurrent_enqueue_threshold_and_close_wakes()) return EXIT_FAILURE;
     if (test_exit_unlink_races_wake()) return EXIT_FAILURE;
-    puts("PASS wait queue concurrency: 65 sleepers, poll generation races, threshold boundaries, concurrent close/wake, and exit unlink");
+    puts("PASS wait queue concurrency: exclusive autoremove wake-one, 65 sleepers, poll races, threshold boundaries, close/wake and exit unlink");
     return EXIT_SUCCESS;
 }

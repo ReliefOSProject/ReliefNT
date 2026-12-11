@@ -7,6 +7,7 @@
 #include <reliefos/driver.h>
 #include <reliefnt/net_device.h>
 #include <reliefnt/lock.h>
+#include "../../drivers/net/vmxnet3/internal.h"
 
 extern const struct reliefos_driver_module vmxnet3_driver_module __attribute__((weak));
 
@@ -201,7 +202,13 @@ void vmx_io_write(void *p,unsigned off,uint32_t value)
         m->tx=alias(quad(q,16)); m->txc=alias(quad(q,32));
         m->rx=alias(quad(q,256+16)); m->rxc=alias(quad(q,256+32));
         m->tx_size=word(q,56); m->rx_size=word(q,256+56); m->rxc_size=word(q,256+64);
-        assert(m->tx && m->txc && m->rx && m->rxc && m->tx_size>=32 && m->rx_size>=32);
+        assert(m->tx && m->txc && m->rx && m->rxc);
+        assert(m->tx_size==VMX_TX_COUNT && m->rx_size==VMX_RX_COUNT &&
+               m->rxc_size==VMX_RXC_COUNT);
+        assert(quad(q,16)+m->tx_size*sizeof(struct cell)<=quad(q,32));
+        assert(quad(q,32)+m->tx_size*sizeof(struct cell)<=quad(q,256+16));
+        assert(quad(q,256+16)+m->rx_size*sizeof(struct cell)<=quad(q,256+24));
+        assert(quad(q,256+24)+VMX_RX_BODY_COUNT*sizeof(struct cell)<=quad(q,256+32));
         m->activated=1;
     }
     if ((value==0xcafe0001 || value==0xcafe0002) && !m->fail_stop) m->activated=0;

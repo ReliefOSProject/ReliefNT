@@ -3,6 +3,7 @@
 #include <reliefnt/pseudo_fs.h>
 #include <reliefnt/permissions.h>
 #include <reliefnt/sched.h>
+#include <reliefnt/pid_namespace.h>
 #include <reliefnt/syscall_internal.h>
 #include <linux/errno.h>
 #include <linux/mount.h>
@@ -10,7 +11,57 @@
 struct proc_mount_policy {
     uint32_t gid;
     bool invisible;
+    struct pid_namespace *pid_ns;
 };
+
+static void proc_instance_get(void *value)
+{
+    struct proc_mount_policy *policy = value;
+    policy->pid_ns = pid_namespace_get(policy->pid_ns);
+}
+
+static void proc_instance_put(void *value)
+{
+    struct proc_mount_policy *policy = value;
+    pid_namespace_put(policy->pid_ns);
+}
+
+static int proc_lookup_instance(void *value,const char *name,struct storage_node *node)
+{ return proc_lookup_ns(name,node,((struct proc_mount_policy *)value)->pid_ns); }
+static int proc_read_instance(void *value,const char *name,uint64_t offset,void *buffer,
+                              uint32_t capacity,uint32_t *read)
+{ return proc_read_ns(name,offset,buffer,capacity,read,((struct proc_mount_policy *)value)->pid_ns); }
+static int proc_write_instance(void *value,const char *name,uint64_t offset,const void *buffer,
+                               uint32_t length,uint32_t *written)
+{ return proc_control_write_ns(name,offset,buffer,length,written,
+                               ((struct proc_mount_policy *)value)->pid_ns); }
+static int proc_truncate_instance(void *value,const char *name,uint64_t length)
+{ return proc_control_truncate_ns(name,length,((struct proc_mount_policy *)value)->pid_ns); }
+static bool proc_immediate_instance(void *value,const char *name)
+{ return proc_control_immediate_ns(name,((struct proc_mount_policy *)value)->pid_ns); }
+static int proc_readdir_instance(void *value,const char *name,uint64_t *cursor,
+                                 struct reliefos_dir_entry *entry)
+{ return proc_readdir_ns(name,cursor,entry,((struct proc_mount_policy *)value)->pid_ns); }
+static int proc_readlink_instance(void *value,const char *name,char *buffer,uint32_t capacity)
+{ return proc_readlink_ns(name,buffer,capacity,((struct proc_mount_policy *)value)->pid_ns); }
+static int proc_identity_instance(void *value,const char *name,void **identity,bool *magic)
+{ return proc_mount_node_identity_ns(name,(struct task_identity **)identity,magic,
+                                    ((struct proc_mount_policy *)value)->pid_ns); }
+static int proc_follow_instance(void *value,const char *name,struct vfs_path *out)
+{ return proc_mount_magic_target_ns(name,out,((struct proc_mount_policy *)value)->pid_ns); }
+static int proc_stat_link_instance(void *value,const char *name,struct linux_stat_abi *out)
+{ return proc_mount_magic_stat_ns(name,out,((struct proc_mount_policy *)value)->pid_ns); }
+static int proc_permissions_instance(void *value,const char *name,const struct storage_node *node,
+                                     struct reliefos_permissions *mode,bool write)
+{ return proc_control_permissions_ns(name,node,mode,write,
+                                     ((struct proc_mount_policy *)value)->pid_ns); }
+static int proc_access_instance(void *value,const char *name,const struct task *task,
+                                uint32_t access)
+{ (void)value; return proc_control_access(name,task,access); }
+static int proc_open_instance(void *value,const char *name,uint32_t flags,void **state)
+{ return proc_file_open_ns(name,flags,state,((struct proc_mount_policy *)value)->pid_ns); }
+static void proc_getattr_instance(void *value,const char *name,struct linux_stat_abi *out)
+{ proc_getattr_ns(name,out,((struct proc_mount_policy *)value)->pid_ns); }
 
 /** @brief Compare one comma-delimited option field to a literal.
  * @param start First byte. @param length Field length. @param value Literal.
@@ -86,7 +137,9 @@ static bool proc_task_visible(const struct proc_mount_policy *policy,struct task
 static int proc_key_authorize(void *instance,const char *name,void *identity)
 {
     const char *leaf=NULL;
-    struct task *task=identity ? sched_task_identity_task(identity) : proc_view_task(name,&leaf);
+    struct proc_mount_policy *policy=instance;
+    struct task *task=identity ? sched_task_identity_task(identity) :
+        proc_view_task(name,&leaf,policy->pid_ns);
     return proc_task_visible(instance,task) ? 0 : -ENOENT;
 }
 
@@ -96,9 +149,11 @@ static int proc_key_authorize(void *instance,const char *name,void *identity)
  */
 static bool proc_entry_visible(void *instance,const char *directory,const char *name)
 {
+    struct proc_mount_policy *policy=instance;
+    const struct pid_namespace *pid_ns=policy->pid_ns;
     const char *leaf=NULL;
     if(__builtin_strcmp(directory,"/proc") &&
-       (!proc_view_task(directory,&leaf) || !leaf || __builtin_strcmp(leaf,"task")))return true;
+       (!proc_view_task(directory,&leaf,pid_ns) || !leaf || __builtin_strcmp(leaf,"task")))return true;
     if(*name<'0' || *name>'9')return true;
     uint32_t pid=0;
     for(const char *p=name;*p;++p) {
@@ -107,7 +162,11 @@ static bool proc_entry_visible(void *instance,const char *directory,const char *
         if(pid>(UINT32_MAX-digit)/10)return false;
         pid=pid*10+digit;
     }
-    struct task *task=sched_find(pid);
+    struct task *parent=__builtin_strcmp(directory,"/proc") ?
+        proc_view_task(directory,&leaf,pid_ns) : NULL;
+    bool thread_directory=parent && leaf && !__builtin_strcmp(leaf,"task");
+    struct task *task=pid_namespace_find_task(pid_ns,pid,thread_directory);
+    if(thread_directory && task && sched_task_tgid(task)!=sched_task_tgid(parent))return false;
     return task && proc_task_visible(instance,task);
 }
 
@@ -150,12 +209,23 @@ int proc_create_vfs_mount_options(const char *options,struct vfs_mount **out)
         .open=proc_file_open,.read_open=proc_file_read,.write_open=proc_file_write,
         .owns_write_open=proc_file_owns_write,.close=proc_file_close,
         .poll_open=proc_file_poll,.authorize=proc_key_authorize,
-        .entry_visible=proc_entry_visible,.reconfigure=proc_reconfigure};
+        .entry_visible=proc_entry_visible,.reconfigure=proc_reconfigure,
+        .get_instance=proc_instance_get,.put_instance=proc_instance_put,
+        .lookup_instance=proc_lookup_instance,.read_instance=proc_read_instance,
+        .write_instance=proc_write_instance,.truncate_instance=proc_truncate_instance,
+        .immediate_write_instance=proc_immediate_instance,
+        .readdir_instance=proc_readdir_instance,.readlink_instance=proc_readlink_instance,
+        .get_identity_instance=proc_identity_instance,.follow_instance=proc_follow_instance,
+        .stat_link_instance=proc_stat_link_instance,
+        .permissions_instance=proc_permissions_instance,.access_instance=proc_access_instance,
+        .open_instance=proc_open_instance,.getattr_instance=proc_getattr_instance};
     if(!out)return -EINVAL;
     *out=NULL;
     struct proc_mount_policy policy={0};
     int rc=proc_parse_options(options,&policy);
     if(rc)return rc;
+    struct task *caller=sched_current_task();
+    policy.pid_ns=caller ? caller->pid_ns : NULL;
     return vfs_pseudo_mount_new_with_state(&provider,&policy,sizeof(policy),out);
 }
 

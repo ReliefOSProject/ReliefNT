@@ -116,7 +116,6 @@ int sqfs_meta_read(struct storage_volume *, enum sqfs_table, struct sqfs_positio
 int sqfs_index_read(struct storage_volume *, enum sqfs_table, uint32_t, void *);
 int sqfs_id(struct storage_volume *, uint16_t, uint32_t *);
 int sqfs_decompress(struct sqfs_super *, const uint8_t *, uint32_t, uint8_t *, uint32_t, uint32_t *);
-int sqfs_inflate(const uint8_t *, size_t, uint8_t *, size_t, uint32_t *);
 int sqfs_inode_read(struct storage_volume *, uint64_t, struct sqfs_inode *);
 int sqfs_node(struct storage_volume *, uint64_t, const struct sqfs_inode *, struct storage_node *);
 uint32_t sqfs_node_type(unsigned);

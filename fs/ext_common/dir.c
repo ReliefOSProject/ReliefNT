@@ -110,8 +110,6 @@ static int ed_append(struct storage_volume *v,uint64_t ino,struct ext4_inode_vie
     ret=storage_ext4_change_mapping(v,ino,in,*logical,b,1,false,false); if (ret<0) return ret;
     in->size+=v->ext4.block_size; return storage_ext4_write_inode(v,ino,in);
 }
-static void ed_touch(struct ext4_inode_view *in)
-{ struct reliefos_time_info now; if (!time_wall_clock(&now)) in->ctime=in->mtime=now.unix_seconds; }
 static int ed_get_inode(struct storage_volume *v,uint64_t ino,struct ext4_inode_view *in)
 {
     int ret=storage_ext4_read_inode(v,ino,in); if (ret<0) return ret;
@@ -457,7 +455,7 @@ static int ed_insert_impl(struct storage_volume *v,uint64_t ino,const char *name
     else if (ret==-RELIEFOS_ENOSPC)
         ret=ed_split_leaf(v,ino,&in,buf,buf+bs,buf+2*bs,buf+3*bs,buf+4*bs,&probe,name,child,type);
 out:
-    if (!ret) { ed_touch(&in); ret=storage_ext4_write_inode(v,ino,&in); }
+    if (!ret) { storage_ext4_touch_inode(&in,true); ret=storage_ext4_write_inode(v,ino,&in); }
     kernel_free(buf); return ret;
 }
 int storage_ext4_dir_insert(struct storage_volume *v,uint64_t ino,const char *name,uint64_t child,uint8_t type)
@@ -484,7 +482,7 @@ static int ed_remove_impl(struct storage_volume *v,uint64_t ino,const char *name
             ext4_put_le16(buf+previous+4,ext4_get_le16(buf+previous+4)+ext4_get_le16(buf+pos+4));
         }
         ret=ed_store(v,ino,&in,l,buf,index?(!l?32:8):0);
-        if (!ret) { ed_touch(&in); ret=storage_ext4_write_inode(v,ino,&in); } break;
+        if (!ret) { storage_ext4_touch_inode(&in,true); ret=storage_ext4_write_inode(v,ino,&in); } break;
     }
     kernel_free(buf); return ret;
 }
@@ -516,7 +514,8 @@ static int ed_create(struct storage_volume *v,uint64_t parent,const char *name,u
     if (dir && par.links_count==65535) { ret=-31; goto done; }
     ret=storage_ext4_alloc_inode(v,dir,&ino); if (ret<0) goto done;
     in.mode=mode; in.uid=uid; in.gid=gid; in.links_count=dir?2:1;
-    ed_touch(&in); in.atime=in.ctime; static uint32_t generation; in.generation=++generation+in.ctime;
+    storage_ext4_touch_inode(&in,true); in.atime=in.ctime;
+    static uint32_t generation; in.generation=++generation+in.ctime.tv_sec;
     if (v->ext4.inode_size>=160) in.extra_isize=32;
     if ((v->ext4.super_view.feature_incompat&EXT4_FEATURE_INCOMPAT_EXTENTS) &&
         ((mode&EXT2_S_IFMT)==EXT2_S_IFREG || dir || (target && target_len>=60))) {
@@ -537,7 +536,7 @@ static int ed_create(struct storage_volume *v,uint64_t parent,const char *name,u
     }
     ret=ed_insert_impl(v,parent,name,ino,ed_type(mode)); if (ret<0) goto done;
     if (dir) { ret=storage_ext4_read_inode(v,parent,&par); if (ret<0) goto done;
-        par.links_count++; ed_touch(&par); ret=storage_ext4_write_inode(v,parent,&par); }
+        par.links_count++; storage_ext4_touch_inode(&par,true); ret=storage_ext4_write_inode(v,parent,&par); }
 done:
     ret=ed_stop(&h,ret);
     if(!ret) {
@@ -575,6 +574,35 @@ int storage_ext4_create_node(struct storage_volume *v,uint64_t parent,const char
                                uint32_t uid,uint32_t gid,const char *target,uint32_t device,
                                uint32_t umask,struct storage_node *out)
 {return !out ? -RELIEFOS_EINVAL : ed_create(v,parent,name,mode,uid,gid,target,device,umask,NULL,out);}
+
+int storage_ext4_create_tmpfile(struct storage_volume *v,uint64_t parent,uint16_t mode,
+                                uint32_t uid,uint32_t gid,uint32_t umask,struct storage_node *out)
+{
+    if(!v || !out || (mode&EXT2_S_IFMT)!=EXT2_S_IFREG)return -RELIEFOS_EINVAL;
+    struct storage_ext4_handle h;
+    int ret=storage_ext4_journal_start(v,EXT4_JOURNAL_CREDITS,&h);if(ret<0)return ret;
+    struct ext4_inode_view directory,inode={0};uint64_t ino=0;
+    ret=ed_get_inode(v,parent,&directory);
+    if(!ret && !directory.links_count)ret=-RELIEFOS_ENOENT;
+    if(!ret)ret=storage_ext4_alloc_inode(v,false,&ino);
+    if(!ret) {
+        inode.mode=mode;inode.uid=uid;inode.gid=gid;inode.links_count=0;
+        storage_ext4_touch_inode(&inode,true);inode.atime=inode.ctime;
+        static uint32_t generation;
+        inode.generation=++generation+inode.ctime.tv_sec;
+        if(v->ext4.inode_size>=160)inode.extra_isize=32;
+        if(v->ext4.super_view.feature_incompat&EXT4_FEATURE_INCOMPAT_EXTENTS) {
+            inode.flags=EXT4_EXTENTS_FL;ext4_put_le16(inode.i_block_raw,0xf30a);
+            ext4_put_le16(inode.i_block_raw+4,4);
+        }
+        ret=storage_ext4_init_acl(v,parent,&directory,ino,&inode,umask);
+        if(!ret)ret=storage_ext4_orphan_add(v,ino,&inode);
+    }
+    ret=ed_stop(&h,ret);
+    if(ret<0)return ret;
+    storage_ext4_node_from_inode(v,ino,&inode,out);
+    return 0;
+}
 int storage_ext4_link(struct storage_volume *v,uint64_t parent,const char *name,uint64_t ino)
 {
     struct storage_ext4_handle h; int ret=storage_ext4_journal_start(v,EXT4_JOURNAL_CREDITS,&h); if (ret<0) return ret;
@@ -582,7 +610,33 @@ int storage_ext4_link(struct storage_volume *v,uint64_t parent,const char *name,
     if (!ret && (in.mode&EXT2_S_IFMT)==EXT2_S_IFDIR) ret=-RELIEFOS_EPERM;
     if (!ret && in.links_count==65535) ret=-31;
     if (!ret) ret=ed_insert_impl(v,parent,name,ino,ed_type(in.mode));
-    if (!ret) { in.links_count++; ed_touch(&in); ret=storage_ext4_write_inode(v,ino,&in); }
+    if (!ret) { in.links_count++; storage_ext4_touch_inode(&in,false); ret=storage_ext4_write_inode(v,ino,&in); }
+    return ed_stop(&h,ret);
+}
+
+int storage_ext4_link_tmpfile(struct storage_volume *v,uint64_t parent,const char *name,uint64_t ino)
+{
+    int ret=ed_name(name,true);if(ret<0)return ret;
+    struct storage_ext4_handle h;
+    ret=storage_ext4_journal_start(v,EXT4_JOURNAL_CREDITS,&h);if(ret<0)return ret;
+    struct ext4_inode_view directory,inode;
+    uint64_t existing=0;
+    ret=ed_get_inode(v,parent,&directory);
+    if(!ret && !directory.links_count)ret=-RELIEFOS_ENOENT;
+    if(!ret) {
+        ret=storage_ext4_dir_lookup(v,parent,name,&existing,NULL);
+        if(!ret)ret=-RELIEFOS_EEXIST;
+        else if(ret==-RELIEFOS_ENOENT)ret=0;
+    }
+    if(!ret)ret=storage_ext4_read_inode(v,ino,&inode);
+    if(!ret && (!inode.mode || inode.links_count || (inode.mode&EXT2_S_IFMT)==EXT2_S_IFDIR))
+        ret=-RELIEFOS_ENOENT;
+    if(!ret)ret=storage_ext4_orphan_del(v,ino,&inode);
+    if(!ret)ret=ed_insert_impl(v,parent,name,ino,ed_type(inode.mode));
+    if(!ret) {
+        inode.links_count=1;storage_ext4_touch_inode(&inode,false);
+        ret=storage_ext4_write_inode(v,ino,&inode);
+    }
     return ed_stop(&h,ret);
 }
 static int ed_empty(struct storage_volume *v,uint64_t ino)
@@ -623,7 +677,7 @@ int storage_ext4_unlink_held(struct storage_volume *v,uint64_t parent,const char
         par.links_count--; ret=storage_ext4_write_inode(v,parent,&par); if (ret<0) goto done;
         in.links_count=0;
     } else if (in.links_count) in.links_count--; else { ret=ed_bad(v); goto done; }
-    ed_touch(&in);
+    storage_ext4_touch_inode(&in,false);
     ret=in.links_count?storage_ext4_write_inode(v,ino,&in):storage_ext4_orphan_add(v,ino,&in);
 done:
     ret=ed_stop(&h,ret);
@@ -669,7 +723,7 @@ int storage_ext4_rename_held(struct storage_volume *v,uint64_t oldparent,const c
     if (target) {
         ret=ed_remove_impl(v,newparent,newname,NULL,false); if (ret<0) goto done;
         if (dir) replaced.links_count=0; else if (replaced.links_count) replaced.links_count--; else { ret=ed_bad(v); goto done; }
-        ed_touch(&replaced);
+        storage_ext4_touch_inode(&replaced,false);
         ret=replaced.links_count?storage_ext4_write_inode(v,target,&replaced):storage_ext4_orphan_add(v,target,&replaced);
         if (ret<0) goto done;
     }
@@ -696,7 +750,7 @@ int storage_ext4_rename_held(struct storage_volume *v,uint64_t oldparent,const c
             ret=storage_ext4_write_inode(v,newparent,&par); if (ret<0) goto done;
         }
     }
-    ed_touch(&in); ret=storage_ext4_write_inode(v,source,&in);
+    storage_ext4_touch_inode(&in,false); ret=storage_ext4_write_inode(v,source,&in);
 done:
     ret=ed_stop(&h,ret);
     if (!ret && target && !replaced.links_count && !held) {

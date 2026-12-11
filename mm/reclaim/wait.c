@@ -32,6 +32,7 @@ void memory_pressure_notify(void)
 void memory_wait_cancel(struct task *task)
 {
     if (!task) return;
+    storage_wait_cancel(task);
     if (task->waiting_queue == &pressure_waiters)
         kernel_wait_queue_remove(&pressure_waiters, task);
 #ifdef CONFIG_SWAP
@@ -123,16 +124,19 @@ int memory_fault_oom(struct task *task, uint64_t address)
     return memory_fault_wait_defer(task, address, memory_reclaim_stall_cause());
 }
 
-/** @brief Defer an unsubmitted file/slot read behind an existing storage owner.
+/** @brief Defer an unsubmitted file/slot read until storage makes progress.
  * @param task Current live user task under the outer writer.
- * @param address Faulting byte address for stall accounting.
- * @return -EAGAIN after timed blocking, or terminal negative errno; never
- * cancels or transfers the independently accepted foreign request.
+ * @param observed Completion generation sampled before trying the read.
+ * @return -EAGAIN for a retry, or a negative admission error. A competing
+ * request's wait duration does not determine the outcome of this read.
  */
-int memory_fault_storage_wait(struct task *task, uint64_t address)
+int memory_fault_storage_wait(struct task *task, uint64_t observed)
 {
     int rc = memory_fault_wait_admit(task);
-    return rc ? rc : memory_fault_wait_defer(task, address, PRESSURE_STALL_STORAGE);
+    if (rc) return rc;
+    memory_wait_cancel(task);
+    storage_wait_sleep(observed);
+    return -EAGAIN;
 }
 
 #ifdef CONFIG_SWAP

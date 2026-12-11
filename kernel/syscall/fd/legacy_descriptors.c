@@ -149,9 +149,13 @@ int64_t syscall_legacy_descriptors(uint64_t number, uint64_t a0, uint64_t a1, ui
             }
             if (a1 == RELIEFOS_F_GETFL) {
                 if (file_fd) {
-                    return (int64_t)(file_fd->flags &
-                        (RELIEFOS_O_ACCMODE | RELIEFOS_O_APPEND | RELIEFOS_O_NONBLOCK |
-                         (file_fd->kind == TASK_FILE_KIND_PIDFD ? PIDFD_THREAD : 0)));
+                    uint32_t status = LINUX_O_ACCMODE | LINUX_O_APPEND | LINUX_O_NONBLOCK |
+                        LINUX_O_SYNC | LINUX_O_LARGEFILE | LINUX_O_NOFOLLOW |
+                        LINUX_O_NOATIME | LINUX_O_TMPFILE;
+                    if ((file_fd->flags & LINUX_O_TMPFILE) == LINUX_O_TMPFILE)
+                        status |= LINUX_O_ASYNC | LINUX_O_DIRECT;
+                    if (file_fd->kind == TASK_FILE_KIND_PIDFD) status |= PIDFD_THREAD;
+                    return file_fd->flags & status;
                 }
                 if (pty_fd) {
                     return (int64_t)task_pty_status(pty_fd);

@@ -17,7 +17,7 @@ class BlockRegistry(unittest.TestCase):
                 "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
                 "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
                 "-Iinclude", "-Iinclude/uapi", "tools/tests/block_registry_test.c",
-                "block/device/registry.c", "kernel/module/lifecycle.c", "kernel/params/value.c",
+                "block/device/registry.c", "block/device/map.c", "kernel/module/lifecycle.c", "kernel/params/value.c",
                 "kernel/module/layout.c", "kernel/module/symbols.c", "-o", str(binary),
             ], cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             self.assertEqual(result.returncode, 0, result.stdout)

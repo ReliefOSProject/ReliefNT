@@ -163,12 +163,12 @@ def main():
         oom_lifecycle = work / "oom_lifecycle"
         run([*common, "-Wl,--gc-sections", "tools/tests/memory_pressure_oom_lifecycle_test.c",
              "kernel/signal/signal_queue.c", "kernel/sched/oom.c", "mm/reclaim/oom.c", "fs/vfs/lookup_cache.c",
-             "-o", str(oom_lifecycle)])
+             "kernel/sched/pid_namespace.c", "-o", str(oom_lifecycle)])
         run([str(oom_lifecycle)])
         fault = work / "fault_pressure"
         run([*common, "-DCONFIG_SWAP=1", "-fno-pie", "-no-pie", "-Wl,--gc-sections",
              "tools/tests/memory_pressure_fault_test.c", "kernel/sched/core.c", "kernel/sched/accounting.c",
-             "mm/cache/page_cache.c", "fs/vfs/mount_tree.c", "fs/vfs/lookup_cache.c", "fs/vfs/file.c",
+             "mm/cache/page_cache.c", "fs/vfs/mount_tree.c", "kernel/sched/user_namespace.c", "fs/vfs/lookup_cache.c", "fs/vfs/file.c",
              "fs/vfs/open.c", "fs/vfs/attributes.c", "fs/vfs/exec_file.c",
              "mm/swap/area.c", "mm/swap/slot.c", "mm/swap/paging.c",
              "-Wl,--wrap=vfs_exec_source_get", "-Wl,--wrap=vfs_exec_source_put", "-o", str(fault)])
@@ -177,15 +177,16 @@ def main():
         run([*common, "-DCONFIG_SWAP=1", "-fno-pie", "-no-pie", "-Wl,--gc-sections",
              "tools/tests/memory_pressure_fault_integration_test.c", "kernel/sched/core.c", "kernel/sched/accounting.c",
              "kernel/sched/wait.c", "kernel/sched/oom.c", "kernel/sync/wait.c",
-             "mm/reclaim/pressure.c", "mm/reclaim/wait.c", "mm/cache/page_cache.c",
-             "fs/vfs/mount_tree.c", "fs/vfs/lookup_cache.c", "fs/vfs/file.c", "fs/vfs/open.c",
+             "mm/reclaim/pressure.c", "mm/reclaim/wait.c", "block/core/storage_wait.c", "mm/cache/page_cache.c",
+             "fs/vfs/mount_tree.c", "kernel/sched/user_namespace.c", "fs/vfs/lookup_cache.c", "fs/vfs/file.c", "fs/vfs/open.c",
              "fs/vfs/attributes.c", "fs/vfs/exec_file.c", "mm/swap/area.c",
              "mm/swap/slot.c", "mm/swap/paging.c", "-Wl,--wrap=vfs_exec_source_get",
              "-Wl,--wrap=vfs_exec_source_put", "-o", str(integration)])
         run([str(integration)])
         waiting = work / "pressure_wait"
         run([*common, "-Wl,--gc-sections", "tools/tests/memory_pressure_wait_test.c",
-             "kernel/sync/wait.c", "kernel/sched/oom.c", "mm/reclaim/wait.c", "fs/vfs/lookup_cache.c", "-o", str(waiting)])
+             "kernel/sync/wait.c", "kernel/sched/oom.c", "mm/reclaim/wait.c", "block/core/storage_wait.c",
+             "fs/vfs/lookup_cache.c", "kernel/sched/pid_namespace.c", "-o", str(waiting)])
         run([str(waiting)])
         probe = work / "memory_pressure_guest_probe"
         run([*common, "tools/tests/memory_pressure_guest_probe.c", "-o", str(probe)])

@@ -247,6 +247,31 @@ uint32_t kernel_wait_queue_wake_one(struct kernel_wait_queue *queue)
     return kernel_wait_queue_wake_one_raw(queue, UINT32_MAX);
 }
 
+uint32_t kernel_wait_queue_wake_one_interruptible(struct kernel_wait_queue *queue)
+{
+    uint64_t flags;
+    uint32_t woken = 0;
+    if (!queue || !kernel_wait_queue_fast_state(queue)) return 0;
+    kernel_spin_lock_irqsave(&queue->lock, &flags);
+    struct task *task = queue->head;
+    uint32_t remaining = queue->count;
+    while (task && remaining--) {
+        struct task *next = task->wait_next;
+        if (sched_try_wake_interruptible(task)) {
+            (void)kernel_wait_queue_unlink_locked(queue, task);
+            woken = 1;
+            break;
+        }
+        /* Linux ep_poll's autoremove wake function detaches its wait entry
+         * even when the task is already runnable or cannot be woken. */
+        (void)kernel_wait_queue_unlink_locked(queue, task);
+        task = next;
+    }
+    kernel_wait_queue_publish_fast_state(queue);
+    kernel_spin_unlock_irqrestore(&queue->lock, flags);
+    return woken;
+}
+
 /** @brief Detach and wake every currently linked interruptible queue waiter.
  * @param queue Borrowed live queue, nullable for no waiters.
  * @return Number detached and passed to the scheduler. IRQ/task safe with task

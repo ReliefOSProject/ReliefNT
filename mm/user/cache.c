@@ -1,11 +1,16 @@
 #include "memory_internal.h"
-#include <reliefnt/heap.h>
-#include <reliefnt/swap.h>
-#ifdef CONFIG_SWAP
-#include <reliefnt/memory_pressure.h>
 #include <reliefnt/futex.h>
+#include <reliefnt/heap.h>
+#include <reliefnt/memory_pressure.h>
+#include <reliefnt/memory_stats.h>
+#include <reliefnt/swap.h>
 #include <linux/errno.h>
-#endif
+
+/* Partial standalone memory fixtures may omit the PMM or VM statistics. */
+extern bool mm_page_mark_lazy_free(uint64_t) __attribute__((weak));
+extern bool mm_page_lazy_free_exclusive(uint64_t) __attribute__((weak));
+extern bool mm_page_cancel_lazy_free(uint64_t) __attribute__((weak));
+extern void memory_event_add(enum memory_event, uint64_t) __attribute__((weak));
 
 /** @brief Validate a mincore interval against VMAs and the implicit stack.
  * @param task Pinned user MM. @param addr Aligned first byte.
@@ -28,14 +33,80 @@ void syscall_mm_truncate_file(struct task *task, const struct storage_node *node
     uint64_t hole = align_up_page(size);
     for (uint32_t i = 0; i < sched_task_vma_capacity(task); ++i) {
         struct task_vma *vma = sched_task_vma_at(task, i);
-        if (!vma || !vma->used || !(vma->flags & TASK_VMA_FLAG_FILE) ||
-            vma->file_node.volume_id != node->volume_id ||
-            vma->file_node.first_cluster != node->first_cluster ||
-            ((vma->file_node.flags ^ node->flags) & ~STORAGE_NODE_FLAG_MEMFD)) continue;
+        if (!vma || !vma->used || !(vma->flags & TASK_VMA_FLAG_FILE)) continue;
+        const struct storage_node *file = &vma->file_node;
+        if (node->flags & STORAGE_NODE_FLAG_TMPFS) {
+            if (file->volume_id != node->volume_id || file->first_cluster != node->first_cluster ||
+                ((file->flags ^ node->flags) & ~STORAGE_NODE_FLAG_MEMFD)) continue;
+        } else if (!page_cache_same_inode(file, node)) continue;
         uint64_t skip = hole > vma->file_offset ? hole - vma->file_offset : 0;
         if (skip < vma->end - vma->start)
             task_unmap_pages(task, vma->start + skip, vma->end);
     }
+}
+
+/** @brief Protect every resident alias of a cache page selected for writeback.
+ * Holds the execution writer across PTE changes and the final TLB shootdown.
+ * A mapped process can only resume writing after the next dirty notification.
+ */
+void syscall_mm_writeprotect_file(uint32_t volume, const struct storage_node *node,
+                                 uint64_t start, uint64_t end)
+{
+    bool changed = false;
+    for (uint32_t t = 0; ; ++t) {
+        struct task *task = sched_task_at(t);
+        if (!task) break;
+        if (task->kind != TASK_KIND_USER || (task->flags & TASK_FLAG_RESOURCES_RELEASED))
+            continue;
+        struct address_space *as = sched_task_as(task);
+        for (uint32_t i = 0; i < sched_task_vma_capacity(task); ++i) {
+            const struct task_vma *vma = sched_task_vma_at(task, i);
+            if (!vma || !vma->used || !(vma->flags & TASK_VMA_FLAG_SHARED_FILE) ||
+                !(vma->flags & TASK_VMA_FLAG_SHARED) ||
+                vma->file_node.volume_id != volume ||
+                (node && !page_cache_same_inode(&vma->file_node, node))) continue;
+            uint64_t offset = vma->file_offset, size = vma->end - vma->start;
+            if (end <= offset || (start > offset && start - offset >= size)) continue;
+            uint64_t cursor = vma->start + (start > offset ? align_down_page(start - offset) : 0);
+            uint64_t limit = vma->start + (end - offset < size ? end - offset : size);
+            uint64_t page, phys;
+            while (address_space_user_entry_next(as, cursor, limit, &page, &phys, NULL)) {
+                if (phys && page_cache_writeback_pending(phys))
+                    changed |= address_space_rearm_shared_write(as, page);
+                cursor = page + PAGE_SIZE;
+            }
+        }
+    }
+    if (changed) smp_flush_user_tlb();
+}
+
+/* The writer excludes new aliases across both passes. Pins and protected
+ * instructions keep their mappings, even when another group owns the page. */
+bool syscall_mm_unmap_file_page(const struct storage_node *node, uint64_t offset,
+    uint64_t physical, bool (*exclude)(const struct address_space *, uint64_t))
+{
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        for (uint32_t t = 0;; ++t) {
+            struct task *task = sched_task_at(t);
+            if (!task) break;
+            if (task->kind != TASK_KIND_USER || (task->flags & TASK_FLAG_RESOURCES_RELEASED))
+                continue;
+            struct address_space *as = sched_task_as(task);
+            for (uint32_t i = 0; i < sched_task_vma_capacity(task); ++i) {
+                const struct task_vma *vma = sched_task_vma_at(task, i);
+                if (!vma || vma->used != 1 || !(vma->flags & TASK_VMA_FLAG_FILE) ||
+                    !page_cache_same_inode(node, &vma->file_node) ||
+                    offset < vma->file_offset || offset - vma->file_offset >= vma->end - vma->start)
+                    continue;
+                uint64_t page = vma->start + offset - vma->file_offset;
+                if (address_space_user_page_phys(as, page) != physical) continue;
+                if (pass) task_unmap_pages(task, page, page + PAGE_SIZE);
+                else if ((exclude && exclude(as, page)) || (vma->flags & TASK_VMA_FLAG_LOCKED) ||
+                    mm_context_lock_intent_intersects(as, page, page + PAGE_SIZE)) return false;
+            }
+        }
+    }
+    return true;
 }
 
 /** @brief Check a rounded residency interval and its implicit stack coverage.
@@ -66,9 +137,13 @@ static int mm_validate_range(struct task *task, uint64_t addr, uint64_t len,
     return 0;
 }
 
+/** @brief Synchronize the file offsets covered by the requested user interval.
+ * Linux allows flags zero and uses the page cache for deferred MS_ASYNC.
+ */
 int64_t syscall_mm_msync(uint64_t addr, uint64_t len, uint64_t flags)
 {
     struct task *task = sched_current_task();
+    flags = (uint32_t)flags;
     if ((addr & (PAGE_SIZE - 1)) || (flags & ~(uint64_t)(LINUX_MS_ASYNC | LINUX_MS_INVALIDATE |
                                         LINUX_MS_SYNC)) ||
         ((flags & LINUX_MS_ASYNC) && (flags & LINUX_MS_SYNC))) {
@@ -78,21 +153,42 @@ int64_t syscall_mm_msync(uint64_t addr, uint64_t len, uint64_t flags)
     uint64_t mapped_len = align_up_page(len);
     if (mapped_len > UINT64_MAX - addr) return -RELIEFOS_ENOMEM;
     if (!mapped_len) return 0;
-    if (!task || addr < RELIEFNT_USER_BASE || addr + mapped_len > RELIEFNT_USER_TOP)
-        return -RELIEFOS_ENOMEM;
+    if (!task) return -RELIEFOS_ENOMEM;
+    uint64_t end = addr + mapped_len;
+    const struct task_address_space_state *mm = sched_task_mm(task);
+    uint64_t stack_low = mm->initial_stack_low ? mm->initial_stack_low : task->stack_low;
+    uint64_t stack_top = mm->initial_stack_top ? mm->initial_stack_top : task->stack_top;
     int ret = 0;
-    for (uint64_t page = addr; page < addr + mapped_len;) {
+    for (uint64_t page = addr; page < end && page < RELIEFNT_USER_TOP;) {
         struct task_vma *vma = task_vma_containing(task, page, page + PAGE_SIZE);
-        if (!vma) { ret = -RELIEFOS_ENOMEM; page += PAGE_SIZE; continue; }
+        if (!vma) {
+            if (stack_low && page >= stack_low && page < stack_top) {
+                page = stack_top;
+                continue;
+            }
+            ret = -RELIEFOS_ENOMEM;
+            if (flags == LINUX_MS_ASYNC) return ret;
+            uint64_t next = stack_low > page && stack_low < end ? stack_low : end;
+            for (uint32_t i = 0; i < sched_task_vma_capacity(task); ++i) {
+                const struct task_vma *other = sched_task_vma_at(task, i);
+                if (other && other->used && other->start > page && other->start < next)
+                    next = other->start;
+            }
+            page = next;
+            continue;
+        }
         if ((flags & LINUX_MS_INVALIDATE) && (vma->flags & TASK_VMA_FLAG_LOCKED))
             return -RELIEFOS_EBUSY;
+        uint64_t next = vma->end < end ? vma->end : end;
         if ((flags & LINUX_MS_SYNC) && (vma->flags & TASK_VMA_FLAG_SHARED_FILE) &&
-            !(vma->file_node.flags & STORAGE_NODE_FLAG_TMPFS)) return -RELIEFOS_EOPNOTSUPP;
-        /* tmpfs mappings already address the inode's pages. Its fsync is
-         * noop_fsync in Linux; there is no separate dirty copy to write back. */
-        page = vma->end;
+            (vma->flags & TASK_VMA_FLAG_SHARED)) {
+            uint64_t first = vma->file_offset + (page - vma->start);
+            int rc = storage_sync_file(&vma->file_node, first, first + (next - page));
+            if (rc) return rc;
+        }
+        page = next;
     }
-    return ret;
+    return end > RELIEFNT_USER_TOP ? -RELIEFOS_ENOMEM : ret;
 }
 
 #ifdef CONFIG_SWAP
@@ -238,6 +334,153 @@ int64_t syscall_mm_mincore_reclaim(struct task *task, const struct trap_frame *f
 }
 #endif
 
+/** @brief Set a core-dump opt-out on exactly one mapped interval.
+ * @param task Current task with execution ownership. @param start First page.
+ * @param end Exclusive end. @param vma Covering explicit VMA, or NULL for the stack.
+ * @param omit True for MADV_DONTDUMP, false for MADV_DODUMP.
+ * @return Zero or negative errno. Unpublished splits never change the original.
+ */
+static int madvise_dump_piece(struct task *task, uint64_t start, uint64_t end,
+                              struct task_vma *vma, bool omit)
+{
+    const uint32_t flag = TASK_VMA_FLAG_DONTDUMP;
+    if (!vma) {
+        if (!omit) return 0;
+        vma = task_vma_free_slot(task);
+        if (!vma) return -LINUX_ENOMEM;
+        mm_context_vma_changed(sched_task_as(task));
+        *vma = (struct task_vma){.used = 1, .start = start, .end = end,
+            .flags = TASK_VMA_FLAG_ANON | TASK_VMA_FLAG_PRIVATE | flag,
+            .prot = LINUX_PROT_READ | LINUX_PROT_WRITE, .max_prot = LINUX_PROT_READ | LINUX_PROT_WRITE};
+        return 0;
+    }
+    if (!omit && (vma->flags & (TASK_VMA_FLAG_DEVICE | TASK_VMA_FLAG_VVAR)))
+        return -LINUX_EINVAL;
+    if (!!(vma->flags & flag) == omit) return 0;
+
+    struct task_vma original = *vma;
+    bool left = start > original.start, right = end < original.end;
+    if ((left || right) && (original.flags & TASK_VMA_FLAG_DEVICE) &&
+        (!original.device_mapping || !device_mapping_info(original.device_mapping)->can_split))
+        return -LINUX_EINVAL;
+
+    struct task_vma *slices[2] = {0};
+    uint64_t bounds[2][2] = {{original.start, start}, {end, original.end}};
+    /* Table growth can move existing slots. Reserve capacity before copying. */
+    uint32_t free_slots = 0, needed = (uint32_t)left + (uint32_t)right;
+    for (uint32_t i = 0; needed && i < sched_task_vma_capacity(task); ++i)
+        if (!sched_task_vma_at(task, i)->used) ++free_slots;
+    while (free_slots < needed) {
+        if (!sched_task_vma_at(task, sched_task_vma_capacity(task))) return -LINUX_ENOMEM;
+        ++free_slots;
+    }
+    vma = task_vma_containing(task, start, start + PAGE_SIZE);
+    mm_context_vma_changed(sched_task_as(task));
+    for (unsigned i = 0; i < 2; ++i) {
+        if (bounds[i][0] == bounds[i][1]) continue;
+        struct task_vma *slot = task_vma_free_slot(task);
+        *slot = original;
+        slot->mapping_file = NULL;
+        slot->exec_source = NULL;
+        slot->device_mapping = NULL;
+        slot->inode = NULL;
+        slot->sysv_shm_attachment = NULL;
+        slices[i] = slot;
+        int rc = sched_task_vma_retain_file(slot, &original);
+        if (!rc && original.device_mapping) {
+            rc = device_mapping_get(original.device_mapping);
+            if (!rc) slot->device_mapping = original.device_mapping;
+        }
+        if (rc) {
+            for (unsigned j = 0; j <= i; ++j)
+                if (slices[j]) task_vma_clear(slices[j]);
+            return rc;
+        }
+        slot->inode = original.inode;
+        storage_inode_retain(slot->inode);
+        slot->start = bounds[i][0];
+        slot->end = bounds[i][1];
+        uint64_t offset = slot->start - original.start;
+        if (slot->flags & TASK_VMA_FLAG_FILE) slot->file_offset += offset;
+        if (slot->device_mapping) {
+            slot->device_map_offset += offset;
+            slot->device_physical = device_mapping_physical(slot->device_mapping, slot->device_map_offset);
+        }
+    }
+    for (unsigned i = 0; i < 2; ++i) {
+        if (!slices[i]) continue;
+        slices[i]->sysv_shm_attachment = original.sysv_shm_attachment;
+        sysv_shm_vma_split(slices[i]);
+    }
+    vma->start = start;
+    vma->end = end;
+    uint64_t offset = start - original.start;
+    if (vma->flags & TASK_VMA_FLAG_FILE) vma->file_offset += offset;
+    if (vma->device_mapping) {
+        vma->device_map_offset += offset;
+        vma->device_physical = device_mapping_physical(vma->device_mapping, vma->device_map_offset);
+    }
+    vma->flags = omit ? original.flags | flag : original.flags & ~flag;
+    return 0;
+}
+
+/** @brief Preserve resident contents while relinquishing their backing on pressure.
+ * @param task Live address-space owner under the execution writer.
+ * @param start First private anonymous page. @param end Exclusive upper bound.
+ * @return Zero or a negative errno after retiring any changed translations.
+ * Already swapped leaves can release their slots immediately.
+ */
+static int madvise_free_piece(struct task *task, uint64_t start, uint64_t end)
+{
+    struct address_space *as = sched_task_as(task);
+    uint64_t marked = 0;
+    uint64_t page, phys, flags;
+    int result = 0;
+    while (address_space_user_entry_next(as, start, end, &page, &phys, &flags)) {
+        if (!phys) {
+            task_unmap_pages(task, page, page + PAGE_SIZE);
+        } else if (!(flags & (RELIEFNT_PAGE_DEVICE | RELIEFNT_PAGE_SHARED)) &&
+                   !page_cache_owns(phys) && mm_page_mark_lazy_free(phys)) {
+            /* The COW path also mediates write access through kernel aliases.
+             * A retained asynchronous alias already owns a frame reference. */
+            if ((flags & RELIEFNT_PAGE_WRITABLE) &&
+                !address_space_protect_user_page(as, page,
+                    (flags & (RELIEFNT_PAGE_NOEXEC | RELIEFNT_PAGE_PROTNONE)) | RELIEFNT_PAGE_COW)) {
+                mm_page_cancel_lazy_free(phys);
+                result = -RELIEFOS_EACCES;
+                break;
+            }
+            ++marked;
+        }
+        start = page + PAGE_SIZE;
+    }
+    if (marked) {
+        smp_flush_user_tlb();
+        if (memory_event_add) memory_event_add(MEMORY_EVENT_PGLAZYFREE, marked);
+    }
+    return result;
+}
+
+bool memory_reclaim_lazy_free_page(struct task *task, uint64_t page)
+{
+    struct address_space *as = sched_task_as(task);
+    uint64_t phys = address_space_user_page_phys(as, page);
+    if (!mm_page_lazy_free_exclusive || !mm_page_lazy_free_exclusive(phys)) return false;
+    struct task_vma *vma = task_vma_containing(task, page, page + PAGE_SIZE);
+    if ((vma && (vma->flags & TASK_VMA_FLAG_LOCKED)) ||
+        mm_context_lock_intent_intersects(as, page, page + PAGE_SIZE) ||
+        futex_swap_pinned(phys)) return false;
+
+    /* The advice left this leaf write-protected. A writer through another
+     * mapping would hold an extra frame reference or have cancelled advice. */
+    phys = address_space_unmap_user_page(as, page);
+    mm_context_vma_changed(as);
+    smp_flush_user_tlb();
+    bool released = mm_free_page_reclaimed(phys);
+    if (released && memory_event_add) memory_event_add(MEMORY_EVENT_PGLAZYFREED, 1);
+    return released;
+}
+
 /** @brief Discard mapped leaves or apply a supported non-destructive hint.
  * @param addr Aligned first user page. @param len Requested byte length.
  * @param advice Low 32-bit Linux advice. @return Zero or a negative errno;
@@ -253,16 +496,18 @@ int64_t syscall_mm_madvise(uint64_t addr, uint64_t len, uint64_t advice)
     case LINUX_MADV_SEQUENTIAL:
     case LINUX_MADV_WILLNEED:
     case LINUX_MADV_DONTNEED:
+    case LINUX_MADV_DONTDUMP:
+    case LINUX_MADV_DODUMP:
         break;
     case LINUX_MADV_FREE:
+        if (!mm_page_mark_lazy_free || !mm_page_cancel_lazy_free) return -RELIEFOS_EOPNOTSUPP;
+        break;
     case LINUX_MADV_DONTFORK:
     case LINUX_MADV_DOFORK:
     case LINUX_MADV_MERGEABLE:
     case LINUX_MADV_UNMERGEABLE:
     case LINUX_MADV_HUGEPAGE:
     case LINUX_MADV_NOHUGEPAGE:
-    case LINUX_MADV_DONTDUMP:
-    case LINUX_MADV_DODUMP:
     case LINUX_MADV_WIPEONFORK:
     case LINUX_MADV_KEEPONFORK:
     case LINUX_MADV_COLD:
@@ -284,6 +529,7 @@ int64_t syscall_mm_madvise(uint64_t addr, uint64_t len, uint64_t advice)
     uint64_t end = addr + length;
     uint64_t cursor = addr;
     bool hole = false;
+    bool dump_hint = behavior == LINUX_MADV_DONTDUMP || behavior == LINUX_MADV_DODUMP;
     while (cursor < end) {
         struct task_vma *vma = task_vma_containing(task, cursor, cursor + PAGE_SIZE);
         const struct task_address_space_state *mm = sched_task_mm(task);
@@ -292,11 +538,24 @@ int64_t syscall_mm_madvise(uint64_t addr, uint64_t len, uint64_t advice)
         uint64_t piece_end;
         if (vma) {
             piece_end = vma->end < end ? vma->end : end;
+            if (dump_hint) {
+                int rc = madvise_dump_piece(task, cursor, piece_end, vma, behavior == LINUX_MADV_DONTDUMP);
+                if (rc) return rc;
+            }
             if (behavior == LINUX_MADV_DONTNEED) {
                 if (vma->flags & (TASK_VMA_FLAG_LOCKED | TASK_VMA_FLAG_DEVICE |
                                   TASK_VMA_FLAG_VDSO | TASK_VMA_FLAG_VVAR))
                     return -RELIEFOS_EINVAL;
                 task_unmap_pages(task, cursor, piece_end);
+            }
+            if (behavior == LINUX_MADV_FREE) {
+                const uint32_t invalid = TASK_VMA_FLAG_LOCKED | TASK_VMA_FLAG_SHARED |
+                    TASK_VMA_FLAG_FILE | TASK_VMA_FLAG_DEVICE | TASK_VMA_FLAG_SYSV_SHM |
+                    TASK_VMA_FLAG_VDSO | TASK_VMA_FLAG_VVAR;
+                if (!(vma->flags & TASK_VMA_FLAG_ANON) || (vma->flags & invalid))
+                    return -RELIEFOS_EINVAL;
+                int rc = madvise_free_piece(task, cursor, piece_end);
+                if (rc) return rc;
             }
         } else if (stack_low && cursor >= stack_low && cursor < stack_top) {
             piece_end = stack_top < end ? stack_top : end;
@@ -306,6 +565,14 @@ int64_t syscall_mm_madvise(uint64_t addr, uint64_t len, uint64_t advice)
                     piece_end = next->start;
             }
             if (behavior == LINUX_MADV_DONTNEED) task_unmap_pages(task, cursor, piece_end);
+            if (behavior == LINUX_MADV_FREE) {
+                int rc = madvise_free_piece(task, cursor, piece_end);
+                if (rc) return rc;
+            }
+            if (dump_hint) {
+                int rc = madvise_dump_piece(task, cursor, piece_end, NULL, behavior == LINUX_MADV_DONTDUMP);
+                if (rc) return rc;
+            }
         } else {
             hole = true;
             piece_end = end;

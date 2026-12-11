@@ -92,6 +92,8 @@ int storage_refresh_disks(void)
                     if(!known)disk->name_index=virtio ? next_vd_name++ : next_sd_name++;
                 }
                 storage_copy_text(disk->device_model,sizeof(disk->device_model),info.model);
+            } else {
+                g_install_disks[i].flags = info.flags;
             }
         }
         block_device_put(&ref);

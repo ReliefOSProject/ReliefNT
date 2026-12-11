@@ -3,6 +3,20 @@
 #define RELIEFNT_MEMORY_PRESSURE_H
 #include <reliefnt/types.h>
 struct task;
+struct cgroup;
+struct task_identity;
+
+enum oom_phase { OOM_PICK, OOM_COUNT, OOM_VERIFY, OOM_FINAL, OOM_SIGNAL, OOM_WAIT };
+struct oom_cursor {
+    enum oom_phase phase;
+    uint32_t next, member, membership_restarts, device_restarts;
+    struct task_identity *candidate, *best;
+    uint64_t candidate_cr3, candidate_generation, best_cr3, best_generation;
+    uint64_t count_cursor, device_pages, device_revision;
+    int64_t candidate_score, best_score;
+    uint64_t victim_epoch, membership_revision;
+    bool denied, sent, reported, wait_live, wait_new, abandon, revision_valid;
+};
 
 /* Scheduler-private reclaim state; no task or address-space ABI field changes.
  * Only scalar page-table identities survive an execution-writer transaction. */
@@ -10,6 +24,7 @@ struct pressure_cursor {
     uint32_t stage, task_index, pid, flags;
     uint64_t cr3, generation, page;
     uint64_t cache_start, fault_cr3, fault_page, fault_rip;
+    uint64_t shared_remaining;
     bool swap_progress, cache_attempt;
 };
 
@@ -43,6 +58,16 @@ void memory_pressure_poll(uint32_t budget_pages);
  * selection, or another terminal errno. No allocator lock spans this work.
  */
 int memory_try_reclaim(uint32_t pages, uint32_t flags);
+/** @brief Discard one advised anonymous page from its live address space.
+ * @param task Current owner of the candidate mapping under the outer writer.
+ * @param page Candidate page address that passed reclaim's scope exclusions.
+ * @return True if an ordinary frame was released without swap I/O.
+ */
+bool memory_reclaim_lazy_free_page(struct task *task, uint64_t page);
+int memory_try_reclaim_cgroup(struct pressure_cursor *cursor, struct cgroup *group,
+                             uint64_t threshold) __attribute__((weak));
+int memory_cgroup_oom(struct oom_cursor *cursor, struct cgroup *group) __attribute__((weak));
+void memory_cgroup_oom_reset(struct oom_cursor *cursor) __attribute__((weak));
 /** @brief Reclaim or publish a timed fault wait after an admitted allocation failure.
  * @param task Current live user task, borrowed under the sole outer writer.
  * @param address Faulting user byte address for progress accounting.
@@ -54,12 +79,12 @@ int memory_try_reclaim(uint32_t pages, uint32_t flags);
  * may cross the wait; a foreign storage operation is never cancelled.
  */
 int memory_fault_oom(struct task *task, uint64_t address);
-/** @brief Bound a fault retry while another accepted storage operation owns I/O.
- * @param task Current execution-owned user task. @param address Fault address.
- * @return -EAGAIN after timed blocking, or terminal negative errno. Does not
- * cancel the other owner's request or submit a replacement file/slot operation.
+/** @brief Park a fault for retry when an accepted storage operation owns I/O.
+ * @param task Current execution-owned user task.
+ * @param observed Completion generation sampled before trying the read.
+ * @return -EAGAIN to retry, or negative admission errno. The fault owns no DMA.
  */
-int memory_fault_storage_wait(struct task *task, uint64_t address);
+int memory_fault_storage_wait(struct task *task, uint64_t observed);
 /** @brief Scope current-instruction page exclusions to one reclaim attempt.
  * @param task Current execution-owned task. @param rip Interrupted user RIP.
  * @param address Current fault byte address. No pointer survives scope end.

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-# Objects are owned by this directory; child modules own their own lists.
-obj-y := random.o
+# The Jitterentropy noise source measures the unoptimized timing workload.
+obj-y := random.o chacha.o sha3.o jitter.o jitterentropy.o
+CFLAGS_jitterentropy.o += -O0
 
 include $(srctree)/scripts/Makefile.module

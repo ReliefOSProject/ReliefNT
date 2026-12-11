@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "../internal.h"
 #include <reliefnt/file_limits.h>
+#include <reliefnt/swap.h>
 
 /** @brief Resize an authorized inode while excluding executable writers.
  * @param task Execution-owned caller whose file-size limit applies.
@@ -61,7 +62,8 @@ int64_t syscall_truncate_object(struct vfs_namespace *ns,struct task *task,uint6
     if(!rc && file) {
         file->node=*vfs_path_node(&found.path);file->read_cursor.valid=0;
     }
-    vfs_path_put(&found.path);return rc;
+    vfs_path_put(&found.path);
+    return rc == SWAP_STORAGE_CONTENDED ? KERNEL_SYSCALL_SWAP_CONTENDED : rc;
 }
 
 /** @brief Preallocate through the original admitted writable description.

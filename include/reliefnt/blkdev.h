@@ -66,7 +66,10 @@ struct block_device_registration {
 
 /* Owned noncopyable external reference. Mounts/OFDs/in-flight work retain one;
  * copying a token without another get is invalid. Empty tokens are all-zero. */
-struct block_device_ref { struct block_device *device; };
+struct block_device_ref {
+    struct block_device *device;
+    uint64_t map_lease; /* Autoclear this mapped dev_t when this reference drops. */
+};
 
 /** @brief Encode a Linux wide dev_t without narrowing its minor number.
  * @param major Linux major <=4095. @param minor Linux minor <=1048575.
@@ -99,6 +102,17 @@ void block_device_cancel_all(uint32_t pid);
  * allocation, hardware or provider callback runs under registry/module locks.
  */
 int register_block_device(const struct block_device_registration *registration);
+/** @brief Publish a read-only optical view and protect its backing disk.
+ * @param registration Built-in optical descriptor.
+ * @param source Borrowed owned reference to the backing disk.
+ * @param generation Backing disk generation sampled before preparing the view.
+ * @param allocation Optional descriptor allocation, transferred on success.
+ * Publication and write protection are atomic. The view is revoked with its
+ * backing disk. The allocation survives until the last held reference drops.
+ */
+int register_block_readonly_map(const struct block_device_registration *registration,
+                                const struct block_device_ref *source, uint64_t generation,
+                                void *allocation);
 /** @brief Unpublish an idle exact descriptor without stopping its hardware.
  * @param registration Stable exact descriptor; owned context remains caller's.
  * @return Zero, -ENOENT if absent, -EBUSY while external users remain, or -EINVAL.
@@ -132,7 +146,7 @@ int block_device_next(uint64_t *cursor,struct block_device_ref *out);
  * IRQ-safe; final heap release outside registry lock, no hardware/provider call.
  */
 void block_device_put(struct block_device_ref *reference);
-/** @brief Snapshot immutable geometry through a held transport reference.
+/** @brief Snapshot geometry and current read-only policy through a held reference.
  * @param reference Borrowed owned reference, held through the call.
  * @param out Required writable snapshot, no pointer or ownership transfer.
  * @return Zero or -EINVAL; no allocation, callback or I/O.

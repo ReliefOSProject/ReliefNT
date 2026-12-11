@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "internal.h"
+#include <reliefnt/cgroup.h>
+#include <reliefnt/memcg.h>
 #include <reliefnt/memory_stats.h>
 #include <linux/errno.h>
 
@@ -25,6 +27,15 @@ static struct swap_area *find_area(uint64_t token)
     uint32_t serial=(uint32_t)(token>>32);
     for (struct swap_area *a=areas; a; a=a->next) if (a->serial==serial) return a;
     return NULL;
+}
+
+struct swap_area *swap_area_for_token(uint64_t token)
+{
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&swap_lock, &flags);
+    struct swap_area *area = find_area(token);
+    kernel_spin_unlock_irqrestore(&swap_lock, flags);
+    return area;
 }
 
 /** @brief Publish preallocated slot metadata with a never-reused identity.
@@ -96,29 +107,47 @@ int swap_area_finish_drain(struct swap_area *area)
     kernel_spin_unlock_irqrestore(&swap_lock,flags);return rc;
 }
 
-/** @brief Reserve one slot with priority selection and equal-priority fairness.
- * @return Opaque token or zero; no heap or I/O while swap_lock is held.
- */
-uint64_t swap_slot_alloc(void)
+/** @copydoc swap_slot_alloc_page */
+int swap_slot_alloc_page(uint64_t physical, uint64_t *token)
 {
+    *token = 0;
+    uintptr_t resident = physical && mm_page_charge ? mm_page_charge(physical) : 0;
     uint64_t flags;kernel_spin_lock_irqsave(&swap_lock,&flags);
     struct swap_area *best=NULL;
     for (struct swap_area *a=areas; a; a=a->next)
         if (!a->draining && a->free && (!best || a->priority>best->priority ||
             (a->priority==best->priority && a->last_allocation<best->last_allocation))) best=a;
-    uint64_t token=0;
+    int result = -ENOSPC;
     if (best) {
         uint32_t page=best->free_head;struct swap_slot *slot=slot_at(best,page);
-        best->free_head=slot->next;--best->free;
-        slot->next=0;slot->refs=1;slot->state=SWAP_SLOT_RESERVED;
-        if (allocation_clock==UINT64_MAX) {
-            for (struct swap_area *a=areas; a; a=a->next) a->last_allocation=0;
-            allocation_clock=0;
+        if (resident && cgroup2_swap_charge && !cgroup2_swap_charge(resident, &slot->charge)) {
+            result = -EDQUOT;
+        } else {
+            best->free_head=slot->next;--best->free;
+            slot->next=0;slot->refs=1;slot->state=SWAP_SLOT_RESERVED;
+            if (allocation_clock==UINT64_MAX) {
+                for (struct swap_area *a=areas; a; a=a->next) a->last_allocation=0;
+                allocation_clock=0;
+            }
+            best->last_allocation=++allocation_clock;
+            *token=((uint64_t)best->serial<<32)|page;
+            result = 0;
         }
-        best->last_allocation=++allocation_clock;
-        token=((uint64_t)best->serial<<32)|page;
     }
-    kernel_spin_unlock_irqrestore(&swap_lock,flags);return token;
+    kernel_spin_unlock_irqrestore(&swap_lock,flags);
+    if (resident && result) {
+        if (result == -ENOSPC && cgroup2_swap_report_full) cgroup2_swap_report_full(resident);
+        if (cgroup2_kick) cgroup2_kick();
+    }
+    return result;
+}
+
+/** @copydoc swap_slot_alloc */
+uint64_t swap_slot_alloc(void)
+{
+    uint64_t token;
+    (void)swap_slot_alloc_page(0, &token);
+    return token;
 }
 
 /** @brief Acquire a second reference to one allocated slot.
@@ -140,6 +169,8 @@ int swap_slot_get(uint64_t token)
  */
 static void release_slot(struct swap_area *area,struct swap_slot *slot,uint32_t page)
 {
+    if (slot->charge && cgroup2_swap_release) cgroup2_swap_release(slot->charge);
+    slot->charge = 0;
     slot->state=SWAP_SLOT_FREE;slot->next=area->free_head;
     area->free_head=page;++area->free;
 }
@@ -157,6 +188,18 @@ void swap_slot_put(uint64_t token)
     kernel_spin_unlock_irqrestore(&swap_lock,flags);
 }
 
+uint64_t swap_slot_alloc_resident(uint64_t token, struct task *task, bool force)
+{
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&swap_lock, &flags);
+    struct swap_area *area = find_area(token);
+    uint32_t page = (uint32_t)token;
+    struct swap_slot *slot = area && page && page <= area->last_page ? slot_at(area, page) : NULL;
+    uintptr_t charge = slot && slot->refs ? slot->charge : 0;
+    kernel_spin_unlock_irqrestore(&swap_lock, flags);
+    return mm_alloc_swapin_page ? mm_alloc_swapin_page(task, charge, force) : mm_alloc_page();
+}
+
 /** @brief Run one synchronous transfer while holding an independent slot ref.
  * @param token Held slot. @param physical Caller-retained aligned page.
  * @param write True for an initial write, false for a valid read.
@@ -170,7 +213,10 @@ static int submit(uint64_t token,uint64_t physical,bool write)
     struct swap_slot *slot=area && page && page<=area->last_page ? slot_at(area,page) : NULL;
     int rc=!slot || !slot->refs ? -EINVAL : slot->refs==UINT32_MAX ? -EOVERFLOW :
         slot->state!=(write ? SWAP_SLOT_RESERVED : SWAP_SLOT_VALID) ? -EBUSY : 0;
-    if (!rc) {++slot->refs;slot->state=write ? SWAP_SLOT_WRITING : SWAP_SLOT_READING;}
+    if (!rc) {
+        ++slot->refs;
+        slot->state = write ? SWAP_SLOT_WRITING : SWAP_SLOT_READING;
+    }
     kernel_spin_unlock_irqrestore(&swap_lock,flags);if (rc) return rc;
     rc=swap_backend_page_io(area,page,physical,write);
     /* This backend has no queued request; no EAGAIN may masquerade as pending. */

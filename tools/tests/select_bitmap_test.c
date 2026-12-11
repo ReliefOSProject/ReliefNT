@@ -130,6 +130,7 @@ int input_evdev_available_vt(uint32_t device_kind, uint64_t cursor,
 { (void)device_kind; (void)cursor; (void)grab_token; (void)vt; return 0; }
 int task_device_is(const struct task_file *file, uint32_t kind)
 { (void)file; (void)kind; return 0; }
+bool kernel_random_ready(void) { assert(!"unexpected random device"); return false; }
 int file_can_read(const struct task_file *file) { (void)file; return 1; }
 int file_can_write(const struct task_file *file) { (void)file; return 1; }
 int pty_is_hungup(uint32_t pty_id) { (void)pty_id; return 0; }

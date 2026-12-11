@@ -2,6 +2,60 @@
 #include "../../block/core/storage_internal.h"
 #include <reliefnt/module.h>
 #include <reliefnt/fs_type.h>
+#include <reliefnt/storage_context.h>
+
+#define ISO9660_READAHEAD_BLOCKS 32u
+
+/* File reads often arrive a page at a time. Keep one optical transfer's
+ * worth of data under the same execution ownership as the native read. */
+static struct {
+    uint64_t device;
+    uint64_t generation;
+    uint64_t first_block;
+    uint32_t blocks;
+    uint8_t data[ISO9660_READAHEAD_BLOCKS * ISO9660_BLOCK_SIZE];
+} iso_readahead;
+
+/** @brief Read aligned file blocks, reusing a bounded optical read-ahead window.
+ * @param volume Selected and pinned ISO volume.
+ * @param block First requested optical block.
+ * @param count Number of requested blocks.
+ * @param end Exclusive last block of the file, limited to the mounted media.
+ * @param buffer Writable destination for count blocks.
+ * @return Zero or the native read error for the requested blocks. The caller
+ * keeps execution ownership and uses synchronous I/O for multi-block requests.
+ */
+static int iso_read_file_blocks(struct storage_volume *volume, uint64_t block,
+                                uint32_t count, uint64_t end, void *buffer)
+{
+    if (count <= 1 || count >= ISO9660_READAHEAD_BLOCKS || block >= end || count > end - block)
+        return storage_read_iso_blocks(block, count, buffer);
+
+    uint64_t device = block_device_sequence(&volume->device_ref);
+    uint64_t generation = block_device_lookup_generation(&volume->device_ref);
+    if (generation && device == iso_readahead.device && generation == iso_readahead.generation &&
+        block >= iso_readahead.first_block && count <= iso_readahead.blocks &&
+        block - iso_readahead.first_block <= iso_readahead.blocks - count) {
+        size_t offset = (size_t)(block - iso_readahead.first_block) * ISO9660_BLOCK_SIZE;
+        storage_memcpy(buffer, iso_readahead.data + offset, count * ISO9660_BLOCK_SIZE);
+        return 0;
+    }
+
+    uint32_t ahead = (uint32_t)min_u64(end - block, ISO9660_READAHEAD_BLOCKS);
+    if (generation && ahead > count) {
+        iso_readahead.blocks = 0;
+        if (!storage_read_iso_blocks(block, ahead, iso_readahead.data)) {
+            iso_readahead.device = device;
+            iso_readahead.generation = generation;
+            iso_readahead.first_block = block;
+            iso_readahead.blocks = ahead;
+            storage_memcpy(buffer, iso_readahead.data, count * ISO9660_BLOCK_SIZE);
+            return 0;
+        }
+        /* A bad sector beyond the requested slice cannot fail this read. */
+    }
+    return storage_read_iso_blocks(block, count, buffer);
+}
 
 /** @brief Describe the validated immutable ISO root without reading an inode.
  * @param volume Borrowed parsed instance. @param out Required metadata output.
@@ -34,36 +88,49 @@ static int iso_native_mount(struct storage_volume *volume)
  * @param capacity Available bytes, bounded by refreshed inode size.
  * @param length Optional actual-count output, initially zero.
  * @param cursor Optional caller-owned hint. @param mount_flags Access-local flags.
- * @return Zero or negative provider errno. Execution ownership required across
- * native I/O; no graph/module lock, code/instance lifetime held by caller.
+ * @return Zero or negative provider errno. Multi-block reads batch aligned
+ * blocks and finish in a scoped synchronous context so their prefix cannot
+ * be discarded by syscall replay. Execution ownership is required across I/O.
  */
 static int iso_native_read(struct storage_volume *volume,const struct storage_node *node,uint64_t offset,
                                   void *bytes,uint32_t capacity,uint32_t *length,
                                   struct storage_read_cursor *cursor,uint64_t mount_flags)
 {
-    (void)volume;(void)mount_flags;if(cursor)cursor->valid=0;
-    uint8_t *dst=bytes;int ret;
-    uint64_t absolute = (uint64_t)node->first_cluster * ISO9660_BLOCK_SIZE + offset;
+    (void)mount_flags;
+    if (cursor) cursor->valid = 0;
+    uint8_t *destination = bytes;
+    uint64_t block = node->first_cluster + offset / ISO9660_BLOCK_SIZE;
+    uint32_t block_offset = (uint32_t)(offset % ISO9660_BLOCK_SIZE);
+    uint64_t end = min_u64(node->first_cluster + node->size / ISO9660_BLOCK_SIZE +
+                          (node->size % ISO9660_BLOCK_SIZE != 0), volume->iso_sector_count);
+    bool multiple = capacity > ISO9660_BLOCK_SIZE - block_offset;
+    struct storage_io_context saved;
+    if (multiple) storage_kernel_context_enter(&saved);
+
     uint32_t done = 0;
+    int result = 0;
     while (done < capacity) {
-        uint64_t block = absolute / ISO9660_BLOCK_SIZE;
-        uint32_t block_offset = (uint32_t)(absolute % ISO9660_BLOCK_SIZE);
-        uint32_t take = min_u32(ISO9660_BLOCK_SIZE - block_offset, capacity - done);
-        ret = storage_read_iso_blocks(block, 1, storage_scratch);
-        if (ret < 0) {
-
-            return storage_read_failure(ret);
+        uint32_t remaining = capacity - done;
+        uint32_t blocks = block_offset ? 0 : remaining / ISO9660_BLOCK_SIZE;
+        if (blocks) {
+            result = iso_read_file_blocks(volume, block, blocks, end, destination + done);
+            if (result) break;
+            block += blocks;
+            done += blocks * ISO9660_BLOCK_SIZE;
+        } else {
+            result = storage_read_iso_blocks(block, 1, storage_scratch);
+            if (result) break;
+            uint32_t take = min_u32(ISO9660_BLOCK_SIZE - block_offset, remaining);
+            storage_memcpy(destination + done, storage_scratch + block_offset, take);
+            block_offset = 0;
+            ++block;
+            done += take;
         }
-        storage_memcpy(dst + done, storage_scratch + block_offset, take);
-        absolute += take;
-        done += take;
     }
-    if (length) {
-        *length = done;
-    }
-
+    if (multiple) storage_kernel_context_leave(&saved);
+    if (result) return storage_read_failure(result);
+    if (length) *length = done;
     return 0;
-
 }
 /** @brief Enumerate the selected provider's actual retained directory.
  * @param volume Borrowed selected/pinned instance. @param node Actual directory.

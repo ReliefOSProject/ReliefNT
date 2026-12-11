@@ -64,6 +64,8 @@
 #define NET_BOOT_DHCP_ATTEMPTS 3u
 #define NET_BOOT_DHCP_TIMEOUT_MS 4000u
 #define NET_TCP_MSS 1460u
+#define NET_TCP_WINDOW_SCALE_MAX 14u
+#define NET_TCP_DEFAULT_WINDOW_SCALE 3u
 #define NET_TCP_LISTEN 4u
 #define NET_TCP_SYN_RECEIVED 5u
 #define NET_TCP_SYN_RETRANSMIT_MS 500u
@@ -73,9 +75,9 @@
 #define NET_ARP_CACHE_SIZE 8u
 #define NET_HTTP_DEFAULT_TIMEOUT_MS 8000u
 #define NET_HTTP_MAX_TIMEOUT_MS 10000u
-/* The full unscaled TCP window; scaling is not negotiated yet. */
-#define NET_SOCKET_RX_CAP 65535u
-#define NET_SOCKET_TX_CAP 65535u
+/* Scaling permits a 256 KiB socket window on low-latency LAN paths. */
+#define NET_SOCKET_RX_CAP (256u * 1024u)
+#define NET_SOCKET_TX_CAP (256u * 1024u)
 #ifndef NET_TCP_TRACE
 #define NET_TCP_TRACE 0
 #endif
@@ -84,6 +86,7 @@
 #define NET_NTP_UNIX_EPOCH_OFFSET 2208988800ULL
 
 struct net_arp_wait {
+    struct net_namespace *net_ns;
     uint32_t ifindex;
     uint32_t ip;
     uint8_t mac[6];
@@ -154,6 +157,7 @@ struct net_socket {
     struct net_namespace *net_ns;
     uint32_t used;
     bool fd_owned;
+    bool owns_net_ns;
     bool shutdown_read;
     bool shutdown_write;
     int error;
@@ -173,6 +177,8 @@ struct net_socket {
     struct in6_addr local6, remote6;
     uint32_t scope6, remote_scope6, mtu6;
     uint16_t peer_mss;
+    uint8_t peer_window_scale;
+    bool window_scale_negotiated;
     bool ipv6, mapped, v6only, bound, reuse, dont_fragment;
     bool nodelay;
     int unicast_hops, mtu_discover;
@@ -715,7 +721,8 @@ uint32_t net_socket_mss(const struct net_socket *socket);
  * @return Child on successful SYN/ACK submission, otherwise null. */
 struct net_socket *net_tcp_passive6(struct net_socket *listener,const struct in6_addr *source,
                                     const struct in6_addr *destination,uint16_t source_port,
-                                    uint32_t ifindex,uint32_t seq,uint16_t window,uint16_t mss);
+                                    uint32_t ifindex,uint32_t seq,uint16_t window,uint16_t mss,
+                                    uint8_t peer_window_scale,bool peer_window_scale_present);
 /** @brief Create an IPv4 or mapped passive child without resolving ARP in receive context.
  * @param listener Listening endpoint. @param source Peer IPv4. @param destination Local IPv4.
  * @param source_port Peer port. @param source_mac Received next-hop Ethernet address.
@@ -830,6 +837,8 @@ void net_socket_touch(struct net_socket *socket);
  * @note Call while socket lifetime is pinned; the object is not freed here.
  */
 void net_socket_mark_closed(struct net_socket *socket, uint32_t status);
+/** @brief Publish readiness for one TCP socket and ordinary poll/select users. */
+void net_socket_readiness_notify(struct net_socket *socket, uint32_t events);
 
 /**
  * @brief Apply a validated cumulative ACK to queued TCP data or a FIN.
@@ -1111,28 +1120,28 @@ void net_arp_cache_clear_on(uint32_t ifindex);
  * @param ifindex Egress link. @param ip Next-hop IPv4, host order.
  * @param timeout_ms Bounded wait. @param out_mac Six writable bytes.
  * @return Zero or negative errno/legacy timeout status. */
-int net_resolve_mac_on(uint32_t ifindex, uint32_t ip, uint32_t timeout_ms, uint8_t out_mac[6]);
+int net_resolve_mac_on(struct net_namespace *ns, uint32_t ifindex, uint32_t ip, uint32_t timeout_ms, uint8_t out_mac[6]);
 /** @brief Construct the link header with the selected device's source MAC.
  * @param ifindex Egress link. @param frame Fourteen writable bytes.
  * @param dst_mac Six destination bytes. @param type Host-order EtherType. */
-void net_write_eth_on(uint32_t ifindex, uint8_t *frame, const uint8_t *dst_mac, uint16_t type);
+void net_write_eth_on(struct net_namespace *ns, uint32_t ifindex, uint8_t *frame, const uint8_t *dst_mac, uint16_t type);
 /** @brief Match the frame destination against a specific link and multicast policy.
  * @param ifindex Ingress link. @param frame Fourteen readable bytes.
  * @return Nonzero for an accepted link-layer destination. */
-int net_frame_for_us_on(uint32_t ifindex, const uint8_t *frame);
+int net_frame_for_us_on(struct net_namespace *ns, uint32_t ifindex, const uint8_t *frame);
 /** @brief Validate and process ARP while preserving ingress link identity.
  * @param ifindex Ingress link. @param frame Borrowed Ethernet frame.
  * @param len Frame bytes. @param wait Optional matching synchronous waiter. */
-void net_handle_arp_on(uint32_t ifindex, const uint8_t *frame, uint32_t len, struct net_arp_wait *wait);
+void net_handle_arp_on(struct net_namespace *ns, uint32_t ifindex, const uint8_t *frame, uint32_t len, struct net_arp_wait *wait);
 /** @brief Validate and dispatch IPv4 using the receiving interface.
  * @param ifindex Ingress link. @param frame Borrowed Ethernet frame. @param len Bytes.
  * @param ping Optional ICMP waiter. @param udp Optional UDP waiter. @param tcp Optional TCP waiter. */
-void net_handle_ipv4_on(uint32_t ifindex, const uint8_t *frame, uint32_t len,
+void net_handle_ipv4_on(struct net_namespace *ns, uint32_t ifindex, const uint8_t *frame, uint32_t len,
                          struct net_ping_wait *ping, struct net_udp_wait *udp, struct net_tcp_wait *tcp);
 /** @brief Deliver checked IPv4 UDP with the original ingress interface.
  * @param ifindex Ingress link. @param ip Packet. @param total_len IP bytes.
  * @param ihl Header bytes. @param src_ip Host-order source. @param wait Optional waiter. */
-void net_handle_udp_on(uint32_t ifindex, const uint8_t *ip, uint32_t total_len,
+void net_handle_udp_on(struct net_namespace *ns, uint32_t ifindex, const uint8_t *ip, uint32_t total_len,
                         uint32_t ihl, uint32_t src_ip, struct net_udp_wait *wait);
 
 
@@ -1149,7 +1158,8 @@ void net_handle_tcp_on(struct net_namespace *ns, uint32_t ifindex, const uint8_t
  * @param window Peer window. @param mss MSS. @return Child or NULL. */
 struct net_socket *net_tcp_passive4_on(uint32_t ifindex, struct net_socket *listener,
     uint32_t source, uint32_t destination, uint16_t source_port, const uint8_t *source_mac,
-    uint32_t seq, uint16_t window, uint16_t mss);
+    uint32_t seq, uint16_t window, uint16_t mss, uint8_t peer_window_scale,
+    bool peer_window_scale_present);
 /** @brief Build and send a UDP frame on an explicit link.
  * @param ifindex Egress. @param mac Peer MAC. @param source Local. @param destination Peer.
  * @param source_port Local port. @param destination_port Peer port. @param payload Bytes.

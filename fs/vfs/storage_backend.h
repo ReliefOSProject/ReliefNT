@@ -80,6 +80,9 @@ int storage_backend_store_child(struct storage_volume *volume,const struct stora
 int storage_backend_create_node(void *context,const struct storage_node *parent,const char *name,uint32_t type,
                                    const struct reliefos_permissions *value,const char *target,uint32_t umask,
                                    struct storage_node *out,void **pin);
+int storage_backend_create_tmpfile(void *context,const struct storage_node *parent,
+                                      const struct reliefos_permissions *value,uint32_t umask,
+                                      struct storage_node *out,void **pin);
 /** @brief Create an authorized device inode with the normal publication rollback.
  * @param context Borrowed native instance. @param parent Actual directory.
  * @param name Validated component. @param type S_IFCHR or S_IFBLK.
@@ -121,8 +124,8 @@ int storage_backend_write(void *context,struct storage_node *node,uint64_t offse
 int storage_backend_truncate(void *context,struct storage_node *node,uint64_t length);
 int storage_backend_fallocate(void *context,struct storage_node *node,uint32_t mode,uint64_t offset,uint64_t length);
 int storage_backend_sync(void *context,const struct storage_node *node,bool filesystem,bool data_only);
-int storage_backend_utimens(void *context,const struct storage_node *node,int64_t atime,int64_t mtime,
-                               bool set_atime,bool set_mtime);
+int storage_backend_utimens(void *context,const struct storage_node *node,const struct linux_timespec *atime,
+                            const struct linux_timespec *mtime);
 bool storage_backend_same_node(void *context,const struct storage_node *left,const struct storage_node *right);
 /** @brief Remove a verified retained member through its selected native provider.
  * @param context Borrowed pinned instance. @param path Retained victim/parent.
@@ -150,6 +153,8 @@ int storage_backend_rename_node(void *context,const struct vfs_path *source,cons
  */
 int storage_backend_link_node(void *context,const struct storage_node *source,
                                  const struct storage_node *parent,const char *name);
+int storage_backend_link_tmpfile_node(void *context,const struct storage_node *source,
+                                         const struct storage_node *parent,const char *name);
 /* All codec buffers, inode pins, writer leases and storage capacity are
  * reserved before rename. Commit performs only fixed-size native I/O; finish
  * is mandatory after success, failure or a native rename that did not commit. */

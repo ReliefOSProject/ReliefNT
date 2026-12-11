@@ -183,6 +183,11 @@ struct vfs_backend_ops {
     int (*create_device)(void *context,const struct storage_node *parent,const char *name,uint32_t type,
                          const struct reliefos_permissions *value,uint32_t device,uint32_t umask,
                          struct storage_node *out,void **pin);
+    /* Create a regular inode with no directory link and return one owned
+     * backend pin. The pin carries responsibility for final orphan cleanup. */
+    int (*create_tmpfile)(void *context,const struct storage_node *parent,
+                          const struct reliefos_permissions *value,uint32_t umask,
+                          struct storage_node *out,void **pin);
     int (*getattr)(void *context,const struct vfs_path *path,struct linux_stat_abi *out);
     int (*statfs)(void *context,const struct storage_node *node,struct linux_statfs_abi *out);
     int (*write)(void *context,struct storage_node *node,uint64_t offset,
@@ -196,8 +201,8 @@ struct vfs_backend_ops {
     /* Optional d_dname-style label for an anonymous held inode. Diagnostic
      * text only, NUL-terminated; the provider remains pinned by its path. */
     int (*display_name)(void *context,const struct storage_node *node,char *buffer,size_t capacity);
-    int (*utimens)(void *context,const struct storage_node *node,int64_t atime,int64_t mtime,
-                   bool set_atime,bool set_mtime);
+    int (*utimens)(void *context,const struct storage_node *node,const struct linux_timespec *atime,
+                   const struct linux_timespec *mtime);
     int (*remove_node)(void *context,const struct vfs_path *path,bool directory);
     /* Rename actual entries, retaining a replaced inode through completion.
      * committed is set once the namespace change happened, including an EIO
@@ -206,6 +211,8 @@ struct vfs_backend_ops {
                        const char *name,const struct vfs_path *target,bool *committed);
     int (*link_node)(void *context,const struct storage_node *source,
                      const struct storage_node *parent,const char *name);
+    int (*link_tmpfile_node)(void *context,const struct storage_node *source,
+                             const struct storage_node *parent,const char *name);
     /* A zero capacity obtains the required byte count. */
     int (*getxattr)(void *context,const struct storage_node *node,const char *name,
                     void *value,uint32_t capacity,uint32_t *length);
@@ -477,15 +484,14 @@ int vfs_path_sync_after_write(const struct vfs_path *path, bool data_only);
 int vfs_namespace_sync(struct vfs_namespace *ns);
 /** @brief Set timestamps on an authorized retained inode.
  * @param path Borrowed path retaining its provider across metadata I/O.
- * @param atime Access time in whole Unix seconds, matching backend resolution.
- * @param mtime Modification time in whole Unix seconds.
- * @param set_atime False to leave the access time unchanged.
- * @param set_mtime False to leave the modification time unchanged.
+ * @param atime Normalized access time, or NULL to leave it unchanged.
+ * @param mtime Normalized modification time, or NULL to leave it unchanged.
  * @return Zero or negative errno; readonly is checked before callbacks.
  * Caller applies owner/write/capability checks under execution ownership;
  * neither namespace lookup nor a graph lock participates in the update.
  */
-int vfs_path_utimens(const struct vfs_path *path,int64_t atime,int64_t mtime,bool set_atime,bool set_mtime);
+int vfs_path_utimens(const struct vfs_path *path,const struct linux_timespec *atime,
+                     const struct linux_timespec *mtime);
 /** @brief Read an actual retained symlink without following it.
  * @param path Borrowed retained symlink.
  * @param buffer Writable byte output; no terminating NUL is added.
@@ -504,6 +510,16 @@ int vfs_path_readlink(const struct vfs_path *path,char *buffer,size_t capacity,s
 /* Metadata-only lookup may finish at a pathless magic-link target. The result
  * owns the link path and a target-attribute snapshot, never a usable target path. */
 #define VFS_LOOKUP_STAT 8u
+#define VFS_LOOKUP_NO_XDEV       (1u << 4)
+#define VFS_LOOKUP_NO_MAGICLINKS (1u << 5)
+#define VFS_LOOKUP_NO_SYMLINKS   (1u << 6)
+#define VFS_LOOKUP_BENEATH       (1u << 7)
+#define VFS_LOOKUP_IN_ROOT       (1u << 8)
+#define VFS_LOOKUP_CACHED        (1u << 9)
+#define VFS_LOOKUP_SCOPED (VFS_LOOKUP_BENEATH | VFS_LOOKUP_IN_ROOT)
+#define VFS_LOOKUP_VALID (VFS_LOOKUP_FOLLOW | VFS_LOOKUP_PARENT | VFS_LOOKUP_MISSING | \
+    VFS_LOOKUP_STAT | VFS_LOOKUP_NO_XDEV | VFS_LOOKUP_NO_MAGICLINKS | VFS_LOOKUP_NO_SYMLINKS | \
+    VFS_LOOKUP_SCOPED | VFS_LOOKUP_CACHED)
 #define VFS_PATH_MAX 4096u
 #define VFS_NAME_MAX 255u
 #define VFS_SYMLINK_MAX 40u
@@ -845,6 +861,11 @@ void vfs_path_put(struct vfs_path *path);
  * @return True for the same valid object pair. Caller keeps both stable.
  */
 bool vfs_path_equal(const struct vfs_path *left,const struct vfs_path *right);
+/** @brief Check ancestry through actual dentry and mount attachment edges.
+ * @param root Retained boundary. @param path Retained candidate.
+ * @return True for the root itself or a descendant, under execution ownership.
+ */
+bool vfs_path_within(const struct vfs_path *root,const struct vfs_path *path);
 /** @brief Test whether the held dentry is the root of its own attachment.
  * @param path Borrowed path under execution ownership, nullable.
  * @return True for a mount root, including bind roots and retained detached roots.
@@ -1012,6 +1033,18 @@ int vfs_path_create_node(const struct vfs_path *parent,const char *name,uint32_t
  */
 int vfs_path_create_device(const struct vfs_path *parent,const char *name,uint32_t type,
                               const struct reliefos_permissions *value,uint32_t device,struct vfs_path *out);
+/** @brief Create and retain a regular inode without publishing a directory name.
+ * @param parent Held actual directory and filesystem attachment.
+ * @param value Final permission bits and owner/group after credential checks.
+ * @param umask Creation mask for filesystems without inherited ACLs.
+ * @param linkable Permit the first hard link unless O_EXCL was requested.
+ * @param out Empty output receiving the retained anonymous path.
+ * @return Zero or negative readonly, unsupported, allocation or provider errno.
+ * The backend owns the inode until final path/OFD release.
+ */
+int vfs_path_create_tmpfile(const struct vfs_path *parent,
+                               const struct reliefos_permissions *value,uint32_t umask,
+                               bool linkable,struct vfs_path *out);
 /** @brief Create an authorized member with its umask and parent ACL policy.
  * @param parent Held actual directory. @param name Literal child component.
  * @param type Linux inode type. @param value Requested mode and authorized IDs.
@@ -1053,7 +1086,8 @@ int vfs_path_rename(struct vfs_namespace *ns,const struct vfs_path *source,
  * @param parent Held destination directory in the same mounted filesystem.
  * @param name Single non-special destination component.
  * @return Zero or negative errno; directory/readonly/mount/existing-name and
- * zero-link checks precede creation. Filesystem metadata and inode identity
+ * zero-link checks precede creation. A linkable tmpfile is admitted exactly
+ * once with zero links. Filesystem metadata and inode identity
  * are shared, no dentry allocation follows creation. Caller applies DAC;
  * no graph/module lock spans provider callbacks.
  */

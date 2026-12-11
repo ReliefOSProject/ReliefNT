@@ -116,8 +116,7 @@ static int64_t syscall_poll_impl_core(struct task *task, struct pollfd *fds,
         } else if (file && (file->flags & TASK_FILE_FLAG_TIMERFD)) {
             struct task_timerfd *timer = (struct task_timerfd *)(uintptr_t)file->aux;
             task_timerfd_update(timer);
-            if ((events & (POLLIN | POLLRDNORM)) && timer && timer->expirations)
-                revents |= POLLIN | POLLRDNORM;
+            if (timer && (timer->canceled || timer->expirations)) revents |= events & POLLIN;
         } else if (file && vfs_file_poll(file->provider_file, events, consume,
                                          NULL, &revents)) {
             /* Captured providers supply their own readiness and error bits. */
@@ -128,6 +127,12 @@ static int64_t syscall_poll_impl_core(struct task *task, struct pollfd *fds,
                 fds[i].revents = kmsg_readiness(file->aux) & (events | POLLERR);
                 if (fds[i].revents) ++ready;
                 continue;
+            } else if (task_device_is(file, STORAGE_DEV_KIND_RANDOM)) {
+                short random_events = kernel_random_ready() ? POLLIN | POLLRDNORM : POLLOUT | POLLWRNORM;
+                revents |= events & random_events;
+                fds[i].revents = revents;
+                if (revents) ++ready;
+                continue;
             } else if (task_device_is(file, STORAGE_DEV_KIND_SERIAL)) {
                 if (!serial_com1_available()) revents |= POLLERR;
                 else {
@@ -137,8 +142,7 @@ static int64_t syscall_poll_impl_core(struct task *task, struct pollfd *fds,
                     if (file_can_write(file) && serial_tx_writable())
                         revents |= events & (POLLOUT | POLLWRNORM);
                 }
-            } else if (task_device_is(file, STORAGE_DEV_KIND_KEYBOARD) ||
-                       task_device_is(file, STORAGE_DEV_KIND_MOUSE)) {
+            } else if (task_device_is_evdev(file)) {
                 task_evdev_bind_vt(task, file);
                 if ((events & POLLIN) &&
                     input_evdev_available_vt(file->node.first_cluster, file->aux,
@@ -155,8 +159,7 @@ static int64_t syscall_poll_impl_core(struct task *task, struct pollfd *fds,
                 revents |= POLLIN;
             }
             if ((events & POLLOUT) && file_can_write(file) &&
-                !task_device_is(file, STORAGE_DEV_KIND_KEYBOARD) &&
-                !task_device_is(file, STORAGE_DEV_KIND_MOUSE) &&
+                !task_device_is_evdev(file) &&
                 !task_device_is(file, STORAGE_DEV_KIND_TTY) &&
                 !task_device_is(file, STORAGE_DEV_KIND_CONSOLE) &&
                 !task_device_is(file, STORAGE_DEV_KIND_AUDIO) &&

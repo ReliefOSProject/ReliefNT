@@ -8,6 +8,9 @@
 #include <reliefnt/sched.h>
 #include <reliefnt/heap.h>
 #include <reliefnt/mm.h>
+#include <reliefnt/memcg.h>
+#include <reliefnt/proc_stats.h>
+#include <reliefnt/shmem_page.h>
 #include <reliefnt/time.h>
 #include <reliefnt/usercopy.h>
 #include <linux/shm.h>
@@ -15,31 +18,41 @@
 #include <linux/mman.h>
 #include <limits.h>
 #include "sysv_permissions.h"
+#include "sysv_ids.h"
 
 #define SYSV_SHM_SLOTS 4096u
-#define SYSV_SHM_ID_BITS 12u
 #define SYSV_SHM_PAGE 4096ULL
 #define SYSV_SHM_MAX_PAGES 65536u
 #define SYSV_SHM_MAX_BYTES (SYSV_SHM_MAX_PAGES * SYSV_SHM_PAGE)
 #define SYSV_SHM_DEST 01000u
 #define SYSV_SHM_LOCKED 02000u
 
+extern void tmpfs_account_pages(int delta) __attribute__((weak));
+
 struct sysv_shm_segment {
     struct shmid64_ds stat;
-    uint64_t *pages;
-    uint32_t page_count, slot, locked_uid, pending_attach;
+    struct sysv_shm_state *state;
+    struct sysv_shm_segment *lock_next, **lock_link;
+    struct shmem_page **pages;
+    uint32_t resident, swapped;
+    uint32_t page_count, locked_uid, pending_attach;
     int32_t id;
     bool deleted;
 };
 struct sysv_shm_attachment {
     struct sysv_shm_segment *segment;
+    struct ipc_namespace *ns;
     uint64_t base, identity, fork_origin;
     uint32_t pieces;
 };
-static struct sysv_shm_segment *sysv_shm_ids[SYSV_SHM_SLOTS];
-static uint32_t sysv_shm_generations[SYSV_SHM_SLOTS];
-static uint32_t sysv_shm_used, sysv_shm_cursor;
-static uint64_t sysv_shm_pages, sysv_shm_identity;
+static struct sysv_shm_state initial_shared_memory;
+static struct sysv_shm_segment *locked_segments;
+static uint64_t sysv_shm_identity;
+
+static struct sysv_shm_state *sysv_shm_state(const struct task *task)
+{
+    return task->ipc_ns ? task->ipc_ns->shared_memory : &initial_shared_memory;
+}
 
 /** @brief Prepare one fixed shmctl operand before its copy or mutation.
  * @param task Caller under the outer execution writer. @param address User VA.
@@ -66,7 +79,7 @@ static long sysv_shm_now(void)
  */
 static bool sysv_shm_group(const struct task *task, uint32_t gid)
 {
-    if (task->egid == gid) return true;
+    if (task->fsgid == gid) return true;
     if (task->groups) for (uint32_t i = 0; i < task->groups->count; ++i)
         if (task->groups->ids[i] == gid) return true;
     return false;
@@ -75,7 +88,7 @@ static bool sysv_shm_group(const struct task *task, uint32_t gid)
  * @param task Caller credentials. @param segment Live registry entry.
  * @param requested Linux permission bits, collapsed into read/write/execute.
  * @return True when DAC or the effective capability permits access.
- * The CAP_IPC_OWNER override is checked in the initial user namespace.
+ * The override is checked in the IPC namespace's owning user namespace.
  */
 static bool sysv_shm_access(const struct task *task,
                             const struct sysv_shm_segment *segment, uint32_t requested)
@@ -85,27 +98,49 @@ static bool sysv_shm_access(const struct task *task,
     requested = (requested | (requested >> 3) | (requested >> 6)) & 7;
     if (task->euid == perm->uid || task->euid == perm->cuid) mode >>= 6;
     else if (sysv_shm_group(task, perm->gid) || sysv_shm_group(task, perm->cgid)) mode >>= 3;
-    return !(requested & ~mode) || (task_initial_capabilities(task) & (1ULL << CAP_IPC_OWNER));
+    return !(requested & ~mode) ||
+        task_ns_capable(task, ipc_namespace_owner(task->ipc_ns), CAP_IPC_OWNER);
 }
 /** @brief Check IPC_SET/RMID ownership.
  * @param task Caller credentials. @param segment Live registry entry.
  * @return True for its owner, creator, or CAP_SYS_ADMIN.
- * The shared registry's CAP_SYS_ADMIN override is checked in the initial user namespace.
+ * The override is checked in the IPC namespace's owning user namespace.
  */
 static bool sysv_shm_owner(const struct task *task, const struct sysv_shm_segment *segment)
 {
     return task->euid == segment->stat.shm_perm.uid || task->euid == segment->stat.shm_perm.cuid ||
-        (task_initial_capabilities(task) & (1ULL << CAP_SYS_ADMIN));
+        task_ns_capable(task, ipc_namespace_owner(task->ipc_ns), CAP_SYS_ADMIN);
 }
 /** @brief Resolve a generation ID or SHM_STAT slot.
  * @param id Nonnegative native ID or slot. @param index Select a slot lookup.
  * @return Borrowed live entry, including one marked RMID, or NULL.
  */
-static struct sysv_shm_segment *sysv_shm_find(int32_t id, bool index)
+static struct sysv_shm_segment *sysv_shm_find(const struct sysv_shm_state *state,
+                                            int32_t id, bool index)
 {
-    if (id < 0 || (index && (uint32_t)id >= SYSV_SHM_SLOTS)) return NULL;
-    struct sysv_shm_segment *s = sysv_shm_ids[(uint32_t)id & (SYSV_SHM_SLOTS - 1)];
+    if (id < 0 || (index && (uint32_t)id >= IPC_ID_SLOTS)) return NULL;
+    struct sysv_shm_segment *s = ipc_id_get(&state->ids, (uint32_t)id & IPC_ID_MASK);
     return s && (index || s->id == id) ? s : NULL;
+}
+
+/** @brief Remove a segment from the user memlock ledger exactly once. */
+static void sysv_shm_unlock(struct sysv_shm_segment *s)
+{
+    if (!s->lock_link) return;
+    *s->lock_link = s->lock_next;
+    if (s->lock_next) s->lock_next->lock_link = s->lock_link;
+    s->lock_link = NULL;
+    s->lock_next = NULL;
+    s->stat.shm_perm.mode &= ~SYSV_SHM_LOCKED;
+}
+
+/** @brief Stop resolving IDs to the segment while retaining all attached pages. */
+static void sysv_shm_unpublish(struct sysv_shm_segment *s)
+{
+    if (!s->state) return;
+    ipc_id_remove(&s->state->ids, (uint32_t)s->id & IPC_ID_MASK);
+    s->state->pages -= s->page_count;
+    s->state = NULL;
 }
 /** @brief Release registry-owned page references and the retired segment.
  * @param segment Unattached entry with no pending attach operation.
@@ -113,30 +148,41 @@ static struct sysv_shm_segment *sysv_shm_find(int32_t id, bool index)
  */
 static void sysv_shm_destroy(struct sysv_shm_segment *segment)
 {
-    sysv_shm_ids[segment->slot] = NULL;
-    --sysv_shm_used; sysv_shm_pages -= segment->page_count;
-    for (uint32_t i = 0; i < segment->page_count; ++i) mm_free_page(segment->pages[i]);
-    kernel_free(segment->pages); kernel_free(segment);
+    sysv_shm_unpublish(segment);
+    sysv_shm_unlock(segment);
+    for (uint32_t i = 0; i < segment->page_count; ++i) {
+        struct shmem_page *page = segment->pages[i];
+        if (!page) continue;
+        if (page->physical && tmpfs_account_pages) tmpfs_account_pages(-1);
+        shmem_page_release(page);
+        kernel_free(page);
+    }
+    kernel_free(segment->pages);
+    kernel_free(segment);
 }
-/** @brief Return the highest occupied slot for IPC_INFO/SHM_INFO.
- * @return Highest live slot, or zero for an empty registry.
- */
-static int sysv_shm_max_index(void)
+void sysv_shm_namespace_clear(struct sysv_shm_state *state)
 {
-    for (uint32_t i = SYSV_SHM_SLOTS; i; --i) if (sysv_shm_ids[i - 1]) return (int)i - 1;
-    return 0;
+    uint32_t cursor = 0;
+    struct sysv_shm_segment *s;
+    while ((s = ipc_id_next(&state->ids, &cursor))) {
+        sysv_shm_unpublish(s);
+        s->deleted = true;
+        if (!s->stat.shm_nattch && !s->pending_attach) sysv_shm_destroy(s);
+    }
 }
-/** @brief Create or find a key and publish only after all pages are zeroed.
+/** @brief Create or find a key. Data pages are allocated on first access.
  * @param task Caller and segment creator. @param key Native IPC key.
  * @param size Logical byte count. @param flags IPC creation and permission bits.
  * @return Generation-bearing ID or negative errno; failures publish no entry.
  */
 static int64_t sysv_shm_get(struct task *task, int32_t key, uint64_t size, uint32_t flags)
 {
+    struct sysv_shm_state *state = sysv_shm_state(task);
     if (key != IPC_PRIVATE) {
-        for (uint32_t i = 0; i < SYSV_SHM_SLOTS; ++i) {
-            struct sysv_shm_segment *s = sysv_shm_ids[i];
-            if (!s || s->deleted || s->stat.shm_perm.key != key) continue;
+        uint32_t cursor = 0;
+        struct sysv_shm_segment *s;
+        while ((s = ipc_id_next(&state->ids, &cursor))) {
+            if (s->deleted || s->stat.shm_perm.key != key) continue;
             if ((flags & (IPC_CREAT | IPC_EXCL)) == (IPC_CREAT | IPC_EXCL)) return -LINUX_EEXIST;
             if (size > s->stat.shm_segsz) return -LINUX_EINVAL;
             return sysv_shm_access(task, s, flags & 0777) ? s->id : -LINUX_EACCES;
@@ -146,45 +192,28 @@ static int64_t sysv_shm_get(struct task *task, int32_t key, uint64_t size, uint3
     if (!size || size > SYSV_SHM_MAX_BYTES) return -LINUX_EINVAL;
     if (flags & SHM_HUGETLB) return -LINUX_ENOSYS;
     uint32_t count = (uint32_t)((size + SYSV_SHM_PAGE - 1) / SYSV_SHM_PAGE);
-    if (sysv_shm_used == SYSV_SHM_SLOTS || count > SYSV_SHM_MAX_PAGES - sysv_shm_pages)
+    if (state->ids.count >= SYSV_SHM_SLOTS || count > SYSV_SHM_MAX_PAGES - state->pages)
         return -LINUX_ENOSPC;
     struct sysv_shm_segment *s = kernel_malloc(sizeof(*s));
     if (!s) return -LINUX_ENOMEM;
     *s = (struct sysv_shm_segment){0};
     s->pages = kernel_malloc((uint64_t)count * sizeof(*s->pages));
     if (!s->pages) { kernel_free(s); return -LINUX_ENOMEM; }
-    uint32_t made = 0;
-    for (; made < count; ++made) {
-        void *page_map;
-        s->pages[made] = mm_alloc_page();
-        if (!s->pages[made]) break;
-        page_map = mm_phys_to_virt(s->pages[made]);
-        if (!page_map) {
-            mm_free_page(s->pages[made]);
-            s->pages[made] = 0;
-            break;
-        }
-        __builtin_memset(page_map, 0, SYSV_SHM_PAGE);
-    }
-    if (made != count) {
-        while (made) mm_free_page(s->pages[--made]);
-        kernel_free(s->pages); kernel_free(s); return -LINUX_ENOMEM;
-    }
-    uint32_t slot = sysv_shm_cursor;
-    while (sysv_shm_ids[slot]) slot = (slot + 1) % SYSV_SHM_SLOTS;
-    sysv_shm_cursor = (slot + 1) % SYSV_SHM_SLOTS;
-    uint32_t generation = sysv_shm_generations[slot]++;
-    if (generation >= ((uint32_t)INT32_MAX >> SYSV_SHM_ID_BITS)) {
-        generation = 0; sysv_shm_generations[slot] = 1;
-    }
-    s->slot = slot; s->id = (int32_t)((generation << SYSV_SHM_ID_BITS) | slot);
+    __builtin_memset(s->pages, 0, (uint64_t)count * sizeof(*s->pages));
     s->page_count = count;
+    int32_t id = ipc_id_add(&state->ids, s);
+    if (id < 0) {
+        sysv_shm_destroy(s);
+        return id;
+    }
+    s->id = id;
+    s->state = state;
     s->stat.shm_perm = (struct ipc64_perm){.key = key, .uid = task->euid, .gid = task->egid,
         .cuid = task->euid, .cgid = task->egid, .mode = flags & 0777,
-        .seq = (unsigned short)generation};
+        .seq = (unsigned short)state->ids.sequence};
     s->stat.shm_segsz = size; s->stat.shm_ctime = sysv_shm_now();
     s->stat.shm_cpid = (int)sched_task_tgid(task);
-    sysv_shm_ids[slot] = s; ++sysv_shm_used; sysv_shm_pages += count;
+    state->pages += count;
     return s->id;
 }
 /** @brief Attach a segment, including an RMID entry held by existing VMAs.
@@ -200,7 +229,7 @@ static int64_t sysv_shm_attach(struct task *task, int32_t id, uint64_t address, 
         else return -LINUX_EINVAL;
     }
     if (!address && (flags & SHM_REMAP)) return -LINUX_EINVAL;
-    struct sysv_shm_segment *s = sysv_shm_find(id, false);
+    struct sysv_shm_segment *s = sysv_shm_find(sysv_shm_state(task), id, false);
     if (!s) return -LINUX_EINVAL;
     uint32_t requested = flags & SHM_RDONLY ? 4 : 6;
     if (flags & SHM_EXEC) requested |= 1;
@@ -220,8 +249,9 @@ static int64_t sysv_shm_attach(struct task *task, int32_t id, uint64_t address, 
     if (mapped < 0) {
         kernel_free(a);
         if (s->deleted && !s->stat.shm_nattch && !s->pending_attach) sysv_shm_destroy(s);
-        return mapped;
+        return mapped == SWAP_STORAGE_CONTENDED ? KERNEL_SYSCALL_SWAP_CONTENDED : mapped;
     }
+    a->ns = ipc_namespace_get(task->ipc_ns);
     a->base = (uint64_t)mapped; ++s->stat.shm_nattch;
     s->stat.shm_atime = sysv_shm_now(); s->stat.shm_lpid = (int)sched_task_tgid(task);
     return mapped;
@@ -256,7 +286,8 @@ int sysv_shm_vma_clone(struct task *child, struct task_vma *dst, const struct ta
     struct sysv_shm_attachment *a = kernel_malloc(sizeof(*a));
     if (!a) return -LINUX_ENOMEM;
     *a = (struct sysv_shm_attachment){.segment = source->segment, .base = source->base,
-        .identity = ++sysv_shm_identity, .fork_origin = source->identity, .pieces = 1};
+        .ns = ipc_namespace_get(source->ns), .identity = ++sysv_shm_identity,
+        .fork_origin = source->identity, .pieces = 1};
     dst->sysv_shm_attachment = a; ++a->segment->stat.shm_nattch;
     a->segment->stat.shm_atime = sysv_shm_now(); a->segment->stat.shm_lpid = (int)sched_task_tgid(child);
     return 0;
@@ -273,23 +304,105 @@ void sysv_shm_vma_release(struct task *task, struct task_vma *vma)
     struct sysv_shm_segment *s = a->segment; vma->sysv_shm_attachment = NULL;
     if (s->stat.shm_nattch) --s->stat.shm_nattch;
     s->stat.shm_dtime = sysv_shm_now(); if (task) s->stat.shm_lpid = (int)sched_task_tgid(task);
-    if (a->pieces && !--a->pieces) kernel_free(a);
+    bool last_piece = a->pieces && !--a->pieces;
     if (s->deleted && !s->stat.shm_nattch && !s->pending_attach) sysv_shm_destroy(s);
+    if (last_piece) {
+        ipc_namespace_put(a->ns);
+        kernel_free(a);
+    }
 }
 
-/** @brief Restore one attachment leaf from its segment-owned RAM page.
+static struct sysv_shm_attachment *sysv_shm_page_attachment(const struct task_vma *vma,
+                                                           uint64_t page, uint64_t *index)
+{
+    struct sysv_shm_attachment *a = vma ? vma->sysv_shm_attachment : NULL;
+    if (!a || page < a->base || page < vma->start || page >= vma->end) return NULL;
+    *index = (page - a->base) / SYSV_SHM_PAGE;
+    return *index < a->segment->page_count ? a : NULL;
+}
+
+struct shmem_page *sysv_shm_backing_page(const struct task_vma *vma, uint64_t page)
+{
+    uint64_t index;
+    struct sysv_shm_attachment *a = sysv_shm_page_attachment(vma, page, &index);
+    return a ? a->segment->pages[index] : NULL;
+}
+
+#ifdef CONFIG_SWAP
+static uint64_t sysv_shm_swap_alias(const struct shmem_page *page, struct task *task,
+                                    const struct task_vma *vma, uint64_t start)
+{
+    (void)task;
+    const struct sysv_shm_attachment *a = vma->sysv_shm_attachment;
+    if (!a || a->segment != page->owner) return 0;
+    uint64_t address = a->base + page->offset;
+    return address >= start && address < vma->end ? address : 0;
+}
+
+static bool sysv_shm_swap_locked(const struct shmem_page *page)
+{
+    const struct sysv_shm_segment *s = page->owner;
+    return (s->stat.shm_perm.mode & SYSV_SHM_LOCKED) != 0;
+}
+
+static void sysv_shm_swap_residency(struct shmem_page *page, bool resident)
+{
+    struct sysv_shm_segment *s = page->owner;
+    if (resident) { ++s->resident; --s->swapped; }
+    else { --s->resident; ++s->swapped; }
+    if (tmpfs_account_pages) tmpfs_account_pages(resident ? 1 : -1);
+}
+
+static const struct shmem_page_ops sysv_shm_swap_ops = {
+    .alias = sysv_shm_swap_alias, .locked = sysv_shm_swap_locked, .residency = sysv_shm_swap_residency,
+};
+#else
+static const struct shmem_page_ops sysv_shm_swap_ops = {0};
+#endif
+
+static int sysv_shm_get_page(struct sysv_shm_segment *s, uint64_t index)
+{
+    struct shmem_page *page = s->pages[index];
+    if (page) return shmem_page_restore(page);
+    page = kernel_malloc(sizeof(*page));
+    if (!page) return -LINUX_ENOMEM;
+    uint64_t physical = mm_alloc_accounted_page(NULL, MEMCG_SHMEM);
+    void *data = physical ? mm_phys_to_virt(physical) : NULL;
+    if (!data) {
+        if (physical) mm_free_page(physical);
+        kernel_free(page);
+        return -LINUX_ENOMEM;
+    }
+    __builtin_memset(data, 0, SYSV_SHM_PAGE);
+    shmem_page_init(page, physical, s, index * SYSV_SHM_PAGE, &sysv_shm_swap_ops);
+    s->pages[index] = page;
+    ++s->resident;
+    if (tmpfs_account_pages) tmpfs_account_pages(1);
+    return 0;
+}
+
+int sysv_shm_populate_locked(struct sysv_shm_attachment *a)
+{
+    for (uint32_t i = 0; i < a->segment->page_count; ++i) {
+        int result = sysv_shm_get_page(a->segment, i);
+        if (result) return result;
+    }
+    return 0;
+}
+
+/** @brief Restore one attachment leaf from its segment-owned page.
  * @param task Execution-owned address space. @param vma Retained attachment VMA.
  * @param page Aligned virtual address inside the original attachment.
  * @return Zero or negative EFAULT/ENOMEM; successful mapping owns a PMM pin.
  */
 int sysv_shm_fault_page(struct task *task, struct task_vma *vma, uint64_t page)
 {
-    struct sysv_shm_attachment *a = vma ? vma->sysv_shm_attachment : NULL;
-    if (!task || !a || page < a->base || page < vma->start || page >= vma->end)
-        return -LINUX_EFAULT;
-    uint64_t index = (page - a->base) / SYSV_SHM_PAGE;
-    if (index >= a->segment->page_count) return -LINUX_EFAULT;
-    uint64_t phys = a->segment->pages[index];
+    uint64_t index;
+    struct sysv_shm_attachment *a = sysv_shm_page_attachment(vma, page, &index);
+    if (!task || !a) return -LINUX_EFAULT;
+    int result = sysv_shm_get_page(a->segment, index);
+    if (result) return result;
+    uint64_t phys = a->segment->pages[index]->physical;
     uint64_t flags = RELIEFNT_PAGE_SHARED;
     if (vma->prot & LINUX_PROT_WRITE) flags |= RELIEFNT_PAGE_WRITABLE;
     if (!(vma->prot & LINUX_PROT_EXEC)) flags |= RELIEFNT_PAGE_NOEXEC;
@@ -306,10 +419,8 @@ int sysv_shm_fault_page(struct task *task, struct task_vma *vma, uint64_t page)
  */
 bool sysv_shm_page_resident(struct task_vma *vma, uint64_t page)
 {
-    struct sysv_shm_attachment *a = vma ? vma->sysv_shm_attachment : NULL;
-    if (!a || page < vma->start || page >= vma->end || page < a->base) return false;
-    uint64_t index = (page - a->base) / SYSV_SHM_PAGE;
-    return index < a->segment->page_count && a->segment->pages[index];
+    struct shmem_page *backing = sysv_shm_backing_page(vma, page);
+    return backing && backing->physical;
 }
 /** @brief Detach all remaining split pieces for one original shmat address.
  * @param task Current user address space. @param address Original shmat base.
@@ -353,22 +464,26 @@ static int64_t sysv_shm_detach(struct task *task, uint64_t address)
  */
 static int sysv_shm_lock(struct task *task, struct sysv_shm_segment *s, bool lock)
 {
-    bool privileged = task_initial_capabilities(task) & (1ULL << CAP_IPC_LOCK);
+    bool privileged = task_ns_capable(task, ipc_namespace_owner(task->ipc_ns), CAP_IPC_LOCK);
     if (!privileged && task->euid != s->stat.shm_perm.uid &&
         task->euid != s->stat.shm_perm.cuid) return -LINUX_EPERM;
     uint64_t limit = sched_task_limits(task)->memlock.rlim_cur;
     if (!privileged && lock && !limit) return -LINUX_EPERM;
     if (lock && !(s->stat.shm_perm.mode & SYSV_SHM_LOCKED)) {
         uint64_t held = 0, bytes = (uint64_t)s->page_count * SYSV_SHM_PAGE;
-        for (uint32_t i = 0; i < SYSV_SHM_SLOTS; ++i) {
-            struct sysv_shm_segment *o = sysv_shm_ids[i];
-            if (o && (o->stat.shm_perm.mode & SYSV_SHM_LOCKED) &&
-                o->locked_uid == task->euid)
+        for (struct sysv_shm_segment *o = locked_segments; o; o = o->lock_next) {
+            if (o->locked_uid == task->uid)
                 held += (uint64_t)o->page_count * SYSV_SHM_PAGE;
         }
-        if (!privileged && (bytes > limit || held > limit - bytes)) return -LINUX_ENOMEM;
-        s->locked_uid = task->euid; s->stat.shm_perm.mode |= SYSV_SHM_LOCKED;
-    } else if (!lock) s->stat.shm_perm.mode &= ~SYSV_SHM_LOCKED;
+        if (!(task_initial_capabilities(task) & (1ULL << CAP_IPC_LOCK)) &&
+            (bytes > limit || held > limit - bytes)) return -LINUX_ENOMEM;
+        s->locked_uid = task->uid;
+        s->stat.shm_perm.mode |= SYSV_SHM_LOCKED;
+        s->lock_link = &locked_segments;
+        s->lock_next = locked_segments;
+        if (locked_segments) locked_segments->lock_link = &s->lock_next;
+        locked_segments = s;
+    } else if (!lock) sysv_shm_unlock(s);
     return 0;
 }
 /** @brief Dispatch LP64 shmctl with namespace-local identity input/output.
@@ -379,6 +494,7 @@ static int sysv_shm_lock(struct task *task, struct sysv_shm_segment *s, bool loc
  */
 static int64_t sysv_shm_control(struct task *task, int32_t id, int32_t command, uint64_t pointer)
 {
+    struct sysv_shm_state *state = sysv_shm_state(task);
     if (id < 0 || command < 0) return -LINUX_EINVAL;
     if (command == IPC_INFO) {
         struct shminfo64 info = {.shmmax = SYSV_SHM_MAX_BYTES, .shmmin = 1,
@@ -386,14 +502,20 @@ static int64_t sysv_shm_control(struct task *task, int32_t id, int32_t command, 
             .shmall = SYSV_SHM_MAX_PAGES};
         int prep=sysv_shm_prepare(task,pointer,sizeof(info),true);if(prep)return prep;
         return user_copy_to_task(task, pointer, &info, sizeof(info)) ?
-            -LINUX_EFAULT : sysv_shm_max_index();
+            -LINUX_EFAULT : ipc_id_max(&state->ids);
     }
     if (command == SHM_INFO) {
-        struct shm_info info = {.used_ids = (int)sysv_shm_used,
-            .shm_tot = sysv_shm_pages, .shm_rss = sysv_shm_pages};
+        struct shm_info info = {.used_ids = (int)state->ids.count,
+            .shm_tot = state->pages};
+        uint32_t cursor = 0;
+        struct sysv_shm_segment *segment;
+        while ((segment = ipc_id_next(&state->ids, &cursor))) {
+            info.shm_rss += segment->resident;
+            info.shm_swp += segment->swapped;
+        }
         int prep=sysv_shm_prepare(task,pointer,sizeof(info),true);if(prep)return prep;
         return user_copy_to_task(task, pointer, &info, sizeof(info)) ?
-            -LINUX_EFAULT : sysv_shm_max_index();
+            -LINUX_EFAULT : ipc_id_max(&state->ids);
     }
     bool stat = command == IPC_STAT || command == SHM_STAT || command == SHM_STAT_ANY;
     struct shmid64_ds input;
@@ -404,7 +526,8 @@ static int64_t sysv_shm_control(struct task *task, int32_t id, int32_t command, 
         if (!user_range_ok(pointer, sizeof(input))) return -LINUX_EFAULT;
         __builtin_memcpy(&input, (const void *)(uintptr_t)pointer, sizeof(input));
     }
-    struct sysv_shm_segment *s = sysv_shm_find(id, command == SHM_STAT || command == SHM_STAT_ANY);
+    struct sysv_shm_segment *s = sysv_shm_find(state, id,
+        command == SHM_STAT || command == SHM_STAT_ANY);
     if (!s) return -LINUX_EINVAL;
     if (command == IPC_RMID || command == IPC_SET) {
         if (!sysv_shm_owner(task, s)) return -LINUX_EPERM;

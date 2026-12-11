@@ -1,16 +1,8 @@
 #include "internal.h"
+#include <reliefnt/cgroup.h>
 #include <reliefnt/power.h>
 
-static struct task *fair_task(struct eevdf_entity *entity);
-
-static bool fair_runnable(const struct task *task);
-
-static uint32_t fair_count(uint32_t cpu);
-
-static uint32_t fair_choose_cpu(const struct task *task);
-
-static struct task *fair_pick_cpu(uint32_t cpu);
-
+uint32_t fair_active_tasks[SMP_MAX_CPUS];
 
 /**
  * @brief Sample nondecreasing fairness time independent of pending PIT IRQs.
@@ -55,22 +47,97 @@ static struct task *fair_task(struct eevdf_entity *entity)
     return (struct task *)((char *)entity - __builtin_offsetof(struct task, fair));
 }
 
+static struct fair_group_cpu *fair_group_cpu(struct eevdf_entity *entity)
+{
+    return (struct fair_group_cpu *)((char *)entity -
+        __builtin_offsetof(struct fair_group_cpu, entity));
+}
+
+static struct eevdf_queue *fair_group_queue(struct fair_group *group, uint32_t cpu)
+{
+    return group && cpu < group->cpu_count ? &group->cpus[cpu].queue : &fair_queues[cpu];
+}
+
+static struct eevdf_queue *fair_task_queue(const struct task *task, uint32_t cpu)
+{
+    struct fair_group *group = cgroup2_fair_group ? cgroup2_fair_group(task) : NULL;
+    return fair_group_queue(group, cpu);
+}
+
+/* Distribute a group's shares across its runnable CPUs. Changing an entity
+ * also changes its parent's load, so update the ancestors from leaf to root. */
+static void fair_update_group(struct fair_group *group)
+{
+    for (; group; group = group->parent) {
+        uint64_t total = 0;
+        for (uint32_t cpu = 0; cpu < group->cpu_count; ++cpu)
+            total += group->cpus[cpu].queue.active_load;
+        for (uint32_t cpu = 0; cpu < group->cpu_count; ++cpu) {
+            struct fair_group_cpu *local = &group->cpus[cpu];
+            struct eevdf_entity *entity = &local->entity;
+            struct eevdf_queue *parent = fair_group_queue(group->parent, cpu);
+            uint64_t load = local->queue.active_load;
+            if (!load) {
+                if (entity->queued) eevdf_dequeue(parent, entity);
+                continue;
+            }
+            uint32_t shares = (uint64_t)group->shares * load / total;
+            if (shares < 2) shares = 2;
+            if (entity->queued) {
+                eevdf_reweight_shares(parent, entity, shares);
+                continue;
+            }
+            if (!entity->node) {
+                eevdf_bind(entity, &local->node);
+                entity->is_group = true;
+                entity->cpu = cpu;
+            }
+            eevdf_enqueue_weight(parent, entity, shares);
+        }
+    }
+}
+
+static void fair_update_queue(struct eevdf_queue *queue)
+{
+    if (queue->group_entity) fair_update_group(fair_group_cpu(queue->group_entity)->group);
+}
+
+void sched_fair_group_reweight(struct fair_group *group, uint32_t shares)
+{
+    uint64_t now = fair_now();
+    for (uint32_t cpu = 0; cpu < group->cpu_count; ++cpu)
+        fair_account_cpu(cpu, now);
+    group->shares = shares;
+    fair_update_group(group);
+}
+
 /** @brief Admit runnable user tasks only after their launch has been published. */
-static bool fair_runnable(const struct task *task)
+static bool fair_runnable(const struct task *task, uint64_t now, uint64_t *refill)
 {
     return task->kind == TASK_KIND_USER &&
+        !task->ptrace_exit_pending &&
         !(task->flags & TASK_FLAG_LAUNCH_PREPARING) &&
         (task->state == TASK_READY || task->state == TASK_RUNNING) &&
         (!task->vfork_child || kernel_signal_fatal_pending(task)) &&
         (task->entry || (task->image && task->image_len) || (task->flags & TASK_FLAG_PENDING_LOAD)) &&
-        task->stack_top && sched_task_as(task)->cr3;
+        task->stack_top && sched_task_as(task)->cr3 &&
+        ((sched_task_pending(task) & (1ULL << (LINUX_SIGKILL - 1))) ||
+         ((!cgroup2_task_freezing || !cgroup2_task_freezing(task)) &&
+          (!cgroup2_cpu_budget || cgroup2_cpu_budget(task, now, NULL, 0, refill))));
 }
 
 void fair_account_cpu(uint32_t cpu, uint64_t now)
 {
     struct task *task = fair_running[cpu];
-    if (task && task->fair.initialized && now > fair_started[cpu])
-        eevdf_account(&task->fair, now - fair_started[cpu]);
+    if (task && task->fair.initialized && now > fair_started[cpu]) {
+        uint64_t elapsed = now - fair_started[cpu];
+        struct eevdf_entity *entity = &task->fair;
+        while (entity) {
+            eevdf_account(entity, elapsed);
+            struct eevdf_queue *queue = entity->node->queue;
+            entity = queue ? queue->group_entity : NULL;
+        }
+    }
     fair_started[cpu] = now;
 }
 
@@ -78,11 +145,6 @@ void fair_stop_cpu(uint32_t cpu)
 {
     fair_account_cpu(cpu, fair_now());
     fair_running[cpu] = NULL;
-}
-
-static uint32_t fair_count(uint32_t cpu)
-{
-    return fair_queues[cpu].nr_active;
 }
 
 static uint32_t fair_choose_cpu(const struct task *task)
@@ -93,7 +155,7 @@ static uint32_t fair_choose_cpu(const struct task *task)
     if (cpus > SMP_MAX_CPUS) cpus = SMP_MAX_CPUS;
     for (uint32_t cpu = 0; cpu < cpus; ++cpu) {
         if (!smp_cpu_online(cpu) || !task_cpu_allowed(task, cpu)) continue;
-        uint32_t n = fair_count(cpu);
+        uint32_t n = fair_active_tasks[cpu];
         if (n < count || (n == count && cpu == task->last_cpu)) {
             best = cpu; count = n;
         }
@@ -101,43 +163,90 @@ static uint32_t fair_choose_cpu(const struct task *task)
     return best;
 }
 
+static void fair_enqueue_task(struct task *task, uint32_t cpu)
+{
+    struct eevdf_queue *queue = fair_task_queue(task, cpu);
+    task->fair.cpu = cpu;
+    eevdf_enqueue(queue, &task->fair, task->priority);
+    ++fair_active_tasks[cpu];
+    fair_update_queue(queue);
+}
+
+void sched_fair_detach(struct task *task)
+{
+    struct eevdf_entity *entity = &task->fair;
+    if (!entity->queued) return;
+    struct eevdf_queue *queue = entity->node->queue;
+    bool active = !entity->delayed;
+    eevdf_dequeue(queue, entity);
+    if (active) {
+        --fair_active_tasks[entity->cpu];
+        fair_update_queue(queue);
+    }
+}
+
+void sched_fair_reparent(struct task *task)
+{
+    struct eevdf_entity *entity = &task->fair;
+    if (!entity->queued || entity->node->queue == fair_task_queue(task, entity->cpu)) return;
+    uint32_t cpu = entity->cpu;
+    bool active = !entity->delayed;
+    if (fair_running[cpu] == task) fair_account_cpu(cpu, fair_now());
+    sched_fair_detach(task);
+    if (active) fair_enqueue_task(task, cpu);
+}
+
+void fair_reweight_task(struct task *task)
+{
+    struct eevdf_entity *entity = &task->fair;
+    struct eevdf_queue *queue = entity->node->queue;
+    eevdf_reweight(queue, entity, task->priority);
+    if (queue && !entity->delayed) fair_update_queue(queue);
+}
+
 void fair_forget(struct task *task)
 {
-    if (task->fair.queued) eevdf_dequeue(&fair_queues[task->fair.cpu], &task->fair);
+    sched_fair_detach(task);
     for (uint32_t cpu = 0; cpu < SMP_MAX_CPUS; ++cpu)
         if (fair_running[cpu] == task) fair_running[cpu] = NULL;
 }
 
-void fair_sync(void)
+void fair_sync(uint64_t *refill)
 {
     uint64_t now = fair_now();
     for (uint32_t cpu = 0; cpu < SMP_MAX_CPUS; ++cpu) fair_account_cpu(cpu, now);
     for (uint32_t i = 0; i < task_count; ++i) {
         struct task *task = tasks[i];
         struct eevdf_entity *e = &task->fair;
-        bool runnable = fair_runnable(task);
+        bool runnable = fair_runnable(task, now, refill);
         if (e->queued && !runnable) {
-            if (task->state == TASK_EXITED) eevdf_dequeue(&fair_queues[e->cpu], e);
-            else if (!e->delayed) eevdf_sleep(&fair_queues[e->cpu], e);
+            if (task->state == TASK_EXITED) sched_fair_detach(task);
+            else if (!e->delayed) {
+                struct eevdf_queue *queue = e->node->queue;
+                eevdf_sleep(queue, e);
+                --fair_active_tasks[e->cpu];
+                fair_update_queue(queue);
+            }
         }
         if (!runnable) continue;
-        if (e->queued && e->weight != eevdf_weight(task->priority)) {
-            eevdf_reweight(&fair_queues[e->cpu], e, task->priority);
-        }
+        if (e->queued && e->weight != eevdf_weight(task->priority)) fair_reweight_task(task);
         if (e->queued && !task_cpu_allowed(task, e->cpu) && task->running_cpu == SCHED_CPU_NONE)
-            eevdf_dequeue(&fair_queues[e->cpu], e);
+            sched_fair_detach(task);
         if (!e->queued) {
             uint32_t cpu = task->running_cpu != SCHED_CPU_NONE ? task->running_cpu : fair_choose_cpu(task);
-            if (cpu == SCHED_CPU_NONE) continue;
-            e->cpu = cpu;
-            eevdf_enqueue(&fair_queues[cpu], e, task->priority);
-        } else eevdf_set_delayed(e, false);
+            if (cpu != SCHED_CPU_NONE) fair_enqueue_task(task, cpu);
+        } else if (e->delayed) {
+            eevdf_set_delayed(e, false);
+            ++fair_active_tasks[e->cpu];
+            fair_update_queue(e->node->queue);
+        }
     }
 }
 
 static struct task *fair_pick_cpu(uint32_t cpu)
 {
     struct eevdf_entity *e = eevdf_pick(&fair_queues[cpu]);
+    while (e && e->is_group) e = eevdf_pick(&fair_group_cpu(e)->queue);
     if (!e) return NULL;
     struct task *task = fair_task(e);
     if (task->state != TASK_READY ||
@@ -146,9 +255,9 @@ static struct task *fair_pick_cpu(uint32_t cpu)
     return task;
 }
 
-struct task *fair_select(uint32_t cpu)
+struct task *fair_select(uint32_t cpu, uint64_t *refill)
 {
-    fair_sync();
+    fair_sync(refill);
     struct task *task = fair_pick_cpu(cpu);
     if (task) return task;
     /* Idle CPUs pull runnable, unreserved work. Transfer bounded lag, not an
@@ -160,14 +269,12 @@ struct task *fair_select(uint32_t cpu)
         struct eevdf_entity *e = &candidate->fair;
         if (!e->queued || e->delayed || e->cpu == cpu || candidate->state != TASK_READY ||
             candidate->running_cpu != SCHED_CPU_NONE || !task_cpu_allowed(candidate, cpu)) continue;
-        uint32_t count = fair_count(e->cpu);
+        uint32_t count = fair_active_tasks[e->cpu];
         if (!steal || count > largest) { steal = candidate; largest = count; }
     }
     if (steal) {
-        struct eevdf_entity *e = &steal->fair;
-        eevdf_dequeue(&fair_queues[e->cpu], e);
-        e->cpu = cpu;
-        eevdf_enqueue(&fair_queues[cpu], e, steal->priority);
+        sched_fair_detach(steal);
+        fair_enqueue_task(steal, cpu);
         task = fair_pick_cpu(cpu);
     }
     return task;

@@ -148,6 +148,15 @@ int storage_mount_fat_options(struct vfs_mount *mount,const char *options);
 int storage_inode_get(const struct storage_node *node, struct storage_inode_ref **out);
 void storage_inode_retain(struct storage_inode_ref *reference);
 int storage_inode_put(struct storage_inode_ref *reference);
+/** @brief Mark an inode as eligible for final unlinked-inode cleanup.
+ * @param node Borrowed exact inode identity. @return True when a retained
+ * inode reference exists and was marked. Execution ownership required.
+ */
+bool storage_inode_unlinked(const struct storage_node *node);
+/** @brief Clear the temporary-unlinked state after an O_TMPFILE inode is linked.
+ * @param node Borrowed exact inode identity. Execution ownership required.
+ */
+void storage_inode_linked(const struct storage_node *node);
 int storage_inode_refresh(struct storage_node *node);
 /** @brief Acquire one writable-file lease on a held regular inode.
  * @param reference Caller-owned inode pin, required; not transferred.
@@ -238,6 +247,8 @@ int storage_shmem_create(uint32_t uid, uint32_t gid, struct storage_node *node,
  * code through callbacks without holding any filesystem/device registry lock.
  */
 int storage_sync_volume(uint32_t volume_id);
+/** @brief Persist a retained inode's dirty pages in the half-open file interval. */
+int storage_sync_file(const struct storage_node *node, uint64_t start, uint64_t end);
 /** @brief Sync the ready disk-table volumes, retaining the first error.
  * @return Zero or first native writeback/transport errno; later instances are
  * still attempted. Acquires execution exclusion, delegates per-volume ordering.
@@ -249,7 +260,7 @@ int storage_sync_all(void);
  * Called from the permanent worker under execution ownership, without graph,
  * module or transport locks. Active mounted volumes pin their providers.
  */
-void storage_writeback_expired(uint64_t now);
+bool storage_writeback_expired(uint64_t now);
 int storage_sync_disk(uint32_t disk_id);
 int storage_write_held_node(struct storage_node *node, uint64_t offset,
                             const void *buffer, uint32_t length, uint32_t *written);
@@ -258,8 +269,9 @@ int storage_truncate_held_node(struct storage_node *node, uint64_t length);
 int storage_inode_permissions(const struct storage_node *node,
                               struct reliefos_permissions *value, bool write);
 int storage_inode_stat(const struct storage_node *node, struct linux_stat_abi *value);
-int storage_inode_utimensat(const struct storage_node *node, int64_t atime, int64_t mtime,
-                            bool set_atime, bool set_mtime);
+struct linux_timespec;
+int storage_inode_utimensat(const struct storage_node *node,const struct linux_timespec *atime,
+                            const struct linux_timespec *mtime,bool update_ctime);
 int storage_statfs(const struct storage_node *node, struct linux_statfs_abi *value);
 
 /**
@@ -390,6 +402,14 @@ int storage_disk_block_get(uint32_t disk_id,struct block_device_ref *out);
 #define STORAGE_DEV_KIND_DRI_DIR      33u
 #define STORAGE_DEV_KIND_DRM_CARD0    34u
 #define STORAGE_DEV_KIND_DRM_RENDERD128 35u
+#define STORAGE_DEV_KIND_MOUSE_ABSOLUTE 36u
+
+/** @brief Identify a synthetic Linux evdev device by its devfs kind. */
+static inline bool storage_dev_kind_is_evdev(uint32_t kind)
+{
+    return kind == STORAGE_DEV_KIND_KEYBOARD || kind == STORAGE_DEV_KIND_MOUSE ||
+           kind == STORAGE_DEV_KIND_MOUSE_ABSOLUTE;
+}
 
 struct boot_info;
 
@@ -420,6 +440,8 @@ void storage_release_task_io(uint32_t pid);
  * and quarantined by the controller, independently of the task's address space.
  */
 void storage_drain_task_io(uint32_t pid);
+/** @brief Retire a stopped task's replayable read under execution ownership. */
+void storage_pause_task_io(uint32_t pid);
 /**
  * @brief Probe the physical root using the kernel boot selector.
  * @param boot Decoded Multiboot handoff, or NULL for default discovery.

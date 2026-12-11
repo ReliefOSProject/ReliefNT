@@ -9,12 +9,14 @@
 #include <reliefnt/lock.h>
 #include <reliefnt/lock_profile.h>
 #include <reliefnt/memory_pressure.h>
+#include <reliefnt/memcg.h>
 #include <reliefnt/memory_stats.h>
 #include <reliefnt/mm.h>
 #include <reliefnt/paging.h>
 #include <reliefnt/pty.h>
 #include <reliefnt/sched.h>
 #include <reliefnt/smp.h>
+#include <reliefnt/storage_wait.h>
 #include <reliefnt/syscall.h>
 #include <reliefnt/swap.h>
 #include <reliefnt/time.h>
@@ -295,7 +297,21 @@ struct task *breakpoint_dispatch(struct trap_frame *frame)
     if (!task || task->kind != TASK_KIND_USER) {
         bugcheck_trap("User Breakpoint without user task", frame, 0);
     }
-    kernel_signal_force_fault(task, LINUX_SIGTRAP, LINUX_SI_KERNEL, 0);
+    if (!ptrace_trap(task, frame))
+        kernel_signal_force_fault(task, LINUX_SIGTRAP, LINUX_SI_KERNEL, 0);
+    return userland_schedule_from_frame(frame);
+}
+
+/** @brief Deliver a user debug/single-step exception to ptrace or SIGTRAP. */
+struct task *debug_dispatch(struct trap_frame *frame)
+{
+    struct task *task=sched_current_task();
+    if (!frame || (frame->cs & 3u) != 3u || !task || task->kind != TASK_KIND_USER)
+        bugcheck_trap("Kernel Debug Exception",frame,0);
+    uint64_t status = arch_user_debug_status ? arch_user_debug_status() : 0;
+    if (!ptrace_debug_trap || !ptrace_debug_trap(task, frame, status))
+        kernel_signal_force_fault(task, LINUX_SIGTRAP,
+            (status & 0xfu) ? LINUX_TRAP_HWBKPT : LINUX_TRAP_TRACE, frame->rip);
     return userland_schedule_from_frame(frame);
 }
 
@@ -534,8 +550,11 @@ static void user_fault_event_enter(struct trap_frame *frame, uint64_t address)
  */
 static int user_fault_pressure(struct task *task, struct trap_frame *frame, uint64_t address)
 {
+    if (kernel_signal_fatal_pending(task)) return 1;
     memory_reclaim_fault_scope_begin(task, frame->rip, address);
-    int result = memory_fault_oom(task, address);
+    int result = cgroup2_memory_fault_pressure ? cgroup2_memory_fault_pressure(task) : -ENOENT;
+    if (result == -ENOENT) result = memory_fault_oom(task, address);
+    if (kernel_signal_fatal_pending(task)) result = 1;
     memory_reclaim_fault_scope_end();
     return result;
 }
@@ -604,6 +623,7 @@ struct task *page_fault_dispatch(struct trap_frame *frame)
     if (frame && (frame->cs & 3ULL) == 3ULL) {
         user_fault_event_enter(frame, cr2);
         struct task *task = sched_current_task();
+        if (cgroup2_memory_fault_begin) cgroup2_memory_fault_begin(task);
 #ifdef CONFIG_SWAP
         if(memory_headroom_needed(task)) {
             struct pressure_headroom_state *state=sched_pressure_headroom_state(task);
@@ -646,6 +666,14 @@ struct task *page_fault_dispatch(struct trap_frame *frame)
         }
         if (handled == SYSCALL_PRIVATE_FAULT_OOM) {
             int pressure = user_fault_pressure(task, frame, cr2);
+            if (pressure == 1) {
+                memory_wait_cancel(task);
+#ifdef CONFIG_SWAP
+                memory_headroom_cancel(task);
+#endif
+                kernel_execution_unlock_irqrestore(execution_flags);
+                return userland_schedule_from_frame(frame);
+            }
             if (pressure != 0 && pressure != -EAGAIN) {
                 memory_wait_cancel(task);
 #ifdef CONFIG_SWAP
@@ -670,22 +698,16 @@ struct task *page_fault_dispatch(struct trap_frame *frame)
             return userland_schedule_from_frame(frame);
         }
     }
+    bool user_fault = frame && (frame->cs & 3ULL) == 3ULL;
+    uint64_t storage_generation = user_fault ? storage_wait_begin() : 0;
     /* Ring-3 entry owns exactly the outer writer here, with neither the fault
      * spinlock nor a reader/loader/usercopy transaction held. The current
      * backend completes one slot transfer synchronously under this boundary. */
-    if (frame && (frame->cs & 3ULL) == 3ULL) {
+    if (user_fault) {
         int swap_result = swap_resolve_fault(sched_current_task(), cr2, frame->error);
         if (swap_result != 0) {
             if (swap_result == SWAP_STORAGE_CONTENDED) {
-                /* No slot request exists. Wait without cancelling the owner,
-                 * and terminate a stopped owner's repeated no-progress case. */
-                struct task *task = sched_current_task();
-                int wait = memory_fault_storage_wait(task, cr2);
-                if (wait != -EAGAIN) {
-                    memory_wait_cancel(task);
-                    if (task) task->page_fault_signal = 7;
-                    signal_user_page_fault(frame, cr2);
-                }
+                memory_fault_storage_wait(sched_current_task(), storage_generation);
                 kernel_execution_unlock_irqrestore(execution_flags);
                 return userland_schedule_from_frame(frame);
             }
@@ -696,7 +718,7 @@ struct task *page_fault_dispatch(struct trap_frame *frame)
                  * writer boundary, never under the user-fault spinlock. */
                 if (swap_result == -ENOMEM) {
                     int pressure = user_fault_pressure(task, frame, cr2);
-                    if (pressure == 0 || pressure == -EAGAIN) {
+                    if (pressure == 0 || pressure == -EAGAIN || pressure == 1) {
                         kernel_execution_unlock_irqrestore(execution_flags);
                         return userland_schedule_from_frame(frame);
                     }
@@ -736,19 +758,13 @@ struct task *page_fault_dispatch(struct trap_frame *frame)
         kernel_execution_unlock_irqrestore(execution_flags);
         return userland_schedule_from_frame(frame);
     }
-    if (frame && (frame->cs & 3ULL) == 3ULL && fault_result == -EAGAIN) {
+    if (user_fault && fault_result == -EAGAIN) {
         /* A foreign asynchronous disk owner may prevent a valid file page-in
          * even though this fault forces synchronous reads. Let that owner run;
          * never sleep with the fault/loader lock or a newly allocated frame.
          * Re-entering the fault revalidates its VMA, permissions and PTE. */
-        struct task *task = sched_current_task();
         kernel_spin_unlock(&user_page_fault_lock);
-        int wait = memory_fault_storage_wait(task, cr2);
-        if (wait != -EAGAIN) {
-            memory_wait_cancel(task);
-            if (task) task->page_fault_signal = 7;
-            signal_user_page_fault(frame, cr2);
-        }
+        memory_fault_storage_wait(sched_current_task(), storage_generation);
         kernel_execution_unlock_irqrestore(execution_flags);
         return userland_schedule_from_frame(frame);
     }

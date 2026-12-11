@@ -13,10 +13,12 @@ static uint8_t aux_next;
 static uint8_t ack_pending;
 static uint8_t mouse_bytes[16];
 static unsigned mouse_count;
-static const uint8_t wheel_packets[] = {0x08, 0, 0, 1, 0x08, 0, 0, 0x0f};
+static const uint8_t wheel_packets[] = {0x18, 56, 200, 1, 0x08, 0, 0, 0x0f};
 static unsigned packet_read = sizeof(wheel_packets);
 static int32_t wheel_events[2];
 static unsigned wheel_count;
+static unsigned motion_count;
+static struct input_vmmouse_packet vmware_packet;
 
 static uint8_t controller_inb(uint16_t port)
 {
@@ -31,7 +33,15 @@ static uint8_t controller_inb(uint16_t port)
 
 static void pointer_event(int32_t x, int32_t y, int32_t dx, int32_t dy, uint8_t buttons)
 {
-    (void)x; (void)y; (void)dx; (void)dy; (void)buttons;
+    assert(x == 0 && y == 0 && buttons == 0);
+    assert(dx == (motion_count ? 0 : -200));
+    assert(dy == (motion_count ? 0 : -200));
+    ++motion_count;
+}
+
+void input_push_vmmouse(const struct input_vmmouse_packet *packet)
+{
+    vmware_packet = *packet;
 }
 
 static void wheel_event(int32_t x, int32_t y, int32_t wheel, uint8_t buttons)
@@ -81,10 +91,22 @@ int main(void)
     assert(vmware_axis_position(32768, 1280) == 639);
     assert(vmware_axis_position(65535, 1) == 0);
     assert(vmware_axis_position(65535, 0) == 0);
+    assert(vmware_wheel_delta(3) == -3 && vmware_wheel_delta(0xfe) == 2);
+    state.x = state.y = 0;
     packet_size = 4;
     packet_read = 0;
     mouse_hardware_poll();
     assert(wheel_count == 2 && wheel_events[0] == -1 && wheel_events[1] == 1);
+    assert(motion_count == 2);
+    struct vmware_call_regs data = {.ebx = 65535, .ecx = 32768, .edx = 0xff};
+    vmware_publish_packet(&data, 1024, 768);
+    assert(vmware_packet.absolute && vmware_packet.absolute_x == 65535 &&
+           vmware_packet.absolute_y == 32768 && vmware_packet.wheel == 1);
+    assert(vmware_packet.motion.x == 1023 && vmware_packet.motion.y == 383);
+    data = (struct vmware_call_regs){.eax = VMMOUSE_RELATIVE_PACKET, .ebx = 25, .ecx = 12};
+    vmware_publish_packet(&data, 1024, 768);
+    assert(!vmware_packet.absolute && vmware_packet.motion.dx == 25 && vmware_packet.motion.dy == -12);
+    assert(vmware_packet.motion.x == 1023 && vmware_packet.motion.y == 371);
     puts("Mouse initialization tests passed: command parameters reach the auxiliary port");
     return 0;
 }

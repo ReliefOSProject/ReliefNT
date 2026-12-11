@@ -53,6 +53,12 @@ static void mock_mouse_event(int32_t x, int32_t y, int32_t dx, int32_t dy,
     ++mouse_events;
 }
 
+void input_push_vmmouse(const struct input_vmmouse_packet *packet)
+{
+    (void)packet;
+    assert(0 && "unexpected VMware packet");
+}
+
 void console_log(enum console_log_level level, const char *format, ...)
 {
     (void)level;

@@ -60,7 +60,10 @@ int swap_prepare_user_range(struct task *t,uint64_t address,uint64_t size,bool o
 bool user_range_ok(uint64_t address,uint64_t size){return address>=4096 && size<=UINT64_MAX-address;}
 bool user_range_writable(uint64_t address,uint64_t size){return user_range_ok(address,size);}
 int time_clock_get(int32_t clock,struct linux_timespec *value)
-{ (void)clock;*value=(struct linux_timespec){0};return 0; }
+{ (void)clock;*value=(struct linux_timespec){.tv_sec=1};return 0; }
+uint64_t time_realtime_snapshot(struct linux_timespec *value)
+{ time_clock_get(LINUX_CLOCK_REALTIME, value); return 0; }
+void kernel_poll_readiness_notify(void) { assert(locked); }
 int64_t syscall_timerfd_settime(uint64_t fd,uint32_t flags,uint64_t value,uint64_t old);
 int64_t syscall_timerfd_gettime(uint64_t fd,uint64_t value);
 int64_t syscall_dispatch_regs(struct task *t,uint64_t nr,uint64_t a0,uint64_t a1,uint64_t a2,
@@ -75,17 +78,17 @@ struct task *syscall_dispatch_frame(struct trap_frame *frame);
 int main(void)
 {
     current=(struct task){.pid=101,.kind=TASK_KIND_USER,.state=TASK_RUNNING};
-    struct task_timerfd a={.expiry_tick=150},b={.expiry_tick=190};
+    struct task_timerfd a={.expiry_ns=1500000000ULL},b={.expiry_ns=1900000000ULL};
     original=(struct task_file){.used=1,.references=1,.flags=TASK_FILE_FLAG_TIMERFD,.aux=(uintptr_t)&a};
     replacement=(struct task_file){.used=1,.references=1,.flags=TASK_FILE_FLAG_TIMERFD,.aux=(uintptr_t)&b};
     struct linux_itimerspec input={.it_value={.tv_sec=2}},output={0};
     struct trap_frame f={.rax=LINUX_SYS_TIMERFD_SETTIME,.rdi=3,.rdx=(uintptr_t)&input,
                          .r10=(uintptr_t)&output,.rip=0x400002,.cs=0x23};
     fd_file=&original;blocked=(uintptr_t)&output;contended=true;
-    assert(!syscall_dispatch_frame(&f) && current.state==TASK_BLOCKED && a.expiry_tick==150);
+    assert(!syscall_dispatch_frame(&f) && current.state==TASK_BLOCKED && a.expiry_ns==1500000000ULL);
     fd_file=&replacement;contended=false;current.state=TASK_RUNNING;f.rip+=2;
     assert(syscall_dispatch_frame(&f)==&current && !f.rax);
-    assert(a.expiry_tick==300 && b.expiry_tick==190 && original.references==1);
+    assert(a.expiry_ns==3000000000ULL && b.expiry_ns==1900000000ULL && original.references==1);
     f=(struct trap_frame){.rax=LINUX_SYS_TIMERFD_GETTIME,.rdi=3,.rsi=(uintptr_t)&output,
                           .rip=0x400002,.cs=0x23};
     fd_file=&original;contended=true;current.state=TASK_RUNNING;

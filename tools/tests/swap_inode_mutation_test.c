@@ -22,6 +22,16 @@ void *kernel_malloc(size_t n) { return calloc(1,n); }
 void kernel_free(void *p) { free(p); }
 /** @brief Report no cache pages. @param n Borrowed node. @return Zero. */
 int page_cache_has_inode(const struct storage_node *n) { (void)n; return 0; }
+/** @brief Writes in this fixture have no cache metadata to refresh. */
+int storage_inode_stat(const struct storage_node *node, struct linux_stat_abi *stat)
+{ (void)node; (void)stat; abort(); }
+/** @brief Writes in this fixture have no mapped gaps. */
+void page_cache_zero_range(const struct storage_node *node, uint64_t offset, uint64_t length)
+{ (void)node; (void)offset; (void)length; abort(); }
+/** @brief Writes in this fixture have no mapped aliases. */
+void page_cache_write_update(const struct storage_node *node, uint64_t offset,
+                             const void *buffer, uint32_t length)
+{ (void)node; (void)offset; (void)buffer; (void)length; abort(); }
 /** @brief Update no cached pages. @param n Node. @param a Old size. @param b New size. */
 void page_cache_resize_node(const struct storage_node *n,uint64_t a,uint64_t b)
 { (void)n;(void)a;(void)b; }

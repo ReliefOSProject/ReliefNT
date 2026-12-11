@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-#include <reliefnt/blkdev.h>
+#include <reliefnt/block_map.h>
 #include <reliefnt/devfs.h>
 #include <reliefnt/module.h>
 #include <reliefnt/heap.h>
@@ -19,19 +19,28 @@ struct block_io_request {
 
 struct block_device {
     struct block_device *next;
+    struct block_device *backing;
+    struct block_device *mapped;
     const struct block_device_registration *registration;
+    void *allocation;
     uint64_t references,users,serial;
     uint64_t lookup_generation;
     struct block_io_stats statistics;
     struct block_io_request *requests;
     uint64_t statistics_at;
-    bool linked,active,revoked;
+    bool linked,active,revoked,autoclear;
 };
 static struct block_device *devices,*last_device;
 static uint64_t last_serial;
 static struct kernel_spinlock device_lock=KERNEL_SPINLOCK_INIT;
 
 static uint32_t disk_numbers,optical_numbers;
+
+/** @brief Check the device and any backing disk under the registry lock. */
+static bool device_active_locked(const struct block_device *device)
+{
+    return device->active && (!device->backing || device->backing->active);
+}
 
 /** @brief Settle real in-flight wall time while holding the device metadata lock.
  * @param device Live core identity. @param now Current monotonic milliseconds.
@@ -70,17 +79,20 @@ static void device_put(struct block_device *device)
     bool last=!--device->references;
     kernel_spin_unlock_irqrestore(&device_lock,flags);
     if (last) {
+        struct block_device *backing = device->backing;
         while (device->requests) {
             struct block_io_request *r = device->requests;
             device->requests = r->next;
             kernel_free(r);
         }
+        if (device->allocation) kernel_free(device->allocation);
         kernel_free(device);
+        if (backing) device_put(backing);
     }
 }
 
 /** @brief Unlink an exact core identity while the caller holds the registry lock.
- * @param device Stable linked core entry with no external users.
+ * @param device Stable linked core entry. Forced removal may retain live users.
  * Caller later drops the linked reference outside the lock; no callback/I/O.
  */
 static void device_unlink_locked(struct block_device *device)
@@ -90,6 +102,16 @@ static void device_unlink_locked(struct block_device *device)
     if(*at)*at=device->next;
     if(last_device==device)last_device=previous;
     device->next=NULL;device->linked=false;device->active=false;
+    if (device->backing)
+        __atomic_store_n(&device->backing->mapped, NULL, __ATOMIC_RELAXED);
+}
+
+/** @brief Unlink a dependent view before releasing the backing disk. */
+static struct block_device *device_revoke_map_locked(struct block_device *source)
+{
+    struct block_device *view = source->mapped;
+    if (view) device_unlink_locked(view);
+    return view;
 }
 
 /** @brief Close the exact registration after module admission/users drain.
@@ -102,8 +124,11 @@ static int device_close(void *context)
     struct block_device *device=context;uint64_t flags;
     kernel_spin_lock_irqsave(&device_lock,&flags);
     if(device->users){kernel_spin_unlock_irqrestore(&device_lock,flags);return -EBUSY;}
-    bool linked=device->linked;if(linked)device_unlink_locked(device);
+    bool linked=device->linked;
+    struct block_device *view = device_revoke_map_locked(device);
+    if(linked)device_unlink_locked(device);
     kernel_spin_unlock_irqrestore(&device_lock,flags);
+    if (view) device_put(view);
     if(linked) {
         device_put(device);
         devtmpfs_notify();
@@ -134,13 +159,34 @@ static bool device_valid(const struct block_device_registration *registration)
         ((info->flags&(BLOCK_DEVICE_READ_ONLY|BLOCK_DEVICE_WRITE_THROUGH)) || ops->flush);
 }
 
-/** @brief Reserve a dev_t before publishing its actual owner/resource obligation.
- * @param registration Persistent immutable descriptor and driver-owned context.
- * @return Zero or -EINVAL/-ENOMEM/-EBUSY/-EOVERFLOW/owner errno. Task/init context;
- * construction reference survives concurrent cancellation, no callback lock spans
- * allocation or ledger creation, and registration never creates a self code pin.
+/** @brief Enable an optical view of a still-live, unchanged backing disk.
+ * Caller holds the registry lock. The source reference keeps the identity valid
+ * during admission. Retain the core identity without pinning transport code.
  */
-int register_block_device(const struct block_device_registration *registration)
+static int bind_map_locked(struct block_device *device, struct block_device *source,
+                           uint64_t generation)
+{
+    if (!source->active) return -ENODEV;
+    if (source->lookup_generation != generation) return -EAGAIN;
+    if (source->mapped) return -EBUSY;
+    if (source->references == UINT64_MAX) return -EOVERFLOW;
+    for (const struct block_io_request *at = source->requests; at; at = at->next)
+        if (at->write) return -EBUSY;
+    ++source->references;
+    device->backing = source;
+    __atomic_store_n(&source->mapped, device, __ATOMIC_RELAXED);
+    return 0;
+}
+
+/** @brief Reserve a dev_t and publish it after establishing lifetime ownership.
+ * @param registration Persistent immutable descriptor and driver-owned context.
+ * @param source Optional pinned backing disk for a built-in optical view.
+ * @param generation Backing disk's verified write generation, or zero.
+ * @param allocation Optional memory to retire with the registered device.
+ * @return Zero or a negative errno. No allocation or callback under device_lock.
+ */
+static int device_register(const struct block_device_registration *registration,
+                           struct block_device *source, uint64_t generation, void *allocation)
 {
     if(!device_valid(registration))return -EINVAL;
     struct block_device *device=kernel_malloc(sizeof(*device));if(!device)return -ENOMEM;
@@ -159,14 +205,36 @@ int register_block_device(const struct block_device_registration *registration)
     if(result){device_put(device);(void)device_close(device);}
     else {
         kernel_spin_lock_irqsave(&device_lock,&flags);
-        if(device->linked && !device->revoked)device->active=true;
-        else result=device->revoked ? -ENODEV : -EBUSY;
+        if(!device->linked || device->revoked)result=device->revoked ? -ENODEV : -EBUSY;
+        else if(source)result=bind_map_locked(device,source,generation);
+        if(!result) {
+            device->allocation=allocation;
+            device->active=true;
+        }
         kernel_spin_unlock_irqrestore(&device_lock,flags);
         if(result)(void)device_close(device);
     }
     device_put(device);
     if(!result)devtmpfs_notify();
     return result;
+}
+
+/** @brief Publish an independent block transport. */
+int register_block_device(const struct block_device_registration *registration)
+{
+    return device_register(registration, NULL, 0, NULL);
+}
+
+int register_block_readonly_map(const struct block_device_registration *registration,
+                                const struct block_device_ref *source, uint64_t generation,
+                                void *allocation)
+{
+    const uint32_t flags = BLOCK_DEVICE_READ_ONLY | BLOCK_DEVICE_OPTICAL;
+    if (!registration || registration->owner || (registration->info.flags & flags) != flags ||
+        !source || !source->device || !generation ||
+        (source->device->registration->info.flags & BLOCK_DEVICE_OPTICAL))
+        return -EINVAL;
+    return device_register(registration, source->device, generation, allocation);
 }
 
 /** @brief Unpublish only an idle descriptor, preserving active open/mount users.
@@ -182,7 +250,9 @@ int unregister_block_device(const struct block_device_registration *registration
     while(device && device->registration!=registration)device=device->next;
     if(!device){kernel_spin_unlock_irqrestore(&device_lock,flags);return -ENOENT;}
     if(device->users){kernel_spin_unlock_irqrestore(&device_lock,flags);return -EBUSY;}
+    struct block_device *view = device_revoke_map_locked(device);
     device_unlink_locked(device);kernel_spin_unlock_irqrestore(&device_lock,flags);
+    if (view) device_put(view);
     device_put(device);
     devtmpfs_notify();
     return 0;
@@ -200,8 +270,13 @@ int disconnect_block_device(const struct block_device_registration *registration
     uint64_t flags;kernel_spin_lock_irqsave(&device_lock,&flags);
     struct block_device *device=devices;
     while(device && device->registration!=registration)device=device->next;
-    if(device){device->active=false;device->revoked=true;}
+    struct block_device *view = NULL;
+    if(device){
+        device->active=false;device->revoked=true;
+        view = device_revoke_map_locked(device);
+    }
     kernel_spin_unlock_irqrestore(&device_lock,flags);
+    if (view) device_put(view);
     if(device)devtmpfs_notify();
     return device ? 0 : -ENOENT;
 }
@@ -214,10 +289,10 @@ EXPORT_SYMBOL(disconnect_block_device);
  */
 static int device_get_locked(struct block_device *device,struct block_device_ref *out)
 {
-    if(!device->active)return -ENODEV;
+    if(!device_active_locked(device))return -ENODEV;
     if(device->references==UINT64_MAX || device->users==UINT64_MAX)return -EOVERFLOW;
     if(!try_module_get(device->registration->owner))return -ENODEV;
-    ++device->references;++device->users;out->device=device;return 0;
+    ++device->references;++device->users;*out=(struct block_device_ref){.device=device};return 0;
 }
 
 /** @brief Resolve dev_t without callbacks and retain its complete code identity.
@@ -259,14 +334,28 @@ int block_device_next(uint64_t *cursor,struct block_device_ref *out)
 void block_device_put(struct block_device_ref *reference)
 {
     if(!reference || !reference->device)return;
-    struct block_device *device=reference->device;reference->device=NULL;
+    struct block_device *device=reference->device;
+    uint64_t lease = reference->map_lease;
+    *reference=(struct block_device_ref){0};
     struct module *owner=device->registration->owner;
     uint64_t flags;kernel_spin_lock_irqsave(&device_lock,&flags);--device->users;
+    struct block_device *retire = NULL;
+    struct block_device *view = device->mapped;
+    if (lease && view && view->registration->info.device == lease) {
+        view->autoclear = true;
+        if (!view->users) retire = view;
+    }
+    if (device->autoclear && device->linked && !device->users) retire = device;
+    if (retire) device_unlink_locked(retire);
     kernel_spin_unlock_irqrestore(&device_lock,flags);
+    if (retire) {
+        device_put(retire);
+        devtmpfs_notify();
+    }
     device_put(device);module_put(owner);
 }
 
-/** @brief Copy immutable geometry while a caller-owned external token stays held.
+/** @brief Copy block geometry and current read-only policy through a held token.
  * @param reference Borrowed stable nonempty token.
  * @param out Required writable scalar snapshot, no reference transferred.
  * @return Zero or -EINVAL; no lock, allocation, I/O or provider callback.
@@ -274,7 +363,10 @@ void block_device_put(struct block_device_ref *reference)
 int block_device_info(const struct block_device_ref *reference,struct block_device_info *out)
 {
     if(!reference || !reference->device || !out)return -EINVAL;
-    *out=reference->device->registration->info;return 0;
+    *out=reference->device->registration->info;
+    if (__atomic_load_n(&reference->device->mapped, __ATOMIC_RELAXED))
+        out->flags |= BLOCK_DEVICE_READ_ONLY;
+    return 0;
 }
 
 /** @brief Return the registration identity retained by an open device token.
@@ -292,7 +384,7 @@ uint64_t block_device_lookup_generation(const struct block_device_ref *reference
 {
     if(!reference || !reference->device)return 0;
     uint64_t flags;kernel_spin_lock_irqsave(&device_lock,&flags);
-    uint64_t generation=reference->device->active ? reference->device->lookup_generation : 0;
+    uint64_t generation=device_active_locked(reference->device) ? reference->device->lookup_generation : 0;
     kernel_spin_unlock_irqrestore(&device_lock,flags);return generation;
 }
 EXPORT_SYMBOL(block_device_lookup_generation);
@@ -310,14 +402,14 @@ static int device_transfer(const struct block_device_ref *reference,uint64_t fir
 {
     if(!reference || !reference->device || !buffer)return -EINVAL;
     uint64_t flags;kernel_spin_lock_irqsave(&device_lock,&flags);
-    bool active=reference->device->active;
+    bool active=device_active_locked(reference->device);
     kernel_spin_unlock_irqrestore(&device_lock,flags);
     if(!active)return -ENODEV;
     const struct block_device_registration *registration=reference->device->registration;
     const struct block_device_info *info=&registration->info;
     if(!count || count>info->max_blocks || first>=info->blocks || count>info->blocks-first ||
        (uint64_t)count*info->block_size>SIZE_MAX)return -EINVAL;
-    if(write && (info->flags&BLOCK_DEVICE_READ_ONLY))return -EROFS;
+    if (write && (info->flags & BLOCK_DEVICE_READ_ONLY)) return -EROFS;
     if(!module_execution_get(registration->owner))return -ENODEV;
     struct block_device *device = reference->device;
     uint32_t pid = sched_current_pid();
@@ -325,6 +417,13 @@ static int device_transfer(const struct block_device_ref *reference,uint64_t fir
     struct block_io_request local = {
         .first = first, .count = count, .pid = pid, .write = write, .started = now};
     kernel_spin_lock_irqsave(&device_lock, &flags);
+    int admission = !device_active_locked(device) ? -ENODEV :
+        write && device->mapped ? -EROFS : 0;
+    if (admission) {
+        kernel_spin_unlock_irqrestore(&device_lock, flags);
+        module_execution_put(registration->owner);
+        return admission;
+    }
     /* Advance before transport entry, including partial/error/retry writes.
      * Direct .ko users of block_device_write cannot bypass name invalidation. */
     if(write && !++device->lookup_generation)++device->lookup_generation;
@@ -442,7 +541,7 @@ int block_device_flush(const struct block_device_ref *reference)
 {
     if(!reference || !reference->device)return -EINVAL;
     uint64_t flags;kernel_spin_lock_irqsave(&device_lock,&flags);
-    bool active=reference->device->active;
+    bool active=device_active_locked(reference->device);
     kernel_spin_unlock_irqrestore(&device_lock,flags);
     if(!active)return -ENODEV;
     const struct block_device_registration *registration=reference->device->registration;

@@ -14,6 +14,8 @@ uint32_t smp_current_cpu(void) { return 0; }
 uint32_t smp_cpu_count(void) { return 1; }
 bool smp_cpu_online(uint32_t cpu) { return cpu == 0; }
 uint64_t time_ticks(void) { return scheduler_ticks; }
+uint64_t time_uptime_us(void)
+{ return scheduler_ticks * (1000000 / RELIEFNT_TICK_HZ); }
 int time_clock_get(int32_t clock, struct linux_timespec *out)
 {
     (void)clock;
@@ -31,6 +33,8 @@ int user_copy_to_task(struct task *task, uint64_t address, const void *source, u
 bool user_range_ok(uint64_t address, uint64_t size)
 { return address >= 4096 && address + size >= address; }
 bool user_range_writable(uint64_t address, uint64_t size) { return user_range_ok(address, size); }
+/** @brief Job-control boundary for a fixture with no native storage. */
+void storage_pause_task_io(uint32_t pid) { assert(pid); }
 int kernel_signal_queue_task(struct task *task, int sig)
 { assert(task && sig); ++direct_calls; return 0; }
 int kernel_signal_queue_task_info(struct task *task, int sig, const struct linux_siginfo *info)
@@ -202,6 +206,8 @@ int main(void)
     members[0].running_cpu = SCHED_CPU_NONE;
     members[0].parent_pid = 12;
     members[0].parent_exit_signal = 17;
+    members[0].exit_code = 37;
+    members[0].uid = 1002;
     members[1].state = TASK_READY;
     members[1].running_cpu = SCHED_CPU_NONE;
     members[2].tgid = 12;
@@ -220,7 +226,10 @@ int main(void)
     sched_notify_parent_exit(&members[1]);
     assert(members[0].parent_exit_notified && members[2].process_pending_signals == (1ULL << 16));
     assert(members[2].state == TASK_READY);
-    members[2].process_pending_signals = 0;
+    struct linux_siginfo child_exit;
+    assert(kernel_signal_dequeue(&members[2], 1ULL << 16, &child_exit) == 17);
+    assert(child_exit.code == 1 && child_exit.fields.child.pid == 10 &&
+           child_exit.fields.child.uid == 1002 && child_exit.fields.child.status == 37);
     sched_notify_parent_exit(&members[1]);
     assert(!members[2].process_pending_signals);
     /* Linux validates the native sigset width before accessing user memory. */
@@ -284,8 +293,11 @@ int main(void)
     sched_signal_job_control(members[1].tgid, 18);
     assert(members[1].state == TASK_BLOCKED && members[1].vfork_child);
     members[1].signal_actions[10].handler = 0x410000;
-    members[1].timers[0] = (struct task_posix_timer){.used = 1,
-        .expiry_tick = scheduler_ticks, .notify = 4, .signo = 10, .target_pid = 11};
+    int32_t timer_id;
+    assert(!sched_timer_create(&members[1], LINUX_CLOCK_MONOTONIC, 4, 10, 11, 0, &timer_id));
+    struct linux_itimerspec alarm = {.it_value.tv_nsec = 1};
+    assert(!sched_timer_settime(&members[1], timer_id, LINUX_TIMER_ABSTIME, &alarm, NULL));
+    ++scheduler_ticks;
     sched_posix_timer_expire();
     assert(members[1].state == TASK_BLOCKED && members[1].vfork_child);
     assert(members[1].pending_signals & (1ULL << 9));
@@ -293,6 +305,8 @@ int main(void)
     assert(members[1].state == TASK_BLOCKED);
     vfork_child_done_locked(&members[2]);
     assert(members[1].state == TASK_READY && !members[1].vfork_child);
+    assert(!sched_timer_delete(&members[1], timer_id));
+    sched_task_identity_detach(&members[1]);
     kernel_signal_flush(&members[1], false, UINT64_MAX);
     kernel_signal_flush(&members[1], true, UINT64_MAX);
     check_group_signal_namespaces();

@@ -15,19 +15,21 @@ and preserve any data before using it.  Check ``/proc/swaps`` after activation;
 ReliefOS new installations may separately opt in to creating a swap file;
 that installer option defaults to off.
 
-Under memory pressure the reclaim path can swap eligible exclusive private
-anonymous pages, including private COW copies.  Shared anonymous, SysV,
-shared-file, device, locked, pinned, and cache-owned pages are not candidates.
-Clean, proven reloadable file-cache pages may instead be discarded; there is
-no general dirty shared-file writeback or swap of arbitrary shared backing.
-When reclaim cannot make sufficient progress, OOM selection can publish a kill
-signal to an eligible user address space; that publication does not itself
-prove that all of its resources have already retired or that every allocation
-will succeed.  These are implementation boundaries, not Linux/POSIX coverage
-or a guarantee of a particular victim or response time.
+Under memory pressure, reclaim can swap eligible exclusive private anonymous
+pages, including private COW copies. It also swaps eligible tmpfs, memfd,
+shared anonymous, and SysV shared memory pages. Each shared page has one
+backing slot across its mappings. Reads, writes, and faults recover the same
+bytes. ``swapoff`` restores shared pages with no active mappings. Device,
+locked, and pinned pages stay resident. SysV ``SHM_INFO`` reports resident
+and swapped pages separately.
+
+Clean, reloadable disk-file cache pages can be discarded, and dirty pages
+become eligible after writeback. If reclaim cannot free enough memory, OOM
+selection can signal an eligible process and wait for its resources to retire.
 
 The kernel accepts the Linux version 1 swap header on a regular native ext
-file or an unmounted block partition/disk backed by an audited AHCI SATA disk.
+file or an unmounted block partition/disk backed by an audited AHCI SATA,
+NVMe or VirtIO-Block device.
 The header must fit the backing, its bad-page entries must be distinct and in
 range, and every file block through the declared last page must be allocated.
 Holes and unsupported inode encodings are rejected.  Allocated unwritten ext
@@ -44,8 +46,8 @@ one made before activation, is allowed.
 Writes and truncation of the active inode are rejected, as are fallocate,
 rename, unlink, and hard-link mutations.  Existing shared file mappings,
 cached file pages, or already admitted writes cause activation to fail with
-``EBUSY``; this conservative restriction avoids relying on unavailable
-shared-file writeback.  New shared mappings, including read-only and
+``EBUSY`` to keep the file cache and swap-slot I/O from sharing the backing.
+New shared mappings, including read-only and
 ``PROT_NONE``, are rejected with ``ETXTBSY`` while active; private mappings
 remain allowed.  A writable upgrade of an existing shared mapping is also
 rejected.  A read-only remount is refused while a swap file on the
@@ -55,9 +57,9 @@ files continue.  Raw swap backing similarly excludes overlapping raw writes,
 mounts and partition-table changes; raw reads are not excluded.  Existing open
 file descriptions do not bypass these checks.
 
-Only AHCI SATA currently advertises the required bounded synchronous storage
-contract.  NVMe, USB, memory block providers and other unreviewed devices do
-not advertise it and are not supported for swap activation.  A storage
+AHCI SATA, NVMe and VirtIO-Block advertise the required bounded synchronous
+storage contract. USB, memory block providers and other unreviewed devices do
+not advertise it and are not supported for swap activation. A storage
 operation already owned by another task is not stolen or retried indefinitely;
 activation or slot I/O can return ``EBUSY``.  Fixed-block slot I/O allocates no
 memory and does not enter filesystem allocation or journaling.  It uses the
@@ -99,12 +101,10 @@ area's still-used slots; the area row retains its original usable capacity.
 
 ``/proc/meminfo`` reports RAM and cache in KiB, and ``sysinfo`` uses the same
 snapshot with ``mem_unit`` 1024.  Available RAM excludes swap, the emergency
-reserve and cache pages that are not proven reclaimable.  Dirty counts only
-confirmed writes to resident shared file-cache pages; a writable mapping alone
-is unknown, not proof of a write.  Hardware dirty observations are sampled
-from live mappings and retained when mappings disappear; there is no general
-file-cache writeback protocol.  ``SwapCached`` is zero because the kernel has
-no swap cache.
+reserve and cache pages that are not proven reclaimable.  Dirty counts resident
+file-cache pages with a tracked write fault or a recorded write. The count
+retains these pages after unmapping and drops them after successful writeback or
+cache retirement. ``SwapCached`` is zero because the kernel has no swap cache.
 
 ``/proc/vmstat`` counts actual logical user faults, completed swap transfers,
 direct/background candidate scans and released frames, and committed OOM kill

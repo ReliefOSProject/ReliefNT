@@ -33,9 +33,18 @@ if [ -z "$extmod" ]; then
         mkdir -p "$squashfs_licenses"
         cp "$src/third_party/zlib/LICENSE" "$squashfs_licenses/zlib.txt"
         cp "$codecs/xz/COPYING" "$squashfs_licenses/xz-embedded.txt"
-        cp "$codecs/zstd/LICENSE" "$squashfs_licenses/zstandard.txt"
+        cp "$src/lib/decompress/zstd/LICENSE" "$squashfs_licenses/zstandard.txt"
         cp "$codecs/lz4/LICENSE" "$squashfs_licenses/lz4.txt"
         cp "$codecs/lzokay.LICENSE" "$squashfs_licenses/lzokay.txt"
+    else
+        if grep -qx 'CONFIG_RD_ZSTD=y' "$out/.config"; then
+            mkdir -p "$work/lib/modules/$release/LICENSES/initramfs"
+            cp "$src/lib/decompress/zstd/LICENSE" "$work/lib/modules/$release/LICENSES/initramfs/zstandard.txt"
+        fi
+        if grep -qx 'CONFIG_RD_GZIP=y' "$out/.config"; then
+            mkdir -p "$work/lib/modules/$release/LICENSES/initramfs"
+            cp "$src/third_party/zlib/LICENSE" "$work/lib/modules/$release/LICENSES/initramfs/zlib.txt"
+        fi
     fi
     # Original modinst omits this file when MODULES=n. The all-builtin bundle
     # still needs an explicit empty module set; no imported rule is changed.

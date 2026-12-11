@@ -20,6 +20,7 @@ static char saved_name[250];
 static uint64_t current_tick = 100;
 static struct linux_timespec clock_now;
 static int32_t last_clock;
+static uint64_t clock_sequence;
 struct task *sched_current_task(void) { return &current; }
 struct task_file *task_file_for_fd(struct task *task,int fd)
 { assert(task==&current); return fd==3 ? &file : NULL; }
@@ -27,7 +28,23 @@ struct task_file *task_file_for_io(struct task *task,int fd)
 { return task->syscall_file && task->syscall_fd==fd ? task->syscall_file : task_file_for_fd(task,fd); }
 uint64_t time_ticks(void) { return current_tick; }
 int time_clock_get(int32_t clock,struct linux_timespec *value)
-{ last_clock=clock; *value=clock_now; return 0; }
+{
+    last_clock = clock;
+    *value = clock_now;
+    if (!value->tv_sec && !value->tv_nsec) {
+        value->tv_sec = current_tick / RELIEFNT_TICK_HZ;
+        value->tv_nsec = current_tick % RELIEFNT_TICK_HZ * 10000000;
+    }
+    return 0;
+}
+uint64_t time_realtime_snapshot(struct linux_timespec *value)
+{
+    time_clock_get(LINUX_CLOCK_REALTIME, value);
+    return clock_sequence;
+}
+void kernel_poll_readiness_notify(void) { }
+struct task_pty_fd *task_pty_for_io(struct task *task, int fd)
+{ assert(task == &current); (void)fd; return NULL; }
 int swap_prepare_user_range(struct task *task,uint64_t address,uint64_t length,bool writing)
 {
     (void)writing; assert(task==&current && length<=250); ++prepares;
@@ -64,26 +81,26 @@ void task_discard_file_fd(struct task *task,int fd) { (void)task;(void)fd;assert
 int main(void)
 {
     current.kind=TASK_KIND_USER;
-    timer=(struct task_timerfd){.expiry_tick=150,.interval_ticks=10};
+    timer=(struct task_timerfd){.expiry_ns=1500000000ULL,.interval_ns=100000000ULL};
     file.flags=TASK_FILE_FLAG_TIMERFD;file.aux=(uintptr_t)&timer;
     struct linux_itimerspec input={.it_value={.tv_sec=2}},output={0};
     swapped=(uintptr_t)&input;contended=true;
     assert(syscall_timerfd_settime(3,0,(uintptr_t)&input,0)==KERNEL_SYSCALL_SWAP_CONTENDED);
-    assert(timer.expiry_tick==150 && swapped);
+    assert(timer.expiry_ns==1500000000ULL && swapped);
     contended=false;swapped=(uintptr_t)&output;contended=true;
     assert(syscall_timerfd_settime(3,0,(uintptr_t)&input,(uintptr_t)&output)==KERNEL_SYSCALL_SWAP_CONTENDED);
-    assert(timer.expiry_tick==150 && swapped);
+    assert(timer.expiry_ns==1500000000ULL && swapped);
     contended=false;
     assert(!syscall_timerfd_settime(3,0,(uintptr_t)&input,(uintptr_t)&output));
-    assert(timer.expiry_tick==300 && !swapped && prepares);
-    timer.expiry_tick=150;
+    assert(timer.expiry_ns==3000000000ULL && !swapped && prepares);
+    timer.expiry_ns=1500000000ULL;
     assert(syscall_timerfd_settime(3,0,(uintptr_t)&input,1)==-RELIEFOS_EFAULT);
-    assert(timer.expiry_tick==300); /* Preserve existing late invalid-output behavior. */
-    swapped=(uintptr_t)&output;contended=true;timer.expiry_tick=90;
+    assert(timer.expiry_ns==3000000000ULL); /* Preserve existing late invalid-output behavior. */
+    swapped=(uintptr_t)&output;contended=true;timer.expiry_ns=900000000ULL;
     assert(syscall_timerfd_gettime(3,(uintptr_t)&output)==KERNEL_SYSCALL_SWAP_CONTENDED);
-    assert(timer.expiry_tick==90);
+    assert(timer.expiry_ns==900000000ULL);
     contended=false;assert(!syscall_timerfd_gettime(3,(uintptr_t)&output));
-    assert(!timer.expiry_tick && timer.expirations==1);
+    assert(!timer.expiry_ns && timer.expirations==1);
     char name[250]="swap-ready";swapped=(uintptr_t)name;contended=true;
     assert(syscall_memfd_create((uintptr_t)name,0)==KERNEL_SYSCALL_SWAP_CONTENDED);
     assert(!allocations && swapped);

@@ -14,7 +14,7 @@ struct linux_kernel_sigevent {
     int32_t signo;
     int32_t notify;
     int32_t notify_thread_id;
-    int32_t reserved;
+    uint8_t padding[44];
 };
 
 /** @brief Prepare a bounded time/signal operand at the outer syscall gate.
@@ -32,6 +32,12 @@ static int time_prepare_user(struct task *task, uint64_t address, uint64_t size,
     return ret < 0 && !late ? -LINUX_EFAULT : 0;
 }
 
+/** @brief Copy and apply a native process interval timer request.
+ * @param setting True for setitimer. @param which Linux ITIMER selector.
+ * @param value User input for setitimer or output for getitimer.
+ * @param old_value Optional user output for setitimer.
+ * @return Zero, a negative errno, or the prefault retry marker.
+ */
 int64_t syscall_itimer(bool setting, int32_t which, uint64_t value, uint64_t old_value)
 {
     struct linux_itimerval requested = {0}, old;
@@ -45,7 +51,6 @@ int64_t syscall_itimer(bool setting, int32_t which, uint64_t value, uint64_t old
             (uint64_t)requested.it_interval.tv_usec >= 1000000) return -LINUX_EINVAL;
     }
     if (which < LINUX_ITIMER_REAL || which > LINUX_ITIMER_PROF) return -LINUX_EINVAL;
-    if (which != LINUX_ITIMER_REAL) return -LINUX_ENOSYS;
     struct task *task = sched_current_task();
     if (!task) return -LINUX_ESRCH;
     uint64_t output = setting ? old_value : value;
@@ -53,7 +58,8 @@ int64_t syscall_itimer(bool setting, int32_t which, uint64_t value, uint64_t old
         int prep=time_prepare_user(task,output,sizeof(old),true,true);
         if(prep)return prep;
     }
-    sched_itimer_task(task, setting ? &requested : NULL, &old);
+    if (which == LINUX_ITIMER_REAL) sched_itimer_task(task, setting ? &requested : NULL, &old);
+    else sched_cpu_itimer_task(task, which, setting ? &requested : NULL, &old);
     /* Linux commits setitimer before attempting the optional old-value copy. */
     if (!setting || output) {
         if (!user_range_writable(output, sizeof(old))) return -LINUX_EFAULT;
@@ -62,25 +68,12 @@ int64_t syscall_itimer(bool setting, int32_t which, uint64_t value, uint64_t old
     return 0;
 }
 
-static uint64_t timespec_ticks(struct linux_timespec value)
-{
-    const uint64_t maximum_ns = INT64_MAX;
-    uint64_t ns;
-    if ((uint64_t)value.tv_sec > maximum_ns / 1000000000ULL)
-        ns = maximum_ns;
-    else {
-        ns = (uint64_t)value.tv_sec * 1000000000ULL;
-        ns = maximum_ns - ns < (uint64_t)value.tv_nsec ? maximum_ns : ns + value.tv_nsec;
-    }
-    const uint64_t tick_ns = 1000000000ULL / RELIEFNT_TICK_HZ;
-    return ns / tick_ns + (ns % tick_ns != 0);
-}
-
-/** @brief Sleep against one retained clock domain, parking on raw scheduler ticks.
+/** @brief Sleep until a retained nanosecond deadline in the selected clock.
  * @param clock Linux clock ID. @param flags Zero or TIMER_ABSTIME.
  * @param request Borrowed user timespec. @param remaining Optional user remainder.
  * @return Zero, errno, or the blocked-syscall marker. Task context; no locks held.
- * Retains a validated deadline across syscall restarts and NTP clock discipline.
+ * Raw scheduler ticks determine when to check again. Only the selected clock
+ * can complete the sleep. Relative realtime sleeps follow monotonic time.
  */
 int64_t syscall_nanosleep(int32_t clock, uint32_t flags, uint64_t request, uint64_t remaining)
 {
@@ -91,37 +84,62 @@ int64_t syscall_nanosleep(int32_t clock, uint32_t flags, uint64_t request, uint6
     if (clock != LINUX_CLOCK_REALTIME && clock != LINUX_CLOCK_MONOTONIC &&
         clock != LINUX_CLOCK_BOOTTIME) return -LINUX_EINVAL;
     if (flags & ~LINUX_TIMER_ABSTIME) return -LINUX_EINVAL;
-    int32_t selected_clock = task->nanosleep_deadline ? task->nanosleep_clock :
-        flags & LINUX_TIMER_ABSTIME ? clock : LINUX_CLOCK_MONOTONIC;
+    bool absolute = flags & LINUX_TIMER_ABSTIME;
+    int32_t selected_clock = task->nanosleep_clock;
+    uint64_t deadline = task->nanosleep_deadline_ns;
+    uint64_t requested_ns = 0;
+    if (!deadline) {
+        struct linux_timespec value;
+        int prep = time_prepare_user(task, request, sizeof(value), false, false);
+        if (prep) return prep;
+        if (!user_range_ok(request, sizeof(value))) return -LINUX_EFAULT;
+        __builtin_memcpy(&value, (const void *)(uintptr_t)request, sizeof(value));
+        if (value.tv_sec < 0 || (uint64_t)value.tv_nsec >= RELIEFNT_NSEC_PER_SEC)
+            return -LINUX_EINVAL;
+        requested_ns = time_timespec_ns(value.tv_sec, value.tv_nsec);
+        if (!requested_ns) return 0;
+        selected_clock = !absolute && clock == LINUX_CLOCK_REALTIME ?
+            LINUX_CLOCK_MONOTONIC : clock;
+    }
+
     struct linux_timespec clock_value;
     int ret = time_clock_get(selected_clock, &clock_value);
-    if (ret < 0) { task->nanosleep_deadline = task->nanosleep_remaining = 0; return ret; }
-    uint64_t now = timespec_ticks(clock_value);
-    if (!task->nanosleep_deadline) {
-        int prep=time_prepare_user(task,request,sizeof(struct linux_timespec),false,false);
-        if(prep)return prep;
-        if (!user_range_ok(request, sizeof(struct linux_timespec))) return -LINUX_EFAULT;
-        struct linux_timespec value = *(const struct linux_timespec *)(uintptr_t)request;
-        if (value.tv_sec < 0 || value.tv_nsec < 0 || value.tv_nsec >= 1000000000) return -LINUX_EINVAL;
-        uint64_t duration = timespec_ticks(value);
-        if (!duration) return 0;
-        task->nanosleep_clock = selected_clock;
-        task->nanosleep_deadline = flags & LINUX_TIMER_ABSTIME ? duration : now + duration;
-        task->nanosleep_remaining = flags & LINUX_TIMER_ABSTIME ? 0 : remaining;
+    if (ret < 0) {
+        task->nanosleep_deadline_ns = task->nanosleep_remaining = 0;
+        return ret;
     }
-    if (now >= task->nanosleep_deadline) {
-        task->nanosleep_deadline = task->nanosleep_remaining = 0;
+    uint64_t now = time_timespec_ns(clock_value.tv_sec, clock_value.tv_nsec);
+    if (!deadline) {
+        deadline = absolute ? requested_ns : now + requested_ns;
+        if (deadline > INT64_MAX) deadline = INT64_MAX;
+        task->nanosleep_clock = selected_clock;
+        task->nanosleep_deadline_ns = deadline;
+        task->nanosleep_remaining = absolute ? 0 : remaining;
+    }
+    if (now >= deadline) {
+        task->nanosleep_deadline_ns = task->nanosleep_remaining = 0;
         return 0;
     }
-    if (!(sched_task_pending(task) & ~task->blocked_signals))
-        sched_sleep_current_until(time_ticks() + task->nanosleep_deadline - now);
+    if (!(sched_task_pending(task) & ~task->blocked_signals)) {
+        const uint64_t tick_ns = RELIEFNT_NSEC_PER_SEC / RELIEFNT_TICK_HZ;
+        uint64_t left = deadline - now;
+        uint64_t delay = left / tick_ns + (left % tick_ns != 0);
+        /* Reevaluate an absolute realtime sleep after a clock step. */
+        if (selected_clock == LINUX_CLOCK_REALTIME) delay = 1;
+        sched_sleep_current_until(time_ticks() + delay);
+    }
     return KERNEL_SYSCALL_BLOCKED;
 }
 
+/** @brief Import a native sigevent and publish one process-local timer ID.
+ * @param clockid Linux clock selector. @param sevp Optional 64-byte native sigevent.
+ * @param timerid User pointer to the resulting signed 32-bit ID.
+ * @return Zero, a negative errno, or the prefault retry marker.
+ */
 int64_t syscall_timer_create(uint64_t clockid, uint64_t sevp, uint64_t timerid)
 {
     struct task *task = sched_current_task();
-    struct linux_kernel_sigevent event = {.signo = 14, .notify = 0};
+    struct linux_kernel_sigevent event = {.signo = 14, .notify = -1};
     int32_t id;
     int prep=time_prepare_user(task,timerid,sizeof(id),true,false);
     if(prep)return prep;
@@ -131,12 +149,9 @@ int64_t syscall_timer_create(uint64_t clockid, uint64_t sevp, uint64_t timerid)
         if(prep)return prep;
         if (!user_range_ok(sevp, sizeof(event))) return -LINUX_EFAULT;
         event = *(const struct linux_kernel_sigevent *)(uintptr_t)sevp;
+        if (event.notify < 0) return -LINUX_EINVAL;
     }
     if (event.notify == 1) event.signo = 0;
-    if (event.notify != 0 && event.notify != 1 && event.notify != 4)
-        return -LINUX_EINVAL;
-    if (event.notify != 1 && (event.signo <= 0 || event.signo >= LINUX_NSIG))
-        return -LINUX_EINVAL;
     int ret = sched_timer_create(task, (int32_t)clockid, event.notify,
                                  event.signo, event.notify_thread_id,
                                  event.value, &id);

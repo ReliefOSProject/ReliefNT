@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+#include <linux/time.h>
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,6 +29,14 @@ void page_cache_invalidate_node(const struct storage_node *node){assert(node->fl
 void page_cache_forget_node(const struct storage_node *node){assert(node->flags&STORAGE_NODE_FLAG_TMPFS);}
 void sched_truncate_file_mappings(const struct storage_node *node,uint64_t length){(void)length;assert(node);}
 int time_wall_clock(struct reliefos_time_info *out){*out=(struct reliefos_time_info){.unix_seconds=5000};return 0;}
+
+int time_clock_get(int32_t clock,struct linux_timespec *out)
+{
+    struct reliefos_time_info wall;
+    if (clock != LINUX_CLOCK_REALTIME || time_wall_clock(&wall)) return -22;
+    *out=(struct linux_timespec){(int64_t)wall.unix_seconds,0};
+    return 0;
+}
 bool try_module_get(struct module *owner){assert(!owner);return true;}
 void module_put(struct module *owner){assert(!owner);}
 
@@ -97,9 +106,53 @@ static void inspect(struct tmpfs_super *fs)
     char link[16];uint32_t length;assert(!tmpfs_readlink(fs,n.first_cluster,link,sizeof(link),&length));
     assert(length==4 && !memcmp(link,"/usr",4));
 }
+static unsigned char *read_all(const char *path, size_t *length)
+{
+    FILE *input = fopen(path, "rb");
+    assert(input && !fseek(input, 0, SEEK_END));
+    long size = ftell(input);
+    assert(size > 0 && !fseek(input, 0, SEEK_SET));
+    unsigned char *bytes = malloc(size);
+    assert(bytes && fread(bytes, 1, size, input) == (size_t)size);
+    assert(!fclose(input));
+    *length = size;
+    return bytes;
+}
+
+static void inspect_compressed(char **paths)
+{
+    size_t expected_size;
+    unsigned char *expected = read_all(paths[0], &expected_size);
+    for (unsigned i = 1; i <= 8; ++i) {
+        size_t size;
+        unsigned char *bytes = read_all(paths[i], &size);
+        struct tmpfs_super *fs = NULL;
+        int rc = initramfs_unpack(bytes, size, 3, &fs);
+        free(bytes);
+        if (i > 4) {
+            assert(rc < 0 && !fs);
+        } else {
+            assert(!rc && fs);
+            struct storage_node node = lookup(fs, "/large");
+            assert(node.size == expected_size);
+            for (uint32_t offset = 0; offset < expected_size;) {
+                unsigned char chunk[2000];
+                uint32_t got = 0;
+                assert(!tmpfs_read(fs, node.first_cluster, offset, chunk, sizeof(chunk), &got));
+                assert(got && got <= expected_size - offset && !memcmp(chunk, expected + offset, got));
+                offset += got;
+            }
+            if (i == 3) read_file(fs, "/hard", "native archive\n");
+            tmpfs_destroy(fs);
+        }
+        assert(!allocations && !pages);
+    }
+    free(expected);
+}
+
 int main(int argc,char **argv)
 {
-    assert(argc==2);manual_archive();struct tmpfs_super *fs=NULL;
+    assert(argc==11);manual_archive();struct tmpfs_super *fs=NULL;
     assert(!initramfs_unpack(archive,used,0,&fs) && fs);inspect(fs);tmpfs_destroy(fs);assert(!allocations && !pages);
     /* Every allocator failure, including after publication inside the private
      * namespace, must leave no filesystem, path, hardlink hold or page alive. */
@@ -126,5 +179,7 @@ int main(int argc,char **argv)
     assert(!initramfs_unpack(archive,used,3,&fs));read_file(fs,"/usr/中文","native archive\n");read_file(fs,"/hard","native archive\n");
     assert(lookup(fs,"/usr/中文").first_cluster==lookup(fs,"/hard").first_cluster);
     tmpfs_destroy(fs);assert(!allocations && !pages);
+    inspect_compressed(argv + 2);
+    puts("PASS gzip/zstd frames, mixed members, large payloads and corruption rollback");
     puts("PASS private initramfs objects, real VFS symlinks/root clamp, data-last hardlinks, devices, timestamps, GNU cpio and all-allocation rollback");
 }

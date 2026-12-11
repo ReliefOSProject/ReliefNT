@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Construct real tmpfs roots through the production newc and VFS name walker."""
 from pathlib import Path
+import gzip
 import os
+import random
 import subprocess
 import tempfile
 import unittest
@@ -23,16 +25,38 @@ class Initramfs(unittest.TestCase):
                 subprocess.run(["cpio", "-o", "-H", "newc", "--null", "--quiet"], cwd=work,
                     input="usr\0bin\0usr/中文\0hard\0".encode(), stdout=output,
                     stderr=subprocess.PIPE, check=True)
+            (work / "large").write_bytes(b"0123456789abcdef" * 25001 + random.Random(5).randbytes(38000))
+            stream = subprocess.run(["cpio", "-o", "-H", "newc", "--quiet"],
+                cwd=work, input=b"large\n", stdout=subprocess.PIPE, check=True).stdout
+            gz = gzip.compress(stream, mtime=0)
+            zstd = subprocess.run(["zstd", "-q", "--check", "--no-content-size", "-c"],
+                input=stream, stdout=subprocess.PIPE, check=True).stdout
+            variants = (gz, zstd, archive.read_bytes() + gz + b"\0\0" + zstd,
+                        gzip.compress(stream, compresslevel=0, mtime=0))
+            archives = []
+            for i, variant in enumerate(variants):
+                path = work / f"variant-{i}"
+                path.write_bytes(variant)
+                archives.append(path)
+            invalid = []
+            for i, stream in enumerate((gz[:-3], gz[:-8] + bytes([gz[-8] ^ 1]) + gz[-7:],
+                                         zstd[:-1], zstd[:-1] + bytes([zstd[-1] ^ 1]))):
+                path = work / f"invalid-{i}"
+                path.write_bytes(stream)
+                invalid.append(path)
+
             binary = work / "unpack"
             subprocess.run(["clang", "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
                 "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
                 "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-Iinclude", "-Iinclude/uapi",
+                "-DCONFIG_RD_GZIP=1", "-DCONFIG_RD_ZSTD=1",
                 "tools/tests/initramfs_test.c", "fs/initramfs/archive.c", "fs/initramfs/unpack.c",
+                "fs/initramfs/decode.c", "lib/decompress/inflate.c", "lib/decompress/zstd/zstddeclib.c",
                 "fs/initramfs/view.c", "fs/initramfs/records.c", "fs/tmpfs/core.c", "mm/physical/proc.c",
                 "fs/vfs/mount_tree.c", "fs/vfs/lookup_cache.c", "fs/vfs/path.c", "fs/vfs/dentry.c",
                 "kernel/sched/user_namespace.c",
                 "-o", str(binary)], cwd=ROOT, check=True)
-            subprocess.run([str(binary), str(archive)], check=True, timeout=30)
+            subprocess.run([binary, archive, work / "large", *archives, *invalid], check=True, timeout=30)
 
 
 if __name__ == "__main__":

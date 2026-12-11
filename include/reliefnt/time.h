@@ -8,10 +8,24 @@
 #include <reliefnt/types.h>
 
 #define RELIEFNT_TICK_HZ 100ULL
+#define RELIEFNT_NSEC_PER_SEC 1000000000ULL
 
 struct reliefos_time_info;
 struct linux_timespec;
 struct linux_timex;
+
+/** @brief Convert a normalized time to Linux's nonnegative ktime range.
+ * @param seconds Integral seconds. @param nanoseconds Fractional nanoseconds.
+ * @return Nanoseconds clamped to 0..INT64_MAX.
+ */
+static inline uint64_t time_timespec_ns(int64_t seconds, int64_t nanoseconds)
+{
+    if (seconds < 0) return 0;
+    if ((uint64_t)seconds > INT64_MAX / RELIEFNT_NSEC_PER_SEC) return INT64_MAX;
+    uint64_t base = (uint64_t)seconds * RELIEFNT_NSEC_PER_SEC;
+    if ((uint64_t)nanoseconds > INT64_MAX - base) return INT64_MAX;
+    return base + (uint64_t)nanoseconds;
+}
 /** @brief Apply/query the actual clock discipline with privilege checked by the caller. */
 int time_adjust(struct linux_timex *value, bool privileged);
 /** @brief Read a supported wall, monotonic or current CPU clock atomically.
@@ -21,6 +35,11 @@ int time_adjust(struct linux_timex *value, bool privileged);
  * the IRQ-safe clock lock. No allocation, scheduling or hardware wait.
  */
 int time_clock_get(int32_t clock, struct linux_timespec *value);
+/** @brief Sample realtime and its discontinuous-change sequence under one lock.
+ * @param value Writable realtime timestamp.
+ * @return Sequence incremented on each discontinuous change to realtime.
+ */
+uint64_t time_realtime_snapshot(struct linux_timespec *value);
 /**
  * @brief Validate a supported Linux clock and copy its current resolution.
  * @param clock Linux clock selector.

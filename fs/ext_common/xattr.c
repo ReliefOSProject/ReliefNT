@@ -165,7 +165,8 @@ static int ax_write_inode(struct storage_volume *v,uint64_t ino,struct ax_contex
     ext4_put_le16(raw,c->in.mode);
     ext4_put_le32(raw+104,c->in.file_acl); ext4_put_le16(raw+118,c->in.file_acl>>32);
     ext4_put_le32(raw+28,blocks); ext4_put_le16(raw+116,blocks>>32);
-    struct reliefos_time_info now; if (!time_wall_clock(&now)) ext4_put_le32(raw+12,now.unix_seconds);
+    storage_ext4_touch_inode(&c->in,false);
+    storage_ext4_encode_time(raw+12,c->in.extra_isize>=8 ? raw+EXT4_CTIME_EXTRA_OFFSET : NULL,&c->in.ctime);
     int ret=storage_ext4_update_inode_checksum(raw,size,ino,c->in.generation,&v->ext4.super_view); if (ret<0) return ret;
     uint8_t *data; ret=storage_ext4_cache_get(v,c->table,&data,true); if (ret<0) return ret;
     storage_memcpy(data+c->offset,raw,first); ret=storage_ext4_cache_mark_dirty(v,c->table); if (ret<0) return ret;

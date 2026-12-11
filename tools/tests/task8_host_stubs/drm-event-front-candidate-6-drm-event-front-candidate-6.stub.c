@@ -92,8 +92,8 @@ __attribute__((noreturn)) void task_socket_vector(void) { __builtin_trap(); }
 __attribute__((noreturn)) void task_socket_vector_user(void) { __builtin_trap(); }
 /** @brief Trap if the fixture reaches unmodeled task_socket_write. */
 __attribute__((noreturn)) void task_socket_write(void) { __builtin_trap(); }
-/** @brief Trap if the fixture reaches unmodeled task_timerfd_update. */
-__attribute__((noreturn)) void task_timerfd_update(void) { __builtin_trap(); }
+/** @brief Trap if the fixture reaches unmodeled task_timerfd_take. */
+__attribute__((noreturn)) void task_timerfd_take(void) { __builtin_trap(); }
 /** @brief Trap if the fixture reaches unmodeled vfs_path_get. */
 __attribute__((noreturn)) void vfs_path_get(void) { __builtin_trap(); }
 /** @brief Trap if the fixture reaches unmodeled vfs_path_node. */

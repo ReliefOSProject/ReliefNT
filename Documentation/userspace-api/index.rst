@@ -14,5 +14,7 @@
    inotify
    ipv6
    pidfd
+   pid-namespaces
    procfs
+   ptrace
    seccomp

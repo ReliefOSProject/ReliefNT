@@ -29,7 +29,7 @@ uint64_t time_uptime_us(void)
 static int has_key_state(uint16_t code)
 {
     uint8_t state[(KEY_CNT + 7U) / 8U];
-    input_evdev_key_state(state, sizeof(state));
+    input_evdev_key_state(STORAGE_DEV_KIND_MOUSE, state, sizeof(state));
     return (state[code / 8U] >> (code % 8U)) & 1U;
 }
 
@@ -46,7 +46,7 @@ static void test_overflow_reports_loss_to_idle_mouse_reader(void)
     input_push_mouse(10, 20, 0, 0, 1);
     assert(input_evdev_read(STORAGE_DEV_KIND_MOUSE, &mouse_cursor,
                             events, sizeof(events), 0) ==
-           4 * (int)sizeof(struct input_event));
+           2 * (int)sizeof(struct input_event));
     assert(has_key_state(BTN_LEFT));
 
     /* A release is published, then keyboard-only traffic evicts it. */
@@ -104,10 +104,10 @@ static void test_overflow_reports_loss_to_idle_mouse_reader(void)
     input_push_mouse(13, 20, 1, 0, 0);
     assert(input_evdev_available(STORAGE_DEV_KIND_MOUSE, mouse_cursor, 0));
     assert(input_evdev_read(STORAGE_DEV_KIND_MOUSE, &mouse_cursor, events,
-                            sizeof(events), 0) >=
-           4 * (int)sizeof(struct input_event));
+                            sizeof(events), 0) ==
+           2 * (int)sizeof(struct input_event));
     assert(events[0].type == EV_REL && events[0].code == REL_X);
-    assert(events[1].type == EV_ABS && events[1].code == ABS_X);
+    assert(events[1].type == EV_SYN && events[1].code == SYN_REPORT);
     assert(input_evdev_available(STORAGE_DEV_KIND_MOUSE,
                                  independent_mouse_cursor, 0));
 
@@ -124,8 +124,8 @@ static void test_subrecord_read_is_rejected_without_advancing(void)
     uint64_t cursor;
 
     input_init();
-    input_push_mouse(1, 2, 0, 0, 0);
-    cursor = input_evdev_cursor_now() - 4;
+    cursor = input_evdev_cursor_now();
+    input_push_mouse(1, 2, 1, 2, 0);
     uint64_t original_cursor = cursor;
     assert(input_evdev_read(STORAGE_DEV_KIND_MOUSE, &cursor, &event,
                             sizeof(event) - 1U, 0) == -22);
@@ -185,7 +185,7 @@ static void test_vt_and_grab_filters_survive_recovery(void)
     input_push_mouse(12, 20, 1, 0, 0);
     bytes = input_evdev_read_vt(STORAGE_DEV_KIND_MOUSE, &vt1_cursor, events,
                                 sizeof(events), 0, 1);
-    assert(bytes == 4 * (int)sizeof(struct input_event));
+    assert(bytes == 2 * (int)sizeof(struct input_event));
     assert(events[0].type == EV_REL && events[0].code == REL_X);
     assert(!input_evdev_available_vt(STORAGE_DEV_KIND_MOUSE, vt2_cursor,
                                      0, 2));
@@ -202,7 +202,7 @@ static void test_sequence_wrap_and_pending_report(void)
     uint64_t cursor;
 
     input_init();
-    evdev_next_sequence = INPUT_EVDEV_CURSOR_SEQUENCE_MASK - 2U;
+    evdev_next_sequence = INPUT_EVDEV_CURSOR_SEQUENCE_MASK;
     evdev_first_sequence = evdev_next_sequence;
     evdev_first_slot = 0;
     evdev_next_slot = 0;
@@ -213,7 +213,7 @@ static void test_sequence_wrap_and_pending_report(void)
     input_push_mouse(10, 20, 1, 0, 0);
     assert(input_evdev_read(STORAGE_DEV_KIND_MOUSE, &cursor, events,
                             sizeof(events), 0) ==
-           4 * (int)sizeof(struct input_event));
+           2 * (int)sizeof(struct input_event));
     assert(cursor == 2U);
     assert(events[0].type == EV_REL && events[0].code == REL_X);
 
@@ -244,7 +244,7 @@ static void test_sequence_wrap_and_pending_report(void)
     input_push_mouse(11, 20, 1, 0, 0);
     assert(input_evdev_read(STORAGE_DEV_KIND_MOUSE, &cursor, events,
                             sizeof(events), 0) ==
-           4 * (int)sizeof(struct input_event));
+           2 * (int)sizeof(struct input_event));
     assert(events[0].type == EV_REL && events[0].code == REL_X);
 }
 

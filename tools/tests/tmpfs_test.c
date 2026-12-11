@@ -1,3 +1,4 @@
+#include <linux/time.h>
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -71,6 +72,14 @@ int time_wall_clock(struct reliefos_time_info *out)
 {
     memset(out, 0, sizeof(*out));
     out->unix_seconds = 1234;
+    return 0;
+}
+
+int time_clock_get(int32_t clock,struct linux_timespec *out)
+{
+    struct reliefos_time_info wall;
+    if (clock != LINUX_CLOCK_REALTIME || time_wall_clock(&wall)) return -22;
+    *out=(struct linux_timespec){(int64_t)wall.unix_seconds,0};
     return 0;
 }
 static void retained_directory_mutations(void)

@@ -58,5 +58,5 @@ __attribute__((noreturn)) void task_shm_write(void) { __builtin_trap(); }
 __attribute__((noreturn)) void task_signalfd_read(void) { __builtin_trap(); }
 /** @brief Trap if the fixture reaches unmodeled task_signalfd_readv. */
 __attribute__((noreturn)) void task_signalfd_readv(void) { __builtin_trap(); }
-/** @brief Trap if the fixture reaches unmodeled task_timerfd_update. */
-__attribute__((noreturn)) void task_timerfd_update(void) { __builtin_trap(); }
+/** @brief Trap if the fixture reaches unmodeled task_timerfd_take. */
+__attribute__((noreturn)) void task_timerfd_take(void) { __builtin_trap(); }

@@ -48,7 +48,8 @@ static struct net_socket *net_socket_find(int32_t handle, uint32_t owner_pid,
  * @param owner_uid Value supplied by the caller.
  * @return The value or status produced by the operation.
  */
-static struct net_socket *net_socket_alloc(struct net_namespace *ns, uint32_t owner_pid, uint32_t owner_uid);
+static struct net_socket *net_socket_alloc(struct net_namespace *ns, uint32_t owner_pid,
+                                             uint32_t owner_uid, bool retain_net);
 
 /**
  * Net socket clamp timeout.
@@ -188,9 +189,29 @@ static void net_socket_clear(struct net_socket *socket)
         (void)kernel_wait_queue_wake_all(&socket->wait_read);
         kernel_free(socket->rx);
         kernel_free(socket->tx);
-        net_namespace_put(socket->net_ns);
+        if (socket->owns_net_ns) net_namespace_put(socket->net_ns);
+        else if (socket->net_ns) --socket->net_ns->tcp_orphans;
         kernel_free(socket);
     }
+}
+
+void net_tcp_namespace_exit(struct net_namespace *ns)
+{
+    struct net_socket *socket = net_sockets;
+    while (socket) {
+        struct net_socket *next = socket->registry_next;
+        if (socket->net_ns == ns) net_socket_clear(socket);
+        socket = next;
+    }
+}
+
+/** @brief Leave transport retirement to the creating namespace after close. */
+static void net_socket_orphan(struct net_socket *socket)
+{
+    if (!socket->owns_net_ns) return;
+    socket->owns_net_ns = false;
+    if (socket->net_ns) ++socket->net_ns->tcp_orphans;
+    net_namespace_put(socket->net_ns);
 }
 
 /**
@@ -202,6 +223,14 @@ void net_socket_touch(struct net_socket *socket)
     if (socket) {
         socket->changed_ms = net_now32();
     }
+}
+
+/** @brief Publish one TCP endpoint change to epoll and global poll waiters. */
+void net_socket_readiness_notify(struct net_socket *socket, uint32_t events)
+{
+    if (!socket || !socket->used) return;
+    kernel_poll_readiness_notify_source(KERNEL_POLL_SOURCE_TCP,
+                                        (uintptr_t)socket->handle, events);
 }
 
 /**
@@ -274,7 +303,7 @@ void net_socket_mark_closed(struct net_socket *socket, uint32_t status)
     net_socket_touch(socket);
     (void)kernel_wait_queue_wake_all(&socket->wait_write);
     (void)kernel_wait_queue_wake_all(&socket->wait_read);
-    kernel_poll_readiness_notify();
+    net_socket_readiness_notify(socket, POLLERR | POLLHUP);
 }
 
 /**
@@ -294,7 +323,8 @@ int net_socket_trace_tls(const struct net_socket *socket)
  * @param owner_uid User identifier used for connection visibility.
  * @return New registered socket, or null when memory allocation fails.
  */
-static struct net_socket *net_socket_alloc(struct net_namespace *ns, uint32_t owner_pid, uint32_t owner_uid)
+static struct net_socket *net_socket_alloc(struct net_namespace *ns, uint32_t owner_pid,
+                                             uint32_t owner_uid, bool retain_net)
 {
     struct net_socket *slot;
     int32_t handle;
@@ -319,7 +349,10 @@ static struct net_socket *net_socket_alloc(struct net_namespace *ns, uint32_t ow
         if (handle > 0 && !net_socket_find(handle, 0, 1)) break;
     }
     slot->handle = handle;
-    slot->net_ns = net_namespace_get(ns);
+    slot->net_ns = ns;
+    slot->owns_net_ns = retain_net;
+    if (retain_net) net_namespace_get(ns);
+    else if (ns) ++ns->tcp_orphans;
     slot->owner_pid = owner_pid;
     slot->owner_uid = owner_uid;
     slot->state = RELIEFOS_NET_TCP_CLOSED;
@@ -498,7 +531,7 @@ void net_socket_acknowledge(struct net_socket *socket, uint32_t ack)
         socket->tx_retries = 0;
         socket->tx_rto_ms = NET_TCP_INITIAL_RTO_MS;
         (void)kernel_wait_queue_wake_all(&socket->wait_write);
-        kernel_poll_readiness_notify();
+        net_socket_readiness_notify(socket, POLLOUT);
         net_socket_touch(socket);
         return;
     }
@@ -525,7 +558,7 @@ void net_socket_acknowledge(struct net_socket *socket, uint32_t ack)
         ? time_uptime_ms() + socket->tx_rto_ms : 0;
     if (!socket->tx_sent) socket->tx_persist_probe = false;
     (void)kernel_wait_queue_wake_all(&socket->wait_write);
-    kernel_poll_readiness_notify();
+    net_socket_readiness_notify(socket, POLLOUT);
     net_socket_touch(socket);
 }
 
@@ -658,7 +691,7 @@ static void net_socket_service(struct net_socket *socket)
         socket->state = RELIEFOS_NET_TCP_TIME_WAIT;
         socket->status = RELIEFOS_NET_STATUS_OK;
         net_socket_touch(socket);
-        kernel_poll_readiness_notify();
+        net_socket_readiness_notify(socket, POLLOUT);
         return;
     } else return;
 transmit: ;
@@ -703,6 +736,10 @@ bool net_tcp_service_sockets(void)
         struct net_socket *socket = net_tcp_work_head;
         uint32_t previous_seq = socket->local_seq;
         net_socket_work_remove(socket);
+        /* Protocol-owned sockets may outlive the last external namespace ref
+         * until the deferred cleanup runs. The protocol tables are gone. */
+        if (socket->net_ns && !__atomic_load_n(&socket->net_ns->references, __ATOMIC_ACQUIRE))
+            continue;
         net_socket_service(socket);
         progressed |= socket->local_seq != previous_seq;
         net_socket_work_schedule(socket);
@@ -736,7 +773,7 @@ int net_socket_open(struct reliefos_net_socket_open *request, uint32_t owner_pid
         return 0;
     }
     struct task *task = sched_current_task();
-    socket = net_socket_alloc(task ? task->net_ns : NULL, owner_pid, owner_uid);
+    socket = net_socket_alloc(task ? task->net_ns : NULL, owner_pid, owner_uid, true);
     if (!socket) {
         request->status = RELIEFOS_NET_STATUS_SOCKET_LIMIT;
         return 0;
@@ -781,12 +818,8 @@ static uint32_t net_socket_connect_ip(struct net_socket *socket,
     socket->next_hop = path.next_hop;
     if (net_interface_for_ipv4(socket->net_ns, remote_ip)) net_memzero(dst_mac, sizeof(dst_mac));
     else {
-        if (socket->net_ns) {
-            socket->error = LINUX_ENETUNREACH;
-            return RELIEFOS_NET_STATUS_NO_ADDRESS;
-        }
         arp_ip = path.next_hop;
-        ret = net_resolve_mac_on(path.ifindex, arp_ip, timeout_ms, dst_mac);
+        ret = net_resolve_mac_on(socket->net_ns, path.ifindex, arp_ip, timeout_ms, dst_mac);
         if (ret < 0) return ret == -1 ? RELIEFOS_NET_STATUS_TX_FAILED : RELIEFOS_NET_STATUS_ARP_TIMEOUT;
     }
 
@@ -815,6 +848,8 @@ static uint32_t net_socket_connect_ip(struct net_socket *socket,
     socket->peer_window_seq = 0;
     socket->peer_window_ack = 0;
     socket->peer_window_valid = false;
+    socket->peer_window_scale = 0;
+    socket->window_scale_negotiated = false;
     socket->tx_cwnd = 3u * NET_TCP_MSS;
     socket->tx_ssthresh = NET_SOCKET_TX_CAP;
     socket->tx_rto_ms = NET_TCP_INITIAL_RTO_MS;
@@ -1030,9 +1065,50 @@ int net_socket_send(struct reliefos_net_socket_io *request, uint32_t owner_pid)
     net_socket_touch(socket);
     request->transferred = accepted;
     request->status = RELIEFOS_NET_STATUS_OK;
-    if (available == accepted) kernel_poll_readiness_notify();
+    if (available == accepted) net_socket_readiness_notify(socket, POLLOUT);
     net_poll_packets();
     return 0;
+}
+
+/** @brief Transfer bytes from the receive ring and update TCP flow control.
+ * @param socket Borrowed endpoint under execution ownership.
+ * @param buffer Writable destination, or NULL for MSG_TRUNC.
+ * @param length Available byte count.
+ * @param offset Offset into queued data. @param peek Preserve queued bytes.
+ */
+static void tcp_copy_receive(struct net_socket *socket, void *buffer, uint32_t length,
+                             uint32_t offset, bool peek)
+{
+    if (!length) return;
+    if (buffer) {
+        uint32_t start = (socket->rx_head + offset) % NET_SOCKET_RX_CAP;
+        uint32_t first = NET_SOCKET_RX_CAP - start;
+        if (first > length) first = length;
+        net_memcpy(buffer, socket->rx + start, first);
+        net_memcpy((uint8_t *)buffer + first, socket->rx, length - first);
+    }
+    if (peek) return;
+    socket->rx_head = (socket->rx_head + length) % NET_SOCKET_RX_CAP;
+    socket->rx_len -= length;
+    uint32_t remaining = net_socket_receive_window(socket);
+    uint32_t window = net_socket_select_window(socket);
+    /* Reopen a zero window or advertise a significant increase. */
+    if (socket->state == RELIEFOS_NET_TCP_ESTABLISHED && !socket->fin_received &&
+        window > remaining && window >= 2u * remaining)
+        (void)net_send_tcp_socket(socket, socket->local_seq, socket->remote_seq,
+                                  TCP_FLAG_ACK, NULL, 0);
+}
+
+/** @copydoc net_socket_copy_receive */
+int net_socket_copy_receive(int32_t handle, void *buffer, uint32_t length,
+                            uint32_t offset, bool peek)
+{
+    struct net_socket *socket = net_socket_find(handle, 0, 1);
+    if (!socket) return -LINUX_EBADF;
+    if ((!peek && offset) || offset > socket->rx_len ||
+        length > socket->rx_len - offset) return -LINUX_EINVAL;
+    tcp_copy_receive(socket, buffer, length, offset, peek);
+    return (int)length;
 }
 
 /**
@@ -1048,7 +1124,6 @@ static int net_socket_receive(struct reliefos_net_socket_io *request, uint32_t o
                                bool consume)
 {
     struct net_socket *socket;
-    uint8_t *dst;
     uint32_t timeout_ms;
     uint64_t start;
     uint32_t spins = 0;
@@ -1074,7 +1149,6 @@ static int net_socket_receive(struct reliefos_net_socket_io *request, uint32_t o
                               : RELIEFOS_NET_STATUS_SOCKET_NOT_CONNECTED;
         return 0;
     }
-    dst = (uint8_t *)request->buffer;
     timeout_ms = net_socket_clamp_timeout(request->timeout_ms);
     start = time_uptime_ms();
     while (socket->rx_len == 0 && !socket->fin_received &&
@@ -1088,24 +1162,7 @@ static int net_socket_receive(struct reliefos_net_socket_io *request, uint32_t o
         if (copy_len > socket->rx_len) {
             copy_len = socket->rx_len;
         }
-        if (copy_len) {
-            uint32_t first = NET_SOCKET_RX_CAP - socket->rx_head;
-            if (first > copy_len) first = copy_len;
-            net_memcpy(dst, socket->rx + socket->rx_head, first);
-            net_memcpy(dst + first, socket->rx, copy_len - first);
-            if (consume) {
-                socket->rx_head = (socket->rx_head + copy_len) % NET_SOCKET_RX_CAP;
-                socket->rx_len -= copy_len;
-                uint32_t remaining = net_socket_receive_window(socket);
-                uint32_t window = net_socket_select_window(socket);
-                /* Linux tcp_cleanup_rbuf() sends a window update after a
-                 * significant increase, including reopening a zero window. */
-                if (!socket->fin_received && window > remaining && window >= 2u * remaining) {
-                    (void)net_send_tcp_socket(socket, socket->local_seq,
-                                          socket->remote_seq, TCP_FLAG_ACK, 0, 0);
-                }
-            }
-        }
+        tcp_copy_receive(socket, request->buffer, copy_len, 0, !consume);
         request->transferred = copy_len;
         request->status = RELIEFOS_NET_STATUS_OK;
         return 0;
@@ -1183,7 +1240,7 @@ int net_socket_close(struct reliefos_net_socket_close *request,
         socket->fin_pending = true;
         net_socket_work_schedule(socket);
         (void)kernel_wait_queue_wake_all(&socket->wait_write);
-        kernel_poll_readiness_notify();
+        net_socket_readiness_notify(socket, POLLOUT);
         net_socket_service(socket);
     } else if (socket->state == RELIEFOS_NET_TCP_SYN_SENT) {
         net_socket_mark_closed(socket, RELIEFOS_NET_STATUS_SOCKET_CLOSED);
@@ -1318,6 +1375,7 @@ void net_socket_release_fd(int32_t handle)
     (void)net_socket_close(&request, 0);
     s->fd_owned = false;
     if (s->state == RELIEFOS_NET_TCP_CLOSED && (!s->bound || !s->remote_port)) net_socket_clear(s);
+    else net_socket_orphan(s);
 }
 
 /** @copydoc net_socket_namespace */
@@ -1340,6 +1398,24 @@ int net_socket_available(int32_t handle)
 {
     struct net_socket *s = net_socket_find(handle, 0, 1);
     return s ? (int)s->rx_len : -LINUX_EBADF;
+}
+
+/** @copydoc net_socket_read_view */
+int net_socket_read_view(int32_t handle, struct net_tcp_read_view *view)
+{
+    net_poll_packets();
+    const struct net_socket *socket = net_socket_find(handle, 0, 1);
+    if (!socket) return -LINUX_EBADF;
+    if (socket->state == NET_TCP_LISTEN) return -LINUX_ENOTCONN;
+    bool closed = socket->state == RELIEFOS_NET_TCP_CLOSED;
+    if (closed && !socket->remote_port && !socket->error) return -LINUX_ENOTCONN;
+    *view = (struct net_tcp_read_view){
+        .queued = socket->rx_len,
+        .cursor = socket->rx_bytes - socket->rx_len,
+        .error = socket->error,
+        .eof = closed || socket->fin_received || socket->shutdown_read,
+    };
+    return 0;
 }
 
 /** @brief Start an IPv4 TCP connection through the endpoint's creation network.
@@ -1515,7 +1591,11 @@ int net_socket_accept_commit(int32_t handle, int32_t child)
     struct net_socket *listener = net_socket_find(handle, 0, 1);
     struct net_socket *s = net_socket_find(child, 0, 1);
     if (!listener || !s || s->listener != listener || !tcp_child_ready(s)) return -LINUX_EINVAL;
-    s->listener = NULL; s->fd_owned = true;
+    s->listener = NULL;
+    s->fd_owned = true;
+    s->owns_net_ns = true;
+    net_namespace_get(s->net_ns);
+    if (s->net_ns) --s->net_ns->tcp_orphans;
     return 0;
 }
 
@@ -1555,9 +1635,13 @@ void net_tcp6_error_on(struct net_namespace *ns, uint32_t ifindex, const struct 
         if (mtu) { if (mtu < 1280) mtu = 1280; if (!s->mtu6 || mtu < s->mtu6) s->mtu6 = mtu; }
         if (error && error != LINUX_EMSGSIZE) {
             s->error = error;
-            if (s->state == RELIEFOS_NET_TCP_SYN_SENT) net_socket_mark_closed(s, RELIEFOS_NET_STATUS_TCP_FAILED);
-            (void)kernel_wait_queue_wake_all(&s->wait_read); (void)kernel_wait_queue_wake_all(&s->wait_write);
-            kernel_poll_readiness_notify();
+            if (s->state == RELIEFOS_NET_TCP_SYN_SENT) {
+                net_socket_mark_closed(s, RELIEFOS_NET_STATUS_TCP_FAILED);
+            } else {
+                (void)kernel_wait_queue_wake_all(&s->wait_read);
+                (void)kernel_wait_queue_wake_all(&s->wait_write);
+                net_socket_readiness_notify(s, POLLERR);
+            }
         }
         return;
     }
@@ -1678,17 +1762,19 @@ int net_socket_nodelay(int32_t handle, bool set, int *value)
 /** @brief Retain a listener's creation network in an IPv6 child and send SYN/ACK.
  * @param listener Listening socket. @param source Peer address. @param destination Local address.
  * @param source_port Peer port. @param ifindex Interface. @param seq Peer sequence.
- * @param window Peer window. @param mss Advertised peer MSS or zero.
+ * @param window Peer window. @param mss Peer MSS. @param peer_window_scale Peer shift.
+ * @param peer_window_scale_present Whether the peer offered Window Scale.
  * @return Child or null on a full queue, route failure, allocation or transmit failure. */
 struct net_socket *net_tcp_passive6(struct net_socket *listener,const struct in6_addr *source,
                                     const struct in6_addr *destination,uint16_t source_port,
-                                    uint32_t ifindex,uint32_t seq,uint16_t window,uint16_t mss)
+                                    uint32_t ifindex,uint32_t seq,uint16_t window,uint16_t mss,
+                                    uint8_t peer_window_scale,bool peer_window_scale_present)
 {
     if (!listener || listener->state != NET_TCP_LISTEN || tcp_pending(listener, false) >= listener->backlog) return NULL;
     struct net_ipv6_path path;
     uint32_t scope = source->s6_addr[0] == 0xfe && (source->s6_addr[1] & 0xc0) == 0x80 ? ifindex : 0;
     if (net_ipv6_route(listener->net_ns, source, scope, destination, &path) < 0) return NULL;
-    struct net_socket *s = net_socket_alloc(listener->net_ns, listener->owner_pid, listener->owner_uid);
+    struct net_socket *s = net_socket_alloc(listener->net_ns, listener->owner_pid, listener->owner_uid, false);
     if (!s) return NULL;
     s->ifindex = ifindex; s->bound_ifindex = listener->bound_ifindex;
     s->ipv6 = true; s->v6only = listener->v6only; s->bound = true; s->listener = listener;
@@ -1701,6 +1787,8 @@ struct net_socket *net_tcp_passive6(struct net_socket *listener,const struct in6
     s->recv_hoplimit = listener->recv_hoplimit;
     s->local6 = *destination; s->remote6 = *source; s->remote_scope6 = scope; s->mtu6 = path.mtu;
     s->local_port = listener->local_port; s->remote_port = source_port; s->peer_mss = mss;
+    s->peer_window_scale = peer_window_scale;
+    s->window_scale_negotiated = peer_window_scale_present;
     s->remote_seq = seq + 1; s->peer_window = window; s->peer_window_seq = seq; s->peer_window_valid = true;
     s->state = NET_TCP_SYN_RECEIVED; s->status = RELIEFOS_NET_STATUS_TCP_TIMEOUT;
     s->local_seq = 0x4c4e0000u ^ (net_sequence++ << 8) ^ (uint32_t)time_uptime_ms();
@@ -1718,14 +1806,17 @@ struct net_socket *net_tcp_passive6(struct net_socket *listener,const struct in6
  * @param listener Listening socket. @param source Peer IPv4 host order.
  * @param destination Local IPv4 host order. @param source_port Peer port.
  * @param source_mac Borrowed next-hop MAC, null for loopback. @param seq Peer sequence.
- * @param window Peer window. @param mss Advertised MSS. @return Child or null on failure. */
+ * @param window Peer window. @param mss Peer MSS. @param peer_window_scale Peer shift.
+ * @param peer_window_scale_present Whether the peer offered Window Scale.
+ * @return Child or null on failure. */
 struct net_socket *net_tcp_passive4_on(uint32_t ifindex, struct net_socket *listener,uint32_t source,uint32_t destination,
                                     uint16_t source_port,const uint8_t *source_mac,
-                                    uint32_t seq,uint16_t window,uint16_t mss)
+                                    uint32_t seq,uint16_t window,uint16_t mss,
+                                    uint8_t peer_window_scale,bool peer_window_scale_present)
 {
     if (!listener || listener->state != NET_TCP_LISTEN || tcp_pending(listener, false) >= listener->backlog) return NULL;
     if (!source_mac && !net_interface_for_ipv4(listener->net_ns, source)) return NULL;
-    struct net_socket *s = net_socket_alloc(listener->net_ns, listener->owner_pid, listener->owner_uid);
+    struct net_socket *s = net_socket_alloc(listener->net_ns, listener->owner_pid, listener->owner_uid, false);
     if (!s) return NULL;
     s->ifindex = ifindex; s->bound_ifindex = listener->bound_ifindex;
     s->ipv6 = listener->ipv6; s->mapped = listener->ipv6; s->v6only = listener->v6only;
@@ -1740,6 +1831,8 @@ struct net_socket *net_tcp_passive4_on(uint32_t ifindex, struct net_socket *list
     s->bound = true; s->listener = listener; s->local_ip = destination; s->remote_ip = source;
     s->local6 = tcp6_map(destination); s->remote6 = tcp6_map(source);
     s->local_port = listener->local_port; s->remote_port = source_port; s->peer_mss = mss;
+    s->peer_window_scale = peer_window_scale;
+    s->window_scale_negotiated = peer_window_scale_present;
     if (source_mac) net_memcpy(s->dst_mac, source_mac, 6);
     s->remote_seq = seq + 1; s->peer_window = window; s->peer_window_seq = seq; s->peer_window_valid = true;
     s->state = NET_TCP_SYN_RECEIVED; s->status = RELIEFOS_NET_STATUS_TCP_TIMEOUT;
@@ -1766,13 +1859,18 @@ int net_socket_shutdown_fd(int32_t handle, int how)
     if (how < 0 || how > 2) return -LINUX_EINVAL;
     if (s->state != RELIEFOS_NET_TCP_ESTABLISHED && s->state != RELIEFOS_NET_TCP_TIME_WAIT)
         return -LINUX_ENOTCONN;
-    if (how != 1) { s->shutdown_read = true; s->rx_len = 0; }
+    if (how != 1) {
+        s->shutdown_read = true;
+        s->rx_len = 0;
+        (void)kernel_wait_queue_wake_all(&s->wait_read);
+        net_socket_readiness_notify(s, POLLIN);
+    }
     if (how != 0 && !s->shutdown_write) {
         s->shutdown_write = true;
         s->fin_pending = true;
         net_socket_work_schedule(s);
         (void)kernel_wait_queue_wake_all(&s->wait_write);
-        kernel_poll_readiness_notify();
+        net_socket_readiness_notify(s, POLLOUT);
         net_socket_service(s);
     }
     return 0;
@@ -1804,8 +1902,9 @@ void net_close_owner_sockets(uint32_t owner_pid)
         return;
     }
     for (struct net_socket *socket = net_sockets; socket; socket = socket->registry_next) {
-        if (!socket->used || socket->fd_owned || socket->owner_pid != owner_pid ||
-            socket->state == RELIEFOS_NET_TCP_CLOSED) continue;
+        if (!socket->used || socket->fd_owned || socket->owner_pid != owner_pid) continue;
+        net_socket_orphan(socket);
+        if (socket->state == RELIEFOS_NET_TCP_CLOSED) continue;
         if (socket->state == RELIEFOS_NET_TCP_TIME_WAIT || socket->fin_pending ||
             socket->fin_sent || socket->tx_len || socket->tx_sent) {
             if (net_socket_write_open(socket)) {
@@ -1813,7 +1912,7 @@ void net_close_owner_sockets(uint32_t owner_pid)
                 socket->fin_pending = true;
                 net_socket_work_schedule(socket);
                 (void)kernel_wait_queue_wake_all(&socket->wait_write);
-                kernel_poll_readiness_notify();
+                net_socket_readiness_notify(socket, POLLOUT);
             }
             net_socket_service(socket);
             continue;
@@ -1881,12 +1980,8 @@ int net_socket_wait_writable(int32_t handle)
     return 1;
 }
 
-/**
- * @brief Park a blocking stream reader until data, EOF, or an error is available.
- * @param handle Internal socket handle.
- * @return One while parked, zero when it should retry, or a negative errno.
- */
-int net_socket_wait_readable(int32_t handle)
+/** @copydoc net_socket_wait_receive */
+int net_socket_wait_receive(int32_t handle, uint32_t cursor, uint32_t offset)
 {
     struct task *task = sched_current_task();
     struct net_socket *socket;
@@ -1899,7 +1994,9 @@ int net_socket_wait_readable(int32_t handle)
     net_poll_packets();
     socket = net_socket_find(handle, 0, 1);
     if (!socket) return -LINUX_EBADF;
-    if ((socket->state == NET_TCP_LISTEN && tcp_pending(socket, true)) || socket->rx_len || socket->fin_received ||
+    if ((socket->state == NET_TCP_LISTEN && tcp_pending(socket, true)) ||
+        socket->rx_len > offset || (offset && cursor != socket->rx_bytes - socket->rx_len) ||
+        socket->error || socket->fin_received || socket->shutdown_read ||
         socket->state == RELIEFOS_NET_TCP_CLOSED) return 0;
 
     now = time_ticks();
@@ -1917,6 +2014,12 @@ int net_socket_wait_readable(int32_t handle)
     /* RX is poll-driven on this NIC, so one-tick polling complements the queue. */
     sched_sleep_current_until(wake_tick);
     return 1;
+}
+
+/** @copydoc net_socket_wait_readable */
+int net_socket_wait_readable(int32_t handle)
+{
+    return net_socket_wait_receive(handle, 0, 0);
 }
 
 /**
@@ -1958,7 +2061,7 @@ struct net_socket *net_tcp_passive4(struct net_socket *listener, uint32_t source
 {
     uint32_t index = source_mac ? net_interface_for_ipv4(listener ? listener->net_ns : NULL, destination) : 1;
     return net_tcp_passive4_on(index, listener, source, destination, source_port,
-                               source_mac, seq, window, mss);
+                               source_mac, seq, window, mss, 0, false);
 }
 /** @brief Forward an old ICMPv6 error call without an interface filter.
  * @param source Local. @param destination Peer. @param source_port Local port.

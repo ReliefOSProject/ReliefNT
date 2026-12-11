@@ -10,6 +10,8 @@ static uint32_t fixture_cpu;
 static uint32_t fixture_cpu_count = 2;
 static uint64_t fixture_online_mask = 3;
 static uint64_t fixture_us;
+static int rlimit_signals[8];
+static unsigned rlimit_signal_count;
 
 uint32_t smp_current_cpu(void) { return fixture_cpu; }
 uint32_t smp_cpu_count(void) { return fixture_cpu_count; }
@@ -17,6 +19,13 @@ bool smp_cpu_online(uint32_t cpu)
 { return cpu < fixture_cpu_count && (fixture_online_mask & (1ULL << cpu)); }
 uint64_t time_uptime_us(void) { return fixture_us; }
 uint64_t time_ticks(void) { return fixture_us / 10000; }
+int time_clock_get(int32_t clock, struct linux_timespec *value)
+{ (void)clock; (void)value; abort(); }
+bool kernel_signal_default_ignored(int signal_number)
+{ (void)signal_number; abort(); }
+void kernel_signal_timer_queue(struct task *task, bool process,
+                                struct kernel_sigqueue_entry *entry, uint64_t expirations)
+{ (void)task; (void)process; (void)entry; (void)expirations; abort(); }
 uint64_t paging_kernel_cr3(void) { return 0x1000; }
 void paging_load_cr3(uint64_t cr3) { assert(cr3 == 0x1000); }
 void kernel_spin_init(struct kernel_spinlock *lock) { lock->state = 0; }
@@ -28,6 +37,16 @@ void *kernel_malloc(size_t size) { return malloc(size); }
 void kernel_free(void *memory) { free(memory); }
 int kernel_signal_fatal_pending(const struct task *task)
 { (void)task; return 0; }
+int kernel_signal_enqueue(struct task *task, bool process, int signal_number,
+                          const struct linux_siginfo *info)
+{
+    (void)info;
+    assert(task && task->state != TASK_EXITED && process && rlimit_signal_count < 8);
+    rlimit_signals[rlimit_signal_count++] = signal_number;
+    __atomic_fetch_or(sched_task_process_pending(task),
+                      1ULL << (signal_number - 1), __ATOMIC_SEQ_CST);
+    return 0;
+}
 void console_log(enum console_log_level level, const char *format, ...)
 { (void)level; (void)format; }
 
@@ -116,6 +135,89 @@ static void advance_ticks(unsigned count)
         fixture_cpu = 0;
         sched_on_tick();
     }
+}
+
+/** @brief Advance both busy CPUs by one shared USER_HZ interval per step. */
+static void advance_parallel_ticks(unsigned count)
+{
+    for (unsigned i = 0; i < count; ++i) {
+        fixture_us += 10000;
+        fixture_cpu = 0;
+        sched_on_tick();
+        fixture_cpu = 1;
+        sched_on_cpu_tick();
+    }
+}
+
+static void test_process_cpu_limit_and_nice_limit(void)
+{
+    fixture_cpu = 0;
+    fixture_us = 0;
+    fixture_online_mask = 3;
+    rlimit_signal_count = 0;
+    sched_init();
+    struct task *leader = start_task(0, 91);
+    struct task *worker = start_task(1, 92);
+    worker->tgid = leader->pid;
+    struct task_rlimit_state *shared = malloc(sizeof(*shared));
+    assert(shared);
+    *shared = leader->limits;
+    shared->references = 2;
+    leader->shared_limits = shared;
+    worker->shared_limits = shared;
+    worker->shared_process_pending = &leader->process_pending_signals;
+
+    struct linux_rlimit64 cpu_limit = {1, 3};
+    assert(sched_task_rlimit_set(leader, LINUX_RLIMIT_CPU, &cpu_limit, true, NULL) == 0);
+    advance_parallel_ticks(25);
+    assert(rlimit_signal_count == 0 && shared->cpu_ticks == 50);
+    advance_parallel_ticks(25);
+    assert(rlimit_signal_count == 1 && rlimit_signals[0] == LINUX_SIGXCPU);
+    assert(shared->cpu_ticks == 100 && shared->cpu.rlim_cur == 2);
+    leader->process_pending_signals = 0;
+    advance_parallel_ticks(50);
+    assert(rlimit_signal_count == 2 && rlimit_signals[1] == LINUX_SIGXCPU);
+    assert(shared->cpu_ticks == 200 && shared->cpu.rlim_cur == 3);
+    leader->state = TASK_EXITED;
+    advance_parallel_ticks(1);
+    assert(shared->cpu_ticks == 202);
+    leader->running_cpu = SCHED_CPU_NONE;
+    current_task[0] = NULL;
+    current_pid[0] = 0;
+    advance_parallel_ticks(98);
+    assert(rlimit_signal_count == 3 && rlimit_signals[2] == LINUX_SIGKILL);
+    assert(shared->cpu_ticks == 300);
+    assert(leader->process_pending_signals & (1ULL << (LINUX_SIGKILL - 1)));
+    advance_parallel_ticks(1);
+    assert(rlimit_signal_count == 3);
+
+    struct linux_rlimit64 nice_limit = {5, 10};
+    assert(sched_task_rlimit_set(leader, LINUX_RLIMIT_NICE, &nice_limit,
+                                 true, NULL) == 0);
+    assert(sched_task_priority(worker->pid, 19, 1) == 19);
+    int applied_priority;
+    assert(sched_task_priority_set(worker->pid, 14, leader, &applied_priority) ==
+           -LINUX_EACCES);
+    assert(sched_task_priority_set(worker->pid, 15, leader, &applied_priority) == 0 &&
+           applied_priority == 15);
+    worker->cap_permitted = 1ULL << CAP_KILL;
+    assert(sched_task_priority_set(worker->pid, 14, leader, &applied_priority) ==
+           -LINUX_EACCES);
+    assert(sched_task_priority_set(worker->pid, 19, leader, &applied_priority) ==
+           -LINUX_EPERM);
+    assert(worker->priority == 15);
+    leader->cap_permitted = worker->cap_permitted;
+    assert(sched_task_priority_set(worker->pid, 19, leader, &applied_priority) == 0 &&
+           applied_priority == 19);
+    leader->cap_effective = 1ULL << CAP_SYS_NICE;
+    leader->cap_permitted = leader->cap_effective;
+    assert(sched_task_priority_set(worker->pid, -20, leader, &applied_priority) == 0 &&
+           applied_priority == -20);
+
+    leader->shared_limits = NULL;
+    worker->shared_limits = NULL;
+    free(shared);
+    discard_fixture();
 }
 
 static void test_idle_reservation_and_migration(void)
@@ -297,6 +399,7 @@ int main(void)
     test_offline_and_slot_reuse();
     test_user_kernel_modes();
     test_cpu_clocks();
-    puts("PASS CPU accounting: BSP USER_HZ, AP cadence, idle, reservations, migration, snapshots and reuse");
+    test_process_cpu_limit_and_nice_limit();
+    puts("PASS CPU accounting: USER_HZ, process CPU/nice limits, AP cadence, idle, migration and reuse");
     return 0;
 }

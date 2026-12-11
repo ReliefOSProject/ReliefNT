@@ -143,7 +143,8 @@ __attribute__((unused)) int ext2_read_inode(uint32_t ino,struct ext2_inode *out)
     storage_memzero(out,sizeof(*out)); out->mode=in.mode; out->uid=in.uid; out->gid=in.gid;
     out->size_lo=in.size; out->size_high=in.size>>32; out->blocks_512=in.blocks;
     out->links_count=in.links_count; out->flags=in.flags; out->generation=in.generation;
-    out->atime=in.atime; out->mtime=in.mtime; out->ctime=in.ctime; out->dtime=in.dtime; out->file_acl=in.file_acl;
+    out->atime=in.atime.tv_sec; out->mtime=in.mtime.tv_sec; out->ctime=in.ctime.tv_sec;
+    out->dtime=in.dtime; out->file_acl=in.file_acl;
     storage_memcpy(out->block,in.i_block_raw,60); ext4_put_le16(out->osd2,in.blocks>>32);
     ext4_put_le16(out->osd2+2,in.file_acl>>32); ext4_put_le16(out->osd2+4,in.uid>>16);
     ext4_put_le16(out->osd2+6,in.gid>>16); return 0;
@@ -159,7 +160,10 @@ static __attribute__((unused)) int ext2_write_inode(uint32_t ino,const struct ex
         in.blocks=raw->blocks_512|((uint64_t)ext4_get_le16(raw->osd2)<<32);
         in.file_acl=raw->file_acl|((uint64_t)ext4_get_le16(raw->osd2+2)<<32);
         in.links_count=raw->links_count; in.flags=raw->flags; in.generation=raw->generation;
-        in.atime=raw->atime; in.mtime=raw->mtime; in.ctime=raw->ctime; in.dtime=raw->dtime;
+        in.atime=(struct linux_timespec){(int32_t)raw->atime,0};
+        in.mtime=(struct linux_timespec){(int32_t)raw->mtime,0};
+        in.ctime=(struct linux_timespec){(int32_t)raw->ctime,0};
+        in.dtime=raw->dtime;
         storage_memcpy(in.i_block_raw,raw->block,60); ret=storage_ext4_write_inode(&g_storage,ino,&in);
     }
     return ed_stop(&h,ret);

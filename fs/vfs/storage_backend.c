@@ -187,8 +187,12 @@ static int storage_vfs_remount(void *context,uint64_t flags)
         int rc=block_device_info(&volume->device_ref,&info);if(rc)return rc;
         if(info.flags&BLOCK_DEVICE_READ_ONLY)return -EROFS;
     }
-    if((flags&MS_RDONLY) && !(volume->mount_flags&MS_RDONLY) &&
-       (storage_inode_volume_writers(volume->volume_id) || storage_inode_volume_swap_active(volume->volume_id)))return -EBUSY;
+    if ((flags & MS_RDONLY) && !(volume->mount_flags & MS_RDONLY)) {
+        if (storage_inode_volume_writers(volume->volume_id) ||
+            storage_inode_volume_swap_active(volume->volume_id)) return -EBUSY;
+        int rc = storage_sync_volume(volume->volume_id);
+        if (rc) return rc;
+    }
     volume->mount_flags=flags;if(volume->tmpfs)tmpfs_set_flags(volume->tmpfs,flags);return 0;
 }
 /** @brief Validate backend mount data before committing shared policy.
@@ -309,12 +313,14 @@ static const struct vfs_backend_ops storage_vfs_ops={
     .remount_options=storage_vfs_remount_options,
     .read=storage_vfs_read,.read_cursor=storage_vfs_read_cursor,.readdir=storage_vfs_readdir,.permissions=storage_backend_permissions,
     .mount_flags=storage_vfs_flags,.create_node=storage_backend_create_node,.create_device=storage_backend_create_device,
+    .create_tmpfile=storage_backend_create_tmpfile,
     .getattr=storage_backend_getattr,.statfs=storage_backend_statfs,
     .getxattr=storage_vfs_getxattr,.listxattr=storage_vfs_listxattr,.set_acl=storage_vfs_set_acl,
     .readdir_name=storage_vfs_readdir_name,
     .write=storage_backend_write,.truncate=storage_backend_truncate,.utimens=storage_backend_utimens,
     .fallocate=storage_backend_fallocate,.sync=storage_backend_sync,
-    .remove_node=storage_backend_remove_node,.rename_node=storage_backend_rename_node,.link_node=storage_backend_link_node
+    .remove_node=storage_backend_remove_node,.rename_node=storage_backend_rename_node,.link_node=storage_backend_link_node,
+    .link_tmpfile_node=storage_backend_link_tmpfile_node
 };
 
 /** @brief Capture diagnostic identity from the selected native implementation.

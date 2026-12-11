@@ -7,6 +7,7 @@
 #include "../../net/internal.h"
 #include <linux/ipv6_route.h>
 #include "../../net/socket/netlink.c"
+#include "veth_control_fixture.h"
 
 static struct task current;
 static bool carrier[4] = {false, false, true, true};
@@ -118,7 +119,7 @@ int main(void)
     assert(net_interface_is_up(NULL, 3));
     named_link.size=1500;
     named_link.mtu.rta_type=IFLA_ADDRESS;
-    assert(netlink_request_error(&named_link.header)==-LINUX_EOPNOTSUPP);
+    assert(netlink_request_error(&named_link.header)==-LINUX_EINVAL);
     assert(net_interface_is_up(NULL, 3));
     current.cap_effective=0;
     struct ifreq req = {.ifr_name = "eth1"};
@@ -224,3 +225,8 @@ int main(void)
     puts("PASS multi-interface IPv4 configuration, enumeration, routes, weak-host source and broadcast");
     return 0;
 }
+
+struct task_file *task_file_for_fd(struct task *task, int fd)
+{ (void)task; (void)fd; return NULL; }
+void netdev_counters(uint32_t index, struct net_proc_counters *out)
+{ (void)index; *out = (struct net_proc_counters){0}; }

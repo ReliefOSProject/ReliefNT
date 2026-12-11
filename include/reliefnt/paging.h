@@ -519,6 +519,11 @@ bool address_space_user_page_next(const struct address_space *as, uint64_t start
 bool address_space_user_entry_next(const struct address_space *as, uint64_t start,
                                    uint64_t end, uint64_t *out_page,
                                    uint64_t *out_phys, uint64_t *out_flags);
+
+/** @brief Read the mapping mutation revision without allocation.
+ * @param as Execution-owned address space. @return Revision, zero if absent.
+ */
+uint64_t mm_context_vma_revision(struct address_space *as);
 /**
  * @brief Test whether a valid user interval has no backed page-table leaves.
  * @param as Address space whose owned page tables are searched.
@@ -554,6 +559,8 @@ bool address_space_user_page_writable(const struct address_space *as, uint64_t v
  * provider I/O, sleep, reference transfer or remote TLB flush is performed.
  */
 bool address_space_shared_write_fault(struct address_space *as, uint64_t vaddr);
+/** @brief Restore first-write notification on a writable shared cache leaf. */
+bool address_space_rearm_shared_write(struct address_space *as, uint64_t vaddr);
 bool address_space_user_page_is_device(const struct address_space *as, uint64_t vaddr);
 /**
  * @brief Report the address space's accounted user page mappings.

@@ -1,3 +1,4 @@
+#include <linux/time.h>
 #include <assert.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -52,10 +53,21 @@ void mm_free_page(uint64_t phys)
 uint64_t mm_total_memory_kib(void) { return 65536; }
 int time_wall_clock(struct reliefos_time_info *time)
 { *time = (struct reliefos_time_info){.unix_seconds = 1234}; return 0; }
+
+int time_clock_get(int32_t clock,struct linux_timespec *out)
+{
+    struct reliefos_time_info wall;
+    if (clock != LINUX_CLOCK_REALTIME || time_wall_clock(&wall)) return -22;
+    *out=(struct linux_timespec){(int64_t)wall.unix_seconds,0};
+    return 0;
+}
 void page_cache_invalidate_node(const struct storage_node *node) { (void)node; }
 void page_cache_forget_node(const struct storage_node *node) { (void)node; }
 void sched_truncate_file_mappings(const struct storage_node *node, uint64_t size)
 { (void)node; (void)size; }
+int kernel_signal_queue_task(struct task *task,int signal_number)
+{ (void)task; (void)signal_number; abort(); }
+void user_namespace_put(struct user_namespace *ns) { assert(!ns); }
 int storage_shmem_create(uint32_t uid, uint32_t gid, struct storage_node *node, struct storage_inode_ref **out)
 {
     if (!backing) assert(!tmpfs_new(STORAGE_SHMEM_VOLUME, 0, "size=0,nr_inodes=0", 0, 0, &backing));
@@ -92,8 +104,9 @@ int storage_tmpfs_fallocate(struct storage_node *node,uint32_t mode,uint64_t off
 }
 int storage_statfs(const struct storage_node *node,struct linux_statfs_abi *out)
 {assert(node && backing);tmpfs_statfs(backing,out);return 0;}
-int storage_inode_utimensat(const struct storage_node *node,int64_t atime,int64_t mtime,bool set_atime,bool set_mtime)
-{return tmpfs_utimens(backing,node->first_cluster,atime,mtime,set_atime,set_mtime);}
+int storage_inode_utimensat(const struct storage_node *node,const struct linux_timespec *atime,
+                            const struct linux_timespec *mtime,bool update_ctime)
+{return tmpfs_utimens(backing,node->first_cluster,atime,mtime,update_ctime);}
 int storage_inode_put(struct storage_inode_ref *ref)
 {
     if(!ref)return 0;assert(ref->references);
@@ -136,6 +149,7 @@ int main(int argc, char **argv)
 {
     (void)argv;
     kernel_objects_init();
+    tasks[0].limits.fsize.rlim_cur=LINUX_RLIM_INFINITY;
     struct task_file files[80] = {0};
     unsigned count = argc > 1 ? 1 : 80;
     for (unsigned i = 0; i < count; ++i) {

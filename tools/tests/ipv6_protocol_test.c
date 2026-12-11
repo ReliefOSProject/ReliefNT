@@ -192,16 +192,16 @@ void net_packet_input_on(struct net_namespace *ns,uint32_t index,const void *fra
 /** @brief Ignore ARP for this fixture. @param frame Bytes. @param length Length. @param wait Waiter. */
 void net_handle_arp(const uint8_t *frame,uint32_t length,struct net_arp_wait *wait)
 { (void)frame;(void)length;(void)wait; }
-void net_handle_arp_on(uint32_t index,const uint8_t *frame,uint32_t length,struct net_arp_wait *wait)
-{ (void)index;net_handle_arp(frame,length,wait); }
+void net_handle_arp_on(struct net_namespace *ns, uint32_t index,const uint8_t *frame,uint32_t length,struct net_arp_wait *wait)
+{ assert(!ns); (void)index;net_handle_arp(frame,length,wait); }
 /** @brief Ignore IPv4 for this fixture. @param frame Bytes. @param length Length.
  * @param ping Waiter. @param udp_wait Waiter. @param tcp Waiter. */
 void net_handle_ipv4(const uint8_t *frame,uint32_t length,struct net_ping_wait *ping,
                      struct net_udp_wait *udp_wait,struct net_tcp_wait *tcp)
 { (void)frame;(void)length;(void)ping;(void)udp_wait;(void)tcp; }
-void net_handle_ipv4_on(uint32_t index,const uint8_t *frame,uint32_t length,struct net_ping_wait *ping,
+void net_handle_ipv4_on(struct net_namespace *ns, uint32_t index,const uint8_t *frame,uint32_t length,struct net_ping_wait *ping,
                         struct net_udp_wait *udp_wait,struct net_tcp_wait *tcp)
-{ (void)index;net_handle_ipv4(frame,length,ping,udp_wait,tcp); }
+{ assert(!ns); (void)index;net_handle_ipv4(frame,length,ping,udp_wait,tcp); }
 /** @brief No IPv4 TCP work is active. @return False. */
 bool net_tcp_maintenance_pending(void) { return false; }
 /** @brief Ignore empty IPv4 TCP maintenance. */
@@ -1191,3 +1191,14 @@ int main(void)
 #endif
     return 0;
 }
+
+bool net_veth_pending(void) { return false; }
+struct net_veth_frame *net_veth_receive(void) { return NULL; }
+
+const uint8_t *net_interface_mac(struct net_namespace *ns, uint32_t index)
+{ assert(!ns); return netdev_mac(index); }
+int net_interface_transmit(struct net_namespace *ns, uint32_t index, const void *data, uint32_t length)
+{ assert(!ns); return netdev_send(index, data, length); }
+
+bool net_interface_carrier(struct net_namespace *ns, uint32_t index)
+{ return index == NET_IF_LOOPBACK || (!ns && netdev_is_ready(index)); }

@@ -1,5 +1,6 @@
 #include "internal.h"
 #include <reliefnt/cgroup.h>
+#include <reliefnt/coredump.h>
 #ifdef CONFIG_SWAP
 /** @brief Cancel a task's optional pressure-refill state and its owned queue link.
  * @param task Execution-owned task, nullable; borrowed without ownership transfer.
@@ -11,6 +12,8 @@ extern void memory_headroom_cancel(struct task *) __attribute__((weak));
 #include <reliefnt/lock_profile.h>
 #include <reliefnt/seccomp.h>
 #include <reliefnt/userland.h>
+#include <linux/ptrace.h>
+#include <linux/signal.h>
 
 /** @brief Invalidate OOM holder snapshots after final task resource release.
  * Production supplies the allocation-free notifier; standalone scheduler
@@ -121,6 +124,9 @@ void task_zero(struct task *task)
     for (size_t i = 0; i < sizeof(*task); ++i) {
         ((uint8_t *)task)[i] = 0;
     }
+    task->ptrace_orig_rax = UINT64_MAX;
+    task->limits.cpu = (struct linux_rlimit64){LINUX_RLIM_INFINITY,
+                                             LINUX_RLIM_INFINITY};
     task_fair_bind(task);
 }
 
@@ -148,12 +154,18 @@ static void task_init_limits(struct task *task)
     if (threads < 20) threads = 20;
     if (threads > 0x3fffffff) threads = 0x3fffffff;
     task->limits = (struct task_rlimit_state){.references = 1,
+        .cpu = {LINUX_RLIM_INFINITY, LINUX_RLIM_INFINITY},
         .nofile = {SCHED_TASK_NOFILE_DEFAULT, SCHED_NR_OPEN},
         .sigpending = {threads / 2, threads / 2},
         .nproc = {threads / 2, threads / 2},
         /* INIT_RLIMITS includes CORE even when CONFIG_COREDUMP is disabled. */
         .core = {0, LINUX_RLIM_INFINITY},
         .fsize = {LINUX_RLIM_INFINITY, LINUX_RLIM_INFINITY},
+        .rss = {LINUX_RLIM_INFINITY, LINUX_RLIM_INFINITY},
+        .locks = {LINUX_RLIM_INFINITY, LINUX_RLIM_INFINITY},
+        .msgqueue = {819200, 819200},
+        .rttime = {LINUX_RLIM_INFINITY, LINUX_RLIM_INFINITY},
+        .nice = {0, 0},
         /* Linux's initial realtime-priority limit is zero. */
         .rtprio = {0, 0},
         /* Linux v6.14 resource.h MLOCK_LIMIT / INIT_RLIMITS. */
@@ -162,6 +174,93 @@ static void task_init_limits(struct task *task)
         .data = {LINUX_RLIM_INFINITY, LINUX_RLIM_INFINITY},
         /* include/uapi/linux/resource.h:_STK_LIM and INIT_RLIMITS. */
         .stack = {8ULL * 1024ULL * 1024ULL, LINUX_RLIM_INFINITY}};
+}
+
+/** @brief Resolve a Linux resource number to its stored limit.
+ * @param limits Process limits held under scheduler_lock.
+ * @param resource Linux RLIMIT identifier.
+ * @return Borrowed slot, or NULL for an invalid identifier.
+ */
+static struct linux_rlimit64 *task_rlimit_slot(struct task_rlimit_state *limits,
+                                              uint32_t resource)
+{
+    switch (resource) {
+    case LINUX_RLIMIT_CPU: return &limits->cpu;
+    case LINUX_RLIMIT_FSIZE: return &limits->fsize;
+    case LINUX_RLIMIT_DATA: return &limits->data;
+    case LINUX_RLIMIT_STACK: return &limits->stack;
+    case LINUX_RLIMIT_CORE: return &limits->core;
+    case LINUX_RLIMIT_RSS: return &limits->rss;
+    case LINUX_RLIMIT_NPROC: return &limits->nproc;
+    case LINUX_RLIMIT_NOFILE: return &limits->nofile;
+    case LINUX_RLIMIT_MEMLOCK: return &limits->memlock;
+    case LINUX_RLIMIT_AS: return &limits->as;
+    case LINUX_RLIMIT_LOCKS: return &limits->locks;
+    case LINUX_RLIMIT_SIGPENDING: return &limits->sigpending;
+    case LINUX_RLIMIT_MSGQUEUE: return &limits->msgqueue;
+    case LINUX_RLIMIT_NICE: return &limits->nice;
+    case LINUX_RLIMIT_RTPRIO: return &limits->rtprio;
+    case LINUX_RLIMIT_RTTIME: return &limits->rttime;
+    default: return NULL;
+    }
+}
+
+/** @copydoc sched_task_rlimit_get */
+int sched_task_rlimit_get(const struct task *task, uint32_t resource,
+                          struct linux_rlimit64 *value)
+{
+    if (!task || !value) return -LINUX_EINVAL;
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    struct linux_rlimit64 *stored = task_rlimit_slot(sched_task_limits(task), resource);
+    if (stored) *value = *stored;
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    return stored ? 0 : -LINUX_EINVAL;
+}
+
+/** @copydoc sched_task_rlimits_snapshot */
+int sched_task_rlimits_snapshot(const struct task *task,
+                                struct linux_rlimit64 values[LINUX_RLIM_NLIMITS])
+{
+    if (!task || !values) return -LINUX_EINVAL;
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    struct task_rlimit_state *limits = sched_task_limits(task);
+    for (uint32_t resource = 0; resource < LINUX_RLIM_NLIMITS; ++resource) {
+        struct linux_rlimit64 *stored = task_rlimit_slot(limits, resource);
+        if (!stored) {
+            kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+            return -LINUX_EINVAL;
+        }
+        values[resource] = *stored;
+    }
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    return 0;
+}
+
+/** @copydoc sched_task_rlimit_set */
+int sched_task_rlimit_set(struct task *task, uint32_t resource,
+                          const struct linux_rlimit64 *value,
+                          bool cap_sys_resource,
+                          struct linux_rlimit64 *old_value)
+{
+    if (!task || !value || value->rlim_cur > value->rlim_max)
+        return -LINUX_EINVAL;
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    struct linux_rlimit64 *stored = task_rlimit_slot(sched_task_limits(task), resource);
+    if (!stored) {
+        kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+        return -LINUX_EINVAL;
+    }
+    if (!cap_sys_resource && value->rlim_max > stored->rlim_max) {
+        kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+        return -LINUX_EPERM;
+    }
+    if (old_value) *old_value = *stored;
+    *stored = *value;
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    return 0;
 }
 
 /**
@@ -203,6 +302,7 @@ struct task *alloc_task_slot(void)
         if (tasks[i] && tasks[i]->state == TASK_EXITED &&
             tasks[i]->running_cpu == SCHED_CPU_NONE &&
             (tasks[i]->flags & TASK_FLAG_RESOURCES_RELEASED) &&
+            !tasks[i]->ptrace_tracer_pid &&
             !thread_group_pending(sched_task_tgid(tasks[i]), tasks[i]) &&
             (!(tasks[i]->flags & TASK_FLAG_WAITABLE_CHILD) || tasks[i]->parent_pid == 0)) {
             cpu_accounting_retire_thread(tasks[i]);
@@ -211,6 +311,11 @@ struct task *alloc_task_slot(void)
             sched_task_identity_detach(tasks[i]);
             user_namespace_put(tasks[i]->user_ns);
             tasks[i]->user_ns = NULL;
+            pid_namespace_put(tasks[i]->pid_ns);
+            tasks[i]->pid_ns = NULL;
+            pid_namespace_put(tasks[i]->pid_ns_for_children);
+            tasks[i]->pid_ns_for_children = NULL;
+            tasks[i]->pid_map_count = 0;
             uts_namespace_put(tasks[i]->uts_ns);
             tasks[i]->uts_ns = NULL;
             net_namespace_put(tasks[i]->net_ns);
@@ -225,6 +330,7 @@ struct task *alloc_task_slot(void)
             object->pressure_stall_tick = 0;
             object->pressure_cause = object->pressure_stalls = 0;
             object->pressure_storage_generation = 0;
+            object->memcg_high = (struct memcg_high_work){0};
             object->pressure_fault_cr3 = object->pressure_fault_rip = 0;
             object->pressure_fault_pages[0] = object->pressure_fault_pages[1] = 0;
             object->pressure_fault_pages[2] = object->pressure_fault_pages[3] = 0;
@@ -263,7 +369,7 @@ struct task *alloc_task_slot(void)
     }
 
     struct sched_task_object *object =
-        (struct sched_task_object *)kernel_malloc(sizeof(*object));
+        (struct sched_task_object *)kernel_malloc_accounted(sizeof(*object));
     if (!object) {
 
         return NULL;
@@ -278,6 +384,7 @@ struct task *alloc_task_slot(void)
     object->pressure_stall_tick = 0;
     object->pressure_cause = object->pressure_stalls = 0;
     object->pressure_storage_generation = 0;
+    object->memcg_high = (struct memcg_high_work){0};
     object->pressure_fault_cr3 = object->pressure_fault_rip = 0;
     object->pressure_fault_pages[0] = object->pressure_fault_pages[1] = 0;
     object->pressure_fault_pages[2] = object->pressure_fault_pages[3] = 0;
@@ -399,7 +506,6 @@ struct task *sched_create_kernel_task(const char *name,uint64_t entry,uint64_t l
     task->priority = 0;
     task->affinity_mask = 1ULL << cpu;
     task->pending_signals = 0;
-    task->timer_pending_signals = 0;
     task_init_limits(task);
     (*sched_task_umask(task)) = 022;
     task->exit_code = 0;
@@ -481,7 +587,6 @@ int64_t sched_create_user_task(const char *name, uint64_t entry, uint64_t stack_
     task->priority = 0;
     task->affinity_mask = sched_all_cpu_mask();
     task->pending_signals = 0;
-    task->timer_pending_signals = 0;
     task_init_limits(task);
     (*sched_task_umask(task)) = 022;
     task->exit_code = 0;
@@ -513,6 +618,22 @@ int64_t sched_create_user_task(const char *name, uint64_t entry, uint64_t stack_
     task->running_cpu = SCHED_CPU_NONE;
     task->kind = TASK_KIND_USER;
     task->flags = flags | TASK_FLAG_LAUNCH_PREPARING;
+    int pid_ns_rc = pid_namespace_assign_task_locked(task, real_parent,
+        real_parent ? real_parent->pid_ns_for_children : NULL, false);
+    if (pid_ns_rc) {
+        address_space_destroy(sched_task_as(task));
+        pid_namespace_unassign_task_locked(task);
+        pid_namespace_put(task->pid_ns);
+        pid_namespace_put(task->pid_ns_for_children);
+        task->pid_ns = task->pid_ns_for_children = NULL;
+        task->pid_map_count = 0;
+        task->pid = 0;
+        task->state = TASK_EXITED;
+        task->flags = TASK_FLAG_RESOURCES_RELEASED;
+        kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
+        sched_task_identity_put(identity);
+        return pid_ns_rc;
+    }
     sched_task_identity_bind(task, identity);
     task_clear_identity(task);
     task_copy_cwd(task, "/");
@@ -529,9 +650,10 @@ int64_t sched_create_user_task(const char *name, uint64_t entry, uint64_t stack_
 #ifdef CONFIG_SECCOMP_FILTER
             seccomp_inherit(task, parent);
 #endif
-            task->priority = parent->priority;
+            task_inherit_sched(task, parent);
             task->limits = *sched_task_limits(parent);
             task->limits.references = 1;
+            task->limits.cpu_ticks = 0;
             (*sched_task_umask(task)) = (*sched_task_umask(parent));
             task->process_group = parent->process_group;
             task->process_session = parent->process_session;
@@ -576,7 +698,7 @@ int sched_publish_user_task(uint32_t pid)
             task->flags &= ~TASK_FLAG_LAUNCH_PREPARING;
             task->state = TASK_READY;
             ++proc_created;
-            sched_request_reschedule_all_online();
+            sched_request_reschedule_for_wake(task);
             rc = 0;
         }
     }
@@ -614,11 +736,17 @@ static const struct task *sched_ancestor_reaper_locked(const struct task *exitin
     for (uint32_t depth = 0; ancestor_pid > 1 && depth < task_count; ++depth) {
         const struct task *ancestor = sched_find(ancestor_pid);
         if (!ancestor) break;
-        if (__atomic_load_n(&ancestor->child_subreaper, __ATOMIC_RELAXED)) {
+        if (pid_namespace_tgid_nr(ancestor, exiting->pid_ns) &&
+            __atomic_load_n(&ancestor->child_subreaper, __ATOMIC_RELAXED)) {
             const struct task *reaper = sched_live_reaper_thread_locked(ancestor);
             if (reaper) return reaper;
         }
         ancestor_pid = ancestor->parent_pid;
+    }
+    if (exiting->pid_ns) {
+        const struct task *reaper = sched_live_reaper_thread_locked(
+            sched_find(exiting->pid_ns->child_reaper_pid));
+        return reaper && pid_namespace_tgid_nr(reaper, exiting->pid_ns) == 1 ? reaper : NULL;
     }
     return sched_live_reaper_thread_locked(sched_find(1));
 }
@@ -675,15 +803,77 @@ static void sched_reparent_on_exit_locked(const struct task *exiting)
     }
 }
 
+/** @copydoc sched_ptrace_unlink_locked */
+void sched_ptrace_unlink_locked(struct task *tracee)
+{
+    bool resume = tracee->ptrace_stopped && tracee->state == TASK_STOPPED;
+    if (tracee->ptrace_signal_stopped && !tracee->ptrace_exit_pending)
+        tracee->ptrace_signal_ready = true;
+    tracee->ptrace_signal_stopped = false;
+    tracee->ptrace_tracer_pid = 0;
+    tracee->ptrace_options = 0;
+    tracee->ptrace_event = 0;
+    tracee->ptrace_event_message = 0;
+    tracee->ptrace_vfork_done_pid = 0;
+    tracee->ptrace_wait_syscall_exit = false;
+    tracee->ptrace_seized = false;
+    tracee->ptrace_stopped = false;
+    tracee->ptrace_syscall = false;
+    tracee->ptrace_stop_syscall = false;
+    tracee->ptrace_entry_resume = false;
+    if (tracee->ptrace_stop_syscall_entry) tracee->frame.rax = tracee->ptrace_orig_rax;
+    tracee->ptrace_stop_syscall_entry = false;
+    if (tracee->ptrace_single_step || resume) tracee->frame.rflags &= ~(1ULL << 8);
+    tracee->ptrace_single_step = false;
+    __builtin_memset(tracee->ptrace_debug_address, 0, sizeof(tracee->ptrace_debug_address));
+    tracee->ptrace_dr6 = tracee->ptrace_dr7 = 0;
+    if (resume) {
+        tracee->child_event = TASK_CHILD_EVENT_NONE;
+        tracee->stop_signal = 0;
+        tracee->wake_tick = 0;
+        tracee->state = tracee->vfork_child || tracee->ptrace_exit_pending
+            ? TASK_BLOCKED : TASK_READY;
+        sched_request_reschedule_for_wake(tracee);
+    }
+    if (tracee->state == TASK_EXITED && (tracee->flags & TASK_FLAG_RESOURCES_RELEASED))
+        sched_notify_parent_exit_locked(tracee);
+}
+
+/** @brief Remove a departing tracer thread's relationships and queue EXITKILL.
+ * @param tracer_pid Internal TID of the exiting tracer under scheduler_lock.
+ * SIGKILL is allocation-free. Queue it with the relationship still pinned;
+ * the next scheduler boundary performs group exit outside scheduler_lock.
+ */
+static void sched_ptrace_tracer_exit_locked(uint32_t tracer_pid)
+{
+    for (uint32_t i = 0; i < task_count; ++i) {
+        struct task *tracee = tasks[i];
+        if (!tracee || tracee->ptrace_tracer_pid != tracer_pid) continue;
+        bool kill = tracee->state != TASK_EXITED && sched_task_tgid(tracee) != 1 &&
+            (tracee->ptrace_options & LINUX_PTRACE_O_EXITKILL);
+        if (kill) (void)kernel_signal_enqueue(tracee, true, LINUX_SIGKILL, NULL);
+        sched_ptrace_unlink_locked(tracee);
+        if (!kill) continue;
+        /* A blocked tracee, including a vfork parent, must reach delivery. */
+        if (tracee->state == TASK_STOPPED || tracee->state == TASK_BLOCKED) {
+            tracee->child_event = TASK_CHILD_EVENT_NONE;
+            tracee->stop_signal = 0;
+            tracee->wake_tick = 0;
+            tracee->state = TASK_READY;
+        }
+        sched_request_reschedule_all_online();
+    }
+}
+
 /**
- * @brief Publish terminal task state, hand over children and log the first exit.
+ * @brief Commit terminal state after the ptrace exit stop has completed.
  * @param pid Task identifier; PID 1 panics and an absent PID has no exit event.
  * @param code Exit status; repeated calls retain the existing status-update and cleanup semantics.
  * The caller must not hold scheduler_lock. Capture a bounded diagnostic under
  * that lock, update cgroup population and parent links once, and defer resource
  * release until the CPU reservation is quiescent.
  */
-void sched_exit(uint32_t pid, uint64_t code)
+static void sched_exit_finish(uint32_t pid, uint64_t code)
 {
     uint64_t flags;
     bool gpu_owner_quiescent = false;
@@ -692,6 +882,7 @@ void sched_exit(uint32_t pid, uint64_t code)
     uint64_t exit_code = 0;
     char exit_name[SCHED_TASK_NAME_LEN];
     struct task *exiting = NULL;
+    struct pid_namespace *shutdown_namespace = NULL;
     if (pid == 1) bugcheck_panic("Attempted to exit PID 1");
 
     /* Publish the terminal state atomically, but preserve running_cpu until
@@ -709,6 +900,8 @@ void sched_exit(uint32_t pid, uint64_t code)
                 task_copy_identity_text(exit_name, sizeof(exit_name), tasks[i]->name);
             }
             tasks[i]->state = TASK_EXITED;
+            tasks[i]->ptrace_exit_pending = false;
+            tasks[i]->ptrace_signal_ready = false;
             tasks[i]->exit_code = code;
             tasks[i]->child_event = TASK_CHILD_EVENT_NONE;
             tasks[i]->stop_signal = 0;
@@ -716,7 +909,14 @@ void sched_exit(uint32_t pid, uint64_t code)
             break;
         }
     }
-    if (exit_event) sched_reparent_on_exit_locked(exiting);
+    if (exiting && exiting->pid_ns &&
+        pid_namespace_tgid_nr(exiting, exiting->pid_ns) == 1 &&
+        !thread_group_pending(sched_task_tgid(exiting), exiting))
+        shutdown_namespace = pid_namespace_get(exiting->pid_ns);
+    if (exit_event) {
+        sched_reparent_on_exit_locked(exiting);
+        sched_ptrace_tracer_exit_locked(exiting->pid);
+    }
     if (exiting) {
         /* Detach a dying parent before its task slot can be reused. */
         vfork_parent_exit_locked(exiting);
@@ -724,6 +924,10 @@ void sched_exit(uint32_t pid, uint64_t code)
          * after retirement and the mm_release futex work below. */
     }
     kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    if (shutdown_namespace) {
+        pid_namespace_shutdown(shutdown_namespace, pid);
+        pid_namespace_put(shutdown_namespace);
+    }
     if (cgroup2_kick) cgroup2_kick();
     if (exit_event) {
         console_debug("[reliefnt] scheduler task exited pid=%u name=%s code=%llu\n",
@@ -755,6 +959,65 @@ void sched_exit(uint32_t pid, uint64_t code)
     }
 }
 
+/** @copydoc sched_exit */
+void sched_exit(uint32_t pid, uint64_t code)
+{
+    if (pid == 1) bugcheck_panic("Attempted to exit PID 1");
+    struct task *task = sched_find(pid);
+    if (!task || task->state == TASK_EXITED ||
+        (!task->ptrace_exit_pending && !(task->ptrace_tracer_pid &&
+          (task->ptrace_options & LINUX_PTRACE_O_TRACEEXIT)))) {
+        sched_exit_finish(pid, code);
+        return;
+    }
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    /* Linux do_exit() has already committed its local exit status at this
+     * point. SIGKILL releases the stop without replacing that status. */
+    if (!task->ptrace_exit_pending || task->exit_signal == LINUX_SIGKILL) {
+        if (!task->ptrace_exit_pending) {
+            task->exit_code = code;
+            task->ptrace_exit_signal = task->exit_signal;
+        }
+        task->exit_signal = task->ptrace_exit_signal;
+        task->ptrace_exit_pending = true;
+        task->ptrace_stopped = false;
+        task->ptrace_signal_stopped = false;
+        task->ptrace_signal_ready = false;
+        task->child_event = TASK_CHILD_EVENT_NONE;
+        task->stop_signal = 0;
+        task->wake_tick = 0;
+        task->state = TASK_BLOCKED;
+    }
+    sched_request_reschedule_all_online();
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+}
+
+/** @brief Advance a traced exit only after its last live CPU frame is saved.
+ * @param task Quiescent exiting task retained by outer execution ownership.
+ * Completes a core dump before reporting its status, then waits for tracer
+ * resumption or detachment. No task resources are released while stopped.
+ */
+static void sched_ptrace_exit_continue(struct task *task)
+{
+    if (sched_task_pending(task) & (1ULL << (LINUX_SIGKILL - 1))) {
+        kernel_signal_flush(task, false, 1ULL << (LINUX_SIGKILL - 1));
+        kernel_signal_flush(task, true, 1ULL << (LINUX_SIGKILL - 1));
+        struct task *leader = sched_find(sched_task_tgid(task));
+        if (leader) leader->exit_signal = LINUX_SIGKILL;
+        sched_exit_group(sched_task_tgid(task), 128 + LINUX_SIGKILL);
+    }
+    if (task->ptrace_stopped) return;
+    if (task->core_dump && coredump_release_ready && !coredump_release_ready(task)) return;
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    uint32_t tracer_pid = ptrace_exit_locked ? ptrace_exit_locked(task) : 0;
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    if (tracer_pid) {
+        if (ptrace_notify_stop) ptrace_notify_stop(tracer_pid);
+    } else sched_exit_finish(task->pid, task->exit_code);
+}
+
 /**
  * @brief Release private queued signals and shared signals only after the last thread retires.
  * @param task Exited, quiescent task under the kernel execution lock.
@@ -762,8 +1025,11 @@ void sched_exit(uint32_t pid, uint64_t code)
 static void sched_release_task_signals(struct task *task)
 {
     kernel_signal_flush(task, false, UINT64_MAX);
-    if (!thread_group_pending(sched_task_tgid(task), task))
+    if (!thread_group_pending(sched_task_tgid(task), task)) {
+        sched_timer_clear(task);
+        sched_cpu_itimers_exit(task);
         kernel_signal_flush(task, true, UINT64_MAX);
+    }
 }
 
 /**
@@ -777,7 +1043,7 @@ static void sched_release_task_signals(struct task *task)
  */
 void sched_release_task_resources(struct task *task)
 {
-    if (!task || task->kind != TASK_KIND_USER ||
+    if (!task || task->kind != TASK_KIND_USER || task->state != TASK_EXITED ||
         task->running_cpu != SCHED_CPU_NONE ||
         (task->flags & TASK_FLAG_RESOURCES_RELEASED)) {
         return;
@@ -788,6 +1054,7 @@ void sched_release_task_resources(struct task *task)
     if (!kernel_execution_is_outermost()) return;
     ((struct sched_task_object *)task)->fork_cow_reclaim = (struct fork_cow_reclaim_state){0};
 #endif
+    if (task->core_dump && coredump_release_ready && !coredump_release_ready(task)) return;
     if (cgroup2_task_reap) {
         uint64_t cgroup_flags;
         kernel_spin_lock_irqsave(&scheduler_lock, &cgroup_flags);
@@ -808,6 +1075,12 @@ void sched_release_task_resources(struct task *task)
     task_socket_cancel_receive(task);
     task_release_syscall_file(task);
     task_sysv_sem_exit(task);
+    struct ipc_namespace *ipc = task->ipc_ns;
+    task->ipc_ns = NULL;
+    ipc_namespace_put(ipc);
+    struct cgroup_namespace *cgroup_ns = task->cgroup_ns;
+    task->cgroup_ns = NULL;
+    cgroup_namespace_put(cgroup_ns);
 #ifndef CONFIG_SWAP
     futex_task_exit(task);
 #endif
@@ -817,8 +1090,9 @@ void sched_release_task_resources(struct task *task)
         uint64_t vfork_flags;
         kernel_spin_lock_irqsave(&scheduler_lock, &vfork_flags);
         vfork_parent_exit_locked(task);
-        vfork_child_done_locked(task);
+        uint32_t tracer_pid = vfork_child_done_locked(task);
         kernel_spin_unlock_irqrestore(&scheduler_lock, vfork_flags);
+        if (ptrace_notify_stop) ptrace_notify_stop(tracer_pid);
     }
     sched_release_task_signals(task);
 #ifdef CONFIG_SECCOMP_FILTER
@@ -874,13 +1148,16 @@ void sched_release_task_resources(struct task *task)
  */
 void sched_cleanup_poll(uint32_t budget)
 {
-#ifdef CONFIG_SWAP
     static uint32_t cursor;
     if (!kernel_execution_is_outermost() || !task_count) return;
     if (budget > task_count) budget = task_count;
     while (budget--) {
         if (cursor >= task_count) cursor = 0;
         struct task *task = tasks[cursor++];
+        if (task && task->ptrace_exit_pending && task->running_cpu == SCHED_CPU_NONE) {
+            sched_ptrace_exit_continue(task);
+            continue;
+        }
         if (task && task->kind == TASK_KIND_USER && task->state == TASK_EXITED &&
             task->running_cpu == SCHED_CPU_NONE &&
             !(task->flags & (TASK_FLAG_RESOURCES_RELEASED | TASK_FLAG_REAP_IN_PROGRESS))) {
@@ -888,17 +1165,17 @@ void sched_cleanup_poll(uint32_t budget)
             break;
         }
     }
-#else
-    (void)budget;
-#endif
 }
 
 void sched_exit_group(uint32_t tgid, uint64_t code)
 {
+    struct task *leader = sched_find(tgid);
+    uint32_t signal = leader ? leader->exit_signal : 0;
     for (uint32_t i = 0; i < task_count; ++i) {
         struct task *task = tasks[i];
-        if (task && sched_task_tgid(task) == tgid && task->state != TASK_EXITED)
+        if (task && sched_task_tgid(task) == tgid && task->state != TASK_EXITED) {
+            task->exit_signal = signal;
             sched_exit(task->pid, code);
-        else if (task && task->pid == tgid) task->exit_code = code;
+        } else if (task && task->pid == tgid) task->exit_code = code;
     }
 }

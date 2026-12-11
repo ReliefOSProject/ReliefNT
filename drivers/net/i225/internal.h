@@ -99,7 +99,7 @@
 #define I225_EITR_20K      (196u | (1u << 31)) /* 196 * 256 ns, retain timer on writes. */
 
 #define I225_RX_COUNT      256u
-#define I225_TX_COUNT      64u
+#define I225_TX_COUNT      256u
 #define I225_BUFFER_BYTES  2048u
 #define I225_MIN_FRAME     60u /* FCS is appended by the MAC. */
 #define I225_MAX_FRAME     1514u /* Ethernet header + 1500-byte payload, without FCS. */
@@ -128,7 +128,7 @@ struct i225_tx_desc {
 _Static_assert(sizeof(struct i225_rx_desc) == 16, "I225 advanced RX descriptor");
 _Static_assert(sizeof(struct i225_tx_desc) == 16, "I225 advanced TX descriptor");
 _Static_assert(I225_RX_COUNT * sizeof(struct i225_rx_desc) == 4096, "I225 RX ring page");
-_Static_assert(I225_TX_COUNT * sizeof(struct i225_tx_desc) <= 4096, "I225 TX ring page");
+_Static_assert(I225_TX_COUNT * sizeof(struct i225_tx_desc) == 4096, "I225 TX ring page");
 
 struct i225_device {
     struct i225_device *next;

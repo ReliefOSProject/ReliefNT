@@ -267,6 +267,32 @@ int storage_ext4_parse_group_desc(const uint8_t *raw, uint32_t raw_len,
     return 0;
 }
 
+/** @brief Decode signed low seconds and ext4's two extra epoch bits.
+ * @param low On-disk seconds word. @param extra Epoch and nanoseconds, or zero for old inodes.
+ * @return Native timestamp.
+ */
+static struct linux_timespec ext4_decode_time(const uint8_t *low,uint32_t extra)
+{
+    return (struct linux_timespec){
+        (int64_t)(int32_t)ext4_get_le32(low) + ((int64_t)(extra & 3u) << 32),
+        extra >> 2,
+    };
+}
+
+/** @copydoc storage_ext4_encode_time */
+void storage_ext4_encode_time(uint8_t *low,uint8_t *extra,const struct linux_timespec *time)
+{
+    int64_t seconds=time->tv_sec;
+    int64_t maximum=extra ? INT32_MAX + (3LL << 32) : INT32_MAX;
+    if (seconds < INT32_MIN) seconds=INT32_MIN;
+    if (seconds > maximum) seconds=maximum;
+    ext4_put_le32(low,(uint32_t)seconds);
+    if (extra) {
+        uint32_t epoch=(uint32_t)((seconds-(int32_t)seconds)>>32);
+        ext4_put_le32(extra,((uint32_t)time->tv_nsec<<2)|epoch);
+    }
+}
+
 int storage_ext4_parse_inode(const uint8_t *raw, uint32_t raw_len,
                              const struct storage_ext4_super_view *sb,
                              struct ext4_inode_view *out)
@@ -281,9 +307,6 @@ int storage_ext4_parse_inode(const uint8_t *raw, uint32_t raw_len,
     if ((out->mode & EXT2_S_IFMT) == EXT2_S_IFREG ||
         (sb->feature_incompat & EXT4_FEATURE_INCOMPAT_EXTENTS))
         out->size |= (uint64_t)ext4_get_le32(raw + 108) << 32;
-    out->atime = ext4_get_le32(raw + 8);
-    out->ctime = ext4_get_le32(raw + 12);
-    out->mtime = ext4_get_le32(raw + 16);
     out->dtime = ext4_get_le32(raw + 20);
     out->links_count = ext4_get_le16(raw + 26);
     out->blocks = ext4_get_le32(raw + 28);
@@ -300,15 +323,22 @@ int storage_ext4_parse_inode(const uint8_t *raw, uint32_t raw_len,
             out->blocks *= sb->block_size / SECTOR_SIZE;
         }
     }
+    unsigned body=EXT4_GOOD_OLD_INODE_SIZE;
     if (raw_len > 128) {
         if (raw_len < 132) return -RELIEFOS_EINVAL;
         out->extra_isize = ext4_get_le16(raw + 128);
         if (out->extra_isize > raw_len - 128 || (out->extra_isize & 3))
             return -RELIEFOS_EINVAL;
-        unsigned body = 128u + out->extra_isize;
+        body += out->extra_isize;
         out->inline_xattrs = body + 8 <= raw_len &&
             ext4_get_le32(raw + body) == EXT4_XATTR_MAGIC;
     }
+    out->atime=ext4_decode_time(raw+8,body>=EXT4_ATIME_EXTRA_OFFSET+4 ?
+                               ext4_get_le32(raw+EXT4_ATIME_EXTRA_OFFSET):0);
+    out->ctime=ext4_decode_time(raw+12,body>=EXT4_CTIME_EXTRA_OFFSET+4 ?
+                               ext4_get_le32(raw+EXT4_CTIME_EXTRA_OFFSET):0);
+    out->mtime=ext4_decode_time(raw+16,body>=EXT4_MTIME_EXTRA_OFFSET+4 ?
+                               ext4_get_le32(raw+EXT4_MTIME_EXTRA_OFFSET):0);
     for (uint32_t i = 0; i < 60; ++i) out->i_block_raw[i] = raw[40 + i];
     return 0;
 }

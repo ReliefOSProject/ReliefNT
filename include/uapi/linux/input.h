@@ -88,6 +88,8 @@ struct input_absinfo {
 
 #define ABS_X 0x00
 #define ABS_Y 0x01
+#define ABS_Z 0x02
+#define ABS_MAX 0x3f
 
 #define LED_CAPSL 0x01
 #define LED_MAX 0x0f

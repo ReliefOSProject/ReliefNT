@@ -44,6 +44,15 @@ void tmpfs_destroy(struct tmpfs_super *fs);
  */
 int tmpfs_create_anonymous(struct tmpfs_super *fs, uint32_t uid, uint32_t gid,
                             struct storage_node *out);
+/** @brief Allocate an unlinked regular inode for O_TMPFILE on this instance.
+ * @param fs Required live tmpfs filesystem. @param mode Final file mode.
+ * @param value Final inode owner and permission bits.
+ * @param out Receives one temporary inode hold, released by tmpfs_drop.
+ * @return Zero or negative capacity/allocation errno. The inode has link count
+ * zero and remains alive only while held.
+ */
+int tmpfs_create_tmpfile(struct tmpfs_super *fs,uint32_t mode,
+                           const struct reliefos_permissions *value,struct storage_node *out);
 int tmpfs_lookup(struct tmpfs_super *fs, const char *path, struct storage_node *out);
 /** @brief Look up one component using a retained directory inode, even after rename.
  * @param fs Borrowed live filesystem under execution ownership.
@@ -171,6 +180,13 @@ int tmpfs_unlink_child(struct tmpfs_super *fs,uint32_t parent_ino,const char *na
  * no namespace lookup or ownership transfer occurs.
  */
 int tmpfs_link_child(struct tmpfs_super *fs,uint32_t ino,uint32_t parent_ino,const char *name);
+/** @brief Publish an O_TMPFILE inode's first directory link.
+ * @param fs Live tmpfs instance. @param ino Held zero-link regular inode.
+ * @param parent_ino Destination directory. @param name New component.
+ * @return Zero or negative validation/existence/quota/allocation errno.
+ * Success changes the inode link count to one without adding a second inode.
+ */
+int tmpfs_link_tmpfile_child(struct tmpfs_super *fs,uint32_t ino,uint32_t parent_ino,const char *name);
 /** @brief Rename between retained directory inodes without reconstructing paths.
  * @param fs Borrowed live filesystem under execution ownership.
  * @param old_parent_ino Source directory inode number.
@@ -188,8 +204,9 @@ int tmpfs_hold(struct tmpfs_super *fs, uint32_t ino);
 void tmpfs_drop(struct tmpfs_super *fs, uint32_t ino);
 int tmpfs_stat(struct tmpfs_super *fs, uint32_t ino, struct linux_stat_abi *out);
 int tmpfs_permissions(struct tmpfs_super *fs, uint32_t ino, struct reliefos_permissions *value, bool write);
-int tmpfs_utimens(struct tmpfs_super *fs, uint32_t ino, int64_t atime, int64_t mtime, bool set_atime,
-                  bool set_mtime);
+struct linux_timespec;
+int tmpfs_utimens(struct tmpfs_super *fs,uint32_t ino,const struct linux_timespec *atime,
+                  const struct linux_timespec *mtime,bool update_ctime);
 void tmpfs_statfs(struct tmpfs_super *fs, struct linux_statfs_abi *out);
 void tmpfs_set_flags(struct tmpfs_super *fs, uint64_t flags);
 #endif

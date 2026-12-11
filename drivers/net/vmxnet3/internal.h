@@ -6,20 +6,21 @@
 
 /* VMXNET3 revision 1 / UPT 1: x86_64 little-endian wire fields. */
 #define VMX_BAR_BYTES 4096u
-#define VMX_TX_COUNT 64u
-#define VMX_RX_COUNT 64u
+#define VMX_TX_COUNT 128u
+#define VMX_RX_COUNT 256u
 #define VMX_RX_BODY_COUNT 32u
 #define VMX_RXC_COUNT (VMX_RX_COUNT + VMX_RX_BODY_COUNT)
 #define VMX_BUFFER_BYTES 2048u
 #define VMX_FRAME_MAX 1518u
-#define VMX_DATA_PAGES (VMX_TX_COUNT * VMX_BUFFER_BYTES / 4096u)
-#define VMX_RING_PAGES 2u
+#define VMX_TX_DATA_PAGES (VMX_TX_COUNT * VMX_BUFFER_BYTES / 4096u)
+#define VMX_RX_DATA_PAGES (VMX_RX_COUNT * VMX_BUFFER_BYTES / 4096u)
+#define VMX_RING_PAGES 4u
 #define VMX_QUEUE_OFFSET 1024u
 #define VMX_TX_OFFSET 0u
-#define VMX_TXC_OFFSET 1024u
-#define VMX_RX_OFFSET 2048u
-#define VMX_RX_BODY_OFFSET 3072u
-#define VMX_RXC_OFFSET 3584u
+#define VMX_TXC_OFFSET 2048u
+#define VMX_RX_OFFSET 4096u
+#define VMX_RX_BODY_OFFSET 8192u
+#define VMX_RXC_OFFSET 8704u
 #define VMX_REVISION 0u
 #define VMX_UPT 8u
 #define VMX_DS_LOW 0x10u
@@ -46,6 +47,14 @@ struct vmx_desc {
     uint32_t a, b;
 };
 _Static_assert(sizeof(struct vmx_desc) == 16, "VMXNET3 descriptor size");
+_Static_assert(VMX_TX_OFFSET + VMX_TX_COUNT * sizeof(struct vmx_desc) <= VMX_TXC_OFFSET,
+               "TX ring does not overlap TX completion ring");
+_Static_assert(VMX_TXC_OFFSET + VMX_TX_COUNT * sizeof(struct vmx_desc) <= VMX_RX_OFFSET,
+               "TX completion ring does not overlap RX ring");
+_Static_assert(VMX_RX_OFFSET + VMX_RX_COUNT * sizeof(struct vmx_desc) <= VMX_RX_BODY_OFFSET,
+               "RX ring does not overlap RX body ring");
+_Static_assert(VMX_RX_BODY_OFFSET + VMX_RX_BODY_COUNT * sizeof(struct vmx_desc) <= VMX_RXC_OFFSET,
+               "RX body ring does not overlap RX completion ring");
 _Static_assert(VMX_RXC_OFFSET + VMX_RXC_COUNT * 16 <= VMX_RING_PAGES * 4096, "ring allocation");
 
 struct vmx_device {

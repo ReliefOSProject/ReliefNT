@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <reliefnt/sched.h>
+#include <reliefnt/swap.h>
 #include <reliefnt/usercopy.h>
 #include <linux/rseq.h>
 #include <linux/errno.h>
@@ -20,6 +21,8 @@ static int rseq_fixup(struct task *task, struct trap_frame *frame)
     if (user_copy_from_task(task, &area, task->rseq_area, sizeof(area)) < 0)
         return -LINUX_EFAULT;
     if (!area.rseq_cs) return 0;
+    int result = swap_prepare_user_range(task, area.rseq_cs, sizeof(section), false);
+    if (result) return result;
     if (user_copy_from_task(task, &section, area.rseq_cs, sizeof(section)) < 0)
         return -LINUX_EFAULT;
     if (section.version || section.start_ip >= RELIEFNT_USER_TOP ||
@@ -27,6 +30,9 @@ static int rseq_fixup(struct task *task, struct trap_frame *frame)
         section.abort_ip < sizeof(signature) || section.abort_ip >= RELIEFNT_USER_TOP ||
         section.abort_ip - section.start_ip < section.post_commit_offset)
         return -LINUX_EINVAL;
+    result = swap_prepare_user_range(task, section.abort_ip - sizeof(signature),
+                                     sizeof(signature), false);
+    if (result) return result;
     if (user_copy_from_task(task, &signature, section.abort_ip - sizeof(signature),
                              sizeof(signature)) < 0)
         return -LINUX_EFAULT;
@@ -46,14 +52,17 @@ static int rseq_fixup(struct task *task, struct trap_frame *frame)
  * @param frame Live or saved register frame.
  * @param cpu CPU that owns the return-to-user context.
  * @param fixup Whether preemption or a signal interrupted userspace.
- * @return Zero or a negative descriptor/usercopy error.
+ * @return Zero, a negative descriptor/usercopy error, or SWAP_STORAGE_CONTENDED
+ * before any rseq updates have been written.
  */
 int sched_rseq_notify(struct task *task, struct trap_frame *frame,
                        uint32_t cpu, bool fixup)
 {
     if (!task || task->kind != TASK_KIND_USER || !task->rseq_area) return 0;
+    int result = swap_prepare_user_range(task, task->rseq_area, sizeof(struct rseq), true);
+    if (result) return result;
     if (fixup) {
-        int result = rseq_fixup(task, frame);
+        result = rseq_fixup(task, frame);
         if (result < 0) return result;
     }
     /* CPU indices provide per-mm concurrency IDs unique among executing

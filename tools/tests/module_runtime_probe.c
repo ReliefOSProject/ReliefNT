@@ -18,6 +18,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include <linux/openat2.h>
 #include <linux/stat.h>
 
 static void require(int okay,const char *operation)
@@ -235,7 +236,7 @@ static void expect_open_contract(void)
     require(!close(reader) && !close(memory),"close anonymous descriptions");
     int file=open("/dev/shm/open-contract",O_CREAT|O_EXCL|O_RDWR,0600);
     require(file>=0 && write(file,"abc",3)==3 && !close(file),"populate open flag fixture");
-    file=open("/dev/shm/open-contract",O_PATH|O_TRUNC|O_WRONLY|O_CREAT|O_CLOEXEC);
+    file=open("/dev/shm/open-contract",O_PATH|O_TRUNC|O_WRONLY|O_CREAT|O_CLOEXEC,0);
     require(file>=0 && !fstat(file,&metadata) && metadata.st_size==3,"O_PATH ignores write/create/truncate");
     require(fcntl(file,F_GETFD)==FD_CLOEXEC,"O_PATH close-on-exec flag");
     /* musl deliberately emulates fchmod(O_PATH) via /proc after raw EBADF. */
@@ -255,6 +256,57 @@ static void expect_open_contract(void)
     require(!unlink("/dev/shm/open-contract-link") && !unlink("/dev/shm/open-contract"),"remove open flag fixture");
     puts("MODULE_RUNTIME_OPEN anonymous-reopen/truncate O_PATH nofollow exclusive");
 }
+static void expect_tmpfile_contract(const char *path)
+{
+    int directory=open(path,O_RDONLY|O_DIRECTORY);
+    require(directory>=0,"open temporary-file test directory");
+    errno=0;
+    require(openat(directory,".",O_TMPFILE|O_RDONLY,0600)==-1 && errno==EINVAL,
+        "tmpfile requires write access");
+    struct open_how how={.flags=O_TMPFILE|O_RDWR|O_CLOEXEC,.mode=0600};
+    int fd=syscall(SYS_openat2,directory,".",&how,sizeof(how));
+    struct stat attributes;
+    require(fd>=0 && !fstat(fd,&attributes) && S_ISREG(attributes.st_mode) &&
+        !attributes.st_nlink && (attributes.st_mode&0777)==0600,"openat2 creates an anonymous regular file");
+    require(fcntl(fd,F_GETFD)==FD_CLOEXEC && (fcntl(fd,F_GETFL)&O_TMPFILE)==O_TMPFILE,
+        "tmpfile flags are visible on the descriptor");
+    require(write(fd,"temporary",9)==9,"write anonymous tmpfile");
+    require(!linkat(fd,"",directory,"tmpfile-link",AT_EMPTY_PATH) &&
+        !fstat(fd,&attributes) && attributes.st_nlink==1,"link anonymous tmpfile by descriptor");
+    require(!unlinkat(directory,"tmpfile-link",0),"unlink published tmpfile");
+    char bytes[9];
+    require(!fstat(fd,&attributes) && !attributes.st_nlink &&
+        pread(fd,bytes,sizeof(bytes),0)==sizeof(bytes) && !memcmp(bytes,"temporary",sizeof(bytes)),
+        "unlinked tmpfile remains readable by descriptor");
+    errno=0;
+    require(linkat(fd,"",directory,"tmpfile-link",AT_EMPTY_PATH)==-1 && errno==ENOENT,
+        "tmpfile cannot be republished after its last link is removed");
+    require(!close(fd),"close published tmpfile");
+
+    fd=openat(directory,".",O_TMPFILE|O_RDWR|O_EXCL,0600);
+    require(fd>=0,"create exclusive tmpfile");
+    char proc_fd[64],target[256]={0};
+    snprintf(proc_fd,sizeof(proc_fd),"/proc/self/fd/%d",fd);
+    require(readlink(proc_fd,target,sizeof(target)-1)>0 && strstr(target," (deleted)"),
+        "tmpfile descriptor has a disconnected proc link");
+    errno=0;
+    require(linkat(fd,"",directory,"tmpfile-link",AT_EMPTY_PATH)==-1 && errno==ENOENT,
+        "exclusive tmpfile cannot be linked by descriptor");
+    errno=0;
+    require(linkat(AT_FDCWD,proc_fd,directory,"tmpfile-link",AT_SYMLINK_FOLLOW)==-1 && errno==ENOENT,
+        "exclusive tmpfile cannot be linked through proc");
+    require(!close(fd),"close exclusive tmpfile");
+
+    fd=openat(directory,".",O_TMPFILE|O_RDWR,0600);
+    require(fd>=0,"create tmpfile for proc publication");
+    snprintf(proc_fd,sizeof(proc_fd),"/proc/self/fd/%d",fd);
+    require(!linkat(AT_FDCWD,proc_fd,directory,"tmpfile-link",AT_SYMLINK_FOLLOW),
+        "link tmpfile through proc");
+    require(!close(fd) && !unlinkat(directory,"tmpfile-link",0) && !close(directory),
+        "remove published tmpfile");
+    printf("MODULE_RUNTIME_TMPFILE %s openat/openat2, empty-path/proc link, exclusive and close\n",path);
+}
+
 static void expect_metadata_contract(void)
 {
     int memory=(int)syscall(SYS_memfd_create,"module-metadata-contract",2u);
@@ -312,6 +364,7 @@ int main(void)
     choose_cpu(first);
     expect_socket_batches();
     expect_metadata_contract();
+    expect_tmpfile_contract("/dev/shm");
     int fd=open("/standalone.ko",O_RDONLY);require(fd>=0,"open module image");
     struct stat info;require(!fstat(fd,&info) && info.st_size>0,"module stat");
     void *bytes=malloc((size_t)info.st_size);require(bytes!=NULL,"allocate module snapshot");

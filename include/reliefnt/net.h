@@ -194,6 +194,31 @@ int net_socket_wait_writable(int32_t handle);
  * The socket's SO_RCVTIMEO value controls the wait; an unset timeout is infinite.
  */
 int net_socket_wait_readable(int32_t handle);
+struct net_tcp_read_view {
+    uint32_t queued;
+    uint32_t cursor;
+    int error;
+    bool eof;
+};
+/** @brief Snapshot the unread TCP window after polling input.
+ * @param handle Pinned socket. @param view Receives queued bytes, the stream
+ * cursor, pending error and read-side closure. @return Zero or negative errno.
+ */
+int net_socket_read_view(int32_t handle, struct net_tcp_read_view *view);
+/** @brief Copy a validated slice of the current TCP window without polling.
+ * @param handle Pinned socket. @param buffer Writable destination, or NULL
+ * to advance without copying.
+ * @param length Bytes present in the current window. @param offset Peek offset.
+ * @param peek Preserve the queue when true. @return Bytes copied or errno.
+ */
+int net_socket_copy_receive(int32_t handle, void *buffer, uint32_t length,
+                            uint32_t offset, bool peek);
+/** @brief Wait for data beyond a TCP peek cursor, shutdown, or an error.
+ * @param handle Pinned socket. @param cursor Last observed queue start.
+ * @param offset Number of queued bytes already peeked by this receive.
+ * @return One after parking, zero when the receive should retry, or errno.
+ */
+int net_socket_wait_receive(int32_t handle, uint32_t cursor, uint32_t offset);
 #ifdef CONFIG_SWAP
 /** @brief Remove only this socket's readiness registration before page-in wait.
  * @param handle Pinned TCP socket handle. @param task Borrowed waiting task.

@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: Apache-2.0
+obj-$(CONFIG_RELIEFNT_INFLATE) += inflate.o
+obj-$(CONFIG_RELIEFNT_ZSTD_DECOMPRESS) += zstd/

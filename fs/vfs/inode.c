@@ -3,6 +3,7 @@
 #include <reliefnt/page_cache.h>
 #include <reliefnt/permissions.h>
 #include <reliefnt/fsnotify_vfs.h>
+#include <reliefnt/sched.h>
 
 /* Reference backing objects independently of directory links. The storage
  * execution lock protects this list, lookup, unlink and inode allocation. */
@@ -58,7 +59,7 @@ int storage_inode_cache_node(struct storage_node *node)
     if(unused>=128 && victim) {
         ref=*victim;*victim=ref->next;kernel_free(ref);
     }
-    ref=kernel_malloc(sizeof(*ref));if(!ref)return -12;
+    ref=kernel_malloc_accounted(sizeof(*ref));if(!ref)return -12;
     bool collision;
     do {
         if(!++storage_cluster_generation)++storage_cluster_generation;
@@ -106,6 +107,12 @@ bool storage_inode_unlinked(const struct storage_node *node)
     struct storage_inode_ref **link=&storage_inode_refs;
     while(*link && *link!=ref)link=&(*link)->next;
     if(*link)*link=ref->next;kernel_free(ref);return false;
+}
+
+void storage_inode_linked(const struct storage_node *node)
+{
+    struct storage_inode_ref *ref=storage_inode_for_node(node);
+    if(ref && ref->references)ref->unlinked=false;
 }
 
 /** @brief Discard unused cluster inode cache records before volume reuse.
@@ -238,7 +245,7 @@ int storage_inode_get(const struct storage_node *node, struct storage_inode_ref 
                 ref->node.first_cluster == node->first_cluster && ref->node.type == node->type) break;
     }
     if (!ref) {
-        ref=kernel_malloc(sizeof(*ref));
+        ref=kernel_malloc_accounted(sizeof(*ref));
         if(!ref){kernel_execution_unlock_irqrestore(flags);return -ENOMEM;}
         struct storage_volume *previous=NULL;int ret=storage_select_node_volume(node,&previous);
         if(!ret) {
@@ -351,15 +358,25 @@ int storage_write_held_node(struct storage_node *node, uint64_t offset,
     struct storage_volume *previous = NULL;
     kernel_execution_lock_irqsave(&flags);
     int ret = storage_select_node_volume(node, &previous);
+    uint32_t committed = 0;
     if (!ret) {
         storage_begin_mutation();
         ret = storage_inode_mutation_allowed(node);
+        struct storage_node before = *node;
+        bool cached = !(node->flags & STORAGE_NODE_FLAG_TMPFS) && page_cache_has_inode(node);
+        if (!ret && cached) ret = storage_inode_refresh(&before);
         if(!ret) {
             const struct storage_filesystem_ops *ops=g_storage.fs_ops;
-            ret=ops && ops->write ? ops->write(&g_storage,node,offset,buffer,length,written) : -EOPNOTSUPP;
+            ret=ops && ops->write ? ops->write(&g_storage,node,offset,buffer,length,&committed) : -EOPNOTSUPP;
+            if (committed > length) { committed = 0; ret = -EIO; }
+            if (cached && committed) {
+                if (offset > before.size) page_cache_zero_range(node, before.size, offset - before.size);
+                page_cache_write_update(node, offset, buffer, committed);
+            }
         }
     }
     storage_restore_volume(previous);
+    if (written) *written = committed;
     kernel_execution_unlock_irqrestore(flags);
     return ret;
 }
@@ -378,12 +395,26 @@ int storage_truncate_held_node(struct storage_node *node, uint64_t length)
     struct storage_volume *previous = NULL;
     kernel_execution_lock_irqsave(&flags);
     int ret = storage_select_node_volume(node, &previous);
+    struct storage_node before = *node;
+    bool disk_file = node->type == RELIEFOS_FS_TYPE_FILE && !(node->flags & STORAGE_NODE_FLAG_TMPFS);
     if (!ret) {
         storage_begin_mutation();
         ret=storage_inode_mutation_allowed(node);
+        if (!ret && disk_file) ret = storage_inode_refresh(&before);
         if(!ret) {
             const struct storage_filesystem_ops *ops=g_storage.fs_ops;
             ret=ops && ops->truncate ? ops->truncate(&g_storage,node,length) : -EOPNOTSUPP;
+            if (disk_file) {
+                uint64_t size = length;
+                if (ret) {
+                    /* Clustered backends may publish EOF before retiring old blocks. */
+                    struct storage_node after = *node;
+                    size = storage_inode_refresh(&after) ? before.size : after.size;
+                }
+                if (size < before.size) sched_truncate_file_mappings(node, size);
+                if (size > before.size && page_cache_has_inode(node))
+                    page_cache_zero_range(node, before.size, size - before.size);
+            }
         }
     }
     if (!ret) node->size = length;

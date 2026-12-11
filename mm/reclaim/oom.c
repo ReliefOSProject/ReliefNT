@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "internal.h"
 #include <reliefnt/lock.h>
+#include <reliefnt/memcg.h>
 #include <reliefnt/console.h>
 #include <reliefnt/memory_pressure.h>
 #include <reliefnt/memory_stats.h>
@@ -172,22 +173,11 @@ int oom_adj_set(struct task *task, int value, struct task *caller)
     return 0;
 }
 
-enum oom_phase { OOM_PICK, OOM_COUNT, OOM_VERIFY, OOM_FINAL, OOM_SIGNAL, OOM_WAIT };
 /* Repeated snapshot invalidation may end one fault with standard ENOMEM.
  * Advancing an unchanged cursor, however large the MM, consumes no retries. */
 #define OOM_SNAPSHOT_RESTART_LIMIT 8u
-struct oom_cursor {
-    enum oom_phase phase;
-    uint32_t next, member, membership_restarts, device_restarts;
-    struct task_identity *candidate, *best;
-    uint64_t candidate_cr3, candidate_generation, best_cr3, best_generation;
-    uint64_t count_cursor, device_pages, device_revision;
-    int64_t candidate_score, best_score;
-    uint64_t victim_epoch, membership_revision;
-    bool denied, sent, reported, wait_live, wait_new, abandon, revision_valid;
-};
 /* Every reference survives scheduling as a PID identity, never a task pointer. */
-static struct oom_cursor oom;
+static struct oom_cursor global_oom;
 static uint64_t oom_epoch;
 
 /** @brief Test that a task still owns the same incarnation of a root.
@@ -202,18 +192,18 @@ static bool oom_same_root(const struct task *task, uint64_t cr3, uint64_t genera
 }
 
 /** @brief Release a discarded candidate and continue at the next task slot. */
-static void oom_candidate_done(void)
+static void oom_candidate_done(struct oom_cursor *cursor)
 {
-    sched_task_identity_put(oom.candidate); oom.candidate = NULL;
-    ++oom.next; oom.member = 0; oom.denied = false; oom.phase = OOM_PICK;
+    sched_task_identity_put(cursor->candidate); cursor->candidate = NULL;
+    ++cursor->next; cursor->member = 0; cursor->denied = false; cursor->phase = OOM_PICK;
 }
 
 /** @brief Drop retained identities and start a fresh selection. */
-static void oom_reset(void)
+static void oom_reset(struct oom_cursor *cursor)
 {
-    sched_task_identity_put(oom.candidate);
-    sched_task_identity_put(oom.best);
-    oom = (struct oom_cursor){0};
+    sched_task_identity_put(cursor->candidate);
+    sched_task_identity_put(cursor->best);
+    *cursor = (struct oom_cursor){0};
 }
 
 /** @brief Begin a bounded revalidation of every holder of the selected MM.
@@ -221,20 +211,20 @@ static void oom_reset(void)
  * as scalars. After publication, the representative may leave while peers
  * retain the MM; the cursor does not own a task or address-space pointer.
  */
-static void oom_begin_final(void)
+static void oom_begin_final(struct oom_cursor *cursor)
 {
-    oom.phase = OOM_FINAL; oom.member = 0; oom.denied = false;
-    oom.membership_revision = sched_oom_membership_revision();
+    cursor->phase = OOM_FINAL; cursor->member = 0; cursor->denied = false;
+    cursor->membership_revision = sched_oom_membership_revision();
 }
 
 /** @brief Stop signalling an unsafe MM and wait for already published victims.
  * The existing nonzero victim epoch and retained best identity remain owned.
  */
-static void oom_abandon_published(void)
+static void oom_abandon_published(struct oom_cursor *cursor)
 {
-    oom.abandon = true; oom.phase = OOM_WAIT; oom.member = 0;
-    oom.wait_live = oom.wait_new = false;
-    oom.membership_revision = sched_oom_membership_revision();
+    cursor->abandon = true; cursor->phase = OOM_WAIT; cursor->member = 0;
+    cursor->wait_live = cursor->wait_new = false;
+    cursor->membership_revision = sched_oom_membership_revision();
 }
 
 /** @brief Advance OOM selection, publication, or real resource-retirement wait.
@@ -246,177 +236,195 @@ static void oom_abandon_published(void)
  * bounded failure retains the root/epoch for safe revalidation and retirement.
  * Caller holds the sole outer writer; only PID and scalar MM identities persist.
  */
-int memory_oom_advance(uint32_t budget)
+static int oom_advance(struct oom_cursor *cursor, const struct cgroup *group, uint32_t budget)
 {
     if (!kernel_execution_is_outermost()) return -EDEADLK;
     if (budget > 32) budget = 32;
     while (budget) {
         uint64_t membership = sched_oom_membership_revision();
-        if (!oom.revision_valid) {
-            oom.membership_revision = membership; oom.revision_valid = true;
-        } else if (oom.membership_revision != membership) {
-            if (++oom.membership_restarts >= OOM_SNAPSHOT_RESTART_LIMIT) {
-                if (oom.sent) {
+        if (!cursor->revision_valid) {
+            cursor->membership_revision = membership; cursor->revision_valid = true;
+        } else if (cursor->membership_revision != membership) {
+            if (++cursor->membership_restarts >= OOM_SNAPSHOT_RESTART_LIMIT) {
+                if (cursor->sent) {
                     /* The caller may fail, but unmarked peers still belong to
                      * this published root. Resume from a fresh snapshot; only
                      * an actually unsafe holder warrants abandonment. */
-                    if (oom.phase == OOM_WAIT) {
-                        oom.member = 0; oom.wait_live = oom.wait_new = false;
-                        oom.membership_revision = membership;
-                    } else oom_begin_final();
-                    oom.membership_restarts = 0;
-                } else oom_reset();
+                    if (cursor->phase == OOM_WAIT) {
+                        cursor->member = 0; cursor->wait_live = cursor->wait_new = false;
+                        cursor->membership_revision = membership;
+                    } else oom_begin_final(cursor);
+                    cursor->membership_restarts = 0;
+                } else oom_reset(cursor);
                 return -ENOMEM;
             }
-            if (!oom.sent) {
-                uint32_t restarts = oom.membership_restarts;
-                oom_reset(); oom.membership_restarts = restarts;
-                oom.membership_revision = membership; oom.revision_valid = true;
-            } else if (oom.phase == OOM_WAIT) {
-                oom.member = 0; oom.wait_live = oom.wait_new = false;
-                oom.membership_revision = membership;
-            } else oom_begin_final();
+            if (!cursor->sent) {
+                uint32_t restarts = cursor->membership_restarts;
+                oom_reset(cursor); cursor->membership_restarts = restarts;
+                cursor->membership_revision = membership; cursor->revision_valid = true;
+            } else if (cursor->phase == OOM_WAIT) {
+                cursor->member = 0; cursor->wait_live = cursor->wait_new = false;
+                cursor->membership_revision = membership;
+            } else oom_begin_final(cursor);
         }
-        if (oom.phase == OOM_PICK) {
-            struct task *task = sched_task_at(oom.next); --budget;
+        if (cursor->phase == OOM_PICK) {
+            struct task *task = sched_task_at(cursor->next); --budget;
             if (!task) {
-                if (!oom.best) { oom_reset(); return -ENOMEM; }
-                oom_begin_final(); continue;
+                if (!cursor->best) { oom_reset(cursor); return -ENOMEM; }
+                oom_begin_final(cursor); continue;
             }
             if (oom_protected(task) || oom_vfork(task) || task->state == TASK_EXITED ||
+                (group && !cgroup2_memory_task_belongs(task, group)) ||
                 (task->flags & TASK_FLAG_RESOURCES_RELEASED) || !sched_task_as(task)->cr3) {
-                ++oom.next; continue;
+                ++cursor->next; continue;
             }
             uint64_t generation = mm_context_generation_existing(sched_task_as(task));
-            if (!generation || sched_task_identity_get_existing(task, &oom.candidate)) {
-                ++oom.next; continue;
+            if (!generation || sched_task_identity_get_existing(task, &cursor->candidate)) {
+                ++cursor->next; continue;
             }
-            oom.candidate_cr3 = sched_task_as(task)->cr3;
-            oom.candidate_generation = generation;
-            oom.count_cursor = RELIEFNT_USER_BASE; oom.device_pages = 0;
-            oom.device_restarts = 0;
-            oom.device_revision = mm_context_device_revision(sched_task_as(task));
-            oom.member = 0; oom.denied = false; oom.phase = OOM_COUNT;
+            cursor->candidate_cr3 = sched_task_as(task)->cr3;
+            cursor->candidate_generation = generation;
+            cursor->count_cursor = RELIEFNT_USER_BASE; cursor->device_pages = 0;
+            cursor->device_restarts = 0;
+            cursor->device_revision = mm_context_device_revision(sched_task_as(task));
+            cursor->member = 0; cursor->denied = false; cursor->phase = OOM_COUNT;
             continue;
         }
-        if (oom.phase == OOM_COUNT) {
-            struct task *candidate = sched_task_identity_task(oom.candidate);
-            if (!oom_same_root(candidate, oom.candidate_cr3, oom.candidate_generation) ||
+        if (cursor->phase == OOM_COUNT) {
+            struct task *candidate = sched_task_identity_task(cursor->candidate);
+            if (!oom_same_root(candidate, cursor->candidate_cr3, cursor->candidate_generation) ||
                 oom_protected(candidate) || oom_vfork(candidate) || candidate->state == TASK_EXITED) {
-                oom_candidate_done(); continue;
+                oom_candidate_done(cursor); continue;
             }
             struct address_space *as = sched_task_as(candidate);
             uint64_t revision = mm_context_device_revision(as);
-            if (revision != oom.device_revision) {
-                if (++oom.device_restarts >= OOM_SNAPSHOT_RESTART_LIMIT) {
-                    oom_reset(); return -ENOMEM;
+            if (revision != cursor->device_revision) {
+                if (++cursor->device_restarts >= OOM_SNAPSHOT_RESTART_LIMIT) {
+                    oom_reset(cursor); return -ENOMEM;
                 }
-                oom.count_cursor = RELIEFNT_USER_BASE; oom.device_pages = 0;
-                oom.device_revision = revision;
+                cursor->count_cursor = RELIEFNT_USER_BASE; cursor->device_pages = 0;
+                cursor->device_revision = revision;
             }
             uint64_t page = 0;
-            int state = paging_user_pressure_step(as, &oom.count_cursor, &page);
+            int state = paging_user_pressure_step(as, &cursor->count_cursor, &page);
             --budget;
             if (!state) {
                 uint64_t total = as->user_page_count;
-                uint64_t resident = total >= oom.device_pages ? total - oom.device_pages : 0;
-                oom.candidate_score = oom_badness(candidate, resident);
-                oom.phase = OOM_VERIFY;
+                uint64_t resident = total >= cursor->device_pages ? total - cursor->device_pages : 0;
+                cursor->candidate_score = oom_badness(candidate, resident);
+                cursor->phase = OOM_VERIFY;
             } else if (state == 2 &&
                        (address_space_user_page_flags(as, page) & RELIEFNT_PAGE_DEVICE)) {
-                ++oom.device_pages;
+                ++cursor->device_pages;
             }
             continue;
         }
-        if (oom.phase == OOM_VERIFY || oom.phase == OOM_FINAL) {
-            bool final = oom.phase == OOM_FINAL;
-            struct task_identity *identity = final ? oom.best : oom.candidate;
-            uint64_t cr3 = final ? oom.best_cr3 : oom.candidate_cr3;
-            uint64_t generation = final ? oom.best_generation : oom.candidate_generation;
+        if (cursor->phase == OOM_VERIFY || cursor->phase == OOM_FINAL) {
+            bool final = cursor->phase == OOM_FINAL;
+            struct task_identity *identity = final ? cursor->best : cursor->candidate;
+            uint64_t cr3 = final ? cursor->best_cr3 : cursor->candidate_cr3;
+            uint64_t generation = final ? cursor->best_generation : cursor->candidate_generation;
             struct task *candidate = sched_task_identity_task(identity);
             /* Before publication, the selected task proves eligibility. Once
              * published, root/generation plus a fresh holder scan do so: the
              * representative may already have released its MM reference. */
-            if ((!final || !oom.sent) &&
+            if ((!final || !cursor->sent) &&
                 (!oom_same_root(candidate, cr3, generation) || oom_protected(candidate) ||
-                 oom_vfork(candidate) || candidate->state == TASK_EXITED)) {
-                if (final) { oom_reset(); return -EAGAIN; }
-                oom_candidate_done(); continue;
+                 oom_vfork(candidate) || candidate->state == TASK_EXITED ||
+                 (group && !cgroup2_memory_task_belongs(candidate, group)))) {
+                if (final) { oom_reset(cursor); return -EAGAIN; }
+                oom_candidate_done(cursor); continue;
             }
-            struct task *member = sched_task_at(oom.member); --budget;
+            struct task *member = sched_task_at(cursor->member); --budget;
             if (member) {
-                ++oom.member;
+                ++cursor->member;
                 if (oom_same_root(member, cr3, generation) &&
                     (oom_vfork(member) || oom_protected(member)))
-                    oom.denied = true;
+                    cursor->denied = true;
                 continue;
             }
             if (final) {
-                if (oom.denied && oom.sent) { oom_abandon_published(); continue; }
-                if (oom.denied) { oom_reset(); return -EAGAIN; }
-                if (!oom.victim_epoch) {
-                    oom.victim_epoch = ++oom_epoch;
-                    if (!oom.victim_epoch) oom.victim_epoch = ++oom_epoch;
+                if (cursor->denied && cursor->sent) { oom_abandon_published(cursor); continue; }
+                if (cursor->denied) { oom_reset(cursor); return -EAGAIN; }
+                if (!cursor->victim_epoch) {
+                    cursor->victim_epoch = ++oom_epoch;
+                    if (!cursor->victim_epoch) cursor->victim_epoch = ++oom_epoch;
                 }
-                oom.phase = OOM_SIGNAL; oom.member = 0; continue;
+                cursor->phase = OOM_SIGNAL; cursor->member = 0; continue;
             }
-            if (!oom.denied && (!oom.best || oom.candidate_score > oom.best_score)) {
-                sched_task_identity_put(oom.best); oom.best = oom.candidate; oom.candidate = NULL;
-                oom.best_cr3 = cr3; oom.best_generation = generation; oom.best_score = oom.candidate_score;
+            if (!cursor->denied && (!cursor->best || cursor->candidate_score > cursor->best_score)) {
+                sched_task_identity_put(cursor->best); cursor->best = cursor->candidate; cursor->candidate = NULL;
+                cursor->best_cr3 = cr3; cursor->best_generation = generation; cursor->best_score = cursor->candidate_score;
             }
-            oom_candidate_done();
+            oom_candidate_done(cursor);
             continue;
         }
-        struct task *member = sched_task_at(oom.member); --budget;
-        if (oom.phase == OOM_SIGNAL) {
+        struct task *member = sched_task_at(cursor->member); --budget;
+        if (cursor->phase == OOM_SIGNAL) {
             if (!member) {
-                if (!oom.sent) { oom_reset(); return -EAGAIN; }
-                oom.phase = OOM_WAIT; oom.member = 0;
-                oom.wait_live = oom.wait_new = false; continue;
+                if (!cursor->sent) { oom_reset(cursor); return -EAGAIN; }
+                cursor->phase = OOM_WAIT; cursor->member = 0;
+                cursor->wait_live = cursor->wait_new = false; continue;
             }
-            ++oom.member;
-            if (!oom_same_root(member, oom.best_cr3, oom.best_generation)) continue;
+            ++cursor->member;
+            if (!oom_same_root(member, cursor->best_cr3, cursor->best_generation)) continue;
             if (oom_vfork(member) || oom_protected(member)) {
-                if (!oom.sent) { oom_reset(); return -EAGAIN; }
-                oom_abandon_published(); continue;
+                if (!cursor->sent) { oom_reset(cursor); return -EAGAIN; }
+                oom_abandon_published(cursor); continue;
             }
             if (member->state == TASK_EXITED ||
-                sched_oom_victim_marked(member, oom.victim_epoch)) continue;
+                sched_oom_victim_marked(member, cursor->victim_epoch)) continue;
             uint64_t *pending = sched_task_process_pending(member);
             if (!(__atomic_load_n(pending, __ATOMIC_SEQ_CST) & (1ULL << 8))) {
                 int rc = kernel_signal_enqueue(member, true, 9, NULL);
                 if (rc) {
-                    if (!oom.sent) { oom_reset(); return rc; }
-                    oom_abandon_published(); return -EAGAIN;
+                    if (!cursor->sent) { oom_reset(cursor); return rc; }
+                    oom_abandon_published(cursor); return -EAGAIN;
                 }
-                if (!oom.reported) {
+                if (!cursor->reported) {
                     if (memory_event_add) memory_event_add(MEMORY_EVENT_OOM_KILL, 1);
+                    if (cgroup2_memory_report_oom_kill) cgroup2_memory_report_oom_kill(member);
                     console_warn("[memory] oom kill signal published pid=%u\n", member->pid);
-                    oom.reported = true;
+                    cursor->reported = true;
                 }
             }
-            sched_oom_victim_mark(member, oom.victim_epoch);
-            oom.sent = true;
+            sched_oom_victim_mark(member, cursor->victim_epoch);
+            cursor->sent = true;
             sched_wake_fatal(member);
             continue;
         }
         /* The signal itself never counts as reclaimed RAM. */
         if (member) {
-            ++oom.member;
-            if (!oom_same_root(member, oom.best_cr3, oom.best_generation)) continue;
-            if (oom_vfork(member) || oom_protected(member)) oom.abandon = true;
+            ++cursor->member;
+            if (!oom_same_root(member, cursor->best_cr3, cursor->best_generation)) continue;
+            if (oom_vfork(member) || oom_protected(member)) cursor->abandon = true;
             /* A process SIGKILL can exit same-group siblings before this scan
              * marked them. Even on abandonment, their CPU/MM must retire. */
-            if (sched_oom_victim_marked(member, oom.victim_epoch) ||
-                member->state == TASK_EXITED) oom.wait_live = true;
-            else if (!oom.abandon) oom.wait_new = true;
+            if (sched_oom_victim_marked(member, cursor->victim_epoch) ||
+                member->state == TASK_EXITED) cursor->wait_live = true;
+            else if (!cursor->abandon) cursor->wait_new = true;
             continue;
         }
-        if (!oom.abandon && oom.wait_new) {
-            oom.wait_live = oom.wait_new = false; oom_begin_final(); continue;
+        if (!cursor->abandon && cursor->wait_new) {
+            cursor->wait_live = cursor->wait_new = false; oom_begin_final(cursor); continue;
         }
-        if (!oom.wait_live) { oom_reset(); return -EAGAIN; }
-        oom.member = 0; oom.wait_live = oom.wait_new = false; return -EINPROGRESS;
+        if (!cursor->wait_live) { oom_reset(cursor); return -EAGAIN; }
+        cursor->member = 0; cursor->wait_live = cursor->wait_new = false; return -EINPROGRESS;
     }
     return -EAGAIN;
+}
+
+int memory_oom_advance(uint32_t budget)
+{
+    return oom_advance(&global_oom, NULL, budget);
+}
+
+int memory_cgroup_oom(struct oom_cursor *cursor, struct cgroup *group)
+{
+    return oom_advance(cursor, group, 32);
+}
+
+void memory_cgroup_oom_reset(struct oom_cursor *cursor)
+{
+    oom_reset(cursor);
 }

@@ -5,6 +5,7 @@
 #include <reliefnt/types.h>
 #include <reliefos/net_abi.h>
 #include <reliefnt/e1000.h>
+#include <reliefnt/proc_stats.h>
 
 struct net_namespace;
 struct net_nexthop;
@@ -34,7 +35,46 @@ struct net_interface {
     struct net_ipv4_address_state ipv4_address;
     struct e1000_info device; /* Immutable identity retained through registry removal. */
     bool up;
+    struct net_interface *peer; /* Set for both endpoints of a live veth pair. */
+    struct net_namespace *net_ns; /* Borrowed scope of a virtual endpoint. */
+    uint32_t mtu, pending_packets;
+    uint8_t mac[6];
+    struct net_proc_counters counters;
 };
+
+struct net_veth_config {
+    struct net_namespace *net_ns;
+    const char *name;
+    uint32_t index, mtu;
+    const uint8_t *mac;
+    bool up;
+};
+
+struct net_veth_frame {
+    struct net_veth_frame *next;
+    struct net_interface *receiver;
+    uint32_t length;
+    uint8_t data[];
+};
+
+/** @brief Publish both down endpoints, or leave both network tables unchanged. */
+int net_veth_create(const struct net_veth_config *first, const struct net_veth_config *second);
+/** @brief Remove the pair and all its queued packets and protocol state. */
+int net_veth_delete(struct net_interface *iface);
+/** @brief Move a virtual endpoint, clearing its old addresses and routes. */
+int net_veth_move(struct net_interface *iface, struct net_namespace *target, const char *name);
+/** @brief Dequeue an owned frame. The receiver stays borrowed through this turn. */
+struct net_veth_frame *net_veth_receive(void);
+bool net_veth_pending(void);
+
+/** @brief Query Ethernet link properties under network execution ownership. */
+const uint8_t *net_interface_mac(struct net_namespace *ns, uint32_t index);
+bool net_interface_carrier(struct net_namespace *ns, uint32_t index);
+uint32_t net_interface_mtu(const struct net_interface *iface);
+int net_interface_set_mtu(struct net_interface *iface, uint32_t mtu);
+int net_interface_set_mac(struct net_interface *iface, const uint8_t mac[6]);
+void net_interface_counters(struct net_namespace *ns, uint32_t index, struct net_proc_counters *out);
+int net_interface_transmit(struct net_namespace *ns, uint32_t index, const void *frame, uint32_t length);
 
 struct net_ipv4_route {
     uint32_t destination, mask, gateway, ifindex, metric, flags;
@@ -64,6 +104,7 @@ struct net_ipv4_neighbor {
  * @param out Optional output array of copied entries.
  * @param capacity Entry capacity. @return Total live count, including uncopied entries.
  */
+void net_arp_forget_interface(struct net_namespace *ns, uint32_t index);
 uint32_t net_ipv4_neighbors(struct net_namespace *ns, struct net_ipv4_neighbor *out,
                             uint32_t capacity);
 

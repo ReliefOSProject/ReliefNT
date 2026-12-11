@@ -22,6 +22,7 @@ void kernel_spin_unlock_irqrestore(struct kernel_spinlock *lock, uint64_t flags)
 { (void)flags; assert(lock->state); lock->state = 0; }
 struct task *sched_current_task(void) { return current; }
 struct task *sched_find(uint32_t pid) { return pid == 10 ? &readers[0] : pid == 11 ? &readers[1] : NULL; }
+struct task *sched_task_at(uint32_t index) { return index < 2 ? &readers[index] : NULL; }
 int sched_signal_user_process_info(uint32_t pid, int sig, const struct linux_siginfo *info)
 { return kernel_signal_enqueue(sched_find(pid), true, sig, info); }
 void sched_alarm_rearm(struct task *task) { (void)task; }
@@ -46,6 +47,7 @@ int task_allocate_fd(struct task *task, int minimum, struct task_file **out)
 { (void)task; assert(!minimum); if (descriptor.used) return -LINUX_EMFILE; descriptor.used = 1; *out = &descriptor; return 3; }
 void sched_signalfd_reconfigure(struct task *task) { assert(task == current); ++reconfigured; }
 void sched_notify_runnable(void) { ++runnable_notifications; }
+void sched_wake_interruptible(struct task *task) { (void)task; assert(0); }
 void sched_signal_wait_current(uint64_t deadline)
 { assert(!deadline); ++sleeps; current->state = TASK_BLOCKED; }
 
