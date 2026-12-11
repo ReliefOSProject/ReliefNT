@@ -25,14 +25,14 @@ static int parse_value(const char *start, const char *end, uint32_t base,
 /** @brief Validate the complete FAT ownership/mask option set before commit.
  * @param text Optional comma-separated Linux option string.
  * @param out Required result, unchanged on failure.
- * @return Zero or -EINVAL. Defaults are uid/gid zero and masks 0022. Each
+ * @return Zero or -EINVAL. Each
  * umask applies to both masks at its position in the option sequence.
- * Empty input retains the legacy filesystem metadata policy. No I/O or locks.
+ * Options override the initial values supplied by the caller.
  */
 int fat_options_parse(const char *text, struct fat_mount_options *out)
 {
     if (!out) return -EINVAL;
-    struct fat_mount_options options = {.fmask = 0022, .dmask = 0022};
+    struct fat_mount_options options = *out;
     for (const char *p = text; p && *p;) {
         const char *end = p;
         while (*end && *end != ',') ++end;
@@ -53,7 +53,6 @@ int fat_options_parse(const char *text, struct fat_mount_options *out)
         if (gid) options.gid = number;
         if (file || mask) options.fmask = number;
         if (directory || mask) options.dmask = number;
-        options.enabled = true;
         p = *end ? end + 1 : end;
         if (*end && !*p) return -EINVAL;
     }

@@ -25,7 +25,7 @@ DRIVER_V2 = ROOT / "tools/tests/fixtures/driver-api-v2.json"
 
 # Headers that hold user/kernel wire contracts (pre- and post-split).
 WIRE_HEADERS = [
-    "uapi/reliefos/auth_user.h", "uapi/reliefos/fs_abi.h", "uapi/reliefos/net_control.h",
+    "uapi/reliefos/auth_user.h", "uapi/reliefos/fs_abi.h",
     "uapi/reliefos/rootfs.h", "uapi/reliefos/syscall_abi.h",
     "reliefos/audio.h", "reliefos/auth.h", "reliefos/device.h",
     "reliefos/driver.h", "reliefos/elf_abi.h", "reliefos/gpu.h", "reliefos/inputm.h",
@@ -35,7 +35,7 @@ WIRE_HEADERS = [
     "uapi/reliefos/audio_abi.h", "uapi/reliefos/auth_abi.h", "uapi/reliefos/device_abi.h",
     "uapi/reliefos/driver_abi.h", "uapi/reliefos/gpu_abi.h", "uapi/reliefos/inputm_abi.h",
     "uapi/reliefos/net_abi.h",
-    "uapi/reliefos/startup_abi.h", "uapi/reliefos/system_abi.h",
+    "uapi/reliefos/system_abi.h",
     "uapi/reliefos/pty_abi.h", "uapi/reliefos/signal_abi.h",
 ]
 
@@ -45,7 +45,6 @@ CONSTANTS = [
     "RELIEFOS_DRIVER_MODULE_MAGIC", "RELIEFOS_DRIVER_ABI_VERSION",
     "RELIEFOS_DRIVER_CONTROL_IOCTL",
     "RELIEFOS_VT_GETGENERATION", "RELIEFOS_EVIOCSVT",
-    "RELIEFOS_NET_CONTROL_IOCTL",
     "RELIEFOS_IOCTL_GPU_INFO", "RELIEFOS_IOCTL_GPU_CREATE", "RELIEFOS_IOCTL_GPU_DESTROY",
     "RELIEFOS_IOCTL_GPU_RENDER", "RELIEFOS_IOCTL_GPU_DIAGNOSTICS",
     "RELIEFOS_AUTH_ROLE_NONE", "RELIEFOS_AUTH_ROLE_USER", "RELIEFOS_AUTH_ROLE_ADMIN",
@@ -180,6 +179,14 @@ def collect(structs):
 def expected_baseline():
     """Keep the original wire ABI and append only the reviewed v2 services."""
     baseline = json.loads(GOLDEN.read_text())
+    # The private management ioctl was removed after its callers migrated to sockets
+    # and procfs. Keep the historical snapshot intact for ABI review.
+    del baseline["consts"]["RELIEFOS_NET_CONTROL_IOCTL"]
+    for record in tuple(baseline["layout"]):
+        if record.startswith(("reliefos_net_control", "reliefos_startup_")) or record in {
+            "reliefos_dynamic_launch", "reliefos_elf_abi_note",
+        }:
+            del baseline["layout"][record]
     extension = json.loads(DRIVER_V2.read_text())
     api = baseline["layout"]["reliefos_driver_kernel_api"]
     assert baseline["consts"]["RELIEFOS_DRIVER_ABI_VERSION"] == 1, "v1 golden changed"

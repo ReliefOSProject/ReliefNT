@@ -1560,7 +1560,8 @@ static int64_t inet_socket_dispatch(uint64_t number, uint64_t a0, uint64_t a1,
     if (number == __NR_socket && (int)a0 == AF_NETLINK)
         return syscall_netlink(number, a0, a1, a2, a3, a4, 0);
     if (number == __NR_socket && ((int)a0 == AF_PACKET || (a1 & 15) == SOCK_RAW ||
-        ((int)a0 == AF_INET6 && (a1 & 15) == SOCK_DGRAM && a2 == IPPROTO_ICMPV6)))
+        ((a1 & 15) == SOCK_DGRAM &&
+         ((a0 == AF_INET && a2 == IPPROTO_ICMP) || (a0 == AF_INET6 && a2 == IPPROTO_ICMPV6)))))
         return syscall_packet(number, a0, a1, a2, a3, a4, 0);
     if (number == __NR_socket && (a1 & 0xfu) == SOCK_DGRAM)
         return syscall_udp(number, a0, a1, a2, a3, a4, 0);

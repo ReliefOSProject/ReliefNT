@@ -1,6 +1,6 @@
 #include <reliefnt/moduleparam.h>
 /*
- * ReliefOS kernel bootstrap: coordinates early platform initialization.
+ * ReliefNT kernel bootstrap: coordinates early platform initialization.
  * Starts memory, interrupts, drivers, storage and scheduling.
  */
 #include <reliefnt/arch.h>
@@ -184,35 +184,6 @@ static int boot_capture_efi_acpi(struct boot_info *boot)
 }
 
 /**
- * @brief Read the boot theme from the ESP before replacing firmware page tables.
- * @return Zero for the Win95 theme, one for Metro or an absent/unreadable setting.
- */
-static uint32_t boot_load_ui_theme(void)
-{
-    static const char reliefos_path[] = "/reliefos/config/display.conf";
-    static const char win95[] = "theme=win95";
-    char data[4096];
-    size_t len = 0;
-    const char *config;
-
-    if (efi_fs_read_file_into(reliefos_path, data, sizeof(data), &len) < 0) {
-        return 1u;
-    }
-    config = data;
-    for (size_t index = 0; index + sizeof(win95) - 1u <= len; ++index) {
-        size_t matched = 0;
-        while (matched < sizeof(win95) - 1u &&
-               config[index + matched] == win95[matched]) {
-            ++matched;
-        }
-        if (matched == sizeof(win95) - 1u) {
-            return 0u;
-        }
-    }
-    return 1u;
-}
-
-/**
  * @brief Full boot sequence: parse Multiboot2/EFI info, then initialize every kernel subsystem in order and enter userland.
  * @param magic Multiboot2 bootloader handoff magic.
  * @param multiboot_info Physical address of the bootloader-owned information block.
@@ -222,7 +193,6 @@ static uint32_t boot_load_ui_theme(void)
 static void kernel_start(uint32_t magic, uintptr_t multiboot_info)
 {
     bool boot_log_pause;
-    uint32_t boot_theme = 1u;
 
     __asm__ volatile("cli");
     /* The firmware left the legacy PIC unmasked with the PIT running, so IRQ0
@@ -239,7 +209,7 @@ static void kernel_start(uint32_t magic, uintptr_t multiboot_info)
     boot.efi_identity_amd64 = !boot.bios_identity_4g && boot.efi_boot_services_active;
     console_log_configure(boot.cmdline);
     const struct reliefos_system_info *system = reliefnt_system_info();
-    console_info("ReliefOS %s %s booting\n",
+    console_info("%s %s booting\n",
                    system->kernel_name,
                    system->kernel_version);
     console_info("[boot] architecture=%s build=%s bootstrap_stack_bytes=%u\n",
@@ -261,24 +231,16 @@ static void kernel_start(uint32_t magic, uintptr_t multiboot_info)
                     module_index, module->name ? module->name : "(unnamed)",
                     (unsigned long long)module->start, (unsigned long long)bytes);
     }
-    /* Firmware filesystem and GOP access is confined to this pre-paging
-     * window. Snapshot retained data, close the root volume so its pools are
-     * released, then replace stale GRUB maps with the final live EFI map. */
+    /* Capture GOP and platform data before replacing the firmware mappings. */
     bool platform_captured = boot.efi_boot_services_active;
     if (boot.efi_boot_services_active) {
         if (!boot.efi_identity_amd64)
             panic("Active EFI services without EFI amd64 identity mapping");
         if (!boot.efi_system_table || !boot.efi_image_handle)
             panic("EFI boot services active without system table or image handle");
-        efi_fs_init(boot.efi_system_table);
-        boot_theme = boot_load_ui_theme();
         framebuffer_capture_gop(boot.efi_system_table);
-        efi_fs_shutdown();
         if (boot_capture_efi_acpi(&boot) < 0)
             panic("Unable to capture EFI ACPI mapping");
-        /* GetMemoryMap uses the explicit table argument and does not need the
-         * filesystem handle. Capture after close but before replacing firmware
-         * mappings so any released pool pages are reflected in the allocator. */
         if (boot_capture_efi_memory_map(&boot) < 0)
             panic("Unable to exit EFI boot services");
     }
@@ -359,12 +321,10 @@ static void kernel_start(uint32_t magic, uintptr_t multiboot_info)
     input_init();
     vga_console_configure(boot.cmdline, !boot.efi_system_table);
     pty_init();
-    console_set_ui_theme(boot_theme);
     console_enable_framebuffer();
     console_enable_vga_fallback();
-    console_info("[boot] kernel_console=%s theme=%s serial=%s\n",
+    console_info("[boot] kernel_console=%s serial=%s\n",
                  console_vga_text_mode ? "VGA-text" : framebuffer_get()->available ? "framebuffer" : "VGA",
-                 boot_theme == 0u ? "win95" : "metro",
                  serial_com1_available() ? "COM1" : "unavailable");
     sched_init();
     sched_create_idle_task();
@@ -395,24 +355,22 @@ static void kernel_start(uint32_t magic, uintptr_t multiboot_info)
         if(filesystem_ret<0)
             console_error("[boot] filesystem registration failed ret=%d\n",filesystem_ret);
     }
-    bool direct_root = cmdline_has(&boot, "reliefos.direct_root=1") &&
-        storage_try_direct_root(&boot);
     {
-        int memory_root = direct_root ? 0 : storage_initramfs_boot(&boot);
+        int memory_root = storage_initramfs_boot(&boot);
         if(memory_root<0) {
             console_fatal("[boot] initial archive failed ret=%d; boot stopped\n",memory_root);
             kernel_idle_loop();
         }
         console_info("[boot] selecting root source=%s modules=%u\n",
-                     direct_root ? "direct ext4" : memory_root ? "initramfs" : "physical disk",
+                     memory_root ? "initramfs" : "physical disk",
                      boot.module_count);
-        if (!memory_root && !direct_root) storage_mount_boot_root(&boot);
+        if (!memory_root) storage_mount_boot_root(&boot);
         console_log(storage_ready() ? CONSOLE_LOG_INFO : CONSOLE_LOG_ERROR,
                     "[boot] root_ready=%u filesystem=%s\n", (unsigned)storage_ready(),
                     storage_root_filesystem_name());
     }
     if(storage_ready()) {
-        int namespace_ret=storage_namespace_bootstrap(!direct_root);
+        int namespace_ret=storage_namespace_bootstrap();
         if(namespace_ret<0) {
             console_fatal("[reliefnt] initial mount namespace failed ret=%d\n",namespace_ret);
             kernel_idle_loop();
@@ -450,7 +408,6 @@ static void kernel_start(uint32_t magic, uintptr_t multiboot_info)
                  online_cpus, smp_cpu_count(),
                  (unsigned long long)mm_free_memory_kib());
 
-    console_boot_complete();
     console_vt_activate(1, false);
     serial_tx_start();
     userland_enter_first();

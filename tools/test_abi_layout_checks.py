@@ -45,15 +45,15 @@ class ABIChanges(unittest.TestCase):
         self.assertEqual(normalize_decl(prefix + "(unnamed union)::" + suffix),
                          normalize_decl(prefix + suffix))
 
-    def test_net_control_changes_are_still_rejected(self):
+    def test_live_uapi_changes_are_still_rejected(self):
         for key in ("offset", "type", "size", "align"):
             with self.subTest(key=key):
                 current = copy.deepcopy(self.current)
-                record = current["layout"]["reliefos_net_control"]
+                record = current["layout"]["reliefos_net_socket_connect"]
                 if key == "offset":
                     record["members"][0][0] += 4
                 elif key == "type":
-                    record["members"][0][1] = "uint64_t version"
+                    record["members"][0][1] = "uint64_t socket"
                 else:
                     record[key] += 4
                 self.assertTrue(compare_abi(self.expected, current), key)

@@ -97,4 +97,8 @@ void net_packet_input_on(struct net_namespace *ns, uint32_t ifindex, const void 
  * @param ifindex Removed initial-network device. */
 void net_packet_device_detached(uint32_t ifindex);
 
+/* The Linux ping socket group range uses kernel GIDs and is scoped to a netns. */
+void net_ping_group_get(struct net_namespace *ns, uint32_t group[2]);
+void net_ping_group_set(struct net_namespace *ns, const uint32_t group[2]);
+
 #endif

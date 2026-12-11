@@ -927,7 +927,7 @@ static int disk_create_partition_owned(const struct reliefos_disk_partition_crea
                       disk, sector_count);
     disk_gpt_set_filesystem_type(&entries[free_index], request->filesystem);
     disk_gpt_set_name(entries[free_index].name,
-                      request->name[0] ? request->name : "ReliefOS Data");
+                      request->name[0] ? request->name : "Basic data partition");
     ret = disk_gpt_write(disk, &table);
     if (ret < 0) {
         return ret;

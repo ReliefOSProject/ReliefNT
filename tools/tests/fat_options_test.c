@@ -9,9 +9,9 @@
  */
 int main(void)
 {
-    struct fat_mount_options options;
+    struct fat_mount_options options = {0};
     assert(!fat_options_parse("uid=1000,gid=1001,fmask=0133,dmask=0022", &options));
-    assert(options.enabled && options.uid == 1000 && options.gid == 1001);
+    assert(options.uid == 1000 && options.gid == 1001);
     assert(options.fmask == 0133 && options.dmask == 0022);
     assert(!fat_options_parse("umask=077,fmask=033", &options));
     assert(options.fmask == 033 && options.dmask == 077);
@@ -25,7 +25,7 @@ int main(void)
         assert(!memcmp(&before, &options, sizeof(options)));
     }
     assert(!fat_options_parse("uid=4294967294", &options) && options.uid == 4294967294u);
-    assert(!fat_options_parse("", &options) && !options.enabled);
+    assert(!fat_options_parse("", &options) && options.uid == 4294967294u);
     assert(fat_options_parse("uid=0", NULL) == -22);
     puts("PASS Linux FAT uid/gid, octal masks, option ordering, malformed input and atomic failure");
 }

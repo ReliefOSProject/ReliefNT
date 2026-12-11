@@ -206,8 +206,6 @@ struct storage_inode_ref {
     bool unlinked;
     /* FAT-family inode metadata survives renamed/unlinked directory records.
      * Shared by all aliases; first population uses a held parent directory. */
-    bool permissions_valid;
-    struct reliefos_permissions permissions;
     bool times_valid;
     struct storage_inode_times times;
 };

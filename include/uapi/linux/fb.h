@@ -89,6 +89,8 @@ _Static_assert(sizeof(struct fb_cmap) == 40,
 #define FBIOGET_FSCREENINFO 0x4602UL
 #define FBIOGETCMAP 0x4604UL
 #define FBIOPUTCMAP 0x4605UL
+#define FB_VMODE_YWRAP 256u
+
 #define FBIOPAN_DISPLAY 0x4606UL
 #define FBIOBLANK 0x4611UL
 

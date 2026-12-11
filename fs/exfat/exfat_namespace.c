@@ -1,7 +1,6 @@
 #include "internal.h"
 #include <linux/mount.h>
 
-static int exfat_delete_acl_metadata_file(const struct storage_node *directory);
 
 
 /* Reconstruct the selected record reference from its retained inode identity,
@@ -75,37 +74,11 @@ int exfat_mkdir_child(const struct storage_node *parent,const char *name,struct 
 }
 
 
-static int exfat_delete_acl_metadata_file(const struct storage_node *directory)
-{
-    struct storage_node metadata;
-    struct exfat_dir_ref metadata_ref;
-    int ret;
-
-    ret = exfat_find_in_dir_ref(directory->first_cluster,
-                                (directory->flags & STORAGE_NODE_FLAG_EXFAT_NOFAT) != 0,
-                                "LEONACL.SYS", &metadata, &metadata_ref);
-    if (ret == -2) return 0;
-    if (ret < 0) return ret;
-    if (metadata.type != RELIEFOS_FS_TYPE_FILE) return -5;
-    ret = exfat_delete_entry(&metadata_ref);
-    if (ret == 0) {
-        bool retained=storage_inode_unlinked(&metadata);
-        storage_cache_invalidate();
-        if(retained)return 0;
-        ret = exfat_free_clusters(metadata.first_cluster,
-                                  (metadata.flags & STORAGE_NODE_FLAG_EXFAT_NOFAT) != 0,
-                                  metadata.size);
-        if (!ret) page_cache_forget_node(&metadata);
-    }
-    return ret;
-}
-
 int exfat_remove_child(const struct storage_node *parent,const char *name,bool directory)
 {
     if(!parent || !name || parent->volume_id!=g_storage.volume_id)return -22;
     if(g_storage.mount_flags&MS_RDONLY)return -30;
     if(parent->type!=RELIEFOS_FS_TYPE_DIR)return -20;
-    if(storage_text_eq_ci(name,"LEONACL.SYS"))return -1;
     struct storage_node node;struct exfat_dir_ref ref;
     int ret=exfat_find_in_dir_ref(parent->first_cluster,
         !!(parent->flags&STORAGE_NODE_FLAG_EXFAT_NOFAT),name,&node,&ref);
@@ -116,9 +89,6 @@ int exfat_remove_child(const struct storage_node *parent,const char *name,bool d
         if(ret<=0)return ret ? ret : -39;
     }
     storage_begin_mutation();
-    if(directory) {
-        ret=exfat_delete_acl_metadata_file(&node);if(ret)return ret;
-    }
     ret=exfat_delete_entry(&ref);if(ret)return ret;
     bool retained=storage_inode_unlinked(&node);storage_cache_invalidate();
     if (!retained) ret=exfat_free_clusters(node.first_cluster,
@@ -147,7 +117,6 @@ int exfat_rename_child(const struct storage_node *directory,const char *old_name
        destination->volume_id!=g_storage.volume_id)return -22;
     if(directory->type!=RELIEFOS_FS_TYPE_DIR || destination->type!=RELIEFOS_FS_TYPE_DIR)return -20;
     if(g_storage.mount_flags&MS_RDONLY)return -30;
-    if(storage_text_eq_ci(old_name,"LEONACL.SYS") || storage_text_eq_ci(new_name,"LEONACL.SYS"))return -1;
     struct storage_node parent=*directory,node,existing;
     struct exfat_dir_ref parent_ref,ref,target_ref;int ret;
     {
@@ -189,7 +158,6 @@ int exfat_rename_child(const struct storage_node *directory,const char *old_name
             return restore_data ? restore_data : restore_times ? restore_times : ret;
         }
         *committed=true;
-        if (existing.type == RELIEFOS_FS_TYPE_DIR) ret = exfat_delete_acl_metadata_file(&existing);
         bool retained=storage_inode_unlinked(&existing);
         struct storage_node moved=node;
         moved.entry_id=(uint64_t)target_ref.directory_cluster<<32 | target_ref.first_entry |

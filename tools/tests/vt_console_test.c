@@ -3,7 +3,6 @@
 #include <stdio.h>
 #include <string.h>
 #include "modules/console.h"
-#include "../../drivers/video/framebuffer/boot_logo.c"
 
 void *kernel_malloc(size_t size) { return malloc(size); }
 void kernel_free(void *ptr) { free(ptr); }

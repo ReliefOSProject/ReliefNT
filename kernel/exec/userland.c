@@ -30,7 +30,6 @@
 #include <reliefnt/smp.h>
 #include <reliefnt/userland.h>
 #include <reliefnt/vdso.h>
-#include <reliefos/layout.h>
 #include <reliefnt/permissions.h>
 #include <reliefnt/user_namespace.h>
 #include <reliefnt/net.h>
@@ -39,7 +38,6 @@
 #include <reliefnt/workqueue.h>
 #include <reliefnt/deferred.h>
 #include <reliefnt/kthread.h>
-#include "runtime.h"
 #include "pending.h"
 #include "../init/init_program.h"
 #include "../../fs/initramfs/boot.h"
@@ -1118,13 +1116,7 @@ void userland_init(const struct boot_info *boot)
         console_fatal("[reliefnt] initial mount namespace is unavailable\n");
         kernel_idle_loop();
     }
-    int runtime_ret = userland_prepare_runtime(namespace);
-    if (runtime_ret < 0) {
-        console_error("[reliefnt] runtime directory initialization failed ret=%d\n", runtime_ret);
-        kernel_idle_loop();
-    }
-
-    const char *env[] = {"PATH=" RELIEFOS_DEFAULT_PATH, "HOME=/root", "PWD=/",
+    const char *env[] = {"PATH=/sbin:/usr/sbin:/bin:/usr/bin", "HOME=/root", "PWD=/",
                         "TERM=xterm-256color", NULL};
     char init_path[256];
     int init_ret=init_program_path(boot ? boot->cmdline : NULL,storage_initramfs_active(),init_path,sizeof(init_path));

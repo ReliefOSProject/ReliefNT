@@ -154,19 +154,6 @@ static int device_metadata(const struct storage_node *node,
     return 0;
 }
 
-static bool metadata_path(const char *path)
-{
-    const char *base = path;
-    for (const char *p = path; *p; ++p) if (*p == '/') base = p + 1;
-    const char *name = "LEONACL.SYS";
-    while (*base && *name) {
-        char ch = *base++;
-        if (ch >= 'a' && ch <= 'z') ch -= 'a' - 'A';
-        if (ch != *name++) return false;
-    }
-    return !*base && !*name;
-}
-
 int fs_virtual_permissions(const char *intrinsic,const struct storage_node *node,
                               struct reliefos_permissions *value,bool write)
 {
@@ -279,8 +266,6 @@ int fs_permissions_check_path(const struct task *task,const struct vfs_path *pat
 {
     const struct storage_node *node=vfs_path_node(path);
     if(!node || access&~(FS_ACCESS_READ|FS_ACCESS_WRITE|FS_ACCESS_EXEC))return -RELIEFOS_EINVAL;
-    const char *name=vfs_path_name(path);
-    if((access&FS_ACCESS_WRITE) && name && metadata_path(name))return -RELIEFOS_EPERM;
     uint64_t flags=vfs_path_mount_flags(path);
     /* Linux inode_permission enforces readonly for regular files, directories
      * and symlinks; device/FIFO/socket data is not stored on that mount. */

@@ -112,6 +112,17 @@ void net_handle_ipv4_on(struct net_namespace *ns, uint32_t ifindex, const uint8_
         net_udp_error_input(ns, ifindex, icmp + 8, icmp_len - 8, &extended, &offender);
         return;
     }
+    if (icmp[0] == ICMP_ECHO_REQUEST && !icmp[1] && src_ip &&
+        src_ip != UINT32_MAX && (src_ip >> 28) < 14 &&
+        net_interface_for_ipv4(ns, dst_ip) && icmp_len <= 1480) {
+        uint8_t reply[1480];
+        net_memcpy(reply, icmp, icmp_len);
+        reply[0] = ICMP_ECHO_REPLY;
+        net_put_u16(reply + 2, 0);
+        net_put_u16(reply + 2, net_checksum(reply, icmp_len));
+        net_ipv4_send_raw_on(ns, ifindex, src_ip, dst_ip, IPV4_PROTO_ICMP,
+                             false, reply, icmp_len);
+    }
     if (icmp[0] == ICMP_ECHO_REPLY && ping_wait &&
         (!ping_wait->ifindex || ping_wait->ifindex == ifindex) &&
         src_ip == ping_wait->target_ip &&
@@ -131,7 +142,7 @@ void net_handle_ipv4_on(struct net_namespace *ns, uint32_t ifindex, const uint8_
  * @param header_included True when data already contains an IPv4 header.
  * @param data Borrowed validated message payload under the execution lock.
  * @param length Payload bytes.
- * @return Bytes accepted or negative errno. Loopback routes return ENETUNREACH. No fragmentation is implemented.
+ * @return Bytes accepted or negative errno. No fragmentation is implemented.
  */
 int net_ipv4_send_raw_on(struct net_namespace *ns, uint32_t ifindex, uint32_t destination, uint32_t source, uint8_t protocol,
                       bool header_included, const void *data, uint32_t length)
@@ -144,7 +155,6 @@ int net_ipv4_send_raw_on(struct net_namespace *ns, uint32_t ifindex, uint32_t de
     struct net_ipv4_path path;
     int route = net_ipv4_route_lookup(ns, destination, source, ifindex, &path);
     if (route < 0) return route;
-    if (path.ifindex == NET_IF_LOOPBACK) return -LINUX_ENETUNREACH;
     ifindex = path.ifindex;
     source = path.source;
     if (header_included) {
@@ -164,10 +174,16 @@ int net_ipv4_send_raw_on(struct net_namespace *ns, uint32_t ifindex, uint32_t de
         net_put_u16(ip + 10, net_checksum(ip, 20));
         net_memcpy(ip + 20, data, length);
     }
+    net_put_u16(frame + 12, ETH_TYPE_IPV4);
+    if (path.ifindex == NET_IF_LOOPBACK) {
+        net_packet_input_on(ns, ifindex, frame, length + header + 14);
+        if (ip[9] == IPV4_PROTO_ICMP)
+            net_handle_ipv4_on(ns, ifindex, frame, length + header + 14, NULL, NULL, NULL);
+        return (int)length;
+    }
     if (destination == UINT32_MAX) net_memcpy(frame, net_broadcast_mac, 6);
     else if (net_resolve_mac_on(ns, ifindex, path.next_hop, 1000, frame) < 0) return -LINUX_EHOSTUNREACH;
     net_memcpy(frame + 6, net_interface_mac(ns, ifindex), 6);
-    net_put_u16(frame + 12, 0x0800);
     int ret = net_interface_transmit(ns, ifindex, frame, length + header + 14);
     return ret < 0 ? ret : (int)length;
 }

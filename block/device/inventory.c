@@ -12,7 +12,7 @@ static bool storage_disk_name_used(uint32_t name,uint32_t before,bool virtio)
     for(uint32_t i=0;i<before;++i) {
         const struct install_disk_state *disk=&g_install_disks[i];
         if(disk->present && disk->transport!=STORAGE_TRANSPORT_MEMORY &&
-           disk->transport!=STORAGE_TRANSPORT_NVME && disk->name_index==name &&
+           disk->transport!=STORAGE_TRANSPORT_NVME && disk->transport!=STORAGE_TRANSPORT_MAPPER && disk->name_index==name &&
            (disk->transport==STORAGE_TRANSPORT_VIRTIO)==virtio)return true;
     }
     return false;
@@ -74,7 +74,9 @@ int storage_refresh_disks(void)
                     .transport=info.transport,.bus=info.bus,.slot=info.slot,.function=info.function,
                     .port=info.port,.nvme_controller_index=info.controller,.nvme_nsid=info.namespace_id,
                     .sector_count=info.blocks,.logical_block_size=info.block_size,.flags=info.flags};
-                if(info.transport==STORAGE_TRANSPORT_MEMORY)disk->name_index=info.controller;
+                if(info.transport==STORAGE_TRANSPORT_MAPPER)
+                    disk->name_index=(info.device & 255u)|((info.device>>12)&0xfff00u);
+                else if(info.transport==STORAGE_TRANSPORT_MEMORY)disk->name_index=info.controller;
                 else if(info.transport!=STORAGE_TRANSPORT_NVME) {
                     bool virtio=info.transport==STORAGE_TRANSPORT_VIRTIO;
                     bool known=false;
@@ -133,7 +135,7 @@ int storage_inventory_snapshot(struct reliefos_install_disk *disks,uint32_t capa
     uint32_t count=0;
     for(uint32_t i=0;i<g_install_disk_count;++i) {
         const struct install_disk_state *disk=&g_install_disks[i];
-        if(!disk->present || (installable && disk->transport==STORAGE_TRANSPORT_MEMORY))continue;
+        if(!disk->present || (installable && (disk->transport==STORAGE_TRANSPORT_MEMORY || disk->transport==STORAGE_TRANSPORT_MAPPER)))continue;
         if(count<capacity) {
             struct reliefos_install_disk *out=&disks[count];
             *out=(struct reliefos_install_disk){.id=i,.port=disk->transport==STORAGE_TRANSPORT_NVME ?

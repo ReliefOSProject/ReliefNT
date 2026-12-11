@@ -17,6 +17,7 @@ struct in_pktinfo {
 };
 
 #define IPPROTO_IP 0
+#define IPPROTO_ICMP 1
 #define SOL_IP 0
 #define IP_TOS 1
 #define IP_TTL 2

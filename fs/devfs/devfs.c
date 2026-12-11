@@ -46,6 +46,7 @@ static const struct storage_dev_entry storage_dev_entries[] = {
     {"stderr",    STORAGE_DEV_KIND_CONSOLE,  RELIEFOS_FS_TYPE_DEVICE, 0},
     {"input",     STORAGE_DEV_KIND_INPUT_DIR, RELIEFOS_FS_TYPE_DIR, 1},
     {"snd",       STORAGE_DEV_KIND_SND_DIR,   RELIEFOS_FS_TYPE_DIR, 1},
+    {"mapper",    STORAGE_DEV_KIND_MAPPER_DIR, RELIEFOS_FS_TYPE_DIR, 1},
     {"disk",      STORAGE_DEV_KIND_DISK_DIR, RELIEFOS_FS_TYPE_DIR, 1},
     {"pts",       STORAGE_DEV_KIND_PTS_DIR,   RELIEFOS_FS_TYPE_DIR, 1},
     {"shm",       0,                          RELIEFOS_FS_TYPE_DIR, 1},
@@ -186,6 +187,16 @@ int storage_devfs_lookup(const char *resolved,struct storage_node *out)
         if (ret == 0) return 0;
         return -2;
     }
+    if (storage_text_eq(resolved, "/dev/mapper") ||
+        storage_text_eq(resolved, "/dev/mapper/control")) {
+        bool directory = storage_text_eq(resolved, "/dev/mapper");
+        if (out) *out = (struct storage_node){
+            .type = directory ? RELIEFOS_FS_TYPE_DIR : RELIEFOS_FS_TYPE_DEVICE,
+            .flags = directory ? STORAGE_NODE_FLAG_DEV_DIR : STORAGE_NODE_FLAG_DEV_NODE,
+            .first_cluster = directory ? STORAGE_DEV_KIND_MAPPER_DIR : STORAGE_DEV_KIND_MAPPER_CONTROL,
+        };
+        return 0;
+    }
     if ((storage_text_eq(resolved, "/dev/disk") ||
                             storage_text_eq(resolved, "/dev/disk/by-partuuid"))) {
         if (out) *out = (struct storage_node){
@@ -204,8 +215,7 @@ int storage_devfs_lookup(const char *resolved,struct storage_node *out)
         };
         return ret;
     }
-    /* /dev/shm is a real writable directory in the root backend. Boot resets
-     * its contents before userspace; do not synthesize a read-only dev node. */
+    /* The /dev/shm mount is managed by userspace. */
     if (!storage_text_eq(resolved, "/dev/shm") &&
         __builtin_strncmp(resolved, "/dev/shm/", 9) != 0 && storage_strlen(resolved) > 5u &&
         (resolved[0] == '/' && (resolved[1] == 'd' || resolved[1] == 'D') &&
@@ -293,6 +303,13 @@ int storage_devfs_readdir_node(const struct storage_node *node,uint64_t *cursor,
             ++*cursor;
             entry->type = RELIEFOS_FS_TYPE_DIR;
             storage_copy_text(entry->name, sizeof(entry->name), "by-partuuid");
+            return 1;
+        }
+        if (node->first_cluster == STORAGE_DEV_KIND_MAPPER_DIR) {
+            if (*cursor) return 0;
+            ++*cursor;
+            entry->type = RELIEFOS_FS_TYPE_DEVICE;
+            storage_copy_text(entry->name, sizeof(entry->name), "control");
             return 1;
         }
         if (node->first_cluster == STORAGE_DEV_KIND_PARTUUID_DIR) {

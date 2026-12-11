@@ -159,7 +159,7 @@ static bool device_valid(const struct block_device_registration *registration)
         ((info->flags&(BLOCK_DEVICE_READ_ONLY|BLOCK_DEVICE_WRITE_THROUGH)) || ops->flush);
 }
 
-/** @brief Enable an optical view of a still-live, unchanged backing disk.
+/** @brief Enable a read-only view of a still-live, unchanged backing disk.
  * Caller holds the registry lock. The source reference keeps the identity valid
  * during admission. Retain the core identity without pinning transport code.
  */
@@ -180,7 +180,7 @@ static int bind_map_locked(struct block_device *device, struct block_device *sou
 
 /** @brief Reserve a dev_t and publish it after establishing lifetime ownership.
  * @param registration Persistent immutable descriptor and driver-owned context.
- * @param source Optional pinned backing disk for a built-in optical view.
+ * @param source Optional pinned backing disk for a built-in read-only view.
  * @param generation Backing disk's verified write generation, or zero.
  * @param allocation Optional memory to retire with the registered device.
  * @return Zero or a negative errno. No allocation or callback under device_lock.
@@ -229,12 +229,58 @@ int register_block_readonly_map(const struct block_device_registration *registra
                                 const struct block_device_ref *source, uint64_t generation,
                                 void *allocation)
 {
-    const uint32_t flags = BLOCK_DEVICE_READ_ONLY | BLOCK_DEVICE_OPTICAL;
+    const uint32_t flags = BLOCK_DEVICE_READ_ONLY;
     if (!registration || registration->owner || (registration->info.flags & flags) != flags ||
         !source || !source->device || !generation ||
         (source->device->registration->info.flags & BLOCK_DEVICE_OPTICAL))
         return -EINVAL;
     return device_register(registration, source->device, generation, allocation);
+}
+
+/** @brief Observe the references used for deferred removal. */
+int block_map_open_count(uint64_t number)
+{
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&device_lock, &flags);
+    int result = -ENODEV;
+    for (struct block_device *device = devices; device; device = device->next) {
+        if (device->registration->info.device == number && device->backing) {
+            result = device->users > INT32_MAX ? INT32_MAX : (int)device->users;
+            break;
+        }
+    }
+    kernel_spin_unlock_irqrestore(&device_lock, flags);
+    return result;
+}
+
+/** @brief Remove an idle map or retire it when its final open reference drops. */
+int block_map_remove(uint64_t number, bool deferred)
+{
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&device_lock, &flags);
+    struct block_device *device = devices;
+    while (device && (device->registration->info.device != number || !device->backing))
+        device = device->next;
+    int result = -ENODEV;
+    struct block_device *retired = NULL;
+    if (device) {
+        if (!device->users) {
+            device_unlink_locked(device);
+            retired = device;
+            result = 0;
+        } else if (deferred) {
+            device->autoclear = true;
+            result = 0;
+        } else {
+            result = -EBUSY;
+        }
+    }
+    kernel_spin_unlock_irqrestore(&device_lock, flags);
+    if (retired) {
+        device_put(retired);
+        devtmpfs_notify();
+    }
+    return result;
 }
 
 /** @brief Unpublish only an idle descriptor, preserving active open/mount users.
@@ -335,16 +381,10 @@ void block_device_put(struct block_device_ref *reference)
 {
     if(!reference || !reference->device)return;
     struct block_device *device=reference->device;
-    uint64_t lease = reference->map_lease;
     *reference=(struct block_device_ref){0};
     struct module *owner=device->registration->owner;
     uint64_t flags;kernel_spin_lock_irqsave(&device_lock,&flags);--device->users;
     struct block_device *retire = NULL;
-    struct block_device *view = device->mapped;
-    if (lease && view && view->registration->info.device == lease) {
-        view->autoclear = true;
-        if (!view->users) retire = view;
-    }
     if (device->autoclear && device->linked && !device->users) retire = device;
     if (retire) device_unlink_locked(retire);
     kernel_spin_unlock_irqrestore(&device_lock,flags);

@@ -90,7 +90,6 @@ int fat32_remove_child(const struct storage_node *parent,const char *name,bool d
     if(!parent || !name || parent->volume_id!=g_storage.volume_id)return -22;
     if(g_storage.mount_flags&MS_RDONLY)return -30;
     if(parent->type!=RELIEFOS_FS_TYPE_DIR)return -20;
-    if(storage_text_eq_ci(name,"LEONACL.SYS"))return -1;
     struct storage_node node;
     int ret=fat32_find_in_dir(parent->first_cluster,name,&node);if(ret)return ret;
     if((node.type==RELIEFOS_FS_TYPE_DIR)!=directory)return directory ? -20 : -21;
@@ -99,9 +98,6 @@ int fat32_remove_child(const struct storage_node *parent,const char *name,bool d
         if(ret<=0)return ret ? ret : -39;
     }
     storage_begin_mutation();
-    if(directory) {
-        ret=fat32_delete_acl_metadata_file(node.first_cluster);if(ret)return ret;
-    }
     ret=fat32_delete_dirent(parent->first_cluster,name,NULL);if(ret)return ret;
     bool retained=storage_inode_unlinked(&node);
     storage_cache_invalidate();
@@ -160,7 +156,6 @@ int fat32_rename_child(const struct storage_node *parent,const char *old_name,
        destination->volume_id!=g_storage.volume_id)return -22;
     if(parent->type!=RELIEFOS_FS_TYPE_DIR || destination->type!=RELIEFOS_FS_TYPE_DIR)return -20;
     if(g_storage.mount_flags&MS_RDONLY)return -30;
-    if(storage_text_eq_ci(old_name,"LEONACL.SYS") || storage_text_eq_ci(new_name,"LEONACL.SYS"))return -1;
     int ret=fat32_validate_name(new_name);if(ret)return ret;
     struct storage_node node,existing;struct fat32_dirent deleted;uint32_t first_cluster;
     if (parent->first_cluster==destination->first_cluster && storage_text_eq_ci(old_name,new_name))return 0;
@@ -182,6 +177,7 @@ int fat32_rename_child(const struct storage_node *parent,const char *old_name,
         if (ret < 0) return ret;
         struct fat32_dirent saved = target.dirent;
         fat32_copy_rename_times(&target.dirent,&source.dirent);
+        target.dirent.attr = source.dirent.attr;
         target.dirent.first_cluster_hi = (uint16_t)(node.first_cluster >> 16);
         target.dirent.first_cluster_lo = (uint16_t)node.first_cluster;
         target.dirent.size = node.type == RELIEFOS_FS_TYPE_FILE ? (uint32_t)node.size : 0;
@@ -197,7 +193,6 @@ int fat32_rename_child(const struct storage_node *parent,const char *old_name,
             return ret;
         }
         *committed=true;
-        if (existing.type == RELIEFOS_FS_TYPE_DIR) ret = fat32_delete_acl_metadata_file(existing.first_cluster);
         bool retained=storage_inode_unlinked(&existing);
         struct storage_node moved=node;
         moved.entry_id=(uint64_t)target.entry_cluster<<32 | target.entry_offset;
@@ -213,7 +208,7 @@ int fat32_rename_child(const struct storage_node *parent,const char *old_name,
     first_cluster = node.first_cluster;
     storage_begin_mutation();
     ret = fat32_create_dirent(destination->first_cluster,new_name,
-                              node.type == RELIEFOS_FS_TYPE_DIR ? FAT32_ATTR_DIRECTORY : FAT32_ATTR_ARCHIVE,
+                              source.dirent.attr,
                               first_cluster, node.type == RELIEFOS_FS_TYPE_FILE ? (uint32_t)node.size : 0);
     if (ret < 0) {
         return ret;

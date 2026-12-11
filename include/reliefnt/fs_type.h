@@ -18,7 +18,7 @@ struct fs_mount_request {
     const char *options;
     const struct storage_node *source_node;
     uint64_t flags;
-    uint32_t uid,gid;
+    uint32_t uid, gid, umask;
 };
 
 /* Immutable from registration until the last admitted reference retires.

@@ -174,7 +174,6 @@ ioremap tools/test_ioremap.py
 filesystem_cache_lifetime tools/test_filesystem_cache_lifetime.py
 block_registry tools/test_block_registry.py
 initcall_order tools/test_initcall_order.py
-sidecar_directories tools/test_sidecar_directories.py
 dos_time tools/test_dos_time.py
 block_volume tools/test_block_volume.py
 module_guest_guards tools/test_module_guest_guards.py

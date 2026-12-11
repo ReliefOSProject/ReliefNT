@@ -89,6 +89,11 @@ int storage_disk_device_name(uint32_t disk_id, int32_t partition_index,
         !g_install_disks[disk_id].present) return -2;
     disk = &g_install_disks[disk_id];
     out[0] = 0;
+    if(disk->transport==STORAGE_TRANSPORT_MAPPER) {
+        if(partition_index!=-1)return -ENOENT;
+        if(storage_path_append_text(out,capacity,&position,"/dev/dm-"))return -EINVAL;
+        return storage_path_append_u32(out,capacity,&position,disk->name_index);
+    }
     if(disk->transport==STORAGE_TRANSPORT_MEMORY) {
         if(partition_index!=-1)return -2;
         if(storage_path_append_text(out,capacity,&position,"/dev/ram") ||
@@ -151,49 +156,6 @@ int storage_parse_block_name(const char *name, uint32_t *disk_id,
     return refreshed ? refreshed : -22;
 }
 
-/**
- * @brief Discover the reserved ESP instance using the runtime root's transport.
- * @return Zero with a ready native FAT instance or negative discovery/mount errno.
- * Boot-only, before concurrent I/O; restores active-volume selection. Copies
- * geometry, never journal ownership. The initial VFS graph attaches /boot later.
- */
-static int storage_mount_runtime_boot(void)
-{
-    struct storage_volume *root = &g_volumes[STORAGE_VOLUME_ROOT];
-    struct storage_volume *boot = &g_volumes[STORAGE_VOLUME_BOOT];
-    struct storage_volume *old = g_active_volume;
-    int ret;
-    if (!root->ready || root->transport == 0 || root->esp_sector_count == 0) {
-        return -2;
-    }
-    storage_destroy_volume(boot);
-    storage_memzero(boot, sizeof(*boot));
-    ret=storage_volume_from_install_disk(boot,&g_install_disks[root->source_disk_id]);
-    if(ret)return ret;
-    boot->esp_start_lba=root->esp_start_lba;boot->esp_sector_count=root->esp_sector_count;
-    boot->esp_device=root->esp_device;
-    boot->mount_flags = root->mount_flags & MS_RDONLY;
-    __builtin_memcpy(boot->esp_unique_guid,root->esp_unique_guid,sizeof(boot->esp_unique_guid));
-    /* Copy transport geometry, never ownership of the root journal. */
-    storage_memzero(&boot->ext4, sizeof(boot->ext4));
-    boot->read_only_reason = STORAGE_EXT4_READ_ONLY_NONE;
-    boot->volume_id = STORAGE_VOLUME_BOOT;
-    boot->ready = false;
-    boot->filesystem = STORAGE_FILESYSTEM_NONE;
-    boot->data_partition_mount = 0;
-    g_active_volume = boot;
-    ret = storage_mount_filesystem(boot,"vfat");
-    if (ret == 0) {
-        boot->ready = true;
-    } else {
-        storage_destroy_volume(boot);
-        storage_memzero(boot, sizeof(*boot));
-    }
-    g_active_volume = old;
-    storage_cache_invalidate();
-    return ret;
-}
-
 /** @brief Select an ext-family root provider from bounded feature metadata.
  * @param root Exclusive unpublished native context with ext partition geometry.
  * @return Zero with an instance-owned provider reference or negative errno.
@@ -221,19 +183,19 @@ static int storage_mount_ext_family(struct storage_volume *root)
 
 /**
  * @brief Probe one borrowed discovered disk as the reserved runtime-root instance.
- * @param disk Required persistent transport record; remains owned by discovery.
+ * @param disk_id Resolved inventory index. @param partition Resolved partition index.
  * @return Zero for a ready native root, or negative partition/filesystem errno.
  * BSP boot-only, before concurrent I/O. Restores active selection on failure;
  * success retains native filesystem state, never a namespace pathname.
  */
-static int storage_try_mount_root_disk(struct install_disk_state *disk)
+static int storage_try_mount_root(uint32_t disk_id, int32_t partition)
 {
     struct storage_volume *root = &g_volumes[STORAGE_VOLUME_ROOT];
     struct storage_volume *old = g_active_volume;
-    int ret;
-    if (!disk || !disk->present) {
-        return -22;
-    }
+    uint64_t first_lba, sectors;
+    int ret = storage_disk_block_info(disk_id, partition, &first_lba, &sectors);
+    if (ret) return ret;
+    struct install_disk_state *disk = &g_install_disks[disk_id];
     storage_destroy_volume(root);
     storage_memzero(root, sizeof(*root));
     root->volume_id = STORAGE_VOLUME_ROOT;
@@ -241,45 +203,19 @@ static int storage_try_mount_root_disk(struct install_disk_state *disk)
     if(ret)return ret;
     if (disk->flags & BLOCK_DEVICE_READ_ONLY) root->mount_flags |= MS_RDONLY;
     g_active_volume = root;
-    ret = gpt_find_esp();
-    if (ret == 0) {
-        if (root->exfat_start_lba) {
-            /* A named exFAT root is authoritative. Never silently mount the
-             * ESP as / when its metadata is corrupt: that hides the real
-             * failure and starts an incomplete system. */
-            console_info("[reliefnt] attempting exFAT mount lba=%llu sectors=%u\n",
-                           (unsigned long long)root->exfat_start_lba,
-                           (unsigned int)root->exfat_sector_count);
-            ret = storage_mount_filesystem(root,"exfat");
-            console_log(ret < 0 ? CONSOLE_LOG_WARN : CONSOLE_LOG_INFO,
-                        "[reliefnt] exfat_mount returned %d\n", ret);
-            if (ret < 0 && root->ext_start_lba) {
-                ret = storage_mount_ext_family(root);
-            }
-        } else if (root->ext_start_lba) {
-            ret = storage_mount_ext_family(root);
-        } else {
-            /* A GPT disk with an ESP but no recognized root must fail
-             * explicitly. Mounting the ESP as / leaves a seemingly bootable
-             * system with no /system tree and hides the real storage error. */
-            console_warn("[reliefnt] GPT root filesystem not identified; refusing ESP fallback\n");
-            ret = -2;
-        }
-    }
-    if (ret == 0) {
+    root->source_partition_index = (uint32_t)partition;
+    root->ext2_start_lba = first_lba;
+    root->ext2_sector_count = sectors;
+    root->ext_device = storage_block_rdev(STORAGE_BLOCK_VOLUME_ID(disk_id, partition));
+    ret = storage_mount_ext_family(root);
+    if (!ret) {
         root->ready = true;
-        if (storage_mount_runtime_boot() < 0) {
-            console_warn("[reliefnt] storage boot ESP mount unavailable\n");
-        }
         disk->boot_root = 1;
         console_info("[reliefnt] storage ready transport=%s pci=%u:%u.%u unit=%u root=%s\n",
                        storage_transport_name(disk->transport),
                        disk->bus, disk->slot, disk->function,
                        disk->transport == STORAGE_TRANSPORT_NVME ? disk->nvme_nsid : disk->port,
-                       root->filesystem == STORAGE_FILESYSTEM_EXFAT ? "exfat" :
-                       (root->filesystem == STORAGE_FILESYSTEM_EXT4 ? "ext4" :
-                        root->filesystem == STORAGE_FILESYSTEM_EXT3 ? "ext3" :
-                        (root->filesystem == STORAGE_FILESYSTEM_EXT2 ? "ext2" : "fat32")));
+                       storage_root_filesystem_name());
     } else {
         /* Failed root mount: release the ext4 state and its caches before
          * the volume slot is reused; g_active_volume is restored below. */
@@ -307,65 +243,13 @@ void storage_boot_reset(void)
     g_active_volume=&g_volumes[0];storage_cache_invalidate();
 }
 
-/** @brief Discover a direct-boot root and optical mounts from registered devices.
- * @return None. BSP exclusive setup before namespace/inode users. Resets only
- * unpublished storage instances, never controllers. Every successful parser
- * retains independent code/device ownership, no registry lock spans disk I/O.
- */
-void storage_init(void)
-{
-    storage_boot_reset();
-    bool explicit_root=storage_boot_root_requested(),root_ready=false;
-    if(explicit_root) {
-        int selected=storage_boot_root_select();
-        if(selected>=0) {
-            storage_boot_root_filter_enable(true);
-            root_ready=storage_try_mount_root_disk(&g_install_disks[selected])==0;
-            storage_boot_root_filter_enable(false);
-        }
-        if(!root_ready)console_error("[reliefnt] explicit root selection failed status=%d; refusing automatic fallback\n",selected<0 ? selected : -2);
-    } else for(uint32_t i=0;i<g_install_disk_count && !root_ready;++i)
-        if(g_install_disks[i].present)root_ready=storage_try_mount_root_disk(&g_install_disks[i])==0;
-    uint64_t cursor=0;struct block_device_ref ref={0};uint32_t slot=STORAGE_VOLUME_DYNAMIC_FIRST;
-    while(slot<STORAGE_MAX_VOLUMES && !block_device_next(&cursor,&ref)) {
-        struct block_device_info info;
-        if(!block_device_info(&ref,&info) && (info.flags&BLOCK_DEVICE_OPTICAL)) {
-            struct storage_volume *volume=&g_volumes[slot];
-            struct install_disk_state disk={.present=true,.device=info.device};
-            volume->volume_id=slot;
-            volume->source_disk_id=STORAGE_BLOCK_OPTICAL_BIT|(info.device&255u)|((info.device>>12)&0xfffff00u);
-            volume->source_partition_index=UINT32_MAX;
-            int rc=storage_volume_from_install_disk(volume,&disk);
-            if(!rc)rc=storage_mount_filesystem(volume,"iso9660");
-            if(!rc){volume->ready=true;++slot;}
-            else {storage_destroy_volume(volume);*volume=(struct storage_volume){0};}
-        }
-        block_device_put(&ref);
-    }
-    g_active_volume=&g_volumes[0];
-    if(!root_ready)console_error("[reliefnt] no registered GPT root filesystem found\n");
-}
-
-bool storage_try_direct_root(const struct boot_info *boot)
-{
-    storage_boot_root_configure(boot ? boot->cmdline : NULL);
-    if (!storage_boot_root_requested()) return false;
-    storage_init();
-    if (g_volumes[STORAGE_VOLUME_ROOT].ready &&
-        g_volumes[STORAGE_VOLUME_ROOT].filesystem == STORAGE_FILESYSTEM_EXT4)
-        return true;
-    storage_boot_reset();
-    return false;
-}
-
-/**
- * @brief Probe the physical root when neither initramfs nor direct root is selected.
- * @param boot Decoded Multiboot handoff, or NULL to use the default discovery.
- */
+/** @brief Mount the GPT partition selected by the boot command line. */
 void storage_mount_boot_root(const struct boot_info *boot)
 {
-    storage_boot_root_configure(boot ? boot->cmdline : NULL);
-    storage_init();
-    console_info("[reliefnt] storage boot root from probed disks fs=%s\n",
-                 storage_root_filesystem_name());
+    storage_boot_reset();
+    uint32_t disk;
+    int32_t partition;
+    int rc = storage_boot_root_select(boot ? boot->cmdline : NULL, &disk, &partition);
+    if (!rc) rc = storage_try_mount_root(disk, partition);
+    if (rc) console_error("[reliefnt] root=PARTUUID mount failed status=%d\n", rc);
 }

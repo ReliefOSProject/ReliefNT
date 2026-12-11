@@ -177,7 +177,7 @@ static int mount_backend(struct vfs_namespace *ns,struct task *task,const char *
     if (options[0]) {
         if (__builtin_strcmp(type,"vfat") && __builtin_strcmp(type,"exfat"))
             return -RELIEFOS_EOPNOTSUPP;
-        struct fat_mount_options parsed;
+        struct fat_mount_options parsed = {0};
         int result = fat_options_parse(options, &parsed);
         if (result) return result;
     }
@@ -201,7 +201,8 @@ static int mount_backend(struct vfs_namespace *ns,struct task *task,const char *
                 int32_t partition=STORAGE_BLOCK_PARTITION(node->volume_id);
                 rc=storage_new_block_mount(STORAGE_BLOCK_DISK_ID(node->volume_id),
                     (uint32_t)partition,type[0] ? type : NULL,flags,out);
-                if (!rc) rc = storage_mount_fat_options(*out, options);
+                if (!rc) rc = storage_mount_fat_options(*out, options, task->fsuid, task->fsgid,
+                                                       *sched_task_umask(task));
                 if (rc && *out) { vfs_mount_put(*out); *out = NULL; }
             }
         }

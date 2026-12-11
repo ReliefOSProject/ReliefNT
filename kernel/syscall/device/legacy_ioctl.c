@@ -31,35 +31,6 @@ static int legacy_ioctl_prepare(uint64_t address, uint64_t size, bool writing, i
     if (result_) return result_; \
 } while (0)
 
-/** @brief Publish a descriptor-owned read-only map after checking all operands.
- * @param task Current caller, authorized in the initial user namespace.
- * @param file Pinned open description for the source block device.
- * @param partition Nonnegative for partitions, negative for the whole disk.
- * @param address In/out userspace map descriptor.
- * @return Zero, a negative errno or a prerequisite-wait marker.
- */
-static int optical_map_ioctl(struct task *task, struct task_file *file,
-                             int32_t partition, uint64_t address)
-{
-    if (!task || !(task_initial_capabilities(task) & (1ULL << CAP_SYS_ADMIN)))
-        return -RELIEFOS_EPERM;
-    if (partition >= 0) return -RELIEFOS_EINVAL;
-    struct reliefos_block_map args;
-    IOCTL_PREPARE(address, sizeof(args), true, -RELIEFOS_EFAULT);
-    if (!user_range_ok(address, sizeof(args)) || !user_range_writable(address, sizeof(args)))
-        return -RELIEFOS_EFAULT;
-    __builtin_memcpy(&args, (const void *)(uintptr_t)address, sizeof(args));
-    if (args.device || args.reserved || !args.count || args.count > RELIEFOS_BLK_MAP_MAX_EXTENTS)
-        return -RELIEFOS_EINVAL;
-    size_t length = args.count * sizeof(struct reliefos_block_extent);
-    IOCTL_PREPARE(args.extents, length, false, -RELIEFOS_EFAULT);
-    if (!user_range_ok(args.extents, length)) return -RELIEFOS_EFAULT;
-    int rc = block_map_create(&file->block_ref, (const void *)(uintptr_t)args.extents,
-                              args.count, &args.device);
-    if (!rc) __builtin_memcpy((void *)(uintptr_t)address, &args, sizeof(args));
-    return rc;
-}
-
 static uint16_t reliefos_fb_palette[4][256];
 static uint32_t reliefos_fb_blank;
 
@@ -115,14 +86,6 @@ static int block_ioctl_size(struct task *task,uint32_t disk,int32_t partition,
     *(uint64_t *)(uintptr_t)address=receipt->value;
     return 0;
 }
-
-struct fb_blit_stage {
-    struct reliefos_fb_present update;
-    uint32_t fb_width, fb_height, pitch, backend;
-    uint8_t bpp, bytes_per_pixel, red_pos, red_size, green_pos, green_size, blue_pos, blue_size;
-    uint32_t row, column;
-    uint32_t pixels[];
-};
 
 /** @brief Admit a readable framebuffer source span without faulting its gaps.
  * @param task Live execution-owned caller. @param address First user byte.
@@ -185,13 +148,6 @@ static bool fb_access_span(struct task *task,uint64_t address,uint64_t length,bo
     }
     return true;
 }
-
-/** @brief Check the initial framebuffer pixel span without faulting gaps.
- * @param task Current task. @param address First byte. @param length Byte span.
- * @return True if existing mappings/backing permit the read admission.
- */
-static bool fb_readable_span(struct task *task,uint64_t address,uint64_t length)
-{ return fb_access_span(task,address,length,false); }
 
 struct fb_cmap_stage {
     struct fb_cmap request;
@@ -264,77 +220,6 @@ cmap_output_out:
     return result;
 }
 
-/** @brief Retain a bounded clipped image and publish only after complete import.
- * @param task Current user task. @param fb Current framebuffer, never retained.
- * @param argument User request. @return Result, ordinary errno or private wait.
- * A retry owns copied metadata/pixels, not a VA alias or framebuffer pointer.
- */
-static int64_t fb_user_blit(struct task *task,const struct framebuffer *fb,uint64_t argument)
-{
-    struct task_user_text text;
-    int rc=task_lookup_user_bytes(task,argument,sizeof(struct reliefos_fb_present),&text);
-    if(rc)return rc;
-    struct reliefos_fb_present update;
-    __builtin_memcpy(&update,text.text,sizeof(update));kernel_free(text.allocation);
-    if(update.pixels && update.stride<update.width)return -RELIEFOS_EINVAL;
-    if(!update.width || !update.height || update.x>=fb->width || update.y>=fb->height)return 0;
-    if(update.width>fb->width-update.x)update.width=fb->width-update.x;
-    if(update.height>fb->height-update.y)update.height=fb->height-update.y;
-    if(!update.pixels) {
-        framebuffer_rect(update.x,update.y,update.width,update.height,update.color);
-        framebuffer_present_region(update.x,update.y,update.width,update.height);return 0;
-    }
-    uint64_t rows=update.height-1u;
-    if(update.stride && rows>(UINT64_MAX-update.width)/update.stride)return -RELIEFOS_EFAULT;
-    uint64_t span=rows*update.stride+update.width;
-    if(span>UINT64_MAX/4u || update.pixels<RELIEFNT_USER_BASE ||
-       update.pixels>=RELIEFNT_USER_TOP || span*4u>RELIEFNT_USER_TOP-update.pixels)
-        return -RELIEFOS_EFAULT;
-    uint64_t pixels=(uint64_t)update.width*update.height;
-    if(pixels>(SIZE_MAX-sizeof(struct fb_blit_stage))/sizeof(uint32_t))return -RELIEFOS_ENOMEM;
-    struct task_lookup_path *slot=NULL;rc=task_lookup_scope_next(task,&slot);if(rc)return rc;
-    struct fb_blit_stage *stage;
-    if(slot && slot->name) {
-        if(slot->flags!=TASK_LOOKUP_FB_BLIT_KIND)return -RELIEFOS_EINVAL;
-        stage=(struct fb_blit_stage *)slot->name;
-        if(stage->fb_width!=fb->width || stage->fb_height!=fb->height || stage->pitch!=fb->pitch ||
-           stage->backend!=fb->backend || stage->bpp!=fb->bpp || stage->bytes_per_pixel!=fb->bytes_per_pixel ||
-           stage->red_pos!=fb->red_field_position || stage->red_size!=fb->red_mask_size ||
-           stage->green_pos!=fb->green_field_position || stage->green_size!=fb->green_mask_size ||
-           stage->blue_pos!=fb->blue_field_position || stage->blue_size!=fb->blue_mask_size ||
-           __builtin_memcmp(&stage->update,&update,sizeof(update)))return -RELIEFOS_EAGAIN;
-    } else {
-        if(!fb_readable_span(task,update.pixels,span*4u))return -RELIEFOS_EFAULT;
-        stage=kernel_malloc(sizeof(*stage)+(size_t)pixels*sizeof(uint32_t));
-        if(!stage)return -RELIEFOS_ENOMEM;
-        *stage=(struct fb_blit_stage){.update=update,.fb_width=fb->width,.fb_height=fb->height,
-            .pitch=fb->pitch,.backend=fb->backend,.bpp=fb->bpp,.bytes_per_pixel=fb->bytes_per_pixel,
-            .red_pos=fb->red_field_position,.red_size=fb->red_mask_size,
-            .green_pos=fb->green_field_position,.green_size=fb->green_mask_size,
-            .blue_pos=fb->blue_field_position,.blue_size=fb->blue_mask_size};
-        if(slot){slot->name=(char *)stage;slot->flags=TASK_LOOKUP_FB_BLIT_KIND;}
-    }
-    int64_t result=0;
-    while(stage->row<update.height) {
-        uint32_t n=update.width-stage->column;if(n>32768u/4u)n=32768u/4u;
-        uint64_t offset=((uint64_t)stage->row*update.stride+stage->column)*4u;
-        uint64_t source=update.pixels+offset;uint64_t bytes=(uint64_t)n*4u;
-        rc=swap_prepare_user_range(task,source,bytes,false);
-        if(rc || !user_range_ok(source,bytes)) {
-            result=rc==SWAP_STORAGE_CONTENDED ? KERNEL_SYSCALL_SWAP_CONTENDED : -RELIEFOS_EFAULT;
-            goto blit_out;
-        }
-        __builtin_memcpy(stage->pixels+(uint64_t)stage->row*update.width+stage->column,
-                         (const void *)(uintptr_t)source,bytes);
-        stage->column+=n;
-        if(stage->column==update.width){stage->column=0;++stage->row;}
-    }
-    framebuffer_blit(update.x,update.y,update.width,update.height,update.width,stage->pixels);
-    framebuffer_present_region(update.x,update.y,update.width,update.height);
-blit_out:
-    if(!slot)kernel_free(stage);
-    return result;
-}
 #endif
 
 
@@ -360,6 +245,9 @@ int64_t syscall_legacy_ioctl(uint64_t number, uint64_t a0, uint64_t a1, uint64_t
     if (number == LINUX_SYS_IOCTL) {
         struct task *task = sched_current_task();
         struct task_file *file = task_file_for_io(task, (int)a0);
+        if (file && (file->flags & TASK_FILE_FLAG_DEV_NODE) &&
+            file->node.first_cluster == STORAGE_DEV_KIND_MAPPER_CONTROL)
+            return block_mapper_ioctl((uint32_t)a1, a2);
         if (file && (file->flags & TASK_FILE_FLAG_PIPE)) {
             if ((uint32_t)a1 != FIONREAD) return -LINUX_ENOTTY;
             IOCTL_PREPARE(a2, sizeof(int32_t), true, -RELIEFOS_EFAULT);
@@ -408,8 +296,6 @@ int64_t syscall_legacy_ioctl(uint64_t number, uint64_t a0, uint64_t a1, uint64_t
         uint64_t sector_count;
 #endif
         if (task_block_device(file, &disk_id, &partition_index)) {
-            if (a1 == RELIEFOS_BLK_MAP_CREATE)
-                return optical_map_ioctl(task, file, partition_index, a2);
             if (a1 == BLKGETDISKSEQ) {
                 IOCTL_PREPARE(a2, sizeof(uint64_t), true, -RELIEFOS_EFAULT);
                 if (!a2 || !user_range_writable(a2, sizeof(uint64_t))) return -RELIEFOS_EFAULT;
@@ -471,9 +357,7 @@ int64_t syscall_legacy_ioctl(uint64_t number, uint64_t a0, uint64_t a1, uint64_t
     if (number == LINUX_SYS_IOCTL &&
         (a1 == FBIOGET_VSCREENINFO || a1 == FBIOPUT_VSCREENINFO ||
          a1 == FBIOGET_FSCREENINFO || a1 == FBIOPAN_DISPLAY ||
-         a1 == FBIOGETCMAP || a1 == FBIOPUTCMAP || a1 == FBIOBLANK ||
-         a1 == RELIEFOS_FBIOGET_CAPABILITIES || a1 == RELIEFOS_FBIOUPDATE_REGION ||
-         a1 == RELIEFOS_FBIOBLIT)) {
+         a1 == FBIOGETCMAP || a1 == FBIOPUTCMAP || a1 == FBIOBLANK)) {
         struct task *task = sched_current_task();
         struct task_file *file = task_file_for_io(task, (int)a0);
         const struct framebuffer *fb = framebuffer_get();
@@ -481,42 +365,6 @@ int64_t syscall_legacy_ioctl(uint64_t number, uint64_t a0, uint64_t a1, uint64_t
             file->node.first_cluster != STORAGE_DEV_KIND_FB0 || !fb ||
             !fb->available) {
             return -RELIEFOS_ENOTTY;
-        }
-        /* The native present path requires a live claim on the display: a
-         * controlling VT, the active one, claimed in graphics mode.  The
-         * standard fbdev mode set has no such gate in Linux — Xorg calls
-         * FBIOPUT_VSCREENINFO during ScreenInit from a server process with
-         * no controlling terminal — so it must keep working on any open
-         * /dev/fb0 descriptor. */
-        if (a1 == RELIEFOS_FBIOBLIT) {
-            if (!task || !pty_vt_number(task->controlling_pty_id)) return -RELIEFOS_EPERM;
-            if (pty_vt_active() != task->controlling_pty_id) return -RELIEFOS_EAGAIN;
-            if (!pty_vt_graphical_active())
-                return -RELIEFOS_EAGAIN;
-        }
-        if (a1 == RELIEFOS_FBIOBLIT) {
-#ifdef CONFIG_SWAP
-            return fb_user_blit(task,fb,a2);
-#else
-            struct reliefos_fb_present update;
-            if (!user_range_ok(a2, sizeof(update))) return -RELIEFOS_EFAULT;
-            __builtin_memcpy(&update, (const void *)(uintptr_t)a2, sizeof(update));
-            if (update.pixels && update.stride < update.width) return -RELIEFOS_EINVAL;
-            if (!update.width || !update.height || update.x >= fb->width || update.y >= fb->height)
-                return 0;
-            if (update.width > fb->width - update.x) update.width = fb->width - update.x;
-            if (update.height > fb->height - update.y) update.height = fb->height - update.y;
-            if (update.pixels) {
-                uint64_t bytes = ((uint64_t)(update.height - 1) * update.stride + update.width) * 4;
-                if (!user_range_ok(update.pixels, bytes)) return -RELIEFOS_EFAULT;
-                framebuffer_blit(update.x, update.y, update.width, update.height,
-                                 update.stride, (const uint32_t *)(uintptr_t)update.pixels);
-            } else {
-                framebuffer_rect(update.x, update.y, update.width, update.height, update.color);
-            }
-            framebuffer_present_region(update.x, update.y, update.width, update.height);
-            return 0;
-#endif
         }
         if (a1 == FBIOBLANK) {
             if (a2 > FB_BLANK_POWERDOWN) return -RELIEFOS_EINVAL;
@@ -572,35 +420,15 @@ int64_t syscall_legacy_ioctl(uint64_t number, uint64_t a0, uint64_t a1, uint64_t
             return 0;
 #endif
         }
-        /* Publish damage from fbdev clients that write through mmap. */
         if (a1 == FBIOPAN_DISPLAY) {
+            struct fb_var_screeninfo var;
+            IOCTL_PREPARE(a2, sizeof(var), false, -RELIEFOS_EFAULT);
+            if (!user_range_ok(a2, sizeof(var))) return -RELIEFOS_EFAULT;
+            __builtin_memcpy(&var, (const void *)(uintptr_t)a2, sizeof(var));
+            /* There is no virtual area beyond the visible mode. */
+            if (var.xoffset || var.yoffset || (var.vmode & FB_VMODE_YWRAP))
+                return -RELIEFOS_EINVAL;
             framebuffer_present_region(0, 0, fb->width, fb->height);
-            return 0;
-        }
-        if (a1 == RELIEFOS_FBIOUPDATE_REGION) {
-            uint32_t region[4];
-            IOCTL_PREPARE(a2, sizeof(region), false, -RELIEFOS_EFAULT);
-            if (!user_range_ok(a2, sizeof(region))) return -RELIEFOS_EFAULT;
-            __builtin_memcpy(region, (const void *)(uintptr_t)a2, sizeof(region));
-            framebuffer_present_region(region[0], region[1], region[2], region[3]);
-            return 0;
-        }
-        if (!a2) {
-            return -RELIEFOS_ENOTTY;
-        }
-        if (a1 == RELIEFOS_FBIOGET_CAPABILITIES) {
-            IOCTL_PREPARE(a2, sizeof(struct reliefos_fb_capabilities), true, -RELIEFOS_EFAULT);
-            if (!user_range_writable(a2, sizeof(struct reliefos_fb_capabilities)))
-                return -RELIEFOS_EFAULT;
-            *(struct reliefos_fb_capabilities *)(uintptr_t)a2 =
-                (struct reliefos_fb_capabilities){
-                    .bytes_per_pixel = fb->bytes_per_pixel,
-                    .capabilities = fb->capabilities,
-                    .max_width = fb->max_width,
-                    .max_height = fb->max_height,
-                    .max_bytes = fb->max_bytes,
-                    .backend = fb->backend,
-                };
             return 0;
         }
         if (a1 == FBIOGET_VSCREENINFO) {

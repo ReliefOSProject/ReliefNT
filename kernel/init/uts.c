@@ -9,7 +9,7 @@
 
 static struct kernel_spinlock uts_lock = KERNEL_SPINLOCK_INIT;
 static struct uts_namespace initial_uts = {
-    .hostname = "reliefos", .domainname = "(none)",
+    .hostname = "(none)", .domainname = "(none)",
 };
 
 /** @copydoc uts_namespace_get */

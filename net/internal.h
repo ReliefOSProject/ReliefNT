@@ -24,7 +24,6 @@
 #include <reliefnt/storage.h>
 #include <reliefnt/time.h>
 #include <reliefnt/wait.h>
-#include <reliefos/layout.h>
 
 #include <reliefos/device_abi.h>
 
@@ -910,40 +909,10 @@ int net_ipv4_send_udp(uint32_t source, uint32_t destination, uint16_t source_por
  */
 int net_get_config(struct reliefos_net_config *config);
 
-/**
- * Net set dns policy.
- * @param request Value supplied by the caller.
- * @return The value or status produced by the operation.
- */
-int net_set_dns_policy(struct reliefos_net_dns_policy *request);
 
-/**
- * Net dhcp renew.
- * @param request Value supplied by the caller.
- * @return The value or status produced by the operation.
- */
-int net_dhcp_renew(struct reliefos_net_dhcp *request);
 
-/**
- * Net ping.
- * @param request Value supplied by the caller.
- * @return The value or status produced by the operation.
- */
-int net_ping(struct reliefos_net_ping *request);
 
-/**
- * Net dns resolve.
- * @param request Value supplied by the caller.
- * @return The value or status produced by the operation.
- */
-int net_dns_resolve(struct reliefos_net_dns *request);
 
-/**
- * Net ntp sync.
- * @param request Value supplied by the caller.
- * @return The value or status produced by the operation.
- */
-int net_ntp_sync(struct reliefos_time_sync *request);
 
 /**
  * Net parse ipv4 literal.
@@ -955,20 +924,6 @@ int net_ntp_sync(struct reliefos_time_sync *request);
 int net_parse_ipv4_literal(const char *text, uint32_t len,
                                   uint32_t *out_ip);
 
-/**
- * Net http resolve hosts.
- * @param host Value supplied by the caller.
- * @param host_len Value supplied by the caller.
- * @param timeout_ms Value supplied by the caller.
- * @param out_ips Value supplied by the caller.
- * @param out_count Value supplied by the caller.
- * @param out_status Value supplied by the caller.
- * @return The value or status produced by the operation.
- */
-int net_http_resolve_hosts(const char *host, uint32_t host_len,
-                                  uint32_t timeout_ms, uint32_t *out_ips,
-                                  uint32_t *out_count,
-                                  uint32_t *out_status);
 
 /**
  * @brief Register a dynamically backed TCP socket retaining the caller's network.
@@ -1091,12 +1046,6 @@ void net_close_owner_sockets(uint32_t owner_pid);
  */
 void net_driver_detached(void);
 
-/**
- * Net http get.
- * @param request Value supplied by the caller.
- * @return The value or status produced by the operation.
- */
-int net_http_get(struct reliefos_net_http_get *request);
 
 /**
  * Net device info.

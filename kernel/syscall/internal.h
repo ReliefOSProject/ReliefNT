@@ -37,7 +37,6 @@
 #include <reliefnt/userland.h>
 #include <reliefnt/elf.h>
 #include <reliefnt/wait.h>
-#include <reliefos/layout.h>
 
 
 #ifndef RELIEFOS_SYSCALL_FRAME_DISPATCH
@@ -52,12 +51,10 @@
 #include <reliefos/driver.h>
 #include <reliefos/auth_abi.h>
 #include <reliefos/fs_abi.h>
-#include <reliefos/fb.h>
 #include <reliefos/net_abi.h>
 #include <reliefos/pty_abi.h>
 #include <reliefos/signal_abi.h>
 #include <reliefos/system_abi.h>
-#include <reliefos/startup_abi.h>
 #include <reliefos/text.h>
 #include <linux/tty.h>
 #include <linux/vt.h>
@@ -83,14 +80,6 @@
 #define LINUX_MAP_PRIVATE 0x02u
 #define LINUX_MAP_FIXED 0x10u
 #define LINUX_MAP_ANONYMOUS 0x20u
-#define SYSCONFDIALOG_APP_PATH RELIEFOS_LAYOUT_RELIEFOS_APPS "/sysconfdialog/sysconfdialog.elf"
-#define STARTUP_DB_PATH RELIEFOS_PATH_STARTUP_DB
-#define STARTUP_DENIAL_DB_PATH RELIEFOS_PATH_STARTUP_DENIALS_DB
-#define STARTUP_DB_MAGIC 0x53545031U
-#define STARTUP_DENIAL_DB_MAGIC 0x53544431U
-#define STARTUP_DB_ENTRY_MAX 64U
-#define STARTUP_DENIAL_MAX 64U
-#define STARTUP_REQUEST_MAX 16U
 #define TASK_EPOLL_INITIAL_ENTRIES 16u
 
 struct task_timerfd {
@@ -214,46 +203,6 @@ _Static_assert(sizeof(struct linux_stat_abi) == 144, "Linux x86-64 stat layout")
 
 
 
-
-
-
-
-
-
-struct startup_db {
-    uint32_t magic;
-    uint32_t count;
-    uint32_t next_id;
-    uint32_t reserved;
-    struct {
-        uint32_t uid;
-        struct reliefos_startup_entry entry;
-    } entries[STARTUP_DB_ENTRY_MAX];
-};
-
-struct startup_denial_db {
-    uint32_t magic;
-    uint32_t count;
-    uint32_t reserved0;
-    uint32_t reserved1;
-    struct {
-        uint32_t uid;
-        char requester_path[RELIEFOS_FS_PATH_LEN];
-        struct reliefos_startup_command command;
-    } entries[STARTUP_DENIAL_MAX];
-};
-
-struct startup_request_slot {
-    uint32_t used;
-    uint32_t id;
-    uint32_t status;
-    uint32_t requester_pid;
-    uint32_t dialog_pid;
-    uint32_t session_id;
-    struct reliefos_user_info user;
-    char requester_path[RELIEFOS_FS_PATH_LEN];
-    struct reliefos_startup_command command;
-};
 
 
 

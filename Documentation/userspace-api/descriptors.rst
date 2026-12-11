@@ -17,9 +17,9 @@
 
 FAT32/exFAT 的显式挂载支持 Linux ``uid``、``gid``、``umask``、``fmask`` 和
 ``dmask`` 选项。UID/GID 使用十进制，掩码使用八进制。完整解析成功后才提交。
-显式选项决定该文件系统实例的合成所有权和模式，ext 文件系统继续使用介质上的
-POSIX 元数据。共享实例已有挂载时，不同选项返回 ``EBUSY``。无显式选项的
-现有调用继续使用原有元数据策略。
+挂载选项决定该文件系统实例的合成所有权和模式。缺省值取挂载者的文件系统身份和
+umask，普通文件上的 DOS 只读属性进一步屏蔽写权限。ext 文件系统继续使用介质上的
+POSIX 元数据。共享实例已有挂载时，不同选项返回 ``EBUSY``。
 
 接口语义参考 Linux 的
 `块设备 ioctl <https://github.com/torvalds/linux/blob/master/block/ioctl.c>`_、
@@ -28,16 +28,17 @@ POSIX 元数据。共享实例已有挂载时，不同选项返回 ``EBUSY``。�
 授权与身份
 ==========
 
-只读区段映射可以通过 ``RELIEFOS_BLK_MAP_CREATE`` 在整盘描述符上创建，
-调用者须拥有初始用户命名空间的 ``CAP_SYS_ADMIN``。该 ReliefNT ioctl
-接受 ``<reliefos/block_map.h>`` 中的区段数组，按数组顺序拼接区段。
-源设备须使用 512 字节逻辑扇区，映射总长度须对齐到 2048 字节。
-成功时返回映射的 ``dev_t``，对应 ``/dev/srN`` 只读光驱节点。
+只读线性映射使用 ``/dev/mapper/control`` 上的 Linux device-mapper ioctl。
+调用者须拥有初始用户命名空间的 ``CAP_SYS_ADMIN``。通过 ``DM_DEV_CREATE``、
+``DM_TABLE_LOAD`` 和 ``DM_DEV_SUSPEND`` 的恢复操作创建、加载并激活映射。
+当前支持同一 512 字节扇区源块设备上的连续逻辑 ``linear`` 表。映射激活后由
+devtmpfs 发布 ``/dev/dm-N`` 块设备节点。
 
 每个源盘可以有一个映射。映射发布和源盘写保护同时生效，正在写入或已有映射
 时返回 ``EBUSY``，准备期间发生写入时返回 ``EAGAIN``。非法区段返回
-``EINVAL``，失效的源盘返回 ``ENODEV``。创建者关闭描述符后，映射保留至最后
-一个引用释放，包括已挂载文件系统。源盘拔出时映射立即停止接受 I/O。
+``EINVAL``，失效的源盘返回 ``ENODEV``。使用 ``DM_DEV_REMOVE`` 移除映射，
+带 ``DM_DEFERRED_REMOVE`` 时等到最后一个打开或挂载引用释放。源盘拔出时映射
+立即停止接受 I/O。
 
 有效的静态 ACPI 表以原始字节只读导出到 ``/sys/firmware/acpi/tables``。
 文件名使用表签名，重复签名追加从 1 开始的序号。读取需要 root 权限。

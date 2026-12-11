@@ -386,26 +386,7 @@ static int fat_native_new_file(struct storage_volume *volume,const struct storag
     }
     return rc;
 }
-/** @brief Roll back one newly made unpublished native cluster member.
- * @param volume Borrowed selected/pinned instance. @param parent Actual directory.
- * @param name Newly created component. @param node Its generation-stamped metadata.
- * @return Zero or native errno. Execution/mutation admission required; disconnects
- * the stable cache key before final backing reuse, never removes an old member.
- */
-static int fat_native_drop_new(struct storage_volume *volume,const struct storage_node *parent,
-                                      const char *name,const struct storage_node *node)
-{
-    (void)volume;int rc=fat32_delete_dirent(parent->first_cluster,name,NULL);
-    if(!rc) {
-        bool retained=storage_inode_unlinked(node);
-        if(!retained && node->first_cluster>=2)rc=fat32_free_chain(node->first_cluster);
-        if(!rc && !retained)page_cache_forget_node(node);
-    }
-    return rc;
-}
 static const struct storage_cluster_ops fat_native_clusters={
-    .new_file=fat_native_new_file,
-    .drop_new=fat_native_drop_new,
     .eoc=FAT32_EOC,
     .link=fat_native_cluster_link,
     .free_one=fat_native_cluster_free_one,
@@ -423,8 +404,7 @@ static const struct storage_cluster_ops fat_native_clusters={
  * @param umask Mask already applied by the storage backend.
  * @param out Required created metadata output.
  * @return Zero or native validation/allocation/I/O errno. Execution/mutation
- * admission required; no callback lock. Core stores sidecar attributes and
- * acquires publication pins before the new VFS dentry becomes observable.
+ * admission required; no callback lock. Core acquires publication pins before the new VFS dentry becomes observable.
  */
 static int fat_native_create(struct storage_volume *volume,const struct storage_node *parent,const char *name,uint32_t mode,
                                     const struct reliefos_permissions *value,const char *target,uint32_t umask,
@@ -465,7 +445,7 @@ const struct storage_filesystem_ops storage_fat_ops={
     .create=fat_native_create,
     .remove=fat_native_remove,
     .rename=fat_native_rename,
-    .flags=STORAGE_FS_SIDECAR|STORAGE_FS_LOOKUP_EPOCH,
+    .flags=STORAGE_FS_LOOKUP_EPOCH,
     .put_inode=fat_native_put_inode,
     .write=fat_native_write,
     .truncate=fat_native_truncate,

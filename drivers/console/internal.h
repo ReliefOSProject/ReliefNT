@@ -7,7 +7,6 @@
 
 #include <reliefnt/console.h>
 #include <reliefnt/framebuffer.h>
-#include <reliefnt/boot_logo.h>
 #include <reliefnt/heap.h>
 #include <reliefnt/lock.h>
 #include <reliefnt/smp.h>
@@ -219,7 +218,6 @@ extern size_t log_start;
 extern bool fb_console_enabled;
 extern bool fb_console_panic_overlay;
 extern bool fb_console_panic_clipped;
-extern bool console_boot_logo_active;
 extern bool vga_console_enabled;
 extern uint32_t fb_x;
 extern uint32_t fb_y;
@@ -227,7 +225,6 @@ extern uint32_t fb_cols;
 extern uint32_t fb_rows;
 extern uint32_t fb_col;
 extern uint32_t fb_row;
-extern uint32_t console_ui_theme;
 extern bool console_service_logs_only;
 extern uint32_t fb_saved_col;
 extern uint32_t fb_saved_row;
@@ -373,7 +370,6 @@ void console_init(void);
 
 void console_log_configure(const char *cmdline);
 
-void console_set_ui_theme(uint32_t theme);
 
 
 
@@ -435,12 +431,6 @@ void console_enable_framebuffer(void);
 
 void console_disable_framebuffer(void);
 
-/**
- * @brief Remove boot logos and replay diagnostics using the full text screen.
- * Called by the BSP after initialization and before the first user task runs.
- * Subsequent console re-enables and VT switches cannot reintroduce the logos.
- */
-void console_boot_complete(void);
 
 void console_enable_vga_fallback(void);
 

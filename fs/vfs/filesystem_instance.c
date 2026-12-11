@@ -101,7 +101,7 @@ int storage_block_get_tree(const char *name,const struct fs_mount_request *reque
     if(!name || !request || !request->source_node)return -EINVAL;
     if (request->options && request->options[0]) {
         if (__builtin_strcmp(name,"vfat") && __builtin_strcmp(name,"exfat")) return -EOPNOTSUPP;
-        struct fat_mount_options parsed;
+        struct fat_mount_options parsed = {0};
         int rc=fat_options_parse(request->options,&parsed);
         if (rc) return rc;
     }
@@ -114,7 +114,8 @@ int storage_block_get_tree(const char *name,const struct fs_mount_request *reque
     storage_kernel_context_enter(&saved);
     rc=storage_new_block_mount(STORAGE_BLOCK_DISK_ID(node->volume_id),(uint32_t)partition,
         name,request->flags,out);
-    if (!rc) rc=storage_mount_fat_options(*out,request->options);
+    if (!rc) rc=storage_mount_fat_options(*out, request->options,
+                                              request->uid, request->gid, request->umask);
     if (rc && *out) { vfs_mount_put(*out); *out=NULL; }
     storage_kernel_context_leave(&saved);
     return rc;

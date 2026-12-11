@@ -37,8 +37,6 @@ void kernel_spin_lock_irqsave(struct kernel_spinlock *lock, uint64_t *flags)
 { assert(!lock->state); lock->state = 1; *flags = 0; }
 void kernel_spin_unlock_irqrestore(struct kernel_spinlock *lock, uint64_t flags)
 { assert(lock->state == 1 && !flags); lock->state = 0; }
-uint32_t boot_logo_draw(const struct framebuffer *target, uint32_t cpus)
-{ (void)target; (void)cpus; return 0; }
 void graphics_service_panic_damage(uint32_t x, uint32_t y, uint32_t w, uint32_t h)
 { (void)x; (void)y; (void)w; (void)h; assert(!"panic rendering"); }
 

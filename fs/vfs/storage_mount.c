@@ -6,25 +6,29 @@
 #include <reliefnt/heap.h>
 #include "mount_internal.h"
 
-/** @brief Commit explicit ownership/masks before exposing a FAT attachment.
+/** @brief Commit ownership and masks before exposing a FAT attachment.
  * @param mount Owned detached native mount, retaining its backend context.
  * @param options Borrowed Linux filesystem option string, nullable.
- * @return Zero or -EINVAL/-EBUSY. Empty input preserves existing policy.
+ * @param uid Mounting filesystem user ID. @param gid Mounting filesystem group ID.
+ * @param mask Mounting task umask.
+ * @return Zero or -EINVAL/-EBUSY.
  * Shared instances accept only identical options. Serialized execution,
  * no graph lock, provider callback, allocation or persistent metadata change.
  */
-int storage_mount_fat_options(struct vfs_mount *mount,const char *options)
+int storage_mount_fat_options(struct vfs_mount *mount, const char *options,
+                              uint32_t uid, uint32_t gid, uint32_t mask)
 {
     if (!mount) return -EINVAL;
-    if (!options || !options[0]) return 0;
-    struct fat_mount_options parsed;
-    int rc = fat_options_parse(options, &parsed);
-    if (rc) return rc;
     struct storage_volume *volume = mount->context;
     if (!volume || (volume->filesystem != STORAGE_FILESYSTEM_FAT32 &&
-                    volume->filesystem != STORAGE_FILESYSTEM_EXFAT)) return -EINVAL;
+                    volume->filesystem != STORAGE_FILESYSTEM_EXFAT))
+        return options && options[0] ? -EINVAL : 0;
+    if (volume->vfs_mounts > 1 && (!options || !options[0])) return 0;
+    struct fat_mount_options parsed = {uid, gid, mask & 0777u, mask & 0777u};
+    int rc = fat_options_parse(options, &parsed);
+    if (rc) return rc;
     const struct fat_mount_options *old = &volume->fat_options;
-    if (volume->vfs_mounts > 1 && (!old->enabled || old->uid != parsed.uid ||
+    if (volume->vfs_mounts > 1 && (old->uid != parsed.uid ||
         old->gid != parsed.gid || old->fmask != parsed.fmask || old->dmask != parsed.dmask)) return -EBUSY;
     volume->fat_options = parsed;
     return 0;
@@ -202,7 +206,10 @@ int storage_new_block_mount(uint32_t disk,uint32_t partition,const char *filesys
     if(flags&~supported)return -EOPNOTSUPP;
     if(disk&STORAGE_BLOCK_OPTICAL_BIT)
         return partition==UINT32_MAX ? storage_new_optical_mount(disk,filesystem,flags,out) : -EINVAL;
-    if(partition==UINT32_MAX)return storage_new_whole_mount(disk,filesystem,flags,out);
+    if(partition==UINT32_MAX) {
+        if (filesystem && !__builtin_strcmp(filesystem, "iso9660")) flags |= MS_RDONLY;
+        return storage_new_whole_mount(disk,filesystem,flags,out);
+    }
     uint32_t slot=0;bool created=false;
     int rc=storage_open_block_partition(disk,partition,filesystem,flags,&slot,&created);if(rc)return rc;
     struct storage_volume *volume=&g_volumes[slot];if(created)volume->vfs_managed=true;

@@ -454,17 +454,6 @@ int storage_guid_valid(const uint8_t guid[16])
     return or_all != 0 && and_all != 0xffU;
 }
 
-/**
- * @brief Identify the reserved FAT-family permissions sidecar using ASCII case folding.
- * @param name Readable terminated basename, nullable.
- * @return One for LEONACL.SYS regardless of ASCII case, zero otherwise.
- * @par Context
- * Caller supplies stable kernel buffers; no user-pointer access, locks, allocation or ownership transfer.
- */
-int storage_is_acl_metadata_name(const char *name)
-{
-    return storage_text_eq_ci(name, "LEONACL.SYS");
-}
 
 /**
  * @brief Choose the smaller unsigned 32-bit scalar.
@@ -609,7 +598,6 @@ EXPORT_SYMBOL(storage_copy_text);
 EXPORT_SYMBOL(storage_metadata_generation);
 EXPORT_SYMBOL(storage_dir_index_lookup);
 EXPORT_SYMBOL(storage_dir_index_store);
-EXPORT_SYMBOL(storage_is_acl_metadata_name);
 EXPORT_SYMBOL(storage_memcmp);
 EXPORT_SYMBOL(storage_memcpy);
 EXPORT_SYMBOL(storage_memzero);

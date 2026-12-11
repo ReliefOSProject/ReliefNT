@@ -25,8 +25,6 @@ bool fb_console_panic_overlay;
 
 bool fb_console_panic_clipped;
 
-bool console_boot_logo_active = true;
-
 bool vga_console_enabled;
 bool console_vga_text_mode;
 
@@ -41,8 +39,6 @@ uint32_t fb_rows;
 uint32_t fb_col;
 
 uint32_t fb_row;
-
-uint32_t console_ui_theme = 1u;
 
 bool console_service_logs_only;
 
@@ -137,11 +133,6 @@ void console_init(void)
     serial_init();
 }
 
-void console_set_ui_theme(uint32_t theme)
-{
-    console_ui_theme = theme == 0u ? 0u : 1u;
-}
-
 void console_serial_write_len(const char *text, size_t length)
 {
     if (!text) return;
@@ -179,21 +170,6 @@ void console_disable_framebuffer(void)
     fb_console_hide_tty_cursor();
     fb_console_tty_cursor_active = false;
     fb_console_enabled = false;
-}
-
-/**
- * @brief Remove boot logos and replay diagnostics using the full text screen.
- * Called by the BSP after initialization and before the first user task runs.
- * Subsequent console re-enables and VT switches cannot reintroduce the logos.
- */
-void console_boot_complete(void)
-{
-    if (!console_boot_logo_active) return;
-    console_boot_logo_active = false;
-    if (fb_console_enabled && !console_vt_graphical) {
-        fb_console_hide_tty_cursor();
-        console_enable_framebuffer();
-    }
 }
 
 void console_enable_vga_fallback(void)

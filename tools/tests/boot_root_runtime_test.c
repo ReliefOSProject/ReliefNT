@@ -7,6 +7,8 @@ static struct install_disk_state fixture_disks[STORAGE_INSTALL_DISK_INITIAL_CAPA
 struct install_disk_state *g_install_disks=fixture_disks;
 uint32_t g_install_disk_count;
 static int duplicate, absent, nvme;
+
+int storage_refresh_disks(void) { return 0; }
 static const char identity[] = "12345678-1234-4abc-90ab-112233445566";
 
 /** @brief Supply a checked GPT identity at a non-default slot on disk1. */
@@ -46,41 +48,34 @@ void storage_copy_text(char *out, uint32_t capacity, const char *text)
 /** @brief Host implementation of the storage module's exact string comparison. */
 int storage_text_eq(const char *a, const char *b) { return !strcmp(a, b); }
 
-/** @brief Check actual root parsing, shared UUID lookup, duplicates and filter scoping. */
+/** @brief Check exact GPT selection using the production devfs resolver. */
 int main(void)
 {
     g_install_disk_count = 2;
     g_install_disks[0].present = g_install_disks[1].present = true;
-    storage_boot_root_configure("root=/ log=screen,serial");
-    assert(!storage_boot_root_requested());
-    storage_boot_root_configure("debug=1 root=PARTUUID=12345678-1234-4ABC-90AB-112233445566 quiet");
-    assert(storage_boot_root_requested());
-    assert(storage_boot_root_select() == 1);
-    const uint8_t guid[] = {0x78,0x56,0x34,0x12,0x34,0x12,0xbc,0x4a,
-                            0x90,0xab,0x11,0x22,0x33,0x44,0x55,0x66};
-    const uint8_t other[16] = {1};
-    assert(storage_boot_root_accept_guid(other));
-    storage_boot_root_filter_enable(true);
-    assert(storage_boot_root_accept_guid(guid) && !storage_boot_root_accept_guid(other));
-    storage_boot_root_filter_enable(false);
-    assert(storage_boot_root_accept_guid(other));
+    uint32_t disk;
+    int32_t partition;
+    const char *cmdline = "debug=1 root=PARTUUID=12345678-1234-4ABC-90AB-112233445566 quiet";
+    assert(!storage_boot_root_select(cmdline, &disk, &partition));
+    assert(disk == 1 && partition == 6);
     duplicate = 1;
-    assert(storage_boot_root_select() == -76); /* Linux ENOTUNIQ */
-    duplicate = 0; absent = 1;
-    assert(storage_boot_root_select() == -2);
-    absent = 0; nvme = 1;
-    assert(storage_boot_root_select() == 1);
-    const char *bad[] = {"root=PARTUUID=", "root=PARTUUID=00000000-0000-0000-0000-000000000000",
+    assert(storage_boot_root_select(cmdline, &disk, &partition) == -76);
+    duplicate = 0;
+    absent = 1;
+    assert(storage_boot_root_select(cmdline, &disk, &partition) == -2);
+    absent = 0;
+    nvme = 1;
+    assert(!storage_boot_root_select(cmdline, &disk, &partition));
+    assert(disk == 1 && partition == 6);
+    const char *bad[] = {NULL, "root=/", "root=PARTUUID=",
+        "root=PARTUUID=00000000-0000-0000-0000-000000000000",
         "root=PARTUUID=12345678-1234-4abc-90ab-11223344556z", "root=PARTUUID=1234",
         "root=/dev/unsupported", "root=PARTUUID=12345678-1234-4abc-90ab-112233445566extra"};
-    for (unsigned i = 0; i < sizeof(bad)/sizeof(bad[0]); ++i) {
-        storage_boot_root_configure(bad[i]);
-        assert(storage_boot_root_requested() && storage_boot_root_select() == -22);
-    }
-    storage_boot_root_configure("root=broken root=PARTUUID=12345678-1234-4abc-90ab-112233445566");
-    assert(storage_boot_root_select() == 1); /* Linux command line: last root wins. */
-    storage_boot_root_configure(NULL);
-    assert(!storage_boot_root_requested());
-    puts("PASS Linux root=PARTUUID: exact GPT identity, SATA/NVMe, non-default slot, malformed/duplicate/missing refusal and scoped filter");
+    for (unsigned i = 0; i < sizeof(bad)/sizeof(bad[0]); ++i)
+        assert(storage_boot_root_select(bad[i], &disk, &partition) == -22);
+    assert(!storage_boot_root_select("root=broken root=PARTUUID=12345678-1234-4abc-90ab-112233445566",
+                                     &disk, &partition));
+    assert(disk == 1 && partition == 6);
+    puts("PASS GPT root=PARTUUID: exact disk and partition, SATA/NVMe, missing and duplicate refusal");
     return 0;
 }

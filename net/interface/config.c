@@ -165,48 +165,6 @@ int net_get_config(struct reliefos_net_config *config)
 }
 
 /**
- * Net set dns policy.
- * @param request Value supplied by the caller.
- * @return The value or status produced by the operation.
- */
-int net_set_dns_policy(struct reliefos_net_dns_policy *request)
-{
-    uint32_t mode;
-    uint32_t custom_dns_ip;
-    if (!request) {
-        return -1;
-    }
-    mode = request->mode;
-    custom_dns_ip = request->custom_dns_ip;
-    request->status = RELIEFOS_NET_STATUS_BAD_ARGUMENT;
-    net_update_config_flags();
-    if (mode == RELIEFOS_NET_DNS_MODE_QUERY) {
-        request->mode = net_dns_mode;
-        request->custom_dns_ip = net_dns_custom_ip;
-        request->status = RELIEFOS_NET_STATUS_OK;
-        request->config = net_config;
-        return 0;
-    }
-    request->config = net_config;
-    if (mode > RELIEFOS_NET_DNS_MODE_CUSTOM ||
-        (mode == RELIEFOS_NET_DNS_MODE_CUSTOM &&
-         (custom_dns_ip == 0 || custom_dns_ip == 0xffffffffu))) {
-        return 0;
-    }
-    net_dns_mode = mode;
-    net_dns_custom_ip = mode == RELIEFOS_NET_DNS_MODE_CUSTOM
-                            ? custom_dns_ip
-                            : 0;
-    net_config.dns_ip = net_effective_dns_ip(net_dhcp_dns_ip);
-    net_update_config_flags();
-    request->mode = net_dns_mode;
-    request->custom_dns_ip = net_dns_custom_ip;
-    request->status = RELIEFOS_NET_STATUS_OK;
-    request->config = net_config;
-    return 0;
-}
-
-/**
  * Net parse ipv4 literal.
  * @param text NUL-terminated text supplied by the caller.
  * @param len Maximum number of elements available in the related buffer.

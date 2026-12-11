@@ -46,7 +46,29 @@ static const uint8_t fixture_udp_broadcast_mac[6] = {255,255,255,255,255,255};
 #undef net_broadcast_mac
 
 #ifndef IPV6_TRANSPORT_FIXTURE
+#define net_interface_transmit fixture_udp_wire_send
+#define net_resolve_mac_on fixture_udp_resolve_mac
+#define net_broadcast_mac fixture_udp_broadcast_mac
 #include "../../net/ipv4/core.c"
+#undef net_interface_transmit
+#undef net_resolve_mac_on
+#undef net_broadcast_mac
+
+const uint8_t *net_interface_mac(struct net_namespace *ns, uint32_t index)
+{
+    static const uint8_t mac[2][6] = {{2, 0, 0, 0, 0, 2}, {2, 0, 0, 0, 0, 3}};
+    assert(fixture_udp_interface_get(ns, index));
+    return mac[index - 2];
+}
+
+void net_packet_input_on(struct net_namespace *ns, uint32_t index, const void *frame, uint32_t length)
+{
+    (void)ns;
+    (void)index;
+    (void)frame;
+    (void)length;
+    assert(!"UDP fixture does not send raw loopback packets");
+}
 /* TCP ingress has its own real transport fixture. */
 void net_handle_tcp_on(struct net_namespace *ns, uint32_t index, const uint8_t *ip,
                         uint32_t length, uint32_t header, uint32_t source,

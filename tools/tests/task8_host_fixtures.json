@@ -644,54 +644,6 @@
     ]
   },
   {
-    "name": "fb-blit-retained-prefix",
-    "commands": [
-      [
-        "clang",
-        "-std=c11",
-        "-O1",
-        "-g",
-        "-DCONFIG_SWAP=1",
-        "-fsanitize=address,undefined",
-        "-fno-sanitize-recover=all",
-        "-fno-pie",
-        "-ffunction-sections",
-        "-fdata-sections",
-        "-Iinclude",
-        "-Iinclude/uapi",
-        "-c",
-        "tools/tests/task8_fb_blit_test.c",
-        "-o",
-        "{tmp}/fb-blit-retained-prefix-candidate-1.o"
-      ],
-      [
-        "clang",
-        "-std=c11",
-        "-O1",
-        "-g",
-        "-DCONFIG_SWAP=1",
-        "-fsanitize=address,undefined",
-        "-fno-sanitize-recover=all",
-        "-fno-pie",
-        "-ffunction-sections",
-        "-fdata-sections",
-        "-Iinclude",
-        "-Iinclude/uapi",
-        "-no-pie",
-        "-Wl,--gc-sections",
-        "{tmp}/fb-blit-retained-prefix-candidate-1.o",
-        "tools/tests/task8_host_stubs/fb-blit-retained-prefix-candidate-1-fb-blit-retained-prefix-candidate-1.stub.c",
-        "kernel/syscall/fs/lookup_state.c",
-        "tools/tests/task8_host_stubs/no_prlimit_identity.c",
-        "-o",
-        "{tmp}/fb-blit-retained-prefix-candidate-1"
-      ]
-    ],
-    "run": [
-      "{tmp}/fb-blit-retained-prefix-candidate-1"
-    ]
-  },
-  {
     "name": "fixed-user",
     "commands": [
       [

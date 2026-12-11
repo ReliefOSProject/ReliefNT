@@ -2,7 +2,7 @@
 #define RELIEFOS_UAPI_NET_ABI_H
 /*
  * Network wire ABI between ReliefNT and userland. Userland wrappers live in
- * <reliefos/net.h>; the management ioctl envelope is <reliefos/net_control.h>.
+ * <reliefos/net.h>.
  * UAPI only: nothing here may include a non-UAPI header.
  */
 

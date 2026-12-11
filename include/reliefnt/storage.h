@@ -13,7 +13,7 @@
 
 /**
  * @brief Internal POSIX permission triple carried between the storage
- *        backends, the ACL sidecar and the permission checker.
+ *        backends and the permission checker.
  *
  * Ring-3 code never sees this layout: userland reads and writes POSIX
  * permissions through the Linux stat/chmod/chown ABI, which is translated at
@@ -25,18 +25,8 @@ struct reliefos_permissions {
     uint32_t uid;
     uint32_t gid;
 };
-/** @brief Assemble the initial shared namespace from explicit boot roles.
- * @param mount_boot_esp True to attach the discovered ESP at /boot. False
- * leaves boot mount policy to the real root's fstab.
- * @return Zero or negative errno. Called once after root/controller probing,
- * before kernel configuration readers, runtime-directory preparation or PID1,
- * under exclusive execution ownership with synchronous storage. Publishes
- * root/devfs/proc/sysfs, the ready boot ESP, numbered optical instances and a
- * fresh sticky shm filesystem together, without consulting volume path labels.
- * Failure retires unpublished mounts and this call's new shm context; existing
- * backends are never destroyed. No graph/module lock spans provider callbacks.
- */
-int storage_namespace_bootstrap(bool mount_boot_esp);
+/** @brief Publish the initial root and virtual system filesystems. */
+int storage_namespace_bootstrap(void);
 
 /* Legacy installation records are internal-only while boot storage is being
  * simplified.  They are deliberately absent from the public SDK; userland
@@ -135,7 +125,8 @@ int storage_new_block_mount(uint32_t disk,uint32_t partition,const char *filesys
  * @return Zero or malformed/type/busy errno. Existing shared instances reject
  * conflicting options. Execution ownership required, no callbacks or I/O.
  */
-int storage_mount_fat_options(struct vfs_mount *mount,const char *options);
+int storage_mount_fat_options(struct vfs_mount *mount, const char *options,
+                              uint32_t uid, uint32_t gid, uint32_t mask);
 /** @brief Acquire an actual inode lease and its resident cluster timestamps.
  * @param node Required native identity; a cluster generation must remain current.
  * @param out Required owned reference output, cleared before validation.
@@ -328,6 +319,7 @@ struct storage_read_cursor {
 #define STORAGE_NODE_FLAG_NSFS 0x01000000u
 /* Anonymous pipe inode, whose retained backend owns its stream identity. */
 #define STORAGE_NODE_FLAG_PIPEFS 0x02000000u
+#define STORAGE_NODE_FLAG_DOS_READONLY 0x04000000u
 #define STORAGE_SYSFS_DEVICE 202u
 #define STORAGE_NODE_FLAG_DEV_LINK 0x00000200u
 /* Anonymous filesystem device numbers, also exported in proc mountinfo. */
@@ -403,6 +395,8 @@ int storage_disk_block_get(uint32_t disk_id,struct block_device_ref *out);
 #define STORAGE_DEV_KIND_DRM_CARD0    34u
 #define STORAGE_DEV_KIND_DRM_RENDERD128 35u
 #define STORAGE_DEV_KIND_MOUSE_ABSOLUTE 36u
+#define STORAGE_DEV_KIND_MAPPER_DIR 37u
+#define STORAGE_DEV_KIND_MAPPER_CONTROL 38u
 
 /** @brief Identify a synthetic Linux evdev device by its devfs kind. */
 static inline bool storage_dev_kind_is_evdev(uint32_t kind)
@@ -413,13 +407,6 @@ static inline bool storage_dev_kind_is_evdev(uint32_t kind)
 
 struct boot_info;
 
-/**
- * @brief Discover transports and native root/optical instances before VFS bootstrap.
- * BSP boot-only before tasks or AP I/O: initializes storage state, caches and
- * persistent disk records. Logging discovery does not publish a mountpoint;
- * storage_namespace_bootstrap later constructs the actual initial graph.
- */
-void storage_init(void);
 /**
  * @brief Set read replay admission under the global execution writer.
  * @param enabled Allow a disk-owner continuation before any irreversible write.
@@ -448,12 +435,6 @@ void storage_pause_task_io(uint32_t pid);
  */
 void storage_mount_boot_root(const struct boot_info *boot);
 
-/** @brief Attempt the explicitly named plain ext4 root before loading initramfs.
- * @param boot Borrowed handoff with a root=PARTUUID selector.
- * @return True with a validated ext4 root ready for namespace construction.
- * False leaves no attempted mount published. BSP exclusive boot context.
- */
-bool storage_try_direct_root(const struct boot_info *boot);
 /**
  * @brief Report whether the reserved runtime-root filesystem instance is ready.
  * @return True after successful native root discovery, false before or on failure.

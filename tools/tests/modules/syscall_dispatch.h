@@ -6,7 +6,6 @@
 #include "../../../kernel/syscall/event/epoll.c"
 #include "../../../kernel/syscall/fs/stat.c"
 #include "../../../kernel/syscall/system/user_string.c"
-#include "../../../kernel/syscall/system/startup.c"
 #include "../../../kernel/syscall/fd/flock.c"
 #include "../../../kernel/syscall/fd/descriptor.c"
 #include "../../../kernel/syscall/fd/pty_descriptor.c"

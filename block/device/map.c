@@ -6,7 +6,6 @@
 #include <reliefnt/storage_context.h>
 
 #define MAP_BATCH_BLOCKS 32u
-#define SECTORS_PER_OPTICAL_BLOCK (ISO9660_BLOCK_SIZE / SECTOR_SIZE)
 
 struct map_extent {
     uint64_t logical, physical, count;
@@ -57,8 +56,7 @@ static int map_read(void *context, uint64_t first, uint32_t count, void *out)
          * asynchronous read for the caller to replay from the first sector. */
         struct storage_io_context saved;
         storage_kernel_context_enter(&saved);
-        rc = map_read_extents(map, &source, first * SECTORS_PER_OPTICAL_BLOCK,
-                              count * SECTORS_PER_OPTICAL_BLOCK, out);
+        rc = map_read_extents(map, &source, first, count, out);
         storage_kernel_context_leave(&saved);
     } else {
         rc = -ENODEV;
@@ -68,14 +66,15 @@ static int map_read(void *context, uint64_t first, uint32_t count, void *out)
 }
 
 int block_map_create(struct block_device_ref *source,
-                     const struct reliefos_block_extent *extents, uint32_t count,
-                     uint64_t *device)
+                     const struct block_extent *extents, uint32_t count,
+                     uint64_t device)
 {
-    if (!extents || !count || count > RELIEFOS_BLK_MAP_MAX_EXTENTS || !device) return -EINVAL;
+    if (!extents || !count || count > BLOCK_MAP_MAX_EXTENTS || !device) return -EINVAL;
     struct block_device_info info;
     int rc = block_device_info(source, &info);
     if (rc) return rc;
-    if (info.flags & BLOCK_DEVICE_OPTICAL || info.block_size != SECTOR_SIZE) return -EOPNOTSUPP;
+    if (info.flags & BLOCK_DEVICE_OPTICAL || info.block_size != SECTOR_SIZE ||
+        info.transport == BLOCK_TRANSPORT_MAPPER) return -EOPNOTSUPP;
     uint64_t generation = block_device_lookup_generation(source);
     if (!generation) return -ENODEV;
 
@@ -83,7 +82,7 @@ int block_map_create(struct block_device_ref *source,
     if (!map) return -ENOMEM;
     uint64_t sectors = 0;
     for (uint32_t i = 0; i < count; ++i) {
-        struct reliefos_block_extent extent;
+        struct block_extent extent;
         __builtin_memcpy(&extent, &extents[i], sizeof(extent));
         if (!extent.count || extent.first >= info.blocks ||
             extent.count > info.blocks - extent.first || extent.count > UINT64_MAX - sectors) {
@@ -93,25 +92,21 @@ int block_map_create(struct block_device_ref *source,
         map->extents[i] = (struct map_extent){sectors, extent.first, extent.count};
         sectors += extent.count;
     }
-    if (sectors % SECTORS_PER_OPTICAL_BLOCK || sectors > UINT64_MAX / SECTOR_SIZE) {
+    if (sectors > UINT64_MAX / SECTOR_SIZE) {
         rc = -EINVAL;
         goto error;
     }
 
-    uint64_t number = block_device_allocate_number(true);
-    if (!number) {
-        rc = -ENOSPC;
-        goto error;
-    }
     static const struct block_device_operations operations = {.read = map_read};
     *map = (struct block_map){
         .registration = {
             .info = {
-                .device = number,
-                .blocks = sectors / SECTORS_PER_OPTICAL_BLOCK,
-                .block_size = ISO9660_BLOCK_SIZE,
-                .max_blocks = MAP_BATCH_BLOCKS,
-                .flags = BLOCK_DEVICE_OPTICAL | BLOCK_DEVICE_READ_ONLY | BLOCK_DEVICE_REMOVABLE,
+                .device = device,
+                .blocks = sectors,
+                .block_size = SECTOR_SIZE,
+                .max_blocks = MAP_BATCH_BLOCKS * (ISO9660_BLOCK_SIZE / SECTOR_SIZE),
+                .transport = BLOCK_TRANSPORT_MAPPER,
+                .flags = BLOCK_DEVICE_READ_ONLY,
                 .model = "Read-only extent map",
             },
             .operations = &operations,
@@ -123,11 +118,7 @@ int block_map_create(struct block_device_ref *source,
         .source_batch = info.max_blocks,
     };
     rc = register_block_readonly_map(&map->registration, source, generation, map);
-    if (!rc) {
-        source->map_lease = number;
-        *device = number;
-        return 0;
-    }
+    if (!rc) return 0;
 error:
     kernel_free(map);
     return rc;
