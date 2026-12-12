@@ -158,9 +158,7 @@ struct vfs_backend_ops {
                       short events,bool consume,uint64_t *generation,short *ready);
     int (*readdir)(void *context,const struct storage_node *node,uint64_t *cursor,
                    struct reliefos_dir_entry *entry,uint64_t mount_flags);
-    /* The held parent/name is available for filesystems whose persistent
-     * ownership metadata lives in a directory sidecar. Never replay a global
-     * path; callbacks run under the caller's execution transaction. */
+    /* The caller retains the inode path throughout the execution transaction. */
     int (*permissions)(void *context,const struct vfs_path *path,
                        struct reliefos_permissions *value,bool write);
     /* Optional inode-specific DAC after common mount-policy checks. The path

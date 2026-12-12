@@ -230,12 +230,12 @@ int main(void)
     efi_fs_init((uint64_t)(uintptr_t)&system_table);
     assert(efi_fs_ready());
     assert(pool_frees == 1);
-    assert(efi_fs_read_file_into("/reliefos/config/display.conf", buffer,
+    assert(efi_fs_read_file_into("/fixture/config/sample.conf", buffer,
                                  sizeof(buffer), &length) == 0);
     assert(length == sizeof(mock_contents) - 1u);
     assert(memcmp(buffer, mock_contents, length) == 0);
     assert(file_reads == 1);
-    assert(efi_fs_read_file_into("/reliefos/config/display.conf", buffer, 2,
+    assert(efi_fs_read_file_into("/fixture/config/sample.conf", buffer, 2,
                                  &length) == -27);
     assert(length == 0 && file_reads == 1);
 
@@ -243,7 +243,7 @@ int main(void)
     assert(!efi_fs_ready());
     assert(file_closes == 3);
     calls_after_shutdown = service_calls;
-    assert(efi_fs_read_file_into("/reliefos/config/display.conf", buffer,
+    assert(efi_fs_read_file_into("/fixture/config/sample.conf", buffer,
                                  sizeof(buffer), &length) == -2);
     efi_fs_init((uint64_t)(uintptr_t)&system_table);
     assert(service_calls == calls_after_shutdown);
@@ -251,7 +251,7 @@ int main(void)
                                sizeof(memory_map), &entry_size, &entry_count) == 0);
     assert(entry_size == 8 && entry_count == 2 && memory_map[0] == 0x5a);
     calls_after_final_map = service_calls;
-    assert(efi_fs_read_file_into("/reliefos/config/display.conf", buffer,
+    assert(efi_fs_read_file_into("/fixture/config/sample.conf", buffer,
                                  sizeof(buffer), &length) == -2);
     efi_fs_init((uint64_t)(uintptr_t)&system_table);
     assert(service_calls == calls_after_final_map);

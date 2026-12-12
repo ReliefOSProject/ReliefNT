@@ -233,8 +233,8 @@ int task_evdev_ioctl(struct task_file *file, uint64_t request,
         const char *value;
         if (_IOC_NR(request) == 0x06) {
             value = device_kind == STORAGE_DEV_KIND_KEYBOARD
-                        ? "ReliefOS PS/2 Keyboard" :
-                          absolute ? "VMware absolute pointer" : "ReliefOS relative mouse";
+                        ? "ReliefNT PS/2 Keyboard" :
+                          absolute ? "VMware absolute pointer" : "ReliefNT relative mouse";
         } else if (_IOC_NR(request) == 0x07) {
             value = device_kind == STORAGE_DEV_KIND_KEYBOARD
                         ? "platform/i8042/serio0" :

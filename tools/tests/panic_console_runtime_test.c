@@ -77,7 +77,7 @@ static void scenario(uint8_t bytes,bool graphical)
         .type=MULTIBOOT2_FRAMEBUFFER_TYPE_RGB,.red_field_position=16,.red_mask_size=8,
         .green_field_position=8,.green_mask_size=8,.blue_field_position=0,.blue_mask_size=8,.available=true};
     panic_phase=false;serial_used=0;serial_output[0]=0;
-    console_boot_logo_active=false;console_active_vt=0;console_vt_graphical=false;
+    console_active_vt=0;console_vt_graphical=false;
     fb_console_panic_overlay=false;fb_console_panic_clipped=false;
     memset(vt_text,0,sizeof(vt_text));log_len=log_start=0;
     fb_console_render_target=NULL;fb_console_enabled=false;
@@ -207,7 +207,7 @@ static void overlay_cells(uint8_t bytes,bool soft_wrap)
     framebuffer_rect(0,0,width,height,0x00336699);
     memcpy(before,memory+GUARD,size);
     console_active_vt=1;console_vt_graphical=true;fb_console_enabled=true;
-    fb_console_render_target=NULL;console_boot_logo_active=false;
+    fb_console_render_target=NULL;
     serial_used=0;serial_output[0]=0;
     panic_phase=true;
     (void)console_panic_begin();

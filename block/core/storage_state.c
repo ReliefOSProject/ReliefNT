@@ -406,43 +406,6 @@ void storage_dir_index_store(uint32_t directory_cluster, const char *name,
     entry->valid = 1;
 }
 
-static uint64_t storage_rdtsc(void)
-{
-    uint32_t lo;
-    uint32_t hi;
-    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
-    return ((uint64_t)hi << 32) | lo;
-}
-
-static uint64_t storage_mix64(uint64_t x)
-{
-    x ^= x >> 30;
-    x *= 0xbf58476d1ce4e5b9ULL;
-    x ^= x >> 27;
-    x *= 0x94d049bb133111ebULL;
-    x ^= x >> 31;
-    return x;
-}
-
-void storage_make_guid(uint8_t guid[16], uint64_t tag,
-                              const struct install_disk_state *disk,
-                              uint64_t sector_count)
-{
-    uint64_t a = storage_mix64(storage_rdtsc() ^ tag ^
-                               ((uint64_t)(disk ? disk->port : 0) << 32) ^
-                               sector_count);
-    uint64_t b = storage_mix64(storage_rdtsc() ^ (tag << 1) ^
-                               ((uint64_t)(disk ? disk->bus : 0) << 40) ^
-                               ((uint64_t)(disk ? disk->slot : 0) << 24) ^
-                               ((uint64_t)(disk ? disk->function : 0) << 16));
-    for (uint32_t i = 0; i < 8U; ++i) {
-        guid[i] = (uint8_t)(a >> (i * 8U));
-        guid[8U + i] = (uint8_t)(b >> (i * 8U));
-    }
-    guid[6] = (uint8_t)((guid[6] & 0x0fU) | 0x40U);
-    guid[8] = (uint8_t)((guid[8] & 0x3fU) | 0x80U);
-}
-
 int storage_guid_valid(const uint8_t guid[16])
 {
     uint8_t or_all = 0;
@@ -454,17 +417,6 @@ int storage_guid_valid(const uint8_t guid[16])
     return or_all != 0 && and_all != 0xffU;
 }
 
-/**
- * @brief Identify the reserved FAT-family permissions sidecar using ASCII case folding.
- * @param name Readable terminated basename, nullable.
- * @return One for LEONACL.SYS regardless of ASCII case, zero otherwise.
- * @par Context
- * Caller supplies stable kernel buffers; no user-pointer access, locks, allocation or ownership transfer.
- */
-int storage_is_acl_metadata_name(const char *name)
-{
-    return storage_text_eq_ci(name, "LEONACL.SYS");
-}
 
 /**
  * @brief Choose the smaller unsigned 32-bit scalar.
@@ -609,7 +561,6 @@ EXPORT_SYMBOL(storage_copy_text);
 EXPORT_SYMBOL(storage_metadata_generation);
 EXPORT_SYMBOL(storage_dir_index_lookup);
 EXPORT_SYMBOL(storage_dir_index_store);
-EXPORT_SYMBOL(storage_is_acl_metadata_name);
 EXPORT_SYMBOL(storage_memcmp);
 EXPORT_SYMBOL(storage_memcpy);
 EXPORT_SYMBOL(storage_memzero);

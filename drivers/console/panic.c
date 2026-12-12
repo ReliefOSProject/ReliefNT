@@ -54,15 +54,13 @@ struct console_panic_context console_panic_begin(void)
     if (console_vga_text_mode) {
         vga_console_panic_begin();
         console_vt_graphical=false;
-        console_boot_logo_active=false;
         fb_console_enabled=false;
         serial_write_emergency("\n",1);
         return context;
     }
     fb_console_panic_overlay = context.graphical;
     fb_console_panic_clipped = false;
-    bool reset = context.graphical || fb_console_render_target ||
-        console_boot_logo_active || !fb_console_enabled ||
+    bool reset = context.graphical || fb_console_render_target || !fb_console_enabled ||
         fb_x || fb_y || !fb_cols || !fb_rows ||
         fb_cols != active->width / RELIEFOS_FONT_W ||
         fb_rows != active->height / RELIEFOS_FONT_H ||
@@ -75,7 +73,6 @@ struct console_panic_context console_panic_begin(void)
     }
     if (usable && !context.graphical) fb_console_hide_tty_cursor();
     fb_console_panic_direct();
-    console_boot_logo_active = false;
     console_vt_graphical = false;
     fb_console_tty_cursor_active = fb_console_tty_cursor_visible = false;
     fb_console_enabled = usable;

@@ -21,8 +21,7 @@ int storage_backend_remove_node(void *context,const struct vfs_path *path,bool d
        expected->volume_id!=volume->volume_id)return -EINVAL;
     if(volume->mount_flags&MS_RDONLY || (volume->fs_ops && (volume->fs_ops->flags&STORAGE_FS_READONLY)))return -EROFS;
     struct storage_node current_parent=*parent,node;
-    int rc=directory ? storage_backend_prime_metadata(path) : 0;if(rc)return rc;
-    rc=storage_inode_refresh(&current_parent);if(rc)return rc;
+    int rc=storage_inode_refresh(&current_parent);if(rc)return rc;
     rc=storage_backend_lookup(context,&current_parent,name,&node);if(rc)return rc;
     if(!storage_backend_same_node(context,expected,&node))return -ENOENT;
     if(storage_inode_swap_busy(&node))return -EPERM;
@@ -35,17 +34,12 @@ int storage_backend_remove_node(void *context,const struct vfs_path *path,bool d
     storage_restore_volume(previous);return rc;
 }
 
-/* The graph transaction owns all source/target/provider references. Metadata
- * required by FAT-family emulation is read before native mutation. A later
- * persistence failure is EIO with committed=true: callers must still move the
- * held graph and must never retry the already-completed namespace operation. */
-/** @brief Rename preheld native operands with reserved sidecar commit state.
+/** @brief Rename preheld native operands.
  * @param context Borrowed pinned instance. @param source Actual source member.
  * @param parent Actual destination directory. @param name Validated new component.
  * @param target Optional retained replacement. @param committed Required native commit output.
- * @return Zero or input/readonly/provider/metadata errno. Execution ownership
- * required. Metadata is reserved before native mutation; irreversible commit
- * stays true on later persistence errors, and no callback lock spans native I/O.
+ * @return Zero or input/readonly/provider errno. Execution ownership required.
+ * Provider commit stays true after the namespace change.
  */
 int storage_backend_rename_node(void *context,const struct vfs_path *source,const struct vfs_path *parent,
                                    const char *name,const struct vfs_path *target,bool *committed)
@@ -58,12 +52,8 @@ int storage_backend_rename_node(void *context,const struct vfs_path *source,cons
     const struct storage_node *node=vfs_path_node(source),*replaced=vfs_path_node(target);
     if(node->volume_id!=volume->volume_id || new_parent.volume_id!=volume->volume_id)return -EXDEV;
     if(volume->mount_flags&MS_RDONLY || (volume->fs_ops && (volume->fs_ops->flags&STORAGE_FS_READONLY)))return -EROFS;
-    struct reliefos_permissions saved_mode;
-    bool clustered=volume->fs_ops && (volume->fs_ops->flags&STORAGE_FS_SIDECAR);
     int rc=storage_inode_refresh(&old_parent);
     if(!rc)rc=storage_inode_refresh(&new_parent);
-    if(!rc && clustered)rc=storage_backend_permissions(context,source,&saved_mode,false);
-    if(!rc && replaced && replaced->type==RELIEFOS_FS_TYPE_DIR)rc=storage_backend_prime_metadata(target);
     struct storage_node fresh;
     if(!rc)rc=storage_backend_lookup(context,&old_parent,vfs_path_name(source),&fresh);
     if(!rc && !storage_backend_same_node(context,node,&fresh))rc=-ENOENT;
@@ -75,20 +65,11 @@ int storage_backend_rename_node(void *context,const struct vfs_path *source,cons
     if(rc)return rc;
     if(storage_inode_swap_busy(node) || (replaced && storage_inode_swap_busy(replaced)))return -EPERM;
     struct storage_volume *previous=NULL;rc=storage_select_node_volume(&old_parent,&previous);if(rc)return rc;
-    struct storage_rename_metadata *metadata=NULL;
-    if(clustered)rc=storage_backend_prepare_rename_metadata(volume,source,parent,name,&saved_mode,&metadata);
-    if(rc){storage_restore_volume(previous);return rc;}
     storage_begin_mutation();
     const struct storage_filesystem_ops *ops=volume->fs_ops;
     struct storage_rename_args args={.source=node,.old_parent=&old_parent,.new_parent=&new_parent,.target=replaced,
         .old_name=vfs_path_name(source),.new_name=name,.committed=committed};
     rc=ops && ops->rename ? ops->rename(volume,&args) : -EOPNOTSUPP;
-    if(*committed && clustered) {
-        int persisted=storage_backend_commit_rename_metadata(metadata);
-        if(persisted)rc=persisted;
-    }
-    int cleanup=storage_backend_finish_rename_metadata(metadata,*committed);
-    if(cleanup)rc=cleanup;
     if(*committed)storage_cache_invalidate();
     storage_restore_volume(previous);return rc;
 }

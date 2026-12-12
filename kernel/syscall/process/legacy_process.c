@@ -131,7 +131,7 @@ int64_t syscall_legacy_process(uint64_t number, uint64_t a0, uint64_t a1, uint64
         number == LINUX_SYS_SETPGID || number == LINUX_SYS_GETPGRP ||
         number == LINUX_SYS_SETSID || number == LINUX_SYS_GETPGID || number == LINUX_SYS_GETSID ||
         number == LINUX_SYS_KILL || number == LINUX_SYS_TKILL ||
-        number == LINUX_SYS_TGKILL || number == RELIEFOS_SYS_NICE ||
+        number == LINUX_SYS_TGKILL ||
         number == LINUX_SYS_RT_SIGQUEUEINFO || number == LINUX_SYS_RT_TGSIGQUEUEINFO ||
         number == LINUX_SYS_GETPRIORITY || number == LINUX_SYS_SETPRIORITY) {
         return syscall_process_control(number, a0, a1, a2, a3);

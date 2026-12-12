@@ -356,7 +356,6 @@ static void status(struct task *t, struct text_stream *s,
             first = false;
         }
     text_string(s, "\n");
-    proc_task_identity_fields(t, s);
 }
 /** @brief Emit every resource limit in Linux /proc/PID/limits order and format.
  * @param t Live target. @param s Required stream; query never changes limits.

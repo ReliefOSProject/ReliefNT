@@ -155,7 +155,9 @@ int net_proc_emit(struct text_stream *s, const char *leaf)
         for (struct net_socket *n = net_sockets; n; n = n->registry_next) {
             if (n->net_ns != ns || !n->used || !n->local_port || n->ipv6)
                 continue;
-            unsigned state = n->state == RELIEFOS_NET_TCP_SYN_SENT ? 2
+            unsigned state = n->state == NET_TCP_LISTEN ? 10
+                             : n->state == NET_TCP_SYN_RECEIVED ? 3
+                             : n->state == RELIEFOS_NET_TCP_SYN_SENT ? 2
                              : n->state == RELIEFOS_NET_TCP_ESTABLISHED
                                  ? (n->fin_received ? (n->fin_sent ? 9 : 8)
                                     : n->fin_sent   ? (n->fin_acked ? 5 : 4)

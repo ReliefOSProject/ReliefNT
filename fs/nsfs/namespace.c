@@ -15,6 +15,8 @@
 #define NSFS_DEVICE 204u
 #define NSFS_MAGIC 0x6e736673
 #define NSFS_LABEL_BYTES (sizeof("cgroup:[]") + 20u)
+/* Linux exposes this reserved inode to userspace for the initial PID namespace. */
+#define NSFS_PID_INIT_INO UINT64_C(0xeffffffc)
 
 /** @brief Typed backend capture retaining one namespace until final release. */
 struct nsfs_context {
@@ -32,7 +34,7 @@ struct nsfs_context {
 };
 
 static uint64_t next_inode = 1, initial_user_inode, initial_uts_inode, initial_net_inode,
-    initial_pid_inode, initial_ipc_inode, initial_cgroup_inode;
+    initial_ipc_inode, initial_cgroup_inode;
 
 static const struct vfs_backend_ops nsfs_ops;
 
@@ -43,7 +45,10 @@ static const struct vfs_backend_ops nsfs_ops;
  */
 static uint64_t nsfs_identity(uint64_t *inode)
 {
-    if (!*inode && next_inode) *inode = next_inode++;
+    if (!*inode && next_inode) {
+        if (next_inode == NSFS_PID_INIT_INO) ++next_inode;
+        *inode = next_inode++;
+    }
     return *inode;
 }
 
@@ -108,7 +113,7 @@ int nsfs_net_readlink(struct net_namespace *ns, char *buffer, size_t capacity)
 int nsfs_pid_readlink(struct pid_namespace *ns, char *buffer, size_t capacity)
 {
     return nsfs_label(CLONE_NEWPID,
-        nsfs_identity(ns ? &ns->nsfs_inode : &initial_pid_inode), buffer, capacity);
+        ns ? nsfs_identity(&ns->nsfs_inode) : NSFS_PID_INIT_INO, buffer, capacity);
 }
 
 /** @copydoc nsfs_ipc_readlink */
@@ -302,7 +307,7 @@ int nsfs_create_net_path(struct net_namespace *ns, struct vfs_path *out)
 int nsfs_create_pid_path(struct pid_namespace *ns, struct vfs_path *out)
 {
     const struct nsfs_context value = {.type = CLONE_NEWPID,
-        .inode = nsfs_identity(ns ? &ns->nsfs_inode : &initial_pid_inode), .ns.pid = ns};
+        .inode = ns ? nsfs_identity(&ns->nsfs_inode) : NSFS_PID_INIT_INO, .ns.pid = ns};
     return nsfs_create_handle(&value, out);
 }
 

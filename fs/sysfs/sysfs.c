@@ -14,7 +14,6 @@
 #include <reliefnt/module.h>
 #include <reliefnt/moduleparam.h>
 #include <reliefnt/sched.h>
-#include "../ext_common/storage_ext4_types.h"
 #include "internal.h"
 
 #define SYSFS_PCI_MAX 256u
@@ -140,64 +139,6 @@ static int sys_block_name(char *out, uint32_t disk, int32_t part)
     return storage_disk_device_name(disk, part, out, RELIEFOS_FS_PATH_LEN);
 }
 
-/* Filesystem metadata is deliberately exposed through read-only sysfs instead
- * of relaxing raw block-device reads for unprivileged processes.  The offsets
- * match the Linux ext2/ext3/ext4 superblock ABI. */
-static uint16_t sys_fs_le16(const uint8_t *p)
-{
-    return (uint16_t)p[0] | (uint16_t)p[1] << 8;
-}
-
-static uint32_t sys_fs_le32(const uint8_t *p)
-{
-    return (uint32_t)p[0] | (uint32_t)p[1] << 8 |
-           (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
-}
-
-static void sys_fs_uuid(char out[37], const uint8_t *uuid)
-{
-    static const char hex[] = "0123456789abcdef";
-    uint32_t at = 0;
-    for (uint32_t i = 0; i < 16; ++i) {
-        if (i == 4 || i == 6 || i == 8 || i == 10)
-            out[at++] = '-';
-        out[at++] = hex[uuid[i] >> 4];
-        out[at++] = hex[uuid[i] & 15];
-    }
-    out[at] = 0;
-}
-
-static int sys_block_fs_info(uint32_t disk, int32_t part, char type[8], char version[8],
-                             char uuid[37], char label[17])
-{
-    uint8_t super[1024];
-    uint32_t got = 0;
-    int ret = storage_disk_block_read(disk, part, 1024, super, sizeof(super), &got);
-    if (ret < 0 || got < 1024 || sys_fs_le16(super + 56) != 0xef53)
-        return 0;
-    uint32_t compat = sys_fs_le32(super + 92);
-    uint32_t incompat = sys_fs_le32(super + 96);
-    enum storage_ext_format format = storage_ext_detect_format(compat, incompat, sys_fs_le32(super + 100));
-    const char *name = format == STORAGE_EXT_FORMAT_EXT4 ? "ext4" :
-        format == STORAGE_EXT_FORMAT_EXT3 ? "ext3" : "ext2";
-    __builtin_memcpy(type, name, __builtin_strlen(name) + 1);
-    __builtin_memcpy(version, "1.0", 4);
-    bool nonzero = false;
-    for (uint32_t i = 0; i < 16; ++i)
-        nonzero |= super[104 + i] != 0;
-    if (nonzero)
-        sys_fs_uuid(uuid, super + 104);
-    else
-        uuid[0] = 0;
-    uint32_t n = 0;
-    while (n < 16 && super[120 + n]) {
-        uint8_t c = super[120 + n];
-        label[n++] = c >= 32 && c <= 126 ? (char)c : '?';
-    }
-    label[n] = 0;
-    return 1;
-}
-
 /** @brief Match a retained registered PCI block identity to its real PCI parent.
  * @param disk Stable inventory index. @return Enumerated PCI index or -1 when
  * the device is non-PCI, vanished, or has no matching parent. The temporary
@@ -234,30 +175,28 @@ static int sys_block_pci_parent(uint32_t disk)
 /** @brief Visit block geometry, class membership and the same identity as devfs.
  * @param visit Borrowed synchronous attribute consumer. @param ctx Consumer context.
  * @return Zero or enumeration/consumer errno. Execution ownership stabilizes
- * inventory and native reads; memory images remain visible despite installer
- * filtering. Scalar metadata escapes only through the visitor's borrowed node.
+ * inventory and native reads. Scalar metadata escapes only through the
+ * visitor's borrowed node.
  */
 static int sys_blocks(sys_visit visit, void *ctx)
 {
-    struct reliefos_install_disk disks[RELIEFOS_INSTALL_MAX_DISKS];
-    uint32_t count = 0;
-    bool pci_block_emitted[SYSFS_PCI_MAX]={0};
-    int ret = storage_list_block_disks(disks, RELIEFOS_INSTALL_MAX_DISKS, &count);
-    if (ret < 0) return ret;
-    if (count > RELIEFOS_INSTALL_MAX_DISKS) return -5;
-    for (uint32_t i = 0; i < count; ++i) {
+    bool pci_block_emitted[SYSFS_PCI_MAX] = {0};
+    uint32_t cursor = 0, disk_id;
+    int next;
+    while ((next = storage_disk_next(&cursor, &disk_id)) > 0) {
+        int ret;
         char diskpath[RELIEFOS_FS_PATH_LEN];
         char diskname[RELIEFOS_FS_PATH_LEN];
-        if (sys_block_name(diskname, disks[i].id, -1) < 0) return -2;
+        if (sys_block_name(diskname, disk_id, -1) < 0) return -2;
         struct block_device_ref reference = {0};
         struct block_device_info info;
-        ret = storage_disk_block_get(disks[i].id, &reference);
+        ret = storage_disk_block_get(disk_id, &reference);
         if (ret) return ret;
         ret = block_device_info(&reference, &info);
         uint64_t sequence = block_device_sequence(&reference);
         block_device_put(&reference);
         if (ret) return ret;
-        int pci=sys_block_pci_parent(disks[i].id);
+        int pci=sys_block_pci_parent(disk_id);
         if (pci>=0) {
             char prefix[RELIEFOS_FS_PATH_LEN];
             sys_pci_path(prefix,"/sys/devices/pci0000:00/",(uint32_t)pci,"/block");
@@ -268,24 +207,24 @@ static int sys_blocks(sys_visit visit, void *ctx)
             char directory[RELIEFOS_FS_PATH_LEN];
             sys_path(directory,prefix,-1,"/");
             sys_path(diskpath,directory,-1,diskname+5);
-        } else sys_path(diskpath, "/sys/devices/platform/reliefos-block/", -1, diskname + 5);
+        } else sys_path(diskpath, "/sys/devices/virtual/block/", -1, diskname + 5);
         for (int32_t part = -1; part < (int32_t)RELIEFOS_DISK_MAX_PARTITIONS; ++part) {
             uint64_t start = 0, sectors = info.blocks * (info.block_size / 512u);
             if (part >= 0) {
-                ret = storage_disk_block_info(disks[i].id, part, &start, &sectors);
+                ret = storage_disk_block_info(disk_id, part, &start, &sectors);
                 if (ret == -2 || ret == -22) continue; /* No GPT entry/table. */
                 if (ret < 0) return ret;
             }
             char name[RELIEFOS_FS_PATH_LEN], base[RELIEFOS_FS_PATH_LEN];
             char path[RELIEFOS_FS_PATH_LEN], target[RELIEFOS_FS_PATH_LEN], number[64], event[256];
-            if (sys_block_name(name, disks[i].id, part) < 0) return -2;
+            if (sys_block_name(name, disk_id, part) < 0) return -2;
             const char *devname = name + 5; /* Skip the /dev/ prefix. */
             sys_path(base, diskpath, -1, part < 0 ? "" : "/");
             if (part >= 0) {
                 sys_path(path, base, -1, devname);
                 sys_path(base, path, -1, "");
             }
-            uint64_t device=storage_block_rdev(STORAGE_BLOCK_VOLUME_ID(disks[i].id,part));
+            uint64_t device=storage_block_rdev(STORAGE_BLOCK_VOLUME_ID(disk_id,part));
             uint32_t major=(device>>8)&4095u;
             uint32_t minor=(device&255u)|((device>>12)&0xfffff00u);
             struct text_stream s = {.buffer=number, .capacity=sizeof(number)-1};
@@ -300,27 +239,19 @@ static int sys_blocks(sys_visit visit, void *ctx)
             if (part >= 0) { text_string(&s, "\nPARTN="); text_unsigned(&s, part + 1); }
             event[s.written] = 0;
             const char *suffix[] = {"", "/holders", "/slaves", "/dev", "/size", "/uevent",
-                                   "/start", "/partition", "/queue", "/queue/logical_block_size",
-                                   "/fs_type", "/fs_version", "/fs_uuid", "/fs_label"};
+                                   "/start", "/partition", "/queue", "/queue/logical_block_size"};
             const enum attribute kind[] = {A_DIR,A_DIR,A_DIR,A_BLOCK_TEXT,A_BLOCK_NUMBER,A_BLOCK_TEXT,
-                                           A_BLOCK_NUMBER,A_BLOCK_NUMBER,A_DIR,A_BLOCK_NUMBER,
-                                           A_BLOCK_FS_TEXT,A_BLOCK_FS_TEXT,A_BLOCK_FS_TEXT,A_BLOCK_FS_TEXT};
-            char fs_type[8], fs_version[8], fs_uuid[37], fs_label[17];
-            int has_fs = sys_block_fs_info(disks[i].id, part, fs_type, fs_version, fs_uuid, fs_label);
+                                           A_BLOCK_NUMBER,A_BLOCK_NUMBER,A_DIR,A_BLOCK_NUMBER};
             for (uint32_t j=0; j<sizeof(kind)/sizeof(kind[0]); ++j) {
                 if ((part < 0 && (j == 6 || j == 7)) || (part >= 0 && (j == 8 || j == 9))) continue;
-                if (j >= 10 && !has_fs) continue;
                 sys_path(path, base, -1, suffix[j]);
-                const char *fs_target = j == 10 ? fs_type : j == 11 ? fs_version :
-                                        j == 12 ? fs_uuid : fs_label;
                 struct sys_node n = {.path=path,.attr=kind[j],
-                    .target=j >= 10 ? fs_target : j == 3 ? number : event,
+                    .target=j == 3 ? number : event,
                     .value=j == 4 ? sectors : j == 6 ? start :
                            j == 7 ? (uint32_t)part + 1 : info.block_size};
                 if ((ret = visit(&n, ctx))) return ret;
             }
-            /* Resolve relative to the actual disk directory. PCI paths and
-             * partitions can be deeper than the platform disk fallback. */
+            /* Account for the depth of the disk or partition directory. */
             s = (struct text_stream){.buffer=target, .capacity=sizeof(target)-1};
             for (const char *p=base+sizeof("/sys")-1; *p; ++p)
                 if (*p=='/') text_string(&s, "../");
@@ -348,7 +279,7 @@ static int sys_blocks(sys_visit visit, void *ctx)
             }
         }
     }
-    return 0;
+    return next;
 }
 /** @brief Enumerate the same namespace used by lookup/readlink/readdir. */
 #define SYSFS_MODULE_PATH_LEN (MODULE_NAME_LEN+MODULE_PARAMETER_NAME_LEN+32)
@@ -447,10 +378,10 @@ static int sys_walk(struct net_namespace *ns, sys_visit visit, void *ctx)
                                  "/sys/class/block",
                                  "/sys/devices",
                                  "/sys/devices/platform",
-                                 "/sys/devices/platform/reliefos-block",
                                  "/sys/devices/system",
                                  "/sys/devices/system/cpu",
                                  "/sys/devices/virtual",
+                                 "/sys/devices/virtual/block",
                                  "/sys/devices/virtual/dmi",
                                  "/sys/devices/virtual/dmi/id",
                                  "/sys/devices/pci0000:00",
@@ -864,9 +795,6 @@ static void sys_value(const struct sys_node *n, struct text_stream *s)
         text_unsigned(s, n->value);
         break;
     case A_BLOCK_TEXT:
-        text_string(s, n->target);
-        break;
-    case A_BLOCK_FS_TEXT:
         text_string(s, n->target);
         break;
     case A_DRM_DEV:

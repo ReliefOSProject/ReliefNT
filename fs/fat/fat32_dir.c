@@ -1,6 +1,5 @@
 #include "internal.h"
 
-static int fat32_dirent_is_acl_metadata(const struct fat32_dirent *de);
 
 struct fat32_scan_cursor {
     struct storage_volume *volume;
@@ -60,35 +59,6 @@ static int fat32_scan_advance(struct fat32_scan_cursor *cursor)
     return 0;
 }
 
-static int fat32_dirent_is_acl_metadata(const struct fat32_dirent *de)
-{
-    if (!de || de->attr == FAT32_ATTR_LFN ||
-        (de->attr & FAT32_ATTR_DIRECTORY) != 0 ||
-        (de->attr & 0x08u) != 0) {
-        return 0;
-    }
-    return fat32_name_match_short(de, "LEONACL.SYS");
-}
-
-/* The reserved 11-character name fits one LFN slot. Accept only its complete
- * wire spelling, then verify the following short entry's checksum in the
- * directory scanner. An arbitrary LEONAC~n alias is never metadata by itself. */
-static bool fat32_acl_long_name(const struct fat32_lfn *lfn)
-{
-    if(lfn->order!=0x41 || lfn->type || lfn->zero)return false;
-    const uint8_t *tail=(const uint8_t *)lfn+offsetof(struct fat32_lfn,name3);
-    if(tail[0] || tail[1] || tail[2]!=0xff || tail[3]!=0xff)return false;
-    uint16_t spelling[13];uint32_t length=0;
-    fat32_lfn_extract_utf16(lfn,spelling,&length,13);
-    if(length!=11)return false;
-    const char *reserved="LEONACL.SYS";
-    for(uint32_t i=0;i<length;++i) {
-        uint16_t ch=spelling[i];if(ch>='a' && ch<='z')ch-='a'-'A';
-        if(ch!=(uint8_t)reserved[i])return false;
-    }
-    return true;
-}
-
 int fat32_find_in_dir(uint32_t dir_cluster, const char *name, struct storage_node *out)
 {
     if (!name || dir_cluster<2) return -RELIEFOS_EINVAL;
@@ -139,7 +109,8 @@ int fat32_find_in_dir(uint32_t dir_cluster, const char *name, struct storage_nod
             int matched = 0;
             struct storage_node candidate = {
                 .type = (de->attr & FAT32_ATTR_DIRECTORY) ? RELIEFOS_FS_TYPE_DIR : RELIEFOS_FS_TYPE_FILE,
-                .flags = STORAGE_NODE_FLAG_FAT32,
+                .flags = STORAGE_NODE_FLAG_FAT32 |
+                    ((de->attr & 0x01u) ? STORAGE_NODE_FLAG_DOS_READONLY : 0),
                 .first_cluster = ((uint32_t)de->first_cluster_hi << 16) | de->first_cluster_lo,
                 .volume_id = g_storage.volume_id,
                 .size = de->size,
@@ -500,40 +471,9 @@ int fat32_delete_dirent(uint32_t dir_cluster, const char *name,
     }
 }
 
-int fat32_delete_acl_metadata_file(uint32_t dir_cluster)
-{
-    struct storage_node meta;
-    int ret = fat32_find_in_dir(dir_cluster, "LEONACL.SYS", &meta);
-    if (ret == -2) {
-        return 0;
-    }
-    if (ret < 0) {
-        return ret;
-    }
-    if (meta.type != RELIEFOS_FS_TYPE_FILE) {
-        return 0;
-    }
-    ret = fat32_delete_dirent(dir_cluster, "LEONACL.SYS", 0);
-    if (ret < 0) {
-        return ret;
-    }
-    bool retained=storage_inode_unlinked(&meta);
-    storage_cache_invalidate();
-    if(retained)return 0;
-    if (meta.first_cluster >= 2) {
-        ret = fat32_free_chain(meta.first_cluster);
-        if (ret < 0) {
-            return ret;
-        }
-    }
-    page_cache_forget_node(&meta);
-    return 0;
-}
-
 int fat32_dir_is_empty(uint32_t dir_cluster)
 {
     uint32_t cluster = dir_cluster;
-    bool metadata_long=false;uint8_t metadata_checksum=0;
     for (;;) {
         int ret = fat32_read_cluster(cluster, storage_cluster_buf);
         if (ret < 0) {
@@ -544,20 +484,7 @@ int fat32_dir_is_empty(uint32_t dir_cluster)
             if (de->name[0] == 0x00) {
                 return 1;
             }
-            if (de->name[0] == 0xe5 || (de->attr!=FAT32_ATTR_LFN && (de->attr&0x08u))) {
-                metadata_long=false;
-                continue;
-            }
-            if(de->attr==FAT32_ATTR_LFN) {
-                const struct fat32_lfn *lfn=(const void *)de;
-                metadata_long=fat32_acl_long_name(lfn);metadata_checksum=lfn->checksum;
-                continue;
-            }
-            bool metadata=fat32_dirent_is_acl_metadata(de) ||
-                (metadata_long && !(de->attr&FAT32_ATTR_DIRECTORY) &&
-                 metadata_checksum==fat32_short_name_checksum(de->name));
-            metadata_long=false;
-            if (metadata) {
+            if (de->name[0] == 0xe5 || de->attr == FAT32_ATTR_LFN || (de->attr & 0x08u)) {
                 continue;
             }
             if (de->name[0] == '.' &&
@@ -658,9 +585,6 @@ int fat32_iter_dir_entry(uint32_t dir_cluster, uint64_t index, struct reliefos_d
             scan->lfn_count = 0;
             if ((name[0] == '.' && name[1] == 0) ||
                 (name[0] == '.' && name[1] == '.' && name[2] == 0)) {
-                continue;
-            }
-            if (storage_is_acl_metadata_name(name)) {
                 continue;
             }
             if (scan->emitted++ != index) {

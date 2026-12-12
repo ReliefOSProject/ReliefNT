@@ -23,6 +23,8 @@ struct net_namespace {
     struct net_ipv4_route_node *ipv4_routes;
     struct net_nexthop_node *nexthops;
     struct net_ipv6_state *ipv6;
+    uint32_t ping_group_range[2];
+    bool ping_groups_set;
     uint64_t udp_loopback_bytes;
     uint64_t udp_loopback_packets;
     struct net_arp_cache *arp;

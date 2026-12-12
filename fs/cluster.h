@@ -26,7 +26,5 @@ struct storage_cluster_ops {
     int (*allocate_one)(struct storage_volume *volume,uint32_t *cluster);
     int (*times)(struct storage_volume *volume,const struct storage_node *node,struct storage_inode_times *out);
     int (*access)(struct storage_volume *volume,const struct storage_node *node,int64_t seconds,int64_t *actual);
-    int (*new_file)(struct storage_volume *volume,const struct storage_node *parent,const char *name,struct storage_node *out);
-    int (*drop_new)(struct storage_volume *volume,const struct storage_node *parent,const char *name,const struct storage_node *node);
 };
 #endif

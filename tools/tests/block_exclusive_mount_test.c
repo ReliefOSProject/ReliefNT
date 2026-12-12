@@ -49,12 +49,6 @@ int main(void)
     uint64_t first=~0ull,count=~0ull;
     assert(storage_disk_block_info(3,0,&first,&count)==-EOPNOTSUPP && !first && !count);
     assert(g_install_disks[3].block_cache && !g_install_disks[3].block_cache->valid);
-    const struct reliefos_disk_partition_format unavailable_format={.disk_id=1,.partition_index=0,
-        .filesystem=RELIEFOS_DISK_FILESYSTEM_EXT4};
-    const struct reliefos_disk_partition_create unavailable_create={.disk_id=1,.size_mib=16,
-        .filesystem=RELIEFOS_DISK_FILESYSTEM_EXT4};
-    assert(storage_disk_format_partition(&unavailable_format)==-ENODEV);
-    assert(storage_disk_create_partition(&unavailable_create)==-ENODEV);
     g_volumes[0] = (struct storage_volume){.ready = true,
         .filesystem = STORAGE_FILESYSTEM_EXT4, .source_disk_id = 0,
         .ext_device = storage_block_rdev(STORAGE_BLOCK_VOLUME_ID(0, 2))};

@@ -3,13 +3,10 @@
 
 #include <stdint.h>
 
-#include <reliefos/layout.h>
-
 #include <reliefos/lat15_vga16_psf.inc>
 
 #define RELIEFOS_FONT_W 8u
 #define RELIEFOS_FONT_H 16u
-#define RELIEFOS_SYSTEM_FONT_PATH RELIEFOS_PATH_SYSTEM_FONT
 
 struct reliefos_psf_view {
     const uint8_t *glyphs;

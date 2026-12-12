@@ -149,11 +149,6 @@ int proc_inotify_write(const char *name, uint64_t offset, const void *buffer,
  * @return Borrowed live task or NULL, under caller execution ownership. */
 struct task *proc_view_task(const char *path, const char **leaf,
                             const struct pid_namespace *pid_ns);
-/** @brief Append the existing private task identity fields for ABI compatibility.
- * @param task Borrowed live task. @param stream Required output stream.
- * Caller holds execution ownership; no allocation or reference changes.
- */
-void proc_task_identity_fields(const struct task *task, struct text_stream *stream);
 /** @brief Check Linux-style cross-task read access using filesystem credentials.
  * @param caller Live caller. @param target Live target. @return Authorization. */
 bool proc_stat_mm_visible(struct task *caller, struct task *target);

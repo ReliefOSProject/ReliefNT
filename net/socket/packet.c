@@ -19,6 +19,7 @@
 #include <reliefnt/futex.h>
 #include <reliefnt/wait.h>
 #include <linux/socket.h>
+#include <linux/in.h>
 #include <linux/if_packet.h>
 #include <linux/capability.h>
 #include <linux/poll.h>
@@ -252,6 +253,55 @@ struct net_namespace *task_packet_namespace(const struct task_file *file)
     return s ? s->net_ns : NULL;
 }
 
+static uint32_t initial_ping_groups[2] = {1, 0};
+
+void net_ping_group_get(struct net_namespace *ns, uint32_t groups[2])
+{
+    static const uint32_t disabled[2] = {1, 0};
+    const uint32_t *range = ns ? (ns->ping_groups_set ? ns->ping_group_range : disabled)
+                               : initial_ping_groups;
+    __builtin_memcpy(groups, range, sizeof(initial_ping_groups));
+}
+
+void net_ping_group_set(struct net_namespace *ns, const uint32_t groups[2])
+{
+    uint32_t *range = ns ? ns->ping_group_range : initial_ping_groups;
+    if (ns) ns->ping_groups_set = true;
+    __builtin_memcpy(range, groups, sizeof(initial_ping_groups));
+}
+
+static bool ping_group_allowed(const struct task *task)
+{
+    uint32_t range[2];
+    net_ping_group_get(task->net_ns, range);
+    if (task->egid >= range[0] && task->egid <= range[1]) return true;
+    if (!task->groups) return false;
+    for (uint32_t i = 0; i < task->groups->count; ++i)
+        if (task->groups->ids[i] >= range[0] && task->groups->ids[i] <= range[1])
+            return true;
+    return false;
+}
+
+static bool ping_id_busy(const struct packet_socket *s, uint16_t id)
+{
+    for (unsigned i = 0; i < PACKET_LIMIT; ++i)
+        if (sockets[i] && sockets[i] != s && sockets[i]->net_ns == s->net_ns &&
+            sockets[i]->domain == s->domain && sockets[i]->type == SOCK_DGRAM &&
+            sockets[i]->ping_id == id) return true;
+    return false;
+}
+
+static uint16_t packet_checksum(const void *bytes, uint32_t length)
+{
+    const uint8_t *data = bytes;
+    uint32_t sum = 0;
+    for (uint32_t i = 0; i + 1 < length; i += 2)
+        sum += ((uint32_t)data[i] << 8) | data[i + 1];
+    if (length & 1) sum += (uint32_t)data[length - 1] << 8;
+    while (sum >> 16) sum = (sum & 65535u) + (sum >> 16);
+    return (uint16_t)~sum;
+}
+
 /** @brief Queue bounded copies for sockets in the ingress network.
  * @param ns Borrowed network, NULL for the permanent initial network.
  * @param ifindex Interface index within the ingress network.
@@ -285,6 +335,15 @@ void net_packet_input_on(struct net_namespace *ns, uint32_t ifindex, const void 
             __builtin_memcpy(&destination, frame + 30, 4);
             if ((s->local_ip && s->local_ip != destination) || (s->remote_ip && s->remote_ip != source)) continue;
             size = total;
+            if (s->type == SOCK_DGRAM) {
+                const uint8_t *icmp = frame + offset + ihl;
+                uint16_t id = total >= ihl + 8 ? ((uint16_t)icmp[4] << 8) | icmp[5] : 0;
+                if (total < ihl + 8 || icmp[0] || icmp[1] || id != s->ping_id ||
+                    (frame[20] & 0x3f) || frame[21] || packet_checksum(frame + offset, ihl) ||
+                    packet_checksum(icmp, total - ihl)) continue;
+                offset += ihl;
+                size -= ihl;
+            }
         }
         uint32_t admitted = socket_filter_run(s->filter, frame + offset, size);
         if (s->filter && !admitted) continue;
@@ -437,6 +496,23 @@ int task_packet_send(struct task_file *file, const void *data, uint32_t length,
         }
         if (!destination) return -LINUX_EDESTADDRREQ;
         if (destination == UINT32_MAX && !s->broadcast) return -LINUX_EACCES;
+        if (s->type == SOCK_DGRAM) {
+            if (length < 8) return -LINUX_EINVAL;
+            if (length > 1480) return -LINUX_EMSGSIZE;
+            const uint8_t *echo = data;
+            if (echo[0] != 8 || echo[1]) return -LINUX_EINVAL;
+            uint8_t packet[1480];
+            __builtin_memcpy(packet, echo, length);
+            packet[4] = s->ping_id >> 8;
+            packet[5] = s->ping_id & 255u;
+            packet[2] = packet[3] = 0;
+            uint16_t checksum = packet_checksum(packet, length);
+            packet[2] = checksum >> 8;
+            packet[3] = checksum & 255u;
+            return net_ipv4_send_raw_on(s->net_ns, (uint32_t)s->ifindex,
+                __builtin_bswap32(destination), __builtin_bswap32(s->local_ip),
+                IPPROTO_ICMP, false, packet, length);
+        }
         return net_ipv4_send_raw_on(s->net_ns, (uint32_t)s->ifindex, __builtin_bswap32(destination), __builtin_bswap32(s->local_ip),
             (uint8_t)s->protocol, s->hdrincl, data, length);
     }
@@ -767,11 +843,16 @@ int64_t syscall_packet(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2,
     if (number == __NR_socket) {
         int type = (int)a1 & 15;
         if ((uint32_t)a1 & ~(uint32_t)(15 | SOCK_NONBLOCK | SOCK_CLOEXEC)) return -LINUX_EINVAL;
-        if (type != SOCK_RAW && !((int)a0 == AF_PACKET && type == SOCK_DGRAM) &&
-            !((int)a0 == AF_INET6 && type == SOCK_DGRAM && (int)a2 == IPPROTO_ICMPV6)) return -LINUX_ESOCKTNOSUPPORT;
-        if (((int)a0 == AF_INET || (int)a0 == AF_INET6) && ((int)a2 <= 0 || (int)a2 > 255)) return -LINUX_EPROTONOSUPPORT;
-        if (!task_ns_capable(task, task->net_ns ? task->net_ns->user_ns : NULL, CAP_NET_RAW))
+        bool ping = type == SOCK_DGRAM &&
+            ((a0 == AF_INET && a2 == IPPROTO_ICMP) || (a0 == AF_INET6 && a2 == IPPROTO_ICMPV6));
+        if (type != SOCK_RAW && !(a0 == AF_PACKET && type == SOCK_DGRAM) && !ping)
+            return -LINUX_ESOCKTNOSUPPORT;
+        if ((a0 == AF_INET || a0 == AF_INET6) && (!a2 || a2 > 255)) return -LINUX_EPROTONOSUPPORT;
+        if (ping) {
+            if (!ping_group_allowed(task)) return -LINUX_EACCES;
+        } else if (!task_ns_capable(task, task->net_ns ? task->net_ns->user_ns : NULL, CAP_NET_RAW)) {
             return -LINUX_EPERM;
+        }
         unsigned index = 0;
         while (index < PACKET_LIMIT && sockets[index]) ++index;
         if (index == PACKET_LIMIT) return -LINUX_ENFILE;
@@ -786,17 +867,9 @@ int64_t syscall_packet(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2,
             .hdrincl = (int)a0 == AF_INET && (int)a2 == 255,
             .checksum_offset = ((int)a0 == AF_INET6 && (int)a2 == IPPROTO_ICMPV6) ? 2 : -1,
             .unicast_hops = -1, .multicast_hops = 1, .mtu_discover = IPV6_PMTUDISC_WANT, .multicast_loop = true};
-        if (s->domain == AF_INET6 && s->type == SOCK_DGRAM) {
+        if (ping) {
             uint16_t id = (uint16_t)packet_ino;
-            if (!id) id = 1;
-            for (unsigned tries = 0; tries < 65535; ++tries) {
-                bool used = false;
-                for (unsigned i = 0; i < PACKET_LIMIT; ++i)
-                    if (sockets[i] && sockets[i]->net_ns == s->net_ns && sockets[i]->domain == AF_INET6 &&
-                        sockets[i]->type == SOCK_DGRAM && sockets[i]->ping_id == id) used = true;
-                if (!used) break;
-                if (++id == 0) id = 1;
-            }
+            while (!id || ping_id_busy(s, id)) ++id;
             s->ping_id = id;
         }
         sockets[index] = s;
@@ -852,9 +925,7 @@ int64_t syscall_packet(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2,
             } else {
                 if (s->type == SOCK_DGRAM && address.sin6_port) {
                     uint16_t id = __builtin_bswap16(address.sin6_port);
-                    for (unsigned i = 0; i < PACKET_LIMIT; ++i)
-                        if (sockets[i] && sockets[i] != s && sockets[i]->net_ns == s->net_ns && sockets[i]->domain == AF_INET6 &&
-                            sockets[i]->type == SOCK_DGRAM && sockets[i]->ping_id == id) return -LINUX_EADDRINUSE;
+                    if (ping_id_busy(s, id)) return -LINUX_EADDRINUSE;
                     s->ping_id = id;
                 }
                 if (!packet6_any(&address.sin6_addr) && address.sin6_addr.s6_addr[0] != 0xff) {
@@ -878,9 +949,40 @@ int64_t syscall_packet(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2,
             else {
                 if (address.sin_addr.s_addr && !net_interface_for_ipv4(s->net_ns, __builtin_bswap32(address.sin_addr.s_addr)))
                     return -LINUX_EADDRNOTAVAIL;
+                if (s->type == SOCK_DGRAM && address.sin_port) {
+                    uint16_t id = __builtin_bswap16(address.sin_port);
+                    if (ping_id_busy(s, id)) return -LINUX_EADDRINUSE;
+                    s->ping_id = id;
+                }
                 s->local_ip = address.sin_addr.s_addr;
             }
         }
+        return 0;
+    }
+    if (s->domain == AF_INET && (number == __NR_getsockname || number == __NR_getpeername)) {
+        bool peer = number == __NR_getpeername;
+        if (peer && !s->remote_ip) return -LINUX_ENOTCONN;
+        struct sockaddr_in address = {.sin_family = AF_INET,
+            .sin_addr.s_addr = peer ? s->remote_ip : s->local_ip};
+        if (!peer) {
+            address.sin_port = __builtin_bswap16(s->type == SOCK_DGRAM ? s->ping_id : s->protocol);
+            if (!s->local_ip && s->remote_ip) {
+                struct net_ipv4_path path;
+                if (!net_ipv4_route_lookup(s->net_ns, __builtin_bswap32(s->remote_ip),
+                                           0, s->ifindex, &path))
+                    address.sin_addr.s_addr = __builtin_bswap32(path.source);
+            }
+        }
+        uint32_t length;
+        int rc = socket_user_length(task, a2, &length);
+        if (rc) return rc;
+        if ((int32_t)length < 0) return -LINUX_EINVAL;
+        if (length > sizeof(address)) length = sizeof(address);
+        rc = socket_user_prepare(task, a1, length, true);
+        if (rc) return rc;
+        if (length && !user_range_writable(a1, length)) return -LINUX_EFAULT;
+        if (length) __builtin_memcpy((void *)(uintptr_t)a1, &address, length);
+        *(uint32_t *)(uintptr_t)a2 = sizeof(address);
         return 0;
     }
     if (s->domain == AF_INET6 && (number == __NR_getsockname || number == __NR_getpeername)) {
@@ -1020,7 +1122,7 @@ int64_t syscall_packet(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2,
             return 0;
         }
         if (!((int)a1 == SOL_SOCKET && (int)a2 == 6) &&
-            !((int)a1 == 0 && (int)a2 == 3 && s->domain == AF_INET)) return -LINUX_ENOPROTOOPT;
+            !((int)a1 == 0 && (int)a2 == 3 && s->domain == AF_INET && s->type == SOCK_RAW)) return -LINUX_ENOPROTOOPT;
         if ((uint32_t)a4 < 4) return -LINUX_EINVAL;
         int prep=socket_user_prepare(task,a3,4,false);if(prep)return prep;
         if (!user_range_ok(a3, 4)) return -LINUX_EFAULT;

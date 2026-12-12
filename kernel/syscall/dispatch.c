@@ -430,7 +430,6 @@ static int64_t syscall_dispatch_normalized_inner(const struct syscall_frame *fra
     case LINUX_SYS_TGKILL:
     case LINUX_SYS_RT_SIGQUEUEINFO:
     case LINUX_SYS_RT_TGSIGQUEUEINFO:
-    case RELIEFOS_SYS_NICE:
     case LINUX_SYS_GETPRIORITY:
     case LINUX_SYS_SETPRIORITY:
         return syscall_process_control(frame->number, frame->args[0], frame->args[1],
@@ -762,7 +761,7 @@ int64_t syscall_dispatch_regs_legacy(uint64_t number, uint64_t a0, uint64_t a1, 
         number == LINUX_SYS_SETPGID || number == LINUX_SYS_GETPGRP ||
         number == LINUX_SYS_SETSID || number == LINUX_SYS_GETPGID || number == LINUX_SYS_GETSID ||
         number == LINUX_SYS_KILL || number == LINUX_SYS_TKILL ||
-        number == LINUX_SYS_TGKILL || number == RELIEFOS_SYS_NICE ||
+        number == LINUX_SYS_TGKILL ||
         number == LINUX_SYS_RT_SIGQUEUEINFO || number == LINUX_SYS_RT_TGSIGQUEUEINFO ||
         number == LINUX_SYS_GETPRIORITY || number == LINUX_SYS_SETPRIORITY)
         return syscall_legacy_process(number, a0, a1, a2, a3, a4, a5);

@@ -49,12 +49,20 @@ bool kernel_workqueue_due(void)
  * @return Absolute tick, or UINT64_MAX for an empty/entirely running queue. */
 uint64_t kernel_workqueue_deadline(void)
 {return __atomic_load_n(&next_deadline,__ATOMIC_ACQUIRE);}
-/** @brief Wake scheduler service consumers once for a due deadline.
+/** @brief Coalesce immediate notifications for due work.
  * IRQ/task safe; no queue lock or callback spans the notification. */
-void kernel_workqueue_tick(void)
+static void notify_due_work(void)
 {
     if(kernel_workqueue_due() && !__atomic_exchange_n(&notified,true,__ATOMIC_ACQ_REL))
         kernel_workqueue_wake_workers();
+}
+/** @brief Retry notification at each timer tick while any work stays due.
+ * A wake covers the worker's current scheduling turn. It can be consumed
+ * while the published queue changes, before a worker claims the due item. */
+void kernel_workqueue_tick(void)
+{
+    __atomic_store_n(&notified,false,__ATOMIC_RELEASE);
+    notify_due_work();
 }
 /** @brief Queue a pinned generation with a monotonic tick delay.
  * @param work Stable handle. @param delay_ticks Delay from the current tick.
@@ -76,7 +84,7 @@ bool kernel_queue_delayed_work(struct kernel_work *work,uint64_t delay_ticks)
         __atomic_store_n(&work->state,state|PENDING,__ATOMIC_RELEASE);publish_queue();
     }
     kernel_spin_unlock_irqrestore(&work_lock,flags);
-    if(accepted)kernel_workqueue_tick();
+    if(accepted)notify_due_work();
     return accepted;
 }
 /** @brief Coalesce one immediate generation with normal owner admission.
@@ -123,7 +131,7 @@ static void execute_work(struct kernel_work *work)
     __atomic_fetch_and(&work->state,~(uint32_t)RUNNING,__ATOMIC_RELEASE);
     publish_queue();
     kernel_spin_unlock_irqrestore(&work_lock,flags);
-    kernel_workqueue_tick();
+    notify_due_work();
 }
 /** @brief Run ready callbacks under caller-owned execution lifetime protection.
  * @param budget Maximum callbacks. @param budget_us Time between callbacks.
@@ -139,7 +147,7 @@ uint32_t kernel_workqueue_run(uint32_t budget,uint64_t budget_us)
         uint64_t now=time_work_counter_us();
         if(budget_us && (now<start || now-start>=budget_us))break;
     }
-    __atomic_store_n(&notified,false,__ATOMIC_RELEASE);kernel_workqueue_tick();return count;
+    __atomic_store_n(&notified,false,__ATOMIC_RELEASE);notify_due_work();return count;
 }
 /** @brief Wait for a callback without retaining its required execution owner.
  * @param work Stable handle. @return Zero or a suspension/context errno.

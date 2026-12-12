@@ -25,7 +25,7 @@ struct syscall_fs_context {
     struct cgroup_namespace *cgroup_ns;
     struct fs_type_ref registered;
     char *source;
-    uint32_t uid, gid;
+    uint32_t uid, gid, umask;
     enum syscall_fs_type type;
     bool created, mounted;
     int readonly_change;
@@ -84,6 +84,7 @@ static int64_t mount_api_open(struct task *task, uint64_t type_user, uint32_t fl
     }
     if (!rc) {
         *context = (struct syscall_fs_context){.uid = task->fsuid, .gid = task->fsgid,
+            .umask = *sched_task_umask(task),
             .type = filesystem, .user_ns = user_namespace_get(owner),
             .registered = registered,
             .cgroup_ns = filesystem == SYSCALL_FS_CGROUP2 ?
@@ -203,7 +204,7 @@ static int mount_api_parameter(struct task *task, struct syscall_fs_context *con
     const char *normalized = mapped ? mapped : option;
     if (!rc && context->type == SYSCALL_FS_BLOCK) {
         if (!__builtin_strcmp(filesystem, "vfat") || !__builtin_strcmp(filesystem, "exfat")) {
-            struct fat_mount_options parsed;
+            struct fat_mount_options parsed = {0};
             rc = fat_options_parse(normalized, &parsed);
         } else if (__builtin_strcmp(filesystem, "ext3") || __builtin_strcmp(normalized, "data=ordered"))
             rc = -RELIEFOS_EINVAL;
@@ -259,7 +260,7 @@ static int mount_api_block_tree(struct vfs_namespace *ns, struct task *task,
         if (!rc) {
             struct fs_mount_request request = {.source = context->source,
                 .source_node = node, .options = context->options, .flags = flags,
-                .uid = context->uid, .gid = context->gid};
+                .uid = context->uid, .gid = context->gid, .umask = context->umask};
             rc = fs_type_get_tree(&context->registered, &request, out);
         }
     }

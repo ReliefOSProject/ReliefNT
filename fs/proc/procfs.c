@@ -3,7 +3,6 @@
 #include <reliefnt/mm.h>
 #include <reliefnt/memory_pressure.h>
 #include <reliefnt/module.h>
-#include <reliefnt/driver_manager.h>
 #include <reliefnt/sched.h>
 #include <reliefnt/smp.h>
 #include <reliefnt/storage.h>
@@ -246,19 +245,6 @@ static int proc_userns_key(const char *name, struct task **target,
         proc_text_eq(leaf, "setgroups") ? USER_NAMESPACE_SETGROUPS + 1 : 0;
     if (kind && target) *target = proc_view_task(name, &leaf, pid_ns);
     return kind;
-}
-
-/** @brief Preserve the established private status fields alongside Linux fields.
- * @param task Borrowed live task. @param stream Required output stream.
- * Execution-owned metadata only; no allocation or retained references.
- */
-void proc_task_identity_fields(const struct task *task, struct text_stream *stream)
-{
-    text_string(stream, "ReliefOSRole:\t");
-    text_unsigned(stream, task->role);
-    text_string(stream, "\nReliefOSFlags:\t");
-    text_unsigned(stream, task->flags);
-    text_string(stream, "\n");
 }
 
 /** @brief Resolve a live task-relative OOM control key.
@@ -1169,8 +1155,7 @@ int proc_lookup_ns(const char *path, struct storage_node *out,
 #endif
     if (proc_memory_is_file(path) || proc_mount_view(path,NULL,pid_ns) ||
         proc_text_eq(path, PROCFS_BOOT_ID) || proc_text_eq(path, PROCFS_UUID) ||
-        proc_text_eq(path,"/proc/cpuinfo") ||
-        proc_text_eq(path,"/proc/reliefos-drivers")) {
+        proc_text_eq(path,"/proc/cpuinfo")) {
         if (out) *out = (struct storage_node){
             .type = RELIEFOS_FS_TYPE_FILE, .flags = STORAGE_NODE_FLAG_PROC,
             .first_cluster = 0x50524f43u, .size = 0,
@@ -1336,20 +1321,6 @@ int proc_read_ns(const char *path, uint64_t offset, void *buffer, uint32_t lengt
         int rc = proc_memory_open(path, &view);
         if (!rc) rc = proc_memory_read(view, offset, buffer, length, out_read ? out_read : &ignored);
         proc_memory_close(view); return rc;
-    }
-    /* Read-only, versioned driver records from the actual driver manager;
-     * no user pointer reaches driver_manager_list. */
-    if (proc_text_eq(path, "/proc/reliefos-drivers")) {
-        struct reliefos_driver_info drivers[RELIEFOS_DRIVER_MAX];
-        struct reliefos_driver_list query = {.drivers = drivers, .capacity = RELIEFOS_DRIVER_MAX};
-        int ret = driver_manager_list(&query);
-        if (ret < 0) return ret;
-        uint64_t bytes = (uint64_t)query.count * sizeof(drivers[0]);
-        if (offset >= bytes) return 0;
-        if (length > bytes - offset) length = (uint32_t)(bytes - offset);
-        __builtin_memcpy(buffer, (const char *)drivers + offset, length);
-        if (out_read) *out_read = length;
-        return 0;
     }
     const char *file=0; uint32_t pid=0; int kind=proc_path_kind(path,&file,&pid,pid_ns);
     if(kind==3) pid=sched_current_pid();
@@ -1547,7 +1518,6 @@ int proc_readdir_ns(const char *path, uint64_t *offset, struct reliefos_dir_entr
                                   "self",
                                   "sys",
                                   "cpuinfo",
-                                  "reliefos-drivers",
                                   "cmdline",
                                   "asound",
                                   "loadavg",

@@ -40,7 +40,6 @@ int main(void)
     assert(storage_disk_block_busy(0,-1)==1);
     assert(storage_disk_block_busy(0,0)==1);
     assert(storage_disk_block_busy(0,1)==0);
-    assert(disk_partition_mutable(entry)==-EBUSY);
     assert(storage_disk_block_reread_owned(0)==-EBUSY);
     uint8_t page[512];memset(page,0x5a,sizeof(page));uint32_t done=99;
     assert(storage_disk_block_write(0,0,0,page,sizeof(page),&done)==-EBUSY && !done);

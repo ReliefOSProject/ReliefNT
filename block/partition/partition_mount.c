@@ -73,50 +73,6 @@ int storage_disk_has_data_mount(uint32_t disk_id)
     return 0;
 }
 
-int storage_disk_partition_volume_id(uint32_t disk_id, uint32_t partition_index,
-                                     uint32_t *out_volume_id)
-{
-    if (!out_volume_id || partition_index >= RELIEFOS_DISK_MAX_PARTITIONS) {
-        return -22;
-    }
-    for (uint32_t volume_id = STORAGE_VOLUME_TARGET_ROOT;
-         volume_id < STORAGE_MAX_VOLUMES; ++volume_id) {
-        const struct storage_volume *volume = &g_volumes[volume_id];
-        if (volume->ready && volume->data_partition_mount &&
-            volume->source_disk_id == disk_id &&
-            volume->source_partition_index == partition_index) {
-            *out_volume_id = volume_id;
-            return 0;
-        }
-    }
-    return -2;
-}
-
-/** @brief Describe the selected partition's actual live attachment for users.
- * @param disk_id Disk inventory identifier, never interpreted as a host disk.
- * @param partition_index Zero-based partition in the existing volume registry.
- * @param out_path Required diagnostic output, empty on absent/format failure.
- * @param capacity Bytes including NUL; names that do not fit are not truncated.
- * @return Zero, ENOENT before namespace publication/after detach, or negative
- * argument/format errno. Caller holds execution ownership. No lookup, I/O,
- * allocation or ownership transfer; this output never routes backend work.
- */
-int storage_disk_partition_mount_path(uint32_t disk_id, uint32_t partition_index,
-                                      char *out_path, uint32_t capacity)
-{
-    uint32_t volume_id;
-    if (!out_path || capacity == 0) {
-        return -22;
-    }
-    if (storage_disk_partition_volume_id(disk_id, partition_index, &volume_id) < 0) {
-        out_path[0] = 0;
-        return -2;
-    }
-    out_path[0]=0;
-    struct vfs_namespace *ns=vfs_system_namespace();if(!ns)return -2;
-    return vfs_namespace_context_mountpoint(ns,&g_volumes[volume_id],out_path,capacity);
-}
-
 static uint32_t storage_next_data_mount_volume(void)
 {
     for (uint32_t volume_id = STORAGE_VOLUME_DYNAMIC_FIRST;
@@ -273,7 +229,7 @@ static int storage_open_block_partition_owned(uint32_t disk_id, uint32_t partiti
         return ret;
     }
     if (filesystem == RELIEFOS_DISK_FILESYSTEM_SQUASHFS && !(flags & MS_RDONLY)) return -EROFS;
-    if (filesystem != RELIEFOS_DISK_FILESYSTEM_SQUASHFS && !disk_filesystem_format_supported(filesystem)) {
+    if (filesystem == RELIEFOS_DISK_FILESYSTEM_UNKNOWN) {
         console_warn("[storage] mount unsupported filesystem disk=%u part=%u fs=%u\n",
                        disk_id, partition_index, filesystem);
         return -95;

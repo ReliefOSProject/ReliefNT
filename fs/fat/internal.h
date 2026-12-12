@@ -81,7 +81,6 @@ int fat32_create_dirent(uint32_t parent_cluster, const char *name, uint8_t attr,
 int fat32_delete_dirent(uint32_t dir_cluster, const char *name,
                                struct fat32_dirent *deleted);
 
-int fat32_delete_acl_metadata_file(uint32_t dir_cluster);
 
 int fat32_dir_is_empty(uint32_t dir_cluster);
 

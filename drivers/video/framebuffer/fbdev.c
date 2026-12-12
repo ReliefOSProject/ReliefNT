@@ -1,4 +1,4 @@
-/* Linux fbdev variable-screen-info ABI for the supported ReliefOS backends. */
+/* Linux fbdev variable-screen-info ABI for the supported framebuffer backends. */
 #include <linux/errno.h>
 #include <linux/fb.h>
 #include <reliefnt/framebuffer.h>
@@ -31,7 +31,7 @@ bool framebuffer_fbdev_get_fix_info(const struct framebuffer *fb,
                       ? FB_VISUAL_TRUECOLOR : FB_VISUAL_PSEUDOCOLOR,
         .line_length = fb->pitch,
     };
-    __builtin_memcpy(info->id, "reliefos-fb", sizeof("reliefos-fb"));
+    __builtin_memcpy(info->id, "reliefnt-fb", sizeof("reliefnt-fb"));
     return true;
 }
 

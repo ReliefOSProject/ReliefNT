@@ -68,8 +68,8 @@ int kernel_work_destroy(struct kernel_work *work);
  * @return True for a due queue hint. Task/IRQ safe, allocation-free.
  */
 bool kernel_workqueue_due(void);
-/** @brief Notify scheduler CPUs once when a queued deadline becomes due.
- * IRQ/task safe, called after publishing timer ticks; no callback is entered.
+/** @brief Notify a worker if a queued deadline is due, retrying on each tick.
+ * Called by the timer after publishing the tick; no callback is entered.
  */
 void kernel_workqueue_tick(void);
 /** @brief Read the next runnable generation's absolute tick deadline.

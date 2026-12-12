@@ -10,7 +10,8 @@
 #include <unistd.h>
 #include <linux/vt.h>
 #include <linux/kd.h>
-#include <reliefos/fb.h>
+#include <linux/fb.h>
+#include <sys/mman.h>
 #include <reliefos/device.h>
 
 int main(void)
@@ -63,12 +64,21 @@ int main(void)
     close(ready[0]);
     int fb = open("/dev/fb0", O_RDWR);
     assert(fb >= 0);
-    struct reliefos_fb_present fill = {.width = 1, .height = 1, .color = 0x123456};
-    assert(ioctl(fb, RELIEFOS_FBIOBLIT, &fill) < 0 && errno == EAGAIN);
+    struct fb_var_screeninfo var;
+    struct fb_fix_screeninfo fix;
+    assert(ioctl(fb, FBIOGET_VSCREENINFO, &var) == 0);
+    assert(ioctl(fb, FBIOGET_FSCREENINFO, &fix) == 0);
     assert(ioctl(0, KDSETMODE, KD_GRAPHICS) == 0);
-    assert(ioctl(fb, RELIEFOS_FBIOBLIT, &fill) == 0);
-    fill.pixels = 1; fill.stride = 1;
-    assert(ioctl(fb, RELIEFOS_FBIOBLIT, &fill) < 0 && errno == EFAULT);
+    unsigned char *pixels = mmap(NULL, fix.smem_len, PROT_READ | PROT_WRITE, MAP_SHARED, fb, 0);
+    assert(pixels != MAP_FAILED);
+    pixels[0] = 0x56;
+    pixels[1] = 0x34;
+    pixels[2] = 0x12;
+    assert(ioctl(fb, FBIOPAN_DISPLAY, &var) == 0);
+    assert(ioctl(fb, FBIOPAN_DISPLAY, 1) < 0 && errno == EFAULT);
+    var.xoffset = 1;
+    assert(ioctl(fb, FBIOPAN_DISPLAY, &var) < 0 && errno == EINVAL);
+    assert(munmap(pixels, fix.smem_len) == 0);
     assert(ioctl(0, KDSETMODE, KD_TEXT) == 0);
     close(fb);
     dprintf(report, "VT-PROBE-PASS session, foreground group, VT permissions, wait, framebuffer\n");

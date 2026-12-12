@@ -72,30 +72,6 @@ int net_ipv4_send_raw(uint32_t destination, uint32_t source, uint8_t protocol,
 int net_ipv4_send_udp(uint32_t source, uint32_t destination, uint16_t source_port,
                        uint16_t destination_port, const void *data, uint32_t length);
 /**
- * @brief Read or change the DNS resolver mode and server; results and status are written back into request.
- */
-int net_set_dns_policy(struct reliefos_net_dns_policy *request);
-/**
- * @brief Renew the DHCP lease, writing the resulting config and status back into request.
- */
-int net_dhcp_renew(struct reliefos_net_dhcp *request);
-/**
- * @brief Send an ICMP echo request to the target and record sent/received/rtt_ms in request.
- */
-int net_ping(struct reliefos_net_ping *request);
-/**
- * @brief Resolve a hostname to IPv4 addresses and fill request with results and status.
- */
-int net_dns_resolve(struct reliefos_net_dns *request);
-/**
- * @brief Query the configured NTP server and fill request with the resulting time offset.
- */
-int net_ntp_sync(struct reliefos_time_sync *request);
-/**
- * @brief Fetch a URL over HTTP and fill request with the status code and response body.
- */
-int net_http_get(struct reliefos_net_http_get *request);
-/**
  * @brief Allocate a TCP socket retaining the caller's current network namespace.
  * @param request Requested family/type/protocol and output handle/status.
  * @param owner_pid Owning process identifier.

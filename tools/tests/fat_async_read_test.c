@@ -39,7 +39,6 @@ int storage_dir_index_lookup(uint32_t directory, const char *name, struct storag
 void storage_dir_index_store(uint32_t directory, const char *name, const struct storage_node *node)
 { (void)directory; (void)name; (void)node; }
 int storage_inode_cache_node(struct storage_node *node) { (void)node; return 0; }
-int storage_is_acl_metadata_name(const char *name) { return !strcasecmp(name, "LEONACL.SYS"); }
 uint64_t min_u64(uint64_t first, uint64_t second)
 { return first < second ? first : second; }
 uint64_t fat_sector_for_cluster(uint32_t cluster)

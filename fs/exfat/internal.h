@@ -91,7 +91,10 @@ struct exfat_chain_hint {
 
 
 /* Byte-exact native create/modify/access fields, increments and UTC offsets. */
-struct exfat_entry_timestamps {uint8_t bytes[17];};
+struct exfat_entry_timestamps {
+    uint8_t bytes[17];
+    uint16_t attributes;
+};
 
 struct exfat_dir_ref {
     uint32_t directory_cluster;

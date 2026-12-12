@@ -47,26 +47,7 @@ int storage_backend_lookup_vfs(void *context,const struct storage_node *parent,
 int storage_backend_permissions(void *context,const struct vfs_path *path,
                                   struct reliefos_permissions *value,bool write);
 /* All below are explicit backing operations under execution ownership. */
-/** @brief Create a native empty member after verified selected-parent lookup.
- * @param volume Borrowed pinned instance. @param parent Actual retained directory.
- * @param name Literal component. @param out Required metadata output.
- * @return Zero or negative input/existence/provider errno. Execution ownership
- * required; native insertion rolls back if stable inode allocation fails.
- * Internal sidecars use this primitive without recursively storing permissions.
- */
-int storage_cluster_new_file(struct storage_volume *volume,const struct storage_node *parent,
-                                const char *name,struct storage_node *out);
 /* Roll back only a just-created internal/user member, never an old record. */
-/** @brief Roll back only a just-created unpublished native cluster member.
- * @param volume Borrowed pinned instance. @param parent Actual retained directory.
- * @param name Newly created component. @param node Its generation-stamped metadata.
- * @return Zero or provider errno. Execution/mutation admission required; native
- * callback disconnects the inode key before backing reuse, no callback lock.
- */
-int storage_cluster_drop_new(struct storage_volume *volume,const struct storage_node *parent,
-                                const char *name,const struct storage_node *node);
-int storage_backend_store_child(struct storage_volume *volume,const struct storage_node *parent,
-                                   const char *name,const struct reliefos_permissions *value);
 /** @brief Create an authorized native inode before publishing its VFS dentry.
  * @param context Borrowed pinned instance. @param parent Actual directory.
  * @param name Validated component. @param type Authorized Linux inode type.
@@ -74,7 +55,7 @@ int storage_backend_store_child(struct storage_volume *volume,const struct stora
  * @param umask Creation mask when no default ACL applies.
  * @param out Required node output. @param pin Optional owned inode-pin output.
  * @return Zero or input/readonly/native/metadata errno. Execution ownership
- * required; creation, sidecar and publication-pin failures roll back before
+ * required; creation and publication-pin failures roll back before
  * exposing a dentry; no graph/module lock spans provider I/O.
  */
 int storage_backend_create_node(void *context,const struct storage_node *parent,const char *name,uint32_t type,
@@ -134,8 +115,7 @@ bool storage_backend_same_node(void *context,const struct storage_node *left,con
  * execution ownership required; open backing remains pinned, no callback lock.
  */
 int storage_backend_remove_node(void *context,const struct vfs_path *path,bool directory);
-int storage_backend_prime_metadata(const struct vfs_path *directory);
-/** @brief Rename retained operands with sidecar state reserved before mutation.
+/** @brief Rename retained operands.
  * @param context Borrowed pinned instance. @param source Actual source member.
  * @param parent Destination directory. @param name Validated new component.
  * @param target Optional replacement. @param committed Required native commit output.
@@ -155,16 +135,6 @@ int storage_backend_link_node(void *context,const struct storage_node *source,
                                  const struct storage_node *parent,const char *name);
 int storage_backend_link_tmpfile_node(void *context,const struct storage_node *source,
                                          const struct storage_node *parent,const char *name);
-/* All codec buffers, inode pins, writer leases and storage capacity are
- * reserved before rename. Commit performs only fixed-size native I/O; finish
- * is mandatory after success, failure or a native rename that did not commit. */
-struct storage_rename_metadata;
-int storage_backend_prepare_rename_metadata(struct storage_volume *volume,const struct vfs_path *source,
-                                               const struct vfs_path *parent,const char *name,
-                                               const struct reliefos_permissions *value,
-                                               struct storage_rename_metadata **out);
-int storage_backend_commit_rename_metadata(struct storage_rename_metadata *change);
-int storage_backend_finish_rename_metadata(struct storage_rename_metadata *change,bool committed);
 /** @brief Pin a mounted backend root for the referenced VFS namespace.
  * @param volume Initialized disk/tmpfs/ISO backend, borrowed for mount lifetime.
  * @param owner Optional explicit admission owner; NULL selects the type/table owner.

@@ -15,6 +15,18 @@
 #include <reliefnt/net_device.h>
 #include <reliefnt/netlink.h>
 
+/* This fixture supplies neither firmware ACPI tables nor configured nexthops. */
+uint32_t power_acpi_resource_count(void) { return 0; }
+const void *power_acpi_table(uint32_t index, char signature[4], uint32_t *instance, uint32_t *bytes)
+{
+    (void)index; (void)signature; (void)instance; (void)bytes;
+    return NULL;
+}
+void net_nexthops_remove_interface(struct net_namespace *ns, uint32_t ifindex)
+{
+    (void)ns; (void)ifindex;
+}
+
 static unsigned network_events;
 static struct net_namespace *event_scope;
 static char event_action[8], event_path[NET_IF_DEVICE_PATH_LEN], event_properties[384];
@@ -90,6 +102,7 @@ static bool fixture_drm_present;
 static bool fixture_render_present;
 static bool fixture_kms_enabled;
 static bool fixture_ram;
+static uint32_t fixture_extra_ram;
 static bool fixture_block_pci;
 static bool fixture_second_pci;
 static uint32_t fixture_transport=BLOCK_TRANSPORT_AHCI;
@@ -97,7 +110,7 @@ static uint8_t fixture_slot=3;
 static unsigned fixture_refs;
 int storage_disk_block_get(uint32_t disk,struct block_device_ref *out)
 {
-    if (disk && !(disk == 1 && fixture_second_pci) && !(disk == 7 && fixture_ram))
+    if (disk && !(disk == 1 && fixture_second_pci) && !(fixture_ram && disk >= 7 && disk <= 7 + fixture_extra_ram))
         return -LINUX_ENODEV;
     out->device=(void *)(uintptr_t)(disk + 1);++fixture_refs;return 0;
 }
@@ -105,7 +118,7 @@ int block_device_info(const struct block_device_ref *ref,struct block_device_inf
 {
     assert(ref && ref->device);
     *out=(struct block_device_info){.transport=fixture_block_pci &&
-                                    (uintptr_t)ref->device != 8 ? fixture_transport : 0,
+                                    (uintptr_t)ref->device < 8 ? fixture_transport : 0,
                                     .bus=0,.slot=fixture_slot,.function=0,
                                     .blocks=(uintptr_t)ref->device == 1 ? 131072 : 65536,.block_size=512,
                                     .flags=BLOCK_DEVICE_SWAP_SAFE};
@@ -116,17 +129,20 @@ uint64_t block_device_sequence(const struct block_device_ref *ref)
 { assert(ref && ref->device); return (uintptr_t)ref->device + 15; }
 void block_device_put(struct block_device_ref *ref)
 { assert(ref && ref->device && fixture_refs);ref->device=NULL;--fixture_refs; }
-int storage_list_block_disks(struct reliefos_install_disk *disks, uint32_t capacity, uint32_t *count)
+int storage_disk_next(uint32_t *cursor, uint32_t *disk_id)
 {
-    *count = fixture_ram || fixture_second_pci ? 2 : 1;
-    if (capacity) *disks = (struct reliefos_install_disk){.id=0, .sector_size=512, .sector_count=131072};
-    if(fixture_ram && capacity>1)disks[1]=(struct reliefos_install_disk){.id=7,.sector_size=512,.sector_count=65536};
-    if(fixture_second_pci && capacity>1)disks[1]=(struct reliefos_install_disk){.id=1,.sector_size=512,.sector_count=65536};
+    while (*cursor <= 7 + fixture_extra_ram) {
+        uint32_t id = (*cursor)++;
+        if (id == 0 || (id == 1 && fixture_second_pci) || (id >= 7 && fixture_ram)) {
+            *disk_id = id;
+            return 1;
+        }
+    }
     return 0;
 }
 /* The fixture supplies one major-259 disk and its GPT partition. */
 uint64_t storage_block_rdev(uint32_t value)
-{ return STORAGE_BLOCK_DISK_ID(value)==7 ? block_device_make_number(1,0) :
+{ return STORAGE_BLOCK_DISK_ID(value)>=7 ? block_device_make_number(1,STORAGE_BLOCK_DISK_ID(value)-7) :
     STORAGE_BLOCK_DISK_ID(value)==1 ? block_device_make_number(259,128+STORAGE_BLOCK_PARTITION(value)+1) :
     block_device_make_number(259,STORAGE_BLOCK_MINOR(value)); }
 int storage_disk_block_info(uint32_t disk, int32_t part, uint64_t *start, uint64_t *count)
@@ -150,7 +166,10 @@ int storage_disk_block_read(uint32_t disk, int32_t part, uint64_t offset,
 int storage_disk_device_name(uint32_t disk, int32_t part, char *out, uint32_t capacity)
 {
     int written;
-    if(disk==7 && part==-1 && capacity>=10){memcpy(out,"/dev/ram0",10);return 0;}
+    if (disk >= 7 && part == -1) {
+        written = snprintf(out, capacity, "/dev/ram%u", disk - 7);
+        return written < 0 || (uint32_t)written >= capacity ? -22 : 0;
+    }
     if(disk==1 && part==-1 && capacity>=9){memcpy(out,"/dev/sdb",9);return 0;}
     if (!out || capacity == 0 || disk != 0 || part < -1 || part >= 128) return -2;
     written = snprintf(out, capacity, "/dev/sda%s", part < 0 ? "" : "1");
@@ -580,19 +599,20 @@ int main(void)
     read_value("/sys/devices/virtual/net/lo/ifindex", value, sizeof(value));
     assert(!strcmp(value, "1\n"));
     assert(proc_lookup("/sys/dev/block", &node) == 0 && node.type == RELIEFOS_FS_TYPE_DIR);
-    read_value("/sys/devices/platform/reliefos-block/sda/dev", value, sizeof(value));
+    read_value("/sys/devices/virtual/block/sda/dev", value, sizeof(value));
     assert(!strcmp(value, "259:0\n"));
-    read_value("/sys/devices/platform/reliefos-block/sda/sda1/partition", value, sizeof(value));
+    assert(sysfs_lookup("/sys/devices/virtual/block/sda/fs_type", &node) == -ENOENT);
+    read_value("/sys/devices/virtual/block/sda/sda1/partition", value, sizeof(value));
     assert(!strcmp(value, "1\n"));
-    read_value("/sys/devices/platform/reliefos-block/sda/sda1/size", value, sizeof(value));
+    read_value("/sys/devices/virtual/block/sda/sda1/size", value, sizeof(value));
     assert(!strcmp(value, "32768\n"));
-    read_value("/sys/devices/platform/reliefos-block/sda/uevent", value, sizeof(value));
+    read_value("/sys/devices/virtual/block/sda/uevent", value, sizeof(value));
     assert(!strcmp(value, "MAJOR=259\nMINOR=0\nDEVNAME=sda\nDEVTYPE=disk\nDISKSEQ=16\n"));
     const char disk_properties[] = "MAJOR=259\0MINOR=0\0DEVNAME=sda\0DEVTYPE=disk\0DISKSEQ=16\0";
     check_device_uevent("class/block/sda/uevent", "block", disk_properties, sizeof(disk_properties) - 1);
     assert(proc_readlink("/sys/dev/block/259:1", value, sizeof(value)) > 0);
-    check_block_subsystem("dev/block/259:0", "/devices/platform/reliefos-block/sda");
-    check_block_subsystem("dev/block/259:1", "/devices/platform/reliefos-block/sda/sda1");
+    check_block_subsystem("dev/block/259:0", "/devices/virtual/block/sda");
+    check_block_subsystem("dev/block/259:1", "/devices/virtual/block/sda/sda1");
     fixture_block_pci=true;
     read_value("/sys/devices/pci0000:00/0000:00:03.0/block/sda/dev",value,sizeof(value));
     assert(!strcmp(value,"259:0\n"));
@@ -613,11 +633,11 @@ int main(void)
     assert(!strcmp(value,"259:128\n") && !fixture_refs);
     fixture_second_pci=false;
     fixture_slot=2;
-    read_value("/sys/devices/platform/reliefos-block/sda/dev",value,sizeof(value));
+    read_value("/sys/devices/virtual/block/sda/dev",value,sizeof(value));
     fixture_slot=9;
-    read_value("/sys/devices/platform/reliefos-block/sda/dev",value,sizeof(value));
+    read_value("/sys/devices/virtual/block/sda/dev",value,sizeof(value));
     fixture_slot=3;fixture_transport=BLOCK_TRANSPORT_NVME;
-    read_value("/sys/devices/platform/reliefos-block/sda/dev",value,sizeof(value));
+    read_value("/sys/devices/virtual/block/sda/dev",value,sizeof(value));
     assert(!fixture_refs);
     fixture_transport=BLOCK_TRANSPORT_AHCI;
     fixture_block_pci=false;
@@ -763,11 +783,16 @@ int main(void)
     fixture_drm_present = false;
     assert(proc_readlink("/sys/class/dmi/id", value, 3) == 3 && !memcmp(value, "../", 3));
     fixture_ram=true;
-    read_value("/sys/devices/platform/reliefos-block/ram0/dev",value,sizeof(value));
+    read_value("/sys/devices/virtual/block/ram0/dev",value,sizeof(value));
     assert(!strcmp(value,"1:0\n"));
-    read_value("/sys/devices/platform/reliefos-block/ram0/uevent",value,sizeof(value));
+    read_value("/sys/devices/virtual/block/ram0/uevent",value,sizeof(value));
     assert(strstr(value,"MAJOR=1\nMINOR=0\nDEVNAME=ram0\n"));
     assert(proc_lookup("/sys/dev/block/1:0",&node)==0 && node.type==RELIEFOS_FS_TYPE_SYMLINK);
+    fixture_extra_ram = 7; /* Nine whole disks exceed the former installer list capacity. */
+    read_value("/sys/devices/virtual/block/ram7/dev", value, sizeof(value));
+    assert(!strcmp(value, "1:7\n"));
+    assert(proc_lookup("/sys/class/block/ram7", &node) == 0 && node.type == RELIEFOS_FS_TYPE_SYMLINK);
+    fixture_extra_ram = 0;
     walk("/sys", 0);
     fixture_cpus=4;
     inventory[2]=inventory[0]; inventory[2].core_id=inventory[0].core_id+1;

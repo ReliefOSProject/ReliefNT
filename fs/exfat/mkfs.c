@@ -48,7 +48,7 @@ static uint32_t install_exfat_upcase_checksum(uint32_t sum, uint8_t value)
 }
 
 /*
- * Create the standard single-FAT exFAT subset used by ReliefOS.  The upcase
+ * Create a standard single-FAT exFAT filesystem. The upcase
  * file is the Microsoft-recommended compressed UTF-16 table embedded by the
  * storage backend. It is the same standard table used by host mkfs.exfat.
  */
@@ -177,19 +177,15 @@ int install_format_exfat(struct install_disk_state *disk, uint64_t start_lba,
         byte_offset += bytes;
     }
 
-    /* Root directory system entries: volume label, allocation bitmap, upcase table. */
+    /* Root directory system entries: allocation bitmap and upcase table. */
     storage_memzero(storage_scratch, sizeof(storage_scratch));
-    storage_scratch[0] = 0x83u;
-    /* Keep the volume label within FAT/exFAT's 11-character limit. */
-    storage_scratch[1] = 8u;
-    for (uint32_t i = 0; i < 8u; ++i) exfat_put_u16(storage_scratch + 2u + i * 2u, "RELIEFOS"[i]);
-    storage_scratch[32u] = EXFAT_ENTRY_BITMAP;
-    storage_put_u32(storage_scratch + 32u + 20u, bitmap_cluster);
-    exfat_put_u64(storage_scratch + 32u + 24u, bitmap_bytes);
-    storage_scratch[64u] = EXFAT_ENTRY_UPCASE;
-    storage_put_u32(storage_scratch + 64u + 4u, checksum);
-    storage_put_u32(storage_scratch + 64u + 20u, upcase_cluster);
-    exfat_put_u64(storage_scratch + 64u + 24u, upcase_bytes);
+    storage_scratch[0] = EXFAT_ENTRY_BITMAP;
+    storage_put_u32(storage_scratch + 20u, bitmap_cluster);
+    exfat_put_u64(storage_scratch + 24u, bitmap_bytes);
+    storage_scratch[32u] = EXFAT_ENTRY_UPCASE;
+    storage_put_u32(storage_scratch + 32u + 4u, checksum);
+    storage_put_u32(storage_scratch + 32u + 20u, upcase_cluster);
+    exfat_put_u64(storage_scratch + 32u + 24u, upcase_bytes);
     ret = install_write_sectors(disk, start_lba + heap_offset +
                                 (uint64_t)(root_cluster - 2u) * sectors_per_cluster,
                                 STORAGE_SCRATCH_SECTORS,

@@ -12,7 +12,7 @@ static bool storage_disk_name_used(uint32_t name,uint32_t before,bool virtio)
     for(uint32_t i=0;i<before;++i) {
         const struct install_disk_state *disk=&g_install_disks[i];
         if(disk->present && disk->transport!=STORAGE_TRANSPORT_MEMORY &&
-           disk->transport!=STORAGE_TRANSPORT_NVME && disk->name_index==name &&
+           disk->transport!=STORAGE_TRANSPORT_NVME && disk->transport!=STORAGE_TRANSPORT_MAPPER && disk->name_index==name &&
            (disk->transport==STORAGE_TRANSPORT_VIRTIO)==virtio)return true;
     }
     return false;
@@ -74,7 +74,9 @@ int storage_refresh_disks(void)
                     .transport=info.transport,.bus=info.bus,.slot=info.slot,.function=info.function,
                     .port=info.port,.nvme_controller_index=info.controller,.nvme_nsid=info.namespace_id,
                     .sector_count=info.blocks,.logical_block_size=info.block_size,.flags=info.flags};
-                if(info.transport==STORAGE_TRANSPORT_MEMORY)disk->name_index=info.controller;
+                if(info.transport==STORAGE_TRANSPORT_MAPPER)
+                    disk->name_index=(info.device & 255u)|((info.device>>12)&0xfff00u);
+                else if(info.transport==STORAGE_TRANSPORT_MEMORY)disk->name_index=info.controller;
                 else if(info.transport!=STORAGE_TRANSPORT_NVME) {
                     bool virtio=info.transport==STORAGE_TRANSPORT_VIRTIO;
                     bool known=false;
@@ -115,51 +117,24 @@ int storage_disk_block_get(uint32_t disk_id,struct block_device_ref *out)
 }
 EXPORT_SYMBOL(storage_disk_block_get);
 
-/** @brief Snapshot scalar registered block identities for observation or installation.
- * @param disks Caller array, nullable only at zero capacity.
- * @param capacity Entries available; excess present devices are still counted.
- * @param out_count Required complete matching count, set after refresh succeeds.
- * @param installable Exclude ephemeral memory images from destructive target lists.
- * @return Zero or EINVAL/execution/inventory-allocation errno. Execution ownership
- * is acquired before refresh; no device callback, filesystem probe or I/O occurs.
- * All copied data is scalar; no inventory pointer or code ownership escapes.
- */
-int storage_inventory_snapshot(struct reliefos_install_disk *disks,uint32_t capacity,
-                                  uint32_t *out_count,bool installable)
+/** @copydoc storage_disk_next */
+int storage_disk_next(uint32_t *cursor, uint32_t *disk_id)
 {
-    if(!out_count || (capacity && !disks))return -EINVAL;
-    int rc=storage_acquire_task_io();if(rc)return rc;
-    rc=storage_refresh_disks();if(rc)return rc;
-    uint32_t count=0;
-    for(uint32_t i=0;i<g_install_disk_count;++i) {
-        const struct install_disk_state *disk=&g_install_disks[i];
-        if(!disk->present || (installable && disk->transport==STORAGE_TRANSPORT_MEMORY))continue;
-        if(count<capacity) {
-            struct reliefos_install_disk *out=&disks[count];
-            *out=(struct reliefos_install_disk){.id=i,.port=disk->transport==STORAGE_TRANSPORT_NVME ?
-                disk->nvme_nsid : disk->port,.sector_size=disk_logical_block_size(disk),
-                .sector_count=disk->sector_count,
-                .flags=disk->boot_root ? RELIEFOS_INSTALL_DISK_FLAG_BOOT_ROOT : 0};
-            storage_copy_text(out->name,sizeof(out->name),disk->transport==STORAGE_TRANSPORT_MEMORY ? "Memory Disk" :
-                disk->transport==STORAGE_TRANSPORT_IDE_PIO ? "IDE/PATA Disk" :
-                disk->transport==STORAGE_TRANSPORT_NVME ? "NVMe Namespace" :
-                disk->transport==STORAGE_TRANSPORT_USB ? "USB Mass Storage" :
-                disk->transport==STORAGE_TRANSPORT_VIRTIO ? "VirtIO Block Device" :
-                disk->transport==STORAGE_TRANSPORT_AHCI ? "SATA/AHCI Disk" : "Block Disk");
-        }
-        ++count;
+    if (!cursor || !disk_id) return -EINVAL;
+    if (!*cursor) {
+        int rc = storage_acquire_task_io();
+        if (rc) return rc;
+        rc = storage_refresh_disks();
+        if (rc) return rc;
     }
-    *out_count=count;return 0;
+    while (*cursor < g_install_disk_count) {
+        uint32_t index = (*cursor)++;
+        if (!g_install_disks[index].present) continue;
+        *disk_id = index;
+        return 1;
+    }
+    return 0;
 }
-
-/** @brief Copy all present disk identities and their native geometry, including reserved RAM media.
- * @param disks Caller array, nullable at zero capacity. @param capacity Entry capacity.
- * @param out_count Required full present count, including omitted entries.
- * @return Zero or snapshot errno. Execution-owned observation; no transport I/O
- * or ownership transfer. Installer target selection uses its filtering wrapper.
- */
-int storage_list_block_disks(struct reliefos_install_disk *disks,uint32_t capacity,uint32_t *out_count)
-{ return storage_inventory_snapshot(disks,capacity,out_count,false); }
 
 /** @brief Enumerate independently admitted optical block identities.
  * @param cursor Required monotonic registration cursor, zero begins.

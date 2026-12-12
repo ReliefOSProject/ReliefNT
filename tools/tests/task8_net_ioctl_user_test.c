@@ -15,7 +15,6 @@
 #include <reliefnt/net_namespace.h>
 #include <reliefnt/syscall.h>
 #include <reliefnt/syscall_internal.h>
-#include <reliefos/net_control.h>
 
 static uint64_t blocked;
 static bool block_output;
@@ -61,13 +60,6 @@ int main(void)
     strcpy(req.ifr_name,"nope");blocked=0;
     assert(!scoped(SIOCGIFINDEX,(uintptr_t)&req) && req.data.value==2);
     task_lookup_scope_cancel(&current);
-    struct reliefos_net_control ctrl={.version=RELIEFOS_NET_CONTROL_VERSION,
-                                      .operation=RELIEFOS_NET_CONTROL_CONFIG};
-    blocked=(uintptr_t)&ctrl;block_output=true;
-    assert(scoped(RELIEFOS_NET_CONTROL_IOCTL,(uintptr_t)&ctrl)==KERNEL_SYSCALL_SWAP_CONTENDED);
-    ctrl.version=999;blocked=0;
-    assert(!scoped(RELIEFOS_NET_CONTROL_IOCTL,(uintptr_t)&ctrl) && ctrl.version==RELIEFOS_NET_CONTROL_VERSION);
-    task_lookup_scope_cancel(&current);
     struct ifreq output={0};struct ifconf conf={.ifc_len=sizeof(output),.ifc_buf=(uintptr_t)&output};
     net_config.local_ip=0x0a00020f;blocked=(uintptr_t)&output;block_output=true;
     assert(scoped(SIOCGIFCONF,(uintptr_t)&conf)==KERNEL_SYSCALL_SWAP_CONTENDED);
@@ -98,10 +90,6 @@ int main(void)
     req = (struct ifreq){.ifr_name = "eth0"};
     assert(scoped(SIOCGIFINDEX, (uintptr_t)&req) == -LINUX_ENODEV);
     task_lookup_scope_cancel(&current);
-    ctrl = (struct reliefos_net_control){.version = RELIEFOS_NET_CONTROL_VERSION,
-        .operation = RELIEFOS_NET_CONTROL_CONFIG};
-    assert(scoped(RELIEFOS_NET_CONTROL_IOCTL, (uintptr_t)&ctrl) == -LINUX_EOPNOTSUPP);
-    task_lookup_scope_cancel(&current);
     packet_creating_ns = creating;
     net_file.kind = TASK_FILE_KIND_PACKET;
     req = (struct ifreq){.ifr_name = "lo"};
@@ -109,8 +97,6 @@ int main(void)
     task_lookup_scope_cancel(&current);
     req = (struct ifreq){.ifr_name = "eth0"};
     assert(scoped(SIOCGIFINDEX, (uintptr_t)&req) == -LINUX_ENODEV);
-    task_lookup_scope_cancel(&current);
-    assert(scoped(RELIEFOS_NET_CONTROL_IOCTL, (uintptr_t)&ctrl) == -LINUX_EOPNOTSUPP);
     task_lookup_scope_cancel(&current);
     packet_creating_ns = NULL;
     net_file.kind = TASK_FILE_KIND_UDP;

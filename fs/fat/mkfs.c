@@ -66,7 +66,7 @@ int install_format_fat32(struct install_disk_state *disk, uint64_t start_lba,
     bpb->jump[0] = 0xeb;
     bpb->jump[1] = 0x58;
     bpb->jump[2] = 0x90;
-    storage_memcpy(bpb->oem, "RELIEFOS", 8);
+    storage_memcpy(bpb->oem, "ReliefNT", 8);
     bpb->bytes_per_sector = SECTOR_SIZE;
     bpb->sectors_per_cluster = (uint8_t)sectors_per_cluster;
     bpb->reserved_sector_count = reserved;
@@ -86,7 +86,7 @@ int install_format_fat32(struct install_disk_state *disk, uint64_t start_lba,
     bpb->drive_number = 0x80;
     bpb->boot_signature = 0x29;
     bpb->volume_id = 0x4c454f34u;
-    storage_memcpy(bpb->volume_label, "RELIEFOS   ", 11);
+    storage_memcpy(bpb->volume_label, "NO NAME    ", 11);
     storage_memcpy(bpb->fs_type, "FAT32   ", 8);
     storage_scratch[510] = 0x55;
     storage_scratch[511] = 0xaa;
@@ -126,14 +126,5 @@ int install_format_fat32(struct install_disk_state *disk, uint64_t start_lba,
         }
     }
 
-    /* FAT32 stores the volume label both in the BPB and as a root-directory
-     * entry.  Writing both prevents standard repair tools from discarding the
-     * label during their consistency pass. */
-    storage_memzero(storage_scratch, SECTOR_SIZE);
-    {
-        struct fat32_dirent *label = (struct fat32_dirent *)(void *)storage_scratch;
-        storage_memcpy(label->name, "RELIEFOS   ", sizeof(label->name));
-        label->attr = FAT32_ATTR_VOLUME;
-    }
-    return install_write_sectors(disk, start_lba + data_start, 1u, storage_scratch);
+    return 0;
 }

@@ -88,7 +88,6 @@ int fixture_native_inode_read(struct storage_volume *volume,uint64_t ino,struct 
 #include "../../fs/tmpfs/tmpfs.c"
 #include "../../fs/tmpfs/native.c"
 #include "../../fs/security/permissions.c"
-#include "../../fs/security/sidecar.c"
 #include "../../fs/vfs/statfs.c"
 #include "../../block/install/storage_installer.c"
 #include "../../fs/fat/mkfs.c"

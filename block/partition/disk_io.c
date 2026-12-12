@@ -612,12 +612,12 @@ static int storage_disk_block_write_owned(uint32_t disk_id, int32_t partition_in
 }
 
 /**
- * @brief Invalidate a discovered disk's partition cache after excluding active mounts.
+ * @brief Rescan a discovered disk and publish its partition devices.
  * @param disk_id Borrowed registered whole-disk identifier.
- * @return Zero or negative ownership/discovery/protected-root/busy errno.
+ * @return Zero after publication or a negative errno.
  * Storage execution ownership required; no namespace or module lock spans
  * preparation I/O. Actual volume memberships, including detached held ones,
- * keep the disk busy. A successful reread queues shared devtmpfs reconciliation.
+ * keep the disk busy. The syscall retains storage I/O ownership throughout.
  */
 static int storage_disk_block_reread_owned(uint32_t disk_id)
 {
@@ -639,8 +639,16 @@ static int storage_disk_block_reread_owned(uint32_t disk_id)
     }
     storage_cache_invalidate();
     disk_block_cache_invalidate(disk_id);
+    /* A table walk has no per-sector replay cursor. Finish reading it in one
+     * storage transaction, then publish nodes before returning to userspace. */
+    struct storage_io_context saved;
+    storage_kernel_context_enter(&saved);
+    ret = disk_block_cache_load(disk_id, disk, sectors);
+    if (ret == -ENOENT) ret = 0;
     devtmpfs_notify();
-    return 0;
+    if (!ret && devtmpfs_refresh) ret = devtmpfs_refresh();
+    storage_kernel_context_leave(&saved);
+    return ret;
 }
 
 /** @brief Retain the exact block/code identity for a complete disk transaction.
@@ -715,10 +723,10 @@ int storage_disk_block_write(uint32_t disk_id, int32_t partition_index,
     block_device_put(&ref);return rc;
 }
 
-/** @brief Invalidate partition geometry and schedule node reconciliation.
+/** @brief Reload partition geometry and reconcile the live device nodes.
  * @param disk_id Stable whole-disk inventory identity.
- * @return Zero or negative ownership/discovery/protected-root/busy errno.
- * The exact block reference spans cache invalidation. Execution ownership
+ * @return Zero or a negative errno from admission, scan or publication.
+ * The exact block reference spans scan and publication. Execution ownership
  * required; no namespace or module lock spans preparation I/O.
  */
 int storage_disk_block_reread(uint32_t disk_id)

@@ -3,6 +3,7 @@
 #include "internal.h"
 #include <reliefnt/heap.h>
 #include <reliefnt/net_ipv6.h>
+#include <reliefnt/net_packet.h>
 #include <reliefnt/net_namespace.h>
 #include <reliefnt/permissions.h>
 #include <reliefnt/sched.h>
@@ -13,6 +14,8 @@
 #include <linux/fcntl.h>
 
 static const char root[] = "/proc/sys/net";
+static const char ipv4[] = "/proc/sys/net/ipv4";
+static const char ping_range[] = "/proc/sys/net/ipv4/ping_group_range";
 static const char conf[] = "/proc/sys/net/ipv6/conf";
 static const char *const controls[NET_IPV6_CONTROL_COUNT] = {
     [NET_IPV6_DISABLE] = "disable_ipv6",
@@ -26,6 +29,7 @@ struct proc_network_control {
     struct net_namespace *ns;
     uint32_t ifindex;
     enum net_ipv6_control control;
+    bool ping_range;
 };
 
 /** @brief Resolve one intrinsic key inside a borrowed network.
@@ -37,6 +41,11 @@ static int resolve(const char *name, struct net_namespace *ns,
                     struct proc_network_control *out)
 {
     if (!name) return 0;
+    if (!__builtin_strcmp(name, ipv4)) return 2;
+    if (!__builtin_strcmp(name, ping_range)) {
+        if (out) *out = (struct proc_network_control){.ns = ns, .ping_range = true};
+        return 1;
+    }
     if (!__builtin_strcmp(name, root) || !__builtin_strcmp(name, "/proc/sys/net/ipv6") ||
         !__builtin_strcmp(name, conf)) return 2;
     if (__builtin_strncmp(name, conf, sizeof(conf) - 1) || name[sizeof(conf) - 1] != '/') return 0;
@@ -117,6 +126,17 @@ int proc_network_read(void *value, struct text_stream *stream)
 {
     const struct proc_network_control *state = value;
     int rc = authorize(state->ns, sched_current_task(), FS_ACCESS_READ);
+    if (!rc && state->ping_range) {
+        struct task *task = sched_current_task();
+        uint32_t groups[2];
+        net_ping_group_get(state->ns, groups);
+        for (unsigned i = 0; i < 2; ++i) {
+            text_unsigned(stream, user_namespace_id_from_kernel_munged(task ? task->user_ns : NULL,
+                                                                        true, groups[i]));
+            text_string(stream, i ? "\n" : "\t");
+        }
+        return 0;
+    }
     int number;
     if (!rc) rc = net_ipv6_control_get(state->ns, state->ifindex, state->control, &number);
     if (!rc) {
@@ -180,6 +200,28 @@ static int parse(const void *buffer, uint32_t length, int *out)
     return 0;
 }
 
+static int parse_ping_range(const void *buffer, uint32_t length, uint32_t groups[2])
+{
+    const unsigned char *text = buffer;
+    struct task *task = sched_current_task();
+    for (unsigned i = 0; i < 2; ++i) {
+        while (length && space(*text)) { ++text; --length; }
+        uint32_t value = 0;
+        if (!length || *text < '0' || *text > '9') return -EINVAL;
+        do {
+            unsigned digit = *text++ - '0';
+            --length;
+            if (value > (UINT32_MAX - digit) / 10u) return -EINVAL;
+            value = value * 10u + digit;
+        } while (length && *text >= '0' && *text <= '9');
+        if (length && !space(*text)) return -EINVAL;
+        groups[i] = user_namespace_id_to_kernel(task ? task->user_ns : NULL, true, value);
+        if (groups[i] == UINT32_MAX) return -EINVAL;
+    }
+    while (length && space(*text)) { ++text; --length; }
+    return length ? -EINVAL : 0;
+}
+
 /** @copydoc proc_network_write */
 int proc_network_write(void *value, uint64_t offset, const void *buffer,
                         uint32_t length, uint32_t *written)
@@ -190,6 +232,14 @@ int proc_network_write(void *value, uint64_t offset, const void *buffer,
     int rc = authorize(state->ns, sched_current_task(), FS_ACCESS_WRITE);
     if (rc) return rc;
     if (offset || !length) { *written = length; return 0; }
+    if (state->ping_range) {
+        uint32_t groups[2];
+        rc = parse_ping_range(buffer, length, groups);
+        if (rc) return rc;
+        net_ping_group_set(state->ns, groups);
+        *written = length;
+        return 0;
+    }
     int number;
     rc = parse(buffer, length, &number);
     if (!rc) rc = net_ipv6_control_set(state->ns, state->ifindex, state->control, number);
@@ -213,8 +263,12 @@ int proc_network_readdir(const char *name, uint64_t *offset, struct reliefos_dir
     *entry = (struct reliefos_dir_entry){.type = RELIEFOS_FS_TYPE_DIR};
     const char *leaf;
     if (!__builtin_strcmp(name, root)) {
+        if (*offset >= 2) return 0;
+        leaf = *offset ? "ipv6" : "ipv4";
+    } else if (!__builtin_strcmp(name, ipv4)) {
         if (*offset) return 0;
-        leaf = "ipv6";
+        leaf = "ping_group_range";
+        entry->type = RELIEFOS_FS_TYPE_FILE;
     } else if (!__builtin_strcmp(name, "/proc/sys/net/ipv6")) {
         if (*offset) return 0;
         leaf = "conf";

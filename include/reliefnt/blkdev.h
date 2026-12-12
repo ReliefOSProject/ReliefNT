@@ -21,6 +21,7 @@ struct block_device_ref;
 #define BLOCK_TRANSPORT_MEMORY 4u
 #define BLOCK_TRANSPORT_USB 5u
 #define BLOCK_TRANSPORT_VIRTIO 6u
+#define BLOCK_TRANSPORT_MAPPER 7u
 
 struct block_io_stats {
     uint64_t reads, writes, read_sectors, write_sectors;
@@ -68,7 +69,6 @@ struct block_device_registration {
  * copying a token without another get is invalid. Empty tokens are all-zero. */
 struct block_device_ref {
     struct block_device *device;
-    uint64_t map_lease; /* Autoclear this mapped dev_t when this reference drops. */
 };
 
 /** @brief Encode a Linux wide dev_t without narrowing its minor number.

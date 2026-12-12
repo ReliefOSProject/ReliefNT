@@ -190,6 +190,7 @@ static int exfat_read_file_set(uint32_t directory_cluster, uint8_t nofat, uint32
     out_node->type = (exfat_get_u16(entries[0] + 4u) & EXFAT_ATTR_DIRECTORY)
                          ? RELIEFOS_FS_TYPE_DIR : RELIEFOS_FS_TYPE_FILE;
     out_node->flags = STORAGE_NODE_FLAG_EXFAT |
+                      ((exfat_get_u16(entries[0] + 4u) & 0x01u) ? STORAGE_NODE_FLAG_DOS_READONLY : 0) |
                       ((entries[1][1] & EXFAT_STREAM_NO_FAT_CHAIN)
                            ? STORAGE_NODE_FLAG_EXFAT_NOFAT : 0u);
     out_node->first_cluster = storage_get_u32(entries[1] + 20u);
@@ -317,12 +318,9 @@ int exfat_iter_dir_entry(uint32_t directory_cluster, uint8_t nofat, uint64_t wan
         if (rendered_length >= sizeof(out->name)) {
             out->name[sizeof(out->name) - 1u] = 0;
         }
-        if (!storage_is_acl_metadata_name(out->name)) {
-            if (ordinal == wanted) {
-                out->type = node.type;
-                return 0;
-            }
-            ++ordinal;
+        if (ordinal++ == wanted) {
+            out->type = node.type;
+            return 0;
         }
         pos += count + 1u;
     }
@@ -594,28 +592,7 @@ int exfat_dir_is_empty(const struct storage_node *node)
                                        (uint32_t)pos, entry);
         if (ret < 0) return ret;
         if (entry[0] == 0u) return 1;
-        if (entry[0] == EXFAT_ENTRY_FILE) {
-            uint8_t raw[20][EXFAT_ENTRY_SIZE];
-            uint16_t name[255];
-            char rendered[RELIEFOS_FS_NAME_LEN];
-            uint8_t count;
-            uint32_t length;
-            uint32_t rendered_length = 0;
-            struct storage_node child;
-
-            ret = exfat_read_file_set(node->first_cluster,
-                                      (node->flags & STORAGE_NODE_FLAG_EXFAT_NOFAT) != 0,
-                                      (uint32_t)pos, raw, &count, name, &length, &child);
-            if (ret < 0) return ret;
-            if (text_utf16le_to_utf8(name, length, rendered, sizeof(rendered),
-                                     &rendered_length) < 0) return -5;
-            if (rendered_length >= sizeof(rendered)) {
-                rendered[sizeof(rendered) - 1u] = 0;
-            }
-            if (!storage_is_acl_metadata_name(rendered)) return 0;
-            pos += count + 1u;
-            continue;
-        }
+        if (entry[0] == EXFAT_ENTRY_FILE) return 0;
         ++pos;
     }
     return -5;
@@ -720,10 +697,13 @@ int exfat_entry_times_read(const struct exfat_dir_ref *ref,struct exfat_entry_ti
     uint8_t raw[20][EXFAT_ENTRY_SIZE],count;uint16_t name[255];uint32_t length;struct storage_node node;
     int rc=exfat_read_file_set(ref->directory_cluster,ref->directory_nofat,ref->first_entry,raw,&count,name,&length,&node);
     if(!rc && count!=ref->secondary_count)rc=-5;
-    if(!rc)storage_memcpy(out->bytes,raw[0]+8,sizeof(out->bytes));
+    if(!rc) {
+        storage_memcpy(out->bytes,raw[0]+8,sizeof(out->bytes));
+        out->attributes=exfat_get_u16(raw[0]+4);
+    }
     return rc;
 }
-/** @brief Write only native exFAT time bytes and their primary-entry checksum.
+/** @brief Write native exFAT file attributes, timestamps and primary checksum.
  * @param ref Required selected-directory location, held stable by the caller.
  * @param value Required borrowed byte-exact time record.
  * @return Zero or negative metadata/structure/I/O errno. Unchanged bytes avoid
@@ -737,7 +717,10 @@ int exfat_entry_times_write(const struct exfat_dir_ref *ref,const struct exfat_e
     uint8_t raw[20][EXFAT_ENTRY_SIZE],count;uint16_t name[255];uint32_t length;struct storage_node node;
     int rc=exfat_read_file_set(ref->directory_cluster,ref->directory_nofat,ref->first_entry,raw,&count,name,&length,&node);
     if(!rc && count!=ref->secondary_count)rc=-5;
-    if(rc || !storage_memcmp(raw[0]+8,value->bytes,sizeof(value->bytes)))return rc;
+    if(rc)return rc;
+    if(exfat_get_u16(raw[0]+4)==value->attributes &&
+       !storage_memcmp(raw[0]+8,value->bytes,sizeof(value->bytes)))return 0;
+    exfat_put_u16(raw[0]+4,value->attributes);
     storage_memcpy(raw[0]+8,value->bytes,sizeof(value->bytes));
     exfat_put_u16(raw[0]+2,exfat_checksum(&raw[0][0],count+1));
     storage_begin_mutation();return exfat_dir_write_entry(ref->directory_cluster,ref->directory_nofat,ref->first_entry,raw[0]);

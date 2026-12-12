@@ -46,7 +46,6 @@ int kernel_signal_queue_task(struct task *task,int signal_number)
 #include <reliefnt/inventory.h>
 #include "../../kernel/syscall/internal.h"
 #include "../../kernel/syscall/ipc/unix_path.h"
-#include "../../kernel/exec/runtime.h"
 #include "../../kernel/exec/pending.h"
 #include <reliefnt/kernel_file.h>
 #include <linux/nsfs.h>
@@ -375,8 +374,6 @@ static struct storage_volume *no_post_create_volume;
 static uint64_t no_post_create_parent;
 static const char *no_post_create_name;
 static unsigned post_create_reads;
-static bool fail_rename_metadata;
-static unsigned fail_rename_reservation;
 /* Only the deferred-final-flush test reaches a hardware cache-flush boundary.
  * No controller registers or DMA are emulated by the VFS fixture. */
 static unsigned retirement_flush_calls;
@@ -422,22 +419,6 @@ int __wrap_storage_read_device(const struct storage_volume *volume,uint64_t lba,
         if(storage_async_can_yield())return -EAGAIN;
     }
     return __real_storage_read_device(volume,lba,count,buffer);
-}
-int __real_storage_cluster_write(struct storage_node *node,uint64_t offset,const void *data,uint32_t length,uint32_t *written);
-int __wrap_storage_cluster_write(struct storage_node *node,uint64_t offset,const void *data,uint32_t length,uint32_t *written)
-{
-    if(fail_rename_reservation && !--fail_rename_reservation){*written=0;return -ENOSPC;}
-    return __real_storage_cluster_write(node,offset,data,length,written);
-}
-int __real_storage_backend_commit_rename_metadata(struct storage_rename_metadata *change);
-int __wrap_storage_backend_commit_rename_metadata(struct storage_rename_metadata *change)
-{
-    if(fail_rename_metadata)return -EIO; /* Inject physical metadata-write failure. */
-    int heap_budget=test_fail_heap_after,old_page_failure=test_fail_cache_alloc;
-    test_fail_heap_after=0;test_fail_cache_alloc=1;
-    int rc=__real_storage_backend_commit_rename_metadata(change);
-    test_fail_heap_after=heap_budget;test_fail_cache_alloc=old_page_failure;
-    return rc;
 }
 int __real_storage_ext4_read_inode(struct storage_volume *volume,uint64_t ino,struct ext4_inode_view *out);
 int __wrap_storage_ext4_read_inode(struct storage_volume *volume,uint64_t ino,struct ext4_inode_view *out)
@@ -496,56 +477,6 @@ int storage_read_iso_blocks(uint64_t lba,uint32_t blocks,void *buffer)
     if(offset>iso_image_size || length>iso_image_size-offset)return -5;
     memcpy(buffer,iso_image+offset,length);return 0;
 }
-/** @brief Exercise real ISO9660 boot attachments with and without /media.
- * @return None. Boot without /media neither creates that directory nor mounts
- * the disc. With /media present, bootstrap creates and covers the numbered
- * target, exposing the exact read-only payload. Restores all fixture volumes.
- */
-static void initial_optical_namespace(void)
-{
-    assert(!storage_inode_purge_volume(0));
-    g_volumes[3]=g_volumes[0];g_volumes[3].volume_id=3;
-
-    g_volumes[0]=(struct storage_volume){0};
-    const unsigned slots[]={0,4,5};
-    for(size_t i=0;i<sizeof(slots)/sizeof(slots[0]);++i) {
-        unsigned slot=slots[i];struct tmpfs_super *fs=NULL;
-        assert(!tmpfs_new(slot,0,"size=0,nr_inodes=0",0,0,&fs));
-        g_volumes[slot]=(struct storage_volume){.volume_id=slot,.kind=STORAGE_VOLUME_ANONYMOUS,
-            .ready=true,.filesystem=STORAGE_FILESYSTEM_TMPFS,.fs_ops=&storage_tmpfs_ops,.tmpfs=fs};
-    }
-    const char *directories[]={"/dev","/proc","/sys"};
-    struct tmpfs_super *fs=g_volumes[0].tmpfs;
-    for(size_t i=0;i<sizeof(directories)/sizeof(directories[0]);++i)
-        assert(!tmpfs_create(fs,directories[i],LINUX_S_IFDIR|0755,NULL,NULL));
-    assert(!storage_namespace_bootstrap(true));
-    struct vfs_namespace *without_media=vfs_system_namespace();assert(without_media);
-    struct vfs_path root={0},node={0};assert(!vfs_namespace_root(without_media,&root));
-    assert(!vfs_path_lookup(without_media,&root,&root,"/dev/shm",0,&node));
-    vfs_path_put(&node);vfs_path_put(&root);
-    assert(tmpfs_lookup(fs,"/media",&(struct storage_node){0})==-ENOENT);
-    assert(g_volumes[3].ready && !g_volumes[3].vfs_mounts);
-    assert(!vfs_namespace_destroy(without_media));
-
-    assert(!tmpfs_create(fs,"/media",LINUX_S_IFDIR|0755,NULL,NULL));
-    assert(!storage_namespace_bootstrap(true));
-    struct vfs_namespace *ns=vfs_system_namespace();assert(ns);
-    struct vfs_path optical={0};assert(!vfs_namespace_root(ns,&root));
-    assert(!vfs_path_lookup(ns,&root,&root,"/media/cdrom0",0,&optical));
-    assert(vfs_path_context(&optical)==&g_volumes[3]);
-    assert(vfs_path_mount_flags(&optical)&MS_RDONLY);
-    const void *data=NULL;size_t length=0;
-    assert(!vfs_kernel_read_file(ns,"/media/cdrom0/demo.ko",&data,&length));
-    assert(length==28 && !memcmp(data,"native module snapshot data!",28));
-    vfs_kernel_file_free(data,length);vfs_path_put(&optical);vfs_path_put(&root);
-    assert(!vfs_namespace_destroy(ns));
-    for(unsigned slot=0;slot<STORAGE_MAX_VOLUMES;++slot) {
-        assert(!storage_inode_volume_busy(slot));assert(!storage_inode_purge_volume(slot));
-        if(g_volumes[slot].tmpfs)tmpfs_destroy(g_volumes[slot].tmpfs);
-        g_volumes[slot]=(struct storage_volume){0};
-    }
-    puts("PASS initial optical attachment: real ISO, missing /media skipped, numbered target created when parent exists, readonly exact payload");
-}
 static void iso_filesystem(const char *input)
 {
     FILE *file=fopen(input,"rb");assert(file && !fseek(file,0,SEEK_END));
@@ -595,7 +526,7 @@ static void iso_filesystem(const char *input)
     assert(!vfs_path_read(&held,40 * 2048 - 1,page,sizeof(page),&got) && got == 1 && page[0] == 39);
     vfs_path_put(&held);vfs_path_put(&root);assert(!vfs_namespace_destroy(&ns));
     assert(!storage_inode_volume_busy(0));
-    assert(test_memory_detach(volume)==image);initial_optical_namespace();free(image);iso_image=NULL;iso_image_size=0;
+    assert(test_memory_detach(volume)==image);free(image);iso_image=NULL;iso_image_size=0;
     puts("PASS real ISO9660 namespace/inode pins: initialized node identity, readonly writer rejection and exact file payload");
 }
 
@@ -663,7 +594,12 @@ static void kernel_mutation_objects(const struct vfs_path *directory)
     assert(!vfs_path_lookup(ns,&root,&root,name,0,&child));
     assert(!vfs_path_lookup(ns,&root,&root,data_name,0,&file));
     struct reliefos_permissions mode={0700,2345,3456},got;
-    assert(!vfs_path_permissions(&file,&mode,true));
+    if (vfs_path_node(&file)->flags & (STORAGE_NODE_FLAG_FAT32 | STORAGE_NODE_FLAG_EXFAT)) {
+        assert(vfs_path_permissions(&file,&mode,true)==-EPERM);
+        assert(!vfs_path_permissions(&file,&mode,false));
+    } else {
+        assert(!vfs_path_permissions(&file,&mode,true));
+    }
     assert(!vfs_kernel_write_file(ns,data_name,"kept",4));
     assert(!vfs_path_permissions(&file,&got,false) && !memcmp(&mode,&got,sizeof(mode)));
     const void *data=NULL;size_t length=0;
@@ -733,6 +669,13 @@ static int search_held_directory(void *context,const struct vfs_path *path)
 {return fs_permissions_check_path(context,path,FS_ACCESS_EXEC,false);}
 static void create_held_file(const struct vfs_path *directory,bool visible)
 {
+    bool fat_family = vfs_path_node(directory)->flags & (STORAGE_NODE_FLAG_FAT32 | STORAGE_NODE_FLAG_EXFAT);
+    struct reliefos_permissions directory_mode;
+    assert(!vfs_path_permissions(directory, &directory_mode, false));
+    const uint32_t expected_uid = fat_family ? directory_mode.uid : 1901;
+    const uint32_t expected_gid = fat_family ? directory_mode.gid : 2901;
+    const uint32_t file_mode = fat_family ? 0755 : 0670;
+    const uint32_t child_mode = fat_family ? directory_mode.mode : 02750;
     if(vfs_path_node(directory)->flags&STORAGE_NODE_FLAG_TMPFS) {
         struct reliefos_permissions atomic_mode={0600,1901,2901};
         for(int budget=0;budget<12;++budget) {
@@ -783,7 +726,7 @@ static void create_held_file(const struct vfs_path *directory,bool visible)
     assert(!vfs_path_new_file(directory,"direct-new",&mode,&file));
     assert(lookup_should_wait);lookup_should_wait=false;directory->mount->ops=native;
     assert(vfs_path_node(&file)->type==RELIEFOS_FS_TYPE_FILE && !vfs_path_node(&file)->size);
-    assert(!vfs_path_permissions(&file,&got,false) && !memcmp(&mode,&got,sizeof(got)));
+    assert(!vfs_path_permissions(&file,&got,false) && got.mode==file_mode && got.uid==expected_uid && got.gid==expected_gid);
     if(visible) {
         kernel_mutation_objects(directory);
         struct vfs_path root={0};char name[512];const void *empty=NULL;size_t length=99;
@@ -794,7 +737,7 @@ static void create_held_file(const struct vfs_path *directory,bool visible)
     }
     struct linux_stat_abi before,after;struct linux_statfs_abi filesystem;
     assert(!vfs_path_stat(&file,&before) && !before.st_size && before.st_ino &&
-        (before.st_mode&07777)==0670 && before.st_uid==1901 && before.st_gid==2901);
+        (before.st_mode&07777)==file_mode && before.st_uid==expected_uid && before.st_gid==expected_gid);
     uint32_t count=0;
     assert(!vfs_path_write(&file,0,"data",4,&count) && count==4);
     kernel_read_objects(&file,visible);
@@ -845,7 +788,7 @@ static void create_held_file(const struct vfs_path *directory,bool visible)
     mode.mode=0000;
     assert(vfs_path_new_file(directory,"direct-new",&mode,&collision)==-EEXIST);
     assert(!collision.mount && !collision.dentry);
-    assert(!vfs_path_permissions(&file,&got,false) && got.mode==0670);
+    assert(!vfs_path_permissions(&file,&got,false) && got.mode==file_mode);
     assert(vfs_path_new_file(directory,"../escape",&mode,&collision)==-EINVAL);
     assert(vfs_path_new_file(directory,"..",&mode,&collision)==-EINVAL);
     assert(vfs_path_new_file(directory,"",&mode,&collision)==-EINVAL);
@@ -868,22 +811,8 @@ static void create_held_file(const struct vfs_path *directory,bool visible)
         replaced_count==6 && !memcmp(replaced_bytes,"target",6));
     vfs_path_put(&replaced);
     assert(!vfs_path_rename(directory->mount->ns,&file,directory,"direct-new"));
-    if(vfs_path_node(directory)->flags&(STORAGE_NODE_FLAG_FAT32|STORAGE_NODE_FLAG_EXFAT)) {
-        test_fail_cache_alloc=1;
-        int allocation_failure=vfs_path_rename(directory->mount->ns,&file,directory,"allocation-error");
-        test_fail_cache_alloc=0;
-        assert(allocation_failure==-ENOMEM && !strcmp(vfs_path_name(&file),"direct-new"));
-        assert(vfs_path_lookup_child(directory,"allocation-error",&collision)==-ENOENT);
-        fail_rename_metadata=true;
-        int fault=vfs_path_rename(directory->mount->ns,&file,directory,"metadata-error");
-        fail_rename_metadata=false;
-        assert(fault==-EIO && !strcmp(vfs_path_name(&file),"metadata-error"));
-        assert(vfs_path_lookup_child(directory,"direct-new",&collision)==-ENOENT);
-        assert(!vfs_path_rename(directory->mount->ns,&file,directory,"direct-new"));
-        ((struct storage_inode_ref *)file.dentry->backend_pin)->permissions_valid=false;
-    }
     struct vfs_path reopened={0};assert(!vfs_path_lookup_child(directory,"direct-new",&reopened));
-    assert(!vfs_path_permissions(&reopened,&got,false) && got.mode==0670 && got.uid==1901 && got.gid==2901);
+    assert(!vfs_path_permissions(&reopened,&got,false) && got.mode==file_mode && got.uid==expected_uid && got.gid==expected_gid);
     vfs_path_put(&reopened);
     if(vfs_path_node(directory)->flags&(STORAGE_NODE_FLAG_TMPFS|STORAGE_NODE_FLAG_EXT2)) {
         assert(!vfs_path_link(directory->mount->ns,&file,directory,"hard-alias"));
@@ -898,21 +827,21 @@ static void create_held_file(const struct vfs_path *directory,bool visible)
     assert(!vfs_path_create_node(directory,"create-only",LINUX_S_IFREG,&mode,NULL,NULL));
     struct vfs_path only={0};
     assert(!vfs_path_lookup_child(directory,"create-only",&only));
-    assert(!vfs_path_stat(&only,&after) && after.st_uid==1901 && after.st_gid==2901 && (after.st_mode&07777)==0600);
+    assert(!vfs_path_stat(&only,&after) && after.st_uid==expected_uid && after.st_gid==expected_gid &&
+           (after.st_mode&07777)==(fat_family ? file_mode : 0600));
     assert(!vfs_path_remove(only.mount->ns,&only,false));vfs_path_put(&only);
     struct vfs_path child={0},nested={0},link={0};
     mode=(struct reliefos_permissions){02750,1901,2901};
     assert(!vfs_path_create_node(directory,"direct-directory",LINUX_S_IFDIR,&mode,NULL,&child));
     assert(vfs_path_link(directory->mount->ns,&child,directory,"directory-alias")==-EPERM);
     assert(!vfs_path_stat(&child,&after) && (after.st_mode&LINUX_S_IFMT)==LINUX_S_IFDIR &&
-        (after.st_mode&07777)==02750 && after.st_uid==1901 && after.st_gid==2901);
+        (after.st_mode&07777)==child_mode && after.st_uid==expected_uid && after.st_gid==expected_gid);
     mode.mode=0600;
     assert(!vfs_path_create_node(&child,"nested",LINUX_S_IFREG,&mode,NULL,&nested));
     assert(!vfs_path_rename(directory->mount->ns,&nested,directory,"cross-file"));
     assert(!vfs_path_lookup_child(directory,"cross-file",&reopened));
-    if(vfs_path_node(directory)->flags&(STORAGE_NODE_FLAG_FAT32|STORAGE_NODE_FLAG_EXFAT))
-        ((struct storage_inode_ref *)reopened.dentry->backend_pin)->permissions_valid=false;
-    assert(!vfs_path_permissions(&reopened,&got,false) && got.mode==0600 && got.uid==1901 && got.gid==2901);
+    assert(!vfs_path_permissions(&reopened,&got,false) && got.mode==(fat_family ? file_mode : 0600) &&
+           got.uid==expected_uid && got.gid==expected_gid);
     vfs_path_put(&reopened);
     assert(vfs_path_lookup_child(&child,"nested",&collision)==-ENOENT);
     assert(!vfs_path_rename(directory->mount->ns,&nested,&child,"nested"));
@@ -926,16 +855,8 @@ static void create_held_file(const struct vfs_path *directory,bool visible)
     }
     struct vfs_path sibling={0};struct reliefos_permissions sibling_mode={02770,1902,2902};
     assert(!vfs_path_create_node(directory,"cross-parent",LINUX_S_IFDIR,&sibling_mode,NULL,&sibling));
-    if(vfs_path_node(directory)->flags&(STORAGE_NODE_FLAG_FAT32|STORAGE_NODE_FLAG_EXFAT)) {
-        fail_rename_reservation=2;
-        int space=vfs_path_rename(directory->mount->ns,&child,&sibling,"moved-child");
-        fail_rename_reservation=0;
-        assert(space==-ENOSPC && !strcmp(vfs_path_name(&child),"direct-directory"));
-        assert(vfs_path_lookup_child(&sibling,"LEONACL.SYS",&collision)==-ENOENT);
-        assert(vfs_path_lookup_child(&sibling,"moved-child",&collision)==-ENOENT);
-    }
     assert(!vfs_path_rename(directory->mount->ns,&child,&sibling,"moved-child"));
-    assert(!vfs_path_permissions(&child,&got,false) && got.mode==02750 && got.uid==1901 && got.gid==2901);
+    assert(!vfs_path_permissions(&child,&got,false) && got.mode==child_mode && got.uid==expected_uid && got.gid==expected_gid);
     struct vfs_path after_move={0};
     assert(!vfs_path_new_file(&child,"after-move",&mode,&after_move));
     assert(!vfs_path_remove(directory->mount->ns,&after_move,false));vfs_path_put(&after_move);
@@ -945,25 +866,6 @@ static void create_held_file(const struct vfs_path *directory,bool visible)
         char member[32];snprintf(member,sizeof(member),"fanout-%02u",i);
         struct vfs_path old_member={0};assert(!vfs_path_lookup_child(&child,member,&old_member));
         assert(!vfs_path_remove(directory->mount->ns,&old_member,false));vfs_path_put(&old_member);
-    }
-    if(vfs_path_node(directory)->flags&(STORAGE_NODE_FLAG_FAT32|STORAGE_NODE_FLAG_EXFAT)) {
-        uint64_t reserved_size=0;
-        struct storage_volume *volume=&g_volumes[vfs_path_node(directory)->volume_id];
-        for(unsigned i=0;i<8;++i) {
-            char member[32];snprintf(member,sizeof(member),"foreign-%u",i);
-            struct storage_node raw;
-            /* A foreign FAT file has no ReliefNT permission record yet. */
-            assert(!storage_cluster_new_file(volume,vfs_path_node(&child),member,&raw));
-            struct vfs_path foreign={0},sidecar={0};
-            assert(!vfs_path_lookup_child(&child,member,&foreign));
-            assert(!vfs_path_rename(directory->mount->ns,&foreign,directory,member));
-            assert(!vfs_path_lookup_child(&child,"LEONACL.SYS",&sidecar));
-            assert(!vfs_path_stat(&sidecar,&after));
-            if(!i)reserved_size=after.st_size;
-            else assert((uint64_t)after.st_size==reserved_size);
-            vfs_path_put(&sidecar);
-            assert(!vfs_path_remove(directory->mount->ns,&foreign,false));vfs_path_put(&foreign);
-        }
     }
     assert(vfs_path_rename(directory->mount->ns,&child,&child,"cycle")==-EINVAL);
     assert(!vfs_path_rename(directory->mount->ns,&child,directory,"renamed-directory"));
@@ -984,40 +886,12 @@ static void create_held_file(const struct vfs_path *directory,bool visible)
     assert(vfs_path_remove(child.mount->ns,&nested,true)==-ENOTDIR);
     assert(!vfs_path_remove(child.mount->ns,&nested,false));
     assert(!vfs_path_stat(&nested,&after) && !after.st_nlink);
-    if(vfs_path_node(&child)->flags&STORAGE_NODE_FLAG_FAT32) {
-        struct storage_volume *previous=NULL;
-        assert(!storage_select_node_volume(vfs_path_node(&child),&previous));
-        struct fat32_dir_ref ref;
-        assert(!fat32_find_dirent_ref_in_dir(vfs_path_node(&child)->first_cluster,"LEONACL.SYS",&ref));
-        assert(ref.entry_offset>=32 && !fat32_read_cluster(ref.entry_cluster,storage_cluster_buf));
-        struct fat32_lfn *lfn=(void *)(storage_cluster_buf+ref.entry_offset-32);
-        assert(lfn->attr==FAT32_ATTR_LFN && lfn->order==0x41);
-        uint8_t checksum=lfn->checksum;lfn->checksum^=1;
-        assert(!fat32_write_cluster(ref.entry_cluster,storage_cluster_buf));storage_cache_invalidate();
-        assert(vfs_path_remove(child.mount->ns,&child,true)==-ENOTEMPTY);
-        assert(!fat32_read_cluster(ref.entry_cluster,storage_cluster_buf));
-        lfn=(void *)(storage_cluster_buf+ref.entry_offset-32);lfn->checksum=checksum;
-        assert(!fat32_write_cluster(ref.entry_cluster,storage_cluster_buf));storage_cache_invalidate();
-        storage_restore_volume(previous);
-    }
-    struct vfs_path metadata={0};char metadata_before[128],metadata_after[128];uint32_t metadata_bytes=0;
-    if(vfs_path_node(&child)->flags&(STORAGE_NODE_FLAG_FAT32|STORAGE_NODE_FLAG_EXFAT)) {
-        assert(!vfs_path_lookup_child(&child,"LEONACL.SYS",&metadata));
-        assert(!vfs_path_read(&metadata,0,metadata_before,sizeof(metadata_before),&metadata_bytes) && metadata_bytes);
-    }
     int removed_directory=vfs_path_remove(child.mount->ns,&child,true);
     if(removed_directory)fprintf(stderr,"held rmdir failed volume=%u flags=%#x inode=%u generation=%llu rc=%d\n",
         vfs_path_node(&child)->volume_id,vfs_path_node(&child)->flags,vfs_path_node(&child)->first_cluster,
         (unsigned long long)vfs_path_node(&child)->inode_generation,removed_directory);
     assert(!removed_directory);
-    if(metadata.mount) {
-        uint32_t bytes=0;
-        assert(!vfs_path_read(&metadata,0,metadata_after,sizeof(metadata_after),&bytes) && bytes==metadata_bytes &&
-            !memcmp(metadata_before,metadata_after,bytes));
-        assert(!vfs_path_stat(&metadata,&after) && !after.st_nlink);
-        vfs_path_put(&metadata);
-    }
-    assert(!vfs_path_permissions(&child,&got,false) && got.uid==1901 && got.gid==2901 && got.mode==02750);
+    assert(!vfs_path_permissions(&child,&got,false) && got.uid==expected_uid && got.gid==expected_gid && got.mode==child_mode);
     assert(vfs_path_remove(child.mount->ns,&child,true)==-ENOENT);
     struct vfs_path orphan={0};
     assert(vfs_path_new_file(&child,"after-rmdir",&mode,&orphan)==-ENOENT && !orphan.mount);
@@ -1524,9 +1398,12 @@ static int initial_volume(void *context,struct vfs_mount **out)
     assert(!vfs_system_namespace());
     return storage_create_vfs_mount(context,NULL,out);
 }
+
 static int initial_devices(void *context,struct vfs_mount **out)
 {
-    (void)context;assert(!vfs_system_namespace());return devfs_create_vfs_mount(out);
+    (void)context;
+    assert(!vfs_system_namespace());
+    return devfs_create_vfs_mount(out);
 }
 /** @brief Verify that boot rollback releases graph-owned native inode pins.
  * @return None. Uses real managed native backends for the root and a child;
@@ -1697,7 +1574,7 @@ static void initial_root_access_policy(void)
         g_volumes[0].mount_flags=cases[i].input;
         g_volumes[0].fs_ops=cases[i].forced_readonly==1 ? &readonly_ops : saved_ops;
         g_volumes[0].read_only_reason=cases[i].forced_readonly==2 ? STORAGE_EXT4_READ_ONLY_JOURNAL_CORRUPT : saved_readonly;
-        assert(!storage_namespace_bootstrap(true));
+        assert(!storage_namespace_bootstrap());
         struct vfs_namespace *ns=vfs_system_namespace();assert(ns);
         struct vfs_path root={0},file={0};assert(!vfs_namespace_root(ns,&root));
         assert((vfs_path_mount_flags(&root)&VFS_MOUNT_POLICY_MASK)==cases[i].policy);
@@ -1760,21 +1637,19 @@ static void production_initial_namespace(struct tmpfs_super *rootfs)
             g_volumes[slot]=(struct storage_volume){.volume_id=slot,.ready=true};
 
     initial_sysfs_error=true;
-    assert(storage_namespace_bootstrap(true)==-EIO && !vfs_system_namespace());
+    assert(storage_namespace_bootstrap()==-EIO && !vfs_system_namespace());
     boot_device_volume=storage_mounted_volume(STORAGE_RUNTIME_TMPFS_FIRST);
     initial_runtime_retired();initial_sysfs_error=false;
     bool success=false;
     for(int budget=0;budget<80;++budget) {
-        test_fail_heap_after=budget;int rc=storage_namespace_bootstrap(true);test_fail_heap_after=-1;
+        test_fail_heap_after=budget;int rc=storage_namespace_bootstrap();test_fail_heap_after=-1;
         if(rc)assert(rc==-ENOMEM && !vfs_system_namespace());
         else {
             struct vfs_namespace *ns=vfs_system_namespace();assert(ns);
             struct vfs_path root={0},node={0};assert(!vfs_namespace_root(ns,&root));
             assert(!vfs_path_lookup(ns,&root,&root,"/boot",0,&node));
-            assert(vfs_path_context(&node)==&g_volumes[STORAGE_VOLUME_BOOT]);
-            /* Retire the bootstrap attachment before testing this volume's
-             * ordinary data-partition alias and mount-move diagnostics. */
-            assert(!vfs_mount_unmount(ns,&node));vfs_path_put(&node);
+            assert(node.mount == root.mount);
+            vfs_path_put(&node);
             /* A normal alias is attached through the actual VFS API, never a
              * filename field inside its shared filesystem instance. */
             struct vfs_path alias_point={0};struct vfs_mount *alias_mount=NULL;
@@ -1821,12 +1696,10 @@ static void production_initial_namespace(struct tmpfs_super *rootfs)
             assert(!vfs_path_lookup(ns,&root,&root,"/mnt",0,&mounted));
             assert(!vfs_path_lookup(ns,&root,&root,"/mount-label-destination",0,&destination));
             assert(!g_volumes[2].data_partition_mount && !g_volumes[2].source_disk_id && !g_volumes[2].source_partition_index);
-            g_volumes[2].data_partition_mount=true;g_volumes[2].source_disk_id=77;g_volumes[2].source_partition_index=3;
-            assert(!storage_disk_partition_mount_path(77,3,diagnostic,sizeof(diagnostic)) && !strcmp(diagnostic,"/mnt"));
+            assert(!vfs_namespace_context_mountpoint(ns,&g_volumes[2],diagnostic,sizeof(diagnostic)) && !strcmp(diagnostic,"/mnt"));
             assert(!vfs_mount_move(ns,&mounted,&destination));
-            assert(!storage_disk_partition_mount_path(77,3,diagnostic,sizeof(diagnostic)) && !strcmp(diagnostic,"/mount-label-destination"));
-            assert(storage_disk_partition_mount_path(77,3,diagnostic,3)==-ENAMETOOLONG && !diagnostic[0]);
-            g_volumes[2].data_partition_mount=false;g_volumes[2].source_disk_id=0;g_volumes[2].source_partition_index=0;
+            assert(!vfs_namespace_context_mountpoint(ns,&g_volumes[2],diagnostic,sizeof(diagnostic)) && !strcmp(diagnostic,"/mount-label-destination"));
+            assert(vfs_namespace_context_mountpoint(ns,&g_volumes[2],diagnostic,3)==-ENAMETOOLONG && !diagnostic[0]);
             vfs_path_put(&mounted);vfs_path_put(&destination);vfs_path_put(&root);
             assert(!vfs_namespace_destroy(ns));
             assert(!storage_mounted_volume(shm_id));success=true;
@@ -2019,6 +1892,7 @@ static void cluster_filesystem(const char *input,const char *output,bool extende
     assert(!storage_create_vfs_mount(volume,NULL,&mount));
     assert(!vfs_namespace_init(&ns,mount));vfs_mount_put(mount);
     struct vfs_path root={0},held={0};assert(!vfs_namespace_root(&ns,&root));
+    volume->fat_options=(struct fat_mount_options){.uid=1701,.gid=2701,.fmask=0022,.dmask=0022};
     int64_t persisted_access=cluster_access_policy(&ns,&root,extended);
     assert(!vfs_kernel_write_file(&ns,"/demo.ko","retained",8));
     struct storage_node value,empty1,empty2;struct storage_inode_ref *pin=NULL,*one=NULL,*two=NULL;
@@ -2128,25 +2002,23 @@ static void cluster_filesystem(const char *input,const char *output,bool extende
     assert(!vfs_kernel_write_file(&ns,"/secure/key","permissions",11));
     assert(!vfs_path_lookup(&ns,&root,&root,"secure/key",0,&held));
     struct reliefos_permissions permission={0604,1701,2701},seen;
-    assert(!vfs_path_permissions(&held,&seen,false));assert(seen.mode==0644);
-    assert(!vfs_path_permissions(&held,&permission,true));
+    assert(!vfs_path_permissions(&held,&seen,false) && seen.mode==0755 && seen.uid==1701 && seen.gid==2701);
+    assert(vfs_path_permissions(&held,&permission,true)==-EPERM);
     assert(!mount_fixture_rename(&ns,"/secure","/moved"));
 
     permission=(struct reliefos_permissions){0610,1702,2702};
-    assert(!vfs_path_permissions(&held,&permission,true));
-    assert(!vfs_path_permissions(&held,&seen,false));assert(!memcmp(&permission,&seen,sizeof(seen)));
+    assert(vfs_path_permissions(&held,&permission,true)==-EPERM);
+    assert(!vfs_path_permissions(&held,&seen,false) && seen.mode==0755 && seen.uid==1701 && seen.gid==2701);
     struct vfs_path fresh_metadata={0};
     assert(!vfs_path_lookup(&ns,&root,&root,"/moved/key",0,&fresh_metadata));
     assert(!vfs_path_permissions(&fresh_metadata,&seen,false));vfs_path_put(&fresh_metadata);
-    assert(!memcmp(&permission,&seen,sizeof(seen)));
+    assert(seen.mode==0755 && seen.uid==1701 && seen.gid==2701);
 
     assert(!mount_fixture_remove(&ns,"/moved/key",false));
-    assert(!vfs_path_permissions(&held,&seen,false));assert(!memcmp(&permission,&seen,sizeof(seen)));
-    permission.mode=0400;assert(!vfs_path_permissions(&held,&permission,true));
-    assert(!vfs_path_permissions(&held,&seen,false) && seen.mode==0400);
+    assert(!vfs_path_permissions(&held,&seen,false) && seen.mode==0755 && seen.uid==1701 && seen.gid==2701);
     vfs_path_put(&held);vfs_path_put(&root);
     assert(!vfs_namespace_destroy(&ns) && !storage_inode_volume_busy(0));
-    puts("PASS FAT-family metadata remains on the held directory after directory rename; unlinked inode permissions survive");
+    puts("PASS FAT-family mount permissions survive rename and unlink");
     assert(!storage_inode_purge_volume(0));
     assert(!storage_sync_volume(0));
     cluster_access_persisted(volume,persisted_access);
@@ -2256,7 +2128,7 @@ static void initial_disk_root_access(struct vfs_namespace *existing,struct stora
         g_volumes[slot]=(struct storage_volume){.volume_id=slot,.kind=STORAGE_VOLUME_ANONYMOUS,
             .ready=true,.filesystem=STORAGE_FILESYSTEM_TMPFS,.fs_ops=&storage_tmpfs_ops,.tmpfs=fs};
     }
-    assert(!g_volumes[3].ready && !storage_namespace_bootstrap(true));
+    assert(!g_volumes[3].ready && !storage_namespace_bootstrap());
     struct vfs_namespace *ns=vfs_system_namespace();assert(ns);
     struct vfs_path root={0},file={0};assert(!vfs_namespace_root(ns,&root));
     assert(vfs_path_context(&root)==volume && (vfs_path_mount_flags(&root)&MS_RELATIME));
@@ -2706,57 +2578,6 @@ static void runtime_attachment_policies(struct vfs_namespace *ns,const struct vf
     vfs_path_put(&alias);assert(!vfs_mount_unmount(ns,&two));vfs_path_put(&two);
     assert(!storage_mounted_volume(id));vfs_path_put(&a);vfs_path_put(&b);
     puts("PASS independent attachment policy/statfs/atime with shared readonly backing and last-mount lifetime");
-}
-
-/* Boot cleanup must use the same inode/mount graph as ordinary processes.
- * In particular a RAM initial root works, paths deeper than PATH_MAX are
- * cleaned one component at a time, and symlinks/mounts never escape the tree. */
-static void runtime_boot_objects(struct vfs_namespace *ns,const struct vfs_path *root,struct tmpfs_super *fs)
-{
-    assert(!tmpfs_create(fs,"/dev",LINUX_S_IFDIR|0755,NULL,NULL));
-    assert(!tmpfs_create(fs,"/run",LINUX_S_IFDIR|0777,NULL,NULL));
-    struct vfs_path run={0},current={0},next={0},outside={0};
-    assert(!vfs_path_lookup(ns,root,root,"run",0,&run));vfs_path_get(&run,&current);
-    struct reliefos_permissions mode={0700,0,0};
-    for(unsigned i=0;i<220;++i) {
-        assert(!vfs_path_create_node(&current,"level-0123456789abcdef",LINUX_S_IFDIR,&mode,NULL,&next));
-        vfs_path_put(&current);current=next;next=(struct vfs_path){0};
-    }
-    assert(!vfs_path_new_file(&current,"stale",&mode,&next));vfs_path_put(&next);vfs_path_put(&current);
-    assert(!vfs_path_new_file(root,"boot-outside",&mode,&outside));uint32_t done=0;
-    assert(!vfs_path_write(&outside,0,"untouched",9,&done) && done==9);
-    assert(!vfs_path_create_node(&run,"escape",LINUX_S_IFLNK,&mode,"/boot-outside",&next));vfs_path_put(&next);vfs_path_put(&run);
-    assert(!userland_prepare_runtime(ns));
-    assert(vfs_path_lookup(ns,root,root,"run/level-0123456789abcdef",0,&next)==-ENOENT);
-    assert(vfs_path_lookup(ns,root,root,"run/escape",0,&next)==-ENOENT);
-    char bytes[10]={0};assert(!vfs_path_read(&outside,0,bytes,sizeof(bytes),&done) && done==9 && !memcmp(bytes,"untouched",9));
-    const struct {const char *path;uint32_t mode;} wanted[]={{"run",0755},{"run/lock",0755},{"dev/shm",01777}};
-    for(unsigned i=0;i<sizeof(wanted)/sizeof(wanted[0]);++i) {
-        struct reliefos_permissions observed;
-        assert(!vfs_path_lookup(ns,root,root,wanted[i].path,0,&next));
-        assert(!vfs_path_permissions(&next,&observed,false) && observed.mode==wanted[i].mode && !observed.uid && !observed.gid);
-        vfs_path_put(&next);
-    }
-    assert(!vfs_path_lookup(ns,root,root,"run",0,&run));
-    assert(!vfs_path_create_node(&run,"covered",LINUX_S_IFDIR,&mode,NULL,&next));
-    struct vfs_mount *cover=NULL;assert(!storage_create_vfs_mount(&g_volumes[0],NULL,&cover));
-    assert(!vfs_mount_attach(ns,cover,&next));vfs_mount_put(cover);vfs_path_put(&next);
-    assert(userland_prepare_runtime(ns)==-EXDEV); /* Same backend, different attachment. */
-    assert(!vfs_path_read(&outside,0,bytes,sizeof(bytes),&done) && done==9 && !memcmp(bytes,"untouched",9));
-    assert(!vfs_path_lookup(ns,root,root,"run/covered",0,&next));
-    assert(!vfs_mount_unmount(ns,&next));vfs_path_put(&next);vfs_path_put(&run);
-    uint64_t references=ns->root->references;bool completed=false;
-    for(int budget=0;budget<70;++budget) {
-        test_fail_heap_after=budget;int rc=userland_prepare_runtime(ns);test_fail_heap_after=-1;
-        assert(!rc || rc==-ENOMEM);completed|=!rc;assert(ns->root->references==references);
-    }
-    assert(completed && !userland_prepare_runtime(ns));vfs_path_put(&outside);
-    const char *cleanup[]={"run/lock","run","dev/shm","dev","boot-outside"};
-    for(unsigned i=0;i<sizeof(cleanup)/sizeof(cleanup[0]);++i) {
-        assert(!vfs_path_lookup(ns,root,root,cleanup[i],0,&next));
-        assert(!vfs_path_remove(ns,&next,i<4));vfs_path_put(&next);
-    }
-    puts("PASS boot runtime actual objects: RAM root, >5KiB depth, literal symlink removal, same-FS mount boundary, modes and OOM cleanup");
 }
 
 /** @brief Invoke a mount syscall with the production lookup retry scope.
@@ -3922,7 +3743,7 @@ static void devtmpfs_block_reread(const struct vfs_path *devices)
     memcpy(gpt[1],&entry,sizeof(entry));
     assert(!storage_disk_block_write(disk,-1,512,gpt,sizeof(gpt),&done) && done==sizeof(gpt));
     assert(!storage_disk_block_reread(disk));
-    assert(!devtmpfs_refresh());
+    assert(!devtmpfs_pending());
     assert(!vfs_path_lookup_child(devices,name+5,&node));
     struct linux_stat_abi stat;
     assert(!vfs_path_stat(&node,&stat) && stat.st_mode==(LINUX_S_IFBLK|0600));
@@ -3932,7 +3753,7 @@ static void devtmpfs_block_reread(const struct vfs_path *devices)
     /* A second reread must retire the stale node even while the disk remains. */
     memset(gpt,0,sizeof(gpt));
     assert(!storage_disk_block_write(disk,-1,512,gpt,sizeof(gpt),&done) && done==sizeof(gpt));
-    assert(!storage_disk_block_reread(disk) && !devtmpfs_refresh());
+    assert(!storage_disk_block_reread(disk) && !devtmpfs_pending());
     assert(vfs_path_lookup_child(devices,name+5,&node)==-ENOENT);
     assert(!unregister_block_device(&device) && !devtmpfs_refresh());
     free(media);
@@ -5493,7 +5314,6 @@ int main(int argc,char **argv)
     assert(!vfs_path_lookup_child(&root,"dynamic-codec",&dynamic_file));vfs_path_put(&dynamic_file);
     assert(!tmpfs_unlink(fs,"/dynamic-codec",false));g_volumes[0].fs_ops=audited;
     assert(root.mount->ops->lookup_generation(root.mount->context));
-    runtime_boot_objects(&ns,&root,fs);
     runtime_tmpfs_capacity();
     runtime_mount_objects(&ns,&root,fs);
     runtime_failed_teardown();

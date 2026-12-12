@@ -913,19 +913,16 @@ static uint32_t net_socket_connect_ip(struct net_socket *socket,
  * @note The legacy control ABI retains its explicit bounded timeout; Linux fd calls
  * use their connection path and are not governed by SO_RCVTIMEO/SO_SNDTIMEO.
  * Numeric addresses use the creation network. Legacy hostname lookup requires
- * the initial network, where the global resolver policy is maintained.
+ * the caller. This helper accepts IPv4 literals.
  */
 int net_socket_connect(struct reliefos_net_socket_connect *request,
                        uint32_t owner_pid)
 {
     struct net_socket *socket;
-    uint32_t remote_ips[RELIEFOS_NET_DNS_MAX_ADDRESSES];
-    uint32_t remote_count = 0;
     uint32_t timeout_ms;
     uint32_t host_len;
     uint32_t status = RELIEFOS_NET_STATUS_TCP_FAILED;
     uint32_t literal_ip = 0;
-    int literal = 0;
 
     if (!request) {
         return -1;
@@ -956,38 +953,23 @@ int net_socket_connect(struct reliefos_net_socket_connect *request,
         request->status = RELIEFOS_NET_STATUS_BAD_ARGUMENT;
         return 0;
     }
-    literal = net_parse_ipv4_literal(request->host, host_len, &literal_ip) == 0;
-    if (socket->net_ns && !literal) {
+    if (net_parse_ipv4_literal(request->host, host_len, &literal_ip)) {
         socket->error = LINUX_ENETUNREACH;
         request->status = RELIEFOS_NET_STATUS_NO_ADDRESS;
         return 0;
     }
     if (!socket->net_ns) {
-        uint32_t config_status = net_ensure_ipv4_config(timeout_ms, literal ? 0 : 1);
+        uint32_t config_status = net_ensure_ipv4_config(timeout_ms, 0);
         if (config_status != RELIEFOS_NET_STATUS_OK) {
             request->status = config_status;
             return 0;
         }
     }
-    if (literal) {
-        remote_ips[0] = literal_ip;
-        remote_count = 1;
-    } else if (net_http_resolve_hosts(request->host, host_len, timeout_ms,
-                                      remote_ips, &remote_count,
-                                      &status) < 0) {
-        request->status = status;
-        return 0;
-    }
-    for (uint32_t i = 0; i < remote_count; ++i) {
-        status = net_socket_connect_ip(socket, remote_ips[i],
-                                       (uint16_t)request->port, timeout_ms, false);
-        if (status == RELIEFOS_NET_STATUS_OK) {
-            request->status = status;
-            request->remote_ip = socket->remote_ip;
-            request->local_ip = socket->local_ip;
-            request->local_port = socket->local_port;
-            return 0;
-        }
+    status = net_socket_connect_ip(socket, literal_ip, (uint16_t)request->port, timeout_ms, false);
+    if (status == RELIEFOS_NET_STATUS_OK) {
+        request->remote_ip = socket->remote_ip;
+        request->local_ip = socket->local_ip;
+        request->local_port = socket->local_port;
     }
     request->status = status;
     return 0;

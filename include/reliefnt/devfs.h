@@ -49,6 +49,7 @@ static inline void devtmpfs_notify(void)
 bool devtmpfs_pending(void);
 /** @brief Reconcile coalesced device changes. Execution ownership required.
  * @return Zero or negative errno, retaining pending work on failure.
+ * Standalone block fixtures may omit devtmpfs entirely.
  */
-int devtmpfs_refresh(void);
+int devtmpfs_refresh(void) __attribute__((weak));
 #endif

@@ -19,15 +19,6 @@
 
 struct ide_device_info;
 
-/** @brief Snapshot registered disk identities without retaining provider pointers.
- * @param disks Caller array, nullable at zero capacity. @param capacity Entry count.
- * @param out_count Required full matching count. @param installable Exclude RAM media.
- * @return Zero or validation/execution/inventory errno; execution ownership
- * required, no native I/O or code ownership escapes the scalar snapshot.
- */
-int storage_inventory_snapshot(struct reliefos_install_disk *disks,uint32_t capacity,
-                                  uint32_t *out_count,bool installable);
-
 /** @brief Initialize an exclusive empty whole-device filesystem through its provider.
  * @param volume Zeroed instance with requested volume_id/mount_flags, required.
  * @param disk Inventory identity. @param name Required explicit registered type.
@@ -53,17 +44,7 @@ void storage_boot_reset(void);
  */
 bool storage_async_can_yield(void);
 const char *storage_transport_name(uint8_t transport);
-int gpt_find_esp(void);
-/** @brief Parse the borrowed Linux root argument before BSP disk discovery. */
-void storage_boot_root_configure(const char *cmdline);
-/** @brief Return whether automatic first-disk mounting must be deferred. */
-bool storage_boot_root_requested(void);
-/** @brief Resolve the requested UUID to a unique disk after discovery/sorting. */
-int storage_boot_root_select(void);
-/** @brief Enable/disable GUID filtering only around the explicit boot mount. */
-void storage_boot_root_filter_enable(bool enabled);
-/** @brief Accept a GPT root candidate under the current scoped boot filter. */
-bool storage_boot_root_accept_guid(const uint8_t guid[16]);
+int storage_boot_root_select(const char *cmdline, uint32_t *disk, int32_t *partition);
 int storage_devlink_next(uint64_t *cursor, char uuid[37], char target[48]);
 int storage_devlink_target(const char *path, char target[48]);
 /**
@@ -79,9 +60,6 @@ int install_clear_sectors(struct install_disk_state *disk, uint64_t lba,
                           uint64_t sector_count);
 int install_read_sectors(struct install_disk_state *disk, uint64_t lba,
                          uint32_t sector_count, void *buffer);
-int install_write_gpt(struct install_disk_state *disk, uint64_t sector_count,
-                      uint64_t *out_esp_lba, uint64_t *out_esp_sectors,
-                      uint64_t *out_root_lba, uint64_t *out_root_sectors);
 /**
  * @brief Write a raw installer extent in bounded native transport batches.
  * @param disk Required present inventory record, stable for the complete transaction.
@@ -126,14 +104,6 @@ int storage_dir_index_lookup(uint32_t directory_cluster, const char *name,
  */
 int storage_flush_volume(const struct storage_volume *volume);
 int storage_guid_valid(const uint8_t guid[16]);
-/**
- * @brief Identify the reserved FAT-family permissions sidecar using ASCII case folding.
- * @param name Readable terminated basename, nullable.
- * @return One for LEONACL.SYS regardless of ASCII case, zero otherwise.
- * @par Context
- * Caller supplies stable kernel buffers; no user-pointer access, locks, allocation or ownership transfer.
- */
-int storage_is_acl_metadata_name(const char *name);
 /**
  * @brief Compare two exact byte extents lexicographically.
  * @param a Readable kernel extent of len bytes.
@@ -301,9 +271,6 @@ void storage_copy_text(char *dst, uint32_t cap, const char *src);
  */
 void storage_dir_index_store(uint32_t directory_cluster, const char *name,
                              const struct storage_node *node);
-void storage_make_guid(uint8_t guid[16], uint64_t tag,
-                       const struct install_disk_state *disk,
-                       uint64_t sector_count);
 void storage_partition_guid_text(const uint8_t guid[16], char uuid[37]);
 /**
  * @brief Restore a previously borrowed native volume selection.

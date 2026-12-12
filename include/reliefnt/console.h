@@ -110,18 +110,9 @@ void console_enable_framebuffer(void);
  */
 void console_disable_framebuffer(void);
 /**
- * @brief Hide boot logos and restore the full text area before userland starts.
- * Called once by the BSP after kernel initialization, with interrupts disabled.
- */
-void console_boot_complete(void);
-/**
  * @brief Route console output to the legacy VGA text buffer.
  */
 void console_enable_vga_fallback(void);
-/**
- * @brief Select the UI color theme used by the framebuffer console.
- */
-void console_set_ui_theme(uint32_t theme);
 /**
  * @brief Write a string to the serial backend (or the early COM1 fallback).
  */

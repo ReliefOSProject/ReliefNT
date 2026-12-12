@@ -8,10 +8,7 @@
 #include <reliefnt/inventory.h>
 #include <linux/errno.h>
 
-/* Initial attachments are explicit boot roles in the same actual namespace:
- * root, generated providers, the boot ESP, numbered optical media and shm.
- * Filesystem instances never supply a target pathname. Registered provider
- * factories acquire code ownership before constructing an attachment. */
+/* Registered providers acquire code ownership before constructing an attachment. */
 static int storage_initial_volume(void *context,struct vfs_mount **out)
 {return storage_create_vfs_mount(context,NULL,out);}
 /** @brief Apply Linux's default access policy to the initial root attachment.
@@ -21,7 +18,7 @@ static int storage_initial_volume(void *context,struct vfs_mount **out)
  * Exclusive boot execution is required. Read selectors from the raw volume
  * before mount construction consumes STRICTATIME. Match ordinary mount's
  * relatime default and explicit noatime/strictatime priority without changing
- * shared backend state or the policy of boot ESP, optical, or shm attachments.
+ * shared backend state or the policy of other attachments.
  * No graph/module lock spans construction; failure retires the temporary mount.
  */
 static int storage_initial_root(void *context,struct vfs_mount **out)
@@ -66,42 +63,20 @@ static int storage_initial_shm(void *context,struct vfs_mount **out)
     return storage_new_tmpfs_mount("tmpfs",MS_NOSUID|MS_NODEV,"size=0,nr_inodes=0,mode=1777",0,0,out);
 }
 
-/** @brief Assemble the one initial shared namespace before kernel path users.
- * @param mount_boot_esp Attach the legacy ESP at /boot. The direct systemd
- * root must be free to attach its own ESP and any per-instance bind mount.
- * @return Zero after root/providers/boot attachments and explicit fresh shm
- * are all published, or negative errno after complete assembly rollback. A
- * failed constructor/attachment never publishes a partial system namespace.
- * The shared writable devtmpfs backing survives rollback and later public
- * unmounts; the sticky shm attachment has its own temporary lifetime.
- * The caller owns exclusive boot execution; no graph/module lock spans I/O.
- * Reserved ESP identity and ready optical instances define initial roles.
- * Skip optical attachments when their mountpoint parent is absent; the
- * discovered instance remains available for an explicit mount. No stored
- * mount-path label participates in selection or routing.
+/** @brief Publish the initial root and virtual system filesystems.
+ * @return Zero or negative errno with no partial namespace on failure.
+ * The caller owns exclusive boot execution and no VFS locks span provider I/O.
  */
-int storage_namespace_bootstrap(bool mount_boot_esp)
+int storage_namespace_bootstrap(void)
 {
     if(vfs_system_namespace())return -EBUSY;
     if(!g_volumes[0].ready)return -ENODEV;
-    struct vfs_boot_mount mounts[STORAGE_MAX_VOLUMES+3]={
+    struct vfs_boot_mount mounts[]={
         {.target="/dev",.create=storage_initial_devtmpfs},
         {.target="/proc",.create=storage_initial_procfs},
-        {.target="/sys",.create=storage_initial_sysfs}
+        {.target="/sys",.create=storage_initial_sysfs},
+        {.target="/dev/shm",.create=storage_initial_shm},
     };
-    size_t count=3;uint32_t optical_count=0;
-    char optical_targets[STORAGE_MAX_VOLUMES][32];
-    if(mount_boot_esp && g_volumes[STORAGE_VOLUME_BOOT].ready)
-        mounts[count++]=(struct vfs_boot_mount){.target="/boot",.create=storage_initial_volume,
-            .context=&g_volumes[STORAGE_VOLUME_BOOT]};
-    for(uint32_t i=STORAGE_VOLUME_DYNAMIC_FIRST;i<STORAGE_MAX_VOLUMES;++i) {
-        if(!g_volumes[i].ready || g_volumes[i].filesystem!=STORAGE_FILESYSTEM_ISO9660)continue;
-        storage_format_u32(optical_targets[optical_count],sizeof(optical_targets[0]),"/media/cdrom",optical_count,-1);
-        mounts[count++]=(struct vfs_boot_mount){.target=optical_targets[optical_count],
-            .create=storage_initial_volume,.context=&g_volumes[i],
-            .create_directory=true,.skip_missing_target=true};
-        ++optical_count;
-    }
-    mounts[count++]=(struct vfs_boot_mount){.target="/dev/shm",.create=storage_initial_shm};
-    return vfs_system_bootstrap(storage_initial_root,&g_volumes[0],mounts,count);
+    return vfs_system_bootstrap(storage_initial_root,&g_volumes[0],mounts,
+                                sizeof(mounts) / sizeof(mounts[0]));
 }

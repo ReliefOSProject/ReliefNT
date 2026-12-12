@@ -13,7 +13,7 @@ class ProcfsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="reliefos-procfs-") as directory:
             executable = str(Path(directory) / "procfs")
             for fixture in ("procfs_directories_test", "procfs_views_test", "procfs_network_test"):
-                network_sources = ["fs/proc/network.c"] if fixture == "procfs_network_test" else []
+                network_sources = ["fs/proc/network.c", "net/socket/packet.c"] if fixture == "procfs_network_test" else []
                 subprocess.run(["cc", "-std=c11", "-O1", "-g", "-fsanitize=address,undefined",
                                 "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
                                 "-Iinclude", "-Iinclude/uapi",

@@ -477,11 +477,9 @@ static bool syscall_execute_locked(struct task *calling_task, struct trap_frame 
         ((uint32_t)frame->rsi == LINUX_F_SETLK || (uint32_t)frame->rsi == LINUX_F_OFD_SETLK) &&
         result == -RELIEFOS_EAGAIN)
         eagain_from_nonblocking = 1;
-    /* Inactive VT presentation must return to the compositor, allowing its
-     * loop to observe the switch and request a complete repaint on return. */
+    /* A framebuffer mode change can reject an active display transition. */
     if (number == LINUX_SYS_IOCTL && result == -RELIEFOS_EAGAIN &&
-        ((uint32_t)frame->rsi == RELIEFOS_FBIOBLIT ||
-         (uint32_t)frame->rsi == FBIOPUT_VSCREENINFO))
+        (uint32_t)frame->rsi == FBIOPUT_VSCREENINFO)
         eagain_from_nonblocking = 1;
     /* LOCK_NB conflicts are final even on blocking, readonly descriptions.
      * EWOULDBLOCK aliases EAGAIN; retrying it here deadlocks session readers

@@ -168,8 +168,7 @@ void task_lookup_scope_begin(struct task *task,const struct trap_frame *frame)
     if ((frame->rax==LINUX_SYS_READV || frame->rax==LINUX_SYS_PREADV ||
          frame->rax==LINUX_SYS_PREADV2) && task->syscall_file &&
         task->syscall_file->character_file && task->syscall_file->drm_file) scoped=true;
-    if(frame->rax==LINUX_SYS_IOCTL && ((uint32_t)frame->rsi==RELIEFOS_FBIOBLIT ||
-       (uint32_t)frame->rsi==FBIOGETCMAP || (uint32_t)frame->rsi==FBIOPUTCMAP ||
+    if(frame->rax==LINUX_SYS_IOCTL && ((uint32_t)frame->rsi==FBIOGETCMAP || (uint32_t)frame->rsi==FBIOPUTCMAP ||
        (uint32_t)frame->rsi==BLKGETSIZE || (uint32_t)frame->rsi==BLKGETSIZE64))scoped=true;
     if(frame->rax==LINUX_SYS_IOCTL && task->syscall_file &&
        task->syscall_file->character_file &&

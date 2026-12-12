@@ -308,7 +308,6 @@ int sysfs_readdir(const char *p,uint64_t *o,struct reliefos_dir_entry *e) { (voi
 #endif
 struct task_vma *sched_task_vma_at(struct task *t,uint32_t i) { return i<SCHED_TASK_VMA_MAX? &sched_task_mm(t)->vmas[i]:NULL; }
 int pty_get_foreground_pgid(uint32_t p,uint32_t *g) { (void)p;*g=0;return -2; }
-int driver_manager_list(struct reliefos_driver_list *query) { query->count = 0; return 0; }
 static char argument_pages[8192];
 bool address_space_user_page_readable(const struct address_space *a,uint64_t v) { (void)a;return v>=0x400000 && v<0x402000; }
 uint64_t address_space_user_page_phys(const struct address_space *a,uint64_t v) { (void)a;return (v&~4095ULL)-0x400000+0x1000; }
