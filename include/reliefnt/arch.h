@@ -29,6 +29,15 @@ void arch_userland_init(void *kernel_stack_top);
 void arch_ap_init(uint32_t cpu_index, void *kernel_stack_top);
 void arch_set_user_fs(uint64_t base);
 uint64_t arch_get_user_fs(void);
+struct task;
+/** @brief Save the executing user's GS selector and base unless edited while stopped.
+ * @param task Current CPU's live user context, with interrupts disabled.
+ */
+void arch_capture_user_gs(struct task *task);
+/** @brief Load a reserved task's GS state without touching syscall scratch MSRs.
+ * @param task Task selected on this CPU with interrupts disabled.
+ */
+void arch_restore_user_gs(struct task *task);
 /**
  * @brief Enable x87/SSE and the supported AVX XSAVE subset, then capture the
  * default FPU state used for new tasks.

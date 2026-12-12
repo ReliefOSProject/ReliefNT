@@ -326,7 +326,8 @@ static int write_user_u64(const struct address_space *as, uint64_t vaddr, uint64
  * @return Zero or negative stack budget/mapping errno. Native ELF starts with
  * no loader finalizer in RDX.
  * UID/GID auxv entries use the image's user namespace and overflow identity.
- * Secure-exec decisions retain the stored global identities.
+ * Secure-exec decisions retain the stored global identities. The shared MM
+ * retains the initial stack extent and entry SP for its procfs views.
  */
 static int prepare_user_exec_stack(struct task *task, const char *execfn, uint64_t vdso_ehdr)
 {
@@ -480,6 +481,9 @@ static int prepare_user_exec_stack(struct task *task, const char *execfn, uint64
     mm->env_start=task->exec_envc?strings_base+(uint64_t)(task->exec_envp[0]-task->exec_data):mm->arg_end;
     mm->env_end=task->exec_envc?strings_base+(uint64_t)(task->exec_envp[task->exec_envc-1]-task->exec_data)+
         __builtin_strlen(task->exec_envp[task->exec_envc-1])+1:mm->env_start;
+    mm->initial_stack_top = task->stack_top;
+    mm->initial_stack_low = task->stack_low;
+    mm->initial_stack_pointer = argc_base;
     task->frame.rsp = argc_base;
     task->frame.rdi = argc;
     task->frame.rsi = argv_base;
@@ -857,8 +861,8 @@ static struct task *wait_for_runnable_task(uint64_t *execution_flags)
  * @param frame Current user frame, or NULL on AP entry or a selection retry.
  * @param timer True only for an acknowledged user timer-return entry.
  * Caller has interrupts disabled and must not hold the execution transaction.
- * Saves a live frame's FPU image before releasing its CPU reservation; retries
- * without a live frame only consume saved images, never overwrite them.
+ * Saves a live frame's FPU and GS before releasing its CPU reservation; retries
+ * without a live frame only consume saved state, never overwrite it.
  * @return A CPU-reserved task ready for user entry, or NULL for an invalid frame.
  */
 static struct task *userland_schedule_entry(struct trap_frame *frame, bool timer)
@@ -904,6 +908,8 @@ retry:
 #endif
                 sched_try_resume_current_user_frame(frame)) {
                 arch_set_user_fs(current->fs_base);
+                if (current->gs_restore_pending)
+                    arch_restore_user_gs(current);
                 kernel_execution_unlock_irqrestore(execution_flags);
                 return current;
             }
@@ -913,6 +919,8 @@ retry:
              * live frame and must preserve the selected task's saved image. */
             if (!live_fpu_saved && current->state != TASK_EXITED)
                 arch_fpu_save(sched_task_fpu_state(current));
+            if (current->state != TASK_EXITED)
+                arch_capture_user_gs(current);
             if (current->state != TASK_EXITED && !sched_capture_current_user_frame(frame)) {
                 console_error("[reliefnt] rejected scheduler frame pid=%u rip=0x%llx cs=0x%llx\n",
                                current->pid,
@@ -1008,6 +1016,7 @@ retry:
          * user instruction can run between the park and the continuation. */
         paging_load_cr3_if_changed(sched_task_cr3(next));
         arch_fpu_restore(sched_task_fpu_state(next));
+        arch_restore_user_gs(next);
         bool complete = syscall_resume_parked(next);
         if (complete && next->state == TASK_RUNNING &&
             kernel_signal_deliver_pending_outer(next, &next->frame) == SWAP_STORAGE_CONTENDED)
@@ -1031,6 +1040,7 @@ retry:
         goto retry;
     }
     arch_set_user_fs(next->fs_base);
+    arch_restore_user_gs(next);
     /* Even the original task may have run elsewhere while this CPU idled.
      * Only its saved image is authoritative after ownership was released. */
     arch_fpu_restore(sched_task_fpu_state(next));

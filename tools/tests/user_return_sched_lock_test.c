@@ -33,6 +33,17 @@ void *kernel_malloc(size_t size) { return malloc(size); }
 void kernel_free(void *memory) { free(memory); }
 int kernel_signal_fatal_pending(const struct task *current)
 { (void)current; return 0; }
+/** @copydoc pid_namespace_put */
+void pid_namespace_put(struct pid_namespace *ns) { assert(!ns); }
+
+/** @copydoc kernel_signal_enqueue */
+int kernel_signal_enqueue(struct task *current, bool process, int signal_number,
+                          const struct linux_siginfo *info)
+{
+    (void)current; (void)process; (void)signal_number; (void)info;
+    abort(); /* This fixture does not reach CPU-time limits. */
+}
+
 void console_log(enum console_log_level level, const char *format, ...)
 { (void)level; (void)format; }
 

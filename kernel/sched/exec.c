@@ -130,7 +130,8 @@ int sched_set_task_exec_params(uint32_t pid, uint32_t argc, char *const argv[],
  * sibling is retiring. Retains the filesystem state shared via CLONE_FS.
  * During de-threading, the child subreaper setting follows the process
  * identity; the retired leader's PID charge does not. Called without
- * scheduler_lock; takes it for signals and the leader handover.
+ * scheduler_lock; takes it for signals and the leader handover. Success
+ * resets the saved FS/GS bases and GS selector before the new image can run.
  */
 int sched_prepare_exec_current(struct task *task)
 {
@@ -230,6 +231,9 @@ int sched_prepare_exec_current(struct task *task)
         if (!--old->references) kernel_free(old);
     }
     task->fs_base = 0;
+    task->gs_base = 0;
+    task->gs_selector = 0;
+    task->gs_restore_pending = true;
     return 0;
 }
 

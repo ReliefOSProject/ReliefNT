@@ -45,6 +45,36 @@ static void *thread_probe(void *unused)
     return NULL;
 }
 
+/** @brief Match a live main-thread address to maps and glibc's stack attributes. */
+static void initial_stack_probe(void)
+{
+    char line[8192];
+    const uintptr_t address = (uintptr_t)line;
+    FILE *maps = fopen("/proc/self/maps", "r");
+    assert(maps);
+    int found = 0;
+    while (fgets(line, sizeof(line), maps)) {
+        unsigned long long start, end;
+        char perms[5];
+        if (sscanf(line, "%llx-%llx %4s", &start, &end, perms) == 3 &&
+            start <= address && address < end) {
+            assert(!strcmp(perms, "rw-p") && strstr(line, " [stack]\n"));
+            found = 1;
+            break;
+        }
+    }
+    assert(!ferror(maps) && !fclose(maps));
+    assert(found);
+
+    pthread_attr_t attrs;
+    void *base;
+    size_t size;
+    assert(!pthread_getattr_np(pthread_self(), &attrs));
+    assert(!pthread_attr_getstack(&attrs, &base, &size));
+    assert((uintptr_t)base <= address && address - (uintptr_t)base < size);
+    assert(!pthread_attr_destroy(&attrs));
+}
+
 int main(void)
 {
     static char text[65536];
@@ -85,6 +115,7 @@ int main(void)
         close(fd);
     }
     assert(contents("/proc/self/maps", text, sizeof(text)) && strstr(text, "r-xp"));
+    initial_stack_probe();
     assert(contents("/proc/self/smaps_rollup", text, sizeof(text)) && strstr(text, "Rss:"));
     assert(contents("/proc/net/dev", text, sizeof(text)) && strstr(text, "lo:"));
     uint64_t auxv[128];
@@ -123,6 +154,6 @@ int main(void)
     pthread_t thread;
     assert(!pthread_create(&thread, NULL, thread_probe, NULL));
     assert(!pthread_join(thread, NULL));
-    puts("PASS native proc ABI probe: nodes, seek, maps, auxv, descriptors and thread-self");
+    puts("PASS native proc ABI probe: nodes, seek, maps, main stack, auxv, descriptors and thread-self");
     return 0;
 }

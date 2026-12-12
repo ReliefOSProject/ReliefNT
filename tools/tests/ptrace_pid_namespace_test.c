@@ -131,6 +131,8 @@ static void check_ptrace(struct task *tracer)
     tracee->frame.rsp = USER_STACK_TOP - 16;
     tracee->frame.rflags = 0x202;
     tracee->frame.rax = 41;
+    tracee->gs_base = RELIEFNT_USER_BASE;
+    tracee->gs_selector = RELIEFNT_USER_DS;
 
     const uint64_t options = LINUX_PTRACE_O_TRACESYSGOOD | LINUX_PTRACE_O_TRACEEXEC;
     assert(!syscall_ptrace(tracer, LINUX_PTRACE_SEIZE, tracee->pid, 0, options));
@@ -145,11 +147,17 @@ static void check_ptrace(struct task *tracer)
     assert(!syscall_ptrace(tracer, LINUX_PTRACE_GETREGS, tracee->pid, 0,
                            (uint64_t)(uintptr_t)&regs));
     assert(regs.rax == 41 && regs.rip == tracee->frame.rip);
+    assert(regs.gs_base == RELIEFNT_USER_BASE && regs.gs == RELIEFNT_USER_DS);
+    assert(syscall_ptrace(tracer, LINUX_PTRACE_POKEUSER, tracee->pid,
+                          __builtin_offsetof(struct test_user_regs, gs_base),
+                          UINT64_MAX) == -LINUX_EIO);
     regs.rax = 73;
     regs.rip += 8;
+    regs.gs_base += 0x1000;
     assert(!syscall_ptrace(tracer, LINUX_PTRACE_SETREGS, tracee->pid, 0,
                            (uint64_t)(uintptr_t)&regs));
     assert(tracee->frame.rax == 73 && tracee->frame.rip == regs.rip);
+    assert(tracee->gs_base == regs.gs_base && tracee->gs_restore_pending);
     uint64_t peek_word = 0;
     assert(!syscall_ptrace(tracer, LINUX_PTRACE_PEEKUSER, tracee->pid,
                            __builtin_offsetof(struct test_user_regs, rax),

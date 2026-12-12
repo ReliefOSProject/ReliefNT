@@ -283,6 +283,7 @@ struct task_process_state {
     uint64_t stack_top;
     uint64_t stack_low;
     uint64_t fs_base;
+    uint64_t gs_base;
     uint64_t clear_child_tid;
     uint64_t wake_tick;
     uint64_t poll_deadline_ticks;
@@ -297,6 +298,9 @@ struct task_process_state {
      * discovered CPUs for compatibility with older task initializers. */
     uint64_t affinity_mask;
     uint32_t mlockall_flags;
+    uint16_t gs_selector;
+    /* Exec or ptrace set saved state that must not be overwritten by a capture. */
+    bool gs_restore_pending;
 };
 
 struct task_address_space_state {
@@ -310,8 +314,10 @@ struct task_address_space_state {
     uint64_t program_break;
     uint64_t program_data_size;
     uint32_t references;
+    /* Virtual bounds of the implicit exec stack, shared by CLONE_VM. */
     uint64_t initial_stack_top;
     uint64_t initial_stack_low;
+    uint64_t initial_stack_pointer; /* Entry SP, unchanged by stack growth or clone. */
     uint64_t arg_start, arg_end, env_start, env_end;
     /* Zero-initialized new/exec address spaces are dumpable by default. */
     bool nondumpable;
@@ -720,6 +726,7 @@ struct task {
             uint64_t stack_top;
             uint64_t stack_low;
             uint64_t fs_base;
+            uint64_t gs_base;
             uint64_t clear_child_tid;
             uint64_t wake_tick;
             uint64_t poll_deadline_ticks;
@@ -732,6 +739,8 @@ struct task {
             int32_t priority;
             uint64_t affinity_mask;
             uint32_t mlockall_flags;
+            uint16_t gs_selector;
+            bool gs_restore_pending;
         };
     };
     union {

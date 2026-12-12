@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "../internal.h"
+#include <reliefnt/user_namespace.h>
 
 /** @brief Refresh diagnostic directory names from authoritative task objects.
  * @param ns Borrowed shared namespace under execution ownership.
@@ -28,7 +29,8 @@ static void directory_display_names(struct vfs_namespace *ns,struct task *task)
  * @return Raw Linux getcwd length including NUL, zero for directory changes,
  * or negative errno. Resolution/search may yield EAGAIN; no graph/scheduler
  * lock spans I/O. An error never replaces root/cwd. chroot preserves cwd.
- * CHROOT requires CAP_SYS_CHROOT in the initial user namespace.
+ * CHROOT requires CAP_SYS_CHROOT in the calling task's user namespace in
+ * addition to permission to search the directory.
  */
 int64_t syscall_directory(struct vfs_namespace *ns,struct task *task,uint64_t number,
                             uint64_t a0,uint64_t a1)
@@ -56,7 +58,7 @@ int64_t syscall_directory(struct vfs_namespace *ns,struct task *task,uint64_t nu
     if(rc)return rc;
     if(vfs_path_node(&found.path)->type!=RELIEFOS_FS_TYPE_DIR)rc=-RELIEFOS_ENOTDIR;
     if(!rc)rc=fs_permissions_check_path(task,&found.path,FS_ACCESS_EXEC,false);
-    if(!rc && number==LINUX_SYS_CHROOT && !(task_initial_capabilities(task)&(1ULL<<CAP_SYS_CHROOT)))
+    if(!rc && number==LINUX_SYS_CHROOT && !task_ns_capable(task,task->user_ns,CAP_SYS_CHROOT))
         rc=-RELIEFOS_EPERM;
     if(!rc) {
         struct vfs_path *target=number==LINUX_SYS_CHROOT ? &paths->root : &paths->cwd;

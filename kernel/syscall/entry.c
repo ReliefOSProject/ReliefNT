@@ -327,6 +327,7 @@ out:
  * @param frame Active or scheduler-owned frame at the post-syscall IP.
  * @return True when its result/context is ready, false when it must park or
  * retire. Preserves OFDs and operand snapshots only for kernel-owned waits.
+ * Clone and traced stops capture live GS before it is inherited or exposed.
  */
 static bool syscall_execute_locked(struct task *calling_task, struct trap_frame *frame)
 {
@@ -335,6 +336,9 @@ static bool syscall_execute_locked(struct task *calling_task, struct trap_frame 
     int restored_signal_frame = 0;
     int eagain_from_nonblocking = 0;
     bool trace = syscall_trace_task(calling_task);
+    if (calling_task && (calling_task->ptrace_syscall || number == LINUX_SYS_CLONE ||
+        number == LINUX_SYS_CLONE3 || number == LINUX_SYS_FORK || number == LINUX_SYS_VFORK))
+        arch_capture_user_gs(calling_task);
     if (ptrace_syscall_enter(calling_task, frame)) return false;
     if (trace) console_info("[syscall-trace] pid=%u nr=%llu args=%llx,%llx,%llx,%llx,%llx,%llx\n",
         calling_task->pid, (unsigned long long)number,
@@ -578,7 +582,7 @@ static bool syscall_execute_locked(struct task *calling_task, struct trap_frame 
 
 #ifdef CONFIG_SECCOMP_FILTER
 /** @brief Continue a parked invocation using only its kernel-owned frame.
- * @param task Scheduler-selected caller; its live MM and FPU are loaded and
+ * @param task Scheduler-selected caller; its live MM, GS and FPU are loaded and
  * the outer execution writer is held. A nonzero restart marker identifies the
  * continuation, not a fresh user frame or an interrupted call in a handler.
  * @return True for a completed frame, false for another wait or terminal exit.
@@ -601,6 +605,7 @@ bool syscall_resume_parked(struct task *task)
  * @param frame Validated user entry frame, updated with the result or wait state.
  * @return A task for direct user return, or NULL for scheduling or signal delivery.
  * @note Device/protocol maintenance remains deferred to scheduler service stacks.
+ * A direct return also applies any pending exec reset of GS.
  */
 struct task *syscall_dispatch_frame(struct trap_frame *frame)
 {
@@ -643,6 +648,8 @@ struct task *syscall_dispatch_frame(struct trap_frame *frame)
     if (sched_try_resume_current_user_frame(frame)) {
         resume = sched_current_task();
         arch_set_user_fs(resume->fs_base);
+        if (resume->gs_restore_pending)
+            arch_restore_user_gs(resume);
     }
 unlock:
     kernel_execution_unlock_irqrestore(lock_flags);

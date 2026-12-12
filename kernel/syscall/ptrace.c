@@ -52,15 +52,21 @@ void x86_user_regs_export(const struct task *task, struct linux_user_regs *regs)
         .rdx=frame->rdx, .rsi=frame->rsi, .rdi=frame->rdi,
         .orig_rax=task->ptrace_orig_rax, .rip=frame->rip, .cs=frame->cs,
         .eflags=frame->rflags, .rsp=frame->rsp, .ss=frame->ss,
-        .fs_base=task->fs_base,
+        .fs_base=task->fs_base, .gs_base=task->gs_base, .gs=task->gs_selector,
     };
 }
 
+/** @brief Store register changes for application when the stopped task resumes.
+ * @param task Stopped tracee under execution ownership.
+ * @param regs Validated kernel copy of the tracer's register set.
+ * @return Zero or -EIO; invalid addresses leave the tracee unchanged.
+ */
 static int ptrace_regs_write(struct task *task, const struct linux_user_regs *regs)
 {
     if (regs->rip < RELIEFNT_USER_BASE || regs->rip >= RELIEFNT_USER_TOP ||
         regs->rsp < RELIEFNT_USER_BASE || regs->rsp >= RELIEFNT_USER_TOP ||
-        regs->fs_base >= RELIEFNT_USER_TOP) return -LINUX_EIO;
+        regs->fs_base >= RELIEFNT_USER_TOP || regs->gs_base >= RELIEFNT_USER_TLS_LIMIT)
+        return -LINUX_EIO;
     struct trap_frame *frame = &task->frame;
     frame->r15=regs->r15; frame->r14=regs->r14; frame->r13=regs->r13;
     frame->r12=regs->r12; frame->rbp=regs->rbp; frame->rbx=regs->rbx;
@@ -72,6 +78,10 @@ static int ptrace_regs_write(struct task *task, const struct linux_user_regs *re
     /* Linux's x86 ptrace path sanitizes privileged RFLAGS bits on copyout. */
     frame->rflags=(regs->eflags & 0x0000000000254dd5ULL) | 0x202ULL;
     task->fs_base=regs->fs_base;
+    if (task->gs_base != regs->gs_base) {
+        task->gs_base = regs->gs_base;
+        task->gs_restore_pending = true;
+    }
     return 0;
 }
 
@@ -432,7 +442,8 @@ static bool ptrace_user_word_writable(uint64_t offset)
         offset == __builtin_offsetof(struct linux_user_regs, rip) ||
         offset == __builtin_offsetof(struct linux_user_regs, eflags) ||
         offset == __builtin_offsetof(struct linux_user_regs, rsp) ||
-        offset == __builtin_offsetof(struct linux_user_regs, fs_base);
+        offset == __builtin_offsetof(struct linux_user_regs, fs_base) ||
+        offset == __builtin_offsetof(struct linux_user_regs, gs_base);
 }
 
 /** @brief Check one enabled DR7 slot against the requested address and type.

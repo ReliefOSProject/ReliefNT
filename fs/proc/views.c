@@ -202,29 +202,47 @@ struct memory_totals {
     uint64_t size, rss, shared, text, data, stack, locked, pss, referenced, private_clean,
         private_dirty, shared_clean, shared_dirty, anonymous;
 };
-/** @brief Count virtual layout bytes without faulting or populating pages.
+/** @brief Count virtual layout bytes without walking or populating page tables.
  * @param t Live task. @param out Required zeroed output.
+ * Explicit VMAs are disjoint, but may cover part of the implicit stack.
  */
 static void virtual_totals(struct task *t, struct memory_totals *out)
 {
     struct task_address_space_state *mm = sched_task_mm(t);
+    uint64_t low = mm->initial_stack_low, top = mm->initial_stack_top;
+    out->stack = low && low < top ? top - low : 0;
+    uint64_t implicit = out->stack;
     for (uint32_t i = 0; i < SCHED_TASK_VMA_MAX + mm->vma_extra_count; ++i) {
-        struct task_vma *v = sched_task_vma_at(t, i);
-        if (!v || !v->used)
+        const struct task_vma *v = sched_task_vma_at(t, i);
+        if (!v || !v->used || v->start >= v->end)
             continue;
-        uint64_t bytes = v->end - v->start;
+        uint64_t bytes = v->end - v->start, stack = 0;
+        if (out->stack) {
+            uint64_t start = v->start > low ? v->start : low;
+            uint64_t end = v->end < top ? v->end : top;
+            if (start < end)
+                stack = end - start;
+        }
+        implicit -= stack;
         out->size += bytes;
         if (v->prot & TASK_VMA_PROT_EXEC)
             out->text += bytes;
-        bool stack = v->start < t->stack_top && v->end > t->stack_low;
-        if (stack)
-            out->stack += bytes;
-        else if ((v->prot & TASK_VMA_PROT_WRITE) && !(v->flags & TASK_VMA_FLAG_SHARED))
-            out->data += bytes;
+        if ((v->prot & TASK_VMA_PROT_WRITE) && !(v->flags & TASK_VMA_FLAG_SHARED))
+            out->data += bytes - stack;
         if (v->flags & TASK_VMA_FLAG_LOCKED)
             out->locked += bytes;
     }
-    out->rss = address_space_user_resident_kib(&mm->as) * 1024;
+    out->size += implicit;
+}
+
+/** @brief Count mapped virtual bytes from the same MM layout as status/statm.
+ * @param t Live task under execution ownership. @return Byte count.
+ */
+uint64_t proc_task_virtual_bytes(struct task *t)
+{
+    struct memory_totals m = {0};
+    virtual_totals(t, &m);
+    return m.size;
 }
 /** @brief Render status with IDs mapped through the current viewer namespace.
  * @param t Borrowed live task with kernel-global credentials.
@@ -300,7 +318,7 @@ static void status(struct task *t, struct text_stream *s,
     struct memory_totals m = {0};
     virtual_totals(t, &m);
     field(s, "VmSize:\t", m.size / 1024, " kB\n");
-    field(s, "VmRSS:\t", m.rss / 1024, " kB\n");
+    field(s, "VmRSS:\t", address_space_user_resident_kib(sched_task_as(t)), " kB\n");
     field(s, "VmData:\t", m.data / 1024, " kB\n");
     field(s, "VmStk:\t", m.stack / 1024, " kB\n");
     field(s, "VmExe:\t", m.text / 1024, " kB\n");
@@ -534,7 +552,7 @@ static void map_name(struct text_stream *s, uint64_t line_start, const char *nam
     escaped(s, name, SIZE_MAX, false);
 }
 
-/** @brief Render maps header from owned backing, preserving deleted object names.
+/** @brief Render maps headers from owned backing and the shared exec entry SP.
  * @param t Target. @param v VMA. @param s Output. @return Zero or metadata errno.
  */
 static int map_header(struct task *t, const struct task_vma *v, struct text_stream *s)
@@ -575,13 +593,13 @@ static int map_header(struct task *t, const struct task_vma *v, struct text_stre
         if (rc)
             return rc;
     } else {
-        const char *label = (v->flags & TASK_VMA_FLAG_VDSO)                    ? "[vdso]"
-                            : (v->flags & TASK_VMA_FLAG_VVAR)                  ? "[vvar]"
-                            : v->start < t->stack_top && v->end > t->stack_low ? "[stack]"
-                            : sched_task_mm(t)->program_break_base >= v->start &&
-                                    sched_task_mm(t)->program_break_base < v->end
-                                ? "[heap]"
-                                : NULL;
+        const struct task_address_space_state *mm = sched_task_mm(t);
+        uint64_t sp = mm->initial_stack_pointer, brk = mm->program_break_base;
+        const char *label = (v->flags & TASK_VMA_FLAG_VDSO) ? "[vdso]"
+                            : (v->flags & TASK_VMA_FLAG_VVAR) ? "[vvar]"
+                            : v->start <= sp && sp < v->end ? "[stack]"
+                            : v->start <= brk && brk < v->end ? "[heap]"
+                            : NULL;
         if (label)
             map_name(s, line_start, label);
     }
@@ -606,9 +624,11 @@ static void smaps_fields(struct memory_totals *m, struct text_stream *s)
     text_string(s, "AnonHugePages: 0 kB\nSwap: 0 kB\nSwapPss: 0 kB\n");
     field(s, "Locked: ", m->locked / 1024, " kB\n");
 }
-/** @brief Emit address-sorted mapping metadata, accounting only backed leaves.
+/** @brief Emit address-sorted mappings with the uncovered initial stack slices.
  * @param t Target. @param leaf Maps/smaps selection. @param s Required stream.
- * @return Zero or allocation/metadata errno. All temporary snapshots are freed.
+ * @return Zero or allocation/metadata errno. RSS/PSS account only backed leaves.
+ * The shared MM owns the virtual stack bounds; neither a caller's current SP
+ * nor its pthread stack describes this mapping. Explicit VMAs take precedence.
  */
 static int maps(struct task *t, const char *leaf, struct text_stream *s)
 {
@@ -620,17 +640,28 @@ static int maps(struct task *t, const char *leaf, struct text_stream *s)
         if (rc)
             return rc;
     }
-    struct task_address_space_state *mm = sched_task_mm(t);
+    const struct task_address_space_state *mm = sched_task_mm(t);
+    uint64_t low = mm->initial_stack_low, top = mm->initial_stack_top;
+    struct task_vma stack = {
+        .prot = TASK_VMA_PROT_READ | TASK_VMA_PROT_WRITE,
+        .flags = TASK_VMA_FLAG_ANON | TASK_VMA_FLAG_PRIVATE,
+    };
     struct memory_totals total = {0};
     uint64_t cursor = 0, first = UINT64_MAX, last = 0;
     int rc = 0;
     for (;;) {
-        struct task_vma *v = NULL;
+        const struct task_vma *v = NULL;
         for (uint32_t i = 0; i < SCHED_TASK_VMA_MAX + mm->vma_extra_count; ++i) {
-            struct task_vma *p = sched_task_vma_at(t, i);
+            const struct task_vma *p = sched_task_vma_at(t, i);
             if (p && p->used && p->end > p->start && p->start >= cursor &&
                 (!v || p->start < v->start))
                 v = p;
+        }
+        uint64_t start = cursor > low ? cursor : low;
+        if (low && start < top && (!v || start < v->start)) {
+            stack.start = start;
+            stack.end = v && v->start < top ? v->start : top;
+            v = &stack;
         }
         if (!v)
             break;
@@ -665,6 +696,8 @@ static int maps(struct task *t, const char *leaf, struct text_stream *s)
                     text_string(s, " ex");
                 if (v->flags & TASK_VMA_FLAG_SHARED)
                     text_string(s, " sh");
+                if (v == &stack)
+                    text_string(s, " gd");
                 if (v->flags & TASK_VMA_FLAG_LOCKED)
                     text_string(s, " lo");
                 text_string(s, "\n");
@@ -833,7 +866,7 @@ int proc_extra_emit_ns(const char *path, struct text_stream *s,
         }
         kernel_free(counts.entries);
         text_unsigned(s, m.size / 4096);
-        field(s, " ", m.rss / 4096, " ");
+        field(s, " ", address_space_user_resident_kib(sched_task_as(t)) / 4, " ");
         text_unsigned(s, m.shared / 4096);
         field(s, " ", m.text / 4096, " 0 ");
         text_unsigned(s, (m.data + m.stack) / 4096);

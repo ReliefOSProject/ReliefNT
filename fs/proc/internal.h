@@ -61,6 +61,11 @@ bool proc_control_immediate(const char *name);
 bool proc_control_immediate_ns(const char *name, const struct pid_namespace *pid_ns);
 struct task;
 struct text_stream;
+/** @brief Count mapped virtual bytes, including the implicit initial stack.
+ * @param t Live task, with its MM protected by execution ownership.
+ * @return Virtual size in bytes without double-counting explicit stack slices.
+ */
+uint64_t proc_task_virtual_bytes(struct task *t);
 /* Production always links network.o. Older standalone proc fixtures may omit it. */
 #ifdef RELIEFNT_PROC_NETWORK_IMPLEMENTATION
 #define PROC_NETWORK_LINKAGE
