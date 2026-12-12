@@ -1001,6 +1001,7 @@ int proc_mount_magic_target(const char *name,struct vfs_path *out)
  * @param task Borrowed live target. @param s Required output stream.
  * @param process Sum CPU times across the group; false selects a thread.
  * Controlling devpts terminals encode their instance-local public number.
+ * Virtual size and the saved entry SP come from the shared address space.
  * Execution ownership protects task/VMA metadata; CPU counters use their lock.
  */
 static void proc_task_stat(struct task *task, struct text_stream *s, bool process,
@@ -1031,14 +1032,10 @@ static void proc_task_stat(struct task *task, struct text_stream *s, bool proces
     values[19] = task->priority;
     values[20] = threads;
     values[22] = task->start_uptime_ms / 10;
-    for (uint32_t i = 0; i < SCHED_TASK_VMA_MAX + mm->vma_extra_count; ++i) {
-        const struct task_vma *vma = sched_task_vma_at(task, i);
-        if (vma && vma->used)
-            values[23] += vma->end - vma->start;
-    }
+    values[23] = proc_task_virtual_bytes(task);
     values[24] = address_space_user_resident_kib(&mm->as) / 4;
     values[25] = UINT64_MAX;
-    values[28] = task->stack_top;
+    values[28] = mm->initial_stack_pointer;
     values[31] = sched_task_pending(task) & 0x7fffffff;
     values[32] = task->blocked_signals & 0x7fffffff;
     values[38] = task->parent_exit_signal;

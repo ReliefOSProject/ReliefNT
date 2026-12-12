@@ -4,6 +4,7 @@
  */
 #include <reliefnt/console.h>
 #include <reliefnt/arch.h>
+#include <reliefnt/sched.h>
 #include <reliefnt/types.h>
 #include <reliefnt/smp.h>
 
@@ -16,6 +17,7 @@
 #define X86_CR4_OSXMMEXCPT (1ULL << 10)
 #define X86_CR4_OSXSAVE (1ULL << 18)
 #define X86_IA32_FS_BASE 0xc0000100u
+#define X86_IA32_GS_BASE 0xc0000101u
 #define X86_XCR0_X87 (1ULL << 0)
 #define X86_XCR0_SSE (1ULL << 1)
 #define X86_XCR0_AVX (1ULL << 2)
@@ -53,6 +55,29 @@ void arch_set_user_fs(uint64_t base)
 uint64_t arch_get_user_fs(void)
 {
     return read_msr(X86_IA32_FS_BASE);
+}
+
+/** @copydoc arch_capture_user_gs */
+void arch_capture_user_gs(struct task *task)
+{
+    if (task->gs_restore_pending)
+        return;
+    __asm__ volatile("mov %%gs, %0" : "=r"(task->gs_selector));
+    task->gs_base = read_msr(X86_IA32_GS_BASE);
+}
+
+/** @copydoc arch_restore_user_gs */
+void arch_restore_user_gs(struct task *task)
+{
+    uint16_t selector;
+    __asm__ volatile("mov %%gs, %0" : "=r"(selector));
+    if (selector != task->gs_selector)
+        __asm__ volatile("mov %0, %%gs" : : "r"(task->gs_selector) : "memory");
+    /* Loading a selector can change the base. Compare the hardware value,
+     * not a cache: userspace can reload GS even without CR4.FSGSBASE. */
+    if (read_msr(X86_IA32_GS_BASE) != task->gs_base)
+        write_msr(X86_IA32_GS_BASE, task->gs_base);
+    task->gs_restore_pending = false;
 }
 
 /* XSAVE area size for x87/SSE/AVX.  It is a 64-byte aligned image, as

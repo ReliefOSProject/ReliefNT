@@ -1194,15 +1194,25 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
         struct task *task = sched_current_task();
         if (!task) return -RELIEFOS_EPERM;
         uint32_t option = (uint32_t)a0;
-        if (option == LINUX_ARCH_SET_FS) {
+        if (option == LINUX_ARCH_SET_FS || option == LINUX_ARCH_SET_GS) {
             if (a1 >= RELIEFNT_USER_TLS_LIMIT) return -RELIEFOS_EPERM;
-            task->fs_base = a1;
-            arch_set_user_fs(a1);
+            if (option == LINUX_ARCH_SET_FS) {
+                task->fs_base = a1;
+                arch_set_user_fs(a1);
+            } else {
+                task->gs_base = a1;
+                task->gs_selector = 0;
+                arch_restore_user_gs(task);
+            }
             return 0;
         }
-        if (option == LINUX_ARCH_GET_FS) {
+        if (option == LINUX_ARCH_GET_FS || option == LINUX_ARCH_GET_GS) {
+            int prep = process_prepare_user(task, a1, sizeof(uint64_t), true);
+            if (prep) return prep;
             if (!user_range_writable(a1, sizeof(uint64_t))) return -RELIEFOS_EFAULT;
-            *(uint64_t *)(uintptr_t)a1 = task->fs_base;
+            if (option == LINUX_ARCH_GET_GS)
+                arch_capture_user_gs(task);
+            *(uint64_t *)(uintptr_t)a1 = option == LINUX_ARCH_GET_FS ? task->fs_base : task->gs_base;
             return 0;
         }
         return -RELIEFOS_EINVAL;

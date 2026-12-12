@@ -1275,9 +1275,11 @@ int64_t syscall_symlink_object(struct vfs_namespace *ns,struct task *task,uint64
  * @param a0 User input/output pointer or FCHDIR directory descriptor.
  * @param a1 GETCWD buffer capacity; otherwise ignored.
  * @return Zero for directory changes, raw getcwd bytes including NUL or negative
- * errno. Errors preserve references; chroot preserves cwd. Backend search may
- * yield EAGAIN without a graph/scheduler lock; common syscall cleanup retires
- * the retained resolver state. Unknown operations return ENOSYS.
+ * errno. Errors preserve references; chroot preserves cwd and requires both
+ * directory search permission and CAP_SYS_CHROOT in the caller's user namespace.
+ * Backend search may yield EAGAIN without a graph/scheduler lock; common
+ * syscall cleanup retires the retained resolver state. Unknown operations
+ * return ENOSYS.
  */
 int64_t syscall_directory(struct vfs_namespace *ns,struct task *task,uint64_t number,
                             uint64_t a0,uint64_t a1);

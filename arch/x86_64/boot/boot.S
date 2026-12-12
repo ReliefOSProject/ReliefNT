@@ -635,10 +635,13 @@ isr80_stub:
     mov %rsp, %rdi
     call arch_schedule_failure
 
-/* Native x86-64 SYSCALL entry.  SYSCALL leaves the user stack untouched and
+/** @brief Native x86-64 SYSCALL entry. SYSCALL leaves the user stack untouched and
  * records the return RIP/RFLAGS in rcx/r11, so KERNEL_GS_BASE supplies the
  * per-CPU scratch slots and kernel entry stack before a normal trap frame is
- * built.  Only rsp/rcx/r11 round-trip through the scratch area; every other
+ * built. Swap back after the final scratch read: common kernel code must see
+ * the same user GS as it does on interrupt/exception entry, and does not
+ * access the syscall scratch area. IF stays masked throughout this window.
+ * Only rsp/rcx/r11 round-trip through the scratch area; every other
  * register is pushed straight from the live one.  The SysV syscall stub
  * contract clobbers rcx/r11, so their frame slots hold the return RIP/RFLAGS. */
 .global x86_64_syscall_entry
@@ -654,6 +657,7 @@ x86_64_syscall_entry:
     pushq %gs:16
     pushq $0x23
     pushq %gs:8
+    swapgs
     pushq $0
     pushq $0x80
     pushq %rax
@@ -695,7 +699,7 @@ x86_64_syscall_entry:
     call paging_load_cr3_if_changed
     RESTORE_USER_DEBUG %r14
     mov %r14, %rsp
-    jmp syscall_trap_restore_frame
+    jmp trap_restore_frame
 2:
     mov %rsp, %rdi
     call arch_schedule_failure
@@ -721,9 +725,3 @@ trap_restore_frame:
     popq %rax
     addq $16, %rsp
     iretq
-
-.global syscall_trap_restore_frame
-.type syscall_trap_restore_frame, @function
-syscall_trap_restore_frame:
-    swapgs
-    jmp trap_restore_frame

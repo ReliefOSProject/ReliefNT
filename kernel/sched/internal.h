@@ -493,6 +493,12 @@ struct fair_clock_reference {
     bool valid;
 };
 extern struct fair_clock_reference fair_reference;
+/* Anchor the architecture clock once to the shared boot-relative domain. */
+struct fair_arch_clock_reference {
+    uint64_t boot_us, arch_us;
+    bool valid;
+};
+extern struct fair_arch_clock_reference fair_arch_reference;
 
 void sched_truncate_file_mappings(const struct storage_node *node, uint64_t size);
 

@@ -28,6 +28,12 @@ exec；失败保留旧映像、描述符和信号状态。内部 boot/service la
 ``RDX`` 置零，不提供动态加载器退出回调。仅采用旧 ReliefOS 私有解释器 ABI 的
 程序仍在 ``RDX`` 接收 ``envp``，并在 ``R8`` 接收启动记录。
 
+原生 x86-64 的 ``arch_prctl(ARCH_SET_GS, base)`` 与 ``ARCH_GET_GS`` 操作
+调用线程的用户 GS 基址。基址无需已有映射，超出用户地址上限返回 ``EPERM``；
+GET 的结果指针不可写则返回 ``EFAULT``。fork/clone 继承调用线程的 GS，
+即使 ``CLONE_SETTLS`` 为子线程另设 FS；成功 exec 清除 GS 基址和选择子。
+可在原生 Linux 与 ReliefNT 上运行 ``tools/tests/arch_prctl_probe.c`` 验证。
+
 本仓 ``tools/test_exec_script.py`` 对生产参数复制和 shebang
 重写运行 ASan/UBSan 测试；``tools/test_exec_limits.py`` 在 Linux 上运行边界
 参照。对应的 ``tools/tests/exec_limits_runtime_probe.c`` 可以在 ReliefOS 内用

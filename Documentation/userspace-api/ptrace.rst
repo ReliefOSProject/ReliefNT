@@ -56,6 +56,7 @@ exec 产生 ``SIGTRAP``；设置 ``PTRACE_O_TRACEEXEC`` 时报告
 支持 ``PTRACE_GETREGS``、``PTRACE_SETREGS``、``PTRACE_GETFPREGS``、
 ``PTRACE_SETFPREGS``、``PTRACE_GETREGSET`` 和 ``PTRACE_SETREGSET``。
 ``NT_PRSTATUS`` 的 216 字节布局与 x86-64 Linux ``user_regs_struct`` 一致。
+通用寄存器读取也返回 GS 基址和选择子；写入基址在被跟踪线程恢复时生效。
 ``NT_PRFPREG`` 提供 512 字节的 FXSAVE 映像。在启用 XSAVE 的机器上，
 ``NT_X86_XSTATE`` 还提供标准 XSAVE 格式的全部已启用状态，包括 AVX 寄存器。
 ``PTRACE_PEEKDATA``、

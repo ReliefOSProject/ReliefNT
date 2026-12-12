@@ -8,9 +8,24 @@
 static uint64_t legacy = 1000000;
 static uint32_t reference, reference_mask = 0x00ffffff;
 static bool reference_enabled = true;
-uint64_t time_uptime_us(void) { return legacy; }
+static bool fast_enabled;
+static uint64_t fast_us;
+static unsigned legacy_reads, reference_reads;
+
+bool arch_sched_clock_us(uint64_t *out)
+{
+    if (fast_enabled) *out = fast_us;
+    return fast_enabled;
+}
+
+uint64_t time_uptime_us(void)
+{
+    ++legacy_reads;
+    return legacy;
+}
 bool power_acpi_pm_timer_read(uint32_t *counter, uint32_t *mask)
 {
+    ++reference_reads;
     *counter = reference & reference_mask; *mask = reference_mask;
     return reference_enabled;
 }
@@ -70,5 +85,30 @@ int main(void)
     reference_enabled = false; legacy = second + 1000;
     assert(fair_now() == legacy);
     puts("PASS scheduler clock: 24/32-bit wrap, fractional carry, source loss/width changes and legacy floor");
+    sched_init();
+    legacy = 1000000;
+    reference_enabled = true;
+    reference_mask = 0x00ffffffu;
+    reference = 0;
+    first = fair_now();
+    legacy_reads = reference_reads = 0;
+    fast_enabled = true;
+    fast_us = 7000000000ULL; /* The hypervisor's epoch can be unrelated to boot. */
+    assert(fair_now() == first);
+    unsigned reads_at_anchor = legacy_reads;
+    fast_us += 25000;
+    second = fair_now();
+    assert(second == first + 25000);
+    assert(!reference_reads && legacy_reads == reads_at_anchor);
+
+    fast_enabled = false;
+    assert(fair_now() == second);
+    reference += ACPI_PM_TIMER_HZ;
+    assert(fair_now() == second + 1000000);
+    fast_enabled = true;
+    assert(fair_now() == second + 1000000);
+    fast_us += 1500000;
+    assert(fair_now() == second + 1500000);
+    puts("PASS scheduler clock: fast source skips legacy reads and shares a monotonic floor");
     return 0;
 }

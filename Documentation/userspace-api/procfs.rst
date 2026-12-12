@@ -82,7 +82,9 @@ flush 的独立统计行/扩展字段。同步统计不分配内存；异步记�
    * - ``maps``
      - 按地址排序的 VMA、权限、完整文件偏移、实际设备号/inode，以及持有对象的
        当前路径或 deleted 后缀。匿名区域可标注 heap/stack/vDSO/vvar。
-       地址宽度、路径对齐和路径换行转义遵循 Linux 格式。
+       进程和各线程视图均报告共享地址空间中已建立的初始栈区间，而非整个可增长
+       的预留窗口；显式 VMA 优先，仅覆盖 exec 入口栈指针的匿名区间标注
+       ``[stack]``。地址宽度、路径对齐和路径换行转义遵循 Linux 格式。
    * - ``smaps``、``smaps_rollup``
      - 逐区域或汇总的 RSS/PSS、共享/私有 clean/dirty、Referenced、Anonymous、
        Locked；swap 和未支持的匿名大页统计为零。

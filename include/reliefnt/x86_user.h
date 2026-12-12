@@ -14,7 +14,7 @@ struct linux_user_regs {
     uint64_t fs_base, gs_base, ds, es, fs, gs;
 };
 
-/** @brief Export a saved x86-64 user register set.
+/** @brief Export saved x86-64 registers, including FS/GS bases and the GS selector.
  * @param task Task with a stable saved frame under execution ownership.
  * @param regs Output in the Linux user-area and core-note layout.
  */

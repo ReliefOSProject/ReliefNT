@@ -4,6 +4,8 @@
 from pathlib import Path, PurePosixPath
 import json
 import re
+import subprocess
+import tempfile
 
 
 from kernel_test_sources import kernel_sources, module_text
@@ -42,6 +44,14 @@ def test_native_syscall_entry_and_stack_protocol() -> None:
     assert "x86_64_syscall_entry" in boot_asm
     assert "X86_IA32_EFER" in gdt and "read_msr(X86_IA32_EFER) | 1ULL" in gdt
     assert "AT_PHDR" in userland and "AT_RANDOM" in userland
+
+
+def test_native_arch_prctl_reference() -> None:
+    with tempfile.TemporaryDirectory(prefix="reliefnt-arch-prctl-") as directory:
+        probe = Path(directory) / "arch-prctl"
+        subprocess.run(["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+                        "tools/tests/arch_prctl_probe.c", "-o", str(probe)], cwd=ROOT, check=True)
+        subprocess.run([str(probe)], cwd=ROOT, check=True, timeout=10)
 
 
 def test_contract_fixes_are_present() -> None:
@@ -142,7 +152,7 @@ def test_audio_validation_rejects_unsubstantiated_claims() -> None:
 
 if __name__ == "__main__":
     tests = [test_linux_numbers_and_flags,
-             test_native_syscall_entry_and_stack_protocol,
+             test_native_syscall_entry_and_stack_protocol, test_native_arch_prctl_reference,
              test_contract_fixes_are_present, test_audio_export_closure,
              test_audio_support_manifest, test_audio_validation_rejects_unsubstantiated_claims]
     for test in tests:

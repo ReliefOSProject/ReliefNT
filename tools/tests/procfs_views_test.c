@@ -237,17 +237,14 @@ static void io_views(void)
     current.proc_read_chars = current.proc_read_calls = 0;
 }
 
+/** @brief Report the MM-owned stack alongside explicit VMAs and count its PTEs. */
 static void memory_views(void)
 {
     struct task_address_space_state *mm = sched_task_mm(&current);
     mm->as.user_page_count = 3;
-    current.stack_low = 0x409000;
-    current.stack_top = 0x40a000;
-    mm->vmas[0] = (struct task_vma){.used = 1,
-                                    .start = 0x409000,
-                                    .end = 0x40a000,
-                                    .prot = 3,
-                                    .flags = TASK_VMA_FLAG_ANON | TASK_VMA_FLAG_PRIVATE};
+    mm->initial_stack_low = current.stack_low = 0x409000;
+    mm->initial_stack_top = current.stack_top = 0x40a000;
+    mm->initial_stack_pointer = 0x409fb0;
     mm->vmas[1] = (struct task_vma){.used = 1,
                                     .start = 0x400000,
                                     .end = 0x402000,
@@ -259,7 +256,8 @@ static void memory_views(void)
                                     .prot = 3,
                                     .flags = TASK_VMA_FLAG_ANON | TASK_VMA_FLAG_PRIVATE};
     mm->vmas[1].file_offset = 0x123456789ULL;
-    extra_tasks[0] = (struct task){.pid = 100, .tgid = 42, .name = "same-mm", .shared_mm = mm};
+    extra_tasks[0] = (struct task){.pid = 100, .tgid = 42, .name = "same-mm", .shared_mm = mm,
+                                   .stack_low = 0x402000, .stack_top = 0x404000};
     extra_tasks[1] = (struct task){.pid = 200, .name = "fork"};
     sched_task_as(&extra_tasks[1])->user_page_count = 1;
     visible_tasks = 3;
@@ -275,6 +273,11 @@ static void memory_views(void)
     const char *stack = strstr(output, "00409000-0040a000 rw-p");
     assert(text && data && stack && data > text && stack > data);
     assert(strstr(stack, "[stack]\n") == stack + 73);
+    strcpy(sliced, output);
+    read_all("/proc/self/task/100/maps");
+    assert(!strcmp(output, sliced));
+    read_all("/proc/self/smaps");
+    assert(strstr(output, "[stack]\nSize: 4 kB\n"));
     read_all("/proc/self/statm");
     assert(!strcmp(output, "5 3 2 2 0 3 0\n"));
     read_all("/proc/self/smaps_rollup");
@@ -292,7 +295,43 @@ static void memory_views(void)
     visible_tasks = 1;
     fixture_cached_phys = 0;
     memset(mm->vmas, 0, sizeof(mm->vmas));
+    mm->initial_stack_low = mm->initial_stack_top = mm->initial_stack_pointer = 0;
     current.stack_low = current.stack_top = 0;
+}
+
+/** @brief Preserve explicit slices and label only the mapped entry-SP range. */
+static void split_stack_views(void)
+{
+    struct task_address_space_state *mm = sched_task_mm(&current);
+    mm->initial_stack_low = 0x410000;
+    mm->initial_stack_top = 0x414000;
+    mm->initial_stack_pointer = 0x412fb0;
+    mm->vmas[0] = (struct task_vma){.used = 1, .start = 0x411000, .end = 0x412000,
+        .prot = TASK_VMA_PROT_READ,
+        .flags = TASK_VMA_FLAG_PRIVATE | TASK_VMA_FLAG_ANON | TASK_VMA_FLAG_LOCKED};
+    mm->vmas[1] = (struct task_vma){.used = 1, .start = 0x414000, .end = 0x415000,
+        .prot = TASK_VMA_PROT_READ | TASK_VMA_PROT_WRITE,
+        .flags = TASK_VMA_FLAG_PRIVATE | TASK_VMA_FLAG_ANON};
+
+    read_all("/proc/self/maps");
+    const char *left = strstr(output, "00410000-00411000 rw-p");
+    const char *overlay = strstr(output, "00411000-00412000 r--p");
+    const char *right = strstr(output, "00412000-00414000 rw-p");
+    const char *after = strstr(output, "00414000-00415000 rw-p");
+    assert(left == output && overlay && right && after && left < overlay &&
+           overlay < right && right < after);
+    const char *label = strstr(output, "[stack]\n");
+    assert(label == right + 73 && !strstr(label + 1, "[stack]\n"));
+    read_all("/proc/self/smaps");
+    assert(strstr(output, "VmFlags: rd wr gd\n") && strstr(output, "VmFlags: rd lo\n"));
+    read_all("/proc/self/status");
+    assert(strstr(output, "VmSize:\t20 kB\n") && strstr(output, "VmStk:\t16 kB\n") &&
+           strstr(output, "VmData:\t4 kB\n") && strstr(output, "VmLck:\t4 kB\n"));
+    read_all("/proc/self/statm");
+    assert(!strcmp(output, "5 3 0 0 0 5 0\n"));
+
+    memset(mm->vmas, 0, sizeof(mm->vmas));
+    mm->initial_stack_low = mm->initial_stack_top = mm->initial_stack_pointer = 0;
 }
 
 static void inconsistent_page_counts(void)
@@ -452,6 +491,7 @@ int main(void)
     thread_directory_links();
     io_views();
     memory_views();
+    split_stack_views();
     inconsistent_page_counts();
     access_and_binary();
     fd_details();

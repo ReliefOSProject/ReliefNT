@@ -337,7 +337,7 @@ void syscall_init(void);
 /** @brief Enable opt-in numeric syscall diagnostics for an executable path prefix. */
 void syscall_trace_configure(const char *cmdline);
 /**
- * @brief Dispatches process identity, groups, signals, priority, and limits.
+ * @brief Dispatches process identity, groups, signals, priority, limits and TLS.
  * Global system controls use initial user namespace capabilities. Signal,
  * priority and cross-process limit overrides use the target's owning namespace.
  * UID/GID arguments and identity results use the caller's user namespace.
@@ -346,6 +346,8 @@ void syscall_trace_configure(const char *cmdline);
  * filesystem identity, including when the requested change is rejected.
  * Generated signal records map the sender's real UID into each receiver's
  * user namespace before enqueue, using 65534 when unmapped.
+ * Native arch_prctl gets or sets the caller's FS/GS base; setting GS
+ * clears its selector, and getting a base copies it to writable user memory.
  * @param number Normalized syscall selector. @param a0 First ABI argument.
  * @param a1 Second ABI argument. @param a2 Third ABI argument.
  * @param a3 Fourth ABI argument.

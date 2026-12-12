@@ -9,6 +9,7 @@
 #include <time.h>
 #include <reliefnt/arch.h>
 #include <reliefnt/console.h>
+#include <reliefnt/coredump.h>
 #include <reliefnt/input.h>
 #include <reliefnt/sched.h>
 #include <reliefnt/proc_stats.h>
@@ -27,6 +28,7 @@
 #include <reliefnt/swap.h>
 #include <reliefnt/swap_internal.h>
 #include <reliefnt/memory_pressure.h>
+#include <reliefnt/memcg.h>
 #include <reliefnt/time.h>
 #include <reliefnt/framebuffer.h>
 #include <linux/errno.h>
@@ -64,6 +66,7 @@ static unsigned fpu_idle_returns;
 static atomic_bool key_pending;
 static unsigned drained, delivered, released, fpu_saved, fpu_restored;
 static uint64_t installed_fs;
+static uint64_t installed_gs;
 #ifdef CONFIG_SWAP
 static struct task *staged_exec;
 static unsigned exec_continuations, exec_cancellations, exec_exits, exec_backend_calls;
@@ -89,6 +92,17 @@ static bool accounting_kernel;
 void sched_account_mode(bool kernel)
 {
     accounting_kernel = kernel;
+}
+
+/** @copydoc sched_account_schedule */
+void sched_account_schedule(void) { sched_account_mode(true); }
+
+/** @copydoc sched_account_user_return */
+bool sched_account_user_return(void)
+{
+    assert(exclusive());
+    sched_account_mode(false);
+    return true; /* This fixture has no cgroup CPU throttling. */
 }
 
 uint32_t smp_current_cpu(void) { return cpu; }
@@ -184,6 +198,20 @@ void arch_set_user_fs(uint64_t base)
     assert(!irq_state && exclusive());
     installed_fs=base;
 }
+/** @brief Model the current CPU's live GS before returning through another task. */
+void arch_capture_user_gs(struct task *task)
+{
+    assert(!irq_state && exclusive());
+    if (!task->gs_restore_pending)
+        task->gs_base = installed_gs;
+}
+/** @brief Install a reserved task's GS state in the host architecture model. */
+void arch_restore_user_gs(struct task *task)
+{
+    assert(!irq_state && exclusive());
+    installed_gs = task->gs_base;
+    task->gs_restore_pending = false;
+}
 void arch_fpu_save(void *state)
 { assert(exclusive()); memcpy(state,live_fpu[cpu],512); ++fpu_saved; }
 void arch_fpu_restore(const void *state)
@@ -223,7 +251,7 @@ static void reset(void)
     network_due=false;network_stack_active=false;
     network_maintenance_calls=network_stack_maintenance_calls=network_stack_calls=0;
     pressure_calls=0;
-    installed_fs=0;
+    installed_fs=installed_gs=0;
 #ifdef CONFIG_SWAP
     staged_exec=NULL;exec_continuations=exec_cancellations=exec_exits=exec_backend_calls=0;
 #endif
@@ -234,6 +262,20 @@ static bool async_io, inject_input;
 static int64_t backend_result;
 static unsigned slept, io_releases;
 static bool syscall_trace_task(const struct task *task) { (void)task; return false; }
+
+/** @brief This fixture does not install a ptrace syscall entry stop. */
+bool ptrace_syscall_enter(struct task *task, struct trap_frame *frame)
+{
+    assert(!task || !task->ptrace_tracer_pid);
+    assert(frame);
+    return false;
+}
+/** @brief This fixture does not install a ptrace syscall exit stop. */
+bool ptrace_syscall_exit(struct task *task)
+{
+    assert(!task || !task->ptrace_tracer_pid);
+    return false;
+}
 static int task_begin_syscall_io(struct task *task, uint64_t nr, int32_t fd, uint64_t arg2)
 { (void)task; (void)nr; (void)fd; (void)arg2; assert(exclusive()); return 0; }
 void *kernel_malloc(size_t size){return malloc(size);}
@@ -306,11 +348,13 @@ static struct trap_frame prepare(uint64_t number)
 static void test_one_transaction_for_completed_syscall(void)
 {
     struct trap_frame frame=prepare(LINUX_SYS_GETPID);
+    installed_gs=0x1234000;
     uint32_t before=execution_next_ticket;
     assert(int80_dispatch(&frame)==&current);
     assert(frame.rax==123 && current.frame.rax==123);
     assert(!accounting_kernel);
     assert(installed_fs==current.fs_base && io_releases==1 && !async_io);
+    assert(installed_gs==0x1234000 && !current.gs_base); /* No GS MSR on unchanged return. */
     assert(network_maintenance_calls==0 && network_stack_maintenance_calls==0 &&
            network_stack_calls==0);
     assert(!network_stack_active);
@@ -529,10 +573,32 @@ static void test_fpu_selection_retry(void)
         assert(sched_task_fpu_state(&replacement)[i]==0x73);
     }
 }
+
+/** @brief Capture live GS on handoff without losing a stopped task's pending edit. */
+static void test_gs_context_switch(void)
+{
+    struct trap_frame frame = prepare(LINUX_SYS_GETPID);
+    installed_gs = 0x7000;
+    current.state = TASK_READY;
+    selected = &replacement;
+    replacement.gs_base = 0xb000;
+    replacement.gs_restore_pending = true;
+    assert(userland_schedule_from_frame(&frame) == &replacement);
+    assert(current.gs_base == 0x7000 && installed_gs == 0xb000);
+    assert(!replacement.gs_restore_pending);
+
+    frame = prepare(LINUX_SYS_GETPID);
+    current.gs_base = 0xc000;
+    current.gs_restore_pending = true;
+    assert(int80_dispatch(&frame) == &current);
+    assert(installed_gs == 0xc000 && !current.gs_restore_pending);
+}
+
 int main(void)
 {
     test_fpu_idle_handoff();
     test_fpu_selection_retry();
+    test_gs_context_switch();
 #ifdef CONFIG_SWAP
     test_exec_continues_without_old_user_instruction();
     test_committed_exec_rejects_unexpected_syscall();

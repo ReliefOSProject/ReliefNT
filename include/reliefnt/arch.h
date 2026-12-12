@@ -27,8 +27,28 @@ void arch_init(void);
 void arch_userland_init(void *kernel_stack_top);
 /** Initialize architecture tables on an application processor. */
 void arch_ap_init(uint32_t cpu_index, void *kernel_stack_top);
+/** @brief Register the local architecture scheduler clock if supported.
+ * @param cpu Current logical CPU, after CPU identification and mappings are ready.
+ * Called during IRQ-disabled CPU bring-up, before this CPU accesses the clock.
+ */
+void arch_sched_clock_init_cpu(uint32_t cpu);
+/** @brief Read an architecture clock suitable for cross-CPU scheduling.
+ * @param out Receives elapsed microseconds in the clock's own epoch on success.
+ * @return True for a stable sample. False leaves the output untouched.
+ * Caller holds local IRQs disabled. Optional clock hook; no I/O, allocation or wait.
+ */
+bool arch_sched_clock_us(uint64_t *out) __attribute__((weak));
 void arch_set_user_fs(uint64_t base);
 uint64_t arch_get_user_fs(void);
+struct task;
+/** @brief Save the executing user's GS selector and base unless edited while stopped.
+ * @param task Current CPU's live user context, with interrupts disabled.
+ */
+void arch_capture_user_gs(struct task *task);
+/** @brief Load a reserved task's GS state without touching syscall scratch MSRs.
+ * @param task Task selected on this CPU with interrupts disabled.
+ */
+void arch_restore_user_gs(struct task *task);
 /**
  * @brief Enable x87/SSE and the supported AVX XSAVE subset, then capture the
  * default FPU state used for new tasks.
