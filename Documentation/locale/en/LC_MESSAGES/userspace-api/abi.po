@@ -304,6 +304,18 @@ msgstr ""
 "Failure to prepare either the candidate namespace or the snapshot rolls "
 "back the entire operation."
 
+msgid ""
+"``chroot()`` 要求调用者在当前用户命名空间拥有有效的 ``CAP_SYS_CHROOT``， "
+"不要求初始用户命名空间的能力。目录查找及搜索权限先于能力检查，能力本身不 绕过目录权限。成功只替换文件系统状态中的 root，不改变 "
+"cwd；失败两者均保留。"
+msgstr ""
+"``chroot()`` requires the caller to have effective ``CAP_SYS_CHROOT`` in "
+"its current user namespace, not in the initial user namespace. Directory "
+"lookup and search-permission checks precede the capability check, and the"
+" capability itself does not bypass directory permissions. On success, "
+"only the filesystem root is replaced; the current working directory is "
+"unchanged. On failure, both remain unchanged."
+
 msgid "UTS 命名空间与主机名"
 msgstr "UTS namespaces and hostnames"
 
