@@ -116,4 +116,6 @@ void devfs_stat_identity(struct linux_stat_abi *out,const struct storage_node *n
         out->st_rdev = (226u << 8);
     if (node && node->first_cluster == STORAGE_DEV_KIND_DRM_RENDERD128)
         out->st_rdev = (226u << 8) | 128u;
+    if (node && node->first_cluster == STORAGE_DEV_KIND_USB_PRINTER)
+        out->st_rdev = ((uint64_t)180u << 8) | (node->volume_id & 0xffu);
 }

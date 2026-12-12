@@ -21,6 +21,27 @@ int main(void)
     assert(xhci_classify_interface(&i)==1);
     i.protocol=0x62;assert(!xhci_classify_interface(&i)); /* UAS is unsupported */
     i.protocol=0x50;i.endpoint_count=3;assert(!xhci_classify_interface(&i));
+    i=(struct usb_config_interface){.class_code=7,.subclass=1,.protocol=1,.endpoint_count=1,
+        .out={.address=2,.max_packet=64}};
+    assert(xhci_classify_interface(&i)==5);
+    i.endpoint_count=2;i.interrupt=(struct usb_endpoint){.address=0x83,.max_packet=8};
+    assert(xhci_classify_interface(&i)==5); /* Optional USB printer status endpoint. */
+    i.interrupt.address=3;assert(!xhci_classify_interface(&i));
+    i.interrupt=(struct usb_endpoint){.address=0x83};assert(!xhci_classify_interface(&i));
+    i=(struct usb_config_interface){.class_code=7,.subclass=1,.protocol=2,.endpoint_count=2,
+        .in={.address=0x81,.max_packet=64},.out={.address=2,.max_packet=64}};
+    assert(xhci_classify_interface(&i)==5);
+    i.endpoint_count=3;i.interrupt=(struct usb_endpoint){.address=0x83,.max_packet=8};
+    assert(xhci_classify_interface(&i)==5);
+    i.in.address=0;assert(!xhci_classify_interface(&i));
+    i.in.address=0x81;i.protocol=3;assert(!xhci_classify_interface(&i));
+    i.protocol=2;i.unsupported_endpoint=true;assert(!xhci_classify_interface(&i));
+    i.unsupported_endpoint=false;i.endpoint_count=1;assert(!xhci_classify_interface(&i));
+    i.interrupt.address=0;i.endpoint_count=3;assert(!xhci_classify_interface(&i));
+    i=(struct usb_config_interface){.class_code=7,.subclass=1,.protocol=1,.endpoint_count=2,
+        .in={.address=0x81,.max_packet=64},.out={.address=2,.max_packet=64}};
+    assert(!xhci_classify_interface(&i));
+    i.in.address=0;i.endpoint_count=1;assert(xhci_classify_interface(&i)==5);
     i=(struct usb_config_interface){.class_code=3,.subclass=1,.protocol=1,.endpoint_count=1,
         .interrupt={.address=0x81,.max_packet=8}};
     assert(xhci_classify_interface(&i)==2);

@@ -5,6 +5,7 @@
 #include <reliefnt/usb_device.h>
 #include <reliefnt/usb_descriptor.h>
 #include <reliefnt/usb_hid.h>
+#include <reliefnt/usb_printer.h>
 #include <reliefnt/pci.h>
 #include <reliefnt/driver_module.h>
 #include <linux/errno.h>
@@ -73,7 +74,8 @@ struct ehci_device {
     struct usb_device usb;
     struct ehci_device *next, *parent;
     struct usb_storage *storage[EHCI_MAX_INTERFACES];
-    uint8_t parent_port, hub_ports, depth, storage_count;
+    struct usb_printer *printers[EHCI_MAX_INTERFACES];
+    uint8_t parent_port, hub_ports, depth, storage_count, printer_count;
     /* Single-TT altsetting: unresolved bulk/control clears block this route. */
     uint16_t tt_value;
     uint8_t tt_pending;

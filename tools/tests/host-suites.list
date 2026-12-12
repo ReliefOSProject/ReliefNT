@@ -159,6 +159,7 @@ usb_dma tools/test_usb_dma.py
 usb_ehci tools/test_usb_ehci.py
 usb_xhci tools/test_usb_xhci.py
 usb_storage tools/test_usb_storage.py
+usb_printer tools/test_usb_printer.py
 mbr_partitions tools/test_mbr_partitions.py
 mount_tree tools/test_mount_tree.py
 mount_backend tools/test_mount_backend.py

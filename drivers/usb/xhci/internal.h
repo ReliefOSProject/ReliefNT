@@ -6,6 +6,7 @@
 #include <reliefnt/usb_device.h>
 #include <reliefnt/usb_descriptor.h>
 #include <reliefnt/usb_hid.h>
+#include <reliefnt/usb_printer.h>
 #include <reliefnt/usb.h>
 #include <reliefnt/pci.h>
 #include <reliefnt/lock.h>
@@ -100,8 +101,9 @@ struct xhci_device {
     struct xhci_dma input, output;
     struct xhci_endpoint_state endpoints[XHCI_ENDPOINTS];
     struct usb_storage *storage[USB_MAX_INTERFACES];
+    struct usb_printer *printers[USB_MAX_INTERFACES];
     uint32_t route;
-    uint8_t slot_id, speed_id, storage_count, parent_port, depth, tt_slot, tt_port;
+    uint8_t slot_id, speed_id, storage_count, printer_count, parent_port, depth, tt_slot, tt_port;
     bool disabled;
 };
 struct xhci_controller {

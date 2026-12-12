@@ -10,6 +10,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 HUB_SOURCES = [f"drivers/usb/xhci/{name}.c" for name in
                ("topology", "hub_descriptor", "hub", "hub_ports", "hub_tt", "interrupt")]
+PRINTER_STUB = "tools/tests/usb_printer_xhci_stub.c"
 
 
 def check_capability_header_load(ir):
@@ -58,7 +59,7 @@ class USBXHCI(unittest.TestCase):
             sources = ["tools/tests/usb_xhci_hub_test.c", "drivers/usb/xhci/devices.c",
                        "drivers/usb/xhci/context.c", "drivers/usb/xhci/classes.c",
                        "drivers/usb/xhci/ring.c", "drivers/usb/xhci/trb.c",
-                       "drivers/usb/core/descriptors.c", *HUB_SOURCES]
+                       "drivers/usb/core/descriptors.c", *HUB_SOURCES, PRINTER_STUB]
             build = subprocess.run([os.environ.get("CC", "clang"), "-std=gnu11", "-O1", "-g",
                                     "-Wall", "-Wextra", "-Werror", "-fno-pie", "-no-pie",
                                     "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
@@ -77,6 +78,7 @@ class USBXHCI(unittest.TestCase):
                        "drivers/usb/xhci/context.c", "drivers/usb/xhci/classes.c",
                        "drivers/usb/xhci/trb.c", "drivers/usb/core/descriptors.c"]
             sources += HUB_SOURCES
+            sources += [PRINTER_STUB]
             command = [os.environ.get("CC", "clang"), "-std=gnu11", "-O1", "-g",
                        "-Wall", "-Wextra", "-Werror", "-fno-pie", "-no-pie",
                        "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
@@ -182,6 +184,7 @@ class USBXHCI(unittest.TestCase):
                        "drivers/usb/xhci/classes.c", "drivers/usb/xhci/ring.c",
                        "drivers/usb/xhci/trb.c", "drivers/usb/core/descriptors.c"]
             sources += HUB_SOURCES
+            sources += [PRINTER_STUB]
             command = [os.environ.get("CC", "clang"), "-std=gnu11", "-O1", "-g",
                        "-Wall", "-Wextra", "-Werror", "-fno-pie", "-no-pie",
                        "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
@@ -271,7 +274,7 @@ class USBXHCI(unittest.TestCase):
                        "drivers/usb/xhci/ring.c", "drivers/usb/xhci/completion.c",
                        "drivers/usb/storage/bulk_only.c", "drivers/usb/core/registry.c",
                        "drivers/usb/core/hid.c", "block/device/registry.c"]
-            sources += HUB_SOURCES + ["drivers/usb/xhci/trb.c"]
+            sources += HUB_SOURCES + ["drivers/usb/xhci/trb.c", PRINTER_STUB]
             command = [os.environ.get("CC", "clang"), "-std=gnu11", "-O1", "-g",
                        "-Wall", "-Wextra", "-Werror", "-DCONFIG_MODULES=1", "-fno-pie", "-no-pie",
                        "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
@@ -291,7 +294,7 @@ class USBXHCI(unittest.TestCase):
             sources = ["tools/tests/usb_xhci_retire_test.c", "drivers/usb/xhci/ports.c",
                        "drivers/usb/xhci/devices.c", "drivers/usb/storage/bulk_only.c",
                        "drivers/usb/core/registry.c", "block/device/registry.c"]
-            sources += HUB_SOURCES + ["drivers/usb/xhci/ring.c", "drivers/usb/xhci/trb.c"]
+            sources += HUB_SOURCES + ["drivers/usb/xhci/ring.c", "drivers/usb/xhci/trb.c", PRINTER_STUB]
             command = [os.environ.get("CC", "clang"), "-std=gnu11", "-O1", "-g",
                        "-Wall", "-Wextra", "-Werror", "-DCONFIG_MODULES=1", "-fno-pie", "-no-pie",
                        "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",

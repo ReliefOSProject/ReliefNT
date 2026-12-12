@@ -15,6 +15,9 @@ uint64_t time_uptime_ms(void){return 0;}
 uint32_t sched_current_pid(void){return 0;}
 struct task *sched_current_task(void){return NULL;}
 uint64_t time_ticks(void){return 0;}
+void storage_filesystem_cache_event_device(const struct block_device *device,
+                                           uint64_t lba,uint32_t sectors,bool raw)
+{(void)device;(void)lba;(void)sectors;(void)raw;}
 void *kernel_malloc(size_t bytes){void *p=calloc(1,bytes);if(p)++allocations;return p;}
 void kernel_free(void *p){if(p){assert(allocations);--allocations;free(p);}}
 void kernel_spin_lock_irqsave(struct kernel_spinlock *lock,uint64_t *flags)
