@@ -17,6 +17,8 @@ struct task_vma *sched_task_vma_at(struct task *task,uint32_t index)
 { assert(index==0);return &vmas[task==&tasks[0] ? 0 : 1]; }
 /** @brief Supply the cache conflict state. @param node File identity. @return Boolean. */
 int page_cache_has_inode(const struct storage_node *node) { assert(node);return cached; }
+/** @brief Pinned or dirty pages remain after clean cache invalidation. */
+void page_cache_invalidate_node(const struct storage_node *node) { assert(node); }
 
 /** @brief Existing file mappings, cache pages and suspended writers block admission.
  * @return Zero when all conflicts are recognized.

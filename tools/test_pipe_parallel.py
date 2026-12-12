@@ -18,10 +18,11 @@ with tempfile.TemporaryDirectory(prefix="pipe-parallel-", dir=temporary) as dire
     (work / "pipe_entry.inc").write_text("\n\n".join(bodies))
     binary = work / "pipes"
     subprocess.run(["clang", "-std=gnu11", "-O1", "-g", "-pthread", "-Wall", "-Wextra",
-        "-Werror", "-Wno-unused-function", "-fsanitize=address,undefined",
+        "-Werror", "-Wno-unused-function", "-DCONFIG_SECCOMP_FILTER=1", "-fsanitize=address,undefined",
         "-fno-sanitize-recover=all", "-ffunction-sections", "-fdata-sections",
         "-Wl,--gc-sections", "-Iinclude", "-Iinclude/uapi", "-I" + str(work),
-        "tools/tests/pipe_parallel_test.c", "-o", str(binary)], cwd=ROOT, check=True)
+        "tools/tests/pipe_parallel_test.c", "kernel/sched/pid_namespace.c",
+        "-o", str(binary)], cwd=ROOT, check=True)
     subprocess.run([binary], cwd=ROOT, check=True, timeout=30)
     paging = (ROOT / "arch/x86_64/mm/paging.c").read_text()
     (work / "pipe_pages.inc").write_text("\n\n".join(function(paging, name) for name in (

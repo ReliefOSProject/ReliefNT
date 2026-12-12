@@ -25,6 +25,7 @@ uint32_t sched_current_pid(void) {return pid;}
 void storage_completion_notify(void) { ++completion_notifications; }
 struct task *sched_current_task(void) {return NULL;}
 uint64_t time_uptime_ms(void) {return 0;}
+void page_cache_invalidate_volume(uint32_t volume) {(void)volume;abort();}
 void console_log(enum console_log_level level,const char *format,...)
 {(void)level;(void)format;}
 void *kernel_malloc(size_t size) {void *p=malloc(size);if(p)++allocations;return p;}

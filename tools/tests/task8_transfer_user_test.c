@@ -21,6 +21,7 @@ static uintptr_t blocked, block_after_write;
 static bool contended, sync_wait;
 static unsigned writes, reads, releases, drains, refs, allocations;
 static unsigned expected_copy=3,file_size_signals;
+static int read_error;
 struct task *sched_current_task(void) { return &current; }
 struct task_file *task_file_for_io(struct task *task, int fd)
 { assert(task == &current); return fd == 3 ? &source : fd == 4 ? &destination : NULL; }
@@ -40,11 +41,17 @@ int vfs_path_stat(const struct vfs_path *path, struct linux_stat_abi *out)
 { assert(path == &source.path_ref); *out = (struct linux_stat_abi){.st_size = 32}; return 0; }
 int vfs_path_read_cursor(const struct vfs_path *path, uint64_t offset, void *buffer,
                          uint32_t capacity, uint32_t *read, struct storage_read_cursor *cursor)
-{ assert(path == &source.path_ref && offset == 1 && capacity == expected_copy && cursor); ++reads;
-  memcpy(buffer, "abc", expected_copy); *read = expected_copy; return 0; }
+{
+    assert(path == &source.path_ref && offset == 1 && capacity == expected_copy && cursor);
+    ++reads;
+    *read = read_error ? 1 : expected_copy;
+    memcpy(buffer, "abc", *read);
+    return read_error;
+}
 int vfs_path_write(const struct vfs_path *path, uint64_t offset, const void *bytes,
                    uint32_t length, uint32_t *written)
-{ assert(path == &destination.path_ref && offset == 2 && length == expected_copy && !memcmp(bytes, "abc", length));
+{ assert(path == &destination.path_ref && offset == 2 &&
+         length == (read_error ? 1u : expected_copy) && !memcmp(bytes, "abc", length));
   ++writes; *written = length; if (block_after_write) { blocked = block_after_write; contended = true; }
   return 0; }
 /** @brief Reject per-open writes in this stateless path-provider fixture. */
@@ -107,6 +114,17 @@ int main(void)
     assert(from==3 && to==4 && writes==2 && !file_size_signals);
     assert(syscall_copy_file_range(3,(uintptr_t)&from,4,(uintptr_t)&to,1,0)==-EFBIG);
     assert(from==3 && to==4 && writes==2 && file_size_signals==1 && !refs && !allocations);
+    current.limits.fsize.rlim_cur = LINUX_RLIM_INFINITY;
+    expected_copy = 3;
+    const int errors[] = {-EIO, -EAGAIN};
+    for (unsigned i = 0; i < sizeof(errors) / sizeof(errors[0]); ++i) {
+        from = 1;
+        to = 2;
+        read_error = errors[i];
+        assert(syscall_copy_file_range(3, (uintptr_t)&from, 4, (uintptr_t)&to, 3, 0) == 1);
+        assert(from == 2 && to == 3 && writes == 3 + i && !refs && !allocations);
+    }
+    assert(drains == 1);
     puts("PASS transfer: stable offsets, retained OFDs, completed provider and once-only output cursor");
     return 0;
 }

@@ -48,8 +48,8 @@ void kernel_spin_unlock(struct kernel_spinlock *lock) { assert(lock==&storage_tr
  * @param device Borrowed fixture identity. @param first First sector.
  * @param count Nonzero sector count.
  */
-void storage_filesystem_cache_event_device(const struct block_device *device,uint64_t first,uint32_t count)
-{ assert(execution && !transport_inside && device==(void *)(uintptr_t)1 && count && first+count<=64);++cache_events; }
+void storage_filesystem_cache_event_device(const struct block_device *device,uint64_t first,uint32_t count,bool raw)
+{ assert(!raw); assert(execution && !transport_inside && device==(void *)(uintptr_t)1 && count && first+count<=64);++cache_events; }
 /** @brief Return immutable fixture geometry. @param ref Device. @param info Output.
  * @return Zero. */
 int block_device_info(const struct block_device_ref *ref,struct block_device_info *info)
@@ -66,7 +66,7 @@ int block_device_read(const struct block_device_ref *ref,uint64_t first,uint32_t
   memcpy(out,disk+first*512,(size_t)count*512);transfers+=count;return 0; }
 /** @brief Write current fixture disk blocks. @param ref Device. @param first LBA.
  * @param count Blocks. @param in Source. @return Zero or injected errno. */
-int block_device_write(const struct block_device_ref *ref,uint64_t first,uint32_t count,const void *in)
+int block_device_write_native(const struct block_device_ref *ref,uint64_t first,uint32_t count,const void *in)
 { assert(execution && ref && ref->device && count<=2 && first+count<=64);++calls;if(injected && calls==2)return injected;
   memcpy(disk+first*512,in,(size_t)count*512);transfers+=count;return 0; }
 /** @brief Translate the fixture physical page. @param phys Aligned address. @return Pointer. */

@@ -35,11 +35,12 @@ class MemoryReclaimTests(unittest.TestCase):
                        "fs/vfs/lookup_cache.c", "fs/vfs/file.c", "fs/vfs/attributes.c",
                        "fs/vfs/exec_file.c"], ["-Werror"]),
             "protect": (["tools/tests/private_fault_dispatch_test.c", "arch/x86_64/interrupt/idt.c",
-                          "kernel/sched/core.c", "kernel/sched/accounting.c", "mm/cache/page_cache.c",
+                          "kernel/sched/core.c", "kernel/sched/accounting.c", "kernel/sched/tables.c",
+                          "mm/cache/page_cache.c",
                           "fs/vfs/mount_tree.c", "kernel/sched/user_namespace.c", "fs/vfs/lookup_cache.c",
                           "fs/vfs/file.c", "fs/vfs/open.c", "fs/vfs/attributes.c",
                           "fs/vfs/exec_file.c", "-Wl,--wrap=vfs_exec_source_get",
-                          "-Wl,--wrap=vfs_exec_source_put"], []),
+                          "-Wl,--wrap=vfs_exec_source_put"], ["-DRELIEFNT_TEST_REAL_SCHED_TABLES"]),
         }
         for name, (sources, flags) in cases.items():
             binary = str(Path(cls.temp.name) / name)

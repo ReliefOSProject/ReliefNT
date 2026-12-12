@@ -16,6 +16,7 @@ extern bool syscall_mm_unmap_file_page(const struct storage_node *, uint64_t, ui
 #define PAGE_CACHE_MAX 4096u
 #define PAGE_CACHE_OVERFLOW_ENTRIES 64u
 #define PAGE_CACHE_PAGE_SIZE 4096ULL
+#define PAGE_CACHE_BUFFERED_MAX_PAGES (128u * 1024u * 1024u / PAGE_CACHE_PAGE_SIZE)
 
 struct page_cache_overflow;
 struct page_cache_entry;
@@ -27,22 +28,23 @@ struct page_cache_entry {
     uint8_t size_authoritative;
     uint8_t dirty;
     uint8_t writeback;
+    bool buffered;
+    bool stale;
     bool key_size_uniform;
     uint32_t refs;
     uint32_t valid_bytes;
     uint64_t phys;
     uint64_t offset;
-    uint64_t serial;
     struct storage_node node;
     struct page_cache_overflow *owner;
     struct page_cache_entry *free_next;
     struct page_cache_entry *dirty_next, *dirty_prev;
+    struct page_cache_entry *idle_next, *idle_prev;
     struct cache_tree_link key_tree, phys_tree;
 };
 
-/* Fixed slots bound ordinary idle retention. Overflow contains pinned pages
- * and also idle pages that cannot safely be discarded. Empty overflow chunks
- * may be kept for reuse by budgeted reclaim, which only returns data frames. */
+/* Overflow holds pinned and dirty pages and extends idle buffered-read
+ * capacity. Frame-only reclaim keeps empty chunks available for reuse. */
 struct page_cache_overflow {
     struct page_cache_overflow *next, *prev, *available_next, *available_prev;
     struct page_cache_entry *free_head;
@@ -55,6 +57,7 @@ static struct page_cache_overflow *overflow;
 static struct page_cache_overflow *available_overflow;
 static struct page_cache_entry *fixed_free, *key_root, *phys_root;
 static struct page_cache_entry *dirty_head, *dirty_tail;
+static struct page_cache_entry *idle_head, *idle_tail;
 static struct page_cache_report cache_report;
 #ifdef RELIEFNT_CACHE_PROBE
 /** @brief Test-only observer for cache work; absent from production builds.
@@ -68,7 +71,6 @@ extern void page_cache_test_probe(unsigned kind);
 #endif
 static struct kernel_spinlock cache_lock;
 static uint32_t cache_hits;
-static uint64_t cache_serial;
 /* The cursor is protected by cache_lock. Every chunk unlink advances it before
  * the chunk is freed, so no unowned overflow pointer survives retirement. */
 static struct page_cache_overflow *pressure_chunk;
@@ -162,8 +164,8 @@ static int compare_key(const struct storage_node *a, uint64_t ao,
                        const struct storage_node *b, uint64_t bo)
 {
     int c;
-    if ((c=compare_u64(a->type,b->type)) ||
-        (c=compare_u64(a->volume_id,b->volume_id)) ||
+    if ((c=compare_u64(a->volume_id,b->volume_id)) ||
+        (c=compare_u64(a->type,b->type)) ||
         (c=compare_u64(a->mount_generation,b->mount_generation))) return c;
     uint32_t ak=clustered_kind(a->flags), bk=clustered_kind(b->flags);
     bool ac=ak && a->inode_generation, bc=bk && b->inode_generation;
@@ -349,9 +351,9 @@ static struct page_cache_entry *find_entry(const struct storage_node *node,
     return NULL;
 }
 
-/** @brief Find the first cached page of an inode at or beyond offset. */
-static struct page_cache_entry *find_at_or_after(const struct storage_node *node,
-                                                  uint64_t offset)
+/* Lower bound in the live identity index. Caller holds cache_lock. */
+static struct page_cache_entry *find_key_at_or_after(const struct storage_node *node,
+                                                     uint64_t offset)
 {
     struct page_cache_entry *entry = key_root, *first = NULL;
     while (entry) {
@@ -361,7 +363,15 @@ static struct page_cache_entry *find_at_or_after(const struct storage_node *node
             entry = entry->key_tree.left;
         } else entry = entry->key_tree.right;
     }
-    return first && page_cache_same_inode(&first->node, node) ? first : NULL;
+    return first;
+}
+
+/** @brief Find the first cached page of an inode at or beyond offset. */
+static struct page_cache_entry *find_at_or_after(const struct storage_node *node,
+                                                  uint64_t offset)
+{
+    struct page_cache_entry *entry = find_key_at_or_after(node, offset);
+    return entry && page_cache_same_inode(&entry->node, node) ? entry : NULL;
 }
 
 /** @brief Bound an inode size to the valid prefix of one file page.
@@ -440,6 +450,27 @@ static bool reloadable_node(const struct storage_node *node)
 static bool reclaimable(const struct page_cache_entry *entry)
 {
     return entry->used && !entry->retired && entry->clean && entry->refs == 0;
+}
+
+/* Only unreferenced, reclaimable pages participate in the eviction order. */
+static void idle_add(struct page_cache_entry *entry)
+{
+    entry->idle_prev = idle_tail;
+    entry->idle_next = NULL;
+    if (idle_tail) idle_tail->idle_next = entry;
+    else idle_head = entry;
+    idle_tail = entry;
+    ++cache_report.reclaimable;
+}
+
+static void idle_remove(struct page_cache_entry *entry)
+{
+    if (entry->idle_prev) entry->idle_prev->idle_next = entry->idle_next;
+    else idle_head = entry->idle_next;
+    if (entry->idle_next) entry->idle_next->idle_prev = entry->idle_prev;
+    else idle_tail = entry->idle_prev;
+    entry->idle_next = entry->idle_prev = NULL;
+    --cache_report.reclaimable;
 }
 
 /* Free fixed slots and overflow owners with free slots are linked directly.
@@ -529,7 +560,7 @@ static uint64_t detach_entry(struct page_cache_entry *entry, bool idle_clean)
     uint64_t phys=entry->phys;
     struct page_cache_overflow *owner=entry->owner;
     --cache_report.resident;
-    if (idle_clean) --cache_report.reclaimable;
+    if (idle_clean) idle_remove(entry);
     clear_dirty(entry);
     if (!entry->retired) key_root=tree_remove(key_root,entry,false);
     phys_root=tree_remove(phys_root,entry,true);
@@ -542,6 +573,20 @@ static uint64_t detach_entry(struct page_cache_entry *entry, bool idle_clean)
     }
     return phys;
 }
+
+/* Terminal releases can also return an empty metadata chunk to the heap. */
+static uint64_t detach_and_trim(struct page_cache_entry *entry,
+                                struct page_cache_overflow **empty)
+{
+    struct page_cache_overflow *owner = entry->owner;
+    uint64_t physical = detach_entry(entry, reclaimable(entry));
+    if (owner && !owner->used) {
+        overflow_unlink(owner);
+        *empty = owner;
+    }
+    return physical;
+}
+
 /** @brief Hide one cache identity without invalidating existing frame pins.
  * @param entry Nonnull cache-owned live or already-retired entry under cache_lock.
  * Removes its identity index once and adjusts reclaimability; physical index,
@@ -550,7 +595,7 @@ static uint64_t detach_entry(struct page_cache_entry *entry, bool idle_clean)
 static void retire_entry(struct page_cache_entry *entry)
 {
     if (entry->retired) return;
-    if (reclaimable(entry)) --cache_report.reclaimable;
+    if (reclaimable(entry)) idle_remove(entry);
     key_root=tree_remove(key_root,entry,false); entry->retired=1;
 }
 
@@ -560,33 +605,20 @@ static void retire_entry(struct page_cache_entry *entry)
  */
 static void retain_entry(struct page_cache_entry *entry)
 {
-    if (reclaimable(entry)) --cache_report.reclaimable;
+    if (reclaimable(entry)) idle_remove(entry);
     if (entry->refs != UINT32_MAX) ++entry->refs;
 }
 
-/** @brief Find unused capacity first, optionally then a replaceable cache slot.
- * @param owner Required output, set to the overflow owner or NULL for a fixed slot.
- * @param replace Whether this caller may inspect clean replacement candidates.
- * @return Borrowed free or replaceable slot, or NULL; valid only while
- * cache_lock remains held. Merely observing a slot transfers no frame or entry
- * ownership and does not remove it from its free list or indexes.
- */
-static struct page_cache_entry *find_slot(struct page_cache_overflow **owner, bool replace)
+/* Buffered reads can grow to their limit. Ordinary loads prefer free slots,
+ * and faults leave eviction to the outer reclaimer. Caller holds cache_lock. */
+static struct page_cache_entry *find_slot(bool fault, uint32_t read_limit)
 {
-    *owner = NULL;
+    if (read_limit && cache_report.resident >= read_limit) return idle_head;
     CACHE_PROBE(3);
     if (fixed_free) return fixed_free;
     CACHE_PROBE(3);
-    if (available_overflow) { CACHE_PROBE(3); *owner=available_overflow; return available_overflow->free_head; }
-    if (!replace) return NULL;
-    for (uint32_t i = 0; i < PAGE_CACHE_MAX; ++i) {
-        CACHE_PROBE(4);
-        if (reclaimable(&entries[i])) return &entries[i];
-    }
-    for (struct page_cache_overflow *chunk = overflow; chunk; chunk = chunk->next)
-        for (uint32_t i = 0; i < PAGE_CACHE_OVERFLOW_ENTRIES; ++i)
-            { CACHE_PROBE(4); if (reclaimable(&chunk->entries[i])) { *owner = chunk; return &chunk->entries[i]; } }
-    return NULL;
+    if (available_overflow) return available_overflow->free_head;
+    return fault || read_limit ? NULL : idle_head;
 }
 
 /** @brief Initialize the early boot cache before any users or outstanding frames.
@@ -597,7 +629,8 @@ void page_cache_init(void)
     kernel_spin_init(&cache_lock);
     overflow = available_overflow = NULL; fixed_free=key_root=phys_root=NULL;
     dirty_head = dirty_tail = NULL;
-    cache_report=(struct page_cache_report){0}; cache_hits = 0; cache_serial = 0;
+    idle_head = idle_tail = NULL;
+    cache_report=(struct page_cache_report){0}; cache_hits = 0;
     pressure_chunk = NULL; pressure_fixed_index = pressure_chunk_index = 0;
     pressure_in_overflow = pressure_cycle_pending = false;
     pressure_epoch = 0;
@@ -619,13 +652,14 @@ int page_cache_lookup(const struct storage_node *node, uint64_t offset, uint64_t
     if (!node || !phys || (offset & (PAGE_CACHE_PAGE_SIZE - 1ULL))) return -1;
     kernel_spin_lock_irqsave(&cache_lock, &flags);
     struct page_cache_entry *entry = find_entry(node, offset);
-    if (entry && requested_bytes(entry,node)>entry->valid_bytes) entry=NULL;
+    if (entry && ((entry->stale && !entry->dirty) ||
+                  requested_bytes(entry,node)>entry->valid_bytes)) entry=NULL;
     if (entry) { retain_entry(entry); ++cache_hits; *phys = entry->phys; }
     kernel_spin_unlock_irqrestore(&cache_lock, flags);
     return entry ? 0 : -1;
 }
 
-/** @brief Merge a successfully loaded page's newly valid suffix into a pinned hit.
+/** @brief Refresh a stale clean page or extend a pinned hit's valid suffix.
  * @param node Requested snapshot. @param existing Retained resident frame.
  * @param loaded Independently owned fully loaded frame.
  * @return Zero or negative if terminal retirement won the publication race.
@@ -642,9 +676,15 @@ static int merge_loaded_tail(const struct storage_node *node,uint64_t existing,u
         kernel_spin_unlock_irqrestore(&cache_lock,flags); return -1;
     }
     uint32_t end=requested_bytes(entry,node);
-    if (end>entry->valid_bytes) {
-        __builtin_memcpy(destination+entry->valid_bytes,source+entry->valid_bytes,end-entry->valid_bytes);
+    bool refresh = entry->stale && !entry->dirty;
+    uint32_t begin = refresh ? 0 : entry->valid_bytes;
+    if (end > begin) {
+        __builtin_memcpy(destination + begin, source + begin, end - begin);
         entry->valid_bytes=end;
+    }
+    if (refresh) {
+        entry->valid_bytes = end;
+        entry->stale = false;
     }
     if (!entry->size_authoritative && node->size>entry->node.size) entry->node.size=node->size;
     kernel_spin_unlock_irqrestore(&cache_lock,flags); return 0;
@@ -674,11 +714,53 @@ static int refresh_hit(const struct storage_node *node,page_cache_loader loader,
     *phys=existing; return 0;
 }
 
+struct buffered_page {
+    const uint8_t *bytes;
+    uint32_t length;
+};
+
+/* Fill an already resident suffix without replacing valid mmap data. */
+static void extend_buffered_page(struct page_cache_entry *entry,
+                                 const struct storage_node *node,
+                                 const struct buffered_page *input, uint32_t first)
+{
+    uint32_t valid = requested_bytes(entry, node);
+    uint32_t end = first + input->length;
+    if (end > valid) end = valid;
+    bool refresh = entry->stale && !entry->dirty;
+    uint32_t begin = refresh ? 0 : entry->valid_bytes;
+    if (first <= begin && end > begin && (!refresh || end == valid)) {
+        uint8_t *page = mm_phys_to_virt(entry->phys);
+        __builtin_memcpy(page + begin, input->bytes + (begin - first), end - begin);
+        entry->valid_bytes = end;
+        entry->stale = false;
+    }
+}
+
+static uint64_t alloc_buffered_page(const struct buffered_page *input)
+{
+    if (mm_alloc_file_page_copy)
+        return mm_alloc_file_page_copy(input->bytes, input->length);
+    /* Standalone cache fixtures provide the ordinary page allocator. */
+    uint64_t physical = mm_alloc_accounted_page(NULL, MEMCG_FILE);
+    if (physical) {
+        uint8_t *page = mm_phys_to_virt(physical);
+        __builtin_memcpy(page, input->bytes, input->length);
+        if (input->length < PAGE_CACHE_PAGE_SIZE)
+            __builtin_memset(page + input->length, 0, PAGE_CACHE_PAGE_SIZE - input->length);
+    }
+    return physical;
+}
+
 /** @brief Load and retain a file page without exposing a partial replacement.
  * @param node Borrowed key. @param offset Aligned file offset.
- * @param loader Provider of the complete reproducible page. @param context Borrowed loader context.
+ * @param loader Provider of the complete reproducible page for a mapping load.
+ * @param context Borrowed loader context or fully initialized buffered data.
  * @param fault True to defer all clean replacement and reclaim to fault pressure.
- * @param phys Required output on success. @return Zero, PAGE_CACHE_FULL,
+ * @param read_limit Maximum resident pages after optional buffered admission,
+ * or zero for an ordinary mapping load.
+ * @param phys Required output for a retained load, NULL for optional read
+ * admission. @return Zero, PAGE_CACHE_FULL,
  * -ENOMEM for a frame/loader allocation failure, or another negative failure.
  * Slot availability is checked before PMM/provider work, then rechecked at
  * publication. A failed load leaves the old entry intact, except a separately
@@ -686,49 +768,59 @@ static int refresh_hit(const struct storage_node *node,page_cache_loader loader,
  */
 static int page_cache_load_internal(const struct storage_node *node, uint64_t offset,
                                     page_cache_loader loader, void *context, uint64_t *phys,
-                                    bool fault)
+                                    bool fault, uint32_t read_limit)
 {
     uint64_t flags, page, evicted = 0;
     struct page_cache_overflow *spare = NULL;
     bool attempted = false;
-    if (!node || !phys || (offset & (PAGE_CACHE_PAGE_SIZE - 1ULL))) return -1;
+    if (!node || (!phys && !read_limit) || (offset & (PAGE_CACHE_PAGE_SIZE - 1ULL)))
+        return -1;
 
     /* Select available capacity before taking a physical frame. No slot pointer
      * escapes the lock: another caller may pin, invalidate or consume it. */
     for (;;) {
-        struct page_cache_overflow *owner;
         kernel_spin_lock_irqsave(&cache_lock, &flags);
         struct page_cache_entry *entry = find_entry(node, offset);
         if (entry) {
+            if (read_limit) {
+                extend_buffered_page(entry, node, context, 0);
+                kernel_spin_unlock_irqrestore(&cache_lock, flags);
+                kernel_free(spare);
+                return 0;
+            }
             retain_entry(entry); ++cache_hits;
-            bool needs_refresh=requested_bytes(entry,node)>entry->valid_bytes;
+            bool needs_refresh = (entry->stale && !entry->dirty) ||
+                                 requested_bytes(entry,node)>entry->valid_bytes;
             uint64_t existing=entry->phys;
             kernel_spin_unlock_irqrestore(&cache_lock, flags);
             kernel_free(spare);
             if (needs_refresh) return refresh_hit(node,loader,context,existing,phys,fault);
             *phys=existing; return 0;
         }
-        if (!loader) {
+        if (!loader && !read_limit) {
             kernel_spin_unlock_irqrestore(&cache_lock, flags);
             kernel_free(spare); return -1;
         }
-        bool available = find_slot(&owner, !fault) != NULL || spare != NULL;
+        bool capped = read_limit && cache_report.resident >= read_limit;
+        bool available = find_slot(fault, read_limit) || (!capped && spare);
         kernel_spin_unlock_irqrestore(&cache_lock, flags);
         if (available) break;
+        if (capped) { kernel_free(spare); return PAGE_CACHE_FULL; }
         if (attempted) return fault ? -ENOMEM : PAGE_CACHE_FULL;
         spare = kernel_malloc(sizeof(*spare));
         if (spare) *spare = (struct page_cache_overflow){0};
         attempted = true;
     }
 
-    page = mm_alloc_accounted_page(NULL, MEMCG_FILE);
+    page = read_limit ? alloc_buffered_page(context) : mm_alloc_accounted_page(NULL, MEMCG_FILE);
     if (!page) {
         /* A concurrently published hit needs no frame and must not evict. */
-        if (!page_cache_lookup(node, offset, phys)) { kernel_free(spare); return 0; }
-        if (!fault && page_cache_reclaim(1)) page = mm_alloc_accounted_page(NULL, MEMCG_FILE);
+        if (phys && !page_cache_lookup(node, offset, phys)) { kernel_free(spare); return 0; }
+        if (!fault && !read_limit && page_cache_reclaim(1))
+            page = mm_alloc_accounted_page(NULL, MEMCG_FILE);
         if (!page) { kernel_free(spare); return -ENOMEM; }
     }
-    int result = loader(page, context);
+    int result = read_limit ? 0 : loader(page, context);
     if (result < 0) {
         mm_free_page(page); kernel_free(spare);
         return result == -ENOMEM || result == -EAGAIN ? result : -1;
@@ -739,8 +831,16 @@ static int page_cache_load_internal(const struct storage_node *node, uint64_t of
         kernel_spin_lock_irqsave(&cache_lock, &flags);
         struct page_cache_entry *entry = find_entry(node, offset);
         if (entry) {
+            if (read_limit) {
+                extend_buffered_page(entry, node, context, 0);
+                kernel_spin_unlock_irqrestore(&cache_lock, flags);
+                mm_free_page(page);
+                kernel_free(spare);
+                return 0;
+            }
             retain_entry(entry); ++cache_hits;
-            bool needs_refresh=requested_bytes(entry,node)>entry->valid_bytes;
+            bool needs_refresh = (entry->stale && !entry->dirty) ||
+                                 requested_bytes(entry,node)>entry->valid_bytes;
             uint64_t existing=entry->phys;
             kernel_spin_unlock_irqrestore(&cache_lock, flags);
             int result=needs_refresh ? merge_loaded_tail(node,existing,page) : 0;
@@ -748,32 +848,35 @@ static int page_cache_load_internal(const struct storage_node *node, uint64_t of
             if (result<0) { page_cache_release(existing); return -1; }
             *phys=existing; return 0;
         }
-        if (cache_serial == UINT64_MAX) {
-            kernel_spin_unlock_irqrestore(&cache_lock, flags);
-            mm_free_page(page); kernel_free(spare); return PAGE_CACHE_FULL;
-        }
-        entry = find_slot(&owner, !fault);
-        if (!entry && spare) {
+        bool capped = read_limit && cache_report.resident >= read_limit;
+        entry = find_slot(fault, read_limit);
+        if (!entry && spare && !capped) {
             overflow_link(spare); spare = NULL;
-            entry = find_slot(&owner, false);
+            entry = find_slot(fault, read_limit);
         }
         if (entry) {
             if (entry->used) evicted=detach_entry(entry,true);
             entry=take_free(&owner);
+            uint32_t valid = page_valid_bytes(node->size, offset);
             *entry = (struct page_cache_entry){.used = 1,
-                .clean = reloadable_node(node) && offset < node->size,
-                .refs = 1, .valid_bytes = page_valid_bytes(node->size,offset),
-                .phys = page, .offset = offset, .serial = ++cache_serial, .node = *node,
+                .clean = reloadable_node(node) && valid,
+                .buffered = read_limit != 0,
+                .size_authoritative = read_limit != 0,
+                .key_size_uniform = read_limit && valid == PAGE_CACHE_PAGE_SIZE,
+                .refs = phys ? 1 : 0, .valid_bytes = valid,
+                .phys = page, .offset = offset, .node = *node,
                 .owner = owner};
             key_root=tree_insert(key_root,entry,false);
             phys_root=tree_insert(phys_root,entry,true);
             ++cache_report.resident;
-            *phys = page;
+            if (phys) *phys = page;
+            else if (reclaimable(entry)) idle_add(entry);
             kernel_spin_unlock_irqrestore(&cache_lock, flags);
             if (evicted) mm_free_page(evicted);
             kernel_free(spare); return 0;
         }
         kernel_spin_unlock_irqrestore(&cache_lock, flags);
+        if (capped) { mm_free_page(page); kernel_free(spare); return PAGE_CACHE_FULL; }
         if (attempted) { mm_free_page(page); return fault ? -ENOMEM : PAGE_CACHE_FULL; }
         spare = kernel_malloc(sizeof(*spare));
         if (spare) *spare = (struct page_cache_overflow){0};
@@ -789,7 +892,7 @@ static int page_cache_load_internal(const struct storage_node *node, uint64_t of
  */
 int page_cache_load(const struct storage_node *node, uint64_t offset,
                     page_cache_loader loader, void *context, uint64_t *phys)
-{ return page_cache_load_internal(node, offset, loader, context, phys, false); }
+{ return page_cache_load_internal(node, offset, loader, context, phys, false, 0); }
 
 /** @brief Load a fault page without unbounded clean-frame replacement/reclaim.
  * @param node Borrowed key. @param offset Aligned file offset.
@@ -800,12 +903,12 @@ int page_cache_load(const struct storage_node *node, uint64_t offset,
  */
 int page_cache_load_fault(const struct storage_node *node, uint64_t offset,
                           page_cache_loader loader, void *context, uint64_t *phys)
-{ return page_cache_load_internal(node, offset, loader, context, phys, true); }
+{ return page_cache_load_internal(node, offset, loader, context, phys, true, 0); }
 
 /** @brief Release one retained cache reference.
  * @param phys Owned aligned cache frame; zero or unknown is a no-op.
- * Idle clean overflow is detached under cache_lock and returned outside it;
- * dirty/unknown and saturated entries remain resident.
+ * Ordinary idle clean overflow and stale pages are detached under cache_lock
+ * and returned outside it. Buffered entries may stay on the clean eviction list.
  */
 void page_cache_release(uint64_t phys)
 {
@@ -815,15 +918,14 @@ void page_cache_release(uint64_t phys)
     kernel_spin_lock_irqsave(&cache_lock, &flags);
     struct page_cache_entry *entry=find_phys(phys);
     if (entry) {
-        bool was_reclaimable=reclaimable(entry);
+        bool last = entry->refs == 1;
         if (entry->refs && entry->refs != UINT32_MAX) --entry->refs;
         bool now_reclaimable=reclaimable(entry);
-        if (!was_reclaimable && now_reclaimable) ++cache_report.reclaimable;
+        if (last && now_reclaimable) idle_add(entry);
         struct page_cache_overflow *owner=entry->owner;
-        if ((owner && now_reclaimable) || (entry->retired && !entry->refs)) {
-            released=detach_entry(entry,now_reclaimable);
-            if (owner && !owner->used) { overflow_unlink(owner); empty=owner; }
-        }
+        if ((now_reclaimable && (entry->stale || (owner && !entry->buffered))) ||
+            (entry->retired && !entry->refs))
+            released = detach_and_trim(entry, &empty);
     }
     kernel_spin_unlock_irqrestore(&cache_lock, flags);
     if (released) mm_free_page(released);
@@ -868,7 +970,7 @@ void page_cache_note_write(uint64_t phys)
     uint64_t flags; kernel_spin_lock_irqsave(&cache_lock, &flags);
     struct page_cache_entry *entry = find_phys(phys);
     if (entry && !entry->retired) {
-        if (reclaimable(entry)) --cache_report.reclaimable;
+        if (reclaimable(entry)) idle_remove(entry);
         if (!entry->dirty) {
             entry->dirty = 1;
             entry->dirty_prev = dirty_tail;
@@ -880,6 +982,81 @@ void page_cache_note_write(uint64_t phys)
         entry->clean = 0;
     }
     kernel_spin_unlock_irqrestore(&cache_lock, flags);
+}
+
+uint32_t page_cache_read_prefix(const struct storage_node *node, uint64_t offset,
+                               void *bytes, uint32_t length, uint32_t *miss)
+{
+    uint32_t copied = 0;
+    *miss = length;
+    while (copied < length) {
+        uint64_t pos = offset + copied;
+        uint64_t base = pos & ~(PAGE_CACHE_PAGE_SIZE - 1);
+        uint32_t in_page = pos - base;
+        uint64_t flags;
+        kernel_spin_lock_irqsave(&cache_lock, &flags);
+        struct page_cache_entry *entry = find_entry(node, base);
+        uint32_t valid = entry && (!entry->stale || entry->dirty) ? entry->valid_bytes : 0;
+        if (valid <= in_page) {
+            if (!copied) {
+                entry = find_at_or_after(node, base + 1);
+                if (entry && entry->offset - pos < length) *miss = entry->offset - pos;
+            }
+            kernel_spin_unlock_irqrestore(&cache_lock, flags);
+            break;
+        }
+        uint32_t take = valid - in_page;
+        if (take > length - copied) take = length - copied;
+        const uint8_t *page = mm_phys_to_virt(entry->phys);
+        __builtin_memcpy((uint8_t *)bytes + copied, page + in_page, take);
+        if (reclaimable(entry) && entry != idle_tail) {
+            idle_remove(entry);
+            idle_add(entry);
+        }
+        ++cache_hits;
+        kernel_spin_unlock_irqrestore(&cache_lock, flags);
+        copied += take;
+        if (valid < PAGE_CACHE_PAGE_SIZE) break;
+    }
+    return copied;
+}
+
+void page_cache_store_read(const struct storage_node *node, uint64_t offset,
+                           const void *bytes, uint32_t length)
+{
+    if (!length || length > UINT64_MAX - offset || !reloadable_node(node)) return;
+    /* Buffered reads share up to one eighth of RAM or 128 MiB of idle
+     * retention. Stop optional allocations before free memory runs low. */
+    uint64_t memory_kib = mm_total_memory_kib();
+    uint64_t pages = memory_kib / (8 * (PAGE_CACHE_PAGE_SIZE / 1024));
+    uint32_t limit = pages < PAGE_CACHE_BUFFERED_MAX_PAGES ? pages : PAGE_CACHE_BUFFERED_MAX_PAGES;
+    uint64_t floor = memory_kib / 32;
+    if (floor < 1024) floor = 1024;
+    bool admit = limit && mm_free_memory_kib() > floor;
+    const uint8_t *input = bytes;
+    while (length) {
+        uint64_t base = offset & ~(PAGE_CACHE_PAGE_SIZE - 1);
+        uint32_t first = offset - base;
+        uint32_t take = PAGE_CACHE_PAGE_SIZE - first;
+        if (take > length) take = length;
+        struct buffered_page load = {.bytes = input, .length = take};
+
+        /* A new page must represent every file byte through the current EOF.
+         * A short or unaligned read can still complete a resident suffix. */
+        if (admit && !first && take == page_valid_bytes(node->size, base)) {
+            if (page_cache_load_internal(node, base, NULL, &load, NULL, false, limit))
+                admit = false;
+        } else {
+            uint64_t flags;
+            kernel_spin_lock_irqsave(&cache_lock, &flags);
+            struct page_cache_entry *entry = find_entry(node, base);
+            if (entry) extend_buffered_page(entry, node, &load, first);
+            kernel_spin_unlock_irqrestore(&cache_lock, flags);
+        }
+        offset += take;
+        input += take;
+        length -= take;
+    }
 }
 
 /** @brief Reconcile resident pages with a committed native file transfer. */
@@ -986,8 +1163,9 @@ int page_cache_writeback(uint32_t volume, const struct storage_node *node,
         bool was_last = entry == last;
         if (entry->writeback == 2 && !sync_error) {
             clear_dirty(entry);
+            entry->stale = false;
             entry->clean = !entry->retired && reloadable_node(&entry->node);
-            if (reclaimable(entry)) ++cache_report.reclaimable;
+            if (reclaimable(entry)) idle_add(entry);
         } else if (entry->writeback) defer_dirty(entry);
         entry->writeback = 0;
         if (was_last) break;
@@ -1027,20 +1205,7 @@ uint64_t page_cache_reclaimable_pages(void)
  */
 static uint64_t detach_clean(void)
 {
-    for (uint32_t i = 0; i < PAGE_CACHE_MAX; ++i) {
-        if (reclaimable(&entries[i])) {
-            return detach_entry(&entries[i],true);
-        }
-    }
-    for (struct page_cache_overflow *chunk = overflow; chunk; chunk = chunk->next) {
-        for (uint32_t i = 0; i < PAGE_CACHE_OVERFLOW_ENTRIES; ++i) {
-            struct page_cache_entry *entry = &chunk->entries[i];
-            if (reclaimable(entry)) {
-                return detach_entry(entry,true);
-            }
-        }
-    }
-    return 0;
+    return idle_head ? detach_entry(idle_head, true) : 0;
 }
 
 /** @brief Return up to budget_pages clean, unreferenced data frames to PMM.
@@ -1204,141 +1369,82 @@ uint64_t page_cache_pressure_epoch(void)
     return result;
 }
 
-/** @brief Drop matching idle clean pages without holding cache_lock across PMM.
- * @param node Borrowed type/volume/inode identity, nullable for a no-op.
- * @return None; pinned and non-discardable entries remain resident.
- */
+/* Walk the inode or volume by identity. The execution writer excludes new
+ * file-page publication and volume reuse across the unlocked releases. */
+static void invalidate_entries(uint32_t volume, const struct storage_node *node,
+                               uint64_t start, uint64_t end, bool stale_pins)
+{
+    struct storage_node key = node ? *node : (struct storage_node){.volume_id = volume};
+    uint64_t cursor = start & ~(PAGE_CACHE_PAGE_SIZE - 1);
+    for (;;) {
+        struct page_cache_overflow *empty = NULL;
+        uint64_t flags, physical = 0;
+        kernel_spin_lock_irqsave(&cache_lock, &flags);
+        struct page_cache_entry *entry = find_key_at_or_after(&key, cursor);
+        if (!entry || entry->node.volume_id != volume ||
+            (node && (entry->offset >= end || !page_cache_same_inode(&entry->node, node)))) {
+            kernel_spin_unlock_irqrestore(&cache_lock, flags);
+            break;
+        }
+        key = entry->node;
+        cursor = entry->offset + 1;
+        if (reclaimable(entry))
+            physical = detach_and_trim(entry, &empty);
+        else if (stale_pins && entry->clean)
+            entry->stale = true;
+        kernel_spin_unlock_irqrestore(&cache_lock, flags);
+        if (physical) mm_free_page(physical);
+        kernel_free(empty);
+    }
+}
+
 void page_cache_invalidate_node(const struct storage_node *node)
 {
-    if (!node) return;
-    for (;;) {
-        uint64_t flags, phys = 0;
-        kernel_spin_lock_irqsave(&cache_lock, &flags);
-        for (uint32_t i = 0; i < PAGE_CACHE_MAX; ++i) {
-            if (reclaimable(&entries[i]) && page_cache_same_inode(&entries[i].node, node)) {
-                phys = detach_entry(&entries[i],true); break;
-            }
-        }
-        if (!phys) {
-            for (struct page_cache_overflow *chunk = overflow; chunk && !phys; chunk = chunk->next) {
-                for (uint32_t i = 0; i < PAGE_CACHE_OVERFLOW_ENTRIES; ++i) {
-                    struct page_cache_entry *entry = &chunk->entries[i];
-                    if (reclaimable(entry) && page_cache_same_inode(&entry->node, node)) {
-                        phys = detach_entry(entry,true); break;
-                    }
-                }
-            }
-        }
-        kernel_spin_unlock_irqrestore(&cache_lock, flags);
-        if (!phys) break;
-        mm_free_page(phys);
-    }
+    if (node) invalidate_entries(node->volume_id, node, 0, UINT64_MAX, false);
 }
 
-/** @brief Release idle entries previously marked retired.
- * @return None; pinned retired entries remain owned until their last release.
- * PMM and heap releases occur only after cache_lock is released.
- */
-static void release_retired_entries(void)
+void page_cache_invalidate_data(const struct storage_node *node, uint64_t offset, uint64_t length)
 {
-    uint64_t flags;
+    if (node && length && length <= UINT64_MAX - offset)
+        invalidate_entries(node->volume_id, node, offset, offset + length, true);
+}
+
+void page_cache_invalidate_volume(uint32_t volume)
+{
+    invalidate_entries(volume, NULL, 0, UINT64_MAX, true);
+}
+
+/* Retire terminal identities while leaving their outstanding physical pins
+ * owned. Idle frames and metadata are released without cache_lock. */
+static void forget_entries(uint32_t volume, const struct storage_node *node)
+{
+    struct storage_node key = node ? *node : (struct storage_node){.volume_id = volume};
     for (;;) {
-        uint64_t phys = 0;
         struct page_cache_overflow *empty = NULL;
+        uint64_t flags, physical = 0;
         kernel_spin_lock_irqsave(&cache_lock, &flags);
-        for (uint32_t i = 0; i < PAGE_CACHE_MAX; ++i) {
-            if (entries[i].used && entries[i].retired && !entries[i].refs) {
-                phys = detach_entry(&entries[i],false); break;
-            }
+        struct page_cache_entry *entry = find_key_at_or_after(&key, 0);
+        if (!entry || entry->node.volume_id != volume ||
+            (node && !page_cache_same_inode(&entry->node, node))) {
+            kernel_spin_unlock_irqrestore(&cache_lock, flags);
+            break;
         }
-        if (!phys) {
-            for (struct page_cache_overflow **link = &overflow; *link && !phys; link = &(*link)->next) {
-                struct page_cache_overflow *chunk = *link;
-                for (uint32_t i = 0; i < PAGE_CACHE_OVERFLOW_ENTRIES; ++i) {
-                    struct page_cache_entry *entry = &chunk->entries[i];
-                    if (entry->used && entry->retired && !entry->refs) {
-                        phys = detach_entry(entry,false);
-                        if (!chunk->used) { overflow_unlink(chunk); empty = chunk; }
-                        break;
-                    }
-                }
-                if (empty) break;
-            }
-        }
+        if (entry->refs) retire_entry(entry);
+        else physical = detach_and_trim(entry, &empty);
         kernel_spin_unlock_irqrestore(&cache_lock, flags);
-        if (!phys) break;
-        mm_free_page(phys); kernel_free(empty);
+        if (physical) mm_free_page(physical);
+        kernel_free(empty);
     }
 }
 
-/** @brief Retire a destroyed inode's keys while preserving outstanding pins.
- * @param node Exact destroyed identity, nullable for a no-op.
- * @return None. Caller serializes terminal destruction and reuse against loads.
- */
 void page_cache_forget_node(const struct storage_node *node)
 {
-    if (!node) return;
-    uint64_t flags;
-    kernel_spin_lock_irqsave(&cache_lock, &flags);
-    for (uint32_t i = 0; i < PAGE_CACHE_MAX; ++i)
-        if (entries[i].used && page_cache_same_inode(&entries[i].node, node)) retire_entry(&entries[i]);
-    for (struct page_cache_overflow *chunk = overflow; chunk; chunk = chunk->next)
-        for (uint32_t i = 0; i < PAGE_CACHE_OVERFLOW_ENTRIES; ++i)
-            if (chunk->entries[i].used && page_cache_same_inode(&chunk->entries[i].node, node))
-                retire_entry(&chunk->entries[i]);
-    kernel_spin_unlock_irqrestore(&cache_lock, flags);
-    release_retired_entries();
+    if (node) forget_entries(node->volume_id, node);
 }
 
-/** @brief Retire cache identities when a volume is authoritatively purged.
- * @param volume Volume slot under storage execution ownership.
- * @return None; physical pins survive until their final release. The caller
- * excludes new file faults and volume reuse; no cache lock spans frame frees.
- */
 void page_cache_forget_volume(uint32_t volume)
 {
-    uint64_t flags;
-    kernel_spin_lock_irqsave(&cache_lock, &flags);
-    for (uint32_t i = 0; i < PAGE_CACHE_MAX; ++i)
-        if (entries[i].used && entries[i].node.volume_id == volume) retire_entry(&entries[i]);
-    for (struct page_cache_overflow *chunk = overflow; chunk; chunk = chunk->next)
-        for (uint32_t i = 0; i < PAGE_CACHE_OVERFLOW_ENTRIES; ++i)
-            if (chunk->entries[i].used && chunk->entries[i].node.volume_id == volume)
-                retire_entry(&chunk->entries[i]);
-    kernel_spin_unlock_irqrestore(&cache_lock, flags);
-    release_retired_entries();
-}
-
-/** @brief Find the next old entry intersecting a committed zero range.
- * @param node Stable inode identity. @param start First byte. @param end Exclusive end.
- * @param after Last visited serial. @param cutoff Final serial at operation start.
- * @return Lowest unvisited matching entry, under cache_lock, or NULL.
- */
-static struct page_cache_entry *next_zero_entry(const struct storage_node *node,
-                                                 uint64_t start, uint64_t end,
-                                                 uint64_t after, uint64_t cutoff)
-{
-    struct page_cache_entry *best = NULL;
-    for (uint32_t pass = 0; pass < 2; ++pass) {
-        struct page_cache_overflow *chunk = pass ? overflow : NULL;
-        if (pass && !chunk) continue;
-        do {
-            struct page_cache_entry *array = pass ? chunk->entries : entries;
-            uint32_t count = pass ? PAGE_CACHE_OVERFLOW_ENTRIES : PAGE_CACHE_MAX;
-            for (uint32_t i = 0; i < count; ++i) {
-                struct page_cache_entry *entry = &array[i];
-                if (!entry->used || entry->retired || entry->serial <= after ||
-                    entry->serial > cutoff || (best && entry->serial >= best->serial) ||
-                    !page_cache_same_inode(&entry->node, node) || entry->offset >= end ||
-                    (entry->offset < start && start - entry->offset >= PAGE_CACHE_PAGE_SIZE))
-                    continue;
-                best = entry;
-            }
-            if (!pass) break;
-            chunk = chunk->next;
-        } while (chunk);
-    }
-    return best;
+    forget_entries(volume, NULL);
 }
 
 /** @brief Apply an already committed zero/punch to resident aliases.
@@ -1352,17 +1458,18 @@ static struct page_cache_entry *next_zero_entry(const struct storage_node *node,
 void page_cache_zero_range(const struct storage_node *node, uint64_t offset, uint64_t length)
 {
     if (!node || !length || length > UINT64_MAX - offset) return;
-    uint64_t flags, cursor = 0, cutoff, end = offset + length;
-    kernel_spin_lock_irqsave(&cache_lock, &flags);
-    cutoff = cache_serial;
-    kernel_spin_unlock_irqrestore(&cache_lock, flags);
+    uint64_t flags, cursor = offset & ~(PAGE_CACHE_PAGE_SIZE - 1);
+    uint64_t end = offset + length;
     for (;;) {
         kernel_spin_lock_irqsave(&cache_lock, &flags);
-        struct page_cache_entry *entry = next_zero_entry(node, offset, end, cursor, cutoff);
-        if (!entry) { kernel_spin_unlock_irqrestore(&cache_lock, flags); break; }
+        struct page_cache_entry *entry = find_at_or_after(node, cursor);
+        if (!entry || entry->offset >= end) {
+            kernel_spin_unlock_irqrestore(&cache_lock, flags);
+            break;
+        }
         retain_entry(entry);
         uint64_t phys = entry->phys, base = entry->offset;
-        cursor = entry->serial;
+        cursor = base + 1;
         kernel_spin_unlock_irqrestore(&cache_lock, flags);
         uint64_t first = offset > base ? offset - base : 0;
         uint64_t bytes = PAGE_CACHE_PAGE_SIZE - first;

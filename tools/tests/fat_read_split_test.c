@@ -24,6 +24,8 @@ static struct { bool active; uint64_t lba; uint32_t count; void *buffer; } pendi
 
 /* Storage completion wakeups are outside this host fixture. */
 void storage_completion_notify(void) {}
+/** @brief This FAT-only fixture cannot invalidate an ext file cache. */
+void page_cache_invalidate_volume(uint32_t volume) { (void)volume; abort(); }
 struct task *sched_current_task(void) { return NULL; }
 uint32_t sched_current_pid(void) { return 7; }
 uint32_t smp_cpu_count(void) { return 1; }

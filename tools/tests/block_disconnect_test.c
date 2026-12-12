@@ -2,8 +2,8 @@
 #include <assert.h>
 #include <reliefnt/storage_cache.h>
 /* No filesystem is mounted in this device-revocation fixture. */
-void storage_filesystem_cache_event_device(const struct block_device *device,uint64_t lba,uint32_t sectors)
-{(void)device;(void)lba;(void)sectors;}
+void storage_filesystem_cache_event_device(const struct block_device *device,uint64_t lba,uint32_t sectors, bool raw)
+{ (void)raw;(void)device;(void)lba;(void)sectors;}
 #include <stdio.h>
 #include <stdlib.h>
 #include <reliefnt/blkdev.h>

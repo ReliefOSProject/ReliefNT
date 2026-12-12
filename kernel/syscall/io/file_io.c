@@ -317,8 +317,11 @@ int64_t syscall_regular_io(struct task *task, struct task_file *file, uint64_t b
             file->read_cursor.valid=0;
             ret=vfs_file_read(file->provider_file,position+done,io_buffer,length,&transferred);
         } else {
+            bool direct_ext = (file->flags & LINUX_O_DIRECT) &&
+                file->node.flags == STORAGE_NODE_FLAG_EXT_FAMILY;
+            struct storage_read_cursor *cursor = direct_ext ? NULL : &file->read_cursor;
             ret = vfs_path_read_cursor(&file->path_ref, position + done, io_buffer,
-                                           length, &transferred, &file->read_cursor);
+                                       length, &transferred, cursor);
         }
         if (transferred > length) {
             if (stage) { storage_drain_task_io(task->pid); task_regular_io_stage_cancel(task); }

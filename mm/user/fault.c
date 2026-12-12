@@ -165,7 +165,6 @@ static int task_map_anonymous_page(struct task *task, struct task_vma *vma,
         return mm_shared_fault(sched_task_as(task), page, flags);
     phys = mm_alloc_accounted_page(task, MEMCG_ANON);
     if (!phys) return -RELIEFOS_ENOMEM;
-    zero_phys_page(phys);
     if (!address_space_map_user_page(sched_task_as(task), page, phys, flags)) {
         mm_free_page(phys);
         return -RELIEFOS_ENOMEM;
@@ -510,6 +509,19 @@ int syscall_page_fault_signal_code(struct task *task, uint64_t address)
     return LINUX_SEGV_MAPERR;
 }
 
+/** @brief Check whether a VMA permits the access on a private anonymous page.
+ * @param vma Borrowed mapping, nullable. @param error x86 fault flags.
+ * @return True if a missing page can be populated as anonymous memory.
+ */
+static bool private_anon_vma_allows(const struct task_vma *vma, uint64_t error)
+{
+    return vma && (vma->flags & TASK_VMA_FLAG_ANON) &&
+           !(vma->flags & (TASK_VMA_FLAG_SHARED | TASK_VMA_FLAG_FILE)) &&
+           vma->prot != LINUX_PROT_NONE &&
+           (!(error & 0x2ULL) || (vma->prot & LINUX_PROT_WRITE)) &&
+           (!(error & 0x10ULL) || (vma->prot & LINUX_PROT_EXEC));
+}
+
 /** @brief Validate a private anonymous demand-zero fault without allocating.
  * @param task Borrowed user task under execution read or exclusive ownership.
  * @param fault_addr Faulting virtual byte address.
@@ -526,26 +538,8 @@ bool syscall_private_anon_fault_eligible(struct task *task, uint64_t fault_addr,
     if (page < RELIEFNT_USER_BASE || page >= RELIEFNT_USER_TOP ||
         paging_user_entry_kind(sched_task_as(task), page) != PAGING_USER_ENTRY_EMPTY)
         return false;
-    struct task_vma *vma = task_vma_containing(task, page, page + PAGE_SIZE);
-    return vma && (vma->flags & TASK_VMA_FLAG_ANON) &&
-           !(vma->flags & (TASK_VMA_FLAG_SHARED | TASK_VMA_FLAG_FILE)) &&
-           vma->prot != LINUX_PROT_NONE &&
-           (!(error & 0x2ULL) || (vma->prot & LINUX_PROT_WRITE)) &&
-           (!(error & 0x10ULL) || (vma->prot & LINUX_PROT_EXEC));
-}
-
-/** @brief Resolve an eligible private anonymous fault using ordinary frames.
- * @param task Execution-owned current task. @param fault_addr User byte.
- * @param error x86 fault flags. @return One on success, minus one on ENOMEM,
- * or zero when ineligible. No backing I/O or scheduling occurs.
- */
-static int task_private_anon_fault_result(struct task *task, uint64_t fault_addr, uint64_t error)
-{
-    if(!syscall_private_anon_fault_eligible(task,fault_addr,error))return 0;
-    uint64_t page=align_down_page(fault_addr);
-    struct task_vma *vma=task_vma_containing(task,page,page+PAGE_SIZE);
-    int rc=task_map_anonymous_page(task,vma,page);
-    return rc==0 ? 1 : rc==-RELIEFOS_ENOMEM ? -1 : 0;
+    return private_anon_vma_allows(task_vma_containing(task, page, page + PAGE_SIZE),
+                                  error);
 }
 
 /** @brief Preserve the historical boolean private-anonymous fault interface.
@@ -553,7 +547,12 @@ static int task_private_anon_fault_result(struct task *task, uint64_t fault_addr
  * @return One only for a resolved page; no I/O or scheduling occurs.
  */
 int syscall_handle_private_anon_fault(struct task *task, uint64_t fault_addr, uint64_t error)
-{ return task_private_anon_fault_result(task, fault_addr, error) == 1; }
+{
+    if (!syscall_private_anon_fault_eligible(task, fault_addr, error)) return 0;
+    uint64_t page = align_down_page(fault_addr);
+    return task_map_anonymous_page(task, task_vma_containing(task, page, page + PAGE_SIZE),
+                                   page) == 0;
+}
 
 /** @brief Resolve a present private COW leaf belonging to a writable mapping.
  * @param task Borrowed unshared user task protected by execution ownership.
@@ -645,18 +644,20 @@ enum syscall_private_fault_result syscall_handle_private_page_fault(
     if (page < RELIEFNT_USER_BASE || page >= RELIEFNT_USER_TOP)
         return SYSCALL_PRIVATE_FAULT_UNHANDLED;
     struct task_vma *vma = task_vma_containing(task, page, page + PAGE_SIZE);
-    if (address_space_user_page_phys(sched_task_as(task), page)) {
-        if ((error & 0x3ULL) == 0x3ULL && !(error & 0x10ULL)) {
+    enum paging_user_entry_kind kind = paging_user_entry_kind(sched_task_as(task), page);
+    if (kind != PAGING_USER_ENTRY_EMPTY) {
+        if (kind == PAGING_USER_ENTRY_RESIDENT && (error & 0x3ULL) == 0x3ULL &&
+            !(error & 0x10ULL)) {
             int rc = task_private_cow_fault(task, vma, page);
             return rc > 0 ? SYSCALL_PRIVATE_FAULT_RESIDENT :
                    rc < 0 ? SYSCALL_PRIVATE_FAULT_OOM : SYSCALL_PRIVATE_FAULT_UNHANDLED;
         }
         return SYSCALL_PRIVATE_FAULT_UNHANDLED;
     }
-    if (vma && (vma->flags & TASK_VMA_FLAG_ANON)) {
-        int rc = task_private_anon_fault_result(task, fault_addr, error);
-        return rc > 0 ? SYSCALL_PRIVATE_FAULT_ANON :
-               rc < 0 ? SYSCALL_PRIVATE_FAULT_OOM : SYSCALL_PRIVATE_FAULT_UNHANDLED;
+    if (private_anon_vma_allows(vma, error)) {
+        int rc = task_map_anonymous_page(task, vma, page);
+        return rc == 0 ? SYSCALL_PRIVATE_FAULT_ANON :
+               rc == -RELIEFOS_ENOMEM ? SYSCALL_PRIVATE_FAULT_OOM : SYSCALL_PRIVATE_FAULT_UNHANDLED;
     }
     return task_private_exec_cache_fault(task, vma, page, error) ?
         SYSCALL_PRIVATE_FAULT_RESIDENT : SYSCALL_PRIVATE_FAULT_UNHANDLED;

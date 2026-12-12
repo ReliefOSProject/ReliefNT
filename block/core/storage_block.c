@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <reliefnt/export.h>
+#include <reliefnt/storage_cache.h>
 #include <reliefnt/storage_context.h>
 #include "storage_internal.h"
 #include <linux/errno.h>
@@ -8,14 +9,19 @@
  * serialized with native I/O. Never retain this buffer across a syscall yield. */
 static uint8_t logical_scratch[STORAGE_MAX_LOGICAL_BLOCK] __attribute__((aligned(4096)));
 
+enum storage_transfer_kind { STORAGE_READ, STORAGE_RAW_WRITE, STORAGE_NATIVE_WRITE };
+
 /* Caller owns transport exclusion and has validated the entire native extent. */
 static int transfer_locked(const struct block_device_ref *ref, const struct block_device_info *info,
-                           uint64_t lba, uint32_t count, void *buffer, bool write)
+                           uint64_t lba, uint32_t count, void *buffer,
+                           enum storage_transfer_kind kind)
 {
     while (count) {
         uint32_t chunk = count < info->max_blocks ? count : info->max_blocks;
-        int rc = write ? block_device_write(ref, lba, chunk, buffer) :
-                         block_device_read(ref, lba, chunk, buffer);
+        int rc;
+        if (kind == STORAGE_READ) rc = block_device_read(ref, lba, chunk, buffer);
+        else if (kind == STORAGE_NATIVE_WRITE) rc = block_device_write_native(ref, lba, chunk, buffer);
+        else rc = block_device_write(ref, lba, chunk, buffer);
         if (rc) return rc;
         count -= chunk;
         lba += chunk;
@@ -27,14 +33,15 @@ static int transfer_locked(const struct block_device_ref *ref, const struct bloc
 /* Single-command reads may unwind for replay; larger reads cannot retain a
  * completed prefix. Keep each mutation or multi-command read synchronous. */
 static int storage_transfer_blocks(const struct block_device_ref *ref, const struct block_device_info *info,
-                                   uint64_t lba, uint32_t count, void *buffer, bool write)
+                                   uint64_t lba, uint32_t count, void *buffer,
+                                   enum storage_transfer_kind kind)
 {
     if (!buffer || !count || lba >= info->blocks || count > info->blocks - lba) return -EINVAL;
-    bool synchronous = write || count > info->max_blocks;
+    bool synchronous = kind != STORAGE_READ || count > info->max_blocks;
     struct storage_io_context saved;
     if (synchronous) storage_kernel_context_enter(&saved);
     kernel_spin_lock(&storage_transport_lock);
-    int rc = transfer_locked(ref, info, lba, count, buffer, write);
+    int rc = transfer_locked(ref, info, lba, count, buffer, kind);
     kernel_spin_unlock(&storage_transport_lock);
     if (synchronous) storage_kernel_context_leave(&saved);
     return rc;
@@ -44,7 +51,7 @@ static int storage_transfer_blocks(const struct block_device_ref *ref, const str
  * emulated disk geometry. Edge writes preserve adjacent sectors, and the
  * transport lock spans the whole read-modify-write, including cache eviction. */
 static int storage_transfer_sectors(const struct block_device_ref *ref, uint64_t lba,
-                                    uint32_t count, void *buffer, bool write)
+                                    uint32_t count, void *buffer, enum storage_transfer_kind kind)
 {
     struct block_device_info info;
     int rc = block_device_info(ref, &info);
@@ -55,9 +62,9 @@ static int storage_transfer_sectors(const struct block_device_ref *ref, uint64_t
     if (info.blocks > UINT64_MAX / factor) return -EOVERFLOW;
     uint64_t total = info.blocks * factor;
     if (lba >= total || count > total - lba) return -EINVAL;
-    if (write && (info.flags & BLOCK_DEVICE_READ_ONLY)) return -EROFS;
+    if (kind != STORAGE_READ && (info.flags & BLOCK_DEVICE_READ_ONLY)) return -EROFS;
     if (!(lba % factor) && !(count % factor))
-        return storage_transfer_blocks(ref, &info, lba / factor, count / factor, buffer, write);
+        return storage_transfer_blocks(ref, &info, lba / factor, count / factor, buffer, kind);
 
     struct storage_io_context saved;
     storage_kernel_context_enter(&saved);
@@ -68,16 +75,16 @@ static int storage_transfer_sectors(const struct block_device_ref *ref, uint64_t
         uint32_t sectors;
         if (!offset && count >= factor) {
             uint32_t blocks = count / factor;
-            rc = transfer_locked(ref, &info, lba / factor, blocks, data, write);
+            rc = transfer_locked(ref, &info, lba / factor, blocks, data, kind);
             sectors = blocks * factor;
         } else {
             sectors = count < factor - offset ? count : factor - offset;
             rc = block_device_read(ref, lba / factor, 1, logical_scratch);
             if (rc) break;
             uint8_t *edge = logical_scratch + offset * SECTOR_SIZE;
-            if (write) {
+            if (kind != STORAGE_READ) {
                 __builtin_memcpy(edge, data, sectors * SECTOR_SIZE);
-                rc = block_device_write(ref, lba / factor, 1, logical_scratch);
+                rc = transfer_locked(ref, &info, lba / factor, 1, logical_scratch, kind);
             } else __builtin_memcpy(data, edge, sectors * SECTOR_SIZE);
         }
         if (rc) break;
@@ -101,7 +108,7 @@ static int storage_transfer_sectors(const struct block_device_ref *ref, uint64_t
 int storage_read_device(const struct storage_volume *volume,uint64_t lba,uint32_t sector_count,void *buffer)
 {
     if(!volume || !buffer || !sector_count)return -EINVAL;
-    int rc = storage_transfer_sectors(&volume->device_ref, lba, sector_count, buffer, false);
+    int rc = storage_transfer_sectors(&volume->device_ref, lba, sector_count, buffer, STORAGE_READ);
     if(rc<0 && rc!=-RELIEFOS_EAGAIN)
         console_error("[storage] device read failed volume=%u kind=%u transport=%u lba=%llu sectors=%u ret=%d\n",
             volume->volume_id,volume->kind,volume->transport,(unsigned long long)lba,sector_count,rc);
@@ -120,7 +127,10 @@ int storage_write_device(const struct storage_volume *volume,uint64_t lba,uint32
 {
     if(!volume || !buffer || !sector_count)return -EINVAL;
     storage_filesystem_cache_event(volume,lba,sector_count);
-    return storage_transfer_sectors(&volume->device_ref, lba, sector_count, (void *)buffer, true);
+    enum storage_transfer_kind kind = storage_filesystem_is_ext(volume) &&
+        volume->volume_id < STORAGE_MAX_VOLUMES &&
+        &g_volumes[volume->volume_id] == volume ? STORAGE_NATIVE_WRITE : STORAGE_RAW_WRITE;
+    return storage_transfer_sectors(&volume->device_ref, lba, sector_count, (void *)buffer, kind);
 }
 
 /* Partition tables and raw byte access use native LBAs, unlike filesystems. */
@@ -132,7 +142,8 @@ static int transfer_install_disk(const struct install_disk_state *disk, uint64_t
     struct block_device_info info;
     int rc = block_device_get(disk->device, &ref);
     if (!rc) rc = block_device_info(&ref, &info);
-    if (!rc) rc = storage_transfer_blocks(&ref, &info, lba, count, buffer, write);
+    if (!rc) rc = storage_transfer_blocks(&ref, &info, lba, count, buffer,
+                                           write ? STORAGE_RAW_WRITE : STORAGE_READ);
     block_device_put(&ref);
     return rc;
 }
@@ -184,7 +195,7 @@ int storage_read_iso_blocks(uint64_t lba,uint32_t block_count,void *buffer)
     if (lba > UINT64_MAX / ratio || block_count > UINT32_MAX / ratio)
         return -EOVERFLOW;
     return storage_transfer_blocks(&g_storage.device_ref, &info, lba * ratio,
-                                   block_count * ratio, buffer, false);
+                                   block_count * ratio, buffer, STORAGE_READ);
 }
 
 /** @brief Write selected-volume sectors using the registered native batch limit.

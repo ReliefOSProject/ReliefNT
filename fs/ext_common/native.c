@@ -103,8 +103,9 @@ static int ext_native_read(struct storage_volume *volume,const struct storage_no
                                   void *bytes,uint32_t capacity,uint32_t *length,
                                   struct storage_read_cursor *cursor,uint64_t mount_flags)
 {
-    (void)mount_flags;if(cursor)cursor->valid=0;
-    return storage_ext4_ops.read(volume,node,offset,bytes,capacity,length);
+    (void)mount_flags;
+    if (cursor) cursor->valid = 0;
+    return storage_ext4_ops.read(volume, node, offset, bytes, capacity, length, cursor != NULL);
 }
 /** @brief Enumerate the selected provider's actual retained directory.
  * @param volume Borrowed selected/pinned instance. @param node Actual directory.

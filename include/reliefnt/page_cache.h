@@ -82,6 +82,21 @@ void page_cache_report(struct page_cache_report *out);
  */
 void page_cache_note_write(uint64_t phys);
 
+/** @brief Copy a contiguous cached prefix under storage execution ownership.
+ * The caller bounds the non-overflowing request to the current inode size.
+ * On an initial miss, miss receives the read length up to the next cached key.
+ * No provider I/O or allocation occurs.
+ */
+uint32_t page_cache_read_prefix(const struct storage_node *node, uint64_t offset,
+                                void *bytes, uint32_t length, uint32_t *miss);
+/** @brief Cache initialized native read bytes within the current file size.
+ * The caller supplies a stable buffer under storage execution ownership.
+ * Partial pages only extend an already valid prefix. Allocation is optional
+ * and cannot change the completed transfer result.
+ */
+void page_cache_store_read(const struct storage_node *node, uint64_t offset,
+                           const void *bytes, uint32_t length);
+
 /** @brief Copy resident bytes over a completed read or into aliases of a write.
  * The caller serializes native I/O and supplies a stable kernel buffer.
  */
@@ -154,6 +169,13 @@ int page_cache_reclaim_memcg_step(struct cgroup *group, uint64_t *after,
  * Pinned and potentially modified or unknown entries remain resident.
  */
 void page_cache_invalidate_node(const struct storage_node *node);
+/** @brief Invalidate clean data in a range whose backing may have changed.
+ * Drop idle pages and make pinned clean pages reload before the next lookup.
+ * Dirty mmap bytes survive. Caller holds storage execution ownership.
+ */
+void page_cache_invalidate_data(const struct storage_node *node, uint64_t offset, uint64_t length);
+/** @brief Apply the same invalidation to a live volume before a raw write. */
+void page_cache_invalidate_volume(uint32_t volume);
 /**
  * @brief Retire a terminally destroyed inode's cache identity.
  * @param node Exact inode identity, nullable for a no-op.

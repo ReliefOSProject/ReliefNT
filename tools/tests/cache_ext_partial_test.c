@@ -8,6 +8,21 @@
 
 static bool fail_native_read_once;
 static uint64_t published_phys;
+static uint64_t observed_lba = UINT64_MAX;
+static unsigned observed_reads;
+static bool observed_sync;
+static int observed_error;
+
+/** @brief Observe or fail data reads without changing native metadata I/O. */
+static int observe_read(void *context, uint64_t first, uint32_t count, void *buffer)
+{
+    if (first <= observed_lba && observed_lba - first < count) {
+        ++observed_reads;
+        observed_sync = !storage_async_can_yield();
+        if (observed_error) return observed_error;
+    }
+    return test_memory_read(context, first, count, buffer);
+}
 /** @brief Fail only the adapter's next direct read, leaving real provider reads intact.
  * @param volume Borrowed ext instance. @param ino Native inode number.
  * @param out Required inode output. @return Zero or an injected/native errno.
@@ -143,6 +158,86 @@ static void test_independent_observation(struct storage_volume *volume,struct st
     vfs_path_put(&held.path); vfs_path_put(&root); assert(!vfs_namespace_destroy(&ns));
     printf("PASS ext independent %s and actual file fault after failed reread\n",lookup ? "lookup" : "stat");
 }
+
+/** @brief Exercise ext buffered read progress, backing changes and shared pins.
+ * @param volume Mounted instance. @param node Retained identity.
+ * @param first_lba First file block. @param second_lba Second file block.
+ */
+static void test_buffered_read(struct storage_volume *volume, struct storage_node *node,
+                               uint64_t first_lba, uint64_t second_lba)
+{
+    static const struct block_device_operations operations = {
+        .read = observe_read, .write = test_memory_write,
+    };
+    struct test_memory_disk *disk = test_memory_disk(volume);
+    disk->registration.operations = &operations;
+    struct storage_read_cursor cursor = {0};
+    uint8_t buffer[8192];
+    uint32_t read;
+    uint64_t pin;
+
+    assert(!storage_read_node_cursor(node, 0, buffer, 4096, &read, &cursor) && read == 4096);
+    assert(page_cache_reclaimable_pages() == 1);
+    assert(!page_cache_lookup(node, 0, &pin));
+    page_cache_note_write(pin);
+    ((uint8_t *)(uintptr_t)pin)[3] = 0x73;
+    storage_ext4_cache_invalidate(volume);
+    observed_lba = second_lba;
+    storage_set_io_async_context(true);
+    const int errors[] = {-EIO, -EAGAIN};
+    for (unsigned i = 0; i < sizeof(errors) / sizeof(errors[0]); ++i) {
+        observed_error = errors[i];
+        memset(buffer, 0xa5, sizeof(buffer));
+        assert(storage_read_node_cursor(node, 0, buffer, sizeof(buffer), &read, &cursor) == errors[i]);
+        assert(read == 4096 && buffer[0] == 0x5a && buffer[3] == 0x73);
+        assert(observed_sync && storage_async_can_yield());
+        for (unsigned byte = 4096; byte < sizeof(buffer); ++byte) assert(buffer[byte] == 0xa5);
+        uint64_t unread;
+        assert(page_cache_lookup(node, 4096, &unread));
+    }
+    assert(observed_reads == 2);
+    observed_error = 0;
+    assert(!storage_read_node_cursor(node, 4096, buffer, 4096, &read, &cursor) && read == 4096);
+    assert(observed_reads == 3 && buffer[0] == 0x5a);
+    assert(!storage_read_node_cursor(node, 0, buffer, sizeof(buffer), &read, &cursor));
+    assert(read == sizeof(buffer) && buffer[3] == 0x73 && observed_reads == 3);
+    storage_set_io_async_context(false);
+    storage_release_task_io(sched_current_pid());
+    page_cache_release(pin);
+    page_cache_forget_node(node);
+
+    assert(!storage_read_node_cursor(node, 4096, buffer, 4096, &read, &cursor) && read == 4096);
+    storage_ext4_cache_invalidate(volume);
+    observed_lba = first_lba;
+    observed_reads = 0;
+    storage_set_io_async_context(true);
+    observed_error = -EIO;
+    memset(buffer, 0xa5, sizeof(buffer));
+    assert(storage_read_node_cursor(node, 0, buffer, sizeof(buffer), &read, &cursor) == -EIO);
+    assert(!read && observed_reads && observed_sync && storage_async_can_yield());
+    assert(buffer[0] == 0xa5 && buffer[4096] == 0xa5);
+    observed_error = 0;
+    assert(!storage_read_node_cursor(node, 0, buffer, sizeof(buffer), &read, &cursor));
+    assert(read == sizeof(buffer) && buffer[0] == 0x5a && buffer[4096] == 0x5a);
+    storage_set_io_async_context(false);
+    storage_release_task_io(sched_current_pid());
+
+    assert(!page_cache_lookup(node, 0, &pin));
+    memset(buffer, 0x6c, 512);
+    assert(!block_device_write(&volume->device_ref, first_lba, 1, buffer));
+    uint64_t refreshed;
+    assert(page_cache_lookup(node, 0, &refreshed) && !page_cache_reclaimable_pages());
+    assert(!storage_read_node_cursor(node, 0, buffer, sizeof(buffer), &read, &cursor));
+    assert(read == sizeof(buffer) && buffer[0] == 0x6c && buffer[512] == 0x5a &&
+           buffer[4096] == 0x5a);
+    assert(!page_cache_lookup(node, 0, &refreshed) && refreshed == pin);
+    assert(((uint8_t *)(uintptr_t)pin)[0] == 0x6c);
+    page_cache_release(refreshed);
+    page_cache_release(pin);
+    assert(page_cache_reclaim(2) == 2 && !page_cache_has_inode(node));
+    puts("PASS ext buffered reads: cached prefix, short errors, shared dirty data, raw write and reclaim");
+}
+
 /** @brief Exercise real ext provider progress, size transitions and cache failure.
  * @param argc Argument count. @param argv Image and selected scenario.
  * @return Zero after actual provider, disk and page-cache assertions.
@@ -162,6 +257,11 @@ int main(int argc,char **argv)
     struct storage_ext4_map_result map0,map1;
     assert(!storage_ext4_map_block(volume,12,&inode,0,false,&map0) && !map0.hole && !map0.unwritten);
     assert(!storage_ext4_map_block(volume,12,&inode,1,false,&map1) && !map1.hole && !map1.unwritten);
+    if (!strcmp(argv[2], "buffered-read")) {
+        test_buffered_read(volume, &node, volume->ext_start_lba + map0.physical * 8,
+                           volume->ext_start_lba + map1.physical * 8);
+        return 0;
+    }
     struct ext_page_request request={.volume=volume,.inode=&inode}; uint64_t first,second;
     assert(!page_cache_load(&node,0,ext_page_loader,&request,&first)); request.offset=4096;
     assert(!page_cache_load(&node,4096,ext_page_loader,&request,&second));

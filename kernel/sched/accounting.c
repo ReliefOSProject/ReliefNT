@@ -99,9 +99,11 @@ static void cpu_accounting_settle_at(uint32_t cpu, uint64_t now)
 }
 
 /** @copydoc cpu_accounting_settle */
-void cpu_accounting_settle(uint32_t cpu)
+uint64_t cpu_accounting_settle(uint32_t cpu)
 {
-    cpu_accounting_settle_at(cpu, cgroup2_account_cpu ? fair_now() : 0);
+    uint64_t now = cgroup2_account_cpu || cgroup2_cpu_budget ? fair_now() : 0;
+    cpu_accounting_settle_at(cpu, now);
+    return now;
 }
 
 /** @copydoc sched_cpu_accounting_sync_locked */
@@ -114,11 +116,10 @@ void sched_cpu_accounting_sync_locked(void)
 }
 
 /** @copydoc cpu_accounting_user_return_locked */
-bool cpu_accounting_user_return_locked(uint32_t cpu)
+bool cpu_accounting_user_return_locked(uint32_t cpu, uint64_t now)
 {
     if (cgroup2_cpu_budget) {
         struct task *task = current_task[cpu];
-        uint64_t now = fair_now();
         uint64_t budget = cgroup2_cpu_budget(task, now, NULL, 0, NULL);
         if (budget != UINT64_MAX) {
             uint32_t cpus = smp_cpu_count();
@@ -398,8 +399,8 @@ bool sched_account_user_return(void)
     uint64_t flags;
     kernel_spin_lock_irqsave(&scheduler_lock, &flags);
     uint32_t cpu = scheduler_cpu_index();
-    cpu_accounting_settle(cpu);
-    bool allowed = cpu_accounting_user_return_locked(cpu);
+    uint64_t now = cpu_accounting_settle(cpu);
+    bool allowed = cpu_accounting_user_return_locked(cpu, now);
     kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
     return allowed;
 }

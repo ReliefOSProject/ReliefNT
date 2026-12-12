@@ -56,7 +56,9 @@ static uint64_t map_shared(struct vfs_namespace *ns,const char *name,
 static struct storage_node create_member(const struct storage_node *parent,const char *name)
 {
     struct storage_node node; unsigned char bytes[4096]={0}; uint32_t wrote=0;
-    assert(!storage_cluster_new_file(&g_volumes[0],parent,name,&node));
+    const struct reliefos_permissions value = {.mode = 0644};
+    assert(!storage_backend_create_node(&g_volumes[0], parent, name, LINUX_S_IFREG,
+                                        &value, NULL, 0, &node, NULL));
     assert(!storage_write_held_node(&node,0,bytes,sizeof(bytes),&wrote) && wrote==sizeof(bytes));
     return node;
 }

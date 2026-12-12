@@ -73,7 +73,8 @@ int main(void)
     assert(!page_cache_load(&key, request.offset, loader, &request, &request.phys));
     before = index_visits;
     page_cache_resize_node(&key, key.size, key.size);
-    assert(index_visits > before && index_visits - before <= 32);
+    /* The size refresh and the bounded zero-range walk each use the index. */
+    assert(index_visits > before && index_visits - before <= 96);
     assert(!*(unsigned char *)(uintptr_t)request.phys);
     assert(!*(unsigned char *)(uintptr_t)frames[COUNT - 1]);
     assert(*(unsigned char *)(uintptr_t)frames[COUNT - 2] == (COUNT - 1) % 251);

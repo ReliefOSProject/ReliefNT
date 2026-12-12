@@ -335,9 +335,9 @@ uint64_t mm_alloc_emergency_pages_below(uint32_t page_count, uint64_t mask)
 /** @brief Claim one run while applying the caller's explicit reserve authority.
  * @param page_count Number of contiguous pages. @param emergency True only for
  * audited recovery callers permitted to use reserve pages.
- * @return Zeroed owned base, or zero; no reclaim or callbacks under mm_lock.
+ * @return Uninitialized owned base, or zero; no reclaim or callbacks under mm_lock.
  */
-static uint64_t mm_allocate_pages(uint32_t page_count, bool emergency)
+static uint64_t mm_claim_pages(uint32_t page_count, bool emergency)
 {
     if (!page_count) return 0;
     uint64_t flags, result = 0;
@@ -350,8 +350,15 @@ static uint64_t mm_allocate_pages(uint32_t page_count, bool emergency)
         }
     }
     kernel_spin_unlock_irqrestore(&mm_lock, flags);
-    if (result) clear_pages(result, page_count);
     return result;
+}
+
+/** @brief Claim and clear a run under the selected reserve policy. */
+static uint64_t mm_allocate_pages(uint32_t page_count, bool emergency)
+{
+    uint64_t physical = mm_claim_pages(page_count, emergency);
+    if (physical) clear_pages(physical, page_count);
+    return physical;
 }
 
 /**
@@ -365,9 +372,9 @@ uint64_t mm_alloc_pages(uint32_t page_count)
 /** @brief Allocate one zeroed physical page. @return Owned physical address or zero; caller frees. */
 uint64_t mm_alloc_page(void) { return mm_alloc_pages(1); }
 
-static uint64_t allocate_charged_pages(uint32_t pages, uintptr_t charge)
+static uint64_t claim_charged_pages(uint32_t pages, uintptr_t charge)
 {
-    uint64_t physical = mm_alloc_pages(pages);
+    uint64_t physical = mm_claim_pages(pages, false);
     if (!physical) {
         if (charge) cgroup2_memory_uncharge(charge, pages);
         return 0;
@@ -385,12 +392,35 @@ static uint64_t allocate_charged_pages(uint32_t pages, uintptr_t charge)
     return physical;
 }
 
+static uint64_t allocate_charged_pages(uint32_t pages, uintptr_t charge)
+{
+    uint64_t physical = claim_charged_pages(pages, charge);
+    if (physical) clear_pages(physical, pages);
+    return physical;
+}
+
 uint64_t mm_alloc_charged_pages(struct task *task, uint32_t pages, enum memcg_kind kind)
 {
     uintptr_t charge = 0;
     if (!pages || (cgroup2_memory_charge && !cgroup2_memory_charge(task, pages, kind, &charge)))
         return 0;
     return allocate_charged_pages(pages, charge);
+}
+
+/** @copydoc mm_alloc_file_page_copy */
+uint64_t mm_alloc_file_page_copy(const void *data, uint32_t length)
+{
+    if (!data || !length || length > MM_PHYS_PAGE_SIZE) return 0;
+    uintptr_t charge = 0;
+    if (cgroup2_memory_charge && !cgroup2_memory_charge(NULL, 1, MEMCG_FILE, &charge))
+        return 0;
+    uint64_t physical = claim_charged_pages(1, charge);
+    if (!physical) return 0;
+    uint8_t *page = mm_phys_to_virt(physical);
+    __builtin_memcpy(page, data, length);
+    if (length < MM_PHYS_PAGE_SIZE)
+        __builtin_memset(page + length, 0, MM_PHYS_PAGE_SIZE - length);
+    return physical;
 }
 
 uint64_t mm_alloc_swapin_page(struct task *task, uintptr_t old, bool force)

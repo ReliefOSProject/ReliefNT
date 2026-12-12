@@ -23,8 +23,8 @@ uint64_t time_uptime_ms(void)
     return 0;
 }
 void storage_filesystem_cache_event_device(const struct block_device *device,
-                                           uint64_t lba, uint32_t sectors)
-{
+                                           uint64_t lba, uint32_t sectors, bool raw)
+{ (void)raw;
     (void)device;
     (void)lba;
     (void)sectors;

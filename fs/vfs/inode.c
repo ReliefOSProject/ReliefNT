@@ -373,6 +373,8 @@ int storage_write_held_node(struct storage_node *node, uint64_t offset,
                 if (offset > before.size) page_cache_zero_range(node, before.size, offset - before.size);
                 page_cache_write_update(node, offset, buffer, committed);
             }
+            if (cached && ret && node->flags == STORAGE_NODE_FLAG_EXT_FAMILY && committed < length)
+                page_cache_invalidate_data(node, offset + committed, length - committed);
         }
     }
     storage_restore_volume(previous);
@@ -407,9 +409,11 @@ int storage_truncate_held_node(struct storage_node *node, uint64_t length)
             if (disk_file) {
                 uint64_t size = length;
                 if (ret) {
-                    /* Clustered backends may publish EOF before retiring old blocks. */
+                    /* A backend may publish EOF before retiring old blocks. */
                     struct storage_node after = *node;
                     size = storage_inode_refresh(&after) ? before.size : after.size;
+                    if (node->flags == STORAGE_NODE_FLAG_EXT_FAMILY && length < before.size)
+                        page_cache_invalidate_data(node, length, before.size - length);
                 }
                 if (size < before.size) sched_truncate_file_mappings(node, size);
                 if (size > before.size && page_cache_has_inode(node))

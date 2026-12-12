@@ -13,6 +13,7 @@
 #include <time.h>
 #include <reliefnt/arch.h>
 #include <reliefnt/lock.h>
+#include <reliefnt/time.h>
 
 #define RELIEFNT_TEST_REAL_EXEC_SOURCE
 #include "../../arch/x86_64/mm/paging.c"
@@ -135,6 +136,11 @@ uint64_t time_ticks(void)
     return 0;
 #endif
 }
+/** @brief Return elapsed microseconds from the fixture's scheduler tick. */
+uint64_t fair_now(void)
+{
+    return time_ticks() * (1000000u / RELIEFNT_TICK_HZ);
+}
 /* The fixture owns physical pages; count the dispatch boundary independently. */
 static atomic_uint_fast64_t user_faults;
 void mm_proc_fault(void)
@@ -169,10 +175,12 @@ void *kernel_malloc(size_t size)
     return calloc(1, size);
 }
 void kernel_free(void *p) { free(p); }
+#ifndef RELIEFNT_TEST_REAL_SCHED_TABLES
 uint32_t sched_task_vma_capacity(const struct task *task)
 { (void)task; return SCHED_TASK_VMA_MAX; }
 struct task_vma *sched_task_vma_at(struct task *task, uint32_t index)
 { assert(index < SCHED_TASK_VMA_MAX); return &sched_task_mm(task)->vmas[index]; }
+#endif
 struct task *userland_schedule_from_frame(struct trap_frame *frame)
 {
     assert(frame && frame == live_frame && !irq_flags);

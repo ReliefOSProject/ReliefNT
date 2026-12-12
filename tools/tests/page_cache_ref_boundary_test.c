@@ -19,10 +19,6 @@ int main(void)
     assert(!page_cache_lookup(&node,0,&alias) && alias==phys);
     assert(!page_cache_reclaim(1));
     page_cache_release(alias);
-    cache_serial=UINT64_MAX;
-    struct request req={.offset=8192}; unsigned before=atomic_load(&live_pages);
-    assert(page_cache_load(&node,req.offset,loader,&req,&req.phys)==PAGE_CACHE_FULL);
-    assert(!req.phys && atomic_load(&live_pages)==before);
     check_page(1,other,1); page_cache_release(other);
     puts("PASS cache references saturate without becoming idle"); return 0;
 }

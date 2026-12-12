@@ -647,11 +647,16 @@ void task_fair_reset(struct task *task);
  */
 void task_zero(struct task *task);
 
-void cpu_accounting_settle(uint32_t cpu);
-/** @brief Account and arm the next CPU bandwidth check under scheduler_lock.
- * @param cpu Current CPU. @return True if its task has bandwidth to run.
+/** @brief Settle local CPU usage under scheduler_lock.
+ * @param cpu CPU whose previous interval is charged.
+ * @return Timestamp for bandwidth checks, or zero when cgroups do not need it.
  */
-bool cpu_accounting_user_return_locked(uint32_t cpu);
+uint64_t cpu_accounting_settle(uint32_t cpu);
+/** @brief Account and arm the next CPU bandwidth check under scheduler_lock.
+ * @param cpu Current CPU. @param now Timestamp used to settle this CPU.
+ * @return True if its task has bandwidth to run.
+ */
+bool cpu_accounting_user_return_locked(uint32_t cpu, uint64_t now);
 
 /** @copydoc sched_cpu_accounting_sync_locked */
 void sched_cpu_accounting_sync_locked(void);

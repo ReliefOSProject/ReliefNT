@@ -28,6 +28,7 @@
 #define PIC_EOI 0x20
 #define PIT_CHANNEL0 0x40
 #define PIT_COMMAND 0x43
+#define PIT_CHANNEL0_RATE_GENERATOR 0x34
 #define PS2_DATA 0x60
 /* PS/2 set-1 make code; repeated make codes implement press-and-hold. */
 #define KEYCODE_BACKSPACE 14U
@@ -131,8 +132,10 @@ static void irq_send_eoi(uint8_t irq)
  */
 static void pit_init_100hz(void)
 {
-    uint16_t divisor = (uint16_t)(1193182 / RELIEFNT_TICK_HZ);
-    x86_64_outb(0x36, PIT_COMMAND);
+    uint16_t divisor = (uint16_t)((1193182 + RELIEFNT_TICK_HZ / 2) / RELIEFNT_TICK_HZ);
+    /* Mode 2 delivers one pulse per period and counts down from the reload
+     * value once per period, which the uptime interpolation relies on. */
+    x86_64_outb(PIT_CHANNEL0_RATE_GENERATOR, PIT_COMMAND);
     x86_64_outb((uint8_t)(divisor & 0xff), PIT_CHANNEL0);
     x86_64_outb((uint8_t)(divisor >> 8), PIT_CHANNEL0);
     time_set_pit_divisor(divisor);

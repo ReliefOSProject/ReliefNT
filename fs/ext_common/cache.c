@@ -336,14 +336,16 @@ static int ext4_cache_read_blocks(struct storage_volume *v, uint64_t first,
  * @param v Mounted volume retaining its exact device reference.
  * @param first First physical filesystem block. @param count Nonzero block count.
  * @param out Writable count*block_size bytes valid during this call only.
+ * @param cache_misses Populate the native data cache on a media read. Existing
+ * cached and journal data are visible either way.
  * @return Zero or native errno, including -EAGAIN with no retained caller pointer.
  * Storage execution ownership required. An asynchronous miss is one command
  * covering the complete range. Multi-command or mixed cached/uncached ranges
  * temporarily use synchronous context, so an unwind cannot lose a completed
  * prefix or change the pending command's identity after metadata cache churn.
  */
-int storage_ext4_cache_read_blocks(struct storage_volume *v, uint64_t first,
-                                   uint32_t count, void *out)
+int storage_ext4_read_blocks(struct storage_volume *v, uint64_t first,
+                            uint32_t count, void *out, bool cache_misses)
 {
     if (!out || !count || !v || first >= v->ext4.blocks_count ||
         count > v->ext4.blocks_count - first) return -RELIEFOS_EINVAL;
@@ -357,7 +359,7 @@ int storage_ext4_cache_read_blocks(struct storage_volume *v, uint64_t first,
     if (info.block_size < SECTOR_SIZE || info.block_size > STORAGE_MAX_LOGICAL_BLOCK ||
         !info.max_blocks) return -RELIEFOS_EOPNOTSUPP;
     struct ext4_cache_table *table = &ext4_cache_tables[EXT4_CACHE_TABLE_BLOCK];
-    bool caching = ext4_cache_ensure(table);
+    bool caching = cache_misses && ext4_cache_ensure(table);
     /* A replay restarts at first, potentially after inode/extent lookups evict
      * earlier data. Cache capacity alone cannot guarantee prefix residency.
      * Only an entirely uncached single command has a stable retry identity. */
@@ -379,6 +381,11 @@ int storage_ext4_cache_read_blocks(struct storage_volume *v, uint64_t first,
     if (synchronous) storage_kernel_context_leave(&saved);
     return ret;
 }
+
+/** @brief Read filesystem blocks and retain clean misses in the native cache. */
+int storage_ext4_cache_read_blocks(struct storage_volume *v, uint64_t first,
+                                   uint32_t count, void *out)
+{ return storage_ext4_read_blocks(v, first, count, out, true); }
 
 /** @copydoc storage_ext4_cache_read_window */
 int storage_ext4_cache_read_window(struct storage_volume *v, uint64_t first,

@@ -63,6 +63,12 @@ bool cgroup2_memory_high_handle(struct task *task, const struct trap_frame *fram
 
 uint64_t mm_alloc_charged_pages(struct task *task, uint32_t pages, enum memcg_kind kind)
     __attribute__((weak));
+/** @brief Allocate an accounted file page initialized from verified file data.
+ * @param data Kernel bytes available for the copy. @param length Bytes through
+ * EOF, from one to MEMCG_PAGE_SIZE. The remainder is cleared before return.
+ * @return Owned page or zero. No reclaim or provider I/O.
+ */
+uint64_t mm_alloc_file_page_copy(const void *data, uint32_t length) __attribute__((weak));
 uint64_t mm_alloc_swapin_page(struct task *task, uintptr_t old, bool force)
     __attribute__((weak));
 uintptr_t mm_page_charge(uint64_t physical) __attribute__((weak));

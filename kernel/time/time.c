@@ -43,6 +43,7 @@ static volatile uint64_t ticks;
 static uint64_t wall_unix_seconds;
 static uint64_t monotonic_seconds, monotonic_ns;
 static struct kernel_spinlock clock_lock = KERNEL_SPINLOCK_INIT;
+static struct kernel_spinlock pit_lock = KERNEL_SPINLOCK_INIT;
 static uint64_t wall_fraction_ns;
 static uint64_t realtime_sequence;
 static uint8_t wall_clock_valid;
@@ -925,12 +926,13 @@ void time_set_pit_divisor(uint16_t divisor)
 
 static uint16_t pit_current_count(void)
 {
-    uint8_t low;
-    uint8_t high;
-
+    uint64_t flags;
+    /* The latch and its two-byte read are shared across all CPUs. */
+    kernel_spin_lock_irqsave(&pit_lock, &flags);
     x86_64_outb(PIT_LATCH_CHANNEL0, PIT_COMMAND);
-    low = x86_64_inb(PIT_CHANNEL0);
-    high = x86_64_inb(PIT_CHANNEL0);
+    uint8_t low = x86_64_inb(PIT_CHANNEL0);
+    uint8_t high = x86_64_inb(PIT_CHANNEL0);
+    kernel_spin_unlock_irqrestore(&pit_lock, flags);
     return (uint16_t)((uint16_t)low | ((uint16_t)high << 8));
 }
 

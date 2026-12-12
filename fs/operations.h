@@ -176,12 +176,4 @@ int storage_readdir_node_policy(const struct storage_node *node,uint64_t *cursor
  * physical aliases are passed even when the writer has no filesystem itself.
  */
 void storage_filesystem_cache_event(const struct storage_volume *writer,uint64_t lba,uint32_t sectors);
-/** @brief Evict physical aliases before a write through an exact held device.
- * @param device Borrowed exact device identity, NULL ignored; caller retains its reference.
- * @param lba First 512-byte physical sector. @param sectors Nonzero sector count.
- * Caller owns execution and provider lifetimes. Callbacks allocate nothing,
- * perform no I/O, and never retain the identity or acquire ownership of it.
- */
-void storage_filesystem_cache_event_device(const struct block_device *device,
-                                           uint64_t lba,uint32_t sectors);
 #endif

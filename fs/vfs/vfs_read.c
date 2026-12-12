@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "internal.h"
 #include <reliefnt/page_cache.h>
+#include <reliefnt/storage_context.h>
 
 /** @brief Validate/bound one inode read before entering its selected provider.
  * @param node Borrowed retained native inode. @param offset Byte offset.
@@ -27,13 +28,45 @@ static int storage_read_node_cursor_unlocked(const struct storage_node *node,uin
     struct storage_volume *previous=NULL;
     int rc=storage_select_node_volume(node,&previous);if(rc)return rc;
     if(len>node->size-offset)len=(uint32_t)(node->size-offset);
-    const struct storage_filesystem_ops *ops=g_storage.fs_ops;
-    uint32_t read=0;
-    rc=ops && ops->read ? ops->read(&g_storage,node,offset,buf,len,&read,cursor,
-        policy ? *policy : g_storage.mount_flags) : -EOPNOTSUPP;
-    if (read > len) { rc = -EIO; read = 0; }
-    page_cache_read_overlay(node, offset, buf, read);
-    if (out_read) *out_read=read;
+    const struct storage_filesystem_ops *ops = g_storage.fs_ops;
+    uint64_t mount_flags = policy ? *policy : g_storage.mount_flags;
+    /* Ordinary buffered I/O supplies an OFD cursor. Fault loaders already
+     * own their cache publication and use the native path without a cursor. */
+    bool ext = node->flags == STORAGE_NODE_FLAG_EXT_FAMILY && storage_filesystem_is_ext(&g_storage);
+    bool buffered = cursor && ext && !storage_inode_swap_busy(node);
+    struct storage_read_cursor *provider_cursor = ext && !buffered ? NULL : cursor;
+    uint32_t done = 0;
+    while (done < len) {
+        uint32_t request = len - done;
+        uint64_t position = offset + done;
+        uint8_t *destination = (uint8_t *)buf + done;
+        if (buffered) {
+            uint32_t cached = page_cache_read_prefix(node, position, destination, request, &request);
+            cursor->valid = 0;
+            if (cached) {
+                done += cached;
+                continue;
+            }
+        }
+        /* Cache coverage can change before a retry. Only defer a native
+         * request when the cache has neither supplied nor clipped bytes. */
+        bool mixed = done != 0 || request < len - done;
+        struct storage_io_context saved;
+        if (mixed) storage_kernel_context_enter(&saved);
+        uint32_t read = 0;
+        rc = ops && ops->read ? ops->read(&g_storage, node, position, destination,
+                                        request, &read, provider_cursor, mount_flags) : -EOPNOTSUPP;
+        if (mixed) storage_kernel_context_leave(&saved);
+        if (read > request) {
+            rc = -EIO;
+            break;
+        }
+        page_cache_read_overlay(node, position, destination, read);
+        if (buffered) page_cache_store_read(node, position, destination, read);
+        done += read;
+        if (!buffered || rc || read < request) break;
+    }
+    if (out_read) *out_read = done;
     storage_restore_volume(previous);return rc;
 }
 

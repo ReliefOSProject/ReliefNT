@@ -35,6 +35,9 @@ void page_cache_write_update(const struct storage_node *node, uint64_t offset,
 /** @brief Update no cached pages. @param n Node. @param a Old size. @param b New size. */
 void page_cache_resize_node(const struct storage_node *n,uint64_t a,uint64_t b)
 { (void)n;(void)a;(void)b; }
+/** @brief No cached aliases can reach a failed write in this fixture. */
+void page_cache_invalidate_data(const struct storage_node *node, uint64_t offset, uint64_t length)
+{ (void)node; (void)offset; (void)length; abort(); }
 /** @brief Supply synthetic clustered timestamps. @param r Inode. @return Zero. */
 int storage_cluster_load_times(struct storage_inode_ref *r) { (void)r; return 0; }
 /** @brief Select the fixture provider. @param node Node. @param previous Saved volume.

@@ -139,6 +139,7 @@ static bool swap_write_syscall(uint32_t number)
 int swap_file_check_in_use(struct storage_inode_ref *inode,const struct storage_node *node)
 {
     if (!inode || !node) return -EINVAL;
+    page_cache_invalidate_node(node);
     if (page_cache_has_inode(node)) return -EBUSY;
     for (uint32_t i=0;;++i) {
         struct task *task=sched_task_at(i);if (!task) break;

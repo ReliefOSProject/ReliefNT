@@ -116,6 +116,7 @@ uint64_t mm_alloc_page(void) { return (uintptr_t)aligned_alloc(4096, 4096); }
  * @return Total memory in KiB, independent of transient host allocations.
  */
 uint64_t mm_total_memory_kib(void) { return 65536; }
+uint64_t mm_free_memory_kib(void) { return 65536; }
 void *mm_phys_to_virt(uint64_t physical) { return (void *)(uintptr_t)physical; }
 void mm_free_page(uint64_t p) { free((void *)(uintptr_t)p); }
 uint64_t mm_virt_to_phys(const void *address) { return (uintptr_t)address; }
@@ -165,6 +166,12 @@ bool task_in_group(const struct task *task, uint32_t gid, bool real)
  * @param node Borrowed inode. @return Zero.
  */
 int page_cache_has_inode(const struct storage_node *node) { (void)node; return 0; }
+uint32_t page_cache_read_prefix(const struct storage_node *node, uint64_t offset,
+                               void *bytes, uint32_t length, uint32_t *miss)
+{ (void)node; (void)offset; (void)bytes; *miss = length; return 0; }
+void page_cache_store_read(const struct storage_node *node, uint64_t offset,
+                           const void *bytes, uint32_t length)
+{ (void)node; (void)offset; (void)bytes; (void)length; }
 void page_cache_read_overlay(const struct storage_node *node, uint64_t offset,
                              void *buffer, uint32_t length)
 { (void)node; (void)offset; (void)buffer; (void)length; }
@@ -181,6 +188,9 @@ int page_cache_writeback(uint32_t volume, const struct storage_node *node,
 }
 /** @brief Accept a volume purge in the cache-free fixture. @param volume Slot. */
 void page_cache_forget_volume(uint32_t volume) { (void)volume; }
+void page_cache_invalidate_volume(uint32_t volume) { (void)volume; }
+void page_cache_invalidate_data(const struct storage_node *node, uint64_t offset, uint64_t length)
+{ (void)node; (void)offset; (void)length; }
 /** @brief Accept a resize in the cache-free fixture.
  * @param node Borrowed inode. @param old_size Prior size. @param new_size New size.
  */
