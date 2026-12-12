@@ -317,6 +317,7 @@ static void kernel_start(uint32_t magic, uintptr_t multiboot_info)
     page_cache_init();
     kernel_objects_init();
     time_init();
+    arch_sched_clock_init_cpu(smp_current_cpu());
     kernel_random_init();
     input_init();
     vga_console_configure(boot.cmdline, !boot.efi_system_table);

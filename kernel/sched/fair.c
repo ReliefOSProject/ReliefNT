@@ -1,4 +1,5 @@
 #include "internal.h"
+#include <reliefnt/arch.h>
 #include <reliefnt/cgroup.h>
 #include <reliefnt/power.h>
 
@@ -7,14 +8,32 @@ uint32_t fair_active_tasks[SMP_MAX_CPUS];
 /**
  * @brief Sample nondecreasing fairness time independent of pending PIT IRQs.
  * @return Microseconds in the shared scheduling domain, with legacy fallback.
- * Caller holds scheduler_lock or exclusive bootstrap ownership. The ACPI PM
- * register is shared by CPUs and needs no TSC offset assumption. Preserve
- * fractional cycles and extend 24/32-bit wrap; ordinary scheduling samples
- * within one wrap. Source loss/mask changes reanchor at the previous floor.
- * No allocation, callback or clock/user ABI update occurs.
+ * Caller holds scheduler_lock or exclusive bootstrap ownership. Prefer the
+ * architecture's stable shared clock. The ACPI fallback extends 24/32-bit wrap
+ * with fractional carry. Its first sample after a source change reanchors to
+ * the previous floor so a long interval without a PM timer read cannot wrap.
+ * No allocation or userspace clock update occurs.
  */
 uint64_t fair_now(void)
 {
+    uint64_t arch_us;
+    if (arch_sched_clock_us && arch_sched_clock_us(&arch_us)) {
+        if (!fair_arch_reference.valid) {
+            uint64_t uptime = time_uptime_us();
+            fair_arch_reference = (struct fair_arch_clock_reference){
+                .boot_us = uptime > fair_clock ? uptime : fair_clock,
+                .arch_us = arch_us, .valid = true,
+            };
+        }
+        fair_reference.valid = false;
+        if (arch_us >= fair_arch_reference.arch_us) {
+            uint64_t elapsed = arch_us - fair_arch_reference.arch_us;
+            uint64_t base = fair_arch_reference.boot_us;
+            uint64_t now = elapsed > UINT64_MAX - base ? UINT64_MAX : base + elapsed;
+            if (now > fair_clock) fair_clock = now;
+        }
+        return fair_clock;
+    }
     uint64_t now = time_uptime_us();
     uint32_t reference, mask;
     if (power_acpi_pm_timer_read(&reference, &mask) &&

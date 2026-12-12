@@ -305,6 +305,7 @@ void smp_ap_entry(uint32_t cpu_index)
         for (;;) __asm__ volatile("hlt");
     }
     arch_ap_init(cpu_index, (void *)(uintptr_t)cpus[cpu_index].stack);
+    arch_sched_clock_init_cpu(cpu_index);
     /* The BSP initialized the shared IDT before AP startup.  Loading it is
      * sufficient; rebuilding entries here races the BSP and can expose a
      * partially written interrupt gate. */

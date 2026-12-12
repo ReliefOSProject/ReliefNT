@@ -46,6 +46,7 @@ uint64_t fair_started[SMP_MAX_CPUS];
 
 uint64_t fair_clock;
 struct fair_clock_reference fair_reference;
+struct fair_arch_clock_reference fair_arch_reference;
 
 uint32_t scheduler_cpu_index(void)
 {
@@ -188,6 +189,7 @@ void sched_init(void)
     }
     fair_clock = 0;
     fair_reference = (struct fair_clock_reference){0};
+    fair_arch_reference = (struct fair_arch_clock_reference){0};
     console_info("[reliefnt] EEVDF scheduler initialized\n");
 }
 
