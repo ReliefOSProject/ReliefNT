@@ -340,13 +340,17 @@ static int64_t transfer_run(struct task *task)
             uint64_t remaining=state->count-state->total;
             uint32_t length=remaining>sizeof(state->bytes) ? (uint32_t)sizeof(state->bytes) : (uint32_t)remaining;
             uint32_t read=0;
-            rc=vfs_path_read_cursor(&state->input->path_ref,state->input_position,state->bytes,length,&read,&state->input->read_cursor);
-            if(rc==-EAGAIN) {
+            bool direct_ext = (state->input->flags & LINUX_O_DIRECT) &&
+                state->input->node.flags == STORAGE_NODE_FLAG_EXT_FAMILY;
+            struct storage_read_cursor *cursor = direct_ext ? NULL : &state->input->read_cursor;
+            rc=vfs_path_read_cursor(&state->input->path_ref,state->input_position,state->bytes,length,&read,cursor);
+            if (rc == -EAGAIN && !read) {
                 state->waiting_io=true;
                 return rc;
             }
             state->waiting_io=false;
-            if(rc){state->error=rc;break;}
+            if (rc == -EAGAIN) storage_drain_task_io(task->pid);
+            if (rc) state->error = rc;
             if(!read)break;
             state->buffered=read;state->consumed=0;
         }
@@ -374,7 +378,7 @@ static int64_t transfer_run(struct task *task)
         if(!written)break;
         if(state->consumed<state->buffered)continue;
         state->buffered=state->consumed=0;
-        if(time_work_counter_us()-started>=2000)break;
+        if(state->error || time_work_counter_us()-started>=2000)break;
     }
     state->done=true;return transfer_complete(task);
 }

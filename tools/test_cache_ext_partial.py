@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise ext punch progress using the real provider and injected disk I/O."""
+"""Exercise ext cached reads and punch progress with real provider and disk I/O."""
 from pathlib import Path
 from storage_graph_test_sources import STORAGE_GRAPH_SOURCES
 import os
@@ -24,7 +24,7 @@ with tempfile.TemporaryDirectory(prefix="cache-ext-partial-",dir=os.environ["TMP
                    stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
     failed=False
     for case in ((sys.argv[1],) if len(sys.argv)>1 else
-                 ("clean","dirty","clean-zero","dirty-zero","aligned","resize",
+                 ("buffered-read","clean","dirty","clean-zero","dirty-zero","aligned","resize",
                   "growth-clean","growth-dirty","growth-dirty-loader",
                   "growth-dirty-independent-stat","growth-dirty-independent-lookup")):
         result=subprocess.run([str(binary),str(image),case],cwd=ROOT,

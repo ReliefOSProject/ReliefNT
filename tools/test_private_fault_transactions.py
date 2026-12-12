@@ -18,14 +18,16 @@ class PrivateFaultTransactions(unittest.TestCase):
     def setUpClass(cls):
         cls.temp = tempfile.TemporaryDirectory(prefix="private-fault-", dir=os.environ["TMPDIR"])
         common = ["cc", "-std=c11", "-pthread", "-O1", "-g", "-Wall", "-Wextra",
+                  "-no-pie",
                   "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
                   "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
                   "-Iinclude", "-Iinclude/uapi"]
         cls.dispatch = str(Path(cls.temp.name) / "dispatch")
         cls.sequence = str(Path(cls.temp.name) / "sequence")
-        subprocess.run([*common, "tools/tests/private_fault_dispatch_test.c",
+        subprocess.run([*common, "-DRELIEFNT_TEST_REAL_SCHED_TABLES",
+                        "tools/tests/private_fault_dispatch_test.c",
                         "arch/x86_64/interrupt/idt.c", "kernel/sched/core.c",
-                        "kernel/sched/accounting.c", "mm/cache/page_cache.c",
+                        "kernel/sched/accounting.c", "kernel/sched/tables.c", "mm/cache/page_cache.c",
                         "fs/vfs/mount_tree.c", "kernel/sched/user_namespace.c", "fs/vfs/lookup_cache.c", "fs/vfs/file.c", "fs/vfs/open.c",
                         "fs/vfs/attributes.c", "fs/vfs/exec_file.c",
                         "-Wl,--wrap=vfs_exec_source_get", "-Wl,--wrap=vfs_exec_source_put",

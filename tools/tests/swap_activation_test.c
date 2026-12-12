@@ -113,6 +113,8 @@ struct task_vma *sched_task_vma_at(struct task *t,uint32_t i)
 }
 /** @brief Cache occupancy. @param n Node. @return Zero. */
 int page_cache_has_inode(const struct storage_node *n) { (void)n;return 0; }
+/** @brief This activation fixture has no idle cached pages to discard. */
+void page_cache_invalidate_node(const struct storage_node *node) { assert(node); }
 /** @brief Lock. @param l Lock. @param f Saved flags. */
 void kernel_spin_lock_irqsave(struct kernel_spinlock *l,uint64_t *f) { (void)l;*f=0; }
 /** @brief Unlock. @param l Lock. @param f Saved flags. */

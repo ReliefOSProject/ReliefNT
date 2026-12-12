@@ -187,6 +187,10 @@ int storage_ext4_fiemap(struct storage_volume *, uint64_t, uint64_t, uint64_t,
 int storage_ext4_read_file_range(struct storage_volume *v, uint64_t ino,
                                 const struct ext4_inode_view *in, uint64_t offset,
                                 void *buffer, uint32_t len, uint32_t *out_read);
+int storage_ext4_read_file_data(struct storage_volume *v, uint64_t ino,
+                               const struct ext4_inode_view *in, uint64_t offset,
+                               void *buffer, uint32_t len, uint32_t *out_read, bool buffered);
+int storage_ext4_read_blocks(struct storage_volume *, uint64_t, uint32_t, void *, bool);
 int storage_ext4_cache_read_blocks(struct storage_volume *, uint64_t, uint32_t, void *);
 /** @brief Read required blocks and optionally cache a bounded initialized file window.
  * @param v Borrowed volume under storage execution ownership.
@@ -245,7 +249,7 @@ int storage_ext4_replace(struct storage_volume *,const char *,const void *,uint3
 int storage_ext4_mark_special(struct storage_volume *,const char *,const struct storage_node *,uint32_t);
 struct storage_ext4_operations {
     int (*lookup)(struct storage_volume *,const char *,struct storage_node *);
-    int (*read)(struct storage_volume *,const struct storage_node *,uint64_t,void *,uint32_t,uint32_t *);
+    int (*read)(struct storage_volume *,const struct storage_node *,uint64_t,void *,uint32_t,uint32_t *,bool);
     int (*write)(struct storage_volume *,const struct storage_node *,uint64_t,const void *,uint32_t,uint32_t *);
     int (*readdir)(struct storage_volume *,const struct storage_node *,uint64_t *,struct reliefos_dir_entry *);
     int (*create)(struct storage_volume *,const char *,uint16_t,uint32_t,uint32_t,struct storage_node *);

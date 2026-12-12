@@ -2,6 +2,8 @@
 #include <reliefnt/export.h>
 #include <reliefnt/storage_context.h>
 #include <reliefnt/storage_wait.h>
+#include <reliefnt/storage_cache.h>
+#include <reliefnt/page_cache.h>
 #ifdef CONFIG_SWAP
 #include <reliefnt/swap_internal.h>
 #endif
@@ -171,20 +173,25 @@ void storage_filesystem_cache_event(const struct storage_volume *writer,uint64_t
                                       writer!=NULL,lba,sectors);
 }
 
-/** @brief Notify native cache providers before a write through a held device.
- * @param device Borrowed exact identity pinned by the caller.
- * @param lba First 512-byte sector. @param sectors Nonzero sector count.
- * Caller holds execution ownership; callbacks do not allocate, perform I/O or
- * retain the identity. No block reference is copied or transferred.
- */
+/** @copydoc storage_filesystem_cache_event_device */
 void storage_filesystem_cache_event_device(const struct block_device *device,
-                                           uint64_t lba,uint32_t sectors)
+                                           uint64_t lba,uint32_t sectors,bool raw)
 {
-    if(device && sectors) {
+    if (device && sectors && sectors <= UINT64_MAX - lba) {
         /* Also retire the legacy FAT/exFAT directory/sector indexes: direct
          * block_device_write callers bypass filesystem-level mutation entry. */
         storage_sector_cache_invalidate();
         storage_filesystem_cache_dispatch(NULL,device,true,lba,sectors);
+        if (!raw) return;
+        for (uint32_t i = 0; i < STORAGE_MAX_VOLUMES; ++i) {
+            const struct storage_volume *volume = &g_volumes[i];
+            if (volume->ready && volume->device_ref.device == device &&
+                storage_filesystem_is_ext(volume) && volume->ext_sector_count &&
+                (lba >= volume->ext_start_lba ?
+                    lba - volume->ext_start_lba < volume->ext_sector_count :
+                    volume->ext_start_lba - lba < sectors))
+                page_cache_invalidate_volume(i);
+        }
     }
 }
 

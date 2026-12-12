@@ -8,6 +8,7 @@
 #include <time.h>
 #include "../../kernel/syscall/internal.h"
 #include <reliefnt/fsnotify.h>
+#include <reliefnt/seccomp.h>
 #include "../../kernel/sync/lock.c"
 #include "../../kernel/sync/wait.c"
 
@@ -103,6 +104,34 @@ static bool invoke(bool writing,unsigned pipe,void *buffer,size_t length,int64_t
     if(done) { *result=(int64_t)frame.rax;assert(resume==(resume_ok ? &owner : NULL)); }
     else assert(!memcmp(&before,&frame,sizeof(frame)) && !resume);
     return done;
+}
+
+/** @brief Verify PID queries use the caller's namespace and defer policy checks. */
+static void test_identity_queries(void)
+{
+    struct pid_namespace parent = {0}, child = {.parent = &parent};
+    owner.pid_ns = &child;
+    owner.pid_map_count = 2;
+    owner.pid_numbers[0] = (struct task_pid_number){.namespace = &parent, .tid = 40, .tgid = 37};
+    owner.pid_numbers[1] = (struct task_pid_number){.namespace = &child, .tid = 4, .tgid = 1};
+    owner.shared_mm = (void *)1;
+    struct trap_frame frame = {.rax = LINUX_SYS_GETPID, .rsi = UINT64_MAX, .rdx = UINT64_MAX};
+    struct task *resume = NULL;
+    assert(syscall_try_shared(&frame, &resume) && frame.rax == 1 && resume == &owner);
+    frame.rax = LINUX_SYS_GETTID;
+    assert(syscall_try_shared(&frame, &resume) && frame.rax == 4 && resume == &owner);
+    assert(!owner.proc_read_calls && !owner.proc_write_calls);
+
+    frame.rax = LINUX_SYS_GETPID;
+    resume = NULL;
+    owner.ptrace_tracer_pid = 77;
+    assert(!syscall_try_shared(&frame, &resume) && frame.rax == LINUX_SYS_GETPID && !resume);
+    owner.ptrace_tracer_pid = 0;
+    owner.seccomp_filter = (void *)1;
+    assert(!syscall_try_shared(&frame, &resume) && frame.rax == LINUX_SYS_GETPID && !resume);
+    owner.seccomp_filter = NULL;
+    owner.pending_signals = 1ULL << (LINUX_SIGKILL - 1);
+    assert(!syscall_try_shared(&frame, &resume) && frame.rax == LINUX_SYS_GETPID && !resume);
 }
 
 /** @brief Hold a real ring copy to expose unintended cross-pipe serialization.
@@ -242,6 +271,8 @@ int main(void)
     writable = true;
     clock.rdi = LINUX_CLOCK_THREAD_CPUTIME_ID;
     assert(!syscall_try_shared(&clock, &resume));
+    test_identity_queries();
+    reset();
 
     unsigned char a[64],b[64];memset(a,0xa5,64);memset(b,0x5a,64);
     held_source=a;pthread_t first,second;

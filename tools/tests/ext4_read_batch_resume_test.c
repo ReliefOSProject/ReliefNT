@@ -9,6 +9,7 @@
 #include "../../block/core/storage_internal.h"
 /* Storage completion wakeups are outside this host fixture. */
 void storage_completion_notify(void) {}
+void page_cache_invalidate_volume(uint32_t volume) { (void)volume; abort(); }
 #include "../../block/core/storage_state.c"
 #include "../../block/core/device_number.c"
 #include "../../block/core/storage_state_data.c"

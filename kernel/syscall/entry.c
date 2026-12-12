@@ -3,6 +3,7 @@
 #include "internal.h"
 #include <reliefnt/proc_stats.h>
 #include <reliefnt/module.h>
+#include <reliefnt/pid_namespace.h>
 #include <reliefnt/usb.h>
 #include <reliefnt/fsnotify.h>
 #include <reliefnt/fsnotify_vfs.h>
@@ -241,14 +242,14 @@ static bool syscall_buffer_resident(struct task *task, uint64_t address,
     return true;
 }
 
-/** @brief Admit ready pipe I/O, a null write or a monotonic snapshot under the reader.
- * @param frame Current syscall frame, changed only after completing an I/O.
+/** @brief Admit a PID query, ready pipe I/O, a null write or a monotonic snapshot.
+ * @param frame Current syscall frame, changed only after completing the call.
  * @param resume Required output; NULL retains ordinary return scheduling.
  * @return True after completing the call, false without modifying user bytes.
  * The reader gate pins the task, private MM, descriptor/OFD and pipe ring
  * against close, resizing and reclaim. Per-pipe locks serialize data only;
- * missing pages, shared MM, tracing and every suspended call retain the full
- * dispatcher. Queued writers reject admission, preserving lifecycle progress.
+ * missing pages, I/O with shared MM, tracing and suspended calls retain the
+ * full dispatcher. Queued writers reject admission to preserve forward progress.
  * Watched pipefs inodes use the writer to deliver notifications. No user
  * fault, allocation or provider callback is allowed under the reader.
  */
@@ -257,29 +258,38 @@ static bool syscall_try_shared(struct trap_frame *frame, struct task **resume)
     bool writing = frame->rax == LINUX_SYS_WRITE;
     bool clock = frame->rax == LINUX_SYS_CLOCK_GETTIME &&
                  (int32_t)frame->rdi == LINUX_CLOCK_MONOTONIC;
-    if (!writing && !clock && frame->rax != LINUX_SYS_READ) return false;
+    bool identity = frame->rax == LINUX_SYS_GETPID || frame->rax == LINUX_SYS_GETTID;
+    if (!writing && !clock && !identity && frame->rax != LINUX_SYS_READ) return false;
     uint64_t flags;
     if (!kernel_execution_try_read_lock_scoped_irqsave(&flags,
             lock_profile_syscall_scope(frame->rax))) return false;
     bool completed = false;
     struct task *task = sched_current_task();
     if (!task || task->kind != TASK_KIND_USER || task->state != TASK_RUNNING ||
-        task->running_cpu != smp_current_cpu() || task->shared_mm ||
-        task->ptrace_syscall || (sched_task_pending(task) & (1ULL << (LINUX_SIGKILL - 1))) ||
+        task->running_cpu != smp_current_cpu() || (task->shared_mm && !identity) ||
+        task->ptrace_tracer_pid || task->ptrace_syscall || task->ptrace_stopped ||
+        (sched_task_pending(task) & (1ULL << (LINUX_SIGKILL - 1))) ||
         (task->flags & TASK_FLAG_PENDING_LOAD) || task->syscall_file || task->syscall_pty.used ||
         task->restart_syscall || task->fifo_open_file || task->waiting_queue ||
-        task->sysv_sem.ops || task->sysv_msg.queue || syscall_trace_task(task)) goto out;
+        task->sysv_sem.ops || task->sysv_msg.queue || task->transfer_io || task->vector_io ||
+        task->lookup_scope.armed || syscall_trace_task(task)) goto out;
+#ifdef CONFIG_SWAP
+    if (sched_exec_staged(task)) goto out;
+#endif
 #ifdef CONFIG_SECCOMP_FILTER
     /* This reader cannot queue signals or retire tasks. In particular, inspect
      * seccomp state under the gate shared with TSYNC and fork publication. */
     if (seccomp_active(task)) goto out;
 #endif
     uint64_t address = frame->rsi;
-    uint64_t count = clock ? sizeof(struct linux_timespec) : frame->rdx;
+    uint64_t count = identity ? 0 : clock ? sizeof(struct linux_timespec) : frame->rdx;
     if (count && (address < RELIEFNT_USER_BASE || address >= RELIEFNT_USER_TOP ||
                   count > RELIEFNT_USER_TOP - address)) goto out;
-    int result;
-    if (clock) {
+    int64_t result;
+    if (identity) {
+        result = frame->rax == LINUX_SYS_GETPID ? pid_namespace_tgid_nr(task, task->pid_ns) :
+                                                pid_namespace_task_nr(task, task->pid_ns);
+    } else if (clock) {
         struct linux_timespec value;
         if (!syscall_buffer_resident(task, address, sizeof(value), true)) goto out;
         /* Reuse the syscall clock's locked snapshot and monotonic floor on
@@ -293,9 +303,11 @@ static bool syscall_try_shared(struct trap_frame *frame, struct task **resume)
             if (file->path_ref.mount && (!(file->node.flags & STORAGE_NODE_FLAG_PIPEFS) ||
                 fsnotify_pipe_io_watched(&file->node))) goto out;
             uint32_t length = count > 32768u ? 32768u : (uint32_t)count;
+            int transferred;
             if (!syscall_buffer_resident(task, address, length, !writing) ||
-                !task_pipe_try_io(file, (void *)(uintptr_t)address, length, writing, &result))
+                !task_pipe_try_io(file, (void *)(uintptr_t)address, length, writing, &transferred))
                 goto out;
+            result = transferred;
         } else {
             if (!writing || !(file->flags & TASK_FILE_FLAG_DEV_NULL) ||
                 !file_can_write(file)) goto out;
@@ -653,7 +665,5 @@ struct task *syscall_dispatch_frame(struct trap_frame *frame)
     }
 unlock:
     kernel_execution_unlock_irqrestore(lock_flags);
-    if (resume)
-        sched_account_mode(false);
     return resume;
 }

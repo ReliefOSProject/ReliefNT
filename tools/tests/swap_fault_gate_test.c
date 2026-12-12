@@ -19,14 +19,6 @@ static unsigned gate_reads, gate_writes;
 static bool gate_contended;
 static unsigned gate_sleeps;
 
-/** @brief Use the modeled scheduler tick for CPU accounting in trap tests.
- * @return Elapsed microseconds in the fixture clock.
- */
-uint64_t fair_now(void)
-{
-    return time_ticks() * (1000000u / RELIEFNT_TICK_HZ);
-}
-
 /** @brief Reject filesystem writeback in the read/fault-only storage model.
  * @param node Unexpected inode. @param start First byte. @param end End of range.
  * @return Never. The fixture does not create dirty file pages.

@@ -50,8 +50,8 @@ void storage_filesystem_cache_event(const struct storage_volume *v,uint64_t l,ui
 {(void)v;(void)l;(void)n;assert(!storage_transport_lock.state);}
 /* Direct block callers invalidate aliases before each native write as well as
  * the outer volume notification. No filesystem is mounted in this fixture. */
-void storage_filesystem_cache_event_device(const struct block_device *device,uint64_t lba,uint32_t count)
-{assert(device && storage_transport_lock.state);
+void storage_filesystem_cache_event_device(const struct block_device *device,uint64_t lba,uint32_t count, bool raw)
+{ (void)raw;assert(device && storage_transport_lock.state);
     assert(fixture_block_size == 512 ? lba >= 2 && count == 2 : lba % 8 == 0 && count == 8);++cache_notifications;}
 static int rd(void *c,uint64_t l,uint32_t n,void *p)
 {assert(c==media && storage_transport_lock.state);++reads;if(pending){pending=0;return -11;}memcpy(p,media+l*fixture_block_size,n*fixture_block_size);return 0;}

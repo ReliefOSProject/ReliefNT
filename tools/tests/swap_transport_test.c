@@ -42,8 +42,8 @@ void kernel_spin_unlock(struct kernel_spinlock *lock)
  * @param device Borrowed fixture identity. @param first First physical sector.
  * @param count Nonzero sector count.
  */
-void storage_filesystem_cache_event_device(const struct block_device *device,uint64_t first,uint32_t count)
-{ assert(device==(void *)(uintptr_t)1 && !inside && count && first+count<=64);
+void storage_filesystem_cache_event_device(const struct block_device *device,uint64_t first,uint32_t count,bool raw)
+{ assert(!raw); assert(device==(void *)(uintptr_t)1 && !inside && count && first+count<=64);
   cache_first=first;cache_count=count;++cache_events; }
 /** @brief Supply the immutable provider geometry.
  * @param ref Borrowed identity. @param out Required geometry. @return Zero.
@@ -69,7 +69,7 @@ int block_device_flush(const struct block_device_ref *ref)
  * @param ref Device. @param first Starting block. @param count Block count.
  * @param buffer Readable bytes. @return Injected result or complete success.
  */
-int block_device_write(const struct block_device_ref *ref,uint64_t first,uint32_t count,const void *buffer)
+int block_device_write_native(const struct block_device_ref *ref,uint64_t first,uint32_t count,const void *buffer)
 {
     assert(ref && inside && !storage_io_async_context && storage_io_write_started);
     assert(storage_task_io_owner==fake_pid); ++calls;

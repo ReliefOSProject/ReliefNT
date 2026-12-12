@@ -13,6 +13,7 @@
 #include <reliefnt/framebuffer.h>
 #include <reliefnt/heap.h>
 #include <reliefnt/lock.h>
+#include <reliefnt/memcg.h>
 #include <reliefnt/memory_topology.h>
 #include <reliefnt/proc_stats.h>
 #include <reliefnt/mm.h>
@@ -277,7 +278,16 @@ static void small_ram(void)
     assert(pages == topology_free_pages() && pages >= 60 && pages < 64);
     uint64_t page = mm_alloc_page();
     assert(page >= LOW && page < LOW + 64 * PAGE);
+    memset(mm_phys_to_virt(page), 0xa5, PAGE);
     mm_free_page(page);
+    /* This fixture allocates the highest page again, including its old tail. */
+    const unsigned char payload[] = {0x81, 0x00, 0x44};
+    uint64_t initialized = mm_alloc_file_page_copy(payload, sizeof(payload));
+    assert(initialized == page && mm_page_refcount(initialized) == 1);
+    const unsigned char *contents = mm_phys_to_virt(initialized);
+    assert(!memcmp(contents, payload, sizeof(payload)));
+    for (size_t i = sizeof(payload); i < PAGE; ++i) assert(!contents[i]);
+    mm_free_page(initialized);
     assert(mm_free_memory_kib() == pages * 4);
     puts("small RAM uses proportional bootstrap-reserved metadata: PASS");
 }

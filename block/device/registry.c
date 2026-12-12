@@ -433,12 +433,13 @@ EXPORT_SYMBOL(block_device_lookup_generation);
  * @param reference Borrowed stable nonempty token, kept through the callback.
  * @param first First logical block. @param count Nonzero bounded block count.
  * @param buffer Stable kernel count*block_size bytes, readable/writable by direction.
- * @param write True for write, false for read.
+ * @param write True for write, false for read. @param native_write True
+ * when the selected filesystem owns cache updates for this write.
  * @return Zero or argument/readonly/admission/native errno, -EAGAIN unchanged.
  * Task context under caller/driver exclusion, never a registry lock over I/O.
  */
 static int device_transfer(const struct block_device_ref *reference,uint64_t first,
-                            uint32_t count,void *buffer,bool write)
+                            uint32_t count,void *buffer,bool write,bool native_write)
 {
     if(!reference || !reference->device || !buffer)return -EINVAL;
     uint64_t flags;kernel_spin_lock_irqsave(&device_lock,&flags);
@@ -490,7 +491,7 @@ static int device_transfer(const struct block_device_ref *reference,uint64_t fir
                 uint32_t chunk=remaining>UINT32_MAX ? UINT32_MAX : (uint32_t)remaining;
                 if(chunk>UINT64_MAX-sector)chunk=(uint32_t)(UINT64_MAX-sector);
                 if(!chunk)break;
-                storage_filesystem_cache_event_device(device,sector,chunk);
+                storage_filesystem_cache_event_device(device, sector, chunk, !native_write);
                 remaining-=chunk;sector+=chunk;
             }
         }
@@ -562,7 +563,7 @@ static int device_transfer(const struct block_device_ref *reference,uint64_t fir
  * @return Zero or validation/admission/native errno. Task context, no registry I/O lock.
  */
 int block_device_read(const struct block_device_ref *reference,uint64_t first,uint32_t count,void *buffer)
-{return device_transfer(reference,first,count,buffer,false);}
+{return device_transfer(reference,first,count,buffer,false,false);}
 
 /** @brief Write one complete bounded extent through the referenced transport.
  * @param reference Borrowed owned token. @param first First logical block.
@@ -570,7 +571,11 @@ int block_device_read(const struct block_device_ref *reference,uint64_t first,ui
  * @return Zero or validation/readonly/admission/native errno. No registry I/O lock.
  */
 int block_device_write(const struct block_device_ref *reference,uint64_t first,uint32_t count,const void *buffer)
-{return device_transfer(reference,first,count,(void *)buffer,true);}
+{return device_transfer(reference,first,count,(void *)buffer,true,false);}
+
+int block_device_write_native(const struct block_device_ref *reference,uint64_t first,
+                              uint32_t count,const void *buffer)
+{return device_transfer(reference,first,count,(void *)buffer,true,true);}
 
 /** @brief Flush only a referenced actual provider, preserving its native error.
  * @param reference Borrowed owned token, stable until callback return.

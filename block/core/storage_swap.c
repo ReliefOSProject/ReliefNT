@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "storage_internal.h"
+#include <reliefnt/storage_cache.h>
 #include <reliefnt/swap_internal.h>
 #include <linux/errno.h>
 
@@ -119,10 +120,10 @@ int swap_storage_transfer(const struct swap_storage_token *token,
         /* A provider may write some sectors even when it returns an error.
          * Evict clean aliases first, under execution ownership and before the
          * transport lock; device/code ownership remains with reference. */
-        storage_filesystem_cache_event_device(reference->device,lba,sectors);
+        storage_filesystem_cache_event_device(reference->device,lba,sectors,false);
     }
     kernel_spin_lock(&storage_transport_lock);
-    rc=write ? block_device_write(reference,first,count,buffer) :
+    rc=write ? block_device_write_native(reference,first,count,buffer) :
                block_device_read(reference,first,count,buffer);
     kernel_spin_unlock(&storage_transport_lock);
     return rc==-EAGAIN ? -EIO : rc;

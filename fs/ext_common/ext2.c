@@ -171,7 +171,7 @@ static __attribute__((unused)) int ext2_write_inode(uint32_t ino,const struct ex
 static __attribute__((unused)) int ext2_lookup_path(const char *path,struct storage_node *out)
 { return storage_ext4_ops.lookup(&g_storage,path,out); }
 static __attribute__((unused)) int ext2_read_node(const struct storage_node *n,uint64_t off,void *b,uint32_t len,uint32_t *done)
-{ return storage_ext4_ops.read(&g_storage,n,off,b,len,done); }
+{ return storage_ext4_ops.read(&g_storage,n,off,b,len,done,false); }
 __attribute__((unused)) int ext2_write_node(const struct storage_node *n,uint64_t off,const void *b,uint32_t len,uint32_t *done)
 { return storage_ext4_ops.write(&g_storage,n,off,b,len,done); }
 __attribute__((unused)) int ext2_truncate_file(const struct storage_node *n,uint64_t len)

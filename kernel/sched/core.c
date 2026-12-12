@@ -492,7 +492,7 @@ bool sched_try_resume_current_user_frame(const struct trap_frame *frame)
 
     kernel_spin_lock_irqsave(&scheduler_lock, &flags);
     struct task *current = current_task[cpu];
-    cpu_accounting_settle(cpu);
+    uint64_t now = cpu_accounting_settle(cpu);
     if (current && current->pid == current_pid[cpu] &&
         current->kind == TASK_KIND_USER && current->state == TASK_RUNNING &&
         current->running_cpu == cpu && !current->ptrace_exit_pending &&
@@ -505,7 +505,7 @@ bool sched_try_resume_current_user_frame(const struct trap_frame *frame)
         (!cgroup2_memory_high_pending || !cgroup2_memory_high_pending(current)) &&
         (!cgroup2_task_freezing || !cgroup2_task_freezing(current)) &&
         task_cpu_allowed(current, cpu) && task_frame_valid(current, frame) &&
-        cpu_accounting_user_return_locked(cpu)) {
+        cpu_accounting_user_return_locked(cpu, now)) {
         current->frame = *frame;
         resume = true;
     }

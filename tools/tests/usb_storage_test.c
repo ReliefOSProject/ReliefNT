@@ -83,8 +83,8 @@ uint64_t time_uptime_ms(void) { return 0; }
 uint32_t sched_current_pid(void) { return 0; }
 struct task *sched_current_task(void) { return NULL; }
 void storage_filesystem_cache_event_device(const struct block_device *device,
-                                           uint64_t lba, uint32_t sectors)
-{
+                                           uint64_t lba, uint32_t sectors, bool raw)
+{ (void)raw;
     /* No filesystem is mounted over the scripted USB transport. */
     (void)lba;
     CHECK(device && sectors);

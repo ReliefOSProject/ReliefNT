@@ -8,8 +8,8 @@
 static unsigned cache_notifications;
 static uint64_t cache_lba;
 static uint32_t cache_sectors;
-void storage_filesystem_cache_event_device(const struct block_device *device,uint64_t lba,uint32_t sectors)
-{assert(device);++cache_notifications;cache_lba=lba;cache_sectors=sectors;}
+void storage_filesystem_cache_event_device(const struct block_device *device,uint64_t lba,uint32_t sectors, bool raw)
+{ (void)raw;assert(device);++cache_notifications;cache_lba=lba;cache_sectors=sectors;}
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

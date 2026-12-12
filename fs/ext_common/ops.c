@@ -115,10 +115,12 @@ int storage_ext4_read_inode(struct storage_volume *v, uint64_t ino, struct ext4_
     return out->mode ? 0 : -RELIEFOS_ENOENT;
 }
 
-/** @copydoc storage_ext4_read_file_range */
-int storage_ext4_read_file_range(struct storage_volume *v, uint64_t ino,
-                                const struct ext4_inode_view *in, uint64_t offset,
-                                void *buffer, uint32_t len, uint32_t *out_read)
+/** @copydoc storage_ext4_read_file_range
+ * @param buffered True when the caller can retain full pages in the file cache.
+ */
+int storage_ext4_read_file_data(struct storage_volume *v, uint64_t ino,
+                               const struct ext4_inode_view *in, uint64_t offset,
+                               void *buffer, uint32_t len, uint32_t *out_read, bool buffered)
 {
     uint32_t done = 0;
     int ret = 0;
@@ -170,9 +172,14 @@ int storage_ext4_read_file_range(struct storage_volume *v, uint64_t ino,
             uint64_t full_blocks = (in->size - pos) / bs;
             if (window > map.length - consumed) window = map.length - consumed;
             if (window > full_blocks) window = (uint32_t)full_blocks;
-            if (blocks * bs <= 4096 && window > blocks)
+            /* Retain small/edge reads and read-ahead in the native cache.
+             * The file cache already admits the interior of a large range. */
+            bool small = blocks * bs <= 4096;
+            if (small && window > blocks)
                 ret = storage_ext4_cache_read_window(v, physical, blocks, window,
                                                        (uint8_t *)buffer + done);
+            else if (buffered && !small)
+                ret = storage_ext4_read_blocks(v, physical, blocks, (uint8_t *)buffer + done, false);
             else
                 ret = storage_ext4_cache_read_blocks(v, physical, blocks, (uint8_t *)buffer + done);
             if (ret < 0) break;
@@ -184,6 +191,12 @@ int storage_ext4_read_file_range(struct storage_volume *v, uint64_t ino,
     if (out_read) *out_read = done;
     return ret;
 }
+
+/** @copydoc storage_ext4_read_file_range */
+int storage_ext4_read_file_range(struct storage_volume *v, uint64_t ino,
+                                const struct ext4_inode_view *in, uint64_t offset,
+                                void *buffer, uint32_t len, uint32_t *out_read)
+{ return storage_ext4_read_file_data(v, ino, in, offset, buffer, len, out_read, false); }
 
 static int ext4_ops_stop(struct storage_ext4_handle *h,int ret)
 {

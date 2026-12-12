@@ -54,10 +54,11 @@ static int ev_parent(struct storage_volume *v,const char *path,uint64_t *ino,cha
     if(!ret)*ino=node.first_cluster;
     return ret;
 }
-static int ev_read(struct storage_volume *v,const struct storage_node *node,uint64_t offset,void *data,uint32_t len,uint32_t *done)
+static int ev_read(struct storage_volume *v,const struct storage_node *node,uint64_t offset,
+                   void *data,uint32_t len,uint32_t *done,bool buffered)
 {
     struct ext4_inode_view in; int ret=storage_ext4_check_node(v,node,&in); if (ret<0) return ret;
-    return storage_ext4_read_file_range(v,node->first_cluster,&in,offset,data,len,done);
+    return storage_ext4_read_file_data(v,node->first_cluster,&in,offset,data,len,done,buffered);
 }
 /** @brief Clear set-ID bits on write unless initial user namespace CAP_FSETID applies.
  * @param v Live ext volume under the storage transaction.
