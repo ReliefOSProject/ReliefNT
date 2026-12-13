@@ -81,6 +81,21 @@ int ehci_device_attach(struct ehci_controller *controller, struct ehci_device *p
                  interface->in.address && interface->out.address) {
             struct usb_storage **storage=&device->storage[device->storage_count++];
             result=usb_storage_probe(&device->usb,interface->number,interface->in,interface->out,storage);
+        } else if (interface->class_code==7 && interface->subclass==1 &&
+                   (interface->protocol==1 || interface->protocol==2) &&
+                   !interface->unsupported_endpoint &&
+                   interface->out.address && !(interface->out.address&0x80u) &&
+                   interface->out.max_packet &&
+                   (!interface->interrupt.address ||
+                    ((interface->interrupt.address&0x80u) && interface->interrupt.max_packet)) &&
+                   interface->endpoint_count==((interface->protocol==1 ? 1u : 2u) +
+                                               (interface->interrupt.address ? 1u : 0u)) &&
+                   ((interface->protocol==1 && !interface->in.address) ||
+                    (interface->protocol==2 && interface->in.address &&
+                    (interface->in.address&0x80u) && interface->in.max_packet))) {
+            struct usb_printer *printer=NULL;
+            result=usb_printer_probe(&device->usb,interface->number,interface->in,interface->out,&printer);
+            if(printer)device->printers[device->printer_count++]=printer;
         } else if (interface->class_code==9) hub=true;
         if (result) console_warn("[usb] EHCI class unavailable address=%u interface=%u class=%u error=%d\n",
             address,interface->number,interface->class_code,result);
@@ -119,11 +134,14 @@ void ehci_devices_collect(struct ehci_controller *controller)
         bool busy=false;
         for (unsigned i=0;i<device->storage_count;++i)
             if (usb_storage_disconnect(device->storage[i]))busy=true;
+        for (unsigned i=0;i<device->printer_count;++i)
+            if (usb_printer_disconnect(device->printers[i]))busy=true;
         /* A retired hub must outlive every retained child's parent link. */
         for (struct ehci_device *child=controller->devices;child;child=child->next)
             if (child->parent==device)busy=true;
         if (busy) {at=&device->next;continue;}
         for (unsigned i=0;i<device->storage_count;++i)usb_storage_release(device->storage[i]);
+        for (unsigned i=0;i<device->printer_count;++i)usb_printer_release(device->printers[i]);
         *at=device->next;kernel_free(device);
     }
 }
@@ -138,6 +156,10 @@ void ehci_devices_release(struct ehci_controller *controller)
         for (unsigned i=0;i<device->storage_count;++i) {
             (void)usb_storage_disconnect(device->storage[i]);
             usb_storage_release(device->storage[i]);
+        }
+        for (unsigned i=0;i<device->printer_count;++i) {
+            (void)usb_printer_disconnect(device->printers[i]);
+            usb_printer_release(device->printers[i]);
         }
         kernel_free(device);
     }

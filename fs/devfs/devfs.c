@@ -3,6 +3,7 @@
 #include "internal.h"
 #include "../../block/core/storage_internal.h"
 #include <reliefnt/graphics_service.h>
+#include <reliefnt/usb_printer.h>
 
 struct storage_dev_entry {
     const char *name;
@@ -49,6 +50,7 @@ static const struct storage_dev_entry storage_dev_entries[] = {
     {"mapper",    STORAGE_DEV_KIND_MAPPER_DIR, RELIEFOS_FS_TYPE_DIR, 1},
     {"disk",      STORAGE_DEV_KIND_DISK_DIR, RELIEFOS_FS_TYPE_DIR, 1},
     {"pts",       STORAGE_DEV_KIND_PTS_DIR,   RELIEFOS_FS_TYPE_DIR, 1},
+    {"usb",       STORAGE_DEV_KIND_USB_DIR,   RELIEFOS_FS_TYPE_DIR, 1},
     {"shm",       0,                          RELIEFOS_FS_TYPE_DIR, 1},
 };
 
@@ -137,6 +139,17 @@ int storage_devfs_lookup(const char *resolved,struct storage_node *out)
         }
         return 0;
     }
+    if (storage_text_eq_ci(resolved, "/dev/usb")) {
+        if (out) *out = (struct storage_node){
+            .type = RELIEFOS_FS_TYPE_DIR,
+            .flags = STORAGE_NODE_FLAG_DEV_DIR,
+            .first_cluster = STORAGE_DEV_KIND_USB_DIR,
+            .volume_id = STORAGE_VOLUME_ROOT,
+        };
+        return 0;
+    }
+    if (!__builtin_strncmp(resolved, "/dev/usb/", 9) && resolved[9])
+        return usb_printer_devfs_lookup(resolved + 9, out);
     if (storage_text_eq_ci(resolved, "/dev/snd")) {
         if (out) *out = (struct storage_node){
             .type = RELIEFOS_FS_TYPE_DIR,
@@ -323,6 +336,8 @@ int storage_devfs_readdir_node(const struct storage_node *node,uint64_t *cursor,
         if (node->first_cluster == STORAGE_DEV_KIND_SND_DIR) {
             return sound_service_snd_readdir(cursor, entry);
         }
+        if (node->first_cluster == STORAGE_DEV_KIND_USB_DIR)
+            return usb_printer_devfs_readdir(cursor, entry);
         if (node->first_cluster == STORAGE_DEV_KIND_DRI_DIR) {
             if (!graphics_service_is_registered()) return 0;
             if (*cursor == 0) {

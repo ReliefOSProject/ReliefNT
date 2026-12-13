@@ -30,7 +30,9 @@ struct character_device_registration {
 };
 struct character_file;
 /** @brief Register a Linux dev_t character range without a self-reference.
- * @param registration Persistent immutable descriptor, valid through cleanup.
+ * @param registration Immutable descriptor, retained until successful idle
+ * unregistration or owner cleanup. Successful unregistration releases this
+ * lifetime requirement immediately.
  * @return Zero or negative errno. Task/init context. Overlap is rejected;
  * module-owned registrations join its cleanup ledger, COMING/GOING opens are
  * closed. No allocation or callback under the character registry spinlock.

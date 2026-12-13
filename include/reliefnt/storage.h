@@ -358,6 +358,8 @@ int storage_disk_block_get(uint32_t disk_id,struct block_device_ref *out);
 #define STORAGE_DEV_KIND_MOUSE_ABSOLUTE 36u
 #define STORAGE_DEV_KIND_MAPPER_DIR 37u
 #define STORAGE_DEV_KIND_MAPPER_CONTROL 38u
+#define STORAGE_DEV_KIND_USB_DIR 39u
+#define STORAGE_DEV_KIND_USB_PRINTER 40u
 
 /** @brief Identify a synthetic Linux evdev device by its devfs kind. */
 static inline bool storage_dev_kind_is_evdev(uint32_t kind)

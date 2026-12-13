@@ -23,6 +23,14 @@ int main(void)
     assert(result.count == 1 && result.interfaces[0].in.max_packet == 1024);
     assert(result.interfaces[0].in.address == 0x81 && result.interfaces[0].out.address == 2);
     assert(xhci_classify_interface(&result.interfaces[0])==1);
+    const uint8_t printer[]={9,2,32,0,1,1,0,0x80,50,
+        9,4,1,0,2,7,1,1,0,
+        7,5,0x02,2,0,2,0,
+        7,5,0x83,3,8,0,10};
+    assert(!usb_parse_configuration(printer,sizeof(printer),USB_SPEED_HIGH,&result));
+    assert(result.interfaces[0].out.address==2 &&
+           result.interfaces[0].interrupt.address==0x83);
+    assert(xhci_classify_interface(&result.interfaces[0])==5);
     uint8_t bad[sizeof(storage)];
     memcpy(bad,storage,sizeof(bad));bad[25]=7; /* missing companion */
     assert(usb_parse_configuration(bad,sizeof(bad),3,&result)<0);

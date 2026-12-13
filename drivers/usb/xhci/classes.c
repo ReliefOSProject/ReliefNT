@@ -27,6 +27,21 @@ int xhci_classify_interface(const struct usb_config_interface *interface)
     if(interface->class_code==8 && interface->subclass==6 && interface->protocol==0x50 &&
        interface->endpoint_count==2 && interface->in.address && interface->out.address &&
        !interface->interrupt.address)return 1;
+    if(interface->class_code==7 && interface->subclass==1 &&
+       (interface->protocol==1 || interface->protocol==2) && interface->out.address &&
+       !(interface->out.address&0x80u) && interface->out.max_packet &&
+       (!interface->interrupt.address ||
+        ((interface->interrupt.address&0x80u) && interface->interrupt.max_packet))) {
+        unsigned expected_endpoints = interface->protocol == 1 ? 1u : 2u;
+        if(interface->interrupt.address)++expected_endpoints;
+        if(interface->endpoint_count==expected_endpoints && interface->protocol==1 &&
+           !interface->in.address)
+            return 5;
+        if(interface->endpoint_count==expected_endpoints && interface->protocol==2 &&
+           interface->in.address &&
+           (interface->in.address&0x80u) && interface->in.max_packet)
+            return 5;
+    }
     if(interface->class_code==3 && interface->subclass==1 && interface->endpoint_count==1 &&
        interface->interrupt.address && !interface->in.address && !interface->out.address) {
         if(interface->protocol==1 && interface->interrupt.max_packet>=8)return 2;

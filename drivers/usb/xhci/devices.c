@@ -201,6 +201,10 @@ static int device_attach(struct xhci_controller *controller,uint8_t root_port,ui
             }
             if(!rc)rc=add_endpoint(device,&interface->interrupt,true);
             if(!rc)++selected;
+        } else if(kind==5) {
+            rc=add_endpoint(device,&interface->out,false);
+            if(!rc && interface->in.address)rc=add_endpoint(device,&interface->in,false);
+            if(!rc)++selected;
         }
     }
     if(!rc && !selected){*rejection=XHCI_REJECT_INTERFACE;rc=-EOPNOTSUPP;}
@@ -225,6 +229,10 @@ static int device_attach(struct xhci_controller *controller,uint8_t root_port,ui
             struct usb_storage *storage=NULL;
             result=usb_storage_probe(&device->usb,interface->number,interface->in,interface->out,&storage);
             if(storage)device->storage[device->storage_count++]=storage;
+        } else if(kind==5) {
+            struct usb_printer *printer=NULL;
+            result=usb_printer_probe(&device->usb,interface->number,interface->in,interface->out,&printer);
+            if(printer)device->printers[device->printer_count++]=printer;
         } else if(kind==2 || kind==3)result=hid_start(device,interface);
         else if(kind==4)result=xhci_hub_start(device);
         else continue;
@@ -287,6 +295,7 @@ static bool has_child(struct xhci_device *device)
 static void release_device(struct xhci_device *device)
 {
     for(unsigned i=0;i<device->storage_count;++i)usb_storage_release(device->storage[i]);
+    for(unsigned i=0;i<device->printer_count;++i)usb_printer_release(device->printers[i]);
     for(unsigned dci=1;dci<XHCI_ENDPOINTS;++dci) {
         xhci_dma_release(&device->endpoints[dci].replacement);
         xhci_dma_release(&device->endpoints[dci].dma);
@@ -316,6 +325,8 @@ void xhci_devices_collect(struct xhci_controller *controller)
         bool busy=false;
         for(unsigned i=0;i<device->storage_count;++i)
             if(usb_storage_disconnect(device->storage[i]))busy=true;
+        for(unsigned i=0;i<device->printer_count;++i)
+            if(usb_printer_disconnect(device->printers[i]))busy=true;
         if(busy){retry=true;at=&device->next;continue;}
         /* Class admission can close even when hardware cannot be stopped.
          * Retain every hardware-reachable allocation until HALT is proven. */
@@ -336,6 +347,7 @@ void xhci_devices_release(struct xhci_controller *controller)
         for(unsigned dci=2;dci<XHCI_ENDPOINTS;++dci)
             if(device->endpoints[dci].hid)usb_hid_boot_release(&device->endpoints[dci].hid_state);
         for(unsigned i=0;i<device->storage_count;++i)(void)usb_storage_disconnect(device->storage[i]);
+        for(unsigned i=0;i<device->printer_count;++i)(void)usb_printer_disconnect(device->printers[i]);
         release_device(device);
     }
 }

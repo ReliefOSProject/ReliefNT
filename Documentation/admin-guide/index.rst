@@ -13,4 +13,5 @@
    panic
    swap
    squashfs
+   usb-printer
    limitations

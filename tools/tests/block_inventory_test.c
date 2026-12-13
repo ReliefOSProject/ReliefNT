@@ -7,8 +7,16 @@
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
+#include <linux/errno.h>
 #include <reliefnt/proc_stats.h>
 #include <reliefnt/storage_cache.h>
+#include <reliefnt/usb_printer.h>
+
+int usb_printer_devfs_lookup(const char *name, struct storage_node *out)
+{ (void)name; (void)out; return -ENOENT; }
+
+int usb_printer_devfs_readdir(uint64_t *cursor, struct reliefos_dir_entry *entry)
+{ (void)cursor; (void)entry; return 0; }
 /* This transport-only fixture has no scheduled caller or elapsed clock. */
 struct task *sched_current_task(void)
 {

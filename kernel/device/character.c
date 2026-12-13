@@ -41,7 +41,8 @@ static int character_registration_stop(void *value)
         struct character_registration **at=&character_devices;
         while(*at && *at!=registration)at=&(*at)->next;
         if(*at)*at=registration->next;
-        registration->linked=false;registration->active=false;detached=true;
+        registration->linked=false;registration->active=false;
+        registration->descriptor=NULL;detached=true;
     }
     kernel_spin_unlock_irqrestore(&character_lock,flags);
     if(detached)character_registration_put(registration);
@@ -54,7 +55,8 @@ static int character_registration_stop(void *value)
 static void character_registration_release(void *value)
 {character_registration_put(value);}
 /** @brief Reserve a nonoverlapping major/minor interval and cleanup obligation.
- * @param descriptor Persistent immutable registration and callback table.
+ * @param descriptor Immutable registration and callback table, retained until
+ * successful unregistration or owner cleanup.
  * @return Zero or negative errno; all unpublished failures roll back completely.
  * Task/init context. Construction pin survives concurrent unregistration;
  * no registry lock spans heap allocation or module resource-ledger creation.

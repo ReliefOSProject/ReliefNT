@@ -64,6 +64,12 @@ int main(void)
     invalid=registration;invalid.first_minor=1048575;invalid.count=2;
     assert(character_device_register(&invalid)==-22);
     assert(opens==2 && closes==2);
+    {
+        struct character_device_registration temporary={.major=117,.first_minor=0,.count=1,
+            .owner=&owner,.operations=&operations};
+        assert(!character_device_register(&temporary));
+        assert(!character_device_unregister(&temporary));
+    }
     assert(!module_unload(owner.name,0) && !module_list && !owner.runtime && !allocated);
     assert(character_file_open(116u<<8,NULL,NULL,&handle)==-19 && !handle);
     character_file_close(NULL,NULL);
