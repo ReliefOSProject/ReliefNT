@@ -455,7 +455,7 @@ static int madvise_free_piece(struct task *task, uint64_t start, uint64_t end)
         start = page + PAGE_SIZE;
     }
     if (marked) {
-        smp_flush_user_tlb();
+        smp_flush_tlb_for_root(as->cr3);
         if (memory_event_add) memory_event_add(MEMORY_EVENT_PGLAZYFREE, marked);
     }
     return result;
@@ -475,7 +475,7 @@ bool memory_reclaim_lazy_free_page(struct task *task, uint64_t page)
      * mapping would hold an extra frame reference or have cancelled advice. */
     phys = address_space_unmap_user_page(as, page);
     mm_context_vma_changed(as);
-    smp_flush_user_tlb();
+    smp_flush_tlb_for_root(as->cr3);
     bool released = mm_free_page_reclaimed(phys);
     if (released && memory_event_add) memory_event_add(MEMORY_EVENT_PGLAZYFREED, 1);
     return released;

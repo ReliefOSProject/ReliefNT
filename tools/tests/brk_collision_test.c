@@ -161,6 +161,7 @@ enum paging_user_entry_kind paging_user_entry_kind(const struct address_space *a
 bool address_space_map_user_swap(struct address_space *as, uint64_t va, uint64_t flags)
 { (void)as; (void)va; (void)flags; abort(); }
 void smp_flush_user_tlb(void) {}
+void smp_flush_tlb_for_root(uint64_t root) { (void)root; }
 int page_cache_owns(uint64_t phys) { (void)phys; return 0; }
 void page_cache_release(uint64_t phys) { (void)phys; }
 void mm_free_page(uint64_t phys) { (void)phys; }

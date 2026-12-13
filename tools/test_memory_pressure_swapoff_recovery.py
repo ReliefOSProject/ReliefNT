@@ -37,6 +37,7 @@ def main():
         "-Wl,--gc-sections,--wrap=swap_drain_step", "-Iinclude", "-Iinclude/uapi",
         "tools/tests/memory_pressure_swapoff_recovery_test.c", "mm/user/context.c", "mm/user/vma.c",
         "kernel/syscall/memory/swap.c", "kernel/syscall/memory/swap_area.c", "mm/reclaim/pressure.c",
+        "fs/vfs/lookup_cache.c",
         "mm/swap/area.c", "mm/swap/backend.c", "mm/swap/slot.c", "mm/swap/drain.c",
         "mm/swap/paging.c", "kernel/signal/signal_queue.c", "-o", binary]
     status = run(command)

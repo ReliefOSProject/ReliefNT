@@ -118,6 +118,7 @@ void mm_free_page(uint64_t p)
     assert(!"freeing an unknown host page");
 }
 void smp_flush_user_tlb(void) { }
+void smp_flush_tlb_for_root(uint64_t root) { (void)root; }
 int page_cache_owns(uint64_t p) { (void)p; return 0; }
 int page_cache_retain(uint64_t p) { (void)p; return -1; }
 void page_cache_release(uint64_t p) { (void)p; abort(); }

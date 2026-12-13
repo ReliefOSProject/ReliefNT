@@ -143,7 +143,8 @@ __attribute__((noreturn)) void panic(const char *message)
 static unsigned pages, allocations, deallocations;
 static struct { uint64_t phys; unsigned refs; } page_refs[1024];
 static bool fail_page;
-static int fail_page_after = -1;
+static uint64_t fail_page_after_dst;
+static unsigned fail_page_flush_count;
 static unsigned emergency_page_attempts;
 static unsigned page_retains;
 static bool allow_shared_write_grant;
@@ -171,8 +172,12 @@ void *kernel_malloc(size_t size)
 void kernel_free(void *memory) { if (memory) ++deallocations; free(memory); }
 uint64_t mm_alloc_page(void)
 {
-    if (fail_page || fail_page_after == 0) return 0;
-    if (fail_page_after > 0) --fail_page_after;
+    if (fail_page) return 0;
+    if (fail_page_after_dst &&
+        address_space_user_page_phys(sched_task_as(current), fail_page_after_dst)) {
+        fail_page_flush_count = user_tlb_flush_calls;
+        return 0;
+    }
     void *memory = aligned_alloc(4096, 4096);
     assert(memory);
     memset(memory, 0, 4096);
@@ -284,6 +289,11 @@ void smp_flush_user_tlb(void)
             sched_task_as(current), user_tlb_flush_probe_page));
 }
 
+void smp_flush_tlb_for_root(uint64_t root)
+{
+    if (user_tlb_flush_probe_page) assert(root == sched_task_as(current)->cr3);
+    smp_flush_user_tlb();
+}
 
 void storage_inode_retain(struct storage_inode_ref *inode) { assert(!inode); }
 static int exec_fixture_read(void *context,const struct storage_node *node,uint64_t offset,
@@ -2064,12 +2074,14 @@ static void test_private_locked_fixed_mremap(void)
     *(uint8_t *)mm_phys_to_virt(left) = 0xa1;
     *(uint8_t *)mm_phys_to_virt(right) = 0xb2;
     assert(!syscall_mm_mlock(two_src, 8192, LINUX_MLOCK_ONFAULT));
-    unsigned retains_before = page_retains, flush_before = user_tlb_flush_calls;
-    fail_page_after = 4;
+    unsigned retains_before = page_retains;
+    /* Fail the next table allocation after the first destination is visible,
+     * regardless of how many ancestors were allocated to stage that leaf. */
+    fail_page_after_dst = two_dst;
     assert(syscall_mm_mremap(two_src, 8192, 8192,
            LINUX_MREMAP_MAYMOVE | LINUX_MREMAP_FIXED, two_dst) == -RELIEFOS_ENOMEM);
-    fail_page_after = -1;
-    assert(page_retains >= retains_before + 2 && user_tlb_flush_calls > flush_before);
+    fail_page_after_dst = 0;
+    assert(page_retains >= retains_before + 2 && user_tlb_flush_calls > fail_page_flush_count);
     assert(!task_vma_containing(current, two_dst, two_dst + 4096));
     assert(!address_space_user_page_phys(sched_task_as(current), two_dst));
     assert(address_space_user_page_phys(sched_task_as(current), two_src) == left);
@@ -2363,10 +2375,10 @@ static void test_shared_high_sparse_index(void)
     assert(*(uint8_t *)mm_phys_to_virt(first) == 0x2d);
     assert(*(uint8_t *)mm_phys_to_virt(last) == 0xc7);
     struct mm_shared_object out_of_range = {0};
-    uint64_t extra = mm_alloc_page();
-    assert(!mm_page_insert(&out_of_range, 1ULL << 36, extra));
+    struct shmem_page extra = {.physical = mm_alloc_page()};
+    assert(!mm_page_insert(&out_of_range, 1ULL << 36, &extra));
     assert(!out_of_range.pages && !mm_page_lookup(&out_of_range, 1ULL << 36));
-    mm_free_page(extra);
+    mm_free_page(extra.physical);
     assert(!syscall_mm_munmap(address, end - address));
     teardown();
     printf("PASS shared sparse high index=%llu; 2^36 boundary rejected\n",

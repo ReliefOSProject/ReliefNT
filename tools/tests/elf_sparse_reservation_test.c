@@ -93,6 +93,7 @@ int page_cache_owns(uint64_t physical) { (void)physical; return 0; }
 void page_cache_release(uint64_t physical) { (void)physical; abort(); }
 void x86_64_invlpg(uint64_t address) { (void)address; }
 void smp_flush_user_tlb(void) { }
+void smp_flush_tlb_for_root(uint64_t root) { (void)root; }
 
 uint32_t sched_task_vma_capacity(const struct task *task)
 {

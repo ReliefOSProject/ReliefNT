@@ -1,6 +1,6 @@
 #include <stdint.h>
 
-#include "../include/reliefnt/vdso_data.h"
+#include <reliefnt/pvclock.h>
 
 #define VDSO_CLOCK_REALTIME 0
 #define VDSO_CLOCK_MONOTONIC 1
@@ -59,7 +59,7 @@ static int vdso_fast_clock(int clock_id)
 }
 
 static int vdso_read_snapshot(int clock_id, struct vdso_snapshot *snapshot,
-			     int sample_tsc)
+			     int sample_clock)
 {
 	const volatile struct reliefnt_vdso_data *data = vdso_data_address();
 	uint32_t bit;
@@ -83,11 +83,20 @@ static int vdso_read_snapshot(int clock_id, struct vdso_snapshot *snapshot,
 		snapshot->resolution_ns = data->resolution_ns;
 		snapshot->basetime.sec = data->basetime[clock_id].sec;
 		snapshot->basetime.nsec = data->basetime[clock_id].nsec;
-		if (sample_tsc &&
-		    (clock_id == VDSO_CLOCK_REALTIME || clock_id == VDSO_CLOCK_MONOTONIC) &&
-		    snapshot->clock_mode == RELIEFNT_VDSO_MODE_TSC &&
-		    (snapshot->hres_mask & bit))
-			snapshot->cycle_now = vdso_read_tsc();
+		/* Resolution also falls back if KVM has withdrawn this source. */
+		if ((snapshot->hres_mask & bit) &&
+		    (sample_clock || snapshot->clock_mode == RELIEFNT_VDSO_MODE_PVCLOCK)) {
+			if (snapshot->clock_mode == RELIEFNT_VDSO_MODE_TSC) {
+				snapshot->cycle_now = vdso_read_tsc();
+			} else if (snapshot->clock_mode == RELIEFNT_VDSO_MODE_PVCLOCK) {
+				if (!reliefnt_pvclock_read(&data->pvclock, vdso_read_tsc,
+							  &snapshot->cycle_now) ||
+				    snapshot->cycle_now < snapshot->cycle_last)
+					return 0;
+			} else {
+				return 0;
+			}
+		}
 
 		__atomic_thread_fence(__ATOMIC_ACQUIRE);
 		if (seq == __atomic_load_n(&data->seq, __ATOMIC_RELAXED) &&
@@ -124,7 +133,6 @@ static int vdso_timespec_from_snapshot(int clock_id,
 		__uint128_t scaled;
 
 		if (!(snapshot->hres_mask & bit) ||
-		    snapshot->clock_mode != RELIEFNT_VDSO_MODE_TSC ||
 		    !snapshot->mult || !snapshot->max_cycles)
 			return 0;
 
@@ -191,7 +199,8 @@ int __vdso_clock_getres(int clock_id, struct vdso_timespec *tp)
 
 	bit = UINT32_C(1) << (unsigned int)clock_id;
 	if (!(snapshot.hres_mask & bit) ||
-	    snapshot.clock_mode != RELIEFNT_VDSO_MODE_TSC ||
+	    (snapshot.clock_mode != RELIEFNT_VDSO_MODE_TSC &&
+	     snapshot.clock_mode != RELIEFNT_VDSO_MODE_PVCLOCK) ||
 	    !snapshot.resolution_ns)
 		return (int)vdso_syscall2(229, clock_id, (long)tp);
 

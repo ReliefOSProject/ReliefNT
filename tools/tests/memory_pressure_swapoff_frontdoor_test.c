@@ -35,6 +35,7 @@ void mm_free_page(uint64_t phys)
 bool mm_free_page_reclaimed(uint64_t phys)
 { bool freed=mm_page_refcount(phys)==1;mm_free_page(phys);return freed; }
 void smp_flush_user_tlb(void) { }
+void smp_flush_tlb_for_root(uint64_t root) { (void)root; }
 void x86_64_invlpg(uint64_t address) { (void)address; }
 int page_cache_owns(uint64_t phys) { (void)phys;return 0; }
 int page_cache_retain(uint64_t phys) { (void)phys;return -1; }

@@ -22,6 +22,8 @@
 #define VDSO_CLOCKS 12u
 #define VDSO_MODE_NONE 0u
 #define VDSO_MODE_TSC 1u
+#define VDSO_MODE_PVCLOCK 2u
+#define PVCLOCK_TSC_STABLE 1u
 #define VDSO_MAX_PHDRS 64u
 #define VDSO_MAX_ROUNDS 9u
 #define VDSO_BATCH_CALLS 128u
@@ -38,7 +40,15 @@ struct vdso_timestamp {
     uint64_t nsec;
 };
 
-/* This is the private, versioned kernel/vDSO protocol in the approved plan. */
+struct vdso_pvclock {
+    uint32_t version, reserved;
+    uint64_t tsc_timestamp, system_time;
+    uint32_t multiplier;
+    int8_t shift;
+    uint8_t flags, padding[2];
+};
+
+/* Mirror the private kernel/vDSO protocol to verify the published result. */
 struct vdso_data {
     uint32_t seq;
     uint32_t clock_mode;
@@ -49,6 +59,7 @@ struct vdso_data {
     uint64_t max_cycles;
     uint64_t resolution_ns;
     struct vdso_timestamp basetime[VDSO_CLOCKS];
+    _Alignas(64) struct vdso_pvclock pvclock;
 };
 
 typedef int (*vdso_clock_fn)(clockid_t, struct timespec *);
@@ -630,29 +641,71 @@ static uint64_t read_tsc(void)
 
 struct hres_window_proof {
     uint32_t seq;
-    uint64_t tsc_before;
-    uint64_t tsc_after;
+    uint64_t counter_before;
+    uint64_t counter_after;
     uint64_t cycle_last;
     uint64_t max_cycles;
 };
+
+/** @brief Recognize the high-resolution modes used by this private protocol. */
+static bool hres_mode_supported(uint32_t mode)
+{
+    return mode == VDSO_MODE_TSC || mode == VDSO_MODE_PVCLOCK;
+}
 
 static bool hres_clock_advertised(const struct vdso_snapshot *snapshot,
                                   clockid_t id)
 {
     uint32_t bit = (uint32_t)1u << (unsigned int)id;
-    return snapshot->clock_mode == VDSO_MODE_TSC &&
+    return hres_mode_supported(snapshot->clock_mode) &&
         (snapshot->clock_mask & bit) && (snapshot->hres_mask & bit);
 }
 
+/** @brief Independently sample the source advertised by the vvar snapshot. */
+static bool read_hres_counter(const volatile struct vdso_data *data,
+                              uint32_t mode, uint64_t *counter)
+{
+    if (mode == VDSO_MODE_TSC) {
+        *counter = read_tsc();
+        return true;
+    }
+    const volatile struct vdso_pvclock *pv = &data->pvclock;
+    uint32_t seq = __atomic_load_n(&pv->version, __ATOMIC_ACQUIRE);
+    if (seq & 1u)
+        return false;
+    uint64_t base_tsc = pv->tsc_timestamp;
+    uint64_t base_ns = pv->system_time;
+    uint32_t multiplier = pv->multiplier;
+    int shift = pv->shift;
+    uint8_t flags = pv->flags;
+    uint64_t tsc = read_tsc();
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (seq != pv->version || !(flags & PVCLOCK_TSC_STABLE) ||
+        !multiplier || tsc < base_tsc || shift <= -64 || shift >= 64)
+        return false;
+    __uint128_t delta = tsc - base_tsc;
+    if (shift < 0)
+        delta >>= -shift;
+    else
+        delta <<= shift;
+    if (delta > UINT64_MAX)
+        return false;
+    __uint128_t ns = base_ns + ((delta * multiplier) >> 32);
+    if (ns > UINT64_MAX)
+        return false;
+    *counter = (uint64_t)ns;
+    return true;
+}
+
 static bool hres_interpolation_ns(const struct vdso_snapshot *snapshot,
-                                  clockid_t id, uint64_t tsc,
+                                  clockid_t id, uint64_t counter,
                                   __int128 *result)
 {
     if (id < 0 || (unsigned int)id >= VDSO_CLOCKS ||
-        tsc < snapshot->cycle_last || !snapshot->mult ||
+        counter < snapshot->cycle_last || !snapshot->mult ||
         !snapshot->max_cycles)
         return false;
-    uint64_t cycles = tsc - snapshot->cycle_last;
+    uint64_t cycles = counter - snapshot->cycle_last;
     if (cycles > snapshot->max_cycles)
         return false;
     const struct vdso_timestamp *base = &snapshot->basetime[id];
@@ -675,7 +728,7 @@ static void hres_retry_pause(void)
 
 /*
  * Verify one real direct-vDSO or libc call while the shared high-resolution
- * anchor remains stable. The surrounding serialized TSC reads bracket the
+ * anchor remains stable. The surrounding selected counter reads bracket the
  * call; its output must agree with the same sequence's Q32 interpolation at
  * both bracket endpoints. Invalid or changing windows retry across PIT ticks,
  * but the search is bounded by 100 ms of raw CLOCK_MONOTONIC_COARSE time.
@@ -708,7 +761,11 @@ static bool prove_hres_call_window(const struct vdso_image *image,
         if (!snapshot.mult || !snapshot.max_cycles)
             return false;
 
-        uint64_t before = read_tsc();
+        uint64_t before, after;
+        if (!read_hres_counter(data, snapshot.clock_mode, &before)) {
+            hres_retry_pause();
+            continue;
+        }
         struct timespec value = {0};
         int call_result;
         if (use_libc) {
@@ -717,7 +774,10 @@ static bool prove_hres_call_window(const struct vdso_image *image,
         } else {
             call_result = image->clock_gettime(id, &value);
         }
-        uint64_t after = read_tsc();
+        if (!read_hres_counter(data, snapshot.clock_mode, &after)) {
+            hres_retry_pause();
+            continue;
+        }
         uint32_t seq_after = __atomic_load_n(&data->seq, __ATOMIC_ACQUIRE);
 
         if (seq_after != snapshot.seq || (seq_after & 1u) ||
@@ -739,16 +799,16 @@ static bool prove_hres_call_window(const struct vdso_image *image,
             return false;
 
         proof->seq = snapshot.seq;
-        proof->tsc_before = before;
-        proof->tsc_after = after;
+        proof->counter_before = before;
+        proof->counter_after = after;
         proof->cycle_last = snapshot.cycle_last;
         proof->max_cycles = snapshot.max_cycles;
-        printf("[vdso] HRES_WINDOW id=%d call=%s seq=%u tsc_before=%llu "
-               "tsc_after=%llu cycle_last=%llu max_cycles=%llu "
+        printf("[vdso] HRES_WINDOW id=%d call=%s seq=%u counter_before=%llu "
+               "counter_after=%llu cycle_last=%llu max_cycles=%llu "
                "q32_result_match=1 attempt=%u\n",
                id, use_libc ? "libc" : "direct", proof->seq,
-               (unsigned long long)proof->tsc_before,
-               (unsigned long long)proof->tsc_after,
+               (unsigned long long)proof->counter_before,
+               (unsigned long long)proof->counter_after,
                (unsigned long long)proof->cycle_last,
                (unsigned long long)proof->max_cycles, attempt + 1);
         return true;
@@ -1339,7 +1399,9 @@ int main(int argc, char **argv)
         uintptr_t parent = (uintptr_t)strtoull(argv[2], NULL, 0);
         return exec_child(parent) ? 0 : 1;
     }
-    bool require_hres = argc == 2 && strcmp(argv[1], "--require-hres") == 0;
+    bool require_pvclock = argc == 2 && strcmp(argv[1], "--require-pvclock") == 0;
+    bool require_hres = require_pvclock ||
+        (argc == 2 && strcmp(argv[1], "--require-hres") == 0);
 
     uintptr_t ehdr = (uintptr_t)getauxval(AT_SYSINFO_EHDR);
     if (!ehdr) {
@@ -1392,22 +1454,25 @@ int main(int argc, char **argv)
            snapshot.clock_mode, snapshot.clock_mask, snapshot.hres_mask,
            snapshot.seq, (unsigned long long)snapshot.resolution_ns);
     require(snapshot.clock_mode == VDSO_MODE_NONE ||
-            snapshot.clock_mode == VDSO_MODE_TSC,
+            hres_mode_supported(snapshot.clock_mode),
             "vvar clock mode is a supported value");
+    if (require_pvclock)
+        require(snapshot.clock_mode == VDSO_MODE_PVCLOCK,
+                "required KVM pvclock mode is active");
     require(!(snapshot.hres_mask & ~snapshot.clock_mask),
             "high-resolution mask is a subset of the snapshot mask");
     require((snapshot.hres_mask & ~((1u << CLOCK_REALTIME) |
                                     (1u << CLOCK_MONOTONIC))) == 0,
-            "only realtime and monotonic use the TSC fast path");
+            "only realtime and monotonic use the high-resolution fast path");
     require((snapshot.clock_mask & ((1u << CLOCK_REALTIME_COARSE) |
                                     (1u << CLOCK_MONOTONIC_COARSE))) ==
             ((1u << CLOCK_REALTIME_COARSE) |
              (1u << CLOCK_MONOTONIC_COARSE)),
             "both coarse clocks have shared snapshot data");
-    require(snapshot.clock_mode == VDSO_MODE_TSC ||
+    require(hres_mode_supported(snapshot.clock_mode) ||
             !(snapshot.hres_mask & ((1u << CLOCK_REALTIME) |
                                     (1u << CLOCK_MONOTONIC))),
-            "untrusted high-resolution clocks do not advertise TSC fast paths");
+            "no high-resolution fast path without an admitted counter");
 
     require(check_vvar_permissions(ehdr),
             "vvar is readable and remains read-only/NX");

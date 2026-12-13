@@ -149,7 +149,7 @@ static int wake(uint64_t domain, uint64_t key, uint32_t count, uint32_t bitset)
                 }
             }
         }
-        if (!matches || (task->futex_deadline && task->futex_deadline <= time_ticks())) {
+        if (!matches || !futex_timeout_left(&task->futex_timeout)) {
             p = &task->futex_next;
             continue;
         }
@@ -171,48 +171,61 @@ void futex_cancel_wait(struct task *task)
     task->futex_pi = false;
     task->futex_pi_result = 0;
     task->futex_waitv_count = 0;
+    task->futex_timeout = (struct task_futex_timeout){0};
     kernel_spin_unlock_irqrestore(&futex_lock, flags);
 }
 
-static uint64_t timespec_ns(const struct linux_timespec *ts)
+/** @copydoc futex_timeout_read */
+int futex_timeout_read(uint64_t address, uint32_t operation,
+                       struct task_futex_timeout *out)
 {
-    uint64_t seconds = (uint64_t)ts->tv_sec;
-    if (seconds > INT64_MAX / 1000000000ULL) return INT64_MAX;
-    uint64_t value = seconds * 1000000000ULL;
-    return (uint64_t)ts->tv_nsec > INT64_MAX - value ? INT64_MAX : value + ts->tv_nsec;
+    *out = (struct task_futex_timeout){0};
+    if (!address) return 0;
+    int prep = futex_prepare_user(address, sizeof(struct linux_timespec), false);
+    if (prep) return prep;
+    if (!user_range_ok(address, sizeof(struct linux_timespec))) return -EFAULT;
+    struct linux_timespec ts = *(const struct linux_timespec *)(uintptr_t)address;
+    if (ts.tv_sec < 0 || (uint64_t)ts.tv_nsec >= RELIEFNT_NSEC_PER_SEC) return -EINVAL;
+    uint64_t ns = time_timespec_ns(ts.tv_sec, ts.tv_nsec);
+    int32_t clock = (operation & FUTEX_CLOCK_REALTIME) ?
+        LINUX_CLOCK_REALTIME : LINUX_CLOCK_MONOTONIC;
+    if ((operation & FUTEX_CMD_MASK) == FUTEX_WAIT) {
+        struct linux_timespec now;
+        clock = LINUX_CLOCK_MONOTONIC;
+        int ret = time_clock_get(clock, &now);
+        if (ret) return ret;
+        uint64_t start = time_timespec_ns(now.tv_sec, now.tv_nsec);
+        ns = ns > INT64_MAX - start ? INT64_MAX : start + ns;
+    }
+    *out = (struct task_futex_timeout){.ns = ns, .clock = clock, .armed = true};
+    return 0;
 }
 
-/** @brief Translate Linux relative/absolute futex time into scheduler ticks.
- * @param timeout Optional user timespec. @param operation Linux clock flags/op.
- * @param out Receives zero or a rounded, saturating scheduler deadline.
- * @return Zero, a syscall contention marker, or negative errno.
- * Called without futex_lock; page preparation precedes the user read.
- */
-int futex_deadline(uint64_t timeout, uint32_t operation, uint64_t *out)
+/** @copydoc futex_timeout_left */
+uint64_t futex_timeout_left(const struct task_futex_timeout *timeout)
 {
-    *out = 0;
-    if (!timeout) return 0;
-    int prep = futex_prepare_user(timeout, sizeof(struct linux_timespec), false);
-    if (prep) return prep;
-    if (!user_range_ok(timeout, sizeof(struct linux_timespec))) return -EFAULT;
-    struct linux_timespec ts = *(const struct linux_timespec *)(uintptr_t)timeout;
-    if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000) return -EINVAL;
-    uint64_t ns = timespec_ns(&ts);
-    uint64_t now = time_ticks();
-    const uint64_t tick_ns = 1000000000ULL / RELIEFNT_TICK_HZ;
-    const uint64_t max_ticks = (INT64_MAX + tick_ns - 1) / tick_ns;
-    if ((operation & FUTEX_CMD_MASK) == FUTEX_WAIT) {
-        uint64_t delta = (ns + tick_ns - 1) / tick_ns;
-        *out = now >= max_ticks || delta > max_ticks - now ? max_ticks : now + delta;
-    } else if (operation & FUTEX_CLOCK_REALTIME) {
-        struct linux_timespec wall;
-        int ret = time_clock_get(LINUX_CLOCK_REALTIME, &wall);
-        if (ret) return ret;
-        uint64_t wall_ns = timespec_ns(&wall);
-        uint64_t delta = ns > wall_ns ? (ns - wall_ns + tick_ns - 1) / tick_ns : 0;
-        *out = now >= max_ticks || delta > max_ticks - now ? max_ticks : now + delta;
-    } else *out = (ns + tick_ns - 1) / tick_ns;
-    return 0;
+    if (!timeout->armed) return UINT64_MAX;
+    struct linux_timespec now;
+    /* Only the two always available kernel clocks can be retained here. */
+    if (time_clock_get(timeout->clock, &now)) return 1;
+    uint64_t current = time_timespec_ns(now.tv_sec, now.tv_nsec);
+    return current < timeout->ns ? timeout->ns - current : 0;
+}
+
+/** @copydoc futex_timeout_park */
+void futex_timeout_park(const struct task_futex_timeout *timeout, uint64_t left)
+{
+    if (!timeout->armed) {
+        sched_block_current();
+        return;
+    }
+    const uint64_t tick_ns = RELIEFNT_NSEC_PER_SEC / RELIEFNT_TICK_HZ;
+    /* Recheck after one tick for realtime so a wall-clock step cannot extend
+     * an absolute wait until its old wall-clock-to-tick projection expires. */
+    uint64_t delay = timeout->clock == LINUX_CLOCK_REALTIME ? 1 :
+        left / tick_ns + (left % tick_ns != 0);
+    uint64_t tick = time_ticks();
+    sched_sleep_current_until(delay > UINT64_MAX - tick ? UINT64_MAX : tick + delay);
 }
 
 static int atomic_wake_op(uint64_t address, uint32_t encoded)
@@ -266,14 +279,14 @@ int64_t syscall_futex(uint64_t address, uint64_t operation, uint64_t value,
         kernel_spin_lock_irqsave(&futex_lock, &flags);
         if (task->futex_state) {
             int64_t result = KERNEL_SYSCALL_BLOCKED;
+            uint64_t left = 0;
             if (task->futex_state == 2) result = 0;
-            else if (task->futex_deadline && task->futex_deadline <= time_ticks()) result = -ETIMEDOUT;
+            else if (!(left = futex_timeout_left(&task->futex_timeout))) result = -ETIMEDOUT;
             else if (sched_task_pending(task) & ~task->blocked_signals) result = -EINTR;
             if (result != KERNEL_SYSCALL_BLOCKED) {
                 futex_dequeue_locked(task);
                 task->futex_state = 0;
-            } else if (task->futex_deadline) sched_sleep_current_until(task->futex_deadline);
-            else sched_block_current();
+            } else futex_timeout_park(&task->futex_timeout, left);
             kernel_spin_unlock_irqrestore(&futex_lock, flags);
             return result;
         }
@@ -282,28 +295,28 @@ int64_t syscall_futex(uint64_t address, uint64_t operation, uint64_t value,
     int ret = futex_key(task, address, (uint32_t)operation, &domain, &key);
     if (ret) return ret;
     if (op == FUTEX_WAIT || op == FUTEX_WAIT_BITSET) {
-        uint64_t until;
-        ret = futex_deadline(timeout, (uint32_t)operation, &until);
+        struct task_futex_timeout deadline;
+        ret = futex_timeout_read(timeout, (uint32_t)operation, &deadline);
         if (ret) return ret;
         kernel_spin_lock_irqsave(&futex_lock, &flags);
+        uint64_t left;
         if (futex_queue_conflicts_locked(domain, key, false)) ret = -EINVAL;
         else if (__atomic_load_n((uint32_t *)(uintptr_t)address, __ATOMIC_SEQ_CST) != (uint32_t)value)
             ret = -EAGAIN;
-        else if (timeout && until <= time_ticks()) ret = -ETIMEDOUT;
+        else if (!(left = futex_timeout_left(&deadline))) ret = -ETIMEDOUT;
         else {
             task->futex_pi = false;
             task->futex_domain = domain;
             task->futex_key = key;
             task->futex_address = address;
             task->futex_bitset = bitset;
-            task->futex_deadline = until;
+            task->futex_timeout = deadline;
             task->futex_state = 1;
             task->futex_next = NULL;
             struct task **tail = &futex_waiters;
             while (*tail) tail = &(*tail)->futex_next;
             *tail = task;
-            if (until) sched_sleep_current_until(until);
-            else sched_block_current();
+            futex_timeout_park(&deadline, left);
             ret = KERNEL_SYSCALL_BLOCKED;
         }
         kernel_spin_unlock_irqrestore(&futex_lock, flags);
@@ -431,8 +444,8 @@ int64_t syscall_futex_wait2(uint64_t address, uint64_t value, uint64_t mask,
         if (clock == LINUX_CLOCK_REALTIME) operation |= FUTEX_CLOCK_REALTIME;
         struct task *task = sched_current_task();
         if (!task || !task->futex_state) {
-            uint64_t until;
-            ret = futex_deadline(timeout, FUTEX_WAIT_BITSET | operation, &until);
+            struct task_futex_timeout deadline;
+            ret = futex_timeout_read(timeout, FUTEX_WAIT_BITSET | operation, &deadline);
             if (ret) return ret;
         }
     }
@@ -525,7 +538,8 @@ int64_t syscall_futex_waitv(uint64_t waiters_ptr, uint64_t count, uint64_t flags
     struct task *task = sched_current_task();
     struct futex_waitv entries[SCHED_FUTEX_WAITV_MAX];
     uint64_t domains[SCHED_FUTEX_WAITV_MAX], keys[SCHED_FUTEX_WAITV_MAX];
-    uint64_t until = 0, irq_flags;
+    uint64_t irq_flags;
+    struct task_futex_timeout deadline = {0};
     uint32_t operation = FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG;
     if (!task) return -ESRCH;
     if (flags || !count || count > SCHED_FUTEX_WAITV_MAX) return -EINVAL;
@@ -534,17 +548,16 @@ int64_t syscall_futex_waitv(uint64_t waiters_ptr, uint64_t count, uint64_t flags
     if (task->futex_state) {
         kernel_spin_lock_irqsave(&futex_lock, &irq_flags);
         int64_t result = KERNEL_SYSCALL_BLOCKED;
+        uint64_t left = 0;
         if (task->futex_state == 2) {
             result = task->futex_waitv_count ? (int64_t)task->futex_waitv_index : 0;
-        }
-        else if (task->futex_deadline && task->futex_deadline <= time_ticks()) result = -ETIMEDOUT;
+        } else if (!(left = futex_timeout_left(&task->futex_timeout))) result = -ETIMEDOUT;
         else if (sched_task_pending(task) & ~task->blocked_signals) result = -EINTR;
         if (result != KERNEL_SYSCALL_BLOCKED) {
             futex_dequeue_locked(task);
             task->futex_state = 0;
             task->futex_waitv_count = 0;
-        } else if (task->futex_deadline) sched_sleep_current_until(task->futex_deadline);
-        else sched_block_current();
+        } else futex_timeout_park(&task->futex_timeout, left);
         kernel_spin_unlock_irqrestore(&futex_lock, irq_flags);
         return result;
     }
@@ -563,7 +576,7 @@ int64_t syscall_futex_waitv(uint64_t waiters_ptr, uint64_t count, uint64_t flags
     }
     if (timeout) {
         if (clockid == LINUX_CLOCK_REALTIME) operation |= FUTEX_CLOCK_REALTIME;
-        int ret = futex_deadline(timeout, operation, &until);
+        int ret = futex_timeout_read(timeout, operation, &deadline);
         if (ret) return ret;
     }
     kernel_spin_lock_irqsave(&futex_lock, &irq_flags);
@@ -578,7 +591,8 @@ int64_t syscall_futex_waitv(uint64_t waiters_ptr, uint64_t count, uint64_t flags
             return -EAGAIN;
         }
     }
-    if (timeout && until <= time_ticks()) {
+    uint64_t left = futex_timeout_left(&deadline);
+    if (!left) {
         kernel_spin_unlock_irqrestore(&futex_lock, irq_flags);
         return -ETIMEDOUT;
     }
@@ -589,11 +603,11 @@ int64_t syscall_futex_waitv(uint64_t waiters_ptr, uint64_t count, uint64_t flags
         task->futex_waitv_domain[i] = domains[i];
         task->futex_waitv_key[i] = keys[i];
     }
-    task->futex_deadline = until;
+    task->futex_timeout = deadline;
     task->futex_state = 1;
     task->futex_next = futex_waiters;
     futex_waiters = task;
-    if (until) sched_sleep_current_until(until); else sched_block_current();
+    futex_timeout_park(&deadline, left);
     kernel_spin_unlock_irqrestore(&futex_lock, irq_flags);
     return KERNEL_SYSCALL_BLOCKED;
 }

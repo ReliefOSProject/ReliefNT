@@ -169,9 +169,7 @@ static void copy_page(uint64_t destination, uint64_t source)
     uint8_t *dst = (uint8_t *)mm_phys_to_virt(destination);
     const uint8_t *src = (const uint8_t *)mm_phys_to_virt(source);
     if (!dst || !src) return;
-    for (uint32_t i = 0; i < PAGE_SIZE; ++i) {
-        dst[i] = src[i];
-    }
+    __builtin_memcpy(dst, src, PAGE_SIZE);
 }
 
 #ifdef RELIEFNT_PHYSICAL_BITS_HOST_TEST
@@ -406,23 +404,42 @@ uint64_t paging_kernel_cr3(void)
 
 /* CPU-local CR3 observations and the globally published change sequence. */
 static uint64_t mm_change_seq;
-static uint64_t cr3_loaded[SMP_MAX_CPUS];
-static uint64_t cr3_loaded_seq[SMP_MAX_CPUS];
+static struct paging_cpu_cr3 {
+    uint64_t root;
+    uint64_t sequence;
+} __attribute__((aligned(64))) cr3_state[SMP_MAX_CPUS];
 
 /** @brief Load CR3 after snapshotting the globally published mapping sequence.
  * @param cr3 Physical root, or zero to select the kernel root.
- * @return None. Caller owns the local CPU's CR3/cache state. An update during
- * the load remains newer than the saved snapshot and causes another reload.
+ * @return None. Caller owns the local CPU with interrupts disabled. An update
+ * during the load remains newer than the saved snapshot and causes another reload.
  */
 void paging_load_cr3(uint64_t cr3)
 {
     uint64_t value = cr3 ? cr3 : paging_kernel_cr3();
+    struct paging_cpu_cr3 *state = &cr3_state[smp_current_cpu()];
+    bool switching = __atomic_load_n(&state->root, __ATOMIC_RELAXED) != value;
     /* A concurrent update after this snapshot must trigger the next reload. */
     uint64_t sequence = __atomic_load_n(&mm_change_seq, __ATOMIC_ACQUIRE);
+    /* Zero is conservative before the first tracked load and across a switch.
+     * Order that publication before MOV CR3, and publish the concrete root
+     * only after MOV CR3 has discarded the old nonglobal translations. */
+    if (switching) __atomic_store_n(&state->root, 0, __ATOMIC_SEQ_CST);
     x86_64_load_cr3(value);
-    uint32_t cpu = smp_current_cpu();
-    cr3_loaded[cpu] = value;
-    cr3_loaded_seq[cpu] = sequence;
+    state->sequence = sequence;
+    if (switching) __atomic_store_n(&state->root, value, __ATOMIC_RELEASE);
+}
+
+/** @brief Test if a CPU could retain translations for a given user root.
+ * @param cpu Logical CPU index below SMP_MAX_CPUS.
+ * @param root Nonzero physical user root.
+ * @return True for the root itself, an in-flight switch or untracked state.
+ * The shootdown caller must order its page-table stores before sampling.
+ */
+bool paging_cpu_may_use_cr3(uint32_t cpu, uint64_t root)
+{
+    uint64_t loaded = __atomic_load_n(&cr3_state[cpu].root, __ATOMIC_ACQUIRE);
+    return !loaded || loaded == root;
 }
 
 /**
@@ -457,9 +474,9 @@ uint64_t paging_mm_change_seq(void)
 void paging_load_cr3_if_changed(uint64_t cr3)
 {
     uint64_t value = cr3 ? cr3 : paging_kernel_cr3();
-    uint32_t cpu = smp_current_cpu();
-    if (value == cr3_loaded[cpu] &&
-        paging_mm_change_seq() == cr3_loaded_seq[cpu])
+    const struct paging_cpu_cr3 *state = &cr3_state[smp_current_cpu()];
+    if (value == __atomic_load_n(&state->root, __ATOMIC_RELAXED) &&
+        paging_mm_change_seq() == state->sequence)
         return;
     paging_load_cr3(value);
 }
@@ -1949,6 +1966,63 @@ static bool user_region_prepared(uint64_t *root, uint64_t address)
     return table_from_entry(pde) != NULL;
 }
 
+enum user_region_preparation {
+    USER_REGION_READY,
+    USER_REGION_NEEDS_STAGING,
+    USER_REGION_FAILED,
+};
+
+/** @brief Prepare one 2 MiB region by publishing into an empty branch.
+ * @param root Writer-owned root, or the root of a private faulting MM.
+ * @param address Validated virtual address within the region.
+ * @param exhausted Optional ordinary-allocation failure hint.
+ * @param free_pages Optional free-page snapshot on allocation failure.
+ * @return READY if the leaf table exists, NEEDS_STAGING for shared or large
+ * ancestors, FAILED after freeing the whole unpublished chain on error.
+ * Nothing reachable is replaced. A CPU cannot cache a translation through
+ * the empty branch, so publishing it does not require a TLB rendezvous.
+ */
+static enum user_region_preparation prepare_empty_user_region(uint64_t *root,
+                                                              uint64_t address,
+                                                              bool *exhausted,
+                                                              uint64_t *free_pages)
+{
+    static const unsigned shifts[] = {39, 30, 21};
+    const uint64_t flags = RELIEFNT_PAGE_PRESENT | RELIEFNT_PAGE_WRITABLE |
+                           RELIEFNT_PAGE_USER | RELIEFNT_PAGE_TABLE_OWNED;
+    uint64_t *table = root;
+    for (unsigned level = 0; level < 3; ++level) {
+        uint64_t *slot = &table[(address >> shifts[level]) & 511u];
+        uint64_t entry = *slot;
+        if (!entry) {
+            uint64_t pages[3] = {0};
+            uint64_t next = 0;
+            for (unsigned index = 3; index-- > level;) {
+                pages[index] = alloc_table();
+                if (!pages[index]) {
+                    fork_cow_note_allocation_failure(exhausted, free_pages);
+                    goto rollback;
+                }
+                uint64_t *child = mm_phys_to_virt(pages[index]);
+                if (!child) goto rollback;
+                if (next) child[(address >> shifts[index + 1]) & 511u] = next;
+                next = pages[index] | flags;
+            }
+            __atomic_store_n(slot, next, __ATOMIC_RELEASE);
+            return USER_REGION_READY;
+rollback:
+            for (unsigned i = level; i < 3; ++i)
+                if (pages[i]) mm_free_page(pages[i]);
+            return USER_REGION_FAILED;
+        }
+        if ((entry & flags) != flags || (entry & PAGE_SIZE_FLAG))
+            return USER_REGION_NEEDS_STAGING;
+        table = table_from_entry(entry);
+        if (!table) return USER_REGION_FAILED;
+    }
+    return USER_REGION_READY;
+}
+
 /** @brief Discard staged page-table pages after a failed range transaction.
  * @param entry Staged branch entry.
  * @param table_level Level of the table named by entry, in [1,3].
@@ -2365,6 +2439,11 @@ static bool prepare_user_range_with_stage_hint(struct address_space *as, uint64_
     }
     first_region = align_down(start, PAGE_SIZE_2M);
     end_region = align_down(end - 1, PAGE_SIZE_2M) + PAGE_SIZE_2M;
+    if (end_region - first_region == PAGE_SIZE_2M) {
+        enum user_region_preparation result = prepare_empty_user_region(
+            as->pml4, first_region, allocation_exhausted, failure_free_pages);
+        if (result != USER_REGION_NEEDS_STAGING) return result == USER_REGION_READY;
+    }
     for (uint64_t region = first_region; region < end_region; region += PAGE_SIZE_2M) {
         if (!user_region_prepared(as->pml4, region)) {
             needs_change = true;
@@ -2427,6 +2506,8 @@ bool address_space_prepare_user_range(struct address_space *as, uint64_t start, 
  * @param flags Mapping protection and ownership flags; writable/executable
  *              combinations are permitted after the VMA policy checks.
  * @return True when an empty leaf is installed; false leaves caller ownership.
+ * Empty leaves need no cross-CPU invalidation; any prior removal and any
+ * staged parent replacement must already have completed their invalidation.
  */
 bool address_space_map_user_page(struct address_space *as, uint64_t vaddr,
                                  uint64_t phys, uint64_t flags)
@@ -2446,7 +2527,6 @@ bool address_space_map_user_page(struct address_space *as, uint64_t vaddr,
     if ((flags & RELIEFNT_PAGE_DEVICE) && mm_context_device_changed)
         mm_context_device_changed(as);
     x86_64_invlpg(page);
-    paging_note_mm_change();
     return true;
 }
 
@@ -2734,7 +2814,7 @@ bool address_space_retry_mapped_user_page(const struct address_space *as,
     if ((fault_error & 2ULL) && !(entry & RELIEFNT_PAGE_WRITABLE)) return false;
     if ((fault_error & 16ULL) && (entry & RELIEFNT_PAGE_NOEXEC)) return false;
     x86_64_invlpg(align_down(vaddr, PAGE_SIZE));
-    paging_note_mm_change();
+    if (!(fault_error & 1ULL)) paging_note_mm_change();
     return true;
 }
 
@@ -2969,11 +3049,12 @@ bool address_space_map_user_stack_page(struct address_space *as, uint64_t page)
     return true;
 }
 
-/** @brief Resolve a private COW write by copying its backing page.
+/** @brief Resolve a private COW write by retaining lazy-free backing or copying.
  * @param as Address space containing the faulting leaf.
  * @param vaddr Faulting virtual byte address.
- * @return True once the private page is writable on every CPU sharing
- * this address space. The old frame stays retained through TLB invalidation.
+ * @return True after restoring write permission. A sibling with a stale
+ * read-only translation to unchanged backing can safely retry its write.
+ * Replaced backing stays retained through synchronous TLB invalidation.
  */
 bool address_space_handle_cow_fault(struct address_space *as, uint64_t vaddr)
 {
@@ -2995,9 +3076,9 @@ bool address_space_handle_cow_fault(struct address_space *as, uint64_t vaddr)
             replacement = (entry & ~RELIEFNT_PAGE_COW) | RELIEFNT_PAGE_WRITABLE;
         } while (!__atomic_compare_exchange_n(pte, &entry, replacement, false,
                                                __ATOMIC_SEQ_CST, __ATOMIC_RELAXED));
+        /* R/W is only relaxed; a peer can still read the same frame. If its
+         * old read-only entry faults on a write, retry it after local INVLPG. */
         x86_64_invlpg(page);
-        paging_note_mm_change();
-        smp_flush_user_tlb();
         return true;
     }
     new_phys = mm_alloc_accounted_page(NULL, MEMCG_ANON);
@@ -3007,12 +3088,10 @@ bool address_space_handle_cow_fault(struct address_space *as, uint64_t vaddr)
            RELIEFNT_PAGE_WRITABLE |
            (entry & (RELIEFNT_PAGE_NOEXEC | RELIEFNT_PAGE_PWT |
                      RELIEFNT_PAGE_PCD | RELIEFNT_PAGE_PAT));
-    x86_64_invlpg(page);
-    paging_note_mm_change();
     /* CLONE_VM siblings can still read the old leaf without entering the
      * kernel. Retire their cached translations before releasing the frame,
      * otherwise they can miss private writes or read a recycled page. */
-    smp_flush_user_tlb();
+    smp_flush_tlb_for_root(as->cr3);
     if (page_cache_owns(old_phys)) page_cache_release(old_phys);
     else mm_free_page(old_phys);
     return true;

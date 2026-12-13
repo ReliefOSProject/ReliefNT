@@ -29,15 +29,27 @@ int futex_prepare_user(uint64_t address, uint64_t length, bool writing);
 int futex_key(struct task *task, uint64_t address, uint32_t operation,
               uint64_t *domain, uint64_t *key);
 
-/**
- * @brief Convert an optional Linux timespec into a scheduler tick deadline.
- * @param timeout User timespec address, or zero for no deadline.
+/** @brief Import an optional Linux futex timeout as an absolute clock deadline.
+ * @param address User timespec address; zero disarms the timeout.
  * @param operation Selects relative WAIT or absolute monotonic/realtime time.
- * @param out Receives zero or the rounded, saturating tick deadline.
+ * @param out Receives the validated timeout in its original clock domain.
  * @return Zero, a syscall contention marker, or negative errno.
  * User access occurs before futex_lock is acquired.
  */
-int futex_deadline(uint64_t timeout, uint32_t operation, uint64_t *out);
+int futex_timeout_read(uint64_t address, uint32_t operation,
+                       struct task_futex_timeout *out);
+
+/** @brief Compute time remaining in the clock domain of an admitted timeout.
+ * @param timeout Borrowed timeout, stable under futex_lock for queued tasks.
+ * @return Nanoseconds left, zero after expiration, or UINT64_MAX when untimed.
+ */
+uint64_t futex_timeout_left(const struct task_futex_timeout *timeout);
+
+/** @brief Suspend the current futex waiter, using PIT ticks only as a wake hint.
+ * @param timeout Borrowed admitted timeout, stable under futex_lock.
+ * @param left Remaining time from futex_timeout_left; must be nonzero.
+ */
+void futex_timeout_park(const struct task_futex_timeout *timeout, uint64_t left);
 
 /**
  * @brief Remove a waiter and release its PI dependency and retained shared page.

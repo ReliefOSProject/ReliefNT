@@ -107,7 +107,7 @@ void futex_cancel_wait(struct task *task)
     task->futex_state = 0;
     task->futex_pi = false;
     task->futex_next = NULL;
-    task->futex_deadline = 0;
+    task->futex_timeout = (struct task_futex_timeout){0};
     ++futex_cancellations;
 }
 

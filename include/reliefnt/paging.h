@@ -130,7 +130,7 @@ void paging_init_cpu(void);
 uint64_t paging_kernel_cr3(void);
 /** @brief Load a page-table root and remember the prior mapping sequence.
  * @param cr3 Physical page-table root, or zero to select the kernel root.
- * @return None. Caller must remain on this CPU and serialize its CR3/cache
+ * @return None. Caller must mask interrupts and serialize this CPU's CR3/cache
  * state through the load; no page ownership or reference is transferred.
  * The acquired sequence snapshot precedes the load, so concurrent later
  * mapping changes remain visible to the next conditional reload.
@@ -138,10 +138,17 @@ uint64_t paging_kernel_cr3(void);
 void paging_load_cr3(uint64_t cr3);
 /** @brief Reload CR3 when the root or global mapping sequence has changed.
  * @param cr3 Physical page-table root, or zero to select the kernel root.
- * @return None. Caller must remain on this CPU and serialize its local
+ * @return None. Caller must mask interrupts and serialize this CPU's
  * CR3/cache state; the global sequence is read with acquire ordering.
  */
 void paging_load_cr3_if_changed(uint64_t cr3);
+/** @brief Test whether this CPU may hold translations for a user root.
+ * @param cpu Logical CPU index below SMP_MAX_CPUS.
+ * @param root Nonzero physical user root.
+ * @return True on a match or if the CPU's CR3 is unknown or switching.
+ * Called by a shootdown initiator after ordering the modified PTEs.
+ */
+bool paging_cpu_may_use_cr3(uint32_t cpu, uint64_t root);
 /** @brief Publish a mapping change for conservative CR3 invalidation.
  * @return None. Concurrent mapping owners may call this after their page-table
  * writes; a release atomic increment publishes those writes to readers.
@@ -585,8 +592,9 @@ bool address_space_map_user_stack_page(struct address_space *as, uint64_t page);
  * @param as Faulting process address space.
  * @param vaddr User virtual address that raised the write fault.
  * @return True when the page was made private and writable, otherwise false.
- * Synchronously invalidates sibling CPU translations before releasing the
- * old frame; the caller serializes mutations of this address space.
+ * A replaced frame is released only after a synchronous TLB invalidation.
+ * On unchanged backing, a stale read-only translation can retry the write.
+ * The caller serializes mutations of this address space.
  */
 bool address_space_handle_cow_fault(struct address_space *as, uint64_t vaddr);
 

@@ -8,6 +8,8 @@ static int allocation_fail_after = -1;
 static unsigned allocation_attempts;
 /* A sibling CPU can keep a readable translation while another resolves COW. */
 static uint64_t sibling_cached_phys;
+static uint64_t sibling_cached_root;
+static unsigned user_tlb_shootdowns;
 
 static int test_page_alloc_allowed(void)
 {
@@ -136,7 +138,11 @@ int page_cache_owns(uint64_t p) { (void)p; return 0; }
 void page_cache_mark_shared_writable(uint64_t p) { (void)p; abort(); }
 void page_cache_release(uint64_t p) { (void)p; abort(); }
 void x86_64_load_cr3(uint64_t p) { (void)p; }
-void smp_flush_user_tlb(void) { sibling_cached_phys = 0; }
+void smp_flush_user_tlb(void) { sibling_cached_phys = 0; ++user_tlb_shootdowns; }
+void smp_flush_tlb_for_root(uint64_t root)
+{
+    if (!root || root == sibling_cached_root) smp_flush_user_tlb();
+}
 void x86_64_invlpg(uint64_t p) { (void)p; }
 #ifndef RELIEFNT_PAGING_FIXTURE_EXTERNAL_SPINLOCKS
 void kernel_spin_lock(struct kernel_spinlock *lock) { (void)lock; }
@@ -157,6 +163,7 @@ static void test_parent_cow_write_isolation(void)
     protnone_phys = mm_alloc_page();
     assert(shared_phys && protnone_phys);
     *(uint8_t *)mm_phys_to_virt(shared_phys) = 0x42;
+    ((uint8_t *)mm_phys_to_virt(shared_phys))[PAGE_SIZE - 1] = 0x57;
     *(uint8_t *)mm_phys_to_virt(protnone_phys) = 0x17;
     assert(address_space_map_user_page(&parent, va, shared_phys,
                                        RELIEFNT_PAGE_WRITABLE | RELIEFNT_PAGE_NOEXEC));
@@ -184,9 +191,11 @@ static void test_parent_cow_write_isolation(void)
     assert(!address_space_user_page_readable(&child, protnone_va));
 
     sibling_cached_phys = shared_phys;
+    sibling_cached_root = parent.cr3;
     assert(address_space_handle_cow_fault(&parent, va));
     uint64_t parent_private = address_space_user_page_phys(&parent, va);
     assert(parent_private != shared_phys);
+    assert(((const uint8_t *)mm_phys_to_virt(parent_private))[PAGE_SIZE - 1] == 0x57);
     *(uint8_t *)mm_phys_to_virt(parent_private) = 0x91;
     /* No syscall or context switch is required for the sibling to see a
      * write to its own process's private mapping. Local INVLPG cannot evict
@@ -200,6 +209,7 @@ static void test_parent_cow_write_isolation(void)
     assert(address_space_handle_cow_fault(&child, va));
     uint64_t child_private = address_space_user_page_phys(&child, va);
     assert(child_private != shared_phys);
+    assert(((const uint8_t *)mm_phys_to_virt(child_private))[PAGE_SIZE - 1] == 0x57);
     *(uint8_t *)mm_phys_to_virt(child_private) = 0x2a;
     assert(*(uint8_t *)mm_phys_to_virt(parent_private) == 0x91);
     assert(*(uint8_t *)mm_phys_to_virt(child_private) == 0x2a);
@@ -326,13 +336,29 @@ int main(void)
 
     /* Sparse mappings must reach other PML4 slots and the canonical user edge. */
     uint64_t far_page = mm_alloc_page();
+    unsigned before_sparse_alloc = allocation_attempts;
+    unsigned before_sparse_flush = user_tlb_shootdowns;
+    uint64_t before_sparse_seq = paging_mm_change_seq();
     assert(address_space_map_user_page(&parent, far_va, far_page,
                                        RELIEFNT_PAGE_NOEXEC));
+    assert(allocation_attempts == before_sparse_alloc + 3);
+    assert(user_tlb_shootdowns == before_sparse_flush);
+    assert(paging_mm_change_seq() == before_sparse_seq);
     uint64_t edge_page = mm_alloc_page();
     assert(address_space_map_user_page(&parent, last_user_page, edge_page,
                                        RELIEFNT_PAGE_NOEXEC));
     assert(address_space_user_page_phys(&parent, far_va) == far_page);
     assert(address_space_user_page_phys(&parent, last_user_page) == edge_page);
+
+    /* Extend within the same private PD without cloning any parent table. */
+    const uint64_t adjacent_region = far_va + PAGE_SIZE_2M;
+    before_sparse_alloc = allocation_attempts;
+    before_sparse_flush = user_tlb_shootdowns;
+    assert(address_space_prepare_user_range(&parent, adjacent_region,
+                                            adjacent_region + PAGE_SIZE));
+    assert(allocation_attempts == before_sparse_alloc + 1);
+    assert(user_tlb_shootdowns == before_sparse_flush);
+    assert(address_space_user_page_phys(&parent, far_va) == far_page);
 
     /* Sparse range queries must walk existing tables rather than scan a
      * 1 TiB reservation one page at a time. */

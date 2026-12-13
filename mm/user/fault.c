@@ -555,7 +555,7 @@ int syscall_handle_private_anon_fault(struct task *task, uint64_t fault_addr, ui
 }
 
 /** @brief Resolve a present private COW leaf belonging to a writable mapping.
- * @param task Borrowed unshared user task protected by execution ownership.
+ * @param task Borrowed user task; the execution owner serializes its MM.
  * @param vma Covering VMA, or NULL for the initial stack interval.
  * @param page Page-aligned fault address within the user range.
  * @return One if the existing COW copy succeeds; zero otherwise. Uses the
@@ -585,7 +585,7 @@ static int task_private_cow_fault(struct task *task, const struct task_vma *vma,
 }
 
 /** @brief Install an already-resident immutable executable cache page.
- * @param task Borrowed unshared user task protected by execution ownership.
+ * @param task Borrowed user task; the execution owner serializes its MM.
  * @param vma Covering file VMA and retained executable source, nullable.
  * @param page Aligned user page in the VMA.
  * @param error x86 page-fault error bits.
@@ -626,32 +626,37 @@ static int task_private_exec_cache_fault(struct task *task, const struct task_vm
 }
 
 /** @brief Resolve a private fault without I/O under reader or writer ownership.
- * @param task Borrowed current user task; unshared MM remains live under gate.
+ * @param task Borrowed current user task with a live MM under the gate.
  * @param fault_addr Faulting virtual byte address.
  * @param error x86 user page-fault error bits.
- * @return ANON for demand-zero, RESIDENT for present COW or cached executable
- * pages, or UNHANDLED to let the exclusive slow path handle it.
+ * @param exclusive True when the caller holds the writer and may mutate a shared MM.
+ * @return ANON for demand-zero, RESIDENT for COW, stale translations or cached
+ * executable pages, OOM on eligible allocation failure, or UNHANDLED for fallback.
  * Task/fault context, IRQs masked. No provider callbacks, source ref changes,
  * usercopy or scheduling; allocator and page-cache locks nest below the gate.
  */
 enum syscall_private_fault_result syscall_handle_private_page_fault(
-    struct task *task, uint64_t fault_addr, uint64_t error)
+    struct task *task, uint64_t fault_addr, uint64_t error, bool exclusive)
 {
-    if (!task || task->kind != TASK_KIND_USER || task->shared_mm ||
+    if (!task || task->kind != TASK_KIND_USER || (task->shared_mm && !exclusive) ||
         !(error & 0x4ULL) || (error & 0x8ULL) || (error & ~0x1fULL))
         return SYSCALL_PRIVATE_FAULT_UNHANDLED;
     uint64_t page = align_down_page(fault_addr);
     if (page < RELIEFNT_USER_BASE || page >= RELIEFNT_USER_TOP)
         return SYSCALL_PRIVATE_FAULT_UNHANDLED;
     struct task_vma *vma = task_vma_containing(task, page, page + PAGE_SIZE);
-    enum paging_user_entry_kind kind = paging_user_entry_kind(sched_task_as(task), page);
+    struct address_space *as = sched_task_as(task);
+    enum paging_user_entry_kind kind = paging_user_entry_kind(as, page);
     if (kind != PAGING_USER_ENTRY_EMPTY) {
         if (kind == PAGING_USER_ENTRY_RESIDENT && (error & 0x3ULL) == 0x3ULL &&
             !(error & 0x10ULL)) {
             int rc = task_private_cow_fault(task, vma, page);
-            return rc > 0 ? SYSCALL_PRIVATE_FAULT_RESIDENT :
-                   rc < 0 ? SYSCALL_PRIVATE_FAULT_OOM : SYSCALL_PRIVATE_FAULT_UNHANDLED;
+            if (rc > 0) return SYSCALL_PRIVATE_FAULT_RESIDENT;
+            if (rc < 0) return SYSCALL_PRIVATE_FAULT_OOM;
         }
+        if (kind == PAGING_USER_ENTRY_RESIDENT &&
+            address_space_retry_mapped_user_page(as, page, error))
+            return SYSCALL_PRIVATE_FAULT_RESIDENT;
         return SYSCALL_PRIVATE_FAULT_UNHANDLED;
     }
     if (private_anon_vma_allows(vma, error)) {

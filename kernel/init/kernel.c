@@ -38,6 +38,7 @@
 #include <reliefnt/time.h>
 #include <reliefnt/usb.h>
 #include <reliefnt/userland.h>
+#include <reliefnt/vdso.h>
 #include <reliefnt/version.h>
 
 #include "../../arch/x86_64/idt.h"
@@ -317,7 +318,7 @@ static void kernel_start(uint32_t magic, uintptr_t multiboot_info)
     page_cache_init();
     kernel_objects_init();
     time_init();
-    arch_sched_clock_init_cpu(smp_current_cpu());
+    arch_sched_clock_init_cpu(smp_current_cpu(), vdso_prepare_boot_clock());
     kernel_random_init();
     input_init();
     vga_console_configure(boot.cmdline, !boot.efi_system_table);

@@ -16,6 +16,8 @@ void mm_retain_page(uint64_t physical)
 void mm_free_pages(uint64_t physical, uint32_t count)
 { assert(physical && !(physical & 4095) && count == 1 && retained_pages); --retained_pages; }
 static uint64_t ticks = 100;
+static uint64_t fixture_monotonic_ns = 1000000000ULL;
+static uint64_t fixture_realtime_ns = 1000700000000ULL;
 static uint32_t words[1024] __attribute__((aligned(4096)));
 static unsigned blocks, wakes;
 static uint64_t readonly_address;
@@ -70,7 +72,12 @@ uint64_t time_ticks(void) { return ticks; }
 int time_wall_clock(struct reliefos_time_info *out)
 { out->unix_seconds = 1000; return 0; }
 int time_clock_get(int32_t clock, struct linux_timespec *out)
-{ assert(clock == LINUX_CLOCK_REALTIME); *out = (struct linux_timespec){1000, 700000000}; return 0; }
+{
+    assert(clock == LINUX_CLOCK_MONOTONIC || clock == LINUX_CLOCK_REALTIME);
+    uint64_t now = clock == LINUX_CLOCK_MONOTONIC ? fixture_monotonic_ns : fixture_realtime_ns;
+    *out = (struct linux_timespec){now / 1000000000ULL, now % 1000000000ULL};
+    return 0;
+}
 bool user_range_ok(uint64_t ptr, uint64_t len)
 {
 #ifdef CONFIG_SWAP
@@ -95,6 +102,32 @@ static long call(unsigned thread, unsigned word, int op, unsigned val,
     current = &tasks_test[thread];
     return syscall_futex((uintptr_t)&words[word], op, val, timeout,
                         (uintptr_t)&words[word2], val3);
+}
+
+/** @brief A future monotonic deadline stays live when PIT ticks run ahead. */
+static void test_monotonic_deadline(void)
+{
+    uint64_t saved_ticks = ticks, saved_clock = fixture_monotonic_ns;
+    ticks = 1000;
+    fixture_monotonic_ns = 9750000000ULL;
+    struct linux_timespec limit = {9, 760000000};
+    uint32_t op = FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG;
+    assert(call(0, 1, op, 1, (uintptr_t)&limit, 0, FUTEX_BITSET_MATCH_ANY) == -EAGAIN);
+    assert(call(0, 1, op, 0, (uintptr_t)&limit, 0, FUTEX_BITSET_MATCH_ANY) ==
+           KERNEL_SYSCALL_BLOCKED);
+    assert(tasks_test[0].wake_tick > ticks);
+    ++ticks;
+    fixture_monotonic_ns += 5000000;
+    assert(call(0, 1, op, 0, (uintptr_t)&limit, 0, FUTEX_BITSET_MATCH_ANY) ==
+           KERNEL_SYSCALL_BLOCKED);
+    fixture_monotonic_ns += 5000000;
+    assert(call(1, 1, FUTEX_WAKE | FUTEX_PRIVATE_FLAG, 1, 0, 0, 0) == 0);
+    assert(call(0, 1, op, 0, (uintptr_t)&limit, 0, FUTEX_BITSET_MATCH_ANY) ==
+           -ETIMEDOUT);
+    assert(!futex_waiters);
+    ticks = saved_ticks;
+    fixture_monotonic_ns = saved_clock;
+    blocks = wakes = 0;
 }
 
 /** @brief Exercise futex queues, robust exit and an inaccessible TID alias.
@@ -169,6 +202,7 @@ int main(void)
     assert(call(0, 0, FUTEX_WAKE | FUTEX_PRIVATE_FLAG, 1, 0, 0, 0) == 0);
     assert(!swapped_fixture_page && swap_fixture_preparations);
 #endif
+    test_monotonic_deadline();
     assert(call(0, 0, FUTEX_WAIT, 1, 0, 0, 0) == -EAGAIN && !blocks);
     assert(call(0, 0, FUTEX_WAIT | FUTEX_PRIVATE_FLAG, 0, 0, 0, 0) == KERNEL_SYSCALL_BLOCKED);
     assert(call(1, 0, FUTEX_WAIT | FUTEX_PRIVATE_FLAG, 0, 0, 0, 0) == KERNEL_SYSCALL_BLOCKED);
@@ -192,6 +226,7 @@ int main(void)
     int64_t ts[2] = {0, 10000000};
     assert(call(0, 1, FUTEX_WAIT, 0, (uintptr_t)ts, 0, 0) == KERNEL_SYSCALL_BLOCKED);
     ++ticks;
+    fixture_monotonic_ns += 10000000;
     assert(call(1, 1, FUTEX_WAKE, 1, 0, 0, 0) == 0);
     assert(call(0, 1, FUTEX_WAIT, 0, (uintptr_t)ts, 0, 0) == -ETIMEDOUT);
     assert(call(0, 1, FUTEX_WAIT, 0, 0, 0, 0) == KERNEL_SYSCALL_BLOCKED);
@@ -261,12 +296,12 @@ int main(void)
     ts[0] = 1000; ts[1] = 750000000;
     assert(call(0, 4, FUTEX_WAIT_BITSET | FUTEX_CLOCK_REALTIME, 0,
                 (uintptr_t)ts, 0, FUTEX_BITSET_MATCH_ANY) == KERNEL_SYSCALL_BLOCKED);
-    assert(tasks_test[0].futex_deadline == ticks + 5);
+    assert(tasks_test[0].wake_tick == ticks + 1);
     assert(call(2, 4, FUTEX_WAKE, 1, 0, 0, 0) == 1);
     assert(call(0, 4, FUTEX_WAIT_BITSET, 0, 0, 0, FUTEX_BITSET_MATCH_ANY) == 0);
     ts[0] = INT64_MAX; ts[1] = 999999999;
     assert(call(0, 4, FUTEX_WAIT, 0, (uintptr_t)ts, 0, 0) == KERNEL_SYSCALL_BLOCKED);
-    assert(tasks_test[0].futex_deadline > ticks);
+    assert(tasks_test[0].wake_tick > ticks);
     futex_cancel_wait(&tasks_test[0]);
     assert(!futex_waiters);
     uint64_t address = (uintptr_t)&words[8];
@@ -306,6 +341,7 @@ int main(void)
     assert(syscall_futex_wait2(address, 0, 1, FUTEX2_SIZE_U32,
                                 (uintptr_t)ts, 1ULL << 32) == KERNEL_SYSCALL_BLOCKED);
     ticks += 5;
+    fixture_realtime_ns += 50000000;
     assert(syscall_futex_wait2(address, 0, 1, FUTEX2_SIZE_U32,
                                 (uintptr_t)ts, 0) == -ETIMEDOUT);
     assert(!futex_waiters);
@@ -330,4 +366,5 @@ int main(void)
     assert(syscall_futex_waitv((uintptr_t)waitv, 2, 0, 0, LINUX_CLOCK_MONOTONIC) == 1);
     assert(!futex_waiters);
     puts("PASS futex: queues, requeue, wake-op, signed/shift operands, access errors, realtime and saturated deadlines, robust exit");
+    return 0;
 }

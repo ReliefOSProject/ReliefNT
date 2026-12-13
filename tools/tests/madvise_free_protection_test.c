@@ -58,7 +58,11 @@ bool address_space_protect_user_page(struct address_space *as, uint64_t page,
     return true;
 }
 
-void smp_flush_user_tlb(void) { ++flushes; }
+void smp_flush_tlb_for_root(uint64_t root)
+{
+    assert(root == 0x1000);
+    ++flushes;
+}
 void memory_event_add(enum memory_event event, uint64_t count)
 {
     assert(event == MEMORY_EVENT_PGLAZYFREE);
@@ -69,6 +73,7 @@ void task_unmap_pages(struct task *task, uint64_t start, uint64_t end)
 
 int main(void)
 {
+    sched_task_as(&owner)->cr3 = 0x1000;
     for (fail_at = 0; fail_at <= 3; ++fail_at) {
         protections = flushes = marked_events = cancelled = 0;
         for (unsigned i = 0; i < 3; ++i) {

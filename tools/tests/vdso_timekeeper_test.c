@@ -326,7 +326,7 @@ int main(void)
     monotonic_ns = 0;
     monotonic_floor = (struct reliefnt_vdso_timestamp){100000, 0};
     monotonic_floor_valid = 1;
-    tsc_trusted = 0;
+    hres_mode = RELIEFNT_VDSO_MODE_NONE;
     time_discipline_clear();
     time_vdso_bind(&data);
     struct linux_timex tick_rate = {.modes = ADJ_TICK, .tick = 10000};
@@ -386,7 +386,7 @@ int main(void)
     fake_tsc_safe = false;
     fake_cpu_count = 2;
     fake_online_cpus = 2;
-    tsc_trusted = 0;
+    hres_mode = RELIEFNT_VDSO_MODE_NONE;
     tsc_ready = 0;
     tsc_per_us = 0;
     tsc_calib_span = 0;
@@ -438,7 +438,7 @@ int main(void)
      * delayed. This compares only one CPU's counter; SMP user-TSC clocks stay
      * disabled and the legacy uptime contract remains unchanged. */
     fake_cpu_count = fake_online_cpus = 4;
-    tsc_trusted = 0;
+    hres_mode = RELIEFNT_VDSO_MODE_NONE;
     tsc_ready = 1;
     tsc_per_us = 2000;
     pit_divisor = 0;
@@ -458,6 +458,75 @@ int main(void)
     tsc_ready = 1;
     tsc_per_us = 0;
     assert(time_work_counter_us() == 210000);
+
+    /* SMP can use the versioned KVM record without raw-TSC calibration.
+     * No PIT tick is needed between reads of the high-resolution clock. */
+    memset(&data, 0, sizeof(data));
+    fake_tsc = 1000000000;
+    data.pvclock = (struct reliefnt_pvclock_time){
+        .version = 2, .tsc_timestamp = fake_tsc, .system_time = 2000000000,
+        .multiplier = 0x80000000u, .flags = RELIEFNT_PVCLOCK_STABLE,
+    };
+    wall_clock_valid = 1;
+    time_discipline_clear();
+    time_vdso_bind(&data);
+    assert(data.clock_mode == RELIEFNT_VDSO_MODE_PVCLOCK);
+    assert(data.cycle_last == 2000000000ULL);
+    assert(data.hres_mask == ((1u << 0) | (1u << 1)));
+    assert(time_clock_get(LINUX_CLOCK_MONOTONIC, &before_tick) == 0);
+    fake_tsc += 12000000;
+    assert(time_clock_get(LINUX_CLOCK_MONOTONIC, &after_tick) == 0);
+    assert(timespec_delta_ns(&before_tick, &after_tick) ==
+           (int64_t)time_cycles_to_ns(6000000, data.mult));
+    time_on_tick();
+    assert(time_clock_get(LINUX_CLOCK_MONOTONIC, &next_tick) == 0);
+    assert(timespec_equal(&next_tick, &after_tick));
+
+    /* A late PIT interrupt must settle the coarse clock at the actual disciplined
+     * pvclock boundary without crediting any extra scheduler ticks. */
+    tick_rate = (struct linux_timex){.modes = ADJ_TICK, .tick = 9000};
+    assert(time_adjust(&tick_rate, true) >= 0);
+    assert(time_clock_get(LINUX_CLOCK_MONOTONIC, &before_tick) == 0);
+    uint64_t prior_ticks = time_ticks();
+    fake_tsc += 100000000;
+    time_on_tick();
+    assert(time_ticks() == prior_ticks + 1);
+    assert(time_clock_get(LINUX_CLOCK_MONOTONIC, &after_tick) == 0);
+    assert(timespec_delta_ns(&before_tick, &after_tick) == 45000000);
+    assert(time_clock_get(LINUX_CLOCK_MONOTONIC_COARSE, &coarse) == 0);
+    assert(timespec_equal(&coarse, &after_tick));
+    assert(data.basetime[6].sec == coarse.tv_sec && data.basetime[6].nsec == coarse.tv_nsec);
+    assert(time_clock_get(LINUX_CLOCK_REALTIME_COARSE, &coarse) == 0);
+    assert(time_clock_get(LINUX_CLOCK_REALTIME, &realtime_hres) == 0);
+    assert(timespec_equal(&coarse, &realtime_hres));
+
+    /* One late tick can cross multiple UTC seconds, including an armed leap.
+     * UTC repeats a second once; the TAI counter keeps the correct elapsed time. */
+    tick_rate = (struct linux_timex){.modes = ADJ_TICK, .tick = 10000};
+    assert(time_adjust(&tick_rate, true) >= 0);
+    assert(time_set_wall_clock_ns(86398, 990000000) == 0);
+    leap = (struct linux_timex){.modes = ADJ_STATUS, .status = STA_INS};
+    assert(time_adjust(&leap, true) >= 0);
+    assert(time_clock_get(11, &tai_before) == 0);
+    fake_tsc += 4040000000ULL;
+    time_on_tick();
+    assert(time_clock_get(11, &tai_after) == 0);
+    assert(timespec_delta_ns(&tai_before, &tai_after) == 2020000000LL);
+    assert(time_clock_get(LINUX_CLOCK_REALTIME_COARSE, &coarse) == 0);
+    assert(coarse.tv_sec == 86400 && coarse.tv_nsec == 10000000);
+
+    /* A direct vDSO read may have advanced beyond the last kernel sample.
+     * Losing stability must not return values behind the published window. */
+    struct linux_timespec published_end;
+    time_timestamp_to_timespec(&data.basetime[1],
+                              time_cycles_to_ns(data.max_cycles, data.mult), &published_end);
+    data.pvclock.flags = 0;
+    assert(time_clock_get(LINUX_CLOCK_MONOTONIC, &next_tick) == 0);
+    assert(timespec_at_least(&next_tick, &published_end));
+    assert(data.clock_mode == RELIEFNT_VDSO_MODE_NONE && !data.hres_mask);
+    data.pvclock.flags = RELIEFNT_PVCLOCK_STABLE;
+    time_on_tick();
+    assert(data.clock_mode == RELIEFNT_VDSO_MODE_NONE);
 
     assert(!held);
     puts("PASS real timekeeper/vvar: continuous tick and adjtime, settime, coarse data, and unsafe fallback");

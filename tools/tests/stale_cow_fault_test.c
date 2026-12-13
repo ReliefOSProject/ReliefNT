@@ -3,9 +3,46 @@
 #include "paging_protection_test.c"
 #undef main
 
+static uint64_t lazy_free_frame;
+
+/** @brief Cancel the fixture's advice for its exclusively owned frame. */
+bool mm_page_cancel_lazy_free(uint64_t phys)
+{
+    if (phys != lazy_free_frame) return false;
+    lazy_free_frame = 0;
+    return true;
+}
+
+/** @brief A stale read-only translation can keep reading and retry writes locally. */
+static void test_lazy_free_write_retry(void)
+{
+    struct address_space as = {0};
+    const uint64_t va = RELIEFNT_USER_BASE;
+    assert(address_space_create(&as));
+    uint64_t phys = mm_alloc_page();
+    assert(address_space_map_user_page(&as, va, phys,
+                                       RELIEFNT_PAGE_COW | RELIEFNT_PAGE_NOEXEC));
+    lazy_free_frame = phys;
+    sibling_cached_phys = phys;
+    unsigned shootdowns = user_tlb_shootdowns;
+    unsigned allocations = allocation_attempts;
+    uint64_t sequence = paging_mm_change_seq();
+    assert(!address_space_retry_mapped_user_page(&as, va, 7));
+    assert(address_space_handle_cow_fault(&as, va));
+    assert(!lazy_free_frame && address_space_user_page_phys(&as, va) == phys);
+    assert(allocation_attempts == allocations);
+    assert(sibling_cached_phys == phys && user_tlb_shootdowns == shootdowns);
+    assert(address_space_retry_mapped_user_page(&as, va, 7));
+    assert(paging_mm_change_seq() == sequence);
+    assert(!address_space_retry_mapped_user_page(&as, va, 0x15));
+    sibling_cached_phys = 0;
+    address_space_destroy(&as);
+}
+
 int main(void)
 {
     assert(paging_fixture_main() == 0);
+    test_lazy_free_write_retry();
     struct address_space parent = {0}, child = {0};
     const uint64_t va = RELIEFNT_USER_BASE;
     assert(address_space_create(&parent));

@@ -95,6 +95,7 @@ int page_cache_owns(uint64_t physical) { (void)physical; return 0; }
 void page_cache_release(uint64_t physical) { (void)physical; abort(); }
 void x86_64_load_cr3(uint64_t physical) { (void)physical; }
 void smp_flush_user_tlb(void) { }
+void smp_flush_tlb_for_root(uint64_t root) { (void)root; }
 void x86_64_invlpg(uint64_t address) { (void)address; }
 int kernel_random_fill(void *buffer, size_t size)
 { memset(buffer, (int)entropy++, size); return 0; }

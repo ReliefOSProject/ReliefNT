@@ -45,6 +45,7 @@ void kernel_spin_init(struct kernel_spinlock *lock)
  * @param lock Stable shared lock, nullable no-op. Nonrecursive; caller controls
  * IRQ exclusion and lock order, never waits on an IRQ that needs this lock.
  * No scheduling/allocation or ownership transfer; release on the same path.
+ * After contention, use shared reads until the owner releases the cache line.
  */
 static void spin_lock_raw(struct kernel_spinlock *lock)
 {
@@ -58,9 +59,11 @@ static void spin_lock_raw(struct kernel_spinlock *lock)
         if (busy == 0) {
             return;
         }
+        do {
+            smp_membarrier_poll();
+            __asm__ volatile("pause" : : : "memory");
+        } while (__atomic_load_n(&lock->state, __ATOMIC_RELAXED));
         busy = 1;
-        smp_membarrier_poll();
-        __asm__ volatile("pause" : : : "memory");
     }
 }
 

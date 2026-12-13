@@ -540,6 +540,13 @@ struct task_lookup_scope {
     bool armed;
 };
 
+/* A Linux clock deadline, independent of the scheduler's PIT tick epoch. */
+struct task_futex_timeout {
+    uint64_t ns;
+    int32_t clock;
+    bool armed;
+};
+
 struct task {
     /* Lazily allocated PID identity, retained independently by proc inodes. */
     struct task_identity *identity_token;
@@ -701,7 +708,7 @@ struct task {
     uint64_t futex_key;
     uint64_t futex_domain;
     uint64_t futex_address;
-    uint64_t futex_deadline;
+    struct task_futex_timeout futex_timeout;
     uint32_t futex_bitset;
     int32_t futex_state;
     bool futex_pi;
