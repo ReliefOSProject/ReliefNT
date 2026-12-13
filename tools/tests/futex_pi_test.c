@@ -11,6 +11,8 @@ static void reset_fixture(void)
     futex_lock.state = 0;
     futex_waiters = NULL;
     ticks = 100;
+    fixture_monotonic_ns = 1000000000ULL;
+    fixture_realtime_ns = 1000700000000ULL;
     for (unsigned i = 0; i < 4; ++i) {
         tasks_test[i].pid = i + 1;
         tasks_test[i].kind = TASK_KIND_USER;
@@ -60,6 +62,7 @@ static void deadlines_and_cancel(void)
     assert(pi(1, 0, FUTEX_LOCK_PI, (uintptr_t)&expired) == -ETIMEDOUT);
     assert(pi(1, 0, FUTEX_LOCK_PI, (uintptr_t)&future) == KERNEL_SYSCALL_BLOCKED);
     ++ticks;
+    fixture_realtime_ns += 10000000;
     assert(pi(1, 0, FUTEX_LOCK_PI, (uintptr_t)&future) == -ETIMEDOUT);
     assert(!futex_waiters);
     assert(pi(1, 0, FUTEX_LOCK_PI, 0) == KERNEL_SYSCALL_BLOCKED);
@@ -76,6 +79,7 @@ static void deadlines_and_cancel(void)
     future = (struct linux_timespec){1, 20000000};
     assert(pi(1, 0, FUTEX_LOCK_PI2, (uintptr_t)&future) == KERNEL_SYSCALL_BLOCKED);
     ++ticks;
+    fixture_monotonic_ns += 20000000;
     assert(pi(1, 0, FUTEX_LOCK_PI2, (uintptr_t)&future) == -ETIMEDOUT);
     assert(pi(0, 0, FUTEX_UNLOCK_PI, 0) == 0);
 }

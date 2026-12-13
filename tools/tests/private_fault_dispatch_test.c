@@ -265,16 +265,9 @@ static bool meet_enabled;
 static unsigned meet_active, meet_max;
 static bool verify_mprotect_grant;
 static uint64_t grant_probe_va;
-void x86_64_invlpg(uint64_t page)
+/** @brief Record execution ownership at a local or scoped invalidation. */
+static void observe_mapping_transaction(void)
 {
-#ifdef PRESSURE_REPORTING_FIXTURE
-    ++fixture_invlpg_count; fixture_invlpg_last=page;
-#endif
-    if (verify_mprotect_grant && page == grant_probe_va &&
-        address_space_user_page_writable(sched_task_as(current), page)) {
-        assert(page_cache_reclaim(1) == 0);
-        verify_mprotect_grant = false;
-    }
     if (writer_owned()) mapping_owner = 2;
     else if (reader_owned()) mapping_owner = 1;
     if (reader_owned() && atomic_exchange(&notify_in_mapping, 0)) {
@@ -301,6 +294,26 @@ void x86_64_invlpg(uint64_t page)
         --meet_active;
     }
     pthread_mutex_unlock(&meet_mutex);
+}
+
+void x86_64_invlpg(uint64_t page)
+{
+#ifdef PRESSURE_REPORTING_FIXTURE
+    ++fixture_invlpg_count; fixture_invlpg_last=page;
+#endif
+    if (verify_mprotect_grant && page == grant_probe_va &&
+        address_space_user_page_writable(sched_task_as(current), page)) {
+        assert(page_cache_reclaim(1) == 0);
+        verify_mprotect_grant = false;
+    }
+    observe_mapping_transaction();
+}
+
+void smp_flush_tlb_for_root(uint64_t root)
+{
+    (void)root;
+    smp_flush_user_tlb();
+    observe_mapping_transaction();
 }
 static void arm_meeting(void)
 { pthread_mutex_lock(&meet_mutex); meet_enabled = true; meet_active = meet_max = 0; pthread_mutex_unlock(&meet_mutex); }
@@ -501,16 +514,19 @@ static void test_cow_policy_and_fallback(void)
     assert(w.result==&next_task && !w.owner && atomic_load(&signals)==before+5);
     assert(address_space_user_page_phys(sched_task_as(child),va)==original);
 
-    /* CLONE_VM is still writer-owned and schedules after the resolved fault;
+    /* CLONE_VM is still writer-owned but need not reschedule after a COW;
      * kernel-mode usercopy stays recursive writer-owned and resumes directly. */
+    unsigned schedules_before=atomic_load(&schedules);
+    require_no_resched=true;
     child->shared_mm=&child->address_space; run_fault(&w);
-    assert(w.result==&next_task && w.owner==2);
+    assert(!w.result && w.owner==2 && atomic_load(&schedules)==schedules_before);
     uint64_t child_page=address_space_user_page_phys(sched_task_as(child),va);
     assert(child_page!=original && *(unsigned char *)(uintptr_t)child_page==0x4c);
     child->shared_mm=NULL;
     w.task=parent; w.error=3; w.cs=0x08;
+    require_no_resched=false;
     cpu=0; sched_request_reschedule_current();
-    unsigned schedules_before=atomic_load(&schedules);
+    schedules_before=atomic_load(&schedules);
     uint64_t outer_flags; kernel_execution_lock_irqsave(&outer_flags);
     run_fault(&w);
     assert(!w.result && w.owner==2 && writer_owned() && execution_depth[cpu]==1 &&
@@ -634,8 +650,17 @@ static void test_policy_and_shared_fallback(void)
     w.error=12; run_fault(&w);
     assert(w.result==&next_task && !w.owner && atomic_load(&signals)==before+4);
     assert(!address_space_user_page_phys(sched_task_as(task),va));
+    unsigned schedules_before=atomic_load(&schedules);
+    require_no_resched=true;
     task->shared_mm=&task->address_space; w.error=4; run_fault(&w);
-    assert(w.result==&next_task && w.owner==2);
+    assert(!w.result && w.owner==2 && atomic_load(&schedules)==schedules_before);
+    assert(address_space_user_page_readable(sched_task_as(task), va));
+    /* A later presence fault can be stale, but direct resume still has to
+     * respect a reschedule request rather than re-entering userspace. */
+    require_no_resched=false;
+    sched_request_reschedule_current();
+    run_fault(&w);
+    assert(w.result==&next_task && atomic_load(&schedules)==schedules_before+1);
     task->shared_mm=NULL;
     const uint64_t second=va+4096;
     task->vmas[0].end=second+4096; task->vmas[0].prot=LINUX_PROT_READ|LINUX_PROT_WRITE;

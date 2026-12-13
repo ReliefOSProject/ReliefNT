@@ -63,6 +63,7 @@ int main(void)
     assert(memory_fault_oom(a, 0x5000) == -EAGAIN && a->waiting_queue);
     run_as(a); reclaim_result = 0;
     assert(!memory_fault_oom(a, 0x5000) && !a->waiting_queue);
+    assert(reclaim_calls == 3);
 
     reclaim_result = -EAGAIN; stall_cause = PRESSURE_STALL_STORAGE;
     /* Temporary storage contention may last beyond the old fault stall budget. */
@@ -82,6 +83,8 @@ int main(void)
     storage_completion_notify(); /* Completion before registration cannot be lost. */
     assert(memory_fault_storage_wait(a, observed) == -EAGAIN && !a->waiting_queue);
     assert(a->state == TASK_RUNNING);
+    /* Storage-only waits must never request ordinary memory reclaim. */
+    assert(reclaim_calls == 3);
     memory_wait_cancel(a);
     for (unsigned i = 0; i < 12; ++i) {
         run_as(a); assert(memory_fault_oom(a, 0x6000) == -EAGAIN && a->waiting_queue);

@@ -73,6 +73,7 @@ void page_cache_release(uint64_t p) { (void)p; abort(); }
 void x86_64_load_cr3(uint64_t p) { (void)p; }
 void x86_64_invlpg(uint64_t p) { (void)p; }
 void smp_flush_user_tlb(void) {}
+void smp_flush_tlb_for_root(uint64_t root) { (void)root; }
 struct task *sched_current_task(void) { return &caller; }
 struct task *sched_find(uint32_t pid) { return pid == 10 ? &caller : pid == 20 ? &target : NULL; }
 struct task *sched_task_at(uint32_t index)

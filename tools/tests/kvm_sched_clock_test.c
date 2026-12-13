@@ -5,6 +5,7 @@
 #include <reliefnt/arch.h>
 #include <reliefnt/mm.h>
 #include <reliefnt/smp.h>
+#include <reliefnt/vdso_data.h>
 
 /* Byte layout of the 32-byte KVM MSR record, independent of the reader. */
 struct clock_record {
@@ -85,19 +86,20 @@ uint64_t kvm_clock_cycles(void)
 int main(void)
 {
     uint64_t us = 77;
-    arch_sched_clock_init_cpu(cpu); /* Bare hardware. */
+    arch_sched_clock_init_cpu(cpu, NULL); /* Bare hardware. */
     hypervisor = true;
-    arch_sched_clock_init_cpu(cpu); /* Non-KVM hypervisor. */
+    arch_sched_clock_init_cpu(cpu, NULL); /* Non-KVM hypervisor. */
     kvm = true;
     features = 0x8;
-    arch_sched_clock_init_cpu(cpu); /* No cross-CPU stability feature. */
+    arch_sched_clock_init_cpu(cpu, NULL); /* No cross-CPU stability feature. */
     assert(writes == 0 && !records[cpu]);
     assert(!arch_sched_clock_us(&us) && us == 77 && cpu_queries == 0);
 
     features = 0x1000008;
-    arch_sched_clock_init_cpu(cpu);
-    arch_sched_clock_init_cpu(cpu);
-    assert(writes == 1);
+    _Alignas(64) struct reliefnt_pvclock_time shared = {0};
+    arch_sched_clock_init_cpu(cpu, &shared);
+    arch_sched_clock_init_cpu(cpu, NULL);
+    assert(writes == 1 && records[cpu] == (unsigned char *)&shared);
     cycles = 6000;
     struct clock_record value = {.version = 2, .tsc = 1000, .ns = 7000,
         .multiplier = 0x80000000u, .shift = 1, .flags = 1};
@@ -106,7 +108,7 @@ int main(void)
 
     cpu = 1;
     assert(!arch_sched_clock_us(&us) && us == 12); /* AP not registered yet. */
-    arch_sched_clock_init_cpu(cpu);
+    arch_sched_clock_init_cpu(cpu, NULL);
     assert(writes == 2 && records[1] != records[0]);
     publish((struct clock_record){.version = 2, .tsc = 2000, .ns = 12000,
         .multiplier = 0x80000000u, .shift = -1, .flags = 1});

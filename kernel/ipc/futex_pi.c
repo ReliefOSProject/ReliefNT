@@ -3,7 +3,6 @@
 #include <reliefnt/futex.h>
 #include <reliefnt/mm.h>
 #include <reliefnt/page_cache.h>
-#include <reliefnt/time.h>
 #include <reliefnt/usercopy.h>
 #include <linux/errno.h>
 #include <linux/futex.h>
@@ -51,7 +50,7 @@ static int pi_handoff_locked(uint64_t domain, uint64_t key, uint32_t *word,
     for (struct task *task = futex_waiters; task;) {
         struct task *following = task->futex_next;
         if (pi_key_matches(task, domain, key)) {
-            if (task->futex_deadline && task->futex_deadline <= time_ticks())
+            if (!futex_timeout_left(&task->futex_timeout))
                 pi_complete_locked(task, -ETIMEDOUT);
             else if (!next) next = task;
             else more = true;
@@ -78,8 +77,9 @@ static int pi_handoff_locked(uint64_t domain, uint64_t key, uint32_t *word,
 static int64_t pi_resume_locked(struct task *task)
 {
     int64_t result = KERNEL_SYSCALL_BLOCKED;
+    uint64_t left = 0;
     if (task->futex_state == 2) result = task->futex_pi_result;
-    else if (task->futex_deadline && task->futex_deadline <= time_ticks()) result = -ETIMEDOUT;
+    else if (!(left = futex_timeout_left(&task->futex_timeout))) result = -ETIMEDOUT;
     else if (sched_task_pending(task) & ~task->blocked_signals) {
         /* Preserve the parked invocation until signal delivery can install its
          * unconditional restart frame. EINTR must never escape a PI lock. */
@@ -91,8 +91,7 @@ static int64_t pi_resume_locked(struct task *task)
         task->futex_state = 0;
         task->futex_pi = false;
         task->futex_pi_result = 0;
-    } else if (task->futex_deadline) sched_sleep_current_until(task->futex_deadline);
-    else sched_block_current();
+    } else futex_timeout_park(&task->futex_timeout, left);
     return result;
 }
 
@@ -108,7 +107,8 @@ int64_t futex_pi_syscall(struct task *task, uint64_t address,
 {
     uint32_t op = operation & FUTEX_CMD_MASK;
     bool locking = op == FUTEX_LOCK_PI || op == FUTEX_LOCK_PI2;
-    uint64_t flags, until = 0, domain, key;
+    uint64_t flags, domain, key;
+    struct task_futex_timeout deadline = {0};
     if ((operation & FUTEX_CLOCK_REALTIME) && op != FUTEX_LOCK_PI2) return -ENOSYS;
     kernel_spin_lock_irqsave(&futex_lock, &flags);
     if (locking && task->futex_pi && task->futex_state) {
@@ -122,7 +122,7 @@ int64_t futex_pi_syscall(struct task *task, uint64_t address,
     if (locking) {
         uint32_t clock_op = operation;
         if (op == FUTEX_LOCK_PI) clock_op |= FUTEX_CLOCK_REALTIME;
-        ret = futex_deadline(timeout, clock_op, &until);
+        ret = futex_timeout_read(timeout, clock_op, &deadline);
         if (ret) return ret;
     }
     ret = futex_prepare_user(address, sizeof(uint32_t), true);
@@ -162,7 +162,8 @@ int64_t futex_pi_syscall(struct task *task, uint64_t address,
             if (dependency == task) { ret = -EDEADLK; goto out; }
         }
         if (op == FUTEX_TRYLOCK_PI) { ret = -EAGAIN; goto out; }
-        if (timeout && until <= time_ticks()) { ret = -ETIMEDOUT; goto out; }
+        uint64_t left = futex_timeout_left(&deadline);
+        if (!left) { ret = -ETIMEDOUT; goto out; }
         uint32_t replacement = value | FUTEX_WAITERS;
         if (!__atomic_compare_exchange_n(word, &value, replacement, false,
                                          __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) continue;
@@ -172,7 +173,7 @@ int64_t futex_pi_syscall(struct task *task, uint64_t address,
         task->futex_domain = domain;
         task->futex_key = key;
         task->futex_address = address;
-        task->futex_deadline = until;
+        task->futex_timeout = deadline;
         task->futex_waitv_count = 0;
         task->futex_state = 1;
         task->futex_next = NULL;
@@ -183,8 +184,7 @@ int64_t futex_pi_syscall(struct task *task, uint64_t address,
         struct task **tail = &futex_waiters;
         while (*tail) tail = &(*tail)->futex_next;
         *tail = task;
-        if (until) sched_sleep_current_until(until);
-        else sched_block_current();
+        futex_timeout_park(&deadline, left);
         ret = KERNEL_SYSCALL_BLOCKED;
         goto changed;
     }

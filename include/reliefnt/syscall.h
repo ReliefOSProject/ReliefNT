@@ -482,18 +482,19 @@ enum syscall_private_fault_result {
     SYSCALL_PRIVATE_FAULT_RESIDENT,
     SYSCALL_PRIVATE_FAULT_OOM,
 };
-/** @brief Resolve non-I/O faults belonging to one unshared user MM.
+/** @brief Resolve private mappings and stale translations without backing I/O.
  * @param task Borrowed current user task under read or exclusive execution ownership.
  * @param fault_addr Faulting virtual byte address.
  * @param error x86 user page-fault error bits.
- * @return ANON for demand-zero, RESIDENT for present COW or cached executable
- * pages, OOM for an eligible allocation failure, or UNHANDLED for fallback.
+ * @param exclusive True only with the writer held; readers need an unshared MM.
+ * @return ANON for demand-zero, RESIDENT for COW, stale translations or cached
+ * executable pages, OOM on eligible allocation failure, or UNHANDLED for fallback.
  * Task/fault context with IRQs masked; no usercopy, scheduling, source
  * reference changes or backing/provider callbacks. A retained executable
  * source and the task/MM are kept alive by execution ownership.
  */
 enum syscall_private_fault_result syscall_handle_private_page_fault(
-    struct task *task, uint64_t fault_addr, uint64_t error);
+    struct task *task, uint64_t fault_addr, uint64_t error, bool exclusive);
 int syscall_handle_task_page_fault(struct task *task, uint64_t fault_addr, uint64_t error);
 int syscall_page_fault_signal_code(struct task *task, uint64_t address);
 void syscall_mm_truncate_file(struct task *task, const struct storage_node *node, uint64_t size);

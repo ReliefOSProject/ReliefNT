@@ -8,6 +8,7 @@
 #include <reliefnt/console.h>
 #include <reliefnt/sched.h>
 #include <reliefnt/proc_stats.h>
+#include <reliefnt/pvclock.h>
 #include <reliefnt/time.h>
 #include <reliefnt/usb.h>
 #include <reliefnt/workqueue.h>
@@ -64,10 +65,10 @@ static uint64_t tsc_calib_max_interval;
 static uint64_t tsc_calib_confirm_rate;
 static uint64_t tsc_calib_span;
 static volatile uint8_t tsc_ready;
-/* A separate continuous, discipline-aware anchor is used only when RDTSC has
- * been proven safe for user mode. The legacy syscall clock remains intact on
- * systems that do not meet that condition. */
-static uint8_t tsc_trusted;
+/* The continuous timekeeper accepts a calibrated UP TSC or KVM's stable,
+ * cross-vCPU clock. Machines with neither source keep legacy interpolation. */
+static uint32_t hres_mode;
+static bool pvclock_retired;
 static uint64_t hres_cycle_last, hres_mult, hres_max_cycles, hres_resolution_ns;
 static struct reliefnt_vdso_timestamp hres_realtime, hres_monotonic;
 static struct reliefnt_vdso_timestamp monotonic_floor;
@@ -285,7 +286,8 @@ void time_init(void)
     tsc_calib_confirm_rate = 0;
     tsc_calib_span = 0;
     tsc_ready = 0;
-    tsc_trusted = 0;
+    hres_mode = RELIEFNT_VDSO_MODE_NONE;
+    pvclock_retired = false;
     hres_cycle_last = hres_mult = hres_max_cycles = hres_resolution_ns = 0;
     hres_realtime = (struct reliefnt_vdso_timestamp){0, 0};
     hres_monotonic = (struct reliefnt_vdso_timestamp){0, 0};
@@ -438,6 +440,11 @@ static uint64_t time_legacy_fraction_at(uint64_t sample)
     return fraction > TIME_NOMINAL_TICK_NS ? TIME_NOMINAL_TICK_NS : fraction;
 }
 
+/** @brief Arm the selected source at an anchor with the next disciplined rate.
+ * @param anchor Serialized sample in the selected source's units.
+ * @param interval_ns Disciplined duration of the next nominal tick.
+ * Caller holds clock_lock.
+ */
 static void time_hres_configure_locked(uint64_t anchor, uint64_t interval_ns)
 {
     /* With sane calibration and bounded discipline input, interval_ns is far
@@ -446,7 +453,8 @@ static void time_hres_configure_locked(uint64_t anchor, uint64_t interval_ns)
      * Round the multiplier upward when its rational value is not representable:
      * rounding down and discarding the low Q32 product bits at every tick
      * otherwise loses a nanosecond repeatedly at common TSC rates. */
-    uint64_t denominator = tsc_per_us * TIME_NOMINAL_TICK_US;
+    uint64_t denominator = hres_mode == RELIEFNT_VDSO_MODE_PVCLOCK ?
+        TIME_NOMINAL_TICK_NS : tsc_per_us * TIME_NOMINAL_TICK_US;
     if (denominator && interval_ns <= (UINT64_MAX >> RELIEFNT_VDSO_SHIFT)) {
         uint64_t numerator = interval_ns << RELIEFNT_VDSO_SHIFT;
         uint64_t quotient = numerator / denominator;
@@ -458,15 +466,17 @@ static void time_hres_configure_locked(uint64_t anchor, uint64_t interval_ns)
     /* Q32 remains a finite fixed-point scale; this prevents the demonstrated
      * per-full-tick negative bias but does not certify absolute UTC accuracy. */
     hres_cycle_last = anchor;
-    hres_max_cycles = tsc_per_us * TIME_NOMINAL_TICK_US;
+    hres_max_cycles = denominator;
     hres_resolution_ns = (hres_mult >> RELIEFNT_VDSO_SHIFT) +
                          ((hres_mult & 0xffffffffULL) != 0);
     if (!hres_resolution_ns) hres_resolution_ns = 1;
 }
 
+/** @brief Accumulate elapsed time measured in the current source's units.
+ * @param sample Serialized sample; caller holds clock_lock.
+ */
 static void time_hres_settle_locked(uint64_t sample)
 {
-    if (!tsc_trusted) return;
     uint64_t elapsed = sample >= hres_cycle_last ? sample - hres_cycle_last : 0;
     uint64_t nanoseconds = time_cycles_to_ns(elapsed, hres_mult);
     time_timestamp_add_ns(&hres_monotonic, nanoseconds);
@@ -493,22 +503,30 @@ static void time_hres_from_legacy_locked(uint64_t sample)
     }
 }
 
-static void time_hres_enable_locked(uint64_t sample)
+/** @brief Start a disciplined high-resolution source at the legacy clock epoch.
+ * @param mode Validated high-resolution clock mode.
+ * @param source First sample in the new source's units.
+ * @param tsc Serialized sample for the outgoing legacy clock.
+ * Caller holds clock_lock.
+ */
+static void time_hres_enable_locked(uint32_t mode, uint64_t source, uint64_t tsc)
 {
-    time_hres_from_legacy_locked(sample);
+    time_hres_from_legacy_locked(tsc);
     time_monotonic_floor_advance_locked(&hres_monotonic);
-    tsc_trusted = 1;
-    time_hres_configure_locked(sample, time_discipline_peek_tick_ns());
+    hres_mode = mode;
+    time_hres_configure_locked(source, time_discipline_peek_tick_ns());
 }
 
-static void time_hres_disable_locked(uint64_t sample)
+/** @brief Settle the outgoing source and pivot to the legacy TSC/tick clock.
+ * @param sample Final sample or conservative bound in the outgoing clock's units.
+ * @param tsc TSC snapshot anchoring the legacy clock. Caller holds clock_lock.
+ */
+static void time_hres_disable_locked(uint64_t sample, uint64_t tsc)
 {
-    if (!tsc_trusted) return;
     time_hres_settle_locked(sample);
     time_monotonic_floor_advance_locked(&hres_monotonic);
-    /* Pivot the old syscall clock forward before returning to its legacy
-     * interpolation, so losing a hardware guarantee cannot move monotonic
-     * time backwards. Keep the uptime interpolation anchor independent. */
+    /* Preserve the time already reported by the high-resolution clock. The
+     * uptime interpolation anchor is deliberately separate. */
     struct reliefnt_vdso_timestamp coarse_mono = {
         (int64_t)monotonic_seconds, monotonic_ns
     };
@@ -525,20 +543,34 @@ static void time_hres_disable_locked(uint64_t sample)
             wall_fraction_ns = hres_realtime.nsec;
         }
     }
-    tsc_anchor = sample;
-    tsc_trusted = 0;
+    tsc_anchor = tsc;
+    hres_mode = RELIEFNT_VDSO_MODE_NONE;
 }
 
-static void time_hres_refresh_safety_locked(uint64_t sample)
+/** @brief Update source admission without trusting a raw TSC on SMP.
+ * @param tsc Serialized local TSC sample.
+ * Caller holds clock_lock and subsequently publishes the selected mode.
+ */
+static void time_hres_refresh_safety_locked(uint64_t tsc)
 {
+    if (hres_mode == RELIEFNT_VDSO_MODE_PVCLOCK) return;
+    if (smp_cpu_count() > 1 && vdso_data && !pvclock_retired) {
+        uint64_t ns;
+        if (reliefnt_pvclock_read(&vdso_data->pvclock, time_rdtsc, &ns)) {
+            if (hres_mode == RELIEFNT_VDSO_MODE_TSC) time_hres_disable_locked(tsc, tsc);
+            time_hres_enable_locked(RELIEFNT_VDSO_MODE_PVCLOCK, ns, tsc);
+            return;
+        }
+    }
     bool safe = time_tsc_candidate_safe();
-    if (tsc_trusted && !safe) {
-        time_hres_disable_locked(sample);
-    } else if (!tsc_trusted && safe) {
-        time_hres_enable_locked(sample);
+    if (hres_mode == RELIEFNT_VDSO_MODE_TSC && !safe) {
+        time_hres_disable_locked(tsc, tsc);
+    } else if (hres_mode == RELIEFNT_VDSO_MODE_NONE && safe) {
+        time_hres_enable_locked(RELIEFNT_VDSO_MODE_TSC, tsc, tsc);
     }
 }
 
+/** @brief Publish timekeeper data without modifying the hypervisor record. */
 static void time_vdso_publish_locked(void)
 {
     struct reliefnt_vdso_data *data = vdso_data;
@@ -551,30 +583,28 @@ static void time_vdso_publish_locked(void)
 
     uint32_t clock_mask = (1u << LINUX_CLOCK_MONOTONIC_COARSE);
     uint32_t hres_mask = 0;
-    uint32_t mode = RELIEFNT_VDSO_MODE_NONE;
     if (wall_clock_valid) clock_mask |= 1u << LINUX_CLOCK_REALTIME_COARSE;
-    if (tsc_trusted) {
+    if (hres_mode) {
         clock_mask |= (1u << LINUX_CLOCK_MONOTONIC);
         if (wall_clock_valid) clock_mask |= 1u << LINUX_CLOCK_REALTIME;
         hres_mask = (1u << LINUX_CLOCK_MONOTONIC);
         if (wall_clock_valid) hres_mask |= 1u << LINUX_CLOCK_REALTIME;
-        mode = RELIEFNT_VDSO_MODE_TSC;
     }
 
-    __atomic_store_n(&data->clock_mode, mode, __ATOMIC_RELAXED);
+    __atomic_store_n(&data->clock_mode, hres_mode, __ATOMIC_RELAXED);
     __atomic_store_n(&data->clock_mask, clock_mask, __ATOMIC_RELAXED);
     __atomic_store_n(&data->hres_mask, hres_mask, __ATOMIC_RELAXED);
-    __atomic_store_n(&data->cycle_last, tsc_trusted ? hres_cycle_last : 0,
+    __atomic_store_n(&data->cycle_last, hres_mode ? hres_cycle_last : 0,
                      __ATOMIC_RELAXED);
-    __atomic_store_n(&data->mult, tsc_trusted ? hres_mult : 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&data->max_cycles, tsc_trusted ? hres_max_cycles : 0,
+    __atomic_store_n(&data->mult, hres_mode ? hres_mult : 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&data->max_cycles, hres_mode ? hres_max_cycles : 0,
                      __ATOMIC_RELAXED);
-    __atomic_store_n(&data->resolution_ns, tsc_trusted ? hres_resolution_ns : 0,
+    __atomic_store_n(&data->resolution_ns, hres_mode ? hres_resolution_ns : 0,
                      __ATOMIC_RELAXED);
     for (uint32_t i = 0; i < RELIEFNT_VDSO_CLOCKS; ++i) {
         struct reliefnt_vdso_timestamp value = {0, 0};
-        if (tsc_trusted && i == LINUX_CLOCK_REALTIME) value = hres_realtime;
-        else if (tsc_trusted && i == LINUX_CLOCK_MONOTONIC) value = hres_monotonic;
+        if (hres_mode && i == LINUX_CLOCK_REALTIME) value = hres_realtime;
+        else if (hres_mode && i == LINUX_CLOCK_MONOTONIC) value = hres_monotonic;
         else if (i == LINUX_CLOCK_REALTIME_COARSE && wall_clock_valid) {
             value.sec = (int64_t)wall_unix_seconds;
             value.nsec = wall_fraction_ns;
@@ -587,6 +617,30 @@ static void time_vdso_publish_locked(void)
     }
     __atomic_thread_fence(__ATOMIC_RELEASE);
     __atomic_store_n(&data->seq, seq + 2u, __ATOMIC_RELEASE);
+}
+
+/** @brief Read the current clock or demote an invalid paravirtual source.
+ * @param tsc Local serialized cycle sample for the legacy/UP path.
+ * @return Sample in the selected source's units. Caller holds clock_lock.
+ */
+static uint64_t time_hres_sample_locked(uint64_t tsc)
+{
+    if (hres_mode != RELIEFNT_VDSO_MODE_PVCLOCK) return tsc;
+    uint64_t now;
+    if (reliefnt_pvclock_read(&vdso_data->pvclock, time_rdtsc, &now) &&
+        now >= hres_cycle_last)
+        return now;
+
+    /* A process can have read up to max_cycles past the last published base
+     * without entering the kernel. A lost stability guarantee forbids using
+     * the record to settle time; retire the source once, beyond that bounded
+     * window, rather than letting clock_gettime go backwards after fallback. */
+    uint64_t limit = hres_max_cycles > UINT64_MAX - hres_cycle_last ?
+        UINT64_MAX : hres_cycle_last + hres_max_cycles;
+    time_hres_disable_locked(limit, tsc);
+    pvclock_retired = true;
+    time_vdso_publish_locked();
+    return tsc;
 }
 
 /* Start a new candidate window at the most recent sample. A disturbed PIT
@@ -664,6 +718,25 @@ static void time_tsc_calibration_sample(uint64_t sample)
     }
 }
 
+/** @brief Update coarse clocks from the settled KVM clock at a PIT boundary.
+ * The timer can arrive late; one nominal tick would make coarse time lag
+ * progressively behind the continuously running high-resolution clock.
+ * Caller holds clock_lock. Does not synthesize scheduler ticks.
+ */
+static void time_pvclock_update_coarse_locked(void)
+{
+    monotonic_seconds = (uint64_t)hres_monotonic.sec;
+    monotonic_ns = hres_monotonic.nsec;
+    if (!wall_clock_valid) return;
+    uint64_t seconds = (uint64_t)hres_realtime.sec;
+    if (seconds > wall_unix_seconds) {
+        int leap = time_discipline_seconds(wall_unix_seconds + 1, seconds);
+        time_timestamp_add_signed_seconds(&hres_realtime, leap);
+    }
+    wall_unix_seconds = (uint64_t)hres_realtime.sec;
+    wall_fraction_ns = hres_realtime.nsec;
+}
+
 /**
  * @brief Advance clock and service devices with no clock lock held.
  * @return None. IRQ context; audio consumes at most 32 completions, no waiting.
@@ -673,7 +746,9 @@ void time_on_tick(void)
     uint64_t flags;
     kernel_spin_lock_irqsave(&clock_lock, &flags);
     uint64_t anchor = time_rdtsc();
-    if (tsc_trusted) time_hres_settle_locked(anchor);
+    bool was_pvclock = hres_mode == RELIEFNT_VDSO_MODE_PVCLOCK;
+    uint64_t sample = time_hres_sample_locked(anchor);
+    if (hres_mode) time_hres_settle_locked(sample);
     /* Publish the tick and its TSC anchor as one sequence so lock-free
      * readers can retry instead of pairing one tick's anchor with another's
      * count. Anchor precedes the increment so a reader that still sees the
@@ -688,24 +763,27 @@ void time_on_tick(void)
         time_tsc_calibration_sample(tsc_anchor);
     }
     uint64_t elapsed = time_discipline_tick_ns();
-    monotonic_ns += elapsed;
-    if (monotonic_ns >= 1000000000) { monotonic_ns -= 1000000000; ++monotonic_seconds; }
-    if (wall_clock_valid) {
-        wall_fraction_ns += elapsed;
-        if (wall_fraction_ns >= 1000000000) {
-            wall_fraction_ns -= 1000000000;
-            ++wall_unix_seconds;
-            leap_correction = time_discipline_second(wall_unix_seconds);
-            wall_unix_seconds += leap_correction;
+    if (hres_mode == RELIEFNT_VDSO_MODE_PVCLOCK) {
+        time_pvclock_update_coarse_locked();
+    } else if (!was_pvclock) {
+        /* Demotion on this tick already settled and advanced both clocks. */
+        monotonic_ns += elapsed;
+        if (monotonic_ns >= 1000000000) { monotonic_ns -= 1000000000; ++monotonic_seconds; }
+        if (wall_clock_valid) {
+            wall_fraction_ns += elapsed;
+            if (wall_fraction_ns >= 1000000000) {
+                wall_fraction_ns -= 1000000000;
+                ++wall_unix_seconds;
+                leap_correction = time_discipline_second(wall_unix_seconds);
+                wall_unix_seconds += leap_correction;
+            }
         }
     }
-    if (tsc_trusted && leap_correction) {
+    if (hres_mode && leap_correction) {
         time_timestamp_add_signed_seconds(&hres_realtime, leap_correction);
     }
+    if (hres_mode) time_hres_configure_locked(sample, time_discipline_peek_tick_ns());
     time_hres_refresh_safety_locked(anchor);
-    if (tsc_trusted) {
-        time_hres_configure_locked(anchor, time_discipline_peek_tick_ns());
-    }
     time_vdso_publish_locked();
     kernel_spin_unlock_irqrestore(&clock_lock, flags);
     sound_service_tick();
@@ -727,14 +805,14 @@ uint64_t time_ticks(void)
     return ticks;
 }
 
-/** @brief Nanoseconds elapsed since the last tick anchor, sub-tick TSC-resolved.
- * @return Interpolated fraction in [0, one nominal tick]; 0 when TSC not ready.
- * Caller holds the clock lock, so the anchor/rate cannot change mid-read.
+/** @brief Interpolate from the current high-resolution or legacy tick anchor.
+ * @return Elapsed nanoseconds; the legacy path is bounded by one nominal tick.
+ * Caller holds clock_lock. Sampling may demote an invalid paravirtual source.
  */
 static uint64_t time_subtick_fraction_ns(void)
 {
-    uint64_t sample = time_rdtsc();
-    if (tsc_trusted) {
+    uint64_t sample = time_hres_sample_locked(time_rdtsc());
+    if (hres_mode) {
         uint64_t elapsed = sample >= hres_cycle_last ? sample - hres_cycle_last : 0;
         return time_cycles_to_ns(elapsed, hres_mult);
     }
@@ -749,13 +827,13 @@ static int time_clock_get_locked(int32_t clock, struct linux_timespec *value)
     case LINUX_CLOCK_REALTIME:
     case 11: /* CLOCK_TAI */
         fraction = time_subtick_fraction_ns();
-        if (tsc_trusted) {
+        if (hres_mode) {
             time_timestamp_to_timespec(&hres_realtime, fraction, value);
         } else {
             value->tv_sec = wall_clock_valid ? (int64_t)wall_unix_seconds : (int64_t)monotonic_seconds;
             value->tv_nsec = (wall_clock_valid ? wall_fraction_ns : monotonic_ns) + fraction;
         }
-        if (!tsc_trusted && value->tv_nsec >= 1000000000LL) {
+        if (!hres_mode && value->tv_nsec >= 1000000000LL) {
             value->tv_nsec -= 1000000000LL;
             ++value->tv_sec;
         }
@@ -778,13 +856,13 @@ static int time_clock_get_locked(int32_t clock, struct linux_timespec *value)
     case LINUX_CLOCK_MONOTONIC:
     case LINUX_CLOCK_BOOTTIME:
         fraction = time_subtick_fraction_ns();
-        if (tsc_trusted) {
+        if (hres_mode) {
             time_timestamp_to_timespec(&hres_monotonic, fraction, value);
         } else {
             value->tv_sec = monotonic_seconds;
             value->tv_nsec = monotonic_ns + fraction;
         }
-        if (!tsc_trusted && value->tv_nsec >= 1000000000LL) {
+        if (!hres_mode && value->tv_nsec >= 1000000000LL) {
             value->tv_nsec -= 1000000000LL;
             ++value->tv_sec;
         }
@@ -860,7 +938,7 @@ int time_clock_getres(int32_t clock, struct linux_timespec *value)
             clock == LINUX_CLOCK_MONOTONIC_COARSE ||
             clock == LINUX_CLOCK_MONOTONIC_RAW) {
             resolution = TIME_NOMINAL_TICK_NS;
-        } else if (tsc_trusted) {
+        } else if (hres_mode) {
             resolution = hres_resolution_ns;
         } else if (tsc_ready && tsc_per_us) {
             /* The legacy syscall interpolation divides whole microseconds. */
@@ -899,12 +977,13 @@ int time_adjust(struct linux_timex *value, bool privileged)
     time_clock_get_locked(LINUX_CLOCK_REALTIME, &now);
     int result = time_discipline_adjust(value, &now, privileged);
     if (result >= 0) {
-        sample = time_rdtsc();
-        if (tsc_trusted) {
+        uint64_t tsc = time_rdtsc();
+        sample = time_hres_sample_locked(tsc);
+        if (hres_mode) {
             time_hres_settle_locked(sample);
             time_hres_configure_locked(sample, time_discipline_peek_tick_ns());
         }
-        time_hres_refresh_safety_locked(sample);
+        time_hres_refresh_safety_locked(tsc);
         time_vdso_publish_locked();
     }
     kernel_spin_unlock_irqrestore(&clock_lock, flags);
@@ -1061,9 +1140,9 @@ int time_set_wall_clock_ns(uint64_t unix_seconds, uint32_t nanoseconds)
     time_clock_get_locked(LINUX_CLOCK_REALTIME, &previous);
     bool stepped = (uint64_t)previous.tv_sec != unix_seconds ||
                    (uint32_t)previous.tv_nsec != nanoseconds;
-    uint64_t sample = time_rdtsc();
-    time_hres_refresh_safety_locked(sample);
-    if (tsc_trusted) time_hres_settle_locked(sample);
+    uint64_t tsc = time_rdtsc();
+    uint64_t sample = time_hres_sample_locked(tsc);
+    if (hres_mode) time_hres_settle_locked(sample);
     wall_unix_seconds = unix_seconds;
     wall_fraction_ns = nanoseconds;
     wall_clock_valid = 1;
@@ -1071,8 +1150,8 @@ int time_set_wall_clock_ns(uint64_t unix_seconds, uint32_t nanoseconds)
     hres_realtime.nsec = nanoseconds;
     if (stepped) ++realtime_sequence;
     time_discipline_clear();
-    if (tsc_trusted) time_hres_configure_locked(sample, time_discipline_peek_tick_ns());
-    time_hres_refresh_safety_locked(sample);
+    if (hres_mode) time_hres_configure_locked(sample, time_discipline_peek_tick_ns());
+    time_hres_refresh_safety_locked(tsc);
     time_vdso_publish_locked();
     kernel_spin_unlock_irqrestore(&clock_lock, flags);
     if (stepped) kernel_poll_readiness_notify();

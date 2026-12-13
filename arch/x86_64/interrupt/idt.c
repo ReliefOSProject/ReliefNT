@@ -563,9 +563,9 @@ static int user_fault_pressure(struct task *task, struct trap_frame *frame, uint
  * @param frame Borrowed interrupted trap frame, nullable for fatal diagnostics.
  * @return NULL to resume directly or the task selected by the scheduler.
  * IRQ/fault context: private non-I/O user faults use a read gate when available
- * or the FIFO writer when queued; shared and backing-I/O faults retain the
- * exclusive fault lock. Resolved private non-I/O faults may resume the current
- * task only through the normal user-return predicate, under either gate.
+ * or the FIFO writer when queued. Shared MMs use the writer; the remaining
+ * slow faults also take the fault lock. Resolved non-I/O faults may resume the
+ * current task only through the normal user-return predicate, under either gate.
  * Kernel usercopy faults use recursive writer ownership.
  * A pending private fault with no MM generation may acquire its first one
  * while parked; task teardown and committed exec invalidate its scalar token.
@@ -597,7 +597,7 @@ struct task *page_fault_dispatch(struct trap_frame *frame)
          * is ever attempted while this reader is held. */
         if(!memory_headroom_needed(sched_current_task()))
 #endif
-            handled=syscall_handle_private_page_fault(sched_current_task(),cr2,frame->error);
+            handled=syscall_handle_private_page_fault(sched_current_task(),cr2,frame->error,false);
         bool resolved = handled == SYSCALL_PRIVATE_FAULT_ANON ||
                         handled == SYSCALL_PRIVATE_FAULT_RESIDENT;
         if (resolved) {
@@ -617,8 +617,8 @@ struct task *page_fault_dispatch(struct trap_frame *frame)
      * occurs while the same CPU copies user memory inside a syscall. */
     kernel_execution_lock_scoped_irqsave(&execution_flags, LOCK_SCOPE_FAULT);
 
-    /* A queued writer may have denied reader admission. Resolving the same
-     * non-I/O work under its FIFO successor does not itself require yielding.
+    /* Reader admission excludes shared MMs and may lose to a queued writer.
+     * Neither case requires yielding after resolving a non-I/O fault.
      * Signals, affinity, ownership and pending preemption still decide return. */
     if (frame && (frame->cs & 3ULL) == 3ULL) {
         user_fault_event_enter(frame, cr2);
@@ -652,7 +652,7 @@ struct task *page_fault_dispatch(struct trap_frame *frame)
         }
 #endif
         enum syscall_private_fault_result handled =
-            syscall_handle_private_page_fault(task, cr2, frame->error);
+            syscall_handle_private_page_fault(task, cr2, frame->error, true);
         if (handled == SYSCALL_PRIVATE_FAULT_ANON || handled == SYSCALL_PRIVATE_FAULT_RESIDENT) {
 #ifdef CONFIG_SWAP
             struct pressure_headroom_state *state=sched_pressure_headroom_state(task);

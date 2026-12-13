@@ -304,8 +304,42 @@ int main(int argc, char **argv)
 	      syscall(SYS_clock_gettime, 0, &after) == 0 && between(&result, &before, &after),
 	      "unready high-resolution snapshot returns a syscall result");
 
+	CHECK(mprotect(mapped.base - 4096, 4096, PROT_READ | PROT_WRITE) == 0,
+	      "prepare a synthetic KVM clock record");
+	data->clock_mode = RELIEFNT_VDSO_MODE_PVCLOCK;
+	data->hres_mask = 3;
+	data->cycle_last = 2000000000;
+	data->pvclock = (struct reliefnt_pvclock_time){
+		.version = 2, .tsc_timestamp = read_tsc(),
+		.system_time = data->cycle_last, .multiplier = UINT32_C(1) << 31,
+		.shift = -1, .flags = RELIEFNT_PVCLOCK_STABLE,
+	};
+	CHECK(mprotect(mapped.base - 4096, 4096, PROT_READ) == 0,
+	      "KVM clock record is only readable by the vDSO");
+	CHECK(mapped_gettime(1, &result) == 0 && result.tv_sec == 654 &&
+	      result.tv_nsec >= 123456700 && result.tv_nsec < 223456700,
+	      "high-resolution read converts a stable KVM record before interpolation");
+	CHECK(mapped_getres(0, &resolution) == 0 && resolution.tv_sec == 0 &&
+	      resolution.tv_nsec == 1234, "valid KVM clock reports its published resolution");
+	CHECK(mprotect(mapped.base - 4096, 4096, PROT_READ | PROT_WRITE) == 0,
+	      "simulate KVM withdrawing its stability guarantee");
+	data->pvclock.flags = 0;
+	CHECK(syscall(SYS_clock_gettime, 1, &before) == 0 &&
+	      mapped_gettime(1, &result) == 0 &&
+	      syscall(SYS_clock_gettime, 1, &after) == 0 && between(&result, &before, &after),
+	      "an unstable KVM record falls back to the syscall");
+	CHECK(syscall(SYS_clock_getres, 1, &before) == 0 &&
+	      mapped_getres(1, &resolution) == 0 && between(&resolution, &before, &before),
+	      "getres falls back even before the kernel withdraws the vvar mode");
+	data->pvclock.flags = RELIEFNT_PVCLOCK_STABLE;
+	data->pvclock.version |= 1;
+	CHECK(syscall(SYS_clock_gettime, 1, &before) == 0 &&
+	      mapped_gettime(1, &result) == 0 &&
+	      syscall(SYS_clock_gettime, 1, &after) == 0 && between(&result, &before, &after),
+	      "a continuously updating KVM record uses bounded retries and falls back");
+
 	munmap(mapped.reservation, mapped.reservation_size);
 	dlclose(handle);
-	puts("PASS: dlvsym, raw syscall fallback, TSC interpolation, COARSE snapshot, seq retries");
+	puts("PASS: dlvsym, raw syscall fallback, TSC/KVM interpolation, COARSE snapshot, seq retries");
 	return 0;
 }

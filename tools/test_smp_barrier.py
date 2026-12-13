@@ -14,8 +14,10 @@ def main():
             binary = Path(directory) / name
             subprocess.run(["clang", "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
                             "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-pthread",
+                            "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
                             "-Iinclude", "-Iinclude/uapi", "tools/tests/" + name + "_test.c",
-                            "arch/x86_64/cpu/barrier.c", "-o", binary], cwd=ROOT, check=True)
+                            "arch/x86_64/cpu/barrier.c", "arch/x86_64/mm/paging.c",
+                            "-o", binary], cwd=ROOT, check=True)
             subprocess.run([binary], check=True, timeout=10,
                            env={**os.environ, "UBSAN_OPTIONS": "halt_on_error=1"})
 

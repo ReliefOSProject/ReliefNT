@@ -25,7 +25,7 @@ with tempfile.TemporaryDirectory(prefix="reliefos-threads-") as tmp:
           ("signal_info_queue", "signalfd", "signal_address_space", "user_gp_dispatch") else []),
         *(["kernel/sched/rseq.c"] if test == "rseq" else []),
         *(["kernel/ipc/futex_pi.c"] if test in ("futex_queue", "futex_pi") else []),
-        *(["arch/x86_64/cpu/barrier.c"] if test == "membarrier_cpu" else []),
+        *(["arch/x86_64/cpu/barrier.c", "arch/x86_64/mm/paging.c"] if test == "membarrier_cpu" else []),
         *(["kernel/syscall/io/vector.c"] if test == "signal_wake" else []),
         *(["kernel/syscall/fs/locks.c"] if test == "signal_address_space" else []), "-o", output,
         ], cwd=root, check=True)

@@ -44,20 +44,21 @@ void task_unmap_pages(struct task *task, uint64_t start, uint64_t end)
     unsigned count = 0;
     bool invalidated = false;
     if (!task || start >= end) return;
+    struct address_space *as = sched_task_as(task);
     while (cursor < end) {
         uint64_t page;
         uint64_t flags;
-        if (!address_space_user_entry_next(sched_task_as(task), cursor, end,
+        if (!address_space_user_entry_next(as, cursor, end,
                                            &page, NULL, &flags)) break;
         if (page >= end) break;
         if (!invalidated) {
             /* A suspended checked prefault may have visited this leaf before
              * its lock policy was installed, including DONTNEED/truncate. */
-            mm_context_vma_changed(sched_task_as(task));
+            mm_context_vma_changed(as);
             invalidated = true;
         }
         struct task_vma *vma = task_vma_containing(task, page, page + PAGE_SIZE);
-        uint64_t phys = address_space_unmap_user_page(sched_task_as(task), page);
+        uint64_t phys = address_space_unmap_user_page(as, page);
         if (phys) {
             retired[count++] = (struct retired_user_leaf){.phys=phys,
                 .offset=vma && vma->device_mapping ? vma->device_map_offset+page-vma->start : 0,
@@ -68,13 +69,13 @@ void task_unmap_pages(struct task *task, uint64_t start, uint64_t end)
         }
         cursor = page + PAGE_SIZE;
         if (count == sizeof(retired) / sizeof(retired[0])) {
-            smp_flush_user_tlb();
+            smp_flush_tlb_for_root(as->cr3);
             task_release_retired_leaves(retired,count);
             count = 0;
         }
     }
     if (count) {
-        smp_flush_user_tlb();
+        smp_flush_tlb_for_root(as->cr3);
         task_release_retired_leaves(retired,count);
     }
 }
@@ -102,6 +103,7 @@ int64_t syscall_mm_mprotect(uint64_t addr, uint64_t len, uint64_t prot)
     if (prot & ~(uint64_t)(LINUX_PROT_READ | LINUX_PROT_WRITE | LINUX_PROT_EXEC)) {
         return -RELIEFOS_EINVAL;
     }
+    struct address_space *as = sched_task_as(task);
     end = addr + mapped_len;
     /* Validate every page first. Linux permits mprotect to cover adjacent
      * VMAs with different attributes, but rejects a range containing a hole. */
@@ -159,7 +161,7 @@ int64_t syscall_mm_mprotect(uint64_t addr, uint64_t len, uint64_t prot)
 
     /* A suspended lock walk must restart if these VMAs or PTEs change. */
     bool revision_marked = vma_changed;
-    if (revision_marked) mm_context_vma_changed(sched_task_as(task));
+    if (revision_marked) mm_context_vma_changed(as);
     /* Apply the PTE change with each mapping's own device/cache attributes. */
     cursor = addr;
     bool translation_changed = false;
@@ -180,9 +182,9 @@ int64_t syscall_mm_mprotect(uint64_t addr, uint64_t len, uint64_t prot)
         uint64_t page_cursor = cursor;
         while (page_cursor < piece_end) {
             uint64_t page, phys;
-            if (!address_space_user_entry_next(sched_task_as(task), page_cursor,
+            if (!address_space_user_entry_next(as, page_cursor,
                                                piece_end, &page, &phys, NULL)) break;
-            uint64_t old_flags = address_space_user_page_flags(sched_task_as(task), page);
+            uint64_t old_flags = address_space_user_page_flags(as, page);
             uint64_t leaf_flags=page_flags;
             if (phys &&
                 (vma->flags & (TASK_VMA_FLAG_FILE | TASK_VMA_FLAG_SHARED)) ==
@@ -193,11 +195,10 @@ int64_t syscall_mm_mprotect(uint64_t addr, uint64_t len, uint64_t prot)
                     leaf_flags=(leaf_flags&~RELIEFNT_PAGE_WRITABLE)|RELIEFNT_PAGE_WRITE_NOTIFY;
                 }
             }
-            if (!address_space_protect_user_page(sched_task_as(task), page,
-                                                 leaf_flags)) {
+            if (!address_space_protect_user_page(as, page, leaf_flags)) {
                 /* Earlier pages may already have changed; retire their remote
                  * translations even when a later page rejects protection. */
-                if (translation_changed) smp_flush_user_tlb();
+                if (translation_changed) smp_flush_tlb_for_root(as->cr3);
                 return -RELIEFOS_EACCES;
             }
             /* PTEs can change even when VMA protection is equal (notably COW).
@@ -209,11 +210,11 @@ int64_t syscall_mm_mprotect(uint64_t addr, uint64_t len, uint64_t prot)
                 RELIEFNT_PAGE_COW | RELIEFNT_PAGE_DEVICE | RELIEFNT_PAGE_SHARED | RELIEFNT_PAGE_WRITE_NOTIFY |
                 RELIEFNT_PAGE_PWT | RELIEFNT_PAGE_PCD | RELIEFNT_PAGE_PAT;
             bool page_changed = ((old_flags ^
-                address_space_user_page_flags(sched_task_as(task), page)) & relevant) != 0;
+                address_space_user_page_flags(as, page)) & relevant) != 0;
             if (page_changed) {
                 translation_changed = true;
                 if (!revision_marked) {
-                    mm_context_vma_changed(sched_task_as(task));
+                    mm_context_vma_changed(as);
                     revision_marked = true;
                 }
             }
@@ -223,7 +224,7 @@ int64_t syscall_mm_mprotect(uint64_t addr, uint64_t len, uint64_t prot)
     }
     /* mprotect changes affect every thread sharing this MM, including peers
      * currently running outside the kernel with cached translations. */
-    if (translation_changed) smp_flush_user_tlb();
+    if (translation_changed) smp_flush_tlb_for_root(as->cr3);
 
     /**
  * @brief A partial protection change needs independent VMA metadata. In particular, PT_GNU_RELRO protects only the GOT page while BSS in the same original load segment must remain writable and lazily mappable.

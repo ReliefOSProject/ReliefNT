@@ -61,4 +61,13 @@ void smp_membarrier(bool sync_core);
  */
 void smp_flush_user_tlb(void);
 
+/** @brief Invalidate CPUs that may retain translations for a single user MM.
+ * @param root Physical CR3 of that MM, or zero for an all-CPU flush.
+ * @return None after invalidation, preserving the original IRQ state.
+ * Same context and backing-lifetime requirements as smp_flush_user_tlb().
+ * Shared kernel mappings and changes spanning multiple roots must use the
+ * all-CPU interface instead.
+ */
+void smp_flush_tlb_for_root(uint64_t root);
+
 #endif

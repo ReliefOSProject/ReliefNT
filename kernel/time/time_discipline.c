@@ -1,4 +1,4 @@
-/* Integer NTP phase/frequency discipline for the PIT-backed ReliefNT clock.
+/* Integer NTP phase/frequency discipline for the ReliefNT clock.
  * ABI, limits and PLL/FLL gains follow Linux v6.12 kernel/time/ntp.c and
  * include/linux/timex.h. Hardware PPS is not present on this platform.
  * All state is protected by the timekeeper's IRQ-safe clock lock.
@@ -59,27 +59,46 @@ uint64_t time_discipline_peek_tick_ns(void)
     return discipline_tick_ns(NULL, NULL);
 }
 
-int time_discipline_second(uint64_t seconds)
+/** @copydoc time_discipline_seconds */
+int time_discipline_seconds(uint64_t first, uint64_t last)
 {
     int leap = 0;
+    if (state == TIME_OK) {
+        if (status & STA_INS) {
+            state = TIME_INS;
+            leap_second = first + 86400 - first % 86400;
+        } else if (status & STA_DEL) {
+            state = TIME_DEL;
+            leap_second = first + 86400 - (first + 1) % 86400;
+        }
+    }
     switch (state) {
-    case TIME_OK:
-        if (status & STA_INS) { state = TIME_INS; leap_second = seconds + 86400 - seconds % 86400; }
-        else if (status & STA_DEL) { state = TIME_DEL; leap_second = seconds + 86400 - (seconds + 1) % 86400; }
-        break;
     case TIME_INS:
         if (!(status & STA_INS)) { state = TIME_OK; leap_second = UINT64_MAX; }
-        else if (seconds == leap_second) { leap = -1; ++tai; state = TIME_OOP; }
+        else if (last >= leap_second) {
+            leap = -1;
+            ++tai;
+            state = last == leap_second ? TIME_OOP : TIME_WAIT;
+            if (state == TIME_WAIT) leap_second = UINT64_MAX;
+        }
         break;
     case TIME_DEL:
         if (!(status & STA_DEL)) { state = TIME_OK; leap_second = UINT64_MAX; }
-        else if (seconds == leap_second) { leap = 1; --tai; state = TIME_WAIT; leap_second = UINT64_MAX; }
+        else if (last >= leap_second) { leap = 1; --tai; state = TIME_WAIT; leap_second = UINT64_MAX; }
         break;
     case TIME_OOP: state = TIME_WAIT; leap_second = UINT64_MAX; break;
     case TIME_WAIT: if (!(status & (STA_INS | STA_DEL))) state = TIME_OK; break;
+    default: break;
     }
-    maxerror += 500;
-    if (maxerror > PHASE_LIMIT) { maxerror = PHASE_LIMIT; status |= STA_UNSYNC; }
+    uint64_t seconds = last - first + 1;
+    if (seconds > (uint64_t)(PHASE_LIMIT - maxerror) / 500) {
+        maxerror = PHASE_LIMIT;
+        status |= STA_UNSYNC;
+    } else {
+        maxerror += (int64_t)seconds * 500;
+    }
+    /* Do not consume phase/adjtime as if missing timer callbacks had applied
+     * new rates. Recompute the prospective rate for the next interval. */
     phase_tick_q32 = phase_q32 / (1LL << (2 + constant));
     phase_q32 -= phase_tick_q32;
     int64_t step = bounded(adjustment_us, -500, 500);

@@ -482,6 +482,14 @@ rseq
 ``KEEP_PARAMS``，``sched_getattr`` 只写双方支持的前缀并报告其大小。
 ``tools/tests/sched_policy_runtime_probe.c`` 提供原生 ABI 回归探针。
 
+futex 等待超时
+--------------
+
+``FUTEX_WAIT`` 的相对时长按 CLOCK_MONOTONIC 计量。``FUTEX_WAIT_BITSET``、
+``futex_wait`` 和 ``futex_waitv`` 的绝对截止时间按所选的 CLOCK_MONOTONIC 或
+CLOCK_REALTIME 比较。调度 tick 只负责安排重查，不直接判定超时；墙钟跳变后，
+绝对 CLOCK_REALTIME 等待按新的墙钟值重查。PI 等待使用相同的截止时间机制。
+
 PI futex
 --------
 

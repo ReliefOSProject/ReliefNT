@@ -27,11 +27,14 @@ void arch_init(void);
 void arch_userland_init(void *kernel_stack_top);
 /** Initialize architecture tables on an application processor. */
 void arch_ap_init(uint32_t cpu_index, void *kernel_stack_top);
+struct reliefnt_pvclock_time;
 /** @brief Register the local architecture scheduler clock if supported.
  * @param cpu Current logical CPU, after CPU identification and mappings are ready.
+ * @param shared Optional BSP record in lifetime-pinned, user-read-only vvar RAM;
+ * other CPUs pass NULL and use their private clock records.
  * Called during IRQ-disabled CPU bring-up, before this CPU accesses the clock.
  */
-void arch_sched_clock_init_cpu(uint32_t cpu);
+void arch_sched_clock_init_cpu(uint32_t cpu, struct reliefnt_pvclock_time *shared);
 /** @brief Read an architecture clock suitable for cross-CPU scheduling.
  * @param out Receives elapsed microseconds in the clock's own epoch on success.
  * @return True for a stable sample. False leaves the output untouched.

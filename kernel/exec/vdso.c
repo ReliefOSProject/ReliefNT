@@ -13,6 +13,9 @@
 #define VDSO_PAGE_SIZE 4096ULL
 #define VDSO_MAX_IMAGE_PAGES 16u
 
+_Static_assert(sizeof(struct reliefnt_vdso_data) <= VDSO_PAGE_SIZE,
+               "time data fits the dedicated vvar page");
+
 extern const unsigned char reliefnt_vdso_image_start[];
 extern const unsigned char reliefnt_vdso_image_end[];
 
@@ -20,6 +23,31 @@ extern const unsigned char reliefnt_vdso_image_end[];
 static uint64_t vdso_image_pages[VDSO_MAX_IMAGE_PAGES];
 static uint64_t vdso_data_page;
 static uint32_t vdso_image_page_count;
+
+/** @brief Allocate and zero a dedicated vvar page, rolling back on failure.
+ * @param physical Receives the owned physical page only on success.
+ * @return Kernel writable mapping or NULL. No page is published here.
+ */
+static struct reliefnt_vdso_data *vdso_alloc_data(uint64_t *physical)
+{
+    uint64_t data = mm_alloc_page();
+    if (!data) return NULL;
+    void *map = mm_phys_to_virt(data);
+    if (!map) { mm_free_page(data); return NULL; }
+    __builtin_memset(map, 0, VDSO_PAGE_SIZE);
+    *physical = data;
+    return map;
+}
+
+/** @copydoc vdso_prepare_boot_clock */
+struct reliefnt_pvclock_time *vdso_prepare_boot_clock(void)
+{
+    if (vdso_data_page) return NULL;
+    struct reliefnt_vdso_data *data = vdso_alloc_data(&vdso_data_page);
+    if (!data) return NULL;
+    time_vdso_bind(data);
+    return &data->pvclock;
+}
 
 /** @brief Allocate and initialize the shared vDSO image and data pages.
  * @return Zero on success or a negative Linux errno after full rollback.
@@ -30,26 +58,23 @@ static int vdso_prepare_image(void)
     uint64_t length = (uintptr_t)reliefnt_vdso_image_end -
                       (uintptr_t)reliefnt_vdso_image_start;
     if (vdso_image_page_count) return 0;
-    if (!length || length > VDSO_MAX_IMAGE_PAGES * VDSO_PAGE_SIZE ||
-        sizeof(struct reliefnt_vdso_data) > VDSO_PAGE_SIZE) return -LINUX_ENOEXEC;
+    if (!length || length > VDSO_MAX_IMAGE_PAGES * VDSO_PAGE_SIZE) return -LINUX_ENOEXEC;
     uint32_t count = (uint32_t)((length + VDSO_PAGE_SIZE - 1) / VDSO_PAGE_SIZE);
-    uint64_t data = mm_alloc_page();
-    if (!data) return -LINUX_ENOMEM;
-    void *data_map = mm_phys_to_virt(data);
-    if (!data_map) { mm_free_page(data); return -LINUX_ENOMEM; }
-    __builtin_memset(data_map, 0, VDSO_PAGE_SIZE);
+    uint64_t data = 0;
+    struct reliefnt_vdso_data *data_map = vdso_data_page ? NULL : vdso_alloc_data(&data);
+    if (!vdso_data_page && !data_map) return -LINUX_ENOMEM;
     for (uint32_t i = 0; i < count; ++i) {
         void *page_map;
         pages[i] = mm_alloc_page();
         if (!pages[i]) {
             for (uint32_t j = 0; j < i; ++j) mm_free_page(pages[j]);
-            mm_free_page(data);
+            if (data) mm_free_page(data);
             return -LINUX_ENOMEM;
         }
         page_map = mm_phys_to_virt(pages[i]);
         if (!page_map) {
             for (uint32_t j = 0; j <= i; ++j) if (pages[j]) mm_free_page(pages[j]);
-            mm_free_page(data);
+            if (data) mm_free_page(data);
             return -LINUX_ENOMEM;
         }
         __builtin_memset(page_map, 0, VDSO_PAGE_SIZE);
@@ -58,8 +83,10 @@ static int vdso_prepare_image(void)
         if (bytes > VDSO_PAGE_SIZE) bytes = VDSO_PAGE_SIZE;
         __builtin_memcpy(page_map, reliefnt_vdso_image_start + offset, bytes);
     }
-    time_vdso_bind((struct reliefnt_vdso_data *)data_map);
-    vdso_data_page = data;
+    if (data) {
+        time_vdso_bind(data_map);
+        vdso_data_page = data;
+    }
     for (uint32_t i = 0; i < count; ++i) vdso_image_pages[i] = pages[i];
     vdso_image_page_count = count;
     return 0;
