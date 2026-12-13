@@ -517,6 +517,20 @@ int main(void)
                (int64_t)saved.uc.context.rax == -LINUX_EINTR);
         assert(!target.restart_syscall && !target.poll_deadline_ticks);
     }
+    const uint64_t wait_calls[] = {__NR_wait4, __NR_waitid};
+    for (unsigned call = 0; call < 2; ++call) for (unsigned restart = 0; restart < 2; ++restart) {
+        target.blocked_signals = 0;
+        target.restart_syscall = wait_calls[call] + 1;
+        target.signal_actions[2].flags = restart ? LINUX_SA_RESTART : 0;
+        frame = (struct trap_frame){.rsp = saved_rsp, .rip = 0x430000,
+                                    .rax = wait_calls[call], .cs = 0x23};
+        assert(!kernel_signal_queue_task(&target, 2));
+        assert(kernel_signal_deliver_pending(&target, &frame) == 1);
+        memcpy(&saved, target_pages + (frame.rsp - STACK_ADDRESS), sizeof(saved));
+        assert(saved.uc.context.rip == (restart ? 0x430000u : 0x430002u));
+        assert((int64_t)saved.uc.context.rax == (restart ? (int64_t)wait_calls[call] : -LINUX_EINTR));
+        assert(!target.restart_syscall);
+    }
     for (unsigned restart=0;restart<2;++restart) {
         target.blocked_signals=0;
         target.restart_syscall=__NR_pread64+1;

@@ -53,8 +53,33 @@ int64_t syscall_poll_probe(struct task *task,struct pollfd *p,uint32_t count,int
         p->revents=POLLIN;
     return 1;
 }
-int64_t syscall_poll_park(struct task *task,int64_t timeout,uint64_t generation,bool wait)
-{ (void)task;(void)timeout;(void)generation;(void)wait;assert(0);return 0; }
+/** @brief Model the single-threaded epoll source lock and detect recursion. */
+void kernel_spin_lock_irqsave(struct kernel_spinlock *lock, uint64_t *flags)
+{
+    assert(lock == &epoll_source_lock && !lock->state);
+    *flags = 0;
+    lock->state = 1;
+}
+
+/** @brief Verify that the fixture releases exactly the source lock it holds. */
+void kernel_spin_unlock_irqrestore(struct kernel_spinlock *lock, uint64_t flags)
+{
+    assert(lock == &epoll_source_lock && lock->state && !flags);
+    lock->state = 0;
+}
+
+/** @brief A zero-timeout copyout must never sleep on the exclusive wait queue. */
+int kernel_wait_queue_sleep_current_until(struct kernel_wait_queue *queue, uint64_t tick)
+{
+    (void)queue;
+    (void)tick;
+    assert(0);
+    return -1;
+}
+
+/** @brief A nonblocking epoll probe must not park on the shared queue. */
+int64_t syscall_poll_park(struct task *task,int64_t timeout,uint64_t generation,uint32_t wait,bool periodic)
+{ (void)task;(void)timeout;(void)generation;(void)wait;(void)periodic;assert(0);return 0; }
 int main(void)
 {
     current.kind=TASK_KIND_USER;

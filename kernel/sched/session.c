@@ -121,7 +121,10 @@ int sched_process_group_orphaned(uint32_t process_group)
 }
 
 /**
- * @brief Move a caller-controlled task into an existing or newly created process group.
+ * @brief Move a caller-controlled process and recheck affected child waits.
+ * @param caller_pid Calling task ID. @param pid Target process, zero for caller.
+ * @param process_group Destination process group, zero for target's own group.
+ * @return Zero on success or negative Linux errno.
  */
 int sched_set_process_group(uint32_t caller_pid, uint32_t pid,
                             uint32_t process_group)
@@ -166,9 +169,15 @@ int sched_set_process_group(uint32_t caller_pid, uint32_t pid,
         }
         if (!group_exists) goto done;
     }
-    for (uint32_t i = 0; i < task_count; ++i)
-        if (tasks[i] && sched_task_tgid(tasks[i]) == pid)
-            tasks[i]->process_group = process_group;
+    if (target->process_group != process_group) {
+        for (uint32_t i = 0; i < task_count; ++i) {
+            struct task *member = tasks[i];
+            if (!member || sched_task_tgid(member) != pid) continue;
+            member->process_group = process_group;
+            sched_child_wait_notify_locked(member);
+        }
+        sched_wake_child_waiters_locked(pid);
+    }
     result = 0;
 done:
     kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
@@ -181,7 +190,9 @@ int64_t sched_get_process_group(uint32_t pid)
 }
 
 /**
- * @brief Make the calling task the leader of a new session and process group.
+ * @brief Create a session and recheck waits affected by the new process group.
+ * @param pid Calling task ID.
+ * @return New session ID or negative Linux errno.
  */
 int64_t sched_create_process_session(uint32_t pid)
 {
@@ -205,8 +216,10 @@ int64_t sched_create_process_session(uint32_t pid)
             member->process_group = tgid;
             member->controlling_pty_id = 0;
             member->tty_old_pgrp = 0;
+            sched_child_wait_notify_locked(member);
         }
     }
+    sched_wake_child_waiters_locked(tgid);
     result = tgid;
 done:
     kernel_spin_unlock_irqrestore(&scheduler_lock, flags);

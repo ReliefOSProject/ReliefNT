@@ -196,10 +196,11 @@ int storage_ext4_cache_read_blocks(struct storage_volume *, uint64_t, uint32_t, 
  * @param v Borrowed volume under storage execution ownership.
  * @param first First mapped physical block.
  * @param count Required blocks fitting out.
- * @param window Initialized mapped blocks before EOF, at most 16 KiB.
+ * @param window Initialized blocks before EOF, up to EXT4_READAHEAD_BLOCKS.
  * @param out Writable count times block_size bytes.
  * @return Zero or the required read's errno. Speculation is synchronous only,
- * optional under cache pressure, and tail failures retry the required range.
+ * initially bounded to 16 KiB and extended for a cached predecessor.
+ * Cache pressure can disable it. Tail failures retry the required range.
  * No caller buffer is retained and asynchronous request identity is unchanged.
  */
 int storage_ext4_cache_read_window(struct storage_volume *v, uint64_t first,

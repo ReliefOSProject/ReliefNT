@@ -25,12 +25,14 @@ class PrivateFaultTransactions(unittest.TestCase):
         cls.dispatch = str(Path(cls.temp.name) / "dispatch")
         cls.sequence = str(Path(cls.temp.name) / "sequence")
         subprocess.run([*common, "-DRELIEFNT_TEST_REAL_SCHED_TABLES",
+                        "-DRELIEFNT_TEST_VMA_LOOKUP_COUNTS",
                         "tools/tests/private_fault_dispatch_test.c",
                         "arch/x86_64/interrupt/idt.c", "kernel/sched/core.c",
                         "kernel/sched/accounting.c", "kernel/sched/tables.c", "mm/cache/page_cache.c",
                         "fs/vfs/mount_tree.c", "kernel/sched/user_namespace.c", "fs/vfs/lookup_cache.c", "fs/vfs/file.c", "fs/vfs/open.c",
                         "fs/vfs/attributes.c", "fs/vfs/exec_file.c",
                         "-Wl,--wrap=vfs_exec_source_get", "-Wl,--wrap=vfs_exec_source_put",
+                        "-Wl,--wrap=sched_task_vma_at",
                         "-o", cls.dispatch],
                        cwd=ROOT, check=True)
         subprocess.run([*common, "tools/tests/paging_sequence_test.c",
@@ -42,6 +44,9 @@ class PrivateFaultTransactions(unittest.TestCase):
 
     def test_private_cow_overlap_and_isolation(self):
         subprocess.run([self.dispatch, "cow"], cwd=ROOT, check=True, timeout=30)
+
+    def test_vma_lookup_locality_and_slot_reuse(self):
+        subprocess.run([self.dispatch, "vma-hints"], cwd=ROOT, check=True, timeout=30)
 
     def test_cow_fault_policy_and_ownership_fallback(self):
         subprocess.run([self.dispatch, "cow-policy"], cwd=ROOT, check=True, timeout=30)
@@ -75,6 +80,11 @@ class PrivateFaultTransactions(unittest.TestCase):
 
     def test_remote_reschedule_while_private_fault_waits_for_writer(self):
         subprocess.run([self.dispatch, "resched-writer"], cwd=ROOT, check=True, timeout=30)
+
+    def test_successful_page_in_obeys_user_return_checkpoint(self):
+        for case in ("return-file-page", "resched-file-page"):
+            with self.subTest(case=case):
+                subprocess.run([self.dispatch, case], cwd=ROOT, check=True, timeout=30)
 
     def test_normal_user_return_predicate(self):
         for case in ("safe", "thread-signal", "process-signal", "blocked-signal", "stopped",

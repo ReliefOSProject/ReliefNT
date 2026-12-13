@@ -564,8 +564,10 @@ static int user_fault_pressure(struct task *task, struct trap_frame *frame, uint
  * @return NULL to resume directly or the task selected by the scheduler.
  * IRQ/fault context: private non-I/O user faults use a read gate when available
  * or the FIFO writer when queued. Shared MMs use the writer; the remaining
- * slow faults also take the fault lock. Resolved non-I/O faults may resume the
- * current task only through the normal user-return predicate, under either gate.
+ * slow faults also take the fault lock. Once that lock has been dropped, a
+ * resolved ordinary fault may resume under the current execution transaction
+ * only through the normal user-return predicate. Waits and pressure retries do
+ * not use this path.
  * Kernel usercopy faults use recursive writer ownership.
  * A pending private fault with no MM generation may acquire its first one
  * while parked; task teardown and committed exec invalidate its scalar token.
@@ -741,22 +743,20 @@ struct task *page_fault_dispatch(struct trap_frame *frame)
     int fault_result = frame ? syscall_handle_user_page_fault_detailed(cr2, frame->error,
                                                                         (frame->cs & 3ULL) == 3ULL) : 0;
     if (fault_result > 0) {
-        /**
- * @brief Kernel helpers may write a current user's COW buffer while serving a syscall. Its page is now private, so resume the interrupted kernel instruction instead of trying to iret through a kernel-mode trap frame.
- */
-        if ((frame->cs & 3ULL) != 3ULL) {
-            kernel_spin_unlock(&user_page_fault_lock);
-            kernel_execution_unlock_irqrestore(execution_flags);
-            return NULL;
-        }
-        /**
- * @brief A lazy file-backed page may require a synchronous FAT read. Switch away after each resolved fault so a newly-starting app cannot hold the desktop in a long run of consecutive page-ins.
- */
         kernel_spin_unlock(&user_page_fault_lock);
-        sched_pressure_fault_resolved(sched_current_task(), frame->rip, cr2);
-        memory_wait_cancel(sched_current_task());
+        /* A kernel-mode usercopy fault must return to its interrupted
+         * instruction. For a user fault, validate the live frame before
+         * dropping execution ownership instead of taking the writer again
+         * just to check whether the same task can continue. */
+        bool resume = !user_fault;
+        if (user_fault) {
+            struct task *task = sched_current_task();
+            sched_pressure_fault_resolved(task, frame->rip, cr2);
+            memory_wait_cancel(task);
+            resume = !(frame->error & ~0x1fULL) && sched_try_resume_current_user_frame(frame);
+        }
         kernel_execution_unlock_irqrestore(execution_flags);
-        return userland_schedule_from_frame(frame);
+        return resume ? NULL : userland_schedule_from_frame(frame);
     }
     if (user_fault && fault_result == -EAGAIN) {
         /* A foreign asynchronous disk owner may prevent a valid file page-in

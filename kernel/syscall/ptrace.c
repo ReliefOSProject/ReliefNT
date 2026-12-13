@@ -94,7 +94,7 @@ static int ptrace_regs_write(struct task *task, const struct linux_user_regs *re
 static void ptrace_stop_locked(struct task *task, int signal_number, bool syscall_stop,
                                uint32_t event, int code, uint64_t message)
 {
-    task->state = TASK_STOPPED;
+    sched_task_set_state_locked(task, TASK_STOPPED);
     task->ptrace_stopped = true;
     task->ptrace_signal_stopped = false;
     task->wake_tick = 0;
@@ -104,6 +104,7 @@ static void ptrace_stop_locked(struct task *task, int signal_number, bool syscal
     task->ptrace_event = event;
     task->ptrace_trap_code = code;
     task->ptrace_event_message = message;
+    if (task->running_cpu == UINT32_MAX) sched_child_wait_notify_locked(task);
     sched_request_reschedule_all_online();
 }
 
@@ -373,8 +374,8 @@ static int ptrace_resume(struct task *tracer, struct task *tracee, uint64_t requ
         if (ptrace_pending_stop_locked(tracee)) tracer_pid = tracee->ptrace_tracer_pid;
         else {
             tracee->wake_tick = 0;
-            tracee->state = tracee->vfork_child || tracee->ptrace_exit_pending
-                ? TASK_BLOCKED : TASK_READY;
+            sched_task_set_state_locked(tracee, tracee->vfork_child || tracee->ptrace_exit_pending
+                ? TASK_BLOCKED : TASK_READY);
         }
     }
     sched_request_reschedule_all_online();

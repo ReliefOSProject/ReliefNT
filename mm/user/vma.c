@@ -190,21 +190,47 @@ void task_vma_retain_file(struct task_vma *dst,
         dst->mapping_file = task_file_get(src->mapping_file);
 }
 
-/**
- * Task vma containing.
- * @param task Value supplied by the caller.
- * @param start Value supplied by the caller.
- * @param end Value supplied by the caller.
- * @return The value or status produced by the operation.
+/** @brief Check a borrowed VMA slot against the live interval.
+ * @param vma Borrowed slot, nullable. @param start Inclusive byte.
+ * @param end Exclusive byte. @return True if the active slot covers the range.
+ */
+static bool vma_covers(const struct task_vma *vma, uint64_t start, uint64_t end)
+{
+    return vma && vma->used && start >= vma->start && end <= vma->end;
+}
+
+/** @brief Find an active VMA enclosing a nonempty byte interval.
+ * @param task Execution-stabilized MM owner. @param start Inclusive byte.
+ * @param end Exclusive byte. @return Borrowed slot, or NULL for a hole.
+ *
+ * The two cached slot indices allow alternating text/data faults to hit
+ * without re-scanning. Never retain a pointer across growth, a split or a
+ * release. Live VMAs are disjoint, so checking both bounds is sufficient
+ * after slot reuse. Concurrent execution readers may replace the hint pair;
+ * no store is needed on a hit and a lost update only reduces locality.
  */
 struct task_vma *task_vma_containing(struct task *task, uint64_t start, uint64_t end)
 {
-    if (!task) {
-        return NULL;
+    if (!task) return NULL;
+    struct task_address_space_state *mm = sched_task_mm(task);
+    uint32_t capacity = sched_task_vma_capacity(task);
+    uint64_t hints = __atomic_load_n(&mm->vma_lookup_hints, __ATOMIC_RELAXED);
+    uint32_t recent = (uint32_t)hints, previous = (uint32_t)(hints >> 32);
+    if (start < end) {
+        if (recent < capacity) {
+            struct task_vma *vma = sched_task_vma_at(task, recent);
+            if (vma_covers(vma, start, end)) return vma;
+        }
+        if (previous != recent && previous < capacity) {
+            struct task_vma *vma = sched_task_vma_at(task, previous);
+            if (vma_covers(vma, start, end)) return vma;
+        }
     }
-    for (uint32_t i = 0; i < sched_task_vma_capacity(task); ++i) {
+    for (uint32_t i = 0; i < capacity; ++i) {
         struct task_vma *vma = sched_task_vma_at(task, i);
-        if (vma && vma->used && start >= vma->start && end <= vma->end) {
+        if (vma_covers(vma, start, end)) {
+            __atomic_store_n(&mm->vma_lookup_hints, ((uint64_t)recent << 32) | i,
+                             __ATOMIC_RELAXED);
             return vma;
         }
     }

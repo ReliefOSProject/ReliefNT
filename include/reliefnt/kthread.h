@@ -19,6 +19,7 @@ int kthread_create(kthread_fn function,void *context,const char *name,struct mod
 /** @brief Coalesce a wake without losing an event published before sleep.
  * @param thread Stable handle. @return True on admission, false after exit,
  * destruction or before its owner is LIVE. IRQ/task safe, allocation-free.
+ * A newly queued thread notifies only its bound CPU.
  */
 bool kthread_wake(struct kthread *thread);
 /** @brief Borrow the running kernel thread, never the interrupted user task.

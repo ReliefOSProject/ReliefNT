@@ -103,7 +103,7 @@ int main(void)
     assert(task);
     task->pid = 41;
     task->kind = TASK_KIND_USER;
-    task->state = TASK_READY;
+    sched_task_set_state_locked(task, TASK_READY);
     task->running_cpu = SCHED_CPU_NONE;
     task->entry = RELIEFNT_USER_BASE + 0x1000;
     task->stack_top = RELIEFNT_USER_TOP - 4096;
@@ -159,7 +159,7 @@ int main(void)
     assert(!pthread_join(writer, NULL));
     assert(!pthread_join(reader, NULL));
     assert(atomic_load(&finished) && task->frame.rax == 123);
-    assert(!execution_readers && execution_next_ticket == execution_serving_ticket);
+    assert(!execution_readers && execution_next_ticket.value == execution_serving_ticket.value);
     for (uint32_t i = 0; i < task_count; ++i) free(tasks[i]);
     free(tasks);
     puts("PASS real scheduler/execution locks: queued writer, affinity, reschedule and ownership publication");

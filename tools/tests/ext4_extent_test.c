@@ -3,8 +3,12 @@
  * Disk fixture offsets below are taken independently from Linux's disk format;
  * real mke2fs/debugfs images provide the external oracle. */
 #include <linux/time.h>
+#include <reliefnt/arch.h>
 #include <reliefnt/console.h>
 #include <assert.h>
+#if defined(__x86_64__)
+#include <cpuid.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +21,54 @@ static int fail_read;
 static int transient_read_error;
 static uint64_t transient_read_sector;
 static struct storage_volume volume;
+#if defined(__x86_64__)
+static bool crc32c_enabled;
+static unsigned crc32c_feature_queries;
+
+/** @brief Model the executing CPU's advertised checksum feature. */
+bool arch_cpu_has_crc32c(void)
+{
+    ++crc32c_feature_queries;
+    return crc32c_enabled;
+}
+
+/** @brief Compare CPU dispatch to a bit-at-a-time Castagnoli reference. */
+static void test_crc32c_dispatch(void)
+{
+    unsigned eax, ebx, ecx, edx;
+    bool supported = __get_cpuid(1, &eax, &ebx, &ecx, &edx) && (ecx & bit_SSE4_2);
+    static const uint32_t lengths[] = {1, 7, 8, 9, 15, 16, 17, 31, 64, 256, 4096};
+    for (unsigned shift = 0; shift < 8; ++shift) {
+        for (unsigned i = 0; i < sizeof(lengths) / sizeof(*lengths); ++i) {
+            uint32_t len = lengths[i];
+            uint8_t *buffer = malloc(shift + len);
+            assert(buffer);
+            uint8_t *data = buffer + shift;
+            uint32_t seed = 0x76543210u ^ (len << shift), expected = seed;
+            for (uint32_t j = 0; j < len; ++j) {
+                data[j] = (uint8_t)(j * 29u + (j >> 7) + shift);
+                expected ^= data[j];
+                for (unsigned bit = 0; bit < 8; ++bit)
+                    expected = (expected >> 1) ^ ((expected & 1u) ? 0x82f63b78u : 0u);
+            }
+            crc32c_enabled = false;
+            assert(storage_ext4_crc32c(seed, data, len) == expected);
+            crc32c_enabled = supported;
+            assert(storage_ext4_crc32c(seed, data, len) == expected);
+            uint32_t first = len / 2;
+            assert(storage_ext4_crc32c(storage_ext4_crc32c(seed, data, first),
+                                      data + first, len - first) == expected);
+            free(buffer);
+        }
+    }
+    assert(crc32c_feature_queries > 0);
+    assert(storage_ext4_crc32c(42, NULL, 0) == 42);
+    assert(storage_ext4_crc32c(42, NULL, 8) == 0);
+    crc32c_enabled = false;
+    printf("PASS ext4 CRC32C fallback%s and unaligned inputs\n",
+           supported ? ", hardware" : "");
+}
+#endif
 /* This codec fixture owns one synchronous RAM image and bypasses the native
  * registry. Report its real byte geometry and the 128 KiB transport contract. */
 int block_device_info(const struct block_device_ref *ref, struct block_device_info *out)
@@ -235,6 +287,14 @@ static void unit(void)
         assert(got == 4096 && !memcmp(large, block(100) + offset, got));
     }
     assert(reads == before + 1);
+    /* A sequential continuation should grow to one 32-block submission. */
+    before = reads;
+    for (unsigned i = 4; i < 12; ++i) {
+        uint32_t offset = i * 4096;
+        assert(!storage_ext4_read_file_range(&volume, 12, &in, offset, large, 4096, &got));
+        assert(got == 4096 && !memcmp(large, block(100) + offset, got));
+    }
+    assert(reads == before + 1);
     /* If only the speculative tail fails, a successful required read
      * must still return the requested bytes with no bytes past the buffer. */
     invalidate(); before = reads;
@@ -335,4 +395,15 @@ static void image_test(char **argv)
     invalidate(); free(disk); free(expected); free(out);
 }
 int main(int argc, char **argv)
-{ if (argc == 1) unit(); else { assert(argc == 4); image_test(argv); } return 0; }
+{
+    if (argc == 1) {
+#if defined(__x86_64__)
+        test_crc32c_dispatch();
+#endif
+        unit();
+    } else {
+        assert(argc == 4);
+        image_test(argv);
+    }
+    return 0;
+}

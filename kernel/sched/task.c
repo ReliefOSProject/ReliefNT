@@ -352,8 +352,9 @@ struct task *alloc_task_slot(void)
 
             return NULL;
         }
+        uint32_t words = FAIR_CANDIDATE_WORDS(new_capacity);
         replacement = (struct task **)kernel_malloc(
-            (size_t)new_capacity * sizeof(*replacement));
+            (size_t)new_capacity * sizeof(*replacement) + (size_t)words * sizeof(uint64_t));
         if (!replacement) {
 
             return NULL;
@@ -361,10 +362,15 @@ struct task *alloc_task_slot(void)
         for (uint32_t i = 0; i < new_capacity; ++i) {
             replacement[i] = i < task_count ? tasks[i] : NULL;
         }
+        uint64_t *candidates = (uint64_t *)(replacement + new_capacity);
+        uint32_t used_words = fair_candidates ? FAIR_CANDIDATE_WORDS(task_count) : 0;
+        for (uint32_t i = 0; i < words; ++i)
+            candidates[i] = i < used_words ? fair_candidates[i] : 0;
         if (tasks) {
             kernel_free(tasks);
         }
         tasks = replacement;
+        fair_candidates = candidates;
         task_capacity = new_capacity;
     }
 
@@ -375,6 +381,7 @@ struct task *alloc_task_slot(void)
         return NULL;
     }
     tasks[task_count] = &object->task;
+    object->fair_slot = task_count;
     object->futex_exit = (struct futex_exit_cursor){0};
     object->exec_prepared = NULL;
     object->socket_stage = NULL;
@@ -696,7 +703,7 @@ int sched_publish_user_task(uint32_t pid)
         else {
             if (cgroup2_fork_commit) cgroup2_fork_commit(task, parent);
             task->flags &= ~TASK_FLAG_LAUNCH_PREPARING;
-            task->state = TASK_READY;
+            sched_task_set_state_locked(task, TASK_READY);
             ++proc_created;
             sched_request_reschedule_for_wake(task);
             rc = 0;
@@ -795,6 +802,8 @@ static void sched_reparent_on_exit_locked(const struct task *exiting)
             child->parent_exit_notified = 0;
             child->flags |= TASK_FLAG_WAITABLE_CHILD;
             if (child->flags & TASK_FLAG_RESOURCES_RELEASED) sched_notify_parent_exit_locked(child);
+            if (child->state == TASK_STOPPED && child->running_cpu == SCHED_CPU_NONE)
+                sched_child_wait_notify_locked(child);
         }
         /* The new parent may still connect a stopped group to its session. */
         if (child->process_session == exiting->process_session &&
@@ -807,6 +816,7 @@ static void sched_reparent_on_exit_locked(const struct task *exiting)
 void sched_ptrace_unlink_locked(struct task *tracee)
 {
     bool resume = tracee->ptrace_stopped && tracee->state == TASK_STOPPED;
+    if (tracee->ptrace_tracer_pid) sched_child_wait_notify_locked(tracee);
     if (tracee->ptrace_signal_stopped && !tracee->ptrace_exit_pending)
         tracee->ptrace_signal_ready = true;
     tracee->ptrace_signal_stopped = false;
@@ -831,8 +841,8 @@ void sched_ptrace_unlink_locked(struct task *tracee)
         tracee->child_event = TASK_CHILD_EVENT_NONE;
         tracee->stop_signal = 0;
         tracee->wake_tick = 0;
-        tracee->state = tracee->vfork_child || tracee->ptrace_exit_pending
-            ? TASK_BLOCKED : TASK_READY;
+        sched_task_set_state_locked(tracee, tracee->vfork_child || tracee->ptrace_exit_pending
+            ? TASK_BLOCKED : TASK_READY);
         sched_request_reschedule_for_wake(tracee);
     }
     if (tracee->state == TASK_EXITED && (tracee->flags & TASK_FLAG_RESOURCES_RELEASED))
@@ -859,7 +869,7 @@ static void sched_ptrace_tracer_exit_locked(uint32_t tracer_pid)
             tracee->child_event = TASK_CHILD_EVENT_NONE;
             tracee->stop_signal = 0;
             tracee->wake_tick = 0;
-            tracee->state = TASK_READY;
+            sched_task_set_state_locked(tracee, TASK_READY);
         }
         sched_request_reschedule_all_online();
     }
@@ -899,7 +909,7 @@ static void sched_exit_finish(uint32_t pid, uint64_t code)
                 exit_code = code;
                 task_copy_identity_text(exit_name, sizeof(exit_name), tasks[i]->name);
             }
-            tasks[i]->state = TASK_EXITED;
+            sched_task_set_state_locked(exiting, TASK_EXITED);
             tasks[i]->ptrace_exit_pending = false;
             tasks[i]->ptrace_signal_ready = false;
             tasks[i]->exit_code = code;
@@ -987,6 +997,7 @@ void sched_exit(uint32_t pid, uint64_t code)
         task->child_event = TASK_CHILD_EVENT_NONE;
         task->stop_signal = 0;
         task->wake_tick = 0;
+        task->child_waiting = false;
         task->state = TASK_BLOCKED;
     }
     sched_request_reschedule_all_online();

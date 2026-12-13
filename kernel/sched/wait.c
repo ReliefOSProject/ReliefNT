@@ -23,6 +23,7 @@ void sched_block_current(void)
         return;
     }
     task->wake_tick = 0;
+    task->child_waiting = false;
     task->state = TASK_BLOCKED;
     kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
 }
@@ -40,7 +41,7 @@ bool sched_try_wake_interruptible(struct task *task)
     kernel_spin_lock_irqsave(&scheduler_lock, &flags);
     if (task && task->state == TASK_BLOCKED && !task->vfork_child) {
         task->wake_tick = 0;
-        task->state = TASK_READY;
+        sched_task_set_state_locked(task, TASK_READY);
         sched_request_reschedule_for_wake(task);
         woke = true;
     }
@@ -64,7 +65,7 @@ void sched_wake_fatal(struct task *task)
     if (task && !task->vfork_child && !task->ptrace_stopped &&
         (task->state == TASK_BLOCKED || task->state == TASK_STOPPED)) {
         task->wake_tick = 0;
-        task->state = TASK_READY;
+        sched_task_set_state_locked(task, TASK_READY);
         sched_request_reschedule_all_online();
     }
     kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
@@ -90,7 +91,7 @@ void sched_mark_ready(uint32_t pid)
     /* A wakeup may race the owner's syscall epilogue. Publish readiness,
      * but never release another CPU's still-live frame/CR3 reservation. */
     task->wake_tick = 0;
-    task->state = TASK_READY;
+    sched_task_set_state_locked(task, TASK_READY);
     /* A newly runnable task must be considered for scheduling on the next
      * return-to-user boundary; the syscall fast-path skips the scheduler round
      * only while this is clear (plus the per-tick re-evaluation below). */
@@ -113,12 +114,62 @@ void sched_sleep_current_until(uint64_t wake_tick)
         return;
     }
     task->wake_tick = wake_tick;
+    task->child_waiting = false;
     sched_deadline_include(&scheduler_next_wake_tick, wake_tick);
     /* Keep the CPU reservation until the interrupt frame is captured by
      * userland_schedule_from_frame().  Clearing it here would make that
      * capture look like a second CPU owns the task. */
     task->state = TASK_BLOCKED;
     kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+}
+
+/** @brief Ready threads parked on child events in either affected group.
+ * @param parent Natural parent's TGID, zero if none.
+ * @param tracer Tracer's TGID, zero if none. Caller holds scheduler_lock.
+ * The waiter rechecks its own PID, pgrp and event selectors on resumption.
+ */
+static void sched_wake_child_groups_locked(uint32_t parent, uint32_t tracer)
+{
+    if (!parent && !tracer) return;
+    for (uint32_t i = 0; i < task_count; ++i) {
+        struct task *task = tasks[i];
+        if (!task->child_waiting || task->state != TASK_BLOCKED || task->vfork_child)
+            continue;
+        uint32_t tgid = sched_task_tgid(task);
+        if (tgid != parent && tgid != tracer) continue;
+        task->wake_tick = 0;
+        sched_task_set_state_locked(task, TASK_READY);
+        sched_request_reschedule_for_wake(task);
+    }
+}
+
+/** @copydoc sched_wake_child_waiters_locked */
+void sched_wake_child_waiters_locked(uint32_t tgid)
+{
+    sched_wake_child_groups_locked(tgid, 0);
+}
+
+/** @copydoc sched_child_wait_notify_locked */
+void sched_child_wait_notify_locked(const struct task *child)
+{
+    uint32_t parent = child->pid == sched_task_tgid(child) ? child->parent_pid : 0;
+    const struct task *tracer = child->ptrace_tracer_pid ? sched_find(child->ptrace_tracer_pid) : NULL;
+    sched_wake_child_groups_locked(parent, tracer ? sched_task_tgid(tracer) : 0);
+}
+
+/** @brief Arm a wait after checking the child table under scheduler_lock.
+ * @param waiter Current running task; its CPU reservation survives the park.
+ * Signal and child wakes both serialize readiness under scheduler_lock.
+ */
+static void sched_park_child_wait_locked(struct task *waiter)
+{
+    waiter->wake_tick = 0;
+    waiter->child_waiting = true;
+    __atomic_store_n(&waiter->state, TASK_BLOCKED, __ATOMIC_SEQ_CST);
+    uint64_t pending = __atomic_load_n(&waiter->pending_signals, __ATOMIC_SEQ_CST) |
+        __atomic_load_n(sched_task_process_pending(waiter), __ATOMIC_SEQ_CST);
+    if (pending & ~waiter->blocked_signals)
+        sched_task_set_state_locked(waiter, TASK_READY);
 }
 
 /** @brief Format a child event as native SIGCHLD siginfo without user access.
@@ -183,12 +234,13 @@ static void sched_wait_usage(struct linux_rusage *out, const struct task *task)
  * @param waiter_pid Waiting task identifier.
  * @param wanted_pid Child or process-group selector using waitpid semantics.
  * @param identity Optional retained PID object that overrides the numeric selector.
- * @param options Wait-event selection and WNOWAIT flags.
+ * @param options Native wait-event flags and optional SCHED_WAIT_BLOCK.
  * @param status Optional output wait status.
  * @param info Optional output child siginfo.
  * @param usage Optional output resource usage, written only for a child event.
  * @return Child PID on an observed event, zero without a matching child,
- * -2 for an absent waiter, or -RELIEFOS_EAGAIN while a matching child is pending.
+ * -2 for an absent waiter, -RELIEFOS_EAGAIN for a probe or pending teardown,
+ * or KERNEL_SYSCALL_BLOCKED after arranging an interruptible event recheck.
  * The caller must not hold scheduler_lock; resource teardown and diagnostics
  * execute outside it. WNOWAIT observes without consuming or logging a reap.
  * Consuming a zombie releases its cgroup charge and invalidates its retained
@@ -258,11 +310,11 @@ static int64_t sched_wait_child(uint32_t waiter_pid, int32_t wanted_pid,
             ((task->parent_exit_signal != 17) != ((options & LINUX_WCLONE) != 0))) continue;
         bool group_pending = leader && task->state == TASK_EXITED &&
             thread_group_pending(sched_task_tgid(task), task);
-        if (task->state == TASK_EXITED && !(options & 4u) &&
+        if (task->state == TASK_EXITED && !(options & LINUX_WEXITED) &&
             !group_pending) continue;
         found_child = 1;
         if (task->ptrace_tracer_pid && !traced_child) continue;
-        if ((options & 4u) && task->state == TASK_EXITED && task->running_cpu == SCHED_CPU_NONE &&
+        if ((options & LINUX_WEXITED) && task->state == TASK_EXITED && task->running_cpu == SCHED_CPU_NONE &&
             !group_pending &&
             !(task->flags & TASK_FLAG_REAP_IN_PROGRESS)) {
             reap_task = task;
@@ -283,7 +335,7 @@ static int64_t sched_wait_child(uint32_t waiter_pid, int32_t wanted_pid,
             break;
         }
         if (task->child_event == TASK_CHILD_EVENT_STOPPED &&
-            ((options & 2U) || traced_child) && task->running_cpu == SCHED_CPU_NONE) {
+            ((options & LINUX_WSTOPPED) || traced_child) && task->running_cpu == SCHED_CPU_NONE) {
             uint32_t signal = task->stop_signal & 0xffU;
             if (task->ptrace_stop_syscall &&
                 (task->ptrace_options & LINUX_PTRACE_O_TRACESYSGOOD)) signal |= 0x80u;
@@ -298,7 +350,7 @@ static int64_t sched_wait_child(uint32_t waiter_pid, int32_t wanted_pid,
             kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
             return pid_namespace_task_nr(task, waiter->pid_ns);
         }
-        if (task->child_event == TASK_CHILD_EVENT_CONTINUED && (options & 8U)) {
+        if (task->child_event == TASK_CHILD_EVENT_CONTINUED && (options & LINUX_WCONTINUED)) {
             sched_wait_info(info, task, 0xffff, waiter->pid_ns);
             sched_wait_usage(usage, task);
             if (status) {
@@ -335,6 +387,9 @@ static int64_t sched_wait_child(uint32_t waiter_pid, int32_t wanted_pid,
                 return visible_pid;
             }
             uint32_t waited_pid = pid_namespace_task_nr(reap_task, waiter->pid_ns);
+            /* Other waiters must notice eligibility changes even if this
+             * caller raced ahead and consumed the only matching child. */
+            sched_child_wait_notify_locked(reap_task);
             reap_task->ptrace_tracer_pid = 0;
             if (reap_external_tracer) {
                 reap_task->flags &= ~TASK_FLAG_REAP_IN_PROGRESS;
@@ -391,35 +446,24 @@ static int64_t sched_wait_child(uint32_t waiter_pid, int32_t wanted_pid,
         }
         return reap_pid;
     }
-    /* The syscall trap retries EAGAIN after parking the caller.  This is
-     * distinct from ECHILD, which means no matching child exists at all. */
+    /* No child can change state between this scan and the park. A selected
+     * zombie still doing teardown takes the separate EAGAIN path above. */
+    bool park = found_child && (options & SCHED_WAIT_BLOCK) &&
+        !(options & LINUX_WNOHANG) && waiter == sched_current_task() &&
+        waiter->state == TASK_RUNNING;
+    if (park) sched_park_child_wait_locked(waiter);
     kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
-    return found_child ? -RELIEFOS_EAGAIN : 0;
+    return park ? KERNEL_SYSCALL_BLOCKED : found_child ? -RELIEFOS_EAGAIN : 0;
 }
 
-/** @brief Observe or reap a child selected by native waitpid numeric rules.
- * @param waiter_pid Calling task ID.
- * @param wanted_pid Child PID or waitpid process-group selector.
- * @param options Wait-event flags; WNOWAIT observes without consuming.
- * @param status Optional kernel output for encoded wait status.
- * @param info Optional kernel output for child-event siginfo.
- * @return Child PID, zero without an eligible child, -2 for an absent waiter,
- * or -RELIEFOS_EAGAIN while a matching child has no selected event.
- * Caller holds execution ownership without scheduler_lock. Teardown and reap
- * diagnostics occur outside that lock; no task references escape.
- */
+/** @copydoc sched_wait_reap */
 int64_t sched_wait_reap(uint32_t waiter_pid, int32_t wanted_pid,
                         uint32_t options, int *status, struct linux_siginfo *info)
 {
     return sched_wait_child(waiter_pid, wanted_pid, NULL, options, status, info, NULL);
 }
 
-/** @brief Observe or consume a child event without resolving a numeric PID.
- * @param waiter_pid Calling task ID. @param identity Borrowed PID object.
- * @param options Linux wait-event flags. @param info Optional kernel siginfo output.
- * @param usage Optional kernel resource usage output, written only for an event.
- * @return Child PID, zero when no eligible child exists, or negative errno.
- */
+/** @copydoc sched_wait_identity */
 int64_t sched_wait_identity(uint32_t waiter_pid, const struct task_identity *identity,
                             uint32_t options, struct linux_siginfo *info,
                             struct linux_rusage *usage)

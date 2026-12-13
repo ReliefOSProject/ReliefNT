@@ -13,8 +13,14 @@
  * inspected lock-free by the owning CPU. A ticket lock makes the global
  * kernel-service transaction FIFO: a new scheduler pass cannot repeatedly
  * steal it from a pending exec or page-in on another CPU. */
-static uint32_t execution_next_ticket;
-static uint32_t execution_serving_ticket;
+/* An arriving writer must not invalidate the line on which queued writers
+ * wait. Isolate each counter from arrivals, readers and per-CPU bookkeeping. */
+struct execution_ticket_counter {
+    uint32_t value;
+} __attribute__((aligned(64)));
+
+static struct execution_ticket_counter execution_next_ticket;
+static struct execution_ticket_counter execution_serving_ticket;
 static uint32_t execution_owner = UINT32_MAX;
 static uint32_t execution_readers;
 static uint32_t execution_depth[SMP_MAX_CPUS];
@@ -157,8 +163,8 @@ void kernel_execution_lock_irqsave(uint64_t *flags)
     lock_profile_begin(&sample, raw_cpu, scope);
     bool contended = false;
 #endif
-    uint32_t ticket = __atomic_fetch_add(&execution_next_ticket, 1, __ATOMIC_SEQ_CST);
-    while (__atomic_load_n(&execution_serving_ticket, __ATOMIC_SEQ_CST) != ticket ||
+    uint32_t ticket = __atomic_fetch_add(&execution_next_ticket.value, 1, __ATOMIC_SEQ_CST);
+    while (__atomic_load_n(&execution_serving_ticket.value, __ATOMIC_SEQ_CST) != ticket ||
            __atomic_load_n(&execution_readers, __ATOMIC_SEQ_CST) != 0) {
         /* IRQs are masked here. A membarrier owner must still be able to
          * rendezvous with CPUs waiting for this lock. */
@@ -209,7 +215,7 @@ void kernel_execution_unlock_irqrestore(uint64_t flags)
         execution_depth[cpu] = 0;
         execution_outer_flags[cpu] = 0;
         __atomic_store_n(&execution_owner, UINT32_MAX, __ATOMIC_RELAXED);
-        __atomic_fetch_add(&execution_serving_ticket, 1, __ATOMIC_SEQ_CST);
+        __atomic_fetch_add(&execution_serving_ticket.value, 1, __ATOMIC_SEQ_CST);
         kernel_irq_restore(outer_flags);
         return;
     }
@@ -275,7 +281,7 @@ int kernel_execution_suspend_irqrestore(struct kernel_execution_suspend_token *t
     execution_depth[cpu] = 0;
     execution_outer_flags[cpu] = 0;
     __atomic_store_n(&execution_owner, UINT32_MAX, __ATOMIC_RELAXED);
-    __atomic_fetch_add(&execution_serving_ticket, 1, __ATOMIC_SEQ_CST);
+    __atomic_fetch_add(&execution_serving_ticket.value, 1, __ATOMIC_SEQ_CST);
 
     /* Enable task-phase timer/MSI progress only after ownership is fully released. */
     kernel_irq_restore(token->wait_irq_flags);
@@ -341,14 +347,14 @@ bool kernel_execution_try_read_lock_irqsave(uint64_t *flags)
     struct lock_profile_sample sample = {0};
     if (lock_profile_enabled()) lock_profile_begin(&sample, smp_current_cpu(), scope);
 #endif
-    if (__atomic_load_n(&execution_next_ticket, __ATOMIC_SEQ_CST) !=
-        __atomic_load_n(&execution_serving_ticket, __ATOMIC_SEQ_CST)) {
+    if (__atomic_load_n(&execution_next_ticket.value, __ATOMIC_SEQ_CST) !=
+        __atomic_load_n(&execution_serving_ticket.value, __ATOMIC_SEQ_CST)) {
         kernel_irq_restore(saved);
         return false;
     }
     __atomic_fetch_add(&execution_readers, 1, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&execution_next_ticket, __ATOMIC_SEQ_CST) !=
-        __atomic_load_n(&execution_serving_ticket, __ATOMIC_SEQ_CST)) {
+    if (__atomic_load_n(&execution_next_ticket.value, __ATOMIC_SEQ_CST) !=
+        __atomic_load_n(&execution_serving_ticket.value, __ATOMIC_SEQ_CST)) {
         __atomic_fetch_sub(&execution_readers, 1, __ATOMIC_SEQ_CST);
         kernel_irq_restore(saved);
         return false;

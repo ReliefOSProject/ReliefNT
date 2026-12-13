@@ -1,4 +1,4 @@
-/* ext4 metadata checksums: table-driven CRC32C/CRC16 primitives plus the
+/* ext4 metadata checksums: CRC32C/CRC16 primitives plus the
  * superblock, group-descriptor and inode checksum algorithms of
  * linux/fs/ext4/{super.c,inode.c} and linux/lib/crc/crc16.c (Linux v7.3-rc5
  * reference tree).  Host-testable pure functions: no kernel services, no
@@ -14,6 +14,12 @@
  *   -RELIEFOS_EINVAL  NULL pointer or out-of-range length/size argument
  */
 #include "../../block/core/storage_internal.h"
+#include <reliefnt/arch.h>
+
+#if defined(__x86_64__) && __STDC_HOSTED__
+/* Hosted filesystem fixtures have no architecture services by default. */
+extern bool arch_cpu_has_crc32c(void) __attribute__((weak));
+#endif
 
 /* On-disk offsets (linux/fs/ext4/ext4.h:1369/402/231). */
 #define CS_SB_FEATURE_RO_COMPAT 0x64
@@ -164,6 +170,13 @@ static void csum_put_le32(uint8_t *p, uint32_t value)
     p[3] = (uint8_t)(value >> 24);
 }
 
+/** @brief Extend an ext4/JBD2 Castagnoli checksum without a final complement.
+ * @param seed Previous checksum or initial seed. @param data Borrowed bytes.
+ * @param len Exact accessible bytes. @return Updated checksum; empty input
+ * keeps the seed, and nonempty NULL input returns zero. The x86 instruction
+ * uses general registers only. No scheduling, so CPU feature selection stays
+ * valid until the last word. Unaligned input and byte tails are supported.
+ */
 uint32_t storage_ext4_crc32c(uint32_t seed, const uint8_t *data, uint32_t len)
 {
     uint32_t crc = seed;
@@ -172,6 +185,23 @@ uint32_t storage_ext4_crc32c(uint32_t seed, const uint8_t *data, uint32_t len)
         return seed;
     if (data == NULL)
         return 0;
+#if defined(__x86_64__)
+    if (len >= sizeof(uint64_t) &&
+#if __STDC_HOSTED__
+        arch_cpu_has_crc32c &&
+#endif
+        arch_cpu_has_crc32c()) {
+        uint64_t accumulator = crc;
+        do {
+            uint64_t word;
+            __builtin_memcpy(&word, data, sizeof(word));
+            __asm__("crc32q %1, %0" : "+r"(accumulator) : "rm"(word));
+            data += sizeof(word);
+            len -= sizeof(word);
+        } while (len >= sizeof(uint64_t));
+        crc = (uint32_t)accumulator;
+    }
+#endif
     while (len-- > 0)
         crc = (crc >> 8) ^ crc32c_table[(crc ^ *data++) & 0xffu];
     return crc;

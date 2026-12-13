@@ -64,7 +64,7 @@ static uint8_t ext4_read_dma[EXT4_READAHEAD_BLOCKS * EXT4_MAX_BLOCK_SIZE]
     __attribute__((aligned(4096)));
 /* CPU-only speculative bytes share the storage execution owner's lifetime.
  * Keep this separate from ext4_read_dma, whose contents change between runs. */
-static uint8_t ext4_read_window[16384];
+static uint8_t ext4_read_window[EXT4_READAHEAD_BLOCKS * EXT4_MAX_BLOCK_SIZE];
 
 /* Translates a filesystem block to partition sectors, refusing anything
  * outside the volume's geometry or partition range before touching the
@@ -400,6 +400,11 @@ int storage_ext4_cache_read_window(struct storage_volume *v, uint64_t first,
     if (window > count && !storage_async_can_yield() && ext4_cache_ensure(table) &&
         table->capacity >= window && !ext4_cache_lookup(table, v, first) &&
         !storage_ext4_journal_owns(v, first)) {
+        /* Keep random misses small. A preceding resident block suggests
+         * sequential access, so allow the full validated extent window. */
+        uint32_t initial = 16384u / v->ext4.block_size;
+        if (window > initial && (!first || !ext4_cache_lookup(table, v, first - 1)))
+            window = count > initial ? count : initial;
         int ret = storage_ext4_cache_read_blocks(v, first, window, ext4_read_window);
         if (!ret) {
             storage_memcpy(out, ext4_read_window, (size_t)count * v->ext4.block_size);

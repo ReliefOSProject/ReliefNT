@@ -1540,13 +1540,16 @@ int stat_for_fd(int fd, struct task *task, struct reliefos_stat *st);
 /**
  * @brief Park the caller until readiness, the one-tick backstop, or timeout.
  *
- * Pollable sources publish a generation change and wake this shared queue.
+ * @param source_mask Union of potential sources, UINT32_MAX to wait on any
+ * publication, or zero to wait only for the caller's deadline.
+ * @param periodic Retain a one-tick check for providers without complete
+ * wake coverage. Other waits use the original absolute deadline.
  * The generation comparison is atomic with queue registration, closing the
  * check-to-sleep race. The tick deadline remains a conservative backstop for
  * readiness sources that do not publish notifications.
  */
 int64_t syscall_poll_park(struct task *task, int64_t timeout_ms,
-                                 uint64_t generation, bool can_wait_for_readiness);
+                          uint64_t generation, uint32_t source_mask, bool periodic);
 
 /**
  * @brief Poll descriptors using their bound terminal or device readiness.

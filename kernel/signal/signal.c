@@ -211,11 +211,8 @@ int kernel_signal_queue_task_info(struct task *task, int signal_number,
 
     int result = kernel_signal_enqueue(task, false, signal_number, info);
     if (result < 0) return result;
-    if (task->signalfd_waiting && task->state == TASK_BLOCKED && !sched_vfork_waiting(task)) {
-        task->wake_tick = 0;
-        task->state = TASK_READY;
-        sched_notify_runnable();
-    }
+    if (task->signalfd_waiting && task->state == TASK_BLOCKED)
+        sched_wake_interruptible(task);
     if (signal_number != 9 && signal_number != 19 &&
         (task->blocked_signals & bit) && !(task->sigwait_mask & bit)) {
         return 0;
@@ -230,12 +227,7 @@ int kernel_signal_queue_task_info(struct task *task, int signal_number,
          * non-fatal signal stays pending while the parent waits for the
          * child's exec/exit.  The completion path wakes the parent; the
          * normal return-to-user path then delivers the handler. */
-        if (task->state == TASK_BLOCKED) {
-            if (sched_vfork_waiting(task)) return 0;
-            task->wake_tick = 0;
-            task->state = TASK_READY;
-            sched_notify_runnable();
-        }
+        if (task->state == TASK_BLOCKED) sched_wake_interruptible(task);
         return 0;
     }
 

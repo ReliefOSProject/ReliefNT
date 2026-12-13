@@ -127,7 +127,10 @@ ext2、ext3 和 ext4 支持 ``system.posix_acl_access`` 与
 用户空间中有效的 ``CAP_SYS_ADMIN``，没有该能力时返回 ``EPERM``。
 
 新旧挂载树共享文件内容。root 和 cwd 保留原目录身份，既有打开文件不会被重新
-绑定。新图由创建者的当前用户空间拥有。相同 owner 的快照保留共享传播；
+绑定。显式目录 FD 可以解析相对路径，即使它仍属于另一个挂载命名空间。解析
+沿 FD 的原挂载附件，并在其存活时沿原图跟随子挂载；仍检查目录搜索权限和
+``openat2()`` 的解析限制。未指定 ``RESOLVE_IN_ROOT`` 时，绝对路径不使用
+目录 FD。新图由创建者的当前用户空间拥有。相同 owner 的快照保留共享传播；
 跨 owner 时 shared 转为 slave，只接收原上游事件，并锁定继承的覆盖关系和
 只读、nosuid、nodev、noexec、atime 限制。可用 ``MS_REC | MS_PRIVATE``
 使子树停止传播。

@@ -166,6 +166,13 @@ bool task_in_group(const struct task *task, uint32_t gid, bool real)
  * @param node Borrowed inode. @return Zero.
  */
 int page_cache_has_inode(const struct storage_node *node) { (void)node; return 0; }
+/** @brief Disable speculative reads in the fixture without a page cache. */
+uint32_t page_cache_read_window(const struct storage_node *node, uint64_t offset, uint64_t *start)
+{ (void)node; (void)offset; (void)start; return 0; }
+/** @brief No window can be published in the cache-free fixture. */
+void page_cache_store_neighbors(const struct storage_node *node, uint64_t start,
+                                const void *data, uint32_t length, uint64_t offset)
+{ (void)node; (void)start; (void)data; (void)length; (void)offset; abort(); }
 uint32_t page_cache_read_prefix(const struct storage_node *node, uint64_t offset,
                                void *bytes, uint32_t length, uint32_t *miss)
 { (void)node; (void)offset; (void)bytes; *miss = length; return 0; }
@@ -399,6 +406,7 @@ int main(int argc, char **argv)
         test_memory_release(&g_volumes[i]);
     }
     puts("PASS storage mkdir: mounted roots, nested mounts, existing objects and target volume isolation");
+    return 0;
 }
 
 /* This filesystem fixture keeps the real sound namespace parsers, with

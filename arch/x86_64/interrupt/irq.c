@@ -189,6 +189,7 @@ void irq_init(void)
  * @param frame Borrowed interrupt frame, nullable for an invalid vector.
  * @return Next scheduled task, or NULL. IRQ context; MSI callback finishes
  * W1C acknowledgement before EOI; no registry lock is held across callbacks.
+ * A late reschedule IPI may resume its original user frame unchanged.
  */
 struct task *irq_dispatch(struct trap_frame *frame)
 {
@@ -299,8 +300,15 @@ struct task *irq_dispatch(struct trap_frame *frame)
          * thread may switch its private CPL0 stack here; syscall/idle/IRQ
          * stacks keep the original return path. No pressure reclaim here. */
         apic_eoi();
-        if(from_user)return userland_schedule_from_frame(frame);
-        (void)kthread_preempt(frame);return NULL;
+        if (from_user) {
+            /* A syscall or timer may already have consumed the request.
+             * A bound context can arrive after that pass's service check
+             * and before selection clears the flag; check its queue too. */
+            if (!sched_current_cpu_needs_resched() && !kthread_runnable()) return NULL;
+            return userland_schedule_from_frame(frame);
+        }
+        (void)kthread_preempt(frame);
+        return NULL;
     } else if (vector == SMP_MEMBARRIER_VECTOR) {
         smp_membarrier_poll();
         apic_eoi();

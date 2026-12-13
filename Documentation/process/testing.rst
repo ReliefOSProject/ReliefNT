@@ -20,6 +20,10 @@ ABI 变化必须明确审查，不通过重生成历史 golden 消除差异。
 描述符生命周期、退出与回收事件、信号权限以及 ``waitid(P_PIDFD)``；
 跨 UID 权限用例只在有 root 权限的测试环境中执行。
 
+``tools/test_task8_frontdoors.py --fixture fix1-wait-frame --fixture fix1-wait-swap``
+覆盖子进程等待、真实退出和停止状态的唤醒、无关的磁盘完成不会提前唤醒、
+阻塞和非阻塞 pidfd、``WNOWAIT``、多线程等待与延迟结果写回。
+
 测试归属
 ========
 
@@ -106,7 +110,9 @@ POSIX I/O 检查。宿主 Linux 参考运行与 ReliefNT 来宾执行分别记�
 sanitizer 错误的零退出状态计为通过；PCM 回归覆盖尚无 DMA 缓冲区时的 DROP。
 
 ``sched_wakeup`` 套件覆盖生产调度唤醒与 SMP IPI 的逻辑 CPU/APIC 映射、启动
-交接、合并通知、本地 IRQ 状态、离线/单核及停止/vfork 任务边界。输入 IRQ
+交接、合并通知、本地 IRQ 状态、离线/单核及停止/vfork 任务边界。原 CPU
+繁忙时，测试检查调度器优先通知符合亲和性限制的空闲 CPU，并在无空闲 CPU
+时保留广播路径。PID 查找测试覆盖表槽复用、索引冲突及表长度缩小。输入 IRQ
 夹具另检查重新调度向量不会被当成 timer 或 PIC 中断。I/O 预算测试在旧
 uptime 停止增长时检查续传、偏移与完整结果；vDSO/timekeeper 测试区分内部
 CPU 本地工作计数与用户可见时钟。framebuffer 的 guard-page 夹具检查精确
@@ -115,7 +121,10 @@ CPU 本地工作计数与用户可见时钟。framebuffer 的 guard-page 夹具�
 同一调度套件检查 IRQ 延迟时的公平时间计费、ACPI PM 回绕及源切换；APIC
 夹具检查 100/250/1000 Hz 的计数与失败回退。``private_fault_transactions``
 使用真实缺页分发、页表和返回谓词，检查无抢占请求时的私有页直接恢复，
-以及远端通知、信号、停止、亲和性和失效帧仍进入调度路径。
+以及远端通知、信号、停止、亲和性和失效帧仍进入调度路径。实际页入成功后
+检查数据和执行锁所有权，并确认有待处理的抢占请求时仍进入调度器。文件页测试检查
+双向映射、只读数据页的 NX 权限、部分段尾隔离及缓存引用回收。邻页预读失败、脏页保护
+与异步路径隔离由 ``cache_ext_partial`` 的内存磁盘测试覆盖。
 
 ``process_priority`` 使用真实 syscall 分发验证 PRIO_PROCESS 的同属主父进程
 降优先级、跨属主拒绝、CAP_SYS_NICE、升优先级拒绝、数值钳制、ESRCH 和

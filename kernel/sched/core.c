@@ -110,12 +110,41 @@ void sched_request_reschedule_for_wake(const struct task *task)
         }
         return;
     }
+    /* Let an eligible idle CPU pick or steal an unreserved user task before
+     * asking every busy sibling to run another scheduler round. */
+    if (task->kind == TASK_KIND_USER && owner == SCHED_CPU_NONE) {
+        uint32_t count = smp_cpu_count();
+        uint32_t current = scheduler_cpu_index();
+        for (cpu = 0; cpu < count && cpu < SMP_MAX_CPUS; ++cpu) {
+            if (current_task[cpu] || !smp_cpu_online(cpu) || !task_cpu_allowed(task, cpu) ||
+                __atomic_load_n(&sched_resched_pending[cpu], __ATOMIC_ACQUIRE)) continue;
+            sched_kick_cpu(cpu, current);
+            return;
+        }
+        /* A queued wake keeps its fair CPU and lag. Only that queue can
+         * run it without first becoming idle and stealing it. */
+        cpu = task->fair.cpu;
+        if (task->fair.queued && cpu < count && cpu < SMP_MAX_CPUS &&
+            smp_cpu_online(cpu) && task_cpu_allowed(task, cpu)) {
+            sched_kick_cpu(cpu, current);
+            return;
+        }
+    }
     sched_request_reschedule_all_online();
 }
 
 void sched_notify_runnable(void)
 {
     sched_request_reschedule_all_online();
+}
+
+/** @copydoc sched_notify_cpu_runnable */
+void sched_notify_cpu_runnable(uint32_t cpu)
+{
+    uint32_t current = scheduler_cpu_index();
+    if (cpu < SMP_MAX_CPUS && cpu < smp_cpu_count() &&
+        (cpu == current || smp_cpu_online(cpu)))
+        sched_kick_cpu(cpu, current);
 }
 
 bool sched_current_cpu_needs_resched(void)
@@ -163,6 +192,7 @@ void sched_init(void)
 {
     kernel_spin_init(&scheduler_lock);
     tasks = NULL;
+    fair_candidates = NULL;
     task_count = 0;
     task_capacity = 0;
     next_pid = 1;
@@ -265,10 +295,11 @@ void sched_set_running(uint32_t pid)
     current_task[cpu] = selected;
     for (uint32_t i = 0; i < task_count; ++i) {
         if (tasks[i] == selected) {
-            tasks[i]->state = TASK_RUNNING;
+            sched_task_set_state_locked(selected, TASK_RUNNING);
             tasks[i]->running_cpu = cpu;
             tasks[i]->last_cpu = cpu;
         } else if (tasks[i]->state == TASK_RUNNING && tasks[i]->running_cpu == cpu) {
+            /* Already in the fair candidate bitmap while RUNNING. */
             tasks[i]->state = TASK_READY;
             tasks[i]->running_cpu = SCHED_CPU_NONE;
             made_ready = true;
@@ -313,7 +344,7 @@ void sched_on_tick(void)
                 continue;
             }
             task->wake_tick = 0;
-            task->state = TASK_READY;
+            sched_task_set_state_locked(task, TASK_READY);
             sched_request_reschedule_for_wake(task);
             /* A blocked task may still be reserved by the CPU that is
              * finishing its syscall. Preserve that reservation until the
@@ -473,7 +504,8 @@ bool sched_capture_current_user_frame(const struct trap_frame *frame)
         current->state = TASK_READY;
     }
     /* Saving registers does not retire CR3 or the caller's task pointer.
-     * Keep ownership until selection switches to the kernel page tables. */
+     * Keep ownership until selection flushes the old root or hands its
+     * lifetime to another reserved task sharing that same MM. */
     kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
     return true;
 }
@@ -548,7 +580,7 @@ void sched_quiesce_exited_current(void)
 }
 
 /**
- * @brief Retire the old CR3 and select this CPU's earliest eligible deadline.
+ * @brief Select this CPU's earliest eligible deadline and retire the old task.
  * Caller holds the execution transaction with interrupts disabled and has
  * saved the live frame. scheduler_lock serializes ownership publication.
  * @return Reserved user task, or NULL after retiring into the kernel CR3.
@@ -567,20 +599,21 @@ struct task *sched_select_next_user(void)
     if (best != old)
         ++proc_switches;
     cpu_accounting[cpu].kernel_mode = true;
+    bool retire = old && old->running_cpu == cpu && old != best;
     if (!best || best != old) {
-        /* The execution transaction pins task metadata around this handoff.
-         * Switch CR3 before publishing the old task to remote CPUs/reapers,
-         * including the no-runnable-task path that enters the idle loop. */
-        paging_load_cr3(paging_kernel_cr3());
-        bool retire = old && old->running_cpu == cpu;
+        /* The execution transaction and scheduler_lock pin best through the
+         * reservation handoff. A sibling holding the exact same MM keeps that
+         * root alive after old is published. Different MMs and idle must
+         * discard the old root before another CPU can retire its owner. */
+        if (!(retire && best && old->shared_mm && best->shared_mm == old->shared_mm))
+            paging_load_cr3(paging_kernel_cr3());
         if (cgroup2_task_cpu_switch) cgroup2_task_cpu_switch(retire ? old : NULL, best);
         if (retire) old->running_cpu = SCHED_CPU_NONE;
         current_pid[cpu] = 0;
         current_task[cpu] = NULL;
     }
-    /* Same-task continuation skips the retirement above entirely: nothing is
-     * published for reapers to act on, and the return stub reloads the task
-     * CR3 (still the required full refresh) either way. */
+    /* The architecture return stub still checks the root and the mapping
+     * change sequence, including across a same-MM handoff or continuation. */
     if (best) {
         best->state = TASK_RUNNING;
         best->running_cpu = cpu;
@@ -595,6 +628,10 @@ struct task *sched_select_next_user(void)
         apic_timer_advance(refill > now ? refill - now : 1);
     }
     __atomic_store_n(&sched_resched_pending[cpu], 0, __ATOMIC_RELEASE);
+    /* A job-control or trace stop is not reportable while its live user
+     * frame is still reserved. Only publish the wake after retirement. */
+    if (retire && old->state == TASK_STOPPED && old->child_event == TASK_CHILD_EVENT_STOPPED)
+        sched_child_wait_notify_locked(old);
     kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
     if (cgroup2_kick) cgroup2_kick();
     return best;

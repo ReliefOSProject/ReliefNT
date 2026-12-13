@@ -412,6 +412,54 @@ static struct task *new_task(void)
 }
 static void destroy_task(struct task *task)
 { address_space_destroy(sched_task_as(task)); free(task); }
+#ifdef RELIEFNT_TEST_VMA_LOOKUP_COUNTS
+static _Thread_local unsigned vma_slot_probes;
+struct task_vma *__real_sched_task_vma_at(struct task *task, uint32_t index);
+
+/** @brief Count probes while using the actual inline and allocated slots.
+ * @param task Borrowed MM owner. @param index Stable slot index.
+ * @return Result from the real metadata table.
+ */
+struct task_vma *__wrap_sched_task_vma_at(struct task *task, uint32_t index)
+{
+    ++vma_slot_probes;
+    return __real_sched_task_vma_at(task, index);
+}
+
+/** @brief Verify alternating hits avoid a scan and revalidate after reuse. */
+static void test_vma_lookup_hints(void)
+{
+    const uint64_t a = RELIEFNT_USER_BASE + 0x10000, b = a + 8192, c = b + 8192;
+    struct task *task = new_task();
+    uint32_t first = SCHED_TASK_VMA_MAX - 1, second = SCHED_TASK_VMA_MAX + 5;
+    struct task_vma *fixed = sched_task_vma_at(task, first);
+    struct task_vma *extra = sched_task_vma_at(task, second);
+    assert(fixed && extra);
+    *fixed = (struct task_vma){.used = 1, .start = a, .end = a + 4096};
+    *extra = (struct task_vma){.used = 1, .start = b, .end = b + 4096};
+    assert(task_vma_containing(task, a, a + 4096) == fixed);
+    assert(task_vma_containing(task, b, b + 4096) == extra);
+    vma_slot_probes = 0;
+    for (unsigned i = 0; i < 32; ++i) {
+        assert(task_vma_containing(task, a, a + 4096) == fixed);
+        assert(task_vma_containing(task, b, b + 4096) == extra);
+    }
+    printf("VMA hint locality: 64 lookups, %u slot probes\n", vma_slot_probes);
+    assert(vma_slot_probes <= 128);
+
+    /* Grow the metadata allocation, then reuse the cached extra slot. */
+    assert(sched_task_vma_at(task, second + 32));
+    extra = sched_task_vma_at(task, second);
+    assert(task_vma_containing(task, b, b + 4096) == extra);
+    *extra = (struct task_vma){.used = 1, .start = c, .end = c + 4096};
+    assert(!task_vma_containing(task, b, b + 4096));
+    assert(!task_vma_containing(task, c, c + 8192));
+    assert(task_vma_containing(task, c, c + 4096) == extra);
+    free(sched_task_mm(task)->vma_extra);
+    destroy_task(task);
+    assert(!live_pages);
+}
+#endif
 struct fault_work { struct task *task; uint64_t address, error, cs; uint32_t cpu; struct task *result; int owner; };
 static void *run_fault(void *opaque)
 {
@@ -584,16 +632,16 @@ static struct fault_work run_behind_writer(struct task *task, uint64_t va, uint6
     atomic_store(&notify_while_writer_held,notify);
     uint64_t old_phys=address_space_user_page_phys(sched_task_as(task),va);
     uint64_t flags; cpu=0; assert(kernel_execution_try_read_lock_irqsave(&flags));
-    uint32_t ticket_before=__atomic_load_n(&execution_next_ticket,__ATOMIC_SEQ_CST);
+    uint32_t ticket_before=__atomic_load_n(&execution_next_ticket.value,__ATOMIC_SEQ_CST);
     pthread_t writer, fault;
     assert(!pthread_create(&writer,NULL,blocking_writer,NULL));
     wait_until(&polls,1);
     struct fault_work work={task,va,error,0x23,2,NULL,0};
     assert(!pthread_create(&fault,NULL,run_fault,&work));
-    for (unsigned i=0; i<3000 && __atomic_load_n(&execution_next_ticket,__ATOMIC_SEQ_CST)<ticket_before+2; ++i) {
+    for (unsigned i=0; i<3000 && __atomic_load_n(&execution_next_ticket.value,__ATOMIC_SEQ_CST)<ticket_before+2; ++i) {
         struct timespec delay={.tv_nsec=1000000}; nanosleep(&delay,NULL);
     }
-    assert(__atomic_load_n(&execution_next_ticket,__ATOMIC_SEQ_CST)>=ticket_before+2);
+    assert(__atomic_load_n(&execution_next_ticket.value,__ATOMIC_SEQ_CST)>=ticket_before+2);
     kernel_execution_read_unlock_irqrestore(flags);
     wait_until(&writer_entered,1);
     assert(address_space_user_page_phys(sched_task_as(task),va)==old_phys);
@@ -687,6 +735,41 @@ static uint64_t warm_file(struct vfs_exec_source *source, struct storage_node no
     assert(!task_map_file_vma_page(task,&task->vmas[0],va));
     uint64_t page=address_space_unmap_user_page(sched_task_as(task),va); assert(page);
     kernel_execution_unlock_irqrestore(flags); destroy_task(task); return page;
+}
+
+/** @brief A completed file page-in retains the frame only if normal return allows it.
+ * @param reschedule Whether this CPU already has a pending reschedule request.
+ */
+static void test_file_page_return(bool reschedule)
+{
+    const uint64_t va = RELIEFNT_USER_BASE + 0x30000;
+    const uint32_t flags = TASK_VMA_FLAG_FILE | TASK_VMA_FLAG_LAZY |
+                           TASK_VMA_FLAG_PRIVATE | TASK_VMA_FLAG_SHARED_FILE;
+    struct storage_node node = {.type = RELIEFOS_FS_TYPE_FILE,
+        .flags = STORAGE_NODE_FLAG_EXT_FAMILY, .first_cluster = 71,
+        .volume_id = 3, .size = 4096};
+    memset(file_bytes, 0x35, sizeof(file_bytes));
+    struct vfs_exec_source *source = exec_fixture_open(&node);
+    page_cache_init();
+    struct task *task = file_task(source, node, va, 0, node.size, flags,
+                                  LINUX_PROT_READ | LINUX_PROT_EXEC);
+    struct fault_work work = {task, va, 20, 0x23, 0, NULL, 0};
+    assert(!sched_current_cpu_needs_resched());
+    if (reschedule) sched_request_reschedule_current();
+    run_fault(&work);
+    uint64_t phys = address_space_user_page_phys(sched_task_as(task), va);
+    assert(phys && *(const uint8_t *)(uintptr_t)phys == 0x35 && work.owner == 2);
+    assert(!atomic_load(&signals) && atomic_load(&provider_reads) == 1);
+    if (reschedule) {
+        assert(work.result == &next_task && atomic_load(&schedules) == 1);
+    } else {
+        assert(!work.result && !atomic_load(&schedules));
+        assert(task->frame.rax == 0x51a7 && task->frame.rip == RELIEFNT_USER_BASE + 0x1000);
+    }
+    destroy_task(task);
+    page_cache_invalidate_node(&node);
+    vfs_exec_source_put(source);
+    assert(!live_pages);
 }
 
 /** @brief Preserve shared-file data after mprotect first grants write access.
@@ -799,6 +882,49 @@ static void test_shared_partial_growth(void)
     task_unmap_pages(a,va,va+4096); task_unmap_pages(b,va,va+4096);
     destroy_task(a); destroy_task(b); vfs_exec_source_put(source);
 }
+/** @brief One resident file fault maps adjacent complete pages only.
+ * Exercise both directions, segment tail exclusion and an NX data mapping.
+ */
+static void test_file_neighbors(void)
+{
+    const uint64_t va = RELIEFNT_USER_BASE + 0x30000;
+    const uint32_t flags = TASK_VMA_FLAG_FILE | TASK_VMA_FLAG_LAZY | TASK_VMA_FLAG_SHARED_FILE;
+    struct storage_node node = {.type = RELIEFOS_FS_TYPE_FILE, .flags = STORAGE_NODE_FLAG_EXT2,
+        .first_cluster = 74, .volume_id = 3, .size = 3 * 4096};
+    memset(file_bytes, 0x48, sizeof(file_bytes));
+    struct vfs_exec_source *source = exec_fixture_open(&node);
+    page_cache_init();
+    uint64_t warm[3];
+    for (unsigned i = 0; i < 3; ++i) warm[i] = warm_file(source, node, i * 4096);
+    unsigned reads = atomic_load(&provider_reads);
+    for (unsigned scenario = 0; scenario < 3; ++scenario) {
+        bool tail = scenario == 1;
+        bool executable = scenario != 2;
+        uint64_t prot = LINUX_PROT_READ | (executable ? LINUX_PROT_EXEC : 0);
+        struct task *t = file_task(source, node, va, 0, node.size - tail, flags,
+                                    prot);
+        t->vmas[0].end = va + node.size;
+        struct address_space *as = sched_task_as(t);
+        assert(address_space_prepare_user_range(as, va, va + node.size));
+        struct fault_work work = {t, va + 4096, executable ? 20 : 4, 0x23, 0, NULL, 0};
+        run_fault(&work);
+        assert(address_space_user_page_phys(as, va) == warm[0]);
+        assert(address_space_user_page_phys(as, va + 4096) == warm[1]);
+        assert(address_space_user_page_phys(as, va + 8192) == (tail ? 0 : warm[2]));
+        for (unsigned i = 0; i < (tail ? 2u : 3u); ++i) {
+            uint64_t leaf = address_space_user_page_flags(as, va + i * 4096);
+            assert(!(leaf & RELIEFNT_PAGE_WRITABLE));
+            assert((bool)(leaf & RELIEFNT_PAGE_NOEXEC) == !executable);
+        }
+        assert(atomic_load(&provider_reads) == reads);
+        destroy_task(t);
+    }
+    for (unsigned i = 0; i < 3; ++i) page_cache_release(warm[i]);
+    page_cache_invalidate_node(&node);
+    vfs_exec_source_put(source);
+    assert(!live_pages);
+}
+
 static void test_file_cache(void)
 {
     for (unsigned i=0;i<sizeof(file_bytes);++i) file_bytes[i]=(unsigned char)(0x10+i/4096);
@@ -862,7 +988,7 @@ static void test_file_cache(void)
         struct storage_node item=node; if (cases[i].tmpfs) item.flags|=STORAGE_NODE_FLAG_TMPFS;
         struct task *t=file_task(cases[i].no_source ? NULL : source,item,va,cases[i].offset,cases[i].limit,cases[i].flags,cases[i].prot);
         struct fault_work w={t,va,4,0x23,0,NULL,0}; run_fault(&w);
-        assert(w.result==&next_task && w.owner==2);
+        assert(!w.result && w.owner==2 && !atomic_load(&schedules));
         uint64_t phys=address_space_user_page_phys(sched_task_as(t),va); assert(phys);
         if (i==4) assert(((unsigned char *)(uintptr_t)phys)[255]==0x12 && ((unsigned char *)(uintptr_t)phys)[256]==0);
         if (i==5) assert(((unsigned char *)(uintptr_t)phys)[0]==0);
@@ -1020,19 +1146,25 @@ static void test_return_predicate(const char *which)
 int main(int argc, char **argv)
 {
     assert(argc==2); nx_enabled=true;
+#ifdef RELIEFNT_TEST_VMA_LOOKUP_COUNTS
+    if (!strcmp(argv[1],"vma-hints")) test_vma_lookup_hints();
+    else
+#endif
     if (!strcmp(argv[1],"cow")) test_cow_overlap();
     else if (!strcmp(argv[1],"cow-policy")) test_cow_policy_and_fallback();
     else if (!strcmp(argv[1],"stack-cow")) test_stack_cow();
     else if (!strcmp(argv[1],"writer")) test_writer_fallback();
     else if (!strcmp(argv[1],"writer-cow")) test_writer_cow_fallback();
     else if (!strcmp(argv[1],"policy")) test_policy_and_shared_fallback();
-    else if (!strcmp(argv[1],"cache")) test_file_cache();
+    else if (!strcmp(argv[1],"cache")) { test_file_neighbors(); test_file_cache(); }
     else if (!strcmp(argv[1],"shared-mprotect")) test_shared_file_mprotect();
     else if (!strcmp(argv[1],"shared-growth")) test_shared_growth_grants();
     else if (!strcmp(argv[1],"shared-partial-growth")) test_shared_partial_growth();
     else if (!strcmp(argv[1],"resched-reader-cow")) test_reader_cow_reschedule();
     else if (!strcmp(argv[1],"resched-reader-cache")) test_reader_cache_reschedule();
     else if (!strcmp(argv[1],"resched-writer")) test_writer_reschedule();
+    else if (!strcmp(argv[1],"return-file-page")) test_file_page_return(false);
+    else if (!strcmp(argv[1],"resched-file-page")) test_file_page_return(true);
     else if (!strncmp(argv[1],"return-",7)) test_return_predicate(argv[1]+7);
     else abort();
     printf("PASS real private fault dispatch: %s\n",argv[1]); return 0;

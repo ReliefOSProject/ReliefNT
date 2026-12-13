@@ -189,6 +189,7 @@ void sched_fork_reclaim_cancel(struct task *task);
 struct sched_task_object {
     struct task task;
     struct eevdf_node fair_node;
+    uint32_t fair_slot; /**< Stable task-table index, including across slot reuse. */
     struct futex_exit_cursor futex_exit;
     struct task *exec_prepared;
     struct socket_send_stage *socket_stage;
@@ -453,6 +454,9 @@ struct cpu_runtime_accounting {
 extern struct task **tasks;
 extern uint32_t task_count;
 extern uint32_t task_capacity;
+/* One bit per task slot, stored after the pointer table under scheduler_lock. */
+#define FAIR_CANDIDATE_WORDS(n) (((n) + 63u) / 64u)
+extern uint64_t *fair_candidates;
 extern uint32_t next_pid;
 extern uint64_t proc_created, proc_switches;
 extern uint32_t proc_last_pid;
@@ -515,6 +519,8 @@ void sched_request_reschedule_all_online(void);
 
 /** @brief Kick a newly woken task's frame owner or eligible CPUs.
  * @param task Live READY task under scheduler_lock after a blocked-task wake.
+ * Prefer an allowed idle CPU, then an eligible existing fair queue, before
+ * broadcasting an unreserved user wake.
  * Batch tasks only prompt selection on their own CPU reservation or an idle
  * CPU. Selection still uses the normal affinity and work-stealing rules.
  */
@@ -563,11 +569,21 @@ void fair_account_cpu(uint32_t cpu, uint64_t now);
 
 void fair_stop_cpu(uint32_t cpu);
 
+/** @brief Remove a retiring slot from the fair queues and candidate bitmap. */
 void fair_forget(struct task *task);
 void fair_reweight_task(struct task *task);
 
+/** @brief Settle runtime and reconcile fair candidates in task-table order.
+ * @param refill Optional in/out deadline for the next cgroup budget refill.
+ * Caller holds scheduler_lock.
+ */
 void fair_sync(uint64_t *refill);
 
+/** @brief Choose local fair work or steal eligible unreserved work.
+ * @param cpu CPU making the scheduling decision.
+ * @param refill Optional in/out deadline for the next cgroup budget refill.
+ * @return Borrowed eligible task under scheduler_lock, or NULL.
+ */
 struct task *fair_select(uint32_t cpu, uint64_t *refill);
 
 struct task_vma *sched_task_vma_at(struct task *task, uint32_t index);
@@ -857,7 +873,16 @@ void sched_exec_replace_mm(struct task *task, const struct address_space *replac
 /** @brief Wake signalfd readers attached to the mask updater's shared sighand. */
 void sched_signalfd_reconfigure(struct task *updater);
 
+/** @brief Ready eligible blocked group members after queueing a process signal.
+ * @param tgid Global thread-group ID. @param bit Bit for the queued signal.
+ * Caller holds scheduler_lock across the readiness scan and publication.
+ */
 void sched_wake_process_signal(uint32_t tgid, uint64_t bit);
+
+/** @brief Make a group recheck child waits after a relationship change.
+ * @param tgid Global thread-group ID. Caller holds scheduler_lock.
+ */
+void sched_wake_child_waiters_locked(uint32_t tgid);
 
 /** @brief Report a waitable group exit once to its current parent.
  * @param leader Group leader, nullable. Caller holds scheduler_lock.
@@ -965,7 +990,7 @@ int sched_get_task_affinity(uint32_t pid, uint64_t *mask);
 int sched_set_task_affinity(uint32_t pid, uint64_t mask);
 
 /**
- * @brief Linear scan for the task with the given pid, or NULL when absent.
+ * @brief Look up a PID under task-table lifetime protection, or NULL when absent.
  */
 struct task *sched_find(uint32_t pid);
 
@@ -1017,9 +1042,10 @@ bool sched_try_resume_current_user_frame(const struct trap_frame *frame);
 void sched_quiesce_exited_current(void);
 
 /**
- * @brief Retire the old CR3 and select this CPU's earliest eligible deadline.
+ * @brief Select this CPU's earliest eligible deadline and retire the old task.
  * Caller holds the execution transaction with interrupts disabled and has
- * saved the live frame. scheduler_lock serializes ownership publication.
+ * saved the live frame. scheduler_lock serializes ownership publication;
+ * a handoff between tasks sharing the exact MM can preserve the loaded root.
  * @return Reserved user task, or NULL after retiring into the kernel CR3.
  */
 struct task *sched_select_next_user(void);

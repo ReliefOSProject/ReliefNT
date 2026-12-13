@@ -97,6 +97,23 @@ uint32_t page_cache_read_prefix(const struct storage_node *node, uint64_t offset
 void page_cache_store_read(const struct storage_node *node, uint64_t offset,
                            const void *bytes, uint32_t length);
 
+/** @brief Plan a synchronous read of consecutive missing pages around a fault.
+ * @param node Refreshed disk inode under storage execution ownership.
+ * @param offset Aligned demanded page. @param start Required first byte output.
+ * @return Byte count, or zero to use the ordinary single-page path. This
+ * hint pins no pages, never crosses EOF and reserves no cache capacity.
+ */
+uint32_t page_cache_read_window(const struct storage_node *node, uint64_t offset,
+                                uint64_t *start);
+/** @brief Admit clean neighbors after a complete planned synchronous read.
+ * @param node Stable inode. @param start First file byte. @param data Read buffer.
+ * @param length Complete window size. @param offset Page owned by the loader.
+ * Never evicts or replaces any entry. Allocation failure ends speculation.
+ */
+void page_cache_store_neighbors(const struct storage_node *node, uint64_t start,
+                                const void *data, uint32_t length, uint64_t offset);
+#define PAGE_CACHE_READ_WINDOW (128u * 1024u)
+
 /** @brief Copy resident bytes over a completed read or into aliases of a write.
  * The caller serializes native I/O and supplies a stable kernel buffer.
  */

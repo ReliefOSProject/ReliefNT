@@ -238,7 +238,7 @@ static bool userland_load_task_image(struct task *task)
 static void reset(void)
 {
     cpu=0; irq_state=0;
-    assert(!execution_readers && execution_next_ticket==execution_serving_ticket);
+    assert(!execution_readers && execution_next_ticket.value==execution_serving_ticket.value);
     memset(&current,0,sizeof(current)); memset(&replacement,0,sizeof(replacement));
     current.pid=41;current.kind=TASK_KIND_USER;current.state=TASK_RUNNING;
     current.fs_base=0x1234000;
@@ -349,7 +349,7 @@ static void test_one_transaction_for_completed_syscall(void)
 {
     struct trap_frame frame=prepare(LINUX_SYS_GETPID);
     installed_gs=0x1234000;
-    uint32_t before=execution_next_ticket;
+    uint32_t before=execution_next_ticket.value;
     assert(int80_dispatch(&frame)==&current);
     assert(frame.rax==123 && current.frame.rax==123);
     assert(!accounting_kernel);
@@ -359,9 +359,9 @@ static void test_one_transaction_for_completed_syscall(void)
            network_stack_calls==0);
     assert(!network_stack_active);
     assert(!fpu_saved && !fpu_restored && !irq_state);
-    if (execution_next_ticket-before!=1)
+    if (execution_next_ticket.value-before!=1)
         fputs("FAIL: completed syscall reacquired the execution transaction on user return\n",stderr);
-    assert(execution_next_ticket-before==1);
+    assert(execution_next_ticket.value-before==1);
 }
 #ifdef CONFIG_SWAP
 /** @brief A committed exec continues at the selected-task gate, never old RIP. */

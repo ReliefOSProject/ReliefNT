@@ -60,14 +60,15 @@ struct sched_idle_service_state {
  * @brief Wait on the scheduler-owned ring-0 stack, then perform bounded maintenance.
  * @param opaque Scheduler idle state containing execution-lock IRQ flags.
  * @note Called with execution ownership held. The wait releases ownership;
- *       USB, network and resource maintenance run only after it is reacquired.
+ *       maintenance runs after reacquisition, recorded separately from the
+ *       entry that originally brought this CPU to the idle loop.
  */
 static void sched_idle_service_wait(void *opaque)
 {
     struct sched_idle_service_state *state = opaque;
     kernel_execution_unlock_irqrestore(state->execution_flags);
     __asm__ volatile("sti; hlt; cli" ::: "memory");
-    kernel_execution_lock_scoped_irqsave(&state->execution_flags, LOCK_SCOPE_SCHED);
+    kernel_execution_lock_scoped_irqsave(&state->execution_flags, LOCK_SCOPE_SCHED_IDLE);
     if(kthread_runnable())kernel_deferred_run();
 }
 
@@ -869,7 +870,8 @@ static struct task *userland_schedule_entry(struct trap_frame *frame, bool timer
 {
     uint64_t execution_flags;
     sched_account_schedule();
-    kernel_execution_lock_scoped_irqsave(&execution_flags, LOCK_SCOPE_SCHED);
+    kernel_execution_lock_scoped_irqsave(&execution_flags,
+        lock_profile_schedule_scope(frame ? frame->vector : UINT64_MAX, timer));
     if (timer) sched_run_pressure_maintenance(frame);
     /* Pure-CPU user tasks reach this scheduler boundary from timer return. */
     sched_run_deferred_maintenance();

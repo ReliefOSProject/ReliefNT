@@ -153,25 +153,26 @@ int64_t syscall_legacy_process(uint64_t number, uint64_t a0, uint64_t a1, uint64
         if ((uint32_t)a2 & ~(LINUX_WNOHANG | LINUX_WSTOPPED | LINUX_WCONTINUED |
                              LINUX_WNOTHREAD | LINUX_WALL | LINUX_WCLONE))
             return -RELIEFOS_EINVAL;
+        uint32_t options = (uint32_t)a2 | LINUX_WEXITED | SCHED_WAIT_BLOCK;
 #ifdef CONFIG_SWAP
         if(a1) {
             /* Observe without consuming so a prerequisite wait leaves the
              * event available. Cleanup readiness is checked by the real wait
              * implementation, including for this non-consuming pass. */
-            pid=sched_wait_reap(sched_current_pid(),requested_pid,
-                (uint32_t)a2|4u|0x01000000u,&status,NULL);
+            pid = sched_wait_reap(sched_current_pid(), requested_pid,
+                                 options | LINUX_WNOWAIT, &status, NULL);
             if(pid>0) {
                 int prep=wait_prepare_output(a1,sizeof(status));
                 if(prep)return prep;
-                pid=sched_wait_reap(sched_current_pid(),requested_pid,
-                                    (uint32_t)a2|4u,&status,NULL);
+                pid = sched_wait_reap(sched_current_pid(), requested_pid, options, &status, NULL);
             }
         } else
 #endif
-        pid = sched_wait_reap(sched_current_pid(), requested_pid, (uint32_t)a2 | 4u,
+        pid = sched_wait_reap(sched_current_pid(), requested_pid, options,
                               a1 ? &status : NULL, NULL);
+        if (pid == KERNEL_SYSCALL_BLOCKED) return pid;
         if (pid == -RELIEFOS_EAGAIN) {
-            return (a2 & 1U) != 0 ? 0 : -RELIEFOS_EAGAIN;
+            return options & LINUX_WNOHANG ? 0 : pid;
         }
         if (pid <= 0) {
             return -RELIEFOS_ECHILD;
@@ -206,10 +207,12 @@ int64_t syscall_legacy_process(uint64_t number, uint64_t a0, uint64_t a1, uint64
                         LINUX_WNOWAIT | LINUX_WNOTHREAD | LINUX_WALL | LINUX_WCLONE)) {
             return -RELIEFOS_EINVAL;
         }
+        options |= SCHED_WAIT_BLOCK;
         struct linux_siginfo info = {0};
 #ifdef CONFIG_SWAP
         if(a2) {
             pid=sched_wait_reap(sched_current_pid(),wanted,options|LINUX_WNOWAIT,&status,&info);
+            if (pid == KERNEL_SYSCALL_BLOCKED) return pid;
             /* waitid also writes a zero siginfo for WNOHANG without an event,
              * and performs its output check before returning ECHILD. */
             if(pid!=-RELIEFOS_EAGAIN || (options&LINUX_WNOHANG)) {
@@ -221,6 +224,7 @@ int64_t syscall_legacy_process(uint64_t number, uint64_t a0, uint64_t a1, uint64
         } else
 #endif
         pid = sched_wait_reap(sched_current_pid(), wanted, options, &status, &info);
+        if (pid == KERNEL_SYSCALL_BLOCKED) return pid;
         if (pid == -RELIEFOS_EAGAIN) {
             if (!(options & LINUX_WNOHANG)) return pid;
             pid = 0;

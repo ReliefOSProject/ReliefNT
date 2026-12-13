@@ -47,8 +47,47 @@ static void test_idle_cpu_wake(void)
     current_task[1] = &other;
     sched_resched_pending[1] = 0;
     sched_wake_interruptible(&blocked);
+    assert(blocked.state == TASK_READY && sched_resched_pending[0] && ipis[1] == 2);
+
+    /* No idle eligible CPU remains. Keep the busy-CPU fallback. */
+    blocked.state = TASK_BLOCKED;
+    current_task[0] = &other;
+    sched_resched_pending[0] = 0;
+    sched_wake_interruptible(&blocked);
     assert(blocked.state == TASK_READY && sched_resched_pending[0] && ipis[1] == 3);
-    current_task[1] = NULL;
+
+    /* A delayed sleeper already has a usable queue on the remote CPU. */
+    blocked.state = TASK_BLOCKED;
+    blocked.fair.queued = blocked.fair.delayed = true;
+    blocked.fair.cpu = 1;
+    sched_resched_pending[0] = sched_resched_pending[1] = 0;
+    sched_wake_interruptible(&blocked);
+    assert(blocked.state == TASK_READY && !sched_resched_pending[0] && ipis[1] == 4);
+
+    /* If affinity invalidates that placement, re-evaluate with the fallback. */
+    blocked.state = TASK_BLOCKED;
+    blocked.affinity_mask = 1;
+    sched_resched_pending[0] = sched_resched_pending[1] = 0;
+    sched_wake_interruptible(&blocked);
+    assert(blocked.state == TASK_READY && sched_resched_pending[0] && ipis[1] == 5);
+    current_task[0] = current_task[1] = NULL;
+}
+
+/** @brief Reuse and collide PID hints without carrying stale task pointers. */
+static void test_lookup_hints(void)
+{
+    struct task a = {.pid = 4103}, b = {.pid = 7};
+    struct task *slots[] = {&a, &b};
+    tasks = slots;
+    task_count = 2;
+    assert(sched_find(7) == &b && sched_find(7) == &b);
+    assert(sched_find(4103) == &a && sched_find(7) == &b);
+    b.pid = 23;
+    assert(!sched_find(7) && sched_find(23) == &b);
+    task_count = 1;
+    assert(!sched_find(23));
+    task_count = 0;
+    tasks = NULL;
 }
 
 /** @brief Batch wakeups select idle CPUs without preempting busy fair tasks. */
@@ -71,8 +110,30 @@ static void test_batch_wake(void)
     current_task[0] = current_task[1] = NULL;
 }
 
+/** @brief A bound context marks only its destination and coalesces remote IPIs. */
+static void test_bound_cpu_notification(void)
+{
+    fixture_cpu = 0;
+    fixture_cpus = 4;
+    online = 7;
+    for (uint32_t i = 0; i < 4; ++i) {
+        sched_resched_pending[i] = 0;
+        ipis[i] = 0;
+    }
+    sched_notify_cpu_runnable(1);
+    sched_notify_cpu_runnable(1);
+    sched_notify_cpu_runnable(3);
+    sched_notify_cpu_runnable(4);
+    sched_notify_cpu_runnable(UINT32_MAX);
+    assert(sched_resched_pending[1] && ipis[1] == 1);
+    assert(!sched_resched_pending[0] && !sched_resched_pending[2] && !sched_resched_pending[3]);
+    sched_notify_cpu_runnable(0);
+    assert(sched_resched_pending[0] && !ipis[0]);
+}
+
 int main(void)
 {
+    test_lookup_hints();
     /* A wakeup must interrupt remote CPUs without waiting for a timer. */
     sched_notify_runnable();
     assert(ipis[0] == 0 && ipis[1] == 1);
@@ -120,5 +181,6 @@ int main(void)
     tasks=NULL;task_count=0;
     test_idle_cpu_wake();
     test_batch_wake();
+    test_bound_cpu_notification();
     puts("PASS scheduler wake: remote interrupt, coalescing, offline/UP, ownership and stopped/vfork state");
 }

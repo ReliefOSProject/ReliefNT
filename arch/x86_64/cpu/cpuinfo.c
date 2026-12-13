@@ -1,3 +1,5 @@
+#include <reliefnt/arch.h>
+#include <reliefnt/export.h>
 #include <reliefnt/inventory.h>
 #include <reliefnt/smp.h>
 #include <reliefnt/text_stream.h>
@@ -103,6 +105,16 @@ const struct cpu_inventory *cpu_inventory_get(uint32_t cpu)
 {
     return cpu < SMP_MAX_CPUS && inventory[cpu].valid ? &inventory[cpu] : 0;
 }
+
+/** @copydoc arch_cpu_has_crc32c */
+bool arch_cpu_has_crc32c(void)
+{
+    const uint32_t sse42 = 1u << 20;
+    const struct cpu_inventory *cpu = cpu_inventory_get(smp_current_cpu());
+    return cpu && (cpu->leaf1_ecx & sse42);
+}
+EXPORT_SYMBOL(arch_cpu_has_crc32c);
+
 /** @brief Emit a Linux cpuinfo decimal field. */
 static void cpu_field(struct text_stream *s, const char *name, uint64_t value)
 {

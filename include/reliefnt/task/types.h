@@ -314,6 +314,7 @@ struct task_address_space_state {
     uint64_t program_break;
     uint64_t program_data_size;
     uint32_t references;
+    uint64_t vma_lookup_hints; /**< Two cached slot indices, always checked against live bounds. */
     /* Virtual bounds of the implicit exec stack, shared by CLONE_VM. */
     uint64_t initial_stack_top;
     uint64_t initial_stack_low;
@@ -664,10 +665,12 @@ struct task {
     uint32_t sigwait_active;
     struct task_posix_timer *timers; /* Owned by the thread-group leader. */
     uint32_t next_posix_timer_id;
+    bool child_waiting; /* Armed under scheduler_lock only for child-event sleep. */
     struct kernel_wait_queue *waiting_queue; /* Owns the links below while linked. */
     struct task *wait_next; /* Intrusive queue successor; protected by queue->lock. */
     struct task *wait_prev; /* Intrusive queue predecessor; protected by queue->lock. */
     uint32_t wait_minimum; /* Minimum resource threshold for satisfied wakes. */
+    uint32_t poll_source_mask; /* Protected by the global poll queue while linked. */
     struct task_file *socket_receive_file;
     uint64_t socket_receive_done;
     int32_t socket_receive_pid;

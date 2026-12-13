@@ -2720,6 +2720,73 @@ static void runtime_block_mount_api(const uint8_t *bytes, uint32_t sectors, cons
     printf("PASS %s filesystem context: real block source, symlink, options, readonly, retries and lifetime\n",type);
 }
 
+/** @brief Exercise openat on the original directory after CLONE_NEWNS.
+ * @param ns Borrowed original mount namespace. @param root Retained root.
+ * @param fs Original writable tmpfs, used to stage the test directories.
+ */
+static void runtime_retained_dirfd(struct vfs_namespace *ns,const struct vfs_path *root,
+                                  struct tmpfs_super *fs)
+{
+    struct {
+        char base[24],file[8],absolute[32],escape[8],local[12],protected[12],covered[24];
+    } user={"/retained-dirfd","entry","/retained-dirfd/cover/entry","..","/../entry",
+            "locked/.","cover/entry"};
+    assert(!tmpfs_create(fs,user.base,LINUX_S_IFDIR|0755,NULL,NULL));
+    assert(!tmpfs_create(fs,"/retained-dirfd/entry",LINUX_S_IFREG|0644,NULL,NULL));
+    assert(!tmpfs_create(fs,"/retained-dirfd/cover",LINUX_S_IFDIR|0755,NULL,NULL));
+    struct vfs_path original={0},point={0},child={0};
+    struct reliefos_permissions mode={0700,0,0};
+    assert(!vfs_path_lookup(ns,root,root,user.base,0,&original));
+    assert(!vfs_path_create_node(&original,"locked",LINUX_S_IFDIR,&mode,NULL,NULL));
+    assert(!vfs_path_lookup_child(&original,"cover",&point));
+
+    struct task actor={.pid=913,.fsuid=1000,.fsgid=1000};
+    assert(!sched_task_fs_start(&actor,ns));
+    sched_task_limits(&actor)->nofile.rlim_cur=32;
+    lookup_user_base=(uintptr_t)&user;lookup_user_bytes=sizeof(user);
+    int dirfd=syscall_open_object(ns,&actor,LINUX_AT_FDCWD,(uintptr_t)user.base,LINUX_O_PATH,0);
+    assert(dirfd>=0);
+    assert(!sched_task_fs_unshare(&actor,true,NULL));
+    struct vfs_namespace *current=sched_task_paths(&actor)->ns;
+    assert(current!=ns && vfs_path_equal(&task_file_for_fd(&actor,dirfd)->path_ref,&original));
+    int fd=syscall_open_object(current,&actor,dirfd,(uintptr_t)user.file,LINUX_O_PATH,0);
+    assert(fd>=0 && task_file_for_fd(&actor,fd)->path_ref.mount==original.mount);
+    task_discard_file_fd(&actor,fd);
+
+    assert(syscall_open_object(current,&actor,dirfd,(uintptr_t)user.protected,LINUX_O_PATH,0)==-EACCES);
+    assert(syscall_open_object_resolve(current,&actor,dirfd,(uintptr_t)user.escape,
+        LINUX_O_PATH,0,VFS_LOOKUP_BENEATH)==-EXDEV);
+    fd=syscall_open_object_resolve(current,&actor,dirfd,(uintptr_t)user.local,
+        LINUX_O_PATH,0,VFS_LOOKUP_IN_ROOT|VFS_LOOKUP_NO_XDEV);
+    assert(fd>=0 && task_file_for_fd(&actor,fd)->path_ref.mount==original.mount);
+    task_discard_file_fd(&actor,fd);
+
+    struct vfs_mount *cover=NULL;
+    assert(!storage_new_tmpfs_mount("retained-dirfd",0,NULL,1000,1000,&cover));
+    assert(!vfs_mount_attach(ns,cover,&point));
+    vfs_mount_put(cover);
+    assert(!vfs_path_lookup(ns,root,&original,"cover",0,&child));
+    mode=(struct reliefos_permissions){0644,1000,1000};
+    assert(!vfs_path_create_node(&child,user.file,LINUX_S_IFREG,&mode,NULL,NULL));
+    assert(syscall_open_object(current,&actor,dirfd,(uintptr_t)user.absolute,LINUX_O_PATH,0)==-ENOENT);
+    fd=syscall_open_object(current,&actor,dirfd,(uintptr_t)user.covered,LINUX_O_PATH,0);
+    assert(fd>=0 && task_file_for_fd(&actor,fd)->path_ref.mount==child.mount);
+    task_discard_file_fd(&actor,fd);
+    assert(syscall_open_object_resolve(current,&actor,dirfd,(uintptr_t)user.covered,
+        LINUX_O_PATH,0,VFS_LOOKUP_NO_XDEV)==-EXDEV);
+
+    task_discard_file_fd(&actor,dirfd);
+    lookup_user_base=lookup_user_bytes=0;
+    sched_task_fs_release(&actor);
+    assert(!vfs_mount_unmount(ns,&child));vfs_path_put(&child);
+    vfs_path_put(&point);vfs_path_put(&original);
+    assert(!tmpfs_unlink(fs,"/retained-dirfd/entry",false));
+    assert(!tmpfs_unlink(fs,"/retained-dirfd/cover",true));
+    assert(!tmpfs_unlink(fs,"/retained-dirfd/locked",true));
+    assert(!tmpfs_unlink(fs,user.base,true));
+    puts("PASS retained directory descriptor after mount unshare: exact attachment, DAC, covers, and scoped lookup");
+}
+
 /** @brief Check graph-owner authority through real mount syscall entry points.
  * @param ns Borrowed initial-scope graph. @param root Retained graph root.
  * @param fs Initial graph's writable tmpfs, used for fixture directories.
@@ -5347,6 +5414,7 @@ int main(int argc,char **argv)
     runtime_sysfs_mount_api(&ns,&root,fs);
     runtime_attachment_policies(&ns,&root);
     runtime_mount_syscalls(&ns,&root,fs);
+    runtime_retained_dirfd(&ns,&root,fs);
     runtime_mount_user_authority(&ns,&root,fs);
     runtime_mount_user_backends(&ns,&root,fs);
     runtime_file_bind(&ns,&root,fs);

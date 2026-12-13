@@ -530,6 +530,10 @@ static struct unix_socket *unix_alloc(uint32_t owner_pid, uint32_t type, struct 
     return socket;
 }
 
+/** @brief Wake the connected peer and publish only real readiness transitions.
+ * @param socket Stable local endpoint. @param events Peer poll events or zero
+ * for a recheck without a new edge, such as a partial stream drain.
+ */
 static void unix_wake_peer(struct unix_socket *socket, uint32_t events)
 {
     struct unix_socket *peer;
@@ -540,7 +544,7 @@ static void unix_wake_peer(struct unix_socket *socket, uint32_t events)
     (void)kernel_wait_queue_wake_all(&peer->wait_tx);
     if (events)
         kernel_poll_readiness_notify_source(KERNEL_POLL_SOURCE_UNIX, peer->handle, events);
-    else kernel_poll_readiness_notify();
+    else kernel_poll_recheck_source(KERNEL_POLL_SOURCE_UNIX, peer->handle);
 }
 
 /**

@@ -8,7 +8,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 CASES = ("translation", "framebuffer", "small", "high", "ownership", "saturation",
-         "crossings", "crossing_partial", "fragments", "bitmap_scan", "bitmap_boundaries",
+         "crossings", "crossing_partial", "fragments", "bitmap_scan", "bitmap_runs", "repeated_runs", "bitmap_boundaries",
          "concurrency", "model", "tail", "failure",
          "init_panic", "heap", "wide", "clipped", "mapped_sparse_runs")
 parser = argparse.ArgumentParser(description=__doc__)

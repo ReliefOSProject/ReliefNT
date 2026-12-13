@@ -21,6 +21,10 @@ struct mm_hint {
 static struct mm_metadata memory;
 static const struct mm_topology *trusted_topology;
 static struct mm_hint low_hint, high_hint;
+/* Each entry bounds the highest possible last PFN for exactly that many
+ * contiguous pages. A null section means that no bound has been proved. */
+#define MM_RUN_HINT_MAX 64u
+static struct mm_hint run_hints[MM_RUN_HINT_MAX + 1];
 static uint64_t free_page_count, total_kib, emergency_reserve_pages;
 static uint64_t proc_allocated, proc_freed, proc_faults;
 static uint64_t lazy_free_pages;
@@ -47,6 +51,36 @@ static void note_free(struct mm_page_section *section, uint64_t pfn)
     if (!hint->section || pfn > hint->pfn) *hint = (struct mm_hint){section, pfn};
 }
 
+/** @brief Reopen candidate runs containing the newly freed frame.
+ * @param section Section containing the released PFN, with its free bit set.
+ * @param pfn Frame released under mm_lock.
+ *
+ * Two occupied bits bracketing the release in the same word bound the
+ * largest new run. At a word or section edge assume every size is possible.
+ * A new N-page run can end at most N-1 frames above the released frame.
+ * Only move the bounds upwards here. The bitmap remains authoritative.
+ */
+static void note_run_free(struct mm_page_section *section, uint64_t pfn)
+{
+    unsigned offset = (unsigned)(pfn - section->first_pfn);
+    unsigned word = offset / 64u, bit = offset % 64u;
+    uint64_t busy = ~section->free[word];
+    unsigned valid = section->pages - word * 64u;
+    if (valid < 64u) busy &= (1ULL << valid) - 1;
+    uint64_t below = busy << (63u - bit), above = busy >> bit;
+    unsigned limit = MM_RUN_HINT_MAX;
+    if (below && above)
+        limit = (unsigned)(__builtin_clzll(below) + __builtin_ctzll(above)) - 1u;
+    if (limit < 2) return;
+    while (section->next && section->next->first_pfn <= pfn + limit - 1)
+        section = section->next;
+    for (unsigned size = 2; size <= limit; ++size) {
+        struct mm_hint *hint = &run_hints[size];
+        uint64_t last = pfn + size - 1;
+        if (hint->section && hint->pfn < last) *hint = (struct mm_hint){section, last};
+    }
+}
+
 /**
  * @brief Initialize zone hints from the highest seeded bits in each section.
  * Caller owns unpublished metadata; no allocation or lock is needed.
@@ -54,6 +88,7 @@ static void note_free(struct mm_page_section *section, uint64_t pfn)
 static void initialize_hints(void)
 {
     low_hint = (struct mm_hint){0}; high_hint = (struct mm_hint){0};
+    __builtin_memset(run_hints, 0, sizeof(run_hints));
     for (struct mm_page_section *s = memory.first; s; s = s->next) {
         for (unsigned word = 0; word < MM_METADATA_WORDS; ++word) {
             uint64_t bits = s->free[word];
@@ -226,6 +261,9 @@ static void claim(struct mm_page_section *first_section, uint64_t first, uint32_
 static uint64_t scan(struct mm_hint hint, uint64_t minimum, uint64_t maximum, uint32_t count)
 {
     if (!hint.section || !count || count > free_page_count || maximum < minimum) return 0;
+    /* A masked scan may use a global bound, but cannot lower it. */
+    struct mm_hint *bound = count > 1 && count <= MM_RUN_HINT_MAX ? &run_hints[count] : NULL;
+    if (bound && bound->section && bound->pfn < hint.pfn) hint = *bound;
     if (hint.pfn > maximum) hint.pfn = maximum;
     uint64_t scanned_top = hint.pfn;
     uint64_t run = 0, previous = UINT64_MAX;
@@ -239,32 +277,34 @@ static uint64_t scan(struct mm_hint hint, uint64_t minimum, uint64_t maximum, ui
         for (;;) {
             MM_SCAN_PROBE();
             uint64_t offset = pfn - s->first_pfn;
-            if (test_bit(s->free, offset)) {
-                if (previous != UINT64_MAX && previous != pfn + 1) run = 0;
-                ++run;
-                if (run == count) {
-                    claim(s, pfn, count);
-                    /* A single-page search proves the entire scanned prefix
-                     * empty. Multi-page searches may leave smaller free runs
-                     * above their result; masked searches prove nothing above
-                     * the clipped upper bound. */
+            /* Count like bits downward from the clipped candidate, stopping
+             * at a bitmap or zone boundary. Never count artificial zeros
+             * shifted in from outside the word, nor call clz on zero. */
+            unsigned width = (unsigned)(offset % 64u) + 1u;
+            uint64_t bits = s->free[offset / 64] << (64u - width);
+            bool free = (bits >> 63) != 0;
+            uint64_t change = free ? ~bits : bits;
+            unsigned span = change ? (unsigned)__builtin_clzll(change) : 64u;
+            if (span > width) span = width;
+            if (span > pfn - minimum + 1) span = (unsigned)(pfn - minimum + 1);
+            if (!free || previous != pfn + 1) run = 0;
+            if (free) {
+                if (span >= count - run) {
+                    uint64_t first = pfn - (count - run - 1);
+                    claim(s, first, count);
+                    /* Only a single-page search proves that no smaller
+                     * free run remains above the claimed interval. */
                     if (count == 1) {
-                        lower_hint(&low_hint, s, pfn, scanned_top);
-                        lower_hint(&high_hint, s, pfn, scanned_top);
+                        lower_hint(&low_hint, s, first, scanned_top);
+                        lower_hint(&high_hint, s, first, scanned_top);
+                    } else if (bound && maximum == UINT64_MAX) {
+                        *bound = (struct mm_hint){s, first - 1};
                     }
-                    return pfn * MM_PHYS_PAGE_SIZE;
+                    return first * MM_PHYS_PAGE_SIZE;
                 }
-            } else {
-                run = 0;
-                /* Skip occupied bits even when another part of this word is
-                 * free. Keep the next candidate for the loop's decrement and
-                 * never cross the inclusive lower allocation boundary. */
-                unsigned position = (unsigned)(offset % 64u);
-                uint64_t candidates = s->free[offset / 64] & (UINT64_MAX >> (63u - position));
-                uint64_t skip = candidates ? position - (63u - (unsigned)__builtin_clzll(candidates)) - 1u : position;
-                if (skip > pfn - minimum) skip = pfn - minimum;
-                pfn -= skip;
+                run += span;
             }
+            pfn -= span - 1u;
             previous = pfn;
             if (pfn == s->first_pfn || pfn == minimum) break;
             --pfn;
@@ -344,10 +384,9 @@ static uint64_t mm_claim_pages(uint32_t page_count, bool emergency)
     kernel_spin_lock_irqsave(&mm_lock, &flags);
     if (runtime_ready && free_page_count >= page_count &&
         (emergency || free_page_count - page_count >= emergency_reserve_pages)) {
-        result = scan(high_hint, MM_DMA32_PFN, UINT64_MAX, page_count);
-        if (!result) {
-            result = scan(combined_hint(), 1, UINT64_MAX, page_count);
-        }
+        /* One descending pass prefers high memory and also permits a run
+         * crossing the DMA32 boundary when no higher interval fits. */
+        result = scan(combined_hint(), 1, UINT64_MAX, page_count);
     }
     kernel_spin_unlock_irqrestore(&mm_lock, flags);
     return result;
@@ -565,6 +604,7 @@ static bool release_page_locked(struct mm_page_section *section, uint64_t pfn)
     ++section->free_count; ++free_page_count;
     ++proc_freed;
     note_free(section, pfn);
+    note_run_free(section, pfn);
     return true;
 }
 

@@ -44,7 +44,8 @@ static bool object_open_walk_scope(struct task *task,struct task_lookup_path *sa
 /** @brief Resolve a retained operand or capture its input before retryable I/O.
  * @param ns Initial namespace under execution ownership; a scope can retain it.
  * @param task Borrowed calling task and its stable credentials.
- * @param dirfd Directory descriptor or AT_FDCWD, ignored by absolute input.
+ * @param dirfd Directory descriptor or AT_FDCWD; absolute input ignores it
+ * unless VFS_LOOKUP_IN_ROOT is set. A valid directory FD retains its attachment.
  * @param raw Borrowed kernel input; NULL only when saved already owns its copy.
  * @param allow_empty Permit the exact cwd/OFD for empty input.
  * @param real_ids Use real instead of filesystem IDs for directory search.
@@ -62,7 +63,7 @@ static int object_lookup_run(struct vfs_namespace *ns,struct task *task,int32_t 
 {
     if(!out)return -RELIEFOS_EINVAL;
     *out=(struct vfs_lookup_result){0};
-    if(!task || lookup_flags&~VFS_LOOKUP_VALID)return -RELIEFOS_EINVAL;
+    if(!task || lookup_flags&~(VFS_LOOKUP_VALID&~VFS_LOOKUP_DIRFD))return -RELIEFOS_EINVAL;
     if(saved && task->lookup_scope.ns)ns=task->lookup_scope.ns;
     if(!ns || !ns->root)return -RELIEFOS_ENODEV;
     const struct vfs_path *root,*start;
@@ -127,7 +128,10 @@ static int object_lookup_run(struct vfs_namespace *ns,struct task *task,int32_t 
     if(!raw[0])vfs_path_get(start,&out->path);
     else {
         struct object_lookup_credentials credentials={.task=task,.real_ids=real_ids};
-        struct vfs_lookup_policy policy={lookup_flags,object_lookup_search,&credentials};
+        bool uses_dirfd=dirfd!=LINUX_AT_FDCWD &&
+            (raw[0]!='/' || (lookup_flags&VFS_LOOKUP_IN_ROOT));
+        struct vfs_lookup_policy policy={
+            lookup_flags|(uses_dirfd ? VFS_LOOKUP_DIRFD : 0),object_lookup_search,&credentials};
 #ifdef CONFIG_SWAP
         bool new_walk=saved && !saved->walk;
 #endif

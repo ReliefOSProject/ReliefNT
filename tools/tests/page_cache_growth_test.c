@@ -16,6 +16,11 @@
 #define WORKING_PAGES 6000u
 static atomic_uint live_pages, live_metadata;
 static atomic_bool fail_metadata;
+static uint64_t free_kib = 32768;
+/** @brief Model a file cache with a 4 MiB idle budget and a larger pinned set. */
+uint64_t mm_total_memory_kib(void) { return 32768; }
+/** @brief Supply a controllable low-memory signal for optional cache admission. */
+uint64_t mm_free_memory_kib(void) { return free_kib; }
 static _Thread_local uint64_t irq_flags=1ULL<<9;
 static pthread_barrier_t barrier;
 struct load { uint64_t offset; bool rendezvous; };
@@ -82,6 +87,27 @@ int main(void)
         assert(*(unsigned char *)(uintptr_t)alias==(unsigned char)(i%251));
         page_cache_release(alias);page_cache_release(alias);
     }
+    /* Pinned mappings must not spend the idle budget. The first cached
+     * page clips backwards speculation even at a misaligned working-set end. */
+    uint64_t offset = WORKING_PAGES * 4096ULL, first;
+    uint32_t length = page_cache_read_window(&node, offset, &first);
+    assert(first == offset && length > 4096 && length <= PAGE_CACHE_READ_WINDOW);
+    static const uint8_t window[PAGE_CACHE_READ_WINDOW] = {0};
+    free_kib = 1024;
+    assert(!page_cache_read_window(&node, offset, &first));
+    page_cache_store_neighbors(&node, offset, window, length, offset);
+    assert(!page_cache_reclaimable_pages() && atomic_load(&live_pages) == WORKING_PAGES);
+    free_kib = 32768;
+    page_cache_store_neighbors(&node, offset, window, length, offset);
+    assert(page_cache_reclaimable_pages() == length / 4096 - 1);
+    uint64_t neighbor;
+    assert(page_cache_lookup(&node, offset, &neighbor));
+    assert(!page_cache_lookup(&node, offset + 4096, &neighbor));
+    page_cache_release(neighbor);
+    assert(page_cache_reclaim(length / 4096) == length / 4096 - 1);
+    assert(atomic_load(&live_pages) == WORKING_PAGES);
+    puts("PASS page window: pinned budget, low-memory suppression, neighbor reclaim");
+
     /* Reach a metadata-growth boundary without depending on chunk size. */
     uint64_t extra[WORKING_PAGES];unsigned extra_count=0;
     atomic_store(&fail_metadata,true);

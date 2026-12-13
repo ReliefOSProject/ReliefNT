@@ -105,8 +105,9 @@ void kernel_free(void *pointer) { free(pointer); }
 uint64_t time_ticks(void) { return 100; }
 uint64_t kernel_poll_readiness_generation(void) { return 0; }
 void kernel_poll_wait_remove(struct task *task) { (void)task; }
-int kernel_poll_wait_current(uint64_t generation, uint64_t wake_tick)
-{ (void)generation; (void)wake_tick; return 1; }
+/** @brief Accept the selection's conservative interest mask in the host stub. */
+int kernel_poll_wait_current_masked(uint64_t generation, uint64_t wake_tick, uint32_t mask)
+{ (void)generation; (void)wake_tick; (void)mask; return 1; }
 
 short task_signalfd_poll(struct task *task, const struct task_file *file)
 { (void)task; (void)file; return 0; }

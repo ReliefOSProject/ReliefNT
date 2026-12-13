@@ -12,6 +12,7 @@
 #include <reliefnt/pty.h>
 #include <reliefnt/audio.h>
 #include <reliefnt/net_packet.h>
+#include <reliefnt/netlink.h>
 #include <reliefnt/net_udp.h>
 #include <reliefnt/serial.h>
 #include <linux/poll.h>
@@ -25,6 +26,7 @@ static struct task current;
 static struct kernel_object_table objects;
 static uint64_t fake_ticks = 100;
 static struct task_file *time_tick_writer;
+static bool backend_readable;
 
 void kernel_spin_init(struct kernel_spinlock *lock)
 {
@@ -171,20 +173,24 @@ int audio_timer_close(struct task_file *file) { (void)file; return 0; }
 int audio_oss_close(struct task_file *file) { (void)file; return 0; }
 void input_evdev_release(uint32_t device_kind, uint64_t grab_token)
 { (void)device_kind; (void)grab_token; }
-/* The fixture owns only AF_UNIX and PTY objects. These dispatch branches must stay cold. */
+/* No evdev or PTY ownership transfers are expected in this fixture. */
 uint64_t input_evdev_event_generation_vt(uint32_t kind, uint64_t token,
                                         uint32_t vt)
 { (void)kind; (void)token; (void)vt; abort(); }
 short task_netlink_poll(const struct task_file *file, short events)
-{ (void)file; (void)events; abort(); }
+{ assert(file->kind == TASK_FILE_KIND_NETLINK); return backend_readable ? events & POLLIN : 0; }
 void task_netlink_release(struct task_file *file)
-{ (void)file; abort(); }
+{ assert(file->kind == TASK_FILE_KIND_NETLINK); }
 int pty_transfer_get(uint32_t pty_id, uint32_t endpoint)
 { (void)pty_id; (void)endpoint; abort(); }
 int sched_task_pty_alloc(struct task *task, struct task_pty_fd **out)
 { (void)task; (void)out; abort(); }
+/** @brief Verify cleanup of the fixture's socket, epoll and counter descriptions. */
 void syscall_record_locks_release(struct task_file *file)
-{ assert((file->flags & (TASK_FILE_FLAG_SOCKET_UNIX | TASK_FILE_FLAG_EPOLL)) != 0); }
+{
+    assert((file->flags & (TASK_FILE_FLAG_SOCKET | TASK_FILE_FLAG_EPOLL | TASK_FILE_FLAG_EVENTFD)) ||
+           file->kind == TASK_FILE_KIND_SIGNALFD);
+}
 void pty_transfer_put(uint32_t pty_id, uint32_t endpoint) { (void)pty_id; (void)endpoint; }
 void pty_reap_hungup(uint32_t pty_id) { (void)pty_id; }
 
@@ -203,7 +209,7 @@ int user_range_readable(uint64_t pointer, uint64_t size)
 
 struct task_file *task_descriptor_for_fd(struct task *task, int fd)
 {
-    return task && (fd == 3 || fd == 4) ? &task->files[fd - 3] : NULL;
+    return task && (fd >= 3 && fd <= 5) ? &task->files[fd - 3] : NULL;
 }
 
 
@@ -223,7 +229,7 @@ enum sched_pidfd_state sched_task_pidfd_state(const struct task_identity *identi
 short pty_poll_endpoint(uint32_t pty_id, bool master)
 { (void)pty_id; (void)master; return POLLOUT | POLLWRNORM; }
 short task_signalfd_poll(struct task *task, const struct task_file *file)
-{ (void)task; (void)file; return 0; }
+{ assert(task == &current && file->kind == TASK_FILE_KIND_SIGNALFD); return backend_readable ? POLLIN : 0; }
 short task_pipe_poll(const struct task_file *file, short events)
 { (void)file; (void)events; return 0; }
 short net_socket_poll_fd(int32_t handle, uint32_t owner, short events)
@@ -231,7 +237,7 @@ short net_socket_poll_fd(int32_t handle, uint32_t owner, short events)
 short task_packet_poll(struct task_file *file, short events)
 { (void)file; (void)events; return 0; }
 short task_udp_poll(struct task_file *file, short events)
-{ (void)file; (void)events; return 0; }
+{ assert(file->kind == TASK_FILE_KIND_UDP); return backend_readable ? events & POLLIN : 0; }
 int input_evdev_available_vt(uint32_t kind, uint64_t cursor, uint64_t grab_token,
                              uint32_t vt)
 { (void)kind; (void)cursor; (void)grab_token; (void)vt; return 0; }
@@ -279,8 +285,32 @@ static void check_unix_write_edge(struct task_file *writer)
     current.files[0] = *writer;
     struct epoll_event interest = {.events = EPOLLIN | EPOLLOUT | EPOLLET, .data = 17};
     struct epoll_event event = {0};
+    /* The empty instance must sleep until this control operation. */
+    assert(syscall_epoll_wait(4, (uintptr_t)&event, 1, -1) == KERNEL_SYSCALL_BLOCKED);
+    assert(current.state == TASK_BLOCKED && kernel_poll_wait_registered(&current));
+    assert(!current.wake_tick);
+    kernel_poll_readiness_notify_source(KERNEL_POLL_SOURCE_UNIX, receiver.aux, POLLIN);
+    assert(current.state == TASK_BLOCKED && kernel_poll_wait_registered(&current));
     assert(!syscall_epoll_ctl(4, EPOLL_CTL_ADD, 3, (uintptr_t)&interest));
+    assert(current.state == TASK_READY && !current.waiting_queue);
+    current.state = TASK_RUNNING;
     assert(syscall_epoll_wait(4, (uintptr_t)&event, 1, 0) == 1 && event.events == EPOLLOUT);
+    assert(!syscall_epoll_wait(4, (uintptr_t)&event, 1, 0));
+
+    /* A nonexclusive epoll must retain the generation handshake, but a
+     * notification on the other endpoint cannot make this one ready. */
+    assert(syscall_epoll_wait(4, (uintptr_t)&event, 1, -1) == KERNEL_SYSCALL_BLOCKED);
+    assert(current.state == TASK_BLOCKED && kernel_poll_wait_registered(&current));
+    assert(current.wake_tick == fake_ticks + 1);
+    kernel_poll_readiness_notify_source(KERNEL_POLL_SOURCE_UNIX, receiver.aux, POLLIN);
+    assert(current.state == TASK_BLOCKED && kernel_poll_wait_registered(&current));
+    assert(task_socket_write(&receiver, "d", 1) == 1);
+    assert(current.state == TASK_READY && !current.waiting_queue);
+    current.state = TASK_RUNNING;
+    assert(syscall_epoll_wait(4, (uintptr_t)&event, 1, -1) == 1);
+    assert(event.events == (EPOLLIN | EPOLLOUT));
+    char drained;
+    assert(task_socket_read(writer, &drained, 1) == 1 && drained == 'd');
     assert(!syscall_epoll_wait(4, (uintptr_t)&event, 1, 0));
 
     /* The send fits and no observer ever sees a full queue. A peer peek or a
@@ -314,11 +344,169 @@ static void check_unix_write_edge(struct task_file *writer)
 
     assert(task_socket_write(writer, "close", 5) == 5);
     assert(!syscall_epoll_ctl(4, EPOLL_CTL_DEL, 3, 0));
-    clear_task_file(&current.files[1]);
-    /* Transfer the writer descriptor back to its caller without closing it. */
     *writer = current.files[0];
+    current.files[0] = (struct task_file){.used = 1, .flags = TASK_FILE_FLAG_EVENTFD};
+    interest.events = EPOLLIN;
+    assert(!syscall_epoll_ctl(4, EPOLL_CTL_ADD, 3, (uintptr_t)&interest));
+    assert(syscall_epoll_wait(4, (uintptr_t)&event, 1, 70) == KERNEL_SYSCALL_BLOCKED);
+    assert(current.wake_tick == fake_ticks + 8 && current.state == TASK_BLOCKED);
+    /* Registration promotes the descriptor. Writes notify the retained OFD. */
+    struct task_file *counter = task_file_for_io(&current, 3);
+    assert(counter && (counter->flags & TASK_FILE_FLAG_EVENTFD));
+    counter->aux = 1;
+    ++counter->eventfd_read_generation;
+    kernel_poll_readiness_notify_source(KERNEL_POLL_SOURCE_FILE, (uintptr_t)counter, POLLIN);
+    assert(current.state == TASK_READY && !current.waiting_queue);
+    current.state = TASK_RUNNING;
+    assert(syscall_epoll_wait(4, (uintptr_t)&event, 1, 70) == 1 && event.events == EPOLLIN);
+    assert(!syscall_epoll_ctl(4, EPOLL_CTL_DEL, 3, 0));
+    clear_task_file(&current.files[0]);
+    clear_task_file(&current.files[1]);
     current.files[0] = receiver;
     puts("PASS AF_UNIX stream EPOLLOUT after peer drain, independent of EPOLLIN");
+}
+
+/** @brief Verify an unrelated epoll control publication does not resume UDP poll. */
+static void check_scoped_udp_poll(void)
+{
+    struct pollfd request = {.fd = 4, .events = POLLIN};
+    current.files[1] = (struct task_file){.used = 1, .kind = TASK_FILE_KIND_UDP,
+        .flags = TASK_FILE_FLAG_SOCKET | TASK_FILE_FLAG_SOCKET_INET, .aux = 0x1234};
+
+    assert(syscall_poll((uintptr_t)&request, 1, 70) == KERNEL_SYSCALL_BLOCKED);
+    assert(current.state == TASK_BLOCKED && current.wake_tick == fake_ticks + 1);
+    kernel_poll_recheck_source(KERNEL_POLL_SOURCE_EPOLL_CTL, 1);
+    assert(current.state == TASK_BLOCKED && current.waiting_queue);
+
+    /* Network ingress still publishes a broadcast after queuing the data. */
+    backend_readable = true;
+    kernel_poll_readiness_notify();
+    assert(current.state == TASK_READY && !current.waiting_queue);
+    current.state = TASK_RUNNING;
+    assert(syscall_poll((uintptr_t)&request, 1, 70) == 1 && request.revents == POLLIN);
+    backend_readable = false;
+    clear_task_file(&current.files[1]);
+}
+
+/** @brief Do not infer a socket provider from a reused kind value alone. */
+static void check_non_socket_poll_kind(void)
+{
+    struct pollfd request = {.fd = 4, .events = POLLPRI};
+    /* Provider-private discriminator and payload; no network socket flag. */
+    current.files[1] = (struct task_file){.used = 1, .kind = TASK_FILE_KIND_DRM_PRIME,
+        .node.type = RELIEFOS_FS_TYPE_FILE, .aux = 0x1234};
+
+    assert(syscall_poll((uintptr_t)&request, 1, 70) == KERNEL_SYSCALL_BLOCKED);
+    assert(current.state == TASK_BLOCKED && current.waiting_queue);
+    kernel_poll_recheck_source(KERNEL_POLL_SOURCE_EPOLL_CTL, 1);
+    assert(current.state == TASK_READY && !current.waiting_queue);
+    current.state = TASK_RUNNING;
+    current.poll_deadline_ticks = 0;
+    current.files[1] = (struct task_file){0};
+}
+
+/** @brief Check isolation and the existing delivery path for each epoll provider.
+ * @param kind Netlink (broadcast ingress) or signalfd (periodic recheck).
+ */
+static void check_scoped_epoll(unsigned kind)
+{
+    struct task_file receiver = current.files[0];
+    struct task_epoll *epoll = kernel_malloc(sizeof(*epoll));
+    assert(epoll);
+    *epoll = (struct task_epoll){0};
+    kernel_wait_queue_init(&epoll->waiters);
+    current.files[0] = (struct task_file){.used = 1, .kind = kind, .aux = 0x5678,
+        .flags = kind == TASK_FILE_KIND_NETLINK
+            ? TASK_FILE_FLAG_SOCKET | TASK_FILE_FLAG_SOCKET_INET : 0};
+    current.files[1] = (struct task_file){.used = 1, .flags = TASK_FILE_FLAG_EPOLL,
+        .aux = (uintptr_t)epoll};
+
+    struct epoll_event interest = {.events = EPOLLIN, .data = kind};
+    struct epoll_event event = {0};
+    assert(!syscall_epoll_ctl(4, EPOLL_CTL_ADD, 3, (uintptr_t)&interest));
+    assert(syscall_epoll_wait(4, (uintptr_t)&event, 1, -1) == KERNEL_SYSCALL_BLOCKED);
+    assert(current.state == TASK_BLOCKED && current.wake_tick == fake_ticks + 1);
+    uintptr_t other_epoll = 1;
+    while (kernel_poll_source_mask(KERNEL_POLL_SOURCE_EPOLL_CTL, other_epoll) ==
+           kernel_poll_source_mask(KERNEL_POLL_SOURCE_EPOLL_CTL, (uintptr_t)epoll))
+        ++other_epoll;
+    kernel_poll_recheck_source(KERNEL_POLL_SOURCE_EPOLL_CTL, other_epoll);
+    assert(current.state == TASK_BLOCKED && current.waiting_queue);
+
+    backend_readable = true;
+    if (kind == TASK_FILE_KIND_NETLINK) {
+        kernel_poll_readiness_notify();
+        assert(current.state == TASK_READY && !current.waiting_queue);
+    } else {
+        /* Model reaching the fallback deadline after a signal becomes pending. */
+        fake_ticks = current.wake_tick;
+    }
+    current.state = TASK_RUNNING;
+    assert(syscall_epoll_wait(4, (uintptr_t)&event, 1, -1) == 1);
+    assert(event.events == EPOLLIN && event.data == kind && !current.waiting_queue);
+    backend_readable = false;
+    clear_task_file(&current.files[0]);
+    clear_task_file(&current.files[1]);
+    current.files[0] = receiver;
+}
+
+/** @brief Verify the outer epoll wakes on an inner control or provider event,
+ * but not on an unrelated interest list change. */
+static void check_nested_epoll_wake_scope(void)
+{
+    struct task_file receiver = current.files[0];
+    struct task_epoll *inner = kernel_malloc(sizeof(*inner));
+    struct task_epoll *outer = kernel_malloc(sizeof(*outer));
+    assert(inner && outer);
+    *inner = (struct task_epoll){0};
+    *outer = (struct task_epoll){0};
+    kernel_wait_queue_init(&inner->waiters);
+    kernel_wait_queue_init(&outer->waiters);
+    current.files[0] = (struct task_file){.used = 1, .flags = TASK_FILE_FLAG_EVENTFD};
+    current.files[1] = (struct task_file){.used = 1, .flags = TASK_FILE_FLAG_EPOLL,
+        .aux = (uintptr_t)inner};
+    current.files[2] = (struct task_file){.used = 1, .flags = TASK_FILE_FLAG_EPOLL,
+        .aux = (uintptr_t)outer};
+
+    struct epoll_event interest = {.events = EPOLLIN, .data = 42};
+    struct epoll_event event = {0};
+    assert(!syscall_epoll_ctl(5, EPOLL_CTL_ADD, 4, (uintptr_t)&interest));
+    assert(syscall_epoll_wait(5, (uintptr_t)&event, 1, -1) == KERNEL_SYSCALL_BLOCKED);
+    assert(current.state == TASK_BLOCKED && current.waiting_queue);
+    uint32_t epoll_mask = kernel_poll_source_mask(KERNEL_POLL_SOURCE_EPOLL_CTL, (uintptr_t)inner) |
+                          kernel_poll_source_mask(KERNEL_POLL_SOURCE_EPOLL_CTL, (uintptr_t)outer);
+    uintptr_t unrelated = 1;
+    while (kernel_poll_source_mask(KERNEL_POLL_SOURCE_EPOLL_CTL, unrelated) & epoll_mask)
+        ++unrelated;
+    kernel_poll_recheck_source(KERNEL_POLL_SOURCE_EPOLL_CTL, unrelated);
+    assert(current.state == TASK_BLOCKED && current.waiting_queue);
+
+    /* A concurrent inner ADD makes a pre-ready eventfd visible to the outer
+     * wait. The outer scan observes the ready watch without consuming it. */
+    current.files[0].aux = 1;
+    interest.data = 43;
+    assert(!syscall_epoll_ctl(4, EPOLL_CTL_ADD, 3, (uintptr_t)&interest));
+    assert(current.state == TASK_READY && !current.waiting_queue);
+    current.state = TASK_RUNNING;
+    assert(syscall_epoll_wait(5, (uintptr_t)&event, 1, -1) == 1 && event.data == 42);
+    assert(syscall_epoll_wait(4, (uintptr_t)&event, 1, 0) == 1 && event.data == 43);
+
+    struct task_file *counter = task_file_for_io(&current, 3);
+    assert(counter);
+    counter->aux = 0;
+    assert(syscall_epoll_wait(5, (uintptr_t)&event, 1, -1) == KERNEL_SYSCALL_BLOCKED);
+    assert(current.state == TASK_BLOCKED && current.waiting_queue);
+    counter->aux = 1;
+    kernel_poll_readiness_notify_source(KERNEL_POLL_SOURCE_FILE, (uintptr_t)counter, POLLIN);
+    assert(current.state == TASK_READY && !current.waiting_queue);
+    current.state = TASK_RUNNING;
+    assert(syscall_epoll_wait(5, (uintptr_t)&event, 1, -1) == 1 && event.data == 42);
+
+    clear_task_file(&current.files[2]);
+    clear_task_file(&current.files[1]);
+    clear_task_file(&current.files[0]);
+    current.files[0] = receiver;
+    puts("PASS nested epoll control and provider wake routing");
 }
 
 int main(void)
@@ -361,6 +549,9 @@ int main(void)
     assert(current.state == TASK_BLOCKED);
     assert(current.wake_tick == fake_ticks + 1);
     assert(kernel_poll_wait_registered(&current));
+    /* A write to a different socket must not reschedule this waiter. */
+    kernel_poll_readiness_notify_source(KERNEL_POLL_SOURCE_UNIX, writer->handle, POLLIN);
+    assert(current.state == TASK_BLOCKED && kernel_poll_wait_registered(&current));
     assert(task_socket_write(&writer_file, "x", 1) == 1);
     assert(fake_ticks == 100);
     assert(current.state == TASK_READY);
@@ -412,6 +603,12 @@ int main(void)
     assert(!current.poll_deadline_ticks && !current.waiting_queue);
     assert(!kernel_poll_wait_registered(&current));
     check_unix_write_edge(&writer_file);
+    check_scoped_udp_poll();
+    check_non_socket_poll_kind();
+    check_scoped_epoll(TASK_FILE_KIND_NETLINK);
+    check_scoped_epoll(TASK_FILE_KIND_SIGNALFD);
+    puts("PASS UDP, netlink and signalfd wait isolation and readiness");
+    check_nested_epoll_wake_scope();
     clear_task_file(&current.files[0]);
     clear_task_file(&writer_file);
     puts("PASS poll readiness wake, stopped/exited cleanup, finite timeout, and nfds=0 fallback");

@@ -46,8 +46,14 @@ struct task_file *task_file_for_fd(struct task *task, int fd)
 int task_allocate_fd(struct task *task, int minimum, struct task_file **out)
 { (void)task; assert(!minimum); if (descriptor.used) return -LINUX_EMFILE; descriptor.used = 1; *out = &descriptor; return 3; }
 void sched_signalfd_reconfigure(struct task *task) { assert(task == current); ++reconfigured; }
-void sched_notify_runnable(void) { ++runnable_notifications; }
-void sched_wake_interruptible(struct task *task) { (void)task; assert(0); }
+/** @brief Model a scheduler wake while preserving blocked vfork waiters. */
+void sched_wake_interruptible(struct task *task)
+{
+    if (!task || task->state != TASK_BLOCKED || task->vfork_child) return;
+    task->wake_tick = 0;
+    task->state = TASK_READY;
+    ++runnable_notifications;
+}
 void sched_signal_wait_current(uint64_t deadline)
 { assert(!deadline); ++sleeps; current->state = TASK_BLOCKED; }
 
