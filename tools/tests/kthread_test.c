@@ -15,6 +15,8 @@ int main(void){fputs("FAIL: kernel tasks have no resumable stack or sleep/wakeup
 #include <linux/errno.h>
 static uint64_t irq=512,ticks,scheduler_us;
 static unsigned phase,body_calls,pins,allocations;
+static unsigned broadcasts,kicks[2];
+static uint32_t cpu_id;
 static bool live=true;
 static struct task *identity;
 static struct module owner;
@@ -23,15 +25,16 @@ static void (*release_resource)(void *);
 static void *resource;
 uint64_t kernel_irq_save(void){uint64_t old=irq;irq=0;return old;}
 void kernel_irq_restore(uint64_t flags){irq=flags;}
-uint32_t smp_current_cpu(void){return 0;}
-uint32_t smp_cpu_count(void){return 1;}
-bool smp_cpu_online(uint32_t cpu){return cpu==0;}
+uint32_t smp_current_cpu(void){return cpu_id;}
+uint32_t smp_cpu_count(void){return 2;}
+bool smp_cpu_online(uint32_t cpu){return cpu<2;}
 void smp_membarrier_poll(void){}
 uint64_t time_ticks(void){return ticks;}
 uint64_t time_work_counter_us(void){return 0;}
 uint64_t sched_kernel_clock_us(void){return scheduler_us;}
-void sched_notify_runnable(void){}
-void kernel_workqueue_wake_workers(void){sched_notify_runnable();}
+void sched_notify_runnable(void){++broadcasts;}
+void sched_notify_cpu_runnable(uint32_t cpu){assert(cpu<2);++kicks[cpu];}
+void kernel_workqueue_wake_workers(void){}
 void *kernel_malloc(size_t bytes){void *p=malloc(bytes);if(p)++allocations;return p;}
 void kernel_free(void *p){if(p){assert(allocations);--allocations;free(p);}}
 bool module_execution_get(struct module *m){if(!m)return true;assert(m==&owner);if(!live)return false;++pins;return true;}
@@ -39,7 +42,7 @@ void module_execution_put(struct module *m){if(m){assert(m==&owner && pins);--pi
 int module_add_resource(struct module *m,int (*stop)(void *),void (*drop)(void *),void *p)
 {assert(m==&owner && !resource);quiesce=stop;release_resource=drop;resource=p;return 0;}
 struct task *sched_create_kernel_task(const char *name,uint64_t entry,uint64_t low,uint64_t top,uint32_t cpu)
-{(void)name;assert(entry && low && top>low && !cpu);struct task *t=calloc(1,sizeof(*t));if(t){t->pid=77;t->kind=TASK_KIND_KERNEL;t->state=TASK_BLOCKED;t->stack_low=low;t->stack_top=top;}return t;}
+{(void)name;assert(entry && low && top>low && cpu<2);struct task *t=calloc(1,sizeof(*t));if(t){t->pid=77+cpu;t->kind=TASK_KIND_KERNEL;t->state=TASK_BLOCKED;t->stack_low=low;t->stack_top=top;}return t;}
 void sched_kernel_task_state(struct task *t,unsigned state){t->state=state;}
 void sched_destroy_kernel_task(struct task *t){assert(t && t!=identity);free(t);}
 void sched_kernel_context_enter(struct task *t,struct kernel_sched_context *c)
@@ -92,6 +95,41 @@ static int queue_worker(void *unused)
 /** @brief A wake must survive while the thread is already ready after yielding. */
 static int ready_wake(void *unused)
 {(void)unused;phase=8;assert(!kthread_yield());assert(!kthread_sleep_until(time_ticks()+100));phase=9;return 0;}
+/** @brief Exercise explicit wakes, timeout batching and stop on the bound CPU. */
+static int remote_sleep(void *unused)
+{
+    (void)unused;
+    assert(smp_current_cpu()==1 && kthread_current());
+    assert(!kthread_sleep_until(time_ticks()+10));
+    assert(!kthread_sleep_until(UINT64_MAX));
+    assert(kthread_should_stop());
+    return 29;
+}
+static void test_bound_notifications(void)
+{
+    struct kthread *first=NULL,*second=NULL;
+    assert(!kthread_create(remote_sleep,NULL,"remote1",NULL,1,&first));
+    assert(!kthread_create(remote_sleep,NULL,"remote2",NULL,1,&second));
+    assert(kthread_wake(first) && kthread_wake(first));
+    assert(!broadcasts && !kicks[0] && kicks[1]==1);
+    assert(kthread_wake(second) && kicks[1]==2 && !kthread_runnable());
+    cpu_id=1;
+    assert(dispatch()==1 && dispatch()==1 && !kthread_runnable());
+    cpu_id=0;
+    ticks+=9;kthread_tick();
+    assert(kicks[1]==2);
+    ++ticks;kthread_tick();
+    assert(kicks[1]==3 && !kicks[0] && !broadcasts);
+    cpu_id=1;
+    assert(dispatch()==1 && dispatch()==1 && !kthread_runnable());
+    int result;
+    assert(!kthread_stop(first,&result) && result==29 && kicks[1]==4);
+    assert(!kthread_stop(second,&result) && result==29 && kicks[1]==5);
+    assert(!kthread_destroy(first) && !kthread_destroy(second));
+    assert(!allocations && !broadcasts && !kicks[0] && kicks[1]==5);
+    cpu_id=0;
+    ticks=0;
+}
 /** @brief A wake between predicate and park must survive an intervening IRQ switch. */
 static int wake_then_preempt(void *unused)
 {
@@ -109,6 +147,7 @@ static int budget_thread(void *unused)
 int main(void)
 {
     struct kthread *t=NULL;int result=-1;
+    test_bound_notifications();
     assert(!kthread_create(sequence,&phase,"test",NULL,0,&t));
     assert(!kthread_runnable());assert(kthread_wake(t));assert(dispatch()==1 && phase==1);
     assert(dispatch()==1 && phase==2);assert(!kthread_runnable() && !dispatch());

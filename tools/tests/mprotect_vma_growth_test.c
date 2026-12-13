@@ -460,6 +460,90 @@ static void clear_setup_vmas(void)
         *sched_task_vma_at(current, i) = (struct task_vma){0};
 }
 
+/** @brief Revalidate the last VMA after growth, removal, reuse and a split. */
+static void test_vma_lookup_hint(void)
+{
+    setup(1);
+    struct task_address_space_state *mm = sched_task_mm(current);
+    mm->vma_lookup_hint = UINT32_MAX;
+    const uint32_t last = SCHED_TASK_VMA_MAX;
+    assert(task_vma_containing(current, base, base + PAGE_SIZE) ==
+           sched_task_vma_at(current, last));
+    unsigned capacity = sched_task_vma_capacity(current);
+    assert(sched_task_vma_at(current, capacity));
+    struct task_vma *vma = sched_task_vma_at(current, last);
+    lock_slot_visits = 0;
+    track_lock_slots = true;
+    for (unsigned i = 0; i < 5; ++i)
+        assert(task_vma_containing(current, base + i * PAGE_SIZE,
+                                   base + (i + 1) * PAGE_SIZE) == vma);
+    track_lock_slots = false;
+    assert(lock_slot_visits == 5);
+    vma->used = 0;
+    assert(!task_vma_containing(current, base, base + PAGE_SIZE));
+    vma->used = 1;
+    vma->start += PAGE_SIZE;
+    *sched_task_vma_at(current, capacity) = (struct task_vma){
+        .used = 1, .start = base, .end = base + PAGE_SIZE,
+    };
+    assert(!task_vma_containing(current, base, base + PAGE_SIZE * 2));
+    assert(task_vma_containing(current, base, base + PAGE_SIZE) ==
+           sched_task_vma_at(current, capacity));
+    teardown();
+}
+
+/** @brief Search dense unordered reservations with bounded slot visits in both directions. */
+static void test_mmap_gap_search(void)
+{
+    const unsigned dense_pages = 256;
+    setup(dense_pages - SCHED_TASK_VMA_MAX);
+    const uint64_t low = RELIEFNT_KERNEL_HOLE_END;
+    const uint64_t top = task_mmap_top(current);
+    const uint64_t length = 2 * PAGE_SIZE;
+
+    for (unsigned down = 0; down < 2; ++down) {
+        clear_setup_vmas();
+        for (unsigned i = 0; i < dense_pages; ++i) {
+            unsigned page = (i * 73) % dense_pages;
+            if (page == 23) continue; /* This one-page gap cannot fit the request. */
+            uint64_t start = down ? top - (page + 1) * PAGE_SIZE : low + page * PAGE_SIZE;
+            *sched_task_vma_at(current, i) = (struct task_vma){
+                .used = 1, .start = start, .end = start + PAGE_SIZE,
+            };
+        }
+        /* A backed PTE without VMA metadata also excludes an otherwise free base. */
+        uint64_t edge = down ? top - (dense_pages + 1) * PAGE_SIZE
+                             : low + dense_pages * PAGE_SIZE;
+        assert(address_space_map_user_page(sched_task_as(current), edge,
+                                           mm_alloc_page(), RELIEFNT_PAGE_NOEXEC));
+        uint64_t expected = down ? edge - length : edge + PAGE_SIZE;
+        lock_slot_visits = 0;
+        track_lock_slots = true;
+        uint64_t result = down ? task_find_file_mmap_region(current, length)
+                               : task_find_mmap_region(current, length);
+        track_lock_slots = false;
+        assert(result == expected);
+        fprintf(stderr, "mmap %s dense gap VMA visits: %llu\n",
+                down ? "top-down" : "bottom-up", lock_slot_visits);
+        assert(lock_slot_visits <= dense_pages * 8u);
+
+        /* A huge lazy VMA must be skipped without walking its unbacked pages. */
+        clear_setup_vmas();
+        const uint64_t span = 1ULL << 40;
+        *sched_task_vma_at(current, 0) = (struct task_vma){
+            .used = 1, .start = down ? top - span : low, .end = down ? top : low + span,
+        };
+        lock_slot_visits = 0;
+        track_lock_slots = true;
+        result = down ? task_find_file_mmap_region(current, length)
+                      : task_find_mmap_region(current, length);
+        track_lock_slots = false;
+        assert(result == (down ? top - span - length : low + span));
+        assert(lock_slot_visits <= dense_pages * 4u);
+    }
+    teardown();
+}
+
 /** @brief Reset instrumentation before one production population operation. */
 static void reset_population_stats(void)
 {
@@ -2948,6 +3032,9 @@ static void test_reclaim_context_emergency_page(void)
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "mmap-gap-search")) {
+        test_mmap_gap_search(); return 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "private-mprotect-tlb")) {
         test_private_mprotect_flushes_remote_translations(); return 0;
     }
@@ -2998,6 +3085,8 @@ int main(int argc, char **argv)
         test_checked_provider_failure_preserves_locks(); return 0;
     }
     test_reclaim_context_emergency_page();
+    test_vma_lookup_hint();
+    test_mmap_gap_search();
     test_linux_map_denywrite_ignored();
     test_population_many_guard_search_budget();
     test_population_local_eio_then_healthy();

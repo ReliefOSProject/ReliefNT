@@ -7,18 +7,25 @@ static uint64_t user_dispatch_started[SMP_MAX_CPUS];
  * @return True if at least one bound context may be dispatched. */
 bool kthread_runnable(void)
 {uint32_t cpu=smp_current_cpu();return cpu<SMP_MAX_CPUS && __atomic_load_n(&kthread_ready_count[cpu],__ATOMIC_ACQUIRE)!=0;}
-/** @brief Wake expired sleepers without acquiring the execution writer.
- * Timer/IRQ safe; the retained thread stack is not entered here. */
+/** @brief Queue expired sleepers and notify each affected CPU once.
+ * Timer/IRQ safe without the execution writer; no thread stack is entered. */
 void kthread_tick(void)
 {
-    uint64_t flags;bool woke=false;kernel_spin_lock_irqsave(&kthread_lock,&flags);
+    uint64_t flags,woke=0;
+    kernel_spin_lock_irqsave(&kthread_lock,&flags);
     uint64_t now=time_ticks();
     for(struct kthread *t=kthread_all;t;t=t->all_next)
         if(t->started && !t->finished && !t->running && !t->queued && t->deadline &&
            t->deadline!=UINT64_MAX && t->deadline<=now) {
-            t->deadline=0;kthread_enqueue_locked(t);woke=true;
+            t->deadline=0;
+            if(kthread_enqueue_locked(t))woke|=1ULL<<t->cpu;
         }
-    kernel_spin_unlock_irqrestore(&kthread_lock,flags);if(woke)sched_notify_runnable();
+    kernel_spin_unlock_irqrestore(&kthread_lock,flags);
+    while(woke){
+        uint32_t cpu=(uint32_t)__builtin_ctzll(woke);
+        woke&=woke-1;
+        sched_notify_cpu_runnable(cpu);
+    }
 }
 /** @brief Save one running thread while keeping wake/park publication atomic.
  * @param sleep True for predicate/event sleep. @param deadline Absolute tick.

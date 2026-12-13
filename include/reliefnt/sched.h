@@ -211,6 +211,9 @@ int sched_set_task_affinity(uint32_t pid, uint64_t mask);
  * Caller retains the execution transaction or scheduler lifetime protection through use. No task reference is acquired and the pointer must not survive scheduling or task retirement.
  */
 struct task *sched_current_task(void);
+/** @brief Resolve a global PID under execution ownership or scheduler protection.
+ * @param pid Scheduler identity. @return Borrowed matching task or NULL.
+ */
 struct task *sched_find(uint32_t pid);
 /**
  * @brief Borrow one task slot without allocating a bounded snapshot array.
@@ -331,15 +334,22 @@ bool sched_try_resume_current_user_frame(const struct trap_frame *frame);
 /** Release this CPU's ownership after its current task was marked EXITED. */
 void sched_quiesce_exited_current(void);
 /**
- * @brief Retire the old CR3 and reserve the next eligible task on this CPU.
+ * @brief Retire the old task and reserve the next eligible task on this CPU.
  * Caller holds the execution transaction, has saved the live user frame,
- * and has interrupts disabled. Even an idle return retires the old task.
+ * and has interrupts disabled. Switching to a task sharing the exact MM
+ * can leave its root loaded; a different MM or idle retires the old root.
  * @return CPU-reserved task, or NULL with the kernel CR3 active.
  */
 struct task *sched_select_next_user(void);
 /* Query the local CPU's tick/wakeup reschedule request before taking the
  * returning-task fast path. Other CPUs clear only their own request. */
 bool sched_current_cpu_needs_resched(void);
+/** @brief Change a task's state and publish it to the fair candidate scan.
+ * @param task Live scheduler task. @param state New state.
+ * Caller holds scheduler_lock. This does not change frame ownership or
+ * request rescheduling. Leaving TASK_BLOCKED disarms any child-event sleep.
+ */
+void sched_task_set_state_locked(struct task *task, enum task_state state);
 /**
  * @brief Request scheduling after publishing a runnable task.
  * Caller serializes the task-state transition. Marks online CPUs pending and
@@ -347,6 +357,12 @@ bool sched_current_cpu_needs_resched(void);
  * or acquires scheduler_lock, so the caller may already hold that lock.
  */
 void sched_notify_runnable(void);
+/** @brief Notify only the CPU eligible to run a freshly queued bound context.
+ * @param cpu Fixed logical CPU from the published run queue. Invalid or
+ * offline remote destinations are ignored. Coalesces a pending notification,
+ * does not acquire scheduler_lock, and never waits for a context switch.
+ */
+void sched_notify_cpu_runnable(uint32_t cpu);
 /* Reclaim the task just saved by this CPU when no other task is runnable. */
 struct task *sched_reclaim_current_user(void);
 struct trap_frame *sched_task_frame(struct task *task);
@@ -627,15 +643,27 @@ int sched_kill_user_tasks_for_logout(uint32_t uid, uint32_t session_id,
  */
 int sched_child_exit_info(struct linux_siginfo *info, const struct task *task,
                           const struct pid_namespace *viewer);
+/** @brief Wake the natural parent and tracer groups to recheck their waits.
+ * @param child Child whose wait state or eligibility changed.
+ * Caller holds scheduler_lock. Does not deliver a signal or release its frame.
+ */
+void sched_child_wait_notify_locked(const struct task *child);
+
+/* Kernel-only option: arm the current caller for a child event if none is ready.
+ * Native wait syscall front doors validate user-supplied flags separately. */
+#define SCHED_WAIT_BLOCK 0x10000000u
+
 /**
  * @brief Observe child events or consume a quiescent zombie, logging a successful reap after unlock.
  * @param waiter_pid Waiting task identifier.
  * @param wanted_pid Child or process-group selector using waitpid semantics.
- * @param options Wait-event selection and WNOWAIT flags.
+ * @param options Native wait-event flags and optional SCHED_WAIT_BLOCK.
  * @param status Optional output wait status.
  * @param info Optional output child siginfo.
  * @return Child PID on an observed event, zero without a matching child,
- * -2 for an absent waiter, or -RELIEFOS_EAGAIN while a matching child is pending.
+ * -2 for an absent waiter, or -RELIEFOS_EAGAIN if no event can be returned yet.
+ * KERNEL_SYSCALL_BLOCKED means the blocking caller must recheck after a child
+ * event or signal, with no dependency on storage progress.
  * The caller must not hold scheduler_lock; resource teardown and diagnostics
  * execute outside it. WNOWAIT observes without consuming or logging a reap.
  */
@@ -644,9 +672,11 @@ int64_t sched_wait_reap(uint32_t waiter_pid, int32_t wanted_pid,
 struct linux_rusage;
 /** @brief Observe or reap only the child named by a retained PID object.
  * @param waiter_pid Calling task ID. @param identity Borrowed PID object.
- * @param options Linux wait-event flags. @param info Optional kernel siginfo output.
+ * @param options Native wait flags and optional SCHED_WAIT_BLOCK.
+ * @param info Optional kernel siginfo output.
  * @param usage Optional kernel resource usage output, written only for an event.
- * @return Child PID on an event, zero without an eligible child, or negative errno.
+ * @return Child PID, zero without an eligible child, negative errno, or
+ * KERNEL_SYSCALL_BLOCKED for an armed blocking wait.
  * Call under execution ownership without scheduler_lock.
  */
 int64_t sched_wait_identity(uint32_t waiter_pid, const struct task_identity *identity,

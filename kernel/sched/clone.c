@@ -94,7 +94,7 @@ uint32_t vfork_child_done_locked(struct task *child)
     uint32_t tracer_pid = ptrace_vfork_done_locked ? ptrace_vfork_done_locked(parent, child) : 0;
     if (parent->state == TASK_BLOCKED) {
         parent->wake_tick = 0;
-        parent->state = TASK_READY;
+        sched_task_set_state_locked(parent, TASK_READY);
         sched_request_reschedule_for_wake(parent);
     }
     return tracer_pid;
@@ -441,6 +441,7 @@ int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flag
      * a CLONE_THREAD child resolves timer operations through its leader. */
     child->timers = NULL;
     child->next_posix_timer_id = 0;
+    child->child_waiting = false;
     child->waiting_queue = NULL;
     child->wait_next = NULL;
     child->wait_prev = NULL;
@@ -666,7 +667,7 @@ int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flag
     child->retired_user_ticks = child->retired_system_ticks = 0;
     if (cgroup2_fork_commit) cgroup2_fork_commit(child, parent);
     ++proc_created;
-    child->state = TASK_READY;
+    sched_task_set_state_locked(child, TASK_READY);
     uint32_t tracer_pid = ptrace_fork_locked ? ptrace_fork_locked(parent, child, flags) : 0;
     if (child->state == TASK_READY) sched_request_reschedule_for_wake(child);
     kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);

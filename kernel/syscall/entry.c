@@ -31,6 +31,7 @@ static bool syscall_trace_task(const struct task *task);
  * @param task Calling task under execution ownership, or NULL.
  * @param number Linux syscall number.
  * @param fd Descriptor argument as signed low-32 bits; mmap uses argument five.
+ * Numeric waitid selectors pass -1 and do not acquire a file description.
  * @param arg2 Third syscall argument for finit_module flag preflight, or mmap
  * fourth-argument flags so anonymous mappings ignore their numeric descriptor;
  * fcntl uses its unsigned command to admit only byte-range lock operations.
@@ -166,7 +167,7 @@ static int task_begin_syscall_io(struct task *task, uint64_t number, int32_t fd,
          ((command >= LINUX_F_GETLK && command <= LINUX_F_SETLKW) ||
           (command >= LINUX_F_OFD_GETLK && command <= LINUX_F_OFD_SETLKW))) ||
         number == __NR_fsconfig || number == __NR_fsmount || number == __NR_move_mount ||
-        number == __NR_pidfd_send_signal || number == LINUX_SYS_WAITID ||
+        number == __NR_pidfd_send_signal || (number == LINUX_SYS_WAITID && fd >= 0) ||
         number == LINUX_SYS_READ || number == LINUX_SYS_WRITE ||
         number == LINUX_SYS_EPOLL_WAIT || number == LINUX_SYS_EPOLL_PWAIT ||
         number == LINUX_SYS_EPOLL_PWAIT2 ||

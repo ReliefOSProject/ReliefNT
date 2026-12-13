@@ -211,7 +211,18 @@ static void check_ptrace(struct task *tracer)
 
     assert(!syscall_ptrace(tracer, LINUX_PTRACE_SINGLESTEP, tracee->pid, 0, 0));
     assert(tracee->state == TASK_READY && (tracee->frame.rflags & (1u << 8)));
+    struct kernel_signal_action *sigchld = &sched_task_actions(tracer)[LINUX_SIGCHLD];
+    struct kernel_signal_action saved_action = *sigchld;
+    sigchld->handler = 1; /* Trace waits must not depend on signal delivery. */
+    current_task[0] = tracer;
+    current_pid[0] = tracer->pid;
+    tracer->state = TASK_RUNNING;
+    assert(sched_wait_reap(tracer->pid, (int32_t)tracee->pid,
+                           LINUX_WEXITED | SCHED_WAIT_BLOCK, NULL, NULL) ==
+           KERNEL_SYSCALL_BLOCKED);
     assert(ptrace_trap(tracee, &tracee->frame) && tracee->state == TASK_STOPPED);
+    assert(tracer->state == TASK_READY && !tracer->wake_tick);
+    *sigchld = saved_action;
     int status = 0;
     assert(sched_wait_reap(tracer->pid, (int32_t)tracee->pid, LINUX_WSTOPPED,
                            &status, NULL) == tracee->pid);

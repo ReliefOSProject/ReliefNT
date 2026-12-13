@@ -16,7 +16,7 @@ extern bool syscall_mm_unmap_file_page(const struct storage_node *, uint64_t, ui
 #define PAGE_CACHE_MAX 4096u
 #define PAGE_CACHE_OVERFLOW_ENTRIES 64u
 #define PAGE_CACHE_PAGE_SIZE 4096ULL
-#define PAGE_CACHE_BUFFERED_MAX_PAGES (128u * 1024u * 1024u / PAGE_CACHE_PAGE_SIZE)
+#define PAGE_CACHE_BUFFERED_MAX_PAGES (256u * 1024u * 1024u / PAGE_CACHE_PAGE_SIZE)
 
 struct page_cache_overflow;
 struct page_cache_entry;
@@ -28,9 +28,9 @@ struct page_cache_entry {
     uint8_t size_authoritative;
     uint8_t dirty;
     uint8_t writeback;
-    bool buffered;
     bool stale;
     bool key_size_uniform;
+    uint32_t idle_limit;
     uint32_t refs;
     uint32_t valid_bytes;
     uint64_t phys;
@@ -609,11 +609,13 @@ static void retain_entry(struct page_cache_entry *entry)
     if (entry->refs != UINT32_MAX) ++entry->refs;
 }
 
-/* Buffered reads can grow to their limit. Ordinary loads prefer free slots,
- * and faults leave eviction to the outer reclaimer. Caller holds cache_lock. */
+/** @brief Find space under cache_lock without evicting for a fault or its neighbors.
+ * @param fault Forbid eviction. @param read_limit Optional admission limit in pages.
+ * @return A free or replaceable slot, or NULL when none is available.
+ */
 static struct page_cache_entry *find_slot(bool fault, uint32_t read_limit)
 {
-    if (read_limit && cache_report.resident >= read_limit) return idle_head;
+    if (read_limit && cache_report.reclaimable >= read_limit) return fault ? NULL : idle_head;
     CACHE_PROBE(3);
     if (fixed_free) return fixed_free;
     CACHE_PROBE(3);
@@ -757,7 +759,7 @@ static uint64_t alloc_buffered_page(const struct buffered_page *input)
  * @param loader Provider of the complete reproducible page for a mapping load.
  * @param context Borrowed loader context or fully initialized buffered data.
  * @param fault True to defer all clean replacement and reclaim to fault pressure.
- * @param read_limit Maximum resident pages after optional buffered admission,
+ * @param read_limit Maximum idle clean pages after optional buffered admission,
  * or zero for an ordinary mapping load.
  * @param phys Required output for a retained load, NULL for optional read
  * admission. @return Zero, PAGE_CACHE_FULL,
@@ -783,7 +785,7 @@ static int page_cache_load_internal(const struct storage_node *node, uint64_t of
         struct page_cache_entry *entry = find_entry(node, offset);
         if (entry) {
             if (read_limit) {
-                extend_buffered_page(entry, node, context, 0);
+                if (!fault) extend_buffered_page(entry, node, context, 0);
                 kernel_spin_unlock_irqrestore(&cache_lock, flags);
                 kernel_free(spare);
                 return 0;
@@ -801,7 +803,7 @@ static int page_cache_load_internal(const struct storage_node *node, uint64_t of
             kernel_spin_unlock_irqrestore(&cache_lock, flags);
             kernel_free(spare); return -1;
         }
-        bool capped = read_limit && cache_report.resident >= read_limit;
+        bool capped = read_limit && cache_report.reclaimable >= read_limit;
         bool available = find_slot(fault, read_limit) || (!capped && spare);
         kernel_spin_unlock_irqrestore(&cache_lock, flags);
         if (available) break;
@@ -832,7 +834,7 @@ static int page_cache_load_internal(const struct storage_node *node, uint64_t of
         struct page_cache_entry *entry = find_entry(node, offset);
         if (entry) {
             if (read_limit) {
-                extend_buffered_page(entry, node, context, 0);
+                if (!fault) extend_buffered_page(entry, node, context, 0);
                 kernel_spin_unlock_irqrestore(&cache_lock, flags);
                 mm_free_page(page);
                 kernel_free(spare);
@@ -848,7 +850,7 @@ static int page_cache_load_internal(const struct storage_node *node, uint64_t of
             if (result<0) { page_cache_release(existing); return -1; }
             *phys=existing; return 0;
         }
-        bool capped = read_limit && cache_report.resident >= read_limit;
+        bool capped = read_limit && cache_report.reclaimable >= read_limit;
         entry = find_slot(fault, read_limit);
         if (!entry && spare && !capped) {
             overflow_link(spare); spare = NULL;
@@ -860,7 +862,7 @@ static int page_cache_load_internal(const struct storage_node *node, uint64_t of
             uint32_t valid = page_valid_bytes(node->size, offset);
             *entry = (struct page_cache_entry){.used = 1,
                 .clean = reloadable_node(node) && valid,
-                .buffered = read_limit != 0,
+                .idle_limit = read_limit,
                 .size_authoritative = read_limit != 0,
                 .key_size_uniform = read_limit && valid == PAGE_CACHE_PAGE_SIZE,
                 .refs = phys ? 1 : 0, .valid_bytes = valid,
@@ -908,7 +910,8 @@ int page_cache_load_fault(const struct storage_node *node, uint64_t offset,
 /** @brief Release one retained cache reference.
  * @param phys Owned aligned cache frame; zero or unknown is a no-op.
  * Ordinary idle clean overflow and stale pages are detached under cache_lock
- * and returned outside it. Buffered entries may stay on the clean eviction list.
+ * and returned outside it. Buffered overflow pages may stay on the clean
+ * eviction list only while the idle budget permits it.
  */
 void page_cache_release(uint64_t phys)
 {
@@ -923,7 +926,8 @@ void page_cache_release(uint64_t phys)
         bool now_reclaimable=reclaimable(entry);
         if (last && now_reclaimable) idle_add(entry);
         struct page_cache_overflow *owner=entry->owner;
-        if ((now_reclaimable && (entry->stale || (owner && !entry->buffered))) ||
+        bool drop_overflow = owner && cache_report.reclaimable > entry->idle_limit;
+        if ((now_reclaimable && (entry->stale || drop_overflow)) ||
             (entry->retired && !entry->refs))
             released = detach_and_trim(entry, &empty);
     }
@@ -1021,18 +1025,71 @@ uint32_t page_cache_read_prefix(const struct storage_node *node, uint64_t offset
     return copied;
 }
 
-void page_cache_store_read(const struct storage_node *node, uint64_t offset,
-                           const void *bytes, uint32_t length)
+/** @brief Bound optional admissions to one eighth of RAM or 256 MiB.
+ * @param extra_kib Additional free headroom for an entire speculative window.
+ * @return Idle page limit, zero when free memory is low.
+ */
+static uint32_t buffered_read_limit(uint32_t extra_kib)
 {
-    if (!length || length > UINT64_MAX - offset || !reloadable_node(node)) return;
-    /* Buffered reads share up to one eighth of RAM or 128 MiB of idle
-     * retention. Stop optional allocations before free memory runs low. */
     uint64_t memory_kib = mm_total_memory_kib();
     uint64_t pages = memory_kib / (8 * (PAGE_CACHE_PAGE_SIZE / 1024));
     uint32_t limit = pages < PAGE_CACHE_BUFFERED_MAX_PAGES ? pages : PAGE_CACHE_BUFFERED_MAX_PAGES;
     uint64_t floor = memory_kib / 32;
     if (floor < 1024) floor = 1024;
-    bool admit = limit && mm_free_memory_kib() > floor;
+    return limit && mm_free_memory_kib() > floor + extra_kib ? limit : 0;
+}
+
+/** @copydoc page_cache_read_window */
+uint32_t page_cache_read_window(const struct storage_node *node, uint64_t offset,
+                                uint64_t *start)
+{
+    if (!node || !start || (offset & (PAGE_CACHE_PAGE_SIZE - 1)) ||
+        offset >= node->size || node->size - offset < PAGE_CACHE_PAGE_SIZE ||
+        !reloadable_node(node)) return 0;
+    uint32_t limit = buffered_read_limit(PAGE_CACHE_READ_WINDOW / 1024);
+    if (!limit) return 0;
+    uint64_t base = offset & ~((uint64_t)PAGE_CACHE_READ_WINDOW - 1);
+    uint64_t end = node->size & ~(PAGE_CACHE_PAGE_SIZE - 1);
+    if (end - base > PAGE_CACHE_READ_WINDOW) end = base + PAGE_CACHE_READ_WINDOW;
+    uint64_t first = offset, last = offset + PAGE_CACHE_PAGE_SIZE, flags;
+    kernel_spin_lock_irqsave(&cache_lock, &flags);
+    if (cache_report.reclaimable + (end - base) / PAGE_CACHE_PAGE_SIZE <= limit &&
+        !find_entry(node, offset)) {
+        while (first > base && !find_entry(node, first - PAGE_CACHE_PAGE_SIZE))
+            first -= PAGE_CACHE_PAGE_SIZE;
+        while (last < end && !find_entry(node, last)) last += PAGE_CACHE_PAGE_SIZE;
+    }
+    kernel_spin_unlock_irqrestore(&cache_lock, flags);
+    *start = first;
+    return last - first > PAGE_CACHE_PAGE_SIZE ? (uint32_t)(last - first) : 0;
+}
+
+/** @copydoc page_cache_store_neighbors */
+void page_cache_store_neighbors(const struct storage_node *node, uint64_t start,
+                                const void *data, uint32_t length, uint64_t offset)
+{
+    if (!node || !data || !reloadable_node(node) || length > PAGE_CACHE_READ_WINDOW ||
+        ((start | length | offset) & (PAGE_CACHE_PAGE_SIZE - 1)) ||
+        offset < start || offset - start >= length ||
+        start >= node->size || length > node->size - start) return;
+    uint32_t limit = buffered_read_limit(length / 1024);
+    if (!limit) return;
+    for (uint32_t pos = 0; pos < length; pos += PAGE_CACHE_PAGE_SIZE) {
+        if (start + pos == offset) continue;
+        struct buffered_page load = {.bytes = (const uint8_t *)data + pos,
+                                     .length = PAGE_CACHE_PAGE_SIZE};
+        if (page_cache_load_internal(node, start + pos, NULL, &load, NULL, true, limit))
+            break;
+    }
+}
+
+/** @copydoc page_cache_store_read */
+void page_cache_store_read(const struct storage_node *node, uint64_t offset,
+                           const void *bytes, uint32_t length)
+{
+    if (!length || length > UINT64_MAX - offset || !reloadable_node(node)) return;
+    uint32_t limit = buffered_read_limit(0);
+    bool admit = limit != 0;
     const uint8_t *input = bytes;
     while (length) {
         uint64_t base = offset & ~(PAGE_CACHE_PAGE_SIZE - 1);

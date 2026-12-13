@@ -197,7 +197,9 @@ void kernel_wait_queue_remove(struct kernel_wait_queue *queue, struct task *task
 void kernel_poll_readiness_notify(void) { assert(!scheduler_lock_depth); }
 #endif
 uint64_t task_socket_cancel_receive(struct task *task) { (void)task; return 0; }
+#ifndef TASK8_WAIT_FRAME_TEST
 void task_release_syscall_file(struct task *task) { (void)task; }
+#endif
 void task_sysv_sem_exit(struct task *task) { (void)task; }
 void futex_task_exit(struct task *task) { (void)task; }
 void pty_process_session_exit(uint32_t tgid) { (void)tgid; }

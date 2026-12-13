@@ -608,7 +608,7 @@ static void timer_notify(struct task_posix_timer *timer, uint64_t periods)
                (((~target->blocked_signals | target->sigwait_mask) & bit) || target->signalfd_waiting) &&
                (!target->vfork_child || kernel_signal_fatal_pending(target))) {
         target->wake_tick = 0;
-        target->state = TASK_READY;
+        sched_task_set_state_locked(target, TASK_READY);
         sched_request_reschedule_all_online();
     }
 }

@@ -159,6 +159,48 @@ static void test_independent_observation(struct storage_volume *volume,struct st
     printf("PASS ext independent %s and actual file fault after failed reread\n",lookup ? "lookup" : "stat");
 }
 
+/** @brief Read a page on either side of a missing neighbor, then fail the neighbor.
+ * @param volume Live disk with observed data I/O. @param node Two-page test file.
+ * @param second_lba First sector of the second page.
+ */
+static void test_ext_read_around(struct storage_volume *volume, struct storage_node *node,
+                                 uint64_t second_lba)
+{
+    uint8_t buffer[8192];
+    uint64_t pin, missing, first;
+    uint32_t read;
+    assert(page_cache_read_window(node, 4096, &first) == sizeof(buffer) && !first);
+    assert(!storage_read_node(node, 4096, buffer, 4096, &read) && read == 4096);
+    assert(buffer[0] == 0x5a && buffer[4095] == 0x5a);
+    assert(page_cache_lookup(node, 4096, &missing));
+    assert(!page_cache_lookup(node, 0, &pin) && ((uint8_t *)(uintptr_t)pin)[0] == 0x5a);
+    page_cache_note_write(pin);
+    ((uint8_t *)(uintptr_t)pin)[0] = 0x77;
+    assert(!page_cache_read_window(node, 4096, &first));
+    memset(buffer, 0, sizeof(buffer));
+    page_cache_store_neighbors(node, 0, buffer, sizeof(buffer), 4096);
+    assert(((uint8_t *)(uintptr_t)pin)[0] == 0x77);
+    page_cache_release(pin);
+    page_cache_forget_node(node);
+
+    storage_ext4_cache_invalidate(volume);
+    observed_lba = second_lba;
+    observed_error = -EIO;
+    assert(!storage_read_node(node, 0, buffer, 4096, &read) && read == 4096);
+    assert(observed_reads && observed_sync && buffer[0] == 0x5a);
+    assert(!page_cache_has_inode(node));
+    observed_error = 0;
+    observed_reads = 0;
+    storage_ext4_cache_invalidate(volume);
+    storage_set_io_async_context(true);
+    assert(!storage_read_node(node, 0, buffer, 4096, &read) && read == 4096);
+    assert(!observed_reads && !page_cache_has_inode(node));
+    storage_set_io_async_context(false);
+    storage_release_task_io(sched_current_pid());
+    observed_lba = UINT64_MAX;
+    puts("PASS ext page neighbors: backward fill, dirty pins, demand fallback and async isolation");
+}
+
 /** @brief Exercise ext buffered read progress, backing changes and shared pins.
  * @param volume Mounted instance. @param node Retained identity.
  * @param first_lba First file block. @param second_lba Second file block.
@@ -171,6 +213,7 @@ static void test_buffered_read(struct storage_volume *volume, struct storage_nod
     };
     struct test_memory_disk *disk = test_memory_disk(volume);
     disk->registration.operations = &operations;
+    test_ext_read_around(volume, node, second_lba);
     struct storage_read_cursor cursor = {0};
     uint8_t buffer[8192];
     uint32_t read;

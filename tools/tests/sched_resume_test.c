@@ -58,7 +58,7 @@ static struct task *start_fixture(void)
     assert(task);
     task->pid = 41;
     task->kind = TASK_KIND_USER;
-    task->state = TASK_READY;
+    sched_task_set_state_locked(task, TASK_READY);
     task->running_cpu = SCHED_CPU_NONE;
     task->entry = RELIEFNT_USER_BASE + 0x1000;
     task->stack_top = RELIEFNT_USER_TOP - 4096;
@@ -230,7 +230,7 @@ static void test_current_reschedule_request_is_local_and_fair(void)
     assert(competitor);
     competitor->pid = 42;
     competitor->kind = TASK_KIND_USER;
-    competitor->state = TASK_READY;
+    sched_task_set_state_locked(competitor, TASK_READY);
     competitor->running_cpu = SCHED_CPU_NONE;
     competitor->entry = RELIEFNT_USER_BASE + 0x2000;
     competitor->stack_top = RELIEFNT_USER_TOP - 8192;

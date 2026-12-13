@@ -144,15 +144,13 @@ int64_t syscall_pidfd_waitid(struct task *caller, int fd, uint64_t infop, uint64
     struct linux_rusage usage;
     struct linux_rusage *usage_out = usage_ptr ? &usage : NULL;
     bool peek_only = (options & LINUX_WNOWAIT) != 0;
-    uint64_t generation = kernel_poll_readiness_generation();
+    if (!(file->flags & LINUX_O_NONBLOCK)) options |= SCHED_WAIT_BLOCK;
     int64_t result = sched_wait_identity(caller->pid, identity, options | LINUX_WNOWAIT,
                                         &info, peek_only ? usage_out : NULL);
+    if (result == KERNEL_SYSCALL_BLOCKED) return result;
     if (result == -LINUX_EAGAIN) {
-        if (!(options & LINUX_WNOHANG) && !(file->flags & LINUX_O_NONBLOCK)) {
-            if (kernel_poll_wait_current(generation, time_ticks() + 1) >= 0)
-                return KERNEL_SYSCALL_BLOCKED;
+        if (!(options & LINUX_WNOHANG) && (options & SCHED_WAIT_BLOCK))
             return KERNEL_SYSCALL_SWAP_CONTENDED;
-        }
         info = (struct linux_siginfo){0};
         if (options & LINUX_WNOHANG) result = 0;
     } else if (result == 0) {
@@ -163,6 +161,7 @@ int64_t syscall_pidfd_waitid(struct task *caller, int fd, uint64_t infop, uint64
         return KERNEL_SYSCALL_SWAP_CONTENDED;
     if (result > 0 && !peek_only) {
         result = sched_wait_identity(caller->pid, identity, options, &info, usage_out);
+        if (result == KERNEL_SYSCALL_BLOCKED) return result;
         if (result <= 0) {
             info = (struct linux_siginfo){0};
             if (result == 0) result = -LINUX_ECHILD;

@@ -18,13 +18,9 @@ static bool contended;
 static unsigned prepares;
 static struct task_file waited_pidfd;
 
-/* Only the wait front door for this fixture's one pidfd is modeled. A
- * blocking poll queue registration is outside these usercopy controls. */
+/* Only the descriptor lookup for this fixture's one pidfd is modeled. */
 struct task_file *task_file_for_io(struct task *task, int fd)
 { assert(task && fd == 7); return &waited_pidfd; }
-uint64_t kernel_poll_readiness_generation(void) { return 0; }
-int kernel_poll_wait_current(uint64_t generation, uint64_t deadline)
-{ (void)generation; (void)deadline; abort(); }
 uint64_t time_ticks(void) { return 100; }
 
 bool kernel_execution_is_outermost(void) { return execution_lock_depth==1; }
@@ -50,9 +46,7 @@ int swap_prepare_user_range(struct task *task,uint64_t address,uint64_t size,boo
 int64_t syscall_legacy_process(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);
 static struct task *wait_fixture_task(uint32_t pid)
 {
-    struct task *old=fixture_task(pid,"wait-fixture");
-    struct sched_task_object *object=calloc(1,sizeof(*object));assert(object);
-    object->task=*old;free(old);return &object->task;
+    return fixture_task(pid, "wait-fixture");
 }
 
 /** @brief Give the parent a nonidentity UID map using the real controls. */

@@ -514,10 +514,13 @@ int vfs_path_readlink(const struct vfs_path *path,char *buffer,size_t capacity,s
 #define VFS_LOOKUP_BENEATH       (1u << 7)
 #define VFS_LOOKUP_IN_ROOT       (1u << 8)
 #define VFS_LOOKUP_CACHED        (1u << 9)
+/* Internal: start was obtained from an explicit, validated directory FD. It
+ * may be attached to another live namespace; do not substitute its clone. */
+#define VFS_LOOKUP_DIRFD         (1u << 10)
 #define VFS_LOOKUP_SCOPED (VFS_LOOKUP_BENEATH | VFS_LOOKUP_IN_ROOT)
 #define VFS_LOOKUP_VALID (VFS_LOOKUP_FOLLOW | VFS_LOOKUP_PARENT | VFS_LOOKUP_MISSING | \
     VFS_LOOKUP_STAT | VFS_LOOKUP_NO_XDEV | VFS_LOOKUP_NO_MAGICLINKS | VFS_LOOKUP_NO_SYMLINKS | \
-    VFS_LOOKUP_SCOPED | VFS_LOOKUP_CACHED)
+    VFS_LOOKUP_SCOPED | VFS_LOOKUP_CACHED | VFS_LOOKUP_DIRFD)
 #define VFS_PATH_MAX 4096u
 #define VFS_NAME_MAX 255u
 #define VFS_SYMLINK_MAX 40u
@@ -540,7 +543,8 @@ struct vfs_lookup_result {
 /** @brief Resolve a path or its creation parent with per-directory authorization.
  * @param ns Shared namespace under execution ownership.
  * @param root Held task root, used for absolute input/links and .. boundary.
- * @param start Held cwd/dirfd for relative input, including a lazily detached mount.
+ * @param start Held cwd/dirfd for relative input, including a lazily detached
+ * mount or a live foreign attachment when explicitly marked VFS_LOOKUP_DIRFD.
  * @param name Kernel-owned NUL-terminated input, at most VFS_PATH_MAX-1 bytes.
  * @param policy Borrowed callback/context/flags; NULL follows links as kernel.
  * @param out Empty output; owns one path on success. PARENT returns the held

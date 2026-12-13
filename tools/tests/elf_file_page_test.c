@@ -44,7 +44,8 @@ static int exec_fixture_read(void *context,const struct storage_node *node,uint6
                                void *buffer,uint32_t size,uint32_t *got,uint64_t mount_flags)
 {
     (void)mount_flags;
-    assert(context==&exec_fixture_pins && exec_fixture_pins && exec_fixture_denials);
+    assert(context==&exec_fixture_pins && exec_fixture_pins);
+    assert(exec_fixture_denials || node->flags == STORAGE_NODE_FLAG_EXT_FAMILY);
     assert(node->size == sizeof(file_bytes) && offset + size <= node->size);
     ++reads;
     *got = 0;
@@ -147,6 +148,47 @@ static void test_private_cache_cow(void)
     vfs_exec_source_put(source);
 }
 
+/** @brief Two private ext mappings share clean input until one writes.
+ * Verify the real OFD path, live EOF check and independent cache pins.
+ */
+static void test_private_file_reuse(void)
+{
+    struct task task = {0};
+    struct task_file file = {.used = 1, .references = 1};
+    struct task_vma vma = {
+        .used = 1, .prot = LINUX_PROT_READ | LINUX_PROT_EXEC,
+        .flags = TASK_VMA_FLAG_FILE | TASK_VMA_FLAG_MMAP | TASK_VMA_FLAG_PRIVATE,
+        .start = 0x5000000, .end = 0x5002000, .mapping_file = &file,
+        .file_node = {.type = RELIEFOS_FS_TYPE_FILE, .flags = STORAGE_NODE_FLAG_EXT_FAMILY,
+                      .size = sizeof(file_bytes), .first_cluster = 12, .mount_generation = 1}
+    };
+    struct storage_node root = {.type = RELIEFOS_FS_TYPE_DIR};
+    struct vfs_mount *mount = NULL;
+    assert(!vfs_mount_new(&exec_fixture_ops, &exec_fixture_pins, NULL, &root, &mount));
+    assert(!vfs_path_anonymous(mount, &vma.file_node, &file.path_ref));
+    vfs_mount_put(mount);
+    page_cache_init();
+    exec_fixture_size = sizeof(file_bytes);
+    unsigned before = reads;
+    assert(!task_map_file_vma_page(&task, &vma, vma.start));
+    uint64_t first = mapped;
+    assert(!(mapped_flags & (RELIEFNT_PAGE_WRITABLE | RELIEFNT_PAGE_SHARED)));
+    assert(page_cache_owns(first));
+    vma.prot = LINUX_PROT_READ | LINUX_PROT_WRITE;
+    assert(!task_map_file_vma_page(&task, &vma, vma.start));
+    assert(mapped == first && reads == before + 1);
+    assert((mapped_flags & (RELIEFNT_PAGE_COW | RELIEFNT_PAGE_SHARED |
+                            RELIEFNT_PAGE_WRITABLE)) == RELIEFNT_PAGE_COW);
+    page_cache_release(first);
+    assert(!page_cache_reclaimable_pages());
+    exec_fixture_size = 0;
+    assert(task_map_file_vma_page(&task, &vma, vma.start) == -LINUX_ENXIO);
+    page_cache_release(first);
+    assert(page_cache_reclaim(1) == 1 && !allocations);
+    vfs_path_put(&file.path_ref);
+    assert(!exec_fixture_pins && !exec_fixture_inode_refs && !exec_fixture_denials);
+}
+
 /** @brief A clean reclaimed page can be reconstructed from the real VFS source.
  * @return None; verifies another provider read and every byte of the new frame.
  */
@@ -239,6 +281,7 @@ int main(int argc, char **argv)
         puts("PASS reclaimed clean file page reloads from the VFS provider");
         return 0;
     }
+    test_private_file_reuse();
     struct task task = {0};
     struct task_vma prefix = {
         .used = 1, .prot = LINUX_PROT_READ,

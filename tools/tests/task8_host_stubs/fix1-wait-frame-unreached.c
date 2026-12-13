@@ -13,10 +13,6 @@ __attribute__((noreturn)) void task_device_is(void) { __builtin_trap(); }
 /** @brief Trap an unrelated branch. */
 __attribute__((noreturn)) void task_fifo_cancel(void) { __builtin_trap(); }
 /** @brief Trap an unrelated branch. */
-__attribute__((noreturn)) void task_file_for_fd(void) { __builtin_trap(); }
-/** @brief Trap an unrelated branch. */
-__attribute__((noreturn)) void task_file_get(void) { __builtin_trap(); }
-/** @brief Trap an unrelated branch. */
 __attribute__((noreturn)) void task_pty_ensure_fd(void) { __builtin_trap(); }
 /** @brief Trap an unrelated branch. */
 __attribute__((noreturn)) void task_pty_fd_for_fd(void) { __builtin_trap(); }
@@ -43,3 +39,8 @@ __attribute__((noreturn)) void kernel_execution_try_read_lock_irqsave(void) { __
 __attribute__((noreturn)) void kernel_execution_read_unlock_irqrestore(void) { __builtin_trap(); }
 __attribute__((noreturn)) void address_space_user_page_copyable(void) { __builtin_trap(); }
 __attribute__((noreturn)) void task_pipe_try_io(void) { __builtin_trap(); }
+__attribute__((noreturn)) void arch_capture_user_gs(void) { __builtin_trap(); }
+__attribute__((noreturn)) void arch_restore_user_gs(void) { __builtin_trap(); }
+__attribute__((noreturn)) void file_can_write(void) { __builtin_trap(); }
+__attribute__((noreturn)) void fsnotify_pipe_io_watched(void) { __builtin_trap(); }
+__attribute__((noreturn)) void time_clock_get(void) { __builtin_trap(); }

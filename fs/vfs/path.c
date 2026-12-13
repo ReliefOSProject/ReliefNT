@@ -34,7 +34,8 @@ void vfs_walk_cancel(struct vfs_walk **state)
 /** @brief Own cursor text and paths before the first backend search/lookup.
  * @param ns Borrowed execution-owned namespace; retained by the walk.
  * @param root Retained absolute lookup boundary, including detached roots.
- * @param start Retained cwd or dirfd; relative access survives lazy detach.
+ * @param start Retained cwd or dirfd; relative access survives lazy detach
+ * and the caller switching namespaces when using an explicit directory FD.
  * @param name Borrowed pathname. @param flags Validated lookup mode.
  * @param state Receives the new owned cursor on success.
  * @return Zero or negative errno. No callback context survives a wait and an
@@ -45,7 +46,9 @@ static int vfs_walk_new(struct vfs_namespace *ns,const struct vfs_path *root,
                            struct vfs_walk **state)
 {
     if(!ns || !vfs_path_valid(root) || !vfs_path_valid(start) || !name)return -EINVAL;
-    if(!vfs_path_walkable(ns,root) || !vfs_path_walkable(ns,start))return -EXDEV;
+    if(!vfs_path_walkable(ns,root) ||
+       (!vfs_path_walkable(ns,start) && !(flags&VFS_LOOKUP_DIRFD && start->mount->ns)))
+        return -EXDEV;
     size_t length=vfs_path_length(name);if(length>=VFS_PATH_MAX)return -ENAMETOOLONG;
     if(!length)return -ENOENT;
     if ((flags & VFS_LOOKUP_BENEATH) && name[0] == '/') return -EXDEV;
@@ -143,7 +146,12 @@ int vfs_path_resolve_resume(struct vfs_namespace *ns,const struct vfs_path *root
                 result->trailing=walk->pending[walk->after]!=0;result->missing=true;rc=0;done=true;break;
             }
             if(rc)break;
-            vfs_follow_mounts(walk->ns,&walk->child);
+            /* A directory FD selects an exact attachment, not a pathname in
+             * the caller's graph. Its live covers belong to that attachment;
+             * if detached during a wait it no longer has live covers. */
+            const struct vfs_namespace *cover_ns=(flags&VFS_LOOKUP_DIRFD) ?
+                walk->child.mount->ns : walk->ns;
+            if(cover_ns)vfs_follow_mounts(cover_ns,&walk->child);
             if ((flags & VFS_LOOKUP_NO_XDEV) && walk->child.mount != walk->current.mount) {
                 rc = -EXDEV;
                 break;

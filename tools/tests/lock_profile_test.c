@@ -7,6 +7,7 @@
 #include <string.h>
 #include <time.h>
 #include <reliefnt/lock.h>
+#include <reliefnt/smp.h>
 #include <reliefnt/syscall.h>
 
 /* These declarations describe the observable collector contract; weak binding
@@ -21,11 +22,13 @@ struct profile_stats {
 extern int lock_profile_control(const char *, uint32_t) __attribute__((weak));
 extern int lock_profile_read(uint64_t, void *, uint32_t, uint32_t *) __attribute__((weak));
 extern uint32_t lock_profile_syscall_scope(uint64_t) __attribute__((weak));
+extern uint32_t lock_profile_schedule_scope(uint64_t, bool) __attribute__((weak));
 extern int lock_profile_snapshot(uint32_t, uint32_t, struct profile_stats *) __attribute__((weak));
 extern void kernel_execution_lock_scoped_irqsave(uint64_t *, uint32_t) __attribute__((weak));
 extern bool kernel_execution_try_read_lock_scoped_irqsave(uint64_t *, uint32_t) __attribute__((weak));
 
-enum { GENERIC, SYSCALL_IO, SYSCALL_PROCESS, SYSCALL_MEMORY, SYSCALL_OTHER, FAULT, SCHED, RESUMED, SCOPES };
+enum { GENERIC, SYSCALL_IO, SYSCALL_PROCESS, SYSCALL_MEMORY, SYSCALL_OTHER, FAULT, SCHED, RESUMED,
+       SCHED_SYSCALL, SCHED_FAULT, SCHED_TIMER, SCHED_IPI, SCHED_IDLE, SCOPES };
 static _Thread_local uint32_t cpu;
 static _Thread_local uint64_t irq = 1u << 9, clock_value;
 static _Thread_local unsigned clock_calls, scripted_count, scripted_pos;
@@ -76,6 +79,41 @@ static void test_syscall_classification(void)
     assert(lock_profile_syscall_scope(LINUX_SYS_EXECVE) == SYSCALL_PROCESS);
     assert(lock_profile_syscall_scope(LINUX_SYS_MMAP) == SYSCALL_MEMORY);
     assert(lock_profile_syscall_scope(UINT64_MAX) == SYSCALL_OTHER);
+}
+static void test_schedule_classification(void)
+{
+    assert(lock_profile_schedule_scope && "scheduler source profiling is missing");
+    const struct {
+        uint64_t vector;
+        bool timer;
+        uint32_t scope;
+        const char *row;
+    } cases[] = {
+        {0x80, false, SCHED_SYSCALL, " scope=sched_syscall "},
+        {14, false, SCHED_FAULT, " scope=sched_fault "},
+        {0x20, true, SCHED_TIMER, " scope=sched_timer "},
+        {SMP_RESCHEDULE_VECTOR, false, SCHED_IPI, " scope=sched_ipi "},
+        {UINT64_MAX, false, SCHED, " scope=sched "},
+    };
+    command("1"); reset();
+    uint64_t f;
+    uint32_t n;
+    char buffer[8192];
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+        uint32_t scope = lock_profile_schedule_scope(cases[i].vector, cases[i].timer);
+        assert(scope == cases[i].scope);
+        kernel_execution_lock_scoped_irqsave(&f, scope);
+        kernel_execution_unlock_irqrestore(f);
+        assert(stats(0, scope).acquisitions == 1);
+    }
+    kernel_execution_lock_scoped_irqsave(&f, SCHED_IDLE);
+    kernel_execution_unlock_irqrestore(f);
+    assert(!lock_profile_read(0, buffer, sizeof(buffer) - 1, &n));
+    buffer[n] = 0;
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); ++i)
+        assert(strstr(buffer, cases[i].row));
+    assert(strstr(buffer, " scope=sched_idle "));
+    command("0"); reset();
 }
 static void test_disabled_and_recursion(void)
 {
@@ -323,7 +361,8 @@ int main(void)
 {
     assert(lock_profile_control && lock_profile_snapshot && lock_profile_read && lock_profile_syscall_scope && kernel_execution_lock_scoped_irqsave &&
            kernel_execution_try_read_lock_scoped_irqsave && "execution-gate profiler is missing");
-    test_syscall_classification(); test_disabled_and_recursion(); test_control_epoch_and_scope(); test_rendered_counters_and_offsets(); test_backward_clock_and_saturation();
+    test_syscall_classification(); test_schedule_classification(); test_disabled_and_recursion();
+    test_control_epoch_and_scope(); test_rendered_counters_and_offsets(); test_backward_clock_and_saturation();
     test_suspend_migration_and_invalid(); test_reader_overlap_and_writer_contention();
     test_fifo_writer_admission(); test_threaded_stress();
     puts("PASS execution-gate profiling: recursion, epochs, migration, contention and threaded gate");

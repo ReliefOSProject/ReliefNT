@@ -284,6 +284,18 @@ uint32_t lock_profile_syscall_scope(uint64_t number)
     }
 }
 
+/** @copydoc lock_profile_schedule_scope */
+uint32_t lock_profile_schedule_scope(uint64_t vector, bool timer)
+{
+    if (timer) return LOCK_SCOPE_SCHED_TIMER;
+    switch (vector) {
+    case 0x80: return LOCK_SCOPE_SCHED_SYSCALL;
+    case 14: return LOCK_SCOPE_SCHED_FAULT;
+    case SMP_RESCHEDULE_VECTOR: return LOCK_SCOPE_SCHED_IPI;
+    default: return LOCK_SCOPE_SCHED;
+    }
+}
+
 /** @brief Emit all histogram counts to an offset-aware bounded stream.
  * @param stream Required caller-owned writable text stream.
  * @param values Required borrowed array of LOCK_PROFILE_BINS counts.
@@ -338,8 +350,16 @@ static int profile_render(const struct profile_view *view, uint64_t offset,
     *read = 0;
     if (!capacity) return 0;
     struct text_stream stream = {.offset = offset, .buffer = buffer, .capacity = capacity};
-    static const char *names[] = {"generic", "syscall_io", "syscall_process", "syscall_memory",
-                                  "syscall_other", "fault", "sched", "resumed"};
+    static const char *names[LOCK_SCOPE_COUNT] = {
+        [LOCK_SCOPE_GENERIC] = "generic", [LOCK_SCOPE_SYSCALL_IO] = "syscall_io",
+        [LOCK_SCOPE_SYSCALL_PROCESS] = "syscall_process",
+        [LOCK_SCOPE_SYSCALL_MEMORY] = "syscall_memory",
+        [LOCK_SCOPE_SYSCALL_OTHER] = "syscall_other", [LOCK_SCOPE_FAULT] = "fault",
+        [LOCK_SCOPE_SCHED] = "sched", [LOCK_SCOPE_RESUMED] = "resumed",
+        [LOCK_SCOPE_SCHED_SYSCALL] = "sched_syscall", [LOCK_SCOPE_SCHED_FAULT] = "sched_fault",
+        [LOCK_SCOPE_SCHED_TIMER] = "sched_timer", [LOCK_SCOPE_SCHED_IPI] = "sched_ipi",
+        [LOCK_SCOPE_SCHED_IDLE] = "sched_idle",
+    };
     uint64_t state = view ? view->state : __atomic_load_n(&profile_state, __ATOMIC_ACQUIRE);
     text_string(&stream, "reliefnt_lock_stats 1 unit=tsc_cycles enabled="); text_unsigned(&stream, state & 1);
     text_string(&stream, " epoch="); text_unsigned(&stream, state >> 32);

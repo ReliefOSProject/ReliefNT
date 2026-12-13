@@ -545,6 +545,75 @@ static void bitmap_scan(void)
     assert(mm_free_memory_kib() == count * 4u);
 }
 
+/** @brief Reject separate near-full bitmap words without inspecting each free page. */
+static void bitmap_runs(void)
+{
+    map_ram(LOW, 2048);
+    struct multiboot2_mmap_entry entry = {.addr=LOW, .len=2048*PAGE, .type=1};
+    boot_memory(&entry, 1, 0);
+    uint64_t pages[2048];
+    unsigned count = 0;
+    while (count < 2048 && (pages[count] = mm_alloc_emergency_page())) ++count;
+    assert(count > 2000 && !mm_free_memory_kib());
+    struct mm_page_section *section = owned_section(pages[count / 2]);
+    assert(section && section->pages >= 256);
+    uint64_t first = section->first_pfn * PAGE;
+    for (unsigned word = 0; word < 4; ++word)
+        mm_free_pages(first + word * 64 * PAGE, 63);
+
+    uint64_t before = __atomic_load_n(&scan_probes, __ATOMIC_RELAXED);
+    assert(!mm_alloc_emergency_pages(64));
+    uint64_t steps = __atomic_load_n(&scan_probes, __ATOMIC_RELAXED) - before;
+    fprintf(stderr, "PMM near-full word candidate checks=%llu\n", (unsigned long long)steps);
+    assert(steps <= 16 && mm_free_memory_kib() == 4 * 63 * 4u);
+
+    mm_free_page(first + 127 * PAGE);
+    assert(mm_alloc_emergency_pages(120) == first + 71 * PAGE);
+    for (unsigned i = 0; i < count; ++i)
+        if (mm_page_refcount(pages[i])) mm_free_page(pages[i]);
+    assert(mm_free_memory_kib() == count * 4u);
+}
+
+/** @brief Avoid rescanning high fragments for each equal-size allocation.
+ * A newly completed high run must still win even across a section boundary.
+ */
+static void repeated_runs(void)
+{
+    map_ram(LOW, 2048);
+    struct multiboot2_mmap_entry entry = {.addr=LOW, .len=2048*PAGE, .type=1};
+    boot_memory(&entry, 1, 0);
+    uint64_t pages[2048];
+    unsigned count = 0;
+    while (count < 2048 && (pages[count] = mm_alloc_emergency_page())) ++count;
+    assert(count > 2000 && !mm_free_memory_kib());
+    struct mm_page_section *s = owned_section(pages[512]);
+    assert(s && s->pages == MM_METADATA_PAGES_PER_SECTION && s->next &&
+           s->next->first_pfn == s->first_pfn + s->pages);
+    uint64_t start = s->first_pfn * PAGE;
+    for (unsigned i = 2; i < 300; i += 3) mm_free_page(start + i * PAGE);
+    uint64_t low = pages[1600];
+    mm_free_pages(low, 128);
+    assert(mm_alloc_emergency_pages(4) == low + 124 * PAGE);
+    uint64_t before = __atomic_load_n(&scan_probes, __ATOMIC_RELAXED);
+    for (unsigned i = 1; i <= 16; ++i) {
+        uint64_t isolated = start + 29 * PAGE;
+        assert(mm_alloc_emergency_pages_below(1, isolated + PAGE - 1) == isolated);
+        mm_free_page(isolated);
+        assert(mm_alloc_emergency_pages(4) == low + (124 - i * 4) * PAGE);
+    }
+    uint64_t steps = __atomic_load_n(&scan_probes, __ATOMIC_RELAXED) - before;
+    fprintf(stderr, "PMM repeated run candidate checks=%llu\n", (unsigned long long)steps);
+    assert(steps <= 64);
+    uint64_t boundary = s->next->first_pfn * PAGE;
+    mm_free_pages(boundary, 3);
+    assert(mm_alloc_emergency_pages(4) == low + 56 * PAGE);
+    mm_free_page(boundary - PAGE);
+    assert(mm_alloc_emergency_pages(4) == boundary - PAGE);
+    for (unsigned i = 0; i < count; ++i)
+        if (mm_page_refcount(pages[i])) mm_free_page(pages[i]);
+    assert(mm_free_memory_kib() == count * 4u);
+}
+
 /** @brief Preserve smaller free runs and unscanned masked pages across bitmap boundaries. */
 static void bitmap_boundaries(void)
 {
@@ -864,6 +933,8 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "crossing_partial")) crossing_partial_free();
     else if (!strcmp(argv[1], "fragments")) fragments();
     else if (!strcmp(argv[1], "bitmap_scan")) bitmap_scan();
+    else if (!strcmp(argv[1], "bitmap_runs")) bitmap_runs();
+    else if (!strcmp(argv[1], "repeated_runs")) repeated_runs();
     else if (!strcmp(argv[1], "bitmap_boundaries")) bitmap_boundaries();
     else if (!strcmp(argv[1], "concurrency")) concurrency();
     else if (!strcmp(argv[1], "model")) reference_model();

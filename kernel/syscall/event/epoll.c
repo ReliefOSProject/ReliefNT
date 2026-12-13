@@ -598,6 +598,14 @@ static short epoll_probe(struct task *task, const struct task_epoll_entry *entry
     return pollfd.revents;
 }
 
+/**
+ * @brief Bind an epoll watch to its readiness source and poll-key interests.
+ * @param watch Execution-owned watch with a live file or PTY description.
+ * @param events Linux epoll interest bits.
+ * Signalfd readiness depends on the waiting task's signal queues, not on
+ * unrelated descriptor publications. Keep the fallback tick callback for
+ * exclusive watches and the periodic probe for nonexclusive waits.
+ */
 static void epoll_configure_source(struct task_epoll_watch *watch, uint32_t events)
 {
     const struct task_file *file = watch->file;
@@ -635,6 +643,10 @@ static void epoll_configure_source(struct task_epoll_watch *watch, uint32_t even
     } else if (file->kind == TASK_FILE_KIND_INOTIFY) {
         watch->source_type = KERNEL_POLL_SOURCE_INOTIFY;
         watch->source_id = file->aux;
+    } else if (file->kind == TASK_FILE_KIND_SIGNALFD) {
+        watch->source_type = KERNEL_POLL_SOURCE_SIGNALFD;
+        watch->source_id = (uintptr_t)file;
+        watch->poll_fallback = true;
     } else {
         watch->source_type = KERNEL_POLL_SOURCE_FALLBACK_FILE;
         watch->source_id = (uintptr_t)file;
@@ -887,7 +899,7 @@ int64_t syscall_epoll_ctl(uint64_t epfd_arg, uint64_t op_arg,
             kernel_spin_unlock_irqrestore(&epoll_source_lock, flags);
         }
         epoll_interest_changed(epoll);
-        kernel_poll_readiness_notify();
+        kernel_poll_recheck_source(KERNEL_POLL_SOURCE_EPOLL_CTL, (uintptr_t)epoll);
         goto out;
     }
     if (op == EPOLL_CTL_MOD) {
@@ -909,7 +921,7 @@ int64_t syscall_epoll_ctl(uint64_t epfd_arg, uint64_t op_arg,
         entry->generation = 0;
         entry->write_generation = 0;
         epoll_interest_changed(epoll);
-        kernel_poll_readiness_notify();
+        kernel_poll_recheck_source(KERNEL_POLL_SOURCE_EPOLL_CTL, (uintptr_t)epoll);
         goto out;
     }
     if (op == EPOLL_CTL_DEL) {
@@ -921,7 +933,7 @@ int64_t syscall_epoll_ctl(uint64_t epfd_arg, uint64_t op_arg,
             --epoll->entries;
             epoll_interest_changed(epoll);
         }
-        kernel_poll_readiness_notify();
+        kernel_poll_recheck_source(KERNEL_POLL_SOURCE_EPOLL_CTL, (uintptr_t)epoll);
         goto out;
     }
     result = -RELIEFOS_EINVAL;
@@ -930,12 +942,64 @@ out:
     return result;
 }
 
+/**
+ * @brief Collect the conservative global wait sources for one epoll tree.
+ * @param epoll Live instance and watched objects under execution ownership.
+ * @param depth Remaining nesting budget; exceeded depth forces a wildcard.
+ * @param periodic In/out flag set when at least one provider requires a tick backstop.
+ * @return Union of provider and interest-list keys, or all bits for unknown sources.
+ * Each instance contributes its control key even when empty or fully disabled:
+ * a concurrent ADD or rearm after parking can introduce a new provider.
+ */
+static uint32_t epoll_global_wait_sources(const struct task_epoll *epoll,
+                                          uint32_t depth, bool *periodic)
+{
+    uint32_t sources = kernel_poll_source_mask(KERNEL_POLL_SOURCE_EPOLL_CTL, (uintptr_t)epoll);
+    for (uint32_t i = 0; i < epoll->capacity; ++i) {
+        const struct task_epoll_entry *entry = &epoll->item[i];
+        if (!entry->active || entry->disabled) continue;
+        const struct task_epoll_watch *watch = entry->watch;
+        struct task_epoll *child = task_epoll_watch_target(watch);
+        if (child) {
+            /* Preserve the tick backstop for nested and exclusive descendants. */
+            *periodic = true;
+            if (!depth) return UINT32_MAX;
+            sources |= epoll_global_wait_sources(child, depth - 1, periodic);
+        } else if (watch) {
+            sources |= kernel_poll_source_mask(watch->source_type, watch->source_id);
+            if (watch->source_type != KERNEL_POLL_SOURCE_PIPE &&
+                watch->source_type != KERNEL_POLL_SOURCE_FILE &&
+                watch->source_type != KERNEL_POLL_SOURCE_INOTIFY)
+                *periodic = true;
+        } else {
+            sources = UINT32_MAX;
+        }
+        if (sources == UINT32_MAX) {
+            *periodic = true;
+            break;
+        }
+    }
+    return sources;
+}
+
+/**
+ * @brief Park using the ordinary source mask or the exclusive callback protocol.
+ * @param task Current task; owns the absolute timeout state.
+ * @param epoll Pinned instance whose interest tree is stable under execution ownership.
+ * @param timeout_ms Linux timeout in milliseconds, with -1 meaning indefinite.
+ * @param poll_generation Global generation sampled before the readiness scan.
+ * @param notification Instance generation sampled before the scan.
+ * @return Private blocked retry status, zero on timeout or negative errno.
+ */
 static int64_t epoll_park(struct task *task, struct task_epoll *epoll,
                           int64_t timeout_ms, uint64_t poll_generation,
                           uint64_t notification)
 {
-    if (!epoll->exclusive_entries)
-        return syscall_poll_park(task, timeout_ms, poll_generation, epoll->entries != 0);
+    if (!epoll->exclusive_entries) {
+        bool periodic = false;
+        uint32_t sources = epoll_global_wait_sources(epoll, TASK_EPOLL_MAX_NESTS, &periodic);
+        return syscall_poll_park(task, timeout_ms, poll_generation, sources, periodic);
+    }
 
     uint64_t now = time_ticks();
     if (!task->poll_deadline_ticks)
@@ -954,7 +1018,6 @@ static int64_t epoll_park(struct task *task, struct task_epoll *epoll,
     if (__atomic_load_n(&epoll->notification, __ATOMIC_RELAXED) == notification)
         parked = kernel_wait_queue_sleep_current_until(&epoll->waiters, wake_tick);
     kernel_spin_unlock_irqrestore(&epoll_source_lock, flags);
-    (void)poll_generation;
     return parked < 0 ? -RELIEFOS_EAGAIN : KERNEL_SYSCALL_BLOCKED;
 }
 

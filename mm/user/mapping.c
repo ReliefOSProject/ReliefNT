@@ -109,94 +109,102 @@ static int task_user_pages_free(const struct task *task, uint64_t start, uint64_
     return address_space_user_range_free(sched_task_as(task), start, end) ? 1 : 0;
 }
 
-/**
- * Task find mmap region.
- * @param task Value supplied by the caller.
- * @param len Maximum number of elements available in the related buffer.
- * @return The value or status produced by the operation.
+/* One bit per possible mapping base, not per page of a reservation. */
+#define MMAP_SEARCH_WORDS 64u
+#define MMAP_SEARCH_BASES (MMAP_SEARCH_WORDS * 64u)
+
+/** @brief Find the first candidate not excluded by an unordered VMA store.
+ * @param task Execution-owned address space, stable for this scan.
+ * @param base First candidate base in the requested direction.
+ * @param len Page-aligned mapping length.
+ * @param down Search toward lower addresses when true.
+ * @return Number of page steps to a VMA-free base, or at least
+ * MMAP_SEARCH_BASES when a new window is needed.
+ *
+ * For an ascending search a reservation excludes all starts in
+ * (vma->start - len, vma->end). Reflect that interval for descending
+ * placement. Keep the end of an exclusion extending past the window so
+ * even a multi-terabyte lazy reservation takes just one jump.
  */
-static uint64_t task_find_mmap_region(struct task *task, uint64_t len)
+static uint64_t mmap_blocked_prefix(struct task *task, uint64_t base, uint64_t len, bool down)
 {
-    uint64_t top = task_mmap_top(task);
-    if (top <= RELIEFNT_USER_MMAP_BASE || len > top - RELIEFNT_USER_MMAP_BASE) {
-        return 0;
-    }
-    for (uint64_t start = RELIEFNT_USER_MMAP_BASE; start <= top - len;) {
-        uint64_t end = start + len;
-        uint64_t occupied_end = start;
-        if (start < RELIEFNT_KERNEL_HOLE_END && end > RELIEFNT_KERNEL_HOLE_START) {
-            start = RELIEFNT_KERNEL_HOLE_END;
+    uint64_t blocked[MMAP_SEARCH_WORDS] = {0};
+    uint64_t skip = 0, end = base + len;
+    uint32_t capacity = sched_task_vma_capacity(task);
+    for (uint32_t i = 0; i < capacity; ++i) {
+        const struct task_vma *vma = sched_task_vma_at(task, i);
+        if (!vma || !vma->used || (down ? vma->start >= end : vma->end <= base))
             continue;
+        uint64_t first = 0, last;
+        if (down) {
+            if (vma->end <= base) first = (base - vma->end) / PAGE_SIZE + 1;
+            last = (end - 1 - vma->start) / PAGE_SIZE;
+        } else {
+            if (vma->start >= end) first = (vma->start - end) / PAGE_SIZE + 1;
+            last = (vma->end - 1 - base) / PAGE_SIZE;
         }
-        /* VMA metadata is sparse too: skip an entire overlapping reservation
-         * rather than retrying each page inside a multi-terabyte VMA. */
-        for (uint32_t i = 0; i < sched_task_vma_capacity(task); ++i) {
-            const struct task_vma *vma = sched_task_vma_at(task, i);
-            if (vma && vma->used && vma->start < end && vma->end > start &&
-                vma->end > occupied_end)
-                occupied_end = vma->end;
+        if (first >= MMAP_SEARCH_BASES) continue;
+        if (last >= MMAP_SEARCH_BASES) {
+            if (last + 1 > skip) skip = last + 1;
+            last = MMAP_SEARCH_BASES - 1;
         }
-        if (occupied_end > start) {
-            start = align_up_page(occupied_end);
-            continue;
+        uint64_t mask = UINT64_MAX << (first % 64);
+        for (unsigned w = first / 64; w < last / 64; ++w) {
+            blocked[w] |= mask;
+            mask = UINT64_MAX;
         }
-        if (task_user_pages_free(task, start, start + len)) {
-            return start;
-        }
-        uint64_t occupied_page;
-        if (!address_space_user_entry_next(sched_task_as(task), start, end,
-                                          &occupied_page, NULL, NULL)) return 0;
-        start = occupied_page + PAGE_SIZE;
+        blocked[last / 64] |= mask & (UINT64_MAX >> (63 - last % 64));
     }
-    return 0;
+    for (unsigned w = 0; w < MMAP_SEARCH_WORDS; ++w)
+        if (~blocked[w]) return 64u * w + (unsigned)__builtin_ctzll(~blocked[w]);
+    return skip ? skip : MMAP_SEARCH_BASES;
 }
 
-/**
- * @brief Keep read-only file mappings at the opposite end of the mmap interval so a large font, dictionary, or other resource cannot occupy the process break's next contiguous extension.
+/** @brief Search page-aligned placements below the stack in address order.
+ * @param task Current user mapping owner. @param len Rounded byte count.
+ * @param down Prefer the highest available interval for file mappings.
+ * @return First free base or zero. PTEs without reservations remain occupied.
  */
+static uint64_t task_find_mmap_gap(struct task *task, uint64_t len, bool down)
+{
+    _Static_assert(RELIEFNT_USER_MMAP_BASE == RELIEFNT_KERNEL_HOLE_START,
+                   "mmap placement starts at the reserved kernel hole");
+    const uint64_t low = RELIEFNT_KERNEL_HOLE_END;
+    uint64_t top = align_down_page(task_mmap_top(task));
+    if (top > RELIEFNT_USER_TOP || top <= low || !len || len > top - low) return 0;
+    uint64_t high = top - len;
+    uint64_t base = down ? high : low;
+    for (;;) {
+        uint64_t steps = mmap_blocked_prefix(task, base, len, down);
+        if (steps > (down ? base - low : high - base) / PAGE_SIZE) return 0;
+        base = down ? base - steps * PAGE_SIZE : base + steps * PAGE_SIZE;
+        if (steps >= MMAP_SEARCH_BASES) continue;
+
+        uint64_t page;
+        if (!address_space_user_entry_next(sched_task_as(task), base, base + len,
+                                           &page, NULL, NULL)) return base;
+        if (down) {
+            /* Every higher base has already been excluded. The first
+             * occupied page excludes every lower base above page - len. */
+            if (page < low + len) return 0;
+            base = page - len;
+        } else {
+            if (page >= high) return 0;
+            base = page + PAGE_SIZE;
+        }
+    }
+}
+
+/** @brief Pick the lowest legal start for an anonymous mapping. */
+static uint64_t task_find_mmap_region(struct task *task, uint64_t len)
+{
+    return task_find_mmap_gap(task, len, false);
+}
+
+/** @brief Pick the highest legal start for a file mapping. */
 static uint64_t task_find_file_mmap_region(struct task *task, uint64_t len)
 {
-    uint64_t top = task_mmap_top(task);
-    uint64_t start;
-    if (top <= RELIEFNT_USER_MMAP_BASE || len > top - RELIEFNT_USER_MMAP_BASE) {
-        return 0;
-    }
-    start = align_down_page(top - len);
-    for (;;) {
-        uint64_t end = start + len;
-        uint64_t earliest_overlap = start + len;
-        if (start < RELIEFNT_KERNEL_HOLE_END && end > RELIEFNT_KERNEL_HOLE_START) {
-            if (RELIEFNT_KERNEL_HOLE_START < len + RELIEFNT_USER_MMAP_BASE) return 0;
-            start = align_down_page(RELIEFNT_KERNEL_HOLE_START - len);
-            continue;
-        }
-        for (uint32_t i = 0; i < sched_task_vma_capacity(task); ++i) {
-            const struct task_vma *vma = sched_task_vma_at(task, i);
-            if (vma && vma->used && vma->start < end && vma->end > start &&
-                vma->start < earliest_overlap)
-                earliest_overlap = vma->start;
-        }
-        if (earliest_overlap < end) {
-            if (earliest_overlap < len + RELIEFNT_USER_MMAP_BASE) return 0;
-            start = align_down_page(earliest_overlap - len);
-            continue;
-        }
-        if (task_user_pages_free(task, start, start + len)) {
-            return start;
-        }
-        uint64_t cursor = start;
-        uint64_t last_page = 0;
-        uint64_t page;
-        while (address_space_user_entry_next(sched_task_as(task), cursor, end,
-                                            &page, NULL, NULL)) {
-            last_page = page;
-            cursor = page + PAGE_SIZE;
-        }
-        if (!last_page || last_page < len + RELIEFNT_USER_MMAP_BASE) return 0;
-        uint64_t next_start = align_down_page(last_page - len);
-        if (next_start >= start) return 0;
-        start = next_start;
-    }
+    return task_find_mmap_gap(task, len, true);
 }
 
 /** @brief Admit a future-locked mapping against the final net MM quota.

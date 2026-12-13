@@ -7,7 +7,9 @@
 enum lock_profile_scope {
     LOCK_SCOPE_GENERIC, LOCK_SCOPE_SYSCALL_IO, LOCK_SCOPE_SYSCALL_PROCESS,
     LOCK_SCOPE_SYSCALL_MEMORY, LOCK_SCOPE_SYSCALL_OTHER, LOCK_SCOPE_FAULT,
-    LOCK_SCOPE_SCHED, LOCK_SCOPE_RESUMED, LOCK_SCOPE_COUNT
+    LOCK_SCOPE_SCHED, LOCK_SCOPE_RESUMED, LOCK_SCOPE_SCHED_SYSCALL,
+    LOCK_SCOPE_SCHED_FAULT, LOCK_SCOPE_SCHED_TIMER, LOCK_SCOPE_SCHED_IPI,
+    LOCK_SCOPE_SCHED_IDLE, LOCK_SCOPE_COUNT
 };
 #define LOCK_PROFILE_BINS 32u
 
@@ -98,6 +100,11 @@ void lock_profile_view_free(void *view);
  * @return Fixed scope ID, never a pointer. Pure IRQ-safe calculation without
  * allocation, mutable state or ownership transfer. */
 uint32_t lock_profile_syscall_scope(uint64_t number);
+/** @brief Classify an outer scheduler entry without inspecting a task.
+ * @param vector Raw x86 trap vector, UINT64_MAX when there is no live frame.
+ * @param timer True for an acknowledged timer-return entry.
+ * @return Fixed scope ID. No mutable state, allocation or scheduling. */
+uint32_t lock_profile_schedule_scope(uint64_t vector, bool timer);
 #else
 /* Scope arguments are deliberately not evaluated in the profile-off build. */
 #define kernel_execution_lock_scoped_irqsave(flags, scope) kernel_execution_lock_irqsave(flags)

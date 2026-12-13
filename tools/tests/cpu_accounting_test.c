@@ -56,7 +56,7 @@ static struct task *start_task(uint32_t cpu, uint32_t pid)
     assert(task);
     task->pid = pid;
     task->kind = TASK_KIND_USER;
-    task->state = TASK_READY;
+    sched_task_set_state_locked(task, TASK_READY);
     task->running_cpu = SCHED_CPU_NONE;
     task->entry = RELIEFNT_USER_BASE + 0x1000;
     task->stack_top = RELIEFNT_USER_TOP - 4096;

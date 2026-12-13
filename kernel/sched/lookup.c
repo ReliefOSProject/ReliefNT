@@ -99,13 +99,20 @@ static const char *task_path_basename(const char *path)
     return base ? base : "";
 }
 
-/**
- * @brief Linear scan for the task with the given pid, or NULL when absent.
+/** @brief Revalidate a recent task slot or scan after slot reuse and collisions.
+ * @param pid Global scheduler identity. Zero keeps first-match semantics.
+ * @return Borrowed task or NULL under the caller's task-table protection.
+ * Hints are indices only. Recheck both bounds and identity on every hit.
  */
 struct task *sched_find(uint32_t pid)
 {
+    static uint32_t slots[4096];
+    uint32_t *hint = &slots[pid % (sizeof(slots) / sizeof(slots[0]))];
+    uint32_t index = __atomic_load_n(hint, __ATOMIC_RELAXED);
+    if (pid && index < task_count && tasks[index]->pid == pid) return tasks[index];
     for (uint32_t i = 0; i < task_count; ++i) {
         if (tasks[i]->pid == pid) {
+            if (pid) __atomic_store_n(hint, i, __ATOMIC_RELAXED);
             return tasks[i];
         }
     }

@@ -4,6 +4,7 @@
 #include <reliefnt/power.h>
 
 uint32_t fair_active_tasks[SMP_MAX_CPUS];
+uint64_t *fair_candidates;
 
 /**
  * @brief Sample nondecreasing fairness time independent of pending PIT IRQs.
@@ -130,13 +131,58 @@ void sched_fair_group_reweight(struct fair_group *group, uint32_t shares)
     fair_update_group(group);
 }
 
+/** @brief Test whether task state alone permits a user scheduling decision. */
+static bool fair_runnable_state(enum task_state state)
+{
+    return state == TASK_READY || state == TASK_RUNNING;
+}
+
+/** @brief Change a tracked task's candidate bit under scheduler_lock.
+ * @param task Borrowed task, possibly outside the published task table.
+ * @param include Include the slot in future scans if it is still tracked.
+ */
+static void fair_set_candidate(struct task *task, bool include)
+{
+    if (!fair_candidates || !task->fair.node) return;
+    uint32_t slot = ((const struct sched_task_object *)task)->fair_slot;
+    if (slot >= task_count || tasks[slot] != task) return;
+    uint64_t bit = 1ULL << (slot % 64);
+    if (include) fair_candidates[slot / 64] |= bit;
+    else fair_candidates[slot / 64] &= ~bit;
+}
+
+/** @copydoc sched_task_set_state_locked */
+void sched_task_set_state_locked(struct task *task, enum task_state state)
+{
+    task->state = state;
+    if (state != TASK_BLOCKED) task->child_waiting = false;
+    if (task->kind == TASK_KIND_USER &&
+        (fair_runnable_state(state) || (state == TASK_EXITED && task->fair.queued)))
+        fair_set_candidate(task, true);
+}
+
+/** @brief Find the first marked task slot at or after start under scheduler_lock.
+ * @param start Inclusive slot index. @return Matching index or task_count.
+ */
+static uint32_t fair_next_candidate(uint32_t start)
+{
+    if (start >= task_count) return task_count;
+    uint32_t word = start / 64;
+    uint64_t bits = fair_candidates[word] & (UINT64_MAX << (start % 64));
+    while (!bits) {
+        if (++word == FAIR_CANDIDATE_WORDS(task_count)) return task_count;
+        bits = fair_candidates[word];
+    }
+    return word * 64 + (uint32_t)__builtin_ctzll(bits);
+}
+
 /** @brief Admit runnable user tasks only after their launch has been published. */
 static bool fair_runnable(const struct task *task, uint64_t now, uint64_t *refill)
 {
     return task->kind == TASK_KIND_USER &&
         !task->ptrace_exit_pending &&
         !(task->flags & TASK_FLAG_LAUNCH_PREPARING) &&
-        (task->state == TASK_READY || task->state == TASK_RUNNING) &&
+        fair_runnable_state(task->state) &&
         (!task->vfork_child || kernel_signal_fatal_pending(task)) &&
         (task->entry || (task->image && task->image_len) || (task->flags & TASK_FLAG_PENDING_LOAD)) &&
         task->stack_top && sched_task_as(task)->cr3 &&
@@ -223,18 +269,23 @@ void fair_reweight_task(struct task *task)
     if (queue && !entity->delayed) fair_update_queue(queue);
 }
 
+/** @copydoc fair_forget */
 void fair_forget(struct task *task)
 {
     sched_fair_detach(task);
+    fair_set_candidate(task, false);
     for (uint32_t cpu = 0; cpu < SMP_MAX_CPUS; ++cpu)
         if (fair_running[cpu] == task) fair_running[cpu] = NULL;
 }
 
+/** @copydoc fair_sync */
 void fair_sync(uint64_t *refill)
 {
     uint64_t now = fair_now();
-    for (uint32_t cpu = 0; cpu < SMP_MAX_CPUS; ++cpu) fair_account_cpu(cpu, now);
-    for (uint32_t i = 0; i < task_count; ++i) {
+    uint32_t cpus = smp_cpu_count();
+    for (uint32_t cpu = 0; cpu < cpus && cpu < SMP_MAX_CPUS; ++cpu)
+        fair_account_cpu(cpu, now);
+    for (uint32_t i = fair_next_candidate(0); i < task_count; i = fair_next_candidate(i + 1)) {
         struct task *task = tasks[i];
         struct eevdf_entity *e = &task->fair;
         bool runnable = fair_runnable(task, now, refill);
@@ -247,7 +298,13 @@ void fair_sync(uint64_t *refill)
                 fair_update_queue(queue);
             }
         }
-        if (!runnable) continue;
+        if (!runnable) {
+            /* Blocked/stopped sleepers can retain a delayed EEVDF entry.
+             * READY/RUNNING tasks gated by cgroups must be checked again. */
+            if (!fair_runnable_state(task->state))
+                fair_candidates[i / 64] &= ~(1ULL << (i % 64));
+            continue;
+        }
         if (e->queued && e->weight != eevdf_weight(task->priority)) fair_reweight_task(task);
         if (e->queued && !task_cpu_allowed(task, e->cpu) && task->running_cpu == SCHED_CPU_NONE)
             sched_fair_detach(task);
@@ -274,6 +331,7 @@ static struct task *fair_pick_cpu(uint32_t cpu)
     return task;
 }
 
+/** @copydoc fair_select */
 struct task *fair_select(uint32_t cpu, uint64_t *refill)
 {
     fair_sync(refill);
@@ -283,7 +341,7 @@ struct task *fair_select(uint32_t cpu, uint64_t *refill)
      * absolute virtual timestamp from a different CPU's fairness domain. */
     struct task *steal = NULL;
     uint32_t largest = 0;
-    for (uint32_t i = 0; i < task_count; ++i) {
+    for (uint32_t i = fair_next_candidate(0); i < task_count; i = fair_next_candidate(i + 1)) {
         struct task *candidate = tasks[i];
         struct eevdf_entity *e = &candidate->fair;
         if (!e->queued || e->delayed || e->cpu == cpu || candidate->state != TASK_READY ||

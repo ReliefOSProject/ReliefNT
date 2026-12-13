@@ -178,7 +178,7 @@ static void check_cpu_accounting(const struct vfs_path *root, struct task *actor
     cpu_stat(&left, 60000, 70000);
     cpu_stat(&parent, 110000, 70000);
     sched_account_mode(false);
-    actor->state = TASK_READY;
+    sched_task_set_state_locked(actor, TASK_READY);
     child->state = TASK_BLOCKED;
     scheduler_ticks += 1;
     cpu_stat(&left, 80000, 70000);

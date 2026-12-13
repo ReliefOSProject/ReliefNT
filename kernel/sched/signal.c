@@ -30,7 +30,7 @@ void sched_signalfd_reconfigure(struct task *updater)
             if (task->syscall_file && task->syscall_file->kind == TASK_FILE_KIND_SIGNALFD)
                 task->signalfd_wait_mask = task->syscall_file->aux;
             task->wake_tick = 0;
-            task->state = TASK_READY;
+            sched_task_set_state_locked(task, TASK_READY);
             woke = true;
         }
     }
@@ -38,6 +38,7 @@ void sched_signalfd_reconfigure(struct task *updater)
     kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
 }
 
+/** @copydoc sched_wake_process_signal */
 void sched_wake_process_signal(uint32_t tgid, uint64_t bit)
 {
     bool woke = false;
@@ -47,14 +48,14 @@ void sched_wake_process_signal(uint32_t tgid, uint64_t bit)
             (!task->vfork_child || kernel_signal_fatal_pending(task)) &&
             (((~task->blocked_signals | task->sigwait_mask) & bit) || task->signalfd_waiting)) {
             task->wake_tick = 0;
-            task->state = TASK_READY;
+            sched_task_set_state_locked(task, TASK_READY);
             woke = true;
         }
     }
     if (woke) sched_request_reschedule_all_online();
 }
 
-/** @brief Queue a scheduler-generated child notification and wake eligible waiters.
+/** @brief Queue a scheduler-generated child signal and wake eligible signal recipients.
  * @param child Exited child whose status is under scheduler_lock.
  * @param tgid Internal recipient group ID.
  * @param sig Signal selected by the exit relationship.
@@ -95,12 +96,14 @@ void sched_notify_parent_exit_locked(struct task *task)
     if (task->ptrace_tracer_pid) {
         if (!task->ptrace_exit_notified) {
             task->ptrace_exit_notified = true;
+            sched_child_wait_notify_locked(task);
             const struct task *tracer = sched_find(task->ptrace_tracer_pid);
             if (tracer)
                 sched_notify_child_locked(task, sched_task_tgid(tracer), LINUX_SIGCHLD);
         }
     } else if (leader && !task->parent_exit_notified) {
         task->parent_exit_notified = 1;
+        sched_child_wait_notify_locked(task);
         sched_notify_child_locked(task, task->parent_pid, task->parent_exit_signal);
     }
 }
@@ -132,6 +135,7 @@ void sched_signal_wait_current(uint64_t deadline)
     struct task *task = sched_current_task();
     if (task && task->pid && task->state != TASK_EXITED) {
         task->wake_tick = deadline;
+        task->child_waiting = false;
         sched_deadline_include(&scheduler_next_wake_tick, deadline);
         __atomic_store_n(&task->state, TASK_BLOCKED, __ATOMIC_SEQ_CST);
         uint64_t pending = __atomic_load_n(&task->pending_signals, __ATOMIC_SEQ_CST) |
@@ -139,7 +143,7 @@ void sched_signal_wait_current(uint64_t deadline)
         if ((pending & (~task->blocked_signals | task->sigwait_mask | task->signalfd_wait_mask)) ||
             (deadline && scheduler_ticks >= deadline)) {
             task->wake_tick = 0;
-            task->state = TASK_READY;
+            sched_task_set_state_locked(task, TASK_READY);
         }
     }
     kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
@@ -217,7 +221,7 @@ void sched_signal_job_control(uint32_t tgid, int signal_number)
                 kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
                 continue;
             }
-            task->state = task->vfork_child ? TASK_BLOCKED : TASK_READY;
+            sched_task_set_state_locked(task, task->vfork_child ? TASK_BLOCKED : TASK_READY);
             if (task->state == TASK_READY) sched_request_reschedule_all_online();
             task->stop_signal = 0;
             task->child_event = TASK_CHILD_EVENT_CONTINUED;
@@ -228,7 +232,7 @@ void sched_signal_job_control(uint32_t tgid, int signal_number)
                 kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
                 continue;
             }
-            task->state = TASK_STOPPED;
+            sched_task_set_state_locked(task, TASK_STOPPED);
             task->stop_signal = (uint32_t)signal_number;
             task->child_event = TASK_CHILD_EVENT_STOPPED;
             if (task->ptrace_tracer_pid) {
@@ -241,6 +245,9 @@ void sched_signal_job_control(uint32_t tgid, int signal_number)
             }
         }
         task->wake_tick = 0;
+        if (task->child_event == TASK_CHILD_EVENT_CONTINUED ||
+            task->running_cpu == SCHED_CPU_NONE)
+            sched_child_wait_notify_locked(task);
         kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
         if (signal_number != 18) {
             storage_pause_task_io(task->pid);
@@ -309,7 +316,10 @@ int sched_signal_user_process_target(struct task *leader, int signal_number,
     int result = kernel_signal_enqueue(leader, true, signal_number, info);
     if (result < 0) return result;
     /* All eligible sleepers may recheck; only one consumes the process signal. */
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
     sched_wake_process_signal(tgid, bit);
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
     return 0;
 }
 

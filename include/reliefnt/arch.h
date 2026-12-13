@@ -41,6 +41,12 @@ void arch_sched_clock_init_cpu(uint32_t cpu, struct reliefnt_pvclock_time *share
  * Caller holds local IRQs disabled. Optional clock hook; no I/O, allocation or wait.
  */
 bool arch_sched_clock_us(uint64_t *out) __attribute__((weak));
+/** @brief Check for the integer CRC32C instruction on the executing CPU.
+ * @return True when the captured CPU feature record advertises it.
+ * Callers must not schedule between testing the feature and using it. No FPU
+ * state, I/O, allocation or wait; false before CPU inventory is initialized.
+ */
+bool arch_cpu_has_crc32c(void);
 void arch_set_user_fs(uint64_t base);
 uint64_t arch_get_user_fs(void);
 struct task;

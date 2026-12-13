@@ -166,7 +166,7 @@ static struct task *start_fixture(void)
     assert(fixture_task);
     fixture_task->pid = 41;
     fixture_task->kind = TASK_KIND_USER;
-    fixture_task->state = TASK_READY;
+    sched_task_set_state_locked(fixture_task, TASK_READY);
     fixture_task->running_cpu = SCHED_CPU_NONE;
     fixture_task->entry = RELIEFNT_USER_BASE + 0x1000;
     fixture_task->stack_low = STACK_ADDRESS;

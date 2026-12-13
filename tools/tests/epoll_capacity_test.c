@@ -165,12 +165,13 @@ int kernel_wait_queue_sleep_current_until(struct kernel_wait_queue *queue,
     return 0;
 }
 int64_t syscall_poll_park(struct task *task, int64_t timeout_ms,
-                          uint64_t generation, bool can_wait_for_readiness)
+                          uint64_t generation, uint32_t source_mask, bool periodic)
 {
     (void)task;
     (void)timeout_ms;
     (void)generation;
-    (void)can_wait_for_readiness;
+    (void)source_mask;
+    (void)periodic;
     return 0;
 }
 

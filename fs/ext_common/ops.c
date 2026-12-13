@@ -168,7 +168,7 @@ int storage_ext4_read_file_data(struct storage_volume *v, uint64_t ino,
         } else {
             uint32_t blocks = take / bs;
             if (blocks > EXT4_READAHEAD_BLOCKS) blocks = EXT4_READAHEAD_BLOCKS;
-            uint32_t window = 16384 / bs;
+            uint32_t window = EXT4_READAHEAD_BLOCKS;
             uint64_t full_blocks = (in->size - pos) / bs;
             if (window > map.length - consumed) window = map.length - consumed;
             if (window > full_blocks) window = (uint32_t)full_blocks;

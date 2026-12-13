@@ -209,9 +209,52 @@ static int load_file_cache_page(uint64_t phys, void *opaque)
     return 0;
 }
 
-/** @brief Resolve and install one lazy file-backed VMA page.
+/** @brief Install adjacent resident file pages after a successful hardware fault.
+ * @param task Current task with exclusive access to this address space.
+ * @param vma Stable private file mapping with validated file size.
+ * @param page Successfully installed page. Stop at an existing leaf, a cache
+ * miss, the VMA edge or a partial file page. One aligned 64 KiB window stays
+ * within the prepared leaf table. Map only non-writable VMAs, with their own
+ * execute permission. Never issue I/O or replace a PTE or swap slot.
+ */
+static void map_cached_file_neighbors(struct task *task, const struct task_vma *vma,
+                                      uint64_t page)
+{
+    if (!(vma->prot & (LINUX_PROT_READ | LINUX_PROT_EXEC)) || (vma->prot & LINUX_PROT_WRITE) ||
+        (vma->flags & (TASK_VMA_FLAG_SHARED | TASK_VMA_FLAG_LOCKED | TASK_VMA_FLAG_LOCKONFAULT)) ||
+        vma->file_node.flags != STORAGE_NODE_FLAG_EXT_FAMILY ||
+        (vma->file_offset & (PAGE_SIZE - 1))) return;
+    uint64_t page_flags = (vma->prot & LINUX_PROT_EXEC) ? 0 : RELIEFNT_PAGE_NOEXEC;
+    const uint64_t span = 16ULL * PAGE_SIZE;
+    uint64_t first = page & ~(span - 1);
+    uint64_t end = first + span;
+    if (first < vma->start) first = vma->start;
+    if (end > vma->end) end = vma->end;
+    uint64_t limit = vma->file_limit < vma->file_node.size ? vma->file_limit : vma->file_node.size;
+    if (limit <= vma->file_offset) return;
+    uint64_t bytes = (limit - vma->file_offset) & ~(PAGE_SIZE - 1ULL);
+    if (end - vma->start > bytes) end = vma->start + bytes;
+    struct address_space *as = sched_task_as(task);
+    for (unsigned direction = 0; direction < 2; ++direction) {
+        uint64_t va = page;
+        while (direction ? va + PAGE_SIZE < end : va > first) {
+            va = direction ? va + PAGE_SIZE : va - PAGE_SIZE;
+            if (va >= end) break;
+            uint64_t phys, offset = vma->file_offset + (va - vma->start);
+            if (page_cache_lookup(&vma->file_node, offset, &phys)) break;
+            if (!address_space_map_user_page(as, va, phys, page_flags)) {
+                page_cache_release(phys);
+                break;
+            }
+        }
+    }
+}
+
+/** @brief Resolve and install one lazy file-backed VMA page and any eligible
+ * resident file neighbors on hardware faults.
  * @param task Owning task and address space.
- * @param vma File mapping metadata and protection policy.
+ * @param vma File mapping metadata and protection policy. Private ext mappings
+ * retain clean file frames and acquire private backing on the first write.
  * @param page Aligned virtual page address to materialize.
  * @param did_read Optional output set after completed provider bytes, including
  * when later mapping fails; loader/execution ownership pins the source.
@@ -244,7 +287,17 @@ static int task_map_file_vma_page_observed(struct task *task, const struct task_
     if (cache_end > vma->file_node.size) cache_end = vma->file_node.size;
     /* Cache keys describe file pages, not ELF segment limits. A segment's
      * private zero-filled tail must never replace bytes of another LOAD. */
-    int cached = !tmpfs && (vma->flags & TASK_VMA_FLAG_SHARED_FILE) &&
+    /* A private disk mapping has the same initial contents as a shared
+     * mapping. Keep its VMA private for swap and writeback; the PTE, not
+     * the cache key, determines whether writes must first break COW. */
+    const uint32_t private_file = TASK_VMA_FLAG_MMAP | TASK_VMA_FLAG_PRIVATE;
+    bool private_ext = (vma->flags & private_file) == private_file &&
+                       vma->file_node.flags == STORAGE_NODE_FLAG_EXT_FAMILY &&
+                       vma->file_node.type == RELIEFOS_FS_TYPE_FILE;
+#ifdef CONFIG_SWAP
+    if (private_ext && storage_inode_swap_active(vma->inode)) private_ext = false;
+#endif
+    int cached = !tmpfs && (private_ext || (vma->flags & TASK_VMA_FLAG_SHARED_FILE)) &&
                  file_offset < vma->file_node.size && vma->file_limit >= cache_end;
     struct file_page_load_context context = {0};
     if (tmpfs) {
@@ -317,6 +370,7 @@ static int task_map_file_vma_page_observed(struct task *task, const struct task_
         else mm_free_page(phys);
         return -RELIEFOS_ENOMEM;
     }
+    if (cached && retry_fault) map_cached_file_neighbors(task, vma, page);
     return 0;
 }
 
@@ -584,7 +638,7 @@ static int task_private_cow_fault(struct task *task, const struct task_vma *vma,
     return resolved ? 1 : -1;
 }
 
-/** @brief Install an already-resident immutable executable cache page.
+/** @brief Install a resident immutable executable page and eligible file neighbors.
  * @param task Borrowed user task; the execution owner serializes its MM.
  * @param vma Covering file VMA and retained executable source, nullable.
  * @param page Aligned user page in the VMA.
@@ -622,6 +676,7 @@ static int task_private_exec_cache_fault(struct task *task, const struct task_vm
         page_cache_release(phys);
         return 0;
     }
+    map_cached_file_neighbors(task, vma, page);
     return 1;
 }
 

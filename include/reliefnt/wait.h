@@ -75,7 +75,7 @@ uint32_t kernel_wait_queue_wake_satisfied(struct kernel_wait_queue *queue, uint3
 /** @brief Read the generation of globally published pollable-readiness changes. */
 uint64_t kernel_poll_readiness_generation(void);
 
-/** @brief Publish readiness, poll fallback epoll sources, and wake global poll waiters. */
+/** @brief Publish unkeyed readiness and wake all global poll waiters. */
 void kernel_poll_readiness_notify(void);
 
 enum kernel_poll_source_type {
@@ -90,6 +90,8 @@ enum kernel_poll_source_type {
     KERNEL_POLL_SOURCE_INOTIFY,
     KERNEL_POLL_SOURCE_FALLBACK_FILE,
     KERNEL_POLL_SOURCE_FALLBACK_PTY,
+    KERNEL_POLL_SOURCE_EPOLL_CTL,
+    KERNEL_POLL_SOURCE_SIGNALFD,
 };
 
 /** @brief Queue events for epoll registrations on the identified poll source. */
@@ -112,12 +114,49 @@ static inline void kernel_poll_fallback_notify(void)
     if (task_epoll_notify_fallback_sources) task_epoll_notify_fallback_sources();
 }
 
-/** @brief Publish a provider event and notify ordinary poll/select callers. */
+/** @brief Compute a conservative subscription bit for one stable provider key.
+ * @param type Source kind used by the provider at notification time.
+ * @param id Stable handle or open file description, never dereferenced.
+ * @return One bit for independent sources, all bits for unknown dependencies.
+ * Control changes use a separate range from descriptor events. Collisions
+ * cause an extra probe only. A source may keep its periodic or broadcast
+ * wakeups even if independent of other keyed providers. Unknown sources,
+ * including unresolved epoll trees and generic devices, accept all notifications.
+ */
+static inline uint32_t kernel_poll_source_mask(enum kernel_poll_source_type type, uintptr_t id)
+{
+    if (!id || (type != KERNEL_POLL_SOURCE_PIPE && type != KERNEL_POLL_SOURCE_FILE &&
+                type != KERNEL_POLL_SOURCE_UNIX && type != KERNEL_POLL_SOURCE_INOTIFY &&
+                type != KERNEL_POLL_SOURCE_UDP && type != KERNEL_POLL_SOURCE_NETLINK &&
+                type != KERNEL_POLL_SOURCE_SIGNALFD && type != KERNEL_POLL_SOURCE_EPOLL_CTL))
+        return UINT32_MAX;
+    uint64_t key = (uint64_t)id ^ ((uint64_t)type << 32);
+    uint32_t hash = (uint32_t)((key * 0x9e3779b97f4a7c15ULL) >> 32);
+    return 1u << (type == KERNEL_POLL_SOURCE_EPOLL_CTL ? 24u + (hash >> 29)
+                                                       : (uint32_t)(((uint64_t)hash * 24) >> 32));
+}
+
+/** @brief Publish a keyed change to matching global waiters. Providers linked
+ * without the shared queue implementation retain broadcast notification. */
+void kernel_poll_readiness_notify_mask(uint32_t mask) __attribute__((weak));
+
+/** @brief Recheck matching waiters without inventing an edge for epoll.
+ * @param type Stable provider kind. @param id Live opaque provider identity.
+ */
+static inline void kernel_poll_recheck_source(enum kernel_poll_source_type type, uintptr_t id)
+{
+    if (kernel_poll_readiness_notify_mask)
+        kernel_poll_readiness_notify_mask(kernel_poll_source_mask(type, id));
+    else
+        kernel_poll_readiness_notify();
+}
+
+/** @brief Notify epoll callbacks, then poll/select waiters for the same source. */
 static inline void kernel_poll_readiness_notify_source(enum kernel_poll_source_type type,
                                                        uintptr_t id, uint32_t events)
 {
     kernel_poll_source_notify_epoll(type, id, events);
-    kernel_poll_readiness_notify();
+    kernel_poll_recheck_source(type, id);
 }
 
 /**
@@ -128,6 +167,10 @@ static inline void kernel_poll_readiness_notify_source(enum kernel_poll_source_t
  *         current task cannot wait or is linked to a different queue.
  */
 int kernel_poll_wait_current(uint64_t generation, uint64_t wake_tick);
+
+/** @brief Register a filtered wait with the same generation check and timeout
+ * as kernel_poll_wait_current(). Unknown sources use UINT32_MAX. */
+int kernel_poll_wait_current_masked(uint64_t generation, uint64_t wake_tick, uint32_t mask);
 
 /**
  * @brief Remove a task's poll registration if one is still present.

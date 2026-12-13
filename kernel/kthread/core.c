@@ -9,15 +9,15 @@ struct kthread *kthread_active[SMP_MAX_CPUS];
 uint32_t kthread_ready_count[SMP_MAX_CPUS];
 uint64_t kthread_dispatch_sp[SMP_MAX_CPUS];
 
-/** @brief Append an eligible context to its bound CPU FIFO under kthread_lock.
- * @param thread Stable non-running handle; duplicates and finished work ignored. */
-void kthread_enqueue_locked(struct kthread *thread)
+/** @copydoc kthread_enqueue_locked */
+bool kthread_enqueue_locked(struct kthread *thread)
 {
-    if(thread->queued || thread->running || thread->finished)return;
+    if(thread->queued || thread->running || thread->finished)return false;
     uint32_t cpu=thread->cpu;thread->ready_next=NULL;
     if(kthread_tail[cpu])kthread_tail[cpu]->ready_next=thread;else kthread_ready[cpu]=thread;
     kthread_tail[cpu]=thread;thread->queued=true;sched_kernel_task_state(thread->task,TASK_READY);
     __atomic_fetch_add(&kthread_ready_count[cpu],1,__ATOMIC_RELEASE);
+    return true;
 }
 /** @brief Remove exactly one ready context while retaining its module pin.
  * @param thread Stable handle, kthread_lock held and IRQs disabled. */
@@ -38,8 +38,7 @@ struct kthread *kthread_current(void)
  * @return True only for a current thread whose stop request is published. */
 bool kthread_should_stop(void)
 {struct kthread *t=kthread_current();return t && __atomic_load_n(&t->stop,__ATOMIC_ACQUIRE);}
-/** @brief Wake a stable context with LIVE admission and a retained wake event.
- * @param thread Stable handle. @return True on admission; IRQ/task safe. */
+/** @copydoc kthread_wake */
 bool kthread_wake(struct kthread *thread)
 {
     if(!thread)return false;
@@ -48,9 +47,16 @@ bool kthread_wake(struct kthread *thread)
     if(accepted && !thread->admitted) {
         accepted=module_execution_get(thread->owner);if(accepted)thread->admitted=true;
     }
-    if(accepted){if(thread->started)thread->wake_pending=true;thread->deadline=0;kthread_enqueue_locked(thread);}
+    bool queued=false;
+    uint32_t cpu=thread->cpu;
+    if(accepted){
+        if(thread->started)thread->wake_pending=true;
+        thread->deadline=0;
+        queued=kthread_enqueue_locked(thread);
+    }
     kernel_spin_unlock_irqrestore(&kthread_lock,flags);
-    if(accepted)sched_notify_runnable();return accepted;
+    if(queued)sched_notify_cpu_runnable(cpu);
+    return accepted;
 }
 /** @brief Stop/join a ledger-owned thread before its module can release code.
  * @param context Core-owned handle. @return Zero or a safe drain errno. */
@@ -135,14 +141,21 @@ int kthread_stop(struct kthread *thread,int *result)
 {
     if(!thread)return -EINVAL;if(thread==kthread_current())return -EDEADLK;
     uint64_t flags;kernel_spin_lock_irqsave(&kthread_lock,&flags);
+    bool queued=false;
+    uint32_t cpu=thread->cpu;
     __atomic_store_n(&thread->stop,true,__ATOMIC_RELEASE);
     if(!thread->started && !thread->running && !thread->finished) {
         kthread_unqueue_locked(thread);thread->finished=true;thread->result=-EINTR;
         sched_kernel_task_state(thread->task,TASK_EXITED);
         if(thread->admitted){module_execution_put(thread->owner);thread->admitted=false;}
         __atomic_store_n(&thread->exited,true,__ATOMIC_RELEASE);
-    } else if(!thread->finished){thread->wake_pending=true;thread->deadline=0;kthread_enqueue_locked(thread);}
-    kernel_spin_unlock_irqrestore(&kthread_lock,flags);sched_notify_runnable();return kthread_join(thread,result);
+    } else if(!thread->finished){
+        thread->wake_pending=true;thread->deadline=0;
+        queued=kthread_enqueue_locked(thread);
+    }
+    kernel_spin_unlock_irqrestore(&kthread_lock,flags);
+    if(queued)sched_notify_cpu_runnable(cpu);
+    return kthread_join(thread,result);
 }
 /** @brief Disable and stop owned work, releasing only permanent-code storage.
  * @param thread Owned handle. @return Zero or stop errno; failures retain it. */

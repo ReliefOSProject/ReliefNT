@@ -3,6 +3,36 @@
 #include <reliefnt/page_cache.h>
 #include <reliefnt/storage_context.h>
 
+/** @brief Read a synchronous ext page and cache missing neighbors on success.
+ * @param ops Selected native provider. @param node Refreshed file identity.
+ * @param offset Demanded file page. @param destination Required page output.
+ * @param mount_flags Policy of the requesting mount.
+ * @return True after copying exactly one page. A short or failed speculative
+ * transfer leaves the destination untouched for the ordinary demand read.
+ * Storage execution ownership serializes this scratch buffer. No async
+ * submission or caller cursor is involved in the speculative transfer.
+ */
+static bool ext_read_around(const struct storage_filesystem_ops *ops,
+                            const struct storage_node *node, uint64_t offset,
+                            void *destination, uint64_t mount_flags)
+{
+    static uint8_t window[PAGE_CACHE_READ_WINDOW] __attribute__((aligned(4096)));
+    if (!ops || !ops->read || (offset & 4095) || storage_async_can_yield() ||
+        storage_inode_swap_busy(node)) return false;
+    uint64_t first;
+    uint32_t length = page_cache_read_window(node, offset, &first);
+    if (!length) return false;
+    /* Supply a local hint so the provider avoids a second copy of bulk data
+     * in its block cache. Keep publication of the requested page with its loader. */
+    struct storage_read_cursor local = {0};
+    uint32_t actual = 0;
+    if (ops->read(&g_storage, node, first, window, length, &actual, &local, mount_flags) ||
+        actual != length) return false;
+    storage_memcpy(destination, window + (offset - first), 4096);
+    page_cache_store_neighbors(node, first, window, length, offset);
+    return true;
+}
+
 /** @brief Validate/bound one inode read before entering its selected provider.
  * @param node Borrowed retained native inode. @param offset Byte offset.
  * @param buf Required validated destination. @param len Available bytes.
@@ -54,8 +84,13 @@ static int storage_read_node_cursor_unlocked(const struct storage_node *node,uin
         struct storage_io_context saved;
         if (mixed) storage_kernel_context_enter(&saved);
         uint32_t read = 0;
-        rc = ops && ops->read ? ops->read(&g_storage, node, position, destination,
-                                        request, &read, provider_cursor, mount_flags) : -EOPNOTSUPP;
+        if (ext && !cursor && request == 4096 &&
+            ext_read_around(ops, node, position, destination, mount_flags)) {
+            read = request;
+        } else {
+            rc = ops && ops->read ? ops->read(&g_storage, node, position, destination,
+                                            request, &read, provider_cursor, mount_flags) : -EOPNOTSUPP;
+        }
         if (mixed) storage_kernel_context_leave(&saved);
         if (read > request) {
             rc = -EIO;

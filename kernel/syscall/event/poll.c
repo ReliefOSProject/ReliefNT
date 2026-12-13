@@ -1,5 +1,7 @@
 #include <reliefnt/serial.h>
 #include <reliefnt/kmsg.h>
+#include <reliefnt/netlink.h>
+#include <reliefnt/net_udp.h>
 #include <reliefnt/pidfd.h>
 #include "../internal.h"
 #include <reliefnt/swap.h>
@@ -12,13 +14,16 @@ static bool syscall_select_bit(const uint64_t *set, uint32_t fd);
 /**
  * @brief Park the caller until readiness, the one-tick backstop, or timeout.
  *
- * Pollable sources publish a generation change and wake this shared queue.
+ * @param source_mask Union of potential sources, UINT32_MAX to wait on any
+ * publication, or zero to wait only for the caller's deadline.
+ * @param periodic Retain a one-tick check for providers without complete
+ * wake coverage. Other waits use the original absolute deadline.
  * The generation comparison is atomic with queue registration, closing the
  * check-to-sleep race. The tick deadline remains a conservative backstop for
  * readiness sources that do not publish notifications.
  */
 int64_t syscall_poll_park(struct task *task, int64_t timeout_ms,
-                                 uint64_t generation, bool can_wait_for_readiness)
+                          uint64_t generation, uint32_t source_mask, bool periodic)
 {
     uint64_t now = time_ticks();
     if (!task->poll_deadline_ticks) {
@@ -29,12 +34,14 @@ int64_t syscall_poll_park(struct task *task, int64_t timeout_ms,
         task->poll_deadline_ticks = 0;
         return 0;
     }
-    if (can_wait_for_readiness) {
-        int parked = kernel_poll_wait_current(generation, now + 1u);
+    if (source_mask) {
+        uint64_t deadline = task->poll_deadline_ticks;
+        uint64_t wake = periodic ? now + 1u : deadline == UINT64_MAX ? 0 : deadline;
+        int parked = kernel_poll_wait_current_masked(generation, wake, source_mask);
         if (parked >= 0) {
             /* The syscall epilogue rewinds int $0x80 for this sentinel without
              * sleeping again. On a generation mismatch it retries immediately;
-             * on success the publisher or one-tick deadline makes it runnable. */
+             * on success the publisher or selected deadline makes it runnable. */
             return KERNEL_SYSCALL_BLOCKED;
         }
     }
@@ -51,19 +58,22 @@ int64_t syscall_poll_park(struct task *task, int64_t timeout_ms,
  * @param consume Acknowledge provider events when true.
  * @param scanned Optional output indicating whether the array was scanned.
  * @return Ready count, zero on timeout, negative errno or a blocked retry token.
+ * Match scoped sources to their provider identity without changing the
+ * periodic fallback for providers whose notifications are incomplete.
  */
 static int64_t syscall_poll_impl_core(struct task *task, struct pollfd *fds,
                                       uint32_t nfds, int64_t timeout_ms,
                                       uint64_t generation, bool consume, bool *scanned)
 {
     uint64_t ready = 0;
+    uint32_t sources = 0;
     if (scanned) *scanned = false;
     timeout_ms = (int32_t)timeout_ms;
 
     if (!nfds) {
         /* poll(NULL, 0, timeout) is the classic millisecond sleep idiom. */
         if (timeout_ms != 0)
-            return syscall_poll_park(task, timeout_ms, generation, false);
+            return syscall_poll_park(task, timeout_ms, generation, 0, true);
         task->poll_deadline_ticks = 0;
         return 0;
     }
@@ -86,12 +96,33 @@ static int64_t syscall_poll_impl_core(struct task *task, struct pollfd *fds,
         {
             struct task_pty_fd *endpoint = task_pty_for_io(task, fd);
             if (endpoint) {
+                sources = UINT32_MAX;
                 bool master = endpoint->endpoint == TASK_PTY_ENDPOINT_MASTER;
                 revents = pty_poll_endpoint(endpoint->pty_id, master) & (events | POLLERR | POLLHUP);
                 fds[i].revents = revents;
                 if (revents) ++ready;
                 continue;
             }
+        }
+        if (timeout_ms && sources != UINT32_MAX) {
+            if (file && (file->flags & TASK_FILE_FLAG_PIPE))
+                sources |= kernel_poll_source_mask(KERNEL_POLL_SOURCE_PIPE, file->aux);
+            else if (file && (file->flags & TASK_FILE_FLAG_SOCKET_UNIX))
+                sources |= kernel_poll_source_mask(KERNEL_POLL_SOURCE_UNIX, file->aux);
+            else if (file && (file->flags & TASK_FILE_FLAG_EVENTFD))
+                sources |= kernel_poll_source_mask(KERNEL_POLL_SOURCE_FILE, (uintptr_t)file);
+            else if (file && file->kind == TASK_FILE_KIND_INOTIFY)
+                sources |= kernel_poll_source_mask(KERNEL_POLL_SOURCE_INOTIFY, file->aux);
+            else if (file && (file->flags & TASK_FILE_FLAG_SOCKET_INET) &&
+                     file->kind == TASK_FILE_KIND_UDP)
+                sources |= kernel_poll_source_mask(KERNEL_POLL_SOURCE_UDP, file->aux);
+            else if (file && (file->flags & TASK_FILE_FLAG_SOCKET_INET) &&
+                     file->kind == TASK_FILE_KIND_NETLINK)
+                sources |= kernel_poll_source_mask(KERNEL_POLL_SOURCE_NETLINK, file->aux);
+            else if (file && file->kind == TASK_FILE_KIND_SIGNALFD)
+                sources |= kernel_poll_source_mask(KERNEL_POLL_SOURCE_SIGNALFD, (uintptr_t)file);
+            else
+                sources = UINT32_MAX;
         }
         if (file && file->kind == TASK_FILE_KIND_SIGNALFD) {
             revents = events & task_signalfd_poll(task, file);
@@ -203,7 +234,7 @@ static int64_t syscall_poll_impl_core(struct task *task, struct pollfd *fds,
         task->poll_deadline_ticks = 0;
         return 0;
     }
-    return syscall_poll_park(task, timeout_ms, generation, true);
+    return syscall_poll_park(task, timeout_ms, generation, sources ? sources : UINT32_MAX, true);
 }
 
 int64_t syscall_poll_impl(struct task *task, struct pollfd *fds,

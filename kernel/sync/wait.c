@@ -51,6 +51,7 @@ static void kernel_wait_queue_publish_fast_state(struct kernel_wait_queue *queue
         uint32_t minimum = UINT32_MAX;
         for (struct task *task = queue->head; task; task = task->wait_next) {
             if (task->wait_minimum < minimum) minimum = task->wait_minimum;
+            if (!minimum) break;
         }
         state = ((uint64_t)queue->count << 32) | minimum;
     }
@@ -306,20 +307,20 @@ uint64_t kernel_poll_readiness_generation(void)
     return __atomic_load_n(&poll_readiness_generation, __ATOMIC_ACQUIRE);
 }
 
-/**
- * @brief Publish readiness and wake every task registered on the poll queue.
- * @note The queue lock pins task storage while the scheduler wake runs. The
- *       generation changes before locking so scanners can avoid missed wakeups.
+/** @brief Wake global waiters whose interests may include this source.
+ * @param mask Published source bit or UINT32_MAX for an unkeyed event.
+ * The queue lock pins the task and its mask. Always advance the generation
+ * before taking the lock, even with no waiters, to cover scans in flight.
  */
-void kernel_poll_readiness_notify(void)
+void kernel_poll_readiness_notify_mask(uint32_t mask)
 {
-    uint32_t count;
     uint64_t flags;
     __atomic_add_fetch(&poll_readiness_generation, 1, __ATOMIC_SEQ_CST);
     kernel_spin_lock_irqsave(&poll_waiters.lock, &flags);
-    count = poll_waiters.count;
-    while (count-- && poll_waiters.head) {
-        struct task *task = poll_waiters.head;
+    struct task *next;
+    for (struct task *task = poll_waiters.head; task; task = next) {
+        next = task->wait_next;
+        if (!(task->poll_source_mask & mask)) continue;
         sched_wake_interruptible(task);
         (void)kernel_wait_queue_unlink_locked(&poll_waiters, task);
     }
@@ -327,14 +328,21 @@ void kernel_poll_readiness_notify(void)
     kernel_spin_unlock_irqrestore(&poll_waiters.lock, flags);
 }
 
+/** @brief Broadcast a readiness change without a provider identity. */
+void kernel_poll_readiness_notify(void)
+{
+    kernel_poll_readiness_notify_mask(UINT32_MAX);
+}
+
 /**
  * @brief Register and block the current task if poll readiness is unchanged.
  * @param generation Generation sampled before scanning descriptors.
  * @param wake_tick One-tick fallback deadline, or zero for no fallback.
+ * @param mask Conservative union of source bits. Zero requests a broadcast wait.
  * @return One when the task was registered and blocked, zero when the
  *         generation changed, or -1 when the task cannot wait.
  */
-int kernel_poll_wait_current(uint64_t generation, uint64_t wake_tick)
+int kernel_poll_wait_current_masked(uint64_t generation, uint64_t wake_tick, uint32_t mask)
 {
     struct task *task = sched_current_task();
     uint64_t flags;
@@ -357,11 +365,18 @@ int kernel_poll_wait_current(uint64_t generation, uint64_t wake_tick)
         kernel_wait_queue_publish_busy_fast_state(&poll_waiters);
         kernel_wait_queue_link_locked(&poll_waiters, task, 0);
     }
+    task->poll_source_mask = mask ? mask : UINT32_MAX;
     kernel_wait_queue_publish_fast_state(&poll_waiters);
     /* Keep registration and the visible blocked state atomic to publishers. */
     sched_sleep_current_until(wake_tick);
     kernel_spin_unlock_irqrestore(&poll_waiters.lock, flags);
     return 1;
+}
+
+/** @brief Wait for any readiness event using the same atomic generation check. */
+int kernel_poll_wait_current(uint64_t generation, uint64_t wake_tick)
+{
+    return kernel_poll_wait_current_masked(generation, wake_tick, UINT32_MAX);
 }
 
 /**
@@ -373,8 +388,8 @@ void kernel_poll_wait_remove(struct task *task)
     uint64_t flags;
     if (!task || !kernel_wait_queue_fast_state(&poll_waiters)) return;
     kernel_spin_lock_irqsave(&poll_waiters.lock, &flags);
-    (void)kernel_wait_queue_unlink_locked(&poll_waiters, task);
-    kernel_wait_queue_publish_fast_state(&poll_waiters);
+    if (kernel_wait_queue_unlink_locked(&poll_waiters, task))
+        kernel_wait_queue_publish_fast_state(&poll_waiters);
     kernel_spin_unlock_irqrestore(&poll_waiters.lock, flags);
 }
 

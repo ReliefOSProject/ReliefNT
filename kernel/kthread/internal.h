@@ -26,8 +26,9 @@ extern struct kthread *kthread_active[SMP_MAX_CPUS];
 extern uint32_t kthread_ready_count[SMP_MAX_CPUS];
 extern uint64_t kthread_dispatch_sp[SMP_MAX_CPUS];
 /** @brief Append a stopped, non-running context to its bound CPU FIFO.
- * @param thread Stable handle. kthread_lock held, IRQs disabled. */
-void kthread_enqueue_locked(struct kthread *thread);
+ * @param thread Stable handle. kthread_lock held, IRQs disabled.
+ * @return True only for a new queue entry; no notification is sent here. */
+bool kthread_enqueue_locked(struct kthread *thread);
 /** @brief Unlink a queued context without changing its execution pin.
  * @param thread Stable handle. kthread_lock held, IRQs disabled. */
 void kthread_unqueue_locked(struct kthread *thread);
