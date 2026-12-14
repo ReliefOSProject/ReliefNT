@@ -4,12 +4,13 @@
 #include <reliefnt/mount.h>
 struct task;
 struct unix_address {char path[109];uint32_t length;struct vfs_path object;};
+enum { UNIX_PATH_LOOKUP = -1 };
 /** @brief Capture an AF_UNIX address and bind or resolve its actual inode.
  * @param ns Borrowed shared namespace under execution ownership.
  * @param task Borrowed caller with stable filesystem credentials and paths.
  * @param address User sockaddr_un bytes, snapshotted across matching retries.
  * @param length Counted address length including family, at most sockaddr_un.
- * @param create True to create a pathname socket, false to authorize its peer.
+ * @param mode Socket inode permission bits for bind, or UNIX_PATH_LOOKUP for a peer.
  * @param out Empty result owning one path for filesystem addresses; abstract
  * addresses retain all counted bytes including embedded NUL and own no path.
  * @return Zero or negative errno with empty output on failure. Existing bind
@@ -17,16 +18,16 @@ struct unix_address {char path[109];uint32_t length;struct vfs_path object;};
  * socket type. Caller puts out->object; no graph/module lock spans callbacks.
  */
 int syscall_unix_address(struct vfs_namespace *ns,struct task *task,uint64_t address,
-                             uint32_t length,bool create,struct unix_address *out);
+                             uint32_t length,int mode,struct unix_address *out);
 /** @brief Resolve only a captured pathname UNIX endpoint through held objects.
  * @param ns Borrowed shared namespace under execution ownership.
  * @param task Borrowed caller with stable credentials and FS references.
  * @param name Kernel-owned nonempty pathname, copied by the address adapter.
- * @param create True for bind creation, false for peer write/type checks.
+ * @param mode Socket inode permission bits for bind, or UNIX_PATH_LOOKUP for peer write/type checks.
  * @param out Empty output owning one inode path on success, caller must put.
  * @return Zero or negative errno. No raw user pointer or diagnostic name is
  * retained and no graph/module lock spans provider metadata callbacks.
  */
 int syscall_unix_path(struct vfs_namespace *ns,struct task *task,const char *name,
-                          bool create,struct vfs_path *out);
+                          int mode,struct vfs_path *out);
 #endif

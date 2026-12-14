@@ -68,7 +68,8 @@ int64_t syscall_legacy_system(uint64_t number, uint64_t a0, uint64_t a1, uint64_
     if (number == LINUX_SYS_TIME) {
         struct linux_timespec now;
         int ret;
-        ret = time_clock_get(LINUX_CLOCK_REALTIME, &now);
+        /* Match the whole seconds published for vDSO time(). */
+        ret = time_clock_get(LINUX_CLOCK_REALTIME_COARSE, &now);
         if (ret < 0) return ret;
         if (a0) {
             if (!user_range_writable(a0, sizeof(int64_t))) return -RELIEFOS_EFAULT;

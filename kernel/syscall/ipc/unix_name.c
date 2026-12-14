@@ -8,14 +8,14 @@
  * @param task Borrowed caller with optional active syscall operand scope.
  * @param address User sockaddr_un input checked for the entire counted range.
  * @param length Byte count including family, bounded by sockaddr_un.
- * @param create True for pathname bind, false for a pathname peer lookup.
+ * @param mode Socket inode permission bits for bind, or UNIX_PATH_LOOKUP for a peer.
  * @param out Empty output owning a path for filesystem addresses only.
  * @return Zero or negative errno with empty output on error. Embedded NUL
  * bytes in abstract names survive unchanged; user bytes belong to the scope
  * or are freed before provider I/O. Caller puts out->object. No locks span I/O.
  */
 int syscall_unix_address(struct vfs_namespace *ns,struct task *task,uint64_t address,
-                             uint32_t length,bool create,struct unix_address *out)
+                             uint32_t length,int mode,struct unix_address *out)
 {
     if(!out)return -RELIEFOS_EINVAL;*out=(struct unix_address){0};
     if(length<sizeof(sa_family_t) || length>sizeof(struct sockaddr_un))return -RELIEFOS_EINVAL;
@@ -28,7 +28,7 @@ int syscall_unix_address(struct vfs_namespace *ns,struct task *task,uint64_t add
     if(result.length && result.path[0]) {
         uint32_t used=0;while(used<result.length && result.path[used])++used;
         result.path[used]=0;result.length=used+1;
-        rc=syscall_unix_path(ns,task,result.path,create,&result.object);
+        rc=syscall_unix_path(ns,task,result.path,mode,&result.object);
     }
     if(!rc)*out=result;
     return rc;

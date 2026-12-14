@@ -83,6 +83,7 @@ int linux_stat_from_node(struct linux_stat_abi *out,const struct reliefos_stat *
     return 0;
 }
 
+/** @brief Report private descriptor inode metadata, including sockfs mode and IDs. */
 void linux_stat_fd_type(struct linux_stat_abi *out, const struct task_file *file)
 {
     if (file && file->kind == TASK_FILE_KIND_PIDFD) {
@@ -91,8 +92,12 @@ void linux_stat_fd_type(struct linux_stat_abi *out, const struct task_file *file
         return;
     }
     if (file && file->socket_ino) {
-        out->st_mode = LINUX_S_IFSOCK | 0600u;
+        out->st_mode = LINUX_S_IFSOCK | file->socket_permissions.mode;
         out->st_ino = file->socket_ino;
+        out->st_uid = file->socket_permissions.uid;
+        out->st_gid = file->socket_permissions.gid;
+        out->ctime_sec = file->socket_ctime.tv_sec;
+        out->ctime_nsec = file->socket_ctime.tv_nsec;
         out->st_dev = 0;
         out->st_rdev = 0;
         out->st_nlink = 1;

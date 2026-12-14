@@ -812,8 +812,8 @@ int main(void)
  * endpoint resolution is outside its scope and must abort if ever reached;
  * actual inode/DAC/bind cases live in mount_backend_test and the native probe. */
 int syscall_unix_path(struct vfs_namespace *ns,struct task *task,const char *name,
-                          bool create,struct vfs_path *out)
-{ (void)ns;(void)task;(void)name;(void)create;(void)out;abort(); }
+                          int mode,struct vfs_path *out)
+{ (void)ns;(void)task;(void)name;(void)mode;(void)out;abort(); }
 
 /* These socket/return fixtures never create an executable guard. Scope
  * cancellation must not cross this absent inode backend with a live guard. */

@@ -570,7 +570,11 @@ static void time_hres_refresh_safety_locked(uint64_t tsc)
     }
 }
 
-/** @brief Publish timekeeper data without modifying the hypervisor record. */
+/** @brief Publish timekeeper data without modifying the hypervisor record.
+ * The coarse realtime slot also serves vDSO time() independently of seq
+ * and clocksource health. Before wall-clock initialization, publish the
+ * same uptime-based realtime fallback as the kernel.
+ */
 static void time_vdso_publish_locked(void)
 {
     struct reliefnt_vdso_data *data = vdso_data;
@@ -581,9 +585,9 @@ static void time_vdso_publish_locked(void)
     __atomic_store_n(&data->seq, seq + 1u, __ATOMIC_RELEASE);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
 
-    uint32_t clock_mask = (1u << LINUX_CLOCK_MONOTONIC_COARSE);
+    uint32_t clock_mask = (1u << LINUX_CLOCK_MONOTONIC_COARSE) |
+                          (1u << LINUX_CLOCK_REALTIME_COARSE);
     uint32_t hres_mask = 0;
-    if (wall_clock_valid) clock_mask |= 1u << LINUX_CLOCK_REALTIME_COARSE;
     if (hres_mode) {
         clock_mask |= (1u << LINUX_CLOCK_MONOTONIC);
         if (wall_clock_valid) clock_mask |= 1u << LINUX_CLOCK_REALTIME;
@@ -605,9 +609,9 @@ static void time_vdso_publish_locked(void)
         struct reliefnt_vdso_timestamp value = {0, 0};
         if (hres_mode && i == LINUX_CLOCK_REALTIME) value = hres_realtime;
         else if (hres_mode && i == LINUX_CLOCK_MONOTONIC) value = hres_monotonic;
-        else if (i == LINUX_CLOCK_REALTIME_COARSE && wall_clock_valid) {
-            value.sec = (int64_t)wall_unix_seconds;
-            value.nsec = wall_fraction_ns;
+        else if (i == LINUX_CLOCK_REALTIME_COARSE) {
+            value.sec = (int64_t)(wall_clock_valid ? wall_unix_seconds : monotonic_seconds);
+            value.nsec = wall_clock_valid ? wall_fraction_ns : monotonic_ns;
         } else if (i == LINUX_CLOCK_MONOTONIC_COARSE) {
             value.sec = (int64_t)monotonic_seconds;
             value.nsec = monotonic_ns;

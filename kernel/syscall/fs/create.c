@@ -8,8 +8,10 @@
  * @param mode Requested permission/special bits.
  * @param out Receives final mode, fsuid and inherited/default group.
  * @return Zero or negative errno. Applies directory SGID inheritance,
- * non-directory CAP_FSETID/group rules and symlink0777. No locks span I/O.
- * An override of setgid clearing requires initial user namespace CAP_FSETID.
+ * non-directory CAP_FSETID/group rules and symlink0777. Socket creation
+ * follows mknod's SGID rule: an SGID parent and group-executable request
+ * require membership or CAP_FSETID over the mapped parent IDs to retain SGID.
+ * Other types use the initial user namespace override. No locks span I/O.
  */
 int syscall_creation_mode(struct task *task,const struct vfs_path *parent,uint32_t type,
                              uint32_t mode,struct reliefos_permissions *out)
@@ -25,8 +27,15 @@ int syscall_creation_mode(struct task *task,const struct vfs_path *parent,uint32
         out->gid=inherited.gid;
         if(type==LINUX_S_IFDIR)out->mode|=02000;
     }
-    if(type!=LINUX_S_IFDIR && !(task_initial_capabilities(task)&(1ULL<<CAP_FSETID)) &&
-       !task_in_group(task,out->gid,false))out->mode&=~02000u;
+    if(type==LINUX_S_IFSOCK) {
+        if((inherited.mode&02000u) && (out->mode&02010u)==02010u &&
+           !task_in_group(task,out->gid,false) &&
+           !(task_ns_capable(task,task->user_ns,CAP_FSETID) &&
+             user_namespace_id_from_kernel(task->user_ns,false,inherited.uid)!=UINT32_MAX &&
+             user_namespace_id_from_kernel(task->user_ns,true,inherited.gid)!=UINT32_MAX))
+            out->mode&=~02000u;
+    } else if(type!=LINUX_S_IFDIR && !(task_initial_capabilities(task)&(1ULL<<CAP_FSETID)) &&
+              !task_in_group(task,out->gid,false))out->mode&=~02000u;
     return 0;
 }
 

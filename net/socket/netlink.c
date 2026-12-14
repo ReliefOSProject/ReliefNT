@@ -2291,7 +2291,7 @@ int64_t syscall_netlink(uint64_t number,uint64_t a0,uint64_t a1,uint64_t a2,
                     ((a1&SOCK_NONBLOCK) ? RELIEFOS_O_NONBLOCK : 0);
         file->fd_flags=(a1&SOCK_CLOEXEC) ? RELIEFOS_FD_CLOEXEC : 0;
         file->kind=TASK_FILE_KIND_NETLINK; file->aux=(uintptr_t)s;
-        file->socket_ino=(5ULL<<60)|(++netlink_ino & ((1ULL<<60)-1));
+        task_socket_inode_init(file, task, (5ULL << 60) | (++netlink_ino & ((1ULL << 60) - 1)));
         file->node.type=RELIEFOS_FS_TYPE_DEVICE; return fd;
     }
 #ifdef CONFIG_SWAP
