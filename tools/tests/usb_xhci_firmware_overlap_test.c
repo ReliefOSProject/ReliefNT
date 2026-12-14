@@ -27,7 +27,7 @@ static int extent_for(struct image *image,uint32_t hcc,uint32_t db,uint32_t rt,
                       uint32_t *legacy,uint32_t *extent)
 {
     struct xhci_geometry geometry;
-    int rc=xhci_geometry_init(0x40,0x10001040,db,rt,0xc0000000,&geometry);
+    int rc=xhci_geometry_init(0x40,0x10001040,db,rt,0x4000,&geometry);
     return rc ? rc : xhci_firmware_extent(read_reg,image,&geometry,hcc,legacy,extent);
 }
 static void rejected(uint32_t offset,uint32_t header,uint32_t doorbells,uint32_t runtime,unsigned allowed_reads)

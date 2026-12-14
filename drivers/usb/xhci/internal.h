@@ -109,7 +109,7 @@ struct xhci_device {
 struct xhci_controller {
     struct xhci_controller *next;
     struct pci_device pci;
-    uint64_t bar_phys, dma_mask;
+    uint64_t dma_mask;
     volatile uint8_t *mapping;
     uint32_t mapping_bytes, operational, runtime, doorbells;
     uint8_t ports, slots, stride, event_cycle;
@@ -129,7 +129,7 @@ struct xhci_controller {
 struct xhci_timer { uint32_t last, mask; uint64_t ticks; };
 /* Validated mandatory register ranges, all relative to BAR0 and half-open. */
 struct xhci_geometry {
-    uint32_t operational, port_end, doorbells, doorbell_end, runtime, runtime_end, limit;
+    uint32_t operational, port_end, doorbells, doorbell_end, runtime, runtime_end, bar_bytes;
 };
 
 int xhci_ring_init(struct xhci_ring *ring, volatile struct xhci_trb *trbs,
@@ -184,7 +184,6 @@ int xhci_protocol_parse(const volatile uint32_t *registers, uint32_t bytes,
 typedef int (*xhci_firmware_reader)(void *context, uint32_t offset, uint32_t *value);
 typedef int (*xhci_firmware_writer8)(void *context, uint32_t offset, uint8_t value);
 typedef int (*xhci_firmware_writer32)(void *context, uint32_t offset, uint32_t value);
-int xhci_firmware_minimum(uint8_t cap_length, uint32_t hcs, uint32_t *limit);
 int xhci_firmware_extent(xhci_firmware_reader read, void *context,
                          const struct xhci_geometry *geometry, uint32_t hcc,
                          uint32_t *legacy, uint32_t *extent);
@@ -201,8 +200,7 @@ void xhci_delay(unsigned milliseconds);
 uint32_t xhci_read(struct xhci_controller *controller, uint32_t offset);
 int xhci_mmio_address(volatile uint8_t *mapping, uint32_t offset, uint64_t value, bool ac64);
 int xhci_geometry_init(uint32_t cap_length, uint32_t hcs, uint32_t doorbells,
-                       uint32_t runtime, uint64_t physical, struct xhci_geometry *geometry);
-int xhci_mmio_layout(const struct xhci_geometry *geometry, uint32_t cap_extent, uint32_t *bytes);
+                       uint32_t runtime, uint32_t bar_bytes, struct xhci_geometry *geometry);
 void xhci_write(struct xhci_controller *controller, uint32_t offset, uint32_t value);
 void xhci_write64(struct xhci_controller *controller, uint32_t offset, uint64_t value);
 int xhci_wait(struct xhci_controller *controller, uint32_t offset, uint32_t mask,

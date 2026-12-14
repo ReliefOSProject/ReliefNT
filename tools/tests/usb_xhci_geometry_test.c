@@ -19,7 +19,7 @@ static int walk(struct image *image,uint8_t cap,uint32_t hcs,uint32_t first,
                 uint32_t db,uint32_t rt,uint32_t *legacy,uint32_t *extent)
 {
     struct xhci_geometry geometry;
-    int rc=xhci_geometry_init(cap,hcs,db,rt,0xc0000000,&geometry);
+    int rc=xhci_geometry_init(cap,hcs,db,rt,image->limit,&geometry);
     return rc ? rc : xhci_firmware_extent(read_reg,image,&geometry,(first/4u)<<16,legacy,extent);
 }
 static void vmware(bool noisy)
@@ -31,12 +31,12 @@ static void vmware(bool noisy)
     image.words[0xe38/4]=0x00000405;image.words[0xe3c/4]=0;
     uint32_t db=noisy ? 0x823 : 0x820,rt=noisy ? 0xa3f : 0xa20;
     struct xhci_geometry geometry;
-    assert(!xhci_geometry_init(0x20,0x08001f7f,db,rt,0xc0000000,&geometry));
+    assert(!xhci_geometry_init(0x20,0x08001f7f,db,rt,image.limit,&geometry));
     assert(geometry.port_end==0x4a0 && geometry.doorbells==0x820 && geometry.doorbell_end==0xa20);
-    assert(geometry.runtime==0xa20 && geometry.runtime_end==0xe20 && geometry.limit==0x1000);
+    assert(geometry.runtime==0xa20 && geometry.runtime_end==0xe20);
     assert(!walk(&image,0x20,0x08001f7f,0xe20,db,rt,&legacy,&extent));
     assert(!legacy && extent==0xe40 && image.reads==4 && !image.outside);
-    /* The last dword is inside the minimum; the next is not, even when
+    /* The last dword is inside the BAR; the next is not, even when
      * xECP advertises it. Unknown one-dword capabilities need no neighbor. */
     image.words[0xffc/4]=0xff;image.reads=0;
     assert(!walk(&image,0x20,0x08001f7f,0xffc,db,rt,&legacy,&extent));
@@ -49,9 +49,9 @@ static void qemu(void)
 {
     struct image image={.limit=0x4000};uint32_t legacy=0,extent=0;
     struct xhci_geometry geometry;
-    assert(!xhci_geometry_init(0x40,0x10001040,0x2000,0x1000,0xc0000000,&geometry));
+    assert(!xhci_geometry_init(0x40,0x10001040,0x2000,0x1000,image.limit,&geometry));
     assert(geometry.port_end==0x540 && geometry.doorbell_end==0x2104 &&
-           geometry.runtime_end==0x1220 && geometry.limit==0x4000);
+           geometry.runtime_end==0x1220);
     image.words[0x20/4]=0x02000402;image.words[0x24/4]=0x20425355;
     image.words[0x28/4]=0x00000809;image.words[0x2c/4]=0;
     image.words[0x30/4]=0x03000002;image.words[0x34/4]=0x20425355;
@@ -77,9 +77,9 @@ static void small(void)
 {
     struct image image={.limit=0x800};uint32_t legacy=0,extent=0;
     struct xhci_geometry geometry;
-    assert(!xhci_geometry_init(0x40,0x08000140,0x600,0x500,0xc0000000,&geometry));
+    assert(!xhci_geometry_init(0x40,0x08000140,0x600,0x500,image.limit,&geometry));
     assert(geometry.port_end==0x4c0 && geometry.doorbell_end==0x704 &&
-           geometry.runtime_end==0x540 && geometry.limit==0x800);
+           geometry.runtime_end==0x540);
     assert(walk(&image,0x40,0x08000140,0x800,0x600,0x500,&legacy,&extent)==-EOPNOTSUPP);
     assert(!image.reads && !image.outside);
     image.words[0x7fc/4]=1;
@@ -125,13 +125,11 @@ static void invalid(void)
     assert(!image.reads);
     assert(walk(&image,0x40,0x10001040,0x20,0x1000000,0x1000,&legacy,&extent)==-EOPNOTSUPP);
     assert(!image.reads && !image.outside);
-    assert(xhci_geometry_init(0x40,0x10001040,0x2000,0x1000,0xc0001000,&geometry)==-EOPNOTSUPP);
-    assert(xhci_geometry_init(0x40,0x10001040,0x2000,0x1000,UINT64_MAX-0x3fffu,&geometry)==-EOPNOTSUPP);
-    assert(xhci_geometry_init(0x40,0x10001040,0xfffffffcu,0x1000,0xc0000000,&geometry)==-EOPNOTSUPP);
-    assert(!xhci_geometry_init(0x40,0x08040040,0x600,0x800,0xc0000000,&geometry));
-    assert(geometry.runtime_end==0x8820 && geometry.limit==0x10000); /* MaxIntrs=1024 */
-    assert(!xhci_geometry_init(0x40,0x08000140,0x600,0xff0000,0xc0000000,&geometry));
-    assert(geometry.limit==0x1000000); /* maximum supported aperture */
+    assert(xhci_geometry_init(0x40,0x10001040,0x2000,0x1000,0x2000,&geometry)==-EOPNOTSUPP);
+    assert(xhci_geometry_init(0x40,0x10001040,0xfffffffcu,0x1000,0x4000,&geometry)==-EOPNOTSUPP);
+    assert(!xhci_geometry_init(0x40,0x08040040,0x600,0x800,0x10000,&geometry));
+    assert(geometry.runtime_end==0x8820); /* MaxIntrs=1024 */
+    assert(!xhci_geometry_init(0x40,0x08000140,0x600,0xff0000,0x1000000,&geometry));
 }
 int main(int argc,char **argv)
 {

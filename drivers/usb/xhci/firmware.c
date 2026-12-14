@@ -1,18 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "internal.h"
 
-/* Bootstrap only: a conforming BAR contains the port register set. This bound
- * admits the mandatory HCCPARAMS1/DBOFF/RTSOFF dwords so a full geometry can
- * be calculated before walking any extended capability. */
-int xhci_firmware_minimum(uint8_t cap_length,uint32_t hcs,uint32_t *limit)
-{
-    unsigned ports=hcs>>24;
-    if(!limit || cap_length<0x20 || (cap_length&3u) || !ports)return -EINVAL;
-    uint32_t end=(uint32_t)cap_length+0x400u+16u*ports,size=16u;
-    while(size<end)size<<=1;
-    *limit=size;return 0;
-}
-
 static bool intersects(uint32_t offset,uint32_t length,uint64_t start,uint64_t end)
 {return (uint64_t)offset<end && (uint64_t)offset+length>start;}
 
@@ -30,14 +18,14 @@ static bool overlaps_live(uint32_t offset,uint32_t length,const struct xhci_geom
         intersects(offset,length,geometry->runtime,geometry->runtime_end);
 }
 
-/* Do not touch an advertised capability outside the mandatory BAR minimum or
+/* Do not touch an advertised capability outside the mapped PCI BAR or
  * overlapping active register sets before firmware handoff. */
 int xhci_firmware_extent(xhci_firmware_reader read, void *context,
                          const struct xhci_geometry *geometry, uint32_t hcc,
                          uint32_t *legacy, uint32_t *extent)
 {
-    if (!read || !geometry || !legacy || !extent) return -EINVAL;
-    uint32_t limit=geometry->limit;
+    if (!read || !geometry || geometry->bar_bytes<0x20u || !legacy || !extent) return -EINVAL;
+    uint32_t limit=geometry->bar_bytes;
     *legacy=0;*extent=0x20;
     uint32_t offset=(hcc>>16)*4u;
     for (unsigned count=0;offset;++count) {

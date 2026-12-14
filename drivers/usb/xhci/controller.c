@@ -10,6 +10,7 @@
 #define XHCI_HALTED 1u
 #define XHCI_HCRST 2u
 #define XHCI_CNR (1u<<11)
+#define PCI_COMMAND_MEMORY (1u<<1)
 
 static struct xhci_controller *controllers;
 static const struct reliefos_driver_kernel_api *services;
@@ -58,37 +59,26 @@ void xhci_dma_release(struct xhci_dma *dma)
     *dma=(struct xhci_dma){0};
 }
 
-struct firmware_io { const struct pci_device *pci;uint64_t physical;uint32_t limit; };
 static int firmware_read(void *context,uint32_t offset,uint32_t *value)
 {
-    struct firmware_io *io=context;
-    if(!value || offset>io->limit-4u)return -EOPNOTSUPP;
-    void *page=pci_map_xhci_firmware_cap_page(io->pci,io->physical,offset,io->limit);
-    if (!page)return -EIO;
-    *value=*(volatile uint32_t *)((uint8_t *)page+(offset&4095u));
-    pci_unmap_mmio(page,4096);
+    struct xhci_controller *controller=context;
+    if (offset>controller->mapping_bytes-4u)return -EOPNOTSUPP;
+    *value=xhci_read(controller,offset);
     return 0;
 }
 static int firmware_write32(void *context,uint32_t offset,uint32_t value)
 {
-    struct firmware_io *io=context;
-    if(offset>io->limit-4u)return -EOPNOTSUPP;
-    void *page=pci_map_xhci_firmware_cap_page(io->pci,io->physical,offset,io->limit);
-    if (!page)return -EIO;
-    volatile uint32_t *reg=(volatile uint32_t *)((uint8_t *)page+(offset&4095u));
-    *reg=value;(void)*reg;
-    pci_unmap_mmio(page,4096);
+    struct xhci_controller *controller=context;
+    if (offset>controller->mapping_bytes-4u)return -EOPNOTSUPP;
+    xhci_write(controller,offset,value);
     return 0;
 }
 static int firmware_write8(void *context,uint32_t offset,uint8_t value)
 {
-    struct firmware_io *io=context;
-    if(offset>=io->limit)return -EOPNOTSUPP;
-    void *page=pci_map_xhci_firmware_cap_page(io->pci,io->physical,offset&~3u,io->limit);
-    if(!page)return -EIO;
-    volatile uint8_t *reg=(volatile uint8_t *)page+(offset&4095u);
+    struct xhci_controller *controller=context;
+    if (offset>=controller->mapping_bytes)return -EOPNOTSUPP;
+    volatile uint8_t *reg=controller->mapping+offset;
     *reg=value;(void)*reg;
-    pci_unmap_mmio(page,4096);
     return 0;
 }
 
@@ -138,64 +128,71 @@ static void controller_release(void *context)
     kernel_free(controller);
 }
 
+static int controller_handoff(struct xhci_controller *controller,uint32_t header,uint32_t hcs)
+{
+    if ((header>>16)<0x100u)return -EINVAL;
+    uint32_t hcc=xhci_read(controller,0x10);
+    uint32_t doorbells=xhci_read(controller,0x14),runtime=xhci_read(controller,0x18);
+    struct xhci_geometry geometry;
+    int rc=xhci_geometry_init(header&0xffu,hcs,doorbells,runtime,controller->mapping_bytes,&geometry);
+    if (rc)return rc;
+
+    uint32_t legacy,cap_extent;
+    rc=xhci_firmware_extent(firmware_read,controller,&geometry,hcc,&legacy,&cap_extent);
+    if (rc) {
+        console_warn("[usb] xHCI firmware capability walk error=%d xecp=0x%x bar_bytes=%u\n",
+                     rc,(hcc>>16)*4u,geometry.bar_bytes);
+        return rc;
+    }
+    controller->operational=geometry.operational;
+    controller->doorbells=geometry.doorbells;controller->runtime=geometry.runtime;
+    controller->ports=(uint8_t)(hcs>>24);controller->slots=(uint8_t)hcs;
+    controller->stride=(hcc&(1u<<2)) ? 64 : 32;
+    controller->dma_mask=(hcc&1u) ? UINT64_MAX : UINT32_MAX;
+    controller->per_port_power=(hcc&(1u<<3))!=0;
+    rc=xhci_protocol_parse((volatile uint32_t *)controller->mapping,cap_extent,
+                           (hcc>>16)*4u,controller->ports,controller->protocol);
+    if (rc)return rc;
+    return xhci_firmware_handoff(firmware_read,firmware_write8,firmware_write32,
+                                 controller,legacy,&controller->owned);
+}
+
 static int probe(const struct pci_device *pci)
 {
     struct xhci_timer timer;int rc=xhci_timer_start(&timer);if(rc)return rc;
-    uint32_t bar=pci_config_read32(pci->bus,pci->slot,pci->function,0x10);
-    if (!bar || (bar&1u) || ((bar>>1&3u)!=0 && (bar>>1&3u)!=2))return -EOPNOTSUPP;
-    uint64_t physical=bar&~15u;
-    if ((bar&6u)==4u)physical|=(uint64_t)pci_config_read32(pci->bus,pci->slot,pci->function,0x14)<<32;
-    if (!physical || (physical&4095u))return -EOPNOTSUPP;
-    uint16_t pci_command=pci_config_read16(pci->bus,pci->slot,pci->function,4);
-    pci_config_write16(pci->bus,pci->slot,pci->function,4,pci_command|2u);
-    volatile uint8_t *initial=pci_map_firmware_bar0(pci,physical);if(!initial)return -ENOMEM;
-    /* CAPLENGTH and HCIVERSION share an architected 32-bit MMIO register.
-     * Some controllers do not implement the corresponding sub-dword reads. */
-    uint32_t header=*(volatile uint32_t *)initial;
-    uint32_t cap_length=header&0xffu,version=header>>16;
-    uint32_t hcs=*(volatile uint32_t *)(initial+4),hcs2=*(volatile uint32_t *)(initial+8);
-    if (cap_length<0x20 || (cap_length&3u) || version<0x100 || !(hcs&255u) ||
-        !((hcs>>8)&0x7ffu) || !(hcs>>24)) {pci_unmap_mmio((void *)initial,4096);return -EINVAL;}
+    uint32_t bytes;
+    volatile uint8_t *initial=pci_map_xhci_bar0(pci,&bytes);
+    if (!initial)return bytes ? -ENOMEM : -EOPNOTSUPP;
     struct xhci_controller *controller=kernel_malloc(sizeof(*controller));
-    if (!controller) {pci_unmap_mmio((void *)initial,4096);return -ENOMEM;}
+    if (!controller) {pci_unmap_mmio((void *)initial,bytes);return -ENOMEM;}
     /* The port protocol table is large; initialize the owned allocation
      * directly rather than creating a controller-sized boot-stack temporary. */
     __builtin_memset(controller,0,sizeof(*controller));
     controller->pci=*pci;
-    controller->bar_phys=physical;controller->mapping=initial;controller->mapping_bytes=4096;
-    controller->operational=cap_length;controller->ports=(uint8_t)(hcs>>24);
-    controller->slots=(uint8_t)hcs;controller->next=controllers;
+    controller->mapping=initial;controller->mapping_bytes=bytes;controller->next=controllers;
     kernel_spin_init(&controller->event_lock);
     rc=module_add_resource(THIS_MODULE,controller_stop,controller_release,controller);
-    if(rc){pci_unmap_mmio((void *)initial,4096);kernel_free(controller);return rc;}
+    if(rc){pci_unmap_mmio((void *)initial,bytes);kernel_free(controller);return rc;}
     controllers=controller;
-    uint32_t firmware_limit;
-    rc=xhci_firmware_minimum((uint8_t)cap_length,hcs,&firmware_limit);if(rc)return rc;
-    struct firmware_io io={pci,physical,firmware_limit};uint32_t hcc,db,rt,legacy,cap_extent;
-    if ((rc=firmware_read(&io,0x10,&hcc)) || (rc=firmware_read(&io,0x14,&db)) ||
-        (rc=firmware_read(&io,0x18,&rt)))return rc;
-    struct xhci_geometry geometry;
-    rc=xhci_geometry_init(cap_length,hcs,db,rt,physical,&geometry);
-    if(rc)return rc;
-    io.limit=geometry.limit;
-    rc=xhci_firmware_extent(firmware_read,&io,&geometry,hcc,&legacy,&cap_extent);
-    if(rc){console_warn("[usb] xHCI firmware capability walk error=%d safe_limit=%u\n",rc,geometry.limit);return rc;}
-    rc=xhci_firmware_handoff(firmware_read,firmware_write8,firmware_write32,
-                             &io,legacy,&controller->owned);if(rc)return rc;
+
+    uint16_t pci_command=pci_config_read16(pci->bus,pci->slot,pci->function,4);
+    if (pci_command==UINT16_MAX)return -EIO;
+    if (!(pci_command&PCI_COMMAND_MEMORY)) {
+        pci_config_write16(pci->bus,pci->slot,pci->function,4,pci_command|PCI_COMMAND_MEMORY);
+        uint16_t enabled=pci_config_read16(pci->bus,pci->slot,pci->function,4);
+        if (enabled==UINT16_MAX || !(enabled&PCI_COMMAND_MEMORY))return -EIO;
+    }
+    /* CAPLENGTH and HCIVERSION share an architected 32-bit MMIO register. */
+    uint32_t header=*(volatile uint32_t *)initial;
+    uint32_t hcs=*(volatile uint32_t *)(initial+4);
+    rc=controller_handoff(controller,header,hcs);
+    if (rc) {
+        if (!controller->owned && !(pci_command&PCI_COMMAND_MEMORY))
+            pci_config_write16(pci->bus,pci->slot,pci->function,4,pci_command);
+        return rc;
+    }
     rc=controller_stop(controller);if(rc)return rc;
-    uint32_t bytes;
-    rc=xhci_mmio_layout(&geometry,cap_extent,&bytes);
-    if(rc)return rc;
-    if (!pci_device_bar_contains(pci,0,physical,bytes))return -EOPNOTSUPP;
-    void *mapping=pci_map_mmio(physical,bytes);if(!mapping)return -ENOMEM;
-    pci_unmap_mmio((void *)initial,4096);
-    controller->mapping=mapping;controller->mapping_bytes=bytes;
-    controller->doorbells=geometry.doorbells;controller->runtime=geometry.runtime;
-    controller->stride=(hcc&(1u<<2)) ? 64 : 32;
-    controller->dma_mask=(hcc&1u) ? UINT64_MAX : UINT32_MAX;
-    controller->per_port_power=(hcc&(1u<<3))!=0;
-    rc=xhci_protocol_parse((volatile uint32_t *)mapping,bytes,(hcc>>16)*4u,
-                           controller->ports,controller->protocol);if(rc)return rc;
+    uint32_t cap_length=controller->operational,hcs2=xhci_read(controller,8);
     xhci_write(controller,cap_length+XHCI_CMD,XHCI_HCRST);
     rc=xhci_wait(controller,cap_length+XHCI_CMD,XHCI_HCRST,0,1000);if(rc)return rc;
     rc=xhci_wait(controller,cap_length+XHCI_STATUS,XHCI_CNR,0,1000);if(rc)return rc;
