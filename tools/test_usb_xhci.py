@@ -15,7 +15,7 @@ PRINTER_STUB = "tools/tests/usb_printer_xhci_stub.c"
 
 def check_capability_header_load(ir):
     """Check volatile access width before machine-register allocation."""
-    mapped = re.search(r"^\s*(%[\w.]+) = .*\bcall\b[^\n]*@pci_map_firmware_bar0\(", ir, re.M)
+    mapped = re.search(r"^\s*(%[\w.]+) = .*\bcall\b[^\n]*@pci_map_xhci_bar0\(", ir, re.M)
     assert mapped is not None, "missing firmware MMIO mapping"
     offsets = {mapped.group(1): 0}
     loads = []

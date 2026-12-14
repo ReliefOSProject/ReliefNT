@@ -144,23 +144,17 @@ void *pci_map_device_bar(const struct pci_device *device, uint8_t bar,
  */
 void *pci_map_firmware_bar0(const struct pci_device *device, uint64_t phys);
 
-/** @brief Map a page containing an advertised xHCI extended capability.
- * @param device Exact PCI xHCI identity. @param phys Assigned aligned BAR0 base.
- * @param offset Dword-aligned xHCI field at or above 0x10.
- * @param limit Conservative minimum BAR size, rounded to a PCI BAR power of
- * two. Bootstrap uses the mandatory port set only for the HCCPARAMS1, DBOFF
- * and RTSOFF dwords; an extended-capability walk requires the validated full
- * operational, port, doorbell and all-interrupter geometry. This inference
- * assumes those mandatory fields truthfully describe a conforming controller.
- * @return Owned 4096-byte UC/NX page lease, or NULL. The caller must bound the
- * chain and only access the dword within limit; mapping a page is not a BAR-size
- * proof. A capability beyond limit is declined even if it might be legitimate.
- * Do not probe a live BAR. After firmware handoff, HALT and bus-master
- * disable, size and validate the full mandatory and used BAR before other
- * accesses or DMA. Unmap the returned page with pci_unmap_mmio(page,4096).
+/** @brief Size and map an assigned xHCI memory BAR0 before firmware handoff.
+ * @param device Exact PCI xHCI function with no active OS driver.
+ * @param bytes Receives the validated whole-page length, capped at 16 MiB.
+ * Zero indicates an invalid BAR. A nonzero length is retained if mapping fails.
+ * @return Owned UC/NX lease or NULL. Task context under driver admission.
+ * The PCI transaction suppresses I/O and memory decode while measuring BAR0,
+ * then restores the command and BAR before mapping. Bus mastering is unchanged.
+ * The caller must bound all register accesses by the returned length and
+ * release the lease with pci_unmap_mmio() after stopping hardware and users.
  */
-void *pci_map_xhci_firmware_cap_page(const struct pci_device *device,
-                                      uint64_t phys, uint32_t offset, uint32_t limit);
+void *pci_map_xhci_bar0(const struct pci_device *device, uint32_t *bytes);
 
 /** @brief Map one documented section of the live HD 520 GTTMMADR BAR.
  * @param device Exact PCI 8086:1916 display function.

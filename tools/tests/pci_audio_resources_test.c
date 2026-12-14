@@ -123,6 +123,8 @@ void x86_64_invlpg(uint64_t a) {(void)a;}
 void smp_flush_user_tlb(void) {++shootdowns;}
 static uint32_t cfg[64], cfg2[64], bar_masks[64], config_address;
 static unsigned configuration_writes;
+static bool check_xhci_bar_writes, refuse_decode_disable;
+static unsigned xhci_bar_writes;
 static uint32_t *selected_config(void) {
     if ((config_address & 0x00ffff00u)==0) return cfg;
     if ((config_address & 0x00ffff00u)==0x100 && cfg2[0]) return cfg2;
@@ -137,12 +139,18 @@ uint32_t x86_64_inl(uint16_t port) {
 void x86_64_outl(uint32_t value,uint16_t port) {
     if(port==0xcf8){config_address=value;return;}assert(port==0xcfc);
     ++configuration_writes;
-    uint32_t *p=selected_config();if(p)__atomic_store_n(&p[(config_address & 0xfc)/4],value,__ATOMIC_RELEASE);
+    uint32_t *p=selected_config();uint32_t i=(config_address & 0xfc)/4;
+    if (check_xhci_bar_writes && p==cfg && (i==4 || i==5)) {
+        assert((cfg[1]&7u)==4u); /* decode off, bus master unchanged */
+        ++xhci_bar_writes;
+    }
+    if(p)__atomic_store_n(&p[i],value,__ATOMIC_RELEASE);
 }
 void x86_64_outw(uint16_t value,uint16_t port) {
     assert(port==0xcfc || port==0xcfe);uint32_t *p=selected_config();assert(p);
     ++configuration_writes;
     uint32_t i=(config_address & 0xfc)/4,shift=(port & 2)*8;
+    if (refuse_decode_disable && p==cfg && i==1 && !shift && !(value&3u)) return;
     uint32_t old=__atomic_load_n(&p[i],__ATOMIC_ACQUIRE);
     __atomic_store_n(&p[i],(old&~(0xffffu<<shift))|((uint32_t)value<<shift),__ATOMIC_RELEASE);
 }
@@ -668,42 +676,44 @@ int main(void) {
     assert(configuration_writes==before_config_writes);
     pci_unmap_mmio(firmware_page,4096);
     puts("firmware_BAR0_capability_mapping_has_no_PCI_config_writes PASS");
-    uint32_t saved_class=cfg[2];cfg[2]=0x0c033001;
+    uint32_t saved_class=cfg[2],saved_command=cfg[1];
+    cfg[2]=0x0c033001;cfg[1]=0x80100007;
     firmware_device.device_id^=1;
     firmware_device.class_code=0x0c;firmware_device.subclass=3;firmware_device.prog_if=0x30;
+    bar_masks[0x10/4]=0xffff0004;bar_masks[0x14/4]=UINT32_MAX;
+    check_xhci_bar_writes=true;
+    uint32_t bytes;
     before_config_writes=configuration_writes;
-    void *extended=pci_map_xhci_firmware_cap_page(&firmware_device,0xc0000000,0x1000,0x2000);
-    assert(extended && configuration_writes==before_config_writes);
-    pci_unmap_mmio(extended,4096);
-    extended=pci_map_xhci_firmware_cap_page(&firmware_device,0xc0000000,0x10,0x800);
-    assert(extended && configuration_writes==before_config_writes);
-    pci_unmap_mmio(extended,4096);
-    extended=pci_map_xhci_firmware_cap_page(&firmware_device,0xc0000000,0x3000,0x4000);
-    assert(extended && configuration_writes==before_config_writes);
-    pci_unmap_mmio(extended,4096);
-    extended=pci_map_xhci_firmware_cap_page(&firmware_device,0xc0000000,0x3ffc,0x4000);
-    assert(extended && configuration_writes==before_config_writes);
-    pci_unmap_mmio(extended,4096);
-    extended=pci_map_xhci_firmware_cap_page(&firmware_device,0xc0000000,0x3000,0x1000000);
-    assert(extended && configuration_writes==before_config_writes);
-    pci_unmap_mmio(extended,4096);
-    assert(!pci_map_xhci_firmware_cap_page(&firmware_device,0xc0000000,0x0c,0x800));
-    assert(!pci_map_xhci_firmware_cap_page(&firmware_device,0xc0000000,0x800,0x800));
-    assert(!pci_map_xhci_firmware_cap_page(&firmware_device,0xc0000000,0x8000,0x2000));
-    assert(!pci_map_xhci_firmware_cap_page(&firmware_device,0xc0000000,0x4000,0x4000));
-    assert(!pci_map_xhci_firmware_cap_page(&firmware_device,0xc0000000,0x1001,0x2000));
-    assert(!pci_map_xhci_firmware_cap_page(&firmware_device,0xc0000000,0x1000,0x1800));
-    assert(!pci_map_xhci_firmware_cap_page(&firmware_device,0xc0000000,0x1000,0x2000000));
-    cfg[0x10/4]=0xc0001004;
-    assert(!pci_map_xhci_firmware_cap_page(&firmware_device,0xc0001000,0x1000,0x2000));
-    cfg[0x10/4]=0xc0000004;
-    assert(!pci_map_xhci_firmware_cap_page(&firmware_device,0xc0001000,0x1000,0x2000));
+    void *extended=pci_map_xhci_bar0(&firmware_device,&bytes);
+    assert(extended && bytes==0x10000 && xhci_bar_writes==4);
+    assert(configuration_writes==before_config_writes+6);
+    assert(cfg[1]==0x80100007 && cfg[0x10/4]==0xc0000004 && !cfg[0x14/4]);
+    uint64_t *pt=paging_trusted_table_alias(kernel_pd[3][0]&RELIEFNT_PHYS_ADDR_MASK);
+    assert((pt[8]&RELIEFNT_PAGE_PCD) && (pt[15]&RELIEFNT_PAGE_PCD));
+    assert(!(pt[16]&RELIEFNT_PAGE_PCD));
+    pci_unmap_mmio(extended,bytes);
+
+    refuse_decode_disable=true;
+    assert(!pci_map_xhci_bar0(&firmware_device,&bytes) && !bytes);
+    assert(xhci_bar_writes==4 && cfg[1]==0x80100007);
+    refuse_decode_disable=false;
+    bar_masks[0x10/4]=0xfffff804; /* too small for an exclusive mapping page */
+    assert(!pci_map_xhci_bar0(&firmware_device,&bytes) && !bytes);
+    assert(xhci_bar_writes==8 && cfg[1]==0x80100007 && cfg[0x10/4]==0xc0000004);
+    check_xhci_bar_writes=false;
+
+    before_config_writes=configuration_writes;
     firmware_device.prog_if=0x20;
-    assert(!pci_map_xhci_firmware_cap_page(&firmware_device,0xc0000000,0x1000,0x2000));
-    firmware_device.prog_if=0x30;cfg[2]=saved_class;
-    assert(!pci_map_xhci_firmware_cap_page(&firmware_device,0xc0000000,0x1000,0x2000));
+    assert(!pci_map_xhci_bar0(&firmware_device,&bytes) && !bytes);
+    firmware_device.prog_if=0x30;
+    firmware_device.device_id^=1;
+    assert(!pci_map_xhci_bar0(&firmware_device,&bytes) && !bytes);
+    firmware_device.device_id^=1;
+    cfg[2]=saved_class;
+    assert(!pci_map_xhci_bar0(&firmware_device,&bytes) && !bytes);
     assert(configuration_writes==before_config_writes);
-    puts("xhci_firmware_extended_cap_mapping_class_identity_no_PCI_writes PASS");
+    cfg[1]=saved_command;bar_masks[0x10/4]=0xffffc004;bar_masks[0x14/4]=0;
+    puts("xhci_bar0_bounds_and_pci_decode_restore PASS");
     void *mmio=pci_map_mmio(0xc0000000,8192); assert(mmio);
     assert(cfg[0x10/4]==0xc0000004 && cfg[0x14/4]==0);
     assert(!pci_map_mmio(0xc0000000,32768));

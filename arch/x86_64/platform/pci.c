@@ -13,6 +13,7 @@
 
 #define PCI_CONFIG_ADDR 0xcf8u
 #define PCI_CONFIG_DATA 0xcfcu
+#define PCI_COMMAND_DECODE_ENABLE 3u
 static struct kernel_spinlock pci_config_lock = KERNEL_SPINLOCK_INIT;
 
 /**
@@ -409,24 +410,18 @@ static bool pci_bar_contains(uint64_t phys, uint64_t bytes)
     return false;
 }
 
-/** @brief Validate a page range against one exact function BAR only.
- * @param device Exact PCI identity selected by the driver.
- * @param bar Zero-based memory BAR index.
- * @param phys Page-aligned physical start of the requested aperture.
- * @param bytes Nonzero page-aligned byte length.
- * @return True when that implemented memory BAR contains the complete range.
- * Task context after the selected device is drained. The command decode and BAR are restored while
- * the serialized PCI configuration lock is still held, including on rejects.
+/** @brief Read the assigned address and size of one PCI memory BAR.
+ * @param device Exact PCI function selected for resource discovery.
+ * @param bar Low-dword BAR index.
+ * @param address Receives the assigned base on success.
+ * @param length Receives the implemented byte length on success.
+ * @return True for a valid assigned memory BAR. Caller holds pci_config_lock
+ * and excludes OS MMIO users. Restores both BAR dwords and PCI command before
+ * returning. Bus mastering is preserved during the decode-disabled probe.
  */
-bool pci_device_bar_contains(const struct pci_device *device, uint8_t bar,
-                             uint64_t phys, uint64_t bytes)
+static bool pci_size_mem_bar_locked(const struct pci_device *device, uint8_t bar,
+                                    uint64_t *address, uint64_t *length)
 {
-    if (!device || !bytes || (phys & 4095u) || (bytes & 4095u) ||
-        phys > UINT64_MAX - bytes)
-        return false;
-
-    uint64_t flags;
-    kernel_spin_lock_irqsave(&pci_config_lock, &flags);
     uint32_t identity = pci_raw_read32(device->bus, device->slot, device->function, 0x00);
     uint32_t header = pci_raw_read32(device->bus, device->slot, device->function, 0x0c);
     uint32_t header_type = (header >> 16) & 0x7fu;
@@ -474,8 +469,17 @@ bool pci_device_bar_contains(const struct pci_device *device, uint8_t bar,
     if (valid && base) {
         uint16_t command = (uint16_t)pci_raw_read32(
             device->bus, device->slot, device->function, 0x04);
-        pci_raw_write16(device->bus, device->slot, device->function, 0x04,
-                        command & (uint16_t)~3u);
+        if (command == UINT16_MAX) return false;
+        bool decoding = (command & PCI_COMMAND_DECODE_ENABLE) != 0;
+        if (decoding) {
+            pci_raw_write16(device->bus, device->slot, device->function, 0x04,
+                            command & (uint16_t)~PCI_COMMAND_DECODE_ENABLE);
+            if (pci_raw_read32(device->bus, device->slot, device->function, 0x04) &
+                PCI_COMMAND_DECODE_ENABLE) {
+                pci_raw_write16(device->bus, device->slot, device->function, 0x04, command);
+                return false;
+            }
+        }
         pci_raw_write32(device->bus, device->slot, device->function,
                         (uint8_t)bar_offset,
                         UINT32_MAX);
@@ -495,7 +499,8 @@ bool pci_device_bar_contains(const struct pci_device *device, uint8_t bar,
             pci_raw_write32(device->bus, device->slot, device->function,
                             (uint8_t)(bar_offset+4),
                             high);
-        pci_raw_write16(device->bus, device->slot, device->function, 0x04, command);
+        if (decoding)
+            pci_raw_write16(device->bus, device->slot, device->function, 0x04, command);
 
         if (wide) {
             uint64_t mask = ((uint64_t)mask_high << 32) | (mask_low & ~15u);
@@ -510,6 +515,23 @@ bool pci_device_bar_contains(const struct pci_device *device, uint8_t bar,
     } else {
         valid = false;
     }
+    if (!valid) return false;
+    *address = base;
+    *length = size;
+    return true;
+}
+
+/** @brief Validate a page range against the exact drained function's BAR. */
+bool pci_device_bar_contains(const struct pci_device *device, uint8_t bar,
+                             uint64_t phys, uint64_t bytes)
+{
+    if (!device || !bytes || (phys & 4095u) || (bytes & 4095u) ||
+        phys > UINT64_MAX - bytes)
+        return false;
+
+    uint64_t flags, base, size;
+    kernel_spin_lock_irqsave(&pci_config_lock, &flags);
+    bool valid = pci_size_mem_bar_locked(device, bar, &base, &size);
     kernel_spin_unlock_irqrestore(&pci_config_lock, flags);
 
     if (!valid) return false;
@@ -646,31 +668,26 @@ void *pci_map_firmware_bar0(const struct pci_device *device,uint64_t phys)
     return valid ? pci_map_mmio_lease(phys,4096) : NULL;
 }
 
-/* Caller proves a conservative BAR minimum from mandatory xHCI registers,
- * not the mapping granule or an untrusted advertised capability offset. */
-void *pci_map_xhci_firmware_cap_page(const struct pci_device *device,
-                                      uint64_t phys,uint32_t offset,uint32_t limit)
+/** @brief Discover and map the assigned PCI xHCI BAR before legacy handoff. */
+void *pci_map_xhci_bar0(const struct pci_device *device, uint32_t *bytes)
 {
-    uint64_t page=(uint64_t)offset&~4095ull;
-    if (!device || device->class_code!=0x0c || device->subclass!=3 ||
-        device->prog_if!=0x30 || !phys || (phys&4095u) || offset<0x10 ||
-        (offset&3u) || limit<0x800u || limit>0x1000000u || (limit&(limit-1u)) ||
-        (phys&(limit-1u)) || phys>UINT64_MAX-limit || offset>limit-4u ||
-        phys>UINT64_MAX-page-4096u) return NULL;
-    uint64_t flags;kernel_spin_lock_irqsave(&pci_config_lock,&flags);
-    uint32_t identity=pci_raw_read32(device->bus,device->slot,device->function,0);
-    uint32_t class_reg=pci_raw_read32(device->bus,device->slot,device->function,8);
-    uint32_t header=pci_raw_read32(device->bus,device->slot,device->function,0x0c);
-    uint32_t low=pci_raw_read32(device->bus,device->slot,device->function,0x10);
-    uint32_t type=(low>>1)&3u;
-    uint32_t high=type==2u ? pci_raw_read32(device->bus,device->slot,device->function,0x14) : 0;
-    bool valid=(uint16_t)identity==device->vendor_id && (uint16_t)(identity>>16)==device->device_id &&
-        device->vendor_id!=0xffffu && (class_reg>>8)==0x0c0330u &&
-        ((header>>16)&0x7fu)==0u && low && low!=UINT32_MAX && !(low&1u) &&
-        (type==0u || type==2u) && high!=UINT32_MAX &&
-        (((uint64_t)high<<32)|(low&~15u))==phys;
-    kernel_spin_unlock_irqrestore(&pci_config_lock,flags);
-    return valid ? pci_map_mmio_lease(phys+page,4096) : NULL;
+    if (!bytes) return NULL;
+    *bytes = 0;
+    if (!device || device->class_code != 0x0c || device->subclass != 3 ||
+        device->prog_if != 0x30) return NULL;
+
+    uint64_t flags, base, size;
+    kernel_spin_lock_irqsave(&pci_config_lock, &flags);
+    uint32_t class_reg = pci_raw_read32(device->bus, device->slot, device->function, 0x08);
+    uint32_t header = pci_raw_read32(device->bus, device->slot, device->function, 0x0c);
+    bool valid = (class_reg >> 8) == 0x0c0330u && !(header & 0x007f0000u) &&
+                 pci_size_mem_bar_locked(device, 0, &base, &size);
+    kernel_spin_unlock_irqrestore(&pci_config_lock, flags);
+    if (!valid || size < 4096u) return NULL;
+
+    const uint32_t max_bytes = 16u * 1024u * 1024u;
+    *bytes = size < max_bytes ? (uint32_t)size : max_bytes;
+    return pci_map_mmio_lease(base, *bytes);
 }
 
 /** @brief Use the documented Skylake GTTMMADR layout without sizing a live BAR.
@@ -738,7 +755,7 @@ EXPORT_SYMBOL(pci_device_io_bar0);
 EXPORT_SYMBOL(pci_map_mmio);
 EXPORT_SYMBOL(pci_map_device_bar);
 EXPORT_SYMBOL(pci_map_firmware_bar0);
-EXPORT_SYMBOL(pci_map_xhci_firmware_cap_page);
+EXPORT_SYMBOL(pci_map_xhci_bar0);
 EXPORT_SYMBOL(pci_map_hd520_gttmmadr);
 
 EXPORT_SYMBOL(pci_read_device);
