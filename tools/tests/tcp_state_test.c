@@ -1900,8 +1900,8 @@ int main(void)
  * endpoint resolution is outside its scope and must abort if ever reached;
  * actual inode/DAC/bind cases live in mount_backend_test and the native probe. */
 int syscall_unix_path(struct vfs_namespace *ns,struct task *task,const char *name,
-                          bool create,struct vfs_path *out)
-{ (void)ns;(void)task;(void)name;(void)create;(void)out;abort(); }
+                          int mode,struct vfs_path *out)
+{ (void)ns;(void)task;(void)name;(void)mode;(void)out;abort(); }
 
 uint32_t netdev_next(uint32_t after) { return after < 2 ? 2 : 0; }
 int netdev_is_ready(uint32_t index) { return index == 2; }

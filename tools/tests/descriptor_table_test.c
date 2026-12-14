@@ -220,6 +220,8 @@ void driver_manager_process_audio_faults(void) { }
 void input_process_pending(void) { }
 /* No task in this descriptor fixture owns a live CPU return reservation. */
 void arch_set_user_fs(uint64_t base) { (void)base; abort(); }
+/** @brief Host fixture has no guest GS base to capture on syscall admission. */
+void arch_capture_user_gs(struct task *task) { (void)task; }
 void storage_set_io_async_context(bool enabled) { (void)enabled; }
 void storage_release_task_io(uint32_t pid) { (void)pid; }
 int kernel_signal_queue_task(struct task *task, int signal_number)
@@ -417,8 +419,9 @@ int kernel_random_fill(void *buffer,size_t length){(void)buffer;(void)length;abo
 bool kernel_random_ready(void) { return false; }
 int kernel_random_wait(bool nonblocking) { (void)nonblocking; return -LINUX_EAGAIN; }
 void kernel_random_mix(const void *buffer, size_t length) { (void)buffer; (void)length; }
+static struct linux_timespec descriptor_realtime;
 uint64_t time_realtime_snapshot(struct linux_timespec *value)
-{ if (value) *value = (struct linux_timespec){0}; return 0; }
+{ if (value) *value = descriptor_realtime; return 0; }
 bool ptrace_syscall_enter(struct task *task, struct trap_frame *frame)
 { (void)task; (void)frame; return false; }
 bool ptrace_syscall_exit(struct task *task) { (void)task; return false; }
@@ -752,13 +755,23 @@ static void test_unix_network_namespace(void)
     int listener_fd = (int)syscall_socket_dispatch(__NR_socket, AF_UNIX, SOCK_STREAM, 0, 0, 0, 0);
     int client_fd = (int)syscall_socket_dispatch(__NR_socket, AF_UNIX, SOCK_STREAM, 0, 0, 0, 0);
     assert(listener_fd >= 0 && client_fd >= 0);
+    assert(!syscall_permissions(NULL, task, LINUX_SYS_FCHMOD, listener_fd, 0, 0, 0, 0));
     assert(!syscall_socket_dispatch(__NR_bind, listener_fd, (uintptr_t)&address, length, 0, 0, 0));
     assert(!syscall_socket_dispatch(__NR_listen, listener_fd, 1, 0, 0, 0, 0));
     net_namespace_put(task->net_ns);
     task->net_ns = net_namespace_get(first);
     assert(!syscall_socket_dispatch(__NR_connect, client_fd, (uintptr_t)&address, length, 0, 0, 0));
+    uint32_t fsuid = task->fsuid, fsgid = task->fsgid;
+    task->fsuid = 1234;
+    task->fsgid = 5678;
     int accepted_fd = (int)syscall_socket_dispatch(__NR_accept, listener_fd, 0, 0, 0, 0, 0);
     assert(accepted_fd >= 0);
+    struct linux_stat_abi accepted_stat;
+    assert(!linux_stat_from_fd(task, accepted_fd, false, &accepted_stat));
+    assert(accepted_stat.st_mode == (LINUX_S_IFSOCK | 0777) &&
+           accepted_stat.st_uid == 1234 && accepted_stat.st_gid == 5678);
+    task->fsuid = fsuid;
+    task->fsgid = fsgid;
     memset(proc, 0, sizeof(proc));
     stream = (struct text_stream){.buffer = proc, .capacity = sizeof(proc) - 1};
     unix_proc_emit(&stream);
@@ -1392,6 +1405,53 @@ static struct user_namespace *descriptor_user_namespace(void)
         user_namespace_file_close(&control);
     }
     return ns;
+}
+
+/** @brief Check DAC and shared anonymous inode metadata through socket FDs. */
+static void test_socket_descriptor_permissions(void)
+{
+    struct task *task = descriptor_audio_task(1805);
+    task->fsuid = 1002;
+    task->fsgid = 3003;
+    descriptor_socket_task = task;
+    *sched_task_umask(task) = 0077;
+    int fd = (int)syscall_socket_dispatch(__NR_socket, AF_UNIX, SOCK_STREAM, 0, 0, 0, 0);
+    assert(fd >= 0);
+    int alias = task_duplicate_file_fd(task, fd, 0, 0);
+    assert(alias >= 0 && alias != fd);
+
+    struct linux_stat_abi initial, changed;
+    assert(!linux_stat_from_fd(task, fd, false, &initial));
+    assert(initial.st_mode == (LINUX_S_IFSOCK | 0777) &&
+           initial.st_uid == 1002 && initial.st_gid == 3003 && !initial.ctime_sec);
+    descriptor_realtime = (struct linux_timespec){456, 123};
+    assert(!syscall_permissions(NULL, task, LINUX_SYS_FCHMOD, alias, 02750, 0, 0, 0));
+    assert(!linux_stat_from_fd(task, fd, false, &changed));
+    assert(changed.st_ino == initial.st_ino && changed.st_mode == (LINUX_S_IFSOCK | 02750) &&
+           changed.ctime_sec == 456 && changed.ctime_nsec == 123);
+
+    task->fsuid = 1001;
+    ++descriptor_realtime.tv_sec;
+    assert(syscall_permissions(NULL, task, LINUX_SYS_FCHMOD, alias, 0600, 0, 0, 0) == -RELIEFOS_EPERM);
+    assert(!linux_stat_from_fd(task, fd, false, &changed) && changed.ctime_sec == 456);
+    task->user_ns = descriptor_user_namespace();
+    task->cap_effective = UINT64_C(1) << CAP_FOWNER;
+    task->fsgid = 3001;
+    assert(!syscall_permissions(NULL, task, LINUX_SYS_FCHMODAT2, alias, (uintptr_t)"",
+                                02700, LINUX_AT_EMPTY_PATH, 0));
+    assert(!linux_stat_from_fd(task, fd, false, &changed) && changed.st_mode == (LINUX_S_IFSOCK | 0700));
+    task->cap_effective |= UINT64_C(1) << CAP_FSETID;
+    assert(!syscall_permissions(NULL, task, LINUX_SYS_FCHMOD, alias, 02700, 0, 0, 0));
+    assert(!linux_stat_from_fd(task, fd, false, &changed) && changed.st_mode == (LINUX_S_IFSOCK | 02700));
+    user_namespace_put(task->user_ns);
+    task->user_ns = NULL;
+
+    descriptor_realtime = (struct linux_timespec){0};
+    syscall_release_task_files(task);
+    sched_task_file_release(task);
+    descriptor_socket_task = NULL;
+    free(task);
+    puts("PASS socket descriptor permissions: creation IDs, dup, owner, mapped capabilities and setgid");
 }
 
 static void test_materialized_console_permissions(void)
@@ -3707,6 +3767,8 @@ static void test_proc_ofd_lifetime(void)
 
 int main(void)
 {
+    kernel_objects_init();
+    test_socket_descriptor_permissions();
     test_socket_record_locks();
     test_ofd_record_lock_lifetime();
     test_record_lock_retry_description();
@@ -3737,7 +3799,6 @@ int main(void)
     test_path_status_flags();
     test_nonblocking_drm_read_dispatch();
     test_audio_write_batch();
-    kernel_objects_init();
     test_unix_network_namespace();
     test_unix_network_namespace_path();
     test_unix_socket_registry_growth();
@@ -3879,5 +3940,5 @@ int main(void)
  * endpoint resolution is outside its scope and must abort if ever reached;
  * actual inode/DAC/bind cases live in mount_backend_test and the native probe. */
 int syscall_unix_path(struct vfs_namespace *ns,struct task *task,const char *name,
-                          bool create,struct vfs_path *out)
-{ (void)ns;(void)task;(void)name;(void)create;(void)out;abort(); }
+                          int mode,struct vfs_path *out)
+{ (void)ns;(void)task;(void)name;(void)mode;(void)out;abort(); }

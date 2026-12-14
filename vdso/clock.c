@@ -170,6 +170,8 @@ int __vdso_clock_gettime(int clock_id, struct vdso_timespec *tp)
 	__attribute__((visibility("default")));
 int __vdso_clock_getres(int clock_id, struct vdso_timespec *tp)
 	__attribute__((visibility("default")));
+int64_t __vdso_time(int64_t *result)
+	__attribute__((visibility("default")));
 
 int __vdso_clock_gettime(int clock_id, struct vdso_timespec *tp)
 {
@@ -210,7 +212,27 @@ int __vdso_clock_getres(int clock_id, struct vdso_timespec *tp)
 	return 0;
 }
 
+/**
+ * @brief Return the current epoch seconds using the Linux x86-64 time ABI.
+ * @param result Optional user pointer receiving the same signed 64-bit value.
+ * @return Realtime seconds from vvar, without a clocksource read or syscall.
+ * The single naturally aligned field is valid even while vvar is being
+ * updated; there are no other fields that must be sampled with it.
+ */
+int64_t __vdso_time(int64_t *result)
+{
+	const volatile struct reliefnt_vdso_data *data = vdso_data_address();
+	int64_t seconds = __atomic_load_n(&data->basetime[VDSO_CLOCK_REALTIME_COARSE].sec,
+					  __ATOMIC_RELAXED);
+
+	if (result)
+		*result = seconds;
+	return seconds;
+}
+
 int clock_gettime(int clock_id, struct vdso_timespec *tp)
 	__attribute__((alias("__vdso_clock_gettime"), visibility("default")));
 int clock_getres(int clock_id, struct vdso_timespec *tp)
 	__attribute__((alias("__vdso_clock_getres"), visibility("default")));
+int64_t time(int64_t *result)
+	__attribute__((alias("__vdso_time"), visibility("default")));

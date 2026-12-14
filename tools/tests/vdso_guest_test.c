@@ -1,6 +1,9 @@
 #include <elf.h>
 #include <errno.h>
 #include <limits.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <stddef.h>
 #include <signal.h>
 #include <setjmp.h>
 #include <sched.h>
@@ -11,6 +14,7 @@
 #include <string.h>
 #include <sys/auxv.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/timex.h>
 #include <sys/types.h>
@@ -63,6 +67,7 @@ struct vdso_data {
 };
 
 typedef int (*vdso_clock_fn)(clockid_t, struct timespec *);
+typedef time_t (*vdso_time_fn)(time_t *);
 
 struct load_range {
     uintptr_t first;
@@ -86,6 +91,8 @@ struct vdso_image {
     vdso_clock_fn clock_getres;
     vdso_clock_fn clock_gettime_alias;
     vdso_clock_fn clock_getres_alias;
+    vdso_time_fn time;
+    vdso_time_fn time_alias;
     bool has_dynamic;
     bool has_hash;
     bool has_soname;
@@ -434,6 +441,8 @@ static bool inspect_vdso(uintptr_t ehdr_address, struct vdso_image *image)
         image, "clock_gettime", linux_version);
     image->clock_getres_alias = (vdso_clock_fn)lookup_symbol(
         image, "clock_getres", linux_version);
+    image->time = (vdso_time_fn)lookup_symbol(image, "__vdso_time", linux_version);
+    image->time_alias = (vdso_time_fn)lookup_symbol(image, "time", linux_version);
     return true;
 }
 
@@ -1371,6 +1380,48 @@ static bool check_exec(const char *program, uintptr_t parent_ehdr)
     return good;
 }
 
+/** @brief Compare seconds against the raw syscall, then deny it in a child.
+ * The parent keeps its original filter state. Both glibc time() and the
+ * versioned direct call must still work when the time syscall is unavailable.
+ */
+static void check_vdso_time(vdso_time_fn direct)
+{
+    long before = syscall(SYS_time, NULL);
+    long now = direct(NULL);
+    long after = syscall(SYS_time, NULL);
+    require(before != -1 && after != -1 && now >= before && now <= after,
+            "vDSO time agrees with the kernel's realtime seconds");
+
+    pid_t child = fork();
+    require(child >= 0, "fork time-only seccomp probe");
+    if (child < 0)
+        return;
+    if (!child) {
+        struct sock_filter code[] = {
+            BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_time, 0, 1),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        };
+        struct sock_fprog filter = {.len = sizeof(code) / sizeof(*code), .filter = code};
+        if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 ||
+            prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &filter) != 0 ||
+            syscall(SYS_time, NULL) != -1 || errno != EPERM)
+            _exit(1);
+        time_t stored = -1;
+        time_t standalone = direct(&stored);
+        if (standalone == -1 || standalone != stored)
+            _exit(2);
+        time_t libc = time(&stored);
+        _exit(libc != -1 && libc == stored ? 0 : 3);
+    }
+    int status;
+    bool passed = waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    require(passed, "direct vDSO and glibc time succeed with the raw time syscall denied");
+    if (passed)
+        puts("[vdso] PASS time(): return and copyout, glibc works with SYS_time denied");
+}
+
 static bool check_required_symbols(const struct vdso_image *image)
 {
     require(image->has_dynamic, "vDSO has PT_DYNAMIC");
@@ -1389,8 +1440,11 @@ static bool check_required_symbols(const struct vdso_image *image)
             "versioned clock_gettime@LINUX_2.6 alias resolves");
     require(image->clock_getres_alias != NULL,
             "versioned clock_getres@LINUX_2.6 alias resolves");
+    require(image->time != NULL && image->time_alias == image->time,
+            "versioned __vdso_time and its time alias resolve to the same entry");
     return image->clock_gettime && image->clock_getres &&
-           image->clock_gettime_alias && image->clock_getres_alias;
+           image->clock_gettime_alias && image->clock_getres_alias &&
+           image->time && image->time_alias == image->time;
 }
 
 int main(int argc, char **argv)
@@ -1420,6 +1474,7 @@ int main(int argc, char **argv)
         puts("[vdso] DONE failures=1");
         return 1;
     }
+    check_vdso_time(image.time);
 
     const volatile struct vdso_data *data =
         (const volatile struct vdso_data *)(ehdr - VDSO_PAGE_SIZE);

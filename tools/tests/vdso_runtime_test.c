@@ -17,6 +17,7 @@
 #include <reliefnt/vdso_data.h>
 
 typedef int (*vdso_clock_fn)(int, struct timespec *);
+typedef time_t (*vdso_time_fn)(time_t *);
 
 struct mapped_vdso {
 	void *reservation;
@@ -200,6 +201,9 @@ int main(int argc, char **argv)
 	vdso_clock_fn alias_gettime;
 	vdso_clock_fn version_getres;
 	vdso_clock_fn alias_getres;
+	vdso_time_fn version_time;
+	vdso_time_fn alias_time;
+	vdso_time_fn mapped_time;
 	uintptr_t address;
 	struct timespec result;
 	struct timespec resolution;
@@ -218,9 +222,13 @@ int main(int argc, char **argv)
 	alias_gettime = (vdso_clock_fn)dlsym(handle, "clock_gettime");
 	version_getres = (vdso_clock_fn)dlvsym(handle, "__vdso_clock_getres", "LINUX_2.6");
 	alias_getres = (vdso_clock_fn)dlsym(handle, "clock_getres");
-	CHECK(version_gettime && alias_gettime && version_getres && alias_getres,
+	version_time = (vdso_time_fn)dlvsym(handle, "__vdso_time", "LINUX_2.6");
+	alias_time = (vdso_time_fn)dlsym(handle, "time");
+	CHECK(version_gettime && alias_gettime && version_getres && alias_getres &&
+	      version_time && alias_time,
 	      "versioned vDSO entry points and default aliases resolve");
-	CHECK(version_gettime == alias_gettime && version_getres == alias_getres,
+	CHECK(version_gettime == alias_gettime && version_getres == alias_getres &&
+	      version_time == alias_time,
 	      "unprefixed aliases resolve to the versioned entry points");
 	CHECK(version_gettime(0, NULL) == -EFAULT,
 	      "NULL clock_gettime pointer reaches raw syscall and returns -EFAULT");
@@ -236,6 +244,9 @@ int main(int argc, char **argv)
 	address = find_dynamic_symbol(mapped.base, "__vdso_clock_getres");
 	CHECK(address != 0, "find versioned clock_getres in loaded ELF dynamic table");
 	memcpy(&mapped_getres, &address, sizeof(mapped_getres));
+	address = find_dynamic_symbol(mapped.base, "__vdso_time");
+	CHECK(address != 0, "find versioned time in loaded ELF dynamic table");
+	memcpy(&mapped_time, &address, sizeof(mapped_time));
 
 	data = (struct reliefnt_vdso_data *)(mapped.base - 4096);
 	memset(data, 0, sizeof(*data));
@@ -260,6 +271,10 @@ int main(int argc, char **argv)
 
 	CHECK(mapped_gettime(5, &result) == 0 && result.tv_sec == 123 && result.tv_nsec == 456,
 	      "CLOCK_REALTIME_COARSE reads its actual shared snapshot without TSC");
+	time_t seconds = 0;
+	CHECK(mapped_time(NULL) == 123 &&
+	      mapped_time(&seconds) == 123 && seconds == 123,
+	      "time reads coarse realtime seconds, with an optional output");
 	CHECK(mapped_gettime(6, &result) == 0 && result.tv_sec == 789 && result.tv_nsec == 987654321,
 	      "CLOCK_MONOTONIC_COARSE reads its actual shared snapshot without TSC");
 	CHECK(mapped_gettime(0, &result) == 0 &&
@@ -296,6 +311,7 @@ int main(int argc, char **argv)
 	data->seq = 3;
 	data->clock_mode = RELIEFNT_VDSO_MODE_NONE;
 	data->hres_mask = 0;
+	data->basetime[5].sec = INT64_C(4300000000);
 	data->seq = 4;
 	CHECK(mprotect(mapped.base - 4096, 4096, PROT_READ) == 0,
 	      "restore vvar read-only protection after unready snapshot");
@@ -303,6 +319,9 @@ int main(int argc, char **argv)
 	      mapped_gettime(0, &result) == 0 &&
 	      syscall(SYS_clock_gettime, 0, &after) == 0 && between(&result, &before, &after),
 	      "unready high-resolution snapshot returns a syscall result");
+	CHECK(mapped_time(&seconds) == INT64_C(4300000000) &&
+	      seconds == INT64_C(4300000000),
+	      "time reads 64-bit realtime directly without a high-resolution source");
 
 	CHECK(mprotect(mapped.base - 4096, 4096, PROT_READ | PROT_WRITE) == 0,
 	      "prepare a synthetic KVM clock record");

@@ -124,6 +124,8 @@ struct task_file {
     bool proc_counted;
     uint64_t socket_ino; /* Numeric socket identity, never a pointer. */
     uint64_t socket_cookie; /* Lazily assigned SO_COOKIE on the canonical OFD. */
+    struct reliefos_permissions socket_permissions; /* Anonymous inode; not the bind path. */
+    struct linux_timespec socket_ctime;
     uint32_t flags;
     uint32_t fd_flags;
     uint32_t flock_type;

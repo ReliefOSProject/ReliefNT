@@ -1233,3 +1233,6 @@ msgstr ""
 "in the user owners of both networks. Both endpoints must be up for "
 "bidirectional Ethernet traffic. Deleting one endpoint or destroying "
 "either network removes both links."
+
+msgid "x86_64 vDSO 在 ``LINUX_2.6`` 下导出 ``__vdso_time`` 和 ``time``。 它与 ``time`` 系统调用使用相同的实时时钟整秒值，可选地向非空指针写回该值。 vDSO 直接读取 vvar，即使没有可用的高精度时钟源也不执行系统调用。"
+msgstr "The x86_64 vDSO exports ``__vdso_time`` and ``time`` under ``LINUX_2.6``. It uses the same whole realtime seconds as the ``time`` syscall and can write that value to a non-NULL pointer. It reads vvar directly and does not issue a syscall even without a usable high-resolution clocksource."

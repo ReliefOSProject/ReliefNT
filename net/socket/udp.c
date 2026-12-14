@@ -1238,7 +1238,7 @@ int64_t syscall_udp(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2,
             (a1 & SOCK_NONBLOCK ? RELIEFOS_O_NONBLOCK : 0);
         file->fd_flags = (a1 & SOCK_CLOEXEC) != 0;
         file->kind = TASK_FILE_KIND_UDP;
-        file->socket_ino = s->ino;
+        task_socket_inode_init(file, task, s->ino);
         file->aux = (uintptr_t)s;
         file->node.type = RELIEFOS_FS_TYPE_DEVICE;
         return fd;

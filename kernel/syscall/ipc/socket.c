@@ -629,6 +629,7 @@ static void unix_release_handle(uint32_t handle)
     kernel_free(socket);
 }
 
+/** @brief Allocate one UNIX socket descriptor with its own anonymous inode. */
 static int unix_alloc_fd(struct task *task, struct unix_socket *socket)
 {
     if (!task || !socket) return -RELIEFOS_EINVAL;
@@ -638,7 +639,7 @@ static int unix_alloc_fd(struct task *task, struct unix_socket *socket)
     file->flags = TASK_FILE_FLAG_SOCKET | TASK_FILE_FLAG_SOCKET_UNIX | RELIEFOS_O_RDWR;
     file->node = (struct storage_node){.type = RELIEFOS_FS_TYPE_SOCKET};
     file->aux = socket->handle;
-    file->socket_ino = (1ULL << 60) | socket->handle;
+    task_socket_inode_init(file, task, (1ULL << 60) | socket->handle);
     ++socket->refs;
     return fd;
 }
@@ -958,7 +959,7 @@ static int unix_packet_peer(struct unix_socket *socket, const void *address,
     struct unix_address target={0};
     struct task *task=sched_current_task();
     int result=syscall_unix_address(task_lookup_namespace(task),task,
-        (uintptr_t)address,length,false,&target);
+        (uintptr_t)address,length,UNIX_PATH_LOOKUP,&target);
     if(result)return result;
     if(!target.length)return -RELIEFOS_EINVAL;
     *out=unix_find_path(socket->net_ns,target.path,target.length,&target.object);
@@ -1600,7 +1601,7 @@ static int64_t inet_socket_dispatch(uint64_t number, uint64_t a0, uint64_t a1,
             file->node = (struct storage_node){.type = RELIEFOS_FS_TYPE_DEVICE};
             file->offset = 0;
             file->aux = (uint64_t)(uint32_t)request.socket;
-            file->socket_ino = (2ULL << 60) | (uint32_t)request.socket;
+            task_socket_inode_init(file, task, (2ULL << 60) | (uint32_t)request.socket);
             file->path[0] = 0;
             net_socket_pin_fd(request.socket);
             return fd;
@@ -1718,7 +1719,8 @@ static int64_t inet_socket_dispatch(uint64_t number, uint64_t a0, uint64_t a1,
                           ((flags & SOCK_NONBLOCK) ? RELIEFOS_O_NONBLOCK : 0);
         accepted->fd_flags = (flags & SOCK_CLOEXEC) ? 1 : 0;
         accepted->node = (struct storage_node){.type = RELIEFOS_FS_TYPE_DEVICE};
-        accepted->aux = (uint32_t)child; accepted->socket_ino = (2ULL << 60) | (uint32_t)child;
+        accepted->aux = (uint32_t)child;
+        task_socket_inode_init(accepted, task, (2ULL << 60) | (uint32_t)child);
         ret = net_socket_accept_commit((int32_t)file->aux, child);
         if (ret < 0) { task_discard_file_fd(task, fd); return ret; }
         if (a1) {
@@ -3356,7 +3358,8 @@ static int64_t unix_socket_dispatch(uint64_t number, uint64_t a0, uint64_t a1,
     if (number == __NR_bind) {
         struct unix_address target={0};
         if(socket->path_len)return -RELIEFOS_EINVAL;
-        int ret=syscall_unix_address(task_lookup_namespace(task), task,a1,(uint32_t)a2,true,&target);
+        int ret=syscall_unix_address(task_lookup_namespace(task),task,a1,(uint32_t)a2,
+                                     file->socket_permissions.mode,&target);
         if(ret)return ret;
         if(!target.length){unix_autobind(socket);return 0;}
         if(!vfs_path_node(&target.object) && unix_find_path(socket->net_ns,target.path,target.length,NULL))
@@ -3409,7 +3412,8 @@ static int64_t unix_socket_dispatch(uint64_t number, uint64_t a0, uint64_t a1,
         struct unix_address target={0};
         struct unix_socket *listener,*server;
         if(socket->state!=UNIX_SOCKET_OPEN)return -RELIEFOS_EISCONN;
-        int ret=syscall_unix_address(task_lookup_namespace(task), task,a1,(uint32_t)a2,false,&target);
+        int ret=syscall_unix_address(task_lookup_namespace(task),task,a1,(uint32_t)a2,
+                                     UNIX_PATH_LOOKUP,&target);
         if (ret == -RELIEFOS_EAGAIN) return KERNEL_SYSCALL_UNIX_CONNECT_IO_WAIT;
         if(ret)return ret;
         if(!target.length)return -RELIEFOS_EINVAL;

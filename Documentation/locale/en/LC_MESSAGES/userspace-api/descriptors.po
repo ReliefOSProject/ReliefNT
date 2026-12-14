@@ -568,3 +568,9 @@ msgstr ""
 "Use ``DM_DEV_REMOVE`` to remove a mapping. With ``DM_DEFERRED_REMOVE``, "
 "removal waits for the last open or mount reference. Unplugging the source "
 "stops I/O through the mapping immediately."
+
+msgid "套接字描述符的匿名 inode 初始为 ``S_IFSOCK | 0777``，所有者取创建或接受连接时 的文件系统 UID/GID。``fchmod`` 和带 ``AT_EMPTY_PATH`` 的 ``fchmodat2`` 只修改 该匿名 inode，由描述符别名共享，并通过 ``fstat`` 可见。"
+msgstr "A socket descriptor's anonymous inode starts with ``S_IFSOCK | 0777`` and the creator's or acceptor's filesystem UID and GID. ``fchmod`` and ``fchmodat2`` with ``AT_EMPTY_PATH`` change only that anonymous inode. Descriptor aliases share it, and ``fstat`` reports its metadata."
+
+msgid "路径名形式的 ``AF_UNIX bind`` 以匿名 inode 的权限位和调用者的 umask 创建独立的 文件系统 inode。绑定后修改描述符权限不影响路径；修改路径权限也不影响描述符。 抽象地址不使用文件系统权限。"
+msgstr "Pathname ``AF_UNIX bind`` creates a separate filesystem inode from the anonymous inode's permission bits and the caller's umask. After binding, changing the descriptor's permissions does not change the pathname, and changing the pathname's permissions does not change the descriptor. Abstract addresses do not use filesystem permissions."

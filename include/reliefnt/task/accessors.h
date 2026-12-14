@@ -3,6 +3,23 @@
 #define RELIEFNT_TASK_ACCESSORS_H
 #include <reliefnt/task/types.h>
 
+/** @brief Initialize the anonymous inode of a newly allocated socket OFD.
+ * @param file Fresh, unpublished description, never an alias.
+ * @param task Creating or accepting task with stable filesystem credentials.
+ * @param ino Nonzero stable socket inode number.
+ * Mode is independent of umask, and the inode starts with zero timestamps.
+ * No allocation or reference changes; caller owns kernel execution.
+ */
+static inline void task_socket_inode_init(struct task_file *file, const struct task *task,
+                                         uint64_t ino)
+{
+    file->socket_ino = ino;
+    file->socket_permissions = (struct reliefos_permissions){
+        .mode = 0777, .uid = task->fsuid, .gid = task->fsgid
+    };
+    file->socket_ctime = (struct linux_timespec){0};
+}
+
 /** @brief Retain a stable PID identity that cannot retarget on task-slot reuse.
  * @param task Live task or waitable zombie, borrowed under execution ownership.
  * @param out Empty output receiving one identity reference, empty on failure.

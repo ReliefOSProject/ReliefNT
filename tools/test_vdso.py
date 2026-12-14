@@ -80,7 +80,7 @@ def check_elf(vdso: Path, vdso_blob: Path) -> None:
 
     dynsym = output([readelf, "--dyn-syms", "-W", str(vdso)])
     for name in ("__vdso_clock_gettime", "clock_gettime",
-                 "__vdso_clock_getres", "clock_getres"):
+                 "__vdso_clock_getres", "clock_getres", "__vdso_time", "time"):
         require(re.search(rf"\b{name}@@LINUX_2\.6\b", dynsym) is not None,
                 f"dynamic symbol {name}@LINUX_2.6 is missing")
     require("__vvar_data" not in dynsym, "hidden __vvar_data leaked into .dynsym")

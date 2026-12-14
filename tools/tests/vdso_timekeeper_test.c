@@ -309,7 +309,11 @@ int main(void)
     wall_clock_valid = 0;
     time_vdso_bind(&data);
     assert(data.clock_mode == RELIEFNT_VDSO_MODE_NONE);
-    assert(data.clock_mask == (1u << 6));
+    assert(data.clock_mask == ((1u << 5) | (1u << 6)));
+    struct linux_timespec realtime_without_rtc;
+    assert(time_clock_get(LINUX_CLOCK_REALTIME_COARSE, &realtime_without_rtc) == 0);
+    assert(data.basetime[5].sec == realtime_without_rtc.tv_sec &&
+           data.basetime[5].nsec == (uint64_t)realtime_without_rtc.tv_nsec);
     assert(!(data.seq & 1u));
 
     /* At 2.4 GHz, Q32 cannot represent the 5/12 ns-per-cycle scale exactly.
