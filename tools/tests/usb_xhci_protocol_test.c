@@ -22,15 +22,28 @@ static void implied_speeds(void)
 {
     struct xhci_protocol p;
     assert(!parse_usb(3,0,NULL,0,&p));
+    assert(p.major==3 && p.minor==0);
     assert(p.valid_speeds==0x10 && p.speeds[4]==3 && p.rates[4]==5000000000ull);
     assert(!parse_usb(3,0x10,NULL,0,&p));
+    assert(p.major==3 && p.minor==0x10);
+    assert(p.valid_speeds==0x30 && p.speeds[5]==4 && p.rates[5]==10000000000ull);
+    assert(!parse_usb(3,0x01,NULL,0,&p));
+    assert(p.major==3 && p.minor==0x10);
     assert(p.valid_speeds==0x30 && p.speeds[5]==4 && p.rates[5]==10000000000ull);
     assert(!parse_usb(3,0x20,NULL,0,&p));
+    assert(p.major==3 && p.minor==0x20);
+    assert(p.valid_speeds==0xf0 && p.speeds[5]==4 && p.speeds[6]==4 && p.speeds[7]==4);
+    assert(p.psi_count==0);
+    assert(p.rates[5]==10000000000ull && p.rates[6]==10000000000ull &&
+           p.rates[7]==20000000000ull);
+    assert(!parse_usb(3,0x02,NULL,0,&p));
+    assert(p.major==3 && p.minor==0x20);
     assert(p.valid_speeds==0xf0 && p.speeds[5]==4 && p.speeds[6]==4 && p.speeds[7]==4);
     assert(p.psi_count==0);
     assert(p.rates[5]==10000000000ull && p.rates[6]==10000000000ull &&
            p.rates[7]==20000000000ull);
     assert(!parse_usb(2,0,NULL,0,&p));
+    assert(p.major==2 && p.minor==0);
     assert(p.valid_speeds==0x0e && p.speeds[1]==0 && p.speeds[2]==1 && p.speeds[3]==2);
 }
 
@@ -44,9 +57,26 @@ static void explicit_speeds(void)
     assert(p.valid_speeds==((1u<<9)|(1u<<3)) && p.speeds[9]==3 && p.speeds[3]==4);
     assert(p.rates[9]==5000000000ull && p.rates[3]==10000000000ull);
     assert(p.psi_count==2 && p.psi[0]==s31[0] && p.psi[1]==s31[1]);
+    assert(p.minor==0x10);
+    assert(!parse_usb(3,0x01,s31,2,&p));
+    assert(p.minor==0x10);
+    assert(p.valid_speeds==((1u<<9)|(1u<<3)) && p.speeds[9]==3 && p.speeds[3]==4);
+    assert(p.rates[9]==5000000000ull && p.rates[3]==10000000000ull);
+    assert(p.psi_count==2 && p.psi[0]==s31[0] && p.psi[1]==s31[1]);
+    /* Intel 300 Series advertises USB 3.1 as 0x01 and 10 Gb/s with LP clear. */
+    const uint32_t intel_ssp=0x000a0135u;
+    assert(!parse_usb(3,0x01,&intel_ssp,1,&p));
+    assert(p.minor==0x10 && p.valid_speeds==(1u<<5) && p.speeds[5]==USB_SPEED_SUPER_PLUS);
+    assert(p.rates[5]==10000000000ull && p.psi[0]==intel_ssp);
     const uint32_t s32[]={ (10u<<16)|(1u<<14)|(1u<<8)|(3u<<4)|8u,
                            (20u<<16)|(1u<<14)|(1u<<8)|(3u<<4)|11u };
     assert(!parse_usb(3,0x20,s32,2,&p));
+    assert(p.valid_speeds==((1u<<8)|(1u<<11)) && p.speeds[8]==4 && p.speeds[11]==4);
+    assert(p.rates[8]==10000000000ull && p.rates[11]==20000000000ull);
+    assert(p.psi_count==2 && p.psi[0]==s32[0] && p.psi[1]==s32[1]);
+    assert(p.minor==0x20);
+    assert(!parse_usb(3,0x02,s32,2,&p));
+    assert(p.minor==0x20);
     assert(p.valid_speeds==((1u<<8)|(1u<<11)) && p.speeds[8]==4 && p.speeds[11]==4);
     assert(p.rates[8]==10000000000ull && p.rates[11]==20000000000ull);
     assert(p.psi_count==2 && p.psi[0]==s32[0] && p.psi[1]==s32[1]);
@@ -70,6 +100,8 @@ static void rejected_speeds(void)
     assert(rc || !p.valid_speeds); /* unknown protocol revision */
     rc=parse_usb(2,0x10,&psi,1,&p);
     assert(rc || !p.valid_speeds);
+    assert(parse_usb(2,0x01,NULL,0,&p)==-EINVAL);
+    assert(parse_usb(3,0x03,NULL,0,&p)==-EINVAL);
     psi=(10u<<16)|(1u<<14)|(3u<<4)|5u;
     rc=parse_usb(3,0x10,&psi,1,&p);
     assert(rc || !(p.valid_speeds&(1u<<5))); /* missing full duplex */
@@ -88,8 +120,11 @@ static void rejected_speeds(void)
     rc=parse_usb(3,0x10,&psi,1,&p);
     assert(rc || !(p.valid_speeds&(1u<<5))); /* 20 Gb/s needs USB 3.2 */
     psi=(10u<<16)|(1u<<8)|(3u<<4)|5u;
+    rc=parse_usb(3,0,&psi,1,&p);
+    assert(rc || !(p.valid_speeds&(1u<<5))); /* LP inference still requires USB 3.1 */
+    psi=(20u<<16)|(1u<<8)|(3u<<4)|5u;
     rc=parse_usb(3,0x20,&psi,1,&p);
-    assert(rc || !(p.valid_speeds&(1u<<5))); /* 10 Gb/s is not LP 0 */
+    assert(rc || !(p.valid_speeds&(1u<<5))); /* LP inference only applies to 10 Gb/s */
 }
 
 /* RsvdP bits are ignored for evaluation but retained in the raw dword. */

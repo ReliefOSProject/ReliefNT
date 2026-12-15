@@ -20,6 +20,8 @@ static void accept_speed(struct xhci_protocol *protocol, uint8_t id, uint32_t ps
         else if (rate==1500000u) normalized=USB_SPEED_LOW;
         else if (rate==480000000u) normalized=USB_SPEED_HIGH;
     } else if (protocol->major==3 && full_duplex) {
+        /* Some controllers leave LP clear for SuperSpeedPlus. */
+        if (!link && rate==10000000000ull) link=1;
         if (!link && rate==5000000000ull) normalized=USB_SPEED_SUPER;
         else if (link==1 && protocol->minor>=0x10 &&
                  (rate==10000000000ull || (protocol->minor==0x20 && rate==20000000000ull)))
@@ -54,6 +56,10 @@ int xhci_protocol_parse(const volatile uint32_t *registers, uint32_t bytes,
             if (!p.major) return -EINVAL;
             for (unsigned i=start-1u;i<start-1u+n;++i) if (ports[i].major) return -EINVAL;
             if (name==0x20425355u && (p.major==2 || p.major==3)) {
+                /* Match Linux's BCD correction for USB 3.x controllers that
+                 * advertise USB 3.1/3.2 with minor revisions 0x01/0x02. */
+                if (p.major==3 && p.minor>0 && p.minor<0x10)
+                    p.minor<<=4;
                 if ((p.major==2 && p.minor!=0) || (p.major==3 &&
                     p.minor!=0 && p.minor!=0x10 && p.minor!=0x20)) return -EINVAL;
                 if (!count) {
