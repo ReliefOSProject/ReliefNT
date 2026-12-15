@@ -224,6 +224,8 @@ static int disk_block_range(uint32_t disk_id, struct install_disk_state *disk,
     if (partition_index < -1 || (uint32_t)partition_index >= RELIEFOS_DISK_MAX_PARTITIONS) {
         return -22;
     }
+    /* Device-mapper views expose only a whole-device node, even with a partition table. */
+    if (disk->transport == STORAGE_TRANSPORT_MAPPER) return -ENOENT;
     ret = disk_block_cache_load(disk_id, disk, sector_count);
     if (ret < 0) return ret;
     if (!g_install_disks[disk_id].block_cache->entries[partition_index].present) return -2;
