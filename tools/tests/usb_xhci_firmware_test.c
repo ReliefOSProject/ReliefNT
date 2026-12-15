@@ -28,20 +28,32 @@ static int find(struct image *image,uint8_t cap,uint32_t hcs,uint32_t hcc,
 
 static void intel_extended_capabilities(void)
 {
-    /* Intel 8086:a36d reports HCCPARAMS1=0x200077c1 and a 64 KiB BAR0.
-     * Model a legacy handoff and protocol record at the reported offset. */
+    /* Intel 300-series PCH datasheet 337348-002 gives a 64 KiB BAR0,
+     * protocol capabilities at 0x8000/0x8020, and legacy support at 0x846c.
+     * An opaque test capability bridges the undocumented link at 0x8070.
+     * Stop at legacy support to isolate discovery of the handoff registers. */
     static struct image image={.bar_end=0x10000};
-    image.words[0x8000/4u]=(2u<<8)|1u;
-    image.words[0x8008/4u]=0x02000002;
-    image.words[0x800c/4u]=0x20425355;
-    image.words[0x8010/4u]=0x00001001;
+    image.words[0x8000/4u]=0x02000802;
+    image.words[0x8004/4u]=0x20425355;
+    image.words[0x8008/4u]=0x30181001;
+    image.words[0x8020/4u]=0x03011402;
+    image.words[0x8024/4u]=0x20425355;
+    image.words[0x8028/4u]=0x80000a11;
+    image.words[0x8070/4u]=(0xffu<<8)|0xc0u;
+    image.words[0x846c/4u]=1u;
     uint32_t legacy,extent;
-    assert(!extent_for(&image,0x80,0x10001040,0x200077c1,0x2000,0x1000,&legacy,&extent));
-    assert(legacy==0x8000 && extent==0x8018 && image.reads==4 && !image.outside_reads);
+    struct xhci_geometry geometry;
+    assert(!xhci_geometry_init(0x80,0x1a000840,0x3000,0x2000,image.bar_end,&geometry));
+    assert(geometry.port_end==0x620 && geometry.doorbell_end==0x3104 &&
+           geometry.runtime_end==0x2120);
+    assert(!extent_for(&image,0x80,0x1a000840,0x200077c1,0x3000,0x2000,&legacy,&extent));
+    assert(legacy==0x846c && extent==0x8474 && image.reads==7 && !image.outside_reads);
 
+    /* Mandatory registers fit within 16 KiB, while the capability chain
+     * requires the complete PCI BAR resource advertised by this controller. */
     image.bar_end=0x4000;
     image.reads=0;
-    assert(extent_for(&image,0x80,0x10001040,0x200077c1,0x2000,0x1000,&legacy,&extent)
+    assert(extent_for(&image,0x80,0x1a000840,0x200077c1,0x3000,0x2000,&legacy,&extent)
            ==-EOPNOTSUPP);
     assert(!image.reads && !image.outside_reads);
 }
