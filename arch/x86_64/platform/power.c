@@ -6,6 +6,7 @@
 #include <reliefnt/serial.h>
 #include <reliefnt/multiboot2.h>
 #include <reliefnt/power.h>
+#include <reliefnt/acpi_platform.h>
 #include <reliefnt/paging.h>
 #include <reliefnt/memory_topology.h>
 #include <linux/errno.h>
@@ -491,7 +492,7 @@ static int acpi_resource_table(uint64_t address, const struct acpi_sdt_header **
     return 1;
 }
 
-/** @brief Capture RSDP, root, referenced SDTs and the FADT's DSDT as boot resources.
+/** @brief Capture RSDP, root, referenced SDTs and DSDT/FACS as boot resources.
  * @return 0 or negative errno. BSP before bootstrap publication while proven
  * firmware identity spans remain readable; malformed tables are skipped.
  */
@@ -527,9 +528,45 @@ int power_acpi_capture_resources(void)
             if (table->length >= 148 && acpi_read64(fadt, 140)) dsdt = acpi_read64(fadt, 140);
             rc = acpi_resource_table(dsdt, NULL);
             if (rc < 0) return rc;
+#ifdef CONFIG_ACPI_LAPTOP_POWER
+            if (!(table->length >= 116 && (acpi_read32(fadt, 112) & (1u << 20)))) {
+                uint64_t facs = acpi_read32(fadt, 36);
+                if (table->length >= 140 && acpi_read64(fadt, 132))
+                    facs = acpi_read64(fadt, 132);
+                const uint8_t *header = acpi_physical_span(facs, 8);
+                if (header && acpi_bytes_equal((const char *)header, "FACS", 4)) {
+                    uint32_t length = acpi_read32(header, 4);
+                    if (length >= 64 && length <= 16U * 1024U * 1024U &&
+                        acpi_physical_span(facs, length)) {
+                        rc = acpi_resource_add(facs, length);
+                        if (rc < 0) return rc;
+                    }
+                }
+            }
+#endif
         }
     }
     return 0;
+}
+
+uint64_t power_acpi_rsdp_address(void)
+{
+    return (uintptr_t)acpi_root_rsdp;
+}
+
+/** @brief Copy the proven RSDP prefix and zero-pad older firmware descriptors.
+ * @param buffer Caller-owned writable buffer.
+ * @param capacity Available bytes, at least the size of a revision 2 descriptor.
+ * @return Whether a valid boot descriptor was copied.
+ */
+bool power_acpi_copy_rsdp(void *buffer, size_t capacity)
+{
+    const struct acpi_rsdp *rsdp = acpi_resolve_rsdp(power_acpi_rsdp_address());
+    if (!rsdp || capacity < sizeof(*rsdp))
+        return false;
+    __builtin_memset(buffer, 0, capacity);
+    __builtin_memcpy(buffer, rsdp, rsdp->revision >= 2 ? sizeof(*rsdp) : 20);
+    return true;
 }
 
 /** @brief Count ACPI spans captured before bootstrap allocation.

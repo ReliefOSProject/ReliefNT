@@ -6,6 +6,7 @@
  * available to SMP startup and future device routing.
  */
 #include <reliefnt/apic.h>
+#include <reliefnt/acpi_platform.h>
 #include <reliefnt/console.h>
 #include <reliefnt/lock.h>
 #include <reliefnt/mm.h>
@@ -593,6 +594,46 @@ bool ioapic_route_irq(uint32_t irq, uint8_t vector, uint32_t destination)
         console_info("[reliefnt] IOAPIC route ISA IRQ%u GSI%u vector=0x%x BSP=%u\n",
                        (unsigned)irq, (unsigned)gsi, (unsigned)vector,
                        (unsigned)destination);
+        return true;
+    }
+    return false;
+}
+
+bool ioapic_route_sci(uint32_t irq, bool enable)
+{
+    uint32_t gsi = irq;
+    uint32_t flags = IOAPIC_REDIR_ACTIVE_LOW | IOAPIC_REDIR_LEVEL_TRIGGERED;
+    if (irq < 16 && isa_irq_overrides[irq].present) {
+        const uint16_t override = isa_irq_overrides[irq].flags;
+        const uint16_t polarity = override & 3u, trigger = (override >> 2) & 3u;
+        if (polarity == 2 || trigger == 2)
+            return false;
+        gsi = isa_irq_overrides[irq].gsi;
+        if (polarity == 1)
+            flags &= ~IOAPIC_REDIR_ACTIVE_LOW;
+        if (trigger == 1)
+            flags &= ~IOAPIC_REDIR_LEVEL_TRIGGERED;
+    }
+    static const uint8_t legacy_irqs[] = {0, 1, 4, 12};
+    for (unsigned i = 0; i < sizeof(legacy_irqs); ++i) {
+        uint8_t legacy = legacy_irqs[i];
+        if (gsi == (isa_irq_overrides[legacy].present ? isa_irq_overrides[legacy].gsi : legacy))
+            return false;
+    }
+    for (uint32_t i = 0; i < ioapic_count; ++i) {
+        const struct ioapic_info *io = &ioapics[i];
+        if (gsi < io->gsi_base)
+            continue;
+        uint32_t pin = gsi - io->gsi_base;
+        uint32_t count = ((ioapic_read(io, 1u) >> 16) & 0xffu) + 1u;
+        if (pin >= count || pin > (UINT8_MAX - IOAPIC_REDTBL - 1u) / 2u)
+            continue;
+        uint8_t reg = IOAPIC_REDTBL + 2u * pin;
+        ioapic_write(io, reg, IOAPIC_REDIR_MASKED);
+        if (enable) {
+            ioapic_write(io, reg + 1u, (apic_bsp_id() & 255u) << 24);
+            ioapic_write(io, reg, ACPI_SCI_VECTOR | flags);
+        }
         return true;
     }
     return false;

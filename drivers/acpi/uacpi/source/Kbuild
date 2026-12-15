@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+ccflags-y += -I$(src)/../include -DUACPI_DEFAULT_LOG_LEVEL=UACPI_LOG_WARN
+obj-y := default_handlers.o event.o interpreter.o io.o mutex.o namespace.o \
+	 notify.o opcodes.o opregion.o osi.o registers.o resources.o sleep.o \
+	 stdlib.o tables.o types.o uacpi.o utilities.o

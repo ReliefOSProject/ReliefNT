@@ -73,6 +73,21 @@ GID；内核事件的端口及凭据均为 0。经典 BPF 过滤在入队前执�
 8192 字节；多播接收方超出队列容量时报告 ``ENOBUFS``，单播发送方遇到满
 队列时收到 ``EAGAIN``。
 
+电池与外接电源
+==============
+
+``CONFIG_ACPI_LAPTOP_POWER`` 启用 ACPI 控制方法电池（``PNP0C0A``）和
+交流适配器（``ACPI0003``）。固件通过 ``_BIX`` 或 ``_BIF`` 提供电池规格，
+``_BST`` 和 ``_PSR`` 提供运行状态。后台线程求值并刷新内核快照，sysfs 读取
+只访问快照。
+
+``/sys/class/power_supply/`` 使用 Linux 电源设备类。适配器的 ``online``
+为 0 或 1。电池提供 ``present``、``status`` 和可用的 ``capacity`` 百分比。
+电量和功率使用 µWh、µW，电荷和电流使用 µAh、µA，电压使用 µV。
+固件未提供的读数返回 ``ENODEV``，并从 ``uevent`` 文件中省略。
+安装或移除电池会增加或删除设备节点。状态变化通过
+``NETLINK_KOBJECT_UEVENT`` 的 ``power_supply`` 子系统报告。
+
 devpts
 ======
 

@@ -29,6 +29,7 @@
 #include <reliefnt/pat.h>
 #include <reliefnt/pty.h>
 #include <reliefnt/random.h>
+#include <reliefnt/power_supply.h>
 #include <reliefnt/page_cache.h>
 #include <reliefnt/object.h>
 #include <reliefnt/sched.h>
@@ -389,6 +390,7 @@ static void kernel_start(uint32_t magic, uintptr_t multiboot_info)
     }
     console_debug("[boot] virtual terminals tty1-tty6 ready; preparing PID 1\n");
     userland_init(&boot);
+    power_supply_start();
     kernel_random_start_worker();
     /* The PM clock and task table are ready, with no shared locks held.
      * Give the BSP the same local preemption checks as the APs while the PIT

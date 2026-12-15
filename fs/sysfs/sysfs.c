@@ -401,6 +401,10 @@ static int sys_walk(struct net_namespace *ns, sys_visit visit, void *ctx)
             return ret;
     if ((ret = sys_acpi_tables(visit, ctx)))
         return ret;
+#ifdef CONFIG_ACPI_LAPTOP_POWER
+    if ((ret = sysfs_power_supplies(visit, ctx)))
+        return ret;
+#endif
     if ((ret = sys_emit(visit, ctx, "/sys/class/dmi/id", A_LINK, 0, "../../devices/virtual/dmi/id")))
         return ret;
     uint32_t foreground = pty_vt_active();
@@ -811,6 +815,11 @@ static void sys_value(const struct sys_node *n, struct text_stream *s)
                     "MAJOR=226\nMINOR=128\nDEVNAME=dri/renderD128\n"
                     "DEVTYPE=drm_minor");
         break;
+#ifdef CONFIG_ACPI_LAPTOP_POWER
+    case A_POWER_SUPPLY:
+        sysfs_power_supply_value(n, s);
+        return;
+#endif
     default:
         return;
     }
