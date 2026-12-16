@@ -361,11 +361,29 @@ int storage_disk_block_get(uint32_t disk_id,struct block_device_ref *out);
 #define STORAGE_DEV_KIND_USB_DIR 39u
 #define STORAGE_DEV_KIND_USB_PRINTER 40u
 
+#define STORAGE_EVDEV_MAJOR 13u
+#define STORAGE_EVDEV_FIRST_MINOR 64u
+#define STORAGE_EVDEV_COUNT 3u
+
+/**
+ * @brief Map a normalized input endpoint to its event node index.
+ * @param kind Device kind stored by devfs.
+ * @return Index for eventN and minor 64+N, or STORAGE_EVDEV_COUNT for other kinds.
+ */
+static inline uint32_t storage_evdev_index(uint32_t kind)
+{
+    switch (kind) {
+    case STORAGE_DEV_KIND_KEYBOARD: return 0;
+    case STORAGE_DEV_KIND_MOUSE: return 1;
+    case STORAGE_DEV_KIND_MOUSE_ABSOLUTE: return 2;
+    default: return STORAGE_EVDEV_COUNT;
+    }
+}
+
 /** @brief Identify a synthetic Linux evdev device by its devfs kind. */
 static inline bool storage_dev_kind_is_evdev(uint32_t kind)
 {
-    return kind == STORAGE_DEV_KIND_KEYBOARD || kind == STORAGE_DEV_KIND_MOUSE ||
-           kind == STORAGE_DEV_KIND_MOUSE_ABSOLUTE;
+    return storage_evdev_index(kind) < STORAGE_EVDEV_COUNT;
 }
 
 struct boot_info;

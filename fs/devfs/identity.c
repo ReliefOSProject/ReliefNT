@@ -91,9 +91,12 @@ void devfs_stat_identity(struct linux_stat_abi *out,const struct storage_node *n
         case STORAGE_DEV_KIND_SERIAL:major=4;minor=64;break;
         case STORAGE_DEV_KIND_FB0:major=29;break;
         case STORAGE_DEV_KIND_MAPPER_CONTROL:major=10;minor=236;break;
-        case STORAGE_DEV_KIND_KEYBOARD:major=13;minor=64;break;
-        case STORAGE_DEV_KIND_MOUSE:major=13;minor=65;break;
-        case STORAGE_DEV_KIND_MOUSE_ABSOLUTE:major=13;minor=66;break;
+        case STORAGE_DEV_KIND_KEYBOARD:
+        case STORAGE_DEV_KIND_MOUSE:
+        case STORAGE_DEV_KIND_MOUSE_ABSOLUTE:
+            major=STORAGE_EVDEV_MAJOR;
+            minor=STORAGE_EVDEV_FIRST_MINOR+storage_evdev_index(node->first_cluster);
+            break;
         default:break;
         }
         if(major)out->st_rdev=(uint64_t)major<<8|minor;

@@ -366,7 +366,7 @@ static int sys_modules_walk(sys_visit visit,void *context)
     return 0;
 }
 /** @brief Walk sysfs nodes, including the empty cgroup2 mountpoint. */
-static int sys_walk(struct net_namespace *ns, sys_visit visit, void *ctx)
+static int sys_walk(struct net_namespace *ns, const char *key, sys_visit visit, void *ctx)
 {
     static const char *dirs[] = {"/sys",
                                  "/sys/fs",
@@ -396,6 +396,8 @@ static int sys_walk(struct net_namespace *ns, sys_visit visit, void *ctx)
                                  "/sys/firmware/acpi",
                                  SYSFS_ACPI_TABLES};
     int ret;
+    if (sysfs_input_key(key))
+        return sysfs_input_walk(visit, ctx);
     for (uint32_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i)
         if ((ret = sys_emit(visit, ctx, dirs[i], A_DIR, 0, 0)))
             return ret;
@@ -411,6 +413,11 @@ static int sys_walk(struct net_namespace *ns, sys_visit visit, void *ctx)
          (ret = sys_emit(visit, ctx, "/sys/class/tty/tty0", A_LINK, 0,
                          "../../devices/virtual/tty/tty0")) ||
          (ret = sys_emit(visit, ctx, SYSFS_TTY0_ACTIVE, A_TTY_ACTIVE, foreground, NULL))))
+        return ret;
+    if ((!__builtin_strcmp(key, "/sys/class") ||
+         !__builtin_strcmp(key, "/sys/dev/char") ||
+         !__builtin_strcmp(key, "/sys/devices/virtual")) &&
+        (ret = sysfs_input_walk(visit, ctx)))
         return ret;
     if((ret=sysfs_network_walk(ns,visit,ctx))) return ret;
     if((ret=sys_modules_walk(visit,ctx))) return ret;
@@ -811,6 +818,9 @@ static void sys_value(const struct sys_node *n, struct text_stream *s)
                     "MAJOR=226\nMINOR=128\nDEVNAME=dri/renderD128\n"
                     "DEVTYPE=drm_minor");
         break;
+    case A_INPUT:
+        sysfs_input_value(n, s);
+        return;
     default:
         return;
     }
@@ -865,7 +875,7 @@ static int sys_match(const struct sys_node *n, void *context)
 int sysfs_lookup_instance(void *instance, const char *path, struct storage_node *out)
 {
     struct sys_request r = {.path = path, .node = out};
-    int ret = sys_walk(((struct sysfs_instance *)instance)->net_ns, sys_match, &r);
+    int ret = sys_walk(((struct sysfs_instance *)instance)->net_ns, path, sys_match, &r);
     return ret == 1 ? 0 : ret < 0 ? ret : -2;
 }
 /** @brief Read a bounded attribute range; caller holds the kernel execution lock. */
@@ -877,7 +887,7 @@ int sysfs_read_instance(void *instance, const char *path, uint64_t offset, void 
         return -22;
     struct sys_request r = {
         .path = path, .read = true, .stream = {.offset = offset, .buffer = buffer, .capacity = length}};
-    int ret = sys_walk(((struct sysfs_instance *)instance)->net_ns, sys_match, &r);
+    int ret = sys_walk(((struct sysfs_instance *)instance)->net_ns, path, sys_match, &r);
     if (out_read && ret == 1)
         *out_read = r.stream.written;
     return ret == 1 ? 0 : ret < 0 ? ret : -2;
@@ -889,7 +899,7 @@ int sysfs_readlink_instance(void *instance, const char *path, char *buffer, uint
         return -22;
     struct sys_request r = {
         .path = path, .link = true, .stream = {.buffer = buffer, .capacity = capacity}};
-    int ret = sys_walk(((struct sysfs_instance *)instance)->net_ns, sys_match, &r);
+    int ret = sys_walk(((struct sysfs_instance *)instance)->net_ns, path, sys_match, &r);
     return ret == 1 ? (int)r.stream.written : ret < 0 ? ret : -2;
 }
 struct sys_directory {
@@ -932,7 +942,7 @@ int sysfs_readdir_instance(void *instance, const char *path, uint64_t *offset, s
     if (node.type != RELIEFOS_FS_TYPE_DIR)
         return -20;
     struct sys_directory d = {path, (uint32_t)__builtin_strlen(path), *offset, entry};
-    ret = sys_walk(((struct sysfs_instance *)instance)->net_ns, sys_child, &d);
+    ret = sys_walk(((struct sysfs_instance *)instance)->net_ns, path, sys_child, &d);
     if (ret == 1)
         ++*offset;
     return ret;

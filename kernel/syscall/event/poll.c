@@ -174,11 +174,16 @@ static int64_t syscall_poll_impl_core(struct task *task, struct pollfd *fds,
                         revents |= events & (POLLOUT | POLLWRNORM);
                 }
             } else if (task_device_is_evdev(file)) {
-                task_evdev_bind_vt(task, file);
-                if ((events & POLLIN) &&
-                    input_evdev_available_vt(file->node.first_cluster, file->aux,
-                                             file->aux2, file->input_vt)) {
-                    revents |= POLLIN;
+                short read_events = events & (POLLIN | POLLRDNORM);
+                if (file->input_revoked) {
+                    revents |= POLLHUP | POLLERR;
+                    if (file->input_revoked_readable) revents |= read_events;
+                } else {
+                    task_evdev_bind_vt(task, file);
+                    if (read_events && input_evdev_available_vt(
+                            file->node.first_cluster, file->aux, file->aux2, file->input_vt))
+                        revents |= read_events;
+                    revents |= events & (POLLOUT | POLLWRNORM);
                 }
             } else if (task_device_is(file, STORAGE_DEV_KIND_TTY) ||
                        task_device_is(file, STORAGE_DEV_KIND_CONSOLE)) {

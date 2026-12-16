@@ -6,6 +6,7 @@
 #define RELIEFNT_INPUT_H
 
 #include <reliefnt/types.h>
+#include <linux/input.h>
 
 #define INPUT_EVENT_MOUSE 1
 #define INPUT_EVENT_KEYBOARD 2
@@ -170,12 +171,24 @@ void input_evdev_release(uint32_t device_kind, uint64_t grab_token);
  * @return Bytes of the bitmap copied.
  */
 uint32_t input_evdev_key_state(uint32_t device_kind, void *buffer, uint32_t length);
+/** @brief Stable identity of an evdev endpoint shared by ioctl and sysfs. */
+struct input_evdev_identity {
+    struct input_id id;
+    const char *name;
+    const char *phys;
+};
+
+/**
+ * @brief Look up the immutable identity of a normalized input endpoint.
+ * @param device_kind Device kind used by devfs.
+ * @return Borrowed permanent identity, or NULL for other kinds. No locking.
+ */
+const struct input_evdev_identity *input_evdev_identity(uint32_t device_kind);
 /**
  * @brief Copy the supported event/capability bitmap for EVIOCGBIT.
  */
 void input_evdev_capabilities(uint32_t device_kind, uint32_t event_type,
                               void *buffer, uint32_t length);
-struct input_absinfo;
 /** @brief Return the current VMware coordinate and fixed protocol axis bounds. */
 int input_evdev_absinfo(uint32_t axis, struct input_absinfo *info);
 /**

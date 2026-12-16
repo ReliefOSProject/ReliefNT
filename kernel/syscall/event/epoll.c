@@ -249,7 +249,7 @@ static uint64_t epoll_event_generation(const struct task_file *file, uint32_t *p
         const struct task_timerfd *timer = (const void *)(uintptr_t)file->aux;
         return timer->event_generation;
     }
-    if (task_device_is_evdev(file))
+    if (task_device_is_evdev(file) && !file->input_revoked)
         return input_evdev_event_generation_vt(file->node.first_cluster,
                                                file->aux2, file->input_vt);
     if (file && (file->flags & TASK_FILE_FLAG_DEV_NODE) &&

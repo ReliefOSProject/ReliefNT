@@ -14,6 +14,7 @@
 #include <reliefnt/blkdev.h>
 #include <reliefnt/net_device.h>
 #include <reliefnt/netlink.h>
+#include <reliefnt/input.h>
 
 /* This fixture supplies neither firmware ACPI tables nor configured nexthops. */
 uint32_t power_acpi_resource_count(void) { return 0; }
@@ -588,8 +589,50 @@ static void check_device_uevent(const char *path, const char *subsystem,
     assert(proc_allocations == baseline);
 }
 
+/** @brief Match evdev sysfs discovery and coldplug data to the real input inventory. */
+static void check_input_inventory(void)
+{
+    char value[128];
+    struct storage_node node;
+    assert(sysfs_lookup("/sys/dev/char/13:64", &node) == -ENOENT);
+    input_init();
+    assert(!sysfs_lookup("/sys/class/input", &node) && node.type == RELIEFOS_FS_TYPE_DIR);
+    const uint32_t kinds[] = {
+        STORAGE_DEV_KIND_KEYBOARD, STORAGE_DEV_KIND_MOUSE, STORAGE_DEV_KIND_MOUSE_ABSOLUTE,
+    };
+    for (unsigned int i = 0; i < sizeof(kinds) / sizeof(kinds[0]); ++i) {
+        char path[RELIEFOS_FS_PATH_LEN], link[128], expected[128];
+        snprintf(expected, sizeof(expected), "../../devices/virtual/input/input%u/event%u", i, i);
+        snprintf(path, sizeof(path), "/sys/class/input/event%u", i);
+        int n = sysfs_readlink(path, link, sizeof(link));
+        assert(n == (int)strlen(expected) && !memcmp(link, expected, n));
+        snprintf(path, sizeof(path), "/sys/dev/char/13:%u", 64 + i);
+        assert(sysfs_readlink(path, link, sizeof(link)) == n && !memcmp(link, expected, n));
+        snprintf(path, sizeof(path), "/sys/devices/virtual/input/input%u/name", i);
+        read_value(path, value, sizeof(value));
+        snprintf(expected, sizeof(expected), "%s\n", input_evdev_identity(kinds[i])->name);
+        assert(!strcmp(value, expected));
+        snprintf(path, sizeof(path), "/sys/devices/virtual/input/input%u/capabilities/ev", i);
+        read_value(path, value, sizeof(value));
+        unsigned long ev;
+        input_evdev_capabilities(kinds[i], 0, &ev, sizeof(ev));
+        snprintf(expected, sizeof(expected), "%lx\n", ev);
+        assert(!strcmp(value, expected));
+    }
+    read_value("/sys/devices/virtual/input/input1/capabilities/key", value, sizeof(value));
+    assert(!strcmp(value, "70000 0 0 0 0\n"));
+    read_value("/sys/devices/virtual/input/input2/capabilities/abs", value, sizeof(value));
+    assert(!strcmp(value, "3\n"));
+    assert(sysfs_lookup("/sys/dev/char/13:67", &node) == -ENOENT);
+    const char event_properties[] = "MAJOR=13\0MINOR=64\0DEVNAME=input/event0\0";
+    check_device_uevent("class/input/event0/uevent", "input",
+                        event_properties, sizeof(event_properties) - 1);
+    puts("PASS evdev sysfs identity, capabilities and coldplug controls");
+}
+
 int main(void)
 {
+    check_input_inventory();
     cpu_inventory_capture(0);
     check_foreground_sysfs();
     check_network_sysfs();
