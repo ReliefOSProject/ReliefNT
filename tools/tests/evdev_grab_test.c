@@ -49,6 +49,9 @@ void task_pipe_release(struct task_file *f) { (void)f; }
 void task_socket_release(struct task_file *f) { (void)f; }
 void task_inet_release(struct task_file *f) { (void)f; }
 void task_shm_release(struct task_file *f) { (void)f; }
+void syscall_record_locks_release(struct task_file *f) { assert(!f->record_lock_owner); }
+void sched_task_pidfd_put(struct task_identity *id) { assert(!id); }
+void user_namespace_put(struct user_namespace *ns) { assert(!ns); }
 /* The real generic device dispatcher also links audio branches. No evdev
  * scenario may enter them: fail loudly instead of linking the audio stack. */
 #define UNUSED_AUDIO_CLOSE(name) \
@@ -72,13 +75,18 @@ int audio_control_read_file(struct audio_control_file *file, void *buffer, uint3
 { (void)file; (void)buffer; (void)count; abort(); }
 void task_socket_collect(void) {}
 uint32_t kernel_wait_queue_wake_all(struct kernel_wait_queue *q) { (void)q; return 0; }
+uint32_t kernel_wait_queue_wake_one_interruptible(struct kernel_wait_queue *q)
+{ (void)q; return 0; }
+void kernel_poll_wait_remove(struct task *task) { assert(task); }
+uint64_t kernel_poll_readiness_generation(void) { return 1; }
+int kernel_poll_wait_current(uint64_t generation, uint64_t wake_tick)
+{ assert(generation == 1 && wake_tick == 0); return 1; }
 uint64_t time_uptime_us(void) { return 0; }
 const struct framebuffer *framebuffer_get(void) { return NULL; }
 void kernel_spin_lock_irqsave(struct kernel_spinlock *lock, uint64_t *flags)
 { (void)lock; *flags = 0; }
 void kernel_spin_unlock_irqrestore(struct kernel_spinlock *lock, uint64_t flags)
 { (void)lock; (void)flags; }
-/* This fixture covers grab/ioctl semantics, not poll waiter wakeups. */
 void kernel_poll_readiness_notify(void) {}
 
 /* Count console handler invocations, which the real input layer must exclude. */
@@ -128,22 +136,35 @@ static void regression(const char *name)
         assert(task_vt_query_ioctl(VT_OPENQRY, (uintptr_t)&available) == -RELIEFOS_EFAULT);
         assert(task_vt_query_ioctl(VT_GETSTATE, (uintptr_t)&state) == -RELIEFOS_EFAULT);
     } else if (!strcmp(name, "vt-bind")) {
-        struct task owner = {0};
-        struct task_file delayed, explicit_raw;
+        struct task owner = {0}, broker = {0};
+        struct task_file delayed, managed, explicit_raw;
         struct input_event events[8];
         uint32_t raw_vt = 0;
 
-        /* Xorg may open event0 before xf86OpenConsole exposes /dev/tty1. */
+        /* A seat broker holding another VT must deliver an unfiltered device. */
+        struct task_pty_fd *pty_fd;
+        assert(sched_task_pty_alloc(&broker, &pty_fd) == 0);
+        *pty_fd = (struct task_pty_fd){
+            .used = 1, .fd = 8, .pty_id = 2, .endpoint = TASK_PTY_ENDPOINT_SLAVE,
+        };
+        keyboard_file(&managed);
+        managed.input_vt = task_evdev_vt_hint(&broker);
+        managed.aux = input_evdev_cursor_now();
+        assert(managed.input_vt == 0);
+        task_evdev_bind_vt(&broker, &managed);
+        assert(managed.input_vt == 0);
+
+        /* Direct Xorg can pick up the launch VT after opening event0. */
         keyboard_file(&delayed);
         delayed.aux = input_evdev_cursor_now();
-        struct task_pty_fd *pty_fd;
         assert(sched_task_pty_alloc(&owner, &pty_fd) == 0);
         *pty_fd = (struct task_pty_fd){
-            .used = 1, .pty_id = 1, .endpoint = TASK_PTY_ENDPOINT_SLAVE,
+            .used = 1, .fd = 0, .pty_id = 1, .endpoint = TASK_PTY_ENDPOINT_SLAVE,
         };
         input_set_graphical_vt(1);
         input_handle_scancode(30, 1);
         input_process_pending();
+        assert(task_device_read(&broker, &managed, events, sizeof(events)) > 0);
         assert(delayed.input_vt == 0);
         assert(task_device_read(&owner, &delayed, events, sizeof(events)) > 0);
         assert(delayed.input_vt == 1);
@@ -152,7 +173,46 @@ static void regression(const char *name)
                                 (uintptr_t)&raw_vt) == 0);
         task_evdev_bind_vt(&owner, &explicit_raw);
         assert(explicit_raw.input_vt == 0);
+        sched_task_pty_release(&broker);
         sched_task_pty_release(&owner);
+    } else if (!strcmp(name, "revoke")) {
+        struct task task = {0};
+        struct input_event event;
+        int version = 0;
+        first.aux = input_evdev_cursor_now();
+        assert(task_device_read(&task, &first, &event, sizeof(event)) == KERNEL_SYSCALL_BLOCKED);
+        first.flags |= RELIEFOS_O_NONBLOCK;
+        assert(task_device_read(&task, &first, &event, sizeof(event)) == -RELIEFOS_EAGAIN);
+        assert(task_evdev_ioctl(&first, EVIOCREVOKE, 1) == -RELIEFOS_EINVAL);
+        assert(task_evdev_ioctl(&first, EVIOCGRAB, 1) == 0);
+        assert(task_file_reference(&duplicate, &first) == 0);
+        struct task_epoll epoll = {0};
+        struct task_epoll_watch watch = {
+            .epoll = &epoll, .source_type = KERNEL_POLL_SOURCE_FALLBACK_FILE,
+            .source_id = (uintptr_t)duplicate.description,
+            .source_events = POLLIN | POLLERR | POLLHUP,
+            .exclusive = true, .poll_fallback = true,
+        };
+        assert(epoll_source_link(&watch) == 0);
+        input_push_key(30, 1);
+        assert(task_evdev_ioctl(first.description, EVIOCREVOKE, 0) == 0);
+        assert(watch.notification == 1 && watch.ready_pending);
+        assert(duplicate.description->input_revoked_readable);
+        epoll_source_unlink(&watch);
+        assert(task_device_read(&task, duplicate.description, &event, sizeof(event)) ==
+               -RELIEFOS_ENODEV);
+        assert(task_evdev_ioctl(duplicate.description, EVIOCGVERSION,
+                                (uintptr_t)&version) == -RELIEFOS_ENODEV);
+        assert(task_evdev_ioctl(duplicate.description, EVIOCREVOKE, 0) == -RELIEFOS_ENODEV);
+        assert(task_evdev_ioctl(&other, EVIOCGVERSION, (uintptr_t)&version) == 0);
+        assert(task_evdev_ioctl(&other, EVIOCGRAB, 1) == 0);
+        other.aux = input_evdev_cursor_now();
+        assert(task_evdev_ioctl(&other, EVIOCREVOKE, 0) == 0);
+        input_push_key(30, 0);
+        assert(!other.input_revoked_readable);
+        clear_task_file(&first);
+        clear_task_file(&duplicate);
+        clear_task_file(&other);
     } else if (!strcmp(name, "scalar")) {
         const uint64_t values[] = {2, UINT64_MAX, 1ULL << 32, (uintptr_t)&first};
         for (unsigned i = 0; i < 4; ++i) {

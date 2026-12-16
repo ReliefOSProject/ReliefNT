@@ -34,7 +34,10 @@ struct input_absinfo {
 #define EV_REL 0x02
 #define EV_ABS 0x03
 #define EV_MSC 0x04
+#define EV_SW 0x05
 #define EV_LED 0x11
+#define EV_SND 0x12
+#define EV_FF 0x15
 #define EV_MAX 0x1f
 #define EV_CNT (EV_MAX + 1)
 
@@ -104,5 +107,6 @@ struct input_absinfo {
 #define EVIOCGKEY(len) _IOC(_IOC_READ, 'E', 0x18, (len))
 #define EVIOCGABS(axis) _IOR('E', 0x40 + (axis), struct input_absinfo)
 #define EVIOCGRAB _IOW('E', 0x90, int)
+#define EVIOCREVOKE _IOW('E', 0x91, int)
 
 #endif

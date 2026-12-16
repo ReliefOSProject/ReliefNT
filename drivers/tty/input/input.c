@@ -13,7 +13,6 @@
 
 #define INPUT_QUEUE_CAP 512U
 #define INPUT_EVDEV_QUEUE_CAP 1024U
-#define INPUT_EVDEV_DEVICES 3U
 #define INPUT_EVDEV_KEY_BYTES ((KEY_CNT + 7U) / 8U)
 #define INPUT_EVDEV_CURSOR_SYNC_REPORT (1ULL << 63)
 #define INPUT_EVDEV_CURSOR_SEQUENCE_MASK (~INPUT_EVDEV_CURSOR_SYNC_REPORT)
@@ -35,16 +34,16 @@ static uint64_t evdev_first_sequence;
 static uint32_t evdev_first_slot;
 static uint32_t evdev_next_slot;
 static uint32_t evdev_record_count;
-static uint64_t evdev_last_lost_sequence[INPUT_EVDEV_DEVICES];
+static uint64_t evdev_last_lost_sequence[STORAGE_EVDEV_COUNT];
 static uint8_t evdev_mouse_buttons;
 static uint8_t vmmouse_relative_buttons;
 static uint8_t vmmouse_absolute_buttons;
 static uint16_t vmmouse_x, vmmouse_y;
 static bool vmmouse_position_valid;
-static uint8_t evdev_key_state[INPUT_EVDEV_DEVICES][INPUT_EVDEV_KEY_BYTES];
-static uint8_t evdev_present[INPUT_EVDEV_DEVICES];
-static uint32_t evdev_grab_owner[INPUT_EVDEV_DEVICES];
-static uint64_t evdev_grab_token[INPUT_EVDEV_DEVICES];
+static uint8_t evdev_key_state[STORAGE_EVDEV_COUNT][INPUT_EVDEV_KEY_BYTES];
+static uint8_t evdev_present[STORAGE_EVDEV_COUNT];
+static uint32_t evdev_grab_owner[STORAGE_EVDEV_COUNT];
+static uint64_t evdev_grab_token[STORAGE_EVDEV_COUNT];
 static uint64_t evdev_next_grab_token = 1;
 static struct kernel_spinlock input_lock = KERNEL_SPINLOCK_INIT;
 static uint32_t input_graphical_vt;
@@ -198,12 +197,19 @@ static int evdev_record_matches(const struct input_evdev_record *record,
            (!record->grab_token || record->grab_token == grab_token);
 }
 
-static uint32_t evdev_device_index(uint32_t device_kind)
+/** @copydoc input_evdev_identity */
+const struct input_evdev_identity *input_evdev_identity(uint32_t device_kind)
 {
-    if (device_kind == STORAGE_DEV_KIND_KEYBOARD) return 0;
-    if (device_kind == STORAGE_DEV_KIND_MOUSE) return 1;
-    if (device_kind == STORAGE_DEV_KIND_MOUSE_ABSOLUTE) return 2;
-    return INPUT_EVDEV_DEVICES;
+    static const struct input_evdev_identity devices[STORAGE_EVDEV_COUNT] = {
+        { { BUS_I8042, 0x0001, 0x0001, 0x0100 },
+          "ReliefNT PS/2 Keyboard", "platform/i8042/serio0" },
+        { { BUS_I8042, 0x0001, 0x0002, 0x0100 },
+          "ReliefNT relative mouse", "platform/i8042/serio1" },
+        { { BUS_I8042, 0x0001, 0x0003, 0x0100 },
+          "VMware absolute pointer", "platform/i8042/serio1/input1" },
+    };
+    uint32_t index = storage_evdev_index(device_kind);
+    return index < STORAGE_EVDEV_COUNT ? &devices[index] : NULL;
 }
 
 static uint8_t caps_lock_active, num_lock_active;
@@ -238,8 +244,8 @@ static void evdev_publish(uint32_t device_kind, uint16_t type, uint16_t code,
 
     record = &evdev_queue[evdev_next_slot];
     if (evdev_record_count == INPUT_EVDEV_QUEUE_CAP) {
-        uint32_t lost_index = evdev_device_index(record->device_kind);
-        if (lost_index < INPUT_EVDEV_DEVICES) {
+        uint32_t lost_index = storage_evdev_index(record->device_kind);
+        if (lost_index < STORAGE_EVDEV_COUNT) {
             evdev_last_lost_sequence[lost_index] = record->sequence;
         }
         evdev_first_sequence = evdev_sequence_next(evdev_first_sequence);
@@ -255,7 +261,7 @@ static void evdev_publish(uint32_t device_kind, uint16_t type, uint16_t code,
         .sequence = evdev_next_sequence,
         .device_kind = device_kind,
         .graphical_vt = input_graphical_vt,
-        .grab_token = evdev_grab_token[evdev_device_index(device_kind)],
+        .grab_token = evdev_grab_token[storage_evdev_index(device_kind)],
         .event = {
             .time_sec = (int64_t)(microseconds / 1000000ULL),
             .time_usec = (int64_t)(microseconds % 1000000ULL),
@@ -264,7 +270,7 @@ static void evdev_publish(uint32_t device_kind, uint16_t type, uint16_t code,
             .value = value,
         },
     };
-    if (type == EV_KEY) evdev_set_key(evdev_device_index(device_kind), code, value);
+    if (type == EV_KEY) evdev_set_key(storage_evdev_index(device_kind), code, value);
     evdev_next_sequence = evdev_sequence_next(evdev_next_sequence);
     evdev_next_slot = (evdev_next_slot + 1U) % INPUT_EVDEV_QUEUE_CAP;
 }
@@ -305,7 +311,7 @@ static bool evdev_key_down(uint32_t index, uint16_t code)
 
 static bool evdev_publish_mouse_buttons(uint32_t kind, uint8_t buttons, bool snapshot)
 {
-    uint32_t index = evdev_device_index(kind);
+    uint32_t index = storage_evdev_index(kind);
     bool published = false;
     for (uint32_t bit = 0; bit < sizeof(mouse_button_codes) / sizeof(mouse_button_codes[0]); ++bit) {
         uint16_t code = mouse_button_codes[bit];
@@ -392,7 +398,7 @@ void input_init(void)
     evdev_first_slot = 0;
     evdev_next_slot = 0;
     evdev_record_count = 0;
-    for (uint32_t i = 0; i < INPUT_EVDEV_DEVICES; ++i)
+    for (uint32_t i = 0; i < STORAGE_EVDEV_COUNT; ++i)
         evdev_last_lost_sequence[i] = 0;
     input_graphical_vt = 0;
     pending_key_head = pending_key_tail = 0;
@@ -404,7 +410,7 @@ void input_init(void)
     vmmouse_x = vmmouse_y = 0;
     vmmouse_position_valid = false;
     evdev_next_grab_token = 1;
-    for (uint32_t i = 0; i < INPUT_EVDEV_DEVICES; ++i) {
+    for (uint32_t i = 0; i < STORAGE_EVDEV_COUNT; ++i) {
         evdev_present[i] = 1;
         evdev_grab_owner[i] = 0;
         evdev_grab_token[i] = 0;
@@ -640,7 +646,7 @@ int input_evdev_read_vt(uint32_t device_kind, uint64_t *cursor,
                         void *buffer, uint32_t length, uint64_t grab_token, uint32_t number)
 {
     struct input_event *events = (struct input_event *)buffer;
-    uint32_t index = evdev_device_index(device_kind);
+    uint32_t index = storage_evdev_index(device_kind);
     uint32_t capacity;
     uint32_t count = 0;
     uint64_t flags;
@@ -648,7 +654,7 @@ int input_evdev_read_vt(uint32_t device_kind, uint64_t *cursor,
     uint64_t oldest;
     int report_pending;
     if (!cursor || !buffer || length < sizeof(*events) ||
-        index >= INPUT_EVDEV_DEVICES) {
+        index >= STORAGE_EVDEV_COUNT) {
         return -22;
     }
     /* Linux read() semantics: deliver only whole events; a caller buffer that
@@ -726,13 +732,13 @@ int input_evdev_available(uint32_t device_kind, uint64_t cursor,
 int input_evdev_available_vt(uint32_t device_kind, uint64_t cursor,
                              uint64_t grab_token, uint32_t number)
 {
-    uint32_t index = evdev_device_index(device_kind);
+    uint32_t index = storage_evdev_index(device_kind);
     uint64_t flags;
     int available = 0;
     int report_pending;
     uint64_t sequence;
     uint64_t oldest;
-    if (index >= INPUT_EVDEV_DEVICES) {
+    if (index >= STORAGE_EVDEV_COUNT) {
         return 0;
     }
     kernel_spin_lock_irqsave(&input_lock, &flags);
@@ -783,9 +789,9 @@ int input_evdev_available_vt(uint32_t device_kind, uint64_t cursor,
 uint64_t input_evdev_event_generation_vt(uint32_t device_kind,
                                         uint64_t grab_token, uint32_t number)
 {
-    uint32_t index = evdev_device_index(device_kind);
+    uint32_t index = storage_evdev_index(device_kind);
     uint64_t flags, generation = 0;
-    if (index >= INPUT_EVDEV_DEVICES) return 0;
+    if (index >= STORAGE_EVDEV_COUNT) return 0;
     kernel_spin_lock_irqsave(&input_lock, &flags);
     if (evdev_present[index]) {
         uint32_t slot = evdev_next_slot;
@@ -805,10 +811,10 @@ uint64_t input_evdev_event_generation_vt(uint32_t device_kind,
 int64_t input_evdev_grab(uint32_t device_kind, uint64_t current_token,
                          int enable, uint32_t pid)
 {
-    uint32_t index = evdev_device_index(device_kind);
+    uint32_t index = storage_evdev_index(device_kind);
     uint64_t flags;
     int64_t token;
-    if (index >= INPUT_EVDEV_DEVICES || !pid) return -22;
+    if (index >= STORAGE_EVDEV_COUNT || !pid) return -22;
     kernel_spin_lock_irqsave(&input_lock, &flags);
     if (!enable) {
         /* The open file description owns the grab, so dropping it is keyed on
@@ -837,9 +843,9 @@ int64_t input_evdev_grab(uint32_t device_kind, uint64_t current_token,
 
 void input_evdev_release(uint32_t device_kind, uint64_t grab_token)
 {
-    uint32_t index = evdev_device_index(device_kind);
+    uint32_t index = storage_evdev_index(device_kind);
     uint64_t flags;
-    if (index >= INPUT_EVDEV_DEVICES || !grab_token) return;
+    if (index >= STORAGE_EVDEV_COUNT || !grab_token) return;
     kernel_spin_lock_irqsave(&input_lock, &flags);
     /* Only the matching open file description may release its grab; the
      * closing process is irrelevant because fork()/dup() share the token. */
@@ -852,12 +858,12 @@ void input_evdev_release(uint32_t device_kind, uint64_t grab_token)
 
 uint32_t input_evdev_key_state(uint32_t device_kind, void *buffer, uint32_t length)
 {
-    uint32_t index = evdev_device_index(device_kind);
+    uint32_t index = storage_evdev_index(device_kind);
     uint64_t flags;
     if (!buffer || !length) return 0;
     uint32_t copy = length < INPUT_EVDEV_KEY_BYTES ? length : INPUT_EVDEV_KEY_BYTES;
     kernel_spin_lock_irqsave(&input_lock, &flags);
-    if (index < INPUT_EVDEV_DEVICES)
+    if (index < STORAGE_EVDEV_COUNT)
         __builtin_memcpy(buffer, evdev_key_state[index], copy);
     else
         __builtin_memset(buffer, 0, copy);
@@ -934,10 +940,10 @@ int input_evdev_absinfo(uint32_t axis, struct input_absinfo *info)
 
 int input_evdev_present(uint32_t device_kind)
 {
-    uint32_t index = evdev_device_index(device_kind);
+    uint32_t index = storage_evdev_index(device_kind);
     uint64_t flags;
     int present;
-    if (index >= INPUT_EVDEV_DEVICES) return 0;
+    if (index >= STORAGE_EVDEV_COUNT) return 0;
     kernel_spin_lock_irqsave(&input_lock, &flags);
     present = evdev_present[index];
     kernel_spin_unlock_irqrestore(&input_lock, flags);

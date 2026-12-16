@@ -131,6 +131,8 @@ int clear_task_file_result(struct task_file *file)
     file->aux2 = 0;
     file->input_vt = 0;
     file->input_vt_manual = 0;
+    file->input_revoked = false;
+    file->input_revoked_readable = false;
     file->audio_file = NULL;
     file->audio_control_file = NULL;
     file->audio_oss_file = NULL;
