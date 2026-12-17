@@ -1,4 +1,5 @@
 #include "memory_internal.h"
+#include <reliefnt/fuse.h>
 #include <reliefnt/shmem_page.h>
 
 /**
@@ -326,7 +327,8 @@ static int64_t mm_mmap_internal(uint64_t addr, uint64_t len, uint64_t prot,
                 storage_set_io_async_context(false);
                 struct linux_stat_abi status;
                 int refresh=vfs_path_stat(&file->path_ref,&status);
-                if(refresh) return tag_io_retry && refresh == -RELIEFOS_EAGAIN
+                if(refresh) return tag_io_retry && refresh == -RELIEFOS_EAGAIN &&
+                    !(file->node.flags&STORAGE_NODE_FLAG_FUSE)
                     ? KERNEL_MMAP_FILE_IO_RETRY : refresh;
                 if(status.st_size<0)return -LINUX_EIO;
                 file->node.size=(uint64_t)status.st_size;
@@ -338,6 +340,12 @@ static int64_t mm_mmap_internal(uint64_t addr, uint64_t len, uint64_t prot,
         }
         if (!character_file_mapping && !(file->flags&TASK_FILE_FLAG_DEV_NODE)) {
             uint64_t mount_flags=vfs_path_mount_flags(&file->path_ref);
+#ifdef CONFIG_FUSE_FS
+            if (file->node.flags&STORAGE_NODE_FLAG_FUSE) {
+                int rc=fuse_mmap_check(file,(flags&LINUX_MAP_SHARED)!=0);
+                if (rc) return rc;
+            }
+#endif
             if ((mount_flags & MS_RDONLY) && (flags & LINUX_MAP_SHARED)) {
                 if (prot & LINUX_PROT_WRITE) return -RELIEFOS_EROFS;
                 max_prot &= ~LINUX_PROT_WRITE;

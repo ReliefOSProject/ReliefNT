@@ -1,5 +1,6 @@
 #include "../internal.h"
 #include <linux/pidfd.h>
+#include <reliefnt/fuse.h>
 
 
 
@@ -37,6 +38,30 @@ int64_t syscall_legacy_descriptors(uint64_t number, uint64_t a0, uint64_t a1, ui
         /* Linux close takes unsigned int, including on native x86-64. */
         uint32_t fd = (uint32_t)a0;
         if (!task) return -RELIEFOS_EBADF;
+#ifdef CONFIG_FUSE_FS
+        if (!task->fuse_closing) {
+            struct task_file *entry=task_descriptor_for_fd(task,(int)fd);
+            struct task_file *file=task_file_description(entry);
+            if (file && file->provider_file && file->node.type==RELIEFOS_FS_TYPE_FILE &&
+                (file->node.flags&STORAGE_NODE_FLAG_FUSE)) {
+                task->fuse_closing=task_file_get(file);
+                if (!task->fuse_closing) return -LINUX_ENOMEM;
+                task->fuse_closing_fd=fd;
+                syscall_record_locks_close(task,entry);
+                (void)clear_task_file_result(entry);
+                if (fd<SCHED_TASK_STDIO_MAX) sched_task_fds(task)->closed_stdio_mask|=1u<<fd;
+            }
+        }
+        if (task->fuse_closing) {
+            struct task_file *file=task->fuse_closing;
+            int rc=fuse_file_flush(file,sched_task_fds(task)->lock_owner);
+            if (rc!=-LINUX_EAGAIN || !task->fuse_waiting) {
+                task->fuse_closing=NULL;
+                task_file_put(file);
+            }
+            return rc;
+        }
+#endif
         if (fd < SCHED_TASK_STDIO_MAX) {
             int result = 0;
             struct task_file *stdio_file = task_descriptor_for_fd(task, (int)fd);
@@ -207,7 +232,12 @@ int64_t syscall_legacy_descriptors(uint64_t number, uint64_t a0, uint64_t a1, ui
         uint32_t flags = (uint32_t)a2;
         if (!task) return -RELIEFOS_EPERM;
         if (last < first || (flags & ~6u)) return -RELIEFOS_EINVAL;
-        if (flags & 2u) {
+        bool resume=false;
+#ifdef CONFIG_FUSE_FS
+        resume=task->fuse_closing!=NULL;
+        if (resume) first=task->fuse_closing_fd;
+#endif
+        if ((flags & 2u) && !resume) {
             int unshare_ret = syscall_unshare_task_files(task);
             if (unshare_ret < 0) return unshare_ret;
         }
@@ -219,7 +249,12 @@ int64_t syscall_legacy_descriptors(uint64_t number, uint64_t a0, uint64_t a1, ui
             if (flags & 4u) {
                 sched_task_fds(task)->cloexec_stdio_mask |= 1u << fd;
             } else {
-                (void)syscall_dispatch_regs_legacy(LINUX_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+                int64_t rc=syscall_dispatch_regs_legacy(LINUX_SYS_CLOSE,fd,0,0,0,0,0);
+#ifdef CONFIG_FUSE_FS
+                if (rc==-LINUX_EAGAIN && task->fuse_closing) return rc;
+#else
+                (void)rc;
+#endif
             }
         }
         uint32_t file_first = first < 3u ? 3u : first;
@@ -233,7 +268,12 @@ int64_t syscall_legacy_descriptors(uint64_t number, uint64_t a0, uint64_t a1, ui
                     struct task_file *descriptor = task_descriptor_for_fd(task, (int)fd);
                     if (descriptor) descriptor->fd_flags |= RELIEFOS_FD_CLOEXEC;
                 } else {
-                    (void)syscall_dispatch_regs_legacy(LINUX_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+                    int64_t rc=syscall_dispatch_regs_legacy(LINUX_SYS_CLOSE,fd,0,0,0,0,0);
+#ifdef CONFIG_FUSE_FS
+                    if (rc==-LINUX_EAGAIN && task->fuse_closing) return rc;
+#else
+                    (void)rc;
+#endif
                 }
             }
         }

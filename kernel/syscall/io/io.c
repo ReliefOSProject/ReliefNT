@@ -58,6 +58,10 @@ static int scalar_prepare_user(struct task *task,const struct task_file *file,
 {
     if(!scalar_address_valid(address,count))return -RELIEFOS_EFAULT;
     if (scalar_staged_file(file)) return 0;
+#ifdef CONFIG_FUSE_FS
+    /* FUSE prefaults exactly one frame before consuming it. */
+    if (file && file->fuse_connection) return 0;
+#endif
     /* The current DRM event provider has no event payload; its empty read
      * must reach the provider without faulting an unused destination. */
     if (!writing && file && file->character_file && file->drm_file) return 0;
@@ -203,6 +207,10 @@ int64_t syscall_io_write(uint64_t a0, uint64_t a1, uint64_t a2)
     }
     if(file->character_file) {
         if(!file_can_write(file))return -RELIEFOS_EBADF;
+#ifdef CONFIG_FUSE_FS
+        if (file->fuse_connection)
+            return character_file_write(file->character_file,task,file,(const void *)(uintptr_t)a1,a2);
+#endif
         return character_file_write(file->character_file,task,file,(const void *)(uintptr_t)a1,
                                      task_device_write_length(file,a2));
     }
@@ -305,6 +313,10 @@ int64_t syscall_io_read_iter(uint64_t a0, uint64_t a1, uint64_t a2, enum pty_rea
     if(prep)return prep;
     if(file && file->character_file) {
         if(!file_can_read(file))return -RELIEFOS_EBADF;
+#ifdef CONFIG_FUSE_FS
+        if (file->fuse_connection)
+            return character_file_read(file->character_file,task,file,(void *)(uintptr_t)a1,a2);
+#endif
         uint32_t count=a2>RELIEFOS_FS_IO_SLICE_BYTES ? RELIEFOS_FS_IO_SLICE_BYTES : (uint32_t)a2;
         return character_file_read(file->character_file,task,file,(void *)(uintptr_t)a1,count);
     }

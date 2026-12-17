@@ -1,5 +1,6 @@
 #include "internal.h"
 #include <reliefnt/mount.h>
+#include <reliefnt/fuse.h>
 #include <linux/errno.h>
 #ifdef CONFIG_SWAP
 #include <reliefnt/swap_internal.h>
@@ -16,6 +17,9 @@ static int storage_filesystem_from_name(const char *filesystem, uint32_t *out_fi
  */
 int storage_disk_block_busy(uint32_t disk_id, int32_t partition_index)
 {
+#ifdef CONFIG_FUSE_FS
+    if (fuse_disk_busy(disk_id,partition_index)) return 1;
+#endif
     if(disk_id&STORAGE_BLOCK_OPTICAL_BIT) {
         if(partition_index!=-1)return -22;
         struct block_device_ref ref={0};int rc=storage_disk_block_get(disk_id,&ref);if(rc)return rc;
@@ -62,6 +66,9 @@ int storage_disk_block_busy(uint32_t disk_id, int32_t partition_index)
  */
 int storage_disk_has_data_mount(uint32_t disk_id)
 {
+#ifdef CONFIG_FUSE_FS
+    if (fuse_disk_busy(disk_id,-1)) return 1;
+#endif
     for (uint32_t volume_id = STORAGE_VOLUME_TARGET_ROOT;
          volume_id < STORAGE_MAX_VOLUMES; ++volume_id) {
         const struct storage_volume *volume = &g_volumes[volume_id];

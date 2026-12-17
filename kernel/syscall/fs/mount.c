@@ -7,6 +7,7 @@
 #include <reliefnt/inventory.h>
 #include <reliefnt/net_namespace.h>
 #include <reliefnt/fat_options.h>
+#include <reliefnt/fuse.h>
 
 /** @brief Resolve both endpoints of a mount move, including propagated moves.
  * @param ns Borrowed execution-owned namespace.
@@ -56,27 +57,47 @@ static int mount_bind(struct vfs_namespace *ns,struct task *task,uint64_t source
  * forced/expire operations are unsupported.
  * Only ordinary unmount can wait in sync; both discard redundant lookup refs
  * before detaching. The local path pins the provider across the operation.
- * Inherited locked coverage returns EINVAL before a provider sync.
+ * Paths outside the mount root and inherited locked coverage return EINVAL
+ * before a provider sync. Final
+ * ordinary FUSE teardown waits for the daemon's DESTROY acknowledgment. A
+ * disconnected FUSE mount can be detached without a persistence barrier.
  */
 static int mount_unmount(struct vfs_namespace *ns,struct task *task,uint64_t target,uint32_t flags)
 {
     if(flags&~(MNT_FORCE|MNT_DETACH|MNT_EXPIRE|UMOUNT_NOFOLLOW))return -RELIEFOS_EINVAL;
     if((flags&MNT_EXPIRE) && (flags&(MNT_FORCE|MNT_DETACH)))return -RELIEFOS_EINVAL;
     if(flags&(MNT_FORCE|MNT_EXPIRE))return -RELIEFOS_EOPNOTSUPP;
+#ifdef CONFIG_FUSE_FS
+    if (task->fuse_unmount) return fuse_unmount_finish(task,NULL,0);
+    struct fuse_connection *fuse=NULL;
+#endif
     struct vfs_lookup_result found={0};
     int rc=resolve_user_object_at_flags(ns,task,LINUX_AT_FDCWD,target,false,false,
         flags&UMOUNT_NOFOLLOW ? 0 : VFS_LOOKUP_FOLLOW,&found);
-    if(!rc && vfs_path_mount_locked(&found.path))rc=-LINUX_EINVAL;
+    if(!rc && (!vfs_path_is_mount_root(&found.path) || vfs_path_mount_locked(&found.path)))rc=-LINUX_EINVAL;
     if(!rc && !(flags&MNT_DETACH))rc=vfs_path_sync(&found.path,true,false);
+#ifdef CONFIG_FUSE_FS
+    if ((rc==-ENOTCONN || rc==-ENODEV) && fuse_mount_disconnected(&found.path)) rc=0;
+#endif
     if(!rc) {
         /* Dropping the redundant path references may drop the scope's graph
          * too. Hold our own graph reference until the detach is complete. */
         vfs_namespace_get(ns);
         task_lookup_scope_cancel(task);
+#ifdef CONFIG_FUSE_FS
+        if (!(flags&MNT_DETACH)) {
+            fuse=fuse_unmount_hold(&found.path);
+            if (fuse) fuse_task_cancel(task);
+        }
+#endif
         rc=flags&MNT_DETACH ? vfs_mount_unmount_lazy(ns,&found.path) : vfs_mount_unmount(ns,&found.path);
         vfs_namespace_put(ns);
     }
-    vfs_path_put(&found.path);return rc;
+    vfs_path_put(&found.path);
+#ifdef CONFIG_FUSE_FS
+    if (fuse) return fuse_unmount_finish(task,fuse,rc);
+#endif
+    return rc;
 }
 
 /** @brief Resolve only the target and apply bind-remount attachment policy.
@@ -146,6 +167,7 @@ static int mount_remount(struct vfs_namespace *ns,struct task *task,uint64_t tar
     vfs_path_put(&found.path);kernel_free(mapped);kernel_free(options.allocation);return rc;
 }
 
+
 /** @brief Construct one supported backend without publishing a pathname alias.
  * @param ns Borrowed execution-owned namespace for block-source resolution.
  * @param task Authorized caller whose fsuid/fsgid own a new tmpfs/devpts root.
@@ -162,6 +184,28 @@ static int mount_remount(struct vfs_namespace *ns,struct task *task,uint64_t tar
 static int mount_backend(struct vfs_namespace *ns,struct task *task,const char *source,uint64_t source_user,
                              const char *type,const char *options,uint64_t flags,struct vfs_mount **out)
 {
+#ifdef CONFIG_FUSE_FS
+    int fuse_type=fuse_mount_type(type);
+    if (fuse_type==1) return fuse_mount(task,source,type,options,flags,NULL,out);
+    if (fuse_type==2) {
+        struct vfs_lookup_result found={0};
+        int rc=resolve_user_object_at_flags(ns,task,LINUX_AT_FDCWD,source_user,false,false,VFS_LOOKUP_FOLLOW,&found);
+        if (!rc) {
+            const struct storage_node *node=vfs_path_node(&found.path);
+            struct storage_node device;
+            if (node->flags&STORAGE_NODE_FLAG_RDEV) {
+                struct linux_stat_abi status;
+                rc=vfs_path_stat(&found.path,&status);
+                if (!rc && (status.st_mode&LINUX_S_IFMT)!=LINUX_S_IFBLK) rc=-LINUX_ENOTBLK;
+                if (!rc) rc=devfs_lookup_rdev(LINUX_S_IFBLK,status.st_rdev,&device);
+                if (!rc) node=&device;
+            }
+            if (!rc) rc=fuse_mount(task,source,type,options,flags,node,out);
+        }
+        vfs_path_put(&found.path);
+        return rc;
+    }
+#endif
     if(!__builtin_strcmp(type,"cgroup2"))return cgroup2_create_vfs_mount(source,flags,options,out);
     if(!__builtin_strcmp(type,"devpts"))return devpts_create_vfs_mount(source,flags,options,task->fsuid,task->fsgid,out);
     if(!__builtin_strcmp(type,"devtmpfs"))return devtmpfs_create_vfs_mount(source,flags,options,out);

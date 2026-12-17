@@ -29,6 +29,7 @@ include/uapi/linux/fb.h
 include/uapi/linux/fcntl.h
 include/uapi/linux/filter.h
 include/uapi/linux/fs.h
+include/uapi/linux/fuse.h
 include/uapi/linux/futex.h
 include/uapi/linux/if.h
 include/uapi/linux/if_addr.h

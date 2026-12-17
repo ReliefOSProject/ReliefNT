@@ -163,8 +163,9 @@ int vfs_namespace_sync(struct vfs_namespace *ns)
     for(struct vfs_mount *mount=ns->mounts;mount;mount=mount->next) {
         struct vfs_path root={mount,mount->root},held={0};vfs_path_get(&root,&held);
         int rc=vfs_path_sync(&held,true,false);
-        if(rc && !error)error=rc;
         vfs_path_put(&held);
+        if(rc==-EAGAIN)return rc;
+        if(rc && !error)error=rc;
     }
     return error;
 }

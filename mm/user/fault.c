@@ -1,4 +1,5 @@
 #include "memory_internal.h"
+#include <reliefnt/fuse.h>
 #include <reliefnt/exec_file.h>
 #include <reliefnt/memcg.h>
 #include <reliefnt/memory_stats.h>
@@ -29,6 +30,11 @@ static int file_vma_read(const struct task_vma *vma,uint64_t offset,void *buffer
     if(vma->exec_source)result=vfs_exec_source_read(vma->exec_source,offset,buffer,capacity,read);
     else {
         const struct task_file *file=task_file_description(vma->mapping_file);
+#ifdef CONFIG_FUSE_FS
+        if(file && (file->node.flags&STORAGE_NODE_FLAG_FUSE) && file->provider_file)
+            result=vfs_file_read(file->provider_file,offset,buffer,capacity,read);
+        else
+#endif
         if(file && vfs_path_node(&file->path_ref))result=vfs_path_read(&file->path_ref,offset,buffer,capacity,read);
         else {*read=0;result=-RELIEFOS_EBADF;}
     }
@@ -753,8 +759,22 @@ static int task_page_fault_detailed(struct task *task, uint64_t fault_addr, uint
         if (vma && (vma->flags&required)==required &&
             !(vma->flags&(TASK_VMA_FLAG_DEVICE|TASK_VMA_FLAG_SYSV_SHM)) &&
             !(vma->file_node.flags&STORAGE_NODE_FLAG_TMPFS) &&
-            (vma->prot&LINUX_PROT_WRITE) &&
-            address_space_shared_write_fault(sched_task_as(task),page)) return 1;
+            (vma->prot&LINUX_PROT_WRITE)) {
+#ifdef CONFIG_FUSE_FS
+            if (vma->file_node.flags&STORAGE_NODE_FLAG_FUSE) {
+                uint64_t pte=address_space_user_page_flags(sched_task_as(task),page);
+                if (pte&RELIEFNT_PAGE_WRITE_NOTIFY) {
+                    const struct task_file *file=task_file_description(vma->mapping_file);
+                    int rc=fuse_mmap_dirty(file);
+                    if (rc) {
+                        task->page_fault_signal=LINUX_SIGBUS;
+                        return rc;
+                    }
+                }
+            }
+#endif
+            if (address_space_shared_write_fault(sched_task_as(task),page)) return 1;
+        }
     }
     /**
  * @brief A write through either Ring-3 code or a kernel syscall helper can touch the calling process's present, read-only COW PTE. Resolve only that precise protection fault; reserved-bit and instruction-fetch faults remain fatal and ordinary kernel faults never reach this path.

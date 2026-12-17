@@ -1,8 +1,11 @@
 /* Linux byte-range locking ABI with descriptor-table and OFD ownership. */
+#include <reliefnt/fuse.h>
 #include <reliefnt/syscall_internal.h>
 #include <reliefnt/syscall.h>
 #include <reliefnt/heap.h>
 #include <reliefnt/futex.h>
+#include <reliefnt/fsnotify.h>
+#include <reliefnt/fsnotify_vfs.h>
 #include <reliefnt/usercopy.h>
 #include <reliefnt/wait.h>
 #include <linux/errno.h>
@@ -14,7 +17,7 @@
 struct record_lock {
     uint64_t owner;
     int32_t pid; /* -1 identifies an open-file-description lock. */
-    struct storage_node node;
+    struct fsnotify_key inode;
     int64_t start, end;
     int16_t type;
 };
@@ -34,26 +37,34 @@ static struct record_lock_waiter {
 static uint32_t pending_count;
 static uint32_t pending_capacity;
 
-/** @brief Compare stable filesystem or anonymous socket inode identities.
- * @param a First borrowed inode snapshot. @param b Second borrowed snapshot.
- * @return True for the same volume, inode number and inode type. */
-static bool same_inode(const struct storage_node *a, const struct storage_node *b)
+/** @brief Compare retained filesystem or anonymous socket identities.
+ * @param a First lock key. @param b Second lock key.
+ * @return True for the same inode. */
+static bool same_inode(const struct fsnotify_key *a, const struct fsnotify_key *b)
 {
-    return a->volume_id == b->volume_id && a->first_cluster == b->first_cluster && a->type == b->type;
+    if (a->ops || b->ops)
+        return a->ops && a->ops == b->ops && a->context == b->context &&
+            a->ops->same_node(a->context, &a->node, &b->node);
+    return a->node.volume_id == b->node.volume_id &&
+        a->node.first_cluster == b->node.first_cluster && a->node.type == b->node.type;
 }
 
-/** @brief Capture a lock identity, preserving all bits of a socket inode number.
- * @param file Borrowed canonical OFD, stable under execution ownership.
- * @return Filesystem identity or a socket identity in the separate socket type.
- * No allocation or storage access occurs. Request and close use this same key.
+/** @brief Capture the inode identity kept live by the descriptor's OFD.
+ * @param file Borrowed canonical OFD under execution ownership.
+ * @return Actual filesystem identity or a full anonymous socket inode.
+ * Lock records and pending waiters retire before the OFD releases its path.
  */
-static struct storage_node record_lock_inode(const struct task_file *file)
+static struct fsnotify_key record_lock_inode(const struct task_file *file)
 {
-    if (file->flags & TASK_FILE_FLAG_SOCKET)
-        return (struct storage_node){.type = RELIEFOS_FS_TYPE_SOCKET,
+    struct fsnotify_key inode = {0};
+    if (file->flags & TASK_FILE_FLAG_SOCKET) {
+        inode.node = (struct storage_node){.type = RELIEFOS_FS_TYPE_SOCKET,
             .volume_id = (uint32_t)(file->socket_ino >> 32),
             .first_cluster = (uint32_t)file->socket_ino};
-    return file->node;
+    } else if (!vfs_notify_key || vfs_notify_key(&file->path_ref, &inode)) {
+        inode.node = file->node;
+    }
+    return inode;
 }
 
 /** @brief Allocate a serial shared by tasks using one descriptor table.
@@ -75,9 +86,12 @@ void syscall_record_locks_close(struct task *task, struct task_file *descriptor)
     struct task_file *file = task_file_description(descriptor);
     uint64_t owner = task ? sched_task_fds(task)->lock_owner : 0;
     if (!file || !owner) return;
-    struct storage_node inode = record_lock_inode(file);
+#ifdef CONFIG_FUSE_FS
+    if (task->fuse_closing!=file) fuse_file_flush_implicit(file,owner);
+#endif
+    struct fsnotify_key inode = record_lock_inode(file);
     for (unsigned i = 0; i < RECORD_LOCK_MAX; ++i)
-        if (records[i].owner == owner && same_inode(&records[i].node, &inode)) records[i].owner = 0;
+        if (records[i].owner == owner && same_inode(&records[i].inode, &inode)) records[i].owner = 0;
     kernel_wait_queue_wake_all(&record_waiters);
 }
 
@@ -107,7 +121,7 @@ static bool overlap(const struct record_lock *a, const struct record_lock *b)
  * @return True for overlapping locks on one inode with at least one writer. */
 static bool conflicts(const struct record_lock *a, const struct record_lock *b)
 {
-    return a->owner && b->owner && a->owner != b->owner && same_inode(&a->node, &b->node) &&
+    return a->owner && b->owner && a->owner != b->owner && same_inode(&a->inode, &b->inode) &&
         overlap(a, b) && (a->type == LINUX_F_WRLCK || b->type == LINUX_F_WRLCK);
 }
 
@@ -205,7 +219,7 @@ static int replace_range(const struct record_lock *request)
     for (unsigned i = 0; i < RECORD_LOCK_MAX && !ret; ++i) {
         struct record_lock part = records[i];
         if (!part.owner) continue;
-        if (part.owner != request->owner || !same_inode(&part.node, &request->node) || !overlap(&part, request)) {
+        if (part.owner != request->owner || !same_inode(&part.inode, &request->inode) || !overlap(&part, request)) {
             ret = insert(next, &count, &part);
             continue;
         }
@@ -225,7 +239,7 @@ static int replace_range(const struct record_lock *request)
             if (!next[i].owner) continue;
             for (unsigned j = 0; j < count; ++j) {
                 if (i == j || next[j].owner != next[i].owner || next[j].type != next[i].type ||
-                    !same_inode(&next[j].node, &next[i].node)) continue;
+                    !same_inode(&next[j].inode, &next[i].inode)) continue;
                 if ((next[i].end == LOCK_END || next[j].start <= next[i].end + 1) &&
                     (next[j].end == LOCK_END || next[i].start <= next[j].end + 1)) {
                     if (next[j].start < next[i].start) next[i].start = next[j].start;
@@ -252,7 +266,7 @@ static int replace_range(const struct record_lock *request)
  * Uses the syscall's retained OFD across descriptor close/reuse. Caller holds
  * execution ownership. OFD requests require l_pid=0 and report conflicts owned
  * by an OFD with l_pid=-1; only POSIX requests participate in deadlock detection.
- * Socket locks use the full anonymous inode identity and a zero SEEK_END size.
+ * Socket and device locks use a zero SEEK_END size and their actual inode identity.
  */
 int64_t syscall_record_lock(int fd, uint32_t command, uint64_t pointer)
 {
@@ -262,6 +276,8 @@ int64_t syscall_record_lock(int fd, uint32_t command, uint64_t pointer)
     struct task_file *file = task_file_for_io(task, fd);
     if (!file || (file->flags & TASK_FILE_FLAG_PATH)) return -LINUX_EBADF;
     bool socket = (file->flags & TASK_FILE_FLAG_SOCKET) != 0;
+    bool device = (file->flags & TASK_FILE_FLAG_DEV_NODE) != 0;
+    if (!socket && !device && file->node.type != RELIEFOS_FS_TYPE_FILE) return -LINUX_EBADF;
     if (!user_range_ok(pointer, sizeof(struct native_flock))) return -LINUX_EFAULT;
     struct native_flock user;
     __builtin_memcpy(&user, (const void *)(uintptr_t)pointer, sizeof(user));
@@ -273,7 +289,15 @@ int64_t syscall_record_lock(int fd, uint32_t command, uint64_t pointer)
     int64_t start;
     if (user.whence == 0) start = 0;
     else if (user.whence == 1) start = file->offset;
-    else if (user.whence == 2 && socket) start = 0;
+    else if (user.whence == 2 && (socket || device)) start = 0;
+#ifdef CONFIG_FUSE_FS
+    else if (user.whence == 2 && (file->node.flags & STORAGE_NODE_FLAG_FUSE)) {
+        struct linux_stat_abi status;
+        int ret = vfs_path_stat(&file->path_ref, &status);
+        if (ret) return ret;
+        start = status.st_size;
+    }
+#endif
     else if (user.whence == 2) {
         int ret = storage_inode_refresh(&file->node);
         if (ret < 0) return ret;
@@ -288,7 +312,6 @@ int64_t syscall_record_lock(int fd, uint32_t command, uint64_t pointer)
         end = start - 1;
         if (__builtin_add_overflow(start, user.length, &start) || start < 0) return -LINUX_EINVAL;
     }
-    if (!socket && file->node.type != RELIEFOS_FS_TYPE_FILE) return -LINUX_EBADF;
     if (!query && ((user.type == LINUX_F_RDLCK && !file_can_read(file)) ||
         (user.type == LINUX_F_WRLCK && !file_can_write(file)))) return -LINUX_EBADF;
     if (ofd && !file->record_lock_owner)
@@ -296,7 +319,7 @@ int64_t syscall_record_lock(int fd, uint32_t command, uint64_t pointer)
     struct record_lock request = {
         .owner = ofd ? file->record_lock_owner : syscall_record_lock_owner(task),
         .pid = ofd ? -1 : (int32_t)sched_task_tgid(task),
-        .node = record_lock_inode(file), .type = user.type, .start = start, .end = end};
+        .inode = record_lock_inode(file), .type = user.type, .start = start, .end = end};
     for (unsigned i = 0; i < RECORD_LOCK_MAX && user.type != LINUX_F_UNLCK; ++i) {
         const struct record_lock *held = &records[i];
         if (!conflicts(held, &request)) continue;

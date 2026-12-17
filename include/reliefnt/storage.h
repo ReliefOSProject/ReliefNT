@@ -281,6 +281,7 @@ struct storage_read_cursor {
 /* Anonymous pipe inode, whose retained backend owns its stream identity. */
 #define STORAGE_NODE_FLAG_PIPEFS 0x02000000u
 #define STORAGE_NODE_FLAG_DOS_READONLY 0x04000000u
+#define STORAGE_NODE_FLAG_FUSE   0x08000000u
 #define STORAGE_SYSFS_DEVICE 202u
 #define STORAGE_NODE_FLAG_DEV_LINK 0x00000200u
 /* Anonymous filesystem device numbers, also exported in proc mountinfo. */
@@ -360,6 +361,7 @@ int storage_disk_block_get(uint32_t disk_id,struct block_device_ref *out);
 #define STORAGE_DEV_KIND_MAPPER_CONTROL 38u
 #define STORAGE_DEV_KIND_USB_DIR 39u
 #define STORAGE_DEV_KIND_USB_PRINTER 40u
+#define STORAGE_DEV_KIND_FUSE        41u
 
 #define STORAGE_EVDEV_MAJOR 13u
 #define STORAGE_EVDEV_FIRST_MINOR 64u

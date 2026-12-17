@@ -27,7 +27,8 @@ struct reliefos_permissions;
  * @param flags Sanitized status flags; O_PATH callers bypass this interface.
  * @param out Required owned output; stateless providers return NULL.
  * @return Zero or negative errno with empty output and balanced rollback.
- * Nonblocking capture under execution ownership, without graph/module locks.
+ * Capture under execution ownership without graph/module locks. EAGAIN may
+ * request a retry when the provider owns an asynchronous open exchange.
  * Canonical OFD sharing also shares this handle; final close consumes it once.
  */
 int vfs_file_open(const struct vfs_path *path,uint32_t flags,struct vfs_open_file **out);
@@ -54,6 +55,16 @@ int vfs_file_read(struct vfs_open_file *file,uint64_t offset,void *buffer,uint32
  */
 int vfs_file_write(struct vfs_open_file *file,uint64_t offset,const void *bytes,
                    uint32_t length,uint32_t *written);
+/** @brief Enumerate through an OFD-local directory handle where available.
+ * @param file Borrowed provider handle, nullable for a stateless directory.
+ * @param cursor Current/next opaque cookie. @param name NAME_MAX + 1 output bytes.
+ * @param out Inode number and type. @return One entry, zero EOF, or negative
+ * errno. EOPNOTSUPP selects the path-based directory adapter. */
+int vfs_file_readdir(struct vfs_open_file *file,uint64_t *cursor,char *name,struct linux_stat_abi *out);
+/** @brief Synchronize a retained open description or fall back to its inode.
+ * @param file Borrowed provider handle, required. @param data_only fdatasync policy.
+ * @return Zero or negative errno, including a provider wait. */
+int vfs_file_sync(struct vfs_open_file *file,bool data_only);
 /** @brief Consume one captured open state before its path/code can retire.
  * @param file Owned optional handle, NULL is ignored; caller clears its slot.
  * @return None. Final OFD cleanup only, after all in-flight I/O finishes.
@@ -141,7 +152,7 @@ struct vfs_backend_ops {
                         void *buffer,uint32_t capacity,uint32_t *read,
                         struct storage_read_cursor *cursor,uint64_t mount_flags);
     /* Optional OFD-local capture, at least one I/O callback, and release.
-     * open is nonblocking and returns NULL when this inode needs no private state. Any returned state,
+     * Open may request an asynchronous retry or return NULL when this inode needs no private state. Any returned state,
      * including on error, is owned by the caller and consumed by file_close.
      * The retained provider path outlives every callback; no graph lock spans
      * callbacks. Authorization precedes open, and O_PATH bypasses capture.
@@ -152,6 +163,9 @@ struct vfs_backend_ops {
     int (*file_write)(void *context,struct storage_node *node,void *state,
                       uint64_t offset,const void *bytes,uint32_t length,uint32_t *written);
     void (*file_close)(void *context,const struct storage_node *node,void *state);
+    int (*file_readdir)(void *context,const struct storage_node *node,void *state,
+                        uint64_t *cursor,char *name,struct linux_stat_abi *out);
+    int (*file_sync)(void *context,const struct storage_node *node,void *state,bool data_only);
     /* Optional readiness and generation for a captured OFD. Probes with
      * consume=false must preserve pending events for nested epoll watches. */
     bool (*file_poll)(void *context,const struct storage_node *node,void *state,
@@ -207,6 +221,12 @@ struct vfs_backend_ops {
      * during later metadata persistence. Never request retry after commitment. */
     int (*rename_node)(void *context,const struct vfs_path *source,const struct vfs_path *parent,
                        const char *name,const struct vfs_path *target,bool *committed);
+    /* Optional atomic rename which must fail if the destination exists. */
+    int (*rename_noreplace)(void *context,const struct vfs_path *source,
+                            const struct vfs_path *parent,const char *name,bool *committed);
+    /* Optional atomic exchange of two existing names and their retained inodes. */
+    int (*rename_exchange)(void *context,const struct vfs_path *source,
+                           const struct vfs_path *parent,const char *name,bool *committed);
     int (*link_node)(void *context,const struct storage_node *source,
                      const struct storage_node *parent,const char *name);
     int (*link_tmpfile_node)(void *context,const struct storage_node *source,
@@ -218,6 +238,8 @@ struct vfs_backend_ops {
                      uint32_t capacity,uint32_t *length,bool include_trusted);
     int (*set_acl)(void *context,const struct storage_node *node,const char *name,
                    const void *value,uint32_t length,bool clear_setgid);
+    int (*setxattr)(void *context,const struct storage_node *node,const char *name,
+                    const void *value,uint32_t length,uint32_t flags,bool remove);
     /* Linux getdents accepts up to NAME_MAX bytes regardless of the legacy ABI. */
     int (*readdir_name)(void *context,const struct storage_node *node,uint64_t *cursor,
                         char *name,size_t capacity,uint64_t mount_flags);
@@ -823,6 +845,7 @@ bool vfs_path_mount_locked(const struct vfs_path *path);
  * @param source Held source dentry, excluding a mount root or covered point.
  * @param parent Held destination directory in the same mount.
  * @param name New single component, excluding dot and dot-dot.
+ * @param exchange True to require two names and check both directory ancestries.
  * @param out Receives an owned transaction; empty on failure.
  * @return Zero or negative errno. Allocates the new name and pins source,
  * parent and any replaced target. Caller must abort on backend failure,
@@ -830,7 +853,7 @@ bool vfs_path_mount_locked(const struct vfs_path *path);
  * namespace mutation intervene. Backend permission/type checks remain required.
  */
 int vfs_rename_prepare(struct vfs_namespace *ns,const struct vfs_path *source,
-                         const struct vfs_path *parent,const char *name,
+                         const struct vfs_path *parent,const char *name,bool exchange,
                          struct vfs_rename **out);
 /** @brief Discard a prepared rename without changing any dentry identity.
  * @param change Owned transaction or NULL; execution transaction required.
@@ -838,8 +861,8 @@ int vfs_rename_prepare(struct vfs_namespace *ns,const struct vfs_path *source,
 void vfs_rename_abort(struct vfs_rename *change);
 /** @brief Publish a successful backend rename without allocation or I/O.
  * @param change Owned prepared transaction; consumed even for same-inode no-op.
- * Held paths follow the new parent/name. A replaced target remains pinned but
- * loses its visible name, just as an unlinked open object does.
+ * Held paths follow the new parent/name. Exchange moves both held dentries;
+ * replacement preserves the unlinked target inode until its final release.
  */
 void vfs_rename_commit(struct vfs_rename *change);
 /** @brief Retire a successfully removed name while preserving held objects.
@@ -971,6 +994,14 @@ int vfs_path_listxattr(const struct vfs_path *path,void *names,uint32_t capacity
  */
 int vfs_path_set_acl(const struct vfs_path *path,const char *name,const void *value,
                      uint32_t length,bool clear_setgid);
+/** @brief Set or remove a non-ACL Linux extended attribute on a writable path.
+ * @param path Borrowed authorized inode. @param name Qualified attribute name.
+ * @param value New value, nullable for an empty value or removal.
+ * @param length Value length. @param flags Linux XATTR_CREATE/XATTR_REPLACE.
+ * @param remove True to remove the named attribute.
+ * @return Zero or negative provider, retry or mount-policy error. */
+int vfs_path_setxattr(const struct vfs_path *path,const char *name,const void *value,
+                     uint32_t length,uint32_t flags,bool remove);
 /** @brief Query or update metadata through an owned filesystem object.
  * @param path Borrowed retained path; its provider stays pinned.
  * @param value Writable result or borrowed new mode/uid/gid.
@@ -1082,6 +1113,13 @@ int vfs_path_remove(struct vfs_namespace *ns,const struct vfs_path *path,bool di
  */
 int vfs_path_rename(struct vfs_namespace *ns,const struct vfs_path *source,
                        const struct vfs_path *parent,const char *name);
+/** @brief Rename an actual inode using the requested Linux rename policy.
+ * @param ns Borrowed execution-owned namespace. @param source Retained member.
+ * @param parent Retained destination directory. @param name Destination basename.
+ * @param flags Zero or Linux renameat2 flags checked by the caller.
+ * @return Zero or negative errno, with the path graph updated on commit. */
+int vfs_path_rename2(struct vfs_namespace *ns,const struct vfs_path *source,
+                      const struct vfs_path *parent,const char *name,uint32_t flags);
 /** @brief Add a hardlink to a still-linked held inode in the same mount.
  * @param ns Borrowed shared namespace under execution ownership.
  * @param source Held non-directory inode, retaining its provider through I/O.

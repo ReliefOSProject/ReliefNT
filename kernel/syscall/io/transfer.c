@@ -2,6 +2,7 @@
 #include "../internal.h"
 #include <reliefnt/swap.h>
 #include <reliefnt/file_limits.h>
+#include <reliefnt/fuse.h>
 
 /* One original invocation owns both OFDs and any bytes read before a queue
  * wait. Filesystem callbacks are synchronous for this kernel staging buffer;
@@ -169,7 +170,7 @@ static int transfer_prepare(struct task *task)
        (state->output->node.type==RELIEFOS_FS_TYPE_FILE && state->count>(uint64_t)INT64_MAX-state->output_position))return -EOVERFLOW;
     struct linux_stat_abi status;
     int rc=vfs_path_stat(&state->input->path_ref,&status);
-    if(rc){state->waiting_io=rc==-EAGAIN;return rc;}
+    if(rc){state->waiting_io=rc==-EAGAIN && !fuse_daemon_replied_eagain(task);return rc;}
     state->waiting_io=false;
     if(status.st_size<0)return -EIO;
     uint64_t size=(uint64_t)status.st_size;
@@ -263,8 +264,8 @@ int64_t task_transfer_interrupt(struct task *task)
 
 /** @brief Publish final offset outputs and release a completed copy exactly once.
  * @param task Current execution-owned task retaining its transfer state.
- * @return Completed bytes or negative errno; synchronous-file sync EAGAIN
- * retains state for its flush only. An immediately committed proc diagnostic
+ * @return Completed bytes or negative errno; a pending sync retains state
+ * for its flush only. An immediately committed proc diagnostic
  * has no deferred flush. User output addresses are revalidated before writing
  * and never reread for new input. Final puts run without locks.
  */
@@ -277,8 +278,13 @@ static int64_t transfer_complete(struct task *task)
        && !state->sync_done
 #endif
        ) {
-        int rc=vfs_path_sync_after_write(&state->output->path_ref,(state->output->flags&LINUX_O_SYNC)==LINUX_O_DSYNC);
-        if(rc==-EAGAIN){state->waiting_io=true;return rc;}
+        bool data_only=(state->output->flags&LINUX_O_SYNC)==LINUX_O_DSYNC;
+#ifdef CONFIG_FUSE_FS
+        task->fuse_daemon_eagain=false;
+#endif
+        int rc=state->output->provider_file ? vfs_file_sync(state->output->provider_file,data_only) :
+            vfs_path_sync_after_write(&state->output->path_ref,data_only);
+        if(rc==-EAGAIN && !fuse_daemon_replied_eagain(task)){state->waiting_io=true;return rc;}
         state->waiting_io=false;
         if(rc)result=rc;
 #ifdef CONFIG_SWAP
@@ -321,7 +327,7 @@ static int transfer_output(struct task_transfer_state *state,uint32_t *written)
  * @param task Current execution-owned caller owning both descriptors.
  * @return Bytes, errno, or an internal EAGAIN/BLOCKED retry. Blocking waits
  * retain buffered data and offset snapshots even after partial output;
- * nonblocking stream EAGAIN returns accepted progress when nonzero.
+ * nonblocking stream or FUSE daemon EAGAIN returns accepted progress when nonzero.
  * Filesystem I/O is synchronous
  * for kernel-buffer safety; after a completed chunk, a 2ms fairness boundary
  * returns legal positive progress rather than imposing a fixed copy ceiling.
@@ -332,7 +338,7 @@ static int64_t transfer_run(struct task *task)
     storage_set_io_async_context(false);
     if(state->done)return transfer_complete(task);
     int rc=transfer_prepare(task);
-    if(rc==-EAGAIN)return rc;
+    if(rc==-EAGAIN && !fuse_daemon_replied_eagain(task))return rc;
     if(rc){state->error=rc;state->done=true;return transfer_complete(task);}
     uint64_t started=time_work_counter_us();
     while(state->total<state->count) {
@@ -343,8 +349,10 @@ static int64_t transfer_run(struct task *task)
             bool direct_ext = (state->input->flags & LINUX_O_DIRECT) &&
                 state->input->node.flags == STORAGE_NODE_FLAG_EXT_FAMILY;
             struct storage_read_cursor *cursor = direct_ext ? NULL : &state->input->read_cursor;
-            rc=vfs_path_read_cursor(&state->input->path_ref,state->input_position,state->bytes,length,&read,cursor);
-            if (rc == -EAGAIN && !read) {
+            rc=state->input->provider_file ?
+                vfs_file_read(state->input->provider_file,state->input_position,state->bytes,length,&read) :
+                vfs_path_read_cursor(&state->input->path_ref,state->input_position,state->bytes,length,&read,cursor);
+            if (rc == -EAGAIN && !read && !fuse_daemon_replied_eagain(task)) {
                 state->waiting_io=true;
                 return rc;
             }
@@ -366,7 +374,7 @@ static int64_t transfer_run(struct task *task)
             }
         }
         if(rc==KERNEL_SYSCALL_BLOCKED)return rc;
-        if(rc==-EAGAIN) {
+        if(rc==-EAGAIN && !fuse_daemon_replied_eagain(task)) {
             state->waiting_io=state->output->node.type==RELIEFOS_FS_TYPE_FILE;
             bool nonblocking_stream=!state->waiting_io &&
                 (state->output->flags&RELIEFOS_O_NONBLOCK);

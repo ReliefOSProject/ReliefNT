@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <reliefnt/cgroup.h>
 #include <reliefnt/deferred.h>
+#include <reliefnt/fuse.h>
+#include <reliefnt/lock.h>
 #include <reliefnt/workqueue.h>
 #include <reliefnt/usb.h>
 #include <reliefnt/mount.h>
@@ -76,6 +78,12 @@ static void storage_work(struct kernel_work *work,void *context)
 {
     (void)context;
     bool wrote = storage_writeback_expired(time_ticks());
+#ifdef CONFIG_FUSE_FS
+    uint64_t irq;
+    kernel_execution_lock_irqsave(&irq);
+    wrote |= fuse_writeback_run();
+    kernel_execution_unlock_irqrestore(irq);
+#endif
     (void)kernel_queue_delayed_work(work, wrote ? 1 : RELIEFNT_TICK_HZ);
 }
 static struct kernel_work storage=KERNEL_WORK_INIT(storage_work,NULL);

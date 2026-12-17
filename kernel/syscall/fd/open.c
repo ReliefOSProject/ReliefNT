@@ -113,7 +113,7 @@ static int64_t open_tmpfile_object(struct vfs_namespace *ns,struct task *task,in
  * open side effects. Namespace handles reject write access and truncation
  * before DAC. A writable regular OFD holds a writer charge on its
  * selected attachment until the last reference retires.
- * Preserving set-ID bits on truncate requires initial user namespace CAP_FSETID.
+ * A successful asynchronous creation pins the created inode until OPEN retires.
  */
 int64_t syscall_open_object_resolve(struct vfs_namespace *ns,struct task *task,int32_t dirfd,
                                   uint64_t pathname,uint32_t flags,uint32_t mode,
@@ -151,7 +151,14 @@ int64_t syscall_open_object_resolve(struct vfs_namespace *ns,struct task *task,i
         return KERNEL_SYSCALL_PATH_RETRY;
     }
     bool created=false;
-    if(found.missing) {
+#ifdef CONFIG_FUSE_FS
+    if (task->lookup_scope.created.mount) {
+        vfs_path_put(&found.path);
+        vfs_path_get(&task->lookup_scope.created,&found.path);
+        created=true;
+    }
+#endif
+    if(!created && found.missing) {
         struct reliefos_permissions value;
         if(found.trailing)rc=-RELIEFOS_EISDIR;
         else rc=syscall_creation_mode(task,&found.path,LINUX_S_IFREG,mode,&value);
@@ -159,9 +166,18 @@ int64_t syscall_open_object_resolve(struct vfs_namespace *ns,struct task *task,i
             struct vfs_path file={0};
             rc=vfs_path_create_masked(&found.path,found.last,LINUX_S_IFREG,&value,NULL,0,
                                       *sched_task_umask(task),&file);
-            if(!rc){vfs_path_put(&found.path);found.path=file;created=true;}
+            if(!rc) {
+                vfs_path_put(&found.path);
+                found.path=file;
+                created=true;
+#ifdef CONFIG_FUSE_FS
+                if (task->lookup_scope.armed &&
+                    (vfs_path_node(&file)->flags&STORAGE_NODE_FLAG_FUSE))
+                    vfs_path_get(&file,&task->lookup_scope.created);
+#endif
+            }
         }
-    } else if(exclusive)rc=-RELIEFOS_EEXIST;
+    } else if(!created && exclusive)rc=-RELIEFOS_EEXIST;
     const struct storage_node *node=vfs_path_node(&found.path);
     if(!rc && (flags&LINUX_O_DIRECTORY) && node->type!=RELIEFOS_FS_TYPE_DIR)rc=-RELIEFOS_ENOTDIR;
     if(!rc && !(flags&TASK_FILE_FLAG_PATH) && node->type==RELIEFOS_FS_TYPE_SYMLINK)rc=-LINUX_ELOOP;

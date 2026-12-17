@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "mount_internal.h"
+#include <linux/fs.h>
 #include <linux/mount.h>
 
 /** @brief Determine terminal deletion before a committed unlink or replacement.
@@ -50,28 +51,52 @@ int vfs_path_remove(struct vfs_namespace *ns,const struct vfs_path *path,bool di
     return rc;
 }
 
-int vfs_path_rename(struct vfs_namespace *ns,const struct vfs_path *source,
-                       const struct vfs_path *parent,const char *name)
+/** @copydoc vfs_path_rename2 */
+int vfs_path_rename2(struct vfs_namespace *ns,const struct vfs_path *source,
+                      const struct vfs_path *parent,const char *name,uint32_t flags)
 {
     struct vfs_rename *change=NULL;
-    int rc=vfs_rename_prepare(ns,source,parent,name,&change);if(rc)return rc;
-    if(change->same){vfs_rename_abort(change);return 0;}
+    bool exchange=flags==RENAME_EXCHANGE;
+    int rc=vfs_rename_prepare(ns,source,parent,name,exchange,&change);if(rc)return rc;
+    const struct vfs_backend_ops *ops=source->mount->ops;
+    bool target_exists=vfs_path_valid(&change->target);
+    if(!flags && change->same){vfs_rename_abort(change);return 0;}
     if(vfs_path_mount_flags(source)&MS_RDONLY)rc=-EROFS;
-    else if(!source->mount->ops->rename_node)rc=-EROFS;
+    else if((flags&RENAME_NOREPLACE) && target_exists)rc=-EEXIST;
+    else if(exchange && !ops->rename_exchange)rc=-EINVAL;
+    else if(flags && !exchange && (flags!=RENAME_NOREPLACE || !ops->rename_noreplace))rc=-EINVAL;
+    else if(!flags && !ops->rename_node)rc=-EROFS;
+    if(!rc && exchange && change->same){vfs_rename_abort(change);return 0;}
     struct reliefos_permissions mode;
     if(!rc)rc=vfs_path_permissions(source,&mode,false);
-    if(!rc && vfs_path_valid(&change->target))rc=vfs_path_permissions(&change->target,&mode,false);
-    unsigned terminal=!rc && vfs_path_valid(&change->target) ? vfs_notify_last_link(&change->target) : 0;
+    if(!rc && target_exists)rc=vfs_path_permissions(&change->target,&mode,false);
+    unsigned terminal=!rc && target_exists && !exchange ? vfs_notify_last_link(&change->target) : 0;
     bool committed=false;
-    if(!rc)rc=source->mount->ops->rename_node(source->mount->context,source,parent,name,&change->target,&committed);
+    if(!rc) {
+        void *context=source->mount->context;
+        if(exchange)rc=ops->rename_exchange(context,source,parent,name,&committed);
+        else if(flags)rc=ops->rename_noreplace(context,source,parent,name,&committed);
+        else rc=ops->rename_node(context,source,parent,name,&change->target,&committed);
+    }
     if(committed) {
-        if(vfs_notify_rename)vfs_notify_rename(source,parent,name,&change->target);
+        if(vfs_notify_rename) {
+            if(exchange) {
+                struct vfs_path original={source->mount,source->dentry->parent};
+                vfs_notify_rename(source,parent,name,NULL);
+                vfs_notify_rename(&change->target,&original,source->dentry->name,NULL);
+            } else vfs_notify_rename(source,parent,name,&change->target);
+        }
         if(terminal && vfs_notify_terminal)vfs_notify_terminal(&change->target,terminal==2);
         vfs_rename_commit(change);
         return rc==-EAGAIN ? -EIO : rc;
     }
     vfs_rename_abort(change);return rc ? rc : -EIO;
 }
+
+/** @copydoc vfs_path_rename */
+int vfs_path_rename(struct vfs_namespace *ns,const struct vfs_path *source,
+                       const struct vfs_path *parent,const char *name)
+{ return vfs_path_rename2(ns,source,parent,name,0); }
 
 /** @brief Link a live inode within one writable attachment.
  * @param ns Borrowed execution-owned namespace. @param source Retained inode.

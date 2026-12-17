@@ -78,7 +78,8 @@ int64_t syscall_openat2(uint64_t dirfd, uint64_t pathname,
  * @param flags Lookup flags; fd-only operations require zero.
  * @param times_supplied Caller explicitly supplied the times vector.
  * @return Zero or negative errno. The common scope retains the exact operand
- * across metadata waits, including a directory renamed while the call waits.
+ * across metadata or provider waits. FUSE receives UTIME_NOW without sampling
+ * the clock here so the daemon can enforce its own current-time permissions.
  * No diagnostic name replay or graph/module lock spans provider I/O. Each
  * filesystem applies its native range and granularity to the requested times.
  * CAP_FOWNER is checked in the initial user namespace.
@@ -111,14 +112,15 @@ int64_t syscall_update_path_times(struct task *task, int32_t dirfd, uint64_t pat
     }
     if (!ret) {
         struct linux_timespec now;
-        const struct linux_timespec *atime = &times[0], *mtime = &times[1];
-        if (atime->tv_nsec == LINUX_UTIME_NOW || mtime->tv_nsec == LINUX_UTIME_NOW)
-            (void)time_clock_get(LINUX_CLOCK_REALTIME,&now);
-        if (atime->tv_nsec == LINUX_UTIME_NOW) atime = &now;
-        else if (atime->tv_nsec == LINUX_UTIME_OMIT) atime = NULL;
-        if (mtime->tv_nsec == LINUX_UTIME_NOW) mtime = &now;
-        else if (mtime->tv_nsec == LINUX_UTIME_OMIT) mtime = NULL;
-        ret=vfs_path_utimens(&found.path,atime,mtime);
+        const struct linux_timespec *atime = times[0].tv_nsec == LINUX_UTIME_OMIT ? NULL : &times[0];
+        const struct linux_timespec *mtime = times[1].tv_nsec == LINUX_UTIME_OMIT ? NULL : &times[1];
+        if (!(vfs_path_node(&found.path)->flags & STORAGE_NODE_FLAG_FUSE) &&
+            (times[0].tv_nsec == LINUX_UTIME_NOW || times[1].tv_nsec == LINUX_UTIME_NOW)) {
+            ret = time_clock_get(LINUX_CLOCK_REALTIME,&now);
+            if (times[0].tv_nsec == LINUX_UTIME_NOW) atime = &now;
+            if (times[1].tv_nsec == LINUX_UTIME_NOW) mtime = &now;
+        }
+        if (!ret) ret=vfs_path_utimens(&found.path,atime,mtime);
     }
     vfs_path_put(&found.path);return ret;
 }

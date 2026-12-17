@@ -22,6 +22,8 @@ struct character_file_operations {
                 uint32_t prot,uint64_t flags,struct device_mapping **out);
     int64_t (*readv)(struct task *task,struct task_file *file,const struct iovec *vectors,
                      uint64_t count,bool positional,uint64_t position,uint64_t flags);
+    int64_t (*writev)(struct task *task,struct task_file *file,const struct iovec *vectors,
+                      uint64_t count,bool positional,uint64_t position,uint64_t flags);
 };
 struct character_device_registration {
     uint32_t major,first_minor,count;
@@ -136,4 +138,16 @@ bool character_file_has_readv(const struct character_file *handle);
 int64_t character_file_readv(struct character_file *handle,struct task *task,struct task_file *file,
                              const struct iovec *vectors,uint64_t count,bool positional,
                              uint64_t position,uint64_t flags);
+/** @brief Check whether the provider accepts vectors as one write operation.
+ * @param handle Borrowed admitted handle. @return True if it implements writev. */
+bool character_file_has_writev(const struct character_file *handle);
+/** @brief Deliver an imported vector as one logical write to its admitted OFD.
+ * @param handle Borrowed retained provider. @param task Current caller.
+ * @param file Canonical OFD. @param vectors Imported kernel vector descriptors.
+ * @param count Number of vectors. @param positional Whether to use position.
+ * @param position Explicit offset if positional. @param flags Native RWF flags.
+ * @return Bytes or negative errno; the provider validates actual user pages. */
+int64_t character_file_writev(struct character_file *handle,struct task *task,struct task_file *file,
+                              const struct iovec *vectors,uint64_t count,bool positional,
+                              uint64_t position,uint64_t flags);
 #endif

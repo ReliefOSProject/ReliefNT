@@ -10,6 +10,7 @@ struct address_space;
 struct task;
 /* Prerequisite contention only: no slot transfer was submitted or queued. */
 #define SWAP_STORAGE_CONTENDED (-4100)
+#define SWAP_USER_RANGE_MAX 32768u
 #ifdef CONFIG_SWAP
 /** @brief Evict one proven exclusive private user page.
  * @param as Live root held under the outer execution writer. @param va User page.

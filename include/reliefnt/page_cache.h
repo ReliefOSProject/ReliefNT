@@ -122,6 +122,28 @@ void page_cache_read_overlay(const struct storage_node *node, uint64_t offset,
 void page_cache_write_update(const struct storage_node *node, uint64_t offset,
                              const void *buffer, uint32_t length);
 
+#ifdef CONFIG_FUSE_FS
+struct page_cache_async_page {
+    uint64_t offset, physical;
+    uint32_t length;
+};
+
+/** @brief Pin and select a dirty page for an asynchronous filesystem write.
+ * @param node Stable file identity. @param start First byte of the sync range.
+ * @param end Exclusive range end. @param out Selected page, unchanged on miss.
+ * @return True after selection. The execution writer protects selection,
+ * mapping write protection and snapshot creation from competing faults.
+ */
+bool page_cache_async_begin(const struct storage_node *node, uint64_t start, uint64_t end,
+                            struct page_cache_async_page *out);
+
+/** @brief Finish an asynchronous write and release its page pin.
+ * @param physical The retained selected page. @param success True for a full reply.
+ * A write fault since selection preserves dirtiness for a subsequent pass.
+ */
+void page_cache_async_end(uint64_t physical, bool success);
+#endif
+
 struct page_cache_writeback_ops {
     void (*protect)(uint32_t volume, const struct storage_node *node,
                     uint64_t start, uint64_t end);
@@ -191,6 +213,13 @@ void page_cache_invalidate_node(const struct storage_node *node);
  * Dirty mmap bytes survive. Caller holds storage execution ownership.
  */
 void page_cache_invalidate_data(const struct storage_node *node, uint64_t offset, uint64_t length);
+/** @brief Revalidate a range after a backing provider invalidates its data.
+ * @param node Exact backing inode identity.
+ * @param offset First invalid byte. @param length Number of invalid bytes.
+ * Drop clean mappings that can be reclaimed, retaining dirty pages and
+ * respecting locked user mappings. Caller holds execution ownership.
+ */
+void page_cache_invalidate_mappings(const struct storage_node *node, uint64_t offset, uint64_t length);
 /** @brief Apply the same invalidation to a live volume before a raw write. */
 void page_cache_invalidate_volume(uint32_t volume);
 /**

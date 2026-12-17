@@ -187,7 +187,7 @@ int swap_prepare_user_range(struct task *task, uint64_t address, uint64_t length
                             bool write_access)
 {
     if (!length) return 0;
-    if (length > 32768u) return -EINVAL;
+    if (length > SWAP_USER_RANGE_MAX) return -EINVAL;
     if (!task || task->kind != TASK_KIND_USER || address < RELIEFNT_USER_BASE ||
         address >= RELIEFNT_USER_TOP || length > RELIEFNT_USER_TOP - address)
         return -EFAULT;

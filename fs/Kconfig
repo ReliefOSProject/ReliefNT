@@ -40,6 +40,13 @@ config EXFAT_FS
     tristate "exFAT filesystem and formatter"
     default y
 
+config FUSE_FS
+    bool "Filesystem in Userspace (FUSE)"
+    default y
+    help
+      Provide the Linux /dev/fuse protocol for filesystem daemons such as
+      NTFS-3G. The VFS and character-device entry points are built in.
+
 config EXT_FS_COMMON
     tristate
 

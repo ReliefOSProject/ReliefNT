@@ -130,6 +130,7 @@ int task_open_device_path(struct task *task,const struct vfs_path *path,uint32_t
                node->first_cluster==STORAGE_DEV_KIND_AUDIO ||
                node->first_cluster==STORAGE_DEV_KIND_DRM_CARD0 ||
                node->first_cluster==STORAGE_DEV_KIND_DRM_RENDERD128 ||
+               node->first_cluster==STORAGE_DEV_KIND_FUSE ||
                node->first_cluster==STORAGE_DEV_KIND_USB_PRINTER)) {
         /* Use the same devfs/native dev_t encoding exported by stat(2), not
          * the generated provider's undecorated generic inode attributes. */

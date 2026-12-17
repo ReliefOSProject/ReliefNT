@@ -1,4 +1,5 @@
 #include "memory_internal.h"
+#include <reliefnt/fuse.h>
 #include <reliefnt/futex.h>
 #include <reliefnt/heap.h>
 #include <reliefnt/memory_pressure.h>
@@ -183,7 +184,13 @@ int64_t syscall_mm_msync(uint64_t addr, uint64_t len, uint64_t flags)
         if ((flags & LINUX_MS_SYNC) && (vma->flags & TASK_VMA_FLAG_SHARED_FILE) &&
             (vma->flags & TASK_VMA_FLAG_SHARED)) {
             uint64_t first = vma->file_offset + (page - vma->start);
-            int rc = storage_sync_file(&vma->file_node, first, first + (next - page));
+            int rc;
+#ifdef CONFIG_FUSE_FS
+            if (vma->file_node.flags&STORAGE_NODE_FLAG_FUSE)
+                rc=fuse_mmap_sync(task_file_description(vma->mapping_file),first,first+(next-page));
+            else
+#endif
+                rc=storage_sync_file(&vma->file_node,first,first+(next-page));
             if (rc) return rc;
         }
         page = next;

@@ -6,7 +6,7 @@
  * @param flags Sanitized open status flags; caller bypasses this for O_PATH.
  * @param out Required owned output, NULL for ordinary stateless providers.
  * @return Zero or negative errno; failure leaves no state/path/provider pin.
- * The private capture callback must not block. A successful handle owns its
+ * The private capture callback can request a retry. A successful handle owns its
  * provider path until close, independently of the caller's path reference.
  * Execution ownership required; no graph/module lock spans callbacks.
  */
@@ -48,6 +48,24 @@ int vfs_file_read(struct vfs_open_file *file,uint64_t offset,void *buffer,uint32
         offset,buffer ? buffer : &empty,capacity,read,vfs_path_mount_flags(path));
     if(*read>capacity){*read=0;return -EIO;}
     return rc;
+}
+
+/** @copydoc vfs_file_readdir */
+int vfs_file_readdir(struct vfs_open_file *file,uint64_t *cursor,char *name,struct linux_stat_abi *out)
+{
+    if (!file || !file->path.mount->ops->file_readdir) return -EOPNOTSUPP;
+    const struct vfs_path *path=&file->path;
+    return path->mount->ops->file_readdir(path->mount->context,&path->dentry->node,file->state,
+                                        cursor,name,out);
+}
+
+/** @copydoc vfs_file_sync */
+int vfs_file_sync(struct vfs_open_file *file,bool data_only)
+{
+    if (!file) return -EINVAL;
+    const struct vfs_path *path=&file->path;
+    if (!path->mount->ops->file_sync) return vfs_path_sync(path,false,data_only);
+    return path->mount->ops->file_sync(path->mount->context,&path->dentry->node,file->state,data_only);
 }
 
 /** @brief Query a retained provider's optional OFD readiness.
