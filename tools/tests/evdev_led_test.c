@@ -20,6 +20,12 @@ void kernel_spin_unlock_irqrestore(struct kernel_spinlock *lock, uint64_t flags)
 { (void)lock; (void)flags; }
 /* This fixture covers LED/ioctl state, not poll waiter wakeups. */
 void kernel_poll_readiness_notify(void) {}
+uint32_t kernel_wait_queue_wake_one_interruptible(struct kernel_wait_queue *queue)
+{
+    (void)queue;
+    assert(!"unexpected epoll notification in evdev LED test");
+    return 0;
+}
 
 int main(void)
 {

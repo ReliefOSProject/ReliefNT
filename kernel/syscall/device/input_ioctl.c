@@ -26,10 +26,10 @@ static void evdev_copy_text(char *dst, uint32_t capacity, const char *src);
  * @param task Current task; may be null.
  * @return Fixed VT number, or zero for an unbound raw evdev client.
  *
- * Xorg opens its input devices before it switches the VT to KD_GRAPHICS.  The
- * active-graphics bit is therefore not a reliable open-time hint.  Its
- * inherited tty endpoint is stable across that transition, so prefer the
- * controlling tty and then any explicit VT endpoint in the descriptor table.
+ * A directly started Xorg can inherit its console on standard input without
+ * owning the controlling terminal. Brokers such as logind hold management
+ * descriptors for multiple VTs; those descriptors do not identify the input
+ * recipient. Leave their evdev descriptions unfiltered for session hand-off.
  */
 uint32_t task_evdev_vt_hint(const struct task *task)
 {
@@ -40,7 +40,7 @@ uint32_t task_evdev_vt_hint(const struct task *task)
     fds = sched_task_fds(task);
     for (uint32_t i = 0; i < fds->pty_fd_count; ++i) {
         const struct task_pty_fd *entry = &fds->pty_fds[i];
-        if (entry->used && entry->endpoint == TASK_PTY_ENDPOINT_SLAVE &&
+        if (entry->used && entry->fd == 0 && entry->endpoint == TASK_PTY_ENDPOINT_SLAVE &&
             pty_vt_number(entry->pty_id))
             return entry->pty_id;
     }
@@ -48,17 +48,14 @@ uint32_t task_evdev_vt_hint(const struct task *task)
 }
 
 /**
- * @brief Bind an evdev descriptor to a VT once its owner opens that VT.
+ * @brief Bind an evdev description once its reader has a controlling or launch VT.
  * @param task Current task; may be null for an invalid syscall context.
  * @param file Evdev open-file description to update.
  * @return Nothing; an already-bound or otherwise unresolvable descriptor is unchanged.
  *
- * Xorg can open /dev/input/event* before xf86OpenConsole creates its explicit
- * /dev/ttyN endpoint.  The open-time hint is then zero and would leave the
- * descriptor on the raw stream forever.  Retry the same stable descriptor
- * lookup at the first read/poll after the tty endpoint exists.  Keep the
- * existing cursor so VT hand-off snapshots that were queued in between are
- * still delivered to the newly bound consumer.
+ * Direct graphical sessions may open evdev before attaching their launch
+ * terminal. Retry the lookup at read/poll time and preserve any hand-off
+ * snapshots queued before the terminal was attached.
  */
 void task_evdev_bind_vt(struct task *task, struct task_file *file)
 {
@@ -104,15 +101,23 @@ int task_vt_query_ioctl(uint64_t request, uint64_t user_arg)
     return 0;
 }
 
-int task_evdev_ioctl(struct task_file *file, uint64_t request,
-                            uint64_t user_arg)
+/**
+ * @brief Dispatch input ioctls on the canonical open file description.
+ * @param file Borrowed evdev description under the execution transaction.
+ * @param request Linux ioctl request or the ReliefOS VT filter control.
+ * @param user_arg Scalar or user address as selected by the request.
+ * @return Ioctl result, negative errno or the swap retry sentinel.
+ */
+int task_evdev_ioctl(struct task_file *file, uint64_t request, uint64_t user_arg)
 {
     uint32_t device_kind;
     uint32_t size;
     if (!task_device_is_evdev(file)) {
         return -RELIEFOS_ENOTTY;
     }
+    if (file->input_revoked) return -RELIEFOS_ENODEV;
     device_kind = file->node.first_cluster;
+    const struct input_evdev_identity *identity = input_evdev_identity(device_kind);
     if (request == RELIEFOS_EVIOCSVT) {
         uint32_t number;
         int rc = input_ioctl_prepare(user_arg, sizeof(number), false);
@@ -132,19 +137,11 @@ int task_evdev_ioctl(struct task_file *file, uint64_t request,
         *(int *)(uintptr_t)user_arg = 0x00010001;
         return 0;
     }
-    bool absolute = device_kind == STORAGE_DEV_KIND_MOUSE_ABSOLUTE;
     if (request == EVIOCGID) {
-        struct input_id id = {
-            .bustype = BUS_I8042,
-            .vendor = 0x0001,
-            .product = device_kind == STORAGE_DEV_KIND_KEYBOARD ? 0x0001 :
-                       absolute ? 0x0003 : 0x0002,
-            .version = 0x0100,
-        };
-        int rc = input_ioctl_prepare(user_arg, sizeof(id), true);
+        int rc = input_ioctl_prepare(user_arg, sizeof(identity->id), true);
         if (rc) return rc;
-        if (!user_range_writable(user_arg, sizeof(id))) return -RELIEFOS_EFAULT;
-        *(struct input_id *)(uintptr_t)user_arg = id;
+        if (!user_range_writable(user_arg, sizeof(identity->id))) return -RELIEFOS_EFAULT;
+        *(struct input_id *)(uintptr_t)user_arg = identity->id;
         return 0;
     }
     if (request == EVIOCGRAB) {
@@ -154,6 +151,17 @@ int task_evdev_ioctl(struct task_file *file, uint64_t request,
                                  sched_current_pid());
         if (token < 0) return (int)token;
         file->aux2 = (uint64_t)token;
+        return 0;
+    }
+    if (request == EVIOCREVOKE) {
+        if (user_arg) return -RELIEFOS_EINVAL;
+        file->input_revoked_readable = input_evdev_available_vt(
+            device_kind, file->aux, file->aux2, file->input_vt);
+        file->input_revoked = true;
+        input_evdev_release(device_kind, file->aux2);
+        file->aux2 = 0;
+        kernel_poll_readiness_notify_source(KERNEL_POLL_SOURCE_FALLBACK_FILE,
+                                            (uintptr_t)file, POLLHUP | POLLERR);
         return 0;
     }
     if (_IOC_TYPE(request) != 'E') {
@@ -209,7 +217,7 @@ int task_evdev_ioctl(struct task_file *file, uint64_t request,
     }
     if (nr >= 0x40 && nr <= 0x40 + ABS_MAX && _IOC_DIR(request) == _IOC_READ) {
         struct input_absinfo info;
-        if (!absolute) return -RELIEFOS_EINVAL;
+        if (device_kind != STORAGE_DEV_KIND_MOUSE_ABSOLUTE) return -RELIEFOS_EINVAL;
         int rc = input_evdev_absinfo(nr - 0x40, &info);
         if (rc) return rc;
         uint32_t count = size < sizeof(info) ? size : sizeof(info);
@@ -232,13 +240,9 @@ int task_evdev_ioctl(struct task_file *file, uint64_t request,
         _IOC_NR(request) == 0x08) {
         const char *value;
         if (_IOC_NR(request) == 0x06) {
-            value = device_kind == STORAGE_DEV_KIND_KEYBOARD
-                        ? "ReliefNT PS/2 Keyboard" :
-                          absolute ? "VMware absolute pointer" : "ReliefNT relative mouse";
+            value = identity->name;
         } else if (_IOC_NR(request) == 0x07) {
-            value = device_kind == STORAGE_DEV_KIND_KEYBOARD
-                        ? "platform/i8042/serio0" :
-                          absolute ? "platform/i8042/serio1/input1" : "platform/i8042/serio1";
+            value = identity->phys;
         } else {
             /* EVIOCGUNIQ: the virtual devices carry no unique serial. */
             value = "";

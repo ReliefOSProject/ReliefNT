@@ -1083,25 +1083,17 @@ static inline bool task_device_is_evdev(const struct task_file *file)
  * @param task Current task; may be null.
  * @return Fixed VT number, or zero for an unbound raw evdev client.
  *
- * Xorg opens its input devices before it switches the VT to KD_GRAPHICS.  The
- * active-graphics bit is therefore not a reliable open-time hint.  Its
- * inherited tty endpoint is stable across that transition, so prefer the
- * controlling tty and then any explicit VT endpoint in the descriptor table.
+ * Prefer the controlling terminal, then the launch VT on standard input.
+ * A broker's other VT descriptors are unrelated to the input recipient.
  */
 uint32_t task_evdev_vt_hint(const struct task *task);
 
 /**
- * @brief Bind an evdev descriptor to a VT once its owner opens that VT.
+ * @brief Bind an evdev description once its reader has a controlling or launch VT.
  * @param task Current task; may be null for an invalid syscall context.
  * @param file Evdev open-file description to update.
- * @return Nothing; an already-bound or otherwise unresolvable descriptor is unchanged.
- *
- * Xorg can open /dev/input/event* before xf86OpenConsole creates its explicit
- * /dev/ttyN endpoint.  The open-time hint is then zero and would leave the
- * descriptor on the raw stream forever.  Retry the same stable descriptor
- * lookup at the first read/poll after the tty endpoint exists.  Keep the
- * existing cursor so VT hand-off snapshots that were queued in between are
- * still delivered to the newly bound consumer.
+ * Preserve the cursor for queued hand-off events. An explicit binding is
+ * never changed.
  */
 void task_evdev_bind_vt(struct task *task, struct task_file *file);
 

@@ -170,6 +170,8 @@ struct task_file {
     uint32_t drm_prime_gid;
     uint32_t input_vt; /* evdev graphical-VT filter, zero for the raw stream. */
     uint8_t input_vt_manual; /* EVIOCSVT explicitly selected the filter mode. */
+    bool input_revoked; /* EVIOCREVOKE applies to the canonical OFD. */
+    bool input_revoked_readable; /* Input queued at the time of revocation. */
     struct storage_read_cursor read_cursor;
     char path[SCHED_TASK_FILE_PATH_LEN];
 };

@@ -5,6 +5,7 @@
 #include <reliefnt/permissions.h>
 #include <reliefnt/storage.h>
 #include <reliefnt/net_namespace.h>
+#include <reliefnt/text_stream.h>
 
 enum attribute {
     A_DIR,
@@ -42,6 +43,7 @@ enum attribute {
     A_DRM_UEVENT,
     A_DRM_RENDER_DEV,
     A_DRM_RENDER_UEVENT,
+    A_INPUT,
     A_MODULE_TEXT,
     A_MODULE_NUMBER,
     A_MODULE_PARAMETER,
@@ -138,6 +140,22 @@ int sysfs_readlink_instance(void *instance,const char *path,char *buffer,uint32_
  * @param context Consumer data. @return Visitor result under execution ownership.
  */
 int sysfs_network_walk(struct net_namespace *ns,sys_visit visit,void *context);
+/** @brief Identify the input inventory's intrinsic mount-relative keys.
+ * @param path Provider key beginning with /sys.
+ * @return True for input class, virtual input and evdev device-number paths.
+ */
+bool sysfs_input_key(const char *path);
+/** @brief Visit the normalized input devices and their event interfaces.
+ * @param visit Synchronous node consumer; path and target are borrowed.
+ * @param context Visitor data.
+ * @return First nonzero visitor result, or zero after enumeration.
+ */
+int sysfs_input_walk(sys_visit visit, void *context);
+/** @brief Stream a Linux input attribute derived from the evdev endpoint.
+ * @param node Resolved input file with a stable endpoint kind and attribute.
+ * @param stream Caller-owned byte range.
+ */
+void sysfs_input_value(const struct sys_node *node, struct text_stream *stream);
 /** @brief Identify intrinsic paths belonging to network class/device inventory.
  * @param path Borrowed intrinsic path. @return True for a network key.
  */

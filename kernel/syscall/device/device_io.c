@@ -49,14 +49,44 @@ static int device_read_kmsg(struct task *task, struct task_file *file, char *buf
 }
 
 /**
+ * @brief Read evdev records, waiting interruptibly on blocking descriptions.
+ * @param task Current task. @param file Canonical evdev description.
+ * @param buffer Validated writable bytes. @param length Buffer capacity.
+ * @return Bytes read, negative errno or the dispatcher blocking sentinel.
+ */
+static int device_read_evdev(struct task *task, struct task_file *file,
+                             void *buffer, uint32_t length)
+{
+    if (file->input_revoked) return -RELIEFOS_ENODEV;
+    task_evdev_bind_vt(task, file);
+    uint32_t kind = file->node.first_cluster;
+    if (file->flags & RELIEFOS_O_NONBLOCK) {
+        int rc = input_evdev_read_vt(kind, &file->aux, buffer, length,
+                                    file->aux2, file->input_vt);
+        return rc ? rc : -RELIEFOS_EAGAIN;
+    }
+    kernel_poll_wait_remove(task);
+    for (;;) {
+        uint64_t generation = kernel_poll_readiness_generation();
+        int rc = input_evdev_read_vt(kind, &file->aux, buffer, length,
+                                    file->aux2, file->input_vt);
+        if (rc) return rc;
+        if (sched_task_pending(task) & ~task->blocked_signals) return -RELIEFOS_EINTR;
+        int parked = kernel_poll_wait_current(generation, 0);
+        if (parked > 0) return KERNEL_SYSCALL_BLOCKED;
+        if (parked < 0) return -RELIEFOS_EAGAIN;
+    }
+}
+
+/**
  * @brief Read an opened device; block descriptors use Linux open-time DAC checks.
  * @param task Current task, required for device context.
  * @param file Opened readable device descriptor.
  * @param buffer Validated writable destination of length bytes.
  * @param length Maximum byte count to read.
  * @return Bytes read, negative errno, or KERNEL_SYSCALL_BLOCKED for terminal
- * job control and interruptible log waits. An empty nonblocking console or
- * kmsg reader returns negative EAGAIN.
+ * job control and interruptible kernel-log or input waits. An empty
+ * nonblocking console, kmsg or input reader returns negative EAGAIN.
  */
 int task_device_read(struct task *task, struct task_file *file,
                             void *buffer, uint32_t length)
@@ -103,15 +133,8 @@ int task_device_read(struct task *task, struct task_file *file,
     if (task_device_is(file, STORAGE_DEV_KIND_TTY)) {
         return (int)pty_read_input(task->pty_id, (char *)buffer, length);
     }
-    if (task_device_is_evdev(file)) {
-        task_evdev_bind_vt(task, file);
-        int ret = input_evdev_read_vt(file->node.first_cluster, &file->aux,
-                                      buffer, length, file->aux2, file->input_vt);
-        if (ret == 0 && (file->flags & RELIEFOS_O_NONBLOCK)) {
-            return -RELIEFOS_EAGAIN;
-        }
-        return ret;
-    }
+    if (task_device_is_evdev(file))
+        return device_read_evdev(task, file, buffer, length);
     /* The first OSS implementation is playback-only. */
     if(file->character_file)return (int)character_file_read(file->character_file,task,file,buffer,length);
     return -RELIEFOS_EBADF;
@@ -169,6 +192,7 @@ int task_device_write(struct task *task, struct task_file *file,
         return (int)pty_write_output(task->pty_id, (const char *)buffer, length);
     }
     if (task_device_is_evdev(file)) {
+        if (file->input_revoked) return -RELIEFOS_ENODEV;
         return input_evdev_write(file->node.first_cluster, buffer, length);
     }
     if (task_device_is(file, STORAGE_DEV_KIND_CONSOLE)) {
