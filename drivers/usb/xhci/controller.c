@@ -110,6 +110,13 @@ static int controller_stop(void *context)
 {
     struct xhci_controller *controller=context;
     if (!controller->owned) {controller->stop.stopped=true;return 0;}
+    if (!controller->stop.stopped) {
+        __atomic_store_n(&controller->stop.failed,true,__ATOMIC_RELEASE);
+        /* Firmware may leave hardware initialization in progress. USBCMD
+         * writes require CNR to clear, including on a failed probe's cleanup. */
+        int rc=xhci_wait(controller,controller->operational+XHCI_STATUS,XHCI_CNR,0,1000);
+        if (rc)return rc;
+    }
     static const struct xhci_stop_ops operations={stop_unregister,stop_request,stop_wait,stop_master};
     return xhci_quiesce(&controller->stop,&operations,controller);
 }

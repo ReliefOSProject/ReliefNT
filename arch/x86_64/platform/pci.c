@@ -131,6 +131,16 @@ void pci_config_write16(uint8_t bus,uint8_t slot,uint8_t function,uint8_t offset
     kernel_spin_unlock_irqrestore(&pci_config_lock,flags);
 }
 
+void pci_config_write8(uint8_t bus, uint8_t slot, uint8_t function,
+                       uint8_t offset, uint8_t value)
+{
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&pci_config_lock, &flags);
+    x86_64_outl(pci_make_addr(bus, slot, function, offset), PCI_CONFIG_ADDR);
+    x86_64_outb(value, PCI_CONFIG_DATA + (offset & 3u));
+    kernel_spin_unlock_irqrestore(&pci_config_lock, flags);
+}
+
 /**
  * @brief Probe one PCI function and optionally copy its scalar identification fields.
  * @param bus PCI bus number.

@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+config ACPI_LAPTOP_POWER
+	bool "ACPI laptop battery and AC adapter"
+	default y
+	help
+	  Execute platform AML, support ACPI embedded controllers and expose
+	  control method batteries and mains adapters in sysfs.

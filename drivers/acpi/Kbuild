@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: Apache-2.0
+ccflags-y += -I$(src)/uacpi/include
+obj-y := osl.o ec.o power_supply.o uacpi/

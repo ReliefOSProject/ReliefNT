@@ -47,6 +47,7 @@ enum attribute {
     A_MODULE_TEXT,
     A_MODULE_NUMBER,
     A_MODULE_PARAMETER,
+    A_POWER_SUPPLY,
     A_ERROR
 };
 struct sys_node {
@@ -58,6 +59,12 @@ struct sys_node {
     uint64_t value;
 };
 typedef int (*sys_visit)(const struct sys_node *, void *);
+
+#ifdef CONFIG_ACPI_LAPTOP_POWER
+struct text_stream;
+int sysfs_power_supplies(sys_visit visit, void *context);
+void sysfs_power_supply_value(const struct sys_node *node, struct text_stream *stream);
+#endif
 
 struct sysfs_instance {
     struct net_namespace *net_ns;

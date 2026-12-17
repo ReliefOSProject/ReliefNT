@@ -214,6 +214,22 @@ class USBXHCI(unittest.TestCase):
             self.assertEqual(run.returncode, 0, run.stdout)
             self.assertIn("USB xHCI owned DMA starts with BME and dequeue before ERSTBA", run.stdout)
 
+    def test_controller_waits_until_ready_before_stopping(self):
+        with tempfile.TemporaryDirectory(prefix="reliefnt-xhci-ready-") as directory:
+            binary = Path(directory) / "ready"
+            sources = ["tools/tests/usb_xhci_ready_test.c", "drivers/usb/xhci/lifecycle.c"]
+            command = [os.environ.get("CC", "clang"), "-std=gnu11", "-O1", "-g",
+                       "-Wall", "-Wextra", "-Werror", "-fno-pie", "-no-pie",
+                       "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
+                       "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                       "-Iinclude", "-Iinclude/uapi", *sources, "-o", str(binary)]
+            build = subprocess.run(command, cwd=ROOT, text=True, capture_output=True)
+            self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+            run = subprocess.run([str(binary)], cwd=ROOT, text=True,
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
+            self.assertEqual(run.returncode, 0, run.stdout)
+            self.assertIn("USB xHCI waits for CNR before operational register writes", run.stdout)
+
     def test_firmware_capabilities_do_not_alias_live_registers(self):
         with tempfile.TemporaryDirectory(prefix="reliefnt-xhci-firmware-overlap-") as directory:
             binary = Path(directory) / "firmware-overlap"
