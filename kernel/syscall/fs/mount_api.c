@@ -440,6 +440,7 @@ int64_t syscall_new_mount_control(struct vfs_namespace *ns, struct task *task, u
     if (number == __NR_fsopen) return mount_api_open(task, a0, (uint32_t)a1);
     if (number == __NR_fsconfig) return mount_api_config(ns, task, (int32_t)a0, (uint32_t)a1, a2, a3, (int32_t)a4);
     if (number == __NR_fsmount) return mount_api_mount(task, (int32_t)a0, (uint32_t)a1, (uint32_t)a2);
+    if (number == __NR_move_mount && task && task->landlock_domain) return -RELIEFOS_EPERM;
     if (number == __NR_move_mount) return mount_api_move(ns, task, (int32_t)a0, a1, (int32_t)a2, a3, (uint32_t)a4);
     return -RELIEFOS_ENOSYS;
 }

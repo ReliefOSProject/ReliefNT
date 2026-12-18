@@ -34,7 +34,14 @@ static int process_vm_syscalls(void)
     PVM_CHECK(syscall(SYS_process_vm_readv, -1, local, 2, remote, 2, 0) == -1 && errno == ESRCH);
     PVM_CHECK(syscall(SYS_process_vm_readv, pid, local, 1025, remote, 2, 0) == -1 && errno == EINVAL);
     PVM_CHECK(syscall(SYS_process_vm_readv, pid, local, 2, remote, 1ULL << 32, 0) == -1 && errno == EINVAL);
-    PVM_CHECK(syscall(SYS_process_vm_readv, pid, local, (1ULL << 32) | 2, remote, 2, 0) == 16);
+    /* Linux widened import_iovec's count after v6.12. Accept both native
+     * Linux versions here, while the production fixture requires EINVAL. */
+    long wide_count = syscall(SYS_process_vm_readv, pid, local, (1ULL << 32) | 2, remote, 2, 0);
+#ifdef PROCESS_VM_EMBEDDED
+    PVM_CHECK(wide_count == -1 && errno == EINVAL);
+#else
+    PVM_CHECK(wide_count == 16 || (wide_count == -1 && errno == EINVAL));
+#endif
     PVM_CHECK(syscall(SYS_process_vm_readv, (1ULL << 32) | (uint32_t)pid, local, 2, remote, 2, 0) == 16);
     remote[0].iov_len = SIZE_MAX;
     PVM_CHECK(syscall(SYS_process_vm_readv, pid, local, 2, remote, 2, 0) == -1 && errno == EINVAL);

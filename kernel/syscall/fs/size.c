@@ -53,11 +53,13 @@ int64_t syscall_truncate_object(struct vfs_namespace *ns,struct task *task,uint6
         file=task_file_for_io(task,(int32_t)operand);
         if(!file || (file->flags&TASK_FILE_FLAG_PATH) || !file_can_write(file))return -RELIEFOS_EBADF;
         if(file->node.type!=RELIEFOS_FS_TYPE_FILE)return -RELIEFOS_EINVAL;
+        if(file->landlock_denied & LANDLOCK_ACCESS_FS_TRUNCATE)return -RELIEFOS_EACCES;
         if(!vfs_path_node(&file->path_ref))return -RELIEFOS_EINVAL;
         vfs_path_get(&file->path_ref,&found.path);rc=0;
     } else if(number==LINUX_SYS_TRUNCATE) {
         rc=resolve_user_object_at_flags(ns,task,LINUX_AT_FDCWD,operand,false,false,VFS_LOOKUP_FOLLOW,&found);
         if(!rc)rc=fs_permissions_check_path(task,&found.path,FS_ACCESS_WRITE,false);
+        if(!rc)rc=landlock_check_access(task,&found.path,LANDLOCK_ACCESS_FS_TRUNCATE);
     } else return -RELIEFOS_ENOSYS;
     if(!rc)rc=truncate_inode_path(task,&found.path,length);
     if(!rc && file) {

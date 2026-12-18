@@ -1,4 +1,5 @@
 #include <reliefnt/sound_service.h>
+#include <reliefnt/landlock.h>
 /* Generated procfs with a narrowly scoped optional diagnostic control. */
 #include <reliefnt/mm.h>
 #include <reliefnt/memory_pressure.h>
@@ -849,6 +850,7 @@ static int proc_mm_strings(struct task *task, struct text_stream *s, bool enviro
  * @param caller Execution-owned reader. @param target Stable target task.
  * @return True for the same thread group, target-scoped PTRACE authority, or
  * matching filesystem IDs and same-namespace commoncap subset authorization.
+ * Foreign thread groups must also be descendants of the reader's Landlock domain.
  */
 bool proc_stat_mm_visible(struct task *caller, struct task *target)
 {
@@ -856,6 +858,8 @@ bool proc_stat_mm_visible(struct task *caller, struct task *target)
         return false;
     if (sched_task_tgid(caller) == sched_task_tgid(target))
         return true;
+    if (!landlock_ptrace_allowed(caller, target))
+        return false;
     bool privileged = task_ns_capable(caller, target->user_ns, CAP_SYS_PTRACE);
     if (!privileged && (caller->fsuid != target->uid || caller->fsuid != target->euid ||
                         caller->fsuid != target->suid || caller->fsgid != target->gid ||

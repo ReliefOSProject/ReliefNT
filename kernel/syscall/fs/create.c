@@ -18,6 +18,7 @@ int syscall_creation_mode(struct task *task,const struct vfs_path *parent,uint32
 {
     if(!task || !out)return -RELIEFOS_EINVAL;
     int rc=fs_permissions_check_path(task,parent,FS_ACCESS_WRITE|FS_ACCESS_EXEC,false);
+    if (!rc) rc = landlock_check_access(task, parent, landlock_make_access(type));
     struct reliefos_permissions inherited;
     if(!rc)rc=vfs_path_permissions(parent,&inherited,false);
     if(rc)return rc;
@@ -74,7 +75,9 @@ static int64_t syscall_create_member(struct vfs_namespace *ns,struct task *task,
     vfs_path_put(&existing);
     if(!rc && parent.trailing && type!=LINUX_S_IFDIR)rc=-RELIEFOS_ENOENT;
     struct reliefos_permissions value;
-    if(!rc)rc=syscall_creation_mode(task,&parent.path,type,mode,&value);
+    /* Linux whiteouts use regular-file creation authorization. */
+    uint32_t access_type = type == LINUX_S_IFCHR && !device ? LINUX_S_IFREG : type;
+    if(!rc)rc=syscall_creation_mode(task,&parent.path,access_type,mode,&value);
     if(!rc && special && !(type==LINUX_S_IFCHR && !device) &&
        !(task_initial_capabilities(task)&(1ULL<<CAP_MKNOD)))rc=-RELIEFOS_EPERM;
     if(!rc)rc=vfs_path_create_masked(&parent.path,parent.last,type,&value,target,device,

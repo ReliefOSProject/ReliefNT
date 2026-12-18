@@ -34,6 +34,7 @@ struct cgroup;
 struct vfs_exec_source;
 struct task_transfer_state;
 struct seccomp_filter;
+struct landlock_domain;
 struct core_dump;
 
 #define SCHED_TASK_NAME_LEN 32u
@@ -131,6 +132,8 @@ struct task_file {
     uint32_t flock_type;
     uint64_t record_lock_owner; /* Stable OFD lock serial, preserved on promotion. */
     uint32_t kind;
+    /* Captured OFD rights survive dup/fork and SCM_RIGHTS transfer. */
+    uint64_t landlock_denied;
     uint32_t io_owner;
     /* Epoll watches borrow this stable OFD identity and detach before final free. */
     struct task_epoll_watch *epoll_watches;
@@ -185,6 +188,7 @@ struct task_file {
 #define TASK_FILE_KIND_DRM_SYNC 6u /* aux: OFD-owned Linux sync_file. */
 #define TASK_FILE_KIND_PIDFD 7u   /* aux: owned task_identity, aux2: identity inode. */
 #define TASK_FILE_KIND_FS_CONTEXT 8u /* aux: OFD-owned filesystem configuration. */
+#define TASK_FILE_KIND_LANDLOCK 9u /* aux: OFD-owned mutable Landlock ruleset. */
 
 static inline struct task_file *task_file_description(struct task_file *file)
 {
@@ -585,6 +589,7 @@ struct task {
     bool sched_reset_on_fork;
     uint64_t start_uptime_ms;
     bool no_new_privs;
+    struct landlock_domain *landlock_domain; /* Owned immutable per-thread domain. */
     bool nproc_exceeded;
     /* Copied by fork/clone and retained by exec; only uname.sysname changes. */
     bool uname_linux;

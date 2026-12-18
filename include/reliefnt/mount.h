@@ -245,6 +245,14 @@ struct vfs_backend_ops {
                         char *name,size_t capacity,uint64_t mount_flags);
 };
 struct vfs_path { struct vfs_mount *mount;struct vfs_dentry *dentry; };
+/** @brief Borrow the next visible inode ancestor, including mountpoint edges.
+ * @param path Retained live path stabilizing its ancestry under execution ownership.
+ * @param parent Required borrowed output, valid while the graph and path stay pinned.
+ * @return True for one parent edge, false at a detached or namespace root.
+ * No lookup boundary, names, allocation, I/O or reference changes are involved.
+ * A bind root follows its visible mountpoint, excluding hidden backing parents.
+ */
+bool vfs_path_next_ancestor(const struct vfs_path *path, struct vfs_path *parent);
 /** @brief Compare the actual pinned inode identity, including hardlink aliases.
  * @param left Borrowed retained path, nullable/empty means no identity.
  * @param right Borrowed retained path, nullable/empty means no identity.

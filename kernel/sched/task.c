@@ -1,4 +1,5 @@
 #include "internal.h"
+#include <reliefnt/landlock.h>
 #include <reliefnt/cgroup.h>
 #include <reliefnt/coredump.h>
 #ifdef CONFIG_SWAP
@@ -657,6 +658,7 @@ int64_t sched_create_user_task(const char *name, uint64_t entry, uint64_t stack_
 #ifdef CONFIG_SECCOMP_FILTER
             seccomp_inherit(task, parent);
 #endif
+            landlock_inherit(task, parent);
             task_inherit_sched(task, parent);
             task->limits = *sched_task_limits(parent);
             task->limits.references = 1;
@@ -1109,6 +1111,7 @@ void sched_release_task_resources(struct task *task)
 #ifdef CONFIG_SECCOMP_FILTER
     seccomp_release(task);
 #endif
+    landlock_release(task);
     if (!thread_group_pending(sched_task_tgid(task), task))
         pty_process_session_exit(sched_task_tgid(task));
     bool last_files = !task->shared_files ||

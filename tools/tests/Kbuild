@@ -26,4 +26,9 @@ boot_root_runtime_test-objs := boot_root_runtime_test.o boot_root_parser.o boot_
 $(foreach item,boot_root_runtime_test boot_root_parser boot_root_devlinks,$(eval HOSTCFLAGS_$(item).o := -std=gnu11 -O2 -g -Wall -Wextra -Werror -I$(srctree)/include -I$(srctree)/include/uapi))
 
 # Native developer modules are enabled only by the opt-in parent tools traversal.
+hostprogs += landlock_probe
+landlock_probe-objs := landlock_probe.o
+HOSTCFLAGS_landlock_probe.o := -std=gnu11 -O2 -g -Wall -Wextra -Werror -pthread
+HOSTLDLIBS_landlock_probe := -static -no-pie -pthread
+
 obj-$(CONFIG_MODULE_TESTS) += kmodules/

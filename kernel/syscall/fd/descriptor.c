@@ -17,6 +17,11 @@ extern void fsnotify_put(struct fsnotify_instance *) __attribute__((weak));
 /* Standalone descriptor fixtures may omit the filesystem context implementation. */
 extern void syscall_fs_context_release(void *) __attribute__((weak));
 
+struct landlock_ruleset;
+/** @brief Release the canonical ruleset if this fixture includes Landlock.
+ * @param ruleset Owned mutable ruleset whose descriptor is retiring. */
+extern void landlock_ruleset_free(struct landlock_ruleset *ruleset) __attribute__((weak));
+
 static uint64_t proc_files;
 
 /** @brief Snapshot allocated OFDs, including queued and mapping-only references.
@@ -112,6 +117,8 @@ int clear_task_file_result(struct task_file *file)
         fsnotify_put((struct fsnotify_instance *)(uintptr_t)file->aux);
     if (file->kind == TASK_FILE_KIND_PIDFD)
         sched_task_pidfd_put((struct task_identity *)(uintptr_t)file->aux);
+    if (file->kind == TASK_FILE_KIND_LANDLOCK && file->aux && landlock_ruleset_free)
+        landlock_ruleset_free((struct landlock_ruleset *)(uintptr_t)file->aux);
     if (file->kind == TASK_FILE_KIND_FS_CONTEXT && file->aux && syscall_fs_context_release)
         syscall_fs_context_release((void *)(uintptr_t)file->aux);
     if (task_device_is_evdev(file) && file->aux2 != 0) {
@@ -122,6 +129,7 @@ int clear_task_file_result(struct task_file *file)
     vfs_path_put(&file->path_ref);
     file->used = 0;
     file->kind = 0;
+    file->landlock_denied = 0;
     file->node.type = 0;
     file->node.flags = 0;
     file->node.first_cluster = 0;
