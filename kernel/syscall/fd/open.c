@@ -119,6 +119,8 @@ static int64_t open_tmpfile_object(struct vfs_namespace *ns,struct task *task,in
  * before DAC. A writable regular OFD holds a writer charge on its
  * selected attachment until the last reference retires.
  * A successful asynchronous creation pins the created inode until OPEN retires.
+ * Canonical file descriptions and pending FIFO endpoints retain their opening
+ * Landlock truncate permissions. Terminal descriptions use the PTY lifecycle.
  */
 int64_t syscall_open_object_resolve(struct vfs_namespace *ns,struct task *task,int32_t dirfd,
                                   uint64_t pathname,uint32_t flags,uint32_t mode,
@@ -228,9 +230,8 @@ int64_t syscall_open_object_resolve(struct vfs_namespace *ns,struct task *task,i
             }
         } else rc=open_inode_path(task,&found.path,flags,diagnostic);
     }
-    if (rc >= 0) task_file_for_fd(task, rc)->landlock_denied =
-        landlock_denied_access(task, &found.path, LANDLOCK_ACCESS_FS_TRUNCATE);
-    if (task->fifo_open_file) task->fifo_open_file->landlock_denied =
+    struct task_file *opened_file = rc >= 0 ? task_file_for_fd(task, rc) : task->fifo_open_file;
+    if (opened_file) opened_file->landlock_denied =
         landlock_denied_access(task, &found.path, LANDLOCK_ACCESS_FS_TRUNCATE);
     if(rc >= 0)inotify_open_published(task,rc);
     vfs_path_put(&found.path);return rc;

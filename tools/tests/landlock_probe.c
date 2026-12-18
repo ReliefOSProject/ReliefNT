@@ -82,6 +82,31 @@ static int open_error(const char *name, int flags)
     return 0;
 }
 
+/** @brief Check terminal descriptor publication before and after filesystem confinement.
+ * @param p Disposable filesystem fixture owned by the parent process. */
+static void terminal_test(const struct paths *p)
+{
+    (void)p;
+    int flags = O_RDWR | O_NOCTTY | O_CLOEXEC;
+    int before = open("/dev/ptmx", flags);
+    CHECK(before >= 0);
+    CHECK(isatty(before));
+    CHECK(!close(before));
+    int ruleset = policy(FS_ALL);
+    grant(ruleset, "/dev", READ | LANDLOCK_ACCESS_FS_WRITE_FILE);
+    restrict_to(ruleset);
+    int after = open("/dev/ptmx", flags);
+    CHECK(after >= 0);
+    CHECK(isatty(after));
+    CHECK(fcntl(after, F_GETFD) & FD_CLOEXEC);
+    int duplicate = dup(after);
+    CHECK(duplicate >= 0);
+    CHECK(!close(after));
+    CHECK(isatty(duplicate));
+    CHECK(!close(duplicate));
+    CHECK(!close(ruleset));
+}
+
 /** @brief Exercise default-deny policy and Linux metadata/O_PATH semantics.
  * @param p Dedicated test directory and regular files. */
 static void deny_test(const struct paths *p)
@@ -554,6 +579,7 @@ int main(int argc, char **argv)
     if (abi < 3) { fprintf(stderr, "Landlock ABI >=3 required, got %ld errno=%d\n", abi, errno); return 1; }
     printf("landlock native ABI=%ld\n", abi);
     const struct { const char *name; void (*run)(const struct paths *); } tests[] = {
+        {"terminal-descriptors", terminal_test},
         {"default-deny-metadata-opath", deny_test}, {"read-only-subtree", read_test},
         {"hardlink-inode-identity", hardlink_test}, {"symlink-escape", symlink_test},
         {"implicit-refer", implicit_refer_test}, {"refer-amplification", amplification_test},
