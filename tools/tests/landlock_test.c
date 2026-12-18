@@ -70,6 +70,10 @@ static void policy_test(void)
     assert(!landlock_ruleset_add(ruleset, &owner, LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR));
     assert(!landlock_restrict(&caller, ruleset));
     assert(!landlock_check_access(&caller, &child, LANDLOCK_ACCESS_FS_READ_FILE));
+    assert(!landlock_denied_access(&caller, &child, 0));
+    assert(!landlock_denied_access(&caller, &child, LANDLOCK_ACCESS_FS_READ_FILE));
+    assert(landlock_denied_access(&caller, &child,
+        LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_TRUNCATE) == LANDLOCK_ACCESS_FS_TRUNCATE);
     assert(landlock_check_access(&caller, &child, LANDLOCK_ACCESS_FS_WRITE_FILE) == -EACCES);
     assert(landlock_check_access(&caller, &root, LANDLOCK_ACCESS_FS_READ_DIR) == -EACCES);
     assert(landlock_check_access(&caller, NULL, LANDLOCK_ACCESS_FS_READ_FILE) == -EACCES);

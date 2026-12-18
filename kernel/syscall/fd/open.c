@@ -98,7 +98,8 @@ static int64_t open_tmpfile_object(struct vfs_namespace *ns,struct task *task,in
                                       !(flags&LINUX_O_EXCL),&file_path);
     if(!rc)rc=open_inode_path(task,&file_path,
         (flags&~(LINUX_O_EXCL|LINUX_O_TRUNC|LINUX_O_NOCTTY))|LINUX_O_LARGEFILE,"");
-    if (rc >= 0) task_file_for_fd(task, rc)->landlock_denied = landlock_denied_access(task, &directory.path);
+    if (rc >= 0) task_file_for_fd(task, rc)->landlock_denied =
+        landlock_denied_access(task, &directory.path, LANDLOCK_ACCESS_FS_TRUNCATE);
     if(rc>=0)inotify_open_published(task,(int)rc);
     vfs_path_put(&file_path);vfs_path_put(&directory.path);return rc;
 }
@@ -227,8 +228,10 @@ int64_t syscall_open_object_resolve(struct vfs_namespace *ns,struct task *task,i
             }
         } else rc=open_inode_path(task,&found.path,flags,diagnostic);
     }
-    if (rc >= 0) task_file_for_fd(task, rc)->landlock_denied = landlock_denied_access(task, &found.path);
-    if (task->fifo_open_file) task->fifo_open_file->landlock_denied = landlock_denied_access(task, &found.path);
+    if (rc >= 0) task_file_for_fd(task, rc)->landlock_denied =
+        landlock_denied_access(task, &found.path, LANDLOCK_ACCESS_FS_TRUNCATE);
+    if (task->fifo_open_file) task->fifo_open_file->landlock_denied =
+        landlock_denied_access(task, &found.path, LANDLOCK_ACCESS_FS_TRUNCATE);
     if(rc >= 0)inotify_open_published(task,rc);
     vfs_path_put(&found.path);return rc;
 }

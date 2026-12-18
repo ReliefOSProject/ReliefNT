@@ -21,8 +21,10 @@ void landlock_release(struct task *task);
 /** @brief Compute filesystem rights denied by any layer at a retained path.
  * @param task Borrowed execution-owned caller, nullable for kernel access.
  * @param path Borrowed resolved path. Invalid paths fail closed in a domain.
- * @return Denied mask. Performs no allocation, user access or provider I/O. */
-uint64_t landlock_denied_access(const struct task *task, const struct vfs_path *path);
+ * @param access Requested rights, including any OFD rights being captured.
+ * @return Denied subset of access. Performs no allocation, user access or
+ * provider I/O. Ancestry traversal stops once the requested grants are found. */
+uint64_t landlock_denied_access(const struct task *task, const struct vfs_path *path, uint64_t access);
 /** @brief Check pathname access against all immutable filesystem layers.
  * @param task Borrowed caller, nullable for kernel access.
  * @param path Actual resolved inode with its live mount ancestry.
@@ -65,8 +67,8 @@ static inline void landlock_inherit(struct task *child, const struct task *paren
 /** @copydoc landlock_release */
 static inline void landlock_release(struct task *task) { (void)task; }
 /** @copydoc landlock_denied_access */
-static inline uint64_t landlock_denied_access(const struct task *task, const struct vfs_path *path)
-{ (void)task; (void)path; return 0; }
+static inline uint64_t landlock_denied_access(const struct task *task, const struct vfs_path *path, uint64_t access)
+{ (void)task; (void)path; (void)access; return 0; }
 /** @copydoc landlock_check_access */
 static inline int landlock_check_access(const struct task *task, const struct vfs_path *path, uint64_t access)
 { (void)task; (void)path; (void)access; return 0; }

@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <linux/landlock.h>
 #include <pthread.h>
 #include <signal.h>
@@ -461,6 +462,53 @@ static void benchmark(const struct paths *p)
     fflush(stdout);
 }
 
+/** @brief Exercise a large inode policy and concurrent inherited readers.
+ * @param p Dedicated fixture whose mutation rights remain explicitly granted. */
+static void large_rules_test(const struct paths *p)
+{
+    const int count = 1024, loops = 400;
+    int ruleset = policy(FS_ALL);
+    char name[PATH_MAX];
+    for (int i = 0; i < count; ++i) {
+        CHECK(snprintf(name, sizeof(name), "%s/rule-%d", p->a, i) < (int)sizeof(name));
+        int file = open(name, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+        CHECK(file >= 0 && !close(file));
+        grant(ruleset, name, LANDLOCK_ACCESS_FS_READ_FILE);
+    }
+    grant(ruleset, p->base, FS_ALL & ~READ);
+    restrict_to(ruleset);
+    CHECK(!close(ruleset));
+    CHECK(open_error(p->af, O_RDONLY) == EACCES);
+    struct timespec start, end;
+    CHECK(!clock_gettime(CLOCK_MONOTONIC, &start));
+    for (int i = 0; i < loops; ++i) CHECK(!open_error(name, O_RDONLY));
+    CHECK(!clock_gettime(CLOCK_MONOTONIC, &end));
+    long long elapsed = (end.tv_sec - start.tv_sec) * 1000000000LL + end.tv_nsec - start.tv_nsec;
+    printf("landlock benchmark rules=%d open_close_ns=%lld iterations=%d\n", count + 1, elapsed / loops, loops);
+    fflush(stdout);
+    pid_t readers[4];
+    for (size_t i = 0; i < sizeof(readers) / sizeof(readers[0]); ++i) {
+        readers[i] = fork();
+        CHECK(readers[i] >= 0);
+        if (!readers[i]) {
+            for (int iteration = 0; iteration < 100; ++iteration) {
+                CHECK(!open_error(name, O_RDONLY));
+                CHECK(open_error(p->bf, O_RDONLY) == EACCES);
+            }
+            _exit(0);
+        }
+    }
+    for (size_t i = 0; i < sizeof(readers) / sizeof(readers[0]); ++i) {
+        int status;
+        CHECK(waitpid(readers[i], &status, 0) == readers[i]);
+        CHECK(WIFEXITED(status) && !WEXITSTATUS(status));
+    }
+    for (int i = 0; i < count; ++i) {
+        CHECK(snprintf(name, sizeof(name), "%s/rule-%d", p->a, i) < (int)sizeof(name));
+        CHECK(!unlink(name));
+    }
+}
+
 /** @brief Prepare known files in a uniquely owned test directory.
  * @param p Output path names. */
 static void setup(struct paths *p)
@@ -518,6 +566,7 @@ int main(int argc, char **argv)
         {"creation-rights", creation_test}, {"replacement-rights", replacement_test},
         {"rename-exchange", exchange_test}, {"anonymous-tmpfile", tmpfile_test},
         {"bind-alias", bind_test}, {"open-cost", benchmark},
+        {"large-rules-concurrent", large_rules_test},
     };
     unsigned failures = 0;
     for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); ++i) {

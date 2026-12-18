@@ -113,24 +113,32 @@ int landlock_restrict(struct task *task, const struct landlock_ruleset *ruleset)
 
 /** @brief Union inode grants at exactly one point in a layer's ancestry.
  * @param policy Borrowed immutable policy. @param path Borrowed actual path.
- * @return Granted rights, without allocations, path names or provider I/O. */
-static uint64_t object_access(const struct landlock_ruleset *policy, const struct vfs_path *path)
+ * @param requested Rights still needed by the ancestry query.
+ * @return Requested grants, without allocations, names or provider I/O. */
+static uint64_t object_access(const struct landlock_ruleset *policy,
+    const struct vfs_path *path, uint64_t requested)
 {
     for (size_t i = 0; i < policy->count; ++i)
-        if (vfs_path_same_inode(&policy->rules[i].object, path)) return policy->rules[i].access;
+        if ((policy->rules[i].access & requested) &&
+            vfs_path_same_inode(&policy->rules[i].object, path))
+            return policy->rules[i].access & requested;
     return 0;
 }
 
 /** @brief Union matching object and directory-ancestor grants in one layer.
  * @param policy Borrowed immutable policy. @param path Borrowed retained path.
- * @return Allowed mask. Traversal follows the attachment actually used. */
-static uint64_t layer_access(const struct landlock_ruleset *policy, const struct vfs_path *path)
+ * @param requested Rights whose grants must be found, possibly zero.
+ * @return Requested allowed mask. Traversal follows the actual attachment and
+ * stops once all requested rights have been granted. */
+static uint64_t layer_access(const struct landlock_ruleset *policy,
+    const struct vfs_path *path, uint64_t requested)
 {
+    if (!requested) return 0;
     uint64_t access = 0;
     struct vfs_path cursor = *path, parent;
     do {
-        access |= object_access(policy, &cursor);
-        if ((access & policy->handled) == policy->handled) break;
+        access |= object_access(policy, &cursor, requested & ~access);
+        if (access == requested) break;
         if (!vfs_path_next_ancestor(&cursor, &parent)) break;
         cursor = parent;
     } while (true);
@@ -138,13 +146,14 @@ static uint64_t layer_access(const struct landlock_ruleset *policy, const struct
 }
 
 /** @copydoc landlock_denied_access */
-uint64_t landlock_denied_access(const struct task *task, const struct vfs_path *path)
+uint64_t landlock_denied_access(const struct task *task, const struct vfs_path *path, uint64_t access)
 {
     uint64_t denied = 0;
     for (const struct landlock_domain *domain = task ? task->landlock_domain : NULL;
          domain; domain = domain->parent) {
-        uint64_t allowed = path && path->mount ? layer_access(&domain->policy, path) : 0;
-        denied |= (domain->policy.handled | LANDLOCK_ACCESS_FS_REFER) & ~allowed;
+        uint64_t requested = (domain->policy.handled | LANDLOCK_ACCESS_FS_REFER) & access & ~denied;
+        uint64_t allowed = path && path->mount ? layer_access(&domain->policy, path, requested) : 0;
+        denied |= requested & ~allowed;
     }
     return denied;
 }
@@ -153,7 +162,7 @@ uint64_t landlock_denied_access(const struct task *task, const struct vfs_path *
 int landlock_check_access(const struct task *task, const struct vfs_path *path, uint64_t access)
 {
     if (!task || !task->landlock_domain || !access) return 0;
-    return landlock_denied_access(task, path) & access ? -EACCES : 0;
+    return landlock_denied_access(task, path, access) ? -EACCES : 0;
 }
 
 /** @copydoc landlock_make_access */
@@ -203,10 +212,10 @@ static int path_make_access(const struct vfs_path *path, uint64_t *access)
 static bool reparent_allowed(const struct landlock_ruleset *policy,
     const struct vfs_path *source, const struct vfs_path *parent)
 {
-    uint64_t before = layer_access(policy, source);
-    uint64_t after = layer_access(policy, parent) | object_access(policy, source);
     uint64_t relevant = policy->handled | LANDLOCK_ACCESS_FS_REFER;
     if (vfs_path_node(source)->type != RELIEFOS_FS_TYPE_DIR) relevant &= LANDLOCK_FS_FILE;
+    uint64_t before = layer_access(policy, source, relevant);
+    uint64_t after = layer_access(policy, parent, relevant) | object_access(policy, source, relevant);
     return !(after & relevant & ~before);
 }
 
@@ -236,8 +245,8 @@ int landlock_check_refer(const struct task *task, const struct vfs_path *old_par
         landlock_check_access(task, new_parent, new_access)) return -EACCES;
     if (vfs_path_same_inode(old_parent, new_parent)) return 0;
     for (const struct landlock_domain *domain = task->landlock_domain; domain; domain = domain->parent) {
-        if (!(layer_access(&domain->policy, old_parent) & LANDLOCK_ACCESS_FS_REFER) ||
-            !(layer_access(&domain->policy, new_parent) & LANDLOCK_ACCESS_FS_REFER) ||
+        if (!(layer_access(&domain->policy, old_parent, LANDLOCK_ACCESS_FS_REFER) & LANDLOCK_ACCESS_FS_REFER) ||
+            !(layer_access(&domain->policy, new_parent, LANDLOCK_ACCESS_FS_REFER) & LANDLOCK_ACCESS_FS_REFER) ||
             !reparent_allowed(&domain->policy, source, new_parent) ||
             (exchange && target_exists && !reparent_allowed(&domain->policy, target, old_parent)))
             return -EXDEV;
