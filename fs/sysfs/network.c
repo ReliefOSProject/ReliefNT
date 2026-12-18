@@ -50,7 +50,10 @@ static bool network_parent_emitted(struct net_namespace *ns,const struct net_int
     return false;
 }
 
-/** @copydoc sysfs_network_walk */
+/** @brief Publish namespace-scoped network sysfs nodes, including wireless DEVTYPE.
+ * @param ns Borrowed network scope. @param visit Synchronous consumer.
+ * @param context Consumer data. @return Zero or the visitor's error.
+ */
 int sysfs_network_walk(struct net_namespace *ns,sys_visit visit,void *context)
 {
     int rc=network_emit(visit,context,"/sys/class/net","",A_DIR,0,NULL);
@@ -91,7 +94,7 @@ int sysfs_network_walk(struct net_namespace *ns,sys_visit visit,void *context)
         if(iface->up)flags|=IFF_UP;
         if(iface->up && carrier)flags|=IFF_RUNNING;
         if(carrier && (!loopback || iface->up))flags|=0x10000u;
-        char flag_text[16],address[18],broadcast[18],event[64];
+        char flag_text[16],address[18],broadcast[18],event[96];
         text=(struct text_stream){.buffer=flag_text,.capacity=sizeof(flag_text)-1};
         text_string(&text,"0x");text_hex(&text,flags,flags>65535 ? 5 : 4);flag_text[text.written]=0;
         static const uint8_t zero[6],all[6]={255,255,255,255,255,255};
@@ -99,7 +102,9 @@ int sysfs_network_walk(struct net_namespace *ns,sys_visit visit,void *context)
         network_address(broadcast,loopback ? zero : all);
         text=(struct text_stream){.buffer=event,.capacity=sizeof(event)-1};
         text_string(&text,"INTERFACE=");text_string(&text,name);
-        text_string(&text,"\nIFINDEX=");text_unsigned(&text,index);event[text.written]=0;
+        text_string(&text,"\nIFINDEX=");text_unsigned(&text,index);
+        if(iface->wlan)text_string(&text,"\nDEVTYPE=wlan");
+        event[text.written]=0;
         const char *operstate="down";
         if(iface->up)operstate=loopback ? "unknown" : carrier ? "up" :
             iface->peer ? "lowerlayerdown" : "down";

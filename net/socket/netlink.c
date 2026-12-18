@@ -33,6 +33,8 @@
 #include <linux/poll.h>
 #include <linux/rtnetlink.h>
 #include <linux/veth.h>
+#include <reliefnt/net_wlan.h>
+#include "netlink_internal.h"
 
 /* Dump data and its terminal NLMSG_DONE use separate, bounded datagrams.
  * A linked registry has no artificial process/socket count limit. */
@@ -45,7 +47,14 @@
 #define NL_UEVENT_UDEV_GROUP 2u
 #define NL_UEVENT_GROUPS (NL_UEVENT_KERNEL_GROUP | NL_UEVENT_UDEV_GROUP)
 #define NL_CTRL_NOTIFY_GROUP 16u
-#define NL_GENERIC_GROUPS (1ULL << (NL_CTRL_NOTIFY_GROUP - 1))
+#ifdef CONFIG_WLAN
+#define NL_WLAN_GROUPS ((1ULL << (NL80211_SCAN_GROUP - 1)) | \
+                       (1ULL << (NL80211_MLME_GROUP - 1)) | \
+                       (1ULL << (NL80211_CONFIG_GROUP - 1)))
+#else
+#define NL_WLAN_GROUPS 0
+#endif
+#define NL_GENERIC_GROUPS ((1ULL << (NL_CTRL_NOTIFY_GROUP - 1)) | NL_WLAN_GROUPS)
 struct netlink_message {
     struct netlink_message *next;
     uint32_t length, groups, port;
@@ -64,11 +73,6 @@ struct netlink_socket {
     bool bound, connected, overrun, passcred;
     bool pktinfo, memberships_initialized;
     bool reuse_address; /* Socket option state; port ownership is unchanged. */
-};
-struct nl_builder {
-    struct netlink_message *message, *completion;
-    struct net_namespace *net_ns; /* Borrowed from the request's retained socket. */
-    uint32_t used, port;
 };
 static struct netlink_socket *netlink_sockets;
 static uint32_t netlink_auto_port = 0x80000000u;
@@ -160,8 +164,7 @@ static int nl_autobind(struct netlink_socket *s, const struct task *task)
 /** @brief Begin an aligned reply in the bounded staging datagram.
  * @param b Builder. @param type Message type. @param flags Netlink flags.
  * @param seq Request sequence. @param body Body length. @return Writable body or NULL. */
-static void *nl_begin(struct nl_builder *b, uint16_t type, uint16_t flags,
-                      uint32_t seq, uint32_t body)
+void *nl_begin(struct nl_builder *b, uint16_t type, uint16_t flags, uint32_t seq, uint32_t body)
 {
     uint32_t size = NLMSG_ALIGN(sizeof(struct nlmsghdr) + body);
     if (size > NL_MESSAGE_MAX - b->used) return NULL;
@@ -176,8 +179,7 @@ static void *nl_begin(struct nl_builder *b, uint16_t type, uint16_t flags,
 /** @brief Append one aligned attribute to the last reply.
  * @param b Builder. @param start Start offset of its message. @param type Attribute ID.
  * @param data Borrowed bytes. @param length Value length. @return Zero or ENOBUFS. */
-static int nl_attr(struct nl_builder *b, uint32_t start, uint16_t type,
-                   const void *data, uint32_t length)
+int nl_attr(struct nl_builder *b, uint32_t start, uint16_t type, const void *data, uint32_t length)
 {
     uint32_t size = RTA_ALIGN(sizeof(struct rtattr) + length);
     if (size > NL_MESSAGE_MAX - b->used || length > UINT16_MAX - sizeof(struct rtattr))
@@ -191,6 +193,15 @@ static int nl_attr(struct nl_builder *b, uint32_t start, uint16_t type,
     ((struct nlmsghdr *)(void *)(b->message->data + start))->nlmsg_len = b->used - start;
     return 0;
 }
+
+#ifdef CONFIG_WLAN
+/** @copydoc nl_nest_end */
+void nl_nest_end(struct nl_builder *b, uint32_t offset)
+{
+    struct nlattr *outer = (void *)(b->message->data + offset);
+    outer->nla_len = (uint16_t)(b->used - offset);
+}
+#endif
 
 /** @brief Emit success or failure with the original request header.
  * @param b Builder. @param request Checked original request. @param error Native negative errno.
@@ -208,7 +219,7 @@ static int nl_error(struct nl_builder *b, const struct nlmsghdr *request, int er
 
 /** @brief Terminate a multipart dump with its native status word.
  * @param b Builder. @param seq Request sequence. @return Zero or ENOBUFS. */
-static int nl_done(struct nl_builder *b, uint32_t seq)
+int nl_done(struct nl_builder *b, uint32_t seq)
 {
     /* Match Linux route dumps: a reader that finishes scanning a data datagram
      * early must still receive the terminator on its next recv. */
@@ -729,6 +740,22 @@ static void nl_multicast(struct net_namespace *ns, int protocol, uint32_t group,
     if (notified)
         kernel_poll_readiness_notify();
 }
+
+#ifdef CONFIG_WLAN
+/** @copydoc netlink_wlan_event */
+void netlink_wlan_event(const struct net_interface *iface, const struct net_wlan_event *event,
+                       bool local)
+{
+    struct netlink_message *message = kernel_malloc(sizeof(*message) + NL_MESSAGE_MAX);
+    if (!message) return;
+    struct nl_builder builder = {.message = message};
+    uint32_t group;
+    if (!nl80211_event(&builder, iface, event, local, &group))
+        nl_multicast(NULL, NETLINK_GENERIC, 1u << (group - 1), message->data, builder.used,
+                     NULL, NULL, false);
+    kernel_free(message);
+}
+#endif
 
 /** @brief Encode one kobject event with an explicit network delivery policy.
  * @param ns Destination network. @param global Whether initial-user networks receive it.
@@ -1859,10 +1886,17 @@ static int nl_ctrl_getfamily(struct nl_builder *b, const struct nlmsghdr *h)
     }
     if (!dump) {
         if (!name && !has_id) return -LINUX_EINVAL;
+#ifdef CONFIG_WLAN
+        if (name ? !__builtin_strcmp(name, "nl80211") : id == NL80211_FAMILY)
+            return nl80211_family(b, h, false);
+#endif
         if (name ? __builtin_strcmp(name, "nlctrl") != 0 : id != GENL_ID_CTRL)
             return -LINUX_ENOENT;
     }
     int rc = nl_ctrl_family(b, h, dump);
+#ifdef CONFIG_WLAN
+    if (!rc && dump) rc = nl80211_family(b, h, true);
+#endif
     if (!rc && dump) rc = nl_done(b, h->nlmsg_seq);
     return rc;
 }
@@ -1870,6 +1904,8 @@ static int nl_ctrl_getfamily(struct nl_builder *b, const struct nlmsghdr *h)
 /** @brief Dispatch generic control requests through the ordinary reply queue.
  * @param b Reply builder. @param h Checked netlink frame.
  * @return Zero or staging error. Semantic failures are queued NLMSG_ERROR replies.
+ * Successful data and ACK use separate datagrams so a libnl data callback may
+ * stop parsing before its next nl_wait_for_ack call.
  */
 static int nl_generic_request(struct nl_builder *b, const struct nlmsghdr *h)
 {
@@ -1877,8 +1913,15 @@ static int nl_generic_request(struct nl_builder *b, const struct nlmsghdr *h)
         return (h->nlmsg_flags & NLM_F_ACK) ? nl_error(b, h, 0) : 0;
     uint32_t original = b->used;
     int rc;
-    if (h->nlmsg_type != GENL_ID_CTRL) rc = -LINUX_ENOENT;
+    bool known_family = h->nlmsg_type == GENL_ID_CTRL;
+#ifdef CONFIG_WLAN
+    known_family |= h->nlmsg_type == NL80211_FAMILY;
+#endif
+    if (!known_family) rc = -LINUX_ENOENT;
     else if (h->nlmsg_len < NLMSG_HDRLEN + GENL_HDRLEN) rc = -LINUX_EINVAL;
+#ifdef CONFIG_WLAN
+    else if (h->nlmsg_type == NL80211_FAMILY) rc = nl80211_request(b, h);
+#endif
     else {
         const struct genlmsghdr *request = (const void *)(h + 1);
         rc = request->cmd == CTRL_CMD_GETFAMILY ? nl_ctrl_getfamily(b, h) : -LINUX_EOPNOTSUPP;
@@ -1887,8 +1930,18 @@ static int nl_generic_request(struct nl_builder *b, const struct nlmsghdr *h)
         b->used = original;
         return nl_error(b, h, rc);
     }
-    if ((h->nlmsg_flags & NLM_F_ACK) && (h->nlmsg_flags & NLM_F_DUMP) != NLM_F_DUMP)
+    if ((h->nlmsg_flags & NLM_F_ACK) && (h->nlmsg_flags & NLM_F_DUMP) != NLM_F_DUMP) {
+        if (b->used > original) {
+            if (!b->completion) return -LINUX_ENOBUFS;
+            struct nl_builder ack = {
+                .message = b->completion, .used = b->completion->length, .port = b->port,
+            };
+            rc = nl_error(&ack, h, 0);
+            b->completion->length = ack.used;
+            return rc;
+        }
         return nl_error(b, h, 0);
+    }
     return 0;
 }
 
@@ -1977,7 +2030,7 @@ int task_netlink_send(struct task_file *file,const void *data,uint32_t length,ui
     }
     const uint8_t *input=data;
     uint32_t pos=0, maximum_reply=0, requests=0;
-    bool has_dump=false, multipart=false;
+    bool has_dump=false, multipart=false, separate_ack=false;
     while (length-pos >= sizeof(struct nlmsghdr)) {
         struct nlmsghdr h; __builtin_memcpy(&h,input+pos,sizeof(h));
         if (h.nlmsg_len < sizeof(h) || h.nlmsg_len > length-pos) break;
@@ -1987,8 +2040,13 @@ int task_netlink_send(struct task_file *file,const void *data,uint32_t length,ui
                                          h.nlmsg_len-sizeof(struct nlmsghdr));
         if (error_size > NL_MESSAGE_MAX-maximum_reply) return -LINUX_ENOBUFS;
         maximum_reply+=error_size; ++requests;
-        bool dump_request = s->protocol == NETLINK_GENERIC ?
-            h.nlmsg_type == GENL_ID_CTRL && (h.nlmsg_flags & NLM_F_DUMP) == NLM_F_DUMP :
+        separate_ack |= s->protocol == NETLINK_GENERIC && (h.nlmsg_flags & NLM_F_ACK) &&
+                        (h.nlmsg_flags & NLM_F_DUMP) != NLM_F_DUMP;
+        bool generic_dump = h.nlmsg_type == GENL_ID_CTRL && (h.nlmsg_flags & NLM_F_DUMP) == NLM_F_DUMP;
+#ifdef CONFIG_WLAN
+        generic_dump |= nl80211_is_dump(&h);
+#endif
+        bool dump_request = s->protocol == NETLINK_GENERIC ? generic_dump :
             (h.nlmsg_type==RTM_GETLINK || h.nlmsg_type==RTM_GETADDR ||
              h.nlmsg_type==RTM_GETROUTE || h.nlmsg_type==RTM_GETNEIGH ||
              h.nlmsg_type==RTM_GETNEXTHOP);
@@ -2004,7 +2062,7 @@ int task_netlink_send(struct task_file *file,const void *data,uint32_t length,ui
         return rc ? rc : (int)length;
     }
     if (has_dump && requests>1) return -LINUX_EOPNOTSUPP;
-    uint32_t reserved=NL_MESSAGE_MAX*(multipart ? 2u : 1u);
+    uint32_t reserved=NL_MESSAGE_MAX*((multipart || separate_ack) ? 2u : 1u);
     if (!nl_queue_room(s, reserved)) return -LINUX_ENOBUFS;
     uint8_t *bytes=kernel_malloc(length);
     if (!bytes) return -LINUX_ENOMEM;
@@ -2012,8 +2070,9 @@ int task_netlink_send(struct task_file *file,const void *data,uint32_t length,ui
     struct netlink_message *message=kernel_malloc(sizeof(*message)+NL_MESSAGE_MAX);
     if (!message) { kernel_free(bytes); return -LINUX_ENOMEM; }
     struct netlink_message *completion=NULL;
-    if (multipart) {
-        completion=kernel_malloc(sizeof(*completion)+sizeof(struct nlmsghdr)+sizeof(int32_t));
+    if (multipart || separate_ack) {
+        uint32_t completion_size = separate_ack ? NL_MESSAGE_MAX : sizeof(struct nlmsghdr)+sizeof(int32_t);
+        completion=kernel_malloc(sizeof(*completion)+completion_size);
         if (!completion) { kernel_free(message); kernel_free(bytes); return -LINUX_ENOMEM; }
         *completion=(struct netlink_message){0};
     }

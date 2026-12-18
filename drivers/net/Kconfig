@@ -1,5 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 menu "Network device drivers"
+config WLAN
+	bool "Wireless station control (nl80211)"
+	help
+	  Enable the station control plane shared by FullMAC Wi-Fi providers.
+source "drivers/net/qemu_wlan/Kconfig"
 source "drivers/net/e1000/Kconfig"
 source "drivers/net/e1000e/Kconfig"
 source "drivers/net/i225/Kconfig"
