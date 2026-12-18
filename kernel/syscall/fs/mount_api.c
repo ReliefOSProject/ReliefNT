@@ -7,6 +7,7 @@
 #include <reliefnt/inventory.h>
 #include <reliefnt/net_namespace.h>
 #include <reliefnt/procfs.h>
+#include <reliefnt/pid_namespace.h>
 #include <reliefnt/tmpfs.h>
 
 enum syscall_fs_type {
@@ -22,6 +23,7 @@ struct syscall_fs_context {
     struct vfs_path root;
     struct user_namespace *user_ns;
     struct net_namespace *net_ns;
+    struct pid_namespace *pid_ns;
     struct cgroup_namespace *cgroup_ns;
     struct fs_type_ref registered;
     char *source;
@@ -40,6 +42,7 @@ void syscall_fs_context_release(void *object)
     vfs_path_put(&context->root);
     user_namespace_put(context->user_ns);
     net_namespace_put(context->net_ns);
+    pid_namespace_put(context->pid_ns);
     cgroup_namespace_put(context->cgroup_ns);
     fs_type_put(&context->registered);
     kernel_free(context->source);
@@ -49,8 +52,8 @@ void syscall_fs_context_release(void *object)
 /** @brief Create a supported filesystem configuration owned by a new descriptor.
  * @param task Calling descriptor-table owner. @param type_user User filesystem name.
  * @param flags Native fsopen flags. @return Descriptor or negative errno.
- * Captures tmpfs user ownership and sysfs network view and authority at fsopen.
- * proc and registered block filesystems keep the initial resource owner.
+ * Captures tmpfs user ownership, proc PID view and sysfs network view at fsopen.
+ * proc retains its PID namespace owner; block filesystems use the initial owner.
  * sysfs admission also checks its network owner. A block context pins its
  * registered provider until final close. Failure releases every reference.
  */
@@ -72,6 +75,7 @@ static int64_t mount_api_open(struct task *task, uint64_t type_user, uint32_t fl
     }
     struct user_namespace *owner = NULL;
     if (filesystem == SYSCALL_FS_TMPFS) owner = task->user_ns;
+    else if (filesystem == SYSCALL_FS_PROC) owner = task->pid_ns ? task->pid_ns->owner : NULL;
     else if (filesystem == SYSCALL_FS_CGROUP2) owner = cgroup_namespace_owner(task->cgroup_ns);
     else if (filesystem == SYSCALL_FS_SYSFS) {
         owner = task->net_ns ? task->net_ns->user_ns : NULL;
@@ -87,6 +91,7 @@ static int64_t mount_api_open(struct task *task, uint64_t type_user, uint32_t fl
             .umask = *sched_task_umask(task),
             .type = filesystem, .user_ns = user_namespace_get(owner),
             .registered = registered,
+            .pid_ns = filesystem == SYSCALL_FS_PROC ? pid_namespace_get(task->pid_ns) : NULL,
             .cgroup_ns = filesystem == SYSCALL_FS_CGROUP2 ?
                 cgroup_namespace_get(task->cgroup_ns) : NULL,
             .net_ns = filesystem == SYSCALL_FS_SYSFS ? net_namespace_get(task->net_ns) : NULL};
@@ -287,7 +292,7 @@ static int mount_api_commit(struct vfs_namespace *ns, struct task *task,
         struct vfs_path root = {0};
         uint64_t flags = context->readonly_change > 0 ? MS_RDONLY : 0;
         if (context->type == SYSCALL_FS_PROC)
-            rc = proc_create_vfs_mount_options(context->options,&mount);
+            rc = proc_create_vfs_mount_in_namespace(context->pid_ns,context->options,&mount);
         else if (context->type == SYSCALL_FS_SYSFS)
             rc = sysfs_create_vfs_mount_in_net(context->net_ns,&mount);
         else if (context->type == SYSCALL_FS_CGROUP2)

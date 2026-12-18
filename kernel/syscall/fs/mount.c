@@ -4,6 +4,7 @@
 #include "../internal.h"
 #include <reliefnt/devfs.h>
 #include <reliefnt/procfs.h>
+#include <reliefnt/pid_namespace.h>
 #include <reliefnt/inventory.h>
 #include <reliefnt/net_namespace.h>
 #include <reliefnt/fat_options.h>
@@ -212,7 +213,7 @@ static int mount_backend(struct vfs_namespace *ns,struct task *task,const char *
     if(!__builtin_strcmp(type,"tmpfs"))return storage_new_tmpfs_mount(source,flags,options,task->fsuid,task->fsgid,out);
     if(!__builtin_strcmp(type,"proc")) {
         if(flags&(VFS_SUPER_POLICY_MASK&~MS_RDONLY))return -RELIEFOS_EOPNOTSUPP;
-        return proc_create_vfs_mount_options(options,out);
+        return proc_create_vfs_mount_in_namespace(task->pid_ns,options,out);
     }
     /* The ext3 engine always uses ordered metadata transactions. Consume only
      * that supported mode before the common FAT option validation/application. */
@@ -316,6 +317,8 @@ int64_t syscall_mount_control(struct vfs_namespace *ns,struct task *task,uint64_
     if(!rc) {
         if(!__builtin_strcmp(type.text,"tmpfs") || !__builtin_strcmp(type.text,"devpts"))
             owner=task->user_ns;
+        else if(!__builtin_strcmp(type.text,"proc"))
+            owner=task->pid_ns ? task->pid_ns->owner : NULL;
         else if(!__builtin_strcmp(type.text,"sysfs"))
             owner=task->net_ns ? task->net_ns->user_ns : NULL;
         else if(!__builtin_strcmp(type.text,"cgroup2"))

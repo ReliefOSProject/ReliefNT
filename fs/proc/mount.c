@@ -193,11 +193,9 @@ static bool proc_key_alive(void *identity)
 static void proc_key_put(void *identity)
 {sched_task_identity_put(identity);}
 
-/** @brief Create a detached proc mount with its fixed generated providers.
- * @param out Required empty output receiving one owned mount on success.
- * @return Zero or negative errno with provider/PID references rolled back.
- * Execution-owned task context; the configured diagnostic alone admits writes. */
-int proc_create_vfs_mount_options(const char *options,struct vfs_mount **out)
+/** @copydoc proc_create_vfs_mount_in_namespace */
+int proc_create_vfs_mount_in_namespace(struct pid_namespace *namespace,
+                                      const char *options,struct vfs_mount **out)
 {
     static const struct vfs_pseudo_provider provider={.root="/proc",.filesystem="proc",.lookup=proc_lookup,
         .write=proc_control_write,.truncate=proc_control_truncate,
@@ -224,9 +222,15 @@ int proc_create_vfs_mount_options(const char *options,struct vfs_mount **out)
     struct proc_mount_policy policy={0};
     int rc=proc_parse_options(options,&policy);
     if(rc)return rc;
-    struct task *caller=sched_current_task();
-    policy.pid_ns=caller ? caller->pid_ns : NULL;
+    policy.pid_ns=namespace;
     return vfs_pseudo_mount_new_with_state(&provider,&policy,sizeof(policy),out);
+}
+
+/** @copydoc proc_create_vfs_mount_options */
+int proc_create_vfs_mount_options(const char *options,struct vfs_mount **out)
+{
+    struct task *caller=sched_current_task();
+    return proc_create_vfs_mount_in_namespace(caller ? caller->pid_ns : NULL,options,out);
 }
 
 /** @copydoc proc_create_vfs_mount */

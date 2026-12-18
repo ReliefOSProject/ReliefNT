@@ -43,6 +43,7 @@ int kernel_signal_queue_task(struct task *task,int signal_number)
 #include <reliefnt/console.h>
 #include <reliefnt/permissions.h>
 #include <reliefnt/procfs.h>
+#include <reliefnt/pid_namespace.h>
 #include <reliefnt/text_stream.h>
 #include <reliefnt/inventory.h>
 #include "../../kernel/syscall/internal.h"
@@ -1552,14 +1553,22 @@ int proc_validate_mount_options(const char *options)
 {
     return !strcmp(options,"hidepid=invisible") || !strcmp(options,"gid=77") ? 0 : -EINVAL;
 }
-/** @brief Capture proc options before the independent RAM-root fixture is built. */
-int proc_create_vfs_mount_options(const char *options,struct vfs_mount **out)
+static struct pid_namespace *proc_fixture_pid_ns;
+/** @brief Capture the requested PID view and options at the constructor boundary.
+ * @param namespace Borrowed captured PID namespace, NULL for the initial view.
+ * @param options Borrowed mount options. @param out Receives the fixture mount.
+ * @return Zero or the production storage constructor error. */
+int proc_create_vfs_mount_in_namespace(struct pid_namespace *namespace,
+                                      const char *options,struct vfs_mount **out)
 {
     assert(!vfs_system_namespace());
     assert(strlen(options)<sizeof(proc_fixture_options));
     strcpy(proc_fixture_options,options);
+    proc_fixture_pid_ns=namespace;
     return storage_create_vfs_mount(&g_volumes[4],NULL,out);
 }
+int proc_create_vfs_mount_options(const char *options,struct vfs_mount **out)
+{return proc_create_vfs_mount_in_namespace(NULL,options,out);}
 int proc_create_vfs_mount(struct vfs_mount **out)
 {return proc_create_vfs_mount_options("",out);}
 static struct net_namespace *sysfs_fixture_network;
@@ -2990,12 +2999,66 @@ static void runtime_mount_user_backends(struct vfs_namespace *ns,const struct vf
     assert(context>=0);
     assert(scoped_mount_call(owned,&actor,__NR_fsconfig,context,6,0,0,0)==-EPERM);
     task_discard_file_fd(&actor,context);
+
+    /* A private PID view uses its owning user namespace for both mount APIs. */
+    struct tmpfs_super *proc_fixture=NULL;
+    assert(!g_volumes[4].ready);
+    assert(!tmpfs_new(4,0,NULL,0,0,&proc_fixture));
+    g_volumes[4]=(struct storage_volume){.volume_id=4,.kind=STORAGE_VOLUME_ANONYMOUS,
+        .ready=true,.filesystem=STORAGE_FILESYSTEM_TMPFS,.fs_ops=&storage_tmpfs_ops,
+        .tmpfs=proc_fixture};
+    struct pid_namespace *private_pid=NULL,*other_pid=NULL;
+    assert(!pid_namespace_create(NULL,owner,&private_pid));
+    assert(!pid_namespace_create(NULL,sibling,&other_pid));
+    actor.pid_ns=private_pid;
+    actor.user_ns=sibling;
+    assert(scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,0,target,(uintptr_t)user.proc,0,0)==-EPERM);
+    actor.user_ns=owner;
+    assert(!scoped_mount_call(owned,&actor,LINUX_SYS_MOUNT,0,target,(uintptr_t)user.proc,0,0));
+    assert(proc_fixture_pid_ns==private_pid);
+    assert(!vfs_path_lookup(owned,&actor.fs_paths.root,&actor.fs_paths.cwd,user.target,0,&mounted));
+    assert(vfs_path_user_namespace(&mounted)==owner);
+    vfs_path_put(&mounted);
+    assert(!scoped_mount_call(owned,&actor,LINUX_SYS_UMOUNT2,target,0,0,0,0));
+
+    uint64_t owner_refs=owner->references,pid_refs=private_pid->references;
+    sched_task_limits(&actor)->nofile.rlim_cur=0;
+    assert(scoped_mount_call(owned,&actor,__NR_fsopen,(uintptr_t)user.proc,0,0,0,0)==-EMFILE);
+    assert(owner->references==owner_refs && private_pid->references==pid_refs);
+    sched_task_limits(&actor)->nofile.rlim_cur=32;
+    test_fail_heap_after=0;
+    assert(scoped_mount_call(owned,&actor,__NR_fsopen,(uintptr_t)user.proc,0,0,0,0)==-ENOMEM);
+    test_fail_heap_after=-1;
+    assert(owner->references==owner_refs && private_pid->references==pid_refs);
+    context=scoped_mount_call(owned,&actor,__NR_fsopen,(uintptr_t)user.proc,0,0,0,0);
+    assert(context>=0 && private_pid->references==pid_refs+1);
+    int duplicate=task_duplicate_file_fd(&actor,context,0,0);
+    assert(duplicate>=0 && private_pid->references==pid_refs+1);
+    task_discard_file_fd(&actor,context);
+    context=duplicate;
+    actor.pid_ns=other_pid;
+    actor.user_ns=sibling;
+    assert(scoped_mount_call(owned,&actor,__NR_fsconfig,context,6,0,0,0)==-EPERM);
+    actor.pid_ns=NULL;
+    actor.user_ns=owner;
+    assert(!scoped_mount_call(owned,&actor,__NR_fsconfig,context,6,0,0,0));
+    assert(proc_fixture_pid_ns==private_pid);
+    mountfd=scoped_mount_call(owned,&actor,__NR_fsmount,context,0,0,0,0);
+    assert(mountfd>=0 && vfs_path_user_namespace(&task_file_for_fd(&actor,mountfd)->path_ref)==owner);
+    task_discard_file_fd(&actor,mountfd);
+    task_discard_file_fd(&actor,context);
+    assert(private_pid->references==pid_refs);
+    pid_namespace_put(private_pid);
+    pid_namespace_put(other_pid);
+    proc_fixture_pid_ns=NULL;
     lookup_user_base=lookup_user_bytes=0;
     sched_task_pty_release(&actor);
     vfs_path_put(&actor.fs_paths.cwd);vfs_path_put(&actor.fs_paths.root);
     vfs_namespace_put(owned);
     while(vfs_reclaim_pending())vfs_reclaim_mounts(UINT32_MAX);
     assert(owner->references==1);
+    assert(!g_volumes[4].vfs_mounts && !storage_inode_volume_busy(4));
+    tmpfs_destroy(proc_fixture);g_volumes[4]=(struct storage_volume){0};
     user_namespace_put(owner);user_namespace_put(sibling);
     for(unsigned i=0;i<3;++i)assert(!tmpfs_unlink(fs,directories[i],true));
     puts("PASS scoped filesystems: mapped tmpfs/devpts, backend remount, context transfer, rollback and lifetime");

@@ -285,8 +285,9 @@ lazy unmount 均返回 ``EINVAL``。非递归 bind 遗漏锁定子挂载返回 `
 挂载点的只读标志不会使其可写。
 
 清除继承的只读、nosuid、nodev、noexec，或改变锁定的 atime 选择时，返回
-``EPERM``，保留附件策略。新建 tmpfs/devpts 使用调用者用户空间的文件系统
-owner，其他后端使用初始用户空间 owner。共享后端 remount 要求文件系统
+``EPERM``，保留附件策略。新建 tmpfs/devpts 使用调用者用户空间作为文件系统
+owner。proc、sysfs 和 cgroup2 分别使用 PID、网络和 cgroup 空间的 user owner。
+块后端和 devtmpfs 使用初始用户空间 owner。共享后端 remount 要求文件系统
 owner 的 ``CAP_SYS_ADMIN``，bind 别名保留同一 owner。
 
 只读转换在目标挂载上仍有以写入模式打开的普通文件时返回 EBUSY，且不改变策略。
@@ -324,11 +325,13 @@ tmpfs 支持最长 255 字节的路径分量。 ``statfs`` 报告该上限，
 ``getdents`` 和 ``getdents64`` 返回完整名称。旧 ReliefOS 目录接口只枚举固定字段
 可以容纳的名称。
 
-``fsopen("proc", FSOPEN_CLOEXEC)`` 也可创建独立 proc 上下文，随后通过
-``FSCONFIG_CMD_CREATE``、``fsmount`` 和 ``move_mount`` 创建并接入挂载。
+``fsopen("proc", FSOPEN_CLOEXEC)`` 捕获打开者的当前 PID 空间及其 user owner，
+随后通过 ``FSCONFIG_CMD_CREATE``、``fsmount`` 和 ``move_mount`` 创建并接入挂载。
 ``FSCONFIG_SET_STRING`` 接受支持的 ``hidepid`` 和 ``gid`` 参数，挂载属性由
-``fsmount`` 指定。proc 的全局 PID 视图保留初始用户空间 owner，CREATE 要求
-该 owner 的 ``CAP_SYS_ADMIN``。策略及重配置语义见 :doc:`procfs`。
+``fsmount`` 指定。CREATE 要求捕获 owner 的 ``CAP_SYS_ADMIN``，并使用捕获的
+PID 视图。传递上下文或随后切换调用者的 PID 空间均不会改变这些捕获。传统 proc
+mount 同样使用挂载调用者当前的 PID 视图及其 owner。初始 PID 视图要求初始用户
+空间权限。分配和描述符安装失败时释放所有候选引用。策略及重配置语义见 :doc:`procfs`。
 
 ``fsopen("sysfs", FSOPEN_CLOEXEC)`` 同时保留当前网络空间及其 user owner，并要求该 owner 的 ``CAP_SYS_ADMIN``。CREATE 再次检查捕获的 owner，并使用捕获的网络创建 sysfs 视图。上下文传递或调用者随后切换网络时，这两项捕获继续生效。传统 sysfs mount 同样使用挂载时的网络及其 owner。sysfs 上下文接受通用 ``source``、``ro`` 和 ``rw`` 参数，未知私有选项返回 ``EINVAL``。CREATE 的只读设置由共享后端保留，RECONFIGURE 可更新该状态，``fsmount`` 的独立只读属性继续约束对应挂载。分配、描述符安装或创建失败时释放候选引用并允许重试。
 
