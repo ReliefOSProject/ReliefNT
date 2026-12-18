@@ -186,6 +186,7 @@ struct vfs_rename {
     struct vfs_path source,parent,target;
     char *name;
     bool same;
+    bool exchange;
 };
 /* All helpers require the caller's execution transaction. No internal spinlock
  * or backend callback is hidden behind a mount graph lock. */

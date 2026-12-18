@@ -6,6 +6,9 @@ struct vfs_exec_source {
     struct vfs_path path;
     struct storage_node node;
     struct storage_inode_ref *inode;
+#ifdef CONFIG_FUSE_FS
+    struct vfs_open_file *file;
+#endif
     uint64_t references;
     bool denied_write;
 };
@@ -24,6 +27,10 @@ int vfs_exec_source_open(const struct vfs_path *path,struct vfs_exec_source **ou
     if(!rc)rc=vfs_path_stat(path,&status);
     if(!rc && status.st_size<0)rc=-EIO;
     if(!rc)source->node.size=(uint64_t)status.st_size;
+#ifdef CONFIG_FUSE_FS
+    if (!rc && (node->flags&STORAGE_NODE_FLAG_FUSE))
+        rc=vfs_file_open(path,0,&source->file);
+#endif
     if(rc){vfs_exec_source_put(source);return rc;}
     *out=source;return 0;
 }
@@ -37,6 +44,9 @@ struct vfs_exec_source *vfs_exec_source_get(struct vfs_exec_source *source)
 void vfs_exec_source_put(struct vfs_exec_source *source)
 {
     if(!source || source->references==UINT64_MAX || --source->references)return;
+#ifdef CONFIG_FUSE_FS
+    vfs_file_close(source->file);
+#endif
     if(source->denied_write)storage_inode_allow_write(source->inode);
     (void)storage_inode_put(source->inode);vfs_path_put(&source->path);kernel_free(source);
 }
@@ -59,6 +69,9 @@ int vfs_exec_source_read(const struct vfs_exec_source *source,uint64_t offset,
     if(!source || (capacity && !buffer))return -EINVAL;
     if(offset>=source->node.size || !capacity)return 0;
     if(capacity>source->node.size-offset)capacity=(uint32_t)(source->node.size-offset);
+#ifdef CONFIG_FUSE_FS
+    if (source->file) return vfs_file_read(source->file,offset,buffer,capacity,read);
+#endif
     struct vfs_mount *mount=source->path.mount;
     if(!mount->ops->read)return -EOPNOTSUPP;
     int rc=mount->ops->read(mount->context,&source->node,offset,buffer,capacity,read,vfs_path_mount_flags(&source->path));

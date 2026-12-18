@@ -9,6 +9,7 @@ extern void memory_wait_cancel(struct task *) __attribute__((weak));
 #include <reliefnt/proc_stats.h>
 #include <reliefnt/fsnotify.h>
 #include <reliefnt/fsnotify_vfs.h>
+#include <reliefnt/fuse.h>
 #include <linux/inotify.h>
 
 /* Standalone descriptor fixtures may omit the inotify core. */
@@ -512,6 +513,7 @@ void task_fifo_cancel(struct task *task)
     kernel_free(file);
 }
 
+
 /** @brief Cancel task-owned lookup/I/O state and drop the stable syscall OFD.
  * @param task Owner under the execution transaction, nullable.
  * Unlinks the wait record and drains active ordinary/directory/vector I/O before
@@ -530,6 +532,14 @@ void task_release_syscall_file(struct task *task)
         memory_wait_cancel(task);
 #endif
     if(task->waiting_queue)kernel_wait_queue_remove(task->waiting_queue,task);
+#ifdef CONFIG_FUSE_FS
+    fuse_task_cancel(task);
+    if (task->fuse_closing) {
+        struct task_file *closing=task->fuse_closing;
+        task->fuse_closing=NULL;
+        task_file_put(closing);
+    }
+#endif
     if(task->regular_io.active || task->vector_io) {
         task->regular_io.active=false;storage_drain_task_io(task->pid);
     }

@@ -14,7 +14,7 @@ struct nvme_completion;
 
 #define NVME_PAGE_SIZE 4096u
 #define NVME_IO_BUFFER_PAGES 32u
-#define NVME_MAX_SECTORS (NVME_IO_BUFFER_PAGES * (NVME_PAGE_SIZE / 512u))
+#define NVME_MAX_IO_BYTES (NVME_IO_BUFFER_PAGES * NVME_PAGE_SIZE)
 
 struct nvme_controller {
     uint8_t present;
@@ -36,7 +36,7 @@ struct nvme_controller {
     uint32_t doorbell_stride;
     uint32_t namespace_count;
     /* Minimum of owned DMA capacity and Identify Controller MDTS. */
-    uint32_t max_sectors;
+    uint32_t max_bytes;
     uint64_t cap;
     volatile uint8_t *mmio;
     uint64_t admin_sq_phys;
@@ -67,7 +67,7 @@ struct nvme_controller {
     int completion_result;
     struct {
         bool active;
-        uint32_t nsid,sectors,pid;
+        uint32_t nsid,bytes,pid;
         uint64_t lba,deadline;
         const void *identity; /* Compared only; never dereferenced after EAGAIN. */
     } pending_read;
@@ -95,16 +95,6 @@ void nvme_interrupt_prepare(struct nvme_controller *controller);
  */
 void nvme_interrupt_stop(struct nvme_controller *controller);
 
-/** @brief Transfer a bounded namespace extent using owned full-width PRPs.
- * @param controller Stable initialized controller. @param nsid Namespace ID.
- * @param lba First 512-byte sector. @param sector_count Nonzero sectors within
- * controller->max_sectors (at most NVME_MAX_SECTORS).
- * @param buffer Current readable/writable extent.
- * @param write Nonzero for write. @return Zero, retryable -EAGAIN, or native errno. Caller pins
- * code/context and transport exclusion; controller owns queue lock and DMA,
- * failed STOP retains backing and code rather than using retired CPU memory.
- */
-int nvme_readwrite(struct nvme_controller *controller,uint32_t nsid,uint64_t lba,uint32_t sector_count,void *buffer,uint8_t write);
 /** @brief Flush one namespace through its serialized native queue.
  * @param controller Stable initialized controller. @param nsid Nonzero namespace.
  * @return Zero or native errno. Caller pins code/context/transport lifetime;

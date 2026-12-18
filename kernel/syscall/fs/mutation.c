@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "../internal.h"
+#include <linux/fs.h>
 
 /** @brief Authorize a directory mutation and its optional sticky target.
  * @param task Borrowed caller with stable filesystem credentials.
@@ -57,7 +58,7 @@ int64_t syscall_remove_object(struct vfs_namespace *ns,struct task *task,int32_t
  * @param oldname Source user pathname, captured by the retry scope.
  * @param newfd Destination relative directory descriptor or AT_FDCWD.
  * @param newname Destination user pathname, captured as a separate operand.
- * @param flags Linux renameat2 flags; nonzero atomics remain unsupported.
+ * @param flags Linux renameat2 flags; filesystem support determines admission.
  * @return Zero or negative errno. Final symlinks are renamed rather than
  * followed; trailing/type, parent/sticky DAC, mountpoint and cycle gates apply
  * before mutation. Both original parents survive retries. No locks span I/O.
@@ -65,7 +66,8 @@ int64_t syscall_remove_object(struct vfs_namespace *ns,struct task *task,int32_t
 int64_t syscall_rename_object(struct vfs_namespace *ns,struct task *task,int32_t oldfd,uint64_t oldname,
                                  int32_t newfd,uint64_t newname,uint32_t flags)
 {
-    if(flags)return -RELIEFOS_EOPNOTSUPP;
+    if((flags&~(RENAME_NOREPLACE|RENAME_EXCHANGE|RENAME_WHITEOUT)) ||
+       ((flags&RENAME_EXCHANGE) && flags!=RENAME_EXCHANGE))return -RELIEFOS_EINVAL;
     if(!task)return -RELIEFOS_ESRCH;
     struct vfs_lookup_result old_parent={0},new_parent={0};struct vfs_path source={0},target={0};
     int rc=resolve_user_object_at_flags(ns,task,oldfd,oldname,false,false,VFS_LOOKUP_PARENT,&old_parent);
@@ -84,8 +86,9 @@ int64_t syscall_rename_object(struct vfs_namespace *ns,struct task *task,int32_t
     if(!rc && new_parent.trailing && (vfs_path_node(&source)->type!=RELIEFOS_FS_TYPE_DIR ||
        (vfs_path_node(&target) && vfs_path_node(&target)->type!=RELIEFOS_FS_TYPE_DIR)))rc=-RELIEFOS_ENOTDIR;
     if(!rc)rc=syscall_mutation_parent(task,&old_parent.path,&source);
-    if(!rc)rc=syscall_mutation_parent(task,&new_parent.path,vfs_path_node(&target) ? &target : NULL);
-    if(!rc)rc=vfs_path_rename(ns,&source,&new_parent.path,new_parent.last);
+    if(!rc)rc=syscall_mutation_parent(task,&new_parent.path,
+        !(flags&RENAME_NOREPLACE) && vfs_path_node(&target) ? &target : NULL);
+    if(!rc)rc=vfs_path_rename2(ns,&source,&new_parent.path,new_parent.last,flags);
     vfs_path_put(&target);vfs_path_put(&source);vfs_path_put(&new_parent.path);vfs_path_put(&old_parent.path);return rc;
 }
 

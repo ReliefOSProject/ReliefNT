@@ -1,6 +1,7 @@
 #include <reliefnt/sound_service.h>
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <reliefnt/devfs.h>
+#include <reliefnt/fuse.h>
 
 /** @brief Encode a standard audio node as Linux ALSA major/minor device ID.
  * @param node Storage node carrying an audio control or PCM identity.
@@ -91,6 +92,7 @@ void devfs_stat_identity(struct linux_stat_abi *out,const struct storage_node *n
         case STORAGE_DEV_KIND_SERIAL:major=4;minor=64;break;
         case STORAGE_DEV_KIND_FB0:major=29;break;
         case STORAGE_DEV_KIND_MAPPER_CONTROL:major=10;minor=236;break;
+        case STORAGE_DEV_KIND_FUSE:major=FUSE_DEV_MAJOR;minor=FUSE_DEV_MINOR;break;
         case STORAGE_DEV_KIND_KEYBOARD:
         case STORAGE_DEV_KIND_MOUSE:
         case STORAGE_DEV_KIND_MOUSE_ABSOLUTE:

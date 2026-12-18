@@ -134,6 +134,9 @@ void task_lookup_scope_cancel(struct task *task)
 #endif
     if(task->waiting_queue)kernel_wait_queue_remove(task->waiting_queue,task);
     storage_drain_task_io(task->pid);
+#ifdef CONFIG_FUSE_FS
+    vfs_path_put(&old.created);
+#endif
     for(size_t i=0;i<2;++i)lookup_path_release(&old.paths[i]);
     while(old.extra) {
         struct task_lookup_extra *entry=old.extra;old.extra=entry->next;

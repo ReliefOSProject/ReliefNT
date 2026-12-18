@@ -24,6 +24,10 @@ static struct storage_inode_ref *storage_inode_for_node(const struct storage_nod
             } else if(!ref->unlinked && node->entry_id==ref->node.entry_id &&
                       node->type==ref->node.type &&
                       (!(node->flags & STORAGE_NODE_FLAG_ROOT) || node->first_cluster==ref->node.first_cluster))return ref;
+#ifdef CONFIG_FUSE_FS
+        } else if (node->flags&STORAGE_NODE_FLAG_FUSE) {
+            if (page_cache_same_inode(&ref->node,node)) return ref;
+#endif
         } else if(node->flags&STORAGE_NODE_FLAG_SQUASHFS) {
             if(ref->node.entry_id==node->entry_id)return ref;
         } else if(ref->node.first_cluster==node->first_cluster)return ref;
@@ -223,7 +227,9 @@ int storage_inode_get(const struct storage_node *node, struct storage_inode_ref 
         (node->type == RELIEFOS_FS_TYPE_FILE || node->type == RELIEFOS_FS_TYPE_DIR);
     bool clustered=storage_inode_clustered(node);
     bool squashfs=(node->flags&STORAGE_NODE_FLAG_SQUASHFS)!=0;
-    if (!(node->flags & (STORAGE_NODE_FLAG_EXT2 | STORAGE_NODE_FLAG_TMPFS)) && !optical && !clustered && !squashfs) return 0;
+    bool fuse=node->flags==STORAGE_NODE_FLAG_FUSE && node->type==RELIEFOS_FS_TYPE_FILE;
+    if (!(node->flags & (STORAGE_NODE_FLAG_EXT2 | STORAGE_NODE_FLAG_TMPFS)) &&
+        !optical && !clustered && !squashfs && !fuse) return 0;
     if ((node->flags & STORAGE_NODE_FLAG_EXT_FAMILY) && node->mount_generation &&
         (node->volume_id >= STORAGE_MAX_VOLUMES ||
          node->mount_generation != g_volumes[node->volume_id].mount_generation)) return -116;
@@ -247,12 +253,16 @@ int storage_inode_get(const struct storage_node *node, struct storage_inode_ref 
     if (!ref) {
         ref=kernel_malloc_accounted(sizeof(*ref));
         if(!ref){kernel_execution_unlock_irqrestore(flags);return -ENOMEM;}
-        struct storage_volume *previous=NULL;int ret=storage_select_node_volume(node,&previous);
-        if(!ret) {
-            const struct storage_filesystem_ops *ops=g_storage.fs_ops;
-            ret=!ops ? -EOPNOTSUPP : ops->hold_inode ? ops->hold_inode(&g_storage,node) : 0;
+        int ret=0;
+        if (!fuse) {
+            struct storage_volume *previous=NULL;
+            ret=storage_select_node_volume(node,&previous);
+            if(!ret) {
+                const struct storage_filesystem_ops *ops=g_storage.fs_ops;
+                ret=!ops ? -EOPNOTSUPP : ops->hold_inode ? ops->hold_inode(&g_storage,node) : 0;
+            }
+            storage_restore_volume(previous);
         }
-        storage_restore_volume(previous);
         if(ret){kernel_free(ref);kernel_execution_unlock_irqrestore(flags);return ret;}
         *ref=(struct storage_inode_ref){.node=*node,.read_only=optical||squashfs,.next=storage_inode_refs};
         storage_inode_refs=ref;

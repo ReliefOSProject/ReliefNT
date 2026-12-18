@@ -255,6 +255,19 @@ int64_t character_file_readv(struct character_file *handle,struct task *task,str
     return ops->readv ? ops->readv(task,file,vectors,count,positional,position,flags) : -EOPNOTSUPP;
 }
 
+/** @copydoc character_file_has_writev */
+bool character_file_has_writev(const struct character_file *handle)
+{ return handle->registration->descriptor->operations->writev!=NULL; }
+
+/** @copydoc character_file_writev */
+int64_t character_file_writev(struct character_file *handle,struct task *task,struct task_file *file,
+                              const struct iovec *vectors,uint64_t count,bool positional,
+                              uint64_t position,uint64_t flags)
+{
+    const struct character_file_operations *ops=handle->registration->descriptor->operations;
+    return ops->writev ? ops->writev(task,file,vectors,count,positional,position,flags) : -EOPNOTSUPP;
+}
+
 EXPORT_SYMBOL(character_device_register);
 EXPORT_SYMBOL(character_device_unregister);
 

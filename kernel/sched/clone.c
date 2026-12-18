@@ -458,6 +458,15 @@ int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flag
     child->sysv_sem = (struct task_sysv_sem_state){0};
     child->sysv_undo = NULL;
     child->syscall_file = NULL;
+#ifdef CONFIG_FUSE_FS
+    child->fuse_requests = NULL;
+    child->fuse_writer = NULL;
+    child->fuse_writer_connection = NULL;
+    child->fuse_closing = NULL;
+    child->fuse_unmount = NULL;
+    child->fuse_syscall_active = child->fuse_waiting = false;
+    child->fuse_fault_active = child->fuse_daemon_eagain = false;
+#endif
     child->module_file_inode = NULL;
     child->fifo_open_file = NULL;
     __builtin_memset(&child->regular_io, 0, sizeof(child->regular_io));

@@ -141,6 +141,9 @@ struct task_file {
     struct block_device_ref block_ref; /* Canonical OFD owns exact native device/code. */
     struct vfs_open_file *provider_file; /* Optional state shared by this canonical OFD. */
     struct character_file *character_file; /* Exact character provider owned once per canonical OFD. */
+#ifdef CONFIG_FUSE_FS
+    struct fuse_connection *fuse_connection; /* Owned by an open /dev/fuse description. */
+#endif
     bool inode_write_access; /* One writable lease per canonical OFD. */
     bool mount_write_access; /* Writer charge against path_ref's attachment. */
     bool notify_open; /* OPEN was published for this OFD; emit CLOSE only once. */
@@ -538,6 +541,9 @@ struct task_lookup_scope {
     struct task_lookup_path paths[2];
     struct task_lookup_extra *extra;
     struct vfs_namespace *ns; /* Owned from the first retained pathname operand. */
+#ifdef CONFIG_FUSE_FS
+    struct vfs_path created; /* O_CREAT committed before an asynchronous open. */
+#endif
     uint64_t number,args[6];
     uint64_t ioctl_deadline_us; /* Absolute deadline of a suspended driver wait. */
     uint64_t ioctl_target_sequence;
@@ -692,6 +698,17 @@ struct task {
         bool active, complete;
     } tcp_receive;
     struct task_file *syscall_file;
+#ifdef CONFIG_FUSE_FS
+    struct fuse_request *fuse_requests; /* Wire exchanges owned by the current invocation. */
+    struct fuse_inode *fuse_writer;
+    struct fuse_connection *fuse_writer_connection;
+    struct task_file *fuse_closing;
+    uint32_t fuse_closing_fd;
+    struct fuse_connection *fuse_unmount;
+    uint64_t fuse_generation;
+    uint64_t fuse_fault_address, fuse_fault_ip;
+    bool fuse_syscall_active, fuse_waiting, fuse_daemon_eagain, fuse_fault_active;
+#endif
     /* Owned inode/read-deny lease across finit_module snapshot I/O retries. */
     struct storage_inode_ref *module_file_inode;
     struct task_file *fifo_open_file; /* Unpublished endpoint held during FIFO rendezvous. */
@@ -701,7 +718,8 @@ struct task {
     uint32_t syscall_file_number;
     struct {
         uint64_t buffer, count, position, done;
-        bool active, cgroup_limit_applied;
+        bool active, cgroup_limit_applied, syncing;
+        int error_before_sync;
         uint32_t cgroup_command_bytes;
     } regular_io;
     struct task_vector_state *vector_io; /* Owned imported ordinary-file iovecs. */

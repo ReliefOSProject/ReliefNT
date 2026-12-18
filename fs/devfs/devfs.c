@@ -40,6 +40,9 @@ static const struct storage_dev_entry storage_dev_entries[] = {
     {"rtc",       STORAGE_DEV_KIND_RTC,      RELIEFOS_FS_TYPE_DEVICE, 0},
     {"driverctl", STORAGE_DEV_KIND_DRIVERCTL, RELIEFOS_FS_TYPE_DEVICE, 0},
     {"kmsg",      STORAGE_DEV_KIND_KMSG,      RELIEFOS_FS_TYPE_DEVICE, 0},
+#ifdef CONFIG_FUSE_FS
+    {"fuse",      STORAGE_DEV_KIND_FUSE,      RELIEFOS_FS_TYPE_DEVICE, 0},
+#endif
     {"gpu",         STORAGE_DEV_KIND_GPU,          RELIEFOS_FS_TYPE_DEVICE, 0},
     {"shm0",       STORAGE_DEV_KIND_SHM,          RELIEFOS_FS_TYPE_DEVICE, 0},
     {"stdin",     STORAGE_DEV_KIND_TTY,      RELIEFOS_FS_TYPE_DEVICE, 0},

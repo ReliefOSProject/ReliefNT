@@ -9,6 +9,7 @@
 #include <reliefnt/fsnotify_vfs.h>
 #include <reliefnt/seccomp.h>
 #include <reliefnt/storage_wait.h>
+#include <reliefnt/fuse.h>
 #include <linux/inotify.h>
 #include <linux/wait.h>
 
@@ -98,6 +99,9 @@ static int syscall_eagain_is_nonblocking_device(struct task *task,
         return 1;
     }
     if (file && (file->flags & RELIEFOS_O_NONBLOCK)) {
+#ifdef CONFIG_FUSE_FS
+        if (file->fuse_connection) return 1;
+#endif
         if (file->flags & (TASK_FILE_FLAG_PIPE |
                            TASK_FILE_FLAG_SOCKET_UNIX |
                            TASK_FILE_FLAG_SOCKET_INET |
@@ -381,6 +385,9 @@ static bool syscall_execute_locked(struct task *calling_task, struct trap_frame 
         number==LINUX_SYS_MMAP ? frame->r10 :
         number==LINUX_SYS_FCNTL ? frame->rsi : frame->rdx);
     task_lookup_scope_begin(calling_task,frame);
+#ifdef CONFIG_FUSE_FS
+    fuse_syscall_begin(calling_task);
+#endif
     uint64_t storage_generation=storage_wait_begin();
     storage_set_io_async_context(true);
     if (pin_error) {
@@ -433,6 +440,9 @@ static bool syscall_execute_locked(struct task *calling_task, struct trap_frame 
             result=KERNEL_SYSCALL_SWAP_CONTENDED;
     }
 #endif
+#ifdef CONFIG_FUSE_FS
+    if (fuse_syscall_end(calling_task,result==-RELIEFOS_EAGAIN)) result=KERNEL_SYSCALL_BLOCKED;
+#endif
     bool module_file_io_retry=number==LINUX_SYS_FINIT_MODULE && result==MODULE_FILE_IO_RETRY;
     bool mmap_file_io_retry=number==LINUX_SYS_MMAP && result==KERNEL_MMAP_FILE_IO_RETRY;
     bool path_retry=number==LINUX_SYS_OPENAT2 && result==KERNEL_SYSCALL_PATH_RETRY;
@@ -460,6 +470,8 @@ static bool syscall_execute_locked(struct task *calling_task, struct trap_frame 
     eagain_from_nonblocking =
         path_retry || (result == -RELIEFOS_EAGAIN &&
         syscall_eagain_is_nonblocking_device(sched_current_task(),number,frame->rdi));
+    if (result==-LINUX_EAGAIN && fuse_daemon_replied_eagain(calling_task))
+        eagain_from_nonblocking=1;
     if (prerequisite_retry || exec_commit_retry) eagain_from_nonblocking = 0;
     /* Memory quota, provider and checked-prefault EAGAINs are final errors.
      * A separate mmap marker keeps the existing file-metadata retry intact. */

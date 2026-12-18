@@ -16,6 +16,14 @@ extern bool syscall_mm_unmap_file_page(const struct storage_node *, uint64_t, ui
 #define PAGE_CACHE_MAX 4096u
 #define PAGE_CACHE_OVERFLOW_ENTRIES 64u
 #define PAGE_CACHE_PAGE_SIZE 4096ULL
+enum cache_writeback_state {
+    CACHE_WB_NONE,
+    CACHE_WB_SYNC,
+    CACHE_WB_WRITTEN,
+    CACHE_WB_ASYNC,
+    CACHE_WB_REDIRTY,
+};
+
 #define PAGE_CACHE_BUFFERED_MAX_PAGES (256u * 1024u * 1024u / PAGE_CACHE_PAGE_SIZE)
 
 struct page_cache_overflow;
@@ -439,7 +447,8 @@ static bool reloadable_node(const struct storage_node *node)
 {
     uint32_t flags = node->flags;
     return node->type == RELIEFOS_FS_TYPE_FILE &&
-           (flags == STORAGE_NODE_FLAG_FAT32 || flags == STORAGE_NODE_FLAG_EXT2 ||
+           (flags == STORAGE_NODE_FLAG_FUSE ||
+            flags == STORAGE_NODE_FLAG_FAT32 || flags == STORAGE_NODE_FLAG_EXT2 ||
             flags == STORAGE_NODE_FLAG_EXFAT ||
             flags == (STORAGE_NODE_FLAG_EXFAT | STORAGE_NODE_FLAG_EXFAT_NOFAT));
 }
@@ -984,6 +993,7 @@ void page_cache_note_write(uint64_t phys)
             ++cache_report.dirty;
         }
         entry->clean = 0;
+        if (entry->writeback == CACHE_WB_ASYNC) entry->writeback = CACHE_WB_REDIRTY;
     }
     kernel_spin_unlock_irqrestore(&cache_lock, flags);
 }
@@ -1181,6 +1191,44 @@ bool page_cache_writeback_pending(uint64_t phys)
     return pending;
 }
 
+#ifdef CONFIG_FUSE_FS
+/** @copydoc page_cache_async_begin */
+bool page_cache_async_begin(const struct storage_node *node, uint64_t start, uint64_t end,
+                            struct page_cache_async_page *out)
+{
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&cache_lock, &flags);
+    for (struct page_cache_entry *entry = dirty_head; entry; entry = entry->dirty_next) {
+        if (entry->retired || entry->writeback || entry->offset >= end ||
+            (entry->offset < start && start - entry->offset >= PAGE_CACHE_PAGE_SIZE) ||
+            !page_cache_same_inode(node, &entry->node)) continue;
+        retain_entry(entry);
+        entry->writeback = CACHE_WB_ASYNC;
+        *out = (struct page_cache_async_page){entry->offset, entry->phys, entry->valid_bytes};
+        kernel_spin_unlock_irqrestore(&cache_lock, flags);
+        return true;
+    }
+    kernel_spin_unlock_irqrestore(&cache_lock, flags);
+    return false;
+}
+
+/** @copydoc page_cache_async_end */
+void page_cache_async_end(uint64_t physical, bool success)
+{
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&cache_lock, &flags);
+    struct page_cache_entry *entry = find_phys(physical);
+    if (success && entry->writeback == CACHE_WB_ASYNC) {
+        clear_dirty(entry);
+        entry->stale = false;
+        entry->clean = !entry->retired;
+    }
+    entry->writeback = CACHE_WB_NONE;
+    kernel_spin_unlock_irqrestore(&cache_lock, flags);
+    page_cache_release(physical);
+}
+#endif
+
 int page_cache_writeback(uint32_t volume, const struct storage_node *node,
                          uint64_t start, uint64_t end, uint32_t budget,
                          const struct page_cache_writeback_ops *ops, void *context)
@@ -1190,10 +1238,11 @@ int page_cache_writeback(uint32_t volume, const struct storage_node *node,
     kernel_spin_lock_irqsave(&cache_lock, &flags);
     for (struct page_cache_entry *entry = dirty_head; entry && selected < budget;
          entry = entry->dirty_next) {
-        if (entry->retired || !reloadable_node(&entry->node) || entry->node.volume_id != volume || entry->offset >= end ||
+        if (entry->retired || entry->writeback || !reloadable_node(&entry->node) ||
+            entry->node.volume_id != volume || entry->offset >= end ||
             (entry->offset < start && start - entry->offset >= PAGE_CACHE_PAGE_SIZE) ||
             (node && !page_cache_same_inode(node, &entry->node))) continue;
-        entry->writeback = 1;
+        entry->writeback = CACHE_WB_SYNC;
         ++selected;
     }
     kernel_spin_unlock_irqrestore(&cache_lock, flags);
@@ -1204,11 +1253,11 @@ int page_cache_writeback(uint32_t volume, const struct storage_node *node,
     ops->protect(volume, node, start, end);
     int error = 0;
     for (struct page_cache_entry *entry = dirty_head; entry; entry = entry->dirty_next) {
-        if (!entry->writeback) continue;
+        if (entry->writeback != CACHE_WB_SYNC) continue;
         const void *bytes = mm_phys_to_virt(entry->phys);
         int rc = entry->valid_bytes ?
             ops->write(&entry->node, entry->offset, bytes, entry->valid_bytes) : 0;
-        if (!rc) entry->writeback = 2;
+        if (!rc) entry->writeback = CACHE_WB_WRITTEN;
         else if (!error) error = rc;
     }
     int sync_error = ops->sync(context);
@@ -1218,13 +1267,16 @@ int page_cache_writeback(uint32_t volume, const struct storage_node *node,
     for (struct page_cache_entry *entry = dirty_head, *next; entry; entry = next) {
         next = entry->dirty_next;
         bool was_last = entry == last;
-        if (entry->writeback == 2 && !sync_error) {
+        if (entry->writeback == CACHE_WB_WRITTEN && !sync_error) {
             clear_dirty(entry);
             entry->stale = false;
             entry->clean = !entry->retired && reloadable_node(&entry->node);
             if (reclaimable(entry)) idle_add(entry);
-        } else if (entry->writeback) defer_dirty(entry);
-        entry->writeback = 0;
+        } else if (entry->writeback == CACHE_WB_SYNC || entry->writeback == CACHE_WB_WRITTEN) {
+            defer_dirty(entry);
+        }
+        if (entry->writeback == CACHE_WB_SYNC || entry->writeback == CACHE_WB_WRITTEN)
+            entry->writeback = CACHE_WB_NONE;
         if (was_last) break;
     }
     kernel_spin_unlock_irqrestore(&cache_lock, flags);
@@ -1426,16 +1478,20 @@ uint64_t page_cache_pressure_epoch(void)
     return result;
 }
 
-/* Walk the inode or volume by identity. The execution writer excludes new
- * file-page publication and volume reuse across the unlocked releases. */
+/** @brief Invalidate the matching clean cache entries under execution ownership.
+ * @param volume Backing volume. @param node Optional exact inode identity.
+ * @param start First invalid byte. @param end Exclusive byte limit.
+ * @param stale_pins Mark clean pinned entries for reload.
+ * @param unmap Revoke reclaimable mappings before the next fault.
+ */
 static void invalidate_entries(uint32_t volume, const struct storage_node *node,
-                               uint64_t start, uint64_t end, bool stale_pins)
+                               uint64_t start, uint64_t end, bool stale_pins, bool unmap)
 {
     struct storage_node key = node ? *node : (struct storage_node){.volume_id = volume};
     uint64_t cursor = start & ~(PAGE_CACHE_PAGE_SIZE - 1);
     for (;;) {
         struct page_cache_overflow *empty = NULL;
-        uint64_t flags, physical = 0;
+        uint64_t flags, physical = 0, mapped = 0;
         kernel_spin_lock_irqsave(&cache_lock, &flags);
         struct page_cache_entry *entry = find_key_at_or_after(&key, cursor);
         if (!entry || entry->node.volume_id != volume ||
@@ -1447,9 +1503,18 @@ static void invalidate_entries(uint32_t volume, const struct storage_node *node,
         cursor = entry->offset + 1;
         if (reclaimable(entry))
             physical = detach_and_trim(entry, &empty);
-        else if (stale_pins && entry->clean)
+        else if (stale_pins && entry->clean) {
             entry->stale = true;
+            if (unmap && syscall_mm_unmap_file_page) {
+                retain_entry(entry);
+                mapped = entry->phys;
+            }
+        }
         kernel_spin_unlock_irqrestore(&cache_lock, flags);
+        if (mapped) {
+            syscall_mm_unmap_file_page(&key, cursor - 1, mapped, NULL);
+            page_cache_release(mapped);
+        }
         if (physical) mm_free_page(physical);
         kernel_free(empty);
     }
@@ -1457,18 +1522,25 @@ static void invalidate_entries(uint32_t volume, const struct storage_node *node,
 
 void page_cache_invalidate_node(const struct storage_node *node)
 {
-    if (node) invalidate_entries(node->volume_id, node, 0, UINT64_MAX, false);
+    if (node) invalidate_entries(node->volume_id, node, 0, UINT64_MAX, false, false);
 }
 
 void page_cache_invalidate_data(const struct storage_node *node, uint64_t offset, uint64_t length)
 {
     if (node && length && length <= UINT64_MAX - offset)
-        invalidate_entries(node->volume_id, node, offset, offset + length, true);
+        invalidate_entries(node->volume_id, node, offset, offset + length, true, false);
+}
+
+/** @copydoc page_cache_invalidate_mappings */
+void page_cache_invalidate_mappings(const struct storage_node *node, uint64_t offset, uint64_t length)
+{
+    if (node && length && length <= UINT64_MAX - offset)
+        invalidate_entries(node->volume_id, node, offset, offset + length, true, true);
 }
 
 void page_cache_invalidate_volume(uint32_t volume)
 {
-    invalidate_entries(volume, NULL, 0, UINT64_MAX, true);
+    invalidate_entries(volume, NULL, 0, UINT64_MAX, true, false);
 }
 
 /* Retire terminal identities while leaving their outstanding physical pins

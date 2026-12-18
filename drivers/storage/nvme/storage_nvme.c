@@ -531,15 +531,15 @@ static int nvme_reinitialize_controller(struct nvme_controller *controller)
 
 /** @brief Bound transfers by Identify Controller MDTS and owned DMA capacity.
  * @param mdts Controller's MDTS byte; zero advertises no protocol limit.
- * @return Maximum 512-byte sectors, at most NVME_MAX_SECTORS. Initialization
+ * @return Maximum bytes, at most NVME_MAX_IO_BYTES. Initialization
  * already rejects CAP.MPSMIN != 0, so MDTS units are exactly 4096 bytes.
  * Large exponents saturate before shifting and cannot overflow the bound.
  */
 static uint32_t nvme_transfer_limit(uint8_t mdts)
 {
-    if (!mdts || mdts >= 32u) return NVME_MAX_SECTORS;
-    uint64_t sectors = (uint64_t)(NVME_PAGE_SIZE / SECTOR_SIZE) << mdts;
-    return sectors < NVME_MAX_SECTORS ? (uint32_t)sectors : NVME_MAX_SECTORS;
+    if (!mdts || mdts >= 32u) return NVME_MAX_IO_BYTES;
+    uint64_t bytes = (uint64_t)NVME_PAGE_SIZE << mdts;
+    return bytes < NVME_MAX_IO_BYTES ? (uint32_t)bytes : NVME_MAX_IO_BYTES;
 }
 
 /** @brief Validate native NVMe capabilities and create owned queues/data pages.
@@ -624,16 +624,16 @@ static int nvme_initialize_controller(struct nvme_controller *controller)
     ret = nvme_identify(controller, 0, NVME_IDENTIFY_CONTROLLER,
                         controller->identify_buffer, controller->identify_phys);
     if (ret < 0) goto fail;
-    controller->max_sectors = nvme_transfer_limit(controller->identify_buffer[77u]);
+    controller->max_bytes = nvme_transfer_limit(controller->identify_buffer[77u]);
     controller->namespace_count = storage_get_u32(controller->identify_buffer + 516u);
     nvme_copy_model(controller->model, controller->identify_buffer + 24u);
     if (!controller->model[0]) {
         storage_copy_text(controller->model, sizeof(controller->model), "NVMe Controller");
     }
-    console_info("[reliefnt] NVMe controller ready pci=%u:%u.%u model=\"%s\" namespaces=%u qdepth=%u max_sectors=%u irq=%s\n",
+    console_info("[reliefnt] NVMe controller ready pci=%u:%u.%u model=\"%s\" namespaces=%u qdepth=%u max_bytes=%u irq=%s\n",
                    controller->bus, controller->slot, controller->function,
                    controller->model, controller->namespace_count, controller->queue_depth,
-                   controller->max_sectors,
+                   controller->max_bytes,
                    controller->irq_mode==1 ? "msix" : controller->irq_mode==2 ? "msi" : "poll");
     return 0;
 
@@ -698,7 +698,7 @@ static int nvme_pending_finish(struct nvme_controller *c,void *destination,bool 
         if(rc!=-11) {
             if(!rc && destination) {
                 nvme_memory_barrier();
-                storage_memcpy(destination,c->io_buffer,(size_t)c->pending_read.sectors*SECTOR_SIZE);
+                storage_memcpy(destination,c->io_buffer,c->pending_read.bytes);
             }
             c->pending_read.active=false;
             return rc;
@@ -715,35 +715,36 @@ static int nvme_pending_finish(struct nvme_controller *c,void *destination,bool 
     return -5;
 }
 
+struct nvme_namespace {
+    struct nvme_controller *controller;
+    uint32_t nsid;
+    struct block_device_registration registration;
+};
+
 /** @brief Submit or resume one DMA-owned namespace transfer under controller lock.
- * @param controller Ready controller. @param nsid Namespace identity.
- * @param lba First sector. @param sector_count Bounded sector count.
+ * @param ns Registered namespace with immutable logical block geometry.
+ * @param lba First logical block. @param count Number of logical blocks.
  * @param buffer Current valid CPU buffer; saved pointer is identity only.
  * @param write Nonzero stages and completes a synchronous write.
  * @return Zero, -EAGAIN for replayable read, or native errno.
  */
-static int nvme_readwrite_once(struct nvme_controller *controller, uint32_t nsid,
-                               uint64_t lba, uint32_t sector_count, void *buffer,
-                               uint8_t write)
+static int nvme_readwrite_once(const struct nvme_namespace *ns, uint64_t lba,
+                               uint32_t count, void *buffer, bool write)
 {
+    struct nvme_controller *controller=ns->controller;
+    const struct block_device_info *info=&ns->registration.info;
     struct nvme_command command;
-    uint64_t bytes;
     int ret;
-    if (!controller || !controller->ready || !controller->io_buffer || !buffer ||
-        nsid == 0 || sector_count == 0 || sector_count > controller->max_sectors ||
-        sector_count > NVME_MAX_SECTORS) {
+    if (!controller->ready || !controller->io_buffer || !buffer ||
+        !count || count>info->max_blocks || lba>=info->blocks || count>info->blocks-lba) {
         return -22;
     }
-    bytes = (uint64_t)sector_count * SECTOR_SIZE;
-    if (bytes > (uint64_t)controller->io_buffer_pages * NVME_PAGE_SIZE ||
-        lba + sector_count < lba) {
-        return -22;
-    }
+    uint32_t bytes=count*info->block_size;
     bool asynchronous=!write && storage_async_can_yield();
     if(controller->pending_read.active) {
         bool matches=!write && controller->pending_read.pid==sched_current_pid() &&
-            controller->pending_read.nsid==nsid && controller->pending_read.lba==lba &&
-            controller->pending_read.sectors==sector_count && controller->pending_read.identity==buffer;
+            controller->pending_read.nsid==ns->nsid && controller->pending_read.lba==lba &&
+            controller->pending_read.bytes==bytes && controller->pending_read.identity==buffer;
         ret=nvme_pending_finish(controller,matches ? buffer : NULL,asynchronous);
         if(matches || ret)return ret;
     }
@@ -753,10 +754,10 @@ static int nvme_readwrite_once(struct nvme_controller *controller, uint32_t nsid
     }
     storage_memzero(&command, sizeof(command));
     command.cdw0 = write ? NVME_IO_WRITE : NVME_IO_READ;
-    command.nsid = nsid;
+    command.nsid = ns->nsid;
     command.cdw10 = (uint32_t)lba;
     command.cdw11 = (uint32_t)(lba >> 32);
-    command.cdw12 = sector_count - 1u;
+    command.cdw12 = count - 1u;
     ret = nvme_prepare_prp(controller, bytes, &command);
     if (ret < 0) {
         return ret;
@@ -764,32 +765,32 @@ static int nvme_readwrite_once(struct nvme_controller *controller, uint32_t nsid
     if(write)return nvme_submit_locked(controller,0,&command);
     ret=nvme_queue_issue(controller,&command);
     if(ret)return ret;
-    controller->pending_read.active=true;controller->pending_read.nsid=nsid;
-    controller->pending_read.lba=lba;controller->pending_read.sectors=sector_count;
+    controller->pending_read.active=true;controller->pending_read.nsid=ns->nsid;
+    controller->pending_read.lba=lba;controller->pending_read.bytes=bytes;
     controller->pending_read.pid=sched_current_pid();controller->pending_read.identity=buffer;
     controller->pending_read.deadline=time_ticks()+5u*RELIEFNT_TICK_HZ;
     return nvme_pending_finish(controller,buffer,asynchronous);
 }
 
 /** @brief Serialize a namespace transfer and recover non-retryable command errors.
- * @param controller Stable pinned controller. @param nsid Nonzero namespace.
- * @param lba First sector. @param sector_count Bounded nonzero sector count.
+ * @param ns Stable pinned namespace. @param lba First logical block.
+ * @param count Bounded nonzero logical block count.
  * @param buffer Current valid read/write bytes. @param write Nonzero for writes.
  * @return Zero, -EAGAIN retaining an owned read, or native errno. Transport and
  * execution ownership are supplied by caller; failed STOP retains all DMA.
  */
-int nvme_readwrite(struct nvme_controller *controller, uint32_t nsid,
-                          uint64_t lba, uint32_t sector_count, void *buffer,
-                          uint8_t write)
+static int nvme_readwrite(const struct nvme_namespace *ns, uint64_t lba,
+                          uint32_t count, void *buffer, bool write)
 {
+    struct nvme_controller *controller=ns->controller;
     int ret;
     kernel_spin_lock(&controller->lock);
-    ret = nvme_readwrite_once(controller, nsid, lba, sector_count, buffer, write);
+    ret = nvme_readwrite_once(ns, lba, count, buffer, write);
     if (ret < 0 && ret != -11 && controller->ready) {
         /* A timed out command has no safe completion ownership. Rebuild both
          * queues, then retry once with a fresh command id and phase state. */
         if (nvme_reinitialize_controller(controller) == 0) {
-            ret = nvme_readwrite_once(controller, nsid, lba, sector_count, buffer, write);
+            ret = nvme_readwrite_once(ns, lba, count, buffer, write);
         }
     }
     kernel_spin_unlock(&controller->lock);
@@ -818,8 +819,13 @@ int nvme_flush_cache(struct nvme_controller *controller, uint32_t nsid)
     return ret;
 }
 
-static int nvme_namespace_usable(struct nvme_controller *controller, uint32_t nsid,
-                                 uint64_t *out_sectors)
+/** @brief Identify a namespace's logical block geometry without protection metadata.
+ * @param controller Stable initialized controller. @param nsid Namespace identity.
+ * @param out_blocks Writable logical block count. @param out_block_size Writable block size in bytes.
+ * @return Zero for usable media or negative errno. Outputs are only written on success.
+ */
+static int nvme_namespace_geometry(struct nvme_controller *controller, uint32_t nsid,
+                                   uint64_t *out_blocks, uint32_t *out_block_size)
 {
     uint64_t nsze;
     uint32_t format;
@@ -827,7 +833,7 @@ static int nvme_namespace_usable(struct nvme_controller *controller, uint32_t ns
     uint16_t metadata_size;
     uint8_t lbads;
     int ret;
-    if (!controller || !out_sectors || !nsid) {
+    if (!controller || !out_blocks || !out_block_size || !nsid) {
         return -22;
     }
     ret = nvme_identify(controller, nsid, NVME_IDENTIFY_NAMESPACE,
@@ -837,7 +843,8 @@ static int nvme_namespace_usable(struct nvme_controller *controller, uint32_t ns
     }
     nsze = (uint64_t)storage_get_u32(controller->identify_buffer) |
            ((uint64_t)storage_get_u32(controller->identify_buffer + 4u) << 32);
-    format = controller->identify_buffer[26u] & 0x0fu;
+    uint8_t flbas=controller->identify_buffer[26u];
+    format=(flbas&0x0fu)|((flbas&0x60u)>>1u);
     if (format > controller->identify_buffer[25u]) {
         return -5;
     }
@@ -845,20 +852,15 @@ static int nvme_namespace_usable(struct nvme_controller *controller, uint32_t ns
     metadata_size = (uint16_t)(controller->identify_buffer[offset] |
                                ((uint16_t)controller->identify_buffer[offset + 1u] << 8));
     lbads = controller->identify_buffer[offset + 2u];
-    if (!nsze || lbads != 9u || metadata_size != 0u) {
+    if (!nsze || lbads<9u || lbads>12u || metadata_size != 0u) {
         console_warn("[reliefnt] NVMe namespace %u skipped: sectors=%llu lbads=%u metadata=%u\n",
                        nsid, (unsigned long long)nsze, lbads, metadata_size);
         return -95;
     }
-    *out_sectors = nsze;
+    *out_blocks = nsze;
+    *out_block_size = 1u << lbads;
     return 0;
 }
-
-struct nvme_namespace {
-    struct nvme_controller *controller;
-    uint32_t nsid;
-    struct block_device_registration registration;
-};
 
 /** @brief Read a namespace extent through controller-owned PRP/DMA backing.
  * @param context Stable owned namespace. @param first First sector.
@@ -868,8 +870,7 @@ struct nvme_namespace {
  */
 static int nvme_block_read(void *context,uint64_t first,uint32_t count,void *buffer)
 {
-    struct nvme_namespace *ns=context;
-    return nvme_readwrite(ns->controller,ns->nsid,first,count,buffer,0);
+    return nvme_readwrite(context,first,count,buffer,false);
 }
 /** @brief Write one validated namespace extent from current readable kernel bytes.
  * @param context Stable owned namespace. @param first First sector.
@@ -879,8 +880,7 @@ static int nvme_block_read(void *context,uint64_t first,uint32_t count,void *buf
  */
 static int nvme_block_write(void *context,uint64_t first,uint32_t count,const void *buffer)
 {
-    struct nvme_namespace *ns=context;
-    return nvme_readwrite(ns->controller,ns->nsid,first,count,(void *)buffer,1);
+    return nvme_readwrite(context,first,count,(void *)buffer,true);
 }
 /** @brief Flush one registered namespace after filesystem writeback completes.
  * @param context Stable owned namespace under exact block/code lifetime.
@@ -922,12 +922,13 @@ static void nvme_namespace_release(void *context) {kernel_free(context);}
  */
 static int nvme_register_namespace(struct nvme_controller *controller,uint32_t nsid)
 {
-    uint64_t sectors;
-    if(nvme_namespace_usable(controller,nsid,&sectors)<0)return 0;
+    uint64_t blocks;
+    uint32_t block_size;
+    if(nvme_namespace_geometry(controller,nsid,&blocks,&block_size)<0)return 0;
     struct nvme_namespace *ns=kernel_malloc(sizeof(*ns));if(!ns)return -12;
     *ns=(struct nvme_namespace){.controller=controller,.nsid=nsid,.registration={
-        .info={.device=block_device_allocate_number(false),.blocks=sectors,.block_size=512,
-            .max_blocks=controller->max_sectors,.flags=BLOCK_DEVICE_SWAP_SAFE,
+        .info={.device=block_device_allocate_number(false),.blocks=blocks,.block_size=block_size,
+            .max_blocks=controller->max_bytes/block_size,.flags=BLOCK_DEVICE_SWAP_SAFE,
             .transport=STORAGE_TRANSPORT_NVME,
             .bus=controller->bus,.slot=controller->slot,.function=controller->function,
             .port=nsid<256 ? nsid : 255,.controller=controller->controller_index,.namespace_id=nsid},
@@ -937,8 +938,8 @@ static int nvme_register_namespace(struct nvme_controller *controller,uint32_t n
     if(rc){kernel_free(ns);return rc;}
     rc=register_block_device(&ns->registration);
     if(rc && !THIS_MODULE)kernel_free(ns);
-    if(!rc)console_info("[nvme] registered pci=%u:%u.%u nsid=%u sectors=%llu model=%s\n",
-        controller->bus,controller->slot,controller->function,nsid,(unsigned long long)sectors,controller->model);
+    if(!rc)console_info("[nvme] registered pci=%u:%u.%u nsid=%u blocks=%llu block_size=%u model=%s\n",
+        controller->bus,controller->slot,controller->function,nsid,(unsigned long long)blocks,block_size,controller->model);
     return rc;
 }
 

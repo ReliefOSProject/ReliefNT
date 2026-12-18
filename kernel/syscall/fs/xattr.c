@@ -22,12 +22,41 @@ static int xattr_get_permission(struct task *task,const struct vfs_path *path,
     if (!__builtin_strncmp(name,"trusted.",8)) return privileged ? 0 : -LINUX_ENODATA;
     if (!__builtin_strncmp(name,"security.",9)) return 0;
     if (posix_acl_name(name)) return 0;
+#ifdef CONFIG_FUSE_FS
+    if ((vfs_path_node(path)->flags&STORAGE_NODE_FLAG_FUSE) && !__builtin_strncmp(name,"system.ntfs_",12))
+        return fs_permissions_check_path(task,path,FS_ACCESS_READ,false);
+#endif
     if (__builtin_strncmp(name,"user.",5)) return -RELIEFOS_EOPNOTSUPP;
     const struct storage_node *node=vfs_path_node(path);
     if (node->type!=RELIEFOS_FS_TYPE_FILE && node->type!=RELIEFOS_FS_TYPE_DIR)
         return -LINUX_ENODATA;
     return fs_permissions_check_path(task,path,4,false);
 }
+
+#ifdef CONFIG_FUSE_FS
+/** @brief Authorize a non-ACL mutation that the FUSE daemon will execute.
+ * @param task Caller with stable credentials. @param path Actual inode.
+ * @param name Qualified attribute name. @param privileged CAP_SYS_ADMIN.
+ * @return Zero or negative permission, type, namespace or provider errno. */
+static int xattr_fuse_write_permission(struct task *task,const struct vfs_path *path,
+                                       const char *name,bool privileged)
+{
+    const struct storage_node *node=vfs_path_node(path);
+    if (!(node->flags&STORAGE_NODE_FLAG_FUSE)) return -LINUX_EOPNOTSUPP;
+    if (!__builtin_strncmp(name,"trusted.",8) || !__builtin_strncmp(name,"system.ntfs_",12))
+        return privileged ? 0 : -LINUX_EPERM;
+    if (__builtin_strncmp(name,"user.",5)) return -LINUX_EOPNOTSUPP;
+    if (node->type!=RELIEFOS_FS_TYPE_FILE && node->type!=RELIEFOS_FS_TYPE_DIR) return -LINUX_EPERM;
+    if (node->type==RELIEFOS_FS_TYPE_DIR) {
+        struct reliefos_permissions mode;
+        int rc=vfs_path_permissions(path,&mode,false);
+        if (rc) return rc;
+        if ((mode.mode&01000) && task->fsuid!=mode.uid &&
+            !(task_initial_capabilities(task)&(1ull<<CAP_FOWNER))) return -LINUX_EPERM;
+    }
+    return fs_permissions_check_path(task,path,FS_ACCESS_WRITE,false);
+}
+#endif
 
 /** @brief Translate named ACL IDs between the caller and the filesystem.
  * @param task Caller with stable user namespace. @param bytes Owned ACL value.
@@ -144,9 +173,15 @@ int64_t syscall_xattr(struct vfs_namespace *ns,struct task *task,uint64_t number
     bool is_acl=!rc && !list && posix_acl_name(name.text);
     bool clear_setgid=false;
     if (!rc && mutation) {
-        if(vfs_path_mount_flags(path)&MS_RDONLY)rc=-RELIEFOS_EROFS;
-        else if(!is_acl)rc=-RELIEFOS_EOPNOTSUPP;
-        else rc=xattr_acl_permission(task,path,&clear_setgid);
+        if (vfs_path_mount_flags(path)&MS_RDONLY) rc=-RELIEFOS_EROFS;
+        else if (set && size>XATTR_BUFFER_MAX) rc=-LINUX_E2BIG;
+        else if (set && ((uint32_t)a4&~3u)) rc=-LINUX_EINVAL;
+        else if (is_acl) rc=xattr_acl_permission(task,path,&clear_setgid);
+#ifdef CONFIG_FUSE_FS
+        else rc=xattr_fuse_write_permission(task,path,name.text,privileged);
+#else
+        else rc=-RELIEFOS_EOPNOTSUPP;
+#endif
     } else if (!rc && !list) {
         rc=xattr_get_permission(task,path,name.text,privileged);
     }
@@ -161,13 +196,16 @@ int64_t syscall_xattr(struct vfs_namespace *ns,struct task *task,uint64_t number
                 rc=task_lookup_user_bytes(task,a2,capacity,&data);
                 if(!rc) {
                     __builtin_memcpy(buffer,data.text,capacity);
-                    rc=xattr_map_acl(task,buffer,capacity,true);
+                    if (is_acl) rc=xattr_map_acl(task,buffer,capacity,true);
                 }
                 kernel_free(data.allocation);
             }
             /* Linux handles ACLs through the ACL API, where CREATE/REPLACE
              * flags are ignored and a zero-length value removes the ACL. */
-            if(!rc)rc=vfs_path_set_acl(path,name.text,buffer,capacity,clear_setgid);
+            if (!rc && is_acl) rc=vfs_path_set_acl(path,name.text,buffer,capacity,clear_setgid);
+#ifdef CONFIG_FUSE_FS
+            if (!rc && !is_acl) rc=vfs_path_setxattr(path,name.text,buffer,capacity,set ? (uint32_t)a4 : 0,!set);
+#endif
         } else if (list) {
             rc=vfs_path_listxattr(path,buffer,capacity,&length,privileged);
         } else {

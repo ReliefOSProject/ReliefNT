@@ -1,4 +1,5 @@
 #include "internal.h"
+#include <reliefnt/fuse.h>
 #include <reliefnt/devfs.h>
 #include <reliefnt/heap.h>
 #include <reliefnt/storage_context.h>
@@ -719,6 +720,9 @@ int storage_disk_block_write(uint32_t disk_id, int32_t partition_index,
                              uint32_t *out_written)
 {
     if(out_written)*out_written=0;
+#ifdef CONFIG_FUSE_FS
+    if (length && !fuse_disk_write_allowed(disk_id,partition_index)) return -16;
+#endif
     struct block_device_ref ref={0};int rc=storage_disk_block_get(disk_id,&ref);
     if(!rc && (disk_id&STORAGE_BLOCK_OPTICAL_BIT))rc=-30;
     else if(!rc)rc=storage_disk_block_write_owned(disk_id,partition_index,offset,buffer,length,out_written,&ref);

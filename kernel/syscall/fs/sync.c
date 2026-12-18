@@ -26,6 +26,9 @@ int64_t syscall_sync_object(struct vfs_namespace *ns,struct task *task,uint64_t 
     if(!filesystem && (file->flags&TASK_FILE_FLAG_PATH))return -RELIEFOS_EBADF;
     if(!filesystem && (file->flags&TASK_FILE_FLAG_DEV_BLOCK))
         return storage_sync_disk(STORAGE_BLOCK_DISK_ID(file->node.volume_id));
+#ifdef CONFIG_FUSE_FS
+    if(!filesystem && file->provider_file)return vfs_file_sync(file->provider_file,number==LINUX_SYS_FDATASYNC);
+#endif
     if(vfs_path_node(&file->path_ref))return vfs_path_sync(&file->path_ref,filesystem,number==LINUX_SYS_FDATASYNC);
     /* Anonymous pipes/socket/event descriptions belong to builtin pseudo
      * superblocks with no persistent state, but have no inode fsync method. */

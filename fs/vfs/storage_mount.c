@@ -3,6 +3,7 @@
 #include "../../block/core/storage_internal.h"
 #include <linux/errno.h>
 #include <reliefnt/fs_type.h>
+#include <reliefnt/fuse.h>
 #include <reliefnt/heap.h>
 #include "mount_internal.h"
 
@@ -201,6 +202,9 @@ int storage_new_block_mount(uint32_t disk,uint32_t partition,const char *filesys
                                uint64_t flags,struct vfs_mount **out)
 {
     if(!out)return -EINVAL;*out=NULL;
+#ifdef CONFIG_FUSE_FS
+    if (fuse_disk_busy(disk,(int32_t)partition)) return -EBUSY;
+#endif
     const uint64_t supported=MS_RDONLY|MS_NOSUID|MS_NODEV|MS_NOEXEC|MS_SYNCHRONOUS|MS_DIRSYNC|
         MS_NOATIME|MS_NODIRATIME|MS_RELATIME|MS_STRICTATIME|MS_LAZYTIME;
     if(flags&~supported)return -EOPNOTSUPP;

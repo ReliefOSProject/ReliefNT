@@ -15,6 +15,7 @@
 #include <reliefnt/coredump.h>
 #include <reliefnt/smp.h>
 #include <reliefnt/futex.h>
+#include <reliefnt/fuse.h>
 #include <reliefnt/wait.h>
 #include <reliefnt/lock.h>
 #include <reliefnt/syscall.h>
@@ -551,6 +552,10 @@ static int signal_deliver_pending_locked(struct task *task, struct trap_frame *f
         }
         action = signal_action(task, sig);
         bool tracing = !resumed && task->ptrace_tracer_pid && ptrace_signal_stop;
+#ifdef CONFIG_FUSE_FS
+        if (!tracing && action && action->handler > 1 && fuse_defer_caught_signal(task))
+            return 0;
+#endif
         if (prepare && !tracing) {
             if (action && action->handler > 1) {
                 ret = signal_prepare_frame(task, action, frame);

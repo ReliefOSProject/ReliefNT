@@ -2,11 +2,31 @@
 #include "../internal.h"
 #include <reliefnt/swap.h>
 
+/** @brief Enumerate through a provider handle or the normal path/name adapter.
+ * @param file Borrowed directory OFD. @param next Current/next opaque cookie.
+ * @param name NAME_MAX + 1 output bytes. @param status Dirent inode/type output.
+ * @param typed True when the same provider already returned type and inode.
+ * @return One entry, zero EOF or negative errno. */
+static int describe_directory_entry(struct task_file *file,uint64_t *next,char *name,
+                                     struct linux_stat_abi *status,bool *typed)
+{
+    int rc=-LINUX_EOPNOTSUPP;
+#ifdef CONFIG_FUSE_FS
+    if (file->provider_file) rc=vfs_file_readdir(file->provider_file,next,name,status);
+#else
+    (void)status;
+#endif
+    *typed=rc!=-LINUX_EOPNOTSUPP;
+    return *typed ? rc : vfs_path_readdir_name(&file->path_ref,next,name);
+}
+
 #ifdef CONFIG_SWAP
 struct dirent_receipt {
     uint64_t next;
+    uint64_t ino;
+    uint32_t mode;
     uint16_t length, name_length, name_offset;
-    bool named, ready;
+    bool named, ready, typed;
     char name[VFS_NAME_MAX+1];
     uint8_t bytes[(offsetof(struct linux_dirent64,d_name)+VFS_NAME_MAX+1+7)&~7u];
 };
@@ -53,7 +73,8 @@ static int64_t syscall_getdents_staged(struct task *task,uint64_t number,int32_t
         if(!stage->ready) {
             if(!stage->named) {
                 uint64_t next=file->offset;
-                rc=vfs_path_readdir_name(&file->path_ref,&next,stage->name);
+                struct linux_stat_abi status;
+                rc=describe_directory_entry(file,&next,stage->name,&status,&stage->typed);
                 if(rc==-RELIEFOS_EAGAIN || rc==KERNEL_SYSCALL_BLOCKED)return rc;
                 if(rc<0){error=rc;break;}
                 if(!rc)break;
@@ -66,9 +87,10 @@ static int64_t syscall_getdents_staged(struct task *task,uint64_t number,int32_t
                 if(record>capacity-written){error=-RELIEFOS_EINVAL;break;}
                 stage->next=next;stage->length=record;stage->name_length=(uint16_t)length;
                 stage->name_offset=(uint16_t)name_offset;stage->named=true;
+                if (stage->typed) { stage->ino=status.st_ino;stage->mode=status.st_mode; }
             }
-            struct linux_stat_abi status;
-            rc=vfs_path_dirent_stat(&file->path_ref,stage->name,&status);
+            struct linux_stat_abi status={.st_ino=stage->ino,.st_mode=stage->mode};
+            rc=stage->typed ? 0 : vfs_path_dirent_stat(&file->path_ref,stage->name,&status);
             if(rc==-RELIEFOS_EAGAIN || rc==KERNEL_SYSCALL_BLOCKED)return rc;
             if(rc==-RELIEFOS_ENOENT) {
                 file->offset=stage->next;stage->named=false;
@@ -143,7 +165,9 @@ int64_t syscall_getdents_object(struct task *task,uint64_t number,int32_t fd,uin
     storage_set_io_async_context(false);uint64_t started=time_work_counter_us();
     while(!error) {
         char name[VFS_NAME_MAX+1];uint64_t next=file->offset;
-        int rc=vfs_path_readdir_name(&file->path_ref,&next,name);
+        struct linux_stat_abi status;
+        bool typed;
+        int rc=describe_directory_entry(file,&next,name,&status,&typed);
         if(rc==-RELIEFOS_EAGAIN || rc==KERNEL_SYSCALL_BLOCKED)return rc;
         if(rc<0){error=rc;break;}
         if(!rc)break;
@@ -153,8 +177,7 @@ int64_t syscall_getdents_object(struct task *task,uint64_t number,int32_t fd,uin
         uint32_t name_offset=wide ? (uint32_t)offsetof(struct linux_dirent64,d_name) : 18u;
         uint16_t record=(uint16_t)((name_offset+length+1+(wide ? 0 : 1)+7)&~7u);
         if(record>capacity-written){error=-RELIEFOS_EINVAL;break;}
-        struct linux_stat_abi status;
-        rc=vfs_path_dirent_stat(&file->path_ref,name,&status);
+        rc=typed ? 0 : vfs_path_dirent_stat(&file->path_ref,name,&status);
         if(rc==-RELIEFOS_EAGAIN || rc==KERNEL_SYSCALL_BLOCKED)return rc;
         if(rc==-RELIEFOS_ENOENT) {
             file->offset=next;

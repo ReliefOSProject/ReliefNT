@@ -6,6 +6,7 @@
 #include <reliefnt/net_packet.h>
 #include <reliefnt/netlink.h>
 #include <reliefnt/swap.h>
+#include <reliefnt/fuse.h>
 
 /* Standalone vector fixtures may omit the anonymous inotify provider. */
 extern short task_inotify_poll(const struct task_file *) __attribute__((weak));
@@ -112,6 +113,7 @@ static int64_t regular_vector_finish(struct task *task,struct task_file *file,in
  * iovecs and accepted progress. The OFD position stays reserved across waits;
  * positional operations never temporarily change it. Imported iovecs remain
  * snapshotted, while payload is prepared and staged one bounded slice at a time.
+ * A daemon EAGAIN returns earlier completed elements when available.
  * No graph/module lock spans I/O.
  */
 static int64_t regular_vector_io(struct task *task,struct task_file *file,uint64_t number,
@@ -154,7 +156,8 @@ static int64_t regular_vector_io(struct task *task,struct task_file *file,uint64
         int64_t part=syscall_regular_io(task,file,(uintptr_t)vector->iov_base,vector->iov_len,
             state->position+state->completed,state->writing,state->positional);
         if(part==KERNEL_SYSCALL_SWAP_CONTENDED)return part;
-        if(part==-RELIEFOS_EAGAIN || part==KERNEL_SYSCALL_BLOCKED)return part;
+        if(part==KERNEL_SYSCALL_BLOCKED ||
+           (part==-RELIEFOS_EAGAIN && !fuse_daemon_replied_eagain(task)))return part;
         if(part<0)return regular_vector_finish(task,file,(int)part);
         if((uint64_t)part>vector->iov_len)return regular_vector_finish(task,file,-LINUX_EIO);
         state->completed+=(uint64_t)part;
@@ -193,6 +196,8 @@ int64_t syscall_vector_io(struct task *task,uint64_t number,uint64_t a0,uint64_t
                            position == UINT64_MAX;
     bool provider_readv=file && file->character_file && !writing &&
         character_file_has_readv(file->character_file);
+    bool provider_writev=file && file->character_file && writing &&
+        character_file_has_writev(file->character_file);
     uint64_t positional_flags = (number == LINUX_SYS_PREADV2 ||
                                  number == LINUX_SYS_PWRITEV2) ? (uint32_t)a5 : 0;
     uint64_t saved_offset = 0;
@@ -213,7 +218,7 @@ int64_t syscall_vector_io(struct task *task,uint64_t number,uint64_t a0,uint64_t
     if (file && (file->flags & TASK_FILE_FLAG_PATH)) return -LINUX_EBADF;
     if (file && (file->node.flags & STORAGE_NODE_FLAG_NSFS))
         return writing ? -LINUX_EBADF : -LINUX_EINVAL;
-    if (positional_flags && !provider_readv)
+    if (positional_flags && !provider_readv && !provider_writev)
         return -RELIEFOS_EOPNOTSUPP;
     if (file ? !(writing ? file_can_write(file) : file_can_read(file)) :
         (!task_pty_for_io(task, (int)a0) &&
@@ -276,6 +281,8 @@ int64_t syscall_vector_io(struct task *task,uint64_t number,uint64_t a0,uint64_t
         requested += iov[i].iov_len;
     }
     if(provider_readv)return character_file_readv(file->character_file,task,file,iov,a2,
+        positional && !current_position,position,positional_flags);
+    if(provider_writev)return character_file_writev(file->character_file,task,file,iov,a2,
         positional && !current_position,position,positional_flags);
     if (!requested) return 0;
     if (writing && task_device_is(file,STORAGE_DEV_KIND_KMSG)) {

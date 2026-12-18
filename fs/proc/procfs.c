@@ -317,6 +317,9 @@ static int proc_fill_content(const char *path, char *buffer, uint32_t capacity)
         proc_append_text(buffer, &pos, capacity, "\tsquashfs\n");
 #endif
         proc_append_text(buffer, &pos, capacity, "nodev\tproc\nnodev\tdevfs\nnodev\tdevtmpfs\nnodev\tdevpts\nnodev\tcgroup2\nnodev\tsysfs\nnodev\ttmpfs\n");
+#ifdef CONFIG_FUSE_FS
+        proc_append_text(buffer, &pos, capacity, "nodev\tfuse\n\tfuseblk\n");
+#endif
         return 0;
     }
     if (proc_text_eq(path, "/proc/asound/cards")) {

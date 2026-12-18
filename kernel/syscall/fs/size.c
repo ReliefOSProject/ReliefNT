@@ -9,7 +9,7 @@
  * @param length Validated nonnegative logical size.
  * @return Zero or negative errno. Acquires a temporary inode/write lease
  * before truncation for stored files, releasing it on every outcome. Generated
- * cgroup controls validate truncation directly without a storage inode lease.
+ * cgroup and FUSE providers validate truncation without a native inode lease.
  * No text lookup or graph/module spinlock spans the provider callback.
  */
 static int truncate_inode_path(struct task *task,const struct vfs_path *path,uint64_t length)
@@ -20,6 +20,7 @@ static int truncate_inode_path(struct task *task,const struct vfs_path *path,uin
     if(node->type!=RELIEFOS_FS_TYPE_FILE)return -RELIEFOS_EINVAL;
     if(node->flags&STORAGE_NODE_FLAG_CGROUP)return vfs_path_truncate(path,length);
     int limited=task_file_limit_size(task,length);if(limited)return limited;
+    if(node->flags&STORAGE_NODE_FLAG_FUSE)return vfs_path_truncate(path,length);
     struct storage_inode_ref *inode=NULL;
     int rc=storage_inode_get(node,&inode);if(rc)return rc;
     if(!inode)return -RELIEFOS_EOPNOTSUPP;

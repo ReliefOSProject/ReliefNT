@@ -54,12 +54,12 @@ void pci_unmap_mmio(void *pointer,uint64_t bytes)
 int main(void)
 {
     for (unsigned mdts=0;mdts<=UINT8_MAX;++mdts) {
-        uint32_t expected=NVME_MAX_SECTORS;
+        uint32_t expected=NVME_MAX_IO_BYTES;
         if(mdts) {
-            expected=8u; /* CAP.MPSMIN=0 => 4096-byte MDTS units. */
-            for(unsigned power=0;power<mdts && expected<NVME_MAX_SECTORS;++power)
+            expected=4096u; /* CAP.MPSMIN=0 => 4096-byte MDTS units. */
+            for(unsigned power=0;power<mdts && expected<NVME_MAX_IO_BYTES;++power)
                 expected*=2u;
-            if(expected>NVME_MAX_SECTORS)expected=NVME_MAX_SECTORS;
+            if(expected>NVME_MAX_IO_BYTES)expected=NVME_MAX_IO_BYTES;
         }
         assert(nvme_transfer_limit((uint8_t)mdts)==expected);
     }
@@ -78,7 +78,7 @@ int main(void)
     assert(!nvme_allocate_page(&controller->prp_list_phys,
                                (uint8_t **)(void *)&controller->prp_list));
     struct nvme_command command = {0};
-    for (uint32_t sectors = 1; sectors <= NVME_MAX_SECTORS; ++sectors) {
+    for (uint32_t sectors = 1; sectors <= NVME_MAX_IO_BYTES/512u; ++sectors) {
         uint32_t count=(sectors+7u)/8u;
         for(unsigned i=0;i<NVME_PAGE_SIZE/sizeof(uint64_t);++i)
             controller->prp_list[i]=UINT64_C(0xabababababababab);
@@ -104,19 +104,21 @@ int main(void)
     struct nvme_completion cq[32]={0};
     unsigned char destination[512];memset(destination,0x5a,sizeof(destination));
     controller->io_sq=sq;controller->io_cq=cq;controller->queue_depth=32;
-    controller->max_sectors=nvme_transfer_limit(0);
+    controller->max_bytes=nvme_transfer_limit(0);
+    struct nvme_namespace ns={.controller=controller,.nsid=1,
+        .registration.info={.blocks=1024,.block_size=512,.max_blocks=controller->max_bytes/512u}};
     controller->cq_phase_io=1;controller->ready=1;controller->queues_live=true;
     controller->doorbell_stride=4;asynchronous=true;
     nvme_interrupt_prepare(controller);
-    assert(nvme_readwrite_once(controller,1,64,1,destination,0)==-11);
+    assert(nvme_readwrite_once(&ns,64,1,destination,false)==-11);
     assert(destination[0]==0x5a && controller->io_sq_tail==1);
-    assert(nvme_readwrite_once(controller,1,64,1,destination,0)==-11);
+    assert(nvme_readwrite_once(&ns,64,1,destination,false)==-11);
     assert(controller->io_sq_tail==1); /* No duplicate read on syscall retry. */
     memset(controller->io_buffer,0xa7,512);
     cq[0]=(struct nvme_completion){.sq_id=1,.command_id=sq[0].cdw0>>16,.status=1};
     irq_handler(irq_context);
     assert(notifications==1 && controller->io_cq_head==1 && destination[0]==0x5a);
-    assert(!nvme_readwrite_once(controller,1,64,1,destination,0));
+    assert(!nvme_readwrite_once(&ns,64,1,destination,false));
     assert(destination[0]==0xa7 && !controller->pending_read.active);
     irq_handler(irq_context);assert(notifications==1); /* Stale IRQ is harmless. */
     /* Queue phase rollover uses the same completion path in IRQ and polling. */
@@ -132,42 +134,47 @@ int main(void)
     assert(controller->cq_phase_io==0 && controller->io_cq_head==2);
     /* A changed retry buffer never receives the previous read's stale bytes. */
     unsigned char replacement[512];memset(replacement,0x39,sizeof(replacement));
-    assert(nvme_readwrite_once(controller,1,65,1,destination,0)==-11);
+    assert(nvme_readwrite_once(&ns,65,1,destination,false)==-11);
     unsigned head=controller->io_cq_head;
     cq[head]=(struct nvme_completion){.sq_id=1,.command_id=controller->completion_cid,
         .status=controller->cq_phase_io};
     irq_handler(irq_context);
-    assert(nvme_readwrite_once(controller,1,66,1,replacement,0)==-11);
+    assert(nvme_readwrite_once(&ns,66,1,replacement,false)==-11);
     assert(destination[0]==0xa7 && replacement[0]==0x39);
     head=controller->io_cq_head;
     cq[head]=(struct nvme_completion){.sq_id=1,.command_id=controller->completion_cid,
         .status=controller->cq_phase_io};
     irq_handler(irq_context);
-    struct nvme_namespace ns={.controller=controller,.nsid=1};
     nvme_block_cancel(&ns,7);
     assert(!controller->pending_read.active && replacement[0]==0x39);
     /* A small MDTS controller must never see oversized SQEs. Rejection must
      * not stage write bytes, drain a different read, or move the SQ tail. */
-    controller->max_sectors=nvme_transfer_limit(1);
-    assert(controller->max_sectors==16);
-    unsigned char bounded[8194];memset(bounded,0x6d,sizeof(bounded));
-    unsigned tail=controller->io_sq_tail;
-    assert(nvme_readwrite_once(controller,1,80,17,bounded+1,0)==-22);
-    assert(controller->io_sq_tail==tail && !controller->pending_read.active);
-    assert(nvme_readwrite_once(controller,1,80,16,bounded+1,0)==-11);
-    tail=controller->io_sq_tail;
-    memset(controller->io_buffer,0x27,8192);
-    assert(nvme_readwrite_once(controller,1,80,17,bounded+1,1)==-22);
-    assert(controller->io_sq_tail==tail && controller->pending_read.active);
-    assert(controller->io_buffer[0]==0x27 && controller->io_buffer[8191]==0x27);
-    head=controller->io_cq_head;
-    cq[head]=(struct nvme_completion){.sq_id=1,.command_id=controller->completion_cid,
-        .status=controller->cq_phase_io};
-    irq_handler(irq_context);
-    assert(!nvme_readwrite_once(controller,1,80,16,bounded+1,0));
-    for(unsigned i=1;i<=8192;++i)assert(bounded[i]==0x27);
-    assert(bounded[0]==0x6d && bounded[8193]==0x6d);
-    controller->max_sectors=NVME_MAX_SECTORS;
+    controller->max_bytes=nvme_transfer_limit(1);
+    assert(controller->max_bytes==8192);
+    for (unsigned block_size=512; block_size<=4096; block_size*=2) {
+        struct nvme_namespace fixture={.controller=controller,.nsid=2,
+            .registration.info={.blocks=1024,.block_size=block_size,
+                                .max_blocks=controller->max_bytes/block_size}};
+        unsigned count=8192/block_size;
+        unsigned char bounded[8194];memset(bounded,0x6d,sizeof(bounded));
+        unsigned tail=controller->io_sq_tail;
+        assert(nvme_readwrite_once(&fixture,80,count+1,bounded+1,false)==-22);
+        assert(controller->io_sq_tail==tail && !controller->pending_read.active);
+        assert(nvme_readwrite_once(&fixture,80,count,bounded+1,false)==-11);
+        assert(sq[tail].cdw12==count-1 && sq[tail].nsid==fixture.nsid);
+        tail=controller->io_sq_tail;
+        memset(controller->io_buffer,0x27,8192);
+        assert(nvme_readwrite_once(&fixture,80,count+1,bounded+1,true)==-22);
+        assert(controller->io_sq_tail==tail && controller->pending_read.active);
+        assert(controller->io_buffer[0]==0x27 && controller->io_buffer[8191]==0x27);
+        head=controller->io_cq_head;
+        cq[head]=(struct nvme_completion){.sq_id=1,.command_id=controller->completion_cid,
+            .status=controller->cq_phase_io};
+        irq_handler(irq_context);
+        assert(!nvme_readwrite_once(&fixture,80,count,bounded+1,false));
+        for(unsigned i=1;i<=8192;++i)assert(bounded[i]==0x27);
+        assert(bounded[0]==0x6d && bounded[8193]==0x6d);
+    }
     struct nvme_command bad={.cdw0=NVME_IO_READ,.nsid=1};
     assert(!nvme_queue_issue(controller,&bad));head=controller->io_cq_head;
     cq[head]=(struct nvme_completion){.sq_id=1,.command_id=controller->completion_cid+1,

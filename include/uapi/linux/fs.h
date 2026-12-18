@@ -4,6 +4,10 @@
 #include <linux/ioctl.h>
 #include <linux/types.h>
 
+#define RENAME_NOREPLACE (1u << 0)
+#define RENAME_EXCHANGE  (1u << 1)
+#define RENAME_WHITEOUT  (1u << 2)
+
 /* Linux block-device ioctls supported by the ReliefOS block layer. */
 #define BLKROSET      _IO(0x12, 93)
 #define BLKROGET      _IO(0x12, 94)

@@ -16,6 +16,7 @@
 #include <reliefos/fs_abi.h>
 #include <linux/errno.h>
 #include <reliefnt/file_limits.h>
+#include <reliefnt/fuse.h>
 #include "vector_internal.h"
 
 extern void page_cache_note_write(uint64_t) __attribute__((weak));
@@ -205,7 +206,10 @@ static void regular_stage_copy_read(struct regular_io_stage *s, uint32_t count)
  * a diagnostic filename;
  * genuine block nodes use the block service. No graph/module lock spans
  * callbacks. O_APPEND stats the actual inode; sync flags flush the retained
- * provider, except for the immediately committed proc diagnostic control.
+ * provider after all accepted bytes, including across a suspended sync.
+ * FUSE stages fit the negotiated request limit. A daemon EAGAIN finishes the
+ * transfer with its accepted prefix when there is one.
+ * Immediately committed proc diagnostic controls need no separate flush.
  * Generated controls, including cgroup commands, do not grow a stored file.
  */
 int64_t syscall_regular_io(struct task *task, struct task_file *file, uint64_t buffer, uint64_t count,
@@ -229,6 +233,12 @@ int64_t syscall_regular_io(struct task *task, struct task_file *file, uint64_t b
     count = count > 0x7ffff000u ? 0x7ffff000u : count;
     if (file->io_owner && file->io_owner != task->pid)
         return -LINUX_EAGAIN;
+#ifdef CONFIG_FUSE_FS
+    if (writing && count && (file->node.flags&STORAGE_NODE_FLAG_FUSE)) {
+        int rc=fuse_file_write_lock(&file->path_ref);
+        if (rc) return rc;
+    }
+#endif
     if (resumable && task->regular_io.active) {
         buffer = task->regular_io.buffer;
         count = task->regular_io.count;
@@ -259,15 +269,24 @@ int64_t syscall_regular_io(struct task *task, struct task_file *file, uint64_t b
             task->regular_io.position = position;
             task->regular_io.done = 0;
             task->regular_io.active = true;
+            task->regular_io.syncing = false;
             task->regular_io.cgroup_limit_applied = false;
             task->regular_io.cgroup_command_bytes = 0;
         }
     }
     if (!positional)
         file->io_owner = task->pid;
-    int error = 0;
-    while (done < count) {
-        uint32_t length = count - done > REGULAR_IO_CHUNK ? REGULAR_IO_CHUNK : (uint32_t)(count - done);
+    bool syncing = resumable && task->regular_io.syncing;
+    int error = syncing ? task->regular_io.error_before_sync : 0;
+    uint32_t chunk = REGULAR_IO_CHUNK;
+#ifdef CONFIG_FUSE_FS
+    if (file->node.flags & STORAGE_NODE_FLAG_FUSE) {
+        uint32_t limit = fuse_file_io_limit(&file->path_ref,writing);
+        if (limit && limit < chunk) chunk = limit;
+    }
+#endif
+    while (!syncing && done < count) {
+        uint32_t length = count - done > chunk ? chunk : (uint32_t)(count - done);
         uint32_t transferred = 0;
         struct regular_io_stage *stage = NULL;
         void *io_buffer = (void *)(uintptr_t)(buffer + done);
@@ -349,12 +368,14 @@ int64_t syscall_regular_io(struct task *task, struct task_file *file, uint64_t b
                 return KERNEL_SYSCALL_SWAP_CONTENDED;
             ret = -LINUX_EBUSY;
         }
-        if (ret == -LINUX_EAGAIN || ret == KERNEL_SYSCALL_BLOCKED) {
+        bool retry = ret == KERNEL_SYSCALL_BLOCKED ||
+            (ret == -LINUX_EAGAIN && !fuse_daemon_replied_eagain(task));
+        if (retry) {
             if (resumable && (!stage || stage->consumed < stage->length)) return ret;
             if (stage) storage_drain_task_io(task->pid);
         } else if (ret < 0 && stage) storage_drain_task_io(task->pid);
         if (stage) task_regular_io_stage_cancel(task);
-        if ((ret == -LINUX_EAGAIN || ret == KERNEL_SYSCALL_BLOCKED) && resumable && transferred == length)
+        if (retry && resumable && transferred == length)
             ret = 0;
         if (ret < 0) {
             error = ret;
@@ -369,15 +390,33 @@ int64_t syscall_regular_io(struct task *task, struct task_file *file, uint64_t b
             return -LINUX_EAGAIN;
         }
     }
+    if (writing && done && (file->flags & LINUX_O_DSYNC)) {
+        bool data_only=(file->flags&LINUX_O_SYNC)==LINUX_O_DSYNC;
+        int sync;
+        if (block) sync=storage_sync_disk(STORAGE_BLOCK_DISK_ID(file->node.volume_id));
+#ifdef CONFIG_FUSE_FS
+        else if (file->provider_file && (file->node.flags&STORAGE_NODE_FLAG_FUSE)) {
+            task->fuse_daemon_eagain=false;
+            sync=vfs_file_sync(file->provider_file,data_only);
+        }
+#endif
+        else sync=vfs_path_sync_after_write(&file->path_ref,data_only);
+        if (resumable && (sync==KERNEL_SYSCALL_BLOCKED ||
+            (sync==-LINUX_EAGAIN && !fuse_daemon_replied_eagain(task)))) {
+            task->regular_io.syncing=true;
+            task->regular_io.error_before_sync=error;
+            return sync;
+        }
+        if (sync < 0) {
+            done=0;
+            error=sync;
+        }
+    }
     if (!task->vector_io && file->io_owner == task->pid)
         file->io_owner = 0;
-    if (resumable)
+    if (resumable) {
         task->regular_io.active = false;
-    if (writing && done && (file->flags & LINUX_O_DSYNC)) {
-        int sync = block ? storage_sync_disk(STORAGE_BLOCK_DISK_ID(file->node.volume_id))
-                         : vfs_path_sync_after_write(&file->path_ref,
-                             (file->flags&LINUX_O_SYNC)==LINUX_O_DSYNC);
-        if (sync < 0) return sync;
+        task->regular_io.syncing = false;
     }
     return done ? (int64_t)done : error;
 }

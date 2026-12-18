@@ -16,6 +16,7 @@
 #include <reliefnt/paging.h>
 #include <reliefnt/pty.h>
 #include <reliefnt/sched.h>
+#include <reliefnt/fuse.h>
 #include <reliefnt/smp.h>
 #include <reliefnt/storage_wait.h>
 #include <reliefnt/syscall.h>
@@ -741,10 +742,23 @@ struct task *page_fault_dispatch(struct trap_frame *frame)
             return userland_schedule_from_frame(frame);
         }
     }
+#ifdef CONFIG_FUSE_FS
+    if (user_fault) fuse_fault_begin(sched_current_task(),cr2,frame->rip);
+#endif
     kernel_spin_lock(&user_page_fault_lock);
 
     int fault_result = frame ? syscall_handle_user_page_fault_detailed(cr2, frame->error,
                                                                         (frame->cs & 3ULL) == 3ULL) : 0;
+#ifdef CONFIG_FUSE_FS
+    if (user_fault) {
+        kernel_spin_unlock(&user_page_fault_lock);
+        if (fuse_fault_end(sched_current_task(),fault_result==-EAGAIN)) {
+            kernel_execution_unlock_irqrestore(execution_flags);
+            return userland_schedule_from_frame(frame);
+        }
+        kernel_spin_lock(&user_page_fault_lock);
+    }
+#endif
     if (fault_result > 0) {
         kernel_spin_unlock(&user_page_fault_lock);
         /* A kernel-mode usercopy fault must return to its interrupted

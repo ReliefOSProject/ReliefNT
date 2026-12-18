@@ -34,7 +34,8 @@ static struct reliefos_flock_entry *syscall_flock_find(const struct task_file *f
             continue;
         const struct task_file *owner = entry->owner;
         if (!owner && entry->shared_count) owner = entry->shared_owners[0];
-        if (file->node.type == RELIEFOS_FS_TYPE_DEVICE && owner &&
+        if ((file->node.type == RELIEFOS_FS_TYPE_DEVICE || (file->node.flags & STORAGE_NODE_FLAG_FUSE)) &&
+            owner &&
             (vfs_path_node(&file->path_ref) || vfs_path_node(&owner->path_ref)) &&
             !vfs_path_same_inode(&file->path_ref, &owner->path_ref))
             continue;
