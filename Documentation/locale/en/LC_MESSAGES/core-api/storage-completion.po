@@ -268,3 +268,12 @@ msgstr "Ordinary ext4 mounts combine consecutive metadata operations into bounde
 
 msgid "待提交组在约五秒后到期，空闲时由后台工作定期处理；占用中的存储事务优先完成。显式同步、同步挂载和卸载仍等待对应写入。checkpoint 合批只合并至多八个相邻目标块，不省略原有刷盘屏障。"
 msgstr "A pending group becomes eligible after about five seconds; periodic background work handles it when storage is idle. Explicit sync, synchronous mounts, and unmount still wait for their writes. Checkpoint batching merges at most eight adjacent home blocks without removing existing flush barriers."
+
+msgid ""
+"NVMe 支持 512 字节至 4 KiB 的逻辑块。命令计数以命名空间的逻辑块为单位， PRP "
+"长度和延后完成的读取复制长度以字节为单位。每个命名空间按其逻辑块 大小换算最大请求块数。"
+msgstr ""
+"NVMe supports logical blocks from 512 bytes through 4 KiB. Command counts"
+" are in namespace logical blocks. PRP lengths and deferred read copy "
+"lengths are in bytes. Each namespace derives its maximum request block "
+"count from its logical block size."
