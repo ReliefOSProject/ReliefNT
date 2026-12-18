@@ -9,6 +9,7 @@
 
 struct net_namespace;
 struct net_nexthop;
+struct net_wlan_station;
 
 /* IPv4 values in this interface are in host byte order. Calls run under the
  * network execution owner; pointers returned by get are borrowed until the
@@ -34,6 +35,7 @@ struct net_interface {
     uint32_t default_metric;
     struct net_ipv4_address_state ipv4_address;
     struct e1000_info device; /* Immutable identity retained through registry removal. */
+    struct net_wlan_station *wlan; /* Owned station, or NULL for other links. */
     bool up;
     struct net_interface *peer; /* Set for both endpoints of a live veth pair. */
     struct net_namespace *net_ns; /* Borrowed scope of a virtual endpoint. */

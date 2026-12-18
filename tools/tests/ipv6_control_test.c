@@ -1882,10 +1882,13 @@ static void check_generic_netlink(void)
     count = receive(fd, output, sizeof(output));
     struct nlmsghdr *reply = (void *)output;
     unsigned family_size = NLMSG_ALIGN(reply->nlmsg_len);
-    assert(count == (int)(family_size + NLMSG_HDRLEN + sizeof(struct nlmsgerr)));
+    assert(count == (int)family_size);
     check_ctrl_reply(output, family_size, 901, false);
-    reply = (void *)(output + family_size);
+    count = receive(fd, output, sizeof(output));
+    assert(count == (int)(NLMSG_HDRLEN + sizeof(struct nlmsgerr)));
+    reply = (void *)output;
     assert(reply->nlmsg_type == NLMSG_ERROR && !((struct nlmsgerr *)(reply + 1))->error);
+    assert(reply->nlmsg_seq == query.header.nlmsg_seq);
     query.header.nlmsg_flags = NLM_F_REQUEST;
     id = 1023; memcpy(query.name, &id, sizeof(id));
     check_ctrl_error(fd, &query, 28, -LINUX_ENOENT);

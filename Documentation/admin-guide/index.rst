@@ -14,4 +14,5 @@
    swap
    squashfs
    usb-printer
+   wireless
    limitations

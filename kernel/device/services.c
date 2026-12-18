@@ -3,6 +3,7 @@
 #include <reliefnt/heap.h>
 #include <reliefnt/export.h>
 #include <reliefnt/deferred.h>
+#include <reliefnt/net_wlan.h>
 #include <linux/errno.h>
 #include "manager_internal.h"
 
@@ -26,6 +27,7 @@ static const uint8_t netdev_empty_mac[6];
 struct netdev_binding {
     struct netdev_binding *next;
     struct reliefnt_netdev_ops ops;
+    const struct reliefnt_wlan_ops *wlan;
     void *context;
     uint32_t owner, ifindex;
     bool published, rx_pending, rx_notifies;
@@ -400,12 +402,14 @@ int netdev_allocate_ifindex(uint32_t requested, uint32_t *out_ifindex)
 }
 
 /** @brief Register a provider context without exposing it before init succeeds.
- * @param ops Immutable v1 callback table. @param context Driver-owned device.
+ * @param ops Immutable v1 callback table. @param wlan Optional station callbacks.
+ * @param context Driver-owned device.
  * @param out_ifindex Receives the never-reused interface identity.
  * @return Zero or -EINVAL/-ENOMEM/-EOVERFLOW; init task context.
  */
-int driver_register_netdev(const struct reliefnt_netdev_ops *ops, void *context,
-                           uint32_t *out_ifindex)
+static int netdev_admit(const struct reliefnt_netdev_ops *ops,
+                        const struct reliefnt_wlan_ops *wlan, void *context,
+                        uint32_t *out_ifindex)
 {
     if (loading_slot < 0 || (uint32_t)loading_slot >= RELIEFOS_DRIVER_MAX ||
         !out_ifindex || !context || !ops ||
@@ -414,7 +418,8 @@ int driver_register_netdev(const struct reliefnt_netdev_ops *ops, void *context,
         return -22;
     struct netdev_binding *binding = kernel_malloc(sizeof(*binding));
     if (!binding) return -12;
-    *binding = (struct netdev_binding){.ops=*ops, .context=context, .owner=(uint32_t)loading_slot};
+    *binding = (struct netdev_binding){.ops=*ops, .wlan=wlan, .context=context,
+                                      .owner=(uint32_t)loading_slot};
     uint64_t flags;
     kernel_spin_lock_irqsave(&manager_service_lock, &flags);
     if (netdev_next_ifindex > 0x7fffffffu) {
@@ -430,7 +435,26 @@ int driver_register_netdev(const struct reliefnt_netdev_ops *ops, void *context,
     kernel_spin_unlock_irqrestore(&manager_service_lock, flags);
     return 0;
 }
+
+/** @copydoc driver_register_netdev */
+int driver_register_netdev(const struct reliefnt_netdev_ops *ops, void *context,
+                          uint32_t *out_ifindex)
+{
+    return netdev_admit(ops, NULL, context, out_ifindex);
+}
 EXPORT_SYMBOL(driver_register_netdev);
+
+#ifdef CONFIG_WLAN
+/** @copydoc driver_register_wlan_netdev */
+int driver_register_wlan_netdev(const struct reliefnt_netdev_ops *ops,
+                              const struct reliefnt_wlan_ops *wlan, void *context,
+                              uint32_t *out_ifindex)
+{
+    if (!wlan || !wlan->submit || !wlan->poll || !wlan->capabilities) return -LINUX_EINVAL;
+    return netdev_admit(ops, wlan, context, out_ifindex);
+}
+EXPORT_SYMBOL(driver_register_wlan_netdev);
+#endif
 
 /** @brief Publish one completed owner's NICs before issuing unlocked notifications.
  * @param owner Loaded driver slot. Caller holds network execution ownership.
@@ -485,6 +509,48 @@ static struct netdev_binding *netdev_pin(uint32_t ifindex)
     kernel_spin_unlock_irqrestore(&manager_service_lock, flags);
     return b;
 }
+
+#ifdef CONFIG_WLAN
+/** @copydoc netdev_wlan_present */
+bool netdev_wlan_present(uint32_t ifindex)
+{
+    struct netdev_binding *binding = netdev_pin(ifindex);
+    if (!binding) return false;
+    bool present = binding->wlan != NULL;
+    driver_manager_service_unpin(binding->owner);
+    return present;
+}
+
+/** @copydoc netdev_wlan_submit */
+int netdev_wlan_submit(uint32_t ifindex, const struct net_wlan_request *request)
+{
+    struct netdev_binding *binding = netdev_pin(ifindex);
+    if (!binding) return -LINUX_ENODEV;
+    int rc = binding->wlan ? binding->wlan->submit(binding->context, request) : -LINUX_ENODEV;
+    driver_manager_service_unpin(binding->owner);
+    return rc;
+}
+
+/** @copydoc netdev_wlan_poll */
+int netdev_wlan_poll(uint32_t ifindex, struct net_wlan_event *out)
+{
+    struct netdev_binding *binding = netdev_pin(ifindex);
+    if (!binding) return -LINUX_ENODEV;
+    int rc = binding->wlan ? binding->wlan->poll(binding->context, out) : -LINUX_ENODEV;
+    driver_manager_service_unpin(binding->owner);
+    return rc;
+}
+
+/** @copydoc netdev_wlan_capabilities */
+int netdev_wlan_capabilities(uint32_t ifindex, struct net_wlan_capabilities *out)
+{
+    struct netdev_binding *binding = netdev_pin(ifindex);
+    if (!binding) return -LINUX_ENODEV;
+    int rc = binding->wlan ? binding->wlan->capabilities(binding->context, out) : -LINUX_ENODEV;
+    driver_manager_service_unpin(binding->owner);
+    return rc;
+}
+#endif
 
 /** @brief Find the next published NIC in stable index order.
  * @param after Previous index or zero. @return Next index or zero.

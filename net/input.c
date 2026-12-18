@@ -1,6 +1,7 @@
 #include "internal.h"
 #include <reliefnt/net_ipv6.h>
 #include <reliefnt/net_namespace.h>
+#include <reliefnt/net_wlan.h>
 
 #define NET_TCP_MAINTENANCE_POLL_BUDGET 4u
 #define NET_SYNC_POLL_BUDGET 32u
@@ -76,6 +77,19 @@ static uint32_t net_poll_next(uint32_t after)
     return next || !after ? next : netdev_next(0);
 }
 
+/** @brief Test administrative readiness and, for a WLAN, association.
+ * @param ifindex Live NIC index. @return True when its data may enter the stack.
+ */
+static bool net_can_receive(uint32_t ifindex)
+{
+    if (!net_interface_is_up(NULL, ifindex)) return false;
+#ifdef CONFIG_WLAN
+    struct net_interface *iface = net_interface_get(NULL, ifindex);
+    if (iface && iface->wlan) return iface->wlan->association != 0;
+#endif
+    return true;
+}
+
 /** @brief Dispatch one polled descriptor and advance the shared NIC cursor.
  * @param ifindex Next interface, or zero when no NIC is available.
  * @param arp_wait Optional synchronous ARP waiter.
@@ -89,7 +103,7 @@ static bool net_poll_frame(uint32_t ifindex, struct net_arp_wait *arp_wait,
                            struct net_tcp_wait *tcp_wait)
 {
     net_poll_previous = ifindex;
-    if (!ifindex || !net_interface_is_up(NULL, ifindex)) return false;
+    if (!ifindex || !net_can_receive(ifindex)) return false;
     uint8_t frame[NET_FRAME_MAX];
     uint32_t len = 0;
     int ret = netdev_poll(ifindex, frame, sizeof(frame), &len);
@@ -186,7 +200,7 @@ void net_poll_rx_budget(uint32_t budget)
             uint32_t length=0;
             int result=netdev_poll_notified(id,frame,sizeof(frame),&length);
             more=result>0 || result==-90 || result==-74;
-            if (result>0 && length && net_interface_is_up(NULL, id)) {
+            if (result>0 && length && net_can_receive(id)) {
                 net_packet_input_on(NULL,id,frame,length);
                 net_process_frame(NULL, id,frame,length,NULL,NULL,NULL,NULL);
             }
@@ -206,8 +220,12 @@ void net_poll_rx_budget(uint32_t budget)
  */
 bool net_tcp_maintenance_due(void)
 {
+    bool station_pending = false;
+#ifdef CONFIG_WLAN
+    station_pending = net_wlan_present();
+#endif
     return (net_device_registration_pending() || net_tcp_maintenance_pending() ||
-            net_ipv6_maintenance_pending() || net_veth_pending()) &&
+            net_ipv6_maintenance_pending() || net_veth_pending() || station_pending) &&
         (!net_tcp_maintenance_tick_valid ||
          time_ticks() != net_tcp_maintenance_last_tick);
 }
@@ -224,9 +242,14 @@ void net_tcp_maintenance(void)
     net_tcp_maintenance_tick_valid = true;
     net_tcp_maintenance_last_tick = time_ticks();
 
+    bool station_pending = false;
+#ifdef CONFIG_WLAN
+    station_pending = net_wlan_present();
+    if (station_pending) net_wlan_service();
+#endif
     for (uint32_t i = 0; i < NET_TCP_MAINTENANCE_POLL_BUDGET &&
          (net_device_registration_pending() || net_tcp_maintenance_pending() ||
-          net_ipv6_maintenance_pending() || net_veth_pending()); ++i) {
+          net_ipv6_maintenance_pending() || net_veth_pending() || station_pending); ++i) {
         net_poll_once(0, 0, 0, 0);
     }
 }

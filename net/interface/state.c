@@ -5,6 +5,7 @@
 #include <reliefnt/net_namespace.h>
 #include <reliefnt/net_nexthop.h>
 #include <reliefnt/net_ipv6.h>
+#include <reliefnt/net_wlan.h>
 #include <reliefnt/text_stream.h>
 #include <reliefnt/netlink.h>
 #include <reliefnt/random.h>
@@ -21,13 +22,14 @@ static struct net_interface initial_loopback = {
     .config = {.local_ip = 0x7f000001u, .subnet_mask = 0xff000000u},
 };
 
-/** @brief Format the registration-time Ethernet name without retained state.
- * @param index Candidate Ethernet unit plus two. @param out Fixed name output.
+/** @brief Format the registration-time link name without retained state.
+ * @param index Candidate link unit plus two. @param wireless Select a station name.
+ * @param out Fixed name output.
  */
-static void interface_default_name(uint32_t index, char out[NET_IF_NAME_LEN])
+static void interface_default_name(uint32_t index, bool wireless, char out[NET_IF_NAME_LEN])
 {
     struct text_stream text = {.buffer = out, .capacity = NET_IF_NAME_LEN - 1};
-    text_string(&text, "eth");
+    text_string(&text, wireless ? "wlan" : "eth");
     text_unsigned(&text, index - 2);
     out[text.written] = 0;
 }
@@ -49,15 +51,22 @@ int net_interface_register(uint32_t index)
     if (!iface) return -LINUX_ENOMEM;
     __builtin_memset(iface, 0, sizeof(*iface));
     iface->index = index;
+#ifdef CONFIG_WLAN
+    int rc = net_wlan_attach(iface);
+    if (rc) {
+        kernel_free(iface);
+        return rc;
+    }
+#endif
     uint32_t candidate = index;
     do {
-        interface_default_name(candidate, iface->name);
+        interface_default_name(candidate, iface->wlan != NULL, iface->name);
         ++candidate;
         if (candidate < 2) candidate = 2;
     } while (net_interface_index(NULL, iface->name));
     iface->name_assign_type = 1;
     netdev_get_info(index, &iface->device);
-    iface->up = true;
+    iface->up = iface->wlan == NULL;
     iface->next = *slot;
     *slot = iface;
     return 0;
@@ -73,6 +82,9 @@ void net_interface_remove(uint32_t index)
     net_nexthops_remove_interface(NULL, index);
     net_ipv4_routes_remove_interface(NULL, index);
     *slot = iface->next;
+#ifdef CONFIG_WLAN
+    net_wlan_detach(iface);
+#endif
     kernel_free(iface);
 }
 
@@ -111,7 +123,7 @@ bool net_interface_name(struct net_namespace *ns, uint32_t index, char out[NET_I
     } else if (index == NET_IF_LOOPBACK) {
         out[0] = 'l'; out[1] = 'o';
     } else {
-        interface_default_name(index, out);
+        interface_default_name(index, iface->wlan != NULL, out);
     }
     return true;
 }
@@ -148,6 +160,8 @@ static void interface_uevent(struct net_namespace *ns, uint32_t index,
     struct text_stream text={.buffer=properties,.capacity=sizeof(properties)};
     text_string(&text,"INTERFACE=");text_string(&text,name);text_bytes(&text,"",1);
     text_string(&text,"IFINDEX=");text_unsigned(&text,index);text_bytes(&text,"",1);
+    if (net_interface_get(ns, index)->wlan)
+        text_bytes(&text, "DEVTYPE=wlan", sizeof("DEVTYPE=wlan"));
     if(uuid) {
         text_string(&text,"SYNTH_UUID=");text_string(&text,uuid);text_bytes(&text,"",1);
     }
@@ -254,13 +268,16 @@ int net_interface_set_up(struct net_namespace *ns, uint32_t index, bool up)
 {
     struct net_interface *iface = net_interface_get(ns, index);
     if (!iface) return -LINUX_ENODEV;
-    int rc = net_ipv6_link_changed_on(ns, index, up);
+    int rc = net_ipv6_link_changed_on(ns, index, up && (!iface->wlan || iface->wlan->association));
     if (rc) return rc;
     if (index == NET_IF_LOOPBACK && up && !iface->config.local_ip) {
         iface->config.local_ip = 0x7f000001u;
         iface->config.subnet_mask = 0xff000000u;
     }
     iface->up = up;
+#ifdef CONFIG_WLAN
+    if (!up && iface->wlan) net_wlan_down(iface);
+#endif
     if (iface->peer && iface->peer->net_ns != ns)
         netlink_network_changed(iface->peer->net_ns);
     return 0;
@@ -341,6 +358,7 @@ bool net_interface_carrier(struct net_namespace *ns, uint32_t index)
     struct net_interface *iface = net_interface_get(ns, index);
     if (iface && iface->peer)
         return iface->up && iface->peer->up && interface_namespace_alive(iface->peer->net_ns);
+    if (iface && iface->wlan) return iface->wlan->association != 0;
     return index == NET_IF_LOOPBACK || netdev_is_ready(index);
 }
 
@@ -535,6 +553,8 @@ int net_veth_move(struct net_interface *iface, struct net_namespace *target, con
 int net_interface_transmit(struct net_namespace *ns, uint32_t index, const void *data, uint32_t length)
 {
     struct net_interface *iface = net_interface_get(ns, index);
+    if (iface && iface->wlan && (!iface->up || !iface->wlan->association))
+        return -LINUX_ENETDOWN;
     if (!iface || !iface->peer) return ns ? -LINUX_ENODEV : netdev_send(index, data, length);
     if (!iface->up) return -LINUX_ENETDOWN;
     if (length < 14 || length > iface->mtu + 14) return -LINUX_EMSGSIZE;
