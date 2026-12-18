@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Objects are owned by this directory; child modules own their own lists.
 obj-y := mount.o sysfs.o parameters.o network.o input.o uevent.o
+obj-$(CONFIG_ACPI_LAPTOP_POWER) += power_supply.o
 
 include $(srctree)/scripts/Makefile.module

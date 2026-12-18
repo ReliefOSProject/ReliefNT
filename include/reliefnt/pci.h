@@ -58,6 +58,9 @@ uint16_t pci_config_read16(uint8_t bus, uint8_t slot, uint8_t function,
  */
 void pci_config_write16(uint8_t bus, uint8_t slot, uint8_t function,
                         uint8_t offset, uint16_t value);
+/* Write one config byte without touching neighboring status or control bits. */
+void pci_config_write8(uint8_t bus, uint8_t slot, uint8_t function,
+                       uint8_t offset, uint8_t value);
 /**
  * @brief Probe one PCI function and optionally copy its scalar identification fields.
  * @param bus PCI bus number.

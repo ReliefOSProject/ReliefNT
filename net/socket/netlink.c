@@ -740,7 +740,8 @@ static void nl_uevent(struct net_namespace *ns,bool global,const char *action,
                        const char *devpath,const char *subsystem,
                        const char *properties,uint32_t length)
 {
-    char payload[512];
+    /* Linux UEVENT_BUFFER_SIZE. A full power_supply event can exceed 512 bytes. */
+    char payload[2048];
     struct text_stream stream = {.buffer = payload, .capacity = sizeof(payload)};
     text_string(&stream, action);
     text_string(&stream, "@");

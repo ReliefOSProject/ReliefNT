@@ -57,7 +57,7 @@ static int sysfs_device_uevent(void *instance,const char *path,const char *uuid,
     for(const char *p=subsystem;*p;++p)if(*p=='/')name=p+1;
     if(!*name)return -EINVAL;
 
-    char properties[384];
+    char properties[512];
     uint32_t count=0,capacity=sizeof(properties)-sizeof("SYNTH_UUID=")-37;
     rc=sysfs_read_instance(instance,path,0,properties,capacity,&count);
     if(rc)return rc;

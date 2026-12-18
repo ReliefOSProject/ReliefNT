@@ -22,6 +22,10 @@ that file merely because it is distributed in the same repository or image.
 Third-party components in this repository
 -----------------------------------------
 
+* uACPI 7.0.0 at commit 686a9a52d9ad72690406d7cada82801377d5e2fa
+  (https://github.com/uACPI/uACPI) provides the ACPI AML interpreter.
+  The original source, headers and MIT license are in drivers/acpi/uacpi/.
+  ReliefNT supplies the platform bindings and power supply drivers.
 * Jitterentropy 3.4.0 noise source in kernel/random/jitterentropy.c,
   adapted from crypto/jitterentropy.c in Linux v6.12 commit
   adc218676eef25575469234709c2d87185ca223a under its BSD-3-Clause option.

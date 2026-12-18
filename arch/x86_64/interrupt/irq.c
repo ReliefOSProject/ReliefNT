@@ -7,6 +7,7 @@
 #include <reliefnt/kmsg.h>
 #include <reliefnt/proc_stats.h>
 #include <reliefnt/apic.h>
+#include <reliefnt/acpi_platform.h>
 #include <reliefnt/driver_manager.h>
 #include <reliefnt/input.h>
 #include <reliefnt/pci_irq.h>
@@ -39,6 +40,36 @@ static uint8_t e0_prefix;
 static struct keyboard_led_command keyboard_led = {.applied = 0xff};
 static bool irq_uses_local_apic;
 static bool irq_uses_ioapic;
+static void (*acpi_sci_handler)(void *);
+static void *acpi_sci_context;
+
+bool irq_acpi_uses_ioapic(void)
+{
+    return irq_uses_ioapic;
+}
+
+bool irq_acpi_install(uint32_t irq, void (*handler)(void *), void *context)
+{
+    if (!irq_uses_ioapic || smp_current_cpu() != 0 || !handler)
+        return false;
+    uint64_t flags = kernel_irq_save();
+    bool installed = !acpi_sci_handler && ioapic_route_sci(irq, true);
+    if (installed) {
+        acpi_sci_context = context;
+        acpi_sci_handler = handler;
+    }
+    kernel_irq_restore(flags);
+    return installed;
+}
+
+void irq_acpi_remove(uint32_t irq)
+{
+    uint64_t flags = kernel_irq_save();
+    (void)ioapic_route_sci(irq, false);
+    acpi_sci_handler = NULL;
+    acpi_sci_context = NULL;
+    kernel_irq_restore(flags);
+}
 
 /**
  * Io wait.
@@ -198,6 +229,12 @@ struct task *irq_dispatch(struct trap_frame *frame)
     uint32_t cpu = smp_current_cpu();
     if (frame && vector < 256 && cpu < SMP_MAX_CPUS)
         __atomic_fetch_add(&proc_irq_counts[cpu][vector], 1, __ATOMIC_RELAXED);
+    if (vector == ACPI_SCI_VECTOR) {
+        if (acpi_sci_handler)
+            acpi_sci_handler(acpi_sci_context);
+        apic_eoi();
+        return NULL;
+    }
     if (vector >= 0x50 && vector <= 0x5f) {
         pci_irq_dispatch((uint32_t)vector);
         apic_eoi();

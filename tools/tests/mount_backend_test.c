@@ -27,6 +27,7 @@ int kernel_signal_queue_task(struct task *task,int signal_number)
 {assert(task && signal_number==25);++file_size_signals;return 0;}
 #include "../../fs/vfs/storage_backend.h"
 #include <reliefnt/mount.h>
+#include <reliefnt/block_map.h>
 #include <reliefnt/exec_file.h>
 #include <reliefnt/module.h>
 #include <reliefnt/devfs.h>
@@ -3854,6 +3855,41 @@ static void devtmpfs_block_reread(const struct vfs_path *devices)
     puts("PASS GPT reread: existing devtmpfs publishes and retires raw-written partition nodes");
 }
 
+/** @brief Publish the whole mapper device for an image with a valid MBR.
+ * @param devices Existing mounted devtmpfs root.
+ */
+static void devtmpfs_mapper_hybrid_image(const struct vfs_path *devices)
+{
+    static uint8_t media[REREAD_FIXTURE_SECTORS * 512] = {
+        [450] = 0xcd, [454] = 64, [458] = 32, /* ISO9660 partition. */
+        [466] = 0xef, [470] = 96, [474] = 32, /* EFI system partition. */
+        [510] = 0x55, [511] = 0xaa,
+    };
+    static const struct block_device_operations ops = {.read = reread_fixture_read};
+    struct block_device_registration device = {.info = {
+        .device = block_device_make_number(BLOCK_MAP_MAJOR, 0),
+        .blocks = REREAD_FIXTURE_SECTORS, .block_size = 512, .max_blocks = 32,
+        .transport = BLOCK_TRANSPORT_MAPPER, .flags = BLOCK_DEVICE_READ_ONLY,
+    }, .operations = &ops, .context = media};
+    assert(!register_block_device(&device));
+    assert(!devtmpfs_refresh() && !devtmpfs_pending());
+
+    struct vfs_path node = {0};
+    struct linux_stat_abi stat;
+    assert(!vfs_path_lookup_child(devices, "dm-0", &node));
+    assert(!vfs_path_stat(&node, &stat) && stat.st_mode == (LINUX_S_IFBLK | 0600));
+    assert(stat.st_rdev == device.info.device);
+    vfs_path_put(&node);
+
+    uint32_t disk = readonly_disk_slot(device.info.device);
+    uint64_t first, sectors;
+    assert(!storage_disk_block_info(disk, -1, &first, &sectors));
+    assert(first == 0 && sectors == REREAD_FIXTURE_SECTORS);
+    assert(storage_disk_block_info(disk, 0, &first, &sectors) == -ENOENT);
+    assert(!unregister_block_device(&device) && !devtmpfs_refresh());
+    puts("PASS devtmpfs mapper: hybrid image publishes only the whole device");
+}
+
 /* udev needs real writable inodes, shared across independent devtmpfs mounts. */
 static void devtmpfs_mount_syscalls(struct vfs_namespace *ns,const struct vfs_path *root,struct tmpfs_super *fs)
 {
@@ -3897,6 +3933,7 @@ static void devtmpfs_mount_syscalls(struct vfs_namespace *ns,const struct vfs_pa
     vfs_path_put(&node);
     devtmpfs_device_lifecycle(ns,root);
     devtmpfs_block_reread(&one);
+    devtmpfs_mapper_hybrid_image(&one);
     assert(!vfs_mount_unmount(ns,&one));vfs_path_put(&one);
     assert(!vfs_path_lookup(ns,root,root,"/devtmp-two/udev-data",0,&node));
     vfs_path_put(&node);
