@@ -561,7 +561,8 @@ void fb_console_initialize_fullscreen(void)
     }
     fb_x = 0;
     fb_console_rect(0, 0, fb->width, fb->height, console_panel());
-    fb_y = 0;
+    fb_y = console_boot_logo_active && !console_active_vt && !fb_console_render_vt ?
+           boot_logo_draw(fb, smp_cpu_count()) : 0u;
     fb_cols = fb->width / RELIEFOS_FONT_W;
     fb_rows = (fb->height - fb_y) / RELIEFOS_FONT_H;
     if (fb_cols > CONSOLE_MAX_COLS) {
@@ -583,5 +584,5 @@ void fb_console_initialize_fullscreen(void)
     fb_console_save_cursor();
     fb_console_reset_ansi();
     /* The full clear marks even the strip below the last font row. Keep it
-     * in the same publication as the replayed text. */
+     * in the same publication as the replayed text and boot logos. */
 }

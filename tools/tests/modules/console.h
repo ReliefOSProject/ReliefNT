@@ -35,6 +35,7 @@ void serial_panic_quiesce(void) {}
 #include "../../../drivers/console/vga_terminal.c"
 #include "../../../drivers/console/vga_ansi.c"
 #include "../../../drivers/console/vga_console.c"
+#include "../../../drivers/video/framebuffer/boot_logo.c"
 #include "../../../drivers/console/render.c"
 #include "../../../drivers/console/vt.c"
 #include "../../../drivers/console/log.c"

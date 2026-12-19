@@ -51,6 +51,7 @@ struct console_panic_context console_panic_begin(void)
     struct console_panic_context context = {
         .vt = console_active_vt, .graphical = console_vt_graphical,
     };
+    console_boot_logo_active = false;
     if (console_vga_text_mode) {
         vga_console_panic_begin();
         console_vt_graphical=false;
