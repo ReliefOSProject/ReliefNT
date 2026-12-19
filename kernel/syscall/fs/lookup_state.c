@@ -254,6 +254,8 @@ int task_lookup_exec_guard(struct task *task,const struct vfs_path *path,
     if(!temporary)return -RELIEFOS_EINVAL;*temporary=NULL;
     const struct storage_node *node=vfs_path_node(path);
     if(!node || node->type!=RELIEFOS_FS_TYPE_FILE)return -RELIEFOS_EACCES;
+    int access = landlock_check_access(task, path, LANDLOCK_ACCESS_FS_EXECUTE);
+    if (access) return access;
     struct task_lookup_path *saved=NULL;int rc=task_lookup_scope_next(task,&saved);if(rc)return rc;
     const uint32_t guard_kind=TASK_LOOKUP_EXEC_GUARD_KIND;
     if(saved && saved->read_inode)return saved->flags==guard_kind &&

@@ -1,0 +1,47 @@
+msgid ""
+msgstr "Project-Id-Version: ReliefNT 5.4.0\nLanguage: ja\nMIME-Version: 1.0\nContent-Type: text/plain; charset=UTF-8\nContent-Transfer-Encoding: 8bit\n"
+
+msgid "Landlock 文件系统隔离"
+msgstr "Landlock ファイルシステム隔離"
+
+msgid "接口与授权"
+msgstr "インターフェースと認可"
+
+msgid "``CONFIG_SECURITY_LANDLOCK`` 默认启用。ReliefNT 实现 Linux Landlock ABI 3， 版本查询返回 3。Landlock 是 Linux 扩展，使用原生 x86-64 系统调用号和 ``linux/landlock.h`` 导出的结构及位定义。"
+msgstr "``CONFIG_SECURITY_LANDLOCK`` は既定で有効です。ReliefNT は Linux Landlock ABI 3 を実装し、バージョン 3 を返します。Landlock は Linux 拡張であり、ネイティブ x86-64 システムコール番号と ``linux/landlock.h`` の構造体および権限ビットを使用します。"
+
+msgid "``landlock_create_ruleset()`` 创建带 ``FD_CLOEXEC`` 的读写规则集描述符。 属性至少包含八字节 ``handled_access_fs``；未知的非零尾部返回 ``E2BIG``， 未知权限位返回 ``EINVAL``，空权限集返回 ``ENOMSG``。 ``landlock_add_rule()`` 的 ``LANDLOCK_RULE_PATH_BENEATH`` 接受真实路径描述符， 包括 ``O_PATH``。规则固定 inode 及提供者引用，硬链接别名使用相同身份。"
+msgstr "``landlock_create_ruleset()`` は ``FD_CLOEXEC`` 付きの読み書き用ルールセット記述子を作成します。属性には最低 8 バイトの ``handled_access_fs`` が必要です。未知の非ゼロ末尾は ``E2BIG``、未知の権限ビットは ``EINVAL``、空の権限集合は ``ENOMSG`` を返します。``landlock_add_rule()`` の ``LANDLOCK_RULE_PATH_BENEATH`` は ``O_PATH`` を含む実際のパス記述子を受け入れます。ルールは inode とプロバイダーへの参照を保持し、ハードリンクの別名は同じ識別情報を共有します。"
+
+msgid "``landlock_restrict_self()`` 要求已设置 ``PR_SET_NO_NEW_PRIVS``，或持有当前 用户命名空间的 ``CAP_SYS_ADMIN``。成功安装不可变快照，仅约束调用线程。 同层规则与祖先目录授权取并集，已安装各层取交集。修改原规则集只影响后续安装。 最多安装十六层，超限返回 ``E2BIG``，分配失败保留原域及引用。"
+msgstr "``landlock_restrict_self()`` には ``PR_SET_NO_NEW_PRIVS``、または現在のユーザー名前空間の ``CAP_SYS_ADMIN`` が必要です。呼び出しスレッドに不変スナップショットを適用します。同じ層のルールと祖先ディレクトリの許可は和集合となり、適用済みの層は積集合となります。元のルールセットの変更は後続の適用に影響します。上限は 16 層で、超過すると ``E2BIG`` を返します。割り当て失敗時は元のドメインと参照を保持します。"
+
+msgid "文件系统语义"
+msgstr "ファイルシステムの意味論"
+
+msgid "支持 ABI 1 的执行、读写、目录枚举、创建与移除权限，ABI 2 的 ``REFER``， 以及 ABI 3 的 ``TRUNCATE``。未列入 handled 集的操作保留原有授权。 规则使用实际路径和挂载祖先，不用显示名称、字符串前缀或符号链接文本授权。 符号链接目标、脚本和 ELF 解释器分别按最终 inode 检查。"
+msgstr "ABI 1 の実行、読み書き、ディレクトリ列挙、作成と削除、ABI 2 の ``REFER``、ABI 3 の ``TRUNCATE`` をサポートします。handled 集合に含まれない操作は既存の認可を維持します。ルールは実際のパスとマウント祖先を使用します。シンボリックリンクの対象、スクリプト、ELF インタープリターは最終 inode に対して個別に検査します。"
+
+msgid "``REFER`` 默认拒绝跨目录 rename 和 link；显式处理并授权后，移动仍不得增加 任一层的继承权限。同目录操作继续检查普通创建、移除权限。 ``RENAME_EXCHANGE`` 检查两个方向。字符设备 0:0 的 whiteout 使用 ``MAKE_REG``， 其余字符和块设备分别使用对应设备权限。"
+msgstr "``REFER`` は既定でディレクトリ間の rename と link を拒否します。明示的に処理して許可した場合でも、移動によって各層の継承権限を増加させることはできません。同じディレクトリ内では通常の作成と削除権限を検査します。``RENAME_EXCHANGE`` は双方向を検査します。キャラクターデバイス 0:0 の whiteout には ``MAKE_REG`` が必要です。その他のキャラクターおよびブロックデバイスには対応する作成権限が必要です。"
+
+msgid "``O_PATH``、元数据查询和 ``access()`` 保留 Linux 的 Landlock 语义。 既有打开文件描述保留原权限。``TRUNCATE`` 在打开时捕获，后续 ``ftruncate()`` 沿用该权限，dup、fork 和 ``SCM_RIGHTS`` 传递同一描述时继续保留。 路径 truncate 和 ``O_TRUNC`` 按当前沙箱检查。"
+msgstr "``O_PATH``、メタデータ照会、``access()`` は Linux Landlock の意味論に従います。既存のオープンファイル記述は元の権限を保持します。``TRUNCATE`` はオープン時に記録され、``ftruncate()`` でも使用されます。dup、fork、``SCM_RIGHTS`` は同じ記述の権限を維持します。パスによる truncate と ``O_TRUNC`` は現在のサンドボックスを検査します。"
+
+msgid "生命周期与进程边界"
+msgstr "ライフサイクルとプロセス境界"
+
+msgid "fork、clone 和 exec 继承调用线程的不可变域，关闭规则集描述符不撤销沙箱。 各线程可独立收紧权限。ptrace、``process_vm_*()`` 和 procfs 的跨进程授权 要求目标位于调用者的域或其后代；同线程组的普通访问沿用原权限。 受限任务的挂载拓扑修改返回 ``EPERM``。"
+msgstr "fork、clone、exec は呼び出しスレッドの不変ドメインを継承します。ルールセット記述子を閉じてもサンドボックスは維持されます。各スレッドは独立して制限を追加できます。ptrace、``process_vm_*()``、procfs のプロセス間認可では対象が呼び出し側のドメインまたはその子孫に属する必要があります。同じスレッドグループ内の通常アクセスは既存の認可に従います。制限されたタスクのマウント構成変更は ``EPERM`` を返します。"
+
+msgid "当前 ABI 不提供网络规则、设备 ioctl 权限和 signal/abstract-UNIX scope。 Landlock 对 chmod 等元数据修改的覆盖遵循该 ABI。应用隔离还需结合只读挂载、 命名空间、能力与 :doc:`seccomp`。调用方应查询实际 ABI，并核对所需权限是否可用。"
+msgstr "この ABI はファイルシステムのルールを扱い、chmod などのメタデータ操作は対応する Linux 契約に従います。アプリケーション隔離には読み取り専用マウント、名前空間、ケーパビリティ、:doc:`seccomp` の組み合わせが必要です。呼び出し側は実際の ABI と必要な権限の可用性を確認してください。ネットワークルール、デバイス ioctl 権限、signal/abstract-UNIX scope は現在の実装範囲外です。"
+
+msgid "验证入口"
+msgstr "検証の実行方法"
+
+msgid "``tools/test_landlock.py`` 在 ASan/UBSan 下运行生产策略、系统调用与 VFS 源码。 ``make O=<输出目录> landlock-probe`` 构建静态原生探针，能够在 Linux 和 ReliefNT 运行。完整系统的无磁盘 QEMU 编排由 ReliefOS 父仓持有。"
+msgstr "``tools/test_landlock.py`` は ASan/UBSan で実際のポリシー、システムコール、VFS コードを検証します。``make O=<出力先> landlock-probe`` は Linux と ReliefNT で実行できる静的ネイティブプローブをビルドします。システム全体のディスクなし QEMU 編成は親 ReliefOS リポジトリが管理します。"
+
+msgid "上游契约见 `Linux Landlock 手册 <https://docs.kernel.org/userspace-api/landlock.html>`_。"
+msgstr "上流の契約は `Linux Landlock マニュアル <https://docs.kernel.org/userspace-api/landlock.html>`_ を参照してください。"

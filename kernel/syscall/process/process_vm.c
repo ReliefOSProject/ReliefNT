@@ -1,4 +1,5 @@
-/* Linux v6.12 mm/process_vm_access.c, native x86-64 vector and copy ordering. */
+/* Linux mm/process_vm_access.c, native x86-64 vector and copy ordering. */
+#include <reliefnt/landlock.h>
 #include <reliefnt/syscall_internal.h>
 #include <reliefnt/syscall.h>
 #include <reliefnt/usercopy.h>
@@ -32,7 +33,6 @@ static bool process_vm_may_access(struct task *caller,struct task *target);
 static int process_vm_import(uint64_t pointer, uint64_t count, bool local,
                               struct iovec **out, struct iovec fast[8], uint64_t *total)
 {
-    if (local) count = (uint32_t)count;
     if (count > 1024) return -LINUX_EINVAL;
     *out = fast;
     *total = 0;
@@ -105,7 +105,6 @@ static int process_vm_snapshot_import(struct task *task,struct process_vm_vector
 {
     if(vector->complete)return 0;
     if(!vector->initialized) {
-        if(local)count=(uint32_t)count;
         if(count>1024)return -LINUX_EINVAL;
         vector->pointer=pointer;vector->count=count;vector->items=vector->fast;
         if(count>8) {
@@ -343,11 +342,13 @@ done:
  * @param caller Execution-owned source credentials. @param target Stable target task.
  * @return True for shared MM/thread-group access, target-scoped PTRACE authority,
  * or matching IDs and a permitted-set subset within the same user namespace.
+ * Foreign thread groups additionally require Landlock domain ancestry.
  */
 static bool process_vm_may_access(struct task *caller, struct task *target)
 {
     if (sched_task_mm(caller) == sched_task_mm(target) ||
         sched_task_tgid(caller) == sched_task_tgid(target)) return true;
+    if (!landlock_ptrace_allowed(caller, target)) return false;
     bool privileged = task_ns_capable(caller, target->user_ns, CAP_SYS_PTRACE);
     if (!privileged && (caller->uid != target->uid || caller->uid != target->euid ||
         caller->uid != target->suid || caller->gid != target->gid || caller->gid != target->egid ||
@@ -442,7 +443,7 @@ static int process_vm_copy_page(struct task *caller, uint64_t remote_phys, uint6
  * @brief Transfer bytes between native iovecs using independently validated address spaces.
  * @param pid Target TID/PID, not a process-group selector.
  * @param local_pointer User address of the caller's vectors.
- * @param local_count Native unsigned long; import_iovec truncates to unsigned int.
+ * @param local_count Native unsigned long, checked against UIO_MAXIOV before narrowing.
  * @param remote_pointer User address of the target-address vectors, stored in the caller.
  * @param remote_count Native unsigned long, checked before truncation.
  * @param flags Must be zero.

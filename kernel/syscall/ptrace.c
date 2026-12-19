@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+#include <reliefnt/landlock.h>
 #include "internal.h"
 #include <reliefnt/arch.h>
 #include <reliefnt/usercopy.h>
@@ -29,9 +30,13 @@ enum {
     X86_XSAVE_YMM = 576,
 };
 
+/** @brief Require Landlock ancestry, target-scoped capability or matching IDs.
+ * @param tracer Borrowed execution-owned debugger.
+ * @param tracee Stable target task and credentials.
+ * @return True when both domain isolation and ordinary ptrace authorization pass. */
 static bool ptrace_may_access(const struct task *tracer, const struct task *tracee)
 {
-    if (!tracer || !tracee) return false;
+    if (!tracer || !tracee || !landlock_ptrace_allowed(tracer, tracee)) return false;
     if (task_ns_capable(tracer, tracee->user_ns, CAP_SYS_PTRACE)) return true;
     return tracer->user_ns == tracee->user_ns &&
         !(tracee->cap_permitted & ~tracer->cap_permitted) &&
@@ -625,14 +630,19 @@ static int64_t ptrace_regset(struct task *tracee, uint64_t type, uint64_t data, 
     return user_copy_to_task(caller, data, &iov, sizeof(iov)) ? -LINUX_EFAULT : 0;
 }
 
-/** @brief Implement the Linux x86-64 ptrace requests used by debuggers/tracers. */
+/** @brief Implement native debugger requests with Landlock tracer ancestry.
+ * @param tracer Calling thread. @param request Linux ptrace request.
+ * @param pid Target PID. @param address Request-specific address.
+ * @param data Request-specific data or user pointer.
+ * @return Zero, request data, or negative errno. TRACEME checks the parent domain. */
 int64_t syscall_ptrace(struct task *tracer, uint64_t request, uint64_t pid,
                        uint64_t address, uint64_t data)
 {
     if (request == LINUX_PTRACE_TRACEME) {
         if (!tracer || tracer->ptrace_tracer_pid) return -LINUX_EPERM;
         struct task *parent = sched_find(tracer->pdeath_parent_pid);
-        if (!parent || !parent->pid) return -LINUX_EPERM;
+        if (!parent || !parent->pid || !landlock_ptrace_allowed(parent, tracer))
+            return -LINUX_EPERM;
         if (parent->state != TASK_EXITED) tracer->ptrace_tracer_pid = parent->pid;
         return 0;
     }

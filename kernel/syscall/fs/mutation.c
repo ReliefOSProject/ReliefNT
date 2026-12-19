@@ -47,6 +47,8 @@ int64_t syscall_remove_object(struct vfs_namespace *ns,struct task *task,int32_t
     if(!rc)rc=vfs_path_lookup_child(&parent.path,parent.last,&member);
     if(!rc && parent.trailing && vfs_path_node(&member)->type!=RELIEFOS_FS_TYPE_DIR)rc=-RELIEFOS_ENOTDIR;
     if(!rc)rc=syscall_mutation_parent(task,&parent.path,&member);
+    if (!rc) rc = landlock_check_access(task, &parent.path,
+        directory ? LANDLOCK_ACCESS_FS_REMOVE_DIR : LANDLOCK_ACCESS_FS_REMOVE_FILE);
     if(!rc)rc=vfs_path_remove(ns,&member,directory);
     vfs_path_put(&member);vfs_path_put(&parent.path);return rc;
 }
@@ -88,6 +90,7 @@ int64_t syscall_rename_object(struct vfs_namespace *ns,struct task *task,int32_t
     if(!rc)rc=syscall_mutation_parent(task,&old_parent.path,&source);
     if(!rc)rc=syscall_mutation_parent(task,&new_parent.path,
         !(flags&RENAME_NOREPLACE) && vfs_path_node(&target) ? &target : NULL);
+    if (!rc) rc = landlock_check_refer(task, &old_parent.path, &source, &new_parent.path, &target, true, flags);
     if(!rc)rc=vfs_path_rename2(ns,&source,&new_parent.path,new_parent.last,flags);
     vfs_path_put(&target);vfs_path_put(&source);vfs_path_put(&new_parent.path);vfs_path_put(&old_parent.path);return rc;
 }
@@ -129,6 +132,11 @@ int64_t syscall_link_object(struct vfs_namespace *ns,struct task *task,int32_t o
     }
     if(!rc && vfs_path_node(&source.path)->type==RELIEFOS_FS_TYPE_DIR)rc=-RELIEFOS_EPERM;
     if(!rc)rc=syscall_mutation_parent(task,&parent.path,NULL);
+    if (!rc) {
+        struct vfs_path old_parent = source.path;
+        (void)vfs_path_next_ancestor(&source.path, &old_parent);
+        rc = landlock_check_refer(task, &old_parent, &source.path, &parent.path, NULL, false, 0);
+    }
     if(!rc)rc=vfs_path_link(ns,&source.path,&parent.path,parent.last);
     vfs_path_put(&existing);vfs_path_put(&parent.path);vfs_path_put(&source.path);return rc;
 }

@@ -18,3 +18,4 @@
    procfs
    ptrace
    seccomp
+   landlock

@@ -60,6 +60,7 @@ include/uapi/linux/resource.h
 include/uapi/linux/rseq.h
 include/uapi/linux/sched.h
 include/uapi/linux/seccomp.h
+include/uapi/linux/landlock.h
 include/uapi/linux/securebits.h
 include/uapi/linux/sem.h
 include/uapi/linux/signal.h

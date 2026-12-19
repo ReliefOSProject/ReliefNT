@@ -1,6 +1,20 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "mount_internal.h"
 
+/** @copydoc vfs_path_next_ancestor */
+bool vfs_path_next_ancestor(const struct vfs_path *path, struct vfs_path *parent)
+{
+    if (!vfs_path_valid(path) || !parent) return false;
+    if (path->dentry == path->mount->root) {
+        if (!path->mount->point.mount) return false;
+        *parent = path->mount->point;
+    } else {
+        if (!path->dentry->parent) return false;
+        *parent = (struct vfs_path){path->mount, path->dentry->parent};
+    }
+    return true;
+}
+
 struct vfs_namespace *vfs_path_namespace(const struct vfs_path *path)
 {return vfs_path_valid(path) ? path->mount->ns : NULL;}
 

@@ -91,10 +91,15 @@ static int64_t open_tmpfile_object(struct vfs_namespace *ns,struct task *task,in
     struct reliefos_permissions value;
     if(!rc)rc=syscall_creation_mode(task,&directory.path,LINUX_S_IFREG,mode,&value);
     struct vfs_path file_path={0};
+    uint64_t tmp_access = (flags & LINUX_O_ACCMODE) == LINUX_O_WRONLY ? LANDLOCK_ACCESS_FS_WRITE_FILE :
+        LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE;
+    if (!rc) rc = landlock_check_access(task, &directory.path, tmp_access);
     if(!rc)rc=vfs_path_create_tmpfile(&directory.path,&value,*sched_task_umask(task),
                                       !(flags&LINUX_O_EXCL),&file_path);
     if(!rc)rc=open_inode_path(task,&file_path,
         (flags&~(LINUX_O_EXCL|LINUX_O_TRUNC|LINUX_O_NOCTTY))|LINUX_O_LARGEFILE,"");
+    if (rc >= 0) task_file_for_fd(task, rc)->landlock_denied =
+        landlock_denied_access(task, &directory.path, LANDLOCK_ACCESS_FS_TRUNCATE);
     if(rc>=0)inotify_open_published(task,(int)rc);
     vfs_path_put(&file_path);vfs_path_put(&directory.path);return rc;
 }
@@ -114,6 +119,8 @@ static int64_t open_tmpfile_object(struct vfs_namespace *ns,struct task *task,in
  * before DAC. A writable regular OFD holds a writer charge on its
  * selected attachment until the last reference retires.
  * A successful asynchronous creation pins the created inode until OPEN retires.
+ * Canonical file descriptions and pending FIFO endpoints retain their opening
+ * Landlock truncate permissions. Terminal descriptions use the PTY lifecycle.
  */
 int64_t syscall_open_object_resolve(struct vfs_namespace *ns,struct task *task,int32_t dirfd,
                                   uint64_t pathname,uint32_t flags,uint32_t mode,
@@ -181,6 +188,14 @@ int64_t syscall_open_object_resolve(struct vfs_namespace *ns,struct task *task,i
     const struct storage_node *node=vfs_path_node(&found.path);
     if(!rc && (flags&LINUX_O_DIRECTORY) && node->type!=RELIEFOS_FS_TYPE_DIR)rc=-RELIEFOS_ENOTDIR;
     if(!rc && !(flags&TASK_FILE_FLAG_PATH) && node->type==RELIEFOS_FS_TYPE_SYMLINK)rc=-LINUX_ELOOP;
+    if (!rc && !(flags & TASK_FILE_FLAG_PATH)) {
+        uint64_t access = node->type == RELIEFOS_FS_TYPE_DIR ? LANDLOCK_ACCESS_FS_READ_DIR :
+            (flags & LINUX_O_ACCMODE) == LINUX_O_RDONLY ? LANDLOCK_ACCESS_FS_READ_FILE :
+            (flags & LINUX_O_ACCMODE) == LINUX_O_WRONLY ? LANDLOCK_ACCESS_FS_WRITE_FILE :
+            LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE;
+        if (flags & LINUX_O_TRUNC) access |= LANDLOCK_ACCESS_FS_TRUNCATE;
+        rc = landlock_check_access(task, &found.path, access);
+    }
     if(!rc && !(flags&TASK_FILE_FLAG_PATH)) {
         if((node->flags&STORAGE_NODE_FLAG_NSFS) &&
            (flags&(LINUX_O_ACCMODE|LINUX_O_TRUNC)))rc=-LINUX_EPERM;
@@ -215,6 +230,9 @@ int64_t syscall_open_object_resolve(struct vfs_namespace *ns,struct task *task,i
             }
         } else rc=open_inode_path(task,&found.path,flags,diagnostic);
     }
+    struct task_file *opened_file = rc >= 0 ? task_file_for_fd(task, rc) : task->fifo_open_file;
+    if (opened_file) opened_file->landlock_denied =
+        landlock_denied_access(task, &found.path, LANDLOCK_ACCESS_FS_TRUNCATE);
     if(rc >= 0)inotify_open_published(task,rc);
     vfs_path_put(&found.path);return rc;
 }

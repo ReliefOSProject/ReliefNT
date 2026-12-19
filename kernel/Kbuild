@@ -3,5 +3,6 @@
 obj-y := device/ dma/ exec/ init/ ipc/ kthread/ params/ random/ sched/ signal/ sync/ syscall/ time/ workqueue/
 obj-$(CONFIG_MODULES) += module/
 obj-$(CONFIG_SECCOMP_FILTER) += seccomp/
+obj-$(CONFIG_SECURITY_LANDLOCK) += landlock/
 
 include $(srctree)/scripts/Makefile.module

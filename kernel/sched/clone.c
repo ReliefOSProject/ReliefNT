@@ -1,4 +1,5 @@
 #include "internal.h"
+#include <reliefnt/landlock.h>
 #include <reliefnt/cgroup.h>
 #include <reliefnt/seccomp.h>
 
@@ -294,6 +295,7 @@ int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flag
     }
     /* Borrowed by the shallow copy; only successful publication takes a charge. */
     child->cgroup = NULL;
+    child->landlock_domain = NULL;
     /* Forked processes start unset and new threads use their existing leader. */
     child->child_subreaper = false;
 #ifdef CONFIG_SECCOMP_FILTER
@@ -669,6 +671,7 @@ int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flag
 #ifdef CONFIG_SECCOMP_FILTER
     seccomp_inherit(child, parent);
 #endif
+    landlock_inherit(child, parent);
     child->proc_read_chars = child->proc_write_chars = 0;
     child->proc_read_calls = child->proc_write_calls = 0;
     child->proc_read_bytes = child->proc_write_bytes = 0;

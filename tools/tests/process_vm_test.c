@@ -135,7 +135,7 @@ int main(void)
     assert(transfer(-1, local, 2, remote, 2, 0, false) == -LINUX_ESRCH);
     assert(transfer(20, local, 1025, remote, 2, 0, false) == -LINUX_EINVAL);
     assert(transfer(20, local, 2, remote, 1ULL << 32, 0, false) == -LINUX_EINVAL);
-    assert(transfer(20, local, (1ULL << 32) | 2, remote, 2, 0, false) == 16);
+    assert(transfer(20, local, (1ULL << 32) | 2, remote, 2, 0, false) == -LINUX_EINVAL);
     remote[0].iov_len = UINT64_MAX;
     assert(transfer(20, local, 2, remote, 2, 0, false) == -LINUX_EINVAL);
     remote[0].iov_len = 7;

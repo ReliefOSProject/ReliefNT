@@ -1,0 +1,7 @@
+config SECURITY_LANDLOCK
+    bool "Landlock unprivileged application sandbox"
+    default y
+    help
+      Apply irreversible per-thread filesystem restrictions using the Linux
+      Landlock ABI. Rules constrain actual inodes and mount ancestry and
+      persist across fork and exec. Requires no privileged userspace broker.
