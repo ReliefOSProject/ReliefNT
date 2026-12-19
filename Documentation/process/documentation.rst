@@ -15,7 +15,8 @@ ReliefOS 的 Pages/RPR 网站读取本仓文档生成独立的 docs/reliefnt/ �
 
 使用 Sphinx 5.3 至 9.x，在本仓运行 ``make O=out/docs htmldocs``；
 输出为 O/Documentation/html。构建将警告作为错误，必须解决未引用页面、语法
-和失效交叉引用。HTML 使用 Alabaster，可离线阅读，不加载 JavaScript。
+和失效交叉引用。HTML 使用 Alabaster，正文和目录可离线阅读。自托管 JavaScript
+提供语言选择、明暗主题、代码复制和本地全文搜索，手机页面提供可折叠的本页目录。
 简体中文是源语言及默认入口，英文位于输出的 en/，日文位于 ja/；每页的
 语言导航切换到另一语言的同名页面。既有中文地址保持不变。
 
