@@ -253,28 +253,15 @@ static void scsi_model(char model[41], const uint8_t inquiry[36])
     model[n]='\0';
 }
 
-/** @brief Validate one complete current caching page and return its WCE state. */
-static int scsi_cache_page(const uint8_t *data,uint32_t actual,bool ten,bool *through)
+/** @brief Walk a complete MODE SENSE(6/10) all-pages response safely. */
+static int scsi_cache_all_pages(const uint8_t *data,uint32_t actual,bool ten,bool *through)
 {
     uint32_t header=ten ? 8u : 4u;
     if(actual<header)return -EPROTO;
     uint32_t total=ten ? ((uint32_t)data[0]<<8 | data[1])+2u : (uint32_t)data[0]+1u;
     uint32_t descriptors=ten ? ((uint32_t)data[6]<<8 | data[7]) : data[3];
     if(total<header || total>actual || descriptors%8u || descriptors>total-header)return -EPROTO;
-    uint32_t offset=header+descriptors;
-    if(total-offset<3 || (data[offset]&0x7fu)!=8 || data[offset+1]<10 ||
-       (uint32_t)data[offset+1]+2u!=total-offset)return -EPROTO;
-    *through=(data[offset+2]&4u)==0;
-    return 0;
-}
-
-/** @brief Walk a complete MODE SENSE(6) all-pages response safely. */
-static int scsi_cache_all_pages(const uint8_t *data,uint32_t actual,bool *through)
-{
-    if(actual<4)return -EPROTO;
-    uint32_t total=(uint32_t)data[0]+1u,descriptors=data[3];
-    if(total<4 || total>actual || descriptors%8u || descriptors>total-4)return -EPROTO;
-    uint32_t offset=4u+descriptors;bool found=false,cache_through=false;
+    uint32_t offset=header+descriptors;bool found=false,cache_through=false;
     while(offset<total) {
         uint32_t remaining=total-offset;
         if(remaining<2)return -EPROTO;
@@ -296,23 +283,26 @@ static int scsi_cache_all_pages(const uint8_t *data,uint32_t actual,bool *throug
     *through=cache_through;return 0;
 }
 
-/** @brief Query bounded current cache mode; unknown is never treated as durable. */
+/** @brief Query current cache mode with Linux usb-storage's page/length policy.
+ * USB disks commonly reject page 08 and maximum-sized allocations. Linux sets
+ * skip_ms_page_8 and use_192_bytes_for_3f, so request all pages with 192 bytes.
+ * A complete validated response supplies the write-through proof.
+ */
 static int scsi_cache_probe(struct usb_storage_lun *lun,bool *fatal)
 {
-    uint8_t data[512];uint32_t actual=0;int rc=-EOPNOTSUPP;unsigned format=6;
+    uint8_t data[192];uint32_t actual=0;int rc=-EOPNOTSUPP;unsigned format=6;
     bool through=false; struct scsi_sense_result sense={0};
-    for(unsigned attempt=0;attempt<3;++attempt) {
-        bool ten=attempt==1,all=attempt==2;format=ten ? 10 : 6;
-        uint8_t cdb[10]={0};cdb[0]=ten ? 0x5a : 0x1a;cdb[1]=8;cdb[2]=all ? 0x3f : 8;
-        uint32_t size=ten ? sizeof(data) : 255u;
+    for(unsigned attempt=0;attempt<2;++attempt) {
+        bool ten=attempt==1;format=ten ? 10 : 6;
+        uint8_t cdb[10]={0};cdb[0]=ten ? 0x5a : 0x1a;cdb[2]=0x3f;
+        uint32_t size=sizeof(data);
         if(ten) {cdb[7]=(uint8_t)(size>>8);cdb[8]=(uint8_t)size;}
         else cdb[4]=(uint8_t)size;
         __builtin_memset(data,0,sizeof(data));actual=0;
         rc=scsi_command_result(lun,cdb,ten ? 10 : 6,data,size,true,&sense,&actual);
         int command_rc=rc,parse_rc=0;
         if(!rc) {
-            parse_rc=all ? scsi_cache_all_pages(data,actual,&through) :
-                scsi_cache_page(data,actual,ten,&through);
+            parse_rc=scsi_cache_all_pages(data,actual,ten,&through);
             rc=parse_rc;
         }
         console_info("[usb] storage cache-query lun=%u sense=%u page=%02x rc=%d bytes=%u decoded=%u key=%u asc=%02x ascq=%02x parsed=%u parse=%d\n",
