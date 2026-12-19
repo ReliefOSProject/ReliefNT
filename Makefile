@@ -373,6 +373,10 @@ vdso-runtime-test panic-console-runtime-test: native-runtime-tests
 landlock-probe: kbuild-fixdep $(RELIEFNT_HOST_CC_ID)
 	+$(Q)$(call RELIEFNT_KBUILD,obj=tools/tests tools/tests/landlock_probe)
 
+.PHONY: splice-probe
+splice-probe: kbuild-fixdep $(RELIEFNT_HOST_CC_ID)
+	+$(Q)$(call RELIEFNT_KBUILD,obj=tools/tests tools/tests/splice_probe)
+
 test-panic-console: panic-console-runtime-test
 	$(Q)$(O)/tools/tests/panic_console_runtime_test
 

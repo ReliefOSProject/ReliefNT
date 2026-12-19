@@ -7,6 +7,9 @@
 #include <reliefnt/usercopy.h>
 #include <reliefnt/object.h>
 #include <reliefnt/heap.h>
+#include <reliefnt/pipe.h>
+#include <reliefnt/paging.h>
+#include <reliefnt/mm.h>
 #include <reliefnt/wait.h>
 #include <reliefnt/futex.h>
 #include <reliefnt/sysv_shm.h>
@@ -22,7 +25,6 @@
 #endif
 
 /* Linux's default is sixteen pages. Capacity is per pipe, not a global pool. */
-#define TASK_PIPE_RING_CAP (TASK_PIPE_CAP + 1u)
 #define TASK_PIPE_BUF 4096u
 #define TASK_PIPE_PAGE 4096u
 #define TASK_PIPE_USER_MAX (1024u * 1024u)
@@ -39,6 +41,28 @@ static struct pipe_user *pipe_users;
 
 struct pipe_path;
 
+/** @brief Stable owner shared by pipe slots; embedded user pins never move. */
+struct task_pipe_page {
+    uint64_t references;
+    struct pipe_storage *storage;
+    struct paging_writable_alias pin;
+    uint8_t *bytes;
+};
+
+/** @brief Reusable ordinary-write pages retained independently of their pipe. */
+struct pipe_storage {
+    uint64_t references;
+    uint32_t pages, cursor;
+    struct task_pipe_page page[];
+};
+
+/** @brief One occupied Linux pipe slot with independent page-slice boundaries. */
+struct pipe_buffer {
+    struct task_pipe_page *page;
+    uint32_t offset, length;
+    bool merge;
+};
+
 struct task_pipe {
     struct kernel_spinlock data_lock;
     uint8_t used;
@@ -53,7 +77,10 @@ struct task_pipe {
     uint32_t head;
     uint32_t tail;
     uint32_t capacity;
-    uint8_t *data;
+    uint32_t buffered;
+    uint32_t read_owner, write_owner;
+    struct pipe_buffer *buffers;
+    struct pipe_storage *storage;
     struct task_pipe *next;
     struct pipe_user *owner;
     struct pipe_path *path;
@@ -215,7 +242,71 @@ static bool task_pipe_privileged(void)
     return task && (task_initial_capabilities(task) & ((1ULL << CAP_SYS_RESOURCE) | (1ULL << CAP_SYS_ADMIN)));
 }
 
-/** @brief Allocate a stable pipe object, ring and per-UID accounting entry.
+/** @brief Allocate reusable pages whose stable descriptors outlive pipe resizing.
+ * @param capacity Page-rounded byte capacity. @return Owned storage or NULL.
+ * Execution ownership is required; allocation never occurs under data_lock.
+ */
+static struct pipe_storage *pipe_storage_new(uint32_t capacity)
+{
+    uint32_t pages = capacity / TASK_PIPE_PAGE;
+    size_t metadata = sizeof(struct pipe_storage) + pages * sizeof(struct task_pipe_page);
+    struct pipe_storage *storage = kernel_malloc_accounted(metadata + capacity);
+    if (!storage) return NULL;
+    __builtin_memset(storage, 0, metadata);
+    storage->references = 1;
+    storage->pages = pages;
+    for (uint32_t i = 0; i < pages; ++i) {
+        storage->page[i].storage = storage;
+        storage->page[i].bytes = (uint8_t *)storage + metadata + i * TASK_PIPE_PAGE;
+    }
+    return storage;
+}
+
+/** @brief Release storage after all its embedded page owners have retired.
+ * @param storage Owned reference. The final execution-owned put frees memory.
+ */
+static void pipe_storage_put(struct pipe_storage *storage)
+{
+    if (!__atomic_sub_fetch(&storage->references, 1, __ATOMIC_ACQ_REL)) kernel_free(storage);
+}
+
+/** @brief Claim a free home page without allocation or user faults.
+ * @param storage Pipe-owned storage. @return Owned page or NULL if all are referenced.
+ * The pipe data lock or execution writer serializes claimers. Peer pipes may release pages.
+ */
+static struct task_pipe_page *pipe_storage_take(struct pipe_storage *storage)
+{
+    for (uint32_t i = 0; i < storage->pages; ++i) {
+        uint32_t index = (storage->cursor + i) % storage->pages;
+        struct task_pipe_page *page = &storage->page[index];
+        uint64_t empty = 0;
+        if (!__atomic_compare_exchange_n(&page->references, &empty, 1, false,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) continue;
+        __atomic_add_fetch(&storage->references, 1, __ATOMIC_RELAXED);
+        storage->cursor = (index + 1) % storage->pages;
+        return page;
+    }
+    return NULL;
+}
+
+/** @copydoc task_pipe_page_put */
+void task_pipe_page_put(struct task_pipe_page *page)
+{
+    if (!page || __atomic_sub_fetch(&page->references, 1, __ATOMIC_ACQ_REL)) return;
+    if (page->storage) pipe_storage_put(page->storage);
+    else {
+        if (page->pin.physical) user_unpin_read_page(&page->pin);
+        kernel_free(page);
+    }
+}
+
+/** @copydoc task_pipe_page_bytes */
+void *task_pipe_page_bytes(struct task_pipe_page *page)
+{
+    return page->bytes;
+}
+
+/** @brief Allocate a stable pipe, reusable pages, slot ring and UID accounting.
  * @param node Optional FIFO identity, NULL for an anonymous pipe.
  * @param error Negative error output on failure; must be writable.
  * @return Published object under execution ownership, or NULL with no resources retained.
@@ -237,8 +328,10 @@ static struct task_pipe *task_pipe_create(const struct storage_node *node, int *
     struct task_pipe *pipe = kernel_malloc_accounted(sizeof(*pipe));
     if (!pipe) { if (new_owner) kernel_free(owner); *error = -RELIEFOS_ENOMEM; return NULL; }
     *pipe = (struct task_pipe){.used = 1, .capacity = capacity, .owner = owner};
-    pipe->data = kernel_malloc_accounted((size_t)capacity + 1u);
-    if (!pipe->data) {
+    pipe->buffers = kernel_malloc_accounted(capacity / TASK_PIPE_PAGE * sizeof(*pipe->buffers));
+    pipe->storage = pipe->buffers ? pipe_storage_new(capacity) : NULL;
+    if (!pipe->storage) {
+        kernel_free(pipe->buffers);
         kernel_free(pipe); if (new_owner) kernel_free(owner);
         *error = -RELIEFOS_ENOMEM; return NULL;
     }
@@ -246,7 +339,8 @@ static struct task_pipe *task_pipe_create(const struct storage_node *node, int *
     kernel_wait_queue_init(&pipe->wait_write);
     pipe->handle = kernel_object_insert(kernel_objects(), pipe, KERNEL_OBJECT_PIPE);
     if (!pipe->handle) {
-        kernel_free(pipe->data); kernel_free(pipe); if (new_owner) kernel_free(owner);
+        pipe_storage_put(pipe->storage); kernel_free(pipe->buffers);
+        kernel_free(pipe); if (new_owner) kernel_free(owner);
         *error = -RELIEFOS_ENFILE; return NULL;
     }
     if (node) { pipe->named = true; pipe->node = *node; }
@@ -258,7 +352,7 @@ static struct task_pipe *task_pipe_create(const struct storage_node *node, int *
     return pipe;
 }
 
-/** @brief Unlink and free an unreferenced pipe and its ring under execution ownership.
+/** @brief Unlink an unreferenced pipe and release its pages under execution ownership.
  * @param pipe Live object with no read or write endpoint references.
  */
 static void task_pipe_destroy(struct task_pipe *pipe)
@@ -278,10 +372,16 @@ static void task_pipe_destroy(struct task_pipe *pipe)
             kernel_free(owner);
         }
     }
-    kernel_free(pipe->data);
+    for (uint32_t i = pipe->tail; i != pipe->head; ++i)
+        task_pipe_page_put(pipe->buffers[i & (pipe->capacity / TASK_PIPE_PAGE - 1u)].page);
+    pipe_storage_put(pipe->storage);
+    kernel_free(pipe->buffers);
     kernel_free(pipe);
 }
 
+/** @brief Resolve an endpoint's generation-checked pipe handle.
+ * @param file Borrowed endpoint. @return Live pipe or NULL under execution ownership.
+ */
 static struct task_pipe *task_pipe_for_file(const struct task_file *file)
 {
     if (!file || !(file->flags & TASK_FILE_FLAG_PIPE)) {
@@ -291,15 +391,53 @@ static struct task_pipe *task_pipe_for_file(const struct task_file *file)
                                                     KERNEL_OBJECT_PIPE);
 }
 
-/** @brief Count buffered bytes from the pipe's bounded ring cursors.
- * @param pipe Live pipe under exclusive execution ownership or its data lock.
- * @return Current byte count. The ring has one spare byte to distinguish full
- * from empty, and each cursor is strictly below capacity plus one.
+/** @brief Snapshot unread bytes independently of page-slot occupancy.
+ * @param pipe Live pipe under execution ownership or data_lock.
+ * @return Unread byte count.
  */
 static uint32_t pipe_buffered(const struct task_pipe *pipe)
 {
-    uint32_t head = pipe->head, tail = pipe->tail;
-    return head >= tail ? head - tail : pipe->capacity + 1u - tail + head;
+    return pipe->buffered;
+}
+
+/** @brief Count unused slots under execution ownership or data_lock.
+ * @param pipe Live serialized pipe. @return Available slot capacity in bytes.
+ */
+static uint32_t pipe_space(const struct task_pipe *pipe)
+{
+    return (pipe->capacity / TASK_PIPE_PAGE - (pipe->head - pipe->tail)) * TASK_PIPE_PAGE;
+}
+
+/** @brief Borrow a slot using a wrapping unsigned sequence number.
+ * @param pipe Serialized pipe. @param index Occupied or admitted slot sequence.
+ * @return Stable slot until an execution-owned resize.
+ */
+static struct pipe_buffer *pipe_slot(struct task_pipe *pipe, uint32_t index)
+{
+    return &pipe->buffers[index & (pipe->capacity / TASK_PIPE_PAGE - 1u)];
+}
+
+/** @copydoc task_pipe_page_alloc */
+struct task_pipe_page *task_pipe_page_alloc(struct task_file *file)
+{
+    struct task_pipe *pipe = task_pipe_for_file(file);
+    struct task_pipe_page *page = pipe ? pipe_storage_take(pipe->storage) : NULL;
+    if (page) return page;
+    page = kernel_malloc_accounted(sizeof(*page) + TASK_PIPE_PAGE);
+    if (page) *page = (struct task_pipe_page){.references = 1, .bytes = (uint8_t *)(page + 1)};
+    return page;
+}
+
+/** @copydoc task_pipe_page_pin */
+struct task_pipe_page *task_pipe_page_pin(struct task *task, uint64_t address, int *error)
+{
+    struct task_pipe_page *page = kernel_malloc_accounted(sizeof(*page));
+    if (!page) { *error = -ENOMEM; return NULL; }
+    *page = (struct task_pipe_page){.references = 1};
+    *error = user_pin_read_page_cow(task, address, &page->pin);
+    if (*error) { kernel_free(page); return NULL; }
+    page->bytes = mm_phys_to_virt(page->pin.physical);
+    return page;
 }
 
 /** @brief Apply Linux pipe sizing while retaining byte order and per-UID accounting.
@@ -307,7 +445,7 @@ static uint32_t pipe_buffered(const struct task_pipe *pipe)
  * @param setting True to set capacity, false to query it.
  * @param bytes Requested unsigned int capacity; zero rounds up to one page.
  * @return Capacity or negative EBADF, EINVAL, EPERM, EBUSY, or ENOMEM. On
- * failure the ring, buffered bytes and accounting remain unchanged.
+ * failure the page slices and accounting remain unchanged.
  */
 int64_t task_pipe_capacity(struct task_file *file, bool setting, uint32_t bytes)
 {
@@ -318,26 +456,27 @@ int64_t task_pipe_capacity(struct task_file *file, bool setting, uint32_t bytes)
     uint32_t capacity = TASK_PIPE_PAGE;
     while (capacity < bytes) capacity <<= 1;
     if (!task_pipe_privileged() && capacity > TASK_PIPE_USER_MAX) return -RELIEFOS_EPERM;
-    uint32_t used = pipe_buffered(pipe);
-    if (used > capacity) return -RELIEFOS_EBUSY;
+    uint32_t slots = pipe->head - pipe->tail;
+    if (slots > capacity / TASK_PIPE_PAGE) return -RELIEFOS_EBUSY;
     if (capacity == pipe->capacity) return capacity;
     if (capacity > pipe->capacity && pipe->owner && !task_pipe_privileged() &&
         pipe->owner->pages + (capacity - pipe->capacity) / TASK_PIPE_PAGE > TASK_PIPE_USER_SOFT_PAGES)
         return -RELIEFOS_EPERM;
-    uint8_t *data = kernel_malloc_accounted((size_t)capacity + 1u);
-    if (!data) return -RELIEFOS_ENOMEM;
-    uint32_t first = pipe->capacity + 1u - pipe->tail;
-    if (first > used) first = used;
-    __builtin_memcpy(data, pipe->data + pipe->tail, first);
-    if (used > first) __builtin_memcpy(data + first, pipe->data, used - first);
-    uint8_t *old = pipe->data;
+    struct pipe_buffer *buffers = kernel_malloc_accounted(capacity / TASK_PIPE_PAGE * sizeof(*buffers));
+    if (!buffers) return -RELIEFOS_ENOMEM;
+    struct pipe_storage *storage = pipe_storage_new(capacity);
+    if (!storage) { kernel_free(buffers); return -RELIEFOS_ENOMEM; }
+    for (uint32_t i = 0; i < slots; ++i) buffers[i] = *pipe_slot(pipe, pipe->tail + i);
     if (pipe->owner)
         pipe->owner->pages = pipe->owner->pages - pipe->capacity / TASK_PIPE_PAGE + capacity / TASK_PIPE_PAGE;
-    pipe->data = data;
+    struct pipe_storage *old_storage = pipe->storage;
+    kernel_free(pipe->buffers);
+    pipe->buffers = buffers;
+    pipe->storage = storage;
     pipe->capacity = capacity;
     pipe->tail = 0;
-    pipe->head = used;
-    kernel_free(old);
+    pipe->head = slots;
+    pipe_storage_put(old_storage);
     (void)kernel_wait_queue_wake_all(&pipe->wait_write);
     kernel_poll_readiness_notify_source(KERNEL_POLL_SOURCE_PIPE, pipe->handle, POLLOUT);
     return capacity;
@@ -456,34 +595,94 @@ int task_pipe_available(const struct task_file *file)
     return (int)count;
 }
 
-/** @brief Copy buffered bytes while serializing this pipe's ring only.
- * @param pipe Live data-locked pipe. @param buffer Prepared writable memory.
- * @param count Committed byte count, no larger than the buffered data.
- * Caller prevents page faults while holding data_lock; no wait or allocation.
+/** @brief Consume page slices, optionally copying to prepared memory.
+ * @param pipe Serialized pipe. @param buffer Prepared output, NULL to discard accepted bytes.
+ * @param count Byte count bounded by buffered data.
+ * Shared callers preflight that final puts touch only pipe-owned storage.
  */
 static void pipe_copy_read(struct task_pipe *pipe, void *buffer, uint32_t count)
 {
-    if (!count) return;
-    uint32_t to_end = pipe->capacity + 1u - pipe->tail;
-    uint32_t first = count < to_end ? count : to_end;
-    __builtin_memcpy(buffer, pipe->data + pipe->tail, first);
-    if (count > first) __builtin_memcpy((uint8_t *)buffer + first, pipe->data, count - first);
-    pipe->tail = count < to_end ? pipe->tail + count : count - to_end;
+    uint32_t copied = 0;
+    while (copied < count) {
+        struct pipe_buffer *slot = pipe_slot(pipe, pipe->tail);
+        uint32_t take = slot->length < count - copied ? slot->length : count - copied;
+        if (buffer) __builtin_memcpy((uint8_t *)buffer + copied, slot->page->bytes + slot->offset, take);
+        slot->offset += take;
+        slot->length -= take;
+        pipe->buffered -= take;
+        copied += take;
+        if (!slot->length) {
+            struct task_pipe_page *page = slot->page;
+            slot->page = NULL;
+            ++pipe->tail;
+            task_pipe_page_put(page);
+        }
+    }
 }
 
-/** @brief Copy a bounded accepted write while holding one pipe's data lock.
- * @param pipe Live data-locked pipe. @param buffer Prepared readable bytes.
- * @param count Accepted bytes, no larger than the available space.
- * Caller prevents page faults and keeps the entire atomic record locked.
+/** @brief Compute the page-tail prefix Linux can merge before adding slots.
+ * @param pipe Serialized pipe. @param length Original write count.
+ * @return Mergeable prefix size, zero when no complete prefix fits the last page.
  */
-static void pipe_copy_write(struct task_pipe *pipe, const void *buffer, uint32_t count)
+static uint32_t pipe_merge(struct task_pipe *pipe, uint32_t length)
 {
-    if (!count) return;
-    uint32_t to_end = pipe->capacity + 1u - pipe->head;
-    uint32_t first = count < to_end ? count : to_end;
-    __builtin_memcpy(pipe->data + pipe->head, buffer, first);
-    if (count > first) __builtin_memcpy(pipe->data, (const uint8_t *)buffer + first, count - first);
-    pipe->head = count < to_end ? pipe->head + count : count - to_end;
+    uint32_t prefix = length & (TASK_PIPE_PAGE - 1u);
+    if (!prefix || pipe->head == pipe->tail) return 0;
+    struct pipe_buffer *last = pipe_slot(pipe, pipe->head - 1u);
+    return last->merge && last->offset + last->length + prefix <= TASK_PIPE_PAGE ? prefix : 0;
+}
+
+/** @brief Append an admitted write using a page-tail prefix and fresh slots.
+ * @param pipe Serialized pipe. @param buffer Prepared readable bytes.
+ * @param length Admitted count. @param allocate Permit fallback heap pages under the writer.
+ * @return Accepted bytes or ENOMEM before progress. Shared callers preflight home pages.
+ */
+static int pipe_copy_write(struct task_pipe *pipe, const void *buffer, uint32_t length, bool allocate)
+{
+    uint32_t copied = pipe_merge(pipe, length);
+    if (copied) {
+        struct pipe_buffer *last = pipe_slot(pipe, pipe->head - 1u);
+        __builtin_memcpy(last->page->bytes + last->offset + last->length, buffer, copied);
+        last->length += copied;
+        pipe->buffered += copied;
+    }
+    while (copied < length && pipe_space(pipe)) {
+        struct task_pipe_page *page = pipe_storage_take(pipe->storage);
+        if (!page && allocate) {
+            page = kernel_malloc_accounted(sizeof(*page) + TASK_PIPE_PAGE);
+            if (page) *page = (struct task_pipe_page){.references = 1, .bytes = (uint8_t *)(page + 1)};
+        }
+        if (!page) return copied ? (int)copied : -ENOMEM;
+        uint32_t take = length - copied;
+        if (take > TASK_PIPE_PAGE) take = TASK_PIPE_PAGE;
+        __builtin_memcpy(page->bytes, (const uint8_t *)buffer + copied, take);
+        *pipe_slot(pipe, pipe->head++) = (struct pipe_buffer){.page = page, .length = take, .merge = true};
+        pipe->buffered += take;
+        copied += take;
+    }
+    return (int)copied;
+}
+
+/** @brief Publish freed slots to writers after releasing the data lock.
+ * @param pipe Stable pipe. @param was_full Full-slot state before consumption.
+ * @param space Slot bytes captured in the serialized data transaction.
+ * Execution gate ownership protects the queue and notification source.
+ */
+static void pipe_wake_writers(struct task_pipe *pipe, bool was_full, uint32_t space)
+{
+    (void)kernel_wait_queue_wake_satisfied(&pipe->wait_write, space);
+    if (pipe->poll_seen && was_full && space)
+        kernel_poll_readiness_notify_source(KERNEL_POLL_SOURCE_PIPE, pipe->handle, POLLOUT);
+}
+
+/** @brief Wake readers after publishing data without holding data_lock.
+ * @param pipe Stable pipe under execution gate ownership.
+ */
+static void pipe_wake_readers(struct task_pipe *pipe)
+{
+    (void)kernel_wait_queue_wake_all(&pipe->wait_read);
+    if (pipe->poll_seen)
+        kernel_poll_readiness_notify_source(KERNEL_POLL_SOURCE_PIPE, pipe->handle, POLLIN);
 }
 
 /** @brief Complete a ready anonymous-pipe transfer under shared execution ownership.
@@ -508,28 +707,44 @@ bool task_pipe_try_io(struct task_file *file, void *buffer, uint32_t length,
     if (!length) { *result = 0; return true; }
     uint64_t flags;
     kernel_spin_lock_irqsave(&pipe->data_lock, &flags);
-    uint32_t used = pipe_buffered(pipe), available = pipe->capacity - used;
+    uint32_t used = pipe_buffered(pipe), available = pipe_space(pipe);
+    uint32_t writable = available + pipe_merge(pipe, length);
     uint32_t minimum = (file->flags & RELIEFOS_O_NONBLOCK) && length > TASK_PIPE_BUF ? 1u : length;
-    if (writing ? (!pipe->readers || !available ||
-                    (length <= pipe->capacity && available < minimum)) : (!used && pipe->writers)) {
+    if (writing ? (pipe->write_owner || !pipe->readers || !writable ||
+                    (length <= pipe->capacity && writable < minimum)) :
+                  (pipe->read_owner || (!used && pipe->writers))) {
         kernel_spin_unlock_irqrestore(&pipe->data_lock, flags);
         return false;
     }
-    uint32_t limit = writing ? available : used;
+    uint32_t limit = writing ? writable : used;
     uint32_t count = length < limit ? length : limit;
-    if (writing) pipe_copy_write(pipe, buffer, count);
-    else pipe_copy_read(pipe, buffer, count);
+    if (writing) {
+        uint32_t needed = (count - pipe_merge(pipe, count) + TASK_PIPE_PAGE - 1u) / TASK_PIPE_PAGE;
+        uint32_t free = 0;
+        for (uint32_t i = 0; i < pipe->storage->pages && free < needed; ++i)
+            if (!__atomic_load_n(&pipe->storage->page[i].references, __ATOMIC_RELAXED)) ++free;
+        if (free < needed) {
+            kernel_spin_unlock_irqrestore(&pipe->data_lock, flags);
+            return false;
+        }
+        count = (uint32_t)pipe_copy_write(pipe, buffer, count, false);
+    } else {
+        uint32_t remaining = count;
+        for (uint32_t i = pipe->tail; remaining; ++i) {
+            struct pipe_buffer *slot = pipe_slot(pipe, i);
+            if (slot->page->storage != pipe->storage) {
+                kernel_spin_unlock_irqrestore(&pipe->data_lock, flags);
+                return false;
+            }
+            remaining -= remaining < slot->length ? remaining : slot->length;
+        }
+        pipe_copy_read(pipe, buffer, count);
+    }
+    uint32_t space = pipe_space(pipe);
     kernel_spin_unlock_irqrestore(&pipe->data_lock, flags);
     if (count) {
-        if (writing) {
-            (void)kernel_wait_queue_wake_all(&pipe->wait_read);
-            if (pipe->poll_seen)
-                kernel_poll_readiness_notify_source(KERNEL_POLL_SOURCE_PIPE, pipe->handle, POLLIN);
-        } else {
-            (void)kernel_wait_queue_wake_satisfied(&pipe->wait_write, available + count);
-            if (pipe->poll_seen && used == pipe->capacity)
-                kernel_poll_readiness_notify_source(KERNEL_POLL_SOURCE_PIPE, pipe->handle, POLLOUT);
-        }
+        if (writing) pipe_wake_readers(pipe);
+        else pipe_wake_writers(pipe, !available, space);
     }
     *result = (int)count;
     return true;
@@ -538,8 +753,9 @@ bool task_pipe_try_io(struct task_file *file, void *buffer, uint32_t length,
 /** @brief Read available pipe bytes, distinguishing EOF and a waiting writer.
  * @param file Pinned description under exclusive execution ownership.
  * @param buffer Prepared writable destination for length bytes.
- * @param length Maximum byte count. @return Bytes, EOF or EBADF/EAGAIN.
- * The data lock covers the copy only. Exclusive gate ownership serializes
+ * @param length Maximum byte count. @return Bytes, EOF, EBADF/EAGAIN, or BLOCKED
+ * while a retained splice invocation owns the input head.
+ * Exclusive gate ownership permits page release and serializes
  * condition checks with wait registration, preventing check-to-sleep races.
  */
 int task_pipe_read(struct task_file *file, void *buffer, uint32_t length)
@@ -548,16 +764,16 @@ int task_pipe_read(struct task_file *file, void *buffer, uint32_t length)
     if (!pipe || (file->flags & RELIEFOS_O_ACCMODE) == RELIEFOS_O_WRONLY) return -RELIEFOS_EBADF;
     if (!length) return 0;
     kernel_wait_queue_remove(&pipe->wait_read, sched_current_task());
-    uint64_t flags;
-    kernel_spin_lock_irqsave(&pipe->data_lock, &flags);
+    if (pipe->read_owner && pipe->read_owner != sched_current_pid()) {
+        kernel_wait_queue_block_current(&pipe->wait_read);
+        return KERNEL_SYSCALL_BLOCKED;
+    }
+    bool was_full = !pipe_space(pipe);
     uint32_t used = pipe_buffered(pipe);
     uint32_t count = length < used ? length : used;
     pipe_copy_read(pipe, buffer, count);
-    kernel_spin_unlock_irqrestore(&pipe->data_lock, flags);
     if (count) {
-        (void)kernel_wait_queue_wake_satisfied(&pipe->wait_write, pipe->capacity - used + count);
-        if (pipe->poll_seen && used == pipe->capacity)
-            kernel_poll_readiness_notify_source(KERNEL_POLL_SOURCE_PIPE, pipe->handle, POLLOUT);
+        pipe_wake_writers(pipe, was_full, pipe_space(pipe));
         return (int)count;
     }
     if (!pipe->writers) return 0;
@@ -569,9 +785,10 @@ int task_pipe_read(struct task_file *file, void *buffer, uint32_t length)
 /** @brief Write atomically up to PIPE_BUF and signal a missing reader.
  * @param file Pinned description under exclusive execution ownership.
  * @param buffer Prepared readable source for length bytes.
- * @param length Requested bytes. @return Bytes or EBADF/EPIPE/EAGAIN.
- * The data lock covers admission and the complete copy. No scheduler or
- * wait-queue lock is nested inside it; exclusive gate ownership makes sleep
+ * @param length Requested bytes. @return Bytes, EBADF/EPIPE/EAGAIN, or BLOCKED
+ * while a retained splice invocation owns the output slots.
+ * Exclusive gate ownership covers admission and copying, including page
+ * allocation and release without a spinlock. Gate ownership makes sleep
  * registration atomic relative to every parallel data transaction.
  */
 int task_pipe_write(struct task_file *file, const void *buffer, uint32_t length)
@@ -584,28 +801,160 @@ int task_pipe_write(struct task_file *file, const void *buffer, uint32_t length)
         return -RELIEFOS_EPIPE;
     }
     kernel_wait_queue_remove(&pipe->wait_write, sched_current_task());
-    uint64_t flags;
-    kernel_spin_lock_irqsave(&pipe->data_lock, &flags);
-    uint32_t available = pipe->capacity - pipe_buffered(pipe);
+    if (pipe->write_owner && pipe->write_owner != sched_current_pid()) {
+        kernel_wait_queue_block_current(&pipe->wait_write);
+        return KERNEL_SYSCALL_BLOCKED;
+    }
+    uint32_t available = pipe_space(pipe) + pipe_merge(pipe, length);
     uint32_t minimum = (file->flags & RELIEFOS_O_NONBLOCK) && length > TASK_PIPE_BUF ? 1u : length;
     if (length <= pipe->capacity && available < minimum) {
-        kernel_spin_unlock_irqrestore(&pipe->data_lock, flags);
         if (file->flags & RELIEFOS_O_NONBLOCK) return -RELIEFOS_EAGAIN;
         kernel_wait_queue_block_current_minimum(&pipe->wait_write, length);
         return -RELIEFOS_EAGAIN;
     }
     uint32_t count = length < available ? length : available;
-    pipe_copy_write(pipe, buffer, count);
-    kernel_spin_unlock_irqrestore(&pipe->data_lock, flags);
-    if (count) {
-        (void)kernel_wait_queue_wake_all(&pipe->wait_read);
-        if (pipe->poll_seen)
-            kernel_poll_readiness_notify_source(KERNEL_POLL_SOURCE_PIPE, pipe->handle, POLLIN);
-        return (int)count;
+    int result = pipe_copy_write(pipe, buffer, count, true);
+    if (result) {
+        if (result > 0) pipe_wake_readers(pipe);
+        return result;
     }
     if (file->flags & RELIEFOS_O_NONBLOCK) return -RELIEFOS_EAGAIN;
     kernel_wait_queue_block_current_minimum(&pipe->wait_write, 1);
     return -RELIEFOS_EAGAIN;
+}
+
+/** @copydoc task_pipe_reserve */
+int task_pipe_reserve(struct task_file *file, bool writing, bool nonblocking)
+{
+    struct task_pipe *pipe = task_pipe_for_file(file);
+    if (!pipe || (file->flags & TASK_FILE_FLAG_PATH) ||
+        (writing ? (file->flags & RELIEFOS_O_ACCMODE) == RELIEFOS_O_RDONLY :
+                   (file->flags & RELIEFOS_O_ACCMODE) == RELIEFOS_O_WRONLY)) return -EBADF;
+    struct task *task = sched_current_task();
+    struct kernel_wait_queue *queue = writing ? &pipe->wait_write : &pipe->wait_read;
+    uint32_t *owner = writing ? &pipe->write_owner : &pipe->read_owner;
+    if (task->waiting_queue) kernel_wait_queue_remove(task->waiting_queue, task);
+    if (*owner && *owner != task->pid) {
+        kernel_wait_queue_block_current(queue);
+        return KERNEL_SYSCALL_BLOCKED;
+    }
+    if (writing && !pipe->readers) {
+        (void)sched_signal_user_task(task->pid, 13);
+        return -EPIPE;
+    }
+    uint32_t ready = writing ? pipe_space(pipe) : pipe_buffered(pipe);
+    if (ready) { *owner = task->pid; return (int)ready; }
+    if (!writing && !pipe->writers) return 0;
+    if (nonblocking) return -EAGAIN;
+    kernel_wait_queue_block_current(queue);
+    return KERNEL_SYSCALL_BLOCKED;
+}
+
+/** @copydoc task_pipe_unreserve */
+void task_pipe_unreserve(struct task_file *file, bool writing, uint32_t pid)
+{
+    struct task_pipe *pipe = task_pipe_for_file(file);
+    if (!pipe) return;
+    uint32_t *owner = writing ? &pipe->write_owner : &pipe->read_owner;
+    if (*owner != pid) return;
+    *owner = 0;
+    (void)kernel_wait_queue_wake_all(writing ? &pipe->wait_write : &pipe->wait_read);
+}
+
+/** @copydoc task_pipe_peek */
+uint32_t task_pipe_peek(struct task_file *file, const void **bytes)
+{
+    struct task_pipe *pipe = task_pipe_for_file(file);
+    if (!pipe || pipe->read_owner != sched_current_pid() || pipe->head == pipe->tail) return 0;
+    struct pipe_buffer *slot = pipe_slot(pipe, pipe->tail);
+    *bytes = slot->page->bytes + slot->offset;
+    return slot->length;
+}
+
+/** @copydoc task_pipe_peek_vectors */
+uint32_t task_pipe_peek_vectors(struct task_file *file, struct iovec *vectors,
+                                uint32_t slots, uint32_t length)
+{
+    struct task_pipe *pipe = task_pipe_for_file(file);
+    if (!pipe || pipe->read_owner != sched_current_pid()) return 0;
+    uint32_t count = 0, cursor = pipe->tail;
+    for (uint32_t i = 0; i < slots && cursor != pipe->head && count < length; ++i, ++cursor) {
+        const struct pipe_buffer *slot = pipe_slot(pipe, cursor);
+        uint32_t take = slot->length < length - count ? slot->length : length - count;
+        vectors[i] = (struct iovec){.iov_base = slot->page->bytes + slot->offset, .iov_len = take};
+        count += take;
+    }
+    return count;
+}
+
+/** @copydoc task_pipe_consume */
+void task_pipe_consume(struct task_file *file, uint32_t count)
+{
+    struct task_pipe *pipe = task_pipe_for_file(file);
+    if (!pipe || pipe->read_owner != sched_current_pid()) return;
+    bool was_full = !pipe_space(pipe);
+    pipe_copy_read(pipe, NULL, count);
+    pipe_wake_writers(pipe, was_full, pipe_space(pipe));
+}
+
+/** @copydoc task_pipe_append */
+int task_pipe_append(struct task_file *file, struct task_pipe_page *page,
+                     uint32_t offset, uint32_t length)
+{
+    struct task_pipe *pipe = task_pipe_for_file(file);
+    if (!pipe || pipe->write_owner != sched_current_pid()) return -EBADF;
+    if (!pipe->readers) {
+        (void)sched_signal_user_task(sched_current_pid(), 13);
+        return -EPIPE;
+    }
+    if (!page || !length || offset >= TASK_PIPE_PAGE || length > TASK_PIPE_PAGE - offset) return -EINVAL;
+    if (!pipe_space(pipe)) return -EAGAIN;
+    *pipe_slot(pipe, pipe->head++) = (struct pipe_buffer){.page = page, .offset = offset, .length = length};
+    pipe->buffered += length;
+    pipe_wake_readers(pipe);
+    return (int)length;
+}
+
+/** @copydoc task_pipe_link */
+int task_pipe_link(struct task_file *input, struct task_file *output, uint32_t length,
+                   bool nonblocking, bool duplicate)
+{
+    struct task_pipe *source = task_pipe_for_file(input), *target = task_pipe_for_file(output);
+    if (!source || !target || source == target) return -EINVAL;
+    int readable = task_pipe_reserve(input, false, nonblocking);
+    if (readable < 0) return readable;
+    int writable = task_pipe_reserve(output, true, nonblocking);
+    if (writable < 0) { task_pipe_unreserve(input, false, sched_current_pid()); return writable; }
+    uint32_t copied = 0, cursor = source->tail;
+    bool was_full = !pipe_space(source);
+    while (copied < length && cursor != source->head && pipe_space(target)) {
+        struct pipe_buffer *from = pipe_slot(source, cursor);
+        struct pipe_buffer slice = *from;
+        uint32_t take = length - copied;
+        if (take > from->length) take = from->length;
+        slice.length = take;
+        if (duplicate || take < from->length) {
+            __atomic_add_fetch(&slice.page->references, 1, __ATOMIC_RELAXED);
+            slice.merge = false;
+        }
+        *pipe_slot(target, target->head++) = slice;
+        target->buffered += take;
+        copied += take;
+        if (!duplicate) {
+            source->buffered -= take;
+            from->offset += take;
+            from->length -= take;
+            if (!from->length) { from->page = NULL; ++source->tail; }
+        }
+        ++cursor;
+    }
+    if (copied) {
+        pipe_wake_readers(target);
+        if (!duplicate) pipe_wake_writers(source, was_full, pipe_space(source));
+    }
+    task_pipe_unreserve(input, false, sched_current_pid());
+    task_pipe_unreserve(output, true, sched_current_pid());
+    return (int)copied;
 }
 
 /**
@@ -627,7 +976,7 @@ short task_pipe_poll(const struct task_file *file, short events)
     if ((file->flags & RELIEFOS_O_ACCMODE) != RELIEFOS_O_RDONLY) {
         if (pipe->readers == 0) {
             result |= POLLERR;
-        } else if ((events & POLLOUT) && pipe_buffered(pipe) < pipe->capacity) {
+        } else if ((events & POLLOUT) && pipe_space(pipe)) {
             result |= POLLOUT;
         }
     }

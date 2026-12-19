@@ -74,7 +74,7 @@ def main() -> int:
         if args.verify_red:
             old_source = temp_dir / "syscall_ipc_old.c"
             old = run(
-                ["git", "-C", str(KERNEL), "show", f"{BASELINE}:syscall_ipc.c"]
+                ["git", "-C", str(KERNEL), "show", f"{BASELINE}:kernel/reliefnt/syscall_ipc.c"]
             )
             if old.returncode:
                 sys.stderr.write(old.stdout)

@@ -410,6 +410,27 @@ int task_pipe_write(struct task_file *file, const void *buffer, uint32_t length)
     assert(transfer_pipe_bytes+length<=sizeof(transfer_pipe_data));
     memcpy(transfer_pipe_data+transfer_pipe_bytes,buffer,length);transfer_pipe_bytes+=length;return (int)length;
 }
+/* This descriptor fixture exercises the staging-copy pipe stub above. Page
+ * splice paths are covered by the production-pipe fixture and native probe. */
+void task_pipe_unreserve(struct task_file *file, bool writing, uint32_t owner)
+{ (void)file; (void)writing; (void)owner; }
+void task_pipe_page_put(struct task_pipe_page *page) { assert(!page); }
+struct task_pipe_page *task_pipe_page_alloc(struct task_file *file)
+{ (void)file; abort(); }
+struct task_pipe_page *task_pipe_page_pin(struct task *task, uint64_t address, int *error)
+{ (void)task; (void)address; (void)error; abort(); }
+void *task_pipe_page_bytes(struct task_pipe_page *page) { (void)page; abort(); }
+int task_pipe_reserve(struct task_file *file, bool writing, bool nonblocking)
+{ (void)file; (void)writing; (void)nonblocking; abort(); }
+uint32_t task_pipe_peek(struct task_file *file, const void **bytes)
+{ (void)file; (void)bytes; abort(); }
+void task_pipe_consume(struct task_file *file, uint32_t count)
+{ (void)file; (void)count; abort(); }
+int task_pipe_append(struct task_file *file, struct task_pipe_page *page, uint32_t offset, uint32_t length)
+{ (void)file; (void)page; (void)offset; (void)length; abort(); }
+int task_pipe_link(struct task_file *input, struct task_file *output, uint32_t length,
+                   bool nonblocking, bool duplicate)
+{ (void)input; (void)output; (void)length; (void)nonblocking; (void)duplicate; abort(); }
 int64_t drm_prime_file_rw(const struct task_file *file, bool writing)
 { (void)file; (void)writing; abort(); }
 int task_shm_write(struct task_file *file, const void *buffer, uint32_t length)

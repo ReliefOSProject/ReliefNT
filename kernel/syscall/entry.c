@@ -57,6 +57,10 @@ static int syscall_eagain_is_nonblocking_device(struct task *task,
 {
     struct task_pty_fd *endpoint;
     struct task_file *file;
+    /* Splice-family handlers retain state for internal storage waits and
+     * retire it before returning a userspace-visible nonblocking result. */
+    if (number == LINUX_SYS_SPLICE || number == LINUX_SYS_TEE || number == LINUX_SYS_VMSPLICE)
+        return !task || !task->transfer_io;
     if(number==LINUX_SYS_COPY_FILE_RANGE)return 0;
     if(number==LINUX_SYS_SENDFILE) {
         file=task_file_for_io(task,(int)fd);

@@ -30,6 +30,7 @@ void kernel_free(void *memory)
     free(memory);
 }
 void console_log(enum console_log_level level, const char *format, ...) { (void)level; (void)format; }
+void user_unpin_read_page(struct paging_writable_alias *pin) { (void)pin; abort(); }
 void kernel_spin_init(struct kernel_spinlock *lock) { lock->state = 0; }
 void kernel_spin_lock_irqsave(struct kernel_spinlock *lock, uint64_t *flags) { (void)lock; *flags = 0; }
 void kernel_spin_unlock_irqrestore(struct kernel_spinlock *lock, uint64_t flags) { (void)lock; (void)flags; }
@@ -127,13 +128,15 @@ int main(void)
     assert(task_pipe_write(write_end, bytes, 3000) == 3000);
     assert(task_pipe_write(write_end, bytes, 2000) == -RELIEFOS_EAGAIN);
     assert(task_pipe_read(read_end, result, sizeof(result)) == 3000);
-    /* Force the ring to wrap and query without changing byte order. */
+    /* A partial page still occupies the sole Linux pipe slot. */
     assert(task_pipe_write(write_end, bytes, 3000) == 3000);
     assert(task_pipe_read(read_end, result, 2000) == 2000);
     assert(task_pipe_available(read_end) == 1000 && task_pipe_available(write_end) == 1000);
+    assert(task_pipe_write(write_end, bytes, 2000) == -RELIEFOS_EAGAIN);
+    assert(task_pipe_available(read_end) == 1000);
+    assert(task_pipe_read(read_end, result, sizeof(result)) == 1000);
     assert(task_pipe_write(write_end, bytes, 2000) == 2000);
-    assert(task_pipe_available(read_end) == 3000);
-    assert(task_pipe_read(read_end, result, sizeof(result)) == 3000);
+    assert(task_pipe_read(read_end, result, sizeof(result)) == 2000);
     assert(task_pipe_available(read_end) == 0);
     assert(task_pipe_write(write_end, "x", 1) == 1);
     task_discard_file_fd(&current, 0);

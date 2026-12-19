@@ -255,6 +255,9 @@ struct linux_siginfo;
 #define LINUX_SYS_STATX __NR_statx
 #define LINUX_SYS_SENDFILE __NR_sendfile
 #define LINUX_SYS_COPY_FILE_RANGE __NR_copy_file_range
+#define LINUX_SYS_SPLICE __NR_splice
+#define LINUX_SYS_TEE __NR_tee
+#define LINUX_SYS_VMSPLICE __NR_vmsplice
 #define LINUX_SYS_UNLINKAT __NR_unlinkat
 #define LINUX_SYS_RENAMEAT __NR_renameat
 #define LINUX_SYS_RENAMEAT2 __NR_renameat2

@@ -938,6 +938,15 @@ int task_socket_read(struct task_file *file, void *buffer, uint32_t length)
     return (int)unix_receive_progress(task, file, length, ret, 0, &metadata);
 }
 
+/** @copydoc task_socket_splice_read */
+int task_socket_splice_read(struct task_file *file, void *buffer, uint32_t length, bool nonblocking)
+{
+    struct unix_socket *socket = unix_from_file(file);
+    if (!socket) return -LINUX_EBADF;
+    uint32_t flags = nonblocking && socket->type == SOCK_STREAM ? MSG_DONTWAIT : 0;
+    return unix_read_data(file, buffer, length, flags, NULL, NULL);
+}
+
 /** @brief Find a datagram/packet peer by held inode or counted abstract name.
  * @param socket Borrowed sending endpoint under execution ownership.
  * @param address User sockaddr bytes, NULL to use the connected peer handle.
@@ -1091,6 +1100,13 @@ static int unix_write_data(struct task_file *file, const void *buffer, uint32_t 
 int task_socket_write(struct task_file *file, const void *buffer, uint32_t length)
 {
     return unix_write_data(file, buffer, length, NULL);
+}
+
+/** @copydoc task_socket_is_stream */
+bool task_socket_is_stream(const struct task_file *file)
+{
+    const struct unix_socket *socket = unix_from_file(file);
+    return socket && socket->type == SOCK_STREAM;
 }
 
 int task_socket_vector(struct task_file *file, const struct iovec *vectors,

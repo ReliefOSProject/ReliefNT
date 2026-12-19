@@ -2,6 +2,10 @@
  * while individual handlers are moved here incrementally. */
 #include "../internal.h"
 
+/** @brief Identify filesystem, descriptor and pipe-transfer syscall ownership.
+ * @param number Native Linux syscall number.
+ * @return One for this category, zero when another category owns the operation.
+ */
 int syscall_fs_owns(uint64_t number)
 {
     switch (number) {
@@ -24,6 +28,9 @@ int syscall_fs_owns(uint64_t number)
     case LINUX_SYS_STATX:
     case LINUX_SYS_SENDFILE:
     case LINUX_SYS_COPY_FILE_RANGE:
+    case LINUX_SYS_SPLICE:
+    case LINUX_SYS_TEE:
+    case LINUX_SYS_VMSPLICE:
     case LINUX_SYS_EVENTFD:
     case LINUX_SYS_EVENTFD2:
     case LINUX_SYS_CHMOD:

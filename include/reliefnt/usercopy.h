@@ -45,6 +45,21 @@ int user_copy_from_task(struct task *task, void *destination, uint64_t address,
  */
 int user_pin_read_page(struct task *task, uint64_t address,
                        struct paging_writable_alias *pin);
+/** @brief Retain a readable frame while preserving ordinary private COW.
+ * @param task Live user task under the kernel execution writer.
+ * @param address Page-aligned user address, with swapped backing prepared.
+ * @param pin Zeroed owner-embedded node, kept until user_unpin_read_page().
+ * @return Zero, or EFAULT for inaccessible, device or unowned backing.
+ * Existing COW mappings retain their original frame. A later fork may make
+ * the mapping COW, and subsequent COW writes leave the pinned frame intact.
+ * Unmap and mapping replacement do not retarget the pin.
+ */
+int user_pin_read_page_cow(struct task *task, uint64_t address,
+                           struct paging_writable_alias *pin);
+/** @brief Release a retained readable frame under the execution writer.
+ * @param pin Owner-embedded read pin, nullable physical frame for an empty pin.
+ * External readers must have released their references before this call.
+ */
 void user_unpin_read_page(struct paging_writable_alias *pin);
 
 /** @brief Validate readable user pages, resolving lazy faults for the current task.

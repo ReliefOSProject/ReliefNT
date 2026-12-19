@@ -7,6 +7,7 @@
  */
 #include "../../kernel/syscall/internal.h"
 #include <reliefnt/paging.h>
+#include <reliefnt/pipe.h>
 #include <reliefnt/serial.h>
 #include <assert.h>
 #include <stdlib.h>
@@ -16,6 +17,21 @@ UNREACHED(int64_t, syscall_socket_dispatch,
           (uint64_t n, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f))
 UNREACHED(int, task_pipe_read, (struct task_file *f, void *b, uint32_t n))
 UNREACHED(int, task_pipe_write, (struct task_file *f, const void *b, uint32_t n))
+/* Page-transfer paths belong to the production pipe fixture and native probe.
+ * These mount tests reject unrelated calls before touching pipe/socket data. */
+UNREACHED(struct task_pipe_page *, task_pipe_page_alloc, (struct task_file *f))
+UNREACHED(struct task_pipe_page *, task_pipe_page_pin, (struct task *t, uint64_t a, int *e))
+UNREACHED(void *, task_pipe_page_bytes, (struct task_pipe_page *p))
+UNREACHED(void, task_pipe_page_put, (struct task_pipe_page *p))
+UNREACHED(int, task_pipe_reserve, (struct task_file *f, bool w, bool n))
+UNREACHED(void, task_pipe_unreserve, (struct task_file *f, bool w, uint32_t owner))
+UNREACHED(uint32_t, task_pipe_peek, (struct task_file *f, const void **b))
+UNREACHED(uint32_t, task_pipe_peek_vectors, (struct task_file *f, struct iovec *v, uint32_t s, uint32_t n))
+UNREACHED(void, task_pipe_consume, (struct task_file *f, uint32_t n))
+UNREACHED(int, task_pipe_append, (struct task_file *f, struct task_pipe_page *p, uint32_t o, uint32_t n))
+UNREACHED(int, task_pipe_link, (struct task_file *i, struct task_file *o, uint32_t n, bool b, bool d))
+UNREACHED(bool, task_socket_is_stream, (const struct task_file *f))
+UNREACHED(int, task_socket_splice_read, (struct task_file *f, void *b, uint32_t n, bool nonblocking))
 UNREACHED(int, task_socket_read, (struct task_file *f, void *b, uint32_t n))
 UNREACHED(int, task_socket_write, (struct task_file *f, const void *b, uint32_t n))
 UNREACHED(int, task_socket_vector,
@@ -42,6 +58,7 @@ UNREACHED(int, serial_tx_user, (const void *b, size_t n))
 UNREACHED(void, console_serial_write_len, (const char *b, size_t n))
 UNREACHED(void, console_write_len, (const char *b, size_t n))
 UNREACHED(int, user_copy_to_task, (struct task *t, uint64_t a, const void *b, uint64_t n))
+UNREACHED(int, user_copy_from_task, (struct task *t, void *b, uint64_t a, uint64_t n))
 UNREACHED(uint32_t, mm_page_refcount, (uint64_t phys))
 UNREACHED(void, mm_retain_page, (uint64_t phys))
 UNREACHED(int, page_cache_retain, (uint64_t phys))

@@ -27,10 +27,15 @@ static bool positional_address_valid(uint64_t address,uint64_t count)
  * @return Original result, negative errno, or internal blocking/retry status.
  * @note The caller retains the kernel execution transaction and descriptor pins.
  * Positional namespace-handle I/O fails before any user buffer access.
+ * Splice-family calls delegate retained page, vector and offset ownership to
+ * the transfer backend across waits and signal restart.
  */
 int64_t syscall_legacy_io(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
 {
     (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+
+    if (number == LINUX_SYS_SPLICE || number == LINUX_SYS_TEE || number == LINUX_SYS_VMSPLICE)
+        return syscall_splice(number, a0, a1, a2, a3, a4, a5);
 
     if (number == LINUX_SYS_WRITE) {
         return syscall_io_write(a0, a1, a2);
