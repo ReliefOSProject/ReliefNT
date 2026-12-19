@@ -362,12 +362,15 @@ test-tools: tools $(RELIEFNT_TEST_HOST_BINS) $(RELIEFNT_TEST_HOST_SANITISED)
 		ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
 		"$$test_binary"; done
 
-.PHONY: native-runtime-tests vdso-runtime-test panic-console-runtime-test test-panic-console
+.PHONY: native-runtime-tests vdso-runtime-test boot-logo-runtime-test panic-console-runtime-test test-boot-logo test-panic-console
 # Build shared fixture objects once, including under parallel aggregate goals.
 native-runtime-tests: prepare-assets kbuild-fixdep $(RELIEFNT_HOST_CC_ID)
-	+$(Q)$(call RELIEFNT_KBUILD,obj=tools/tests tools/tests/vdso_runtime_test tools/tests/panic_console_runtime_test)
+	+$(Q)$(call RELIEFNT_KBUILD,obj=tools/tests tools/tests/vdso_runtime_test tools/tests/boot_logo_runtime_test tools/tests/panic_console_runtime_test)
 
-vdso-runtime-test panic-console-runtime-test: native-runtime-tests
+vdso-runtime-test boot-logo-runtime-test panic-console-runtime-test: native-runtime-tests
+
+test-boot-logo: boot-logo-runtime-test
+	$(Q)$(O)/tools/tests/boot_logo_runtime_test
 
 .PHONY: landlock-probe
 landlock-probe: kbuild-fixdep $(RELIEFNT_HOST_CC_ID)
@@ -387,7 +390,7 @@ test-abi:
 test-header-export: headers_install
 	$(Q)$(RELIEFNT_TEST_PYTHON) $(RELIEFNT_SRC)/tools/test_header_export.py --out $(O)
 
-test: test-host test-ownership test-version test-tools test-abi test-header-export test-vdso test-panic-console test-module-layout test-boot test-kconfig
+test: test-host test-ownership test-version test-tools test-abi test-header-export test-vdso test-boot-logo test-panic-console test-module-layout test-boot test-kconfig
 
 test-kconfig:
 	$(Q)sh $(RELIEFNT_SRC)/tools/tests/test-kconfig.sh

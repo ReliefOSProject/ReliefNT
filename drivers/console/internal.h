@@ -7,6 +7,7 @@
 
 #include <reliefnt/console.h>
 #include <reliefnt/framebuffer.h>
+#include <reliefnt/boot_logo.h>
 #include <reliefnt/heap.h>
 #include <reliefnt/lock.h>
 #include <reliefnt/smp.h>
@@ -218,6 +219,7 @@ extern size_t log_start;
 extern bool fb_console_enabled;
 extern bool fb_console_panic_overlay;
 extern bool fb_console_panic_clipped;
+extern bool console_boot_logo_active;
 extern bool vga_console_enabled;
 extern uint32_t fb_x;
 extern uint32_t fb_y;

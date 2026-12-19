@@ -25,6 +25,8 @@ bool fb_console_panic_overlay;
 
 bool fb_console_panic_clipped;
 
+bool console_boot_logo_active = true;
+
 bool vga_console_enabled;
 bool console_vga_text_mode;
 
@@ -170,6 +172,16 @@ void console_disable_framebuffer(void)
     fb_console_hide_tty_cursor();
     fb_console_tty_cursor_active = false;
     fb_console_enabled = false;
+}
+
+void console_boot_complete(void)
+{
+    if (!console_boot_logo_active) return;
+    console_boot_logo_active = false;
+    if (fb_console_enabled && !console_vt_graphical) {
+        fb_console_hide_tty_cursor();
+        console_enable_framebuffer();
+    }
 }
 
 void console_enable_vga_fallback(void)
