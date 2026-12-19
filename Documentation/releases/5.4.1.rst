@@ -1,0 +1,47 @@
+==============
+ReliefNT 5.4.1
+==============
+
+更新内容
+========
+
+- 增加 PID、IPC 和 cgroup 命名空间，以及跨网络命名空间的 veth 接口。procfs 挂载捕获 PID 视图及其用户命名空间 owner，支持非特权用户命名空间内的私有 procfs。
+
+- 实现 Landlock ABI 3 文件系统隔离，覆盖路径访问、跨目录 rename/link 和截断权限，并将隔离域用于跨进程访问检查。修复终端打开时的空指针访问，按请求权限提前结束规则与祖先查询。
+
+- 完善 cgroup v2 的分层 CPU 权重与带宽、memory.max、memory.high、memory.swap.max、freezer 和 cgroup.kill。增加 SCHED_BATCH、进程组与用户 nice 操作及 CPU 资源限制。
+
+- 扩展交换与回写，支持共享匿名内存、System V 共享内存、tmpfs 和 memfd 的交换，补充 NVMe 与 VirtIO-Block 同步 swap I/O，并实现 MADV_FREE 回收语义。
+
+- 扩展 ptrace 寄存器集、硬件断点、进程创建与退出事件和 EXITKILL，增加 ELF core dump、POSIX 定时器及 CPU 间隔定时器，修正纳秒睡眠、futex 和 timerfd 的截止时间处理。
+
+- 增加 Linux FUSE 7.23 内核接口，连接用户态文件系统与 VFS，支持 NTFS 用户态驱动所需的挂载、文件和目录操作。补充 openat2 路径限制、ext4/tmpfs 的 O_TMPFILE、纳秒 inode 时间戳和 EPOLLEXCLUSIVE，完善 TCP MSG_WAITALL 与设备节点生命周期。
+
+- 增加 FullMAC 无线 station、扫描缓存及 nl80211 控制接口，并提供可选的 QEMU ivshmem 测试传输。优化 TCP、网卡接收和 VMXNET3 队列处理。
+
+- 增加 USB 打印机类、ACPI 电池与交流适配器接口，以及 Intel HD 520 固件显示模式后端。改进 xHCI 固件交接、控制器就绪和 USB 3.x 兼容，补齐 Wayland 会话的键盘与指针发现。
+
+- 支持 gzip/Zstandard initramfs，分离内核引导、设备接口与发行版布局，提供只读块区段映射及分区重读后的同步设备节点发布。改进页缓存、ext/ISO9660 读取、内存复制、SMP 时钟和桌面工作负载的 I/O 与唤醒开销。
+
+- 补充浏览器运行所需的套接字权限与 vDSO 时间接口。文档增加语言和主题选择、代码复制、本地全文搜索及手机目录，并同步英文与日文手册。
+
+破坏性更新
+==========
+
+- **是，涉及引导约定、退役的发行版私有接口和原生内核模块。** 内核优先执行 initramfs 中的 init，退役旧 direct-root 开关、内核中的安装器磁盘编辑入口及旧 rootfs 私有调用。发行版身份与文件系统布局由用户态维护，依赖这些入口的自制介质和程序需要适配。原生模块需要针对本版重建。
+
+更新与迁移注意事项
+==================
+
+- 保留可启动的旧内核及配套 initramfs，对自定义配置运行 ``olddefconfig``，配套更新内核、模块和 initramfs。引导程序通过名为 ``initramfs`` 的 Multiboot2 模块交接原始、gzip 或 Zstandard CPIO，设备访问采用当前 Linux 设备节点和接口。
+
+- 无线接口当前支持开放网络的 FullMAC 关联，QEMU 传输用于系统验证。WPA2/WPA3、真实射频和固件接入、实体无线网卡及 VMware 无线验收仍待完成。Landlock ABI 3 的隔离范围以导出的权限和手册为准。
+
+- 本次为**源码发布**。版本生成与后缀检查、27 项宿主快速回归、宿主工具及 ASan/UBSan 检查、ABI 布局、108 个头文件导出和内核编译均通过，中英日文档通过严格构建与翻译检查。本次未执行整版打包以及 QEMU、VMware 和实体硬件启动验收。
+
+开发者提示
+==========
+
+- ``configs/build-version`` 的基准值为 **5.4.1**，生成数字字段为 **5/4/1**，完整内核版本最多 31 字节。外部模块与用户态探针应使用本版导出头文件，模块同时匹配对应内核 ABI。
+
+- 发布范围从上一版本提交 ``9bb7328803ad60784b932a61122f9a4c0dac6441`` 之后起，至本次版本提交止，仅归档 ReliefNT 仓库中最终生效的变更。
