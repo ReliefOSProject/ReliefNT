@@ -107,6 +107,7 @@ static int scsi_command_result(struct usb_storage_lun *lun, const uint8_t *cdb,
         }
         return rc;
     }
+    if(!rc && !actual_out && actual!=length)rc=-EIO;
     if(rc<0) {
         scsi_forget_cache(lun->storage);
         if(lun->registered) {
@@ -114,7 +115,6 @@ static int scsi_command_result(struct usb_storage_lun *lun, const uint8_t *cdb,
             if(rc==-EAGAIN)rc=-EIO;
         }
     }
-    if(!rc && !actual_out && actual!=length)return -EIO;
     return rc;
 }
 
