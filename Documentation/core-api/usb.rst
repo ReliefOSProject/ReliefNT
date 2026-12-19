@@ -85,9 +85,13 @@ VMware 验证未完成。
 ========
 
 支持接口 ``08/06/50``：SCSI transparent command set、Bulk-Only Transport。
-CBW 固定 31 字节，CSW 固定 13 字节；签名、tag、状态、residue 与实际传输
-字节数都必须一致。端点 STALL 按 BOT 规则清除，phase error 执行 class reset、
-清除 IN halt、清除 OUT halt。已部分执行的写请求不会自动重放。
+CBW 固定 31 字节，CSW 固定 13 字节，校验签名、tag、状态和 residue 范围。
+有效数据长度取主机实际传输量与 CSW 声明处理量的较小值，采用 Linux
+usb-storage 的残余长度合并方式。MODE SENSE 等变长响应按实际长度解析，
+块读写要求完整长度；短块传输返回错误并撤销旧 LUN。数据后的空 CSW 包
+允许重读一次。端点 STALL 按 BOT 规则清除，phase error 执行 class reset、
+清除 IN halt、清除 OUT halt。协议校验失败时记录 CSW 字段和传输长度。
+已部分执行的写请求不会自动重放。
 
 每个接口最多接纳 16 个 LUN，支持 READ/WRITE(10/16)、READ CAPACITY(10/16)、
 REQUEST SENSE、MODE SENSE 与 SYNCHRONIZE CACHE。每次块请求最多 128 个

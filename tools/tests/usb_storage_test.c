@@ -114,7 +114,7 @@ int module_add_resource(struct module *owner, int (*quiesce)(void *),
 }
 #endif
 
-enum fault { NONE, BAD_SIG, BAD_TAG, BAD_RESIDUE, BAD_STATUS, BAD_COUNTS, SHORT_CSW, PHASE,
+enum fault { NONE, BAD_SIG, BAD_TAG, BAD_RESIDUE, BAD_STATUS, SHORT_DATA_ZERO_RESIDUE, REPORTED_SHORT_DATA, SHORT_CSW, PHASE,
              CSW_STALL, CSW_STALL_TWICE, DATA_STALL, SHORT_DATA, CBW_STALL, CBW_ERROR, CBW_UNSUPPORTED, CBW_AGAIN };
 struct host {
     struct usb_device dev;
@@ -132,7 +132,8 @@ struct host {
     unsigned commands[256], lun_commands[16], resets, clears_in, clears_out;
     unsigned tur_not_ready, tur_asc, tur_key, sense_key, sense_asc, sense_ascq, sense_len, sense_format, fail_opcode;
     bool fail_once, fail_lun_match, malformed_sense, bad_sense_length, sense_fail; uint8_t fail_lun;
-    bool reject_cache_page, allpages_192_only;
+    bool reject_cache_page, allpages_192_only, zero_residue, all_extra_page;
+    unsigned empty_csw, status_reads;
     enum fault fault;
     uint8_t fault_opcode, fault_lun;
     uint32_t fault_min_length;
@@ -252,11 +253,12 @@ static int bulk(struct usb_device *d, struct usb_endpoint *ep, void *data, uint3
             if(h->all_pages>=13)all_total=header+16;
             else all_total+=h->all_descriptors+12u+6u+12u+
                 (h->all_pages==3 ? 0u : 20u)+(h->all_pages==7 ? 20u : 0u);
+            if(h->all_extra_page)all_total+=6;
             if(n>all_total)n=all_total;
             if(h->all_pages==6)--n;
         }
         if (fault_for(h,SHORT_DATA)) { h->fault_used=true; n=len-1; }
-        if (fault_for(h,BAD_COUNTS)) n=len-1;
+        if (fault_for(h,SHORT_DATA_ZERO_RESIDUE)) n=len-1;
         if (ep->address==OUT && h->expected_write &&
             (h->opcode==0x2a || h->opcode==0x8a)) {
             CHECK(len==h->expected_write_length && !memcmp(p,h->expected_write,len));
@@ -306,6 +308,7 @@ static int bulk(struct usb_device *d, struct usb_endpoint *ep, void *data, uint3
                     }
                     p[offset]=0x0a;p[offset+1]=h->all_pages==5 ? 255 : 10;offset+=12;
                     if(h->all_pages==7) {p[offset]=8;p[offset+1]=18;}
+                    if(h->all_extra_page) {p[offset]=0x1c;p[offset+1]=4;}
                     if(h->all_pages==8)p[h->opcode==0x1a ? 3 : 7]=7;
                 }
             }
@@ -327,12 +330,19 @@ static int bulk(struct usb_device *d, struct usb_endpoint *ep, void *data, uint3
         h->data_actual=n; *actual=n; transferred(h,ep,n); return 0;
     }
     CHECK(h->stage==2 && ep->address==IN && len==13);
+    ++h->status_reads;
+    if(h->empty_csw) {
+        --h->empty_csw;
+        transferred(h,ep,0);
+        return 0;
+    }
     if (fault_for(h,CSW_STALL) || fault_for(h,CSW_STALL_TWICE)) {
         if (h->fault==CSW_STALL) h->fault_used=true;
         else if (h->clears_in) h->fault_used=true;
         return -EPIPE;
     }
     uint32_t sig=0x53425355u, tag=h->tag, residue=h->length-h->data_actual;
+    if(h->zero_residue)residue=0;
     uint8_t status=0;
     if ((h->opcode==0x1a || h->opcode==0x5a) &&
         ((h->reject_cache_page && (h->cdb[2]&0x3f)==8) ||
@@ -362,7 +372,8 @@ static int bulk(struct usb_device *d, struct usb_endpoint *ep, void *data, uint3
     if (fault_for(h,BAD_SIG)) { sig=0; h->fault_used=true; }
     if (fault_for(h,BAD_TAG)) { ++tag; h->fault_used=true; }
     if (fault_for(h,BAD_RESIDUE)) { residue=h->length+1; h->fault_used=true; }
-    if (fault_for(h,BAD_COUNTS)) { residue=0; h->fault_used=true; }
+    if (fault_for(h,SHORT_DATA_ZERO_RESIDUE)) { residue=0; h->fault_used=true; }
+    if (fault_for(h,REPORTED_SHORT_DATA)) { residue=1; h->fault_used=true; }
     if (fault_for(h,BAD_STATUS)) { status=3; h->fault_used=true; }
     if (fault_for(h,PHASE)) { status=2; h->fault_used=true; }
     put_le32(p,sig); put_le32(p+4,tag); put_le32(p+8,residue); p[12]=status;
@@ -533,29 +544,32 @@ static void sync_cache16_fallback(void)
 }
 static void usb_mode_sense_compatibility(void)
 {
-    for(unsigned kind=0;kind<3;++kind) {
+    for(unsigned kind=0;kind<6;++kind) {
         struct host h;
         struct usb_storage *s=NULL;
         uint8_t bytes[512]={0};
         init_host(&h);
         h.reject_cache_page=true;
         h.allpages_192_only=true;
-        h.all_pages=kind==1 ? 2 : 1;
+        h.zero_residue=kind>=3;
+        h.all_extra_page=true;
+        h.all_pages=kind%3==1 ? 2 : 1;
         h.all_descriptors=8;
-        h.write_protected=kind==2;
+        h.write_protected=kind%3==2;
         CHECK(probe(&h,&s)==0 && reg_count==1);
         CHECK(h.commands[0x1a]==2 && !h.commands[0x5a] && !h.resets);
         CHECK(h.cdb[2]==0x3f && h.length==192);
         CHECK(strstr(diagnostics,"cache-query lun=0 sense=6 page=3f rc=0"));
+        if(h.zero_residue)CHECK(strstr(diagnostics,"storage bot-length lun=0 opcode=1a requested=192 data=68 residue=0"));
         const struct block_device_registration *r=reg(0);
         CHECK(r->info.blocks==h.blocks[0]);
         CHECK(r->operations->read(r->context,0,1,bytes)==0 && bytes[0]==0xa5);
-        CHECK(r->operations->write(r->context,0,1,bytes)==(kind==2 ? -EROFS : 0));
+        CHECK(r->operations->write(r->context,0,1,bytes)==(kind%3==2 ? -EROFS : 0));
         h.fail_opcode=0x35;
         h.sense_key=5;
         h.sense_asc=0x20;
-        CHECK(r->operations->flush(r->context)==(kind==1 ? -EOPNOTSUPP : 0));
-        CHECK(h.commands[0x35]==(kind==1 ? 1u : 0u));
+        CHECK(r->operations->flush(r->context)==(kind%3==1 ? -EOPNOTSUPP : 0));
+        CHECK(h.commands[0x35]==(kind%3==1 ? 1u : 0u));
         destroy(&h,s);
     }
 }
@@ -563,7 +577,7 @@ static void allpages_cache_discovery(void)
 {
     for(unsigned kind=1;kind<=12;++kind) {
         struct host h;struct usb_storage *s=NULL;uint8_t bytes[512]={0};init_host(&h);
-        h.all_pages=(uint8_t)kind;h.all_descriptors=8;
+        h.all_pages=(uint8_t)kind;h.all_descriptors=8;h.zero_residue=true;
         CHECK(probe(&h,&s)==0 && h.commands[0x1a]==2);
         const struct block_device_registration *r=reg(0);
         CHECK(r->operations->write(r->context,0,1,bytes)==0);
@@ -599,7 +613,7 @@ static void cache_diagnostics(void)
     for(unsigned invalid=0;invalid<2;++invalid) {
         struct host h;struct usb_storage *s=NULL;uint8_t data[512]={0};init_host(&h);
         h.header_dpofua=1;h.header_invalid=(uint8_t)invalid;
-        h.cache6_unsupported=1;h.all_pages=1;
+        h.cache6_unsupported=1;h.all_pages=1;h.zero_residue=true;
         CHECK(probe(&h,&s)==0);
         CHECK(strstr(diagnostics,invalid ? "valid=0 dpofua=1" : "valid=1 dpofua=1"));
         CHECK(strstr(diagnostics,"cache-query lun=0 sense=6 page=3f rc=-95"));
@@ -845,7 +859,50 @@ static void malformed(enum fault fault)
     CHECK(r->operations->read(r->context,0,1,data)<0);
     CHECK(h.resets==1 && h.event_count==start+3);
     CHECK(!memcmp(h.events+start,"RIO",3));
+    if(fault!=CBW_STALL)CHECK(strstr(diagnostics,"storage bot-status lun=0 opcode=28"));
     destroy(&h,s);
+}
+static void short_data_is_not_full_io(void)
+{
+    static const enum fault faults[]={SHORT_DATA,SHORT_DATA_ZERO_RESIDUE,REPORTED_SHORT_DATA};
+    for(unsigned kind=0;kind<6;++kind) {
+        struct host h;
+        struct usb_storage *s=NULL;
+        uint8_t data[512]={0};
+        init_host(&h);
+        CHECK(probe(&h,&s)==0);
+        const struct block_device_registration *r=reg(0);
+        bool write=kind>=3;
+        h.fault=faults[kind%3];
+        h.fault_opcode=write ? 0x2a : 0x28;
+        unsigned commands=h.commands[h.fault_opcode];
+        int rc=write ? r->operations->write(r->context,0,1,data) :
+            r->operations->read(r->context,0,1,data);
+        CHECK(rc==-EIO && !h.resets && registered[0].inactive);
+        CHECK(h.commands[h.fault_opcode]==commands+1);
+        CHECK(r->operations->read(r->context,0,1,data)==-ENODEV);
+        CHECK(r->operations->write(r->context,0,1,data)==-ENODEV);
+        CHECK(r->operations->flush(r->context)==-ENODEV);
+        CHECK(h.commands[h.fault_opcode]==commands+1);
+        destroy(&h,s);
+    }
+}
+static void empty_status_packet(void)
+{
+    for(unsigned empty=1;empty<=2;++empty) {
+        struct host h;
+        struct usb_storage *s=NULL;
+        uint8_t data[512]={0};
+        init_host(&h);
+        CHECK(probe(&h,&s)==0);
+        const struct block_device_registration *r=reg(0);
+        h.empty_csw=empty;
+        unsigned reads=h.commands[0x28],status_reads=h.status_reads;
+        CHECK(r->operations->read(r->context,0,1,data)==(empty==1 ? 0 : -EPROTO));
+        CHECK(h.commands[0x28]==reads+1 && h.status_reads==status_reads+2);
+        CHECK(h.resets==empty-1 && !h.empty_csw);
+        destroy(&h,s);
+    }
 }
 static void mode_sense_failures_not_ignored(void)
 {
@@ -932,7 +989,10 @@ static void stalls(void)
     h.fail_opcode=0;
     h.fault=SHORT_DATA; h.fault_opcode=0x2a; h.fault_used=false; writes=h.commands[0x2a];
     CHECK(r->operations->write(r->context,1,1,data)<0 && h.commands[0x2a]==writes+1);
-    h.fault=CSW_STALL_TWICE; h.fault_opcode=0x28; h.fault_used=false; h.clears_in=0;
+    destroy(&h,s);
+    init_host(&h);s=NULL;
+    CHECK(probe(&h,&s)==0);r=reg(0);
+    h.fault=CSW_STALL_TWICE; h.fault_opcode=0x28;
     unsigned start=h.event_count;
     CHECK(r->operations->read(r->context,1,1,data)<0 && h.resets==1);
     CHECK(h.event_count==start+4 && !memcmp(h.events+start,"IRIO",4));
@@ -965,6 +1025,10 @@ static void capacity_and_short(void)
 {
     struct host h; struct usb_storage *s=NULL; uint8_t data[512]; init_host(&h); h.block_size[0]=4096;
     CHECK(probe(&h,&s)==-EOPNOTSUPP && s && reg_count==0); destroy(&h,s);
+    init_host(&h);s=NULL;h.fault=SHORT_DATA_ZERO_RESIDUE;h.fault_opcode=0x12;
+    CHECK(probe(&h,&s)==-EIO && !reg_count && !h.resets);destroy(&h,s);
+    init_host(&h);s=NULL;h.fault=SHORT_DATA_ZERO_RESIDUE;h.fault_opcode=0x25;
+    CHECK(probe(&h,&s)==-EIO && !reg_count && !h.resets);destroy(&h,s);
     init_host(&h); s=NULL; CHECK(probe(&h,&s)==0);
     h.fault=SHORT_DATA; h.fault_opcode=0x28;
     CHECK(reg(0)->operations->read(reg(0)->context,0,1,data)<0);
@@ -979,7 +1043,8 @@ int main(void)
     usb_mode_sense_compatibility();
     write_attempt_latch(); cacheless_flush(); sync_cache16_fallback(); allpages_cache_discovery(); allpages_invalid_subpage_zero(); cache_diagnostics(); allpages_lun_unavailable(); cache_modes_and_failures(); undecodable_sense_invalidates_all_luns(); normal(); max_lun_stall(); large_and_protected(); media_change_revokes_identity(); untrusted_completion_revokes_identity(); large_writable_boundaries(); unavailable_media();
     malformed(BAD_SIG); malformed(BAD_TAG); malformed(BAD_RESIDUE); malformed(BAD_STATUS);
-    malformed(BAD_COUNTS); malformed(SHORT_CSW); malformed(PHASE); malformed(CBW_STALL);
+    short_data_is_not_full_io(); empty_status_packet();
+    malformed(SHORT_CSW); malformed(PHASE); malformed(CBW_STALL);
     stalls(); partial_write_not_resumable(); mode_sense_failures_not_ignored(); mode_sense_lun_disappears(); failed_recovery_blocks_further_commands(); errors_and_disconnect(); capacity_and_short();
 #else
     struct host h; struct usb_storage *s=NULL; init_host(&h); h.write_protected=1;
@@ -1068,16 +1133,18 @@ int main(void)
         CHECK(ledger_quiesce[ledger](ledger_context[ledger])==0);ledger_release[ledger](ledger_context[ledger]);
         CHECK(h.acquire_calls==h.release_calls);
     }
-    for(unsigned kind=0;kind<3;++kind) {
+    for(unsigned kind=0;kind<6;++kind) {
         unsigned ledger=ledger_count;
         init_host(&h);
         s=NULL;
         cursor=0;
         h.reject_cache_page=true;
         h.allpages_192_only=true;
-        h.all_pages=kind==1 ? 2 : 1;
+        h.zero_residue=kind>=3;
+        h.all_extra_page=true;
+        h.all_pages=kind%3==1 ? 2 : 1;
         h.all_descriptors=8;
-        h.write_protected=kind==2;
+        h.write_protected=kind%3==2;
         CHECK(probe(&h,&s)==0 && ledger_count==ledger+1);
         CHECK(h.commands[0x1a]==2 && !h.commands[0x5a] && !h.resets);
         CHECK(h.cdb[2]==0x3f && h.length==192);
@@ -1085,12 +1152,12 @@ int main(void)
         CHECK(block_device_info(&ref,&info)==0);
         CHECK(info.blocks==h.blocks[0]);
         CHECK(block_device_read(&ref,0,1,bytes)==0 && bytes[0]==0xa5);
-        CHECK(block_device_write(&ref,0,1,bytes)==(kind==2 ? -EROFS : 0));
+        CHECK(block_device_write(&ref,0,1,bytes)==(kind%3==2 ? -EROFS : 0));
         h.fail_opcode=0x35;
         h.sense_key=5;
         h.sense_asc=0x20;
-        CHECK(block_device_flush(&ref)==(kind==1 ? -EOPNOTSUPP : 0));
-        CHECK(h.commands[0x35]==(kind==1 ? 1u : 0u));
+        CHECK(block_device_flush(&ref)==(kind%3==1 ? -EOPNOTSUPP : 0));
+        CHECK(h.commands[0x35]==(kind%3==1 ? 1u : 0u));
         h.dev.disconnected=true;
         CHECK(usb_storage_disconnect(s)==-EBUSY);
         block_device_put(&ref);
@@ -1100,6 +1167,30 @@ int main(void)
         CHECK(ledger_quiesce[ledger](ledger_context[ledger])==0);
         ledger_release[ledger](ledger_context[ledger]);
         CHECK(h.acquire_calls==h.release_calls);
+    }
+    for(unsigned write=0;write<2;++write) {
+        unsigned ledger=ledger_count;
+        init_host(&h);s=NULL;cursor=0;
+        CHECK(probe(&h,&s)==0 && ledger_count==ledger+1);
+        CHECK(block_device_next(&cursor,&ref)==0);
+        CHECK(block_device_info(&ref,&info)==0);
+        h.fault=SHORT_DATA_ZERO_RESIDUE;
+        h.fault_opcode=write ? 0x2a : 0x28;
+        unsigned commands=h.commands[h.fault_opcode];
+        int rc=write ? block_device_write(&ref,0,1,bytes) : block_device_read(&ref,0,1,bytes);
+        CHECK(rc==-EIO && h.commands[h.fault_opcode]==commands+1 && !h.resets);
+        CHECK(block_device_get(info.device,&other)==-ENODEV);
+        CHECK(block_device_read(&ref,0,1,bytes)==-ENODEV);
+        CHECK(block_device_write(&ref,0,1,bytes)==-ENODEV);
+        CHECK(block_device_flush(&ref)==-ENODEV);
+        h.dev.disconnected=true;
+        CHECK(usb_storage_disconnect(s)==-EBUSY);
+        block_device_put(&ref);
+        CHECK(usb_storage_disconnect(s)==0);
+        usb_storage_release(s);
+        CHECK(ledger_quiesce[ledger](ledger_context[ledger])==0);
+        ledger_release[ledger](ledger_context[ledger]);
+        CHECK(!module_refs && !executions && h.acquire_calls==h.release_calls);
     }
 #endif
     puts("USB storage scripted tests passed"); return 0;

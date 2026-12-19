@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "internal.h"
+#include <reliefnt/console.h>
 #include <reliefnt/export.h>
 #include <reliefnt/heap.h>
 #include <linux/errno.h>
@@ -77,6 +78,10 @@ int usb_bot_command(struct usb_storage *storage, uint8_t lun, const uint8_t *cdb
     *actual=data_actual;
     transferred=0;
     rc=ops->bulk(device,&storage->in,csw,sizeof(csw),&transferred);
+    /* Some USB disks append a zero-length packet after their data. Linux
+     * retries that empty status read once before applying BOT stall recovery. */
+    if(!rc && !transferred)
+        rc=ops->bulk(device,&storage->in,csw,sizeof(csw),&transferred);
     if(rc && rc!=-ENODEV && !usb_storage_gone(storage)) {
         int clear=ops->clear_halt(device,&storage->in);
         if(!clear) {
@@ -90,12 +95,20 @@ int usb_bot_command(struct usb_storage *storage, uint8_t lun, const uint8_t *cdb
     }
     uint32_t residue=bot_get32(csw+8);
     if(transferred!=sizeof(csw) || bot_get32(csw)!=0x53425355u ||
-       bot_get32(csw+4)!=tag || csw[12]>2 || csw[12]==2 || residue>length ||
-       length-residue>data_actual) {
+       bot_get32(csw+4)!=tag || csw[12]>=2 || residue>length) {
+        console_warn("[usb] storage bot-status lun=%u opcode=%02x requested=%u data=%u csw=%u signature=%08x tag=%u expected=%u residue=%u status=%u\n",
+            lun,cdb[0],length,data_actual,transferred,bot_get32(csw),
+            bot_get32(csw+4),tag,residue,csw[12]);
         if(!usb_storage_gone(storage))bot_reset(storage);
         return -EPROTO;
     }
-    *actual=length-residue;
+    /* Like Linux usb-storage, retain the larger of the host and device
+     * residuals. A device may report zero residue after a valid short IN. */
+    uint32_t reported=length-residue;
+    if(reported!=data_actual)
+        console_info("[usb] storage bot-length lun=%u opcode=%02x requested=%u data=%u residue=%u\n",
+            lun,cdb[0],length,data_actual,residue);
+    *actual=data_actual<reported ? data_actual : reported;
     if(csw[12]==1)return 1;
     return 0;
 }
