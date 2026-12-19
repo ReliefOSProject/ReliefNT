@@ -238,6 +238,9 @@ static int64_t syscall_dispatch_normalized_inner(const struct syscall_frame *fra
     case LINUX_SYS_STATX:
     case LINUX_SYS_SENDFILE:
     case LINUX_SYS_COPY_FILE_RANGE:
+    case LINUX_SYS_SPLICE:
+    case LINUX_SYS_TEE:
+    case LINUX_SYS_VMSPLICE:
     case LINUX_SYS_EVENTFD:
     case LINUX_SYS_EVENTFD2:
     case LINUX_SYS_INOTIFY_INIT:
@@ -684,6 +687,8 @@ int64_t syscall_dispatch_regs_legacy(uint64_t number, uint64_t a0, uint64_t a1, 
     if (number == LINUX_SYS_SENDFILE)
         return syscall_legacy_io(number, a0, a1, a2, a3, a4, a5);
     if (number == LINUX_SYS_COPY_FILE_RANGE)
+        return syscall_legacy_io(number, a0, a1, a2, a3, a4, a5);
+    if (number == LINUX_SYS_SPLICE || number == LINUX_SYS_TEE || number == LINUX_SYS_VMSPLICE)
         return syscall_legacy_io(number, a0, a1, a2, a3, a4, a5);
     if (number == LINUX_SYS_FSTAT)
         return syscall_metadata(task_lookup_namespace(actor), actor, number, a0, a1, a2, a3, a4);

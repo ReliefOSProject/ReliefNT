@@ -110,6 +110,28 @@ static void shmem_file_size_limit(void)
     puts("PASS memfd FSIZE: short write, unchanged size/offset on EFBIG, SIGXFSZ and zero length");
 }
 
+/** @brief Exercise positional VFS data paths and the shared anonymous-inode seals. */
+static void shmem_positional_io(void)
+{
+    struct task_file file = {.used = 1, .flags = RELIEFOS_O_RDWR};
+    assert(!task_shm_attach(&file, LINUX_MFD_ALLOW_SEALING));
+    uint32_t done;
+    assert(!vfs_path_write(&file.path_ref, 7, "abc", 3, &done) && done == 3);
+    assert(!file.offset && task_shm_for_file(&file)->node.size == 10);
+    char bytes[16] = {0};
+    assert(!vfs_path_read(&file.path_ref, 0, bytes, sizeof(bytes), &done) && done == 10);
+    assert(!memcmp(bytes, "\0\0\0\0\0\0\0abc", 10));
+    assert(!task_shm_add_seals(&file, LINUX_F_SEAL_GROW));
+    assert(vfs_path_write(&file.path_ref, 10, "x", 1, &done) == -EPERM && !done);
+    assert(!vfs_path_write(&file.path_ref, 7, "A", 1, &done) && done == 1);
+    assert(!task_shm_add_seals(&file, LINUX_F_SEAL_FUTURE_WRITE));
+    assert(vfs_path_write(&file.path_ref, 0, "x", 1, &done) == -EPERM && !done);
+    assert(!vfs_path_read(&file.path_ref, 7, bytes, 3, &done) && done == 3);
+    assert(!memcmp(bytes, "Abc", 3) && !file.offset);
+    shmem_file_close(&file);
+    puts("PASS positional shmem VFS data, sparse holes, independent offsets and seals");
+}
+
 static void shmem_path_failures(void)
 {
     unsigned failures=0,successes=0;
@@ -128,7 +150,6 @@ static void shmem_path_failures(void)
     assert(failures>=8 && successes);
     puts("PASS real shmem attach allocation failures release inode, write lease, seal registry and unpublished path");
 }
-uint64_t mm_total_memory_kib(void) { return 65536; }
 uint64_t mm_alloc_page(void)
 {
     for (unsigned i = 0; i < 8; ++i) if (!shmem_frames[i].refs) {
@@ -196,7 +217,7 @@ int main(void)
     assert(storage_task_io_owner == 2 && g_active_volume == original_volume);
     storage_release_task_io(2);
     storage_set_io_async_context(false);
-    shmem_path_failures();shmem_readonly_reopen();shmem_file_size_limit();
+    shmem_path_failures();shmem_readonly_reopen();shmem_file_size_limit();shmem_positional_io();
     tmpfs_destroy(g_shmem_volume.tmpfs);
     g_shmem_volume = (struct storage_volume){0};
     puts("PASS shmem VFS facade: independent superblock, sparse 32 GiB file, coherent pages and inode pins");

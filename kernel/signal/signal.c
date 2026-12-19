@@ -251,7 +251,8 @@ int kernel_signal_queue_task_info(struct task *task, int signal_number,
  * @param info Borrowed validated signal information for the native ABI frame.
  * @return Zero after installing the handler context, or negative input/stack/
  * usercopy errno. Interrupted copy/read/message progress survives cleanup;
- * restartable zero-progress calls retain their instruction when appropriate.
+ * restartable zero-progress calls, including splice, tee and vmsplice, retain
+ * their instruction when appropriate.
  * Drains and final resource puts require no scheduler/graph/module spinlock.
  */
 static int signal_setup_frame(struct task *task, int sig,
@@ -305,6 +306,7 @@ static int signal_setup_frame(struct task *task, int sig,
             nr == __NR_pread64 || nr == __NR_pwrite64 ||
             nr == __NR_preadv || nr == __NR_preadv2 || nr == __NR_pwritev || nr == __NR_pwritev2 ||
             nr == __NR_writev || nr == __NR_sendfile || nr == __NR_copy_file_range ||
+            nr == __NR_splice || nr == __NR_tee || nr == __NR_vmsplice ||
             nr == __NR_recvfrom || nr == __NR_sendto ||
             nr == __NR_recvmsg || nr == __NR_sendmsg || nr == __NR_accept ||
             nr == __NR_recvmmsg || nr == __NR_sendmmsg ||

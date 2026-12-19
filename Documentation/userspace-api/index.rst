@@ -10,6 +10,7 @@
    abi
    exec
    descriptors
+   splice
    device-filesystems
    inotify
    ipv6

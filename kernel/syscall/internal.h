@@ -1494,6 +1494,16 @@ int64_t syscall_copy_file_range(uint64_t in_fd_arg, uint64_t off_in_arg,
                                        uint64_t out_fd_arg, uint64_t off_out_arg,
                                        uint64_t len_arg, uint64_t flags_arg);
 
+/** @brief Execute splice-family transfers using retained OFDs and page references.
+ * @param number Native splice, tee or vmsplice number. @param a0 First ABI argument.
+ * @param a1 Second ABI argument. @param a2 Third ABI argument.
+ * @param a3 Fourth ABI argument. @param a4 Fifth ABI argument. @param a5 Sixth ABI argument.
+ * @return Accepted bytes, Linux errno or a retained wait status. Execution ownership is required.
+ * Original vector metadata, offsets and pages survive retries, signals and numeric FD reuse.
+ */
+int64_t syscall_splice(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2,
+                       uint64_t a3, uint64_t a4, uint64_t a5);
+
 /**
  * Copy user string fixed.
  * @param dst Value supplied by the caller.

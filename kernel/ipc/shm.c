@@ -127,6 +127,61 @@ static int task_shm_path_getattr(void *context,const struct vfs_path *path,struc
 static int task_shm_path_statfs(void *context,const struct storage_node *node,struct linux_statfs_abi *out)
 {(void)context;return storage_statfs(node,out);}
 
+/** @brief Validate a positional write against the inode-wide seal state.
+ * @param segment Retained anonymous inode under execution ownership.
+ * @param offset First byte of the proposed write. @param length Requested bytes.
+ * @return Zero or EPERM/EFBIG before any mutation. The caller applies RLIMIT_FSIZE.
+ */
+static int task_shm_write_range(const struct task_shm *segment, uint64_t offset, uint32_t length)
+{
+    if (!length) return 0;
+    if (segment->seals & (LINUX_F_SEAL_WRITE | LINUX_F_SEAL_FUTURE_WRITE)) return -EPERM;
+    if (offset > INT64_MAX || length > (uint64_t)INT64_MAX - offset) return -EFBIG;
+    if (offset + length > segment->node.size && (segment->seals & LINUX_F_SEAL_GROW)) return -EPERM;
+    return 0;
+}
+
+/** @brief Read retained anonymous-file backing through positional VFS consumers.
+ * @param context Unused builtin context. @param node Retained anonymous inode.
+ * @param offset First byte. @param buffer Writable kernel destination.
+ * @param capacity Destination capacity. @param read Required accepted-count output.
+ * @param mount_flags Current mount policy, with no device atime work for RAM backing.
+ * @return Zero or backing errno with bounded partial progress. OFD offsets stay caller-owned.
+ */
+static int task_shm_path_read(void *context, const struct storage_node *node, uint64_t offset,
+                              void *buffer, uint32_t capacity, uint32_t *read, uint64_t mount_flags)
+{
+    (void)context; (void)mount_flags;
+    *read = 0;
+    struct task_shm *segment = task_shm_for_node(node);
+    if (!segment) return -ENOENT;
+    return storage_read_node(&segment->node, offset, buffer, capacity, read);
+}
+
+/** @brief Apply inode seals before writing anonymous-file backing through VFS.
+ * @param context Unused builtin context. @param node Retained inode refreshed after I/O.
+ * @param offset First byte. @param bytes Readable kernel source. @param length Source count.
+ * @param written Required accepted-count output, cleared before validation.
+ * @return Zero or seal/backing errno with bounded partial progress. The caller owns
+ * write admission, RLIMIT_FSIZE and offsets. Accepted bytes refresh the shared
+ * logical size even on partial backing errors. All OFDs share the same seal authority.
+ */
+static int task_shm_path_write(void *context, struct storage_node *node, uint64_t offset,
+                               const void *bytes, uint32_t length, uint32_t *written)
+{
+    (void)context;
+    *written = 0;
+    struct task_shm *segment = task_shm_for_node(node);
+    if (!segment) return -ENOENT;
+    int rc = task_shm_write_range(segment, offset, length);
+    if (rc) return rc;
+    rc = storage_write_held_node(&segment->node, offset, bytes, length, written);
+    if (*written && offset + *written > segment->node.size)
+        segment->node.size = offset + *written;
+    *node = segment->node;
+    return rc;
+}
+
 /** @brief Apply a size change through the single shared shmem seal authority.
  * @param segment Retained live anonymous segment under execution ownership.
  * @param size New nonnegative signed-off_t size.
@@ -229,6 +284,7 @@ static int task_shm_path_new(const struct storage_node *node,struct vfs_path *ou
         .release=task_shm_path_release,.same_node=task_shm_path_same,.permissions=task_shm_path_permissions,
         .getattr=task_shm_path_getattr,.statfs=task_shm_path_statfs,.truncate=task_shm_path_truncate,
         .fallocate=task_shm_path_fallocate,.sync=task_shm_path_sync,
+        .read=task_shm_path_read,.write=task_shm_path_write,
         .display_name=task_shm_path_display,
         .utimens=task_shm_path_utimens};
     if(!task_shm_mount) {
@@ -398,11 +454,7 @@ static int task_shm_write_check(struct task_file *file,uint32_t length)
     int limited=task_file_limit_write(sched_current_task(),file->offset,&allowed,true);
     if(limited)return limited;
     length=(uint32_t)allowed;
-    if (segment->seals & (LINUX_F_SEAL_WRITE | LINUX_F_SEAL_FUTURE_WRITE)) return -RELIEFOS_EPERM;
-    if (file->offset > INT64_MAX || length > (uint64_t)INT64_MAX - file->offset) return -RELIEFOS_EFBIG;
-    if (file->offset + length > segment->node.size && (segment->seals & LINUX_F_SEAL_GROW))
-        return -RELIEFOS_EPERM;
-    return 0;
+    return task_shm_write_range(segment, file->offset, length);
 }
 
 #ifdef CONFIG_SWAP

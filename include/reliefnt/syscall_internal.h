@@ -610,6 +610,10 @@ int task_inet_read(struct task_file *file, void *buffer, uint32_t length);
  * @param file Borrowed socket OFD. @return Linux family or negative errno. */
 int task_inet_family(const struct task_file *file);
 int task_net_control(struct task_file *file, uint32_t request, uint64_t address);
+/** @brief Queue Internet socket data under execution ownership.
+ * @param file Retained OFD. @param buffer Readable kernel bytes. @param length Byte count.
+ * @return Accepted bytes, errno or BLOCKED using the OFD nonblocking policy.
+ */
 int task_inet_write(struct task_file *file, const void *buffer, uint32_t length);
 short task_inet_poll(const struct task_file *file, short events);
 void task_inet_retain(struct task_file *file);
@@ -618,7 +622,21 @@ void task_socket_retain(struct task_file *file);
 void task_socket_collect(void);
 void task_socket_release(struct task_file *file);
 int task_socket_read(struct task_file *file, void *buffer, uint32_t length);
+/** @brief Receive UNIX data into a stable kernel pipe page or complete packet buffer.
+ * @param file Retained UNIX OFD. @param buffer Writable kernel mapping.
+ * @param length Destination capacity, bounding packet truncation.
+ * @param nonblocking Apply SPLICE_F_NONBLOCK to streams, as in Linux.
+ * @return Bytes, EOF, errno or BLOCKED.
+ * Execution-owned; preserves OFD nonblocking policy and consumes ancillary rights.
+ * Positive progress returns without a user-buffer receive continuation.
+ */
+int task_socket_splice_read(struct task_file *file, void *buffer, uint32_t length, bool nonblocking);
 int task_socket_write(struct task_file *file, const void *buffer, uint32_t length);
+/** @brief Inspect a retained UNIX endpoint's stream message model.
+ * @param file Retained UNIX socket OFD under execution ownership.
+ * @return True for SOCK_STREAM, false for a packet endpoint or invalid handle.
+ */
+bool task_socket_is_stream(const struct task_file *file);
 #ifdef CONFIG_SWAP
 /** @brief Import and send a bounded UNIX message through the original OFD.
  * @param task Caller. @param file Pinned socket. @param address User source.

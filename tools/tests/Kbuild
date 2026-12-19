@@ -31,4 +31,9 @@ landlock_probe-objs := landlock_probe.o
 HOSTCFLAGS_landlock_probe.o := -std=gnu11 -O2 -g -Wall -Wextra -Werror -pthread
 HOSTLDLIBS_landlock_probe := -static -no-pie -pthread
 
+hostprogs += splice_probe
+splice_probe-objs := splice_probe.o
+HOSTCFLAGS_splice_probe.o := -std=gnu11 -O2 -g -Wall -Wextra -Werror -pthread
+HOSTLDLIBS_splice_probe := -static -no-pie -pthread
+
 obj-$(CONFIG_MODULE_TESTS) += kmodules/

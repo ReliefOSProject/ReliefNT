@@ -14,10 +14,21 @@
 #include "../../kernel/syscall/ipc/ipc.c"
 #endif
 
+#ifndef PIPE_WAKE_IPC_SOURCE
+#include "pipe_fixture_storage.h"
+#endif
+
 #define TEST_TASK_COUNT 6u
 #define READER_INDEX 5u
 #define TEST_HANDLE 17u
 #define TEST_PIPE_BUF 4096u
+#ifdef PIPE_WAKE_IPC_SOURCE
+#define TEST_REUSE_UNIT 512u
+#define TEST_ATOMIC_RELEASE 1u
+#else
+#define TEST_REUSE_UNIT TASK_PIPE_PAGE
+#define TEST_ATOMIC_RELEASE TASK_PIPE_PAGE
+#endif
 
 #define REQUIRE(condition, message) do { \
     if (!(condition)) { \
@@ -27,7 +38,10 @@
 } while (0)
 
 static struct task_pipe pipe_fixture;
-static uint8_t pipe_fixture_data[TASK_PIPE_RING_CAP];
+#ifndef PIPE_WAKE_IPC_SOURCE
+static _Alignas(16) uint8_t pipe_fixture_data[PIPE_FIXTURE_STORAGE_BYTES];
+static struct pipe_buffer pipe_fixture_buffers[TASK_PIPE_CAP / TASK_PIPE_PAGE];
+#endif
 static struct task test_tasks[TEST_TASK_COUNT];
 static struct task *current_task;
 static struct task_file read_end;
@@ -87,6 +101,11 @@ void kernel_free(void *memory)
 {
     (void)memory;
 }
+
+#ifndef PIPE_WAKE_IPC_SOURCE
+void *kernel_malloc(size_t size) { (void)size; abort(); }
+void user_unpin_read_page(struct paging_writable_alias *pin) { (void)pin; abort(); }
+#endif
 
 #ifndef PIPE_WAKE_REAL_VFS
 /** @brief Reject VFS access in the standalone wait-queue fixture. */
@@ -177,8 +196,10 @@ static void reset_pipe(void)
     pipe_fixture.handle = TEST_HANDLE;
     pipe_fixture.readers = 1;
     pipe_fixture.writers = 1;
+#ifndef PIPE_WAKE_IPC_SOURCE
     pipe_fixture.capacity = TASK_PIPE_CAP;
-    pipe_fixture.data = pipe_fixture_data;
+    pipe_fixture_storage_init(&pipe_fixture, pipe_fixture_data, pipe_fixture_buffers);
+#endif
     kernel_wait_queue_init(&pipe_fixture.wait_read);
     kernel_wait_queue_init(&pipe_fixture.wait_write);
     memset(&read_end, 0, sizeof(read_end));
@@ -274,7 +295,7 @@ static int test_full_to_nonfull_read_notifies_global_poll_waiters(void)
     if (block_global_poll_waiter(4u)) return 1;
     uint64_t generation = kernel_poll_readiness_generation();
 
-    REQUIRE(read_pipe(512u) == 512,
+    REQUIRE(read_pipe(TEST_REUSE_UNIT) == (int)TEST_REUSE_UNIT,
             "reading from a full pipe must return the requested bytes");
     REQUIRE(kernel_poll_readiness_generation() == generation + 1u,
             "full-to-nonfull transition must publish global writable readiness");
@@ -303,12 +324,12 @@ static int test_pipe_close_still_notifies_global_poll_waiters(void)
 static int test_satisfied_writer_wakes_without_nonfull_poll_notification(void)
 {
     reset_pipe();
-    if (fill_pipe(TASK_PIPE_CAP - 512u)) return 1;
-    if (block_writer(1u, writer_a_data, 1024u, &write_end)) return 1;
+    if (fill_pipe(TASK_PIPE_CAP - TEST_REUSE_UNIT)) return 1;
+    if (block_writer(1u, writer_a_data, 2u * TEST_REUSE_UNIT, &write_end)) return 1;
     if (block_global_poll_waiter(4u)) return 1;
     uint64_t generation = kernel_poll_readiness_generation();
 
-    REQUIRE(read_pipe(512u) == 512,
+    REQUIRE(read_pipe(TEST_REUSE_UNIT) == (int)TEST_REUSE_UNIT,
             "reading from a nonfull pipe must free bytes for the queued writer");
     REQUIRE(test_tasks[1].state == TASK_READY &&
             pipe_fixture.wait_write.count == 0u,
@@ -366,7 +387,8 @@ static int test_multiple_writer_thresholds_and_hol(void)
     if (block_writer(3, writer_a_data, 512u, &write_end)) return 1;
 
     REQUIRE(pipe_fixture.wait_write.count == 3u, "three writers must retain FIFO order");
-    REQUIRE(read_pipe(1024u) == 1024, "freeing 1024 bytes must succeed");
+    const uint32_t first_read = 2u * TEST_REUSE_UNIT < 4096u ? 2u * TEST_REUSE_UNIT : 4096u;
+    REQUIRE(read_pipe(first_read) == (int)first_read, "freeing one admission unit must succeed");
     REQUIRE(test_tasks[1].state == TASK_BLOCKED,
             "large queue head must remain asleep when its threshold is unmet");
     REQUIRE(test_tasks[2].state == TASK_READY && test_tasks[3].state == TASK_READY,
@@ -381,7 +403,8 @@ static int test_multiple_writer_thresholds_and_hol(void)
     REQUIRE(test_tasks[1].state == TASK_BLOCKED &&
             test_tasks[1].wait_minimum == 8192u,
             "waiter metadata must stay aligned after a middle removal");
-    REQUIRE(read_pipe(6656u) == 6656, "remaining bytes must reach the large threshold");
+    REQUIRE(read_pipe(8192u - first_read - 512u) == (int)(8192u - first_read - 512u),
+            "remaining bytes must reach the large threshold");
     REQUIRE(test_tasks[1].state == TASK_READY && pipe_fixture.wait_write.count == 0u,
             "large waiter must wake exactly when its request fits");
     return 0;
@@ -391,39 +414,39 @@ static int test_multiple_satisfied_writers_retry_without_lost_wakeup(void)
 {
     reset_pipe();
     if (fill_pipe(TASK_PIPE_CAP)) return 1;
-    if (block_writer(1, writer_a_data, 512u, &write_end)) return 1;
-    if (block_writer(2, writer_b_data, 512u, &write_end)) return 1;
+    if (block_writer(1, writer_a_data, TEST_REUSE_UNIT, &write_end)) return 1;
+    if (block_writer(2, writer_b_data, TEST_REUSE_UNIT, &write_end)) return 1;
 
-    REQUIRE(read_pipe(512u) == 512, "one 512-byte read must free space");
+    REQUIRE(read_pipe(TEST_REUSE_UNIT) == (int)TEST_REUSE_UNIT, "one complete admission unit must free space");
     REQUIRE(test_tasks[1].state == TASK_READY && test_tasks[2].state == TASK_READY,
-            "wake_satisfied must wake every writer whose 512-byte threshold fits");
+            "wake_satisfied must wake every writer whose request fits");
     REQUIRE(pipe_fixture.wait_write.count == 0u,
             "all currently satisfied writers must be removed from the queue");
 
     current_task = &test_tasks[1];
-    REQUIRE(task_pipe_write(&write_end, writer_a_data, 512u) == 512,
+    REQUIRE(task_pipe_write(&write_end, writer_a_data, TEST_REUSE_UNIT) == (int)TEST_REUSE_UNIT,
             "first eligible writer must complete");
     current_task = &test_tasks[2];
-    REQUIRE(task_pipe_write(&write_end, writer_b_data, 512u) == -RELIEFOS_EAGAIN,
+    REQUIRE(task_pipe_write(&write_end, writer_b_data, TEST_REUSE_UNIT) == -RELIEFOS_EAGAIN,
             "second writer must safely requeue if another writer consumed its space");
     REQUIRE(test_tasks[2].state == TASK_BLOCKED &&
             pipe_fixture.wait_write.head == &test_tasks[2] &&
-            test_tasks[2].wait_minimum == 512u,
+            test_tasks[2].wait_minimum == TEST_REUSE_UNIT,
             "requeued writer must retain its threshold");
 
-    REQUIRE(read_pipe(512u) == 512 && test_tasks[2].state == TASK_READY,
+    REQUIRE(read_pipe(TEST_REUSE_UNIT) == (int)TEST_REUSE_UNIT && test_tasks[2].state == TASK_READY,
             "a later read must wake the requeued writer without handoff state");
     current_task = &test_tasks[2];
-    REQUIRE(task_pipe_write(&write_end, writer_b_data, 512u) == 512,
+    REQUIRE(task_pipe_write(&write_end, writer_b_data, TEST_REUSE_UNIT) == (int)TEST_REUSE_UNIT,
             "requeued writer must complete after its next threshold wake");
 
     current_task = &test_tasks[READER_INDEX];
     REQUIRE(task_pipe_read(&read_end, read_data, TASK_PIPE_CAP) == (int)TASK_PIPE_CAP,
             "pipe data must remain complete after competing atomic writers");
-    REQUIRE(memcmp(read_data, source_data + 1024u, TASK_PIPE_CAP - 1024u) == 0,
+    REQUIRE(memcmp(read_data, source_data + 2u * TEST_REUSE_UNIT, TASK_PIPE_CAP - 2u * TEST_REUSE_UNIT) == 0,
             "competing writers must not overwrite unread pipe bytes");
-    REQUIRE(memcmp(read_data + TASK_PIPE_CAP - 1024u, writer_a_data, 512u) == 0 &&
-            memcmp(read_data + TASK_PIPE_CAP - 512u, writer_b_data, 512u) == 0,
+    REQUIRE(memcmp(read_data + TASK_PIPE_CAP - 2u * TEST_REUSE_UNIT, writer_a_data, TEST_REUSE_UNIT) == 0 &&
+            memcmp(read_data + TASK_PIPE_CAP - TEST_REUSE_UNIT, writer_b_data, TEST_REUSE_UNIT) == 0,
             "each competing writer's complete payload must appear once in order");
     return 0;
 }
@@ -489,26 +512,42 @@ static int test_nonblocking_large_write_short_transfers_across_ring_end(void)
     reset_pipe();
     if (fill_pipe(TASK_PIPE_CAP)) return 1;
     REQUIRE(read_pipe(512u) == 512, "read must leave exactly 512 bytes free");
+#ifndef PIPE_WAKE_IPC_SOURCE
+    current_task = &test_tasks[1];
+    REQUIRE(task_pipe_write(&nonblocking_write_end, writer_a_data, 8192u) == -RELIEFOS_EAGAIN,
+            "a partly consumed occupied page cannot admit a new page");
+    REQUIRE(read_pipe(TEST_REUSE_UNIT - 512u) == (int)(TEST_REUSE_UNIT - 512u),
+            "consuming the rest of a page must release its slot");
+    REQUIRE(pipe_fixture.head == TASK_PIPE_CAP / TASK_PIPE_PAGE,
+            "fixture must position the write head at the slot boundary");
+#else
     REQUIRE(pipe_fixture.head == TASK_PIPE_RING_CAP - 1u,
             "fixture must position the write head at the ring boundary");
+#endif
     uint32_t tail_before = pipe_fixture.tail;
 
     current_task = &test_tasks[1];
-    REQUIRE(task_pipe_write(&nonblocking_write_end, writer_a_data, 8192u) == 512,
+    REQUIRE(task_pipe_write(&nonblocking_write_end, writer_a_data, 8192u) == (int)TEST_REUSE_UNIT,
             "nonblocking write larger than PIPE_BUF must transfer available bytes");
     REQUIRE(pipe_fixture.wait_write.count == 0u &&
             test_tasks[1].state == TASK_RUNNING,
             "partial nonblocking large write must return without queueing");
+#ifdef PIPE_WAKE_IPC_SOURCE
     REQUIRE(pipe_fixture.tail == tail_before &&
             pipe_fixture.head == (tail_before - 1u) % TASK_PIPE_RING_CAP,
             "512-byte partial write must advance the ring head across its wrap");
+#else
+    REQUIRE(pipe_fixture.tail == tail_before &&
+            pipe_fixture.head - pipe_fixture.tail == TASK_PIPE_CAP / TASK_PIPE_PAGE,
+            "one-page short write must reuse the wrapped slot");
+#endif
 
     current_task = &test_tasks[READER_INDEX];
     REQUIRE(task_pipe_read(&read_end, read_data, TASK_PIPE_CAP) == (int)TASK_PIPE_CAP,
             "pipe must drain after the wrapped partial write");
-    REQUIRE(memcmp(read_data, source_data + 512u, TASK_PIPE_CAP - 512u) == 0,
+    REQUIRE(memcmp(read_data, source_data + TEST_REUSE_UNIT, TASK_PIPE_CAP - TEST_REUSE_UNIT) == 0,
             "short write must preserve the existing unread bytes");
-    REQUIRE(memcmp(read_data + TASK_PIPE_CAP - 512u, writer_a_data, 512u) == 0,
+    REQUIRE(memcmp(read_data + TASK_PIPE_CAP - TEST_REUSE_UNIT, writer_a_data, TEST_REUSE_UNIT) == 0,
             "wrapped short write must preserve every transferred payload byte in order");
     return 0;
 }
@@ -516,7 +555,7 @@ static int test_nonblocking_large_write_short_transfers_across_ring_end(void)
 static int test_pipe_buf_atomicity_and_contents(void)
 {
     reset_pipe();
-    if (fill_pipe(TASK_PIPE_CAP - (TEST_PIPE_BUF - 1u))) return 1;
+    if (fill_pipe(TASK_PIPE_CAP - (TEST_PIPE_BUF - TEST_ATOMIC_RELEASE))) return 1;
     uint32_t head_before = pipe_fixture.head;
     if (block_writer(1, writer_a_data, TEST_PIPE_BUF, &write_end)) return 1;
     REQUIRE(pipe_fixture.head == head_before,
@@ -525,8 +564,8 @@ static int test_pipe_buf_atomicity_and_contents(void)
             test_tasks[1].wait_minimum == TEST_PIPE_BUF,
             "PIPE_BUF-sized waiter must register the complete atomic threshold");
 
-    REQUIRE(read_pipe(1u) == 1 && test_tasks[1].state == TASK_READY,
-            "one freed byte must satisfy the PIPE_BUF request threshold");
+    REQUIRE(read_pipe(TEST_ATOMIC_RELEASE) == (int)TEST_ATOMIC_RELEASE && test_tasks[1].state == TASK_READY,
+            "one freed admission unit must satisfy the PIPE_BUF request threshold");
     current_task = &test_tasks[1];
     REQUIRE(task_pipe_write(&write_end, writer_a_data, TEST_PIPE_BUF) ==
             (int)TEST_PIPE_BUF, "PIPE_BUF-sized retry must be transferred as one write");
@@ -534,7 +573,7 @@ static int test_pipe_buf_atomicity_and_contents(void)
     current_task = &test_tasks[READER_INDEX];
     REQUIRE(task_pipe_read(&read_end, read_data, TASK_PIPE_CAP) == (int)TASK_PIPE_CAP,
             "PIPE_BUF test must drain the whole ring");
-    REQUIRE(memcmp(read_data, source_data + 1u,
+    REQUIRE(memcmp(read_data, source_data + TEST_ATOMIC_RELEASE,
                    TASK_PIPE_CAP - TEST_PIPE_BUF) == 0,
             "unread prefix must remain unchanged around the atomic write");
     REQUIRE(memcmp(read_data + TASK_PIPE_CAP - TEST_PIPE_BUF,

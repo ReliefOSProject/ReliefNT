@@ -142,8 +142,16 @@ int user_copy_from_task(struct task *task, void *destination, uint64_t address,
     return 0;
 }
 
-int user_pin_read_page(struct task *task, uint64_t address,
-                       struct paging_writable_alias *pin)
+/** @brief Retain a readable user frame with the selected private-fork policy.
+ * @param task Live user task under the execution writer.
+ * @param address Swap-prepared, page-aligned user address.
+ * @param pin Empty owner-embedded node that remains stable until unpin.
+ * @param preserve_cow Keep the original frame and ordinary COW behavior.
+ * @return Zero or EFAULT before acquiring a frame reference. External-reader
+ * mode resolves existing COW and registers private frames for eager fork copies.
+ */
+static int user_pin_read_page_mode(struct task *task, uint64_t address,
+                                   struct paging_writable_alias *pin, bool preserve_cow)
 {
     if (!task || !pin || pin->physical || (address & 4095u) ||
         address < RELIEFNT_USER_BASE || address >= RELIEFNT_USER_TOP)
@@ -156,7 +164,8 @@ int user_pin_read_page(struct task *task, uint64_t address,
     if (!address_space_user_page_readable(as, address) ||
         address_space_user_page_is_device(as, address))
         return -LINUX_EFAULT;
-    if ((address_space_user_page_flags(as, address) & RELIEFNT_PAGE_COW) &&
+    if (!preserve_cow &&
+        (address_space_user_page_flags(as, address) & RELIEFNT_PAGE_COW) &&
         !syscall_handle_task_page_fault(task, address, 6))
         return -LINUX_EFAULT;
 
@@ -166,13 +175,28 @@ int user_pin_read_page(struct task *task, uint64_t address,
 
     /* Retain the frame even if its file/cache owner subsequently evicts it. */
     mm_retain_page(physical);
-    if (!(address_space_user_page_flags(as, address) & RELIEFNT_PAGE_SHARED))
+    if (!preserve_cow && !(address_space_user_page_flags(as, address) & RELIEFNT_PAGE_SHARED))
         paging_writable_alias_add(pin, physical);
     else
         pin->physical = physical;
     return 0;
 }
 
+/** @copydoc user_pin_read_page */
+int user_pin_read_page(struct task *task, uint64_t address,
+                       struct paging_writable_alias *pin)
+{
+    return user_pin_read_page_mode(task, address, pin, false);
+}
+
+/** @copydoc user_pin_read_page_cow */
+int user_pin_read_page_cow(struct task *task, uint64_t address,
+                           struct paging_writable_alias *pin)
+{
+    return user_pin_read_page_mode(task, address, pin, true);
+}
+
+/** @copydoc user_unpin_read_page */
 void user_unpin_read_page(struct paging_writable_alias *pin)
 {
     if (!pin->physical)
@@ -186,4 +210,5 @@ EXPORT_SYMBOL(user_copy_from_task);
 EXPORT_SYMBOL(user_copy_to_task);
 EXPORT_SYMBOL(user_ptrace_write_task);
 EXPORT_SYMBOL(user_pin_read_page);
+EXPORT_SYMBOL(user_pin_read_page_cow);
 EXPORT_SYMBOL(user_unpin_read_page);

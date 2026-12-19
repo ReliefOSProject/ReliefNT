@@ -6,6 +6,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#undef RENAME_NOREPLACE
+#undef RENAME_EXCHANGE
+#undef RENAME_WHITEOUT
 #include "../../kernel/syscall/internal.h"
 #include <reliefnt/fsnotify.h>
 #include <reliefnt/seccomp.h>
@@ -16,9 +19,11 @@ static void *observed_copy(void *destination, const void *source, size_t length)
 #define __builtin_memcpy observed_copy
 #include "../../kernel/syscall/ipc/ipc.c"
 #undef __builtin_memcpy
+#include "pipe_fixture_storage.h"
 
 static struct task_pipe pipes[2];
-static unsigned char rings[2][TASK_PIPE_RING_CAP];
+static _Alignas(16) unsigned char rings[2][PIPE_FIXTURE_STORAGE_BYTES];
+static struct pipe_buffer buffers[2][TASK_PIPE_CAP / TASK_PIPE_PAGE];
 static struct task_file ends[2][2];
 static struct kernel_object_table objects;
 static _Thread_local struct task owner;
@@ -46,6 +51,8 @@ struct kernel_object_table *kernel_objects(void) { return &objects; }
 void *kernel_object_lookup(struct kernel_object_table *table,uint32_t handle,enum kernel_object_type type)
 { assert(table==&objects && type==KERNEL_OBJECT_PIPE);return handle>=1 && handle<=2 ? &pipes[handle-1] : NULL; }
 void kernel_free(void *pointer) { free(pointer); }
+void *kernel_malloc(size_t size) { (void)size; abort(); }
+void user_unpin_read_page(struct paging_writable_alias *pin) { (void)pin; abort(); }
 /** @brief Reject VFS access in the ring-concurrency fixture. */
 const struct storage_node *vfs_path_node(const struct vfs_path *path)
 { (void)path; abort(); }
@@ -85,7 +92,8 @@ static void reset(void)
     memset(pipes,0,sizeof(pipes));
     for(unsigned i=0;i<2;++i) {
         pipes[i]=(struct task_pipe){.used=1,.readers=1,.writers=1,.handle=i+1,
-            .capacity=TASK_PIPE_CAP,.data=rings[i]};
+            .capacity=TASK_PIPE_CAP};
+        pipe_fixture_storage_init(&pipes[i], rings[i], buffers[i]);
         kernel_wait_queue_init(&pipes[i].wait_read);kernel_wait_queue_init(&pipes[i].wait_write);
         ends[i][0]=(struct task_file){.used=1,.flags=TASK_FILE_FLAG_PIPE|RELIEFOS_O_RDONLY,.aux=i+1};
         ends[i][1]=(struct task_file){.used=1,.flags=TASK_FILE_FLAG_PIPE|TASK_FILE_FLAG_PIPE_WRITE|RELIEFOS_O_WRONLY,.aux=i+1};
@@ -236,7 +244,9 @@ int main(void)
     assert(!invoke(true,0,bytes,64,&result)); /* No partial atomic record. */
     ends[0][1].flags|=RELIEFOS_O_NONBLOCK;
     assert(!invoke(true,0,bytes,64,&result));
-    assert(invoke(true,0,bytes,8192,&result) && result==1); /* Large nonblocking short write. */
+    assert(!invoke(true,0,bytes,8192,&result));
+    assert(invoke(false,0,out,4095,&result) && result==4095);
+    assert(invoke(true,0,bytes,8192,&result) && result==4096); /* Reuse a released page slot. */
     kernel_execution_lock_irqsave(&flags);
     assert(!invoke(true,0,bytes,64,&result));kernel_execution_unlock_irqrestore(flags);
 
