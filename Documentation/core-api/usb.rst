@@ -95,9 +95,10 @@ REQUEST SENSE、MODE SENSE 与 SYNCHRONIZE CACHE。每次块请求最多 128 个
 返回 ``EOPNOTSUPP``，不会伪装容量或扇区大小。写保护设备可查询分区并只读
 挂载；块层写入返回 ``EROFS``。
 
-驱动查询当前 caching mode page 08，必要时扫描完整 all-pages 响应，校验
-MODE SENSE(6/10) 的实际响应长度、块描述符和完整页面。仅当设备明确报告
-WCE=0、该 LUN 从注册起只读，或本驱动从未尝试向该 LUN 写入时，
+驱动使用 192 字节的 MODE SENSE(6) all-pages（3f）响应查询当前 caching mode page 08，
+必要时回退相同页面和长度的 MODE SENSE(10)。此请求方式采用 Linux USB 存储的
+``skip_ms_page_8`` 和 ``use_192_bytes_for_3f`` 兼容策略。驱动校验实际响应长度、
+块描述符和完整页面。仅当设备明确报告 WCE=0、该 LUN 从注册起只读，或本驱动从未尝试向该 LUN 写入时，
 flush 才无需发送缓存同步命令；写回缓存或未知状态仍执行 SYNCHRONIZE CACHE，
 并保留其失败。仅在设备明确以当前 sense 拒绝 10 字节命令格式时，尝试相同
 全盘同步语义的 16 字节命令。传输恢复、复位或无法确认的 sense 使缓存模式证明失效，
