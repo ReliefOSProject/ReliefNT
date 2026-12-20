@@ -10,9 +10,16 @@ Framebuffer 启动徽标
 文本行。该数量不是 CPU 插槽数。用户态启动前移除徽标，恢复完整控制台。
 绘制遵守 framebuffer pitch、原生颜色与边界；不能因图像更换覆盖屏外内存。
 
+图像原始尺寸为 80×80 像素，支持 24 位和 32 位 RGB/BGR framebuffer。
+布局至少保留四行启动日志，缩小至 16×16 后按可用空间绘制。
+日志滚动期间保留顶部徽标，进入用户态前恢复全屏文本，panic 接管时清除徽标。
+可在内核命令行添加 ``bootlog-pause=1``，待启动日志暂停后观察画面，按 Enter 继续。
+
 验证
 ====
 
-make test-boot-logo 使用实际绘制器检查 RAM surface；QEMU 的数量、留距、
+``make test-boot-logo test-panic-console`` 使用实际绘制器检查 RAM surface，
+覆盖逻辑 CPU 数量、布局、颜色、边界、日志滚动、用户态交接和 panic 接管。
+控制台缓冲区分配失败时也检查直接绘制与徽标清除。QEMU 的数量、留距、
 持续显示和自动隐藏要由真实启动画面检查。VMware 验证未完成，不能从 QEMU
 设备模拟推导真实 VMware 或物理硬件显示成功。

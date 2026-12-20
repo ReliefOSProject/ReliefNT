@@ -110,6 +110,12 @@ void console_enable_framebuffer(void);
  */
 void console_disable_framebuffer(void);
 /**
+ * @brief Remove boot logos and replay diagnostics over the full text screen.
+ * Called by the BSP before userspace runs, with console access serialized.
+ * Later framebuffer re-enables and VT switches keep the full text area.
+ */
+void console_boot_complete(void);
+/**
  * @brief Route console output to the legacy VGA text buffer.
  */
 void console_enable_vga_fallback(void);

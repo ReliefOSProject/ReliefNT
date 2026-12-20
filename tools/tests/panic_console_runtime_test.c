@@ -14,6 +14,7 @@
 #define GUARD 32u
 static unsigned checks;
 static bool panic_phase;
+static bool fail_allocations;
 static unsigned allocations, locking, vbe_accesses, vga_bytes;
 static unsigned provider_prepares, provider_damages, provider_presents;
 static char serial_output[32768];
@@ -27,7 +28,7 @@ void kernel_spin_unlock_irqrestore(struct kernel_spinlock *lock, uint64_t flags)
 
 void x86_64_outw(uint16_t value,uint16_t port) {(void)value;(void)port;++vbe_accesses;}
 uint16_t x86_64_inw(uint16_t port) {(void)port;++vbe_accesses;return 0;}
-void *kernel_malloc(size_t bytes) {CHECK(!panic_phase);++allocations;return malloc(bytes);}
+void *kernel_malloc(size_t bytes) {CHECK(!panic_phase);++allocations;return fail_allocations ? NULL : malloc(bytes);}
 void kernel_free(void *pointer) {CHECK(!panic_phase);free(pointer);}
 void serial_panic_quiesce(void) {CHECK(panic_phase);}
 void serial_write(const char *text) {(void)text;CHECK(!panic_phase);}
@@ -64,6 +65,105 @@ void graphics_service_panic_damage(uint32_t x, uint32_t y,
 /** @brief Observe bounded emergency submission after the fatal owner takes over. */
 void graphics_service_panic_present(void)
 { CHECK(panic_phase); ++provider_presents; }
+
+/** @brief Keep logos above scrolling boot logs, then remove them for userspace or panic. */
+static void boot_logo_lifecycle(uint8_t bytes, bool buffered)
+{
+    uint32_t pitch = WIDTH * bytes + 13;
+    size_t length = (size_t)pitch * HEIGHT;
+    uint8_t *memory = malloc(length + 2 * GUARD);
+    uint8_t *snapshot = malloc(length);
+    CHECK(memory && snapshot);
+    memset(memory, 0xa5, length + 2 * GUARD);
+    fb = (struct framebuffer){.pixels=(uint32_t *)(void *)(memory + GUARD),
+        .width=WIDTH, .height=HEIGHT, .pitch=pitch, .bpp=bytes * 8, .bytes_per_pixel=bytes,
+        .type=MULTIBOOT2_FRAMEBUFFER_TYPE_RGB, .red_field_position=16, .red_mask_size=8,
+        .green_field_position=8, .green_mask_size=8, .blue_field_position=0, .blue_mask_size=8,
+        .available=true};
+    panic_phase = false;
+    fail_allocations = !buffered;
+    console_boot_logo_active = true;
+    console_active_vt = 0;
+    console_vt_graphical = false;
+    fb_console_panic_overlay = fb_console_panic_clipped = false;
+    fb_console_render_target = NULL;
+    fb_console_render_vt = 0;
+    fb_console_enabled = false;
+    fb_console_tty_cursor_active = fb_console_tty_cursor_visible = false;
+    log_len = log_start = 0;
+    memset(vt_text, 0, sizeof(vt_text));
+    console_log_configure("log=screen,serial logcolor=0");
+    console_enable_framebuffer();
+    CHECK((visible_text.pixels != NULL) == buffered);
+    CHECK(console_boot_logo_active && fb_y == 112);
+    CHECK(fb_rows == (HEIGHT - fb_y) / RELIEFOS_FONT_H);
+    size_t band_bytes = (size_t)pitch * fb_y;
+    memcpy(snapshot, fb.pixels, band_bytes);
+    unsigned blue_pixels = 0;
+    for (uint32_t y = 0; y < fb_y; ++y) {
+        const uint8_t *row = (const uint8_t *)fb.pixels + (size_t)y * pitch;
+        for (uint32_t x = 0; x < WIDTH; ++x)
+            if (row[x * bytes] > row[x * bytes + 2] + 30) ++blue_pixels;
+    }
+    CHECK(blue_pixels > 1000);
+    for (uint32_t row = 0; row < 2 * fb_rows; ++row)
+        console_info("boot logo scroll row=%u\n", row);
+    CHECK(memcmp(snapshot, fb.pixels, band_bytes) == 0);
+    size_t history = log_len;
+    console_boot_complete();
+    CHECK(!console_boot_logo_active && fb_y == 0);
+    CHECK(fb_rows == HEIGHT / RELIEFOS_FONT_H && log_len == history);
+    CHECK(memcmp(snapshot, fb.pixels, band_bytes) != 0);
+    for (uint32_t y = 0; y < 112; ++y) {
+        const uint8_t *row = (const uint8_t *)fb.pixels + (size_t)y * pitch;
+        for (uint32_t x = 0; x < WIDTH; ++x)
+            CHECK(row[x * bytes] == row[x * bytes + 2]);
+    }
+    memcpy(snapshot, fb.pixels, length);
+    console_boot_complete();
+    CHECK(memcmp(snapshot, fb.pixels, length) == 0);
+    console_vt_activate(1, false);
+    CHECK(fb_y == 0 && vt_text[0].length == history);
+    console_vt_activate(2, false);
+    console_vt_activate(1, false);
+    console_disable_framebuffer();
+    console_enable_framebuffer();
+    CHECK(!console_boot_logo_active && fb_y == 0);
+
+    console_active_vt = 0;
+    console_boot_logo_active = true;
+    console_enable_framebuffer();
+    CHECK(fb_y == 112);
+    unsigned old_allocations = allocations, old_locks = locking;
+    panic_phase = true;
+    struct console_panic_context context = console_panic_begin();
+    CHECK(context.vt == 0 && !context.graphical);
+    CHECK(!console_boot_logo_active && fb_y == 0);
+    CHECK(fb_rows == HEIGHT / RELIEFOS_FONT_H);
+    CHECK(allocations == old_allocations && locking == old_locks);
+    for (size_t i = 0; i < length; ++i) {
+        bool padding = i % pitch >= WIDTH * bytes;
+        CHECK(memory[GUARD + i] == (padding ? 0xa5 : 0));
+    }
+    for (unsigned i = 0; i < GUARD; ++i) {
+        CHECK(memory[i] == 0xa5);
+        CHECK(memory[GUARD + length + i] == 0xa5);
+    }
+    panic_phase = false;
+    fail_allocations = false;
+    kernel_free(visible_text.pixels);
+    visible_text = (struct framebuffer){0};
+    visible_output = NULL;
+    for (unsigned vt = 0; vt < CONSOLE_VT_COUNT; ++vt) {
+        for (unsigned page = 0; page < 2; ++page) {
+            kernel_free(console_vt_surfaces[vt][page].frame.pixels);
+            console_vt_surfaces[vt][page] = (struct console_vt_surface){0};
+        }
+    }
+    free(snapshot);
+    free(memory);
+    fb = (struct framebuffer){0};
+}
 
 /** @brief Check pitch/guards, actual glyphs, VT ownership and fatal diagnostics. */
 static void scenario(uint8_t bytes,bool graphical)
@@ -243,11 +343,13 @@ static void overlay_cells(uint8_t bytes,bool soft_wrap)
 
 int main(void)
 {
+    boot_logo_lifecycle(4, true); boot_logo_lifecycle(3, true);
+    boot_logo_lifecycle(4, false); boot_logo_lifecycle(3, false);
     scenario(4,false);scenario(4,true);scenario(3,false);scenario(3,true);
     disabled_framebuffer_scenario();
     report_scenarios();
     overlay_cells(4,false);overlay_cells(3,false);
     overlay_cells(4,true);overlay_cells(3,true);
-    printf("PASS panic console: %u checks; current tty2, GUI glyph-cell black overlay, untouched desktop, clipping, real 24/32-bit glyphs, detailed registers, no heap or display locks\n",checks);
+    printf("PASS panic console: %u checks; boot-logo scrolling/removal/allocation fallback, current tty2, GUI glyph-cell black overlay, untouched desktop, clipping, real 24/32-bit glyphs, detailed registers, no heap or display locks\n",checks);
     return 0;
 }
