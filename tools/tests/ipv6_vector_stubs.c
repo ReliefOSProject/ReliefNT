@@ -3,6 +3,9 @@
 
 /* The fixture only installs sockets, so device classification is always false. */
 struct task_file;
+struct character_file;
+struct task;
+struct iovec;
 int task_device_is(const struct task_file *file, uint32_t kind)
 {
     (void)file;
@@ -39,6 +42,35 @@ __attribute__((noreturn)) void address_space_user_page_flags(void) { __builtin_t
 __attribute__((noreturn)) void address_space_user_page_phys(void) { __builtin_trap(); }
 __attribute__((noreturn)) void character_file_has_readv(void) { __builtin_trap(); }
 __attribute__((noreturn)) void character_file_readv(void) { __builtin_trap(); }
+/** @brief Trap an unexpected character-device writev query in this socket fixture.
+ * @param handle Unused character handle. @return Does not return.
+ */
+bool character_file_has_writev(const struct character_file *handle)
+{
+    (void)handle;
+    __builtin_trap();
+}
+
+/** @brief Trap an unexpected character-device vector write in this socket fixture.
+ * @param handle Unused handle. @param task Caller. @param file OFD.
+ * @param vectors Imported vectors. @param count Vector count.
+ * @param positional Whether position applies. @param position Offset.
+ * @param flags Write flags. @return Does not return.
+ */
+int64_t character_file_writev(struct character_file *handle, struct task *task,
+                                struct task_file *file, const struct iovec *vectors,
+                                uint64_t count, bool positional, uint64_t position, uint64_t flags)
+{
+    (void)handle;
+    (void)task;
+    (void)file;
+    (void)vectors;
+    (void)count;
+    (void)positional;
+    (void)position;
+    (void)flags;
+    __builtin_trap();
+}
 __attribute__((noreturn)) void clear_task_file(void) { __builtin_trap(); }
 __attribute__((noreturn)) void device_user_page_get(void) { __builtin_trap(); }
 __attribute__((noreturn)) void device_user_page_put(void) { __builtin_trap(); }

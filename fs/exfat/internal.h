@@ -330,11 +330,32 @@ int exfat_allocate_clusters(uint32_t count, uint32_t *out_first, uint8_t *out_no
 
 int exfat_free_clusters(uint32_t first, uint8_t nofat, uint64_t bytes);
 
+/** @brief Publish a file set with the standard AllocationPossible stream flag.
+ * @param directory_cluster Parent stream's first cluster.
+ * @param directory_nofat Whether the parent stream is contiguous.
+ * @param self_ref Optional parent entry reference for directory growth.
+ * @param name Validated UTF-8 leaf name.
+ * @param directory Nonzero for a directory entry.
+ * @param first_cluster First allocated cluster, or zero for an empty file.
+ * @param size Stream length in bytes.
+ * @param nofat Whether the nonempty allocation is contiguous.
+ * @param out_ref Optional successful entry reference output.
+ * @return Zero or negative validation/allocation/I/O errno. The caller holds
+ * execution ownership and mutation admission across metadata publication.
+ */
 int exfat_create_entry(uint32_t directory_cluster, uint8_t directory_nofat,
                               const struct exfat_dir_ref *self_ref, const char *name,
                               uint8_t directory, uint32_t first_cluster, uint64_t size,
                               uint8_t nofat, struct exfat_dir_ref *out_ref);
 
+/** @brief Publish allocation metadata and normalize legacy stream flags.
+ * @param ref Required current entry-set identity.
+ * @param first_cluster First allocated cluster, or zero for an empty file.
+ * @param size Stream length in bytes.
+ * @param nofat Whether the nonempty allocation is contiguous.
+ * @return Zero or negative metadata/I/O errno. Sets AllocationPossible and
+ * refreshes the entry-set checksum under caller-held execution/mutation rights.
+ */
 int exfat_update_entry_data(const struct exfat_dir_ref *ref, uint32_t first_cluster,
                                    uint64_t size, uint8_t nofat);
 

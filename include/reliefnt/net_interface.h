@@ -76,6 +76,20 @@ uint32_t net_interface_mtu(const struct net_interface *iface);
 int net_interface_set_mtu(struct net_interface *iface, uint32_t mtu);
 int net_interface_set_mac(struct net_interface *iface, const uint8_t mac[6]);
 void net_interface_counters(struct net_namespace *ns, uint32_t index, struct net_proc_counters *out);
+/**
+ * @brief Submit an Ethernet frame under network execution ownership.
+ *
+ * WLAN interfaces require an active association. Before controlled-port
+ * authorization, only frames accepted by the station's EAPOL policy pass.
+ * Physical devices consume the frame synchronously, while veth queues a copy.
+ *
+ * @param ns Borrowed network namespace, or NULL for the initial namespace.
+ * @param index Interface index in the selected namespace.
+ * @param frame Borrowed Ethernet frame, valid for the duration of this call.
+ * @param length Frame length in bytes, including the Ethernet header.
+ * @return Zero on acceptance or an accounted veth drop, or a negative Linux
+ * error for unavailable links, denied frames, invalid lengths or queue errors.
+ */
 int net_interface_transmit(struct net_namespace *ns, uint32_t index, const void *frame, uint32_t length);
 
 struct net_ipv4_route {
@@ -171,7 +185,7 @@ void net_interface_uevent(struct net_namespace *ns,uint32_t index,
  * @param index Interface index. @return True for a visible interface.
  */
 bool net_interface_exists(struct net_namespace *ns, uint32_t index);
-/** @brief Test administrative and carrier readiness within one network.
+/** @brief Test administrative, carrier and wireless controlled-port readiness.
  * @param ns Borrowed network, NULL for the initial network.
  * @param index Interface index. @return True when up and ready for traffic.
  */

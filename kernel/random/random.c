@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <reliefnt/console.h>
+#include <reliefnt/export.h>
 #include <reliefnt/futex.h>
 #include <reliefnt/kthread.h>
 #include <reliefnt/lock.h>
@@ -67,6 +68,7 @@ static void random_mix_digest(const uint8_t digest[SHA3_256_BYTES], enum random_
     }
 }
 
+/** @copydoc kernel_random_ready */
 bool kernel_random_ready(void)
 {
     return __atomic_load_n(&random_ready, __ATOMIC_ACQUIRE);
@@ -154,6 +156,7 @@ int kernel_random_wait(bool nonblocking)
     }
 }
 
+/** @copydoc kernel_random_fill */
 int kernel_random_fill(void *buffer, size_t length)
 {
     if (!length) return 0;
@@ -181,3 +184,6 @@ int kernel_random_fill(void *buffer, size_t length)
     random_memzero(block, sizeof(block));
     return 0;
 }
+
+EXPORT_SYMBOL(kernel_random_ready);
+EXPORT_SYMBOL(kernel_random_fill);

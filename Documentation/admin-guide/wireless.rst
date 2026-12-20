@@ -28,15 +28,97 @@ nl80211 范围
 ============
 
 generic-netlink 动态发现 family 与 ``scan``、``mlme``、``config`` multicast groups。
-实现 GET_WIPHY、GET_INTERFACE、GET_STATION、GET_SCAN、TRIGGER_SCAN、
-CONNECT、DISCONNECT 与 GET_PROTOCOL_FEATURES。Wiphy 频率能力来自 provider。
+实现 GET_WIPHY、GET_INTERFACE、SET_INTERFACE、GET_STATION、SET_STATION、
+GET_SCAN、TRIGGER_SCAN、CONNECT、DISCONNECT 与 GET_PROTOCOL_FEATURES。
+NEW_KEY、DEL_KEY、SET_KEY 使用异步 provider 回调，实际操作完成后才返回 ACK。
+REGISTER_FRAME、FRAME 和 EXTERNAL_AUTH 为支持 SAE 的 provider 提供外部认证接口。
+认证帧按 socket 注册的帧类型与 body prefix 单播，认证启动事件发送给 CONNECT owner。
+FRAME 接受带 DONT_WAIT_FOR_ACK 的 SAE 认证帧，返回零 cookie。
+Wiphy 频率和安全能力来自 provider。
 扫描保留二进制 SSID、BSSID、频率、mBm 信号、capability 与关联状态。
 接口只暴露已实现的 managed station 类型和命令。
 关联超时事件携带 ``NL80211_ATTR_TIMED_OUT`` 与 ``NL80211_ATTR_TIMEOUT_REASON``，
 并保留请求的 BSSID，用户态可据此显示连接超时。
 
-当前支持开放网络的 FullMAC 关联。WPA2/WPA3、SoftMAC、真实射频和固件接口
-尚待实现，真实无线网卡驱动与 VMware 无线场景尚待验收。
+CONNECT 接受有界的关联 IE、WPA 版本、认证类型、pairwise/group cipher、
+AKM 和 MFP 策略。关联完成事件提供原始请求及响应 IE，内部发现的 AP 信息可
+原子更新扫描缓存。provider 应在发出认证帧前拒绝自身未实现的安全策略。
+
+使用 CONTROL_PORT 或 WPA 安全策略的关联，在用户态完成认证并通过
+SET_STATION 设置 AUTHORIZED 前，仅准许 EAPOL 数据。链路关联、受控端口、
+IFF_RUNNING、IFF_DORMANT、carrier 与 operstate 分别按其实际状态更新。
+SOCKET_OWNER 将关联归属于发起 socket，最终关闭时取消连接并回收待完成的密钥操作。
+
+Intel AC 9462
+=============
+
+``CONFIG_IWL9000`` 提供开发中的 CNVi 驱动，可构建为 ``iwl9000.ko``。
+当前匹配 PCI ``8086:a370``、子系统 ``8086:42a4``、revision ``0x10``。
+构建使用 ReliefOS 根 Makefile，选项默认关闭。
+
+驱动从系统挂载命名空间的 ``/lib/firmware`` 读取
+``iwlwifi-9000-pu-b0-jf-b0-46.ucode``，同时支持对应的 ``.zst`` 文件。
+固件及解压后映像受 4 MiB 上限约束。映像由发行版的
+``linux-firmware-intel`` 软件包提供，并使用其固件许可证。
+内核校验 API 版本、长度、TLV 和 section 布局。
+
+NVM 读取先校验响应身份和固件状态，再解释成功响应的数据长度。
+固件拒绝某个节时，可仅返回错误头并保留请求长度。缺失的可选节保留为空，
+SW、PHY_SKU、监管信息及 HW/MAC override 身份节仍须通过完整性检查。
+Intel 9000 的硬件 MAC 优先读取 STRAP CSR，地址无效时读取 OTP CSR，
+两个来源均无效时返回 ``EADDRNOTAVAIL``。
+
+源码实现包含 PCI 电源与 MMIO/MSI/DMA 生命周期、INIT/runtime 固件启动、
+校准和 NVM、监管频道、扫描、开放网络、WPA2-PSK/CCMP 与 WPA3-SAE 关联、Ethernet TX/RX。
+安全关联核对 CONNECT suites、请求 RSN IE 和 AP RSN 广告。
+四次握手及 PSK 管理由用户态 wpa_supplicant 负责，内核提供异步密钥安装与
+受控端口。系统通过已有 ``Type=wlan`` 的 systemd-networkd 配置获取 IP。
+
+SAE 通过 CONNECT 的 EXTERNAL_AUTH_SUPPORT 与标准外部认证事件接入
+wpa_supplicant。驱动复制发送帧，核对接收帧的身份、频道和关联代次，并在外部
+认证成功后进入关联阶段。SAE 运算和密码管理由 wpa_supplicant 执行，返回的
+可选 PMKID 写入关联 RSN IE。取消、超时和 socket 释放会撤销待完成认证。
+
+CCMP 使用独立 PTK 和四个 GTK 槽。固件负责 CCM 加解密及 MIC，主机检查
+固件完成状态、密钥身份、ExtIV 和每个 QoS TID/非 QoS 队列的递增 PN。
+相同密钥重装和删除后重装保留计数器，关联资源排空后擦除密钥。
+安全关联中的普通 TX 在 PTK 安装后使用 CCMP，未安装 PTK 时仅允许面向
+认证者的 EAPOL。RX 拒绝明文普通数据，CONTROL_PORT_NO_ENCRYPT 控制 EAPOL TX。
+
+PMF 支持 optional/required 策略、独立 IGTK 4/5、BIP-CMAC-128、IPN 检查、
+单播管理帧 CCMP、受保护主动断开与 SA Query。相同 IGTK 重装保留 IPN。
+SA Query 使用已完成可信播种的内核随机源和有界重试，队列满及离开服务频道
+均受原始截止时间约束。仅在固件提供密钥 ABI 和 MFP 能力时公布 PMF 与 SAE。
+
+固件错误撤销链路并触发有界重启。失败 STOP 保留 DMA 所有权供重试，自动
+恢复最多尝试三次，间隔一秒，管理员 down/up 可重新启动恢复预算。
+重启建立新的关联，旧密钥及旧 association 数据在生命周期边界回收。
+
+接收路径在修改重放计数器前核对当前关联的频道。单播数据按每个 QoS TID 和
+非 QoS 队列保留最后一个 sequence control，丢弃具有相同编号的 Retry 重传。
+组播数据保留交付，关联代次切换时清空去重状态。
+
+PHY 使用 legacy 20 MHz 及固定基本速率，QoS TX、聚合和速率自适应仍待实现。
+系统挂起恢复依赖尚待实现的平台睡眠/唤醒调用链和通用设备电源生命周期。
+当前系统电源入口覆盖关机和重启，系统挂起恢复仍待实现与验收。
+协议夹具覆盖 WPA2、SAE、PMF、命令与数据封装。真实固件的射频加密互通、
+Dell 实机扫描、连接、DHCP、长流量、重启及电源恢复均待硬件验收。
+VMware 场景尚待验收。
+
+初始化诊断
+----------
+
+生产构建默认将 ``[iwl9000]`` 阶段日志写入内核日志。日志记录 PCI 身份、
+固件名称与版本、PCI 电源、DMA/MSI、INIT/runtime 启动、NVM 分段请求、
+校准、监管频道与扫描配置。``result=-115`` 表示进入阶段，``result=0``
+表示该步骤完成，其他负值为 errno。初始化和自动重置失败时，驱动在回收前记录
+transport、命令几何、NVM 字段和最后一次 RX 头部。可直接收集实机输出::
+
+    modprobe iwl9000
+    dmesg | grep '\[iwl9000\]'
+
+``diagnostics=2`` 标识此日志格式。诊断仅记录有界元数据，在串行初始化和
+恢复路径执行。失败快照直接读取保留的内存状态，设备移除后也可收集。
 
 异步与生命周期
 ==============
@@ -49,7 +131,16 @@ provider owner 引用覆盖活动接口，注销前排空其资源和回调。
 过期完成事件和旧会话数据会被过滤。扫描缓存仅在完整成功时替换。
 管理关闭、关联超时及 provider 故障会撤销 carrier 并发送真实断开通知。
 停止请求的准入失败与确认丢失进行有界间隔重试，收到匹配的停止确认后才接受
-新命令，期间返回 EBUSY。控制操作超时为五秒。
+新命令，期间返回 EBUSY。扫描超时为二十秒，普通控制操作超时为五秒。
+provider 可将包含发现扫描的 CONNECT 超时设为五至三十秒。
+
+密钥请求绑定当前 association token，预留 netlink ACK 容量后才交给 provider。
+固件操作完成、超时、设备移除或 socket 关闭都会回收预留容量。
+临时命令、mailbox 和已完成的 TX DMA 槽及时擦除密钥材料。
+
+外部认证请求绑定待完成 CONNECT 的 token。认证帧使用有界复制队列，成功
+状态在已排队的 confirm 发送后进入关联。CONNECT owner、管理帧注册 socket
+及命令 socket 可独立存在，操作同时受网络命名空间与 CAP_NET_ADMIN 检查。
 
 QEMU 传输与回归
 ===============
@@ -69,3 +160,17 @@ provider 失败与双 station 隔离。``tools/tests/wlan_guest.c`` 供完整 OS
 使用，测试真实 iw、权限、DHCP、绑定接口的 TCP 回显、AP 消失及重连。
 ``wlan-probe wlan0 --tcp-only`` 可检查由外部网络管理器配置的关联数据路径。
 完整桌面、镜像和 QEMU 编排由 ReliefOS 父仓持有。
+
+AC 9462 的独立宿主夹具使用实际驱动实现并启用 ASan/UBSan。
+``tools/test_iwl9000_firmware.py`` 校验固件 TLV，
+``tools/test_iwl9000_transport.py`` 覆盖命令、关联、CCMP、重放计数器、
+PMF/SA Query、SAE 外部认证与 STOP，
+``tools/test_iwl9000_platform.py`` 覆盖资源获取失败、回收、能力门控及
+debug/release 优化等级下的驱动栈帧编译检查。
+``tools/test_nl80211_control.py`` 覆盖真实 netlink 编解码、异步密钥 ACK、
+关联 IE、受控端口、外部认证、管理帧注册与单播及 socket 释放。
+QEMU ivshmem provider 使用固定的 version-two wire 布局，并提供开放网络回归。
+
+``tools/tests/iwl9000_module_probe.c`` 供完整 OS 编排在无匹配 PCI 设备的
+QEMU 中加载实际 ``iwl9000.ko``，执行八轮加载、重复加载错误、卸载及
+卸载后状态检查，覆盖模块符号解析与驱动注册资源回收。

@@ -34,6 +34,20 @@ int vfs_kernel_read(struct vfs_namespace *ns,const char *name,uint64_t offset,
  */
 int vfs_kernel_read_file(struct vfs_namespace *ns,const char *name,const void **data,size_t *length);
 
+/** @brief Read one captured regular file after bounding its observed size.
+ * @param ns Borrowed initialized namespace under execution ownership.
+ * @param name Required absolute kernel pathname; final symlinks are followed.
+ * @param limit Maximum accepted size, checked before allocating file pages.
+ * @param data Required owned page output, NULL on failure.
+ * @param length Required observed byte size, zero on failure.
+ * @return Zero or negative errno, including EFBIG above limit and EIO on
+ * premature EOF. Uses the same open, namespace, synchronous-storage and
+ * lifetime rules as vfs_kernel_read_file. Release with vfs_kernel_file_free.
+ * Concurrent writers may change content, but cannot increase the read bound.
+ */
+int vfs_kernel_read_file_bounded(struct vfs_namespace *ns, const char *name,
+                                 size_t limit, const void **data, size_t *length);
+
 /** @brief Consume a page buffer returned by vfs_kernel_read_file.
  * @param data Owned optional buffer; NULL does nothing.
  * @param length Exact byte length returned with this buffer, including zero.

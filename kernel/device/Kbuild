@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 obj-y := api.o audio_work.o character.o driver_manager_phase.o driver_resources.o graphics_service.o mapping.o registry.o serial_tx.o service.o services.o sound_service.o
+obj-$(CONFIG_FW_LOADER) += firmware.o
 
 include $(srctree)/scripts/Makefile.module

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 obj-y := control.o filter.o netlink.o packet.o udp.o
-obj-$(CONFIG_WLAN) += nl80211.o
+obj-$(CONFIG_WLAN) += nl80211.o nl80211_key.o nl80211_auth.o
 
 include $(srctree)/scripts/Makefile.module

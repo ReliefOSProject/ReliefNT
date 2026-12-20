@@ -49,6 +49,7 @@
 #define EXFAT_ENTRY_BITMAP 0x81u
 #define EXFAT_ENTRY_UPCASE 0x82u
 #define EXFAT_ATTR_DIRECTORY 0x0010u
+#define EXFAT_STREAM_ALLOCATION_POSSIBLE 0x01u
 #define EXFAT_STREAM_NO_FAT_CHAIN 0x02u
 
 struct __attribute__((packed)) fat32_bpb {

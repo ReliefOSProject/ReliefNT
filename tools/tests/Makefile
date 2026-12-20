@@ -1,13 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # Test orchestration only; the production build does not invoke Python.
 .PHONY: test-host test-host-smoke test-smp-time test-page-cache-growth \
- test-user-return test-syscall-io test-vdso-host test-ownership
+ test-user-return test-syscall-io test-vdso-host test-ownership test-firmware test-iwl9000
 
 RELIEFNT_HOST_TEST_RUN = $(RELIEFNT_TEST_PYTHON) $(RELIEFNT_SRC)/tools/test_host.py \
  --output '$(O)/host-regressions'
 
 test-host:
 	$(Q)$(RELIEFNT_HOST_TEST_RUN)
+
+test-firmware:
+	$(Q)$(RELIEFNT_HOST_TEST_RUN) --suite firmware_loader --suite mount_backend
+
+test-iwl9000:
+	$(Q)$(RELIEFNT_HOST_TEST_RUN) --suite iwl9000_firmware --suite iwl9000_transport --suite iwl9000_platform
 
 test-host-smoke:
 	$(Q)$(RELIEFNT_HOST_TEST_RUN) --suite boot_policy --suite brand_identity --suite gpu_usercopy --suite drm \

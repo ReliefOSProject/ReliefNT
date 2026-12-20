@@ -149,6 +149,19 @@ static void exfat_dir_cache_merge_sector(uint32_t directory_cluster, uint8_t nof
     }
 }
 
+/** @brief Decode a checksummed file set, including standard allocation flags.
+ * @param directory_cluster Parent stream's first cluster.
+ * @param nofat Whether the parent stream is contiguous.
+ * @param index Primary entry index within the parent stream.
+ * @param entries Writable storage for the complete file entry set.
+ * @param out_count Receives the secondary entry count on success.
+ * @param name Receives the UTF-16 name on success.
+ * @param out_name_length Receives the name's UTF-16 length on success.
+ * @param out_node Receives validated native metadata on success.
+ * @return Zero or negative metadata/transport errno. Execution ownership is
+ * required across I/O. Legacy streams missing AllocationPossible remain
+ * readable so files produced by older ReliefNT versions can be upgraded.
+ */
 static int exfat_read_file_set(uint32_t directory_cluster, uint8_t nofat, uint32_t index,
                                uint8_t entries[20][EXFAT_ENTRY_SIZE], uint8_t *out_count,
                                uint16_t name[255], uint32_t *out_name_length,
@@ -171,7 +184,8 @@ static int exfat_read_file_set(uint32_t directory_cluster, uint8_t nofat, uint32
         if (ret < 0) return ret;
     }
     if (exfat_checksum(&entries[0][0], count + 1u) != exfat_get_u16(entries[0] + 2u) ||
-        entries[1][0] != EXFAT_ENTRY_STREAM || (entries[1][1] & (uint8_t)~EXFAT_STREAM_NO_FAT_CHAIN)) {
+        entries[1][0] != EXFAT_ENTRY_STREAM ||
+        (entries[1][1] & (uint8_t)~(EXFAT_STREAM_ALLOCATION_POSSIBLE | EXFAT_STREAM_NO_FAT_CHAIN))) {
         return -5;
     }
     name_length = entries[1][3];
@@ -429,6 +443,19 @@ static int exfat_write_file_set(const struct exfat_dir_ref *ref, uint8_t entries
     return 0;
 }
 
+/** @brief Publish a file set with the standard AllocationPossible stream flag.
+ * @param directory_cluster Parent stream's first cluster.
+ * @param directory_nofat Whether the parent stream is contiguous.
+ * @param self_ref Optional parent entry reference for directory growth.
+ * @param name Validated UTF-8 leaf name.
+ * @param directory Nonzero for a directory entry.
+ * @param first_cluster First allocated cluster, or zero for an empty file.
+ * @param size Stream length in bytes.
+ * @param nofat Whether the nonempty allocation is contiguous.
+ * @param out_ref Optional successful entry reference output.
+ * @return Zero or negative validation/allocation/I/O errno. The caller holds
+ * execution ownership and mutation admission across metadata publication.
+ */
 int exfat_create_entry(uint32_t directory_cluster, uint8_t directory_nofat,
                               const struct exfat_dir_ref *self_ref, const char *name,
                               uint8_t directory, uint32_t first_cluster, uint64_t size,
@@ -456,7 +483,8 @@ int exfat_create_entry(uint32_t directory_cluster, uint8_t directory_nofat,
     entries[0][1] = (uint8_t)(names + 1u);
     exfat_put_u16(entries[0] + 4u, directory ? EXFAT_ATTR_DIRECTORY : 0u);
     entries[1][0] = EXFAT_ENTRY_STREAM;
-    entries[1][1] = nofat ? EXFAT_STREAM_NO_FAT_CHAIN : 0u;
+    entries[1][1] = EXFAT_STREAM_ALLOCATION_POSSIBLE |
+        (nofat ? EXFAT_STREAM_NO_FAT_CHAIN : 0u);
     entries[1][3] = (uint8_t)length;
     exfat_put_u16(entries[1] + 4u, exfat_name_hash(utf16, length));
     exfat_put_u64(entries[1] + 8u, size);
@@ -484,6 +512,14 @@ int exfat_create_entry(uint32_t directory_cluster, uint8_t directory_nofat,
     return ret;
 }
 
+/** @brief Publish allocation metadata and normalize legacy stream flags.
+ * @param ref Required current entry-set identity.
+ * @param first_cluster First allocated cluster, or zero for an empty file.
+ * @param size Stream length in bytes.
+ * @param nofat Whether the nonempty allocation is contiguous.
+ * @return Zero or negative metadata/I/O errno. Sets AllocationPossible and
+ * refreshes the entry-set checksum under caller-held execution/mutation rights.
+ */
 int exfat_update_entry_data(const struct exfat_dir_ref *ref, uint32_t first_cluster,
                                    uint64_t size, uint8_t nofat)
 {
@@ -495,7 +531,8 @@ int exfat_update_entry_data(const struct exfat_dir_ref *ref, uint32_t first_clus
     int ret = exfat_read_file_set(ref->directory_cluster, ref->directory_nofat, ref->first_entry,
                                   entries, &count, name, &length, &node);
     if (ret < 0 || count != ref->secondary_count) return ret < 0 ? ret : -5;
-    entries[1][1] = nofat ? EXFAT_STREAM_NO_FAT_CHAIN : 0u;
+    entries[1][1] = EXFAT_STREAM_ALLOCATION_POSSIBLE |
+        (nofat ? EXFAT_STREAM_NO_FAT_CHAIN : 0u);
     exfat_put_u64(entries[1] + 8u, size);
     storage_put_u32(entries[1] + 20u, first_cluster);
     exfat_put_u64(entries[1] + 24u, size);

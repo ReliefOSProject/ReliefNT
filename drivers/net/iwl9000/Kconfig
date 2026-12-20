@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: Apache-2.0
+config IWL9000
+	tristate "Intel AC 9462 CNVi station"
+	depends on FW_LOADER
+	select WLAN
+	help
+	  Build PCIe transport, INIT/runtime firmware and open/WPA2-PSK/WPA3-SAE
+	  CCMP station for the confirmed Intel A370 subsystem 8086:42a4 revision
+	  10 controller. PMF includes BIP-CMAC-128 and SA Query.
+	  Firmware is loaded from /lib/firmware and remains external to the
+	  kernel source. SAE uses wpa_supplicant external authentication.
+	  System suspend/resume and hardware acceptance are pending.
+	  This development option is disabled by default.

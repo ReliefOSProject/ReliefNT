@@ -324,6 +324,7 @@ static void test_packet6_error_queue(void)
     puts("PASS raw/ping IPv6 error queue, ID/network isolation, metadata, bounds, OOM and cleanup");
 }
 
+/** @brief Exercise raw/ping socket isolation with an explicit per-network ping policy. */
 static void test_raw6_creating_network(void)
 {
     struct task saved = current;
@@ -336,6 +337,8 @@ static void test_raw6_creating_network(void)
         if (i < 2) {
             assert(!net_namespace_create(NULL, &spaces[i]));
             enable_loopback(spaces[i]);
+            const uint32_t groups[2] = {current.egid, current.egid};
+            net_ping_group_set(spaces[i], groups);
         }
         current.net_ns = i < 2 ? spaces[i] : NULL;
         raw[i] = (int)syscall_packet(__NR_socket, AF_INET6, SOCK_RAW | SOCK_NONBLOCK,
@@ -437,9 +440,14 @@ static void test_raw6_creating_network(void)
     puts("PASS raw IPv6/ping creating-net same ID, OFD output, input, proc, errors and retained release");
 }
 
+/** @brief Run IPv6 transport cases with ping sockets enabled for the fixture group.
+ * @return Zero after all transport and resource-lifetime assertions pass.
+ */
 int main(void)
 {
     current.cap_effective = 1ULL << CAP_NET_BIND_SERVICE;
+    const uint32_t groups[2] = {current.egid, current.egid};
+    net_ping_group_set(NULL, groups);
     test_packet6_error_queue();
     test_raw6_creating_network();
     test_udp6_namespace_bind(false);

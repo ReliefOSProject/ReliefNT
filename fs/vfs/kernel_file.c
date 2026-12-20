@@ -87,6 +87,13 @@ int vfs_kernel_read(struct vfs_namespace *ns,const char *name,uint64_t offset,
  */
 int vfs_kernel_read_file(struct vfs_namespace *ns,const char *name,const void **data,size_t *length)
 {
+    return vfs_kernel_read_file_bounded(ns, name, SIZE_MAX, data, length);
+}
+
+/** @copydoc vfs_kernel_read_file_bounded */
+int vfs_kernel_read_file_bounded(struct vfs_namespace *ns, const char *name,
+                                 size_t limit, const void **data, size_t *length)
+{
     if(data)*data=NULL;if(length)*length=0;
     if(!data || !length)return -EINVAL;
     struct vfs_kernel_io_scope scope=vfs_kernel_io_begin();
@@ -95,7 +102,8 @@ int vfs_kernel_read_file(struct vfs_namespace *ns,const char *name,const void **
     int rc=kernel_read_open(ns,name,&state);
     if(!rc)rc=vfs_path_stat(&state.path,&status);
     if(!rc) {
-        if(status.st_size<0 || (uint64_t)status.st_size>SIZE_MAX-4095u)rc=-EFBIG;
+        if(status.st_size<0 || (uint64_t)status.st_size>limit ||
+           (uint64_t)status.st_size>SIZE_MAX-4095u)rc=-EFBIG;
         else {size=(size_t)status.st_size;uint64_t count=(size+4095u)/4096u;
             if(count>UINT32_MAX)rc=-EFBIG;else pages=count ? (uint32_t)count : 1;}
     }

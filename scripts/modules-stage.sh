@@ -27,6 +27,16 @@ if [ -z "$extmod" ]; then
        "$src/LICENSES/realtek/OpenBSD-BSD-4-Clause.txt" \
        "$src/LICENSES/realtek/Realtek-firmware.txt" \
        "$work/lib/modules/$release/LICENSES/realtek/"
+    if grep -Eq '^CONFIG_IWL9000=[ym]$' "$out/.config"; then
+        mkdir -p "$work/lib/modules/$release/LICENSES/iwl9000"
+        cp "$src/drivers/net/iwl9000/LICENSE.iwm" "$src/drivers/net/iwl9000/LICENSE.bearssl" \
+            "$work/lib/modules/$release/LICENSES/iwl9000/"
+    fi
+    if grep -qx 'CONFIG_FW_LOADER=y' "$out/.config"; then
+        mkdir -p "$work/lib/modules/$release/LICENSES/firmware-loader"
+        cp "$src/lib/decompress/zstd/LICENSE" \
+            "$work/lib/modules/$release/LICENSES/firmware-loader/zstandard.txt"
+    fi
     if grep -qx 'CONFIG_SQUASHFS=y' "$out/.config"; then
         codecs=$src/fs/squashfs/codecs
         squashfs_licenses=$work/lib/modules/$release/LICENSES/squashfs

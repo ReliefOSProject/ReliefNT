@@ -25,6 +25,17 @@ struct qemu_wlan_frame {
     uint8_t data[QEMU_WLAN_FRAME_BYTES];
 };
 
+/** @brief Version-two wire command with a fixed layout independent of kernel state.
+ * The open-network backend receives only these fields. Its provider rejects
+ * secure CONNECT parameters before publishing a command.
+ */
+struct qemu_wlan_request {
+    uint64_t token;
+    uint32_t command;
+    uint16_t reason, reserved;
+    struct net_wlan_target target;
+};
+
 /** @brief One fresh ivshmem BAR2 region per virtual station boot.
  * The backend sets the signature last. The station owns guest_online; it is
  * initially zero. The host owns command/TX consumers and event/RX producers.
@@ -33,13 +44,13 @@ struct qemu_wlan_region {
     uint32_t signature, version, size, guest_online;
     uint8_t mac[6], reserved[2];
     struct qemu_wlan_queue commands, events, tx, rx;
-    struct net_wlan_request request[QEMU_WLAN_RING_SLOTS];
+    struct qemu_wlan_request request[QEMU_WLAN_RING_SLOTS];
     struct net_wlan_event event[QEMU_WLAN_RING_SLOTS];
     struct qemu_wlan_frame transmit[QEMU_WLAN_RING_SLOTS], receive[QEMU_WLAN_RING_SLOTS];
 };
 
 _Static_assert(sizeof(struct qemu_wlan_region) <= QEMU_WLAN_REGION_BYTES, "QEMU WLAN region");
-_Static_assert(sizeof(struct net_wlan_request) == 64, "QEMU WLAN request");
+_Static_assert(sizeof(struct qemu_wlan_request) == 64, "QEMU WLAN request");
 _Static_assert(sizeof(struct net_wlan_event) == 72, "QEMU WLAN event");
 
 /** @brief Find the producer's next free slot.

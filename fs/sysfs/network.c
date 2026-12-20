@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "internal.h"
 #include <reliefnt/net_device.h>
+#include <reliefnt/net_wlan.h>
 #include <reliefnt/text_stream.h>
 #include <linux/errno.h>
 #include <linux/if.h>
@@ -50,7 +51,7 @@ static bool network_parent_emitted(struct net_namespace *ns,const struct net_int
     return false;
 }
 
-/** @brief Publish namespace-scoped network sysfs nodes, including wireless DEVTYPE.
+/** @brief Publish network sysfs nodes with wireless identity and controlled-port state.
  * @param ns Borrowed network scope. @param visit Synchronous consumer.
  * @param context Consumer data. @return Zero or the visitor's error.
  */
@@ -90,9 +91,11 @@ int sysfs_network_walk(struct net_namespace *ns,sys_visit visit,void *context)
 
         bool loopback=index==NET_IF_LOOPBACK;
         bool carrier=net_interface_carrier(ns,index);
+        bool dormant=iface->up && iface->wlan && carrier && !iface->wlan->authorized;
         uint32_t flags=loopback ? IFF_LOOPBACK : IFF_BROADCAST|IFF_MULTICAST;
         if(iface->up)flags|=IFF_UP;
-        if(iface->up && carrier)flags|=IFF_RUNNING;
+        if(iface->up && carrier && !dormant)flags|=IFF_RUNNING;
+        if(dormant)flags|=0x20000u;
         if(carrier && (!loopback || iface->up))flags|=0x10000u;
         char flag_text[16],address[18],broadcast[18],event[96];
         text=(struct text_stream){.buffer=flag_text,.capacity=sizeof(flag_text)-1};
@@ -106,7 +109,7 @@ int sysfs_network_walk(struct net_namespace *ns,sys_visit visit,void *context)
         if(iface->wlan)text_string(&text,"\nDEVTYPE=wlan");
         event[text.written]=0;
         const char *operstate="down";
-        if(iface->up)operstate=loopback ? "unknown" : carrier ? "up" :
+        if(iface->up)operstate=loopback ? "unknown" : dormant ? "dormant" : carrier ? "up" :
             iface->peer ? "lowerlayerdown" : "down";
         const struct {
             const char *suffix;
@@ -124,7 +127,7 @@ int sysfs_network_walk(struct net_namespace *ns,sys_visit visit,void *context)
             {"/flags",A_BLOCK_TEXT,0,flag_text},
             {"/operstate",A_BLOCK_TEXT,0,operstate},
             {"/carrier",iface->up ? A_BLOCK_NUMBER : A_ERROR,iface->up ? carrier : EINVAL,NULL},
-            {"/dormant",iface->up ? A_BLOCK_NUMBER : A_ERROR,iface->up ? 0 : EINVAL,NULL},
+            {"/dormant",iface->up ? A_BLOCK_NUMBER : A_ERROR,iface->up ? dormant : EINVAL,NULL},
             {"/link_mode",A_BLOCK_NUMBER,0,NULL},
             {"/addr_assign_type",A_BLOCK_NUMBER,0,NULL},
             {"/name_assign_type",A_BLOCK_NUMBER,iface->name_assign_type,NULL},

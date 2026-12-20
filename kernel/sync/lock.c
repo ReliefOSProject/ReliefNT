@@ -392,6 +392,7 @@ void kernel_execution_read_unlock_irqrestore(uint64_t flags)
  * checks bind it to the exact kernel, without a stable cross-release API. */
 EXPORT_SYMBOL(kernel_execution_lock_irqsave);
 EXPORT_SYMBOL(kernel_execution_unlock_irqrestore);
+EXPORT_SYMBOL(kernel_execution_is_outermost);
 
 EXPORT_SYMBOL(kernel_spin_init);
 
