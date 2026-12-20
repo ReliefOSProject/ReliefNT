@@ -80,6 +80,8 @@ static void tx_scheduler_reset(struct iwl9000_transport *t, uint8_t queue, uint8
  * @param frame_data Complete borrowed frame. @param length Frame bytes before MIC.
  * @param key Optional sixteen-byte hardware key, required for a protected frame.
  * @return Zero or validation, queue or transport errno. Copies input before return.
+ * The worker-owned basic-rate override applies to management and group frames.
+ * Unicast data retries can reach every entry in the negotiated legacy table.
  */
 static int tx_transmit(struct iwl9000_transport *t, uint8_t queue,
                          const void *frame_data, uint16_t length, const uint8_t *key)
@@ -126,7 +128,10 @@ static int tx_transmit(struct iwl9000_transport *t, uint8_t queue,
     header->qid = queue;
     struct iwm_tx_cmd *command = (struct iwm_tx_cmd *)(slot + sizeof(*header));
     uint16_t padding = header_length & 3u ? 4u - (header_length & 3u) : 0;
-    uint32_t tx_flags = IWM_TX_CMD_FLG_STA_RATE | IWM_TX_CMD_FLG_BT_DIS;
+    bool basic_rate = t->tx_basic_rate && ((frame[0] & 0x0cu) == 0 || (frame[4] & 1u));
+    uint32_t tx_flags = IWM_TX_CMD_FLG_BT_DIS;
+    if (basic_rate) command->rate_n_flags = t->tx_basic_rate;
+    else tx_flags |= IWM_TX_CMD_FLG_STA_RATE;
     if (!(((const uint8_t *)frame_data)[4] & 1u))
         tx_flags |= IWM_TX_CMD_FLG_ACK;
     if (!qos) tx_flags |= IWM_TX_CMD_FLG_SEQ_CTL;
@@ -139,8 +144,8 @@ static int tx_transmit(struct iwl9000_transport *t, uint8_t queue,
         __builtin_memcpy(command->key, key, sizeof(command->key));
     }
     command->rts_retry_limit = IWM_RTS_DFAULT_RETRY_LIMIT;
-    command->data_retry_limit = (((const uint8_t *)frame_data)[0] & 0x0cu) == 0 ?
-                                 IWM_MGMT_DFAULT_RETRY_LIMIT : IWM_LOW_RETRY_LIMIT;
+    command->data_retry_limit = basic_rate || (frame[0] & 0x0cu) == 0 ?
+                                 IWM_MGMT_DFAULT_RETRY_LIMIT : IWM_DEFAULT_TX_RETRY;
     command->tid_tspec = (((const uint8_t *)frame_data)[0] & 0x0cu) == 0 ?
                          IWM_MAX_TID_COUNT : IWM_TID_NON_QOS;
     command->life_time = IWM_TX_CMD_LIFE_TIME_INFINITE;

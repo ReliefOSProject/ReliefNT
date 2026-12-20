@@ -2111,6 +2111,9 @@ static struct iwl9000_context station_context;
 static struct iwl9000_context *expected_context = &station_context;
 static unsigned context_failure, context_variant;
 static bool context_early;
+static struct iwm_lq_cmd last_rate_command;
+static struct iwm_mac_ctx_cmd last_mac_command;
+static unsigned rate_command_count;
 
 /** @brief Emit one checked or deliberately malformed time-event notification.
  * @param f Live fixture. @param actions START/END bits. @param uid Firmware identity.
@@ -2155,7 +2158,10 @@ static void context_reply(struct fixture *f)
         assert(size == sizeof(command));
         memcpy(&command, data, sizeof(command));
         assert(command.id_and_color == IWM_FW_CMD_ID_AND_COLOR(0u, context->color));
-        assert(command.ci.channel == 1 && command.ci.band == IWM_PHY_BAND_24);
+        if (peer->bss.network.frequency == 5180)
+            assert(command.ci.channel == 36 && command.ci.band == IWM_PHY_BAND_5);
+        else
+            assert(command.ci.channel == 1 && command.ci.band == IWM_PHY_BAND_24);
         assert(command.txchain_info == 1);
         break;
     }
@@ -2166,7 +2172,7 @@ static void context_reply(struct fixture *f)
         assert(command.id_and_color == IWM_FW_CMD_ID_AND_COLOR(0u, context->color));
         assert(!memcmp(command.node_addr, context->nvm->mac, 6));
         assert(!memcmp(command.bssid_addr, peer->bss.network.bssid, 6));
-        assert(command.cck_rates == 1 && command.ofdm_rates == 0x15);
+        last_mac_command = command;
         if (context->mac_version == 4)
             assert(!command.sta.bi_reciprocal && !command.sta.dtim_reciprocal);
         else
@@ -2210,8 +2216,8 @@ static void context_reply(struct fixture *f)
         assert(size == sizeof(command));
         memcpy(&command, data, size);
         assert(!command.sta_id && command.single_stream_ant_msk == 1);
-        for (unsigned i = 0; i < IWM_LQ_MAX_RETRY_NUM; ++i)
-            assert(command.rs_table[i] == (10u | IWM_RATE_MCS_CCK_MSK | IWM_RATE_MCS_ANT_A_MSK));
+        last_rate_command = command;
+        ++rate_command_count;
         break;
     }
     case IWM_TIME_EVENT_CMD: {
@@ -2317,7 +2323,7 @@ static void test_context(struct iwl9000_firmware base)
             if (!rc) {
                 assert(iwl9000_context_initialize(&station_context, &fixture.transport, &firmware, &nvm, &profile) == -EALREADY);
                 assert(iwl9000_context_associate(&station_context, &peer) == -EINVAL);
-                profile.ready = false;
+            profile.ready = false;
                 assert(iwl9000_context_open(&station_context, &peer) == -EACCES);
                 profile.ready = true;
                 rc = iwl9000_context_open(&station_context, &peer);
@@ -2367,6 +2373,118 @@ static void test_context(struct iwl9000_firmware base)
         }
     }
     context_failure = context_variant = 0;
+}
+
+/** @brief Exercise negotiated retry rates and basic-rate management/group TX.
+ * @param base Checked firmware copied for both scheduler layouts.
+ * Detects a stale pre-association rate set, numeric CCK/OFDM ordering errors,
+ * unreachable final fallbacks and management frames using the data rate table.
+ */
+static void test_context_rate_policy(struct iwl9000_firmware base)
+{
+    static const struct {
+        uint32_t frequency;
+        uint16_t rates, basic;
+        uint32_t cck_ack, ofdm_ack, basic_rate;
+        uint32_t retry[IWM_LQ_MAX_RETRY_NUM];
+    } cases[] = {
+        {2412, 0xfff, 0x151, 1, 0x15, 10 | IWM_RATE_MCS_CCK_MSK,
+         {3, 1, 11, 9, 7, 5, 110 | IWM_RATE_MCS_CCK_MSK, 15, 13,
+          55 | IWM_RATE_MCS_CCK_MSK, 20 | IWM_RATE_MCS_CCK_MSK,
+          10 | IWM_RATE_MCS_CCK_MSK, 10 | IWM_RATE_MCS_CCK_MSK,
+          10 | IWM_RATE_MCS_CCK_MSK, 10 | IWM_RATE_MCS_CCK_MSK,
+          10 | IWM_RATE_MCS_CCK_MSK}},
+        {5180, 0xff0, 0x150, 0, 0x15, 13,
+         {3, 1, 11, 9, 7, 5, 15, 13, 13, 13, 13, 13, 13, 13, 13, 13}},
+        {2412, 0x38, 0x18, 15, 1, 13,
+         {110 | IWM_RATE_MCS_CCK_MSK, 15, 13, 13, 13, 13, 13, 13,
+          13, 13, 13, 13, 13, 13, 13, 13}},
+        {2412, 4, 0, 15, 0x15, 55 | IWM_RATE_MCS_CCK_MSK,
+         {55 | IWM_RATE_MCS_CCK_MSK, 55 | IWM_RATE_MCS_CCK_MSK,
+          55 | IWM_RATE_MCS_CCK_MSK, 55 | IWM_RATE_MCS_CCK_MSK,
+          55 | IWM_RATE_MCS_CCK_MSK, 55 | IWM_RATE_MCS_CCK_MSK,
+          55 | IWM_RATE_MCS_CCK_MSK, 55 | IWM_RATE_MCS_CCK_MSK,
+          55 | IWM_RATE_MCS_CCK_MSK, 55 | IWM_RATE_MCS_CCK_MSK,
+          55 | IWM_RATE_MCS_CCK_MSK, 55 | IWM_RATE_MCS_CCK_MSK,
+          55 | IWM_RATE_MCS_CCK_MSK, 55 | IWM_RATE_MCS_CCK_MSK,
+          55 | IWM_RATE_MCS_CCK_MSK, 55 | IWM_RATE_MCS_CCK_MSK}},
+        {2412, 0x800, 0x800, 15, 0x95, 3,
+         {3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3}},
+    };
+    for (unsigned modern = 0; modern < 2; ++modern) {
+        struct iwl9000_firmware firmware = base;
+        if (modern)
+            firmware.capabilities[IWM_UCODE_TLV_CAPA_DQA_SUPPORT / 32] |=
+                1u << (IWM_UCODE_TLV_CAPA_DQA_SUPPORT % 32);
+        for (unsigned c = 0; c < sizeof(cases) / sizeof(cases[0]); ++c) {
+            reset_fixture();
+            memset(&station_context, 0, sizeof(station_context));
+            struct iwl9000_nvm nvm;
+            struct iwl9000_regulatory profile;
+            scan_profile(&nvm, &profile);
+            profile.channels[3].enabled = true;
+            struct iwl9000_peer peer = {
+                .bss = {.network = {.frequency = cases[c].frequency, .bssid = {2, 1, 2, 3, 4, 5}},
+                        .beacon_interval = 100},
+                .rates = 0xfff, .basic_rates = 0x151, .dtim_period = 1,
+            };
+            bool band5 = cases[c].frequency == 5180;
+            if (band5) {
+                peer.rates = 0xff0;
+                peer.basic_rates = 0x150;
+            }
+            context_early = true;
+            rate_command_count = 0;
+            assert(!boot(&firmware));
+            assert(!iwl9000_transport_start_commands(&fixture.transport, &firmware));
+            fixture.transport.image_type = IWL9000_IMAGE_RUNTIME;
+            fixture.make_reply = context_reply;
+            assert(!iwl9000_context_initialize(&station_context, &fixture.transport,
+                                                &firmware, &nvm, &profile));
+            assert(!iwl9000_context_open(&station_context, &peer));
+            assert(rate_command_count == 1);
+            assert(last_mac_command.cck_rates == (band5 ? 0u : 1u));
+            assert(last_mac_command.ofdm_rates == 0x15);
+            for (unsigned i = 0; i < IWM_LQ_MAX_RETRY_NUM; ++i)
+                assert(last_rate_command.rs_table[i] ==
+                       ((band5 ? 13u : 10u | IWM_RATE_MCS_CCK_MSK) | IWM_RATE_MCS_ANT_A_MSK));
+            peer.aid = 1;
+            peer.rates = cases[c].rates;
+            peer.basic_rates = cases[c].basic;
+            assert(!iwl9000_context_associate(&station_context, &peer));
+            assert(rate_command_count == 2);
+            assert(last_mac_command.cck_rates == cases[c].cck_ack);
+            assert(last_mac_command.ofdm_rates == cases[c].ofdm_ack);
+            for (unsigned i = 0; i < IWM_LQ_MAX_RETRY_NUM; ++i)
+                assert(last_rate_command.rs_table[i] == (cases[c].retry[i] | IWM_RATE_MCS_ANT_A_MSK));
+            for (unsigned kind = 0; kind < 3; ++kind) {
+                uint8_t frame[24] = {8};
+                frame[4] = kind == 2 ? 0xff : 2;
+                if (kind == 1) frame[0] = 0xb0;
+                assert(!iwl9000_transport_transmit(&fixture.transport, station_context.queue,
+                                                    frame, sizeof(frame)));
+                const struct iwm_tx_cmd *command = (const void *)(fixture.transport.tx_data[0].data +
+                    kind * IWL9000_TX_SLOT_SIZE + sizeof(struct iwm_cmd_header));
+                if (!kind) {
+                    assert(command->tx_flags & IWM_TX_CMD_FLG_STA_RATE);
+                    assert(command->data_retry_limit == IWM_DEFAULT_TX_RETRY);
+                } else {
+                    assert(!(command->tx_flags & IWM_TX_CMD_FLG_STA_RATE));
+                    assert(command->rate_n_flags == (cases[c].basic_rate | IWM_RATE_MCS_ANT_A_MSK));
+                    assert(command->data_retry_limit == IWM_MGMT_DFAULT_RETRY_LIMIT);
+                }
+                assert(!!(command->tx_flags & IWM_TX_CMD_FLG_ACK) == (kind != 2));
+                inject_tx_completion(station_context.queue, kind, kind + 1, IWM_TX_STATUS_SUCCESS);
+                assert(iwl9000_transport_receive(&fixture.transport, 1) == 1);
+            }
+            assert(!iwl9000_context_close(&station_context));
+            assert(!fixture.transport.tx_basic_rate);
+            assert(!iwl9000_transport_stop(&fixture.transport));
+            assert(!fixture.transport.tx_basic_rate);
+            iwl9000_context_detach(&station_context);
+            assert(!iwl9000_transport_release(&fixture.transport));
+        }
+    }
 }
 
 static const struct net_wlan_key_request *expected_key;
@@ -4059,6 +4177,7 @@ int main(void)
     test_sa_query(firmware);
     test_scans(firmware);
     test_context(firmware);
+    test_context_rate_policy(firmware);
     test_mlme();
     test_security();
     test_sae_frames();

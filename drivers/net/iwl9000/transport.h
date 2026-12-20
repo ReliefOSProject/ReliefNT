@@ -104,6 +104,9 @@ struct iwl9000_transport {
     uint8_t tx_busy[IWL9000_TX_DATA_QUEUES][IWL9000_TX_COUNT];
     uint8_t tx_queue_station[IWL9000_TX_QUEUES];
     uint32_t tx_failed;
+    /* Worker-published acknowledged rate_n_flags for management/group MPDUs.
+     * Zero delegates rate selection to the existing firmware table. */
+    uint32_t tx_basic_rate;
     struct iwl9000_dma rx_pool[IWL9000_RX_POOLS];
     /* Per-buffer aliases borrow the retained pool leases and are never freed. */
     struct iwl9000_dma rx_buffers[IWL9000_RX_POSTED];
@@ -219,7 +222,9 @@ int iwl9000_transport_enable_queue(struct iwl9000_transport *transport,
 /** @brief Submit one bounded raw management or non-QoS 802.11 data frame.
  * @param transport Exclusive live runtime transport with its TX queue enabled.
  * @param queue Static client queue 0–3 for legacy firmware or 5–8 for DQA.
- * @param frame Borrowed complete 802.11 frame, copied before return.
+ * @param frame Borrowed complete 802.11 frame, copied before return. Management
+ * and group-addressed frames use the acknowledged basic-rate override when
+ * configured. Unicast data uses all sixteen entries of the retry table.
  * @param length Frame bytes excluding hardware FCS.
  * @return Zero after publishing one TFD, or validation, queue-full, state,
  * hardware or errno failure. Uses retained coherent TX slots and never waits.

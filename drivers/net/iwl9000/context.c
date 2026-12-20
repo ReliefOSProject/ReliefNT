@@ -289,17 +289,24 @@ static int context_station(struct iwl9000_context *context, bool modify, bool dr
     return (status & IWM_ADD_STA_STATUS_MASK) == IWM_ADD_STA_SUCCESS ? 0 : -EIO;
 }
 
-/** @brief Configure a legacy retry table at the lowest negotiated basic rate.
+/** @brief Configure bounded legacy retries and the management/group basic rate.
  * @param context Exclusive context with an admitted AP station.
- * @return Zero or command errno. Aggregation stays disabled.
+ * @param associated Use the final negotiated rate set for unicast data.
+ * @return Zero after firmware acknowledgement or command errno. Before
+ * association every retry uses the lowest basic rate. Associated data retries
+ * descend through supported numeric rates and repeat the slowest fallback.
+ * Publishes the basic-rate override only after acknowledgement.
  */
-static int context_rates(struct iwl9000_context *context)
+static int context_rates(struct iwl9000_context *context, bool associated)
 {
     static const uint8_t plcp[IWL9000_LEGACY_RATES] = {10, 20, 55, 110, 13, 15, 5, 7, 9, 11, 1, 3};
-    uint16_t rates = context->peer.basic_rates;
-    if (!rates) rates = context->peer.rates;
-    unsigned index = 0;
-    while (!(rates & (1u << index))) ++index;
+    /* Firmware indices put 11 Mbps CCK before 6 and 9 Mbps OFDM. */
+    static const uint8_t descending[IWL9000_LEGACY_RATES] = {11, 10, 9, 8, 7, 6, 3, 5, 4, 2, 1, 0};
+    uint16_t basic_rates = context->peer.basic_rates;
+    if (!basic_rates) basic_rates = context->peer.rates;
+    unsigned basic_index = 0;
+    for (unsigned i = 0; i < IWL9000_LEGACY_RATES; ++i)
+        if (basic_rates & (1u << descending[i])) basic_index = descending[i];
     uint8_t antenna = context->nvm->tx_antennas & IWM_ANT_B ? IWM_ANT_B :
                       context->nvm->tx_antennas & IWM_ANT_A ? IWM_ANT_A : IWM_ANT_C;
     struct iwm_lq_cmd command = {
@@ -308,10 +315,22 @@ static int context_rates(struct iwl9000_context *context)
         .agg_time_limit = 4000, .agg_disable_start_th = 3, .agg_frame_cnt_limit = 1,
         .flags = context->peer.protection ? IWM_LQ_FLAG_USE_RTS_MSK : 0,
     };
-    uint32_t rate = plcp[index] | (uint32_t)antenna << IWM_RATE_MCS_ANT_POS;
-    if (index < 4) rate |= IWM_RATE_MCS_CCK_MSK;
-    for (unsigned i = 0; i < IWM_LQ_MAX_RETRY_NUM; ++i) command.rs_table[i] = rate;
-    return context_command(context, IWM_LQ_CMD, &command, sizeof(command));
+    uint32_t basic_rate = plcp[basic_index] | (uint32_t)antenna << IWM_RATE_MCS_ANT_POS;
+    if (basic_index < 4) basic_rate |= IWM_RATE_MCS_CCK_MSK;
+    uint16_t rates = associated ? context->peer.rates : (1u << basic_index);
+    unsigned count = 0;
+    uint32_t rate = basic_rate;
+    for (unsigned i = 0; i < IWL9000_LEGACY_RATES; ++i) {
+        unsigned index = descending[i];
+        if (!(rates & (1u << index))) continue;
+        rate = plcp[index] | (uint32_t)antenna << IWM_RATE_MCS_ANT_POS;
+        if (index < 4) rate |= IWM_RATE_MCS_CCK_MSK;
+        command.rs_table[count++] = rate;
+    }
+    while (count < IWM_LQ_MAX_RETRY_NUM) command.rs_table[count++] = rate;
+    int rc = context_command(context, IWM_LQ_CMD, &command, sizeof(command));
+    if (!rc) context->transport->tx_basic_rate = basic_rate;
+    return rc;
 }
 
 /** @brief Add/remove association channel protection and verify its complete response.
@@ -420,7 +439,7 @@ int iwl9000_context_open(struct iwl9000_context *context, const struct iwl9000_p
     if (!rc) context->bound = true;
     if (!rc) rc = context_station(context, false, false);
     if (!rc) context->station_active = true;
-    if (!rc) rc = context_rates(context);
+    if (!rc) rc = context_rates(context, false);
     if (!rc) rc = context_protect(context, true);
     return rc ? iwl9000_transport_fail(context->transport, rc) : 0;
 }
@@ -439,6 +458,7 @@ int iwl9000_context_associate(struct iwl9000_context *context, const struct iwl9
     context->peer = *peer;
     int rc = context_station(context, true, false);
     if (!rc) rc = context_mac(context, IWM_FW_CTXT_ACTION_MODIFY, true);
+    if (!rc) rc = context_rates(context, true);
     struct iwm_mcast_filter_cmd filter = {.pass_all = 1};
     __builtin_memcpy(filter.bssid, peer->bss.network.bssid, 6);
     if (!rc) rc = context_command(context, IWM_MCAST_FILTER_CMD, &filter, sizeof(filter));
@@ -501,6 +521,7 @@ int iwl9000_context_close(struct iwl9000_context *context)
         rc = context_phy(context, IWM_FW_CTXT_ACTION_REMOVE);
         if (!rc) context->phy_active = false;
     }
+    if (!rc) context->transport->tx_basic_rate = 0;
     return rc ? iwl9000_transport_fail(context->transport, rc) : 0;
 }
 

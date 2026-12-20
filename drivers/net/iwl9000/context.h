@@ -65,7 +65,7 @@ int iwl9000_context_initialize(struct iwl9000_context *context,
  */
 int iwl9000_context_open(struct iwl9000_context *context, const struct iwl9000_peer *peer);
 
-/** @brief Apply the AP's AID/DTIM and enable multicast, power and time quota.
+/** @brief Apply AID/DTIM, negotiated retry rates, multicast, power and time quota.
  * @param context Exclusive open context after authentication and association.
  * @param peer Checked associated AP parameters with AID 1 through 2007.
  * @return Zero after every firmware acknowledgement or negative errno. Requires

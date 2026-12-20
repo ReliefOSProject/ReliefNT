@@ -209,6 +209,7 @@ int iwl9000_transport_prepare(struct iwl9000_transport *t, bool aspm_l1)
     t->tx_queued[0] = t->tx_queued[1] = t->tx_queued[2] = t->tx_queued[3] = 0;
     __builtin_memset(t->tx_busy, 0, sizeof(t->tx_busy));
     t->tx_failed = 0;
+    t->tx_basic_rate = 0;
     t->paging_for_boot = t->paging_published = false;
     t->command_next = 0;
     __builtin_memset(&t->command, 0, sizeof(t->command));
@@ -321,6 +322,7 @@ int iwl9000_transport_stop(struct iwl9000_transport *t)
     t->dma_started = false;
     t->alive_received = false;
     t->commands_ready = false;
+    t->tx_basic_rate = 0;
     t->enabled_queues = 0;
     __builtin_memset(t->tx_queue_station, 0, sizeof(t->tx_queue_station));
     t->tx_producer[0] = t->tx_producer[1] = t->tx_producer[2] = t->tx_producer[3] = 0;
