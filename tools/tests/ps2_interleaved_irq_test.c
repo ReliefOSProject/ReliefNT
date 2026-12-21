@@ -8,6 +8,8 @@
 #include "../../drivers/input/mouse/mouse_main.c"
 #include "../../arch/x86_64/interrupt/irq.c"
 
+void ioapic_platform_mask(bool masked) { (void)masked; }
+
 struct controller_byte {
     uint8_t status;
     uint8_t data;

@@ -159,6 +159,24 @@ void *pci_map_firmware_bar0(const struct pci_device *device, uint64_t phys);
  */
 void *pci_map_xhci_bar0(const struct pci_device *device, uint32_t *bytes);
 
+struct pci_root_bar {
+    void *mmio;
+    uint64_t base, length;
+    uint32_t original_low, original_high;
+    uint16_t original_command;
+    bool wide, assigned;
+};
+
+/** @brief Claim BAR0 for a PIO-only root-bus endpoint under execution ownership.
+ * Use the assigned BAR, or allocate from an untranslated ACPI memory window
+ * [first, end). A zero window permits use of assigned resources only.
+ * On failure the original BAR and command are preserved. The caller owns the
+ * function exclusively and can undo the claim after stopping the device.
+ */
+bool pci_claim_root_bar0(const struct pci_device *device, uint64_t first, uint64_t end,
+                          struct pci_root_bar *claim);
+void pci_release_root_bar0(const struct pci_device *device, struct pci_root_bar *claim);
+
 /** @brief Map one documented section of the live HD 520 GTTMMADR BAR.
  * @param device Exact PCI 8086:1916 display function.
  * @param offset Zero for the MMIO registers, or 8 MiB for the GGTT.

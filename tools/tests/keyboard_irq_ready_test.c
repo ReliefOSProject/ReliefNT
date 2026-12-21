@@ -4,6 +4,8 @@
 #include <stdio.h>
 #include "../../arch/x86_64/interrupt/irq.c"
 
+void ioapic_platform_mask(bool masked) { (void)masked; }
+
 static uint8_t controller_status, controller_byte;
 static unsigned data_reads, input_events, eois;
 static unsigned apic_eois, timer_entries, timer_pic_eois, timer_apic_eois;

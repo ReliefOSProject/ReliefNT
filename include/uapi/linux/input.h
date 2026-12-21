@@ -81,9 +81,19 @@ struct input_absinfo {
 #define BTN_LEFT 0x110
 #define BTN_RIGHT 0x111
 #define BTN_MIDDLE 0x112
+#define BTN_TOOL_FINGER 0x145
+#define BTN_TOOL_QUINTTAP 0x148
+#define BTN_TOUCH 0x14a
+#define BTN_TOOL_DOUBLETAP 0x14d
+#define BTN_TOOL_TRIPLETAP 0x14e
+#define BTN_TOOL_QUADTAP 0x14f
 
 #define BUS_USB 0x03
 #define BUS_I8042 0x11
+#define BUS_I2C 0x18
+
+#define INPUT_PROP_POINTER 0x00
+#define INPUT_PROP_BUTTONPAD 0x02
 
 #define REL_X 0x00
 #define REL_Y 0x01
@@ -92,7 +102,15 @@ struct input_absinfo {
 #define ABS_X 0x00
 #define ABS_Y 0x01
 #define ABS_Z 0x02
+#define ABS_MT_SLOT 0x2f
+#define ABS_MT_POSITION_X 0x35
+#define ABS_MT_POSITION_Y 0x36
+#define ABS_MT_TOOL_TYPE 0x37
+#define ABS_MT_TRACKING_ID 0x39
 #define ABS_MAX 0x3f
+
+#define MT_TOOL_FINGER 0
+#define MT_TOOL_PALM 2
 
 #define LED_CAPSL 0x01
 #define LED_MAX 0x0f
@@ -103,6 +121,8 @@ struct input_absinfo {
 #define EVIOCGID _IOR('E', 0x02, struct input_id)
 #define EVIOCGNAME(len) _IOC(_IOC_READ, 'E', 0x06, (len))
 #define EVIOCGPHYS(len) _IOC(_IOC_READ, 'E', 0x07, (len))
+#define EVIOCGPROP(len) _IOC(_IOC_READ, 'E', 0x09, (len))
+#define EVIOCGMTSLOTS(len) _IOC(_IOC_READ, 'E', 0x0a, (len))
 #define EVIOCGBIT(ev, len) _IOC(_IOC_READ, 'E', 0x20 + (ev), (len))
 #define EVIOCGKEY(len) _IOC(_IOC_READ, 'E', 0x18, (len))
 #define EVIOCGABS(axis) _IOR('E', 0x40 + (axis), struct input_absinfo)

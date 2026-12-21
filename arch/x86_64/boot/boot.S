@@ -586,6 +586,7 @@ IRQ_STUB irq15_stub 0x2f
 IRQ_STUB irq32_stub 0x40
 IRQ_STUB irq_membarrier_stub 0x41
 IRQ_STUB irq_acpi_sci_stub 0x49
+IRQ_STUB irq_platform_gsi_stub 0x4a
 IRQ_STUB irq_reschedule_stub 0x42
 IRQ_STUB irq_msi_50_stub 0x50
 IRQ_STUB irq_msi_51_stub 0x51

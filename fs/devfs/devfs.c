@@ -3,6 +3,7 @@
 #include "internal.h"
 #include "../../block/core/storage_internal.h"
 #include <reliefnt/graphics_service.h>
+#include <reliefnt/input.h>
 #include <reliefnt/usb_printer.h>
 
 struct storage_dev_entry {
@@ -61,6 +62,7 @@ static const struct storage_dev_entry storage_dev_input_entries[] = {
     {"event0",    STORAGE_DEV_KIND_KEYBOARD, RELIEFOS_FS_TYPE_DEVICE, 0},
     {"event1",    STORAGE_DEV_KIND_MOUSE,    RELIEFOS_FS_TYPE_DEVICE, 0},
     {"event2",    STORAGE_DEV_KIND_MOUSE_ABSOLUTE, RELIEFOS_FS_TYPE_DEVICE, 0},
+    {"event3",    STORAGE_DEV_KIND_TOUCHPAD, RELIEFOS_FS_TYPE_DEVICE, 0},
     {"keyboard",  STORAGE_DEV_KIND_KEYBOARD, RELIEFOS_FS_TYPE_DEVICE, 0},
     {"mouse0",    STORAGE_DEV_KIND_MOUSE,    RELIEFOS_FS_TYPE_DEVICE, 0},
     {"mouse",     STORAGE_DEV_KIND_MOUSE,    RELIEFOS_FS_TYPE_DEVICE, 0},
@@ -258,6 +260,8 @@ int storage_devfs_lookup(const char *resolved,struct storage_node *out)
                                      (uint32_t)(sizeof(storage_dev_entries) /
                                                 sizeof(storage_dev_entries[0])));
         }
+        if (entry && entry->kind == STORAGE_DEV_KIND_TOUCHPAD && !input_evdev_present(entry->kind))
+            return -2;
         if (entry && !entry->directory && out) {
             storage_dev_node(entry, out);
             return 0;
@@ -361,6 +365,8 @@ int storage_devfs_readdir_node(const struct storage_node *node,uint64_t *cursor,
         while (*cursor < count) {
             const struct storage_dev_entry *dev = &entries[*cursor];
             ++(*cursor);
+            if (dev->kind == STORAGE_DEV_KIND_TOUCHPAD && !input_evdev_present(dev->kind))
+                continue;
             entry->type = dev->type;
             storage_copy_text(entry->name, sizeof(entry->name), dev->name);
             return 1;

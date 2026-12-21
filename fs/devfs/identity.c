@@ -96,6 +96,7 @@ void devfs_stat_identity(struct linux_stat_abi *out,const struct storage_node *n
         case STORAGE_DEV_KIND_KEYBOARD:
         case STORAGE_DEV_KIND_MOUSE:
         case STORAGE_DEV_KIND_MOUSE_ABSOLUTE:
+        case STORAGE_DEV_KIND_TOUCHPAD:
             major=STORAGE_EVDEV_MAJOR;
             minor=STORAGE_EVDEV_FIRST_MINOR+storage_evdev_index(node->first_cluster);
             break;

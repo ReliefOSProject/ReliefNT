@@ -96,6 +96,18 @@ GID；内核事件的端口及凭据均为 0。经典 BPF 过滤在入队前执�
 设备名称、标识及能力位与 evdev ioctl 一致。输入设备和事件节点都提供
 ``uevent``，供 udev 在启动时分类并将设备交给 logind 管理的 seat。
 
+Dell G3 3779 的 ``DELL0870`` 触摸板由默认启用的
+``CONFIG_DELL_G3_I2C_TOUCHPAD`` 支持。驱动读取固件的 ``_CRS`` 和
+``_DSM``，使用 Intel Cannon Lake LPSS I²C 控制器收发 HID 报文。
+触摸板初始化成功后，``/dev/input/event3`` 以 ``13:67`` 和
+``BUS_I2C`` 发布，并发送 ``input`` 子系统的设备添加通知。
+内核从 HID 描述符提取坐标范围及分辨率，使用 Linux Type B 多点触控事件
+上报触点、按钮和设备提供的掌触信息。可用 ``EVIOCGABS``、``EVIOCGPROP``
+及 ``EVIOCGMTSLOTS`` 查询当前设备状态。
+
+协议以及多点槽接口由宿主测试覆盖。Dell G3 3779 的固件资源和触摸板硬件
+需要在实体机验证。
+
 evdev 支持中断式阻塞读。非阻塞描述在无事件时返回 ``EAGAIN``。
 logind 可用 ``EVIOCREVOKE`` 撤销一个打开描述及其所有副本的设备访问。
 撤销解除该描述的独占 grab，后续 I/O 和 ioctl 返回 ``ENODEV``，poll 和
