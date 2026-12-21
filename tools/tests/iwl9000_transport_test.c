@@ -1130,6 +1130,12 @@ static const struct iwl9000_phy_db *expected_database = &phy_database;
 static unsigned calibration_phase, calibration_variant, replayed;
 static bool calibration_started;
 
+enum {
+    CALIBRATION_COMPLETE_WORD = 8,
+    CALIBRATION_COMPLETE_SHORT,
+    CALIBRATION_COMPLETE_LONG,
+};
+
 /** @brief Check calibration commands and arm the deterministic notification stream.
  * @param f Fixture containing one captured legacy command.
  */
@@ -1198,6 +1204,11 @@ static void calibration_events(struct fixture *f)
         packet[14] = 0x56;
         length += 4 + 8;
         if (calibration_variant == 4) length -= 7;
+    } else if (calibration_variant >= CALIBRATION_COMPLETE_WORD) {
+        static const uint8_t payload_lengths[] = {4, 3, 5};
+        packet[6] = 12;
+        packet[8] = 0x5a;
+        length += payload_lengths[calibration_variant - CALIBRATION_COMPLETE_WORD];
     }
     memcpy(packet, &length, 4);
     inject_rx(f, packet, length + 4);
@@ -1209,7 +1220,7 @@ static void calibration_events(struct fixture *f)
  */
 static void test_calibration(const struct iwl9000_firmware *firmware)
 {
-    for (calibration_variant = 0; calibration_variant <= 7; ++calibration_variant) {
+    for (calibration_variant = 0; calibration_variant <= CALIBRATION_COMPLETE_LONG; ++calibration_variant) {
         reset_fixture();
         calibration_phase = replayed = 0;
         calibration_started = false;
@@ -1222,8 +1233,10 @@ static void test_calibration(const struct iwl9000_firmware *firmware)
         fixture.transport.notification = notification;
         fixture.transport.notification_context = &fixture;
         int rc = iwl9000_calibrate(&fixture.transport, firmware, &nvm, &phy_database);
-        int expected = !calibration_variant ? 0 : calibration_variant == 6 ? -ETIMEDOUT :
-                       calibration_variant == 7 ? -ECANCELED : -EBADMSG;
+        int expected = -EBADMSG;
+        if (!calibration_variant || calibration_variant == CALIBRATION_COMPLETE_WORD) expected = 0;
+        if (calibration_variant == 6) expected = -ETIMEDOUT;
+        if (calibration_variant == 7) expected = -ECANCELED;
         assert(rc == expected);
         assert(fixture.transport.notification == notification && fixture.transport.notification_context == &fixture);
         assert(phy_database.ready == !rc);

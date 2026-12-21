@@ -12,9 +12,9 @@ struct calibration_consumer {
     void *previous_context;
 };
 
-/** @brief Copy one fully bounded calibration event or forward another event.
+/** @brief Record INIT completion, copy one bounded PHY section, or forward the event.
  * @param context Retained calibration consumer. @param event Borrowed RX payload.
- * @return Zero or malformed/oversized PHY section or previous consumer errno.
+ * @return Zero, EBADMSG for an invalid calibration notification, or the previous consumer's errno.
  */
 static int calibration_notification(void *context, const struct iwl9000_notification *event)
 {
@@ -25,7 +25,9 @@ static int calibration_notification(void *context, const struct iwl9000_notifica
         return consumer->previous ? consumer->previous(consumer->previous_context, event) : 0;
     if (!(event->queue & 0x80u)) return -EBADMSG;
     if (event->opcode == IWM_INIT_COMPLETE_NOTIF) {
-        if (event->size || database->init_complete) return -EBADMSG;
+        /* API 46 on AC 9462 can append an opaque word to this signal. */
+        if (database->init_complete || (event->size && event->size != sizeof(uint32_t)))
+            return -EBADMSG;
         database->init_complete = true;
         return 0;
     }

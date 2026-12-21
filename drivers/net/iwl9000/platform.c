@@ -76,6 +76,10 @@ void iwl9000_platform_diagnose(const struct iwl9000_device *device, int error)
                 transport->nvm_trace.phy_config, transport->nvm_trace.address_count);
         }
     }
+    if (device->radio.phase == IWL9000_RADIO_CALIBRATION)
+        api->console_log(CONSOLE_LOG_WARN,
+            "[iwl9000] calibration sections=%05x init-complete=%u\n",
+            device->radio.database.present, device->radio.database.init_complete);
     if (transport->last_rx.valid)
         api->console_log(CONSOLE_LOG_WARN,
             "[iwl9000] last-rx cmd=%02x group=%02x queue=%u index=%u bytes=%u\n",

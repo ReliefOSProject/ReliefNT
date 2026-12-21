@@ -89,6 +89,7 @@ int iwl9000_radio_initialize(struct iwl9000_radio *radio,
         radio->phase = IWL9000_RADIO_CALIBRATION;
         iwl9000_trace(transport, "calibration", -EINPROGRESS);
         rc = iwl9000_calibrate(transport, firmware, &radio->nvm, &radio->database);
+        iwl9000_trace(transport, "calibration", rc);
     }
     if (!rc) {
         radio->phase = IWL9000_RADIO_RESTART;
