@@ -335,7 +335,7 @@ mount 同样使用挂载调用者当前的 PID 视图及其 owner。初始 PID �
 
 ``fsopen("sysfs", FSOPEN_CLOEXEC)`` 同时保留当前网络空间及其 user owner，并要求该 owner 的 ``CAP_SYS_ADMIN``。CREATE 再次检查捕获的 owner，并使用捕获的网络创建 sysfs 视图。上下文传递或调用者随后切换网络时，这两项捕获继续生效。传统 sysfs mount 同样使用挂载时的网络及其 owner。sysfs 上下文接受通用 ``source``、``ro`` 和 ``rw`` 参数，未知私有选项返回 ``EINVAL``。CREATE 的只读设置由共享后端保留，RECONFIGURE 可更新该状态，``fsmount`` 的独立只读属性继续约束对应挂载。分配、描述符安装或创建失败时释放候选引用并允许重试。
 
-sysfs 已公开的 block、PCI 和 DRM 设备 ``uevent`` 控制由 kernel UID 0 所有，模式为 0644，权限检查沿用现有 DAC 与 kernel UID 语义。支持 ``O_TRUNC`` 的零长度截断，截断本身不发布事件。写入直接提交事件，action 与可选 UUID 的格式同网络 ``uevent``，见 :doc:`ipv6`。非法输入、只读挂载或权限检查失败均不发布事件。
+sysfs 已公开的 block、PCI、DRM 和 framebuffer 设备 ``uevent`` 控制由 kernel UID 0 所有，模式为 0644，权限检查沿用现有 DAC 与 kernel UID 语义。支持 ``O_TRUNC`` 的零长度截断，截断本身不发布事件。写入直接提交事件，action 与可选 UUID 的格式同网络 ``uevent``，见 :doc:`ipv6`。非法输入、只读挂载或权限检查失败均不发布事件。
 
 已注册的块文件系统也支持 ``fsopen``、``fsconfig``、``fsmount`` 和 ``move_mount``。
 上下文持有文件系统提供者引用，CREATE 要求初始用户空间的 ``CAP_SYS_ADMIN``。

@@ -164,6 +164,9 @@ devpts 挂载选项
 前台虚拟终端
 ============
 
+``KDSETMODE`` 重复设置当前文本或图形模式时保持画面和显示代数，返回成功。
+图形程序可以在每次刷新前声明 ``KD_GRAPHICS``，已有 framebuffer 内容保持有效。
+
 文本虚拟终端的 ``K_XLATE`` 和 ``K_UNICODE`` 键盘模式均支持 ``Ctrl+Alt+F1``
 至 ``Ctrl+Alt+F6`` 切换，遵循既有终端交接流程。Unicode 模式保留 UTF-8 输入。
 
@@ -177,6 +180,15 @@ devpts 挂载选项
 优先事件时也报告 ``POLLPRI``/``EPOLLPRI``。通知不会被 poll 消耗；从文件
 开头再次读取会获取当前终端并确认通知。分段读取可读完现有快照；多次切换
 可以合并，即使切回原终端也会通知。
+
+framebuffer 设备发现
+====================
+
+存在 framebuffer 时，``/sys/class/graphics/fb0`` 和 ``/sys/dev/char/29:0``
+指向 ``/sys/devices/virtual/graphics/fb0``。设备的 ``dev`` 返回 ``29:0``，
+``subsystem`` 链接到 ``/sys/class/graphics``，``uevent`` 提供 ``MAJOR``、
+``MINOR`` 和 ``DEVNAME=fb0``。udev 可通过该身份及现有合成设备事件接口发现
+``/dev/fb0``，供 Plymouth 等用户态 framebuffer 程序使用。
 
 cgroup v2
 =========

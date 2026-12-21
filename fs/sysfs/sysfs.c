@@ -558,14 +558,22 @@ static int sys_walk(struct net_namespace *ns, const char *key, sys_visit visit, 
                                "/sys/devices/virtual/graphics/fb0/name",
                                "/sys/devices/virtual/graphics/fb0/virtual_size",
                                "/sys/devices/virtual/graphics/fb0/bits_per_pixel",
-                               "/sys/devices/virtual/graphics/fb0/stride"};
+                               "/sys/devices/virtual/graphics/fb0/stride",
+                               "/sys/devices/virtual/graphics/fb0/dev",
+                               "/sys/devices/virtual/graphics/fb0/uevent"};
         const enum attribute kinds2[] = {A_DIR, A_DIR, A_FB_NAME, A_FB_SIZE,
-                                         A_FB_BPP, A_FB_STRIDE};
+                                         A_FB_BPP, A_FB_STRIDE, A_FB_DEV, A_FB_UEVENT};
         for (uint32_t i = 0; i < sizeof(kinds2) / sizeof(kinds2[0]); ++i)
             if ((ret = sys_emit(visit, ctx, paths[i], kinds2[i], 0, 0)))
                 return ret;
         if ((ret = sys_emit(visit, ctx, "/sys/class/graphics/fb0", A_LINK, 0,
                             "../../devices/virtual/graphics/fb0")))
+            return ret;
+        if ((ret = sys_emit(visit, ctx, "/sys/dev/char/29:0", A_LINK, 0,
+                            "../../devices/virtual/graphics/fb0")))
+            return ret;
+        if ((ret = sys_emit(visit, ctx, "/sys/devices/virtual/graphics/fb0/subsystem",
+                            A_LINK, 0, "../../../../class/graphics")))
             return ret;
         /* The standard Linux PCI graphics mapping: fbdev helpers resolve the
          * framebuffer through its owning display controller. */
@@ -767,6 +775,12 @@ static void sys_value(const struct sys_node *n, struct text_stream *s)
     case A_FB_NAME:
         text_string(s, fb->backend == FRAMEBUFFER_BACKEND_BOCHS_VBE ? "bochs-vbe"
                                                                   : "firmware-framebuffer");
+        break;
+    case A_FB_DEV:
+        text_string(s, "29:0");
+        break;
+    case A_FB_UEVENT:
+        text_string(s, "MAJOR=29\nMINOR=0\nDEVNAME=fb0");
         break;
     case A_FB_SIZE:
         text_unsigned(s, fb->width);
