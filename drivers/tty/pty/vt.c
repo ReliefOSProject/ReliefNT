@@ -398,6 +398,9 @@ int64_t pty_vt_wait_active(uint32_t number)
 int pty_vt_set_graphics(uint32_t pty_id, int enabled)
 {
     if (!pty_vt_number(pty_id) || (enabled != 0 && enabled != 1)) return -22;
+    /* KDSETMODE is idempotent. Re-entering the same mode must preserve the
+     * scanout and the display generation used by framebuffer clients. */
+    if (vt_graphical[pty_id - 1u] == (uint8_t)enabled) return 0;
     if (console_vga_text_mode && active_vt==pty_id) {
         int ret=console_prepare_vt(enabled!=0);
         if (ret) return ret;

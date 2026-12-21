@@ -47,9 +47,10 @@ uint8_t input_num_lock_active(void) { return 0; }
 
 static uint32_t shown_vt;
 static uint32_t shown_graphical;
+static unsigned display_activations;
 void input_set_graphical_vt(uint32_t number) { (void)number; }
 void console_vt_activate(uint32_t number, bool graphical)
-{ shown_vt = number; shown_graphical = graphical ? 1u : 0u; }
+{ shown_vt = number; shown_graphical = graphical ? 1u : 0u; ++display_activations; }
 void console_vt_write(uint32_t number, const char *text, size_t count)
 { (void)number; (void)text; (void)count; }
 void console_printf(const char *format, ...) { (void)format; }
@@ -165,7 +166,19 @@ static void regression(const char *name)
     current = &owners[2];
     pty_init();
     assert(pty_vt_init() == 0);
-    if (!strcmp(name,"vga-prepare")) {
+    if (!strcmp(name, "repeat-mode")) {
+        assert(pty_vt_set_graphics(1, 1) == 0);
+        unsigned activations = display_activations;
+        uint64_t generation = vt_display_generation;
+        assert(pty_vt_set_graphics(1, 1) == 0);
+        assert(display_activations == activations && vt_display_generation == generation);
+        assert(pty_vt_set_graphics(1, 0) == 0);
+        assert(display_activations == activations + 1);
+        activations = display_activations;
+        generation = vt_display_generation;
+        assert(pty_vt_set_graphics(1, 0) == 0);
+        assert(display_activations == activations && vt_display_generation == generation);
+    } else if (!strcmp(name,"vga-prepare")) {
         console_vga_text_mode=true;
         prepare_error=-16;
         assert(pty_vt_set_graphics(1,1)==-16 && !pty_vt_graphical(1));

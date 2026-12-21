@@ -746,6 +746,18 @@ int main(void)
                         pci_properties, sizeof(pci_properties) - 1);
     assert(proc_lookup("/sys/class/drm/card0", &node) == -2);
     read_value("/sys/devices/virtual/graphics/fb0/virtual_size", value, sizeof(value));
+    read_value("/sys/devices/virtual/graphics/fb0/dev", value, sizeof(value));
+    assert(!strcmp(value, "29:0\n"));
+    read_value("/sys/devices/virtual/graphics/fb0/uevent", value, sizeof(value));
+    assert(!strcmp(value, "MAJOR=29\nMINOR=0\nDEVNAME=fb0\n"));
+    const char framebuffer_properties[] = "MAJOR=29\0MINOR=0\0DEVNAME=fb0\0";
+    check_device_uevent("class/graphics/fb0/uevent", "graphics",
+                        framebuffer_properties, sizeof(framebuffer_properties) - 1);
+    int framebuffer_link = proc_readlink("/sys/dev/char/29:0", value, sizeof(value));
+    const char *framebuffer_target = "../../devices/virtual/graphics/fb0";
+    assert(framebuffer_link == (int)strlen(framebuffer_target));
+    assert(!memcmp(value, framebuffer_target, (size_t)framebuffer_link));
+    read_value("/sys/devices/virtual/graphics/fb0/virtual_size", value, sizeof(value));
     assert(!strcmp(value, "1280,720\n"));
     fixture_fb.width = 1920;
     fixture_fb.height = 1080;
