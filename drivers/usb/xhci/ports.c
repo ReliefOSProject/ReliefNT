@@ -116,13 +116,18 @@ static void failure_poll(struct xhci_controller *controller)
     if(work)usb_host_request_service(controller->host);
 }
 
+/** @brief Detect connection changes and record the first fatal host status.
+ * @param context Retained controller registered with the USB host poller.
+ */
 void xhci_poll(void *context)
 {
     struct xhci_controller *controller=context;
     if(__atomic_load_n(&controller->stop.failed,__ATOMIC_ACQUIRE)){failure_poll(controller);return;}
     uint32_t status=xhci_read(controller,controller->operational+4u);
     if(status&((1u<<2)|(1u<<12))) {
-        __atomic_store_n(&controller->stop.failed,true,__ATOMIC_RELEASE);
+        if(!__atomic_exchange_n(&controller->stop.failed,true,__ATOMIC_ACQ_REL))
+            console_warn("[usb] xHCI %02x:%02x.%u controller status=%08x\n",
+                         controller->pci.bus,controller->pci.slot,controller->pci.function,status);
         failure_poll(controller);
         return;
     }
@@ -156,6 +161,11 @@ void xhci_poll(void *context)
     if(work)usb_host_request_service(controller->host);
 }
 
+/** @brief Enumerate and recover devices under the host transaction gate.
+ * @param context Retained controller registered with the USB service worker.
+ * Endpoint recovery can revoke a connection. Its remaining endpoints are left
+ * for retirement so the worker can continue servicing other devices.
+ */
 void xhci_service(void *context)
 {
     struct xhci_controller *controller=context;uint32_t expected=0;
@@ -202,8 +212,9 @@ void xhci_service(void *context)
                 const char *action=changed ? "connection-change" : controller->stop.failed ? "controller-failed" :
                     rejection!=XHCI_REJECT_NONE ? "unsupported" :
                     state->attempts+1u>=PORT_ATTEMPTS ? "exhausted" : "backoff";
-                console_warn("[usb] xHCI root_port=%u attach error=%d stage=%s reason=%s action=%s\n",
-                             port+1u,rc,stage,rejection_name(rejection),action);
+                console_warn("[usb] xHCI root_port=%u attach error=%d stage=%s reason=%s action=%s pci=%02x:%02x.%u\n",
+                             port+1u,rc,stage,rejection_name(rejection),action,
+                             controller->pci.bus,controller->pci.slot,controller->pci.function);
             }
             if(changed) {
                 old=child_at(controller,port);
@@ -220,7 +231,8 @@ void xhci_service(void *context)
     xhci_hubs_service(controller);
     for(struct xhci_device *device=controller->devices;device && !controller->stop.failed;device=device->next) {
         if(device->usb.disconnected)continue;
-        for(unsigned dci=2;dci<XHCI_ENDPOINTS && !controller->stop.failed;++dci) {
+        for(unsigned dci=2;dci<XHCI_ENDPOINTS && !controller->stop.failed &&
+            !__atomic_load_n(&device->usb.disconnected,__ATOMIC_ACQUIRE);++dci) {
             struct xhci_endpoint_state *endpoint=&device->endpoints[dci];
             if((!endpoint->hid && !endpoint->hub_status) || !endpoint->needs_recovery)continue;
             int rc=endpoint->active ? xhci_endpoint_recover(device,dci,true) : 0;

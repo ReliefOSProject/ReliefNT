@@ -1,11 +1,40 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "internal.h"
+#include <reliefnt/console.h>
 
 static unsigned endpoint_dci(uint8_t address)
 { return (address&15u)*2u+((address&0x80u)!=0); }
 
-/* Reset/stop the actual endpoint, then move its dequeue past the abandoned
- * TD before its memory can be reused. A failed command retains the ring. */
+/** @brief Synchronize the physical endpoint with the host's reset data toggle.
+ * @param device Retained device under the controller transaction gate.
+ * @param dci Configured non-control endpoint whose host side was stopped or replaced.
+ * @return Zero on success, or the USB/protocol error after revoking and queuing
+ * retirement of this device. Any host-level failure remains latched separately.
+ */
+static int clear_device_halt(struct xhci_device *device,unsigned dci)
+{
+    uint8_t setup[8]={2,1,0,0,device->endpoints[dci].endpoint.address,0,0,0};
+    uint32_t actual=0;
+    int rc=device->usb.operations->control(&device->usb,setup,NULL,0,&actual);
+    if(!rc && actual)rc=-EPROTO;
+    if(rc) {
+        struct xhci_controller *controller=device->controller;
+        console_warn("[usb] xHCI %02x:%02x.%u slot=%u dci=%u clear-feature error=%d\n",
+                     controller->pci.bus,controller->pci.slot,controller->pci.function,
+                     device->slot_id,dci,rc);
+        xhci_device_disconnect(device);
+        usb_host_request_service(controller->host);
+    }
+    return rc;
+}
+
+/** @brief Reset or stop the endpoint and advance past its abandoned TD before DMA reuse.
+ * @param device Retained device under the controller transaction gate.
+ * @param dci Active endpoint that owns the abandoned transfer.
+ * @param halted True for a host endpoint halt, false for a timed-out transfer.
+ * @return Zero or the recovery error. An unproven host transition quarantines
+ * the ring. A failed device CLEAR_FEATURE retires its device after host recovery.
+ */
 int xhci_endpoint_recover(struct xhci_device *device,unsigned dci,bool halted)
 {
     if (!device || !dci || dci>=XHCI_ENDPOINTS)return -EINVAL;
@@ -14,15 +43,18 @@ int xhci_endpoint_recover(struct xhci_device *device,unsigned dci,bool halted)
     if (!endpoint->active)return -EINVAL;
     struct xhci_trb command={.control=XHCI_TRB_TYPE(halted ? 14u : 15u)|
         ((uint32_t)dci<<16)|((uint32_t)device->slot_id<<24)};
+    const char *stage=halted ? "reset-endpoint" : "stop-endpoint";
     int rc=xhci_command(controller,command,NULL);
-    if(!rc)rc=xhci_tt_clear(device,dci);
-    if (!rc && halted && dci!=1) {
-        uint8_t setup[8]={2,1,0,0,endpoint->endpoint.address,0,0,0};
-        uint32_t actual=0;
-        rc=device->usb.operations->control(&device->usb,setup,NULL,0,&actual);
-        if (!rc && actual)rc=-EPROTO;
+    if(!rc) {
+        stage="clear-tt";
+        rc=xhci_tt_clear(device,dci);
     }
+    int device_error=0;
+    if(!rc && halted && dci!=1)device_error=clear_device_halt(device,dci);
+    /* The stopped ring still needs a proven dequeue even when the device
+     * rejects CLEAR_FEATURE. Other ports share this controller's bounce DMA. */
     if (!rc) {
+        stage="set-dequeue";
         uint64_t dequeue=(endpoint->ring.dma+(uint64_t)endpoint->ring.producer*16u)|
             endpoint->ring.cycle;
         command=(struct xhci_trb){.lo=(uint32_t)dequeue,.hi=(uint32_t)(dequeue>>32),
@@ -31,6 +63,7 @@ int xhci_endpoint_recover(struct xhci_device *device,unsigned dci,bool halted)
     }
     uint64_t flags;kernel_spin_lock_irqsave(&controller->event_lock,&flags);
     if (!rc) {
+        stage="reclaim";
         rc=xhci_ring_reclaim(&endpoint->ring,endpoint->completion.pending.count,true);
         if (!rc) {endpoint->active=false;endpoint->needs_recovery=false;}
     }
@@ -39,7 +72,10 @@ int xhci_endpoint_recover(struct xhci_device *device,unsigned dci,bool halted)
         __atomic_store_n(&controller->stop.failed,true,__ATOMIC_RELEASE);
     }
     kernel_spin_unlock_irqrestore(&controller->event_lock,flags);
-    return rc;
+    if(rc)console_warn("[usb] xHCI %02x:%02x.%u slot=%u dci=%u recovery=%s error=%d\n",
+                       controller->pci.bus,controller->pci.slot,controller->pci.function,
+                       device->slot_id,dci,stage,rc);
+    return rc ? rc : device_error;
 }
 
 static int submit(struct xhci_device *device,unsigned dci,const struct xhci_trb *trbs,
@@ -157,9 +193,13 @@ static int bulk(struct usb_device *usb,struct usb_endpoint *endpoint,void *data,
     return 0;
 }
 
-/* BOT reset clears both endpoints, including one which never halted. Reset
- * Endpoint only accepts a Halted endpoint. Replace the idle endpoint context
- * and ring so its host toggle restarts in step with CLEAR_FEATURE. */
+/** @brief Replace an idle endpoint ring and reset both host and device data toggles.
+ * @param device Retained device under the controller transaction gate.
+ * @param dci Configured endpoint with no pending transfer.
+ * @return Zero or an allocation, host command or device control error.
+ * An uncertain Configure Endpoint retains both rings. A failed CLEAR_FEATURE
+ * revokes this device after the replacement has been confirmed by the host.
+ */
 static int reset_idle_endpoint(struct xhci_device *device,unsigned dci)
 {
     struct xhci_controller *controller=device->controller;
@@ -194,12 +234,14 @@ static int reset_idle_endpoint(struct xhci_device *device,unsigned dci)
     kernel_spin_unlock_irqrestore(&controller->event_lock,flags);
     xhci_dma_release(&old);
     rc=xhci_tt_clear(device,dci);
-    if(rc){__atomic_store_n(&controller->stop.failed,true,__ATOMIC_RELEASE);return rc;}
-    uint8_t setup[8]={2,1,0,0,state->endpoint.address,0,0,0};uint32_t actual=0;
-    rc=device->usb.operations->control(&device->usb,setup,NULL,0,&actual);
-    if(!rc && actual)rc=-EPROTO;
-    if(rc)__atomic_store_n(&controller->stop.failed,true,__ATOMIC_RELEASE);
-    return rc;
+    if(rc) {
+        __atomic_store_n(&controller->stop.failed,true,__ATOMIC_RELEASE);
+        console_warn("[usb] xHCI %02x:%02x.%u slot=%u dci=%u recovery=clear-tt error=%d\n",
+                     controller->pci.bus,controller->pci.slot,controller->pci.function,
+                     device->slot_id,dci,rc);
+        return rc;
+    }
+    return clear_device_halt(device,dci);
 }
 
 static int clear_halt(struct usb_device *usb,struct usb_endpoint *endpoint)

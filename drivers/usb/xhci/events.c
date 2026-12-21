@@ -1,14 +1,18 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "internal.h"
+#include <reliefnt/console.h>
 
-/* Event Ring ownership is shared by the timer poller and synchronous task
- * transactions. This lock covers the consumer cycle and all pending IDs. */
+/** @brief Drain the event ring shared by the poller and synchronous transactions.
+ * @param controller Host supplying the ring and pending IDs protected by event_lock.
+ * A Host Controller Event latches failure and records the first completion code.
+ */
 void xhci_events(struct xhci_controller *controller)
 {
     if (!controller || !controller->events.cpu)return;
     uint64_t flags;kernel_spin_lock_irqsave(&controller->event_lock,&flags);
     volatile struct xhci_trb *ring=controller->events.cpu;
-    bool consumed=false;
+    bool consumed=false,host_failed=false;
+    unsigned host_completion=0;
     for (unsigned n=0;n<XHCI_EVENT_COUNT;++n) {
         volatile struct xhci_trb *entry=&ring[controller->event_index];
         uint32_t control=__atomic_load_n(&entry->control,__ATOMIC_ACQUIRE);
@@ -39,7 +43,10 @@ void xhci_events(struct xhci_controller *controller)
             if (port && port<=controller->ports && controller->protocol[port-1].major)
                 __atomic_fetch_or(&controller->port_work[(port-1)/32],1u<<((port-1)%32),__ATOMIC_RELEASE);
         } else if (type==37u) {
-            __atomic_store_n(&controller->stop.failed,true,__ATOMIC_RELEASE);
+            if(!__atomic_exchange_n(&controller->stop.failed,true,__ATOMIC_ACQ_REL)) {
+                host_failed=true;
+                host_completion=event.status>>24;
+            }
         }
     }
     if (consumed) {
@@ -48,8 +55,18 @@ void xhci_events(struct xhci_controller *controller)
             (controller->events.physical+(uint64_t)controller->event_index*16u)|(1u<<3));
     }
     kernel_spin_unlock_irqrestore(&controller->event_lock,flags);
+    if(host_failed)
+        console_warn("[usb] xHCI %02x:%02x.%u host event completion=%u\n",
+                     controller->pci.bus,controller->pci.slot,controller->pci.function,host_completion);
 }
 
+/** @brief Submit a serialized command and record unsuccessful completions.
+ * @param controller Host with exclusive command-ring admission.
+ * @param trb Command descriptor to submit.
+ * @param slot Optional output slot from the completion event.
+ * @return Zero, EIO for a command rejection or failed controller, or a wait error.
+ * A command timeout quarantines the ring until the controller can be stopped.
+ */
 int xhci_command(struct xhci_controller *controller,struct xhci_trb trb,uint8_t *slot)
 {
     if (__atomic_load_n(&controller->stop.failed,__ATOMIC_ACQUIRE))return -EIO;
@@ -78,7 +95,12 @@ int xhci_command(struct xhci_controller *controller,struct xhci_trb trb,uint8_t 
             (void)xhci_ring_reclaim(&controller->command_ring,1,false);
             kernel_spin_unlock_irqrestore(&controller->event_lock,flags);
             if(slot)*slot=(uint8_t)(event.control>>24);
-            return (event.status>>24)==1u ? 0 : -EIO;
+            unsigned completion=event.status>>24;
+            if(completion==1u)return 0;
+            console_warn("[usb] xHCI %02x:%02x.%u command=%u slot=%u completion=%u\n",
+                         controller->pci.bus,controller->pci.slot,controller->pci.function,
+                         (trb.control>>10)&63u,trb.control>>24,completion);
+            return -EIO;
         }
         kernel_spin_unlock_irqrestore(&controller->event_lock,flags);
         if (xhci_timer_expired(&timer,5000000u) || spin==50000000u) {
@@ -86,6 +108,9 @@ int xhci_command(struct xhci_controller *controller,struct xhci_trb trb,uint8_t 
             xhci_ring_quarantine(&controller->command_ring);
             __atomic_store_n(&controller->stop.failed,true,__ATOMIC_RELEASE);
             kernel_spin_unlock_irqrestore(&controller->event_lock,flags);
+            console_warn("[usb] xHCI %02x:%02x.%u command=%u slot=%u timed out\n",
+                         controller->pci.bus,controller->pci.slot,controller->pci.function,
+                         (trb.control>>10)&63u,trb.control>>24);
             return -ETIMEDOUT;
         }
         __asm__ volatile("pause" ::: "memory");

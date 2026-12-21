@@ -91,7 +91,15 @@ static int add_endpoint(struct xhci_device *device,const struct usb_endpoint *en
                                  endpoint,interrupt,device->endpoints[dci].dma.physical);
 }
 
-/** @brief Bind one connection after deriving its parent route, without changing public USB ABI. */
+/** @brief Enumerate a connection and bind the supported USB interfaces.
+ * @param controller Host whose transaction gate is held by the caller.
+ * @param root_port Zero-based root port carrying this connection.
+ * @param speed_id Raw protocol speed ID reported for this connection.
+ * @param parent Retained Hub for a child, or NULL for a root connection.
+ * @param parent_port One-based downstream Hub port, zero for a root connection.
+ * @param rejection Output identifying a permanent rejection for the current connection.
+ * @return Zero for a bound device or the underlying enumeration or class errno.
+ */
 static int device_attach(struct xhci_controller *controller,uint8_t root_port,uint8_t speed_id,
                           struct xhci_device *parent,uint8_t parent_port,
                           enum xhci_port_rejection *rejection)
@@ -222,6 +230,7 @@ static int device_attach(struct xhci_controller *controller,uint8_t root_port,ui
         }
     }
     unsigned bound=0;
+    int bind_error=0;
     if(!rc)for(unsigned i=0;i<config->count;++i) {
         const struct usb_config_interface *interface=&config->interfaces[i];
         int kind=xhci_classify_interface(interface),result=0;
@@ -237,11 +246,24 @@ static int device_attach(struct xhci_controller *controller,uint8_t root_port,ui
         else if(kind==4)result=xhci_hub_start(device);
         else continue;
         if(!result)++bound;
-        else console_warn("[usb] xHCI class unavailable slot=%u interface=%u error=%d\n",slot,interface->number,result);
-        if(controller->stop.failed)break;
+        else {
+            if(!bind_error)bind_error=result;
+            console_warn("[usb] xHCI class unavailable slot=%u interface=%u error=%d pci=%02x:%02x.%u vid=%04x pid=%04x class=%02x\n",
+                         slot,interface->number,result,controller->pci.bus,controller->pci.slot,
+                         controller->pci.function,device->usb.vendor,device->usb.product,interface->class_code);
+        }
+        if(__atomic_load_n(&controller->stop.failed,__ATOMIC_ACQUIRE) ||
+           __atomic_load_n(&device->usb.disconnected,__ATOMIC_ACQUIRE))break;
     }
     kernel_free(config);
-    if(rc || !bound || controller->stop.failed){if(!rc)rc=-EOPNOTSUPP;goto fail;}
+    bool failed=__atomic_load_n(&controller->stop.failed,__ATOMIC_ACQUIRE);
+    bool disconnected=__atomic_load_n(&device->usb.disconnected,__ATOMIC_ACQUIRE);
+    if(!rc && (!bound || failed || disconnected)) {
+        if(bind_error)rc=bind_error;
+        else if(failed)rc=-EIO;
+        else rc=disconnected ? -ENODEV : -EOPNOTSUPP;
+    }
+    if(rc)goto fail;
     static const char *const speed_names[]={"FULL","LOW","HIGH","SUPER","SUPER_PLUS"};
     const struct xhci_protocol *protocol=&controller->protocol[root_port];
     uint32_t raw_psi=0;

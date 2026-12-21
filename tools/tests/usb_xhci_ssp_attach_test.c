@@ -12,6 +12,7 @@
  * and the final storage transport replaced by controlled host boundaries. */
 static uint8_t expected_id;
 static unsigned allocations, bound;
+static int storage_error;
 static uint64_t next_dma=0x100000;
 static char last_log[512];
 
@@ -80,7 +81,7 @@ int xhci_command(struct xhci_controller *c,struct xhci_trb trb,uint8_t *slot)
     } else if(type==12) {
         assert((input[65]>>16)==1024 && ((input[65]>>8)&15u)==3);
         assert((input[81]>>16)==1024);
-    } else assert(0);
+    } else assert(type==10);
     return 0;
 }
 int usb_storage_probe(struct usb_device *device,uint8_t interface,
@@ -89,12 +90,16 @@ int usb_storage_probe(struct usb_device *device,uint8_t interface,
     assert(device->speed==USB_SPEED_SUPER_PLUS && device->ep0_max_packet==512 && interface==0);
     assert(in.address==0x81 && in.max_packet==1024 && in.max_burst==3);
     assert(out.address==2 && out.max_packet==1024 && !out.max_burst);
-    *result=NULL;++bound;return 0;
+    *result=NULL;++bound;return storage_error;
 }
 int usb_storage_disconnect(struct usb_storage *storage){(void)storage;return 0;}
 void usb_storage_release(struct usb_storage *storage){(void)storage;}
 
-static void attach_and_check(bool explicit_psi)
+/** @brief Verify the root attach result and cleanup after a class probe.
+ * @param explicit_psi Use a raw advertised PSI instead of the implied mapping.
+ * @param expected_error Injected storage probe error, or zero for success.
+ */
+static void attach_and_check(bool explicit_psi,int expected_error)
 {
     uint32_t regs[16]={0};uint64_t dcbaa[2]={0};
     struct xhci_controller c={.ports=1,.slots=1,.stride=64,.dcbaa={.cpu=dcbaa}};
@@ -102,9 +107,15 @@ static void attach_and_check(bool explicit_psi)
     regs[6]=(1u<<8)|1u|(explicit_psi ? 1u<<28 : 0);
     regs[8]=(20u<<16)|(1u<<14)|(1u<<8)|(3u<<4)|11u;
     expected_id=explicit_psi ? 11 : 7;
+    storage_error=expected_error;
     assert(!xhci_protocol_parse(regs,sizeof(regs),16,1,c.protocol));
     enum xhci_port_rejection rejection=XHCI_REJECT_NONE;
-    assert(!xhci_device_attach(&c,0,expected_id,&rejection) && rejection==XHCI_REJECT_NONE);
+    assert(xhci_device_attach(&c,0,expected_id,&rejection)==expected_error && rejection==XHCI_REJECT_NONE);
+    if(expected_error) {
+        assert(bound==1 && !c.devices && !dcbaa[1] && !allocations && !c.stop.failed);
+        bound=0;
+        return;
+    }
     assert(bound && c.devices && c.devices->usb.speed==USB_SPEED_SUPER_PLUS);
     assert(strstr(last_log,explicit_psi ? "psi=11 speed=SUPER_PLUS bps=20000000000" :
                                           "psi=7 speed=SUPER_PLUS bps=20000000000"));
@@ -115,6 +126,6 @@ static void attach_and_check(bool explicit_psi)
 
 int main(void)
 {
-    attach_and_check(true);attach_and_check(false);
+    attach_and_check(true,0);attach_and_check(false,0);attach_and_check(true,-EIO);
     puts("USB xHCI SuperSpeedPlus attach retains raw ID, 512-byte EP0, class and advertised PSI log");
 }
