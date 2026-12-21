@@ -32,6 +32,8 @@ enum attribute {
     A_FB_BPP,
     A_FB_STRIDE,
     A_FB_MODES,
+    A_FB_DEV,
+    A_FB_UEVENT,
     A_DRM_MODES,
     A_DRM_EDID,
     A_CONNECTED,
