@@ -555,6 +555,78 @@ static void ioapic_write(const struct ioapic_info *io, uint8_t reg, uint32_t val
     io->base[IOAPIC_WINDOW / 4u] = value;
 }
 
+static struct {
+    const struct ioapic_info *io;
+    uint32_t gsi, low, high, route;
+    uint8_t reg;
+} platform_irq;
+
+static const struct ioapic_info *ioapic_find_gsi(uint32_t gsi, uint8_t *reg)
+{
+    for (uint32_t i = 0; i < ioapic_count; ++i) {
+        const struct ioapic_info *io = &ioapics[i];
+        if (!io->base || gsi < io->gsi_base)
+            continue;
+        uint32_t pin = gsi - io->gsi_base;
+        uint32_t count = ((ioapic_read(io, 1u) >> 16) & 0xffu) + 1u;
+        if (pin < count && pin <= (UINT8_MAX - IOAPIC_REDTBL - 1u) / 2u) {
+            *reg = IOAPIC_REDTBL + 2u * pin;
+            return io;
+        }
+    }
+    return NULL;
+}
+
+static bool ioapic_legacy_gsi(uint32_t gsi)
+{
+    static const uint8_t legacy_irqs[] = {0, 1, 4, 12};
+    for (unsigned i = 0; i < sizeof(legacy_irqs); ++i) {
+        uint8_t irq = legacy_irqs[i];
+        if (gsi == (isa_irq_overrides[irq].present ? isa_irq_overrides[irq].gsi : irq))
+            return true;
+    }
+    return false;
+}
+
+bool ioapic_platform_claim(uint32_t gsi, bool level, bool active_low)
+{
+    uint8_t reg;
+    if (platform_irq.io || ioapic_legacy_gsi(gsi)) return false;
+    const struct ioapic_info *io = ioapic_find_gsi(gsi, &reg);
+    if (!io) return false;
+    uint32_t low = ioapic_read(io, reg);
+    if (!(low & IOAPIC_REDIR_MASKED)) return false;
+    platform_irq.io = io;
+    platform_irq.gsi = gsi;
+    platform_irq.low = low;
+    platform_irq.high = ioapic_read(io, reg + 1);
+    platform_irq.reg = reg;
+    platform_irq.route = PLATFORM_GSI_VECTOR |
+        (level ? IOAPIC_REDIR_LEVEL_TRIGGERED : 0) |
+        (active_low ? IOAPIC_REDIR_ACTIVE_LOW : 0);
+    ioapic_write(io, reg + 1, (apic_bsp_id() & 255u) << 24);
+    ioapic_platform_mask(true);
+    return true;
+}
+
+void ioapic_platform_mask(bool masked)
+{
+    if (platform_irq.io) {
+        ioapic_write(platform_irq.io, platform_irq.reg,
+                     platform_irq.route | (masked ? IOAPIC_REDIR_MASKED : 0));
+        (void)ioapic_read(platform_irq.io, platform_irq.reg);
+    }
+}
+
+void ioapic_platform_release(void)
+{
+    if (!platform_irq.io) return;
+    ioapic_platform_mask(true);
+    ioapic_write(platform_irq.io, platform_irq.reg + 1, platform_irq.high);
+    ioapic_write(platform_irq.io, platform_irq.reg, platform_irq.low);
+    platform_irq.io = NULL;
+}
+
 bool ioapic_route_irq(uint32_t irq, uint8_t vector, uint32_t destination)
 {
     uint32_t gsi = irq;
@@ -579,6 +651,7 @@ bool ioapic_route_irq(uint32_t irq, uint8_t vector, uint32_t destination)
             redirection_flags |= IOAPIC_REDIR_LEVEL_TRIGGERED;
         }
     }
+    if (platform_irq.io && platform_irq.gsi == gsi) return false;
     for (uint32_t i = 0; i < ioapic_count; ++i) {
         struct ioapic_info *io = &ioapics[i];
         uint32_t count = ((ioapic_read(io, 1u) >> 16) & 0xffu) + 1u;
@@ -614,27 +687,15 @@ bool ioapic_route_sci(uint32_t irq, bool enable)
         if (trigger == 1)
             flags &= ~IOAPIC_REDIR_LEVEL_TRIGGERED;
     }
-    static const uint8_t legacy_irqs[] = {0, 1, 4, 12};
-    for (unsigned i = 0; i < sizeof(legacy_irqs); ++i) {
-        uint8_t legacy = legacy_irqs[i];
-        if (gsi == (isa_irq_overrides[legacy].present ? isa_irq_overrides[legacy].gsi : legacy))
-            return false;
+    if (ioapic_legacy_gsi(gsi) || (platform_irq.io && platform_irq.gsi == gsi))
+        return false;
+    uint8_t reg;
+    const struct ioapic_info *io = ioapic_find_gsi(gsi, &reg);
+    if (!io) return false;
+    ioapic_write(io, reg, IOAPIC_REDIR_MASKED);
+    if (enable) {
+        ioapic_write(io, reg + 1u, (apic_bsp_id() & 255u) << 24);
+        ioapic_write(io, reg, ACPI_SCI_VECTOR | flags);
     }
-    for (uint32_t i = 0; i < ioapic_count; ++i) {
-        const struct ioapic_info *io = &ioapics[i];
-        if (gsi < io->gsi_base)
-            continue;
-        uint32_t pin = gsi - io->gsi_base;
-        uint32_t count = ((ioapic_read(io, 1u) >> 16) & 0xffu) + 1u;
-        if (pin >= count || pin > (UINT8_MAX - IOAPIC_REDTBL - 1u) / 2u)
-            continue;
-        uint8_t reg = IOAPIC_REDTBL + 2u * pin;
-        ioapic_write(io, reg, IOAPIC_REDIR_MASKED);
-        if (enable) {
-            ioapic_write(io, reg + 1u, (apic_bsp_id() & 255u) << 24);
-            ioapic_write(io, reg, ACPI_SCI_VECTOR | flags);
-        }
-        return true;
-    }
-    return false;
+    return true;
 }

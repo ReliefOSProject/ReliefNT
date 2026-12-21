@@ -136,6 +136,7 @@ void console_log(enum console_log_level level, const char *format, ...)
 }
 bool graphics_service_is_registered(void) { return test_drm_registered; }
 bool graphics_service_render_node_ready(void) { return test_drm_render_ready; }
+int input_evdev_present(uint32_t kind) { return kind != STORAGE_DEV_KIND_TOUCHPAD; }
 int audio_card_snapshot(uint32_t index, uint32_t *out_id,
                         struct audio_card_identity *identity)
 { (void)index; (void)out_id; (void)identity; return -2; }

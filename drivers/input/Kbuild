@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Objects are owned by this directory; child modules own their own lists.
 obj-y := mouse/
+obj-$(CONFIG_DELL_G3_I2C_TOUCHPAD) += touchpad/
 
 include $(srctree)/scripts/Makefile.module

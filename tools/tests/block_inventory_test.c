@@ -52,6 +52,7 @@ size_t storage_strlen(const char *s){return strlen(s);}
 int pty_lookup_path(const char *path,struct storage_node *out){(void)path;(void)out;return -2;}
 int pty_lookup_vt_path(const char *path,struct storage_node *out){(void)path;(void)out;return -2;}
 bool graphics_service_is_registered(void){return false;}
+int input_evdev_present(uint32_t kind){return kind!=STORAGE_DEV_KIND_TOUCHPAD;}
 bool graphics_service_render_node_ready(void){return false;}
 int sound_service_timer_node(const char *name,struct storage_node *out){(void)name;(void)out;return -2;}
 int sound_service_control_node(const char *name,struct storage_node *out){(void)name;(void)out;return -2;}
