@@ -79,6 +79,12 @@ int main(void)
     g_volumes[1]=(struct storage_volume){.ready=true,.kind=STORAGE_VOLUME_NVME};
     assert(!block_device_get(0x802,&g_volumes[1].device_ref));
     assert(storage_sync_all()==-110 && transport_calls==4);
+    const struct storage_filesystem_ops readonly_ops={.flags=STORAGE_FS_READONLY};
+    g_volumes[1].fs_ops=&readonly_ops;
+    assert(storage_sync_volume(1)==0 && transport_calls==4);
+    assert(!disconnect_block_device(&devices[1]));
+    assert(storage_sync_volume(0)==-ENODEV && storage_sync_volume(1)==0);
+    assert(transport_calls==4 && storage_io_async_context);
     for(unsigned i=0;i<2;++i){block_device_put(&g_volumes[i].device_ref);assert(!unregister_block_device(&devices[i]));}
-    puts("PASS real registered sync: actual ATA command, errors, all-volume attempts, separate references and async restoration");
+    puts("PASS real registered sync: ATA commands, error retention, and read-only removal without a transport flush");
 }

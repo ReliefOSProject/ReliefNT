@@ -63,13 +63,20 @@ static int write_cached_page(const struct storage_node *node, uint64_t offset,
     return rc;
 }
 
-/** @brief Wait for native journal and device caches in persistence order. */
+/** @brief Wait for native journal and, for write-capable filesystems, device caches.
+ * @param context Borrowed mounted volume protected by storage execution ownership.
+ * @return Zero or the first filesystem or transport synchronization error.
+ * Inherently read-only filesystems introduce no data to the device cache. They
+ * can finish teardown after the backing device is removed without a transport
+ * flush. A read-only attachment of a write-capable filesystem still flushes.
+ */
 static int sync_native_volume(void *context)
 {
     struct storage_volume *volume = context;
     /* Native writeback precedes the transport lock and physical cache flush. */
     const struct storage_filesystem_ops *ops=volume->fs_ops;
     int ret=ops && ops->sync ? ops->sync(volume) : 0;
+    if (ops && (ops->flags & STORAGE_FS_READONLY)) return ret;
     int transport_ret;
     if (volume->tmpfs && !volume->device_ref.device) transport_ret = storage_flush_volume(volume);
     else {
