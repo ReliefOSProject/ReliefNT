@@ -6,7 +6,9 @@
 #include <reliefnt/pci.h>
 #include <reliefnt/console.h>
 #include <reliefnt/lock.h>
+#include <reliefnt/memory_topology.h>
 #include <reliefnt/paging.h>
+#include <reliefnt/power.h>
 #include <linux/errno.h>
 
 #include "../port.h"
@@ -430,7 +432,8 @@ static bool pci_bar_contains(uint64_t phys, uint64_t bytes)
  * returning. Bus mastering is preserved during the decode-disabled probe.
  */
 static bool pci_size_mem_bar_locked(const struct pci_device *device, uint8_t bar,
-                                    uint64_t *address, uint64_t *length)
+                                    uint64_t *address, uint64_t *length,
+                                    bool allow_unassigned)
 {
     uint32_t identity = pci_raw_read32(device->bus, device->slot, device->function, 0x00);
     uint32_t header = pci_raw_read32(device->bus, device->slot, device->function, 0x0c);
@@ -464,7 +467,7 @@ static bool pci_size_mem_bar_locked(const struct pci_device *device, uint8_t bar
     uint32_t low = valid ? pci_raw_read32(device->bus, device->slot,
                                            device->function, (uint8_t)bar_offset)
                          : 0;
-    valid = valid && low != 0 && low != UINT32_MAX &&
+    valid = valid && (low != 0 || allow_unassigned) && low != UINT32_MAX &&
                  !(low & 1u);
     uint32_t type = (low >> 1) & 3u;
     bool wide = type == 2u;
@@ -476,7 +479,7 @@ static bool pci_size_mem_bar_locked(const struct pci_device *device, uint8_t bar
     if (wide && high == UINT32_MAX) valid = false;
 
     uint64_t size = 0;
-    if (valid && base) {
+    if (valid && (base || allow_unassigned)) {
         uint16_t command = (uint16_t)pci_raw_read32(
             device->bus, device->slot, device->function, 0x04);
         if (command == UINT16_MAX) return false;
@@ -541,7 +544,7 @@ bool pci_device_bar_contains(const struct pci_device *device, uint8_t bar,
 
     uint64_t flags, base, size;
     kernel_spin_lock_irqsave(&pci_config_lock, &flags);
-    bool valid = pci_size_mem_bar_locked(device, bar, &base, &size);
+    bool valid = pci_size_mem_bar_locked(device, bar, &base, &size, false);
     kernel_spin_unlock_irqrestore(&pci_config_lock, flags);
 
     if (!valid) return false;
@@ -691,13 +694,164 @@ void *pci_map_xhci_bar0(const struct pci_device *device, uint32_t *bytes)
     uint32_t class_reg = pci_raw_read32(device->bus, device->slot, device->function, 0x08);
     uint32_t header = pci_raw_read32(device->bus, device->slot, device->function, 0x0c);
     bool valid = (class_reg >> 8) == 0x0c0330u && !(header & 0x007f0000u) &&
-                 pci_size_mem_bar_locked(device, 0, &base, &size);
+                 pci_size_mem_bar_locked(device, 0, &base, &size, false);
     kernel_spin_unlock_irqrestore(&pci_config_lock, flags);
     if (!valid || size < 4096u) return NULL;
 
     const uint32_t max_bytes = 16u * 1024u * 1024u;
     *bytes = size < max_bytes ? (uint32_t)size : max_bytes;
     return pci_map_mmio_lease(base, *bytes);
+}
+
+/* A naturally aligned BAR cannot be larger than the lowest set address bit.
+ * Reserve that upper bound for live functions without probing their BARs. */
+static void pci_skip_range(uint64_t base, uint64_t end, uint64_t first,
+                            uint64_t last, uint64_t *next)
+{
+    if (first < end && last > base && first < last && last > *next)
+        *next = last;
+}
+
+static void pci_skip_bar(uint64_t base, uint64_t end, uint64_t bar, uint64_t *next)
+{
+    if (!bar) return;
+    uint64_t span = bar & (0u - bar);
+    pci_skip_range(base, end, bar, span > UINT64_MAX - bar ? UINT64_MAX : bar + span,
+                   next);
+}
+
+static uint64_t pci_root_next_free(uint64_t base, uint64_t size)
+{
+    uint64_t end = base + size, next = base;
+    const struct mm_topology *topology = mm_bootstrap_topology();
+    if (!topology) return UINT64_MAX;
+    for (size_t i = 0; i < topology->range_count && topology->ranges[i].start < end; ++i)
+        pci_skip_range(base, end, topology->ranges[i].start, topology->ranges[i].end, &next);
+    for (uint32_t i = 0; i < power_acpi_resource_count(); ++i) {
+        uint64_t start, length;
+        if (power_acpi_resource(i, &start, &length) && length <= UINT64_MAX - start)
+            pci_skip_range(base, end, start, start + length, &next);
+    }
+    struct reliefos_driver_pci_device d;
+    for (uint32_t index = 0; !pci_enumerate(index, &d); ++index) {
+        uint32_t header = (pci_config_read32(d.bus, d.slot, d.function, 0x0c) >> 16) & 0x7f;
+        if (header > 1) return UINT64_MAX; /* Includes CardBus forwarding windows. */
+        for (uint8_t bar = 0; bar < (header ? 2 : 6); ++bar) {
+            uint32_t low = pci_config_read32(d.bus, d.slot, d.function, 0x10 + 4 * bar);
+            if (low & 1u) continue;
+            uint64_t address = low & ~15u;
+            if ((low & 6u) == 4u && bar + 1 < (header ? 2 : 6)) {
+                ++bar;
+                uint32_t high = pci_config_read32(d.bus, d.slot, d.function, 0x10 + 4 * bar);
+                address |= (uint64_t)high << 32;
+            }
+            pci_skip_bar(base, end, address, &next);
+        }
+        uint32_t rom = pci_config_read32(d.bus, d.slot, d.function, header ? 0x38 : 0x30);
+        if (rom != UINT32_MAX) pci_skip_bar(base, end, rom & ~0x7ffu, &next);
+        if (header == 1) {
+            uint32_t range = pci_config_read32(d.bus, d.slot, d.function, 0x20);
+            uint64_t first = (range & 0xfff0u) << 16;
+            uint64_t last = (uint64_t)(range & 0xfff00000u) + 0x100000u;
+            pci_skip_range(base, end, first, last, &next);
+            range = pci_config_read32(d.bus, d.slot, d.function, 0x24);
+            first = (range & 0xfff0u) << 16;
+            last = range & 0xfff00000u;
+            if ((range & 0x000f000fu) == 0x00010001u) {
+                first |= (uint64_t)pci_config_read32(d.bus, d.slot, d.function, 0x28) << 32;
+                last |= (uint64_t)pci_config_read32(d.bus, d.slot, d.function, 0x2c) << 32;
+            }
+            last = last > UINT64_MAX - 0x100000u ? UINT64_MAX : last + 0x100000u;
+            pci_skip_range(base, end, first, last, &next);
+        }
+    }
+    return next;
+}
+
+static void pci_restore_root_bar_locked(const struct pci_device *device,
+                                        const struct pci_root_bar *claim)
+{
+    uint8_t bus = device->bus, slot = device->slot, fn = device->function;
+    if (claim->assigned) {
+        pci_raw_write16(bus, slot, fn, 4, claim->original_command & ~7u);
+        pci_raw_write32(bus, slot, fn, 0x10, claim->original_low);
+        if (claim->wide) pci_raw_write32(bus, slot, fn, 0x14, claim->original_high);
+    }
+    pci_raw_write16(bus, slot, fn, 4, claim->original_command);
+}
+
+bool pci_claim_root_bar0(const struct pci_device *device, uint64_t first, uint64_t end,
+                          struct pci_root_bar *claim)
+{
+    if (!device || !claim || first > end) return false;
+    uint8_t bus = device->bus, slot = device->slot, fn = device->function;
+    struct pci_root_bar bar = {0};
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&pci_config_lock, &flags);
+    uint32_t header = pci_raw_read32(bus, slot, fn, 0x0c);
+    bool ok = !(header & 0x007f0000u) &&
+        pci_size_mem_bar_locked(device, 0, &bar.base, &bar.length, true);
+    bar.original_command = pci_raw_read32(bus, slot, fn, 4);
+    bar.original_low = pci_raw_read32(bus, slot, fn, 0x10);
+    bar.wide = (bar.original_low & 6u) == 4u;
+    if (bar.wide) bar.original_high = pci_raw_read32(bus, slot, fn, 0x14);
+    kernel_spin_unlock_irqrestore(&pci_config_lock, flags);
+    if (!ok || bar.length < 4096 || bar.length > 16u * 1024u * 1024u)
+        return false;
+
+    if (!bar.base) {
+        if (!bar.wide && end > (1ull << 32)) end = 1ull << 32;
+        if (first < 0x100000) first = 0x100000;
+        for (unsigned i = 0; i < 256 && first < end && bar.length <= end - first; ++i) {
+            uint64_t alignment = bar.length - 1;
+            if (first > UINT64_MAX - alignment) break;
+            uint64_t candidate = (first + alignment) & ~alignment;
+            if (candidate >= end || bar.length > end - candidate) break;
+            uint64_t next = pci_root_next_free(candidate, bar.length);
+            if (next == candidate) {
+                bar.base = candidate;
+                bar.assigned = true;
+                break;
+            }
+            first = next;
+        }
+        if (!bar.base) return false;
+    }
+
+    bar.mmio = pci_map_mmio_lease(bar.base, bar.length);
+    if (!bar.mmio) return false;
+    kernel_spin_lock_irqsave(&pci_config_lock, &flags);
+    if (bar.assigned) {
+        pci_raw_write16(bus, slot, fn, 4, bar.original_command & ~7u);
+        uint32_t low = (uint32_t)bar.base | (bar.original_low & 15u);
+        uint32_t high = (uint32_t)(bar.base >> 32);
+        pci_raw_write32(bus, slot, fn, 0x10, low);
+        if (bar.wide) pci_raw_write32(bus, slot, fn, 0x14, high);
+        ok = pci_raw_read32(bus, slot, fn, 0x10) == low &&
+             (!bar.wide || pci_raw_read32(bus, slot, fn, 0x14) == high);
+    }
+    if (ok) {
+        /* Memory decoding only; the PIO driver owns no DMA or PCI INTx. */
+        uint16_t command = (bar.original_command & ~7u) | 0x402u;
+        pci_raw_write16(bus, slot, fn, 4, command);
+        ok = (pci_raw_read32(bus, slot, fn, 4) & 7u) == 2u;
+    }
+    if (!ok) pci_restore_root_bar_locked(device, &bar);
+    kernel_spin_unlock_irqrestore(&pci_config_lock, flags);
+    if (!ok) pci_unmap_mmio(bar.mmio, bar.length);
+    else *claim = bar;
+    return ok;
+}
+
+void pci_release_root_bar0(const struct pci_device *device, struct pci_root_bar *claim)
+{
+    if (!claim->mmio) return;
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&pci_config_lock, &flags);
+    pci_restore_root_bar_locked(device, claim);
+    kernel_spin_unlock_irqrestore(&pci_config_lock, flags);
+    pci_unmap_mmio(claim->mmio, claim->length);
+    *claim = (struct pci_root_bar){0};
 }
 
 /** @brief Use the documented Skylake GTTMMADR layout without sizing a live BAR.

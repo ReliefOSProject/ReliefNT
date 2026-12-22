@@ -54,6 +54,7 @@ inotify_core tools/test_inotify_core.py
 inotify_proc tools/test_inotify_proc.py
 inotify_vfs tools/test_inotify_vfs.py
 input_routing tools/test_input_routing.py
+i2c_touchpad tools/test_i2c_touchpad.py
 kernel_memory tools/test_kernel_memory.py
 kthread tools/test_kthread.py
 linux_abi_contract tools/test_linux_abi_contract.py

@@ -4,6 +4,7 @@
  */
 #include <reliefnt/bugcheck.h>
 #include <reliefnt/acpi_platform.h>
+#include <reliefnt/apic.h>
 #include <reliefnt/arch.h>
 #include <reliefnt/console.h>
 #include <reliefnt/proc_stats.h>
@@ -106,6 +107,7 @@ extern void irq15_stub(void);
 extern void irq32_stub(void);
 extern void irq_membarrier_stub(void);
 extern void irq_acpi_sci_stub(void);
+extern void irq_platform_gsi_stub(void);
 extern void irq_reschedule_stub(void);
 /** @brief MSI vector stub; IRQ entry, no arguments/ownership. */
 extern void irq_msi_50_stub(void);
@@ -248,6 +250,7 @@ void idt_init(void)
      * code of (0xff << 3) | 2. */
     idt_set(0x41, irq_membarrier_stub, 0);
     idt_set(ACPI_SCI_VECTOR, irq_acpi_sci_stub, 0);
+    idt_set(PLATFORM_GSI_VECTOR, irq_platform_gsi_stub, 0);
     idt_set(SMP_RESCHEDULE_VECTOR, irq_reschedule_stub, 0);
     idt_set(0x50, irq_msi_50_stub, 0);
     idt_set(0x51, irq_msi_51_stub, 0);

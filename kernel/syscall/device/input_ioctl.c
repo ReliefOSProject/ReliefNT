@@ -217,8 +217,7 @@ int task_evdev_ioctl(struct task_file *file, uint64_t request, uint64_t user_arg
     }
     if (nr >= 0x40 && nr <= 0x40 + ABS_MAX && _IOC_DIR(request) == _IOC_READ) {
         struct input_absinfo info;
-        if (device_kind != STORAGE_DEV_KIND_MOUSE_ABSOLUTE) return -RELIEFOS_EINVAL;
-        int rc = input_evdev_absinfo(nr - 0x40, &info);
+        int rc = input_evdev_device_absinfo(device_kind, nr - 0x40, &info);
         if (rc) return rc;
         uint32_t count = size < sizeof(info) ? size : sizeof(info);
         rc = input_ioctl_prepare(user_arg, count, true);
@@ -227,7 +226,34 @@ int task_evdev_ioctl(struct task_file *file, uint64_t request, uint64_t user_arg
         if (count) __builtin_memcpy((void *)(uintptr_t)user_arg, &info, count);
         return 0;
     }
-    bool writes = nr == 0x06 || nr == 0x07 || nr == 0x08 || nr == 0x09 || nr == 0x0a ||
+    if (nr == 0x09 && _IOC_DIR(request) == _IOC_READ) {
+        uint64_t properties = input_evdev_properties(device_kind);
+        uint32_t count = size < sizeof(properties) ? size : sizeof(properties);
+        int rc = input_ioctl_prepare(user_arg, count, true);
+        if (rc) return rc;
+        if (count && !user_range_writable(user_arg, count)) return -RELIEFOS_EFAULT;
+        if (count) __builtin_memcpy((void *)(uintptr_t)user_arg, &properties, count);
+        return (int)count;
+    }
+    if (nr == 0x0a && _IOC_DIR(request) == _IOC_READ) {
+        int32_t values[INPUT_TOUCHPAD_SLOTS];
+        uint32_t axis;
+        if (size < sizeof(axis)) return -RELIEFOS_EINVAL;
+        int rc = input_ioctl_prepare(user_arg, sizeof(axis), false);
+        if (rc) return rc;
+        if (!user_range_ok(user_arg, sizeof(axis))) return -RELIEFOS_EFAULT;
+        __builtin_memcpy(&axis, (const void *)(uintptr_t)user_arg, sizeof(axis));
+        rc = input_evdev_mt_slots(device_kind, axis, values,
+                                  (size - sizeof(axis)) / sizeof(values[0]));
+        if (rc <= 0) return rc;
+        uint32_t bytes = (uint32_t)rc * sizeof(values[0]);
+        rc = input_ioctl_prepare(user_arg + sizeof(axis), bytes, true);
+        if (rc) return rc;
+        if (!user_range_writable(user_arg + sizeof(axis), bytes)) return -RELIEFOS_EFAULT;
+        __builtin_memcpy((void *)(uintptr_t)(user_arg + sizeof(axis)), values, bytes);
+        return 0;
+    }
+    bool writes = nr == 0x06 || nr == 0x07 || nr == 0x08 ||
                   (nr >= 0x20 && nr <= 0x20 + EV_MAX);
     if (size && writes) {
         int rc = input_ioctl_prepare(user_arg, size, true);
@@ -249,13 +275,6 @@ int task_evdev_ioctl(struct task_file *file, uint64_t request, uint64_t user_arg
         }
         evdev_copy_text((char *)(uintptr_t)user_arg, size, value);
         return 0;
-    }
-    if (_IOC_NR(request) == 0x09 || _IOC_NR(request) == 0x0a) {
-        /* EVIOCGPROP and EVIOCGMTSLOTS: no input properties and no
-         * multitouch slots are advertised on these devices. */
-        for (uint32_t i = 0; i < size; ++i)
-            ((uint8_t *)(uintptr_t)user_arg)[i] = 0;
-        return (int)size;
     }
     if (_IOC_NR(request) >= 0x20 && _IOC_NR(request) <= 0x20 + EV_MAX) {
         uint32_t event_type = _IOC_NR(request) - 0x20U;

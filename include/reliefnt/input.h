@@ -178,6 +178,33 @@ struct input_evdev_identity {
     const char *phys;
 };
 
+#define INPUT_TOUCHPAD_SLOTS 16u
+
+struct input_touchpad_info {
+    struct input_id id;
+    char name[48];
+    char phys[48];
+    struct input_absinfo x, y;
+    uint8_t slots;
+    uint8_t buttons; /* Bits 0..2 correspond to BTN_LEFT..BTN_MIDDLE. */
+    bool buttonpad;
+    bool confidence;
+};
+
+struct input_touchpad_contact {
+    uint32_t id;
+    int32_t x, y;
+    bool palm;
+};
+
+/** @brief Publish the boot-time touchpad identity and its immutable capabilities. */
+int input_touchpad_register(const struct input_touchpad_info *info);
+/** @brief Notify udev of an evdev endpoint whose sysfs and devfs entries are live. */
+void sysfs_input_add_event(uint32_t device_kind);
+/** @brief Publish a complete contact snapshot and button state as one evdev frame. */
+void input_touchpad_report(const struct input_touchpad_contact *contacts, uint32_t count,
+                           uint8_t buttons);
+
 /**
  * @brief Look up the immutable identity of a normalized input endpoint.
  * @param device_kind Device kind used by devfs.
@@ -191,6 +218,12 @@ void input_evdev_capabilities(uint32_t device_kind, uint32_t event_type,
                               void *buffer, uint32_t length);
 /** @brief Return the current VMware coordinate and fixed protocol axis bounds. */
 int input_evdev_absinfo(uint32_t axis, struct input_absinfo *info);
+/** @brief Obtain an advertised absolute axis and its current value. */
+int input_evdev_device_absinfo(uint32_t kind, uint32_t axis, struct input_absinfo *info);
+/** @brief Obtain the touchpad's Linux INPUT_PROP_* bitmap. */
+uint32_t input_evdev_properties(uint32_t kind);
+/** @brief Snapshot an advertised MT axis for all requested slots. */
+int input_evdev_mt_slots(uint32_t kind, uint32_t axis, int32_t *values, uint32_t count);
 /**
  * @brief Return non-zero when the event device is currently present.
  */

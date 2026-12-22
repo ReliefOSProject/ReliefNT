@@ -58,4 +58,16 @@ void apic_send_ipi(uint32_t destination, uint8_t vector);
 bool apic_send_nmi(uint32_t destination);
 bool ioapic_route_irq(uint32_t irq, uint8_t vector, uint32_t destination);
 
+#define PLATFORM_GSI_VECTOR 0x4a
+/* One BSP-routed platform interrupt. Install leaves the line masked.
+ * The handler masks the line until its worker has serviced the device. */
+bool irq_platform_install(uint32_t gsi, bool level, bool active_low,
+                          void (*handler)(void *), void *context);
+void irq_platform_enable(bool enable);
+void irq_platform_remove(void);
+/* Internal IOAPIC helpers, with local interrupts disabled on the BSP. */
+bool ioapic_platform_claim(uint32_t gsi, bool level, bool active_low);
+void ioapic_platform_mask(bool masked);
+void ioapic_platform_release(void);
+
 #endif

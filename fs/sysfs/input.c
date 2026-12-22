@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "internal.h"
 #include <reliefnt/input.h>
+#include <reliefnt/netlink.h>
 
 #define INPUT_CLASS "/sys/class/input"
 #define INPUT_DEVICES "/sys/devices/virtual/input"
@@ -149,6 +150,7 @@ int sysfs_input_walk(sys_visit visit, void *context)
 {
     static const uint32_t kinds[] = {
         STORAGE_DEV_KIND_KEYBOARD, STORAGE_DEV_KIND_MOUSE, STORAGE_DEV_KIND_MOUSE_ABSOLUTE,
+        STORAGE_DEV_KIND_TOUCHPAD,
     };
     const struct sys_node class = {.path = INPUT_CLASS, .attr = A_DIR};
     const struct sys_node devices = {.path = INPUT_DEVICES, .attr = A_DIR};
@@ -248,7 +250,9 @@ static void input_uevent(struct text_stream *stream, uint32_t kind,
     text_string(stream, identity->name);
     text_string(stream, "\"\nPHYS=\"");
     text_string(stream, identity->phys);
-    text_string(stream, "\"\nPROP=0\n");
+    text_string(stream, "\"\nPROP=");
+    input_hex(stream, input_evdev_properties(kind), 1, false);
+    text_string(stream, "\n");
     uint32_t events;
     input_evdev_capabilities(kind, EV_SYN, &events, sizeof(events));
     for (unsigned int i = 0; i < sizeof(input_capabilities) / sizeof(input_capabilities[0]); ++i) {
@@ -271,7 +275,7 @@ void sysfs_input_value(const struct sys_node *node, struct text_stream *stream)
     case INPUT_NAME: text_string(stream, identity->name); break;
     case INPUT_PHYS: text_string(stream, identity->phys); break;
     case INPUT_UNIQ: break;
-    case INPUT_PROPERTIES: text_string(stream, "0"); break;
+    case INPUT_PROPERTIES: input_hex(stream, input_evdev_properties(node->index), 1, false); break;
     case INPUT_MODALIAS: input_modalias(stream, node->index, &identity->id); break;
     case INPUT_UEVENT: input_uevent(stream, node->index, identity); break;
     case INPUT_BUS: input_hex(stream, identity->id.bustype, 4, false); break;
@@ -296,4 +300,19 @@ void sysfs_input_value(const struct sys_node *node, struct text_stream *stream)
         break;
     }
     text_string(stream, "\n");
+}
+
+/** @copydoc sysfs_input_add_event */
+void sysfs_input_add_event(uint32_t kind)
+{
+    char base[RELIEFOS_FS_PATH_LEN], path[RELIEFOS_FS_PATH_LEN], properties[80];
+    const unsigned index = storage_evdev_index(kind);
+    input_path(base, "/devices/virtual/input/input", index, "/event");
+    input_path(path, base, index, "");
+    struct text_stream stream = {.buffer = properties, .capacity = sizeof(properties)};
+    const struct sys_node node = {.index = kind, .value = EVENT_UEVENT};
+    sysfs_input_value(&node, &stream);
+    for (size_t i = 0; i < stream.written; ++i)
+        if (properties[i] == '\n') properties[i] = 0;
+    netlink_uevent_device("add", path, "input", properties, stream.written);
 }

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <reliefnt/acpi_platform.h>
 #include <reliefnt/console.h>
+#include <reliefnt/i2c_touchpad.h>
 #include <reliefnt/kthread.h>
 #include <reliefnt/lock.h>
 #include <reliefnt/power_supply.h>
@@ -319,6 +320,9 @@ static int power_worker(void *context)
         console_warn("[acpi] unable to enable firmware GPEs: %s\n", uacpi_status_to_string(error));
     refresh();
     console_info("[acpi] AC adapter and battery nodes=%u\n", count);
+#ifdef CONFIG_DELL_G3_I2C_TOUCHPAD
+    i2c_touchpad_probe();
+#endif
     uint64_t next_refresh = time_ticks() + SUPPLY_POLL_INTERVAL;
     while (!kthread_should_stop()) {
         acpi_ec_service();
@@ -336,6 +340,9 @@ static int power_worker(void *context)
         if (kthread_sleep_until(next))
             break;
     }
+#ifdef CONFIG_DELL_G3_I2C_TOUCHPAD
+    i2c_touchpad_stop();
+#endif
     uacpi_state_reset();
     return 0;
 }

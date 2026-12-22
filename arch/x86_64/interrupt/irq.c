@@ -42,6 +42,41 @@ static bool irq_uses_local_apic;
 static bool irq_uses_ioapic;
 static void (*acpi_sci_handler)(void *);
 static void *acpi_sci_context;
+static void (*platform_handler)(void *);
+static void *platform_context;
+
+bool irq_platform_install(uint32_t gsi, bool level, bool active_low,
+                          void (*handler)(void *), void *context)
+{
+    if (!irq_uses_ioapic || smp_current_cpu() != 0 || !handler)
+        return false;
+    uint64_t flags = kernel_irq_save();
+    bool installed = !platform_handler && ioapic_platform_claim(gsi, level, active_low);
+    if (installed) {
+        platform_context = context;
+        platform_handler = handler;
+    }
+    kernel_irq_restore(flags);
+    return installed;
+}
+
+void irq_platform_enable(bool enable)
+{
+    if (smp_current_cpu() != 0) return;
+    uint64_t flags = kernel_irq_save();
+    ioapic_platform_mask(!enable);
+    kernel_irq_restore(flags);
+}
+
+void irq_platform_remove(void)
+{
+    if (smp_current_cpu() != 0) return;
+    uint64_t flags = kernel_irq_save();
+    ioapic_platform_release();
+    platform_handler = NULL;
+    platform_context = NULL;
+    kernel_irq_restore(flags);
+}
 
 bool irq_acpi_uses_ioapic(void)
 {
@@ -232,6 +267,13 @@ struct task *irq_dispatch(struct trap_frame *frame)
     if (vector == ACPI_SCI_VECTOR) {
         if (acpi_sci_handler)
             acpi_sci_handler(acpi_sci_context);
+        apic_eoi();
+        return NULL;
+    }
+    if (vector == PLATFORM_GSI_VECTOR) {
+        ioapic_platform_mask(true);
+        if (platform_handler)
+            platform_handler(platform_context);
         apic_eoi();
         return NULL;
     }
