@@ -143,9 +143,13 @@ static int scan_auxiliary(struct iwl9000_scan *scan)
     };
     uint32_t status = 0, length = 0;
     uint32_t size = scan->station_version == 10 ? sizeof(station) : sizeof(struct iwm_add_sta_cmd_v7);
-    rc = iwl9000_transport_command(scan->transport, IWM_ADD_STA, 0, 0, &station, size,
+    iwl9000_trace_station_request(scan->transport, IWM_ADD_STA, IWM_LONG_GROUP,
+                                  scan->station_version, queue, &station);
+    rc = iwl9000_transport_command(scan->transport, IWM_ADD_STA, IWM_LONG_GROUP,
+                                     scan->station_version, &station, size,
                                      &status, sizeof(status), &length);
     if (rc) return rc;
+    iwl9000_trace_station_status(scan->transport, status);
     if (length != sizeof(status)) return -EBADMSG;
     return (status & IWM_ADD_STA_STATUS_MASK) == IWM_ADD_STA_SUCCESS ? 0 : -EIO;
 }

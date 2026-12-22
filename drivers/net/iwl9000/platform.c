@@ -95,6 +95,17 @@ void iwl9000_platform_diagnose(const struct iwl9000_device *device, int error)
             "[iwl9000] last-rx cmd=%02x group=%02x queue=%u index=%u bytes=%u\n",
             transport->last_rx.opcode, transport->last_rx.group,
             transport->last_rx.queue, transport->last_rx.index, transport->last_rx.size);
+    if (transport->station_trace.valid)
+        api->console_log(CONSOLE_LOG_WARN,
+            "[iwl9000] station-cmd opcode=%02x group=%02x version=%u station-version=%u queue=%u "
+            "sta-id=%u type=%u mac-id-color=%08x tfd-queue-msk=%08x raw-status=%08x "
+            "status-mask=%08x expected=%08x\n",
+            transport->station_trace.opcode, transport->station_trace.group,
+            transport->station_trace.version, transport->station_trace.station_version,
+            transport->station_trace.queue, transport->station_trace.sta_id,
+            transport->station_trace.station_type, transport->station_trace.mac_id_n_color,
+            transport->station_trace.tfd_queue_msk, transport->station_trace.raw_status,
+            transport->station_trace.status_mask, transport->station_trace.expected_status);
 }
 
 /** @brief Read one aligned UC register from the retained device mapping.

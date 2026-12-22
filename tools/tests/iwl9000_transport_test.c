@@ -1584,12 +1584,13 @@ static void scan_reply(struct fixture *f)
         if (scan_reply_variant == 2) f->reply_size = 3;
         if (scan_reply_variant == 3) f->reply_size = 5;
         if (scan_reply_variant == 4) f->reply_size = 0;
-    } else if (f->request[0] == IWM_ADD_STA && !f->request[1]) {
+    } else if (f->request[0] == IWM_ADD_STA && f->request[1] == IWM_LONG_GROUP) {
         unsigned size = scan->station_version == 10 ? sizeof(struct iwm_add_sta_cmd) :
                                                      sizeof(struct iwm_add_sta_cmd_v7);
-        assert(f->request_size == 4 + size);
+        assert(f->request[7] == scan->station_version);
+        assert(f->request_size == 8 + size);
         struct iwm_add_sta_cmd station = {0};
-        memcpy(&station, f->request + 4, size);
+        memcpy(&station, f->request + 8, size);
         assert(station.sta_id == IWL9000_AUX_STA_ID && station.tid_disable_tx == UINT16_MAX);
         assert(station.mac_id_n_color == IWM_FW_CMD_ID_AND_COLOR(IWM_MAC_INDEX_AUX, 0));
         assert(station.station_type == (scan->station_version == 10 ? IWM_STA_AUX_ACTIVITY : 0));
@@ -2069,6 +2070,16 @@ static void test_scans(struct iwl9000_firmware base)
                 if ((variant > 0 && variant < 4) || variant == 5 || variant == 6) {
                     assert(rc == (variant == 5 ? -EIO : -EBADMSG));
                     assert(!scanner.configured);
+                    if (variant == 5 || variant == 6) {
+                        assert(fixture.transport.station_trace.valid);
+                        assert(fixture.transport.station_trace.opcode == IWM_ADD_STA);
+                        assert(fixture.transport.station_trace.group == IWM_LONG_GROUP);
+                        assert(fixture.transport.station_trace.version == scanner.station_version);
+                        assert(fixture.transport.station_trace.station_version == scanner.station_version);
+                        assert(fixture.transport.station_trace.sta_id == IWL9000_AUX_STA_ID);
+                        assert(fixture.transport.station_trace.raw_status ==
+                               (variant == 5 ? 2u : IWM_ADD_STA_SUCCESS));
+                    }
                 } else {
                     assert(!rc && scanner.configured && !scanner.active);
                     struct net_wlan_target target = {0};
@@ -2285,9 +2296,17 @@ static void context_reply(struct fixture *f)
     f->reply_size = 0;
     f->reply_variant = f->commands == context_failure ? 1 : 0;
     if (f->reply_variant) return;
-    assert(!f->request[1]);
-    const uint8_t *data = f->request + 4;
-    uint32_t size = f->request_size - 4;
+    bool wide_station = f->request[0] == IWM_ADD_STA;
+    if (wide_station) {
+        assert(f->request[1] == IWM_LONG_GROUP);
+        assert(f->request[7] == context->station_version);
+    } else {
+        assert(!f->request[1]);
+    }
+    uint32_t header_size = wide_station ? sizeof(struct iwm_cmd_header_wide) :
+                                         sizeof(struct iwm_cmd_header);
+    const uint8_t *data = f->request + header_size;
+    uint32_t size = f->request_size - header_size;
     switch (f->request[0]) {
     case IWM_SCD_QUEUE_CFG: {
         struct iwm_scd_txq_cfg_cmd command;
@@ -2504,6 +2523,15 @@ static void test_context(struct iwl9000_firmware base)
                            context_variant > 0 && context_variant < 9 ? -EBADMSG :
                            context_variant == 13 ? -ETIMEDOUT : 0;
             assert(rc == expected);
+            if (fixture.transport.station_trace.valid) {
+                assert(fixture.transport.station_trace.opcode == IWM_ADD_STA);
+                assert(fixture.transport.station_trace.group == IWM_LONG_GROUP);
+                assert(fixture.transport.station_trace.version == station_context.station_version);
+                assert(fixture.transport.station_trace.station_version == station_context.station_version);
+                assert(fixture.transport.station_trace.sta_id == IWL9000_AP_STA_ID);
+                assert(fixture.transport.station_trace.status_mask == IWM_ADD_STA_STATUS_MASK);
+                assert(fixture.transport.station_trace.expected_status == IWM_ADD_STA_SUCCESS);
+            }
             if (!variant) total_commands = fixture.commands;
             if (!rc) {
                 assert(!station_context.phy_active && !station_context.mac_active && !station_context.bound &&
@@ -2644,12 +2672,13 @@ static bool key_mfp;
 static void key_reply(struct fixture *f)
 {
     const struct net_wlan_key_request *request = expected_key;
-    assert(request && f->request[0] == IWM_ADD_STA_KEY && !f->request[1]);
+    assert(request && f->request[0] == IWM_ADD_STA_KEY && f->request[1] == IWM_LONG_GROUP);
+    assert(f->request[7] == key_version);
     assert(!held_locks);
-    assert(f->request_size == 4 + (key_version == 1 ? sizeof(struct iwm_add_sta_key_cmd_v1) :
+    assert(f->request_size == 8 + (key_version == 1 ? sizeof(struct iwm_add_sta_key_cmd_v1) :
                                                                        sizeof(struct iwm_add_sta_key_cmd)));
     struct iwm_add_sta_key_cmd command = {0};
-    memcpy(&command, f->request + 4, f->request_size - 4);
+    memcpy(&command, f->request + 8, f->request_size - 8);
     assert(command.common.sta_id == IWL9000_AP_STA_ID);
     assert(command.common.key_offset == (request->pairwise ? 0 : request->index + 1));
     uint16_t flags = IWM_STA_KEY_FLG_WEP_KEY_MAP |
@@ -3348,16 +3377,19 @@ static void test_sae_frames(void)
  */
 static void station_reply(struct fixture *f)
 {
-    if (f->request[0] == IWM_ADD_STA_KEY && !f->request[1]) {
+    if (f->request[0] == IWM_ADD_STA_KEY && f->request[1] == IWM_LONG_GROUP) {
         key_reply(f);
         return;
     }
-    bool auxiliary = f->request[0] == IWM_ADD_STA && !f->request[1] &&
-                     f->request[4 + offsetof(struct iwm_add_sta_cmd, sta_id)] == IWL9000_AUX_STA_ID;
+    bool auxiliary = f->request[0] == IWM_ADD_STA && f->request[1] == IWM_LONG_GROUP &&
+                     f->request[8 + offsetof(struct iwm_add_sta_cmd, sta_id)] == IWL9000_AUX_STA_ID;
     bool aux_queue = f->request[0] == IWM_SCD_QUEUE_CFG && !f->request[1] &&
                      f->request[5] == IWL9000_AUX_STA_ID;
     if (auxiliary || aux_queue || f->request[1] == IWM_LONG_GROUP ||
-        f->request[0] == IWM_MCC_UPDATE_CMD) scan_reply(f);
+        f->request[0] == IWM_MCC_UPDATE_CMD) {
+        if (f->request[0] == IWM_ADD_STA && !auxiliary) context_reply(f);
+        else scan_reply(f);
+    }
     else context_reply(f);
 }
 

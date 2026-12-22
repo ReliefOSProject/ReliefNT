@@ -16,6 +16,43 @@ static inline void iwl9000_trace(struct iwl9000_transport *t, const char *stage,
     if (t->ops->trace) t->ops->trace(t->context, stage, result);
 }
 
+/** @brief Retain one ADD_STA request for failure diagnostics.
+ * @param t Exclusive transport retaining the diagnostic record.
+ * @param opcode ADD_STA opcode. @param group Command group.
+ * @param version Wide command version. @param queue Firmware TX queue.
+ * @param command Borrowed checked station payload.
+ * The payload is copied field by field and contains no pointers or credentials.
+ */
+static inline void iwl9000_trace_station_request(struct iwl9000_transport *t,
+                                                  uint8_t opcode, uint8_t group,
+                                                  uint8_t version, uint8_t queue,
+                                                  const struct iwm_add_sta_cmd *command)
+{
+    t->station_trace.opcode = opcode;
+    t->station_trace.group = group;
+    t->station_trace.version = version;
+    t->station_trace.station_version = version;
+    t->station_trace.queue = queue;
+    t->station_trace.sta_id = command->sta_id;
+    t->station_trace.station_type = command->station_type;
+    t->station_trace.mac_id_n_color = command->mac_id_n_color;
+    t->station_trace.tfd_queue_msk = command->tfd_queue_msk;
+    t->station_trace.raw_status = UINT32_MAX;
+    t->station_trace.status_mask = IWM_ADD_STA_STATUS_MASK;
+    t->station_trace.expected_status = IWM_ADD_STA_SUCCESS;
+    t->station_trace.valid = true;
+}
+
+/** @brief Retain the raw ADD_STA firmware status after a checked reply.
+ * @param t Exclusive transport with a previously retained station request.
+ * @param status Firmware's unmodified 32-bit ADD_STA status word.
+ */
+static inline void iwl9000_trace_station_status(struct iwl9000_transport *t,
+                                                 uint32_t status)
+{
+    if (t->station_trace.valid) t->station_trace.raw_status = status;
+}
+
 /** @brief Read one ordered CSR or HBUS word.
  * @param t Retained mapped transport. @param reg Aligned MMIO byte offset.
  * @return Raw little-endian register value.

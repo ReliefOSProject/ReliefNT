@@ -146,6 +146,15 @@ struct iwl9000_transport {
         uint8_t opcode, group, queue, index;
         bool valid;
     } last_rx;
+    /* Last ADD_STA request and status, retained for production firmware
+     * diagnostics after a station or scan setup failure. */
+    struct {
+        uint32_t mac_id_n_color, tfd_queue_msk, raw_status;
+        uint32_t status_mask, expected_status;
+        uint8_t opcode, group, version, station_version, queue;
+        uint8_t sta_id, station_type;
+        bool valid;
+    } station_trace;
 };
 
 /** @brief Allocate an empty, unpublished transport with PCI mastering disabled.

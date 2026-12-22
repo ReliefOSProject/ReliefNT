@@ -58,7 +58,8 @@ static int key_command(struct iwl9000_context *context,
     }
     uint32_t response = 0, received = 0;
     uint32_t size = version == 1 ? sizeof(command.v1) : sizeof(command.v2);
-    int rc = iwl9000_transport_command(context->transport, IWM_ADD_STA_KEY, 0, 0,
+    int rc = iwl9000_transport_command(context->transport, IWM_ADD_STA_KEY, IWM_LONG_GROUP,
+        version,
         &command, size, &response, sizeof(response), &received);
     iwl9000_key_erase(&command, sizeof(command));
     if (rc == -EMSGSIZE || (!rc && received != sizeof(response)))

@@ -202,6 +202,7 @@ int iwl9000_transport_prepare(struct iwl9000_transport *t, bool aspm_l1)
     t->alive_received = false;
     __builtin_memset(&t->boot_trace, 0, sizeof(t->boot_trace));
     t->last_rx.valid = false;
+    t->station_trace.valid = false;
     t->commands_ready = false;
     t->enabled_queues = 0;
     __builtin_memset(t->tx_queue_station, 0, sizeof(t->tx_queue_station));

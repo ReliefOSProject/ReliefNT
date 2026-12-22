@@ -282,9 +282,13 @@ static int context_station(struct iwl9000_context *context, bool modify, bool dr
     }
     uint32_t status = 0, length = 0;
     uint32_t size = context->station_version == 10 ? sizeof(command) : sizeof(struct iwm_add_sta_cmd_v7);
-    int rc = iwl9000_transport_command(context->transport, IWM_ADD_STA, 0, 0, &command, size,
+    iwl9000_trace_station_request(context->transport, IWM_ADD_STA, IWM_LONG_GROUP,
+                                  context->station_version, context->queue, &command);
+    int rc = iwl9000_transport_command(context->transport, IWM_ADD_STA, IWM_LONG_GROUP,
+                                         context->station_version, &command, size,
                                          &status, sizeof(status), &length);
     if (rc) return rc;
+    iwl9000_trace_station_status(context->transport, status);
     if (length != sizeof(status)) return -EBADMSG;
     return (status & IWM_ADD_STA_STATUS_MASK) == IWM_ADD_STA_SUCCESS ? 0 : -EIO;
 }
