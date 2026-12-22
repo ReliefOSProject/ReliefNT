@@ -47,7 +47,8 @@ int iwl9000_platform_open(struct iwl9000_device *device);
 /** @brief Record retained initialization/recovery state before STOP clears it.
  * @param device Exclusively admitted device with a live console service.
  * @param error Negative initialization or service failure.
- * Logs only PCI identity, transport/command geometry, NVM fields and RX headers.
+ * Logs PCI identity, upload progress, saved timeout registers, transport and
+ * command geometry, NVM fields and RX headers.
  * Performs no MMIO, allocation or payload access, including after device removal.
  */
 void iwl9000_platform_diagnose(const struct iwl9000_device *device, int error);

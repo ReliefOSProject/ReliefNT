@@ -103,7 +103,9 @@ int iwl9000_paging_prepare(struct iwl9000_transport *t, const struct iwl9000_fir
  * @param t Prepared transport with all allocations. @return Zero or NIC-access errno.
  */
 int iwl9000_rings_program(struct iwl9000_transport *t);
-/** @brief Transfer parsed CPU sections with bounded service-channel waits.
+/** @brief Transfer parsed CPU sections with bounded service-channel waits,
+ * restoring normal addressing after reset and enabling RX before CPU release
+ * notifications. The caller arms the initial FH_TX-only interrupt mask.
  * @param t Loading exclusive transport. @param image Validated ordered image.
  * @return Zero or transfer/cancellation errno, retaining upload DMA on failure.
  */

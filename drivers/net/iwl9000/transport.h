@@ -125,6 +125,13 @@ struct iwl9000_transport {
     /* Exclusive worker scratch for calibration commands and NVM responses.
      * Notification consumers never use this storage or issue nested commands. */
     uint8_t control_scratch[IWL9000_COMMAND_MAX];
+    /* Worker-owned upload position for this image. CPU IDs start at one,
+     * section and byte offsets at zero. Only timeouts sample live CSRs. */
+    struct {
+        uint32_t cpu, section, offset, length, completed;
+        uint32_t csr, fh, gp, reset;
+        bool timeout;
+    } boot_trace;
     /* Retain section geometry, PHY fields and receive-header metadata for
      * initialization failure diagnostics before device storage is retired. */
     struct {
@@ -156,7 +163,7 @@ int iwl9000_transport_allocate(struct iwl9000_transport *transport,
  * @param aspm_l1 PCIe link's saved ASPM L1 enable bit.
  * @return Zero or a bounded hardware/cancellation errno. Failure retains all
  * leases for STOP/retry. Does not enable DMA or publish a network interface.
- * Starts a new receive-header diagnostic interval before hardware preparation.
+ * Resets upload and receive-header diagnostics before hardware preparation.
  */
 int iwl9000_transport_prepare(struct iwl9000_transport *transport, bool aspm_l1);
 
@@ -166,13 +173,16 @@ int iwl9000_transport_prepare(struct iwl9000_transport *transport, bool aspm_l1)
  * @param image INIT or runtime image selector.
  * @return Zero only after a valid successful API-46 ALIVE, otherwise negative
  * errno. Failure requires STOP before buffers, PCI or MMIO may be released.
+ * Upload and ALIVE waits report separate stages. A timeout retains the last
+ * chunk geometry and available CSR state for diagnosis before STOP.
  * ALIVE alone does not complete NVM, calibration, paging or station setup.
  */
 int iwl9000_transport_boot(struct iwl9000_transport *transport,
                            const struct iwl9000_firmware *firmware,
                            enum iwl9000_image_type image);
 
-/** @brief Capture and W1C-acknowledge causes before interrupt EOI.
+/** @brief Capture and W1C-acknowledge causes before interrupt EOI. Acknowledge
+ * only flow-handler groups represented in the sampled CSR interrupt causes.
  * @param transport Live mapped transport retained by the IRQ lease.
  * @return True when a cause or device removal was observed. IRQ/task safe,
  * allocation-free and callback-free. Leaves device interrupts masked for the

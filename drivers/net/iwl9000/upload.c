@@ -4,7 +4,8 @@
  */
 #include "transport_internal.h"
 
-/** @brief Transfer one bounded chunk through the service DMA channel.
+/** @brief Transfer one bounded chunk through the service DMA channel. Retire
+ * stale completions and rearm the interrupt before starting DMA under irq_lock.
  * @param t Exclusive loading transport retaining its coherent upload buffer.
  * @param address Destination device address, already checked for overflow.
  * @param bytes Borrowed immutable section bytes. @param size Nonzero chunk size.
@@ -25,6 +26,12 @@ static int upload_chunk(struct iwl9000_transport *t, uint32_t address,
     }
     uint64_t flags;
     kernel_spin_lock_irqsave(&t->irq_lock, &flags);
+    rc = iwl9000_transport_error(t);
+    if (rc) {
+        kernel_spin_unlock_irqrestore(&t->irq_lock, flags);
+        iwl9000_nic_release(t);
+        return rc;
+    }
     __atomic_fetch_and(&t->pending_interrupts, ~IWM_CSR_INT_BIT_FH_TX, __ATOMIC_ACQ_REL);
     iwl9000_write(t, IWM_CSR_INT, IWM_CSR_INT_BIT_FH_TX);
     iwl9000_write(t, IWM_CSR_FH_INT_STATUS, IWM_CSR_FH_INT_TX_MASK);
@@ -38,6 +45,7 @@ static int upload_chunk(struct iwl9000_transport *t, uint32_t address,
                     1u << IWM_FH_TCSR_CHNL_TX_BUF_STS_REG_POS_TB_NUM |
                     1u << IWM_FH_TCSR_CHNL_TX_BUF_STS_REG_POS_TB_IDX |
                     IWM_FH_TCSR_CHNL_TX_BUF_STS_REG_VAL_TFDB_VALID);
+    iwl9000_write(t, IWM_CSR_INT_MASK, t->interrupt_mask);
     iwl9000_write(t, IWM_FH_TCSR_CHNL_TX_CONFIG_REG(IWM_FH_SRVC_CHNL),
                     IWM_FH_TCSR_TX_CONFIG_REG_VAL_DMA_CHNL_ENABLE |
                     IWM_FH_TCSR_TX_CONFIG_REG_VAL_DMA_CREDIT_DISABLE |
@@ -73,7 +81,8 @@ static int upload_chunk(struct iwl9000_transport *t, uint32_t address,
     return rc;
 }
 
-/** @brief Split one section at DMA-size and extended-address-space boundaries.
+/** @brief Split one section at DMA-size and extended-address-space boundaries,
+ * retaining the attempted byte range and count of completed chunks.
  * @param t Exclusive loading transport. @param section Checked borrowed section.
  * @return Zero or transfer errno. Paging data and separator records never enter.
  */
@@ -91,8 +100,11 @@ static int upload_section(struct iwl9000_transport *t, const struct iwl9000_fw_s
         if (address >= IWM_FW_MEM_EXTENDED_START && address <= IWM_FW_MEM_EXTENDED_END &&
             length > IWM_FW_MEM_EXTENDED_END + 1u - address)
             length = IWM_FW_MEM_EXTENDED_END + 1u - address;
+        t->boot_trace.offset = offset;
+        t->boot_trace.length = length;
         int rc = upload_chunk(t, address, section->data + offset, length);
         if (rc) return rc;
+        ++t->boot_trace.completed;
         offset += length;
     }
     return 0;
@@ -103,6 +115,11 @@ int iwl9000_upload_image(struct iwl9000_transport *t, const struct iwl9000_fw_im
 {
     int rc = iwl9000_nic_acquire(t);
     if (rc) return rc;
+    /* A failed extended transfer retains its mapping until STOP proves idle.
+     * Restore normal addressing before releasing the next image from reset. */
+    uint32_t value = iwl9000_prph_read(t, IWM_LMPM_CHICK);
+    if (value & IWM_LMPM_CHICK_EXTENDED_ADDR_SPACE)
+        iwl9000_prph_write(t, IWM_LMPM_CHICK, value & ~IWM_LMPM_CHICK_EXTENDED_ADDR_SPACE);
     iwl9000_prph_write(t, IWM_RELEASE_CPU_RESET, IWM_RELEASE_CPU_RESET_BIT);
     iwl9000_nic_release(t);
     for (unsigned cpu = 0; cpu < 2; ++cpu) {
@@ -110,6 +127,9 @@ int iwl9000_upload_image(struct iwl9000_transport *t, const struct iwl9000_fw_im
         if (count > 16 || start > image->count || count > image->count - start) return -EBADMSG;
         uint32_t status = 0;
         for (uint32_t i = 0; i < count; ++i) {
+            t->boot_trace.cpu = cpu + 1;
+            t->boot_trace.section = start + i;
+            t->boot_trace.offset = t->boot_trace.length = 0;
             rc = upload_section(t, &image->sections[start + i]);
             if (rc) return rc;
             status = (status << 1) | 1u;
@@ -120,8 +140,18 @@ int iwl9000_upload_image(struct iwl9000_transport *t, const struct iwl9000_fw_im
         }
         rc = iwl9000_nic_acquire(t);
         if (rc) return rc;
-        iwl9000_write(t, IWM_FH_UCODE_LOAD_STATUS, cpu ? UINT32_MAX : 0xffffu);
+        /* Each CPU may signal immediately when its completion word lands. */
+        uint64_t flags;
+        kernel_spin_lock_irqsave(&t->irq_lock, &flags);
+        rc = iwl9000_transport_error(t);
+        if (!rc) {
+            t->interrupt_mask = IWM_CSR_INI_SET_MASK;
+            iwl9000_write(t, IWM_CSR_INT_MASK, t->interrupt_mask);
+            iwl9000_write(t, IWM_FH_UCODE_LOAD_STATUS, cpu ? UINT32_MAX : 0xffffu);
+        }
+        kernel_spin_unlock_irqrestore(&t->irq_lock, flags);
         iwl9000_nic_release(t);
+        if (rc) return rc;
     }
     return 0;
 }

@@ -200,6 +200,7 @@ int iwl9000_transport_prepare(struct iwl9000_transport *t, bool aspm_l1)
     __atomic_store_n(&t->pending_interrupts, 0, __ATOMIC_RELEASE);
     t->aspm_l1 = aspm_l1;
     t->alive_received = false;
+    __builtin_memset(&t->boot_trace, 0, sizeof(t->boot_trace));
     t->last_rx.valid = false;
     t->commands_ready = false;
     t->enabled_queues = 0;
@@ -249,6 +250,14 @@ int iwl9000_transport_prepare(struct iwl9000_transport *t, bool aspm_l1)
     return 0;
 }
 
+/** @brief Recognize missing PCI hardware before reading further registers.
+ * @param cause CSR_INT snapshot. @return True for unplug or invalid bus reads.
+ */
+static bool device_gone(uint32_t cause)
+{
+    return cause == UINT32_MAX || (cause & 0xfffffff0u) == 0xa5a5a5a0u;
+}
+
 /** @copydoc iwl9000_transport_interrupt */
 bool iwl9000_transport_interrupt(struct iwl9000_transport *t)
 {
@@ -257,14 +266,18 @@ bool iwl9000_transport_interrupt(struct iwl9000_transport *t)
     kernel_spin_lock_irqsave(&t->irq_lock, &flags);
     iwl9000_write(t, IWM_CSR_INT_MASK, 0);
     uint32_t cause = iwl9000_read(t, IWM_CSR_INT);
-    uint32_t flow = iwl9000_read(t, IWM_CSR_FH_INT_STATUS);
     int error = 0;
-    if (cause == UINT32_MAX || (cause & 0xfffffff0u) == 0xa5a5a5a0u) {
+    if (device_gone(cause)) {
         error = -ENODEV;
-    } else {
+    } else if (cause) {
+        /* CSR_INT summarizes FH groups. Echoing a later FH snapshot back to
+         * W1C can discard the only completion for an in-flight DMA chunk. */
+        uint32_t ack = 0;
+        if (cause & IWM_CSR_INT_BIT_FH_TX) ack |= IWM_CSR_FH_INT_TX_MASK;
+        if (cause & IWM_CSR_INT_BIT_FH_RX) ack |= IWM_CSR_FH_INT_RX_MASK;
+        if (cause & IWM_CSR_INT_BIT_HW_ERR) ack |= IWM_CSR_FH_INT_BIT_ERR;
         iwl9000_write(t, IWM_CSR_INT, cause);
-        iwl9000_write(t, IWM_CSR_FH_INT_STATUS, flow);
-        __atomic_fetch_or(&t->pending_interrupts, cause, __ATOMIC_RELEASE);
+        if (ack) iwl9000_write(t, IWM_CSR_FH_INT_STATUS, ack);
         if (cause & (IWM_CSR_INT_BIT_HW_ERR | IWM_CSR_INT_BIT_SW_ERR)) error = -EIO;
     }
     if (error) {
@@ -272,8 +285,10 @@ bool iwl9000_transport_interrupt(struct iwl9000_transport *t)
         __atomic_compare_exchange_n(&t->fatal_error, &expected, error, false,
                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
     }
+    if (cause && error != -ENODEV)
+        __atomic_fetch_or(&t->pending_interrupts, cause, __ATOMIC_RELEASE);
     kernel_spin_unlock_irqrestore(&t->irq_lock, flags);
-    return cause || flow || error;
+    return cause != 0;
 }
 
 /** @copydoc iwl9000_transport_interrupt_arm */
@@ -338,6 +353,27 @@ int iwl9000_transport_stop(struct iwl9000_transport *t)
     return 0;
 }
 
+/** @brief Save always-on registers at a boot timeout before STOP masks events.
+ * @param t Exclusive loading transport with the MMIO lease still held.
+ * Serializes with IRQ acknowledgement and skips cancelled or removed devices.
+ */
+static void capture_boot_timeout(struct iwl9000_transport *t)
+{
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&t->irq_lock, &flags);
+    if (!iwl9000_transport_error(t)) {
+        uint32_t cause = iwl9000_read(t, IWM_CSR_INT);
+        if (!device_gone(cause)) {
+            t->boot_trace.csr = cause;
+            t->boot_trace.fh = iwl9000_read(t, IWM_CSR_FH_INT_STATUS);
+            t->boot_trace.gp = iwl9000_read(t, IWM_CSR_GP_CNTRL);
+            t->boot_trace.reset = iwl9000_read(t, IWM_CSR_RESET);
+            t->boot_trace.timeout = true;
+        }
+    }
+    kernel_spin_unlock_irqrestore(&t->irq_lock, flags);
+}
+
 /** @copydoc iwl9000_transport_boot */
 int iwl9000_transport_boot(struct iwl9000_transport *t,
                            const struct iwl9000_firmware *firmware,
@@ -370,11 +406,17 @@ int iwl9000_transport_boot(struct iwl9000_transport *t,
     iwl9000_modify(t, IWM_CSR_MAC_SHADOW_REG_CTRL, 0, 0x800fffff);
     iwl9000_write(t, IWM_CSR_UCODE_DRV_GP1_CLR,
                     IWM_CSR_UCODE_SW_BIT_RFKILL | IWM_CSR_UCODE_DRV_GP1_BIT_CMD_BLOCKED);
-    t->interrupt_mask = IWM_CSR_INI_SET_MASK;
     iwl9000_write(t, IWM_CSR_INT, UINT32_MAX);
+    t->interrupt_mask = IWM_CSR_INT_BIT_FH_TX;
+    iwl9000_transport_interrupt_arm(t);
     iwl9000_write(t, IWM_CSR_UCODE_DRV_GP1_CLR, IWM_CSR_UCODE_SW_BIT_RFKILL);
     iwl9000_write(t, IWM_CSR_UCODE_DRV_GP1_CLR, IWM_CSR_UCODE_SW_BIT_RFKILL);
+    iwl9000_trace(t, "firmware-upload", -EINPROGRESS);
     rc = iwl9000_upload_image(t, &firmware->images[image]);
+    if (rc == -ETIMEDOUT) capture_boot_timeout(t);
+    iwl9000_trace(t, "firmware-upload", rc);
+    if (rc) return iwl9000_transport_fail(t, rc);
+    iwl9000_trace(t, "firmware-alive", -EINPROGRESS);
     uint64_t start = t->ops->now_us(t->context);
     while (!rc && !t->alive_received) {
         (void)iwl9000_transport_interrupt(t);
@@ -390,6 +432,8 @@ int iwl9000_transport_boot(struct iwl9000_transport *t,
             rc = t->ops->wait_us(t->context, 1000);
         }
     }
+    if (rc == -ETIMEDOUT) capture_boot_timeout(t);
+    iwl9000_trace(t, "firmware-alive", rc);
     if (rc) return iwl9000_transport_fail(t, rc);
     t->state = IWL9000_TRANSPORT_ALIVE;
     return 0;

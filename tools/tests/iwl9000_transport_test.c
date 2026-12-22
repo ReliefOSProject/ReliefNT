@@ -80,7 +80,7 @@ struct fixture {
     struct peripheral peripheral[128];
     uint32_t registers[0x2000 / 4], peripheral_count, read_address, write_address;
     unsigned allocated, freed, fail_allocation, allocation_calls, lock_depth;
-    unsigned chunks, notifications, fail_chunk, no_chunk, alive_variant;
+    unsigned chunks, notifications, fail_chunk, no_chunk, late_chunk, alive_variant;
     unsigned commands, reply_variant, reply_buffer;
     uint32_t request_size, reply_size;
     uint8_t request[IWL9000_PAGE_SIZE], reply[IWL9000_PAGE_SIZE - 8];
@@ -91,6 +91,7 @@ struct fixture {
     bool dma_pending, alive_pending, deliver_alive, removed, asynchronous_irq;
     bool command_pending, suppress_reply;
     uint32_t dma_address, dma_length;
+    const struct iwl9000_fw_image *expected_image;
     struct { const char *stage; int result; } traces[512];
     unsigned trace_count;
 };
@@ -138,7 +139,21 @@ static uint32_t *peripheral(struct fixture *f, uint32_t address)
     return &item->value;
 }
 
-/** @brief Read one simulated ordered PCI word.
+/** @brief Combine independent CSR causes with the live flow-handler summary.
+ * @param f Test device. @return Pending causes prior to application of the mask.
+ */
+static uint32_t interrupt_causes(const struct fixture *f)
+{
+    uint32_t cause = f->registers[IWM_CSR_INT / 4];
+    uint32_t flow = f->registers[IWM_CSR_FH_INT_STATUS / 4];
+    if (flow & IWM_CSR_FH_INT_TX_MASK) cause |= IWM_CSR_INT_BIT_FH_TX;
+    if (flow & IWM_CSR_FH_INT_RX_MASK) cause |= IWM_CSR_INT_BIT_FH_RX;
+    if (flow & IWM_CSR_FH_INT_BIT_ERR) cause |= IWM_CSR_INT_BIT_HW_ERR;
+    return cause;
+}
+
+/** @brief Read one simulated ordered PCI word, optionally completing DMA just
+ * after the host has sampled CSR_INT and before it can acknowledge any cause.
  * @param context Fixture. @param offset MMIO address. @return Simulated word.
  */
 static uint32_t read32(void *context, uint32_t offset)
@@ -147,6 +162,14 @@ static uint32_t read32(void *context, uint32_t offset)
     assert(!(offset & 3u) && offset < sizeof(f->registers));
     if (f->removed) return UINT32_MAX;
     if (offset == IWM_HBUS_TARG_PRPH_RDAT) return *peripheral(f, f->read_address);
+    if (offset == IWM_CSR_INT) {
+        uint32_t cause = interrupt_causes(f);
+        if (f->dma_pending && f->chunks == f->late_chunk) {
+            f->dma_pending = false;
+            f->registers[IWM_CSR_FH_INT_STATUS / 4] |= IWM_CSR_FH_INT_BIT_TX_CHNL0;
+        }
+        return cause;
+    }
     uint32_t value = f->registers[offset / 4];
     if (offset == IWM_CSR_GP_CNTRL && !f->clock_blocked)
         value |= IWM_CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY;
@@ -157,7 +180,8 @@ static uint32_t read32(void *context, uint32_t offset)
     return value;
 }
 
-/** @brief Apply simulated W1C, peripheral-window and service-DMA side effects.
+/** @brief Apply simulated W1C, reset and service-DMA effects. Check interrupt
+ * admission at CPU release, DMA enable and each CPU's completion marker.
  * @param context Fixture. @param offset Ordered MMIO offset. @param value Word.
  */
 static void write32(void *context, uint32_t offset, uint32_t value)
@@ -170,6 +194,10 @@ static void write32(void *context, uint32_t offset, uint32_t value)
     }
     if (offset == IWM_CSR_RESET && (value & IWM_CSR_RESET_REG_FLAG_STOP_MASTER) && !f->stop_stuck)
         value |= IWM_CSR_RESET_REG_FLAG_MASTER_DISABLED;
+    if (offset == IWM_CSR_RESET && value == IWM_CSR_RESET_REG_FLAG_SW_RESET) {
+        f->registers[IWM_FH_UCODE_LOAD_STATUS / 4] = 0;
+        f->alive_pending = false;
+    }
     f->registers[offset / 4] = value;
     if (offset == IWM_HBUS_TARG_PRPH_RADDR) f->read_address = value;
     if (offset == IWM_HBUS_TARG_PRPH_WADDR) f->write_address = value;
@@ -182,17 +210,32 @@ static void write32(void *context, uint32_t offset, uint32_t value)
     if (offset == IWM_FH_TCSR_CHNL_TX_CONFIG_REG(IWM_FH_SRVC_CHNL) &&
         (value & IWM_FH_TCSR_TX_CONFIG_REG_VAL_DMA_CHNL_ENABLE)) {
         assert(f->master && !f->dma_pending && f->dma_length && f->dma_length <= IWL9000_UPLOAD_SIZE);
+        assert(f->registers[IWM_CSR_INT_MASK / 4] & IWM_CSR_INT_BIT_FH_TX);
+        assert(!(interrupt_causes(f) & IWM_CSR_INT_BIT_FH_TX));
         bool extended = f->dma_address >= IWM_FW_MEM_EXTENDED_START && f->dma_address <= IWM_FW_MEM_EXTENDED_END;
         assert(!!(*peripheral(f, IWM_LMPM_CHICK) & IWM_LMPM_CHICK_EXTENDED_ADDR_SPACE) == extended);
         if (extended) assert(f->dma_length <= IWM_FW_MEM_EXTENDED_END + 1u - f->dma_address);
         if (f->dma_address < IWM_FW_MEM_EXTENDED_START)
             assert(f->dma_length <= IWM_FW_MEM_EXTENDED_START - f->dma_address);
-        if (f->dma_address >= 0x3fff0 && f->dma_address < 0x3fff0 + sizeof(section_bytes))
+        if (f->expected_image) {
+            uint32_t index = f->transport.boot_trace.section;
+            uint32_t offset_bytes = f->transport.boot_trace.offset;
+            assert(index < f->expected_image->count);
+            const struct iwl9000_fw_section *section = &f->expected_image->sections[index];
+            assert(offset_bytes < section->size && f->dma_length <= section->size - offset_bytes);
+            assert(f->dma_address == section->address + offset_bytes);
+            assert(!memcmp(f->transport.upload.data, section->data + offset_bytes, f->dma_length));
+        } else if (f->dma_address >= 0x3fff0 && f->dma_address < 0x3fff0 + sizeof(section_bytes))
             assert(!memcmp(f->transport.upload.data, section_bytes + f->dma_address - 0x3fff0, f->dma_length));
         ++f->chunks;
         f->dma_pending = true;
+        if (f->chunks == f->late_chunk)
+            f->registers[IWM_CSR_FH_INT_STATUS / 4] |= IWM_CSR_FH_INT_BIT_RX_CHNL0;
     }
-    if (offset == IWM_FH_UCODE_LOAD_STATUS && value == UINT32_MAX) f->alive_pending = true;
+    if (offset == IWM_FH_UCODE_LOAD_STATUS && (value == 0xffffu || value == UINT32_MAX)) {
+        assert(f->registers[IWM_CSR_INT_MASK / 4] == IWM_CSR_INI_SET_MASK);
+        if (value == UINT32_MAX) f->alive_pending = true;
+    }
     if (offset == IWM_HBUS_TARG_WRPTR && f->transport.commands_ready &&
         (value >> 8) == f->transport.command_queue) {
         struct iwl9000_transport *t = &f->transport;
@@ -305,6 +348,7 @@ static void command_notification(struct fixture *f)
 }
 
 /** @brief Advance time and deliver asynchronous DMA completions outside locks.
+ * A failed transfer signals error and completion together to check priority.
  * @param context Fixture. @param microseconds Requested bounded delay.
  * @return Zero. Cancellation is delivered through the transport's real flag.
  */
@@ -315,9 +359,12 @@ static int wait_us(void *context, uint32_t microseconds)
     f->clock += microseconds;
     if (f->cancel_at && f->clock >= f->cancel_at) iwl9000_transport_cancel(&f->transport);
     if (f->master && f->dma_pending && f->chunks != f->no_chunk) {
-        f->dma_pending = false;
-        f->registers[IWM_CSR_INT / 4] |= f->chunks == f->fail_chunk ?
-            IWM_CSR_INT_BIT_HW_ERR : IWM_CSR_INT_BIT_FH_TX;
+        if (f->chunks != f->late_chunk) {
+            f->dma_pending = false;
+            f->registers[IWM_CSR_FH_INT_STATUS / 4] |= IWM_CSR_FH_INT_BIT_TX_CHNL1;
+            if (f->chunks == f->fail_chunk)
+                f->registers[IWM_CSR_FH_INT_STATUS / 4] |= IWM_CSR_FH_INT_BIT_ERR;
+        }
     }
     if (f->master && f->alive_pending && f->deliver_alive) {
         f->alive_pending = false;
@@ -329,8 +376,7 @@ static int wait_us(void *context, uint32_t microseconds)
         command_notification(f);
     }
     if (f->master && f->idle_events) f->idle_events(f);
-    if (f->asynchronous_irq && f->registers[IWM_CSR_INT_MASK / 4] &&
-        f->registers[IWM_CSR_INT / 4])
+    if (f->asynchronous_irq && (f->registers[IWM_CSR_INT_MASK / 4] & interrupt_causes(f)))
         (void)iwl9000_transport_interrupt(&f->transport);
     return 0;
 }
@@ -450,6 +496,94 @@ static int boot(const struct iwl9000_firmware *firmware)
     assert(!iwl9000_transport_allocate(&fixture.transport, &operations, &fixture));
     assert(!iwl9000_transport_prepare(&fixture.transport, true));
     return iwl9000_transport_boot(&fixture.transport, firmware, IWL9000_IMAGE_INIT);
+}
+
+/** @brief Deliver a single late FH completion through both IRQ and polling.
+ * @param firmware Two-CPU image whose second chunk uses extended addressing.
+ */
+static void test_late_upload_completion(const struct iwl9000_firmware *firmware)
+{
+    for (unsigned irq = 0; irq < 2; ++irq) {
+        reset_fixture();
+        fixture.asynchronous_irq = irq;
+        fixture.late_chunk = 2;
+        int rc = boot(firmware);
+        if (rc) fprintf(stderr, "late upload irq=%u chunks=%u rc=%d\n", irq, fixture.chunks, rc);
+        assert(!rc && fixture.chunks == 5 && fixture.transport.alive_received);
+        assert(fixture.transport.boot_trace.completed == 5);
+        assert(fixture.transport.boot_trace.cpu == 2 && fixture.transport.boot_trace.section == 1);
+        assert(!fixture.transport.boot_trace.timeout);
+        assert(!fixture.registers[IWM_CSR_FH_INT_STATUS / 4]);
+        assert(!iwl9000_transport_stop(&fixture.transport));
+        assert(!iwl9000_transport_release(&fixture.transport));
+    }
+}
+
+/** @brief Separate a missing chunk from a missing ALIVE, then reuse the same
+ * transport with stale FH_TX state after a confirmed STOP and hardware reset.
+ * @param firmware Two-CPU synthetic image with an extended second chunk.
+ */
+static void test_boot_timeouts(const struct iwl9000_firmware *firmware)
+{
+    struct iwl9000_transport *t = &fixture.transport;
+    reset_fixture();
+    fixture.no_chunk = 2;
+    assert(boot(firmware) == -ETIMEDOUT);
+    assert(fixture.trace_count == 2 && !strcmp(fixture.traces[1].stage, "firmware-upload"));
+    assert(fixture.traces[1].result == -ETIMEDOUT && t->boot_trace.timeout);
+    assert(t->boot_trace.completed == 1 && t->boot_trace.cpu == 1 && !t->boot_trace.section);
+    assert(t->boot_trace.offset == 16 && t->boot_trace.length == 0x18000);
+    assert(t->boot_trace.gp & IWM_CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY);
+    assert(t->dma_started && !fixture.freed && !iwl9000_transport_stop(t));
+    assert(!iwl9000_transport_prepare(t, true));
+    assert(!t->boot_trace.timeout && !t->boot_trace.completed && !t->boot_trace.length);
+    fixture.registers[IWM_CSR_FH_INT_STATUS / 4] = IWM_CSR_FH_INT_BIT_TX_CHNL1;
+    t->pending_interrupts = IWM_CSR_INT_BIT_FH_TX;
+    fixture.deliver_alive = false;
+    assert(iwl9000_transport_boot(t, firmware, IWL9000_IMAGE_INIT) == -ETIMEDOUT);
+    assert(fixture.trace_count == 6 && !strcmp(fixture.traces[3].stage, "firmware-upload"));
+    assert(!fixture.traces[3].result && !strcmp(fixture.traces[5].stage, "firmware-alive"));
+    assert(fixture.traces[5].result == -ETIMEDOUT && t->boot_trace.timeout);
+    assert(t->boot_trace.completed == 5 && !t->alive_received && !t->rx_next);
+    assert(!iwl9000_transport_stop(t));
+    fixture.deliver_alive = true;
+    assert(!iwl9000_transport_prepare(t, true));
+    assert(!iwl9000_transport_boot(t, firmware, IWL9000_IMAGE_INIT));
+    assert(!t->boot_trace.timeout && t->boot_trace.completed == 5 && t->alive_received);
+    assert(!iwl9000_transport_stop(t));
+    assert(!iwl9000_transport_release(t));
+}
+
+/** @brief Check optional packaged firmware chunk bytes through the emulated
+ * service channel for both images. The fixture supplies the ALIVE response.
+ * @param path Raw API-46 firmware file retained until both images are stopped.
+ */
+static void test_packaged_upload(const char *path)
+{
+    FILE *stream = fopen(path, "rb");
+    assert(stream && !fseek(stream, 0, SEEK_END));
+    long size = ftell(stream);
+    assert(size > 0 && size <= IWL9000_FIRMWARE_LIMIT && !fseek(stream, 0, SEEK_SET));
+    uint8_t *bytes = malloc((size_t)size);
+    assert(bytes && fread(bytes, 1, (size_t)size, stream) == (size_t)size);
+    assert(!fclose(stream));
+    struct iwl9000_firmware firmware;
+    assert(!iwl9000_firmware_parse(bytes, (size_t)size, &firmware));
+    reset_fixture();
+    struct iwl9000_transport *t = &fixture.transport;
+    assert(!iwl9000_transport_allocate(t, &operations, &fixture));
+    const enum iwl9000_image_type images[] = {IWL9000_IMAGE_INIT, IWL9000_IMAGE_RUNTIME};
+    for (unsigned i = 0; i < 2; ++i) {
+        assert(!iwl9000_transport_prepare(t, true));
+        fixture.expected_image = &firmware.images[images[i]];
+        fixture.late_chunk = fixture.chunks + 1;
+        assert(!iwl9000_transport_boot(t, &firmware, images[i]));
+        assert(t->boot_trace.completed && t->alive_received);
+        printf("API-46 fixture image=%u completed=%u\n", images[i], t->boot_trace.completed);
+        assert(!iwl9000_transport_stop(t));
+    }
+    assert(!iwl9000_transport_release(t));
+    free(bytes);
 }
 
 /** @brief Check callback borrowing and count notification delivery.
@@ -4092,6 +4226,10 @@ int main(void)
 {
     test_cmac();
     struct iwl9000_firmware firmware = test_firmware();
+    test_late_upload_completion(&firmware);
+    test_boot_timeouts(&firmware);
+    const char *path = getenv("IWL9000_FIRMWARE_TEST_IMAGE");
+    if (path && *path) test_packaged_upload(path);
     reset_fixture();
     assert(!boot(&firmware));
     assert(fixture.allocated < 100); /* Leave room in the shared driver resource ledger. */

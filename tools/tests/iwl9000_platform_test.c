@@ -732,11 +732,12 @@ static void key_capabilities(void)
     }
 }
 
-/** @brief Check production stage logging and retained failure metadata before teardown. */
+/** @brief Check production boot, timeout and NVM metadata retained before teardown. */
 static void diagnostics(void)
 {
     reset();
     assert(!iwl9000_platform_open(&fixture.device));
+    assert(strstr(fixture.logs, "diagnostics=3"));
     assert(strstr(fixture.logs, "stage=firmware-request"));
     assert(strstr(fixture.logs, "stage=firmware-parse"));
     assert(strstr(fixture.logs, "stage=pci-power"));
@@ -744,6 +745,18 @@ static void diagnostics(void)
     assert(strstr(fixture.logs, "stage=irq-request"));
     struct iwl9000_transport *transport = &fixture.device.transport;
     assert(transport->ops->trace);
+    transport->ops->trace(transport->context, "firmware-upload", -ETIMEDOUT);
+    assert(strstr(fixture.logs, "stage=firmware-upload result=-110"));
+    transport->boot_trace.cpu = 1;
+    transport->boot_trace.offset = 16;
+    transport->boot_trace.length = 0x18000;
+    transport->boot_trace.completed = 1;
+    transport->boot_trace.timeout = true;
+    transport->boot_trace.gp = 5;
+    iwl9000_platform_diagnose(&fixture.device, -ETIMEDOUT);
+    assert(strstr(fixture.logs, "upload cpu=1 section=0 offset=16 bytes=98304 completed=1"));
+    assert(strstr(fixture.logs, "boot-timeout csr=0 fh=0 gp=5 reset=0"));
+    memset(&transport->boot_trace, 0, sizeof(transport->boot_trace));
     transport->ops->trace(transport->context, "nvm-read", -EINPROGRESS);
     assert(strstr(fixture.logs, "stage=nvm-read result=-115"));
     fixture.device.radio.phase = IWL9000_RADIO_NVM;

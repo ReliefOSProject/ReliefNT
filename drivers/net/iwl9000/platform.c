@@ -53,6 +53,16 @@ void iwl9000_platform_diagnose(const struct iwl9000_device *device, int error)
     api->console_log(CONSOLE_LOG_WARN,
         "[iwl9000] rx next=%u write=%u published=%u\n",
         transport->rx_next, transport->rx_write, transport->rx_published);
+    if (!transport->alive_received && transport->boot_trace.cpu)
+        api->console_log(CONSOLE_LOG_WARN,
+            "[iwl9000] upload cpu=%u section=%u offset=%u bytes=%u completed=%u\n",
+            transport->boot_trace.cpu, transport->boot_trace.section, transport->boot_trace.offset,
+            transport->boot_trace.length, transport->boot_trace.completed);
+    if (transport->boot_trace.timeout)
+        api->console_log(CONSOLE_LOG_WARN,
+            "[iwl9000] boot-timeout csr=%x fh=%x gp=%x reset=%x\n",
+            transport->boot_trace.csr, transport->boot_trace.fh,
+            transport->boot_trace.gp, transport->boot_trace.reset);
     if (device->radio.phase == IWL9000_RADIO_NVM) {
         api->console_log(CONSOLE_LOG_WARN,
             "[iwl9000] nvm-read section=%u offset=%u bytes=%u parsing=%u state=%u\n",
@@ -288,7 +298,7 @@ int iwl9000_platform_open(struct iwl9000_device *device)
 {
     if (!device || !device->api || !kernel_execution_is_outermost()) return -EINVAL;
     device->api->console_log(CONSOLE_LOG_INFO,
-        "[iwl9000] %02x:%02x.%u probe vendor=%04x device=%04x diagnostics=2\n",
+        "[iwl9000] %02x:%02x.%u probe vendor=%04x device=%04x diagnostics=3\n",
         device->pci.bus, device->pci.slot, device->pci.function,
         device->pci.vendor_id, device->pci.device_id);
     platform_trace(device, "firmware-request", -EINPROGRESS);
