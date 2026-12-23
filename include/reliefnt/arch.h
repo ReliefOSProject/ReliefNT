@@ -107,6 +107,15 @@ void irq_init(void);
  */
 void irq_mask_legacy_pic(void);
 /**
+ * @brief Allow kernel_irq_restore() to re-enable interrupts after boot setup.
+ *
+ * Boot code may temporarily observe an enabled firmware flag while the IDT,
+ * scheduler and task table are still being assembled.  Restoring that flag
+ * before the first user task is published can deliver a timer IRQ into an
+ * incomplete scheduling frame.
+ */
+void irq_allow_restore(void);
+/**
  * @brief Jump to user-mode code at entry with user_stack as the initial stack; never returns.
  */
 __attribute__((noreturn)) void arch_enter_user(uint64_t entry, uint64_t user_stack);

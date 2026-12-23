@@ -40,6 +40,7 @@ static uint8_t e0_prefix;
 static struct keyboard_led_command keyboard_led = {.applied = 0xff};
 static bool irq_uses_local_apic;
 static bool irq_uses_ioapic;
+static bool irq_restore_allowed;
 static void (*acpi_sci_handler)(void *);
 static void *acpi_sci_context;
 static void (*platform_handler)(void *);
@@ -413,11 +414,16 @@ uint64_t kernel_irq_save(void)
 
 void kernel_irq_restore(uint64_t flags)
 {
-    if (flags & (1ULL << 9)) {
+    if ((flags & (1ULL << 9)) && irq_restore_allowed) {
         __asm__ volatile("sti" : : : "memory");
     } else {
         __asm__ volatile("cli" : : : "memory");
     }
+}
+
+void irq_allow_restore(void)
+{
+    irq_restore_allowed = true;
 }
 
 /** @brief Sum delivered hardware vectors without taking IRQ-shared locks.
