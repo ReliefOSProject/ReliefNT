@@ -429,10 +429,6 @@ static void kernel_start(uint32_t magic, uintptr_t multiboot_info)
     console_boot_complete();
     console_vt_activate(1, false);
     serial_tx_start();
-    /* No early helper may re-enable IRQs before PID 1 and its scheduler frame
-     * exist.  The first user frame carries its own IF bit, and later kernel
-     * save/restore pairs may restore the caller's normal interrupt state. */
-    irq_allow_restore();
     userland_enter_first();
     kernel_idle_loop();
 }
