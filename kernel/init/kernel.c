@@ -390,6 +390,7 @@ static void kernel_start(uint32_t magic, uintptr_t multiboot_info)
     }
     console_debug("[boot] virtual terminals tty1-tty6 ready; preparing PID 1\n");
     userland_init(&boot);
+    power_sleep_init();
     power_supply_start();
     kernel_random_start_worker();
     /* The PM clock and task table are ready, with no shared locks held.

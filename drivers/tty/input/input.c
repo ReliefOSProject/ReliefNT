@@ -8,6 +8,7 @@
 #include <reliefnt/storage.h>
 #include <reliefnt/time.h>
 #include <reliefnt/wait.h>
+#include <reliefnt/power.h>
 #include <reliefnt/export.h>
 #include <linux/input.h>
 #include <linux/errno.h>
@@ -94,6 +95,10 @@ static int input_vt_chord_key(uint8_t keycode)
  */
 void input_handle_scancode(uint8_t keycode, uint8_t pressed)
 {
+#ifdef CONFIG_ACPI_LAPTOP_POWER
+    if (pressed)
+        power_notify_wake();
+#endif
     if (!pty_vt_active()) {
         input_push_key(keycode, pressed);
         return;

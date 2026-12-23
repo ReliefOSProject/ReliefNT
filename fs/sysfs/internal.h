@@ -6,6 +6,7 @@
 #include <reliefnt/storage.h>
 #include <reliefnt/net_namespace.h>
 #include <reliefnt/text_stream.h>
+#include <reliefnt/power.h>
 
 enum attribute {
     A_DIR,
@@ -50,6 +51,7 @@ enum attribute {
     A_MODULE_NUMBER,
     A_MODULE_PARAMETER,
     A_POWER_SUPPLY,
+    A_POWER_CONTROL,
     A_ERROR
 };
 struct sys_node {
@@ -67,6 +69,7 @@ struct text_stream;
 int sysfs_power_supplies(sys_visit visit, void *context);
 void sysfs_power_supply_value(const struct sys_node *node, struct text_stream *stream);
 #endif
+int sysfs_power_walk(sys_visit visit, void *context);
 
 struct sysfs_instance {
     struct net_namespace *net_ns;

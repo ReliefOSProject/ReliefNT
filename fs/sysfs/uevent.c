@@ -79,6 +79,8 @@ int sysfs_write_instance(void *instance,const char *path,uint64_t offset,
                           const void *buffer,uint32_t length,uint32_t *written)
 {
     *written=0;
+    if (power_sysfs_key(path))
+        return power_sysfs_write(path, offset, buffer, length, written);
     if(!sysfs_uevent_key(path))
         return sysfs_parameter_write(path,offset,buffer,length,written);
     char action[8],uuid[37];
