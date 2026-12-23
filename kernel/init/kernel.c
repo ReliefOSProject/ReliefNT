@@ -18,6 +18,7 @@
 #include <reliefnt/mm.h>
 #include <reliefnt/memory_topology.h>
 #include <reliefnt/heap.h>
+#include <reliefnt/boot_block.h>
 #include <reliefnt/multiboot2.h>
 #include <reliefnt/module.h>
 #include "../../fs/initramfs/boot.h"
@@ -345,6 +346,14 @@ static void kernel_start(uint32_t magic, uintptr_t multiboot_info)
     {
         int parameter_ret=module_parameters_boot(boot.cmdline);
         if(parameter_ret<0)console_error("[boot] builtin parameter error ret=%d\n",parameter_ret);
+    }
+    {
+        uint64_t memory_device;
+        int memory_ret=block_boot_image_register(&boot,&memory_device);
+        if(memory_ret<0) {
+            console_fatal("[boot] reserved Multiboot image invalid ret=%d; boot stopped\n",memory_ret);
+            kernel_idle_loop();
+        }
     }
     {
         uint64_t block_flags;
