@@ -11,6 +11,7 @@ static int mapping_fails,halt_stuck,master_stuck,teardown_error;
 static uint16_t pci_command=5,command_register;
 static uint32_t frame_base;
 static int transfer_timeout;
+static uint16_t hub_status;
 static unsigned progress_calls;
 static uint64_t allocate_dma(uint32_t pages,uint64_t mask)
 { assert(mask==UINT32_MAX && pages==sizeof(struct uhci_dma)/4096);++allocations;return allocated_phys; }
@@ -31,7 +32,7 @@ static uint16_t read_pci(uint8_t bus,uint8_t slot,uint8_t function,uint8_t offse
 { (void)bus;(void)slot;(void)function;assert(offset==4);return pci_command; }
 static void write_pci(uint8_t bus,uint8_t slot,uint8_t function,uint8_t offset,uint16_t value)
 { (void)bus;(void)slot;(void)function;assert(offset==4);if(!master_stuck)pci_command=value; }
-static void sleep_ms(uint64_t ms) { assert(ms==1); }
+static void sleep_ms(uint64_t ms) { assert(ms==1 || ms==20 || ms==60); }
 static void report_teardown(int error) { teardown_error=error; }
 static int enumerate_pci(uint32_t index,struct reliefos_driver_pci_device *pci)
 {
@@ -76,7 +77,8 @@ void uhci_test_control_progress(void)
                    (uint64_t)tds[i].buffer+bytes<=allocated_phys+sizeof(struct uhci_dma));
             unsigned char *buffer=(unsigned char *)backing+tds[i].buffer-allocated_phys;
             for(unsigned n=0;n<bytes;++n,++offset) {
-                if(pid==UHCI_PID_IN)buffer[n]=(unsigned char)(0xa0u+offset);
+                if(pid==UHCI_PID_IN && hub_status)buffer[n]=(uint8_t)(hub_status>>(8*offset));
+                else if(pid==UHCI_PID_IN)buffer[n]=(unsigned char)(0xa0u+offset);
                 else assert(buffer[n]==(unsigned char)(0x30u+offset));
             }
         }
@@ -115,6 +117,15 @@ int main(void)
     assert(!uhci_control_transfer(controller,1,0,8,request,largest,sizeof(largest)));
     for(unsigned n=0;n<sizeof(largest);++n)assert(largest[n]==(uint8_t)(0xa0u+n));
     puts("PASS UHCI whole advertised configuration capacity fits endpoint-zero minimum packets");
+    uint8_t low_speed=0;
+    hub_status=0x0103;
+    assert(!uhci_hub_reset_port(controller,1,0,8,1,&low_speed) && !low_speed);
+    hub_status=0x0303;
+    assert(!uhci_hub_reset_port(controller,1,0,8,1,&low_speed) && low_speed);
+    hub_status=0x0503;
+    assert(uhci_hub_reset_port(controller,1,0,8,1,&low_speed)<0);
+    hub_status=0;
+    puts("PASS UHCI external hub distinguishes port power from low speed");
     transfer_timeout=1;
     assert(uhci_control_transfer(controller,1,0,8,request,data,sizeof(data))==-ETIMEDOUT);
     unsigned last_progress=progress_calls;

@@ -134,6 +134,9 @@ Third-party components in this repository
   sys/dev/microcode/rge/rgemcode.h at that revision, copyright (c) 2026
   Realtek Semiconductor Corporation, under its accompanying firmware
   redistribution permission. See LICENSES/realtek/Realtek-firmware.txt.
+  The embedded RTL8168H-2 PHY firmware is unchanged data from linux-firmware,
+  copyright (c) 2010 Realtek Semiconductor Corporation, under its
+  redistribution permission. See LICENSES/realtek/Realtek-r8169-firmware.txt.
   The firmware data and derived files retain their respective terms.
 * Linux kernel 6.12 build and configuration infrastructure (selected files in
   scripts/basic/, scripts/include/, scripts/kconfig/, scripts/Makefile.*,

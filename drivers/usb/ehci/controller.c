@@ -56,6 +56,18 @@ static int take_ownership(const struct pci_device *pci, uint32_t hcc)
     return offset ? -EINVAL : 0;
 }
 
+/** @brief Halt the engine and confirm that it cannot issue new PCI DMA. */
+static int controller_halt(struct ehci_controller *controller)
+{
+    ehci_write(controller,EHCI_INTR,0);
+    ehci_write(controller,EHCI_CMD,0);
+    int halted = ehci_wait(controller,EHCI_STATUS,EHCI_HALTED,EHCI_HALTED,100);
+    uint16_t command = pci_config_read16(controller->pci.bus,controller->pci.slot,controller->pci.function,4);
+    pci_config_write16(controller->pci.bus,controller->pci.slot,controller->pci.function,4,command & ~4u);
+    if (pci_config_read16(controller->pci.bus,controller->pci.slot,controller->pci.function,4) & 4u) return -EIO;
+    return halted;
+}
+
 /** @brief Drain polling and prove HALT plus bus-master disable before any release. */
 static int controller_stop(void *context)
 {
@@ -65,13 +77,8 @@ static int controller_stop(void *context)
         controller->host = NULL;
     }
     __atomic_store_n(&controller->failed,true,__ATOMIC_RELEASE);
-    ehci_write(controller,EHCI_INTR,0);
-    ehci_write(controller,EHCI_CMD,0);
-    int halted = ehci_wait(controller,EHCI_STATUS,EHCI_HALTED,EHCI_HALTED,100);
-    uint16_t command = pci_config_read16(controller->pci.bus,controller->pci.slot,controller->pci.function,4);
-    pci_config_write16(controller->pci.bus,controller->pci.slot,controller->pci.function,4,command & ~4u);
-    if (pci_config_read16(controller->pci.bus,controller->pci.slot,controller->pci.function,4) & 4u) return -EIO;
-    if (halted) return halted;
+    int rc = controller_halt(controller);
+    if (rc) return rc;
     ehci_write(controller,EHCI_CONFIGFLAG,0);
     controller->stopped = true;
     return 0;
@@ -84,46 +91,77 @@ static void controller_release(void *context)
     ehci_devices_release(controller);
     if (controller->dma_phys)
         mm_free_pages(controller->dma_phys,(sizeof(struct ehci_dma) + 4095u) / 4096u);
-    pci_unmap_mmio((void *)controller->mapping,4096);
+    pci_unmap_mmio((void *)controller->mapping,controller->mapping_bytes);
     struct ehci_controller **at = &controllers;
     while (*at && *at != controller) at = &(*at)->next;
     if (*at) *at = controller->next;
     kernel_free(controller);
 }
 
-/** @brief Probe a PCI EHCI function with ownership and cleanup established before DMA. */
-static int probe(const struct pci_device *pci)
+/** @brief Probe EHCI and mark controller-local rejections that permit further discovery. */
+static int probe(const struct pci_device *pci, bool *unavailable)
 {
+    *unavailable = false;
     struct ehci_timer timer;
     int clock=ehci_timer_start(&timer);if(clock)return clock;
     uint32_t bar = pci_config_read32(pci->bus,pci->slot,pci->function,0x10);
-    if (!bar || (bar & 1u) || ((bar >> 1 & 3u) != 0 && (bar >> 1 & 3u) != 2)) return -EOPNOTSUPP;
+    if (!bar || (bar & 1u) || ((bar & 6u) != 0 && (bar & 6u) != 4u)) {
+        *unavailable = true;
+        return -EOPNOTSUPP;
+    }
     uint64_t physical = bar & ~15u;
     if ((bar & 6u) == 4u)
         physical |= (uint64_t)pci_config_read32(pci->bus,pci->slot,pci->function,0x14) << 32;
-    if (!physical || (physical & 4095u)) return -EOPNOTSUPP;
-    uint16_t command = pci_config_read16(pci->bus,pci->slot,pci->function,4);
-    pci_config_write16(pci->bus,pci->slot,pci->function,4,command | 2u);
+    if (!physical) {
+        *unavailable = true;
+        return -EOPNOTSUPP;
+    }
+
     /* Read only the architected capability header from firmware's assigned
      * BAR. Sizing a live BAR would disable decode and overwrite it while BIOS
      * SMI code may still own the host. Defer sizing until handoff and HALT. */
-    volatile uint8_t *mapping = pci_map_firmware_bar0(pci,physical); if (!mapping) return -ENOMEM;
-    unsigned cap_length = mapping[0];
+    unsigned mapping_bytes = 4096u - (physical & 4095u);
+    volatile uint8_t *mapping = pci_map_firmware_bar0(pci,physical,mapping_bytes);
+    if (!mapping) return -ENOMEM;
+    uint16_t command = pci_config_read16(pci->bus,pci->slot,pci->function,4);
+    pci_config_write16(pci->bus,pci->slot,pci->function,4,command | 2u);
+    uint32_t header = *(volatile uint32_t *)mapping;
+    unsigned cap_length = header & 0xffu;
     uint32_t hcs = *(volatile uint32_t *)(mapping + 4);
     uint32_t hcc = *(volatile uint32_t *)(mapping + 8);
-    uint16_t version = *(volatile uint16_t *)(mapping + 2);
-    int rc = cap_length < 0x10 || cap_length > 0x80 || version < 0x100 || !(hcs & 15u) ? -EINVAL : 0;
-    if (!rc) rc = take_ownership(pci,hcc);
-    if (rc) { pci_unmap_mmio((void *)mapping,4096); return rc; }
+    unsigned port_count = hcs & EHCI_MAX_PORTS;
+    unsigned register_bytes = cap_length + EHCI_PORTSC + port_count * sizeof(uint32_t);
+    int rc = 0;
+    if (cap_length < 0x10 || cap_length > 0x80 || (cap_length & 3u) ||
+        (header >> 16) < 0x100 || !port_count || register_bytes > mapping_bytes)
+        rc = -EINVAL;
+    else
+        rc = take_ownership(pci,hcc);
+    if (rc) {
+        *unavailable = true;
+        if (!(command & 2u)) pci_config_write16(pci->bus,pci->slot,pci->function,4,command);
+        goto unmap_probe;
+    }
+
     struct ehci_controller *controller = kernel_malloc(sizeof(*controller));
-    if (!controller) { pci_unmap_mmio((void *)mapping,4096); return -ENOMEM; }
+    if (!controller) {
+        rc = -ENOMEM;
+        goto unmap_probe;
+    }
     *controller = (struct ehci_controller){.pci=*pci,.mapping=mapping,.operational=mapping+cap_length,
-        .port_count=hcs&15u,.per_port_power=(hcs&(1u<<4))!=0,.next=controllers,.busy=1};
+        .mapping_bytes=mapping_bytes,.port_count=port_count,.per_port_power=(hcs&(1u<<4))!=0,
+        .next=controllers,.busy=1};
+    rc = controller_halt(controller);
+    if (rc) goto free_probe;
+    if (!pci_device_bar_contains(pci,0,physical,register_bytes)) {
+        *unavailable = true;
+        rc = -EOPNOTSUPP;
+        goto free_probe;
+    }
     rc = module_add_resource(THIS_MODULE,controller_stop,controller_release,controller);
-    if (rc) { pci_unmap_mmio((void *)mapping,4096);kernel_free(controller);return rc; }
+    if (rc) goto free_probe;
     controllers = controller;
-    rc = controller_stop(controller); if (rc) return rc;
-    if (!pci_device_bar_contains(pci,0,physical,4096)) return -EOPNOTSUPP;
+    ehci_write(controller,EHCI_CONFIGFLAG,0);
     ehci_write(controller,EHCI_CMD,EHCI_RESET);
     rc = ehci_wait(controller,EHCI_CMD,EHCI_RESET,0,100); if (rc) return rc;
     uint32_t pages = (sizeof(struct ehci_dma)+4095u)/4096u;
@@ -155,12 +193,21 @@ static int probe(const struct pci_device *pci)
     if (!rc) console_info("[usb] EHCI pci=%u:%u.%u ports=%u USB2 highspeed enabled\n",
         pci->bus,pci->slot,pci->function,controller->port_count);
     return rc;
+
+free_probe:
+    /* No driver-owned DMA has been allocated or published at this point. */
+    kernel_free(controller);
+unmap_probe:
+    pci_unmap_mmio((void *)mapping,mapping_bytes);
+    return rc;
 }
 
 /** @brief Discover EHCI functions during builtin block startup or module initialization. */
 static int initialize(const struct reliefos_driver_kernel_api *api)
 {
     services=api;
+    bool ready = false;
+    int first_unavailable = 0;
     for (uint32_t index=0;;++index) {
         struct reliefos_driver_pci_device found;
         int rc=api->pci_enumerate(index,&found);
@@ -169,10 +216,17 @@ static int initialize(const struct reliefos_driver_kernel_api *api)
         if (found.class_code!=0x0c || found.subclass!=3 || found.prog_if!=0x20) continue;
         struct pci_device pci;
         if (pci_read_device(found.bus,found.slot,found.function,&pci)) return -ENODEV;
-        rc=probe(&pci);
-        if (rc) { console_error("[usb] EHCI pci=%u:%u.%u unavailable error=%d\n",pci.bus,pci.slot,pci.function,rc);return rc; }
+        bool unavailable;
+        rc=probe(&pci,&unavailable);
+        if (!rc) {
+            ready = true;
+            continue;
+        }
+        console_error("[usb] EHCI pci=%u:%u.%u unavailable error=%d\n",pci.bus,pci.slot,pci.function,rc);
+        if (!unavailable) return rc;
+        if (!first_unavailable) first_unavailable = rc;
     }
-    return 0;
+    return ready ? 0 : first_unavailable;
 }
 
 /** @brief Stop all owned controllers; failed STOP retains every hardware allocation. */

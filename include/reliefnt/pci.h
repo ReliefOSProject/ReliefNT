@@ -82,9 +82,8 @@ int pci_find_device(uint16_t vendor_id, uint16_t device_id,
 /** @brief Check a range against one exact device BAR without scanning other BARs.
  * @param device Exact device identity selected by the registered driver.
  * @param bar Zero-based BAR index in the function's header.
- * @param phys Physical start of the range, including page-rounded coverage.
- * @param bytes Nonzero length; the complete page-aligned range must fit the
- * probed BAR size.
+ * @param phys Physical start of the register range.
+ * @param bytes Nonzero length of the register range within the probed BAR.
  * @return True only for that function's implemented memory BAR. Task context
  * under execution ownership after the device has drained; the probe disables
  * PCI decode only while serialized config access is held.
@@ -124,28 +123,41 @@ void pci_unmap_mmio(void *ptr, uint64_t bytes);
  * exact claims share a pointer. Caller drains device/users before exact unmap.
  */
 void *pci_map_mmio(uint64_t phys, uint64_t bytes);
-/** @brief Map covering pages inside one exact, quiesced device memory BAR.
+/** @brief Map a register range inside one exact, quiesced device memory BAR.
  * @param device Exclusive PCI function identity. @param bar Low-dword BAR index.
- * @param phys Page-aligned physical start, which may be inside the BAR.
- * @param bytes Nonzero page-aligned mapping length.
- * @return Owned UC/RW/NX lease or NULL; release with pci_unmap_mmio.
- * Task context under execution ownership. Validates identity and BAR geometry
- * before mapping; never probes another function or trusts a high-dword BIR.
+ * @param phys Physical start, which may be inside the BAR.
+ * @param bytes Nonzero length of the register range.
+ * @return Owned UC/RW/NX pointer to the first requested byte, or NULL.
+ * Task context under execution ownership. The VMM maps covering pages.
+ * Access is limited to the validated byte range. Unmap with the same byte count.
  */
 void *pci_map_device_bar(const struct pci_device *device, uint8_t bar,
                          uint64_t phys, uint64_t bytes);
-/** @brief Map firmware's assigned BAR0 page without probing or changing decode.
+
+/** @brief Map registers from the beginning of one exact, quiesced device BAR.
+ * @param device Exclusive PCI function identity. @param bar Low-dword BAR index.
+ * @param max_bytes Maximum register extent of interest.
+ * @param bytes Receives the lesser of the BAR size and max_bytes, or zero
+ * for an invalid or unassigned BAR. A valid extent is returned on mapping failure.
+ * @return Owned UC/RW/NX pointer, or NULL. Access and release use *bytes.
+ */
+void *pci_map_device_bar_prefix(const struct pci_device *device, uint8_t bar,
+                                uint64_t max_bytes, uint64_t *bytes);
+
+/** @brief Map the page containing the assigned BAR0 without sizing it.
  * @param device Exact present PCI identity retained by the caller.
- * @param phys Expected page-aligned memory BAR0 base, never a caller-chosen range.
- * @return Owned 4096-byte UC/NX lease or NULL. Before firmware handoff the
+ * @param phys Expected memory BAR0 base.
+ * @param bytes Requested prefix within the page, including STOP registers.
+ * @return Owned UC/NX lease or NULL. Before firmware handoff the
  * caller may only read its device's architected capability header within the
  * first 16 bytes. No BAR sizing, decode changes or DMA start occurs here.
  * After handoff, only architected registers required to STOP that device may
  * be used until pci_device_bar_contains validates its full used aperture.
  * Complete that validation before preparing or enabling DMA. Release
- * using pci_unmap_mmio(pointer,4096) after hardware/users drain.
+ * using pci_unmap_mmio(pointer,bytes) after hardware/users drain.
  */
-void *pci_map_firmware_bar0(const struct pci_device *device, uint64_t phys);
+void *pci_map_firmware_bar0(const struct pci_device *device, uint64_t phys,
+                            uint64_t bytes);
 
 /** @brief Size and map an assigned xHCI memory BAR0 before firmware handoff.
  * @param device Exact PCI xHCI function with no active OS driver.

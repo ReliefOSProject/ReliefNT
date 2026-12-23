@@ -630,8 +630,67 @@ static void pci_high_mmio_preserves_physical_ownership(void) {
     uint64_t flags;kernel_execution_lock_irqsave(&flags);
     driver_resources_release(13,false);kernel_execution_unlock_irqrestore(flags);
     assert(!owner_resource_count(13) && !pci_mmio_reference_count() && mm_free_memory_kib()==32*4 && !mapped_heap_objects);
+
+    struct pci_device device={.vendor_id=(uint16_t)cfg[0],.device_id=cfg[0]>>16};
+    cfg[4]=0xc04;bar_masks[4]=0xfffffc04;
+    void *registers=pci_map_device_bar(&device,0,physical+0xc00,0x400);
+    assert(registers && ((uintptr_t)registers&4095u)==0xc00);
+    uint64_t *leaf=kernel_shared_leaf((uintptr_t)registers,false);
+    assert(leaf && (*leaf&RELIEFNT_PHYS_ADDR_MASK)==physical);
+    pci_unmap_mmio(registers,0x400);
+    assert(!pci_mmio_reference_count() && mm_free_memory_kib()==32*4);
+
     cfg[4]=low;cfg[5]=high;bar_masks[4]=mask_low;bar_masks[5]=mask_high;
     puts("high_PCI_BAR_UC_NX_exact_refs_physical_owner_exclusion_and_cleanup PASS");
+}
+
+static void pci_subpage_bars_share_only_covering_page(void)
+{
+    const uint64_t page=0xc0000000, ehci=page+0x400, ahci=page+0x800;
+    struct pci_device usb={.vendor_id=0x8086,.device_id=0x1e2d};
+    struct pci_device sata={.function=1,.vendor_id=0x8086,.device_id=0x1e02};
+    uint32_t usb_id=cfg[0], usb_bar=cfg[4], usb_mask=bar_masks[4];
+    uint32_t sata_id=cfg2[0], sata_bar=cfg2[9], sata_mask=bar_masks[9];
+    cfg[0]=0x1e2d8086;cfg[4]=ehci;bar_masks[4]=0xfffffc00;
+    cfg2[0]=0x1e028086;cfg2[9]=ahci;bar_masks[9]=0xfffff800;
+
+    unsigned writes=configuration_writes;
+    void *firmware=pci_map_firmware_bar0(&usb,ehci,0xc00);
+    assert(firmware && ((uintptr_t)firmware&4095u)==0x400);
+    assert(configuration_writes==writes);
+    assert(!pci_map_firmware_bar0(&usb,ehci,4096));
+    pci_unmap_mmio(firmware,0xc00);
+
+    assert(pci_device_bar_contains(&usb,0,ehci,0x400));
+    assert(pci_device_bar_contains(&sata,5,ahci,0x800));
+    assert(pci_device_bar_contains(&usb,0,ehci+0x3ff,1));
+    assert(!pci_device_bar_contains(&usb,0,ehci+0x3ff,2));
+    assert(!pci_device_bar_contains(&sata,5,ahci,0x801));
+    assert(!pci_map_device_bar(&usb,0,page,4096));
+    assert(!pci_map_mmio(ehci,0x6c));
+
+    void *usb_regs=pci_map_device_bar(&usb,0,ehci,0x6c);
+    uint64_t sata_bytes;
+    void *sata_regs=pci_map_device_bar_prefix(&sata,5,0x1100,&sata_bytes);
+    assert(sata_bytes==0x800);
+    assert(usb_regs && sata_regs && (uintptr_t)sata_regs-(uintptr_t)usb_regs==0x400);
+    assert(((uintptr_t)usb_regs&4095u)==0x400);
+    assert(pci_map_device_bar(&usb,0,ehci,0x6c)==usb_regs);
+    assert(pci_mmio_reference_count()==3);
+
+    uint64_t *pt=paging_trusted_table_alias(kernel_pd[3][0]&RELIEFNT_PHYS_ADDR_MASK);
+    assert((pt[0]&RELIEFNT_PAGE_PCD) && !(pt[1]&RELIEFNT_PAGE_PCD));
+    pci_unmap_mmio(usb_regs,4096);
+    assert(pci_mmio_reference_count()==3);
+    pci_unmap_mmio(usb_regs,0x6c);
+    pci_unmap_mmio(usb_regs,0x6c);
+    assert(pci_mmio_reference_count()==1 && (pt[0]&RELIEFNT_PAGE_PCD));
+    pci_unmap_mmio(sata_regs,sata_bytes);
+    assert(!pci_mmio_reference_count() && !(pt[0]&RELIEFNT_PAGE_PCD));
+
+    cfg[0]=usb_id;cfg[4]=usb_bar;bar_masks[4]=usb_mask;
+    cfg2[0]=sata_id;cfg2[9]=sata_bar;bar_masks[9]=sata_mask;
+    puts("pci_subpage_EHCI_AHCI_BAR_bounds_offsets_and_shared_page_refs PASS");
 }
 /** @brief Exercise PCI resource, cache-lease and DMA ownership contracts.
  * @return Zero after all fixture assertions succeed.
@@ -668,11 +727,11 @@ int main(void) {
     cfg[0x10/4]=0xc0000004;cfg[0x14/4]=0;bar_masks[0x10/4]=0xffffc004;
     struct pci_device firmware_device={.vendor_id=0x8086,.device_id=0x2668};
     unsigned before_config_writes=configuration_writes;
-    void *firmware_page=pci_map_firmware_bar0(&firmware_device,0xc0000000);
+    void *firmware_page=pci_map_firmware_bar0(&firmware_device,0xc0000000,4096);
     assert(firmware_page && configuration_writes==before_config_writes);
-    assert(!pci_map_firmware_bar0(&firmware_device,0xc0001000));
+    assert(!pci_map_firmware_bar0(&firmware_device,0xc0001000,4096));
     firmware_device.device_id^=1;
-    assert(!pci_map_firmware_bar0(&firmware_device,0xc0000000));
+    assert(!pci_map_firmware_bar0(&firmware_device,0xc0000000,4096));
     assert(configuration_writes==before_config_writes);
     pci_unmap_mmio(firmware_page,4096);
     puts("firmware_BAR0_capability_mapping_has_no_PCI_config_writes PASS");
@@ -721,6 +780,7 @@ int main(void) {
     pci_unmap_mmio(mmio,8192); for(unsigned i=0;i<PCI_MMIO_MAX;i++)assert(!pci_mappings[i].refs);
     puts("pci_bar_range_and_mapping_ledger PASS");
     pci_bar2_identity_size_and_restore();
+    pci_subpage_bars_share_only_covering_page();
     puts("module_v1_prefix_is_unchanged PASS");
     dma_mask_is_enforced(); puts("dma_mask_is_enforced PASS");
     struct reliefos_driver_pci_device d={0}; uint32_t h; unsigned count=0;

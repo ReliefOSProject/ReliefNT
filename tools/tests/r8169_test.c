@@ -12,7 +12,7 @@ extern const struct reliefos_driver_module r8169_driver_module;
 
 static uint8_t registers[0x10000];
 static uint16_t mac_ocp[32768], phy_ocp[32768], ephy[128], phy[32];
-static uint32_t csi[1024];
+static uint32_t csi[1024], eri[1024];
 static uint16_t device_id, pci_command, original_command;
 static int multi_mode;
 static const struct reliefnt_netdev_ops *networks[2];
@@ -27,6 +27,9 @@ static uint64_t next_physical = 0x140000000ULL;
 static const uint64_t bar = 0xc000000000ULL;
 static const struct reliefnt_netdev_ops *network;
 static void *network_context;
+static void (*irq_handler)(void *), *irq_context;
+static unsigned irq_frees, rx_notifications;
+static int irq_error;
 void *kernel_malloc(size_t size) { return calloc(1, size); }
 void kernel_free(void *p) { free(p); }
 static struct allocation { uint64_t physical; unsigned pages; void *bytes; } memory[8];
@@ -106,6 +109,10 @@ void rtl_write16(struct rtl_device *d, unsigned offset, uint16_t value)
            !(offset & 1) && offset + 2 <= d->mmio_bytes);
     if (offset == 0x90 && device_id == 0x8125)
         ++kicks;
+    if (offset == 0x3e) {
+        uint16_t current = rtl_read16(d, offset);
+        value = current & (uint16_t)~value;
+    }
     memcpy(registers + offset, &value, 2);
 }
 
@@ -161,6 +168,24 @@ void rtl_write32(struct rtl_device *d, unsigned offset, uint32_t value)
             store32(offset, value & ~0x80000000u);
         } else {
             store32(offset, 0x80000000u | ephy[reg]);
+        }
+    } else if (offset == 0x74) {
+        if (indirect_stuck)
+            return;
+        reg = (value & 0xfffu) / 4;
+        assert(reg < sizeof(eri) / sizeof(eri[0]));
+        unsigned mask = (value >> 12) & 0xfu;
+        if (value & 0x80000000u) {
+            uint32_t old = eri[reg], next = raw32(0x70);
+            for (unsigned byte = 0; byte < 4; ++byte)
+                if (mask & (1u << byte))
+                    old = (old & ~(0xffu << (byte * 8))) |
+                          (next & (0xffu << (byte * 8)));
+            eri[reg] = old;
+            store32(offset, value & ~0x80000000u);
+        } else {
+            store32(0x70, eri[reg]);
+            store32(offset, value | 0x80000000u);
         }
     } else if (offset == 0x68) {
         if (indirect_stuck)
@@ -338,6 +363,32 @@ int driver_register_netdev(const struct reliefnt_netdev_ops *ops, void *context,
     return 0;
 }
 
+void netdev_rx_notify(uint32_t ifindex)
+{
+    assert(ifindex == 2);
+    ++rx_notifications;
+}
+
+static int request_irq(const struct reliefos_driver_pci_device *device,
+                       void (*handler)(void *), void *opaque, uint32_t *handle)
+{
+    assert(device->device_id == 0x8168 && !irq_handler);
+    if (irq_error)
+        return irq_error;
+    irq_handler = handler;
+    irq_context = opaque;
+    *handle = 7;
+    return 0;
+}
+
+static void free_irq(uint32_t handle)
+{
+    assert(handle == 7 && irq_handler);
+    irq_handler = NULL;
+    irq_context = NULL;
+    ++irq_frees;
+}
+
 static void log_message(enum console_log_level level, const char *format, ...)
 {
     (void)level;
@@ -371,16 +422,23 @@ static void fixture(uint16_t id, uint32_t xid)
     memset(phy, 0, sizeof(phy));
     memset(ephy, 0, sizeof(ephy));
     memset(csi, 0, sizeof(csi));
+    memset(eri, 0, sizeof(eri));
     device_id = id;
     pci_command = original_command = 7;
     power_capability = false;
     pmcsr = 0;
     allocation_attempts = allocation_failure = kicks = resets = mdio_accesses = 0;
     reset_stuck = indirect_stuck = mapping_failure = registration_error = teardown_error = 0;
+    irq_handler = NULL;
+    irq_context = NULL;
+    irq_frees = rx_notifications = 0;
+    irq_error = 0;
     network = NULL;
     store32(0x40, xid);
     store32(0, 0x33221102);
     store32(4, 0x5544);
+    eri[0xe0 / 4] = 0x33221102;
+    eri[0xe4 / 4] = 0x5544;
     store32(0x19e0, 0x33221102);
     store32(0x19e4, 0x5544);
     registers[0x6c] = 2;
@@ -389,6 +447,8 @@ static void fixture(uint16_t id, uint32_t xid)
     registers[0xe3] = 1;
     phy[2] = 0x001c;
     phy[3] = 0xc916;
+    phy_ocp[0xa404 / 2] = phy[2];
+    phy_ocp[0xa406 / 2] = phy[3];
     mac_ocp[0xe00e / 2] = 0x2000;
     phy_ocp[0xa420 / 2] = 3;
 }
@@ -519,6 +579,24 @@ static void lifecycle(uint16_t id, uint32_t xid)
     finish();
 }
 
+static void rtl8168h_linux_init_contract(void)
+{
+    fixture(0x8168, 0x54100000);
+    assert(r8169_driver_module.init(&api) == 0 && network);
+
+    /* RTL8168H uses the EPHY and MAC/PHY-OCP paths used by Linux r8169. */
+    assert(ephy[0x1e] == 0x0001 && ephy[0x1d] == 0x0800);
+    assert(ephy[0x05] == 0x2089 && ephy[0x06] == 0x5881);
+    assert(ephy[0x04] == 0x854a && ephy[0x01] == 0x068b);
+    assert(phy_ocp[0xa400 / 2] == 0x1200);
+    assert(phy_ocp[0xa408 / 2] == 0x01e1);
+    assert(phy_ocp[0xa412 / 2] == 0x0300);
+    assert(mac_ocp[0xe052 / 2] == 0x8008);
+    assert(mac_ocp[0xe0d6 / 2] == 0x017f);
+    assert(mac_ocp[0xd420 / 2] == 0x047f);
+    finish();
+}
+
 int main(void)
 {
     assert(r8169_driver_module.kind == RELIEFOS_DRIVER_KIND_NETWORK);
@@ -548,6 +626,7 @@ int main(void)
     lifecycle(0x8125, 0x60900000);
     lifecycle(0x8125, 0x68800000);
     lifecycle(0x8125, 0x68900000);
+    rtl8168h_linux_init_contract();
     /* A sub-page memory BAR can use the same device's legacy I/O BAR. */
     fixture(0x8168, 0x30000000);
     mapping_failure = 1;
@@ -578,6 +657,31 @@ int main(void)
            multi_length==60 && multi_output[0]==0xb2);
     assert(networks[0]->poll(contexts[0],multi_output,sizeof(multi_output),&multi_length)==1 &&
            multi_length==60 && multi_output[0]==0xa1);
+    finish();
+    /* MSI is optional, masks before notification, and is re-armed after RX. */
+    fixture(0x8168, 0x54100000);
+    struct reliefos_driver_kernel_api irq_api = api;
+    irq_api.request_pci_irq = request_irq;
+    irq_api.free_pci_irq = free_irq;
+    assert(r8169_driver_module.init(&irq_api) == 0 && irq_handler);
+    assert(rx_notifications == 1 && (raw32(0x3c) & 0xffu));
+    struct rtl_device *irq_device = network_context;
+    irq_device->rx_data[0] = 0xc7;
+    irq_device->rx[0].command = RTL_DESC_FIRST | RTL_DESC_LAST | 64;
+    store32(0x3e, 1u);
+    irq_handler(irq_context);
+    assert(rx_notifications == 2 && !raw32(0x3c));
+    uint8_t irq_output[128];
+    uint32_t irq_length = 0;
+    assert(network->poll(network_context, irq_output, sizeof(irq_output), &irq_length) == 1);
+    assert(irq_length == 60 && irq_output[0] == 0xc7 && (raw32(0x3c) & 0xffu));
+    finish();
+    assert(!irq_handler && irq_frees == 1);
+    fixture(0x8168, 0x54100000);
+    irq_api.request_pci_irq = request_irq;
+    irq_api.free_pci_irq = free_irq;
+    irq_error = -95;
+    assert(r8169_driver_module.init(&irq_api) == 0 && !irq_handler);
     finish();
     puts("r8169: DMA ring wrap, framing, high addresses, failure rollback and lifecycle passed");
     return 0;

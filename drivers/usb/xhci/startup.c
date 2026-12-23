@@ -1,7 +1,31 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "internal.h"
+#include <reliefnt/console.h>
 
 #define XHCI_STATUS_FATAL ((1u<<2)|(1u<<12))
+#define PANTHER_POINT_USB3_PSSEN 0xd8u
+#define PANTHER_POINT_USB3_PRM 0xdcu
+#define PANTHER_POINT_USB3_PORTS 0x0fu
+
+/* Intel 7 Series/C216 datasheet 326776, §17.1.35–36: the OS may enable
+ * SuperSpeed terminations on the ports permitted by the firmware. This is
+ * independent of XUSB2PR; never reroute live EHCI USB2 devices here. */
+static void enable_panther_point_superspeed(const struct pci_device *pci)
+{
+    if(pci->vendor_id!=0x8086u || pci->device_id!=0x1e31u)return;
+    uint32_t permitted=pci_config_read32(pci->bus,pci->slot,pci->function,PANTHER_POINT_USB3_PRM);
+    if(permitted==UINT32_MAX || !(permitted&=PANTHER_POINT_USB3_PORTS))return;
+    uint32_t enable=pci_config_read32(pci->bus,pci->slot,pci->function,PANTHER_POINT_USB3_PSSEN);
+    if(enable==UINT32_MAX || (enable&permitted)==permitted)return;
+    pci_config_write32(pci->bus,pci->slot,pci->function,PANTHER_POINT_USB3_PSSEN,enable|permitted);
+    uint32_t active=pci_config_read32(pci->bus,pci->slot,pci->function,PANTHER_POINT_USB3_PSSEN);
+    if(active==UINT32_MAX || (active&permitted)!=permitted)
+        console_warn("[usb] xHCI pci=%u:%u.%u SuperSpeed enable incomplete mask=%x readback=%x\n",
+                     pci->bus,pci->slot,pci->function,permitted,active);
+    else
+        console_info("[usb] xHCI pci=%u:%u.%u SuperSpeed ports enabled mask=%x\n",
+                     pci->bus,pci->slot,pci->function,active&PANTHER_POINT_USB3_PORTS);
+}
 
 /* Unlike a generic register wait, start-up must reject fatal status even if
  * HCH has already cleared, or while it remains set waiting for RUN. */
@@ -50,5 +74,6 @@ int xhci_start_rings(struct xhci_controller *controller,uint16_t pci_command)
     xhci_write(controller,op,1u);
     int rc=wait_running(controller,op+4u);
     if(rc)__atomic_store_n(&controller->stop.failed,true,__ATOMIC_RELEASE);
+    else enable_panther_point_superspeed(pci);
     return rc;
 }

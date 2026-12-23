@@ -19,7 +19,7 @@ int ehci_qtd_prepare(struct ehci_controller *controller, struct ehci_qtd *td,
     if (length && (!address || length > 5u * 4096u - (address & 4095u) ||
         !ehci_bus(controller, (uint8_t *)buffer + length - 1u))) return -EINVAL;
     *td = (struct ehci_qtd){.next = EHCI_TERMINATE, .alternate = EHCI_TERMINATE,
-        .token = EHCI_TD_ACTIVE | 3u << 10 | (uint32_t)pid << 8 |
+        .token = EHCI_TD_ACTIVE | EHCI_TD_CERR_MASK | (uint32_t)pid << 8 |
                  length << 16 | (uint32_t)toggle << 31};
     if (length) {
         td->buffer[0] = address;
@@ -36,10 +36,12 @@ void ehci_qh_prepare(struct ehci_qh *qh, const struct usb_device *device,
     *qh = (struct ehci_qh){.link = EHCI_TERMINATE, .next = EHCI_TERMINATE,
         .alternate = EHCI_TERMINATE, .characteristics = device->address |
             (uint32_t)(endpoint & 15u) << 8 | (uint32_t)device->speed << 12 |
-            1u << 14 | (uint32_t)packet << 16 | 4u << 28,
+            1u << 14 | (uint32_t)packet << 16,
         .capabilities = 1u << 30 | (uint32_t)device->hub_address << 16 |
                         (uint32_t)device->hub_port << 23};
-    if (control && device->speed != USB_SPEED_HIGH) qh->characteristics |= 1u << 27;
+    /* Keep NAK reload disabled for full/low-speed split transactions. */
+    if (device->speed == USB_SPEED_HIGH) qh->characteristics |= 4u << 28;
+    else if (control) qh->characteristics |= 1u << 27;
 }
 
 /** @brief Set controller-owned empty schedules before enabling hardware DMA. */
@@ -82,8 +84,8 @@ static int transfer_complete(struct ehci_dma *dma, unsigned count, bool control,
     *complete = false; *actual = 0;
     for (unsigned i = 0; i < count; ++i) {
         uint32_t token = dma->descriptors[i].token;
-        bool failed=(token & (EHCI_TD_HALTED | EHCI_TD_ERRORS))!=0;
-        if ((token & EHCI_TD_ACTIVE) && !failed) return 0;
+        bool halted=(token & EHCI_TD_HALTED)!=0;
+        if ((token & EHCI_TD_ACTIVE) && !halted) return 0;
         uint32_t requested = dma->descriptors[i].reserved[0];
         uint32_t remaining = token >> 16 & 0x7fffu;
         if (remaining > requested) return -EIO;
@@ -91,7 +93,13 @@ static int transfer_complete(struct ehci_dma *dma, unsigned count, bool control,
         *toggle = token >> 31;
         /* A halted qTD may have already completed packets. BOT uses that
          * exact extent to validate CSW residue and interpret short sense. */
-        if (failed) return token & EHCI_TD_ERRORS ? -EIO : -EPIPE;
+        if (halted || (token & EHCI_TD_ERRORS)) {
+            /* CERR nonzero distinguishes a STALL from exhausted bus
+             * retries. XactErr can be sticky from a previous attempt. */
+            if (halted && (token & EHCI_TD_CERR_MASK) &&
+                !(token & (EHCI_TD_ERRORS & ~EHCI_TD_XACTERR)))return -EPIPE;
+            return -EIO;
+        }
         if (remaining) {
             if (!control) { *complete = true; return 0; }
             /* A short control data qTD skips to the status stage. */
@@ -203,7 +211,7 @@ static int tt_prepare(struct usb_device *device, struct ehci_device **hub)
 static int tt_finish(struct usb_device *device, struct ehci_device *hub, int result,
                      uint8_t endpoint, bool control, bool input)
 {
-    /* A pure halted qTD with no error bits is a completed STALL response;
+    /* A completed downstream STALL response needs no TT clear;
      * no split remains in the TT, and some deployed hubs mishandle clearing it. */
     if(!hub || !result || result==-EPIPE)return result;
     hub->tt_value=(endpoint&15u)|((uint16_t)device->address<<4)|

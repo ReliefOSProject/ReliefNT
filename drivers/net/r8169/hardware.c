@@ -131,14 +131,18 @@ int rtl_hardware_probe(struct rtl_device *d)
         return rc;
     }
     /* The firmware-loaded station address is retained before MAC reset. */
-    unsigned mac_offset = d->family == RTL_FAMILY_8125 ? 0x19e0 : 0;
-    uint32_t low = rtl_read32(d, mac_offset);
-    uint16_t high = d->family == RTL_FAMILY_8125 ? rtl_read16(d, mac_offset + 4) :
-        (uint16_t)rtl_read32(d, mac_offset + 4);
-    for (unsigned i = 0; i < 4; ++i)
-        d->mac[i] = low >> (i * 8);
-    d->mac[4] = high;
-    d->mac[5] = high >> 8;
+    if (d->family == RTL_FAMILY_8125) {
+        uint32_t low = rtl_read32(d, 0x19e0);
+        uint16_t high = rtl_read16(d, 0x19e4);
+        for (unsigned i = 0; i < 4; ++i)
+            d->mac[i] = low >> (i * 8);
+        d->mac[4] = high;
+        d->mac[5] = high >> 8;
+    } else {
+        rc = rtl8168_read_mac(d);
+        if (rc)
+            return rc;
+    }
     unsigned any = 0;
     for (unsigned i = 0; i < 6; ++i)
         any |= d->mac[i];

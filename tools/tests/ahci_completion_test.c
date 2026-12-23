@@ -72,8 +72,64 @@ static void *fixture_complete_later(void *argument)
     return NULL;
 }
 
+/* A non-boot port has a live link but no signature until it receives a D2H
+ * Register FIS. Drive that event at a deterministic point in the real wait. */
+static struct ahci_hba_port *signature_port;
+static uint32_t fixture_signature;
+static bool wait_for_comreset, comreset_seen;
+static uint32_t pm_ticks;
+
+bool power_acpi_pm_timer_read(uint32_t *count, uint32_t *mask)
+{
+    assert(signature_port && (signature_port->cmd & AHCI_PORT_CMD_FRE));
+    assert(!(signature_port->cmd & AHCI_PORT_CMD_ST));
+    assert(signature_port->clb && signature_port->fb && !signature_port->ci);
+    *mask = 0xffffffu;
+    pm_ticks += 4000; /* Just over one millisecond, including a test wrap. */
+    *count = pm_ticks & *mask;
+    if ((signature_port->sctl & AHCI_PORT_DET_MASK) == AHCI_PORT_SCTL_COMRESET) {
+        comreset_seen = true;
+    } else if (fixture_signature && (!wait_for_comreset || comreset_seen)) {
+        signature_port->sig = fixture_signature;
+        signature_port->tfd = 0x50;
+    }
+    return true;
+}
+
+static void test_first_signature(void)
+{
+    const uint32_t signatures[] = {AHCI_PORT_SIG_ATA, AHCI_PORT_SIG_ATAPI, 0};
+    for (unsigned i = 0; i < sizeof(signatures) / sizeof(signatures[0]); ++i) {
+        struct ahci_hba_port port = {
+            .ssts = 0x113, .sctl = 0x300, .tfd = 0x7f, .sig = UINT32_MAX,
+        };
+        bool optical = false;
+        signature_port = &port;
+        fixture_signature = signatures[i];
+        wait_for_comreset = i != 0;
+        comreset_seen = false;
+        pm_ticks = 0xffef00;
+        int result = ahci_probe_port(&port, UINT32_MAX, &optical);
+        assert(comreset_seen == wait_for_comreset && port.sctl == 0x300);
+        if (fixture_signature) {
+            assert(!result && optical == (i == 1));
+            assert((port.cmd & (AHCI_PORT_CMD_FRE | AHCI_PORT_CMD_ST)) ==
+                   (AHCI_PORT_CMD_FRE | AHCI_PORT_CMD_ST));
+            assert(!ahci_release_ports());
+        } else {
+            assert(result == -ETIMEDOUT);
+            assert(!(port.cmd & (AHCI_PORT_CMD_FRE | AHCI_PORT_CMD_ST)));
+        }
+        assert(!ahci_dma_find(&port) && !port.fb && !port.clb);
+        assert(!heap_objects && allocated == freed);
+    }
+    signature_port = NULL;
+    puts("AHCI first signature: FRE before ST, ATA/ATAPI, bounded COMRESET and timeout cleanup PASS");
+}
+
 int main(void)
 {
+    test_first_signature();
     struct ahci_hba_port port = {0};
     for (int asynchronous = 0; asynchronous < 2; ++asynchronous) {
         storage_io_async_context = asynchronous;

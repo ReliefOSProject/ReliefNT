@@ -29,7 +29,12 @@ static int send(void *context, const void *frame, uint32_t length)
  * @return One frame, zero or negative errno.
  */
 static int receive(void *context, void *frame, uint32_t capacity, uint32_t *length)
-{ return rtl_receive(context,frame,capacity,length); }
+{
+    struct rtl_device *d = context;
+    int rc = rtl_receive(d, frame, capacity, length);
+    rtl8168_interrupt_complete(d);
+    return rc;
+}
 /** @brief Copy this controller's PCI identity, link and station address.
  * @param context Pinned device. @param out Nullable caller-owned output.
  */
@@ -52,6 +57,8 @@ static const struct reliefnt_netdev_ops ops={
  */
 static int stop_device(struct rtl_device *d)
 {
+    if (d->family == RTL_FAMILY_8168)
+        rtl8168_interrupt_stop(d);
     int rc=rtl_hardware_stop(d);
     if (rc) return rc;
     rtl_free_rings(d);
@@ -100,8 +107,9 @@ static int start(const struct reliefos_driver_kernel_api *api)
             if (!(api->pci_read16(pci.bus,pci.slot,pci.function,4)&4)) rc=-5;
         }
         if (!rc) rc=d->family==RTL_FAMILY_8125 ? rtl8125_start(d) : rtl8168_start(d);
+        uint32_t ifindex = 0;
         if (!rc) {
-            d->active=true; uint32_t ifindex;
+            d->active=true;
             rc=driver_register_netdev(&ops,d,&ifindex);
         }
         if (rc) {
@@ -112,6 +120,8 @@ static int start(const struct reliefos_driver_kernel_api *api)
             devices=d->next; kernel_free(d); continue;
         }
         ++registered;
+        if (d->family == RTL_FAMILY_8168)
+            rtl8168_interrupt_start(d, ifindex);
         api->console_log(CONSOLE_LOG_INFO,
             "[r8169] %02x:%02x.%u %s %04x:%04x XID=%08x MAC=%02x:%02x:%02x:%02x:%02x:%02x; link=%s\n",
             pci.bus,pci.slot,pci.function,d->chip_name,pci.vendor_id,pci.device_id,d->xid,

@@ -22,7 +22,7 @@ int rtl_allocate_rings(struct rtl_device *d)
     for (unsigned i = 0; i < RTL_RX_COUNT; ++i) {
         d->rx[i].address = d->rx_data_physical + (uint64_t)i * RTL_BUFFER_SIZE;
         d->rx[i].options = 0;
-        d->rx[i].command = RTL_DESC_OWN | RTL_BUFFER_SIZE |
+        d->rx[i].command = RTL_DESC_OWN | RTL_RX_DESC_SIZE |
             (i == RTL_RX_COUNT - 1 ? RTL_DESC_EOR : 0);
     }
     for (unsigned i = 0; i < RTL_TX_COUNT; ++i) {
@@ -125,7 +125,7 @@ int rtl_receive(struct rtl_device *d, void *frame, uint32_t capacity, uint32_t *
     uint32_t bytes = wire_length >= 4 ? wire_length - 4 : 0;
     uint32_t errors = RTL_RX_ERROR | (1u << 19) | (1u << 20) | (1u << 22);
     int rc = 1;
-    if (wire_length > RTL_BUFFER_SIZE || bytes > RTL_MAX_FRAME || bytes > capacity)
+    if (wire_length > RTL_RX_DESC_SIZE || bytes > RTL_MAX_FRAME || bytes > capacity)
         rc = -90;
     else if (wire_length < 18 || (status & errors) || d->dropping_fragments ||
              (status & (RTL_DESC_FIRST | RTL_DESC_LAST)) != (RTL_DESC_FIRST | RTL_DESC_LAST))
@@ -139,7 +139,7 @@ int rtl_receive(struct rtl_device *d, void *frame, uint32_t capacity, uint32_t *
     }
     d->rx[index].options = 0;
     __atomic_thread_fence(__ATOMIC_RELEASE);
-    d->rx[index].command = RTL_DESC_OWN | RTL_BUFFER_SIZE |
+    d->rx[index].command = RTL_DESC_OWN | RTL_RX_DESC_SIZE |
         (index == RTL_RX_COUNT - 1 ? RTL_DESC_EOR : 0);
     d->rx_next = (index + 1) % RTL_RX_COUNT;
     kernel_spin_unlock_irqrestore(&d->rx_lock, flags);

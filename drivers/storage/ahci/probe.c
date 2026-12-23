@@ -6,6 +6,7 @@
 #include <reliefnt/pci.h>
 #include <reliefnt/heap.h>
 #include <linux/errno.h>
+#include <stddef.h>
 
 struct ahci_disk {
     struct ahci_disk *next;
@@ -99,8 +100,8 @@ static uint32_t ahci_be32(const uint8_t *bytes)
 static int ahci_probe_disk(struct ahci_controller *controller,unsigned port)
 {
     struct ahci_hba_port *p=&controller->abar->ports[port];
-    bool optical=p->sig==AHCI_PORT_SIG_ATAPI;
-    int rc=ahci_setup_port(p,controller->abar->cap&(1u<<31) ? UINT64_MAX : UINT32_MAX);
+    bool optical;
+    int rc=ahci_probe_port(p,controller->abar->cap&(1u<<31) ? UINT64_MAX : UINT32_MAX,&optical);
     if(rc)return rc;
     controller->ports[port]=ahci_dma_find(p);
     struct block_device_info info={.block_size=optical ? 2048u : 512u,.max_blocks=optical ? 32u : AHCI_MAX_SECTORS,
@@ -146,20 +147,21 @@ static int ahci_probe_disk(struct ahci_controller *controller,unsigned port)
  */
 static int ahci_probe_controller(const struct pci_device *device)
 {
-    uint32_t bar=pci_config_read32(device->bus,device->slot,device->function,0x24);
-    if(!bar || (bar&7u))return -EOPNOTSUPP;
-    uint64_t physical=bar&~15u;
     uint16_t command=pci_config_read16(device->bus,device->slot,device->function,4);
     pci_config_write16(device->bus,device->slot,device->function,4,(command|2u)&~4u);
-    if(!pci_device_bar_contains(device,5,physical,4096))return -EOPNOTSUPP;
-    struct ahci_hba_mem *abar=pci_map_mmio(physical,4096);if(!abar)return -ENOMEM;
+    uint64_t bytes;
+    struct ahci_hba_mem *abar=pci_map_device_bar_prefix(device,5,sizeof(*abar),&bytes);
+    if(!abar)return bytes ? -ENOMEM : -EOPNOTSUPP;
+    const size_t port_base=offsetof(struct ahci_hba_mem,ports);
+    if(bytes<port_base) {
+        pci_unmap_mmio(abar,bytes);
+        return -EOPNOTSUPP;
+    }
     uint32_t implemented=abar->pi;
     unsigned ports=32;while(ports && !(implemented&(1u<<(ports-1))))--ports;
-    size_t bytes=(0x100u+ports*0x80u+4095u)&~4095u;
-    if(bytes>4096) {
-        pci_unmap_mmio(abar,4096);
-        if(!pci_device_bar_contains(device,5,physical,bytes))return -EOPNOTSUPP;
-        abar=pci_map_mmio(physical,bytes);if(!abar)return -ENOMEM;
+    if(bytes<port_base+ports*sizeof(abar->ports[0])) {
+        pci_unmap_mmio(abar,bytes);
+        return -EOPNOTSUPP;
     }
     struct ahci_controller *controller=kernel_malloc(sizeof(*controller));
     if(!controller){pci_unmap_mmio(abar,bytes);return -ENOMEM;}
@@ -174,10 +176,11 @@ static int ahci_probe_controller(const struct pci_device *device)
     pci_config_write16(device->bus,device->slot,device->function,4,command|6u);
     for(unsigned p=0;p<32;++p)if(implemented&(1u<<p)) {
         struct ahci_hba_port *port=&abar->ports[p];
-        if((port->ssts&15u)!=AHCI_PORT_DET_PRESENT || ((port->ssts>>8)&15u)!=AHCI_PORT_IPM_ACTIVE ||
-           (port->sig!=AHCI_PORT_SIG_ATA && port->sig!=AHCI_PORT_SIG_ATAPI))continue;
+        unsigned det=port->ssts&AHCI_PORT_DET_MASK;
+        if(det!=AHCI_PORT_DET_PRESENT && det!=AHCI_PORT_DET_NO_LINK)continue;
         int result=ahci_probe_disk(controller,p);
-        if(result)console_warn("[ahci] unavailable pci=%u:%u.%u port=%u status=%d\n",device->bus,device->slot,device->function,p,result);
+        if(result)console_warn("[ahci] unavailable pci=%u:%u.%u port=%u status=%d ssts=0x%x sig=0x%x tfd=0x%x\n",
+            device->bus,device->slot,device->function,p,result,port->ssts,port->sig,port->tfd);
     }
     ahci_interrupt_start(controller);
     console_info("[ahci] controller pci=%u:%u.%u irq=%s\n",controller->bus,
@@ -197,7 +200,12 @@ static int ahci_init(void)
         struct pci_device device;
         if(pci_read_device(bus,slot,function,&device)){if(!function)break;continue;}
         if(device.class_code==ATA_CLASS_MASS_STORAGE && device.subclass==ATA_SUBCLASS_SATA && device.prog_if==ATA_PROGIF_AHCI) {
-            int result=ahci_probe_controller(&device);if(result && !rc)rc=result;
+            int result=ahci_probe_controller(&device);
+            if(result) {
+                console_warn("[ahci] controller unavailable pci=%u:%u.%u error=%d\n",
+                    device.bus,device.slot,device.function,result);
+                if(!rc)rc=result;
+            }
         }
     }
     return rc;

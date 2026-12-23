@@ -13,7 +13,8 @@ static int32_t motion_x, motion_y;
 static struct framebuffer fb={.available=true,.width=800,.height=600};
 static unsigned transfer_mode, target_error_once, target_partial_once, target_timeout_once,
     target_disconnect_once, clear_fail_once, clear_fail_at, clear_count, target_submits,
-    fail_stop_on_target, fail_stop_wait;
+    fail_stop_on_target, fail_stop_wait, target_retry_in_progress;
+static struct ehci_qtd *retrying_td;
 static struct usb_device *disconnect_target;
 static uint16_t clear_values[16], clear_indices[16];
 static uint8_t clear_hubs[16];
@@ -34,7 +35,7 @@ void ehci_write(struct ehci_controller *controller, unsigned offset, uint32_t va
         clear_hubs[clear_count++]=dma->transfer.characteristics&0x7f;
         if(clear_fail_once || (clear_fail_at && clear_count==clear_fail_at)) {
             if(clear_fail_once)--clear_fail_once;
-            dma->descriptors[0].token|=EHCI_TD_HALTED|8u;return;
+            dma->descriptors[0].token=(dma->descriptors[0].token&~(3u<<10))|EHCI_TD_HALTED|8u;return;
         }
     } else {
         ++target_submits;
@@ -47,15 +48,28 @@ void ehci_write(struct ehci_controller *controller, unsigned offset, uint32_t va
             unsigned bytes=td->token>>16&0x7fffu;assert(bytes>=14);
             unsigned char *pointer=(unsigned char *)dma+td->buffer[0]-controller->dma_phys;
             memset(pointer,0x5a,14);td->token&=~(EHCI_TD_ACTIVE|0x7fff0000u);
-            td->token|=(bytes-14u)<<16|EHCI_TD_HALTED|8u;return;
+            td->token=(td->token&~(3u<<10))|((bytes-14u)<<16)|EHCI_TD_HALTED|8u;return;
         }
-        if(target_error_once) {--target_error_once;dma->descriptors[0].token|=EHCI_TD_HALTED|8u;return;}
+        if(target_error_once) {
+            --target_error_once;
+            dma->descriptors[0].token=(dma->descriptors[0].token&~(3u<<10))|EHCI_TD_HALTED|8u;
+            return;
+        }
+        /* A retryable transaction error is visible while the qTD is active;
+         * complete the retry only when the driver's polling loop waits. */
+        if (target_retry_in_progress) {
+            target_retry_in_progress=0;retrying_td=&dma->descriptors[0];
+            retrying_td->token|=8u;
+            return;
+        }
     }
     unsigned count=control ? 3 : 4;
     for (unsigned i=0;i<count;++i) {
         struct ehci_qtd *td=&dma->descriptors[i];
         unsigned bytes=td->token >> 16 & 0x7fffu;
         if (transfer_mode==2 && !i) {td->token|=EHCI_TD_HALTED;return;}
+        if (transfer_mode==5 && !i) {td->token=(td->token&~(EHCI_TD_ACTIVE|(3u<<10)))|EHCI_TD_HALTED;return;}
+        if (transfer_mode==6 && !i) {td->token=(td->token&~EHCI_TD_ACTIVE)|EHCI_TD_HALTED|8u;return;}
         unsigned received=bytes;
         if (transfer_mode==1 && (!control || i==1)) received=3;
         bool partial_stall=(transfer_mode==3 && !i) || (transfer_mode==4 && i==1);
@@ -82,7 +96,14 @@ int ehci_wait(struct ehci_controller *controller, unsigned offset, uint32_t mask
 }
 static uint32_t pm_count,pm_step=100;
 bool power_acpi_pm_timer_read(uint32_t *count,uint32_t *mask)
-{*mask=0xffffffu;pm_count=(pm_count+pm_step)&*mask;*count=pm_count;return true;}
+{
+    *mask=0xffffffu;pm_count=(pm_count+pm_step)&*mask;*count=pm_count;
+    if(retrying_td && (command&EHCI_ASE) && ++target_retry_in_progress==2u) {
+        retrying_td->token&=~(EHCI_TD_ACTIVE|0x7fff0000u|8u);
+        retrying_td=NULL;target_retry_in_progress=0;
+    }
+    return true;
+}
 const struct framebuffer *framebuffer_get(void) { return &fb; }
 void input_handle_scancode(uint8_t key, uint8_t pressed)
 { ++keys;last_key=key;last_pressed=pressed; }
@@ -119,7 +140,7 @@ int main(void)
     for(unsigned i=0;i<5;++i)assert(!td->buffer[i]);
     struct usb_device device={.address=7,.speed=USB_SPEED_LOW,.hub_address=3,.hub_port=4};
     ehci_qh_prepare(&dma->transfer,&device,0,8,true);
-    assert(dma->transfer.characteristics==(7|(1u<<12)|(1u<<14)|(8u<<16)|(1u<<27)|(4u<<28)));
+    assert(dma->transfer.characteristics==(7|(1u<<12)|(1u<<14)|(8u<<16)|(1u<<27)));
     assert(dma->transfer.capabilities==((1u<<30)|(3u<<16)|(4u<<23)));
     puts("PASS owned 32-bit DMA, five-page qTD extent, zero-length TD, speed/TT/control routing");
     device=(struct usb_device){.host_context=&controller,.address=2,.speed=USB_SPEED_HIGH,
@@ -127,6 +148,7 @@ int main(void)
     uint32_t actual;
     uint8_t request[8]={0x80,6,0,1,0,0,8,0},response[8]={0};
     assert(!device.operations->control(&device,request,response,8,&actual) && actual==8);
+    assert((dma->transfer.characteristics>>28)==4u);
     for(unsigned i=0;i<8;++i)assert(response[i]==0x6c);
     transfer_mode=1;memset(response,0,sizeof(response));
     assert(!device.operations->control(&device,request,response,8,&actual) && actual==3);
@@ -146,6 +168,10 @@ int main(void)
     transfer_mode=4;memset(large,0,EHCI_TRANSFER_BYTES);
     assert(device.operations->bulk(&device,&endpoint,large,EHCI_TRANSFER_BYTES,&actual)==-EPIPE && actual==16384+14);
     assert(large[16384+13]==0x6c && !large[16384+14]);
+    transfer_mode=5;
+    assert(device.operations->control(&device,request,response,8,&actual)==-EIO);
+    transfer_mode=6;
+    assert(device.operations->control(&device,request,response,8,&actual)==-EPIPE);
     assert(!device.operations->acquire(&device));
     assert(device.operations->acquire(&device)==-EAGAIN);device.operations->release(&device);
     device.disconnected=true;
@@ -199,6 +225,9 @@ int main(void)
     assert(split.operations->bulk(&split,&bulk_in,split_data,sizeof(split_data),&actual)==-EPIPE);
     assert(clear_count==0); /* A completed downstream STALL has no pending TT split. */
     transfer_mode=0;
+    target_retry_in_progress=1;
+    assert(!split.operations->bulk(&split,&bulk_in,split_data,sizeof(split_data),&actual));
+    assert(actual==sizeof(split_data) && !retrying_td && !clear_count);
     /* Failed schedule retirement leaves DMA owned by the controller: neither
      * copy partial IN data nor issue a TT recovery request using that DMA. */
     clear_count=0;target_partial_once=1;fail_stop_on_target=1;memset(split_data,0,sizeof(split_data));

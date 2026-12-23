@@ -41,6 +41,11 @@ Gbit/s）。这些值是协议能力声明，不是实测吞吐量；驱动不�
 streams、等时传输或任意 HID report descriptor 解释器，也不涵盖 USB4、Type-C
 供电/角色切换或 USB 电气认证。
 
+EHCI、UHCI 和 xHCI 读取 USB 2.0 Hub 下游端口的 ``wPortStatus`` 时，
+位 8 表示供电，位 9 和位 10 分别表示低速和高速。两位都清零表示全速，
+两位同时置位或全速 Hub 下报高速均拒绝枚举。根端口寄存器和 SuperSpeed
+Hub 使用各自的速率编码。
+
 HID 支持 boot subclass 的键盘和相对鼠标，选择 boot protocol 后使用标准
 8 字节键盘报告和至少 3 字节鼠标报告。鼠标 Y 方向为 USB 的向下为正，
 移除设备时释放仍按下的键和按钮，输出使用已有 Linux evdev 输入 ABI。
@@ -132,6 +137,9 @@ xHCI 按控制器的 AC64 能力限制 DMA 地址，支持 32/64 字节 context�
 页面及至多 512 个 scratchpad；不支持的页面大小或更多 scratchpad 会被拒绝。
 在停止状态下初始化并发布 DMA 后，先启用并确认 bus mastering，然后设置事件环
 大小和 dequeue pointer，最后写入会启动事件环状态机的 ERSTBA，之后再运行控制器。
+Intel Panther Point xHCI（``8086:1e31``）开始运行后，驱动在扫描根端口前
+启用固件通过 USB3PRM 许可的 SuperSpeed 端口；保留原有端口使能状态，不改
+USB2 端口在 EHCI 与 xHCI 之间的路由。
 传输和事件环、context、scratchpad 和 bounce buffer 均由 HCD 拥有。事件必须与
 在途命令或传输的 slot、端点及 TRB 地址匹配；短控制输入还须等待状态阶段。
 无法确认的完成、停止或恢复会保留可能仍被硬件访问的 DMA，而不是将其重用。
@@ -149,8 +157,10 @@ ISO 9660 等本身只读的文件系统在设备移除后仍可正常卸载，�
 下列调度和 Hub 细节适用于 EHCI：
 
 固件接管先只读取已分配 BAR0 的 capability header，通过标准 legacy support
-semaphore 交接，然后停止控制器与 bus mastering，最后探测完整 BAR 范围。
-映射前不会为了探测大小覆盖仍被固件使用的 BAR。
+semaphore 交接，然后停止控制器与 bus mastering。接着按 CAPLENGTH 和端口数
+验证 BAR0 是否覆盖至最后一个 PORTSC 寄存器。页表以 4 KiB 映射，寄存器
+指针保留 BAR 的页内偏移，因此可接纳 1 KiB 等子页 BAR。遇到不兼容的 BAR
+或固件拒绝交接时继续探测其他 EHCI 功能。资源错误与 STOP 失败仍会报告。
 
 所有 QH、qTD、帧表、setup 与数据缓冲来自 HCD 保留的连续页，使用 32 位 DMA
 mask。普通 CPU/栈指针不会直接交给设备；控制和 bulk 使用独占 bounce buffer。
@@ -161,6 +171,8 @@ backing 和模块代码。等待使用独立 ACPI PM timer，不依赖 PIT 中�
 IRQ 只检查已完成 HID 报告、端口变化并安排维护。枚举、hub 请求、端点恢复和
 设备回收在任务上下文运行。系统调用入口、调度器空闲唤醒和用户定时器返回
 均可处理待办；后两者使用调度器专用内核栈，避免维护依赖新的用户系统调用。
+Hub 端口枚举每次连接最多尝试三次，耗尽后等待拔插，不对失败端口反复复位。
+已确认的连接变化才重开重试预算；日志区分端口复位与端点零枚举失败阶段。
 主机 gate 覆盖一条完整 SCSI 事务；忙时返回
 ``EAGAIN``，不会交叉使用另一条请求的端点 toggle、CSW 或 bounce buffer。
 
@@ -169,6 +181,8 @@ think time 估算带宽。高速每微帧最多使用 100 微秒；同一 TT 的
 使用不跨帧的保守窗口，资源不足返回 ``ENOSPC``。Hub 默认 alternate setting
 作为 single-TT 使用。分离事务发生传输错误或中止后，使用实际高速 Hub 的
 ``CLEAR_TT_BUFFER`` 清理；失败状态保留，在该 TT 接收下一条分离事务前重试。
+全速/低速分离事务的异步 QH 不重载 NAK 计数；活动 qTD 的重试状态不算完成。
+用停止状态、错误位和 CERR 区分设备 STALL 与耗尽总线重试的 I/O 错误。
 调度预算中的 10 微秒主机延迟及低速 setup 余量是当前控制器假设；USB 规范
 没有为所有硬件给出同一延迟上界，物理控制器与 Hub 的时序仍需分别验证。
 
@@ -186,6 +200,11 @@ think time 估算带宽。高速每微帧最多使用 100 微秒；同一 TT 的
 ``tools/test_block_registry.py`` 与 ``tools/test_mbr_partitions.py``。
 ``tools/tests/usb_input_probe.c`` 是使用 Linux evdev/POSIX 文件操作的来宾探针。
 完整镜像与虚拟机编排由操作系统仓库提供，不能用宿主脚本通过代替硬件验证。
+
+``tools/test_usb_ehci.py`` 使用 Rapoo ``24ae:4824`` 和 ``24ae:1423``
+的设备与配置描述符，在已供电的高速 Hub 模型中检查全速键盘的 TT 路由、
+高速鼠标的直接传输、模拟 boot 报告和拔出释放。测试模拟 DMA 完成，
+实际 Hub 的分离事务时序及设备固件对协议切换的响应仍需实体机验证。
 
 Hub 采用 USB2 第 11 章及 `USB 3.2 第 10 章
 <https://www.usb.org/document-library/usb-32-revision-11-june-2022>`_ 的类协议。

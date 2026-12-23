@@ -40,6 +40,7 @@
  */
 
 #include "internal.h"
+#include "firmware_8168h_2.h"
 #include <linux/errno.h>
 
 /* Offsets are for the PCI Express gigabit MAC, not RTL8125. */
@@ -61,19 +62,35 @@
 #define R_CFG3              0x54u
 #define R_CFG4              0x55u
 #define R_PHYAR             0x60u
+#define R_CSIDR             0x64u
+#define R_CSIAR             0x68u
+#define R_ERIDR             0x70u
+#define R_ERIAR             0x74u
+#define R_EPHYAR            0x80u
+#define R_OCPDR             0xb0u
+#define R_GPHY_OCP          0xb8u
+#define R_DLLPR             0xd0u
+#define R_MCU               0xd3u
 #define R_PMCH              0x6fu
 #define R_MAX_RX            0xdau
 #define R_CPLUS             0xe0u
+#define R_INTR_MITIGATE     0xe2u
 #define R_RX_DESC_LO        0xe4u
 #define R_RX_DESC_HI        0xe8u
 #define R_EARLY_TX          0xecu
 #define R_MISC              0xf0u
+#define R_MISC_1            0xf2u
 
 #define CMD_TX              0x04u
 #define CMD_RX              0x08u
 #define CMD_RESET           0x10u
 #define CMD_STOP            0x80u
 #define PHY_BUSY            0x80000000u
+#define EPHY_FLAG           0x80000000u
+#define OCP_FLAG            0x80000000u
+#define ERI_FLAG            0x80000000u
+#define ERI_MASK_0011       0x3u
+#define ERI_MASK_1111       0xfu
 #define PHY_RESET           0x8000u
 #define TX_QUEUE_EMPTY      0x00000800u
 #define TX_NORMAL_POLL      0x40u
@@ -85,6 +102,9 @@
 #define HWREV_MASK          0x7c800000u
 #define SPIN_BIT            0x00400000u
 #define POLL_LIMIT          100u
+#define PHY_OCP_BASE        0xa400u
+#define PHY_PAGE_REG        0x1fu
+#define RTL_DEFAULT_MTU     1500u
 
 #define Q_PHY_PM            (1u << 0)
 #define Q_CMD_STOP          (1u << 1)
@@ -111,26 +131,107 @@ static int rtl8168_error(struct rtl_device *d, int error)
     return error;
 }
 
-/** @brief Reset the MAC and wait for the device to acknowledge completion.
- * @param d Mapped device in task context with no spinlock held.
- * @return Zero or -ETIMEDOUT; a failed reset does not establish DMA quiescence.
- */
-static int rtl8168_reset(struct rtl_device *d)
+static int rtl8168_wait_register(struct rtl_device *d, unsigned offset,
+                                 uint32_t mask, uint32_t want)
 {
-    rtl_write8(d, R_COMMAND, CMD_RESET);
     for (unsigned i = 0; i < POLL_LIMIT; ++i) {
-        rtl_delay_us(d, 100);
-        if (!(rtl_read8(d, R_COMMAND) & CMD_RESET))
+        uint32_t value = rtl_read32(d, offset);
+        if (value == UINT32_MAX)
+            return rtl8168_error(d, -ENODEV);
+        if ((value & mask) == want)
             return 0;
+        rtl_delay_us(d, 10);
     }
     return rtl8168_error(d, -ETIMEDOUT);
 }
 
-/** @brief Write a Clause 22 PHY register through the MAC's PHYAR mailbox.
- * @param d Mapped device in task context. @param reg Register index 0 through 31.
- * @param value Register value. @return Zero or -ETIMEDOUT.
- */
-static int rtl8168_phy_write(struct rtl_device *d, unsigned reg, uint16_t value)
+static bool rtl8168_uses_phy_ocp(const struct rtl_device *d)
+{
+    return d->chip_revision >= REV_G;
+}
+
+static int rtl8168_ephy_write(struct rtl_device *d, unsigned reg, uint16_t value)
+{
+    rtl_write32(d, R_EPHYAR, EPHY_FLAG | ((reg & 0x7fu) << 16) | value);
+    int rc = rtl8168_wait_register(d, R_EPHYAR, EPHY_FLAG, 0);
+    if (!rc)
+        rtl_delay_us(d, 10);
+    return rc;
+}
+
+static int rtl8168_ephy_read(struct rtl_device *d, unsigned reg, uint16_t *value)
+{
+    rtl_write32(d, R_EPHYAR, (reg & 0x7fu) << 16);
+    int rc = rtl8168_wait_register(d, R_EPHYAR, EPHY_FLAG, EPHY_FLAG);
+    if (!rc)
+        *value = (uint16_t)rtl_read32(d, R_EPHYAR);
+    return rc;
+}
+
+static int rtl8168_ephy_modify(struct rtl_device *d, unsigned reg,
+                               uint16_t clear, uint16_t set)
+{
+    uint16_t value;
+    int rc = rtl8168_ephy_read(d, reg, &value);
+    if (rc)
+        return rc;
+    return rtl8168_ephy_write(d, reg, (value & (uint16_t)~clear) | set);
+}
+
+static uint32_t rtl8168_ocp_command(unsigned reg)
+{
+    /* The window addresses 16-bit words. reg << 15 is equivalent to
+     * (reg / 2) << 16 for the even addresses used by RTL8168. */
+    return (uint32_t)(reg >> 1) << 16;
+}
+
+static int rtl8168_mac_ocp_write(struct rtl_device *d, unsigned reg,
+                                 uint16_t value)
+{
+    rtl_write32(d, R_OCPDR, OCP_FLAG | rtl8168_ocp_command(reg) | value);
+    return 0;
+}
+
+static int rtl8168_mac_ocp_read(struct rtl_device *d, unsigned reg,
+                                uint16_t *value)
+{
+    rtl_write32(d, R_OCPDR, rtl8168_ocp_command(reg));
+    uint32_t result = rtl_read32(d, R_OCPDR);
+    if (result == UINT32_MAX)
+        return rtl8168_error(d, -ENODEV);
+    *value = (uint16_t)result;
+    return 0;
+}
+
+static int rtl8168_mac_ocp_modify(struct rtl_device *d, unsigned reg,
+                                  uint16_t clear, uint16_t set)
+{
+    uint16_t value;
+    int rc = rtl8168_mac_ocp_read(d, reg, &value);
+    if (rc)
+        return rc;
+    return rtl8168_mac_ocp_write(d, reg, (value & (uint16_t)~clear) | set);
+}
+
+static int rtl8168_phy_ocp_write(struct rtl_device *d, unsigned reg,
+                                 uint16_t value)
+{
+    rtl_write32(d, R_GPHY_OCP, OCP_FLAG | rtl8168_ocp_command(reg) | value);
+    return rtl8168_wait_register(d, R_GPHY_OCP, OCP_FLAG, 0);
+}
+
+static int rtl8168_phy_ocp_read(struct rtl_device *d, unsigned reg,
+                                uint16_t *value)
+{
+    rtl_write32(d, R_GPHY_OCP, rtl8168_ocp_command(reg));
+    int rc = rtl8168_wait_register(d, R_GPHY_OCP, OCP_FLAG, OCP_FLAG);
+    if (!rc)
+        *value = (uint16_t)rtl_read32(d, R_GPHY_OCP);
+    return rc;
+}
+
+static int rtl8168_phy_write_legacy(struct rtl_device *d, unsigned reg,
+                                    uint16_t value)
 {
     rtl_write32(d, R_PHYAR, PHY_BUSY | (reg << 16) | value);
     for (unsigned i = 0; i < POLL_LIMIT; ++i) {
@@ -143,11 +244,8 @@ static int rtl8168_phy_write(struct rtl_device *d, unsigned reg, uint16_t value)
     return rtl8168_error(d, -ETIMEDOUT);
 }
 
-/** @brief Read a Clause 22 PHY register through the bounded PHYAR mailbox.
- * @param d Mapped device in task context. @param reg Register index 0 through 31.
- * @param value Caller-owned output. @return Zero or -ETIMEDOUT.
- */
-static int rtl8168_phy_read(struct rtl_device *d, unsigned reg, uint16_t *value)
+static int rtl8168_phy_read_legacy(struct rtl_device *d, unsigned reg,
+                                   uint16_t *value)
 {
     rtl_write32(d, R_PHYAR, reg << 16);
     for (unsigned i = 0; i < POLL_LIMIT; ++i) {
@@ -158,6 +256,97 @@ static int rtl8168_phy_read(struct rtl_device *d, unsigned reg, uint16_t *value)
             return 0;
         }
         rtl_delay_us(d, 25);
+    }
+    return rtl8168_error(d, -ETIMEDOUT);
+}
+
+static int rtl8168_phy_write(struct rtl_device *d, unsigned reg, uint16_t value)
+{
+    if (rtl8168_uses_phy_ocp(d)) {
+        if (reg == PHY_PAGE_REG) {
+            d->phy_ocp_base = value ? (uint16_t)(value << 4) : PHY_OCP_BASE;
+            return 0;
+        }
+        int offset = (int)reg;
+        if (d->phy_ocp_base != PHY_OCP_BASE)
+            offset -= 0x10;
+        if (offset < 0)
+            return rtl8168_error(d, -EINVAL);
+        return rtl8168_phy_ocp_write(d, d->phy_ocp_base + (unsigned)offset * 2,
+                                     value);
+    }
+    return rtl8168_phy_write_legacy(d, reg, value);
+}
+
+static int rtl8168_phy_read(struct rtl_device *d, unsigned reg, uint16_t *value)
+{
+    if (rtl8168_uses_phy_ocp(d)) {
+        if (reg == PHY_PAGE_REG) {
+            *value = d->phy_ocp_base == PHY_OCP_BASE ? 0 :
+                (uint16_t)(d->phy_ocp_base >> 4);
+            return 0;
+        }
+        int offset = (int)reg;
+        if (d->phy_ocp_base != PHY_OCP_BASE)
+            offset -= 0x10;
+        if (offset < 0)
+            return rtl8168_error(d, -EINVAL);
+        return rtl8168_phy_ocp_read(d, d->phy_ocp_base + (unsigned)offset * 2,
+                                    value);
+    }
+    return rtl8168_phy_read_legacy(d, reg, value);
+}
+
+static int rtl8168_phy_write_paged(struct rtl_device *d, uint16_t page,
+                                   unsigned reg, uint16_t value)
+{
+    uint16_t old_page = 0;
+    int rc = rtl8168_phy_read(d, PHY_PAGE_REG, &old_page);
+    if (rc)
+        return rc;
+    rc = rtl8168_phy_write(d, PHY_PAGE_REG, page);
+    if (!rc)
+        rc = rtl8168_phy_write(d, reg, value);
+    int restore = rtl8168_phy_write(d, PHY_PAGE_REG, old_page);
+    return rc ? rc : restore;
+}
+
+static int rtl8168_phy_read_paged(struct rtl_device *d, uint16_t page,
+                                  unsigned reg, uint16_t *value)
+{
+    uint16_t old_page = 0;
+    int rc = rtl8168_phy_read(d, PHY_PAGE_REG, &old_page);
+    if (rc)
+        return rc;
+    rc = rtl8168_phy_write(d, PHY_PAGE_REG, page);
+    if (!rc)
+        rc = rtl8168_phy_read(d, reg, value);
+    int restore = rtl8168_phy_write(d, PHY_PAGE_REG, old_page);
+    return rc ? rc : restore;
+}
+
+static int rtl8168_phy_modify_paged(struct rtl_device *d, uint16_t page,
+                                    unsigned reg, uint16_t clear, uint16_t set)
+{
+    uint16_t value;
+    int rc = rtl8168_phy_read_paged(d, page, reg, &value);
+    if (rc)
+        return rc;
+    return rtl8168_phy_write_paged(d, page, reg,
+                                   (value & (uint16_t)~clear) | set);
+}
+
+/** @brief Reset the MAC and wait for the device to acknowledge completion.
+ * @param d Mapped device in task context with no spinlock held.
+ * @return Zero or -ETIMEDOUT; a failed reset does not establish DMA quiescence.
+ */
+static int rtl8168_reset(struct rtl_device *d)
+{
+    rtl_write8(d, R_COMMAND, CMD_RESET);
+    for (unsigned i = 0; i < POLL_LIMIT; ++i) {
+        rtl_delay_us(d, 100);
+        if (!(rtl_read8(d, R_COMMAND) & CMD_RESET))
+            return 0;
     }
     return rtl8168_error(d, -ETIMEDOUT);
 }
@@ -215,6 +404,419 @@ static int rtl8168_phy_legacy_dsp(struct rtl_device *d)
     return rc;
 }
 
+enum rtl8168_firmware_opcode {
+    RTL_FW_PHY_READ = 0x0,
+    RTL_FW_DATA_OR = 0x1,
+    RTL_FW_DATA_AND = 0x2,
+    RTL_FW_BACK_JUMP = 0x3,
+    RTL_FW_MDIO_CHANGE = 0x4,
+    RTL_FW_CLEAR_READCOUNT = 0x7,
+    RTL_FW_PHY_WRITE = 0x8,
+    RTL_FW_READCOUNT_SKIP = 0x9,
+    RTL_FW_COMPARE_SKIP = 0xa,
+    RTL_FW_COMPARE_NE_SKIP = 0xb,
+    RTL_FW_WRITE_PREVIOUS = 0xc,
+    RTL_FW_SKIP = 0xd,
+    RTL_FW_DELAY_MS = 0xe,
+};
+
+static uint32_t rtl8168_le32(const uint8_t *bytes)
+{
+    return (uint32_t)bytes[0] | ((uint32_t)bytes[1] << 8) |
+           ((uint32_t)bytes[2] << 16) | ((uint32_t)bytes[3] << 24);
+}
+
+static int rtl8168_apply_h_firmware(struct rtl_device *d)
+{
+    const uint8_t *fw = rtl8168h_2_firmware;
+    const unsigned size = rtl8168h_2_firmware_size;
+    if (size < 45)
+        return rtl8168_error(d, -EINVAL);
+    unsigned checksum = 0;
+    for (unsigned i = 0; i < size; ++i)
+        checksum = (checksum + fw[i]) & 0xffu;
+    if (checksum || rtl8168_le32(fw + 36) > size)
+        return rtl8168_error(d, -EINVAL);
+    unsigned start = rtl8168_le32(fw + 36);
+    unsigned count = rtl8168_le32(fw + 40);
+    if (count > (size - start) / 4u)
+        return rtl8168_error(d, -EINVAL);
+
+    uint32_t previous = 0;
+    unsigned read_count = 0;
+    bool mac_mcu = false;
+    d->mac_ocp_base = 0;
+    for (unsigned index = 0; index < count; ++index) {
+        uint32_t action = rtl8168_le32(fw + start + index * 4u);
+        unsigned opcode = action >> 28;
+        unsigned reg = (action >> 16) & 0x0fffu;
+        uint16_t data = (uint16_t)action;
+        int rc = 0;
+
+        switch (opcode) {
+        case RTL_FW_PHY_READ: {
+            uint16_t read_value = 0;
+            rc = mac_mcu ? rtl8168_mac_ocp_read(d, d->mac_ocp_base + reg,
+                                                &read_value) :
+                rtl8168_phy_read(d, reg, &read_value);
+            previous = read_value;
+            ++read_count;
+            break;
+        }
+        case RTL_FW_DATA_OR:
+            previous |= data;
+            break;
+        case RTL_FW_DATA_AND:
+            previous &= data;
+            break;
+        case RTL_FW_BACK_JUMP:
+            if (reg + 1u > index)
+                return rtl8168_error(d, -EINVAL);
+            index -= reg + 1u;
+            break;
+        case RTL_FW_MDIO_CHANGE:
+            if (data > 1)
+                return rtl8168_error(d, -EINVAL);
+            mac_mcu = data != 0;
+            break;
+        case RTL_FW_CLEAR_READCOUNT:
+            read_count = 0;
+            break;
+        case RTL_FW_PHY_WRITE:
+            if (mac_mcu) {
+                if (reg == PHY_PAGE_REG)
+                    d->mac_ocp_base = data << 4;
+                else
+                    rc = rtl8168_mac_ocp_write(d, d->mac_ocp_base + reg, data);
+            } else {
+                rc = rtl8168_phy_write(d, reg, data);
+            }
+            break;
+        case RTL_FW_READCOUNT_SKIP:
+            if (read_count == data)
+                ++index;
+            break;
+        case RTL_FW_COMPARE_SKIP:
+            if (previous == data)
+                index += reg;
+            break;
+        case RTL_FW_COMPARE_NE_SKIP:
+            if (previous != data)
+                index += reg;
+            break;
+        case RTL_FW_WRITE_PREVIOUS:
+            if (mac_mcu)
+                rc = rtl8168_mac_ocp_write(d, d->mac_ocp_base + reg,
+                                           (uint16_t)previous);
+            else
+                rc = rtl8168_phy_write(d, reg, (uint16_t)previous);
+            break;
+        case RTL_FW_SKIP:
+            index += reg;
+            break;
+        case RTL_FW_DELAY_MS:
+            rtl_delay_us(d, (unsigned)data * 1000u);
+            break;
+        default:
+            return rtl8168_error(d, -EINVAL);
+        }
+        if (rc)
+            return rc;
+        if (index >= count)
+            return rtl8168_error(d, -EINVAL);
+    }
+    /* Linux restores the standard Clause 22 OCP window after firmware. */
+    d->phy_ocp_base = PHY_OCP_BASE;
+    return 0;
+}
+
+static int rtl8168_eri_write(struct rtl_device *d, unsigned address,
+                             unsigned mask, uint32_t value)
+{
+    if ((address & 3u) || !(mask & 0xfu))
+        return rtl8168_error(d, -EINVAL);
+    rtl_write32(d, R_ERIDR, value);
+    rtl_write32(d, R_ERIAR, ERI_FLAG | ((mask & 0xfu) << 12) | address);
+    return rtl8168_wait_register(d, R_ERIAR, ERI_FLAG, 0);
+}
+
+static int rtl8168_eri_read(struct rtl_device *d, unsigned address,
+                            unsigned mask, uint32_t *value)
+{
+    if ((address & 3u) || !(mask & 0xfu))
+        return rtl8168_error(d, -EINVAL);
+    rtl_write32(d, R_ERIAR, ((mask & 0xfu) << 12) | address);
+    int rc = rtl8168_wait_register(d, R_ERIAR, ERI_FLAG, ERI_FLAG);
+    if (!rc)
+        *value = rtl_read32(d, R_ERIDR);
+    return rc;
+}
+
+static int rtl8168_eri_modify(struct rtl_device *d, unsigned address,
+                              unsigned mask, uint32_t clear, uint32_t set)
+{
+    uint32_t value;
+    int rc = rtl8168_eri_read(d, address, ERI_MASK_1111, &value);
+    if (rc)
+        return rc;
+    return rtl8168_eri_write(d, address, mask, (value & ~clear) | set);
+}
+
+static int rtl8168_csi_write(struct rtl_device *d, unsigned address,
+                             uint32_t value)
+{
+    rtl_write32(d, R_CSIDR, value);
+    rtl_write32(d, R_CSIAR, 0x80000000u | 0xf000u |
+                ((uint32_t)d->pci.function << 16) | (address & 0xfffu));
+    return rtl8168_wait_register(d, R_CSIAR, 0x80000000u, 0);
+}
+
+static int rtl8168_csi_read(struct rtl_device *d, unsigned address,
+                            uint32_t *value)
+{
+    rtl_write32(d, R_CSIAR, 0xf000u | ((uint32_t)d->pci.function << 16) |
+                (address & 0xfffu));
+    int rc = rtl8168_wait_register(d, R_CSIAR, 0x80000000u,
+                                   0x80000000u);
+    if (!rc)
+        *value = rtl_read32(d, R_CSIDR);
+    return rc;
+}
+
+static int rtl8168_csi_modify(struct rtl_device *d, unsigned address,
+                              uint32_t clear, uint32_t set)
+{
+    uint32_t value;
+    int rc = rtl8168_csi_read(d, address, &value);
+    if (rc)
+        return rc;
+    return rtl8168_csi_write(d, address, (value & ~clear) | set);
+}
+
+static int rtl8168_set_def_aspm_entry_latency(struct rtl_device *d)
+{
+    /* Linux falls back to CSI when standard PCI extended config is absent. */
+    return rtl8168_csi_modify(d, 0x70c, 0xff000000u, 0x27000000u);
+}
+
+int rtl8168_read_mac(struct rtl_device *d)
+{
+    uint32_t low, high;
+    int rc;
+
+    /* Linux uses ERI 0xe0/0xe4 for RTL8168EVL and later, except EVL. */
+    if (d->chip_revision >= REV_F) {
+        rc = rtl8168_eri_read(d, 0xe0, ERI_MASK_1111, &low);
+        if (rc)
+            return rc;
+        rc = rtl8168_eri_read(d, 0xe4, ERI_MASK_1111, &high);
+        if (rc)
+            return rc;
+        d->mac[0] = low;
+        d->mac[1] = low >> 8;
+        d->mac[2] = low >> 16;
+        d->mac[3] = low >> 24;
+        d->mac[4] = high;
+        d->mac[5] = high >> 8;
+        return 0;
+    }
+
+    low = rtl_read32(d, R_ID0);
+    high = rtl_read32(d, R_ID4);
+    d->mac[0] = low;
+    d->mac[1] = low >> 8;
+    d->mac[2] = low >> 16;
+    d->mac[3] = low >> 24;
+    d->mac[4] = high;
+    d->mac[5] = high >> 8;
+    return 0;
+}
+
+static int rtl8168_h_phy_param(struct rtl_device *d, uint16_t parameter,
+                               uint16_t clear, uint16_t set)
+{
+    int rc = rtl8168_phy_write_paged(d, 0x0a43, 0x13, parameter);
+    if (rc)
+        return rc;
+    return rtl8168_phy_modify_paged(d, 0x0a43, 0x14, clear, set);
+}
+
+static int rtl8168_h_phy_config(struct rtl_device *d)
+{
+    int rc = rtl8168_apply_h_firmware(d);
+    if (rc)
+        return rc;
+    rc = rtl8168_h_phy_param(d, 0x808a, 0x003f, 0x000a);
+    if (rc)
+        return rc;
+    rc = rtl8168_h_phy_param(d, 0x0811, 0, 0x0800);
+    if (rc)
+        return rc;
+    rc = rtl8168_phy_modify_paged(d, 0x0a42, 0x16, 0, 0x0002);
+    if (rc)
+        return rc;
+    /* rtl8168g_enable_gphy_10m() */
+    rc = rtl8168_phy_modify_paged(d, 0x0a44, 0x11, 0, 0x0800);
+    if (rc)
+        return rc;
+
+    /* The ADC bias value is sampled from the MAC OCP window. */
+    rc = rtl8168_mac_ocp_write(d, 0xdd02, 0x807d);
+    if (rc)
+        return rc;
+    uint16_t data1, data2;
+    rc = rtl8168_mac_ocp_read(d, 0xdd02, &data1);
+    if (rc)
+        return rc;
+    rc = rtl8168_mac_ocp_read(d, 0xdd00, &data2);
+    if (rc)
+        return rc;
+    uint16_t ioffset = (uint16_t)(((data2 >> 1) & 0x7ff8u) | (data2 & 7u));
+    if (data1 & 0x80u)
+        ioffset |= 0x8000u;
+    if (ioffset != 0xffffu) {
+        rc = rtl8168_phy_write_paged(d, 0x0bcf, 0x16, ioffset);
+        if (rc)
+            return rc;
+    }
+
+    uint16_t value;
+    rc = rtl8168_phy_read_paged(d, 0x0bcd, 0x16, &value);
+    if (rc)
+        return rc;
+    uint16_t rlen = (value & 0xfu) > 3u ? (uint16_t)((value & 0xfu) - 3u) : 0;
+    value = (uint16_t)(rlen | (rlen << 4) | (rlen << 8) | (rlen << 12));
+    rc = rtl8168_phy_write_paged(d, 0x0bcd, 0x17, value);
+    if (rc)
+        return rc;
+    rc = rtl8168_phy_modify_paged(d, 0x0a44, 0x11, 0x0080, 0);
+    if (rc)
+        return rc;
+    rc = rtl8168_phy_modify_paged(d, 0x0a43, 0x10, 0x0001, 0);
+    if (rc)
+        return rc;
+    rc = rtl8168_phy_modify_paged(d, 0x0a43, 0x10, 0x0004, 0);
+    if (rc)
+        return rc;
+    rc = rtl8168_phy_modify_paged(d, 0x0a4c, 0x15, 0, 0x0040);
+    if (rc)
+        return rc;
+    rc = rtl8168_phy_modify_paged(d, 0x0bf8, 0x12, 0xe000, 0xa000);
+    if (rc)
+        return rc;
+    /* rtl8125_legacy_force_mode() */
+    rc = rtl8168_phy_modify_paged(d, 0x0a5b, 0x12, 0x8000, 0);
+    if (rc)
+        return rc;
+    /* rtl8168g_config_eee_phy() followed by rtl8125_common_config_eee_phy(). */
+    rc = rtl8168_phy_modify_paged(d, 0x0a43, 0x11, 0, 0x0010);
+    if (rc)
+        return rc;
+    rc = rtl8168_phy_modify_paged(d, 0x0a6d, 0x14, 0x0010, 0);
+    if (rc)
+        return rc;
+    rc = rtl8168_phy_modify_paged(d, 0x0a42, 0x14, 0x0080, 0);
+    if (rc)
+        return rc;
+    return rtl8168_phy_modify_paged(d, 0x0a4a, 0x11, 0x0200, 0);
+}
+
+static int rtl8168_h_mac_config(struct rtl_device *d)
+{
+    static const struct {
+        uint8_t reg;
+        uint16_t clear;
+        uint16_t set;
+    } ephy[] = {
+        {0x1e, 0x0800, 0x0001}, {0x1d, 0x0000, 0x0800},
+        {0x05, 0xffff, 0x2089}, {0x06, 0xffff, 0x5881},
+        {0x04, 0xffff, 0x854a}, {0x01, 0xffff, 0x068b},
+    };
+    for (unsigned i = 0; i < sizeof(ephy) / sizeof(ephy[0]); ++i) {
+        int rc = rtl8168_ephy_modify(d, ephy[i].reg, ephy[i].clear, ephy[i].set);
+        if (rc)
+            return rc;
+    }
+
+    /* FIFO and packet-filter settings from rtl_hw_start_8168h_1(). */
+    int rc = rtl8168_eri_write(d, 0xc8, ERI_MASK_1111, (0x08u << 16) | 0x02u);
+    if (rc)
+        return rc;
+    rc = rtl8168_eri_write(d, 0xe8, ERI_MASK_1111, (0x10u << 16) | 0x06u);
+    if (rc)
+        return rc;
+    rc = rtl8168_eri_write(d, 0xcc, 1, 0x38);
+    if (rc)
+        return rc;
+    rc = rtl8168_eri_write(d, 0xd0, 1, 0x48);
+    if (rc)
+        return rc;
+    rc = rtl8168_set_def_aspm_entry_latency(d);
+    if (rc)
+        return rc;
+    rc = rtl8168_eri_modify(d, 0xdc, ERI_MASK_1111, 1, 0);
+    if (rc)
+        return rc;
+    rc = rtl8168_eri_modify(d, 0xdc, ERI_MASK_1111, 0, 1);
+    if (rc)
+        return rc;
+    rc = rtl8168_eri_write(d, 0x5f0, ERI_MASK_0011, 0x4f87);
+    if (rc)
+        return rc;
+    rtl_write32(d, R_MISC, rtl_read32(d, R_MISC) & ~0x00080000u);
+    rc = rtl8168_eri_modify(d, 0xdc, ERI_MASK_1111, 0, 0x001c);
+    if (rc)
+        return rc;
+    rc = rtl8168_eri_write(d, 0xc0, ERI_MASK_0011, 0);
+    if (rc)
+        return rc;
+    rc = rtl8168_eri_write(d, 0xb8, ERI_MASK_0011, 0);
+    if (rc)
+        return rc;
+    rc = rtl8168_eri_modify(d, 0x2fc, ERI_MASK_1111, 0x06, 0x01);
+    if (rc)
+        return rc;
+    rc = rtl8168_eri_modify(d, 0x1b0, ERI_MASK_1111, 0x1000, 0);
+    if (rc)
+        return rc;
+
+    rtl_write8(d, R_DLLPR, rtl_read8(d, R_DLLPR) & (uint8_t)~0x40u);
+    rtl_write8(d, R_MISC_1, rtl_read8(d, R_MISC_1) & (uint8_t)~0x40u);
+    rtl_write8(d, R_DLLPR, rtl_read8(d, R_DLLPR) & (uint8_t)~0x80u);
+    rtl_write8(d, R_CFG3, rtl_read8(d, R_CFG3) & (uint8_t)~0x02u);
+
+    uint16_t saw_count;
+    rc = rtl8168_phy_read_paged(d, 0x0c42, 0x13, &saw_count);
+    if (rc)
+        return rc;
+    saw_count &= 0x3fffu;
+    if (saw_count) {
+        uint16_t timer = (uint16_t)((16000000u / saw_count) & 0x0fffu);
+        rc = rtl8168_mac_ocp_modify(d, 0xd412, 0x0fffu, timer);
+        if (rc)
+            return rc;
+    }
+    rc = rtl8168_mac_ocp_modify(d, 0xe056, 0x00f0, 0);
+    if (rc)
+        return rc;
+    rc = rtl8168_mac_ocp_modify(d, 0xe052, 0x6000, 0x8008);
+    if (rc)
+        return rc;
+    rc = rtl8168_mac_ocp_modify(d, 0xe0d6, 0x01ff, 0x017f);
+    if (rc)
+        return rc;
+    rc = rtl8168_mac_ocp_modify(d, 0xd420, 0x0fffu, 0x047f);
+    if (rc)
+        return rc;
+    rtl8168_mac_ocp_write(d, 0xe63e, 1);
+    rtl8168_mac_ocp_write(d, 0xe63e, 0);
+    rtl8168_mac_ocp_write(d, 0xc094, 0);
+    rc = rtl8168_mac_ocp_write(d, 0xc09e, 0);
+    if (rc)
+        return rc;
+    return rtl8168_mac_ocp_modify(d, 0xc0ac, 0, 0x1f80);
+}
+
 /** @brief Wake and reset the copper PHY, then advertise standard link modes.
  * @param d Identified mapped device; task context, no spinlock held.
  * @return Zero, -EIO, or -ETIMEDOUT. Link negotiation continues asynchronously.
@@ -224,6 +826,8 @@ static int rtl8168_setup_phy(struct rtl_device *d)
     uint16_t bmcr = 0, id1, id2;
     int rc;
 
+    if (rtl8168_uses_phy_ocp(d) && !d->phy_ocp_base)
+        d->phy_ocp_base = PHY_OCP_BASE;
     if (d->quirks & Q_PHY_PM)
         rtl_write8(d, R_PMCH, rtl_read8(d, R_PMCH) | 0x80u);
     rc = rtl8168_phy_write(d, 0x1f, 0);
@@ -271,7 +875,12 @@ static int rtl8168_setup_phy(struct rtl_device *d)
     rc = rtl8168_phy_write(d, 0x09, 0x0300u);
     if (rc)
         return rc;
-    return rtl8168_phy_write(d, 0x00, 0x1200u);
+    rc = rtl8168_phy_write(d, 0x00, 0x1200u);
+    if (rc)
+        return rc;
+    if (d->chip_revision == REV_H)
+        rc = rtl8168_h_phy_config(d);
+    return rc;
 }
 
 /** @brief Identify only PCI 10ec:8168 and a known OpenBSD MAC revision family.
@@ -353,6 +962,9 @@ int rtl8168_start(struct rtl_device *d)
     if (rc)
         return rc;
 
+    d->phy_ocp_base = PHY_OCP_BASE;
+    d->mac_ocp_base = 0;
+
     /* C+ mode must be the first configuration after reset. */
     rtl_write16(d, R_CPLUS, CPLUS_BASE);
     rtl_write16(d, R_IMR, 0);
@@ -371,20 +983,28 @@ int rtl8168_start(struct rtl_device *d)
             rtl_write8(d, R_CFG4, rtl_read8(d, R_CFG4) | jumbo_bit);
         }
     }
-    rtl_write8(d, R_CFG_LOCK, 0);
-
     rc = rtl8168_setup_phy(d);
     if (rc)
         return rc;
+
+    if (d->chip_revision == REV_H) {
+        rc = rtl8168_mac_ocp_write(d, 0xe048, RTL_DEFAULT_MTU + 14u + 0x20u);
+        if (rc)
+            return rc;
+        rc = rtl8168_h_mac_config(d);
+        if (rc)
+            return rc;
+    }
 
     rtl_write32(d, R_RX_DESC_HI, (uint32_t)(d->rx_physical >> 32));
     rtl_write32(d, R_RX_DESC_LO, (uint32_t)d->rx_physical);
     rtl_write32(d, R_TX_DESC_HI, (uint32_t)(d->tx_physical >> 32));
     rtl_write32(d, R_TX_DESC_LO, (uint32_t)d->tx_physical);
-    if (d->quirks & Q_RXDV_GATE)
-        rtl_write32(d, R_MISC, rtl_read32(d, R_MISC) & ~0x00080000u);
-    rtl_write32(d, R_TX_CONFIG, TX_BASE_CONFIG);
-    rtl_write8(d, R_EARLY_TX, 16);
+    uint32_t tx_config = TX_BASE_CONFIG;
+    if (d->chip_revision >= REV_E_VL)
+        tx_config |= 1u << 7; /* TXCFG_AUTO_FIFO */
+    rtl_write32(d, R_TX_CONFIG, tx_config);
+    rtl_write8(d, R_EARLY_TX, d->chip_revision >= REV_E_VL ? 0x27u : 0x3fu);
     rxcfg = RX_BASE_CONFIG | RX_FILTER;
     if (d->quirks & Q_EARLY_OFF)
         rxcfg |= 0x00003800u;
@@ -394,8 +1014,10 @@ int rtl8168_start(struct rtl_device *d)
     rtl_write32(d, R_MAR4, 0xffffffffu);
     rtl_write32(d, R_RX_CONFIG, rxcfg);
     rtl_write32(d, R_MISSED, 0);
-    rtl_write16(d, R_MAX_RX, (d->quirks & Q_JUMBO_V2) ? 16383u : RTL_BUFFER_SIZE);
+    rtl_write16(d, R_MAX_RX, RTL_BUFFER_SIZE);
     rtl_write8(d, R_CFG1, rtl_read8(d, R_CFG1) | 0x20u);
+    rtl_write16(d, R_INTR_MITIGATE, 0);
+    rtl_write8(d, R_CFG_LOCK, 0);
 
     /* Descriptor contents and both halves of their addresses precede DMA. */
     __atomic_thread_fence(__ATOMIC_RELEASE);

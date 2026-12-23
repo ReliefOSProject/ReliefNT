@@ -4,6 +4,7 @@
 #include <reliefnt/pci.h>
 #include <reliefnt/time.h>
 #include <reliefnt/usb.h>
+#include <reliefnt/usb_device.h>
 #include <reliefnt/usb_hid.h>
 #include <reliefnt/driver_module.h>
 #include <linux/errno.h>
@@ -81,7 +82,6 @@
 
 #define USB_HUB_PORT_CONNECTION 0x0001u
 #define USB_HUB_PORT_ENABLE 0x0002u
-#define USB_HUB_PORT_LOW_SPEED 0x0100u
 #define USB_HUB_PORT_POWER 8u
 #define USB_HUB_PORT_RESET 4u
 #define USB_HUB_C_PORT_CONNECTION 16u
@@ -612,7 +612,9 @@ static int uhci_hub_reset_port(struct uhci_controller *controller,
     if (!(status & USB_HUB_PORT_ENABLE)) {
         return -1;
     }
-    *low_speed = (uint8_t)((status & USB_HUB_PORT_LOW_SPEED) != 0);
+    uint8_t speed;
+    if (!usb2_hub_port_speed(status, USB_SPEED_FULL, &speed)) return -EPROTO;
+    *low_speed = speed == USB_SPEED_LOW;
     return 0;
 }
 

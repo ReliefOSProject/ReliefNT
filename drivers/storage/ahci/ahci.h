@@ -32,6 +32,13 @@ int ahci_read_lba_retry(struct ahci_hba_port *port, uint64_t lba, uint32_t secto
  * @return Zero or native errno; failed STOP retains/quarantines all old pages.
  */
 int ahci_setup_port(struct ahci_hba_port *port, uint64_t mask);
+/** @brief Enable FIS reception and classify an attached ATA/ATAPI device before ST.
+ * @param port Stable mapped port with no registered I/O, controller owned by the driver.
+ * @param mask Inclusive controller DMA limit.
+ * @param optical Receives whether the ready device is ATAPI on success.
+ * @return Zero or probe/STOP error. On failure backing is released only after STOP.
+ */
+int ahci_probe_port(struct ahci_hba_port *port, uint64_t mask, bool *optical);
 /** @brief STOP and release driver ports after external users/admission drain.
  * @return Zero or -EIO, retaining failed ports for retry; transport lock required.
  */

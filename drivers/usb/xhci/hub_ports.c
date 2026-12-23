@@ -106,12 +106,7 @@ static int port_speed(struct xhci_device *device,const struct hub_port_status *s
             if(rate==10000000000ull || rate==20000000000ull)speed=USB_SPEED_SUPER_PLUS;
             else if(rate!=5000000000ull)return -EOPNOTSUPP;
         }
-    } else {
-        if((status->status&0x600u)==0x600u)return -EPROTO;
-        speed=(status->status&0x400u) ? USB_SPEED_HIGH :
-              (status->status&0x200u) ? USB_SPEED_LOW : USB_SPEED_FULL;
-        if(device->usb.speed==USB_SPEED_FULL && speed==USB_SPEED_HIGH)return -EPROTO;
-    }
+    } else if(!usb2_hub_port_speed(status->status,device->usb.speed,&speed))return -EPROTO;
     const struct xhci_protocol *protocol=&device->controller->protocol[device->usb.root_port];
     for(unsigned id=1;id<16;++id)
         if((protocol->valid_speeds&(1u<<id)) && protocol->speeds[id]==speed &&

@@ -14,6 +14,7 @@
 #define EHCI_MAX_HID 32u
 #define EHCI_MAX_INTERFACES USB_MAX_INTERFACES
 #define EHCI_MAX_PORTS 15u
+#define EHCI_HUB_MAX_PORTS 127u
 #define EHCI_MAX_CONFIG USB_MAX_CONFIG
 #define EHCI_TRANSFER_BYTES 65536u
 #define EHCI_QTD_COUNT 8u
@@ -45,6 +46,8 @@
 #define EHCI_TD_ACTIVE (1u << 7)
 #define EHCI_TD_HALTED (1u << 6)
 #define EHCI_TD_ERRORS (0x3cu)
+#define EHCI_TD_XACTERR (1u << 3)
+#define EHCI_TD_CERR_MASK (3u << 10)
 #define EHCI_PID_OUT 0u
 #define EHCI_PID_IN 1u
 #define EHCI_PID_SETUP 2u
@@ -76,6 +79,7 @@ struct ehci_device {
     struct usb_storage *storage[EHCI_MAX_INTERFACES];
     struct usb_printer *printers[EHCI_MAX_INTERFACES];
     uint8_t parent_port, hub_ports, depth, storage_count, printer_count;
+    uint8_t hub_attempts[EHCI_HUB_MAX_PORTS];
     /* Single-TT altsetting: unresolved bulk/control clears block this route. */
     uint16_t tt_value;
     uint8_t tt_pending;
@@ -99,6 +103,7 @@ struct ehci_controller {
     struct ehci_controller *next;
     struct pci_device pci;
     volatile uint8_t *mapping, *operational;
+    unsigned mapping_bytes;
     struct ehci_dma *dma;
     uint64_t dma_phys;
     struct usb_host *host;

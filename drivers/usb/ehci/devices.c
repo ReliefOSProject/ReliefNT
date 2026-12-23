@@ -38,18 +38,21 @@ int ehci_device_attach(struct ehci_controller *controller, struct ehci_device *p
         device->usb.hub_port=parent->usb.speed==USB_SPEED_HIGH ? parent_port : parent->usb.hub_port;
     }
     uint8_t descriptor[18]; uint32_t actual=0;
+    const char *stage="descriptor-at-zero";
     int rc=ehci_request(&device->usb,0x80,6,0x100,0,descriptor,8,&actual);
     if (rc || actual!=8 || descriptor[0]!=18 || descriptor[1]!=1) { rc=rc ? rc : -EPROTO;goto fail; }
     unsigned packet=descriptor[7];
     if ((speed==USB_SPEED_HIGH && packet!=64) || (speed==USB_SPEED_LOW && packet!=8) ||
         (packet!=8 && packet!=16 && packet!=32 && packet!=64)) { rc=-EPROTO;goto fail; }
     device->usb.ep0_max_packet=packet;
+    stage="set-address";
     unsigned address=allocate_address(controller);
     if (!address) {rc=-ENOSPC;goto fail;}
     rc=ehci_request(&device->usb,0,5,address,0,NULL,0,&actual);
     if (rc) { controller->addresses[address/64]&=~(1ull<<(address%64));goto fail; }
     device->usb.address=address;
     ehci_delay(2);
+    stage="device-descriptor";
     rc=ehci_request(&device->usb,0x80,6,0x100,0,descriptor,sizeof(descriptor),&actual);
     if (rc || actual!=sizeof(descriptor) || descriptor[0]!=18 || descriptor[1]!=1 || !descriptor[17]) {
         rc=rc ? rc : -EPROTO;goto fail;
@@ -57,6 +60,7 @@ int ehci_device_attach(struct ehci_controller *controller, struct ehci_device *p
     device->usb.vendor=descriptor[8]|(uint16_t)descriptor[9]<<8;
     device->usb.product=descriptor[10]|(uint16_t)descriptor[11]<<8;
     bool hub=descriptor[4]==9;
+    stage="configuration-descriptor";
     uint8_t *bytes=kernel_malloc(EHCI_MAX_CONFIG);
     struct usb_config *config=kernel_malloc(sizeof(*config));
     if (!bytes || !config) { kernel_free(bytes);kernel_free(config);rc=-ENOMEM;goto fail; }
@@ -66,8 +70,8 @@ int ehci_device_attach(struct ehci_controller *controller, struct ehci_device *p
     if (!rc && (total<9 || total>EHCI_MAX_CONFIG))rc=-EOPNOTSUPP;
     if (!rc) rc=ehci_request(&device->usb,0x80,6,0x200,0,bytes,total,&actual);
     if (!rc && actual!=total)rc=-EPROTO;
-    if (!rc) rc=usb_parse_configuration(bytes,total,speed,config);
-    if (!rc) rc=ehci_request(&device->usb,0,9,config->value,0,NULL,0,&actual);
+    if (!rc) {stage="parse-configuration";rc=usb_parse_configuration(bytes,total,speed,config);}
+    if (!rc) {stage="set-configuration";rc=ehci_request(&device->usb,0,9,config->value,0,NULL,0,&actual);}
     kernel_free(bytes);
     if (rc) {kernel_free(config);goto fail;}
     device->next=controller->devices;controller->devices=device;
@@ -108,6 +112,10 @@ int ehci_device_attach(struct ehci_controller *controller, struct ehci_device *p
     }
     return controller->failed ? -EIO : 0;
 fail:
+    if(rc!=-ENODEV)
+        console_warn("[usb] EHCI pci=%u:%u.%u root_port=%u hub=%u port=%u speed=%u address=%u stage=%s error=%d\n",
+            controller->pci.bus,controller->pci.slot,controller->pci.function,root_port+1,
+            parent ? parent->usb.address : 0,parent_port,speed,device->usb.address,stage,rc);
     if (device->usb.address)
         controller->addresses[device->usb.address/64]&=~(1ull<<(device->usb.address%64));
     kernel_free(device);return rc;

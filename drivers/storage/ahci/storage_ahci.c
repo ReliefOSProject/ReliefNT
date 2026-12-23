@@ -6,6 +6,8 @@
 #include <reliefnt/syscall.h>
 #include <reliefnt/time.h>
 #include <reliefnt/storage_wait.h>
+#include <reliefnt/power.h>
+#include <linux/errno.h>
 
 /* The transport lock serializes one command across ports. Pending records keep
  * caller pointers only as identity; DMA always targets independently owned pages. */
@@ -222,13 +224,13 @@ int ahci_stop_port(struct ahci_hba_port *port)
     return -5;
 }
 
-/** @brief Initialize/recover a port with independently owned physical DMA pages.
+/** @brief Prepare owned command/FIS buffers and start only FIS reception.
  * @param port Mapped AHCI port under transport exclusion/BSP boot.
  * @param mask Inclusive controller DMA limit derived from CAP.S64A.
  * @return Zero, -EIO for failed STOP, or allocation/argument errno. Failed STOP
- * quarantines and retains old backing; descriptor publication follows reset.
+ * quarantines and retains old backing. The command engine stays stopped.
  */
-int ahci_setup_port(struct ahci_hba_port *port, uint64_t mask)
+static int ahci_prepare_port(struct ahci_hba_port *port, uint64_t mask)
 {
     struct ahci_port_dma *dma = ahci_dma_find(port);
     if (ahci_stop_port(port)) {
@@ -250,8 +252,98 @@ int ahci_setup_port(struct ahci_hba_port *port, uint64_t mask)
     port->serr = 0xffffffffu;
     ahci_memory_barrier();
     port->cmd |= AHCI_PORT_CMD_FRE;
-    port->cmd |= AHCI_PORT_CMD_ST;
     return 0;
+}
+
+/** @brief Reconfigure the buffers and restart an already classified port. */
+int ahci_setup_port(struct ahci_hba_port *port, uint64_t mask)
+{
+    int result = ahci_prepare_port(port, mask);
+    if (!result) port->cmd |= AHCI_PORT_CMD_ST;
+    return result;
+}
+
+/** @brief Poll for an initial signature with FRE set and ST clear. */
+static int ahci_wait_signature(struct ahci_hba_port *port, unsigned milliseconds,
+                               bool after_reset, bool *optical)
+{
+    uint32_t start, mask;
+    bool timed = power_acpi_pm_timer_read(&start, &mask);
+    uint32_t limit = ((uint64_t)milliseconds * ACPI_PM_TIMER_HZ + 999u) / 1000u;
+    for (uint32_t i = 0; i < AHCI_WAIT_SPINS; ++i) {
+        uint32_t status = port->ssts;
+        if ((status & AHCI_PORT_DET_MASK) == AHCI_PORT_DET_PRESENT &&
+            ((status >> 8) & 15u) == AHCI_PORT_IPM_ACTIVE) {
+            /* DIAG.X must be clear for the initial Register FIS to update PxTFD. */
+            if (after_reset) { port->serr = UINT32_MAX; after_reset = false; }
+            uint32_t signature = port->sig;
+            if (signature && signature != UINT32_MAX &&
+                !(port->tfd & (AHCI_PORT_TFD_BSY | AHCI_PORT_TFD_DRQ))) {
+                if (signature != AHCI_PORT_SIG_ATA && signature != AHCI_PORT_SIG_ATAPI)
+                    return -EOPNOTSUPP;
+                *optical = signature == AHCI_PORT_SIG_ATAPI;
+                return 0;
+            }
+        }
+        if (timed && !(i & 31u)) {
+            uint32_t now, current_mask;
+            if (!power_acpi_pm_timer_read(&now, &current_mask) || current_mask != mask ||
+                ((now - start) & mask) >= limit) break;
+        }
+        ahci_cpu_relax();
+    }
+    return -ETIMEDOUT;
+}
+
+/** @brief Retrain one attached SATA link with command processing stopped.
+ * Keep owned FRE buffers active for the new signature. Use a reference clock
+ * independent of interrupts to hold COMRESET for at least 1 ms (AHCI §10.4.2).
+ */
+static int ahci_port_comreset(struct ahci_hba_port *port)
+{
+    uint32_t start, mask;
+    if (!power_acpi_pm_timer_read(&start, &mask)) return -EOPNOTSUPP;
+    uint32_t control = port->sctl & ~AHCI_PORT_DET_MASK;
+    port->sctl = control | AHCI_PORT_SCTL_COMRESET;
+    (void)port->sctl;
+    int result = -ETIMEDOUT;
+    if (power_acpi_pm_timer_read(&start, &mask)) {
+        for (uint32_t i = 0; i < AHCI_WAIT_SPINS; ++i) {
+            uint32_t now, current_mask;
+            if (!power_acpi_pm_timer_read(&now, &current_mask) || current_mask != mask) break;
+            if (((now - start) & mask) >= (ACPI_PM_TIMER_HZ + 999u) / 1000u) {
+                result = 0;
+                break;
+            }
+            ahci_cpu_relax();
+        }
+    }
+    port->sctl = control;
+    return result;
+}
+
+/** @brief Receive a signature before classifying a port or starting commands. */
+int ahci_probe_port(struct ahci_hba_port *port, uint64_t mask, bool *optical)
+{
+    int result = ahci_prepare_port(port, mask);
+    if (result) return result;
+    /* A PHY can be active even if firmware never enabled FIS reception (for
+     * example when booting USB). Only a ready taskfile and a received signature
+     * prove that we can send commands. Recover once if no initial FIS arrives. */
+    result = ahci_wait_signature(port, 100, false, optical);
+    if (result == -ETIMEDOUT) {
+        result = ahci_port_comreset(port);
+        if (!result) result = ahci_wait_signature(port, 2000, true, optical);
+    }
+    if (!result) {
+        port->cmd |= AHCI_PORT_CMD_ST;
+        return 0;
+    }
+    /* FRE is DMA too: a failed STOP must keep the receive buffer owned. */
+    int stop = ahci_stop_port(port);
+    if (stop) return stop;
+    ahci_release_stopped_port(port);
+    return result;
 }
 
 /** @brief Stop and release idle driver ports, retaining every failed-stop object.

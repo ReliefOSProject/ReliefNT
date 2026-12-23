@@ -18,7 +18,7 @@ static void r8169_exit(void)
 
 module_init(r8169_register);
 module_exit(r8169_exit);
-MODULE_LICENSE("Apache-2.0 AND ISC AND BSD-4-Clause AND LicenseRef-Realtek-Firmware");
+MODULE_LICENSE("Apache-2.0 AND ISC AND BSD-4-Clause AND LicenseRef-Realtek-Firmware AND LicenseRef-Realtek-r8169-Firmware");
 MODULE_DESCRIPTION("ReliefNT Realtek RTL8111/8168 Gigabit and RTL8125 2.5GbE Ethernet");
 MODULE_ALIAS("pci:v000010ECd00008168sv*sd*bc*sc*i*");
 MODULE_ALIAS("pci:v000010ECd00008125sv*sd*bc*sc*i*");

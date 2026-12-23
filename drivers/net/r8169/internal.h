@@ -7,8 +7,9 @@
 
 #define RTL_RX_COUNT 256u
 #define RTL_TX_COUNT 256u
-#define RTL_BUFFER_SIZE 2048u
-#define RTL_MAX_FRAME 1518u
+#define RTL_BUFFER_SIZE 16384u
+#define RTL_RX_DESC_SIZE (RTL_BUFFER_SIZE - 1u)
+#define RTL_MAX_FRAME (RTL_RX_DESC_SIZE - 4u)
 #define RTL_RX_PAGES (RTL_RX_COUNT * RTL_BUFFER_SIZE / 4096u)
 #define RTL_TX_PAGES (RTL_TX_COUNT * RTL_BUFFER_SIZE / 4096u)
 #define RTL_DESC_OWN (1u << 31)
@@ -43,16 +44,20 @@ struct rtl_device {
     int io_error;
     uint16_t original_command;
     uint16_t io_base;
+    uint16_t phy_ocp_base;
+    uint16_t mac_ocp_base;
     bool command_saved;
     bool present;
     bool active;
     bool dropping_fragments;
+    bool irq_masked;
     uint8_t mac[6];
     uint64_t rx_physical, tx_physical, rx_data_physical, tx_data_physical;
     volatile struct rtl_descriptor *rx, *tx;
     uint8_t *rx_data, *tx_data;
     unsigned rx_next, tx_next, tx_clean;
-    struct kernel_spinlock rx_lock, tx_lock;
+    uint32_t irq_handle, irq_ifindex;
+    struct kernel_spinlock rx_lock, tx_lock, irq_lock;
 };
 
 /** @brief Read one byte from the device's memory or legacy I/O BAR.
@@ -100,11 +105,24 @@ int rtl8168_identify(struct rtl_device *d);
  * @return Zero with RX/TX running, or negative errno retaining resources for stop.
  */
 int rtl8168_start(struct rtl_device *d);
+
+/** @brief Read the station address using the Linux r8169 register path. */
+int rtl8168_read_mac(struct rtl_device *d);
 /** @brief Quiesce and reset the gigabit MAC before releasing any DMA memory.
  * @param d Identified device, including partially initialized state.
  * @return Zero on confirmed reset, or negative errno requiring resource retention.
  */
 int rtl8168_stop(struct rtl_device *d);
+
+/** @brief Prepare an optional MSI receive interrupt after the netdev exists.
+ * @param d Running device with interrupts masked. @param ifindex Netdev token.
+ * MSI failure leaves the polling path usable and is intentionally nonfatal.
+ */
+void rtl8168_interrupt_start(struct rtl_device *d, uint32_t ifindex);
+/** @brief Re-enable a masked interrupt after the poller drained RX work. */
+void rtl8168_interrupt_complete(struct rtl_device *d);
+/** @brief Mask, synchronize and release the optional MSI lease. */
+void rtl8168_interrupt_stop(struct rtl_device *d);
 
 /** @brief Identify a supported RTL8125 MAC using TxConfig's hardware revision.
  * @param d Mapped device with xid set before reset.

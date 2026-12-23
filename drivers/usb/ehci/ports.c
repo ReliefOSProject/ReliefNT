@@ -3,6 +3,8 @@
 #include <reliefnt/console.h>
 #include <reliefnt/time.h>
 
+#define HUB_ATTACH_ATTEMPTS 3u
+
 /** @brief Write only intentional port changes without echoing W1C status. */
 static void port_update(struct ehci_controller *controller, unsigned port,
                           uint32_t set, uint32_t clear, uint32_t acknowledge)
@@ -56,18 +58,23 @@ static int hub_status(struct ehci_device *hub,unsigned port,uint16_t *status,uin
     return 0;
 }
 
-/** @brief Clear only hub change features reported by GET_PORT_STATUS. */
-static void hub_ack(struct ehci_device *hub,unsigned port,uint16_t change)
+/** @brief Acknowledge reported changes, returning failures to clear the connection change. */
+static int hub_ack(struct ehci_device *hub,unsigned port,uint16_t change)
 {
+    int connection_rc=0;
     for(unsigned bit=0;bit<5;++bit)if(change&(1u<<bit)) {
-        uint32_t actual;(void)ehci_request(&hub->usb,0x23,1,16u+bit,port,NULL,0,&actual);
+        uint32_t actual;int rc=ehci_request(&hub->usb,0x23,1,16u+bit,port,NULL,0,&actual);
+        if(!bit)connection_rc=rc;
     }
+    return connection_rc;
 }
 
 /** @brief Reset one hub port and propagate its actual speed/TT route to enumeration. */
-static int hub_attach(struct ehci_controller *controller,struct ehci_device *hub,unsigned port)
+static int hub_attach(struct ehci_controller *controller,struct ehci_device *hub,unsigned port,
+                      const char **stage)
 {
     uint32_t actual;uint16_t status,change;
+    *stage="port-reset";
     ehci_delay(100);
     int rc=ehci_request(&hub->usb,0x23,3,4,port,NULL,0,&actual);if(rc)return rc;
     for(unsigned retry=0;retry<10;++retry) {
@@ -75,13 +82,45 @@ static int hub_attach(struct ehci_controller *controller,struct ehci_device *hub
         rc=hub_status(hub,port,&status,&change);if(rc)return rc;
         if(!(status&1u))return -ENODEV;
         if(!(status&(1u<<4)) && (status&2u)) {
-            hub_ack(hub,port,change);
+            rc=hub_ack(hub,port,change);if(rc)return rc;
             ehci_delay(10);
-            unsigned speed=status&(1u<<9) ? USB_SPEED_HIGH : status&(1u<<8) ? USB_SPEED_LOW : USB_SPEED_FULL;
+            *stage="port-speed";
+            uint8_t speed;
+            if(!usb2_hub_port_speed(status,hub->usb.speed,&speed))return -EPROTO;
+            *stage="enumeration";
             return ehci_device_attach(controller,hub,port,hub->usb.root_port,speed);
         }
     }
     return -ETIMEDOUT;
+}
+
+/** @brief Give each attachment a bounded reset budget without disturbing sibling ports. */
+static void hub_scan_ports(struct ehci_controller *controller,struct ehci_device *hub)
+{
+    for(unsigned port=1;port<=hub->hub_ports && !controller->failed;++port) {
+        uint16_t status,change;
+        if(hub_status(hub,port,&status,&change))continue;
+        struct ehci_device *child=child_at(controller,hub,port);
+        bool connected=(status&1u)!=0;
+        if(child && ((change&1u) || !connected || !(status&2u))) {
+            ehci_device_disconnect(controller,child);child=NULL;
+        }
+        uint8_t *attempts=&hub->hub_attempts[port-1];
+        if(!connected)*attempts=0;
+        /* A latched change that could not be cleared is not a new plug
+         * event on every poll. Leave this port alone until ACK succeeds. */
+        if(hub_ack(hub,port,change))continue;
+        if(change&1u)*attempts=0;
+        if(child || !connected || (status&8u) || *attempts>=HUB_ATTACH_ATTEMPTS)continue;
+        ++*attempts;
+        const char *stage;
+        int rc=hub_attach(controller,hub,port,&stage);
+        if(!rc)*attempts=0;
+        else if(rc!=-ENODEV)
+            console_warn("[usb] EHCI pci=%u:%u.%u hub=%u port=%u attach error=%d stage=%s attempt=%u/%u\n",
+                controller->pci.bus,controller->pci.slot,controller->pci.function,
+                hub->usb.address,port,rc,stage,*attempts,HUB_ATTACH_ATTEMPTS);
+    }
 }
 
 /** @brief Power USB2 hub ports then enumerate devices using single-/multi-TT routing. */
@@ -91,22 +130,14 @@ int ehci_hub_initialize(struct ehci_controller *controller,struct ehci_device *h
     int rc=ehci_request(&hub->usb,0xa0,6,0x2900,0,descriptor,sizeof(descriptor),&actual);
     if(rc)return rc;
     if(actual!=sizeof(descriptor) || descriptor[0]<7 || descriptor[1]!=0x29 ||
-        !descriptor[2] || descriptor[2]>127)return -EPROTO;
+        !descriptor[2] || descriptor[2]>EHCI_HUB_MAX_PORTS)return -EPROTO;
     hub->hub_ports=descriptor[2];
     for(unsigned port=1;port<=hub->hub_ports;++port) {
         rc=ehci_request(&hub->usb,0x23,3,8,port,NULL,0,&actual);
         if(rc && rc!=-EPIPE)return rc;
     }
     ehci_delay((unsigned)descriptor[5]*2u+20u);
-    for(unsigned port=1;port<=hub->hub_ports && !controller->failed;++port) {
-        uint16_t status,change;
-        rc=hub_status(hub,port,&status,&change);if(rc)continue;
-        hub_ack(hub,port,change);
-        if((status&1u) && !(status&8u)) {
-            int result=hub_attach(controller,hub,port);
-            if(result && result!=-ENODEV)console_warn("[usb] hub=%u port=%u error=%d\n",hub->usb.address,port,result);
-        }
-    }
+    hub_scan_ports(controller,hub);
     return 0;
 }
 
@@ -115,19 +146,7 @@ void ehci_hubs_scan(struct ehci_controller *controller)
 {
     for(struct ehci_device *hub=controller->devices;hub && !controller->failed;hub=hub->next) {
         if(hub->usb.disconnected || !hub->hub_ports)continue;
-        for(unsigned port=1;port<=hub->hub_ports && !controller->failed;++port) {
-            uint16_t status,change;
-            if(hub_status(hub,port,&status,&change))continue;
-            struct ehci_device *child=child_at(controller,hub,port);
-            if(child && ((change&1u) || !(status&1u) || !(status&2u))) {
-                ehci_device_disconnect(controller,child);child=NULL;
-            }
-            hub_ack(hub,port,change);
-            if(!child && (status&1u) && !(status&8u)) {
-                int rc=hub_attach(controller,hub,port);
-                if(rc && rc!=-ENODEV)console_warn("[usb] hub=%u port=%u attach error=%d\n",hub->usb.address,port,rc);
-            }
-        }
+        hub_scan_ports(controller,hub);
     }
 }
 
