@@ -12,7 +12,6 @@ struct boot_image {
     uint64_t physical;
     uint64_t source_length;
     uint64_t length;
-    bool read_only;
 };
 
 struct boot_image_slot {
@@ -29,7 +28,7 @@ static bool boot_overlap(uint64_t start,uint64_t end,uint64_t other_start,uint64
 static int boot_validate_slot(unsigned slot,uint64_t physical,uint64_t length)
 {
     if(!physical || length<512u || length>UINT64_MAX-511u || physical>UINT64_MAX-length ||
-       (slot==BOOT_IMAGE_ROOT && length%512u))return -ENOEXEC;
+       slot>=BOOT_IMAGE_COUNT)return -ENOEXEC;
     const struct boot_image_slot *entry=&boot_slots[slot];
     if(entry->registered && (entry->image.physical!=physical || entry->image.source_length!=length))
         return -EBUSY;
@@ -64,19 +63,6 @@ static int boot_read(void *context,uint64_t first,uint32_t count,void *buffer)
     return 0;
 }
 
-static int boot_write(void *context,uint64_t first,uint32_t count,const void *buffer)
-{
-    struct boot_image *image=context;
-    int rc=boot_extent(image,first,count,buffer);
-    if(rc)return rc;
-    if(image->read_only)return -EROFS;
-    uint64_t offset=first*512u;
-    size_t length=(size_t)count*512u;
-    if(offset>image->source_length || length>image->source_length-offset)return -EINVAL;
-    __builtin_memcpy(image->bytes+offset,buffer,length);
-    return 0;
-}
-
 static int block_boot_image_bind_slot(unsigned slot,uint64_t physical,uint64_t length,uint64_t *device)
 {
     if(!device || slot>=BOOT_IMAGE_COUNT)return -EINVAL;
@@ -90,21 +76,20 @@ static int block_boot_image_bind_slot(unsigned slot,uint64_t physical,uint64_t l
         return 0;
     }
     uint8_t *mapping=paging_kernel_direct_map(physical);
-    static const struct block_device_operations root_ops={.read=boot_read,.write=boot_write};
-    static const struct block_device_operations payload_ops={.read=boot_read};
-    bool read_only=slot==BOOT_IMAGE_PAYLOAD;
+    static const struct block_device_operations read_only_ops={.read=boot_read};
     entry->image=(struct boot_image){
-        .bytes=mapping,.physical=physical,.source_length=length,.length=padded,.read_only=read_only
+        .bytes=mapping,.physical=physical,.source_length=length,.length=padded
     };
     entry->registration=(struct block_device_registration){
         .info={
             .device=block_device_make_number(1u,slot),.blocks=padded/512u,.block_size=512u,
-            .max_blocks=128u,.flags=BLOCK_DEVICE_WRITE_THROUGH|(read_only?BLOCK_DEVICE_READ_ONLY:0),
+            .max_blocks=128u,.flags=BLOCK_DEVICE_WRITE_THROUGH|BLOCK_DEVICE_READ_ONLY,
             .transport=BLOCK_TRANSPORT_MEMORY,.controller=(uint16_t)slot
         },
-        .operations=read_only?&payload_ops:&root_ops,.context=&entry->image
+        .operations=&read_only_ops,.context=&entry->image
     };
-    const char *model=read_only ? "Multiboot installer payload" : "Multiboot installer root";
+    const char *model=slot == BOOT_IMAGE_PAYLOAD ? "Multiboot installer payload" :
+        "Multiboot installer root";
     size_t model_size=__builtin_strlen(model)+1u;
     __builtin_memcpy(entry->registration.info.model,model,model_size);
     rc=register_block_device(&entry->registration);
