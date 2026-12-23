@@ -8,4 +8,3 @@ history	Documentation/releases/5.1.2.rst	已发布 5.1.2 说明的 RST 归档，
 compatibility	tools/test_brand_identity.py	旧标识审计规则本身
 compatibility	tools/test_security_regressions.py	审计并拒绝旧私有 ioctl 名称
 compatibility	tools/tests/brand-allowlist.tsv	逐文件记录冻结旧 ABI 与历史标识
-compatibility	block/ramdisk/boot.c	保留旧 installer-root 模块别名，兼容历史 ReliefOS/LeonOS 启动介质
