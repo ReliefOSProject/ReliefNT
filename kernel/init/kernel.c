@@ -347,9 +347,9 @@ static void kernel_start(uint32_t magic, uintptr_t multiboot_info)
         int parameter_ret=module_parameters_boot(boot.cmdline);
         if(parameter_ret<0)console_error("[boot] builtin parameter error ret=%d\n",parameter_ret);
     }
-    uint64_t boot_root_device = 0;
     {
-        int memory_ret=block_boot_image_register(&boot,&boot_root_device);
+        uint64_t memory_device;
+        int memory_ret=block_boot_image_register(&boot,&memory_device);
         if(memory_ret<0) {
             console_fatal("[boot] reserved Multiboot image invalid ret=%d; boot stopped\n",memory_ret);
             kernel_idle_loop();
@@ -368,20 +368,15 @@ static void kernel_start(uint32_t magic, uintptr_t multiboot_info)
             console_error("[boot] filesystem registration failed ret=%d\n",filesystem_ret);
     }
     {
-        int image_root = storage_mount_boot_image_root(boot_root_device);
-        if (image_root < 0) {
-            console_fatal("[boot] Multiboot root image failed ret=%d; boot stopped\n", image_root);
-            kernel_idle_loop();
-        }
-        int memory_root = image_root ? 0 : storage_initramfs_boot(&boot);
+        int memory_root = storage_initramfs_boot(&boot);
         if(memory_root<0) {
             console_fatal("[boot] initial archive failed ret=%d; boot stopped\n",memory_root);
             kernel_idle_loop();
         }
         console_info("[boot] selecting root source=%s modules=%u\n",
-                     image_root ? "multiboot-squashfs" : memory_root ? "initramfs" : "physical disk",
+                     memory_root ? "initramfs" : "physical disk",
                      boot.module_count);
-        if (!image_root && !memory_root) storage_mount_boot_root(&boot);
+        if (!memory_root) storage_mount_boot_root(&boot);
         console_log(storage_ready() ? CONSOLE_LOG_INFO : CONSOLE_LOG_ERROR,
                     "[boot] root_ready=%u filesystem=%s\n", (unsigned)storage_ready(),
                     storage_root_filesystem_name());

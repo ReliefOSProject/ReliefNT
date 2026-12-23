@@ -62,43 +62,6 @@ static int storage_initial_shm(void *context,struct vfs_mount **out)
     (void)context;
     return storage_new_tmpfs_mount("tmpfs",MS_NOSUID|MS_NODEV,"size=0,nr_inodes=0,mode=1777",0,0,out);
 }
-/** @brief Create writable runtime state for a read-only SquashFS live root. */
-static int storage_initial_run(void *context,struct vfs_mount **out)
-{
-    (void)context;
-    return storage_new_tmpfs_mount("tmpfs",MS_NOSUID|MS_NODEV,"size=0,nr_inodes=0,mode=0755",0,0,out);
-}
-/** @brief Create the world-writable temporary directory for a live root. */
-static int storage_initial_tmp(void *context,struct vfs_mount **out)
-{
-    (void)context;
-    return storage_new_tmpfs_mount("tmpfs",MS_NOSUID|MS_NODEV,"size=0,nr_inodes=0,mode=1777",0,0,out);
-}
-
-int storage_mount_boot_image_root(uint64_t device)
-{
-    if (!device) return 0;
-    storage_boot_reset();
-    uint32_t disk = 0;
-    while (disk < g_install_disk_count &&
-           (!g_install_disks[disk].present || g_install_disks[disk].device != device)) {
-        ++disk;
-    }
-    if (disk >= g_install_disk_count) return -ENODEV;
-    struct storage_volume *root = &g_volumes[STORAGE_VOLUME_ROOT];
-    root->volume_id = STORAGE_VOLUME_ROOT;
-    root->mount_flags = MS_RDONLY;
-    int rc = storage_mount_whole_filesystem(root, disk, "squashfs");
-    if (rc) {
-        storage_memzero(root, sizeof(*root));
-        g_active_volume = &g_volumes[STORAGE_VOLUME_ROOT];
-        return rc;
-    }
-    g_active_volume = root;
-    console_info("[reliefnt] storage ready transport=ram root=squashfs device=ram%u\n",
-                 g_install_disks[disk].name_index);
-    return 1;
-}
 
 /** @brief Publish the initial root and virtual system filesystems.
  * @return Zero or negative errno with no partial namespace on failure.
@@ -108,16 +71,12 @@ int storage_namespace_bootstrap(void)
 {
     if(vfs_system_namespace())return -EBUSY;
     if(!g_volumes[0].ready)return -ENODEV;
-    struct vfs_boot_mount mounts[6]={
+    struct vfs_boot_mount mounts[]={
         {.target="/dev",.create=storage_initial_devtmpfs},
         {.target="/proc",.create=storage_initial_procfs},
         {.target="/sys",.create=storage_initial_sysfs},
         {.target="/dev/shm",.create=storage_initial_shm},
     };
-    uint32_t mount_count = sizeof(mounts) / sizeof(mounts[0]);
-    if (g_volumes[STORAGE_VOLUME_ROOT].filesystem == STORAGE_FILESYSTEM_SQUASHFS) {
-        mounts[mount_count++] = (struct vfs_boot_mount){.target="/run",.create=storage_initial_run};
-        mounts[mount_count++] = (struct vfs_boot_mount){.target="/tmp",.create=storage_initial_tmp};
-    }
-    return vfs_system_bootstrap(storage_initial_root,&g_volumes[0],mounts,mount_count);
+    return vfs_system_bootstrap(storage_initial_root,&g_volumes[0],mounts,
+                                sizeof(mounts) / sizeof(mounts[0]));
 }

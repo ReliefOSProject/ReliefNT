@@ -419,13 +419,6 @@ void storage_pause_task_io(uint32_t pid);
  * @param boot Decoded Multiboot handoff, or NULL for default discovery.
  */
 void storage_mount_boot_root(const struct boot_info *boot);
-/**
- * @brief Mount a Multiboot-provided SquashFS image as the runtime root.
- * @param device Registered memory block device returned by boot image binding.
- * @return One after a ready SquashFS root, zero when device is zero, or a
- * negative errno after the root instance is fully rolled back.
- */
-int storage_mount_boot_image_root(uint64_t device);
 
 /**
  * @brief Report whether the reserved runtime-root filesystem instance is ready.

@@ -13,9 +13,8 @@ struct boot_info;
  * @return Number of registered images, zero when absent, or a negative errno.
  *
  * The source ranges remain reserved by the boot memory topology. Registration
- * only creates block metadata and never copies the image. Both supported
- * installer image aliases are exposed read-only because the live root is a
- * SquashFS snapshot and payload compatibility modules are immutable too.
+ * only creates block metadata and never copies the image. The installer root
+ * alias is writable in RAM, while reliefos-installer-payload is read-only.
  */
 int block_boot_image_register(const struct boot_info *boot, uint64_t *root_device);
 
