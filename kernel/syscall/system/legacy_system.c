@@ -47,11 +47,7 @@ static int64_t syscall_syslog(int action, uint64_t address, int length)
             capacity > RELIEFNT_USER_TOP - address) return -LINUX_EFAULT;
         return printk_stream_read_user(task, address, capacity, false);
     }
-    int status = swap_prepare_user_range(task, address, capacity, true);
-    if (status == SWAP_STORAGE_CONTENDED) return KERNEL_SYSCALL_SWAP_CONTENDED;
-    if (status < 0 || !user_range_writable(address, capacity)) return -LINUX_EFAULT;
-
-    return printk_syslog((enum syslog_action)action, (void *)(uintptr_t)address, capacity);
+    return printk_syslog_read_user(task, (enum syslog_action)action, address, capacity);
 }
 
 /**

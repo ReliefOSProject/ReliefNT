@@ -93,6 +93,14 @@ int printk_syslog(enum syslog_action action, char *buffer, size_t capacity);
 /** @brief Retain a literal panic line if the ring is usable. */
 void printk_panic_record(const char *text, size_t length);
 struct task;
+/** @brief Prepare and read a legacy snapshot or an already-ready stream.
+ * @param task Execution-owned caller. @param action Legacy read selector.
+ * @param address User destination. @param length Available destination bytes.
+ * @return Bytes copied, an errno, or a swap-contention retry marker.
+ * Validate the output in bounded swap slices before advancing any log cursor.
+ */
+int printk_syslog_read_user(struct task *task, enum syslog_action action,
+                            uint64_t address, size_t length);
 /** @brief Read the shared legacy stream, sleeping interruptibly at its tail.
  * @param task Execution-owned caller. @param address User destination.
  * @param length Available destination bytes. @param nonblock Return EAGAIN at the tail.

@@ -452,6 +452,25 @@ int printk_syslog(enum syslog_action action, char *buffer, size_t capacity)
     return (int)written;
 }
 
+/** @copydoc printk_syslog_read_user */
+int printk_syslog_read_user(struct task *task, enum syslog_action action,
+                            uint64_t address, size_t length)
+{
+    if (!length) return 0;
+    if (address < RELIEFNT_USER_BASE || address >= RELIEFNT_USER_TOP ||
+        length > RELIEFNT_USER_TOP - address) return -EFAULT;
+    size_t prepared = 0;
+    while (prepared < length) {
+        size_t part = length - prepared;
+        if (part > SWAP_USER_RANGE_MAX) part = SWAP_USER_RANGE_MAX;
+        int status = swap_prepare_user_range(task, address + prepared, part, true);
+        if (status == SWAP_STORAGE_CONTENDED) return KERNEL_SYSCALL_SWAP_CONTENDED;
+        if (status < 0 || !user_range_writable(address + prepared, part)) return -EFAULT;
+        prepared += part;
+    }
+    return printk_syslog(action, (void *)(uintptr_t)address, length);
+}
+
 /** @copydoc printk_stream_read_user */
 int printk_stream_read_user(struct task *task, uint64_t address, size_t length, bool nonblock)
 {
@@ -460,10 +479,7 @@ int printk_stream_read_user(struct task *task, uint64_t address, size_t length, 
     for (;;) {
         uint64_t generation = kernel_poll_readiness_generation();
         if (printk_stream_poll(NULL)) {
-            int status = swap_prepare_user_range(task, address, length, true);
-            if (status == SWAP_STORAGE_CONTENDED) return KERNEL_SYSCALL_SWAP_CONTENDED;
-            if (status < 0 || !user_range_writable(address, length)) return -EFAULT;
-            return printk_syslog(SYSLOG_ACTION_READ, (void *)(uintptr_t)address, length);
+            return printk_syslog_read_user(task, SYSLOG_ACTION_READ, address, length);
         }
         if (nonblock) return -EAGAIN;
         if (sched_task_pending(task) & ~task->blocked_signals) return -EINTR;

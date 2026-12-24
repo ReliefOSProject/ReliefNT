@@ -1,3 +1,4 @@
+#define CONFIG_SWAP 1
 #include <assert.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -74,6 +75,24 @@ void kernel_spin_unlock_irqrestore(struct kernel_spinlock *lock, uint64_t flags)
 uint32_t smp_current_cpu(void) { return 0; }
 uint32_t smp_cpu_count(void) { return 1; }
 void smp_membarrier_poll(void) {}
+
+static uint64_t syslog_blocked_page;
+static int syslog_prepare_error;
+static unsigned syslog_prepares;
+
+int swap_prepare_user_range(struct task *task, uint64_t address, uint64_t length, bool writing)
+{
+    (void)task;
+    assert(writing && length <= SWAP_USER_RANGE_MAX);
+    ++syslog_prepares;
+    return address == syslog_blocked_page ? syslog_prepare_error : 0;
+}
+
+bool user_range_writable(uint64_t address, uint64_t length)
+{
+    assert(length <= SWAP_USER_RANGE_MAX);
+    return address != syslog_blocked_page;
+}
 
 /** @brief Reject panic-only GPU publication during ordinary VT rendering.
  * @param x Unused left pixel. @param y Unused top pixel.
@@ -217,6 +236,47 @@ static void test_log_configuration(void)
     console_log_configure("logcolor=0");
 }
 
+/** @brief Exercise large legacy buffers and fault-safe cursor handling. */
+static void test_syslog_user_buffer(void)
+{
+    static char output[PRINTK_BUFFER_SIZE];
+    console_log_configure("log=none printk.time=0");
+    assert(printk_syslog(SYSLOG_ACTION_CLEAR, NULL, 0) == 0);
+    console_info("large syslog output\n");
+    uint64_t clear = kmsg_clear_sequence();
+    syslog_prepares = 0;
+    int length = printk_syslog_read_user(NULL, SYSLOG_ACTION_READ_ALL,
+                                         (uintptr_t)output, sizeof(output));
+    static const char expected[] = "<6>large syslog output\n";
+    assert(length == sizeof(expected) - 1 && !memcmp(output, expected, length));
+    assert(syslog_prepares == sizeof(output) / SWAP_USER_RANGE_MAX);
+
+    memset(output, 0, sizeof(output));
+    syslog_blocked_page = (uintptr_t)output + SWAP_USER_RANGE_MAX;
+    syslog_prepare_error = SWAP_STORAGE_CONTENDED;
+    assert(printk_syslog_read_user(NULL, SYSLOG_ACTION_READ_CLEAR, (uintptr_t)output,
+                                   sizeof(output)) == KERNEL_SYSCALL_SWAP_CONTENDED);
+    assert(kmsg_clear_sequence() == clear && !output[0]);
+    syslog_prepare_error = -EFAULT;
+    assert(printk_syslog_read_user(NULL, SYSLOG_ACTION_READ_CLEAR, (uintptr_t)output,
+                                   sizeof(output)) == -EFAULT);
+    assert(kmsg_clear_sequence() == clear && !output[0]);
+    syslog_prepare_error = 0;
+    assert(printk_syslog_read_user(NULL, SYSLOG_ACTION_READ_CLEAR, (uintptr_t)output,
+                                   sizeof(output)) == -EFAULT);
+    assert(kmsg_clear_sequence() == clear && !output[0]);
+    syslog_blocked_page = 0;
+    assert(printk_syslog_read_user(NULL, SYSLOG_ACTION_READ_CLEAR, (uintptr_t)output,
+                                   sizeof(output)) == length);
+    assert(kmsg_clear_sequence() == kmsg_next_sequence());
+    assert(!memcmp(output, expected, length));
+    assert(printk_syslog_read_user(NULL, SYSLOG_ACTION_READ_ALL, RELIEFNT_USER_TOP - 4,
+                                   8) == -EFAULT);
+    assert(printk_syslog_read_user(NULL, SYSLOG_ACTION_READ_ALL, 1, 8) == -EFAULT);
+    assert(printk_syslog_read_user(NULL, SYSLOG_ACTION_READ_ALL, 0, 0) == 0);
+    puts("large syslog snapshots prepare bounded pages and retain cursors on retry/fault");
+}
+
 /** @brief Exercise the record and legacy byte ABIs against the same ring. */
 static void test_log_records(void)
 {
@@ -273,6 +333,7 @@ static void test_log_records(void)
 
 int main(void)
 {
+    test_syslog_user_buffer();
     test_log_configuration();
     log_start = log_len = serial_length = 0;
     serial_output[0] = 0;
