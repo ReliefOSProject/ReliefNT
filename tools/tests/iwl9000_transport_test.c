@@ -1600,7 +1600,11 @@ static void scan_reply(struct fixture *f)
         memcpy(f->reply, &status, sizeof(status));
         f->reply_size = scan_reply_variant == 6 ? 3 : sizeof(status);
     } else if (f->request[0] == IWM_SCAN_CFG_CMD && f->request[1] == IWM_LONG_GROUP) {
-        unsigned header = scan->config_version == 2 ? 44 : 36;
+        /* Linux keeps the 9000-family payload at 36 bytes even when the
+         * firmware advertises SCAN_CFG_CMD version 2 and scan request v8.
+         */
+        unsigned header = 36;
+        assert(!f->request[7]);
         assert(f->request_size == 8 + header + scan->firmware->scan_channels);
         const uint8_t *command = f->request + 8;
         uint32_t flags = iwl9000_get_le32(command);
@@ -1612,7 +1616,7 @@ static void scan_reply(struct fixture *f)
         assert(iwl9000_get_le32(command + 12) == 0x0fff0fffu);
         assert(!memcmp(command + header - 12, "\x0a\x6e\x2c\x5a", 4));
         assert(!memcmp(command + header - 8, scan->nvm->mac, 6));
-        assert(command[header - 2] == IWL9000_AUX_STA_ID && !command[header - 1]);
+        assert(command[header - 2] == IWL9000_AUX_STA_ID && command[header - 1] == 0x0f);
         for (unsigned i = 0, n = 0; i < IWL9000_NVM_CHANNELS; ++i) {
             if (!scan->profile->channels[i].enabled) continue;
             assert(n < count && command[header + n++] == scan->profile->channels[i].number);
