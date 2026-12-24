@@ -2,6 +2,7 @@
 config IWL9000
 	tristate "Intel AC 9462 CNVi station"
 	depends on FW_LOADER
+	default y
 	select WLAN
 	help
 	  Build PCIe transport, INIT/runtime firmware and open/WPA2-PSK/WPA3-SAE
@@ -9,5 +10,6 @@ config IWL9000
 	  10 controller. PMF includes BIP-CMAC-128 and SA Query.
 	  Firmware is loaded from /lib/firmware and remains external to the
 	  kernel source. SAE uses wpa_supplicant external authentication.
-	  System suspend/resume and hardware acceptance are pending.
-	  This development option is disabled by default.
+	  System suspend/resume and hardware acceptance are pending. The default
+	  production kernel builds this driver in so supported AC 9462 hardware
+	  receives a match without a separate module-loading step.
