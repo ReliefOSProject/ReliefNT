@@ -380,7 +380,6 @@ void console_log_configure(const char *cmdline);
  * @param s Bytes to write; need not be NUL-terminated.
  * @param len Number of bytes to write.
  */
-void console_write_len(const char *s, size_t len);
 
 /**
  * @brief Mirror system-console bytes to serial without creating kernel log records.
@@ -421,7 +420,6 @@ void console_panic_write(const char *text, size_t length, uint32_t foreground);
 /** @brief Submit panic scanout without entering the ordinary display lock. */
 void console_panic_flush(void);
 
-void console_vlog(enum console_log_level level, const char *fmt, va_list arguments);
 
 void console_log(enum console_log_level level, const char *fmt, ...);
 

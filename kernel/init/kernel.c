@@ -14,6 +14,7 @@
 #include <reliefnt/input.h>
 #include <reliefnt/inventory.h>
 #include <reliefnt/kernel.h>
+#include <reliefnt/kmsg.h>
 #include <reliefnt/lock.h>
 #include <reliefnt/mm.h>
 #include <reliefnt/memory_topology.h>
@@ -41,6 +42,7 @@
 #include <reliefnt/userland.h>
 #include <reliefnt/vdso.h>
 #include <reliefnt/version.h>
+#include <linux/printk.h>
 
 #include "../../arch/x86_64/idt.h"
 
@@ -211,20 +213,14 @@ static void kernel_start(uint32_t magic, uintptr_t multiboot_info)
     boot.efi_identity_amd64 = !boot.bios_identity_4g && boot.efi_boot_services_active;
     console_log_configure(boot.cmdline);
     const struct reliefos_system_info *system = reliefnt_system_info();
-    console_info("%s %s booting\n",
-                   system->kernel_name,
-                   system->kernel_version);
-    console_info("[boot] architecture=%s build=%s bootstrap_stack_bytes=%u\n",
-                 system->architecture, system->build_time,
-                 (unsigned)sizeof(kernel_ring0_stack));
-
-    console_info("[reliefnt] GRUB handoff ok bootloader=%s cmdline=%s modules=%u\n",
-                 boot.bootloader ? boot.bootloader : "(unknown)",
-                 boot.cmdline ? boot.cmdline : "(none)", boot.module_count);
-    console_info("[boot] firmware=%s acpi_rsdp=%p multiboot_mmap=%u efi_mmap=%u\n",
-                 boot.efi_system_table ? "UEFI" : "legacy",
-                 (void *)(uintptr_t)boot.rsdp_addr,
-                 boot.mmap_entry_count, boot.efi_mmap_entry_count);
+    pr_info("%s version %s (%s, built %s)\n", system->kernel_name,
+            system->kernel_version, system->architecture, system->build_time);
+    pr_notice("Kernel command line: %s\n", boot.cmdline ? boot.cmdline : "");
+    pr_info("reliefnt: GRUB handoff ok bootloader=%s modules=%u\n",
+            boot.bootloader ? boot.bootloader : "(unknown)", boot.module_count);
+    pr_info("boot: firmware=%s acpi_rsdp=0x%llx multiboot_mmap=%u efi_mmap=%u\n",
+            boot.efi_system_table ? "UEFI" : "legacy", (unsigned long long)boot.rsdp_addr,
+            boot.mmap_entry_count, boot.efi_mmap_entry_count);
     for (uint32_t module_index = 0; module_index < boot.module_count; ++module_index) {
         const struct boot_module *module = &boot.modules[module_index];
         uint64_t bytes = module->end >= module->start ? module->end - module->start : 0;
@@ -257,8 +253,7 @@ static void kernel_start(uint32_t magic, uintptr_t multiboot_info)
     if (!platform_captured) platform_identity_init(&boot);
     const struct platform_dmi_info *dmi = platform_dmi();
     if (dmi->values[0][0] || dmi->values[4][0]) {
-        console_info("[boot] firmware_vendor=%s firmware_version=%s system_vendor=%s model=%s\n",
-                     dmi->values[0], dmi->values[1], dmi->values[3], dmi->values[4]);
+        pr_info("DMI: %s %s, BIOS %s\n", dmi->values[3], dmi->values[4], dmi->values[1]);
     }
 
     console_debug("[boot] discovering interrupt controllers and CPU topology limit=%u\n", SMP_MAX_CPUS);
@@ -312,9 +307,9 @@ static void kernel_start(uint32_t magic, uintptr_t multiboot_info)
     /* Boot strings now use retained aliases. Only this BSP exists and no user
      * roots exist; later APs/users must inherit the same final PAT policy. */
     (void)arch_pat_boot_init(!cmdline_has(&boot,"nopat"));
-    console_info("[memory] total_kib=%llu free_kib=%llu page_bytes=4096\n",
-                 (unsigned long long)mm_total_memory_kib(),
-                 (unsigned long long)mm_free_memory_kib());
+    pr_info("Memory: %lluK/%lluK available\n",
+            (unsigned long long)mm_free_memory_kib(),
+            (unsigned long long)mm_total_memory_kib());
     kernel_heap_init();
     page_cache_init();
     kernel_objects_init();
@@ -326,9 +321,10 @@ static void kernel_start(uint32_t magic, uintptr_t multiboot_info)
     pty_init();
     console_enable_framebuffer();
     console_enable_vga_fallback();
-    console_info("[boot] kernel_console=%s serial=%s\n",
-                 console_vga_text_mode ? "VGA-text" : framebuffer_get()->available ? "framebuffer" : "VGA",
-                 serial_com1_available() ? "COM1" : "unavailable");
+    pr_info("Console: %s\n", console_vga_text_mode ? "VGA text" :
+            framebuffer_get()->available ? "frame buffer device" : "VGA");
+    if (serial_com1_available())
+        printk_device(PRINTK_INFO, "tty", "c4:64", "ttyS0: COM1 serial port\n");
     sched_init();
     sched_create_idle_task();
     syscall_init();

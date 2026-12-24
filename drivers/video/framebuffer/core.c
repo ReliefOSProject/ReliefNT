@@ -141,9 +141,9 @@ static void framebuffer_capture_gop_impl(uint64_t system_table_addr)
             gop_framebuffer.blue_mask_size = 8u;
         }
         gop_framebuffer.available = framebuffer_color_format_valid(&gop_framebuffer);
-        console_info("[reliefnt] GOP framebuffer base=%p size=%llu format=%u "
+        console_info("[reliefnt] GOP framebuffer base=0x%llx size=%llu format=%u "
                        "R=%u/%u G=%u/%u B=%u/%u\n",
-                       (void *)(uintptr_t)gop->mode->framebuffer_base,
+                       (unsigned long long)gop->mode->framebuffer_base,
                        (unsigned long long)gop->mode->framebuffer_size,
                        gop->mode->info->pixel_format,
                        gop_framebuffer.red_field_position, gop_framebuffer.red_mask_size,

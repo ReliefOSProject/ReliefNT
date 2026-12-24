@@ -12,12 +12,13 @@
  * @brief Set up the kernel console backend before any output is written.
  */
 void console_init(void);
-/**
- * @brief Mirror length-delimited diagnostic input to the console sinks.
- * @param s Bytes to write; need not be NUL-terminated.
- * @param len Number of bytes to write.
- */
-void console_write_len(const char *s, size_t len);
+struct printk_record;
+/** @brief Attempt a bounded, non-waiting drain of the shared printk ring. */
+bool console_log_flush(void);
+/** @brief Send a fatal record directly through the emergency serial path. */
+void console_log_emergency(const struct printk_record *record);
+/** @brief Check whether the current policy presents this syslog priority. */
+bool console_log_would_show(unsigned priority);
 /**
  * @brief Mirror system-console output to serial without adding kernel log records.
  * @param s Bytes already accepted by the console terminal; need not be NUL-terminated.
@@ -81,7 +82,7 @@ void console_printf(const char *fmt, ...);
  * @param cmdline NUL-terminated boot arguments, or NULL for defaults.
  */
 void console_log_configure(const char *cmdline);
-/** @brief Check the immutable boot logging policy without taking a lock.
+/** @brief Check the current logging policy without taking a lock.
  * @param level Severity of the proposed record.
  * @return True when the severity is enabled for console presentation.
  */

@@ -1,9 +1,58 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 #include "../internal.h"
+#include <reliefnt/kmsg.h>
 #include <reliefnt/swap.h>
+#include <reliefnt/user_namespace.h>
+#include <linux/capability.h>
 
+/** @brief Dispatch Linux syslog(2) with initial-namespace capability checks.
+ * @param action Linux SYSLOG_ACTION_* selector.
+ * @param address Destination virtual address for a read operation.
+ * @param length Signed byte count, or log level for CONSOLE_LEVEL.
+ * @return Byte count, zero, negative errno or an interruptible wait marker.
+ */
+static int64_t syscall_syslog(int action, uint64_t address, int length)
+{
+    struct task *task = sched_current_task();
+    if ((printk_dmesg_restricted() ||
+         (action != SYSLOG_ACTION_READ_ALL && action != SYSLOG_ACTION_SIZE_BUFFER)) &&
+        !task_ns_capable(task, NULL, CAP_SYSLOG)) return -LINUX_EPERM;
+    if (action < SYSLOG_ACTION_CLOSE || action > SYSLOG_ACTION_SIZE_BUFFER) return -LINUX_EINVAL;
 
+    switch (action) {
+    case SYSLOG_ACTION_CLOSE:
+    case SYSLOG_ACTION_OPEN:
+        return 0;
+    case SYSLOG_ACTION_SIZE_BUFFER:
+        return PRINTK_BUFFER_SIZE;
+    case SYSLOG_ACTION_CONSOLE_OFF:
+    case SYSLOG_ACTION_CONSOLE_ON:
+    case SYSLOG_ACTION_CONSOLE_LEVEL:
+        return printk_console_control((enum syslog_action)action, length);
+    case SYSLOG_ACTION_CLEAR:
+    case SYSLOG_ACTION_SIZE_UNREAD:
+        return printk_syslog((enum syslog_action)action, NULL, 0);
+    default:
+        break;
+    }
 
+    if (!address || length < 0) return -LINUX_EINVAL;
+    if (!length) return 0;
+    /* A record can add a prefix per newline, but never expand by more than
+     * PRINTK_PREFIX_MAX per stored byte plus one prefix per descriptor. */
+    size_t capacity = (size_t)length;
+    if (capacity > PRINTK_SYSLOG_MAX) capacity = PRINTK_SYSLOG_MAX;
+    if (action == SYSLOG_ACTION_READ) {
+        if (address < RELIEFNT_USER_BASE || address >= RELIEFNT_USER_TOP ||
+            capacity > RELIEFNT_USER_TOP - address) return -LINUX_EFAULT;
+        return printk_stream_read_user(task, address, capacity, false);
+    }
+    int status = swap_prepare_user_range(task, address, capacity, true);
+    if (status == SWAP_STORAGE_CONTENDED) return KERNEL_SYSCALL_SWAP_CONTENDED;
+    if (status < 0 || !user_range_writable(address, capacity)) return -LINUX_EFAULT;
 
+    return printk_syslog((enum syslog_action)action, (void *)(uintptr_t)address, capacity);
+}
 
 /**
  * @brief Dispatch an already-normalised syscall within this ABI category.
@@ -56,6 +105,9 @@ int64_t syscall_legacy_system(uint64_t number, uint64_t a0, uint64_t a1, uint64_
     if (number == LINUX_SYS_GETRUSAGE) {
         return syscall_getrusage(a0, a1);
     }
+
+    if (number == LINUX_SYS_SYSLOG)
+        return syscall_syslog((int32_t)a0, a1, (int32_t)a2);
 
     if (number == LINUX_SYS_SYSINFO) {
         return syscall_sysinfo(a0);

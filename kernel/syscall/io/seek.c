@@ -22,12 +22,11 @@ int64_t syscall_seek_object(struct task *task,int32_t fd,int64_t offset,uint32_t
     if(!task || !file || (file->flags&TASK_FILE_FLAG_PATH) || task->syscall_file!=file ||
        task->syscall_file_number!=LINUX_SYS_LSEEK)return -RELIEFOS_EBADF;
     if(task_device_is(file,STORAGE_DEV_KIND_KMSG)) {
-        if(whence>4)return -LINUX_EINVAL;
         if(offset)return -LINUX_ESPIPE;
         switch(whence) {
         case RELIEFOS_SEEK_SET: file->aux=kmsg_first_sequence();return 0;
         case RELIEFOS_SEEK_END: file->aux=kmsg_next_sequence();return 0;
-        case 3: file->aux=0;return 0; /* SEEK_DATA: no SYSLOG_ACTION_CLEAR has occurred. */
+        case 3: file->aux=kmsg_clear_sequence();return 0; /* SEEK_DATA. */
         default: return -LINUX_EINVAL;
         }
     }

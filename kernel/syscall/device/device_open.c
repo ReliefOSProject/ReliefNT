@@ -3,6 +3,7 @@
 #include <reliefnt/devfs.h>
 #include <reliefnt/devpts.h>
 #include <reliefnt/kmsg.h>
+#include <reliefnt/user_namespace.h>
 
 /** @brief Bind a newly created PTY description to its held device path.
  * @param task Current fd-table owner under execution ownership.
@@ -111,6 +112,10 @@ int task_open_device_path(struct task *task,const struct vfs_path *path,uint32_t
     if(node->first_cluster==STORAGE_DEV_KIND_PTMX)
         return device_ptmx_open(task, path, flags);
     if(node->first_cluster==STORAGE_DEV_KIND_DRM_CARD0 && (flags&LINUX_O_EXCL))return -LINUX_EBUSY;
+    if (node->first_cluster == STORAGE_DEV_KIND_KMSG &&
+        (!kmsg_open_enabled() || ((flags & LINUX_O_ACCMODE) != LINUX_O_WRONLY &&
+          printk_dmesg_restricted() && !(task_initial_capabilities(task) & (1ULL << CAP_SYSLOG)))))
+        return -LINUX_EPERM;
     uint32_t kind=TASK_FILE_FLAG_DEV_NODE;
     if(node->first_cluster==STORAGE_DEV_KIND_NULL)kind|=TASK_FILE_FLAG_DEV_NULL;
     if(node->flags&STORAGE_NODE_FLAG_DEV_BLOCK) {

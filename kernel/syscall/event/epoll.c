@@ -240,6 +240,10 @@ static uint64_t epoll_event_generation(const struct task_file *file, uint32_t *p
     uint64_t generation;
     short ready;
     *progress_events = EPOLLIN | EPOLLPRI | EPOLLRDNORM | EPOLLRDBAND | EPOLLMSG | EPOLLRDHUP;
+    if (file && (file->node.flags & STORAGE_NODE_FLAG_PROC_KMSG)) {
+        (void)printk_stream_poll(&generation);
+        return generation;
+    }
     if (file && vfs_file_poll(file->provider_file, 0, false, &generation, &ready)) {
         /* Generated notifications may use only EPOLLERR (no interest bits). */
         *progress_events |= EPOLLERR;

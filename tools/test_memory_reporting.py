@@ -46,7 +46,7 @@ def run_cases(output, cases):
     if "swap-stream" in cases:
         binary = str(output / "memory_reporting_swap")
         sources = ["tools/tests/memory_reporting_swap_test.c", "fs/proc/memory.c",
-                   "mm/swap/area.c", "mm/swap/slot.c", "fs/vfs/mount_tree.c", "kernel/sched/user_namespace.c", "fs/vfs/lookup_cache.c", "fs/vfs/mount_table.c",
+                   "mm/swap/area.c", "mm/swap/slot.c", "kernel/printk/policy.c", "fs/vfs/mount_tree.c", "kernel/sched/user_namespace.c", "fs/vfs/lookup_cache.c", "fs/vfs/mount_table.c",
                    "fs/vfs/path.c", "fs/vfs/dentry.c", "fs/vfs/file.c", "fs/vfs/open.c",
                    "fs/vfs/pseudo.c", "fs/vfs/attributes.c", "kernel/module/lifecycle.c",
                    "kernel/params/value.c", "kernel/module/layout.c", "kernel/module/symbols.c"]

@@ -1,166 +1,19 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "internal.h"
-#include <reliefnt/export.h>
 #include <reliefnt/kmsg.h>
 #include <reliefnt/serial.h>
+#include <linux/errno.h>
 
-#define CONSOLE_LOG_MESSAGE_BYTES 768u
-#define CONSOLE_LOG_RECORD_BYTES (CONSOLE_LOG_MESSAGE_BYTES + 96u)
+#define CONSOLE_DRAIN_RECORDS 64u
+#define CONSOLE_LINE_MAX (KMSG_MESSAGE_MAX + PRINTK_PREFIX_MAX + 24u)
 
-static bool console_log_color_enabled = true;
-static bool log_screen = true;
-static bool log_serial = true;
-/* Kernel priorities are Linux loglevel values. Only priorities below the
- * console threshold are emitted. FATAL always reaches the emergency sink. */
-static unsigned loglevel = 7;
-static uint32_t console_log_owner = UINT32_MAX;
-static uint64_t last_timestamp;
+static bool log_screen = true, log_serial = true, log_color, syslog_console;
 static bool log_head_fragment;
-static const unsigned priorities[] = {7, 6, 4, 3, 0};
-static const char *const prefixes[] = {
-    "[DEBUG] ", "[INFO] ", "[WARN] ", "[ERROR] ", "[FATAL] ",
-};
-static const char *const colors[] = {
-    "\033[38;2;128;144;160m", "\033[38;2;144;168;160m", "\033[38;2;192;168;112m",
-    "\033[38;2;192;128;128m", "\033[38;2;176;128;160m",
-};
+static uint32_t console_drain_busy;
+static uint64_t console_sequence;
 
-struct log_format {
-    char *data;
-    size_t length;
-    size_t capacity;
-    bool truncated;
-};
-
-static void format_char(struct log_format *output, char ch)
-{
-    if (output->length == output->capacity) output->truncated = true;
-    else output->data[output->length++] = ch ? ch : '?';
-}
-
-static void format_string(struct log_format *output, const char *text)
-{
-    for (; text && *text && !output->truncated; ++text) format_char(output, *text);
-}
-
-static void format_number(struct log_format *output, uint64_t value,
-                          unsigned base, bool upper, unsigned width,
-                          bool zero_pad, bool negative)
-{
-    char buffer[32];
-    const char *digits = upper ? "0123456789ABCDEF" : "0123456789abcdef";
-    unsigned count = 0;
-    do {
-        buffer[count++] = digits[value % base];
-        value /= base;
-    } while (value);
-    unsigned length = count + (negative ? 1u : 0u);
-    if (negative && zero_pad) format_char(output, '-');
-    while (width > length) {
-        format_char(output, zero_pad ? '0' : ' ');
-        --width;
-    }
-    if (negative && !zero_pad) format_char(output, '-');
-    while (count) format_char(output, buffer[--count]);
-}
-
-static void format_message(struct log_format *output, const char *fmt, va_list arguments)
-{
-    for (const char *p = fmt; *p && !output->truncated; ++p) {
-        if (*p != '%') {
-            format_char(output, *p);
-            continue;
-        }
-
-        ++p;
-        if (!*p) {
-            format_char(output, '%');
-            break;
-        }
-        bool zero_pad = *p == '0';
-        unsigned width = 0;
-        while (*p >= '0' && *p <= '9') {
-            width = width < 64u ? width * 10u + (unsigned)(*p - '0') : 64u;
-            if (width > 64u) width = 64u;
-            ++p;
-        }
-        bool long_flag = false;
-        bool long_long_flag = false;
-        bool size_flag = false;
-        if (*p == 'l') {
-            long_flag = true;
-            ++p;
-            if (*p == 'l') {
-                long_long_flag = true;
-                ++p;
-            }
-        } else if (*p == 'z') {
-            size_flag = true;
-            ++p;
-        }
-        if (!*p) break;
-
-        switch (*p) {
-        case 's': {
-            const char *text = va_arg(arguments, const char *);
-            format_string(output, text ? text : "(null)");
-            break;
-        }
-        case 'c':
-            format_char(output, (char)va_arg(arguments, int));
-            break;
-        case 'd':
-        case 'i': {
-            int64_t value = long_long_flag ? va_arg(arguments, long long)
-                         : long_flag ? va_arg(arguments, long)
-                         : size_flag ? va_arg(arguments, ptrdiff_t)
-                                     : va_arg(arguments, int);
-            uint64_t magnitude = value < 0 ? 0ULL - (uint64_t)value : (uint64_t)value;
-            format_number(output, magnitude, 10, false, width, zero_pad, value < 0);
-            break;
-        }
-        case 'u': {
-            uint64_t value = long_long_flag ? va_arg(arguments, unsigned long long)
-                          : long_flag ? va_arg(arguments, unsigned long)
-                          : size_flag ? va_arg(arguments, size_t)
-                                      : va_arg(arguments, unsigned int);
-            format_number(output, value, 10, false, width, zero_pad, false);
-            break;
-        }
-        case 'x':
-        case 'X': {
-            uint64_t value = long_long_flag ? va_arg(arguments, unsigned long long)
-                          : long_flag ? va_arg(arguments, unsigned long)
-                          : size_flag ? va_arg(arguments, size_t)
-                                      : va_arg(arguments, unsigned int);
-            format_number(output, value, 16, *p == 'X', width, zero_pad, false);
-            break;
-        }
-        case 'p': {
-            uintptr_t value = (uintptr_t)va_arg(arguments, void *);
-            format_string(output, "0x");
-            format_number(output, value, 16, false, width, zero_pad, false);
-            break;
-        }
-        case '%':
-            format_char(output, '%');
-            break;
-        default:
-            format_char(output, '%');
-            format_char(output, *p);
-            break;
-        }
-    }
-
-    if (output->truncated) {
-        static const char marker[] = " ... [truncated]";
-        size_t length = sizeof(marker) - 1u;
-        __builtin_memcpy(output->data + output->length - length, marker, length);
-    }
-}
-
-/* Text history is shared with boot-screen replay and the lock-free panic owner.
- * Regular producers append complete encoded records while owning the logger. */
+/* This is the visible terminal's replay cache. It retains already rendered,
+ * filtered bytes, while the printk ring remains the canonical log. */
 static void log_store_bytes(const char *text, size_t length)
 {
     size_t added = log_len + length;
@@ -196,184 +49,135 @@ size_t console_log_replay_start(void)
     return first;
 }
 
-static bool token_is(const char *token, size_t length, const char *value)
+/** @brief Compare one bounded boot-argument token. */
+static bool console_token(const char *token, size_t length, const char *value)
 {
     return length == __builtin_strlen(value) && !__builtin_memcmp(token, value, length);
 }
 
+/** @copydoc console_log_configure */
 void console_log_configure(const char *cmdline)
 {
-    loglevel = 7;
-    console_log_color_enabled = true;
+    printk_configure(cmdline);
+    log_color = syslog_console = false;
+    bool screen = false, serial = false, selected = false, disabled = false, legacy = false;
     log_screen = log_serial = true;
     while (cmdline && *cmdline) {
         while (*cmdline && (unsigned char)*cmdline <= ' ') ++cmdline;
         const char *start = cmdline;
         while ((unsigned char)*cmdline > ' ') ++cmdline;
         size_t length = (size_t)(cmdline - start);
-        if (token_is(start, length, "debug")) loglevel = 8;
-        else if (token_is(start, length, "quiet")) loglevel = 4;
-        else if (length == 10 && !__builtin_memcmp(start, "loglevel=", 9) &&
-                 start[9] >= '0' && start[9] <= '8') loglevel = (unsigned)(start[9] - '0');
-        else if (token_is(start, length, "logcolor=0")) console_log_color_enabled = false;
-        else if (token_is(start, length, "logcolor=1")) console_log_color_enabled = true;
-        else if (token_is(start, length, "log=screen")) { log_screen = true; log_serial = false; }
-        else if (token_is(start, length, "log=serial")) { log_screen = false; log_serial = true; }
-        else if (token_is(start, length, "log=none")) { log_screen = false; log_serial = false; }
-        else if (token_is(start, length, "log=serial,screen") || token_is(start, length, "log=screen,serial"))
-            log_screen = log_serial = true;
+        if (console_token(start, length, "--")) break;
+        if (console_token(start, length, "console_msg_format=syslog")) syslog_console = true;
+        else if (console_token(start, length, "console_msg_format=default")) syslog_console = false;
+        else if (console_token(start, length, "logcolor=1")) log_color = true;
+        else if (console_token(start, length, "logcolor=0")) log_color = false;
+        else if (console_token(start, length, "log=screen")) {
+            legacy = log_screen = true;
+            log_serial = false;
+        } else if (console_token(start, length, "log=serial")) {
+            legacy = log_serial = true;
+            log_screen = false;
+        } else if (console_token(start, length, "log=none")) {
+            legacy = true;
+            log_screen = log_serial = false;
+        } else if (console_token(start, length, "log=screen,serial") ||
+                   console_token(start, length, "log=serial,screen")) {
+            legacy = log_screen = log_serial = true;
+        } else if (length >= 8 && !__builtin_memcmp(start, "console=", 8)) {
+            const char *name = start + 8;
+            size_t size = 0;
+            while (size < length - 8 && name[size] != ',') ++size;
+            if (console_token(name, size, "tty0") || console_token(name, size, "tty1") ||
+                console_token(name, size, "vga")) selected = screen = true;
+            else if (console_token(name, size, "ttyS0")) selected = serial = true;
+            else if (!size || console_token(name, size, "null") ||
+                     console_token(name, size, "ttynull")) selected = disabled = true;
+        }
+    }
+    if (selected && !legacy) {
+        log_screen = screen && !disabled;
+        log_serial = serial && !disabled;
     }
 }
 
-static enum console_log_level normalize_level(enum console_log_level level)
+/** @copydoc console_log_would_show */
+bool console_log_would_show(unsigned priority)
 {
-    return (unsigned)level <= CONSOLE_LOG_FATAL ? level : CONSOLE_LOG_INFO;
+    return priority == PRINTK_EMERG || ((log_screen || log_serial) &&
+                                         printk_console_allowed(priority));
 }
 
-bool console_log_enabled(enum console_log_level level)
+/** @brief Print one complete log record using the console or emergency sink. */
+static void console_print_record(const struct printk_record *record, bool emergency)
 {
-    level = normalize_level(level);
-    return level == CONSOLE_LOG_FATAL || (priorities[level] < loglevel && (log_screen || log_serial));
-}
-
-static bool has_component(const char *text, size_t length)
-{
-    if (length < 4 || text[0] != '[') return false;
-    for (size_t i = 1; i < length && i <= 32; ++i) {
-        unsigned char ch = (unsigned char)text[i];
-        if (ch == ']') return i > 1 && i + 1 < length && text[i + 1] == ' ';
-        if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
-              (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.')) return false;
-    }
-    return false;
-}
-
-static void publish_line(enum console_log_level level, uint64_t uptime,
-                         const char *text, size_t length, bool owned)
-{
-    char record[CONSOLE_LOG_RECORD_BYTES];
-    struct log_format line = {.data = record, .capacity = sizeof(record) - 1u};
-    if (owned) {
-        if (uptime < last_timestamp) uptime = last_timestamp;
-        last_timestamp = uptime;
-    }
-    format_char(&line, '[');
-    format_number(&line, uptime / 1000000u, 10, false, 5, false, false);
-    format_char(&line, '.');
-    format_number(&line, uptime % 1000000u, 10, false, 6, true, false);
-    format_string(&line, "] ");
-    if (console_log_color_enabled) format_string(&line, colors[level]);
-    format_string(&line, prefixes[level]);
-    if (console_log_color_enabled) format_string(&line, "\033[0m");
-    if (!has_component(text, length)) format_string(&line, "[reliefnt] ");
-    for (size_t i = 0; i < length; ++i) format_char(&line, text[i]);
-    format_char(&line, '\n');
-    record[line.length] = 0;
-    if (owned) {
-        log_store_bytes(record, line.length);
-        if (log_screen || level == CONSOLE_LOG_FATAL) console_emit_display(record, line.length);
-    }
-    if (level == CONSOLE_LOG_FATAL) serial_write_emergency(record, line.length);
-    else if (log_serial) {
-        if (console_service_logs_only) serial_tx_record(record, line.length, level >= CONSOLE_LOG_WARN);
-        else serial_write(record);
-    }
-}
-
-/** @brief Publish formatted lines to the kernel log and enabled display sinks.
- * @param level Native log severity. @param text Borrowed formatted bytes.
- * @param length Number of formatted bytes. @param kernel_record Retain native
- * records in kmsg even when quiet. Userspace writes already have a record.
- */
-static void console_publish(enum console_log_level level, const char *text, size_t length,
-                            bool kernel_record)
-{
-    uint64_t uptime = time_uptime_us();
-    bool display = console_log_enabled(level);
-    if (!display && !kernel_record) return;
-    uint64_t flags = kernel_irq_save();
-    uint32_t cpu = smp_current_cpu();
-    bool acquired = false;
-    bool owned = __atomic_load_n(&console_log_owner, __ATOMIC_RELAXED) == cpu;
-    if (!owned) {
-        do {
-            if (__atomic_load_n(&console_log_owner, __ATOMIC_RELAXED) == UINT32_MAX) {
-                uint32_t expected = UINT32_MAX;
-                acquired = __atomic_compare_exchange_n(&console_log_owner, &expected, cpu,
-                    false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+    unsigned level = record->priority & 7u;
+    char line[CONSOLE_LINE_MAX];
+    size_t start = 0;
+    do {
+        size_t end = start;
+        while (end < record->length && record->text[end] != '\n') ++end;
+        size_t used = printk_text_prefix(line, record->priority, record->timestamp,
+                                         syslog_console, printk_time_enabled());
+        bool highlight = log_color && level <= PRINTK_WARNING;
+        if (highlight) {
+            const char *color = level == PRINTK_WARNING ? "\033[33m" : "\033[31m";
+            __builtin_memcpy(line + used, color, 5);
+            used += 5;
+        }
+        for (size_t i = start; i < end; ++i) {
+            unsigned char ch = (unsigned char)record->text[i];
+            if (ch == '\r' && i + 1 == end) continue;
+            line[used++] = (ch < 32 && ch != '\t') || ch == 127 ? '?' : (char)ch;
+        }
+        if (highlight) {
+            __builtin_memcpy(line + used, "\033[0m", 4);
+            used += 4;
+        }
+        line[used++] = '\n';
+        if (emergency) {
+            serial_write_emergency(line, used);
+        } else {
+            if (!console_service_logs_only && (log_screen || record->priority == PRINTK_EMERG)) {
+                log_store_bytes(line, used);
+                console_emit_display(line, used);
             }
-            if (acquired || level == CONSOLE_LOG_FATAL) break;
-            smp_membarrier_poll();
-            __asm__ volatile("pause" ::: "memory");
-        } while (!acquired);
-        owned = acquired;
-    }
-    for (size_t from = 0; from < length;) {
-        size_t end = from;
-        while (end < length && text[end] != '\n') ++end;
-        size_t line_length = end - from;
-        if (line_length && text[end - 1u] == '\r') --line_length;
-        if (kernel_record && owned) kmsg_append(priorities[level], uptime, text + from, line_length);
-        if (display) publish_line(level, uptime, text + from, line_length, owned);
-        from = end + 1u;
-    }
-    if (acquired) __atomic_store_n(&console_log_owner, UINT32_MAX, __ATOMIC_RELEASE);
+            if (log_serial && !(record->flags & PRINTK_DIRECT))
+                serial_tx_record(line, used, level <= PRINTK_WARNING);
+        }
+        start = end + 1;
+    } while (start <= record->length);
+}
+
+/** @copydoc console_log_emergency */
+void console_log_emergency(const struct printk_record *record)
+{
+    uint64_t flags = kernel_irq_save();
+    console_print_record(record, true);
     kernel_irq_restore(flags);
 }
 
-void console_vlog(enum console_log_level level, const char *fmt, va_list arguments)
+/** @copydoc console_log_flush */
+bool console_log_flush(void)
 {
-    if (!fmt || !*fmt) return;
-    char message[CONSOLE_LOG_MESSAGE_BYTES];
-    struct log_format output = {.data = message, .capacity = sizeof(message)};
-    format_message(&output, fmt, arguments);
-    console_publish(normalize_level(level), message, output.length, true);
-}
-
-void console_log(enum console_log_level level, const char *fmt, ...)
-{
-    va_list arguments;
-    va_start(arguments, fmt);
-    console_vlog(level, fmt, arguments);
-    va_end(arguments);
-}
-EXPORT_SYMBOL(console_log);
-
-void console_printf(const char *fmt, ...)
-{
-    va_list arguments;
-    va_start(arguments, fmt);
-    console_vlog(CONSOLE_LOG_INFO, fmt, arguments);
-    va_end(arguments);
-}
-
-void console_log_write(const char *text)
-{
-    if (!text) return;
-    enum console_log_level level = CONSOLE_LOG_INFO;
-    for (unsigned candidate = CONSOLE_LOG_DEBUG; candidate <= CONSOLE_LOG_FATAL; ++candidate) {
-        const char *prefix = prefixes[candidate];
-        size_t matched = 0;
-        while (prefix[matched] && text[matched] == prefix[matched]) ++matched;
-        if (!prefix[matched]) {
-            level = (enum console_log_level)candidate;
-            text += matched;
-            break;
+    uint64_t target = kmsg_next_sequence();
+    if (__atomic_load_n(&console_sequence, __ATOMIC_RELAXED) >= target) return true;
+    uint64_t flags = kernel_irq_save();
+    uint32_t idle = 0;
+    bool held = __atomic_compare_exchange_n(&console_drain_busy, &idle, 1, false,
+                                            __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+    if (held) {
+        uint64_t sequence = __atomic_load_n(&console_sequence, __ATOMIC_RELAXED);
+        for (unsigned i = 0; i < CONSOLE_DRAIN_RECORDS && sequence < target; ++i) {
+            struct printk_record record;
+            int rc = printk_next_record(&sequence, &record);
+            if (rc == -EPIPE) continue;
+            if (rc) break;
+            if (console_log_would_show(record.priority)) console_print_record(&record, false);
         }
+        __atomic_store_n(&console_sequence, sequence, __ATOMIC_RELAXED);
+        __atomic_store_n(&console_drain_busy, 0, __ATOMIC_RELEASE);
     }
-    console_log(level, "%s", text);
-}
-
-void console_write_len(const char *text, size_t length)
-{
-    if (!text || !console_log_enabled(CONSOLE_LOG_INFO)) return;
-    /* User buffers may fault. Stage them before acquiring logger ownership. */
-    char data[CONSOLE_LOG_MESSAGE_BYTES];
-    while (length) {
-        size_t chunk = length < sizeof(data) ? length : sizeof(data);
-        __builtin_memcpy(data, text, chunk);
-        console_publish(CONSOLE_LOG_INFO, data, chunk, false);
-        text += chunk;
-        length -= chunk;
-    }
+    kernel_irq_restore(flags);
+    return held;
 }

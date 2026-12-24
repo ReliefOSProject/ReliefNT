@@ -152,7 +152,7 @@ struct task_file {
     bool notify_open; /* OPEN was published for this OFD; emit CLOSE only once. */
     uint64_t offset;
     uint64_t aux;
-    /* Per-descriptor device state; currently the evdev EVIOCGRAB token. */
+    /* Device state such as the evdev EVIOCGRAB token or kmsg rate window. */
     uint64_t aux2;
     uint64_t eventfd_read_generation;
     uint64_t eventfd_write_generation;
