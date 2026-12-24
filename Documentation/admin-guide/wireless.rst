@@ -5,9 +5,9 @@
 启用 ``CONFIG_WLAN`` 后，内核为注册的 FullMAC provider 提供 station
 生命周期、扫描缓存、异步关联和标准 Linux nl80211 控制接口。
 ``CONFIG_QEMU_WLAN`` 选择 WLAN，并注册用于系统验证的 PCI 传输驱动。
-发行版默认配置内置所有当前网络驱动，包括有线驱动、Intel AC 9462
-和 QEMU ivshmem WLAN provider。QEMU provider 探测时同时核对 ivshmem PCI
-身份、共享区签名与版本。
+发行版默认配置内置所有当前实体网卡驱动，包括有线驱动和 Intel AC 9462，
+不包含 QEMU 虚拟 Wi-Fi 测试驱动。显式启用 QEMU provider 时，探测过程
+会同时核对 ivshmem PCI 身份、共享区签名与版本。
 
 管理员操作
 ==========
@@ -56,7 +56,7 @@ Intel AC 9462
 
 ``CONFIG_IWL9000`` 提供开发中的 CNVi 驱动。发行版默认将其内置于内核。
 当前匹配 PCI ``8086:a370``、子系统 ``8086:42a4``、revision ``0x10``。
-构建使用 ReliefOS 根 Makefile，发行版默认配置启用并内置该驱动。
+使用 ReliefNT 的独立构建入口，默认配置启用并内置该驱动。
 
 驱动从系统挂载命名空间的 ``/lib/firmware`` 读取
 ``iwlwifi-9000-pu-b0-jf-b0-46.ucode``，同时支持对应的 ``.zst`` 文件。

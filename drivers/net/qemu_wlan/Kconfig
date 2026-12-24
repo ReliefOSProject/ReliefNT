@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 config QEMU_WLAN
 	bool "QEMU ivshmem virtual Wi-Fi station"
-	default y
 	select WLAN
 	help
 	  Build a virtual FullMAC station for QEMU system tests. It probes only
 	  ivshmem devices whose shared region has the ReliefNT WLAN signature.
-	  The production default includes the provider so the same kernel image
-	  supports the standard QEMU wireless test device.
+	  This test provider is disabled by default and is not included in
+	  production installer images.
