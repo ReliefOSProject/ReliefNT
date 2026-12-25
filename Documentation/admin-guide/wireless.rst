@@ -36,7 +36,13 @@ NEW_KEY、DEL_KEY、SET_KEY 使用异步 provider 回调，实际操作完成后
 REGISTER_FRAME、FRAME 和 EXTERNAL_AUTH 为支持 SAE 的 provider 提供外部认证接口。
 认证帧按 socket 注册的帧类型与 body prefix 单播，认证启动事件发送给 CONNECT owner。
 FRAME 接受带 DONT_WAIT_FOR_ACK 的 SAE 认证帧，返回零 cookie。
-Wiphy 频率和安全能力来自 provider。
+Wiphy 频率、逐频段速率和安全能力来自 provider。
+GET_WIPHY 和 dump 都在 ``NL80211_BAND_ATTR_RATES`` 下使用不带 nested flag
+的连续编号条目，每个条目通过 U32 ``NL80211_BITRATE_ATTR_RATE`` 报告
+100 kbit/s 单位的速率，与 Linux cfg80211 一致。provider 可提供自身支持的
+速率子集，未公布频道的频段不会出现在回复中。登记时拒绝频道所属频段的空速率表。
+AC 9462 的 2.4 GHz 频段公布 12 个 legacy CCK/OFDM 速率，5 GHz 公布 8 个
+OFDM 速率。wpa_supplicant 据此核对 AP 要求的基本速率，再发起 CONNECT。
 扫描保留二进制 SSID、BSSID、频率、mBm 信号、capability 与关联状态。
 接口只暴露已实现的 managed station 类型和命令。
 关联超时事件携带 ``NL80211_ATTR_TIMED_OUT`` 与 ``NL80211_ATTR_TIMEOUT_REASON``，
@@ -104,6 +110,10 @@ PHY 使用 legacy 20 MHz。关联完成后按最终协商的速率建立递减�
 按照实际 Mbps 排序 CCK/OFDM，并在后续重试中保留最低支持速率。
 管理帧与组播使用最低基本速率。QoS TX、聚合和基于链路反馈的速率自适应仍待实现。
 
+关联前的信道保护使用 Intel ``TIME_EVENT_CMD``。其响应状态的 bit 0 表示成功，
+其余位表示错误，只有值 1 通过检查。失败、响应身份不符或截断都会终止本次
+资源建立并进入既有 STOP 回收路径。开始通知允许先于命令响应到达。
+
 PHY 命令版本与信道字段格式分别协商，遵循 Linux iwlwifi 的
 ``iwl_mvm_phy_ctxt_apply()`` 和 ``iwl_mvm_set_chan_info()``。
 固件设置 ``ULTRA_HB_CHANNELS`` 时使用 40 字节 PHY 命令和 32 位信道字段，
@@ -145,7 +155,9 @@ CSR/FH 状态，用于区分 DMA 块完成超时和固件 ALIVE 超时。完成�
 异步与生命周期
 ==============
 
-provider 通过 ``reliefnt_wlan_ops`` 提交命令、读取完成事件并提供不可变频道能力。
+provider 通过 ``reliefnt_wlan_ops`` 提交命令、读取完成事件并提供不可变无线能力。
+``net_wlan_capabilities.bitrates`` 按 Linux 频段编号索引，元素单位为 100 kbit/s，
+零元素在输出时跳过。每个已公布频道的频段至少提供一个速率。
 调用在网络所有权保护的任务上下文执行，回调应复制输入并及时返回。
 provider owner 引用覆盖活动接口，注销前排空其资源和回调。
 
@@ -189,7 +201,8 @@ AC 9462 的独立宿主夹具使用实际驱动实现并启用 ASan/UBSan。
 PMF/SA Query、SAE 外部认证与 STOP，
 ``tools/test_iwl9000_platform.py`` 覆盖资源获取失败、回收、能力门控及
 debug/release 优化等级下的驱动栈帧编译检查。
-``tools/test_nl80211_control.py`` 覆盖真实 netlink 编解码、异步密钥 ACK、
+``tools/test_nl80211_control.py`` 覆盖 GET_WIPHY 与 dump 的逐频段速率、
+U32 编码和单位、provider 速率子集、真实 netlink 编解码、异步密钥 ACK、
 关联 IE、受控端口、外部认证、管理帧注册与单播及 socket 释放。
 QEMU ivshmem provider 使用固定的 version-two wire 布局，并提供开放网络回归。
 

@@ -161,6 +161,7 @@ static int qemu_wlan_capabilities(void *context, struct net_wlan_capabilities *o
     (void)context;
     *out = (struct net_wlan_capabilities){
         .count = 3, .channels = {{2412, 0}, {2437, 0}, {2462, 0}},
+        .bitrates = {{10, 20, 55, 110, 60, 90, 120, 180, 240, 360, 480, 540}},
     };
     return 0;
 }

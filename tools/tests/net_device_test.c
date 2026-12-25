@@ -119,7 +119,10 @@ static int wireless_poll_info(void *context, struct net_wlan_event *out, struct 
 static int wireless_capabilities(void *context, struct net_wlan_capabilities *out)
 {
     assert(context == wireless_context);
-    *out = (struct net_wlan_capabilities){.count = 1, .channels = {{2412, 0}}};
+    *out = (struct net_wlan_capabilities){
+        .count = 1, .channels = {{2412, 0}},
+        .bitrates = {{10, 20, 55, 110, 60, 90, 120, 180, 240, 360, 480, 540}},
+    };
     return 0;
 }
 

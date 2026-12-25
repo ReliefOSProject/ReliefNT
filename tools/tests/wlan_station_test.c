@@ -16,6 +16,7 @@ static unsigned head[2], tail[2], submissions[2], carrier_updates[2], forgotten[
 static struct net_wlan_request submitted[2];
 static int admission, poll_error;
 static uint32_t connect_timeout_ms;
+static bool empty_bitrates;
 static uint64_t now;
 
 /** @brief Keep optional key work unsupported in the base station lifecycle fixture.
@@ -54,7 +55,9 @@ int netdev_wlan_capabilities(uint32_t index, struct net_wlan_capabilities *out)
     assert(netdev_wlan_present(index));
     *out = (struct net_wlan_capabilities){
         .count = 1, .connect_timeout_ms = connect_timeout_ms, .channels = {{2412, 0}},
+        .bitrates = {{10, 20, 55, 110, 60, 90, 120, 180, 240, 360, 480, 540}},
     };
+    if (empty_bitrates) memset(out->bitrates, 0, sizeof(out->bitrates));
     return 0;
 }
 /** @brief Admit or reject a copied command. @param index Identity. @param request Command. @return Configured errno. */
@@ -340,6 +343,10 @@ static void connection_information(void)
 int main(void)
 {
     assert(!net_wlan_present());
+    empty_bitrates = true;
+    assert(net_wlan_attach(&interfaces[0]) == -LINUX_EINVAL);
+    assert(!interfaces[0].wlan && !net_wlan_present());
+    empty_bitrates = false;
     assert(!net_wlan_attach(&interfaces[0]) && !net_wlan_attach(&interfaces[1]));
     assert(net_wlan_present());
     struct net_wlan_request scan = {.command = NET_WLAN_SCAN};

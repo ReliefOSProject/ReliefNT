@@ -386,7 +386,8 @@ static int context_protect(struct iwl9000_context *context, bool add)
         (add && response.id != IWM_TE_BSS_STA_AGGRESSIVE_ASSOC) ||
         (!add && response.unique_id != context->time_event_id))
         return -EBADMSG;
-    if (response.status) return -EIO;
+    /* TIME_EVENT uses bit 0 for success, with the remaining bits for errors. */
+    if (response.status != 1u) return -EIO;
     if (!add) {
         context->time_event_active = false;
         return 0;

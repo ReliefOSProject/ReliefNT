@@ -2486,12 +2486,15 @@ static void context_reply(struct fixture *f)
         bool add = command.action == IWM_FW_CTXT_ACTION_ADD;
         assert(command.id == (add ? IWM_TE_BSS_STA_AGGRESSIVE_ASSOC : 0x12345678));
         struct iwm_time_event_resp response = {
+            .status = 1,
             .id_and_color = command.id_and_color, .id = IWM_TE_BSS_STA_AGGRESSIVE_ASSOC,
             .unique_id = 0x12345678,
         };
         if (context_variant == 5) ++response.id_and_color;
         if (context_variant == 6) ++response.id;
-        if (context_variant == 7) response.status = 1;
+        if (context_variant == 7) response.status = 0;
+        if (context_variant == 14) response.status = 2;
+        if (context_variant == 15) response.status = 3;
         memcpy(f->reply, &response, sizeof(response));
         f->reply_size = sizeof(response);
         if (add && context_early) {
@@ -2565,7 +2568,7 @@ static void test_context(struct iwl9000_firmware base)
         firmware.commands[index].opcode = IWM_PHY_CONTEXT_CMD;
         firmware.commands[index].command = modern ? 2 : 1;
         unsigned total_commands = 0;
-        for (unsigned variant = 0; variant <= total_commands + 13; ++variant) {
+        for (unsigned variant = 0; variant <= total_commands + 15; ++variant) {
             reset_fixture();
             memset(&station_context, 0, sizeof(station_context));
             struct iwl9000_nvm nvm;
@@ -2620,7 +2623,8 @@ static void test_context(struct iwl9000_firmware base)
                 rc = iwl9000_context_close(&station_context);
             }
             int expected = context_failure || context_variant == 2 || context_variant == 4 ||
-                           context_variant == 7 || context_variant == 9 ? -EIO :
+                           context_variant == 7 || context_variant == 9 ||
+                           context_variant == 14 || context_variant == 15 ? -EIO :
                            context_variant > 0 && context_variant < 9 ? -EBADMSG :
                            context_variant == 13 ? -ETIMEDOUT : 0;
             assert(rc == expected);

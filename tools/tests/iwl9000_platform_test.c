@@ -728,6 +728,11 @@ static void key_capabilities(void)
         unsigned expected = variant & 1u ? NET_WLAN_SECURITY_WPA2_PSK : 0;
         if (variant == 3) expected |= NET_WLAN_SECURITY_PMF | NET_WLAN_SECURITY_SAE;
         assert(capabilities.security == expected);
+        static const uint16_t rates[2][NET_WLAN_RATE_MAX] = {
+            {10, 20, 55, 110, 60, 90, 120, 180, 240, 360, 480, 540},
+            {60, 90, 120, 180, 240, 360, 480, 540},
+        };
+        assert(!memcmp(capabilities.bitrates, rates, sizeof(rates)));
         retired();
     }
 }

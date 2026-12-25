@@ -2312,6 +2312,7 @@ int main(void)
 #ifdef CONFIG_WLAN
     check_wireless_scan_dump();
     check_wireless_connection();
+    check_wireless_bitrates();
     check_wireless_security();
     check_wireless_external_auth();
     check_wireless_key_lifetime();
