@@ -789,7 +789,10 @@ static void diagnostics(void)
     transport->station_trace.raw_status = 2;
     transport->station_trace.status_mask = IWM_ADD_STA_STATUS_MASK;
     transport->station_trace.expected_status = IWM_ADD_STA_SUCCESS;
+    fixture.device.station.context.phy_version = 2;
+    fixture.device.station.context.channel_version = 2;
     iwl9000_platform_diagnose(&fixture.device, -EIO);
+    assert(strstr(fixture.logs, "context phy=2 channel-format=2"));
     assert(strstr(fixture.logs, "station-cmd opcode=18 group=01 version=10 station-version=10"));
     assert(strstr(fixture.logs, "sta-id=0 type=3 mac-id-color=00000100 tfd-queue-msk=00000080"));
     assert(strstr(fixture.logs, "raw-status=00000002 status-mask=000000ff expected=00000001"));

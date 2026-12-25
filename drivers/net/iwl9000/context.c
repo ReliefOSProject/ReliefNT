@@ -8,6 +8,7 @@
 #define IWL9000_RATE_MASK ((1u << IWL9000_LEGACY_RATES) - 1u)
 
 _Static_assert(sizeof(struct iwm_phy_context_cmd) == 36, "legacy PHY context layout");
+_Static_assert(sizeof(struct iwm_phy_context_cmd_uhb) == 40, "extended PHY context layout");
 _Static_assert(sizeof(struct iwm_mac_ctx_cmd) == 148, "legacy MAC context layout");
 _Static_assert(sizeof(struct iwm_binding_cmd_v1) == 24, "binding v1 layout");
 _Static_assert(sizeof(struct iwm_time_event_cmd) == 36, "time event v2 layout");
@@ -64,7 +65,8 @@ static int context_notification(void *argument, const struct iwl9000_notificatio
 static int context_versions(struct iwl9000_context *context)
 {
     const struct iwl9000_firmware *fw = context->firmware;
-    uint8_t phy = iwl9000_firmware_command_version(fw, IWM_LONG_GROUP, IWM_PHY_CONTEXT_CMD, false, 1);
+    context->phy_version = iwl9000_firmware_command_version(fw, IWM_LONG_GROUP, IWM_PHY_CONTEXT_CMD, false, 1);
+    context->channel_version = iwl9000_firmware_capability(fw, IWM_UCODE_TLV_CAPA_ULTRA_HB_CHANNELS) ? 2 : 1;
     context->mac_version = iwl9000_firmware_command_version(fw, IWM_LONG_GROUP, IWM_MAC_CONTEXT_CMD, false, 4);
     context->station_version = iwl9000_firmware_command_version(fw, IWM_LONG_GROUP, IWM_ADD_STA, false,
         iwl9000_firmware_api(fw, IWM_UCODE_TLV_API_STA_TYPE) ? 10 : 7);
@@ -75,8 +77,7 @@ static int context_versions(struct iwl9000_context *context)
     uint8_t quota = iwl9000_firmware_command_version(fw, IWM_LONG_GROUP, IWM_TIME_QUOTA_CMD,
                                                      false, context->quota_version);
     uint8_t quality = iwl9000_firmware_command_version(fw, IWM_LONG_GROUP, IWM_LQ_CMD, false, 2);
-    if ((phy != 1 && phy != 2) ||
-        iwl9000_firmware_capability(fw, IWM_UCODE_TLV_CAPA_ULTRA_HB_CHANNELS) ||
+    if ((context->phy_version != 1 && context->phy_version != 2) ||
         (context->mac_version != 1 && context->mac_version != 4) ||
         (context->station_version != 7 && context->station_version != 10) ||
         binding != context->binding_version || quota != context->quota_version ||
@@ -106,11 +107,13 @@ int iwl9000_context_initialize(struct iwl9000_context *context,
     context->nvm = nvm;
     context->profile = profile;
     int rc = context_versions(context);
+    iwl9000_trace(transport, "station-context-versions", rc);
     if (rc) return rc;
     context->queue = iwl9000_firmware_capability(firmware, IWM_UCODE_TLV_CAPA_DQA_SUPPORT) ?
                      IWM_DQA_MIN_MGMT_QUEUE : 0;
     rc = iwl9000_transport_enable_queue(transport, firmware, context->queue,
                                          IWM_TX_FIFO_BE, IWL9000_AP_STA_ID, IWM_MAX_TID_COUNT);
+    iwl9000_trace(transport, "station-context-queue", rc);
     if (rc) return rc;
     context->previous = transport->notification;
     context->previous_context = transport->notification_context;
@@ -155,7 +158,7 @@ static int context_phy(struct iwl9000_context *context, uint32_t action)
 {
     const struct iwl9000_nvm_channel *channel = context_channel(context, context->peer.bss.network.frequency);
     if (!channel && action != IWM_FW_CTXT_ACTION_REMOVE) return -EACCES;
-    struct iwm_phy_context_cmd command = {
+    struct iwm_phy_context_cmd_uhb command = {
         .id_and_color = context_identity(context), .action = action,
         .txchain_info = context->nvm->tx_antennas,
         .rxchain_info = (uint32_t)context->nvm->rx_antennas << IWM_PHY_RX_CHAIN_VALID_POS |
@@ -165,7 +168,19 @@ static int context_phy(struct iwl9000_context *context, uint32_t action)
         command.ci.band = channel->number <= 14 ? IWM_PHY_BAND_24 : IWM_PHY_BAND_5;
         command.ci.channel = channel->number;
     }
-    return context_command(context, IWM_PHY_CONTEXT_CMD, &command, sizeof(command));
+    /* Linux iwl_mvm_phy_ctxt_apply() selects channel-info width from this
+     * capability even for PHY command versions 1 and 2. API-46 AC 9462 firmware
+     * sets it for its 2.4/5 GHz channels too. All fields after ci move by four
+     * bytes along with the channel field, including both antenna masks.
+     */
+    if (context->channel_version == 2)
+        return context_command(context, IWM_PHY_CONTEXT_CMD, &command, sizeof(command));
+    const struct iwm_phy_context_cmd legacy = {
+        .id_and_color = command.id_and_color, .action = command.action,
+        .ci = {.band = command.ci.band, .channel = (uint8_t)command.ci.channel},
+        .txchain_info = command.txchain_info, .rxchain_info = command.rxchain_info,
+    };
+    return context_command(context, IWM_PHY_CONTEXT_CMD, &legacy, sizeof(legacy));
 }
 
 /** @brief Build the ACK-rate masks including mandatory modulation fallbacks.

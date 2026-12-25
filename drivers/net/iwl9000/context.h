@@ -33,7 +33,8 @@ struct iwl9000_context {
     void *previous_context;
     struct iwl9000_peer peer;
     uint32_t time_event_id, early_id, early_actions;
-    uint8_t mac_version, station_version, binding_version, quota_version, queue, color;
+    uint8_t phy_version, channel_version, mac_version, station_version;
+    uint8_t binding_version, quota_version, queue, color;
     bool ready, phy_active, mac_active, bound, station_active, associated;
     bool time_event_active, time_event_started, time_event_ended, time_event_adding, early_event;
     int time_event_error;

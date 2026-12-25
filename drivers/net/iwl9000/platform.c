@@ -53,6 +53,12 @@ void iwl9000_platform_diagnose(const struct iwl9000_device *device, int error)
     api->console_log(CONSOLE_LOG_WARN,
         "[iwl9000] rx next=%u write=%u published=%u\n",
         transport->rx_next, transport->rx_write, transport->rx_published);
+    const struct iwl9000_context *context = &device->station.context;
+    api->console_log(CONSOLE_LOG_WARN,
+        "[iwl9000] context phy=%u channel-format=%u mac=%u station=%u binding=%u quota=%u ready=%u\n",
+        context->phy_version, context->channel_version,
+        context->mac_version, context->station_version, context->binding_version,
+        context->quota_version, context->ready);
     if (!transport->alive_received && transport->boot_trace.cpu)
         api->console_log(CONSOLE_LOG_WARN,
             "[iwl9000] upload cpu=%u section=%u offset=%u bytes=%u completed=%u\n",

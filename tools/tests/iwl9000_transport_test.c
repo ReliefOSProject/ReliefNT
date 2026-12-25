@@ -554,6 +554,8 @@ static void test_boot_timeouts(const struct iwl9000_firmware *firmware)
     assert(!iwl9000_transport_release(t));
 }
 
+static void test_packaged_context(const struct iwl9000_firmware *firmware);
+
 /** @brief Check optional packaged firmware chunk bytes through the emulated
  * service channel for both images. The fixture supplies the ALIVE response.
  * @param path Raw API-46 firmware file retained until both images are stopped.
@@ -583,6 +585,7 @@ static void test_packaged_upload(const char *path)
         assert(!iwl9000_transport_stop(t));
     }
     assert(!iwl9000_transport_release(t));
+    test_packaged_context(&firmware);
     free(bytes);
 }
 
@@ -2324,15 +2327,23 @@ static void context_reply(struct fixture *f)
         break;
     }
     case IWM_PHY_CONTEXT_CMD: {
-        struct iwm_phy_context_cmd command;
-        assert(size == sizeof(command));
-        memcpy(&command, data, sizeof(command));
-        assert(command.id_and_color == IWM_FW_CMD_ID_AND_COLOR(0u, context->color));
+        bool extended = iwl9000_firmware_capability(context->firmware, IWM_UCODE_TLV_CAPA_ULTRA_HB_CHANNELS);
+        assert(size == (extended ? 40u : 36u));
+        assert(iwl9000_get_le32(data) == IWM_FW_CMD_ID_AND_COLOR(0u, context->color));
+        uint32_t channel = extended ? iwl9000_get_le32(data + 16) : data[17];
+        uint8_t band = data[extended ? 20 : 16];
         if (peer->bss.network.frequency == 5180)
-            assert(command.ci.channel == 36 && command.ci.band == IWM_PHY_BAND_5);
+            assert(channel == 36 && band == IWM_PHY_BAND_5);
         else
-            assert(command.ci.channel == 1 && command.ci.band == IWM_PHY_BAND_24);
-        assert(command.txchain_info == 1);
+            assert(channel == 1 && band == IWM_PHY_BAND_24);
+        assert(!data[extended ? 21 : 18] && !data[extended ? 22 : 19]);
+        if (extended) assert(!data[23]);
+        unsigned tail = extended ? 24 : 20;
+        assert(iwl9000_get_le32(data + tail) == 1);
+        assert(iwl9000_get_le32(data + tail + 4) ==
+               (1u << IWM_PHY_RX_CHAIN_VALID_POS | 1u << IWM_PHY_RX_CHAIN_CNT_POS |
+                1u << IWM_PHY_RX_CHAIN_MIMO_CNT_POS));
+        assert(!iwl9000_get_le32(data + tail + 8) && !iwl9000_get_le32(data + tail + 12));
         break;
     }
     case IWM_MAC_CONTEXT_CMD: {
@@ -2456,8 +2467,12 @@ static void context_reply(struct fixture *f)
  */
 static void test_context(struct iwl9000_firmware base)
 {
-    for (unsigned modern = 0; modern < 2; ++modern) {
+    for (unsigned layout = 0; layout < 4; ++layout) {
+        bool modern = layout & 1u;
         struct iwl9000_firmware firmware = base;
+        if (layout >= 2)
+            firmware.capabilities[IWM_UCODE_TLV_CAPA_ULTRA_HB_CHANNELS / 32] |=
+                1u << (IWM_UCODE_TLV_CAPA_ULTRA_HB_CHANNELS % 32);
         if (modern) {
             firmware.capabilities[IWM_UCODE_TLV_CAPA_DQA_SUPPORT / 32] |= 1u << (IWM_UCODE_TLV_CAPA_DQA_SUPPORT % 32);
             firmware.api[IWM_UCODE_TLV_API_STA_TYPE / 32] |= 1u << (IWM_UCODE_TLV_API_STA_TYPE % 32);
@@ -2467,6 +2482,10 @@ static void test_context(struct iwl9000_firmware base)
         firmware.commands[index].group = IWM_LONG_GROUP;
         firmware.commands[index].opcode = IWM_MAC_CONTEXT_CMD;
         firmware.commands[index].command = modern ? 4 : 1;
+        index = firmware.command_count++;
+        firmware.commands[index].group = IWM_LONG_GROUP;
+        firmware.commands[index].opcode = IWM_PHY_CONTEXT_CMD;
+        firmware.commands[index].command = modern ? 2 : 1;
         unsigned total_commands = 0;
         for (unsigned variant = 0; variant <= total_commands + 13; ++variant) {
             reset_fixture();
@@ -2552,6 +2571,64 @@ static void test_context(struct iwl9000_firmware base)
         }
     }
     context_failure = context_variant = 0;
+}
+
+/** @brief Run unmodified packaged API-46 metadata through station setup.
+ * @param firmware Actual parsed image retained through the emulated commands.
+ * Covers both bands, complete association and teardown, and rejects unknown
+ * PHY command versions before queue admission. Firmware replies are simulated.
+ */
+static void test_packaged_context(const struct iwl9000_firmware *firmware)
+{
+    context_failure = context_variant = 0;
+    context_early = true;
+    for (unsigned band = 0; band < 2; ++band) {
+        reset_fixture();
+        memset(&station_context, 0, sizeof(station_context));
+        struct iwl9000_nvm nvm;
+        struct iwl9000_regulatory profile;
+        scan_profile(&nvm, &profile);
+        profile.channels[3].enabled = true;
+        const struct iwl9000_peer peer = {
+            .bss = {.network = {.frequency = band ? 5180 : 2412,
+                                 .bssid = {2, 1, 2, 3, 4, 5}, .ssid_len = 4, .ssid = {'t', 'e', 's', 't'}},
+                    .beacon_interval = 100},
+            .rates = band ? 0xff0 : 0xfff, .basic_rates = band ? 0x150 : 0x151,
+            .dtim_period = 3, .short_slot = true,
+        };
+        assert(!boot(firmware));
+        assert(!iwl9000_transport_start_commands(&fixture.transport, firmware));
+        fixture.transport.image_type = IWL9000_IMAGE_RUNTIME;
+        fixture.make_reply = context_reply;
+        assert(!iwl9000_context_initialize(&station_context, &fixture.transport, firmware, &nvm, &profile));
+        assert(!iwl9000_context_open(&station_context, &peer));
+        struct iwl9000_peer associated = peer;
+        associated.aid = 1;
+        assert(!iwl9000_context_associate(&station_context, &associated));
+        assert(station_context.associated);
+        assert(!iwl9000_context_close(&station_context));
+        assert(!iwl9000_transport_stop(&fixture.transport));
+        iwl9000_context_detach(&station_context);
+        assert(!iwl9000_transport_release(&fixture.transport));
+    }
+    struct iwl9000_firmware unsupported = *firmware;
+    for (unsigned i = 0; i < unsupported.command_count; ++i)
+        if (unsupported.commands[i].group == IWM_LONG_GROUP &&
+            unsupported.commands[i].opcode == IWM_PHY_CONTEXT_CMD)
+            unsupported.commands[i].command = 3;
+    reset_fixture();
+    memset(&station_context, 0, sizeof(station_context));
+    struct iwl9000_nvm nvm;
+    struct iwl9000_regulatory profile;
+    scan_profile(&nvm, &profile);
+    assert(!boot(&unsupported));
+    assert(!iwl9000_transport_start_commands(&fixture.transport, &unsupported));
+    unsigned commands = fixture.commands;
+    assert(iwl9000_context_initialize(&station_context, &fixture.transport, &unsupported, &nvm, &profile) == -EOPNOTSUPP);
+    assert(fixture.commands == commands && !station_context.ready);
+    assert(!iwl9000_transport_stop(&fixture.transport));
+    assert(!iwl9000_transport_release(&fixture.transport));
+    puts("API-46 fixture: packaged station metadata, 2.4/5 GHz contexts and unsupported PHY version passed");
 }
 
 /** @brief Exercise negotiated retry rates and basic-rate management/group TX.
