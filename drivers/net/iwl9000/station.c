@@ -650,7 +650,9 @@ static int station_join_service(struct iwl9000_station *station)
 {
     struct iwl9000_transport *transport = station->transport;
     uint64_t now = transport->ops->now_us(transport->context);
-    if (now >= station->deadline_us || station->context.time_event_ended || station->context.time_event_error)
+    if (station->context.time_event_error)
+        return station_join_failed(station, 1, false);
+    if (now >= station->deadline_us || station->context.time_event_ended)
         return station_join_failed(station, 1, true);
     if (station->phase == IWL9000_STATION_AUTH && station->security.akm_suite == IWL9000_AKM_SAE) {
         int rc = station_auth_service(station);

@@ -110,9 +110,13 @@ PHY 使用 legacy 20 MHz。关联完成后按最终协商的速率建立递减�
 按照实际 Mbps 排序 CCK/OFDM，并在后续重试中保留最低支持速率。
 管理帧与组播使用最低基本速率。QoS TX、聚合和基于链路反馈的速率自适应仍待实现。
 
-关联前的信道保护使用 Intel ``TIME_EVENT_CMD``。其响应状态的 bit 0 表示成功，
-其余位表示错误，只有值 1 通过检查。失败、响应身份不符或截断都会终止本次
-资源建立并进入既有 STOP 回收路径。开始通知允许先于命令响应到达。
+关联前的信道保护使用 Intel ``TIME_EVENT_CMD``，遵循 Linux iwlwifi 的
+``iwl_mvm_time_event_response()``。命令响应通过长度、类型和 MAC 代次校验后
+提供事件 UID。固件的响应状态原样保留在诊断中。只有当前 UID 的成功开始通知
+允许发送认证帧，开始通知允许先于命令响应到达。调度失败或等待超时会回收本次
+关联资源并报告连接失败，网卡保持可用以便重试。截断、身份不符或传输错误进入
+STOP 回收路径。``time-event-response`` 和 ``time-event-notification`` 日志
+记录原始状态、动作、UID 与实际的信道保护状态。
 
 PHY 命令版本与信道字段格式分别协商，遵循 Linux iwlwifi 的
 ``iwl_mvm_phy_ctxt_apply()`` 和 ``iwl_mvm_set_chan_info()``。

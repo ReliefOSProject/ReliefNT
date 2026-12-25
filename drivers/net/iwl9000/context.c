@@ -55,7 +55,14 @@ static int context_notification(void *argument, const struct iwl9000_notificatio
     } else {
         return 0;
     }
-    if (!notification.status) context->time_event_error = -EIO;
+    context->time_event_notification = notification;
+    context->time_event_notification_received = true;
+    if (!notification.status) {
+        context->time_event_error = -EBUSY;
+        context->time_event_active = false;
+        context->time_event_started = false;
+    }
+    iwl9000_trace(context->transport, "time-event-notification", context->time_event_error);
     return 0;
 }
 
@@ -352,9 +359,10 @@ static int context_rates(struct iwl9000_context *context, bool associated)
     return rc;
 }
 
-/** @brief Add/remove association channel protection and verify its complete response.
- * @param context Exclusive context. @param add Add a bounded five-second event.
- * @return Zero or time-event protocol/status/command errno.
+/** @brief Add/remove association channel protection and retain its complete UID response.
+ * @param context Exclusive context. @param add Add a bounded 5000-TU event.
+ * @return Zero or protocol/command errno. Scheduling failure is retained in
+ * time_event_error for ordinary join teardown by the station worker.
  */
 static int context_protect(struct iwl9000_context *context, bool add)
 {
@@ -374,7 +382,10 @@ static int context_protect(struct iwl9000_context *context, bool add)
         context->early_actions = 0;
         context->time_event_started = context->time_event_ended = false;
         context->time_event_error = 0;
+        context->time_event_notification_received = false;
     }
+    context->time_event_action = command.action;
+    context->time_event_response_received = false;
     context->time_event_adding = add;
     struct iwm_time_event_resp response;
     uint32_t size = 0;
@@ -386,8 +397,13 @@ static int context_protect(struct iwl9000_context *context, bool add)
         (add && response.id != IWM_TE_BSS_STA_AGGRESSIVE_ASSOC) ||
         (!add && response.unique_id != context->time_event_id))
         return -EBADMSG;
-    /* TIME_EVENT uses bit 0 for success, with the remaining bits for errors. */
-    if (response.status != 1u) return -EIO;
+    /* Like Linux iwl_mvm_time_event_response(), use this response to retain
+     * the UID. Firmware generations differ in the response status encoding.
+     * Only the matching START notification permits authentication traffic.
+     */
+    context->time_event_response = response;
+    context->time_event_response_received = true;
+    iwl9000_trace(context->transport, "time-event-response", 0);
     if (!add) {
         context->time_event_active = false;
         return 0;
@@ -396,13 +412,15 @@ static int context_protect(struct iwl9000_context *context, bool add)
     context->time_event_active = true;
     if (context->early_event) {
         if (context->early_id != response.unique_id) return -EBADMSG;
-        context->time_event_started = (context->early_actions & IWM_TE_V2_NOTIF_HOST_EVENT_START) != 0;
+        context->time_event_started = !context->time_event_error &&
+            (context->early_actions & IWM_TE_V2_NOTIF_HOST_EVENT_START) != 0;
         if (context->early_actions & IWM_TE_V2_NOTIF_HOST_EVENT_END) {
             context->time_event_active = false;
             context->time_event_ended = true;
         }
     }
-    return context->time_event_error;
+    if (context->time_event_error) context->time_event_active = false;
+    return 0;
 }
 
 /** @brief Allocate the sole binding's runtime scheduling share.

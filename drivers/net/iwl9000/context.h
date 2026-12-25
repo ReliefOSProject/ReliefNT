@@ -3,6 +3,7 @@
 #define RELIEFNT_IWL9000_CONTEXT_H
 
 #include "receive.h"
+#include "protocol.h"
 
 #define IWL9000_LEGACY_RATES 12u
 #define IWL9000_AP_STA_ID 0u
@@ -32,11 +33,15 @@ struct iwl9000_context {
     iwl9000_notification_fn previous;
     void *previous_context;
     struct iwl9000_peer peer;
+    struct iwm_time_event_resp time_event_response;
+    struct iwm_time_event_notif time_event_notification;
+    uint32_t time_event_action;
     uint32_t time_event_id, early_id, early_actions;
     uint8_t phy_version, channel_version, mac_version, station_version;
     uint8_t binding_version, quota_version, queue, color;
     bool ready, phy_active, mac_active, bound, station_active, associated;
     bool time_event_active, time_event_started, time_event_ended, time_event_adding, early_event;
+    bool time_event_response_received, time_event_notification_received;
     int time_event_error;
 };
 
@@ -59,8 +64,9 @@ int iwl9000_context_initialize(struct iwl9000_context *context,
 /** @brief Add a 20 MHz PHY, unassociated MAC, binding and AP station.
  * @param context Initialized exclusive context with no active resources.
  * @param peer Validated AP parameters with a nonempty supported rate set.
- * @return Zero after a checked rate table and protected-session admission or
- * negative errno. The owner waits for time_event_started before sending MLME.
+ * @return Zero after a checked rate table and protected-session UID response or
+ * negative errno. The owner waits for time_event_started before sending MLME
+ * and handles time_event_error as a failed join with ordinary context teardown.
  * Errors after the first firmware mutation fail the transport and retain all
  * resource flags for STOP. No association or carrier is published here.
  */
