@@ -174,12 +174,6 @@ bool sysfs_network_uevent_key(const char *path);
  * @return True for a device uevent key. No lookup or allocation.
  */
 bool sysfs_uevent_key(const char *path);
-/** @brief Emit a parsed action for a live interface in the mount's network.
- * @param instance Borrowed retained sysfs view. @param path Intrinsic control key.
- * @param action Validated action. @param uuid Validated synthetic UUID or 0.
- * @return Zero or ENOENT. Execution ownership stabilizes the interface identity.
- */
-int sysfs_network_uevent(void *instance,const char *path,const char *action,const char *uuid);
 /** @brief Store a device uevent action or an ordinary module parameter.
  * @param instance Borrowed retained sysfs view. @param path Live intrinsic key.
  * @param offset Ignored whole-value offset. @param buffer Validated bytes.

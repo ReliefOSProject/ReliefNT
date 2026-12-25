@@ -73,6 +73,18 @@ GID；内核事件的端口及凭据均为 0。经典 BPF 过滤在入队前执�
 8192 字节；多播接收方超出队列容量时报告 ``ENOBUFS``，单播发送方遇到满
 队列时收到 ``EAGAIN``。
 
+可向设备的 ``uevent`` 属性写入 ``add``、``remove``、``change``、``move``、
+``online``、``offline``、``bind`` 或 ``unbind``，末尾允许一个换行或 NUL。
+Linux 合成事件格式为 ``action UUID KEY=VALUE ...``。UUID 使用带连字符的
+36 字符表示，后续键和值均为非空 ASCII 字母数字串，以单个空格分隔。
+内核生成 ``SYNTH_UUID`` 和 ``SYNTH_ARG_<KEY>`` 属性；省略参数时，
+``SYNTH_UUID=0``。systemd 263 的 ``udevadm trigger`` 默认附加进程、调用和
+时间戳参数，可直接用于根分区、framebuffer、DRM 和网络设备的 coldplug。
+
+所有参数在发布前完整校验，错误返回时不会发送部分事件。事件受 2048 字节
+编码容量和 64 项环境指针的边界约束，其中包含结尾空指针、标准头部和内核生成属性。
+网络设备事件发送到对应 sysfs 挂载保留的网络命名空间。
+
 电池与外接电源
 --------------
 

@@ -165,19 +165,3 @@ bool sysfs_network_uevent_key(const char *path)
     size_t length=__builtin_strlen(path);
     return length>=7 && !__builtin_strcmp(path+length-7,"/uevent");
 }
-
-/** @copydoc sysfs_network_uevent */
-int sysfs_network_uevent(void *instance,const char *path,const char *action,const char *uuid)
-{
-    struct net_namespace *ns=((struct sysfs_instance *)instance)->net_ns;
-    uint32_t found=0;
-    for(uint32_t index=net_interface_next(ns,0);index;index=net_interface_next(ns,index)) {
-        char device[NET_IF_DEVICE_PATH_LEN];
-        if(net_interface_device_path(ns,index,device))continue;
-        size_t size=__builtin_strlen(device);
-        if(!__builtin_strncmp(path,"/sys",4) && !__builtin_strncmp(path+4,device,size) &&
-           !__builtin_strcmp(path+4+size,"/uevent")){found=index;break;}
-    }
-    if(!found)return -ENOENT;
-    net_interface_uevent(ns,found,action,uuid);return 0;
-}
