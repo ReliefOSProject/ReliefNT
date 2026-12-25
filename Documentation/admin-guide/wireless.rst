@@ -205,6 +205,8 @@ debug/release 优化等级下的驱动栈帧编译检查。
 U32 编码和单位、provider 速率子集、真实 netlink 编解码、异步密钥 ACK、
 关联 IE、受控端口、外部认证、管理帧注册与单播及 socket 释放。
 QEMU ivshmem provider 使用固定的 version-two wire 布局，并提供开放网络回归。
+虚拟 FullMAC 接受 wpa_supplicant 在开放网络 CONNECT 中附带的单个完整
+Supported Operating Classes IE，仍拒绝安全策略与其他未实现的关联 IE。
 
 ``tools/tests/iwl9000_module_probe.c`` 供完整 OS 编排在无匹配 PCI 设备的
 QEMU 中加载实际 ``iwl9000.ko``，执行八轮加载、重复加载错误、卸载及
