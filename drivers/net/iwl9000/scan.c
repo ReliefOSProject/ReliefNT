@@ -7,6 +7,7 @@
 
 _Static_assert(sizeof(struct iwm_scan_config) == 36, "UMAC config v1 layout");
 _Static_assert(sizeof(struct iwm_scan_req_umac) == 52, "UMAC request v8 layout");
+_Static_assert(sizeof(struct iwm_scan_channel_cfg_umac) == 8, "UMAC channel v1/v2 layout");
 _Static_assert(sizeof(struct iwm_umac_scan_complete) == 16, "UMAC completion layout");
 _Static_assert(sizeof(struct iwm_scan_req_umac) + 64 * sizeof(struct iwm_scan_channel_cfg_umac) +
                sizeof(struct iwm_scan_req_umac_tail_v2) <= IWL9000_COMMAND_MAX, "maximum scan command");
@@ -43,7 +44,7 @@ static int scan_notification(void *context, const struct iwl9000_notification *e
         scan->regulatory_pending = true;
         scan->profile->ready = scan->configured = false;
         scan->count = 0;
-    } else if (event->group == IWM_LONG_GROUP && event->opcode == IWM_SCAN_COMPLETE_UMAC) {
+    } else if (!event->group && event->opcode == IWM_SCAN_COMPLETE_UMAC) {
         if (event->size != sizeof(struct iwm_umac_scan_complete)) return -EBADMSG;
         struct iwm_umac_scan_complete completion;
         __builtin_memcpy(&completion, event->data, sizeof(completion));
@@ -54,6 +55,7 @@ static int scan_notification(void *context, const struct iwl9000_notification *e
         if (scan->regulatory_pending) scan->error = -EAGAIN;
         scan->active = scan->aborting = false;
         scan->done = true;
+        iwl9000_trace(scan->transport, "scan-complete", scan->error);
         return 0;
     } else if (!event->group && event->opcode == IWM_REPLY_RX_MPDU_CMD && scan->active) {
         int rc = iwl9000_receive_bss(scan->profile, event, &scan->candidate);
@@ -114,7 +116,7 @@ static int scan_versions(struct iwl9000_scan *scan)
     scan->station_version = iwl9000_firmware_command_version(fw, IWM_LONG_GROUP, IWM_ADD_STA,
                                                               false, fallback);
     if (scan->station_version != 7 && scan->station_version != 10) return -EOPNOTSUPP;
-    uint8_t complete = iwl9000_firmware_command_version(fw, IWM_LONG_GROUP, IWM_SCAN_COMPLETE_UMAC, true, 1);
+    uint8_t complete = iwl9000_firmware_command_version(fw, 0, IWM_SCAN_COMPLETE_UMAC, true, 1);
     if (complete != 1) return -EOPNOTSUPP;
     if (iwl9000_firmware_command_version(fw, 0, IWM_REPLY_RX_MPDU_CMD, true, 2) != 2)
         return -EOPNOTSUPP;
@@ -358,7 +360,12 @@ int iwl9000_scan_start(struct iwl9000_scan *scan, const struct net_wlan_target *
         if (parameters->count == scan->firmware->scan_channels) return -E2BIG;
         struct iwm_scan_channel_cfg_umac *entry = &channels[parameters->count++];
         entry->channel_num = (uint8_t)channel->number;
-        entry->iter_count = 1;
+        if (scan->extended_tail) {
+            entry->v2.band = channel->number <= 14 ? IWM_PHY_BAND_24 : IWM_PHY_BAND_5;
+            entry->v2.iter_count = 1;
+        } else {
+            entry->v1.iter_count = 1;
+        }
         if (target->ssid_len && (channel->flags & IWM_NVM_CHANNEL_ACTIVE) &&
             !(channel->flags & (IWM_NVM_CHANNEL_RADAR | IWM_NVM_CHANNEL_DFS)))
             entry->flags = 1;
@@ -395,6 +402,7 @@ int iwl9000_scan_start(struct iwl9000_scan *scan, const struct net_wlan_target *
     scan->error = 0;
     scan->active = true;
     scan->deadline_us = scan->transport->ops->now_us(scan->transport->context) + UINT64_C(15000000);
+    iwl9000_trace(scan->transport, "scan-start", -EINPROGRESS);
     rc = iwl9000_transport_command(scan->transport, IWM_SCAN_REQ_UMAC, IWM_LONG_GROUP, 0,
                                      scan->command, size, NULL, 0, NULL);
     __builtin_memset(scan->command, 0, sizeof(scan->command));
@@ -404,6 +412,7 @@ int iwl9000_scan_start(struct iwl9000_scan *scan, const struct net_wlan_target *
         scan->count = 0;
         scan->error = rc;
     }
+    iwl9000_trace(scan->transport, "scan-start", rc);
     return rc;
 }
 
@@ -432,6 +441,7 @@ int iwl9000_scan_check_timeout(struct iwl9000_scan *scan)
     scan->active = scan->aborting = false;
     scan->done = true;
     scan->error = iwl9000_transport_fail(scan->transport, -ETIMEDOUT);
+    iwl9000_trace(scan->transport, "scan-timeout", scan->error);
     return scan->error;
 }
 

@@ -20,6 +20,13 @@ static void platform_trace(void *context, const char *stage, int result)
         "[iwl9000] %02x:%02x.%u stage=%s result=%d phase=%u state=%u image=%u\n",
         device->pci.bus, device->pci.slot, device->pci.function, stage, result,
         device->radio.phase, transport->state, transport->image_type);
+    if (!__builtin_strncmp(stage, "scan-", 5)) {
+        const struct iwl9000_scan *scan = &device->radio.scan;
+        device->api->console_log(level,
+            "[iwl9000] scan request-version=%u channel-format=%u active=%u aborting=%u done=%u results=%u dropped=%u error=%d\n",
+            scan->request_version, scan->extended_tail ? 2u : 1u,
+            scan->active, scan->aborting, scan->done, scan->count, scan->dropped, scan->error);
+    }
     if (device->radio.phase == IWL9000_RADIO_NVM &&
         (!__builtin_strcmp(stage, "nvm-read") || !__builtin_strcmp(stage, "nvm-section")))
         device->api->console_log(level,

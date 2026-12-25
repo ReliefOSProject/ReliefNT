@@ -747,6 +747,18 @@ static void diagnostics(void)
     assert(transport->ops->trace);
     transport->ops->trace(transport->context, "firmware-upload", -ETIMEDOUT);
     assert(strstr(fixture.logs, "stage=firmware-upload result=-110"));
+    fixture.device.radio.scan.request_version = 8;
+    fixture.device.radio.scan.extended_tail = true;
+    fixture.device.radio.scan.done = true;
+    fixture.device.radio.scan.count = 3;
+    transport->ops->trace(transport->context, "scan-complete", 0);
+    assert(strstr(fixture.logs, "stage=scan-complete result=0"));
+    assert(strstr(fixture.logs,
+        "scan request-version=8 channel-format=2 active=0 aborting=0 done=1 results=3 dropped=0 error=0"));
+    fixture.device.radio.scan.error = -ETIMEDOUT;
+    transport->ops->trace(transport->context, "scan-timeout", -ETIMEDOUT);
+    assert(strstr(fixture.logs, "stage=scan-timeout result=-110"));
+    assert(strstr(fixture.logs, "results=3 dropped=0 error=-110"));
     transport->boot_trace.cpu = 1;
     transport->boot_trace.offset = 16;
     transport->boot_trace.length = 0x18000;

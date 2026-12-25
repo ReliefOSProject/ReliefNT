@@ -555,6 +555,7 @@ static void test_boot_timeouts(const struct iwl9000_firmware *firmware)
 }
 
 static void test_packaged_context(const struct iwl9000_firmware *firmware);
+static void test_packaged_scans(const struct iwl9000_firmware *firmware);
 
 /** @brief Check optional packaged firmware chunk bytes through the emulated
  * service channel for both images. The fixture supplies the ALIVE response.
@@ -586,6 +587,7 @@ static void test_packaged_upload(const char *path)
     }
     assert(!iwl9000_transport_release(t));
     test_packaged_context(&firmware);
+    test_packaged_scans(&firmware);
     free(bytes);
 }
 
@@ -1648,17 +1650,19 @@ static void scan_reply(struct fixture *f)
         assert(probe[buf_offset] == 0x40);
         assert(!memcmp(probe + buf_offset + 10, scan->nvm->mac, 6));
         for (unsigned i = 0; i < count; ++i) {
-            const struct iwm_scan_channel_cfg_umac *entry =
-                (const struct iwm_scan_channel_cfg_umac *)(command + base + i * 8);
+            const uint8_t *entry = command + base + i * 8;
             bool found = false;
             for (unsigned n = 0; n < IWL9000_NVM_CHANNELS; ++n) {
                 const struct iwl9000_nvm_channel *channel = &scan->profile->channels[n];
-                if (channel->number != entry->channel_num) continue;
+                if (channel->number != entry[4]) continue;
                 assert(channel->enabled);
                 assert(!scan->target.frequency || scan->target.frequency == channel->frequency);
                 bool active = scan->target.ssid_len && (channel->flags & IWM_NVM_CHANNEL_ACTIVE) &&
                               !(channel->flags & (IWM_NVM_CHANNEL_RADAR | IWM_NVM_CHANNEL_DFS));
-                assert(entry->flags == (uint32_t)active && entry->iter_count == 1 && !entry->iter_interval);
+                assert(iwl9000_get_le32(entry) == (uint32_t)active);
+                /* Check the wire offsets independently of the driver's union. */
+                assert(entry[5] == (scan->extended_tail ? (channel->number <= 14 ? 1 : 0) : 1));
+                assert(entry[6] == (scan->extended_tail ? 1 : 0) && !entry[7]);
                 found = true;
             }
             assert(found);
@@ -1666,7 +1670,7 @@ static void scan_reply(struct fixture *f)
         for (unsigned i = count * 8; i < scan->firmware->scan_channels * 8; ++i) assert(!command[base + i]);
         if (scan_early_complete) {
             const struct iwm_umac_scan_complete complete = {.status = IWM_SCAN_OFFLOAD_COMPLETED};
-            inject_event(f, IWM_SCAN_COMPLETE_UMAC, IWM_LONG_GROUP, &complete, sizeof(complete));
+            inject_event(f, IWM_SCAN_COMPLETE_UMAC, 0, &complete, sizeof(complete));
         }
     } else if (f->request[0] == IWM_MCC_UPDATE_CMD && !f->request[1]) {
         assert(f->request_size == 4 + sizeof(struct iwm_mcc_update_cmd));
@@ -2111,7 +2115,7 @@ static void test_scans(struct iwl9000_firmware base)
                         assert(!iwl9000_scan_abort(&scanner) && scanner.aborting && scanner.active);
                         assert(!iwl9000_scan_abort(&scanner));
                         const struct iwm_umac_scan_complete complete = {.status = IWM_SCAN_OFFLOAD_ABORTED};
-                        inject_event(&fixture, IWM_SCAN_COMPLETE_UMAC, IWM_LONG_GROUP, &complete, sizeof(complete));
+                        inject_event(&fixture, IWM_SCAN_COMPLETE_UMAC, 0, &complete, sizeof(complete));
                         assert(iwl9000_transport_receive(&fixture.transport, 32) > 0);
                         assert(!scanner.active && scanner.done && scanner.error == -ECANCELED);
                     }
@@ -2125,7 +2129,7 @@ static void test_scans(struct iwl9000_firmware base)
                     assert(!scanner.count);
                     assert(iwl9000_scan_refresh_regulatory(&scanner) == -EINPROGRESS);
                     const struct iwm_umac_scan_complete aborted = {.status = IWM_SCAN_OFFLOAD_ABORTED};
-                    inject_event(&fixture, IWM_SCAN_COMPLETE_UMAC, IWM_LONG_GROUP, &aborted, sizeof(aborted));
+                    inject_event(&fixture, IWM_SCAN_COMPLETE_UMAC, 0, &aborted, sizeof(aborted));
                     assert(iwl9000_transport_receive(&fixture.transport, 32) > 0);
                     assert(scanner.error == -EAGAIN);
                     scan_mcc_changes = 3;
@@ -2150,6 +2154,80 @@ static void test_scans(struct iwl9000_firmware base)
     }
     scan_reply_variant = 0;
     scan_early_complete = false;
+}
+
+/** @brief Check real API-46 metadata, both channel bands and legacy completion IDs.
+ * @param firmware Unmodified metadata parsed from the packaged firmware image.
+ */
+static void test_packaged_scans(const struct iwl9000_firmware *firmware)
+{
+    const uint32_t frequencies[] = {0, 2412, 5180};
+    struct iwl9000_nvm nvm;
+    struct iwl9000_regulatory profile;
+    uint8_t bytes[IWL9000_PAGE_SIZE];
+    for (unsigned i = 0; i < sizeof(frequencies) / sizeof(frequencies[0]); ++i) {
+        reset_fixture();
+        memset(&scanner, 0, sizeof(scanner));
+        expected_scan = &scanner;
+        scan_reply_variant = 0;
+        scan_early_complete = false;
+        scan_profile(&nvm, &profile);
+        profile.channels[3].enabled = true;
+        assert(!boot(firmware));
+        assert(!iwl9000_transport_start_commands(&fixture.transport, firmware));
+        fixture.transport.image_type = IWL9000_IMAGE_RUNTIME;
+        fixture.make_reply = scan_reply;
+        assert(!iwl9000_scan_initialize(&scanner, &fixture.transport, firmware, &nvm, &profile));
+        assert(scanner.extended_tail == iwl9000_firmware_api(firmware, IWM_UCODE_TLV_API_SCAN_EXT_CHAN_VER));
+        struct net_wlan_target target = {.frequency = frequencies[i]};
+        if (target.frequency) {
+            target.ssid_len = 3;
+            memcpy(target.ssid, "a\0b", 3);
+        }
+        assert(!iwl9000_scan_start(&scanner, &target, 1));
+        assert(scanner.active && !scanner.done);
+        struct iwm_umac_scan_complete complete = {.status = IWM_SCAN_OFFLOAD_COMPLETED};
+        /* The request is group 1, but firmware completion is legacy group 0. */
+        inject_event(&fixture, IWM_SCAN_COMPLETE_UMAC, IWM_LONG_GROUP, &complete, sizeof(complete));
+        assert(iwl9000_transport_receive(&fixture.transport, 32) > 0);
+        assert(scanner.active && !scanner.done);
+        uint32_t size = beacon_payload(bytes, false);
+        if (target.frequency == 5180) {
+            struct iwm_rx_mpdu_desc *descriptor = (struct iwm_rx_mpdu_desc *)bytes;
+            descriptor->v1.channel = 36;
+            bytes[sizeof(*descriptor) + 24 + 12 + 7] = 36;
+        }
+        inject_event(&fixture, IWM_REPLY_RX_MPDU_CMD, 0, bytes, size);
+        inject_event(&fixture, IWM_SCAN_COMPLETE_UMAC, 0, &complete, sizeof(complete));
+        assert(iwl9000_transport_receive(&fixture.transport, 32) > 0);
+        assert(!scanner.active && scanner.done && !scanner.error && scanner.count == 1);
+        assert(scanner.results[0].bss.network.frequency == (target.frequency ? target.frequency : 2412));
+        fixture.clock = scanner.deadline_us + 1;
+        assert(!iwl9000_scan_check_timeout(&scanner));
+        assert(fixture.transport.state == IWL9000_TRANSPORT_ALIVE);
+
+        assert(!iwl9000_scan_start(&scanner, &target, 2));
+        assert(!scanner.count && !scanner.done);
+        assert(!iwl9000_scan_abort(&scanner));
+        complete.status = IWM_SCAN_OFFLOAD_ABORTED;
+        inject_event(&fixture, IWM_SCAN_COMPLETE_UMAC, 0, &complete, sizeof(complete));
+        assert(iwl9000_transport_receive(&fixture.transport, 32) > 0);
+        assert(scanner.done && !scanner.active && !scanner.aborting && scanner.error == -ECANCELED);
+        scan_early_complete = true;
+        assert(!iwl9000_scan_start(&scanner, &target, 3));
+        assert(scanner.done && !scanner.active && !scanner.error && scanner.token == 3);
+        assert(!iwl9000_scan_check_timeout(&scanner));
+        scan_early_complete = false;
+
+        assert(!iwl9000_scan_start(&scanner, &target, 4));
+        inject_event(&fixture, IWM_SCAN_COMPLETE_UMAC, 0, &complete, sizeof(complete) - 1);
+        assert(iwl9000_transport_receive(&fixture.transport, 32) == -EBADMSG);
+        assert(fixture.transport.state == IWL9000_TRANSPORT_FAILED);
+        assert(!iwl9000_transport_stop(&fixture.transport));
+        iwl9000_scan_detach(&scanner, &fixture.transport);
+        assert(!iwl9000_transport_release(&fixture.transport));
+    }
+    puts("API-46 fixture: packaged scan metadata, 2.4/5 GHz channel bytes, completion, abort and truncation passed");
 }
 
 /** @brief Check beacon negotiation, management builders and response boundaries. */
@@ -3685,7 +3763,7 @@ static void test_station_secure(struct iwl9000_firmware base)
         station_secure_air = true;
         station_air_frame(0x80, 0);
         const struct iwm_umac_scan_complete complete = {.status = IWM_SCAN_OFFLOAD_COMPLETED};
-        inject_event(&fixture, IWM_SCAN_COMPLETE_UMAC, IWM_LONG_GROUP, &complete, sizeof(complete));
+        inject_event(&fixture, IWM_SCAN_COMPLETE_UMAC, 0, &complete, sizeof(complete));
         assert(!iwl9000_station_service(&client));
         assert(client.phase == IWL9000_STATION_AUTH && client.auth_sent);
         if (sae) {
@@ -3982,7 +4060,7 @@ static void test_station(struct iwl9000_firmware base)
         assert(client.phase == IWL9000_STATION_SCAN && !iwl9000_station_ready(&client));
         station_air_frame(0x80, 0);
         const struct iwm_umac_scan_complete complete = {.status = IWM_SCAN_OFFLOAD_COMPLETED};
-        inject_event(&fixture, IWM_SCAN_COMPLETE_UMAC, IWM_LONG_GROUP, &complete, sizeof(complete));
+        inject_event(&fixture, IWM_SCAN_COMPLETE_UMAC, 0, &complete, sizeof(complete));
         assert(!iwl9000_station_service(&client));
         assert(client.phase == IWL9000_STATION_AUTH && client.auth_sent);
         struct net_wlan_event event;
@@ -4067,7 +4145,7 @@ static void test_station(struct iwl9000_firmware base)
                         assert(!iwl9000_station_submit(&client, &request));
                         assert(!iwl9000_station_service(&client));
                         station_air_frame(0x80, 0);
-                        inject_event(&fixture, IWM_SCAN_COMPLETE_UMAC, IWM_LONG_GROUP,
+                        inject_event(&fixture, IWM_SCAN_COMPLETE_UMAC, 0,
                                       &complete, sizeof(complete));
                         assert(!iwl9000_station_service(&client));
                         assert(iwl9000_station_poll_info(&client, &event, &client_ies) == 1);
@@ -4093,7 +4171,7 @@ static void test_station(struct iwl9000_firmware base)
                         }
                         assert(!iwl9000_station_service(&client));
                         assert(!iwl9000_station_ready(&client) && client_radio.scan.aborting);
-                        inject_event(&fixture, IWM_SCAN_COMPLETE_UMAC, IWM_LONG_GROUP,
+                        inject_event(&fixture, IWM_SCAN_COMPLETE_UMAC, 0,
                                       &complete, sizeof(complete));
                         assert(!iwl9000_station_service(&client));
                         if (variant == 6) {
