@@ -713,8 +713,7 @@ static void inject_tx_completion(uint8_t queue, uint8_t index, uint16_t ssn, uin
     packet[7] = queue;
     struct iwm_tx_resp response = {.frame_count = 1};
     response.status.status = status;
-    response.status.idx = index;
-    response.status.qid = queue;
+    /* Non-aggregated API-46 firmware need not echo the header sequence here. */
     memcpy(packet + 8, &response, sizeof(response));
     uint32_t sequence = ssn;
     memcpy(packet + 8 + sizeof(response), &sequence, sizeof(sequence));
@@ -811,14 +810,41 @@ static void test_transmit(struct iwl9000_firmware firmware)
         .data = payload, .size = sizeof(payload), .opcode = IWM_TX_CMD,
         .queue = 0, .index = 1,
     };
+    --event.size;
     assert(iwl9000_transport_tx_complete(&fixture.transport, &event) == -EBADMSG);
-    response.status.idx = 1;
-    response.status.qid = 1;
+    ++event.size;
+    event.group = 1;
+    assert(!iwl9000_transport_tx_complete(&fixture.transport, &event));
+    event.group = 0;
+    response.frame_count = 2;
     memcpy(payload, &response, sizeof(response));
     assert(iwl9000_transport_tx_complete(&fixture.transport, &event) == -EBADMSG);
-    response.status.qid = 0;
+    response.frame_count = 1;
+    response.status.idx = 0xab;
+    response.status.qid = 0xcd;
     memcpy(payload, &response, sizeof(response));
+    sequence = 3;
+    memcpy(payload + sizeof(response), &sequence, sizeof(sequence));
+    assert(iwl9000_transport_tx_complete(&fixture.transport, &event) == -EBADMSG);
+    assert(fixture.transport.tx_busy[0][1] && fixture.transport.tx_queued[0] == 1);
+    sequence = 2;
+    memcpy(payload + sizeof(response), &sequence, sizeof(sequence));
     assert(iwl9000_transport_tx_complete(&fixture.transport, &event) == 1);
+    assert(!fixture.transport.tx_busy[0][1] && !fixture.transport.tx_queued[0]);
+    assert(iwl9000_transport_tx_complete(&fixture.transport, &event) == -EBADMSG);
+    assert(!iwl9000_transport_transmit(&fixture.transport, 0, frame, sizeof(frame)));
+    assert(!iwl9000_transport_transmit(&fixture.transport, 0, frame, sizeof(frame)));
+    fixture.transport.tx_busy[0][3] = 0;
+    event.index = 2;
+    sequence = 4;
+    memcpy(payload + sizeof(response), &sequence, sizeof(sequence));
+    assert(iwl9000_transport_tx_complete(&fixture.transport, &event) == -EBADMSG);
+    assert(fixture.transport.tx_busy[0][2] && fixture.transport.tx_queued[0] == 2);
+    assert(fixture.transport.tx_consumer[0] == 2);
+    assert(fixture.transport.tx_data[0].data[2 * IWL9000_TX_SLOT_SIZE] == IWM_TX_CMD);
+    fixture.transport.tx_busy[0][3] = 1;
+    assert(iwl9000_transport_tx_complete(&fixture.transport, &event) == 1);
+    assert(!fixture.transport.tx_queued[0] && fixture.transport.tx_consumer[0] == 4);
     assert(!iwl9000_transport_stop(&fixture.transport));
     assert(!iwl9000_transport_release(&fixture.transport));
 }
@@ -883,6 +909,15 @@ static void test_dqa_transmit(struct iwl9000_firmware firmware)
     assert(iwl9000_transport_receive(&fixture.transport, 1) == 1);
     assert(!fixture.transport.tx_queued[0]);
     assert(scheduler[IWM_DQA_MIN_MGMT_QUEUE].tfd_offset[0] == (3u << 12 | 1u));
+    for (unsigned index = 1; index <= 600; ++index) {
+        assert(!iwl9000_transport_transmit(&fixture.transport, IWM_DQA_MIN_MGMT_QUEUE,
+                                            frame, sizeof(frame)));
+        inject_tx_completion(IWM_DQA_MIN_MGMT_QUEUE, (uint8_t)index,
+                               index + 1, IWM_TX_STATUS_SUCCESS);
+        assert(iwl9000_transport_receive(&fixture.transport, 1) == 1);
+        assert(!fixture.transport.tx_queued[0] && !fixture.transport.tx_failed);
+        assert(fixture.transport.tx_consumer[0] == (uint8_t)(index + 1));
+    }
     assert(!iwl9000_transport_stop(&fixture.transport));
     assert(!iwl9000_transport_release(&fixture.transport));
 }

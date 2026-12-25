@@ -199,15 +199,17 @@ int iwl9000_transport_tx_complete(struct iwl9000_transport *t,
                                   const struct iwl9000_notification *event)
 {
     if (!t || !event || (!event->data && event->size)) return -EINVAL;
-    if (event->opcode != IWM_TX_CMD || event->queue >= IWL9000_TX_QUEUES ||
+    if (event->group || event->opcode != IWM_TX_CMD || event->queue >= IWL9000_TX_QUEUES ||
         !(t->enabled_queues & (1u << event->queue)))
         return 0;
     if (event->size != sizeof(struct iwm_tx_resp) + sizeof(uint32_t)) return -EBADMSG;
     struct iwm_tx_resp response;
     __builtin_memcpy(&response, event->data, sizeof(response));
-    if (response.frame_count != 1 || response.status.idx != event->index ||
-        response.status.qid != event->queue)
-        return -EBADMSG;
+    if (response.frame_count != 1) return -EBADMSG;
+    /* Linux iwl_mvm_rx_tx_cmd_single() takes queue/index from the RX header
+     * and reclaims through the trailing SCD SSN. The per-frame aggregation
+     * sequence is not a queue/index echo for a non-aggregated TX response.
+     */
     uint32_t scheduler_sequence = iwl9000_get_le32(event->data + sizeof(response));
     uint8_t completed_index = (uint8_t)(scheduler_sequence & 0xffu);
     uint64_t flags;
@@ -230,6 +232,9 @@ int iwl9000_transport_tx_complete(struct iwl9000_transport *t,
             kernel_spin_unlock_irqrestore(&t->tx_lock, flags);
             return -EBADMSG;
         }
+    }
+    for (uint16_t offset = 0; offset < advance; ++offset) {
+        uint8_t index = (uint8_t)(first + offset);
         uint8_t *slot = t->tx_data[pool].data + (uint32_t)index * IWL9000_TX_SLOT_SIZE;
         __builtin_memset(slot, 0, IWL9000_TX_SLOT_SIZE);
         tx_scheduler_reset(t, event->queue, index);
