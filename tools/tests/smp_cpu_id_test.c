@@ -108,8 +108,9 @@ static void test_cached_cpuid_probe(void)
     configure_fixture_topology();
     smp_cpu_aux_method = -1;
     int expected_method = expected_probe_method();
-    uint32_t result = smp_current_cpu();
+    assert(smp_cpu_has_tsc_aux() == (expected_method != 0));
     assert(smp_cpu_aux_method == expected_method);
+    uint32_t result = smp_current_cpu();
     if (expected_method == 0) {
         assert(result == fixture_apic_index());
     } else {
@@ -125,6 +126,7 @@ static void test_forced_apic_fallback(void)
 {
     configure_fixture_topology();
     smp_cpu_aux_method = 0;
+    assert(!smp_cpu_has_tsc_aux());
     assert(smp_current_cpu() == 1);
     fixture_apic_id_value = 0x99;
     assert(smp_current_cpu() == 0);
