@@ -24,6 +24,7 @@
 #include <reliefnt/pid_namespace.h>
 #include <reliefnt/user_namespace.h>
 #include <reliefnt/pty.h>
+#include <reliefnt/kmsg.h>
 #include <reliefos/fs_abi.h>
 #include <linux/capability.h>
 #include <linux/errno.h>
@@ -275,6 +276,9 @@ static int proc_oom_key(const char *name, struct task **task,
  */
 static int proc_fill_content(const char *path, char *buffer, uint32_t capacity)
 {
+    enum printk_sysctl log_control = printk_sysctl_key(path);
+    if (log_control != PRINTK_SYSCTL_NONE)
+        return printk_sysctl_read(log_control, buffer, capacity);
     uint32_t pos = 0;
     buffer[0] = 0;
     if (proc_text_eq(path, "/proc/cmdline")) {
@@ -554,6 +558,10 @@ int proc_file_open_ns(const char *name,uint32_t flags,void **out,
                       const struct pid_namespace *pid_ns)
 {
     (void)flags;if(!out)return -RELIEFOS_EINVAL;*out=NULL;
+    if (proc_text_eq(name, "/proc/kmsg")) {
+        if (!task_ns_capable(sched_current_task(), NULL, CAP_SYSLOG)) return -EPERM;
+        return (flags & LINUX_O_ACCMODE) == LINUX_O_RDONLY ? 0 : -EACCES;
+    }
     if (proc_uts_key(name) && (flags & LINUX_O_ACCMODE) != LINUX_O_RDONLY) {
         struct task *caller = sched_current_task();
         if (!caller || caller->euid) return -EACCES;
@@ -1113,6 +1121,11 @@ int proc_lookup_ns(const char *path, struct storage_node *out,
             .flags = STORAGE_NODE_FLAG_PROC, .size = 11};
         return 0;
     }
+    if (proc_text_eq(path, "/proc/kmsg")) {
+        if (out) *out = (struct storage_node){.type = RELIEFOS_FS_TYPE_FILE,
+            .flags = STORAGE_NODE_FLAG_PROC | STORAGE_NODE_FLAG_PROC_KMSG};
+        return 0;
+    }
 #ifdef CONFIG_LOCK_STAT
     if (proc_text_eq(path, "/proc/reliefnt/lock_stats")) {
         if (out) *out = (struct storage_node){.type = RELIEFOS_FS_TYPE_FILE, .flags = STORAGE_NODE_FLAG_PROC};
@@ -1166,7 +1179,8 @@ int proc_lookup_ns(const char *path, struct storage_node *out,
         };
         return 0;
     }
-    if (proc_text_eq(path, "/proc/cmdline") ||
+    if (printk_sysctl_key(path) != PRINTK_SYSCTL_NONE ||
+        proc_text_eq(path, "/proc/cmdline") ||
         proc_text_eq(path, "/proc/uptime") ||
         proc_text_eq(path, "/proc/version") ||
         proc_text_eq(path, "/proc/filesystems") ||
@@ -1283,6 +1297,7 @@ int proc_read_ns(const char *path, uint64_t offset, void *buffer, uint32_t lengt
         *out_read = 0;
     if (!path || (!buffer && length))
         return -RELIEFOS_EINVAL;
+    if (proc_text_eq(path, "/proc/kmsg")) return -ESPIPE;
     struct task *namespace_task = NULL;
     int namespace_kind = proc_userns_key(path, &namespace_task, pid_ns);
     if (namespace_kind) {
@@ -1531,7 +1546,8 @@ int proc_readdir_ns(const char *path, uint64_t *offset, struct reliefos_dir_entr
                                   "interrupts",
                                   "vmstat",
                                   "swaps",
-                                  "thread-self"
+                                  "thread-self",
+                                  "kmsg"
 #ifdef CONFIG_MODULES
                                   ,
                                   "modules"
@@ -1564,7 +1580,8 @@ int proc_readdir_ns(const char *path, uint64_t *offset, struct reliefos_dir_entr
     }
     if (proc_text_eq(path, "/proc/sys") || proc_text_eq(path, "/proc/sys/kernel")) {
         static const char *values[] = {"hostname", "domainname",  "ostype",      "osrelease",
-                                       "version",  "overflowuid", "overflowgid", "pid_max", "random"
+                                       "version",  "overflowuid", "overflowgid", "pid_max", "random",
+                                       "printk", "dmesg_restrict", "printk_devkmsg"
 #ifdef CONFIG_SECCOMP_FILTER
                                       , "seccomp"
 #endif
@@ -1731,7 +1748,9 @@ int proc_control_permissions_ns(const char *name, const struct storage_node *nod
             value->gid = namespace_task->egid;
         }
     }
-    if (proc_uts_key(name) || (proc_inotify_key && proc_inotify_key(name))) value->mode = 0644;
+    if (node->flags & STORAGE_NODE_FLAG_PROC_KMSG) value->mode = 0400;
+    if (proc_uts_key(name) || (proc_inotify_key && proc_inotify_key(name)) ||
+        printk_sysctl_key(name) != PRINTK_SYSCTL_NONE) value->mode = 0644;
     if (proc_network_kind && proc_network_kind(name) == 1) value->mode = 0644;
     if (node->type == RELIEFOS_FS_TYPE_DIR || node->type == RELIEFOS_FS_TYPE_SYMLINK) {
         const char *leaf = NULL;
@@ -1768,7 +1787,8 @@ int proc_control_access(const char *name,const struct task *task,uint32_t access
         int rc = proc_network_access(name, task, access);
         if (rc != -EOPNOTSUPP) return rc;
     }
-    if (!proc_uts_key(name)) return -EOPNOTSUPP;
+    if (!proc_uts_key(name) && printk_sysctl_key(name) == PRINTK_SYSCTL_NONE)
+        return -EOPNOTSUPP;
     if (access & FS_ACCESS_EXEC) return -EACCES;
     if ((access & FS_ACCESS_WRITE) && (!task || task->euid)) return -EACCES;
     return 0;
@@ -1825,7 +1845,7 @@ bool proc_control_immediate(const char *name)
 bool proc_control_immediate_ns(const char *name, const struct pid_namespace *pid_ns)
 {
     if (proc_userns_key(name, NULL, pid_ns)) return true;
-    if (proc_uts_key(name)) return true;
+    if (proc_uts_key(name) || printk_sysctl_key(name) != PRINTK_SYSCTL_NONE) return true;
     if (proc_inotify_key && proc_inotify_key(name)) return true;
     if (proc_network_kind && proc_network_kind(name) == 1) return true;
     if (proc_oom_key(name, NULL, pid_ns) == 1) return true;
@@ -1843,7 +1863,8 @@ int proc_control_truncate_ns(const char *name, uint64_t length,
                              const struct pid_namespace *pid_ns)
 {
     if (proc_userns_key(name, NULL, pid_ns)) return length ? -EINVAL : 0;
-    if (proc_uts_key(name)) return length ? -EINVAL : 0;
+    if (proc_uts_key(name) || printk_sysctl_key(name) != PRINTK_SYSCTL_NONE)
+        return length ? -EINVAL : 0;
     if (proc_inotify_key && proc_inotify_key(name)) return length ? -EINVAL : 0;
     if (proc_network_kind && proc_network_kind(name) == 1) return length ? -EINVAL : 0;
     if (proc_oom_key(name, NULL, pid_ns) == 1) return length ? -EINVAL : 0;
@@ -1874,6 +1895,16 @@ int proc_control_write_ns(const char *name, uint64_t offset, const void *buffer,
 {
     if (!written) return -EINVAL;
     *written = 0;
+    enum printk_sysctl log_control = printk_sysctl_key(name);
+    if (log_control != PRINTK_SYSCTL_NONE) {
+        struct task *caller = sched_current_task();
+        if (!caller || caller->euid) return -EACCES;
+        if (log_control == PRINTK_SYSCTL_RESTRICT &&
+            !task_ns_capable(caller, NULL, CAP_SYS_ADMIN)) return -EPERM;
+        int rc = printk_sysctl_write(log_control, offset, buffer, length);
+        if (!rc) *written = length;
+        return rc;
+    }
     int uts = proc_uts_key(name);
     if (uts) {
         struct task *caller = sched_current_task();

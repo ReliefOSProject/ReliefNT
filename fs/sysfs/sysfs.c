@@ -392,6 +392,7 @@ static int sys_walk(struct net_namespace *ns, const char *key, sys_visit visit, 
                                  "/sys/class/dmi",
                                  "/sys/class/graphics",
                                  "/sys/class/drm",
+                                 "/sys/power",
                                  "/sys/firmware",
                                  "/sys/firmware/acpi",
                                  SYSFS_ACPI_TABLES};
@@ -402,6 +403,8 @@ static int sys_walk(struct net_namespace *ns, const char *key, sys_visit visit, 
         if ((ret = sys_emit(visit, ctx, dirs[i], A_DIR, 0, 0)))
             return ret;
     if ((ret = sys_acpi_tables(visit, ctx)))
+        return ret;
+    if ((ret = sysfs_power_walk(visit, ctx)))
         return ret;
 #ifdef CONFIG_ACPI_LAPTOP_POWER
     if ((ret = sysfs_power_supplies(visit, ctx)))
@@ -844,6 +847,12 @@ static void sys_value(const struct sys_node *n, struct text_stream *s)
         sysfs_power_supply_value(n, s);
         return;
 #endif
+    case A_POWER_CONTROL: {
+        uint32_t read = 0;
+        if (!power_sysfs_read(n->path, s->offset, s->buffer, s->capacity, &read))
+            s->written += read;
+        return;
+    }
     default:
         return;
     }

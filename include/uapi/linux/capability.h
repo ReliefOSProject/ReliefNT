@@ -51,6 +51,7 @@ typedef struct __user_cap_data_struct *cap_user_data_t;
 #define CAP_AUDIT_WRITE 29
 #define CAP_SETFCAP 31
 #define CAP_MAC_OVERRIDE 32
+#define CAP_SYSLOG 34
 #define CAP_LAST_CAP 40
 
 #endif

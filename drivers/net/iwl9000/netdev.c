@@ -224,6 +224,10 @@ int iwl9000_netdev_open(struct iwl9000_device *device, struct module *owner)
     device->capabilities = (struct net_wlan_capabilities){
         .connect_timeout_ms = 30000,
         .security = iwl9000_firmware_key_version(&device->firmware) ? NET_WLAN_SECURITY_WPA2_PSK : 0,
+        .bitrates = {
+            {10, 20, 55, 110, 60, 90, 120, 180, 240, 360, 480, 540},
+            {60, 90, 120, 180, 240, 360, 480, 540},
+        },
     };
     if (device->capabilities.security && (device->firmware.flags & IWM_UCODE_TLV_FLAGS_MFP))
         device->capabilities.security |= NET_WLAN_SECURITY_PMF | NET_WLAN_SECURITY_SAE;

@@ -5,6 +5,7 @@
 #include <reliefnt/kthread.h>
 #include <reliefnt/lock.h>
 #include <reliefnt/power_supply.h>
+#include <reliefnt/power.h>
 #include <reliefnt/time.h>
 #include <uacpi/acpi.h>
 #include <uacpi/event.h>
@@ -307,6 +308,7 @@ static int power_worker(void *context)
         error = uacpi_namespace_initialize();
     }
     if (error != UACPI_STATUS_OK) {
+        power_sleep_set_available(false);
         console_warn("[acpi] power supply initialization failed: %s\n", uacpi_status_to_string(error));
         return -1;
     }
@@ -318,6 +320,7 @@ static int power_worker(void *context)
     error = uacpi_finalize_gpe_initialization();
     if (error != UACPI_STATUS_OK)
         console_warn("[acpi] unable to enable firmware GPEs: %s\n", uacpi_status_to_string(error));
+    power_sleep_set_available(true);
     refresh();
     console_info("[acpi] AC adapter and battery nodes=%u\n", count);
 #ifdef CONFIG_DELL_G3_I2C_TOUCHPAD
@@ -327,6 +330,8 @@ static int power_worker(void *context)
     while (!kthread_should_stop()) {
         acpi_ec_service();
         acpi_run_deferred();
+        if (power_sleep_service())
+            continue;
         uint64_t now = time_ticks();
         if (count && (refresh_requested || now >= next_refresh)) {
             refresh_requested = false;
@@ -343,6 +348,7 @@ static int power_worker(void *context)
 #ifdef CONFIG_DELL_G3_I2C_TOUCHPAD
     i2c_touchpad_stop();
 #endif
+    power_sleep_set_available(false);
     uacpi_state_reset();
     return 0;
 }

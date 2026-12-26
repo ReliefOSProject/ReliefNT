@@ -358,6 +358,7 @@ void uacpi_kernel_unlock_spinlock(uacpi_handle handle, uacpi_cpu_flags flags)
 static void sci_interrupt(void *unused)
 {
     (void)unused;
+    power_notify_wake();
     sci.function(sci.context);
 }
 

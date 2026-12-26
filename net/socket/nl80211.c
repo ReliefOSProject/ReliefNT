@@ -71,6 +71,12 @@ enum wlan_nl_station_attribute {
     NL80211_STA_INFO_TX_BYTES64 = 24,
     NL80211_STA_INFO_STA_FLAGS = 17,
 };
+enum wlan_nl_band_attribute {
+    NL80211_BAND_ATTR_FREQS = 1, NL80211_BAND_ATTR_RATES = 2,
+};
+enum wlan_nl_bitrate_attribute {
+    NL80211_BITRATE_ATTR_RATE = 1,
+};
 
 #define NL80211_IFTYPE_STATION 2u
 #define NL80211_BSS_STATUS_ASSOCIATED 1u
@@ -428,7 +434,7 @@ static int wlan_radio(struct nl_builder *b, const struct nlmsghdr *h,
     }
     uint32_t bands = b->used;
     if (!rc) rc = nl_attr(b, start, NL80211_ATTR_WIPHY_BANDS, NULL, 0);
-    for (unsigned band = 0; !rc && band <= 5; ++band) {
+    for (unsigned band = 0; !rc && band < NET_WLAN_BAND_MAX; ++band) {
         bool present = false;
         for (uint32_t i = 0; i < caps->count; ++i)
             if (caps->channels[i].band == band) present = true;
@@ -436,8 +442,7 @@ static int wlan_radio(struct nl_builder *b, const struct nlmsghdr *h,
         uint32_t band_nest = b->used;
         rc = nl_attr(b, start, (uint16_t)band, NULL, 0);
         uint32_t freqs = b->used;
-        /* NL80211_BAND_ATTR_FREQS and NL80211_FREQUENCY_ATTR_FREQ are both 1. */
-        if (!rc) rc = nl_attr(b, start, 1, NULL, 0);
+        if (!rc) rc = nl_attr(b, start, NL80211_BAND_ATTR_FREQS, NULL, 0);
         for (uint32_t i = 0; !rc && i < caps->count; ++i) {
             if (caps->channels[i].band != band) continue;
             uint32_t frequency = b->used;
@@ -446,6 +451,18 @@ static int wlan_radio(struct nl_builder *b, const struct nlmsghdr *h,
             if (!rc) nl_nest_end(b, frequency);
         }
         if (!rc) nl_nest_end(b, freqs);
+        uint32_t rates = b->used;
+        if (!rc) rc = nl_attr(b, start, NL80211_BAND_ATTR_RATES, NULL, 0);
+        uint16_t rate_index = 0;
+        for (unsigned i = 0; !rc && i < NET_WLAN_RATE_MAX; ++i) {
+            uint32_t bitrate = caps->bitrates[band][i];
+            if (!bitrate) continue;
+            uint32_t rate = b->used;
+            rc = nl_attr(b, start, rate_index++, NULL, 0);
+            if (!rc) rc = nl_attr(b, start, NL80211_BITRATE_ATTR_RATE, &bitrate, sizeof(bitrate));
+            if (!rc) nl_nest_end(b, rate);
+        }
+        if (!rc) nl_nest_end(b, rates);
         if (!rc) nl_nest_end(b, band_nest);
     }
     if (!rc) nl_nest_end(b, bands);

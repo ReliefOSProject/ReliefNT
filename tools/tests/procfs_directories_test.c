@@ -1103,6 +1103,43 @@ static void test_proc_uts_controls(void)
     puts("PASS live UTS sysctl scopes, string bounds, authorization and readonly views");
 }
 
+/** @brief Verify log controls and stream access on retained proc inodes. */
+static void test_proc_printk_controls(void)
+{
+    unsigned before = proc_allocations;
+    uint32_t old_euid = current.euid;
+    uint64_t old_caps = current.cap_effective;
+    struct vfs_namespace ns = {0};
+    struct vfs_mount *mount = NULL;
+    struct vfs_path root = {0}, kmsg = {0}, restrict_log = {0};
+    struct vfs_open_file *file = NULL;
+    assert(!proc_create_vfs_mount(&mount) && !vfs_namespace_init(&ns, mount));
+    vfs_mount_put(mount);
+    assert(!vfs_namespace_root(&ns, &root));
+    assert(!vfs_path_lookup(&ns, &root, &root, "kmsg", 0, &kmsg));
+    assert(!vfs_path_lookup(&ns, &root, &root, "sys/kernel/dmesg_restrict", 0, &restrict_log));
+    assert(vfs_path_node(&kmsg)->flags & STORAGE_NODE_FLAG_PROC_KMSG);
+    current.euid = 0;
+    current.cap_effective = 0;
+    assert(vfs_file_open(&kmsg, LINUX_O_RDONLY, &file) == -EPERM && !file);
+    current.cap_effective = 1ULL << CAP_SYSLOG;
+    assert(!vfs_file_open(&kmsg, LINUX_O_RDONLY | LINUX_O_NONBLOCK, &file) && !file);
+    uint32_t count;
+    assert(vfs_path_write(&restrict_log, 0, "0\n", 2, &count) == -EPERM);
+    current.cap_effective |= 1ULL << CAP_SYS_ADMIN;
+    assert(!vfs_path_write(&restrict_log, 0, "0\n", 2, &count) && count == 2);
+    char data[8];
+    assert(!vfs_path_read(&restrict_log, 0, data, sizeof(data), &count) && count == 2);
+    assert(!memcmp(data, "0\n", 2));
+    assert(!vfs_path_write(&restrict_log, 0, "1\n", 2, &count) && count == 2);
+    vfs_path_put(&restrict_log);
+    vfs_path_put(&kmsg);
+    vfs_path_put(&root);
+    assert(!vfs_namespace_destroy(&ns) && proc_allocations == before);
+    current.euid = old_euid;
+    current.cap_effective = old_caps;
+}
+
 /** @brief Verify stable boot identity, fresh UUIDs and entropy retry via proc mounts. */
 static void test_proc_random_uuid(void)
 {
@@ -1313,6 +1350,7 @@ static void test_proc_user_namespace_controls(void)
 
 int main(void)
 {
+    test_proc_printk_controls();
     test_proc_uts_controls();
     assert(!linux_uts_set("fixture-host", 12, 0));
     test_proc_random_uuid();

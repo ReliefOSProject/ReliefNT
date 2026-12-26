@@ -21,7 +21,7 @@ struct iwl9000_scan {
     uint8_t command[IWL9000_COMMAND_MAX];
     uint64_t token, deadline_us;
     uint32_t count, dropped, regulatory_generation;
-    uint8_t request_version, config_version, station_version;
+    uint8_t request_version, station_version;
     bool extended_tail, configured, active, aborting, done, regulatory_pending;
     uint16_t pending_mcc;
     uint8_t pending_source;

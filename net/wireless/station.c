@@ -131,8 +131,15 @@ int net_wlan_attach(struct net_interface *iface)
          station->capabilities.connect_timeout_ms > 30000u))
         rc = -LINUX_EINVAL;
     for (uint32_t i = 0; !rc && i < station->capabilities.count; ++i) {
-        if (!station->capabilities.channels[i].frequency || station->capabilities.channels[i].band > 5)
+        uint32_t band = station->capabilities.channels[i].band;
+        if (!station->capabilities.channels[i].frequency || band >= NET_WLAN_BAND_MAX) {
             rc = -LINUX_EINVAL;
+            break;
+        }
+        bool has_rate = false;
+        for (unsigned rate = 0; rate < NET_WLAN_RATE_MAX; ++rate)
+            has_rate |= station->capabilities.bitrates[band][rate] != 0;
+        if (!has_rate) rc = -LINUX_EINVAL;
     }
     if (rc) {
         kernel_free(station);

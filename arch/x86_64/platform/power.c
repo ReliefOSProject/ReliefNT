@@ -9,10 +9,16 @@
 #include <reliefnt/acpi_platform.h>
 #include <reliefnt/paging.h>
 #include <reliefnt/memory_topology.h>
+#include <reliefnt/mm.h>
+#include <reliefnt/pci.h>
+#include <reliefnt/lock.h>
 #include <linux/errno.h>
 
 #include "../port.h"
 #include "firmware_internal.h"
+
+#define RELIEFNT_ACPI_IA_PC_8042       (1u << 1)
+#define RELIEFNT_ACPI_RESET_REG_SUP    (1u << 10)
 
 /**
  * Io delay.
@@ -56,6 +62,7 @@ struct acpi_power_state {
     uint32_t smi_command;
     uint8_t acpi_enable;
     uint8_t pm1_control_length;
+    uint16_t iapc_boot_arch;
     uint8_t available;
 };
 
@@ -828,6 +835,9 @@ void power_init(const struct boot_info *boot)
     acpi_power.smi_command = acpi_read32(fadt_bytes, 48);
     acpi_power.acpi_enable = fadt_bytes[52];
     acpi_power.pm1_control_length = fadt_bytes[89];
+    if (fadt->length >= 111U)
+        acpi_power.iapc_boot_arch = (uint16_t)fadt_bytes[109] |
+                                    (uint16_t)fadt_bytes[110] << 8;
     {
         uint32_t pm1a = acpi_read32(fadt_bytes, 64);
         uint32_t pm1b = acpi_read32(fadt_bytes, 68);
@@ -907,6 +917,112 @@ static int acpi_enable_power_management(void)
     return (x86_64_inw(acpi_power.pm1a_control) & 1U) != 0;
 }
 
+/* Try the ACPI RESET_REG directly when the asynchronous uACPI worker has not
+ * reached namespace initialization yet. The FADT GAS is validated before any
+ * I/O, memory, or PCI configuration write. */
+static bool acpi_reset_register_raw(void)
+{
+    const uint8_t *fadt = power_acpi_find_table("FACP");
+    if (!fadt || acpi_read32(fadt, 4) < 129U ||
+        !(acpi_read32(fadt, 112) & RELIEFNT_ACPI_RESET_REG_SUP))
+        return false;
+
+    const uint8_t space = fadt[116];
+    const uint8_t bit_width = fadt[117];
+    const uint8_t bit_offset = fadt[118];
+    const uint64_t address = acpi_read64(fadt, 120);
+    const uint8_t value = fadt[128];
+    if (!address || bit_offset || (bit_width && bit_width < 8U))
+        return false;
+
+    if (space == 1U) { /* ACPI address space: System I/O. */
+        if (address > UINT16_MAX)
+            return false;
+        x86_64_outb(value, (uint16_t)address);
+        return true;
+    }
+
+    if (space == 0U) { /* ACPI address space: System Memory. */
+        const uint64_t page = address & ~4095ULL;
+        if (!paging_phys_addressable(page, 4096) || mm_phys_is_ram(page, 4096))
+            return false;
+        void *mapped = paging_ioremap_uc(page, 4096);
+        if (!mapped)
+            return false;
+        *(volatile uint8_t *)((uintptr_t)mapped + (address & 4095ULL)) = value;
+        (void)paging_iounmap(mapped, 4096);
+        return true;
+    }
+
+    if (space == 2U) { /* ACPI address space: PCI configuration space. */
+        uint8_t device = (uint8_t)((address >> 32) & 0xffU);
+        uint8_t function = (uint8_t)((address >> 16) & 0xffU);
+        uint64_t offset = address & 0xffffU;
+        if (device > 31U || function > 7U || offset > UINT8_MAX)
+            return false;
+        pci_config_write8(0, device, function, (uint8_t)offset, value);
+        return true;
+    }
+    return false;
+}
+
+static void reboot_try_acpi_reset(void)
+{
+    if (acpi_reset_register_raw()) {
+        console_info("[power] ACPI RESET_REG write issued\n");
+        io_delay();
+    }
+}
+
+static bool reboot_wait_8042(void)
+{
+    for (uint32_t attempt = 0; attempt < 0x10000U; ++attempt) {
+        if (!(x86_64_inb(0x64) & 0x02U))
+            return true;
+        __asm__ volatile("pause");
+    }
+    return false;
+}
+
+static void reboot_try_8042(void)
+{
+    /* ACPI FADT boot architecture bit 1 says that an 8042 is present. */
+    if (acpi_root_rsdp && !(acpi_power.iapc_boot_arch & RELIEFNT_ACPI_IA_PC_8042)) {
+        console_info("[power] skipping 8042 reset, firmware reports no controller\n");
+        return;
+    }
+    for (uint32_t attempt = 0; attempt < 10U; ++attempt) {
+        if (!reboot_wait_8042()) {
+            console_warn("[power] 8042 controller stayed busy\n");
+            return;
+        }
+        x86_64_outb(0xfe, 0x64);
+        io_delay();
+    }
+}
+
+static void reboot_try_cf9(void)
+{
+    uint8_t current = x86_64_inb(0xcf9);
+    uint8_t staged = (uint8_t)(current & (uint8_t)~0x0eU);
+    x86_64_outb((uint8_t)(staged | 0x02U), 0xcf9);
+    io_delay();
+    x86_64_outb((uint8_t)(staged | 0x0eU), 0xcf9);
+    io_delay();
+}
+
+static __attribute__((noreturn)) void reboot_triple_fault(void)
+{
+    struct __attribute__((packed)) {
+        uint16_t limit;
+        uint64_t base;
+    } empty_idt = {0, 0};
+    __asm__ volatile("cli; lidt %0; int3" : : "m"(empty_idt) : "memory");
+    for (;;) {
+        __asm__ volatile("hlt");
+    }
+}
+
 /**
  * Power reboot.
  */
@@ -914,12 +1030,13 @@ void power_reboot(void)
 {
     console_info("[reliefnt] reboot requested\n");
     serial_tx_flush();
-    for (;;) {
-        while (x86_64_inb(0x64) & 0x02) {
-        }
-        x86_64_outb(0xfe, 0x64);
-        io_delay();
-    }
+    reboot_try_acpi_reset();
+    reboot_try_8042();
+    reboot_try_acpi_reset();
+    uint64_t flags = kernel_irq_save();
+    (void)flags;
+    reboot_try_cf9();
+    reboot_triple_fault();
 }
 
 /**

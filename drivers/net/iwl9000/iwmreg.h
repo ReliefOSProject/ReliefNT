@@ -5748,15 +5748,27 @@ struct iwm_scan_config {
  * struct iwm_scan_channel_cfg_umac
  * @flags:		bitmap - 0-19:	directed scan to i'th ssid.
  * @channel_num:	channel number 1-13 etc.
- * @iter_count:		repetition count for the channel.
- * @iter_interval:	interval between two scan iterations on one channel.
+ * @v1.iter_count:	repetition count for the legacy channel format.
+ * @v1.iter_interval:	interval between two legacy channel iterations.
+ * @v2.band:		IWM_PHY_BAND_24 or IWM_PHY_BAND_5 for SCAN_EXT_CHAN_VER.
+ * @v2.iter_count:	repetition count for the extended channel format.
+ * @v2.iter_interval:	interval between two extended channel iterations.
  */
 struct iwm_scan_channel_cfg_umac {
 	uint32_t flags;
 	uint8_t channel_num;
-	uint8_t iter_count;
-	uint16_t iter_interval;
-} __packed; /* SCAN_CHANNEL_CFG_S_VER1 */
+	union {
+		struct {
+			uint8_t iter_count;
+			uint16_t iter_interval;
+		} __packed v1; /* SCAN_CHANNEL_CONFIG_API_S_VER_1 */
+		struct {
+			uint8_t band;
+			uint8_t iter_count;
+			uint8_t iter_interval;
+		} __packed v2; /* SCAN_CHANNEL_CONFIG_API_S_VER_2 */
+	};
+} __packed;
 
 /**
  * struct iwm_scan_umac_schedule

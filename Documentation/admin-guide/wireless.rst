@@ -4,8 +4,10 @@
 
 启用 ``CONFIG_WLAN`` 后，内核为注册的 FullMAC provider 提供 station
 生命周期、扫描缓存、异步关联和标准 Linux nl80211 控制接口。
-``CONFIG_QEMU_WLAN`` 选择 WLAN，并注册用于系统验证的可选 PCI 传输驱动。
-该测试驱动默认关闭，探测时同时核对 ivshmem PCI 身份、共享区签名与版本。
+``CONFIG_QEMU_WLAN`` 选择 WLAN，并注册用于系统验证的 PCI 传输驱动。
+发行版默认配置内置所有当前实体网卡驱动，包括有线驱动和 Intel AC 9462，
+不包含 QEMU 虚拟 Wi-Fi 测试驱动。显式启用 QEMU provider 时，探测过程
+会同时核对 ivshmem PCI 身份、共享区签名与版本。
 
 管理员操作
 ==========
@@ -34,7 +36,13 @@ NEW_KEY、DEL_KEY、SET_KEY 使用异步 provider 回调，实际操作完成后
 REGISTER_FRAME、FRAME 和 EXTERNAL_AUTH 为支持 SAE 的 provider 提供外部认证接口。
 认证帧按 socket 注册的帧类型与 body prefix 单播，认证启动事件发送给 CONNECT owner。
 FRAME 接受带 DONT_WAIT_FOR_ACK 的 SAE 认证帧，返回零 cookie。
-Wiphy 频率和安全能力来自 provider。
+Wiphy 频率、逐频段速率和安全能力来自 provider。
+GET_WIPHY 和 dump 都在 ``NL80211_BAND_ATTR_RATES`` 下使用不带 nested flag
+的连续编号条目，每个条目通过 U32 ``NL80211_BITRATE_ATTR_RATE`` 报告
+100 kbit/s 单位的速率，与 Linux cfg80211 一致。provider 可提供自身支持的
+速率子集，未公布频道的频段不会出现在回复中。登记时拒绝频道所属频段的空速率表。
+AC 9462 的 2.4 GHz 频段公布 12 个 legacy CCK/OFDM 速率，5 GHz 公布 8 个
+OFDM 速率。wpa_supplicant 据此核对 AP 要求的基本速率，再发起 CONNECT。
 扫描保留二进制 SSID、BSSID、频率、mBm 信号、capability 与关联状态。
 接口只暴露已实现的 managed station 类型和命令。
 关联超时事件携带 ``NL80211_ATTR_TIMED_OUT`` 与 ``NL80211_ATTR_TIMEOUT_REASON``，
@@ -52,9 +60,9 @@ SOCKET_OWNER 将关联归属于发起 socket，最终关闭时取消连接并回
 Intel AC 9462
 =============
 
-``CONFIG_IWL9000`` 提供开发中的 CNVi 驱动，可构建为 ``iwl9000.ko``。
+``CONFIG_IWL9000`` 提供开发中的 CNVi 驱动。发行版默认将其内置于内核。
 当前匹配 PCI ``8086:a370``、子系统 ``8086:42a4``、revision ``0x10``。
-构建使用 ReliefOS 根 Makefile，选项默认关闭。
+使用 ReliefNT 的独立构建入口，默认配置启用并内置该驱动。
 
 驱动从系统挂载命名空间的 ``/lib/firmware`` 读取
 ``iwlwifi-9000-pu-b0-jf-b0-46.ucode``，同时支持对应的 ``.zst`` 文件。
@@ -101,6 +109,36 @@ SA Query 使用已完成可信播种的内核随机源和有界重试，队列�
 PHY 使用 legacy 20 MHz。关联完成后按最终协商的速率建立递减重试表，
 按照实际 Mbps 排序 CCK/OFDM，并在后续重试中保留最低支持速率。
 管理帧与组播使用最低基本速率。QoS TX、聚合和基于链路反馈的速率自适应仍待实现。
+
+非聚合发送完成遵循 Linux ``iwl_mvm_rx_tx_cmd_single()``，从 RX 包头取得
+发送队列及描述符编号，按响应末尾的 SCD SSN 回收连续已完成槽位。
+逐帧聚合状态中的 sequence 字段不要求回显非聚合包的队列及编号。
+回收前检查响应长度、单帧计数、槽位所有权和 SSN 的有效前进范围，覆盖队列
+回绕、重复通知与批量回收。宿主夹具包含 DQA 管理队列 5 的零聚合 sequence
+完成通知，以及超过两轮队列回绕的连续发送。
+
+关联前的信道保护使用 Intel ``TIME_EVENT_CMD``，遵循 Linux iwlwifi 的
+``iwl_mvm_time_event_response()``。命令响应通过长度、类型和 MAC 代次校验后
+提供事件 UID。固件的响应状态原样保留在诊断中。只有当前 UID 的成功开始通知
+允许发送认证帧，开始通知允许先于命令响应到达。调度失败或等待超时会回收本次
+关联资源并报告连接失败，网卡保持可用以便重试。截断、身份不符或传输错误进入
+STOP 回收路径。``time-event-response`` 和 ``time-event-notification`` 日志
+记录原始状态、动作、UID 与实际的信道保护状态。
+
+PHY 命令版本与信道字段格式分别协商，遵循 Linux iwlwifi 的
+``iwl_mvm_phy_ctxt_apply()`` 和 ``iwl_mvm_set_chan_info()``。
+固件设置 ``ULTRA_HB_CHANNELS`` 时使用 40 字节 PHY 命令和 32 位信道字段，
+其余固件使用 36 字节命令。此能力标记同样适用于 AC 9462 的 2.4/5 GHz
+固件。初始化诊断记录协商版本和信道格式，便于定位固件 ABI 错误。
+
+扫描命令使用 UMAC group 1，完成通知使用 legacy group 0 的
+``SCAN_COMPLETE_UMAC``，与 Linux iwlwifi 的通知分发表一致。
+``SCAN_EXT_CHAN_VER`` 同时选择扩展信道条目和 probe tail。扩展信道条目
+包含独立的频段、迭代次数和间隔，2.4 GHz 的频段值为 1，5 GHz 为 0。
+旧格式保留原有迭代字段。完成通知可以先于命令 ACK 到达。
+``scan-start``、``scan-complete`` 和 ``scan-timeout`` 日志保留请求版本、
+信道格式、状态和结果数量，可用于排查扫描超时与自动重置。
+
 系统挂起恢复依赖尚待实现的平台睡眠/唤醒调用链和通用设备电源生命周期。
 当前系统电源入口覆盖关机和重启，系统挂起恢复仍待实现与验收。
 协议夹具覆盖 WPA2、SAE、PMF、命令与数据封装。真实固件的射频加密互通、
@@ -128,7 +166,9 @@ CSR/FH 状态，用于区分 DMA 块完成超时和固件 ALIVE 超时。完成�
 异步与生命周期
 ==============
 
-provider 通过 ``reliefnt_wlan_ops`` 提交命令、读取完成事件并提供不可变频道能力。
+provider 通过 ``reliefnt_wlan_ops`` 提交命令、读取完成事件并提供不可变无线能力。
+``net_wlan_capabilities.bitrates`` 按 Linux 频段编号索引，元素单位为 100 kbit/s，
+零元素在输出时跳过。每个已公布频道的频段至少提供一个速率。
 调用在网络所有权保护的任务上下文执行，回调应复制输入并及时返回。
 provider owner 引用覆盖活动接口，注销前排空其资源和回调。
 
@@ -172,9 +212,12 @@ AC 9462 的独立宿主夹具使用实际驱动实现并启用 ASan/UBSan。
 PMF/SA Query、SAE 外部认证与 STOP，
 ``tools/test_iwl9000_platform.py`` 覆盖资源获取失败、回收、能力门控及
 debug/release 优化等级下的驱动栈帧编译检查。
-``tools/test_nl80211_control.py`` 覆盖真实 netlink 编解码、异步密钥 ACK、
+``tools/test_nl80211_control.py`` 覆盖 GET_WIPHY 与 dump 的逐频段速率、
+U32 编码和单位、provider 速率子集、真实 netlink 编解码、异步密钥 ACK、
 关联 IE、受控端口、外部认证、管理帧注册与单播及 socket 释放。
 QEMU ivshmem provider 使用固定的 version-two wire 布局，并提供开放网络回归。
+虚拟 FullMAC 接受 wpa_supplicant 在开放网络 CONNECT 中附带的单个完整
+Supported Operating Classes IE，仍拒绝安全策略与其他未实现的关联 IE。
 
 ``tools/tests/iwl9000_module_probe.c`` 供完整 OS 编排在无匹配 PCI 设备的
 QEMU 中加载实际 ``iwl9000.ko``，执行八轮加载、重复加载错误、卸载及

@@ -7,6 +7,8 @@
 #define NET_WLAN_SSID_MAX 32u
 #define NET_WLAN_BSS_MAX 16u
 #define NET_WLAN_CHANNEL_MAX 64u
+#define NET_WLAN_BAND_MAX 6u
+#define NET_WLAN_RATE_MAX 12u
 #define NET_WLAN_IE_MAX 2304u
 #define NET_WLAN_ASSOC_IE_MAX 512u
 #define NET_WLAN_SECURITY_WPA2_PSK (1u << 0)
@@ -138,7 +140,10 @@ struct net_wlan_event {
     };
 };
 
-/** @brief Immutable provider channel capabilities, using Linux nl80211 band indices. */
+/** @brief Immutable provider radio capabilities, using Linux nl80211 band indices.
+ * Bitrates use 100 kbit/s units, as in NL80211_BITRATE_ATTR_RATE. Zero entries
+ * are omitted. Every advertised channel's band must have at least one rate.
+ */
 struct net_wlan_capabilities {
     uint32_t count;
     /* Zero preserves the five-second control deadline. Hardware discovery may
@@ -148,12 +153,14 @@ struct net_wlan_capabilities {
     struct {
         uint32_t frequency, band;
     } channels[NET_WLAN_CHANNEL_MAX];
+    uint16_t bitrates[NET_WLAN_BAND_MAX][NET_WLAN_RATE_MAX];
 };
 
 /** @brief Asynchronous station operations; task context under network ownership.
  * submit returns zero on admission or negative errno. poll returns one event,
- * zero when empty, or negative errno. capabilities copies supported channels and
- * returns zero or negative errno. Optional poll_info atomically copies a BSS's
+ * zero when empty, or negative errno. capabilities copies supported channels,
+ * per-band bitrates and security capabilities, returning zero or negative errno.
+ * Optional poll_info atomically copies a BSS's
  * complete IEs with its event. Both output objects are required and writable.
  * It clears both IE lengths for an empty queue or an event without IEs. poll keeps
  * its original event-only behavior. Optional enable queues user-requested
@@ -234,7 +241,7 @@ int netdev_wlan_poll(uint32_t ifindex, struct net_wlan_event *out);
  */
 int netdev_wlan_poll_info(uint32_t ifindex, struct net_wlan_event *out, struct net_wlan_ies *ies);
 
-/** @brief Copy immutable channel capabilities while pinning the provider.
+/** @brief Copy immutable radio capabilities while pinning the provider.
  * @param ifindex Stable device identity. @param out Writable capabilities.
  * @return Zero or a negative errno.
  */

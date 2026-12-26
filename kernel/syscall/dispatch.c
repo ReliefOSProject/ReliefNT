@@ -287,6 +287,7 @@ static int64_t syscall_dispatch_normalized_inner(const struct syscall_frame *fra
     case LINUX_SYS_PSELECT6:
     case LINUX_SYS_GETRUSAGE:
     case LINUX_SYS_SYSINFO:
+    case LINUX_SYS_SYSLOG:
     case LINUX_SYS_TIMES:
     case LINUX_SYS_POLL:
     case LINUX_SYS_PPOLL:
@@ -598,7 +599,7 @@ int64_t syscall_dispatch_regs_legacy(uint64_t number, uint64_t a0, uint64_t a1, 
         return syscall_legacy_events(number, a0, a1, a2, a3, a4, a5);
     if (number == LINUX_SYS_GETRUSAGE)
         return syscall_legacy_system(number, a0, a1, a2, a3, a4, a5);
-    if (number == LINUX_SYS_SYSINFO)
+    if (number == LINUX_SYS_SYSINFO || number == LINUX_SYS_SYSLOG)
         return syscall_legacy_system(number, a0, a1, a2, a3, a4, a5);
     if (number == LINUX_SYS_TIMES)
         return syscall_legacy_system(number, a0, a1, a2, a3, a4, a5);

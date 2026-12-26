@@ -282,6 +282,7 @@ struct storage_read_cursor {
 #define STORAGE_NODE_FLAG_PIPEFS 0x02000000u
 #define STORAGE_NODE_FLAG_DOS_READONLY 0x04000000u
 #define STORAGE_NODE_FLAG_FUSE   0x08000000u
+#define STORAGE_NODE_FLAG_PROC_KMSG 0x10000000u
 #define STORAGE_SYSFS_DEVICE 202u
 #define STORAGE_NODE_FLAG_DEV_LINK 0x00000200u
 /* Anonymous filesystem device numbers, also exported in proc mountinfo. */

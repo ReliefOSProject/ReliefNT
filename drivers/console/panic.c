@@ -1,5 +1,6 @@
 #include "internal.h"
 #include <reliefnt/serial.h>
+#include <reliefnt/kmsg.h>
 #include <reliefnt/graphics_service.h>
 
 /**
@@ -118,6 +119,7 @@ void console_panic_write(const char *text, size_t length, uint32_t foreground)
     uint8_t vga_foreground = foreground == 0x00ff5555u ? 12u :
                              foreground == 0x00ffff55u ? 14u : 15u;
     if (!text || !length) return;
+    printk_panic_record(text, length);
     console_panic_store(sgr, 10u);
     serial_write_emergency(sgr, 10u);
     console_panic_store(text, length);
