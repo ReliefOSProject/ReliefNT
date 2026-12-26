@@ -79,12 +79,24 @@ int pci_read_device(uint8_t bus, uint8_t slot, uint8_t function,
 int pci_find_device(uint16_t vendor_id, uint16_t device_id,
                     struct pci_device *out);
 
+/** @brief Read one exact, quiesced function's assigned memory BAR resource.
+ * @param device Exact PCI identity selected by the driver.
+ * @param bar Low-dword BAR index in the function's header.
+ * @param address Receives the assigned physical base, including a subpage offset.
+ * @param bytes Receives the actual implemented byte length.
+ * @return True on success. Outputs are untouched on failure. Task context under
+ * execution ownership after hardware has drained. The serialized sizing probe
+ * saves and restores decode and BAR values while preserving bus mastering.
+ */
+bool pci_device_memory_bar(const struct pci_device *device, uint8_t bar,
+                           uint64_t *address, uint64_t *bytes);
+
 /** @brief Check a range against one exact device BAR without scanning other BARs.
  * @param device Exact device identity selected by the registered driver.
  * @param bar Zero-based BAR index in the function's header.
- * @param phys Physical start of the range, including page-rounded coverage.
- * @param bytes Nonzero length; the complete page-aligned range must fit the
- * probed BAR size.
+ * @param phys Exact physical start of the requested register range.
+ * @param bytes Nonzero byte length. The complete requested range must fit the
+ * probed BAR size. Subpage resources and offsets are supported.
  * @return True only for that function's implemented memory BAR. Task context
  * under execution ownership after the device has drained; the probe disables
  * PCI decode only while serialized config access is held.
@@ -124,26 +136,30 @@ void pci_unmap_mmio(void *ptr, uint64_t bytes);
  * exact claims share a pointer. Caller drains device/users before exact unmap.
  */
 void *pci_map_mmio(uint64_t phys, uint64_t bytes);
-/** @brief Map covering pages inside one exact, quiesced device memory BAR.
+/** @brief Map a byte range inside one exact, quiesced device memory BAR.
  * @param device Exclusive PCI function identity. @param bar Low-dword BAR index.
- * @param phys Page-aligned physical start, which may be inside the BAR.
- * @param bytes Nonzero page-aligned mapping length.
+ * @param phys Physical start, which may be inside the BAR or a CPU page.
+ * @param bytes Nonzero exact byte length within the resource.
  * @return Owned UC/RW/NX lease or NULL; release with pci_unmap_mmio.
  * Task context under execution ownership. Validates identity and BAR geometry
  * before mapping; never probes another function or trusts a high-dword BIR.
+ * CPU mappings cover whole pages and the returned pointer retains the physical
+ * page offset. The caller accesses only the requested device bytes and releases
+ * the original pointer and byte count.
  */
 void *pci_map_device_bar(const struct pci_device *device, uint8_t bar,
                          uint64_t phys, uint64_t bytes);
 /** @brief Map firmware's assigned BAR0 page without probing or changing decode.
  * @param device Exact present PCI identity retained by the caller.
- * @param phys Expected page-aligned memory BAR0 base, never a caller-chosen range.
- * @return Owned 4096-byte UC/NX lease or NULL. Before firmware handoff the
+ * @param phys Expected assigned memory BAR0 base, never a caller-chosen range.
+ * @return Owned UC/NX lease from BAR0 to the end of its containing CPU page,
+ * or NULL. Its byte count is 4096 - (phys & 4095). Before firmware handoff the
  * caller may only read its device's architected capability header within the
  * first 16 bytes. No BAR sizing, decode changes or DMA start occurs here.
  * After handoff, only architected registers required to STOP that device may
  * be used until pci_device_bar_contains validates its full used aperture.
  * Complete that validation before preparing or enabling DMA. Release
- * using pci_unmap_mmio(pointer,4096) after hardware/users drain.
+ * using pci_unmap_mmio(pointer,4096 - (phys & 4095)) after hardware/users drain.
  */
 void *pci_map_firmware_bar0(const struct pci_device *device, uint64_t phys);
 
