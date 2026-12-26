@@ -4,6 +4,7 @@ config DELL_G3_I2C_TOUCHPAD
 	depends on ACPI_LAPTOP_POWER
 	default y
 	help
-	  Expose the ACPI DELL0870 touchpad on Intel Cannon Lake LPSS as a
-	  Linux multitouch evdev device. Supports the firmware's direct and
-	  Cannon Lake GPIO interrupt descriptions.
+	  Discover HID-over-I2C touchpads by ACPI PNP0C50 or ACPI0C50 on the
+	  Intel Cannon Lake LPSS I2C1 controller used by Dell G3 laptops.
+	  Expose Linux multitouch evdev events using the firmware's direct
+	  or Cannon Lake GPIO interrupt descriptions.

@@ -8,13 +8,13 @@
 #include <reliefnt/lock.h>
 #include <reliefnt/pci.h>
 #include <reliefnt/storage.h>
+#include <reliefnt/text_stream.h>
 #include <reliefnt/time.h>
 #include <uacpi/resources.h>
 #include <uacpi/uacpi.h>
 #include <uacpi/utilities.h>
 #include "internal.h"
 
-#define DELL_TOUCHPAD_ID "DELL0870"
 #define INTEL_VENDOR 0x8086u
 #define CANNON_LAKE_LPSS_I2C1 0xa369u
 #define RESET_TIMEOUT_TICKS RELIEFNT_TICK_HZ
@@ -37,17 +37,10 @@ static struct i2c_touchpad {
     struct cnl_gpio_irq gpio;
     struct hid_i2c hid;
     struct kthread *worker, *waiter;
+    char acpi_id[16];
     enum touchpad_irq_state pending;
     bool irq_claimed, powered, published;
 } touchpad;
-
-static uacpi_iteration_decision remember_touchpad(void *context, uacpi_namespace_node *node,
-                                                 uacpi_u32 depth)
-{
-    (void)depth;
-    *(uacpi_namespace_node **)context = node;
-    return UACPI_ITERATION_DECISION_BREAK;
-}
 
 static uacpi_namespace_node *resource_node(uacpi_namespace_node *scope,
                                             const uacpi_resource_source *source)
@@ -385,7 +378,7 @@ static int touchpad_worker(void *context)
         if (rc) {
             release_contacts(hid);
             if (errors == 0)
-                console_warn("[i2c-hid] " DELL_TOUCHPAD_ID " input error (%d)\n", rc);
+                console_warn("[i2c-hid] %s input error (%d)\n", device->acpi_id, rc);
             if (errors < 4) ++errors;
             if (wait_ticks((1u << errors) * RELIEFNT_TICK_HZ / 20u))
                 break;
@@ -411,17 +404,21 @@ static int touchpad_worker(void *context)
     return 0;
 }
 
-static void drop_touchpad(struct i2c_touchpad *device)
+static int drop_touchpad(struct i2c_touchpad *device)
 {
-    if (device->worker && kthread_stop(device->worker, NULL))
-        return;
+    int rc;
+    if (device->worker) {
+        rc = kthread_stop(device->worker, NULL);
+        if (rc) return rc;
+    }
     /* An already queued IRQ must not wake a freed worker. */
     if (device->irq_claimed) {
         irq_platform_remove();
         device->irq_claimed = false;
     }
     if (device->worker) {
-        if (kthread_destroy(device->worker)) return;
+        rc = kthread_destroy(device->worker);
+        if (rc) return rc;
         device->worker = NULL;
     }
     cnl_gpio_stop(&device->gpio);
@@ -433,6 +430,7 @@ static void drop_touchpad(struct i2c_touchpad *device)
     kernel_execution_unlock_irqrestore(flags);
     device->powered = false;
     device->waiter = NULL;
+    return 0;
 }
 
 static int touchpad_start(uacpi_namespace_node *node, const char **stage)
@@ -441,11 +439,13 @@ static int touchpad_start(uacpi_namespace_node *node, const char **stage)
     struct touchpad_resources config = {0};
     uacpi_namespace_node *root;
     uint16_t reg;
-    static const char *const hid_ids[] = {"PNP0C50", NULL};
     *stage = "ACPI resources";
-    if (!uacpi_device_matches_pnp_id(node, hid_ids) || !read_touchpad_resources(node, &config) ||
-        !root_controller(config.controller, &device->pci, &root))
+    if (!read_touchpad_resources(node, &config))
         return -ENODEV;
+    *stage = "LPSS PCI controller";
+    if (!root_controller(config.controller, &device->pci, &root))
+        return -ENODEV;
+    *stage = "GPIO resources";
     bool parent_low = config.active_low;
     if (config.gpio && !read_gpio_resources(&config, &parent_low))
         return -EINVAL;
@@ -484,12 +484,17 @@ static int touchpad_start(uacpi_namespace_node *node, const char **stage)
     const struct hid_i2c *hid = &device->hid;
     struct input_touchpad_info info = {
         .id = {BUS_I2C, hid->vendor, hid->product, hid->version},
-        .name = DELL_TOUCHPAD_ID " Touchpad",
-        .phys = "i2c-" DELL_TOUCHPAD_ID ":00/input0",
         .x = hid->layout.x, .y = hid->layout.y, .slots = hid->layout.slots,
         .buttons = hid->layout.buttons, .buttonpad = hid->buttonpad,
         .confidence = hid->layout.confidence,
     };
+    struct text_stream name = {.buffer = info.name, .capacity = sizeof(info.name) - 1};
+    text_string(&name, device->acpi_id);
+    text_string(&name, " Touchpad");
+    struct text_stream phys = {.buffer = info.phys, .capacity = sizeof(info.phys) - 1};
+    text_string(&phys, "i2c-");
+    text_string(&phys, device->acpi_id);
+    text_string(&phys, ":00/input0");
     uint64_t flags;
     kernel_execution_lock_irqsave(&flags);
     rc = input_touchpad_register(&info);
@@ -499,26 +504,60 @@ static int touchpad_start(uacpi_namespace_node *node, const char **stage)
     device->published = true;
     device->waiter = device->worker;
     kthread_wake(device->worker);
-    console_info("[i2c-hid] " DELL_TOUCHPAD_ID " %04x:%04x on %02x:%02x.%u, %s GSI %u, %u contacts\n",
-                 (unsigned)hid->vendor, (unsigned)hid->product, (unsigned)device->pci.bus,
+    console_info("[i2c-hid] %s %04x:%04x on %02x:%02x.%u, %s GSI %u, %u contacts\n",
+                 device->acpi_id, (unsigned)hid->vendor, (unsigned)hid->product, (unsigned)device->pci.bus,
                  (unsigned)device->pci.slot, (unsigned)device->pci.function,
                  config.gpio ? "GPIO" : "IOAPIC", (unsigned)config.gsi, (unsigned)info.slots);
     return 0;
 }
 
-void i2c_touchpad_probe(void)
+static uacpi_iteration_decision probe_touchpad(void *context, uacpi_namespace_node *node,
+                                               uacpi_u32 depth)
 {
-    uacpi_namespace_node *node = NULL;
-    if (uacpi_find_devices(DELL_TOUCHPAD_ID, remember_touchpad, &node) || !node) return;
+    (void)depth;
+    *(bool *)context = true;
+    /* These firmware IDs also advertise PNP0C50 on devices Linux excludes. */
+    static const char *const excluded_ids[] = {"CHPN0001", "IDEA5002", NULL};
+    if (uacpi_device_matches_pnp_id(node, excluded_ids))
+        return UACPI_ITERATION_DECISION_CONTINUE;
+
+    touchpad = (struct i2c_touchpad){0};
+    uacpi_id_string *id = NULL;
+    (void)uacpi_eval_hid(node, &id);
+    struct text_stream label = {.buffer = touchpad.acpi_id, .capacity = sizeof(touchpad.acpi_id) - 1};
+    text_string(&label, id ? id->value : "HID-I2C");
+    uacpi_free_id_string(id);
+    console_info("[i2c-hid] %s probing\n", touchpad.acpi_id);
+
     const char *stage;
     int rc = touchpad_start(node, &stage);
+    if (!rc) return UACPI_ITERATION_DECISION_BREAK;
+    console_warn("[i2c-hid] %s %s failed (%d)\n", touchpad.acpi_id, stage, rc);
+    rc = drop_touchpad(&touchpad);
     if (rc) {
-        console_warn("[i2c-hid] " DELL_TOUCHPAD_ID " %s failed (%d)\n", stage, rc);
-        drop_touchpad(&touchpad);
+        console_error("[i2c-hid] %s cleanup failed (%d)\n", touchpad.acpi_id, rc);
+        return UACPI_ITERATION_DECISION_BREAK;
     }
+    return UACPI_ITERATION_DECISION_CONTINUE;
+}
+
+void i2c_touchpad_probe(void)
+{
+    if (touchpad.published || touchpad.worker) return;
+    /* Match _HID or _CID and honor _STA, as the Linux ACPI I2C-HID driver does. */
+    static const char *const ids[] = {"PNP0C50", "ACPI0C50", NULL};
+    bool found = false;
+    uacpi_status status = uacpi_find_devices_at(uacpi_namespace_root(), ids, probe_touchpad, &found);
+    if (status)
+        console_warn("[i2c-hid] ACPI discovery failed (%u)\n", (unsigned)status);
+    else if (!found)
+        console_debug("[i2c-hid] no ACPI HID-over-I2C devices found\n");
 }
 
 void i2c_touchpad_stop(void)
 {
-    if (touchpad.published) drop_touchpad(&touchpad);
+    if (touchpad.published) {
+        int rc = drop_touchpad(&touchpad);
+        if (rc) console_error("[i2c-hid] %s cleanup failed (%d)\n", touchpad.acpi_id, rc);
+    }
 }

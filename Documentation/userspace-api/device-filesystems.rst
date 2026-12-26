@@ -108,17 +108,20 @@ Linux 合成事件格式为 ``action UUID KEY=VALUE ...``。UUID 使用带连字
 设备名称、标识及能力位与 evdev ioctl 一致。输入设备和事件节点都提供
 ``uevent``，供 udev 在启动时分类并将设备交给 logind 管理的 seat。
 
-Dell G3 3779 的 ``DELL0870`` 触摸板由默认启用的
-``CONFIG_DELL_G3_I2C_TOUCHPAD`` 支持。驱动读取固件的 ``_CRS`` 和
-``_DSM``，使用 Intel Cannon Lake LPSS I²C 控制器收发 HID 报文。
+默认启用的 ``CONFIG_DELL_G3_I2C_TOUCHPAD`` 通过 ACPI ``_HID`` 或 ``_CID``
+中的 ``PNP0C50``、``ACPI0C50`` 发现触摸板，依据 ``_STA`` 判断设备是否存在或
+可工作。驱动读取固件的 ``_CRS`` 和 ``_DSM``，使用 Dell G3 3779 的
+Intel Cannon Lake LPSS I²C1 控制器（PCI ``8086:a369``）收发 HID 报文。
+设备名称及日志采用实际 ``_HID``，例如 ``DELL086F``、``DELL0870``。
+候选设备初始化失败时，驱动报告失败阶段及错误码，安全释放资源后继续发现。
 触摸板初始化成功后，``/dev/input/event3`` 以 ``13:67`` 和
 ``BUS_I2C`` 发布，并发送 ``input`` 子系统的设备添加通知。
 内核从 HID 描述符提取坐标范围及分辨率，使用 Linux Type B 多点触控事件
 上报触点、按钮和设备提供的掌触信息。可用 ``EVIOCGABS``、``EVIOCGPROP``
 及 ``EVIOCGMTSLOTS`` 查询当前设备状态。
 
-协议以及多点槽接口由宿主测试覆盖。Dell G3 3779 的固件资源和触摸板硬件
-需要在实体机验证。
+ACPI 标准标识发现、失败回收、协议以及多点槽接口由宿主测试覆盖。
+Dell G3 3779 的固件资源和触摸板硬件需要在实体机验证。
 
 evdev 支持中断式阻塞读。非阻塞描述在无事件时返回 ``EAGAIN``。
 logind 可用 ``EVIOCREVOKE`` 撤销一个打开描述及其所有副本的设备访问。
