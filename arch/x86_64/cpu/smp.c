@@ -147,11 +147,9 @@ uint32_t smp_cpu_count(void) { return cpu_count; }
 /* -1: unprobed, 0: APIC, 1: RDTSCP, 2: nonserializing RDPID. */
 static int smp_cpu_aux_method = -1;
 
-uint32_t smp_current_cpu(void)
+/** @brief Return the CPU-ID method cached during boot, probing CPUID on first use. */
+static inline int smp_get_cpu_aux_method(void)
 {
-    /* Both instructions read the per-CPU IA32_TSC_AUX installed at GDT init.
-     * CPU identification needs no timestamp or serialization; prefer RDPID
-     * when advertised, retaining RDTSCP and early-boot APIC fallbacks. */
     if (smp_cpu_aux_method < 0) {
         uint32_t a, b, c, d;
         __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
@@ -174,11 +172,26 @@ uint32_t smp_current_cpu(void)
         }
         smp_cpu_aux_method = method;
     }
-    if (smp_cpu_aux_method == 2) {
+    return smp_cpu_aux_method;
+}
+
+/** @copydoc smp_cpu_has_tsc_aux */
+bool smp_cpu_has_tsc_aux(void)
+{
+    return smp_get_cpu_aux_method() != 0;
+}
+
+uint32_t smp_current_cpu(void)
+{
+    /* Both instructions read the per-CPU IA32_TSC_AUX installed at GDT init.
+     * CPU identification needs no timestamp or serialization; prefer RDPID
+     * when advertised, retaining RDTSCP and early-boot APIC fallbacks. */
+    int method = smp_get_cpu_aux_method();
+    if (method == 2) {
         uint64_t aux;
         __asm__ volatile("rdpid %0" : "=r"(aux) :: "memory");
         if (aux != 0 && aux <= SMP_MAX_CPUS) return (uint32_t)aux - 1u;
-    } else if (smp_cpu_aux_method == 1) {
+    } else if (method == 1) {
         uint32_t lo, hi, aux;
         __asm__ volatile("rdtscp" : "=a"(lo), "=d"(hi), "=c"(aux) :: "memory");
         (void)lo; (void)hi;
