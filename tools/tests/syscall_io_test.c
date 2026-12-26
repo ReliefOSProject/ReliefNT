@@ -45,6 +45,7 @@ static _Noreturn int io_unexpected(const char *name, ...)
 #define task_inet_read IO_UNAVAILABLE
 #define syscall_socket_dispatch IO_UNAVAILABLE
 #define console_serial_write_len IO_UNAVAILABLE
+#define printk_stream_read_user IO_UNAVAILABLE
 #define task_shm_write IO_UNAVAILABLE
 #define task_shm_read IO_UNAVAILABLE
 #define task_effective_role IO_UNAVAILABLE

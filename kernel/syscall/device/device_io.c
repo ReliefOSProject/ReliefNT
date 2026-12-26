@@ -207,7 +207,7 @@ int task_device_write(struct task *task, struct task_file *file,
         return (int)result;
     }
     if (task_device_is(file, STORAGE_DEV_KIND_KMSG)) {
-        return kmsg_write_record(buffer, length);
+        return kmsg_write_record(buffer, length, &file->aux2);
     }
     if (task_device_is(file, STORAGE_DEV_KIND_SERIAL)) {
         if (!length) return 0;

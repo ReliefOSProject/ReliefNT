@@ -30,7 +30,11 @@ static void bot_reset(struct usb_storage *storage)
     int clear_in=ops->clear_halt(device,&storage->in);
     int clear_out=ops->clear_halt(device,&storage->out);
     /* A failed recovery leaves command synchronization indeterminate. */
-    if(reset || actual || clear_in || clear_out)storage->broken=true;
+    if(reset || actual || clear_in || clear_out) {
+        storage->broken=true;
+        console_warn("[usb] storage bot-reset interface=%u reset=%d actual=%u clear-in=%d clear-out=%d\n",
+                     storage->interface_number,reset,actual,clear_in,clear_out);
+    }
 }
 
 /** @brief Issue the CBW, data and CSW once; never replay a write. */

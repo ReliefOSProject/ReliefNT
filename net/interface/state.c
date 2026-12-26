@@ -268,15 +268,20 @@ int net_interface_set_up(struct net_namespace *ns, uint32_t index, bool up)
 {
     struct net_interface *iface = net_interface_get(ns, index);
     if (!iface) return -LINUX_ENODEV;
-    int rc = net_ipv6_link_changed_on(ns, index, up && (!iface->wlan || iface->wlan->association));
+    int rc = net_ipv6_link_changed_on(ns, index,
+        up && (!iface->wlan || (iface->wlan->association && iface->wlan->authorized)));
     if (rc) return rc;
     if (index == NET_IF_LOOPBACK && up && !iface->config.local_ip) {
         iface->config.local_ip = 0x7f000001u;
         iface->config.subnet_mask = 0xff000000u;
     }
+#ifdef CONFIG_WLAN
+    bool enabling = up && !iface->up;
+#endif
     iface->up = up;
 #ifdef CONFIG_WLAN
     if (!up && iface->wlan) net_wlan_down(iface);
+    if (enabling && iface->wlan) netdev_wlan_enable(index);
 #endif
     if (iface->peer && iface->peer->net_ns != ns)
         netlink_network_changed(iface->peer->net_ns);
@@ -287,6 +292,9 @@ int net_interface_set_up(struct net_namespace *ns, uint32_t index, bool up)
 bool net_interface_is_ready(struct net_namespace *ns, uint32_t index)
 {
     struct net_interface *iface = net_interface_get(ns, index);
+#ifdef CONFIG_WLAN
+    if (iface && iface->wlan && !iface->wlan->authorized) return false;
+#endif
     return iface && iface->up && net_interface_carrier(ns, index);
 }
 
@@ -550,11 +558,15 @@ int net_veth_move(struct net_interface *iface, struct net_namespace *target, con
     return 0;
 }
 
+/** @copydoc net_interface_transmit */
 int net_interface_transmit(struct net_namespace *ns, uint32_t index, const void *data, uint32_t length)
 {
     struct net_interface *iface = net_interface_get(ns, index);
     if (iface && iface->wlan && (!iface->up || !iface->wlan->association))
         return -LINUX_ENETDOWN;
+#ifdef CONFIG_WLAN
+    if (iface && !net_wlan_frame_allowed(iface->wlan, data, length)) return -LINUX_EACCES;
+#endif
     if (!iface || !iface->peer) return ns ? -LINUX_ENODEV : netdev_send(index, data, length);
     if (!iface->up) return -LINUX_ENETDOWN;
     if (length < 14 || length > iface->mtu + 14) return -LINUX_EMSGSIZE;

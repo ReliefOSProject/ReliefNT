@@ -6,6 +6,7 @@
 #include <reliefnt/storage.h>
 #include <reliefnt/net_namespace.h>
 #include <reliefnt/text_stream.h>
+#include <reliefnt/power.h>
 
 enum attribute {
     A_DIR,
@@ -50,6 +51,7 @@ enum attribute {
     A_MODULE_NUMBER,
     A_MODULE_PARAMETER,
     A_POWER_SUPPLY,
+    A_POWER_CONTROL,
     A_ERROR
 };
 struct sys_node {
@@ -67,6 +69,7 @@ struct text_stream;
 int sysfs_power_supplies(sys_visit visit, void *context);
 void sysfs_power_supply_value(const struct sys_node *node, struct text_stream *stream);
 #endif
+int sysfs_power_walk(sys_visit visit, void *context);
 
 struct sysfs_instance {
     struct net_namespace *net_ns;
@@ -171,12 +174,6 @@ bool sysfs_network_uevent_key(const char *path);
  * @return True for a device uevent key. No lookup or allocation.
  */
 bool sysfs_uevent_key(const char *path);
-/** @brief Emit a parsed action for a live interface in the mount's network.
- * @param instance Borrowed retained sysfs view. @param path Intrinsic control key.
- * @param action Validated action. @param uuid Validated synthetic UUID or 0.
- * @return Zero or ENOENT. Execution ownership stabilizes the interface identity.
- */
-int sysfs_network_uevent(void *instance,const char *path,const char *action,const char *uuid);
 /** @brief Store a device uevent action or an ordinary module parameter.
  * @param instance Borrowed retained sysfs view. @param path Live intrinsic key.
  * @param offset Ignored whole-value offset. @param buffer Validated bytes.

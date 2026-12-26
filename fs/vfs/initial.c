@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "mount_internal.h"
 #include <reliefnt/permissions.h>
+#include <reliefnt/export.h>
 #include <linux/stat.h>
 
 static struct vfs_namespace system_namespace;
@@ -13,6 +14,8 @@ static bool system_published;
  */
 struct vfs_namespace *vfs_system_namespace(void)
 {return system_published && system_namespace.root ? &system_namespace : NULL;}
+
+EXPORT_SYMBOL(vfs_system_namespace);
 
 /** @brief Resolve an initial attachment and optionally create its final target.
  * @param root Retained shared namespace root, borrowed for synchronous lookup.

@@ -101,15 +101,29 @@ static void qemu_wlan_info(void *context, struct e1000_info *out)
 
 /** @brief Publish an asynchronous station command to the FullMAC backend.
  * @param context Pinned device. @param request Borrowed bounded command.
- * @return Zero or negative errno on a full queue.
+ * @return Zero or negative errno on unsupported security policy or a full queue.
  */
 static int qemu_wlan_submit(void *context, const struct net_wlan_request *request)
 {
     struct qemu_wlan_device *device = context;
     struct qemu_wlan_region *region = device->region;
+    const struct net_wlan_connect_security *security = &request->security;
+    if (security->wpa_versions || security->pairwise_cipher || security->group_cipher ||
+        security->akm_suite || security->mfp ||
+        (security->flags & NET_WLAN_CONNECT_PRIVACY)) return -LINUX_EOPNOTSUPP;
+    /* Standard supplicant adds Supported Operating Classes to open CONNECT.
+     * This optional IE has no additional action in the virtual FullMAC AP.
+     * Keep security and every other unsupported association IE rejected.
+     */
+    if (security->ie_length &&
+        (security->ie_length < 4 || security->ies[0] != 59 ||
+         security->ies[1] != security->ie_length - 2)) return -LINUX_EOPNOTSUPP;
     uint32_t position;
     if (!qemu_wlan_write_slot(&region->commands, &position)) return -LINUX_EBUSY;
-    region->request[position % QEMU_WLAN_RING_SLOTS] = *request;
+    region->request[position % QEMU_WLAN_RING_SLOTS] = (struct qemu_wlan_request){
+        .token = request->token, .command = request->command, .reason = request->reason,
+        .reserved = request->reserved, .target = request->target,
+    };
     if (request->command == NET_WLAN_CONNECT) device->join_token = request->token;
     if (request->command == NET_WLAN_DISCONNECT) {
         device->join_token = 0;
@@ -154,6 +168,7 @@ static int qemu_wlan_capabilities(void *context, struct net_wlan_capabilities *o
     (void)context;
     *out = (struct net_wlan_capabilities){
         .count = 3, .channels = {{2412, 0}, {2437, 0}, {2462, 0}},
+        .bitrates = {{10, 20, 55, 110, 60, 90, 120, 180, 240, 360, 480, 540}},
     };
     return 0;
 }

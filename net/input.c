@@ -16,9 +16,9 @@ static uint64_t net_rx_reply_tick;
 static uint32_t net_rx_reply_used_us;
 
 /**
- * Net process frame.
- * @param frame Value supplied by the caller.
- * @param len Maximum number of elements available in the related buffer.
+ * @brief Deliver an admitted Ethernet frame to packet sockets and the protocol stack.
+ * @param ns Borrowed network namespace. @param ifindex Receiving interface.
+ * @param frame Borrowed Ethernet bytes. @param len Readable frame length.
  * @param arp_wait Value supplied by the caller.
  * @param ping_wait Value supplied by the caller.
  * @param udp_wait Value supplied by the caller.
@@ -30,6 +30,11 @@ static void net_process_frame(struct net_namespace *ns, uint32_t ifindex, const 
                               struct net_udp_wait *udp_wait,
                               struct net_tcp_wait *tcp_wait)
 {
+#ifdef CONFIG_WLAN
+    struct net_interface *iface = net_interface_get(ns, ifindex);
+    if (iface && !net_wlan_frame_allowed(iface->wlan, frame, len)) return;
+#endif
+    net_packet_input_on(ns, ifindex, frame, len);
     uint16_t type;
     if (len < 14 || !net_frame_for_us_on(ns, ifindex, frame)) {
         return;
@@ -57,7 +62,6 @@ static bool net_poll_veth(struct net_arp_wait *arp_wait)
         net_namespace_get(ns);
         ++iface->counters.rx_packets;
         iface->counters.rx_bytes += frame->length;
-        net_packet_input_on(ns, index, frame->data, frame->length);
         net_process_frame(ns, index, frame->data, frame->length, arp_wait, NULL, NULL, NULL);
         net_namespace_put(ns);
     } else {
@@ -108,7 +112,6 @@ static bool net_poll_frame(uint32_t ifindex, struct net_arp_wait *arp_wait,
     uint32_t len = 0;
     int ret = netdev_poll(ifindex, frame, sizeof(frame), &len);
     if (ret > 0 && len) {
-        net_packet_input_on(NULL, ifindex, frame, len);
         net_process_frame(NULL, ifindex, frame, len, arp_wait, ping_wait, udp_wait, tcp_wait);
     }
     return ret > 0 || ret == -LINUX_EMSGSIZE || ret == -LINUX_EBADMSG;
@@ -201,7 +204,6 @@ void net_poll_rx_budget(uint32_t budget)
             int result=netdev_poll_notified(id,frame,sizeof(frame),&length);
             more=result>0 || result==-90 || result==-74;
             if (result>0 && length && net_can_receive(id)) {
-                net_packet_input_on(NULL,id,frame,length);
                 net_process_frame(NULL, id,frame,length,NULL,NULL,NULL,NULL);
             }
             if (!more) break;

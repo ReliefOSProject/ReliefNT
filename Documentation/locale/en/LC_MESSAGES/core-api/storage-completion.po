@@ -277,3 +277,6 @@ msgstr ""
 " are in namespace logical blocks. PRP lengths and deferred read copy "
 "lengths are in bytes. Each namespace derives its maximum request block "
 "count from its logical block size."
+
+msgid "exFAT Stream Extension 接受规范定义的 ``AllocationPossible`` 位以及 ``NoFatChain`` 位，支持外部系统创建的 ``0x01`` 和 ``0x03`` 流标志。 读取兼容旧版 ReliefNT 生成的 ``0x00`` 和 ``0x02`` 标志，创建与更新始终写入 ``AllocationPossible`` 并刷新目录项集校验和。读取过程保留原目录项字节。 ``tools/tests/exfat_stream_flags_test.c`` 使用外部格式化器和独立目录项字节， 覆盖枚举、查找、数据读取、旧标志更新和空文件创建，并由 ``fsck.exfat -n`` 独立核对写入后的专用测试镜像。"
+msgstr "exFAT Stream Extension accepts the specified ``AllocationPossible`` and ``NoFatChain`` bits, including ``0x01`` and ``0x03`` stream flags created by other systems. Reads also accept the legacy ``0x00`` and ``0x02`` flags emitted by older ReliefNT versions. Creation and updates set ``AllocationPossible`` and refresh the entry-set checksum. Reads preserve the original entry bytes. ``tools/tests/exfat_stream_flags_test.c`` uses an external formatter and independent wire entries to cover enumeration, lookup, data reads, legacy-flag updates and empty-file creation. ``fsck.exfat -n`` independently checks the resulting dedicated test image."

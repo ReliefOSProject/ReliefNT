@@ -66,6 +66,8 @@ struct netlink_socket {
     struct net_namespace *net_ns; /* Owned creating scope, independent of the FD holder. */
     struct netlink_message *head, *tail;
     struct socket_filter *filter;
+    struct nl_deferred_key *keys;
+    struct nl_wlan_registration *registrations;
     uint32_t port, queued_bytes;
     uint64_t groups;
     uint32_t sndbuf, rcvbuf;
@@ -75,6 +77,49 @@ struct netlink_socket {
     bool reuse_address; /* Socket option state; port ownership is unchanged. */
 };
 static struct netlink_socket *netlink_sockets;
+#ifdef CONFIG_WLAN
+/** @brief Socket-owned key ACK reservation and bounded original Linux request. */
+struct nl_deferred_key {
+    struct nl_deferred_key *next;
+    struct netlink_message *reply;
+    uint64_t token;
+    uint32_t ifindex;
+    struct nlmsghdr request;
+    uint8_t payload[];
+};
+
+/** @brief Socket-owned copied 802.11 management-body subscription. */
+struct nl_wlan_registration {
+    struct nl_wlan_registration *next;
+    uint32_t ifindex;
+    uint16_t type, length;
+    uint8_t match[];
+};
+
+/** @copydoc nl_wlan_register_frame */
+int nl_wlan_register_frame(struct nl_builder *b, uint32_t ifindex, uint16_t type,
+                              const uint8_t *match, uint16_t length)
+{
+    if (!b->socket || !ifindex || (!match && length) || length > NET_WLAN_IE_MAX - 24)
+        return -LINUX_EINVAL;
+    for (struct netlink_socket *socket = netlink_sockets; socket; socket = socket->next) {
+        if (socket->net_ns != b->net_ns || socket->protocol != NETLINK_GENERIC) continue;
+        for (const struct nl_wlan_registration *entry = socket->registrations; entry; entry = entry->next) {
+            unsigned common = length < entry->length ? length : entry->length;
+            if (entry->ifindex == ifindex && entry->type == type &&
+                (!common || !__builtin_memcmp(entry->match, match, common))) return -LINUX_EALREADY;
+        }
+    }
+    struct nl_wlan_registration *entry = kernel_malloc(sizeof(*entry) + length);
+    if (!entry) return -LINUX_ENOMEM;
+    *entry = (struct nl_wlan_registration){
+        .next = b->socket->registrations, .ifindex = ifindex, .type = type, .length = length,
+    };
+    if (length) __builtin_memcpy(entry->match, match, length);
+    b->socket->registrations = entry;
+    return 0;
+}
+#endif
 static uint32_t netlink_auto_port = 0x80000000u;
 static uint64_t netlink_ino;
 static uint64_t uevent_seqnum;
@@ -85,7 +130,7 @@ struct nl_link_state {
     char name[NET_IF_NAME_LEN];
     uint8_t mac[6];
     uint8_t addr_gen_mode;
-    bool up, active;
+    bool up, active, wireless, dormant;
 };
 /** @brief Change baseline borrowed from a namespace's retained route subscribers. */
 struct nl_snapshot {
@@ -115,6 +160,36 @@ static struct netlink_socket *nl_socket(const struct task_file *file)
 static bool nl_queue_room(const struct netlink_socket *s, uint32_t bytes)
 {
     return bytes <= s->rcvbuf && s->queued_bytes <= s->rcvbuf - bytes;
+}
+
+/** @brief Free an unpublished or detached netlink datagram chain.
+ * @param message Owned first datagram, or NULL. No receive accounting is changed.
+ */
+static void nl_messages_free(struct netlink_message *message)
+{
+    while (message) {
+        struct netlink_message *next = message->next;
+        kernel_free(message);
+        message = next;
+    }
+}
+
+/** @copydoc nl_next_datagram */
+int nl_next_datagram(struct nl_builder *b)
+{
+    if (!b->socket || !b->completion || b->completion->length || !b->used ||
+        !nl_queue_room(b->socket, NL_MESSAGE_MAX))
+        return -LINUX_ENOBUFS;
+    struct netlink_message *next = kernel_malloc(sizeof(*next) + NL_MESSAGE_MAX);
+    if (!next) return -LINUX_ENOMEM;
+    *next = (struct netlink_message){0};
+    b->socket->queued_bytes += NL_MESSAGE_MAX;
+    b->reserved += NL_MESSAGE_MAX;
+    b->message->length = b->used;
+    b->message->next = next;
+    b->message = next;
+    b->used = 0;
+    return 0;
 }
 
 /** @brief Compute the receive-buffer charge for a queued datagram.
@@ -217,6 +292,74 @@ static int nl_error(struct nl_builder *b, const struct nlmsghdr *request, int er
     return 0;
 }
 
+#ifdef CONFIG_WLAN
+/** @brief Retire an unpublished key ACK and erase its copied secret attributes.
+ * @param key Owned pending request. Queue accounting belongs to its caller.
+ */
+static void nl_key_free(struct nl_deferred_key *key)
+{
+    kernel_free(key->reply);
+    uint32_t length = key->request.nlmsg_len;
+    volatile uint8_t *bytes = (void *)&key->request;
+    for (uint32_t offset = 0; offset < length; ++offset) bytes[offset] = 0;
+    kernel_free(key);
+}
+
+/** @copydoc nl_wlan_key_submit */
+int nl_wlan_key_submit(struct nl_builder *b, const struct nlmsghdr *h,
+                        struct net_interface *iface, struct net_wlan_key_request *request)
+{
+    struct netlink_socket *socket = b->socket;
+    if (h->nlmsg_len > 1024u) return -LINUX_EMSGSIZE;
+    if (!socket || !nl_queue_room(socket, NL_MESSAGE_MAX)) return -LINUX_ENOBUFS;
+    struct nl_deferred_key *key = kernel_malloc(sizeof(*key) + h->nlmsg_len - sizeof(*h));
+    if (!key) return -LINUX_ENOMEM;
+    *key = (struct nl_deferred_key){.ifindex = iface->index};
+    __builtin_memcpy(&key->request, h, h->nlmsg_len);
+    key->reply = kernel_malloc(sizeof(*key->reply) + NL_MESSAGE_MAX);
+    if (!key->reply) { nl_key_free(key); return -LINUX_ENOMEM; }
+    *key->reply = (struct netlink_message){0};
+    int rc = net_wlan_key_submit(iface, request);
+    if (rc) { nl_key_free(key); return rc; }
+    key->token = request->token;
+    key->next = socket->keys;
+    socket->keys = key;
+    socket->queued_bytes += NL_MESSAGE_MAX;
+    return NL_REQUEST_DEFERRED;
+}
+
+/** @copydoc netlink_wlan_key_complete */
+void netlink_wlan_key_complete(struct net_namespace *ns, uint32_t ifindex, uint64_t token, int error)
+{
+    for (struct netlink_socket *socket = netlink_sockets; socket; socket = socket->next) {
+        if (socket->net_ns != ns) continue;
+        struct nl_deferred_key **slot = &socket->keys;
+        while (*slot && ((*slot)->token != token || (*slot)->ifindex != ifindex)) slot = &(*slot)->next;
+        struct nl_deferred_key *key = *slot;
+        if (!key) continue;
+        *slot = key->next;
+        bool publish = error || (key->request.nlmsg_flags & NLM_F_ACK);
+        struct nl_builder reply = {.message = key->reply, .port = socket->port};
+        if (publish && !nl_error(&reply, &key->request, error)) {
+            struct netlink_message *message = key->reply;
+            message->length = socket_filter_run(socket->filter, message->data, reply.used);
+            if (message->length) {
+                if (socket->tail) socket->tail->next = message;
+                else socket->head = message;
+                socket->tail = message;
+                key->reply = NULL;
+                kernel_poll_source_notify_epoll(KERNEL_POLL_SOURCE_NETLINK,
+                                                (uintptr_t)socket, POLLIN);
+                kernel_poll_readiness_notify();
+            }
+        }
+        if (key->reply) socket->queued_bytes -= NL_MESSAGE_MAX;
+        nl_key_free(key);
+        return;
+    }
+}
+#endif
+
 /** @brief Terminate a multipart dump with its native status word.
  * @param b Builder. @param seq Request sequence. @return Zero or ENOBUFS. */
 int nl_done(struct nl_builder *b, uint32_t seq)
@@ -277,7 +420,8 @@ static int nl_link_snapshot(struct nl_builder *b, uint32_t seq, bool multi,
     m->ifi_type = index == 1 ? 772 : 1; /* ARPHRD_LOOPBACK / ARPHRD_ETHER */
     m->ifi_flags = index == 1 ? IFF_UP | IFF_LOOPBACK | IFF_RUNNING | 0x10000u :
         IFF_BROADCAST | IFF_MULTICAST | (link->up ? IFF_UP : 0) |
-        (link->up && link->active ? IFF_RUNNING : 0) |
+        (link->up && link->active && !link->dormant ? IFF_RUNNING : 0) |
+        (link->dormant ? 0x20000u : 0) |
         (link->active ? 0x10000u : 0);
     if (index == NET_IF_LOOPBACK && !link->up) m->ifi_flags = IFF_LOOPBACK;
     m->ifi_change = UINT32_MAX;
@@ -286,6 +430,12 @@ static int nl_link_snapshot(struct nl_builder *b, uint32_t seq, bool multi,
         nl_attr(b,start,IFLA_MTU,&link->mtu,sizeof(link->mtu)) ||
         nl_attr(b,start,IFLA_ADDRESS,index == 1 ? zero : link->mac,6) ||
         nl_attr(b,start,IFLA_BROADCAST,index == 1 ? zero : broadcast,6)) return -LINUX_ENOBUFS;
+    if (link->wireless) {
+        uint8_t carrier = link->active;
+        uint8_t operstate = !link->up || !link->active ? 2 : link->dormant ? 5 : 6;
+        if (nl_attr(b, start, IFLA_CARRIER, &carrier, sizeof(carrier)) ||
+            nl_attr(b, start, IFLA_OPERSTATE, &operstate, sizeof(operstate))) return -LINUX_ENOBUFS;
+    }
     if (link->peer_index) {
         const struct {
             struct rtattr kind;
@@ -342,6 +492,11 @@ static int nl_read_link(struct net_namespace *ns, uint32_t index, struct nl_link
             link->active = info.active != 0;
             __builtin_memcpy(link->mac, info.mac, sizeof(link->mac));
         }
+    }
+    if (iface->wlan) {
+        link->wireless = true;
+        link->active = iface->wlan->association != 0;
+        link->dormant = iface->up && link->active && !iface->wlan->authorized;
     }
     return 0;
 }
@@ -742,6 +897,32 @@ static void nl_multicast(struct net_namespace *ns, int protocol, uint32_t group,
 }
 
 #ifdef CONFIG_WLAN
+/** @brief Select the socket that owns an external-auth start or matching RX prefix.
+ * @param iface Scoped live station. @param event Validated provider event.
+ * @return Borrowed bound socket or NULL. Prefix overlap is excluded at registration.
+ */
+static struct netlink_socket *nl_wlan_recipient(const struct net_interface *iface,
+                                                const struct net_wlan_event *event)
+{
+    const struct net_wlan_ies *ies = &iface->wlan->incoming_ies;
+    for (struct netlink_socket *socket = netlink_sockets; socket; socket = socket->next) {
+        if (socket->net_ns != iface->net_ns || socket->protocol != NETLINK_GENERIC || !socket->bound)
+            continue;
+        if (event->type == NET_WLAN_EXTERNAL_AUTH_START) {
+            if (socket->port == iface->wlan->owner_port) return socket;
+            continue;
+        }
+        if (ies->length < 24) continue;
+        uint16_t type = ies->bytes[0] & 0xfcu;
+        for (const struct nl_wlan_registration *entry = socket->registrations; entry; entry = entry->next)
+            if (entry->ifindex == iface->index && entry->type == type &&
+                entry->length <= ies->length - 24 &&
+                (!entry->length || !__builtin_memcmp(entry->match, ies->bytes + 24, entry->length)))
+                return socket;
+    }
+    return NULL;
+}
+
 /** @copydoc netlink_wlan_event */
 void netlink_wlan_event(const struct net_interface *iface, const struct net_wlan_event *event,
                        bool local)
@@ -750,9 +931,23 @@ void netlink_wlan_event(const struct net_interface *iface, const struct net_wlan
     if (!message) return;
     struct nl_builder builder = {.message = message};
     uint32_t group;
-    if (!nl80211_event(&builder, iface, event, local, &group))
-        nl_multicast(NULL, NETLINK_GENERIC, 1u << (group - 1), message->data, builder.used,
-                     NULL, NULL, false);
+    if (!nl80211_event(&builder, iface, event, local, &group)) {
+        if (event->type == NET_WLAN_EXTERNAL_AUTH_START || event->type == NET_WLAN_MGMT_RECEIVED) {
+            struct netlink_socket *socket = nl_wlan_recipient(iface, event);
+            if (socket) {
+                int rc = nl_queue_datagram(socket, 0, 0, message->data, builder.used, NULL);
+                if (rc < 0) {
+                    socket->overrun = true;
+                    kernel_poll_source_notify_epoll(KERNEL_POLL_SOURCE_NETLINK,
+                                                    (uintptr_t)socket, POLLERR);
+                }
+                if (rc) kernel_poll_readiness_notify();
+            }
+        } else {
+            nl_multicast(iface->net_ns, NETLINK_GENERIC, 1u << (group - 1), message->data, builder.used,
+                         NULL, NULL, false);
+        }
+    }
     kernel_free(message);
 }
 #endif
@@ -980,6 +1175,7 @@ void netlink_network_changed(struct net_namespace *ns)
         for (uint32_t j=0;j<snapshot->link_count;++j)
             if (snapshot->links[j].index==links[i].index) { old=&snapshot->links[j]; break; }
         if (!old || old->up!=links[i].up || old->active!=links[i].active ||
+            old->dormant!=links[i].dormant ||
             old->mtu!=links[i].mtu || old->peer_index!=links[i].peer_index ||
             old->addr_gen_mode!=links[i].addr_gen_mode ||
             __builtin_memcmp(old->mac,links[i].mac,sizeof(old->mac)) ||
@@ -1911,7 +2107,8 @@ static int nl_generic_request(struct nl_builder *b, const struct nlmsghdr *h)
 {
     if (!(h->nlmsg_flags & NLM_F_REQUEST) || h->nlmsg_type < NLMSG_MIN_TYPE)
         return (h->nlmsg_flags & NLM_F_ACK) ? nl_error(b, h, 0) : 0;
-    uint32_t original = b->used;
+    struct nl_builder original = *b;
+    uint32_t completion_length = b->completion ? b->completion->length : 0;
     int rc;
     bool known_family = h->nlmsg_type == GENL_ID_CTRL;
 #ifdef CONFIG_WLAN
@@ -1926,12 +2123,19 @@ static int nl_generic_request(struct nl_builder *b, const struct nlmsghdr *h)
         const struct genlmsghdr *request = (const void *)(h + 1);
         rc = request->cmd == CTRL_CMD_GETFAMILY ? nl_ctrl_getfamily(b, h) : -LINUX_EOPNOTSUPP;
     }
+#ifdef CONFIG_WLAN
+    if (rc == NL_REQUEST_DEFERRED) return 0;
+#endif
     if (rc) {
-        b->used = original;
+        nl_messages_free(original.message->next);
+        original.message->next = NULL;
+        if (b->socket) b->socket->queued_bytes -= b->reserved - original.reserved;
+        *b = original;
+        if (b->completion) b->completion->length = completion_length;
         return nl_error(b, h, rc);
     }
     if ((h->nlmsg_flags & NLM_F_ACK) && (h->nlmsg_flags & NLM_F_DUMP) != NLM_F_DUMP) {
-        if (b->used > original) {
+        if (b->message != original.message || b->used > original.used) {
             if (!b->completion) return -LINUX_ENOBUFS;
             struct nl_builder ack = {
                 .message = b->completion, .used = b->completion->length, .port = b->port,
@@ -1998,6 +2202,17 @@ static int nl_uevent_send(struct netlink_socket *sender, const void *data, uint3
     }
     kernel_free(payload);
     return rc;
+}
+
+/** @brief Erase copied control attributes before releasing their allocation.
+ * @param bytes Owned netlink request. @param length Complete allocated bytes.
+ * Wireless requests may contain secret keys in either modern or legacy fields.
+ */
+static void nl_request_free(uint8_t *bytes, uint32_t length)
+{
+    volatile uint8_t *secret = bytes;
+    for (uint32_t offset = 0; offset < length; ++offset) secret[offset] = 0;
+    kernel_free(bytes);
 }
 
 /** @brief Process a route request or deliver a privileged userspace uevent.
@@ -2068,36 +2283,38 @@ int task_netlink_send(struct task_file *file,const void *data,uint32_t length,ui
     if (!bytes) return -LINUX_ENOMEM;
     __builtin_memcpy(bytes,input,length);
     struct netlink_message *message=kernel_malloc(sizeof(*message)+NL_MESSAGE_MAX);
-    if (!message) { kernel_free(bytes); return -LINUX_ENOMEM; }
+    if (!message) { nl_request_free(bytes, length); return -LINUX_ENOMEM; }
+    *message=(struct netlink_message){0};
     struct netlink_message *completion=NULL;
     if (multipart || separate_ack) {
         uint32_t completion_size = separate_ack ? NL_MESSAGE_MAX : sizeof(struct nlmsghdr)+sizeof(int32_t);
         completion=kernel_malloc(sizeof(*completion)+completion_size);
-        if (!completion) { kernel_free(message); kernel_free(bytes); return -LINUX_ENOMEM; }
+        if (!completion) { kernel_free(message); nl_request_free(bytes, length); return -LINUX_ENOMEM; }
         *completion=(struct netlink_message){0};
     }
     int rc=nl_autobind(s,sched_current_task());
-    if (rc) { kernel_free(completion); kernel_free(message); kernel_free(bytes); return rc; }
-    /* Reserve both slots before publishing any reply. The small terminator is
-     * conservatively charged one full slot, as other queued datagrams are. */
+    if (rc) { kernel_free(completion); kernel_free(message); nl_request_free(bytes, length); return rc; }
+    /* Reserve initial data and completion before dispatch. Further multipart
+     * data datagrams reserve their own slots before allocating and publishing. */
     s->queued_bytes+=reserved;
-    struct nl_builder builder={.message=message,.completion=completion,.net_ns=s->net_ns,.port=s->port};
+    struct nl_builder builder={.message=message,.completion=completion,.socket=s,
+        .net_ns=s->net_ns,.port=s->port,.reserved=reserved};
     for (pos=0;pos<valid_length;) {
         const struct nlmsghdr *h=(const void *)(bytes+pos);
         rc = s->protocol == NETLINK_GENERIC ? nl_generic_request(&builder, h) : nl_request(&builder, h);
         if (rc) {
-            s->queued_bytes-=reserved;
-            kernel_free(completion); kernel_free(message); kernel_free(bytes); return rc;
+            s->queued_bytes-=builder.reserved;
+            kernel_free(completion); nl_messages_free(message); nl_request_free(bytes, length); return rc;
         }
         pos+=NLMSG_ALIGN(h->nlmsg_len);
     }
-    kernel_free(bytes);
-    *message = (struct netlink_message){.length = builder.used};
-    struct netlink_message *replies[2]={message,completion};
+    nl_request_free(bytes, length);
+    builder.message->length = builder.used;
+    builder.message->next = completion;
     bool published = false;
-    for (unsigned i=0;i<2;++i) {
-        struct netlink_message *reply=replies[i];
-        if (!reply) continue;
+    for (struct netlink_message *reply=message,*next;reply;reply=next) {
+        next=reply->next;
+        reply->next=NULL;
         reply->length = socket_filter_run(s->filter, reply->data, reply->length);
         if (!reply->length) {
             s->queued_bytes-=NL_MESSAGE_MAX; kernel_free(reply); continue;
@@ -2227,6 +2444,21 @@ void task_netlink_release(struct task_file *file)
     struct netlink_socket **link=&netlink_sockets;
     while (*link && *link!=s) link=&(*link)->next;
     if (*link) *link=s->next;
+#ifdef CONFIG_WLAN
+    if (s->protocol == NETLINK_GENERIC && s->bound) net_wlan_owner_released(s->net_ns, s->port);
+    while (s->keys) {
+        struct nl_deferred_key *key = s->keys;
+        s->keys = key->next;
+        struct net_interface *iface = net_interface_get(s->net_ns, key->ifindex);
+        if (iface && iface->wlan && iface->wlan->key_token == key->token) net_wlan_down(iface);
+        nl_key_free(key);
+    }
+    while (s->registrations) {
+        struct nl_wlan_registration *entry = s->registrations;
+        s->registrations = entry->next;
+        kernel_free(entry);
+    }
+#endif
     if (s->protocol == NETLINK_ROUTE && s->groups) nl_forget_unsubscribed(s->net_ns);
     while (s->head) { struct netlink_message *m=s->head; s->head=m->next; kernel_free(m); }
     kernel_free(s->filter);

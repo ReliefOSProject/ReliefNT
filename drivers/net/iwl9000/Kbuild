@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+obj-$(CONFIG_IWL9000) += iwl9000.o
+iwl9000-y := main.o platform.o netdev.o firmware.o transport.o rings.o upload.o command.o tx.o nvm.o paging.o calibration.o regulatory.o receive.o data.o key.o security.o scan.o context.o mlme.o station.o radio.o
+iwl9000-y += cmac.o pmf.o auth.o bearssl_aes_ct.o bearssl_aes_ct_enc.o bearssl_aes_ct_cbcenc.o
+
+include $(srctree)/scripts/Makefile.module

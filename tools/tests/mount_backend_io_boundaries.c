@@ -56,7 +56,7 @@ UNREACHED(int, input_evdev_read_vt,
 UNREACHED(int, input_evdev_write, (uint32_t kind, const void *b, uint32_t n))
 UNREACHED(int, serial_tx_user, (const void *b, size_t n))
 UNREACHED(void, console_serial_write_len, (const char *b, size_t n))
-UNREACHED(void, console_write_len, (const char *b, size_t n))
+UNREACHED(bool, console_log_flush, (void))
 UNREACHED(int, user_copy_to_task, (struct task *t, uint64_t a, const void *b, uint64_t n))
 UNREACHED(int, user_copy_from_task, (struct task *t, void *b, uint64_t a, uint64_t n))
 UNREACHED(uint32_t, mm_page_refcount, (uint64_t phys))

@@ -280,11 +280,13 @@ static void link_state(const struct wlan *wlan, bool up, bool carrier)
 
 /** @brief Join one AP after bounded provider cancellation and require its real result.
  * @param wlan Live station. @param name Requested SSID. @param expected Association status.
+ * @param controlled Require explicit user-space port authorization after association.
  */
-static void join(const struct wlan *wlan, const char *name, uint16_t expected)
+static void join(const struct wlan *wlan, const char *name, uint16_t expected, bool controlled)
 {
     struct request request = for_station(wlan, NL80211_CMD_CONNECT, NLM_F_ACK);
     attr(&request, NL80211_ATTR_SSID, name, strlen(name));
+    if (controlled) attr(&request, NL80211_ATTR_CONTROL_PORT, NULL, 0);
     for (unsigned attempt = 0; ; ++attempt) {
         submit(wlan->ctl, &request);
         int status = response_ack(wlan->ctl, request.header.nlmsg_seq);
@@ -294,11 +296,13 @@ static void join(const struct wlan *wlan, const char *name, uint16_t expected)
         request.header.nlmsg_seq = ++sequence;
     }
     event(wlan, NL80211_CMD_CONNECT, expected, false);
-    link_state(wlan, true, !expected);
+    link_state(wlan, true, !expected && !controlled);
 }
 
-/** @brief Exercise a raw interface-bound data send with carrier down. */
-static void blocked(const struct wlan *wlan)
+/** @brief Require the expected denial for one raw interface-bound data send.
+ * @param wlan Selected station. @param error ENETDOWN or controlled-port EACCES.
+ */
+static void blocked(const struct wlan *wlan, int error)
 {
     int fd = socket(AF_PACKET, SOCK_RAW | SOCK_CLOEXEC, htons(ETH_P_ALL));
     check(fd >= 0, "open packet socket");
@@ -306,8 +310,39 @@ static void blocked(const struct wlan *wlan)
                                   .sll_protocol = htons(ETH_P_IP)};
     uint8_t frame[64] = {0};
     check(sendto(fd, frame, sizeof(frame), 0, (struct sockaddr *)&address, sizeof(address)) == -1 &&
-          errno == ENETDOWN, "block data before association or after loss");
+          errno == error, "block data outside an authorized association");
     close(fd);
+}
+
+/** @brief Verify explicit authorization and EAPOL-only transmission on a controlled port.
+ * @param wlan Associated station whose controlled port starts unauthorized.
+ */
+static void controlled_port(const struct wlan *wlan)
+{
+    blocked(wlan, EACCES);
+    struct ifreq hardware = {0};
+    snprintf(hardware.ifr_name, sizeof(hardware.ifr_name), "%s", wlan->name);
+    check(!ioctl(wlan->inet, SIOCGIFHWADDR, &hardware), "read EAPOL source address");
+    int fd = socket(AF_PACKET, SOCK_RAW | SOCK_CLOEXEC, htons(ETH_P_PAE));
+    check(fd >= 0, "open EAPOL packet socket");
+    struct sockaddr_ll address = {.sll_family = AF_PACKET, .sll_ifindex = (int)wlan->ifindex,
+                                  .sll_protocol = htons(ETH_P_PAE)};
+    uint8_t frame[64] = {2, 0x51, 0x41, 0, 0, 1};
+    memcpy(frame + 6, hardware.ifr_hwaddr.sa_data, 6);
+    frame[12] = 0x88; frame[13] = 0x8e; frame[14] = 2;
+    check(sendto(fd, frame, sizeof(frame), 0, (struct sockaddr *)&address,
+                 sizeof(address)) == sizeof(frame), "permit EAPOL on unauthorized port");
+    close(fd);
+    struct request request = for_station(wlan, NL80211_CMD_SET_STATION, NLM_F_ACK);
+    const uint8_t bssid[6] = {2, 0x51, 0x41, 0, 0, 1};
+    struct nl80211_sta_flag_update flags = {
+        .mask = 1u << NL80211_STA_FLAG_AUTHORIZED, .set = 1u << NL80211_STA_FLAG_AUTHORIZED,
+    };
+    attr(&request, NL80211_ATTR_MAC, bssid, sizeof(bssid));
+    attr(&request, NL80211_ATTR_STA_FLAGS2, &flags, sizeof(flags));
+    ack(wlan->ctl, &request, 0);
+    link_state(wlan, true, true);
+    puts("[wlan-qa] controlled port, EAPOL and SET_STATION authorization passed");
 }
 
 /** @brief Run a normal guest tool and require successful exit. */
@@ -396,23 +431,23 @@ int main(int argc, char **argv)
     ack(wlan.ctl, &request, -ENETDOWN);
     link_state(&wlan, true, false);
     restricted(&wlan);
-    blocked(&wlan);
+    blocked(&wlan, ENETDOWN);
     scan(&wlan, 3, true);
     puts("[wlan-qa] Linux scan and permission checks passed");
-    join(&wlan, "ReliefDeny", 17);
-    join(&wlan, "ReliefWait", 1);
-    blocked(&wlan);
+    join(&wlan, "ReliefDeny", 17, false);
+    join(&wlan, "ReliefWait", 1, false);
+    blocked(&wlan, ENETDOWN);
     puts("[wlan-qa] rejection and association timeout passed");
-    join(&wlan, "ReliefQA", 0);
+    join(&wlan, "ReliefQA", 0, false);
     char *const iw[] = {"/usr/bin/iw", "dev", argv[1], "link", NULL};
     run(iw);
     data(&wlan);
     puts("[wlan-qa] request AP loss");
     event(&wlan, NL80211_CMD_DISCONNECT, 4, true);
     link_state(&wlan, true, false);
-    blocked(&wlan);
+    blocked(&wlan, ENETDOWN);
     scan(&wlan, 2, false);
-    join(&wlan, "ReliefQA", 17);
+    join(&wlan, "ReliefQA", 17, false);
     puts("[wlan-qa] AP loss and carrier drop passed");
     puts("[wlan-qa] request AP restore");
     /* Wait for an actual scan result to expose the restored AP before joining. */
@@ -437,11 +472,12 @@ int main(int argc, char **argv)
     ack(wlan.ctl, &request, 0);
     event(&wlan, NL80211_CMD_DISCONNECT, 3, false);
     link_state(&wlan, true, false);
-    blocked(&wlan);
-    join(&wlan, "ReliefQA", 0);
+    blocked(&wlan, ENETDOWN);
+    join(&wlan, "ReliefQA", 0, true);
+    controlled_port(&wlan);
     link_state(&wlan, false, false);
     event(&wlan, NL80211_CMD_DISCONNECT, 3, false);
-    blocked(&wlan);
+    blocked(&wlan, ENETDOWN);
     puts("[wlan-qa] reconnect, explicit disconnect and administrative down passed");
     return 0;
 }

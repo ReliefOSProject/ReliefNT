@@ -439,9 +439,14 @@ static void test_ipv6_sendmsg_metadata(void)
     puts("PASS IPv6 sendmsg interface/source/hop limit and invalid-control rollback");
 }
 
+/** @brief Run vector socket tests with the fixture group admitted to ping sockets.
+ * @return Zero after metadata and swap-safe buffer checks pass.
+ */
 int main(void)
 {
     current=(struct task){.pid=92,.kind=TASK_KIND_USER,.cap_effective=1ULL<<CAP_NET_BIND_SERVICE};
+    const uint32_t groups[2] = {current.egid, current.egid};
+    net_ping_group_set(NULL, groups);
     test_packet6_error_recvmsg();
     test_udp_error_recvmsg();
     test_ipv4_recvmsg_metadata();

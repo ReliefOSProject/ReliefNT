@@ -73,6 +73,18 @@ GID；内核事件的端口及凭据均为 0。经典 BPF 过滤在入队前执�
 8192 字节；多播接收方超出队列容量时报告 ``ENOBUFS``，单播发送方遇到满
 队列时收到 ``EAGAIN``。
 
+可向设备的 ``uevent`` 属性写入 ``add``、``remove``、``change``、``move``、
+``online``、``offline``、``bind`` 或 ``unbind``，末尾允许一个换行或 NUL。
+Linux 合成事件格式为 ``action UUID KEY=VALUE ...``。UUID 使用带连字符的
+36 字符表示，后续键和值均为非空 ASCII 字母数字串，以单个空格分隔。
+内核生成 ``SYNTH_UUID`` 和 ``SYNTH_ARG_<KEY>`` 属性；省略参数时，
+``SYNTH_UUID=0``。systemd 263 的 ``udevadm trigger`` 默认附加进程、调用和
+时间戳参数，可直接用于根分区、framebuffer、DRM 和网络设备的 coldplug。
+
+所有参数在发布前完整校验，错误返回时不会发送部分事件。事件受 2048 字节
+编码容量和 64 项环境指针的边界约束，其中包含结尾空指针、标准头部和内核生成属性。
+网络设备事件发送到对应 sysfs 挂载保留的网络命名空间。
+
 电池与外接电源
 --------------
 
@@ -167,11 +179,21 @@ devpts 挂载选项
 读取位置，``dup`` 和 ``fork`` 共享打开描述的游标。每次读取返回一条包含优先级、
 序号和启动后微秒时间的完整记录。缓冲区无新记录时，阻塞读取可被信号中断，
 非阻塞读取返回 ``EAGAIN``。读取落后于日志环时返回 ``EPIPE`` 并定位到最旧
-的可读记录。poll 和 epoll 可等待新记录并报告溢出。
+的可读记录。poll 和 epoll 可等待新记录并报告溢出。记录格式为
+``priority,sequence,timestamp,flags;message``。时间单位为微秒，反斜杠和非可打印字节
+使用 ``\xNN`` 转义，设备记录可以附带缩进的 ``SUBSYSTEM=`` 和 ``DEVICE=`` 行。
 
 ``lseek(fd, 0, SEEK_SET)`` 定位到最旧记录，``SEEK_END`` 定位到当前末尾，
-``SEEK_DATA`` 定位到初始序号。用户态每次 ``write`` 或 ``writev`` 写入一条
-记录，可带 syslog 的 ``<优先级>`` 前缀。用户态记录使用非内核 facility。
+``SEEK_DATA`` 定位到上次用 ``syslog(2)`` 清除时记下的序号。清除独立于日志环
+淘汰和各描述符的游标。用户态每次 ``write`` 或 ``writev`` 写入一条记录，
+可带 syslog 的 ``<优先级>`` 前缀。用户态记录使用非内核 facility。
+
+``syslog(2)`` 支持快照读取、读取后清除、共享顺序读取、缓冲区查询及控制台
+级别控制。``/proc/kmsg`` 与 ``syslog(2)`` 的顺序读取共享游标，打开时检查
+初始用户命名空间中的 ``CAP_SYSLOG``。``kernel.dmesg_restrict`` 默认启用并
+限制日志读取权限。``kernel.printk`` 按顺序显示控制台级别、默认消息级别、
+最小控制台级别和默认控制台级别。``kernel.printk_devkmsg`` 选择
+``ratelimit``、``on`` 或 ``off``。启动参数 ``printk.devkmsg=`` 固定该选择。
 
 前台虚拟终端
 ============

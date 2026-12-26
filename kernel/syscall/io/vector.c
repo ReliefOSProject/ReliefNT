@@ -13,11 +13,12 @@ extern short task_inotify_poll(const struct task_file *) __attribute__((weak));
 
 /** @brief Gather a kmsg writev into one record before publishing it.
  * @param task Borrowed caller under execution ownership.
+ * @param file Canonical kmsg open description supplying its rate limit.
  * @param iov Imported vector. @param count Number of elements.
  * @param length Sum of the component byte counts.
  * @return Accepted bytes or a validation/import errno; no partial records.
  */
-static int64_t write_kmsg_vector(struct task *task,const struct iovec *iov,
+static int64_t write_kmsg_vector(struct task *task, struct task_file *file, const struct iovec *iov,
                                   uint32_t count,uint64_t length)
 {
     if(length>KMSG_MESSAGE_MAX)return -LINUX_EINVAL;
@@ -32,7 +33,7 @@ static int64_t write_kmsg_vector(struct task *task,const struct iovec *iov,
         __builtin_memcpy(record+at,iov[i].iov_base,iov[i].iov_len);
         at+=iov[i].iov_len;
     }
-    return kmsg_write_record(record,at);
+    return kmsg_write_record(record, at, &file->aux2);
 }
 /** @brief Canonicalize only ABI arguments consumed by a vector syscall.
  * @param number Native operation selector.
@@ -216,6 +217,7 @@ int64_t syscall_vector_io(struct task *task,uint64_t number,uint64_t a0,uint64_t
     if (positional && !current_position && (int64_t)position < 0)
         return -RELIEFOS_EINVAL;
     if (file && (file->flags & TASK_FILE_FLAG_PATH)) return -LINUX_EBADF;
+    bool proc_kmsg = file && (file->node.flags & STORAGE_NODE_FLAG_PROC_KMSG);
     if (file && (file->node.flags & STORAGE_NODE_FLAG_NSFS))
         return writing ? -LINUX_EBADF : -LINUX_EINVAL;
     if (positional_flags && !provider_readv && !provider_writev)
@@ -240,7 +242,7 @@ int64_t syscall_vector_io(struct task *task,uint64_t number,uint64_t a0,uint64_t
     }
 #endif
     if(file && file->node.type==RELIEFOS_FS_TYPE_FILE && file->path_ref.mount &&
-       !file->character_file &&
+       !file->character_file && !proc_kmsg &&
        !(file->flags&(TASK_FILE_FLAG_DEV_NODE|TASK_FILE_FLAG_DEV_SHM|TASK_FILE_FLAG_SOCKET_UNIX|TASK_FILE_FLAG_SOCKET_INET))) {
         const uint64_t raw[]={a0,a1,a2,a3,a4,a5};
         return regular_vector_io(task,file,number,raw,writing,positional && !current_position,position);
@@ -287,7 +289,7 @@ int64_t syscall_vector_io(struct task *task,uint64_t number,uint64_t a0,uint64_t
     if (!requested) return 0;
     if (writing && task_device_is(file,STORAGE_DEV_KIND_KMSG)) {
         if (positional && !current_position) return -LINUX_ESPIPE;
-        return write_kmsg_vector(task,iov,(uint32_t)a2,requested);
+        return write_kmsg_vector(task, file, iov,(uint32_t)a2,requested);
     }
     if (positional && !current_position) {
         if (!file) return -RELIEFOS_EINVAL;
@@ -307,6 +309,7 @@ int64_t syscall_vector_io(struct task *task,uint64_t number,uint64_t a0,uint64_t
         /* Once a vector copied a record, never park on a later empty vector. */
         if (total && file && file->kind == TASK_FILE_KIND_INOTIFY &&
             task_inotify_poll && !task_inotify_poll(file)) break;
+        if (total && proc_kmsg && !printk_stream_poll(NULL)) break;
         /* The vector loop already validated its request. Reuse the same
          * scalar checks without recursively allocating the large legacy
          * dispatcher frame for every iovec. */

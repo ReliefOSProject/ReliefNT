@@ -48,6 +48,7 @@ ${HOSTCC:-cc} -std=c11 -O1 -g -fsanitize=address,undefined \
     "$kernel/fs/vfs/exec_file.c" \
     "$kernel/kernel/sched/identity.c" "$kernel/kernel/sched/user_namespace.c" "$kernel/fs/security/access.c" \
     "$kernel/kernel/sched/pid_namespace.c" "$kernel/kernel/sched/task.c" \
+    "$kernel/kernel/printk/policy.c" \
     "$kernel/kernel/init/uts.c" "$kernel/net/namespace/namespace.c" "$kernel/net/ipv6/state.c" -o "$work/procfs"
 "$work/procfs"
 printf 'kernel version renderer: base, suffixes, ABI, no-op, reset, validation and procfs passed\n'

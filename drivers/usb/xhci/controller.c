@@ -3,6 +3,8 @@
 #include <reliefnt/console.h>
 #include <reliefnt/heap.h>
 #include <reliefnt/mm.h>
+#include <reliefnt/kmsg.h>
+#include <linux/printk.h>
 
 #define XHCI_CMD 0x00u
 #define XHCI_STATUS 0x04u
@@ -229,7 +231,15 @@ static int probe(const struct pci_device *pci)
         if(controller->protocol[port].major==2 || controller->protocol[port].major==3)
             controller->port_work[port/32]|=1u<<(port%32);
     usb_host_request_service(controller->host);
-    console_info("[usb] xHCI pci=%u:%u.%u ports=%u slots=%u context=%u ac64=%u scratchpads=%u\n",
+    static const char hex[] = "0123456789abcdef";
+    char device[] = "+pci:0000:00:00.0";
+    device[10] = hex[pci->bus >> 4];
+    device[11] = hex[pci->bus & 15u];
+    device[13] = hex[pci->slot >> 4];
+    device[14] = hex[pci->slot & 15u];
+    device[16] = hex[pci->function];
+    printk_device(PRINTK_INFO, "pci", device,
+        "usb: xHCI pci=%u:%u.%u ports=%u slots=%u context=%u ac64=%u scratchpads=%u\n",
         pci->bus,pci->slot,pci->function,controller->ports,controller->slots,controller->stride,
         controller->dma_mask==UINT64_MAX,scratch);
     return 0;

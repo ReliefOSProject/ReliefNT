@@ -80,6 +80,11 @@ linux_vfork_stack tools/test_linux_vfork_stack.py
 loadavg tools/test_loadavg.py
 network tools/test_network.py
 wlan_station tools/test_wlan_station.py
+nl80211_control tools/test_nl80211_control.py
+firmware_loader tools/test_firmware_loader.py
+iwl9000_firmware tools/test_iwl9000_firmware.py
+iwl9000_transport tools/test_iwl9000_transport.py
+iwl9000_platform tools/test_iwl9000_platform.py
 net_rx_budget tools/test_net_rx_budget.py
 ipv6_protocol tools/test_ipv6_protocol.py
 ipv6_transport tools/test_ipv6_transport.py

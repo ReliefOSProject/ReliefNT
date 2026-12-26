@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: Apache-2.0
+obj-y := sleep.o
+
+# The ACPI sleep/event declarations are shared by the platform ACPI driver.
+# Keep this include path local to the power coordinator instead of changing
+# the global kernel include search order.
+ccflags-y += -I$(srctree)/drivers/acpi/uacpi/include
+
+include $(srctree)/scripts/Makefile.module

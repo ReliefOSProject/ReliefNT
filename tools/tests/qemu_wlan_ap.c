@@ -72,7 +72,7 @@ static void emit(struct backend *ap, const struct net_wlan_event *event)
 /** @brief Execute one station operation against the test access points.
  * @param ap Active backend. @param request Copied station command.
  */
-static void handle(struct backend *ap, const struct net_wlan_request *request)
+static void handle(struct backend *ap, const struct qemu_wlan_request *request)
 {
     struct net_wlan_event event = {.token = request->token};
     if (request->command == NET_WLAN_DISCONNECT) {
@@ -235,7 +235,7 @@ int main(int argc, char **argv)
             qemu_wlan_write_slot(&ap.memory->events, &event_pos) &&
             event_pos - __atomic_load_n(&ap.memory->events.consumer, __ATOMIC_ACQUIRE) <=
                 QEMU_WLAN_RING_SLOTS - (sizeof(access_points) / sizeof(*access_points) + 1)) {
-            struct net_wlan_request request = ap.memory->request[request_pos % QEMU_WLAN_RING_SLOTS];
+            struct qemu_wlan_request request = ap.memory->request[request_pos % QEMU_WLAN_RING_SLOTS];
             qemu_wlan_release(&ap.memory->commands, request_pos);
             handle(&ap, &request);
         }

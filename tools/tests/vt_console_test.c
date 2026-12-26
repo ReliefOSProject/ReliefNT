@@ -1,7 +1,9 @@
+#define CONFIG_SWAP 1
 #include <assert.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <inttypes.h>
 #include "modules/console.h"
 
 void *kernel_malloc(size_t size) { return malloc(size); }
@@ -73,6 +75,24 @@ void kernel_spin_unlock_irqrestore(struct kernel_spinlock *lock, uint64_t flags)
 uint32_t smp_current_cpu(void) { return 0; }
 uint32_t smp_cpu_count(void) { return 1; }
 void smp_membarrier_poll(void) {}
+
+static uint64_t syslog_blocked_page;
+static int syslog_prepare_error;
+static unsigned syslog_prepares;
+
+int swap_prepare_user_range(struct task *task, uint64_t address, uint64_t length, bool writing)
+{
+    (void)task;
+    assert(writing && length <= SWAP_USER_RANGE_MAX);
+    ++syslog_prepares;
+    return address == syslog_blocked_page ? syslog_prepare_error : 0;
+}
+
+bool user_range_writable(uint64_t address, uint64_t length)
+{
+    assert(length <= SWAP_USER_RANGE_MAX);
+    return address != syslog_blocked_page;
+}
 
 /** @brief Reject panic-only GPU publication during ordinary VT rendering.
  * @param x Unused left pixel. @param y Unused top pixel.
@@ -178,15 +198,18 @@ static void test_text_damage(void)
 
 static void test_log_configuration(void)
 {
-    /* The default must avoid even timestamp work for suppressed DEBUG. */
+    /* Filtering affects console output while preserving the debug record. */
     console_log_configure("logcolor=0");
+    uint64_t sequence = kmsg_next_sequence();
     console_debug("default-filtered-debug\n");
     assert(serial_length == 0 && log_len == 0);
+    struct printk_record record;
+    assert(printk_next_record(&sequence, &record) == 0 && record.priority == PRINTK_DEBUG);
 
-    console_log_configure("logcolor=0 debug log=serial");
+    console_log_configure("console_msg_format=syslog debug log=serial");
     console_debug("[test] first\nsecond\n");
-    assert(strstr(serial_output, "[DEBUG] [test] first\n"));
-    assert(strstr(serial_output, "[DEBUG] [reliefnt] second\n"));
+    assert(strstr(serial_output, "<7>[    0.000000] test: first\n"));
+    assert(strstr(serial_output, "<7>[    0.000000] second\n"));
     assert(console_log_replay_start() == log_len);
 
     console_log_configure("logcolor=0 debug quiet log=screen");
@@ -202,19 +225,115 @@ static void test_log_configuration(void)
     console_info("threshold-filtered-info\n");
     console_warn("[test] kept warning\n");
     assert(!strstr(serial_output, "threshold-filtered-info"));
-    assert(strstr(serial_output, "[WARN] [test] kept warning\n"));
+    assert(strstr(serial_output, "[    0.000000] test: kept warning\n"));
 
     console_log_configure("log=none");
     output_before = serial_length;
     console_error("sinks-disabled\n");
     assert(serial_length == output_before);
     console_fatal("[test] fatal bypass\n");
-    assert(strstr(serial_output, "[test] fatal bypass\n"));
+    assert(strstr(serial_output, "test: fatal bypass\n"));
     console_log_configure("logcolor=0");
+}
+
+/** @brief Exercise large legacy buffers and fault-safe cursor handling. */
+static void test_syslog_user_buffer(void)
+{
+    static char output[PRINTK_BUFFER_SIZE];
+    console_log_configure("log=none printk.time=0");
+    assert(printk_syslog(SYSLOG_ACTION_CLEAR, NULL, 0) == 0);
+    console_info("large syslog output\n");
+    uint64_t clear = kmsg_clear_sequence();
+    syslog_prepares = 0;
+    int length = printk_syslog_read_user(NULL, SYSLOG_ACTION_READ_ALL,
+                                         (uintptr_t)output, sizeof(output));
+    static const char expected[] = "<6>large syslog output\n";
+    assert(length == sizeof(expected) - 1 && !memcmp(output, expected, length));
+    assert(syslog_prepares == sizeof(output) / SWAP_USER_RANGE_MAX);
+
+    memset(output, 0, sizeof(output));
+    syslog_blocked_page = (uintptr_t)output + SWAP_USER_RANGE_MAX;
+    syslog_prepare_error = SWAP_STORAGE_CONTENDED;
+    assert(printk_syslog_read_user(NULL, SYSLOG_ACTION_READ_CLEAR, (uintptr_t)output,
+                                   sizeof(output)) == KERNEL_SYSCALL_SWAP_CONTENDED);
+    assert(kmsg_clear_sequence() == clear && !output[0]);
+    syslog_prepare_error = -EFAULT;
+    assert(printk_syslog_read_user(NULL, SYSLOG_ACTION_READ_CLEAR, (uintptr_t)output,
+                                   sizeof(output)) == -EFAULT);
+    assert(kmsg_clear_sequence() == clear && !output[0]);
+    syslog_prepare_error = 0;
+    assert(printk_syslog_read_user(NULL, SYSLOG_ACTION_READ_CLEAR, (uintptr_t)output,
+                                   sizeof(output)) == -EFAULT);
+    assert(kmsg_clear_sequence() == clear && !output[0]);
+    syslog_blocked_page = 0;
+    assert(printk_syslog_read_user(NULL, SYSLOG_ACTION_READ_CLEAR, (uintptr_t)output,
+                                   sizeof(output)) == length);
+    assert(kmsg_clear_sequence() == kmsg_next_sequence());
+    assert(!memcmp(output, expected, length));
+    assert(printk_syslog_read_user(NULL, SYSLOG_ACTION_READ_ALL, RELIEFNT_USER_TOP - 4,
+                                   8) == -EFAULT);
+    assert(printk_syslog_read_user(NULL, SYSLOG_ACTION_READ_ALL, 1, 8) == -EFAULT);
+    assert(printk_syslog_read_user(NULL, SYSLOG_ACTION_READ_ALL, 0, 0) == 0);
+    puts("large syslog snapshots prepare bounded pages and retain cursors on retry/fault");
+}
+
+/** @brief Exercise the record and legacy byte ABIs against the same ring. */
+static void test_log_records(void)
+{
+    console_log_configure("log=none printk.time=0 printk.devkmsg=on");
+    uint64_t start = kmsg_next_sequence(), first = start, second = start;
+    char data[512], expected[512];
+    while (printk_syslog(SYSLOG_ACTION_READ, data, sizeof(data)) > 0) {}
+    assert(printk_syslog(SYSLOG_ACTION_CLEAR, NULL, 0) == 0);
+    assert(printk_device(PRINTK_INFO, "pci", "+pci:0000:00:14.0",
+                        "%.*s %#04x%c%s\nnext\n", 3, "abcdef", 42u, 0, "\\") > 0);
+    int length = kmsg_read_record(&first, data, sizeof(data) - 1);
+    assert(length > 0 && first == start + 1);
+    data[length] = 0;
+    snprintf(expected, sizeof(expected),
+             "6,%" PRIu64 ",0,-;abc 0x2a\\x00\\x5c\\x0anext\n"
+             " SUBSYSTEM=pci\n DEVICE=+pci:0000:00:14.0\n", start);
+    assert(!strcmp(data, expected));
+    assert(kmsg_read_record(&second, data, 2) == -EINVAL && second == first);
+    assert(kmsg_read_record(&second, data, sizeof(data)) == -EAGAIN);
+    static const char raw[] = "<6>abc 0x2a\0\\\n<6>next\n";
+    assert(printk_syslog(SYSLOG_ACTION_READ_ALL, data, sizeof(raw) - 2) == 0);
+    length = printk_syslog(SYSLOG_ACTION_READ_CLEAR, data, sizeof(data));
+    assert(length == sizeof(raw) - 1 && !memcmp(data, raw, sizeof(raw) - 1));
+    assert(kmsg_clear_sequence() == first);
+    assert(printk_syslog(SYSLOG_ACTION_READ_ALL, data, sizeof(data)) == 0);
+    assert(printk_stream_poll(NULL) == (POLLIN | POLLRDNORM));
+    assert(printk_syslog(SYSLOG_ACTION_READ, data, 2) == 2);
+    assert(!memcmp(data, raw, 2));
+    length = printk_syslog(SYSLOG_ACTION_READ, data + 2, sizeof(data) - 2);
+    assert(length == sizeof(raw) - 3 && !memcmp(data, raw, sizeof(raw) - 1));
+    assert(printk_stream_poll(NULL) == 0);
+    assert(printk_sysctl_write(PRINTK_SYSCTL_DEVKMSG, 0, "off", 3) == -EINVAL);
+
+    uint64_t limiter = 0;
+    assert(kmsg_write_record("<3>injected", 11, &limiter) == 11);
+    length = kmsg_read_record(&first, data, sizeof(data) - 1);
+    assert(length > 0 && !memcmp(data, "11,", 3));
+    data[length] = 0;
+    assert(strstr(data, ",-;injected\n"));
+    static const char injection[] = "<11>injected\n";
+    assert(printk_syslog(SYSLOG_ACTION_READ_ALL, data, sizeof(data)) == sizeof(injection) - 1);
+
+    struct printk_record record = {.priority = PRINTK_DEBUG, .length = KMSG_MESSAGE_MAX};
+    memset(record.text, 'x', sizeof(record.text));
+    for (unsigned i = 0; i < PRINTK_BUFFER_SIZE / KMSG_MESSAGE_MAX + 1; ++i)
+        printk_store(&record);
+    assert(kmsg_readiness(start) & POLLERR);
+    assert(kmsg_read_record(&start, data, sizeof(data)) == -EPIPE);
+    assert(start == kmsg_first_sequence());
+    assert(kmsg_next_sequence() - start == PRINTK_BUFFER_SIZE / KMSG_MESSAGE_MAX);
+    (void)console_log_flush();
+    console_log_configure(NULL);
 }
 
 int main(void)
 {
+    test_syslog_user_buffer();
     test_log_configuration();
     log_start = log_len = serial_length = 0;
     serial_output[0] = 0;
@@ -228,7 +347,7 @@ int main(void)
     assert(full_clear_count == boot_clear_count);
     assert(fb_col == boot_col && fb_row == boot_row);
     assert(vt_text[0].length == boot_history_length);
-    assert(strstr(vt_text[0].bytes, "[INFO] [reliefnt] boot ready\n") != NULL);
+    assert(strstr(vt_text[0].bytes, "[    0.000000] boot ready\n") != NULL);
     console_vt_write(1, "init\n", 5);
     assert(full_clear_count == boot_clear_count);
     assert(vt_text[0].length == boot_history_length + 5u);
@@ -256,7 +375,7 @@ int main(void)
     console_vt_activate(2, false);
     console_vt_activate(1, false);
     assert(vt_text[0].length == startup_history_length);
-    assert(strstr(vt_text[0].bytes, "[INFO] [reliefnt] boot ready\ninit\n") != NULL);
+    assert(strstr(vt_text[0].bytes, "boot ready\ninit\n") != NULL);
     assert(strstr(vt_text[0].bytes, init_output) != NULL);
     console_vt_activate(2, false);
     assert(fb_console_tty_cursor_visible && fb_console_tty_cursor_x == 0);
@@ -267,7 +386,8 @@ int main(void)
     uint32_t before[80 * 48];
     memcpy(before, pixels, sizeof(pixels));
     console_info("background kernel log\n");
-    console_write_len("kmsg diagnostic\n", sizeof("kmsg diagnostic\n") - 1u);
+    uint64_t write_limit = 0;
+    kmsg_write_record("kmsg diagnostic\n", sizeof("kmsg diagnostic\n") - 1u, &write_limit);
     assert(memcmp(before, pixels, sizeof(pixels)) == 0);
     assert(vt_text[0].length == startup_history_length);
     assert(strstr(serial_output, "kmsg diagnostic\n") != NULL);
@@ -339,6 +459,7 @@ int main(void)
     console_vt_write(3, "x", 1);
     console_vt_write(2, "\xb8\xad", 2);
     assert(last_codepoint == 0x4e2d);
+    test_log_records();
     puts("VT continuity, isolation, framebuffer ncurses keys, DEC graphics and cursor modes passed");
     return 0;
 }

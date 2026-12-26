@@ -531,12 +531,52 @@ int netdev_wlan_submit(uint32_t ifindex, const struct net_wlan_request *request)
     return rc;
 }
 
+/** @copydoc netdev_wlan_key */
+int netdev_wlan_key(uint32_t ifindex, const struct net_wlan_key_request *request)
+{
+    struct netdev_binding *binding = netdev_pin(ifindex);
+    if (!binding) return -LINUX_ENODEV;
+    int rc = binding->wlan && binding->wlan->key ?
+        binding->wlan->key(binding->context, request) : -LINUX_EOPNOTSUPP;
+    driver_manager_service_unpin(binding->owner);
+    return rc;
+}
+
+/** @copydoc netdev_wlan_auth */
+int netdev_wlan_auth(uint32_t ifindex, const struct net_wlan_auth_request *request)
+{
+    struct netdev_binding *binding = netdev_pin(ifindex);
+    if (!binding) return -LINUX_ENODEV;
+    int rc = binding->wlan && binding->wlan->auth ?
+        binding->wlan->auth(binding->context, request) : -LINUX_EOPNOTSUPP;
+    driver_manager_service_unpin(binding->owner);
+    return rc;
+}
+
 /** @copydoc netdev_wlan_poll */
 int netdev_wlan_poll(uint32_t ifindex, struct net_wlan_event *out)
 {
     struct netdev_binding *binding = netdev_pin(ifindex);
     if (!binding) return -LINUX_ENODEV;
     int rc = binding->wlan ? binding->wlan->poll(binding->context, out) : -LINUX_ENODEV;
+    driver_manager_service_unpin(binding->owner);
+    return rc;
+}
+
+/** @copydoc netdev_wlan_poll_info */
+int netdev_wlan_poll_info(uint32_t ifindex, struct net_wlan_event *out, struct net_wlan_ies *ies)
+{
+    if (!out || !ies) return -LINUX_EINVAL;
+    ies->length = 0;
+    ies->request_length = 0;
+    struct netdev_binding *binding = netdev_pin(ifindex);
+    if (!binding) return -LINUX_ENODEV;
+    int rc = -LINUX_ENODEV;
+    if (binding->wlan) {
+        rc = binding->wlan->poll_info ?
+            binding->wlan->poll_info(binding->context, out, ies) :
+            binding->wlan->poll(binding->context, out);
+    }
     driver_manager_service_unpin(binding->owner);
     return rc;
 }
@@ -549,6 +589,15 @@ int netdev_wlan_capabilities(uint32_t ifindex, struct net_wlan_capabilities *out
     int rc = binding->wlan ? binding->wlan->capabilities(binding->context, out) : -LINUX_ENODEV;
     driver_manager_service_unpin(binding->owner);
     return rc;
+}
+
+/** @copydoc netdev_wlan_enable */
+void netdev_wlan_enable(uint32_t ifindex)
+{
+    struct netdev_binding *binding = netdev_pin(ifindex);
+    if (!binding) return;
+    if (binding->wlan && binding->wlan->enable) binding->wlan->enable(binding->context);
+    driver_manager_service_unpin(binding->owner);
 }
 #endif
 

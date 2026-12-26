@@ -1,5 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 menu "Device drivers"
+config FW_LOADER
+    bool "Kernel firmware file loading"
+    default y
+    help
+      Read bounded firmware files in an explicit mount namespace, including
+      Zstandard-compressed files, from the distribution firmware directory.
+
 source "drivers/acpi/Kconfig"
 source "drivers/virtio/Kconfig"
 source "drivers/storage/Kconfig"

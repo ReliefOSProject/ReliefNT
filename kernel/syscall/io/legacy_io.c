@@ -73,6 +73,8 @@ int64_t syscall_legacy_io(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2
             /* Match write(2): device DAC is checked when this descriptor is opened. */
             return syscall_regular_io(task,file,a1,a2,a3,writing,true);
         }
+        if (file->node.flags & STORAGE_NODE_FLAG_PROC_KMSG)
+            return number == LINUX_SYS_PREAD64 ? syscall_io_read(a0, a1, a2) : -LINUX_EBADF;
         if (!file->character_file && file->node.type == RELIEFOS_FS_TYPE_FILE &&
             !(file->flags & (TASK_FILE_FLAG_DEV_NODE | TASK_FILE_FLAG_DEV_SHM))) {
             bool writing = number == LINUX_SYS_PWRITE64;

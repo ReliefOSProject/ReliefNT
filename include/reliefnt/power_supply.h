@@ -45,6 +45,8 @@ struct power_supply {
 
 #ifdef CONFIG_ACPI_LAPTOP_POWER
 void power_supply_start(void);
+/* Wake the ACPI service thread after an SCI or a power-management request. */
+void acpi_power_wake(void);
 /* Borrow one immutable snapshot for the duration of the execution transaction. */
 const struct power_supply *power_supply_get(uint32_t index);
 /* Set index to the next published slot at or above its input value. */
@@ -52,6 +54,7 @@ const struct power_supply *power_supply_next(uint32_t *index);
 void sysfs_power_supply_event(const struct power_supply *supply, const char *action);
 #else
 static inline void power_supply_start(void) {}
+static inline void acpi_power_wake(void) {}
 #endif
 
 #endif

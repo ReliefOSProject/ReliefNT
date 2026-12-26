@@ -180,6 +180,7 @@ static uint32_t fair_next_candidate(uint32_t start)
 static bool fair_runnable(const struct task *task, uint64_t now, uint64_t *refill)
 {
     return task->kind == TASK_KIND_USER &&
+        !power_user_tasks_frozen() &&
         !task->ptrace_exit_pending &&
         !(task->flags & TASK_FLAG_LAUNCH_PREPARING) &&
         fair_runnable_state(task->state) &&

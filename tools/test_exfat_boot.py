@@ -18,18 +18,24 @@ with tempfile.TemporaryDirectory(prefix="reliefnt-exfat-boot-") as directory:
         "block/core/storage_state_data.c", "-o", str(binary),
     ], cwd=ROOT, check=True)
     subprocess.run([str(binary)], check=True, timeout=10)
-    mount = Path(directory) / "mount"
-    subprocess.run([
-        "clang", "-std=c11", "-DRELIEFNT_FIXTURE_REAL_DAC", "-O1", "-g",
-        "-fsanitize=address,undefined", "-mllvm", "-asan-globals=0", "-fno-sanitize-recover=all",
-        "-no-pie", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
-        "-Iinclude", "-Iinclude/uapi", "tools/tests/exfat_mount_reserved_test.c",
-        "fs/tmpfs/core.c", "mm/physical/proc.c", "fs/vfs/exec_file.c", "lib/text_utf16.c",
-        *STORAGE_GRAPH_SOURCES, "-o", str(mount),
-    ], cwd=ROOT, check=True)
     image = Path(directory) / "formatter.img"
     with image.open("wb") as stream:
         stream.truncate(128 * 1024 * 1024)
     subprocess.run(["mkfs.exfat", str(image)], check=True, stdout=subprocess.DEVNULL)
-    subprocess.run([str(mount), str(image)], cwd=ROOT,
-                   env=dict(os.environ, ASAN_OPTIONS="detect_leaks=0"), check=True, timeout=45)
+    for fixture in ("exfat_mount_reserved", "exfat_stream_flags"):
+        binary = Path(directory) / fixture
+        subprocess.run([
+            "clang", "-std=c11", "-DRELIEFNT_FIXTURE_REAL_DAC", "-O1", "-g",
+            "-fsanitize=address,undefined", "-mllvm", "-asan-globals=0", "-fno-sanitize-recover=all",
+            "-no-pie", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
+            "-Iinclude", "-Iinclude/uapi", f"tools/tests/{fixture}_test.c",
+            "fs/tmpfs/core.c", "mm/physical/proc.c", "fs/vfs/exec_file.c", "lib/text_utf16.c",
+            *STORAGE_GRAPH_SOURCES, "-o", str(binary),
+        ], cwd=ROOT, check=True)
+        arguments = [str(binary), str(image)]
+        if fixture == "exfat_stream_flags":
+            arguments.append(str(Path(directory) / "checked.img"))
+        subprocess.run(arguments, cwd=ROOT,
+                       env=dict(os.environ, ASAN_OPTIONS="detect_leaks=0"), check=True, timeout=45)
+    subprocess.run(["fsck.exfat", "-n", str(Path(directory) / "checked.img")],
+                   cwd=ROOT, check=True, timeout=30)

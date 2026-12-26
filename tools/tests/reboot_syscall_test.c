@@ -33,6 +33,7 @@ static void expect_power(uint64_t magic1, uint64_t magic2, uint64_t command, int
 
 int main(void)
 {
+    caller.cap_effective = 1ULL << CAP_SYS_BOOT;
     /* Exact arguments emitted by unmodified musl reboot(int). */
     expect_power(0xfee1deadU, 672274793U, 0x01234567U, 1);
     expect_power(0xfee1deadU, 672274793U, 0x4321fedcU, 2);
@@ -47,6 +48,7 @@ int main(void)
     /* The obsolete one-argument raw ABI must not bypass the magic check. */
     assert(syscall_process_control(LINUX_SYS_REBOOT, 0x01234567U, 0, 0, 0) == -LINUX_EINVAL);
     caller.uid = 1000;
+    caller.cap_effective = 0;
     assert(syscall_process_control(LINUX_SYS_REBOOT, 0xfee1deadU, 672274793U, 0x01234567U, 0) == -LINUX_EPERM);
     assert(syscall_process_control(LINUX_SYS_REBOOT, 0, 0, 0, 0) == -LINUX_EPERM);
     current = NULL;

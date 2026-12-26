@@ -5,3 +5,5 @@ config QEMU_WLAN
 	help
 	  Build a virtual FullMAC station for QEMU system tests. It probes only
 	  ivshmem devices whose shared region has the ReliefNT WLAN signature.
+	  This test provider is disabled by default and is not included in
+	  production installer images.

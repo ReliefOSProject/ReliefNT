@@ -1894,7 +1894,13 @@ static void check_generic_netlink(void)
     check_ctrl_error(fd, &query, 28, -LINUX_ENOENT);
     query.header.nlmsg_len = 32; query.attr.nla_type = CTRL_ATTR_FAMILY_NAME; query.attr.nla_len = 12;
     memcpy(query.name, "nl80211", 8);
+#ifdef CONFIG_WLAN
+    assert(send_req(fd, &query, 32) == 32);
+    count = receive(fd, output, sizeof(output));
+    assert(count > 0 && ((struct nlmsghdr *)(void *)output)->nlmsg_type == GENL_ID_CTRL);
+#else
     check_ctrl_error(fd, &query, 32, -LINUX_ENOENT);
+#endif
     query.attr.nla_len = 10; memcpy(query.name, "nlctrl", 6);
     check_ctrl_error(fd, &query, 32, -LINUX_EINVAL);
     query.header.nlmsg_flags |= NLM_F_DUMP;
@@ -1939,7 +1945,9 @@ static void check_generic_netlink(void)
     assert(send_req(fd, &query, 20) == 20);
     assert(send_req(fd, &query, 20) == -LINUX_ENOBUFS);
     count = receive_dump(fd, output, sizeof(output));
-    check_ctrl_reply(output, (unsigned)count, 901, true);
+    unsigned controller_size = ((struct nlmsghdr *)(void *)output)->nlmsg_len;
+    assert(count >= (int)controller_size);
+    check_ctrl_reply(output, controller_size, 901, true);
     assert(receive(fd, output, sizeof(output)) == -LINUX_EAGAIN);
     assert(send_req(fd, &query, 20) == 20);
     assert(receive_dump(fd, output, sizeof(output)) > 0);
@@ -2284,6 +2292,10 @@ static void check_link_addrgen(void)
     puts("PASS nested IPv6 link policy: networkd wire format, dump, socket scope, errors and authority");
 }
 
+#ifdef CONFIG_WLAN
+#include "nl80211_control_fixture.h"
+#endif
+
 int main(void)
 {
     check_generic_netlink();
@@ -2297,6 +2309,14 @@ int main(void)
     check_netlink_reuseaddr();
     check_uevent_userspace_delivery();
     assert(!net_interface_register(2));
+#ifdef CONFIG_WLAN
+    check_wireless_scan_dump();
+    check_wireless_connection();
+    check_wireless_bitrates();
+    check_wireless_security();
+    check_wireless_external_auth();
+    check_wireless_key_lifetime();
+#endif
     check_networkd_address();
     check_networkd_nexthop();
     check_network_service_groups();

@@ -379,7 +379,7 @@ class USBXHCI(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="reliefnt-xhci-recovery-") as directory:
             binary = Path(directory) / "recovery"
             sources = ["tools/tests/usb_xhci_recovery_test.c", "drivers/usb/xhci/transfer.c",
-                       "drivers/usb/xhci/hub_tt.c",
+                       "drivers/usb/xhci/hub_tt.c", "drivers/usb/xhci/devices.c",
                        "drivers/usb/xhci/trb.c", "drivers/usb/xhci/ring.c",
                        "drivers/usb/xhci/context.c", "drivers/usb/xhci/completion.c"]
             command = [os.environ.get("CC", "clang"), "-std=gnu11", "-O1", "-g",

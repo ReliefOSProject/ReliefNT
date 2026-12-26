@@ -6,6 +6,7 @@
 #define RELIEFNT_POWER_H
 
 #include <reliefnt/types.h>
+#include <reliefnt/permissions.h>
 
 #define ACPI_PM_TIMER_HZ 3579545u
 
@@ -57,5 +58,36 @@ const void *power_acpi_table(uint32_t index, char signature[4], uint32_t *instan
 bool power_acpi_pm_timer_read(uint32_t *count, uint32_t *mask);
 void power_reboot(void) __attribute__((noreturn));
 void power_shutdown(void) __attribute__((noreturn));
+
+/*
+ * System sleep is exposed through the Linux /sys/power/state contract.  The
+ * current platform implementation is ACPI suspend-to-idle, which keeps the
+ * kernel and device state in RAM and returns on a configured wake interrupt.
+ * Deep S3 and hibernation are deliberately reported as unavailable until the
+ * architecture has a complete CPU and device resume image.
+ */
+void power_sleep_init(void);
+/* Publish whether the ACPI namespace worker can service sleep requests. */
+void power_sleep_set_available(bool available);
+/* Called by the ACPI service thread after namespace initialization. */
+int power_sleep_service(void);
+#ifdef CONFIG_ACPI_LAPTOP_POWER
+bool power_user_tasks_frozen(void);
+#else
+static inline bool power_user_tasks_frozen(void) { return false; }
+#endif
+void power_notify_wake(void);
+int power_sleep_state_read(char *buffer, uint32_t capacity, uint32_t *written);
+int power_sleep_state_write(const void *buffer, uint32_t length, uint32_t *written);
+int power_mem_sleep_read(char *buffer, uint32_t capacity, uint32_t *written);
+int power_mem_sleep_write(const void *buffer, uint32_t length, uint32_t *written);
+int power_disk_state_read(char *buffer, uint32_t capacity, uint32_t *written);
+int power_disk_state_write(const void *buffer, uint32_t length, uint32_t *written);
+bool power_sysfs_key(const char *path);
+int power_sysfs_read(const char *path, uint64_t offset, void *buffer, uint32_t capacity,
+                     uint32_t *written);
+int power_sysfs_write(const char *path, uint64_t offset, const void *buffer, uint32_t length,
+                      uint32_t *written);
+int power_sysfs_permissions(const char *path, struct reliefos_permissions *value);
 
 #endif

@@ -7,6 +7,7 @@
 #include <reliefnt/driver_manager_phase.h>
 #include <reliefnt/proc_stats.h>
 #include <reliefnt/deferred.h>
+#include <reliefnt/net_wlan.h>
 
 extern void netdev_rx_notify(uint32_t) __attribute__((weak));
 extern uint32_t netdev_rx_take(uint32_t) __attribute__((weak));
@@ -38,6 +39,154 @@ static int poll(void *arg, void *frame, uint32_t capacity, uint32_t *length)
 static void info(void *arg, struct e1000_info *out)
 { *out = (struct e1000_info){.present = 1, .active = 1}; memcpy(out->mac, mac(arg), 6); }
 static const struct reliefnt_netdev_ops ops = {1, sizeof(ops), ready, mac, send, poll, info};
+
+#ifdef CONFIG_WLAN
+static struct nic *wireless_context;
+static unsigned wireless_enabled, wireless_polled, wireless_key_calls, wireless_auth_calls;
+
+/** @brief Check key dispatch outside the registry lock while its owner stays pinned.
+ * @param context Retained wireless NIC. @param request Borrowed key operation.
+ * @return A provider error unchanged through the service boundary.
+ */
+static int wireless_key(void *context, const struct net_wlan_key_request *request)
+{
+    assert(context == wireless_context && !manager_service_lock.state);
+    assert(request && request->token == 17 && request->association == 9);
+    driver_manager_service_close(0);
+    assert(!netdev_wlan_present(0xffffffffu));
+    driver_manager_service_reopen(0);
+    ++wireless_key_calls;
+    return -28;
+}
+
+/** @brief Check external-auth dispatch outside the registry lock with its owner pinned.
+ * @param context Retained wireless NIC. @param request Borrowed authentication operation.
+ * @return A provider error unchanged through the service boundary.
+ */
+static int wireless_auth(void *context, const struct net_wlan_auth_request *request)
+{
+    assert(context == wireless_context && !manager_service_lock.state);
+    assert(request && request->token == 19 && request->frequency == 2412);
+    driver_manager_service_close(0);
+    assert(!netdev_wlan_present(0xffffffffu));
+    driver_manager_service_reopen(0);
+    ++wireless_auth_calls;
+    return -11;
+}
+
+/** @brief Check retained context and reentrant registry access in an enable callback.
+ * @param context Pinned wireless NIC.
+ */
+static void wireless_enable(void *context)
+{
+    assert(context == wireless_context && !manager_service_lock.state);
+    driver_manager_service_close(0);
+    driver_manager_service_reopen(0);
+    ++wireless_enabled;
+}
+
+/** @brief Accept a copied control token in the service dispatch fixture.
+ * @param context Pinned wireless NIC. @param request Borrowed control request.
+ * @return Zero on the expected request.
+ */
+static int wireless_submit(void *context, const struct net_wlan_request *request)
+{ assert(context == wireless_context && request->token == 9); return 0; }
+
+/** @brief Return one copied BSS control event through legacy dispatch.
+ * @param context Pinned NIC. @param out Required event output. @return One event.
+ */
+static int wireless_poll(void *context, struct net_wlan_event *out)
+{
+    assert(context == wireless_context && !manager_service_lock.state);
+    *out = (struct net_wlan_event){.token = 9, .type = NET_WLAN_SCAN_BSS};
+    ++wireless_polled;
+    return 1;
+}
+
+/** @brief Return an event with complete atomic information elements.
+ * @param context Pinned NIC. @param out Event output. @param ies IE output.
+ * @return One event.
+ */
+static int wireless_poll_info(void *context, struct net_wlan_event *out, struct net_wlan_ies *ies)
+{
+    *ies = (struct net_wlan_ies){.length = 3, .bytes = {0, 1, 'A'}};
+    return wireless_poll(context, out);
+}
+
+/** @brief Supply one immutable channel in the service fixture.
+ * @param context Pinned NIC. @param out Capability output. @return Zero.
+ */
+static int wireless_capabilities(void *context, struct net_wlan_capabilities *out)
+{
+    assert(context == wireless_context);
+    *out = (struct net_wlan_capabilities){
+        .count = 1, .channels = {{2412, 0}},
+        .bitrates = {{10, 20, 55, 110, 60, 90, 120, 180, 240, 360, 480, 540}},
+    };
+    return 0;
+}
+
+/** @brief Check optional WLAN callbacks, owner publication and legacy IE fallback. */
+static void check_wireless_services(void)
+{
+    struct nic nic = {{2, 0, 0, 0, 0, 4}, 0, 0xd4, 0};
+    wireless_context = &nic;
+    const struct reliefnt_wlan_ops full = {
+        .submit = wireless_submit, .poll = wireless_poll, .capabilities = wireless_capabilities,
+        .poll_info = wireless_poll_info, .enable = wireless_enable, .key = wireless_key,
+        .auth = wireless_auth,
+    };
+    const struct reliefnt_wlan_ops legacy = {
+        .submit = wireless_submit, .poll = wireless_poll, .capabilities = wireless_capabilities,
+    };
+    uint32_t first, second;
+    loading_slot = 0;
+    assert(!driver_register_wlan_netdev(&ops, &full, &nic, &first));
+    assert(!driver_register_wlan_netdev(&ops, &legacy, &nic, &second));
+    struct net_wlan_event event;
+    struct net_wlan_ies ies = {.length = 42};
+    const struct net_wlan_key_request key = {.token = 17, .association = 9};
+    const struct net_wlan_auth_request auth = {.token = 19, .frequency = 2412};
+    netdev_wlan_enable(first);
+    assert(!wireless_enabled && !netdev_wlan_present(first));
+    assert(netdev_wlan_key(first, &key) == -19 && !wireless_key_calls);
+    assert(netdev_wlan_auth(first, &auth) == -19 && !wireless_auth_calls);
+    assert(netdev_wlan_poll_info(first, &event, &ies) == -19 && !ies.length);
+    driver_manager_service_enable(0);
+    driver_netdev_publish_owner(0);
+    loading_slot = -1;
+    assert(netdev_wlan_present(first) && netdev_wlan_present(second));
+    assert(netdev_wlan_key(first, &key) == -28 && wireless_key_calls == 1);
+    assert(netdev_wlan_key(second, &key) == -95 && wireless_key_calls == 1);
+    assert(netdev_wlan_auth(first, &auth) == -11 && wireless_auth_calls == 1);
+    assert(netdev_wlan_auth(second, &auth) == -95 && wireless_auth_calls == 1);
+    netdev_wlan_enable(first);
+    netdev_wlan_enable(second);
+    assert(wireless_enabled == 1);
+    const struct net_wlan_request request = {.token = 9};
+    assert(!netdev_wlan_submit(first, &request));
+    struct net_wlan_capabilities capabilities;
+    assert(!netdev_wlan_capabilities(first, &capabilities) && capabilities.count == 1);
+    assert(netdev_wlan_poll_info(first, NULL, &ies) == -22);
+    assert(netdev_wlan_poll_info(first, &event, NULL) == -22 && !wireless_polled);
+    assert(netdev_wlan_poll_info(first, &event, &ies) == 1 && event.token == 9);
+    assert(ies.length == 3 && !memcmp(ies.bytes, "\0\1A", 3));
+    ies.length = 42;
+    assert(netdev_wlan_poll_info(second, &event, &ies) == 1 && !ies.length && wireless_polled == 2);
+    driver_manager_service_close(0);
+    netdev_wlan_enable(first);
+    assert(wireless_enabled == 1 && !netdev_wlan_present(first));
+    assert(netdev_wlan_key(first, &key) == -19 && wireless_key_calls == 1);
+    assert(netdev_wlan_auth(first, &auth) == -19 && wireless_auth_calls == 1);
+    driver_manager_service_drain(0);
+    driver_netdev_remove_owner(0);
+    netdev_wlan_enable(first);
+    assert(wireless_enabled == 1 && !netdev_next(0));
+    assert(netdev_wlan_key(first, &key) == -19 && wireless_key_calls == 1);
+    assert(netdev_wlan_auth(first, &auth) == -19 && wireless_auth_calls == 1);
+    puts("PASS WLAN service owner pins, optional enable, complete IE dispatch and legacy fallback");
+}
+#endif
 
 int main(void)
 {
@@ -106,6 +255,9 @@ int main(void)
     driver_manager_service_close(1); driver_manager_service_drain(1);
     driver_netdev_remove_owner(1);
     assert(!netdev_next(0));
+#ifdef CONFIG_WLAN
+    check_wireless_services();
+#endif
     puts("PASS netdev owner isolation, context dispatch, publication and stable ifindex");
     return 0;
 }

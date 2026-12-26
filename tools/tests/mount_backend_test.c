@@ -641,6 +641,15 @@ static void kernel_read_objects(const struct vfs_path *file,bool visible)
     kernel_read_native=file->mount->ops;struct vfs_backend_ops capture=*kernel_read_native;
     capture.file_open=kernel_capture_open;capture.file_read=kernel_capture_read;capture.file_close=kernel_capture_close;
     capture.getattr=kernel_capture_stat;file->mount->ops=&capture;
+    kernel_read_calls=0;
+    assert(vfs_kernel_read_file_bounded(ns,name,3,&data,&length)==-EFBIG && !data && !length);
+    assert(!kernel_read_calls && kernel_read_opens==kernel_read_closes);
+    assert(!vfs_kernel_read_file_bounded(ns,name,4,&data,&length) && length==4 && !memcmp(data,"data",4));
+    vfs_kernel_file_free(data,length);
+    kernel_read_size_override=1;kernel_read_calls=0;
+    assert(vfs_kernel_read_file_bounded(ns,name,4096,&data,&length)==-EFBIG && !data && !length);
+    assert(!kernel_read_calls && kernel_read_opens==kernel_read_closes);
+    kernel_read_size_override=0;
     unsigned passed=0;
     for(int budget=0;budget<18;++budget) {
         uint64_t refs=file->mount->references;unsigned opens=kernel_read_opens,closes=kernel_read_closes;

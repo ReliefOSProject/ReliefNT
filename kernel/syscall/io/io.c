@@ -298,6 +298,12 @@ int64_t syscall_io_read_iter(uint64_t a0, uint64_t a1, uint64_t a2, enum pty_rea
     if (file && file->kind == TASK_FILE_KIND_SIGNALFD) return task_signalfd_read(task, file, a1, a2);
     if (file && file->kind == TASK_FILE_KIND_INOTIFY)
         return task_inotify_read ? task_inotify_read(task, file, a1, a2) : -RELIEFOS_ENOSYS;
+    if (file && (file->node.flags & STORAGE_NODE_FLAG_PROC_KMSG)) {
+        if (!file_can_read(file)) return -LINUX_EBADF;
+        if (!scalar_address_valid(a1, a2)) return -LINUX_EFAULT;
+        size_t count = a2 > RELIEFOS_FS_IO_SLICE_BYTES ? RELIEFOS_FS_IO_SLICE_BYTES : (size_t)a2;
+        return printk_stream_read_user(task, a1, count, (file->flags & LINUX_O_NONBLOCK) != 0);
+    }
 #ifdef CONFIG_SWAP
     if(file && (file->flags & TASK_FILE_FLAG_SOCKET_UNIX)) {
         if(!scalar_address_valid(a1,a2))return -RELIEFOS_EFAULT;
