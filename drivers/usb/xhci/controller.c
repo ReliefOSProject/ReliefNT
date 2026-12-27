@@ -87,6 +87,14 @@ static int firmware_write8(void *context,uint32_t offset,uint8_t value)
 static int stop_unregister(void *context)
 {
     struct xhci_controller *controller=context;
+#ifdef CONFIG_USB_RTL8153
+    /* Network sends can request service through this handle. Close callback
+     * admission and drain every Ethernet interface before freeing the handle. */
+    for (struct xhci_device *device=controller->devices; device; device=device->next) {
+        int error=xhci_ethernet_detach(device);
+        if (error) return error;
+    }
+#endif
     int rc=usb_host_unregister(controller->host);
     if (!rc)controller->host=NULL;
     return rc;

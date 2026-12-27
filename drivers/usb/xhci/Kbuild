@@ -4,4 +4,6 @@ xhci-y := controller.o startup.o clock.o mmio.o ring.o context.o firmware.o life
 	completion.o trb.o transfer.o events.o devices.o ports.o classes.o \
 	topology.o hub_descriptor.o hub.o hub_ports.o hub_tt.o interrupt.o
 
+xhci-$(CONFIG_USB_RTL8153) += ethernet.o
+
 include $(srctree)/scripts/Makefile.module

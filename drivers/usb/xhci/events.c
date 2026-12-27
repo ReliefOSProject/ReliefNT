@@ -35,6 +35,9 @@ void xhci_events(struct xhci_controller *controller)
                     endpoint->completion.done) {
                     if(endpoint->hid)xhci_hid_event(device,dci);
                     else if(endpoint->hub_status)xhci_hub_event(device,dci);
+#ifdef CONFIG_USB_RTL8153
+                    else if(endpoint->ethernet)usb_host_request_service(controller->host);
+#endif
                 }
                 break;
             }

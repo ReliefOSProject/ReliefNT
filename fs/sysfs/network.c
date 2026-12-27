@@ -44,7 +44,7 @@ static bool network_parent_emitted(struct net_namespace *ns,const struct net_int
     for(uint32_t index=net_interface_next(ns,NET_IF_LOOPBACK);index && index<iface->index;
         index=net_interface_next(ns,index)) {
         const struct net_interface *earlier=net_interface_get(ns,index);
-        if(earlier && earlier->device.present && earlier->device.bus==iface->device.bus &&
+        if(earlier && net_interface_has_pci_parent(earlier) && earlier->device.bus==iface->device.bus &&
            earlier->device.slot==iface->device.slot && earlier->device.function==iface->device.function)
             return true;
     }
@@ -68,7 +68,8 @@ int sysfs_network_walk(struct net_namespace *ns,sys_visit visit,void *context)
         char base[RELIEFOS_FS_PATH_LEN],alias[RELIEFOS_FS_PATH_LEN];
         struct text_stream text={.buffer=base,.capacity=sizeof(base)-1};
         text_string(&text,"/sys");text_string(&text,devpath);base[text.written]=0;
-        if(iface->device.present && !network_parent_emitted(ns,iface)) {
+        bool pci_parent=net_interface_has_pci_parent(iface);
+        if(pci_parent && !network_parent_emitted(ns,iface)) {
             char parent[RELIEFOS_FS_PATH_LEN];
             size_t length=__builtin_strlen(base)-__builtin_strlen(name)-1;
             __builtin_memcpy(parent,base,length);parent[length]=0;
@@ -86,7 +87,7 @@ int sysfs_network_walk(struct net_namespace *ns,sys_visit visit,void *context)
         text_string(&text,"class/net");subsystem[text.written]=0;
         if((rc=network_emit(visit,context,base,"",A_DIR,0,NULL)) ||
            (rc=network_emit(visit,context,base,"/subsystem",A_LINK,0,subsystem)))return rc;
-        if(iface->device.present &&
+        if(pci_parent &&
            (rc=network_emit(visit,context,base,"/device",A_LINK,0,"../..")))return rc;
 
         bool loopback=index==NET_IF_LOOPBACK;

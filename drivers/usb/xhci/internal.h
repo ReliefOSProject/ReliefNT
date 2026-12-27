@@ -75,6 +75,9 @@ struct xhci_dma {
 };
 struct xhci_controller;
 struct xhci_device;
+#ifdef CONFIG_USB_RTL8153
+struct xhci_ethernet;
+#endif
 struct xhci_hub {
     struct xhci_port_state state[XHCI_HUB_MAX_PORTS+1u];
     uint32_t pending[XHCI_HUB_BITMAP_WORDS];
@@ -91,6 +94,9 @@ struct xhci_endpoint_state {
     struct usb_hid_state hid_state;
     uint8_t hid_protocol, interface_number;
     bool active, configured, hid, hub_status, needs_recovery;
+#ifdef CONFIG_USB_RTL8153
+    bool ethernet;
+#endif
 };
 struct xhci_device {
     struct usb_device usb;
@@ -102,6 +108,9 @@ struct xhci_device {
     struct xhci_endpoint_state endpoints[XHCI_ENDPOINTS];
     struct usb_storage *storage[USB_MAX_INTERFACES];
     struct usb_printer *printers[USB_MAX_INTERFACES];
+#ifdef CONFIG_USB_RTL8153
+    struct xhci_ethernet *ethernet;
+#endif
     uint32_t route;
     uint8_t slot_id, speed_id, storage_count, printer_count, parent_port, depth, tt_slot, tt_port;
     bool disabled;
@@ -114,6 +123,9 @@ struct xhci_controller {
     uint32_t mapping_bytes, operational, runtime, doorbells;
     uint8_t ports, slots, stride, event_cycle;
     uint32_t event_index, busy, port_work[8], collect_ticks;
+#ifdef CONFIG_USB_RTL8153
+    uint64_t ethernet_poll_tick;
+#endif
     struct xhci_protocol protocol[XHCI_MAX_PORTS];
     struct xhci_port_state port_state[XHCI_MAX_PORTS];
     struct xhci_dma dcbaa, commands, events, erst, bounce, scratch_array, scratch_pages;
@@ -223,5 +235,11 @@ void xhci_devices_release(struct xhci_controller *controller);
 void xhci_hid_event(struct xhci_device *device, unsigned dci);
 int xhci_hid_arm(struct xhci_device *device, unsigned dci);
 int xhci_endpoint_recover(struct xhci_device *device, unsigned dci, bool halted);
+#ifdef CONFIG_USB_RTL8153
+int xhci_ethernet_attach(struct xhci_device *device, const struct usb_config_interface *interface);
+int xhci_ethernet_detach(struct xhci_device *device);
+void xhci_ethernet_release(struct xhci_device *device);
+void xhci_ethernet_service(struct xhci_device *device, uint64_t now);
+#endif
 extern const struct usb_device_operations xhci_device_operations;
 #endif

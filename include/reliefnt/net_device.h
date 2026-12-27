@@ -28,6 +28,13 @@ struct reliefnt_netdev_ops {
 int driver_register_netdev(const struct reliefnt_netdev_ops *ops, void *context,
                            uint32_t *out_ifindex);
 
+/* Hotplug devices use permanently linked callbacks. Their bus owns context
+ * until detach succeeds. Calls run in task context outside network execution. */
+int netdev_hotplug_attach(const struct reliefnt_netdev_ops *ops, void *context,
+                          uint32_t *out_ifindex);
+int netdev_hotplug_detach(uint32_t ifindex);
+void netdev_hotplug_carrier_changed(uint32_t ifindex);
+
 /** @brief Reserve a software link index using the hardware registry's allocator.
  * @param requested Exact positive index, or zero for an allocated index.
  * @param out_ifindex Selected index. @return Zero, -EBUSY or -EOVERFLOW.

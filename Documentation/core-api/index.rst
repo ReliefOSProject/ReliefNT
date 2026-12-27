@@ -24,6 +24,7 @@
    i225
    realtek
    rtl8139
+   rtl8153
    vmxnet3
    ext3
    usb

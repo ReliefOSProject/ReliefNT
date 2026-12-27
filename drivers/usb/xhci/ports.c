@@ -152,6 +152,14 @@ void xhci_poll(void *context)
     xhci_events(controller);
     if(__atomic_load_n(&controller->stop.failed,__ATOMIC_ACQUIRE)){failure_poll(controller);return;}
     xhci_hubs_poll(controller);
+#ifdef CONFIG_USB_RTL8153
+    if(now-controller->ethernet_poll_tick>=RELIEFNT_TICK_HZ/4u) {
+        controller->ethernet_poll_tick=now;
+        for(struct xhci_device *device=controller->devices;device;device=device->next) {
+            if(device->ethernet && !device->usb.disconnected) {work=true;break;}
+        }
+    }
+#endif
     for(unsigned i=0;i<8;++i)if(__atomic_load_n(&controller->port_work[i],__ATOMIC_ACQUIRE))work=true;
     /* A revoked disk can outlive its port event through an open FD/mount.
      * Retry in task context at a bounded polling cadence until users drain. */
@@ -231,6 +239,9 @@ void xhci_service(void *context)
     xhci_hubs_service(controller);
     for(struct xhci_device *device=controller->devices;device && !controller->stop.failed;device=device->next) {
         if(device->usb.disconnected)continue;
+#ifdef CONFIG_USB_RTL8153
+        xhci_ethernet_service(device,time_ticks());
+#endif
         for(unsigned dci=2;dci<XHCI_ENDPOINTS && !controller->stop.failed &&
             !__atomic_load_n(&device->usb.disconnected,__ATOMIC_ACQUIRE);++dci) {
             struct xhci_endpoint_state *endpoint=&device->endpoints[dci];

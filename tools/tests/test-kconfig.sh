@@ -50,7 +50,7 @@ from pathlib import Path
 import sys
 config = Path(sys.argv[1]).read_text().splitlines()
 for driver in ('WLAN', 'IWL9000', 'E1000', 'E1000E', 'I225_V', 'R8169',
-               'RTL8139', 'VMXNET3'):
+               'RTL8139', 'VMXNET3', 'USB_RTL8153'):
     assert f'CONFIG_{driver}=y' in config, driver + ' must be built in by default'
 assert '# CONFIG_QEMU_WLAN is not set' in config, 'QEMU Wi-Fi must remain opt-in'
 PY

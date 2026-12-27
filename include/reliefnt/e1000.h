@@ -7,6 +7,11 @@
 
 #include <reliefnt/types.h>
 
+enum reliefnt_netdev_bus {
+    RELIEFNT_NETDEV_BUS_PCI = 0,
+    RELIEFNT_NETDEV_BUS_USB,
+};
+
 struct e1000_info {
     uint32_t present;
     uint32_t active;
@@ -15,7 +20,7 @@ struct e1000_info {
     uint8_t bus;
     uint8_t slot;
     uint8_t function;
-    uint8_t reserved;
+    uint8_t bus_type;
     uint8_t mac[6];
 };
 

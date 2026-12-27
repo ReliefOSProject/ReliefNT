@@ -18,6 +18,7 @@ Protocol Speed ID 选择速度，不能由控制器存在推断设备速度。``
 对应支持的 5 Gbit/s SuperSpeed；``speed=SUPER_PLUS`` 对应受支持的 USB 3.1
 和 3.2 SuperSpeedPlus 协议速率。两者使用相同的 512 字节 EP0 和已支持的
 SuperSpeed companion、bulk 和 interrupt 端点规则。
+``CONFIG_USB_RTL8153`` 还为 xHCI 启用 :doc:`rtl8153` USB 有线网络。
 
 显式 PSI 要求已支持的 USB 协议版本、对称全双工链路及有效 LP/速率组合：
 USB 3.1 的 LP=1 接受 10 Gbit/s，USB 3.2 的 LP=1 接受 10/20 Gbit/s；其他
