@@ -54,7 +54,7 @@ int main(void)
     char long_name[240]; memset(long_name,'q',220); long_name[0]='s'; long_name[1]=' ';
     long_name[2]='\t'; long_name[3]='\n'; long_name[4]='\\'; long_name[220]=0;
     struct vfs_rename *change=NULL;
-    assert(!vfs_rename_prepare(&ns,&directory,&other,long_name,&change));
+    assert(!vfs_rename_prepare(&ns,&directory,&other,long_name,false,&change));
     a_entries[1].parent=3; a_entries[1].name=long_name; vfs_rename_commit(change);
     assert(!swap_area_begin_drain(back[0].area)); swap_get_stats(&stats);
     assert(stats.total==1+(AREAS-1)*3 && stats.free==(AREAS-1)*3 && stats.used==1);

@@ -74,6 +74,12 @@ void sched_proc_snapshot(struct sched_proc_stats *out);
  * @return Zero or ENOENT. Caller holds kernel execution ownership.
  */
 int net_proc_emit(struct text_stream *s, const char *leaf);
+struct net_namespace;
+/** @brief Render a borrowed network scope without changing the current task.
+ * @param s Output slice. @param leaf Proc/net name. @param ns Retained scope.
+ * @return Zero or negative errno. Caller holds execution ownership.
+ */
+int net_proc_emit_ns(struct text_stream *s, const char *leaf, struct net_namespace *ns);
 /** @brief Emit IPv4 UDP rows in the selected network, without pointers.
  * @param ns Borrowed network, NULL for the initial network.
  * @param s Required stream; no references escape or hardware is polled.
