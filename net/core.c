@@ -1,5 +1,6 @@
 #include "internal.h"
 #include <reliefnt/net_ipv6.h>
+#include <reliefnt/netlink.h>
 
 /**
  * Net log config.
