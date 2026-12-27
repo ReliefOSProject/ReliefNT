@@ -1,9 +1,12 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <assert.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <linux/errno.h>
+#include <reliefnt/console.h>
+#include <reliefnt/time.h>
 #include "../../drivers/input/touchpad/internal.h"
 
 #define FINGER_DESCRIPTOR \
@@ -41,6 +44,28 @@ void *kernel_malloc(size_t bytes) { return malloc(bytes); }
 void kernel_free(void *value) { free(value); }
 
 static unsigned transfer_index;
+static unsigned failed_transfer = UINT32_MAX;
+static unsigned warnings;
+static char logs[8192];
+
+uint64_t time_uptime_us(void)
+{
+    static uint64_t now;
+    now += 100;
+    return now;
+}
+
+void console_log(enum console_log_level level, const char *format, ...)
+{
+    size_t used = strlen(logs);
+    va_list args;
+    va_start(args, format);
+    int count = vsnprintf(logs + used, sizeof(logs) - used, format, args);
+    va_end(args);
+    assert(count >= 0 && (size_t)count < sizeof(logs) - used);
+    if (level == CONSOLE_LOG_WARN) ++warnings;
+}
+
 int dw_i2c_transfer(struct dw_i2c *bus, const uint8_t *out, size_t out_size,
                      uint8_t *in, size_t in_size)
 {
@@ -76,11 +101,40 @@ int dw_i2c_transfer(struct dw_i2c *bus, const uint8_t *out, size_t out_size,
     assert(out_size == expected->out_size && in_size == expected->in_size);
     if (out_size) assert(out && memcmp(out, expected->out, out_size) == 0);
     else assert(!out);
+    if (transfer_index - 1 == failed_transfer) return -ETIMEDOUT;
     if (in_size) {
         assert(in);
         memcpy(in, expected->in, in_size);
     }
     return 0;
+}
+
+static void check_setup_diagnostics(const struct hid_i2c *configured)
+{
+    const struct {
+        unsigned transfer;
+        const char *message;
+    } cases[] = {
+        {4, "read=report-descriptor reg=0x0022"},
+        {5, "GET_REPORT feature=contact-max report_id=0x13"},
+        {6, "GET_REPORT feature=button-type report_id=0x13"},
+        {7, "GET_REPORT feature=input-mode report_id=0x21"},
+        {8, "SET_REPORT feature=input-mode report_id=0x21"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        struct hid_i2c hid = *configured;
+        transfer_index = 4;
+        failed_transfer = cases[i].transfer;
+        warnings = 0;
+        logs[0] = 0;
+        assert(hid_i2c_setup(&hid) == -ETIMEDOUT);
+        assert(transfer_index == failed_transfer + 1);
+        assert(warnings == 1);
+        assert(strstr(logs, cases[i].message));
+        assert(strstr(logs, "addr=0x2c"));
+        assert(strstr(logs, "rc=-110 elapsed_us=100"));
+    }
+    failed_transfer = UINT32_MAX;
 }
 
 static void check_frames(const struct hid_touch_layout *layout)
@@ -141,6 +195,13 @@ int main(void)
     assert(hid.layout.x.maximum == 4095 && hid.layout.x.resolution == 37);
     assert(hid.layout.y.maximum == 4095 && hid.layout.y.resolution == 68);
     assert(hid.layout.slots == 4 && hid.layout.buttons == 1 && hid.buttonpad && hid.layout.confidence);
+    assert(warnings == 0);
+    assert(strstr(logs, "read=report-descriptor"));
+    assert(strstr(logs, "GET_REPORT feature=contact-max"));
+    assert(strstr(logs, "GET_REPORT feature=button-type"));
+    assert(strstr(logs, "GET_REPORT feature=input-mode"));
+    assert(strstr(logs, "SET_REPORT feature=input-mode"));
+    check_setup_diagnostics(&hid);
     check_frames(&hid.layout);
     assert(hid_i2c_input_length((const uint8_t[]){2,0}, 2) == -EPROTO);
     assert(!hid_touch_parse(&hid.layout, descriptor, sizeof(descriptor) - 1));

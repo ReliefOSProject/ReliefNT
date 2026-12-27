@@ -455,6 +455,11 @@ static int touchpad_start(uacpi_namespace_node *node, const char **stage)
     if (!set_d0(config.controller) || !set_d0(node)) return -EIO;
     *stage = "LPSS PCI BAR0";
     if (!claim_bar(root)) return -ENXIO;
+    console_debug("[i2c-hid] %s addr=0x%02x speed=%u pci=%02x:%02x.%u route=%s gsi=%u pin=%u active_low=%u descriptor_reg=0x%04x\n",
+                  device->acpi_id, (unsigned)config.address, config.speed,
+                  (unsigned)device->pci.bus, (unsigned)device->pci.slot, (unsigned)device->pci.function,
+                  config.gpio ? "GPIO" : "IOAPIC", config.gsi, (unsigned)config.pin,
+                  (unsigned)config.active_low, (unsigned)reg);
     *stage = "DesignWare I2C setup";
     int rc = dw_i2c_init(&device->bus, device->bar.mmio, device->bar.base,
                          config.address, config.speed);
@@ -475,6 +480,7 @@ static int touchpad_start(uacpi_namespace_node *node, const char **stage)
     rc = reset_device(device);
     if (rc == -ETIMEDOUT && !wait_ticks(2)) rc = reset_device(device);
     if (rc) return rc;
+    console_debug("[i2c-hid] %s HID reset acknowledged\n", device->acpi_id);
     *stage = "HID multitouch reports";
     rc = hid_i2c_setup(&device->hid);
     if (rc) return rc;
