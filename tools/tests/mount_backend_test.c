@@ -224,6 +224,9 @@ const struct framebuffer *framebuffer_get(void) { return NULL; }
 void kernel_spin_init(struct kernel_spinlock *lock) { lock->state = 0; }
 void console_vt_write(uint32_t number, const char *text, size_t count)
 { (void)number; (void)text; (void)count; }
+void console_vt_append(uint32_t number, const char *text, size_t count)
+{ console_vt_write(number, text, count); }
+void console_vt_flush(uint32_t number) { (void)number; }
 /** @brief Return the cgroup scenario's current actor; other cases run as kernel. */
 struct task *sched_current_task(void) { return cgroup_tasks[0]; }
 /** @brief Enumerate the two user threads enrolled in the cgroup scenario. */
