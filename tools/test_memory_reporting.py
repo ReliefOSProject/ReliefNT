@@ -78,7 +78,7 @@ def run_cases(output, cases):
                         "kernel/sched/identity.c", "kernel/sched/pid_namespace.c", "kernel/sched/task.c",
                         "kernel/sched/user_namespace.c", "kernel/init/uts.c", "net/namespace/namespace.c",
                         "net/ipv6/state.c", "kernel/sched/oom.c", "fs/security/access.c",
-                        "fs/proc/memory.c", "mm/reclaim/stats.c", "mm/reclaim/oom.c"]
+                        "fs/proc/memory.c", "mm/reclaim/stats.c", "mm/reclaim/oom.c", "kernel/printk/policy.c"]
         proc_command = [clang, "-std=c11", "-O1", "-g", "-fsanitize=address,undefined",
                         "-fno-sanitize-recover=all", "-ffunction-sections", "-fdata-sections",
                         "-fno-pie", "-no-pie", "-Wl,--gc-sections", "-Iinclude", "-Iinclude/uapi",

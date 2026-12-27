@@ -100,7 +100,7 @@ struct ehci_controller {
     struct pci_device pci;
     volatile uint8_t *mapping, *operational;
     struct ehci_dma *dma;
-    uint64_t dma_phys;
+    uint64_t dma_phys, mapping_bytes;
     struct usb_host *host;
     struct ehci_device *devices;
     struct ehci_hid hid[EHCI_MAX_HID];

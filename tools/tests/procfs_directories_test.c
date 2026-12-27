@@ -187,10 +187,11 @@ void sched_task_cpu_times(const struct task *t, bool process, uint64_t *u, uint6
     *u = t->cpu_ticks;
     *k = 0;
 }
+static uint64_t fixture_cpu_user = 10;
 void sched_cpu_times(uint64_t *u, uint64_t *k, uint64_t *idle, uint32_t n)
 {
     for (uint32_t i = 0; i < n; ++i) {
-        u[i] = 10;
+        u[i] = fixture_cpu_user;
         k[i] = 0;
         idle[i] = 20;
     }
@@ -213,6 +214,17 @@ uint64_t irq_proc_total(void)
 void irq_proc_emit(struct text_stream *s)
 {
     text_string(s, "           CPU0\n 32: 123 timer\n");
+}
+static uint64_t fixture_net_generation;
+int net_proc_emit_ns(struct text_stream *s, const char *leaf, struct net_namespace *ns)
+{
+    (void)leaf;
+    char text[128];
+    snprintf(text, sizeof(text), "fixture network snapshot %llu %llu\n",
+             (unsigned long long)(ns ? ns->nsfs_inode : 0),
+             (unsigned long long)fixture_net_generation);
+    text_string(s, text);
+    return 0;
 }
 int net_proc_emit(struct text_stream *s, const char *leaf)
 {

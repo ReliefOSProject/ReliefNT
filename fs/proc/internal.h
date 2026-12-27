@@ -192,12 +192,13 @@ int proc_extra_readdir_ns(const char *path, uint64_t *offset,
  * @param out Required writable output; owned state or NULL on stateless success.
  * @return Zero or negative errno with no partial ownership on failure.
  * Execution-owned task context; mount roots retain providers across target
- * exit, namespace controls retain credentials, and byte snapshots remain fixed. Partition
+ * exit, namespace controls retain credentials, and process byte snapshots remain fixed. Global statistics refresh when reading
+ * again from offset zero. Partition
  * metadata can perform I/O; no graph lock spans renderer callbacks. */
 int proc_file_open(const char *name,uint32_t flags,void **out);
 int proc_file_open_ns(const char *name,uint32_t flags,void **out,
                       const struct pid_namespace *pid_ns);
-/** @brief Read a captured mount graph or fixed diagnostic snapshot.
+/** @brief Read a captured mount graph, process diagnostic or refreshable global statistic.
  * @param value Required borrowed open capture, independent of later PID reuse.
  * @param offset Byte position in the rendered view.
  * @param buffer Writable validated destination, nullable at zero capacity.

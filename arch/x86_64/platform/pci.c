@@ -534,13 +534,11 @@ static bool pci_size_mem_bar_locked(const struct pci_device *device, uint8_t bar
     return true;
 }
 
-/** @brief Validate a page range against the exact drained function's BAR. */
-bool pci_device_bar_contains(const struct pci_device *device, uint8_t bar,
-                             uint64_t phys, uint64_t bytes)
+/** @brief Size one drained function's memory BAR and retain its exact byte extent. */
+bool pci_device_memory_bar(const struct pci_device *device, uint8_t bar,
+                           uint64_t *address, uint64_t *bytes)
 {
-    if (!device || !bytes || (phys & 4095u) || (bytes & 4095u) ||
-        phys > UINT64_MAX - bytes)
-        return false;
+    if (!device || !address || !bytes) return false;
 
     uint64_t flags, base, size;
     kernel_spin_lock_irqsave(&pci_config_lock, &flags);
@@ -548,6 +546,18 @@ bool pci_device_bar_contains(const struct pci_device *device, uint8_t bar,
     kernel_spin_unlock_irqrestore(&pci_config_lock, flags);
 
     if (!valid) return false;
+    *address = base;
+    *bytes = size;
+    return true;
+}
+
+/** @brief Validate a byte range against the exact drained function's BAR. */
+bool pci_device_bar_contains(const struct pci_device *device, uint8_t bar,
+                             uint64_t phys, uint64_t bytes)
+{
+    if (!bytes || phys > UINT64_MAX - bytes) return false;
+    uint64_t base, size;
+    if (!pci_device_memory_bar(device, bar, &base, &size)) return false;
     uint64_t bar_end = base + size;
     if (phys < base || phys > bar_end || bytes > bar_end - phys) return false;
     return true;
@@ -594,22 +604,29 @@ out:
 }
 
 #define PCI_MMIO_MAX 64U
-struct pci_mmio_mapping { uint64_t phys, bytes, aligned, length; void *ptr; uint32_t refs; bool high; };
+struct pci_mmio_mapping {
+    uint64_t phys, bytes, aligned, length;
+    void *ptr, *base;
+    uint32_t refs;
+    bool high;
+};
 static struct pci_mmio_mapping pci_mappings[PCI_MMIO_MAX];
 static struct kernel_spinlock pci_mapping_lock = KERNEL_SPINLOCK_INIT;
 /** @brief Retain already-admitted MMIO pages UC/RW/NX without touching PCI config.
- * @param phys Page-aligned BAR base of an exclusively controlled PCI function.
- * @param bytes Nonzero requested bytes; covering pages must fit the actual BAR.
+ * @param phys Admitted physical start in an exclusively controlled PCI function.
+ * @param bytes Nonzero requested bytes within the admitted resource.
  * @return Owned mapping lease or NULL. Task context under execution ownership;
  * repeated exact claims share a pointer/reference, high BARs use the inherited
  * device virtual window, and low BARs keep precise direct-map attribute leases.
  */
 static void *pci_map_mmio_lease(uint64_t phys, uint64_t bytes)
 {
-    if ((phys & 4095u) || !bytes || bytes > UINT64_MAX - 4095u) return NULL;
-    uint64_t length = (bytes + 4095u) & ~4095ull;
-    if (phys > UINT64_MAX - length) return NULL;
-    bool high = !paging_kernel_direct_map_range(phys, length);
+    uint64_t aligned = phys & ~4095ull;
+    uint64_t offset = phys - aligned;
+    if (!bytes || bytes > UINT64_MAX - offset - 4095u) return NULL;
+    uint64_t length = (offset + bytes + 4095u) & ~4095ull;
+    if (aligned > UINT64_MAX - length) return NULL;
+    bool high = !paging_kernel_direct_map_range(aligned, length);
     kernel_spin_lock(&pci_mapping_lock);
     struct pci_mmio_mapping *mapping = NULL;
     for (uint32_t i = 0; i < PCI_MMIO_MAX; ++i)
@@ -622,11 +639,12 @@ static void *pci_map_mmio_lease(uint64_t phys, uint64_t bytes)
     }
     if (!mapping->refs) {
         void *pointer;
-        if (high) pointer = paging_ioremap_uc(phys, length);
-        else pointer = paging_acquire_mmio(phys, length) ? paging_kernel_direct_map(phys) : NULL;
+        if (high) pointer = paging_ioremap_uc(aligned, length);
+        else pointer = paging_acquire_mmio(aligned, length) ? paging_kernel_direct_map(aligned) : NULL;
         if (!pointer) { kernel_spin_unlock(&pci_mapping_lock); return NULL; }
         *mapping = (struct pci_mmio_mapping){.phys = phys, .bytes = bytes,
-            .aligned = phys, .length = length, .ptr = pointer, .high = high};
+            .aligned = aligned, .length = length, .base = pointer,
+            .ptr = (uint8_t *)pointer + offset, .high = high};
     } else if (!mapping->high && !paging_acquire_mmio(mapping->aligned, mapping->length)) {
         kernel_spin_unlock(&pci_mapping_lock); return NULL;
     }
@@ -645,9 +663,9 @@ void *pci_map_mmio(uint64_t phys, uint64_t bytes)
     return pci_map_mmio_lease(phys,bytes);
 }
 
-/** @brief Validate and map pages from the selected quiesced function's BAR.
+/** @brief Validate and map bytes from the selected quiesced function's BAR.
  * @param device Exact PCI identity. @param bar Low-dword memory BAR index.
- * @param phys Aligned physical start. @param bytes Whole-page extent.
+ * @param phys Physical start. @param bytes Exact requested byte extent.
  * @return Owned UC/RW/NX mapping or NULL; caller holds execution ownership.
  */
 void *pci_map_device_bar(const struct pci_device *device, uint8_t bar,
@@ -659,14 +677,14 @@ void *pci_map_device_bar(const struct pci_device *device, uint8_t bar,
 
 /** @brief Read firmware's assigned BAR0 identity without writes or sizing probes.
  * Only capability-header reads are admitted before handoff. A normal memory
- * BAR implements at least16 bytes; the containing page is a mapping granule,
- * not evidence that all4096 bytes are implemented. After handoff, the caller
+ * BAR implements at least 16 bytes. The containing page supplies the temporary
+ * mapping granule. After handoff, the caller
  * may use its architected STOP registers, then must size the drained aperture
  * before any larger access or DMA start.
  */
 void *pci_map_firmware_bar0(const struct pci_device *device,uint64_t phys)
 {
-    if (!device || !phys || (phys&4095u) || phys>UINT64_MAX-4096u) return NULL;
+    if (!device || !phys || (phys & 15u)) return NULL;
     uint64_t flags;kernel_spin_lock_irqsave(&pci_config_lock,&flags);
     uint32_t identity=pci_raw_read32(device->bus,device->slot,device->function,0);
     uint32_t header=pci_raw_read32(device->bus,device->slot,device->function,0x0c);
@@ -678,7 +696,7 @@ void *pci_map_firmware_bar0(const struct pci_device *device,uint64_t phys)
         !(low&1u) && (type==0u || type==2u) && high!=UINT32_MAX &&
         (((uint64_t)high<<32)|(low&~15u))==phys;
     kernel_spin_unlock_irqrestore(&pci_config_lock,flags);
-    return valid ? pci_map_mmio_lease(phys,4096) : NULL;
+    return valid ? pci_map_mmio_lease(phys,4096u - (phys & 4095u)) : NULL;
 }
 
 /** @brief Discover and map the assigned PCI xHCI BAR before legacy handoff. */
@@ -897,7 +915,7 @@ void pci_unmap_mmio(void *ptr, uint64_t bytes)
         struct pci_mmio_mapping *mapping = &pci_mappings[i];
         if (!mapping->refs || mapping->ptr != ptr || mapping->bytes != bytes) continue;
         if (!mapping->high) paging_release_mmio(mapping->aligned, mapping->length);
-        else if (mapping->refs == 1 && !paging_iounmap(mapping->ptr, mapping->length)) {
+        else if (mapping->refs == 1 && !paging_iounmap(mapping->base, mapping->length)) {
             kernel_spin_unlock(&pci_mapping_lock); return; /* Retain an inconsistent lease. */
         }
         if (!--mapping->refs) *mapping = (struct pci_mmio_mapping){0};
@@ -914,6 +932,7 @@ EXPORT_SYMBOL(pci_config_write16);
 EXPORT_SYMBOL(pci_config_write32);
 
 EXPORT_SYMBOL(pci_device_bar_contains);
+EXPORT_SYMBOL(pci_device_memory_bar);
 EXPORT_SYMBOL(pci_device_io_bar0);
 
 EXPORT_SYMBOL(pci_map_mmio);

@@ -36,6 +36,19 @@ static void memory_fields(void)
            strstr(output, "Dirty:") && strstr(output, "SwapCached:") &&
            strstr(output, "Shmem: 4 kB\n") && strstr(output, "SwapTotal: 0 kB\n") &&
            strstr(output, "SwapFree: 0 kB\n"));
+    void *view = NULL;
+    uint32_t got = 0, tail = 0;
+    assert(!proc_file_open("/proc/meminfo", 0, &view) && view);
+    assert(!proc_file_read(view, 0, output, 8, &got) && got == 8);
+    fixture_total_kib = 2048;
+    assert(!proc_file_read(view, got, output + got, sizeof(output) - got - 1, &tail));
+    output[got + tail] = 0;
+    assert(strstr(output, "MemTotal: 1024 kB\n"));
+    assert(!proc_file_read(view, 0, output, sizeof(output) - 1, &got));
+    output[got] = 0;
+    assert(strstr(output, "MemTotal: 2048 kB\n"));
+    proc_file_close(view);
+    fixture_total_kib = 1024;
     puts("PASS /proc/meminfo emits RAM, cache, dirty and swap domains");
 }
 

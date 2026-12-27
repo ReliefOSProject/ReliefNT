@@ -1,6 +1,7 @@
 #include "audio_fixture.h"
 #include <sys/mman.h>
 #include <stdlib.h>
+#include <string.h>
 #include <reliefos/driver.h>
 #undef RELIEFNT_KERNEL_DIRECT_MAP_BASE
 #define RELIEFNT_KERNEL_DIRECT_MAP_BASE 0
@@ -548,6 +549,124 @@ static uint32_t pci_mmio_reference_count(void) {
     for(unsigned i=0;i<PCI_MMIO_MAX;i++)refs+=pci_mappings[i].refs;
     return refs;
 }
+/** @brief Keep byte resources distinct while sharing their covering CPU page. */
+static void pci_subpage_bar_resources_and_mapping(void)
+{
+    uint32_t saved_config[64], saved_masks[64];
+    memcpy(saved_config, cfg, sizeof(cfg));
+    memcpy(saved_masks, bar_masks, sizeof(bar_masks));
+    struct pci_device device = {.vendor_id=0x8086, .device_id=0x293a};
+    const uint64_t page = 0xc1000000;
+    const uint64_t physical = page + 0x400;
+    mm_fixture_init(0x30000000,32,0,0);
+    nx_enabled = true;
+    kernel_pd[3][8] = page | 0x83;
+    cfg[0] = 0x293a8086;
+    cfg[1] = 0x80100002;
+    cfg[3] = 0;
+    cfg[4] = physical;
+    cfg[5] = page + 0x800;
+    bar_masks[4] = bar_masks[5] = 0xfffffc00;
+
+    uint64_t base = 0, bytes = 0;
+    assert(pci_device_memory_bar(&device,0,&base,&bytes));
+    assert(base == physical && bytes == 1024);
+    assert(pci_device_bar_contains(&device,0,physical,1024));
+    assert(pci_device_bar_contains(&device,0,physical+1023,1));
+    assert(!pci_device_bar_contains(&device,0,physical-1,1));
+    assert(!pci_device_bar_contains(&device,0,physical,1025));
+    assert(!pci_device_bar_contains(&device,0,physical+1024,1));
+    assert(!pci_device_bar_contains(&device,0,physical,0));
+    assert(!pci_device_bar_contains(&device,0,UINT64_MAX-7,16));
+    assert(cfg[1] == 0x80100002 && cfg[4] == physical);
+    struct pci_device wrong = device;
+    wrong.device_id ^= 1;
+    assert(!pci_device_memory_bar(&wrong,0,&base,&bytes));
+    assert(base == physical && bytes == 1024);
+    assert(!pci_device_memory_bar(&device,0,NULL,&bytes));
+
+    unsigned writes = configuration_writes;
+    void *firmware = pci_map_firmware_bar0(&device,physical);
+    assert((uintptr_t)firmware == physical && configuration_writes == writes);
+    void *mapped = pci_map_device_bar(&device,0,physical,1024);
+    assert(mapped == firmware);
+    uint64_t *leaf = mmio_leaf(page);
+    assert(leaf && (*leaf & RELIEFNT_PAGE_PCD));
+    assert(!(leaf[1] & RELIEFNT_PAGE_PCD));
+    pci_unmap_mmio(firmware,4096); /* Wrong length cannot retire either lease. */
+    assert(pci_mmio_reference_count() == 2);
+    pci_unmap_mmio(firmware,3072);
+    assert(pci_mmio_reference_count() == 1 && (*leaf & RELIEFNT_PAGE_PCD));
+
+    void *neighbor = pci_map_device_bar(&device,1,page+0x800,1024);
+    assert((uintptr_t)neighbor == page+0x800);
+    assert(pci_map_device_bar(&device,0,physical,1024) == mapped);
+    pci_unmap_mmio(mapped,1024);
+    pci_unmap_mmio(mapped,1024);
+    assert(pci_mmio_reference_count() == 1 && (*leaf & RELIEFNT_PAGE_PCD));
+    pci_unmap_mmio(neighbor,1024);
+    assert(!pci_mmio_reference_count() && *leaf == (page|3));
+    assert(!pci_map_device_bar(&device,0,physical,4096));
+
+    cfg[4] = page;
+    bar_masks[4] = 0xfffffc00;
+    mapped = pci_map_device_bar(&device,0,page,1024);
+    assert((uintptr_t)mapped == page);
+    pci_unmap_mmio(mapped,1024);
+    assert(*leaf == (page|3));
+
+    bar_masks[4] = 0xffffc000;
+    mapped = pci_map_device_bar(&device,0,page+4090,16);
+    assert((uintptr_t)mapped == page+4090);
+    assert((*leaf & RELIEFNT_PAGE_PCD) && (leaf[1] & RELIEFNT_PAGE_PCD));
+    assert(!(leaf[2] & RELIEFNT_PAGE_PCD));
+    pci_unmap_mmio(mapped,16);
+    assert(*leaf == (page|3) && leaf[1] == ((page+4096)|3));
+    assert(!pci_mmio_reference_count());
+    memcpy(cfg, saved_config, sizeof(cfg));
+    memcpy(bar_masks, saved_masks, sizeof(bar_masks));
+    puts("pci_1KiB_BAR_offsets_bounds_shared_page_refs_and_cross_page_range PASS");
+}
+
+/** @brief Retire high subpage mappings using their original virtual page base. */
+static void pci_high_subpage_bar_mapping(void)
+{
+    uint32_t low=cfg[4], high=cfg[5], mask_low=bar_masks[4], mask_high=bar_masks[5];
+    struct pci_device device = {.vendor_id=0x8086, .device_id=0x2668};
+    const uint64_t page = 0xc000000000ull;
+    const uint64_t physical = page + 0xc00;
+    cfg[4] = 0xc04;
+    cfg[5] = 0xc0;
+    bar_masks[4] = 0xfffffc04;
+    bar_masks[5] = UINT32_MAX;
+    mm_fixture_init(0x31000000,32,0,0);
+    nx_enabled = true;
+
+    void *mapping = pci_map_device_bar(&device,0,physical,1024);
+    assert(mapping && ((uintptr_t)mapping & 4095u) == 0xc00);
+    uint64_t *leaf = kernel_shared_leaf((uintptr_t)mapping,false);
+    assert(leaf && (*leaf & RELIEFNT_PHYS_ADDR_MASK) == page);
+    assert(*leaf & RELIEFNT_PAGE_PCD);
+    assert(pci_map_device_bar(&device,0,physical,1024) == mapping);
+    pci_unmap_mmio(mapping,1024);
+    assert(*leaf & RELIEFNT_PAGE_PRESENT);
+    pci_unmap_mmio(mapping,1024);
+    assert(!pci_mmio_reference_count() && mm_free_memory_kib() == 32*4);
+    assert(!mapped_heap_objects);
+
+    cfg[4] = 4;
+    bar_masks[4] = 0xffffc004;
+    mapping = pci_map_device_bar(&device,0,page+4090,16);
+    assert(mapping && ((uintptr_t)mapping & 4095u) == 4090);
+    leaf = kernel_shared_leaf((uintptr_t)mapping,false);
+    assert(leaf && (*leaf & RELIEFNT_PHYS_ADDR_MASK) == page);
+    assert((leaf[1] & RELIEFNT_PHYS_ADDR_MASK) == page+4096);
+    pci_unmap_mmio(mapping,16);
+    assert(!pci_mmio_reference_count() && mm_free_memory_kib() == 32*4);
+    assert(!mapped_heap_objects);
+    cfg[4]=low; cfg[5]=high; bar_masks[4]=mask_low; bar_masks[5]=mask_high;
+    puts("pci_high_1KiB_BAR_offset_and_cross_page_exact_unmap PASS");
+}
 static uint32_t owner_resource_count(uint32_t owner) {
     uint32_t count=0;
     for(unsigned i=0;i<DRIVER_RESOURCE_MAX;i++)
@@ -721,6 +840,7 @@ int main(void) {
     pci_unmap_mmio(mmio,8192); for(unsigned i=0;i<PCI_MMIO_MAX;i++)assert(!pci_mappings[i].refs);
     puts("pci_bar_range_and_mapping_ledger PASS");
     pci_bar2_identity_size_and_restore();
+    pci_subpage_bar_resources_and_mapping();
     puts("module_v1_prefix_is_unchanged PASS");
     dma_mask_is_enforced(); puts("dma_mask_is_enforced PASS");
     struct reliefos_driver_pci_device d={0}; uint32_t h; unsigned count=0;
@@ -733,5 +853,6 @@ int main(void) {
     assert(!(cfg[0x40/4]&(1u<<16))); pci_irq_dispatch(cfg[0x4c/4]&0xff); assert(count==1);
     puts("msi_64_address_and_disable PASS");msi_disable_synchronizes_inflight();module_resource_failure_rolls_back();
     automatic_mmio_cleanup_releases_provider();retired_msi_cannot_reach_new_owner();
-    mmio_permanent_claims_are_idempotent();pci_high_mmio_preserves_physical_ownership();return 0;
+    mmio_permanent_claims_are_idempotent();pci_high_mmio_preserves_physical_ownership();
+    pci_high_subpage_bar_mapping();return 0;
 }

@@ -88,6 +88,9 @@ void kernel_spin_lock(struct kernel_spinlock *lock) {assert(!lock->state);lock->
 void kernel_spin_unlock(struct kernel_spinlock *lock) {assert(lock->state);lock->state=0;}
 static unsigned live_pages(void) {unsigned count=0;for(unsigned i=0;i<128;++i)count+=pages[i].used;return count;}
 
+/** @brief Report the fixture's remaining page budget in KiB. */
+uint64_t mm_free_memory_kib(void) { return (128u - live_pages()) * 4u; }
+
 /** @brief Exercise sparse device mappings, sharing, aliases and rollback.
  * @return Zero after all fixture assertions succeed.
  */

@@ -21,6 +21,10 @@ struct smp_cpu_info {
 void smp_init(void);
 uint32_t smp_cpu_count(void);
 uint32_t smp_current_cpu(void);
+/** @brief Check whether the boot CPU advertises RDTSCP or RDPID.
+ * @return True when CPU setup can write IA32_TSC_AUX, false for APIC-only lookup.
+ */
+bool smp_cpu_has_tsc_aux(void);
 bool smp_is_ready(void);
 void smp_start_aps(void);
 void smp_mark_bsp_user_entry(void);

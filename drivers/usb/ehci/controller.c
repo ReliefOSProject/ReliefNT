@@ -84,7 +84,7 @@ static void controller_release(void *context)
     ehci_devices_release(controller);
     if (controller->dma_phys)
         mm_free_pages(controller->dma_phys,(sizeof(struct ehci_dma) + 4095u) / 4096u);
-    pci_unmap_mmio((void *)controller->mapping,4096);
+    pci_unmap_mmio((void *)controller->mapping,controller->mapping_bytes);
     struct ehci_controller **at = &controllers;
     while (*at && *at != controller) at = &(*at)->next;
     if (*at) *at = controller->next;
@@ -101,29 +101,44 @@ static int probe(const struct pci_device *pci)
     uint64_t physical = bar & ~15u;
     if ((bar & 6u) == 4u)
         physical |= (uint64_t)pci_config_read32(pci->bus,pci->slot,pci->function,0x14) << 32;
-    if (!physical || (physical & 4095u)) return -EOPNOTSUPP;
+    if (!physical) return -EOPNOTSUPP;
     uint16_t command = pci_config_read16(pci->bus,pci->slot,pci->function,4);
     pci_config_write16(pci->bus,pci->slot,pci->function,4,command | 2u);
     /* Read only the architected capability header from firmware's assigned
      * BAR. Sizing a live BAR would disable decode and overwrite it while BIOS
      * SMI code may still own the host. Defer sizing until handoff and HALT. */
     volatile uint8_t *mapping = pci_map_firmware_bar0(pci,physical); if (!mapping) return -ENOMEM;
+    uint64_t mapping_bytes = 4096u - (physical & 4095u);
     unsigned cap_length = mapping[0];
     uint32_t hcs = *(volatile uint32_t *)(mapping + 4);
     uint32_t hcc = *(volatile uint32_t *)(mapping + 8);
     uint16_t version = *(volatile uint16_t *)(mapping + 2);
-    int rc = cap_length < 0x10 || cap_length > 0x80 || version < 0x100 || !(hcs & 15u) ? -EINVAL : 0;
+    unsigned register_bytes = cap_length + EHCI_PORTSC + (hcs & 15u) * 4u;
+    int rc = cap_length < 0x10 || cap_length > 0x80 || (cap_length & 3u) ||
+        version < 0x100 || !(hcs & 15u) || register_bytes > mapping_bytes ? -EINVAL : 0;
     if (!rc) rc = take_ownership(pci,hcc);
-    if (rc) { pci_unmap_mmio((void *)mapping,4096); return rc; }
+    if (rc) { pci_unmap_mmio((void *)mapping,mapping_bytes); return rc; }
     struct ehci_controller *controller = kernel_malloc(sizeof(*controller));
-    if (!controller) { pci_unmap_mmio((void *)mapping,4096); return -ENOMEM; }
+    if (!controller) { pci_unmap_mmio((void *)mapping,mapping_bytes); return -ENOMEM; }
     *controller = (struct ehci_controller){.pci=*pci,.mapping=mapping,.operational=mapping+cap_length,
-        .port_count=hcs&15u,.per_port_power=(hcs&(1u<<4))!=0,.next=controllers,.busy=1};
+        .mapping_bytes=mapping_bytes,.port_count=hcs&15u,
+        .per_port_power=(hcs&(1u<<4))!=0,.next=controllers,.busy=1};
     rc = module_add_resource(THIS_MODULE,controller_stop,controller_release,controller);
-    if (rc) { pci_unmap_mmio((void *)mapping,4096);kernel_free(controller);return rc; }
+    if (rc) { pci_unmap_mmio((void *)mapping,mapping_bytes);kernel_free(controller);return rc; }
     controllers = controller;
     rc = controller_stop(controller); if (rc) return rc;
-    if (!pci_device_bar_contains(pci,0,physical,4096)) return -EOPNOTSUPP;
+    uint64_t resource_base, resource_bytes;
+    if (!pci_device_memory_bar(pci,0,&resource_base,&resource_bytes) ||
+        resource_base != physical || resource_bytes < register_bytes) return -EOPNOTSUPP;
+    mapping = pci_map_device_bar(pci,0,resource_base,resource_bytes);
+    if (!mapping) return -ENOMEM;
+    pci_unmap_mmio((void *)controller->mapping,controller->mapping_bytes);
+    controller->mapping = mapping;
+    controller->operational = mapping + cap_length;
+    controller->mapping_bytes = resource_bytes;
+    console_info("[usb] EHCI pci=%u:%u.%u BAR0 base=0x%llx bytes=%llu\n",
+        pci->bus,pci->slot,pci->function,(unsigned long long)resource_base,
+        (unsigned long long)resource_bytes);
     ehci_write(controller,EHCI_CMD,EHCI_RESET);
     rc = ehci_wait(controller,EHCI_CMD,EHCI_RESET,0,100); if (rc) return rc;
     uint32_t pages = (sizeof(struct ehci_dma)+4095u)/4096u;
