@@ -37,32 +37,39 @@ static uint32_t fb_console_tty_cursor_pitch;
 static uint8_t fb_console_tty_cursor_bpp;
 static uint8_t fb_console_tty_cursor_saved[FB_CONSOLE_CURSOR_BYTES];
 static struct framebuffer_damage fb_console_damage;
+static bool fb_console_scrolled;
 static struct framebuffer visible_text;
 static const uint32_t *visible_output;
 /* The visible RAM surface keeps complete text rows in circular order.
- * The display and all saved VT pages retain ordinary linear scanline order. */
+ * The boot logo, bottom margin and saved VT pages retain linear scanline order. */
+static uint32_t visible_scroll_start;
 static uint32_t visible_scroll_height;
 static uint32_t visible_scroll_offset;
 
 /** @brief Map a logical scanline on the visible RAM surface to its backing row. */
 static uint32_t fb_console_surface_y(const struct framebuffer *surface, uint32_t y)
 {
-    if (surface != &visible_text || !visible_scroll_offset || y >= visible_scroll_height)
+    if (surface != &visible_text || !visible_scroll_offset || y < visible_scroll_start)
         return y;
-    uint32_t physical = y + visible_scroll_offset;
-    return physical < visible_scroll_height ? physical : physical - visible_scroll_height;
+    uint32_t relative = y - visible_scroll_start;
+    if (relative >= visible_scroll_height)
+        return y;
+    relative += visible_scroll_offset;
+    if (relative >= visible_scroll_height) relative -= visible_scroll_height;
+    return visible_scroll_start + relative;
 }
 
 /** @brief Limit a logical row run to a physically contiguous span. */
 static uint32_t fb_console_surface_run(const struct framebuffer *surface, uint32_t y,
                                        uint32_t physical, uint32_t rows)
 {
-    if (surface == &visible_text && visible_scroll_offset && y < visible_scroll_height) {
-        uint32_t logical_remaining = visible_scroll_height - y;
-        uint32_t physical_remaining = visible_scroll_height - physical;
-        if (rows > logical_remaining) rows = logical_remaining;
-        if (rows > physical_remaining) rows = physical_remaining;
-    }
+    if (surface != &visible_text || !visible_scroll_offset) return rows;
+    if (y < visible_scroll_start)
+        return rows < visible_scroll_start - y ? rows : visible_scroll_start - y;
+    uint32_t end = visible_scroll_start + visible_scroll_height;
+    if (y >= end) return rows;
+    if (rows > end - y) rows = end - y;
+    if (rows > end - physical) rows = end - physical;
     return rows;
 }
 
@@ -90,14 +97,11 @@ void fb_console_buffer_visible(void)
     if (visible_text.pixels) kernel_free(visible_text.pixels);
     visible_text = (struct framebuffer){0};
     visible_output = NULL;
-    visible_scroll_height = visible_scroll_offset = 0;
+    visible_scroll_start = visible_scroll_height = visible_scroll_offset = 0;
     fb_console_damage = (struct framebuffer_damage){0};
-    if (fb_console_allocate_surface(&visible_text, display)) {
-        uint32_t rows = display->height / RELIEFOS_FONT_H;
-        if (rows > CONSOLE_MAX_ROWS) rows = CONSOLE_MAX_ROWS;
-        visible_scroll_height = rows * RELIEFOS_FONT_H;
+    fb_console_scrolled = false;
+    if (fb_console_allocate_surface(&visible_text, display))
         visible_output = display->pixels;
-    }
 }
 
 /** @brief Copy an exact nonoverlapping pixel span in word-sized writes.
@@ -164,6 +168,7 @@ void fb_console_panic_direct(void)
         fb_console_blit(framebuffer_get(), fb_console_damage);
     visible_output = NULL;
     fb_console_damage = (struct framebuffer_damage){0};
+    fb_console_scrolled = false;
 }
 
 /** @brief Merge visible text damage; replay and fatal rendering publish separately. */
@@ -184,10 +189,18 @@ void fb_console_publish_damage(void)
     if (!fb_console_damage.x2 || fb_console_render_target) return;
     struct framebuffer_damage damage = fb_console_damage;
     fb_console_damage = (struct framebuffer_damage){0};
+    fb_console_scrolled = false;
     fb_console_blit(framebuffer_get(), damage);
     framebuffer_present_region(damage.x1, damage.y1,
                                damage.x2 - damage.x1, damage.y2 - damage.y1);
 }
+
+/** @copydoc fb_console_scroll_pending */
+bool fb_console_scroll_pending(void)
+{
+    return fb_console_scrolled && fb_console_buffer_matches(framebuffer_get());
+}
+
 /**
  * @brief Return the framebuffer currently used by the text renderer.
  * @return The staging surface, matching RAM buffer, or live framebuffer.
@@ -388,14 +401,20 @@ void fb_console_scroll_region(uint32_t top, uint32_t bottom, uint32_t lines, boo
     uint32_t first_y = fb_y + top * RELIEFOS_FONT_H;
     uint32_t pixel_rows = rows * RELIEFOS_FONT_H;
     uint32_t shift = lines * RELIEFOS_FONT_H;
-    if (fb == &visible_text && !fb_x && !first_y && width == fb->width &&
-        pixel_rows == visible_scroll_height) {
+    if (fb == &visible_text) fb_console_scrolled = true;
+    if (fb == &visible_text && !fb_x && width == fb->width && top == 0 &&
+        rows == fb_rows && pixel_rows <= fb->height - first_y &&
+        (!visible_scroll_offset ||
+         (first_y == visible_scroll_start && pixel_rows == visible_scroll_height))) {
         /* Every retained pixel stays in place. Only the recycled rows clear. */
+        visible_scroll_start = first_y;
+        visible_scroll_height = pixel_rows;
         uint32_t offset = visible_scroll_offset + (reverse ? pixel_rows - shift : shift);
         if (offset >= pixel_rows) offset -= pixel_rows;
         visible_scroll_offset = offset;
-        fb_console_rect(0, reverse ? 0u : pixel_rows - shift, width, shift, fb_console_bg_color);
-        fb_console_mark_damage(0, 0, width, pixel_rows);
+        fb_console_rect(0, reverse ? first_y : first_y + pixel_rows - shift,
+                        width, shift, fb_console_bg_color);
+        fb_console_mark_damage(0, first_y, width, pixel_rows);
         return;
     }
     uint32_t dst_y = first_y;

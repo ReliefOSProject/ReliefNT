@@ -277,6 +277,11 @@ void fb_console_buffer_visible(void);
  */
 void fb_console_panic_direct(void);
 
+/** @brief Check accumulated damage under the console owner.
+ * @return True when a scroll is pending on the current buffered display.
+ */
+bool fb_console_scroll_pending(void);
+
 uint32_t console_panel(void);
 
 uint32_t console_fg(void);
