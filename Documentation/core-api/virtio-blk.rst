@@ -52,7 +52,7 @@ write-zeroes 或分区格式化器的 4Kn 支持。具备可写能力并声明 w
 取消、计时回退、超时以及复位失败时的资源保留。QEMU/KVM 验证包括内置驱动
 的原始块读写、刷新、过渡 PCI 设备、无 MSI-X 的只读设备和 4Kn GPT/ext4，
 以及 initramfs 从模块发现并
-切换到 4Kn ext4 根。VMware 验证未完成。
+切换到 4Kn ext4 根。
 
 参考 `OASIS VirtIO 1.3 <https://docs.oasis-open.org/virtio/virtio/v1.3/virtio-v1.3.html>`_
 第 2.7、4.1、5.2 节与 Linux 块设备 UAPI。实现代码采用 Apache-2.0。

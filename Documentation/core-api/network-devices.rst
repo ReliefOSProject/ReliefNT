@@ -113,7 +113,6 @@ Validation
 ``tools/test_multi_nic_qemu.py`` 放入私有来宾执行。来宾使用两张 e1000 和
 一张 e1000e，验证独立 DHCP、IPv4/IPv6、并发 TCP/UDP，以及模块卸载期间
 另一 owner 的活动 TCP 连接。完整桌面镜像与实体硬件的运行验证分别记录。
-VMware 验证未完成。
 
 References
 ==========

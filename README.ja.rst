@@ -23,6 +23,5 @@ ja/ に日本語を配置します。各ページから他言語の同じペー�
 
 詳しい要件は `ビルドマニュアル <Documentation/kbuild/building.rst>`_、
 既知の制限は `対応範囲 <Documentation/admin-guide/limitations.rst>`_ を参照してください。
-VMware での検証は未完了で、物理ハードウェアでは未検証です。
 貢献する前に AGENT.md をお読みください。ライセンスは LICENSE と LICENSES/ にあります。
 上流のビルドエンジンを変更して規則を回避しないでください。

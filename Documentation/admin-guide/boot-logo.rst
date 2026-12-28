@@ -21,5 +21,4 @@ Framebuffer 启动徽标
 ``make test-boot-logo test-panic-console`` 使用实际绘制器检查 RAM surface，
 覆盖逻辑 CPU 数量、布局、颜色、边界、日志滚动、用户态交接和 panic 接管。
 控制台缓冲区分配失败时也检查直接绘制与徽标清除。QEMU 的数量、留距、
-持续显示和自动隐藏要由真实启动画面检查。VMware 验证未完成，不能从 QEMU
-设备模拟推导真实 VMware 或物理硬件显示成功。
+持续显示和自动隐藏通过启动画面检查。

@@ -6,7 +6,10 @@
  * layout of this codec regression; common VFS lookup verifies visibility. */
 static void create_fat_member(const struct storage_node *parent,const char *name,const void *data,uint32_t length)
 {
-    struct storage_node node;assert(!storage_cluster_new_file(&g_volumes[0],parent,name,&node));
+    struct storage_volume *volume = &g_volumes[0];
+    struct storage_node node;
+    assert(!volume->fs_ops->create(volume, parent, name, LINUX_S_IFREG | 0644,
+                                  NULL, NULL, 0, &node));
     uint32_t done=0;assert(!storage_write_held_node(&node,0,data,length,&done) && done==length);
 }
 
