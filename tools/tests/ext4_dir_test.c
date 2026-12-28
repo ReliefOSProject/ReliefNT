@@ -4,7 +4,7 @@ extern long ext2fs_dirhash(int,const char *,int,const uint32_t *,uint32_t *,uint
 
 int main(int argc,char **argv)
 {
-    assert(argc==4); init_volume(argv[1]); unsigned count=strtoul(argv[3],NULL,10);
+    assert(argc==5); init_volume(argv[1]); unsigned count=strtoul(argv[3],NULL,10);
     uint64_t parent,other,ino,found; uint8_t type; char name[256];
     uint32_t seed[4]; for (unsigned i=0;i<4;i++) seed[i]=ext4_get_le32(disk+1024+0xec+i*4);
     for (unsigned ver=0;ver<6;ver++) for (unsigned len=1;len<=255;len++) {
@@ -15,6 +15,8 @@ int main(int argc,char **argv)
         assert(ext2fs_dirhash(oracle_ver,name,len,seed,&expected,&minor)==0);
         check(storage_ext4_dir_hash(&volume,name,ver,&actual)); assert(actual==expected);
     }
+    check(storage_ext4_create(&volume, 2, "new-inode", 0100644, 0, 0, NULL, &ino));
+    assert(ino == strtoull(argv[4], NULL, 10));
     check(storage_ext4_create(&volume,2,"native",0040755,0,0,NULL,&parent));
     check(storage_ext4_create(&volume,2,"other",0040755,0,0,NULL,&other));
     const char *certificate = "/usr/share/ca-certificates/mozilla/HARICA_TLS_RSA_Root_CA_2021.crt";

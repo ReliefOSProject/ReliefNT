@@ -2,9 +2,21 @@
 """Native HTREE and namespace operations with Linux e2fsck as oracle."""
 import argparse
 from pathlib import Path
+import re
 import tempfile
 import subprocess
 from test_ext4_read import ROOT, STORAGE, FS, run
+
+def seed_free_inode(image, block_size):
+    """Leave old i_faddr bytes in the first free inode, as a lazy format can."""
+    free_inode = run(["debugfs", "-R", "find_free_inode", str(image)], capture_output=True)
+    ino = re.search(r"Free inode found: (\d+)", free_inode.stdout)[1]
+    location = run(["debugfs", "-R", f"imap <{ino}>", str(image)], capture_output=True)
+    block, offset = re.search(r"located at block (\d+), offset (0x[0-9a-fA-F]+)", location.stdout).groups()
+    with image.open("r+b") as file:
+        file.seek(int(block) * block_size + int(offset, 16) + 0x70)
+        file.write((123456789).to_bytes(4, "little"))
+    return ino
 
 def main():
     p=argparse.ArgumentParser(description=__doc__); p.add_argument("--count",type=int,default=10000)
@@ -29,7 +41,8 @@ def main():
                      "-d",str(stage),str(image)])
                 optimized=subprocess.run(["e2fsck","-f","-y","-D",str(image)],capture_output=True,text=True)
                 if optimized.returncode not in (0,1): raise RuntimeError(optimized.stdout+optimized.stderr)
-                run([str(binary),str(image),str(result),str(args.count)])
+                ino = seed_free_inode(image, bs)
+                run([str(binary),str(image),str(result),str(args.count),ino])
                 run(["e2fsck","-f","-n",str(result)])
                 print(f"PASS Linux directory oracle {kind} bs={bs}",flush=True)
     print("PASS ext4 directory suite")

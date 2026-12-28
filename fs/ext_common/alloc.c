@@ -1340,6 +1340,32 @@ static int ext4_free_blocks_impl(struct storage_volume *volume, uint64_t first,
 }
 
 /* ---- inode allocation -------------------------------------------------- */
+/** Clear one inode record inside the current metadata transaction. */
+static int ext4_zero_inode_slot(struct storage_volume *volume, uint64_t block,
+                                uint32_t offset)
+{
+    uint32_t size = volume->ext4.inode_size;
+    uint32_t first = volume->ext4.block_size - offset;
+    uint8_t *data;
+    int ret;
+
+    if (first > size)
+        first = size;
+    ret = storage_ext4_cache_get(volume, block, &data, true);
+    if (ret < 0)
+        return ret;
+    storage_memzero(data + offset, first);
+    ret = storage_ext4_cache_mark_dirty(volume, block);
+    if (ret < 0 || first == size)
+        return ret;
+
+    ret = storage_ext4_cache_get(volume, block + 1, &data, true);
+    if (ret < 0)
+        return ret;
+    storage_memzero(data, size - first);
+    return storage_ext4_cache_mark_dirty(volume, block + 1);
+}
+
 static int ext4_inode_bit_range(const struct storage_volume *volume,
                                 uint64_t group, uint32_t *lo, uint32_t *hi)
 {
@@ -1384,6 +1410,16 @@ static int ext4_alloc_inode_in_group(struct storage_volume *volume, uint64_t gro
         volume->ext4.fs_error = 1;
         return -RELIEFOS_EIO;
     }
+
+    /* A lazily initialized inode table can still contain old disk data.
+     * Clear this record before publishing the allocation so the inode
+     * writer can safely preserve fields it does not update. */
+    uint64_t offset = (uint64_t)found * volume->ext4.inode_size;
+    uint32_t block_size = volume->ext4.block_size;
+    ret = ext4_zero_inode_slot(volume, view.inode_table + offset / block_size,
+                              offset % block_size);
+    if (ret < 0)
+        return ret;
 
     /* Pin the bitmap only now, for the mutation itself. */
     ret = storage_ext4_cache_get(volume, view.inode_bitmap, &bitmap, true);
@@ -1487,7 +1523,6 @@ static int ext4_free_inode_impl(struct storage_volume *volume, uint64_t ino,
     uint64_t group;
     uint32_t bit;
     uint64_t table_block, table_off;
-    uint8_t *slot;
     int ret;
 
     if (!ext4_geometry_ok(volume))
@@ -1530,13 +1565,7 @@ static int ext4_free_inode_impl(struct storage_volume *volume, uint64_t ino,
     if (ext4_get_le16(ext4_alloc_block + table_off + AGD_INO_LINKS) != 0)
         return -RELIEFOS_EINVAL;
 
-    /* Zero the inode-table slot through the cache. */
-    ret = storage_ext4_cache_get(volume, table_block, &slot, true);
-    if (ret < 0)
-        return ret;
-    storage_memzero(slot + table_off, volume->ext4.inode_size);
-    /* journal handle: task 7 */
-    ret = storage_ext4_cache_mark_dirty(volume, table_block);
+    ret = ext4_zero_inode_slot(volume, table_block, table_off);
     if (ret < 0)
         return ret;
 
