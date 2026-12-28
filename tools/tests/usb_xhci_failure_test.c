@@ -82,7 +82,7 @@ static void exercise(bool controller_event)
     uint8_t key[8]={0,0,4};uint8_t mouse[3]={1,0,0};
     unsigned before_key=key_up,before_mouse=mouse_up;
     usb_hid_boot_keyboard(&device->endpoints[3].hid_state,key,sizeof(key));
-    usb_hid_boot_mouse(&device->endpoints[3].hid_state,mouse,sizeof(mouse));
+    usb_hid_mouse(&device->endpoints[3].hid_state,mouse,sizeof(mouse));
     if(controller_event) {
         event_ring[0]=(struct xhci_trb){.control=(37u<<10)|1u,.status=1u<<24};
         usb_poll();

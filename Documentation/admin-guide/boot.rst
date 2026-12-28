@@ -5,7 +5,7 @@
 固件与交接
 ==========
 
-同一 kernel.sys 包含 Multiboot2 BIOS 32 位入口与 EFI64 入口。
+同一 rntImage 包含 Multiboot2 BIOS 32 位入口与 EFI64 入口。
 BIOS 入口检查 CPU 能力、建立页表与栈后进入共享 64 位内核。
 解析交接数据时检查边界、对齐、长度和溢出；EFI 信息指针保留完整宽度。
 固件、GRUB 与模块载荷需满足该协议，本仓不生成 ISO 或安装引导器。

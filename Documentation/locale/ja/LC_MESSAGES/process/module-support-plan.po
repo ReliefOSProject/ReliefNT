@@ -385,9 +385,9 @@ msgstr ""
 msgid "[x] 实现 modules/modules_install/modules_prepare 和完整产品 manifest。"
 msgstr "[x] modules/modules_install/modules_prepare と完全な製品マニフェストを実装する。"
 
-msgid "[x] 覆盖 m-y-n 切换、源文件删除、清单陈旧项、O= 隔离、并发输出锁、 空模块集和源代码归档构建；保留既有 kernel.sys/debug 输出地址。"
+msgid "[x] 覆盖 m-y-n 切换、源文件删除、清单陈旧项、O= 隔离、并发输出锁、 空模块集和源代码归档构建；保留既有 rntImage/debug 输出地址。"
 msgstr ""
-"[x] m-y-n 切り替え、ソース削除、一覧の古い項目、O= 分離、並行出力ロック、空モジュール集合、ソースアーカイブからのビルドを対象とし、既存の kernel.sys/debug "
+"[x] m-y-n 切り替え、ソース削除、一覧の古い項目、O= 分離、並行出力ロック、空モジュール集合、ソースアーカイブからのビルドを対象とし、既存の rntImage/debug "
 "出力先を保つ。"
 
 msgid "[x] 改造 ``tools/test_module_layout.py``，理解配置和复合对象，继续校验 全部生产源码归属及导入引擎哈希，不能删去原有覆盖审计。"

@@ -223,7 +223,7 @@ K4：完整 Kbuild 模块链
   n 与复合模块、缺失导出及符号 CRC，先验证真实 modpost 失败诊断。
 * [x] 实现 modules/modules_install/modules_prepare 和完整产品 manifest。
 * [x] 覆盖 m-y-n 切换、源文件删除、清单陈旧项、O= 隔离、并发输出锁、
-  空模块集和源代码归档构建；保留既有 kernel.sys/debug 输出地址。
+  空模块集和源代码归档构建；保留既有 rntImage/debug 输出地址。
 * [x] 改造 ``tools/test_module_layout.py``，理解配置和复合对象，继续校验
   全部生产源码归属及导入引擎哈希，不能删去原有覆盖审计。
 

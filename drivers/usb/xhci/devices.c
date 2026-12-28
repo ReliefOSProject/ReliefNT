@@ -46,7 +46,7 @@ void xhci_hid_event(struct xhci_device *device,unsigned dci)
     if(!state->completion.result && !device->usb.disconnected) {
         const uint8_t *report=(const uint8_t *)state->dma.cpu+1024u;
         if(state->hid_protocol==1)usb_hid_boot_keyboard(&state->hid_state,report,state->completion.actual);
-        else usb_hid_boot_mouse(&state->hid_state,report,state->completion.actual);
+        else usb_hid_mouse(&state->hid_state,report,state->completion.actual);
     }
     (void)xhci_ring_reclaim(&state->ring,1,false);state->active=false;
     if(!device->usb.disconnected && xhci_hid_arm(device,dci)) {
@@ -58,15 +58,32 @@ static int hid_start(struct xhci_device *device,const struct usb_config_interfac
 {
     struct xhci_controller *controller=device->controller;
     unsigned dci=dci_for(interface->interrupt.address);struct xhci_endpoint_state *state=&device->endpoints[dci];
-    uint32_t actual;int rc=xhci_request(&device->usb,0x21,11,0,interface->number,NULL,0,&actual);
-    if(rc || actual)return rc ? rc : -EPROTO;
-    rc=xhci_request(&device->usb,0x21,10,0,interface->number,NULL,0,&actual);
-    if(rc && rc!=-EPIPE)return rc;
+    uint32_t actual;
+    struct usb_hid_state mouse = {0};
+    uint16_t report_size = interface->hid_report_size;
+    if (interface->protocol != 1 && report_size && report_size <= USB_HID_MAX_REPORT_DESCRIPTOR) {
+        uint8_t descriptor[USB_HID_MAX_REPORT_DESCRIPTOR];
+        int read = xhci_request(&device->usb, 0x81, 6, 0x2200, interface->number,
+                                     descriptor, report_size, &actual);
+        if (!read && actual == report_size)
+            usb_hid_mouse_parse(&mouse, descriptor, actual, interface->interrupt.max_packet);
+        else if (read && read != -EPIPE)
+            return read;
+    }
+    /* Report protocol is the HID default. Only boot interfaces implement SET_PROTOCOL. */
+    if (interface->subclass == 1) {
+        int protocol = xhci_request(&device->usb, 0x21, 11, mouse.mouse_layout_count != 0,
+                                         interface->number, NULL, 0, &actual);
+        if (protocol || actual) return protocol ? protocol : -EPROTO;
+    } else if (!mouse.mouse_layout_count) return -EOPNOTSUPP;
+    int idle = xhci_request(&device->usb, 0x21, 10, 0, interface->number, NULL, 0, &actual);
+    if (idle && idle != -EPIPE) return idle;
+    state->hid_state=mouse;
     state->hid=true;state->hid_protocol=interface->protocol;state->interface_number=interface->number;
     const struct framebuffer *fb=framebuffer_get();
     if(fb->available){state->hid_state.x=fb->width/2;state->hid_state.y=fb->height/2;}
     uint64_t flags;kernel_spin_lock_irqsave(&controller->event_lock,&flags);
-    rc=xhci_hid_arm(device,dci);
+    int rc=xhci_hid_arm(device,dci);
     kernel_spin_unlock_irqrestore(&controller->event_lock,flags);
     return rc;
 }

@@ -42,10 +42,11 @@ int xhci_classify_interface(const struct usb_config_interface *interface)
            (interface->in.address&0x80u) && interface->in.max_packet)
             return 5;
     }
-    if(interface->class_code==3 && interface->subclass==1 && interface->endpoint_count==1 &&
+    if(interface->class_code==3 && interface->endpoint_count==1 &&
        interface->interrupt.address && !interface->in.address && !interface->out.address) {
-        if(interface->protocol==1 && interface->interrupt.max_packet>=8)return 2;
-        if(interface->protocol==2 && interface->interrupt.max_packet>=3)return 3;
+        if(interface->subclass==1 && interface->protocol==1 && interface->interrupt.max_packet>=8)return 2;
+        if(interface->subclass==1 && interface->protocol==2 && interface->interrupt.max_packet>=3)return 3;
+        if(!interface->subclass && !interface->protocol && interface->hid_report_size)return 3;
     }
     return 0;
 }

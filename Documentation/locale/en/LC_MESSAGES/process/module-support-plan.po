@@ -446,10 +446,10 @@ msgstr ""
 msgid "[x] 实现 modules/modules_install/modules_prepare 和完整产品 manifest。"
 msgstr "[x] Implement modules/modules_install/modules_prepare and a complete product manifest."
 
-msgid "[x] 覆盖 m-y-n 切换、源文件删除、清单陈旧项、O= 隔离、并发输出锁、 空模块集和源代码归档构建；保留既有 kernel.sys/debug 输出地址。"
+msgid "[x] 覆盖 m-y-n 切换、源文件删除、清单陈旧项、O= 隔离、并发输出锁、 空模块集和源代码归档构建；保留既有 rntImage/debug 输出地址。"
 msgstr ""
 "[x] Cover m-y-n transitions, source deletion, stale manifest entries, O= isolation, concurrent "
-"output locks, empty module sets, and source-archive builds; retain existing kernel.sys/debug "
+"output locks, empty module sets, and source-archive builds; retain existing rntImage/debug "
 "output locations."
 
 msgid "[x] 改造 ``tools/test_module_layout.py``，理解配置和复合对象，继续校验 全部生产源码归属及导入引擎哈希，不能删去原有覆盖审计。"

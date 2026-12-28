@@ -233,8 +233,8 @@ int main(void)
     usb_hid_boot_keyboard(&state,zero,7);assert(keys==2);
     usb_hid_boot_release(&state);assert(keys==4 && !last_pressed && !state.keys[0]);
     const uint8_t mouse[]={1,5,7,255};
-    usb_hid_boot_mouse(&state,mouse,4);
-    assert(motions==1 && motion_x==5 && motion_y==7 && buttons==1 && wheels==1);
+    usb_hid_mouse(&state,mouse,4);
+    assert(motions==1 && motion_x==5 && motion_y==7 && buttons==1 && wheels==0);
     usb_hid_boot_release(&state);assert(motions==2 && !buttons);
     puts("PASS HID modifiers/releases, duplicate reports, rollover/truncation, mouse Y and disconnect buttons");
     free(dma);

@@ -55,7 +55,10 @@ void xhci_dma_release(struct xhci_dma *dma)
 void usb_host_request_service(struct usb_host *host){(void)host;++service_requests;}
 void usb_hid_boot_release(struct usb_hid_state *state){(void)state;++hid_releases;}
 void usb_hid_boot_keyboard(struct usb_hid_state *s,const uint8_t *r,uint32_t n){(void)s;(void)r;(void)n;}
-void usb_hid_boot_mouse(struct usb_hid_state *s,const uint8_t *r,uint32_t n){(void)s;(void)r;(void)n;}
+void usb_hid_mouse(struct usb_hid_state *s,const uint8_t *r,uint32_t n){(void)s;(void)r;(void)n;}
+bool usb_hid_mouse_parse(struct usb_hid_state *state,const uint8_t *descriptor,
+                         uint32_t length,uint16_t packet_size)
+{(void)state;(void)descriptor;(void)length;(void)packet_size;return false;}
 const struct framebuffer *framebuffer_get(void){static const struct framebuffer fb={0};return &fb;}
 int usb_storage_probe(struct usb_device *d,uint8_t i,struct usb_endpoint in,struct usb_endpoint out,
                       struct usb_storage **s)
