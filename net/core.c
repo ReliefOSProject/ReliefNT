@@ -1,5 +1,6 @@
 #include "internal.h"
 #include <reliefnt/net_ipv6.h>
+#include <reliefnt/netlink.h>
 
 /**
  * Net log config.
@@ -91,6 +92,21 @@ void net_device_attached(uint32_t ifindex)
     net_ipv6_link_changed_on(NULL, ifindex, net_interface_is_up(NULL, ifindex));
     netlink_ipv6_changed(NULL);
     net_interface_uevent(NULL, ifindex, "add", NULL);
+}
+
+/** @brief Publish a wired hotplug provider's cached link transition. */
+void netdev_hotplug_carrier_changed(uint32_t ifindex)
+{
+    uint64_t flags;
+    kernel_execution_lock_irqsave(&flags);
+    if (net_interface_get(NULL, ifindex)) {
+        bool usable = net_interface_is_ready(NULL, ifindex);
+        if (!usable) net_arp_forget_interface(NULL, ifindex);
+        int rc = net_ipv6_link_changed_on(NULL, ifindex, usable);
+        if (rc) console_warn("[net] interface %u IPv6 link update failed: %d\n", ifindex, rc);
+        netlink_network_changed(NULL);
+    }
+    kernel_execution_unlock_irqrestore(flags);
 }
 
 /** @brief Retire initial-network sockets and discovery state of a removed device.

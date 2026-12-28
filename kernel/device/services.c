@@ -29,13 +29,15 @@ struct netdev_binding {
     struct reliefnt_netdev_ops ops;
     const struct reliefnt_wlan_ops *wlan;
     void *context;
-    uint32_t owner, ifindex;
-    bool published, rx_pending, rx_notifies;
+    uint32_t owner, ifindex, callbacks;
+    bool published, rx_pending, rx_notifies, closing;
     uint8_t mac_cache[6];
     struct net_proc_counters counters;
 };
 static struct netdev_binding *netdev_bindings;
 static uint32_t netdev_next_ifindex = 2;
+/* Permanently linked, bus-managed callbacks, outside the driver slot range. */
+#define NETDEV_HOTPLUG_OWNER UINT32_MAX
 static struct net_proc_counters proc_nic;
 
 /** @brief Adapt a legacy single-instance provider to the context contract.
@@ -407,11 +409,11 @@ int netdev_allocate_ifindex(uint32_t requested, uint32_t *out_ifindex)
  * @param out_ifindex Receives the never-reused interface identity.
  * @return Zero or -EINVAL/-ENOMEM/-EOVERFLOW; init task context.
  */
-static int netdev_admit(const struct reliefnt_netdev_ops *ops,
+static int netdev_admit(uint32_t owner, const struct reliefnt_netdev_ops *ops,
                         const struct reliefnt_wlan_ops *wlan, void *context,
                         uint32_t *out_ifindex)
 {
-    if (loading_slot < 0 || (uint32_t)loading_slot >= RELIEFOS_DRIVER_MAX ||
+    if ((owner != NETDEV_HOTPLUG_OWNER && owner >= RELIEFOS_DRIVER_MAX) ||
         !out_ifindex || !context || !ops ||
         ops->version != RELIEFNT_NETDEV_OPS_VERSION || ops->struct_size != sizeof(*ops) ||
         !ops->is_ready || !ops->mac || !ops->send || !ops->poll || !ops->get_info)
@@ -419,7 +421,7 @@ static int netdev_admit(const struct reliefnt_netdev_ops *ops,
     struct netdev_binding *binding = kernel_malloc(sizeof(*binding));
     if (!binding) return -12;
     *binding = (struct netdev_binding){.ops=*ops, .wlan=wlan, .context=context,
-                                      .owner=(uint32_t)loading_slot};
+                                      .owner=owner};
     uint64_t flags;
     kernel_spin_lock_irqsave(&manager_service_lock, &flags);
     if (netdev_next_ifindex > 0x7fffffffu) {
@@ -440,9 +442,50 @@ static int netdev_admit(const struct reliefnt_netdev_ops *ops,
 int driver_register_netdev(const struct reliefnt_netdev_ops *ops, void *context,
                           uint32_t *out_ifindex)
 {
-    return netdev_admit(ops, NULL, context, out_ifindex);
+    if (loading_slot < 0) return -LINUX_EINVAL;
+    return netdev_admit((uint32_t)loading_slot, ops, NULL, context, out_ifindex);
 }
 EXPORT_SYMBOL(driver_register_netdev);
+
+/** @brief Publish a bus-owned NIC with builtin callbacks under network execution. */
+int netdev_hotplug_attach(const struct reliefnt_netdev_ops *ops, void *context,
+                          uint32_t *out_ifindex)
+{
+    uint64_t flags;
+    kernel_execution_lock_irqsave(&flags);
+    int rc = netdev_admit(NETDEV_HOTPLUG_OWNER, ops, NULL, context, out_ifindex);
+    if (!rc) driver_netdev_publish_owner(NETDEV_HOTPLUG_OWNER);
+    kernel_execution_unlock_irqrestore(flags);
+    return rc;
+}
+
+/** @brief Close admission and remove one bus-owned NIC once callbacks drain. */
+int netdev_hotplug_detach(uint32_t ifindex)
+{
+    uint64_t execution_flags, flags;
+    kernel_execution_lock_irqsave(&execution_flags);
+    kernel_spin_lock_irqsave(&manager_service_lock, &flags);
+    struct netdev_binding **link = &netdev_bindings;
+    while (*link && (*link)->ifindex != ifindex) link = &(*link)->next;
+    struct netdev_binding *binding = *link;
+    int rc = 0;
+    if (binding && binding->owner != NETDEV_HOTPLUG_OWNER) {
+        binding = NULL;
+        rc = -LINUX_EINVAL;
+    }
+    if (binding) {
+        binding->closing = true;
+        if (binding->callbacks) rc = -LINUX_EBUSY;
+        else *link = binding->next;
+    }
+    kernel_spin_unlock_irqrestore(&manager_service_lock, flags);
+    if (binding && !rc) {
+        net_device_detached(ifindex);
+        kernel_free(binding);
+    }
+    kernel_execution_unlock_irqrestore(execution_flags);
+    return rc;
+}
 
 #ifdef CONFIG_WLAN
 /** @copydoc driver_register_wlan_netdev */
@@ -451,7 +494,8 @@ int driver_register_wlan_netdev(const struct reliefnt_netdev_ops *ops,
                               uint32_t *out_ifindex)
 {
     if (!wlan || !wlan->submit || !wlan->poll || !wlan->capabilities) return -LINUX_EINVAL;
-    return netdev_admit(ops, wlan, context, out_ifindex);
+    if (loading_slot < 0) return -LINUX_EINVAL;
+    return netdev_admit((uint32_t)loading_slot, ops, wlan, context, out_ifindex);
 }
 EXPORT_SYMBOL(driver_register_wlan_netdev);
 #endif
@@ -505,9 +549,27 @@ static struct netdev_binding *netdev_pin(uint32_t ifindex)
     kernel_spin_lock_irqsave(&manager_service_lock, &flags);
     struct netdev_binding *b=netdev_bindings;
     while (b && (!b->published || b->ifindex != ifindex)) b=b->next;
-    if (b && !driver_manager_service_try_pin(b->owner)) b=NULL;
+    if (b) {
+        if (b->owner == NETDEV_HOTPLUG_OWNER) {
+            if (b->closing || b->callbacks == UINT32_MAX) b = NULL;
+            else ++b->callbacks;
+        } else if (!driver_manager_service_try_pin(b->owner)) b = NULL;
+    }
     kernel_spin_unlock_irqrestore(&manager_service_lock, flags);
     return b;
+}
+
+/** @brief End a provider callback while preserving the bus context until detach. */
+static void netdev_unpin(struct netdev_binding *binding)
+{
+    if (binding->owner != NETDEV_HOTPLUG_OWNER) {
+        driver_manager_service_unpin(binding->owner);
+        return;
+    }
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&manager_service_lock, &flags);
+    --binding->callbacks;
+    kernel_spin_unlock_irqrestore(&manager_service_lock, flags);
 }
 
 #ifdef CONFIG_WLAN
@@ -517,7 +579,7 @@ bool netdev_wlan_present(uint32_t ifindex)
     struct netdev_binding *binding = netdev_pin(ifindex);
     if (!binding) return false;
     bool present = binding->wlan != NULL;
-    driver_manager_service_unpin(binding->owner);
+    netdev_unpin(binding);
     return present;
 }
 
@@ -527,7 +589,7 @@ int netdev_wlan_submit(uint32_t ifindex, const struct net_wlan_request *request)
     struct netdev_binding *binding = netdev_pin(ifindex);
     if (!binding) return -LINUX_ENODEV;
     int rc = binding->wlan ? binding->wlan->submit(binding->context, request) : -LINUX_ENODEV;
-    driver_manager_service_unpin(binding->owner);
+    netdev_unpin(binding);
     return rc;
 }
 
@@ -538,7 +600,7 @@ int netdev_wlan_key(uint32_t ifindex, const struct net_wlan_key_request *request
     if (!binding) return -LINUX_ENODEV;
     int rc = binding->wlan && binding->wlan->key ?
         binding->wlan->key(binding->context, request) : -LINUX_EOPNOTSUPP;
-    driver_manager_service_unpin(binding->owner);
+    netdev_unpin(binding);
     return rc;
 }
 
@@ -549,7 +611,7 @@ int netdev_wlan_auth(uint32_t ifindex, const struct net_wlan_auth_request *reque
     if (!binding) return -LINUX_ENODEV;
     int rc = binding->wlan && binding->wlan->auth ?
         binding->wlan->auth(binding->context, request) : -LINUX_EOPNOTSUPP;
-    driver_manager_service_unpin(binding->owner);
+    netdev_unpin(binding);
     return rc;
 }
 
@@ -559,7 +621,7 @@ int netdev_wlan_poll(uint32_t ifindex, struct net_wlan_event *out)
     struct netdev_binding *binding = netdev_pin(ifindex);
     if (!binding) return -LINUX_ENODEV;
     int rc = binding->wlan ? binding->wlan->poll(binding->context, out) : -LINUX_ENODEV;
-    driver_manager_service_unpin(binding->owner);
+    netdev_unpin(binding);
     return rc;
 }
 
@@ -577,7 +639,7 @@ int netdev_wlan_poll_info(uint32_t ifindex, struct net_wlan_event *out, struct n
             binding->wlan->poll_info(binding->context, out, ies) :
             binding->wlan->poll(binding->context, out);
     }
-    driver_manager_service_unpin(binding->owner);
+    netdev_unpin(binding);
     return rc;
 }
 
@@ -587,7 +649,7 @@ int netdev_wlan_capabilities(uint32_t ifindex, struct net_wlan_capabilities *out
     struct netdev_binding *binding = netdev_pin(ifindex);
     if (!binding) return -LINUX_ENODEV;
     int rc = binding->wlan ? binding->wlan->capabilities(binding->context, out) : -LINUX_ENODEV;
-    driver_manager_service_unpin(binding->owner);
+    netdev_unpin(binding);
     return rc;
 }
 
@@ -597,7 +659,7 @@ void netdev_wlan_enable(uint32_t ifindex)
     struct netdev_binding *binding = netdev_pin(ifindex);
     if (!binding) return;
     if (binding->wlan && binding->wlan->enable) binding->wlan->enable(binding->context);
-    driver_manager_service_unpin(binding->owner);
+    netdev_unpin(binding);
 }
 #endif
 
@@ -624,7 +686,7 @@ void netdev_rx_notify(uint32_t ifindex)
     bool visible=false;
     uint64_t flags; kernel_spin_lock_irqsave(&manager_service_lock,&flags);
     for (struct netdev_binding *b=netdev_bindings; b; b=b->next) {
-        if (b->ifindex != ifindex) continue;
+        if (b->ifindex != ifindex || b->closing) continue;
         b->rx_notifies = true;
         b->rx_pending = true;
         visible = b->published;
@@ -661,7 +723,7 @@ uint32_t netdev_rx_take(uint32_t after)
     struct netdev_binding *first=NULL, *next=NULL;
     uint64_t flags; kernel_spin_lock_irqsave(&manager_service_lock,&flags);
     for (struct netdev_binding *b=netdev_bindings; b; b=b->next) {
-        if (!b->published || !b->rx_pending) continue;
+        if (!b->published || b->closing || !b->rx_pending) continue;
         if (!first || b->ifindex<first->ifindex) first=b;
         if (b->ifindex>after && (!next || b->ifindex<next->ifindex)) next=b;
     }
@@ -679,8 +741,8 @@ int netdev_is_ready(uint32_t ifindex)
 {
     struct netdev_binding *b=netdev_pin(ifindex);
     if (!b) return 0;
-    uint32_t owner=b->owner; int ready=b->ops.is_ready(b->context);
-    driver_manager_service_unpin(owner); return ready;
+    int ready=b->ops.is_ready(b->context);
+    netdev_unpin(b); return ready;
 }
 
 /** @brief Copy a pinned NIC's address into core-owned per-NIC storage.
@@ -690,13 +752,12 @@ const uint8_t *netdev_mac(uint32_t ifindex)
 {
     struct netdev_binding *b=netdev_pin(ifindex);
     if (!b) return netdev_empty_mac;
-    uint32_t owner=b->owner;
     const uint8_t *mac=b->ops.mac(b->context);
     uint64_t flags; kernel_spin_lock_irqsave(&manager_service_lock, &flags);
     if (mac) driver_memcpy(b->mac_cache, mac, 6); else driver_memzero(b->mac_cache, 6);
     kernel_spin_unlock_irqrestore(&manager_service_lock, flags);
     const uint8_t *result=b->mac_cache;
-    driver_manager_service_unpin(owner); return result;
+    netdev_unpin(b); return result;
 }
 
 /** @brief Send a frame and record its actual interface's transport counters.
@@ -707,14 +768,13 @@ int netdev_send(uint32_t ifindex, const void *frame, uint32_t length)
 {
     struct netdev_binding *b=netdev_pin(ifindex);
     if (!b) return -19;
-    uint32_t owner=b->owner;
     int ret=b->ops.is_ready(b->context) ? b->ops.send(b->context,frame,length) : -19;
     uint64_t flags; kernel_spin_lock_irqsave(&manager_service_lock, &flags);
     if (!ret) { b->counters.tx_bytes+=length; ++b->counters.tx_packets;
         proc_nic.tx_bytes+=length; ++proc_nic.tx_packets; }
     else { ++b->counters.tx_errors; ++proc_nic.tx_errors; }
     kernel_spin_unlock_irqrestore(&manager_service_lock, flags);
-    driver_manager_service_unpin(owner); return ret;
+    netdev_unpin(b); return ret;
 }
 
 /** @brief Receive one frame and account it to its actual interface.
@@ -730,10 +790,10 @@ static int netdev_receive(uint32_t ifindex, void *frame, uint32_t capacity,
     if (out_length) *out_length=0;
     struct netdev_binding *b=netdev_pin(ifindex);
     if (!b) return -19;
-    uint32_t owner=b->owner, length=0;
+    uint32_t length=0;
     if (!notified && !b->ops.is_ready(b->context)) {
         /* No receive descriptor was inspected while carrier is unavailable. */
-        driver_manager_service_unpin(owner);
+        netdev_unpin(b);
         return -19;
     }
     int ret=b->ops.poll(b->context,frame,capacity,&length);
@@ -746,7 +806,7 @@ static int netdev_receive(uint32_t ifindex, void *frame, uint32_t capacity,
         kernel_spin_unlock_irqrestore(&manager_service_lock, flags);
     }
     if (out_length) *out_length=length;
-    driver_manager_service_unpin(owner); return ret;
+    netdev_unpin(b); return ret;
 }
 
 /** @brief Receive one frame while preserving legacy carrier-down behavior.
@@ -776,9 +836,8 @@ void netdev_get_info(uint32_t ifindex, struct e1000_info *out)
     *out=(struct e1000_info){0};
     struct netdev_binding *b=netdev_pin(ifindex);
     if (!b) return;
-    uint32_t owner=b->owner;
     b->ops.get_info(b->context,out);
-    driver_manager_service_unpin(owner);
+    netdev_unpin(b);
 }
 
 /** @brief Copy counters for a live exact identity without entering provider code.

@@ -3,6 +3,10 @@
 #include <reliefnt/console.h>
 #include <reliefnt/heap.h>
 #include <reliefnt/framebuffer.h>
+#ifdef CONFIG_USB_RTL8153
+#include <reliefnt/rtl8153.h>
+#define XHCI_CLASS_RTL8153 6
+#endif
 
 /** @brief Format a bounded USB control request for the host transport. */
 int xhci_request(struct usb_device *device,uint8_t type,uint8_t code,uint16_t value,
@@ -42,7 +46,7 @@ void xhci_hid_event(struct xhci_device *device,unsigned dci)
     if(!state->completion.result && !device->usb.disconnected) {
         const uint8_t *report=(const uint8_t *)state->dma.cpu+1024u;
         if(state->hid_protocol==1)usb_hid_boot_keyboard(&state->hid_state,report,state->completion.actual);
-        else usb_hid_boot_mouse(&state->hid_state,report,state->completion.actual);
+        else usb_hid_mouse(&state->hid_state,report,state->completion.actual);
     }
     (void)xhci_ring_reclaim(&state->ring,1,false);state->active=false;
     if(!device->usb.disconnected && xhci_hid_arm(device,dci)) {
@@ -54,15 +58,32 @@ static int hid_start(struct xhci_device *device,const struct usb_config_interfac
 {
     struct xhci_controller *controller=device->controller;
     unsigned dci=dci_for(interface->interrupt.address);struct xhci_endpoint_state *state=&device->endpoints[dci];
-    uint32_t actual;int rc=xhci_request(&device->usb,0x21,11,0,interface->number,NULL,0,&actual);
-    if(rc || actual)return rc ? rc : -EPROTO;
-    rc=xhci_request(&device->usb,0x21,10,0,interface->number,NULL,0,&actual);
-    if(rc && rc!=-EPIPE)return rc;
+    uint32_t actual;
+    struct usb_hid_state mouse = {0};
+    uint16_t report_size = interface->hid_report_size;
+    if (interface->protocol != 1 && report_size && report_size <= USB_HID_MAX_REPORT_DESCRIPTOR) {
+        uint8_t descriptor[USB_HID_MAX_REPORT_DESCRIPTOR];
+        int read = xhci_request(&device->usb, 0x81, 6, 0x2200, interface->number,
+                                     descriptor, report_size, &actual);
+        if (!read && actual == report_size)
+            usb_hid_mouse_parse(&mouse, descriptor, actual, interface->interrupt.max_packet);
+        else if (read && read != -EPIPE)
+            return read;
+    }
+    /* Report protocol is the HID default. Only boot interfaces implement SET_PROTOCOL. */
+    if (interface->subclass == 1) {
+        int protocol = xhci_request(&device->usb, 0x21, 11, mouse.mouse_layout_count != 0,
+                                         interface->number, NULL, 0, &actual);
+        if (protocol || actual) return protocol ? protocol : -EPROTO;
+    } else if (!mouse.mouse_layout_count) return -EOPNOTSUPP;
+    int idle = xhci_request(&device->usb, 0x21, 10, 0, interface->number, NULL, 0, &actual);
+    if (idle && idle != -EPIPE) return idle;
+    state->hid_state=mouse;
     state->hid=true;state->hid_protocol=interface->protocol;state->interface_number=interface->number;
     const struct framebuffer *fb=framebuffer_get();
     if(fb->available){state->hid_state.x=fb->width/2;state->hid_state.y=fb->height/2;}
     uint64_t flags;kernel_spin_lock_irqsave(&controller->event_lock,&flags);
-    rc=xhci_hid_arm(device,dci);
+    int rc=xhci_hid_arm(device,dci);
     kernel_spin_unlock_irqrestore(&controller->event_lock,flags);
     return rc;
 }
@@ -89,6 +110,56 @@ static int add_endpoint(struct xhci_device *device,const struct usb_endpoint *en
     int rc=endpoint_allocate(device,dci,endpoint);if(rc)return rc;
     return xhci_context_endpoint(device->input.cpu,4096,controller->stride,device->usb.speed,
                                  endpoint,interrupt,device->endpoints[dci].dma.physical);
+}
+
+/** @brief Read and parse the complete configuration with its descriptor index. */
+static int read_configuration(struct usb_device *usb, uint8_t index, uint8_t *bytes,
+                              struct usb_config *config)
+{
+    uint32_t actual = 0;
+    uint16_t value = 0x200u | index;
+    int rc = xhci_request(usb, 0x80, 6, value, 0, bytes, 9, &actual);
+    if (rc) return rc;
+    if (actual != 9 || bytes[0] != 9 || bytes[1] != 2) return -EPROTO;
+    uint16_t total = bytes[2] | (uint16_t)bytes[3] << 8;
+    if (total < 9 || total > USB_MAX_CONFIG) return -EOPNOTSUPP;
+    rc = xhci_request(usb, 0x80, 6, value, 0, bytes, total, &actual);
+    if (rc) return rc;
+    if (actual != total) return -EPROTO;
+    return usb_parse_configuration(bytes, total, usb->speed, config);
+}
+
+/** @brief Select the RTL8153 vendor configuration even when CDC is listed first. */
+static int select_configuration(struct usb_device *usb, uint8_t count, uint8_t *bytes,
+                                struct usb_config *config)
+{
+#ifdef CONFIG_USB_RTL8153
+    if (rtl8153_usb_id(usb)) {
+        for (unsigned index = 0; index < count; ++index) {
+            int rc = read_configuration(usb, (uint8_t)index, bytes, config);
+            if (rc == -EOPNOTSUPP || rc == -EINVAL || rc == -EPROTO) continue;
+            if (rc) return rc;
+            unsigned matches = 0;
+            for (unsigned i = 0; i < config->count; ++i)
+                if (rtl8153_interface(usb, &config->interfaces[i])) ++matches;
+            if (matches == 1) return 0;
+        }
+        return -EOPNOTSUPP;
+    }
+#else
+    (void)count;
+#endif
+    return read_configuration(usb, 0, bytes, config);
+}
+
+static int classify(const struct usb_device *usb, const struct usb_config_interface *interface)
+{
+#ifdef CONFIG_USB_RTL8153
+    if (rtl8153_interface(usb, interface)) return XHCI_CLASS_RTL8153;
+#else
+    (void)usb;
+#endif
+    return xhci_classify_interface(interface);
 }
 
 /** @brief Enumerate a connection and bind the supported USB interfaces.
@@ -167,16 +238,8 @@ static int device_attach(struct xhci_controller *controller,uint8_t root_port,ui
     device->usb.product=descriptor[10]|(uint16_t)descriptor[11]<<8;
     uint8_t *bytes=kernel_malloc(USB_MAX_CONFIG);struct usb_config *config=kernel_malloc(sizeof(*config));
     if(!bytes || !config){kernel_free(bytes);kernel_free(config);rc=-ENOMEM;goto fail;}
-    rc=xhci_request(&device->usb,0x80,6,0x200,0,bytes,9,&actual);
-    if(!rc && actual!=9)rc=-EPROTO;
-    unsigned total=!rc ? bytes[2]|(unsigned)bytes[3]<<8 : 0;
-    if(!rc && (total<9 || total>USB_MAX_CONFIG)){*rejection=XHCI_REJECT_CONFIG;rc=-EOPNOTSUPP;}
-    if(!rc)rc=xhci_request(&device->usb,0x80,6,0x200,0,bytes,(uint16_t)total,&actual);
-    if(!rc && actual!=total)rc=-EPROTO;
-    if(!rc) {
-        rc=usb_parse_configuration(bytes,total,speed,config);
-        if(rc==-EOPNOTSUPP)*rejection=XHCI_REJECT_CONFIG;
-    }
+    rc=select_configuration(&device->usb, descriptor[17], bytes, config);
+    if(rc==-EOPNOTSUPP)*rejection=XHCI_REJECT_CONFIG;
     kernel_free(bytes);
     if(rc){kernel_free(config);goto fail;}
     bool hub_device=descriptor[4]==9;
@@ -195,10 +258,14 @@ static int device_attach(struct xhci_controller *controller,uint8_t root_port,ui
     input[1]=1u;input[stride]=output[0];input[stride+1]=output[1];input[stride+2]=output[2];
     for(unsigned i=0;i<config->count && !rc;++i) {
         const struct usb_config_interface *interface=&config->interfaces[i];
-        int kind=xhci_classify_interface(interface);
+        int kind=classify(&device->usb,interface);
         if(kind<0){if(kind==-EOPNOTSUPP && interface->class_code==9)*rejection=XHCI_REJECT_HUB;
             rc=kind;break;}
-        if(kind==1) {
+        if(kind==1
+#ifdef CONFIG_USB_RTL8153
+           || kind==XHCI_CLASS_RTL8153
+#endif
+          ) {
             rc=add_endpoint(device,&interface->in,false);
             if(!rc)rc=add_endpoint(device,&interface->out,false);
             if(!rc)++selected;
@@ -233,7 +300,7 @@ static int device_attach(struct xhci_controller *controller,uint8_t root_port,ui
     int bind_error=0;
     if(!rc)for(unsigned i=0;i<config->count;++i) {
         const struct usb_config_interface *interface=&config->interfaces[i];
-        int kind=xhci_classify_interface(interface),result=0;
+        int kind=classify(&device->usb,interface),result=0;
         if(kind==1) {
             struct usb_storage *storage=NULL;
             result=usb_storage_probe(&device->usb,interface->number,interface->in,interface->out,&storage);
@@ -244,6 +311,9 @@ static int device_attach(struct xhci_controller *controller,uint8_t root_port,ui
             if(printer)device->printers[device->printer_count++]=printer;
         } else if(kind==2 || kind==3)result=hid_start(device,interface);
         else if(kind==4)result=xhci_hub_start(device);
+#ifdef CONFIG_USB_RTL8153
+        else if(kind==XHCI_CLASS_RTL8153)result=xhci_ethernet_attach(device,interface);
+#endif
         else continue;
         if(!result)++bound;
         else {
@@ -316,6 +386,9 @@ static bool has_child(struct xhci_device *device)
 
 static void release_device(struct xhci_device *device)
 {
+#ifdef CONFIG_USB_RTL8153
+    xhci_ethernet_release(device);
+#endif
     for(unsigned i=0;i<device->storage_count;++i)usb_storage_release(device->storage[i]);
     for(unsigned i=0;i<device->printer_count;++i)usb_printer_release(device->printers[i]);
     for(unsigned dci=1;dci<XHCI_ENDPOINTS;++dci) {
@@ -345,6 +418,9 @@ void xhci_devices_collect(struct xhci_controller *controller)
             }
         }
         bool busy=false;
+#ifdef CONFIG_USB_RTL8153
+        if(xhci_ethernet_detach(device))busy=true;
+#endif
         for(unsigned i=0;i<device->storage_count;++i)
             if(usb_storage_disconnect(device->storage[i]))busy=true;
         for(unsigned i=0;i<device->printer_count;++i)

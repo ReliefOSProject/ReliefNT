@@ -18,6 +18,7 @@ Protocol Speed ID 选择速度，不能由控制器存在推断设备速度。``
 对应支持的 5 Gbit/s SuperSpeed；``speed=SUPER_PLUS`` 对应受支持的 USB 3.1
 和 3.2 SuperSpeedPlus 协议速率。两者使用相同的 512 字节 EP0 和已支持的
 SuperSpeed companion、bulk 和 interrupt 端点规则。
+``CONFIG_USB_RTL8153`` 还为 xHCI 启用 :doc:`rtl8153` USB 有线网络。
 
 显式 PSI 要求已支持的 USB 协议版本、对称全双工链路及有效 LP/速率组合：
 USB 3.1 的 LP=1 接受 10 Gbit/s，USB 3.2 的 LP=1 接受 10/20 Gbit/s；其他
@@ -41,10 +42,12 @@ Gbit/s）。这些值是协议能力声明，不是实测吞吐量；驱动不�
 streams、等时传输或任意 HID report descriptor 解释器，也不涵盖 USB4、Type-C
 供电/角色切换或 USB 电气认证。
 
-HID 支持 boot subclass 的键盘和相对鼠标，选择 boot protocol 后使用标准
-8 字节键盘报告和至少 3 字节鼠标报告。鼠标 Y 方向为 USB 的向下为正，
-移除设备时释放仍按下的键和按钮，输出使用已有 Linux evdev 输入 ABI。
-非 boot/NKRO 键盘、仅支持绝对坐标的数位板不属于当前支持范围。
+HID 键盘使用标准的 8 字节 Boot 报告。xHCI、EHCI 和 UHCI 的相对鼠标优先按
+HID 1.11 报告描述符解析 Generic Desktop Mouse 集合，识别相对 X、Y、垂直
+滚轮及前三个按钮，支持有编号的报告。垂直滚轮输出 Linux evdev 的
+``REL_WHEEL``，鼠标 Y 向下为正。具有 Boot 接口的鼠标在描述符无法解析时
+使用标准 3 字节 Boot 报告。移除设备时释放仍按下的键和按钮。
+非 Boot/NKRO 键盘、仅支持绝对坐标的数位板、水平和高分辨率滚轮尚不支持。
 
 xHCI Hub
 ========

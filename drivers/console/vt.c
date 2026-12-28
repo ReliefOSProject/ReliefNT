@@ -52,17 +52,6 @@ static struct console_vt_surface *fb_console_vt_surface(uint32_t number)
     return surface;
 }
 
-/** @brief Copy only visible pixels; framebuffer pitch padding is not screen content. */
-static void fb_console_copy_surface(const struct framebuffer *destination,
-                                     const struct framebuffer *source)
-{
-    if (destination->pixels == source->pixels) return;
-    size_t bytes = (size_t)source->width * source->bytes_per_pixel;
-    for (uint32_t row = 0; row < source->height; ++row)
-        __builtin_memcpy((uint8_t *)destination->pixels + (size_t)row * destination->pitch,
-                         (const uint8_t *)source->pixels + (size_t)row * source->pitch, bytes);
-}
-
 /** @brief Retain both pixel pages and their cursor/rendition state, including
  * when an application writes while its VT is hidden. Allocation failure leaves
  * the current screen intact. The ANSI parser belongs to the terminal stream.
@@ -252,17 +241,17 @@ static bool console_restore_graphic_frame(uint32_t number)
 }
 
 /**
- * @brief Append terminal output to its own VT history and paint only the active text VT.
+ * @brief Append terminal output and render it without publishing the screen.
  * @param number Virtual terminal from one through six.
  * @param s Bytes to append; need not be NUL terminated.
  * @param len Number of bytes to append.
  */
-void console_vt_write(uint32_t number, const char *s, size_t len)
+void console_vt_append(uint32_t number, const char *s, size_t len)
 {
     if (!s || number < 1u || number > CONSOLE_VT_COUNT) return;
     if (console_vga_text_mode) { vga_console_write(number,s,len); return; }
-    if (number == console_active_vt && !console_vt_graphical)
-        fb_console_hide_tty_cursor();
+    bool visible = number == console_active_vt && !console_vt_graphical;
+    if (visible) fb_console_hide_tty_cursor();
     else fb_console_write_background(number, s, len);
     struct console_vt_text *screen = &vt_text[number - 1u];
     for (size_t i = 0; i < len; ++i) {
@@ -274,10 +263,21 @@ void console_vt_write(uint32_t number, const char *s, size_t len)
             screen->length -= drop;
         }
         screen->bytes[screen->length++] = s[i];
-        if (number == console_active_vt && !console_vt_graphical)
-            fb_console_ansi_feed(s[i]);
+        if (visible) fb_console_ansi_feed(s[i]);
     }
-    if (number == console_active_vt && !console_vt_graphical) console_present();
+}
+
+void console_vt_flush(uint32_t number)
+{
+    if (number && number <= CONSOLE_VT_COUNT && number == console_active_vt && !console_vt_graphical)
+        console_present();
+}
+
+void console_vt_write(uint32_t number, const char *s, size_t len)
+{
+    if (!s) return;
+    console_vt_append(number, s, len);
+    console_vt_flush(number);
 }
 
 /**

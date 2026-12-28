@@ -88,7 +88,7 @@ vDSO 使用其专用 PIC/链接参数，只有 ``vdso_blob.o`` 进入内核归�
 宿主工具使用 ``tools/host/Kbuild``；运行时宿主 fixture 由
 ``tools/tests/Kbuild`` 一次构建，避免并行目标重复写共享对象。
 
-产物路径保持为 ``O/generated/system/{kernel.sys,kernel.debug}``。
+产物路径保持为 ``O/generated/system/{rntImage,kernel.debug}``。
 父仓继续通过原有 ``make kernel``、``make image-vmdk`` 等目标集成。
 
 .. code-block:: sh

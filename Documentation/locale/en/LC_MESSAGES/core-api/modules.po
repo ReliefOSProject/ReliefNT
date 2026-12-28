@@ -248,10 +248,10 @@ msgstr ""
 "targets from writing shared objects repeatedly."
 
 msgid ""
-"产物路径保持为 ``O/generated/system/{kernel.sys,kernel.debug}``。 父仓继续通过原有 ``make "
+"产物路径保持为 ``O/generated/system/{rntImage,kernel.debug}``。 父仓继续通过原有 ``make "
 "kernel``、``make image-vmdk`` 等目标集成。"
 msgstr ""
-"Product paths remain ``O/generated/system/{kernel.sys,kernel.debug}``. The "
+"Product paths remain ``O/generated/system/{rntImage,kernel.debug}``. The "
 "parent repository continues integration through existing targets such as "
 "``make kernel`` and ``make image-vmdk``."
 

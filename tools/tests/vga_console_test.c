@@ -22,6 +22,13 @@ void pty_vt_reply(uint32_t vt,const char *bytes,size_t len)
 int main(void)
 {
     framebuffer_reference_main();
+    /* Finish the printk overflow scenario before starting a separate VGA boot. */
+    console_log_configure("log=none");
+    while (console_sequence < kmsg_next_sequence()) {
+        uint64_t previous_sequence = console_sequence;
+        assert(console_log_flush() && console_sequence > previous_sequence);
+    }
+    console_log_configure(NULL);
     assert(!console_vga_text_mode);
     assert(!vga_console_requested(NULL) && !vga_console_requested("xconsole=vga"));
     assert(!vga_console_requested("console=vga-extra"));
@@ -42,6 +49,14 @@ int main(void)
     console_vt_activate(1,false);
     console_vt_write(1,"\033[2J\033[Hone",11);
     assert((aperture[0]&255)=='o');
+    unsigned before_batch = presents;
+    console_vt_append(1, " ", 1);
+    console_vt_append(1, "more", 4);
+    assert(presents == before_batch && (aperture[4] & 255) == ' ');
+    console_vt_flush(2);
+    assert(presents == before_batch);
+    console_vt_flush(1);
+    assert(presents == before_batch + 1 && (aperture[4] & 255) == 'm');
     char key[8];
     assert(vga_console_key(1,72,1,key)==3 && !memcmp(key,"\033[A",3));
     console_vt_write(1,"\033[?1h",5);

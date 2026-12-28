@@ -27,6 +27,16 @@ bool console_log_would_show(unsigned priority);
 void console_serial_write_len(const char *s, size_t len);
 /** @brief Record text emitted by a VT and paint it only while that VT is visible. */
 void console_vt_write(uint32_t number, const char *s, size_t len);
+/** @brief Render a chunk without publishing the display.
+ * @param number One-based destination VT.
+ * @param s Bytes to append, with no required terminator. @param len Byte count.
+ * Caller holds TTY execution ownership through the final console_vt_flush().
+ */
+void console_vt_append(uint32_t number, const char *s, size_t len);
+/** @brief Publish pending changes if the given VT owns the text display.
+ * @param number One-based destination VT. Caller holds TTY execution ownership.
+ */
+void console_vt_flush(uint32_t number);
 /** @brief Present the active text VT or yield the framebuffer to graphics. */
 void console_vt_activate(uint32_t number, bool graphical);
 /** @brief True when the hardware VGA terminal was successfully bound. */

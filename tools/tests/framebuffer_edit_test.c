@@ -286,6 +286,42 @@ static void test_resized_alternate(void)
     puts("PASS framebuffer alternate pages survive layout reconstruction without duplicate terminal replies");
 }
 
+static void test_rotated_rows(void)
+{
+    fb.width = 96;
+    fb.height = 53;
+    fb.pitch = fb.width * fb.bytes_per_pixel + 13;
+    memset(storage, 0xa5, sizeof(storage));
+    console_vt_activate(2, false);
+    reset_screen();
+
+    size_t bytes = (size_t)fb.pitch * fb.height;
+    memcpy(expected_pixels, fb.pixels, bytes);
+    static const char first[] = "0\r\n1\r\n2\r\n3\r\n4\r\n";
+    static const char second[] = "5\r\n6\r\n7";
+    console_vt_append(2, first, sizeof(first) - 1);
+    console_vt_append(2, second, sizeof(second) - 1);
+    assert(visible_scroll_offset == 2 * RELIEFOS_FONT_H);
+    assert(!memcmp(expected_pixels, fb.pixels, bytes));
+    console_vt_flush(2);
+
+    /* Reverse-scroll across the physical wrap, then edit and display a cursor. */
+    write_text(2, "\033[1;2r\033[H\033M\033[r\033[2;2H\033[@X\033[?25h");
+    assert(visible_scroll_offset == 2 * RELIEFOS_FONT_H && fb_console_tty_cursor_visible);
+    memcpy(expected_pixels, fb.pixels, bytes);
+    write_text(2, "\033[?1049hALT\033[?1049l");
+    assert(!memcmp(expected_pixels, fb.pixels, bytes));
+    console_vt_activate(3, false);
+    console_vt_activate(2, false);
+    assert(!memcmp(expected_pixels, fb.pixels, bytes));
+
+    reset_screen();
+    write_text(2, "\033[2;1H5X\033[3;1H7\033[2;3H\033[?25h");
+    assert(!memcmp(expected_pixels, fb.pixels, bytes));
+    check_guards();
+    puts("PASS framebuffer wrapped rows, batched display, partial reverse scroll, cursor and VT page restoration");
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2);
@@ -310,5 +346,6 @@ int main(int argc, char **argv)
     test_replies_and_failed_alternate();
     test_offsets();
     test_resized_alternate();
+    test_rotated_rows();
     return 0;
 }

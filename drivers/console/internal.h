@@ -261,6 +261,12 @@ const struct framebuffer *fb_console_framebuffer(void);
  */
 bool fb_console_allocate_surface(struct framebuffer *frame, const struct framebuffer *display);
 
+/** @brief Copy a matching surface in logical screen order, excluding pitch padding.
+ * @param destination Writable text surface. @param source Readable text surface.
+ */
+void fb_console_copy_surface(const struct framebuffer *destination,
+                             const struct framebuffer *source);
+
 /** @brief Prepare RAM for a full repaint of the visible text console.
  * Serialized by the console owner. Allocation failure keeps direct rendering.
  */
@@ -387,14 +393,6 @@ void console_log_configure(const char *cmdline);
  * @param len Number of bytes to mirror; s need not be NUL-terminated.
  */
 void console_serial_write_len(const char *s, size_t len);
-
-/**
- * @brief Append terminal output to its own VT history and paint only the active text VT.
- * @param number Virtual terminal from one through six.
- * @param s Bytes to append; need not be NUL terminated.
- * @param len Number of bytes to append.
- */
-void console_vt_write(uint32_t number, const char *s, size_t len);
 
 /**
  * @brief Select the framebuffer owner and restore a VT's text state when visible.

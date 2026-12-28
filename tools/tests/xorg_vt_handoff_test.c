@@ -53,6 +53,9 @@ void console_vt_activate(uint32_t number, bool graphical)
 { shown_vt = number; shown_graphical = graphical ? 1u : 0u; ++display_activations; }
 void console_vt_write(uint32_t number, const char *text, size_t count)
 { (void)number; (void)text; (void)count; }
+void console_vt_append(uint32_t number, const char *text, size_t count)
+{ console_vt_write(number, text, count); }
+void console_vt_flush(uint32_t number) { (void)number; }
 void console_printf(const char *format, ...) { (void)format; }
 
 /* This handoff fixture has no DRM KMS owner to release on a VT switch. */

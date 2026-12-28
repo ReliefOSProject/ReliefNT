@@ -602,7 +602,7 @@ int64_t pty_write_output(uint32_t pty_id, const char *buffer, uint32_t length)
         for (uint32_t j = 0; j < count; ++j) {
             if (staged_length == sizeof(staged)) {
                 if (session->console) {
-                    console_vt_write(pty_id, staged, staged_length);
+                    console_vt_append(pty_id, staged, staged_length);
                 } else {
                     (void)ring_push(session->output, PTY_OUTPUT_CAP,
                                     &session->output_head, &session->output_tail,
@@ -616,7 +616,9 @@ int64_t pty_write_output(uint32_t pty_id, const char *buffer, uint32_t length)
     }
     if (staged_length) {
         if (session->console) {
-            console_vt_write(pty_id, staged, staged_length);
+            /* Publish once after all translated chunks in this write. */
+            console_vt_append(pty_id, staged, staged_length);
+            console_vt_flush(pty_id);
         } else {
             (void)ring_push(session->output, PTY_OUTPUT_CAP,
                             &session->output_head, &session->output_tail,

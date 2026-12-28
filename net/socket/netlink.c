@@ -130,7 +130,7 @@ struct nl_link_state {
     char name[NET_IF_NAME_LEN];
     uint8_t mac[6];
     uint8_t addr_gen_mode;
-    bool up, active, wireless, dormant;
+    bool up, active, wireless, dormant, usb;
 };
 /** @brief Change baseline borrowed from a namespace's retained route subscribers. */
 struct nl_snapshot {
@@ -430,7 +430,7 @@ static int nl_link_snapshot(struct nl_builder *b, uint32_t seq, bool multi,
         nl_attr(b,start,IFLA_MTU,&link->mtu,sizeof(link->mtu)) ||
         nl_attr(b,start,IFLA_ADDRESS,index == 1 ? zero : link->mac,6) ||
         nl_attr(b,start,IFLA_BROADCAST,index == 1 ? zero : broadcast,6)) return -LINUX_ENOBUFS;
-    if (link->wireless) {
+    if (link->wireless || link->usb) {
         uint8_t carrier = link->active;
         uint8_t operstate = !link->up || !link->active ? 2 : link->dormant ? 5 : 6;
         if (nl_attr(b, start, IFLA_CARRIER, &carrier, sizeof(carrier)) ||
@@ -475,7 +475,7 @@ static int nl_read_link(struct net_namespace *ns, uint32_t index, struct nl_link
         .peer_index = iface->peer ? iface->peer->index : 0,
         .address = iface->config.local_ip, .mask = iface->config.subnet_mask,
         .broadcast = iface->broadcast, .policy = iface->ipv4_address,
-        .up = iface->up,
+        .up = iface->up, .usb = iface->device.bus_type == RELIEFNT_NETDEV_BUS_USB,
     };
     if (!net_interface_name(ns, index, link->name)) return -LINUX_ENODEV;
     int mode;

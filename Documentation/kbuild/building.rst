@@ -40,7 +40,7 @@ newc 或 crc CPIO 归档。文件名字段允许在终止符后附加 NUL，
 产物与版本
 ==========
 
-产物在 O/generated/system：kernel.sys、kernel.debug。
+产物在 O/generated/system：rntImage、kernel.debug。
 vDSO 有独立 PIC/链接参数，仅嵌入对象进入内核。headers_install 按白名单导出，
 install 发布带摘要的清单，不消费父仓私有实现。
 

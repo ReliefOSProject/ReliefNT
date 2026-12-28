@@ -65,10 +65,10 @@ msgid "产物与版本"
 msgstr "成果物とバージョン"
 
 msgid ""
-"产物在 O/generated/system：kernel.sys、kernel.debug。 vDSO 有独立 PIC/链接参数，仅嵌入对象进入内核。headers_install "
+"产物在 O/generated/system：rntImage、kernel.debug。 vDSO 有独立 PIC/链接参数，仅嵌入对象进入内核。headers_install "
 "按白名单导出， install 发布带摘要的清单，不消费父仓私有实现。"
 msgstr ""
-"成果物は O/generated/system の kernel.sys と kernel.debug です。vDSO は独立した "
+"成果物は O/generated/system の rntImage と kernel.debug です。vDSO は独立した "
 "PIC／リンクパラメーターを使い、埋め込み用オブジェクトだけがカーネルに入ります。headers_install は許可リストに従ってエクスポートし、install "
 "はダイジェスト付きマニフェストを公開します。親リポジトリーの非公開実装は使用しません。"
 

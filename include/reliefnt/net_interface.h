@@ -44,6 +44,12 @@ struct net_interface {
     struct net_proc_counters counters;
 };
 
+/** @brief Check whether the interface has a published PCI sysfs parent. */
+static inline bool net_interface_has_pci_parent(const struct net_interface *iface)
+{
+    return iface->device.present && iface->device.bus_type == RELIEFNT_NETDEV_BUS_PCI;
+}
+
 struct net_veth_config {
     struct net_namespace *net_ns;
     const char *name;

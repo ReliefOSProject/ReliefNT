@@ -9,6 +9,7 @@
 struct usb_config_interface {
     uint8_t number, class_code, subclass, protocol, endpoint_count;
     bool unsupported_endpoint;
+    uint16_t hid_report_size;
     struct usb_endpoint in, out, interrupt;
 };
 struct usb_config {

@@ -53,8 +53,9 @@
 #define UHCI_TD_INTERRUPT (1u << 24)
 #define UHCI_TD_LOW_SPEED (1u << 26)
 #define UHCI_TD_ERROR_COUNT (3u << 27)
+#define UHCI_TD_STALLED (1u << 22)
 #define UHCI_TD_FATAL ((1u << 17) | (1u << 18) | (1u << 20) | \
-                      (1u << 21) | (1u << 22))
+                      (1u << 21) | UHCI_TD_STALLED)
 
 #define UHCI_PID_OUT 0xe1u
 #define UHCI_PID_IN 0x69u
@@ -128,7 +129,7 @@ struct uhci_dma {
     uint8_t control_setup[8] __attribute__((aligned(16)));
     uint8_t control_data[USB_UHCI_MAX_CONFIG] __attribute__((aligned(16)));
     uint8_t transfer_data[USB_UHCI_MAX_CONFIG] __attribute__((aligned(16)));
-    uint8_t hid_reports[USB_UHCI_MAX_HID][8] __attribute__((aligned(16)));
+    uint8_t hid_reports[USB_UHCI_MAX_HID][64] __attribute__((aligned(16)));
 };
 
 struct uhci_controller {
@@ -366,38 +367,22 @@ static uint32_t uhci_token(uint8_t pid, uint8_t address, uint8_t endpoint,
            ((max_length & 0x7ffu) << 21);
 }
 
-static int uhci_td_failed(const struct uhci_td *td)
+/** @brief Wait for an owned control chain, including errors before the status TD. */
+static int uhci_wait_control(struct uhci_td *tds, unsigned count)
 {
-    return td && (td->status & UHCI_TD_FATAL) != 0;
-}
-
-/** @brief Wait for the owned status TD without depending on a device interrupt.
- * @param td Retained final status descriptor in the controller DMA run.
- * @param out_length Optional completion length output.
- * @return Zero, -EIO for completion error, or -ETIMEDOUT while DMA may remain live.
- * Task enumeration only; bounded PIT-assisted waits hold no spin/execution lock.
- */
-static int uhci_wait_control_td(struct uhci_td *td, uint32_t *out_length)
-{
-    if (!td) {
-        return -EINVAL;
-    }
+    unsigned next = 0;
     for (uint32_t spin = 0; spin < 500000u; ++spin) {
 #ifdef UHCI_TESTING
         extern void uhci_test_control_progress(void);
         uhci_test_control_progress();
 #endif
-        uint32_t status = td->status;
-        if (!(status & UHCI_TD_ACTIVE)) {
-            uint32_t actual = status & 0x7ffu;
-            if (uhci_td_failed(td)) {
-                return -EIO;
-            }
-            if (out_length) {
-                *out_length = actual == 0x7ffu ? 0 : actual + 1u;
-            }
-            return 0;
+        for (; next < count; ++next) {
+            uint32_t status = tds[next].status;
+            if (status & UHCI_TD_ACTIVE) break;
+            if (status & UHCI_TD_STALLED) return -EPIPE;
+            if (status & UHCI_TD_FATAL) return -EIO;
         }
+        if (next == count) return 0;
 #ifndef UHCI_TESTING
         if ((spin & 0x3ffu) == 0) {
             /* UHCI completion does not need an IRQ here; use the PIT to
@@ -423,7 +408,8 @@ static int uhci_wait_control_td(struct uhci_td *td, uint32_t *out_length)
  */
 static int uhci_control_transfer(struct uhci_controller *controller, uint8_t address,
                                  uint8_t low_speed, uint8_t max_packet,
-                                 const uint8_t setup[8], void *data, uint16_t length)
+                                 const uint8_t setup[8], void *data, uint16_t length,
+                                 uint32_t *received)
 {
     uint32_t controller_id;
     struct uhci_qh *qh;
@@ -433,7 +419,6 @@ static int uhci_control_transfer(struct uhci_controller *controller, uint8_t add
     uint8_t data_pid;
     uint8_t status_pid;
     uint8_t toggle = 0;
-    uint32_t actual = 0;
     if (!controller || !controller->dma || !setup || length > USB_UHCI_MAX_CONFIG ||
         (length && !data) ||
         (max_packet!=8 && max_packet!=16 && max_packet!=32 && max_packet!=64)) {
@@ -498,13 +483,18 @@ static int uhci_control_transfer(struct uhci_controller *controller, uint8_t add
     tds[td_count - 1u].link = UHCI_LINK_TERMINATE;
     qh->element = usb_phys(tds);
     __asm__ volatile("mfence" ::: "memory");
-    int error=uhci_wait_control_td(&tds[td_count - 1u], &actual);
+    int error=uhci_wait_control(tds, td_count);
     if (error) {
         qh->element = UHCI_LINK_TERMINATE;
         if(error==-ETIMEDOUT)controller->control_failed=1;
         return error;
     }
     qh->element = UHCI_LINK_TERMINATE;
+    if (received) {
+        *received = 0;
+        for (unsigned i = 1; i + 1 < td_count; ++i)
+            *received += (tds[i].status + 1u) & 0x7ffu;
+    }
     if(setup[0]&0x80u) usb_memcpy(data,transfer,length);
     return 0;
 }
@@ -531,7 +521,7 @@ static int usb_control_no_data(struct uhci_controller *controller, uint8_t addre
     uint8_t setup[8];
     usb_setup_request(setup, request_type, request, value, index, 0);
     return uhci_control_transfer(controller, address, low_speed, max_packet,
-                                 setup, 0, 0);
+                                 setup, 0, 0, NULL);
 }
 
 static int usb_control_in_type(struct uhci_controller *controller, uint8_t address,
@@ -543,7 +533,7 @@ static int usb_control_in_type(struct uhci_controller *controller, uint8_t addre
     uint8_t setup[8];
     usb_setup_request(setup, request_type, request, value, index, length);
     return uhci_control_transfer(controller, address, low_speed, max_packet,
-                                 setup, data, length);
+                                 setup, data, length, NULL);
 }
 
 static int usb_control_in(struct uhci_controller *controller, uint8_t address,
@@ -562,7 +552,7 @@ static void usb_hid_keyboard_report(struct usb_hid_device *device,
 /** @brief Deliver USB mouse coordinates with USB's positive-down Y convention. */
 static void usb_hid_mouse_report(struct usb_hid_device *device,
                                  const uint8_t *report, uint32_t length)
-{ usb_hid_boot_mouse(&device->input, report, length); }
+{ usb_hid_mouse(&device->input, report, length); }
 
 static int uhci_enumerate_device(uint32_t controller_id, uint8_t root_port,
                                  uint8_t parent_address, uint8_t parent_low_speed,
@@ -626,7 +616,8 @@ static int uhci_enumerate_device(uint32_t controller_id, uint8_t root_port,
         uint8_t interface_number;
         uint8_t protocol;
         uint8_t endpoint;
-        uint16_t max_packet;
+        uint16_t max_packet, report_size;
+        bool boot;
     } pending[USB_UHCI_MAX_HID];
     uint8_t *data = uhci_controllers[controller_id].dma->control_data;
     uint8_t low_speed;
@@ -706,16 +697,21 @@ static int uhci_enumerate_device(uint32_t controller_id, uint8_t root_port,
             if (class_code == USB_CLASS_HUB && !hub_found) {
                 hub_found = 1;
             }
-            if (class_code == USB_CLASS_HID && subclass == USB_HID_SUBCLASS_BOOT &&
-                (protocol == USB_HID_PROTOCOL_KEYBOARD || protocol == USB_HID_PROTOCOL_MOUSE) &&
-                pending_count < USB_UHCI_MAX_HID) {
+            bool boot = subclass == USB_HID_SUBCLASS_BOOT &&
+                (protocol == USB_HID_PROTOCOL_KEYBOARD || protocol == USB_HID_PROTOCOL_MOUSE);
+            if (class_code == USB_CLASS_HID && !data[offset + 3u] &&
+                (boot || (!subclass && !protocol)) && pending_count < USB_UHCI_MAX_HID) {
                 current_hid = (int)pending_count;
                 pending[pending_count].interface_number = data[offset + 2u];
                 pending[pending_count].protocol = protocol;
                 pending[pending_count].endpoint = 0;
-                pending[pending_count].max_packet = 8;
+                pending[pending_count].max_packet = 0;
+                pending[pending_count].report_size = 0;
+                pending[pending_count].boot = boot;
                 ++pending_count;
             }
+        } else if (type == 0x21 && current_hid >= 0) {
+            pending[current_hid].report_size = usb_hid_report_size(data + offset, length);
         } else if (type == 5 && length >= 7 && current_hid >= 0) {
             uint8_t endpoint = data[offset + 2u];
             uint8_t attributes = data[offset + 3u];
@@ -726,9 +722,8 @@ static int uhci_enumerate_device(uint32_t controller_id, uint8_t root_port,
                     ((uint16_t)data[offset + 4u] |
                      ((uint16_t)data[offset + 5u] << 8)) & 0x07ffu;
                 if (!pending[current_hid].max_packet ||
-                    pending[current_hid].max_packet > 8) {
-                    pending[current_hid].max_packet = 8;
-                }
+                    pending[current_hid].max_packet > (low_speed ? 8 : 64))
+                    pending[current_hid].endpoint = 0;
             }
         }
         offset += length;
@@ -767,16 +762,31 @@ static int uhci_enumerate_device(uint32_t controller_id, uint8_t root_port,
         if (!pending[i].endpoint || controller->qh_count >= USB_UHCI_QH_COUNT) {
             continue;
         }
-        if (usb_control_no_data(controller, address, low_speed, max_packet,
-                                0x21u, USB_REQ_SET_PROTOCOL, 0,
-                                pending[i].interface_number) < 0 ||
-            usb_control_no_data(controller, address, low_speed, max_packet,
-                                0x21u, USB_REQ_SET_IDLE, 0,
+        struct usb_hid_state input = {0};
+        uint16_t report_size = pending[i].report_size;
+        if (pending[i].protocol != USB_HID_PROTOCOL_KEYBOARD && report_size &&
+            report_size <= USB_HID_MAX_REPORT_DESCRIPTOR) {
+            uint8_t setup[8];
+            uint32_t actual;
+            usb_setup_request(setup, 0x81u, USB_REQ_GET_DESCRIPTOR, 0x2200u,
+                              pending[i].interface_number, report_size);
+            int result = uhci_control_transfer(controller, address, low_speed, max_packet,
+                                               setup, data, report_size, &actual);
+            if (!result && actual == report_size)
+                usb_hid_mouse_parse(&input, data, actual, pending[i].max_packet);
+            else if (result && result != -EPIPE) continue;
+        }
+        if (!pending[i].boot && !input.mouse_layout_count) continue;
+        if (pending[i].boot && usb_control_no_data(controller, address, low_speed, max_packet,
+                                0x21u, USB_REQ_SET_PROTOCOL, input.mouse_layout_count != 0,
                                 pending[i].interface_number) < 0) {
             console_error("[usb] UHCI port=%u HID interface=%u protocol setup failed\n",
                            port, pending[i].interface_number);
             continue;
         }
+        int idle = usb_control_no_data(controller, address, low_speed, max_packet,
+                                0x21u, USB_REQ_SET_IDLE, 0, pending[i].interface_number);
+        if (idle < 0 && idle != -EPIPE) continue;
         qh_index = controller->qh_count;
         if (uhci_schedule_add(controller_id, qh_index) < 0) {
             console_error("[usb] UHCI port=%u HID interface=%u schedule full\n",
@@ -787,7 +797,8 @@ static int uhci_enumerate_device(uint32_t controller_id, uint8_t root_port,
         usb_memzero(device, sizeof(*device));
         device->used = 1;
         device->keyboard = pending[i].protocol == USB_HID_PROTOCOL_KEYBOARD;
-        device->mouse = pending[i].protocol == USB_HID_PROTOCOL_MOUSE;
+        device->mouse = !device->keyboard;
+        device->input = input;
         device->controller = (uint8_t)controller_id;
         device->address = address;
         device->low_speed = low_speed;

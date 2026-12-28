@@ -223,14 +223,14 @@ class KbuildModules(unittest.TestCase):
         self.assertFalse((stage / "lib/modules" / newer / "updates/external.ko").exists())
         # The fully disabled configuration has valid builtin metadata and no
         # module products. A second O cannot disturb the first output's files.
-        saved_provider = (self.output / "generated/system/kernel.sys").read_bytes()
+        saved_provider = (self.output / "generated/system/rntImage").read_bytes()
         second = self.directory / "disabled"
         self.make("defconfig", "O=" + str(second))
         disabled_config = second / ".config"
         disabled_config.write_text(disabled_config.read_text().replace("CONFIG_MODULES=y", "# CONFIG_MODULES is not set"))
         identity = ["RELIEFNT_SOURCE_ID=identity-check", "SOURCE_DATE_EPOCH=1700000000"]
         self.make("olddefconfig", "modules_install", "O=" + str(second), "INSTALL_MOD_PATH=" + str(stage), *identity)
-        self.assertEqual(saved_provider, (self.output / "generated/system/kernel.sys").read_bytes())
+        self.assertEqual(saved_provider, (self.output / "generated/system/rntImage").read_bytes())
         self.assertFalse((second / "modules.order").read_text().strip())
         self.make("modules", "O="+str(second), "M="+str(external), *identity, success=False)
         # A source archive without .git retains the ABI identity when the
@@ -264,7 +264,7 @@ class KbuildModules(unittest.TestCase):
         self.assertIn("CONFIG_SND_ENS1371=m", all_config)
         self.assertTrue((allmods / "drivers/sound/ac97/ac97.ko").is_file())
         self.assertTrue((allmods / "drivers/sound/es1371/es1371.ko").is_file())
-        symbols = subprocess.check_output(["llvm-nm", str(allmods / "generated/system/kernel.sys")], text=True)
+        symbols = subprocess.check_output(["llvm-nm", str(allmods / "generated/system/rntImage")], text=True)
         self.assertNotIn(" e1000_driver_module", symbols)
         self.assertNotIn(" rtl8139_driver_module", symbols)
         self.assertNotIn(" hda_driver_module", symbols)

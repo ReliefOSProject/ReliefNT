@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <reliefnt/usb_descriptor.h>
+#include <reliefnt/usb_hid.h>
 #include <reliefnt/export.h>
 #include <linux/errno.h>
 
@@ -23,6 +24,18 @@ static bool endpoint_valid(uint8_t speed, uint8_t type, uint16_t packet, uint8_t
     }
     return true;
 }
+
+/** @brief Return the HID report length advertised by a class descriptor. */
+uint16_t usb_hid_report_size(const uint8_t *descriptor, uint8_t length)
+{
+    if (length < 6 || descriptor[1] != 0x21 || descriptor[5] > (length - 6) / 3)
+        return 0;
+    for (unsigned i = 6; i + 2 < 6u + 3u * descriptor[5]; i += 3)
+        if (descriptor[i] == 0x22)
+            return descriptor[i + 1] | (uint16_t)descriptor[i + 2] << 8;
+    return 0;
+}
+EXPORT_SYMBOL(usb_hid_report_size);
 
 /** @brief Parse bounded alternate-zero class interfaces from a complete configuration. */
 int usb_parse_configuration(const uint8_t *bytes, uint32_t length,
@@ -71,6 +84,8 @@ int usb_parse_configuration(const uint8_t *bytes, uint32_t length,
                     .endpoint_count = descriptor[4]};
                 expected = descriptor[4];
             }
+        } else if (descriptor[1] == 0x21 && interface && interface->class_code == 3) {
+            interface->hid_report_size = usb_hid_report_size(descriptor, descriptor[0]);
         } else if (descriptor[1] == 5 && interface) {
             if (descriptor[0] < 7 || !(descriptor[2] & 15u) || (descriptor[2] & 0x70u))
                 return -EINVAL;

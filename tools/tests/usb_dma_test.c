@@ -6,6 +6,7 @@
 #include "../../drivers/usb/uhci/usb_uhci.c"
 static void *backing;
 static uint64_t allocated_phys=0x900000;
+static int transfer_stall;
 static unsigned allocations,frees;
 static int mapping_fails,halt_stuck,master_stuck,teardown_error;
 static uint16_t pci_command=5,command_register;
@@ -68,6 +69,10 @@ void uhci_test_control_progress(void)
     struct uhci_td *tds=uhci_controllers[0].dma->control_tds;
     unsigned offset=0;
     for(unsigned i=0;i<USB_UHCI_MAX_CONTROL_TDS;++i) {
+        if (i == 1 && transfer_stall) {
+            tds[i].status = UHCI_TD_STALLED;
+            return;
+        }
         unsigned bytes=((tds[i].token>>21)&0x7ffu)+1u;
         if(bytes==2048)bytes=0;
         unsigned pid=tds[i].token&0xffu;
@@ -105,20 +110,24 @@ int main(void)
     controller->io_base=0x40;controller->ready=1;
     uhci_schedule_init(0);assert(frame_base==allocated_phys);
     uint8_t request[8]={0x80},data[16]={0};
-    assert(!uhci_control_transfer(controller,1,0,8,request,data,sizeof(data)));
+    assert(!uhci_control_transfer(controller,1,0,8,request,data,sizeof(data),NULL));
     for(unsigned n=0;n<sizeof(data);++n)assert(data[n]==(uint8_t)(0xa0u+n));
     request[0]=0;
     for(unsigned n=0;n<sizeof(data);++n)data[n]=(uint8_t)(0x30u+n);
-    assert(!uhci_control_transfer(controller,1,0,8,request,data,sizeof(data)));
+    assert(!uhci_control_transfer(controller,1,0,8,request,data,sizeof(data),NULL));
+    transfer_stall = 1;
+    assert(uhci_control_transfer(controller,1,0,8,request,data,sizeof(data),NULL)==-EPIPE);
+    transfer_stall = 0;
+    assert(!controller->control_failed);
     puts("PASS UHCI IN/OUT control buffers use owned DMA and copy stack data only at completion");
     uint8_t largest[USB_UHCI_MAX_CONFIG]={0};request[0]=0x80;
-    assert(!uhci_control_transfer(controller,1,0,8,request,largest,sizeof(largest)));
+    assert(!uhci_control_transfer(controller,1,0,8,request,largest,sizeof(largest),NULL));
     for(unsigned n=0;n<sizeof(largest);++n)assert(largest[n]==(uint8_t)(0xa0u+n));
     puts("PASS UHCI whole advertised configuration capacity fits endpoint-zero minimum packets");
     transfer_timeout=1;
-    assert(uhci_control_transfer(controller,1,0,8,request,data,sizeof(data))==-ETIMEDOUT);
+    assert(uhci_control_transfer(controller,1,0,8,request,data,sizeof(data),NULL)==-ETIMEDOUT);
     unsigned last_progress=progress_calls;
-    assert(uhci_control_transfer(controller,1,0,8,request,data,sizeof(data))==-EIO &&
+    assert(uhci_control_transfer(controller,1,0,8,request,data,sizeof(data),NULL)==-EIO &&
            progress_calls==last_progress && controller->control_failed);
     puts("PASS UHCI timed-out control DMA remains owned and cannot be overwritten by a new request");
     halt_stuck=1;

@@ -57,12 +57,15 @@ int ehci_periodic_rebuild(struct ehci_controller *controller)
     return count ? ehci_schedule_enable(controller,true,true) : 0;
 }
 
-/** @brief Select boot protocol and schedule the interface's interrupt IN endpoint. */
+/** @brief Select the HID protocol and schedule the interface's interrupt IN endpoint. */
 int ehci_hid_add(struct ehci_controller *controller, struct ehci_device *device,
                    const struct usb_config_interface *interface)
 {
-    if (interface->subclass!=1 || (interface->protocol!=1 && interface->protocol!=2) ||
-        !interface->interrupt.address || interface->interrupt.max_packet<(interface->protocol==1 ? 8 : 3))
+    bool boot = interface->subclass == 1 &&
+        (interface->protocol == 1 || interface->protocol == 2);
+    if ((!boot && (interface->subclass || interface->protocol || !interface->hid_report_size)) ||
+        !interface->interrupt.address || interface->interrupt.max_packet > sizeof(controller->dma->reports[0]) ||
+        (boot && interface->interrupt.max_packet < (interface->protocol == 1 ? 8 : 3)))
         return -EOPNOTSUPP;
     unsigned slot=0;
     while (slot<EHCI_MAX_HID && controller->hid[slot].device)++slot;
@@ -71,15 +74,29 @@ int ehci_hid_add(struct ehci_controller *controller, struct ehci_device *device,
     int rc=ehci_bandwidth_admit(controller,&device->usb,&interface->interrupt,&bandwidth);
     if(rc)return rc;
     uint32_t actual;
-    rc=ehci_request(&device->usb,0x21,11,0,interface->number,NULL,0,&actual);
-    if (rc)return rc;
-    /* SET_IDLE is optional; an unsupported request may STALL endpoint zero. */
-    rc=ehci_request(&device->usb,0x21,10,0,interface->number,NULL,0,&actual);
-    if (rc && rc!=-EPIPE)return rc;
+    struct usb_hid_state mouse = {0};
+    uint16_t report_size = interface->hid_report_size;
+    if (interface->protocol != 1 && report_size && report_size <= USB_HID_MAX_REPORT_DESCRIPTOR) {
+        uint8_t descriptor[USB_HID_MAX_REPORT_DESCRIPTOR];
+        int read = ehci_request(&device->usb, 0x81, 6, 0x2200, interface->number,
+                                     descriptor, report_size, &actual);
+        if (!read && actual == report_size)
+            usb_hid_mouse_parse(&mouse, descriptor, actual, interface->interrupt.max_packet);
+        else if (read && read != -EPIPE)
+            return read;
+    }
+    /* Report protocol is the HID default. Only boot interfaces implement SET_PROTOCOL. */
+    if (interface->subclass == 1) {
+        int protocol = ehci_request(&device->usb, 0x21, 11, mouse.mouse_layout_count != 0,
+                                         interface->number, NULL, 0, &actual);
+        if (protocol || actual) return protocol ? protocol : -EPROTO;
+    } else if (!mouse.mouse_layout_count) return -EOPNOTSUPP;
+    int idle = ehci_request(&device->usb, 0x21, 10, 0, interface->number, NULL, 0, &actual);
+    if (idle && idle != -EPIPE) return idle;
     rc=ehci_schedule_enable(controller,true,false);if(rc)return rc;
     struct ehci_hid *hid=&controller->hid[slot];
     *hid=(struct ehci_hid){.device=device,.endpoint=interface->interrupt,
-        .protocol=interface->protocol,.interface_number=interface->number,
+        .protocol=interface->protocol,.interface_number=interface->number,.input=mouse,
         .period=bandwidth.period,.phase=bandwidth.phase,.smask=bandwidth.smask,.cmask=bandwidth.cmask,
         .start_ns=bandwidth.start_ns,.complete_ns=bandwidth.complete_ns,.tt_ns=bandwidth.tt_ns};
     struct ehci_qh *qh=&controller->dma->hid_heads[slot];
@@ -113,7 +130,7 @@ void ehci_hid_poll(struct ehci_controller *controller)
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         const uint8_t *report=controller->dma->reports[slot];
         if (hid->protocol==1)usb_hid_boot_keyboard(&hid->input,report,actual);
-        else usb_hid_boot_mouse(&hid->input,report,actual);
+        else usb_hid_mouse(&hid->input,report,actual);
         hid->endpoint.toggle=token>>31;
         arm(controller,slot);
     }

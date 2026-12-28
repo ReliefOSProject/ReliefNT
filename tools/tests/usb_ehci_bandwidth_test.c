@@ -24,6 +24,10 @@ const struct framebuffer *framebuffer_get(void) { return &fb; }
 void console_log(enum console_log_level level,const char *format,...) { (void)level;(void)format; }
 void usb_hid_boot_release(struct usb_hid_state *state) { (void)state; }
 
+bool usb_hid_mouse_parse(struct usb_hid_state *state,const uint8_t *descriptor,
+                         uint32_t length,uint16_t packet_size)
+{(void)state;(void)descriptor;(void)length;(void)packet_size;return false;}
+
 static struct ehci_controller *make_controller(void)
 {
     struct ehci_controller *c=calloc(1,sizeof(*c));assert(c);

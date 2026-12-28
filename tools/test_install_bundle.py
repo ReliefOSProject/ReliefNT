@@ -39,7 +39,7 @@ class InstallBundle(unittest.TestCase):
             ownership.write_text("".join(hashlib.sha256(p.read_bytes()).hexdigest() + "  " +
                                           str(p.relative_to(modules)) + "\n"
                                           for p in sorted(modules.rglob("*")) if p.is_file()))
-            for name in ("kernel.sys", "kernel.debug"):
+            for name in ("rntImage", "kernel.debug"):
                 (dest / name).write_bytes(name.encode())
 
             def run():
@@ -52,14 +52,14 @@ class InstallBundle(unittest.TestCase):
             self.assertEqual(manifest["release"], release)
             self.assertEqual(manifest["modules"], [f"lib/modules/{release}/kernel/fs/ext4.ko"])
             self.assertEqual(manifest["configuration"]["EXT4_FS"], "m")
-            self.assertEqual(manifest["files"]["kernel.sys"]["sha256"],
-                             hashlib.sha256(b"kernel.sys").hexdigest())
+            self.assertEqual(manifest["files"]["rntImage"]["sha256"],
+                             hashlib.sha256(b"rntImage").hexdigest())
             before = (dest / "install.bundle.json").read_bytes()
             (modules / "kernel/fs/ext4.ko").write_bytes(b"corrupt")
             self.assertNotEqual(run().returncode, 0)
             self.assertEqual((dest / "install.bundle.json").read_bytes(), before)
             (modules / "config").unlink()
-            (modules / "config").symlink_to(dest / "kernel.sys")
+            (modules / "config").symlink_to(dest / "rntImage")
             self.assertNotEqual(run().returncode, 0)
 
 

@@ -137,7 +137,7 @@ int net_interface_device_path(struct net_namespace *ns,uint32_t index,
     char name[NET_IF_NAME_LEN];
     if(!iface || !net_interface_name(ns,index,name))return -ENODEV;
     struct text_stream text={.buffer=out,.capacity=NET_IF_DEVICE_PATH_LEN-1};
-    if(index==NET_IF_LOOPBACK || !iface->device.present)text_string(&text,"/devices/virtual");
+    if(!net_interface_has_pci_parent(iface))text_string(&text,"/devices/virtual");
     else {
         text_string(&text,"/devices/pci0000:00/0000:");
         text_hex(&text,iface->device.bus,2);text_string(&text,":");

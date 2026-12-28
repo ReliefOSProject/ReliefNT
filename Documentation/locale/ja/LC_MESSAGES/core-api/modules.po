@@ -207,10 +207,10 @@ msgstr ""
 "で一度だけビルドし、並列ターゲットによる共有オブジェクトへの重複書き込みを避けます。"
 
 msgid ""
-"产物路径保持为 ``O/generated/system/{kernel.sys,kernel.debug}``。 父仓继续通过原有 ``make "
+"产物路径保持为 ``O/generated/system/{rntImage,kernel.debug}``。 父仓继续通过原有 ``make "
 "kernel``、``make image-vmdk`` 等目标集成。"
 msgstr ""
-"成果物パスは ``O/generated/system/{kernel.sys,kernel.debug}`` のままです。親リポジトリは引き続き既存の"
+"成果物パスは ``O/generated/system/{rntImage,kernel.debug}`` のままです。親リポジトリは引き続き既存の"
 " ``make kernel``、``make image-vmdk`` などのターゲットで統合します。"
 
 msgid "迁移追溯与检查"
