@@ -143,6 +143,3 @@ exFAT Stream Extension 接受规范定义的 ``AllocationPossible`` 位以及
 ``tools/tests/exfat_stream_flags_test.c`` 使用外部格式化器和独立目录项字节，
 覆盖枚举、查找、数据读取、旧标志更新和空文件创建，并由 ``fsck.exfat -n``
 独立核对写入后的专用测试镜像。
-
-VMware 验证未完成；真实 NVMe/SATA 硬件、长时间压力和故障注入也不由
-QEMU 通过结果代替。

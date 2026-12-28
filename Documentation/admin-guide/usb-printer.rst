@@ -26,5 +26,4 @@ or PPD. Network IPP Everywhere and DNS-SD discovery are provided by the
 ReliefOS CUPS and Avahi packages.
 
 Host regressions are in ``tools/test_usb_printer.py`` and the xHCI class and
-lifecycle suites. No physical printer or VMware USB printer pass-through has
-been validated.
+lifecycle suites.

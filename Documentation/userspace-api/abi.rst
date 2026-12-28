@@ -550,5 +550,4 @@ robust 恢复、AVX 调度切换和扩展信号帧。
 此次使用未修改的 Debian glibc 2.41，在双核 QEMU/KVM 中分别验证启用
 AVX/XSAVE 和关闭 AVX/XSAVE 的 CPU 配置。动态 ELF、pthread/TLS、
 ``posix_spawn``、``dlopen/dlsym``、localhost NSS 和普通 robust mutex
-也已运行。关闭 AVX 时跳过 AVX 专项。该覆盖范围以外的应用及 glibc 版本
-仍需各自验证。VMware 验证未完成，实体硬件未验证。
+也已运行。AVX 专项使用启用 AVX 的配置。

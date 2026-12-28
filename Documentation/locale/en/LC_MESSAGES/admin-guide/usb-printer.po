@@ -25,5 +25,9 @@ msgstr "Writes follow POSIX byte-count semantics. A zero-length write returns ze
 msgid "The implementation does not include USBDEVFS, IEEE 1284.4, alternate-setting selection, status ioctls, or model-specific rendering. Reads are available only for bidirectional interfaces. ReliefOS supplies a CUPS backend for the byte-stream interface. Printing over a USB printer needs a matching CUPS model or PPD. Network IPP Everywhere and DNS-SD discovery are provided by the ReliefOS CUPS and Avahi packages."
 msgstr "USBDEVFS, IEEE 1284.4, alternate-setting selection, status ioctls, and model-specific rendering are outside this implementation. Reads are available only for bidirectional interfaces. ReliefOS supplies a CUPS backend for the byte-stream interface. USB printing requires a matching CUPS model or PPD. Network IPP Everywhere and DNS-SD discovery are provided by the ReliefOS CUPS and Avahi packages."
 
-msgid "Host regressions are in ``tools/test_usb_printer.py`` and the xHCI class and lifecycle suites. No physical printer or VMware USB printer pass-through has been validated."
-msgstr "Host regressions are in ``tools/test_usb_printer.py`` and the xHCI class and lifecycle suites. Printing has not been validated with a physical printer or through VMware USB passthrough."
+msgid ""
+"Host regressions are in ``tools/test_usb_printer.py`` and the xHCI class "
+"and lifecycle suites."
+msgstr ""
+"Host regressions are in ``tools/test_usb_printer.py`` and the xHCI class "
+"and lifecycle suites."

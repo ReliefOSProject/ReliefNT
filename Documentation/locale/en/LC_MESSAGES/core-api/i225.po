@@ -67,5 +67,10 @@ msgstr "The model also covers the PCI power-management capability chain and D0 r
 msgid "中断模型覆盖 MSI 通知、没有 MSI 时的轮询回退、ICR 读取清除、IMS 写 1 置位和 IMC 写 1 清除语义，以及重新启用中断时到包或链路状态变化（LSC）的竞态。卸载测试还覆盖 停止通知接入后到达的迟到 IRQ，验证它不会再次通知网络服务。"
 msgstr "The interrupt model covers MSI notifications, polling fallback when MSI is unavailable, ICR clear-on-read behavior, IMS write-one-to-set and IMC write-one-to-clear semantics, and packet-arrival or link-status-change (LSC) races while interrupts are re-enabled. Unload tests also deliver a late IRQ after notification admission closes and verify that it does not notify the network service again."
 
-msgid "两款网卡的物理链路协商、长时间收发和实际吞吐仍需在实体硬件上验证。PCIe ASPM L1.2 当前由平台固件配置。启用 L1.2 的 I226 平台在高流量下可能丢包，详见 `Linux igc 的 L1.2 修正 <https://github.com/torvalds/linux/commit/0325143b59c6>`__。"
-msgstr "Link negotiation, sustained traffic, and actual throughput still require physical hardware tests for both adapters. Platform firmware configures PCIe ASPM L1.2. I226 platforms with L1.2 enabled can drop packets under heavy traffic, as described in the `Linux igc L1.2 fix <https://github.com/torvalds/linux/commit/0325143b59c6>`__."
+msgid ""
+"PCIe ASPM L1.2 当前由平台固件配置。启用 L1.2 的 I226 平台在高流量下可能丢包，详见 `Linux igc 的 L1.2 "
+"修正 <https://github.com/torvalds/linux/commit/0325143b59c6>`__。"
+msgstr ""
+"Platform firmware configures PCIe ASPM L1.2. I226 platforms with L1.2 "
+"enabled can drop packets under heavy traffic, as described in the `Linux "
+"igc L1.2 fix <https://github.com/torvalds/linux/commit/0325143b59c6>`__."

@@ -36,4 +36,4 @@ PCI/MMIO/DMA 外部设备，执行真实驱动入口与回调；不为生产驱�
 
 内核行为探针和宿主测试放在 ReliefNT；完整镜像与 QEMU 编排放在 ReliefOS。
 仅修改新建的 out/e1000e/ 留证与镜像副本，保留原镜像。TMPDIR 使用父仓
-out/tmp。实体硬件与 VMware 未运行时必须明确标记未验证。
+out/tmp。

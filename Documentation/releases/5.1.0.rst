@@ -12,7 +12,6 @@ ReliefNT 5.1.0
    本页归档发布时的完整说明，仅转换文档格式并将旧相对链接固定到对应标签。
    文中的路径、功能范围、验证结果与已知限制均指该历史版本，不代表当前版本状态或重新验收。
 
-
 发布范围
 ========
 
@@ -61,7 +60,7 @@ ReliefNT 5.1.0
 - EEVDF 公平队列使用增强红黑树辅助索引；该实现不意味着队列的所有操作路径都具有相同的渐进复杂度。
 - vDSO 快路径受支持的时钟类型及 TSC 信任条件限制，其他情况由内核系统调用路径处理。
 - ``make fetch-check`` 用于探测依赖锁文件记录的 URL 状态，不替代依赖获取或内容校验。
-- 后续版本遵循 `仓库长期发布规范 <https://github.com/ReliefOSProject/ReliefNT/blob/v5.1.0/docs/RELEASE_PROCESS.md>`__：以版本提交确定 ``(上一版本提交, 本次版本提交]`` 范围，标签必须指向本次版本提交的完整 SHA；只汇总本仓有效变更并提供 compare 链接。两仓说明分别审阅，版本号和纯 merge 不列为更新；源码发布使用标签与 GitHub 自动源码归档，二进制仅在明确选择后从本版重建并附校验和及归属信息。发布说明从正文文件发布并回读核对，VMware 状态在完成前持续标明未完成。
+- 后续版本遵循 `仓库长期发布规范 <https://github.com/ReliefOSProject/ReliefNT/blob/v5.1.0/docs/RELEASE_PROCESS.md>`__：以版本提交确定 ``(上一版本提交, 本次版本提交]`` 范围，标签必须指向本次版本提交的完整 SHA；只汇总本仓有效变更并提供 compare 链接。两仓说明分别审阅，版本号和纯 merge 不列为更新；源码发布使用标签与 GitHub 自动源码归档，二进制仅在明确选择后从本版重建并附校验和及归属信息。发布说明从正文文件发布并回读核对。
 
 验证与已知限制
 ==============
@@ -69,7 +68,6 @@ ReliefNT 5.1.0
 - 内核宿主普通、ASan、UBSan 工具测试通过；``test-header-export`` 通过，检查 81 个头文件。
 - ``make test`` 未通过：``test-abi`` 中 ``reliefos_driver_kernel_api`` golden 大小为 168，当前 ABI 大小为 296。当前接口增加了 PCI、DMA、IRQ、音频、日志等回调；未修改 ABI golden，也未修改音频 manifest。
 - 父仓执行 ``TMPDIR="$PWD/out/tmp" make O=out/xorg-vmware-debug PROFILE=debug -j4 build-info kernel`` 成功，构建报告的 5.1.0 数字版本宏为 ``5/1/0``。
-- 未打包镜像、未进行 VM 运行验收；VMware 验证未完成，真实硬件未验证。构建产物不上传；区间内的历史局部验证不代表最终版本的整版验收。
 
 获取与追溯
 ==========

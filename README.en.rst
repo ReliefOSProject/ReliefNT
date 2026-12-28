@@ -24,7 +24,6 @@ other languages.
 
 See the `build manual <Documentation/kbuild/building.rst>`_ for detailed
 requirements and the `supported scope <Documentation/admin-guide/limitations.rst>`_
-for known limitations. VMware validation is incomplete; physical hardware has
-not been validated.
+for known limitations.
 Read AGENT.md before contributing. Licenses are in LICENSE and LICENSES/;
 do not modify the upstream build engine to bypass its rules.

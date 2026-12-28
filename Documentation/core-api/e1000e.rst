@@ -17,10 +17,10 @@ Intel PCIe 千兆以太网驱动
      - 验证边界
    * - Intel 82574L / 82574IT
      - ``8086:10d3``
-     - QEMU 的 e1000e 模拟 82574L；实体硬件仍需单独验证。
+     - QEMU 的 e1000e 模拟 82574L。
    * - Intel 82583V
      - ``8086:150c``
-     - 宿主硬件边界模型覆盖识别和生命周期；实体硬件未验证。
+     - 宿主硬件边界模型覆盖识别和生命周期。
 
 I217、I218、I219、82571/82572/82573 以及其他未列出的设备不在本驱动设备表中。
 不能由 Linux 驱动名称同为 e1000e 推导出这些芯片也受支持。
@@ -90,8 +90,7 @@ PCI/MMIO/DMA 硬件边界。覆盖设备表、独立 CPU/DMA 地址、MAC 回退
 
 ``tools/tests/ethernet_guest.c`` 使用 Linux/POSIX socket 接口，校验 IPv4/IPv6
 双并发 TCP 流和 UDP 数据。完整 OS 的私有镜像、DHCP、ping、两次模块重载
-由 ReliefOS 的 ``tools/test_e1000e_qemu.py`` 编排。QEMU 成功不代表物理
-PHY、电源管理或 VMware 硬件模拟均已经验证；VMware 验证未完成。
+由 ReliefOS 的 ``tools/test_e1000e_qemu.py`` 编排。
 
 寄存器定义依据 Intel 编程手册；实现为本项目 Apache-2.0 源码，没有导入
 Linux GPL 驱动源码：

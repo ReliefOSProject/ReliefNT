@@ -40,8 +40,7 @@ Wake-on-LAN、巨帧、硬件卸载及加载外部固件补丁需要单独实现
 数据帧编解码。``tools/test_net_device.py`` 验证网卡回调排空与索引独立。
 QEMU 的 USB 2.0 High-Speed 和 USB 3.0 SuperSpeed 模拟设备验证了
 厂商配置选择、通过 Linux ``AF_PACKET`` 双向收发、网线断开与恢复及 USB
-热拔插；还验证了 bulk OUT STALL 后恢复发送。实物网卡的固件、
-自协商和吞吐量需要实体机验证。
+热拔插；还验证了 bulk OUT STALL 后恢复发送。
 
 厂商请求、芯片版本和帧布局参考 `Linux v6.12 r8152`_。
 

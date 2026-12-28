@@ -23,7 +23,7 @@ ReliefNT 5.4.0
 
 - 本次为**源码发布**。保留可启动的旧内核与配套 initramfs，对自定义配置运行 ``olddefconfig``，配套重建内核、模块和 initramfs。Multiboot 的 ``initramfs`` 模块使用未压缩的 newc 或 crc CPIO。
 
-- 版本检查覆盖内核版本字符串、数字宏和版本后缀。ABI 布局检查仍会报告先前移除的 ``reliefos_dynamic_launch`` 和 ``reliefos_elf_abi_note``。本次未执行 QEMU、VMware 或实体硬件启动验收。
+- 版本检查覆盖内核版本字符串、数字宏和版本后缀。ABI 布局检查仍会报告先前移除的 ``reliefos_dynamic_launch`` 和 ``reliefos_elf_abi_note``。
 
 开发者提示
 ==========

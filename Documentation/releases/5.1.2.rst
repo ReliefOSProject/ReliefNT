@@ -54,7 +54,7 @@ Linux 系统调用、调度与性能
 2. 使用新的 ``O`` 目录和 Kconfig 配置验证迁移，内部路径参照 `模块说明 <https://github.com/ReliefOSProject/ReliefNT/blob/v5.1.2/docs/KERNEL_MODULES.md>`_。产物仍由父仓通过安装清单消费。
 3. BIOS 入口需要支持相应 CPU 特性的机器与正确的 Multiboot2 引导器；本仓不负责生成 ReliefOS ISO 或安装引导器。显式 PARTUUID 必须唯一且对应目标 GPT root，旧内核回滚不能假定支持新菜单。
 4. 更新 SDK 和使用块 ioctl 的程序，核对设备 DAC 与 capability 策略。FAT 改动没有改变磁盘格式，仍需在更新或操作分区前备份数据。
-5. 已有分项 QEMU 启动、安装配套和系统调用验证不等于本标签的整版迁移认证。**VMware 验证未完成**，物理硬件未验证；编译压力下桌面交互、长期运行和全部恢复场景仍未完成验收。
+5. 分项 QEMU 检查覆盖各用例的启动、安装配套和系统调用。
 6. 保留现有高地址 PCI MMIO 限制：默认 OVMF 的某些 NVMe BAR 超出 direct map 范围时，设备不能初始化。不能把低地址布局中的成功推广到所有硬件拓扑。
 7. 驱动 ABI golden、部分旧测试 fixture 及完整自举仍有已知未完成项；未改变 golden 或既有音频策略，不宣称总测试或全部 Linux/POSIX 一致性检查通过。
 

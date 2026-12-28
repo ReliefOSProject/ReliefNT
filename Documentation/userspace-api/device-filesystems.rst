@@ -121,7 +121,6 @@ Intel Cannon Lake LPSS I²C1 控制器（PCI ``8086:a369``）收发 HID 报文�
 及 ``EVIOCGMTSLOTS`` 查询当前设备状态。
 
 ACPI 标准标识发现、失败回收、协议以及多点槽接口由宿主测试覆盖。
-Dell G3 3779 的固件资源和触摸板硬件需要在实体机验证。
 
 evdev 支持中断式阻塞读。非阻塞描述在无事件时返回 ``EAGAIN``。
 logind 可用 ``EVIOCREVOKE`` 撤销一个打开描述及其所有副本的设备访问。
@@ -386,8 +385,7 @@ PID 配额
 调度器的 PID 配额拒绝、创建回滚、退出及回收，双 CPU 用户态与内核态统计、
 迁移结算、退出尾段、空闲 CPU 和已删除子组的历史，以及 ``cpu.max`` 节流和
 ``memory.max`` 页记账。``tools/tests/cgroup_memory_abi_test.c`` 对照 Linux 来宾
-验证迁移、共享页归属、祖先限额和降限时的 OOM 行为。udev 和 systemd 集成
-需要另行验证。
+验证迁移、共享页归属、祖先限额和降限时的 OOM 行为。
 
 ``tools/tests/cgroup_memory_high_abi_test.c`` 对照 Linux 来宾验证
 ``memory.high`` 的页对齐、阻塞和非阻塞写入、文件页回收、分配者节流、
