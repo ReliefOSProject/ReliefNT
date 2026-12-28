@@ -4,6 +4,7 @@
 #include <reliefnt/bugcheck.h>
 #include <reliefnt/console.h>
 #include <reliefnt/apic.h>
+#include <reliefnt/pstore.h>
 #include <reliefnt/sched.h>
 #include <reliefnt/smp.h>
 #include <reliefnt/time.h>
@@ -87,6 +88,7 @@ static void line_dec(struct panic_line *line, uint64_t value)
 static void line_emit(struct panic_line *line, uint32_t color)
 {
     line->bytes[line->used++] = '\n';
+    pstore_panic_line(line->bytes, line->used);
     console_panic_write(line->bytes, line->used, color);
     line->used = 0;
 }
@@ -295,12 +297,14 @@ static __attribute__((noreturn)) void bugcheck_commit(struct bugcheck_info *info
     __asm__ volatile("mov %%cr3, %0" : "=r"(info->cr3));
     __asm__ volatile("mov %%cr4, %0" : "=r"(info->cr4));
     stop_other_cpus(info);
+    pstore_panic_begin();
     info->display = console_panic_begin();
     panic_text("!!! KERNEL PANIC - SYSTEM HALTED !!!", PANIC_RED);
     console_panic_flush();
     info->header_printed = true;
     collect_bugcheck_info(info);
     render_bugcheck_text(info);
+    pstore_panic_commit();
     console_panic_flush();
     bugcheck_halt_forever();
 }

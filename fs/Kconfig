@@ -84,5 +84,12 @@ config SQUASHFS
       Mount SquashFS 4.0 images with gzip, XZ, Zstandard, LZ4, LZO or
       legacy LZMA compression. Read file fragments and extended attributes.
 
+config PSTORE
+    bool "Persistent panic log filesystem (pstore/ramoops)"
+    default y
+    help
+      Save panic reports and recent kernel messages in explicitly configured
+      warm-reset-retained RAM. Read them after reboot under /sys/fs/pstore.
+
 comment "Initial memory root, tmpfs, VFS and proc/sys/dev filesystems stay built-in"
 endmenu

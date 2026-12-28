@@ -15,6 +15,7 @@
 #include <reliefnt/inventory.h>
 #include <reliefnt/kernel.h>
 #include <reliefnt/kmsg.h>
+#include <reliefnt/pstore.h>
 #include <reliefnt/lock.h>
 #include <reliefnt/mm.h>
 #include <reliefnt/memory_topology.h>
@@ -283,12 +284,16 @@ static void kernel_start(uint32_t magic, uintptr_t multiboot_info)
     if (!boot_claim_framebuffer(boot_framebuffer, false)) {
         panic("Unable to preserve framebuffer cache policy");
     }
-    int memory_status = mm_bootstrap_prepare(&boot, paging_physical_bits());
+    struct ramoops_config ramoops;
+    pstore_configure(boot.cmdline, &ramoops);
+    int memory_status = mm_bootstrap_prepare_with_reservation(&boot, paging_physical_bits(),
+                                                             &ramoops.memory);
     if (!memory_status) memory_status = paging_direct_map_init(mm_bootstrap_topology());
     if (memory_status) {
         console_fatal("[reliefnt] sparse direct-map initialization failed rc=%d\n", memory_status);
         panic("Unable to construct sparse direct map");
     }
+    pstore_init(&ramoops);
     mm_init(&boot);
     if (!boot_claim_framebuffer(boot_framebuffer, true))
         panic("Unable to retain framebuffer mapping");

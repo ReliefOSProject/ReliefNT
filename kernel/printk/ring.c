@@ -148,6 +148,21 @@ short kmsg_readiness(uint64_t sequence)
     return events;
 }
 
+/** @brief Materialize an already validated ring record while holding ring_lock. */
+static void load_record_locked(uint64_t sequence, struct printk_record *record)
+{
+    const struct printk_descriptor *desc = desc_at(sequence);
+    record->length = desc->length;
+    record->priority = desc->priority;
+    record->timestamp = desc->timestamp;
+    record->flags = desc->flags;
+    uint32_t offset = ring_read(desc->offset, record->text, desc->length);
+    offset = ring_read(offset, record->subsystem, desc->subsystem_length);
+    ring_read(offset, record->device, desc->device_length);
+    record->subsystem[desc->subsystem_length] = 0;
+    record->device[desc->device_length] = 0;
+}
+
 /** @copydoc printk_next_record */
 int printk_next_record(uint64_t *sequence, struct printk_record *record)
 {
@@ -160,16 +175,7 @@ int printk_next_record(uint64_t *sequence, struct printk_record *record)
     } else if (*sequence >= kmsg_next_sequence()) {
         status = -EAGAIN;
     } else {
-        const struct printk_descriptor *desc = desc_at((*sequence)++);
-        record->length = desc->length;
-        record->priority = desc->priority;
-        record->timestamp = desc->timestamp;
-        record->flags = desc->flags;
-        uint32_t offset = ring_read(desc->offset, record->text, desc->length);
-        offset = ring_read(offset, record->subsystem, desc->subsystem_length);
-        ring_read(offset, record->device, desc->device_length);
-        record->subsystem[desc->subsystem_length] = 0;
-        record->device[desc->device_length] = 0;
+        load_record_locked((*sequence)++, record);
     }
     kernel_spin_unlock_irqrestore(&ring_lock, flags);
     return status;
@@ -353,6 +359,36 @@ static size_t syslog_desc_length(const struct printk_descriptor *desc, bool show
     char prefix[PRINTK_PREFIX_MAX];
     return (size_t)desc->lines * printk_text_prefix(prefix, desc->priority,
                        desc->timestamp, true, show_time) + desc->length + 1;
+}
+
+/** @copydoc printk_panic_snapshot */
+size_t printk_panic_snapshot(char *buffer, size_t capacity)
+{
+    uint64_t flags = kernel_irq_save();
+    uint32_t unlocked = 0;
+    if (!__atomic_compare_exchange_n(&ring_lock.state, &unlocked, 1, false,
+                                    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        kernel_irq_restore(flags);
+        return 0;
+    }
+    uint64_t end = kmsg_next_sequence(), first = end;
+    size_t space = capacity;
+    while (first > head_sequence) {
+        size_t length = syslog_desc_length(desc_at(first - 1), true);
+        if (length > space) break;
+        space -= length;
+        --first;
+    }
+    size_t used = 0;
+    while (first < end) {
+        struct printk_record record;
+        size_t skip = 0;
+        load_record_locked(first++, &record);
+        used += syslog_record_text(&record, true, buffer + used, capacity - used, &skip);
+    }
+    __atomic_store_n(&ring_lock.state, 0, __ATOMIC_RELEASE);
+    kernel_irq_restore(flags);
+    return used;
 }
 
 /** @brief Select newest whole records fitting a legacy snapshot. */

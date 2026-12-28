@@ -21,3 +21,38 @@ GUI 到达底部停止可见绘制，不滚动原桌面；完整诊断继续进�
 驱动和显卡锁及动态分配。设备或内存损坏时只能尽力输出，保留串口证据。
 不自动重启，也不无界遍历可能损坏的栈链。用同一构建调试符号解析指令地址。
 用户态异常按其信号/调度策略处理，不把所有用户错误提升为内核 panic。
+
+重启后读取崩溃记录
+==================
+
+内核可以把 panic 报告和最近的内核日志写入一段跨热重启保留的 RAM。
+选择地址时须确认固件和引导程序在重启时会保留这段内存的内容。
+该区域在传给 ReliefNT 的内存图中必须标为可用 RAM，由 ReliefNT 专门保留。
+内核在每次启动时检查地址是否与内核、引导模块、显示缓冲区或固件资源重叠。
+未配置或地址冲突时，系统照常启动，持久记录功能处于停用状态。
+
+配置使用 Linux ramoops 的 ``ramoops.mem_address``、``ramoops.mem_size`` 和
+``ramoops.record_size`` 参数，接受十进制和十六进制。地址须按 4 KiB 对齐。
+单条记录大小是 4 KiB 至 256 KiB 的二次幂，默认 4 KiB。
+总大小须是记录大小的整数倍，最多配置 16 条记录。
+例如，为已确认可用且可保留内容的 64 MiB 起始地址配置两条 64 KiB 记录时使用以下参数。
+
+.. code-block:: text
+
+   ramoops.mem_address=0x4000000 ramoops.mem_size=0x20000 ramoops.record_size=0x10000
+
+重启后，若启动服务尚未挂载 pstore，可手动挂载并以管理员权限读取记录。
+
+.. code-block:: sh
+
+   sudo mount -t pstore pstore /sys/fs/pstore
+   sudo ls /sys/fs/pstore
+   sudo cat /sys/fs/pstore/dmesg-ramoops-0
+
+如果启用了 ``systemd-pstore.service``，也可检查该服务的日志和
+``/var/lib/systemd/pstore/`` 中的归档。
+
+删除对应文件会清除该条持久记录。槽位用完时，新 panic 会覆盖时间最早的可用记录。
+日志包含寄存器和内核消息，应像处理其他系统诊断信息一样管理导出文件。
+这套后端用于能保留 RAM 的热重启。断电、固件清空 RAM 或未进入 panic 处理的硬件复位时，无法保证恢复日志。
+写入采用 Linux ramoops 的无 ECC、无压缩 dmesg 格式。

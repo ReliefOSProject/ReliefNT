@@ -371,6 +371,9 @@ static int sys_walk(struct net_namespace *ns, const char *key, sys_visit visit, 
     static const char *dirs[] = {"/sys",
                                  "/sys/fs",
                                  "/sys/fs/cgroup",
+#ifdef CONFIG_PSTORE
+                                 "/sys/fs/pstore",
+#endif
                                  "/sys/dev",
                                  "/sys/dev/char",
                                  "/sys/dev/block",

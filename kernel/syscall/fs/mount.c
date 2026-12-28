@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <reliefnt/cgroup.h>
 #include <reliefnt/devpts.h>
+#include <reliefnt/pstore.h>
 #include "../internal.h"
 #include <reliefnt/devfs.h>
 #include <reliefnt/procfs.h>
@@ -210,6 +211,9 @@ static int mount_backend(struct vfs_namespace *ns,struct task *task,const char *
     if(!__builtin_strcmp(type,"cgroup2"))return cgroup2_create_vfs_mount(source,flags,options,out);
     if(!__builtin_strcmp(type,"devpts"))return devpts_create_vfs_mount(source,flags,options,task->fsuid,task->fsgid,out);
     if(!__builtin_strcmp(type,"devtmpfs"))return devtmpfs_create_vfs_mount(source,flags,options,out);
+#ifdef CONFIG_PSTORE
+    if(!__builtin_strcmp(type,"pstore"))return pstore_create_mount(source,flags,options,out);
+#endif
     if(!__builtin_strcmp(type,"tmpfs"))return storage_new_tmpfs_mount(source,flags,options,task->fsuid,task->fsgid,out);
     if(!__builtin_strcmp(type,"proc")) {
         if(flags&(VFS_SUPER_POLICY_MASK&~MS_RDONLY))return -RELIEFOS_EOPNOTSUPP;

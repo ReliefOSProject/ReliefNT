@@ -211,6 +211,7 @@ module_drm_core_owner tools/test_module_drm_core_owner.py
 smp_barrier tools/test_smp_barrier.py
 
 memory_topology tools/test_memory_topology.py
+pstore tools/test_pstore.py
 swap_backend tools/test_swap_backend.py
 swap_paging tools/test_swap_paging.py
 memory_pressure tools/test_memory_pressure.py

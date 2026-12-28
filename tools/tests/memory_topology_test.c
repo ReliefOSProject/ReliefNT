@@ -828,6 +828,33 @@ static void reserve_acpi_resources(void)
            MM_TOPOLOGY_RESERVED);
     assert(mm_bootstrap_alloc(1, UINT64_MAX) >= ARENA_BASE + 2 * PAGE);
 }
+
+/** @brief Protect retained bytes before even the bootstrap workspace is selected. */
+static void retained_ram(bool conflicting)
+{
+    struct multiboot2_mmap_entry entries[] = {
+        {ARENA_BASE, PAGE + 123, 1, 0},
+        {ARENA_BASE + PAGE + 123, 7 * PAGE - 123, 1, 0},
+    };
+    struct boot_info boot = mb(entries, 2, sizeof(entries[0]));
+    struct mm_boot_ram_reservation claim = {.start = ARENA_BASE, .bytes = 2 * PAGE};
+    memset(arena, 0x5a, 2 * PAGE);
+    if (conflicting) {
+        boot.module_count = 1;
+        boot.modules[0].start = ARENA_BASE + PAGE;
+        boot.modules[0].end = ARENA_BASE + 2 * PAGE;
+    }
+    assert(!mm_bootstrap_prepare_with_reservation(&boot, 48, &claim));
+    assert(claim.accepted == !conflicting);
+    const struct mm_topology *topology = mm_bootstrap_topology();
+    if (!conflicting) {
+        assert(at(topology, ARENA_BASE) == (MM_TOPOLOGY_RAM | MM_TOPOLOGY_RESERVED));
+        assert(at(topology, ARENA_BASE + PAGE) == (MM_TOPOLOGY_RAM | MM_TOPOLOGY_RESERVED));
+        for (size_t i = 0; i < 2 * PAGE; ++i) assert(arena[i] == 0x5a);
+    }
+    for (uint64_t page; (page = mm_bootstrap_alloc(1, UINT64_MAX));)
+        assert(page >= ARENA_BASE + 2 * PAGE);
+}
 /**
  * @brief Dispatch one production-linked topology or bootstrap host scenario.
  * @param argc Number of command-line arguments; must equal two.
@@ -868,6 +895,8 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "valid_efi_handoff")) valid_efi_handoff();
     else if (!strcmp(argv[1], "mapped_workspace_after_hole")) mapped_workspace_after_hole();
     else if (!strcmp(argv[1], "reserve_acpi_resources")) reserve_acpi_resources();
+    else if (!strcmp(argv[1], "retained_ram")) retained_ram(false);
+    else if (!strcmp(argv[1], "retained_ram_conflict")) retained_ram(true);
     else return 2;
     printf("PASS %s\n", argv[1]);
     return 0;

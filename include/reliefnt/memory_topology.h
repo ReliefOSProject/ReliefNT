@@ -66,6 +66,23 @@ void mm_topology_destroy(struct mm_topology *topology);
  * initialization and before PMM, with interrupts disabled. No heap/PMM call.
  */
 int mm_bootstrap_prepare(const struct boot_info *boot, uint8_t physical_bits);
+
+/** @brief An optional exact RAM claim for data that must survive bootstrap. */
+struct mm_boot_ram_reservation {
+    uint64_t start;
+    uint64_t bytes;
+    bool accepted;
+};
+
+/** @brief Prepare bootstrap while excluding an optional exact RAM claim.
+ * @param boot Borrowed decoded handoff and valid input buffers.
+ * @param physical_bits CPU physical address width.
+ * @param reservation Optional page-aligned claim, with accepted set only on success.
+ * @return Bootstrap status. An unavailable or conflicting claim is declined
+ * while ordinary memory initialization continues.
+ */
+int mm_bootstrap_prepare_with_reservation(const struct boot_info *boot, uint8_t physical_bits,
+                                          struct mm_boot_ram_reservation *reservation);
 /**
  * @brief Reserve a reachable contiguous run of bootstrap pages.
  * @param pages Nonzero number of 4 KiB pages.
