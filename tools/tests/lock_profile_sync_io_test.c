@@ -31,6 +31,10 @@ void kernel_wait_queue_remove(struct kernel_wait_queue *q, struct task *t) { (vo
 int kernel_signal_queue_task(struct task *task, int signal_number)
 { (void)task; (void)signal_number; abort(); }
 void task_file_put(struct task_file *file) { (void)file; }
+void task_pipe_unreserve(struct task_file *file, bool writing, uint32_t owner)
+{ (void)file; (void)writing; (void)owner; abort(); }
+void task_pipe_page_put(struct task_pipe_page *page)
+{ (void)page; abort(); }
 int user_copy_to_task(struct task *task, uint64_t address, const void *source, uint64_t size)
 { (void)task; (void)address; (void)source; (void)size; abort(); }
 int storage_sync_disk(uint32_t d) { (void)d; abort(); }

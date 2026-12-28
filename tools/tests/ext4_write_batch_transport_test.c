@@ -44,6 +44,12 @@ uint16_t x86_64_inw(uint16_t port) { (void)port; abort(); }
 void x86_64_outb(uint8_t value, uint16_t port) { (void)value; (void)port; abort(); }
 void x86_64_outw(uint16_t value, uint16_t port) { (void)value; (void)port; abort(); }
 void exfat_cache_invalidate(void) {}
+/* These writes use the filesystem path and exercise the ext block cache. */
+void page_cache_invalidate_volume(uint32_t volume)
+{
+    (void)volume;
+    abort();
+}
 int storage_ext4_journal_capture(struct storage_volume *v, uint64_t block, const uint8_t *data)
 { (void)v; (void)block; (void)data; return 0; }
 int storage_ext4_journal_publish(struct storage_volume *v, uint64_t block, const uint8_t *data)

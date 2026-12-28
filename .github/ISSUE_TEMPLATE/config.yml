@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+- name: ReliefNT 手册 / Documentation
+  url: https://reliefosproject.github.io/ReliefOS/docs/reliefnt/
+  about: 查找操作说明、已知限制和排障步骤。
+- name: ReliefOS Issues
+  url: https://github.com/ReliefOSProject/ReliefOS/issues/new/choose
+  about: 安装、桌面应用、软件包和完整系统集成问题。
