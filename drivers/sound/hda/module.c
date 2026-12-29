@@ -20,4 +20,6 @@ module_init(hda_register);
 module_exit(hda_exit);
 MODULE_LICENSE("Apache-2.0");
 MODULE_DESCRIPTION("ReliefNT hda device driver");
+#ifndef MODULE
 MODULE_ALIAS("pci:v*d*sv*sd*bc04sc03i*");
+#endif

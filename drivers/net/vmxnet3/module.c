@@ -14,4 +14,3 @@ module_init(vmxnet3_register);
 module_exit(vmxnet3_exit);
 MODULE_LICENSE("Apache-2.0");
 MODULE_DESCRIPTION("ReliefNT VMware VMXNET3 Ethernet driver");
-MODULE_ALIAS("pci:v000015ADd000007B0sv*sd*bc*sc*i*");

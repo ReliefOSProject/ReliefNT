@@ -16,42 +16,6 @@
 #define VMW_UNREF_STREAM SVGA_VMW_IOW(UNREF_STREAM, struct drm_vmw_stream_arg)
 #define VMW_MSG DRM_IOWR(DRM_COMMAND_BASE + DRM_VMW_MSG, struct drm_vmw_msg_arg)
 
-static const struct drm_driver_ioctl ioctls[] = {
-    {VMW_GET_PARAM, DRM_PERMISSION_RENDER_ALLOW},
-    {VMW_ALLOC_BO, DRM_PERMISSION_RENDER_ALLOW},
-    {VMW_HANDLE_CLOSE, DRM_PERMISSION_RENDER_ALLOW},
-    {VMW_CREATE_CONTEXT, DRM_PERMISSION_RENDER_ALLOW},
-    {VMW_UNREF_CONTEXT, DRM_PERMISSION_RENDER_ALLOW},
-    {VMW_CREATE_EXTENDED_CONTEXT, DRM_PERMISSION_RENDER_ALLOW},
-    {VMW_CREATE_SURFACE, DRM_PERMISSION_RENDER_ALLOW},
-    {VMW_UNREF_SURFACE, DRM_PERMISSION_RENDER_ALLOW},
-    {VMW_REF_SURFACE, DRM_PERMISSION_RENDER_ALLOW},
-    {VMW_GB_SURFACE_CREATE, DRM_PERMISSION_RENDER_ALLOW},
-    {VMW_GB_SURFACE_REF, DRM_PERMISSION_RENDER_ALLOW},
-    {VMW_GB_SURFACE_CREATE_EXT, DRM_PERMISSION_RENDER_ALLOW},
-    {VMW_GB_SURFACE_REF_EXT, DRM_PERMISSION_RENDER_ALLOW},
-    {VMW_CREATE_SHADER, DRM_PERMISSION_RENDER_ALLOW},
-    {VMW_UNREF_SHADER, DRM_PERMISSION_RENDER_ALLOW},
-    {VMW_EXECBUF, DRM_PERMISSION_RENDER_ALLOW},
-    {VMW_GET_3D_CAP, DRM_PERMISSION_RENDER_ALLOW},
-    {VMW_FENCE_WAIT, DRM_PERMISSION_RENDER_ALLOW},
-    {VMW_FENCE_SIGNALED, DRM_PERMISSION_RENDER_ALLOW},
-    {VMW_FENCE_UNREF, DRM_PERMISSION_RENDER_ALLOW},
-    {VMW_FENCE_EVENT, DRM_PERMISSION_RENDER_ALLOW},
-    {VMW_SYNCCPU, DRM_PERMISSION_RENDER_ALLOW},
-    {VMW_PRESENT, DRM_PERMISSION_MASTER | DRM_PERMISSION_AUTH},
-    {VMW_PRESENT_READBACK, DRM_PERMISSION_MASTER | DRM_PERMISSION_AUTH},
-    {VMW_UPDATE_LAYOUT, DRM_PERMISSION_RENDER_ALLOW},
-    {VMW_CURSOR_BYPASS, DRM_PERMISSION_MASTER},
-    {VMW_CLAIM_STREAM, DRM_PERMISSION_MASTER},
-    {VMW_CONTROL_STREAM, DRM_PERMISSION_MASTER},
-    {VMW_UNREF_STREAM, DRM_PERMISSION_MASTER},
-    {VMW_MSG, DRM_PERMISSION_RENDER_ALLOW},
-    {VMW_MKSSTAT_RESET, DRM_PERMISSION_RENDER_ALLOW},
-    {VMW_MKSSTAT_ADD, DRM_PERMISSION_RENDER_ALLOW},
-    {VMW_MKSSTAT_REMOVE, DRM_PERMISSION_RENDER_ALLOW},
-};
-
 static int get_param(struct drm_file *file, struct drm_vmw_getparam_arg *arg)
 {
     switch (arg->param) {
@@ -87,109 +51,136 @@ static int get_param(struct drm_file *file, struct drm_vmw_getparam_arg *arg)
     return 0;
 }
 
-static int svga_ioctl(struct task *task, struct drm_file *file, uint32_t command,
-                      void *data, uint32_t *handle, int *fd, uint32_t *object)
+/* Once the FIFO faults, handles still belong to their opening file. Releasing
+ * them and querying previously submitted fences must remain possible. */
+enum vmw_access { VMW_CLEANUP, VMW_FENCE_QUERY, VMW_LIVE, VMW_DISPLAY, VMW_RENDER };
+
+static int vmw_ioctl_check(enum vmw_access access)
 {
-    (void)fd;
-    if (!svga.ready)
-        return -EIO;
-    /* The transport cannot accept new work on fault. Existing handles
-     * are still owned by the file and confirmed fences retain their status. */
-    switch (command) {
-    case VMW_FENCE_WAIT:
-    case VMW_FENCE_SIGNALED:
-    case VMW_FENCE_UNREF:
-        if (svga.fifo.fault || svga_render_supported())
-            return svga_fence_ioctl(task, file, command, data);
-        return -EOPNOTSUPP;
-    case VMW_HANDLE_CLOSE:
-        return drm_bo_handle_delete(file, ((const struct drm_vmw_handle_close_arg *)data)->handle);
-    case VMW_UNREF_CONTEXT:
-        return svga_object_unref(file, SVGA_CONTEXT, ((const struct drm_vmw_context_arg *)data)->cid);
-    case VMW_UNREF_SURFACE:
-        return svga_surface_ioctl(task, file, command, data, handle, object);
-    case VMW_UNREF_SHADER:
-        return svga_object_unref(file, SVGA_SHADER, ((const struct drm_vmw_shader_arg *)data)->handle);
-    case VMW_SYNCCPU:
-        return svga_synccpu(task, file, data);
-    case VMW_UNREF_STREAM:
-        return svga_overlay_unref(file, data);
-    case VMW_MSG:
-        return svga_host_message(task, data);
-    case VMW_MKSSTAT_RESET:
-    case VMW_MKSSTAT_ADD:
-    case VMW_MKSSTAT_REMOVE:
-        return svga_mksstat_ioctl(task, file, command, data);
-    default:
-        break;
-    }
-    if (svga.fifo.fault)
-        return -EIO;
-    switch (command) {
-    case VMW_GET_PARAM:
-        return get_param(file, data);
-    case VMW_ALLOC_BO: {
-        union drm_vmw_alloc_bo_arg *arg = data;
-        uint64_t offset;
-        int ret = drm_bo_create(file, NULL, arg->req.size, handle, &offset);
-        if (!ret)
-            arg->rep = (struct drm_vmw_bo_rep){
-                .map_handle = offset, .handle = *handle, .cur_gmr_id = *handle,
-            };
-        return ret;
-    }
-    case VMW_GET_3D_CAP:
-        return svga_render_caps(task, file, data);
-    case VMW_PRESENT:
-        svga_atomic_drain();
-        return svga_kms_present_ioctl(task, file, data);
-    case VMW_PRESENT_READBACK:
-        svga_atomic_drain();
-        return svga_kms_readback_ioctl(task, file, data);
-    case VMW_UPDATE_LAYOUT:
-        svga_atomic_drain();
-        return svga_update_layout(task, file, data);
-    case VMW_CURSOR_BYPASS:
-        svga_atomic_drain();
-        return svga_cursor_bypass(data);
-    case VMW_CLAIM_STREAM:
-        return svga_overlay_claim(file, data);
-    case VMW_CONTROL_STREAM:
-        svga_atomic_drain();
-        return svga_overlay_control(file, data);
-    default:
-        break;
-    }
-    if (!svga_render_supported())
-        return -EOPNOTSUPP;
-    switch (command) {
-    case VMW_CREATE_CONTEXT:
-        return svga_context_create(file, false, data);
-    case VMW_CREATE_EXTENDED_CONTEXT: {
-        union drm_vmw_extended_context_arg *arg = data;
-        if (arg->req != drm_vmw_context_legacy && arg->req != drm_vmw_context_dx)
-            return -EINVAL;
-        return svga_context_create(file, arg->req == drm_vmw_context_dx, &arg->rep);
-    }
-    case VMW_CREATE_SURFACE:
-    case VMW_REF_SURFACE:
-    case VMW_GB_SURFACE_CREATE:
-    case VMW_GB_SURFACE_REF:
-    case VMW_GB_SURFACE_CREATE_EXT:
-    case VMW_GB_SURFACE_REF_EXT:
-        return svga_surface_ioctl(task, file, command, data, handle, object);
-    case VMW_CREATE_SHADER:
-        return svga_shader_create(file, data);
-    case VMW_EXECBUF:
-        return svga_execbuf(task, file, data);
-    case VMW_FENCE_EVENT:
-        return svga_fence_ioctl(task, file, command, data);
-    default:
-        return -EINVAL;
-    }
+    if (!svga.ready) return -EIO;
+    if (access == VMW_CLEANUP) return 0;
+    if (access == VMW_FENCE_QUERY)
+        return svga.fifo.fault || svga_render_supported() ? 0 : -EOPNOTSUPP;
+    if (svga.fifo.fault) return -EIO;
+    if (access == VMW_RENDER && !svga_render_supported()) return -EOPNOTSUPP;
+    if (access == VMW_DISPLAY) svga_atomic_drain();
+    return 0;
 }
 
-static int dumb_init(struct drm_bo *bo, uint32_t width, uint32_t height,
+static int vmw_alloc_bo(struct drm_file *file, union drm_vmw_alloc_bo_arg *arg)
+{
+    uint64_t offset;
+    uint32_t *handle = file->ioctl_call->handle;
+    int ret = drm_bo_create(file, NULL, arg->req.size, handle, &offset);
+    if (!ret)
+        arg->rep = (struct drm_vmw_bo_rep){
+            .map_handle = offset, .handle = *handle, .cur_gmr_id = *handle,
+        };
+    return ret;
+}
+
+static int vmw_create_extended_context(struct drm_file *file, union drm_vmw_extended_context_arg *arg)
+{
+    if (arg->req != drm_vmw_context_legacy && arg->req != drm_vmw_context_dx)
+        return -EINVAL;
+    return svga_context_create(file, arg->req == drm_vmw_context_dx, &arg->rep);
+}
+
+/* vmwgfx defines command offsets in its UAPI and encodes sizes in the
+ * driver. Bind each encoding to a Linux drm_ioctl_t at compile time. */
+#define VMW_HANDLER(op, access, operation) \
+    static int vmw_ioctl_##op(struct drm_device *dev, void *data, struct drm_file *file) \
+    { \
+        (void)dev; (void)file; \
+        int ret = vmw_ioctl_check(access); \
+        if (ret) return ret; \
+        return (operation); \
+    }
+#define VMW_SURFACE(op, access) \
+    VMW_HANDLER(op, access, svga_surface_ioctl(file->ioctl_call->task, file, VMW_##op, data, \
+                                              file->ioctl_call->handle, file->ioctl_call->object))
+#define VMW_FENCE_OP(op, access) \
+    VMW_HANDLER(op, access, svga_fence_ioctl(file->ioctl_call->task, file, VMW_##op, data))
+#define VMW_STATS(op) \
+    VMW_HANDLER(op, VMW_CLEANUP, svga_mksstat_ioctl(file->ioctl_call->task, file, VMW_##op, data))
+
+VMW_HANDLER(GET_PARAM, VMW_LIVE, get_param(file, data))
+VMW_HANDLER(ALLOC_BO, VMW_LIVE, vmw_alloc_bo(file, data))
+VMW_HANDLER(HANDLE_CLOSE, VMW_CLEANUP,
+            drm_gem_handle_delete(file, ((const struct drm_vmw_handle_close_arg *)data)->handle))
+VMW_HANDLER(CREATE_CONTEXT, VMW_RENDER, svga_context_create(file, false, data))
+VMW_HANDLER(UNREF_CONTEXT, VMW_CLEANUP,
+            svga_object_unref(file, SVGA_CONTEXT, ((const struct drm_vmw_context_arg *)data)->cid))
+VMW_HANDLER(CREATE_EXTENDED_CONTEXT, VMW_RENDER, vmw_create_extended_context(file, data))
+VMW_SURFACE(CREATE_SURFACE, VMW_RENDER)
+VMW_SURFACE(UNREF_SURFACE, VMW_CLEANUP)
+VMW_SURFACE(REF_SURFACE, VMW_RENDER)
+VMW_SURFACE(GB_SURFACE_CREATE, VMW_RENDER)
+VMW_SURFACE(GB_SURFACE_REF, VMW_RENDER)
+VMW_SURFACE(GB_SURFACE_CREATE_EXT, VMW_RENDER)
+VMW_SURFACE(GB_SURFACE_REF_EXT, VMW_RENDER)
+VMW_HANDLER(CREATE_SHADER, VMW_RENDER, svga_shader_create(file, data))
+VMW_HANDLER(UNREF_SHADER, VMW_CLEANUP,
+            svga_object_unref(file, SVGA_SHADER, ((const struct drm_vmw_shader_arg *)data)->handle))
+VMW_HANDLER(EXECBUF, VMW_RENDER, svga_execbuf(file->ioctl_call->task, file, data))
+VMW_HANDLER(GET_3D_CAP, VMW_LIVE, svga_render_caps(file->ioctl_call->task, file, data))
+VMW_FENCE_OP(FENCE_WAIT, VMW_FENCE_QUERY)
+VMW_FENCE_OP(FENCE_SIGNALED, VMW_FENCE_QUERY)
+VMW_FENCE_OP(FENCE_UNREF, VMW_FENCE_QUERY)
+VMW_FENCE_OP(FENCE_EVENT, VMW_RENDER)
+VMW_HANDLER(SYNCCPU, VMW_CLEANUP, svga_synccpu(file->ioctl_call->task, file, data))
+VMW_HANDLER(PRESENT, VMW_DISPLAY, svga_kms_present_ioctl(file->ioctl_call->task, file, data))
+VMW_HANDLER(PRESENT_READBACK, VMW_DISPLAY, svga_kms_readback_ioctl(file->ioctl_call->task, file, data))
+VMW_HANDLER(UPDATE_LAYOUT, VMW_DISPLAY, svga_update_layout(file->ioctl_call->task, file, data))
+VMW_HANDLER(CURSOR_BYPASS, VMW_DISPLAY, svga_cursor_bypass(data))
+VMW_HANDLER(CLAIM_STREAM, VMW_LIVE, svga_overlay_claim(file, data))
+VMW_HANDLER(CONTROL_STREAM, VMW_DISPLAY, svga_overlay_control(file, data))
+VMW_HANDLER(UNREF_STREAM, VMW_CLEANUP, svga_overlay_unref(file, data))
+VMW_HANDLER(MSG, VMW_CLEANUP, svga_host_message(file->ioctl_call->task, data))
+VMW_STATS(MKSSTAT_RESET)
+VMW_STATS(MKSSTAT_ADD)
+VMW_STATS(MKSSTAT_REMOVE)
+
+#define VMW_ENTRY(op, permissions) \
+    [DRM_VMW_##op] = { .cmd = VMW_##op, .func = vmw_ioctl_##op, \
+                       .flags = (permissions), .name = "VMW_" #op }
+static const struct drm_ioctl_desc ioctls[] = {
+    VMW_ENTRY(GET_PARAM, DRM_RENDER_ALLOW),
+    VMW_ENTRY(ALLOC_BO, DRM_RENDER_ALLOW),
+    VMW_ENTRY(HANDLE_CLOSE, DRM_RENDER_ALLOW),
+    VMW_ENTRY(CREATE_CONTEXT, DRM_RENDER_ALLOW),
+    VMW_ENTRY(UNREF_CONTEXT, DRM_RENDER_ALLOW),
+    VMW_ENTRY(CREATE_EXTENDED_CONTEXT, DRM_RENDER_ALLOW),
+    VMW_ENTRY(CREATE_SURFACE, DRM_RENDER_ALLOW),
+    VMW_ENTRY(UNREF_SURFACE, DRM_RENDER_ALLOW),
+    VMW_ENTRY(REF_SURFACE, DRM_RENDER_ALLOW),
+    VMW_ENTRY(GB_SURFACE_CREATE, DRM_RENDER_ALLOW),
+    VMW_ENTRY(GB_SURFACE_REF, DRM_RENDER_ALLOW),
+    VMW_ENTRY(GB_SURFACE_CREATE_EXT, DRM_RENDER_ALLOW),
+    VMW_ENTRY(GB_SURFACE_REF_EXT, DRM_RENDER_ALLOW),
+    VMW_ENTRY(CREATE_SHADER, DRM_RENDER_ALLOW),
+    VMW_ENTRY(UNREF_SHADER, DRM_RENDER_ALLOW),
+    VMW_ENTRY(EXECBUF, DRM_RENDER_ALLOW),
+    VMW_ENTRY(GET_3D_CAP, DRM_RENDER_ALLOW),
+    VMW_ENTRY(FENCE_WAIT, DRM_RENDER_ALLOW),
+    VMW_ENTRY(FENCE_SIGNALED, DRM_RENDER_ALLOW),
+    VMW_ENTRY(FENCE_UNREF, DRM_RENDER_ALLOW),
+    VMW_ENTRY(FENCE_EVENT, DRM_RENDER_ALLOW),
+    VMW_ENTRY(SYNCCPU, DRM_RENDER_ALLOW),
+    VMW_ENTRY(PRESENT, DRM_MASTER | DRM_AUTH),
+    VMW_ENTRY(PRESENT_READBACK, DRM_MASTER | DRM_AUTH),
+    VMW_ENTRY(UPDATE_LAYOUT, DRM_RENDER_ALLOW),
+    VMW_ENTRY(CURSOR_BYPASS, DRM_MASTER),
+    VMW_ENTRY(CLAIM_STREAM, DRM_MASTER),
+    VMW_ENTRY(CONTROL_STREAM, DRM_MASTER),
+    VMW_ENTRY(UNREF_STREAM, DRM_MASTER),
+    VMW_ENTRY(MSG, DRM_RENDER_ALLOW),
+    VMW_ENTRY(MKSSTAT_RESET, DRM_RENDER_ALLOW),
+    VMW_ENTRY(MKSSTAT_ADD, DRM_RENDER_ALLOW),
+    VMW_ENTRY(MKSSTAT_REMOVE, DRM_RENDER_ALLOW),
+};
+
+static int dumb_init(struct drm_gem_object *bo, uint32_t width, uint32_t height,
                      uint32_t bpp, uint32_t pitch)
 {
     (void)bo;
@@ -223,10 +214,7 @@ static int get_cap(struct drm_get_cap *arg)
 
 static void svga_ioctl_rollback(struct drm_file *file, uint32_t command, const void *data, uint32_t object)
 {
-    if (command == DRM_IOCTL_MODE_CREATEPROPBLOB) {
-        const struct drm_mode_create_blob *arg = data;
-        (void)svga_blob_destroy(file, arg->blob_id);
-    } else if (command == VMW_CLAIM_STREAM)
+    if (command == VMW_CLAIM_STREAM)
         (void)svga_overlay_unref(file, data);
     else if (command == VMW_MKSSTAT_ADD)
         svga_mksstat_rollback(file, ((const struct drm_vmw_mksstat_add_arg *)data)->id);
@@ -234,32 +222,80 @@ static void svga_ioctl_rollback(struct drm_file *file, uint32_t command, const v
         svga_render_rollback(file, command, data, object);
 }
 
-static void svga_file_release(struct drm_file *file)
+static void svga_file_release(struct drm_device *dev, struct drm_file *file)
 {
+    (void)dev;
     svga_mksstat_file_release(file);
     svga_render_file_release(file);
 }
 
-static uint32_t service_retirements(uint32_t budget)
+static void stop_display(struct drm_device *dev)
 {
+    (void)dev;
+    svga_device_stop();
+}
+
+static bool render_ready(struct drm_device *dev)
+{
+    (void)dev;
+    return svga_render_supported();
+}
+
+static bool kms_active(struct drm_device *dev)
+{
+    (void)dev;
+    return svga_kms_active();
+}
+
+static void vt_release(struct drm_device *dev)
+{
+    (void)dev;
+    svga_kms_vt_release();
+}
+
+static int connector_info(struct drm_device *dev, uint32_t index, struct graphics_connector_info *out)
+{
+    (void)dev;
+    return svga_connector_info(index, out);
+}
+
+static uint32_t service_retirements(struct drm_device *dev, uint32_t budget)
+{
+    (void)dev;
     uint32_t retired = svga_render_retire(budget);
     svga_console_update();
     return retired;
 }
 
+static const struct pci_device_id svga_pci_ids[] = {
+    {PCI_DEVICE(0x15ad, 0x0405)}, {0},
+};
+MODULE_DEVICE_TABLE(pci, svga_pci_ids);
+
 const struct drm_driver svga_driver = {
-    .name = "vmwgfx", .description = "VMware SVGA II",
+    .name = "vmwgfx", .desc = "VMware SVGA II",
     .major = 2, .minor = 21,
-    .start = svga_device_start, .stop = svga_device_stop,
-    .render_ready = svga_render_supported, .file_release = svga_file_release,
+    .stop = stop_display,
+    .render_ready = render_ready, .postclose = svga_file_release,
     .ioctl_rollback = svga_ioctl_rollback,
     .prime_bo = true, .prime_export = svga_prime_export, .prime_import = svga_prime_import,
-    .ioctls = ioctls, .ioctl_count = sizeof(ioctls) / sizeof(ioctls[0]), .ioctl = svga_ioctl,
-    .dumb_init = dumb_init, .get_cap = get_cap, .universal_planes = true,
-    .bo_cpu_access = svga_surface_cpu_access, .atomic_modeset = true, .cursor_hotspot = true,
-    .events_read = svga_events_read, .events_pending = svga_events_pending,
+    .ioctls = ioctls, .num_ioctls = sizeof(ioctls) / sizeof(ioctls[0]),
+    .dumb_init = dumb_init, .get_cap = get_cap,
+    .bo_cpu_access = svga_surface_cpu_access,
+    .driver_features = DRIVER_GEM | DRIVER_MODESET | DRIVER_RENDER | DRIVER_ATOMIC |
+                       DRIVER_CURSOR_HOTSPOT,
     .kms_ioctl = svga_kms_ioctl, .kms_file_release = svga_kms_file_release,
-    .kms_remove_fb = svga_kms_remove_fb, .kms_active = svga_kms_active,
-    .kms_vt_release = svga_kms_vt_release, .connector_info = svga_connector_info,
+    .modeset_init = svga_modeset_init, .kms_active = kms_active,
+    .kms_vt_release = vt_release, .connector_info = connector_info,
     .retire = service_retirements,
+};
+
+/** @brief Bind a matched PCI function before publishing its primary node. */
+static int probe_display(struct pci_dev *pdev, const struct pci_device_id *id)
+{
+    return drm_pci_single_probe(pdev, id, &svga_driver, svga_device_probe);
+}
+
+const struct pci_driver svga_pci_driver = {
+    .name = "vmwgfx", .id_table = svga_pci_ids, .probe = probe_display,
 };

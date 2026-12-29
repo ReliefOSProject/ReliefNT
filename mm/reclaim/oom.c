@@ -321,7 +321,7 @@ static int oom_advance(struct oom_cursor *cursor, const struct cgroup *group, ui
         }
         if (cursor->phase == OOM_VERIFY || cursor->phase == OOM_FINAL) {
             bool final = cursor->phase == OOM_FINAL;
-            struct task_identity *identity = final ? cursor->best : cursor->candidate;
+            struct pid *identity = final ? cursor->best : cursor->candidate;
             uint64_t cr3 = final ? cursor->best_cr3 : cursor->candidate_cr3;
             uint64_t generation = final ? cursor->best_generation : cursor->candidate_generation;
             struct task *candidate = sched_task_identity_task(identity);

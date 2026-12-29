@@ -144,7 +144,7 @@ struct unix_socket {
     uint32_t state;
     uint32_t type;
     uint32_t peer_handle;
-    struct task_identity *peer_identity; /* Held process identity for peer PIDFD. */
+    struct pid *peer_identity; /* Held process identity for peer PIDFD. */
     uint32_t shutdown_read;
     uint32_t shutdown_write;
     int32_t error;
@@ -464,7 +464,7 @@ static int unix_address_out(const struct unix_socket *socket, uint64_t address, 
 }
 
 /** @brief Borrow the caller's process identity under execution ownership. */
-static struct task_identity *unix_process_identity(struct task *task)
+static struct pid *unix_process_identity(struct task *task)
 {
     uint32_t tgid = sched_task_tgid(task);
     struct task *leader = tgid == task->pid ? task : sched_find(tgid);
@@ -477,7 +477,7 @@ static struct task_identity *unix_process_identity(struct task *task)
  * @return Zero or an overflow error before modifying the endpoint.
  */
 static int unix_set_peer_identity(struct unix_socket *socket,
-                                  struct task_identity *identity)
+                                  struct pid *identity)
 {
     if (identity) {
         int rc = sched_task_identity_retain(identity);
@@ -647,16 +647,7 @@ static int unix_alloc_fd(struct task *task, struct unix_socket *socket)
 static int unix_clone_fd_to_task(struct task *target, struct task_file *source)
 {
     if (!target || !source || !source->used) return -RELIEFOS_EBADF;
-    struct task_file retained = {0};
-    int ret = task_file_reference(&retained, source);
-    if (ret < 0) return ret;
-    struct task_file *file;
-    int fd = task_allocate_fd(target, 0, &file);
-    if (fd < 0) { clear_task_file(&retained); return fd; }
-    if (file->proc_counted)
-        proc_account_file(-1);
-    *file = retained;
-    return fd;
+    return task_install_fd_reference(target, 0, source, 0);
 }
 
 void task_socket_retain(struct task_file *file)
@@ -1225,6 +1216,7 @@ int task_socket_ioctl(struct task_file *file, uint64_t request, uint64_t address
         if (!user_range_ok(address, sizeof(int32_t))) return -RELIEFOS_EFAULT;
         if (*(const int32_t *)(uintptr_t)address) file->flags |= RELIEFOS_O_NONBLOCK;
         else file->flags &= ~RELIEFOS_O_NONBLOCK;
+        file->filp.f_flags = task_file_status_flags(file);
         return 0;
     }
     if (request != FIONREAD && (request != TIOCOUTQ || socket->type != SOCK_STREAM))
@@ -1615,7 +1607,7 @@ static int64_t inet_socket_dispatch(uint64_t number, uint64_t a0, uint64_t a1,
                           RELIEFOS_O_RDWR | (((int)a1 & SOCK_NONBLOCK) ? RELIEFOS_O_NONBLOCK : 0u);
             file->fd_flags = ((int)a1 & SOCK_CLOEXEC) ? 1u : 0u;
             file->node = (struct storage_node){.type = RELIEFOS_FS_TYPE_DEVICE};
-            file->offset = 0;
+            file->filp.f_pos = 0;
             file->aux = (uint64_t)(uint32_t)request.socket;
             task_socket_inode_init(file, task, (2ULL << 60) | (uint32_t)request.socket);
             file->path[0] = 0;
@@ -3336,7 +3328,7 @@ static int64_t unix_socket_dispatch(uint64_t number, uint64_t a0, uint64_t a1,
             unix_release_handle(left->handle);
             return -RELIEFOS_ENOMEM;
         }
-        struct task_identity *identity = unix_process_identity(task);
+        struct pid *identity = unix_process_identity(task);
         int ret = unix_set_peer_identity(left, identity);
         if (!ret) ret = unix_set_peer_identity(right, identity);
         if (ret) {
@@ -3707,7 +3699,7 @@ static int socket_cookie_out(struct task *task, struct task_file *file,
  * @return Zero, ENODATA for absent peer identity, or copy/descriptor errno.
  * Prepare both user operands before publishing any new descriptor.
  */
-static int socket_peer_pidfd_out(struct task *task, struct task_identity *peer,
+static int socket_peer_pidfd_out(struct task *task, struct pid *peer,
                                  uint64_t address, uint64_t length)
 {
     socklen_t capacity;

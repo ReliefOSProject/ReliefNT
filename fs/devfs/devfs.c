@@ -3,6 +3,7 @@
 #include "internal.h"
 #include "../../block/core/storage_internal.h"
 #include <reliefnt/graphics_service.h>
+#include <reliefnt/text_stream.h>
 #include <reliefnt/input.h>
 #include <reliefnt/usb_printer.h>
 
@@ -63,6 +64,10 @@ static const struct storage_dev_entry storage_dev_input_entries[] = {
     {"event1",    STORAGE_DEV_KIND_MOUSE,    RELIEFOS_FS_TYPE_DEVICE, 0},
     {"event2",    STORAGE_DEV_KIND_MOUSE_ABSOLUTE, RELIEFOS_FS_TYPE_DEVICE, 0},
     {"event3",    STORAGE_DEV_KIND_TOUCHPAD, RELIEFOS_FS_TYPE_DEVICE, 0},
+    {"event4",    STORAGE_DEV_KIND_INPUT_BASE, RELIEFOS_FS_TYPE_DEVICE, 0},
+    {"event5",    STORAGE_DEV_KIND_INPUT_BASE + 1, RELIEFOS_FS_TYPE_DEVICE, 0},
+    {"event6",    STORAGE_DEV_KIND_INPUT_BASE + 2, RELIEFOS_FS_TYPE_DEVICE, 0},
+    {"event7",    STORAGE_DEV_KIND_INPUT_BASE + 3, RELIEFOS_FS_TYPE_DEVICE, 0},
     {"keyboard",  STORAGE_DEV_KIND_KEYBOARD, RELIEFOS_FS_TYPE_DEVICE, 0},
     {"mouse0",    STORAGE_DEV_KIND_MOUSE,    RELIEFOS_FS_TYPE_DEVICE, 0},
     {"mouse",     STORAGE_DEV_KIND_MOUSE,    RELIEFOS_FS_TYPE_DEVICE, 0},
@@ -98,6 +103,29 @@ static void storage_dev_node(const struct storage_dev_entry *entry,
         .volume_id = STORAGE_VOLUME_ROOT,
         .size = 0,
     };
+}
+
+/** @brief Walk primary/render pairs without assuming their minor numbers match.
+ * Cursor slots are stable across holes. A lookup and readdir use the same name.
+ */
+static int next_dri_node(uint64_t *cursor, char path[32])
+{
+    while (*cursor < 128) {
+        struct graphics_card_info info;
+        uint32_t first = (uint32_t)(*cursor / 2);
+        if (graphics_service_next_card(first, &info) || info.card < first || info.card >= 64)
+            break;
+        bool render = info.card == first && (*cursor & 1);
+        *cursor = (uint64_t)info.card * 2 + (render ? 2 : 1);
+        if (render && info.render < 0) continue;
+        unsigned minor = render ? (unsigned)info.render : info.card;
+        struct text_stream name = {.buffer = path, .capacity = 31};
+        text_string(&name, render ? "/dev/dri/renderD" : "/dev/dri/card");
+        text_unsigned(&name, minor);
+        path[name.written] = 0;
+        return (int)minor;
+    }
+    return -1;
 }
 
 int storage_devfs_lookup(const char *resolved,struct storage_node *out)
@@ -174,26 +202,19 @@ int storage_devfs_lookup(const char *resolved,struct storage_node *out)
         };
         return 0;
     }
-    if (storage_text_eq_ci(resolved, "/dev/dri/card0")) {
-        if (!graphics_service_is_registered()) return -2;
-        if (out) *out = (struct storage_node){
-            .type = RELIEFOS_FS_TYPE_DEVICE,
-            .flags = STORAGE_NODE_FLAG_DEV_NODE,
-            .first_cluster = STORAGE_DEV_KIND_DRM_CARD0,
-            .volume_id = STORAGE_VOLUME_ROOT,
-        };
-        return 0;
-    }
-    if (storage_text_eq_ci(resolved,
-                                               "/dev/dri/renderD128")) {
-        if (!graphics_service_render_node_ready()) return -2;
-        if (out) *out = (struct storage_node){
-            .type = RELIEFOS_FS_TYPE_DEVICE,
-            .flags = STORAGE_NODE_FLAG_DEV_NODE,
-            .first_cluster = STORAGE_DEV_KIND_DRM_RENDERD128,
-            .volume_id = STORAGE_VOLUME_ROOT,
-        };
-        return 0;
+    if (!__builtin_strncmp(resolved, "/dev/dri/", 9)) {
+        uint64_t cursor = 0;
+        char path[32];
+        int minor;
+        while ((minor = next_dri_node(&cursor, path)) >= 0) {
+            if (!storage_text_eq_ci(resolved, path)) continue;
+            if (out) *out = (struct storage_node){
+                .type = RELIEFOS_FS_TYPE_DEVICE, .flags = STORAGE_NODE_FLAG_DEV_NODE,
+                .first_cluster = storage_drm_kind((unsigned)minor), .volume_id = STORAGE_VOLUME_ROOT,
+            };
+            return 0;
+        }
+        return -2;
     }
     if (!__builtin_strncmp(resolved, "/dev/snd/", 9) &&
         resolved[9]) {
@@ -260,7 +281,8 @@ int storage_devfs_lookup(const char *resolved,struct storage_node *out)
                                      (uint32_t)(sizeof(storage_dev_entries) /
                                                 sizeof(storage_dev_entries[0])));
         }
-        if (entry && entry->kind == STORAGE_DEV_KIND_TOUCHPAD && !input_evdev_present(entry->kind))
+        if (entry && (entry->kind == STORAGE_DEV_KIND_TOUCHPAD || storage_evdev_dynamic(entry->kind)) &&
+            !input_evdev_present(entry->kind))
             return -2;
         if (entry && !entry->directory && out) {
             storage_dev_node(entry, out);
@@ -346,26 +368,17 @@ int storage_devfs_readdir_node(const struct storage_node *node,uint64_t *cursor,
         if (node->first_cluster == STORAGE_DEV_KIND_USB_DIR)
             return usb_printer_devfs_readdir(cursor, entry);
         if (node->first_cluster == STORAGE_DEV_KIND_DRI_DIR) {
-            if (!graphics_service_is_registered()) return 0;
-            if (*cursor == 0) {
-                ++*cursor;
-                entry->type = RELIEFOS_FS_TYPE_DEVICE;
-                storage_copy_text(entry->name, sizeof(entry->name), "card0");
-                return 1;
-            }
-            if (*cursor == 1 && graphics_service_render_node_ready()) {
-                ++*cursor;
-                entry->type = RELIEFOS_FS_TYPE_DEVICE;
-                storage_copy_text(entry->name, sizeof(entry->name),
-                                  "renderD128");
-                return 1;
-            }
-            return 0;
+            char path[32];
+            if (next_dri_node(cursor, path) < 0) return 0;
+            entry->type = RELIEFOS_FS_TYPE_DEVICE;
+            storage_copy_text(entry->name, sizeof(entry->name), path + 9);
+            return 1;
         }
         while (*cursor < count) {
             const struct storage_dev_entry *dev = &entries[*cursor];
             ++(*cursor);
-            if (dev->kind == STORAGE_DEV_KIND_TOUCHPAD && !input_evdev_present(dev->kind))
+            if ((dev->kind == STORAGE_DEV_KIND_TOUCHPAD || storage_evdev_dynamic(dev->kind)) &&
+            !input_evdev_present(dev->kind))
                 continue;
             entry->type = dev->type;
             storage_copy_text(entry->name, sizeof(entry->name), dev->name);

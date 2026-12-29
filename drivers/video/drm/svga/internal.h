@@ -15,7 +15,8 @@ struct svga_vram_map {
 /* Task callbacks run with DRM execution ownership. The ISR only acknowledges
  * the dedicated IRQ status port and schedules the graphics service. */
 struct svga_device {
-    struct pci_device pci;
+    struct pci_dev *pdev;
+    struct pci_device pci; /* Native BAR helpers. */
     struct svga_fifo fifo;
     volatile uint32_t *fifo_map;
     struct svga_vram_map vram[SVGA_VRAM_MAPS];
@@ -31,17 +32,20 @@ struct svga_device {
 
 extern struct svga_device svga;
 extern const struct drm_driver svga_driver;
+static inline struct drm_device *svga_drm_device(void)
+{
+    return svga.pdev ? pci_get_drvdata(svga.pdev) : NULL;
+}
 
 uint32_t svga_read(uint32_t reg);
 void svga_write(uint32_t reg, uint32_t value);
 void svga_enable_dma(void);
-int svga_device_start(struct pci_device *out);
+int svga_device_probe(struct pci_dev *pdev, const struct pci_device_id *id);
 void svga_device_stop(void);
 
 bool svga_kms_active(void);
 void svga_kms_vt_release(void);
 void svga_kms_file_release(struct drm_file *file);
-void svga_kms_remove_fb(struct drm_file *file, uint32_t id);
 int svga_kms_ioctl(struct task *task, struct drm_file *file, uint32_t command,
                    void *data, uint32_t *created_fb);
 int svga_connector_info(uint32_t index, struct graphics_connector_info *out);

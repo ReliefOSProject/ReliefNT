@@ -14,5 +14,3 @@ module_init(e1000e_register);
 module_exit(e1000e_exit);
 MODULE_LICENSE("Apache-2.0");
 MODULE_DESCRIPTION("ReliefNT Intel 82574/82583 PCIe Gigabit Ethernet driver");
-MODULE_ALIAS("pci:v00008086d000010D3sv*sd*bc*sc*i*");
-MODULE_ALIAS("pci:v00008086d0000150Csv*sd*bc*sc*i*");

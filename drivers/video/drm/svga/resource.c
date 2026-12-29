@@ -78,14 +78,14 @@ static struct svga_surface_ref **import_link(const struct svga_render_file *file
 
 struct svga_render_file *svga_render_file_get(struct drm_file *file)
 {
-    if (!file->svga_render) {
+    if (!file->driver_priv) {
         struct svga_render_file *state = kernel_malloc(sizeof(*state));
         if (!state)
             return NULL;
         *state = (struct svga_render_file){0};
-        file->svga_render = state;
+        file->driver_priv = state;
     }
-    return file->svga_render;
+    return file->driver_priv;
 }
 
 struct svga_object *svga_object_create(struct drm_file *file, enum svga_object_type type,
@@ -110,6 +110,7 @@ struct svga_object *svga_object_create(struct drm_file *file, enum svga_object_t
             next_handle = SVGA_RENDER_HANDLE_BASE;
     } while (*object_link(handle));
     __builtin_memset(object, 0, bytes);
+    if (type == SVGA_SURFACE) dma_resv_init(&((struct svga_surface *)object)->resv);
     *object = (struct svga_object){
         .hash_next = objects[handle % OBJECT_BUCKETS], .owner = state,
         .owner_next = state->objects, .owner_previous = &state->objects,
@@ -126,13 +127,13 @@ struct svga_object *svga_object_create(struct drm_file *file, enum svga_object_t
 struct svga_object *svga_object_lookup(const struct drm_file *file, enum svga_object_type type,
                                        uint32_t handle)
 {
-    if (handle < SVGA_RENDER_HANDLE_BASE || !file->svga_render)
+    if (handle < SVGA_RENDER_HANDLE_BASE || !file->driver_priv)
         return NULL;
     struct svga_object *object = *object_link(handle);
     if (!object || object->type != type)
         return NULL;
-    if (object->owner == file->svga_render ||
-        (type == SVGA_SURFACE && *import_link(file->svga_render, handle)))
+    if (object->owner == file->driver_priv ||
+        (type == SVGA_SURFACE && *import_link(file->driver_priv, handle)))
         return object;
     return NULL;
 }
@@ -144,7 +145,7 @@ struct svga_surface *svga_surface_lookup_reference(struct drm_file *file, uint32
     struct svga_object *object = svga_object_lookup(file, SVGA_SURFACE, handle);
     if (object)
         return (struct svga_surface *)object;
-    if (file->is_render || !file->authenticated || !file->master)
+    if (drm_is_render_client(file) || !file->authenticated || !file->master)
         return NULL;
     object = *object_link(handle);
     if (!object || object->type != SVGA_SURFACE)
@@ -232,9 +233,10 @@ void svga_object_put(struct svga_object *object)
         struct svga_surface *surface = (struct svga_surface *)object;
         destroy_id(object, surface->gb ? SVGA_3D_CMD_DESTROY_GB_SURFACE : SVGA_3D_CMD_SURFACE_DESTROY);
         svga_region_release(surface->backing);
-        struct drm_bo *bo = surface->bo;
+        struct drm_gem_object *bo = surface->bo;
         svga_surface_set_bo(surface, NULL);
-        drm_bo_put(bo);
+        drm_gem_object_put(bo);
+        dma_resv_fini(&surface->resv);
         drm_master_put(surface->creator_master);
         break;
     }
@@ -269,8 +271,8 @@ int svga_object_unref(struct drm_file *file, enum svga_object_type type, uint32_
     struct svga_object *object = svga_object_lookup(file, type, handle);
     if (!object)
         return -EINVAL;
-    if (object->owner != file->svga_render) {
-        struct svga_surface_ref **link = import_link(file->svga_render, handle);
+    if (object->owner != file->driver_priv) {
+        struct svga_surface_ref **link = import_link(file->driver_priv, handle);
         if (!--(*link)->count)
             unlink_import(link);
         return 0;
@@ -282,7 +284,7 @@ int svga_object_unref(struct drm_file *file, enum svga_object_type type, uint32_
 
 void svga_render_file_release(struct drm_file *file)
 {
-    struct svga_render_file *state = file->svga_render;
+    struct svga_render_file *state = file->driver_priv;
     if (!state)
         return;
     svga_cpu_grabs_release(state);
@@ -298,7 +300,7 @@ void svga_render_file_release(struct drm_file *file)
         unlink_object(state->objects);
     while (state->imports)
         unlink_import(import_link(state, state->imports->surface->object.handle));
-    file->svga_render = NULL;
+    file->driver_priv = NULL;
     kernel_free(state);
 }
 
@@ -377,20 +379,20 @@ int svga_shader_create(struct drm_file *file, struct drm_vmw_shader_create_arg *
         return -EINVAL;
 
     /* A shader may get its bytecode later through BIND_GB_SHADER. */
-    struct drm_bo *bo = NULL;
+    struct drm_gem_object *bo = NULL;
     if (arg->buffer_handle != SVGA3D_INVALID_ID) {
-        bo = drm_bo_lookup_handle_get(file, arg->buffer_handle);
+        bo = drm_gem_object_lookup(file, arg->buffer_handle);
         if (!bo)
             return -ENOENT;
         uint64_t size = drm_bo_size(bo);
         if (arg->offset > UINT32_MAX || arg->offset > size || arg->size > size - arg->offset) {
-            drm_bo_put(bo);
+            drm_gem_object_put(bo);
             return -EINVAL;
         }
     }
     struct svga_shader *shader = (struct svga_shader *)svga_object_create(file, SVGA_SHADER, sizeof(*shader));
     if (!shader) {
-        drm_bo_put(bo);
+        drm_gem_object_put(bo);
         return -ENOMEM;
     }
     shader->type = arg->shader_type == drm_vmw_shader_type_vs ? SVGA3D_SHADERTYPE_VS : SVGA3D_SHADERTYPE_PS;
@@ -399,7 +401,7 @@ int svga_shader_create(struct drm_file *file, struct drm_vmw_shader_create_arg *
     if (bo) {
         shader->offset = arg->offset;
         ret = svga_region_bind(SVGA_REGION_MOB, bo, &shader->backing);
-        drm_bo_put(bo);
+        drm_gem_object_put(bo);
     }
     if (!ret)
         ret = shader_publish(shader);

@@ -108,32 +108,75 @@ static int sys_acpi_tables(sys_visit visit, void *ctx)
     }
     return 0;
 }
-/** @brief Enumerate each provider connector with its Linux connector name.
- * @param visit Visitor. @param ctx Visitor context. @param pci PCI index.
- * @return Visitor result; execution-owned, only copied provider data escapes.
- */
-static int sys_drm_connectors(sys_visit visit,void *ctx,uint32_t pci)
+/** @brief Build a card-qualified connector name on its own PCI device. */
+static void connector_prefix(char out[64], uint32_t card, bool edp, bool link)
 {
-    static const char *suffixes[]={"","/status","/enabled","/modes","/edid"};
-    static const enum attribute attrs[]={A_DIR,A_CONNECTED,A_ENABLED,A_DRM_MODES,A_DRM_EDID};
-    for(uint32_t output=0;output<16;++output) {
+    struct text_stream name = {.buffer = out, .capacity = 63};
+    if (link) text_string(&name, "/sys/class/drm/");
+    else {
+        text_string(&name, "/drm/card");
+        text_unsigned(&name, card);
+        text_string(&name, "/");
+    }
+    text_string(&name, "card");
+    text_unsigned(&name, card);
+    text_string(&name, edp ? "-eDP-" : "-Virtual-");
+    out[name.written] = 0;
+}
+
+#define DRM_OUTPUTS_PER_CARD 16u
+static int sys_drm_connectors(sys_visit visit, void *ctx, uint32_t pci, uint32_t card)
+{
+    static const char *suffixes[] = {"", "/status", "/enabled", "/modes", "/edid"};
+    static const enum attribute attrs[] = {A_DIR, A_CONNECTED, A_ENABLED, A_DRM_MODES, A_DRM_EDID};
+    for (uint32_t output = 0; output < DRM_OUTPUTS_PER_CARD; ++output) {
         struct graphics_connector_info info;
-        if(graphics_service_connector_info(output,&info))break;
-        const char *device_name = info.edp ? "/drm/card0/card0-eDP-" : "/drm/card0/card0-Virtual-";
-        const char *class_name = info.edp ? "/sys/class/drm/card0-eDP-" : "/sys/class/drm/card0-Virtual-";
-        char path[RELIEFOS_FS_PATH_LEN],suffix[RELIEFOS_FS_PATH_LEN],target[RELIEFOS_FS_PATH_LEN];
-        for(unsigned j=0;j<sizeof(attrs)/sizeof(attrs[0]);++j) {
-            sys_path(suffix,device_name,output+1,suffixes[j]);
-            sys_pci_path(path,"/sys/devices/pci0000:00/",pci,suffix);
-            int rc=sys_emit(visit,ctx,path,attrs[j],output,NULL);if(rc)return rc;
+        if (graphics_service_card_connector(card, output, &info)) break;
+        uint32_t index = card * DRM_OUTPUTS_PER_CARD + output;
+        char name[64], path[RELIEFOS_FS_PATH_LEN], suffix[RELIEFOS_FS_PATH_LEN];
+        char target[RELIEFOS_FS_PATH_LEN];
+        connector_prefix(name, card, info.edp, false);
+        for (unsigned j = 0; j < sizeof(attrs) / sizeof(attrs[0]); ++j) {
+            sys_path(suffix, name, output + 1, suffixes[j]);
+            sys_pci_path(path, "/sys/devices/pci0000:00/", pci, suffix);
+            int ret = sys_emit(visit, ctx, path, attrs[j], index, NULL);
+            if (ret) return ret;
         }
-        sys_path(suffix,device_name,output+1,"");
-        sys_pci_path(target,"../../devices/pci0000:00/",pci,suffix);
-        sys_path(path,class_name,output+1,"");
-        int rc=sys_emit(visit,ctx,path,A_LINK,output,target);if(rc)return rc;
+        sys_path(suffix, name, output + 1, "");
+        sys_pci_path(target, "../../devices/pci0000:00/", pci, suffix);
+        connector_prefix(name, card, info.edp, true);
+        sys_path(path, name, output + 1, "");
+        int ret = sys_emit(visit, ctx, path, A_LINK, index, target);
+        if (ret) return ret;
     }
     return 0;
 }
+
+/** @brief Emit class, character-number and device views from one Linux minor. */
+static int sys_drm_minor(sys_visit visit, void *ctx, uint32_t pci, uint32_t minor)
+{
+    bool render = minor >= 128;
+    const char *name = render ? "/drm/renderD" : "/drm/card";
+    static const char *suffixes[] = {"", "/dev", "/uevent", "/device", "/subsystem"};
+    const enum attribute attrs[] = {A_DIR, render ? A_DRM_RENDER_DEV : A_DRM_DEV,
+        render ? A_DRM_RENDER_UEVENT : A_DRM_UEVENT, A_LINK, A_LINK};
+    static const char *targets[] = {NULL, NULL, NULL, "../..", "../../../../../class/drm"};
+    char path[RELIEFOS_FS_PATH_LEN], suffix[RELIEFOS_FS_PATH_LEN], target[RELIEFOS_FS_PATH_LEN];
+    for (unsigned j = 0; j < sizeof(attrs) / sizeof(attrs[0]); ++j) {
+        sys_path(suffix, name, minor, suffixes[j]);
+        sys_pci_path(path, "/sys/devices/pci0000:00/", pci, suffix);
+        int ret = sys_emit(visit, ctx, path, attrs[j], minor, targets[j]);
+        if (ret) return ret;
+    }
+    sys_path(suffix, name, minor, "");
+    sys_pci_path(target, "../../devices/pci0000:00/", pci, suffix);
+    sys_path(path, render ? "/sys/class/drm/renderD" : "/sys/class/drm/card", minor, "");
+    int ret = sys_emit(visit, ctx, path, A_LINK, minor, target);
+    if (ret) return ret;
+    sys_path(path, "/sys/dev/char/226:", minor, "");
+    return sys_emit(visit, ctx, path, A_LINK, minor, target);
+}
+
 static int sys_block_name(char *out, uint32_t disk, int32_t part)
 {
     return storage_disk_device_name(disk, part, out, RELIEFOS_FS_PATH_LEN);
@@ -492,60 +535,19 @@ static int sys_walk(struct net_namespace *ns, const char *key, sys_visit visit, 
                 return ret;
         }
     }
-    struct pci_device drm_pci;
-    if (graphics_service_pci_identity(&drm_pci) == 0) {
+    struct graphics_card_info card;
+    for (uint32_t first = 0; !graphics_service_next_card(first, &card); first = card.card + 1) {
+        if (card.card < first || card.card >= 64) break;
         for (uint32_t i = 0; i < pci_count; ++i) {
-            if (pci_devices[i].bus != drm_pci.bus ||
-                pci_devices[i].slot != drm_pci.slot ||
-                pci_devices[i].function != drm_pci.function ||
-                pci_devices[i].vendor_id != drm_pci.vendor_id ||
-                pci_devices[i].device_id != drm_pci.device_id)
-                continue;
+            if (pci_devices[i].bus != card.pci.bus || pci_devices[i].slot != card.pci.slot ||
+                pci_devices[i].function != card.pci.function ||
+                pci_devices[i].vendor_id != card.pci.vendor_id ||
+                pci_devices[i].device_id != card.pci.device_id) continue;
             sys_pci_path(path, "/sys/devices/pci0000:00/", i, "/drm");
-            if ((ret = sys_emit(visit, ctx, path, A_DIR, i, 0))) return ret;
-            sys_pci_path(path, "/sys/devices/pci0000:00/", i, "/drm/card0");
-            if ((ret = sys_emit(visit, ctx, path, A_DIR, i, 0))) return ret;
-            sys_pci_path(path, "/sys/devices/pci0000:00/", i, "/drm/card0/dev");
-            if ((ret = sys_emit(visit, ctx, path, A_DRM_DEV, i, 0))) return ret;
-            sys_pci_path(path, "/sys/devices/pci0000:00/", i, "/drm/card0/uevent");
-            if ((ret = sys_emit(visit, ctx, path, A_DRM_UEVENT, i, 0))) return ret;
-            sys_pci_path(path, "/sys/devices/pci0000:00/", i, "/drm/card0/device");
-            if ((ret = sys_emit(visit, ctx, path, A_LINK, i, "../.."))) return ret;
-            sys_pci_path(path, "/sys/devices/pci0000:00/", i, "/drm/card0/subsystem");
-            if ((ret = sys_emit(visit, ctx, path, A_LINK, i, "../../../../../class/drm"))) return ret;
-            sys_pci_path(target, "../../devices/pci0000:00/", i, "/drm/card0");
-            if ((ret = sys_emit(visit, ctx, "/sys/class/drm/card0", A_LINK, i, target)))
-                return ret;
-            if ((ret = sys_emit(visit, ctx, "/sys/dev/char/226:0", A_LINK, i, target)))
-                return ret;
-            if((ret=sys_drm_connectors(visit,ctx,i)))return ret;
-            if (graphics_service_render_node_ready()) {
-                sys_pci_path(path, "/sys/devices/pci0000:00/", i,
-                             "/drm/renderD128");
-                if ((ret = sys_emit(visit, ctx, path, A_DIR, i, 0))) return ret;
-                sys_pci_path(path, "/sys/devices/pci0000:00/", i,
-                             "/drm/renderD128/dev");
-                if ((ret = sys_emit(visit, ctx, path, A_DRM_RENDER_DEV, i, 0)))
-                    return ret;
-                sys_pci_path(path, "/sys/devices/pci0000:00/", i,
-                             "/drm/renderD128/uevent");
-                if ((ret = sys_emit(visit, ctx, path,
-                                    A_DRM_RENDER_UEVENT, i, 0))) return ret;
-                sys_pci_path(path, "/sys/devices/pci0000:00/", i,
-                             "/drm/renderD128/device");
-                if ((ret = sys_emit(visit, ctx, path, A_LINK, i, "../..")))
-                    return ret;
-                sys_pci_path(path, "/sys/devices/pci0000:00/", i,
-                             "/drm/renderD128/subsystem");
-                if ((ret = sys_emit(visit, ctx, path, A_LINK, i, "../../../../../class/drm")))
-                    return ret;
-                sys_pci_path(target, "../../devices/pci0000:00/", i,
-                             "/drm/renderD128");
-                if ((ret = sys_emit(visit, ctx, "/sys/class/drm/renderD128",
-                                    A_LINK, i, target))) return ret;
-                if ((ret = sys_emit(visit, ctx, "/sys/dev/char/226:128",
-                                    A_LINK, i, target))) return ret;
-            }
+            if ((ret = sys_emit(visit, ctx, path, A_DIR, i, NULL))) return ret;
+            if ((ret = sys_drm_minor(visit, ctx, i, card.card))) return ret;
+            if ((ret = sys_drm_connectors(visit, ctx, i, card.card))) return ret;
+            if (card.render >= 0 && (ret = sys_drm_minor(visit, ctx, i, card.render))) return ret;
             break;
         }
     }
@@ -803,7 +805,8 @@ static void sys_value(const struct sys_node *n, struct text_stream *s)
     case A_DRM_MODES:
     case A_DRM_EDID: {
         struct graphics_connector_info info;
-        if(graphics_service_connector_info(n->index,&info))return;
+        if (graphics_service_card_connector(n->index / DRM_OUTPUTS_PER_CARD,
+                                            n->index % DRM_OUTPUTS_PER_CARD, &info)) return;
         if(n->attr==A_CONNECTED)text_string(s,info.connected ? "connected" : "disconnected");
         else if(n->attr==A_ENABLED)text_string(s,info.enabled ? "enabled" : "disabled");
         else if(n->attr==A_DRM_EDID){text_bytes(s,info.edid,info.edid_size);return;}
@@ -823,18 +826,17 @@ static void sys_value(const struct sys_node *n, struct text_stream *s)
         text_string(s, n->target);
         break;
     case A_DRM_DEV:
-        text_string(s, "226:0");
+    case A_DRM_RENDER_DEV:
+        text_string(s, "226:");
+        text_unsigned(s, n->index);
         break;
     case A_DRM_UEVENT:
-        text_string(s, "MAJOR=226\nMINOR=0\nDEVNAME=dri/card0\nDEVTYPE=drm_minor");
-        break;
-    case A_DRM_RENDER_DEV:
-        text_string(s, "226:128");
-        break;
     case A_DRM_RENDER_UEVENT:
-        text_string(s,
-                    "MAJOR=226\nMINOR=128\nDEVNAME=dri/renderD128\n"
-                    "DEVTYPE=drm_minor");
+        text_string(s, "MAJOR=226\nMINOR=");
+        text_unsigned(s, n->index);
+        text_string(s, n->attr == A_DRM_UEVENT ? "\nDEVNAME=dri/card" : "\nDEVNAME=dri/renderD");
+        text_unsigned(s, n->index);
+        text_string(s, "\nDEVTYPE=drm_minor");
         break;
     case A_INPUT:
         sysfs_input_value(n, s);

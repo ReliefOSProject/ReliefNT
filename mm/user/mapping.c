@@ -1,4 +1,5 @@
 #include "memory_internal.h"
+#include <linux/mm.h>
 #include <reliefnt/fuse.h>
 #include <reliefnt/shmem_page.h>
 
@@ -431,15 +432,45 @@ static int64_t mm_mmap_internal(uint64_t addr, uint64_t len, uint64_t prot,
         return (flags & LINUX_MAP_FIXED) ? -RELIEFOS_EINVAL : -RELIEFOS_ENOMEM;
     }
     if (character_file_mapping) {
-        ret=character_file_mmap(file->character_file,task,file,offset,mapped_len,(uint32_t)prot,flags,&device_backing);
-        if(ret<0)return ret;
+        struct file *filp = &file->filp;
+        if (filp->f_op && filp->f_op->mmap) {
+            struct vm_area_struct vma = {
+                .vm_start = start, .vm_end = end, .vm_file = filp,
+                .vm_pgoff = offset >> PAGE_SHIFT,
+                .vm_flags = (prot & (VM_READ | VM_WRITE | VM_EXEC)) | (max_prot << 4),
+            };
+            if (flags & LINUX_MAP_SHARED) {
+                vm_flags_set(&vma, VM_MAYSHARE);
+                if (filp->f_mode & FMODE_WRITE)
+                    vm_flags_set(&vma, VM_SHARED);
+            }
+            ret = filp->f_op->mmap(filp, &vma);
+            if (!ret && (vma.vm_start != start || vma.vm_end != end)) {
+                if (!vma.native_mapping && vma.vm_ops && vma.vm_ops->close)
+                    vma.vm_ops->close(&vma);
+                ret = -RELIEFOS_EINVAL;
+            }
+            ret = device_mmap_finish(&vma, ret);
+            if (ret)
+                return ret;
+            device_backing = vma.native_mapping;
+            if (vma.vm_flags & VM_DONTDUMP) vma_flags |= TASK_VMA_FLAG_DONTDUMP;
+            max_prot &= (vma.vm_flags >> 4) & (VM_READ | VM_WRITE | VM_EXEC);
+        } else {
+            ret = character_file_mmap(file->character_file, task, file, offset, mapped_len,
+                                      (uint32_t)prot, flags, &device_backing);
+            if (ret < 0)
+                return ret;
+        }
         if(device_mapping_info(device_backing)->length<mapped_len) {
             device_mapping_put(device_backing);return -RELIEFOS_EINVAL;
         }
         max_prot &= device_mapping_info(device_backing)->max_prot;
         device_phys=device_mapping_physical(device_backing,0);
-        if(!device_phys || (prot&~max_prot)) {
-            device_mapping_put(device_backing);return !device_phys ? -RELIEFOS_EINVAL : -RELIEFOS_EACCES;
+        bool unresolved = !device_phys && !device_mapping_info(device_backing)->faultable;
+        if (unresolved || (prot & ~max_prot)) {
+            device_mapping_put(device_backing);
+            return unresolved ? -RELIEFOS_EINVAL : -RELIEFOS_EACCES;
         }
         device_mapping=1;
     }
@@ -481,7 +512,10 @@ static int64_t mm_mmap_internal(uint64_t addr, uint64_t len, uint64_t prot,
         if(ret<0){device_mapping_put(device_backing);return ret;}
         for(uint64_t offset_in_view=0;offset_in_view<mapped_len;offset_in_view+=PAGE_SIZE) {
             uint64_t actual=device_mapping_physical(device_backing,offset_in_view),cache;
-            if(!actual) { device_mapping_put(device_backing);return -RELIEFOS_ENOMEM; }
+            if (!actual && !device_mapping_info(device_backing)->faultable) {
+                device_mapping_put(device_backing);
+                return -RELIEFOS_ENOMEM;
+            }
             ret=device_mapping_cache_page(device_backing,offset_in_view,actual,&cache);
             if(ret<0){device_mapping_put(device_backing);return ret;}
         }
@@ -514,7 +548,8 @@ static int64_t mm_mmap_internal(uint64_t addr, uint64_t len, uint64_t prot,
     if (vma_flags & TASK_VMA_FLAG_SHARED) page_flags |= RELIEFNT_PAGE_SHARED;
     if (device_mapping) {
         uint64_t phys = device_phys;
-        bool demand = device_backing && device_mapping_info(device_backing)->access;
+        bool demand = device_backing && (device_mapping_info(device_backing)->access ||
+                                         device_mapping_info(device_backing)->faultable);
         for (uint64_t page = start; !demand && page < end; page += PAGE_SIZE, phys += PAGE_SIZE) {
             uint64_t actual=device_backing ? device_mapping_physical(device_backing,page-start) : phys;
             uint64_t cache=0;
@@ -569,6 +604,7 @@ static int64_t mm_mmap_internal(uint64_t addr, uint64_t len, uint64_t prot,
         struct task_vma *vma=task_vma_containing(task,start,end);
         if(!vma){task_unmap_pages(task,start,end);device_mapping_put(device_backing);return -RELIEFOS_ENOMEM;}
         vma->device_mapping=device_backing;vma->device_map_offset=0;device_backing=NULL;
+        device_vma_install(vma);
     }
     if (anonymous && (flags & LINUX_MAP_SHARED) && !device_mapping &&
         mm_shared_create(sched_task_as(task), start, end) < 0) {
@@ -852,7 +888,8 @@ int64_t syscall_mm_mremap(uint64_t old_addr, uint64_t old_len, uint64_t new_len,
         if (vma->prot & LINUX_PROT_WRITE) page_flags |= RELIEFNT_PAGE_WRITABLE;
         if (!(vma->prot & LINUX_PROT_EXEC)) page_flags |= RELIEFNT_PAGE_NOEXEC;
         if (vma->prot == LINUX_PROT_NONE) page_flags |= RELIEFNT_PAGE_PROTNONE;
-        bool demand = device_mapping_info(vma->device_mapping)->access != NULL;
+        bool demand = device_mapping_info(vma->device_mapping)->access ||
+                      device_mapping_info(vma->device_mapping)->faultable;
         for (uint64_t page = 0; !demand && page < new_mapped; page += PAGE_SIZE) {
             uint64_t actual=device_mapping_physical(vma->device_mapping,vma->device_map_offset+page);
             uint64_t cache=address_space_user_page_flags(sched_task_as(task),old_addr+page) &
@@ -889,6 +926,7 @@ int64_t syscall_mm_mremap(uint64_t old_addr, uint64_t old_len, uint64_t new_len,
         }
         mm_context_vma_changed(sched_task_as(task));
         *destination = moved_vma;
+        device_vma_open(destination);
         task_unmap_pages(task, source_start, source_end);
         vma = sched_task_vma_at(task, source_index);
         if (vma) task_vma_clear(vma);

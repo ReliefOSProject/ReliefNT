@@ -3,6 +3,7 @@
  * priorities, and resource limits.
  */
 #include <reliefnt/sched.h>
+#include <reliefnt/cred.h>
 #include <reliefnt/pid_namespace.h>
 #include <reliefnt/seccomp.h>
 #include <reliefnt/signal.h>
@@ -114,7 +115,7 @@ static int64_t process_resource_limit(uint64_t number, uint64_t a0, uint64_t a1,
             identity_slot->dirfd!=(int32_t)(uint32_t)a0))return -LINUX_EINVAL;
     }
     if(identity_slot && identity_slot->name)
-        target=sched_task_identity_task((struct task_identity *)identity_slot->name);
+        target=sched_task_identity_task((struct pid *)identity_slot->name);
     else
 #endif
         target=combined && (uint32_t)a0 ? process_find_pid(caller, (uint32_t)a0, true) : caller;
@@ -139,7 +140,7 @@ static int64_t process_resource_limit(uint64_t number, uint64_t a0, uint64_t a1,
             KERNEL_SYSCALL_SWAP_CONTENDED) {
 #ifdef CONFIG_SWAP
         if(identity_slot && !identity_slot->name) {
-            struct task_identity *identity=NULL;
+            struct pid *identity=NULL;
             int rc=sched_task_identity_get(target,&identity);if(rc)return rc;
             identity_slot->name=(char *)identity;
             identity_slot->flags=TASK_LOOKUP_PRLIMIT_IDENTITY_KIND;
@@ -240,6 +241,7 @@ static int process_priority(struct task *caller,int32_t which,uint32_t who,int32
 static void process_commit_uids(struct task *task, uint32_t real, uint32_t effective,
                                  uint32_t saved)
 {
+    struct cred next = task->cred_view;
     uint64_t permitted = task->cap_permitted;
     uint64_t caps = task->cap_effective;
     uint32_t root = user_namespace_id_to_kernel(task->user_ns, false, 0);
@@ -247,19 +249,17 @@ static void process_commit_uids(struct task *task, uint32_t real, uint32_t effec
         if ((task->uid == root || task->euid == root || task->suid == root) &&
             real != root && effective != root && saved != root) {
             if (!(task->securebits & SECBIT_KEEP_CAPS)) permitted = caps = 0;
-            task->cap_ambient = 0;
+            next.cap_ambient = CAP_EMPTY_SET;
         }
         if (task->euid == root && effective != root) caps = 0;
         if (task->euid != root && effective == root) caps = permitted;
     }
-    if (task->uid != real)
-        task->nproc_exceeded = real && sched_user_task_count(real) > sched_task_limits(task)->nproc.rlim_cur;
-    task_credentials_prepare(task, effective, task->egid, effective, task->fsgid, permitted);
-    task->uid = real;
-    task->euid = task->fsuid = effective;
-    task->suid = saved;
-    task->cap_permitted = permitted;
-    task->cap_effective = caps;
+    next.uid = KUIDT_INIT(real);
+    next.euid = next.fsuid = KUIDT_INIT(effective);
+    next.suid = KUIDT_INIT(saved);
+    next.cap_permitted.val = permitted;
+    next.cap_effective.val = caps;
+    task_credentials_publish(task, &next);
 }
 
 /** @brief Commit validated global GIDs and reset filesystem GID.
@@ -270,11 +270,11 @@ static void process_commit_uids(struct task *task, uint32_t real, uint32_t effec
 static void process_commit_gids(struct task *task, uint32_t real, uint32_t effective,
                                  uint32_t saved)
 {
-    task_credentials_prepare(task, task->euid, effective, task->fsuid, effective,
-                              task->cap_permitted);
-    task->gid = real;
-    task->egid = task->fsgid = effective;
-    task->sgid = saved;
+    struct cred next = task->cred_view;
+    next.gid = KGIDT_INIT(real);
+    next.egid = next.fsgid = KGIDT_INIT(effective);
+    next.sgid = KGIDT_INIT(saved);
+    task_credentials_publish(task, &next);
 }
 
 int64_t syscall_linux_signal(uint64_t number, uint64_t signal_number,
@@ -624,11 +624,12 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
             (!(task->cap_effective & (1ULL << CAP_SETPCAP)) &&
              (inheritable & ~(task->cap_inheritable | task->cap_permitted))))
             return -LINUX_EPERM;
-        task_credentials_prepare(task, task->euid, task->egid, task->fsuid, task->fsgid, requested);
-        task->cap_permitted = requested;
-        task->cap_effective = effective;
-        task->cap_inheritable = inheritable;
-        task->cap_ambient &= requested & inheritable;
+        struct cred next = task->cred_view;
+        next.cap_permitted.val = requested;
+        next.cap_effective.val = effective;
+        next.cap_inheritable.val = inheritable;
+        next.cap_ambient.val &= requested & inheritable;
+        task_credentials_publish(task, &next);
         return 0;
     }
     if (number == LINUX_SYS_RSEQ) {
@@ -831,26 +832,26 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
             old = task->fsuid;
             if (requested != UINT32_MAX && ((task->cap_effective & (1ULL << CAP_SETUID)) || requested == task->uid ||
                 requested == task->euid || requested == task->suid || requested == old)) {
-                task_credentials_prepare(task, task->euid, task->egid, requested,
-                                          task->fsgid, task->cap_permitted);
+                struct cred next = task->cred_view;
                 const uint64_t fs_caps = (1ULL << CAP_CHOWN) | (1ULL << CAP_MKNOD) |
                     (1ULL << CAP_DAC_OVERRIDE) | (1ULL << CAP_DAC_READ_SEARCH) |
                     (1ULL << CAP_FOWNER) | (1ULL << CAP_FSETID) |
                     (1ULL << CAP_MAC_OVERRIDE) | (1ULL << CAP_LINUX_IMMUTABLE);
                 if (!(task->securebits & SECBIT_NO_SETUID_FIXUP)) {
                     uint32_t root = user_namespace_id_to_kernel(task->user_ns, false, 0);
-                    if (old == root && requested != root) task->cap_effective &= ~fs_caps;
-                    if (old != root && requested == root) task->cap_effective |= task->cap_permitted & fs_caps;
+                    if (old == root && requested != root) next.cap_effective.val &= ~fs_caps;
+                    if (old != root && requested == root) next.cap_effective.val |= task->cap_permitted & fs_caps;
                 }
-                task->fsuid = requested;
+                next.fsuid = KUIDT_INIT(requested);
+                task_credentials_publish(task, &next);
             }
         } else {
             old = task->fsgid;
             if (requested != UINT32_MAX && ((task->cap_effective & (1ULL << CAP_SETGID)) || requested == task->gid ||
                 requested == task->egid || requested == task->sgid || requested == old)) {
-                task_credentials_prepare(task, task->euid, task->egid, task->fsuid,
-                                          requested, task->cap_permitted);
-                task->fsgid = requested;
+                struct cred next = task->cred_view;
+                next.fsgid = KGIDT_INIT(requested);
+                task_credentials_publish(task, &next);
             }
         }
         return user_namespace_id_from_kernel_munged(task->user_ns,
@@ -1162,7 +1163,7 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
     }
     if (number == LINUX_SYS_GETTID) {
         struct task *task = sched_current_task();
-        return task ? (int64_t)pid_namespace_task_nr(task, task->pid_ns) : 0;
+        return task_pid_nr_ns(task, task_active_pid_ns(task));
     }
     if (number == LINUX_SYS_SET_ROBUST_LIST) {
         struct task *task = sched_current_task();
@@ -1239,11 +1240,11 @@ int64_t syscall_process_control(uint64_t number, uint64_t a0,
     }
     if (number == LINUX_SYS_GETPID) {
         struct task *task = sched_current_task();
-        return task ? (int64_t)pid_namespace_tgid_nr(task, task->pid_ns) : 0;
+        return task_tgid_nr_ns(task, task_active_pid_ns(task));
     }
     if (number == LINUX_SYS_GETPPID) {
         struct task *task = sched_current_task();
-        return task ? (int64_t)pid_namespace_parent_nr(task, task->pid_ns) : 0;
+        return task ? task_ppid_nr_ns(task, task_active_pid_ns(task)) : 0;
     }
     if (number == LINUX_SYS_GETPGRP) {
         struct task *task = sched_current_task();

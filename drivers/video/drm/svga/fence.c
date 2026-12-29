@@ -11,9 +11,10 @@
 #define FENCE_EVENT_LIMIT 1024u
 
 struct svga_fence_event {
+    struct drm_pending_event pending;
     struct svga_fence_event *next, **previous;
     struct svga_fence_event *owner_next, **owner_previous;
-    struct drm_file *file;
+    struct drm_device *dev;
     struct svga_fence *fence;
     struct drm_vmw_event_fence reply;
     uint32_t sequence;
@@ -52,7 +53,7 @@ static int fence_status(struct svga_fence *fence)
     return fence->status;
 }
 
-static void free_event(struct svga_fence_event *event)
+static void unlink_event(struct svga_fence_event *event)
 {
     *event->previous = event->next;
     if (event->next)
@@ -65,13 +66,15 @@ static void free_event(struct svga_fence_event *event)
     if (event->fence)
         svga_object_put(&event->fence->object);
     --event_count;
-    kernel_free(event);
 }
 
 void svga_fence_events_release(struct svga_render_file *state)
 {
-    while (state->fence_events)
-        free_event(state->fence_events);
+    while (state->fence_events) {
+        struct svga_fence_event *event = state->fence_events;
+        unlink_event(event);
+        drm_event_cancel_free(event->dev, &event->pending);
+    }
 }
 
 uint32_t svga_fence_events_retire(uint32_t budget)
@@ -87,8 +90,8 @@ uint32_t svga_fence_events_retire(uint32_t budget)
             event->reply.tv_sec = usec / 1000000;
             event->reply.tv_usec = usec % 1000000;
         }
-        svga_event_publish(event->file, &event->reply.base);
-        free_event(event);
+        unlink_event(event);
+        drm_send_event(event->dev, &event->pending);
         ++count;
     }
     return count;
@@ -110,13 +113,18 @@ static int fence_event(struct task *task, struct drm_file *file,
     struct svga_render_file *state = svga_render_file_get(file);
     if (!state)
         return -ENOMEM;
-    ret = svga_event_reserve(file);
-    if (ret)
-        return ret;
     struct svga_fence_event *event = kernel_malloc(sizeof(*event));
-    if (!event) {
-        svga_event_cancel(file);
+    if (!event)
         return -ENOMEM;
+    *event = (struct svga_fence_event){
+        .dev = file->device, .timestamp = arg->flags & DRM_VMW_FE_FLAG_REQ_TIME,
+        .reply = {.base = {DRM_VMW_EVENT_FENCE_SIGNALED, sizeof(event->reply)},
+                  .user_data = arg->user_data},
+    };
+    ret = drm_event_reserve_init(file->device, file, &event->pending, &event->reply.base);
+    if (ret) {
+        kernel_free(event);
+        return ret;
     }
     uint32_t sequence = 0;
     struct svga_fence *fence = NULL;
@@ -153,13 +161,11 @@ static int fence_event(struct task *task, struct drm_file *file,
     }
     if (fence)
         svga_object_get(&fence->object);
-    *event = (struct svga_fence_event){
-        .previous = tail, .owner_next = state->fence_events,
-        .owner_previous = &state->fence_events, .file = file, .sequence = sequence,
-        .fence = fence, .timestamp = arg->flags & DRM_VMW_FE_FLAG_REQ_TIME,
-        .reply = {.base = {DRM_VMW_EVENT_FENCE_SIGNALED, sizeof(event->reply)},
-                  .user_data = arg->user_data},
-    };
+    event->previous = tail;
+    event->owner_next = state->fence_events;
+    event->owner_previous = &state->fence_events;
+    event->sequence = sequence;
+    event->fence = fence;
     *tail = event;
     tail = &event->next;
     if (event->owner_next)
@@ -170,8 +176,7 @@ static int fence_event(struct task *task, struct drm_file *file,
     return 0;
 
 fail:
-    kernel_free(event);
-    svga_event_cancel(file);
+    drm_event_cancel_free(file->device, &event->pending);
     return ret;
 }
 

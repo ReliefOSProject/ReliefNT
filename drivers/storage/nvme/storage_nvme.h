@@ -17,6 +17,9 @@ struct nvme_completion;
 #define NVME_MAX_IO_BYTES (NVME_IO_BUFFER_PAGES * NVME_PAGE_SIZE)
 
 struct nvme_controller {
+    struct pci_dev *pdev;
+    bool stopped;
+    struct nvme_namespace *namespaces;
     uint8_t present;
     uint8_t ready;
     /* Hardware may still fetch queue/PRP/data pages until CSTS.RDY clears. */
@@ -102,9 +105,7 @@ void nvme_interrupt_stop(struct nvme_controller *controller);
  */
 int nvme_flush_cache(struct nvme_controller *controller,uint32_t nsid);
 
-/** @brief Probe all class-matching NVMe PCI functions independently of filesystems.
- * @return Zero or first native error. Module init/BSP after IRQ/MM with execution
- * ownership; owner ledger predates queue DMA and no registration self-pins code.
- */
-int nvme_probe_all(void);
+struct pci_dev;
+int nvme_probe_controller(struct pci_dev *pdev);
+void nvme_remove_controller(struct pci_dev *pdev);
 #endif /* RELIEFOS_STORAGE_NVME_H */

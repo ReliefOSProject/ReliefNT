@@ -97,6 +97,7 @@ void devfs_stat_identity(struct linux_stat_abi *out,const struct storage_node *n
         case STORAGE_DEV_KIND_MOUSE:
         case STORAGE_DEV_KIND_MOUSE_ABSOLUTE:
         case STORAGE_DEV_KIND_TOUCHPAD:
+        case STORAGE_DEV_KIND_INPUT_BASE ... STORAGE_DEV_KIND_INPUT_BASE + STORAGE_EVDEV_COUNT - STORAGE_EVDEV_FIXED - 1:
             major=STORAGE_EVDEV_MAJOR;
             minor=STORAGE_EVDEV_FIRST_MINOR+storage_evdev_index(node->first_cluster);
             break;
@@ -118,10 +119,10 @@ void devfs_stat_identity(struct linux_stat_abi *out,const struct storage_node *n
         (node && (node->flags & STORAGE_NODE_FLAG_DEV_NODE) &&
          node->first_cluster == STORAGE_DEV_KIND_AUDIO))
         out->st_rdev = devfs_audio_device_number(node);
-    if (node && node->first_cluster == STORAGE_DEV_KIND_DRM_CARD0)
-        out->st_rdev = (226u << 8);
-    if (node && node->first_cluster == STORAGE_DEV_KIND_DRM_RENDERD128)
-        out->st_rdev = (226u << 8) | 128u;
+    if (node && (node->flags & STORAGE_NODE_FLAG_DEV_NODE)) {
+        int minor = storage_drm_minor(node->first_cluster);
+        if (minor >= 0) out->st_rdev = (226u << 8) | (unsigned)minor;
+    }
     if (node && node->first_cluster == STORAGE_DEV_KIND_USB_PRINTER)
         out->st_rdev = ((uint64_t)180u << 8) | (node->volume_id & 0xffu);
 }

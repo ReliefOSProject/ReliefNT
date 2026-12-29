@@ -679,7 +679,7 @@ struct linux_rusage;
  * KERNEL_SYSCALL_BLOCKED for an armed blocking wait.
  * Call under execution ownership without scheduler_lock.
  */
-int64_t sched_wait_identity(uint32_t waiter_pid, const struct task_identity *identity,
+int64_t sched_wait_identity(uint32_t waiter_pid, const struct pid *identity,
                             uint32_t options, struct linux_siginfo *info,
                             struct linux_rusage *usage);
 /** @brief Advance at most budget deferred exited-task slots at an outer gate.

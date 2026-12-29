@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "internal.h"
+#include <reliefnt/export.h>
 #include <reliefnt/pid_namespace.h>
 #include <reliefnt/user_namespace.h>
 #include <linux/errno.h>
@@ -229,3 +230,7 @@ int sched_task_pid_namespace_join(struct task *task, struct pid_namespace *names
     pid_namespace_put(old);
     return 0;
 }
+
+EXPORT_SYMBOL(pid_namespace_task_nr);
+EXPORT_SYMBOL(pid_namespace_tgid_nr);
+EXPORT_SYMBOL(pid_namespace_parent_nr);

@@ -57,11 +57,11 @@ struct hd520_buffers {
     struct hd520_mapping ring_map, fence_map, scanout_map[2], source_map;
     uint64_t *original_entries;
     uint32_t arena_first;
-    struct drm_bo *source_bo;
+    struct drm_gem_object *source_bo;
 };
 
 struct hd520_device {
-    struct pci_device pci;
+    struct pci_dev *pdev;
     volatile uint32_t *mmio;
     volatile uint64_t *ggtt;
     uint64_t gttmmadr, gmadr;
@@ -114,9 +114,9 @@ int hd520_blitter_poll(struct hd520_device *device);
 int hd520_blitter_drain(struct hd520_device *device);
 int hd520_blitter_stop(struct hd520_device *device);
 
-int hd520_device_start(struct pci_device *out);
+int hd520_device_probe(struct pci_dev *pdev, const struct pci_device_id *id);
 void hd520_device_stop(void);
-int hd520_present(struct hd520_device *device, struct drm_bo *bo, uint32_t pitch,
+int hd520_present(struct hd520_device *device, struct drm_gem_object *bo, uint32_t pitch,
                   uint32_t index, struct framebuffer_damage rect);
 int hd520_present_poll(struct hd520_device *device);
 int hd520_present_cancel(struct hd520_device *device);

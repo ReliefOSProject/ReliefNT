@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "internal.h"
+#include <linux/dma-mapping.h>
+#include <linux/pci.h>
 
 #define I226_RETX_CTL            0x0041cu
 #define I226_RETX_WATERMARK_MASK 0x0fu
@@ -14,18 +16,15 @@
 
 int i225_allocate_rings(struct i225_device *d)
 {
-    d->rx_physical = d->api->alloc_dma(1, UINT64_MAX);
-    d->tx_physical = d->api->alloc_dma(1, UINT64_MAX);
-    d->rx_data_physical = d->api->alloc_dma(I225_RX_PAGES, UINT64_MAX);
-    d->tx_data_physical = d->api->alloc_dma(I225_TX_PAGES, UINT64_MAX);
-    if (!d->rx_physical || !d->tx_physical || !d->rx_data_physical || !d->tx_data_physical)
-        return -12;
-    d->rx = d->api->phys_to_virt(d->rx_physical);
-    d->tx = d->api->phys_to_virt(d->tx_physical);
-    d->rx_data = d->api->phys_to_virt(d->rx_data_physical);
-    d->tx_data = d->api->phys_to_virt(d->tx_data_physical);
-    if (!d->rx || !d->tx || !d->rx_data || !d->tx_data)
-        return -12;
+    struct device *dev = &d->pdev->dev;
+    d->rx = dma_alloc_coherent(dev, PAGE_SIZE, &d->rx_physical, GFP_KERNEL);
+    if (!d->rx) return -ENOMEM;
+    d->tx = dma_alloc_coherent(dev, PAGE_SIZE, &d->tx_physical, GFP_KERNEL);
+    if (!d->tx) return -ENOMEM;
+    d->rx_data = dma_alloc_coherent(dev, I225_RX_PAGES * PAGE_SIZE, &d->rx_data_physical, GFP_KERNEL);
+    if (!d->rx_data) return -ENOMEM;
+    d->tx_data = dma_alloc_coherent(dev, I225_TX_PAGES * PAGE_SIZE, &d->tx_data_physical, GFP_KERNEL);
+    if (!d->tx_data) return -ENOMEM;
     for (unsigned i = 0; i < I225_RX_COUNT; ++i) {
         d->rx[i].read.packet = d->rx_data_physical + (uint64_t)i * I225_BUFFER_BYTES;
         d->rx[i].read.header = 0;
@@ -130,14 +129,11 @@ void i225_enable_rings(struct i225_device *d)
 
 void i225_free_rings(struct i225_device *d)
 {
-    if (d->rx_physical)
-        d->api->free_dma(d->rx_physical, 1);
-    if (d->tx_physical)
-        d->api->free_dma(d->tx_physical, 1);
-    if (d->rx_data_physical)
-        d->api->free_dma(d->rx_data_physical, I225_RX_PAGES);
-    if (d->tx_data_physical)
-        d->api->free_dma(d->tx_data_physical, I225_TX_PAGES);
+    struct device *dev = &d->pdev->dev;
+    if (d->rx) dma_free_coherent(dev, PAGE_SIZE, (void *)d->rx, d->rx_physical);
+    if (d->tx) dma_free_coherent(dev, PAGE_SIZE, (void *)d->tx, d->tx_physical);
+    if (d->rx_data) dma_free_coherent(dev, I225_RX_PAGES * PAGE_SIZE, (void *)d->rx_data, d->rx_data_physical);
+    if (d->tx_data) dma_free_coherent(dev, I225_TX_PAGES * PAGE_SIZE, (void *)d->tx_data, d->tx_data_physical);
     d->rx_physical = d->tx_physical = d->rx_data_physical = d->tx_data_physical = 0;
     d->rx = NULL;
     d->tx = NULL;

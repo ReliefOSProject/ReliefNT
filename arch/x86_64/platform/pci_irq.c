@@ -3,7 +3,7 @@
 #include <reliefnt/apic.h>
 #include <reliefnt/lock.h>
 #include <reliefnt/export.h>
-#define IRQ_COUNT 16U
+#define IRQ_COUNT PLATFORM_PCI_IRQ_COUNT
 struct pci_irq_entry {
     struct reliefos_driver_pci_device dev;
     uint32_t handle, active;
@@ -54,7 +54,7 @@ static uint8_t find_capability(const struct reliefos_driver_pci_device *d, uint8
  * Retired vectors are never reused during this boot. ENOSPC permits a driver
  * with a polling service to degrade safely after the fixed 16-vector budget.
  */
-int pci_request_irq(const struct reliefos_driver_pci_device *dev, void (*handler)(void *),
+int platform_pci_request_msi(const struct reliefos_driver_pci_device *dev, void (*handler)(void *),
                     void *opaque, uint32_t *out_handle)
 {
     if (!dev || !handler || !out_handle) return -22;
@@ -135,13 +135,13 @@ static bool msix_range(const struct reliefos_driver_pci_device *dev, uint32_t lo
 /** @brief Allocate MSI-X table entry zero with every other entry masked.
  * @param dev Quiesced function with exclusive driver ownership.
  * @param handler IRQ-safe callback; mask/ack the device before returning.
- * @param opaque Context retained until pci_free_irq returns.
+ * @param opaque Context retained until platform_pci_release_irq returns.
  * @param out_handle Receives an owned generation token only on success.
  * @return Zero or negative EINVAL/ENOTSUP/EBUSY/ENOSPC/ENOMEM.
  * Task context; mapping is outside the IRQ lock. No INTx fallback or table
  * offset from an unvalidated BAR is used. A failed prepare enables no vector.
  */
-int pci_request_msix_irq(const struct reliefos_driver_pci_device *dev,
+int platform_pci_request_msix(const struct reliefos_driver_pci_device *dev,
     void (*handler)(void *), void *opaque, uint32_t *out_handle)
 {
     if (!dev || !handler || !out_handle) return -22;
@@ -249,9 +249,9 @@ void pci_irq_dispatch(uint32_t vector)
  * A message pending before disable may reach dispatch after this returns;
  * its vector must remain a tombstone rather than identify a new callback.
  */
-void pci_free_irq(uint32_t handle)
+void platform_pci_release_irq(uint32_t handle)
 {
-    uint32_t slot = handle & 255;
+    uint32_t slot = platform_pci_irq_slot(handle);
     if (slot >= IRQ_COUNT) return;
     uint64_t flags;
     kernel_spin_lock_irqsave(&pci_irq_lock, &flags);
@@ -281,6 +281,6 @@ void pci_free_irq(uint32_t handle)
     e->msix_mapping=NULL; e->msix_table=NULL; e->msix_bytes=0;
     kernel_spin_unlock_irqrestore(&pci_irq_lock, flags);
 }
-EXPORT_SYMBOL(pci_request_irq);
-EXPORT_SYMBOL(pci_request_msix_irq);
-EXPORT_SYMBOL(pci_free_irq);
+EXPORT_SYMBOL(platform_pci_request_msi);
+EXPORT_SYMBOL(platform_pci_request_msix);
+EXPORT_SYMBOL(platform_pci_release_irq);

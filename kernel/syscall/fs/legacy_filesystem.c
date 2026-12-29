@@ -84,7 +84,7 @@ int64_t syscall_legacy_filesystem(uint64_t number, uint64_t a0, uint64_t a1, uin
             return task_groups_set_mapped(task, task->user_ns,
                 (const uint32_t *)(uintptr_t)a1, (uint32_t)size);
         }
-        uint32_t count = task->groups ? task->groups->count : 0;
+        uint32_t count = task->groups ? task->groups->ngroups : 0;
         if (size < 0) return -RELIEFOS_EINVAL;
         if (!size) return count;
         if ((uint32_t)size < count) return -RELIEFOS_EINVAL;
@@ -96,7 +96,7 @@ int64_t syscall_legacy_filesystem(uint64_t number, uint64_t a0, uint64_t a1, uin
         }
         for (uint32_t i = 0; i < count; ++i) {
             uint32_t id = user_namespace_id_from_kernel_munged(task->user_ns, true,
-                task->groups->ids[i]);
+                task->groups->gid[i].val);
             __builtin_memcpy((char *)(uintptr_t)a1 + (size_t)i * sizeof(id), &id, sizeof(id));
         }
         return count;

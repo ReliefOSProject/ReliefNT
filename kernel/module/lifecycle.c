@@ -176,8 +176,9 @@ static void runtime_destroy(struct module_runtime *runtime)
     if(runtime->owner) runtime->owner->runtime=NULL;
     kernel_spin_unlock_irqrestore(&module_table_lock,flags);
     module_identity_put(runtime->identity);
+    parameter_values_release(&runtime->parameters);
     module_dependencies_release(runtime);
-    parameter_values_release(&runtime->parameters);kernel_free(runtime->modinfo);
+    kernel_free(runtime->modinfo);
     module_layout_destroy(&runtime->layout); kernel_free(runtime);
 }
 /** @brief STOP every owned source, drain pinned callbacks, then release code and resources.
@@ -287,9 +288,9 @@ int module_load_image(const void *image,size_t size,const char *params,unsigned 
     if(!rc) rc=module_versions_prepare(&view,runtime);
     if(!rc) rc=module_layout_relocate(&view,&runtime->layout,module_resolve_symbol,runtime);
     if(!rc) rc=runtime_instance(&view,runtime);
-    if(!rc) rc=module_parameters_prepare(&view,runtime,params);
     if(!rc) rc=module_symbols_prepare(&view,runtime);
     if(!rc) rc=module_layout_seal(&runtime->layout);
+    if(!rc) rc=module_parameters_prepare(&view,runtime,params);
     if(!rc && runtime->owner->init) rc=runtime->owner->init();
     kernel_spin_lock_irqsave(&module_table_lock,&irq_flags);
     if(rc>=0) {

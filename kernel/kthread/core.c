@@ -90,6 +90,7 @@ int kthread_create(kthread_fn function,void *context,const char *name,struct mod
     if(!function || !name || cpu>=SMP_MAX_CPUS || cpu>=smp_cpu_count())return -EINVAL;
     struct kthread *thread=kernel_malloc(sizeof(*thread));if(!thread)return -ENOMEM;
     *thread=(struct kthread){.function=function,.context=context,.owner=owner,.cpu=cpu};
+    init_completion(&thread->exited);
     thread->stack=kernel_malloc(65536+16);if(!thread->stack){kernel_free(thread);return -ENOMEM;}
     uint64_t low=((uintptr_t)thread->stack+15)&~15ULL,top=low+65536;
     uint64_t *initial=(uint64_t *)(uintptr_t)(top-64);
@@ -126,13 +127,10 @@ int kthread_wait_tick(void)
 int kthread_join(struct kthread *thread,int *result)
 {
     if(!thread)return -EINVAL;if(thread==kthread_current())return -EDEADLK;
-    struct kernel_execution_suspend_token token={0};int rc=0;
-    bool outer=kernel_execution_is_outermost();
-    if(outer){rc=kernel_execution_suspend_irqrestore(&token);if(rc)return rc;}
-    while(!__atomic_load_n(&thread->exited,__ATOMIC_ACQUIRE)){rc=kthread_wait_tick();if(rc)break;}
-    if(!rc && result)*result=thread->result;
-    if(outer){int resumed=kernel_execution_resume_irqsave(&token);if(resumed)rc=resumed;}
-    return rc;
+    long remaining=kernel_wait_for_completion(&thread->exited,__LONG_MAX__);
+    if(remaining<0)return (int)remaining;
+    if(result)*result=thread->result;
+    return 0;
 }
 /** @brief Request stop without forcibly discarding an active context or lock.
  * @param thread Stable handle. @param result Optional body/cold-stop exit code.
@@ -141,19 +139,20 @@ int kthread_stop(struct kthread *thread,int *result)
 {
     if(!thread)return -EINVAL;if(thread==kthread_current())return -EDEADLK;
     uint64_t flags;kernel_spin_lock_irqsave(&kthread_lock,&flags);
-    bool queued=false;
+    bool queued=false,cold=false;
     uint32_t cpu=thread->cpu;
     __atomic_store_n(&thread->stop,true,__ATOMIC_RELEASE);
     if(!thread->started && !thread->running && !thread->finished) {
         kthread_unqueue_locked(thread);thread->finished=true;thread->result=-EINTR;
         sched_kernel_task_state(thread->task,TASK_EXITED);
         if(thread->admitted){module_execution_put(thread->owner);thread->admitted=false;}
-        __atomic_store_n(&thread->exited,true,__ATOMIC_RELEASE);
+        cold=true;
     } else if(!thread->finished){
         thread->wake_pending=true;thread->deadline=0;
         queued=kthread_enqueue_locked(thread);
     }
     kernel_spin_unlock_irqrestore(&kthread_lock,flags);
+    if(cold)complete_all(&thread->exited);
     if(queued)sched_notify_cpu_runnable(cpu);
     return kthread_join(thread,result);
 }

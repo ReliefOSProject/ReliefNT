@@ -219,9 +219,12 @@ int64_t syscall_io_write(uint64_t a0, uint64_t a1, uint64_t a2)
         if (a2 != sizeof(uint64_t)) return -RELIEFOS_EINVAL;
         value = *(const uint64_t *)(uintptr_t)a1;
         if (value == UINT64_MAX) return -RELIEFOS_EINVAL;
-        if (UINT64_MAX - 1ULL - file->aux < value) return -RELIEFOS_EAGAIN;
-        file->aux += value;
-        ++file->eventfd_read_generation;
+        uint64_t old = __atomic_load_n(&file->aux, __ATOMIC_RELAXED);
+        do {
+            if (old >= UINT64_MAX - value) return -RELIEFOS_EAGAIN;
+        } while (!__atomic_compare_exchange_n(&file->aux, &old, old + value, false,
+                                               __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        __atomic_add_fetch(&file->eventfd_read_generation, 1, __ATOMIC_RELEASE);
         kernel_poll_readiness_notify_source(KERNEL_POLL_SOURCE_FILE, (uintptr_t)file, POLLIN);
         return sizeof(uint64_t);
     }
@@ -254,7 +257,7 @@ int64_t syscall_io_write(uint64_t a0, uint64_t a1, uint64_t a2)
             int result = task_device_write(task, file, (const void *)(uintptr_t)a1,
                                            request_len);
             if (result > 0 && (file->flags & TASK_FILE_FLAG_DEV_BLOCK)) {
-                file->offset += (uint32_t)result;
+                file->filp.f_pos += (uint32_t)result;
             }
             return result;
         }
@@ -373,9 +376,12 @@ int64_t syscall_io_read_iter(uint64_t a0, uint64_t a1, uint64_t a2, enum pty_rea
     if (file->flags & TASK_FILE_FLAG_EVENTFD) {
         uint64_t value;
         if (a2 < sizeof(uint64_t)) return -RELIEFOS_EINVAL;
-        if (!file->aux) return -RELIEFOS_EAGAIN;
-        value = file->aux2 ? 1 : file->aux;
-        file->aux -= value;
+        uint64_t old = __atomic_load_n(&file->aux, __ATOMIC_ACQUIRE);
+        do {
+            if (!old) return -RELIEFOS_EAGAIN;
+            value = file->aux2 ? 1 : old;
+        } while (!__atomic_compare_exchange_n(&file->aux, &old, old - value, false,
+                                               __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
         ++file->eventfd_write_generation;
         *(uint64_t *)(uintptr_t)a1 = value;
         kernel_poll_readiness_notify_source(KERNEL_POLL_SOURCE_FILE, (uintptr_t)file, POLLOUT);
@@ -409,7 +415,7 @@ int64_t syscall_io_read_iter(uint64_t a0, uint64_t a1, uint64_t a2, enum pty_rea
             int result = task_device_read(task, file, (void *)(uintptr_t)a1,
                                           request_len);
             if (result > 0 && (file->flags & TASK_FILE_FLAG_DEV_BLOCK)) {
-                file->offset += (uint32_t)result;
+                file->filp.f_pos += (uint32_t)result;
             }
             return result;
         }

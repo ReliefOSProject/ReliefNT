@@ -1,6 +1,8 @@
 #ifndef RELIEFNT_PCI_IRQ_H
 #define RELIEFNT_PCI_IRQ_H
 #include <reliefos/driver.h>
+#define PLATFORM_PCI_IRQ_COUNT 16U
+static inline uint32_t platform_pci_irq_slot(uint32_t handle) { return handle & 255u; }
 /** @brief Allocate one MSI vector routed to the BSP; no speculative INTx.
  * @param dev Borrowed PCI function, quiesced by driver before registration.
  * @param handler Nonblocking callback that masks/acknowledges its source before EOI.
@@ -10,16 +12,16 @@
  * Each vector is issued at most once per boot; polling-capable drivers may
  * fall back when the fixed 16-vector budget is exhausted.
  */
-int pci_request_irq(const struct reliefos_driver_pci_device *dev, void (*handler)(void *),
+int platform_pci_request_msi(const struct reliefos_driver_pci_device *dev, void (*handler)(void *),
                     void *opaque, uint32_t *out_handle);
 /** @brief Allocate MSI-X entry zero routed to the BSP, masking unused entries.
  * @param dev Exclusive quiesced function. @param handler Nonblocking IRQ callback.
  * @param opaque Stable context through free. @param out_handle Owned token output.
  * @return Zero or negative EINVAL/ENOTSUP/EBUSY/ENOSPC/ENOMEM.
  * Task context, with bounded table/PBA validation and synchronized mappings.
- * Shares MSI's never-reused vector budget. Release with pci_free_irq.
+ * Shares MSI's never-reused vector budget. Release with platform_pci_release_irq.
  */
-int pci_request_msix_irq(const struct reliefos_driver_pci_device *dev,
+int platform_pci_request_msix(const struct reliefos_driver_pci_device *dev,
     void (*handler)(void *), void *opaque, uint32_t *out_handle);
 /** @brief Bind MSI-X entry zero to the currently initializing driver owner.
  * @param dev Exclusive quiesced function. @param handler Nonblocking IRQ callback.
@@ -44,5 +46,5 @@ void pci_irq_dispatch(uint32_t vector);
  * DMA quiescence must be established before freeing DMA resources.
  * Pending messages can still arrive; the vector never names a new owner.
  */
-void pci_free_irq(uint32_t handle);
+void platform_pci_release_irq(uint32_t handle);
 #endif

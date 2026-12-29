@@ -4,13 +4,13 @@
 #include <reliefnt/types.h>
 struct task;
 struct cgroup;
-struct task_identity;
+struct pid;
 
 enum oom_phase { OOM_PICK, OOM_COUNT, OOM_VERIFY, OOM_FINAL, OOM_SIGNAL, OOM_WAIT };
 struct oom_cursor {
     enum oom_phase phase;
     uint32_t next, member, membership_restarts, device_restarts;
-    struct task_identity *candidate, *best;
+    struct pid *candidate, *best;
     uint64_t candidate_cr3, candidate_generation, best_cr3, best_generation;
     uint64_t count_cursor, device_pages, device_revision;
     int64_t candidate_score, best_score;

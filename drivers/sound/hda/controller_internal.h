@@ -7,6 +7,9 @@
  * controller-only host fixtures retain a harmless no-stream fallback. */
 
 #include <linux/errno.h>
+#include <linux/pci.h>
+#include <linux/dma-mapping.h>
+#include <linux/gfp_types.h>
 #include <reliefnt/paging.h>
 
 #define HDA_REG_GCAP       0x00u
@@ -469,7 +472,7 @@ int hda_enter_immediate_mode(struct hda_controller *c);
 
 /** @brief Initialize the PCI HDA codec transport and its DMA rings.
  * @param c Caller-owned controller storage; it is zeroed before any resource lease.
- * @param api Size-gated H1 API with PCI, MMIO, DMA, clock, and optional MSI services.
+ * @param api Size-gated MMIO, DMA and clock services.
  * @param dev Borrowed PCI identity. The caller has quiesced this function before BAR probing.
  * @return 0 on a running ring transport or restricted immediate transport, or a
  * negative errno. ENOMEM/ERANGE/API failures do not fall back. If hardware cannot
@@ -483,7 +486,7 @@ int hda_enter_immediate_mode(struct hda_controller *c);
  */
 int hda_controller_init(struct hda_controller *c,
                         const struct reliefos_driver_kernel_api *api,
-                        const struct reliefos_driver_pci_device *dev);
+                        struct pci_dev *dev);
 
 /** @brief Stop a controller and release DMA and mapping leases in safe order.
  * @param c Controller with resource ownership, including a partial failed-init

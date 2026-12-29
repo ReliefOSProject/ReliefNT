@@ -1,10 +1,17 @@
 #include <reliefos/driver.h>
+#include <linux/dma-mapping.h>
+#include <linux/io.h>
+#include <linux/pci.h>
+#include "../pci_playback.h"
 
 #define AC97_VENDOR_INTEL 0x8086U
 #define AC97_DEVICE_ICH 0x2415U
 
-#define PCI_COMMAND_IO 0x0001U
-#define PCI_COMMAND_BUS_MASTER 0x0004U
+static const struct pci_device_id ac97_ids[] = {
+    {PCI_DEVICE(AC97_VENDOR_INTEL, AC97_DEVICE_ICH)},
+    { }
+};
+MODULE_DEVICE_TABLE(pci, ac97_ids);
 
 #define AC97_NAM_MASTER_VOLUME 0x02U
 #define AC97_NAM_RESET 0x00U
@@ -51,13 +58,15 @@ struct ac97_buffer_desc {
 } __attribute__((packed));
 
 struct ac97_state {
+    struct pci_playback playback;
     uint32_t present;
     uint32_t active;
-    struct reliefos_driver_pci_device pci;
+    struct pci_dev *pdev;
+    bool enabled;
     uint16_t mixer_port;
     uint16_t bus_master_port;
-    uint64_t bdl_phys;
-    uint64_t buffers_phys;
+    dma_addr_t bdl_dma;
+    dma_addr_t buffers_dma;
     struct ac97_buffer_desc *bdl;
     uint8_t *buffers;
     uint32_t sample_rate;
@@ -113,53 +122,25 @@ static void ac97_zero(void *dst, uint32_t length)
  * emulators (including QEMU and VirtualBox) intentionally ignore byte
  * accesses to these registers, so composing a word from two inb/outb calls
  * returns bogus PICB/status values and leaves the codec muted. */
-/** @brief Read one word-wide mixer or DMA register.
- * @param port Hardware I/O port. @return Register word.
- * Task context; testing substitutes only the hardware access boundary.
- */
-static uint16_t ac97_io_inw(uint16_t port)
-{
-#ifdef AC97_TESTING
-    return ac97_test_inw(port);
-#else
-    uint16_t value;
-    __asm__ volatile("inw %1, %0" : "=a"(value) : "Nd"(port));
-    return value;
-#endif
-}
-
-/** @brief Write one word-wide mixer or DMA register.
- * @param port Hardware I/O port. @param value Register word.
- * @return None. Task context; testing substitutes only the hardware boundary.
- */
-static void ac97_io_outw(uint16_t port, uint16_t value)
-{
-#ifdef AC97_TESTING
-    ac97_test_outw(port,value);
-#else
-    __asm__ volatile("outw %0, %1" : : "a"(value), "Nd"(port));
-#endif
-}
-
 static uint16_t ac97_read16(uint16_t port)
 {
-    return ac97_io_inw(port);
+    return inw(port);
 }
 
 static void ac97_write16(uint16_t port, uint16_t value)
 {
-    ac97_io_outw(port, value);
+    outw(value, port);
 }
 
 static uint16_t ac97_pci_io_bar(uint8_t offset)
 {
-    uint32_t bar = kernel_api->pci_read32(ac97.pci.bus, ac97.pci.slot,
-                                           ac97.pci.function, offset);
+    uint32_t bar;
+    if (pci_read_config_dword(ac97.pdev, offset, &bar)) return 0;
     uint32_t port;
-    if (!(bar & 1U)) {
+    if (!(bar & PCI_BASE_ADDRESS_SPACE_IO)) {
         return 0;
     }
-    port = bar & ~3U;
+    port = bar & PCI_BASE_ADDRESS_IO_MASK;
     return port > 0xffffU ? 0 : (uint16_t)port;
 }
 
@@ -182,22 +163,22 @@ static void ac97_unlock(void)
 
 static uint8_t ac97_bm_read8(uint16_t offset)
 {
-    return kernel_api->inb((uint16_t)(ac97.bus_master_port + offset));
+    return inb((uint16_t)(ac97.bus_master_port + offset));
 }
 
 static void ac97_bm_write8(uint16_t offset, uint8_t value)
 {
-    kernel_api->outb((uint16_t)(ac97.bus_master_port + offset), value);
+    outb(value, ac97.bus_master_port + offset);
 }
 
 static uint16_t ac97_bm_read16(uint16_t offset)
 {
-    return ac97_io_inw((uint16_t)(ac97.bus_master_port + offset));
+    return inw((uint16_t)(ac97.bus_master_port + offset));
 }
 
 static void ac97_bm_write16(uint16_t offset, uint16_t value)
 {
-    ac97_io_outw((uint16_t)(ac97.bus_master_port + offset), value);
+    ac97_write16((uint16_t)(ac97.bus_master_port + offset), value);
 }
 
 /** @brief Reset both DMA occupancy and application-only drain accounting.
@@ -270,23 +251,14 @@ static int ac97_stop(void)
  */
 static int ac97_alloc_dma(void)
 {
-    ac97.bdl_phys = kernel_api->alloc_dma(1, 0xffffffffULL);
-    ac97.buffers_phys = kernel_api->alloc_dma(AC97_DMA_PAGES, 0xffffffffULL);
-    if (!ac97.bdl_phys || !ac97.buffers_phys ||
-        ac97.bdl_phys > 0xffffffffULL ||
-        ac97.buffers_phys > 0xffffffffULL ||
-        ac97.buffers_phys + AC97_RING_BYTES > 0x100000000ULL) {
+    struct device *dev = &ac97.pdev->dev;
+    ac97.bdl = dma_alloc_coherent(dev, 4096, &ac97.bdl_dma, GFP_KERNEL);
+    if (!ac97.bdl) return -ENOMEM;
+    ac97.buffers = dma_alloc_coherent(dev, AC97_RING_BYTES, &ac97.buffers_dma, GFP_KERNEL);
+    if (!ac97.buffers) {
         ac97_free_dma();
-        return -12;
+        return -ENOMEM;
     }
-    ac97.bdl = (struct ac97_buffer_desc *)kernel_api->phys_to_virt(ac97.bdl_phys);
-    ac97.buffers = (uint8_t *)kernel_api->phys_to_virt(ac97.buffers_phys);
-    if (!ac97.bdl || !ac97.buffers) {
-        ac97_free_dma();
-        return -12;
-    }
-    ac97_zero(ac97.bdl, 4096U);
-    ac97_zero(ac97.buffers, AC97_RING_BYTES);
     ac97_reset_stream_state();
     return 0;
 }
@@ -296,14 +268,12 @@ static int ac97_alloc_dma(void)
  */
 static void ac97_free_dma(void)
 {
-    if (ac97.buffers_phys) {
-        kernel_api->free_dma(ac97.buffers_phys, AC97_DMA_PAGES);
-    }
-    if (ac97.bdl_phys) {
-        kernel_api->free_dma(ac97.bdl_phys, 1);
-    }
-    ac97.bdl_phys = 0;
-    ac97.buffers_phys = 0;
+    if (ac97.buffers)
+        dma_free_coherent(&ac97.pdev->dev, AC97_RING_BYTES, ac97.buffers, ac97.buffers_dma);
+    if (ac97.bdl)
+        dma_free_coherent(&ac97.pdev->dev, 4096, ac97.bdl, ac97.bdl_dma);
+    ac97.bdl_dma = 0;
+    ac97.buffers_dma = 0;
     ac97.bdl = 0;
     ac97.buffers = 0;
 }
@@ -311,15 +281,6 @@ static void ac97_free_dma(void)
 static int ac97_is_ready(void)
 {
     return ac97.active != 0;
-}
-
-static __attribute__((noinline)) int ac97_apply_format(
-    const struct reliefos_audio_format *format)
-{
-    ac97.sample_rate = format->sample_rate;
-    ac97.channels = format->channels;
-    ac97.bits_per_sample = format->bits_per_sample;
-    return 0;
 }
 
 static int ac97_configure_mixer_locked(void)
@@ -387,13 +348,12 @@ static void ac97_codec_initialize(void)
  * @return Zero or negative errno; failed STOP leaves DMA and ring ownership intact.
  * Task context under the private driver lock, without releasing persistent DMA.
  */
-static int ac97_configure(const struct reliefos_audio_format *format)
+static int ac97_configure(unsigned int rate)
 {
     uint16_t ext_id;
     uint16_t ext_ctrl;
-    if (!ac97_is_ready() || !format || format->channels != 2U ||
-        format->bits_per_sample != 16U || format->sample_rate < 8000U ||
-        format->sample_rate > 48000U) {
+    if (!ac97_is_ready() || rate < 8000U ||
+        rate > 48000U) {
         return -22;
     }
     ac97_lock();
@@ -401,7 +361,7 @@ static int ac97_configure(const struct reliefos_audio_format *format)
      * controller.  It leaves the persistent BDL in a known empty state. */
     int stop_error = ac97_stop_locked();
     if (stop_error) { ac97_unlock(); return stop_error; }
-    if (format->sample_rate != 48000U) {
+    if (rate != 48000U) {
         ext_id = ac97_read16((uint16_t)(ac97.mixer_port + AC97_NAM_EXT_AUDIO_ID));
         if (!(ext_id & AC97_EXT_AUDIO_VRA)) {
             ac97_unlock();
@@ -411,7 +371,7 @@ static int ac97_configure(const struct reliefos_audio_format *format)
         ac97_write16((uint16_t)(ac97.mixer_port + AC97_NAM_EXT_AUDIO_CTRL),
                      (uint16_t)(ext_ctrl | AC97_EXT_AUDIO_VRA));
         ac97_write16((uint16_t)(ac97.mixer_port + AC97_NAM_PCM_FRONT_DAC_RATE),
-                     (uint16_t)format->sample_rate);
+                     (uint16_t)rate);
         ac97.variable_rate = 1;
     } else {
         ext_ctrl = ac97_read16((uint16_t)(ac97.mixer_port + AC97_NAM_EXT_AUDIO_CTRL));
@@ -427,7 +387,9 @@ static int ac97_configure(const struct reliefos_audio_format *format)
     }
     ext_ctrl = ac97_read16((uint16_t)(ac97.mixer_port + AC97_NAM_EXT_AUDIO_CTRL));
     (void)ext_ctrl;
-    ac97_apply_format(format);
+    ac97.sample_rate = rate;
+    ac97.channels = 2;
+    ac97.bits_per_sample = 16;
     ac97_unlock();
     return 0;
 }
@@ -485,7 +447,7 @@ static int ac97_queue_descriptor_locked(const uint8_t *data, uint32_t length)
         ac97_zero(buffer + length, AC97_BUFFER_BYTES - length);
     }
     ac97.bdl[index] = (struct ac97_buffer_desc){
-        .address = (uint32_t)(ac97.buffers_phys + index * AC97_BUFFER_BYTES),
+        .address = (uint32_t)(ac97.buffers_dma + index * AC97_BUFFER_BYTES),
         .samples = (uint16_t)(length / 2U),
         .control = AC97_BDL_IOC,
     };
@@ -644,8 +606,7 @@ static int ac97_start_locked(void)
         return 0;
     }
     if (!ac97.stream_started) {
-        kernel_api->outl((uint16_t)(ac97.bus_master_port + AC97_PO_BDBAR),
-                         (uint32_t)ac97.bdl_phys);
+        outl((uint32_t)ac97.bdl_dma, ac97.bus_master_port + AC97_PO_BDBAR);
     }
     ac97_program_lvi_locked();
     ac97_bm_write16(AC97_PO_SR, AC97_PO_SR_CLEAR);
@@ -692,13 +653,12 @@ static void ac97_refill_silence_locked(void)
     }
 }
 
-static long ac97_write(const void *data, uint32_t length, uint32_t *out_status)
+/** @brief Queue committed stereo frames into the controller-owned DMA ring. */
+static int ac97_enqueue(const void *data, unsigned int frames)
 {
+    uint32_t length = frames * 4;
     const uint8_t *bytes = (const uint8_t *)data;
     uint32_t written = 0;
-    if (out_status) {
-        *out_status = RELIEFOS_AUDIO_STATUS_PLAYBACK_FAILED;
-    }
     if (!ac97_is_ready() || (!data && length) || (length & 3U)) {
         return -22;
     }
@@ -734,43 +694,22 @@ static long ac97_write(const void *data, uint32_t length, uint32_t *out_status)
         }
         written += chunk;
     }
-    if (!ac97.running && ac97.queued_descriptors >= AC97_LEAD_DESCRIPTORS) {
-        (void)ac97_start_locked();
-    }
-    if (out_status) {
-        *out_status = written < length ? RELIEFOS_AUDIO_STATUS_WOULD_BLOCK
-                                        : RELIEFOS_AUDIO_STATUS_OK;
+    if (!ac97.running && written) {
+        ac97_refill_silence_locked();
+        if (!ac97.running) { ac97_unlock(); return -EIO; }
     }
     ac97_unlock();
-    return (long)written;
+    return (int)(written / 4);
 }
 
-/** @brief Snapshot real format and outstanding application bytes for v1 users.
- * @param out Borrowed output. @return None.
- * Task context; refresh under driver lock, excluding internally generated silence.
- */
-static void ac97_get_state(struct reliefos_audio_state *out)
+/** @brief Read outstanding application frames, excluding device-generated silence. */
+static unsigned int ac97_pending(void)
 {
-    if (!out) {
-        return;
-    }
     ac97_lock();
     ac97_refresh_locked();
-    *out = (struct reliefos_audio_state){
-        .present = ac97.present,
-        .active = ac97.active,
-        .sample_rate = ac97.sample_rate,
-        .channels = ac97.channels,
-        .bits_per_sample = ac97.bits_per_sample,
-        .queued_bytes = ac97.queued_pcm_bytes,
-        .underruns = ac97.underruns,
-        .vendor_id = ac97.pci.vendor_id,
-        .device_id = ac97.pci.device_id,
-        .bus = ac97.pci.bus,
-        .slot = ac97.pci.slot,
-        .function = ac97.pci.function,
-    };
+    unsigned int bytes = ac97.queued_pcm_bytes;
     ac97_unlock();
+    return (bytes + 3u) / 4u;
 }
 
 /** @brief Probe one controller and prepare persistent 32-bit DMA before publication.
@@ -778,89 +717,128 @@ static void ac97_get_state(struct reliefos_audio_state *out)
  * remains in ac97 for the registration ledger's fini, including failed STOP.
  * Task initialization only; hardware is unpublished until successful return.
  */
-static int ac97_hardware_init(void)
+static int ac97_hardware_init(struct pci_dev *pdev)
 {
     uint16_t command;
-    struct reliefos_audio_format default_format = {
-        .sample_rate = 48000U,
-        .channels = 2U,
-        .bits_per_sample = 16U,
-        .flags = 0,
-    };
-    ac97_zero(&ac97, sizeof(ac97));
-    if (kernel_api->pci_find(AC97_VENDOR_INTEL, AC97_DEVICE_ICH, &ac97.pci) < 0) {
-        return -19;
-    }
+    ac97.pdev = pdev;
+    int ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
+    if (ret) return ret;
+    ret = pci_enable_device(pdev);
+    if (ret) return ret;
+    ac97.enabled = true;
     ac97.present = 1;
-    ac97.mixer_port = ac97_pci_io_bar(0x10U);
-    ac97.bus_master_port = ac97_pci_io_bar(0x14U);
+    ac97.mixer_port = ac97_pci_io_bar(PCI_BASE_ADDRESS_0);
+    ac97.bus_master_port = ac97_pci_io_bar(PCI_BASE_ADDRESS_1);
     if (!ac97.mixer_port || !ac97.bus_master_port) {
         return -19;
     }
-    command = kernel_api->pci_read16(ac97.pci.bus, ac97.pci.slot,
-                                      ac97.pci.function, 0x04U);
-    command |= PCI_COMMAND_IO | PCI_COMMAND_BUS_MASTER;
-    kernel_api->pci_write16(ac97.pci.bus, ac97.pci.slot, ac97.pci.function,
-                            0x04U, command);
+    pci_set_master(pdev);
+    if (pci_read_config_word(pdev, PCI_COMMAND, &command) || command == UINT16_MAX ||
+        (command & (PCI_COMMAND_IO | PCI_COMMAND_MASTER)) != (PCI_COMMAND_IO | PCI_COMMAND_MASTER))
+        return -EIO;
     ac97_codec_initialize();
     if (ac97_alloc_dma() < 0) {
         return -12;
     }
     ac97.active = 1;
     int error = ac97_stop();
-    if (!error) error = ac97_configure(&default_format);
+    if (!error) error = ac97_configure(48000);
     if (error) return error;
     kernel_api->console_log(CONSOLE_LOG_INFO, "[driver] ac97 ready\n");
     return 0;
 }
 
-/** @brief Initialize and register the legacy AC97 provider through its owned binding.
+/* The PCM provider has one hardware slot. Reserve it throughout
+ * probe rollback so another matching function cannot overwrite live DMA. */
+static int probe_error;
+static bool pci_registered;
+
+static int ac97_quiesce(void)
+{
+    int rc = playback_disconnect(&ac97.playback);
+    if (rc) return rc;
+    struct pci_dev *pdev = ac97.pdev;
+    if (pdev && ac97.present) {
+        uint16_t command;
+        pci_clear_master(pdev);
+        if (pci_read_config_word(pdev, PCI_COMMAND, &command) || (command & PCI_COMMAND_MASTER))
+            return -EIO;
+    }
+    int ret = ac97_stop();
+    if (ret) return ret;
+    ac97_free_dma();
+    if (ac97.enabled) pci_disable_device(pdev);
+    if (pdev) pci_set_drvdata(pdev, NULL);
+    ac97_zero(&ac97, sizeof(ac97));
+    return 0;
+}
+
+static int ac97_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+{
+    (void)id;
+    if (ac97.pdev) return -EBUSY;
+    int ret = ac97_hardware_init(pdev);
+    if (ret) {
+        probe_error = ret;
+        /* The manager retries any failed STOP from its fallible fini phase. */
+        (void)ac97_quiesce();
+        return ret;
+    }
+    pci_set_drvdata(pdev, &ac97);
+    return 0;
+}
+
+static void ac97_remove(struct pci_dev *pdev)
+{
+    if (pci_get_drvdata(pdev) == &ac97 && ac97_quiesce())
+        kernel_api->console_log(CONSOLE_LOG_ERROR, "[ac97] STOP failed, retaining DMA\n");
+}
+
+static struct pci_driver ac97_pci_driver = {
+    .name = "ac97", .id_table = ac97_ids,
+    .probe = ac97_probe, .remove = ac97_remove,
+};
+
+/** @brief Initialize the AC97 controller and publish its ALSA playback device.
  * @param api Borrowed checked service table, retained until safe fini.
  * @return Zero or negative errno; caller owns unwind of partial hardware state.
  * Task initialization, no module registry lock held across hardware operations.
  */
 static int ac97_driver_init(const struct reliefos_driver_kernel_api *api)
 {
-    static const struct reliefos_driver_audio_ops ops = {
-        .is_ready = ac97_is_ready,
-        .configure = ac97_configure,
-        .write = ac97_write,
-        .get_state = ac97_get_state,
-    };
     if (!api || api->abi_version != RELIEFOS_DRIVER_ABI_VERSION ||
-        api->struct_size < RELIEFOS_DRIVER_PHYS_MAP_API_SIZE || !api->console_log ||
-        !api->phys_to_virt || !api->alloc_dma || !api->free_dma ||
-        !api->report_teardown_failure) {
-        return -22;
-    }
+        api->struct_size < RELIEFOS_DRIVER_LOG_API_SIZE || !api->console_log ||
+        !api->audio_register_card || !api->audio_unregister_card || !api->report_teardown_failure)
+        return -EINVAL;
     kernel_api = api;
-    int error = ac97_hardware_init();
-    if (error) return error;
-    return kernel_api->register_audio(&ops);
+    probe_error = -ENODEV;
+    int ret = pci_register_driver(&ac97_pci_driver);
+    if (ret) return ret;
+    pci_registered = true;
+    if (!ac97.pdev || pci_get_drvdata(ac97.pdev) != &ac97) return probe_error;
+    ac97.playback = (struct pci_playback){
+        .set_rate = ac97_configure, .enqueue = ac97_enqueue,
+        .pending = ac97_pending, .stop = ac97_stop,
+        .variable_rate = !!(ac97_read16(ac97.mixer_port + AC97_NAM_EXT_AUDIO_ID) & AC97_EXT_AUDIO_VRA),
+    };
+    return playback_register(&ac97.playback, ac97.pdev, api,
+                             (struct audio_card_identity){.id="AC97", .name="Intel ICH AC97"});
 }
 
-/** @brief Quiesce hardware before returning DMA or allowing owner code removal.
- * Task teardown after provider admission and callback drain; failed PCI/RESET
- * proof is reported to the binding ledger and retains every resource for retry.
- */
+/* STOP is fallible, unlike PCI remove. Keep the function bound on failure
+ * until the owner manager can retry, and only then drop the registration. */
 static void ac97_driver_fini(void)
 {
-    if (kernel_api) {
-        if (ac97.present) {
-            uint16_t command = kernel_api->pci_read16(ac97.pci.bus, ac97.pci.slot,
-                                                     ac97.pci.function, 0x04U);
-            kernel_api->pci_write16(ac97.pci.bus, ac97.pci.slot, ac97.pci.function,
-                                    0x04U, command & (uint16_t)~PCI_COMMAND_BUS_MASTER);
-            if (kernel_api->pci_read16(ac97.pci.bus, ac97.pci.slot,
-                                      ac97.pci.function, 0x04U) & PCI_COMMAND_BUS_MASTER) {
-                kernel_api->report_teardown_failure(-5); return;
-            }
-        }
-        int error = ac97_stop();
-        if (error) { kernel_api->report_teardown_failure(error); return; }
-        ac97_free_dma();
+    int error = ac97_quiesce();
+    if (error) {
+        kernel_api->report_teardown_failure(error);
+        return;
     }
-    ac97_zero(&ac97, sizeof(ac97));
+    if (pci_registered) {
+        pci_unregister_driver(&ac97_pci_driver);
+        pci_registered = false;
+    }
+    kernel_api = NULL;
 }
 
 const struct reliefos_driver_module ac97_driver_module = {

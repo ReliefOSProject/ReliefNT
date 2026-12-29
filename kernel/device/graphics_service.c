@@ -5,6 +5,36 @@
 #include <reliefnt/framebuffer.h>
 #include <linux/errno.h>
 static struct kernel_service_slot graphics_service_slot;
+
+int graphics_service_next_card(uint32_t first, struct graphics_card_info *out)
+{
+    struct kernel_service_call call = {0};
+    if (!out || first >= 64 || !kernel_service_acquire(&graphics_service_slot, &call))
+        return -ENODEV;
+    const struct graphics_service_operations *ops = call.operations;
+    int ret = -ENODEV;
+    if (ops->next_card) ret = ops->next_card(first, out);
+    else if (!first && ops->pci_identity && !ops->pci_identity(&out->pci)) {
+        out->card = 0;
+        out->render = ops->render_node_ready && ops->render_node_ready() ? 128 : -1;
+        ret = 0;
+    }
+    kernel_service_release(&call);
+    return ret;
+}
+
+int graphics_service_card_connector(uint32_t card, uint32_t index,
+                                    struct graphics_connector_info *out)
+{
+    struct kernel_service_call call = {0};
+    if (!out || !kernel_service_acquire(&graphics_service_slot, &call)) return -ENODEV;
+    const struct graphics_service_operations *ops = call.operations;
+    int ret = -ENODEV;
+    if (ops->card_connector) ret = ops->card_connector(card, index, out);
+    else if (!card && ops->connector_info) ret = ops->connector_info(index, out);
+    kernel_service_release(&call);
+    return ret;
+}
 /** @brief Keep maintenance queued while a provider initializes or owns the slot.
  * @return Core binding presence without entering optional code.
  */

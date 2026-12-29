@@ -34,7 +34,7 @@ int proc_fd_details(struct task_file *file, struct text_stream *s)
     }
     if (file->flags & TASK_FILE_FLAG_EVENTFD) {
         text_string(s, "eventfd-count: ");
-        text_hex(s, file->aux, 16);
+        text_hex(s, __atomic_load_n(&file->aux, __ATOMIC_ACQUIRE), 16);
         text_string(s, "\neventfd-semaphore: ");
         text_unsigned(s, file->aux2);
         text_string(s, "\n");
@@ -80,7 +80,7 @@ int proc_fd_details(struct task_file *file, struct text_stream *s)
             text_string(s, " data: ");
             text_hex(s, item->data, 16);
             text_string(s, " pos: ");
-            text_unsigned(s, target ? target->offset : 0);
+            text_unsigned(s, target ? target->filp.f_pos : 0);
             text_string(s, " ino: ");
             text_hex(s, ino, 16);
             text_string(s, " sdev: ");

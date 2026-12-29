@@ -31,11 +31,12 @@ struct virtio_queue {
 };
 struct virtio_pci_mapping { void *base; uint64_t bytes; volatile uint8_t *registers; uint32_t length; };
 struct virtio_pci {
+    struct pci_dev *pdev;
     struct pci_device pci;
     struct virtio_pci_mapping mappings[4];
     volatile uint8_t *common, *config, *isr;
     uint64_t features;
-    uint32_t notify_multiplier, irq_handle;
+    uint32_t notify_multiplier, irq;
     uint16_t original_command;
     uint8_t irq_mode;
     bool live;
@@ -81,12 +82,12 @@ int virtio_queue_reserve_emergency(struct virtio_queue *queue);
 int virtio_queue_emergency(struct virtio_queue *queue,struct virtio_segment command,
                            struct virtio_segment response,uint32_t *length);
 /** @brief Reset and negotiate the modern PCI interface of an unclaimed function.
- * @param device Empty owned transport. @param pci Exact exclusive identity.
+ * @param device Empty owned transport. @param pdev Matched function pinned until close.
  * @param wanted Optional device features; VERSION_1 is always mandatory.
  * @return Zero or negative errno; task context. Failure drains/unmaps if reset
  * succeeds; a failed reset retains mappings and must not be discarded.
  */
-int virtio_pci_open(struct virtio_pci *device, const struct pci_device *pci, uint64_t wanted);
+int virtio_pci_open(struct virtio_pci *device, struct pci_dev *pdev, uint64_t wanted);
 /** @brief Allocate/configure one disabled queue, before DRIVER_OK.
  * @param device Negotiated stopped transport. @param queue Empty owned ring.
  * @param index Device queue index. @param maximum Desired bounded queue size.

@@ -34,7 +34,7 @@ uint32_t svga_cursor_limit(void)
 
 bool svga_cursor_plane_available(const struct drm_file *file)
 {
-    return file->atomic_modeset && file->cursor_hotspot && svga_cursor_limit();
+    return file->atomic && file->supports_virtualized_cursor_plane && svga_cursor_limit();
 }
 
 static void cursor_position(bool show, int32_t x, int32_t y)
@@ -194,65 +194,6 @@ static void show_cursor(unsigned unit, const struct svga_scanout *scanout)
                           cursor_coordinate((int64_t)p->y + scanout->root_y + p->hot_y));
 }
 
-int svga_cursor_set_property(struct drm_file *file, unsigned unit, struct svga_cursor_plane *cursor,
-                             uint32_t property, uint64_t value)
-{
-    switch (property) {
-    case SVGA_PROP_PLANE_CRTC:
-        if (value && value != SVGA_CRTC_ID + unit)
-            return -EINVAL;
-        cursor->routed = value != 0;
-        return 0;
-    case SVGA_PROP_FB_ID:
-        if (value > UINT32_MAX)
-            return -EINVAL;
-        cursor->fb = value ? svga_fb_lookup(file, value) : NULL;
-        cursor->refresh = true;
-        return value && !cursor->fb ? -ENOENT : 0;
-    case SVGA_PROP_SRC_X:
-    case SVGA_PROP_SRC_Y:
-    case SVGA_PROP_SRC_W:
-    case SVGA_PROP_SRC_H:
-        if (value > UINT32_MAX || (value & 0xffff))
-            return -EINVAL;
-        if (property == SVGA_PROP_SRC_X)
-            cursor->src_x = value;
-        else if (property == SVGA_PROP_SRC_Y)
-            cursor->src_y = value;
-        else if (property == SVGA_PROP_SRC_W)
-            cursor->src_w = value;
-        else
-            cursor->src_h = value;
-        return 0;
-    case SVGA_PROP_CRTC_X:
-    case SVGA_PROP_CRTC_Y:
-    case SVGA_PROP_HOTSPOT_X:
-    case SVGA_PROP_HOTSPOT_Y:
-        if ((int64_t)value < INT32_MIN || (int64_t)value > INT32_MAX)
-            return -EINVAL;
-        if (property == SVGA_PROP_CRTC_X)
-            cursor->x = (int32_t)value;
-        else if (property == SVGA_PROP_CRTC_Y)
-            cursor->y = (int32_t)value;
-        else if (property == SVGA_PROP_HOTSPOT_X)
-            cursor->hot_x = (int32_t)value;
-        else
-            cursor->hot_y = (int32_t)value;
-        return 0;
-    case SVGA_PROP_CRTC_W:
-    case SVGA_PROP_CRTC_H:
-        if (value > INT32_MAX)
-            return -EINVAL;
-        if (property == SVGA_PROP_CRTC_W)
-            cursor->width = value;
-        else
-            cursor->height = value;
-        return 0;
-    default:
-        return -EINVAL;
-    }
-}
-
 int svga_cursor_plane_check(unsigned unit, const struct svga_scanout *state)
 {
     const struct svga_cursor_plane *c = &state->cursor;
@@ -263,11 +204,11 @@ int svga_cursor_plane_check(unsigned unit, const struct svga_scanout *state)
     uint32_t max = svga_cursor_limit();
     int64_t hot_x = (int64_t)c->hot_x + positions[unit].bypass_x;
     int64_t hot_y = (int64_t)c->hot_y + positions[unit].bypass_y;
-    if (!state->mode_blob || c->fb->format != SVGA_ARGB8888 || !c->fb->bo ||
+    if (!state->mode_blob || c->fb->base.format->format != DRM_FORMAT_ARGB8888 || !c->fb->base.obj[0] ||
         !c->width || !c->height || c->width > max || c->height > max ||
         c->src_w != c->width << 16 || c->src_h != c->height << 16 ||
-        (c->src_x >> 16) + c->width > c->fb->width ||
-        (c->src_y >> 16) + c->height > c->fb->height ||
+        (c->src_x >> 16) + c->width > c->fb->base.width ||
+        (c->src_y >> 16) + c->height > c->fb->base.height ||
         hot_x < 0 || hot_y < 0 || hot_x >= c->width || hot_y >= c->height)
         return -EINVAL;
     if (cursor_uses_mob()) {
@@ -318,15 +259,15 @@ int svga_cursor_commit(const struct svga_scanout *state, unsigned changed)
         c->width != previous->width || c->height != previous->height ||
         hot_x != p.hot_x || hot_y != p.hot_y;
     if (upload) {
-        struct drm_bo *bo = c->fb->bo;
+        struct drm_gem_object *bo = c->fb->base.obj[0];
         int ret = svga_buffer_wait(bo);
         if (!ret)
             ret = svga_surface_cpu_access(bo);
         if (ret)
             return ret;
-        size_t offset = c->fb->offset + (size_t)(c->src_y >> 16) * c->fb->pitch + (c->src_x >> 16) * 4;
+        size_t offset = c->fb->base.offsets[0] + (size_t)(c->src_y >> 16) * c->fb->base.pitches[0] + (c->src_x >> 16) * 4;
         const uint32_t *pixels = (const uint32_t *)(c->fb->pixels + offset);
-        ret = upload_cursor(pixels, c->fb->pitch / 4, c->width, c->height, hot_x, hot_y);
+        ret = upload_cursor(pixels, c->fb->base.pitches[0] / 4, c->width, c->height, hot_x, hot_y);
         if (ret)
             return ret;
     }
@@ -367,6 +308,8 @@ int svga_cursor_legacy(struct drm_file *file, const struct drm_mode_cursor2 *arg
     if (arg->flags & DRM_MODE_CURSOR_BO) {
         if (!arg->handle) {
             svga_cursor_disable(unit);
+            if (scanout->cursor.fb)
+                drm_framebuffer_put(&scanout->cursor.fb->base);
             scanout->cursor = (struct svga_cursor_plane){0};
             position.hot_x = position.hot_y = 0;
             positions[unit] = position;
@@ -377,7 +320,7 @@ int svga_cursor_legacy(struct drm_file *file, const struct drm_mode_cursor2 *arg
         if (!arg->width || !arg->height || arg->width > max || arg->height > max ||
             hot_x < 0 || hot_y < 0 || hot_x >= arg->width || hot_y >= arg->height)
             return -EINVAL;
-        struct drm_bo *bo = drm_bo_lookup_handle_get(file, arg->handle);
+        struct drm_gem_object *bo = drm_gem_object_lookup(file, arg->handle);
         if (!bo)
             return -ENOENT;
         uint32_t bytes = arg->width * arg->height * 4;
@@ -387,9 +330,11 @@ int svga_cursor_legacy(struct drm_file *file, const struct drm_mode_cursor2 *arg
             ret = svga_surface_cpu_access(bo);
         if (!ret)
             ret = upload_cursor(pixels, arg->width, arg->width, arg->height, hot_x, hot_y);
-        drm_bo_put(bo);
+        drm_gem_object_put(bo);
         if (ret)
             return ret;
+        if (scanout->cursor.fb)
+            drm_framebuffer_put(&scanout->cursor.fb->base);
         scanout->cursor = (struct svga_cursor_plane){0};
         atomic_cursor = false;
         visible_unit = unit;

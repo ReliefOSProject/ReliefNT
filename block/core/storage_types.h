@@ -207,6 +207,7 @@ struct install_disk_state {
     bool present;
     uint64_t device; /* Stable core dev_t, never a native driver pointer. */
     uint32_t name_index;
+    char disk_name[32]; /* Explicit gendisk name for drivers without a native transport. */
     struct disk_block_partition_cache *block_cache; /* Core-owned, no native pointer. */
     uint8_t bus;
     uint8_t slot;

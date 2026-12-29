@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <reliefnt/virtio.h>
-#include <reliefnt/pci_irq.h>
+#include <linux/pci.h>
 #include <reliefnt/export.h>
 #include <reliefnt/time.h>
 #include <linux/errno.h>
@@ -107,13 +107,27 @@ static int capabilities(struct virtio_pci *d, struct virtio_capability caps[4])
 }
 
 /** @brief Acknowledge the PCI ISR and enter only the retained IRQ-safe consumer.
- * @param context Transport retained until pci_free_irq drains execution pins.
+ * @param irq Logical PCI IRQ. @param context Transport retained through free_irq.
  */
-static void interrupt(void *context)
+static irqreturn_t interrupt(int irq, void *context)
 {
+    (void)irq;
     struct virtio_pci *d = context;
     uint8_t status = d->isr ? *d->isr : 0;
-    if ((status || d->irq_mode == 1) && d->interrupt) d->interrupt(d->interrupt_context);
+    if (!status && d->irq_mode != 1)
+        return IRQ_NONE;
+    d->interrupt(d->interrupt_context);
+    return IRQ_HANDLED;
+}
+
+static void release_irq(struct virtio_pci *d)
+{
+    if (!d->irq)
+        return;
+    free_irq(d->irq, d);
+    pci_free_irq_vectors(d->pdev);
+    d->irq = 0;
+    d->irq_mode = 0;
 }
 
 /** @brief Reset the device and wait until all its virtqueues cease being live.
@@ -133,8 +147,7 @@ int virtio_pci_reset(struct virtio_pci *d)
             pci_config_write16(d->pci.bus, d->pci.slot, d->pci.function, 4,
                 pci_config_read16(d->pci.bus,d->pci.slot,d->pci.function,4) & ~4u);
             d->live = false;
-            if (d->irq_handle) pci_free_irq(d->irq_handle);
-            d->irq_handle = 0; d->irq_mode = 0;
+            release_irq(d);
             return 0;
         }
         if ((count & 255u) == 0) {
@@ -153,22 +166,26 @@ int virtio_pci_reset(struct virtio_pci *d)
 void virtio_pci_close(struct virtio_pci *d)
 {
     if (!d || d->live) return;
-    if (d->irq_handle) pci_free_irq(d->irq_handle);
+    release_irq(d);
     for (unsigned i = 0; i < 4; ++i)
         if (d->mappings[i].base) pci_unmap_mmio(d->mappings[i].base, d->mappings[i].bytes);
     if (d->pci.vendor_id) pci_config_write16(d->pci.bus,d->pci.slot,d->pci.function,4,
         d->original_command & ~4u);
+    pci_dev_put(d->pdev);
     *d = (struct virtio_pci){0};
 }
 
 /** @brief Negotiate exactly supported modern PCI features on one exclusive device.
- * @param d Empty transport. @param pci Identity. @param wanted Optional feature mask.
+ * @param d Empty transport. @param pdev Matched PCI function. @param wanted Optional feature mask.
  * @return Zero or errno; VERSION_1 mandatory, packed/access-platform not claimed.
  */
-int virtio_pci_open(struct virtio_pci *d, const struct pci_device *pci, uint64_t wanted)
+int virtio_pci_open(struct virtio_pci *d, struct pci_dev *pdev, uint64_t wanted)
 {
-    if (!d || !pci || pci->vendor_id != 0x1af4 || d->common) return -EINVAL;
-    d->pci = *pci;
+    if (!d || !pdev || pdev->vendor != 0x1af4 || d->pdev) return -EINVAL;
+    d->pdev = pci_dev_get(pdev);
+    if (!d->pdev) return -ENODEV;
+    d->pci = pci_native_identity(pdev);
+    const struct pci_device *pci = &d->pci;
     d->original_command = pci_config_read16(pci->bus,pci->slot,pci->function,4);
     pci_config_write16(pci->bus,pci->slot,pci->function,4,(d->original_command | 2) & ~4u);
     struct virtio_capability caps[4] = {0};
@@ -242,15 +259,29 @@ failed:
  */
 void virtio_pci_interrupt_prepare(struct virtio_pci *d, void (*handler)(void *), void *context)
 {
-    d->interrupt = handler; d->interrupt_context = context;
-    struct reliefos_driver_pci_device pci = { .bus=d->pci.bus,.slot=d->pci.slot,
-        .function=d->pci.function,.vendor_id=d->pci.vendor_id,.device_id=d->pci.device_id };
-    if (!pci_request_msix_irq(&pci,interrupt,d,&d->irq_handle)) {
-        d->irq_mode = 1; write16(d,16,0);
-        if (read16(d,16) == 0) return;
-        pci_free_irq(d->irq_handle); d->irq_handle = 0; d->irq_mode = 0;
+    if (!d || !d->pdev || !d->common || !handler || d->live || d->irq)
+        return;
+    d->interrupt = handler;
+    d->interrupt_context = context;
+    const unsigned int modes[] = {PCI_IRQ_MSIX, PCI_IRQ_MSI};
+    for (unsigned int i = 0; i < 2; ++i) {
+        if (pci_alloc_irq_vectors(d->pdev, 1, 1, modes[i]) < 0)
+            continue;
+        int irq = pci_irq_vector(d->pdev, 0);
+        d->irq_mode = d->pdev->msix_enabled ? 1 : 2;
+        if (irq < 0 || request_irq(irq, interrupt, 0, "virtio-pci", d)) {
+            pci_free_irq_vectors(d->pdev);
+            d->irq_mode = 0;
+            continue;
+        }
+        d->irq = irq;
+        if (d->irq_mode == 2)
+            return;
+        write16(d, 16, 0);
+        if (read16(d, 16) == 0)
+            return;
+        release_irq(d);
     }
-    if (!pci_request_irq(&pci,interrupt,d,&d->irq_handle)) d->irq_mode = 2;
 }
 
 /** @brief Publish queue initialization before enabling PCI DMA and DRIVER_OK.

@@ -1,5 +1,9 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <reliefnt/block_map.h>
+#include <linux/blk-mq.h>
+#include <linux/completion.h>
+#include "internal.h"
+#include <reliefnt/storage_context.h>
 #include <reliefnt/devfs.h>
 #include <reliefnt/module.h>
 #include <reliefnt/heap.h>
@@ -17,19 +21,6 @@ struct block_io_request {
     bool write;
 };
 
-struct block_device {
-    struct block_device *next;
-    struct block_device *backing;
-    struct block_device *mapped;
-    const struct block_device_registration *registration;
-    void *allocation;
-    uint64_t references,users,serial;
-    uint64_t lookup_generation;
-    struct block_io_stats statistics;
-    struct block_io_request *requests;
-    uint64_t statistics_at;
-    bool linked,active,revoked,autoclear;
-};
 static struct block_device *devices,*last_device;
 static uint64_t last_serial;
 static struct kernel_spinlock device_lock=KERNEL_SPINLOCK_INIT;
@@ -85,6 +76,7 @@ static void device_put(struct block_device *device)
             device->requests = r->next;
             kernel_free(r);
         }
+        if (device->release_disk) device->release_disk(&device->disk);
         if (device->allocation) kernel_free(device->allocation);
         kernel_free(device);
         if (backing) device_put(backing);
@@ -149,12 +141,20 @@ static void device_release(void *context) {device_put(context);}
  */
 static bool device_valid(const struct block_device_registration *registration)
 {
-    if(!registration || !registration->operations)return false;
+    if (!registration || (!registration->operations && !registration->fops)) return false;
     const struct block_device_info *info=&registration->info;
-    const struct block_device_operations *ops=registration->operations;
+    const struct block_transport_operations *ops=registration->operations;
     if(!info->device || !info->blocks || !info->max_blocks || info->block_size<512 ||
        (info->block_size&(info->block_size-1u)) ||
        (info->flags&~(BLOCK_DEVICE_READ_ONLY|BLOCK_DEVICE_REMOVABLE|BLOCK_DEVICE_OPTICAL|BLOCK_DEVICE_WRITE_THROUGH|BLOCK_DEVICE_SWAP_SAFE)))return false;
+    uint32_t ratio = info->block_size / SECTOR_SIZE;
+    if (info->device > UINT32_MAX || info->blocks > UINT64_MAX / ratio)
+        return false;
+    if (registration->fops)
+        return registration->fops->owner == registration->owner &&
+               (registration->mq_ops ? registration->mq_ops->queue_rq != NULL :
+                                       registration->fops->submit_bio != NULL) &&
+               info->max_blocks <= INT32_MAX / info->block_size;
     return ops->read && ((info->flags&BLOCK_DEVICE_READ_ONLY) || ops->write) &&
         ((info->flags&(BLOCK_DEVICE_READ_ONLY|BLOCK_DEVICE_WRITE_THROUGH)) || ops->flush);
 }
@@ -185,19 +185,54 @@ static int bind_map_locked(struct block_device *device, struct block_device *sou
  * @param allocation Optional memory to retire with the registered device.
  * @return Zero or a negative errno. No allocation or callback under device_lock.
  */
-static int device_register(const struct block_device_registration *registration,
+static int register_transport(const struct block_device_registration *registration,
                            struct block_device *source, uint64_t generation, void *allocation)
 {
     if(!device_valid(registration))return -EINVAL;
     struct block_device *device=kernel_malloc(sizeof(*device));if(!device)return -ENOMEM;
-    *device=(struct block_device){.registration=registration,.references=1,.lookup_generation=1};
+    const struct block_device_info *info = &registration->info;
+    uint32_t ratio = info->block_size / SECTOR_SIZE;
+    uint64_t limit = (uint64_t)info->max_blocks * ratio;
+    uint32_t max_sectors = limit > UINT32_MAX ? UINT32_MAX : (uint32_t)limit;
+    uint32_t devt = new_decode_dev(info->device);
+    *device = (struct block_device){
+        .registration = registration, .references = 1, .lookup_generation = 1,
+        .bd_dev = devt, .bd_disk = &device->disk, .bd_queue = &device->queue,
+        .bd_nr_sectors = info->blocks * ratio,
+        .disk = {
+            .major = MAJOR(devt), .first_minor = MINOR(devt), .minors = 1,
+            .queue = &device->queue, .part0 = device, .private_data = registration->context,
+            .fops = registration->fops,
+        },
+        .queue = {
+            .disk = &device->disk, .queuedata = registration->context,
+            .mq_ops = registration->mq_ops,
+            .limits = { .logical_block_size = info->block_size, .physical_block_size = info->block_size,
+                        .io_min = info->block_size,
+                        .max_sectors = max_sectors, .max_hw_sectors = max_sectors },
+        },
+    };
+    int result = block_publish_disk(device, source, generation, allocation);
+    device_put(device);
+    return result;
+}
+
+int block_publish_disk(struct block_device *device, struct block_device *source,
+                       uint64_t generation, void *allocation)
+{
+    const struct block_device_registration *registration = device->registration;
+    if (!device_valid(registration)) return -EINVAL;
     uint64_t flags;kernel_spin_lock_irqsave(&device_lock,&flags);
     for(struct block_device *at=devices;at;at=at->next)
-        if(at->registration->info.device==registration->info.device){
-            kernel_spin_unlock_irqrestore(&device_lock,flags);kernel_free(device);return -EBUSY;
+        if(at->registration->info.device==registration->info.device ||
+           (device->disk.disk_name[0] && !__builtin_strncmp(device->disk.disk_name,
+                                                           at->disk.disk_name, DISK_NAME_LEN))){
+            kernel_spin_unlock_irqrestore(&device_lock,flags);return -EBUSY;
         }
-    if(last_serial==UINT64_MAX){kernel_spin_unlock_irqrestore(&device_lock,flags);kernel_free(device);return -EOVERFLOW;}
-    device->serial=++last_serial;device->linked=true;++device->references;
+    if(last_serial==UINT64_MAX){kernel_spin_unlock_irqrestore(&device_lock,flags);return -EOVERFLOW;}
+    device->serial = device->disk.diskseq = ++last_serial;
+    device->linked = true;
+    ++device->references;
     if(last_device)last_device->next=device;else devices=device;last_device=device;
     if(registration->owner)++device->references;
     kernel_spin_unlock_irqrestore(&device_lock,flags);
@@ -214,15 +249,45 @@ static int device_register(const struct block_device_registration *registration,
         kernel_spin_unlock_irqrestore(&device_lock,flags);
         if(result)(void)device_close(device);
     }
-    device_put(device);
     if(!result)devtmpfs_notify();
     return result;
 }
 
+/** @brief Release the caller's disk reference, allowing open files to outlive removal. */
+void put_disk(struct gendisk *disk)
+{
+    if (disk) device_put(disk->part0);
+}
+EXPORT_SYMBOL(put_disk);
+
+/** @brief Unpublish a disk and drain actual driver calls, retaining open file identities. */
+void del_gendisk(struct gendisk *disk)
+{
+    if (!disk || !disk->part0) return;
+    struct block_device *bdev = disk->part0;
+    DECLARE_COMPLETION_ONSTACK(drained);
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&device_lock, &flags);
+    bool linked = bdev->linked;
+    bdev->revoked = true;
+    struct block_device *view = device_revoke_map_locked(bdev);
+    if (linked) device_unlink_locked(bdev);
+    bool wait = bdev->dispatching != 0;
+    if (wait) bdev->drain = &drained;
+    kernel_spin_unlock_irqrestore(&device_lock, flags);
+    if (wait) wait_for_completion(&drained);
+    if (view) device_put(view);
+    if (linked) {
+        devtmpfs_notify();
+        device_put(bdev);
+    }
+}
+EXPORT_SYMBOL(del_gendisk);
+
 /** @brief Publish an independent block transport. */
 int register_block_device(const struct block_device_registration *registration)
 {
-    return device_register(registration, NULL, 0, NULL);
+    return register_transport(registration, NULL, 0, NULL);
 }
 
 int register_block_readonly_map(const struct block_device_registration *registration,
@@ -234,7 +299,7 @@ int register_block_readonly_map(const struct block_device_registration *registra
         !source || !source->device || !generation ||
         (source->device->registration->info.flags & BLOCK_DEVICE_OPTICAL))
         return -EINVAL;
-    return device_register(registration, source->device, generation, allocation);
+    return register_transport(registration, source->device, generation, allocation);
 }
 
 /** @brief Observe the references used for deferred removal. */
@@ -341,6 +406,17 @@ static int device_get_locked(struct block_device *device,struct block_device_ref
     ++device->references;++device->users;*out=(struct block_device_ref){.device=device};return 0;
 }
 
+/** @brief Pin this exact open disk for deferred I/O, even if its dev_t is reused. */
+int block_device_retain(struct block_device *device, struct block_device_ref *out)
+{
+    if (!device || !out || out->device) return -EINVAL;
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&device_lock, &flags);
+    int rc = device_get_locked(device, out);
+    kernel_spin_unlock_irqrestore(&device_lock, flags);
+    return rc;
+}
+
 /** @brief Resolve dev_t without callbacks and retain its complete code identity.
  * @param device Nonzero native device number.
  * @param out Required empty external token, unchanged on error.
@@ -404,8 +480,8 @@ int block_device_info(const struct block_device_ref *reference,struct block_devi
 {
     if(!reference || !reference->device || !out)return -EINVAL;
     *out=reference->device->registration->info;
-    if (__atomic_load_n(&reference->device->mapped, __ATOMIC_RELAXED))
-        out->flags |= BLOCK_DEVICE_READ_ONLY;
+    out->blocks = bdev_nr_sectors(reference->device) / (out->block_size >> SECTOR_SHIFT);
+    if (bdev_read_only(reference->device)) out->flags |= BLOCK_DEVICE_READ_ONLY;
     return 0;
 }
 
@@ -429,6 +505,45 @@ uint64_t block_device_lookup_generation(const struct block_device_ref *reference
 }
 EXPORT_SYMBOL(block_device_lookup_generation);
 
+/* The native caller holds both the disk and the executing provider. A driver
+ * must complete this attempt before returning, including BLK_STS_AGAIN.
+ * Pending DMA owns its own storage across a task continuation. */
+static int submit_transport_bio(struct block_device *bdev, enum req_op op, uint64_t first,
+                                uint32_t count, void *data)
+{
+    struct bio bio;
+    struct bio_vec vec;
+    unsigned int size = bdev_logical_block_size(bdev);
+    struct page page = { .virtual = (void *)((uintptr_t)data & PAGE_MASK) };
+    bio_init(&bio, bdev, &vec, 1, op);
+    bio.bi_iter.bi_sector = first * (size >> SECTOR_SHIFT);
+    if (count && !bio_add_page(&bio, &page, count * size, (uintptr_t)data & (PAGE_SIZE - 1)))
+        return -EINVAL;
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&device_lock, &flags);
+    if (!device_active_locked(bdev)) {
+        kernel_spin_unlock_irqrestore(&device_lock, flags);
+        return -ENODEV;
+    }
+    ++bdev->dispatching;
+    kernel_spin_unlock_irqrestore(&device_lock, flags);
+    if (bdev->bd_disk->fops->submit_bio)
+        bdev->bd_disk->fops->submit_bio(&bio);
+    else
+        blk_mq_submit_bio(&bio);
+    struct completion *drain = NULL;
+    kernel_spin_lock_irqsave(&device_lock, &flags);
+    if (!--bdev->dispatching) {
+        drain = bdev->drain;
+        bdev->drain = NULL;
+    }
+    kernel_spin_unlock_irqrestore(&device_lock, flags);
+    if (drain) complete(drain);
+    if (!bio.completed)
+        return -EIO;
+    return bio.native_errno ? bio.native_errno : blk_status_to_errno(bio.bi_status);
+}
+
 /** @brief Dispatch a complete extent with external and executing code ownership.
  * @param reference Borrowed stable nonempty token, kept through the callback.
  * @param first First logical block. @param count Nonzero bounded block count.
@@ -448,9 +563,10 @@ static int device_transfer(const struct block_device_ref *reference,uint64_t fir
     if(!active)return -ENODEV;
     const struct block_device_registration *registration=reference->device->registration;
     const struct block_device_info *info=&registration->info;
-    if(!count || count>info->max_blocks || first>=info->blocks || count>info->blocks-first ||
+    uint64_t blocks = bdev_nr_sectors(reference->device) / (info->block_size >> SECTOR_SHIFT);
+    if(!count || count>info->max_blocks || first>=blocks || count>blocks-first ||
        (uint64_t)count*info->block_size>SIZE_MAX)return -EINVAL;
-    if (write && (info->flags & BLOCK_DEVICE_READ_ONLY)) return -EROFS;
+    if (write && bdev_read_only(reference->device)) return -EROFS;
     if(!module_execution_get(registration->owner))return -ENODEV;
     struct block_device *device = reference->device;
     uint32_t pid = sched_current_pid();
@@ -496,8 +612,13 @@ static int device_transfer(const struct block_device_ref *reference,uint64_t fir
             }
         }
     }
-    int result=write ? registration->operations->write(registration->context,first,count,buffer) :
-        registration->operations->read(registration->context,first,count,buffer);
+    int result;
+    if (device->bd_disk->fops)
+        result = submit_transport_bio(device, write ? REQ_OP_WRITE : REQ_OP_READ, first, count, buffer);
+    else if (write)
+        result = registration->operations->write(registration->context, first, count, buffer);
+    else
+        result = registration->operations->read(registration->context, first, count, buffer);
     if (result == -EAGAIN && !retained) {
         /* Synchronous I/O needs no accounting allocation. Preserve asynchronous
          * timing when possible; telemetry OOM must not change transport results. */
@@ -590,9 +711,10 @@ int block_device_flush(const struct block_device_ref *reference)
     kernel_spin_unlock_irqrestore(&device_lock,flags);
     if(!active)return -ENODEV;
     const struct block_device_registration *registration=reference->device->registration;
-    if(!registration->operations->flush)return 0; /* Validated read-only/write-through. */
+    if(!registration->fops && !registration->operations->flush)return 0; /* Validated read-only/write-through. */
     if(!module_execution_get(registration->owner))return -ENODEV;
-    int result=registration->operations->flush(registration->context);
+    int result = registration->fops ? submit_transport_bio(reference->device, REQ_OP_FLUSH, 0, 0, NULL) :
+                 registration->operations->flush(registration->context);
     module_execution_put(registration->owner);return result;
 }
 
@@ -617,7 +739,7 @@ void block_device_cancel_all(uint32_t pid)
     uint64_t cursor=0;struct block_device_ref ref={0};
     while(!block_device_next(&cursor,&ref)) {
         const struct block_device_registration *r=ref.device->registration;
-        if(r->operations->cancel && module_execution_get(r->owner)) {
+        if(r->operations && r->operations->cancel && module_execution_get(r->owner)) {
             r->operations->cancel(r->context,pid);module_execution_put(r->owner);
         }
         for (;;) {

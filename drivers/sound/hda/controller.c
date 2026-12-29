@@ -1,18 +1,5 @@
 #include "controller_internal.h"
 
-/** @brief Handle a controller interrupt using the bounded nonblocking service path.
- * @param opaque Controller whose MSI token was registered with the H1 API.
- * @return None. IRQ context; clears only observed W1C status and never waits,
- * allocates, calls audio clients, or unregisters a card.
- *
- * @par Context
- * Hard IRQ context for the live registered MSI token.
- * @par Ownership and locks/IRQ
- * Opaque controller lifetime is pinned by the IRQ lease; bounded service takes its short state lock. No sleep, allocation, callback, or unregister.
- */
-static void hda_controller_irq(void *opaque);
-
-
 #if !defined(HDA_STREAM_TESTING)
 __attribute__((weak)) uint32_t hda_stream_service_locked(struct hda_controller *c,
                                                          uint32_t budget)
@@ -24,8 +11,8 @@ __attribute__((weak)) uint32_t hda_stream_service_locked(struct hda_controller *
 #endif
 
 /** @brief Handle a controller interrupt using the bounded nonblocking service path.
- * @param opaque Controller whose MSI token was registered with the H1 API.
- * @return None. IRQ context; clears only observed W1C status and never waits,
+ * @param irq Dedicated MSI vector. @param opaque Pinned HDA controller.
+ * @return IRQ_HANDLED for an active controller. Clears W1C status and never waits,
  * allocates, calls audio clients, or unregisters a card.
  *
  * @par Context
@@ -33,15 +20,18 @@ __attribute__((weak)) uint32_t hda_stream_service_locked(struct hda_controller *
  * @par Ownership and locks/IRQ
  * Opaque controller lifetime is pinned by the IRQ lease; bounded service takes its short state lock. No sleep, allocation, callback, or unregister.
  */
-static void hda_controller_irq(void *opaque)
+static irqreturn_t hda_controller_irq(int irq, void *opaque)
 {
+    (void)irq;
     struct hda_controller *c = opaque;
-    if (c && c->initialized) (void)hda_controller_service_budget(c, 1u);
+    if (!c || !c->initialized) return IRQ_NONE;
+    (void)hda_controller_service_budget(c, 1u);
+    return IRQ_HANDLED;
 }
 
 /** @brief Initialize the PCI HDA codec transport and its DMA rings.
  * @param c Caller-owned controller storage; it is zeroed before any resource lease.
- * @param api Size-gated H1 API with PCI, MMIO, DMA, clock, and optional MSI services.
+ * @param api Size-gated MMIO, DMA and clock services.
  * @param dev Borrowed PCI identity. The caller has quiesced this function before BAR probing.
  * @return 0 on a running ring transport or restricted immediate transport, or a
  * negative errno. ENOMEM/ERANGE/API failures do not fall back. If hardware cannot
@@ -55,19 +45,17 @@ static void hda_controller_irq(void *opaque)
  */
 int hda_controller_init(struct hda_controller *c,
                         const struct reliefos_driver_kernel_api *api,
-                        const struct reliefos_driver_pci_device *dev)
+                        struct pci_dev *dev)
 {
     if (!c || !api || !dev) return -EINVAL;
     hda_zero(c, (uint32_t)sizeof(*c));
     if (api->abi_version != RELIEFOS_DRIVER_ABI_VERSION ||
         api->struct_size < RELIEFOS_DRIVER_AUDIO_API_SIZE ||
-        !api->pci_read16 || !api->pci_write16 || !api->pci_read32 ||
-        !api->pci_write32 || !api->ticks || !api->sleep_ms ||
-        !api->map_mmio || !api->unmap_mmio || !api->alloc_dma ||
-        !api->free_dma) return -EOPNOTSUPP;
+        !api->ticks || !api->sleep_ms ||
+        !api->map_mmio || !api->unmap_mmio) return -EOPNOTSUPP;
 
     c->api = api;
-    c->dev = *dev;
+    c->pdev = dev;
     c->next_ticket = 1u;
     c->recovery_allowed = 1u;
 
@@ -90,30 +78,33 @@ int hda_controller_init(struct hda_controller *c,
     }
     c->owns_mmio = 1u;
 
-    uint16_t command = api->pci_read16(dev->bus, dev->slot, dev->function,
-                                       HDA_PCI_COMMAND);
-    hda_pci_write_command(c, (uint16_t)(command | HDA_PCI_COMMAND_MEMORY |
-                                        HDA_PCI_COMMAND_MASTER));
-    command = api->pci_read16(dev->bus, dev->slot, dev->function,
-                              HDA_PCI_COMMAND);
-    if ((command & (HDA_PCI_COMMAND_MEMORY | HDA_PCI_COMMAND_MASTER)) !=
-        (HDA_PCI_COMMAND_MEMORY | HDA_PCI_COMMAND_MASTER)) {
+    uint16_t command;
+    if (pci_read_config_word(dev, PCI_COMMAND, &command) || command == UINT16_MAX ||
+        pci_write_config_word(dev, PCI_COMMAND, command | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER) ||
+        pci_read_config_word(dev, PCI_COMMAND, &command) || command == UINT16_MAX ||
+        (command & (PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER)) !=
+        (PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER)) {
         ret = -EIO;
         goto fail;
     }
 
     c->gcap = hda_read16(c, HDA_REG_GCAP);
+    ret = dma_set_mask_and_coherent(&dev->dev, c->gcap & HDA_GCAP_64OK ?
+                                    DMA_BIT_MASK(64) : DMA_BIT_MASK(32));
+    if (ret) goto fail;
     hda_write32(c, HDA_REG_INTCTL, 0u);
     ret = hda_stop_rings(c);
     if (ret) goto fail;
     ret = hda_reset_link(c);
     if (ret) goto fail;
 
-    if (api->request_pci_irq && api->free_pci_irq) {
-        uint32_t handle = 0u;
-        if (api->request_pci_irq(dev, hda_controller_irq, c, &handle) == 0) {
-            c->irq_handle = handle;
+    if (pci_alloc_irq_vectors(dev, 1, 1, PCI_IRQ_MSI) > 0) {
+        int irq = pci_irq_vector(dev, 0);
+        if (irq >= 0 && !request_irq(irq, hda_controller_irq, 0, "snd_hda_intel", c)) {
+            c->irq = irq;
             c->owns_irq = 1u;
+        } else {
+            pci_free_irq_vectors(dev);
         }
     }
 

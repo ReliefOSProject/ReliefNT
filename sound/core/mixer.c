@@ -353,7 +353,7 @@ int audio_mixer_open(struct task *task, struct task_file *file)
     if (!file || !(file->node.flags & STORAGE_NODE_FLAG_AUDIO_MIXER)) return -EBADF;
     if (file->node.volume_id == 0) {
         uint32_t card;
-        int ret = audio_card_snapshot(0, &card, NULL);
+        int ret = audio_default_card(&card);
         if (ret) return ret;
         file->node.volume_id = card;
     }

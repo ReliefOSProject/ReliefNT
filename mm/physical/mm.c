@@ -256,9 +256,11 @@ static void claim(struct mm_page_section *first_section, uint64_t first, uint32_
  * @param minimum Inclusive minimum allowed PFN.
  * @param maximum Inclusive maximum allowed PFN.
  * @param count Requested page count.
+ * @param alignment Power-of-two alignment in pages.
  * @return Owned physical base or zero, without clearing; caller holds mm_lock.
  */
-static uint64_t scan(struct mm_hint hint, uint64_t minimum, uint64_t maximum, uint32_t count)
+static uint64_t scan(struct mm_hint hint, uint64_t minimum, uint64_t maximum, uint32_t count,
+                     uint32_t alignment)
 {
     if (!hint.section || !count || count > free_page_count || maximum < minimum) return 0;
     /* A masked scan may use a global bound, but cannot lower it. */
@@ -289,15 +291,18 @@ static uint64_t scan(struct mm_hint hint, uint64_t minimum, uint64_t maximum, ui
             if (span > pfn - minimum + 1) span = (unsigned)(pfn - minimum + 1);
             if (!free || previous != pfn + 1) run = 0;
             if (free) {
-                if (span >= count - run) {
-                    uint64_t first = pfn - (count - run - 1);
+                /* A run spanning words or sections keeps its upper endpoint.
+                 * Round down only after counting enough pages for the request. */
+                uint64_t first = run + span < count ? 0 :
+                    (pfn + run + 1 - count) & ~((uint64_t)alignment - 1);
+                if (first >= pfn - span + 1) {
                     claim(s, first, count);
                     /* Only a single-page search proves that no smaller
                      * free run remains above the claimed interval. */
                     if (count == 1) {
                         lower_hint(&low_hint, s, first, scanned_top);
                         lower_hint(&high_hint, s, first, scanned_top);
-                    } else if (bound && maximum == UINT64_MAX) {
+                    } else if (bound && maximum == UINT64_MAX && alignment == 1) {
                         *bound = (struct mm_hint){s, first - 1};
                     }
                     return first * MM_PHYS_PAGE_SIZE;
@@ -342,7 +347,8 @@ static struct mm_hint combined_hint(void)
  * maximum. @param emergency True only for explicitly admitted recovery.
  * @return Zeroed owned physical base or zero; no callbacks under the PMM lock.
  */
-static uint64_t mm_allocate_pages_below(uint32_t page_count, uint64_t mask, bool emergency)
+static uint64_t mm_allocate_pages_below(uint32_t page_count, uint64_t mask, bool emergency,
+                                        uint32_t alignment)
 {
     uint64_t bytes = (uint64_t)page_count * MM_PHYS_PAGE_SIZE;
     if (!page_count || mask < bytes - 1 || mask < MM_PHYS_PAGE_SIZE - 1) return 0;
@@ -352,7 +358,7 @@ static uint64_t mm_allocate_pages_below(uint32_t page_count, uint64_t mask, bool
     struct mm_hint hint = maximum >= MM_DMA32_PFN ? combined_hint() : low_hint;
     result = runtime_ready && free_page_count >= page_count &&
              (emergency || free_page_count - page_count >= emergency_reserve_pages) ?
-             scan(hint, 1, maximum, page_count) : 0;
+             scan(hint, 1, maximum, page_count, alignment) : 0;
     kernel_spin_unlock_irqrestore(&mm_lock, flags);
     if (result) clear_pages(result, page_count);
     return result;
@@ -363,14 +369,21 @@ static uint64_t mm_allocate_pages_below(uint32_t page_count, uint64_t mask, bool
  * @return Zeroed owned physical base or zero; reserve remains protected.
  */
 uint64_t mm_alloc_pages_below(uint32_t page_count, uint64_t mask)
-{ return mm_allocate_pages_below(page_count, mask, false); }
+{ return mm_allocate_pages_below(page_count, mask, false, 1); }
+
+/** @brief Claim an order-aligned zeroed run without consuming the emergency reserve. */
+uint64_t mm_alloc_aligned_pages_below(uint32_t count, uint64_t mask)
+{
+    if (!count || (count & (count - 1))) return 0;
+    return mm_allocate_pages_below(count, mask, false, count);
+}
 
 /** @brief Claim a recovery run within a strict inclusive byte mask.
  * @param page_count Number of pages. @param mask Highest permitted byte.
  * @return Owned zeroed run or zero. No reclaim, callbacks, waits or I/O.
  */
 uint64_t mm_alloc_emergency_pages_below(uint32_t page_count, uint64_t mask)
-{ return mm_allocate_pages_below(page_count, mask, true); }
+{ return mm_allocate_pages_below(page_count, mask, true, 1); }
 
 /** @brief Claim one run while applying the caller's explicit reserve authority.
  * @param page_count Number of contiguous pages. @param emergency True only for
@@ -386,7 +399,7 @@ static uint64_t mm_claim_pages(uint32_t page_count, bool emergency)
         (emergency || free_page_count - page_count >= emergency_reserve_pages)) {
         /* One descending pass prefers high memory and also permits a run
          * crossing the DMA32 boundary when no higher interval fits. */
-        result = scan(combined_hint(), 1, UINT64_MAX, page_count);
+        result = scan(combined_hint(), 1, UINT64_MAX, page_count, 1);
     }
     kernel_spin_unlock_irqrestore(&mm_lock, flags);
     return result;

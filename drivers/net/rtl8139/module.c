@@ -20,4 +20,6 @@ module_init(rtl8139_register);
 module_exit(rtl8139_exit);
 MODULE_LICENSE("Apache-2.0");
 MODULE_DESCRIPTION("ReliefNT Realtek RTL8139 classic PCI Ethernet driver");
+#ifndef MODULE
 MODULE_ALIAS("pci:v000010ECd00008139sv*sd*bc02sc00i*");
+#endif

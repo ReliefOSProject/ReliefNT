@@ -158,8 +158,10 @@ int sysfs_input_walk(sys_visit visit, void *context)
     if (rc) return rc;
     rc = visit(&devices, context);
     if (rc) return rc;
-    for (unsigned int i = 0; i < sizeof(kinds) / sizeof(kinds[0]); ++i) {
-        if (input_evdev_present(kinds[i]) && (rc = input_walk_device(kinds[i], visit, context)))
+    for (unsigned int i = 0; i < STORAGE_EVDEV_COUNT; ++i) {
+        uint32_t kind = i < STORAGE_EVDEV_FIXED ? kinds[i] :
+                        STORAGE_DEV_KIND_INPUT_BASE + i - STORAGE_EVDEV_FIXED;
+        if (input_evdev_present(kind) && (rc = input_walk_device(kind, visit, context)))
             return rc;
     }
     return 0;
@@ -235,7 +237,7 @@ static void input_modalias(struct text_stream *stream, uint32_t kind, const stru
  * @param identity Borrowed evdev identity.
  */
 static void input_uevent(struct text_stream *stream, uint32_t kind,
-                         const struct input_evdev_identity *identity)
+                         const struct input_dev *identity)
 {
     const struct input_id *id = &identity->id;
     text_string(stream, "PRODUCT=");
@@ -249,7 +251,7 @@ static void input_uevent(struct text_stream *stream, uint32_t kind,
     text_string(stream, "\nNAME=\"");
     text_string(stream, identity->name);
     text_string(stream, "\"\nPHYS=\"");
-    text_string(stream, identity->phys);
+    if (identity->phys) text_string(stream, identity->phys);
     text_string(stream, "\"\nPROP=");
     input_hex(stream, input_evdev_properties(kind), 1, false);
     text_string(stream, "\n");
@@ -269,12 +271,13 @@ static void input_uevent(struct text_stream *stream, uint32_t kind,
 /** @copydoc sysfs_input_value */
 void sysfs_input_value(const struct sys_node *node, struct text_stream *stream)
 {
-    const struct input_evdev_identity *identity = input_evdev_identity(node->index);
+    const struct input_dev *identity = input_evdev_identity(node->index);
     unsigned int index = storage_evdev_index(node->index);
+    if (!identity && node->value != EVENT_UEVENT) return;
     switch (node->value) {
     case INPUT_NAME: text_string(stream, identity->name); break;
-    case INPUT_PHYS: text_string(stream, identity->phys); break;
-    case INPUT_UNIQ: break;
+    case INPUT_PHYS: if (identity->phys) text_string(stream, identity->phys); break;
+    case INPUT_UNIQ: if (identity->uniq) text_string(stream, identity->uniq); break;
     case INPUT_PROPERTIES: input_hex(stream, input_evdev_properties(node->index), 1, false); break;
     case INPUT_MODALIAS: input_modalias(stream, node->index, &identity->id); break;
     case INPUT_UEVENT: input_uevent(stream, node->index, identity); break;
@@ -302,8 +305,8 @@ void sysfs_input_value(const struct sys_node *node, struct text_stream *stream)
     text_string(stream, "\n");
 }
 
-/** @copydoc sysfs_input_add_event */
-void sysfs_input_add_event(uint32_t kind)
+/** @brief Publish an input minor change after its admission state changes. */
+static void sysfs_input_event(uint32_t kind, const char *action)
 {
     char base[RELIEFOS_FS_PATH_LEN], path[RELIEFOS_FS_PATH_LEN], properties[80];
     const unsigned index = storage_evdev_index(kind);
@@ -314,5 +317,15 @@ void sysfs_input_add_event(uint32_t kind)
     sysfs_input_value(&node, &stream);
     for (size_t i = 0; i < stream.written; ++i)
         if (properties[i] == '\n') properties[i] = 0;
-    netlink_uevent_device("add", path, "input", properties, stream.written);
+    netlink_uevent_device(action, path, "input", properties, stream.written);
+}
+
+void sysfs_input_add_event(uint32_t kind)
+{
+    sysfs_input_event(kind, "add");
+}
+
+void sysfs_input_remove_event(uint32_t kind)
+{
+    sysfs_input_event(kind, "remove");
 }

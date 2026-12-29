@@ -59,20 +59,21 @@ struct svga_context {
     struct svga_object object;
     enum svga_context_type type;
     struct svga_context *lru_prev, *lru_next;
-    struct drm_bo *state_bo; /* Retained across eviction, never exported. */
+    struct drm_gem_object *state_bo; /* Retained across eviction, never exported. */
     struct svga_region *state;
     struct svga_dx_state *dx;
 };
 
 struct svga_surface {
     struct svga_object object;
+    struct dma_resv resv; /* stays with the surface across MOB rebinds */
     struct drm_vmw_gb_surface_create_ext_req info;
     struct svga_region *backing;
-    struct drm_bo *bo; /* held even when currently not mapped to a MOB */
+    struct drm_gem_object *bo; /* held even when currently not mapped to a MOB */
     struct svga_surface *bo_next, **bo_link;
     struct svga_surface *lru_prev, *lru_next;
     /* Temporary snapshot while the execution writer validates a batch. */
-    struct drm_bo *validation_bo;
+    struct drm_gem_object *validation_bo;
     uint64_t uploaded_epoch, dirty_serial, validation_dirty, validation_upload;
     struct drm_master *creator_master;
     struct task_file *prime_description; /* weak cache, cleared before the fd drops its ref */
@@ -116,7 +117,7 @@ int svga_surface_ref(struct drm_file *file, struct svga_surface *surface);
 struct svga_surface *svga_surface_lookup_reference(struct drm_file *file, uint32_t handle);
 /* Update the weak BO-to-surface index. The caller transfers both the new BO
  * reference and the old reference's disposal. Requires execution ownership. */
-void svga_surface_set_bo(struct svga_surface *surface, struct drm_bo *bo);
+void svga_surface_set_bo(struct svga_surface *surface, struct drm_gem_object *bo);
 /* Ensure the current BO is bound before emitting commands that use the surface.
  * The caller already owns a GPU reservation on that BO. */
 int svga_surface_validate_residency(struct svga_surface *surface);
@@ -124,8 +125,8 @@ int svga_surface_validate_residency(struct svga_surface *surface);
 int svga_surface_reclaim_mobs(uint32_t *pages);
 int svga_render_reclaim_mobs(uint32_t pages);
 bool svga_surface_is_coherent(const struct svga_surface *surface);
-bool svga_bo_is_coherent(const struct drm_bo *bo);
-int svga_surface_cpu_access(struct drm_bo *bo);
+bool svga_bo_is_coherent(const struct drm_gem_object *bo);
+int svga_surface_cpu_access(struct drm_gem_object *bo);
 /* Flush deferred legacy query result stores before destroying their context. */
 void svga_query_release(const struct svga_context *context);
 void svga_render_file_release(struct drm_file *file);
@@ -164,8 +165,8 @@ int svga_surface_transfer_check(const struct svga_surface *surface, const SVGA3d
 int svga_execbuf(struct task *task, struct drm_file *file, const struct drm_vmw_execbuf_arg *arg);
 /* One in-order display submission, with render-style retirement of operands. */
 int svga_display_submit(const void *commands, uint32_t bytes, struct svga_surface *source,
-                        struct svga_surface *target, struct drm_bo *bo, uint32_t *sequence);
-int svga_buffer_wait(struct drm_bo *bo);
+                        struct svga_surface *target, struct drm_gem_object *bo, uint32_t *sequence);
+int svga_buffer_wait(struct drm_gem_object *bo);
 void svga_fence_fill(const struct svga_fence *fence, struct drm_vmw_fence_rep *rep);
 int svga_fence_ioctl(struct task *task, struct drm_file *file, uint32_t command, void *data);
 int svga_synccpu(struct task *task, struct drm_file *file, const struct drm_vmw_synccpu_arg *arg);

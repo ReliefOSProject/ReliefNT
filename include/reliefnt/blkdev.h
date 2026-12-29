@@ -2,6 +2,7 @@
 #ifndef RELIEFNT_BLKDEV_H
 #define RELIEFNT_BLKDEV_H
 #include <reliefnt/types.h>
+#include <linux/kdev_t.h>
 
 struct module;
 struct block_device;
@@ -47,7 +48,7 @@ struct block_device_info {
  * engines and DMA backing; zero means the complete block extent transferred,
  * negative errno includes resumable -EAGAIN. CPU pointers are never bus addresses.
  * All buffer extents are count*info.block_size bytes; first/count were checked. */
-struct block_device_operations {
+struct block_transport_operations {
     int (*read)(void *context,uint64_t first,uint32_t count,void *buffer);
     int (*write)(void *context,uint64_t first,uint32_t count,const void *buffer);
     int (*flush)(void *context);
@@ -58,11 +59,19 @@ struct block_device_operations {
 /* Persistent immutable descriptor/context/operations, retained until final
  * unregistration/owner cleanup. Registration itself never pins its module.
  * Flush may be absent only for read-only or explicitly write-through devices. */
+struct block_device_operations;
+struct blk_mq_ops;
+struct gendisk;
+/* Attach native inventory and task cancellation to an unpublished gendisk. */
+int block_disk_set_info(struct gendisk *disk, const struct block_device_info *info,
+                        const struct block_transport_operations *operations);
 struct block_device_registration {
     struct block_device_info info;
-    const struct block_device_operations *operations;
+    const struct block_transport_operations *operations;
     void *context;
     struct module *owner;
+    const struct block_device_operations *fops;
+    const struct blk_mq_ops *mq_ops;
 };
 
 /* Owned noncopyable external reference. Mounts/OFDs/in-flight work retain one;
@@ -77,7 +86,7 @@ struct block_device_ref {
  * no allocation, lock, provider callback or ownership transfer.
  */
 static inline uint64_t block_device_make_number(uint32_t major,uint32_t minor)
-{ return major>4095 || minor>1048575 ? 0 : ((uint64_t)major<<8)|(minor&255u)|((uint64_t)(minor&~255u)<<12); }
+{ return major>4095 || minor>1048575 ? 0 : new_encode_dev(MKDEV(major, minor)); }
 /** @brief Reserve a never-reused native disk or optical device identity.
  * @param optical True for the standard major 11 optical namespace; false for
  * dynamically numbered major 259 disks with 256 reserved partition minors.
@@ -134,6 +143,7 @@ int disconnect_block_device(const struct block_device_registration *registration
  * lock order; no callbacks/I/O/allocations. Caller later consumes with put.
  */
 int block_device_get(uint64_t device,struct block_device_ref *out);
+int block_device_retain(struct block_device *device, struct block_device_ref *out);
 /** @brief Enumerate admitted devices in monotonic registration order.
  * @param cursor Required in/out registration serial, zero starts enumeration.
  * @param out Required empty owned reference output, unchanged on failure.

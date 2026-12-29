@@ -1,9 +1,11 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+#include <reliefnt/storage_request.h>
 #include "internal.h"
 #include <linux/errno.h>
+#include <linux/module.h>
 #include <reliefnt/console.h>
 #include <reliefnt/sched.h>
-#include <reliefnt/time.h>
+#include <linux/jiffies.h>
 
 /* Modern PCI common status and config-generation registers, and Device ID 2
  * config fields. The wire data is little-endian, as is ReliefNT x86-64. */
@@ -153,12 +155,12 @@ static int finish(struct virtio_blk *disk, void *destination, bool read, bool as
             disk->pending = false;
             rc = check_config(disk);
             if (rc) return rc;
-            uint8_t status = *((volatile uint8_t *)disk->dma.cpu + sizeof(struct blk_header));
+            uint8_t status = *((volatile uint8_t *)disk->request + sizeof(struct blk_header));
             if (status == BLK_IOERR) return -EIO;
             if (status == BLK_UNSUPP) return -EOPNOTSUPP;
             if (status != BLK_OK || length != bytes + 1u) return fault(disk, -EIO);
             if (destination && bytes)
-                __builtin_memcpy(destination, (const uint8_t *)disk->dma.cpu + VIRTIO_BLK_DATA_OFFSET, bytes);
+                __builtin_memcpy(destination, (const uint8_t *)disk->request + VIRTIO_BLK_DATA_OFFSET, bytes);
             return 0;
         }
         if ((i & 255u) == 0) {
@@ -171,7 +173,7 @@ static int finish(struct virtio_blk *disk, void *destination, bool read, bool as
         __asm__ volatile("pause");
     }
     /* The common syscall wait also polls on the next tick if an IRQ is lost. */
-    if (asynchronous && time_ticks() - disk->pending_at_tick < BLK_TIMEOUT_SECONDS * RELIEFNT_TICK_HZ)
+    if (asynchronous && time_before(jiffies, disk->pending_at_tick + BLK_TIMEOUT_SECONDS * HZ))
         return -EAGAIN;
     return fault(disk, -ETIMEDOUT);
 }
@@ -203,14 +205,14 @@ static int transfer(struct virtio_blk *disk, uint32_t type, uint64_t first,
         !(disk->transport.features & VIRTIO_BLK_F_FLUSH))) { rc = 0; goto out; }
 
     uint32_t bytes = count * info->block_size;
-    struct blk_header *header = disk->dma.cpu;
-    uint8_t *status = (uint8_t *)disk->dma.cpu + sizeof(*header);
-    uint8_t *data = (uint8_t *)disk->dma.cpu + VIRTIO_BLK_DATA_OFFSET;
+    struct blk_header *header = disk->request;
+    uint8_t *status = (uint8_t *)disk->request + sizeof(*header);
+    uint8_t *data = (uint8_t *)disk->request + VIRTIO_BLK_DATA_OFFSET;
     *header = (struct blk_header){.type = type,
         .sector = first * (info->block_size / VIRTIO_BLK_SECTOR_SIZE)};
     *status = 0xff;
     if (type == BLK_OUT) __builtin_memcpy(data, buffer, bytes);
-    uint64_t phys = disk->dma.physical;
+    uint64_t phys = disk->request_dma;
     struct virtio_segment chain[3] = {{phys, sizeof(*header), false}};
     unsigned n = 1;
     if (bytes) chain[n++] = (struct virtio_segment){phys + VIRTIO_BLK_DATA_OFFSET, bytes, type == BLK_IN};
@@ -218,7 +220,7 @@ static int transfer(struct virtio_blk *disk, uint32_t type, uint64_t first,
     rc = virtio_queue_submit(&disk->queue, chain, n, disk);
     if (rc) { rc = fault(disk, -EIO); goto out; }
     disk->pending = true;
-    disk->pending_at_tick = asynchronous ? time_ticks() : 0;
+    disk->pending_at_tick = asynchronous ? jiffies : 0;
     disk->pending_pid = pid;
     disk->pending_first = first;
     disk->pending_count = count;
@@ -228,19 +230,22 @@ out:
     return rc;
 }
 
-static int read_blocks(void *disk, uint64_t first, uint32_t count, void *buffer)
+/** @brief Dispatch one bounded request while the transport and disk are pinned.
+ * Every attempt completes here. Pending reads retain only device-owned storage.
+ */
+static blk_status_t virtio_queue_rq(struct blk_mq_hw_ctx *hctx, const struct blk_mq_queue_data *bd)
 {
-    return transfer(disk, BLK_IN, first, count, buffer);
-}
-
-static int write_blocks(void *disk, uint64_t first, uint32_t count, const void *buffer)
-{
-    return transfer(disk, BLK_OUT, first, count, (void *)buffer);
-}
-
-static int flush(void *disk)
-{
-    return transfer(disk, BLK_FLUSH, 0, 0, NULL);
+    struct request *rq = bd->rq;
+    struct virtio_blk *disk = hctx->queue->queuedata;
+    struct storage_extent x = {0};
+    blk_mq_start_request(rq);
+    int rc = storage_request_extent(rq, &x);
+    if (!rc) {
+        unsigned int type = req_op(rq) == REQ_OP_FLUSH ? BLK_FLUSH :
+                            req_op(rq) == REQ_OP_READ ? BLK_IN : BLK_OUT;
+        rc = transfer(disk, type, x.first, x.count, x.buffer);
+    }
+    return storage_end_request(rq, rc);
 }
 
 static void cancel(void *context, uint32_t pid)
@@ -251,6 +256,14 @@ static void cancel(void *context, uint32_t pid)
     kernel_spin_unlock(&disk->lock);
 }
 
+const struct blk_mq_ops virtio_blk_mq_ops = {
+    .queue_rq = virtio_queue_rq,
+};
+
 const struct block_device_operations virtio_blk_operations = {
-    .read = read_blocks, .write = write_blocks, .flush = flush, .cancel = cancel,
+    .owner = THIS_MODULE,
+};
+
+const struct block_transport_operations virtio_blk_transport = {
+    .cancel = cancel,
 };

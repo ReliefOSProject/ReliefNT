@@ -305,8 +305,8 @@ static void status(struct task *t, struct text_stream *s,
     }
     text_string(s, "\nGroups:\t");
     if (t->groups)
-        for (uint32_t i = 0; i < t->groups->count; ++i) {
-            text_unsigned(s, user_namespace_id_from_kernel_munged(user_ns, true, t->groups->ids[i]));
+        for (int i = 0; i < t->groups->ngroups; ++i) {
+            text_unsigned(s, user_namespace_id_from_kernel_munged(user_ns, true, t->groups->gid[i].val));
             text_string(s, " ");
         }
     text_string(s, "\nUmask:\t");
@@ -925,7 +925,7 @@ int proc_extra_emit_ns(const char *path, struct text_stream *s,
             public_flags |= LINUX_O_PATH;
         if (fdflags)
             public_flags |= LINUX_O_CLOEXEC;
-        field(s, "pos:\t", f ? f->offset : 0, "\n");
+        field(s, "pos:\t", f ? f->filp.f_pos : 0, "\n");
         text_string(s, "flags:\t");
         octal(s, public_flags);
         text_string(s, "\n");

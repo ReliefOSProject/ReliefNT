@@ -91,7 +91,8 @@ static uint32_t caps_size(bool gb_aware)
 
 int svga_render_param(struct drm_file *file, struct drm_vmw_getparam_arg *arg)
 {
-    bool gb_aware = file->svga_render && file->svga_render->gb_aware;
+    const struct svga_render_file *priv = file->driver_priv;
+    bool gb_aware = priv && priv->gb_aware;
     unsigned shader_model = svga_render_shader_model();
     switch (arg->param) {
     case DRM_VMW_PARAM_3D:
@@ -137,7 +138,8 @@ int svga_render_param(struct drm_file *file, struct drm_vmw_getparam_arg *arg)
 
 int svga_render_caps(struct task *task, struct drm_file *file, const struct drm_vmw_get_3d_cap_arg *arg)
 {
-    bool gb_aware = file->svga_render && file->svga_render->gb_aware;
+    const struct svga_render_file *priv = file->driver_priv;
+    bool gb_aware = priv && priv->gb_aware;
     uint32_t size = caps_size(gb_aware);
     if (arg->pad64 || !arg->max_size)
         return -EINVAL;

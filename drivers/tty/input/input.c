@@ -9,7 +9,7 @@
 #include <reliefnt/time.h>
 #include <reliefnt/wait.h>
 #include <reliefnt/export.h>
-#include <linux/input.h>
+#include <linux/input/mt.h>
 #include <linux/errno.h>
 
 #define INPUT_QUEUE_CAP 512U
@@ -37,11 +37,16 @@ static uint32_t evdev_next_slot;
 static uint32_t evdev_record_count;
 static uint64_t evdev_last_lost_sequence[STORAGE_EVDEV_COUNT];
 static uint8_t evdev_mouse_buttons;
+static uint8_t caps_lock_active, num_lock_active;
 static uint8_t vmmouse_relative_buttons;
 static uint8_t vmmouse_absolute_buttons;
 static uint16_t vmmouse_x, vmmouse_y;
 static bool vmmouse_position_valid;
-static uint8_t evdev_key_state[STORAGE_EVDEV_COUNT][INPUT_EVDEV_KEY_BYTES];
+static struct input_dev static_devices[STORAGE_EVDEV_FIXED];
+static struct input_dev *input_devices[STORAGE_EVDEV_COUNT];
+static uint64_t input_epochs[STORAGE_EVDEV_COUNT];
+static struct input_absinfo input_axes[STORAGE_EVDEV_FIXED][ABS_CNT];
+static struct input_value input_values[STORAGE_EVDEV_FIXED][128];
 static uint8_t evdev_present[STORAGE_EVDEV_COUNT];
 static uint32_t evdev_grab_owner[STORAGE_EVDEV_COUNT];
 static uint64_t evdev_grab_token[STORAGE_EVDEV_COUNT];
@@ -51,16 +56,12 @@ static uint32_t input_graphical_vt;
 static struct { uint8_t keycode, pressed; } pending_keys[INPUT_QUEUE_CAP];
 static uint32_t pending_key_head, pending_key_tail;
 
-struct touchpad_slot {
-    uint32_t id;
-    int32_t tracking, x, y, tool;
-};
-
 static struct input_touchpad_info touchpad;
-static struct input_evdev_identity touchpad_identity;
-static struct touchpad_slot touchpad_slots[INPUT_TOUCHPAD_SLOTS];
-static uint32_t touchpad_next_tracking, touchpad_selected;
-static int32_t touchpad_x, touchpad_y;
+/* The boot-time I2C endpoint also works before the heap is available. */
+static union {
+    struct input_mt mt;
+    unsigned char storage[sizeof(struct input_mt) + INPUT_TOUCHPAD_SLOTS * sizeof(struct input_mt_slot)];
+} touchpad_mt;
 static const uint16_t finger_keys[] = {
     BTN_TOOL_FINGER, BTN_TOOL_DOUBLETAP, BTN_TOOL_TRIPLETAP,
     BTN_TOOL_QUADTAP, BTN_TOOL_QUINTTAP,
@@ -214,23 +215,114 @@ static int evdev_record_matches(const struct input_evdev_record *record,
 }
 
 /** @copydoc input_evdev_identity */
-const struct input_evdev_identity *input_evdev_identity(uint32_t device_kind)
+const struct input_dev *input_evdev_identity(uint32_t device_kind)
 {
-    static const struct input_evdev_identity devices[STORAGE_EVDEV_COUNT] = {
-        { { BUS_I8042, 0x0001, 0x0001, 0x0100 },
-          "ReliefNT PS/2 Keyboard", "platform/i8042/serio0" },
-        { { BUS_I8042, 0x0001, 0x0002, 0x0100 },
-          "ReliefNT relative mouse", "platform/i8042/serio1" },
-        { { BUS_I8042, 0x0001, 0x0003, 0x0100 },
-          "VMware absolute pointer", "platform/i8042/serio1/input1" },
-    };
     uint32_t index = storage_evdev_index(device_kind);
-    if (device_kind == STORAGE_DEV_KIND_TOUCHPAD)
-        return __atomic_load_n(&evdev_present[index], __ATOMIC_ACQUIRE) ? &touchpad_identity : NULL;
-    return index < STORAGE_EVDEV_COUNT ? &devices[index] : NULL;
+    if (index >= STORAGE_EVDEV_COUNT ||
+        !__atomic_load_n(&evdev_present[index], __ATOMIC_ACQUIRE))
+        return NULL;
+    return input_devices[index];
 }
 
-static uint8_t caps_lock_active, num_lock_active;
+const uint64_t *input_evdev_epoch(uint32_t kind)
+{
+    return input_evdev_identity(kind) ? &input_epochs[storage_evdev_index(kind)] : NULL;
+}
+
+/** @brief Publish a driver endpoint after device_add, serialized with producers. */
+int input_evdev_connect(struct input_dev *dev)
+{
+    unsigned int index = storage_evdev_index(dev->native_kind);
+    if (index < STORAGE_EVDEV_FIXED || index >= STORAGE_EVDEV_COUNT) return -EINVAL;
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&input_lock, &flags);
+    if (evdev_present[index]) {
+        kernel_spin_unlock_irqrestore(&input_lock, flags);
+        return -EBUSY;
+    }
+    input_devices[index] = dev;
+    evdev_last_lost_sequence[index] = 0;
+    __atomic_store_n(&evdev_present[index], 1, __ATOMIC_RELEASE);
+    kernel_spin_unlock_irqrestore(&input_lock, flags);
+    return 0;
+}
+
+/** @brief Invalidate prior OFDs and grabs before releasing the device reference. */
+void input_evdev_disconnect(struct input_dev *dev)
+{
+    unsigned int index = storage_evdev_index(dev->native_kind);
+    if (index < STORAGE_EVDEV_FIXED || index >= STORAGE_EVDEV_COUNT) return;
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&input_lock, &flags);
+    if (input_devices[index] == dev) {
+        __atomic_store_n(&evdev_present[index], 0, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&input_epochs[index], 1, __ATOMIC_RELEASE);
+        evdev_grab_owner[index] = evdev_grab_token[index] = 0;
+        input_devices[index] = NULL;
+        dev->num_vals = 0;
+    }
+    kernel_spin_unlock_irqrestore(&input_lock, flags);
+    kernel_poll_readiness_notify();
+}
+
+static bool input_bit(const unsigned long *bits, unsigned int bit)
+{
+    return (bits[bit / (sizeof(long) * 8)] >> (bit % (sizeof(long) * 8))) & 1UL;
+}
+
+static void input_assign_bit(unsigned long *bits, unsigned int bit, bool value)
+{
+    unsigned long mask = 1UL << (bit % (sizeof(long) * 8));
+    unsigned long *word = &bits[bit / (sizeof(long) * 8)];
+    if (value) *word |= mask;
+    else *word &= ~mask;
+}
+
+/** @brief Build the immutable event masks before publishing a device. */
+void input_set_capability(struct input_dev *dev, unsigned int type, unsigned int code)
+{
+    unsigned long *bits;
+    unsigned int count;
+    switch (type) {
+    case EV_KEY: bits = dev->keybit; count = KEY_CNT; break;
+    case EV_REL: bits = dev->relbit; count = REL_CNT; break;
+    case EV_ABS: bits = dev->absbit; count = ABS_CNT; break;
+    case EV_LED: bits = dev->ledbit; count = LED_CNT; break;
+    default: return;
+    }
+    if (code >= count) return;
+    input_assign_bit(bits, code, true);
+    input_assign_bit(dev->evbit, type, true);
+}
+
+void input_set_abs_params(struct input_dev *dev, unsigned int axis, int min, int max,
+                          int fuzz, int flat)
+{
+    if (axis >= ABS_CNT || !dev->absinfo) return;
+    struct input_absinfo *info = &dev->absinfo[axis];
+    info->minimum = min;
+    info->maximum = max;
+    info->fuzz = fuzz;
+    info->flat = flat;
+    input_set_capability(dev, EV_ABS, axis);
+}
+
+/** @brief Initialize one permanent endpoint under input_lock before admission. */
+static struct input_dev *input_init_endpoint(uint32_t kind, const char *name,
+                                              const char *phys, struct input_id id)
+{
+    unsigned int i = storage_evdev_index(kind);
+    struct input_dev *dev = &static_devices[i];
+    input_devices[i] = dev;
+    *dev = (struct input_dev){
+        .name = name, .phys = phys, .id = id, .native_kind = kind,
+        .absinfo = input_axes[i], .vals = input_values[i],
+        .max_vals = sizeof(input_values[i]) / sizeof(input_values[i][0]),
+    };
+    __builtin_memset(dev->absinfo, 0, sizeof(input_axes[i]));
+    input_assign_bit(dev->evbit, EV_SYN, true);
+    return dev;
+}
 
 uint8_t input_caps_lock_active(void)
 {
@@ -245,21 +337,10 @@ uint8_t input_num_lock_active(void)
     return __atomic_load_n(&num_lock_active, __ATOMIC_RELAXED);
 }
 
-static void evdev_set_key(uint32_t index, uint16_t code, int32_t value)
-{
-    if (code < KEY_CNT && value != 0) {
-        evdev_key_state[index][code / 8U] |= (uint8_t)(1U << (code % 8U));
-    } else if (code < KEY_CNT) {
-        evdev_key_state[index][code / 8U] &= (uint8_t)~(1U << (code % 8U));
-    }
-}
-
-static void evdev_publish(uint32_t device_kind, uint16_t type, uint16_t code,
-                          int32_t value)
+static void evdev_publish_at(uint32_t device_kind, uint16_t type, uint16_t code,
+                             int32_t value, uint64_t microseconds)
 {
     struct input_evdev_record *record;
-    uint64_t microseconds = time_uptime_us();
-
     record = &evdev_queue[evdev_next_slot];
     if (evdev_record_count == INPUT_EVDEV_QUEUE_CAP) {
         uint32_t lost_index = storage_evdev_index(record->device_kind);
@@ -288,7 +369,13 @@ static void evdev_publish(uint32_t device_kind, uint16_t type, uint16_t code,
             .value = value,
         },
     };
-    if (type == EV_KEY) evdev_set_key(storage_evdev_index(device_kind), code, value);
+    struct input_dev *dev = input_devices[storage_evdev_index(device_kind)];
+    if (type == EV_KEY && code < KEY_CNT && value != 2)
+        input_assign_bit(dev->key, code, value != 0);
+    if (type == EV_LED && code < LED_CNT)
+        input_assign_bit(dev->led, code, value != 0);
+    if (type == EV_ABS && code < ABS_CNT && !input_is_mt_value(code))
+        dev->absinfo[code].value = value;
     evdev_next_sequence = evdev_sequence_next(evdev_next_sequence);
     evdev_next_slot = (evdev_next_slot + 1U) % INPUT_EVDEV_QUEUE_CAP;
 }
@@ -324,51 +411,282 @@ static const uint16_t mouse_button_codes[] = {BTN_LEFT, BTN_RIGHT, BTN_MIDDLE};
 
 static bool evdev_key_down(uint32_t index, uint16_t code)
 {
-    return (evdev_key_state[index][code / 8U] >> (code % 8U)) & 1U;
+    return code < KEY_CNT && input_bit(input_devices[index]->key, code);
 }
 
-static void touchpad_select(uint32_t slot)
+/** @brief Flush a complete input packet atomically into the fan-out ring. */
+static bool input_flush_locked(struct input_dev *dev)
 {
-    if (slot == touchpad_selected) return;
-    touchpad_selected = slot;
-    evdev_publish(STORAGE_DEV_KIND_TOUCHPAD, EV_ABS, ABS_MT_SLOT, slot);
+    if (!dev->num_vals) return false;
+    uint64_t time = time_uptime_us();
+    for (unsigned i = 0; i < dev->num_vals; ++i) {
+        const struct input_value *v = &dev->vals[i];
+        evdev_publish_at(dev->native_kind, v->type, v->code, v->value, time);
+    }
+    dev->num_vals = 0;
+    evdev_publish_at(dev->native_kind, EV_SYN, SYN_REPORT, 0, time);
+    return true;
 }
 
-static void touchpad_key(uint16_t code, bool down, bool snapshot)
+static bool input_stage_locked(struct input_dev *dev, unsigned type, unsigned code, int value)
 {
-    uint32_t index = storage_evdev_index(STORAGE_DEV_KIND_TOUCHPAD);
-    if (snapshot || evdev_key_down(index, code) != down)
-        evdev_publish(STORAGE_DEV_KIND_TOUCHPAD, EV_KEY, code, down);
+    dev->vals[dev->num_vals++] = (struct input_value){type, code, value};
+    return dev->num_vals == dev->max_vals && input_flush_locked(dev);
 }
 
-static void touchpad_summary(uint8_t buttons, bool snapshot)
+/** @brief Filter unsupported and redundant events without publishing partial frames.
+ * The caller holds input_lock. A full staging buffer forces a sync before
+ * continuing, so an IRQ never allocates and button releases are retained.
+ */
+static bool input_event_locked(struct input_dev *dev, unsigned type, unsigned code, int value)
 {
-    uint32_t count = 0, age = 0;
-    const struct touchpad_slot *first = NULL;
-    for (uint32_t i = 0; i < touchpad.slots; ++i) {
-        const struct touchpad_slot *slot = &touchpad_slots[i];
-        if (slot->tracking < 0) continue;
-        ++count;
-        uint32_t elapsed = (touchpad_next_tracking - (uint32_t)slot->tracking) & UINT16_MAX;
-        if (!first || elapsed > age) {
-            first = slot;
-            age = elapsed;
+    if (type >= EV_CNT || !input_bit(dev->evbit, type)) return false;
+    switch (type) {
+    case EV_SYN:
+        if (code == SYN_REPORT) return input_flush_locked(dev);
+        if (code != SYN_MT_REPORT && code != SYN_CONFIG) return false;
+        break;
+    case EV_REL:
+        if (!value || code >= REL_CNT || !input_bit(dev->relbit, code)) return false;
+        break;
+    case EV_KEY:
+        if (code >= KEY_CNT || !input_bit(dev->keybit, code)) return false;
+        if (value != 2) {
+            if (input_bit(dev->key, code) == !!value) return false;
+            input_assign_bit(dev->key, code, !!value);
+        }
+        break;
+    case EV_ABS: {
+        if (code >= ABS_CNT || !input_bit(dev->absbit, code)) return false;
+        struct input_mt *mt = dev->mt;
+        if (code == ABS_MT_SLOT) {
+            if (mt && value >= 0 && value < mt->num_slots) mt->slot = value;
+            return false;
+        }
+        int *old = &dev->absinfo[code].value;
+        if (input_is_mt_value(code)) {
+            if (!mt) break; /* Type A reports have no persistent slot. */
+            old = &mt->slots[mt->slot].abs[code - ABS_MT_FIRST];
+        }
+        int fuzz = dev->absinfo[code].fuzz;
+        if (fuzz > 0) {
+            int64_t distance = (int64_t)value - *old;
+            if (distance < 0) distance = -distance;
+            if (distance < fuzz / 2) return false;
+            if (distance < fuzz) value = (3LL * *old + value) / 4;
+            else if (distance < 2LL * fuzz) value = ((int64_t)*old + value) / 2;
+        }
+        if (*old == value) return false;
+        *old = value;
+        if (input_is_mt_value(code) && mt->slot != dev->absinfo[ABS_MT_SLOT].value) {
+            /* A slot selection alone is invisible. Emit it with the first
+             * changed value, never as the last event of a full packet. */
+            bool flushed = dev->num_vals + 2 > dev->max_vals && input_flush_locked(dev);
+            dev->absinfo[ABS_MT_SLOT].value = mt->slot;
+            input_stage_locked(dev, EV_ABS, ABS_MT_SLOT, mt->slot);
+            return input_stage_locked(dev, type, code, value) || flushed;
+        }
+        break;
+    }
+    case EV_LED:
+        if (code >= LED_CNT || !input_bit(dev->ledbit, code) ||
+            input_bit(dev->led, code) == !!value) return false;
+        input_assign_bit(dev->led, code, !!value);
+        break;
+    default: return false;
+    }
+    return input_stage_locked(dev, type, code, value);
+}
+
+void input_event(struct input_dev *dev, unsigned int type, unsigned int code, int value)
+{
+    if (!dev) return;
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&input_lock, &flags);
+    bool published = input_evdev_identity(dev->native_kind) == dev &&
+                     input_event_locked(dev, type, code, value);
+    kernel_spin_unlock_irqrestore(&input_lock, flags);
+    if (published) kernel_poll_readiness_notify();
+}
+
+EXPORT_SYMBOL(input_set_capability);
+EXPORT_SYMBOL(input_set_abs_params);
+EXPORT_SYMBOL(input_event);
+
+/** @copydoc input_mt_configure */
+void input_mt_configure(struct input_dev *dev, struct input_mt *mt, unsigned count, unsigned flags)
+{
+    dev->mt = mt;
+    mt->num_slots = count;
+    mt->frame = 1;
+    mt->flags = flags;
+    for (unsigned i = 0; i < count; ++i)
+        input_mt_set_value(&mt->slots[i], ABS_MT_TRACKING_ID, -1);
+    input_set_abs_params(dev, ABS_MT_SLOT, 0, count - 1, 0, 0);
+    input_set_abs_params(dev, ABS_MT_TRACKING_ID, 0, TRKID_MAX, 0, 0);
+    if (flags & (INPUT_MT_POINTER | INPUT_MT_DIRECT)) {
+        input_set_capability(dev, EV_KEY, BTN_TOUCH);
+        const unsigned from[] = {ABS_MT_POSITION_X, ABS_MT_POSITION_Y, ABS_MT_PRESSURE};
+        const unsigned to[] = {ABS_X, ABS_Y, ABS_PRESSURE};
+        for (unsigned i = 0; i < 3; ++i) {
+            if (!input_bit(dev->absbit, from[i])) continue;
+            input_set_capability(dev, EV_ABS, to[i]);
+            dev->absinfo[to[i]] = dev->absinfo[from[i]];
         }
     }
-    for (uint32_t i = 0; i < touchpad.slots && i < sizeof(finger_keys) / sizeof(finger_keys[0]); ++i)
-        touchpad_key(finger_keys[i], count == i + 1, snapshot);
-    if (first) {
-        if (touchpad_x != first->x || snapshot)
-            evdev_publish(STORAGE_DEV_KIND_TOUCHPAD, EV_ABS, ABS_X, first->x);
-        if (touchpad_y != first->y || snapshot)
-            evdev_publish(STORAGE_DEV_KIND_TOUCHPAD, EV_ABS, ABS_Y, first->y);
-        touchpad_x = first->x;
-        touchpad_y = first->y;
+    if (flags & INPUT_MT_POINTER) {
+        input_assign_bit(dev->propbit, INPUT_PROP_POINTER, true);
+        for (unsigned i = 0; i < 5 && (i < 2 || i < count); ++i)
+            input_set_capability(dev, EV_KEY, finger_keys[i]);
     }
-    for (uint32_t i = 0; i < 3; ++i)
-        if (touchpad.buttons & (1u << i))
-            touchpad_key(BTN_LEFT + i, (buttons & (1u << i)) != 0, snapshot);
+    if (flags & INPUT_MT_DIRECT) input_assign_bit(dev->propbit, INPUT_PROP_DIRECT, true);
+    if (flags & INPUT_MT_SEMI_MT) input_assign_bit(dev->propbit, INPUT_PROP_SEMI_MT, true);
 }
+
+static bool mt_state_locked(struct input_dev *dev, unsigned tool, bool active)
+{
+    struct input_mt *mt = dev->mt;
+    struct input_mt_slot *slot = &mt->slots[mt->slot];
+    slot->frame = mt->frame;
+    int id = input_mt_get_value(slot, ABS_MT_TRACKING_ID);
+    if (active && id < 0) id = input_mt_new_trkid(mt);
+    input_event_locked(dev, EV_ABS, ABS_MT_TRACKING_ID, active ? id : -1);
+    if (active) input_event_locked(dev, EV_ABS, ABS_MT_TOOL_TYPE, tool);
+    return active;
+}
+
+static void mt_count_locked(struct input_dev *dev, int count)
+{
+    for (int i = 0; i < 5; ++i)
+        input_event_locked(dev, EV_KEY, finger_keys[i], count == i + 1);
+}
+
+static void mt_pointer_locked(struct input_dev *dev, bool use_count)
+{
+    struct input_mt *mt = dev->mt;
+    struct input_mt_slot *oldest = NULL;
+    int count = 0, old_id = mt->trkid;
+    for (int i = 0; i < mt->num_slots; ++i) {
+        struct input_mt_slot *slot = &mt->slots[i];
+        int id = input_mt_get_value(slot, ABS_MT_TRACKING_ID);
+        if (id < 0) continue;
+        if (!oldest || ((id - old_id) & 0x8000)) {
+            oldest = slot;
+            old_id = id;
+        }
+        ++count;
+    }
+    input_event_locked(dev, EV_KEY, BTN_TOUCH, count > 0);
+    if (use_count) {
+        if (!count && !input_bit(dev->absbit, ABS_MT_DISTANCE) &&
+            input_bit(dev->absbit, ABS_DISTANCE) && dev->absinfo[ABS_DISTANCE].value)
+            count = 1;
+        mt_count_locked(dev, count);
+    }
+    if (oldest) {
+        input_event_locked(dev, EV_ABS, ABS_X, input_mt_get_value(oldest, ABS_MT_POSITION_X));
+        input_event_locked(dev, EV_ABS, ABS_Y, input_mt_get_value(oldest, ABS_MT_POSITION_Y));
+    }
+    if (input_bit(dev->absbit, ABS_MT_PRESSURE))
+        input_event_locked(dev, EV_ABS, ABS_PRESSURE,
+                           oldest ? input_mt_get_value(oldest, ABS_MT_PRESSURE) : 0);
+}
+
+static void mt_finish_locked(struct input_dev *dev, bool drop_only)
+{
+    struct input_mt *mt = dev->mt;
+    if (drop_only || (mt->flags & INPUT_MT_DROP_UNUSED)) {
+        for (int i = 0; i < mt->num_slots; ++i) {
+            struct input_mt_slot *slot = &mt->slots[i];
+            if (input_mt_is_active(slot) && !input_mt_is_used(mt, slot)) {
+                mt->slot = i;
+                input_event_locked(dev, EV_ABS, ABS_MT_TRACKING_ID, -1);
+            }
+        }
+    }
+    if (!drop_only)
+        mt_pointer_locked(dev, (mt->flags & (INPUT_MT_POINTER | INPUT_MT_SEMI_MT)) == INPUT_MT_POINTER);
+    ++mt->frame;
+}
+
+/* Drivers serialize frames. The input lock also protects readers taking
+ * EVIOCGMTSLOTS snapshots and prevents concurrent detach during a report. */
+static bool mt_lock(struct input_dev *dev, uint64_t *flags)
+{
+    kernel_spin_lock_irqsave(&input_lock, flags);
+    if (dev->mt && input_evdev_identity(dev->native_kind) == dev) return true;
+    kernel_spin_unlock_irqrestore(&input_lock, *flags);
+    return false;
+}
+
+bool input_mt_report_slot_state(struct input_dev *dev, unsigned tool, bool active)
+{
+    uint64_t flags;
+    if (!mt_lock(dev, &flags)) return false;
+    bool result = mt_state_locked(dev, tool, active);
+    kernel_spin_unlock_irqrestore(&input_lock, flags);
+    return result;
+}
+EXPORT_SYMBOL(input_mt_report_slot_state);
+
+void input_mt_report_finger_count(struct input_dev *dev, int count)
+{
+    uint64_t flags;
+    if (!mt_lock(dev, &flags)) return;
+    mt_count_locked(dev, count);
+    kernel_spin_unlock_irqrestore(&input_lock, flags);
+}
+EXPORT_SYMBOL(input_mt_report_finger_count);
+
+void input_mt_report_pointer_emulation(struct input_dev *dev, bool use_count)
+{
+    uint64_t flags;
+    if (!mt_lock(dev, &flags)) return;
+    mt_pointer_locked(dev, use_count);
+    kernel_spin_unlock_irqrestore(&input_lock, flags);
+}
+EXPORT_SYMBOL(input_mt_report_pointer_emulation);
+
+void input_mt_drop_unused(struct input_dev *dev)
+{
+    uint64_t flags;
+    if (!mt_lock(dev, &flags)) return;
+    mt_finish_locked(dev, true);
+    kernel_spin_unlock_irqrestore(&input_lock, flags);
+}
+EXPORT_SYMBOL(input_mt_drop_unused);
+
+void input_mt_sync_frame(struct input_dev *dev)
+{
+    uint64_t flags;
+    if (!mt_lock(dev, &flags)) return;
+    mt_finish_locked(dev, false);
+    kernel_spin_unlock_irqrestore(&input_lock, flags);
+}
+EXPORT_SYMBOL(input_mt_sync_frame);
+
+int input_mt_get_slot_by_key(struct input_dev *dev, int key)
+{
+    uint64_t flags;
+    if (!mt_lock(dev, &flags)) return -1;
+    struct input_mt *mt = dev->mt;
+    int result = -1;
+    for (int i = 0; i < mt->num_slots; ++i) {
+        struct input_mt_slot *slot = &mt->slots[i];
+        if (input_mt_is_active(slot)) {
+            if (slot->key == (unsigned)key) {
+                result = i;
+                break;
+            }
+        } else if (result < 0 && !input_mt_is_used(mt, slot)) {
+            result = i;
+        }
+    }
+    if (result >= 0) mt->slots[result].key = key;
+    kernel_spin_unlock_irqrestore(&input_lock, flags);
+    return result;
+}
+EXPORT_SYMBOL(input_mt_get_slot_by_key);
 
 /** @copydoc input_touchpad_register */
 int input_touchpad_register(const struct input_touchpad_info *info)
@@ -386,14 +704,24 @@ int input_touchpad_register(const struct input_touchpad_info *info)
     touchpad = *info;
     touchpad.name[sizeof(touchpad.name) - 1] = 0;
     touchpad.phys[sizeof(touchpad.phys) - 1] = 0;
-    touchpad_identity = (struct input_evdev_identity){info->id, touchpad.name, touchpad.phys};
-    touchpad_selected = 0;
-    touchpad_next_tracking = 0;
-    touchpad_x = info->x.minimum;
-    touchpad_y = info->y.minimum;
-    for (uint32_t i = 0; i < info->slots; ++i)
-        touchpad_slots[i] = (struct touchpad_slot){.tracking = -1,
-            .x = info->x.minimum, .y = info->y.minimum};
+    struct input_dev *dev = input_init_endpoint(STORAGE_DEV_KIND_TOUCHPAD, touchpad.name,
+                                                 touchpad.phys, info->id);
+    input_assign_bit(dev->propbit, INPUT_PROP_BUTTONPAD, info->buttonpad);
+    for (unsigned i = 0; i < 3; ++i)
+        if (info->buttons & (1u << i)) input_set_capability(dev, EV_KEY, BTN_LEFT + i);
+    input_set_capability(dev, EV_ABS, ABS_MT_POSITION_X);
+    input_set_capability(dev, EV_ABS, ABS_MT_POSITION_Y);
+    dev->absinfo[ABS_MT_POSITION_X] = info->x;
+    dev->absinfo[ABS_MT_POSITION_Y] = info->y;
+    dev->absinfo[ABS_MT_POSITION_X].value = info->x.minimum;
+    dev->absinfo[ABS_MT_POSITION_Y].value = info->y.minimum;
+    if (info->confidence) input_set_abs_params(dev, ABS_MT_TOOL_TYPE, 0, MT_TOOL_PALM, 0, 0);
+    __builtin_memset(&touchpad_mt, 0, sizeof(touchpad_mt));
+    input_mt_configure(dev, &touchpad_mt.mt, info->slots, INPUT_MT_POINTER);
+    for (unsigned i = 0; i < info->slots; ++i) {
+        input_mt_set_value(&dev->mt->slots[i], ABS_MT_POSITION_X, info->x.minimum);
+        input_mt_set_value(&dev->mt->slots[i], ABS_MT_POSITION_Y, info->y.minimum);
+    }
     __atomic_store_n(&evdev_present[index], 1, __ATOMIC_RELEASE);
     kernel_spin_unlock_irqrestore(&input_lock, flags);
     return 0;
@@ -418,57 +746,41 @@ void input_touchpad_report(const struct input_touchpad_contact *contacts, uint32
             }
         }
     }
-    uint64_t sequence = evdev_next_sequence;
-    /* BTN_TOUCH precedes the rest of the frame, including MT slot changes. */
-    touchpad_key(BTN_TOUCH, count != 0, false);
-    int8_t slots[INPUT_TOUCHPAD_SLOTS];
-    __builtin_memset(slots, -1, sizeof(slots));
-    for (uint32_t i = 0; i < touchpad.slots; ++i) {
-        struct touchpad_slot *slot = &touchpad_slots[i];
-        if (slot->tracking < 0) continue;
-        uint32_t contact = 0;
-        while (contact < count && contacts[contact].id != slot->id)
-            ++contact;
-        if (contact < count) {
-            slots[contact] = i;
-        } else {
-            touchpad_select(i);
-            slot->tracking = -1;
-            evdev_publish(STORAGE_DEV_KIND_TOUCHPAD, EV_ABS, ABS_MT_TRACKING_ID, -1);
+    struct input_dev *dev = input_devices[storage_evdev_index(STORAGE_DEV_KIND_TOUCHPAD)];
+    struct input_mt *mt = dev->mt;
+    input_event_locked(dev, EV_KEY, BTN_TOUCH, count != 0);
+    /* Retire missing IDs before admitting new ones. A complete replacement
+     * can reuse every slot even when the previous frame was full. */
+    int slots[INPUT_TOUCHPAD_SLOTS];
+    for (unsigned i = 0; i < count; ++i) slots[i] = -1;
+    for (int i = 0; i < mt->num_slots; ++i) {
+        struct input_mt_slot *slot = &mt->slots[i];
+        if (!input_mt_is_active(slot)) continue;
+        unsigned j = 0;
+        while (j < count && contacts[j].id != slot->key) ++j;
+        if (j < count) slots[j] = i;
+        else {
+            mt->slot = i;
+            mt_state_locked(dev, 0, false);
         }
     }
-    uint32_t free_slot = 0;
-    for (uint32_t i = 0; i < count; ++i) {
-        bool fresh = slots[i] < 0;
-        if (fresh) {
-            while (free_slot < touchpad.slots && touchpad_slots[free_slot].tracking >= 0)
-                ++free_slot;
-            if (free_slot == touchpad.slots) break;
-            slots[i] = free_slot++;
+    int next = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        if (slots[i] < 0) {
+            while (next < mt->num_slots && input_mt_is_active(&mt->slots[next])) ++next;
+            if (next == mt->num_slots) break;
+            slots[i] = next++;
         }
-        struct touchpad_slot *slot = &touchpad_slots[(uint32_t)slots[i]];
-        int32_t tool = contacts[i].palm ? MT_TOOL_PALM : MT_TOOL_FINGER;
-        if (fresh || slot->x != contacts[i].x || slot->y != contacts[i].y ||
-            (touchpad.confidence && slot->tool != tool))
-            touchpad_select((uint32_t)slots[i]);
-        if (fresh) {
-            slot->id = contacts[i].id;
-            slot->tracking = touchpad_next_tracking++ & UINT16_MAX;
-            evdev_publish(STORAGE_DEV_KIND_TOUCHPAD, EV_ABS, ABS_MT_TRACKING_ID, slot->tracking);
-        }
-        if (fresh || slot->x != contacts[i].x)
-            evdev_publish(STORAGE_DEV_KIND_TOUCHPAD, EV_ABS, ABS_MT_POSITION_X, contacts[i].x);
-        if (fresh || slot->y != contacts[i].y)
-            evdev_publish(STORAGE_DEV_KIND_TOUCHPAD, EV_ABS, ABS_MT_POSITION_Y, contacts[i].y);
-        if (touchpad.confidence && (fresh || slot->tool != tool))
-            evdev_publish(STORAGE_DEV_KIND_TOUCHPAD, EV_ABS, ABS_MT_TOOL_TYPE, tool);
-        slot->x = contacts[i].x;
-        slot->y = contacts[i].y;
-        slot->tool = tool;
+        mt->slot = slots[i];
+        mt->slots[mt->slot].key = contacts[i].id;
+        mt_state_locked(dev, contacts[i].palm ? MT_TOOL_PALM : MT_TOOL_FINGER, true);
+        input_event_locked(dev, EV_ABS, ABS_MT_POSITION_X, contacts[i].x);
+        input_event_locked(dev, EV_ABS, ABS_MT_POSITION_Y, contacts[i].y);
     }
-    touchpad_summary(buttons, false);
-    bool published = evdev_next_sequence != sequence;
-    if (published) evdev_publish(STORAGE_DEV_KIND_TOUCHPAD, EV_SYN, SYN_REPORT, 0);
+    mt_finish_locked(dev, false);
+    for (unsigned i = 0; i < 3; ++i)
+        input_event_locked(dev, EV_KEY, BTN_LEFT + i, !!(buttons & (1u << i)));
+    bool published = input_flush_locked(dev);
     kernel_spin_unlock_irqrestore(&input_lock, flags);
     if (published) kernel_poll_readiness_notify();
 }
@@ -477,39 +789,40 @@ static void touchpad_snapshot(void)
 {
     const uint32_t index = storage_evdev_index(STORAGE_DEV_KIND_TOUCHPAD);
     if (!evdev_present[index]) return;
-    touchpad_key(BTN_TOUCH, evdev_key_down(index, BTN_TOUCH), true);
-    /* The incoming VT has its own last observed slot selection. */
-    touchpad_selected = UINT32_MAX;
-    for (uint32_t i = 0; i < touchpad.slots; ++i) {
-        touchpad_select(i);
-        const struct touchpad_slot *slot = &touchpad_slots[i];
-        evdev_publish(STORAGE_DEV_KIND_TOUCHPAD, EV_ABS, ABS_MT_TRACKING_ID, slot->tracking);
-        if (slot->tracking < 0) continue;
-        evdev_publish(STORAGE_DEV_KIND_TOUCHPAD, EV_ABS, ABS_MT_POSITION_X, slot->x);
-        evdev_publish(STORAGE_DEV_KIND_TOUCHPAD, EV_ABS, ABS_MT_POSITION_Y, slot->y);
-        if (touchpad.confidence)
-            evdev_publish(STORAGE_DEV_KIND_TOUCHPAD, EV_ABS, ABS_MT_TOOL_TYPE, slot->tool);
+    struct input_dev *dev = input_devices[index];
+    struct input_mt *mt = dev->mt;
+    input_stage_locked(dev, EV_KEY, BTN_TOUCH, evdev_key_down(index, BTN_TOUCH));
+    for (int i = 0; i < mt->num_slots; ++i) {
+        const struct input_mt_slot *slot = &mt->slots[i];
+        input_stage_locked(dev, EV_ABS, ABS_MT_SLOT, i);
+        input_stage_locked(dev, EV_ABS, ABS_MT_TRACKING_ID,
+                           input_mt_get_value(slot, ABS_MT_TRACKING_ID));
+        if (!input_mt_is_active(slot)) continue;
+        const unsigned axes[] = {ABS_MT_POSITION_X, ABS_MT_POSITION_Y, ABS_MT_TOOL_TYPE};
+        for (unsigned j = 0; j < 3; ++j)
+            if (input_bit(dev->absbit, axes[j]))
+                input_stage_locked(dev, EV_ABS, axes[j], input_mt_get_value(slot, axes[j]));
     }
-    uint8_t buttons = 0;
-    for (uint32_t i = 0; i < 3; ++i)
-        if (evdev_key_down(index, BTN_LEFT + i)) buttons |= 1u << i;
-    touchpad_summary(buttons, true);
-    evdev_publish(STORAGE_DEV_KIND_TOUCHPAD, EV_SYN, SYN_REPORT, 0);
+    for (unsigned i = 0; i < 5; ++i)
+        if (input_bit(dev->keybit, finger_keys[i]))
+            input_stage_locked(dev, EV_KEY, finger_keys[i], evdev_key_down(index, finger_keys[i]));
+    input_stage_locked(dev, EV_ABS, ABS_X, dev->absinfo[ABS_X].value);
+    input_stage_locked(dev, EV_ABS, ABS_Y, dev->absinfo[ABS_Y].value);
+    for (unsigned i = 0; i < 3; ++i)
+        if (input_bit(dev->keybit, BTN_LEFT + i))
+            input_stage_locked(dev, EV_KEY, BTN_LEFT + i, evdev_key_down(index, BTN_LEFT + i));
+    input_flush_locked(dev);
 }
 
-static bool evdev_publish_mouse_buttons(uint32_t kind, uint8_t buttons, bool snapshot)
+static bool input_mouse_sync_locked(uint32_t kind, uint8_t buttons, bool snapshot)
 {
-    uint32_t index = storage_evdev_index(kind);
-    bool published = false;
-    for (uint32_t bit = 0; bit < sizeof(mouse_button_codes) / sizeof(mouse_button_codes[0]); ++bit) {
-        uint16_t code = mouse_button_codes[bit];
-        bool down = (buttons & (1U << bit)) != 0;
-        if (snapshot || down != evdev_key_down(index, code)) {
-            evdev_publish(kind, EV_KEY, code, down);
-            published = true;
-        }
+    struct input_dev *dev = input_devices[storage_evdev_index(kind)];
+    for (unsigned bit = 0; bit < sizeof(mouse_button_codes) / sizeof(mouse_button_codes[0]); ++bit) {
+        bool down = buttons & (1u << bit);
+        if (snapshot) input_stage_locked(dev, EV_KEY, mouse_button_codes[bit], down);
+        else input_event_locked(dev, EV_KEY, mouse_button_codes[bit], down);
     }
-    return published;
+    return input_flush_locked(dev);
 }
 
 /**
@@ -525,16 +838,14 @@ void input_set_graphical_vt(uint32_t number)
     uint32_t previous = input_graphical_vt;
     input_graphical_vt = number;
     if (number && number != previous) {
-        evdev_publish_mouse_buttons(STORAGE_DEV_KIND_MOUSE,
-                                    evdev_mouse_buttons | vmmouse_relative_buttons, true);
-        evdev_publish(STORAGE_DEV_KIND_MOUSE, EV_SYN, SYN_REPORT, 0);
+        input_mouse_sync_locked(STORAGE_DEV_KIND_MOUSE,
+                                evdev_mouse_buttons | vmmouse_relative_buttons, true);
         if (vmmouse_position_valid) {
-            evdev_publish(STORAGE_DEV_KIND_MOUSE_ABSOLUTE, EV_ABS, ABS_X, vmmouse_x);
-            evdev_publish(STORAGE_DEV_KIND_MOUSE_ABSOLUTE, EV_ABS, ABS_Y, vmmouse_y);
+            struct input_dev *abs = input_devices[storage_evdev_index(STORAGE_DEV_KIND_MOUSE_ABSOLUTE)];
+            input_stage_locked(abs, EV_ABS, ABS_X, vmmouse_x);
+            input_stage_locked(abs, EV_ABS, ABS_Y, vmmouse_y);
         }
-        evdev_publish_mouse_buttons(STORAGE_DEV_KIND_MOUSE_ABSOLUTE,
-                                    vmmouse_absolute_buttons, true);
-        evdev_publish(STORAGE_DEV_KIND_MOUSE_ABSOLUTE, EV_SYN, SYN_REPORT, 0);
+        input_mouse_sync_locked(STORAGE_DEV_KIND_MOUSE_ABSOLUTE, vmmouse_absolute_buttons, true);
         touchpad_snapshot();
         /* Reconcile modifiers released on text VTs without forwarding any
          * printable key that could be part of a password. */
@@ -543,9 +854,9 @@ void input_set_graphical_vt(uint32_t number)
             KEY_LEFTMETA, KEY_RIGHTMETA};
         for (uint32_t i = 0; i < sizeof(modifiers) / sizeof(modifiers[0]); ++i) {
             uint16_t code = modifiers[i];
-            evdev_publish(STORAGE_DEV_KIND_KEYBOARD, EV_KEY, code, evdev_key_down(0, code));
+            input_stage_locked(input_devices[0], EV_KEY, code, evdev_key_down(0, code));
         }
-        evdev_publish(STORAGE_DEV_KIND_KEYBOARD, EV_SYN, SYN_REPORT, 0);
+        input_flush_locked(input_devices[0]);
     }
     kernel_spin_unlock_irqrestore(&input_lock, flags);
 }
@@ -599,20 +910,30 @@ void input_init(void)
     vmmouse_x = vmmouse_y = 0;
     vmmouse_position_valid = false;
     evdev_next_grab_token = 1;
+    struct input_dev *kbd = input_init_endpoint(STORAGE_DEV_KIND_KEYBOARD,
+        "ReliefNT PS/2 Keyboard", "platform/i8042/serio0", (struct input_id){BUS_I8042, 1, 1, 0x100});
+    for (unsigned int code = KEY_ESC; code <= KEY_COMPOSE; ++code)
+        input_set_capability(kbd, EV_KEY, code);
+    input_set_capability(kbd, EV_LED, LED_CAPSL);
+    struct input_dev *mouse = input_init_endpoint(STORAGE_DEV_KIND_MOUSE,
+        "ReliefNT relative mouse", "platform/i8042/serio1", (struct input_id){BUS_I8042, 1, 2, 0x100});
+    struct input_dev *absolute = input_init_endpoint(STORAGE_DEV_KIND_MOUSE_ABSOLUTE,
+        "VMware absolute pointer", "platform/i8042/serio1/input1", (struct input_id){BUS_I8042, 1, 3, 0x100});
+    for (unsigned int code = BTN_LEFT; code <= BTN_MIDDLE; ++code) {
+        input_set_capability(mouse, EV_KEY, code);
+        input_set_capability(absolute, EV_KEY, code);
+    }
+    input_set_capability(mouse, EV_REL, REL_X);
+    input_set_capability(mouse, EV_REL, REL_Y);
+    input_set_capability(mouse, EV_REL, REL_WHEEL);
+    input_set_abs_params(absolute, ABS_X, 0, INPUT_VMMOUSE_AXIS_MAX, 0, 0);
+    input_set_abs_params(absolute, ABS_Y, 0, INPUT_VMMOUSE_AXIS_MAX, 0, 0);
     for (uint32_t i = 0; i < STORAGE_EVDEV_COUNT; ++i) {
-        evdev_present[i] = i != storage_evdev_index(STORAGE_DEV_KIND_TOUCHPAD);
+        evdev_present[i] = i < STORAGE_EVDEV_FIXED && i != storage_evdev_index(STORAGE_DEV_KIND_TOUCHPAD);
         evdev_grab_owner[i] = 0;
         evdev_grab_token[i] = 0;
     }
-    __builtin_memset(evdev_key_state, 0, sizeof(evdev_key_state));
     kernel_spin_unlock_irqrestore(&input_lock, flags);
-}
-
-static bool evdev_publish_relative_axes(int32_t dx, int32_t dy)
-{
-    if (dx) evdev_publish(STORAGE_DEV_KIND_MOUSE, EV_REL, REL_X, dx);
-    if (dy) evdev_publish(STORAGE_DEV_KIND_MOUSE, EV_REL, REL_Y, dy);
-    return dx || dy;
 }
 
 void input_push_mouse(int32_t x, int32_t y, int32_t dx, int32_t dy, uint8_t buttons)
@@ -629,10 +950,11 @@ void input_push_mouse(int32_t x, int32_t y, int32_t dx, int32_t dy, uint8_t butt
     kernel_spin_lock_irqsave(&input_lock, &flags);
     push_event(&event);
     evdev_mouse_buttons = buttons;
-    bool published = evdev_publish_relative_axes(dx, dy);
-    published |= evdev_publish_mouse_buttons(STORAGE_DEV_KIND_MOUSE,
-                                            buttons | vmmouse_relative_buttons, false);
-    if (published) evdev_publish(STORAGE_DEV_KIND_MOUSE, EV_SYN, SYN_REPORT, 0);
+    struct input_dev *dev = input_devices[storage_evdev_index(STORAGE_DEV_KIND_MOUSE)];
+    input_event_locked(dev, EV_REL, REL_X, dx);
+    input_event_locked(dev, EV_REL, REL_Y, dy);
+    bool published = input_mouse_sync_locked(STORAGE_DEV_KIND_MOUSE,
+                                             buttons | vmmouse_relative_buttons, false);
     kernel_spin_unlock_irqrestore(&input_lock, flags);
     if (published) kernel_poll_readiness_notify();
 }
@@ -640,7 +962,6 @@ void input_push_mouse(int32_t x, int32_t y, int32_t dx, int32_t dy, uint8_t butt
 void input_push_mouse_wheel(int32_t x, int32_t y, int32_t wheel, uint8_t buttons)
 {
     uint64_t flags;
-    uint8_t published = 0;
     struct input_raw_event event = {
         .type = INPUT_EVENT_MOUSE_WHEEL,
         .x = x,
@@ -651,17 +972,10 @@ void input_push_mouse_wheel(int32_t x, int32_t y, int32_t wheel, uint8_t buttons
     kernel_spin_lock_irqsave(&input_lock, &flags);
     push_event(&event);
     evdev_mouse_buttons = buttons;
-    if (wheel != 0) {
-        evdev_publish(STORAGE_DEV_KIND_MOUSE, EV_REL, REL_WHEEL, wheel);
-        published = 1;
-    }
-    if (evdev_publish_mouse_buttons(STORAGE_DEV_KIND_MOUSE,
-                                    buttons | vmmouse_relative_buttons, false)) {
-        published = 1;
-    }
-    if (published) {
-        evdev_publish(STORAGE_DEV_KIND_MOUSE, EV_SYN, SYN_REPORT, 0);
-    }
+    struct input_dev *dev = input_devices[storage_evdev_index(STORAGE_DEV_KIND_MOUSE)];
+    input_event_locked(dev, EV_REL, REL_WHEEL, wheel);
+    bool published = input_mouse_sync_locked(STORAGE_DEV_KIND_MOUSE,
+                                             buttons | vmmouse_relative_buttons, false);
     kernel_spin_unlock_irqrestore(&input_lock, flags);
     if (published) kernel_poll_readiness_notify();
 }
@@ -676,28 +990,37 @@ static void vmmouse_update_buttons(uint8_t buttons, bool absolute)
     else vmmouse_relative_buttons |= pressed;
 }
 
-static bool vmmouse_publish_absolute(uint16_t x, uint16_t y)
+static bool vmmouse_sync_locked(void)
 {
-    bool changed_x = !vmmouse_position_valid || x != vmmouse_x;
-    bool changed_y = !vmmouse_position_valid || y != vmmouse_y;
-    if (changed_x) evdev_publish(STORAGE_DEV_KIND_MOUSE_ABSOLUTE, EV_ABS, ABS_X, x);
-    if (changed_y) evdev_publish(STORAGE_DEV_KIND_MOUSE_ABSOLUTE, EV_ABS, ABS_Y, y);
-    vmmouse_x = x;
-    vmmouse_y = y;
-    vmmouse_position_valid = true;
-    return changed_x || changed_y;
+    bool changed = input_mouse_sync_locked(STORAGE_DEV_KIND_MOUSE_ABSOLUTE,
+                                           vmmouse_absolute_buttons, false);
+    return input_mouse_sync_locked(STORAGE_DEV_KIND_MOUSE,
+                                   evdev_mouse_buttons | vmmouse_relative_buttons, false) || changed;
 }
 
 void input_push_vmmouse(const struct input_vmmouse_packet *packet)
 {
     uint64_t flags;
-    bool absolute_changed = false, relative_changed = false;
     kernel_spin_lock_irqsave(&input_lock, &flags);
+    struct input_dev *rel = input_devices[storage_evdev_index(STORAGE_DEV_KIND_MOUSE)];
     push_event(&packet->motion);
     if (packet->absolute) {
-        absolute_changed = vmmouse_publish_absolute(packet->absolute_x, packet->absolute_y);
+        struct input_dev *abs = input_devices[storage_evdev_index(STORAGE_DEV_KIND_MOUSE_ABSOLUTE)];
+        /* After a mode change the first sample re-establishes both coordinates,
+         * even if one axis happens to match the old value. */
+        vmmouse_x = packet->absolute_x;
+        vmmouse_y = packet->absolute_y;
+        if (!vmmouse_position_valid) {
+            input_stage_locked(abs, EV_ABS, ABS_X, vmmouse_x);
+            input_stage_locked(abs, EV_ABS, ABS_Y, vmmouse_y);
+        } else {
+            input_event_locked(abs, EV_ABS, ABS_X, vmmouse_x);
+            input_event_locked(abs, EV_ABS, ABS_Y, vmmouse_y);
+        }
+        vmmouse_position_valid = true;
     } else {
-        relative_changed = evdev_publish_relative_axes(packet->motion.dx, packet->motion.dy);
+        input_event_locked(rel, EV_REL, REL_X, packet->motion.dx);
+        input_event_locked(rel, EV_REL, REL_Y, packet->motion.dy);
         vmmouse_position_valid = false;
     }
     if (packet->wheel) {
@@ -706,19 +1029,12 @@ void input_push_vmmouse(const struct input_vmmouse_packet *packet)
         wheel.dx = 0;
         wheel.dy = packet->wheel;
         push_event(&wheel);
-        evdev_publish(STORAGE_DEV_KIND_MOUSE, EV_REL, REL_WHEEL, packet->wheel);
-        relative_changed = true;
+        input_event_locked(rel, EV_REL, REL_WHEEL, packet->wheel);
     }
     vmmouse_update_buttons(packet->motion.buttons, packet->absolute);
-    absolute_changed |= evdev_publish_mouse_buttons(STORAGE_DEV_KIND_MOUSE_ABSOLUTE,
-                                                   vmmouse_absolute_buttons, false);
-    relative_changed |= evdev_publish_mouse_buttons(STORAGE_DEV_KIND_MOUSE,
-                                                   evdev_mouse_buttons | vmmouse_relative_buttons,
-                                                   false);
-    if (absolute_changed) evdev_publish(STORAGE_DEV_KIND_MOUSE_ABSOLUTE, EV_SYN, SYN_REPORT, 0);
-    if (relative_changed) evdev_publish(STORAGE_DEV_KIND_MOUSE, EV_SYN, SYN_REPORT, 0);
+    bool published = vmmouse_sync_locked();
     kernel_spin_unlock_irqrestore(&input_lock, flags);
-    if (absolute_changed || relative_changed) kernel_poll_readiness_notify();
+    if (published) kernel_poll_readiness_notify();
 }
 EXPORT_SYMBOL(input_push_vmmouse);
 
@@ -728,13 +1044,9 @@ void input_release_vmmouse(void)
     kernel_spin_lock_irqsave(&input_lock, &flags);
     vmmouse_relative_buttons = vmmouse_absolute_buttons = 0;
     vmmouse_position_valid = false;
-    bool absolute_changed = evdev_publish_mouse_buttons(STORAGE_DEV_KIND_MOUSE_ABSOLUTE, 0, false);
-    bool relative_changed = evdev_publish_mouse_buttons(STORAGE_DEV_KIND_MOUSE,
-                                                        evdev_mouse_buttons, false);
-    if (absolute_changed) evdev_publish(STORAGE_DEV_KIND_MOUSE_ABSOLUTE, EV_SYN, SYN_REPORT, 0);
-    if (relative_changed) evdev_publish(STORAGE_DEV_KIND_MOUSE, EV_SYN, SYN_REPORT, 0);
+    bool published = vmmouse_sync_locked();
     kernel_spin_unlock_irqrestore(&input_lock, flags);
-    if (absolute_changed || relative_changed) kernel_poll_readiness_notify();
+    if (published) kernel_poll_readiness_notify();
 }
 EXPORT_SYMBOL(input_release_vmmouse);
 
@@ -752,18 +1064,21 @@ void input_push_key(uint8_t keycode, uint8_t pressed)
     if (code == KEY_CAPSLOCK && pressed && !down) {
         __atomic_store_n(&caps_lock_active, !caps_lock_active, __ATOMIC_RELAXED);
     }
-    if (code == 69 && pressed && !down) /* Linux KEY_NUMLOCK */
+    if (code == KEY_NUMLOCK && pressed && !down)
         __atomic_store_n(&num_lock_active, !num_lock_active, __ATOMIC_RELAXED);
     event.modifiers = caps_lock_active ? 1U : 0U;
     push_event(&event);
     /* Repeat the absolute LED state before each key so readers opening late
      * or recovering from queue overflow cannot interpret keys with stale locks. */
-    evdev_publish(STORAGE_DEV_KIND_KEYBOARD, EV_LED, LED_CAPSL, caps_lock_active);
-    evdev_publish(STORAGE_DEV_KIND_KEYBOARD, EV_KEY, code,
-                  pressed ? (down ? 2 : 1) : 0);
-    evdev_publish(STORAGE_DEV_KIND_KEYBOARD, EV_SYN, SYN_REPORT, 0);
+    struct input_dev *dev = input_devices[storage_evdev_index(STORAGE_DEV_KIND_KEYBOARD)];
+    bool published = false;
+    if (code < KEY_CNT && input_bit(dev->keybit, code) && (pressed || down)) {
+        input_stage_locked(dev, EV_LED, LED_CAPSL, caps_lock_active);
+        input_event_locked(dev, EV_KEY, code, pressed ? (down ? 2 : 1) : 0);
+        published = input_flush_locked(dev);
+    }
     kernel_spin_unlock_irqrestore(&input_lock, flags);
-    kernel_poll_readiness_notify();
+    if (published) kernel_poll_readiness_notify();
 }
 
 int input_pop(struct input_raw_event *event)
@@ -1053,81 +1368,32 @@ uint32_t input_evdev_key_state(uint32_t device_kind, void *buffer, uint32_t leng
     if (!buffer || !length) return 0;
     uint32_t copy = length < INPUT_EVDEV_KEY_BYTES ? length : INPUT_EVDEV_KEY_BYTES;
     kernel_spin_lock_irqsave(&input_lock, &flags);
-    if (index < STORAGE_EVDEV_COUNT)
-        __builtin_memcpy(buffer, evdev_key_state[index], copy);
+    if (index < STORAGE_EVDEV_COUNT && evdev_present[index])
+        __builtin_memcpy(buffer, input_devices[index]->key, copy);
     else
         __builtin_memset(buffer, 0, copy);
     kernel_spin_unlock_irqrestore(&input_lock, flags);
     return copy;
 }
 
-static void input_evdev_set_cap(uint8_t *bits, uint32_t capacity, uint32_t bit)
+/** @brief Export the same capability words used for event admission and sysfs. */
+void input_evdev_capabilities(uint32_t kind, uint32_t type, void *buffer, uint32_t length)
 {
-    if (bits && bit / 8U < capacity) {
-        bits[bit / 8U] |= (uint8_t)(1U << (bit % 8U));
-    }
-}
-
-/** @brief Return the event types and axes supported by the normalized stream. */
-void input_evdev_capabilities(uint32_t device_kind, uint32_t event_type,
-                              void *buffer, uint32_t length)
-{
-    uint8_t bits[INPUT_EVDEV_KEY_BYTES] = {0};
-    uint32_t copy = length < sizeof(bits) ? length : sizeof(bits);
+    const struct input_dev *dev = input_evdev_identity(kind);
     if (!buffer || !length) return;
-    if (event_type == 0) {
-        input_evdev_set_cap(bits, sizeof(bits), EV_SYN);
-        input_evdev_set_cap(bits, sizeof(bits), EV_KEY);
-        if (device_kind == STORAGE_DEV_KIND_KEYBOARD) {
-            input_evdev_set_cap(bits, sizeof(bits), EV_LED);
-        }
-        if (device_kind == STORAGE_DEV_KIND_MOUSE)
-            input_evdev_set_cap(bits, sizeof(bits), EV_REL);
-        if (device_kind == STORAGE_DEV_KIND_MOUSE_ABSOLUTE ||
-            device_kind == STORAGE_DEV_KIND_TOUCHPAD)
-            input_evdev_set_cap(bits, sizeof(bits), EV_ABS);
-    } else if (event_type == EV_KEY) {
-        if (device_kind == STORAGE_DEV_KIND_KEYBOARD) {
-            for (uint32_t key = KEY_ESC; key <= KEY_COMPOSE; ++key) {
-                input_evdev_set_cap(bits, sizeof(bits), key);
-            }
-        } else if (device_kind == STORAGE_DEV_KIND_TOUCHPAD) {
-            if (input_evdev_present(device_kind)) {
-                input_evdev_set_cap(bits, sizeof(bits), BTN_TOUCH);
-                for (uint32_t i = 0; i < touchpad.slots && i < sizeof(finger_keys) / sizeof(finger_keys[0]); ++i)
-                    input_evdev_set_cap(bits, sizeof(bits), finger_keys[i]);
-                for (uint32_t i = 0; i < 3; ++i)
-                    if (touchpad.buttons & (1u << i)) input_evdev_set_cap(bits, sizeof(bits), BTN_LEFT + i);
-            }
-        } else {
-            input_evdev_set_cap(bits, sizeof(bits), BTN_LEFT);
-            input_evdev_set_cap(bits, sizeof(bits), BTN_RIGHT);
-            input_evdev_set_cap(bits, sizeof(bits), BTN_MIDDLE);
-        }
-    } else if (event_type == EV_LED && device_kind == STORAGE_DEV_KIND_KEYBOARD) {
-        input_evdev_set_cap(bits, sizeof(bits), LED_CAPSL);
-    } else if (event_type == EV_REL &&
-               device_kind == STORAGE_DEV_KIND_MOUSE) {
-        input_evdev_set_cap(bits, sizeof(bits), REL_X);
-        input_evdev_set_cap(bits, sizeof(bits), REL_Y);
-        input_evdev_set_cap(bits, sizeof(bits), REL_WHEEL);
-    } else if (event_type == EV_ABS && device_kind == STORAGE_DEV_KIND_MOUSE_ABSOLUTE) {
-        input_evdev_set_cap(bits, sizeof(bits), ABS_X);
-        input_evdev_set_cap(bits, sizeof(bits), ABS_Y);
-    } else if (event_type == EV_ABS && device_kind == STORAGE_DEV_KIND_TOUCHPAD) {
-        const uint16_t axes[] = {ABS_X, ABS_Y, ABS_MT_SLOT, ABS_MT_TRACKING_ID,
-                                 ABS_MT_POSITION_X, ABS_MT_POSITION_Y};
-        for (uint32_t i = 0; i < sizeof(axes) / sizeof(axes[0]); ++i)
-            input_evdev_set_cap(bits, sizeof(bits), axes[i]);
-        if (input_evdev_present(device_kind) && touchpad.confidence)
-            input_evdev_set_cap(bits, sizeof(bits), ABS_MT_TOOL_TYPE);
+    __builtin_memset(buffer, 0, length);
+    if (!dev) return;
+    const unsigned long *bits;
+    size_t bytes;
+    switch (type) {
+    case 0: bits = dev->evbit; bytes = sizeof(dev->evbit); break;
+    case EV_KEY: bits = dev->keybit; bytes = sizeof(dev->keybit); break;
+    case EV_REL: bits = dev->relbit; bytes = sizeof(dev->relbit); break;
+    case EV_ABS: bits = dev->absbit; bytes = sizeof(dev->absbit); break;
+    case EV_LED: bits = dev->ledbit; bytes = sizeof(dev->ledbit); break;
+    default: return;
     }
-    for (uint32_t i = 0; i < copy; ++i) {
-        ((uint8_t *)buffer)[i] = bits[i];
-    }
-    for (uint32_t i = copy; i < length; ++i) {
-        ((uint8_t *)buffer)[i] = 0;
-    }
+    __builtin_memcpy(buffer, bits, bytes < length ? bytes : length);
 }
 
 int input_evdev_absinfo(uint32_t axis, struct input_absinfo *info)
@@ -1135,73 +1401,51 @@ int input_evdev_absinfo(uint32_t axis, struct input_absinfo *info)
     uint64_t flags;
     if (!info || axis > ABS_MAX) return -22;
     kernel_spin_lock_irqsave(&input_lock, &flags);
-    *info = (struct input_absinfo){0};
-    if (axis == ABS_X || axis == ABS_Y) {
-        info->value = axis == ABS_X ? vmmouse_x : vmmouse_y;
-        info->maximum = INPUT_VMMOUSE_AXIS_MAX;
-    }
+    *info = input_axes[storage_evdev_index(STORAGE_DEV_KIND_MOUSE_ABSOLUTE)][axis];
     kernel_spin_unlock_irqrestore(&input_lock, flags);
     return 0;
-}
-
-static bool touchpad_mt_value(const struct touchpad_slot *slot, uint32_t axis, int32_t *value)
-{
-    switch (axis) {
-    case ABS_MT_TRACKING_ID: *value = slot->tracking; return true;
-    case ABS_MT_POSITION_X: *value = slot->x; return true;
-    case ABS_MT_POSITION_Y: *value = slot->y; return true;
-    case ABS_MT_TOOL_TYPE: *value = slot->tool; return touchpad.confidence;
-    default: return false;
-    }
 }
 
 /** @copydoc input_evdev_device_absinfo */
 int input_evdev_device_absinfo(uint32_t kind, uint32_t axis, struct input_absinfo *info)
 {
-    if (kind == STORAGE_DEV_KIND_MOUSE_ABSOLUTE) return input_evdev_absinfo(axis, info);
-    if (kind != STORAGE_DEV_KIND_TOUCHPAD || !info || !input_evdev_present(kind))
-        return -EINVAL;
-
+    if (!info || axis >= ABS_CNT) return -EINVAL;
     uint64_t flags;
     kernel_spin_lock_irqsave(&input_lock, &flags);
-    *info = (struct input_absinfo){0};
-    switch (axis) {
-    case ABS_X: case ABS_MT_POSITION_X: *info = touchpad.x; break;
-    case ABS_Y: case ABS_MT_POSITION_Y: *info = touchpad.y; break;
-    case ABS_MT_SLOT: info->maximum = touchpad.slots - 1; break;
-    case ABS_MT_TRACKING_ID: info->maximum = UINT16_MAX; break;
-    case ABS_MT_TOOL_TYPE: info->maximum = MT_TOOL_PALM; break;
-    }
-    bool valid = true;
-    if (axis == ABS_X) info->value = touchpad_x;
-    else if (axis == ABS_Y) info->value = touchpad_y;
-    else if (axis == ABS_MT_SLOT) info->value = touchpad_selected;
-    else valid = touchpad_mt_value(&touchpad_slots[touchpad_selected], axis, &info->value);
+    const struct input_dev *dev = input_evdev_identity(kind);
+    int rc = !dev ? -ENODEV : !input_bit(dev->evbit, EV_ABS) ? -EINVAL : 0;
+    if (!rc) *info = dev->absinfo[axis];
     kernel_spin_unlock_irqrestore(&input_lock, flags);
-    return valid ? 0 : -EINVAL;
+    return rc;
 }
 
 /** @copydoc input_evdev_properties */
 uint32_t input_evdev_properties(uint32_t kind)
 {
-    if (kind != STORAGE_DEV_KIND_TOUCHPAD || !input_evdev_present(kind)) return 0;
-    return (1u << INPUT_PROP_POINTER) | (touchpad.buttonpad ? 1u << INPUT_PROP_BUTTONPAD : 0);
+    const struct input_dev *dev = input_evdev_identity(kind);
+    return dev ? (uint32_t)dev->propbit[0] : 0;
 }
 
 /** @copydoc input_evdev_mt_slots */
 int input_evdev_mt_slots(uint32_t kind, uint32_t axis, int32_t *values, uint32_t count)
 {
-    if (kind != STORAGE_DEV_KIND_TOUCHPAD || !input_evdev_present(kind)) return -EINVAL;
+    if (!input_is_mt_value(axis)) return -EINVAL;
     uint64_t flags;
     kernel_spin_lock_irqsave(&input_lock, &flags);
-    int32_t ignored;
-    bool valid = touchpad_mt_value(touchpad_slots, axis, &ignored);
-    if (count > touchpad.slots) count = touchpad.slots;
-    if (valid)
-        for (uint32_t i = 0; i < count; ++i)
-            touchpad_mt_value(&touchpad_slots[i], axis, &values[i]);
+    const struct input_dev *dev = input_evdev_identity(kind);
+    if (!dev || !dev->mt) {
+        kernel_spin_unlock_irqrestore(&input_lock, flags);
+        return -EINVAL;
+    }
+    if (count > (unsigned)dev->mt->num_slots) count = dev->mt->num_slots;
+    if (values) {
+        for (unsigned i = 0; i < count; ++i) {
+            int32_t value = input_mt_get_value(&dev->mt->slots[i], axis);
+            __builtin_memcpy((unsigned char *)values + i * sizeof(value), &value, sizeof(value));
+        }
+    }
     kernel_spin_unlock_irqrestore(&input_lock, flags);
-    return valid ? (int)count : -EINVAL;
+    return (int)count;
 }
 
 int input_evdev_present(uint32_t device_kind)

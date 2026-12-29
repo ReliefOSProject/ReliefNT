@@ -238,7 +238,7 @@ int module_symbols_prepare(const struct module_elf *view,struct module_runtime *
  * @param symbol Unused export-layout type input; may be NULL.
  * This anchor performs no runtime operation and acquires no lock/reference.
  */
-void module_layout(struct module *owner,const struct module_parameter *parameter,
+void module_layout(struct module *owner,const struct kernel_param *parameter,
                     const struct module_export_symbol *symbol);
 /** @brief Define the native module ABI's exported type-CRC anchor.
  * @param owner Unused module descriptor; may be NULL.
@@ -246,7 +246,7 @@ void module_layout(struct module *owner,const struct module_parameter *parameter
  * @param symbol Unused symbol descriptor; may be NULL.
  * No ownership, locking, allocation or callback effects.
  */
-void module_layout(struct module *owner,const struct module_parameter *parameter,
+void module_layout(struct module *owner,const struct kernel_param *parameter,
                     const struct module_export_symbol *symbol)
 {
     (void)owner; (void)parameter; (void)symbol;

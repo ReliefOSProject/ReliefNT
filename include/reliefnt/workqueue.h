@@ -7,8 +7,9 @@ struct kthread;
 struct kernel_work;
 typedef void (*kernel_work_fn)(struct kernel_work *, void *);
 
-/* Core-private state after initialization. Static work/context must live until
- * cancellation completes; module work is core-allocated and ledger-owned. */
+/* Core-private state after initialization. Embedded work must live through
+ * synchronous cancellation. kernel_work_create() also registers module-owned
+ * allocations on the resource ledger for automatic teardown. */
 struct kernel_work {
     struct kernel_work *next;
     kernel_work_fn function;

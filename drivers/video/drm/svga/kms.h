@@ -3,12 +3,12 @@
 #define RELIEFNT_SVGA_KMS_H
 
 #include "internal.h"
+extern const struct drm_crtc_funcs svga_crtc_funcs;
 #include <drm/drm_mode.h>
 #include <drm/vmwgfx_drm.h>
 #include <reliefnt/framebuffer.h>
 
-struct svga_blob;
-struct svga_vblank_event;
+
 struct svga_region;
 struct svga_surface;
 
@@ -21,21 +21,14 @@ struct svga_surface;
 #define SVGA_SUGGESTED_X_ID 2u
 #define SVGA_SUGGESTED_Y_ID 3u
 #define SVGA_HOTPLUG_MODE_ID 4u
-#define SVGA_FB_ID_BASE 0x10000u
-#define SVGA_BLOB_ID_BASE 0x80000000u
 #define SVGA_MAX_FBS 128u
-#define SVGA_MAX_EVENTS 32u
 #define SVGA_MAX_OUTPUTS 8u
-#define SVGA_XRGB8888 0x34325258u
-#define SVGA_ARGB8888 0x34325241u
 
 struct svga_fb {
-    struct svga_fb *next;
-    struct drm_bo *bo;
+    struct drm_framebuffer base;
     struct svga_surface *surface;
     struct svga_region *gmr, *mob;
     uint8_t *pixels;
-    uint32_t id, handle, width, height, pitch, offset, format;
 };
 
 struct svga_blit {
@@ -50,25 +43,11 @@ struct svga_cursor_plane {
     bool routed, refresh;
 };
 
-/* Each open-file description owns its framebuffer list and completion queue.
- * Each framebuffer owns one BO ref, independent of the originating handle. */
-struct svga_file {
-    struct svga_fb *fbs;
-    uint32_t fb_count;
-    union {
-        struct drm_event base;
-        struct drm_event_vblank vblank;
-        struct drm_event_crtc_sequence sequence;
-        struct drm_vmw_event_fence fence;
-    } events[SVGA_MAX_EVENTS];
-    unsigned head, count, reserved;
-};
-
 struct svga_scanout {
     struct drm_mode_modeinfo mode;
     struct svga_fb *fb;
     struct drm_file *owner;
-    struct svga_blob *mode_blob, *damage_blob;
+    struct drm_property_blob *mode_blob, *damage_blob;
     struct svga_cursor_plane cursor;
     uint32_t x, y, root_x, root_y;
     uint32_t src_w, src_h, dst_w, dst_h;
@@ -80,14 +59,6 @@ static inline bool svga_scanout_visible(const struct svga_scanout *scanout)
 {
     return scanout->active && scanout->fb;
 }
-
-enum svga_atomic_prop {
-    SVGA_PROP_ACTIVE = 0x10, SVGA_PROP_MODE_ID, SVGA_PROP_CONNECTOR_CRTC,
-    SVGA_PROP_PLANE_CRTC, SVGA_PROP_FB_ID, SVGA_PROP_SRC_X, SVGA_PROP_SRC_Y,
-    SVGA_PROP_SRC_W, SVGA_PROP_SRC_H, SVGA_PROP_CRTC_X, SVGA_PROP_CRTC_Y,
-    SVGA_PROP_CRTC_W, SVGA_PROP_CRTC_H, SVGA_PROP_DAMAGE_CLIPS,
-    SVGA_PROP_HOTSPOT_X, SVGA_PROP_HOTSPOT_Y, SVGA_PROP_END,
-};
 
 /* DRM execution ownership serializes KMS, including region and surface lifetime. */
 extern struct svga_scanout svga_scanouts[SVGA_MAX_OUTPUTS];
@@ -108,34 +79,31 @@ void svga_atomic_drain(void);
 void svga_atomic_cancel(struct drm_file *file);
 int svga_queue_commit(struct drm_file *file, const struct svga_scanout *state,
                       unsigned scanouts, unsigned cursors,
-                      struct svga_vblank_event *const *events);
+                      struct drm_pending_vblank_event *const *events);
 int svga_vblank_init(void);
 void svga_vblank_fini(void);
 void svga_vblank_set(unsigned unit, const struct svga_scanout *scanout);
 void svga_vblank_release(struct drm_file *file);
 int svga_vblank_reserve(struct drm_file *file, unsigned unit, uint32_t type,
-                        uint64_t user_data, struct svga_vblank_event **out);
-void svga_vblank_arm_flip(struct svga_vblank_event *event, bool immediate);
-void svga_vblank_cancel(struct svga_vblank_event *event);
+                        uint64_t user_data, struct drm_pending_vblank_event **out);
+void svga_vblank_arm_flip(struct drm_pending_vblank_event *event, bool immediate);
+void svga_vblank_cancel(struct drm_pending_vblank_event *event);
 int svga_vblank_ioctl(struct task *task, struct drm_file *file, uint32_t command, void *data);
 
-/* Blobs are immutable. The creating file, queued commits, and published
- * scanout states hold independent references. */
-int svga_blob_alloc(struct drm_file *owner, uint32_t length, struct svga_blob **out);
-void svga_blob_get(struct svga_blob *blob);
-void svga_blob_put(struct svga_blob *blob);
-void svga_blobs_release(struct drm_file *file);
-uint32_t svga_blob_id(const struct svga_blob *blob);
-void *svga_blob_data(struct svga_blob *blob);
-struct svga_blob *svga_blob_lookup(uint32_t id, uint32_t length);
-struct svga_blob *svga_damage_lookup(uint32_t id);
-const struct drm_mode_rect *svga_damage_rects(const struct svga_blob *blob, unsigned *count);
-int svga_blob_destroy(struct drm_file *file, uint32_t id);
-int svga_property_blob_ioctl(struct task *task, struct drm_file *file, uint32_t command, void *data);
-int svga_atomic_property(struct task *task, struct drm_mode_get_property *arg);
-unsigned svga_atomic_properties(uint32_t type, unsigned unit, bool cursor,
-                                uint32_t *ids, uint64_t *values);
-int svga_atomic_ioctl(struct task *task, struct drm_file *file, const struct drm_mode_atomic *arg);
+/* Both queued and published scanouts retain all four dynamic objects. */
+void svga_scanout_get(const struct svga_scanout *state);
+void svga_scanout_put(const struct svga_scanout *state);
+int svga_properties_init(struct drm_device *dev);
+void svga_properties_readout(struct drm_kms_output *out);
+int svga_modeset_init(struct drm_device *dev);
+struct drm_framebuffer *svga_fb_create(struct drm_device *dev, struct drm_file *file,
+                                       const struct drm_mode_fb_cmd2 *cmd);
+int svga_remove_fb(struct drm_framebuffer *fb);
+struct drm_atomic_state *svga_atomic_state_alloc(struct drm_device *dev);
+void svga_atomic_state_free(struct drm_atomic_state *base);
+int svga_atomic_prepare(struct drm_device *dev, struct drm_atomic_state *base);
+int svga_atomic_check(struct drm_device *dev, struct drm_atomic_state *base);
+int svga_atomic_commit(struct drm_device *dev, struct drm_atomic_state *base, bool nonblock);
 
 void svga_kms_init(void);
 bool svga_output_connected(unsigned unit);
@@ -150,8 +118,6 @@ int svga_update_layout(struct task *task, struct drm_file *file,
                        const struct drm_vmw_update_layout_arg *arg);
 uint32_t svga_cursor_limit(void);
 bool svga_cursor_plane_available(const struct drm_file *file);
-int svga_cursor_set_property(struct drm_file *file, unsigned unit, struct svga_cursor_plane *cursor,
-                             uint32_t property, uint64_t value);
 int svga_cursor_plane_check(unsigned unit, const struct svga_scanout *state);
 int svga_cursor_commit(const struct svga_scanout *state, unsigned changed);
 int svga_cursor_legacy(struct drm_file *file, const struct drm_mode_cursor2 *arg);
@@ -192,11 +158,5 @@ int svga_screen_readback(unsigned unit, struct svga_fb *fb, const struct svga_bl
 int svga_kms_present_ioctl(struct task *task, struct drm_file *file, const struct drm_vmw_present_arg *arg);
 int svga_kms_readback_ioctl(struct task *task, struct drm_file *file, const struct drm_vmw_present_readback_arg *arg);
 bool svga_mode_fits(uint32_t width, uint32_t height);
-int svga_kms_query(struct task *task, struct drm_file *file, uint32_t command, void *data);
-int svga_events_read(struct task *task, struct drm_file *file, uint64_t address, uint32_t length);
-bool svga_events_pending(const struct drm_file *file);
-int svga_event_reserve(struct drm_file *file);
-void svga_event_cancel(struct drm_file *file);
-void svga_event_publish(struct drm_file *file, const struct drm_event *event);
 
 #endif

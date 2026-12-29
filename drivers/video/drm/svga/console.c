@@ -19,8 +19,8 @@ static struct svga_scanout console_mode(void)
 {
     return (struct svga_scanout){
         .mode = {
-            .hdisplay = console_scanout.fb.width,
-            .vdisplay = console_scanout.fb.height,
+            .hdisplay = console_scanout.fb.base.width,
+            .vdisplay = console_scanout.fb.base.height,
         },
         .fb = &console_scanout.fb,
     };
@@ -35,7 +35,7 @@ static void copy_console_pixels(const struct framebuffer *source,
         source->blue_mask_size == 8 && source->blue_field_position == 0;
     struct svga_fb *fb = &console_scanout.fb;
     for (uint32_t y = rect.y1; y < rect.y2; ++y) {
-        uint32_t *dst = (uint32_t *)(fb->pixels + (size_t)y * fb->pitch) + rect.x1;
+        uint32_t *dst = (uint32_t *)(fb->pixels + (size_t)y * fb->base.pitches[0]) + rect.x1;
         if (native) {
             const uint8_t *src = (const uint8_t *)source->pixels +
                 (size_t)y * source->pitch + rect.x1 * 4;
@@ -56,15 +56,15 @@ void svga_console_update(void)
     const struct framebuffer *source = framebuffer_get();
     struct svga_fb *fb = &console_scanout.fb;
     if (!source->available || !source->pixels ||
-        source->width != fb->width || source->height != fb->height)
+        source->width != fb->base.width || source->height != fb->base.height)
         return;
 
     struct framebuffer_damage damage;
     if (framebuffer_take_damage(&console_scanout.generation, &damage)) {
-        if (damage.x2 > fb->width)
-            damage.x2 = fb->width;
-        if (damage.y2 > fb->height)
-            damage.y2 = fb->height;
+        if (damage.x2 > fb->base.width)
+            damage.x2 = fb->base.width;
+        if (damage.y2 > fb->base.height)
+            damage.y2 = fb->base.height;
         if (damage.x1 < damage.x2 && damage.y1 < damage.y2)
             framebuffer_damage_union(&console_scanout.pending, damage);
     }
@@ -88,18 +88,18 @@ int svga_console_show(void)
     if (!source->available || !source->pixels ||
         !svga_mode_fits(source->width, source->height))
         return -ENODEV;
-    if (fb->bo && (source->width != fb->width || source->height != fb->height))
+    if (fb->base.obj[0] && (source->width != fb->base.width || source->height != fb->base.height))
         svga_console_fini();
-    if (!fb->bo) {
-        struct drm_bo *bo;
+    if (!fb->base.obj[0]) {
+        struct drm_gem_object *bo;
         uint32_t stride = source->width * 4;
-        int ret = drm_bo_alloc((uint64_t)stride * source->height, &bo);
+        int ret = drm_bo_alloc(svga_drm_device(), (uint64_t)stride * source->height, &bo);
         if (ret)
             return ret;
         *fb = (struct svga_fb){
-            .bo = bo, .pixels = mm_phys_to_virt(drm_bo_page_physical(bo, 0)),
-            .width = source->width, .height = source->height,
-            .pitch = stride, .format = SVGA_XRGB8888,
+            .pixels = mm_phys_to_virt(drm_bo_page_physical(bo, 0)),
+            .base = {.obj = {bo}, .width = source->width, .height = source->height,
+                     .pitches = {stride}, .format = drm_format_info(DRM_FORMAT_XRGB8888)},
         };
     }
     struct svga_scanout mode = console_mode();
@@ -107,7 +107,7 @@ int svga_console_show(void)
     if (ret)
         return ret;
     console_scanout.shown = true;
-    console_scanout.pending = (struct framebuffer_damage){0, 0, fb->width, fb->height};
+    console_scanout.pending = (struct framebuffer_damage){0, 0, fb->base.width, fb->base.height};
     svga_console_update();
     return 0;
 }
@@ -125,6 +125,6 @@ void svga_console_fini(void)
     svga_console_hide();
     svga_region_release(console_scanout.fb.mob);
     svga_region_release(console_scanout.fb.gmr);
-    drm_bo_put(console_scanout.fb.bo);
+    drm_gem_object_put(console_scanout.fb.base.obj[0]);
     console_scanout = (__typeof__(console_scanout)){0};
 }

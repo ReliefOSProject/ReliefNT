@@ -248,7 +248,7 @@ static void sched_wait_usage(struct linux_rusage *out, const struct task *task)
  * A consuming reap also releases the zombie's user and UTS namespace references.
  */
 static int64_t sched_wait_child(uint32_t waiter_pid, int32_t wanted_pid,
-                                const struct task_identity *identity,
+                                const struct pid *identity,
                                 uint32_t options, int *status, struct linux_siginfo *info,
                                 struct linux_rusage *usage)
 {
@@ -424,7 +424,7 @@ static int64_t sched_wait_child(uint32_t waiter_pid, int32_t wanted_pid,
             task_copy_cwd(reap_task, "/");
             for (size_t j = 0; j < SCHED_TASK_FILE_MAX; ++j) {
                 sched_task_fds(reap_task)->files[j].used = 0;
-                sched_task_fds(reap_task)->files[j].offset = 0;
+                sched_task_fds(reap_task)->files[j].filp.f_pos = 0;
                 sched_task_fds(reap_task)->files[j].aux = 0;
             }
             /* A zombie owns its PID until wait consumes it, not until this
@@ -464,7 +464,7 @@ int64_t sched_wait_reap(uint32_t waiter_pid, int32_t wanted_pid,
 }
 
 /** @copydoc sched_wait_identity */
-int64_t sched_wait_identity(uint32_t waiter_pid, const struct task_identity *identity,
+int64_t sched_wait_identity(uint32_t waiter_pid, const struct pid *identity,
                             uint32_t options, struct linux_siginfo *info,
                             struct linux_rusage *usage)
 {

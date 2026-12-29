@@ -57,7 +57,7 @@ static int device_read_kmsg(struct task *task, struct task_file *file, char *buf
 static int device_read_evdev(struct task *task, struct task_file *file,
                              void *buffer, uint32_t length)
 {
-    if (file->input_revoked) return -RELIEFOS_ENODEV;
+    if (task_evdev_disconnected(file)) return -RELIEFOS_ENODEV;
     task_evdev_bind_vt(task, file);
     uint32_t kind = file->node.first_cluster;
     if (file->flags & RELIEFOS_O_NONBLOCK) {
@@ -98,7 +98,7 @@ int task_device_read(struct task *task, struct task_file *file,
     if (task_block_device(file, &disk_id, &partition_index)) {
         /* Linux DAC is checked when opening the device. A readable descriptor
          * remains readable after fork, privilege changes or SCM_RIGHTS. */
-        int ret = storage_disk_block_read(disk_id, partition_index, file->offset,
+        int ret = storage_disk_block_read(disk_id, partition_index, file->filp.f_pos,
                                           buffer, length, &got);
         return ret < 0 ? ret : (int)got;
     }
@@ -174,7 +174,7 @@ int task_device_write(struct task *task, struct task_file *file,
     if (!task || !file) return -RELIEFOS_EBADF;
     if (task_block_device(file, &disk_id, &partition_index)) {
         if (!file_can_write(file)) return -RELIEFOS_EBADF;
-        int ret = storage_disk_block_write(disk_id, partition_index, file->offset,
+        int ret = storage_disk_block_write(disk_id, partition_index, file->filp.f_pos,
                                            buffer, length, &wrote);
         return ret < 0 ? ret : (int)wrote;
     }
@@ -192,7 +192,7 @@ int task_device_write(struct task *task, struct task_file *file,
         return (int)pty_write_output(task->pty_id, (const char *)buffer, length);
     }
     if (task_device_is_evdev(file)) {
-        if (file->input_revoked) return -RELIEFOS_ENODEV;
+        if (task_evdev_disconnected(file)) return -RELIEFOS_ENODEV;
         return input_evdev_write(file->node.first_cluster, buffer, length);
     }
     if (task_device_is(file, STORAGE_DEV_KIND_CONSOLE)) {

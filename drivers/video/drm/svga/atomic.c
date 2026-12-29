@@ -1,33 +1,53 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "kms.h"
 #include "render.h"
+#include <drm/drm_atomic_helper.h>
 #include <reliefnt/console.h>
-#include <reliefnt/module.h>
-#include <reliefnt/workqueue.h>
+#include <linux/workqueue.h>
 
-#define SVGA_ATOMIC_MAX_OBJECTS (SVGA_MAX_OUTPUTS * 4)
-/* CRTC, connector, primary plane and cursor plane respectively. */
-#define SVGA_ATOMIC_MAX_PROPS (SVGA_MAX_OUTPUTS * (2 + 1 + 11 + 12))
+#include <reliefnt/heap.h>
 
-enum atomic_object { ATOMIC_CRTC, ATOMIC_CONNECTOR, ATOMIC_PRIMARY, ATOMIC_CURSOR };
+struct svga_atomic_state {
+    struct drm_atomic_state base;
+    struct svga_scanout state[SVGA_MAX_OUTPUTS];
+    unsigned int scanouts, cursors, events;
+};
 
-/* The device has one outstanding asynchronous modeset. Framebuffers remain
- * owned by the submitting OFD. Normal KMS operations drain it before changing
+struct drm_atomic_state *svga_atomic_state_alloc(struct drm_device *dev)
+{
+    struct svga_atomic_state *state = kernel_malloc(sizeof(*state));
+    if (!state)
+        return NULL;
+    if (drm_atomic_state_init(dev, &state->base)) {
+        kernel_free(state);
+        return NULL;
+    }
+    return &state->base;
+}
+
+void svga_atomic_state_free(struct drm_atomic_state *base)
+{
+    drm_atomic_state_default_release(base);
+    kernel_free((struct svga_atomic_state *)base);
+}
+
+/* The device has one outstanding asynchronous modeset. Its state retains all
+ * framebuffer and blob references. Normal KMS operations drain it before changing
  * their state; final close and VT handoff cancel it while the OFD is still live. */
 static struct {
     struct drm_file *file;
     struct svga_scanout state[SVGA_MAX_OUTPUTS];
-    struct svga_vblank_event *events[SVGA_MAX_OUTPUTS];
+    struct drm_pending_vblank_event *events[SVGA_MAX_OUTPUTS];
     unsigned scanouts, cursors;
 } queued;
-static struct kernel_work *commit_work;
+static struct work_struct commit_work;
+static bool commit_ready;
 
 static void release_commit(bool ran, bool failed)
 {
     for (unsigned i = 0; i < svga_num_outputs; ++i) {
         if ((queued.scanouts | queued.cursors) & (1u << i)) {
-            svga_blob_put(queued.state[i].mode_blob);
-            svga_blob_put(queued.state[i].damage_blob);
+            svga_scanout_put(&queued.state[i]);
         }
         if (ran)
             svga_vblank_arm_flip(queued.events[i], failed);
@@ -52,16 +72,17 @@ void svga_atomic_drain(void)
     release_commit(true, ret != 0);
 }
 
-static void execute_commit(struct kernel_work *work, void *context)
+static void execute_commit(struct work_struct *work)
 {
     (void)work;
-    (void)context;
     svga_atomic_drain();
 }
 
 int svga_atomic_init(void)
 {
-    return kernel_work_create(execute_commit, NULL, THIS_MODULE, &commit_work);
+    INIT_WORK(&commit_work, execute_commit);
+    commit_ready = true;
+    return 0;
 }
 
 void svga_atomic_cancel(struct drm_file *file)
@@ -74,24 +95,25 @@ void svga_atomic_cancel(struct drm_file *file)
 
 void svga_atomic_fini(void)
 {
-    svga_atomic_cancel(NULL);
-    if (commit_work) {
-        (void)kernel_work_destroy(commit_work);
-        commit_work = NULL;
+    if (commit_ready) {
+        commit_ready = false;
+        cancel_work_sync(&commit_work);
     }
+    svga_atomic_cancel(NULL);
 }
 
 int svga_queue_commit(struct drm_file *file, const struct svga_scanout *state,
                       unsigned scanouts, unsigned cursors,
-                      struct svga_vblank_event *const *events)
+                      struct drm_pending_vblank_event *const *events)
 {
     if (queued.file)
         return -EBUSY;
-    if (svga.fifo.fault || !commit_work)
+    if (svga.fifo.fault || !commit_ready)
         return -EIO;
     /* Work runs under the same execution owner as ioctl. A previous queued
      * work generation may still be ready after an inline drain. */
-    kernel_queue_work(commit_work);
+    if (!schedule_work(&commit_work) && !work_pending(&commit_work))
+        return -EIO;
     queued.file = file;
     queued.scanouts = scanouts;
     queued.cursors = cursors;
@@ -99,108 +121,8 @@ int svga_queue_commit(struct drm_file *file, const struct svga_scanout *state,
     __builtin_memcpy(queued.events, events, sizeof(queued.events));
     for (unsigned i = 0; i < svga_num_outputs; ++i)
         if ((scanouts | cursors) & (1u << i)) {
-            svga_blob_get(queued.state[i].mode_blob);
-            svga_blob_get(queued.state[i].damage_blob);
+            svga_scanout_get(&queued.state[i]);
         }
-    return 0;
-}
-
-static int set_property(struct drm_file *file, unsigned unit, enum atomic_object type,
-                        struct svga_scanout *state, uint32_t property, uint64_t value)
-{
-    if (type == ATOMIC_CURSOR)
-        return svga_cursor_set_property(file, unit, &state->cursor, property, value);
-    if (type == ATOMIC_CRTC) {
-        switch (property) {
-        case SVGA_PROP_ACTIVE:
-            if (value > 1)
-                return -EINVAL;
-            state->active = value;
-            return 0;
-        case SVGA_PROP_MODE_ID:
-            if (value > UINT32_MAX)
-                return -EINVAL;
-            state->mode_blob = value ? svga_blob_lookup(value, sizeof(state->mode)) : NULL;
-            if (value && !state->mode_blob)
-                return -EINVAL;
-            if (state->mode_blob) {
-                __builtin_memcpy(&state->mode, svga_blob_data(state->mode_blob), sizeof(state->mode));
-                state->mode.name[sizeof(state->mode.name) - 1] = 0;
-            } else {
-                state->mode = (struct drm_mode_modeinfo){0};
-            }
-            return 0;
-        default:
-            return -EINVAL;
-        }
-    }
-
-    uint32_t crtc_id = SVGA_CRTC_ID + unit;
-    if (type == ATOMIC_CONNECTOR) {
-        if (property != SVGA_PROP_CONNECTOR_CRTC || (value && value != crtc_id))
-            return -EINVAL;
-        state->connector_routed = value != 0;
-        return 0;
-    }
-    switch (property) {
-    case SVGA_PROP_PLANE_CRTC:
-        if (value && value != crtc_id)
-            return -EINVAL;
-        state->plane_routed = value != 0;
-        break;
-    case SVGA_PROP_FB_ID:
-        if (value > UINT32_MAX)
-            return -EINVAL;
-        state->fb = value ? svga_fb_lookup(file, value) : NULL;
-        if (value && !state->fb)
-            return -ENOENT;
-        break;
-    case SVGA_PROP_DAMAGE_CLIPS:
-        if (value > UINT32_MAX)
-            return -EINVAL;
-        state->damage_blob = value ? svga_damage_lookup(value) : NULL;
-        if (value && !state->damage_blob)
-            return -EINVAL;
-        break;
-    case SVGA_PROP_SRC_X:
-    case SVGA_PROP_SRC_Y:
-        if (value > UINT32_MAX || (value & 0xffff))
-            return -EINVAL;
-        if (property == SVGA_PROP_SRC_X)
-            state->x = value >> 16;
-        else
-            state->y = value >> 16;
-        break;
-    case SVGA_PROP_SRC_W:
-    case SVGA_PROP_SRC_H:
-        if (value > UINT32_MAX)
-            return -EINVAL;
-        if (property == SVGA_PROP_SRC_W)
-            state->src_w = value;
-        else
-            state->src_h = value;
-        break;
-    case SVGA_PROP_CRTC_X:
-    case SVGA_PROP_CRTC_Y:
-        if ((int64_t)value < INT32_MIN || (int64_t)value > INT32_MAX)
-            return -EINVAL;
-        if (property == SVGA_PROP_CRTC_X)
-            state->dst_x = value;
-        else
-            state->dst_y = value;
-        break;
-    case SVGA_PROP_CRTC_W:
-    case SVGA_PROP_CRTC_H:
-        if (value > INT32_MAX)
-            return -EINVAL;
-        if (property == SVGA_PROP_CRTC_W)
-            state->dst_w = value;
-        else
-            state->dst_h = value;
-        break;
-    default:
-        return -EINVAL;
-    }
     return 0;
 }
 
@@ -211,138 +133,145 @@ static bool needs_modeset(const struct svga_scanout *old, const struct svga_scan
         __builtin_memcmp(&old->mode, &state->mode, sizeof(old->mode));
 }
 
-/* One snapshot of every operand is imported before mode validation. TEST_ONLY
- * does no device I/O and holds no additional mode, framebuffer or event refs. */
-int svga_atomic_ioctl(struct task *task, struct drm_file *file, const struct drm_mode_atomic *arg)
+int svga_atomic_prepare(struct drm_device *dev, struct drm_atomic_state *base)
 {
-    if (!file->atomic_modeset || arg->reserved || (arg->flags & ~DRM_MODE_ATOMIC_FLAGS) ||
-        ((arg->flags & DRM_MODE_ATOMIC_TEST_ONLY) && (arg->flags & DRM_MODE_PAGE_FLIP_EVENT)))
-        return -EINVAL;
-    if (arg->flags & DRM_MODE_PAGE_FLIP_ASYNC)
-        return -EINVAL;
-    if (queued.file && (arg->flags & DRM_MODE_ATOMIC_NONBLOCK))
+    (void)dev;
+    /* Snapshot after a blocking drain. A test-only request must never
+     * execute a previous queued commit as a side effect of validation. */
+    if (queued.file && (base->flags & (DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_ATOMIC_TEST_ONLY)))
         return -EBUSY;
     svga_atomic_drain();
-    bool cursor_available = svga_cursor_plane_available(file);
-    if (arg->count_objs > svga_num_outputs * (cursor_available ? 4u : 3u))
-        return -E2BIG;
-    if (!arg->count_objs)
-        return arg->flags & DRM_MODE_PAGE_FLIP_EVENT ? -EINVAL : 0;
+    return 0;
+}
 
-    uint32_t objects[SVGA_ATOMIC_MAX_OBJECTS], counts[SVGA_ATOMIC_MAX_OBJECTS];
-    int ret = svga_import(task, objects, arg->objs_ptr, arg->count_objs * sizeof(objects[0]));
-    if (!ret)
-        ret = svga_import(task, counts, arg->count_props_ptr, arg->count_objs * sizeof(counts[0]));
-    if (ret)
-        return ret;
-    unsigned total = 0;
-    for (unsigned i = 0; i < arg->count_objs; ++i) {
-        if (counts[i] > SVGA_ATOMIC_MAX_PROPS - total)
-            return -E2BIG;
-        total += counts[i];
-    }
-    if (!total)
-        return arg->flags & DRM_MODE_PAGE_FLIP_EVENT ? -EINVAL : 0;
-
-    uint32_t properties[SVGA_ATOMIC_MAX_PROPS];
-    uint64_t values[SVGA_ATOMIC_MAX_PROPS];
-    ret = svga_import(task, properties, arg->props_ptr, total * sizeof(properties[0]));
-    if (!ret)
-        ret = svga_import(task, values, arg->prop_values_ptr, total * sizeof(values[0]));
-    if (ret)
-        return ret;
-
-    struct svga_scanout state[SVGA_MAX_OUTPUTS];
-    __builtin_memcpy(state, svga_scanouts, sizeof(state));
-    unsigned scanouts = 0, touched[ATOMIC_CURSOR + 1] = {0}, value_index = 0;
-    for (unsigned i = 0; i < arg->count_objs; ++i) {
-        if (!counts[i])
+int svga_atomic_check(struct drm_device *dev, struct drm_atomic_state *base)
+{
+    int ret = drm_atomic_helper_check_planes(dev, base);
+    if (ret) return ret;
+    struct svga_atomic_state *transaction = (struct svga_atomic_state *)base;
+    struct drm_file *file = base->file_priv;
+    struct svga_scanout *state = transaction->state;
+    __builtin_memcpy(state, svga_scanouts, sizeof(transaction->state));
+    unsigned scanouts = base->explicit_crtcs, cursors = 0, events = 0, event_crtcs = 0;
+    unsigned index;
+    struct drm_crtc *crtc;
+    struct drm_crtc_state *cs;
+    for_each_new_crtc_in_state(base, crtc, cs, index) {
+        if (index >= svga_num_outputs) return -EINVAL;
+        event_crtcs |= drm_crtc_mask(crtc);
+        if (!(scanouts & drm_crtc_mask(crtc)) && !cs->mode_changed && !cs->active_changed)
             continue;
-        enum atomic_object type = ATOMIC_CRTC;
-        int unit = svga_output_index(objects[i], SVGA_CRTC_ID);
-        if (unit < 0) {
-            type = ATOMIC_CONNECTOR;
-            unit = svga_output_index(objects[i], SVGA_CONNECTOR_ID);
-        }
-        if (unit < 0) {
-            type = ATOMIC_PRIMARY;
-            unit = svga_output_index(objects[i], SVGA_PLANE_ID);
-        }
-        if (unit < 0 && cursor_available) {
-            type = ATOMIC_CURSOR;
-            unit = svga_output_index(objects[i], SVGA_CURSOR_PLANE_ID);
-        }
-        if (unit < 0)
-            return -ENOENT;
-        struct svga_scanout *s = &state[unit];
-        if (s->owner && s->owner != file)
-            return -EACCES;
-        /* Each commit supplies its own damage hint. */
-        if (type != ATOMIC_CURSOR && !(scanouts & (1u << unit)))
-            s->damage_blob = NULL;
-        for (unsigned j = 0; j < counts[i]; ++j, ++value_index) {
-            ret = set_property(file, unit, type, s, properties[value_index], values[value_index]);
-            if (ret)
-                return ret;
-        }
-        touched[type] |= 1u << unit;
-        if (type != ATOMIC_CURSOR)
-            scanouts |= 1u << unit;
+        scanouts |= drm_crtc_mask(crtc);
+        state[index].active = cs->active;
+        state[index].mode_blob = cs->mode_blob;
+        if (cs->mode_blob)
+            drm_mode_convert_to_umode(&state[index].mode, &cs->mode);
+        else
+            state[index].mode = (struct drm_mode_modeinfo){0};
     }
-
-    unsigned cursors = touched[ATOMIC_CURSOR], events = 0;
+    struct drm_connector *conn;
+    struct drm_connector_state *route;
+    for_each_new_connector_in_state(base, conn, route, index) {
+        if (index >= svga_num_outputs ||
+            (route->crtc && route->crtc != &dev->mode_config.outputs[index].crtc))
+            return -EINVAL;
+        state[index].connector_routed = route->crtc != NULL;
+        scanouts |= 1u << drm_connector_index(conn);
+    }
+    struct drm_plane *plane;
+    struct drm_plane_state *ps;
+    unsigned damage = 0;
+    for_each_new_plane_in_state(base, plane, ps, index) {
+        if (!plane->possible_crtcs) return -EINVAL;
+        unsigned unit = __builtin_ctz(plane->possible_crtcs);
+        if (unit >= svga_num_outputs) return -EINVAL;
+        uint32_t bit = 1u << unit;
+        if ((ps->src_x | ps->src_y) & 0xffff) return -EINVAL;
+        struct svga_scanout *s = &state[unit];
+        if (plane->type == DRM_PLANE_TYPE_CURSOR) {
+            if (!svga_cursor_plane_available(file)) return -ENOENT;
+            if ((ps->src_w | ps->src_h) & 0xffff) return -EINVAL;
+            s->cursor = (struct svga_cursor_plane){
+                .routed = ps->crtc != NULL, .fb = (struct svga_fb *)ps->fb,
+                .src_x = ps->src_x, .src_y = ps->src_y, .src_w = ps->src_w, .src_h = ps->src_h,
+                .x = ps->crtc_x, .y = ps->crtc_y, .width = ps->crtc_w, .height = ps->crtc_h,
+                .hot_x = ps->hotspot_x, .hot_y = ps->hotspot_y, .refresh = ps->fb_changed,
+            };
+            cursors |= bit;
+        } else {
+            s->plane_routed = ps->crtc != NULL;
+            s->fb = (struct svga_fb *)ps->fb;
+            s->x = ps->src_x >> 16;
+            s->y = ps->src_y >> 16;
+            s->src_w = ps->src_w;
+            s->src_h = ps->src_h;
+            s->dst_x = ps->crtc_x;
+            s->dst_y = ps->crtc_y;
+            s->dst_w = ps->crtc_w;
+            s->dst_h = ps->crtc_h;
+            s->damage_blob = ps->fb_damage_clips;
+            if (s->damage_blob) damage |= bit;
+            scanouts |= bit;
+        }
+    }
     for (unsigned i = 0; i < svga_num_outputs; ++i) {
         unsigned bit = 1u << i;
         if (!((scanouts | cursors) & bit))
             continue;
         struct svga_scanout *s = &state[i];
         const struct svga_scanout *old = &svga_scanouts[i];
+        if (s->owner && s->owner != file) return -EACCES;
         if (scanouts & bit) {
+            if (!(damage & bit)) s->damage_blob = NULL;
             s->owner = s->mode_blob ? file : NULL;
             s->root_x = s->mode_blob ? svga_layout[i].x : 0;
             s->root_y = s->mode_blob ? svga_layout[i].y : 0;
             if (needs_modeset(old, s)) {
-                if (!(arg->flags & DRM_MODE_ATOMIC_ALLOW_MODESET))
+                if (!base->allow_modeset)
                     return -EINVAL;
                 s->damage_blob = NULL;
             }
         }
-        if (!(arg->flags & DRM_MODE_PAGE_FLIP_EVENT))
+        if (!(base->flags & DRM_MODE_PAGE_FLIP_EVENT))
             continue;
-        /* Like DRM atomic state, include the old and new CRTC of a routed
-         * object. The event request is all-or-nothing for those CRTCs. */
-        bool has_crtc = (touched[ATOMIC_CRTC] & bit) ||
-            ((touched[ATOMIC_CONNECTOR] & bit) && (old->connector_routed || s->connector_routed)) ||
-            ((touched[ATOMIC_PRIMARY] & bit) && (old->plane_routed || s->plane_routed)) ||
-            ((cursors & bit) && (old->cursor.routed || s->cursor.routed));
-        if (has_crtc) {
+        if (event_crtcs & bit) {
             if (!old->active && !s->active)
                 return -EINVAL;
             events |= bit;
         }
     }
-    if ((arg->flags & DRM_MODE_PAGE_FLIP_EVENT) && !events)
+    if ((base->flags & DRM_MODE_PAGE_FLIP_EVENT) && !events)
         return -EINVAL;
-    ret = svga_kms_check(state);
-    if (ret || (arg->flags & DRM_MODE_ATOMIC_TEST_ONLY))
-        return ret;
+    transaction->scanouts = scanouts;
+    transaction->cursors = cursors;
+    transaction->events = events;
+    return svga_kms_check(state);
+}
 
-    struct svga_vblank_event *pending[SVGA_MAX_OUTPUTS] = {0};
-    for (unsigned i = 0; i < svga_num_outputs; ++i) {
+int svga_atomic_commit(struct drm_device *dev, struct drm_atomic_state *base, bool nonblock)
+{
+    struct svga_atomic_state *transaction = (struct svga_atomic_state *)base;
+    struct drm_file *file = base->file_priv;
+    struct svga_scanout *state = transaction->state;
+    unsigned int scanouts = transaction->scanouts, cursors = transaction->cursors;
+    unsigned int events = transaction->events;
+    int ret = 0;
+    struct drm_pending_vblank_event *pending[SVGA_MAX_OUTPUTS] = {0};
+    for (unsigned i = 0; i < dev->mode_config.num_crtc; ++i) {
         if (!(events & (1u << i)))
             continue;
-        ret = svga_vblank_reserve(file, i, DRM_EVENT_FLIP_COMPLETE, arg->user_data, &pending[i]);
+        ret = svga_vblank_reserve(file, i, DRM_EVENT_FLIP_COMPLETE, base->user_data, &pending[i]);
         if (ret)
             break;
     }
-    if (!ret && (arg->flags & DRM_MODE_ATOMIC_NONBLOCK)) {
+    if (!ret && nonblock) {
         ret = svga_queue_commit(file, state, scanouts, cursors, pending);
         if (!ret)
             return 0;
     } else if (!ret) {
         ret = svga_kms_commit(state, scanouts, cursors);
     }
-    for (unsigned i = 0; i < svga_num_outputs; ++i) {
+    for (unsigned i = 0; i < dev->mode_config.num_crtc; ++i) {
         if (ret)
             svga_vblank_cancel(pending[i]);
         else

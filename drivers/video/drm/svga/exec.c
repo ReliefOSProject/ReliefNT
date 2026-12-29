@@ -2,6 +2,7 @@
 #include "exec.h"
 #include "../memory.h"
 #include "../sync.h"
+#include <reliefnt/dma_resv.h>
 #include <reliefnt/heap.h>
 #include <reliefnt/device_mapping.h>
 #include <reliefnt/sched.h>
@@ -108,6 +109,10 @@ int svga_batch_object(struct svga_batch *batch, struct svga_object *object)
     object->validation_serial = batch->serial;
     if (object->type == SVGA_SURFACE) {
         struct svga_surface *surface = (struct svga_surface *)object;
+        if (!dma_resv_imports_signaled(&surface->resv, DMA_RESV_USAGE_READ))
+            return -EAGAIN;
+        ret = dma_resv_reserve_fences(&surface->resv, 1);
+        if (ret) return ret;
         surface->validation_bo = surface->bo;
         surface->validation_dirty = surface->dirty_serial;
         surface->validation_upload = 0;
@@ -207,7 +212,7 @@ struct svga_backing_change {
     struct svga_backing_change *next;
     struct svga_region **slot, *old;
     struct svga_surface *surface;
-    struct drm_bo *old_bo, *new_bo;
+    struct drm_gem_object *old_bo, *new_bo;
     uint32_t *offset_slot, old_offset;
 };
 
@@ -215,7 +220,7 @@ int svga_batch_rebind(struct svga_batch *batch, struct svga_region **slot,
                       struct svga_surface *surface, uint32_t *offset_slot,
                       struct svga_buffer *buffer, uint32_t offset, uint32_t *mob)
 {
-    struct drm_bo *bo = svga_buffer_bo(buffer);
+    struct drm_gem_object *bo = svga_buffer_bo(buffer);
     if (surface && (!bo || drm_bo_is_dumb(bo)))
         return -EINVAL;
     if (*slot && svga_region_bo(*slot) == bo && (!offset_slot || *offset_slot == offset)) {
@@ -238,7 +243,7 @@ int svga_batch_rebind(struct svga_batch *batch, struct svga_region **slot,
         .offset_slot = offset_slot, .old_offset = offset_slot ? *offset_slot : 0,
     };
     if (surface) {
-        drm_bo_get(bo);
+        drm_gem_object_get(bo);
         svga_surface_set_bo(surface, bo);
     }
     if (offset_slot)
@@ -261,14 +266,14 @@ static void finish_bindings(struct svga_batch *batch, bool commit)
                 surface->uploaded_epoch = drm_bo_mapping_access(change->new_bo)->write_epoch;
             }
             svga_region_release(change->old);
-            drm_bo_put(change->old_bo);
+            drm_gem_object_put(change->old_bo);
         } else {
             svga_region_release(*change->slot);
             *change->slot = change->old;
             if (change->surface) {
-                struct drm_bo *bo = change->surface->bo;
+                struct drm_gem_object *bo = change->surface->bo;
                 svga_surface_set_bo(change->surface, change->old_bo);
-                drm_bo_put(bo);
+                drm_gem_object_put(bo);
             }
             if (change->offset_slot)
                 *change->offset_slot = change->old_offset;
@@ -324,7 +329,7 @@ static void release_batch(struct svga_batch *batch)
     }
     if (batch->fence)
         svga_object_put(&batch->fence->object);
-    drm_sync_fence_put(batch->sync);
+    dma_fence_put(batch->sync);
     drm_async_free(batch);
 }
 
@@ -346,7 +351,10 @@ static uint32_t retire_batches(uint32_t budget)
         --pending_count;
         if (batch->fence)
             batch->fence->status = status;
-        drm_sync_fence_signal(batch->sync, status < 0 ? status : 0);
+        if (batch->sync) {
+            if (status < 0) dma_fence_set_error(batch->sync, status);
+            dma_fence_signal(batch->sync);
+        }
         if (status < 0 && batch->refs) {
             /* Keep DMA operands pinned until quiescence is proven. The
              * terminal software fences no longer need batch ownership. */
@@ -354,7 +362,7 @@ static uint32_t retire_batches(uint32_t budget)
                 svga_object_put(&batch->fence->object);
                 batch->fence = NULL;
             }
-            drm_sync_fence_put(batch->sync);
+            dma_fence_put(batch->sync);
             batch->sync = NULL;
             batch->next = quarantined;
             quarantined = batch;
@@ -376,9 +384,19 @@ uint32_t svga_render_retire(uint32_t budget)
 static void enqueue_batch(struct svga_batch *batch)
 {
     for (struct svga_validation_refs *refs = batch->refs; refs; refs = refs->next) {
-        for (unsigned i = 0; i < refs->count; ++i)
-            if (refs->entries[i].buffer)
-                svga_buffer_fence(refs->entries[i].buffer, batch->sequence);
+        for (unsigned i = 0; i < refs->count; ++i) {
+            struct svga_validation_ref *ref = &refs->entries[i];
+            struct dma_resv *resv;
+            if (ref->buffer) {
+                svga_buffer_fence(ref->buffer, batch->sequence);
+                resv = svga_buffer_bo(ref->buffer)->resv;
+            } else if (ref->object->type == SVGA_SURFACE) {
+                resv = &((struct svga_surface *)ref->object)->resv;
+            } else {
+                continue;
+            }
+            dma_resv_add_fence(resv, batch->sync, DMA_RESV_USAGE_WRITE);
+        }
     }
     batch->submitted_tick = time_ticks();
     batch->file = NULL;
@@ -394,6 +412,10 @@ static void enqueue_batch(struct svga_batch *batch)
 static int submit_batch(struct svga_batch *batch, const void *commands, uint32_t bytes,
                         uint32_t dx_context, bool staged)
 {
+    if (batch->refs && !batch->sync) {
+        batch->sync = drm_sync_fence_create("vmwgfx", "svga");
+        if (!batch->sync) return -ENOMEM;
+    }
     /* A buffer used between two binds is no longer visible in the BO's
      * surface index. Hand off every coherent bind while its BO is retained. */
     for (struct svga_backing_change *change = batch->backing_changes; change; change = change->next) {
@@ -408,7 +430,7 @@ static int submit_batch(struct svga_batch *batch, const void *commands, uint32_t
         for (unsigned i = 0; i < refs->count; ++i) {
             struct svga_validation_ref *ref = &refs->entries[i];
             if (ref->buffer) {
-                struct drm_bo *bo = svga_buffer_bo(ref->buffer);
+                struct drm_gem_object *bo = svga_buffer_bo(ref->buffer);
                 struct device_mapping_access *access = drm_bo_mapping_access(bo);
                 if ((access->exposed || access->aliases) && svga_bo_is_coherent(bo)) {
                     int ret = device_mapping_revoke_cpu(access);
@@ -420,7 +442,7 @@ static int submit_batch(struct svga_batch *batch, const void *commands, uint32_t
             if (ref->object->type != SVGA_SURFACE)
                 continue;
             struct svga_surface *surface = (struct svga_surface *)ref->object;
-            struct drm_bo *bo = surface->validation_bo;
+            struct drm_gem_object *bo = surface->validation_bo;
             if (!surface->gb || !bo)
                 continue;
             struct device_mapping_access *access = drm_bo_mapping_access(bo);
@@ -506,7 +528,7 @@ static int submit_batch(struct svga_batch *batch, const void *commands, uint32_t
 }
 
 int svga_display_submit(const void *commands, uint32_t bytes, struct svga_surface *source,
-                        struct svga_surface *target, struct drm_bo *bo, uint32_t *sequence)
+                        struct svga_surface *target, struct drm_gem_object *bo, uint32_t *sequence)
 {
     (void)svga_render_retire(MAX_PENDING_BATCHES);
     if (pending_count == MAX_PENDING_BATCHES) {
@@ -641,9 +663,11 @@ int svga_execbuf(struct task *task, struct drm_file *file, const struct drm_vmw_
         }
         svga_object_get(&batch->fence->object);
     }
-    if (arg->fence_rep && (arg->flags & DRM_VMW_EXECBUF_FLAG_EXPORT_FENCE_FD)) {
+    bool export_sync = arg->fence_rep && (arg->flags & DRM_VMW_EXECBUF_FLAG_EXPORT_FENCE_FD);
+    if (export_sync) {
         batch->sync = drm_sync_fence_create("vmwgfx", "svga");
-        ret = batch->sync ? drm_sync_export(task, batch->sync, &fd) : -ENOMEM;
+        if (!batch->sync) ret = -ENOMEM;
+        else ret = drm_sync_export(task, batch->sync, &fd);
         if (ret)
             goto abort;
     }
@@ -679,5 +703,9 @@ abort:
     finish_bindings(batch, false);
     svga_query_finish(batch, false);
     release_batch(batch);
+    if (ret == -EAGAIN) {
+        sched_sleep_current_until(time_ticks() + 1);
+        return KERNEL_SYSCALL_BLOCKED;
+    }
     return ret;
 }

@@ -3,6 +3,7 @@
 #include <reliefnt/devfs.h>
 #include <reliefnt/devpts.h>
 #include <reliefnt/kmsg.h>
+#include <reliefnt/file.h>
 
 /** @brief Bind a newly created PTY description to its held device path.
  * @param task Current fd-table owner under execution ownership.
@@ -110,7 +111,8 @@ int task_open_device_path(struct task *task,const struct vfs_path *path,uint32_t
     }
     if(node->first_cluster==STORAGE_DEV_KIND_PTMX)
         return device_ptmx_open(task, path, flags);
-    if(node->first_cluster==STORAGE_DEV_KIND_DRM_CARD0 && (flags&LINUX_O_EXCL))return -LINUX_EBUSY;
+    int drm_minor = storage_drm_minor(node->first_cluster);
+    if(drm_minor >= 0 && drm_minor < 64 && (flags&LINUX_O_EXCL))return -LINUX_EBUSY;
     uint32_t kind=TASK_FILE_FLAG_DEV_NODE;
     if(node->first_cluster==STORAGE_DEV_KIND_NULL)kind|=TASK_FILE_FLAG_DEV_NULL;
     if(node->flags&STORAGE_NODE_FLAG_DEV_BLOCK) {
@@ -128,18 +130,22 @@ int task_open_device_path(struct task *task,const struct vfs_path *path,uint32_t
     if(!rc && ((node->flags&(STORAGE_NODE_FLAG_AUDIO_PCM|STORAGE_NODE_FLAG_AUDIO_CONTROL|
                             STORAGE_NODE_FLAG_AUDIO_MIXER|STORAGE_NODE_FLAG_AUDIO_TIMER)) ||
                node->first_cluster==STORAGE_DEV_KIND_AUDIO ||
-               node->first_cluster==STORAGE_DEV_KIND_DRM_CARD0 ||
-               node->first_cluster==STORAGE_DEV_KIND_DRM_RENDERD128 ||
+               drm_minor >= 0 ||
                node->first_cluster==STORAGE_DEV_KIND_FUSE ||
                node->first_cluster==STORAGE_DEV_KIND_USB_PRINTER)) {
         /* Use the same devfs/native dev_t encoding exported by stat(2), not
          * the generated provider's undecorated generic inode attributes. */
         struct linux_stat_abi status;rc=linux_stat_from_path(&status,path);
-        if(!rc)rc=character_file_open(status.st_rdev,task,file,&file->character_file);
+        if(!rc)rc=character_file_open_fd(status.st_rdev,task,file);
     }
     if(!rc && node->first_cluster==STORAGE_DEV_KIND_SHM)rc=task_shm_attach(file,0);
     if(!rc && node->first_cluster==STORAGE_DEV_KIND_KMSG)file->aux=kmsg_first_sequence();
     if(!rc && task_device_is_evdev(file)) {
+        if (storage_evdev_dynamic(node->first_cluster)) {
+            file->input_epoch = input_evdev_epoch(node->first_cluster);
+            if (!file->input_epoch) rc = -LINUX_ENODEV;
+            else file->input_generation = __atomic_load_n(file->input_epoch, __ATOMIC_ACQUIRE);
+        }
         file->aux=input_evdev_cursor_now();file->input_vt=task_evdev_vt_hint(task);
     }
     if(rc){task_discard_file_fd(task,fd);return rc;}

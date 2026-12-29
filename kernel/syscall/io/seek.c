@@ -37,26 +37,24 @@ int64_t syscall_seek_object(struct task *task,int32_t fd,int64_t offset,uint32_t
     if(file->node.flags&STORAGE_NODE_FLAG_NSFS)return -LINUX_ESPIPE;
     if(file->io_owner && file->io_owner!=task->pid)return -RELIEFOS_EAGAIN;
     file->io_owner=task->pid;
-    int64_t base=whence==RELIEFOS_SEEK_CUR ? (int64_t)file->offset : 0;
-    if(whence>=RELIEFOS_SEEK_END) {
-        struct linux_stat_abi status;
-        task->regular_io.active=true;
-        storage_set_io_async_context(false);
-        int rc=vfs_path_stat(&file->path_ref,&status);
-        if(rc==-RELIEFOS_EAGAIN || rc==KERNEL_SYSCALL_BLOCKED)return rc;
-        task->regular_io.active=false;
-        if(rc)return rc;
-        if(status.st_size<0)return -LINUX_EIO;
-        if(whence==RELIEFOS_SEEK_END)base=status.st_size;
-        else {
-            if(offset<0)return -RELIEFOS_EINVAL;
-            if(offset>=status.st_size)return -LINUX_ENXIO;
-            if(whence==4)offset=status.st_size;
-        }
+    if (directory) {
+        int64_t base = whence == RELIEFOS_SEEK_CUR ? file->filp.f_pos : 0;
+        int64_t position;
+        if (__builtin_add_overflow(base, offset, &position) || position < 0) return -EINVAL;
+        file->filp.f_pos = position;
+        file->read_cursor.valid = 0;
+        file->aux = 0;
+        return position;
     }
-    int64_t position;
-    if(__builtin_add_overflow(base,offset,&position) || position<0)return -RELIEFOS_EINVAL;
-    file->offset=(uint64_t)position;file->read_cursor.valid=0;
-    if(directory)file->aux=0;
-    return position;
+    task_regular_file_init(file);
+    if (!(file->filp.f_mode & FMODE_LSEEK) || !file->filp.f_op || !file->filp.f_op->llseek)
+        return -ESPIPE;
+    if (whence >= RELIEFOS_SEEK_END) {
+        task->regular_io.active = true;
+        storage_set_io_async_context(false);
+    }
+    loff_t result = file->filp.f_op->llseek(&file->filp, offset, whence);
+    if (result != -RELIEFOS_EAGAIN && result != KERNEL_SYSCALL_BLOCKED)
+        task->regular_io.active = false;
+    return result;
 }

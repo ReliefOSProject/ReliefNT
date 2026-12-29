@@ -1079,6 +1079,13 @@ static inline bool task_device_is_evdev(const struct task_file *file)
            storage_dev_kind_is_evdev(file->node.first_cluster);
 }
 
+/** @brief Test an OFD against a permanent slot counter, never a retired device. */
+static inline bool task_evdev_disconnected(const struct task_file *file)
+{
+    return file->input_revoked || (file->input_epoch &&
+        __atomic_load_n(file->input_epoch, __ATOMIC_ACQUIRE) != file->input_generation);
+}
+
 /**
  * @brief Resolve the VT that owns an evdev-opening task.
  * @param task Current task; may be null.

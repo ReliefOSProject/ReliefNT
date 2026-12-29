@@ -76,7 +76,7 @@ struct process_vm_snapshot {
     bool writing;
     uint64_t local_pointer,local_count,remote_pointer,remote_count,flags;
     struct process_vm_vector_snapshot local,remote;
-    struct task_identity *target_identity;
+    struct pid *target_identity;
     uint64_t target_root,target_generation;
 };
 

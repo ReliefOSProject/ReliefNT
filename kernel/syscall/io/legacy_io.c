@@ -80,10 +80,10 @@ int64_t syscall_legacy_io(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2
             if (!positional_address_valid(a1,a2)) return -RELIEFOS_EFAULT;
             return syscall_regular_io(task, file, a1, a2, a3, writing, true);
         }
-        saved = file->offset;
-        file->offset = a3;
+        saved = file->filp.f_pos;
+        file->filp.f_pos = a3;
         result = number == LINUX_SYS_PREAD64 ? syscall_io_read(a0,a1,a2) : syscall_io_write(a0,a1,a2);
-        file->offset = saved;
+        file->filp.f_pos = saved;
         return result;
     }
 
@@ -110,7 +110,7 @@ int64_t syscall_legacy_io(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2
             return -LINUX_ESPIPE;
         if (task_device_is(file, STORAGE_DEV_KIND_CONSOLE)) return -LINUX_ESPIPE;
         if (file->io_owner && file->io_owner != task->pid) return -RELIEFOS_EAGAIN;
-        if (file->kind == TASK_FILE_KIND_SIGNALFD) return (uint32_t)a2 > 4 ? -LINUX_EINVAL : (int64_t)file->offset;
+        if (file->kind == TASK_FILE_KIND_SIGNALFD) return (uint32_t)a2 > 4 ? -LINUX_EINVAL : (int64_t)file->filp.f_pos;
         if (task_device_is(file, STORAGE_DEV_KIND_KMSG) ||
             file->node.type == RELIEFOS_FS_TYPE_FILE || file->node.type == RELIEFOS_FS_TYPE_DIR)
             return syscall_seek_object(task,(int32_t)a0,offset,(uint32_t)a2);
@@ -121,7 +121,7 @@ int64_t syscall_legacy_io(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2
              * zero fail with EINVAL. */
             size = (int64_t)file->node.size;
             if ((int)a2 == RELIEFOS_SEEK_CUR) {
-                base = (int64_t)file->offset;
+                base = (int64_t)file->filp.f_pos;
             } else if ((int)a2 == RELIEFOS_SEEK_END) {
                 base = size;
             } else if ((int)a2 != RELIEFOS_SEEK_SET) {
@@ -133,9 +133,9 @@ int64_t syscall_legacy_io(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2
         int64_t position;
         if (__builtin_add_overflow(base,offset,&position) || position < 0)
             return -RELIEFOS_EINVAL;
-        file->offset = (uint64_t)position;
+        file->filp.f_pos = (uint64_t)position;
         file->read_cursor.valid = 0;
-        return (int64_t)file->offset;
+        return (int64_t)file->filp.f_pos;
     }
 
     return -RELIEFOS_ENOSYS;

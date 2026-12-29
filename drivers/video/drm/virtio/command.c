@@ -32,14 +32,14 @@ static int response_error(uint32_t type)
 /** @brief Mark completed requests from DMA responses without freeing their state.
  * No allocation, user access, execution lock, resource callback or sleep; IRQ safe.
  */
-void vg_poll(void)
+void vg_poll(struct vg_device *vg)
 {
     for (unsigned queue = 0; queue < 2; ++queue) {
         void *cookie; uint32_t length;
         for (unsigned n = 0; n < VIRTIO_QUEUE_MAX; ++n) {
-            int rc = virtio_queue_pop(&vg.queues[queue], &cookie, &length);
+            int rc = virtio_queue_pop(&vg->queues[queue], &cookie, &length);
             if (!rc) break;
-            if (rc < 0) { __atomic_store_n(&vg.fault,true,__ATOMIC_RELEASE); break; }
+            if (rc < 0) { __atomic_store_n(&vg->fault,true,__ATOMIC_RELEASE); break; }
             struct vg_request *request = cookie;
             int result = 0;
             if (!request->cursor) {
@@ -62,34 +62,35 @@ void vg_poll(void)
  * Response capacity. @param expected Response type. @param cursor Cursor fast path.
  * @return Owned request or NULL; task context, no borrowed memory survives.
  */
-struct vg_request *vg_request_create(const void *command, uint32_t bytes,
+struct vg_request *vg_request_create(struct vg_device *vg, const void *command, uint32_t bytes,
     uint32_t response_bytes, uint32_t expected, bool cursor)
 {
-    if(vg.request_count>=120 && !vg.reaping) {
-        vg_process_retirements(128);
-        if(vg.request_count>=120) {
+    if(vg->request_count>=120 && !vg->reaping) {
+        vg_process_retirements(vg->drm, 128);
+        if(vg->request_count>=120) {
             struct vg_request *oldest=NULL;
-            for(struct vg_request *r=vg.requests;r;r=r->next)if(r->automatic)oldest=r;
-            if(oldest){(void)vg_request_wait(oldest);vg_process_retirements(128);}
+            for(struct vg_request *r=vg->requests;r;r=r->next)if(r->automatic)oldest=r;
+            if(oldest){(void)vg_request_wait(oldest);vg_process_retirements(vg->drm, 128);}
         }
     }
     if (bytes < sizeof(struct virtio_gpu_ctrl_hdr) || bytes > VG_MAX_COMMAND ||
         response_bytes > VG_MAX_COMMAND || (!cursor && response_bytes < sizeof(struct virtio_gpu_ctrl_hdr)) ||
-        vg.fault || vg.request_count >= 128) return NULL;
-    bool pinned = vg.ready;
+        vg->fault || vg->request_count >= 128) return NULL;
+    bool pinned = vg->ready;
     struct vg_request *request = pinned ? drm_async_alloc(sizeof(*request)) : kernel_malloc(sizeof(*request));
     if (!request) return NULL;
-    *request = (struct vg_request){ .pinned=pinned,.cursor=cursor,.expected=expected,
+    *request = (struct vg_request){ .gpu = vg, .pinned=pinned,.cursor=cursor,.expected=expected,
         .response_bytes=response_bytes };
     uint32_t response_offset = (bytes + 63u) & ~63u;
-    if (dma_buffer_alloc(&request->dma,(size_t)response_offset+response_bytes,UINT64_MAX)) {
+    request->allocation_bytes = response_offset + response_bytes;
+    request->command = dma_alloc_coherent(vg->dev, request->allocation_bytes,
+                                          &request->dma_handle, GFP_KERNEL);
+    if (!request->command) {
         if(pinned)drm_async_free(request);else kernel_free(request); return NULL;
     }
-    if(command)__builtin_memcpy(request->dma.cpu,command,bytes);
-    else __builtin_memset(request->dma.cpu,0,bytes);
-    request->dma.length = bytes;
-    request->response = (void *)((uint8_t *)request->dma.cpu+response_offset);
-    if (response_bytes) __builtin_memset(request->response,0,response_bytes);
+    if(command)__builtin_memcpy(request->command,command,bytes);
+    request->command_bytes = bytes;
+    request->response = (void *)((uint8_t *)request->command+response_offset);
     return request;
 }
 
@@ -99,22 +100,23 @@ struct vg_request *vg_request_create(const void *command, uint32_t bytes,
  */
 int vg_request_submit(struct vg_request *request)
 {
-    if (!request || request->fence || vg.fault || !vg.transport.live) return -EIO;
-    struct virtio_gpu_ctrl_hdr *header = request->dma.cpu;
+    struct vg_device *vg = request ? request->gpu : NULL;
+    if (!request || request->fence || vg->fault || !vg->transport.live) return -EIO;
+    struct virtio_gpu_ctrl_hdr *header = request->command;
     request->context=header->ctx_id;
-    if (vg.next_fence == UINT64_MAX) return -EOVERFLOW;
-    request->fence = ++vg.next_fence;
+    if (vg->next_fence == UINT64_MAX) return -EOVERFLOW;
+    request->fence = ++vg->next_fence;
     if (!request->cursor) { header->flags |= VIRTIO_GPU_FLAG_FENCE; header->fence_id=request->fence; }
     struct virtio_segment segments[2] = {
-        { .physical=request->dma.physical,.length=request->dma.length },
-        { .physical=request->dma.physical + (uintptr_t)request->response - (uintptr_t)request->dma.cpu,
+        { .physical=request->dma_handle,.length=request->command_bytes },
+        { .physical=request->dma_handle + (uintptr_t)request->response - (uintptr_t)request->command,
           .length=request->response_bytes,.writable=true },
     };
     request->submitted_us = vg_clock_us();
-    int rc = virtio_queue_submit(&vg.queues[request->cursor ? 1 : 0],segments,
+    int rc = virtio_queue_submit(&vg->queues[request->cursor ? 1 : 0],segments,
                                  request->cursor ? 1 : 2,request);
     if (rc) { request->fence=0; return rc; }
-    request->next=vg.requests; vg.requests=request; ++vg.request_count;
+    request->next=vg->requests; vg->requests=request; ++vg->request_count;
     return 0;
 }
 
@@ -124,15 +126,16 @@ int vg_request_submit(struct vg_request *request)
  */
 int vg_request_wait(struct vg_request *request)
 {
+    struct vg_device *vg = request->gpu;
     for (unsigned n=0; n<50000000; ++n) {
-        vg_poll();
+        vg_poll(vg);
         if (__atomic_load_n(&request->done,__ATOMIC_ACQUIRE)) return request->result;
-        if (vg.fault || vg_clock_us()-request->submitted_us >= 3000000) break;
+        if (vg->fault || vg_clock_us()-request->submitted_us >= 3000000) break;
         __asm__ volatile("pause");
     }
     console_error("[virtio-gpu] request timeout/fault fence=%llu; resetting device\n",
                   (unsigned long long)request->fence);
-    (void)vg_device_fault(-EIO);
+    (void)vg_device_fault(vg, -EIO);
     return -EIO;
 }
 
@@ -142,14 +145,15 @@ int vg_request_wait(struct vg_request *request)
  */
 void vg_request_free(struct vg_request *request)
 {
+    struct vg_device *vg = request ? request->gpu : NULL;
     if (!request || (request->fence && !__atomic_load_n(&request->done,__ATOMIC_ACQUIRE))) return;
     if (request->fence) {
-        struct vg_request **link=&vg.requests;
+        struct vg_request **link=&vg->requests;
         while (*link && *link!=request) link=&(*link)->next;
-        if (*link) { *link=request->next; --vg.request_count; }
+        if (*link) { *link=request->next; --vg->request_count; }
     }
     bool pinned=request->pinned;
-    (void)dma_buffer_free(&request->dma);
+    dma_free_coherent(vg->dev, request->allocation_bytes, request->command, request->dma_handle);
     if(pinned)drm_async_free(request);else kernel_free(request);
 }
 
@@ -158,11 +162,11 @@ void vg_request_free(struct vg_request *request)
  * response output. @param response_bytes Capacity. @param expected Required type.
  * @return Zero or errno, retaining live DMA on an unresettable device.
  */
-int vg_command(const void *command,uint32_t bytes,void *response,uint32_t response_bytes,uint32_t expected)
+int vg_command(struct vg_device *vg, const void *command,uint32_t bytes,void *response,uint32_t response_bytes,uint32_t expected)
 {
     if (!response_bytes) response_bytes=sizeof(struct virtio_gpu_ctrl_hdr);
-    struct vg_request *request=vg_request_create(command,bytes,response_bytes,expected,false);
-    if(!request)return vg.fault ? -EIO : -ENOMEM;
+    struct vg_request *request=vg_request_create(vg, command,bytes,response_bytes,expected,false);
+    if(!request)return vg->fault ? -EIO : -ENOMEM;
     int rc=vg_request_submit(request);
     if(!rc)rc=vg_request_wait(request);
     if(!rc && response)__builtin_memcpy(response,request->response,response_bytes);

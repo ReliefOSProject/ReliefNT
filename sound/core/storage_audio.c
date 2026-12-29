@@ -16,7 +16,7 @@ static void storage_audio_copy_text(char *out, uint32_t cap, const char *text)
 }
 
 /** @brief Resolve a current devfs card ordinal to its generation token.
- * @param ordinal Compact card number. @param token Receives the identity.
+ * @param ordinal Stable ALSA number. @param token Receives the identity.
  * @return Zero or a registry error; task context, no ownership transfer.
  */
 static int storage_audio_card_token(uint32_t ordinal, uint32_t *token)
@@ -110,12 +110,15 @@ int storage_audio_snd_readdir(uint64_t *cursor, struct reliefos_dir_entry *entry
         storage_audio_copy_text(entry->name, sizeof(entry->name), "timer");
         return 1;
     }
-    while (*cursor <= 32u * 17u) {
+    while (*cursor <= AUDIO_CARD_MAX * 17u) {
         uint64_t index = *cursor - 1u;
         uint32_t ordinal = (uint32_t)(index / 17u);
         uint32_t item = (uint32_t)(index % 17u);
         uint32_t token;
-        if (storage_audio_card_token(ordinal, &token) < 0) return 0;
+        if (storage_audio_card_token(ordinal, &token) < 0) {
+            *cursor = (ordinal + 1u) * 17u + 1u;
+            continue;
+        }
         ++*cursor;
         if (item) {
             struct audio_caps caps;

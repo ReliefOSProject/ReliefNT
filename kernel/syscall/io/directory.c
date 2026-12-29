@@ -63,7 +63,7 @@ static int64_t syscall_getdents_staged(struct task *task,uint64_t number,int32_t
     }
     if(!task->regular_io.active) {
         task->regular_io.buffer=buffer;task->regular_io.count=capacity;
-        task->regular_io.position=file->offset;task->regular_io.done=0;task->regular_io.active=true;
+        task->regular_io.position=file->filp.f_pos;task->regular_io.done=0;task->regular_io.active=true;
     }
     buffer=task->regular_io.buffer;capacity=(uint32_t)task->regular_io.count;
     uint32_t written=(uint32_t)task->regular_io.done;int error=0;
@@ -72,7 +72,7 @@ static int64_t syscall_getdents_staged(struct task *task,uint64_t number,int32_t
     while(!error) {
         if(!stage->ready) {
             if(!stage->named) {
-                uint64_t next=file->offset;
+                uint64_t next=file->filp.f_pos;
                 struct linux_stat_abi status;
                 rc=describe_directory_entry(file,&next,stage->name,&status,&stage->typed);
                 if(rc==-RELIEFOS_EAGAIN || rc==KERNEL_SYSCALL_BLOCKED)return rc;
@@ -93,7 +93,7 @@ static int64_t syscall_getdents_staged(struct task *task,uint64_t number,int32_t
             rc=stage->typed ? 0 : vfs_path_dirent_stat(&file->path_ref,stage->name,&status);
             if(rc==-RELIEFOS_EAGAIN || rc==KERNEL_SYSCALL_BLOCKED)return rc;
             if(rc==-RELIEFOS_ENOENT) {
-                file->offset=stage->next;stage->named=false;
+                file->filp.f_pos=stage->next;stage->named=false;
                 if(time_work_counter_us()-started>=2000) {
                     storage_release_task_io(task->pid);return -RELIEFOS_EAGAIN;
                 }
@@ -120,7 +120,7 @@ static int64_t syscall_getdents_staged(struct task *task,uint64_t number,int32_t
         }
         if(rc<0 || !user_range_writable(buffer+written,stage->length)){error=-RELIEFOS_EFAULT;break;}
         __builtin_memcpy((void *)(uintptr_t)(buffer+written),stage->bytes,stage->length);
-        file->offset=stage->next;written+=stage->length;task->regular_io.done=written;stage->ready=false;
+        file->filp.f_pos=stage->next;written+=stage->length;task->regular_io.done=written;stage->ready=false;
         if(time_work_counter_us()-started>=2000)return -RELIEFOS_EAGAIN;
     }
     task->regular_io.active=false;if(file->io_owner==task->pid)file->io_owner=0;
@@ -156,7 +156,7 @@ int64_t syscall_getdents_object(struct task *task,uint64_t number,int32_t fd,uin
     if(file->io_owner && file->io_owner!=task->pid)return -RELIEFOS_EAGAIN;
     if(!task->regular_io.active) {
         task->regular_io.buffer=buffer;task->regular_io.count=capacity;
-        task->regular_io.position=file->offset;task->regular_io.done=0;task->regular_io.active=true;
+        task->regular_io.position=file->filp.f_pos;task->regular_io.done=0;task->regular_io.active=true;
     }
     buffer=task->regular_io.buffer;capacity=(uint32_t)task->regular_io.count;
     uint32_t written=(uint32_t)task->regular_io.done;int error=0;
@@ -164,7 +164,7 @@ int64_t syscall_getdents_object(struct task *task,uint64_t number,int32_t fd,uin
     if(!user_range_writable(buffer,capacity))error=-RELIEFOS_EFAULT;
     storage_set_io_async_context(false);uint64_t started=time_work_counter_us();
     while(!error) {
-        char name[VFS_NAME_MAX+1];uint64_t next=file->offset;
+        char name[VFS_NAME_MAX+1];uint64_t next=file->filp.f_pos;
         struct linux_stat_abi status;
         bool typed;
         int rc=describe_directory_entry(file,&next,name,&status,&typed);
@@ -180,7 +180,7 @@ int64_t syscall_getdents_object(struct task *task,uint64_t number,int32_t fd,uin
         rc=typed ? 0 : vfs_path_dirent_stat(&file->path_ref,name,&status);
         if(rc==-RELIEFOS_EAGAIN || rc==KERNEL_SYSCALL_BLOCKED)return rc;
         if(rc==-RELIEFOS_ENOENT) {
-            file->offset=next;
+            file->filp.f_pos=next;
             if(time_work_counter_us()-started>=2000) {
                 storage_release_task_io(task->pid);return -RELIEFOS_EAGAIN;
             }
@@ -194,7 +194,7 @@ int64_t syscall_getdents_object(struct task *task,uint64_t number,int32_t fd,uin
         __builtin_memcpy(destination+16,&record,sizeof(record));
         __builtin_memcpy(destination+name_offset,name,length+1);
         destination[wide ? 18 : record-1]=(uint8_t)((status.st_mode&LINUX_S_IFMT)>>12);
-        file->offset=next;written+=record;task->regular_io.done=written;
+        file->filp.f_pos=next;written+=record;task->regular_io.done=written;
         if(time_work_counter_us()-started>=2000) {
             storage_release_task_io(task->pid);return -RELIEFOS_EAGAIN;
         }

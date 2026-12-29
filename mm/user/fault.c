@@ -808,15 +808,19 @@ static int task_page_fault_detailed(struct task *task, uint64_t fault_addr, uint
     {
         struct task_vma *vma = task_vma_containing(task, page, page + PAGE_SIZE);
         struct device_mapping *mapping = vma ? vma->device_mapping : NULL;
-        if (mapping && device_mapping_info(mapping)->access) {
+        const struct device_mapping_info *info = mapping ? device_mapping_info(mapping) : NULL;
+        if (info && (info->access || info->faultable)) {
             if (vma->prot == LINUX_PROT_NONE || (error & 16) ||
                 ((error & 2) && !(vma->prot & LINUX_PROT_WRITE)))
                 return 0;
             uint64_t offset = vma->device_map_offset + page - vma->start;
             /* A later mprotect must not grant an untracked writable alias. */
             bool writable = vma->max_prot & LINUX_PROT_WRITE;
-            int ret = device_mapping_prepare_cpu(mapping, offset, writable);
+            int ret = info->access ? device_mapping_prepare_cpu(mapping, offset, writable) : 0;
+            if (!ret && info->faultable)
+                ret = device_vma_fault(vma, fault_addr, !!(error & 2));
             if (ret) {
+                if (ret == -RELIEFOS_ENOMEM) return ret;
                 task->page_fault_signal = LINUX_SIGBUS;
                 return 0;
             }
@@ -824,7 +828,7 @@ static int task_page_fault_detailed(struct task *task, uint64_t fault_addr, uint
             if (vma->prot & LINUX_PROT_WRITE)
                 page_flags |= RELIEFNT_PAGE_WRITABLE;
             /* Prefault a short run from the same backing after one prepare. */
-            uint64_t end = page + 16 * PAGE_SIZE;
+            uint64_t end = page + (info->faultable ? 1 : 16) * PAGE_SIZE;
             if (end > vma->end)
                 end = vma->end;
             struct address_space *as = sched_task_as(task);

@@ -3,6 +3,7 @@
 #define RELIEFNT_R8169_INTERNAL_H
 
 #include <reliefos/driver.h>
+#include <linux/netdevice.h>
 #include <reliefnt/lock.h>
 
 #define RTL_RX_COUNT 256u
@@ -32,6 +33,9 @@ _Static_assert(RTL_TX_COUNT * sizeof(struct rtl_descriptor) == 4096, "TX ring pa
 
 struct rtl_device {
     struct rtl_device *next;
+    struct net_device *netdev;
+    struct pci_dev *pdev;
+    struct napi_struct napi;
     const struct reliefos_driver_kernel_api *api;
     struct reliefos_driver_pci_device pci;
     volatile uint8_t *registers;
@@ -52,7 +56,7 @@ struct rtl_device {
     bool dropping_fragments;
     bool irq_masked;
     uint8_t mac[6];
-    uint64_t rx_physical, tx_physical, rx_data_physical, tx_data_physical;
+    dma_addr_t rx_physical, tx_physical, rx_data_physical, tx_data_physical;
     volatile struct rtl_descriptor *rx, *tx;
     uint8_t *rx_data, *tx_data;
     unsigned rx_next, tx_next, tx_clean;

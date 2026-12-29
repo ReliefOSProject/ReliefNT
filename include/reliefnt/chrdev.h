@@ -25,10 +25,12 @@ struct character_file_operations {
     int64_t (*writev)(struct task *task,struct task_file *file,const struct iovec *vectors,
                       uint64_t count,bool positional,uint64_t position,uint64_t flags);
 };
+struct file_operations;
 struct character_device_registration {
     uint32_t major,first_minor,count;
     struct module *owner;
     const struct character_file_operations *operations;
+    const struct file_operations *fops;
 };
 struct character_file;
 /** @brief Register a Linux dev_t character range without a self-reference.

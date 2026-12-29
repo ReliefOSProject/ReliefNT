@@ -1,10 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "internal.h"
+#include "../ethernet.h"
 #include <reliefnt/net_device.h>
-
-#define RTL8168_IRQ_API_SIZE \
-    (offsetof(struct reliefos_driver_kernel_api, free_pci_irq) + \
-     sizeof(((struct reliefos_driver_kernel_api *)0)->free_pci_irq))
 
 #define RTL8168_IRQ_SYSErr       0x8000u
 #define RTL8168_IRQ_PCI_TIMEOUT  0x4000u
@@ -25,8 +22,9 @@
 #define RTL8168_IMR 0x3cu
 #define RTL8168_ISR 0x3eu
 
-static void rtl8168_irq(void *context)
+static irqreturn_t rtl8168_irq(int irq, void *context)
 {
+    (void)irq;
     struct rtl_device *d = context;
     uint32_t ifindex = 0;
     uint64_t flags;
@@ -41,18 +39,15 @@ static void rtl8168_irq(void *context)
     }
     kernel_spin_unlock_irqrestore(&d->irq_lock, flags);
     if (ifindex)
-        netdev_rx_notify(ifindex);
+        napi_schedule(&d->napi);
+    return (status & enabled) ? IRQ_HANDLED : IRQ_NONE;
 }
 
 void rtl8168_interrupt_start(struct rtl_device *d, uint32_t ifindex)
 {
     d->irq_masked = true;
-    if (d->api->struct_size < RTL8168_IRQ_API_SIZE ||
-        !d->api->request_pci_irq || !d->api->free_pci_irq)
-        return;
-    uint32_t handle = 0;
-    if (d->api->request_pci_irq(&d->pci, rtl8168_irq, d, &handle))
-        return;
+    uint32_t handle = ethernet_request_irq(d->pdev, PCI_IRQ_MSI, rtl8168_irq, d);
+    if (!handle) return;
 
     uint64_t flags;
     kernel_spin_lock_irqsave(&d->irq_lock, &flags);
@@ -91,7 +86,7 @@ void rtl8168_interrupt_complete(struct rtl_device *d)
     }
     kernel_spin_unlock_irqrestore(&d->irq_lock, flags);
     if (ifindex)
-        netdev_rx_notify(ifindex);
+        napi_schedule(&d->napi);
 }
 
 void rtl8168_interrupt_stop(struct rtl_device *d)
@@ -107,5 +102,5 @@ void rtl8168_interrupt_stop(struct rtl_device *d)
     d->irq_ifindex = 0;
     d->irq_masked = true;
     kernel_spin_unlock_irqrestore(&d->irq_lock, flags);
-    d->api->free_pci_irq(handle);
+    ethernet_free_irq(d->pdev, handle, d);
 }

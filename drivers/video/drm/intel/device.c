@@ -68,14 +68,13 @@ int hd520_wait(const struct hd520_device *device, uint32_t reg,
 
 static uint32_t config(const struct hd520_device *device, uint8_t offset)
 {
-    const struct pci_device *pci = &device->pci;
-    return pci_config_read32(pci->bus, pci->slot, pci->function, offset);
+    uint32_t value;
+    return pci_read_config_dword(device->pdev, offset, &value) ? UINT32_MAX : value;
 }
 
 static void set_command(const struct hd520_device *device, uint16_t command)
 {
-    const struct pci_device *pci = &device->pci;
-    pci_config_write16(pci->bus, pci->slot, pci->function, 4, command);
+    (void)pci_write_config_word(device->pdev, 4, command);
 }
 
 static uint64_t bar(const struct hd520_device *device, uint8_t offset, uint32_t type)
@@ -266,7 +265,7 @@ static void release(void *context)
 {
     struct hd520_device *device = context;
     struct hd520_buffers *buffers = &device->buffers;
-    drm_bo_put(buffers->source_bo);
+    drm_gem_object_put(buffers->source_bo);
     (void)dma_buffer_free(&buffers->probe);
     (void)dma_buffer_free(&buffers->scanout[1]);
     (void)dma_buffer_free(&buffers->scanout[0]);
@@ -281,18 +280,19 @@ static void release(void *context)
     *device = (struct hd520_device){.front = -1, .back = -1};
 }
 
-int hd520_device_start(struct pci_device *out)
+int hd520_device_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
     struct hd520_device *device = &hd520;
-    struct pci_device pci;
-    if (pci_find_device(0x8086, 0x1916, &pci) || pci.class_code != 3)
+    (void)id;
+    if (pdev->class >> 16 != 3)
         return -ENODEV;
+    struct pci_device pci = pci_native_identity(pdev);
     if (device->mmio || device->ggtt)
         return -EBUSY;
 
     const struct framebuffer *fb = framebuffer_get();
     uint64_t physical = fb->available && fb->pixels ? mm_virt_to_phys(fb->pixels) : 0;
-    *device = (struct hd520_device){.pci = pci, .front = -1, .back = -1};
+    *device = (struct hd520_device){.pdev = pdev, .front = -1, .back = -1};
     uint32_t counter, mask;
     if (!power_acpi_pm_timer_read(&counter, &mask)) {
         console_warn("[intel-hd520] ACPI PM counter unavailable for firmware mode timing\n");
@@ -360,7 +360,6 @@ int hd520_device_start(struct pci_device *out)
         goto failed;
 
     device->ready = true;
-    *out = pci;
     console_info("[intel-hd520] %02x:%02x.%u firmware eDP %ux%u at %u Hz, BCS self-test passed\n",
                  pci.bus, pci.slot, pci.function, fb->width, fb->height, device->display.mode.vrefresh);
     return 0;
@@ -391,7 +390,7 @@ static int release_source(struct hd520_device *device)
     struct hd520_buffers *buffers = &device->buffers;
     int ret = hd520_ggtt_unmap(device, &buffers->source_map);
     if (!ret) {
-        drm_bo_put(buffers->source_bo);
+        drm_gem_object_put(buffers->source_bo);
         buffers->source_bo = NULL;
     }
     return ret;
@@ -409,7 +408,7 @@ static int present_failed(struct hd520_device *device, int error)
 }
 
 /** @brief Pin the GEM source and submit a copy into a private back buffer. */
-int hd520_present(struct hd520_device *device, struct drm_bo *bo, uint32_t pitch,
+int hd520_present(struct hd520_device *device, struct drm_gem_object *bo, uint32_t pitch,
                   uint32_t index, struct framebuffer_damage rect)
 {
     struct hd520_buffers *buffers = &device->buffers;
@@ -437,7 +436,7 @@ int hd520_present(struct hd520_device *device, struct drm_bo *bo, uint32_t pitch
         ret = hd520_ggtt_check(device, &buffers->scanout_map[index]);
     if (ret)
         return present_failed(device, ret);
-    drm_bo_get(bo);
+    drm_gem_object_get(bo);
     buffers->source_bo = bo;
     ret = hd520_ggtt_map(device, &buffers->source_map, physical, pages);
     if (ret)

@@ -2,6 +2,7 @@
 #ifndef RELIEFNT_E1000E_INTERNAL_H
 #define RELIEFNT_E1000E_INTERNAL_H
 #include <reliefos/driver.h>
+#include <linux/netdevice.h>
 #include <reliefnt/lock.h>
 
 #define E1K_CTRL       0x0000u
@@ -65,13 +66,16 @@ _Static_assert(E1K_TX_COUNT*sizeof(struct e1k_tx_descriptor)==4096, "TX ring pag
 
 struct e1k_device {
     struct e1k_device *next;
+    struct net_device *netdev;
+    struct pci_dev *pdev;
+    struct napi_struct napi;
     const struct reliefos_driver_kernel_api *api;
     struct reliefos_driver_pci_device pci;
     volatile uint8_t *registers;
     uint16_t original_command;
     bool command_saved, present, active, dropping_fragments, software_owns_phy;
     uint8_t mac[6];
-    uint64_t rx_physical, tx_physical, rx_data_physical, tx_data_physical;
+    dma_addr_t rx_physical, tx_physical, rx_data_physical, tx_data_physical;
     volatile struct e1k_rx_descriptor *rx;
     volatile struct e1k_tx_descriptor *tx;
     uint8_t *rx_data, *tx_data;

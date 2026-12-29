@@ -5,9 +5,10 @@
 #include <reliefnt/e1000.h>
 
 /* Private kernel/module contract.  This is independent of the user ABI. */
-#define RELIEFNT_NETDEV_OPS_VERSION 1u
+#define RELIEFNT_NETDEV_OPS_VERSION 2u
 
 struct net_proc_counters;
+struct ethtool_drvinfo;
 
 struct reliefnt_netdev_ops {
     uint32_t version, struct_size;
@@ -16,10 +17,11 @@ struct reliefnt_netdev_ops {
     int (*send)(void *context, const void *frame, uint32_t length);
     int (*poll)(void *context, void *frame, uint32_t capacity, uint32_t *out_length);
     void (*get_info)(void *context, struct e1000_info *out);
+    int (*get_drvinfo)(void *context, struct ethtool_drvinfo *out);
 };
 
 /** @brief Register one NIC owned by the currently initializing driver.
- * @param ops Immutable v1 callbacks retained until the owner is stopped.
+ * @param ops Immutable v2 callbacks retained until the owner is stopped.
  * @param context Driver-owned per-device state retained through callback drain.
  * @param out_ifindex Receives a positive, never-reused interface index.
  * @return Zero, -EINVAL, -ENOMEM or -EOVERFLOW. Init task context; the
@@ -27,6 +29,12 @@ struct reliefnt_netdev_ops {
  */
 int driver_register_netdev(const struct reliefnt_netdev_ops *ops, void *context,
                            uint32_t *out_ifindex);
+
+/** @brief Detach one exact NIC during owner initialization or drained shutdown.
+ * @param ifindex Registered interface. @param context Original driver context.
+ * @return Zero or an errno if the driver is outside the owner transition.
+ */
+int driver_unregister_netdev(uint32_t ifindex, void *context);
 
 /** @brief Reserve a software link index using the hardware registry's allocator.
  * @param requested Exact positive index, or zero for an allocated index.
@@ -56,6 +64,11 @@ bool netdev_rx_is_polling(uint32_t ifindex);
  * Task context under network execution; consumers revalidate with netdev_poll.
  */
 uint32_t netdev_rx_take(uint32_t after);
+/** @brief Query one live provider under its owner pin.
+ * @param ifindex Stable network index. @param out Initialized driver information.
+ * @return Zero, -ENODEV or -EOPNOTSUPP. Task context, no reference escapes.
+ */
+int netdev_get_drvinfo(uint32_t ifindex,struct ethtool_drvinfo *out);
 /** @brief Query carrier readiness of the exact NIC.
  * @param ifindex Stable NIC index. @return Nonzero only when ready.
  */

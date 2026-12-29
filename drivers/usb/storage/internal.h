@@ -3,7 +3,7 @@
 #define RELIEFNT_USB_STORAGE_INTERNAL_H
 
 #include <reliefnt/usb_device.h>
-#include <reliefnt/blkdev.h>
+#include <linux/blkdev.h>
 
 #define USB_STORAGE_MAX_LUNS 16u
 /* Bound each transfer while retaining useful filesystem request sizes. */
@@ -13,6 +13,7 @@ struct usb_storage;
 struct usb_storage_lun {
     struct usb_storage *storage;
     struct block_device_registration registration;
+    struct block_device_operations fops;
     uint8_t number;
     bool registered, revoked, write_through, write_attempted, dpofua_valid, dpofua;
 };

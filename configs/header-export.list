@@ -25,6 +25,8 @@ include/uapi/linux/errno.h
 include/uapi/linux/errqueue.h
 include/uapi/linux/eventfd.h
 include/uapi/linux/dm-ioctl.h
+include/uapi/linux/dma-buf.h
+include/uapi/linux/pci_regs.h
 include/uapi/linux/fb.h
 include/uapi/linux/fcntl.h
 include/uapi/linux/filter.h
@@ -32,11 +34,14 @@ include/uapi/linux/fs.h
 include/uapi/linux/fuse.h
 include/uapi/linux/futex.h
 include/uapi/linux/if.h
+include/uapi/linux/sockios.h
+include/uapi/linux/ethtool.h
 include/uapi/linux/if_addr.h
 include/uapi/linux/if_link.h
 include/uapi/linux/if_packet.h
 include/uapi/linux/in.h
 include/uapi/linux/in6.h
+include/uapi/linux/input-event-codes.h
 include/uapi/linux/input.h
 include/uapi/linux/inotify.h
 include/uapi/linux/ioctl.h
@@ -106,6 +111,7 @@ include/uapi/asm-generic/posix_types.h
 include/uapi/asm-generic/bitsperlong.h
 include/uapi/asm-generic/hugetlb_encode.h
 include/uapi/drm/drm.h
+include/uapi/drm/drm_fourcc.h
 include/uapi/drm/drm_mode.h
 include/uapi/drm/vmwgfx_drm.h
 include/uapi/drm/virtgpu_drm.h

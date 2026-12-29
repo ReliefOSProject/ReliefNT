@@ -1,8 +1,12 @@
 #include <linux/errno.h>
+#include <linux/dma-mapping.h>
+#include <linux/gfp_types.h>
+#include <linux/pci.h>
 #include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <reliefnt/audio.h>
+#include <sound/pcm.h>
 #include "hda.h"
 
 /* Controller/stream-only fixtures do not link codec.c; production supplies the
@@ -55,12 +59,6 @@ __attribute__((weak)) int hda_route_group_stream_bind(struct hda_route_group *gr
 static uint32_t hda_stream_offset(const struct hda_stream *s, uint32_t reg)
 {
     return HDA_STREAM_BASE_REG + s->index * HDA_STREAM_STRIDE_REG + reg;
-}
-
-/** @brief Select the inclusive DMA bus mask from GCAP. */
-static uint64_t hda_dma_mask(const struct hda_controller *c)
-{
-    return (c->gcap & 1u) ? UINT64_MAX : UINT32_MAX;
 }
 
 /** @brief Validate and recover the private stream from a core lease. */
@@ -272,8 +270,23 @@ int hda_format_encode(uint32_t rate, uint32_t bits, uint32_t channels,
     return 0;
 }
 
+/** @brief Release initialized descriptors and the shared position table after DMA stops. */
+static void hda_free_stream_dma(struct hda_controller *c, struct hda_stream *table, uint32_t count)
+{
+    struct device *dev = &c->pdev->dev;
+    for (uint32_t i = 0; i < count; ++i) {
+        struct audio_dma *dma = &table[i].bdl_dma;
+        dma_free_coherent(dev, dma->bytes, dma->kernel, dma->bus);
+        table[i] = (struct hda_stream){0};
+    }
+    dma_free_coherent(dev, c->position_pages * 4096u, (void *)c->position_buffer, c->position_phys);
+    c->position_phys = 0;
+    c->position_pages = 0;
+    c->position_buffer = NULL;
+}
+
 /** @brief Allocate persistent stream descriptor and position DMA runs.
- * @param c Initialized controller with H1 DMA callbacks.
+ * @param c Initialized PCI controller with a negotiated coherent DMA mask.
  * @param table Caller-owned stream metadata array.
  * @param count Number of stream slots.
  * @return 0 or negative errno; partial allocation is synchronously reclaimed.
@@ -282,47 +295,25 @@ int hda_format_encode(uint32_t rate, uint32_t bits, uint32_t channels,
 int hda_stream_controller_init(struct hda_controller *c,
                                struct hda_stream *table, uint32_t count)
 {
-    if (!c || !c->api || !c->api->alloc_dma || !c->api->free_dma ||
-        !table || !count || count > HDA_STREAM_MAX || c->streams) return -EINVAL;
-    uint64_t mask = hda_dma_mask(c);
-    uint32_t position_pages = (count * 8u + 4095u) / 4096u;
-    uint64_t position = c->api->alloc_dma(position_pages, mask);
-    if (!position) return -ENOMEM;
+    if (!c || !c->pdev || !table || !count || count > HDA_STREAM_MAX || c->streams) return -EINVAL;
+    struct device *dev = &c->pdev->dev;
+    uint32_t pages = (count * 8u + 4095u) / 4096u;
+    dma_addr_t position;
+    c->position_buffer = dma_alloc_coherent(dev, pages * 4096u, &position, GFP_KERNEL);
+    if (!c->position_buffer) return -ENOMEM;
     c->position_phys = position;
-    c->position_pages = position_pages;
-    c->position_buffer = hda_phys_to_direct_map_page(position);
-    if (!c->position_buffer) {
-        c->api->free_dma(position, position_pages);
-        c->position_phys = 0;
-        return -EFAULT;
-    }
-    __builtin_memset((void *)c->position_buffer, 0, position_pages * 4096u);
+    c->position_pages = pages;
     for (uint32_t i = 0; i < count; ++i) {
-        uint64_t phys = c->api->alloc_dma(1u, mask);
-        if (!phys || (phys & 127u)) {
-            if (phys) c->api->free_dma(phys, 1u);
-            for (uint32_t j = 0; j < i; ++j)
-                c->api->free_dma(table[j].bdl_dma.bus, 1u);
-            c->api->free_dma(position, position_pages);
-            c->position_phys = 0;
-            c->position_buffer = NULL;
-            return phys ? -EINVAL : -ENOMEM;
+        dma_addr_t bus;
+        void *bdl = dma_alloc_coherent(dev, 4096u, &bus, GFP_KERNEL);
+        if (!bdl) {
+            hda_free_stream_dma(c, table, i);
+            return -ENOMEM;
         }
-        __builtin_memset(&table[i], 0, sizeof(table[i]));
-        table[i].controller = c;
-        table[i].index = i;
-        table[i].bdl_dma.bus = phys;
-        table[i].bdl_dma.bytes = 4096u;
-        table[i].bdl_dma.kernel = hda_phys_to_direct_map_page(phys);
-        if (!table[i].bdl_dma.kernel) {
-            c->api->free_dma(phys, 1u);
-            for (uint32_t j = 0; j < i; ++j)
-                c->api->free_dma(table[j].bdl_dma.bus, 1u);
-            c->api->free_dma(position, position_pages);
-            c->position_phys = 0u;
-            c->position_buffer = NULL;
-            return -EFAULT;
-        }
+        table[i] = (struct hda_stream){
+            .controller = c, .index = i,
+            .bdl_dma = { .bus = bus, .bytes = 4096u, .kernel = bdl },
+        };
         table[i].bdl = table[i].bdl_dma.kernel;
         table[i].position_dma.bus = position + i * 8u;
         table[i].position_dma.bytes = 8u;
@@ -360,14 +351,9 @@ int hda_stream_controller_destroy(struct hda_controller *c)
     hda_mmio_write32(c, HDA_REG_DPLBASE, 0u);
     if (hda_mmio_read32(c, HDA_REG_DPLBASE) & HDA_DPLBASE_ENABLE) return -EIO;
     hda_mmio_write32(c, HDA_REG_DPUBASE, 0u);
-    for (uint32_t i = 0; i < c->stream_count; ++i)
-        c->api->free_dma(c->streams[i].bdl_dma.bus, 1u);
-    c->api->free_dma(c->position_phys, c->position_pages);
+    hda_free_stream_dma(c, c->streams, c->stream_count);
     c->streams = NULL;
     c->stream_count = 0u;
-    c->position_phys = 0u;
-    c->position_buffer = NULL;
-    c->position_pages = 0u;
     c->owns_stream_dma = 0u;
     return 0;
 }
@@ -451,6 +437,7 @@ int hda_pcm_open(void *opaque, uint32_t device, enum audio_direction direction,
     s->tag = tag;
     c->stream_tag_mask |= (uint16_t)(1u << tag);
     s->card_id = c->card_id;
+    s->substream = NULL;
     s->id = ++c->stream_generation;
     if (!s->id) s->id = ++c->stream_generation;
     s->state = HDA_STREAM_OPEN;
@@ -735,10 +722,19 @@ void hda_pcm_close(void *opaque, struct audio_hw_stream *stream)
     }
     s->group = NULL;
     s->id = 0u;
+    s->substream = NULL;
     s->configured = 0u;
     s->state = HDA_STREAM_FREE;
     stream->id = 0u;
     stream->driver = NULL;
+}
+
+static void notify_period(struct hda_stream *s, int error)
+{
+    if (s->substream)
+        snd_pcm_period_elapsed(s->substream);
+    else
+        hda_audio_period_elapsed(s->card_id, s->id, s->frame_position, error);
 }
 
 /** @brief Publish bounded stream IRQ completions and W1C only observed status.
@@ -768,7 +764,7 @@ uint32_t hda_stream_service_locked(struct hda_controller *c, uint32_t budget)
             s->state = HDA_STREAM_XRUN;
             if (!s->xrun_reported) {
                 s->xrun_reported = 1u;
-                hda_audio_period_elapsed(s->card_id, s->id, s->frame_position, -EPIPE);
+                notify_period(s, -EPIPE);
             }
             ++consumed;
             continue;
@@ -783,7 +779,7 @@ uint32_t hda_stream_service_locked(struct hda_controller *c, uint32_t budget)
             s->state = HDA_STREAM_XRUN;
             if (!s->xrun_reported) {
                 s->xrun_reported = 1u;
-                hda_audio_period_elapsed(s->card_id, s->id, s->frame_position, -EPIPE);
+                notify_period(s, -EPIPE);
             }
             ++consumed;
             continue;
@@ -793,7 +789,7 @@ uint32_t hda_stream_service_locked(struct hda_controller *c, uint32_t budget)
         if (completed == s->reported_frames) continue;
         s->reported_frames = completed;
         s->last_period = (uint32_t)(completed / s->selected.pcm.period_frames) % s->period_count;
-        hda_audio_period_elapsed(s->card_id, s->id, completed, 0);
+        notify_period(s, 0);
         ++consumed;
     }
     return consumed;

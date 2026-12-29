@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "hd520.h"
+#include <drm/drm_plane_helper.h>
+#include <reliefnt/dma_resv.h>
 #include <reliefnt/console.h>
 #include <reliefnt/deferred.h>
 #include <reliefnt/graphics_service.h>
@@ -7,105 +9,81 @@
 #include <reliefnt/time.h>
 #include <reliefnt/usercopy.h>
 
-#define HD520_XRGB8888 0x34325258u
-#define HD520_ARGB8888 0x34325241u
 #define HD520_CONNECTOR 1u
 #define HD520_ENCODER 2u
 #define HD520_CRTC 3u
 #define HD520_MAX_FBS 32u
 
-struct hd520_fb {
-    struct hd520_fb *next;
-    struct drm_bo *bo;
-    uint32_t id, width, height, pitch;
-};
-
-struct hd520_file {
-    struct hd520_fb *fbs;
-    uint32_t fb_count;
-    struct drm_event_vblank flip;
-    int flip_error;
-    bool flip_ready;
-};
-
 /* DRM's execution owner serializes legacy modesetting and file teardown.
  * Only private DMA scanouts reach the display plane. */
 static struct {
     struct drm_file *owner;
-    struct hd520_fb *fb;
+    struct drm_framebuffer *fb;
+    struct drm_property_blob *mode_blob;
     struct framebuffer_damage pending[2];
-    bool dirty_queued, notify;
+    struct drm_pending_vblank_event *event;
+    bool dirty_queued, active;
 } output;
-static uint32_t next_id = 0x10000u;
 
-static struct hd520_fb *find_fb(const struct drm_file *file, uint32_t id)
+static void fb_destroy(struct drm_framebuffer *fb)
 {
-    for (struct hd520_fb *fb = file->hd520 ? file->hd520->fbs : NULL; fb; fb = fb->next)
-        if (fb->id == id)
-            return fb;
-    return NULL;
+    drm_gem_object_put(fb->obj[0]);
+    kernel_free(fb);
 }
 
-static int add_fb(struct drm_file *file, uint32_t width, uint32_t height, uint32_t pitch,
-                  uint32_t handle, uint32_t *id, uint32_t *created)
+static struct drm_framebuffer *fb_create(struct drm_device *dev, struct drm_file *file,
+                                         const struct drm_mode_fb_cmd2 *cmd)
 {
-    const struct hd520_display *display = &hd520.display;
-    if (!width || !height || width > display->mode.hdisplay || height > display->mode.vdisplay ||
-        (pitch & 3) || pitch < width * 4 || pitch > display->pitch)
-        return -EINVAL;
-    if ((file->hd520 && file->hd520->fb_count == HD520_MAX_FBS) || !next_id)
-        return -ENOSPC;
-    struct drm_bo *bo = drm_bo_lookup_handle_get(file, handle);
+    static const struct drm_framebuffer_funcs funcs = {.destroy = fb_destroy};
+    uint32_t pitch = cmd->pitches[0];
+    if (cmd->offsets[0] || (pitch & 3) || pitch > hd520.display.pitch)
+        return ERR_PTR(-EINVAL);
+    if (file->fb_count >= HD520_MAX_FBS)
+        return ERR_PTR(-ENOSPC);
+    struct drm_gem_object *bo = drm_gem_object_lookup(file, cmd->handles[0]);
     if (!bo)
-        return -ENOENT;
+        return ERR_PTR(-ENOENT);
     uint64_t physical = drm_bo_page_physical(bo, 0);
-    uint64_t bytes = (uint64_t)pitch * height;
+    uint64_t bytes = (uint64_t)pitch * cmd->height;
     if (!physical || physical >= HD520_PHY_LIMIT || bytes > HD520_PHY_LIMIT - physical ||
         bytes > drm_bo_size(bo)) {
-        drm_bo_put(bo);
-        return -EINVAL;
+        drm_gem_object_put(bo);
+        return ERR_PTR(-EINVAL);
     }
-    struct hd520_fb *fb = kernel_malloc(sizeof(*fb));
+    struct drm_framebuffer *fb = kernel_malloc(sizeof(*fb));
     if (!fb) {
-        drm_bo_put(bo);
-        return -ENOMEM;
+        drm_gem_object_put(bo);
+        return ERR_PTR(-ENOMEM);
     }
-    if (!file->hd520) {
-        file->hd520 = kernel_malloc(sizeof(*file->hd520));
-        if (!file->hd520) {
-            kernel_free(fb);
-            drm_bo_put(bo);
-            return -ENOMEM;
-        }
-        *file->hd520 = (struct hd520_file){0};
+    *fb = (struct drm_framebuffer){.obj = {bo}};
+    drm_helper_mode_fill_fb_struct(dev, fb, cmd);
+    int ret = drm_framebuffer_init(dev, fb, &funcs);
+    if (ret) {
+        fb_destroy(fb);
+        return ERR_PTR(ret);
     }
-    *fb = (struct hd520_fb){
-        .next = file->hd520->fbs, .bo = bo, .id = next_id++,
-        .width = width, .height = height, .pitch = pitch,
-    };
-    file->hd520->fbs = fb;
-    ++file->hd520->fb_count;
-    *id = *created = fb->id;
-    return 0;
+    return fb;
 }
 
 /** @brief Deliver an accepted flip after observing its latch or retirement error. */
 static void complete_flip(int error)
 {
-    if (!output.notify)
+    struct drm_pending_vblank_event *event = output.event;
+    if (!event)
         return;
+    output.event = NULL;
     struct drm_file *owner = output.owner;
-    struct hd520_file *file = owner->hd520;
-    output.notify = false;
-    file->flip_error = error;
-    if (!error) {
-        uint64_t now = time_uptime_us();
-        file->flip.tv_sec = now / 1000000;
-        file->flip.tv_usec = now % 1000000;
-        file->flip.sequence = hd520.display.latched_frame;
-        file->flip_ready = true;
+    if (error) {
+        drm_event_cancel_free(owner->device, &event->base);
+        owner->event_error = error;
+        (void)kernel_wait_queue_wake_all(&owner->event_wait);
+        return;
     }
-    (void)kernel_wait_queue_wake_all(&owner->event_wait);
+    uint64_t now = time_uptime_us();
+    event->event.vbl.tv_sec = now / 1000000;
+    event->event.vbl.tv_usec = now % 1000000;
+    event->event.vbl.sequence = hd520.display.latched_frame;
+    drm_send_event(owner->device, &event->base);
 }
 
 /** @brief Restore the console and forget file pointers even on a hardware fault. */
@@ -114,7 +92,11 @@ static int release_output(void)
     int ret = hd520_present_cancel(&hd520);
     complete_flip(ret ? ret : -ECANCELED);
     output.owner = NULL;
+    if (output.fb)
+        drm_framebuffer_put(output.fb);
     output.fb = NULL;
+    drm_property_replace_blob(&output.mode_blob, NULL);
+    output.active = false;
     output.dirty_queued = false;
     if (ret) {
         hd520.fault = true;
@@ -123,85 +105,97 @@ static int release_output(void)
     return ret;
 }
 
-static int remove_fb(struct drm_file *file, uint32_t id)
+static int remove_fb(struct drm_framebuffer *fb)
 {
-    if (!file->hd520)
-        return -ENOENT;
-    struct hd520_fb **link = &file->hd520->fbs;
-    while (*link && (*link)->id != id)
-        link = &(*link)->next;
-    struct hd520_fb *fb = *link;
-    if (!fb)
-        return -ENOENT;
-    int ret = output.fb == fb ? release_output() : 0;
-    *link = fb->next;
-    --file->hd520->fb_count;
-    drm_bo_put(fb->bo);
-    kernel_free(fb);
-    return ret;
-}
-
-static void remove_fb_for_rollback(struct drm_file *file, uint32_t id)
-{
-    (void)remove_fb(file, id);
+    return output.fb == fb ? release_output() : 0;
 }
 
 static void file_release(struct drm_file *file)
 {
     if (output.owner == file)
         (void)release_output();
-    if (file->hd520) {
-        while (file->hd520->fbs)
-            (void)remove_fb(file, file->hd520->fbs->id);
-        kernel_free(file->hd520);
-        file->hd520 = NULL;
-    }
 }
 
-static int resources(struct task *task, struct drm_file *file, struct drm_mode_card_res *arg)
+static enum drm_connector_status detect_output(struct drm_connector *conn, bool force)
 {
-    static const uint32_t ids[] = {HD520_CRTC, HD520_CONNECTOR, HD520_ENCODER};
-    uint32_t fbs[HD520_MAX_FBS], count = 0;
-    for (struct hd520_fb *fb = file->hd520 ? file->hd520->fbs : NULL; fb; fb = fb->next)
-        fbs[count++] = fb->id;
-    int ret = drm_kms_copy_array(task, arg->fb_id_ptr, arg->count_fbs, fbs, count, 4);
-    if (!ret)
-        ret = drm_kms_copy_array(task, arg->crtc_id_ptr, arg->count_crtcs, &ids[0], 1, 4);
-    if (!ret)
-        ret = drm_kms_copy_array(task, arg->connector_id_ptr, arg->count_connectors, &ids[1], 1, 4);
-    if (!ret)
-        ret = drm_kms_copy_array(task, arg->encoder_id_ptr, arg->count_encoders, &ids[2], 1, 4);
-    arg->count_fbs = count;
-    arg->count_crtcs = arg->count_connectors = arg->count_encoders = 1;
-    arg->min_width = arg->min_height = 1;
-    arg->max_width = hd520.display.mode.hdisplay;
-    arg->max_height = hd520.display.mode.vdisplay;
-    return ret;
+    (void)conn;
+    (void)force;
+    return connector_status_connected;
 }
 
-static int connector(struct task *task, struct drm_mode_get_connector *arg)
+static int get_modes(struct drm_connector *conn)
 {
-    if (arg->connector_id != HD520_CONNECTOR)
-        return -ENOENT;
-    const uint32_t encoder = HD520_ENCODER;
-    int ret = drm_kms_copy_array(task, arg->encoders_ptr, arg->count_encoders, &encoder, 1, 4);
-    if (!ret)
-        ret = drm_kms_copy_array(task, arg->modes_ptr, arg->count_modes,
-                                 &hd520.display.mode, 1, sizeof(hd520.display.mode));
-    arg->count_encoders = arg->count_modes = 1;
-    arg->count_props = 0;
-    arg->encoder_id = encoder;
-    arg->connector_type = DRM_MODE_CONNECTOR_eDP;
-    arg->connector_type_id = 1;
-    arg->connection = 1; /* connected */
-    arg->mm_width = arg->mm_height = 0;
-    arg->subpixel = 1;
-    arg->pad = 0;
-    return ret;
+    struct drm_display_mode mode;
+    int ret = drm_mode_convert_umode(conn->dev, &mode, &hd520.display.mode);
+    return ret ? ret : drm_kms_add_modes(conn, &mode, 1);
 }
 
-static int connector_info(uint32_t index, struct graphics_connector_info *out)
+static int prepare(struct drm_device *dev, uint32_t command)
 {
+    (void)dev;
+    if (command == DRM_IOCTL_MODE_RMFB || command == DRM_IOCTL_MODE_CLOSEFB)
+        return 0;
+    return hd520.ready && !hd520.fault ? 0 : -EIO;
+}
+
+static void readout(struct drm_device *dev)
+{
+    struct drm_kms_output *out = dev->mode_config.outputs;
+    out->crtc.enabled = true;
+    (void)drm_mode_convert_umode(dev, &out->crtc.mode, &hd520.display.mode);
+    out->primary.fb = output.fb;
+    out->primary.crtc = output.fb ? &out->crtc : NULL;
+    out->encoder.crtc = &out->crtc;
+    out->connector.encoder = &out->encoder;
+    out->connector.status = connector_status_connected;
+    drm_kms_readout_single(out, output.mode_blob, output.active, output.fb, 0, 0);
+    drm_atomic_readout_properties(dev);
+}
+
+static const struct drm_crtc_funcs hd520_crtc_funcs;
+static int hd520_check_pipe(struct drm_crtc *crtc, struct drm_atomic_state *state);
+static int hd520_program_pipe(struct drm_crtc *crtc, struct drm_atomic_state *state);
+
+static int modeset_init(struct drm_device *dev)
+{
+    static const struct drm_plane_funcs plane_funcs = {
+        .update_plane = drm_plane_helper_update_primary,
+        .disable_plane = drm_plane_helper_disable_primary,
+        .destroy = drm_plane_cleanup,
+    };
+    static const struct drm_mode_config_funcs funcs = {
+        .fb_create = fb_create, .remove_fb = remove_fb, .prepare = prepare, .readout = readout,
+        .atomic_check = drm_kms_check_single, .atomic_commit = drm_kms_commit_single,
+    };
+    static const struct drm_connector_funcs connector_funcs = {
+        .fill_modes = drm_helper_probe_single_connector_modes,
+        .detect = detect_output, .destroy = drm_connector_cleanup,
+    };
+    static const struct drm_connector_helper_funcs helpers = {
+        .get_modes = get_modes,
+    };
+    dev->mode_config.funcs = &funcs;
+    dev->mode_config.max_width = hd520.display.mode.hdisplay;
+    dev->mode_config.max_height = hd520.display.mode.vdisplay;
+    int ret = drm_kms_init_outputs(dev, &(const struct drm_kms_layout){
+        .count = 1, .crtc_id = HD520_CRTC, .encoder_id = HD520_ENCODER,
+        .connector_id = HD520_CONNECTOR, .primary_id = 4, .type_id = 5,
+        .connector_type = DRM_MODE_CONNECTOR_eDP, .encoder_type = DRM_MODE_ENCODER_TMDS,
+        .connector_funcs = &connector_funcs,
+        .connector_helpers = &helpers, .crtc_funcs = &hd520_crtc_funcs,
+        .primary_funcs = &plane_funcs,
+    });
+    if (ret) return ret;
+    static const struct drm_crtc_helper_funcs crtc_helpers = { .atomic_check = hd520_check_pipe };
+    struct drm_kms_output *out = dev->mode_config.outputs;
+    drm_crtc_helper_add(&out->crtc, &crtc_helpers);
+    out->program = hd520_program_pipe;
+    return drm_kms_atomic_properties_init(dev, 20);
+}
+
+static int connector_info(struct drm_device *device, uint32_t index, struct graphics_connector_info *out)
+{
+    (void)device;
     if (!hd520.ready || hd520.fault)
         return -ENODEV;
     if (index)
@@ -230,7 +224,7 @@ static struct framebuffer_damage full_frame(void)
 }
 
 /** @brief Allow small framebuffer objects while restricting the scanout mode. */
-static bool scanout_size(const struct hd520_fb *fb)
+static bool scanout_size(const struct drm_framebuffer *fb)
 {
     return fb->width == hd520.display.mode.hdisplay && fb->height == hd520.display.mode.vdisplay;
 }
@@ -242,13 +236,20 @@ static void record_damage(struct framebuffer_damage damage)
 }
 
 /** @brief Queue the accumulated changes for the selected back buffer. */
-static int submit_frame(struct drm_file *file, struct hd520_fb *fb)
+static int submit_frame(struct drm_file *file, struct drm_framebuffer *fb)
 {
+    if (fb->obj[0]->resv && !dma_resv_imports_signaled(fb->obj[0]->resv, DMA_RESV_USAGE_WRITE))
+        return -EAGAIN;
     unsigned back = hd520.front == 0 ? 1 : 0;
-    int ret = hd520_present(&hd520, fb->bo, fb->pitch, back, output.pending[back]);
+    int ret = hd520_present(&hd520, fb->obj[0], fb->pitches[0], back, output.pending[back]);
     if (!ret) {
         output.owner = file;
-        output.fb = fb;
+        if (output.fb != fb) {
+            drm_framebuffer_get(fb);
+            if (output.fb)
+                drm_framebuffer_put(output.fb);
+            output.fb = fb;
+        }
         output.pending[back] = (struct framebuffer_damage){0};
         output.dirty_queued = false;
     }
@@ -264,8 +265,9 @@ static int advance_present(void)
 }
 
 /** @brief Progress rendering from the shared graphics worker without a vblank wait. */
-static uint32_t retire(uint32_t budget)
+static uint32_t retire(struct drm_device *device, uint32_t budget)
 {
+    (void)device;
     if (!budget || !hd520.ready || hd520.fault)
         return 0;
     uint32_t done = 0;
@@ -307,73 +309,101 @@ static bool mode_matches(const struct drm_mode_modeinfo *mode)
            mode->hskew == known->hskew && mode->vscan == known->vscan;
 }
 
-static int set_crtc(struct task *task, struct drm_file *file, const struct drm_mode_crtc *arg)
+/** @brief Only the firmware-selected eDP timing and full-size scanout are supported. */
+static int hd520_check_pipe(struct drm_crtc *crtc, struct drm_atomic_state *state)
 {
-    if (arg->crtc_id != HD520_CRTC)
-        return -ENOENT;
-    if (!arg->mode_valid)
-        return release_output();
-    if (arg->mode_valid != 1 || arg->x || arg->y ||
-        arg->count_connectors != 1 || !mode_matches(&arg->mode))
-        return -EINVAL;
-    uint32_t connector_id;
-    int ret = import(task, &connector_id, arg->set_connectors_ptr, sizeof(connector_id));
-    if (ret)
-        return ret;
-    if (connector_id != HD520_CONNECTOR)
-        return -EINVAL;
-    if (!arg->fb_id)
-        return release_output();
-    struct hd520_fb *fb = arg->fb_id == UINT32_MAX && output.owner == file
-        ? output.fb : find_fb(file, arg->fb_id);
-    if (!fb)
-        return -ENOENT;
-    if (!scanout_size(fb))
-        return -EINVAL;
-    ret = wait_present();
-    if (ret)
-        return ret;
-    record_damage(full_frame());
-    ret = submit_frame(file, fb);
-    return ret ? ret : wait_present();
-}
-
-static int flip(struct drm_file *file, const struct drm_mode_crtc_page_flip *arg)
-{
-    if (arg->crtc_id != HD520_CRTC)
-        return -ENOENT;
-    if (arg->reserved || (arg->flags & ~DRM_MODE_PAGE_FLIP_EVENT) || output.owner != file)
-        return -EINVAL;
-    struct hd520_fb *fb = find_fb(file, arg->fb_id);
-    if (!fb)
-        return -ENOENT;
-    if (!scanout_size(fb))
-        return -EINVAL;
-    bool notify = (arg->flags & DRM_MODE_PAGE_FLIP_EVENT) != 0;
-    if (hd520.back >= 0 || (notify && (file->hd520->flip_ready || file->hd520->flip_error)))
-        return -EBUSY;
-    record_damage(full_frame());
-    int ret = submit_frame(file, fb);
-    if (!ret)
-        kernel_deferred_schedule(DEFERRED_GRAPHICS);
-    if (ret || !notify)
-        return ret;
-    file->hd520->flip = (struct drm_event_vblank){
-        .base = {DRM_EVENT_FLIP_COMPLETE, sizeof(struct drm_event_vblank)},
-        .user_data = arg->user_data, .crtc_id = HD520_CRTC,
-    };
-    output.notify = true;
+    struct drm_crtc_state *cs = drm_atomic_get_new_crtc_state(state, crtc);
+    struct drm_plane_state *ps = drm_atomic_get_new_plane_state(state, crtc->primary);
+    if (output.owner && output.owner != state->file_priv) return -EACCES;
+    if (cs->enable && !mode_matches(cs->mode_blob->data)) return -EINVAL;
+    if (ps->fb && (ps->src_x || ps->src_y || !scanout_size(ps->fb))) return -EINVAL;
     return 0;
 }
 
+static int program_frame(struct drm_file *file, struct drm_framebuffer *fb,
+                         struct drm_property_blob *mode)
+{
+    int ret = wait_present();
+    if (ret) return ret;
+    record_damage(full_frame());
+    ret = submit_frame(file, fb);
+    if (ret) return ret;
+    drm_property_replace_blob(&output.mode_blob, mode);
+    output.active = true;
+    return wait_present();
+}
+
+/** @brief Retire the private scanout before signaling the atomic flip event. */
+static int hd520_program_pipe(struct drm_crtc *crtc, struct drm_atomic_state *state)
+{
+    struct drm_crtc_state *cs = drm_atomic_get_new_crtc_state(state, crtc);
+    struct drm_plane_state *ps = drm_atomic_get_new_plane_state(state, crtc->primary);
+    int ret;
+    if (cs->active) {
+        ret = program_frame(state->file_priv, ps->fb, cs->mode_blob);
+    } else {
+        ret = release_output();
+        if (!ret && cs->enable) {
+            output.owner = state->file_priv;
+            output.fb = ps->fb;
+            if (output.fb) drm_framebuffer_get(output.fb);
+            drm_property_replace_blob(&output.mode_blob, cs->mode_blob);
+        }
+    }
+    if (!ret && cs->event) {
+        uint64_t now = time_uptime_us();
+        cs->event->event.vbl.tv_sec = now / 1000000;
+        cs->event->event.vbl.tv_usec = now % 1000000;
+        cs->event->event.vbl.sequence = hd520.display.latched_frame;
+    }
+    return ret;
+}
+
+static int hd520_set_config(struct drm_mode_set *set, struct drm_modeset_acquire_ctx *ctx)
+{
+    if (!set->mode) return release_output();
+    struct drm_mode_modeinfo mode;
+    drm_mode_convert_to_umode(&mode, set->mode);
+    if (set->x || set->y || set->num_connectors != 1 ||
+        drm_connector_index(set->connectors[0]) != 0 || !mode_matches(&mode) ||
+        !scanout_size(set->fb))
+        return -EINVAL;
+    struct drm_property_blob *blob = drm_property_create_blob(set->crtc->dev, sizeof(mode), &mode);
+    if (IS_ERR(blob)) return PTR_ERR(blob);
+    int ret = program_frame(ctx->file_priv, set->fb, blob);
+    drm_property_blob_put(blob);
+    return ret;
+}
+
+static int hd520_page_flip(struct drm_crtc *crtc, struct drm_framebuffer *fb,
+                           struct drm_pending_vblank_event *event, uint32_t flags,
+                           struct drm_modeset_acquire_ctx *ctx)
+{
+    (void)crtc;
+    (void)flags;
+    if (!output.active || output.owner != ctx->file_priv || !scanout_size(fb)) return -EINVAL;
+    if (hd520.back >= 0 || output.event || (event && ctx->file_priv->event_error))
+        return -EBUSY;
+    record_damage(full_frame());
+    int ret = submit_frame(ctx->file_priv, fb);
+    if (ret) return ret;
+    output.event = event;
+    kernel_deferred_schedule(DEFERRED_GRAPHICS);
+    return 0;
+}
+
+static const struct drm_crtc_funcs hd520_crtc_funcs = {
+    .destroy = drm_crtc_cleanup, .set_config = hd520_set_config, .page_flip = hd520_page_flip,
+};
+
 static int dirty(struct task *task, struct drm_file *file, const struct drm_mode_fb_dirty_cmd *arg)
 {
-    struct hd520_fb *fb = find_fb(file, arg->fb_id);
+    struct drm_framebuffer *fb = drm_kms_owned_fb(file, arg->fb_id);
     if (!fb)
         return -ENOENT;
     if (arg->flags || arg->num_clips > DRM_MODE_FB_DIRTY_MAX_CLIPS)
         return -EINVAL;
-    if (output.fb != fb || output.owner != file)
+    if (!output.active || output.fb != fb || output.owner != file)
         return 0; /* The next activation will copy the complete framebuffer. */
     struct framebuffer_damage merged = {0};
     if (arg->num_clips) {
@@ -400,95 +430,11 @@ static int dirty(struct task *task, struct drm_file *file, const struct drm_mode
     return 0;
 }
 
-static bool events_pending(const struct drm_file *file)
-{
-    return file->hd520 && (file->hd520->flip_ready || file->hd520->flip_error);
-}
-
-static int events_read(struct task *task, struct drm_file *file, uint64_t address, uint32_t length)
-{
-    if (!events_pending(file))
-        return 0;
-    if (file->hd520->flip_error) {
-        int error = file->hd520->flip_error;
-        file->hd520->flip_error = 0;
-        return error;
-    }
-    uint32_t bytes = sizeof(file->hd520->flip);
-    if (length < bytes)
-        return -EINVAL;
-#ifdef CONFIG_SWAP
-    int ret = drm_user_prepare(task, address, bytes, true);
-    if (ret)
-        return ret;
-#endif
-    if (user_copy_to_task(task, address, &file->hd520->flip, bytes) < 0)
-        return -EFAULT;
-    file->hd520->flip_ready = false;
-    return (int)bytes;
-}
-
 static int kms_ioctl(struct task *task, struct drm_file *file, uint32_t command,
                      void *data, uint32_t *created)
 {
-    if (command == DRM_IOCTL_MODE_RMFB)
-        return remove_fb(file, *(const uint32_t *)data);
-    if (!hd520.ready || hd520.fault)
-        return -EIO;
+    (void)created;
     switch (command) {
-    case DRM_IOCTL_MODE_GETRESOURCES:
-        return resources(task, file, data);
-    case DRM_IOCTL_MODE_GETCONNECTOR:
-        return connector(task, data);
-    case DRM_IOCTL_MODE_GETENCODER: {
-        struct drm_mode_get_encoder *arg = data;
-        if (arg->encoder_id != HD520_ENCODER)
-            return -ENOENT;
-        *arg = (struct drm_mode_get_encoder){
-            .encoder_id = HD520_ENCODER, .crtc_id = HD520_CRTC,
-            .encoder_type = DRM_MODE_ENCODER_TMDS, .possible_crtcs = 1,
-        };
-        return 0;
-    }
-    case DRM_IOCTL_MODE_GETCRTC: {
-        struct drm_mode_crtc *arg = data;
-        if (arg->crtc_id != HD520_CRTC)
-            return -ENOENT;
-        *arg = (struct drm_mode_crtc){
-            .crtc_id = HD520_CRTC, .mode_valid = 1, .mode = hd520.display.mode,
-            .fb_id = output.owner == file && output.fb ? output.fb->id : 0,
-        };
-        return 0;
-    }
-    case DRM_IOCTL_MODE_OBJ_GETPROPERTIES: {
-        struct drm_mode_obj_get_properties *arg = data;
-        if ((arg->obj_type != DRM_MODE_OBJECT_CRTC || arg->obj_id != HD520_CRTC) &&
-            (arg->obj_type != DRM_MODE_OBJECT_CONNECTOR || arg->obj_id != HD520_CONNECTOR))
-            return -ENOENT;
-        arg->count_props = 0;
-        return 0;
-    }
-    case DRM_IOCTL_MODE_ADDFB: {
-        struct drm_mode_fb_cmd *arg = data;
-        if (arg->bpp != 32 || (arg->depth != 24 && arg->depth != 32))
-            return -EINVAL;
-        return add_fb(file, arg->width, arg->height, arg->pitch, arg->handle, &arg->fb_id, created);
-    }
-    case DRM_IOCTL_MODE_ADDFB2: {
-        struct drm_mode_fb_cmd2 *arg = data;
-        if (arg->flags || arg->offsets[0] || arg->modifier[0] ||
-            (arg->pixel_format != HD520_XRGB8888 && arg->pixel_format != HD520_ARGB8888))
-            return -EINVAL;
-        for (unsigned i = 1; i < 4; ++i)
-            if (arg->handles[i] || arg->pitches[i] || arg->offsets[i] || arg->modifier[i])
-                return -EINVAL;
-        return add_fb(file, arg->width, arg->height, arg->pitches[0], arg->handles[0],
-                      &arg->fb_id, created);
-    }
-    case DRM_IOCTL_MODE_SETCRTC:
-        return set_crtc(task, file, data);
-    case DRM_IOCTL_MODE_PAGE_FLIP:
-        return flip(file, data);
     case DRM_IOCTL_MODE_DIRTYFB:
         return dirty(task, file, data);
     default:
@@ -515,7 +461,7 @@ static int get_cap(struct drm_get_cap *cap)
     }
 }
 
-static int dumb_init(struct drm_bo *bo, uint32_t width, uint32_t height, uint32_t bpp,
+static int dumb_init(struct drm_gem_object *bo, uint32_t width, uint32_t height, uint32_t bpp,
                       uint32_t pitch)
 {
     if (bpp != 32 || width > hd520.display.mode.hdisplay ||
@@ -526,21 +472,44 @@ static int dumb_init(struct drm_bo *bo, uint32_t width, uint32_t height, uint32_
            drm_bo_size(bo) <= HD520_PHY_LIMIT - physical ? 0 : -ERANGE;
 }
 
-static bool kms_active(void)
+static bool kms_active(struct drm_device *device)
 {
+    (void)device;
     return hd520.front >= 0 || hd520.display.flip_pending;
 }
 
-static void vt_release(void)
+static void vt_release(struct drm_device *device)
 {
+    (void)device;
     (void)release_output();
 }
 
+static const struct pci_device_id hd520_pci_ids[] = {
+    {PCI_DEVICE(0x8086, 0x1916), .class = 0x030000, .class_mask = 0xff0000}, {0},
+};
+MODULE_DEVICE_TABLE(pci, hd520_pci_ids);
+
+static void intel_stop(struct drm_device *dev)
+{
+    (void)dev;
+    hd520_device_stop();
+}
+
 const struct drm_driver intel_hd520_driver = {
-    .name = "intel_hd520", .description = "Intel HD Graphics 520 DRM/KMS", .major = 1,
-    .start = hd520_device_start, .stop = hd520_device_stop,
+    .name = "intel_hd520", .desc = "Intel HD Graphics 520 DRM/KMS", .major = 1,
+    .stop = intel_stop,
     .prime_bo = true, .dumb_init = dumb_init, .get_cap = get_cap,
-    .events_read = events_read, .events_pending = events_pending,
-    .kms_ioctl = kms_ioctl, .kms_file_release = file_release, .kms_remove_fb = remove_fb_for_rollback,
+    .kms_ioctl = kms_ioctl, .kms_file_release = file_release, .modeset_init = modeset_init,
+    .driver_features = DRIVER_GEM | DRIVER_MODESET | DRIVER_ATOMIC | DRIVER_SYNCOBJ | DRIVER_SYNCOBJ_TIMELINE,
     .kms_active = kms_active, .kms_vt_release = vt_release, .retire = retire, .connector_info = connector_info,
+};
+
+/** @brief Bind a matched PCI function before publishing its primary node. */
+static int intel_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+{
+    return drm_pci_single_probe(pdev, id, &intel_hd520_driver, hd520_device_probe);
+}
+
+const struct pci_driver intel_hd520_pci_driver = {
+    .name = "intel_hd520", .id_table = hd520_pci_ids, .probe = intel_probe,
 };

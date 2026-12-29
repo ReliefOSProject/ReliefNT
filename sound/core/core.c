@@ -1,12 +1,14 @@
 #include <stddef.h>
-#include <sound/asound.h>
+#include <sound/pcm.h>
+#include <linux/export.h>
 #include <linux/errno.h>
 #include <reliefnt/audio.h>
+#include <reliefnt/sound_card.h>
 #include <reliefnt/lock.h>
 #include <reliefnt/sched.h>
 #include <reliefnt/wait.h>
 #include <reliefnt/driver_module.h>
-#define CARD_MAX 16U
+#define CARD_MAX AUDIO_CARD_MAX
 #define STREAM_MAX 64U
 #define SLOT_MASK 255U
 #define AUDIO_CONTROL_MAX 64U
@@ -31,16 +33,47 @@ struct stream_entry {
     uint32_t id, card, device, live, detached, calls;
     enum audio_direction direction;
     struct audio_hw_stream hw;
+    struct snd_pcm_substream *substream;
+    uint64_t pcm_frames;
+    bool hw_configured;
     struct module *code_owner;
     uint64_t period_frames;
     int period_error;
     uint32_t period_seq, period_seen;
 };
 static struct card_entry cards[CARD_MAX];
+static struct snd_card *reserved_cards[CARD_MAX];
 static struct stream_entry streams[STREAM_MAX];
 static uint32_t card_generation, stream_generation, service_cursor, task_service_cursor;
 static audio_pcm_notify_fn audio_pcm_notifier;
 static struct kernel_spinlock audio_lock = KERNEL_SPINLOCK_INIT;
+
+/** @brief Reserve the ALSA number while a driver constructs its PCM devices. */
+int audio_card_reserve_number(struct snd_card *card, int index)
+{
+    if (index >= (int)CARD_MAX) return -EINVAL;
+    uint32_t allowed = index < 0 ? (uint32_t)index : 1u << index;
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&audio_lock, &flags);
+    for (unsigned int i = 0; i < CARD_MAX; ++i) {
+        if (!(allowed & (1u << i)) || cards[i].live || reserved_cards[i]) continue;
+        reserved_cards[i] = card;
+        card->number = (int)i;
+        kernel_spin_unlock_irqrestore(&audio_lock, flags);
+        return 0;
+    }
+    kernel_spin_unlock_irqrestore(&audio_lock, flags);
+    return index < 0 ? -ENOSPC : -EBUSY;
+}
+
+void audio_card_release_number(struct snd_card *card)
+{
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&audio_lock, &flags);
+    if ((unsigned int)card->number < CARD_MAX && reserved_cards[card->number] == card)
+        reserved_cards[card->number] = NULL;
+    kernel_spin_unlock_irqrestore(&audio_lock, flags);
+}
 /* Control events may originate in IRQ context.  The queue is statically
  * initialized so no allocation or task-context setup is needed on the first
  * notification. */
@@ -94,9 +127,16 @@ int audio_register_card_owned(const struct audio_card_identity *identity,
                                                    sizeof(ops->prepare_format));
     const uint32_t task_service_end = (uint32_t)(offsetof(struct audio_card_ops, task_service) +
                                                   sizeof(ops->task_service));
+    const struct snd_pcm_ops *pcm_ops = ops &&
+        ops->size >= offsetof(struct audio_card_ops, pcm_ops) + sizeof(ops->pcm_ops)
+        ? ops->pcm_ops : NULL;
+    struct snd_card *card = ops && ops->size >= offsetof(struct audio_card_ops, card) + sizeof(ops->card)
+                            ? ops->card : NULL;
+    if (pcm_ops && (!pcm_ops->open || !pcm_ops->close || !pcm_ops->prepare ||
+                    !pcm_ops->trigger || !pcm_ops->pointer)) return -EINVAL;
     if (!identity || !ops || !out_id || ops->version != AUDIO_CARD_OPS_VERSION ||
-        ops->size < v1_end || !ops->pcm_caps || !ops->open || !ops->prepare ||
-        !ops->trigger || !ops->pointer || !ops->close || !ops->control_count ||
+        ops->size < v1_end || !ops->pcm_caps || !ops->control_count ||
+        (!card && !pcm_ops && (!ops->open || !ops->prepare || !ops->trigger || !ops->pointer || !ops->close)) ||
         !identity->id[0] || !identity->name[0]) return -22;
     if(!try_module_get(THIS_MODULE))return -ENODEV;
     uint32_t registered_controls = ops->control_count(opaque);
@@ -104,13 +144,13 @@ int audio_register_card_owned(const struct audio_card_identity *identity,
     uint64_t flags;
     kernel_spin_lock_irqsave(&audio_lock, &flags);
     for (uint32_t i = 0; i < CARD_MAX; ++i) {
-        if (cards[i].live) continue;
+        if (cards[i].live || reserved_cards[i] != card || (card && card->number != (int)i)) continue;
         /* Never wrap and reuse a generation token. */
         if (card_generation == 0xffffffu) break;
         cards[i] = (struct card_entry){0};
         cards[i].id = (++card_generation << 8) | i;
         cards[i].owner = owner;
-        cards[i].code_owner = driver_module_owner(owner);
+        cards[i].code_owner = card ? card->module : driver_module_owner(owner);
         cards[i].core_owner = THIS_MODULE;
         cards[i].live = 1;
         cards[i].identity = *identity;
@@ -131,6 +171,8 @@ int audio_register_card_owned(const struct audio_card_identity *identity,
         if (ops->size >= caps_end) cards[i].ops.pcm_format_caps = ops->pcm_format_caps;
         if (ops->size >= prepare_format_end) cards[i].ops.prepare_format = ops->prepare_format;
         if (ops->size >= task_service_end) cards[i].ops.task_service = ops->task_service;
+        cards[i].ops.pcm_ops = pcm_ops;
+        cards[i].ops.card = card;
         cards[i].opaque = opaque;
         cards[i].control_count = registered_controls;
         cards[i].identity.id[15] = 0;
@@ -299,13 +341,24 @@ uint32_t audio_process_task_work(uint32_t budget)
  * @param out_id Receives stream generation token.
  * @return 0 or negative errno. Task context without execution lock; callback may wait.
  */
-int audio_stream_open(uint32_t card, uint32_t device, enum audio_direction direction, uint32_t *out_id)
+static int open_stream(uint32_t card, uint32_t device, enum audio_direction direction,
+                       struct snd_pcm_substream *substream, uint32_t *out_id)
 {
     if (!out_id || (uint32_t)direction > AUDIO_CAPTURE) return -22;
     uint64_t flags;
     kernel_spin_lock_irqsave(&audio_lock, &flags);
     struct card_entry *c = find_card(card);
     if (!c || c->closing) { kernel_spin_unlock_irqrestore(&audio_lock, flags); return -19; }
+    struct snd_pcm_str *pstr = NULL;
+    if (substream && c->ops.card) {
+        struct snd_pcm *pcm = device < 8 ? c->ops.card->pcms[device] : NULL;
+        pstr = pcm ? &pcm->streams[direction] : NULL;
+        if (!pstr || !pstr->ops || !pstr->substream_count || pstr->substream_opened) {
+            int error = pstr && pstr->substream_opened ? -EBUSY : -ENODEV;
+            kernel_spin_unlock_irqrestore(&audio_lock, flags);
+            return error;
+        }
+    }
     struct stream_entry *s = NULL;
     for (uint32_t i = 0; i < STREAM_MAX; ++i) if (!streams[i].live) { s = &streams[i]; break; }
     if (!s || stream_generation == 0xffffffu) { kernel_spin_unlock_irqrestore(&audio_lock, flags); return -28; }
@@ -313,17 +366,55 @@ int audio_stream_open(uint32_t card, uint32_t device, enum audio_direction direc
     *s = (struct stream_entry){.id = (++stream_generation << 8) | (uint32_t)(s - streams),
         .card = card, .device = device, .direction = direction, .live = 1, .calls = 1,.code_owner=c->code_owner};
     __atomic_add_fetch(&c->calls, 1, __ATOMIC_ACQUIRE); ++c->streams;
+    if (pstr) {
+        pstr->substream = substream;
+        pstr->substream_opened = 1;
+        substream->pstr = pstr;
+        substream->pcm = pstr->pcm;
+    }
     kernel_spin_unlock_irqrestore(&audio_lock, flags);
-    int ret = c->ops.open(c->opaque, device, direction, &s->hw);
+    int ret;
+    if (substream && (pstr || c->ops.pcm_ops)) {
+        s->substream = substream;
+        substream->ops = pstr ? pstr->ops : c->ops.pcm_ops;
+        if (!pstr) substream->pcm->private_data = c->opaque;
+        substream->private_data = substream->pcm->private_data;
+        substream->stream_id = s->id;
+        ret = substream->ops->open(substream);
+    } else if (c->ops.open && c->ops.prepare && c->ops.trigger && c->ops.pointer && c->ops.close) {
+        ret = c->ops.open(c->opaque, device, direction, &s->hw);
+    } else {
+        ret = -EOPNOTSUPP;
+    }
     kernel_spin_lock_irqsave(&audio_lock, &flags);
     __atomic_sub_fetch(&c->calls, 1, __ATOMIC_RELEASE); __atomic_sub_fetch(&s->calls, 1, __ATOMIC_RELEASE);
     struct module *drop=NULL;
-    if (ret) { s->live = 0; --c->streams; drop=s->code_owner; s->code_owner=NULL; }
+    if (ret) {
+        if (pstr) {
+            pstr->substream = NULL;
+            pstr->substream_opened = 0;
+            substream->pstr = NULL;
+            substream->pcm = NULL;
+            substream->ops = NULL;
+            substream->private_data = NULL;
+        }
+        s->live = 0; --c->streams; drop=s->code_owner; s->code_owner=NULL;
+    }
     else *out_id = s->id;
     kernel_spin_unlock_irqrestore(&audio_lock, flags);
     module_put(drop);
     return ret;
 }
+int audio_stream_open(uint32_t card, uint32_t device, enum audio_direction direction, uint32_t *out_id)
+{
+    return open_stream(card, device, direction, NULL, out_id);
+}
+
+int audio_stream_open_pcm(uint32_t card, struct snd_pcm_substream *substream, uint32_t *out_id)
+{
+    return open_stream(card, substream->pcm->device, substream->stream, substream, out_id);
+}
+
 /** @brief Query the basic PCM constraints through a pinned card callback. */
 int audio_card_pcm_caps(uint32_t card, uint32_t device, enum audio_direction direction,
                         struct audio_caps *caps)
@@ -353,6 +444,90 @@ static struct stream_entry *stream_call(uint32_t id, struct card_entry **out)
     __atomic_add_fetch(&c->calls, 1, __ATOMIC_ACQUIRE); __atomic_add_fetch(&s->calls, 1, __ATOMIC_ACQUIRE); *out = c;
     return s;
 }
+/* A native substream borrows the OFD's runtime until close. All task
+ * callbacks run outside the registry lock with the same disconnect pins
+ * as legacy streams. Repeated STOP must be safe during final teardown. */
+static int pcm_hw_free(struct stream_entry *s)
+{
+    struct snd_pcm_substream *ss = s->substream;
+    if (!ss || !s->hw_configured) return 0;
+    int ret = ss->ops->hw_free ? ss->ops->hw_free(ss) : 0;
+    if (!ret) s->hw_configured = false;
+    return ret;
+}
+
+int audio_stream_hw_params(uint32_t id, struct snd_pcm_hw_params *params)
+{
+    uint64_t flags;
+    struct card_entry *c = NULL;
+    kernel_spin_lock_irqsave(&audio_lock, &flags);
+    struct stream_entry *s = stream_call(id, &c);
+    kernel_spin_unlock_irqrestore(&audio_lock, flags);
+    if (!s) return -ENODEV;
+    struct snd_pcm_substream *ss = s->substream;
+    int ret = ss && ss->ops->hw_params ? ss->ops->hw_params(ss, params) : 0;
+    if (ss && !ret) s->hw_configured = true;
+    call_done(c, s);
+    return ret;
+}
+
+int audio_stream_hw_free(uint32_t id)
+{
+    uint64_t flags;
+    struct card_entry *c = NULL;
+    kernel_spin_lock_irqsave(&audio_lock, &flags);
+    struct stream_entry *s = stream_call(id, &c);
+    kernel_spin_unlock_irqrestore(&audio_lock, flags);
+    if (!s) return -ENODEV;
+    int ret = pcm_hw_free(s);
+    call_done(c, s);
+    return ret;
+}
+
+static int prepare_substream(struct stream_entry *s)
+{
+    if (!s->hw_configured) return -EBADFD;
+    int ret = s->substream->ops->prepare(s->substream);
+    if (!ret) s->pcm_frames = 0;
+    return ret;
+}
+
+static int trigger_stream(struct card_entry *c, struct stream_entry *s, enum audio_trigger trigger)
+{
+    static const int commands[] = {
+        [AUDIO_START] = SNDRV_PCM_TRIGGER_START, [AUDIO_STOP] = SNDRV_PCM_TRIGGER_STOP,
+        [AUDIO_PAUSE] = SNDRV_PCM_TRIGGER_PAUSE_PUSH, [AUDIO_UNPAUSE] = SNDRV_PCM_TRIGGER_PAUSE_RELEASE,
+    };
+    if (!s->substream) return c->ops.trigger(c->opaque, &s->hw, trigger);
+    return s->substream->ops->trigger(s->substream, commands[trigger]);
+}
+
+static int shutdown_stream(struct card_entry *c, struct stream_entry *s)
+{
+    int ret = trigger_stream(c, s, AUDIO_STOP);
+    if (ret) return ret;
+    if (!s->substream) {
+        c->ops.close(c->opaque, &s->hw);
+        return 0;
+    }
+    struct snd_pcm_substream *ss = s->substream;
+    if (ss->ops->sync_stop) ret = ss->ops->sync_stop(ss);
+    if (!ret) ret = pcm_hw_free(s);
+    if (!ret) ret = ss->ops->close(ss);
+    if (!ret && ss->pstr) {
+        uint64_t flags;
+        kernel_spin_lock_irqsave(&audio_lock, &flags);
+        ss->pstr->substream = NULL;
+        ss->pstr->substream_opened = 0;
+        ss->pstr = NULL;
+        ss->pcm = NULL;
+        ss->ops = NULL;
+        ss->private_data = NULL;
+        kernel_spin_unlock_irqrestore(&audio_lock, flags);
+    }
+    return ret;
+}
+
 /** @brief Dispatch prepare through a pinned module callback.
  * @param id Core stream token.
  * @param params Borrowed validated hardware parameters.
@@ -367,7 +542,9 @@ int audio_stream_prepare(uint32_t id, const struct audio_params *params, const s
     struct stream_entry *s = stream_call(id, &c);
     kernel_spin_unlock_irqrestore(&audio_lock, flags);
     if (!s) return -19;
-    int ret = c->ops.prepare(c->opaque, &s->hw, params, dma); call_done(c, s); return ret;
+    int ret = s->substream ? prepare_substream(s) : c->ops.prepare(c->opaque, &s->hw, params, dma);
+    call_done(c, s);
+    return ret;
 }
 /** @brief Query selected-format capabilities through a pinned card callback.
  * @param card Generation card token.
@@ -407,13 +584,14 @@ int audio_stream_prepare_format(uint32_t id, const struct audio_params_ext *para
     struct card_entry *c = NULL;
     struct stream_entry *s = stream_call(id, &c);
     if (!s) { kernel_spin_unlock_irqrestore(&audio_lock, flags); return -19; }
-    if (!c->ops.prepare_format) {
+    if (!s->substream && !c->ops.prepare_format) {
         kernel_spin_unlock_irqrestore(&audio_lock, flags);
         call_done(c, s);
         return -95;
     }
     kernel_spin_unlock_irqrestore(&audio_lock, flags);
-    int ret = c->ops.prepare_format(c->opaque, &s->hw, params, dma);
+    int ret = s->substream ? prepare_substream(s) :
+        c->ops.prepare_format(c->opaque, &s->hw, params, dma);
     call_done(c, s);
     return ret;
 }
@@ -430,7 +608,9 @@ int audio_stream_trigger(uint32_t id, enum audio_trigger trigger)
     struct stream_entry *s = stream_call(id, &c);
     kernel_spin_unlock_irqrestore(&audio_lock, flags);
     if (!s) return -19;
-    int ret = c->ops.trigger(c->opaque, &s->hw, trigger); call_done(c, s); return ret;
+    int ret = trigger_stream(c, s, trigger);
+    call_done(c, s);
+    return ret;
 }
 /** @brief Read monotonic hardware position through a pinned callback.
  * @param id Core stream token.
@@ -445,7 +625,25 @@ int audio_stream_pointer(uint32_t id, uint64_t *frames)
     struct stream_entry *s = stream_call(id, &c);
     kernel_spin_unlock_irqrestore(&audio_lock, flags);
     if (!s) return -19;
-    int ret = c->ops.pointer(c->opaque, &s->hw, frames); call_done(c, s); return ret;
+    int ret = 0;
+    struct snd_pcm_substream *ss = s->substream;
+    if (!ss) {
+        ret = c->ops.pointer(c->opaque, &s->hw, frames);
+    } else {
+        /* ALSA returns a frame offset within the ring. Extend it only after
+         * the driver has ruled out an ambiguous, missed full revolution. */
+        snd_pcm_uframes_t size = ss->runtime->buffer_size;
+        snd_pcm_uframes_t pos = ss->ops->pointer(ss);
+        if (pos == SNDRV_PCM_POS_XRUN || pos >= size) {
+            ret = -EPIPE;
+        } else {
+            uint64_t previous = s->pcm_frames % size;
+            s->pcm_frames += pos >= previous ? pos - previous : size - previous + pos;
+        }
+        *frames = s->pcm_frames;
+    }
+    call_done(c, s);
+    return ret;
 }
 /** @brief Consume one coalesced period notification without calling module code. */
 int audio_stream_period_poll(uint32_t id, uint64_t *frames, int *error)
@@ -503,7 +701,7 @@ int audio_stream_close(uint32_t id)
         s->detached = 1;
         __atomic_add_fetch(&s->calls, 1, __ATOMIC_ACQUIRE);
         kernel_spin_unlock_irqrestore(&audio_lock, flags);
-        int ret = c->ops.trigger(c->opaque, &s->hw, AUDIO_STOP);
+        int ret = shutdown_stream(c, s);
         if (ret) {
             kernel_spin_lock_irqsave(&audio_lock,&flags);
             s->detached=0;
@@ -512,7 +710,6 @@ int audio_stream_close(uint32_t id)
             kernel_spin_unlock_irqrestore(&audio_lock,flags);
             return ret;
         }
-        c->ops.close(c->opaque, &s->hw);
         kernel_spin_lock_irqsave(&audio_lock, &flags);
         --c->streams; __atomic_sub_fetch(&c->calls, 1, __ATOMIC_RELEASE);
         __atomic_sub_fetch(&s->calls, 1, __ATOMIC_RELEASE); s->live = 0;
@@ -543,8 +740,7 @@ static int disconnect_card(struct card_entry *c)
         if(stop){s->detached=1;__atomic_add_fetch(&s->calls,1,__ATOMIC_ACQUIRE);}
         kernel_spin_unlock_irqrestore(&audio_lock,flags);
         if(!stop)continue;
-        int ret=c->ops.trigger(c->opaque,&s->hw,AUDIO_STOP);
-        if(!ret)c->ops.close(c->opaque,&s->hw);
+        int ret=shutdown_stream(c,s);
         kernel_spin_lock_irqsave(&audio_lock,&flags);
         __atomic_sub_fetch(&s->calls,1,__ATOMIC_RELEASE);
         if(ret){s->detached=0;c->closing=c->disconnect_pending;c->disconnecting=0;
@@ -704,15 +900,24 @@ void audio_pcm_set_notifier(audio_pcm_notify_fn notify)
  * @param error Negative stream error, or zero.
  * @return None. IRQ safe; only updates core counters, never calls module/userland.
  */
-void audio_period_elapsed(uint32_t card, uint32_t stream, uint64_t frames, int error)
+static void report_period(uint32_t card, uint32_t stream, struct snd_pcm_substream *ss,
+                          uint64_t frames, int error)
 {
     uint64_t flags;
     kernel_spin_lock_irqsave(&audio_lock, &flags);
-    struct card_entry *c = find_card(card);
-    struct stream_entry *matched_stream = NULL;
-    if (c && !c->closing && stream) {
+    struct stream_entry *matched_stream = ss ? find_stream(stream) : NULL;
+    if (ss && (!matched_stream || matched_stream->detached || matched_stream->substream != ss)) {
+        kernel_spin_unlock_irqrestore(&audio_lock, flags);
+        return;
+    }
+    struct card_entry *c = find_card(ss ? matched_stream->card : card);
+    if (!c || c->closing) {
+        kernel_spin_unlock_irqrestore(&audio_lock, flags);
+        return;
+    }
+    if (!ss && stream) {
         for (uint32_t i = 0; i < STREAM_MAX; ++i) {
-            if (streams[i].live && !streams[i].detached &&
+            if (streams[i].live && !streams[i].detached && !streams[i].substream &&
                 streams[i].card == card && streams[i].hw.id == stream) {
                 matched_stream = &streams[i];
                 break;
@@ -738,6 +943,21 @@ void audio_period_elapsed(uint32_t card, uint32_t stream, uint64_t frames, int e
                                           timer_direction, frames, error);
     if (token) (void)kernel_wait_queue_wake_all(&audio_pcm_waiters);
 }
+void audio_period_elapsed(uint32_t card, uint32_t stream, uint64_t frames, int error)
+{
+    report_period(card, stream, NULL, frames, error);
+}
+
+void snd_pcm_period_elapsed(struct snd_pcm_substream *ss)
+{
+    if (!ss || !ss->runtime || !ss->ops) return;
+    uint32_t id = ss->stream_id;
+    uint64_t frames = 0;
+    int ret = audio_stream_pointer(id, &frames);
+    if (ret != -ENODEV) report_period(0, id, ss, frames, ret);
+}
+EXPORT_SYMBOL(snd_pcm_period_elapsed);
+
 /** @brief Snapshot the IRQ PCM notification epoch before probing a transfer.
  * @return Wrapping epoch; task/IRQ safe. No reference or ownership transfer.
  */
@@ -1131,33 +1351,39 @@ int audio_card_snapshot(uint32_t index, uint32_t *out_id,
                         struct audio_card_identity *identity)
 {
     uint64_t flags;
-    uint32_t seen = 0;
     kernel_spin_lock_irqsave(&audio_lock, &flags);
-    for (uint32_t i = 0; i < CARD_MAX; ++i) {
-        if (!cards[i].live || cards[i].closing) continue;
-        if (seen++ != index) continue;
-        if (out_id) *out_id = cards[i].id;
-        if (identity) *identity = cards[i].identity;
+    if (index < CARD_MAX && cards[index].live && !cards[index].closing) {
+        if (out_id) *out_id = cards[index].id;
+        if (identity) *identity = cards[index].identity;
         kernel_spin_unlock_irqrestore(&audio_lock, flags);
         return 0;
     }
     kernel_spin_unlock_irqrestore(&audio_lock, flags);
     return -2;
 }
-/** @brief Resolve a live generation token to its compact devfs card ordinal. */
+/** @copydoc audio_default_card */
+int audio_default_card(uint32_t *out_id)
+{
+    uint64_t flags;
+    int ret = -ENODEV;
+    kernel_spin_lock_irqsave(&audio_lock, &flags);
+    for (unsigned int i = 0; i < CARD_MAX; ++i) {
+        if (!cards[i].live || cards[i].closing) continue;
+        if (out_id) *out_id = cards[i].id;
+        ret = 0;
+        break;
+    }
+    kernel_spin_unlock_irqrestore(&audio_lock, flags);
+    return ret;
+}
+
+/** @brief Resolve a live generation token to its stable ALSA card number. */
 int audio_card_index(uint32_t card)
 {
     uint64_t flags;
-    uint32_t seen = 0;
     kernel_spin_lock_irqsave(&audio_lock, &flags);
-    for (uint32_t i = 0; i < CARD_MAX; ++i) {
-        if (!cards[i].live || cards[i].closing) continue;
-        if (cards[i].id == card) {
-            kernel_spin_unlock_irqrestore(&audio_lock, flags);
-            return (int)seen;
-        }
-        ++seen;
-    }
+    struct card_entry *c = find_card(card);
+    int index = c && !c->closing ? (int)(c - cards) : -ENOENT;
     kernel_spin_unlock_irqrestore(&audio_lock, flags);
-    return -2;
+    return index;
 }

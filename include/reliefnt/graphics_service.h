@@ -4,6 +4,12 @@
 #include <reliefnt/service.h>
 #include <reliefnt/pci.h>
 struct task;
+/* Render and primary minor numbers are independently assigned. */
+struct graphics_card_info {
+    struct pci_device pci;
+    uint32_t card;
+    int render; /* -1 when no render node is published. */
+};
 /* A copied, pointer-free snapshot for permanent sysfs consumers. */
 #define GRAPHICS_CONNECTOR_MODES 16u
 struct graphics_connector_info {
@@ -26,7 +32,14 @@ struct graphics_service_operations {
     void (*panic_damage)(uint32_t x,uint32_t y,uint32_t width,uint32_t height);
     void (*panic_present)(void);
     int (*connector_info)(uint32_t index,struct graphics_connector_info *out);
+    int (*next_card)(uint32_t first, struct graphics_card_info *out);
+    int (*card_connector)(uint32_t card, uint32_t index, struct graphics_connector_info *out);
 };
+/** @brief Copy the first available card at or above first. No provider pointer escapes. */
+int graphics_service_next_card(uint32_t first, struct graphics_card_info *out);
+/** @brief Snapshot one connector of a specific primary minor. */
+int graphics_service_card_connector(uint32_t card, uint32_t index,
+                                    struct graphics_connector_info *out);
 /** @brief Publish one graphics table without taking a permanent self-reference.
  * @param provider Persistent immutable table and owner descriptor.
  * @return Zero or generic registration errno. Init/task context; the core ledger

@@ -1057,6 +1057,7 @@ int task_fifo_open(struct task *task, const struct storage_node *node,
     if (fd < 0) { task_fifo_cancel(task); return fd; }
     if (destination->proc_counted)
         proc_account_file(-1);
+    file->filp.f_cred = destination->filp.f_cred;
     *destination = *file;
     task->fifo_open_file = NULL;
     kernel_free(file);

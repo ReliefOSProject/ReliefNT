@@ -3,7 +3,10 @@
 #define RELIEFNT_RTL8139_INTERNAL_H
 
 #include <reliefos/driver.h>
-#include <reliefnt/lock.h>
+#include <linux/etherdevice.h>
+#include <linux/errno.h>
+#include <linux/dma-mapping.h>
+#include <linux/pci.h>
 
 /* Classic RTL8139 registers, not RTL8169 or C+ descriptor mode. */
 #define R8139_MAC 0x00u
@@ -56,17 +59,19 @@ _Static_assert(R8139_TX_COUNT * R8139_TX_BYTES == R8139_TX_PAGES * 4096,
 
 struct r8139_device {
     struct r8139_device *next;
+    struct net_device *netdev;
+    struct napi_struct napi;
     const struct reliefos_driver_kernel_api *api;
-    struct reliefos_driver_pci_device pci;
+    struct pci_dev *pdev;
     uint16_t io_base, original_command;
     bool command_saved, active, fault;
     uint8_t mac[6];
-    uint32_t ifindex, rx_next, tx_next, recoveries, tx_errors;
-    uint64_t rx_pa, tx_pa;
+    uint32_t rx_next, tx_next, recoveries, tx_errors;
+    dma_addr_t rx_dma, tx_dma;
     uint8_t *rx, *tx;
     bool tx_pending[R8139_TX_COUNT];
     uint64_t tx_submitted[R8139_TX_COUNT];
-    struct kernel_spinlock lock;
+    spinlock_t lock;
 };
 
 /** @brief Read one register byte through the retained I/O BAR.
@@ -133,12 +138,10 @@ void r8139_fault(struct r8139_device *d);
  * Task context; queue-full returns EAGAIN without waiting.
  */
 int r8139_send(struct r8139_device *d, const void *frame, uint32_t length);
-/** @brief Consume one complete frame, stripping FCS and validating the DMA header.
- * @param d Callback-pinned device. @param frame Writable output.
- * @param capacity Output bytes. @param length Optional output length, zero on failure.
- * @return One frame, zero if empty/in-flight, or negative Linux errno.
- * Task context; at most one frame or one bounded recovery per call.
+/** @brief Receive one complete frame and return the ring slot to hardware.
+ * @param d Pinned device. @param out Empty output, receives an owned linear skb.
+ * @return One packet, zero for empty or in-flight, or a negative errno.
  */
-int r8139_receive(struct r8139_device *d, void *frame, uint32_t capacity, uint32_t *length);
+int r8139_receive(struct r8139_device *d, struct sk_buff **out);
 
 #endif

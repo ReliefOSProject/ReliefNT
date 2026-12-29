@@ -4,7 +4,9 @@
 #include <reliefnt/export.h>
 EXPORT_SYMBOL(x86_64_inb);
 EXPORT_SYMBOL(x86_64_inw);
+EXPORT_SYMBOL(x86_64_inl);
 EXPORT_SYMBOL(x86_64_outb);
 EXPORT_SYMBOL(x86_64_outw);
+EXPORT_SYMBOL(x86_64_outl);
 EXPORT_SYMBOL(x86_64_insw);
 EXPORT_SYMBOL(x86_64_outsw);

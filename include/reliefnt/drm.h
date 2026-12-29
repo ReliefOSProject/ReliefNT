@@ -7,7 +7,7 @@
 struct pci_device;
 struct task;
 struct task_file;
-struct drm_bo;
+#include <drm/drm_gem.h>
 
 /* Register a PCI device after its graphics backend has initialized it. */
 bool drm_device_is_registered(void);
@@ -102,9 +102,7 @@ int drm_prime_file_mmap(struct task_file *file, uint64_t flags,
 /* DRM owns one BO/OFD lease per generic mapping family; core VM never owns
  * a raw BO. Slices/forks share that lease until their final generic put. */
 int drm_file_mmap_bo(struct task_file *file, uint64_t offset, uint64_t length,
-                     struct drm_bo **bo_out, uint64_t *bo_offset_out);
-void drm_bo_get(struct drm_bo *bo);
-void drm_bo_put(struct drm_bo *bo);
-uint64_t drm_bo_page_physical(const struct drm_bo *bo, uint64_t offset);
-uint64_t drm_bo_size(const struct drm_bo *bo);
+                     struct drm_gem_object **bo_out, uint64_t *bo_offset_out);
+uint64_t drm_bo_page_physical(const struct drm_gem_object *bo, uint64_t offset);
+uint64_t drm_bo_size(const struct drm_gem_object *bo);
 #endif

@@ -77,7 +77,7 @@ static int audio_oss_caps(struct audio_oss_file *state, enum audio_direction dir
                           struct audio_caps *caps)
 {
     uint32_t card = state->card;
-    if (!card && audio_card_snapshot(0, &card, NULL) < 0) return -ENODEV;
+    if (!card && audio_default_card(&card) < 0) return -ENODEV;
     for (uint32_t device = 0; device < 8; ++device) {
         if (audio_card_pcm_caps(card, device, direction, caps) < 0) continue;
         struct audio_format_caps format;
@@ -931,6 +931,7 @@ int audio_oss_ioctl(struct task *task, struct task_file *file,
     }
     case SNDCTL_DSP_NONBLOCK:
         file->flags |= RELIEFOS_O_NONBLOCK;
+        file->filp.f_flags |= LINUX_O_NONBLOCK;
         return 0;
     case SNDCTL_DSP_GETFMTS:
         ret = audio_oss_arg(task, address, &value);
@@ -983,7 +984,7 @@ int audio_oss_ioctl(struct task *task, struct task_file *file,
             return 0;
         }
         if (!state->legacy_generation && !state->playback_pcm &&
-            !state->capture_pcm && audio_card_snapshot(0, NULL, NULL) < 0)
+            !state->capture_pcm && audio_default_card(NULL) < 0)
             return -ENODEV;
         if (!state->legacy_generation) {
             struct audio_caps caps;

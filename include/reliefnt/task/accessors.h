@@ -27,29 +27,29 @@ static inline void task_socket_inode_init(struct task_file *file, const struct t
  * Lazy allocation requires task context without scheduler_lock. The task keeps
  * its own reference until reap/recycle; proc inodes keep independent references.
  */
-int sched_task_identity_get(struct task *task,struct task_identity **out);
+int sched_task_identity_get(struct task *task,struct pid **out);
 /** @brief Retain a borrowed PID object even after its task has been reaped.
  * @param identity Caller-pinned PID object. No allocation or locking.
  * @return Zero with an independent reference, or -ESRCH/-EOVERFLOW.
  */
-int sched_task_identity_retain(struct task_identity *identity);
+int sched_task_identity_retain(struct pid *identity);
 /** @brief Retain an already prepared PID identity without allocating.
  * @param task Execution-owned live task. @param out Empty identity output.
  * @return Zero or -EINVAL/-ESRCH/-EOVERFLOW; success transfers one reference.
  */
-int sched_task_identity_get_existing(struct task *task, struct task_identity **out);
+int sched_task_identity_get_existing(struct task *task, struct pid **out);
 /** @brief Retain one OFD-owned PID reference and its stable anonymous inode.
  * @param identity Borrowed PID object under execution ownership.
  * @param ino Required kernel output receiving the stable inode number.
  * @return Zero, or -EINVAL/-ESRCH/-EOVERFLOW without retaining a reference.
  * Caller serializes identity access; no allocation or lock acquisition.
  */
-int sched_task_pidfd_get(struct task_identity *identity, uint64_t *ino);
+int sched_task_pidfd_get(struct pid *identity, uint64_t *ino);
 /** @brief Release one OFD's watch and retained PID reference on final close.
  * @param identity Owned pidfd reference, or NULL, under execution ownership.
  * Frees only the final reference; no I/O or additional locking.
  */
-void sched_task_pidfd_put(struct task_identity *identity);
+void sched_task_pidfd_put(struct pid *identity);
 /** @brief Check whether any OFD watches this task's current identity.
  * @param task Borrowed task, or NULL, under execution ownership or scheduler_lock.
  * @return True for at least one pidfd OFD; aliases share their OFD's watch.
@@ -65,26 +65,26 @@ enum sched_pidfd_state { SCHED_PIDFD_LIVE, SCHED_PIDFD_EXITED, SCHED_PIDFD_REAPE
  * identity or retired nonleader, independently of the requested scope.
  * Takes scheduler_lock internally; caller must not hold it. No refs escape.
  */
-enum sched_pidfd_state sched_task_pidfd_state(const struct task_identity *identity, bool thread);
+enum sched_pidfd_state sched_task_pidfd_state(const struct pid *identity, bool thread);
 /** @brief Allocate an unbound PID identity before taking scheduler_lock.
  * @return One caller-owned identity, or NULL on allocation failure.
  */
-struct task_identity *sched_task_identity_prepare(void);
+struct pid *sched_task_identity_prepare(void);
 /** @brief Bind a prepared identity to its unpublished task, consuming it.
  * @param task Unpublished task, nullable. @param identity Prepared owned identity,
  * nullable; a valid pair transfers the reference to the task under serialization.
  */
-void sched_task_identity_bind(struct task *task, struct task_identity *identity);
+void sched_task_identity_bind(struct task *task, struct pid *identity);
 /** @brief Borrow the task currently carrying a retained PID identity.
  * @param identity Held identity, nullable, under execution ownership.
  * @return Borrowed task, or NULL after reap/recycle. Never a replacement task.
  */
-struct task *sched_task_identity_task(const struct task_identity *identity);
+struct task *sched_task_identity_task(const struct pid *identity);
 /** @brief Release one retained PID identity without touching task resources.
  * @param identity Owned identity, or NULL. Execution ownership required.
  * Only the last reference frees the identity; no backend I/O or allocation.
  */
-void sched_task_identity_put(struct task_identity *identity);
+void sched_task_identity_put(struct pid *identity);
 /** @brief Invalidate a task's PID identity before reaping or reusing its record.
  * @param task Stable task under execution ownership or scheduler_lock, nullable.
  * Existing proc references become dead and cannot retarget a later task/PID.

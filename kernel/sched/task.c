@@ -66,7 +66,7 @@ bool thread_group_pending(uint32_t tgid, const struct task *except)
  * invalidation or nonleader retirement, regardless of the requested scope.
  * Takes scheduler_lock internally; caller must not hold it. Retains no refs.
  */
-enum sched_pidfd_state sched_task_pidfd_state(const struct task_identity *identity, bool thread)
+enum sched_pidfd_state sched_task_pidfd_state(const struct pid *identity, bool thread)
 {
     uint64_t flags;
     enum sched_pidfd_state state = SCHED_PIDFD_LIVE;
@@ -481,7 +481,7 @@ struct socket_send_stage *sched_socket_stage_take(struct task *task)
  */
 struct task *sched_create_kernel_task(const char *name,uint64_t entry,uint64_t low,uint64_t top,uint32_t cpu)
 {
-    struct task_identity *identity=sched_task_identity_prepare();
+    struct pid *identity=sched_task_identity_prepare();
     if(!identity)return NULL;
     uint64_t lock_flags;
     kernel_spin_lock_irqsave(&scheduler_lock, &lock_flags);
@@ -553,7 +553,7 @@ struct task *sched_create_kernel_task(const char *name,uint64_t entry,uint64_t l
 int64_t sched_create_user_task(const char *name, uint64_t entry, uint64_t stack_top,
                                 uint32_t parent_pid, uint32_t flags)
 {
-    struct task_identity *identity = sched_task_identity_prepare();
+    struct pid *identity = sched_task_identity_prepare();
     if (!identity) return -LINUX_ENOMEM;
     uint64_t lock_flags;
     kernel_spin_lock_irqsave(&scheduler_lock, &lock_flags);

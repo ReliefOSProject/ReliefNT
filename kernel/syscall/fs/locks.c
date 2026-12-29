@@ -288,7 +288,7 @@ int64_t syscall_record_lock(int fd, uint32_t command, uint64_t pointer)
         (query && user.type == LINUX_F_UNLCK) || (ofd && user.pid)) return -LINUX_EINVAL;
     int64_t start;
     if (user.whence == 0) start = 0;
-    else if (user.whence == 1) start = file->offset;
+    else if (user.whence == 1) start = file->filp.f_pos;
     else if (user.whence == 2 && (socket || device)) start = 0;
 #ifdef CONFIG_FUSE_FS
     else if (user.whence == 2 && (file->node.flags & STORAGE_NODE_FLAG_FUSE)) {

@@ -114,6 +114,7 @@ static int64_t syscall_ioctl_nonblock(struct task *task, int fd, uint64_t argume
     if (file) {
         if (enabled) file->flags |= RELIEFOS_O_NONBLOCK;
         else file->flags &= ~RELIEFOS_O_NONBLOCK;
+        file->filp.f_flags = task_file_status_flags(file);
     } else {
         struct task_pty_fd *entry;
         int ret = task_pty_ensure_fd(task, fd, &entry);

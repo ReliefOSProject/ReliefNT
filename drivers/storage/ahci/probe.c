@@ -1,9 +1,11 @@
+#include "../disk.h"
 #include <reliefnt/console.h>
 /* SPDX-License-Identifier: Apache-2.0 */
+#include <reliefnt/storage_request.h>
 #include "ahci.h"
 #include "../../../block/core/storage_core_api.h"
 #include <reliefnt/module.h>
-#include <reliefnt/pci.h>
+#include <linux/pci.h>
 #include <reliefnt/heap.h>
 #include <linux/errno.h>
 #include <stddef.h>
@@ -11,43 +13,44 @@
 struct ahci_disk {
     struct ahci_disk *next;
     struct ahci_hba_port *port;
-    struct block_device_registration registration;
+    struct storage_disk registration;
 };
 
-/** @brief Enter one ATA/ATAPI read using a pinned registration and owned DMA.
- * @param context Stable driver-owned disk. @param first First logical block.
- * @param count Registry-validated blocks. @param buffer Current writable bytes.
- * @return Zero or native errno including -EAGAIN. Caller owns transport lock
- * and exact block/code lifetime; no registry lock spans hardware access.
+/** @brief Dispatch one bounded request while the transport and disk are pinned.
+ * Every attempt completes here. Pending reads retain only device-owned storage.
  */
-static int ahci_disk_read(void *context,uint64_t first,uint32_t count,void *buffer)
+static blk_status_t ahci_queue_rq(struct blk_mq_hw_ctx *hctx, const struct blk_mq_queue_data *bd)
 {
-    struct ahci_disk *disk=context;
-    return disk->registration.info.flags&BLOCK_DEVICE_OPTICAL ?
-        ahci_read_atapi_blocks_retry(disk->port,first,count,buffer) :
-        ahci_read_lba_retry(disk->port,first,count,buffer);
+    struct request *rq = bd->rq;
+    struct ahci_disk *disk = hctx->queue->queuedata;
+    struct storage_extent x = {0};
+    blk_mq_start_request(rq);
+    int rc = storage_request_extent(rq, &x);
+    if (!rc) {
+        bool optical = disk->registration.info.flags & BLOCK_DEVICE_OPTICAL;
+        if (req_op(rq) == REQ_OP_FLUSH)
+            rc = optical ? 0 : ahci_flush_cache(disk->port);
+        else if (req_op(rq) == REQ_OP_WRITE)
+            rc = optical ? -EROFS : ahci_write_lba_retry(disk->port, x.first, x.count, x.buffer);
+        else
+            rc = optical ? ahci_read_atapi_blocks_retry(disk->port, x.first, x.count, x.buffer) :
+                           ahci_read_lba_retry(disk->port, x.first, x.count, x.buffer);
+    }
+    return storage_end_request(rq, rc);
 }
-/** @brief Write one registry-validated ATA extent via independently owned DMA.
- * @param context Stable disk. @param first First sector. @param count Sectors.
- * @param buffer Current readable bytes. @return Zero or native errno. Caller
- * holds transport exclusion and block/code lifetime; optical writes are gated.
- */
-static int ahci_disk_write(void *context,uint64_t first,uint32_t count,const void *buffer)
-{ return ahci_write_lba_retry(((struct ahci_disk *)context)->port,first,count,buffer); }
-/** @brief Flush a writable ATA registration after native filesystem writeback.
- * @param context Stable pinned disk under transport exclusion.
- * @return Zero or native errno; no registry lock spans device completion.
- */
-static int ahci_disk_flush(void *context)
-{ return ahci_flush_cache(((struct ahci_disk *)context)->port); }
+
+static const struct blk_mq_ops ahci_mq_ops = { .queue_rq = ahci_queue_rq };
+static const struct block_device_operations ahci_fops = {
+    .owner = THIS_MODULE,
+};
+
 /** @brief Discard only this port's pending task command without touching task memory.
  * @param context Stable pinned disk. @param pid Exiting task identity.
  * Transport exclusion supplied by caller; shared driver cancellation is idempotent.
  */
 static void ahci_disk_cancel(void *context,uint32_t pid)
 { (void)context;ahci_cancel_task(pid); }
-static const struct block_device_operations ahci_operations={.read=ahci_disk_read,
-    .write=ahci_disk_write,.flush=ahci_disk_flush,.cancel=ahci_disk_cancel};
+static const struct block_transport_operations ahci_operations = { .cancel = ahci_disk_cancel };
 
 /** @brief STOP all implemented engines before releasing any controller memory.
  * @param context Stable controller with new admission and external users closed.
@@ -58,12 +61,13 @@ static const struct block_device_operations ahci_operations={.read=ahci_disk_rea
 static int ahci_controller_stop(void *context)
 {
     struct ahci_controller *controller=context;int rc=0;
+    if (controller->stopped) return 0;
     ahci_interrupt_stop(controller);
     for(unsigned p=0;p<32;++p)if(controller->implemented&(1u<<p))
         if(ahci_stop_port(&controller->abar->ports[p]))rc=-EIO;
     if(!rc) {
-        uint16_t command=pci_config_read16(controller->bus,controller->slot,controller->function,4);
-        pci_config_write16(controller->bus,controller->slot,controller->function,4,command&~4u);
+        pci_clear_master(controller->pdev);
+        controller->stopped = true;
     }
     return rc;
 }
@@ -78,7 +82,10 @@ static void ahci_controller_release(void *context)
     for(unsigned p=0;p<32;++p)if(controller->implemented&(1u<<p))
         ahci_release_stopped_port(&controller->abar->ports[p]);
     while(controller->disks) {
-        struct ahci_disk *disk=controller->disks;controller->disks=disk->next;kernel_free(disk);
+        struct ahci_disk *disk = controller->disks;
+        controller->disks = disk->next;
+        storage_disk_del(&disk->registration);
+        kernel_free(disk);
     }
     pci_unmap_mmio(controller->abar,controller->bytes);kernel_free(controller);
 }
@@ -129,26 +136,30 @@ static int ahci_probe_disk(struct ahci_controller *controller,unsigned port)
     }
     info.device=block_device_allocate_number(optical);if(!info.device)return -ENOSPC;
     struct ahci_disk *disk=kernel_malloc(sizeof(*disk));if(!disk)return -ENOMEM;
-    *disk=(struct ahci_disk){.next=controller->disks,.port=p,.registration={.info=info,
-        .operations=&ahci_operations,.context=disk,.owner=THIS_MODULE}};
-    controller->disks=disk;
-    rc=register_block_device(&disk->registration);
+    *disk = (struct ahci_disk){.next=controller->disks, .port=p, .registration.info=info};
+    controller->disks = disk;
+    rc = storage_disk_add(&disk->registration, &controller->pdev->dev, &ahci_fops,
+                          &ahci_mq_ops, disk, &ahci_operations);
     if(!rc)console_info("[ahci] registered pci=%u:%u.%u port=%u blocks=%llu block_size=%u model=%s\n",
         info.bus,info.slot,info.function,port,(unsigned long long)info.blocks,info.block_size,info.model);
     return rc;
 }
 
 /** @brief Map only the implemented AHCI BAR extent and take over stopped engines.
- * @param device Exact class-validated PCI function, borrowed during probe.
+ * @param pdev Exact class-validated PCI function, borrowed during probe.
  * @return Zero or probe/STOP/allocation errno; failed STOP retains ledger/code.
  * Init task under execution ownership, before any registration is admitted.
  * ABAR is BAR5 (32-bit, last BAR); configuration offset 0x28 is never its high
  * word. Memory decode/BME ordering keeps firmware DMA off until STOP/owned CLBs.
  */
-static int ahci_probe_controller(const struct pci_device *device)
+static int ahci_probe_controller(struct pci_dev *pdev)
 {
-    uint16_t command=pci_config_read16(device->bus,device->slot,device->function,4);
-    pci_config_write16(device->bus,device->slot,device->function,4,(command|2u)&~4u);
+    struct pci_device identity = pci_native_identity(pdev);
+    const struct pci_device *device = &identity;
+    uint16_t command;
+    if (pci_read_config_word(pdev, PCI_COMMAND, &command) ||
+        pci_write_config_word(pdev, PCI_COMMAND, (command | PCI_COMMAND_MEMORY) & ~PCI_COMMAND_MASTER))
+        return -EIO;
     uint64_t bytes;
     struct ahci_hba_mem *abar=pci_map_device_bar_prefix(device,5,sizeof(*abar),&bytes);
     if(!abar)return bytes ? -ENOMEM : -EOPNOTSUPP;
@@ -165,7 +176,7 @@ static int ahci_probe_controller(const struct pci_device *device)
     }
     struct ahci_controller *controller=kernel_malloc(sizeof(*controller));
     if(!controller){pci_unmap_mmio(abar,bytes);return -ENOMEM;}
-    *controller=(struct ahci_controller){.abar=abar,.bytes=bytes,.implemented=implemented,
+    *controller=(struct ahci_controller){.pdev=pdev,.abar=abar,.bytes=bytes,.implemented=implemented,
         .bus=device->bus,.slot=device->slot,.function=device->function};
     int rc=module_add_resource(THIS_MODULE,ahci_controller_stop,ahci_controller_release,controller);
     if(rc){pci_unmap_mmio(abar,bytes);kernel_free(controller);return rc;}
@@ -173,7 +184,13 @@ static int ahci_probe_controller(const struct pci_device *device)
     for(unsigned p=0;p<32;++p)if(implemented&(1u<<p))abar->ports[p].ie=0;
     rc=ahci_controller_stop(controller);
     if(rc)return rc;
-    pci_config_write16(device->bus,device->slot,device->function,4,command|6u);
+    pci_set_master(pdev);
+    if (!pdev->is_busmaster) {
+        if (!THIS_MODULE) ahci_controller_release(controller);
+        return -EIO;
+    }
+    pci_set_drvdata(pdev, controller);
+    controller->stopped = false;
     for(unsigned p=0;p<32;++p)if(implemented&(1u<<p)) {
         struct ahci_hba_port *port=&abar->ports[p];
         unsigned det=port->ssts&AHCI_PORT_DET_MASK;
@@ -188,34 +205,68 @@ static int ahci_probe_controller(const struct pci_device *device)
     return 0;
 }
 
-/** @brief Discover AHCI functions during early builtin phase or native module init.
- * @return Zero when absent/probed, or first controller-level error triggering
- * native owner rollback. Init task after IRQ/MM; no filesystem/root probing.
- * The immutable registration gate prevents COMING code from admitting users.
- */
-static int ahci_init(void)
+static const struct pci_device_id ahci_ids[] = {
+    { PCI_DEVICE_CLASS(PCI_CLASS_STORAGE_SATA_AHCI, 0xffffff) },
+    { }
+};
+MODULE_DEVICE_TABLE(pci, ahci_ids);
+
+static int first_error;
+static unsigned int bound_controllers;
+
+static int ahci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
-    int rc=0;
-    for(unsigned bus=0;bus<256;++bus)for(unsigned slot=0;slot<32;++slot)for(unsigned function=0;function<8;++function) {
-        struct pci_device device;
-        if(pci_read_device(bus,slot,function,&device)){if(!function)break;continue;}
-        if(device.class_code==ATA_CLASS_MASS_STORAGE && device.subclass==ATA_SUBCLASS_SATA && device.prog_if==ATA_PROGIF_AHCI) {
-            int result=ahci_probe_controller(&device);
-            if(result) {
-                console_warn("[ahci] controller unavailable pci=%u:%u.%u error=%d\n",
-                    device.bus,device.slot,device.function,result);
-                if(!rc)rc=result;
-            }
-        }
+    (void)id;
+    int rc = ahci_probe_controller(pdev);
+    if (rc) {
+        if (!first_error) first_error = rc;
+        console_warn("[ahci] %s probe failed (%d)\n", pci_name(pdev), rc);
+    } else {
+        ++bound_controllers;
     }
     return rc;
 }
-/** @brief Finish module exit after registry admission and hardware/backing drain.
- * All fallible STOP work belongs to owner quiesce; no pointer remains published.
- */
-static void ahci_exit(void) { }
+
+static void ahci_remove(struct pci_dev *pdev)
+{
+    --bound_controllers;
+    struct ahci_controller *c = pci_get_drvdata(pdev);
+    pci_set_drvdata(pdev, NULL);
+    for (struct ahci_disk *disk = c->disks; disk; disk = disk->next)
+        storage_disk_del(&disk->registration);
+    /* The module ledger performs the fallible STOP before module_exit.
+     * Direct unbind must never release DMA still owned by a command. */
+    if (!ahci_controller_stop(c) && !THIS_MODULE) ahci_controller_release(c);
+}
+
+static struct pci_driver ahci_driver = {
+    .name = "ahci", .id_table = ahci_ids,
+    .probe = ahci_probe, .remove = ahci_remove,
+};
+
+/* Keep block-init ordering and report a hard probe failure when no function
+ * bound. A failed init does not receive module_exit, so unbind here. */
+static int ahci_init(void)
+{
+    first_error = 0;
+    int rc = pci_register_driver(&ahci_driver);
+    if (rc) return rc;
+    if (!bound_controllers && first_error) {
+        pci_unregister_driver(&ahci_driver);
+        return first_error;
+    }
+    return 0;
+}
+
+static void ahci_exit(void)
+{
+    pci_unregister_driver(&ahci_driver);
+}
+
 block_initcall(ahci_init);
 module_exit(ahci_exit);
 MODULE_LICENSE("Apache-2.0");
 MODULE_DESCRIPTION("ReliefNT AHCI ATA and ATAPI block transport");
+#ifndef MODULE
 MODULE_ALIAS("pci:v*d*sv*sd*bc01sc06i01*");
+#endif

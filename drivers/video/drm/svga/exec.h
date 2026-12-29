@@ -8,7 +8,7 @@
 struct svga_validation_refs;
 struct svga_context_change;
 struct svga_buffer;
-struct drm_sync_fence;
+struct dma_fence;
 
 /* Valid only under DRM execution ownership. Staged state and unique resource
  * references belong to the batch until commit or rollback. After commit the
@@ -24,7 +24,7 @@ struct svga_batch {
     struct svga_context *query_context;
     struct svga_buffer *query_buffer;
     struct svga_fence *fence;
-    struct drm_sync_fence *sync;
+    struct dma_fence *sync;
     uint64_t serial, submitted_tick;
     uint32_t sequence, table_need[SVGA_COTABLE_MAX];
     void *query_tail;
@@ -38,14 +38,14 @@ void svga_batch_surface_cleaned(struct svga_surface *surface);
 /* Retain an object used by a kernel command that does not use its bindings. */
 int svga_batch_pin_object(struct svga_batch *batch, struct svga_object *object);
 int svga_batch_pin_buffer(struct svga_batch *batch, struct svga_buffer *buffer);
-int svga_batch_bo(struct svga_batch *batch, struct drm_bo *bo, struct svga_buffer **out);
+int svga_batch_bo(struct svga_batch *batch, struct drm_gem_object *bo, struct svga_buffer **out);
 int svga_batch_handle(struct svga_batch *batch, uint32_t handle, struct svga_buffer **out);
 /* Borrow a MOB through the end of validation, keyed by a batch-pinned BO.
  * Close these leases after publication or rollback of the staged bindings. */
 int svga_batch_map_mob(struct svga_batch *batch, struct svga_buffer *buffer,
                        struct svga_region **out);
 void svga_batch_unmap_mobs(struct svga_batch *batch);
-struct drm_bo *svga_buffer_bo(const struct svga_buffer *buffer);
+struct drm_gem_object *svga_buffer_bo(const struct svga_buffer *buffer);
 void svga_buffer_get(struct svga_buffer *buffer);
 void svga_buffer_put(struct svga_buffer *buffer);
 void svga_buffer_fence(struct svga_buffer *buffer, uint32_t sequence);
@@ -66,8 +66,8 @@ int svga_query_end(struct svga_batch *batch, struct svga_context *context,
                     struct svga_buffer *buffer);
 void svga_query_finish(const struct svga_batch *batch, bool commit);
 /* 1 when legacy query writes to this BO are complete, 0 while pending. */
-int svga_query_poll(const struct drm_bo *bo, bool nowait);
-int svga_query_wait(const struct drm_bo *bo);
+int svga_query_poll(const struct drm_gem_object *bo, bool nowait);
+int svga_query_wait(const struct drm_gem_object *bo);
 int svga_validate_legacy(struct svga_batch *batch, const struct svga_packet *packet);
 int svga_validate_dx(struct svga_batch *batch, const struct svga_packet *packet);
 int svga_context_validate_bindings(struct svga_batch *batch, struct svga_context *context);

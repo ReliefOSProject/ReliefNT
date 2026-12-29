@@ -312,6 +312,11 @@ void task_discard_file_fd(struct task *task, int fd);
  * Execution-owned task context; promotion may allocate. Success transfers a table-owned reference into destination, later consumed by normal close.
  */
 int task_file_reference(struct task_file *destination, struct task_file *source);
+/** @brief Retain an existing OFD in the lowest free descriptor at or above minimum.
+ * @return New fd or negative errno. Execution-owned, no new opener credentials.
+ */
+int task_install_fd_reference(struct task *task, int minimum, struct task_file *source,
+                              uint32_t fd_flags);
 /**
  * @brief Acquire a transient canonical OFD reference, promoting inline state if needed.
  * @param source Borrowed live descriptor/OFD, stable against concurrent close.
@@ -377,6 +382,7 @@ static inline struct vfs_namespace *task_lookup_namespace(const struct task *tas
 int64_t syscall_regular_io(struct task *task, struct task_file *file,
                            uint64_t buffer, uint64_t count, uint64_t position,
                            bool writing, bool positional);
+void task_regular_file_init(struct task_file *file);
 
 /** @brief Release a regular-I/O stage after its provider request is drained.
  * @param task Execution-owned owner, nullable. A pending provider must first be

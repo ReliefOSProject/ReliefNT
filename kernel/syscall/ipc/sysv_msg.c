@@ -93,8 +93,8 @@ static int msg_prepare_output(struct task *task, uint64_t address, uint64_t size
 static bool msg_in_group(const struct task *task, uint32_t group)
 {
     if (task->fsgid == group) return true;
-    if (task->groups) for (uint32_t i = 0; i < task->groups->count; ++i)
-        if (task->groups->ids[i] == group) return true;
+    if (task->groups) for (int i = 0; i < task->groups->ngroups; ++i)
+        if (task->groups->gid[i].val == group) return true;
     return false;
 }
 

@@ -395,8 +395,7 @@ int hda_wait_register(struct hda_controller *c, uint32_t offset,
  */
 void hda_pci_write_command(struct hda_controller *c, uint16_t command)
 {
-    c->api->pci_write16(c->dev.bus, c->dev.slot, c->dev.function,
-                        HDA_PCI_COMMAND, command);
+    (void)pci_write_config_word(c->pdev, PCI_COMMAND, command);
 }
 
 /** @brief Find and size the first usable memory BAR while the PCI function is quiesced.
@@ -415,43 +414,44 @@ void hda_pci_write_command(struct hda_controller *c, uint16_t command)
 int hda_find_bar(struct hda_controller *c, uint64_t *out_base,
                         uint64_t *out_size)
 {
-    const struct reliefos_driver_kernel_api *api = c->api;
-    uint16_t original = api->pci_read16(c->dev.bus, c->dev.slot, c->dev.function,
-                                        HDA_PCI_COMMAND);
+    struct pci_dev *dev = c->pdev;
+    uint16_t original, check;
+    if (pci_read_config_word(dev, PCI_COMMAND, &original) || original == UINT16_MAX)
+        return -EIO;
     c->pci_command_original = original;
     c->pci_command_valid = 1u;
-    hda_pci_write_command(c, (uint16_t)(original & (uint16_t)~HDA_PCI_COMMAND_DECODE));
-    if (api->pci_read16(c->dev.bus, c->dev.slot, c->dev.function,
-                        HDA_PCI_COMMAND) & HDA_PCI_COMMAND_DECODE) {
+    hda_pci_write_command(c, original & ~HDA_PCI_COMMAND_DECODE);
+    if (pci_read_config_word(dev, PCI_COMMAND, &check) || (check & HDA_PCI_COMMAND_DECODE)) {
         hda_pci_write_command(c, original);
         return -EIO;
     }
 
     int result = -ENODEV;
     for (uint32_t index = 0; index < 6u; ++index) {
-        uint8_t offset = (uint8_t)(HDA_PCI_BAR0 + index * 4u);
-        uint32_t low = api->pci_read32(c->dev.bus, c->dev.slot, c->dev.function, offset);
-        if (!low) continue;
-        if (low & 1u) continue;
-        uint32_t type = (low >> 1) & 3u;
-        bool is_64 = type == 2u;
-        if (type != 0u && !is_64) continue;
+        int offset = PCI_BASE_ADDRESS_0 + index * 4;
+        uint32_t low, high = 0, mask_low, mask_high = 0;
+        if (pci_read_config_dword(dev, offset, &low)) {
+            result = -EIO;
+            break;
+        }
+        if (!low || (low & PCI_BASE_ADDRESS_SPACE_IO)) continue;
+        uint32_t type = low & PCI_BASE_ADDRESS_MEM_TYPE_MASK;
+        bool is_64 = type == PCI_BASE_ADDRESS_MEM_TYPE_64;
+        if (type != PCI_BASE_ADDRESS_MEM_TYPE_32 && !is_64) continue;
         if (is_64 && index == 5u) continue;
-        uint32_t high = is_64 ? api->pci_read32(c->dev.bus, c->dev.slot,
-                                                 c->dev.function,
-                                                 (uint8_t)(offset + 4u)) : 0u;
-
-        api->pci_write32(c->dev.bus, c->dev.slot, c->dev.function, offset, UINT32_MAX);
-        if (is_64) api->pci_write32(c->dev.bus, c->dev.slot, c->dev.function,
-                                    (uint8_t)(offset + 4u), UINT32_MAX);
-        uint32_t mask_low = api->pci_read32(c->dev.bus, c->dev.slot,
-                                            c->dev.function, offset);
-        uint32_t mask_high = is_64 ? api->pci_read32(c->dev.bus, c->dev.slot,
-                                                      c->dev.function,
-                                                      (uint8_t)(offset + 4u)) : 0u;
-        if (is_64) api->pci_write32(c->dev.bus, c->dev.slot, c->dev.function,
-                                    (uint8_t)(offset + 4u), high);
-        api->pci_write32(c->dev.bus, c->dev.slot, c->dev.function, offset, low);
+        if (is_64 && pci_read_config_dword(dev, offset + 4, &high)) {
+            result = -EIO;
+            break;
+        }
+        int error = pci_write_config_dword(dev, offset, UINT32_MAX) ||
+                    (is_64 && pci_write_config_dword(dev, offset + 4, UINT32_MAX)) ||
+                    pci_read_config_dword(dev, offset, &mask_low) ||
+                    (is_64 && pci_read_config_dword(dev, offset + 4, &mask_high));
+        if (is_64 && pci_write_config_dword(dev, offset + 4, high)) error = 1;
+        if (pci_write_config_dword(dev, offset, low) || error) {
+            result = -EIO;
+            break;
+        }
         if (!mask_low && !mask_high) {
             if (is_64) ++index;
             continue;

@@ -177,6 +177,7 @@ uint64_t mm_alloc_pages(uint32_t page_count);
  * @return Physical address, or 0; IRQ-safe scan/claim, no sleeping; caller frees.
  */
 uint64_t mm_alloc_pages_below(uint32_t page_count, uint64_t mask);
+uint64_t mm_alloc_aligned_pages_below(uint32_t count, uint64_t mask);
 /**
  * @brief Release one owned physical page reference.
  * @param phys Nonzero aligned physical page; absent, free and reserved pages are ignored.

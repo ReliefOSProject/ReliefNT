@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # The child owns its local members; native Kbuild links one complete provider.
 obj-$(CONFIG_DRM) := drm.o
-drm-y := sync.o memory.o services.o event_io.o file_ops.o mapping.o drm_bo.o drm_device.o drm_faildiag.o drm_file.o drm_ioctl.o drm_kms.o drm_prime.o
+drm-y := sync.o drm_syncobj.o memory.o services.o event_io.o file_ops.o mapping.o drm_bo.o drm_device.o drm_managed.o drm_faildiag.o drm_file.o drm_ioctl.o drm_kms.o drm_prime.o
+drm-y += drm_atomic.o drm_atomic_state.o drm_atomic_uapi.o drm_event.o drm_gem.o drm_mode_config.o drm_pipeline.o drm_modes.o drm_framebuffer.o drm_property.o
 include $(src)/virtio/Kbuild
+drm-y += drm_rect.o drm_atomic_helper.o drm_single.o
 drm-$(CONFIG_DRM_VIRTIO_GPU) += $(addprefix virtio/,$(drm-virtio-y))
 
 include $(src)/svga/Kbuild

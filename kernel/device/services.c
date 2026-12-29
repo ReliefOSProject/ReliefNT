@@ -75,7 +75,7 @@ static void legacy_netdev_info(void *context, struct e1000_info *out)
 static const struct reliefnt_netdev_ops legacy_netdev_ops = {
     RELIEFNT_NETDEV_OPS_VERSION, sizeof(struct reliefnt_netdev_ops),
     legacy_netdev_ready, legacy_netdev_mac, legacy_netdev_send,
-    legacy_netdev_poll, legacy_netdev_info
+    legacy_netdev_poll, legacy_netdev_info, NULL
 };
 /**
  * @brief Bind the currently-loading driver's mouse ops as the active mouse backend.
@@ -444,6 +444,29 @@ int driver_register_netdev(const struct reliefnt_netdev_ops *ops, void *context,
 }
 EXPORT_SYMBOL(driver_register_netdev);
 
+/** @copydoc driver_unregister_netdev */
+int driver_unregister_netdev(uint32_t ifindex, void *context)
+{
+    uint64_t flags;
+    kernel_spin_lock_irqsave(&manager_service_lock, &flags);
+    struct netdev_binding **link = &netdev_bindings;
+    while (*link && ((*link)->ifindex != ifindex || (*link)->context != context))
+        link = &(*link)->next;
+    struct netdev_binding *binding = *link;
+    if (!binding || (binding->owner != (uint32_t)cleanup_slot &&
+                     (binding->published || binding->owner != (uint32_t)loading_slot))) {
+        kernel_spin_unlock_irqrestore(&manager_service_lock, flags);
+        return binding ? -EBUSY : -ENODEV;
+    }
+    *link = binding->next;
+    kernel_spin_unlock_irqrestore(&manager_service_lock, flags);
+    if (binding->published)
+        net_device_detached(ifindex);
+    kernel_free(binding);
+    return 0;
+}
+EXPORT_SYMBOL(driver_unregister_netdev);
+
 #ifdef CONFIG_WLAN
 /** @copydoc driver_register_wlan_netdev */
 int driver_register_wlan_netdev(const struct reliefnt_netdev_ops *ops,
@@ -779,6 +802,18 @@ void netdev_get_info(uint32_t ifindex, struct e1000_info *out)
     uint32_t owner=b->owner;
     b->ops.get_info(b->context,out);
     driver_manager_service_unpin(owner);
+}
+
+/** @copydoc netdev_get_drvinfo */
+int netdev_get_drvinfo(uint32_t ifindex,struct ethtool_drvinfo *out)
+{
+    if(!out)return -EINVAL;
+    struct netdev_binding *binding=netdev_pin(ifindex);
+    if(!binding)return -ENODEV;
+    uint32_t owner=binding->owner;
+    int rc=binding->ops.get_drvinfo ? binding->ops.get_drvinfo(binding->context,out) : -EOPNOTSUPP;
+    driver_manager_service_unpin(owner);
+    return rc;
 }
 
 /** @brief Copy counters for a live exact identity without entering provider code.

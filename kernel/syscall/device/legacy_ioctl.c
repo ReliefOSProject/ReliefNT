@@ -7,6 +7,7 @@ extern int64_t task_inotify_fionread(struct task *, const struct task_file *, ui
 #include <reliefnt/net_udp.h>
 #include <reliefnt/net_packet.h>
 #include <linux/if.h>
+#include <linux/blkdev.h>
 #include <linux/socket.h>
 
 /** @brief Prepare one actual fixed ioctl operand before device side effects.
@@ -43,16 +44,18 @@ struct block_size_receipt {
 };
 
 /** @brief Retain completed block geometry while preparing its user output.
- * @param task Current syscall owner. @param disk Original OFD's disk identity.
+ * @param task Current syscall owner. @param bdev Pinned queue for alignment.
+ * @param disk Original OFD's disk identity.
  * @param partition Original OFD's partition selector. @param request Size ABI.
  * @param address Original output address. @return Zero, errno or private wait.
  * Pending provider callbacks resume before any new page-in; after completion
  * only this task's completed storage owner is released. The lookup scope owns
  * the result through retries and common cancellation, without a user alias.
  */
-static int block_ioctl_size(struct task *task,uint32_t disk,int32_t partition,
+static int block_ioctl_size(struct task *task,struct block_device *bdev,uint32_t disk,int32_t partition,
                             uint64_t request,uint64_t address)
 {
+    size_t width=request==BLKALIGNOFF ? sizeof(int) : sizeof(uint64_t);
     struct task_lookup_path *slot=NULL;int rc=task_lookup_scope_next(task,&slot);
     if(rc)return rc;
     struct block_size_receipt temporary={0};
@@ -63,9 +66,9 @@ static int block_ioctl_size(struct task *task,uint32_t disk,int32_t partition,
             return -RELIEFOS_EINVAL;
     } else {
         if(!address)return -RELIEFOS_EFAULT;
-        rc=legacy_ioctl_prepare(address,sizeof(uint64_t),false,-RELIEFOS_EFAULT);
+        rc=legacy_ioctl_prepare(address,width,false,-RELIEFOS_EFAULT);
         if(rc)return rc;
-        if(!user_range_ok(address,sizeof(uint64_t)))return -RELIEFOS_EFAULT;
+        if(!user_range_ok(address,width))return -RELIEFOS_EFAULT;
         receipt=slot ? kernel_malloc(sizeof(*receipt)) : &temporary;
         if(!receipt)return -RELIEFOS_ENOMEM;
         *receipt=(struct block_size_receipt){.address=address,.request=request,
@@ -76,14 +79,16 @@ static int block_ioctl_size(struct task *task,uint32_t disk,int32_t partition,
         uint64_t first_lba=0,sectors=0;
         rc=storage_disk_block_info(disk,partition,&first_lba,&sectors);
         if(rc<0)return rc;
-        receipt->value=request==BLKGETSIZE64 ? sectors*512ULL : sectors;
+        if(request==BLKALIGNOFF)
+            receipt->value=(uint32_t)queue_limit_alignment_offset(&bdev_get_queue(bdev)->limits,first_lba);
+        else receipt->value=request==BLKGETSIZE64 ? sectors*512ULL : sectors;
         receipt->complete=true;
         storage_release_task_io(task->pid);
     }
-    rc=legacy_ioctl_prepare(address,sizeof(uint64_t),true,-RELIEFOS_EFAULT);
+    rc=legacy_ioctl_prepare(address,width,true,-RELIEFOS_EFAULT);
     if(rc)return rc;
-    if(!user_range_writable(address,sizeof(uint64_t)))return -RELIEFOS_EFAULT;
-    *(uint64_t *)(uintptr_t)address=receipt->value;
+    if(!user_range_writable(address,width))return -RELIEFOS_EFAULT;
+    __builtin_memcpy((void *)(uintptr_t)address,&receipt->value,width);
     return 0;
 }
 
@@ -304,31 +309,41 @@ int64_t syscall_legacy_ioctl(uint64_t number, uint64_t a0, uint64_t a1, uint64_t
                 *(uint64_t *)(uintptr_t)a2 = sequence;
                 return 0;
             }
-            if (a1 == BLKGETSIZE64 || a1 == BLKGETSIZE) {
+            struct block_device *bdev=file->block_ref.device;
+            if (a1 == BLKALIGNOFF && !bdev) return -RELIEFOS_ENODEV;
+            if (a1 == BLKGETSIZE64 || a1 == BLKGETSIZE || a1 == BLKALIGNOFF) {
 #ifdef CONFIG_SWAP
-                return block_ioctl_size(task,disk_id,partition_index,a1,a2);
+                return block_ioctl_size(task,bdev,disk_id,partition_index,a1,a2);
 #else
-                if (!a2 || !user_range_ok(a2, sizeof(uint64_t))) {
-                    return -RELIEFOS_EFAULT;
-                }
-                {
-                    int ret = storage_disk_block_info(disk_id, partition_index,
-                                                      &first_lba, &sector_count);
-                    if (ret < 0) return ret;
-                }
-                *(uint64_t *)(uintptr_t)a2 = a1 == BLKGETSIZE64
-                                                  ? sector_count * 512ULL
-                                                  : sector_count;
+                size_t width=a1==BLKALIGNOFF ? sizeof(int) : sizeof(uint64_t);
+                if (!a2 || !user_range_writable(a2,width)) return -RELIEFOS_EFAULT;
+                int ret=storage_disk_block_info(disk_id,partition_index,&first_lba,&sector_count);
+                if (ret<0) return ret;
+                uint64_t value=a1==BLKGETSIZE64 ? sector_count*512ULL : sector_count;
+                if (a1==BLKALIGNOFF)
+                    value=(uint32_t)queue_limit_alignment_offset(&bdev_get_queue(bdev)->limits,first_lba);
+                __builtin_memcpy((void *)(uintptr_t)a2,&value,width);
                 return 0;
 #endif
             }
-            if (a1 == BLKSSZGET) {
-                IOCTL_PREPARE(a2, sizeof(int), true, -RELIEFOS_EFAULT);
-                if (!a2 || !user_range_writable(a2, sizeof(int))) return -RELIEFOS_EFAULT;
-                struct block_device_info info;
-                int result = block_device_info(&file->block_ref, &info);
-                if (result) return result;
-                *(int *)(uintptr_t)a2 = info.block_size;
+            if (a1==BLKSSZGET || a1==BLKPBSZGET || a1==BLKSECTGET ||
+                a1==BLKIOMIN || a1==BLKIOOPT || a1==BLKDISCARDZEROES) {
+                if (!bdev) return -RELIEFOS_ENODEV;
+                size_t width=a1==BLKSECTGET ? sizeof(uint16_t) : sizeof(uint32_t);
+                IOCTL_PREPARE(a2,width,true,-RELIEFOS_EFAULT);
+                if (!a2 || !user_range_writable(a2,width)) return -RELIEFOS_EFAULT;
+                uint32_t value=0;
+                switch (a1) {
+                case BLKSSZGET: value=bdev_logical_block_size(bdev); break;
+                case BLKPBSZGET: value=bdev_physical_block_size(bdev); break;
+                case BLKIOMIN: value=bdev_io_min(bdev); break;
+                case BLKIOOPT: value=bdev_io_opt(bdev); break;
+                case BLKSECTGET:
+                    value=queue_max_sectors(bdev_get_queue(bdev));
+                    if (value>UINT16_MAX) value=UINT16_MAX;
+                    break;
+                }
+                __builtin_memcpy((void *)(uintptr_t)a2,&value,width);
                 return 0;
             }
             if (a1 == BLKROGET) {

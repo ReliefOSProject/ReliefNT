@@ -31,9 +31,23 @@ struct device_mapping_info {
     /* Splits share the backing; moves preserve offsets and never expand it. */
     bool can_split,can_move;
     struct device_mapping_access *access;
+    /* Non-null for drivers using the Linux mmap and fault callbacks. */
+    struct vm_area_struct *linux_vma;
+    bool faultable;
 };
 struct device_mapping;
 struct task;
+struct task_vma;
+
+/** @brief Finish or discard pages staged by a file_operations mmap callback. */
+int device_mmap_finish(struct vm_area_struct *vma, int result);
+/** @brief Transfer the initial driver state to the first installed VMA. */
+void device_vma_install(struct task_vma *vma);
+/** @brief Start or retire a VMA slice while the mapping pins the driver. */
+void device_vma_open(struct task_vma *vma);
+void device_vma_close(struct task_vma *vma);
+/** @brief Resolve one missing page in the actual VMA, without prefaulting peers. */
+int device_vma_fault(struct task_vma *vma, uint64_t address, bool write);
 
 /** @brief Admit CPU access before installing pages for a demand-backed VMA.
  * @param mapping Retained view with a demand-access provider.
@@ -52,6 +66,7 @@ int device_mapping_revoke_cpu(struct device_mapping_access *access);
 /** A retained DEVICE page and cache-compatible supervisor alias. */
 struct device_user_page {
     struct device_mapping *mapping;
+    struct vm_area_struct *alias_vma;
     void *alias;
     uint64_t offset;
     bool temporary;

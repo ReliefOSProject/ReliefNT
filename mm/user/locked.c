@@ -243,6 +243,7 @@ static int mm_lock_prepare_slices(struct task *task, uint64_t start, uint64_t en
         slices[*count] = *first;
         if (mm_lock_retain_slice(&slices[*count], first) < 0) return -RELIEFOS_ENOMEM;
         slices[*count].end = start;
+        device_vma_open(&slices[*count]);
         ++*count;
     }
     if (last && last->end > end) {
@@ -250,6 +251,7 @@ static int mm_lock_prepare_slices(struct task *task, uint64_t start, uint64_t en
         if (mm_lock_retain_slice(&slices[*count], last) < 0) return -RELIEFOS_ENOMEM;
         slices[*count].start = end;
         mm_lock_slice_offset(&slices[*count], last);
+        device_vma_open(&slices[*count]);
         ++*count;
     }
     return 0;

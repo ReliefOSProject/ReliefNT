@@ -91,16 +91,19 @@ uint32_t kthread_dispatch(uint32_t budget)
         sched_kernel_context_leave(t->task,&previous);
         __atomic_store_n(&kthread_active[cpu],NULL,__ATOMIC_RELEASE);
         kernel_spin_lock_irqsave(&kthread_lock,&flags);t->running=false;
-        if(t->finished) {
+        bool retired=t->finished;
+        if(retired) {
             if(t->admitted){module_execution_put(t->owner);t->admitted=false;}
-            __atomic_store_n(&t->exited,true,__ATOMIC_RELEASE);
         } else if(t->task->state==TASK_READY || t->wake_pending || t->stop) {
             /* A wake only satisfies an already-published sleep. Preserve it
              * across an intervening IRQ/yield before the sleep predicate. */
             if(t->task->state==TASK_BLOCKED)t->wake_pending=false;
             t->deadline=0;kthread_enqueue_locked(t);
         }
-        kernel_spin_unlock_irqrestore(&kthread_lock,flags);++count;
+        kernel_spin_unlock_irqrestore(&kthread_lock,flags);
+        /* Waking joiners can reacquire kthread_lock. No access to t follows. */
+        if(retired)complete_all(&t->exited);
+        ++count;
     }
     return count;
 }

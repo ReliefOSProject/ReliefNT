@@ -31,7 +31,7 @@ struct svga_page_table {
 
 struct svga_region {
     struct svga_region *next;
-    struct drm_bo *bo;
+    struct drm_gem_object *bo;
     uint64_t physical, descriptor;
     struct svga_page_table pt;
     enum svga_region_type type;
@@ -95,13 +95,13 @@ static void region_id_free(uint64_t *bitmap, uint32_t id)
     bitmap[id / SVGA_WORD_BITS] &= ~(UINT64_C(1) << (id % SVGA_WORD_BITS));
 }
 
-static struct svga_region **region_bucket(enum svga_region_type type, const struct drm_bo *bo)
+static struct svga_region **region_bucket(enum svga_region_type type, const struct drm_gem_object *bo)
 {
     uintptr_t hash = (uintptr_t)bo >> 4;
     return &dma.bound[(hash ^ (hash >> 8) ^ type) % SVGA_REGION_BUCKETS];
 }
 
-static struct svga_region **region_link(enum svga_region_type type, const struct drm_bo *bo)
+static struct svga_region **region_link(enum svga_region_type type, const struct drm_gem_object *bo)
 {
     struct svga_region **link = region_bucket(type, bo);
     while (*link && ((*link)->bo != bo || (*link)->type != type))
@@ -401,7 +401,7 @@ static void region_free(struct svga_region *region)
     if (region->descriptor)
         mm_free_pages(region->descriptor, 1);
     if (region->bo)
-        drm_bo_put(region->bo);
+        drm_gem_object_put(region->bo);
     else if (region->physical)
         mm_free_pages(region->physical, region->pages);
     drm_async_free(region);
@@ -439,7 +439,7 @@ static int reclaim_regions(enum svga_region_type type, uint32_t need)
     }
 }
 
-static int bind_region(enum svga_region_type type, struct drm_bo *bo,
+static int bind_region(enum svga_region_type type, struct drm_gem_object *bo,
                        uint32_t bytes, struct svga_region **out)
 {
     *out = NULL;
@@ -497,7 +497,7 @@ static int bind_region(enum svga_region_type type, struct drm_bo *bo,
     *used += pages;
     *region = (struct svga_region){.type = type, .pages = pages, .id = id, .bo = bo, .users = 1};
     if (bo) {
-        drm_bo_get(bo);
+        drm_gem_object_get(bo);
         region->physical = drm_bo_page_physical(bo, 0);
     } else if (type == SVGA_REGION_GMR && !dma.gmr2) {
         region->physical = mm_alloc_pages_below(pages, SVGA_GMR1_BYTE_MASK);
@@ -530,7 +530,7 @@ static int bind_region(enum svga_region_type type, struct drm_bo *bo,
     return 0;
 }
 
-int svga_region_bind(enum svga_region_type type, struct drm_bo *bo,
+int svga_region_bind(enum svga_region_type type, struct drm_gem_object *bo,
                      struct svga_region **out)
 {
     uint64_t size = drm_bo_size(bo);
@@ -561,7 +561,7 @@ void *svga_region_pixels(const struct svga_region *region)
     return mm_phys_to_virt(region->physical);
 }
 
-struct drm_bo *svga_region_bo(const struct svga_region *region)
+struct drm_gem_object *svga_region_bo(const struct svga_region *region)
 {
     return region ? region->bo : NULL;
 }

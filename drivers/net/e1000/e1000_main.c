@@ -1,9 +1,9 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 #include <reliefos/driver.h>
-
-#include <reliefnt/pci.h>
-#include <reliefnt/heap.h>
-#include <reliefnt/lock.h>
-#include <reliefnt/net_device.h>
+#include <linux/dma-mapping.h>
+#include <linux/etherdevice.h>
+#include <linux/io.h>
+#include <linux/pci.h>
 
 static const struct reliefos_driver_kernel_api *kernel_api;
 
@@ -15,16 +15,6 @@ static void e1000_log(enum console_log_level level, const char *message)
     if (kernel_api && kernel_api->console_log)
         kernel_api->console_log(level, "[e1000] %s\n", message);
 }
-
-#define mm_alloc_pages(pages) kernel_api->alloc_pages((pages))
-#define mm_free_pages(address, pages) kernel_api->free_pages((address), (pages))
-#define mm_phys_to_virt(address) kernel_api->phys_to_virt((address))
-#define pci_config_read16(bus, slot, function, offset) \
-    kernel_api->pci_read16((bus), (slot), (function), (offset))
-#define pci_config_write16(bus, slot, function, offset, value) \
-    kernel_api->pci_write16((bus), (slot), (function), (offset), (value))
-#define pci_config_read32(bus, slot, function, offset) \
-    kernel_api->pci_read32((bus), (slot), (function), (offset))
 
 #define E1000_VENDOR_INTEL 0x8086u
 #define E1000_DEVICE_82540EM 0x100eu
@@ -74,10 +64,6 @@ static void e1000_log(enum console_log_level level, const char *message)
 #define E1000_TX_CMD_IFCS 0x02u
 #define E1000_TX_CMD_RS 0x08u
 
-#define PCI_COMMAND_IO 0x0001u
-#define PCI_COMMAND_MEMORY 0x0002u
-#define PCI_COMMAND_BUS_MASTER 0x0004u
-
 /* Linux e1000's default accommodates receive bursts while a task is running. */
 #define E1000_RX_COUNT 256u
 #define E1000_RX_REFILL_BATCH 8u
@@ -109,31 +95,31 @@ _Static_assert(E1000_RX_COUNT * sizeof(struct e1000_rx_desc) <= 4096,
 _Static_assert(E1000_TX_COUNT * sizeof(struct e1000_tx_desc) <= 4096,
                "TX descriptors must fit their allocated page");
 
-struct module_e1000_info {
-    uint32_t present;
-    uint32_t active;
-    uint16_t vendor_id;
-    uint16_t device_id;
-    uint8_t bus;
-    uint8_t slot;
-    uint8_t function;
-    uint8_t mac[6];
+static const struct pci_device_id e1000_ids[] = {
+    { PCI_DEVICE(E1000_VENDOR_INTEL, E1000_DEVICE_82540EM), .class = 0x020000, .class_mask = 0xffff00 },
+    { PCI_DEVICE(E1000_VENDOR_INTEL, E1000_DEVICE_82545EM), .class = 0x020000, .class_mask = 0xffff00 },
+    { PCI_DEVICE(E1000_VENDOR_INTEL, E1000_DEVICE_82543GC), .class = 0x020000, .class_mask = 0xffff00 },
+    { PCI_DEVICE(E1000_VENDOR_INTEL, E1000_DEVICE_82544GC), .class = 0x020000, .class_mask = 0xffff00 },
+    { }
 };
+MODULE_DEVICE_TABLE(pci, e1000_ids);
 
 struct e1000_state {
     struct e1000_state *next;
-    uint32_t present;
+    bool retained;
     uint32_t active;
     uint32_t pci_command_valid;
     uint16_t pci_command_original;
-    struct pci_device pci;
+    struct pci_dev *pdev;
+    struct net_device *netdev;
+    struct napi_struct napi;
     uintptr_t mmio_base;
     volatile struct e1000_rx_desc *rx;
     volatile struct e1000_tx_desc *tx;
-    uint64_t rx_phys;
-    uint64_t tx_phys;
-    uint64_t rx_buf_phys[E1000_RX_COUNT];
-    uint64_t tx_buf_phys[E1000_TX_COUNT];
+    dma_addr_t rx_phys;
+    dma_addr_t tx_phys;
+    dma_addr_t rx_buf_phys[E1000_RX_COUNT];
+    dma_addr_t tx_buf_phys[E1000_TX_COUNT];
     uint8_t *rx_buf[E1000_RX_COUNT];
     uint8_t *tx_buf[E1000_TX_COUNT];
     uint32_t rx_index;
@@ -147,47 +133,36 @@ struct e1000_state {
 };
 
 static struct e1000_state *devices;
+static int probe_error, stop_error;
+static bool registered;
 
 static void e1000_cpu_relax(void)
 {
     __asm__ volatile("pause");
 }
 
-static void e1000_memzero(void *dst, uint32_t len)
-{
-    uint8_t *p = (uint8_t *)dst;
-    while (len--) {
-        *p++ = 0;
-    }
-}
-
 static uint32_t e1000_reg_read(struct e1000_state *d, uint32_t offset)
 {
-    return *(volatile uint32_t *)(d->mmio_base + offset);
+    return readl((const void __iomem *)(d->mmio_base + offset));
 }
 
 static void e1000_reg_write(struct e1000_state *d, uint32_t offset, uint32_t value)
 {
-    *(volatile uint32_t *)(d->mmio_base + offset) = value;
+    writel(value, (void __iomem *)(d->mmio_base + offset));
 }
 
 /** @brief Read the full physical address of an assigned memory BAR0.
  * @param dev Borrowed PCI identity. @return Physical BAR base, or zero for I/O.
  * The provider validates and maps the extent before any register is accessed.
  */
-static uint64_t e1000_bar0_mmio(const struct pci_device *dev)
+static uint64_t e1000_bar0_mmio(struct pci_dev *dev)
 {
-    uint32_t bar0 = pci_config_read32(dev->bus, dev->slot, dev->function, 0x10);
-    uint64_t addr;
-    if (bar0 & 0x1u) {
-        return 0;
-    }
-    addr = (uint64_t)(bar0 & ~0x0fu);
-    if ((bar0 & 0x6u) == 0x4u) {
-        uint32_t high = pci_config_read32(dev->bus, dev->slot, dev->function, 0x14);
-        addr |= (uint64_t)high << 32;
-    }
-    return addr;
+    uint32_t low, high = 0;
+    if (pci_read_config_dword(dev, PCI_BASE_ADDRESS_0, &low) ||
+        (low & PCI_BASE_ADDRESS_SPACE_IO)) return 0;
+    if ((low & PCI_BASE_ADDRESS_MEM_TYPE_MASK) == PCI_BASE_ADDRESS_MEM_TYPE_64 &&
+        pci_read_config_dword(dev, PCI_BASE_ADDRESS_1, &high)) return 0;
+    return ((uint64_t)high << 32) | (low & PCI_BASE_ADDRESS_MEM_MASK);
 }
 
 static int e1000_read_mac(struct e1000_state *d)
@@ -235,56 +210,25 @@ static int e1000_read_mac(struct e1000_state *d)
  */
 static int e1000_alloc_rings(struct e1000_state *d)
 {
-    d->rx_phys = mm_alloc_pages(1);
-    d->tx_phys = mm_alloc_pages(1);
-    if (!d->rx_phys || !d->tx_phys) {
-        e1000_release_rings(d);
-        return -1;
-    }
-    d->rx = (volatile struct e1000_rx_desc *)mm_phys_to_virt(d->rx_phys);
-    d->tx = (volatile struct e1000_tx_desc *)mm_phys_to_virt(d->tx_phys);
-    if (!d->rx || !d->tx) {
-        e1000_release_rings(d);
-        return -1;
-    }
-    e1000_memzero((void *)d->rx, 4096);
-    e1000_memzero((void *)d->tx, 4096);
-
+    struct device *dev = &d->pdev->dev;
+    d->rx = dma_alloc_coherent(dev, 4096, &d->rx_phys, GFP_KERNEL);
+    d->tx = dma_alloc_coherent(dev, 4096, &d->tx_phys, GFP_KERNEL);
+    if (!d->rx || !d->tx) goto fail;
     for (uint32_t i = 0; i < E1000_RX_COUNT; ++i) {
-        uint64_t phys = mm_alloc_pages(1);
-        if (!phys) {
-            e1000_release_rings(d);
-            return -1;
-        }
-        d->rx_buf[i] = (uint8_t *)mm_phys_to_virt(phys);
-        if (!d->rx_buf[i]) {
-            mm_free_pages(phys, 1);
-            e1000_release_rings(d);
-            return -1;
-        }
-        d->rx_buf_phys[i] = phys;
-        e1000_memzero(d->rx_buf[i], E1000_BUFFER_SIZE);
-        d->rx[i].addr = phys;
-        d->rx[i].status = 0;
+        d->rx_buf[i] = dma_alloc_coherent(dev, E1000_BUFFER_SIZE, &d->rx_buf_phys[i], GFP_KERNEL);
+        if (!d->rx_buf[i]) goto fail;
+        d->rx[i].addr = d->rx_buf_phys[i];
     }
     for (uint32_t i = 0; i < E1000_TX_COUNT; ++i) {
-        uint64_t phys = mm_alloc_pages(1);
-        if (!phys) {
-            e1000_release_rings(d);
-            return -1;
-        }
-        d->tx_buf[i] = (uint8_t *)mm_phys_to_virt(phys);
-        if (!d->tx_buf[i]) {
-            mm_free_pages(phys, 1);
-            e1000_release_rings(d);
-            return -1;
-        }
-        d->tx_buf_phys[i] = phys;
-        e1000_memzero(d->tx_buf[i], E1000_BUFFER_SIZE);
-        d->tx[i].addr = phys;
+        d->tx_buf[i] = dma_alloc_coherent(dev, E1000_BUFFER_SIZE, &d->tx_buf_phys[i], GFP_KERNEL);
+        if (!d->tx_buf[i]) goto fail;
+        d->tx[i].addr = d->tx_buf_phys[i];
         d->tx[i].status = E1000_TX_STATUS_DD;
     }
     return 0;
+fail:
+    e1000_release_rings(d);
+    return -ENOMEM;
 }
 
 static void e1000_configure_rx_tx(struct e1000_state *d)
@@ -333,20 +277,18 @@ static void e1000_configure_rx_tx(struct e1000_state *d)
  */
 static void e1000_hardware_init(struct e1000_state *d)
 {
-    struct pci_device dev = d->pci;
+    struct pci_dev *dev = d->pdev;
     uint64_t mmio_phys;
     void *mmio_alias;
     uint16_t command;
-    d->present = 1;
-    d->pci = dev;
-    command = pci_config_read16(dev.bus, dev.slot, dev.function, 0x04);
+    if (pci_read_config_word(dev, PCI_COMMAND, &command) || command == UINT16_MAX) return;
     d->pci_command_original = command;
     d->pci_command_valid = 1;
     command &= (uint16_t)~(PCI_COMMAND_IO | PCI_COMMAND_MEMORY |
-                           PCI_COMMAND_BUS_MASTER);
-    pci_config_write16(dev.bus, dev.slot, dev.function, 0x04, command);
+                           PCI_COMMAND_MASTER);
+    if (pci_write_config_word(dev, PCI_COMMAND, command)) return;
 
-    mmio_phys = e1000_bar0_mmio(&dev);
+    mmio_phys = e1000_bar0_mmio(dev);
     if (!mmio_phys) {
         e1000_log(CONSOLE_LOG_ERROR, "BAR0 MMIO is unassigned or is an I/O BAR");
         return;
@@ -358,9 +300,8 @@ static void e1000_hardware_init(struct e1000_state *d)
     }
     d->mmio_base = (uintptr_t)mmio_alias;
 
-    command = pci_config_read16(dev.bus, dev.slot, dev.function, 0x04);
     command |= PCI_COMMAND_MEMORY;
-    pci_config_write16(dev.bus, dev.slot, dev.function, 0x04, command);
+    if (pci_write_config_word(dev, PCI_COMMAND, command)) return;
 
     e1000_reg_write(d, E1000_REG_IMC, 0xffffffffu);
     e1000_reg_write(d, E1000_REG_RCTL, 0);
@@ -384,10 +325,8 @@ static void e1000_hardware_init(struct e1000_state *d)
         e1000_log(CONSOLE_LOG_ERROR, "ring allocation failed");
         return;
     }
-    command = pci_config_read16(dev.bus, dev.slot, dev.function, 0x04);
-    command |= PCI_COMMAND_MEMORY | PCI_COMMAND_BUS_MASTER;
-    command &= (uint16_t)~PCI_COMMAND_IO;
-    pci_config_write16(dev.bus, dev.slot, dev.function, 0x04, command);
+    pci_set_master(dev);
+    if (!dev->is_busmaster) return;
     e1000_configure_rx_tx(d);
     d->active = 1;
     e1000_log(CONSOLE_LOG_INFO, "descriptor rings initialized; hardware MAC loaded");
@@ -419,13 +358,7 @@ static int e1000_device_is_ready(void *context)
     return up;
 }
 
-static const uint8_t *e1000_device_mac(void *context)
-{
-    struct e1000_state *d=context;
-    return d->mac;
-}
-
-/** @brief Publish one frame to the TX ring, waiting only for reusable space.
+/** @brief Publish one frame or report a busy descriptor without taking ownership.
  * @param context Active controller under network execution ownership.
  * @param frame Borrowed Ethernet frame. @param len Frame bytes excluding hardware FCS.
  * @return Zero when DMA owns the frame, or a negative input or ring-full error.
@@ -442,16 +375,8 @@ static int e1000_device_send(void *context, const void *frame, uint32_t len)
     next = (index + 1u) % E1000_TX_COUNT;
     /* The tail must never catch an outstanding head. Reserve one slot to
      * distinguish a full ring from an empty one. */
-    for (uint32_t spin = 0; spin < E1000_TX_WAIT_SPINS; ++spin) {
-        if ((d->tx[index].status & E1000_TX_STATUS_DD) &&
-            (d->tx[next].status & E1000_TX_STATUS_DD)) {
-            break;
-        }
-        if (spin + 1u == E1000_TX_WAIT_SPINS) {
-            return -1;
-        }
-        e1000_cpu_relax();
-    }
+    if (!(d->tx[index].status & E1000_TX_STATUS_DD) ||
+        !(d->tx[next].status & E1000_TX_STATUS_DD)) return -EAGAIN;
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     __builtin_memcpy(d->tx_buf[index], frame, len);
     d->tx[index].length = (uint16_t)len;
@@ -528,72 +453,24 @@ static int e1000_device_poll(void *context, void *frame, uint32_t capacity, uint
     return receive_error ? receive_error : len ? 1 : 0;
 }
 
-static void e1000_device_get_info(struct e1000_state *d, struct module_e1000_info *info)
-{
-    if (!info) {
-        return;
-    }
-    *info = (struct module_e1000_info){
-        .present = d->present,
-        .active = e1000_device_is_ready(d) != 0,
-        .vendor_id = d->pci.vendor_id,
-        .device_id = d->pci.device_id,
-        .bus = d->pci.bus,
-        .slot = d->pci.slot,
-        .function = d->pci.function,
-    };
-    for (uint32_t i = 0; i < 6; ++i) {
-        info->mac[i] = d->mac[i];
-    }
-}
-
-/** @brief Copy this pinned device's identity for the network registry.
- * @param context Pinned controller. @param out Caller-owned nullable output.
- */
-static void e1000_driver_get_info(void *context, struct e1000_info *out)
-{
-    struct module_e1000_info info;
-    if (!out) return;
-    e1000_device_get_info(context, &info);
-    *out=(struct e1000_info){.present=info.present,.active=info.active,
-        .vendor_id=info.vendor_id,.device_id=info.device_id,
-        .bus=info.bus,.slot=info.slot,.function=info.function};
-    for (uint32_t i=0;i<6;++i) out->mac[i]=info.mac[i];
-}
-
-/** @brief Release the physical DMA rings and buffers without dropping device state.
- * @return None. Ring state is cleared while the PCI identity and owned MMIO
- * alias remain valid for initialization rollback or ordered teardown.
- * Task-context cleanup after active ring DMA has not started or has been stopped.
- */
+/** @brief Return coherent mappings only after reset or pre-publication failure. */
 static void e1000_release_rings(struct e1000_state *d)
 {
-    for (uint32_t index = 0; index < E1000_RX_COUNT; ++index) {
-        if (d->rx_buf[index]) {
-            mm_free_pages(d->rx_buf_phys[index], 1);
-        }
+    struct device *dev = &d->pdev->dev;
+    for (unsigned int i = 0; i < E1000_RX_COUNT; ++i) {
+        if (d->rx_buf[i])
+            dma_free_coherent(dev, E1000_BUFFER_SIZE, d->rx_buf[i], d->rx_buf_phys[i]);
+        d->rx_buf[i] = NULL;
     }
-    for (uint32_t index = 0; index < E1000_TX_COUNT; ++index) {
-        if (d->tx_buf[index]) {
-            mm_free_pages(d->tx_buf_phys[index], 1);
-        }
+    for (unsigned int i = 0; i < E1000_TX_COUNT; ++i) {
+        if (d->tx_buf[i])
+            dma_free_coherent(dev, E1000_BUFFER_SIZE, d->tx_buf[i], d->tx_buf_phys[i]);
+        d->tx_buf[i] = NULL;
     }
-    if (d->rx_phys) {
-        mm_free_pages(d->rx_phys, 1);
-    }
-    if (d->tx_phys) {
-        mm_free_pages(d->tx_phys, 1);
-    }
-    d->rx = 0;
-    d->tx = 0;
-    d->rx_phys = 0;
-    d->tx_phys = 0;
-    e1000_memzero(d->rx_buf, sizeof(d->rx_buf));
-    e1000_memzero(d->tx_buf, sizeof(d->tx_buf));
-    e1000_memzero(d->rx_buf_phys, sizeof(d->rx_buf_phys));
-    e1000_memzero(d->tx_buf_phys, sizeof(d->tx_buf_phys));
-    d->rx_index = 0;
-    d->tx_tail = 0;
+    if (d->rx) dma_free_coherent(dev, 4096, (void *)d->rx, d->rx_phys);
+    if (d->tx) dma_free_coherent(dev, 4096, (void *)d->tx, d->tx_phys);
+    d->rx = NULL;
+    d->tx = NULL;
     d->active = 0;
 }
 
@@ -611,12 +488,7 @@ static int e1000_stop_device(struct e1000_state *d)
         (void)e1000_reg_read(d,E1000_REG_STATUS);
         kernel_api->sleep_ms(10);
     }
-    if (d->pci_command_valid) {
-        uint16_t command=pci_config_read16(d->pci.bus,d->pci.slot,d->pci.function,4);
-        pci_config_write16(d->pci.bus,d->pci.slot,d->pci.function,4,
-                           command & (uint16_t)~PCI_COMMAND_BUS_MASTER);
-        (void)pci_config_read16(d->pci.bus,d->pci.slot,d->pci.function,4);
-    }
+    if (d->pci_command_valid) pci_clear_master(d->pdev);
     if (mmio_alias) {
         e1000_reg_write(d,E1000_REG_CTRL,e1000_reg_read(d,E1000_REG_CTRL)|E1000_CTRL_RST);
         kernel_api->sleep_ms(20);
@@ -625,73 +497,180 @@ static int e1000_stop_device(struct e1000_state *d)
     e1000_release_rings(d);
     if (mmio_alias) kernel_api->unmap_mmio((void *)mmio_alias,E1000_REGISTER_BYTES);
     if (d->pci_command_valid)
-        pci_config_write16(d->pci.bus,d->pci.slot,d->pci.function,4,d->pci_command_original);
+        pci_write_config_word(d->pdev, PCI_COMMAND, d->pci_command_original);
     return 0;
 }
 
-/** @brief Probe each supported PCI function into an independent device state.
- * @param api Size-versioned service table retained for driver lifetime.
- * @return Zero with at least one NIC, else a negative errno.
- */
-static int e1000_driver_init(const struct reliefos_driver_kernel_api *api)
+static u32 e1000_get_link(struct net_device *dev)
 {
-    static const struct reliefnt_netdev_ops ops={
-        RELIEFNT_NETDEV_OPS_VERSION,sizeof(ops),e1000_device_is_ready,e1000_device_mac,
-        e1000_device_send,e1000_device_poll,e1000_driver_get_info
-    };
-    if (!api || api->abi_version!=RELIEFOS_DRIVER_ABI_VERSION ||
-        api->struct_size<RELIEFOS_DRIVER_PHYS_MAP_API_SIZE || !api->console_log ||
-        !api->phys_to_virt || !api->map_mmio || !api->unmap_mmio ||
-        !api->alloc_pages || !api->free_pages || !api->pci_enumerate ||
-        !api->pci_read16 || !api->pci_write16 || !api->pci_read32 ||
-        !api->sleep_ms || !api->report_teardown_failure) return -22;
-    kernel_api=api;
-    int first_error=0; unsigned registered=0;
-    for (uint32_t index=0;;++index) {
-        struct reliefos_driver_pci_device pci;
-        int rc=api->pci_enumerate(index,&pci);
-        if (rc==-19) break;
-        if (rc) return rc;
-        if (pci.vendor_id!=E1000_VENDOR_INTEL || pci.class_code!=2 || pci.subclass!=0 ||
-            (pci.device_id!=E1000_DEVICE_82540EM && pci.device_id!=E1000_DEVICE_82545EM &&
-             pci.device_id!=E1000_DEVICE_82543GC && pci.device_id!=E1000_DEVICE_82544GC)) continue;
-        struct e1000_state *d=kernel_malloc(sizeof(*d));
-        if (!d) {
-            api->console_log(CONSOLE_LOG_WARN,"[e1000] %02x:%02x.%u: no device state memory\n",
-                             pci.bus,pci.slot,pci.function);
-            if (!first_error) first_error=-12;
-            break;
-        }
-        *d=(struct e1000_state){.next=devices,.pci={.bus=pci.bus,.slot=pci.slot,
-            .function=pci.function,.vendor_id=pci.vendor_id,.device_id=pci.device_id,
-            .class_code=pci.class_code,.subclass=pci.subclass,.prog_if=pci.prog_if}};
-        devices=d; e1000_hardware_init(d);
-        rc=d->active ? 0 : -19;
-        if (!rc) { uint32_t ifindex; rc=driver_register_netdev(&ops,d,&ifindex); }
-        if (rc) {
-            api->console_log(CONSOLE_LOG_WARN,"[e1000] %02x:%02x.%u initialization failed: %d\n",
-                             pci.bus,pci.slot,pci.function,rc);
-            if (!first_error) first_error=rc;
-            if (e1000_stop_device(d)) return rc;
-            devices=d->next; kernel_free(d); continue;
-        }
-        ++registered;
-    }
-    return registered ? 0 : first_error ? first_error : -19;
+    bool ready = e1000_device_is_ready(netdev_priv(dev));
+    if (ready) netif_carrier_on(dev);
+    else netif_carrier_off(dev);
+    return ready;
 }
 
-/** @brief Stop all controllers and retain failed STOP resources for retry.
- * Called after all callbacks owned by this driver have drained.
- */
+static netdev_tx_t e1000_xmit(struct sk_buff *skb, struct net_device *dev)
+{
+    int ret = skb_linearize(skb);
+    if (!ret) ret = e1000_device_send(netdev_priv(dev), skb->data, skb->len);
+    if (ret == -EAGAIN) return NETDEV_TX_BUSY;
+    if (ret) {
+        ++dev->stats.tx_dropped;
+        ++dev->stats.tx_errors;
+        dev_kfree_skb_any(skb);
+    } else {
+        ++dev->stats.tx_packets;
+        dev->stats.tx_bytes += skb->len;
+        dev_consume_skb_any(skb);
+    }
+    return NETDEV_TX_OK;
+}
+
+/** @brief Drain only ready RX descriptors, preserving a pending frame on allocation failure. */
+static int e1000_napi_poll(struct napi_struct *napi, int budget)
+{
+    struct net_device *dev = napi->dev;
+    struct e1000_state *d = netdev_priv(dev);
+    int done = 0;
+    while (done < budget && (d->rx[d->rx_index].status & E1000_RX_STATUS_DD)) {
+        struct sk_buff *skb = netdev_alloc_skb_ip_align(dev, E1000_BUFFER_SIZE);
+        if (!skb) { napi->poll_error = -ENOMEM; break; }
+        uint32_t len;
+        int ret = e1000_device_poll(d, skb->data, E1000_BUFFER_SIZE, &len);
+        ++done;
+        if (ret <= 0 || len < ETH_HLEN) {
+            dev_kfree_skb_any(skb);
+            ++dev->stats.rx_errors;
+            napi->poll_error = ret < 0 ? ret : -EBADMSG;
+            continue;
+        }
+        skb_put(skb, len);
+        ++dev->stats.rx_packets;
+        dev->stats.rx_bytes += len;
+        skb->protocol = eth_type_trans(skb, dev);
+        netif_receive_skb(skb);
+    }
+    e1000_rx_refill(d);
+    if (done < budget) napi_complete_done(napi, done);
+    return done;
+}
+
+static int e1000_open(struct net_device *dev)
+{
+    napi_enable(dev->napi);
+    netif_start_queue(dev);
+    return 0;
+}
+
+static int e1000_close(struct net_device *dev)
+{
+    netif_stop_queue(dev);
+    napi_disable(dev->napi);
+    return 0;
+}
+
+static const struct net_device_ops e1000_netdev_ops = {
+    .ndo_open = e1000_open, .ndo_stop = e1000_close, .ndo_start_xmit = e1000_xmit,
+};
+static const struct ethtool_ops e1000_ethtool_ops = { .get_link = e1000_get_link };
+
+/** @brief Revoke packet callbacks first. Quarantine failed resets with their PCI and DMA pins. */
+static void e1000_release(struct e1000_state *d)
+{
+    unregister_netdev(d->netdev);
+    int ret = d->netdev->ifindex ? -EBUSY : e1000_stop_device(d);
+    if (ret) {
+        d->retained = true;
+        if (!stop_error) stop_error = ret;
+        return;
+    }
+    struct e1000_state **link = &devices;
+    while (*link && *link != d) link = &(*link)->next;
+    if (*link) *link = d->next;
+    netif_napi_del(&d->napi);
+    pci_dev_put(d->pdev);
+    free_netdev(d->netdev);
+}
+
+static int e1000_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+{
+    (void)id;
+    struct net_device *dev = alloc_etherdev(sizeof(struct e1000_state));
+    int ret = -ENOMEM;
+    if (!dev) goto fail;
+    struct e1000_state *d = netdev_priv(dev);
+    d->next = devices;
+    devices = d;
+    d->pdev = pci_dev_get(pdev);
+    d->netdev = dev;
+    SET_NETDEV_DEV(dev, &pdev->dev);
+    dev->netdev_ops = &e1000_netdev_ops;
+    dev->ethtool_ops = &e1000_ethtool_ops;
+    netif_napi_add(dev, &d->napi, e1000_napi_poll);
+    ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(64));
+    if (ret) ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
+    if (!ret) {
+        e1000_hardware_init(d);
+        if (!d->active) ret = -ENODEV;
+    }
+    if (!ret) {
+        eth_hw_addr_set(dev, d->mac);
+        ret = register_netdev(dev);
+    }
+    if (!ret) {
+        pci_set_drvdata(pdev, dev);
+        return 0;
+    }
+    e1000_release(d);
+fail:
+    if (!probe_error) probe_error = ret;
+    return ret;
+}
+
+static void e1000_remove(struct pci_dev *pdev)
+{
+    struct net_device *dev = pci_get_drvdata(pdev);
+    pci_set_drvdata(pdev, NULL);
+    if (dev) e1000_release(netdev_priv(dev));
+}
+
+static struct pci_driver e1000_driver = {
+    .name = "e1000", .id_table = e1000_ids,
+    .probe = e1000_probe, .remove = e1000_remove,
+};
+
+static int e1000_driver_init(const struct reliefos_driver_kernel_api *api)
+{
+    if (!api || api->abi_version != RELIEFOS_DRIVER_ABI_VERSION ||
+        api->struct_size < RELIEFOS_DRIVER_LOG_API_SIZE || !api->console_log ||
+        !api->map_mmio || !api->unmap_mmio || !api->sleep_ms || !api->report_teardown_failure)
+        return -EINVAL;
+    if (registered || devices) return -EBUSY;
+    kernel_api = api;
+    probe_error = stop_error = 0;
+    int ret = pci_register_driver(&e1000_driver);
+    if (ret) return ret;
+    if (!devices || stop_error) {
+        pci_unregister_driver(&e1000_driver);
+        return stop_error ? stop_error : probe_error ? probe_error : -ENODEV;
+    }
+    registered = true;
+    return 0;
+}
+
 static void e1000_driver_fini(void)
 {
-    struct e1000_state **link=&devices;
-    while (*link) {
-        struct e1000_state *d=*link;
-        int rc=e1000_stop_device(d);
-        if (rc) { kernel_api->report_teardown_failure(rc); link=&d->next; continue; }
-        *link=d->next; kernel_free(d);
+    stop_error = 0;
+    for (struct e1000_state *d = devices, *next; d; d = next) {
+        next = d->next;
+        if (d->retained) e1000_release(d);
     }
+    if (registered) {
+        pci_unregister_driver(&e1000_driver);
+        registered = false;
+    }
+    if (stop_error) kernel_api->report_teardown_failure(stop_error);
+    else kernel_api = NULL;
 }
 
 const struct reliefos_driver_module e1000_driver_module = {

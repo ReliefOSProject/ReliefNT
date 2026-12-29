@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "internal.h"
+#include <linux/dma-mapping.h>
+#include <linux/pci.h>
 
 /** @brief Store one aligned x86 little-endian word in coherent DMA memory.
  * @param p Allocation base. @param offset Byte offset. @param value Value to store.
@@ -21,18 +23,16 @@ static void put64(uint8_t *p, unsigned offset, uint64_t value)
  */
 int vmx_allocate(struct vmx_device *d)
 {
-    d->shared_pa = d->api->alloc_dma(1, UINT64_MAX);
-    d->rings_pa = d->api->alloc_dma(VMX_RING_PAGES, UINT64_MAX);
-    d->tx_data_pa = d->api->alloc_dma(VMX_TX_DATA_PAGES, UINT64_MAX);
-    d->rx_data_pa = d->api->alloc_dma(VMX_RX_DATA_PAGES, UINT64_MAX);
-    if (!d->shared_pa || !d->rings_pa || !d->tx_data_pa || !d->rx_data_pa)
-        return -12;
-    d->shared = d->api->phys_to_virt(d->shared_pa);
-    uint8_t *rings = d->api->phys_to_virt(d->rings_pa);
-    d->tx_data = d->api->phys_to_virt(d->tx_data_pa);
-    d->rx_data = d->api->phys_to_virt(d->rx_data_pa);
-    if (!d->shared || !rings || !d->tx_data || !d->rx_data)
-        return -12;
+    struct device *dev = &d->pdev->dev;
+    d->shared = dma_alloc_coherent(dev, PAGE_SIZE, &d->shared_pa, GFP_KERNEL);
+    if (!d->shared) return -ENOMEM;
+    d->rings = dma_alloc_coherent(dev, VMX_RING_PAGES * PAGE_SIZE, &d->rings_pa, GFP_KERNEL);
+    if (!d->rings) return -ENOMEM;
+    d->tx_data = dma_alloc_coherent(dev, VMX_TX_DATA_PAGES * PAGE_SIZE, &d->tx_data_pa, GFP_KERNEL);
+    if (!d->tx_data) return -ENOMEM;
+    d->rx_data = dma_alloc_coherent(dev, VMX_RX_DATA_PAGES * PAGE_SIZE, &d->rx_data_pa, GFP_KERNEL);
+    if (!d->rx_data) return -ENOMEM;
+    uint8_t *rings = d->rings;
     d->tx = (volatile struct vmx_desc *)(rings + VMX_TX_OFFSET);
     d->txc = (volatile struct vmx_desc *)(rings + VMX_TXC_OFFSET);
     d->rx = (volatile struct vmx_desc *)(rings + VMX_RX_OFFSET);
@@ -107,14 +107,12 @@ int vmx_activate(struct vmx_device *d)
  */
 void vmx_free(struct vmx_device *d)
 {
-    if (d->shared_pa)
-        d->api->free_dma(d->shared_pa, 1);
-    if (d->rings_pa)
-        d->api->free_dma(d->rings_pa, VMX_RING_PAGES);
-    if (d->tx_data_pa)
-        d->api->free_dma(d->tx_data_pa, VMX_TX_DATA_PAGES);
-    if (d->rx_data_pa)
-        d->api->free_dma(d->rx_data_pa, VMX_RX_DATA_PAGES);
+    struct device *dev = &d->pdev->dev;
+    if (d->shared) dma_free_coherent(dev, PAGE_SIZE, (void *)d->shared, d->shared_pa);
+    if (d->rings) dma_free_coherent(dev, VMX_RING_PAGES * PAGE_SIZE, (void *)d->rings, d->rings_pa);
+    if (d->tx_data) dma_free_coherent(dev, VMX_TX_DATA_PAGES * PAGE_SIZE, (void *)d->tx_data, d->tx_data_pa);
+    if (d->rx_data) dma_free_coherent(dev, VMX_RX_DATA_PAGES * PAGE_SIZE, (void *)d->rx_data, d->rx_data_pa);
+    d->shared = d->rings = d->tx_data = d->rx_data = NULL;
     d->shared_pa = d->rings_pa = d->tx_data_pa = d->rx_data_pa = 0;
 }
 

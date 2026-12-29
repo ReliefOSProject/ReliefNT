@@ -20,4 +20,6 @@ module_init(ac97_register);
 module_exit(ac97_exit);
 MODULE_LICENSE("Apache-2.0");
 MODULE_DESCRIPTION("ReliefNT ac97 device driver");
+#ifndef MODULE
 MODULE_ALIAS("pci:v00008086d00002415sv*sd*bc*sc*i*");
+#endif

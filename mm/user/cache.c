@@ -412,6 +412,7 @@ static int madvise_dump_piece(struct task *task, uint64_t start, uint64_t end,
         if (slot->device_mapping) {
             slot->device_map_offset += offset;
             slot->device_physical = device_mapping_physical(slot->device_mapping, slot->device_map_offset);
+            device_vma_open(slot);
         }
     }
     for (unsigned i = 0; i < 2; ++i) {

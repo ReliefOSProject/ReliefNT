@@ -5,39 +5,7 @@
 #include <reliefnt/audio.h>
 #include <sound/asound.h>
 
-struct audio_alsa_format {
-    uint64_t capability;
-    unsigned int number;
-    unsigned int sample_bits;
-};
-
-struct audio_alsa_rate {
-    uint64_t capability;
-    unsigned int rate;
-};
-
-static const struct audio_alsa_format audio_alsa_formats[] = {
-    {AUDIO_FORMAT_S8, SNDRV_PCM_FORMAT_S8, 8},
-    {AUDIO_FORMAT_S16_LE, SNDRV_PCM_FORMAT_S16_LE, 16},
-    {AUDIO_FORMAT_S20_LE, SNDRV_PCM_FORMAT_S20_LE, 32},
-    {AUDIO_FORMAT_S24_LE, SNDRV_PCM_FORMAT_S24_LE, 32},
-    {AUDIO_FORMAT_S32_LE, SNDRV_PCM_FORMAT_S32_LE, 32},
-    {AUDIO_FORMAT_U8, SNDRV_PCM_FORMAT_U8, 8},
-};
-
-static const struct audio_alsa_rate audio_alsa_rates[] = {
-    {AUDIO_RATE_8000, 8000},
-    {AUDIO_RATE_11025, 11025},
-    {AUDIO_RATE_16000, 16000},
-    {AUDIO_RATE_22050, 22050},
-    {AUDIO_RATE_32000, 32000},
-    {AUDIO_RATE_44100, 44100},
-    {AUDIO_RATE_48000, 48000},
-    {AUDIO_RATE_88200, 88200},
-    {AUDIO_RATE_96000, 96000},
-    {AUDIO_RATE_176400, 176400},
-    {AUDIO_RATE_192000, 192000},
-};
+#include "pcm_formats.h"
 
 /** @brief Return an ALSA interval by its public parameter number. */
 static struct snd_interval *audio_alsa_interval(struct snd_pcm_hw_params *params,
@@ -483,7 +451,10 @@ static int audio_alsa_hw_params(struct audio_pcm *pcm,
         }
     if (core_subformat == AUDIO_SUBFORMAT_MSBITS_20) ext.significant_bits = 20;
     if (core_subformat == AUDIO_SUBFORMAT_MSBITS_24) ext.significant_bits = 24;
-    ret = audio_pcm_hw_params_format(pcm, &ext);
+    snd_pcm_access_t access = audio_alsa_mask_has(&refined.masks[SNDRV_PCM_HW_PARAM_ACCESS],
+                                                   SNDRV_PCM_ACCESS_MMAP_INTERLEAVED)
+        ? SNDRV_PCM_ACCESS_MMAP_INTERLEAVED : SNDRV_PCM_ACCESS_RW_INTERLEAVED;
+    ret = audio_pcm_hw_params_access(pcm, &ext, access);
     if (ret) return ret;
     *params = refined;
     params->rate_num = rate;

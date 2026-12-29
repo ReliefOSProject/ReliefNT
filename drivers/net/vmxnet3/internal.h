@@ -2,6 +2,7 @@
 #ifndef RELIEFNT_VMXNET3_INTERNAL_H
 #define RELIEFNT_VMXNET3_INTERNAL_H
 #include <reliefos/driver.h>
+#include <linux/netdevice.h>
 #include <reliefnt/lock.h>
 
 /* VMXNET3 revision 1 / UPT 1: x86_64 little-endian wire fields. */
@@ -59,6 +60,9 @@ _Static_assert(VMX_RXC_OFFSET + VMX_RXC_COUNT * 16 <= VMX_RING_PAGES * 4096, "ri
 
 struct vmx_device {
     struct vmx_device *next;
+    struct net_device *netdev;
+    struct pci_dev *pdev;
+    struct napi_struct napi;
     const struct reliefos_driver_kernel_api *api;
     struct reliefos_driver_pci_device pci;
     void *bar[2];
@@ -69,8 +73,8 @@ struct vmx_device {
     unsigned irq_mode;
     bool link_valid, link_up, auto_mask, irq_masked;
     uint8_t mac[6];
-    uint64_t shared_pa, rings_pa, tx_data_pa, rx_data_pa;
-    uint8_t *shared, *tx_data, *rx_data;
+    dma_addr_t shared_pa, rings_pa, tx_data_pa, rx_data_pa;
+    uint8_t *shared, *rings, *tx_data, *rx_data;
     volatile struct vmx_desc *tx, *txc, *rx, *rxc;
     unsigned tx_next, tx_clean, txc_next, tx_gen, txc_gen;
     unsigned rx_next, rx_fill, rxc_next, rx_gen, rxc_gen;

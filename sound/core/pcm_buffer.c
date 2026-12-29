@@ -83,17 +83,17 @@ int audio_pcm_prepare_buffer(struct audio_pcm *pcm, uint32_t bytes,
  */
 void audio_pcm_silence_locked(struct audio_pcm *pcm)
 {
-    if (pcm->direction != AUDIO_PLAYBACK || !pcm->silence_size ||
+    if (pcm->direction != AUDIO_PLAYBACK || !pcm->runtime.silence_size ||
         !pcm->params.buffer_frames) return;
     uint64_t capacity = pcm->params.buffer_frames;
-    bool continuous = pcm->silence_size >= pcm->boundary;
-    uint64_t origin = continuous ? pcm->hw_ptr : pcm->appl_ptr;
-    uint64_t queued = (pcm->appl_ptr + pcm->boundary - pcm->hw_ptr) % pcm->boundary;
+    bool continuous = pcm->runtime.silence_size >= pcm->runtime.boundary;
+    uint64_t origin = continuous ? pcm->status.hw_ptr : pcm->control.appl_ptr;
+    uint64_t queued = (pcm->control.appl_ptr + pcm->runtime.boundary - pcm->status.hw_ptr) % pcm->runtime.boundary;
     if (!pcm->silence_initialized) {
         pcm->silence_covered = continuous && queued <= capacity ? queued : 0;
         pcm->silence_initialized = 1;
     } else {
-        uint64_t advanced = (origin + pcm->boundary - pcm->silence_origin) % pcm->boundary;
+        uint64_t advanced = (origin + pcm->runtime.boundary - pcm->silence_origin) % pcm->runtime.boundary;
         pcm->silence_covered = advanced < pcm->silence_covered
             ? pcm->silence_covered - advanced : 0;
     }
@@ -102,10 +102,10 @@ void audio_pcm_silence_locked(struct audio_pcm *pcm)
     if (continuous) {
         frames = capacity - pcm->silence_covered;
     } else {
-        if (queued > capacity || queued + pcm->silence_covered >= pcm->silence_threshold)
+        if (queued > capacity || queued + pcm->silence_covered >= pcm->runtime.silence_threshold)
             return;
-        frames = pcm->silence_threshold - queued - pcm->silence_covered;
-        if (frames > pcm->silence_size) frames = pcm->silence_size;
+        frames = pcm->runtime.silence_threshold - queued - pcm->silence_covered;
+        if (frames > pcm->runtime.silence_size) frames = pcm->runtime.silence_size;
         uint64_t room = capacity - queued - pcm->silence_covered;
         if (frames > room) frames = room;
     }

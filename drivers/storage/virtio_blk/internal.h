@@ -2,7 +2,9 @@
 #ifndef RELIEFNT_VIRTIO_BLK_INTERNAL_H
 #define RELIEFNT_VIRTIO_BLK_INTERNAL_H
 
-#include <reliefnt/blkdev.h>
+#include "../disk.h"
+#include <linux/blk-mq.h>
+#include <linux/dma-mapping.h>
 #include <reliefnt/virtio.h>
 
 #define VIRTIO_BLK_VENDOR 0x1af4u
@@ -23,8 +25,11 @@
 struct virtio_blk {
     struct virtio_pci transport;
     struct virtio_queue queue;
-    struct dma_buffer dma;
-    struct block_device_registration registration;
+    struct device *dev;
+    void *request;
+    dma_addr_t request_dma;
+    size_t request_size;
+    struct storage_disk registration;
     struct kernel_spinlock lock;
     uint64_t pending_first, pending_at_tick;
     uint32_t pending_count, pending_pid;
@@ -38,5 +43,7 @@ int virtio_blk_configure(struct virtio_blk *disk);
 /* Stop accepting work, then wait for reset. Failure retains every DMA/IRQ lease. */
 int virtio_blk_stop(void *context);
 extern const struct block_device_operations virtio_blk_operations;
+extern const struct blk_mq_ops virtio_blk_mq_ops;
+extern const struct block_transport_operations virtio_blk_transport;
 
 #endif

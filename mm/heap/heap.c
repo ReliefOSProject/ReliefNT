@@ -100,3 +100,4 @@ void kernel_free(void *memory)
  * checks bind it to the exact kernel, without a stable cross-release API. */
 EXPORT_SYMBOL(kernel_free);
 EXPORT_SYMBOL(kernel_malloc);
+EXPORT_SYMBOL(kernel_malloc_memcg);

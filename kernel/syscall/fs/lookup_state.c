@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "../internal.h"
 #include <reliefnt/swap.h>
+#include <linux/sockios.h>
 #include <reliefnt/export.h>
 #ifdef CONFIG_SWAP
 #include <reliefnt/memory_pressure.h>
@@ -96,7 +97,7 @@ static void lookup_path_release(struct task_lookup_path *path)
 #ifdef CONFIG_SWAP
     if(path->name && path->flags==TASK_LOOKUP_PROCESS_VM_KIND)task_process_vm_scope_release(path->name);
     if(path->name && path->flags==TASK_LOOKUP_PRLIMIT_IDENTITY_KIND) {
-        sched_task_identity_put((struct task_identity *)path->name);path->name=NULL;
+        sched_task_identity_put((struct pid *)path->name);path->name=NULL;
     }
 #endif
     kernel_free(path->name);path->name=NULL;
@@ -172,7 +173,8 @@ void task_lookup_scope_begin(struct task *task,const struct trap_frame *frame)
          frame->rax==LINUX_SYS_PREADV2) && task->syscall_file &&
         task->syscall_file->character_file && task->syscall_file->drm_file) scoped=true;
     if(frame->rax==LINUX_SYS_IOCTL && ((uint32_t)frame->rsi==FBIOGETCMAP || (uint32_t)frame->rsi==FBIOPUTCMAP ||
-       (uint32_t)frame->rsi==BLKGETSIZE || (uint32_t)frame->rsi==BLKGETSIZE64))scoped=true;
+       (uint32_t)frame->rsi==BLKGETSIZE || (uint32_t)frame->rsi==BLKGETSIZE64 ||
+       (uint32_t)frame->rsi==BLKALIGNOFF || (uint32_t)frame->rsi==SIOCETHTOOL))scoped=true;
     if(frame->rax==LINUX_SYS_IOCTL && task->syscall_file &&
        task->syscall_file->character_file &&
        (task->syscall_file->drm_prime_file ||

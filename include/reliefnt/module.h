@@ -39,6 +39,16 @@
 #define MODULE_SOFTDEP(value) MODULE_INFO(softdep, value)
 #define MODULE_IMPORT_NS(value) MODULE_INFO(import_ns, __RN_STRING(value))
 
+/* Expose the ID array to the imported 6.12 modpost/file2alias pass. The
+ * alias shares the original array's storage and its exact ELF size. */
+#ifdef MODULE
+#define MODULE_DEVICE_TABLE(type, table) \
+    extern __typeof__(table) __mod_##type##__##table##_device_table \
+        __attribute__((alias(#table)))
+#else
+#define MODULE_DEVICE_TABLE(type, table)
+#endif
+
 struct module_runtime;
 struct task_file;
 struct task;
@@ -62,6 +72,11 @@ struct module {
     struct module_arch arch;
     struct module_runtime *runtime;
 };
+
+static inline const char *module_name(const struct module *mod)
+{
+    return mod ? mod->name : "kernel";
+}
 
 struct modversion_info {
     unsigned long crc;

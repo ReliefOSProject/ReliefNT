@@ -4,7 +4,7 @@
 
 #include <reliefnt/types.h>
 
-enum dma_direction { DMA_FROM_DEVICE, DMA_TO_DEVICE };
+#include <linux/dma-direction.h>
 
 /* Coherent, contiguous physical backing on x86 without an IOMMU. The controller
  * owns this noncopyable object, serializes access and pins its own module while
@@ -14,7 +14,7 @@ struct dma_buffer {
     uint64_t physical;
     size_t capacity, length;
     uint32_t pages;
-    enum dma_direction direction;
+    enum dma_data_direction direction;
     bool busy;
 };
 
@@ -38,7 +38,7 @@ int dma_buffer_alloc(struct dma_buffer *buffer, size_t bytes, uint64_t mask);
  * @return Zero, -EINVAL for invalid arguments or -EBUSY for a previous transfer.
  * Copies write bytes and orders stores before submission; caller programs hardware.
  */
-int dma_buffer_begin(struct dma_buffer *buffer, enum dma_direction direction,
+int dma_buffer_begin(struct dma_buffer *buffer, enum dma_data_direction direction,
                      const void *source, size_t bytes);
 
 /**

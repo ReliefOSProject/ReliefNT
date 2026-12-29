@@ -88,6 +88,7 @@ void sched_task_vma_release(struct task *task)
         if (vma) {
             sysv_shm_vma_release(task, vma);
             if (vma->device_mapping) {
+                device_vma_close(vma);
                 device_mapping_put(vma->device_mapping);
             }
             if (vma->mapping_file) task_file_put(vma->mapping_file);
@@ -124,7 +125,11 @@ int sched_task_vma_retain_device(struct task_vma *dst,const struct task_vma *src
     rc=device_mapping_retain_range(src->device_mapping,src->device_map_offset,
                                    src->end-src->start);
     if(rc){device_mapping_put(src->device_mapping);return rc;}
-    dst->device_mapping=src->device_mapping;dst->device_map_offset=src->device_map_offset;return 0;
+    dst->device_mapping = src->device_mapping;
+    dst->device_map_offset = src->device_map_offset;
+    dst->device_private_data = src->device_private_data;
+    device_vma_open(dst);
+    return 0;
 }
 
 /** @brief Retain a copied VMA's source OFD/ELF provider.

@@ -16,10 +16,11 @@
 #include <reliefnt/heap.h>
 #include <reliefos/auth_abi.h>
 #include <reliefnt/elf.h>
+#include <linux/fs.h>
 #include <linux/resource.h>
 #include <linux/time.h>
 #include <linux/uio.h>
-#include <linux/capability.h>
+#include <linux/cred_types.h>
 #include <linux/sem.h>
 
 struct audio_file;
@@ -29,7 +30,7 @@ struct audio_mixer_file;
 struct drm_file;
 struct drm_prime_file;
 struct task_epoll_watch;
-struct task_identity;
+struct pid;
 struct cgroup;
 struct vfs_exec_source;
 struct task_transfer_state;
@@ -114,6 +115,7 @@ struct task_vma {
     struct vfs_exec_source *exec_source;
     struct sysv_shm_attachment *sysv_shm_attachment;
     uint64_t device_map_offset;
+    void *device_private_data;
 };
 
 struct task_file {
@@ -150,7 +152,8 @@ struct task_file {
     bool inode_write_access; /* One writable lease per canonical OFD. */
     bool mount_write_access; /* Writer charge against path_ref's attachment. */
     bool notify_open; /* OPEN was published for this OFD; emit CLOSE only once. */
-    uint64_t offset;
+    struct file filp;
+    struct inode file_inode;
     uint64_t aux;
     /* Per-descriptor device state; currently the evdev EVIOCGRAB token. */
     uint64_t aux2;
@@ -174,6 +177,8 @@ struct task_file {
     uint64_t drm_prime_size;
     uint32_t drm_prime_uid;
     uint32_t drm_prime_gid;
+    const uint64_t *input_epoch; /* Core-owned, stable across hot removal. */
+    uint64_t input_generation;
     uint32_t input_vt; /* evdev graphical-VT filter, zero for the raw stream. */
     uint8_t input_vt_manual; /* EVIOCSVT explicitly selected the filter mode. */
     bool input_revoked; /* EVIOCREVOKE applies to the canonical OFD. */
@@ -214,6 +219,38 @@ static inline struct task_file *task_file_description(struct task_file *file)
  * file->flags because it is numerically identical to TASK_FILE_FLAG_EPOLL, so
  * the open path translates it into this private bit. */
 #define TASK_FILE_FLAG_PATH        0x00000004u
+
+/** @brief Return the sole backing description of a retained Linux file. */
+static inline struct task_file *task_file_from_filp(struct file *filp)
+{
+    return (struct task_file *)((char *)filp - offsetof(struct task_file, filp));
+}
+
+/** @brief Translate native descriptor types to the Linux F_GETFL flags. */
+static inline unsigned int task_file_status_flags(const struct task_file *file)
+{
+    if (file->flags & TASK_FILE_FLAG_PATH)
+        return LINUX_O_PATH | (file->flags & (LINUX_O_DIRECTORY | LINUX_O_NOFOLLOW));
+    unsigned int mask = LINUX_O_ACCMODE | LINUX_O_APPEND | LINUX_O_NONBLOCK |
+        LINUX_O_SYNC | LINUX_O_LARGEFILE | LINUX_O_NOFOLLOW | LINUX_O_NOATIME | LINUX_O_TMPFILE;
+    if ((file->flags & LINUX_O_TMPFILE) == LINUX_O_TMPFILE)
+        mask |= LINUX_O_ASYNC | LINUX_O_DIRECT;
+    if (file->kind == TASK_FILE_KIND_PIDFD)
+        mask |= LINUX_O_EXCL; /* PIDFD_THREAD */
+    return file->flags & mask;
+}
+
+/** @brief Initialize the stable Linux view only after promotion to a pinned OFD. */
+static inline void task_file_init_filp(struct task_file *file)
+{
+    struct file *filp = &file->filp;
+    filp->f_flags = task_file_status_flags(file);
+    if (filp->f_inode)
+        return;
+    filp->f_inode = &file->file_inode;
+    filp->f_mode = (file->flags & TASK_FILE_FLAG_PATH) ? FMODE_PATH :
+        OPEN_FMODE(file->flags) | FMODE_LSEEK | FMODE_PREAD | FMODE_PWRITE;
+}
 
 struct task_pty_description {
     struct vfs_path path_ref;
@@ -407,12 +444,6 @@ struct task_cpu_itimer {
     uint64_t interval_ns;
 };
 
-struct task_groups {
-    uint32_t references;
-    uint32_t count;
-    uint32_t ids[];
-};
-
 struct task_credentials_state {
     struct user_namespace *user_ns; /**< Owning user namespace; NULL is the initial namespace. */
     uint32_t uid;
@@ -423,21 +454,29 @@ struct task_credentials_state {
     uint32_t sgid;
     uint32_t fsuid;
     uint32_t fsgid;
-    struct task_groups *groups;
-    uint32_t role;
-    uint32_t session_id;
-    uint32_t umask;
+    struct group_info *groups;
     uint64_t cap_effective;
     uint64_t cap_permitted;
     uint64_t cap_inheritable;
     uint64_t cap_bset;
     uint64_t cap_ambient;
     uint32_t securebits;
+    refcount_t cred_reserved; /* Zero distinguishes the borrowed task view. */
+    uint32_t role;
+    uint32_t session_id;
+    uint32_t umask;
     char username[RELIEFOS_AUTH_USERNAME_LEN];
     char home[RELIEFOS_AUTH_HOME_LEN];
     char cwd[RELIEFOS_FS_PATH_LEN];
     char root_dir[RELIEFOS_FS_PATH_LEN];
 };
+
+_Static_assert(offsetof(struct task_credentials_state, role) == sizeof(struct cred),
+               "credentials must overlay exactly the typed identity prefix");
+_Static_assert(offsetof(struct task_credentials_state, groups) == offsetof(struct cred, group_info) &&
+               offsetof(struct task_credentials_state, cap_effective) == offsetof(struct cred, cap_effective) &&
+               offsetof(struct task_credentials_state, cred_reserved) == offsetof(struct cred, usage),
+               "native and Linux credential fields must agree");
 
 struct task_terminal_state {
     uint32_t pty_id;
@@ -564,7 +603,7 @@ struct task_futex_timeout {
 
 struct task {
     /* Lazily allocated PID identity, retained independently by proc inodes. */
-    struct task_identity *identity_token;
+    struct pid *identity_token;
     /* Owned UTS scope, retained across exec and until task retirement. */
     struct uts_namespace *uts_ns;
     /* Owned network scope, retained independently by each created socket. */
@@ -703,6 +742,10 @@ struct task {
         bool active, complete;
     } tcp_receive;
     struct task_file *syscall_file;
+    /* A blocked file operation may need a stable snapshot across retries.
+     * The OFD pins the provider until this release callback has returned. */
+    void *syscall_file_state;
+    void (*syscall_file_state_release)(void *state);
 #ifdef CONFIG_FUSE_FS
     struct fuse_request *fuse_requests; /* Wire exchanges owned by the current invocation. */
     struct fuse_inode *fuse_writer;
@@ -830,6 +873,7 @@ struct task {
     };
     union {
         struct task_credentials_state credentials;
+        struct cred cred_view;
         struct {
             struct user_namespace *user_ns;
             uint32_t uid;
@@ -840,16 +884,17 @@ struct task {
             uint32_t sgid;
             uint32_t fsuid;
             uint32_t fsgid;
-            struct task_groups *groups;
-            uint32_t role;
-            uint32_t session_id;
-            uint32_t umask;
+            struct group_info *groups;
             uint64_t cap_effective;
             uint64_t cap_permitted;
             uint64_t cap_inheritable;
             uint64_t cap_bset;
             uint64_t cap_ambient;
             uint32_t securebits;
+            refcount_t cred_reserved; /* Zero distinguishes the borrowed task view. */
+            uint32_t role;
+            uint32_t session_id;
+            uint32_t umask;
             char username[RELIEFOS_AUTH_USERNAME_LEN];
             char home[RELIEFOS_AUTH_HOME_LEN];
             char cwd[RELIEFOS_FS_PATH_LEN];

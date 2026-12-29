@@ -263,27 +263,16 @@ int hda_program_rings(struct hda_controller *c)
     c->corb_size_caps = (uint8_t)(corb_caps & 0xf0u);
     c->rirb_size_caps = (uint8_t)(rirb_caps & 0xf0u);
 
+    struct device *dev = &c->pdev->dev;
     if (!c->owns_corb) {
-        uint64_t mask = (c->gcap & HDA_GCAP_64OK) ? UINT64_MAX : UINT32_MAX;
-        c->corb_phys = c->api->alloc_dma(1u, mask);
-        if (!c->corb_phys) return -ENOMEM;
-        c->owns_corb = 1u;
-        c->corb_pages = 1u;
-        if ((c->corb_phys & (HDA_DMA_PAGE_BYTES - 1u)) ||
-            c->corb_phys > mask - (HDA_DMA_PAGE_BYTES - 1u)) return -ERANGE;
-        c->corb = hda_phys_to_direct_map_page(c->corb_phys);
+        c->corb = dma_alloc_coherent(dev, HDA_DMA_PAGE_BYTES, &c->corb_phys, GFP_KERNEL);
         if (!c->corb) return -ENOMEM;
+        c->owns_corb = 1u;
     }
     if (!c->owns_rirb) {
-        uint64_t mask = (c->gcap & HDA_GCAP_64OK) ? UINT64_MAX : UINT32_MAX;
-        c->rirb_phys = c->api->alloc_dma(1u, mask);
-        if (!c->rirb_phys) return -ENOMEM;
-        c->owns_rirb = 1u;
-        c->rirb_pages = 1u;
-        if ((c->rirb_phys & (HDA_DMA_PAGE_BYTES - 1u)) ||
-            c->rirb_phys > mask - (HDA_DMA_PAGE_BYTES - 1u)) return -ERANGE;
-        c->rirb = hda_phys_to_direct_map_page(c->rirb_phys);
+        c->rirb = dma_alloc_coherent(dev, HDA_DMA_PAGE_BYTES, &c->rirb_phys, GFP_KERNEL);
         if (!c->rirb) return -ENOMEM;
+        c->owns_rirb = 1u;
     }
 
     hda_zero((void *)c->corb, HDA_DMA_PAGE_BYTES);
@@ -324,12 +313,11 @@ int hda_program_rings(struct hda_controller *c)
  */
 static int hda_disable_bus_master(struct hda_controller *c)
 {
-    uint16_t command = c->api->pci_read16(c->dev.bus, c->dev.slot,
-                                          c->dev.function, HDA_PCI_COMMAND);
-    hda_pci_write_command(c, (uint16_t)(command & (uint16_t)~HDA_PCI_COMMAND_MASTER));
-    command = c->api->pci_read16(c->dev.bus, c->dev.slot,
-                                 c->dev.function, HDA_PCI_COMMAND);
-    return (command & HDA_PCI_COMMAND_MASTER) ? -EIO : 0;
+    uint16_t command;
+    pci_clear_master(c->pdev);
+    if (pci_read_config_word(c->pdev, PCI_COMMAND, &command) || (command & PCI_COMMAND_MASTER))
+        return -EIO;
+    return 0;
 }
 
 /** @brief Release IRQ synchronization and ring storage after DMA is quiescent.
@@ -346,15 +334,21 @@ static int hda_disable_bus_master(struct hda_controller *c)
 static void hda_release_ring_resources(struct hda_controller *c)
 {
     if (c->owns_irq) {
-        c->api->free_pci_irq(c->irq_handle);
+        free_irq(c->irq, c);
+        pci_free_irq_vectors(c->pdev);
+        c->irq = 0;
         c->owns_irq = 0u;
     }
     if (c->owns_rirb) {
-        c->api->free_dma(c->rirb_phys, c->rirb_pages);
+        dma_free_coherent(&c->pdev->dev, HDA_DMA_PAGE_BYTES, (void *)c->rirb, c->rirb_phys);
+        c->rirb = NULL;
+        c->rirb_phys = 0;
         c->owns_rirb = 0u;
     }
     if (c->owns_corb) {
-        c->api->free_dma(c->corb_phys, c->corb_pages);
+        dma_free_coherent(&c->pdev->dev, HDA_DMA_PAGE_BYTES, (void *)c->corb, c->corb_phys);
+        c->corb = NULL;
+        c->corb_phys = 0;
         c->owns_corb = 0u;
     }
 }
@@ -452,8 +446,6 @@ int hda_enter_immediate_mode(struct hda_controller *c)
     c->rirb = NULL;
     c->corb_phys = 0u;
     c->rirb_phys = 0u;
-    c->corb_pages = 0u;
-    c->rirb_pages = 0u;
     c->corb_entries = 0u;
     c->rirb_entries = 0u;
     c->corb_size_caps = 0u;
@@ -466,11 +458,10 @@ int hda_enter_immediate_mode(struct hda_controller *c)
     /* Immediate codec commands use PIO, but PCM/position buffers still use DMA.
      * Quiescence disabled bus mastering to release the failed command rings;
      * their engines are now stopped and their leases have been returned. */
-    uint16_t command = c->api->pci_read16(c->dev.bus, c->dev.slot,
-                                          c->dev.function, HDA_PCI_COMMAND);
-    hda_pci_write_command(c, (uint16_t)(command | HDA_PCI_COMMAND_MASTER));
-    if (!(c->api->pci_read16(c->dev.bus, c->dev.slot, c->dev.function,
-                            HDA_PCI_COMMAND) & HDA_PCI_COMMAND_MASTER)) return -EIO;
+    uint16_t command;
+    pci_set_master(c->pdev);
+    if (pci_read_config_word(c->pdev, PCI_COMMAND, &command) || command == UINT16_MAX ||
+        !(command & PCI_COMMAND_MASTER)) return -EIO;
     c->transport_mode = HDA_TRANSPORT_IMMEDIATE;
     c->api->console_log(CONSOLE_LOG_WARN,
         "[hda] ring init failed; using immediate command transport (no unsolicited)\n");

@@ -1,10 +1,17 @@
 #include <reliefos/driver.h>
+#include <linux/dma-mapping.h>
+#include <linux/io.h>
+#include <linux/pci.h>
+#include "../pci_playback.h"
 
 #define ES1371_VENDOR_ENSONIQ 0x1274U
 #define ES1371_DEVICE_AUDIOPCI 0x1371U
 
-#define PCI_COMMAND_IO 0x0001U
-#define PCI_COMMAND_BUS_MASTER 0x0004U
+static const struct pci_device_id es1371_ids[] = {
+    {PCI_DEVICE(ES1371_VENDOR_ENSONIQ, ES1371_DEVICE_AUDIOPCI)},
+    { }
+};
+MODULE_DEVICE_TABLE(pci, es1371_ids);
 
 #define ES_REG_CONTROL 0x00U
 #define ES_REG_STATUS 0x04U
@@ -77,11 +84,13 @@
 #define ES1371_WAIT_SPINS 1000000U
 
 struct es1371_state {
+    struct pci_playback playback;
     uint32_t present;
     uint32_t active;
-    struct reliefos_driver_pci_device pci;
+    struct pci_dev *pdev;
+    bool enabled;
     uint16_t io_port;
-    uint64_t dma_phys;
+    dma_addr_t dma_addr;
     uint8_t *dma_buffer;
     uint32_t control;
     uint32_t serial;
@@ -171,23 +180,23 @@ static void es1371_zero(void *dst, uint32_t length)
 
 static uint32_t es1371_read(uint16_t offset)
 {
-    return kernel_api->inl((uint16_t)(es1371.io_port + offset));
+    return inl((uint16_t)(es1371.io_port + offset));
 }
 
 static void es1371_write(uint16_t offset, uint32_t value)
 {
-    kernel_api->outl((uint16_t)(es1371.io_port + offset), value);
+    outl(value, es1371.io_port + offset);
 }
 
 static uint16_t es1371_pci_io_bar(uint8_t offset)
 {
-    uint32_t bar = kernel_api->pci_read32(es1371.pci.bus, es1371.pci.slot,
-                                           es1371.pci.function, offset);
+    uint32_t bar;
+    if (pci_read_config_dword(es1371.pdev, offset, &bar)) return 0;
     uint32_t port;
-    if (!(bar & 1U)) {
+    if (!(bar & PCI_BASE_ADDRESS_SPACE_IO)) {
         return 0;
     }
-    port = bar & ~3U;
+    port = bar & PCI_BASE_ADDRESS_IO_MASK;
     return port > 0xffffU ? 0 : (uint16_t)port;
 }
 
@@ -537,7 +546,7 @@ static void es1371_ring_zero(uint32_t offset, uint32_t length)
 static int es1371_start_dma(void)
 {
     uint32_t cursor;
-    if (!es1371.dma_buffer || !es1371.dma_phys) {
+    if (!es1371.dma_buffer || !es1371.dma_addr) {
         return -19;
     }
     if (es1371.dma_configured) {
@@ -550,7 +559,7 @@ static int es1371_start_dma(void)
     if (stop_error) return stop_error;
     es1371_zero(es1371.dma_buffer, ES1371_DMA_BYTES);
     es1371_write(ES_REG_MEM_PAGE, ES_PAGE_DAC);
-    es1371_write(ES_REG_DAC1_FRAME, (uint32_t)es1371.dma_phys);
+    es1371_write(ES_REG_DAC1_FRAME, (uint32_t)es1371.dma_addr);
     es1371_write(ES_REG_DAC1_SIZE,
                   (ES1371_DMA_BYTES / ES1371_DMA_FRAME_BYTES) - 1U);
     /* ES1371's sample counter is a period counter.  P1_INT_EN is required by
@@ -760,36 +769,34 @@ static int es1371_is_ready(void)
  * @return Zero or negative errno; failed STOP retains old DMA and occupancy.
  * Task context under the private I/O lock; no DMA release.
  */
-static int es1371_configure(const struct reliefos_audio_format *format)
+static int es1371_configure(unsigned int rate)
 {
     int ret;
-    if (!es1371_is_ready() || !format || format->channels != 2U ||
-        format->bits_per_sample != 16U || format->sample_rate < 8000U ||
-        format->sample_rate > 48000U) {
+    if (!es1371_is_ready() || rate < 8000U ||
+        rate > 48000U) {
         return -22;
     }
     es1371_lock();
     ret = es1371_stop();
     if (ret) { es1371_unlock(); return ret; }
-    ret = es1371_set_dac1_rate(format->sample_rate);
+    ret = es1371_set_dac1_rate(rate);
     if (ret < 0) {
         es1371_unlock();
         return ret;
     }
-    es1371.sample_rate = format->sample_rate;
-    es1371.channels = format->channels;
-    es1371.bits_per_sample = format->bits_per_sample;
+    es1371.sample_rate = rate;
+    es1371.channels = 2;
+    es1371.bits_per_sample = 16;
     es1371_unlock();
     return 0;
 }
 
-static long es1371_audio_write(const void *data, uint32_t length, uint32_t *out_status)
+/** @brief Queue committed stereo frames into the controller-owned DMA ring. */
+static int es1371_enqueue(const void *data, unsigned int frames)
 {
+    uint32_t length = frames * 4;
     const uint8_t *bytes = (const uint8_t *)data;
     uint32_t written = 0;
-    if (out_status) {
-        *out_status = RELIEFOS_AUDIO_STATUS_PLAYBACK_FAILED;
-    }
     if (!es1371_is_ready() || (!data && length) || (length & 3U)) {
         return -22;
     }
@@ -816,17 +823,14 @@ static long es1371_audio_write(const void *data, uint32_t length, uint32_t *out_
             chunk = ES1371_DMA_BYTES / 2U;
         }
         if (es1371_queue_block(bytes + written, chunk) < 0) {
-            if (out_status) {
-                *out_status = RELIEFOS_AUDIO_STATUS_WOULD_BLOCK;
-            }
             es1371_unlock();
-            return written ? (long)written : 0;
+            return (int)(written / 4);
         }
         written += chunk;
         if (!es1371.dma_running && es1371.queued_bytes >= ES1371_DMA_LEAD_BYTES) {
             if (es1371_enable_dma() < 0) {
                 es1371_unlock();
-                return written ? (long)written : -5;
+                return -EIO;
             }
         }
     }
@@ -837,43 +841,21 @@ static long es1371_audio_write(const void *data, uint32_t length, uint32_t *out_
         es1371.cursor_progress_samples = 0;
         es1371.cursor_probe_pending = 1U;
     }
-    if (out_status) {
-        *out_status = RELIEFOS_AUDIO_STATUS_OK;
-    }
     es1371_unlock();
-    return (long)written;
+    return (int)(written / 4);
 }
 
-/** @brief Read hardware progress and publish only outstanding application PCM.
- * @param out Writable state destination, or NULL for no operation.
- * @return None. Acquires I/O lock; may retire DMA bytes and refill idle silence.
- */
-static void es1371_get_state(struct reliefos_audio_state *out)
+/** @brief Read outstanding application frames, excluding device-generated silence. */
+static unsigned int es1371_pending(void)
 {
-    if (!out) {
-        return;
-    }
     es1371_lock();
     es1371_ack_dac1_irq();
     if (es1371.dma_running) {
         es1371_update_consumption(es1371_dma_cursor());
     }
-    *out = (struct reliefos_audio_state){
-        .present = es1371.present,
-        .active = es1371.active,
-        .sample_rate = es1371.sample_rate,
-        .channels = es1371.channels,
-        .bits_per_sample = es1371.bits_per_sample,
-        /* Idle transport lead is not PCM submitted by the application. */
-        .queued_bytes = es1371.queued_bytes - es1371.leading_silence_bytes,
-        .underruns = es1371.underruns,
-        .vendor_id = es1371.pci.vendor_id,
-        .device_id = es1371.pci.device_id,
-        .bus = es1371.pci.bus,
-        .slot = es1371.pci.slot,
-        .function = es1371.pci.function,
-    };
+    unsigned int bytes = es1371.queued_bytes - es1371.leading_silence_bytes;
     es1371_unlock();
+    return (bytes + 3u) / 4u;
 }
 
 /** @brief Allocate the persistent 32-bit playback ring before hardware publication.
@@ -882,23 +864,17 @@ static void es1371_get_state(struct reliefos_audio_state *out)
  */
 static int es1371_alloc_dma(void)
 {
-    es1371.dma_phys = kernel_api->alloc_dma(ES1371_DMA_PAGES, 0xffffffffULL);
-    if (!es1371.dma_phys || es1371.dma_phys > 0xffffffffULL ||
-        es1371.dma_phys + ES1371_DMA_BYTES > 0x100000000ULL) {
-        if (es1371.dma_phys) {
-            kernel_api->free_dma(es1371.dma_phys, ES1371_DMA_PAGES);
-        }
-        es1371.dma_phys = 0;
-        return -12;
-    }
-    es1371.dma_buffer = (uint8_t *)kernel_api->phys_to_virt(es1371.dma_phys);
-    if (!es1371.dma_buffer) {
-        kernel_api->free_dma(es1371.dma_phys, ES1371_DMA_PAGES);
-        es1371.dma_phys = 0;
-        return -12;
-    }
-    es1371_zero(es1371.dma_buffer, ES1371_DMA_BYTES);
-    return 0;
+    es1371.dma_buffer = dma_alloc_coherent(&es1371.pdev->dev, ES1371_DMA_BYTES,
+                                            &es1371.dma_addr, GFP_KERNEL);
+    return es1371.dma_buffer ? 0 : -ENOMEM;
+}
+
+static void es1371_free_dma(void)
+{
+    if (es1371.dma_buffer)
+        dma_free_coherent(&es1371.pdev->dev, ES1371_DMA_BYTES, es1371.dma_buffer, es1371.dma_addr);
+    es1371.dma_buffer = NULL;
+    es1371.dma_addr = 0;
 }
 
 /** @brief Probe/reset one AudioPCI controller and allocate its masked playback DMA.
@@ -906,31 +882,25 @@ static int es1371_alloc_dma(void)
  * state remains owned for the binding ledger's fini, with no published users.
  * Task initialization only; no global module lock spans hardware access.
  */
-static int es1371_hardware_init(void)
+static int es1371_hardware_init(struct pci_dev *pdev)
 {
-    struct reliefos_audio_format default_format = {
-        .sample_rate = 48000U,
-        .channels = 2U,
-        .bits_per_sample = 16U,
-        .flags = 0,
-    };
     uint16_t command;
 
-    es1371_zero(&es1371, sizeof(es1371));
-    if (kernel_api->pci_find(ES1371_VENDOR_ENSONIQ, ES1371_DEVICE_AUDIOPCI,
-                             &es1371.pci) < 0) {
-        return -19;
-    }
+    es1371.pdev = pdev;
+    int ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
+    if (ret) return ret;
+    ret = pci_enable_device(pdev);
+    if (ret) return ret;
+    es1371.enabled = true;
     es1371.present = 1;
-    es1371.io_port = es1371_pci_io_bar(0x10U);
+    es1371.io_port = es1371_pci_io_bar(PCI_BASE_ADDRESS_0);
     if (!es1371.io_port) {
         return -19;
     }
-    command = kernel_api->pci_read16(es1371.pci.bus, es1371.pci.slot,
-                                      es1371.pci.function, 0x04U);
-    command |= PCI_COMMAND_IO | PCI_COMMAND_BUS_MASTER;
-    kernel_api->pci_write16(es1371.pci.bus, es1371.pci.slot, es1371.pci.function,
-                            0x04U, command);
+    pci_set_master(pdev);
+    if (pci_read_config_word(pdev, PCI_COMMAND, &command) || command == UINT16_MAX ||
+        (command & (PCI_COMMAND_IO | PCI_COMMAND_MASTER)) != (PCI_COMMAND_IO | PCI_COMMAND_MASTER))
+        return -EIO;
 
     es1371_write(ES_REG_CONTROL, 0);
     es1371_write(ES_REG_SERIAL, 0);
@@ -967,7 +937,7 @@ static int es1371_hardware_init(void)
         es1371_src_write(ES_SRC_VOLUME_DAC1 + 1U, 1U << 12) < 0 ||
         es1371_src_write(ES_SRC_VOLUME_DAC2, 1U << 12) < 0 ||
         es1371_src_write(ES_SRC_VOLUME_DAC2 + 1U, 1U << 12) < 0 ||
-        es1371_set_dac1_rate(default_format.sample_rate) < 0 ||
+        es1371_set_dac1_rate(48000) < 0 ||
         es1371_wait_src(0) < 0) {
         return -110;
     }
@@ -980,62 +950,104 @@ static int es1371_hardware_init(void)
     int dma_error = es1371_alloc_dma();
     if (dma_error) return dma_error;
     es1371.active = 1;
-    es1371.sample_rate = default_format.sample_rate;
-    es1371.channels = default_format.channels;
-    es1371.bits_per_sample = default_format.bits_per_sample;
+    es1371.sample_rate = 48000;
+    es1371.channels = 2;
+    es1371.bits_per_sample = 16;
     kernel_api->console_log(CONSOLE_LOG_INFO, "[driver] es1371 ready (PCM DAC1 stereo, nonblocking)\n");
     return 0;
 }
 
-/** @brief Initialize and publish the owned AudioPCI legacy provider.
+/* The PCM provider has one hardware slot. Reserve it throughout
+ * probe rollback so another matching function cannot overwrite live DMA. */
+static int probe_error;
+static bool pci_registered;
+
+static int es1371_quiesce(void)
+{
+    int rc = playback_disconnect(&es1371.playback);
+    if (rc) return rc;
+    struct pci_dev *pdev = es1371.pdev;
+    if (pdev && es1371.present) {
+        uint16_t command;
+        pci_clear_master(pdev);
+        if (pci_read_config_word(pdev, PCI_COMMAND, &command) || (command & PCI_COMMAND_MASTER))
+            return -EIO;
+    }
+    int ret = es1371_stop();
+    if (ret) return ret;
+    es1371_free_dma();
+    if (es1371.enabled) pci_disable_device(pdev);
+    if (pdev) pci_set_drvdata(pdev, NULL);
+    es1371_zero(&es1371, sizeof(es1371));
+    return 0;
+}
+
+static int es1371_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+{
+    (void)id;
+    if (es1371.pdev) return -EBUSY;
+    int ret = es1371_hardware_init(pdev);
+    if (ret) {
+        probe_error = ret;
+        /* The manager retries any failed STOP from its fallible fini phase. */
+        (void)es1371_quiesce();
+        return ret;
+    }
+    pci_set_drvdata(pdev, &es1371);
+    return 0;
+}
+
+static void es1371_remove(struct pci_dev *pdev)
+{
+    if (pci_get_drvdata(pdev) == &es1371 && es1371_quiesce())
+        kernel_api->console_log(CONSOLE_LOG_ERROR, "[es1371] STOP failed, retaining DMA\n");
+}
+
+static struct pci_driver es1371_pci_driver = {
+    .name = "es1371", .id_table = es1371_ids,
+    .probe = es1371_probe, .remove = es1371_remove,
+};
+
+/** @brief Initialize the AudioPCI controller and publish its ALSA playback device.
  * @param api Borrowed checked service table retained until safe teardown.
  * @return Zero or negative errno; the caller owns partial-init cleanup.
  * Task initialization outside the module-table lock.
  */
 static int es1371_driver_init(const struct reliefos_driver_kernel_api *api)
 {
-    static const struct reliefos_driver_audio_ops ops = {
-        .is_ready = es1371_is_ready,
-        .configure = es1371_configure,
-        .write = es1371_audio_write,
-        .get_state = es1371_get_state,
-    };
     if (!api || api->abi_version != RELIEFOS_DRIVER_ABI_VERSION ||
-        api->struct_size < RELIEFOS_DRIVER_PHYS_MAP_API_SIZE || !api->console_log ||
-        !api->phys_to_virt || !api->alloc_dma || !api->free_dma ||
-        !api->report_teardown_failure) {
-        return -22;
-    }
+        api->struct_size < RELIEFOS_DRIVER_LOG_API_SIZE || !api->console_log ||
+        !api->audio_register_card || !api->audio_unregister_card || !api->report_teardown_failure)
+        return -EINVAL;
     kernel_api = api;
-    int error = es1371_hardware_init();
-    if (error) return error;
-    return kernel_api->register_audio(&ops);
+    probe_error = -ENODEV;
+    int ret = pci_register_driver(&es1371_pci_driver);
+    if (ret) return ret;
+    pci_registered = true;
+    if (!es1371.pdev || pci_get_drvdata(es1371.pdev) != &es1371) return probe_error;
+    es1371.playback = (struct pci_playback){
+        .set_rate = es1371_configure, .enqueue = es1371_enqueue,
+        .pending = es1371_pending, .stop = es1371_stop,
+        .variable_rate = true,
+    };
+    return playback_register(&es1371.playback, es1371.pdev, api,
+                             (struct audio_card_identity){.id="AudioPCI", .name="Ensoniq AudioPCI ES1371"});
 }
 
-/** @brief Revoke bus mastering and prove DMA stopped before releasing its run.
- * Task teardown after service drain. Failed PCI/STOP readback is reported to
- * the binding ledger and leaves code, MMIO and DMA owned for a safe retry.
- */
+/* STOP is fallible, unlike PCI remove. Keep the function bound on failure
+ * until the owner manager can retry, and only then drop the registration. */
 static void es1371_driver_fini(void)
 {
-    if (kernel_api) {
-        if (es1371.present) {
-            uint16_t command = kernel_api->pci_read16(es1371.pci.bus, es1371.pci.slot,
-                                                     es1371.pci.function, 0x04U);
-            kernel_api->pci_write16(es1371.pci.bus, es1371.pci.slot, es1371.pci.function,
-                                    0x04U, command & (uint16_t)~PCI_COMMAND_BUS_MASTER);
-            if (kernel_api->pci_read16(es1371.pci.bus, es1371.pci.slot,
-                                      es1371.pci.function, 0x04U) & PCI_COMMAND_BUS_MASTER) {
-                kernel_api->report_teardown_failure(-5); return;
-            }
-        }
-        int error = es1371_stop();
-        if (error) { kernel_api->report_teardown_failure(error); return; }
-        if (es1371.dma_phys) {
-            kernel_api->free_dma(es1371.dma_phys, ES1371_DMA_PAGES);
-        }
+    int error = es1371_quiesce();
+    if (error) {
+        kernel_api->report_teardown_failure(error);
+        return;
     }
-    es1371_zero(&es1371, sizeof(es1371));
+    if (pci_registered) {
+        pci_unregister_driver(&es1371_pci_driver);
+        pci_registered = false;
+    }
+    kernel_api = NULL;
 }
 
 const struct reliefos_driver_module es1371_driver_module = {

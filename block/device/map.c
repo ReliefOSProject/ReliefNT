@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "../core/storage_internal.h"
 #include <linux/errno.h>
+#include <linux/bio.h>
 #include <reliefnt/block_map.h>
 #include <reliefnt/heap.h>
 #include <reliefnt/storage_context.h>
@@ -45,9 +46,8 @@ static int map_read_extents(const struct block_map *map, const struct block_devi
 }
 
 /** @brief Read a mapped slice under the caller's transport exclusion. */
-static int map_read(void *context, uint64_t first, uint32_t count, void *out)
+static int map_read(const struct block_map *map, uint64_t first, uint32_t count, void *out)
 {
-    const struct block_map *map = context;
     struct block_device_ref source = {0};
     int rc = block_device_get(map->source, &source);
     if (rc) return rc;
@@ -63,6 +63,37 @@ static int map_read(void *context, uint64_t first, uint32_t count, void *out)
     }
     block_device_put(&source);
     return rc;
+}
+
+/** @brief Translate the bounded bio supplied by the block core to backing extents. */
+static void map_submit_bio(struct bio *bio)
+{
+    const struct block_map *map = bio->bi_bdev->bd_disk->private_data;
+    sector_t sector = bio->bi_iter.bi_sector;
+    unsigned int count = bio_sectors(bio);
+    int rc;
+    switch (bio_op(bio)) {
+    case REQ_OP_FLUSH:
+        rc = bio->bi_iter.bi_size ? -EINVAL : 0;
+        break;
+    case REQ_OP_READ:
+        if (!count || bio->bi_iter.bi_size % SECTOR_SIZE ||
+            sector >= map->registration.info.blocks || count > map->registration.info.blocks - sector ||
+            !bio_data(bio) || bio->bi_iter.bi_size >
+            bio->bi_io_vec[bio->bi_iter.bi_idx].bv_len - bio->bi_iter.bi_bvec_done)
+            rc = -EINVAL;
+        else
+            rc = map_read(map, sector, count, bio_data(bio));
+        break;
+    case REQ_OP_WRITE:
+        rc = -EROFS;
+        break;
+    default:
+        rc = -EOPNOTSUPP;
+    }
+    bio->native_errno = rc;
+    bio->bi_status = errno_to_blk_status(rc);
+    bio_endio(bio);
 }
 
 int block_map_create(struct block_device_ref *source,
@@ -97,7 +128,7 @@ int block_map_create(struct block_device_ref *source,
         goto error;
     }
 
-    static const struct block_device_operations operations = {.read = map_read};
+    static const struct block_device_operations operations = {.submit_bio = map_submit_bio};
     *map = (struct block_map){
         .registration = {
             .info = {
@@ -109,7 +140,7 @@ int block_map_create(struct block_device_ref *source,
                 .flags = BLOCK_DEVICE_READ_ONLY,
                 .model = "Read-only extent map",
             },
-            .operations = &operations,
+            .fops = &operations,
             .context = map,
         },
         .source = info.device,

@@ -7,15 +7,10 @@
 #include <reliefnt/deferred.h>
 #include <reliefnt/module.h>
 #include <reliefnt/paging.h>
-#include <reliefnt/pci_irq.h>
+#include <linux/interrupt.h>
 #include "timeout.h"
 
-#define PCI_VENDOR_VMWARE 0x15ad
-#define PCI_DEVICE_VMWARE_SVGA2 0x0405
-#define PCI_COMMAND 0x04
-#define PCI_COMMAND_IO 0x01
-#define PCI_COMMAND_MEMORY 0x02
-#define PCI_COMMAND_MASTER 0x04
+#include <linux/pci_regs.h>
 #define PCI_BAR0 0x10
 #define SVGA_PORT_BYTES 8
 #define SVGA_BAR_PAGE 4096u
@@ -60,8 +55,7 @@ bool svga_fifo_host_busy(struct svga_fifo *fifo)
 
 static void set_pci_command(uint16_t command)
 {
-    pci_config_write16(svga.pci.bus, svga.pci.slot, svga.pci.function,
-                       PCI_COMMAND, command);
+    (void)pci_write_config_word(svga.pdev, PCI_COMMAND, command);
 }
 
 void svga_enable_dma(void)
@@ -74,8 +68,9 @@ void svga_enable_dma(void)
 }
 
 /* IRQ-safe. The doorbell and indexed I/O transactions remain task-owned. */
-static void interrupt(void *context)
+static irqreturn_t interrupt(int irq, void *context)
 {
+    (void)irq;
     const struct svga_device *device = context;
     uint16_t port = device->port + SVGA_IRQSTATUS_PORT;
     uint32_t status = port_read(port);
@@ -83,6 +78,7 @@ static void interrupt(void *context)
         port_write(port, status);
     if (status & device->irq_mask)
         kernel_deferred_schedule(DEFERRED_GRAPHICS);
+    return IRQ_RETVAL(status);
 }
 
 /* Called once the FIFO and submission method are known. The core graphics
@@ -98,14 +94,16 @@ static void enable_interrupts(void)
         mask = SVGA_IRQFLAG_ANY_FENCE;
     if (!mask)
         return;
-    struct reliefos_driver_pci_device device = {
-        .bus = svga.pci.bus, .slot = svga.pci.slot, .function = svga.pci.function,
-        .vendor_id = svga.pci.vendor_id, .device_id = svga.pci.device_id,
-    };
     svga.irq_mask = mask;
-    if (pci_request_irq(&device, interrupt, &svga, &svga.irq) &&
-        pci_request_msix_irq(&device, interrupt, &svga, &svga.irq))
+    if (pci_alloc_irq_vectors(svga.pdev, 1, 1, PCI_IRQ_MSI) < 0 &&
+        pci_alloc_irq_vectors(svga.pdev, 1, 1, PCI_IRQ_MSIX) < 0)
         return;
+    int irq = pci_irq_vector(svga.pdev, 0);
+    if (irq < 0 || request_irq(irq, interrupt, 0, "vmwgfx", &svga)) {
+        pci_free_irq_vectors(svga.pdev);
+        return;
+    }
+    svga.irq = irq;
     svga_write(SVGA_REG_IRQMASK, mask);
 }
 
@@ -132,8 +130,9 @@ static uint64_t bar_length(uint32_t bytes)
 
 static uint32_t bar_base(unsigned index)
 {
-    uint32_t bar = pci_config_read32(svga.pci.bus, svga.pci.slot,
-                                     svga.pci.function, PCI_BAR0 + index * 4);
+    uint32_t bar;
+    if (pci_read_config_dword(svga.pdev, PCI_BAR0 + index * 4, &bar))
+        return 0;
     /* SVGA II has separate, 32-bit BAR1 and BAR2. Bit 3 is prefetchable. */
     return (bar & 7) ? 0 : bar & ~15u;
 }
@@ -177,13 +176,14 @@ static uint32_t boot_vram_end(uint32_t base)
 static int quiesce(void *context);
 static void release(void *context);
 
-int svga_device_start(struct pci_device *out)
+int svga_device_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
     if (svga.claimed)
         return -EBUSY;
-    int ret = pci_find_device(PCI_VENDOR_VMWARE, PCI_DEVICE_VMWARE_SVGA2, &svga.pci);
-    if (ret)
-        return -ENODEV;
+    (void)id;
+    svga.pdev = pdev;
+    svga.pci = pci_native_identity(pdev);
+    int ret;
     /* Owner cleanup must retain the device claim if DMA cannot be drained.
      * Device-global tables do not take a reference on their own module. */
     ret = module_add_resource(THIS_MODULE, quiesce, release, &svga);
@@ -195,8 +195,9 @@ int svga_device_start(struct pci_device *out)
     ret = pci_device_io_bar0(&svga.pci, SVGA_PORT_BYTES, &svga.port);
     if (ret)
         return ret;
-    svga.original_command = pci_config_read16(svga.pci.bus, svga.pci.slot,
-                                              svga.pci.function, PCI_COMMAND);
+    ret = pci_read_config_word(pdev, PCI_COMMAND, &svga.original_command);
+    if (ret)
+        return pcibios_err_to_errno(ret);
     set_pci_command((svga.original_command | PCI_COMMAND_IO | PCI_COMMAND_MEMORY) &
                     ~PCI_COMMAND_MASTER);
     const char *stage = "SVGA II version negotiation";
@@ -325,7 +326,6 @@ int svga_device_start(struct pci_device *out)
                  svga.caps, svga.caps2, svga.vram_bytes, svga.fifo_bytes,
                  displays[svga_screen_type()], svga_submit_has_context() ? "cb" : "fifo",
                  svga.irq ? "enabled" : "poll");
-    *out = svga.pci;
     return 0;
 
 fail:
@@ -343,7 +343,8 @@ static int quiesce(void *context)
     if (svga.irq_capable) {
         svga_write(SVGA_REG_IRQMASK, 0);
         if (svga.irq) {
-            pci_free_irq(svga.irq);
+            free_irq(svga.irq, &svga);
+            pci_free_irq_vectors(svga.pdev);
             svga.irq = 0;
         }
         uint16_t port = svga.port + SVGA_IRQSTATUS_PORT;

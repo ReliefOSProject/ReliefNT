@@ -126,10 +126,10 @@ int driver_request_pci_irq_owned(uint32_t owner,const struct reliefos_driver_pci
                                  void (*handler)(void *),void *opaque,uint32_t *out_handle)
 {
     if(owner>=RELIEFOS_DRIVER_MAX || !out_handle)return -22;
-    uint32_t handle;int ret=pci_request_irq(dev,handler,opaque,&handle);
+    uint32_t handle;int ret=platform_pci_request_msi(dev,handler,opaque,&handle);
     if(ret)return ret;
     ret=driver_resource_add(owner,DRIVER_RESOURCE_IRQ,handle,0,0);
-    if(ret){pci_free_irq(handle);return ret;}
+    if(ret){platform_pci_release_irq(handle);return ret;}
     *out_handle=handle;return 0;
 }
 
@@ -143,10 +143,10 @@ int driver_request_pci_msix_irq_owned(uint32_t owner,const struct reliefos_drive
     void (*handler)(void *),void *opaque,uint32_t *out_handle)
 {
     if(owner>=RELIEFOS_DRIVER_MAX || !out_handle)return -22;
-    uint32_t handle;int ret=pci_request_msix_irq(dev,handler,opaque,&handle);
+    uint32_t handle;int ret=platform_pci_request_msix(dev,handler,opaque,&handle);
     if(ret)return ret;
     ret=driver_resource_add(owner,DRIVER_RESOURCE_IRQ,handle,0,0);
-    if(ret){pci_free_irq(handle);return ret;}
+    if(ret){platform_pci_release_irq(handle);return ret;}
     *out_handle=handle;return 0;
 }
 /** @brief Remove an exact module IRQ lease, then disable and drain MSI/MSI-X.
@@ -155,7 +155,7 @@ int driver_request_pci_msix_irq_owned(uint32_t owner,const struct reliefos_drive
  */
 void driver_free_pci_irq(uint32_t handle)
 {
-    if(driver_resource_remove(DRIVER_RESOURCE_IRQ,handle,0))pci_free_irq(handle);
+    if(driver_resource_remove(DRIVER_RESOURCE_IRQ,handle,0))platform_pci_release_irq(handle);
 }
 /** @brief Clean up owner resources in provider order outside the ledger lock.
  * @param owner Loading module slot; must be less than RELIEFOS_DRIVER_MAX.
@@ -175,7 +175,7 @@ void driver_resources_release(uint32_t owner,bool irq_only)
             kernel_spin_unlock_irqrestore(&driver_resource_lock,flags);continue;
         }
         driver_resources[i].live=0;kernel_spin_unlock_irqrestore(&driver_resource_lock,flags);
-        if(r.kind==DRIVER_RESOURCE_IRQ)pci_free_irq((uint32_t)r.address);
+        if(r.kind==DRIVER_RESOURCE_IRQ)platform_pci_release_irq((uint32_t)r.address);
         else if(r.kind==DRIVER_RESOURCE_DMA)mm_free_pages(r.address,(uint32_t)r.amount);
         else if(r.kind==DRIVER_RESOURCE_MMIO)
             pci_unmap_mmio((void*)(uintptr_t)r.address,r.amount);

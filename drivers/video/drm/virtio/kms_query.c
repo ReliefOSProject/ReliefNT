@@ -1,42 +1,23 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "kms.h"
-#include <reliefnt/usercopy.h>
-#include <reliefnt/heap.h>
-#include <reliefnt/text_stream.h>
 #include <reliefnt/graphics_service.h>
-
-/** @brief Build a progressive 60 Hz virtual monitor mode with valid blanking.
- * @param mode Output. @param width Pixels. @param height Pixels. @param preferred
- * Set only for the host-advertised preferred dimensions.
- */
-static void mode_create(struct drm_mode_modeinfo *mode,uint32_t width,uint32_t height,bool preferred)
-{
-    *mode=(struct drm_mode_modeinfo){.hdisplay=width,.hsync_start=width+48,
-        .hsync_end=width+80,.htotal=width+160,.vdisplay=height,.vsync_start=height+3,
-        .vsync_end=height+8,.vtotal=height+45,.vrefresh=60,
-        .clock=(width+160)*(height+45)*60/1000,
-        .flags=DRM_MODE_FLAG_PHSYNC|DRM_MODE_FLAG_NVSYNC,
-        .type=DRM_MODE_TYPE_DRIVER|(preferred ? DRM_MODE_TYPE_PREFERRED : 0)};
-    struct text_stream name={.buffer=mode->name,.capacity=sizeof(mode->name)-1};
-    text_unsigned(&name,width);text_string(&name,"x");text_unsigned(&name,height);
-}
 
 /** @brief Enumerate driver-valid modes with the host's preferred dimensions first.
  * @param output Hardware output. @param modes At least ten writable elements.
  * @return Number of populated modes; disconnected outputs expose no modes.
  */
-static unsigned modes_get(unsigned output,struct drm_mode_modeinfo *modes)
+static unsigned modes_get(struct vg_device *vg, unsigned output, struct drm_display_mode *modes)
 {
-    if(!vg.display.pmodes[output].enabled)return 0;
-    uint32_t width=vg.display.pmodes[output].r.width,height=vg.display.pmodes[output].r.height;
+    if(!vg->display.pmodes[output].enabled)return 0;
+    uint32_t width=vg->display.pmodes[output].r.width,height=vg->display.pmodes[output].r.height;
     unsigned count=0;
     if(width>=320 && height>=200 && width<=VG_MAX_WIDTH && height<=VG_MAX_HEIGHT)
-        mode_create(&modes[count++],width,height,true);
+        drm_kms_virtual_mode(&modes[count++],width,height,true);
     static const uint16_t sizes[][2]={{640,480},{800,600},{1024,768},{1280,720},{1280,800},
         {1440,900},{1600,900},{1920,1080},{2560,1440}};
     for(unsigned i=0;i<sizeof(sizes)/sizeof(sizes[0]);++i) {
         if(sizes[i][0]==width && sizes[i][1]==height)continue;
-        mode_create(&modes[count++],sizes[i][0],sizes[i][1],false);
+        drm_kms_virtual_mode(&modes[count++],sizes[i][0],sizes[i][1],false);
     }
     return count;
 }
@@ -45,151 +26,142 @@ static unsigned modes_get(unsigned output,struct drm_mode_modeinfo *modes)
  * @param index Hardware output. @param out Copied destination.
  * @return Zero or errno; execution ownership serializes EDID/display refresh.
  */
-int vg_connector_info(uint32_t index,struct graphics_connector_info *out)
+int vg_connector_info(struct drm_device *dev, uint32_t index,struct graphics_connector_info *out)
 {
-    if(!vg.ready || vg.fault)return -ENODEV;
-    if(index>=vg.scanout_count)return -ENOENT;
-    *out=(struct graphics_connector_info){.connected=vg.display.pmodes[index].enabled,
-        .enabled=vg_outputs[index].enabled,.edid_size=vg.edid[index].size};
-    struct drm_mode_modeinfo modes[10];out->mode_count=modes_get(index,modes);
+    struct vg_device *vg = to_vg(dev);
+    if(!vg->ready || vg->fault)return -ENODEV;
+    if(index>=vg->scanout_count)return -ENOENT;
+    *out=(struct graphics_connector_info){.connected=vg->display.pmodes[index].enabled,
+        .enabled=vg->outputs[index].enabled,.edid_size=vg->edid[index].size};
+    struct drm_display_mode modes[10];out->mode_count=modes_get(vg, index,modes);
     for(unsigned i=0;i<out->mode_count;++i){out->widths[i]=modes[i].hdisplay;out->heights[i]=modes[i].vdisplay;}
-    if(out->edid_size)__builtin_memcpy(out->edid,vg.edid[index].edid,out->edid_size);
+    if(out->edid_size)__builtin_memcpy(out->edid,vg->edid[index].edid,out->edid_size);
     return 0;
 }
 
-/** @brief Enumerate only file-authorized framebuffer identifiers and all CRTCs.
- * @param task Caller. @param file OFD. @param arg Copied query.
- * @return Zero or errno/retry; no persistent object pointer crosses a retry.
- */
-static int resources(struct task *task,struct drm_file *file,struct drm_mode_card_res *arg)
+static enum drm_connector_status detect_output(struct drm_connector *conn, bool force)
 {
-    uint32_t crtcs[16],encoders[16],connectors[16];
-    for(unsigned i=0;i<vg.scanout_count;++i){crtcs[i]=VG_CRTC+i;encoders[i]=VG_ENCODER+i;connectors[i]=VG_CONNECTOR+i;}
-    uint32_t count=0;for(struct vg_kms_fb *fb=file->virtio_fbs;fb;fb=fb->next)++count;
-    uint32_t *fbs=count ? kernel_malloc((size_t)count*4) : NULL;
-    if(count && !fbs)return -ENOMEM;
-    unsigned n=0;for(struct vg_kms_fb *fb=file->virtio_fbs;fb;fb=fb->next)fbs[n++]=fb->id;
-    int rc=drm_kms_copy_array(task,arg->fb_id_ptr,arg->count_fbs,fbs,count,4);
-    if(!rc)rc=drm_kms_copy_array(task,arg->crtc_id_ptr,arg->count_crtcs,crtcs,vg.scanout_count,4);
-    if(!rc)rc=drm_kms_copy_array(task,arg->encoder_id_ptr,arg->count_encoders,encoders,vg.scanout_count,4);
-    if(!rc)rc=drm_kms_copy_array(task,arg->connector_id_ptr,arg->count_connectors,connectors,vg.scanout_count,4);
-    kernel_free(fbs);
-    arg->count_fbs=count;arg->count_crtcs=arg->count_encoders=arg->count_connectors=vg.scanout_count;
-    arg->min_width=arg->min_height=1;arg->max_width=VG_MAX_WIDTH;arg->max_height=VG_MAX_HEIGHT;
-    return rc;
+    struct vg_device *vg = to_vg(conn->dev);
+    (void)force;
+    return vg->display.pmodes[conn->index].enabled ?
+        connector_status_connected : connector_status_disconnected;
 }
 
-/** @brief Return connector modes, EDID/DPMS properties and fixed encoder binding.
- * @param task Caller. @param arg Copied connector query. @return Zero or errno/retry.
- */
-static int connector(struct task *task,struct drm_mode_get_connector *arg)
+static int get_modes(struct drm_connector *conn)
 {
-    unsigned i=arg->connector_id-VG_CONNECTOR;if(i>=vg.scanout_count)return -ENOENT;
-    struct drm_mode_modeinfo modes[10];unsigned count=modes_get(i,modes);
-    uint32_t encoder=VG_ENCODER+i,props[]={VG_PROP_EDID,VG_PROP_DPMS};
-    uint64_t values[]={vg.edid[i].size ? VG_EDID_BLOB+i : 0,vg_outputs[i].enabled ? DRM_MODE_DPMS_ON : DRM_MODE_DPMS_OFF};
-    int rc=drm_kms_copy_array(task,arg->modes_ptr,arg->count_modes,modes,count,sizeof(*modes));
-    if(!rc)rc=drm_kms_copy_array(task,arg->encoders_ptr,arg->count_encoders,&encoder,1,4);
-    if(!rc)rc=drm_kms_copy_array(task,arg->props_ptr,arg->count_props,props,2,4);
-    if(!rc)rc=drm_kms_copy_array(task,arg->prop_values_ptr,arg->count_props,values,2,8);
-    arg->count_modes=count;arg->count_encoders=1;arg->count_props=2;
-    arg->encoder_id=encoder;arg->connector_type=DRM_MODE_CONNECTOR_VIRTUAL;
-    arg->connector_type_id=i+1;arg->connection=vg.display.pmodes[i].enabled ? 1 : 2;
-    arg->mm_width=vg.edid[i].size ? (uint32_t)vg.edid[i].edid[21]*10 : 0;
-    arg->mm_height=vg.edid[i].size ? (uint32_t)vg.edid[i].edid[22]*10 : 0;
-    arg->subpixel=1;return rc;
+    struct vg_device *vg = to_vg(conn->dev);
+    struct drm_display_mode modes[10];
+    unsigned count = modes_get(vg, conn->index, modes);
+    return drm_kms_add_modes(conn, modes, count);
 }
 
-/** @brief Describe standard connector/plane properties without invented ABI names.
- * @param task Caller. @param arg Query. @return Zero or errno/retry.
- */
-static int property(struct task *task,struct drm_mode_get_property *arg)
+static int prepare(struct drm_device *dev, uint32_t command)
 {
-    uint64_t values[4]={0,1,2,3};unsigned count=0,enum_count=0;
-    struct drm_mode_property_enum enums[4]={0};
-    const char *name;
-    switch(arg->prop_id) {
-    case VG_PROP_EDID:name="EDID";arg->flags=DRM_MODE_PROP_BLOB|DRM_MODE_PROP_IMMUTABLE;break;
-    case VG_PROP_DPMS:
-        name="DPMS";arg->flags=DRM_MODE_PROP_ENUM;count=enum_count=4;
-        __builtin_memcpy(enums[0].name,"On",3);__builtin_memcpy(enums[1].name,"Standby",8);
-        __builtin_memcpy(enums[2].name,"Suspend",8);__builtin_memcpy(enums[3].name,"Off",4);break;
-    case VG_PROP_PLANE_TYPE:
-        name="type";arg->flags=DRM_MODE_PROP_ENUM|DRM_MODE_PROP_IMMUTABLE;count=enum_count=1;
-        values[0]=1;__builtin_memcpy(enums[0].name,"Primary",8);break;
-    default:return -ENOENT;
-    }
-    for(unsigned i=0;i<enum_count;++i)enums[i].value=values[i];
-    int rc=drm_kms_copy_array(task,arg->values_ptr,arg->count_values,values,count,8);
-    if(!rc)rc=drm_kms_copy_array(task,arg->enum_blob_ptr,arg->count_enum_blobs,enums,enum_count,sizeof(*enums));
-    __builtin_memset(arg->name,0,sizeof(arg->name));__builtin_memcpy(arg->name,name,__builtin_strlen(name));
-    arg->count_values=count;arg->count_enum_blobs=enum_count;return rc;
+    struct vg_device *vg = to_vg(dev);
+    (void)command;
+    return vg->ready && !vg->fault ? 0 : -EIO;
 }
 
-/** @brief Return property values for existing CRTC, connector or primary plane.
- * @param task Caller. @param arg Copied query. @return Zero or errno/retry.
- */
-static int object_properties(struct task *task,struct drm_mode_obj_get_properties *arg)
+static void readout(struct drm_device *dev)
 {
-    uint32_t properties[2];uint64_t values[2];unsigned count=0;
-    if(arg->obj_type==DRM_MODE_OBJECT_CONNECTOR && arg->obj_id-VG_CONNECTOR<vg.scanout_count) {
-        unsigned i=arg->obj_id-VG_CONNECTOR;count=2;
-        properties[0]=VG_PROP_EDID;properties[1]=VG_PROP_DPMS;
-        values[0]=vg.edid[i].size ? VG_EDID_BLOB+i : 0;values[1]=vg_outputs[i].enabled ? 0 : 3;
-    } else if(arg->obj_type==DRM_MODE_OBJECT_PLANE && arg->obj_id-VG_PLANE<vg.scanout_count) {
-        count=1;properties[0]=VG_PROP_PLANE_TYPE;values[0]=1;
-    } else if(!(arg->obj_type==DRM_MODE_OBJECT_CRTC && arg->obj_id-VG_CRTC<vg.scanout_count))return -ENOENT;
-    int rc=drm_kms_copy_array(task,arg->props_ptr,arg->count_props,properties,count,4);
-    if(!rc)rc=drm_kms_copy_array(task,arg->prop_values_ptr,arg->count_props,values,count,8);
-    arg->count_props=count;return rc;
+    struct vg_device *vg = to_vg(dev);
+    for (unsigned int i = 0; i < dev->mode_config.num_crtc; ++i) {
+        struct drm_kms_output *out = &dev->mode_config.outputs[i];
+        const struct vg_output *hw = &vg->outputs[i];
+        out->crtc.enabled = hw->enabled;
+        (void)drm_mode_convert_umode(dev, &out->crtc.mode, &hw->mode);
+        out->crtc.x = hw->x;
+        out->crtc.y = hw->y;
+        out->primary.crtc = out->encoder.crtc = hw->enabled ? &out->crtc : NULL;
+        out->primary.fb = hw->fb;
+        out->connector.encoder = hw->enabled ? &out->encoder : NULL;
+        drm_kms_set(&out->connector.base, VG_PROP_DPMS,
+                    hw->enabled ? DRM_MODE_DPMS_ON : DRM_MODE_DPMS_OFF);
+        drm_kms_readout_single(out, hw->mode_blob, hw->enabled, hw->fb, hw->x, hw->y);
+    }
+    drm_atomic_readout_properties(dev);
 }
 
-/** @brief Dispatch immutable KMS queries using Linux structure/count conventions.
- * @param task Caller. @param file OFD. @param command Canonical selector.
- * @param data Kernel argument. @return Zero/errno/retry or -VG_IOCTL_UNOWNED if unowned.
- */
-int vg_kms_query(struct task *task,struct drm_file *file,uint32_t command,void *data)
+static int check_pipe(struct drm_crtc *crtc, struct drm_atomic_state *state)
 {
-    switch(command) {
-    case DRM_IOCTL_MODE_GETRESOURCES:return resources(task,file,data);
-    case DRM_IOCTL_MODE_GETCONNECTOR:return connector(task,data);
-    case DRM_IOCTL_MODE_GETPROPERTY:return property(task,data);
-    case DRM_IOCTL_MODE_OBJ_GETPROPERTIES:return object_properties(task,data);
-    case DRM_IOCTL_MODE_GETPROPBLOB: {
-        struct drm_mode_get_blob *arg=data;unsigned i=arg->blob_id-VG_EDID_BLOB;
-        if(i>=vg.scanout_count || !vg.edid[i].size)return -ENOENT;
-        int rc=drm_kms_copy_array(task,arg->data,arg->length,vg.edid[i].edid,vg.edid[i].size,1);
-        arg->length=vg.edid[i].size;return rc;
+    struct vg_device *vg = to_vg(crtc->dev);
+    unsigned int i = drm_crtc_index(crtc);
+    struct drm_crtc_state *cs = drm_atomic_get_new_crtc_state(state, crtc);
+    if (vg->outputs[i].owner && vg->outputs[i].owner != state->file_priv) return -EACCES;
+    if (!cs->enable) return 0;
+    if (!vg->display.pmodes[i].enabled || cs->mode.hdisplay > VG_MAX_WIDTH ||
+        cs->mode.vdisplay > VG_MAX_HEIGHT ||
+        (cs->mode.flags & (DRM_MODE_FLAG_INTERLACE | DRM_MODE_FLAG_DBLSCAN | DRM_MODE_FLAG_3D_MASK)))
+        return -EINVAL;
+    return 0;
+}
+
+int vg_modeset_refresh(struct drm_device *dev)
+{
+    struct vg_device *vg = to_vg(dev);
+    for (unsigned int i = 0; i < dev->mode_config.num_connector; ++i) {
+        struct drm_kms_output *out = &dev->mode_config.outputs[i];
+        const struct virtio_gpu_resp_edid *edid = &vg->edid[i];
+        int ret = drm_kms_update_edid(out, edid->edid, edid->size, VG_PROP_EDID);
+        if (ret)
+            return ret;
+        out->connector.status = vg->display.pmodes[i].enabled ?
+            connector_status_connected : connector_status_disconnected;
+        out->connector.display_info.width_mm = edid->size ? edid->edid[21] * 10u : 0;
+        out->connector.display_info.height_mm = edid->size ? edid->edid[22] * 10u : 0;
     }
-    case DRM_IOCTL_MODE_GETCRTC: {
-        struct drm_mode_crtc *arg=data;unsigned i=arg->crtc_id-VG_CRTC;
-        if(i>=vg.scanout_count)return -ENOENT;
-        struct vg_output *out=&vg_outputs[i];arg->fb_id=out->fb ? out->fb->id : 0;
-        arg->x=out->x;arg->y=out->y;arg->gamma_size=0;arg->mode_valid=out->enabled;
-        arg->mode=out->mode;return 0;
+    return 0;
+}
+
+int vg_modeset_init(struct drm_device *dev)
+{
+    struct vg_device *vg = to_vg(dev);
+    static const struct drm_mode_config_funcs funcs = {
+        .fb_create = vg_fb_create, .remove_fb = vg_remove_fb,
+        .atomic_check = drm_kms_check_single, .atomic_commit = drm_kms_commit_single,
+        .prepare = prepare, .readout = readout,
+    };
+    static const struct drm_connector_funcs connector_funcs = {
+        .fill_modes = drm_helper_probe_single_connector_modes,
+        .detect = detect_output, .destroy = drm_connector_cleanup,
+    };
+    static const struct drm_connector_helper_funcs helpers = {
+        .get_modes = get_modes,
+    };
+    dev->mode_config.funcs = &funcs;
+    dev->mode_config.max_width = VG_MAX_WIDTH;
+    dev->mode_config.max_height = VG_MAX_HEIGHT;
+    int ret = drm_kms_init_outputs(dev, &(const struct drm_kms_layout){
+        .count = vg->scanout_count,
+        .crtc_id = VG_CRTC, .encoder_id = VG_ENCODER, .connector_id = VG_CONNECTOR,
+        .primary_id = VG_PLANE, .type_id = VG_PROP_PLANE_TYPE,
+        .connector_type = DRM_MODE_CONNECTOR_VIRTUAL, .encoder_type = DRM_MODE_ENCODER_VIRTUAL,
+        .connector_funcs = &connector_funcs,
+        .connector_helpers = &helpers, .crtc_funcs = &vg_crtc_funcs,
+        .primary_funcs = &vg_primary_funcs,
+    });
+    if (!ret)
+        ret = drm_kms_property_add(dev, &(const struct drm_kms_property){
+            .id = VG_PROP_EDID, .name = "EDID", .flags = DRM_MODE_PROP_BLOB | DRM_MODE_PROP_IMMUTABLE,
+        });
+    if (!ret)
+        ret = drm_kms_property_add(dev, &(const struct drm_kms_property){
+            .id = VG_PROP_DPMS, .name = "DPMS", .flags = DRM_MODE_PROP_ENUM, .count = 4,
+            .enums = (const struct drm_prop_enum_list[]){
+                {DRM_MODE_DPMS_ON, "On"}, {DRM_MODE_DPMS_STANDBY, "Standby"},
+                {DRM_MODE_DPMS_SUSPEND, "Suspend"}, {DRM_MODE_DPMS_OFF, "Off"},
+            },
+        });
+    static const struct drm_crtc_helper_funcs crtc_helpers = { .atomic_check = check_pipe };
+    for (unsigned i = 0; !ret && i < vg->scanout_count; ++i) {
+        struct drm_kms_output *out = &dev->mode_config.outputs[i];
+        out->program = vg_program_pipe;
+        drm_crtc_helper_add(&out->crtc, &crtc_helpers);
+        struct drm_mode_object *obj = &out->connector.base;
+        ret = drm_kms_attach(obj, VG_PROP_EDID, 0);
+        if (!ret)
+            ret = drm_kms_attach(obj, VG_PROP_DPMS, DRM_MODE_DPMS_OFF);
     }
-    case DRM_IOCTL_MODE_GETENCODER: {
-        struct drm_mode_get_encoder *arg=data;unsigned i=arg->encoder_id-VG_ENCODER;
-        if(i>=vg.scanout_count)return -ENOENT;
-        arg->encoder_type=DRM_MODE_ENCODER_VIRTUAL;arg->crtc_id=vg_outputs[i].enabled ? VG_CRTC+i : 0;
-        arg->possible_crtcs=1u<<i;arg->possible_clones=0;return 0;
-    }
-    case DRM_IOCTL_MODE_GETPLANERESOURCES: {
-        struct drm_mode_get_plane_res *arg=data;uint32_t planes[16];
-        unsigned count=file->universal_planes ? vg.scanout_count : 0;
-        for(unsigned i=0;i<count;++i)planes[i]=VG_PLANE+i;
-        int rc=drm_kms_copy_array(task,arg->plane_id_ptr,arg->count_planes,planes,count,4);
-        arg->count_planes=count;return rc;
-    }
-    case DRM_IOCTL_MODE_GETPLANE: {
-        struct drm_mode_get_plane *arg=data;unsigned i=arg->plane_id-VG_PLANE;
-        if(i>=vg.scanout_count)return -ENOENT;
-        uint32_t formats[]={VG_XRGB8888,VG_ARGB8888};
-        int rc=drm_kms_copy_array(task,arg->format_type_ptr,arg->count_format_types,formats,2,4);
-        arg->count_format_types=2;arg->possible_crtcs=1u<<i;arg->gamma_size=0;
-        arg->crtc_id=vg_outputs[i].enabled ? VG_CRTC+i : 0;
-        arg->fb_id=vg_outputs[i].fb ? vg_outputs[i].fb->id : 0;return rc;
-    }
-    default:return -VG_IOCTL_UNOWNED;
-    }
+    if (!ret) ret = drm_kms_atomic_properties_init(dev, 20);
+    return ret ? ret : vg_modeset_refresh(dev);
 }

@@ -2,7 +2,7 @@
 #ifndef RELIEFNT_PROC_INTERNAL_H
 #define RELIEFNT_PROC_INTERNAL_H
 #include <reliefnt/procfs.h>
-struct task_identity;
+struct pid;
 struct pid_namespace;
 /** @brief Test whether an intrinsic proc key names a memory snapshot file.
  * @param name Borrowed key, nullable. @return True for swaps, meminfo or vmstat.
@@ -263,8 +263,8 @@ int proc_lock_stats_truncate(const char *name, uint64_t length);
 int proc_lock_stats_permissions(const char *name, const struct storage_node *node,
                                 struct reliefos_permissions *value, bool write);
 #endif
-int proc_mount_node_identity(const char *name,struct task_identity **out,bool *magic);
-int proc_mount_node_identity_ns(const char *name,struct task_identity **out,bool *magic,
+int proc_mount_node_identity(const char *name,struct pid **out,bool *magic);
+int proc_mount_node_identity_ns(const char *name,struct pid **out,bool *magic,
                                 const struct pid_namespace *pid_ns);
 int proc_mount_magic_target(const char *name,struct vfs_path *out);
 int proc_mount_magic_target_ns(const char *name,struct vfs_path *out,

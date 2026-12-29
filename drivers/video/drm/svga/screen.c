@@ -344,9 +344,9 @@ static int object_staging_blit(unsigned unit, const struct svga_fb *fb,
 {
     if (svga.fifo.fault)
         return -EIO;
-    int ret = svga_buffer_wait(fb->bo);
+    int ret = svga_buffer_wait(fb->base.obj[0]);
     if (!ret)
-        ret = svga_surface_cpu_access(fb->bo);
+        ret = svga_surface_cpu_access(fb->base.obj[0]);
     if (ret)
         return ret;
 
@@ -365,8 +365,8 @@ static int object_staging_blit(unsigned unit, const struct svga_fb *fb,
                 uint32_t height = rect->height - y;
                 if (height > object_vram.staging_bytes / pitch)
                     height = object_vram.staging_bytes / pitch;
-                uint8_t *pixels = fb->pixels + fb->offset +
-                    (uint64_t)(fb_y + y) * fb->pitch + (fb_x + x) * 4;
+                uint8_t *pixels = fb->pixels + fb->base.offsets[0] +
+                    (uint64_t)(fb_y + y) * fb->base.pitches[0] + (fb_x + x) * 4;
                 SVGASignedRect area = {
                     screen_x + x, screen_y + y, screen_x + x + width, screen_y + y + height,
                 };
@@ -388,7 +388,7 @@ static int object_staging_blit(unsigned unit, const struct svga_fb *fb,
                 } else {
                     for (uint32_t line = 0; line < height; ++line)
                         svga_copy_to_vram(object_vram.end + line * pitch,
-                                          pixels + (uint64_t)line * fb->pitch, pitch);
+                                          pixels + (uint64_t)line * fb->base.pitches[0], pitch);
                     /* BAR1 may be write-combined. Publish after its stores. */
                     __asm__ volatile("sfence" ::: "memory");
                     packet.blit = SVGA_CMD_BLIT_GMRFB_TO_SCREEN;
@@ -407,7 +407,7 @@ static int object_staging_blit(unsigned unit, const struct svga_fb *fb,
                 }
                 if (readback)
                     for (uint32_t line = 0; line < height; ++line)
-                        svga_copy_from_vram(pixels + (uint64_t)line * fb->pitch,
+                        svga_copy_from_vram(pixels + (uint64_t)line * fb->base.pitches[0],
                                             object_vram.end + line * pitch, pitch);
                 if (sequence)
                     *sequence = fence;
@@ -430,7 +430,7 @@ static int present_object(unsigned unit, struct svga_fb *fb, const struct svga_s
         return object_staging_blit(unit, fb, &blit, 1, false, fence);
     }
     if (!fb->gmr) {
-        int ret = svga_region_bind(SVGA_REGION_GMR, fb->bo, &fb->gmr);
+        int ret = svga_region_bind(SVGA_REGION_GMR, fb->base.obj[0], &fb->gmr);
         if (ret)
             return ret;
     }
@@ -439,13 +439,13 @@ static int present_object(unsigned unit, struct svga_fb *fb, const struct svga_s
         uint32_t blit;
         SVGAFifoCmdBlitGMRFBToScreen clip;
     } cmds = {
-        .gmr = object_framebuffer(svga_region_id(fb->gmr), fb->offset, fb->pitch),
+        .gmr = object_framebuffer(svga_region_id(fb->gmr), fb->base.offsets[0], fb->base.pitches[0]),
         .blit = SVGA_CMD_BLIT_GMRFB_TO_SCREEN,
         .clip = {.srcOrigin = {scanout->x + rect.x1, scanout->y + rect.y1},
                  .destRect = {rect.x1, rect.y1, rect.x2, rect.y2},
                  .destScreenId = unit},
     };
-    return svga_display_submit(&cmds, sizeof(cmds), NULL, NULL, fb->bo, fence);
+    return svga_display_submit(&cmds, sizeof(cmds), NULL, NULL, fb->base.obj[0], fence);
 }
 
 static int present_target(unsigned unit, struct svga_fb *fb, const struct svga_scanout *scanout,
@@ -456,10 +456,10 @@ static int present_target(unsigned unit, struct svga_fb *fb, const struct svga_s
     uint32_t pitch = screen->width * 4;
     uint32_t width = rect.x2 - rect.x1, height = rect.y2 - rect.y1;
 
-    if (!fb->offset && !scanout->x && !scanout->y && fb->pitch == pitch &&
-        fb->width == screen->width && fb->height == screen->height) {
+    if (!fb->base.offsets[0] && !scanout->x && !scanout->y && fb->base.pitches[0] == pitch &&
+        fb->base.width == screen->width && fb->base.height == screen->height) {
         if (!fb->mob) {
-            int ret = svga_region_bind(SVGA_REGION_MOB, fb->bo, &fb->mob);
+            int ret = svga_region_bind(SVGA_REGION_MOB, fb->base.obj[0], &fb->mob);
             if (ret && ret != -ENOSPC)
                 return ret;
         }
@@ -474,9 +474,9 @@ static int present_target(unsigned unit, struct svga_fb *fb, const struct svga_s
     }
     bool staging = pixels == screen->backing;
     if (staging) {
-        int ret = svga_buffer_wait(fb->bo);
+        int ret = svga_buffer_wait(fb->base.obj[0]);
         if (!ret)
-            ret = svga_surface_cpu_access(fb->bo);
+            ret = svga_surface_cpu_access(fb->base.obj[0]);
         if (ret)
             return ret;
         if (screen->staging_pending) {
@@ -486,12 +486,12 @@ static int present_target(unsigned unit, struct svga_fb *fb, const struct svga_s
             screen->staging_pending = false;
         }
         uint8_t *destination = svga_region_pixels(pixels);
-        const uint8_t *source = fb->pixels + fb->offset +
-            (uint64_t)(scanout->y + rect.y1) * fb->pitch + (scanout->x + rect.x1) * 4;
+        const uint8_t *source = fb->pixels + fb->base.offsets[0] +
+            (uint64_t)(scanout->y + rect.y1) * fb->base.pitches[0] + (scanout->x + rect.x1) * 4;
         destination += (uint64_t)rect.y1 * pitch + rect.x1 * 4;
         for (uint32_t y = 0; y < height; ++y)
             __builtin_memcpy(destination + (uint64_t)y * pitch,
-                             source + (uint64_t)y * fb->pitch, width * 4);
+                             source + (uint64_t)y * fb->base.pitches[0], width * 4);
     }
     const struct {
         SVGA_3D_PACKET(SVGA3dCmdBindGBScreenTarget) screen;
@@ -514,7 +514,7 @@ static int present_target(unsigned unit, struct svga_fb *fb, const struct svga_s
         skip += sizeof(packets.bind);
     uint32_t sequence;
     int ret = svga_display_submit((const uint8_t *)&packets + skip, sizeof(packets) - skip,
-                                  NULL, NULL, fb->bo, &sequence);
+                                  NULL, NULL, fb->base.obj[0], &sequence);
     if (ret)
         return ret;
     screen->bound_mob = pixels;
@@ -680,7 +680,7 @@ static int readback_object(unsigned unit, struct svga_fb *fb, const struct svga_
     if (object_vram.staging_bytes)
         return object_staging_blit(unit, fb, rects, count, true, sequence);
     if (!fb->gmr) {
-        int ret = svga_region_bind(SVGA_REGION_GMR, fb->bo, &fb->gmr);
+        int ret = svga_region_bind(SVGA_REGION_GMR, fb->base.obj[0], &fb->gmr);
         if (ret)
             return ret;
     }
@@ -693,7 +693,7 @@ static int readback_object(unsigned unit, struct svga_fb *fb, const struct svga_
     cmd = kernel_malloc(bytes);
     if (!cmd)
         return -ENOMEM;
-    cmd->gmr = object_framebuffer(svga_region_id(fb->gmr), fb->offset, fb->pitch);
+    cmd->gmr = object_framebuffer(svga_region_id(fb->gmr), fb->base.offsets[0], fb->base.pitches[0]);
     for (unsigned i = 0; i < count; ++i) {
         const struct svga_blit *r = &rects[i];
         cmd->blit[i] = (struct readback_blit){
@@ -702,7 +702,7 @@ static int readback_object(unsigned unit, struct svga_fb *fb, const struct svga_
              .srcRect = {r->sx, r->sy, r->sx + r->width, r->sy + r->height}},
         };
     }
-    int ret = svga_display_submit(cmd, bytes, NULL, NULL, fb->bo, sequence);
+    int ret = svga_display_submit(cmd, bytes, NULL, NULL, fb->base.obj[0], sequence);
     kernel_free(cmd);
     return ret;
 }
@@ -723,9 +723,9 @@ int svga_screen_readback(unsigned unit, struct svga_fb *fb, const struct svga_bl
     uint32_t offset = screen->bound_surface ? screen->bound_surface->offset : 0;
     const uint8_t *pixels = (const uint8_t *)svga_region_pixels(region) + offset;
     uint32_t pitch = (screen->bound_surface ? screen->bound_surface->info.base.base_size.width : screen->width) * 4;
-    bool same_backing = svga_region_bo(region) == fb->bo;
+    bool same_backing = svga_region_bo(region) == fb->base.obj[0];
     if (same_backing) {
-        if (fb->pitch != pitch || fb->offset != offset)
+        if (fb->base.pitches[0] != pitch || fb->base.offsets[0] != offset)
             return -EINVAL;
         for (unsigned i = 0; i < count; ++i)
             if (rects[i].sx != rects[i].dx || rects[i].sy != rects[i].dy)
@@ -735,17 +735,17 @@ int svga_screen_readback(unsigned unit, struct svga_fb *fb, const struct svga_bl
         SVGA_HEADER(SVGA_3D_CMD_READBACK_GB_IMAGE, SVGA3dCmdReadbackGBImage),
         {.image = {.sid = screen->bound_surface ? screen->bound_surface->object.id : unit}},
     };
-    int ret = svga_display_submit(&command, sizeof(command), screen->bound_surface, NULL, fb->bo, sequence);
+    int ret = svga_display_submit(&command, sizeof(command), screen->bound_surface, NULL, fb->base.obj[0], sequence);
     if (!ret)
         ret = svga_submit_wait(*sequence);
     if (ret || same_backing)
         return ret;
     for (unsigned i = 0; i < count; ++i) {
         const struct svga_blit *r = &rects[i];
-        uint8_t *dst = fb->pixels + fb->offset + (uint64_t)r->dy * fb->pitch + r->dx * 4;
+        uint8_t *dst = fb->pixels + fb->base.offsets[0] + (uint64_t)r->dy * fb->base.pitches[0] + r->dx * 4;
         const uint8_t *src = pixels + (uint64_t)r->sy * pitch + r->sx * 4;
         for (uint32_t y = 0; y < r->height; ++y)
-            __builtin_memcpy(dst + (uint64_t)y * fb->pitch, src + (uint64_t)y * pitch, r->width * 4);
+            __builtin_memcpy(dst + (uint64_t)y * fb->base.pitches[0], src + (uint64_t)y * pitch, r->width * 4);
     }
     return 0;
 }

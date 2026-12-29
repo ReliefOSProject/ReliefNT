@@ -150,7 +150,7 @@ static int qemu_wlan_poll(void *context, struct net_wlan_event *out)
 
 static const struct reliefnt_netdev_ops data_ops = {
     RELIEFNT_NETDEV_OPS_VERSION, sizeof(data_ops), qemu_wlan_ready, qemu_wlan_mac,
-    qemu_wlan_send, qemu_wlan_receive, qemu_wlan_info,
+    qemu_wlan_send, qemu_wlan_receive, qemu_wlan_info, NULL,
 };
 /** @brief Describe the virtual AP fixture's three 2.4 GHz channels.
  * @param context Pinned device, unused. @param out Writable capabilities.

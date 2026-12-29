@@ -27,7 +27,7 @@ uint64_t svga_dma_mob_bytes(void);
 /* Bind pins the BO independently of its handles and VMAs and shares its
  * mapping by region type. Create allocates private, zeroed backing. Success
  * gives the caller one reference and orders the mapping before later use. */
-int svga_region_bind(enum svga_region_type type, struct drm_bo *bo,
+int svga_region_bind(enum svga_region_type type, struct drm_gem_object *bo,
                      struct svga_region **out);
 int svga_region_create(enum svga_region_type type, uint32_t bytes,
                        struct svga_region **out);
@@ -35,7 +35,7 @@ int svga_region_get(struct svga_region *region);
 uint32_t svga_region_id(const struct svga_region *region);
 /* Borrowed CPU mapping, valid for the retained region lifetime. */
 void *svga_region_pixels(const struct svga_region *region);
-struct drm_bo *svga_region_bo(const struct svga_region *region);
+struct drm_gem_object *svga_region_bo(const struct svga_region *region);
 /* Live binding references under DRM execution ownership. */
 uint32_t svga_region_users(const struct svga_region *region);
 

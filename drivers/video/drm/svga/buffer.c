@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "exec.h"
+#include <reliefnt/dma_resv.h>
 #include <reliefnt/heap.h>
 #include <reliefnt/sched.h>
 #include <reliefnt/futex.h>
@@ -12,7 +13,7 @@
  * never keeps a closed GEM handle resident on its own. */
 struct svga_buffer {
     struct svga_buffer *next;
-    struct drm_bo *bo;
+    struct drm_gem_object *bo;
     struct svga_region *gmr, *mob;
     struct svga_buffer *mapped_next;
     struct svga_region *mapped_mob;
@@ -29,7 +30,7 @@ struct svga_cpu_grab {
 
 static struct svga_buffer *buffers[BUFFER_BUCKETS];
 
-static struct svga_buffer **buffer_link(struct drm_bo *bo)
+static struct svga_buffer **buffer_link(struct drm_gem_object *bo)
 {
     uintptr_t hash = (uintptr_t)bo >> 4;
     struct svga_buffer **link = &buffers[(hash ^ (hash >> 8)) % BUFFER_BUCKETS];
@@ -38,7 +39,7 @@ static struct svga_buffer **buffer_link(struct drm_bo *bo)
     return link;
 }
 
-static struct svga_buffer *buffer_create(struct drm_bo *bo)
+static struct svga_buffer *buffer_create(struct drm_gem_object *bo)
 {
     struct svga_buffer **link = buffer_link(bo);
     if (!*link) {
@@ -46,14 +47,14 @@ static struct svga_buffer *buffer_create(struct drm_bo *bo)
         if (!buffer)
             return NULL;
         *buffer = (struct svga_buffer){.bo = bo};
-        drm_bo_get(bo);
+        drm_gem_object_get(bo);
         *link = buffer;
     }
     svga_buffer_get(*link);
     return *link;
 }
 
-struct drm_bo *svga_buffer_bo(const struct svga_buffer *buffer)
+struct drm_gem_object *svga_buffer_bo(const struct svga_buffer *buffer)
 {
     return buffer ? buffer->bo : NULL;
 }
@@ -76,7 +77,7 @@ void svga_buffer_put(struct svga_buffer *buffer)
     *buffer_link(buffer->bo) = buffer->next;
     svga_region_release(buffer->gmr);
     svga_region_release(buffer->mob);
-    drm_bo_put(buffer->bo);
+    drm_gem_object_put(buffer->bo);
     kernel_free(buffer);
 }
 
@@ -97,10 +98,12 @@ void svga_buffer_fence(struct svga_buffer *buffer, uint32_t sequence)
     buffer->sequence = sequence;
 }
 
-int svga_buffer_wait(struct drm_bo *bo)
+int svga_buffer_wait(struct drm_gem_object *bo)
 {
     if (svga.fifo.fault)
         return -EIO;
+    if (!dma_resv_imports_signaled(bo->resv, DMA_RESV_USAGE_READ))
+        return -EAGAIN;
     struct svga_buffer *buffer = *buffer_link(bo);
     if (buffer && drm_bo_gpu_busy(bo)) {
         int ret = svga_submit_wait(buffer->sequence);
@@ -112,7 +115,7 @@ int svga_buffer_wait(struct drm_bo *bo)
 
 /* A reservation belongs to the batch and survives user handle closure. */
 
-int svga_batch_bo(struct svga_batch *batch, struct drm_bo *bo, struct svga_buffer **out)
+int svga_batch_bo(struct svga_batch *batch, struct drm_gem_object *bo, struct svga_buffer **out)
 {
     if (!bo)
         return out ? -ENOENT : 0;
@@ -135,9 +138,9 @@ int svga_batch_bo(struct svga_batch *batch, struct drm_bo *bo, struct svga_buffe
 
 int svga_batch_handle(struct svga_batch *batch, uint32_t handle, struct svga_buffer **out)
 {
-    struct drm_bo *bo = drm_bo_lookup_handle_get(batch->file, handle);
+    struct drm_gem_object *bo = drm_gem_object_lookup(batch->file, handle);
     int ret = svga_batch_bo(batch, bo, out);
-    drm_bo_put(bo);
+    drm_gem_object_put(bo);
     return ret;
 }
 
@@ -193,7 +196,7 @@ int svga_synccpu(struct task *task, struct drm_file *file, const struct drm_vmw_
     if (!(arg->flags & access) || (arg->flags & ~allowed) ||
         (arg->op != drm_vmw_synccpu_grab && arg->op != drm_vmw_synccpu_release))
         return -EINVAL;
-    struct drm_bo *bo = drm_bo_lookup_handle_get(file, arg->handle);
+    struct drm_gem_object *bo = drm_gem_object_lookup(file, arg->handle);
     if (!bo)
         return -ENOENT;
     struct svga_render_file *state = allow_cs ? NULL : svga_render_file_get(file);
@@ -221,7 +224,9 @@ int svga_synccpu(struct task *task, struct drm_file *file, const struct drm_vmw_
         goto out;
     }
     bool nowait = arg->flags & drm_vmw_synccpu_dontblock;
-    int ready = drm_bo_gpu_busy(bo) ? 0 : svga_query_poll(bo, nowait);
+    bool write = arg->flags & drm_vmw_synccpu_write;
+    bool busy = drm_bo_gpu_busy(bo) || !dma_resv_test_signaled(bo->resv, dma_resv_usage_rw(write));
+    int ready = busy ? 0 : svga_query_poll(bo, nowait);
     if (ready <= 0) {
         ret = ready ? ready : -EBUSY;
         if (!ready && !nowait) {
@@ -254,6 +259,6 @@ int svga_synccpu(struct task *task, struct drm_file *file, const struct drm_vmw_
     ++(*link)->buffer->cpu_grabs;
     ++(*link)->count;
 out:
-    drm_bo_put(bo);
+    drm_gem_object_put(bo);
     return ret;
 }

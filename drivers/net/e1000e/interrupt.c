@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "internal.h"
+#include "../ethernet.h"
 #include <reliefnt/net_device.h>
 
 /* Descriptor threshold, receive overrun and receive timer. */
@@ -9,8 +10,9 @@
 /** @brief Mask and acknowledge a receive event before queuing task-context work.
  * @param context Controller pinned by the MSI lease.
  */
-static void e1k_rx_irq(void *context)
+static irqreturn_t e1k_rx_irq(int irq, void *context)
 {
+    (void)irq;
     struct e1k_device *d = context;
     uint64_t flags;
     kernel_spin_lock_irqsave(&d->irq_lock, &flags);
@@ -19,14 +21,15 @@ static void e1k_rx_irq(void *context)
     d->irq_masked = true;
     uint32_t id = d->irq_ifindex;
     kernel_spin_unlock_irqrestore(&d->irq_lock, flags);
-    if (id) netdev_rx_notify(id);
+    if (id) napi_schedule(&d->napi);
+    return IRQ_HANDLED;
 }
 
 /** @copydoc e1k_interrupt_start */
 void e1k_interrupt_start(struct e1k_device *d, uint32_t ifindex)
 {
-    if (!d->api->request_pci_irq || !d->api->free_pci_irq ||
-        d->api->request_pci_irq(&d->pci, e1k_rx_irq, d, &d->irq_handle)) return;
+    d->irq_handle = ethernet_request_irq(d->pdev, PCI_IRQ_MSI, e1k_rx_irq, d);
+    if (!d->irq_handle) return;
 
     uint64_t flags;
     kernel_spin_lock_irqsave(&d->irq_lock, &flags);
@@ -75,5 +78,5 @@ void e1k_interrupt_stop(struct e1k_device *d)
     d->irq_ifindex = 0;
     d->irq_masked = true;
     kernel_spin_unlock_irqrestore(&d->irq_lock, flags);
-    d->api->free_pci_irq(handle);
+    ethernet_free_irq(d->pdev, handle, d);
 }

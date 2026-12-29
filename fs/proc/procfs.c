@@ -324,16 +324,15 @@ static int proc_fill_content(const char *path, char *buffer, uint32_t capacity)
         return 0;
     }
     if (proc_text_eq(path, "/proc/asound/cards")) {
-        uint32_t ordinal = 0;
         struct audio_card_identity identity;
-        while (sound_service_card_snapshot(ordinal, NULL, &identity) == 0) {
+        for (uint32_t ordinal = 0; ordinal < AUDIO_CARD_MAX; ++ordinal) {
+            if (sound_service_card_snapshot(ordinal, NULL, &identity)) continue;
             proc_append_u64(buffer, &pos, capacity, ordinal);
             proc_append_text(buffer, &pos, capacity, " [");
             proc_append_text(buffer, &pos, capacity, identity.id);
             proc_append_text(buffer, &pos, capacity, "]: ");
             proc_append_text(buffer, &pos, capacity, identity.name);
             proc_append_text(buffer, &pos, capacity, "\n");
-            ++ordinal;
         }
         return 0;
     }
@@ -908,7 +907,7 @@ static bool proc_namespace_link(const char *file)
  * @param magic True for a link followed by object identity rather than text.
  * @return Zero or negative errno. Reused PIDs cannot retarget a retained key.
  */
-int proc_mount_node_identity_ns(const char *name,struct task_identity **out,bool *magic,
+int proc_mount_node_identity_ns(const char *name,struct pid **out,bool *magic,
                                const struct pid_namespace *pid_ns)
 {
     if(!out || !magic)return -RELIEFOS_EINVAL;
@@ -927,7 +926,7 @@ int proc_mount_node_identity_ns(const char *name,struct task_identity **out,bool
                      proc_namespace_link(file));
     return 0;
 }
-int proc_mount_node_identity(const char *name,struct task_identity **out,bool *magic)
+int proc_mount_node_identity(const char *name,struct pid **out,bool *magic)
 {
     return proc_mount_node_identity_ns(name,out,magic,proc_current_pid_namespace());
 }
@@ -1587,8 +1586,10 @@ int proc_readdir_ns(const char *path, uint64_t *offset, struct reliefos_dir_entr
             proc_copy(entry->name, sizeof(entry->name), "cards");
             return 1;
         }
+        while (*offset <= AUDIO_CARD_MAX && !proc_asound_card_exists((uint32_t)(*offset - 1u)))
+            ++*offset;
+        if (*offset > AUDIO_CARD_MAX) return 0;
         uint32_t ordinal = (uint32_t)(*offset - 1u);
-        if (!proc_asound_card_exists(ordinal)) return 0;
         ++*offset;
         entry->type = RELIEFOS_FS_TYPE_DIR;
         proc_copy(entry->name, sizeof(entry->name), "card");

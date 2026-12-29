@@ -258,15 +258,20 @@ void audio_control_wait_remove(struct task *task);
  * @return Count, or zero for stale/disconnected card. IRQ safe, no ownership.
  */
 uint64_t audio_card_periods(uint32_t card);
-/** @brief Copy the nth live card's token and identity for devfs enumeration.
- * @param index Zero-based ordinal among currently live cards.
+/** @brief Copy a live card's token and identity for devfs enumeration.
+ * @param index Stable ALSA card number. Unplugged cards leave holes.
  * @param out_id Optional generation token output.
  * @param identity Optional metadata output.
  * @return 0, or -ENOENT when the ordinal is no longer present. Task context.
  */
 int audio_card_snapshot(uint32_t index, uint32_t *out_id,
                         struct audio_card_identity *identity);
-/** @brief Return the current compact ordinal for a live generation token.
+/** @brief Resolve the first connected card for unnumbered OSS nodes.
+ * @param out_id Optional generation token output.
+ * @return Zero, or -ENODEV when no card is available.
+ */
+int audio_default_card(uint32_t *out_id);
+/** @brief Return the stable ALSA number for a live generation token.
  * @param card Generation token returned by registration.
  * @return Zero-based ordinal, or -ENOENT for a stale/disconnected token.
  */

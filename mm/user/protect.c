@@ -248,6 +248,7 @@ int64_t syscall_mm_mprotect(uint64_t addr, uint64_t len, uint64_t prot)
             storage_inode_retain(left->inode);
             if (left->device_mapping) (void)device_mapping_get(left->device_mapping);
             left->end = cursor;
+            device_vma_open(left);
             if (left->device_mapping)
                 left->device_physical = device_mapping_physical(left->device_mapping,left->device_map_offset);
         }
@@ -261,6 +262,7 @@ int64_t syscall_mm_mprotect(uint64_t addr, uint64_t len, uint64_t prot)
             if (right->device_mapping) (void)device_mapping_get(right->device_mapping);
             right->start = piece_end;
             if(right->device_mapping)right->device_map_offset=original.device_map_offset+piece_end-original.start;
+            device_vma_open(right);
             if (right->device_mapping)
                 right->device_physical = device_mapping_physical(right->device_mapping,right->device_map_offset);
             if (right->flags & TASK_VMA_FLAG_FILE) {
@@ -390,6 +392,7 @@ int64_t syscall_mm_munmap(uint64_t addr, uint64_t len)
             if (right->device_mapping) (void)device_mapping_get(right->device_mapping);
             right->start = remove_end;
             if(right->device_mapping)right->device_map_offset=original.device_map_offset+remove_end-original.start;
+            device_vma_open(right);
             if (right->device_mapping)
                 right->device_physical = device_mapping_physical(right->device_mapping,right->device_map_offset);
             if (right->flags & TASK_VMA_FLAG_FILE) {

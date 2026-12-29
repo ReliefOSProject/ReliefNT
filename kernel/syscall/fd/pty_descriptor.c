@@ -1,5 +1,6 @@
 #include "../internal.h"
 #include <reliefnt/proc_stats.h>
+#include <linux/cred.h>
 
 /**
  * @brief Find the PTY alias that represents one Linux descriptor.
@@ -246,12 +247,19 @@ int task_console_materialize_stdio(struct task *task)
     if (!terminal) return -RELIEFOS_ENODEV;
     struct task_file *description = kernel_malloc(sizeof(*description));
     if (!description) return -RELIEFOS_ENOMEM;
+    const struct cred *opener = get_task_cred(task);
+    if (!opener) {
+        kernel_free(description);
+        return -RELIEFOS_ENOMEM;
+    }
     int ret = pty_transfer_get(terminal, TASK_PTY_ENDPOINT_SLAVE);
     if (ret < 0) {
+        put_cred(opener);
         kernel_free(description);
         return ret;
     }
     *description = (struct task_file){.used = 1,
+                                      .filp.f_cred = opener,
                                       .proc_counted = true,
                                       .flags = TASK_FILE_FLAG_DEV_NODE | RELIEFOS_O_RDWR,
                                       .node = {.type = RELIEFOS_FS_TYPE_DEVICE,

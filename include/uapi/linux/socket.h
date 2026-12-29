@@ -124,9 +124,15 @@ struct mmsghdr {
     uint32_t msg_len;
 };
 
-_Static_assert(sizeof(struct msghdr) == 56, "native x86-64 msghdr");
-_Static_assert(sizeof(struct mmsghdr) == 64, "native x86-64 mmsghdr stride");
-_Static_assert(__builtin_offsetof(struct mmsghdr, msg_len) == 56, "native msg_len offset");
+#ifdef __cplusplus
+#define __RN_NET_STATIC_ASSERT static_assert
+#else
+#define __RN_NET_STATIC_ASSERT _Static_assert
+#endif
+__RN_NET_STATIC_ASSERT(sizeof(struct msghdr) == 56, "native x86-64 msghdr");
+__RN_NET_STATIC_ASSERT(sizeof(struct mmsghdr) == 64, "native x86-64 mmsghdr stride");
+__RN_NET_STATIC_ASSERT(__builtin_offsetof(struct mmsghdr, msg_len) == 56, "native msg_len offset");
+#undef __RN_NET_STATIC_ASSERT
 
 #define CMSG_ALIGN(len) (((len) + sizeof(uint64_t) - 1u) & ~(sizeof(uint64_t) - 1u))
 #define CMSG_SPACE(len) (CMSG_ALIGN(sizeof(struct cmsghdr)) + CMSG_ALIGN(len))

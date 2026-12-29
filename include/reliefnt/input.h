@@ -171,14 +171,10 @@ void input_evdev_release(uint32_t device_kind, uint64_t grab_token);
  * @return Bytes of the bitmap copied.
  */
 uint32_t input_evdev_key_state(uint32_t device_kind, void *buffer, uint32_t length);
-/** @brief Stable identity of an evdev endpoint shared by ioctl and sysfs. */
-struct input_evdev_identity {
-    struct input_id id;
-    const char *name;
-    const char *phys;
-};
-
 #define INPUT_TOUCHPAD_SLOTS 16u
+/** @brief Initialize preallocated slot storage before publishing an endpoint. */
+void input_mt_configure(struct input_dev *dev, struct input_mt *mt, unsigned int count,
+                        unsigned int flags);
 
 struct input_touchpad_info {
     struct input_id id;
@@ -201,6 +197,11 @@ struct input_touchpad_contact {
 int input_touchpad_register(const struct input_touchpad_info *info);
 /** @brief Notify udev of an evdev endpoint whose sysfs and devfs entries are live. */
 void sysfs_input_add_event(uint32_t device_kind);
+void sysfs_input_remove_event(uint32_t device_kind);
+int input_evdev_connect(struct input_dev *dev);
+void input_evdev_disconnect(struct input_dev *dev);
+/** Permanent generation counter, invalidated before endpoint storage is retired. */
+const uint64_t *input_evdev_epoch(uint32_t kind);
 /** @brief Publish a complete contact snapshot and button state as one evdev frame. */
 void input_touchpad_report(const struct input_touchpad_contact *contacts, uint32_t count,
                            uint8_t buttons);
@@ -208,9 +209,9 @@ void input_touchpad_report(const struct input_touchpad_contact *contacts, uint32
 /**
  * @brief Look up the immutable identity of a normalized input endpoint.
  * @param device_kind Device kind used by devfs.
- * @return Borrowed permanent identity, or NULL for other kinds. No locking.
+ * @return Borrowed identity while execution ownership or the input lock is held.
  */
-const struct input_evdev_identity *input_evdev_identity(uint32_t device_kind);
+const struct input_dev *input_evdev_identity(uint32_t device_kind);
 /**
  * @brief Copy the supported event/capability bitmap for EVIOCGBIT.
  */
@@ -222,7 +223,7 @@ int input_evdev_absinfo(uint32_t axis, struct input_absinfo *info);
 int input_evdev_device_absinfo(uint32_t kind, uint32_t axis, struct input_absinfo *info);
 /** @brief Obtain the touchpad's Linux INPUT_PROP_* bitmap. */
 uint32_t input_evdev_properties(uint32_t kind);
-/** @brief Snapshot an advertised MT axis for all requested slots. */
+/** @brief Snapshot an MT axis, or return the bounded count for a null output. */
 int input_evdev_mt_slots(uint32_t kind, uint32_t axis, int32_t *values, uint32_t count);
 /**
  * @brief Return non-zero when the event device is currently present.

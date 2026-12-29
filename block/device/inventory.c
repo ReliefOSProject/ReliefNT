@@ -3,6 +3,7 @@
 #include <reliefnt/export.h>
 #include <reliefnt/heap.h>
 #include <linux/errno.h>
+#include <linux/blkdev.h>
 
 static uint32_t next_sd_name, next_vd_name;
 
@@ -74,7 +75,9 @@ int storage_refresh_disks(void)
                     .transport=info.transport,.bus=info.bus,.slot=info.slot,.function=info.function,
                     .port=info.port,.nvme_controller_index=info.controller,.nvme_nsid=info.namespace_id,
                     .sector_count=info.blocks,.logical_block_size=info.block_size,.flags=info.flags};
-                if(info.transport==STORAGE_TRANSPORT_MAPPER)
+                if (!info.transport && ref.device->bd_disk->disk_name[0])
+                    storage_copy_text(disk->disk_name, sizeof(disk->disk_name), ref.device->bd_disk->disk_name);
+                else if(info.transport==STORAGE_TRANSPORT_MAPPER)
                     disk->name_index=(info.device & 255u)|((info.device>>12)&0xfff00u);
                 else if(info.transport==STORAGE_TRANSPORT_MEMORY)disk->name_index=info.controller;
                 else if(info.transport!=STORAGE_TRANSPORT_NVME) {
@@ -94,8 +97,14 @@ int storage_refresh_disks(void)
                     if(!known)disk->name_index=virtio ? next_vd_name++ : next_sd_name++;
                 }
                 storage_copy_text(disk->device_model,sizeof(disk->device_model),info.model);
+                if (info.transport) {
+                    char path[DISK_NAME_LEN + 5];
+                    if (!storage_disk_device_name(i, -1, path, sizeof(path)))
+                        storage_copy_text(ref.device->bd_disk->disk_name, DISK_NAME_LEN, path + 5);
+                }
             } else {
                 g_install_disks[i].flags = info.flags;
+                g_install_disks[i].sector_count = info.blocks;
             }
         }
         block_device_put(&ref);

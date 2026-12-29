@@ -68,6 +68,7 @@ static int open_inode_path(struct task *task,const struct vfs_path *path,uint32_
         if(!rc && node->type==RELIEFOS_FS_TYPE_FILE && (flags&LINUX_O_TRUNC))rc=open_truncate_inode(file);
     }
     if(rc){task_discard_file_fd(task,fd);return rc;}
+    if (!shmem && node->type == RELIEFOS_FS_TYPE_FILE) task_regular_file_init(file);
     return fd;
 }
 

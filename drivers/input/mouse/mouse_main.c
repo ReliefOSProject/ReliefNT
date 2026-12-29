@@ -3,7 +3,7 @@
 #include <reliefnt/console.h>
 #include <reliefnt/framebuffer.h>
 #include <reliefnt/input.h>
-#include <reliefnt/moduleparam.h>
+#include <linux/moduleparam.h>
 #include <reliefnt/mouse.h>
 
 static const struct reliefos_driver_kernel_api *kernel_api;

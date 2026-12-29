@@ -10,18 +10,20 @@
 void audio_pcm_publish_locked(struct audio_pcm *pcm)
 {
     struct __snd_pcm_mmap_status *st = (void *)pcm->status_page;
-    __atomic_store_n(&st->hw_ptr,pcm->hw_ptr,__ATOMIC_RELEASE);
-    if (pcm->tstamp_mode) {
+    __atomic_store_n(&st->hw_ptr,pcm->status.hw_ptr,__ATOMIC_RELEASE);
+    if (pcm->runtime.tstamp_mode) {
         struct linux_timespec now;
-        int clock = pcm->tstamp_type == SNDRV_PCM_TSTAMP_TYPE_MONOTONIC_RAW
-            ? LINUX_CLOCK_MONOTONIC_RAW : pcm->tstamp_type == SNDRV_PCM_TSTAMP_TYPE_MONOTONIC
+        int clock = pcm->runtime.tstamp_type == SNDRV_PCM_TSTAMP_TYPE_MONOTONIC_RAW
+            ? LINUX_CLOCK_MONOTONIC_RAW : pcm->runtime.tstamp_type == SNDRV_PCM_TSTAMP_TYPE_MONOTONIC
             ? LINUX_CLOCK_MONOTONIC : LINUX_CLOCK_REALTIME;
         if (!time_clock_get(clock, &now)) {
             st->tstamp.tv_sec = now.tv_sec;
             st->tstamp.tv_nsec = now.tv_nsec;
         }
     }
-    __atomic_store_n(&st->state,(snd_pcm_state_t)pcm->state,__ATOMIC_RELEASE);
+    pcm->status.state = pcm->runtime.state;
+    pcm->status.tstamp = st->tstamp;
+    __atomic_store_n(&st->state, pcm->runtime.state, __ATOMIC_RELEASE);
 }
 
 /** @brief Publish committed control values after a task-context pointer change.
@@ -31,8 +33,8 @@ void audio_pcm_publish_locked(struct audio_pcm *pcm)
 void audio_pcm_publish_control_locked(struct audio_pcm *pcm)
 {
     struct __snd_pcm_mmap_control *ct = (void *)pcm->control_page;
-    __atomic_store_n(&ct->appl_ptr,pcm->appl_ptr,__ATOMIC_RELEASE);
-    __atomic_store_n(&ct->avail_min,pcm->avail_min,__ATOMIC_RELEASE);
+    __atomic_store_n(&ct->appl_ptr,pcm->control.appl_ptr,__ATOMIC_RELEASE);
+    __atomic_store_n(&ct->avail_min,pcm->control.avail_min,__ATOMIC_RELEASE);
 }
 
 /** @brief Validate the ALSA boundary before importing shared control values.
@@ -46,11 +48,11 @@ int audio_pcm_import_control_locked(struct audio_pcm *pcm)
     struct __snd_pcm_mmap_control *ct = (void *)pcm->control_page;
     uint64_t appl = __atomic_load_n(&ct->appl_ptr,__ATOMIC_ACQUIRE);
     uint64_t minimum = __atomic_load_n(&ct->avail_min,__ATOMIC_ACQUIRE);
-    if (appl >= pcm->boundary) return -EINVAL;
+    if (appl >= pcm->runtime.boundary) return -EINVAL;
     /* Continuous dmix/dsnoop slaves keep appl_ptr behind a running hw_ptr.
      * Ring availability and XRUN detection are separate from pointer validity. */
-    pcm->appl_ptr = appl;
-    pcm->avail_min = minimum;
+    pcm->control.appl_ptr = appl;
+    pcm->control.avail_min = minimum;
     return 0;
 }
 

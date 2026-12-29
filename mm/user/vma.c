@@ -159,6 +159,7 @@ void task_vma_clear(struct task_vma *vma)
 {
     if (vma) {
         sysv_shm_vma_release(sched_current_task(), vma);
+        device_vma_close(vma);
         device_mapping_put(vma->device_mapping);
         if (vma->mapping_file) task_file_put(vma->mapping_file);
         vfs_exec_source_put(vma->exec_source);

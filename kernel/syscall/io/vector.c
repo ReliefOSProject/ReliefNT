@@ -218,7 +218,14 @@ int64_t syscall_vector_io(struct task *task,uint64_t number,uint64_t a0,uint64_t
     if (file && (file->flags & TASK_FILE_FLAG_PATH)) return -LINUX_EBADF;
     if (file && (file->node.flags & STORAGE_NODE_FLAG_NSFS))
         return writing ? -LINUX_EBADF : -LINUX_EINVAL;
-    if (positional_flags && !provider_readv && !provider_writev)
+    bool regular = file && file->node.type == RELIEFOS_FS_TYPE_FILE && file->path_ref.mount &&
+        !file->character_file && !(file->flags & (TASK_FILE_FLAG_DEV_NODE | TASK_FILE_FLAG_DEV_SHM |
+                                                 TASK_FILE_FLAG_SOCKET_UNIX | TASK_FILE_FLAG_SOCKET_INET));
+    if (regular && positional_flags) {
+        struct kiocb check = {.ki_filp = &file->filp};
+        int error = kiocb_set_rw_flags(&check, positional_flags, writing);
+        if (error) return error;
+    } else if (positional_flags && !provider_readv && !provider_writev)
         return -RELIEFOS_EOPNOTSUPP;
     if (file ? !(writing ? file_can_write(file) : file_can_read(file)) :
         (!task_pty_for_io(task, (int)a0) &&
@@ -239,9 +246,7 @@ int64_t syscall_vector_io(struct task *task,uint64_t number,uint64_t a0,uint64_t
         return task_socket_vector_user(task,file,a1,(uint32_t)a2,writing);
     }
 #endif
-    if(file && file->node.type==RELIEFOS_FS_TYPE_FILE && file->path_ref.mount &&
-       !file->character_file &&
-       !(file->flags&(TASK_FILE_FLAG_DEV_NODE|TASK_FILE_FLAG_DEV_SHM|TASK_FILE_FLAG_SOCKET_UNIX|TASK_FILE_FLAG_SOCKET_INET))) {
+    if (regular) {
         const uint64_t raw[]={a0,a1,a2,a3,a4,a5};
         return regular_vector_io(task,file,number,raw,writing,positional && !current_position,position);
     }
@@ -292,12 +297,12 @@ int64_t syscall_vector_io(struct task *task,uint64_t number,uint64_t a0,uint64_t
     if (positional && !current_position) {
         if (!file) return -RELIEFOS_EINVAL;
         if (file->node.type != RELIEFOS_FS_TYPE_FILE) return -RELIEFOS_ESPIPE;
-        saved_offset = file->offset;
-        file->offset = position;
+        saved_offset = file->filp.f_pos;
+        file->filp.f_pos = position;
         restore_position = true;
     }
     if (file && (file->flags & TASK_FILE_FLAG_SOCKET_UNIX)) {
-        if (restore_position) file->offset = saved_offset;
+        if (restore_position) file->filp.f_pos = saved_offset;
         return task_socket_vector(file, iov, (uint32_t)a2, requested, writing);
     }
     total = 0;
@@ -314,12 +319,12 @@ int64_t syscall_vector_io(struct task *task,uint64_t number,uint64_t a0,uint64_t
             ? syscall_io_write(a0, (uintptr_t)iov[i].iov_base, iov[i].iov_len)
             : syscall_io_read_iter(a0, (uintptr_t)iov[i].iov_base, iov[i].iov_len, &phase);
         if (part < 0) {
-            if (restore_position) file->offset = saved_offset;
+            if (restore_position) file->filp.f_pos = saved_offset;
             return total ? total : part;
         }
         total += part;
         if (phase == PTY_READ_CONTROL || (uint64_t)part < iov[i].iov_len) break;
     }
-    if (restore_position) file->offset = saved_offset;
+    if (restore_position) file->filp.f_pos = saved_offset;
     return total;
 }

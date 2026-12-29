@@ -94,7 +94,10 @@ int storage_disk_device_name(uint32_t disk_id, int32_t partition_index,
         if(storage_path_append_text(out,capacity,&position,"/dev/dm-"))return -EINVAL;
         return storage_path_append_u32(out,capacity,&position,disk->name_index);
     }
-    if(disk->transport==STORAGE_TRANSPORT_MEMORY) {
+    if (disk->disk_name[0]) {
+        if (storage_path_append_text(out,capacity,&position,"/dev/") ||
+            storage_path_append_text(out,capacity,&position,disk->disk_name)) return -EINVAL;
+    } else if(disk->transport==STORAGE_TRANSPORT_MEMORY) {
         if(partition_index!=-1)return -2;
         if(storage_path_append_text(out,capacity,&position,"/dev/ram") ||
            storage_path_append_u32(out,capacity,&position,disk->name_index))return -22;
@@ -113,7 +116,7 @@ int storage_disk_device_name(uint32_t disk_id, int32_t partition_index,
             return -22;
     }
     if (partition_index >= 0) {
-        if (disk->transport == STORAGE_TRANSPORT_NVME &&
+        if (position && out[position - 1] >= '0' && out[position - 1] <= '9' &&
             storage_path_append_text(out, capacity, &position, "p") < 0)
             return -22;
         if (storage_path_append_u32(out, capacity, &position,

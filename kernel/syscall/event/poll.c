@@ -141,8 +141,10 @@ static int64_t syscall_poll_impl_core(struct task *task, struct pollfd *fds,
         } else if (file && (file->flags & TASK_FILE_FLAG_SOCKET_INET)) {
             revents = task_inet_poll(file, events);
         } else if (file && (file->flags & TASK_FILE_FLAG_EVENTFD)) {
-            if ((events & (POLLIN | POLLRDNORM)) && file->aux) revents |= POLLIN | POLLRDNORM;
-            if ((events & (POLLOUT | POLLWRNORM)) && file->aux < UINT64_MAX - 1ULL)
+            uint64_t count = __atomic_load_n(&file->aux, __ATOMIC_ACQUIRE);
+            if (count == UINT64_MAX) revents |= POLLERR;
+            if ((events & (POLLIN | POLLRDNORM)) && count) revents |= POLLIN | POLLRDNORM;
+            if ((events & (POLLOUT | POLLWRNORM)) && count < UINT64_MAX - 1ULL)
                 revents |= POLLOUT | POLLWRNORM;
         } else if (file && (file->flags & TASK_FILE_FLAG_TIMERFD)) {
             struct task_timerfd *timer = (struct task_timerfd *)(uintptr_t)file->aux;
@@ -175,7 +177,7 @@ static int64_t syscall_poll_impl_core(struct task *task, struct pollfd *fds,
                 }
             } else if (task_device_is_evdev(file)) {
                 short read_events = events & (POLLIN | POLLRDNORM);
-                if (file->input_revoked) {
+                if (task_evdev_disconnected(file)) {
                     revents |= POLLHUP | POLLERR;
                     if (file->input_revoked_readable) revents |= read_events;
                 } else {

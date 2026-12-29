@@ -17,8 +17,8 @@ enum timer_notify_mode {
 struct task_posix_timer {
     struct task_posix_timer *next, *active_next, **active_link;
     struct task *owner;
-    struct task_identity *recipient;
-    struct task_identity *cpu_target;
+    struct pid *recipient;
+    struct pid *cpu_target;
     struct kernel_sigqueue_entry *signal;
     int32_t id, clockid, deadline_clock, notify, signo;
     unsigned cpu_kind;

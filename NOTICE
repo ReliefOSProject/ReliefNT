@@ -31,6 +31,26 @@ Third-party components in this repository
   adc218676eef25575469234709c2d87185ca223a under its BSD-3-Clause option.
   Copyright Stephan Mueller, 2015–2023. The source contains the complete
   license. ReliefNT supplies the SHA3-256 conditioning and kernel adapter.
+* Linux v6.12 audio UAPI in include/uapi/:
+  sound/asound.h and sound/tlv.h (GPL-2.0+ WITH Linux-syscall-note),
+  linux/patchkey.h (GPL-2.0 WITH Linux-syscall-note), and linux/soundcard.h
+  (Hannu Savolainen's redistribution notice in the header). The installed
+  ALSA headers use ReliefNT's standalone include and time types.
+* Linux v6.12 include/uapi/linux/pci_regs.h is unchanged from Linux.
+  Copyright 1994 Drew Eckhardt and 1997-1999 Martin Mares. Distributed under
+  GPL-2.0 WITH Linux-syscall-note. See LICENSES/preferred/GPL-2.0 and
+  LICENSES/exceptions/Linux-syscall-note.
+* Linux v6.12 include/uapi/linux/dma-buf.h is unchanged from Linux.
+  Copyright(C) 2015 Intel Ltd. Distributed under GPL-2.0 WITH Linux-syscall-note.
+  See LICENSES/preferred/GPL-2.0 and LICENSES/exceptions/Linux-syscall-note.
+* Linux v6.12 include/uapi/linux/input-event-codes.h is unchanged from Linux.
+  Copyright 1999-2002 Vojtech Pavlik and 2015 Hans de Goede. Distributed under
+  GPL-2.0-only WITH Linux-syscall-note. See LICENSES/preferred/GPL-2.0 and
+  LICENSES/exceptions/Linux-syscall-note.
+* Linux v6.12 DRM pixel formats and modifiers in include/uapi/drm/drm_fourcc.h,
+  taken unchanged from torvalds/linux commit adc218676eef25575469234709c2d87185ca223a.
+  Copyright 2011 Intel Corporation. The header retains the complete MIT-style
+  permission notice and disclaimer.
 * Linux v6.12 VirtIO-GPU and sync_file userspace headers, taken unchanged
   from torvalds/linux commit adc218676eef25575469234709c2d87185ca223a:
   include/uapi/linux/virtio_gpu.h retains Red Hat's 2013-2014 BSD notice;

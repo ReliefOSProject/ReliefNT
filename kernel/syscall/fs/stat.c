@@ -56,8 +56,7 @@ int linux_stat_from_node(struct linux_stat_abi *out,const struct reliefos_stat *
                     type == RELIEFOS_FS_TYPE_SYMLINK ? 0120777u :
                     type == RELIEFOS_FS_TYPE_DEVICE ?
                         ((node && (node->flags & STORAGE_NODE_FLAG_DEV_BLOCK)) ? 0060660u : 0020660u) : 0100644u;
-    if (node && (node->first_cluster == STORAGE_DEV_KIND_DRM_CARD0 ||
-                 node->first_cluster == STORAGE_DEV_KIND_DRM_RENDERD128))
+    if (node && (node->flags & STORAGE_NODE_FLAG_DEV_NODE) && storage_drm_minor(node->first_cluster) >= 0)
         mode = LINUX_S_IFCHR | 0660u;
     *out = (struct linux_stat_abi){0};
     out->st_dev = node && (node->flags & STORAGE_NODE_FLAG_SYSFS) ? STORAGE_SYSFS_DEVICE :

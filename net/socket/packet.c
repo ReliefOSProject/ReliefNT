@@ -276,8 +276,8 @@ static bool ping_group_allowed(const struct task *task)
     net_ping_group_get(task->net_ns, range);
     if (task->egid >= range[0] && task->egid <= range[1]) return true;
     if (!task->groups) return false;
-    for (uint32_t i = 0; i < task->groups->count; ++i)
-        if (task->groups->ids[i] >= range[0] && task->groups->ids[i] <= range[1])
+    for (int i = 0; i < task->groups->ngroups; ++i)
+        if (task->groups->gid[i].val >= range[0] && task->groups->gid[i].val <= range[1])
             return true;
     return false;
 }

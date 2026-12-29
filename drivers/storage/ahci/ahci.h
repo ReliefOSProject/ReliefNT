@@ -83,6 +83,8 @@ struct ahci_port_dma {
 
 struct ahci_disk;
 struct ahci_controller {
+    struct pci_dev *pdev;
+    bool stopped;
     struct ahci_hba_mem *abar;
     size_t bytes;
     struct ahci_disk *disks;
@@ -154,7 +156,7 @@ int ahci_dma_reset(struct ahci_port_dma *dma, bool stopped);
  * @return Zero or -EINVAL/-EBUSY; publishes no MMIO, retains transfer until end.
  */
 int ahci_dma_prepare(struct ahci_port_dma *dma, size_t bytes,
-                     enum dma_direction direction, const void *source,
+                     enum dma_data_direction direction, const void *source,
                      uint16_t flags);
 /** @brief Unlink and release backing only after successful hardware STOP.
  * @param dma Driver-owned linked context under transport exclusion, invalid on success.

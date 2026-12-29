@@ -12,13 +12,13 @@
  * @param file Nullable description borrowed under execution ownership.
  * @return Borrowed PID object for a pidfd, otherwise NULL.
  */
-static struct task_identity *pidfd_identity(const struct task_file *file)
+static struct pid *pidfd_identity(const struct task_file *file)
 {
     return file && file->kind == TASK_FILE_KIND_PIDFD ? (void *)(uintptr_t)file->aux : NULL;
 }
 
 /** @copydoc task_pidfd_install */
-int task_pidfd_install(struct task *caller, struct task_identity *identity,
+int task_pidfd_install(struct task *caller, struct pid *identity,
                        uint32_t flags)
 {
     struct task_file *file;
@@ -67,7 +67,7 @@ int64_t syscall_pidfd_send_signal(struct task *caller, int fd, int sig,
     if (flags && flags != PIDFD_SIGNAL_THREAD && flags != PIDFD_SIGNAL_THREAD_GROUP)
         return -LINUX_EINVAL;
     const struct task_file *file = task_file_for_io(caller, fd);
-    struct task_identity *identity = pidfd_identity(file);
+    struct pid *identity = pidfd_identity(file);
     if (!identity) return -LINUX_EBADF;
     if (sig < 0 || sig >= LINUX_NSIG) return -LINUX_EINVAL;
     const bool thread = flags == PIDFD_SIGNAL_THREAD || (!flags && (file->flags & PIDFD_THREAD));
@@ -100,7 +100,7 @@ int64_t syscall_pidfd_send_signal(struct task *caller, int fd, int sig,
  */
 short task_pidfd_poll(const struct task_file *file)
 {
-    const struct task_identity *identity = pidfd_identity(file);
+    const struct pid *identity = pidfd_identity(file);
     switch (sched_task_pidfd_state(identity, (file->flags & PIDFD_THREAD) != 0)) {
     case SCHED_PIDFD_EXITED: return POLLIN | POLLRDNORM;
     case SCHED_PIDFD_REAPED: return POLLIN | POLLRDNORM | POLLHUP;
@@ -134,7 +134,7 @@ int64_t syscall_pidfd_waitid(struct task *caller, int fd, uint64_t infop, uint64
         (options & ~(events | LINUX_WNOHANG | LINUX_WNOWAIT |
                      LINUX_WNOTHREAD | LINUX_WALL | LINUX_WCLONE))) return -LINUX_EINVAL;
     const struct task_file *file = task_file_for_io(caller, fd);
-    const struct task_identity *identity = pidfd_identity(file);
+    const struct pid *identity = pidfd_identity(file);
     if (!caller || !identity) return -LINUX_EBADF;
 
     /* An output that needs storage I/O must leave the event available across

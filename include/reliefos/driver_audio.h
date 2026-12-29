@@ -3,6 +3,7 @@
 #include <stdint.h>
 /* Ring-0 module contract; never export these pointer-bearing types as UAPI. */
 #define AUDIO_CARD_OPS_VERSION 1U
+#define AUDIO_CARD_MAX 16u
 /* Formats are local mask bits, not Linux format numbers. S20/S24_LE use
  * signed samples in 32-bit little-endian containers; S8/U8 use one byte.
  * sample_bits is precision, frame_bytes describes channels times container. */
@@ -78,6 +79,8 @@ struct audio_control_info {
     char item_names[16][32];
 };
 struct audio_control_value { int64_t values[16]; };
+struct snd_pcm_ops;
+struct snd_card;
 struct audio_card_ops {
     uint32_t version, size;
     /** @brief Query hardware constraints; task context, no core lock.
@@ -179,6 +182,11 @@ struct audio_card_ops {
      * run concurrently; the callback must serialize its own hardware state.
      */
     uint32_t (*task_service)(void *opaque, uint32_t budget);
+    /* Optional size-checked extension. The file-backed PCM passes the actual
+     * substream and runtime to this table. Older stream handles remain valid. */
+    const struct snd_pcm_ops *pcm_ops;
+    /* Optional ALSA device graph, owned until successful disconnect. */
+    struct snd_card *card;
 };
 struct audio_card_identity {
     uint8_t bus, slot, function, codec;

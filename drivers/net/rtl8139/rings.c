@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "internal.h"
-#include <reliefnt/time.h>
+#include <linux/jiffies.h>
 
 /** @brief Service status and completed TX DMA without waiting for queue progress.
  * @param d Live controller under its device lock.
@@ -19,7 +19,7 @@ static int service(struct r8139_device *d)
     }
     if (status)
         r8139_write16(d, R8139_ISR, status);
-    uint64_t now = d->api->ticks();
+    unsigned long now = jiffies;
     for (unsigned i = 0; i < R8139_TX_COUNT; ++i) {
         if (!d->tx_pending[i])
             continue;
@@ -35,7 +35,7 @@ static int service(struct r8139_device *d)
             if (state & R8139_TX_ABORT)
                 r8139_write32(d, R8139_TCR, R8139_TX_CONFIG | 1u);
             d->tx_pending[i] = false;
-        } else if (now - d->tx_submitted[i] >= 5u * RELIEFNT_TICK_HZ) {
+        } else if (time_after_eq(now, d->tx_submitted[i] + 5u * HZ)) {
             int rc = r8139_recover(d);
             return rc ? rc : 1;
         }
@@ -52,7 +52,7 @@ int r8139_send(struct r8139_device *d, const void *frame, uint32_t length)
     if (!frame || length < 14 || length > R8139_FRAME_MAX)
         return -22;
     uint64_t flags;
-    kernel_spin_lock_irqsave(&d->lock, &flags);
+    spin_lock_irqsave(&d->lock, flags);
     int rc = -100;
     if (!d->active || d->fault || (r8139_read8(d, R8139_MEDIA) & R8139_LINK_BAD))
         goto done;
@@ -72,7 +72,7 @@ int r8139_send(struct r8139_device *d, const void *frame, uint32_t length)
     __builtin_memcpy(buffer, frame, length);
     __builtin_memset(buffer + length, 0, wire_length - length);
     d->tx_pending[index] = true;
-    d->tx_submitted[index] = d->api->ticks();
+    d->tx_submitted[index] = jiffies;
     __atomic_thread_fence(__ATOMIC_RELEASE);
     /* Wait for the complete frame in the FIFO before transmission; hardware
      * appends FCS. The TSD write transfers this buffer to the device. */
@@ -80,23 +80,16 @@ int r8139_send(struct r8139_device *d, const void *frame, uint32_t length)
     d->tx_next = (index + 1) % R8139_TX_COUNT;
     rc = 0;
 done:
-    kernel_spin_unlock_irqrestore(&d->lock, flags);
+    spin_unlock_irqrestore(&d->lock, flags);
     return rc;
 }
 
-/** @brief Receive a validated classic-ring record and return its storage via CAPR.
- * @param d Callback-pinned device. @param frame Writable output.
- * @param capacity Output bytes. @param length Optional returned frame length.
- * @return One frame, zero if empty/in-flight, or negative errno after a drop/error.
- */
-int r8139_receive(struct r8139_device *d, void *frame, uint32_t capacity, uint32_t *length)
+/** @copydoc r8139_receive */
+int r8139_receive(struct r8139_device *d, struct sk_buff **out)
 {
-    if (length)
-        *length = 0;
-    if (!frame || !capacity)
-        return -22;
+    *out = NULL;
     uint64_t flags;
-    kernel_spin_lock_irqsave(&d->lock, &flags);
+    spin_lock_irqsave(&d->lock, flags);
     int rc = -100;
     if (!d->active || d->fault)
         goto done;
@@ -131,24 +124,25 @@ int r8139_receive(struct r8139_device *d, void *frame, uint32_t capacity, uint32
     unsigned packet_length = wire_length - 4; /* Strip the received FCS. */
     if (!(header & R8139_RX_OK) || (header & R8139_RX_ERRORS)) {
         rc = -74;
-    } else if (packet_length > capacity) {
-        rc = -90;
     } else {
-        uint32_t packet_start = (d->rx_next + 4u) & (R8139_RX_BYTES - 1u);
-        uint32_t first = R8139_RX_BYTES - packet_start;
-        if (first > packet_length)
-            first = packet_length;
-        __builtin_memcpy(frame, d->rx + packet_start, first);
-        __builtin_memcpy((uint8_t *)frame + first, d->rx,
-                         packet_length - first);
-        if (length)
-            *length = packet_length;
-        rc = 1;
+        struct sk_buff *skb = netdev_alloc_skb_ip_align(d->netdev, packet_length);
+        if (!skb) {
+            rc = -ENOMEM;
+        } else {
+            uint32_t packet_start = (d->rx_next + 4u) & (R8139_RX_BYTES - 1u);
+            uint32_t first = R8139_RX_BYTES - packet_start;
+            if (first > packet_length)
+                first = packet_length;
+            skb_put_data(skb, d->rx + packet_start, first);
+            skb_put_data(skb, d->rx, packet_length - first);
+            *out = skb;
+            rc = 1;
+        }
     }
     d->rx_next = ((d->rx_next + wire_length + 7u) & ~3u) & (R8139_RX_BYTES - 1);
     __atomic_thread_fence(__ATOMIC_RELEASE);
     r8139_write16(d, R8139_CAPR, (uint16_t)(d->rx_next - 16));
 done:
-    kernel_spin_unlock_irqrestore(&d->lock, flags);
+    spin_unlock_irqrestore(&d->lock, flags);
     return rc;
 }

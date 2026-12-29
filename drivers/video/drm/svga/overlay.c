@@ -134,7 +134,7 @@ static bool video_layout_valid(const struct drm_vmw_control_stream_arg *arg, uin
     return required <= arg->size;
 }
 
-static int upload_vram(const struct drm_vmw_control_stream_arg *arg, struct drm_bo *bo,
+static int upload_vram(const struct drm_vmw_control_stream_arg *arg, struct drm_gem_object *bo,
                        uint32_t *offset)
 {
     /* Legacy hosts require VRAM backing. Allocate one slice at the top of
@@ -172,7 +172,7 @@ int svga_overlay_control(struct drm_file *file, const struct drm_vmw_control_str
         return -ENOENT;
     if (!arg->enabled)
         return svga_overlay_stop();
-    struct drm_bo *bo = drm_bo_lookup_handle_get(file, arg->handle);
+    struct drm_gem_object *bo = drm_gem_object_lookup(file, arg->handle);
     if (!bo)
         return -ENOENT;
     int ret = -EINVAL;
@@ -231,6 +231,6 @@ int svga_overlay_control(struct drm_file *file, const struct drm_vmw_control_str
     overlay.region = region;
     overlay.enabled = true;
 put_bo:
-    drm_bo_put(bo);
+    drm_gem_object_put(bo);
     return ret;
 }

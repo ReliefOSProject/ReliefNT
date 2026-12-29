@@ -4,6 +4,8 @@
 #include <reliefnt/types.h>
 struct task;
 struct task_file;
+struct file;
+void drm_prime_file_open(struct task_file *file, struct file *filp);
 struct iovec;
 struct device_mapping;
 /** @brief Read a bounded slice of DRM events through an admitted OFD.
@@ -30,16 +32,4 @@ int64_t drm_event_readv(struct task *task,struct task_file *file,const struct io
  * No registry lock spans callbacks or allocation. Caller rolls back its FD.
  */
 int drm_character_attach_anonymous(struct task *task,struct task_file *file);
-/** @brief Acquire one BO/OFD lease behind a provider-pinned generic mapping.
- * @param task Execution-owned caller. @param file Original retained OFD.
- * @param offset DRM BO selector/offset. @param length Rounded mapping bytes.
- * @param prot Requested PROT bits. @param flags Linux mmap flags.
- * @param out Empty output receiving one owned backing reference.
- * @return Zero or errno; unpublished failures release BO/OFD/context once.
- * Card mappings are shared, nonexecutable and nonexpandable, as Linux TTM;
- * opaque PRIME retains its unsupported-mmap access/error policy. No registry
- * lock spans allocation, callback or the final OFD put.
- */
-int drm_character_mmap(struct task *task,struct task_file *file,uint64_t offset,uint64_t length,
-                       uint32_t prot,uint64_t flags,struct device_mapping **out);
 #endif

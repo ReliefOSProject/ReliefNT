@@ -18,7 +18,6 @@ static int input_ioctl_prepare(uint64_t address, uint64_t size, bool writing)
     return 0;
 }
 
-static void evdev_copy_text(char *dst, uint32_t capacity, const char *src);
 
 
 /**
@@ -65,15 +64,19 @@ void task_evdev_bind_vt(struct task *task, struct task_file *file)
     if (number) file->input_vt = number;
 }
 
-static void evdev_copy_text(char *dst, uint32_t capacity, const char *src)
+/** @brief Copy a bounded evdev result, touching exactly the bytes returned.
+ * @param address User destination. @param data Borrowed immutable kernel bytes.
+ * @param length Actual result size after truncation by the ioctl size.
+ * @return Bytes copied or negative fault/replay marker, with no input lock held.
+ */
+static int evdev_copy_result(uint64_t address, const void *data, uint32_t length)
 {
-    uint32_t i = 0;
-    if (!dst || !capacity) return;
-    while (src && src[i] && i + 1U < capacity) {
-        dst[i] = src[i];
-        ++i;
-    }
-    dst[i] = 0;
+    if (!length) return 0;
+    int rc = input_ioctl_prepare(address, length, true);
+    if (rc) return rc;
+    if (!user_range_writable(address, length)) return -RELIEFOS_EFAULT;
+    __builtin_memcpy((void *)(uintptr_t)address, data, length);
+    return (int)length;
 }
 
 /**
@@ -115,9 +118,10 @@ int task_evdev_ioctl(struct task_file *file, uint64_t request, uint64_t user_arg
     if (!task_device_is_evdev(file)) {
         return -RELIEFOS_ENOTTY;
     }
-    if (file->input_revoked) return -RELIEFOS_ENODEV;
+    if (task_evdev_disconnected(file)) return -RELIEFOS_ENODEV;
     device_kind = file->node.first_cluster;
-    const struct input_evdev_identity *identity = input_evdev_identity(device_kind);
+    const struct input_dev *identity = input_evdev_identity(device_kind);
+    if (!identity) return -RELIEFOS_ENODEV;
     if (request == RELIEFOS_EVIOCSVT) {
         uint32_t number;
         int rc = input_ioctl_prepare(user_arg, sizeof(number), false);
@@ -134,7 +138,7 @@ int task_evdev_ioctl(struct task_file *file, uint64_t request, uint64_t user_arg
         int rc = input_ioctl_prepare(user_arg, sizeof(int), true);
         if (rc) return rc;
         if (!user_range_writable(user_arg, sizeof(int))) return -RELIEFOS_EFAULT;
-        *(int *)(uintptr_t)user_arg = 0x00010001;
+        *(int *)(uintptr_t)user_arg = EV_VERSION;
         return 0;
     }
     if (request == EVIOCGID) {
@@ -168,21 +172,9 @@ int task_evdev_ioctl(struct task_file *file, uint64_t request, uint64_t user_arg
         return -RELIEFOS_ENOTTY;
     }
     size = _IOC_SIZE(request);
-    if (_IOC_NR(request) == 0x03 && _IOC_DIR(request) == _IOC_READ) {
-        /* EVIOCGREP: the default key repeat delay and period. */
-        unsigned int rep[2] = {250u, 667u};
-        if (size < sizeof(rep)) return -RELIEFOS_EFAULT;
-        int rc = input_ioctl_prepare(user_arg, sizeof(rep), true);
-        if (rc) return rc;
-        if (!user_range_writable(user_arg, sizeof(rep)))
-            return -RELIEFOS_EFAULT;
-        __builtin_memcpy((void *)(uintptr_t)user_arg, rep, sizeof(rep));
-        return 0;
-    }
-    if (_IOC_NR(request) == 0x03 && _IOC_DIR(request) == _IOC_WRITE) {
-        /* EVIOCSREP: key repeat parameters are accepted and ignored. */
-        return 0;
-    }
+    /* No endpoint advertises a programmable EV_REP timer. Hardware repeats
+     * continue to arrive as EV_KEY with value 2. */
+    if (request == EVIOCGREP || request == EVIOCSREP) return -RELIEFOS_ENOSYS;
     if (_IOC_NR(request) == 0x19 && _IOC_DIR(request) == _IOC_READ) {
         uint64_t leds = device_kind == STORAGE_DEV_KIND_KEYBOARD && input_caps_lock_active()
                             ? 1ULL << LED_CAPSL : 0;
@@ -236,51 +228,51 @@ int task_evdev_ioctl(struct task_file *file, uint64_t request, uint64_t user_arg
         return (int)count;
     }
     if (nr == 0x0a && _IOC_DIR(request) == _IOC_READ) {
-        int32_t values[INPUT_TOUCHPAD_SLOTS];
         uint32_t axis;
         if (size < sizeof(axis)) return -RELIEFOS_EINVAL;
         int rc = input_ioctl_prepare(user_arg, sizeof(axis), false);
         if (rc) return rc;
         if (!user_range_ok(user_arg, sizeof(axis))) return -RELIEFOS_EFAULT;
         __builtin_memcpy(&axis, (const void *)(uintptr_t)user_arg, sizeof(axis));
-        rc = input_evdev_mt_slots(device_kind, axis, values,
-                                  (size - sizeof(axis)) / sizeof(values[0]));
+        rc = input_evdev_mt_slots(device_kind, axis, NULL,
+                                  (size - sizeof(axis)) / sizeof(int32_t));
         if (rc <= 0) return rc;
-        uint32_t bytes = (uint32_t)rc * sizeof(values[0]);
+        uint32_t count = (uint32_t)rc;
+        uint32_t bytes = count * sizeof(int32_t);
         rc = input_ioctl_prepare(user_arg + sizeof(axis), bytes, true);
         if (rc) return rc;
         if (!user_range_writable(user_arg + sizeof(axis), bytes)) return -RELIEFOS_EFAULT;
-        __builtin_memcpy((void *)(uintptr_t)(user_arg + sizeof(axis)), values, bytes);
-        return 0;
+        /* The writable range is resident before taking the snapshot. Only
+         * copy existing slots and leave the caller's trailing bytes alone. */
+        rc = input_evdev_mt_slots(device_kind, axis,
+                                  (void *)(uintptr_t)(user_arg + sizeof(axis)), count);
+        return rc < 0 ? rc : 0;
     }
-    bool writes = nr == 0x06 || nr == 0x07 || nr == 0x08 ||
-                  (nr >= 0x20 && nr <= 0x20 + EV_MAX);
-    if (size && writes) {
-        int rc = input_ioctl_prepare(user_arg, size, true);
-        if (rc) return rc;
+    if (_IOC_DIR(request) != _IOC_READ) return -RELIEFOS_EINVAL;
+    if (nr == 0x06 || nr == 0x07 || nr == 0x08) {
+        const char *value = nr == 0x06 ? identity->name : nr == 0x07 ? identity->phys : identity->uniq;
+        if (!value) return -RELIEFOS_ENOENT;
+        uint32_t count = 0;
+        while (count < size && value[count++]) {}
+        return evdev_copy_result(user_arg, value, count);
     }
-    if (!size || !(writes ? user_range_writable(user_arg, size) : user_range_ok(user_arg, size))) {
-        return -RELIEFOS_EFAULT;
-    }
-    if (_IOC_NR(request) == 0x06 || _IOC_NR(request) == 0x07 ||
-        _IOC_NR(request) == 0x08) {
-        const char *value;
-        if (_IOC_NR(request) == 0x06) {
-            value = identity->name;
-        } else if (_IOC_NR(request) == 0x07) {
-            value = identity->phys;
-        } else {
-            /* EVIOCGUNIQ: the virtual devices carry no unique serial. */
-            value = "";
+    if (nr >= 0x20 && nr <= 0x20 + EV_MAX) {
+        uint32_t type = nr - 0x20;
+        uint32_t count;
+        switch (type) {
+        case 0: count = sizeof(identity->evbit); break;
+        case EV_KEY: count = sizeof(identity->keybit); break;
+        case EV_REL: count = sizeof(identity->relbit); break;
+        case EV_ABS: count = sizeof(identity->absbit); break;
+        case EV_LED: count = sizeof(identity->ledbit); break;
+        case EV_MSC: case EV_SND: case EV_SW: count = sizeof(unsigned long); break;
+        case EV_FF: count = INPUT_LONGS(FF_CNT) * sizeof(unsigned long); break;
+        default: return -RELIEFOS_EINVAL;
         }
-        evdev_copy_text((char *)(uintptr_t)user_arg, size, value);
-        return 0;
+        unsigned long bits[INPUT_LONGS(KEY_CNT)];
+        if (count > size) count = size;
+        input_evdev_capabilities(device_kind, type, bits, count);
+        return evdev_copy_result(user_arg, bits, count);
     }
-    if (_IOC_NR(request) >= 0x20 && _IOC_NR(request) <= 0x20 + EV_MAX) {
-        uint32_t event_type = _IOC_NR(request) - 0x20U;
-        input_evdev_capabilities(device_kind, event_type,
-                                 (void *)(uintptr_t)user_arg, size);
-        return 0;
-    }
-    return -RELIEFOS_ENOTTY;
+    return -RELIEFOS_EINVAL;
 }

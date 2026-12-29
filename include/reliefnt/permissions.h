@@ -12,7 +12,7 @@
 struct fs_access_cred {
     uint32_t uid, gid;
     uint64_t caps;
-    struct task_groups *groups; /**< Immutable list; retain it if the snapshot outlives the task access. */
+    struct group_info *groups; /**< Immutable list; retain it if the snapshot outlives the task access. */
 };
 
 /** @brief Borrow the credentials used by one mode authorization.
@@ -105,11 +105,11 @@ int fs_virtual_chown(const struct task *task,const char *intrinsic,
  * Execution-owned credential snapshot; no reference, allocation, user access or capability override.
  */
 bool task_in_group(const struct task *task, uint32_t gid, bool real_ids);
-void task_groups_retain(struct task_groups *groups);
+void task_groups_retain(struct group_info *groups);
 /** @brief Drop an optional owned reference to an immutable supplementary group list.
  * @param groups Retained list (freed on its last reference), or NULL.
  */
-void task_groups_put(struct task_groups *groups);
+void task_groups_put(struct group_info *groups);
 void task_groups_release(struct task *task);
 /** @brief Atomically replace supplementary groups using global kernel GIDs.
  * @param task Execution-owned credentials whose old list remains live on error.

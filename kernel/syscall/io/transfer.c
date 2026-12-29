@@ -203,8 +203,8 @@ static int transfer_prepare(struct task *task)
         if((state->input->io_owner && state->input->io_owner!=task->pid) ||
            (state->output->io_owner && state->output->io_owner!=task->pid))return -EAGAIN;
         state->input->io_owner=state->output->io_owner=task->pid;state->locked=true;
-        if(!state->input_user)state->input_position=state->input->offset;
-        if(!state->output_user)state->output_position=state->output->offset;
+        if(!state->input_user)state->input_position=state->input->filp.f_pos;
+        if(!state->output_user)state->output_position=state->output->filp.f_pos;
     }
     if(state->input_position>INT64_MAX || state->output_position>INT64_MAX)return -EOVERFLOW;
     if(state->count>(uint64_t)INT64_MAX-state->input_position ||
@@ -411,10 +411,10 @@ static int64_t transfer_run(struct task *task)
         rc=transfer_output(state,&written);
         if(written) {
             state->consumed+=written;state->total+=written;state->input_position+=written;
-            if(!state->input_user)state->input->offset=state->input_position;
+            if(!state->input_user)state->input->filp.f_pos=state->input_position;
             if(state->output->node.type==RELIEFOS_FS_TYPE_FILE) {
                 state->output_position+=written;
-                if(!state->output_user)state->output->offset=state->output_position;
+                if(!state->output_user)state->output->filp.f_pos=state->output_position;
                 state->output->node=*vfs_path_node(&state->output->path_ref);state->output->read_cursor.valid=0;
             }
         }
@@ -617,8 +617,8 @@ static int splice_prepare(struct task *task)
             if (file->io_owner && file->io_owner != task->pid) return -EAGAIN;
             file->io_owner = task->pid; state->locked = true;
             if (!pointer) {
-                if (in_pipe) state->output_position = file->offset;
-                else state->input_position = file->offset;
+                if (in_pipe) state->output_position = file->filp.f_pos;
+                else state->input_position = file->filp.f_pos;
             }
         }
         uint64_t position = in_pipe ? state->output_position : state->input_position;
@@ -818,7 +818,7 @@ static int64_t splice_file_to_pipe(struct task *task)
             if (!splice_socket(state->input) && !task_device_is(state->input, STORAGE_DEV_KIND_ZERO) &&
                 !task_device_is(state->input, STORAGE_DEV_KIND_FULL)) {
                 state->input_position += read;
-                if (!state->input_user) state->input->offset = state->input_position;
+                if (!state->input_user) state->input->filp.f_pos = state->input_position;
             }
         }
         if (rc || !read || read < length || splice_socket(state->input) || time_work_counter_us() - started >= 2000) return rc;
@@ -904,7 +904,7 @@ static int64_t splice_pipe_to_file(struct task *task)
             if (!splice_socket(state->output) && !task_device_is(state->output, STORAGE_DEV_KIND_NULL) &&
                 !task_device_is(state->output, STORAGE_DEV_KIND_ZERO)) {
                 state->output_position += written;
-                if (!state->output_user) state->output->offset = state->output_position;
+                if (!state->output_user) state->output->filp.f_pos = state->output_position;
                 if (vfs_path_node(&state->output->path_ref)) state->output->node = *vfs_path_node(&state->output->path_ref);
                 state->output->read_cursor.valid = 0;
             }

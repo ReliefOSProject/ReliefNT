@@ -3,11 +3,14 @@
 
 #include <stdint.h>
 #include <linux/ioctl.h>
+#include <linux/input-event-codes.h>
 
 /* Linux evdev event layout for the supported x86_64 ABI. */
 struct input_event {
-    int64_t time_sec;
-    int64_t time_usec;
+    union {
+        struct { int64_t time_sec, time_usec; };
+        struct { int64_t tv_sec, tv_usec; } time;
+    };
     uint16_t type;
     uint16_t code;
     int32_t value;
@@ -29,93 +32,25 @@ struct input_absinfo {
     int32_t resolution;
 };
 
-#define EV_SYN 0x00
-#define EV_KEY 0x01
-#define EV_REL 0x02
-#define EV_ABS 0x03
-#define EV_MSC 0x04
-#define EV_SW 0x05
-#define EV_LED 0x11
-#define EV_SND 0x12
-#define EV_FF 0x15
-#define EV_MAX 0x1f
-#define EV_CNT (EV_MAX + 1)
-
-#define SYN_REPORT 0
-#define SYN_DROPPED 3
-
-/* The keyboard stream uses Linux input key codes, not the historical
- * ReliefOS GUI scan-code constants. */
-#define KEY_ESC 1
-#define KEY_1 2
-#define KEY_0 11
-#define KEY_BACKSPACE 14
-#define KEY_TAB 15
-#define KEY_ENTER 28
-#define KEY_LEFTCTRL 29
-#define KEY_LEFTSHIFT 42
-#define KEY_RIGHTSHIFT 54
-#define KEY_LEFTALT 56
-#define KEY_SPACE 57
-#define KEY_CAPSLOCK 58
-#define KEY_F1 59
-#define KEY_F12 88
-#define KEY_RIGHTCTRL 97
-#define KEY_RIGHTALT 100
-#define KEY_HOME 102
-#define KEY_UP 103
-#define KEY_PAGEUP 104
-#define KEY_LEFT 105
-#define KEY_RIGHT 106
-#define KEY_END 107
-#define KEY_DOWN 108
-#define KEY_PAGEDOWN 109
-#define KEY_INSERT 110
-#define KEY_DELETE 111
-#define KEY_LEFTMETA 125
-#define KEY_RIGHTMETA 126
-#define KEY_COMPOSE 127
-#define KEY_MAX 0x2ff
-#define KEY_CNT (KEY_MAX + 1)
-
-#define BTN_LEFT 0x110
-#define BTN_RIGHT 0x111
-#define BTN_MIDDLE 0x112
-#define BTN_TOOL_FINGER 0x145
-#define BTN_TOOL_QUINTTAP 0x148
-#define BTN_TOUCH 0x14a
-#define BTN_TOOL_DOUBLETAP 0x14d
-#define BTN_TOOL_TRIPLETAP 0x14e
-#define BTN_TOOL_QUADTAP 0x14f
-
+#define input_event_sec time.tv_sec
+#define input_event_usec time.tv_usec
+#define EV_VERSION 0x010001
 #define BUS_USB 0x03
 #define BUS_I8042 0x11
 #define BUS_I2C 0x18
-
-#define INPUT_PROP_POINTER 0x00
-#define INPUT_PROP_BUTTONPAD 0x02
-
-#define REL_X 0x00
-#define REL_Y 0x01
-#define REL_WHEEL 0x08
-
-#define ABS_X 0x00
-#define ABS_Y 0x01
-#define ABS_Z 0x02
-#define ABS_MT_SLOT 0x2f
-#define ABS_MT_POSITION_X 0x35
-#define ABS_MT_POSITION_Y 0x36
-#define ABS_MT_TOOL_TYPE 0x37
-#define ABS_MT_TRACKING_ID 0x39
-#define ABS_MAX 0x3f
-
 #define MT_TOOL_FINGER 0
+#define MT_TOOL_PEN 1
 #define MT_TOOL_PALM 2
+#define MT_TOOL_DIAL 10
+#define MT_TOOL_MAX 15
+#define FF_MAX 0x7f
+#define FF_CNT (FF_MAX + 1)
 
-#define LED_CAPSL 0x01
-#define LED_MAX 0x0f
-#define LED_CNT (LED_MAX + 1)
-
+#define EVIOCGREP _IOR('E', 0x03, unsigned int[2])
+#define EVIOCSREP _IOW('E', 0x03, unsigned int[2])
+#define EVIOCGUNIQ(len) _IOC(_IOC_READ, 'E', 0x08, (len))
+#define EVIOCGSND(len) _IOC(_IOC_READ, 'E', 0x1a, (len))
+#define EVIOCGSW(len) _IOC(_IOC_READ, 'E', 0x1b, (len))
 #define EVIOCGVERSION _IOR('E', 0x01, int)
 #define EVIOCGLED(len) _IOC(_IOC_READ, 'E', 0x19, (len))
 #define EVIOCGID _IOR('E', 0x02, struct input_id)

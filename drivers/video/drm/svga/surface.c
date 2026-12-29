@@ -265,13 +265,13 @@ static int create_host_surface(struct task *task, struct drm_file *file,
     surface->face_count = faces;
     surface->bytes = bytes;
     surface->gb = gb;
-    surface->creator_master = file->is_render ? NULL : file->master;
+    surface->creator_master = drm_is_render_client(file) ? NULL : file->master;
     drm_master_get(surface->creator_master);
     __builtin_memcpy(surface->levels, req->mip_levels, sizeof(surface->levels));
     for (unsigned i = 0; i < count; ++i)
         surface->images[i] = (SVGA3dSize){sizes[i].width, sizes[i].height, sizes[i].depth};
     if (gb) {
-        ret = drm_bo_alloc(bytes, &surface->bo);
+        ret = drm_bo_alloc(svga_drm_device(), bytes, &surface->bo);
         if (!ret)
             ret = svga_region_bind(SVGA_REGION_MOB, surface->bo, &surface->backing);
         if (!ret)
@@ -343,7 +343,7 @@ static int create_gb_surface(struct drm_file *file, const struct drm_vmw_gb_surf
     surface->levels[0] = base->mip_levels;
     surface->bytes = bytes;
     surface->gb = true;
-    surface->creator_master = file->is_render ? NULL : file->master;
+    surface->creator_master = drm_is_render_client(file) ? NULL : file->master;
     drm_master_get(surface->creator_master);
     uint32_t handle = base->buffer_handle;
     int ret = 0;
@@ -356,7 +356,7 @@ static int create_gb_surface(struct drm_file *file, const struct drm_vmw_gb_surf
         handle = *new_handle;
     }
     if (handle != SVGA3D_INVALID_ID) {
-        surface->bo = drm_bo_lookup_handle_get(file, handle);
+        surface->bo = drm_gem_object_lookup(file, handle);
         if (!surface->bo || drm_bo_is_dumb(surface->bo) || drm_bo_size(surface->bo) < bytes) {
             ret = -EINVAL;
             goto fail;
@@ -381,7 +381,7 @@ static int create_gb_surface(struct drm_file *file, const struct drm_vmw_gb_surf
 fail:
     (void)svga_object_unref(file, SVGA_SURFACE, surface->object.handle);
     if (*new_handle) {
-        (void)drm_bo_handle_delete(file, *new_handle);
+        (void)drm_gem_handle_delete(file, *new_handle);
         *new_handle = 0;
     }
     return ret;
@@ -394,7 +394,7 @@ fail:
 static struct svga_surface *bo_surfaces[BACKING_BUCKETS];
 static struct svga_surface *lru_head, *lru_tail;
 
-static struct svga_surface **surface_bucket(const struct drm_bo *bo)
+static struct svga_surface **surface_bucket(const struct drm_gem_object *bo)
 {
     uintptr_t hash = (uintptr_t)bo >> 4;
     return &bo_surfaces[(hash ^ (hash >> 8)) % BACKING_BUCKETS];
@@ -439,7 +439,7 @@ static void surface_lru_touch(struct svga_surface *surface)
     lru_tail = surface;
 }
 
-bool svga_bo_is_coherent(const struct drm_bo *bo)
+bool svga_bo_is_coherent(const struct drm_gem_object *bo)
 {
     for (const struct svga_surface *surface = *surface_bucket(bo); surface;
          surface = surface->bo_next) {
@@ -452,7 +452,7 @@ bool svga_bo_is_coherent(const struct drm_bo *bo)
 /* Linux vmwgfx cleans GPU-dirty resources before faulting in shared MOB
  * pages. The BO is the ownership unit here. If aliasing resources overlap,
  * preserve command order and let the most recent GPU writer update last. */
-int svga_surface_cpu_access(struct drm_bo *bo)
+int svga_surface_cpu_access(struct drm_gem_object *bo)
 {
     if (!svga_bo_is_coherent(bo))
         return 0;
@@ -494,7 +494,7 @@ int svga_surface_cpu_access(struct drm_bo *bo)
     return 0;
 }
 
-void svga_surface_set_bo(struct svga_surface *surface, struct drm_bo *bo)
+void svga_surface_set_bo(struct svga_surface *surface, struct drm_gem_object *bo)
 {
     surface_lru_remove(surface);
     if (surface->bo_link) {
@@ -550,7 +550,7 @@ static int surface_evict(struct svga_surface *surface)
     return svga.fifo.fault ? -EIO : 0;
 }
 
-static uint32_t surface_mob_owners(struct drm_bo *bo, const struct svga_region *region)
+static uint32_t surface_mob_owners(struct drm_gem_object *bo, const struct svga_region *region)
 {
     uint32_t count = 0;
     for (const struct svga_surface *surface = *surface_bucket(bo); surface;
@@ -568,7 +568,7 @@ int svga_surface_reclaim_mobs(uint32_t *pages)
 {
     for (struct svga_surface *surface = lru_head, *next; surface; surface = next) {
         next = surface->lru_next;
-        struct drm_bo *bo = surface->bo;
+        struct drm_gem_object *bo = surface->bo;
         if (drm_bo_gpu_busy(bo))
             continue;
         struct device_mapping_access *access = drm_bo_mapping_access(bo);
@@ -648,7 +648,7 @@ int svga_surface_validate_residency(struct svga_surface *surface)
 
 /* For BO handles, exporting an associated surface also requires a surface
  * lease. For a raw GEM DMA-BUF import the descriptor supplies the BO lease. */
-static struct svga_surface *surface_for_bo(struct drm_bo *bo, const struct drm_file *file)
+static struct svga_surface *surface_for_bo(struct drm_gem_object *bo, const struct drm_file *file)
 {
     if (!bo)
         return NULL;
@@ -668,10 +668,10 @@ int svga_prime_export(struct task *task, struct drm_file *file, struct drm_prime
 {
     struct svga_surface *surface = (struct svga_surface *)svga_object_lookup(file, SVGA_SURFACE, arg->handle);
     if (!surface && arg->handle < SVGA_RENDER_HANDLE_BASE) {
-        struct drm_bo *bo = drm_bo_lookup_handle_get(file, arg->handle);
+        struct drm_gem_object *bo = drm_gem_object_lookup(file, arg->handle);
         surface = surface_for_bo(bo, file);
         bool associated = surface || surface_for_bo(bo, NULL);
-        drm_bo_put(bo);
+        drm_gem_object_put(bo);
         if (!surface && associated)
             return -EACCES;
     }
@@ -682,7 +682,8 @@ int svga_prime_export(struct task *task, struct drm_file *file, struct drm_prime
     svga_object_get(&surface->object);
     uint64_t size = ((uint64_t)surface->bytes + 4095) & ~4095ull;
     int fd = drm_prime_export_object(task, file->device, arg->flags, size,
-                                     surface, put_prime_surface, &surface->prime_description);
+                                     surface, put_prime_surface, &surface->prime_description,
+                                     &surface->resv);
     if (fd < 0)
         return fd;
     arg->fd = fd;
@@ -707,7 +708,7 @@ static int refer_surface(struct task *task, struct drm_file *file, uint32_t comm
     struct svga_surface *surface;
     switch (req.handle_type) {
     case DRM_VMW_HANDLE_LEGACY:
-        if (!file->is_render && !file->authenticated)
+        if (!drm_is_render_client(file) && !file->authenticated)
             return -EACCES;
         surface = svga_surface_lookup_reference(file, req.sid);
         break;
@@ -752,7 +753,7 @@ static int refer_surface(struct task *task, struct drm_file *file, uint32_t comm
         __builtin_memcpy(arg->rep.mip_levels, surface->levels, sizeof(surface->levels));
     } else {
         uint32_t handle;
-        ret = drm_bo_handle_create(file, surface->bo, &handle);
+        ret = drm_gem_handle_create(file, surface->bo, &handle);
         if (ret) {
             (void)svga_object_unref(file, SVGA_SURFACE, surface->object.handle);
             return ret;

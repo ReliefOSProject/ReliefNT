@@ -60,7 +60,7 @@ fail:
  * @param bytes Nonzero extent within buffer capacity.
  * @return Zero, -EBUSY for live DMA, or -EINVAL; no allocation or sleeping.
  */
-int dma_buffer_begin(struct dma_buffer *buffer, enum dma_direction direction,
+int dma_buffer_begin(struct dma_buffer *buffer, enum dma_data_direction direction,
                      const void *source, size_t bytes)
 {
     if (!buffer || !buffer->cpu || !bytes || bytes > buffer->capacity)

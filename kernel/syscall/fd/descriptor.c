@@ -4,6 +4,7 @@
 extern void memory_wait_cancel(struct task *) __attribute__((weak));
 #endif
 #include <reliefnt/export.h>
+#include <linux/cred.h>
 #include "../internal.h"
 #include <reliefnt/module.h>
 #include <reliefnt/proc_stats.h>
@@ -83,6 +84,8 @@ int clear_task_file_result(struct task_file *file)
         file->proc_counted = false;
     }
     if (file->references == 0) task_epoll_remove_file_description(file);
+    if ((file->flags & TASK_FILE_FLAG_EVENTFD) && file->filp.f_op)
+        file->filp.f_op->release(file->filp.f_inode, &file->filp);
     syscall_flock_release_owner(file);
     syscall_record_locks_release(file);
     if (file->notify_open && file->path_ref.mount && vfs_notify_event) {
@@ -116,7 +119,7 @@ int clear_task_file_result(struct task_file *file)
     if (file->kind == TASK_FILE_KIND_INOTIFY && file->aux && fsnotify_put)
         fsnotify_put((struct fsnotify_instance *)(uintptr_t)file->aux);
     if (file->kind == TASK_FILE_KIND_PIDFD)
-        sched_task_pidfd_put((struct task_identity *)(uintptr_t)file->aux);
+        sched_task_pidfd_put((struct pid *)(uintptr_t)file->aux);
     if (file->kind == TASK_FILE_KIND_LANDLOCK && file->aux && landlock_ruleset_free)
         landlock_ruleset_free((struct landlock_ruleset *)(uintptr_t)file->aux);
     if (file->kind == TASK_FILE_KIND_FS_CONTEXT && file->aux && syscall_fs_context_release)
@@ -135,9 +138,13 @@ int clear_task_file_result(struct task_file *file)
     file->node.first_cluster = 0;
     file->node.volume_id = 0;
     file->node.size = 0;
-    file->offset = 0;
+    put_cred(file->filp.f_cred);
+    file->filp = (struct file){0};
+    file->file_inode = (struct inode){0};
     file->aux = 0;
     file->aux2 = 0;
+    file->input_epoch = NULL;
+    file->input_generation = 0;
     file->input_vt = 0;
     file->input_vt_manual = 0;
     file->input_revoked = false;
@@ -183,6 +190,8 @@ static struct task_file *task_file_promote(struct task_file *source)
     struct task_file *description = kernel_malloc_accounted(sizeof(*description));
     if (!description) return NULL;
     *description = *source;
+    if (source->filp.f_inode == &source->file_inode)
+        description->filp.f_inode = &description->file_inode;
     description->references = 1;
     description->epoll_watches = NULL;
     description->fd_flags = 0;
@@ -199,6 +208,7 @@ static struct task_file *task_file_promote(struct task_file *source)
         }
     }
     source->block_ref=(struct block_device_ref){0}; /* Move token into canonical OFD. */
+    source->filp.f_cred = NULL; /* Ownership moved with the description. */
     source->proc_counted = false;
     source->description = description;
     return description;
@@ -216,8 +226,11 @@ int task_file_reference(struct task_file *destination, struct task_file *source)
     if (!source || !source->used || !destination) return -RELIEFOS_EBADF;
     struct task_file *description = task_file_promote(source);
     if (!description) return -RELIEFOS_ENOMEM;
-    if (destination->proc_counted)
+    if (description->references == UINT32_MAX) return -LINUX_EOVERFLOW;
+    if (destination->proc_counted) {
+        put_cred(destination->filp.f_cred);
         --proc_files;
+    }
     *destination = (struct task_file){.used = 1, .description = description};
     ++description->references;
     return 0;
@@ -233,6 +246,7 @@ struct task_file *task_file_get(struct task_file *source)
 {
     if (!source || !source->used) return NULL;
     struct task_file *description = task_file_promote(source);
+    if (description && description->references == UINT32_MAX) return NULL;
     if (description) ++description->references;
     return description;
 }
@@ -564,6 +578,13 @@ void task_release_syscall_file(struct task *task)
     task_sysv_msg_cancel(task);
     task_sysv_sem_cancel(task);
     task_fifo_cancel(task);
+    if (task->syscall_file_state_release) {
+        void (*release)(void *) = task->syscall_file_state_release;
+        void *state = task->syscall_file_state;
+        task->syscall_file_state_release = NULL;
+        task->syscall_file_state = NULL;
+        release(state);
+    }
     struct task_file *file = task->syscall_file;
     task->syscall_file = NULL;
     if (file && file->io_owner == task->pid) file->io_owner = 0;
@@ -677,30 +698,52 @@ int task_can_allocate_fd(const struct task *task)
     return task_unused_fd((struct task *)task, 0) >= 0;
 }
 
-/**
- * @brief Reserve the lowest available descriptor and initialize its table-owned slot.
- * @param task Required live table owner under the execution transaction.
- * @param minimum Inclusive descriptor lower bound.
- * @param slot Required writable borrowed-slot output, assigned only on success.
- * @return Descriptor number or negative validation/resource errno without consuming a slot on failure.
- * Task context, serialized against table mutation; storage may grow. Caller constructs the OFD before publication or rolls back with task_discard_file_fd.
- */
-int task_allocate_fd(struct task *task, int minimum, struct task_file **slot)
+/* The new-file path captures the opener exactly once. A dup or transfer
+ * instead moves an already retained reference into a free descriptor slot. */
+static int install_fd(struct task *task, int minimum, struct task_file *retained,
+                      struct task_file **slot)
 {
     int fd = task_unused_fd(task, minimum);
     if (fd < 0) return fd;
     struct task_file *file = fd < 3 ? &sched_task_fds(task)->stdio_files[fd] :
         sched_task_file_at(task, (uint32_t)fd - 3);
     if (!file) return -RELIEFOS_ENOMEM;
-    *file = (struct task_file){.used = 1, .proc_counted = true};
-    ++proc_files;
+    if (retained) {
+        *file = *retained;
+    } else {
+        const struct cred *opener = get_task_cred(task);
+        if (!opener) return -RELIEFOS_ENOMEM;
+        *file = (struct task_file){.used = 1, .proc_counted = true, .filp.f_cred = opener};
+        ++proc_files;
+    }
     if (fd < 3) {
         sched_task_fds(task)->closed_stdio_mask &= ~(1u << fd);
         sched_task_fds(task)->cloexec_stdio_mask &= ~(1u << fd);
     }
-    *slot = file;
+    if (slot) *slot = file;
     return fd;
 }
+
+/** @copydoc task_allocate_fd */
+int task_allocate_fd(struct task *task, int minimum, struct task_file **slot)
+{
+    return install_fd(task, minimum, NULL, slot);
+}
+
+/** @copydoc task_install_fd_reference */
+int task_install_fd_reference(struct task *task, int minimum, struct task_file *source,
+                              uint32_t fd_flags)
+{
+    /* Promotion must precede table growth, which can relocate the source. */
+    struct task_file retained = {0};
+    int ret = task_file_reference(&retained, source);
+    if (ret < 0) return ret;
+    retained.fd_flags = fd_flags;
+    int fd = install_fd(task, minimum, &retained, NULL);
+    if (fd < 0) clear_task_file(&retained);
+    return fd;
+}
+EXPORT_SYMBOL(task_install_fd_reference);
 
 /**
  * @brief Roll back a reserved descriptor and its partially constructed resources.
@@ -813,17 +856,7 @@ int task_duplicate_file_fd(struct task *task, int old_fd, int minimum_fd,
     struct task_file *source = task_file_for_fd(task, old_fd);
     if (!source) return -RELIEFOS_EBADF;
     if (minimum_fd < 0 || (uint64_t)minimum_fd >= sched_task_limits(task)->nofile.rlim_cur) return -RELIEFOS_EINVAL;
-    struct task_file retained = {0};
-    int ret = task_file_reference(&retained, source);
-    if (ret < 0) return ret;
-    struct task_file *target;
-    int fd = task_allocate_fd(task, minimum_fd, &target);
-    if (fd < 0) { clear_task_file(&retained); return fd; }
-    if (target->proc_counted)
-        proc_account_file(-1);
-    *target = retained;
-    target->fd_flags = fd_flags;
-    return fd;
+    return task_install_fd_reference(task, minimum_fd, source, fd_flags);
 }
 
 /**

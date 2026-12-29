@@ -402,7 +402,7 @@ int task_shm_reopen(struct task_file *file,const struct vfs_path *path)
     }
     struct vfs_path retained={0};vfs_path_get(path,&retained);++segment->refs;
     file->node=segment->node;file->inode=inode;file->inode_write_access=writable;
-    file->aux=node->entry_id;file->path_ref=retained;file->offset=0;
+    file->aux=node->entry_id;file->path_ref=retained;file->filp.f_pos=0;
     __builtin_memcpy(file->path,segment->label,sizeof(file->path));
     file->flags=(file->flags&~TASK_FILE_FLAG_DEV_NODE)|TASK_FILE_FLAG_DEV_SHM;return 0;
 }
@@ -436,8 +436,8 @@ int task_shm_read(struct task_file *file, void *buffer, uint32_t length)
     if (length && !buffer) return -RELIEFOS_EFAULT;
     if (!length) return 0;
     uint32_t got = 0;
-    int ret = storage_read_node(&segment->node, file->offset, buffer, length, &got);
-    file->offset += got;
+    int ret = storage_read_node(&segment->node, file->filp.f_pos, buffer, length, &got);
+    file->filp.f_pos += got;
     return got ? (int)got : ret;
 }
 
@@ -451,10 +451,10 @@ static int task_shm_write_check(struct task_file *file,uint32_t length)
     if (!segment || !file_can_write(file)) return -RELIEFOS_EBADF;
     if (!length) return 0;
     uint64_t allowed=length;
-    int limited=task_file_limit_write(sched_current_task(),file->offset,&allowed,true);
+    int limited=task_file_limit_write(sched_current_task(),file->filp.f_pos,&allowed,true);
     if(limited)return limited;
     length=(uint32_t)allowed;
-    return task_shm_write_range(segment, file->offset, length);
+    return task_shm_write_range(segment, file->filp.f_pos, length);
 }
 
 #ifdef CONFIG_SWAP
@@ -478,16 +478,16 @@ int task_shm_write(struct task_file *file, const void *buffer, uint32_t length)
     if(!segment || !file_can_write(file))return -RELIEFOS_EBADF;
     if(length && !buffer)return -RELIEFOS_EFAULT;
     uint64_t allowed=length;
-    int limited=task_file_limit_write(sched_current_task(),file->offset,&allowed,true);
+    int limited=task_file_limit_write(sched_current_task(),file->filp.f_pos,&allowed,true);
     if(limited)return limited;
     length=(uint32_t)allowed;
     int check=task_shm_write_check(file,length);if(check)return check;
     if(!length)return 0;
     uint32_t written = 0;
-    int ret = storage_write_held_node(&segment->node, file->offset, buffer, length, &written);
-    file->offset += written;
+    int ret = storage_write_held_node(&segment->node, file->filp.f_pos, buffer, length, &written);
+    file->filp.f_pos += written;
     if (written) {
-        if (file->offset > segment->node.size) segment->node.size = file->offset;
+        if (file->filp.f_pos_bits > segment->node.size) segment->node.size = file->filp.f_pos;
         file->node.size = segment->node.size;
     }
     return written ? (int)written : ret;

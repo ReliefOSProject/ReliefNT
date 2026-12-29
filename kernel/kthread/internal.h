@@ -2,6 +2,7 @@
 #ifndef RELIEFNT_KTHREAD_INTERNAL_H
 #define RELIEFNT_KTHREAD_INTERNAL_H
 #include <reliefnt/kthread.h>
+#include <reliefnt/completion.h>
 #include <reliefnt/sched.h>
 #include <reliefnt/sched_kernel.h>
 #include <reliefnt/lock.h>
@@ -18,7 +19,8 @@ struct kthread {
     uint64_t rsp,deadline;
     uint32_t cpu;
     int result;
-    bool queued,running,started,admitted,wake_pending,stop,finished,exited,closed;
+    struct completion exited;
+    bool queued,running,started,admitted,wake_pending,stop,finished,closed;
 };
 extern struct kernel_spinlock kthread_lock;
 extern struct kthread *kthread_all,*kthread_ready[SMP_MAX_CPUS],*kthread_tail[SMP_MAX_CPUS];

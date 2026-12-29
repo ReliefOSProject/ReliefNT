@@ -265,11 +265,11 @@ int module_symbols_prepare(const struct module_elf *view,struct module_runtime *
  * @param runtime Runtime exclusively owned by its cleanup path; no registry lock held.
  */
 void module_dependencies_release(struct module_runtime *runtime);
-/** @brief Validate and set parameters in an unpublished writable layout.
+/** @brief Validate and set parameters in a sealed, unpublished layout.
  * @param view Checked ELF matching runtime layout.
  * @param runtime Private loading runtime; owns replacement strings until unload.
  * @param arguments Borrowed terminated kernel parameters, NULL means empty.
- * @return Zero or negative errno; no module callbacks or global lock held.
+ * @return Zero or negative errno; module-local setters may run without the global lock.
  */
 int module_parameters_prepare(const struct module_elf *view,struct module_runtime *runtime,const char *arguments);
 /** @brief Validate the native symbol-version table before resolving imports.

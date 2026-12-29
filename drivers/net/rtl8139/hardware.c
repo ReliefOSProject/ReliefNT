@@ -1,56 +1,52 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "internal.h"
 
-#define PCI_IO 0x0001u
-#define PCI_MASTER 0x0004u
-#define PCI_INTX_DISABLE 0x0400u
-
-/** @brief Close PCI DMA admission and verify the same function accepted it.
- * @param d Device retaining its original PCI command.
- * @return Zero or negative EIO; no wait, allocation or resource release.
- */
+/** @brief Close DMA admission and verify the same controller accepted it. */
 static int disable_master(struct r8139_device *d)
 {
-    const struct reliefos_driver_pci_device *p = &d->pci;
-    uint16_t command = d->api->pci_read16(p->bus, p->slot, p->function, 4);
-    if (command == UINT16_MAX)
-        return -5;
-    d->api->pci_write16(p->bus, p->slot, p->function, 4,
-                        (command & ~PCI_MASTER) | PCI_INTX_DISABLE);
-    command = d->api->pci_read16(p->bus, p->slot, p->function, 4);
-    return (command == UINT16_MAX || (command & PCI_MASTER)) ? -5 : 0;
+    struct pci_dev *pdev = d->pdev;
+    uint16_t command;
+    if (pci_read_config_word(pdev, PCI_COMMAND, &command) || command == UINT16_MAX)
+        return -EIO;
+    command = (command & ~PCI_COMMAND_MASTER) | PCI_COMMAND_INTX_DISABLE;
+    if (pci_write_config_word(pdev, PCI_COMMAND, command) ||
+        pci_read_config_word(pdev, PCI_COMMAND, &command))
+        return -EIO;
+    return command & PCI_COMMAND_MASTER ? -EIO : 0;
 }
 
-/** @brief Request D0 through a validated, bounded PCI capability list.
- * @param d Device with bus mastering closed. @return Zero or negative errno.
- * Initialization task only, with no device lock held; D3 settling may sleep.
+/** @brief Request D0 and reject malformed or cyclic capability chains.
+ * @param d Controller with mastering disabled. @return Zero or a negative errno.
+ * Initialization only. D3 settling may sleep.
  */
 static int enter_d0(struct r8139_device *d)
 {
-    const struct reliefos_driver_pci_device *p = &d->pci;
-    if (!(d->api->pci_read16(p->bus, p->slot, p->function, 6) & 0x10))
-        return 0;
-    unsigned next = d->api->pci_read32(p->bus, p->slot, p->function, 0x34) & 0xff;
+    struct pci_dev *pdev = d->pdev;
+    uint16_t status;
+    uint8_t next;
+    if (pci_read_config_word(pdev, PCI_STATUS, &status)) return -EIO;
+    if (!(status & PCI_STATUS_CAP_LIST)) return 0;
+    if (pci_read_config_byte(pdev, PCI_CAPABILITY_LIST, &next)) return -EIO;
     uint64_t visited = 0;
     while (next) {
-        if (next < 0x40 || next > 0xfc || (next & 3))
-            return -22;
+        if (next < 0x40 || next > 0xfc || (next & 3)) return -EINVAL;
         uint64_t bit = 1ULL << (next / 4);
-        if (visited & bit)
-            return -22;
+        if (visited & bit) return -EINVAL;
         visited |= bit;
-        uint16_t cap = d->api->pci_read16(p->bus, p->slot, p->function, next);
-        if ((cap & 0xff) == 1) {
-            if (next > 0xf8)
-                return -22;
-            uint16_t power = d->api->pci_read16(p->bus, p->slot, p->function, next + 4);
-            if (power & 3) {
-                /* Do not acknowledge the unrelated PME W1C status. */
-                d->api->pci_write16(p->bus, p->slot, p->function, next + 4,
-                                    power & ~(0x8000u | 3u));
+        uint16_t cap;
+        if (pci_read_config_word(pdev, next, &cap)) return -EIO;
+        if ((cap & 0xff) == PCI_CAP_ID_PM) {
+            if (next > 0xf8) return -EINVAL;
+            int offset = next + PCI_PM_CTRL;
+            uint16_t power;
+            if (pci_read_config_word(pdev, offset, &power)) return -EIO;
+            if (power & PCI_PM_CTRL_STATE_MASK) {
+                /* Keep the write-one-to-clear PME status untouched. */
+                power &= ~(PCI_PM_CTRL_PME_STATUS | PCI_PM_CTRL_STATE_MASK);
+                if (pci_write_config_word(pdev, offset, power)) return -EIO;
                 d->api->sleep_ms(10);
-                if (d->api->pci_read16(p->bus, p->slot, p->function, next + 4) & 3)
-                    return -5;
+                if (pci_read_config_word(pdev, offset, &power) || (power & PCI_PM_CTRL_STATE_MASK))
+                    return -EIO;
             }
         }
         next = cap >> 8;
@@ -91,27 +87,27 @@ static int reset(struct r8139_device *d, bool sleepable)
  */
 int r8139_probe(struct r8139_device *d)
 {
-    const struct reliefos_driver_pci_device *p = &d->pci;
-    if ((p->header_type & 0x7f) != 0)
-        return -19;
-    d->original_command = d->api->pci_read16(p->bus, p->slot, p->function, 4);
-    if (d->original_command == UINT16_MAX)
-        return -19;
+    struct pci_dev *pdev = d->pdev;
+    if (pdev->hdr_type != PCI_HEADER_TYPE_NORMAL ||
+        pci_read_config_word(pdev, PCI_COMMAND, &d->original_command) ||
+        d->original_command == UINT16_MAX)
+        return -ENODEV;
     d->command_saved = true;
     int rc = disable_master(d);
-    if (rc)
-        return rc;
-    rc = enter_d0(d);
-    if (rc)
-        return rc;
-    uint32_t bar = d->api->pci_read32(p->bus, p->slot, p->function, 0x10);
-    uint32_t port = bar & ~3u;
-    if (!(bar & 1) || !port || (port & 0xffu) || port > 0xff00u)
-        return -19;
-    d->api->pci_write16(p->bus, p->slot, p->function, 4,
-                        (d->original_command & ~PCI_MASTER) | PCI_IO | PCI_INTX_DISABLE);
-    if (!(d->api->pci_read16(p->bus, p->slot, p->function, 4) & PCI_IO))
-        return -5;
+    if (!rc) rc = enter_d0(d);
+    if (!rc) rc = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
+    if (rc) return rc;
+    uint32_t bar;
+    if (pci_read_config_dword(pdev, PCI_BASE_ADDRESS_0, &bar)) return -EIO;
+    uint32_t port = bar & PCI_BASE_ADDRESS_IO_MASK;
+    if (!(bar & PCI_BASE_ADDRESS_SPACE_IO) || !port || (port & 0xffu) || port > 0xff00u)
+        return -ENODEV;
+    uint16_t command = (d->original_command & ~PCI_COMMAND_MASTER) |
+                       PCI_COMMAND_IO | PCI_COMMAND_INTX_DISABLE;
+    if (pci_write_config_word(pdev, PCI_COMMAND, command) ||
+        pci_read_config_word(pdev, PCI_COMMAND, &command) ||
+        command == UINT16_MAX || !(command & PCI_COMMAND_IO))
+        return -EIO;
     d->io_base = port;
     r8139_write16(d, R8139_IMR, 0);
     r8139_write8(d, R8139_CFG9346, 0xc0);
@@ -128,30 +124,16 @@ int r8139_probe(struct r8139_device *d)
     return (!any || (d->mac[0] & 1)) ? -5 : 0;
 }
 
-/** @brief Allocate a DMA run and reject truncated or unmappable bus addresses.
- * @param d Quiesced device. @param pages Run length in 4 KiB pages.
- * @param physical Receives the owned physical run, including on mapping failure.
- * @param alias Receives the CPU mapping on success.
- * @return Zero, negative ENOMEM or EIO; the caller owns all returned leases.
- */
-static int allocate(struct r8139_device *d, unsigned pages, uint64_t *physical, uint8_t **alias)
-{
-    *physical = d->api->alloc_dma(pages, UINT32_MAX);
-    if (!*physical)
-        return -12;
-    if ((*physical & 4095u) || *physical > UINT32_MAX - (uint64_t)pages * 4096 + 1)
-        return -5;
-    *alias = d->api->phys_to_virt(*physical);
-    return *alias ? 0 : -12;
-}
-
-/** @brief Retain complete DMA32 RX and TX allocations before enabling either engine.
- * @param d Reset controller. @return Zero or negative errno with partial leases retained.
+/** @brief Retain complete RX and TX mappings before enabling either engine.
+ * @param d Reset controller. @return Zero or ENOMEM with partial leases retained.
  */
 int r8139_allocate(struct r8139_device *d)
 {
-    int rc = allocate(d, R8139_RX_PAGES, &d->rx_pa, &d->rx);
-    return rc ? rc : allocate(d, R8139_TX_PAGES, &d->tx_pa, &d->tx);
+    struct device *dev = &d->pdev->dev;
+    d->rx = dma_alloc_coherent(dev, R8139_RX_PAGES * 4096, &d->rx_dma, GFP_KERNEL);
+    if (!d->rx) return -ENOMEM;
+    d->tx = dma_alloc_coherent(dev, R8139_TX_PAGES * 4096, &d->tx_dma, GFP_KERNEL);
+    return d->tx ? 0 : -ENOMEM;
 }
 
 /** @brief Reinitialize classic-mode registers from complete, quiesced DMA leases.
@@ -160,27 +142,28 @@ int r8139_allocate(struct r8139_device *d)
  */
 int r8139_activate(struct r8139_device *d)
 {
-    const struct reliefos_driver_pci_device *p = &d->pci;
+    struct pci_dev *pdev = d->pdev;
     d->rx_next = d->tx_next = 0;
     for (unsigned i = 0; i < R8139_RX_PAGES * 4096; ++i)
         d->rx[i] = 0;
     for (unsigned i = 0; i < R8139_TX_COUNT; ++i) {
         d->tx_pending[i] = false;
-        r8139_write32(d, R8139_TSAD + i * 4, d->tx_pa + i * R8139_TX_BYTES);
+        r8139_write32(d, R8139_TSAD + i * 4, d->tx_dma + i * R8139_TX_BYTES);
     }
-    r8139_write32(d, R8139_RBSTART, d->rx_pa);
+    r8139_write32(d, R8139_RBSTART, d->rx_dma);
     r8139_write32(d, R8139_MAR, UINT32_MAX);
     r8139_write32(d, R8139_MAR + 4, UINT32_MAX);
     r8139_write32(d, R8139_MISSED, 0);
     r8139_write16(d, R8139_IMR, 0);
     r8139_write16(d, R8139_ISR, UINT16_MAX);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    uint16_t command = d->api->pci_read16(p->bus, p->slot, p->function, 4);
-    d->api->pci_write16(p->bus, p->slot, p->function, 4,
-                        command | PCI_IO | PCI_MASTER | PCI_INTX_DISABLE);
-    command = d->api->pci_read16(p->bus, p->slot, p->function, 4);
-    if (command == UINT16_MAX || (command & (PCI_IO | PCI_MASTER)) != (PCI_IO | PCI_MASTER))
-        return -5;
+    uint16_t command;
+    const uint16_t enable = PCI_COMMAND_IO | PCI_COMMAND_MASTER;
+    if (pci_read_config_word(pdev, PCI_COMMAND, &command) || command == UINT16_MAX ||
+        pci_write_config_word(pdev, PCI_COMMAND, command | enable | PCI_COMMAND_INTX_DISABLE) ||
+        pci_read_config_word(pdev, PCI_COMMAND, &command) ||
+        command == UINT16_MAX || (command & enable) != enable)
+        return -EIO;
     /* The receive configuration is writable once RX/TX have been enabled. */
     r8139_write8(d, R8139_COMMAND, R8139_CMD_RX | R8139_CMD_TX);
     r8139_write32(d, R8139_TCR, R8139_TX_CONFIG);
@@ -242,10 +225,10 @@ int r8139_stop(struct r8139_device *d)
  */
 void r8139_free(struct r8139_device *d)
 {
-    if (d->rx_pa)
-        d->api->free_dma(d->rx_pa, R8139_RX_PAGES);
-    if (d->tx_pa)
-        d->api->free_dma(d->tx_pa, R8139_TX_PAGES);
-    d->rx_pa = d->tx_pa = 0;
+    if (d->rx)
+        dma_free_coherent(&d->pdev->dev, R8139_RX_PAGES * 4096, d->rx, d->rx_dma);
+    if (d->tx)
+        dma_free_coherent(&d->pdev->dev, R8139_TX_PAGES * 4096, d->tx, d->tx_dma);
+    d->rx_dma = d->tx_dma = 0;
     d->rx = d->tx = NULL;
 }

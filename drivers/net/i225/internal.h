@@ -3,6 +3,7 @@
 #define RELIEFNT_I225_INTERNAL_H
 
 #include <reliefos/driver.h>
+#include <linux/netdevice.h>
 #include <reliefnt/lock.h>
 
 #define I225_V_DEVICE_ID   0x15f3u
@@ -58,9 +59,6 @@
 #define I225_IRQ_RXDMT0    (1u << 4)
 #define I225_IRQ_RXT0      (1u << 7)
 #define I225_IRQ_MASK      (I225_IRQ_LSC | I225_IRQ_RXDMT0 | I225_IRQ_RXT0)
-#define I225_PCI_IRQ_API_SIZE \
-    (offsetof(struct reliefos_driver_kernel_api, free_pci_irq) + \
-     sizeof(((struct reliefos_driver_kernel_api *)0)->free_pci_irq))
 #define I225_EECD_AUTO_RD  (1u << 9)
 #define I225_SWSM_SMBI     (1u << 0)
 #define I225_SWSM_SWESMBI  (1u << 1)
@@ -132,6 +130,9 @@ _Static_assert(I225_TX_COUNT * sizeof(struct i225_tx_desc) == 4096, "I225 TX rin
 
 struct i225_device {
     struct i225_device *next;
+    struct net_device *netdev;
+    struct pci_dev *pdev;
+    struct napi_struct napi;
     const struct reliefos_driver_kernel_api *api;
     struct reliefos_driver_pci_device pci;
     volatile uint8_t *registers;
@@ -140,7 +141,7 @@ struct i225_device {
     uint32_t ifindex, irq_handle;
     uint32_t swfw_owned; /* Resources acquired here and still requiring release. */
     uint8_t mac[6];
-    uint64_t rx_physical, tx_physical, rx_data_physical, tx_data_physical;
+    dma_addr_t rx_physical, tx_physical, rx_data_physical, tx_data_physical;
     volatile struct i225_rx_desc *rx;
     volatile struct i225_tx_desc *tx;
     uint8_t *rx_data, *tx_data;

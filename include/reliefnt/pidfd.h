@@ -6,7 +6,7 @@
 
 struct task;
 struct task_file;
-struct task_identity;
+struct pid;
 
 /** @brief Install a close-on-exec descriptor for a pinned PID identity.
  * @param caller Descriptor table owner under execution ownership.
@@ -14,7 +14,7 @@ struct task_identity;
  * @param flags Validated Linux PIDFD_NONBLOCK/PIDFD_THREAD flags.
  * @return New descriptor or negative Linux errno. The caller keeps its pin.
  */
-int task_pidfd_install(struct task *caller, struct task_identity *identity,
+int task_pidfd_install(struct task *caller, struct pid *identity,
                        uint32_t flags);
 
 /** @brief Open a close-on-exec descriptor retaining one stable PID object.

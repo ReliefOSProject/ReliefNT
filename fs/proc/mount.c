@@ -45,7 +45,7 @@ static int proc_readdir_instance(void *value,const char *name,uint64_t *cursor,
 static int proc_readlink_instance(void *value,const char *name,char *buffer,uint32_t capacity)
 { return proc_readlink_ns(name,buffer,capacity,((struct proc_mount_policy *)value)->pid_ns); }
 static int proc_identity_instance(void *value,const char *name,void **identity,bool *magic)
-{ return proc_mount_node_identity_ns(name,(struct task_identity **)identity,magic,
+{ return proc_mount_node_identity_ns(name,(struct pid **)identity,magic,
                                     ((struct proc_mount_policy *)value)->pid_ns); }
 static int proc_follow_instance(void *value,const char *name,struct vfs_path *out)
 { return proc_mount_magic_target_ns(name,out,((struct proc_mount_policy *)value)->pid_ns); }
@@ -185,7 +185,7 @@ static int proc_reconfigure(void *instance,uint64_t flags,const char *options)
 
 static int proc_key_identity(const char *name,void **out,bool *magic)
 {
-    struct task_identity *identity=NULL;
+    struct pid *identity=NULL;
     int rc=proc_mount_node_identity(name,&identity,magic);*out=identity;return rc;
 }
 static bool proc_key_alive(void *identity)

@@ -364,9 +364,33 @@ int storage_disk_block_get(uint32_t disk_id,struct block_device_ref *out);
 #define STORAGE_DEV_KIND_FUSE        41u
 #define STORAGE_DEV_KIND_TOUCHPAD    42u
 
+/* Preserve the original two node identities. Further primary and render
+ * nodes use distinct inode/permission keys derived from the Linux minor. */
+#define STORAGE_DEV_KIND_DRM_BASE 0x200u
+static inline uint32_t storage_drm_kind(uint32_t minor)
+{
+    if (minor == 0) return STORAGE_DEV_KIND_DRM_CARD0;
+    if (minor == 128) return STORAGE_DEV_KIND_DRM_RENDERD128;
+    return STORAGE_DEV_KIND_DRM_BASE + minor;
+}
+static inline int storage_drm_minor(uint32_t kind)
+{
+    if (kind == STORAGE_DEV_KIND_DRM_CARD0) return 0;
+    if (kind == STORAGE_DEV_KIND_DRM_RENDERD128) return 128;
+    uint32_t minor = kind - STORAGE_DEV_KIND_DRM_BASE;
+    return (minor > 0 && minor < 64) || (minor > 128 && minor < 192) ? (int)minor : -1;
+}
+
 #define STORAGE_EVDEV_MAJOR 13u
 #define STORAGE_EVDEV_FIRST_MINOR 64u
-#define STORAGE_EVDEV_COUNT 4u
+#define STORAGE_EVDEV_FIXED 4u
+#define STORAGE_EVDEV_COUNT 8u
+#define STORAGE_DEV_KIND_INPUT_BASE 0x100u
+static inline bool storage_evdev_dynamic(uint32_t kind)
+{
+    return kind >= STORAGE_DEV_KIND_INPUT_BASE &&
+           kind - STORAGE_DEV_KIND_INPUT_BASE < STORAGE_EVDEV_COUNT - STORAGE_EVDEV_FIXED;
+}
 
 /**
  * @brief Map a normalized input endpoint to its event node index.
@@ -380,7 +404,9 @@ static inline uint32_t storage_evdev_index(uint32_t kind)
     case STORAGE_DEV_KIND_MOUSE: return 1;
     case STORAGE_DEV_KIND_MOUSE_ABSOLUTE: return 2;
     case STORAGE_DEV_KIND_TOUCHPAD: return 3;
-    default: return STORAGE_EVDEV_COUNT;
+    default:
+        return storage_evdev_dynamic(kind) ?
+            STORAGE_EVDEV_FIXED + kind - STORAGE_DEV_KIND_INPUT_BASE : STORAGE_EVDEV_COUNT;
     }
 }
 

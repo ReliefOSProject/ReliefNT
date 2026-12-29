@@ -124,8 +124,8 @@ static bool sem_permitted(const struct task *task, const struct sysv_sem_array *
     const struct linux_ipc64_perm *p = &a->stat.sem_perm;
     uint32_t mode = p->mode, requested = (flags | (flags >> 3) | (flags >> 6)) & 7;
     bool group = task->fsgid == p->gid || task->fsgid == p->cgid;
-    if (task->groups) for (uint32_t i = 0; i < task->groups->count; ++i)
-        if (task->groups->ids[i] == p->gid || task->groups->ids[i] == p->cgid) group = true;
+    if (task->groups) for (int i = 0; i < task->groups->ngroups; ++i)
+        if (task->groups->gid[i].val == p->gid || task->groups->gid[i].val == p->cgid) group = true;
     if (task->euid == p->uid || task->euid == p->cuid) mode >>= 6;
     else if (group) mode >>= 3;
     return !(requested & ~mode) ||

@@ -1,5 +1,8 @@
 #include "hda.h"
+#include <sound/pcm_params.h>
+#include <reliefnt/sound_card.h>
 #include <linux/errno.h>
+#include <linux/pci.h>
 #include <stddef.h>
 
 #define HDA_MODULE_CONTROLLERS 16u
@@ -13,6 +16,7 @@ struct hda_endpoint {
     uint8_t is_capture;
 };
 struct hda_module_card {
+    struct snd_card *sound;
     struct hda_module_card *next;
     struct hda_module_controller *owner;
     uint64_t phys;
@@ -29,6 +33,7 @@ struct hda_module_card {
 struct hda_module_controller {
     struct hda_module_controller *next;
     struct hda_module_card *cards;
+    struct pci_dev *pdev;
     uint64_t phys;
     uint32_t pages;
     struct hda_controller hw;
@@ -37,6 +42,14 @@ struct hda_module_controller {
 static const struct reliefos_driver_kernel_api *kernel_api;
 static struct hda_module_controller *controllers;
 static uint32_t published_cards;
+static bool pci_registered;
+static int probe_error, remove_error;
+
+static const struct pci_device_id hda_ids[] = {
+    { PCI_DEVICE_CLASS(0x040300, 0xffff00) },
+    { }
+};
+MODULE_DEVICE_TABLE(pci, hda_ids);
 
 /** @brief Expose the active HDA module's borrowed kernel-service table to sibling objects.
  * @return API passed to module init, or NULL after safe module teardown.
@@ -53,12 +66,12 @@ const struct reliefos_driver_kernel_api *hda_module_kernel_api(void)
  * @param error Negative errno.
  * @return None. Task-only diagnostic without physical or virtual addresses.
  */
-static void hda_module_error(const char *stage,const struct reliefos_driver_pci_device *dev,
+static void hda_module_error(const char *stage,struct pci_dev *dev,
                              uint8_t cad,int error)
 {
     kernel_api->console_log(CONSOLE_LOG_ERROR,
         "[hda] %s bdf=%02x:%02x.%x cad=%x errno=%d\n", stage,
-        (unsigned)dev->bus, (unsigned)dev->slot, (unsigned)dev->function,
+        (unsigned)dev->bus->number, PCI_SLOT(dev->devfn), PCI_FUNC(dev->devfn),
         (unsigned)cad, error);
 }
 
@@ -488,11 +501,11 @@ static int hda_card_prepare_format_locked(void *opaque,struct audio_hw_stream *s
         ret=ep->is_capture?hda_apply_route(&card->codec,&ep->capture,true):
                            hda_apply_route_group(&card->codec,group,true);
         if(ep->is_capture)group->active=ep->capture.active;
-        if(ret){hda_module_error("route apply failed",&card->owner->hw.dev,card->codec.cad,ret);return ret;}
+        if(ret){hda_module_error("route apply failed",card->owner->pdev,card->codec.cad,ret);return ret;}
     }
     ep->lease->group=group;
     ret=hda_pcm_prepare_format(&card->owner->hw,stream,params,dma);
-    if(ret){hda_module_error("SD prepare failed",&card->owner->hw.dev,card->codec.cad,ret);return ret;}
+    if(ret){hda_module_error("SD prepare failed",card->owner->pdev,card->codec.cad,ret);return ret;}
     /* Converter format binding may recreate the codec's output voice. Restore
      * the user's gain/mute after that operation, while RUN is still clear. */
     if(nid){
@@ -694,6 +707,119 @@ static uint32_t hda_card_task_service(void *opaque,uint32_t budget)
     hda_card_leave(card);return work;
 }
 
+/* The codec endpoint owns the SD and tag. The PCM runtime keeps its lease
+ * across HW_FREE, and close only consumes it after converter unbind succeeds. */
+static int hda_snd_open(struct snd_pcm_substream *ss)
+{
+    struct audio_hw_stream lease = {0};
+    int ret = hda_card_open(snd_pcm_substream_chip(ss), ss->pcm->device, ss->stream, &lease);
+    if (ret) return ret;
+    struct hda_stream *sd = lease.driver;
+    ss->runtime->private_data = sd;
+    sd->substream = ss;
+    return 0;
+}
+
+static struct audio_hw_stream hda_snd_lease(struct snd_pcm_substream *ss)
+{
+    struct hda_stream *sd = ss->runtime->private_data;
+    if (!sd || sd->substream != ss) return (struct audio_hw_stream){0};
+    return (struct audio_hw_stream){.id = sd->id, .driver = sd};
+}
+
+static int hda_snd_close(struct snd_pcm_substream *ss)
+{
+    struct audio_hw_stream lease = hda_snd_lease(ss);
+    if (!lease.driver) return -ENODEV;
+    hda_card_close(snd_pcm_substream_chip(ss), &lease);
+    if (lease.driver) return -EBUSY;
+    ss->runtime->private_data = NULL;
+    return 0;
+}
+
+static int hda_snd_trigger(struct snd_pcm_substream *ss, int command)
+{
+    enum audio_trigger trigger;
+    switch (command) {
+    case SNDRV_PCM_TRIGGER_START: trigger = AUDIO_START; break;
+    case SNDRV_PCM_TRIGGER_STOP: trigger = AUDIO_STOP; break;
+    case SNDRV_PCM_TRIGGER_PAUSE_PUSH: trigger = AUDIO_PAUSE; break;
+    case SNDRV_PCM_TRIGGER_PAUSE_RELEASE: trigger = AUDIO_UNPAUSE; break;
+    default: return -EINVAL;
+    }
+    struct audio_hw_stream lease = hda_snd_lease(ss);
+    return hda_card_trigger(snd_pcm_substream_chip(ss), &lease, trigger);
+}
+
+static int hda_snd_hw_params(struct snd_pcm_substream *ss, struct snd_pcm_hw_params *params)
+{
+    struct hda_stream *sd = ss->runtime->private_data;
+    if (!sd || !ss->runtime->dma_area || !ss->runtime->dma_addr) return -EINVAL;
+    if (params_format(params) != SNDRV_PCM_FORMAT_S16_LE &&
+        params_format(params) != SNDRV_PCM_FORMAT_S32_LE) return -EINVAL;
+    if (params_periods(params) < 2 || params_periods(params) > HDA_BDL_MAX ||
+        !params_period_bytes(params) || (params_period_bytes(params) & 127) ||
+        params_buffer_bytes(params) != ss->runtime->dma_bytes ||
+        (ss->runtime->dma_addr & 127)) return -EINVAL;
+    uint64_t last = ss->runtime->dma_addr + ss->runtime->dma_bytes - 1;
+    if (last < ss->runtime->dma_addr || (!(sd->controller->gcap & 1) && last > UINT32_MAX))
+        return -ERANGE;
+    if (sd->state == HDA_STREAM_PREPARED) return hda_snd_trigger(ss, SNDRV_PCM_TRIGGER_STOP);
+    return 0;
+}
+
+static int hda_snd_hw_free(struct snd_pcm_substream *ss)
+{
+    struct hda_stream *sd = ss->runtime->private_data;
+    if (!sd) return -ENODEV;
+    if (sd->state != HDA_STREAM_OPEN && sd->state != HDA_STREAM_STOPPED) return -EBUSY;
+    sd->pcm_dma = (struct audio_dma){0};
+    return 0;
+}
+
+static int hda_snd_prepare(struct snd_pcm_substream *ss)
+{
+    struct snd_pcm_runtime *r = ss->runtime;
+    struct audio_hw_stream lease = hda_snd_lease(ss);
+    struct audio_params_ext params = {
+        .pcm = {.rate = r->rate, .channels = r->channels, .sample_bits = r->sample_bits,
+                .frame_bytes = r->frame_bits / 8, .period_frames = r->period_size,
+                .buffer_frames = r->buffer_size},
+        .format = r->format == SNDRV_PCM_FORMAT_S16_LE ? AUDIO_FORMAT_S16_LE : AUDIO_FORMAT_S32_LE,
+        .significant_bits = r->sample_bits,
+    };
+    switch (r->subformat) {
+    case SNDRV_PCM_SUBFORMAT_STD: params.subformat = AUDIO_SUBFORMAT_STD; break;
+    case SNDRV_PCM_SUBFORMAT_MSBITS_MAX: params.subformat = AUDIO_SUBFORMAT_MSBITS_MAX; break;
+    case SNDRV_PCM_SUBFORMAT_MSBITS_20:
+        params.subformat = AUDIO_SUBFORMAT_MSBITS_20;
+        params.significant_bits = 20;
+        break;
+    case SNDRV_PCM_SUBFORMAT_MSBITS_24:
+        params.subformat = AUDIO_SUBFORMAT_MSBITS_24;
+        params.significant_bits = 24;
+        break;
+    default: return -EINVAL;
+    }
+    struct audio_dma dma = {.kernel = r->dma_area, .bus = r->dma_addr, .bytes = r->dma_bytes};
+    return hda_card_prepare_format(snd_pcm_substream_chip(ss), &lease, &params, &dma);
+}
+
+static snd_pcm_uframes_t hda_snd_pointer(struct snd_pcm_substream *ss)
+{
+    struct audio_hw_stream lease = hda_snd_lease(ss);
+    uint64_t frames;
+    if (!ss->runtime->buffer_size || hda_card_pointer(snd_pcm_substream_chip(ss), &lease, &frames))
+        return SNDRV_PCM_POS_XRUN;
+    return frames % ss->runtime->buffer_size;
+}
+
+static const struct snd_pcm_ops hda_pcm_ops = {
+    .open = hda_snd_open, .close = hda_snd_close, .hw_params = hda_snd_hw_params,
+    .hw_free = hda_snd_hw_free, .prepare = hda_snd_prepare,
+    .trigger = hda_snd_trigger, .pointer = hda_snd_pointer,
+};
+
 static const struct audio_card_ops hda_card_ops={.version=AUDIO_CARD_OPS_VERSION,
     .size=sizeof(struct audio_card_ops),.pcm_caps=hda_card_caps,.open=hda_card_open,
     .prepare=hda_card_prepare,.trigger=hda_card_trigger,.pointer=hda_card_pointer,
@@ -823,17 +949,48 @@ static void hda_card_init_controls(struct hda_module_card *card)
  */
 static void hda_card_identity(struct hda_module_card *card,struct audio_card_identity *identity)
 {
-    struct reliefos_driver_pci_device *d=&card->owner->hw.dev;
-    *identity=(struct audio_card_identity){.bus=d->bus,.slot=d->slot,.function=d->function,
-        .codec=card->codec.cad,.vendor=d->vendor_id,.device=d->device_id,
+    struct pci_dev *d = card->owner->pdev;
+    *identity=(struct audio_card_identity){
+        .bus=d->bus->number,.slot=PCI_SLOT(d->devfn),.function=PCI_FUNC(d->devfn),
+        .codec=card->codec.cad,.vendor=d->vendor,.device=d->device,
         .codec_id=card->codec.vendor_id,.subsystem_id=card->codec.subsystem_id};
     const char *hex="0123456789abcdef",*prefix="HDA";
     for(unsigned n=0;n<3;n++)identity->id[n]=prefix[n];
-    identity->id[3]=hex[d->bus>>4];identity->id[4]=hex[d->bus&15u];
-    identity->id[5]=hex[d->slot>>4];identity->id[6]=hex[d->slot&15u];
-    identity->id[7]=hex[d->function];identity->id[8]=hex[card->codec.cad];
+    identity->id[3]=hex[identity->bus>>4];identity->id[4]=hex[identity->bus&15u];
+    identity->id[5]=hex[identity->slot>>4];identity->id[6]=hex[identity->slot&15u];
+    identity->id[7]=hex[identity->function];identity->id[8]=hex[card->codec.cad];
     const char name[]="Intel HDA analog codec";
     for(unsigned n=0;n<sizeof name;n++)identity->name[n]=name[n];
+}
+
+/** @brief Register separate PCM directions for each usable codec endpoint. */
+static int hda_register_card(struct hda_module_card *card)
+{
+    struct audio_card_identity id;
+    hda_card_identity(card, &id);
+    int ret = snd_card_new(&card->owner->pdev->dev, -1, id.id, THIS_MODULE, 0, &card->sound);
+    if (ret) return ret;
+    struct snd_card *sound = card->sound;
+    sound->private_data = card;
+    __builtin_memcpy(sound->driver, "HDA-Intel", sizeof("HDA-Intel"));
+    __builtin_memcpy(sound->shortname, id.name, sizeof(sound->shortname) - 1);
+    __builtin_memcpy(sound->longname, id.name, sizeof(sound->longname));
+    for (unsigned int i = 0; i < card->playback_count || i < card->capture_count; ++i) {
+        struct snd_pcm *pcm;
+        int playback = i < card->playback_count, capture = i < card->capture_count;
+        ret = snd_pcm_new(sound, "HDA Analog", i, playback, capture, &pcm);
+        if (ret) return ret;
+        pcm->private_data = card;
+        pcm->nonatomic = true;
+        if (playback) snd_pcm_set_ops(pcm, SNDRV_PCM_STREAM_PLAYBACK, &hda_pcm_ops);
+        if (capture) snd_pcm_set_ops(pcm, SNDRV_PCM_STREAM_CAPTURE, &hda_pcm_ops);
+    }
+    struct audio_card_ops ops = hda_card_ops;
+    if (!card->controls_ready || !card->controls.headphone_pin) ops.task_service = NULL;
+    ret = audio_card_bind_provider(sound, kernel_api, &id, &ops);
+    if (!ret) ret = snd_card_register(sound);
+    if (!ret) card->id = audio_card_token(sound);
+    return ret;
 }
 
 /** @brief Restore and destroy one codec after all its PCM leases are stopped.
@@ -842,10 +999,13 @@ static void hda_card_identity(struct hda_module_card *card,struct audio_card_ide
  */
 static int hda_card_destroy(struct hda_module_card *card)
 {
-    if(card->id){
-        int ret=kernel_api->audio_unregister_card(card->id,1);
-        if(ret && ret!=-ENODEV)return ret;
-        card->id=0;
+    if (card->sound) {
+        int ret = audio_card_stop(card->sound);
+        if (ret) return ret;
+        if (card->id) --published_cards;
+        card->id = 0;
+        snd_card_free(card->sound);
+        card->sound = NULL;
     }
     for(unsigned dir=0;dir<2;dir++){
         struct hda_endpoint *eps=dir?card->capture:card->playback;
@@ -874,91 +1034,173 @@ static int hda_card_destroy(struct hda_module_card *card)
     return card->codec.probed?hda_codec_destroy(&card->codec):0;
 }
 
-/** @brief Stop all cards/controllers and retain every unsafe controller for retry.
- * @return None. Task fini; report failure before manager may reclaim DMA/MMIO/code.
- * No controller is removed from the list until its complete cleanup succeeds.
+/** @brief Drop a single PCI function only once all codec and DMA leases are safe.
+ * @return Zero after unlinking the owner, or a retryable teardown error.
  */
-static void hda_module_fini(void)
+static int hda_release_owner(struct hda_module_controller *owner)
 {
-    if(!kernel_api)return;
-    int first_error=0;
-    struct hda_module_controller **link=&controllers;
-    while(*link){
-        struct hda_module_controller *owner=*link;int ret=0;
-        while(owner->cards){
-            struct hda_module_card *card=owner->cards;
-            ret=hda_card_destroy(card);if(ret)break;
-            owner->cards=card->next;
-            kernel_api->free_pages(card->phys,card->pages);
-        }
-        if(!ret && owner->hw.streams)ret=hda_stream_controller_destroy(&owner->hw);
-        if(!ret && owner->hw.api)ret=hda_controller_destroy(&owner->hw);
-        if(ret){if(!first_error)first_error=ret;link=&owner->next;continue;}
-        *link=owner->next;kernel_api->free_pages(owner->phys,owner->pages);
+    struct hda_module_controller **link = &controllers;
+    while (*link && *link != owner)
+        link = &(*link)->next;
+    if (!*link)
+        return -ENODEV;
+    while (owner->cards) {
+        struct hda_module_card *card = owner->cards;
+        int ret = hda_card_destroy(card);
+        if (ret)
+            return ret;
+        owner->cards = card->next;
+        kernel_api->free_pages(card->phys, card->pages);
     }
-    if(first_error){kernel_api->console_log(CONSOLE_LOG_WARN, "[hda] unsafe teardown retained for retry\n");
-        kernel_api->report_teardown_failure(first_error);return;}
-    published_cards=0;kernel_api=NULL;
+    int ret = 0;
+    if (owner->hw.streams)
+        ret = hda_stream_controller_destroy(&owner->hw);
+    if (!ret && owner->hw.api)
+        ret = hda_controller_destroy(&owner->hw);
+    if (ret)
+        return ret;
+    *link = owner->next;
+    pci_dev_put(owner->pdev);
+    kernel_api->free_pages(owner->phys, owner->pages);
+    return 0;
 }
 
-/** @brief Enumerate every HDA BDF and publish usable per-codec cards.
- * @param api Borrowed size/version-checked manager contract, live until safe fini.
- * @return 0 with at least one usable card, or errno. Task init; manager owns rollback.
+/** @brief Discover usable codecs on one matched HDA controller. */
+static int hda_discover(struct hda_module_controller *owner)
+{
+    const struct reliefos_driver_kernel_api *api = kernel_api;
+    struct pci_dev *pdev = owner->pdev;
+    uint64_t phys;
+    uint32_t pages;
+    int ret=hda_controller_init(&owner->hw,api,pdev);
+    if(ret){hda_module_error("controller init failed",pdev,0,ret);return ret;}
+    unsigned slots=((owner->hw.gcap>>8)&15u)+((owner->hw.gcap>>12)&15u)+((owner->hw.gcap>>3)&31u);
+    if(!slots || slots>HDA_STREAM_MAX)return -EOPNOTSUPP;
+    ret=hda_stream_controller_init(&owner->hw,owner->streams,slots);
+    if(ret){hda_module_error("stream init failed",pdev,0,ret);return ret;}
+    for(unsigned cad=0;cad<=HDA_CODEC_MAX_CAD;cad++){
+        if(!(owner->hw.codec_mask&(1u<<cad)))continue;
+        struct hda_module_card *card=hda_module_alloc(sizeof *card,&phys,&pages);
+        if(!card)return -ENOMEM;
+        card->owner=owner;card->phys=phys;card->pages=pages;
+        card->next=owner->cards;owner->cards=card;
+        ret=hda_codec_probe(&owner->hw,(uint8_t)cad,&card->codec);
+        if(ret){hda_module_error("codec probe failed",pdev,(uint8_t)cad,ret);if(ret==-ENOMEM)return ret;continue;}
+        hda_codec_dump(&card->codec);
+        ret=hda_card_routes(card);
+        if(ret){hda_module_error("routes unavailable",pdev,(uint8_t)cad,ret);if(ret==-ENOMEM)return ret;continue;}
+        struct audio_caps caps;
+        if(hda_card_caps(card,0,AUDIO_PLAYBACK,&caps) &&
+            hda_card_caps(card,0,AUDIO_CAPTURE,&caps))continue;
+        if(published_cards>=HDA_MODULE_CARDS)return -ENOSPC;
+        hda_card_init_controls(card);
+        ret=hda_register_card(card);if(ret)return ret;
+        ++published_cards;
+        card->controls.card_id=card->id;
+        if(!owner->hw.card_id)hda_controller_set_card_id(&owner->hw,card->id);
+        ret=api->audio_set_service(card->id,hda_card_service,card);if(ret)return ret;
+        api->console_log(CONSOLE_LOG_INFO, "[hda] registered usable codec card\n");
+    }
+    return 0;
+}
+
+/** @brief Bind one BDF and keep its reference through any failed hardware STOP. */
+static int hda_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+{
+    (void)id;
+    if (probe_error)
+        return probe_error;
+    unsigned int count = 0;
+    for (struct hda_module_controller *p = controllers; p; p = p->next)
+        if (++count >= HDA_MODULE_CONTROLLERS)
+            return probe_error = -ENOSPC;
+    uint64_t phys;
+    uint32_t pages;
+    struct hda_module_controller *owner = hda_module_alloc(sizeof(*owner), &phys, &pages);
+    if (!owner)
+        return probe_error = -ENOMEM;
+    owner->phys = phys;
+    owner->pages = pages;
+    owner->pdev = pci_dev_get(pdev);
+    owner->next = controllers;
+    controllers = owner;
+    unsigned int before = published_cards;
+    int ret = owner->pdev ? hda_discover(owner) : -ENODEV;
+    if (ret || published_cards == before) {
+        int cleanup = hda_release_owner(owner);
+        if (ret || cleanup)
+            probe_error = cleanup ? cleanup : ret;
+        return probe_error ? probe_error : -ENODEV;
+    }
+    pci_set_drvdata(pdev, owner);
+    return 0;
+}
+
+static void hda_remove(struct pci_dev *pdev)
+{
+    struct hda_module_controller *owner = pci_get_drvdata(pdev);
+    pci_set_drvdata(pdev, NULL);
+    int ret = owner ? hda_release_owner(owner) : 0;
+    if (ret && !remove_error)
+        remove_error = ret;
+}
+
+static struct pci_driver hda_pci_driver = {
+    .name = "snd_hda_intel", .id_table = hda_ids, .probe = hda_probe, .remove = hda_remove,
+};
+
+/** @brief Unbind controllers, retaining unsafe owners until the next fini retry. */
+static void hda_module_fini(void)
+{
+    if (!kernel_api)
+        return;
+    remove_error = 0;
+    if (pci_registered) {
+        pci_unregister_driver(&hda_pci_driver);
+        pci_registered = false;
+    }
+    if (!remove_error) {
+        struct hda_module_controller *next;
+        for (struct hda_module_controller *owner = controllers; owner; owner = next) {
+            next = owner->next;
+            int ret = hda_release_owner(owner);
+            if (ret && !remove_error)
+                remove_error = ret;
+        }
+    }
+    if (remove_error) {
+        kernel_api->console_log(CONSOLE_LOG_WARN, "[hda] unsafe teardown retained for retry\n");
+        kernel_api->report_teardown_failure(remove_error);
+        return;
+    }
+    published_cards = 0;
+    kernel_api = NULL;
+}
+
+/** @brief Register the PCI class driver under the audio manager's service lease.
+ * @return Zero with at least one usable card. The manager owns init rollback.
  */
 static int hda_module_init(const struct reliefos_driver_kernel_api *api)
 {
-    if(!api || api->abi_version!=RELIEFOS_DRIVER_ABI_VERSION ||
-        api->struct_size<RELIEFOS_DRIVER_PHYS_MAP_API_SIZE || !api->phys_to_virt ||
-        !api->report_teardown_failure ||
-        !api->audio_request_disconnect ||
-        !api->pci_enumerate || !api->alloc_pages || !api->free_pages ||
-        !api->audio_register_card || !api->audio_unregister_card || !api->audio_period_elapsed ||
-        !api->audio_control_changed || !api->audio_set_service || !api->console_log)return -EINVAL;
-    if(controllers)return -EBUSY;
-    kernel_api=api;published_cards=0;unsigned controller_count=0;
-    for(uint32_t index=0;index<65536u;index++){
-        struct reliefos_driver_pci_device dev;int ret=api->pci_enumerate(index,&dev);
-        if(ret==-ENODEV)break;if(ret)return ret;
-        if(dev.class_code!=4u || dev.subclass!=3u)continue;
-        if(controller_count++>=HDA_MODULE_CONTROLLERS)return -ENOSPC;
-        uint64_t phys;uint32_t pages;
-        struct hda_module_controller *owner=hda_module_alloc(sizeof *owner,&phys,&pages);
-        if(!owner)return -ENOMEM;
-        owner->phys=phys;owner->pages=pages;owner->next=controllers;controllers=owner;
-        ret=hda_controller_init(&owner->hw,api,&dev);
-        if(ret){hda_module_error("controller init failed",&dev,0,ret);return ret;}
-        unsigned slots=((owner->hw.gcap>>8)&15u)+((owner->hw.gcap>>12)&15u)+((owner->hw.gcap>>3)&31u);
-        if(!slots || slots>HDA_STREAM_MAX)return -EOPNOTSUPP;
-        ret=hda_stream_controller_init(&owner->hw,owner->streams,slots);
-        if(ret){hda_module_error("stream init failed",&dev,0,ret);return ret;}
-        for(unsigned cad=0;cad<=HDA_CODEC_MAX_CAD;cad++){
-            if(!(owner->hw.codec_mask&(1u<<cad)))continue;
-            struct hda_module_card *card=hda_module_alloc(sizeof *card,&phys,&pages);
-            if(!card)return -ENOMEM;
-            card->owner=owner;card->phys=phys;card->pages=pages;
-            card->next=owner->cards;owner->cards=card;
-            ret=hda_codec_probe(&owner->hw,(uint8_t)cad,&card->codec);
-            if(ret){hda_module_error("codec probe failed",&dev,(uint8_t)cad,ret);if(ret==-ENOMEM)return ret;continue;}
-            hda_codec_dump(&card->codec);
-            ret=hda_card_routes(card);
-            if(ret){hda_module_error("routes unavailable",&dev,(uint8_t)cad,ret);if(ret==-ENOMEM)return ret;continue;}
-            struct audio_caps caps;
-            if(hda_card_caps(card,0,AUDIO_PLAYBACK,&caps) &&
-                hda_card_caps(card,0,AUDIO_CAPTURE,&caps))continue;
-            if(published_cards>=HDA_MODULE_CARDS)return -ENOSPC;
-            hda_card_init_controls(card);
-            struct audio_card_identity identity;hda_card_identity(card,&identity);
-            struct audio_card_ops ops=hda_card_ops;
-            if(!card->controls_ready || !card->controls.headphone_pin)ops.task_service=NULL;
-            ret=api->audio_register_card(&identity,&ops,card,&card->id);if(ret)return ret;
-            card->controls.card_id=card->id;
-            if(!owner->hw.card_id)hda_controller_set_card_id(&owner->hw,card->id);
-            ret=api->audio_set_service(card->id,hda_card_service,card);if(ret)return ret;
-            published_cards++;
-            api->console_log(CONSOLE_LOG_INFO, "[hda] registered usable codec card\n");
-        }
-    }
-    return published_cards?0:-ENODEV;
+    if (!api || api->abi_version != RELIEFOS_DRIVER_ABI_VERSION ||
+        api->struct_size < RELIEFOS_DRIVER_PHYS_MAP_API_SIZE || !api->phys_to_virt ||
+        !api->report_teardown_failure || !api->audio_request_disconnect ||
+        !api->alloc_pages || !api->free_pages || !api->audio_register_card ||
+        !api->audio_unregister_card || !api->audio_period_elapsed ||
+        !api->audio_control_changed || !api->audio_set_service || !api->console_log)
+        return -EINVAL;
+    if (controllers || pci_registered)
+        return -EBUSY;
+    kernel_api = api;
+    published_cards = 0;
+    probe_error = 0;
+    int ret = pci_register_driver(&hda_pci_driver);
+    if (ret)
+        return ret;
+    pci_registered = true;
+    if (probe_error)
+        return probe_error;
+    return published_cards ? 0 : -ENODEV;
 }
 
 const struct reliefos_driver_module hda_driver_module={

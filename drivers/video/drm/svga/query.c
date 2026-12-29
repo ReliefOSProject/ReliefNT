@@ -126,7 +126,7 @@ static int queue_barrier(bool nowait)
     return ret;
 }
 
-int svga_query_poll(const struct drm_bo *bo, bool nowait)
+int svga_query_poll(const struct drm_gem_object *bo, bool nowait)
 {
     if (!query.context || bo != svga_buffer_bo(query.buffer) || query.state == QUERY_COMPLETE)
         return 1;
@@ -145,7 +145,7 @@ int svga_query_poll(const struct drm_bo *bo, bool nowait)
     return ret;
 }
 
-int svga_query_wait(const struct drm_bo *bo)
+int svga_query_wait(const struct drm_gem_object *bo)
 {
     if (!query.context || bo != svga_buffer_bo(query.buffer))
         return 0;

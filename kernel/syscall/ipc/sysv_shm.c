@@ -80,8 +80,8 @@ static long sysv_shm_now(void)
 static bool sysv_shm_group(const struct task *task, uint32_t gid)
 {
     if (task->fsgid == gid) return true;
-    if (task->groups) for (uint32_t i = 0; i < task->groups->count; ++i)
-        if (task->groups->ids[i] == gid) return true;
+    if (task->groups) for (int i = 0; i < task->groups->ngroups; ++i)
+        if (task->groups->gid[i].val == gid) return true;
     return false;
 }
 /** @brief Apply owner/group/other DAC and CAP_IPC_OWNER.

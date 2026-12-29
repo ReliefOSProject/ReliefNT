@@ -22,7 +22,7 @@ struct svga_view_definition {
 };
 
 struct svga_cotable {
-    struct drm_bo *bo;
+    struct drm_gem_object *bo;
     struct svga_region *region;
 };
 
@@ -87,13 +87,13 @@ static struct svga_cotable_readback cotable_readback(const struct svga_context *
 static void cotable_release(struct svga_cotable *table)
 {
     svga_region_release(table->region);
-    drm_bo_put(table->bo);
+    drm_gem_object_put(table->bo);
     *table = (struct svga_cotable){0};
 }
 
 static int cotable_alloc(uint32_t bytes, struct svga_cotable *table)
 {
-    int ret = drm_bo_alloc(bytes, &table->bo);
+    int ret = drm_bo_alloc(svga_drm_device(), bytes, &table->bo);
     if (!ret)
         ret = svga_region_bind(SVGA_REGION_MOB, table->bo, &table->region);
     if (ret)
@@ -139,7 +139,7 @@ int svga_context_publish(struct svga_context *context)
         ret = svga_submit(define, sizeof(define));
     } else {
         bool dx = context->type == SVGA_CONTEXT_DX;
-        ret = drm_bo_alloc(dx ? sizeof(SVGADXContextMobFormat) : sizeof(SVGAGBContextData),
+        ret = drm_bo_alloc(svga_drm_device(), dx ? sizeof(SVGADXContextMobFormat) : sizeof(SVGAGBContextData),
                            &context->state_bo);
         if (ret)
             return ret;
@@ -179,7 +179,7 @@ static int restore_context(struct svga_context *context)
     unsigned count = 0;
     if (dx && context->dx) {
         for (unsigned i = 0; i < SVGA_COTABLE_MAX; ++i) {
-            struct drm_bo *bo = context->dx->tables[i].bo;
+            struct drm_gem_object *bo = context->dx->tables[i].bo;
             if (!bo)
                 continue;
             ret = svga_region_bind(SVGA_REGION_MOB, bo, &tables[i]);
@@ -843,7 +843,7 @@ void svga_context_release_backing(struct svga_context *context)
 {
     context_lru_remove(context);
     svga_region_release(context->state);
-    drm_bo_put(context->state_bo);
+    drm_gem_object_put(context->state_bo);
     struct svga_dx_state *state = context->dx;
     if (!state)
         return;

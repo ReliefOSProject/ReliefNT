@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <linux/types.h>
 #include <reliefos/driver.h>
 #include <reliefos/driver_audio.h>
 
@@ -235,6 +236,7 @@ struct hda_route_group {
  */
 struct hda_stream {
     struct hda_controller *controller;
+    struct snd_pcm_substream *substream;
     struct hda_route_group *group;
     struct audio_dma bdl_dma;
     struct audio_dma position_dma;
@@ -318,7 +320,7 @@ struct hda_verb_flight {
  */
 struct hda_controller {
     const struct reliefos_driver_kernel_api *api;
-    struct reliefos_driver_pci_device dev;
+    struct pci_dev *pdev;
     void *mmio;
     uint64_t bar_base;
     uint64_t bar_bytes;
@@ -335,13 +337,11 @@ struct hda_controller {
     uint16_t gcap;
     uint16_t codec_mask;
     uint32_t card_id;
-    uint32_t irq_handle;
-    uint64_t corb_phys;
-    uint64_t rirb_phys;
+    unsigned int irq;
+    dma_addr_t corb_phys;
+    dma_addr_t rirb_phys;
     volatile uint32_t *corb;
     volatile uint64_t *rirb;
-    uint32_t corb_pages;
-    uint32_t rirb_pages;
     uint16_t corb_entries;
     uint16_t rirb_entries;
     uint16_t corb_write_pointer;
@@ -366,7 +366,7 @@ struct hda_controller {
     uint32_t stream_generation;
     uint16_t stream_tag_mask;
     uint16_t stream_irq_mask;
-    uint64_t position_phys;
+    dma_addr_t position_phys;
     volatile uint8_t *position_buffer;
     uint32_t position_pages;
     uint32_t owns_stream_dma;
@@ -466,7 +466,7 @@ uint32_t hda_encode_verb(uint8_t cad, uint8_t nid, uint16_t verb,
  */
 int hda_controller_init(struct hda_controller *c,
                         const struct reliefos_driver_kernel_api *api,
-                        const struct reliefos_driver_pci_device *dev);
+                        struct pci_dev *dev);
 
 /** @brief Stop controller DMA and release all owned IRQ, ring, and MMIO resources.
  * @param c Controller with resource ownership, including a partially initialized

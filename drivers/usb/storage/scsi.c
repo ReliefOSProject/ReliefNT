@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "internal.h"
+#include <reliefnt/storage_request.h>
 #include <linux/errno.h>
 #include <reliefnt/console.h>
 
@@ -172,22 +173,9 @@ static int scsi_transfer(struct usb_storage_lun *lun, uint64_t first,
     scsi_end(lun); return rc;
 }
 
-/** @brief Read a complete bounded extent through the serialized USB engine. */
-static int scsi_block_read(void *context, uint64_t first, uint32_t count, void *buffer)
-{
-    return scsi_transfer(context,first,count,buffer,false);
-}
-
-/** @brief Write a complete bounded extent without replaying a partial transfer. */
-static int scsi_block_write(void *context, uint64_t first, uint32_t count, const void *buffer)
-{
-    return scsi_transfer(context,first,count,(void *)buffer,true);
-}
-
 /** @brief Synchronize the target cache, preserving unsupported/error results. */
-static int scsi_block_flush(void *context)
+static int scsi_block_flush(struct usb_storage_lun *lun)
 {
-    struct usb_storage_lun *lun=context;
     int rc=scsi_begin(lun);
     if(rc)return rc;
     if(!lun->write_attempted || (lun->registration.info.flags&BLOCK_DEVICE_READ_ONLY) || lun->write_through) {
@@ -206,9 +194,24 @@ static int scsi_block_flush(void *context)
     scsi_end(lun); return rc;
 }
 
-static const struct block_device_operations scsi_operations={
-    .read=scsi_block_read,.write=scsi_block_write,.flush=scsi_block_flush
-};
+/** @brief Enter the host gate for one request, preserving BOT write retry rules. */
+static blk_status_t scsi_queue_rq(struct blk_mq_hw_ctx *hctx, const struct blk_mq_queue_data *bd)
+{
+    struct usb_storage_lun *lun = hctx->queue->queuedata;
+    struct request *rq = bd->rq;
+    struct storage_extent x = {0};
+    blk_mq_start_request(rq);
+    int rc = storage_request_extent(rq, &x);
+    if (!rc) {
+        if (req_op(rq) == REQ_OP_FLUSH)
+            rc = scsi_block_flush(lun);
+        else
+            rc = scsi_transfer(lun, x.first, x.count, x.buffer, req_op(rq) == REQ_OP_WRITE);
+    }
+    return storage_end_request(rq, rc);
+}
+
+static const struct blk_mq_ops scsi_mq_ops = { .queue_rq = scsi_queue_rq };
 
 /** @brief Retry transient unit attention or not-ready status a bounded number. */
 static int scsi_ready(struct usb_storage_lun *lun)
@@ -359,8 +362,9 @@ int usb_scsi_probe_lun(struct usb_storage *storage, uint8_t number, bool *fatal)
     info.device=block_device_allocate_number(false);
     if(!info.device)return -ENOSPC;
     scsi_model(info.model,inquiry);
+    lun->fops = (struct block_device_operations){.owner = storage->device->owner};
     lun->registration=(struct block_device_registration){.info=info,
-        .operations=&scsi_operations,.context=lun,.owner=storage->device->owner};
+        .fops=&lun->fops,.mq_ops=&scsi_mq_ops,.context=lun,.owner=storage->device->owner};
     rc=register_block_device(&lun->registration);
     if(!rc)lun->registered=true;
     return rc;

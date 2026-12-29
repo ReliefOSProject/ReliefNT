@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "kms.h"
+#include <reliefnt/dma_resv.h>
 #include "submit.h"
 #include "dma.h"
 #include "render.h"
@@ -23,75 +24,94 @@ static struct svga_mode_state firmware;
 static struct svga_legacy_display firmware_outputs[SVGA_MAX_OUTPUTS];
 static uint32_t firmware_output_count, firmware_display_id, legacy_pitch, legacy_offset;
 static bool display_owned, firmware_saved;
-static uint32_t next_fb_id = SVGA_FB_ID_BASE;
 
 struct svga_fb *svga_fb_lookup(const struct drm_file *file, uint32_t id)
 {
-    for (struct svga_fb *fb = file->svga ? file->svga->fbs : NULL; fb; fb = fb->next)
-        if (fb->id == id)
-            return fb;
-    return NULL;
+    return (struct svga_fb *)drm_kms_owned_fb(file, id);
 }
 
-static int add_fb(struct drm_file *file, uint32_t width, uint32_t height,
-                  uint32_t pitch, uint32_t offset, uint32_t format,
-                  uint32_t handle, uint32_t *id)
+static void svga_fb_destroy(struct drm_framebuffer *base)
 {
-    if (!svga_mode_fits(width, height) || (pitch & 3) || (offset & 3) ||
-        pitch < width * 4 || (format != SVGA_XRGB8888 && format != SVGA_ARGB8888))
-        return -EINVAL;
-    if (next_fb_id == SVGA_BLOB_ID_BASE || (file->svga && file->svga->fb_count >= SVGA_MAX_FBS))
-        return -ENOSPC;
+    struct svga_fb *fb = (struct svga_fb *)base;
+    svga_region_release(fb->mob);
+    svga_region_release(fb->gmr);
+    drm_gem_object_put(base->obj[0]);
+    if (fb->surface)
+        svga_object_put(&fb->surface->object);
+    kernel_free(fb);
+}
+
+struct drm_framebuffer *svga_fb_create(struct drm_device *dev, struct drm_file *file,
+                                       const struct drm_mode_fb_cmd2 *cmd)
+{
+    static const struct drm_framebuffer_funcs funcs = {.destroy = svga_fb_destroy};
+    uint32_t width = cmd->width, height = cmd->height, handle = cmd->handles[0];
+    uint32_t pitch = cmd->pitches[0], offset = cmd->offsets[0];
+    if (!svga_mode_fits(width, height) || (pitch & 3) || (offset & 3))
+        return ERR_PTR(-EINVAL);
+    if (file->fb_count >= SVGA_MAX_FBS)
+        return ERR_PTR(-ENOSPC);
     struct svga_surface *surface = (struct svga_surface *)svga_object_lookup(file, SVGA_SURFACE, handle);
-    struct drm_bo *bo = NULL;
+    struct drm_gem_object *bo = NULL;
     uint8_t *pixels = NULL;
     if (surface) {
         const struct drm_vmw_gb_surface_create_req *meta = &surface->info.base;
         if (svga_screen_type() == SVGA_DISPLAY_LEGACY)
-            return -ENOSYS;
+            return ERR_PTR(-ENOSYS);
         if (!(meta->drm_surface_flags & drm_vmw_surface_flag_scanout) ||
             surface->face_count != 1 || (surface->image_count && surface->image_count != 1) ||
             meta->mip_levels != 1 || meta->multisample_count > 1 || meta->base_size.depth != 1 ||
             meta->base_size.width < width || meta->base_size.height < height || offset ||
             (meta->format != SVGA3D_X8R8G8B8 && meta->format != SVGA3D_A8R8G8B8 &&
              meta->format != SVGA3D_B8G8R8X8_UNORM && meta->format != SVGA3D_B8G8R8A8_UNORM))
-            return -EINVAL;
+            return ERR_PTR(-EINVAL);
     } else {
-        bo = drm_bo_lookup_handle_get(file, handle);
+        bo = drm_gem_object_lookup(file, handle);
         if (!bo)
-            return -ENOENT;
+            return ERR_PTR(-ENOENT);
         uint64_t end = offset + (uint64_t)(height - 1) * pitch + width * 4;
         pixels = mm_phys_to_virt(drm_bo_page_physical(bo, 0));
         if (!pixels || end > drm_bo_size(bo)) {
-            drm_bo_put(bo);
-            return -EINVAL;
+            drm_gem_object_put(bo);
+            return ERR_PTR(-EINVAL);
         }
     }
     struct svga_fb *fb = kernel_malloc(sizeof(*fb));
     if (!fb) {
-        drm_bo_put(bo);
-        return -ENOMEM;
+        drm_gem_object_put(bo);
+        return ERR_PTR(-ENOMEM);
     }
-    if (!file->svga) {
-        file->svga = kernel_malloc(sizeof(*file->svga));
-        if (!file->svga) {
-            kernel_free(fb);
-            drm_bo_put(bo);
-            return -ENOMEM;
-        }
-        *file->svga = (struct svga_file){0};
-    }
-    *fb = (struct svga_fb){
-        .next = file->svga->fbs, .bo = bo, .surface = surface, .pixels = pixels, .handle = handle,
-        .id = next_fb_id++, .width = width, .height = height,
-        .pitch = pitch, .offset = offset, .format = format,
-    };
+    *fb = (struct svga_fb){.surface = surface, .pixels = pixels};
+    fb->base.obj[0] = bo;
     if (surface)
         svga_object_get(&surface->object);
-    file->svga->fbs = fb;
-    ++file->svga->fb_count;
-    *id = fb->id;
-    return 0;
+    drm_helper_mode_fill_fb_struct(dev, &fb->base, cmd);
+    int ret = drm_framebuffer_init(dev, &fb->base, &funcs);
+    if (ret) {
+        svga_fb_destroy(&fb->base);
+        return ERR_PTR(ret);
+    }
+    return &fb->base;
+}
+
+void svga_scanout_get(const struct svga_scanout *state)
+{
+    drm_property_blob_get(state->mode_blob);
+    drm_property_blob_get(state->damage_blob);
+    if (state->fb)
+        drm_framebuffer_get(&state->fb->base);
+    if (state->cursor.fb)
+        drm_framebuffer_get(&state->cursor.fb->base);
+}
+
+void svga_scanout_put(const struct svga_scanout *state)
+{
+    drm_property_blob_put(state->mode_blob);
+    drm_property_blob_put(state->damage_blob);
+    if (state->fb)
+        drm_framebuffer_put(&state->fb->base);
+    if (state->cursor.fb)
+        drm_framebuffer_put(&state->cursor.fb->base);
 }
 
 static struct svga_mode_state read_mode(void)
@@ -238,8 +258,7 @@ static void forget_crtc(unsigned unit)
     if (display_owned)
         svga_screen_release(unit);
     struct svga_scanout *scanout = &svga_scanouts[unit];
-    svga_blob_put(scanout->mode_blob);
-    svga_blob_put(scanout->damage_blob);
+    svga_scanout_put(scanout);
     *scanout = (struct svga_scanout){0};
     svga_vblank_set(unit, scanout);
 }
@@ -262,32 +281,19 @@ void svga_kms_vt_release(void)
     restore_display();
 }
 
-void svga_kms_remove_fb(struct drm_file *file, uint32_t id)
+int svga_remove_fb(struct drm_framebuffer *base)
 {
-    if (!file->svga)
-        return;
-    struct svga_fb **link = &file->svga->fbs;
-    while (*link && (*link)->id != id)
-        link = &(*link)->next;
-    if (!*link)
-        return;
-    struct svga_fb *fb = *link;
+    struct svga_fb *fb = (struct svga_fb *)base;
     for (unsigned i = 0; i < svga_num_outputs; ++i) {
         if (svga_scanouts[i].fb == fb)
             disable_crtc(i);
         else if (svga_scanouts[i].cursor.fb == fb) {
             svga_cursor_hide(i);
             svga_scanouts[i].cursor = (struct svga_cursor_plane){0};
+            drm_framebuffer_put(base);
         }
     }
-    *link = fb->next;
-    --file->svga->fb_count;
-    svga_region_release(fb->mob);
-    svga_region_release(fb->gmr);
-    drm_bo_put(fb->bo);
-    if (fb->surface)
-        svga_object_put(&fb->surface->object);
-    kernel_free(fb);
+    return 0;
 }
 
 void svga_kms_file_release(struct drm_file *file)
@@ -298,13 +304,6 @@ void svga_kms_file_release(struct drm_file *file)
     for (unsigned i = 0; i < svga_num_outputs; ++i)
         if (svga_scanouts[i].owner == file)
             disable_crtc(i);
-    svga_blobs_release(file);
-    if (!file->svga)
-        return;
-    while (file->svga->fbs)
-        svga_kms_remove_fb(file, file->svga->fbs->id);
-    kernel_free(file->svga);
-    file->svga = NULL;
 }
 
 static inline void copy_pixels(void *dst, const void *src, size_t count)
@@ -353,6 +352,8 @@ static int present(unsigned unit, const struct svga_scanout *scanout,
 {
     struct svga_fb *fb = scanout->fb;
     int ret;
+    if (fb->base.obj[0] && !dma_resv_imports_signaled(fb->base.obj[0]->resv, DMA_RESV_USAGE_WRITE))
+        return -EAGAIN;
     if (svga_screen_type() != SVGA_DISPLAY_LEGACY) {
         if (fb->surface) {
             const struct svga_blit blit = {
@@ -363,27 +364,27 @@ static int present(unsigned unit, const struct svga_scanout *scanout,
         }
         return svga_screen_present(unit, fb, scanout, rect, fence);
     }
-    ret = svga_buffer_wait(fb->bo);
+    ret = svga_buffer_wait(fb->base.obj[0]);
     if (!ret)
-        ret = svga_surface_cpu_access(fb->bo);
+        ret = svga_surface_cpu_access(fb->base.obj[0]);
     if (ret)
         return ret;
     uint32_t width = rect.x2 - rect.x1, height = rect.y2 - rect.y1;
-    const uint8_t *from = fb->pixels + fb->offset +
-        (uint64_t)(scanout->y + rect.y1) * fb->pitch + (scanout->x + rect.x1) * 4;
+    const uint8_t *from = fb->pixels + fb->base.offsets[0] +
+        (uint64_t)(scanout->y + rect.y1) * fb->base.pitches[0] + (scanout->x + rect.x1) * 4;
     uint32_t x = rect.x1, y = rect.y1;
     if (svga_num_outputs > 1 || legacy_has_topology()) {
         x += scanout->x;
         y += scanout->y;
     }
     uint64_t to = legacy_offset + (uint64_t)y * legacy_pitch + x * 4;
-    if (width * 4 == fb->pitch && fb->pitch == legacy_pitch) {
+    if (width * 4 == fb->base.pitches[0] && fb->base.pitches[0] == legacy_pitch) {
         svga_copy_to_vram(to, from, (size_t)width * height * 4);
     } else {
         for (uint32_t y = 0; y < height; ++y) {
             svga_copy_to_vram(to, from, width * 4);
             if (y + 1 < height) {
-                from += fb->pitch;
+                from += fb->base.pitches[0];
                 to += legacy_pitch;
             }
         }
@@ -406,8 +407,8 @@ static struct framebuffer_damage scanout_damage(const struct svga_scanout *s,
         s->mode.vdisplay != old->mode.vdisplay)
         return full_damage(s);
 
-    unsigned count;
-    const struct drm_mode_rect *clips = svga_damage_rects(s->damage_blob, &count);
+    const struct drm_mode_rect *clips = s->damage_blob->data;
+    unsigned count = s->damage_blob->length / sizeof(*clips);
     int32_t x = (int32_t)s->x, y = (int32_t)s->y;
     int32_t right = x + s->mode.hdisplay, bottom = y + s->mode.vdisplay;
     struct framebuffer_damage bounds = {0};
@@ -424,8 +425,8 @@ static struct framebuffer_damage scanout_damage(const struct svga_scanout *s,
 static bool fb_fits(const struct svga_fb *fb, uint32_t x, uint32_t y,
                     uint32_t width, uint32_t height)
 {
-    return width <= fb->width && height <= fb->height &&
-        x <= fb->width - width && y <= fb->height - height;
+    return width <= fb->base.width && height <= fb->base.height &&
+        x <= fb->base.width - width && y <= fb->base.height - height;
 }
 
 /* The user clip list is in source coordinates. Translate it once per head,
@@ -519,7 +520,7 @@ int svga_kms_readback_ioctl(struct task *task, struct drm_file *file, const stru
     struct svga_fb *fb = svga_fb_lookup(file, arg->fb_id);
     if (!fb)
         return -ENOENT;
-    if (!fb->bo)
+    if (!fb->base.obj[0])
         return -EINVAL;
     if (svga_screen_type() == SVGA_DISPLAY_LEGACY)
         return -ENOSYS;
@@ -544,7 +545,7 @@ int svga_kms_readback_ioctl(struct task *task, struct drm_file *file, const stru
         const struct svga_scanout *scanout = &svga_scanouts[i];
         if (!scanout->active || scanout->fb != fb)
             continue;
-        unsigned hits = clip_blits(scanout, clips.clips, arg->num_clips, fb->width, fb->height,
+        unsigned hits = clip_blits(scanout, clips.clips, arg->num_clips, fb->base.width, fb->base.height,
                                    -(int64_t)scanout->x, -(int64_t)scanout->y, true, clips.rects);
         if (hits) {
             ret = svga_screen_readback(i, fb, clips.rects, hits, &sequence);
@@ -578,8 +579,8 @@ static int legacy_program_mode(const struct svga_scanout *state)
             continue;
         uint32_t w = scanout->mode.hdisplay, h = scanout->mode.vdisplay;
         if (legacy_has_topology()) {
-            w = scanout->fb->width;
-            h = scanout->fb->height;
+            w = scanout->fb->base.width;
+            h = scanout->fb->base.height;
         } else if (svga_num_outputs > 1) {
             w += scanout->x;
             h += scanout->y;
@@ -686,7 +687,7 @@ static int program_layout(const struct svga_scanout *state, const struct svga_sc
                  (s->mode.hdisplay != old->mode.hdisplay || s->mode.vdisplay != old->mode.vdisplay ||
                   (svga_num_outputs > 1 && (s->x != old->x || s->y != old->y)) ||
                   (legacy_has_topology() && (s->x != old->x || s->y != old->y ||
-                    s->fb->width != old->fb->width || s->fb->height != old->fb->height)))))
+                    s->fb->base.width != old->fb->base.width || s->fb->base.height != old->fb->base.height)))))
                 return legacy_program_mode(state);
         }
     } else if (first) {
@@ -742,8 +743,7 @@ int svga_kms_commit(const struct svga_scanout *state, unsigned scanouts, unsigne
     }
     for (unsigned i = 0; i < svga_num_outputs; ++i)
         if (changed & (1u << i)) {
-            svga_blob_get(state[i].mode_blob);
-            svga_blob_get(state[i].damage_blob);
+            svga_scanout_get(&state[i]);
         }
     for (unsigned i = 0; i < svga_num_outputs; ++i) {
         if (!(changed & (1u << i)))
@@ -752,8 +752,7 @@ int svga_kms_commit(const struct svga_scanout *state, unsigned scanouts, unsigne
             svga_cursor_disable(i);
         else if (!svga_scanout_visible(&state[i]))
             svga_cursor_hide(i);
-        svga_blob_put(svga_scanouts[i].mode_blob);
-        svga_blob_put(svga_scanouts[i].damage_blob);
+        svga_scanout_put(&svga_scanouts[i]);
         svga_scanouts[i] = state[i];
         svga_scanouts[i].cursor.refresh = false;
         svga_vblank_set(i, &state[i]);
@@ -761,46 +760,32 @@ int svga_kms_commit(const struct svga_scanout *state, unsigned scanouts, unsigne
     return 0;
 }
 
-static int set_crtc(struct task *task, struct drm_file *file, const struct drm_mode_crtc *arg)
+static int svga_set_config(struct drm_mode_set *set, struct drm_modeset_acquire_ctx *ctx)
 {
-    int unit = svga_output_index(arg->crtc_id, SVGA_CRTC_ID);
-    if (unit < 0)
-        return -ENOENT;
-    if (!arg->mode_valid) {
-        if (arg->count_connectors)
-            return -EINVAL;
+    unsigned unit = drm_crtc_index(set->crtc);
+    if (!set->mode) {
         disable_crtc(unit);
         return 0;
     }
-    if (svga.fifo.fault)
-        return -EIO;
-    const struct drm_mode_modeinfo *mode = &arg->mode;
-    if (arg->count_connectors != 1 || !svga_layout[unit].w ||
-        !svga_mode_fits(mode->hdisplay, mode->vdisplay) ||
+    if (svga.fifo.fault) return -EIO;
+    struct drm_mode_modeinfo timing;
+    drm_mode_convert_to_umode(&timing, set->mode);
+    const struct drm_mode_modeinfo *mode = &timing;
+    if (set->num_connectors != 1 || drm_connector_index(set->connectors[0]) != unit ||
+        !svga_layout[unit].w || !svga_mode_fits(mode->hdisplay, mode->vdisplay) ||
         (mode->flags & (DRM_MODE_FLAG_INTERLACE | DRM_MODE_FLAG_DBLSCAN | DRM_MODE_FLAG_3D_MASK)))
         return -EINVAL;
-    uint32_t connector;
-    int ret = svga_import(task, &connector, arg->set_connectors_ptr, sizeof(connector));
-    if (ret)
-        return ret;
-    if (connector != SVGA_CONNECTOR_ID + (unsigned)unit)
-        return -ENOENT;
+    struct drm_file *file = ctx->file_priv;
+    struct svga_fb *fb = (struct svga_fb *)set->fb;
+    if (!fb_fits(fb, set->x, set->y, mode->hdisplay, mode->vdisplay)) return -EINVAL;
     const struct svga_scanout *old = &svga_scanouts[unit];
-    struct svga_fb *fb = arg->fb_id == UINT32_MAX && old->owner == file ? old->fb : svga_fb_lookup(file, arg->fb_id);
-    if (!fb)
-        return -ENOENT;
-    if (!fb_fits(fb, arg->x, arg->y, mode->hdisplay, mode->vdisplay))
-        return -EINVAL;
-    if (arg->x > UINT16_MAX || arg->y > UINT16_MAX)
-        return -EINVAL;
-    struct svga_blob *blob;
-    ret = svga_blob_alloc(NULL, sizeof(*mode), &blob);
-    if (ret)
-        return ret;
+    struct drm_property_blob *blob = drm_property_create_blob(file->device, sizeof(*mode), NULL);
+    if (IS_ERR(blob))
+        return PTR_ERR(blob);
     struct svga_scanout state[SVGA_MAX_OUTPUTS];
     __builtin_memcpy(state, svga_scanouts, sizeof(state));
     state[unit] = (struct svga_scanout){
-        .fb = fb, .owner = file, .mode = *mode, .mode_blob = blob, .x = arg->x, .y = arg->y,
+        .fb = fb, .owner = file, .mode = *mode, .mode_blob = blob, .x = set->x, .y = set->y,
         .root_x = svga_layout[unit].x, .root_y = svga_layout[unit].y,
         .src_w = (uint32_t)mode->hdisplay << 16, .src_h = (uint32_t)mode->vdisplay << 16,
         .dst_w = mode->hdisplay, .dst_h = mode->vdisplay,
@@ -809,11 +794,11 @@ static int set_crtc(struct task *task, struct drm_file *file, const struct drm_m
     state[unit].mode.name[sizeof(mode->name) - 1] = 0;
     if (old->owner == file)
         state[unit].cursor = old->cursor;
-    __builtin_memcpy(svga_blob_data(blob), &state[unit].mode, sizeof(*mode));
-    ret = svga_kms_check(state);
+    __builtin_memcpy(blob->data, &state[unit].mode, sizeof(*mode));
+    int ret = svga_kms_check(state);
     if (!ret)
         ret = svga_kms_commit(state, 1u << unit, 0);
-    svga_blob_put(blob);
+    drm_property_blob_put(blob);
     return ret;
 }
 
@@ -836,7 +821,7 @@ static int dirty_fb(struct task *task, struct drm_file *file, const struct drm_m
         ret = svga_import(task, clips, arg->clips_ptr, bytes);
         for (unsigned i = 0; !ret && i < arg->num_clips; ++i) {
             const struct drm_clip_rect *r = &clips[i];
-            if (r->x1 >= r->x2 || r->y1 >= r->y2 || r->x2 > fb->width || r->y2 > fb->height)
+            if (r->x1 >= r->x2 || r->y1 >= r->y2 || r->x2 > fb->base.width || r->y2 > fb->base.height)
                 ret = -EINVAL;
         }
     }
@@ -866,160 +851,41 @@ static int dirty_fb(struct task *task, struct drm_file *file, const struct drm_m
     return ret;
 }
 
-int svga_event_reserve(struct drm_file *file)
+static int svga_page_flip(struct drm_crtc *crtc, struct drm_framebuffer *fb,
+                          struct drm_pending_vblank_event *event, uint32_t flags,
+                          struct drm_modeset_acquire_ctx *ctx)
 {
-    struct svga_file *state = file->svga;
-    if (!state) {
-        state = kernel_malloc(sizeof(*state));
-        if (!state)
-            return -ENOMEM;
-        *state = (struct svga_file){0};
-        file->svga = state;
-    }
-    if (state->count + state->reserved == SVGA_MAX_EVENTS)
-        return -EBUSY;
-    ++state->reserved;
-    return 0;
-}
-
-void svga_event_cancel(struct drm_file *file)
-{
-    if (file->svga)
-        --file->svga->reserved;
-}
-
-void svga_event_publish(struct drm_file *file, const struct drm_event *event)
-{
-    struct svga_file *state = file->svga;
-    unsigned slot = (state->head + state->count) % SVGA_MAX_EVENTS;
-    __builtin_memcpy(&state->events[slot], event, event->length);
-    --state->reserved;
-    ++state->count;
-    (void)kernel_wait_queue_wake_all(&file->event_wait);
-}
-
-static int page_flip(struct drm_file *file, const struct drm_mode_crtc_page_flip *arg)
-{
-    int unit = svga_output_index(arg->crtc_id, SVGA_CRTC_ID);
-    if (unit < 0)
-        return -ENOENT;
-    if (arg->reserved || (arg->flags & ~DRM_MODE_PAGE_FLIP_EVENT))
-        return -EINVAL;
+    (void)flags;
+    unsigned unit = drm_crtc_index(crtc);
     const struct svga_scanout *scanout = &svga_scanouts[unit];
-    if (!svga_kms_active() || !svga_scanout_visible(scanout) || scanout->owner != file)
+    if (!svga_kms_active() || !svga_scanout_visible(scanout) || scanout->owner != ctx->file_priv)
         return -EINVAL;
-    struct svga_fb *fb = svga_fb_lookup(file, arg->fb_id);
-    if (!fb)
-        return -ENOENT;
     struct svga_scanout state[SVGA_MAX_OUTPUTS];
     __builtin_memcpy(state, svga_scanouts, sizeof(state));
-    state[unit].fb = fb;
+    state[unit].fb = (struct svga_fb *)fb;
     state[unit].damage_blob = NULL;
     int ret = svga_kms_check(state);
-    if (ret)
-        return ret;
-    struct svga_vblank_event *events[SVGA_MAX_OUTPUTS] = {0};
-    if (arg->flags & DRM_MODE_PAGE_FLIP_EVENT) {
-        ret = svga_vblank_reserve(file, unit, DRM_EVENT_FLIP_COMPLETE, arg->user_data, &events[unit]);
-        if (ret)
-            return ret;
-    }
-    ret = svga_queue_commit(file, state, 1u << unit, 0, events);
-    if (ret)
-        svga_vblank_cancel(events[unit]);
-    return ret;
+    if (ret) return ret;
+    struct drm_pending_vblank_event *events[SVGA_MAX_OUTPUTS] = {0};
+    events[unit] = event;
+    return svga_queue_commit(ctx->file_priv, state, 1u << unit, 0, events);
 }
 
-bool svga_events_pending(const struct drm_file *file)
-{
-    return file->svga && file->svga->count;
-}
-
-int svga_events_read(struct task *task, struct drm_file *file, uint64_t address, uint32_t length)
-{
-    if (!svga_events_pending(file))
-        return 0;
-    struct svga_file *state = file->svga;
-    unsigned count = 0, total = 0;
-    for (; count < state->count; ++count) {
-        unsigned slot = (state->head + count) % SVGA_MAX_EVENTS;
-        unsigned bytes = state->events[slot].base.length;
-        if (bytes > length - total)
-            break;
-        total += bytes;
-    }
-    if (!count)
-        return -EINVAL;
-#ifdef CONFIG_SWAP
-    int ret = drm_user_prepare(task, address, total, true);
-    if (ret)
-        return ret;
-#endif
-    unsigned copied = 0;
-    while (count--) {
-        unsigned bytes = state->events[state->head].base.length;
-        if (user_copy_to_task(task, address + copied, &state->events[state->head], bytes) < 0)
-            return copied ? (int)copied : -EFAULT;
-        copied += bytes;
-        --state->count;
-        state->head = (state->head + 1) % SVGA_MAX_EVENTS;
-    }
-    return copied;
-}
+const struct drm_crtc_funcs svga_crtc_funcs = {
+    .destroy = drm_crtc_cleanup, .set_config = svga_set_config, .page_flip = svga_page_flip,
+};
 
 int svga_kms_ioctl(struct task *task, struct drm_file *file, uint32_t command,
                    void *data, uint32_t *created_fb)
 {
-    if (command != DRM_IOCTL_MODE_ATOMIC)
-        svga_atomic_drain();
+    (void)created_fb;
     switch (command) {
     case DRM_IOCTL_WAIT_VBLANK:
     case DRM_IOCTL_CRTC_GET_SEQUENCE:
     case DRM_IOCTL_CRTC_QUEUE_SEQUENCE:
         return svga_vblank_ioctl(task, file, command, data);
-    case DRM_IOCTL_MODE_ADDFB: {
-        struct drm_mode_fb_cmd *arg = data;
-        if (arg->bpp != 32 || (arg->depth != 24 && arg->depth != 32))
-            return -EINVAL;
-        int ret = add_fb(file, arg->width, arg->height, arg->pitch, 0,
-                         arg->depth == 24 ? SVGA_XRGB8888 : SVGA_ARGB8888,
-                         arg->handle, &arg->fb_id);
-        if (!ret)
-            *created_fb = arg->fb_id;
-        return ret;
-    }
-    case DRM_IOCTL_MODE_ADDFB2: {
-        struct drm_mode_fb_cmd2 *arg = data;
-        if (arg->flags || arg->modifier[0])
-            return -EINVAL;
-        for (unsigned i = 1; i < 4; ++i)
-            if (arg->handles[i] || arg->pitches[i] || arg->offsets[i] || arg->modifier[i])
-                return -EINVAL;
-        int ret = add_fb(file, arg->width, arg->height, arg->pitches[0], arg->offsets[0],
-                         arg->pixel_format, arg->handles[0], &arg->fb_id);
-        if (!ret)
-            *created_fb = arg->fb_id;
-        return ret;
-    }
-    case DRM_IOCTL_MODE_RMFB: {
-        uint32_t id = *(uint32_t *)data;
-        if (!svga_fb_lookup(file, id))
-            return -ENOENT;
-        svga_kms_remove_fb(file, id);
-        return 0;
-    }
-    case DRM_IOCTL_MODE_SETCRTC:
-        return set_crtc(task, file, data);
-    case DRM_IOCTL_MODE_ATOMIC:
-        return svga_atomic_ioctl(task, file, data);
-    case DRM_IOCTL_MODE_CREATEPROPBLOB:
-    case DRM_IOCTL_MODE_DESTROYPROPBLOB:
-    case DRM_IOCTL_MODE_GETPROPBLOB:
-        return svga_property_blob_ioctl(task, file, command, data);
     case DRM_IOCTL_MODE_DIRTYFB:
         return dirty_fb(task, file, data);
-    case DRM_IOCTL_MODE_PAGE_FLIP:
-        return page_flip(file, data);
     case DRM_IOCTL_MODE_CURSOR: {
         const struct drm_mode_cursor *arg = data;
         const struct drm_mode_cursor2 cursor = {
@@ -1031,6 +897,6 @@ int svga_kms_ioctl(struct task *task, struct drm_file *file, uint32_t command,
     case DRM_IOCTL_MODE_CURSOR2:
         return svga_cursor_legacy(file, data);
     default:
-        return svga_kms_query(task, file, command, data);
+        return -EOPNOTSUPP;
     }
 }

@@ -2,22 +2,14 @@
 #include "kms.h"
 #include <reliefnt/futex.h>
 #include <reliefnt/heap.h>
-#include <reliefnt/module.h>
+#include <linux/jiffies.h>
 #include <reliefnt/sched.h>
 #include <reliefnt/syscall_internal.h>
-#include <reliefnt/time.h>
-#include <reliefnt/workqueue.h>
+#include <linux/workqueue.h>
 
-struct svga_vblank_event {
-    struct svga_vblank_event *next;
-    struct drm_file *file;
-    uint64_t target, user_data;
-    unsigned unit;
-    uint32_t type;
-};
-
-static struct svga_vblank_event *events;
-static struct kernel_work *vblank_work;
+static struct drm_pending_vblank_event *events;
+static struct delayed_work vblank_work;
+static bool vblank_ready;
 static struct {
     uint64_t origin_us, origin_sequence, interval_us;
 } clocks[SVGA_MAX_OUTPUTS];
@@ -33,35 +25,30 @@ static uint64_t sample(unsigned unit, uint64_t now, uint64_t *timestamp)
     return clocks[unit].origin_sequence + frames;
 }
 
-static void send_event(struct svga_vblank_event *event, uint64_t sequence, uint64_t timestamp)
+static void send_event(struct drm_pending_vblank_event *event, uint64_t sequence, uint64_t timestamp)
 {
-    if (event->type == DRM_EVENT_CRTC_SEQUENCE) {
-        const struct drm_event_crtc_sequence reply = {
-            .base = {event->type, sizeof(reply)}, .user_data = event->user_data,
-            .sequence = sequence, .time_ns = timestamp * 1000,
-        };
-        svga_event_publish(event->file, &reply.base);
+    struct drm_pending_vblank_event *pending = event;
+    if (pending->event.base.type == DRM_EVENT_CRTC_SEQUENCE) {
+        pending->event.seq.sequence = sequence;
+        pending->event.seq.time_ns = timestamp * 1000;
     } else {
-        const struct drm_event_vblank reply = {
-            .base = {event->type, sizeof(reply)}, .user_data = event->user_data,
-            .sequence = sequence, .crtc_id = SVGA_CRTC_ID + event->unit,
-            .tv_sec = timestamp / 1000000, .tv_usec = timestamp % 1000000,
-        };
-        svga_event_publish(event->file, &reply.base);
+        pending->event.vbl.sequence = sequence;
+        pending->event.vbl.tv_sec = timestamp / 1000000;
+        pending->event.vbl.tv_usec = timestamp % 1000000;
     }
-    kernel_free(event);
+    drm_send_event(event->dev, &pending->base);
 }
 
 static void complete_events(void)
 {
     uint64_t now = time_uptime_us();
-    struct svga_vblank_event **link = &events;
+    struct drm_pending_vblank_event **link = &events;
     while (*link) {
-        struct svga_vblank_event *event = *link;
-        unsigned unit = event->unit;
+        struct drm_pending_vblank_event *event = *link;
+        unsigned unit = event->pipe;
         uint64_t timestamp;
         uint64_t sequence = sample(unit, now, &timestamp);
-        if (clocks[unit].interval_us && sequence < event->target) {
+        if (clocks[unit].interval_us && sequence < event->sequence) {
             link = &event->next;
             continue;
         }
@@ -70,26 +57,27 @@ static void complete_events(void)
     }
 }
 
-static void vblank_tick(struct kernel_work *work, void *context)
+static void vblank_tick(struct work_struct *work)
 {
-    (void)context;
     complete_events();
-    if (events)
-        kernel_queue_delayed_work(work, 1);
+    if (events && vblank_ready)
+        schedule_delayed_work(to_delayed_work(work), 1);
 }
 
 int svga_vblank_init(void)
 {
-    return kernel_work_create(vblank_tick, NULL, THIS_MODULE, &vblank_work);
+    INIT_DELAYED_WORK(&vblank_work, vblank_tick);
+    vblank_ready = true;
+    return 0;
 }
 
 void svga_vblank_fini(void)
 {
-    svga_vblank_release(NULL);
-    if (vblank_work) {
-        (void)kernel_work_destroy(vblank_work);
-        vblank_work = NULL;
+    if (vblank_ready) {
+        vblank_ready = false;
+        cancel_delayed_work_sync(&vblank_work);
     }
+    svga_vblank_release(NULL);
     __builtin_memset(clocks, 0, sizeof(clocks));
 }
 
@@ -111,36 +99,45 @@ void svga_vblank_set(unsigned unit, const struct svga_scanout *scanout)
 }
 
 int svga_vblank_reserve(struct drm_file *file, unsigned unit, uint32_t type,
-                        uint64_t user_data, struct svga_vblank_event **out)
+                        uint64_t user_data, struct drm_pending_vblank_event **out)
 {
-    struct svga_vblank_event *event = kernel_malloc(sizeof(*event));
+    struct drm_pending_vblank_event *event = kernel_malloc(sizeof(*event));
     if (!event)
         return -ENOMEM;
-    int ret = svga_event_reserve(file);
+    *event = (struct drm_pending_vblank_event){.dev = file->device, .pipe = unit};
+    struct drm_pending_vblank_event *pending = event;
+    if (type == DRM_EVENT_CRTC_SEQUENCE) {
+        pending->event.seq = (struct drm_event_crtc_sequence){
+            .base = {type, sizeof(pending->event.seq)}, .user_data = user_data,
+        };
+    } else {
+        pending->event.vbl = (struct drm_event_vblank){
+            .base = {type, sizeof(pending->event.vbl)}, .user_data = user_data,
+            .crtc_id = SVGA_CRTC_ID + unit,
+        };
+    }
+    int ret = drm_event_reserve_init(file->device, file, &pending->base, &pending->event.base);
     if (ret) {
         kernel_free(event);
         return ret;
     }
-    *event = (struct svga_vblank_event){.file = file, .unit = unit, .type = type,
-                                       .user_data = user_data};
     *out = event;
     return 0;
 }
 
-void svga_vblank_cancel(struct svga_vblank_event *event)
+void svga_vblank_cancel(struct drm_pending_vblank_event *event)
 {
     if (!event)
         return;
-    svga_event_cancel(event->file);
-    kernel_free(event);
+    drm_event_cancel_free(event->dev, &event->base);
 }
 
 void svga_vblank_release(struct drm_file *file)
 {
-    struct svga_vblank_event **link = &events;
+    struct drm_pending_vblank_event **link = &events;
     while (*link) {
-        struct svga_vblank_event *event = *link;
-        if (!file || file == event->file) {
+        struct drm_pending_vblank_event *event = *link;
+        if (!file || file == event->base.file_priv) {
             *link = event->next;
             svga_vblank_cancel(event);
         } else {
@@ -149,27 +146,30 @@ void svga_vblank_release(struct drm_file *file)
     }
 }
 
-static void arm_event(struct svga_vblank_event *event, uint64_t target,
+static void arm_event(struct drm_pending_vblank_event *event, uint64_t target,
                       uint64_t sequence, uint64_t timestamp)
 {
-    if (target <= sequence || !clocks[event->unit].interval_us) {
+    if (!vblank_ready || target <= sequence || !clocks[event->pipe].interval_us) {
         send_event(event, sequence, timestamp);
         return;
     }
-    struct svga_vblank_event **link = &events;
+    struct drm_pending_vblank_event **link = &events;
     while (*link)
         link = &(*link)->next;
-    event->target = target;
+    event->sequence = target;
     *link = event;
-    kernel_queue_delayed_work(vblank_work, 1);
+    if (!schedule_delayed_work(&vblank_work, 1) && !delayed_work_pending(&vblank_work)) {
+        *link = NULL;
+        send_event(event, sequence, timestamp);
+    }
 }
 
-void svga_vblank_arm_flip(struct svga_vblank_event *event, bool immediate)
+void svga_vblank_arm_flip(struct drm_pending_vblank_event *event, bool immediate)
 {
     if (!event)
         return;
     uint64_t timestamp;
-    uint64_t sequence = sample(event->unit, time_uptime_us(), &timestamp);
+    uint64_t sequence = sample(event->pipe, time_uptime_us(), &timestamp);
     arm_event(event, sequence + !immediate, sequence, timestamp);
 }
 
@@ -197,7 +197,7 @@ static int wait_vblank(struct task *task, struct drm_file *file, union drm_wait_
         delta = 1;
     uint64_t target = delta > 0 ? relative_target(sequence, delta) : sequence;
     if (flags & _DRM_VBLANK_EVENT) {
-        struct svga_vblank_event *event;
+        struct drm_pending_vblank_event *event;
         int ret = svga_vblank_reserve(file, unit, DRM_EVENT_VBLANK, arg->request.signal, &event);
         if (ret)
             return ret;
@@ -221,8 +221,8 @@ static int wait_vblank(struct task *task, struct drm_file *file, union drm_wait_
             delay = timestamp + frames * interval - now;
         scope->ioctl_deadline_us = deadline;
         scope->ioctl_target_sequence = target;
-        const uint64_t tick_us = 1000000 / RELIEFNT_TICK_HZ;
-        sched_sleep_current_until(time_ticks() + (delay + tick_us - 1) / tick_us);
+        /* The wait deadline bounds delay to three seconds. */
+        sched_sleep_current_until(jiffies + usecs_to_jiffies(delay));
         return KERNEL_SYSCALL_BLOCKED;
     }
     arg->reply = (struct drm_wait_vblank_reply){
@@ -261,7 +261,7 @@ int svga_vblank_ioctl(struct task *task, struct drm_file *file, uint32_t command
         target = relative_target(sequence, target);
     if ((arg->flags & DRM_CRTC_SEQUENCE_NEXT_ON_MISS) && target <= sequence)
         target = sequence + 1;
-    struct svga_vblank_event *event;
+    struct drm_pending_vblank_event *event;
     int ret = svga_vblank_reserve(file, unit, DRM_EVENT_CRTC_SEQUENCE, arg->user_data, &event);
     if (ret)
         return ret;

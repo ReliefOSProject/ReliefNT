@@ -209,7 +209,7 @@ int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flag
         parent_frame->rax == LINUX_SYS_FORK && kernel_execution_is_outermost();
     uint64_t fork_free_before = fork_reclaim_admitted ? mm_free_memory_kib() / 4 : 0;
 #endif
-    struct task_identity *identity = sched_task_identity_prepare();
+    struct pid *identity = sched_task_identity_prepare();
     if (!identity) {  return -12; }
     uint64_t lock_flags;
     kernel_spin_lock_irqsave(&scheduler_lock, &lock_flags);
@@ -460,6 +460,8 @@ int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flag
     child->sysv_sem = (struct task_sysv_sem_state){0};
     child->sysv_undo = NULL;
     child->syscall_file = NULL;
+    child->syscall_file_state = NULL;
+    child->syscall_file_state_release = NULL;
 #ifdef CONFIG_FUSE_FS
     child->fuse_requests = NULL;
     child->fuse_writer = NULL;

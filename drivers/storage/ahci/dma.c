@@ -110,7 +110,7 @@ int ahci_dma_reset(struct ahci_port_dma *dma, bool stopped)
  * @return Zero or -EINVAL/-EBUSY; failure cannot overwrite a live descriptor.
  */
 int ahci_dma_prepare(struct ahci_port_dma *dma, size_t bytes,
-                     enum dma_direction direction, const void *source,
+                     enum dma_data_direction direction, const void *source,
                      uint16_t flags)
 {
     if (!dma) return -EINVAL;
