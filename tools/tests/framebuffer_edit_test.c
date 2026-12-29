@@ -5,6 +5,7 @@
 
 #include "modules/framebuffer.h"
 #define CONSOLE_TEST_REPLY
+#define CONSOLE_TEST_SCROLL_WORK
 #include "modules/console.h"
 
 #define GUARD 32u
@@ -13,6 +14,9 @@ static uint8_t storage[GUARD + CAPACITY + GUARD];
 static uint8_t expected_pixels[CAPACITY];
 
 static bool fail_allocations;
+static uint64_t mock_time_us;
+static struct kernel_work *queued_scroll;
+static bool refuse_scroll_work;
 static char replies[CONSOLE_VT_COUNT][128];
 static size_t reply_length[CONSOLE_VT_COUNT];
 void pty_vt_reply(uint32_t number, const char *text, size_t length)
@@ -27,7 +31,14 @@ void *kernel_malloc(size_t n) { return fail_allocations ? NULL : malloc(n); }
 void kernel_free(void *p) { free(p); }
 void serial_write(const char *s) { (void)s; }
 void vga_putc(char c) { (void)c; }
-uint64_t time_uptime_us(void) { return 0; }
+uint64_t time_uptime_us(void) { return mock_time_us; }
+bool kernel_queue_delayed_work(struct kernel_work *work, uint64_t ticks)
+{
+    assert(!queued_scroll && ticks == 1);
+    if (refuse_scroll_work) return false;
+    queued_scroll = work;
+    return true;
+}
 uint64_t kernel_irq_save(void) { return 0; }
 void kernel_irq_restore(uint64_t flags) { (void)flags; }
 uint32_t smp_current_cpu(void) { return 0; }
@@ -322,6 +333,102 @@ static void test_rotated_rows(void)
     puts("PASS framebuffer wrapped rows, batched display, partial reverse scroll, cursor and VT page restoration");
 }
 
+static void test_coalesced_scroll(void)
+{
+    static const char scroll[] = "A\r\n";
+    static const char scroll_again[] = "B\r\n";
+    size_t bytes = (size_t)fb.pitch * fb.height;
+    reset_screen();
+    write_text(2, "\033[3;1H");
+    mock_time_us = 1000000;
+    console_vt_append(2, scroll, sizeof(scroll) - 1);
+    console_vt_flush(2);
+    assert(!queued_scroll);
+    memcpy(expected_pixels, fb.pixels, bytes);
+    console_vt_append(2, scroll_again, sizeof(scroll_again) - 1);
+    console_vt_flush(2);
+    console_vt_append(2, "C", 1);
+    console_vt_flush(2);
+    assert(queued_scroll && !memcmp(expected_pixels, fb.pixels, bytes));
+
+    struct kernel_work *work = queued_scroll;
+    queued_scroll = NULL;
+    mock_time_us += 1000000u / RELIEFNT_TICK_HZ;
+    work->function(work, work->context);
+    assert(!fb_console_scroll_pending() && memcmp(expected_pixels, fb.pixels, bytes));
+    memcpy(expected_pixels, fb.pixels, bytes);
+    reset_screen();
+    write_text(2, "\033[3;1HA\r\nB\r\nC");
+    assert(!memcmp(expected_pixels, fb.pixels, bytes));
+
+    console_vt_append(2, scroll, sizeof(scroll) - 1);
+    console_vt_flush(2);
+    assert(queued_scroll == work);
+    console_vt_activate(3, true);
+    memcpy(expected_pixels, fb.pixels, bytes);
+    queued_scroll = NULL;
+    mock_time_us += 1000000u / RELIEFNT_TICK_HZ;
+    work->function(work, work->context);
+    assert(!memcmp(expected_pixels, fb.pixels, bytes));
+    console_vt_activate(2, false);
+
+    last_scroll_present_tick = time_ticks();
+    console_vt_append(2, scroll, sizeof(scroll) - 1);
+    console_vt_flush(2);
+    assert(queued_scroll == work);
+    memcpy(expected_pixels, fb.pixels, bytes);
+    write_text(2, "D");
+    assert(!fb_console_scroll_pending() && memcmp(expected_pixels, fb.pixels, bytes));
+    memcpy(expected_pixels, fb.pixels, bytes);
+    queued_scroll = NULL;
+    mock_time_us += 1000000u / RELIEFNT_TICK_HZ;
+    work->function(work, work->context);
+    assert(!memcmp(expected_pixels, fb.pixels, bytes));
+
+    refuse_scroll_work = true;
+    last_scroll_present_tick = time_ticks();
+    console_vt_append(2, scroll_again, sizeof(scroll_again) - 1);
+    console_vt_flush(2);
+    assert(!queued_scroll && !fb_console_scroll_pending());
+    refuse_scroll_work = false;
+    mock_time_us = 0;
+    check_guards();
+    puts("PASS framebuffer scroll coalescing, trailing refresh, graphical ownership and queue fallback");
+}
+
+static void test_native_raster(void)
+{
+    uint8_t bytes = fb.bytes_per_pixel;
+    fb.width = 24;
+    fb.height = 18;
+    fb.pitch = fb.width * bytes + 8;
+    memset(storage, 0xa5, sizeof(storage));
+    uint8_t glyph[16 * 2] = {0};
+    glyph[0] = 0x53;
+    glyph[1] = 0xa6;
+    uint32_t fg = 0x00d33a16u, bg = 0x0026619cu;
+
+    framebuffer_rect_to(&fb, 0, 0, fb.width, fb.height, 0x00424242);
+    framebuffer_draw_glyph_to(&fb, 0, 1, glyph, 2, fg, bg);
+    framebuffer_rect_to(&fb, 3, 17, 11, 1, 0x00123779);
+    for (uint32_t x = 0; x < fb.width; ++x) {
+        assert(framebuffer_get_pixel(x, 0) == 0x00424242);
+        assert(framebuffer_get_pixel(x, 17) == (x >= 3 && x < 14 ? 0x00123779 : 0x00424242));
+        if (x < 16) {
+            bool set = glyph[x / 8] & (0x80u >> (x % 8));
+            assert(framebuffer_get_pixel(x, 1) == (set ? fg : bg));
+            assert(framebuffer_get_pixel(x, 16) == bg);
+        } else {
+            assert(framebuffer_get_pixel(x, 1) == 0x00424242);
+        }
+    }
+    framebuffer_draw_glyph_to(&fb, 20, 17, glyph, 2, fg, bg);
+    for (uint32_t x = 20; x < fb.width; ++x)
+        assert(framebuffer_get_pixel(x, 17) == ((glyph[0] & (0x80u >> (x - 20))) ? fg : bg));
+    check_guards();
+    puts("PASS framebuffer native raster, wide glyphs, clipping and pitch guards");
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2);
@@ -347,5 +454,7 @@ int main(int argc, char **argv)
     test_offsets();
     test_resized_alternate();
     test_rotated_rows();
+    test_coalesced_scroll();
+    test_native_raster();
     return 0;
 }

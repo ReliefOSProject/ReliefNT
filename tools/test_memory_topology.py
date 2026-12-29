@@ -22,7 +22,8 @@ with tempfile.TemporaryDirectory(prefix="reliefnt-topology-") as tmp:
                  "partial_gap_reserved", "fragmented_adjacent", "fragmented_overlap",
                  "fragmented_gap", "fragmented_reserved", "fragmented_skip_reserved",
                  "fragmented_efi", "malformed_efi_handoff", "valid_efi_handoff",
-                 "mapped_workspace_after_hole", "reserve_acpi_resources"):
+                 "mapped_workspace_after_hole", "reserve_acpi_resources",
+                 "retained_ram", "retained_ram_conflict"):
         print(f"CASE {case}", flush=True)
         result = subprocess.run([str(binary), case], cwd=ROOT, timeout=15)
         failed |= result.returncode != 0

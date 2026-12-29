@@ -92,6 +92,12 @@ int printk_console_control(enum syslog_action action, int level);
 int printk_syslog(enum syslog_action action, char *buffer, size_t capacity);
 /** @brief Retain a literal panic line if the ring is usable. */
 void printk_panic_record(const char *text, size_t length);
+/** @brief Copy the newest complete Linux-style lines if the ring is immediately available.
+ * @param buffer Writable panic buffer. @param capacity Maximum bytes.
+ * @return Bytes written, or zero when no whole record fits or a writer holds the lock.
+ * Allocation-free and nonblocking. The caller owns fatal diagnostic output.
+ */
+size_t printk_panic_snapshot(char *buffer, size_t capacity);
 struct task;
 /** @brief Prepare and read a legacy snapshot or an already-ready stream.
  * @param task Execution-owned caller. @param action Legacy read selector.

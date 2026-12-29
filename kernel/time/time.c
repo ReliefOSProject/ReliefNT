@@ -919,6 +919,20 @@ uint64_t time_realtime_snapshot(struct linux_timespec *value)
     return sequence;
 }
 
+/** @copydoc time_panic_realtime */
+void time_panic_realtime(struct linux_timespec *value)
+{
+    *value = (struct linux_timespec){0};
+    uint32_t unlocked = 0;
+    if (!__atomic_compare_exchange_n(&clock_lock.state, &unlocked, 1, false,
+                                    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+    if (wall_clock_valid) {
+        value->tv_sec = (int64_t)wall_unix_seconds;
+        value->tv_nsec = wall_fraction_ns;
+    }
+    __atomic_store_n(&clock_lock.state, 0, __ATOMIC_RELEASE);
+}
+
 /**
  * @brief Validate a supported Linux clock and copy its current resolution.
  * @param clock Linux clock selector.

@@ -7,6 +7,7 @@
 #include <reliefnt/inventory.h>
 #include <reliefnt/net_namespace.h>
 #include <reliefnt/procfs.h>
+#include <reliefnt/pstore.h>
 #include <reliefnt/pid_namespace.h>
 #include <reliefnt/tmpfs.h>
 
@@ -15,6 +16,7 @@ enum syscall_fs_type {
     SYSCALL_FS_PROC,
     SYSCALL_FS_SYSFS,
     SYSCALL_FS_CGROUP2,
+    SYSCALL_FS_PSTORE,
     SYSCALL_FS_BLOCK,
 };
 
@@ -68,6 +70,9 @@ static int64_t mount_api_open(struct task *task, uint64_t type_user, uint32_t fl
     if (!__builtin_strcmp(type.text, "proc")) filesystem = SYSCALL_FS_PROC;
     else if (!__builtin_strcmp(type.text, "sysfs")) filesystem = SYSCALL_FS_SYSFS;
     else if (!__builtin_strcmp(type.text, "cgroup2")) filesystem = SYSCALL_FS_CGROUP2;
+#ifdef CONFIG_PSTORE
+    else if (!__builtin_strcmp(type.text, "pstore")) filesystem = SYSCALL_FS_PSTORE;
+#endif
     else if (__builtin_strcmp(type.text, "tmpfs")) {
         filesystem = SYSCALL_FS_BLOCK;
         rc = fs_type_get(type.text, &registered);
@@ -183,7 +188,8 @@ static int mount_api_parameter(struct task *task, struct syscall_fs_context *con
         context->source = copy;
         goto done;
     }
-    if (context->type == SYSCALL_FS_SYSFS || context->type == SYSCALL_FS_CGROUP2) {
+    if (context->type == SYSCALL_FS_SYSFS || context->type == SYSCALL_FS_CGROUP2 ||
+        context->type == SYSCALL_FS_PSTORE) {
         rc = -RELIEFOS_EINVAL;
         goto done;
     }
@@ -298,6 +304,10 @@ static int mount_api_commit(struct vfs_namespace *ns, struct task *task,
         else if (context->type == SYSCALL_FS_CGROUP2)
             rc = cgroup2_create_vfs_mount_in_namespace(context->cgroup_ns, context->source,
                                                        flags, context->options, &mount);
+#ifdef CONFIG_PSTORE
+        else if (context->type == SYSCALL_FS_PSTORE)
+            rc = pstore_create_mount(context->source, flags, context->options, &mount);
+#endif
         else if (context->type == SYSCALL_FS_BLOCK)
             rc = mount_api_block_tree(ns, task, context, flags, &mount);
         else

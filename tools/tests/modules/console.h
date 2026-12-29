@@ -7,7 +7,12 @@
 #include <reliefnt/vga_text.h>
 #include <reliefnt/pty.h>
 #include <reliefnt/time.h>
+#include <reliefnt/workqueue.h>
 uint64_t time_ticks(void) { return time_uptime_us() / (1000000u / RELIEFNT_TICK_HZ); }
+#ifndef CONSOLE_TEST_SCROLL_WORK
+bool kernel_queue_delayed_work(struct kernel_work *work, uint64_t ticks)
+{ (void)work; (void)ticks; return false; }
+#endif
 #ifndef VGA_CONSOLE_TEST_HW
 int vga_text_hw_init(bool legacy) { (void)legacy; return -19; }
 int vga_text_hw_enter(void) { return 0; }

@@ -63,6 +63,10 @@ int main(int argc,char **argv)
     vga_text_hw_present(cells,79,24,true,1,false);
     assert(memory[1]==0x1e41 && memory[2000]==0x1e41 && memory[0]==0xa55a && memory[2001]==0xa55a);
     assert(crtc[14]==7 && crtc[15]==207 && crtc[10]==0);
+    unsigned unchanged=writes;
+    cells[24]=0x0f42;
+    vga_text_hw_present(cells,79,24,true,1,false);
+    assert(writes==unchanged+1 && memory[25]==0x0f42 && memory[24]==0x1e41);
     vga_text_hw_present(cells,0,0,false,0,true);
     assert(memory[1]==0xe141 && crtc[10]==0x20);
     assert(vga_text_hw_leave()==0);
@@ -70,7 +74,10 @@ int main(int argc,char **argv)
     vga_text_hw_present(cells,999,999,true,0,false);
     assert(writes==previous);
     if(fb.backend==FRAMEBUFFER_BACKEND_BOCHS_VBE) assert(vbe[1]==1024 && vbe[2]==768 && vbe[3]==32 && (vbe[4]&0x41)==0x41);
+    memory[25]=0;
     assert(vga_text_hw_enter()==0);
+    vga_text_hw_present(cells,0,0,false,0,true);
+    assert(memory[25]==0xf042 && crtc[10]==0x20);
     {
         /* Reproduce the real startup order: fbctl sets a new pixel mode while
          * the VT still owns text, then Xorg requests KD_GRAPHICS. */
