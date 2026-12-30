@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 obj-$(CONFIG_DRM_VMWGFX) += vmwgfx.o
 vmwgfx-y := device.o fifo.o submit.o caps.o resource.o surface.o exec.o buffer.o context.o vmwgfx_bo.o binding.o fence.o query.o legacy.o dx.o dma.o screen.o layout.o cursor.o overlay.o kms.o kms_query.o atomic.o property.o vmwgfx_vkms.o ioctl.o
-vmwgfx-y += console.o host.o mksstat.o
+vmwgfx-y += host.o mksstat.o
 
 include $(srctree)/scripts/Makefile.module

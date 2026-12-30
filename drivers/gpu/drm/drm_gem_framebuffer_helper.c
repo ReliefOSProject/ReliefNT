@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "drm_modeset.h"
 #include <drm/drm_gem_framebuffer_helper.h>
+#include <drm/drm_damage_helper.h>
+#include <linux/iosys-map.h>
+#include <linux/dma-resv.h>
 #include <drm/drm_gem.h>
 #include <linux/err.h>
 #include <linux/export.h>
@@ -80,3 +83,54 @@ struct drm_framebuffer *drm_gem_fb_create(struct drm_device *dev, struct drm_fil
     return drm_gem_fb_create_with_funcs(dev, file, cmd, &funcs);
 }
 EXPORT_SYMBOL(drm_gem_fb_create);
+
+struct drm_framebuffer *drm_gem_fb_create_with_dirty(struct drm_device *dev, struct drm_file *file,
+                                                      const struct drm_mode_fb_cmd2 *cmd)
+{
+    static const struct drm_framebuffer_funcs funcs = {
+        .create_handle = drm_gem_fb_create_handle,
+        .destroy = drm_gem_fb_destroy,
+        .dirty = drm_atomic_helper_dirtyfb,
+    };
+    return drm_gem_fb_create_with_funcs(dev, file, cmd, &funcs);
+}
+EXPORT_SYMBOL_GPL(drm_gem_fb_create_with_dirty);
+
+void drm_gem_fb_vunmap(struct drm_framebuffer *fb, struct iosys_map *map)
+{
+    for (unsigned int n = fb->format->num_planes; n; --n) {
+        unsigned int i = n - 1;
+        struct drm_gem_object *obj = fb->obj[i];
+        if (iosys_map_is_null(&map[i])) continue;
+        dma_resv_lock(obj->resv, NULL);
+        if (obj->funcs->vunmap) obj->funcs->vunmap(obj, &map[i]);
+        dma_resv_unlock(obj->resv);
+        iosys_map_clear(&map[i]);
+    }
+}
+EXPORT_SYMBOL(drm_gem_fb_vunmap);
+
+int drm_gem_fb_vmap(struct drm_framebuffer *fb, struct iosys_map *map, struct iosys_map *data)
+{
+    for (unsigned int i = 0; i < fb->format->num_planes; ++i)
+        iosys_map_clear(&map[i]);
+    for (unsigned int i = 0; i < fb->format->num_planes; ++i) {
+        struct drm_gem_object *obj = fb->obj[i];
+        int rc = obj && obj->funcs->vmap ? dma_resv_lock(obj->resv, NULL) : -EOPNOTSUPP;
+        if (!rc) {
+            rc = obj->funcs->vmap(obj, &map[i]);
+            dma_resv_unlock(obj->resv);
+        }
+        if (rc) {
+            iosys_map_clear(&map[i]);
+            drm_gem_fb_vunmap(fb, map);
+            return rc;
+        }
+        if (data) {
+            data[i] = map[i];
+            iosys_map_incr(&data[i], fb->offsets[i]);
+        }
+    }
+    return 0;
+}
+EXPORT_SYMBOL(drm_gem_fb_vmap);

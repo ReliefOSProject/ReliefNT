@@ -41,7 +41,7 @@ void vg_output_unbind(struct vg_device *vg, unsigned index)
         drm_framebuffer_put(fb);
 }
 
-/** @brief Disable all user outputs and restore a retained VirtIO text scanout.
+/** @brief Disable all outputs during device shutdown.
  * Task/execution context; failed-reset resources remain pinned in their owners.
  */
 void vg_kms_vt_release(struct drm_device *dev)
@@ -51,7 +51,6 @@ void vg_kms_vt_release(struct drm_device *dev)
         if(vg_output_disable(vg, i))continue;
         vg_output_unbind(vg, i);
     }
-    (void)vg_console_update(vg, true);
 }
 
 /** @brief Retain the selected mode independently of DPMS and file blob handles. */

@@ -76,7 +76,6 @@ struct intel_crtc {
 };
 
 struct hd520_device {
-    struct drm_client_dev client;
     struct delayed_work retire_work;
     struct pci_dev *pdev;
     volatile uint32_t *mmio;

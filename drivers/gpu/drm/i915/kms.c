@@ -1,4 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+#include <drm/drm_aperture.h>
+#include <drm/drm_fbdev_shmem.h>
+#include <linux/pci.h>
 #include <linux/mm.h>
 #include <linux/err.h>
 #include "hd520.h"
@@ -342,18 +345,6 @@ static const struct pci_device_id hd520_pci_ids[] = {
 };
 MODULE_DEVICE_TABLE(pci, hd520_pci_ids);
 
-static int intel_client_restore(struct drm_client_dev *client)
-{
-    drm_atomic_helper_shutdown(client->dev);
-    return release_output();
-}
-
-static const struct drm_client_funcs intel_client_funcs = {
-    .owner = THIS_MODULE,
-    .restore = intel_client_restore,
-    .unregister = drm_client_release,
-};
-
 DEFINE_DRM_GEM_FOPS(i915_driver_fops);
 
 const struct drm_driver intel_hd520_driver = {
@@ -366,9 +357,11 @@ const struct drm_driver intel_hd520_driver = {
 /** @brief Bind a matched PCI function before publishing its primary node. */
 static int intel_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
+    int rc = drm_aperture_remove_conflicting_pci_framebuffers(pdev, &intel_hd520_driver);
+    if (rc) return rc;
     struct drm_device *dev = drm_dev_alloc(&intel_hd520_driver, &pdev->dev);
     if (IS_ERR(dev)) return PTR_ERR(dev);
-    int rc = hd520_device_probe(pdev, id);
+    rc = hd520_device_probe(pdev, id);
     if (rc) goto put;
     INIT_DELAYED_WORK(&hd520.retire_work, intel_display_work);
     dev->dev_private = drmm_kzalloc(dev, sizeof(struct intel_crtc), GFP_KERNEL);
@@ -377,13 +370,8 @@ static int intel_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     if (!rc) rc = drm_dev_register(dev, 0);
     if (!rc) {
         pci_set_drvdata(pdev, dev);
-        rc = drm_client_init(dev, &hd520.client, "fbdev", &intel_client_funcs);
-        if (!rc) {
-            drm_client_register(&hd520.client);
-            return 0;
-        }
-        drm_dev_unregister(dev);
-        pci_set_drvdata(pdev, NULL);
+        drm_fbdev_shmem_setup(dev, 32);
+        return 0;
     }
     hd520_device_stop();
 put:

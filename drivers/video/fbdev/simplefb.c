@@ -2,7 +2,6 @@
 #include <linux/init.h>
 #include <linux/aperture.h>
 #include <linux/platform_device.h>
-#include <linux/pci.h>
 #include <linux/string.h>
 #include <linux/errno.h>
 #include <linux/fb.h>
@@ -204,29 +203,9 @@ static const struct fb_ops simplefb_ops = {
     .fb_destroy = simplefb_destroy,
 };
 
-/* Match the actual scanout aperture. Firmware may also hand us ordinary RAM
- * with no corresponding PCI function, or a secondary display adapter. */
-static struct pci_dev *simplefb_pci_parent(const struct fb_fix_screeninfo *fix)
-{
-    struct pci_dev *pdev = NULL;
-    while ((pdev = pci_get_device(PCI_ANY_ID, PCI_ANY_ID, pdev))) {
-        if ((pdev->class >> 16) != 0x03)
-            continue;
-        for (int bar = 0; bar < PCI_STD_NUM_BARS; ++bar) {
-            struct resource *res = pci_resource_n(pdev, bar);
-            if ((res->flags & IORESOURCE_MEM) && res->start <= fix->smem_start &&
-                res->end >= fix->smem_start && res->end - fix->smem_start >= fix->smem_len - 1)
-                return pdev;
-            if (res->flags & IORESOURCE_MEM_64)
-                ++bar;
-        }
-    }
-    return NULL;
-}
-
 static int simplefb_probe(struct platform_device *pdev)
 {
-    const struct framebuffer *fb = dev_get_platdata(&pdev->dev);
+    const struct framebuffer *fb = framebuffer_get();
     struct fb_fix_screeninfo fix;
     if (!simplefb_fix_info(fb, &fix)) return -ENODEV;
     int ret = devm_aperture_acquire_for_platform_device(pdev, fix.smem_start, fix.smem_len);
@@ -261,22 +240,8 @@ static struct platform_driver simplefb_driver = {
     .remove = simplefb_remove,
 };
 
-/* Register the firmware display before PCI graphics drivers take ownership. */
 static int __init simplefb_init(void)
 {
-    const struct framebuffer *fb = framebuffer_get();
-    struct fb_fix_screeninfo fix;
-    if (!fb->available || !simplefb_fix_info(fb, &fix)) return 0;
-    int ret = platform_driver_register(&simplefb_driver);
-    if (ret) return ret;
-    struct pci_dev *parent = simplefb_pci_parent(&fix);
-    struct platform_device *pdev = platform_device_register_data(
-        parent ? &parent->dev : NULL, "simple-framebuffer", PLATFORM_DEVID_AUTO, fb, sizeof(*fb));
-    pci_dev_put(parent);
-    if (IS_ERR(pdev)) {
-        platform_driver_unregister(&simplefb_driver);
-        return PTR_ERR(pdev);
-    }
-    return 0;
+    return platform_driver_register(&simplefb_driver);
 }
 fs_initcall(simplefb_init);

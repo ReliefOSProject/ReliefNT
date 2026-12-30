@@ -106,12 +106,6 @@ void svga_overlay_release(struct drm_file *file);
 void svga_copy_to_vram(uint64_t offset, const uint8_t *pixels, size_t bytes);
 void svga_copy_from_vram(uint8_t *pixels, uint64_t offset, size_t bytes);
 
-/* Graphics execution owner only. The console leases screen zero when KMS
- * is idle. Stop the console before retiring DMA and the command queue. */
-int svga_console_show(void);
-void svga_console_update(void);
-void svga_console_hide(void);
-void svga_console_fini(void);
 void svga_kms_restore_firmware(void);
 
 enum svga_display_type { SVGA_DISPLAY_LEGACY, SVGA_DISPLAY_OBJECT, SVGA_DISPLAY_TARGET };

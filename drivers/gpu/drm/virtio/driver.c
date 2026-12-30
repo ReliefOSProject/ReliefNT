@@ -1,4 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+#include <drm/drm_aperture.h>
+#include <drm/drm_fbdev_shmem.h>
+#include <linux/pci.h>
 #include <drm/drm_atomic_helper.h>
 #include <linux/mm.h>
 #include <drm/drm_managed.h>
@@ -41,19 +44,6 @@ static const struct virtio_device_id virtio_gpu_id_table[] = {
 };
 MODULE_DEVICE_TABLE(virtio, virtio_gpu_id_table);
 
-static int virtio_gpu_client_restore(struct drm_client_dev *client)
-{
-    drm_atomic_helper_shutdown(client->dev);
-    vg_kms_vt_release(client->dev);
-    return 0;
-}
-
-static const struct drm_client_funcs virtio_gpu_client_funcs = {
-    .owner = THIS_MODULE,
-    .restore = virtio_gpu_client_restore,
-    .unregister = drm_client_release,
-};
-
 DEFINE_DRM_GEM_FOPS(virtio_gpu_fops);
 
 const struct drm_driver vg_driver = {
@@ -71,6 +61,12 @@ static int virtio_gpu_probe(struct virtio_device *vdev)
 {
     if (!vdev->config->get || !vdev->config->set)
         return -EINVAL;
+    int ret = 0;
+    if (vdev->dev.parent && dev_is_pci(vdev->dev.parent)) {
+        ret = drm_aperture_remove_conflicting_pci_framebuffers(to_pci_dev(vdev->dev.parent),
+                                                              &vg_driver);
+        if (ret) return ret;
+    }
     struct drm_device *dev = drm_dev_alloc(&vg_driver, vdev->dev.parent);
     if (IS_ERR(dev))
         return PTR_ERR(dev);
@@ -82,7 +78,7 @@ static int virtio_gpu_probe(struct virtio_device *vdev)
     dev->dev_private = vg;
     vg->drm = dev;
     vdev->priv = dev;
-    int ret = vg_device_probe(dev, vdev);
+    ret = vg_device_probe(dev, vdev);
     if (ret)
         goto put;
     if (!render_ready(dev))
@@ -93,12 +89,8 @@ static int virtio_gpu_probe(struct virtio_device *vdev)
     if (!ret)
         ret = drm_dev_register(dev, 0);
     if (!ret) {
-        ret = drm_client_init(dev, &vg->client, "fbdev", &virtio_gpu_client_funcs);
-        if (!ret) {
-            drm_client_register(&vg->client);
-            return 0;
-        }
-        drm_dev_unregister(dev);
+        drm_fbdev_shmem_setup(dev, 32);
+        return 0;
     }
     vg_device_stop(dev);
 put:

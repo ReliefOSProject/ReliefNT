@@ -70,7 +70,6 @@ static void vmw_fence_work(struct work_struct *work)
     struct svga_device *device = container_of(to_delayed_work(work), struct svga_device, retire_work);
     if (!READ_ONCE(device->ready)) return;
     svga_render_retire(64);
-    svga_console_update();
     if (READ_ONCE(device->ready))
         schedule_delayed_work(&device->retire_work, 1);
 }
@@ -361,7 +360,6 @@ static int quiesce(void *context)
         port_write(port, port_read(port));
     }
     svga_kms_vt_release();
-    svga_console_fini();
     svga_mksstat_fini();
     svga_host_fini();
     svga_execbuf_fini();

@@ -75,19 +75,8 @@ int vg_get_scanout_buffer(struct drm_plane *plane, struct drm_scanout_buffer *sb
         fatal->x = out->x;
         fatal->y = out->y;
         fatal->virgl = resource->virgl;
-        fatal->bind = false;
         sb->format = fb->format;
-    } else {
-        void *pixels;
-        if (i || !vg_console_snapshot(vg, &pixels, &fatal->resource, &fatal->width,
-                                      &fatal->height)) return -ENODEV;
-        fatal->pixels = pixels;
-        fatal->pitch = fatal->width * 4;
-        fatal->x = fatal->y = 0;
-        fatal->virgl = false;
-        fatal->bind = true;
-        sb->format = drm_format_info(DRM_FORMAT_XRGB8888);
-    }
+    } else return -ENODEV;
     if (fatal->height > VG_MAX_HEIGHT || fatal->width > VG_MAX_WIDTH) return -EINVAL;
     for (u32 row = 0; row < fatal->height; ++row) {
         fatal->left[row] = UINT32_MAX;
@@ -159,12 +148,6 @@ void vg_panic_flush(struct drm_plane *plane)
 {
     struct vg_device *vg = to_vg(plane->dev);
     if(!vg->fatal.active || vg->fatal.failed)return;
-    if(vg->fatal.bind) {
-        struct virtio_gpu_set_scanout bind={.hdr.type=VIRTIO_GPU_CMD_SET_SCANOUT,
-            .r={0,0,vg->fatal.width,vg->fatal.height},.scanout_id=vg->fatal.scanout,.resource_id=vg->fatal.resource};
-        if(!exchange(vg, &bind,sizeof(bind)))return;
-        vg->fatal.bind=false;
-    }
     for(uint32_t row=0;row<vg->fatal.height;) {
         if(vg->fatal.left[row]>=vg->fatal.right[row]){++row;continue;}
         uint32_t end=row+1;

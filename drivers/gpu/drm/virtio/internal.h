@@ -49,14 +49,6 @@ struct virtio_gpu_output {
     uint32_t hot_x, hot_y, x, y, sequence;
     bool enabled;
 };
-struct vg_console {
-    void *pixels;
-    dma_addr_t pixels_dma;
-    uint32_t resource,width,height;
-    uint64_t generation;
-    struct framebuffer_damage pending;
-    bool active, restore_pending;
-};
 struct vg_panic {
     struct drm_gem_object *scanout_bo;
     void *command;
@@ -64,18 +56,16 @@ struct vg_panic {
     uint8_t *pixels;
     uint32_t resource,width,height,pitch,x,y,scanout;
     uint32_t left[VG_MAX_HEIGHT],right[VG_MAX_HEIGHT];
-    bool active,virgl,bind,failed;
+    bool active,virgl,failed;
 };
 struct virtio_gpu_vq {
     struct virtqueue *vq;
     spinlock_t qlock;
 };
 struct vg_device {
-    struct drm_client_dev client;
     struct delayed_work retire_work;
     struct drm_device *drm;
     struct virtio_gpu_output outputs[VIRTIO_GPU_MAX_SCANOUTS];
-    struct vg_console console;
     struct vg_panic fatal;
     struct device *dev;
     struct virtio_device *vdev;
@@ -183,23 +173,6 @@ uint64_t vg_clock_us(void);
  * @return Zero or errno. Task context, cached data published after response.
  */
 int vg_display_refresh(struct vg_device *vg);
-/** @brief Allocate kernel-owned console DMA and its 2D resource before ready.
- * @return Zero or errno; init task context, no persistent external module pin.
- */
-int vg_console_start(struct vg_device *vg);
-/** @brief Free console backing after observed GPU reset; task context only. */
-void vg_console_stop(struct vg_device *vg);
-/** @brief Publish retained console pixels from task context.
- * @param restore Bind scanout zero after KMS releases all outputs.
- * @return Zero or hardware errno; ordinary updates coalesce CPU damage.
- */
-int vg_console_update(struct vg_device *vg, bool restore);
-/** @brief Borrow the retained console's immutable geometry for fatal output.
- * @param pixels CPU DMA pointer output. @param resource Host ID output.
- * @param width Surface width output. @param height Surface height output.
- * @return True when initialized; fatal owner only, peers stopped, never resumes.
- */
-bool vg_console_snapshot(struct vg_device *vg, void **pixels,uint32_t *resource,uint32_t *width,uint32_t *height);
 /** @brief Preallocate fatal command DMA and reserve a control chain before ready.
  * @return Zero or errno; init context before ordinary submissions.
  */

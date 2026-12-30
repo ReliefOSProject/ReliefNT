@@ -1,4 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+#include <drm/drm_aperture.h>
+#include <drm/drm_fbdev_shmem.h>
+#include <linux/pci.h>
 #include <asm/current.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_managed.h>
@@ -222,19 +225,6 @@ static const struct pci_device_id svga_pci_ids[] = {
 };
 MODULE_DEVICE_TABLE(pci, svga_pci_ids);
 
-static int vmw_client_restore(struct drm_client_dev *client)
-{
-    drm_atomic_helper_shutdown(client->dev);
-    svga_kms_vt_release();
-    return 0;
-}
-
-static const struct drm_client_funcs vmw_client_funcs = {
-    .owner = THIS_MODULE,
-    .restore = vmw_client_restore,
-    .unregister = drm_client_release,
-};
-
 DEFINE_DRM_GEM_FOPS(vmw_fops);
 
 const struct drm_driver svga_driver = {
@@ -253,9 +243,11 @@ const struct drm_driver svga_driver = {
 /** @brief Bind a matched PCI function before publishing its primary node. */
 static int probe_display(struct pci_dev *pdev, const struct pci_device_id *id)
 {
+    int rc = drm_aperture_remove_conflicting_pci_framebuffers(pdev, &svga_driver);
+    if (rc) return rc;
     struct drm_device *dev = drm_dev_alloc(&svga_driver, &pdev->dev);
     if (IS_ERR(dev)) return PTR_ERR(dev);
-    int rc = svga_device_probe(pdev, id);
+    rc = svga_device_probe(pdev, id);
     if (rc) goto put;
     pci_set_drvdata(pdev, dev);
     if (!render_ready(dev)) dev->driver_features &= ~DRIVER_RENDER;
@@ -265,12 +257,8 @@ static int probe_display(struct pci_dev *pdev, const struct pci_device_id *id)
     if (!rc) rc = vmw_vkms_init(dev);
     if (!rc) rc = drm_dev_register(dev, 0);
     if (!rc) {
-        rc = drm_client_init(dev, &svga.client, "fbdev", &vmw_client_funcs);
-        if (!rc) {
-            drm_client_register(&svga.client);
-            return 0;
-        }
-        drm_dev_unregister(dev);
+        drm_fbdev_shmem_setup(dev, 32);
+        return 0;
     }
     svga_device_stop();
     pci_set_drvdata(pdev, NULL);

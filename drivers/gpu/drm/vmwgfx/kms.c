@@ -158,7 +158,6 @@ static void claim_display(void)
         firmware = read_mode();
         firmware_saved = true;
     }
-    svga_console_hide();
     if (legacy_has_topology()) {
         firmware_display_id = svga_read(SVGA_REG_DISPLAY_ID);
         firmware_output_count = svga_read(SVGA_REG_NUM_GUEST_DISPLAYS);
@@ -190,12 +189,6 @@ static void restore_display(void)
     if (svga.fifo.fault)
         return;
     if (svga_screen_type() != SVGA_DISPLAY_LEGACY) {
-        /* Keep the render transport live across VT handoff. */
-        if (svga.ready) {
-            int ret = svga_console_show();
-            if (ret && ret != -ENODEV)
-                console_warn("[svga] console scanout unavailable: %d", ret);
-        }
         return;
     }
     write_mode(firmware);

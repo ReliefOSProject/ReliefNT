@@ -141,10 +141,6 @@ int vg_device_probe(struct drm_device *dev, struct virtio_device *vdev)
     }
     if(vg->virgl && !vg->capset_count){rc=-EOPNOTSUPP;goto failed;}
     rc=vg_display_refresh(vg);if(rc)goto failed;
-    if (!dev->primary->index) {
-        rc = vg_console_start(vg);
-        if (rc) goto failed;
-    }
     WRITE_ONCE(vg->ready, true);
     console_info("[virtio-gpu] ready %s outputs=%u virgl=%u capsets=%u\n",
                  virtio_bus_name(vdev), vg->scanout_count, vg->virgl, vg->capset_count);
@@ -175,7 +171,6 @@ void vg_device_stop(struct drm_device *dev)
         drm_gem_object_put(vg->outputs[i].cursor);
         vg->outputs[i] = (struct virtio_gpu_output){0};
     }
-    vg_console_stop(vg);
     vg_panic_stop(vg);
     drm_dev_put(dev);
 }
@@ -207,7 +202,6 @@ uint32_t vg_process_retirements(struct drm_device *dev, uint32_t budget)
     }
     if(!vg->fault) {
         if(__atomic_exchange_n(&vg->display_changed,false,__ATOMIC_ACQ_REL)) (void)vg_display_refresh(vg);
-        (void)vg_console_update(vg, false);
     }
     vg->reaping=false;return count;
 }

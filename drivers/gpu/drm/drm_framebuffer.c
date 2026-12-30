@@ -22,6 +22,11 @@ int drm_framebuffer_check_src_coords(uint32_t src_x, uint32_t src_y,
 const struct drm_format_info *drm_format_info(uint32_t format)
 {
     static const struct drm_format_info formats[] = {
+        {.format = DRM_FORMAT_XBGR8888, .depth = 24, .num_planes = 1, .cpp = {4}},
+        {.format = DRM_FORMAT_RGB888, .depth = 24, .num_planes = 1, .cpp = {3}},
+        {.format = DRM_FORMAT_RGB565, .depth = 16, .num_planes = 1, .cpp = {2}},
+        {.format = DRM_FORMAT_XRGB1555, .depth = 15, .num_planes = 1, .cpp = {2}},
+        {.format = DRM_FORMAT_XRGB2101010, .depth = 30, .num_planes = 1, .cpp = {4}},
         {.format = DRM_FORMAT_XRGB8888, .depth = 24, .num_planes = 1, .cpp = {4}},
         {.format = DRM_FORMAT_BGRX8888, .depth = 24, .num_planes = 1, .cpp = {4}},
         {.format = DRM_FORMAT_ARGB8888, .depth = 32, .num_planes = 1, .cpp = {4}},

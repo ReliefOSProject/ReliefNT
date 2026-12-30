@@ -4,6 +4,15 @@
 #include "../../../console/internal.h"
 
 static struct fb_info *console_fb;
+static struct framebuffer firmware_fb;
+
+/* Only a virtual fbdev needs an explicit flush after console writes. */
+void fbcon_update_screen(void)
+{
+    struct fb_info *info = console_fb;
+    if (info && (info->flags & FBINFO_VIRTFB) && info->fbops->fb_sync)
+        info->fbops->fb_sync(info);
+}
 
 /** @brief Adopt the primary fbdev surface without changing early memory reservations. */
 int fbcon_fb_registered(struct fb_info *info)
@@ -12,6 +21,7 @@ int fbcon_fb_registered(struct fb_info *info)
     if (info->node || !info->screen_base || info->fix.visual != FB_VISUAL_TRUECOLOR ||
         (var->bits_per_pixel != 32 && var->bits_per_pixel != 24) ||
         (u64)info->fix.line_length * var->yres > info->screen_size) return 0;
+    firmware_fb = fb;
     console_fb = info;
     if (fb.available && (void *)fb.pixels == (void *)info->screen_base) return 0;
     console_disable_framebuffer();
@@ -40,7 +50,11 @@ void fbcon_fb_unregistered(struct fb_info *info)
 {
     if (console_fb != info) return;
     console_disable_framebuffer();
-    fb.available = false;
-    fb.pixels = NULL;
     console_fb = NULL;
+    if (info->flags & FBINFO_VIRTFB) {
+        fb = firmware_fb;
+    } else {
+        fb.available = false;
+        fb.pixels = NULL;
+    }
 }

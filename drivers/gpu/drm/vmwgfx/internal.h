@@ -29,7 +29,6 @@ struct vmw_display_unit {
 struct svga_device {
     struct vmw_display_unit *units;
     struct drm_private_obj *topology;
-    struct drm_client_dev client;
     struct drm_property *hotplug_mode_update_property;
     struct delayed_work retire_work;
     u64 fence_context, fence_seqno;

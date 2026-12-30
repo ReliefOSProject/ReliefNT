@@ -1,6 +1,7 @@
 #include <linux/spinlock.h>
 #include <reliefnt/export.h>
 #include "internal.h"
+#include "../fbdev/core/fb_internal.h"
 
 static struct framebuffer_damage framebuffer_damage;
 static DEFINE_RAW_SPINLOCK(framebuffer_damage_lock);
@@ -46,6 +47,7 @@ void framebuffer_present_region(uint32_t x, uint32_t y, uint32_t width, uint32_t
     if (width > fb.width - x) width = fb.width - x;
     if (height > fb.height - y) height = fb.height - y;
     framebuffer_record_damage((struct framebuffer_damage){x, y, x + width, y + height});
+    fbcon_update_screen();
 }
 
 void framebuffer_present(void)

@@ -233,6 +233,8 @@ static int bochs_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     if (size < 4 * 1024 * 1024) return -ENOMEM;
     int rc = pcim_enable_device(pdev);
     if (rc) return rc;
+    rc = drm_aperture_remove_conflicting_pci_framebuffers(pdev, &bochs_driver);
+    if (rc) return rc;
     struct bochs_device *bochs = devm_drm_dev_alloc(&pdev->dev, &bochs_driver,
                                                     struct bochs_device, dev);
     if (IS_ERR(bochs)) return PTR_ERR(bochs);
@@ -257,8 +259,6 @@ static int bochs_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     rc = drmm_vram_helper_init(dev, pci_resource_start(pdev, 0), bochs->fb_size);
     if (rc) return rc;
     rc = bochs_kms_init(bochs);
-    if (rc) return rc;
-    rc = drm_aperture_remove_conflicting_pci_framebuffers(pdev, &bochs_driver);
     if (rc) return rc;
     rc = pcim_request_region(pdev, 0, bochs_driver.name);
     if (rc) return rc;
