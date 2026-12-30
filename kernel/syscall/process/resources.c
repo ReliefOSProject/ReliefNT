@@ -6,7 +6,7 @@
  * @param task Current task. @param address User output. @param size Bytes.
  * @return Zero, EFAULT, or the private prerequisite-contention marker.
  */
-static int resource_prepare_output(struct task *task, uint64_t address, uint64_t size)
+static int resource_prepare_output(struct task_struct *task, uint64_t address, uint64_t size)
 {
     if (!task) return 0;
     int ret = swap_prepare_user_range(task, address, size, true);
@@ -25,7 +25,7 @@ static void syscall_rusage_cpu_time(uint64_t ticks, struct linux_timeval *out)
 
 int64_t syscall_getrusage(uint64_t who_arg, uint64_t usage_ptr)
 {
-    struct task *task = sched_current_task();
+    struct task_struct *task = sched_current_task();
     struct linux_rusage usage = {0};
     int32_t who = (int32_t)who_arg;
     if (task && usage_ptr) {
@@ -67,7 +67,7 @@ int64_t syscall_sysinfo(uint64_t info_ptr)
 
 int64_t syscall_times(uint64_t tms_ptr)
 {
-    struct task *task = sched_current_task();
+    struct task_struct *task = sched_current_task();
     if (!task) return -RELIEFOS_EFAULT;
     if (tms_ptr) {
         int prep=resource_prepare_output(task,tms_ptr,sizeof(struct linux_tms));if(prep)return prep;

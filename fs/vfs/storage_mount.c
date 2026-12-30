@@ -2,7 +2,6 @@
 #include "storage_backend.h"
 #include "../../block/core/storage_internal.h"
 #include <linux/errno.h>
-#include <reliefnt/fs_type.h>
 #include <reliefnt/fuse.h>
 #include <reliefnt/heap.h>
 #include "mount_internal.h"
@@ -16,7 +15,7 @@
  * Shared instances accept only identical options. Serialized execution,
  * no graph lock, provider callback, allocation or persistent metadata change.
  */
-int storage_mount_fat_options(struct vfs_mount *mount, const char *options,
+int storage_mount_fat_options(struct mount *mount, const char *options,
                               uint32_t uid, uint32_t gid, uint32_t mask)
 {
     if (!mount) return -EINVAL;
@@ -71,10 +70,10 @@ void storage_volume_mount_put(struct storage_volume *volume)
 
 /** @copydoc storage_new_tmpfs_mount */
 int storage_new_tmpfs_mount(const char *source,uint64_t flags,const char *options,
-                               uint32_t uid,uint32_t gid,struct vfs_mount **out)
+                               uint32_t uid,uint32_t gid,struct mount **out)
 {
     if(!out)return -EINVAL;*out=NULL;
-    const uint64_t supported=MS_RDONLY|MS_NOSUID|MS_NODEV|MS_NOEXEC|MS_SYNCHRONOUS|MS_DIRSYNC|
+    const uint64_t supported=MS_RDONLY|MS_NOSUID|MS_NODEV|MS_NOEXEC|MS_NOSYMFOLLOW|MS_SYNCHRONOUS|MS_DIRSYNC|
         MS_NOATIME|MS_NODIRATIME|MS_RELATIME|MS_STRICTATIME|MS_LAZYTIME;
     if(flags&~supported)return -EOPNOTSUPP;
     struct storage_volume *volume=kernel_malloc(sizeof(*volume));
@@ -108,7 +107,7 @@ int storage_new_tmpfs_mount(const char *source,uint64_t flags,const char *option
  * its filesystem and block owner. All failed constructors retire both references
  * without touching a preexisting mounted instance. No callback lock spans I/O.
  */
-static int storage_new_optical_mount(uint32_t disk_id,const char *filesystem,uint64_t flags,struct vfs_mount **out)
+static int storage_new_optical_mount(uint32_t disk_id,const char *filesystem,uint64_t flags,struct mount **out)
 {
     if(filesystem && __builtin_strcmp(filesystem,"iso9660"))return -EINVAL;
     struct block_device_ref ref={0};int rc=storage_disk_block_get(disk_id,&ref);if(rc)return rc;
@@ -150,7 +149,7 @@ static int storage_new_optical_mount(uint32_t disk_id,const char *filesystem,uin
  * instances are reused with compatible readonly policy. Failed fresh instances
  * release every native/device reference without affecting another live mount.
  */
-static int storage_new_whole_mount(uint32_t disk,const char *filesystem,uint64_t flags,struct vfs_mount **out)
+static int storage_new_whole_mount(uint32_t disk,const char *filesystem,uint64_t flags,struct mount **out)
 {
     if(!filesystem || !filesystem[0])return -EINVAL;
     int rc=storage_acquire_task_io();if(rc)return rc;
@@ -160,7 +159,7 @@ static int storage_new_whole_mount(uint32_t disk,const char *filesystem,uint64_t
     for(uint32_t i=0;i<STORAGE_MAX_VOLUMES;++i) {
         struct storage_volume *candidate=&g_volumes[i];
         if(!candidate->ready || candidate->tmpfs || storage_volume_device_number(candidate)!=device)continue;
-        if(!candidate->fs_type.type || __builtin_strcmp(candidate->fs_type.type->name,filesystem))rc=-EINVAL;
+        if(!candidate->fs_type || __builtin_strcmp(candidate->fs_type->name,filesystem))rc=-EINVAL;
         else if((candidate->mount_flags^flags)&MS_RDONLY)rc=-EBUSY;
         else volume=candidate;
         break;
@@ -199,13 +198,13 @@ static int storage_new_whole_mount(uint32_t disk,const char *filesystem,uint64_t
  * Execution ownership required; no graph/module lock spans backend I/O.
  */
 int storage_new_block_mount(uint32_t disk,uint32_t partition,const char *filesystem,
-                               uint64_t flags,struct vfs_mount **out)
+                               uint64_t flags,struct mount **out)
 {
     if(!out)return -EINVAL;*out=NULL;
 #ifdef CONFIG_FUSE_FS
     if (fuse_disk_busy(disk,(int32_t)partition)) return -EBUSY;
 #endif
-    const uint64_t supported=MS_RDONLY|MS_NOSUID|MS_NODEV|MS_NOEXEC|MS_SYNCHRONOUS|MS_DIRSYNC|
+    const uint64_t supported=MS_RDONLY|MS_NOSUID|MS_NODEV|MS_NOEXEC|MS_NOSYMFOLLOW|MS_SYNCHRONOUS|MS_DIRSYNC|
         MS_NOATIME|MS_NODIRATIME|MS_RELATIME|MS_STRICTATIME|MS_LAZYTIME;
     if(flags&~supported)return -EOPNOTSUPP;
     if(disk&STORAGE_BLOCK_OPTICAL_BIT)

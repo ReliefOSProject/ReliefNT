@@ -1,3 +1,4 @@
+#include <linux/spinlock.h>
 #include <reliefnt/swap.h>
 #include "internal.h"
 #include <reliefnt/cgroup.h>
@@ -14,7 +15,7 @@ extern void sched_oom_membership_changed(void) __attribute__((weak));
  * link is unlinked; independent waits remain. No unrelated spinlock may be held.
  * Production links this helper; detached scheduler fixtures may omit it.
  */
-extern void memory_headroom_exec_cancel(struct task *task) __attribute__((weak));
+extern void memory_headroom_exec_cancel(struct task_struct *task) __attribute__((weak));
 #endif
 
 
@@ -24,7 +25,7 @@ void sched_truncate_file_mappings(const struct storage_node *node, uint64_t size
     /* The execution lock pins task/VMA lifetimes and excludes concurrent
      * faults, fork and exec. Duplicate CLONE_VM entries are harmless. */
     for (uint32_t i = 0; i < task_count; ++i) {
-        struct task *task = tasks[i];
+        struct task_struct *task = tasks[i];
         if (task && task->kind == TASK_KIND_USER &&
             !(task->flags & TASK_FLAG_RESOURCES_RELEASED))
             syscall_mm_truncate_file(task, node, size);
@@ -36,7 +37,7 @@ void sched_truncate_file_mappings(const struct storage_node *node, uint64_t size
  */
 void sched_set_task_image(uint32_t pid, const void *image, size_t image_len)
 {
-    struct task *task = sched_find(pid);
+    struct task_struct *task = sched_find(pid);
     if (!task) {
         return;
     }
@@ -49,7 +50,7 @@ void sched_set_task_image(uint32_t pid, const void *image, size_t image_len)
  */
 void sched_set_task_image_node(uint32_t pid, const struct storage_node *node)
 {
-    struct task *task = sched_find(pid);
+    struct task_struct *task = sched_find(pid);
     if (!task) {
         return;
     }
@@ -72,7 +73,7 @@ void sched_set_task_path(uint32_t pid, const char *path)
  * @param data Packed NUL-terminated strings. @param data_len Valid packed bytes.
  * @return Zero, -EINVAL for invalid metadata, -E2BIG, or -ENOMEM.
  */
-int sched_copy_task_exec_params(struct task *task,
+int sched_copy_task_exec_params(struct task_struct *task,
                                 uint32_t argc, char *const argv[],
                                 uint32_t envc, char *const envp[],
                                 const char *data, uint32_t data_len)
@@ -133,7 +134,7 @@ int sched_set_task_exec_params(uint32_t pid, uint32_t argc, char *const argv[],
  * scheduler_lock; takes it for signals and the leader handover. Success
  * resets the saved FS/GS bases and GS selector before the new image can run.
  */
-int sched_prepare_exec_current(struct task *task)
+int sched_prepare_exec_current(struct task_struct *task)
 {
     int result = syscall_unshare_task_files(task);
     if (result < 0) return result;
@@ -143,10 +144,10 @@ int sched_prepare_exec_current(struct task *task)
         task->rseq_sig = 0;
     }
     uint32_t group = sched_task_tgid(task);
-    struct task *leader = sched_find(group);
+    struct task_struct *leader = sched_find(group);
     bool pending = false;
     for (uint32_t i = 0; i < task_count; ++i) {
-        struct task *other = tasks[i];
+        struct task_struct *other = tasks[i];
         if (other == task || sched_task_tgid(other) != group) continue;
         if (other->state != TASK_EXITED) sched_exit(other->pid, 0);
         if (other->state != TASK_EXITED || other->running_cpu != SCHED_CPU_NONE) pending = true;
@@ -162,25 +163,27 @@ int sched_prepare_exec_current(struct task *task)
     int cleanup = futex_task_exit_step(task);
     if (cleanup == 0 || cleanup == SWAP_STORAGE_CONTENDED) return -EAGAIN;
     if (cleanup != 1) return cleanup < 0 ? cleanup : -EIO;
+    *sched_futex_exit_cursor(task) = (struct futex_exit_cursor){0};
+    __atomic_store_n(&task->futex_state, FUTEX_STATE_OK, __ATOMIC_RELEASE);
 #else
-    futex_task_exit(task);
+    futex_exec_release(task);
 #endif
     task->robust_list = 0;
     sched_timer_clear(task);
     uint64_t signal_flags;
-    kernel_spin_lock_irqsave(&scheduler_lock, &signal_flags);
+    raw_spin_lock_irqsave(&scheduler_lock, signal_flags);
     kernel_signal_detach_process(task);
-    kernel_spin_unlock_irqrestore(&scheduler_lock, signal_flags);
+    raw_spin_unlock_irqrestore(&scheduler_lock, signal_flags);
     if (leader) {
         task->alarm_deadline = leader->alarm_deadline;
         task->alarm_interval_ns = leader->alarm_interval_ns;
         task->alarm_last_expiry = leader->alarm_last_expiry;
     }
-    const struct task *tracer = sched_find(task->ptrace_tracer_pid);
+    const struct task_struct *tracer = sched_find(task->ptrace_tracer_pid);
     task->ptrace_exec_old_tid = tracer ? pid_namespace_task_nr(task, tracer->pid_ns) : 0;
     if (leader && leader != task) {
         uint64_t flags;
-        kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+        raw_spin_lock_irqsave(&scheduler_lock, flags);
         uint32_t old_tid = task->pid;
         task->parent_pid = leader->parent_pid;
         task->parent_exit_signal = leader->parent_exit_signal;
@@ -221,7 +224,7 @@ int sched_prepare_exec_current(struct task *task)
         }
         current_pid[scheduler_cpu_index()] = group;
         current_task[scheduler_cpu_index()] = task;
-        kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+        raw_spin_unlock_irqrestore(&scheduler_lock, flags);
         if (cgroup2_kick) cgroup2_kick();
     }
     if (task->shared_sighand) {
@@ -248,7 +251,7 @@ int sched_prepare_exec_current(struct task *task)
  * OOM holder snapshots and old-MM headroom identity. No scheduler or unrelated
  * spinlock spans wait unlink or any provider callback.
  */
-void sched_exec_replace_mm(struct task *task, const struct address_space *replacement)
+void sched_exec_replace_mm(struct task_struct *task, const struct mm_struct *replacement)
 {
 #ifdef CONFIG_SWAP
     /* This is past exec's last fallible check, before the old root can be

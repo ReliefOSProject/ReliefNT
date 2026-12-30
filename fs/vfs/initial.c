@@ -1,10 +1,11 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+#include <linux/nsproxy.h>
 #include "mount_internal.h"
 #include <reliefnt/permissions.h>
 #include <reliefnt/export.h>
 #include <linux/stat.h>
 
-static struct vfs_namespace system_namespace;
+static struct mnt_namespace system_namespace;
 static bool system_published;
 
 /** @brief Borrow the published initial namespace without taking a reference.
@@ -12,7 +13,7 @@ static bool system_published;
  * Caller owns execution; no allocation, lock or callback occurs. Paths retain
  * their own mounts independently of this borrowed namespace pointer.
  */
-struct vfs_namespace *vfs_system_namespace(void)
+struct mnt_namespace *vfs_system_namespace(void)
 {return system_published && system_namespace.root ? &system_namespace : NULL;}
 
 EXPORT_SYMBOL(vfs_system_namespace);
@@ -27,8 +28,8 @@ EXPORT_SYMBOL(vfs_system_namespace);
  * skipped. All temporary paths retire on failure; a successfully created empty
  * directory may remain. Exclusive boot execution; no locks span callbacks.
  */
-static int initial_mountpoint(const struct vfs_path *root,
-                              const struct vfs_boot_mount *request,struct vfs_path *point)
+static int initial_mountpoint(const struct path *root,
+                              const struct vfs_boot_mount *request,struct path *point)
 {
     struct vfs_lookup_policy policy={.flags=VFS_LOOKUP_FOLLOW|
         (request->create_directory ? VFS_LOOKUP_MISSING : 0)};
@@ -37,9 +38,9 @@ static int initial_mountpoint(const struct vfs_path *root,
     if(rc==-ENOENT && request->skip_missing_target)return 0;
     if(!rc && found.missing) {
         const struct reliefos_permissions mode={0755,0,0};
-        rc=vfs_path_create_node(&found.path,found.last,LINUX_S_IFDIR,&mode,NULL,point);
+        rc=vfs_path_create_node(&found.path,found.last,S_IFDIR,&mode,NULL,point);
     } else if(!rc) {
-        *point=found.path;found.path=(struct vfs_path){0};
+        *point=found.path;found.path=(struct path){0};
     }
     vfs_path_put(&found.path);
     if(!rc && vfs_path_node(point)->type!=RELIEFOS_FS_TYPE_DIR)rc=-ENOTDIR;
@@ -57,7 +58,7 @@ static int initial_mountpoint(const struct vfs_path *root,
  * on the retry queue; created empty directories may remain. An existing graph
  * returns EBUSY. Exclusive boot execution; no graph/module lock spans I/O.
  */
-int vfs_system_bootstrap(int (*create_root)(void *,struct vfs_mount **),void *root_context,
+int vfs_system_bootstrap(int (*create_root)(void *,struct mount **),void *root_context,
                             const struct vfs_boot_mount *mounts,size_t count)
 {
     if(system_namespace.root)return -EBUSY;
@@ -65,12 +66,12 @@ int vfs_system_bootstrap(int (*create_root)(void *,struct vfs_mount **),void *ro
     for(size_t i=0;i<count;++i)
         if(!mounts[i].create || !mounts[i].target || mounts[i].target[0]!='/')return -EINVAL;
     system_published=false;
-    struct vfs_mount *mount=NULL;
+    struct mount *mount=NULL;
     int rc=create_root(root_context,&mount);
     if(!rc)rc=vfs_namespace_init(&system_namespace,mount);
     vfs_mount_put(mount);
     for(size_t i=0;!rc && i<count;++i) {
-        struct vfs_path root={0},point={0};
+        struct path root={0},point={0};
         rc=vfs_namespace_root(&system_namespace,&root);
         if(!rc)rc=initial_mountpoint(&root,&mounts[i],&point);
         if(!rc && !vfs_path_valid(&point)){vfs_path_put(&root);continue;}
@@ -83,5 +84,8 @@ int vfs_system_bootstrap(int (*create_root)(void *,struct vfs_mount **),void *ro
         vfs_namespace_abort_bootstrap(&system_namespace);
         return rc;
     }
+    mnt_ns_tree_add(&system_namespace);
+    init_nsproxy.mnt_ns = &system_namespace;
+    get_mnt_ns(init_nsproxy.mnt_ns);
     system_published=true;return 0;
 }

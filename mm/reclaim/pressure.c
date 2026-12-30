@@ -19,10 +19,10 @@
 /* Focused standalone fixtures may omit the reporting producer. The native
  * kernel links stats.o and its proc consumers unconditionally. */
 extern void memory_event_add(enum memory_event, uint64_t) __attribute__((weak));
-extern uint64_t address_space_user_page_phys(const struct address_space *, uint64_t)
+extern uint64_t address_space_user_page_phys(const struct mm_struct *, uint64_t)
     __attribute__((weak));
 extern bool mm_has_lazy_free_pages(void) __attribute__((weak));
-extern bool memory_reclaim_lazy_free_page(struct task *, uint64_t) __attribute__((weak));
+extern bool memory_reclaim_lazy_free_page(struct task_struct *, uint64_t) __attribute__((weak));
 #ifdef CONFIG_SWAP
 extern void swap_get_stats(struct swap_stats *) __attribute__((weak));
 #endif
@@ -35,7 +35,7 @@ static struct pressure_cursor foreground_cursor, foreground_no_oom_cursor, backg
 static bool pressure_active, background_active;
 static enum pressure_stall_cause last_stall;
 static struct {
-    struct task *task;
+    struct task_struct *task;
     uint64_t cr3, fault_page, rip, instruction_page, instruction_end, recent[4];
 } fault_scope;
 
@@ -44,7 +44,7 @@ static struct {
  * @param rip Interrupted instruction address. @param address Faulting byte.
  * Only scalar identities survive until the matching scope end; no pin is added.
  */
-void memory_reclaim_fault_scope_begin(struct task *task, uint64_t rip, uint64_t address)
+void memory_reclaim_fault_scope_begin(struct task_struct *task, uint64_t rip, uint64_t address)
 {
     if (!kernel_execution_is_outermost() || !task || task != sched_current_task()) return;
     fault_scope.task = task;
@@ -64,7 +64,7 @@ void memory_reclaim_fault_scope_end(void)
  * @param as Execution-owned candidate root. @param page Aligned user address.
  * @return True when this page is excluded for the active fault transaction.
  */
-static bool pressure_fault_excluded(const struct address_space *as, uint64_t page)
+static bool pressure_fault_excluded(const struct mm_struct *as, uint64_t page)
 {
     return fault_scope.cr3 && as->cr3 == fault_scope.cr3 &&
            (page == fault_scope.fault_page || page == fault_scope.instruction_page ||
@@ -140,12 +140,12 @@ static void pressure_prepare_swap(struct pressure_cursor *cursor, struct cgroup 
  * @return Two on a candidate, one to advance, zero at the end, or an errno.
  */
 static int pressure_next_user_page(struct pressure_cursor *cursor,
-                                   struct task **owner, uint64_t *page)
+                                   struct task_struct **owner, uint64_t *page)
 {
-    struct task *task = sched_task_at(cursor->task_index);
+    struct task_struct *task = sched_task_at(cursor->task_index);
     if (!task) return 0;
-    struct address_space *as = sched_task_as(task);
-    struct task *self = sched_current_task();
+    struct mm_struct *as = sched_task_as(task);
+    struct task_struct *self = sched_current_task();
     if (!task->pid || task->kind != TASK_KIND_USER || task->state == TASK_EXITED ||
         (task->flags & TASK_FLAG_RESOURCES_RELEASED) || !as->cr3 ||
         ((cursor->flags & MEMORY_RECLAIM_NO_SELF_MM) && self &&
@@ -178,9 +178,9 @@ static int pressure_next_user_page(struct pressure_cursor *cursor,
  * @param task Live user owner. @param page Candidate virtual page.
  * @param group Optional charging subtree. @return True if eligible for inspection.
  */
-static bool pressure_eligible(struct task *task, uint64_t page, struct cgroup *group)
+static bool pressure_eligible(struct task_struct *task, uint64_t page, struct cgroup *group)
 {
-    struct address_space *as = sched_task_as(task);
+    struct mm_struct *as = sched_task_as(task);
     return !pressure_fault_excluded(as, page) &&
            (!group || (address_space_user_page_phys &&
                        mm_page_charged_to(address_space_user_page_phys(as, page), group)));
@@ -300,7 +300,7 @@ static int pressure_batch(struct pressure_cursor *cursor, struct cgroup *group,
 #ifdef CONFIG_SWAP
             if (!lazy && swap_storage_busy()) { last_stall = PRESSURE_STALL_STORAGE; return -EAGAIN; }
 #endif
-            struct task *task = NULL;
+            struct task_struct *task = NULL;
             uint64_t page = 0;
             int state = pressure_next_user_page(cursor, &task, &page);
             --budget;
@@ -349,7 +349,7 @@ static int pressure_batch(struct pressure_cursor *cursor, struct cgroup *group,
                 continue;
             }
             if (swap_storage_busy()) { last_stall = PRESSURE_STALL_STORAGE; return -EAGAIN; }
-            struct task *self = (flags & MEMORY_RECLAIM_NO_SELF_MM) ? sched_current_task() : NULL;
+            struct task_struct *self = (flags & MEMORY_RECLAIM_NO_SELF_MM) ? sched_current_task() : NULL;
             --budget;
             --cursor->shared_remaining;
             int rc = swap_shmem_reclaim(pressure_fault_excluded, self ? sched_task_as(self) : NULL, group);
@@ -527,7 +527,7 @@ static void headroom_cooldown(struct pressure_headroom_state *state)
  * @return True below low unless an unchanged failed scan is cooling down, or
  * when a prior active/cooldown state needs reconciliation at high watermark.
  */
-bool memory_headroom_needed(struct task *task)
+bool memory_headroom_needed(struct task_struct *task)
 {
     if(!task || task->kind!=TASK_KIND_USER)return false;
     struct pressure_headroom_state *state=sched_pressure_headroom_state(task);
@@ -546,7 +546,7 @@ bool memory_headroom_needed(struct task *task)
 /** @brief Cancel only a task's optional refill state and its queue link.
  * @param task Execution-owned task, nullable. No MM pointer or pin is retained.
  */
-void memory_headroom_cancel(struct task *task)
+void memory_headroom_cancel(struct task_struct *task)
 {
     if(!task)return;
     struct pressure_headroom_state *state=sched_pressure_headroom_state(task);
@@ -559,7 +559,7 @@ void memory_headroom_cancel(struct task *task)
  * link is removed; independent waits, including on that queue, are untouched.
  * Called without scheduler/unrelated spinlocks; no allocation, I/O or sleep.
  */
-void memory_headroom_exec_cancel(struct task *task)
+void memory_headroom_exec_cancel(struct task_struct *task)
 {
     if(!task)return;
     struct pressure_headroom_state *state=sched_pressure_headroom_state(task);
@@ -576,12 +576,12 @@ void memory_headroom_exec_cancel(struct task *task)
  * cannot select OOM or turn a valid fault into a signal. Each gap revalidates
  * task, CR3 generation, fault identity, VMA, permissions and PTE before retry.
  */
-int memory_headroom_step(struct task *task,uint64_t rip,uint64_t address)
+int memory_headroom_step(struct task_struct *task,uint64_t rip,uint64_t address)
 {
     if(!kernel_execution_is_outermost() || !task || task!=sched_current_task() ||
        task->kind!=TASK_KIND_USER || task->state!=TASK_RUNNING)return 0;
     struct pressure_headroom_state *state=sched_pressure_headroom_state(task);
-    struct address_space *as=sched_task_as(task);
+    struct mm_struct *as=sched_task_as(task);
     if(!state || !as || !as->cr3)return 0;
     uint64_t generation=mm_context_generation_existing(as),page=address&~4095ULL;
     if(state->active && (state->cr3!=as->cr3 || state->generation!=generation ||
@@ -629,7 +629,7 @@ int memory_headroom_step(struct task *task,uint64_t rip,uint64_t address)
 void memory_pressure_poll(uint32_t budget_pages)
 {
     if (!budget_pages || !kernel_execution_is_outermost() || pressure_active) return;
-    struct task *current = sched_current_task();
+    struct task_struct *current = sched_current_task();
     if (!current || current->kind != TASK_KIND_USER || current->state != TASK_RUNNING ||
         !current->pid || sched_current_pid() != current->pid) return;
 #ifdef CONFIG_SWAP

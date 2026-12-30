@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: Apache-2.0
+config R8169
+	tristate "Realtek RTL8111/8168 and RTL8125 PCIe Ethernet"
+	default y
+	help
+	  Native driver for supported Realtek RTL8111/8168 Gigabit and RTL8125
+	  2.5 Gigabit PCIe Ethernet MAC revisions. Supports coherent DMA and
+	  standard copper autonegotiation, with software protocol checksums.
+	  Select M to build r8169.ko. The default configuration builds it in.
+
+config 8139TOO
+    tristate "Realtek RTL8139 10/100 PCI Ethernet (classic mode)"
+    default y
+    help
+      Native driver for PCI 10ec:8139, including the QEMU RTL8139 model.
+      Uses the I/O BAR, DMA32 receive ring and four transmit buffers, with
+      task-context polling and device interrupts masked. Each PCI function
+      registers a separate interface. M builds 8139too.ko for this kernel.
+      C+ descriptor mode, hardware offloads and shared INTx are not enabled.

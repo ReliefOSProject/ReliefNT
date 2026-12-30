@@ -1,3 +1,4 @@
+#include <reliefnt/lock.h>
 #include <reliefnt/export.h>
 #include "../../block/core/storage_internal.h"
 #include <reliefnt/page_cache.h>
@@ -344,9 +345,9 @@ int storage_inode_refresh(struct storage_node *node)
         return node->inode_generation ? -116 : 0;
     }
     if (!(node->flags & (STORAGE_NODE_FLAG_EXT2 | STORAGE_NODE_FLAG_TMPFS))) return 0;
-    struct linux_stat_abi info;
+    struct kstat info;
     int ret = storage_inode_stat(node, &info);
-    if (!ret) node->size = info.st_size;
+    if (!ret) node->size = info.size;
     return ret;
 }
 

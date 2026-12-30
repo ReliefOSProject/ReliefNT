@@ -23,15 +23,15 @@ static int unpack_device(const struct initramfs_entry *entry,uint64_t *out)
  * module locks or disk I/O; failure destroys the whole unpublished root.
  */
 static int unpack_member(struct unpack_context *context,const struct initramfs_entry *entry,
-                            const struct vfs_path *parent,const char *name,struct unpack_link *link,
+                            const struct path *parent,const char *name,struct unpack_link *link,
                             const char *target,struct storage_node *out)
 {
-    uint32_t parent_id=vfs_path_node(parent)->first_cluster,type=entry->mode&LINUX_S_IFMT;
+    uint32_t parent_id=vfs_path_node(parent)->first_cluster,type=entry->mode&S_IFMT;
     struct storage_node old;int rc=tmpfs_lookup_child(context->fs,parent_id,name,&old);
     bool exists=!rc;if(rc && rc!=-ENOENT)return rc;
     if(exists) {
-        struct linux_stat_abi stat;rc=tmpfs_stat(context->fs,old.first_cluster,&stat);if(rc)return rc;
-        if((!link && (stat.st_mode&LINUX_S_IFMT)==type && (type==LINUX_S_IFREG || type==LINUX_S_IFDIR)) ||
+        struct kstat stat;rc=tmpfs_stat(context->fs,old.first_cluster,&stat);if(rc)return rc;
+        if((!link && (stat.mode&S_IFMT)==type && (type==S_IFREG || type==S_IFDIR)) ||
            (link && link->node==old.first_cluster)){*out=old;return 0;}
         rc=tmpfs_unlink_child(context->fs,parent_id,name,old.type==RELIEFOS_FS_TYPE_DIR);
         if(rc)return rc;
@@ -41,7 +41,7 @@ static int unpack_member(struct unpack_context *context,const struct initramfs_e
         return rc ? rc : tmpfs_lookup_child(context->fs,parent_id,name,out);
     }
     struct reliefos_permissions value={entry->mode&07777,entry->uid,entry->gid};
-    if(type==LINUX_S_IFCHR || type==LINUX_S_IFBLK) {
+    if(type==S_IFCHR || type==S_IFBLK) {
         uint64_t device;rc=unpack_device(entry,&device);
         return rc ? rc : tmpfs_mknod_child(context->fs,parent_id,name,entry->mode,device,&value,out);
     }
@@ -64,11 +64,11 @@ static int unpack_path(struct unpack_context *context,const struct initramfs_ent
     struct vfs_lookup_result found={0};
     int rc=vfs_path_resolve(&context->ns,&context->root,&context->root,entry->name,&policy,&found);
     if(rc)return rc;
-    if(found.trailing && (entry->mode&LINUX_S_IFMT)!=LINUX_S_IFDIR)rc=-ENOTDIR;
+    if(found.trailing && (entry->mode&S_IFMT)!=S_IFDIR)rc=-ENOTDIR;
     if(!rc && (!found.last[0] || !__builtin_strcmp(found.last,".") || !__builtin_strcmp(found.last,".."))) {
-        struct vfs_path node={0};
+        struct path node={0};
         rc=vfs_path_lookup(&context->ns,&context->root,&context->root,entry->name,VFS_LOOKUP_FOLLOW,&node);
-        if(!rc && (entry->mode&LINUX_S_IFMT)!=LINUX_S_IFDIR)rc=-EISDIR;
+        if(!rc && (entry->mode&S_IFMT)!=S_IFDIR)rc=-EISDIR;
         if(!rc)*out=*vfs_path_node(&node);
         vfs_path_put(&node);
     } else if(!rc)rc=unpack_member(context,entry,&found.path,found.last,link,target,out);
@@ -83,17 +83,17 @@ static int unpack_start(void *opaque, const struct initramfs_entry *entry)
         initramfs_links_clear(context);
         return 0;
     }
-    uint32_t type = entry->mode & LINUX_S_IFMT;
-    context->member_link = type != LINUX_S_IFDIR && entry->links > 1 ?
+    uint32_t type = entry->mode & S_IFMT;
+    context->member_link = type != S_IFDIR && entry->links > 1 ?
         initramfs_link_find(context, entry) : NULL;
     if (context->member_link && context->member_link->type != type) return -EINVAL;
-    if (type == LINUX_S_IFLNK) {
+    if (type == S_IFLNK) {
         if (entry->size >= VFS_PATH_MAX) return -ENAMETOOLONG;
         context->symlink = kernel_malloc((size_t)entry->size + 1);
         return context->symlink ? 0 : -ENOMEM;
     }
     int rc = unpack_path(context, entry, context->member_link, NULL, &context->member);
-    if (!rc && type == LINUX_S_IFREG && (!context->member_link || entry->size))
+    if (!rc && type == S_IFREG && (!context->member_link || entry->size))
         rc = tmpfs_truncate(context->fs, context->member.first_cluster, 0);
     return rc;
 }
@@ -118,7 +118,7 @@ static int unpack_end(void *opaque, const struct initramfs_entry *entry)
 {
     struct unpack_context *context = opaque;
     struct storage_node *node = &context->member;
-    uint32_t type = entry->mode & LINUX_S_IFMT;
+    uint32_t type = entry->mode & S_IFMT;
     int rc = 0;
     if (context->symlink) {
         context->symlink[entry->size] = 0;
@@ -132,9 +132,9 @@ static int unpack_end(void *opaque, const struct initramfs_entry *entry)
     if (!rc) rc = tmpfs_permissions(context->fs, node->first_cluster, &value, true);
     struct linux_timespec timestamp = {entry->mtime, 0};
     if (!rc) rc = tmpfs_utimens(context->fs, node->first_cluster, &timestamp, &timestamp, true);
-    if (!rc && type == LINUX_S_IFDIR)
+    if (!rc && type == S_IFDIR)
         rc = initramfs_directory_time(context, node->first_cluster, entry->mtime);
-    if (!rc && type != LINUX_S_IFDIR && entry->links > 1 && !context->member_link)
+    if (!rc && type != S_IFDIR && entry->links > 1 && !context->member_link)
         rc = initramfs_link_add(context, entry, node);
     return rc;
 }

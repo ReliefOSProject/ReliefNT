@@ -1,3 +1,4 @@
+#include <reliefnt/lock.h>
 #include "../../block/core/storage_internal.h"
 /** @copydoc storage_node_mount_flags */
 int storage_node_mount_flags(const struct storage_node *node, uint64_t *mount_flags)

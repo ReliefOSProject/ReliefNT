@@ -1,3 +1,4 @@
+#include <reliefnt/lock.h>
 #include <reliefnt/permissions.h>
 #include <reliefnt/page_cache.h>
 /* Explicit-volume VFS adapters. Only the compatibility wrappers consult the
@@ -68,7 +69,7 @@ static int ev_read(struct storage_volume *v,const struct storage_node *node,uint
  */
 static int ev_drop_privileges(struct storage_volume *v,uint64_t ino,struct ext4_inode_view *in)
 {
-    struct task *task=sched_current_task();
+    struct task_struct *task=sched_current_task();
     if (!task || (task_initial_capabilities(task)&(1ULL<<CAP_FSETID)) || (in->mode&0170000)!=0100000) return 0;
     uint16_t remove=04000; if ((in->mode&0010) || !task_in_group(task,in->gid,false)) remove|=02000;
     if (!(in->mode&remove)) return 0;
@@ -172,15 +173,15 @@ static int ev_fsync(struct storage_volume *v)
     if (!ret) ret=storage_ext4_cache_flush(v);
     if (!ret) ret=storage_ext4_device_flush(v); return ret;
 }
-static int ev_statfs(struct storage_volume *v,struct linux_statfs_abi *out)
+static int ev_statfs(struct storage_volume *v,struct kstatfs *out)
 {
     const struct storage_ext4_super_view *s=&v->ext4.super_view;
-    *out=(struct linux_statfs_abi){.f_type=0xef53,.f_bsize=s->block_size,.f_frsize=s->block_size,
+    *out=(struct kstatfs){.f_type=0xef53,.f_bsize=s->block_size,.f_frsize=s->block_size,
         .f_blocks=s->blocks_count,.f_bfree=s->free_blocks_count,
         .f_bavail=s->free_blocks_count>s->reserved_blocks_count?s->free_blocks_count-s->reserved_blocks_count:0,
-        .f_files=s->inodes_count,.f_ffree=s->free_inodes_count,.f_namelen=255,.f_flags=LINUX_ST_VALID};
-    out->f_fsid[0]=ext4_get_le32(s->uuid)^ext4_get_le32(s->uuid+8);
-    out->f_fsid[1]=ext4_get_le32(s->uuid+4)^ext4_get_le32(s->uuid+12);
+        .f_files=s->inodes_count,.f_ffree=s->free_inodes_count,.f_namelen=255,.f_flags=ST_VALID};
+    out->f_fsid.val[0]=ext4_get_le32(s->uuid)^ext4_get_le32(s->uuid+8);
+    out->f_fsid.val[1]=ext4_get_le32(s->uuid+4)^ext4_get_le32(s->uuid+12);
     uint8_t *raw; int ret=storage_ext4_cache_get(v,1024/s->block_size,&raw,false); if (ret<0) return ret;
     uint64_t overhead=ext4_get_le32(raw+1024%s->block_size+0x248);
     if (!overhead) {
@@ -192,7 +193,7 @@ static int ev_statfs(struct storage_volume *v,struct linux_statfs_abi *out)
     }
     if (overhead>s->blocks_count) return -RELIEFOS_EIO;
     out->f_blocks-=overhead;
-    if (v->read_only_reason || v->ext4.fs_error) out->f_flags|=LINUX_ST_RDONLY;
+    if (v->read_only_reason || v->ext4.fs_error) out->f_flags|=ST_RDONLY;
     return 0;
 }
 int storage_ext4_replace(struct storage_volume *v,const char *path,const void *data,uint32_t len)

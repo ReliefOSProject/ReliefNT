@@ -9,6 +9,13 @@ NVMe 为 I/O CQ 申请 MSI-X entry 0，失败时尝试单消息 MSI；AHCI 使�
 单消息 MSI。能力缺失或 PCI 向量预算耗尽时保留有界轮询。没有猜测共享
 INTx 路由，也没有假定 AHCI 支持通用 MSI-X 端口映射。
 
+AHCI 根据 PCI BAR5 的实际字节数映射 ABAR，再以 PI 中最高的已实现端口为界
+校验寄存器范围。2 KiB 等子页 BAR 可以使用，寄存器指针保留 ABAR 的页内偏移。
+探测已连接的端口时，先安装驱动持有的 FIS 缓冲并打开接收，再等待设备签名和
+就绪任务文件，最后启动命令引擎。固件未初始化端口且初始 FIS 未到达时，
+在命令引擎停止的状态下尝试一次有界的 COMRESET。探测失败时，只有确认
+命令和接收两个引擎都停止后才释放 DMA 缓冲。
+
 用户态继续使用原有 Linux syscall ABI 的 read/pread、write/pwrite、
 fsync、mount 和模块管理接口。内部 -EAGAIN 由 syscall 返回路径重试，
 不把硬件等待变成普通阻塞文件操作可见的 EAGAIN。此处的“异步”指内核

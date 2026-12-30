@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+#include <linux/spinlock.h>
 #include "ahci.h"
-#include <reliefnt/pci_irq.h>
+#include <linux/pci.h>
 #include <reliefnt/storage_wait.h>
 
 /* DHRS, PSS, DSS, SDBS, DPS and fatal/interface/task-file errors. No hotplug
@@ -10,8 +11,9 @@
  * @param context IRQ-pinned controller with immutable per-port DMA pointers.
  * Bounded IRQ work, no list traversal, command submission or filesystem lock.
  */
-static void interrupt(void *context)
+static irqreturn_t interrupt(int irq, void *context)
 {
+    (void)irq;
     struct ahci_controller *c=context;
     bool notify=false;
     for(unsigned pass=0;pass<4;++pass) {
@@ -21,19 +23,20 @@ static void interrupt(void *context)
             struct ahci_hba_port *port=&c->abar->ports[p];
             struct ahci_port_dma *dma=c->ports[p];
             uint64_t flags=0;
-            if(dma)kernel_spin_lock_irqsave(&dma->irq_lock,&flags);
+            if(dma)raw_spin_lock_irqsave(&dma->irq_lock, flags);
             uint32_t status=port->is;
             if(dma)dma->irq_status|=status;
             else port->ie=0;
             __atomic_thread_fence(__ATOMIC_RELEASE);
             port->is=status;
-            if(dma)kernel_spin_unlock_irqrestore(&dma->irq_lock,flags);
+            if(dma)raw_spin_unlock_irqrestore(&dma->irq_lock,flags);
             notify|=!!status;
         }
         c->abar->is=pending;
         (void)c->abar->is;
     }
     if(notify)storage_completion_notify();
+    return notify ? IRQ_HANDLED : IRQ_NONE;
 }
 
 /** @brief Combine live status with evidence saved before interrupt W1C.
@@ -43,9 +46,9 @@ uint32_t ahci_interrupt_status(struct ahci_hba_port *port)
 {
     struct ahci_port_dma *dma=ahci_dma_find(port);
     if(!dma)return port->is;
-    uint64_t flags;kernel_spin_lock_irqsave(&dma->irq_lock,&flags);
+    uint64_t flags;raw_spin_lock_irqsave(&dma->irq_lock, flags);
     uint32_t status=port->is|dma->irq_status;
-    kernel_spin_unlock_irqrestore(&dma->irq_lock,flags);
+    raw_spin_unlock_irqrestore(&dma->irq_lock,flags);
     return status;
 }
 
@@ -54,9 +57,9 @@ uint32_t ahci_interrupt_status(struct ahci_hba_port *port)
  */
 void ahci_interrupt_begin(struct ahci_port_dma *dma)
 {
-    uint64_t flags;kernel_spin_lock_irqsave(&dma->irq_lock,&flags);
+    uint64_t flags;raw_spin_lock_irqsave(&dma->irq_lock, flags);
     dma->irq_status=0;dma->port->is=0xffffffffu;
-    kernel_spin_unlock_irqrestore(&dma->irq_lock,flags);
+    raw_spin_unlock_irqrestore(&dma->irq_lock,flags);
 }
 
 /** @brief Enable single-message MSI only after every active port context exists.
@@ -64,14 +67,19 @@ void ahci_interrupt_begin(struct ahci_port_dma *dma)
  */
 void ahci_interrupt_start(struct ahci_controller *c)
 {
-    struct reliefos_driver_pci_device dev={.bus=c->bus,.slot=c->slot,.function=c->function};
-    if(pci_request_irq(&dev,interrupt,c,&c->irq_handle))return;
+    if (pci_alloc_irq_vectors(c->pdev, 1, 1, PCI_IRQ_MSI) < 0) return;
+    int irq = pci_irq_vector(c->pdev, 0);
+    if (irq <= 0 || request_irq(irq, interrupt, 0, "ahci", c)) {
+        pci_free_irq_vectors(c->pdev);
+        return;
+    }
+    c->irq_handle = irq;
     for(unsigned p=0;p<32;++p)if(c->ports[p]) {
         struct ahci_port_dma *dma=c->ports[p];
-        uint64_t flags;kernel_spin_lock_irqsave(&dma->irq_lock,&flags);
+        uint64_t flags;raw_spin_lock_irqsave(&dma->irq_lock, flags);
         dma->irq_status=0;dma->irq_enabled=true;
         dma->port->is=0xffffffffu;dma->port->ie=AHCI_IRQ_MASK;
-        kernel_spin_unlock_irqrestore(&dma->irq_lock,flags);
+        raw_spin_unlock_irqrestore(&dma->irq_lock,flags);
     }
     c->abar->is=c->implemented;
     c->abar->ghc|=2u;
@@ -88,12 +96,15 @@ void ahci_interrupt_stop(struct ahci_controller *c)
     for(unsigned p=0;p<32;++p)if(c->implemented&(1u<<p)) {
         struct ahci_port_dma *dma=c->ports[p];
         uint64_t flags=0;
-        if(dma)kernel_spin_lock_irqsave(&dma->irq_lock,&flags);
+        if(dma)raw_spin_lock_irqsave(&dma->irq_lock, flags);
         c->abar->ports[p].ie=0;
         if(dma)dma->irq_enabled=false;
-        if(dma)kernel_spin_unlock_irqrestore(&dma->irq_lock,flags);
+        if(dma)raw_spin_unlock_irqrestore(&dma->irq_lock,flags);
     }
     (void)c->abar->ghc;
-    if(c->irq_handle)pci_free_irq(c->irq_handle);
+    if (c->irq_handle) {
+        free_irq(c->irq_handle, c);
+        pci_free_irq_vectors(c->pdev);
+    }
     c->irq_handle=0;
 }

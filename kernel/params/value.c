@@ -3,26 +3,11 @@
 #include <reliefnt/heap.h>
 #include <linux/errno.h>
 
-struct parameter_string {
-    struct parameter_string *next;
-    const struct module_parameter *parameter;
-    char bytes[];
-};
+#include <linux/export.h>
+#include <linux/spinlock.h>
 
-/** @brief Return the scalar destination width without dereferencing it.
- * @param parameter Stable borrowed descriptor.
- * @return Byte width or zero for an unsupported kind; no locks or allocation.
- */
-size_t parameter_value_width(const struct module_parameter *parameter)
-{
-    switch(parameter->type) {
-    case MODULE_PARAMETER_bool:return sizeof(bool);
-    case MODULE_PARAMETER_int:case MODULE_PARAMETER_uint:return sizeof(int);
-    case MODULE_PARAMETER_long:case MODULE_PARAMETER_ulong:return sizeof(long);
-    case MODULE_PARAMETER_charp:return sizeof(char *);
-    default:return 0;
-    }
-}
+#define PARAM_PAGE_BYTES 4096u
+
 /** @brief Compare names using Linux dash/underscore equivalence.
  * @param left Terminated borrowed string.
  * @param right Terminated borrowed string.
@@ -38,7 +23,7 @@ bool parameter_name_equal(const char *left,const char *right)
 }
 /** @brief Parse base-0 integers with one optional terminal newline.
  * @param value Borrowed terminated input.
- * @param bits Destination width, 32 or 64.
+ * @param bits Destination width, 8, 16, 32 or 64.
  * @param signed_type Whether a minus sign is valid.
  * @param result Required output, unchanged on error.
  * @return Zero or EINVAL/ERANGE; no locks, allocation or writes to the target.
@@ -56,7 +41,7 @@ static int parameter_number(const char *value,unsigned bits,bool signed_type,uin
         if(value[1]=='x' || value[1]=='X'){base=16;value+=2;if(!*value || *value=='\n')return -EINVAL;}
     }
     uint64_t limit=signed_type ? ((UINT64_C(1)<<(bits-1))-(negative ? 0u : 1u)) :
-                   (bits==64 ? UINT64_MAX : UINT32_MAX);
+                   (bits==64 ? UINT64_MAX : (UINT64_C(1)<<bits)-1);
     uint64_t number=0;
     while(*value && !(*value=='\n' && !value[1])) {
         unsigned char c=(unsigned char)*value++;
@@ -86,42 +71,6 @@ static int parameter_boolean(const char *value,bool *out)
     }
     return -EINVAL;
 }
-/** @brief Set one validated parameter, preserving prior data on failure.
- * @param values Exclusively owned table and allocation ledger.
- * @param parameter Retained destination descriptor.
- * @param value Terminated input, NULL only for a bare boolean.
- * @return Zero or negative errno. Task/execution ownership serializes access;
- * never allocates under a registry lock or frees a module-owned literal.
- */
-int parameter_value_set(struct parameter_values *values,const struct module_parameter *parameter,const char *value)
-{
-    if(!values || !parameter || !parameter->value)return -EINVAL;
-    size_t width=parameter_value_width(parameter);if(!width)return -EINVAL;
-    if(parameter->type==MODULE_PARAMETER_charp) {
-        if(!value)return -EINVAL;
-        size_t length=0;while(value[length])if(++length>1024)return -ENOSPC;
-        struct parameter_string *fresh=kernel_malloc(sizeof(*fresh)+length+1);
-        if(!fresh)return -ENOMEM;
-        fresh->parameter=parameter;
-        for(size_t i=0;i<=length;++i)fresh->bytes[i]=value[i];
-        struct parameter_string **at=&values->strings;
-        while(*at && (*at)->parameter!=parameter)at=&(*at)->next;
-        struct parameter_string *old=*at;
-        fresh->next=old ? old->next : NULL;*at=fresh;
-        char *text=fresh->bytes;__builtin_memcpy(parameter->value,&text,sizeof(text));
-        kernel_free(old);return 0;
-    }
-    if(parameter->type==MODULE_PARAMETER_bool) {
-        bool boolean;int rc=parameter_boolean(value,&boolean);
-        if(!rc)__builtin_memcpy(parameter->value,&boolean,sizeof(boolean));
-        return rc;
-    }
-    uint64_t number=0;
-    bool signed_type=parameter->type==MODULE_PARAMETER_int || parameter->type==MODULE_PARAMETER_long;
-    int rc=parameter_number(value,(unsigned)(width*8),signed_type,&number);
-    if(!rc)__builtin_memcpy(parameter->value,&number,width);
-    return rc;
-}
 /** @brief Generate decimal digits without signed-minimum overflow.
  * @param out Caller-owned buffer with room for 21 bytes.
  * @param number Unsigned magnitude.
@@ -136,50 +85,286 @@ static size_t parameter_decimal(char *out,uint64_t number,bool negative)
     while(count)out[length++]=reverse[--count];
     return length;
 }
-/** @brief Read a newline-terminated parameter stream at arbitrary byte offsets.
- * @param parameter Validated descriptor with retained backing.
- * @param offset Byte offset; beyond EOF succeeds with zero bytes.
- * @param buffer Writable output, NULL only for zero capacity.
- * @param capacity Output byte bound.
- * @param written Required byte result, cleared even on error.
- * @return Zero or negative errno. Caller serializes parameter access under
- * execution ownership; no allocation, locks, callbacks or reference changes.
+
+/** @brief Format one scalar into a caller-provided buffer of at least 24 bytes. */
+static int format_integer(char *buffer,uint64_t value,bool negative,bool hex)
+{
+    size_t n=0;
+    if(hex) {
+        if(value){buffer[n++]='0';buffer[n++]='x';}
+        unsigned digits=8;
+        while(digits>6 && !(value>>((digits-1)*4)))--digits;
+        if(!value)digits=8;
+        while(digits)buffer[n++]="0123456789abcdef"[(value>>(--digits*4))&15];
+    } else n=parameter_decimal(buffer,negative ? 0-value : value,negative);
+    buffer[n++]='\n';buffer[n]=0;
+    return (int)n;
+}
+
+#define PARAM_OPS(kind, options, cleanup) \
+    const struct kernel_param_ops param_ops_##kind={ \
+        .flags=(options),.set=param_set_##kind,.get=param_get_##kind,.free=(cleanup) }; \
+    EXPORT_SYMBOL(param_set_##kind); \
+    EXPORT_SYMBOL(param_get_##kind); \
+    EXPORT_SYMBOL(param_ops_##kind)
+
+#define INTEGER_PARAM(kind, is_signed, hex) \
+    int param_set_##kind(const char *value,const struct kernel_param *kp) \
+    { \
+        uint64_t number; \
+        int rc=parameter_number(value,sizeof(__rn_param_type_##kind)*8,is_signed,&number); \
+        if(!rc)*(__rn_param_type_##kind *)kp->arg=(__rn_param_type_##kind)number; \
+        return rc; \
+    } \
+    int param_get_##kind(char *buffer,const struct kernel_param *kp) \
+    { \
+        uint64_t number=(uint64_t)*(const __rn_param_type_##kind *)kp->arg; \
+        return format_integer(buffer,number,(is_signed) && (int64_t)number<0,hex); \
+    } \
+    PARAM_OPS(kind,0,NULL)
+INTEGER_PARAM(byte,false,false);
+INTEGER_PARAM(short,true,false);
+INTEGER_PARAM(ushort,false,false);
+INTEGER_PARAM(int,true,false);
+INTEGER_PARAM(uint,false,false);
+INTEGER_PARAM(hexint,false,true);
+INTEGER_PARAM(long,true,false);
+INTEGER_PARAM(ulong,false,false);
+INTEGER_PARAM(ullong,false,false);
+
+/** @brief Parse the optional boolean argument, with a bare name meaning true. */
+int param_set_bool(const char *value,const struct kernel_param *kp)
+{
+    return parameter_boolean(value,kp->arg);
+}
+
+/** @brief Return the Linux boolean spelling and a trailing newline. */
+int param_get_bool(char *buffer,const struct kernel_param *kp)
+{
+    buffer[0]=*(const bool *)kp->arg ? 'Y' : 'N';
+    buffer[1]='\n';buffer[2]=0;
+    return 2;
+}
+PARAM_OPS(bool,KERNEL_PARAM_OPS_FL_NOARG,NULL);
+
+/* A slot may initially point at a module literal. Track only replacements,
+ * by destination address, including elements hidden by a shorter array write. */
+struct parameter_string {
+    struct parameter_string *next;
+    char **slot;
+    char bytes[];
+};
+static DEFINE_SPINLOCK(string_lock);
+static struct parameter_string *strings;
+
+/** @brief Publish a new owned string or detach a slot during module teardown.
+ * The caller serializes access to the slot. The lock protects the shared
+ * allocation list. Heap operations run outside the critical section.
  */
-int parameter_value_read(const struct module_parameter *parameter,uint64_t offset,void *buffer,uint32_t capacity,uint32_t *written)
+static void replace_string(char **slot,struct parameter_string *fresh)
+{
+    uint64_t irq;
+    spin_lock_irqsave(&string_lock,irq);
+    struct parameter_string **link=&strings;
+    while(*link && (*link)->slot!=slot)link=&(*link)->next;
+    struct parameter_string *old=*link;
+    if(old)*link=old->next;
+    if(fresh) {
+        fresh->slot=slot;fresh->next=strings;strings=fresh;
+        *slot=fresh->bytes;
+    } else if(old && *slot==old->bytes)*slot=NULL;
+    spin_unlock_irqrestore(&string_lock,irq);
+    kernel_free(old);
+}
+
+/** @brief Copy a charp parameter transactionally in task context. */
+int param_set_charp(const char *value,const struct kernel_param *kp)
+{
+    if(!value)return -EINVAL;
+    size_t n=0;
+    while(value[n])if(++n>1024)return -ENOSPC;
+    struct parameter_string *fresh=kernel_malloc(sizeof(*fresh)+n+1);
+    if(!fresh)return -ENOMEM;
+    __builtin_memcpy(fresh->bytes,value,n+1);
+    replace_string(kp->arg,fresh);
+    return 0;
+}
+
+/** @brief Release framework-owned storage after the last reader has drained. */
+void param_free_charp(void *arg)
+{
+    replace_string(arg,NULL);
+}
+EXPORT_SYMBOL(param_free_charp);
+
+/** @brief Bound sysfs formatting to one page, reserving a terminating NUL. */
+static int format_string(char *buffer,const char *text,size_t limit)
+{
+    size_t n=0;
+    if(!text)text="(null)";
+    while(n<limit && n<PARAM_PAGE_BYTES-1 && text[n]){buffer[n]=text[n];++n;}
+    if(n<PARAM_PAGE_BYTES-1)buffer[n++]='\n';
+    buffer[n]=0;
+    return (int)n;
+}
+
+/** @brief Read a retained string with Linux's unconditional newline suffix. */
+int param_get_charp(char *buffer,const struct kernel_param *kp)
+{
+    return format_string(buffer,*(char *const *)kp->arg,SIZE_MAX);
+}
+PARAM_OPS(charp,0,param_free_charp);
+
+/** @brief Replace a fixed buffer only if the new value and NUL fit. */
+int param_set_copystring(const char *value,const struct kernel_param *kp)
+{
+    if(!value)return -EINVAL;
+    size_t n=0;
+    while(n<kp->str->maxlen && value[n])++n;
+    if(n==kp->str->maxlen)return -ENOSPC;
+    __builtin_memcpy(kp->str->string,value,n+1);
+    return 0;
+}
+EXPORT_SYMBOL(param_set_copystring);
+
+/** @brief Format a fixed string without reading beyond its descriptor. */
+int param_get_string(char *buffer,const struct kernel_param *kp)
+{
+    return format_string(buffer,kp->str->string,kp->str->maxlen);
+}
+EXPORT_SYMBOL(param_get_string);
+const struct kernel_param_ops param_ops_string={.set=param_set_copystring,.get=param_get_string};
+EXPORT_SYMBOL(param_ops_string);
+
+/** @brief Return the destination width for a known scalar operation table. */
+size_t parameter_value_width(const struct kernel_param *kp)
+{
+    const struct kernel_param_ops *ops=kp->ops;
+    if(ops==&param_ops_bool)return sizeof(bool);
+    if(ops==&param_ops_byte)return sizeof(unsigned char);
+    if(ops==&param_ops_short || ops==&param_ops_ushort)return sizeof(short);
+    if(ops==&param_ops_int || ops==&param_ops_uint || ops==&param_ops_hexint)return sizeof(int);
+    if(ops==&param_ops_long || ops==&param_ops_ulong)return sizeof(long);
+    if(ops==&param_ops_ullong)return sizeof(unsigned long long);
+    if(ops==&param_ops_charp)return sizeof(char *);
+    return 0;
+}
+
+/** @brief Parse comma-separated values left to right, preserving a valid prefix
+ * and its element count on error. The input may be a read-only string.
+ */
+static int param_array_set(const char *value,const struct kernel_param *kp)
+{
+    if(!value)return -EINVAL;
+    const struct kparam_array *arr=kp->arr;
+    struct kernel_param elem=*kp;
+    elem.ops=arr->ops;
+    size_t length=0;
+    while(value[length])++length;
+    char *copy=kernel_malloc(length+1);
+    if(!copy)return -ENOMEM;
+    __builtin_memcpy(copy,value,length+1);
+    unsigned n=0;
+    int rc=0;
+    if(arr->num)*arr->num=0;
+    for(char *part=copy;;) {
+        if(n>=arr->max){rc=-EINVAL;break;}
+        char *end=part;
+        while(*end && *end!=',')++end;
+        bool more=*end!=0;
+        *end=0;
+        elem.arg=(char *)arr->elem+(size_t)n*arr->elemsize;
+        rc=elem.ops->set(part,&elem);
+        if(rc)break;
+        ++n;
+        if(arr->num)*arr->num=n;
+        if(!more)break;
+        part=end+1;
+    }
+    kernel_free(copy);
+    return rc;
+}
+
+/** @brief Join element values with commas and bound the complete result to
+ * one sysfs page, even for an array of maximum-length string parameters.
+ */
+static int param_array_get(char *buffer,const struct kernel_param *kp)
+{
+    const struct kparam_array *arr=kp->arr;
+    unsigned count=arr->num ? *arr->num : arr->max;
+    if(count>arr->max)return -EINVAL;
+    struct kernel_param elem=*kp;
+    elem.ops=arr->ops;
+    char scalar[24],*part=scalar;
+    if(arr->ops==&param_ops_charp && !(part=kernel_malloc(PARAM_PAGE_BYTES)))return -ENOMEM;
+    int off=0;
+    for(unsigned i=0;i<count;++i) {
+        elem.arg=(char *)arr->elem+(size_t)i*arr->elemsize;
+        int len=elem.ops->get(part,&elem);
+        if(len<=0){off=len ? len : -EINVAL;break;}
+        if((unsigned)len>=PARAM_PAGE_BYTES-(unsigned)off){off=-ENOSPC;break;}
+        if(off)buffer[off-1]=',';
+        __builtin_memcpy(buffer+off,part,(size_t)len);
+        off+=len;
+    }
+    if(part!=scalar)kernel_free(part);
+    if(off>=0)buffer[off]=0;
+    return off;
+}
+
+/** @brief Free all owned slots including the tail of a shortened array. */
+static void param_array_free(void *arg)
+{
+    const struct kparam_array *arr=arg;
+    if(arr->ops->free)
+        for(unsigned i=0;i<arr->max;++i)
+            arr->ops->free((char *)arr->elem+(size_t)i*arr->elemsize);
+}
+const struct kernel_param_ops param_array_ops={
+    .set=param_array_set,.get=param_array_get,.free=param_array_free,
+};
+EXPORT_SYMBOL(param_array_ops);
+
+/** @brief Dispatch an already validated parameter under execution ownership. */
+int parameter_value_set(struct parameter_values *values,const struct kernel_param *kp,const char *value)
+{
+    if(!values || !kp || !kp->ops)return -EINVAL;
+    if(!kp->ops->set)return -EPERM;
+    if(!value && !(kp->ops->flags&KERNEL_PARAM_OPS_FL_NOARG))return -EINVAL;
+    return kp->ops->set(value,kp);
+}
+
+/** @brief Format a retained parameter and copy the requested byte window.
+ * @return Zero or negative errno. The caller holds the module through get().
+ */
+int parameter_value_read(const struct kernel_param *kp,uint64_t offset,void *buffer,uint32_t capacity,uint32_t *written)
 {
     if(!written)return -EINVAL;
     *written=0;
-    if(!parameter || !parameter->value || (!buffer && capacity))return -EINVAL;
-    char scalar[24];const char *text=scalar;size_t length=0;
-    if(parameter->type==MODULE_PARAMETER_charp) {
-        __builtin_memcpy(&text,parameter->value,sizeof(text));
-        if(!text)text="";
-        while(text[length])++length;
-    } else if(parameter->type==MODULE_PARAMETER_bool) {
-        bool boolean;__builtin_memcpy(&boolean,parameter->value,sizeof(boolean));scalar[length++]=boolean ? 'Y' : 'N';
-    } else {
-        uint64_t number=0;size_t width=parameter_value_width(parameter);if(!width)return -EINVAL;
-        __builtin_memcpy(&number,parameter->value,width);
-        bool negative=false;
-        if(parameter->type==MODULE_PARAMETER_int) {
-            int32_t signed_value=(int32_t)number;negative=signed_value<0;
-            number=negative ? 0-(uint64_t)(int64_t)signed_value : (uint64_t)signed_value;
-        } else if(parameter->type==MODULE_PARAMETER_long && (int64_t)number<0){negative=true;number=0-number;}
-        length=parameter_decimal(scalar,number,negative);
+    if(!kp || !kp->ops || (!buffer && capacity))return -EINVAL;
+    if(!kp->ops->get)return -EPERM;
+    if(!capacity || offset>=PARAM_PAGE_BYTES)return 0;
+    char scalar[24],*text=scalar;
+    if((!parameter_value_width(kp) || kp->ops==&param_ops_charp) &&
+       !(text=kernel_malloc(PARAM_PAGE_BYTES)))return -ENOMEM;
+    int size=kp->ops->get(text,kp);
+    if(size>=(int)PARAM_PAGE_BYTES)size=-EOVERFLOW;
+    if(size>0 && offset<(unsigned)size) {
+        uint32_t length=(uint32_t)size-(uint32_t)offset;
+        *written=capacity<length ? capacity : length;
+        __builtin_memcpy(buffer,text+offset,*written);
     }
-    bool newline=!length || text[length-1]!='\n';
-    size_t size=length+(newline ? 1u : 0u);
-    if(offset>=size)return 0;
-    uint32_t count=0;
-    while(count<capacity && offset<size){((char *)buffer)[count++]=offset<length ? text[offset] : '\n';++offset;}
-    *written=count;return 0;
+    if(text!=scalar)kernel_free(text);
+    return size<0 ? size : 0;
 }
-/** @brief Release only strings allocated by this parameter table.
- * @param values Exclusively cleanup-owned table, nullable; becomes empty.
- * Task context after exit and reference drain, with no registry locks held.
- */
+
+/** @brief Release retained arguments while the owner's code is still mapped. */
 void parameter_values_release(struct parameter_values *values)
 {
     if(!values)return;
-    while(values->strings){struct parameter_string *next=values->strings->next;kernel_free(values->strings);values->strings=next;}
+    while(values->count) {
+        const struct kernel_param *kp=&values->records[--values->count];
+        if(kp->ops->free)kp->ops->free(kp->arg);
+    }
+    values->records=NULL;
 }

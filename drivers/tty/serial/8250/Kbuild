@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+# Early console, ttyS0 and panic output remain resident.
+obj-y := 8250_early.o 8250_core.o 8250_port.o
+obj-$(CONFIG_SERIAL_8250_DMA) += 8250_dma.o
+obj-$(CONFIG_SERIAL_8250_DWLIB) += 8250_dwlib.o
+obj-$(CONFIG_SERIAL_8250_DW) += 8250_dw.o
+include $(srctree)/scripts/Makefile.module

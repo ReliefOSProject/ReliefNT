@@ -1,6 +1,6 @@
+#include <linux/irqflags.h>
 #include <reliefnt/efi_fs.h>
 #include <reliefnt/console.h>
-#include <reliefnt/lock.h>
 #include <reliefnt/multiboot2.h>
 
 #define EFI_BY_PROTOCOL 2ULL
@@ -353,9 +353,10 @@ void efi_fs_init(uint64_t system_table_addr)
      * with IF set.  Kernel callers keep interrupts disabled across firmware
      * crossings — early boot must not run handlers before irq_init() — so
      * every entry point below brackets its work with the caller's RFLAGS. */
-    uint64_t irq_flags = kernel_irq_save();
+    unsigned long irq_flags;
+    local_irq_save(irq_flags);
     efi_fs_init_impl(system_table_addr);
-    kernel_irq_restore(irq_flags);
+    local_irq_restore(irq_flags);
 }
 
 bool efi_fs_ready(void)
@@ -381,9 +382,10 @@ static void efi_fs_shutdown_impl(void)
  */
 void efi_fs_shutdown(void)
 {
-    uint64_t irq_flags = kernel_irq_save();
+    unsigned long irq_flags;
+    local_irq_save(irq_flags);
     if (!sealed) efi_fs_shutdown_impl();
-    kernel_irq_restore(irq_flags);
+    local_irq_restore(irq_flags);
 }
 
 /** @brief Copy one live EFI memory map into caller-owned early-boot storage.
@@ -433,10 +435,11 @@ int efi_boot_memory_map(uint64_t system_table_addr, void *buffer,
                         uint64_t buffer_bytes, uint64_t *out_entry_size,
                         uint32_t *out_entry_count)
 {
-    uint64_t irq_flags = kernel_irq_save();
+    unsigned long irq_flags;
+    local_irq_save(irq_flags);
     int ret = efi_boot_memory_map_impl(system_table_addr, buffer, buffer_bytes,
                                        out_entry_size, out_entry_count);
-    kernel_irq_restore(irq_flags);
+    local_irq_restore(irq_flags);
     return ret;
 }
 
@@ -465,7 +468,8 @@ int efi_boot_exit_services(uint64_t system_table_addr, uint64_t image_handle,
     if (!st->boot_services || !st->boot_services->get_memory_map ||
         !st->boot_services->exit_boot_services) return -19;
 
-    uint64_t flags = kernel_irq_save();
+    unsigned long flags;
+    local_irq_save(flags);
     int result = -1;
     for (unsigned attempt = 0; attempt < 4; ++attempt) {
         uint64_t size = buffer_bytes, key = 0, stride = 0;
@@ -484,7 +488,7 @@ int efi_boot_exit_services(uint64_t system_table_addr, uint64_t image_handle,
         }
         if (status != EFI_INVALID_PARAMETER) break;
     }
-    kernel_irq_restore(flags);
+    local_irq_restore(flags);
     return result;
 }
 
@@ -567,9 +571,10 @@ int efi_fs_read_file_into(const char *path, void *buffer, size_t capacity,
                           size_t *out_len)
 {
     if (out_len) *out_len = 0;
-    uint64_t irq_flags = kernel_irq_save();
+    unsigned long irq_flags;
+    local_irq_save(irq_flags);
     int ret = efi_fs_read_file_into_impl(path, buffer, capacity, out_len);
-    kernel_irq_restore(irq_flags);
+    local_irq_restore(irq_flags);
     return ret;
 }
 
@@ -638,8 +643,9 @@ static int efi_fs_list_dir_impl(const char *path, struct reliefos_dir_entry *ent
 int efi_fs_list_dir(const char *path, struct reliefos_dir_entry *entries,
                     uint32_t capacity, uint32_t *out_count)
 {
-    uint64_t irq_flags = kernel_irq_save();
+    unsigned long irq_flags;
+    local_irq_save(irq_flags);
     int ret = efi_fs_list_dir_impl(path, entries, capacity, out_count);
-    kernel_irq_restore(irq_flags);
+    local_irq_restore(irq_flags);
     return ret;
 }

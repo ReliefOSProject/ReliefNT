@@ -4,7 +4,8 @@
 #include <linux/types.h>
 #include <linux/uio.h>
 
-typedef unsigned short sa_family_t;
+typedef unsigned short __kernel_sa_family_t;
+typedef __kernel_sa_family_t sa_family_t;
 typedef unsigned int socklen_t;
 
 struct sockaddr {
@@ -35,6 +36,7 @@ struct sockaddr_un {
 #define AF_BRIDGE 7
 #define AF_INET6 10
 #define AF_NETLINK 16
+#define SOL_NETLINK 270
 #define AF_PACKET 17
 
 #define SOCK_STREAM 1
@@ -124,9 +126,15 @@ struct mmsghdr {
     uint32_t msg_len;
 };
 
-_Static_assert(sizeof(struct msghdr) == 56, "native x86-64 msghdr");
-_Static_assert(sizeof(struct mmsghdr) == 64, "native x86-64 mmsghdr stride");
-_Static_assert(__builtin_offsetof(struct mmsghdr, msg_len) == 56, "native msg_len offset");
+#ifdef __cplusplus
+#define __RN_NET_STATIC_ASSERT static_assert
+#else
+#define __RN_NET_STATIC_ASSERT _Static_assert
+#endif
+__RN_NET_STATIC_ASSERT(sizeof(struct msghdr) == 56, "native x86-64 msghdr");
+__RN_NET_STATIC_ASSERT(sizeof(struct mmsghdr) == 64, "native x86-64 mmsghdr stride");
+__RN_NET_STATIC_ASSERT(__builtin_offsetof(struct mmsghdr, msg_len) == 56, "native msg_len offset");
+#undef __RN_NET_STATIC_ASSERT
 
 #define CMSG_ALIGN(len) (((len) + sizeof(uint64_t) - 1u) & ~(sizeof(uint64_t) - 1u))
 #define CMSG_SPACE(len) (CMSG_ALIGN(sizeof(struct cmsghdr)) + CMSG_ALIGN(len))

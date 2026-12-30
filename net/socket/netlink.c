@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "filter.h"
+#include <linux/string.h>
 #include <reliefnt/devfs.h>
 /* Netlink state is owned by the ordinary kernel execution context. */
 #include <reliefnt/netlink.h>
@@ -7,12 +8,12 @@
 #include <reliefnt/net.h>
 #include <reliefnt/net_device.h>
 #include <reliefnt/net_interface.h>
-#include <reliefnt/net_namespace.h>
+#include <net/net_namespace.h>
 #include <reliefnt/net_nexthop.h>
-#include <reliefnt/nsfs.h>
-#include <reliefnt/pid_namespace.h>
-#include <reliefnt/user_namespace.h>
-#include <reliefnt/futex.h>
+#include <linux/proc_ns.h>
+#include <linux/pid_namespace.h>
+#include <linux/user_namespace.h>
+#include <linux/futex.h>
 #include <reliefnt/heap.h>
 #include <reliefnt/export.h>
 #include <reliefnt/sched.h>
@@ -33,7 +34,10 @@
 #include <linux/poll.h>
 #include <linux/rtnetlink.h>
 #include <linux/veth.h>
-#include <reliefnt/net_wlan.h>
+#include <net/cfg80211.h>
+#ifdef CONFIG_CFG80211
+#include "../wireless/core.h"
+#endif
 #include "netlink_internal.h"
 
 /* Dump data and its terminal NLMSG_DONE use separate, bounded datagrams.
@@ -47,7 +51,7 @@
 #define NL_UEVENT_UDEV_GROUP 2u
 #define NL_UEVENT_GROUPS (NL_UEVENT_KERNEL_GROUP | NL_UEVENT_UDEV_GROUP)
 #define NL_CTRL_NOTIFY_GROUP 16u
-#ifdef CONFIG_WLAN
+#ifdef CONFIG_CFG80211
 #define NL_WLAN_GROUPS ((1ULL << (NL80211_SCAN_GROUP - 1)) | \
                        (1ULL << (NL80211_MLME_GROUP - 1)) | \
                        (1ULL << (NL80211_CONFIG_GROUP - 1)))
@@ -63,7 +67,7 @@ struct netlink_message {
 };
 struct netlink_socket {
     struct netlink_socket *next;
-    struct net_namespace *net_ns; /* Owned creating scope, independent of the FD holder. */
+    struct net *net_ns; /* Owned creating scope, independent of the FD holder. */
     struct netlink_message *head, *tail;
     struct socket_filter *filter;
     struct nl_deferred_key *keys;
@@ -73,11 +77,11 @@ struct netlink_socket {
     uint32_t sndbuf, rcvbuf;
     int type, protocol;
     bool bound, connected, overrun, passcred;
-    bool pktinfo, memberships_initialized;
+    bool pktinfo, memberships_initialized, cap_ack, ext_ack, no_enobufs;
     bool reuse_address; /* Socket option state; port ownership is unchanged. */
 };
 static struct netlink_socket *netlink_sockets;
-#ifdef CONFIG_WLAN
+#ifdef CONFIG_CFG80211
 /** @brief Socket-owned key ACK reservation and bounded original Linux request. */
 struct nl_deferred_key {
     struct nl_deferred_key *next;
@@ -100,7 +104,7 @@ struct nl_wlan_registration {
 int nl_wlan_register_frame(struct nl_builder *b, uint32_t ifindex, uint16_t type,
                               const uint8_t *match, uint16_t length)
 {
-    if (!b->socket || !ifindex || (!match && length) || length > NET_WLAN_IE_MAX - 24)
+    if (!b->socket || !ifindex || (!match && length) || length > IEEE80211_MAX_DATA_LEN - 24)
         return -LINUX_EINVAL;
     for (struct netlink_socket *socket = netlink_sockets; socket; socket = socket->next) {
         if (socket->net_ns != b->net_ns || socket->protocol != NETLINK_GENERIC) continue;
@@ -122,7 +126,8 @@ int nl_wlan_register_frame(struct nl_builder *b, uint32_t ifindex, uint16_t type
 #endif
 static uint32_t netlink_auto_port = 0x80000000u;
 static uint64_t netlink_ino;
-static uint64_t uevent_seqnum;
+#include <linux/kobject.h>
+atomic64_t uevent_seqnum = ATOMIC64_INIT(0);
 struct nl_link_state {
     uint32_t index, mtu, peer_index;
     uint32_t address, mask, broadcast;
@@ -130,12 +135,12 @@ struct nl_link_state {
     char name[NET_IF_NAME_LEN];
     uint8_t mac[6];
     uint8_t addr_gen_mode;
-    bool up, active, wireless, dormant, usb;
+    bool up, active, wireless, dormant;
 };
 /** @brief Change baseline borrowed from a namespace's retained route subscribers. */
 struct nl_snapshot {
     struct nl_snapshot *next;
-    struct net_namespace *net_ns;
+    struct net *net_ns;
     struct net_ipv6_address *addresses;
     struct net_ipv6_route *routes;
     struct net_ipv4_route *routes4;
@@ -218,7 +223,7 @@ static bool nl_port_used(uint32_t port, const struct netlink_socket *except)
 
 /** @brief Assign a kernel-chosen port unique in an unbound OFD's creating scope.
  * @param s Socket. @param task Current task. @return Zero or ENOSPC. */
-static int nl_autobind(struct netlink_socket *s, const struct task *task)
+static int nl_autobind(struct netlink_socket *s, const struct task_struct *task)
 {
     if (s->bound) return 0;
     uint32_t candidate = task ? task->pid : 0;
@@ -269,7 +274,7 @@ int nl_attr(struct nl_builder *b, uint32_t start, uint16_t type, const void *dat
     return 0;
 }
 
-#ifdef CONFIG_WLAN
+#ifdef CONFIG_CFG80211
 /** @copydoc nl_nest_end */
 void nl_nest_end(struct nl_builder *b, uint32_t offset)
 {
@@ -280,34 +285,59 @@ void nl_nest_end(struct nl_builder *b, uint32_t offset)
 
 /** @brief Emit success or failure with the original request header.
  * @param b Builder. @param request Checked original request. @param error Native negative errno.
- * @return Zero or ENOBUFS. Error replies include the original request payload. */
+ * @return Zero or ENOBUFS. CAP_ACK omits the body, EXT_ACK identifies the
+ * failing field by its byte offset in the original message. */
 static int nl_error(struct nl_builder *b, const struct nlmsghdr *request, int error)
 {
-    uint32_t extra = error ? request->nlmsg_len - sizeof(*request) : 0;
-    struct nlmsgerr *reply = nl_begin(b, NLMSG_ERROR, 0, request->nlmsg_seq, sizeof(*reply) + extra);
-    if (!reply) return -LINUX_ENOBUFS;
+    const struct netlink_ext_ack *ack = b->socket && b->socket->ext_ack ? b->extack : NULL;
+    bool capped = !error || (b->socket && b->socket->cap_ack);
+    u32 start = b->used;
+    u32 extra = capped ? 0 : request->nlmsg_len - sizeof(*request);
+    u16 flags = capped ? NLM_F_CAPPED : 0;
+    struct nlmsgerr *reply = nl_begin(b, NLMSG_ERROR, flags, request->nlmsg_seq, sizeof(*reply) + extra);
+    if (!reply) return -ENOBUFS;
     reply->error = error;
     reply->msg = *request;
-    if (extra) __builtin_memcpy(reply + 1, (const uint8_t *)request + sizeof(*request), extra);
-    return 0;
+    if (extra) memcpy(reply + 1, request + 1, extra);
+    if (!ack) return 0;
+    u32 attrs_start = b->used;
+    int rc = 0;
+    if (ack->_msg)
+        rc = nl_attr(b, start, NLMSGERR_ATTR_MSG, ack->_msg, strlen(ack->_msg) + 1);
+    if (!rc && ack->cookie_len && ack->cookie_len <= sizeof(ack->cookie))
+        rc = nl_attr(b, start, NLMSGERR_ATTR_COOKIE, ack->cookie, ack->cookie_len);
+    if (!rc && error && ack->bad_attr) {
+        uintptr_t pos = (uintptr_t)ack->bad_attr - (uintptr_t)request;
+        if (pos <= request->nlmsg_len - sizeof(struct nlattr)) {
+            u32 offset = pos;
+            rc = nl_attr(b, start, NLMSGERR_ATTR_OFFS, &offset, sizeof(offset));
+        }
+    }
+    if (!rc && error && ack->miss_type) {
+        u32 type = ack->miss_type;
+        rc = nl_attr(b, start, NLMSGERR_ATTR_MISS_TYPE, &type, sizeof(type));
+    }
+    if (b->used != attrs_start) {
+        struct nlmsghdr *h = (void *)(b->message->data + start);
+        h->nlmsg_flags |= NLM_F_ACK_TLVS;
+    }
+    return rc;
 }
 
-#ifdef CONFIG_WLAN
+#ifdef CONFIG_CFG80211
 /** @brief Retire an unpublished key ACK and erase its copied secret attributes.
  * @param key Owned pending request. Queue accounting belongs to its caller.
  */
 static void nl_key_free(struct nl_deferred_key *key)
 {
     kernel_free(key->reply);
-    uint32_t length = key->request.nlmsg_len;
-    volatile uint8_t *bytes = (void *)&key->request;
-    for (uint32_t offset = 0; offset < length; ++offset) bytes[offset] = 0;
+    memzero_explicit(&key->request, key->request.nlmsg_len);
     kernel_free(key);
 }
 
 /** @copydoc nl_wlan_key_submit */
 int nl_wlan_key_submit(struct nl_builder *b, const struct nlmsghdr *h,
-                        struct net_interface *iface, struct net_wlan_key_request *request)
+                        struct net_interface *iface, struct cfg80211_key *request)
 {
     struct netlink_socket *socket = b->socket;
     if (h->nlmsg_len > 1024u) return -LINUX_EMSGSIZE;
@@ -319,7 +349,7 @@ int nl_wlan_key_submit(struct nl_builder *b, const struct nlmsghdr *h,
     key->reply = kernel_malloc(sizeof(*key->reply) + NL_MESSAGE_MAX);
     if (!key->reply) { nl_key_free(key); return -LINUX_ENOMEM; }
     *key->reply = (struct netlink_message){0};
-    int rc = net_wlan_key_submit(iface, request);
+    int rc = cfg80211_key_submit(iface->wlan, request);
     if (rc) { nl_key_free(key); return rc; }
     key->token = request->token;
     key->next = socket->keys;
@@ -329,7 +359,7 @@ int nl_wlan_key_submit(struct nl_builder *b, const struct nlmsghdr *h,
 }
 
 /** @copydoc netlink_wlan_key_complete */
-void netlink_wlan_key_complete(struct net_namespace *ns, uint32_t ifindex, uint64_t token, int error)
+void netlink_wlan_key_complete(struct net *ns, uint32_t ifindex, uint64_t token, int error)
 {
     for (struct netlink_socket *socket = netlink_sockets; socket; socket = socket->next) {
         if (socket->net_ns != ns) continue;
@@ -339,7 +369,7 @@ void netlink_wlan_key_complete(struct net_namespace *ns, uint32_t ifindex, uint6
         if (!key) continue;
         *slot = key->next;
         bool publish = error || (key->request.nlmsg_flags & NLM_F_ACK);
-        struct nl_builder reply = {.message = key->reply, .port = socket->port};
+        struct nl_builder reply = {.message = key->reply, .port = socket->port, .socket = socket};
         if (publish && !nl_error(&reply, &key->request, error)) {
             struct netlink_message *message = key->reply;
             message->length = socket_filter_run(socket->filter, message->data, reply.used);
@@ -430,7 +460,7 @@ static int nl_link_snapshot(struct nl_builder *b, uint32_t seq, bool multi,
         nl_attr(b,start,IFLA_MTU,&link->mtu,sizeof(link->mtu)) ||
         nl_attr(b,start,IFLA_ADDRESS,index == 1 ? zero : link->mac,6) ||
         nl_attr(b,start,IFLA_BROADCAST,index == 1 ? zero : broadcast,6)) return -LINUX_ENOBUFS;
-    if (link->wireless || link->usb) {
+    if (link->wireless) {
         uint8_t carrier = link->active;
         uint8_t operstate = !link->up || !link->active ? 2 : link->dormant ? 5 : 6;
         if (nl_attr(b, start, IFLA_CARRIER, &carrier, sizeof(carrier)) ||
@@ -466,7 +496,7 @@ static int nl_link_snapshot(struct nl_builder *b, uint32_t seq, bool multi,
     return nl_attr(b, start, IFLA_AF_SPEC | NLA_F_NESTED, &ipv6, sizeof(ipv6));
 }
 
-static int nl_read_link(struct net_namespace *ns, uint32_t index, struct nl_link_state *link)
+static int nl_read_link(struct net *ns, uint32_t index, struct nl_link_state *link)
 {
     struct net_interface *iface = net_interface_get(ns, index);
     if (!iface) return -LINUX_ENODEV;
@@ -475,7 +505,7 @@ static int nl_read_link(struct net_namespace *ns, uint32_t index, struct nl_link
         .peer_index = iface->peer ? iface->peer->index : 0,
         .address = iface->config.local_ip, .mask = iface->config.subnet_mask,
         .broadcast = iface->broadcast, .policy = iface->ipv4_address,
-        .up = iface->up, .usb = iface->device.bus_type == RELIEFNT_NETDEV_BUS_USB,
+        .up = iface->up,
     };
     if (!net_interface_name(ns, index, link->name)) return -LINUX_ENODEV;
     int mode;
@@ -487,7 +517,7 @@ static int nl_read_link(struct net_namespace *ns, uint32_t index, struct nl_link
             link->active = net_interface_carrier(ns, index);
             __builtin_memcpy(link->mac, iface->mac, sizeof(link->mac));
         } else {
-            struct e1000_info info = {0};
+            struct netdev_identity info = {0};
             netdev_get_info(index, &info);
             link->active = info.active != 0;
             __builtin_memcpy(link->mac, info.mac, sizeof(link->mac));
@@ -495,8 +525,8 @@ static int nl_read_link(struct net_namespace *ns, uint32_t index, struct nl_link
     }
     if (iface->wlan) {
         link->wireless = true;
-        link->active = iface->wlan->association != 0;
-        link->dormant = iface->up && link->active && !iface->wlan->authorized;
+        link->active = iface->wlan->connected;
+        link->dormant = iface->up && link->active && netif_dormant(iface->wlan->netdev);
     }
     return 0;
 }
@@ -644,7 +674,7 @@ static int nl_nexthop(struct nl_builder *b, uint32_t seq, const struct net_nexth
 /** @brief Copy connected, default and explicit IPv4 routes in one network.
  * @param ns Borrowed scope. @param out Owned array output. @param count Element count output.
  * @return Zero or negative errno. Failure frees the candidate array. */
-static int nl_routes4(struct net_namespace *ns, struct net_ipv4_route **out, uint32_t *count)
+static int nl_routes4(struct net *ns, struct net_ipv4_route **out, uint32_t *count)
 {
     *out = NULL;
     *count = net_ipv4_routes(ns, NULL, 0);
@@ -663,7 +693,7 @@ static int nl_routes4(struct net_namespace *ns, struct net_ipv4_route **out, uin
  * @param ns Borrowed network, NULL for the initial network.
  * @param out Receives owned array or NULL. @param count Receives element count.
  * @return Zero or allocation/budget error. */
-static int nl_addresses(struct net_namespace *ns, struct net_ipv6_address **out, uint32_t *count)
+static int nl_addresses(struct net *ns, struct net_ipv6_address **out, uint32_t *count)
 {
     *out = NULL; *count = net_ipv6_addresses(ns, NULL,0);
     if (!*count) return 0;
@@ -678,7 +708,7 @@ static int nl_addresses(struct net_namespace *ns, struct net_ipv6_address **out,
  * @param ns Borrowed network, NULL for the initial network.
  * @param out Receives owned array or NULL. @param count Receives element count.
  * @return Zero or allocation/budget error. */
-static int nl_routes(struct net_namespace *ns, struct net_ipv6_route **out, uint32_t *count)
+static int nl_routes(struct net *ns, struct net_ipv6_route **out, uint32_t *count)
 {
     *out = NULL; *count = net_ipv6_routes(ns, NULL,0);
     if (!*count) return 0;
@@ -694,7 +724,7 @@ static int nl_routes(struct net_namespace *ns, struct net_ipv6_route **out, uint
  * @param out Required owned snapshot output. @param count Required element count.
  * @return Zero or negative errno. Failure releases every candidate allocation.
  */
-static int nl_links(struct net_namespace *ns, struct nl_link_state **out, uint32_t *count)
+static int nl_links(struct net *ns, struct nl_link_state **out, uint32_t *count)
 {
     *out = NULL; *count = 0;
     for (uint32_t index=net_interface_next(ns, 0);index;index=net_interface_next(ns, index)) ++*count;
@@ -714,7 +744,7 @@ static int nl_links(struct net_namespace *ns, struct nl_link_state **out, uint32
 /** @brief Find a namespace's baseline under network execution ownership.
  * @param ns Borrowed scope, NULL for the initial network.
  * @return Borrowed snapshot, or NULL when no subscriber has established one. */
-static struct nl_snapshot *nl_find_snapshot(struct net_namespace *ns)
+static struct nl_snapshot *nl_find_snapshot(struct net *ns)
 {
     for (struct nl_snapshot *snapshot = nl_snapshots; snapshot; snapshot = snapshot->next)
         if (snapshot->net_ns == ns) return snapshot;
@@ -736,7 +766,7 @@ static void nl_free_snapshot_data(struct nl_snapshot *snapshot)
  * @return Zero or negative errno. Failure releases all candidate allocations. */
 static int nl_capture_snapshot(struct nl_snapshot *snapshot)
 {
-    struct net_namespace *ns = snapshot->net_ns;
+    struct net *ns = snapshot->net_ns;
     int rc = nl_addresses(ns, &snapshot->addresses, &snapshot->address_count);
     if (!rc) rc = nl_routes(ns, &snapshot->routes, &snapshot->route_count);
     if (!rc) rc = nl_routes4(ns, &snapshot->routes4, &snapshot->route4_count);
@@ -747,7 +777,7 @@ static int nl_capture_snapshot(struct nl_snapshot *snapshot)
 
 /** @brief Retire a namespace's owned baseline after its last subscriber leaves.
  * @param ns Borrowed scope, still retained by the departing socket. */
-static void nl_forget_snapshot(struct net_namespace *ns)
+static void nl_forget_snapshot(struct net *ns)
 {
     struct nl_snapshot **slot = &nl_snapshots;
     while (*slot && (*slot)->net_ns != ns) slot = &(*slot)->next;
@@ -761,7 +791,7 @@ static void nl_forget_snapshot(struct net_namespace *ns)
 /** @brief Capture a complete baseline before admitting a scope's first subscriber.
  * @param ns Borrowed creating network, retained by the prospective subscriber.
  * @return Zero or allocation error. Failure leaves the registry unchanged. */
-static int nl_initial_snapshot(struct net_namespace *ns)
+static int nl_initial_snapshot(struct net *ns)
 {
     if (nl_find_snapshot(ns)) return 0;
     struct nl_snapshot *snapshot = kernel_malloc(sizeof(*snapshot));
@@ -779,7 +809,7 @@ static int nl_initial_snapshot(struct net_namespace *ns)
 
 /** @brief Release an unused baseline while a departing socket still pins its scope.
  * @param ns Borrowed scope. Other namespaces' subscribers are independent. */
-static void nl_forget_unsubscribed(struct net_namespace *ns)
+static void nl_forget_unsubscribed(struct net *ns)
 {
     for (struct netlink_socket *s = netlink_sockets; s; s = s->next)
         if (s->net_ns == ns && s->protocol == NETLINK_ROUTE && s->groups) return;
@@ -814,10 +844,10 @@ static int nl_set_groups(struct netlink_socket *s, uint64_t groups)
 
 /** @brief Report notification loss only to subscribers in the affected network.
  * @param ns Borrowed network scope. @param group Linux multicast group bit. */
-static void nl_overrun(struct net_namespace *ns, uint32_t group)
+static void nl_overrun(struct net *ns, uint32_t group)
 {
     for (struct netlink_socket *s=netlink_sockets;s;s=s->next)
-        if (s->net_ns == ns && s->protocol == NETLINK_ROUTE && (s->groups & group)) {
+        if (!s->no_enobufs && s->net_ns == ns && s->protocol == NETLINK_ROUTE && (s->groups & group)) {
             s->overrun=true;
             kernel_poll_source_notify_epoll(KERNEL_POLL_SOURCE_NETLINK,
                                             (uintptr_t)s, POLLERR);
@@ -870,7 +900,7 @@ static int nl_queue_datagram(struct netlink_socket *s, uint32_t port, uint32_t g
  * @param global_device_event Whether this untagged device event spans networks
  * owned by the initial user namespace.
  */
-static void nl_multicast(struct net_namespace *ns, int protocol, uint32_t group, const void *data, uint32_t length,
+static void nl_multicast(struct net *ns, int protocol, uint32_t group, const void *data, uint32_t length,
                          const struct netlink_socket *sender, const struct ucred *credentials,
                          bool global_device_event)
 {
@@ -885,7 +915,7 @@ static void nl_multicast(struct net_namespace *ns, int protocol, uint32_t group,
             continue;
         }
         int result = nl_queue_datagram(s, sender ? sender->port : 0, group, data, length, credentials);
-        if (result < 0) {
+        if (result < 0 && !s->no_enobufs) {
             s->overrun = true;
             kernel_poll_source_notify_epoll(KERNEL_POLL_SOURCE_NETLINK,
                                             (uintptr_t)s, POLLERR);
@@ -896,52 +926,53 @@ static void nl_multicast(struct net_namespace *ns, int protocol, uint32_t group,
         kernel_poll_readiness_notify();
 }
 
-#ifdef CONFIG_WLAN
+#ifdef CONFIG_CFG80211
 /** @brief Select the socket that owns an external-auth start or matching RX prefix.
  * @param iface Scoped live station. @param event Validated provider event.
  * @return Borrowed bound socket or NULL. Prefix overlap is excluded at registration.
  */
 static struct netlink_socket *nl_wlan_recipient(const struct net_interface *iface,
-                                                const struct net_wlan_event *event)
+                                                const struct cfg80211_event *event)
 {
-    const struct net_wlan_ies *ies = &iface->wlan->incoming_ies;
     for (struct netlink_socket *socket = netlink_sockets; socket; socket = socket->next) {
         if (socket->net_ns != iface->net_ns || socket->protocol != NETLINK_GENERIC || !socket->bound)
             continue;
-        if (event->type == NET_WLAN_EXTERNAL_AUTH_START) {
-            if (socket->port == iface->wlan->owner_port) return socket;
+        if (event->type == NL80211_CMD_EXTERNAL_AUTH) {
+            if (socket->port == iface->wlan->conn_owner_nlportid) return socket;
             continue;
         }
-        if (ies->length < 24) continue;
-        uint16_t type = ies->bytes[0] & 0xfcu;
+        if (event->ie_len < 24) continue;
+        uint16_t type = event->data[0] & 0xfcu;
         for (const struct nl_wlan_registration *entry = socket->registrations; entry; entry = entry->next)
             if (entry->ifindex == iface->index && entry->type == type &&
-                entry->length <= ies->length - 24 &&
-                (!entry->length || !__builtin_memcmp(entry->match, ies->bytes + 24, entry->length)))
+                entry->length <= event->ie_len - 24 &&
+                (!entry->length || !__builtin_memcmp(entry->match, event->data + 24, entry->length)))
                 return socket;
     }
     return NULL;
 }
 
 /** @copydoc netlink_wlan_event */
-void netlink_wlan_event(const struct net_interface *iface, const struct net_wlan_event *event,
-                       bool local)
+int netlink_wlan_event(const struct net_interface *iface, const struct cfg80211_event *event)
 {
     struct netlink_message *message = kernel_malloc(sizeof(*message) + NL_MESSAGE_MAX);
-    if (!message) return;
+    if (!message) return -ENOMEM;
     struct nl_builder builder = {.message = message};
     uint32_t group;
-    if (!nl80211_event(&builder, iface, event, local, &group)) {
-        if (event->type == NET_WLAN_EXTERNAL_AUTH_START || event->type == NET_WLAN_MGMT_RECEIVED) {
+    int rc = nl80211_event(&builder, iface, event, &group);
+    if (!rc) {
+        if (event->type == NL80211_CMD_EXTERNAL_AUTH || event->type == NL80211_CMD_FRAME) {
             struct netlink_socket *socket = nl_wlan_recipient(iface, event);
-            if (socket) {
-                int rc = nl_queue_datagram(socket, 0, 0, message->data, builder.used, NULL);
-                if (rc < 0) {
+            if (!socket) rc = -ENOENT;
+            else {
+                rc = nl_queue_datagram(socket, 0, 0, message->data, builder.used, NULL);
+                if (rc < 0 && !socket->no_enobufs) {
                     socket->overrun = true;
                     kernel_poll_source_notify_epoll(KERNEL_POLL_SOURCE_NETLINK,
                                                     (uintptr_t)socket, POLLERR);
                 }
                 if (rc) kernel_poll_readiness_notify();
+                if (rc > 0) rc = 0;
             }
         } else {
             nl_multicast(iface->net_ns, NETLINK_GENERIC, 1u << (group - 1), message->data, builder.used,
@@ -949,6 +980,7 @@ void netlink_wlan_event(const struct net_interface *iface, const struct net_wlan
         }
     }
     kernel_free(message);
+    return rc;
 }
 #endif
 
@@ -958,7 +990,7 @@ void netlink_wlan_event(const struct net_interface *iface, const struct net_wlan
  * @param subsystem Subsystem name. @param properties NUL-separated properties.
  * @param length Property bytes, copied synchronously under execution ownership.
  */
-static void nl_uevent(struct net_namespace *ns,bool global,const char *action,
+static void nl_uevent(struct net *ns,bool global,const char *action,
                        const char *devpath,const char *subsystem,
                        const char *properties,uint32_t length)
 {
@@ -977,11 +1009,18 @@ static void nl_uevent(struct net_namespace *ns,bool global,const char *action,
     text_bytes(&stream, "", 1);
     text_bytes(&stream, properties, length);
     text_string(&stream, "SEQNUM=");
-    text_unsigned(&stream, ++uevent_seqnum);
+    text_unsigned(&stream, atomic64_inc_return(&uevent_seqnum));
     text_bytes(&stream, "", 1);
     if (stream.position <= sizeof(payload))
         nl_multicast(ns, NETLINK_KOBJECT_UEVENT, NL_UEVENT_KERNEL_GROUP,
                      payload, stream.written, NULL, NULL, global);
+}
+
+/** @copydoc netlink_broadcast_uevent */
+void netlink_broadcast_uevent(const void *datagram, uint32_t length)
+{
+    nl_multicast(NULL, NETLINK_KOBJECT_UEVENT, NL_UEVENT_KERNEL_GROUP,
+                 datagram, length, NULL, NULL, true);
 }
 
 /** @copydoc netlink_uevent_change */
@@ -1001,7 +1040,7 @@ void netlink_uevent_device(const char *action,const char *devpath,const char *su
 }
 
 /** @copydoc netlink_uevent_network */
-void netlink_uevent_network(struct net_namespace *ns,const char *action,
+void netlink_uevent_network(struct net *ns,const char *action,
                             const char *devpath,const char *subsystem,
                             const char *properties,uint32_t length)
 {
@@ -1057,7 +1096,7 @@ static bool nl_equal_route4(const struct net_ipv4_route *a, const struct net_ipv
  * @param ns Borrowed network, NULL for the initial network.
  * @param group Linux group bit. @param type Message type. @param value Copied address,
  * route or interface snapshot according to group. */
-static void nl_publish(struct net_namespace *ns, uint32_t group,uint16_t type,const void *value)
+static void nl_publish(struct net *ns, uint32_t group,uint16_t type,const void *value)
 {
     bool interested=false;
     for (struct netlink_socket *s=netlink_sockets;s;s=s->next)
@@ -1081,7 +1120,7 @@ static void nl_publish(struct net_namespace *ns, uint32_t group,uint16_t type,co
 }
 
 /** @copydoc netlink_nexthop_changed */
-void netlink_nexthop_changed(struct net_namespace *ns, const struct net_nexthop *value,
+void netlink_nexthop_changed(struct net *ns, const struct net_nexthop *value,
                              bool remove)
 {
     nl_publish(ns, 1u << (RTNLGRP_NEXTHOP - 1),
@@ -1097,7 +1136,7 @@ static int nl_parse_attrs(const uint8_t *data, uint32_t length,
 static int nl_link_name(const struct rtattr *attr, char name[NET_IF_NAME_LEN]);
 
 /** @copydoc netlink_network_changed */
-void netlink_network_changed(struct net_namespace *ns)
+void netlink_network_changed(struct net *ns)
 {
     struct nl_snapshot *snapshot = nl_find_snapshot(ns);
     if (!snapshot) return;
@@ -1188,7 +1227,7 @@ void netlink_network_changed(struct net_namespace *ns)
 }
 
 /** @copydoc netlink_ipv6_changed */
-void netlink_ipv6_changed(struct net_namespace *ns)
+void netlink_ipv6_changed(struct net *ns)
 {
     netlink_network_changed(ns);
 }
@@ -1463,7 +1502,7 @@ static int nl_get_nexthop(struct nl_builder *b, const struct nlmsghdr *h)
  * @param ns Borrowed creating network. @param h Checked native message.
  * @param remove Select deletion. @return Zero or negative errno.
  * Unsupported groups, encapsulation and blackholes leave routes unchanged. */
-static int nl_change_nexthop(struct net_namespace *ns, const struct nlmsghdr *h, bool remove)
+static int nl_change_nexthop(struct net *ns, const struct nlmsghdr *h, bool remove)
 {
     if (h->nlmsg_len < sizeof(*h)+sizeof(struct nhmsg)) return -LINUX_EINVAL;
     const struct nhmsg *req = (const void *)(h+1);
@@ -1504,8 +1543,8 @@ static int nl_link_name(const struct rtattr *attr, char name[NET_IF_NAME_LEN])
 }
 
 /** @brief Find the target named by a native netns descriptor or visible PID. */
-static int nl_link_target(struct net_namespace *source, const struct rtattr **attrs,
-                          struct net_namespace **target)
+static int nl_link_target(struct net *source, const struct rtattr **attrs,
+                          struct net **target)
 {
     const struct rtattr *fd_attr = attrs[IFLA_NET_NS_FD];
     const struct rtattr *pid_attr = attrs[IFLA_NET_NS_PID];
@@ -1513,24 +1552,29 @@ static int nl_link_target(struct net_namespace *source, const struct rtattr **at
     if (!fd_attr && !pid_attr) return 0;
     if (fd_attr && pid_attr) return -LINUX_EINVAL;
 
-    struct task *task = sched_current_task();
+    struct task_struct *task = sched_current_task();
     int32_t value;
     int rc = nl_copy_attr(fd_attr ? fd_attr : pid_attr, &value, sizeof(value));
     if (rc) return rc;
     if (fd_attr) {
         if (value < 0 || task_fd_descriptor_flags(task, value) < 0) return -LINUX_EBADF;
         const struct task_file *file = task_file_for_fd(task, value);
-        if (!file || !nsfs_path_net_namespace(&file->path_ref, target)) return -LINUX_EINVAL;
+        if (!file || !proc_ns_file(&file->filp)) return -LINUX_EINVAL;
+        struct ns_common *ns = get_proc_ns(file_inode(&file->filp));
+        if (ns->ops != &netns_operations) return -LINUX_EINVAL;
+        struct net *net = container_of(ns, struct net, ns);
+        *target = net == &init_net ? NULL : net;
     } else {
-        struct task *owner = value > 0 ? pid_namespace_find_task(task->pid_ns, value, true) : NULL;
+        struct task_struct *owner = value > 0 ? pid_namespace_find_task(task->pid_ns, value, true) : NULL;
         if (!owner || owner->state == TASK_EXITED) return -LINUX_ESRCH;
-        *target = owner->net_ns;
+        if (!owner->nsproxy) return -ESRCH;
+        *target = owner->nsproxy->net_ns;
     }
     return task_ns_capable(task, *target ? (*target)->user_ns : NULL, CAP_NET_ADMIN) ?
         0 : -LINUX_EPERM;
 }
 
-static int nl_veth_config(struct net_namespace *source, const struct ifinfomsg *request,
+static int nl_veth_config(struct net *source, const struct ifinfomsg *request,
                            const struct rtattr **attrs, const char *name,
                            struct net_veth_config *config)
 {
@@ -1552,7 +1596,7 @@ static int nl_veth_config(struct net_namespace *source, const struct ifinfomsg *
     return 0;
 }
 
-static int nl_create_veth(struct net_namespace *ns, const struct ifinfomsg *req,
+static int nl_create_veth(struct net *ns, const struct ifinfomsg *req,
                           const struct rtattr **attrs, const char *name)
 {
     const struct rtattr *info = attrs[IFLA_LINKINFO];
@@ -1599,7 +1643,7 @@ static int nl_create_veth(struct net_namespace *ns, const struct ifinfomsg *req,
 }
 
 /** @brief Create, move, configure or delete a link in an authorized network. */
-static int nl_change_link(struct net_namespace *ns, const struct nlmsghdr *h)
+static int nl_change_link(struct net *ns, const struct nlmsghdr *h)
 {
     if (h->nlmsg_len < sizeof(*h)+sizeof(struct ifinfomsg)) return -LINUX_EINVAL;
     struct ifinfomsg req;
@@ -1636,7 +1680,7 @@ static int nl_change_link(struct net_namespace *ns, const struct nlmsghdr *h)
         return net_veth_delete(iface);
     }
     if (attrs[IFLA_LINKINFO]) return -LINUX_EOPNOTSUPP;
-    struct net_namespace *target;
+    struct net *target;
     rc = nl_link_target(ns, attrs, &target);
     if (rc) return rc;
     if (target != ns) {
@@ -1683,7 +1727,7 @@ static int nl_change_link(struct net_namespace *ns, const struct nlmsghdr *h)
  * @param remove True to delete the matching address.
  * @return Zero or negative errno. Validation failure preserves configuration.
  */
-static int nl_change_address4(struct net_namespace *ns, const struct nlmsghdr *h, const struct ifaddrmsg *req, bool remove)
+static int nl_change_address4(struct net *ns, const struct nlmsghdr *h, const struct ifaddrmsg *req, bool remove)
 {
     if (!req->ifa_index || req->ifa_prefixlen>32) return -LINUX_EINVAL;
     struct net_interface *iface=net_interface_get(ns, req->ifa_index);
@@ -1748,7 +1792,7 @@ static int nl_change_address4(struct net_namespace *ns, const struct nlmsghdr *h
 /** @brief Dispatch an authorized IPv4 or IPv6 address request to its network.
  * @param ns Borrowed creating network, NULL for the initial network.
  * @param h Checked request. @param remove True for delete. @return Zero or errno. */
-static int nl_change_address(struct net_namespace *ns, const struct nlmsghdr *h, bool remove)
+static int nl_change_address(struct net *ns, const struct nlmsghdr *h, bool remove)
 {
     if (h->nlmsg_len < sizeof(*h)+sizeof(struct ifaddrmsg)) return -LINUX_EINVAL;
     struct ifaddrmsg req; __builtin_memcpy(&req,h+1,sizeof(req));
@@ -1816,7 +1860,7 @@ static int nl_change_address(struct net_namespace *ns, const struct nlmsghdr *h,
  * @param remove True to delete the matching route.
  * @return Zero or negative errno. Success notifies this network's subscribers.
  */
-static int nl_change_route4(struct net_namespace *ns, const struct nlmsghdr *h, const struct rtmsg *req, bool remove)
+static int nl_change_route4(struct net *ns, const struct nlmsghdr *h, const struct rtmsg *req, bool remove)
 {
     if (req->rtm_dst_len>32 || req->rtm_src_len || req->rtm_tos || (req->rtm_flags & ~RTNH_F_ONLINK) ||
         (req->rtm_table && req->rtm_table!=RT_TABLE_MAIN) ||
@@ -1891,7 +1935,7 @@ static int nl_change_route4(struct net_namespace *ns, const struct nlmsghdr *h, 
 /** @brief Dispatch an authorized IPv4 or IPv6 route request to its network.
  * @param ns Borrowed creating network, NULL for the initial network.
  * @param h Checked request. @param remove True for delete. @return Zero or errno. */
-static int nl_change_route(struct net_namespace *ns, const struct nlmsghdr *h, bool remove)
+static int nl_change_route(struct net *ns, const struct nlmsghdr *h, bool remove)
 {
     if (h->nlmsg_len < sizeof(*h)+sizeof(struct rtmsg)) return -LINUX_EINVAL;
     struct rtmsg req; __builtin_memcpy(&req,h+1,sizeof(req));
@@ -1967,7 +2011,7 @@ static int nl_change_route(struct net_namespace *ns, const struct nlmsghdr *h, b
 static int nl_request(struct nl_builder *b, const struct nlmsghdr *h)
 {
     uint32_t original=b->used;
-    struct net_namespace *ns = b->net_ns;
+    struct net *ns = b->net_ns;
     int rc;
     if (!(h->nlmsg_flags & NLM_F_REQUEST)) rc=-LINUX_EINVAL;
     else if (h->nlmsg_type==RTM_GETLINK || h->nlmsg_type==RTM_GETADDR || h->nlmsg_type==RTM_GETROUTE ||
@@ -1977,7 +2021,7 @@ static int nl_request(struct nl_builder *b, const struct nlmsghdr *h)
              h->nlmsg_type==RTM_NEWADDR || h->nlmsg_type==RTM_DELADDR ||
              h->nlmsg_type==RTM_NEWROUTE || h->nlmsg_type==RTM_DELROUTE ||
              h->nlmsg_type==RTM_NEWNEXTHOP || h->nlmsg_type==RTM_DELNEXTHOP) {
-        struct task *task=sched_current_task();
+        struct task_struct *task=sched_current_task();
         if (!task_ns_capable(task, ns ? ns->user_ns : NULL, CAP_NET_ADMIN)) rc=-LINUX_EPERM;
         else if ((h->nlmsg_flags & NLM_F_ECHO) ||
                  ((h->nlmsg_flags & NLM_F_APPEND) && h->nlmsg_type!=RTM_NEWROUTE))
@@ -2082,7 +2126,7 @@ static int nl_ctrl_getfamily(struct nl_builder *b, const struct nlmsghdr *h)
     }
     if (!dump) {
         if (!name && !has_id) return -LINUX_EINVAL;
-#ifdef CONFIG_WLAN
+#ifdef CONFIG_CFG80211
         if (name ? !__builtin_strcmp(name, "nl80211") : id == NL80211_FAMILY)
             return nl80211_family(b, h, false);
 #endif
@@ -2090,7 +2134,7 @@ static int nl_ctrl_getfamily(struct nl_builder *b, const struct nlmsghdr *h)
             return -LINUX_ENOENT;
     }
     int rc = nl_ctrl_family(b, h, dump);
-#ifdef CONFIG_WLAN
+#ifdef CONFIG_CFG80211
     if (!rc && dump) rc = nl80211_family(b, h, true);
 #endif
     if (!rc && dump) rc = nl_done(b, h->nlmsg_seq);
@@ -2111,19 +2155,19 @@ static int nl_generic_request(struct nl_builder *b, const struct nlmsghdr *h)
     uint32_t completion_length = b->completion ? b->completion->length : 0;
     int rc;
     bool known_family = h->nlmsg_type == GENL_ID_CTRL;
-#ifdef CONFIG_WLAN
+#ifdef CONFIG_CFG80211
     known_family |= h->nlmsg_type == NL80211_FAMILY;
 #endif
     if (!known_family) rc = -LINUX_ENOENT;
     else if (h->nlmsg_len < NLMSG_HDRLEN + GENL_HDRLEN) rc = -LINUX_EINVAL;
-#ifdef CONFIG_WLAN
+#ifdef CONFIG_CFG80211
     else if (h->nlmsg_type == NL80211_FAMILY) rc = nl80211_request(b, h);
 #endif
     else {
         const struct genlmsghdr *request = (const void *)(h + 1);
         rc = request->cmd == CTRL_CMD_GETFAMILY ? nl_ctrl_getfamily(b, h) : -LINUX_EOPNOTSUPP;
     }
-#ifdef CONFIG_WLAN
+#ifdef CONFIG_CFG80211
     if (rc == NL_REQUEST_DEFERRED) return 0;
 #endif
     if (rc) {
@@ -2139,6 +2183,7 @@ static int nl_generic_request(struct nl_builder *b, const struct nlmsghdr *h)
             if (!b->completion) return -LINUX_ENOBUFS;
             struct nl_builder ack = {
                 .message = b->completion, .used = b->completion->length, .port = b->port,
+                .socket = b->socket, .extack = b->extack,
             };
             rc = nl_error(&ack, h, 0);
             b->completion->length = ack.used;
@@ -2159,7 +2204,7 @@ static int nl_generic_request(struct nl_builder *b, const struct nlmsghdr *h)
 static int nl_uevent_send(struct netlink_socket *sender, const void *data, uint32_t length,
                           uint64_t address, uint32_t address_length)
 {
-    struct task *task = sched_current_task();
+    struct task_struct *task = sched_current_task();
     if (!task || !(task_initial_capabilities(task) & (1ULL << CAP_NET_ADMIN)) || !address)
         return -LINUX_EPERM;
     struct sockaddr_nl dst;
@@ -2210,8 +2255,7 @@ static int nl_uevent_send(struct netlink_socket *sender, const void *data, uint3
  */
 static void nl_request_free(uint8_t *bytes, uint32_t length)
 {
-    volatile uint8_t *secret = bytes;
-    for (uint32_t offset = 0; offset < length; ++offset) secret[offset] = 0;
+    memzero_explicit(bytes, length);
     kernel_free(bytes);
 }
 
@@ -2258,7 +2302,7 @@ int task_netlink_send(struct task_file *file,const void *data,uint32_t length,ui
         separate_ack |= s->protocol == NETLINK_GENERIC && (h.nlmsg_flags & NLM_F_ACK) &&
                         (h.nlmsg_flags & NLM_F_DUMP) != NLM_F_DUMP;
         bool generic_dump = h.nlmsg_type == GENL_ID_CTRL && (h.nlmsg_flags & NLM_F_DUMP) == NLM_F_DUMP;
-#ifdef CONFIG_WLAN
+#ifdef CONFIG_CFG80211
         generic_dump |= nl80211_is_dump(&h);
 #endif
         bool dump_request = s->protocol == NETLINK_GENERIC ? generic_dump :
@@ -2301,6 +2345,8 @@ int task_netlink_send(struct task_file *file,const void *data,uint32_t length,ui
         .net_ns=s->net_ns,.port=s->port,.reserved=reserved};
     for (pos=0;pos<valid_length;) {
         const struct nlmsghdr *h=(const void *)(bytes+pos);
+        struct netlink_ext_ack extack = {0};
+        builder.extack = s->ext_ack ? &extack : NULL;
         rc = s->protocol == NETLINK_GENERIC ? nl_generic_request(&builder, h) : nl_request(&builder, h);
         if (rc) {
             s->queued_bytes-=builder.reserved;
@@ -2444,13 +2490,14 @@ void task_netlink_release(struct task_file *file)
     struct netlink_socket **link=&netlink_sockets;
     while (*link && *link!=s) link=&(*link)->next;
     if (*link) *link=s->next;
-#ifdef CONFIG_WLAN
-    if (s->protocol == NETLINK_GENERIC && s->bound) net_wlan_owner_released(s->net_ns, s->port);
+#ifdef CONFIG_CFG80211
+    if (s->protocol == NETLINK_GENERIC && s->bound) cfg80211_release_owner(s->net_ns, s->port);
     while (s->keys) {
         struct nl_deferred_key *key = s->keys;
         s->keys = key->next;
         struct net_interface *iface = net_interface_get(s->net_ns, key->ifindex);
-        if (iface && iface->wlan && iface->wlan->key_token == key->token) net_wlan_down(iface);
+        if (iface && iface->wlan && iface->wlan->conn->key.token == key->token)
+            cfg80211_leave(iface->wlan);
         nl_key_free(key);
     }
     while (s->registrations) {
@@ -2462,19 +2509,19 @@ void task_netlink_release(struct task_file *file)
     if (s->protocol == NETLINK_ROUTE && s->groups) nl_forget_unsubscribed(s->net_ns);
     while (s->head) { struct netlink_message *m=s->head; s->head=m->next; kernel_free(m); }
     kernel_free(s->filter);
-    net_namespace_put(s->net_ns);
+    put_net(s->net_ns);
     kernel_free(s); file->aux=0;
 }
 
 /** @brief Cancel a polling wait; timed waits retain no socket or user pointer.
  * @param file Socket OFD. @param task Task being cancelled. */
-void task_netlink_cancel_wait(struct task_file *file,struct task *task)
+void task_netlink_cancel_wait(struct task_file *file,struct task_struct *task)
 { (void)file; (void)task; }
 
 /** @brief Export a native socket address after validating both user outputs.
  * @param task Current task. @param address User destination. @param length User socklen.
  * @param value Native address. @return Zero or negative errno. */
-static int nl_export_address(struct task *task,uint64_t address,uint64_t length,
+static int nl_export_address(struct task_struct *task,uint64_t address,uint64_t length,
                              const struct sockaddr_nl *value)
 {
     uint32_t cap; int rc=socket_user_length(task,length,&cap); if (rc) return rc;
@@ -2494,18 +2541,25 @@ static int nl_export_address(struct task *task,uint64_t address,uint64_t length,
  * @note Short packet-info setters disable the option. Getters require a full int.
  * Membership queries copy complete words and report the required bitmap size.
  */
-static int nl_protocol_option(struct task *task, struct netlink_socket *s, bool setting,
+static int nl_protocol_option(struct task_struct *task, struct netlink_socket *s, bool setting,
                               uint64_t option, uint64_t address, uint64_t length)
 {
+    bool *flag = NULL;
+    switch (option) {
+    case NETLINK_PKTINFO: flag = &s->pktinfo; break;
+    case NETLINK_CAP_ACK: flag = &s->cap_ack; break;
+    case NETLINK_EXT_ACK: flag = &s->ext_ack; break;
+    case NETLINK_NO_ENOBUFS: flag = &s->no_enobufs; break;
+    }
     if (setting) {
         if ((int32_t)length < 0) return -LINUX_EINVAL;
-        if (option == NETLINK_PKTINFO) {
+        if (flag) {
             int32_t enable = 0;
             if (length >= sizeof(enable)) {
                 int rc = socket_user_import(task, address, &enable, sizeof(enable));
                 if (rc) return rc;
             }
-            s->pktinfo = enable != 0;
+            *flag = enable != 0;
             return 0;
         }
         if (option != NETLINK_ADD_MEMBERSHIP && option != NETLINK_DROP_MEMBERSHIP)
@@ -2531,9 +2585,9 @@ static int nl_protocol_option(struct task *task, struct netlink_socket *s, bool 
     if ((int32_t)capacity < 0) return -LINUX_EINVAL;
     uint64_t value;
     uint32_t copied, required;
-    if (option == NETLINK_PKTINFO) {
+    if (flag) {
         if (capacity < sizeof(uint32_t)) return -LINUX_EINVAL;
-        value = s->pktinfo;
+        value = *flag;
         copied = required = sizeof(uint32_t);
     } else if (option == NETLINK_LIST_MEMBERSHIPS) {
         value = s->groups;
@@ -2564,7 +2618,7 @@ int64_t syscall_netlink(uint64_t number,uint64_t a0,uint64_t a1,uint64_t a2,
                         uint64_t a3,uint64_t a4,uint64_t a5)
 {
     (void)a5;
-    struct task *task=sched_current_task();
+    struct task_struct *task=sched_current_task();
     if (!task) return -LINUX_ESRCH;
     if (number==__NR_socket) {
         int type=(int)a1&15;
@@ -2576,12 +2630,12 @@ int64_t syscall_netlink(uint64_t number,uint64_t a0,uint64_t a1,uint64_t a2,
         struct netlink_socket *s=kernel_malloc(sizeof(*s)); if (!s) return -LINUX_ENOMEM;
         struct task_file *file; int fd=task_allocate_fd(task,0,&file);
         if (fd<0) { kernel_free(s); return fd; }
-        *s=(struct netlink_socket){.next=netlink_sockets,.net_ns=net_namespace_get(task->net_ns),
+        *s=(struct netlink_socket){.next=netlink_sockets,.net_ns=get_net(task->nsproxy->net_ns),
             .type=type,.protocol=(int)a2,.sndbuf=NL_BUFFER_DEFAULT,
             .rcvbuf=NL_BUFFER_DEFAULT}; netlink_sockets=s;
         file->flags=TASK_FILE_FLAG_SOCKET|TASK_FILE_FLAG_SOCKET_INET|RELIEFOS_O_RDWR|
                     ((a1&SOCK_NONBLOCK) ? RELIEFOS_O_NONBLOCK : 0);
-        file->fd_flags=(a1&SOCK_CLOEXEC) ? RELIEFOS_FD_CLOEXEC : 0;
+        task_fd_set_descriptor_flags(task, fd, (a1&SOCK_CLOEXEC) ? RELIEFOS_FD_CLOEXEC : 0);
         file->kind=TASK_FILE_KIND_NETLINK; file->aux=(uintptr_t)s;
         task_socket_inode_init(file, task, (5ULL << 60) | (++netlink_ino & ((1ULL << 60) - 1)));
         file->node.type=RELIEFOS_FS_TYPE_DEVICE; return fd;

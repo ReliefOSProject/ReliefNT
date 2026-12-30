@@ -10,7 +10,7 @@
  * earlier vector element already accepted bytes; that invocation returns short.
  * @return Negative EFBIG. Does not change the inode, offset or resource limit.
  */
-static inline int task_file_limit_exceeded(struct task *task, bool notify)
+static inline int task_file_limit_exceeded(struct task_struct *task, bool notify)
 {
     if (notify) (void)kernel_signal_queue_task(task, LINUX_SIGXFSZ);
     return -EFBIG;
@@ -24,7 +24,7 @@ static inline int task_file_limit_exceeded(struct task *task, bool notify)
  * @return Zero, or EFBIG with an optional signal when no prefix is writable.
  * Zero-byte writes never signal. No locks, allocation or ownership transfer.
  */
-static inline int task_file_limit_write(struct task *task, uint64_t offset,
+static inline int task_file_limit_write(struct task_struct *task, uint64_t offset,
                                          uint64_t *count, bool notify)
 {
     if (!task || !*count) return 0;
@@ -39,7 +39,7 @@ static inline int task_file_limit_write(struct task *task, uint64_t offset,
  * @param size Requested nonnegative logical size.
  * @return Zero or EFBIG plus SIGXFSZ. Never shortens an explicit resize.
  */
-static inline int task_file_limit_size(struct task *task, uint64_t size)
+static inline int task_file_limit_size(struct task_struct *task, uint64_t size)
 {
     return task && size > sched_task_limits(task)->fsize.rlim_cur
         ? task_file_limit_exceeded(task, true) : 0;

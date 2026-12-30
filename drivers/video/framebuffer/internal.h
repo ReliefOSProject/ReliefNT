@@ -4,8 +4,8 @@
 #include <reliefos/psf_font.h>
 #include <reliefnt/console.h>
 #include <reliefnt/framebuffer.h>
-#include <reliefnt/pci.h>
-#include <reliefnt/port.h>
+#include <linux/pci.h>
+#include <linux/io.h>
 
 /** @brief Paint one opaque 8- or 16-pixel-wide, 16-row glyph.
  * @param target Destination framebuffer. @param x Left pixel. @param y Top.
@@ -16,79 +16,6 @@
 void framebuffer_draw_glyph_to(const struct framebuffer *target, uint32_t x, uint32_t y,
                                const uint8_t *bits, unsigned columns,
                                uint32_t fg, uint32_t bg);
-
-
-
-
-
-
-
-
-
-
-
-
-
-#define FRAMEBUFFER_MODE_MAX_WIDTH 4096u
-#define FRAMEBUFFER_MODE_MAX_HEIGHT 4096u
-#define FRAMEBUFFER_MAX_VRAM_BYTES (512u * 1024u * 1024u)
-#define FRAMEBUFFER_PHYS_LIMIT 0x100000000ULL
-
-#define VBE_DISPI_IOPORT_INDEX 0x01ceu
-#define VBE_DISPI_IOPORT_DATA 0x01cfu
-#define VBE_DISPI_INDEX_ID 0u
-#define VBE_DISPI_INDEX_XRES 1u
-#define VBE_DISPI_INDEX_YRES 2u
-#define VBE_DISPI_INDEX_BPP 3u
-#define VBE_DISPI_INDEX_ENABLE 4u
-#define VBE_DISPI_INDEX_VIRT_WIDTH 6u
-#define VBE_DISPI_INDEX_VIDEO_MEMORY_64K 10u
-#define VBE_DISPI_ID0 0xb0c0u
-#define VBE_DISPI_ID5 0xb0c5u
-#define VBE_DISPI_ENABLED 0x01u
-#define VBE_DISPI_LFB_ENABLED 0x40u
-
-struct bochs_vbe_state {
-    uint32_t lfb_start;
-    uint32_t vram_bytes;
-    bool present;
-};
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 struct efi_guid {
     uint32_t data1;
@@ -197,50 +124,6 @@ struct efi_graphics_output_protocol {
 #define EFI_GOP_PIXEL_BIT_MASK 2u
 #define EFI_GOP_PIXEL_BLT_ONLY 3u
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 extern struct framebuffer fb;
 
 /** @brief Return the font's one- or two-column width for a Unicode scalar. */
@@ -291,24 +174,13 @@ void framebuffer_set_default_format(void);
 uint8_t framebuffer_bytes_per_pixel(uint32_t pitch, uint32_t width,
                                            uint8_t bpp);
 
-int framebuffer_range_valid(uint64_t start, uint64_t bytes);
-
 uint64_t framebuffer_current_bytes(void);
-
-/** @brief Probe VBE without discarding the active boot framebuffer reservation.
- * @return 1 when selected; 0 when the boot framebuffer remains the backend.
- */
-int framebuffer_vbe_probe(void);
-
-int framebuffer_vbe_set_mode(uint32_t width, uint32_t height);
 
 uint8_t *framebuffer_pixel_ptr(uint32_t x, uint32_t y);
 
 void framebuffer_init(const struct boot_info *boot);
 
 const struct framebuffer *framebuffer_get(void);
-
-int framebuffer_set_mode(uint32_t width, uint32_t height);
 
 void framebuffer_clear(uint32_t color);
 
@@ -340,7 +212,6 @@ void framebuffer_put_pixel_public(uint32_t x, uint32_t y, uint32_t color);
 void framebuffer_present_region(uint32_t x, uint32_t y, uint32_t width, uint32_t height);
 
 void framebuffer_present(void);
-
 
 void framebuffer_text(uint32_t x, uint32_t y, const char *text, uint32_t fg, uint32_t bg);
 

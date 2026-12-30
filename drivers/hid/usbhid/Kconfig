@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: Apache-2.0
+menu "USB HID support"
+config USB_HID
+    bool "USB HID transport layer"
+    select HID
+    default y
+    help
+      Parse USB report descriptors on the HID bus. Support interrupt and
+      control transfers for input, output and feature reports.
+config USB_KBD
+    bool "USB boot protocol keyboard"
+    default y
+config USB_MOUSE
+    bool "USB boot protocol mouse"
+    default y
+endmenu

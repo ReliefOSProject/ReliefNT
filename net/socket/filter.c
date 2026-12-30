@@ -116,7 +116,7 @@ static int filter_validate(const struct sock_filter *code, size_t length, uint16
  * @param length Socket option length. @param result Receives ownership on success.
  * @return Zero, Linux errno or a private usercopy retry result.
  */
-int socket_filter_import(struct task *task, uint64_t address, uint64_t length,
+int socket_filter_import(struct task_struct *task, uint64_t address, uint64_t length,
                          struct socket_filter **result)
 {
     if ((int32_t)length != (int32_t)sizeof(struct sock_fprog)) return -LINUX_EINVAL;

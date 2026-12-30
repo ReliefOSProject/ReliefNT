@@ -6,8 +6,10 @@
 #include <reliefnt/net.h>
 #include <reliefnt/net_device.h>
 #include <reliefnt/net_interface.h>
-#include <reliefnt/net_namespace.h>
-#include <reliefnt/user_namespace.h>
+#include <net/net_namespace.h>
+#include <net/ip.h>
+#include <linux/random.h>
+#include <linux/user_namespace.h>
 #include <reliefnt/heap.h>
 #include <reliefnt/sched.h>
 #include <reliefnt/syscall.h>
@@ -15,7 +17,7 @@
 #include <reliefnt/usercopy.h>
 #include <reliefnt/socket_usercopy.h>
 #include <reliefnt/time.h>
-#include <reliefnt/futex.h>
+#include <linux/futex.h>
 #include <reliefnt/wait.h>
 #include <linux/socket.h>
 #include <linux/in.h>
@@ -53,7 +55,7 @@ struct udp_error {
     unsigned char data[];
 };
 struct udp_socket {
-    struct net_namespace *net_ns;
+    struct net *net_ns;
     uint32_t local, remote;
     struct in6_addr local6, remote6;
     uint32_t scope6, remote_scope6, multicast_if;
@@ -88,7 +90,6 @@ struct udp_socket {
 };
 static struct udp_socket *sockets;
 static uint64_t proc_udp_ino, loopback_bytes, loopback_packets;
-static uint16_t next_port = 49152;
 static uint16_t swap16(uint16_t x) { return __builtin_bswap16(x); }
 static uint32_t swap32(uint32_t x) { return __builtin_bswap32(x); }
 
@@ -162,7 +163,7 @@ static bool udp4_group_accepts(const struct udp_socket *s, uint32_t address, uin
 }
 
 /** @copydoc task_udp_namespace */
-struct net_namespace *task_udp_namespace(const struct task_file *file)
+struct net *task_udp_namespace(const struct task_file *file)
 {
     const struct udp_socket *s = udp_from_file((struct task_file *)file);
     return s ? s->net_ns : NULL;
@@ -234,7 +235,7 @@ static void udp_errors_clear(struct udp_socket *s)
 }
 
 /** @copydoc net_udp_error_input */
-void net_udp_error_input(struct net_namespace *ns, uint32_t ifindex,
+void net_udp_error_input(struct net *ns, uint32_t ifindex,
                           const uint8_t *packet, uint32_t length,
                           const struct sock_extended_err *error,
                           const struct sockaddr_storage *offender)
@@ -343,14 +344,20 @@ static int bind_port(struct udp_socket *s, uint32_t ip, uint16_t port)
 {
     if (s->bound) return -LINUX_EINVAL;
     if (ip && !udp4_multicast(ip) && !s->ipv4_freebind &&
+        !READ_ONCE((s->net_ns ? s->net_ns : &init_net)->ipv4.sysctl_ip_nonlocal_bind) &&
         !net_interface_for_ipv4(s->net_ns, ip)) return -LINUX_EADDRNOTAVAIL;
-    struct task *task = sched_current_task();
-    if (port && port < 1024 &&
+    struct task_struct *task = sched_current_task();
+    struct net *net = s->net_ns ? s->net_ns : &init_net;
+    if (port && inet_port_requires_bind_service(net, port) &&
         !task_ns_capable(task, s->net_ns ? s->net_ns->user_ns : NULL, CAP_NET_BIND_SERVICE))
         return -LINUX_EACCES;
-    for (unsigned attempt = 0; attempt < 16384; ++attempt) {
-        uint16_t candidate = port ? port : next_port++;
-        if (next_port < 49152) next_port = 49152;
+    int low, high;
+    inet_get_local_port_range(net, &low, &high);
+    unsigned int count = port ? 1U : (unsigned int)(high - low + 1);
+    unsigned int start = port ? 0 : get_random_u32_below(count);
+    for (unsigned int attempt = 0; attempt < count; ++attempt) {
+        uint16_t candidate = port ? port : low + (start + attempt) % count;
+        if (!port && inet_is_local_reserved_port(net, candidate)) continue;
         bool conflict = false;
         for (struct udp_socket *other = sockets; other;
              other = other->registry_next) {
@@ -383,7 +390,7 @@ static int bind_port(struct udp_socket *s, uint32_t ip, uint16_t port)
  * @param ifindex Incoming interface index.
  * @param ttl Received IPv4 time to live.
  */
-void net_udp_input_ex(struct net_namespace *ns, uint32_t source, uint32_t destination, uint16_t source_port,
+void net_udp_input_ex(struct net *ns, uint32_t source, uint32_t destination, uint16_t source_port,
                        uint16_t destination_port, const void *data, uint32_t length, int ifindex, uint8_t ttl)
 {
     if (length > UDP_MAX_PAYLOAD) return;
@@ -417,7 +424,7 @@ void net_udp_input_ex(struct net_namespace *ns, uint32_t source, uint32_t destin
 }
 
 /** @copydoc net_udp_input */
-void net_udp_input(struct net_namespace *ns, uint32_t source, uint32_t destination,
+void net_udp_input(struct net *ns, uint32_t source, uint32_t destination,
                     uint16_t source_port, uint16_t destination_port, const void *data,
                     uint32_t length, int ifindex)
 {
@@ -430,7 +437,7 @@ void net_udp_input(struct net_namespace *ns, uint32_t source, uint32_t destinati
  * @param source_port Host-order source port. @param destination_port Host-order local port.
  * @param data Borrowed datagram bytes. @param length Byte count. @param ifindex Ingress interface.
  * @param hops Received hop limit. @return True if at least one socket accepted the datagram. */
-bool net_udp6_input(struct net_namespace *ns, const struct in6_addr *source, const struct in6_addr *destination,
+bool net_udp6_input(struct net *ns, const struct in6_addr *source, const struct in6_addr *destination,
                     uint16_t source_port, uint16_t destination_port, const void *data,
                     uint32_t length, uint32_t ifindex, uint8_t hops)
 {
@@ -785,7 +792,7 @@ static int udp_recv(struct task_file *file, void *data, uint32_t length,
     if (!s->head) {
         if (s->error) { int error = s->error; s->error = 0; return -error; }
         if ((file->flags & RELIEFOS_O_NONBLOCK) || (flags & MSG_DONTWAIT)) return -LINUX_EAGAIN;
-        struct task *task = sched_current_task();
+        struct task_struct *task = sched_current_task();
         uint64_t now = time_ticks();
         if (!task->socket_io_deadline) {
             task->socket_io_timed = s->receive_timeout_immediate || s->receive_timeout != 0;
@@ -907,7 +914,7 @@ static int udp4_option(struct udp_socket *s, bool set, uint32_t option,
                        uint64_t pointer, uint64_t length_or_pointer)
 {
     uint32_t length = (uint32_t)length_or_pointer;
-    struct task *task = sched_current_task();
+    struct task_struct *task = sched_current_task();
     if (!set) {
         int result = socket_user_length(task, length_or_pointer, &length);
         if (result) return result;
@@ -1081,7 +1088,7 @@ void task_udp_release(struct task_file *file)
         kernel_free(p);
     }
     udp_errors_clear(s);
-    net_namespace_put(s->net_ns);
+    put_net(s->net_ns);
     kernel_free(s);
     file->aux = 0;
 }
@@ -1096,7 +1103,7 @@ static int udp6_option(struct udp_socket *s, bool set, uint32_t option,
                        uint64_t pointer, uint64_t length_or_pointer)
 {
     uint32_t length = (uint32_t)length_or_pointer;
-    struct task *task = sched_current_task();
+    struct task_struct *task = sched_current_task();
     if (!set) { int ret = socket_user_length(task, length_or_pointer, &length); if (ret) return ret; }
     if ((int32_t)length < 0) return -LINUX_EINVAL;
     if (set && (option == IPV6_JOIN_GROUP || option == IPV6_LEAVE_GROUP)) {
@@ -1211,7 +1218,7 @@ int64_t syscall_udp(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2,
                     uint64_t a3, uint64_t a4, uint64_t a5)
 {
     (void)a5;
-    struct task *task = sched_current_task();
+    struct task_struct *task = sched_current_task();
     if (!task) return -LINUX_EPERM;
     if (number == __NR_socket) {
         if (a2 && a2 != 17) return -LINUX_EPROTONOSUPPORT;
@@ -1221,7 +1228,7 @@ int64_t syscall_udp(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2,
         struct task_file *file;
         int fd = task_allocate_fd(task, 0, &file);
         if (fd < 0) { kernel_free(s); return fd; }
-        *s = (struct udp_socket){.net_ns = net_namespace_get(task->net_ns),
+        *s = (struct udp_socket){.net_ns = get_net(task->nsproxy->net_ns),
             .uid = task->euid, .ino = (3ULL << 60) | ++proc_udp_ino,
             .ipv6 = (int)a0 == AF_INET6, .unicast_hops = -1, .multicast_hops = 1,
             .mtu_discover = IPV6_PMTUDISC_WANT, .multicast_loop = true,
@@ -1236,7 +1243,7 @@ int64_t syscall_udp(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2,
         }
         file->flags = TASK_FILE_FLAG_SOCKET | TASK_FILE_FLAG_SOCKET_INET | RELIEFOS_O_RDWR |
             (a1 & SOCK_NONBLOCK ? RELIEFOS_O_NONBLOCK : 0);
-        file->fd_flags = (a1 & SOCK_CLOEXEC) != 0;
+        task_fd_set_descriptor_flags(task, fd, (a1 & SOCK_CLOEXEC) != 0);
         file->kind = TASK_FILE_KIND_UDP;
         task_socket_inode_init(file, task, s->ino);
         file->aux = (uintptr_t)s;
@@ -1412,7 +1419,7 @@ int64_t syscall_udp(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2,
  * @param source Original local address. @param destination Original peer address.
  * @param source_port Original local port. @param destination_port Original peer port.
  * @param error Positive errno. @param mtu Reported path MTU or zero. */
-void net_udp6_error_on(struct net_namespace *ns, uint32_t ifindex, const struct in6_addr *source,const struct in6_addr *destination,
+void net_udp6_error_on(struct net *ns, uint32_t ifindex, const struct in6_addr *source,const struct in6_addr *destination,
                     uint16_t source_port,uint16_t destination_port,int error,uint32_t mtu)
 {
     (void)mtu;
@@ -1434,7 +1441,7 @@ void net_udp6_error_on(struct net_namespace *ns, uint32_t ifindex, const struct 
 /** @brief Render IPv6 UDP endpoints and their actual queued byte counts.
  * @param ns Borrowed network, NULL for the initial network.
  * @param stream Caller-owned proc output slice. */
-void net_udp6_proc_emit(struct net_namespace *ns, struct text_stream *stream)
+void net_udp6_proc_emit(struct net *ns, struct text_stream *stream)
 {
     text_string(stream,"  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n");
     uint32_t index = 0;
@@ -1455,7 +1462,7 @@ void net_udp6_proc_emit(struct net_namespace *ns, struct text_stream *stream)
  * @param ns Borrowed network, NULL for the initial network.
  * @param s Output, execution-owned; stable numeric IDs never expose pointers.
  */
-void net_udp_proc_emit(struct net_namespace *ns, struct text_stream *s)
+void net_udp_proc_emit(struct net *ns, struct text_stream *s)
 {
     text_string(s, "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   "
                    "uid  timeout inode\n");
@@ -1489,7 +1496,7 @@ void net_udp_proc_emit(struct net_namespace *ns, struct text_stream *s)
  * @param ns Borrowed network, NULL for the initial network.
  * @param s Required output; execution ownership, no polling or allocation.
  */
-void net_loopback_proc_emit(struct net_namespace *ns, struct text_stream *s)
+void net_loopback_proc_emit(struct net *ns, struct text_stream *s)
 {
     uint64_t bytes = ns ? ns->udp_loopback_bytes : loopback_bytes;
     uint64_t packets = ns ? ns->udp_loopback_packets : loopback_packets;
@@ -1517,7 +1524,7 @@ void net_udp6_error(const struct in6_addr *source, const struct in6_addr *destin
 /** @brief Wake only UDP endpoints explicitly tied to a removed interface.
  * @param ns Borrowed network, NULL for the initial network.
  * @param ifindex Removed non-reused interface index. */
-void net_udp_device_detached(struct net_namespace *ns, uint32_t ifindex)
+void net_udp_device_detached(struct net *ns, uint32_t ifindex)
 {
     for (struct udp_socket *s = sockets; s; s = s->registry_next) {
         if (s->net_ns != ns) continue;

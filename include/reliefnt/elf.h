@@ -8,9 +8,9 @@
 #include <reliefnt/types.h>
 #include <reliefos/fs_abi.h>
 
-struct address_space;
-struct vfs_path;
-struct task;
+struct mm_struct;
+struct path;
+struct task_struct;
 
 struct elf64_ehdr {
     unsigned char e_ident[16];
@@ -55,7 +55,7 @@ bool elf64_probe(const void *image, size_t len, struct elf_image_info *out);
 /**
  * @brief Map the image's segments into the address space and report its entry/metadata via out.
  */
-bool elf64_load_address_space(struct address_space *as, const void *image, size_t len,
+bool elf64_load_address_space(struct mm_struct *as, const void *image, size_t len,
                               struct elf_image_info *out);
 /**
  * @brief Map an executable and PT_INTERP from retained filesystem objects.
@@ -69,6 +69,6 @@ bool elf64_load_address_space(struct address_space *as, const void *image, size_
  * provider source. Execution/loader ownership is required; no graph/module
  * lock spans I/O. Interpreter operands survive active syscall retries.
  */
-int elf64_map_task_image(struct task *task, struct task *lookup_task, const struct vfs_path *image,
+int elf64_map_task_image(struct task_struct *task, struct task_struct *lookup_task, const struct path *image,
                           struct elf_image_info *out);
 #endif

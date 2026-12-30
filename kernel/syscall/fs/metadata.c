@@ -1,14 +1,12 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "../internal.h"
 #include <reliefnt/swap.h>
-#include <reliefnt/user_namespace.h>
+#include <linux/user_namespace.h>
 
 /* Retain attachment metadata alongside the completed inode snapshot while
  * preparing user output. These values are not collected again on copyout retry. */
 struct metadata_stat_result {
-    struct linux_stat_abi stat;
-    uint64_t mount_id;
-    bool mount_root;
+    struct kstat stat;
 };
 
 /** @brief Borrow this operation's private, cancellation-owned result slot.
@@ -16,7 +14,7 @@ struct metadata_stat_result {
  * @param slot Receives the borrowed slot, or NULL without a retry scope.
  * @return Zero or negative errno. No provider operation or I/O occurs here.
  */
-static int metadata_result_slot(struct task *task, uint32_t kind,
+static int metadata_result_slot(struct task_struct *task, uint32_t kind,
                                 struct task_lookup_path **slot)
 {
     int rc = task_lookup_scope_next(task, slot);
@@ -37,7 +35,7 @@ static int metadata_result_slot(struct task *task, uint32_t kind,
  * reservation; a pending request must never reach this function. The scope
  * owns retained bytes until final return, cancellation or exit.
  */
-static int metadata_prepare_result(struct task *task, uint64_t address, size_t output_size,
+static int metadata_prepare_result(struct task_struct *task, uint64_t address, size_t output_size,
                                    struct task_lookup_path *slot, uint32_t kind,
                                    const void *data, size_t data_size, char **owned)
 {
@@ -66,12 +64,12 @@ static int metadata_prepare_result(struct task *task, uint64_t address, size_t o
  * metadata I/O; anonymous descriptions never resolve a diagnostic pathname.
  * No graph/descriptor spinlock spans a callback.
  */
-int linux_stat_from_fd(struct task *task,int fd,bool live,struct linux_stat_abi *out)
+int linux_stat_from_fd(struct task_struct *task,int fd,bool live,struct kstat *out)
 {
     struct task_file *file=live ? task_file_for_fd(task,fd) : task_file_for_io(task,fd);
     if(file) {
         int rc;
-        if(vfs_path_node(&file->path_ref))rc=linux_stat_from_path(out,&file->path_ref);
+        if(vfs_path_node(&file->filp.f_path))rc=linux_stat_from_path(out,&file->filp.f_path);
         else {
             struct reliefos_stat basic={.type=file->node.type,.size=file->node.size};
             rc=linux_stat_from_node(out,&basic,&file->node);
@@ -79,24 +77,7 @@ int linux_stat_from_fd(struct task *task,int fd,bool live,struct linux_stat_abi 
         if(!rc)linux_stat_fd_type(out,file);
         return rc;
     }
-    struct task_pty_fd *endpoint=live ? task_pty_fd_for_fd(task,fd) : task_pty_for_io(task,fd);
-    if(endpoint && endpoint->description && vfs_path_node(&endpoint->description->path_ref))
-        return linux_stat_from_path(out,&endpoint->description->path_ref);
-    struct storage_node node;const char *intrinsic;
-    uint32_t implicit=task_pty_stream_for_fd(task,fd)>=0 ? task->pty_id : 0;
-    int rc=task_pty_node_from_endpoint(endpoint,implicit,&node,&intrinsic);
-    if(rc) {
-        if(fd<0 || fd>=3 || (sched_task_fds(task)->closed_stdio_mask&(1u<<fd)))return -RELIEFOS_EBADF;
-        node=(struct storage_node){.type=RELIEFOS_FS_TYPE_DEVICE,
-            .flags=STORAGE_NODE_FLAG_DEV_NODE,.first_cluster=STORAGE_DEV_KIND_CONSOLE};
-        intrinsic="/dev/console";
-    }
-    struct reliefos_stat basic={.type=node.type,.size=node.size};
-    rc=linux_stat_from_node(out,&basic,&node);
-    struct reliefos_permissions mode;
-    if(!rc)rc=fs_virtual_permissions(intrinsic,&node,&mode,false);
-    if(!rc){out->st_mode=(out->st_mode&LINUX_S_IFMT)|(mode.mode&07777);out->st_uid=mode.uid;out->st_gid=mode.gid;}
-    return rc;
+    return -RELIEFOS_EBADF;
 }
 
 /** @brief Obtain filesystem statistics from an admitted description.
@@ -106,23 +87,17 @@ int linux_stat_from_fd(struct task *task,int fd,bool live,struct linux_stat_abi 
  * @return Zero or negative errno; provider I/O runs with the path retained.
  * Anonymous pipe/socket/terminal metadata is constructed without name lookup.
  */
-static int metadata_fd_statfs(struct task *task,int fd,struct linux_statfs_abi *out)
+static int metadata_fd_statfs(struct task_struct *task,int fd,struct kstatfs *out)
 {
-    *out=(struct linux_statfs_abi){0};
+    *out=(struct kstatfs){0};
     struct task_file *file=task_file_for_io(task,fd);
     if(file) {
-        if(vfs_path_node(&file->path_ref))return vfs_path_statfs(&file->path_ref,out);
+        if(vfs_path_node(&file->filp.f_path))return vfs_path_statfs(&file->filp.f_path,out);
         if(file->flags&TASK_FILE_FLAG_PIPE)out->f_type=0x50495045;
         else if(file->flags&(TASK_FILE_FLAG_SOCKET_UNIX|TASK_FILE_FLAG_SOCKET_INET))out->f_type=0x534f434b;
         else return -RELIEFOS_EOPNOTSUPP;
-    } else {
-        struct task_pty_fd *endpoint=task_pty_for_io(task,fd);
-        if(endpoint && endpoint->description && vfs_path_node(&endpoint->description->path_ref))
-            return vfs_path_statfs(&endpoint->description->path_ref,out);
-        if(!endpoint && task_pty_stream_for_fd(task,fd)<0)return -RELIEFOS_EBADF;
-        out->f_type=0x1cd1;
-    }
-    out->f_bsize=out->f_frsize=4096;out->f_namelen=255;out->f_flags=LINUX_ST_VALID;
+    } else return -RELIEFOS_EBADF;
+    out->f_bsize=out->f_frsize=4096;out->f_namelen=255;out->f_flags=ST_VALID;
     return 0;
 }
 
@@ -138,8 +113,8 @@ static int metadata_fd_statfs(struct task *task,int fd,struct linux_statfs_abi *
  * operand across metadata waits. Mount ID and root status describe the actual
  * resolved path, not a proc link standing in for a pathless descriptor.
  */
-static int metadata_at_stat(struct vfs_namespace *ns,struct task *task,int32_t dirfd,
-                              const char *pathname,uint32_t flags,struct metadata_stat_result *out,
+static int metadata_at_stat(struct mnt_namespace *ns,struct task_struct *task,int32_t dirfd,
+                              const char *pathname,uint32_t flags, uint32_t mask, struct metadata_stat_result *out,
                               struct task_lookup_path **slot)
 {
     struct vfs_lookup_result found={0};
@@ -158,8 +133,7 @@ static int metadata_at_stat(struct vfs_namespace *ns,struct task *task,int32_t d
                                linux_stat_from_path(&out->stat,&found.path);
             if(!rc) {
                 if(!found.has_stat && !fallback) {
-                    out->mount_id=vfs_path_mount_id(&found.path);
-                    out->mount_root=vfs_path_is_mount_root(&found.path);
+                    statx_mnt(&found.path, &out->stat, mask);
                 }
                 storage_release_task_io(task->pid);
             }
@@ -185,13 +159,13 @@ static int metadata_at_stat(struct vfs_namespace *ns,struct task *task,int32_t d
  * output-page waits, then mapped into the caller's user namespace at copyout.
  * Unmapped IDs use 65534 and unaligned stat/statx output is supported.
  */
-int64_t syscall_metadata(struct vfs_namespace *ns,struct task *task,uint64_t number,
+int64_t syscall_metadata(struct mnt_namespace *ns,struct task_struct *task,uint64_t number,
                            uint64_t a0,uint64_t a1,uint64_t a2,uint64_t a3,uint64_t a4)
 {
     if(!task)return -RELIEFOS_ESRCH;
     if(number==LINUX_SYS_STATFS || number==LINUX_SYS_FSTATFS) {
         const uint32_t result_kind=METADATA_RESULT_STATFS;
-        struct linux_statfs_abi value;struct task_lookup_path *slot=NULL;
+        struct kstatfs value;struct task_lookup_path *slot=NULL;
         struct task_user_text text={0};struct vfs_lookup_result found={0};int rc=0;
         if(number==LINUX_SYS_STATFS) {
             rc=task_lookup_user_text(task,a0,VFS_PATH_MAX,false,&text);
@@ -212,7 +186,7 @@ int64_t syscall_metadata(struct vfs_namespace *ns,struct task *task,uint64_t num
         rc=metadata_prepare_result(task,a1,sizeof(value),slot,result_kind,&value,sizeof(value),NULL);
         if(rc)return rc;
         if(!user_range_writable(a1,sizeof(value)))return -RELIEFOS_EFAULT;
-        *(struct linux_statfs_abi *)(uintptr_t)a1=value;return 0;
+        __builtin_memcpy((void *)(uintptr_t)a1, &value, sizeof(value));return 0;
     }
     const uint32_t result_kind=METADATA_RESULT_STAT;
     struct metadata_stat_result value={0};
@@ -243,30 +217,18 @@ int64_t syscall_metadata(struct vfs_namespace *ns,struct task *task,uint64_t num
         rc=task_lookup_user_text(task,at ? a1 : a0,VFS_PATH_MAX,
                                  (flags&LINUX_AT_EMPTY_PATH)!=0,&text);
         if(!rc)rc=metadata_at_stat(ns,task,at ? (int32_t)a0 : LINUX_AT_FDCWD,
-                                    text.text,flags,&value,&slot);
+                                    text.text,flags, number == LINUX_SYS_STATX ? (uint32_t)a3 : 0, &value,&slot);
         kernel_free(text.allocation);
         if(at)output=number==LINUX_SYS_STATX ? a4 : a2;
     }
     if(rc)return rc;
     bool statx=number==LINUX_SYS_STATX;
-    size_t output_size=statx ? sizeof(struct linux_statx) : sizeof(value.stat);
+    size_t output_size=statx ? sizeof(struct statx) : sizeof(struct stat);
     rc=metadata_prepare_result(task,output,output_size,slot,result_kind,&value,sizeof(value),NULL);
     if(rc)return rc;
     if(!user_range_writable(output,output_size))return -RELIEFOS_EFAULT;
-    value.stat.st_uid=user_namespace_id_from_kernel_munged(task->user_ns,false,value.stat.st_uid);
-    value.stat.st_gid=user_namespace_id_from_kernel_munged(task->user_ns,true,value.stat.st_gid);
-    if(statx) {
-        struct linux_statx extended;
-        linux_statx_from_legacy(&extended,&value.stat,LINUX_STATX_BASIC_STATS);
-        if(value.mount_id) {
-            extended.stx_mask |= LINUX_STATX_MNT_ID;
-            extended.stx_mnt_id=value.mount_id;
-        }
-        extended.stx_attributes_mask |= LINUX_STATX_ATTR_MOUNT_ROOT;
-        if(value.mount_root)extended.stx_attributes |= LINUX_STATX_ATTR_MOUNT_ROOT;
-        __builtin_memcpy((void *)(uintptr_t)output,&extended,sizeof(extended));
-    } else __builtin_memcpy((void *)(uintptr_t)output,&value.stat,sizeof(value.stat));
-    return 0;
+    if (statx) return cp_statx(&value.stat, (struct statx __user *)output);
+    return cp_new_stat(&value.stat, (struct stat __user *)output);
 }
 
 /** @brief Read a symlink's bytes from the exact retained link inode.
@@ -282,7 +244,7 @@ int64_t syscall_metadata(struct vfs_namespace *ns,struct task *task,uint64_t num
  * same scope owns the original name and link across provider waits. No
  * graph/module lock spans the readlink callback or page-in.
  */
-int64_t syscall_readlink_object(struct vfs_namespace *ns,struct task *task,int32_t dirfd,
+int64_t syscall_readlink_object(struct mnt_namespace *ns,struct task_struct *task,int32_t dirfd,
                                   uint64_t pathname,uint64_t output,int32_t capacity,bool allow_empty)
 {
     if(capacity<=0)return -RELIEFOS_EINVAL;

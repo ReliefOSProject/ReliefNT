@@ -11,7 +11,7 @@
  * errors. O_PATH is accepted only by SYNCFS. No text lookup or graph/module
  * spinlock spans provider I/O, and held paths keep callback code resident.
  */
-int64_t syscall_sync_object(struct vfs_namespace *ns,struct task *task,uint64_t number,int32_t fd)
+int64_t syscall_sync_object(struct mnt_namespace *ns,struct task_struct *task,uint64_t number,int32_t fd)
 {
     if(number==LINUX_SYS_SYNC) {
         int rc=vfs_namespace_sync(ns);
@@ -24,12 +24,12 @@ int64_t syscall_sync_object(struct vfs_namespace *ns,struct task *task,uint64_t 
     bool filesystem=number==LINUX_SYS_SYNCFS;
     if(!filesystem && number!=LINUX_SYS_FSYNC && number!=LINUX_SYS_FDATASYNC)return -RELIEFOS_ENOSYS;
     if(!filesystem && (file->flags&TASK_FILE_FLAG_PATH))return -RELIEFOS_EBADF;
-    if(!filesystem && (file->flags&TASK_FILE_FLAG_DEV_BLOCK))
-        return storage_sync_disk(STORAGE_BLOCK_DISK_ID(file->node.volume_id));
+    if (!filesystem && file->filp.f_op && file->filp.f_op->fsync)
+        return file->filp.f_op->fsync(&file->filp, 0, INT64_MAX, number == LINUX_SYS_FDATASYNC);
 #ifdef CONFIG_FUSE_FS
     if(!filesystem && file->provider_file)return vfs_file_sync(file->provider_file,number==LINUX_SYS_FDATASYNC);
 #endif
-    if(vfs_path_node(&file->path_ref))return vfs_path_sync(&file->path_ref,filesystem,number==LINUX_SYS_FDATASYNC);
+    if(vfs_path_node(&file->filp.f_path))return vfs_path_sync(&file->filp.f_path,filesystem,number==LINUX_SYS_FDATASYNC);
     /* Anonymous pipes/socket/event descriptions belong to builtin pseudo
      * superblocks with no persistent state, but have no inode fsync method. */
     return filesystem ? 0 : -RELIEFOS_EINVAL;

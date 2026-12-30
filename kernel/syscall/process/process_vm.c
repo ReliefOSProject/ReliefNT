@@ -7,7 +7,7 @@
 #include <reliefnt/mm.h>
 #include <reliefnt/page_cache.h>
 #include <reliefnt/heap.h>
-#include <reliefnt/pid_namespace.h>
+#include <linux/pid_namespace.h>
 #include <reliefnt/swap.h>
 #include <linux/capability.h>
 #include <linux/errno.h>
@@ -26,7 +26,7 @@ static bool process_vm_access_ok(uint64_t address, uint64_t size)
     return address <= limit && size <= limit - address;
 }
 
-static bool process_vm_may_access(struct task *caller,struct task *target);
+static bool process_vm_may_access(struct task_struct *caller,struct task_struct *target);
 
 /** @brief Import lengths before addresses and keep Linux's input-error ordering. */
 #ifndef CONFIG_SWAP
@@ -76,7 +76,7 @@ struct process_vm_snapshot {
     bool writing;
     uint64_t local_pointer,local_count,remote_pointer,remote_count,flags;
     struct process_vm_vector_snapshot local,remote;
-    struct task_identity *target_identity;
+    struct pid *target_identity;
     uint64_t target_root,target_generation;
 };
 
@@ -100,7 +100,7 @@ void task_process_vm_scope_release(void *value)
  * At most 1024 entries are held; already imported words are never reread after
  * a scheduling boundary. Payload pages are not prefaulted by this import.
  */
-static int process_vm_snapshot_import(struct task *task,struct process_vm_vector_snapshot *vector,
+static int process_vm_snapshot_import(struct task_struct *task,struct process_vm_vector_snapshot *vector,
                                       uint64_t pointer,uint64_t count,bool local)
 {
     if(vector->complete)return 0;
@@ -150,11 +150,11 @@ static int process_vm_snapshot_import(struct task *task,struct process_vm_vector
  * Enforce remote VMA/device rules. @param physical Required page-base output.
  * @return Zero, EFAULT or private contention. No pointer escapes this call.
  */
-static int process_vm_page_staged(struct task *task,uint64_t address,bool write,bool remote,uint64_t *physical)
+static int process_vm_page_staged(struct task_struct *task,uint64_t address,bool write,bool remote,uint64_t *physical)
 {
     *physical=0;
     if(address<RELIEFNT_USER_BASE || address>=RELIEFNT_USER_TOP)return -LINUX_EFAULT;
-    struct address_space *as=sched_task_as(task);
+    struct mm_struct *as=sched_task_as(task);
     if(remote) {
         if(address_space_user_page_is_device(as,address))return -LINUX_EFAULT;
         struct task_vma *vma=NULL;
@@ -194,7 +194,7 @@ static int process_vm_page_staged(struct task *task,uint64_t address,bool write,
  * @param position In/out vector offset. @param remaining In/out remaining total.
  * @param write True to write remote memory. @return Zero, EFAULT or contention.
  */
-static int process_vm_copy_staged(struct task *caller,uint64_t remote,uint64_t offset,uint64_t bytes,
+static int process_vm_copy_staged(struct task_struct *caller,uint64_t remote,uint64_t offset,uint64_t bytes,
                                   const struct process_vm_vector_snapshot *vectors,uint32_t *index,
                                   uint64_t *position,uint64_t *remaining,bool write)
 {
@@ -230,7 +230,7 @@ int64_t syscall_process_vm(int32_t pid,uint64_t local_pointer,uint64_t local_cou
                            uint64_t remote_pointer,uint64_t remote_count,uint64_t flags,bool write)
 {
     if(flags)return -LINUX_EINVAL;
-    struct task *caller=sched_current_task();
+    struct task_struct *caller=sched_current_task();
     struct process_vm_snapshot local_state={0},*state=&local_state;
     uint64_t stack_pages[16],*held_pages=stack_pages;
     struct task_lookup_path *slot=NULL;int rc=task_lookup_scope_next(caller,&slot);
@@ -268,7 +268,7 @@ int64_t syscall_process_vm(int32_t pid,uint64_t local_pointer,uint64_t local_cou
         held_pages=kernel_malloc(capacity*sizeof(*held_pages));
         if(!held_pages){held_pages=stack_pages;result=-LINUX_ENOMEM;goto done;}
     }
-    struct task *target=state->target_identity?sched_task_identity_task(state->target_identity):
+    struct task_struct *target=state->target_identity?sched_task_identity_task(state->target_identity):
         caller ? pid_namespace_find_task(caller->pid_ns, (uint32_t)pid, true) : NULL;
     result=-LINUX_ESRCH;
     if(!caller || !target || target->kind!=TASK_KIND_USER || target->state==TASK_EXITED || !sched_task_as(target)->cr3)goto done;
@@ -344,7 +344,7 @@ done:
  * or matching IDs and a permitted-set subset within the same user namespace.
  * Foreign thread groups additionally require Landlock domain ancestry.
  */
-static bool process_vm_may_access(struct task *caller, struct task *target)
+static bool process_vm_may_access(struct task_struct *caller, struct task_struct *target)
 {
     if (sched_task_mm(caller) == sched_task_mm(target) ||
         sched_task_tgid(caller) == sched_task_tgid(target)) return true;
@@ -359,10 +359,10 @@ static bool process_vm_may_access(struct task *caller, struct task *target)
 
 /** @brief Resolve a page in either address space; remote GUP cannot access MMIO or grow stacks. */
 #ifndef CONFIG_SWAP
-static uint64_t process_vm_page(struct task *task, uint64_t address, bool write, bool remote)
+static uint64_t process_vm_page(struct task_struct *task, uint64_t address, bool write, bool remote)
 {
     if (address < RELIEFNT_USER_BASE || address >= RELIEFNT_USER_TOP) return 0;
-    struct address_space *as = sched_task_as(task);
+    struct mm_struct *as = sched_task_as(task);
     if (remote) {
         if (address_space_user_page_is_device(as, address)) return 0;
         struct task_vma *vma = NULL;
@@ -407,7 +407,7 @@ static uint64_t process_vm_page(struct task *task, uint64_t address, bool write,
  * @param write True when copying local bytes to the remote page.
  * @return Zero or -EFAULT; earlier chunks stay copied on a later failure.
  */
-static int process_vm_copy_page(struct task *caller, uint64_t remote_phys, uint64_t offset,
+static int process_vm_copy_page(struct task_struct *caller, uint64_t remote_phys, uint64_t offset,
                                 uint64_t size, const struct iovec *local, uint32_t count,
                                 uint32_t *index, uint64_t *position, uint64_t *remaining, bool write)
 {
@@ -475,7 +475,7 @@ int64_t syscall_process_vm(int32_t pid, uint64_t local_pointer, uint64_t local_c
         pages = kernel_malloc(capacity * sizeof(*pages));
         if (!pages) { result = -LINUX_ENOMEM; goto done; }
     }
-    struct task *caller = sched_current_task(), *target = caller ?
+    struct task_struct *caller = sched_current_task(), *target = caller ?
         pid_namespace_find_task(caller->pid_ns, (uint32_t)pid, true) : NULL;
     result = -LINUX_ESRCH;
     if (!caller || !target || target->kind != TASK_KIND_USER || target->state == TASK_EXITED ||

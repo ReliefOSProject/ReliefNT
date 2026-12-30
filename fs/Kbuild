@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Objects are owned by this directory; child modules own their own lists.
 obj-$(CONFIG_BLK_DEV_INITRD) := initramfs/
-obj-y += cgroup/ devfs/ devpts/ nsfs/ proc/ security/ sysfs/ tmpfs/ vfs/ notify/
+obj-y += filesystems.o super.o fs_context.o fsopen.o namei.o stat.o namespace.o mnt_idmapping.o file.o file_table.o seq_file.o pipe.o splice.o anon_inodes.o char_dev.o cgroup/ devfs/ devpts/ libfs.o nsfs.o proc/ security/ kernfs/ sysfs/ tmpfs/ vfs/ notify/
 obj-$(CONFIG_EXT_FS_COMMON) += ext_common/
 obj-$(CONFIG_EXT2_FS) += ext2/
 obj-$(CONFIG_EXT3_FS) += ext3/

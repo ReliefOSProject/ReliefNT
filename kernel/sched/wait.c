@@ -1,3 +1,4 @@
+#include <linux/spinlock.h>
 #include <reliefnt/export.h>
 #include "internal.h"
 #include <reliefnt/cgroup.h>
@@ -5,7 +6,7 @@
 #include <linux/wait.h>
 #include <linux/ptrace.h>
 
-static void sched_wait_info(struct linux_siginfo *info, const struct task *task, int status,
+static void sched_wait_info(struct linux_siginfo *info, const struct task_struct *task, int status,
                             const struct pid_namespace *viewer);
 
 
@@ -16,16 +17,16 @@ static void sched_wait_info(struct linux_siginfo *info, const struct task *task,
 void sched_block_current(void)
 {
     uint64_t flags;
-    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
-    struct task *task = sched_current_task();
+    raw_spin_lock_irqsave(&scheduler_lock, flags);
+    struct task_struct *task = sched_current_task();
     if (!task || task->pid == 0 || task->state == TASK_EXITED) {
-        kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+        raw_spin_unlock_irqrestore(&scheduler_lock, flags);
         return;
     }
     task->wake_tick = 0;
     task->child_waiting = false;
     task->state = TASK_BLOCKED;
-    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
 }
 
 /** @brief Wake a blocked task without reviving stopped/exited/vfork-wait tasks.
@@ -34,11 +35,11 @@ void sched_block_current(void)
  * notifying the frame owner or an idle CPU where possible. No allocation,
  * callback or ownership transfer.
  */
-bool sched_try_wake_interruptible(struct task *task)
+bool sched_try_wake_interruptible(struct task_struct *task)
 {
     uint64_t flags;
     bool woke = false;
-    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    raw_spin_lock_irqsave(&scheduler_lock, flags);
     if (task && task->state == TASK_BLOCKED && !task->vfork_child) {
         task->wake_tick = 0;
         sched_task_set_state_locked(task, TASK_READY);
@@ -46,11 +47,11 @@ bool sched_try_wake_interruptible(struct task *task)
         woke = true;
     }
     /* running_cpu prevents another CPU from claiming a not-yet-retired frame. */
-    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
     return woke;
 }
 
-void sched_wake_interruptible(struct task *task)
+void sched_wake_interruptible(struct task_struct *task)
 {
     (void)sched_try_wake_interruptible(task);
 }
@@ -58,26 +59,26 @@ void sched_wake_interruptible(struct task *task)
 /** @brief Make a stopped or blocked task runnable for an admitted fatal signal.
  * @param task Execution-owned task. Never releases a running CPU reservation.
  */
-void sched_wake_fatal(struct task *task)
+void sched_wake_fatal(struct task_struct *task)
 {
     uint64_t flags;
-    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    raw_spin_lock_irqsave(&scheduler_lock, flags);
     if (task && !task->vfork_child && !task->ptrace_stopped &&
         (task->state == TASK_BLOCKED || task->state == TASK_STOPPED)) {
         task->wake_tick = 0;
         sched_task_set_state_locked(task, TASK_READY);
         sched_request_reschedule_all_online();
     }
-    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
 }
 
 void sched_mark_ready(uint32_t pid)
 {
     uint64_t flags;
-    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
-    struct task *task = sched_find(pid);
+    raw_spin_lock_irqsave(&scheduler_lock, flags);
+    struct task_struct *task = sched_find(pid);
     if (!task || task->state == TASK_EXITED || task->ptrace_stopped || task->vfork_child) {
-        kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+        raw_spin_unlock_irqrestore(&scheduler_lock, flags);
         return;
     }
     /* A running task is already runnable.  In particular, an event emitted
@@ -85,7 +86,7 @@ void sched_mark_ready(uint32_t pid)
      * doing so lets a third CPU claim its address space and eventually return
      * through a corrupted trap frame. */
     if (task->state == TASK_RUNNING) {
-        kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+        raw_spin_unlock_irqrestore(&scheduler_lock, flags);
         return;
     }
     /* A wakeup may race the owner's syscall epilogue. Publish readiness,
@@ -96,7 +97,7 @@ void sched_mark_ready(uint32_t pid)
      * return-to-user boundary; the syscall fast-path skips the scheduler round
      * only while this is clear (plus the per-tick re-evaluation below). */
     sched_request_reschedule_for_wake(task);
-    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
 }
 
 /**
@@ -107,10 +108,10 @@ void sched_mark_ready(uint32_t pid)
 void sched_sleep_current_until(uint64_t wake_tick)
 {
     uint64_t flags;
-    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
-    struct task *task = sched_current_task();
+    raw_spin_lock_irqsave(&scheduler_lock, flags);
+    struct task_struct *task = sched_current_task();
     if (!task || task->pid == 0 || task->state == TASK_EXITED) {
-        kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+        raw_spin_unlock_irqrestore(&scheduler_lock, flags);
         return;
     }
     task->wake_tick = wake_tick;
@@ -120,7 +121,7 @@ void sched_sleep_current_until(uint64_t wake_tick)
      * userland_schedule_from_frame().  Clearing it here would make that
      * capture look like a second CPU owns the task. */
     task->state = TASK_BLOCKED;
-    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
 }
 
 /** @brief Ready threads parked on child events in either affected group.
@@ -132,7 +133,7 @@ static void sched_wake_child_groups_locked(uint32_t parent, uint32_t tracer)
 {
     if (!parent && !tracer) return;
     for (uint32_t i = 0; i < task_count; ++i) {
-        struct task *task = tasks[i];
+        struct task_struct *task = tasks[i];
         if (!task->child_waiting || task->state != TASK_BLOCKED || task->vfork_child)
             continue;
         uint32_t tgid = sched_task_tgid(task);
@@ -150,10 +151,10 @@ void sched_wake_child_waiters_locked(uint32_t tgid)
 }
 
 /** @copydoc sched_child_wait_notify_locked */
-void sched_child_wait_notify_locked(const struct task *child)
+void sched_child_wait_notify_locked(const struct task_struct *child)
 {
     uint32_t parent = child->pid == sched_task_tgid(child) ? child->parent_pid : 0;
-    const struct task *tracer = child->ptrace_tracer_pid ? sched_find(child->ptrace_tracer_pid) : NULL;
+    const struct task_struct *tracer = child->ptrace_tracer_pid ? sched_find(child->ptrace_tracer_pid) : NULL;
     sched_wake_child_groups_locked(parent, tracer ? sched_task_tgid(tracer) : 0);
 }
 
@@ -161,7 +162,7 @@ void sched_child_wait_notify_locked(const struct task *child)
  * @param waiter Current running task; its CPU reservation survives the park.
  * Signal and child wakes both serialize readiness under scheduler_lock.
  */
-static void sched_park_child_wait_locked(struct task *waiter)
+static void sched_park_child_wait_locked(struct task_struct *waiter)
 {
     waiter->wake_tick = 0;
     waiter->child_waiting = true;
@@ -179,7 +180,7 @@ static void sched_park_child_wait_locked(struct task *waiter)
  * Caller holds scheduler_lock; performs no allocation or reference transfer.
  * The UID remains kernel-global for conversion at the final userspace boundary.
  */
-static void sched_wait_info(struct linux_siginfo *info, const struct task *task, int status,
+static void sched_wait_info(struct linux_siginfo *info, const struct task_struct *task, int status,
                             const struct pid_namespace *viewer)
 {
     if (!info) return;
@@ -202,7 +203,7 @@ static void sched_wait_info(struct linux_siginfo *info, const struct task *task,
 }
 
 /** @copydoc sched_child_exit_info */
-int sched_child_exit_info(struct linux_siginfo *info, const struct task *task,
+int sched_child_exit_info(struct linux_siginfo *info, const struct task_struct *task,
                           const struct pid_namespace *viewer)
 {
     int status = task->exit_signal ?
@@ -216,7 +217,7 @@ int sched_child_exit_info(struct linux_siginfo *info, const struct task *task,
  * @param out Optional kernel rusage destination; untracked counters remain zero.
  * @param task Waitable child under scheduler_lock; no user memory is accessed.
  */
-static void sched_wait_usage(struct linux_rusage *out, const struct task *task)
+static void sched_wait_usage(struct linux_rusage *out, const struct task_struct *task)
 {
     if (!out) return;
     uint64_t user, system;
@@ -248,13 +249,13 @@ static void sched_wait_usage(struct linux_rusage *out, const struct task *task)
  * A consuming reap also releases the zombie's user and UTS namespace references.
  */
 static int64_t sched_wait_child(uint32_t waiter_pid, int32_t wanted_pid,
-                                const struct task_identity *identity,
+                                const struct pid *identity,
                                 uint32_t options, int *status, struct linux_siginfo *info,
                                 struct linux_rusage *usage)
 {
     uint64_t lock_flags;
-    struct task *waiter;
-    struct task *reap_task = NULL;
+    struct task_struct *waiter;
+    struct task_struct *reap_task = NULL;
     uint32_t reap_pid = 0;
     int reap_status = 0;
     int found_child = 0;
@@ -263,15 +264,15 @@ static int64_t sched_wait_child(uint32_t waiter_pid, int32_t wanted_pid,
     bool notify_pidfd = false;
     bool match_group = false;
     uint32_t wanted_group = 0;
-    kernel_spin_lock_irqsave(&scheduler_lock, &lock_flags);
+    raw_spin_lock_irqsave(&scheduler_lock, lock_flags);
     waiter = sched_find(waiter_pid);
     if (!waiter) {
-        kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
+        raw_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
         return -2;
     }
-    const struct task *exact = sched_task_identity_task(identity);
+    const struct task_struct *exact = sched_task_identity_task(identity);
     if (identity && !exact) {
-        kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
+        raw_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
         return 0;
     }
     if (!identity && wanted_pid < -1) {
@@ -282,13 +283,13 @@ static int64_t sched_wait_child(uint32_t waiter_pid, int32_t wanted_pid,
         match_group = true;
     }
     for (uint32_t i = 0; i < task_count; ++i) {
-        struct task *task = tasks[i];
+        struct task_struct *task = tasks[i];
         if (exact && task != exact) continue;
         if (task->pid == 0 || task->kind != TASK_KIND_USER || (task->flags & TASK_FLAG_LAUNCH_PREPARING)) {
             continue;
         }
         if (!pid_namespace_task_nr(task, waiter->pid_ns)) continue;
-        const struct task *tracer = task->ptrace_tracer_pid ? sched_find(task->ptrace_tracer_pid) : NULL;
+        const struct task_struct *tracer = task->ptrace_tracer_pid ? sched_find(task->ptrace_tracer_pid) : NULL;
         bool traced_child = tracer && sched_task_tgid(tracer) == sched_task_tgid(waiter) &&
             (!(options & LINUX_WNOTHREAD) || tracer == waiter);
         bool leader = task->pid == sched_task_tgid(task);
@@ -328,7 +329,7 @@ static int64_t sched_wait_child(uint32_t waiter_pid, int32_t wanted_pid,
                ) {
                 sched_wait_usage(usage, task);
                 if (status) *status = reap_status;
-                kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
+                raw_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
                 return pid_namespace_task_nr(reap_task, waiter->pid_ns);
             }
             task->flags |= TASK_FLAG_REAP_IN_PROGRESS;
@@ -347,7 +348,7 @@ static int64_t sched_wait_child(uint32_t waiter_pid, int32_t wanted_pid,
                 *status = stopped_status;
             }
             if (!(options & LINUX_WNOWAIT)) task->child_event = TASK_CHILD_EVENT_NONE;
-            kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
+            raw_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
             return pid_namespace_task_nr(task, waiter->pid_ns);
         }
         if (task->child_event == TASK_CHILD_EVENT_CONTINUED && (options & LINUX_WCONTINUED)) {
@@ -357,7 +358,7 @@ static int64_t sched_wait_child(uint32_t waiter_pid, int32_t wanted_pid,
                 *status = 0xffff;
             }
             if (!(options & LINUX_WNOWAIT)) task->child_event = TASK_CHILD_EVENT_NONE;
-            kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
+            raw_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
             return pid_namespace_task_nr(task, waiter->pid_ns);
         }
     }
@@ -365,15 +366,15 @@ static int64_t sched_wait_child(uint32_t waiter_pid, int32_t wanted_pid,
         /* Address-space, storage, and pipe teardown can take other locks and
          * may touch page tables.  Never perform that work while holding the
          * scheduler spinlock with interrupts disabled. */
-        kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
+        raw_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
         sched_release_task_resources(reap_task);
 
-        kernel_spin_lock_irqsave(&scheduler_lock, &lock_flags);
+        raw_spin_lock_irqsave(&scheduler_lock, lock_flags);
         if (reap_task->pid == reap_pid &&
             (reap_task->flags & TASK_FLAG_REAP_IN_PROGRESS)) {
             if (!(reap_task->flags & TASK_FLAG_RESOURCES_RELEASED)) {
                 reap_task->flags &= ~TASK_FLAG_REAP_IN_PROGRESS;
-                kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
+                raw_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
                 return -RELIEFOS_EAGAIN;
             }
             if (reap_task->exit_signal && reap_task->core_dumped) reap_status |= 0x80;
@@ -383,7 +384,7 @@ static int64_t sched_wait_child(uint32_t waiter_pid, int32_t wanted_pid,
                 reap_task->flags &= ~TASK_FLAG_REAP_IN_PROGRESS;
                 if (status) *status = reap_status;
                 uint32_t visible_pid = pid_namespace_task_nr(reap_task, waiter->pid_ns);
-                kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
+                raw_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
                 return visible_pid;
             }
             uint32_t waited_pid = pid_namespace_task_nr(reap_task, waiter->pid_ns);
@@ -395,7 +396,7 @@ static int64_t sched_wait_child(uint32_t waiter_pid, int32_t wanted_pid,
                 reap_task->flags &= ~TASK_FLAG_REAP_IN_PROGRESS;
                 sched_notify_parent_exit_locked(reap_task);
                 if (status) *status = reap_status;
-                kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
+                raw_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
                 return waited_pid;
             }
             if (cgroup2_task_reap) cgroup2_task_reap(reap_task);
@@ -403,30 +404,18 @@ static int64_t sched_wait_child(uint32_t waiter_pid, int32_t wanted_pid,
             reap_task->parent_pid = 0;
             notify_pidfd = sched_task_pidfd_watched(reap_task);
             sched_task_identity_detach(reap_task);
-            user_namespace_put(reap_task->user_ns);
+            put_user_ns(reap_task->user_ns);
             reap_task->user_ns = NULL;
-            uts_namespace_put(reap_task->uts_ns);
-            reap_task->uts_ns = NULL;
-            net_namespace_put(reap_task->net_ns);
-            reap_task->net_ns = NULL;
             pid_namespace_unassign_task_locked(reap_task);
-            pid_namespace_put(reap_task->pid_ns);
+            put_pid_ns(reap_task->pid_ns);
             reap_task->pid_ns = NULL;
-            pid_namespace_put(reap_task->pid_ns_for_children);
-            reap_task->pid_ns_for_children = NULL;
             task_release_limits(reap_task);
             reap_task->flags &= ~(TASK_FLAG_WAITABLE_CHILD | TASK_FLAG_REAP_IN_PROGRESS);
             task_copy_name(reap_task, "reaped");
             reap_task->image = NULL;
             reap_task->image_len = 0;
-            reap_task->pty_id = 0;
             task_clear_identity(reap_task);
             task_copy_cwd(reap_task, "/");
-            for (size_t j = 0; j < SCHED_TASK_FILE_MAX; ++j) {
-                sched_task_fds(reap_task)->files[j].used = 0;
-                sched_task_fds(reap_task)->files[j].offset = 0;
-                sched_task_fds(reap_task)->files[j].aux = 0;
-            }
             /* A zombie owns its PID until wait consumes it, not until this
              * storage slot happens to be reused. Unpublish under the same
              * scheduler lock as reaping so kill(pid, 0) returns ESRCH now. */
@@ -434,7 +423,7 @@ static int64_t sched_wait_child(uint32_t waiter_pid, int32_t wanted_pid,
             reap_event = true;
             reap_pid = waited_pid;
         }
-        kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
+        raw_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
         if (notify_pidfd) kernel_poll_readiness_notify();
         if (reap_event) {
             if (cgroup2_kick) cgroup2_kick();
@@ -452,7 +441,7 @@ static int64_t sched_wait_child(uint32_t waiter_pid, int32_t wanted_pid,
         !(options & LINUX_WNOHANG) && waiter == sched_current_task() &&
         waiter->state == TASK_RUNNING;
     if (park) sched_park_child_wait_locked(waiter);
-    kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
+    raw_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
     return park ? KERNEL_SYSCALL_BLOCKED : found_child ? -RELIEFOS_EAGAIN : 0;
 }
 
@@ -464,7 +453,7 @@ int64_t sched_wait_reap(uint32_t waiter_pid, int32_t wanted_pid,
 }
 
 /** @copydoc sched_wait_identity */
-int64_t sched_wait_identity(uint32_t waiter_pid, const struct task_identity *identity,
+int64_t sched_wait_identity(uint32_t waiter_pid, const struct pid *identity,
                             uint32_t options, struct linux_siginfo *info,
                             struct linux_rusage *usage)
 {

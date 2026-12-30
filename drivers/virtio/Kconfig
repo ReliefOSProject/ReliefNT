@@ -1,7 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
+config VIRTIO
+    bool
+
+config VIRTIO_PCI_LIB
+    bool
+
 config VIRTIO_PCI
     bool "Modern VirtIO PCI transport"
     default y
+    select VIRTIO
+    select VIRTIO_PCI_LIB
     help
       VirtIO 1.x PCI capabilities, coherent split queues and MSI-X/MSI.
-      Transport stays built in; device providers may be loadable modules.
+      Register one virtio device per supported modern PCI function.

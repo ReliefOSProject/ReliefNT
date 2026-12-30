@@ -14,7 +14,7 @@ struct vfs_exec_source;
  * back every resource. Execution ownership required; no graph/module lock
  * spans allocation or provider callbacks. No diagnostic name is resolved.
  */
-int vfs_exec_source_open(const struct vfs_path *path,struct vfs_exec_source **out);
+int vfs_exec_source_open(const struct path *path,struct vfs_exec_source **out);
 /** @brief Retain an ELF source for another VMA, clone or temporary owner.
  * @param source Borrowed live source or NULL, under execution ownership.
  * @return The same source with one additional reference, or NULL. No
@@ -49,5 +49,5 @@ int vfs_exec_source_read(const struct vfs_exec_source *source,uint64_t offset,
                             void *buffer,uint32_t capacity,uint32_t *read);
 /** @brief Borrow the retained source path for mapping diagnostics.
  * @param source Live source or NULL. @return Borrowed path or NULL, execution-owned. */
-const struct vfs_path *vfs_exec_source_path(const struct vfs_exec_source *source);
+const struct path *vfs_exec_source_path(const struct vfs_exec_source *source);
 #endif

@@ -7,7 +7,7 @@ static uint64_t oom_membership_revision;
  * @param task Current allocator pinned by execution ownership.
  * @return Borrowed scheduler-private state for this ownership interval.
  */
-struct memcg_high_work *sched_memcg_high_work(struct task *task)
+struct memcg_high_work *sched_memcg_high_work(struct task_struct *task)
 {
     struct sched_task_object *object = (struct sched_task_object *)task;
     return object ? &object->memcg_high : NULL;
@@ -33,7 +33,7 @@ uint64_t sched_oom_membership_revision(void)
  * @param task Execution-owned task, nullable. @param adjustment Optional output.
  * @param minimum Optional minimum output. No allocation or ownership transfer.
  */
-void sched_oom_policy_get(const struct task *task, int *adjustment, int *minimum)
+void sched_oom_policy_get(const struct task_struct *task, int *adjustment, int *minimum)
 {
     const struct sched_task_object *object = (const struct sched_task_object *)task;
     if (adjustment) *adjustment = object ? object->oom_adjustment : 0;
@@ -45,7 +45,7 @@ void sched_oom_policy_get(const struct task *task, int *adjustment, int *minimum
  * @param minimum New permitted minimum. A change invalidates bounded OOM holder
  * validation; no allocation, extra lock, or ownership transfer occurs.
  */
-void sched_oom_policy_set(struct task *task, int adjustment, int minimum)
+void sched_oom_policy_set(struct task_struct *task, int adjustment, int minimum)
 {
     struct sched_task_object *object = (struct sched_task_object *)task;
     if (!object) return;
@@ -58,7 +58,7 @@ void sched_oom_policy_set(struct task *task, int adjustment, int minimum)
  * @param task Execution-owned task, nullable. @param epoch Nonzero selection ID.
  * No allocation, scheduler lock, signal or reference transfer occurs.
  */
-void sched_oom_victim_mark(struct task *task, uint64_t epoch)
+void sched_oom_victim_mark(struct task_struct *task, uint64_t epoch)
 {
     struct sched_task_object *object = (struct sched_task_object *)task;
     if (object) object->oom_victim_epoch = epoch;
@@ -68,7 +68,7 @@ void sched_oom_victim_mark(struct task *task, uint64_t epoch)
  * @param task Execution-owned task, nullable. @param epoch Selection ID.
  * @return True when the nonzero ID matches this task object's mark.
  */
-bool sched_oom_victim_marked(const struct task *task, uint64_t epoch)
+bool sched_oom_victim_marked(const struct task_struct *task, uint64_t epoch)
 {
     const struct sched_task_object *object = (const struct sched_task_object *)task;
     return object && epoch && object->oom_victim_epoch == epoch;
@@ -81,7 +81,7 @@ bool sched_oom_victim_marked(const struct task *task, uint64_t epoch)
  * @return Consecutive observations, reset when the fault identity or supplied
  * progress generation changes. Storage progress resets only storage stalls.
  */
-uint32_t sched_pressure_stall(struct task *task, uint64_t address,
+uint32_t sched_pressure_stall(struct task_struct *task, uint64_t address,
                               uint64_t free_pages, uint32_t cause,
                               uint64_t progress_generation, uint64_t tick)
 {
@@ -104,7 +104,7 @@ uint32_t sched_pressure_stall(struct task *task, uint64_t address,
 /** @brief Forget a completed or cancelled fault's pressure stall state.
  * @param task Execution-owned task, nullable. No scheduling or allocation.
  */
-void sched_pressure_reset(struct task *task)
+void sched_pressure_reset(struct task_struct *task)
 {
     struct sched_task_object *object = (struct sched_task_object *)task;
     if (!object) return;
@@ -121,7 +121,7 @@ void sched_pressure_reset(struct task *task)
  * @param allow_oom Select the OOM-capable cursor. @return Borrowed cursor or
  * NULL for a NULL task; no allocation, task reference or scheduling occurs.
  */
-struct pressure_cursor *sched_pressure_cursor(struct task *task, bool allow_oom)
+struct pressure_cursor *sched_pressure_cursor(struct task_struct *task, bool allow_oom)
 {
     struct sched_task_object *object = (struct sched_task_object *)task;
     return object ? &object->pressure_fault_cursor[allow_oom ? 1 : 0] : NULL;
@@ -131,7 +131,7 @@ struct pressure_cursor *sched_pressure_cursor(struct task *task, bool allow_oom)
 /** @brief Borrow private optional refill state while execution pins the task.
  * @param task Live task, nullable. @return Borrowed state or NULL.
  */
-struct pressure_headroom_state *sched_pressure_headroom_state(struct task *task)
+struct pressure_headroom_state *sched_pressure_headroom_state(struct task_struct *task)
 {
     struct sched_task_object *object=(struct sched_task_object *)task;
     return object ? &object->pressure_headroom : NULL;
@@ -143,7 +143,7 @@ struct pressure_headroom_state *sched_pressure_headroom_state(struct task *task)
  * @param rip Interrupted instruction. @param address Resolved byte address.
  * The four-page history contains scalar identities and acquires no page pins.
  */
-void sched_pressure_fault_resolved(struct task *task, uint64_t rip, uint64_t address)
+void sched_pressure_fault_resolved(struct task_struct *task, uint64_t rip, uint64_t address)
 {
     struct sched_task_object *object = (struct sched_task_object *)task;
     if (!object) return;
@@ -167,7 +167,7 @@ void sched_pressure_fault_resolved(struct task *task, uint64_t rip, uint64_t add
  * @param task Current execution-owned task. @param rip User instruction.
  * @param address Faulting byte. @return True when a new fault is admitted.
  */
-bool sched_fault_event_begin(struct task *task, uint64_t rip, uint64_t address)
+bool sched_fault_event_begin(struct task_struct *task, uint64_t rip, uint64_t address)
 {
     struct sched_task_object *object = (struct sched_task_object *)task;
     if (!object) return false;
@@ -183,7 +183,7 @@ bool sched_fault_event_begin(struct task *task, uint64_t rip, uint64_t address)
 /** @brief Record the first backing read associated with one logical fault.
  * @param task Current execution-owned task. @return True on first completed read.
  */
-bool sched_fault_event_major(struct task *task)
+bool sched_fault_event_major(struct task_struct *task)
 {
     struct sched_task_object *object=(struct sched_task_object *)task;
     if (!object || !object->event_fault_active || object->event_fault_major) return false;
@@ -193,14 +193,14 @@ bool sched_fault_event_major(struct task *task)
 /** @brief Retire the scalar accounting identity of a completed user fault.
  * @param task Current execution-owned task, nullable.
  */
-void sched_fault_event_end(struct task *task)
+void sched_fault_event_end(struct task_struct *task)
 { if (task) ((struct sched_task_object *)task)->event_fault_active = false; }
 
 /** @brief Snapshot matching recent fault pages without retaining the task.
  * @param task Execution-owned task, nullable. @param rip Interrupted instruction.
  * @param pages Optional output array of four page addresses, newest first.
  */
-void sched_pressure_fault_pages(const struct task *task, uint64_t rip,
+void sched_pressure_fault_pages(const struct task_struct *task, uint64_t rip,
                                 uint64_t pages[4])
 {
     const struct sched_task_object *object = (const struct sched_task_object *)task;

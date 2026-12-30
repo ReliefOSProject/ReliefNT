@@ -13,7 +13,7 @@ struct fuse_writeback {
     struct fuse_writeback *next, *prev;
     struct fuse_connection *connection;
     struct fuse_inode *inode;
-    struct vfs_path path;
+    struct path path;
     struct fuse_handle *handle;
     uint64_t retry_at;
     int error;
@@ -37,7 +37,7 @@ int fuse_mmap_check(const struct task_file *file,bool shared)
 {
     if (!file->provider_file) return -EBADF;
     const struct fuse_handle *handle=file->provider_file->state;
-    struct fuse_connection *connection=vfs_path_backend_context(&file->path_ref,&fuse_backend);
+    struct fuse_connection *connection=vfs_path_backend_context(&file->filp.f_path,&fuse_backend);
     if (!connection || connection->disconnected) return -ENOTCONN;
     if (shared && (handle->open_flags&FOPEN_DIRECT_IO)) return -ENODEV;
     return 0;
@@ -82,9 +82,9 @@ static void fuse_writeback_drop(struct fuse_writeback *work)
 /** @copydoc fuse_mmap_dirty */
 int fuse_mmap_dirty(const struct task_file *file)
 {
-    struct fuse_connection *connection=vfs_path_backend_context(&file->path_ref,&fuse_backend);
+    struct fuse_connection *connection=vfs_path_backend_context(&file->filp.f_path,&fuse_backend);
     if (!connection || connection->disconnected) return -ENOTCONN;
-    if (vfs_path_mount_flags(&file->path_ref)&MS_RDONLY) return -EROFS;
+    if (vfs_path_mount_flags(&file->filp.f_path)&MS_RDONLY) return -EROFS;
     struct fuse_inode *inode=fuse_inode_get(connection,file->node.entry_id);
     if (!inode) return -ESTALE;
     if (inode->writeback) {
@@ -99,7 +99,7 @@ int fuse_mmap_dirty(const struct task_file *file)
     struct fuse_handle *handle=file->provider_file->state;
     ++handle->references;
     *work=(struct fuse_writeback){.connection=connection,.inode=inode,.handle=handle};
-    vfs_path_get(&file->path_ref,&work->path);
+    vfs_path_get(&file->filp.f_path,&work->path);
     fuse_writeback_append(work);
     inode->writeback=work;
     return 0;
@@ -176,7 +176,7 @@ void fuse_cache_complete_mutation(const struct fuse_request *request)
  * @return One if a request was queued or is pending, zero when drained, or negative errno.
  */
 static int fuse_writeback_step(struct fuse_writeback *work,uint64_t start,uint64_t end,
-                               const struct task *caller)
+                               const struct task_struct *caller)
 {
     if (work->pending) return 1;
     struct storage_node node=fuse_cache_node(work->connection,work->inode);
@@ -217,7 +217,7 @@ static int fuse_writeback_step(struct fuse_writeback *work,uint64_t start,uint64
 int fuse_flush_cache(struct fuse_connection *connection,const struct storage_node *node,
                      uint64_t start,uint64_t end)
 {
-    struct task *task=sched_current_task();
+    struct task_struct *task=sched_current_task();
     bool pending=false;
     for (struct fuse_writeback *work=dirty_head,*next; work; work=next) {
         next=work->next;

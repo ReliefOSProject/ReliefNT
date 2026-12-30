@@ -19,24 +19,22 @@ static int devtmpfs_snapshot_node(const char *path,const struct storage_node *na
     *node=(struct devtmpfs_node){0};
     __builtin_memcpy(node->path,path,__builtin_strlen(path)+1);
     if(target) {
-        node->mode=LINUX_S_IFLNK|0777;
+        node->mode=S_IFLNK|0777;
         __builtin_memcpy(node->target,target,__builtin_strlen(target)+1);
     } else if(native->type==RELIEFOS_FS_TYPE_DIR) {
-        node->mode=LINUX_S_IFDIR|0755;
-        if(!__builtin_strcmp(path,"/dev/shm"))node->mode=LINUX_S_IFDIR|01777;
+        node->mode=S_IFDIR|0755;
+        if(!__builtin_strcmp(path,"/dev/shm"))node->mode=S_IFDIR|01777;
     } else if(native->type==RELIEFOS_FS_TYPE_SYMLINK) {
-        node->mode=LINUX_S_IFLNK|0777;
+        node->mode=S_IFLNK|0777;
         int rc=storage_devlink_target(path,node->target);
         if(rc){kernel_free(node);return rc;}
     } else if(native->type==RELIEFOS_FS_TYPE_DEVICE) {
-        uint32_t type=native->flags&STORAGE_NODE_FLAG_DEV_BLOCK ? LINUX_S_IFBLK : LINUX_S_IFCHR;
-        struct linux_stat_abi stat={.st_mode=type};
+        uint32_t type=native->flags&STORAGE_NODE_FLAG_DEV_BLOCK ? S_IFBLK : S_IFCHR;
+        struct kstat stat={.mode=type};
         devfs_stat_identity(&stat,native);
-        node->device=stat.st_rdev;
-        node->mode=type|0600;
-        if(!__builtin_strcmp(path,"/dev/null") || !__builtin_strcmp(path,"/dev/zero") ||
-           !__builtin_strcmp(path,"/dev/full") || !__builtin_strcmp(path,"/dev/random") ||
-           !__builtin_strcmp(path,"/dev/urandom") || !__builtin_strcmp(path,"/dev/tty") ||
+        node->device=new_encode_dev(stat.rdev);
+        node->mode = type | devtmpfs_node_mode(native);
+        if(!__builtin_strcmp(path,"/dev/tty") ||
            !__builtin_strcmp(path,"/dev/ptmx"))node->mode=type|0666;
     } else {
         kernel_free(node);
@@ -158,10 +156,10 @@ static bool devtmpfs_matches(struct tmpfs_super *fs,const struct devtmpfs_node *
                               const struct storage_node *current)
 {
     if(!owned->ino || current->first_cluster!=owned->ino)return false;
-    struct linux_stat_abi stat;
+    struct kstat stat;
     return !tmpfs_stat(fs,owned->ino,&stat) &&
-        (stat.st_mode&LINUX_S_IFMT)==(owned->mode&LINUX_S_IFMT) &&
-        stat.st_rdev==owned->device;
+        (stat.mode&S_IFMT)==(owned->mode&S_IFMT) &&
+        new_encode_dev(stat.rdev)==owned->device;
 }
 
 /** @brief Remove a disappeared device only if its owned inode still occupies it.
@@ -179,7 +177,7 @@ static int devtmpfs_remove(struct tmpfs_super *fs,const struct devtmpfs_node *ow
     if(rc==-ENOENT)return 0;
     if(rc)return rc;
     if(!devtmpfs_matches(fs,owned,&current))return 0;
-    rc=tmpfs_unlink_child(fs,parent.first_cluster,name,(owned->mode&LINUX_S_IFMT)==LINUX_S_IFDIR);
+    rc=tmpfs_unlink_child(fs,parent.first_cluster,name,(owned->mode&S_IFMT)==S_IFDIR);
     return rc==-ENOTEMPTY ? 0 : rc;
 }
 
@@ -198,11 +196,11 @@ static int devtmpfs_add(struct tmpfs_super *fs,struct devtmpfs_node *node)
     if(!rc)return 0;
     if(rc!=-ENOENT)return rc;
     struct reliefos_permissions permissions={.mode=node->mode&07777,.uid=0,.gid=0};
-    uint32_t type=node->mode&LINUX_S_IFMT;
-    if(type==LINUX_S_IFCHR || type==LINUX_S_IFBLK)
+    uint32_t type=node->mode&S_IFMT;
+    if(type==S_IFCHR || type==S_IFBLK)
         rc=tmpfs_mknod_child(fs,parent.first_cluster,name,node->mode,node->device,&permissions,&current);
     else rc=tmpfs_create_child(fs,parent.first_cluster,name,node->mode,
-                                type==LINUX_S_IFLNK ? node->target : NULL,&permissions,&current);
+                                type==S_IFLNK ? node->target : NULL,&permissions,&current);
     if(rc)return rc;
     rc=tmpfs_hold(fs,current.first_cluster);
     if(!rc)node->ino=current.first_cluster;
@@ -224,8 +222,8 @@ int devtmpfs_reconcile(struct tmpfs_super *fs,struct devtmpfs_node **managed,
         struct devtmpfs_node *node=snapshot;
         struct devtmpfs_node *old=*managed;
         while(old && __builtin_strcmp(old->path,node->path))old=old->next;
-        if(old && (old->mode&LINUX_S_IFMT)==(node->mode&LINUX_S_IFMT) && old->device==node->device) {
-            if((node->mode&LINUX_S_IFMT)==LINUX_S_IFLNK && __builtin_strcmp(old->target,node->target)) {
+        if(old && (old->mode&S_IFMT)==(node->mode&S_IFMT) && old->device==node->device) {
+            if((node->mode&S_IFMT)==S_IFLNK && __builtin_strcmp(old->target,node->target)) {
                 struct storage_node parent,current;
                 char name[RELIEFOS_FS_NAME_LEN];
                 rc=devtmpfs_parent(fs,old->path,&parent,name);

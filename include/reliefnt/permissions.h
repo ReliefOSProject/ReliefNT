@@ -12,7 +12,7 @@
 struct fs_access_cred {
     uint32_t uid, gid;
     uint64_t caps;
-    struct task_groups *groups; /**< Immutable list; retain it if the snapshot outlives the task access. */
+    struct group_info *groups; /**< Immutable list; retain it if the snapshot outlives the task access. */
 };
 
 /** @brief Borrow the credentials used by one mode authorization.
@@ -21,7 +21,7 @@ struct fs_access_cred {
  * @return A value snapshot with a borrowed supplementary group list.
  * DAC capability overrides apply only to initial user namespace credentials.
  */
-struct fs_access_cred fs_access_credentials(const struct task *task,bool real_ids);
+struct fs_access_cred fs_access_credentials(const struct task_struct *task,bool real_ids);
 /** @brief Check normal DAC using only an inode type, mode and explicit credentials.
  * @param cred Borrowed snapshot whose optional group list remains live.
  * @param directory Whether directory search, rather than file execute, is requested.
@@ -42,7 +42,7 @@ int fs_permissions_check_mode(const struct fs_access_cred *cred,bool directory,
  * DAC; other inodes use mode/fsuid/capability checks. UID zero does not add capabilities.
  * Metadata I/O may sleep without graph locks; caller keeps the path pinned.
  */
-int fs_permissions_check_path(const struct task *task,const struct vfs_path *path,
+int fs_permissions_check_path(const struct task_struct *task,const struct path *path,
                                  uint32_t access,bool real_ids);
 /** @brief Change permissions on the exact retained inode after owner checks.
  * @param task Borrowed filesystem credentials, NULL for trusted kernel access.
@@ -51,7 +51,7 @@ int fs_permissions_check_path(const struct task *task,const struct vfs_path *pat
  * @return Zero or negative errno. Honors readonly, CAP_FOWNER/CAP_FSETID and
  * group membership without resolving a displayed name or holding graph locks.
  */
-int fs_permissions_chmod_path(const struct task *task,const struct vfs_path *path,uint32_t mode);
+int fs_permissions_chmod_path(const struct task_struct *task,const struct path *path,uint32_t mode);
 /** @brief Change ownership on a retained inode using the common DAC policy.
  * @param task Borrowed credentials, NULL for trusted kernel access.
  * @param path Held inode retaining its provider through I/O.
@@ -60,7 +60,7 @@ int fs_permissions_chmod_path(const struct task *task,const struct vfs_path *pat
  * @return Zero or negative errno. Honors readonly, CAP_CHOWN, owner/groups and
  * removal of set-ID bits; no namespace replay or graph lock across callbacks.
  */
-int fs_permissions_chown_path(const struct task *task,const struct vfs_path *path,uint32_t uid,uint32_t gid);
+int fs_permissions_chown_path(const struct task_struct *task,const struct path *path,uint32_t uid,uint32_t gid);
 /** @brief Read/update synthetic inode metadata without global path lookup.
  * @param intrinsic Provider-owned intrinsic key, independent of mount location.
  * @param node Borrowed devfs/proc/sysfs node.
@@ -80,7 +80,7 @@ int fs_virtual_permissions(const char *intrinsic,const struct storage_node *node
  * return EOPNOTSUPP; no disk lookup or namespace fallback occurs. Caller owns
  * execution and endpoint lifetime; no graph/module lock spans callbacks.
  */
-int fs_virtual_chmod(const struct task *task,const char *intrinsic,
+int fs_virtual_chmod(const struct task_struct *task,const char *intrinsic,
                          const struct storage_node *node,uint32_t mode);
 /** @brief Authorize chown on an implicit builtin virtual endpoint.
  * @param task Borrowed filesystem credentials, NULL for trusted kernel access.
@@ -92,7 +92,7 @@ int fs_virtual_chmod(const struct task *task,const char *intrinsic,
  * and set-ID rules, without a disk lookup or namespace fallback. Caller owns
  * execution and endpoint lifetime; no graph/module lock spans callbacks.
  */
-int fs_virtual_chown(const struct task *task,const char *intrinsic,
+int fs_virtual_chown(const struct task_struct *task,const char *intrinsic,
                          const struct storage_node *node,uint32_t uid,uint32_t gid);
 
 /**
@@ -104,13 +104,13 @@ int fs_virtual_chown(const struct task *task,const char *intrinsic,
  * @par Context
  * Execution-owned credential snapshot; no reference, allocation, user access or capability override.
  */
-bool task_in_group(const struct task *task, uint32_t gid, bool real_ids);
-void task_groups_retain(struct task_groups *groups);
+bool task_in_group(const struct task_struct *task, uint32_t gid, bool real_ids);
+void task_groups_retain(struct group_info *groups);
 /** @brief Drop an optional owned reference to an immutable supplementary group list.
  * @param groups Retained list (freed on its last reference), or NULL.
  */
-void task_groups_put(struct task_groups *groups);
-void task_groups_release(struct task *task);
+void task_groups_put(struct group_info *groups);
+void task_groups_release(struct task_struct *task);
 /** @brief Atomically replace supplementary groups using global kernel GIDs.
  * @param task Execution-owned credentials whose old list remains live on error.
  * @param ids Resident input array, possibly unaligned; NULL when count is zero.
@@ -118,7 +118,7 @@ void task_groups_release(struct task *task);
  * @return Zero or negative EINVAL/ENOMEM. Sorts global IDs, retaining duplicates.
  * Allocates one immutable list and releases the old reference only on success.
  */
-int task_groups_set(struct task *task, const uint32_t *ids, uint32_t count);
+int task_groups_set(struct task_struct *task, const uint32_t *ids, uint32_t count);
 /** @brief Map and atomically replace a task's supplementary groups.
  * @param task Execution-owned credentials whose old list remains live on error.
  * @param ns Borrowed input namespace, NULL for global kernel IDs.
@@ -128,7 +128,7 @@ int task_groups_set(struct task *task, const uint32_t *ids, uint32_t count);
  * before publication, then sorts global IDs and retains duplicates.
  * Caller validates user memory and authorizes the operation before calling.
  */
-int task_groups_set_mapped(struct task *task, const struct user_namespace *ns,
+int task_groups_set_mapped(struct task_struct *task, const struct user_namespace *ns,
                            const uint32_t *ids, uint32_t count);
 
 #endif

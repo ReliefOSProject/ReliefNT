@@ -20,7 +20,8 @@
 #define FB_ANSI_MAX_PARAMS 16u
 #define FB_CONSOLE_CURSOR_HEIGHT 2u
 #define FB_CONSOLE_CURSOR_BYTES (RELIEFOS_FONT_W * FB_CONSOLE_CURSOR_HEIGHT * 4u)
-#define CONSOLE_VT_COUNT 6u
+#include <linux/vt.h>
+#define CONSOLE_VT_COUNT MAX_NR_CONSOLES
 #define CONSOLE_VT_TEXT_CAP 65536u
 
 struct fb_saved_rendition {
@@ -73,7 +74,7 @@ struct fb_console_state {
 };
 
 struct console_vt_text {
-    char bytes[CONSOLE_VT_TEXT_CAP];
+    char *bytes;
     size_t length;
     bool application_cursor, cursor_hidden;
     bool alternate;

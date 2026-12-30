@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
+obj-$(CONFIG_PINCTRL) := core.o
+obj-$(CONFIG_PINCTRL_INTEL) += intel/
+include $(srctree)/scripts/Makefile.module

@@ -13,10 +13,10 @@
  * require socket type and write DAC. Caller puts
  * the result; no graph/module/scheduler lock spans provider callbacks.
  */
-int syscall_unix_path(struct vfs_namespace *ns,struct task *task,const char *name,
-                          int mode,struct vfs_path *out)
+int syscall_unix_path(struct mnt_namespace *ns,struct task_struct *task,const char *name,
+                          int mode,struct path *out)
 {
-    if(!out)return -RELIEFOS_EINVAL;*out=(struct vfs_path){0};
+    if(!out)return -RELIEFOS_EINVAL;*out=(struct path){0};
     bool create=mode!=UNIX_PATH_LOOKUP;
     int rc;
     struct vfs_lookup_result found={0};
@@ -25,7 +25,7 @@ int syscall_unix_path(struct vfs_namespace *ns,struct task *task,const char *nam
     if(rc)return rc;
     if(create) {
         if(!found.last[0] || !__builtin_strcmp(found.last,".") || !__builtin_strcmp(found.last,".."))rc=-RELIEFOS_EADDRINUSE;
-        struct vfs_path existing={0};
+        struct path existing={0};
         if(!rc) {
             rc=vfs_path_lookup_child(&found.path,found.last,&existing);
             if(!rc)rc=-RELIEFOS_EADDRINUSE;
@@ -35,13 +35,13 @@ int syscall_unix_path(struct vfs_namespace *ns,struct task *task,const char *nam
         struct reliefos_permissions value;
         /* UNIX bind applies umask before mknod, even under a default ACL. */
         uint32_t mask=*sched_task_umask(task);
-        if(!rc)rc=syscall_creation_mode(task,&found.path,LINUX_S_IFSOCK,(uint32_t)mode&~mask,&value);
-        if(!rc)rc=vfs_path_create_masked(&found.path,found.last,LINUX_S_IFSOCK,&value,NULL,0,mask,out);
+        if(!rc)rc=syscall_creation_mode(task,&found.path,S_IFSOCK,(uint32_t)mode&~mask,&value);
+        if(!rc)rc=vfs_path_create_masked(&found.path,found.last,S_IFSOCK,&value,NULL,0,mask,out);
         if(rc==-RELIEFOS_EEXIST)rc=-RELIEFOS_EADDRINUSE;
     } else {
         rc=fs_permissions_check_path(task,&found.path,FS_ACCESS_WRITE,false);
         if(!rc && vfs_path_node(&found.path)->type!=RELIEFOS_FS_TYPE_SOCKET)rc=-LINUX_ECONNREFUSED;
-        if(!rc){*out=found.path;found.path=(struct vfs_path){0};}
+        if(!rc){*out=found.path;found.path=(struct path){0};}
     }
     vfs_path_put(&found.path);
     return rc;

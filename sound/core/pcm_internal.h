@@ -1,20 +1,19 @@
 #ifndef RELIEFNT_SOUND_CORE_PCM_C_INTERNAL_H
 #define RELIEFNT_SOUND_CORE_PCM_C_INTERNAL_H
 
+#include <linux/spinlock.h>
 #include <limits.h>
-#include <sound/asound.h>
+#include <sound/pcm.h>
 #include <stddef.h>
 
 #include <linux/errno.h>
 #include <linux/time.h>
 #include <reliefnt/time.h>
-#include <reliefnt/audio.h>
-#include <reliefnt/lock.h>
+#include "audio.h"
 #include <reliefnt/heap.h>
 
 #define AUDIO_PCM_MAX 32u
 #define AUDIO_PCM_BUFFER_BYTES 524288u
-#define AUDIO_PCM_BOUNDARY_BASE (1ULL << 60)
 #define AUDIO_PCM_MMAP_PAGE_BYTES 4096u
 #define AUDIO_PCM_PROT_READ 0x1u
 #define AUDIO_PCM_PROT_WRITE 0x2u
@@ -26,29 +25,22 @@ struct audio_pcm {
     uint32_t stream;
     uint32_t device;
     enum audio_direction direction;
-    enum audio_pcm_state state;
+    struct snd_pcm pcm_dev;
+    struct snd_pcm_substream substream;
+    struct snd_pcm_runtime runtime;
+    struct snd_pcm_mmap_status status;
+    struct snd_pcm_mmap_control control;
     struct audio_caps caps;
     struct audio_params params;
     struct audio_params_ext selected;
     struct audio_format_caps format_caps;
-    uint32_t explicit_format;
     struct audio_dma dma;
     uint8_t *extended_buffer;
     void *extended_storage;
-    uint64_t hw_ptr;
     uint64_t driver_frames;
-    uint64_t appl_ptr;
-    uint64_t boundary;
     uint64_t wake_seq;
-    uint64_t avail_min;
     uint32_t auto_start;
-    uint64_t start_threshold;
-    uint64_t stop_threshold;
-    uint32_t tstamp_type;
-    uint32_t tstamp_mode;
     struct linux_timespec trigger_tstamp;
-    uint64_t silence_threshold;
-    uint64_t silence_size;
     uint64_t silence_origin;
     uint64_t silence_covered;
     uint32_t silence_initialized;
@@ -63,13 +55,19 @@ struct audio_pcm {
     uint32_t close_pending;
     int error;
     struct audio_pcm *link;
-    struct kernel_spinlock lock;
+    raw_spinlock_t lock;
 };
 
 
 
 
 extern struct audio_pcm pcm_slots[AUDIO_PCM_MAX];
+int audio_stream_open_pcm(uint32_t card, struct snd_pcm_substream *substream, uint32_t *id);
+int audio_stream_hw_params(uint32_t id, struct snd_pcm_hw_params *params);
+int audio_stream_hw_free(uint32_t id);
+void audio_pcm_runtime_init(struct audio_pcm *pcm);
+int snd_pcm_hw_apply_rules(struct snd_pcm_runtime *runtime, struct snd_pcm_hw_params *params);
+void audio_pcm_apply_hw(struct audio_pcm *pcm);
 
 /** @brief Borrow the allocated PCM ring's CPU alias.
  * @param pcm Stable caller-owned PCM, serialized against reconfiguration.

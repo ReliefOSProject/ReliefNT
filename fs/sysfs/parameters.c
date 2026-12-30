@@ -3,6 +3,15 @@
 #include <reliefnt/permissions.h>
 #include <linux/errno.h>
 
+bool sysfs_immediate_write(const char *path)
+{
+    struct kernfs_node *kn = sysfs_find_node(path);
+    if (!kn) return sysfs_uevent_key(path);
+    bool writable = kernfs_type(kn) == KERNFS_FILE && (kn->mode & 0222);
+    kernfs_put(kn);
+    return writable;
+}
+
 /** @copydoc sysfs_uevent_key */
 bool sysfs_uevent_key(const char *path)
 {
@@ -65,8 +74,7 @@ int sysfs_parameter_write(const char *path,uint64_t offset,const void *buffer,ui
  */
 int sysfs_parameter_truncate(const char *path,uint64_t length)
 {
-    if (power_sysfs_key(path)) return length ? -EINVAL : 0;
-    if(sysfs_uevent_key(path))return length ? -EINVAL : 0;
+    if (sysfs_immediate_write(path)) return length ? -EINVAL : 0;
     struct module_parameter_info info;int rc=sysfs_parameter_info(path,&info);
     if(rc)return rc==-ENOENT ? -EROFS : rc;
     if(!(info.permissions&0222u))return -EIO;
@@ -83,9 +91,10 @@ int sysfs_parameter_truncate(const char *path,uint64_t length)
 int sysfs_parameter_permissions(const char *path,const struct storage_node *node,struct reliefos_permissions *value,bool write)
 {
     if(write)return -EROFS;
-    if (power_sysfs_key(path)) return power_sysfs_permissions(path, value);
-    if(!__builtin_strncmp(path, SYSFS_ACPI_TABLES "/", sizeof(SYSFS_ACPI_TABLES))) {
-        *value=(struct reliefos_permissions){0400,0,0};
+    struct kernfs_node *kn = sysfs_find_node(path);
+    if (kn) {
+        *value = (struct reliefos_permissions){ kn->mode & 0777, __kuid_val(kn->uid), __kgid_val(kn->gid) };
+        kernfs_put(kn);
         return 0;
     }
     if(sysfs_uevent_key(path)) {

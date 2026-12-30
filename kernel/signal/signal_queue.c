@@ -1,10 +1,10 @@
 /* Native x86-64 siginfo queues. Queue ownership follows the pending bitmaps;
  * UID charges outlive credential changes, thread exit and exec leadership changes. */
+#include <linux/spinlock.h>
 #include <reliefnt/signal.h>
 #include <reliefnt/sched.h>
-#include <reliefnt/pid_namespace.h>
+#include <linux/pid_namespace.h>
 #include <reliefnt/heap.h>
-#include <reliefnt/lock.h>
 #include <reliefnt/usercopy.h>
 #include <reliefnt/swap.h>
 #include <reliefnt/syscall_internal.h>
@@ -29,7 +29,7 @@ struct kernel_sigqueue_entry {
 
 /* Lock order is scheduler -> signal queue -> heap. Never acquire the scheduler
  * lock here. The account list counts all pending queues per UID. */
-static struct kernel_spinlock signal_queue_lock = KERNEL_SPINLOCK_INIT;
+static DEFINE_RAW_SPINLOCK(signal_queue_lock);
 static struct kernel_sigqueue_entry *signal_accounts;
 
 /** @brief Unlink an entry from the UID accounting list before freeing it. */
@@ -42,7 +42,7 @@ static void signal_entry_free(struct kernel_sigqueue_entry *entry)
 }
 
 /** @brief Check the receiver UID's charge against the caller's soft limit. */
-static bool signal_uid_has_room(struct task *task)
+static bool signal_uid_has_room(struct task_struct *task)
 {
     uint64_t count = 0;
     for (const struct kernel_sigqueue_entry *entry = signal_accounts; entry; entry = entry->account_next)
@@ -71,15 +71,15 @@ static void signal_entry_unqueued(struct kernel_sigqueue_entry *entry)
 }
 
 /** @copydoc kernel_signal_timer_reserve */
-struct kernel_sigqueue_entry *kernel_signal_timer_reserve(struct task *task,
+struct kernel_sigqueue_entry *kernel_signal_timer_reserve(struct task_struct *task,
                                                          const struct linux_siginfo *info)
 {
     struct kernel_sigqueue_entry *entry = kernel_malloc(sizeof(*entry));
     if (!entry) return NULL;
     uint64_t flags;
-    kernel_spin_lock_irqsave(&signal_queue_lock, &flags);
+    raw_spin_lock_irqsave(&signal_queue_lock, flags);
     if (!signal_uid_has_room(task)) {
-        kernel_spin_unlock_irqrestore(&signal_queue_lock, flags);
+        raw_spin_unlock_irqrestore(&signal_queue_lock, flags);
         kernel_free(entry);
         return NULL;
     }
@@ -88,16 +88,16 @@ struct kernel_sigqueue_entry *kernel_signal_timer_reserve(struct task *task,
         .timer_reserved = true, .info = *info,
     };
     signal_accounts = entry;
-    kernel_spin_unlock_irqrestore(&signal_queue_lock, flags);
+    raw_spin_unlock_irqrestore(&signal_queue_lock, flags);
     return entry;
 }
 
 /** @copydoc kernel_signal_timer_queue */
-void kernel_signal_timer_queue(struct task *task, bool process,
+void kernel_signal_timer_queue(struct task_struct *task, bool process,
                                struct kernel_sigqueue_entry *entry, uint64_t expirations)
 {
     uint64_t flags;
-    kernel_spin_lock_irqsave(&signal_queue_lock, &flags);
+    raw_spin_lock_irqsave(&signal_queue_lock, flags);
     uint64_t overruns = expirations;
     if (!entry->queue) {
         entry->queue = process ? sched_task_process_signal_queue(task) : &task->signal_queue;
@@ -109,14 +109,14 @@ void kernel_signal_timer_queue(struct task *task, bool process,
     }
     entry->info.fields.timer.overrun = overruns > INT32_MAX ? INT32_MAX : (int32_t)overruns;
     __atomic_fetch_or(entry->pending, 1ULL << (entry->info.signo - 1), __ATOMIC_SEQ_CST);
-    kernel_spin_unlock_irqrestore(&signal_queue_lock, flags);
+    raw_spin_unlock_irqrestore(&signal_queue_lock, flags);
 }
 
 /** @copydoc kernel_signal_timer_release */
 void kernel_signal_timer_release(struct kernel_sigqueue_entry *entry, bool discard)
 {
     uint64_t flags;
-    kernel_spin_lock_irqsave(&signal_queue_lock, &flags);
+    raw_spin_lock_irqsave(&signal_queue_lock, flags);
     struct kernel_sigqueue *queue = entry->queue;
     entry->timer_reserved = false;
     if (queue && discard) {
@@ -134,16 +134,16 @@ void kernel_signal_timer_release(struct kernel_sigqueue_entry *entry, bool disca
         queue = NULL;
     }
     if (!queue) signal_entry_free(entry);
-    kernel_spin_unlock_irqrestore(&signal_queue_lock, flags);
+    raw_spin_unlock_irqrestore(&signal_queue_lock, flags);
 }
 
 /** @copydoc kernel_signal_timer_overrun */
 int kernel_signal_timer_overrun(struct kernel_sigqueue_entry *entry)
 {
     uint64_t flags;
-    kernel_spin_lock_irqsave(&signal_queue_lock, &flags);
+    raw_spin_lock_irqsave(&signal_queue_lock, flags);
     int overrun = entry->timer_last_overrun;
-    kernel_spin_unlock_irqrestore(&signal_queue_lock, flags);
+    raw_spin_unlock_irqrestore(&signal_queue_lock, flags);
     return overrun;
 }
 
@@ -151,9 +151,9 @@ int kernel_signal_timer_overrun(struct kernel_sigqueue_entry *entry)
 void kernel_signal_timer_reset(struct kernel_sigqueue_entry *entry)
 {
     uint64_t flags;
-    kernel_spin_lock_irqsave(&signal_queue_lock, &flags);
+    raw_spin_lock_irqsave(&signal_queue_lock, flags);
     entry->timer_last_overrun = 0;
-    kernel_spin_unlock_irqrestore(&signal_queue_lock, flags);
+    raw_spin_unlock_irqrestore(&signal_queue_lock, flags);
 }
 
 /** @brief Return whether SIG_DFL discards this native Linux signal. */
@@ -162,7 +162,7 @@ bool kernel_signal_default_ignored(int sig)
     return sig == 17 || sig == 18 || sig == 23 || sig == 28;
 }
 
-int kernel_signal_fatal_pending(const struct task *task)
+int kernel_signal_fatal_pending(const struct task_struct *task)
 {
     if (sched_task_tgid(task) == 1) return 0;
     uint64_t pending = sched_task_pending(task) & ~task->blocked_signals;
@@ -191,16 +191,16 @@ int kernel_signal_fatal_pending(const struct task *task)
  * @param info User signal data, or NULL for SI_KERNEL with allocation fallback.
  * @return Zero after queuing/coalescing, -EAGAIN for RT overflow, or -EINVAL.
  */
-int kernel_signal_enqueue(struct task *task, bool process, int sig,
+int kernel_signal_enqueue(struct task_struct *task, bool process, int sig,
                            const struct linux_siginfo *info)
 {
     if (!task || sig <= 0 || sig >= LINUX_NSIG) return -LINUX_EINVAL;
     uint64_t flags, bit = 1ULL << (sig - 1);
     uint64_t *pending = process ? sched_task_process_pending(task) : &task->pending_signals;
     struct kernel_sigqueue *queue = process ? sched_task_process_signal_queue(task) : &task->signal_queue;
-    kernel_spin_lock_irqsave(&signal_queue_lock, &flags);
+    raw_spin_lock_irqsave(&signal_queue_lock, flags);
     if (sig < LINUX_SIGRTMIN && (__atomic_load_n(pending, __ATOMIC_SEQ_CST) & bit)) {
-        kernel_spin_unlock_irqrestore(&signal_queue_lock, flags);
+        raw_spin_unlock_irqrestore(&signal_queue_lock, flags);
         return 0;
     }
     struct kernel_sigqueue_entry *entry = NULL;
@@ -209,7 +209,7 @@ int kernel_signal_enqueue(struct task *task, bool process, int sig,
         if (override || signal_uid_has_room(task))
             entry = kernel_malloc(sizeof(*entry));
         if (!entry && sig >= LINUX_SIGRTMIN && info && info->code != LINUX_SI_USER) {
-            kernel_spin_unlock_irqrestore(&signal_queue_lock, flags);
+            raw_spin_unlock_irqrestore(&signal_queue_lock, flags);
             return -LINUX_EAGAIN;
         }
     }
@@ -223,7 +223,7 @@ int kernel_signal_enqueue(struct task *task, bool process, int sig,
         signal_entry_append(queue, entry);
     }
     __atomic_fetch_or(pending, bit, __ATOMIC_SEQ_CST);
-    kernel_spin_unlock_irqrestore(&signal_queue_lock, flags);
+    raw_spin_unlock_irqrestore(&signal_queue_lock, flags);
     return 0;
 }
 
@@ -235,13 +235,13 @@ int kernel_signal_enqueue(struct task *task, bool process, int sig,
  * The embedded record survives pressure and is selected before an ordinary
  * private SIGSYS with the same number. No allocation or shared signal.
  */
-void kernel_signal_enqueue_seccomp(struct task *task, uint64_t ip, int32_t nr, uint16_t data)
+void kernel_signal_enqueue_seccomp(struct task_struct *task, uint64_t ip, int32_t nr, uint16_t data)
 {
     uint64_t flags;
-    kernel_spin_lock_irqsave(&signal_queue_lock, &flags);
+    raw_spin_lock_irqsave(&signal_queue_lock, flags);
     task->seccomp_sigsys = (struct task_seccomp_sigsys){ip, nr, data, true};
     __atomic_fetch_or(&task->pending_signals, SECCOMP_SIGSYS_BIT, __ATOMIC_SEQ_CST);
-    kernel_spin_unlock_irqrestore(&signal_queue_lock, flags);
+    raw_spin_unlock_irqrestore(&signal_queue_lock, flags);
 }
 #endif
 
@@ -251,12 +251,12 @@ void kernel_signal_enqueue_seccomp(struct task *task, uint64_t ip, int32_t nr, u
  * @param process Select shared rather than private pending state.
  * @param mask Signals to discard, with bit zero representing signal one.
  */
-void kernel_signal_flush(struct task *task, bool process, uint64_t mask)
+void kernel_signal_flush(struct task_struct *task, bool process, uint64_t mask)
 {
     uint64_t flags;
     uint64_t *pending = process ? sched_task_process_pending(task) : &task->pending_signals;
     struct kernel_sigqueue *queue = process ? sched_task_process_signal_queue(task) : &task->signal_queue;
-    kernel_spin_lock_irqsave(&signal_queue_lock, &flags);
+    raw_spin_lock_irqsave(&signal_queue_lock, flags);
 #ifdef CONFIG_SECCOMP_FILTER
     if (!process && (mask & SECCOMP_SIGSYS_BIT)) task->seccomp_sigsys.pending = false;
 #endif
@@ -273,7 +273,7 @@ void kernel_signal_flush(struct task *task, bool process, uint64_t mask)
         }
     }
     __atomic_fetch_and(pending, ~mask, __ATOMIC_SEQ_CST);
-    kernel_spin_unlock_irqrestore(&signal_queue_lock, flags);
+    raw_spin_unlock_irqrestore(&signal_queue_lock, flags);
 }
 
 /** @brief Select the next signal bit using the same priority as dequeue.
@@ -291,15 +291,15 @@ static int signal_select(uint64_t ready)
  * @param task Live receiving task. @param allowed Eligible signal bits.
  * @return Signal number in normal priority order or zero.
  */
-int kernel_signal_peek(struct task *task, uint64_t allowed)
+int kernel_signal_peek(struct task_struct *task, uint64_t allowed)
 {
     uint64_t flags;
     int sig;
-    kernel_spin_lock_irqsave(&signal_queue_lock, &flags);
+    raw_spin_lock_irqsave(&signal_queue_lock, flags);
     sig = signal_select(__atomic_load_n(&task->pending_signals, __ATOMIC_SEQ_CST) & allowed);
     if (!sig) sig = signal_select(__atomic_load_n(sched_task_process_pending(task),
                                                   __ATOMIC_SEQ_CST) & allowed);
-    kernel_spin_unlock_irqrestore(&signal_queue_lock, flags);
+    raw_spin_unlock_irqrestore(&signal_queue_lock, flags);
     return sig;
 }
 
@@ -310,10 +310,10 @@ int kernel_signal_peek(struct task *task, uint64_t allowed)
  * @param info Receives the native payload, with the ABI expansion zeroed.
  * @return Signal number consumed, or zero when none is eligible.
  */
-int kernel_signal_dequeue(struct task *task, uint64_t allowed, struct linux_siginfo *info)
+int kernel_signal_dequeue(struct task_struct *task, uint64_t allowed, struct linux_siginfo *info)
 {
     uint64_t flags;
-    kernel_spin_lock_irqsave(&signal_queue_lock, &flags);
+    raw_spin_lock_irqsave(&signal_queue_lock, flags);
     for (unsigned process = 0; process < 2; ++process) {
         uint64_t *pending = process ? sched_task_process_pending(task) : &task->pending_signals;
         struct kernel_sigqueue *queue = process ? sched_task_process_signal_queue(task) : &task->signal_queue;
@@ -337,7 +337,7 @@ int kernel_signal_dequeue(struct task *task, uint64_t allowed, struct linux_sigi
                 .fields.sys = {payload.ip, payload.nr, AUDIT_ARCH_X86_64},
             };
             if (!*link) __atomic_fetch_and(pending, ~bit, __ATOMIC_SEQ_CST);
-            kernel_spin_unlock_irqrestore(&signal_queue_lock, flags);
+            raw_spin_unlock_irqrestore(&signal_queue_lock, flags);
             return sig;
         }
 #endif
@@ -354,11 +354,11 @@ int kernel_signal_dequeue(struct task *task, uint64_t allowed, struct linux_sigi
         for (struct kernel_sigqueue_entry *entry = queue->head; entry; entry = entry->next)
             if (entry->info.signo == sig) { more = true; break; }
         if (!more) __atomic_fetch_and(pending, ~bit, __ATOMIC_SEQ_CST);
-        kernel_spin_unlock_irqrestore(&signal_queue_lock, flags);
+        raw_spin_unlock_irqrestore(&signal_queue_lock, flags);
         if (process && sig == 14) sched_alarm_rearm(task);
         return sig;
     }
-    kernel_spin_unlock_irqrestore(&signal_queue_lock, flags);
+    raw_spin_unlock_irqrestore(&signal_queue_lock, flags);
     return 0;
 }
 
@@ -366,10 +366,10 @@ int kernel_signal_dequeue(struct task *task, uint64_t allowed, struct linux_sigi
  * @brief Transfer the shared queue and bitmap when exec replaces the group leader.
  * @param task Sole surviving group member, with other members already quiesced.
  */
-void kernel_signal_detach_process(struct task *task)
+void kernel_signal_detach_process(struct task_struct *task)
 {
     uint64_t flags;
-    kernel_spin_lock_irqsave(&signal_queue_lock, &flags);
+    raw_spin_lock_irqsave(&signal_queue_lock, flags);
     uint64_t *old_pending = sched_task_process_pending(task);
     task->process_pending_signals = *old_pending;
     if (old_pending != &task->process_pending_signals) *old_pending = 0;
@@ -380,7 +380,7 @@ void kernel_signal_detach_process(struct task *task)
         *old_queue = (struct kernel_sigqueue){0};
     }
     task->shared_process_signal_queue = NULL;
-    kernel_spin_unlock_irqrestore(&signal_queue_lock, flags);
+    raw_spin_unlock_irqrestore(&signal_queue_lock, flags);
 }
 
 /** @brief Match Linux 6.12 known_siginfo_layout for native x86-64. */
@@ -407,7 +407,7 @@ static bool signal_known_layout(int sig, int code)
  * @return Zero, -EFAULT/-E2BIG, or KERNEL_SYSCALL_SWAP_CONTENDED before enqueue.
  * Execution ownership required; caller holds no spinlock across prefaulting.
  */
-int kernel_signal_import_info(struct task *caller, uint64_t pointer, int sig,
+int kernel_signal_import_info(struct task_struct *caller, uint64_t pointer, int sig,
                               struct linux_siginfo *info)
 {
     *info = (struct linux_siginfo){0};
@@ -444,7 +444,7 @@ int kernel_signal_import_info(struct task *caller, uint64_t pointer, int sig,
  * Takes no locks or references and does not queue a signal.
  * The CAP_KILL override is scoped to the target's owning user namespace.
  */
-bool kernel_signal_may_send(const struct task *caller, const struct task *target, int sig)
+bool kernel_signal_may_send(const struct task_struct *caller, const struct task_struct *target, int sig)
 {
     if (!caller || !target) return false;
     if (sig > 0 && (unsigned)sig < KERNEL_SIGNAL_ACTION_MAX &&
@@ -459,7 +459,7 @@ bool kernel_signal_may_send(const struct task *caller, const struct task *target
 }
 
 /** @copydoc kernel_signal_translate_user_info */
-void kernel_signal_translate_user_info(const struct task *sender, const struct task *target,
+void kernel_signal_translate_user_info(const struct task_struct *sender, const struct task_struct *target,
                                        struct linux_siginfo *info)
 {
     int code = info->code;
@@ -496,7 +496,7 @@ int64_t kernel_signal_queueinfo(int32_t tgid, int32_t tid, int sig,
                                 uint64_t pointer, bool thread)
 {
     struct linux_siginfo info;
-    struct task *caller = sched_current_task();
+    struct task_struct *caller = sched_current_task();
     int rc = kernel_signal_import_info(caller, pointer, sig, &info);
     if (rc) return rc;
     info.signo = sig;
@@ -506,9 +506,9 @@ int64_t kernel_signal_queueinfo(int32_t tgid, int32_t tid, int sig,
     if ((info.code >= 0 || info.code == LINUX_SI_TKILL) &&
         pid_namespace_task_nr(caller, caller->pid_ns) != (uint32_t)pid)
         return -LINUX_EPERM;
-    struct task *target = pid > 0 ? pid_namespace_find_task(caller->pid_ns,
+    struct task_struct *target = pid > 0 ? pid_namespace_find_task(caller->pid_ns,
         (uint32_t)pid, thread) : NULL;
-    struct task *group = thread && tgid > 0 ? pid_namespace_find_task(caller->pid_ns,
+    struct task_struct *group = thread && tgid > 0 ? pid_namespace_find_task(caller->pid_ns,
         (uint32_t)tgid, false) : target;
     if (!target || target->kind != TASK_KIND_USER ||
         (thread && (!group || sched_task_tgid(target) != sched_task_tgid(group))))

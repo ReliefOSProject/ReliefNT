@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+obj-$(CONFIG_DRM_VIRTIO_GPU) += virtio-gpu.o
+virtio-gpu-y := driver.o virtgpu_fence.o device.o command.o resource.o context.o ioctl.o kms.o kms_query.o kms_fb.o damage.o cursor.o panic.o
+
+include $(srctree)/scripts/Makefile.module

@@ -45,11 +45,11 @@ static bool archive_hex(const uint8_t *text,uint32_t *out)
  */
 static bool archive_type_valid(uint32_t mode,uint32_t size)
 {
-    uint32_t type=mode&LINUX_S_IFMT;
-    if(type==LINUX_S_IFREG)return true;
-    if(type==LINUX_S_IFLNK)return size!=0;
-    return !size && (type==LINUX_S_IFDIR || type==LINUX_S_IFCHR ||
-        type==LINUX_S_IFBLK || type==LINUX_S_IFIFO || type==LINUX_S_IFSOCK);
+    uint32_t type=mode&S_IFMT;
+    if(type==S_IFREG)return true;
+    if(type==S_IFLNK)return size!=0;
+    return !size && (type==S_IFDIR || type==S_IFCHR ||
+        type==S_IFBLK || type==S_IFIFO || type==S_IFSOCK);
 }
 
 #define CPIO_HEADER_SIZE 110u

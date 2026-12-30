@@ -7,7 +7,6 @@
 #include <reliefnt/module.h>
 #include <reliefnt/page_cache.h>
 #include <reliefnt/posix_acl.h>
-#include <reliefnt/fs_type.h>
 #include <reliefnt/syscall_internal.h>
 
 /** @brief Decode the ext-family root with the native feature-checked parser.
@@ -21,11 +20,11 @@ static int ext_native_root(struct storage_volume *volume,struct storage_node *ou
 /* Only a retained open walker can consume the private pre-I/O failure marker. */
 static bool ext_native_open_walk(void)
 {
-    struct task *task=sched_current_task();
+    struct task_struct *task=sched_current_task();
     if(!task || !task->lookup_scope.armed)return false;
     struct task_lookup_scope *scope=&task->lookup_scope;
     struct task_lookup_path *slot=&scope->paths[0];
-    if(!slot->name || !slot->walk || slot->complete || !slot->root.mount || !slot->start.mount ||
+    if(!slot->name || !slot->walk || slot->complete || !slot->root.mnt || !slot->start.mnt ||
        slot->allow_empty || slot->real_ids || slot->dirfd!=LINUX_AT_FDCWD ||
        (slot->flags&~(VFS_LOOKUP_FOLLOW|VFS_LOOKUP_MISSING)))return false;
     return scope->number==LINUX_SYS_OPEN ||
@@ -63,7 +62,7 @@ static int ext_native_lookup(struct storage_volume *volume,const struct storage_
     }
     if(!rc) {
         storage_ext4_node_from_inode(volume,ino,&found,out);
-        if(out && (found.mode&LINUX_S_IFMT)==LINUX_S_IFREG)
+        if(out && (found.mode&S_IFMT)==S_IFREG)
             page_cache_resize_node(out,found.size,found.size);
     }
     kernel_free(workspace);return rc;
@@ -146,7 +145,7 @@ static int ext_native_permissions(struct storage_volume *volume,const struct sto
     ret = storage_ext4_check_node(volume, node, &inode);
     if (ret < 0) return ret;
     if (write) {
-        uint16_t mode = (inode.mode & LINUX_S_IFMT) | (value->mode & 07777u);
+        uint16_t mode = (inode.mode & S_IFMT) | (value->mode & 07777u);
         if (((inode.mode ^ mode) & 0777u) && inode.uid == value->uid && inode.gid == value->gid &&
             (inode.inline_xattrs || inode.file_acl)) {
             ret = storage_ext4_chmod_acl(volume,node->first_cluster,&inode,mode);
@@ -171,31 +170,31 @@ static int ext_native_permissions(struct storage_volume *volume,const struct sto
  * generation, high uid/gid words and native device-node identity are preserved.
  * A successfully checked regular inode also publishes its current cache size.
  */
-static int ext_native_stat(struct storage_volume *volume,const struct storage_node *node,struct linux_stat_abi *value)
+static int ext_native_stat(struct storage_volume *volume,const struct storage_node *node,struct kstat *value)
 {
     struct ext4_inode_view inode;int rc=storage_ext4_check_node(volume,node,&inode);if(rc)return rc;
-    if ((inode.mode&LINUX_S_IFMT)==LINUX_S_IFREG)
+    if ((inode.mode&S_IFMT)==S_IFREG)
         page_cache_resize_node(node,inode.size,inode.size);
-    *value = (struct linux_stat_abi){0};
-    value->st_dev = storage_volume_device_number(volume);
-    value->st_ino = node->first_cluster;
-    value->st_nlink = inode.links_count;
-    value->st_mode = inode.mode;
-    value->st_uid = inode.uid;
-    value->st_gid = inode.gid;
-    value->st_size = inode.size;
-    value->st_blksize = volume->ext4.block_size;
-    value->st_blocks = inode.blocks;
-    value->atime_sec = inode.atime.tv_sec;
-    value->atime_nsec = inode.atime.tv_nsec;
-    value->mtime_sec = inode.mtime.tv_sec;
-    value->mtime_nsec = inode.mtime.tv_nsec;
-    value->ctime_sec = inode.ctime.tv_sec;
-    value->ctime_nsec = inode.ctime.tv_nsec;
-    if ((inode.mode & LINUX_S_IFMT) == LINUX_S_IFCHR || (inode.mode & LINUX_S_IFMT) == LINUX_S_IFBLK) {
+    *value = (struct kstat){0};
+    value->dev = new_decode_dev(storage_volume_device_number(volume));
+    value->ino = node->first_cluster;
+    value->nlink = inode.links_count;
+    value->mode = inode.mode;
+    value->uid.val = inode.uid;
+    value->gid.val = inode.gid;
+    value->size = inode.size;
+    value->blksize = volume->ext4.block_size;
+    value->blocks = inode.blocks;
+    value->atime.tv_sec = inode.atime.tv_sec;
+    value->atime.tv_nsec = inode.atime.tv_nsec;
+    value->mtime.tv_sec = inode.mtime.tv_sec;
+    value->mtime.tv_nsec = inode.mtime.tv_nsec;
+    value->ctime.tv_sec = inode.ctime.tv_sec;
+    value->ctime.tv_nsec = inode.ctime.tv_nsec;
+    if ((inode.mode & S_IFMT) == S_IFCHR || (inode.mode & S_IFMT) == S_IFBLK) {
         uint32_t dev = ext4_get_le32(inode.i_block_raw);
-        if (dev) value->st_rdev = dev;
-        else value->st_rdev = ext4_get_le32(inode.i_block_raw+4);
+        if (dev) value->rdev = new_decode_dev(dev);
+        else value->rdev = new_decode_dev(ext4_get_le32(inode.i_block_raw+4));
     }
     return 0;
 }
@@ -241,7 +240,7 @@ static bool ext_native_super_group(uint32_t group, bool sparse)
  * @return Zero or native metadata/I/O errno. Execution ownership required;
  * no graph/module lock spans bitmap/group reads, output unspecified on error.
  */
-static int ext_native_statfs(struct storage_volume *volume,struct linux_statfs_abi *value)
+static int ext_native_statfs(struct storage_volume *volume,struct kstatfs *value)
 {
     int ret=0;
     if(volume->filesystem==STORAGE_FILESYSTEM_EXT4 || volume->filesystem==STORAGE_FILESYSTEM_EXT3)
@@ -269,8 +268,8 @@ static int ext_native_statfs(struct storage_volume *volume,struct linux_statfs_a
     value->f_blocks = super.blocks_count - overhead;
     value->f_bavail = value->f_bfree > super.reserved_blocks_count ? value->f_bfree - super.reserved_blocks_count : 0;
     value->f_files = super.inodes_count;
-    value->f_fsid[0] = storage_get_u32(super.uuid) ^ storage_get_u32(super.uuid + 8);
-    value->f_fsid[1] = storage_get_u32(super.uuid + 4) ^ storage_get_u32(super.uuid + 12);
+    value->f_fsid.val[0] = storage_get_u32(super.uuid) ^ storage_get_u32(super.uuid + 8);
+    value->f_fsid.val[1] = storage_get_u32(super.uuid + 4) ^ storage_get_u32(super.uuid + 12);
     return 0;
 }
 /** @brief Validate/retain one native inode for a new core inode reference.
@@ -336,7 +335,7 @@ static int ext_native_create(struct storage_volume *volume,const struct storage_
                                     struct storage_node *out)
 {
     struct ext4_inode_view directory;int rc=storage_ext4_check_node(volume,parent,&directory);
-    if(!rc && (directory.mode&LINUX_S_IFMT)!=LINUX_S_IFDIR)rc=-ENOTDIR;
+    if(!rc && (directory.mode&S_IFMT)!=S_IFDIR)rc=-ENOTDIR;
     if(!rc && !directory.links_count)rc=-ENOENT;
     if(!rc)rc=storage_ext4_create_node(volume,parent->first_cluster,name,(uint16_t)mode,value->uid,value->gid,
                                        target,0,umask,out);
@@ -356,7 +355,7 @@ static int ext_native_create_device(struct storage_volume *volume,const struct s
                                     struct storage_node *out)
 {
     struct ext4_inode_view directory;int rc=storage_ext4_check_node(volume,parent,&directory);
-    if(!rc && (directory.mode&LINUX_S_IFMT)!=LINUX_S_IFDIR)rc=-ENOTDIR;
+    if(!rc && (directory.mode&S_IFMT)!=S_IFDIR)rc=-ENOTDIR;
     if(!rc && !directory.links_count)rc=-ENOENT;
     if(!rc)rc=storage_ext4_create_node(volume,parent->first_cluster,name,(uint16_t)mode,value->uid,value->gid,
                                        NULL,device,umask,out);
@@ -377,12 +376,12 @@ static int ext_native_create_tmpfile(struct storage_volume *volume,const struct 
     *pin=NULL;
     struct ext4_inode_view directory;
     int rc=storage_ext4_check_node(volume,parent,&directory);
-    if(!rc && (directory.mode&LINUX_S_IFMT)!=LINUX_S_IFDIR)rc=-ENOTDIR;
+    if(!rc && (directory.mode&S_IFMT)!=S_IFDIR)rc=-ENOTDIR;
     if(!rc && !directory.links_count)rc=-ENOENT;
     bool created=false;
     if(!rc) {
         rc=storage_ext4_create_tmpfile(volume,parent->first_cluster,
-            (uint16_t)(LINUX_S_IFREG|(value->mode&07777)),value->uid,value->gid,umask,out);
+            (uint16_t)(S_IFREG|(value->mode&07777)),value->uid,value->gid,umask,out);
         created=!rc;
     }
     struct storage_inode_ref *reference=NULL;

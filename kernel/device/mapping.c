@@ -7,6 +7,8 @@
 #include <reliefnt/sched.h>
 #include <reliefnt/storage.h>
 #include <linux/errno.h>
+#include <linux/fs.h>
+#include "vm_internal.h"
 
 /** @brief Hold a user DEVICE leaf's provider and a matching supervisor alias.
  * @param task Live task under execution ownership. @param address User byte.
@@ -14,7 +16,7 @@
  * @param out Empty owner populated on success. @return Zero or negative errno.
  * No user address or VMA pointer survives; release the alias before its backing.
  */
-int device_user_page_get(struct task *task,uint64_t address,uint64_t physical,
+int device_user_page_get(struct task_struct *task,uint64_t address,uint64_t physical,
                          uint64_t flags,struct device_user_page *out)
 {
     if(!out)return -EINVAL;*out=(struct device_user_page){0};
@@ -41,14 +43,8 @@ int device_user_page_get(struct task *task,uint64_t address,uint64_t physical,
         offset=vma->device_map_offset+delta;
         rc=device_mapping_retain_range(mapping,offset,4096);
         if(rc){device_mapping_put(mapping);return rc;}
-    } else if(vma->file_node.first_cluster!=STORAGE_DEV_KIND_FB0) return -EFAULT;
+    } else return -EFAULT;
 
-    struct device_mapping_access *access = mapping ? device_mapping_info(mapping)->access : NULL;
-    if (access && access->aliases == UINT32_MAX) {
-        device_mapping_release_range(mapping, offset, 4096, true);
-        device_mapping_put(mapping);
-        return -EOVERFLOW;
-    }
     const uint64_t mask=RELIEFNT_PAGE_PWT|RELIEFNT_PAGE_PCD|RELIEFNT_PAGE_PAT;
     uint64_t cache=0;
     void *alias;
@@ -63,9 +59,24 @@ int device_user_page_get(struct task *task,uint64_t address,uint64_t physical,
         alias=paging_ioremap_device_page(physical,flags&mask);temporary=true;
     }
     if(!alias){device_mapping_release_range(mapping,offset,4096,true);device_mapping_put(mapping);return -ENOMEM;}
-    if (access)
-        ++access->aliases;
     *out=(struct device_user_page){.mapping=mapping,.alias=alias,.offset=offset,.temporary=temporary};
+    /* A transient kernel copy can outlive the last user VMA. A generic
+     * driver managing PFNs through vm_ops needs a matching open/close pair
+     * for that interval. Native providers already own an independent lease. */
+    const struct vm_area_struct *base = mapping ? device_mapping_info(mapping)->linux_vma : NULL;
+    if (base && base->native_pages && base->vm_ops && base->vm_ops->close) {
+        if (!base->vm_ops->open) {
+            device_user_page_put(out);
+            return -EOPNOTSUPP;
+        }
+        out->alias_vma = kernel_malloc(sizeof(*out->alias_vma));
+        if (!out->alias_vma) {
+            device_user_page_put(out);
+            return -ENOMEM;
+        }
+        *out->alias_vma = device_vma_view(vma);
+        base->vm_ops->open(out->alias_vma);
+    }
     return 0;
 }
 
@@ -78,8 +89,10 @@ void device_user_page_put(struct device_user_page *page)
     if(!page)return;
     struct device_user_page old=*page;*page=(struct device_user_page){0};
     if(old.temporary && old.alias)(void)paging_iounmap(old.alias,4096);
-    if (old.mapping && device_mapping_info(old.mapping)->access)
-        --device_mapping_info(old.mapping)->access->aliases;
+    if (old.alias_vma) {
+        old.alias_vma->vm_ops->close(old.alias_vma);
+        kernel_free(old.alias_vma);
+    }
     device_mapping_release_range(old.mapping,old.offset,4096,true);
     device_mapping_put(old.mapping);
 }
@@ -236,7 +249,7 @@ static void device_mapping_drop_policies(struct device_mapping *mapping)
     while(policy) {
         struct device_policy_range *next=policy->next;
         DEVICE_POLICY_TREE_VISIT();
-        paging_cache_claim_release(&policy->claim);
+        if (policy->claim.start) paging_cache_claim_release(&policy->claim);
         kernel_free(policy);policy=next;
     }
     mapping->policies=NULL;mapping->policy_tail=NULL;mapping->policy_cursor=NULL;
@@ -256,8 +269,7 @@ int device_mapping_create(struct module *owner,const struct device_mapping_opera
 {
     if(!out)return -EINVAL;*out=NULL;
     if(!operations || !operations->release || !operations->physical ||
-       !info || !info->length || (info->length&4095u) || (info->max_prot&~7u) ||
-       (info->access && !operations->prepare_cpu))return -EINVAL;
+       !info || !info->length || (info->length&4095u) || (info->max_prot&~7u))return -EINVAL;
     if(!try_module_get(owner))return -ENODEV;
     struct device_mapping *mapping=kernel_malloc(sizeof(*mapping));
     if(!mapping){module_put(owner);return -ENOMEM;}
@@ -316,6 +328,30 @@ void device_mapping_put(struct device_mapping *mapping)
  */
 const struct device_mapping_info *device_mapping_info(const struct device_mapping *mapping)
 {return &mapping->info;}
+
+void device_vma_install(struct task_vma *vma)
+{
+    struct vm_area_struct *template = vma->device_mapping->info.linux_vma;
+    if (!template) return;
+    template->native_installed = true;
+    vma->device_private_data = template->vm_private_data;
+}
+
+void device_vma_open(struct task_vma *vma)
+{
+    if (!vma->device_mapping || !vma->device_mapping->info.linux_vma) return;
+    struct vm_area_struct view = device_vma_view(vma);
+    if (view.vm_ops && view.vm_ops->open) view.vm_ops->open(&view);
+    vma->device_private_data = view.vm_private_data;
+}
+
+void device_vma_close(struct task_vma *vma)
+{
+    if (!vma->device_mapping || !vma->device_mapping->info.linux_vma) return;
+    struct vm_area_struct view = device_vma_view(vma);
+    if (view.vm_ops && view.vm_ops->close) view.vm_ops->close(&view);
+    vma->device_private_data = NULL;
+}
 /** @brief Resolve only a page inside the backend's actual retained extent.
  * @param mapping Borrowed retained object.
  * @param offset Page-aligned byte position.
@@ -339,7 +375,7 @@ uint64_t device_mapping_physical(struct device_mapping *mapping,uint64_t offset)
 int device_mapping_cache_page(struct device_mapping *mapping,uint64_t offset,
                               uint64_t physical,uint64_t *flags)
 {
-    if(!mapping || !flags || !physical || (offset&4095u) ||
+    if(!mapping || !flags || (!physical && !mapping->info.faultable) || (offset&4095u) ||
        offset>=mapping->info.length || device_mapping_physical(mapping,offset)!=physical)
         return -EFAULT;
     /* The first pass reserves all owners; a later increasing PTE pass uses
@@ -348,6 +384,11 @@ int device_mapping_cache_page(struct device_mapping *mapping,uint64_t offset,
     if(offset<mapping->policy_high_end) {
         before=device_policy_find(mapping,offset);
         if(before && before->offset<=offset) {
+            /* Deferred mappings reserve alias counters before MAP_FIXED,
+             * then claim the actual cache policy on the first fault. */
+            if (!before->claim.start && physical &&
+                !paging_cache_claim_select(&before->claim, physical, flags))
+                return -EIO;
             if(physical!=before->claim.start+offset-before->offset)return -EFAULT;
             mapping->policy_cursor=before;*flags=before->claim.flags;return 0;
         }
@@ -355,13 +396,13 @@ int device_mapping_cache_page(struct device_mapping *mapping,uint64_t offset,
     struct device_policy_range *policy=kernel_malloc(sizeof(*policy));
     if(!policy)return -ENOMEM;
     *policy=(struct device_policy_range){.offset=offset,.end=offset+4096,.owners=1};
-    uint64_t cache;
-    if(!paging_cache_claim_select(&policy->claim,physical,&cache)) {
+    uint64_t cache = 0;
+    if(physical && !paging_cache_claim_select(&policy->claim,physical,&cache)) {
         kernel_free(policy);return -EIO;
     }
     mapping->drop_policies=device_mapping_drop_policies;
     struct device_policy_range *tail=mapping->policy_tail;
-    if(!mapping->parent && !before && tail && tail->end==offset &&
+    if(physical && !mapping->parent && !before && tail && tail->end==offset &&
        paging_cache_claim_merge(&tail->claim,&policy->claim)) {
         tail->end=policy->end;kernel_free(policy);mapping->policy_cursor=tail;
     } else if(before) {
@@ -454,67 +495,74 @@ void device_mapping_release_range(struct device_mapping *mapping,uint64_t offset
             if(p->previous)p->previous->next=next;else mapping->policies=next;
             if(next)next->previous=p->previous;else mapping->policy_tail=p->previous;
             mapping->policy_tree=device_policy_remove(mapping->policy_tree,p);
-            paging_cache_claim_release(&p->claim);kernel_free(p);
+            if (p->claim.start) paging_cache_claim_release(&p->claim);
+            kernel_free(p);
         }
         p=next;
     }
     mapping->policy_cursor=p ? p : mapping->policy_tail;
     mapping->policy_high_end=mapping->policy_tail ? mapping->policy_tail->end : 0;
 }
-int device_mapping_prepare_cpu(struct device_mapping *mapping, uint64_t offset, bool writable)
+static bool invalidate_device_range(struct address_space *mapping, pgoff_t first, pgoff_t last,
+                                    bool drop_pages)
 {
-    if (!mapping || !mapping->info.access || !mapping->operations->prepare_cpu ||
-        (offset & 4095u) || offset >= mapping->info.length)
-        return -EINVAL;
-    struct device_mapping_access *access = mapping->info.access;
-    if (!access->exposed || (writable && !access->writable)) {
-        int ret = mapping->operations->prepare_cpu(mapping->context, offset, writable);
-        if (ret)
-            return ret;
-    }
-    if (writable && !access->writable) {
-        if (!++access->write_epoch)
-            ++access->write_epoch;
-        access->writable = true;
-    }
-    access->exposed = true;
-    return 0;
-}
-
-int device_mapping_revoke_cpu(struct device_mapping_access *access)
-{
-    if (access->aliases)
-        return -EBUSY;
-    if (!access->exposed)
-        return 0;
     bool flush = false;
-    struct task *task;
+    struct task_struct *task;
     for (uint32_t i = 0; (task = sched_task_at(i)); ++i) {
-        if (task->kind != TASK_KIND_USER || task->state == TASK_EXITED)
-            continue;
-        struct address_space *as = sched_task_as(task);
-        uint32_t capacity = sched_task_vma_capacity(task);
-        for (uint32_t v = 0; v < capacity; ++v) {
+        if (task->kind != TASK_KIND_USER || task->state == TASK_EXITED) continue;
+        struct mm_struct *as = sched_task_as(task);
+        for (uint32_t v = 0; v < sched_task_vma_capacity(task); ++v) {
             const struct task_vma *vma = sched_task_vma_at(task, v);
-            if (!vma || !vma->used || !vma->device_mapping ||
-                device_mapping_info(vma->device_mapping)->access != access)
+            if (!vma || !vma->used || !vma->device_mapping) continue;
+            const struct device_mapping_info *info = device_mapping_info(vma->device_mapping);
+            if (!info->faultable || !info->linux_vma) continue;
+            struct vm_area_struct view = device_vma_view(vma);
+            if (!view.vm_file || view.vm_file->f_mapping != mapping) continue;
+            pgoff_t low = view.vm_pgoff, high = low + vma_pages(&view) - 1;
+            if (last < low || first > high) continue;
+            u64 cursor = view.vm_start, end = view.vm_end, page, flags;
+            if (first > low) cursor += (first - low) << PAGE_SHIFT;
+            if (last < high) end -= (high - last) << PAGE_SHIFT;
+            if (drop_pages) {
+                if (!view.native_pages) continue;
+                struct device_mapping *backing = vma->device_mapping;
+                u64 offset = vma->device_map_offset + cursor - view.vm_start;
+                u64 limit = offset + end - cursor;
+                /* Preserve fork/split ownership. Only the PFN and its PAT
+                 * reservation change when the next fault selects a new page. */
+                struct device_policy_range *p = device_policy_find(backing, offset);
+                for (; p && p->offset < limit; p = p->next)
+                    if (p->claim.start) paging_cache_claim_release(&p->claim);
+                device_vma_invalidate_pages(view.native_pages, offset >> PAGE_SHIFT,
+                                            (end - cursor) >> PAGE_SHIFT);
                 continue;
-            uint64_t cursor = vma->start, page, flags;
-            while (address_space_user_entry_next(as, cursor, vma->end, &page, NULL, &flags)) {
+            }
+            while (address_space_user_entry_next(as, cursor, end, &page, NULL, &flags)) {
                 if ((flags & RELIEFNT_PAGE_DEVICE) && address_space_unmap_user_page(as, page))
                     flush = true;
-                cursor = page + 4096;
+                cursor = page + PAGE_SIZE;
             }
         }
     }
-    if (flush)
-        smp_flush_user_tlb();
-    access->exposed = false;
-    access->writable = false;
-    return 0;
+    return flush;
 }
 
-EXPORT_SYMBOL(device_mapping_revoke_cpu);
+/**
+ * @brief Revoke PTEs intersecting a file range across all mapped slices and forks.
+ * The page offset belongs to the file, even for distinct opens of a DRM node.
+ * A zero length reaches the end of the mapping. Device VMAs are always shared.
+ */
+void unmap_mapping_range(struct address_space *mapping, loff_t start, loff_t len, int even_cows)
+{
+    (void)even_cows;
+    if (!mapping || start < 0 || len < 0) return;
+    pgoff_t first = (u64)start >> PAGE_SHIFT;
+    pgoff_t last = len ? ((u64)start + (u64)len - 1) >> PAGE_SHIFT : ~0UL;
+    if (invalidate_device_range(mapping, first, last, false)) smp_flush_user_tlb();
+    invalidate_device_range(mapping, first, last, true);
+}
+EXPORT_SYMBOL(unmap_mapping_range);
+
 EXPORT_SYMBOL(device_mapping_create);
 EXPORT_SYMBOL(device_mapping_get);
 EXPORT_SYMBOL(device_mapping_put);

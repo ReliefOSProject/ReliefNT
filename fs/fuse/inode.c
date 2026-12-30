@@ -120,13 +120,13 @@ static void fuse_dispose_entry(struct fuse_request *request)
  * @param mode Linux mode including type. @return VFS type or zero if invalid. */
 static uint32_t fuse_type(uint32_t mode)
 {
-    switch (mode&LINUX_S_IFMT) {
-    case LINUX_S_IFREG: return RELIEFOS_FS_TYPE_FILE;
-    case LINUX_S_IFDIR: return RELIEFOS_FS_TYPE_DIR;
-    case LINUX_S_IFLNK: return RELIEFOS_FS_TYPE_SYMLINK;
-    case LINUX_S_IFBLK: case LINUX_S_IFCHR: return RELIEFOS_FS_TYPE_DEVICE;
-    case LINUX_S_IFIFO: return RELIEFOS_FS_TYPE_FIFO;
-    case LINUX_S_IFSOCK: return RELIEFOS_FS_TYPE_SOCKET;
+    switch (mode&S_IFMT) {
+    case S_IFREG: return RELIEFOS_FS_TYPE_FILE;
+    case S_IFDIR: return RELIEFOS_FS_TYPE_DIR;
+    case S_IFLNK: return RELIEFOS_FS_TYPE_SYMLINK;
+    case S_IFBLK: case S_IFCHR: return RELIEFOS_FS_TYPE_DEVICE;
+    case S_IFIFO: return RELIEFOS_FS_TYPE_FIFO;
+    case S_IFSOCK: return RELIEFOS_FS_TYPE_SOCKET;
     default: return 0;
     }
 }
@@ -155,7 +155,7 @@ static int fuse_entry(struct fuse_request *request,struct storage_node *out,void
     }
     uint32_t flags=STORAGE_NODE_FLAG_FUSE;
     if (type==RELIEFOS_FS_TYPE_DEVICE) flags|=STORAGE_NODE_FLAG_RDEV;
-    if ((entry->attr.mode&LINUX_S_IFMT)==LINUX_S_IFBLK) flags|=STORAGE_NODE_FLAG_DEV_BLOCK;
+    if ((entry->attr.mode&S_IFMT)==S_IFBLK) flags|=STORAGE_NODE_FLAG_DEV_BLOCK;
     *out=fuse_cache_node(connection,inode);
     out->type=type;
     out->flags=flags;
@@ -213,7 +213,7 @@ static bool fuse_same_node(void *context,const struct storage_node *left,const s
 
 /** @brief Fetch and validate live inode attributes. @param context Mounted endpoint.
  * @param path Borrowed inode path. @param out POSIX attributes. @return Zero or negative errno. */
-static int fuse_getattr(void *context,const struct vfs_path *path,struct linux_stat_abi *out)
+static int fuse_getattr(void *context,const struct path *path,struct kstat *out)
 {
     const struct storage_node *node=vfs_path_node(path);
     const struct fuse_getattr_in input={0};
@@ -231,12 +231,12 @@ static int fuse_getattr(void *context,const struct vfs_path *path,struct linux_s
         request->inode->size=attr->size;
         request->inode->size_known=true;
     }
-    *out=(struct linux_stat_abi){.st_dev=connection->device,.st_ino=attr->ino,.st_nlink=attr->nlink,
-        .st_mode=attr->mode,.st_uid=attr->uid,.st_gid=attr->gid,.st_rdev=attr->rdev,
-        .st_size=attr->size,.st_blocks=attr->blocks,.st_blksize=attr->blksize ? attr->blksize : 4096,
-        .atime_sec=(int64_t)attr->atime,.atime_nsec=attr->atimensec,
-        .mtime_sec=(int64_t)attr->mtime,.mtime_nsec=attr->mtimensec,
-        .ctime_sec=(int64_t)attr->ctime,.ctime_nsec=attr->ctimensec};
+    *out=(struct kstat){.dev=new_decode_dev(connection->device),.ino=attr->ino,.nlink=attr->nlink,
+        .mode=attr->mode,.uid.val=attr->uid,.gid.val=attr->gid,.rdev=new_decode_dev(attr->rdev),
+        .size=attr->size,.blocks=attr->blocks,.blksize=attr->blksize ? attr->blksize : 4096,
+        .atime.tv_sec=(int64_t)attr->atime,.atime.tv_nsec=attr->atimensec,
+        .mtime.tv_sec=(int64_t)attr->mtime,.mtime.tv_nsec=attr->mtimensec,
+        .ctime.tv_sec=(int64_t)attr->ctime,.ctime.tv_nsec=attr->ctimensec};
     return 0;
 }
 
@@ -256,7 +256,7 @@ static int fuse_setattr(struct fuse_connection *connection,const struct storage_
 /** @brief Enforce the endpoint's access policy before inode operations.
  * @param context Mounted endpoint. @param path Actual inode path. @param task Accessing task.
  * @param access POSIX mask. @return Zero, EACCES, or EOPNOTSUPP for generic DAC. */
-static int fuse_access(void *context,const struct vfs_path *path,const struct task *task,uint32_t access)
+static int fuse_access(void *context,const struct path *path,const struct task_struct *task,uint32_t access)
 {
     struct fuse_connection *connection=context;
     if (!fuse_allowed(connection,task)) return -EACCES;
@@ -271,19 +271,19 @@ static int fuse_access(void *context,const struct vfs_path *path,const struct ta
 /** @brief Report or update inode permissions after VFS authorization.
  * @param context Mounted endpoint. @param path Held vnode path. @param value Permissions.
  * @param write True to update; false to read. @return Zero or negative errno. */
-static int fuse_permissions(void *context,const struct vfs_path *path,struct reliefos_permissions *value,bool write)
+static int fuse_permissions(void *context,const struct path *path,struct reliefos_permissions *value,bool write)
 {
-    struct linux_stat_abi stat;
+    struct kstat stat;
     int rc=fuse_getattr(context,path,&stat);
     if (rc) return rc;
     if (!write) {
-        *value=(struct reliefos_permissions){.mode=stat.st_mode&07777,.uid=stat.st_uid,.gid=stat.st_gid};
+        *value=(struct reliefos_permissions){.mode=stat.mode&07777,.uid=stat.uid.val,.gid=stat.gid.val};
         return 0;
     }
     struct fuse_setattr_in input={0};
-    if ((stat.st_mode&07777)!=(value->mode&07777)) { input.valid|=FATTR_MODE; input.mode=value->mode&07777; }
-    if (stat.st_uid!=value->uid) { input.valid|=FATTR_UID; input.uid=value->uid; }
-    if (stat.st_gid!=value->gid) { input.valid|=FATTR_GID; input.gid=value->gid; }
+    if ((stat.mode&07777)!=(value->mode&07777)) { input.valid|=FATTR_MODE; input.mode=value->mode&07777; }
+    if (stat.uid.val!=value->uid) { input.valid|=FATTR_UID; input.uid=value->uid; }
+    if (stat.gid.val!=value->gid) { input.valid|=FATTR_GID; input.gid=value->gid; }
     return fuse_setattr(context,vfs_path_node(path),&input);
 }
 
@@ -307,7 +307,7 @@ static int fuse_readlink(void *context,const struct storage_node *node,char *buf
 
 /** @brief Return filesystem capacity and identity. @param context Mounted endpoint.
  * @param node Held vnode. @param out Linux statfs output. @return Zero or negative errno. */
-static int fuse_statfs(void *context,const struct storage_node *node,struct linux_statfs_abi *out)
+static int fuse_statfs(void *context,const struct storage_node *node,struct kstatfs *out)
 {
     const struct fuse_connection *connection=context;
     struct fuse_request *request;
@@ -315,9 +315,9 @@ static int fuse_statfs(void *context,const struct storage_node *node,struct linu
     if (rc) return rc;
     if (request->reply_size!=sizeof(struct fuse_statfs_out)) return -EIO;
     const struct fuse_kstatfs *stat=&((const struct fuse_statfs_out *)fuse_reply(request))->st;
-    *out=(struct linux_statfs_abi){.f_type=FUSE_STATFS_MAGIC,.f_bsize=stat->bsize,.f_blocks=stat->blocks,
+    *out=(struct kstatfs){.f_type=FUSE_STATFS_MAGIC,.f_bsize=stat->bsize,.f_blocks=stat->blocks,
         .f_bfree=stat->bfree,.f_bavail=stat->bavail,.f_files=stat->files,.f_ffree=stat->ffree,
-        .f_fsid={(int32_t)connection->device,(int32_t)(connection->device>>32)},
+        .f_fsid.val = {(int32_t)connection->device,(int32_t)(connection->device>>32)},
         .f_namelen=stat->namelen,.f_frsize=stat->frsize ? stat->frsize : stat->bsize};
     return 0;
 }
@@ -389,11 +389,11 @@ static int fuse_create(void *context,const struct storage_node *parent,const cha
     uint32_t name_size=__builtin_strlen(name)+1;
     uint32_t bits=type|(mode->mode&07777&~umask);
     int rc;
-    if (type==LINUX_S_IFDIR) {
+    if (type==S_IFDIR) {
         const struct fuse_mkdir_in input={.mode=bits,.umask=umask};
         rc=fuse_call(context,FUSE_MKDIR,parent->entry_id,&input,sizeof(input),name,name_size,
                      sizeof(struct fuse_entry_out),fuse_dispose_entry,&request);
-    } else if (type==LINUX_S_IFLNK) {
+    } else if (type==S_IFLNK) {
         rc=fuse_call(context,FUSE_SYMLINK,parent->entry_id,name,name_size,target,__builtin_strlen(target)+1,
                      sizeof(struct fuse_entry_out),fuse_dispose_entry,&request);
     } else {
@@ -424,7 +424,7 @@ static int fuse_create_device(void *context,const struct storage_node *parent,co
 
 /** @brief Remove a retained name. @param context Mounted endpoint. @param path Held child.
  * @param directory True for rmdir. @return Zero or negative errno. */
-static int fuse_remove(void *context,const struct vfs_path *path,bool directory)
+static int fuse_remove(void *context,const struct path *path,bool directory)
 {
     const char *name=vfs_path_name(path);
     struct fuse_request *request;
@@ -437,8 +437,8 @@ static int fuse_remove(void *context,const struct vfs_path *path,bool directory)
  * @param parent New directory. @param name Destination basename.
  * @param flags Zero for ordinary rename, RENAME_NOREPLACE or RENAME_EXCHANGE.
  * @param committed Receives true after successful daemon reply. @return Zero or negative errno. */
-static int fuse_move(struct fuse_connection *connection,const struct vfs_path *source,
-                      const struct vfs_path *parent,const char *name,uint32_t flags,bool *committed)
+static int fuse_move(struct fuse_connection *connection,const struct path *source,
+                      const struct path *parent,const char *name,uint32_t flags,bool *committed)
 {
     if (flags && connection->initialized && (connection->minor<23 || connection->no_rename2)) return -EINVAL;
     const struct fuse_rename2_in input={.newdir=vfs_path_node(parent)->entry_id,.flags=flags};
@@ -463,8 +463,8 @@ static int fuse_move(struct fuse_connection *connection,const struct vfs_path *s
  * @param context Mounted endpoint. @param source Held child. @param parent New directory.
  * @param name Destination basename. @param target Optional held replacement.
  * @param committed Receives true on commit. @return Zero or negative errno. */
-static int fuse_rename(void *context,const struct vfs_path *source,const struct vfs_path *parent,
-                       const char *name,const struct vfs_path *target,bool *committed)
+static int fuse_rename(void *context,const struct path *source,const struct path *parent,
+                       const char *name,const struct path *target,bool *committed)
 {
     (void)target;
     return fuse_move(context,source,parent,name,0,committed);
@@ -474,8 +474,8 @@ static int fuse_rename(void *context,const struct vfs_path *source,const struct 
  * @param context Mounted endpoint. @param source Held child. @param parent New directory.
  * @param name Destination basename. @param committed Receives true on commit.
  * @return Zero or negative errno, including EINVAL for daemons lacking RENAME2. */
-static int fuse_rename_noreplace(void *context,const struct vfs_path *source,
-                                 const struct vfs_path *parent,const char *name,bool *committed)
+static int fuse_rename_noreplace(void *context,const struct path *source,
+                                 const struct path *parent,const char *name,bool *committed)
 { return fuse_move(context,source,parent,name,RENAME_NOREPLACE,committed); }
 
 /** @brief Request a daemon-side atomic exchange of two existing names.
@@ -484,8 +484,8 @@ static int fuse_rename_noreplace(void *context,const struct vfs_path *source,
  * @param committed Receives true on commit.
  * @return Zero or negative errno, including EINVAL for daemons lacking RENAME2.
  */
-static int fuse_rename_exchange(void *context,const struct vfs_path *source,
-                                const struct vfs_path *parent,const char *name,bool *committed)
+static int fuse_rename_exchange(void *context,const struct path *source,
+                                const struct path *parent,const char *name,bool *committed)
 { return fuse_move(context,source,parent,name,RENAME_EXCHANGE,committed); }
 
 /** @brief Make a hard link. @param context Mounted endpoint. @param source Held source inode.

@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "../../drivers/usb/xhci/internal.h"
+#include <reliefnt/console.h>
 
 enum action { BME_WRITE,BME_READ,DCBAAP,CRCR,CONFIG,IMAN,ERSTSZ,ERDP,ERSTBA,RUN };
 static enum action actions[32];static unsigned count;static bool mastering,deny_master,fail_erst;
@@ -12,7 +13,25 @@ static bool running,force_timeout,clear_on_fatal;
 static unsigned halt_requests,master_disables;
 static int halt_result;
 static struct xhci_controller *current;
+static uint32_t pssen,ss_mask;
+static unsigned ss_writes;
 static void record(enum action a){assert(count<32);actions[count++]=a;}
+uint32_t pci_config_read32(uint8_t bus,uint8_t slot,uint8_t function,uint8_t offset)
+{
+    assert(bus==0 && slot==4 && function==0 && current->owned && running && mastering);
+    switch(offset) {
+    case 0xd8: return pssen;
+    case 0xdc: return ss_mask;
+    default: assert(0);return 0;
+    }
+}
+void pci_config_write32(uint8_t bus,uint8_t slot,uint8_t function,uint8_t offset,uint32_t value)
+{
+    assert(bus==0 && slot==4 && function==0 && offset==0xd8);
+    assert(running && mastering && !hardware_status);
+    pssen=value;++ss_writes;
+}
+void console_log(enum console_log_level level,const char *format,...){(void)level;(void)format;}
 void pci_config_write16(uint8_t bus,uint8_t slot,uint8_t function,uint8_t offset,uint16_t value)
 {
     assert(bus==0 && slot==4 && function==0 && offset==4 && (value&6u)==6u);
@@ -62,6 +81,27 @@ static struct xhci_controller controller(void)
         .dcbaa={.physical=0x3bf000},.commands={.physical=0x3c0000},
         .events={.physical=0x3c1000},.erst={.physical=0x3c2000},.stop={.stopped=true,.failed=true}};
 }
+
+/* Bootstrap the PHYs hidden by the firmware without touching the USB2 mux
+ * or bits outside the BIOS's (four-port) SuperSpeed permission mask. */
+static void panther_point_superspeed(void)
+{
+    for(unsigned trial=0;trial<7;++trial) {
+        struct xhci_controller c=controller();current=&c;
+        count=ss_writes=0;mastering=running=false;hardware_status=1;
+        c.pci.vendor_id=trial==3 ? 0x1234 : 0x8086;
+        c.pci.device_id=trial==4 ? 0x1e20 : 0x1e31;
+        ss_mask=trial==5 ? UINT32_MAX : 0x80000009u;
+        pssen=trial==2 ? 0x0bu : trial==6 ? UINT32_MAX : 0x40000002u;
+        uint32_t initial=pssen;
+        force_timeout=trial==0;
+        int rc=xhci_start_rings(&c,2);
+        assert(rc==(trial==0 ? -ETIMEDOUT : 0));
+        assert(pssen==(trial==1 ? 0x4000000bu : initial));
+        assert(ss_writes==(trial==1 ? 1u : 0u));
+    }
+    force_timeout=false;
+}
 int main(void)
 {
     struct xhci_controller c=controller();current=&c;
@@ -106,5 +146,6 @@ int main(void)
     inject_before_run=inject_during_wait=0;
     c=controller();count=0;c.owned=false;
     assert(xhci_start_rings(&c,2)==-EINVAL && !count && c.stop.stopped);
+    panther_point_superspeed();
     puts("USB xHCI owned DMA starts with BME and dequeue before ERSTBA");
 }

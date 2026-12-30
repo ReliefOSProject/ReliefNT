@@ -1,6 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
 menu "USB host drivers"
-source "drivers/usb/ehci/Kconfig"
-source "drivers/usb/uhci/Kconfig"
-source "drivers/usb/xhci/Kconfig"
+source "drivers/usb/host/Kconfig"
 endmenu

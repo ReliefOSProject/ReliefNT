@@ -1,5 +1,6 @@
 #include "internal.h"
-#include <reliefnt/serial.h>
+#include <linux/console.h>
+#include <asm/serial.h>
 
 static void vga_console_ansi_feed(char character);
 
@@ -132,7 +133,7 @@ void console_present(void)
 
 void console_init(void)
 {
-    serial_init();
+    setup_earlycon(EARLYCON_DEFAULT);
 }
 
 void console_serial_write_len(const char *text, size_t length)
@@ -143,7 +144,7 @@ void console_serial_write_len(const char *text, size_t length)
     while (length) {
         size_t chunk = length < sizeof(data) ? length : sizeof(data);
         __builtin_memcpy(data, text, chunk);
-        serial_tx_record(data, chunk, false);
+        call_console_drivers(data, chunk, false);
         length -= chunk;
         text += chunk;
     }

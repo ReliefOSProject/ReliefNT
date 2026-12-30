@@ -11,13 +11,13 @@
  * ownership; synchronous storage scope and every intermediate pin are balanced.
  * No graph/module lock spans callbacks; no credential check is implied.
  */
-int vfs_kernel_lookup(struct vfs_namespace *ns,const char *name,unsigned flags,struct vfs_lookup_result *out)
+int vfs_kernel_lookup(struct mnt_namespace *ns,const char *name,unsigned flags,struct vfs_lookup_result *out)
 {
     if(!out)return -EINVAL;*out=(struct vfs_lookup_result){0};
     if(!ns)return -ENODEV;
     if(!name || name[0]!='/' || flags&~(VFS_LOOKUP_FOLLOW|VFS_LOOKUP_PARENT|VFS_LOOKUP_MISSING))return -EINVAL;
     struct vfs_kernel_io_scope scope=vfs_kernel_io_begin();
-    struct vfs_path root={0};const struct vfs_lookup_policy policy={.flags=flags};
+    struct path root={0};const struct vfs_lookup_policy policy={.flags=flags};
     int rc=vfs_namespace_root(ns,&root);
     if(!rc)rc=vfs_path_resolve(ns,&root,&root,name,&policy,out);
     vfs_path_put(&root);vfs_kernel_io_end(scope);return rc;
@@ -30,13 +30,13 @@ int vfs_kernel_lookup(struct vfs_namespace *ns,const char *name,unsigned flags,s
  * ownership required; scope and path ownership balance every failure. No
  * graph/module lock spans lookup or inode-relative creation callbacks.
  */
-int vfs_kernel_mkdir(struct vfs_namespace *ns,const char *name,uint32_t mode)
+int vfs_kernel_mkdir(struct mnt_namespace *ns,const char *name,uint32_t mode)
 {
     if(mode&~07777u)return -EINVAL;
     struct vfs_kernel_io_scope scope=vfs_kernel_io_begin();struct vfs_lookup_result found={0};
     int rc=vfs_kernel_lookup(ns,name,VFS_LOOKUP_MISSING,&found);
     struct reliefos_permissions value={mode,0,0};
-    if(!rc)rc=found.missing ? vfs_path_create_node(&found.path,found.last,LINUX_S_IFDIR,&value,NULL,NULL) : -EEXIST;
+    if(!rc)rc=found.missing ? vfs_path_create_node(&found.path,found.last,S_IFDIR,&value,NULL,NULL) : -EEXIST;
     vfs_path_put(&found.path);vfs_kernel_io_end(scope);return rc;
 }
 
@@ -53,7 +53,7 @@ static int kernel_replace_file(struct vfs_lookup_result *found,const void *buffe
     int rc=0;
     if(found->missing) {
         if(found->trailing)return -EISDIR;
-        struct reliefos_permissions value={0644,0,0};struct vfs_path created={0};
+        struct reliefos_permissions value={0644,0,0};struct path created={0};
         rc=vfs_path_new_file(&found->path,found->last,&value,&created);
         if(!rc){vfs_path_put(&found->path);found->path=created;found->missing=false;}
     }
@@ -84,7 +84,7 @@ static int kernel_replace_file(struct vfs_lookup_result *found,const void *buffe
  * restores outer storage state, releases all paths/leases and holds no graph
  * or module lock across callbacks. Post-truncate failures may leave a prefix.
  */
-int vfs_kernel_write_file(struct vfs_namespace *ns,const char *name,const void *buffer,uint32_t length)
+int vfs_kernel_write_file(struct mnt_namespace *ns,const char *name,const void *buffer,uint32_t length)
 {
     if(!buffer && length)return -EINVAL;
     struct vfs_kernel_io_scope scope=vfs_kernel_io_begin();struct vfs_lookup_result found={0};
@@ -99,7 +99,7 @@ int vfs_kernel_write_file(struct vfs_namespace *ns,const char *name,const void *
  * Caller authorizes parent policy under execution ownership; restores outer
  * storage state and releases all pins without graph/module callback locks.
  */
-int vfs_kernel_unlink(struct vfs_namespace *ns,const char *name)
+int vfs_kernel_unlink(struct mnt_namespace *ns,const char *name)
 {
     struct vfs_kernel_io_scope scope=vfs_kernel_io_begin();struct vfs_lookup_result found={0};
     int rc=vfs_kernel_lookup(ns,name,0,&found);

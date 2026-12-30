@@ -4,12 +4,12 @@
 
 #include <reliefnt/types.h>
 #include <reliefos/net_abi.h>
-#include <reliefnt/e1000.h>
+#include <reliefnt/net_device.h>
 #include <reliefnt/proc_stats.h>
 
-struct net_namespace;
+struct net;
 struct net_nexthop;
-struct net_wlan_station;
+struct wireless_dev;
 
 /* IPv4 values in this interface are in host byte order. Calls run under the
  * network execution owner; pointers returned by get are borrowed until the
@@ -34,24 +34,19 @@ struct net_interface {
     uint32_t broadcast;
     uint32_t default_metric;
     struct net_ipv4_address_state ipv4_address;
-    struct e1000_info device; /* Immutable identity retained through registry removal. */
-    struct net_wlan_station *wlan; /* Owned station, or NULL for other links. */
+    struct ctl_table_header *ipv6_sysctl;
+    struct netdev_identity device; /* Immutable identity retained through registry removal. */
+    struct wireless_dev *wlan; /* Borrowed from the registered network device. */
     bool up;
     struct net_interface *peer; /* Set for both endpoints of a live veth pair. */
-    struct net_namespace *net_ns; /* Borrowed scope of a virtual endpoint. */
+    struct net *net_ns; /* Borrowed scope of a virtual endpoint. */
     uint32_t mtu, pending_packets;
     uint8_t mac[6];
     struct net_proc_counters counters;
 };
 
-/** @brief Check whether the interface has a published PCI sysfs parent. */
-static inline bool net_interface_has_pci_parent(const struct net_interface *iface)
-{
-    return iface->device.present && iface->device.bus_type == RELIEFNT_NETDEV_BUS_PCI;
-}
-
 struct net_veth_config {
-    struct net_namespace *net_ns;
+    struct net *net_ns;
     const char *name;
     uint32_t index, mtu;
     const uint8_t *mac;
@@ -70,18 +65,18 @@ int net_veth_create(const struct net_veth_config *first, const struct net_veth_c
 /** @brief Remove the pair and all its queued packets and protocol state. */
 int net_veth_delete(struct net_interface *iface);
 /** @brief Move a virtual endpoint, clearing its old addresses and routes. */
-int net_veth_move(struct net_interface *iface, struct net_namespace *target, const char *name);
+int net_veth_move(struct net_interface *iface, struct net *target, const char *name);
 /** @brief Dequeue an owned frame. The receiver stays borrowed through this turn. */
 struct net_veth_frame *net_veth_receive(void);
 bool net_veth_pending(void);
 
 /** @brief Query Ethernet link properties under network execution ownership. */
-const uint8_t *net_interface_mac(struct net_namespace *ns, uint32_t index);
-bool net_interface_carrier(struct net_namespace *ns, uint32_t index);
+const uint8_t *net_interface_mac(struct net *ns, uint32_t index);
+bool net_interface_carrier(struct net *ns, uint32_t index);
 uint32_t net_interface_mtu(const struct net_interface *iface);
 int net_interface_set_mtu(struct net_interface *iface, uint32_t mtu);
 int net_interface_set_mac(struct net_interface *iface, const uint8_t mac[6]);
-void net_interface_counters(struct net_namespace *ns, uint32_t index, struct net_proc_counters *out);
+void net_interface_counters(struct net *ns, uint32_t index, struct net_proc_counters *out);
 /**
  * @brief Submit an Ethernet frame under network execution ownership.
  *
@@ -96,7 +91,7 @@ void net_interface_counters(struct net_namespace *ns, uint32_t index, struct net
  * @return Zero on acceptance or an accounted veth drop, or a negative Linux
  * error for unavailable links, denied frames, invalid lengths or queue errors.
  */
-int net_interface_transmit(struct net_namespace *ns, uint32_t index, const void *frame, uint32_t length);
+int net_interface_transmit(struct net *ns, uint32_t index, const void *frame, uint32_t length);
 
 struct net_ipv4_route {
     uint32_t destination, mask, gateway, ifindex, metric, flags;
@@ -126,8 +121,8 @@ struct net_ipv4_neighbor {
  * @param out Optional output array of copied entries.
  * @param capacity Entry capacity. @return Total live count, including uncopied entries.
  */
-void net_arp_forget_interface(struct net_namespace *ns, uint32_t index);
-uint32_t net_ipv4_neighbors(struct net_namespace *ns, struct net_ipv4_neighbor *out,
+void net_arp_forget_interface(struct net *ns, uint32_t index);
+uint32_t net_ipv4_neighbors(struct net *ns, struct net_ipv4_neighbor *out,
                             uint32_t capacity);
 
 /** @brief Register one hardware interface; zero or a negative Linux errno. */
@@ -139,25 +134,25 @@ void net_interface_remove(uint32_t index);
  * @param index Interface index.
  * @return State until hardware removal or final namespace release, or NULL.
  */
-struct net_interface *net_interface_get(struct net_namespace *ns, uint32_t index);
+struct net_interface *net_interface_get(struct net *ns, uint32_t index);
 /** @brief Enumerate one network's live interface indices, including loopback.
  * @param ns Borrowed network, NULL for the initial network.
  * @param after Exclusive lower index bound, zero to start.
  * @return Next index, or zero at the end. No state is allocated or retained.
  */
-uint32_t net_interface_next(struct net_namespace *ns, uint32_t after);
+uint32_t net_interface_next(struct net *ns, uint32_t after);
 /** @brief Resolve an exact interface name within one network.
  * @param ns Borrowed network, NULL for the initial network.
  * @param name NUL-terminated name, nullable.
  * @return Live index, or zero when absent or invalid.
  */
-uint32_t net_interface_index(struct net_namespace *ns, const char *name);
+uint32_t net_interface_index(struct net *ns, const char *name);
 /** @brief Write a live interface's name within one network.
  * @param ns Borrowed network, NULL for the initial network.
  * @param index Interface index. @param out Required name buffer.
  * @return True with a NUL-terminated name, false when absent or invalid.
  */
-bool net_interface_name(struct net_namespace *ns, uint32_t index, char out[NET_IF_NAME_LEN]);
+bool net_interface_name(struct net *ns, uint32_t index, char out[NET_IF_NAME_LEN]);
 /** @brief Rename an authorized interface within its owning network.
  * @param ns Borrowed scope, NULL for the initial network.
  * @param index Stable interface index. @param name Required bounded Linux name.
@@ -166,7 +161,7 @@ bool net_interface_name(struct net_namespace *ns, uint32_t index, char out[NET_I
  * are no-ops. Renames preserve administrative state, publish a scoped move with
  * DEVPATH_OLD, and notify route subscribers. Execution ownership is required.
  */
-int net_interface_rename(struct net_namespace *ns, uint32_t index, const char *name);
+int net_interface_rename(struct net *ns, uint32_t index, const char *name);
 /** @brief Format a live interface's canonical kernel device path.
  * @param ns Borrowed network, NULL for the initial network.
  * @param index Never-reused hardware index or namespace-local loopback.
@@ -174,7 +169,7 @@ int net_interface_rename(struct net_namespace *ns, uint32_t index, const char *n
  * @return Zero or -ENODEV. Execution ownership preserves the registration-time
  * PCI identity after the hardware registry unlinks and before interface removal.
  */
-int net_interface_device_path(struct net_namespace *ns,uint32_t index,
+int net_interface_device_path(struct net *ns,uint32_t index,
                                char out[NET_IF_DEVICE_PATH_LEN]);
 /** @brief Publish one network-scoped event for a live interface identity.
  * @param ns Borrowed network. @param index Interface still in its network table.
@@ -184,23 +179,23 @@ int net_interface_device_path(struct net_namespace *ns,uint32_t index,
  * even after the hardware registry has unlinked the device. Queue failure is
  * reported to subscribers through the netlink overrun state.
  */
-void net_interface_uevent(struct net_namespace *ns,uint32_t index,
+void net_interface_uevent(struct net *ns,uint32_t index,
                           const char *action,const char *uuid);
 /** @brief Test for a live interface within one network.
  * @param ns Borrowed network, NULL for the initial network.
  * @param index Interface index. @return True for a visible interface.
  */
-bool net_interface_exists(struct net_namespace *ns, uint32_t index);
+bool net_interface_exists(struct net *ns, uint32_t index);
 /** @brief Test administrative, carrier and wireless controlled-port readiness.
  * @param ns Borrowed network, NULL for the initial network.
  * @param index Interface index. @return True when up and ready for traffic.
  */
-bool net_interface_is_ready(struct net_namespace *ns, uint32_t index);
+bool net_interface_is_ready(struct net *ns, uint32_t index);
 /** @brief Test the administrative state within one network.
  * @param ns Borrowed network, NULL for the initial network.
  * @param index Interface index. @return True for a visible, up interface.
  */
-bool net_interface_is_up(struct net_namespace *ns, uint32_t index);
+bool net_interface_is_up(struct net *ns, uint32_t index);
 /** @brief Set administrative state after the caller authorizes the operation.
  * @param ns Borrowed network, NULL for the initial network.
  * @param index Interface index. @param up Requested administrative state.
@@ -209,20 +204,20 @@ bool net_interface_is_up(struct net_namespace *ns, uint32_t index);
  * IPv6 setup failure preserves administrative state and loopback tables.
  * The caller publishes notifications after dependent state changes.
  */
-int net_interface_set_up(struct net_namespace *ns, uint32_t index, bool up);
+int net_interface_set_up(struct net *ns, uint32_t index, bool up);
 /** @brief Resolve a local IPv4 address within one network.
  * @param ns Borrowed network, NULL for the initial network.
  * @param ip Host-order IPv4 address.
  * @return Assigned interface, or zero. Configured 127/8 loopback accepts the
  * entire 127/8 range. Administrative state is checked by the routing caller.
  */
-uint32_t net_interface_for_ipv4(struct net_namespace *ns, uint32_t ip);
+uint32_t net_interface_for_ipv4(struct net *ns, uint32_t ip);
 /** @brief Copy an interface's IPv4 configuration within one network.
  * @param ns Borrowed network, NULL for the initial network.
  * @param index Interface index. @param out Required configuration output.
  * @return Zero, -EINVAL or -ENODEV. Hardware flags are refreshed in the copy.
  */
-int net_interface_get_config(struct net_namespace *ns, uint32_t index, struct reliefos_net_config *out);
+int net_interface_get_config(struct net *ns, uint32_t index, struct reliefos_net_config *out);
 /** @brief Replace one interface's primary IPv4 address, mask, and broadcast.
  * @param ns Borrowed network, NULL for the initial network.
  * @param index Interface index, including loopback. @param address Host-order IP.
@@ -231,7 +226,7 @@ int net_interface_get_config(struct net_namespace *ns, uint32_t index, struct re
  * Clears DHCP state, clears the gateway on address removal, and publishes
  * changes to this network's subscribers. Caller supplies authorization.
  */
-int net_interface_configure_ipv4(struct net_namespace *ns, uint32_t index, uint32_t address,
+int net_interface_configure_ipv4(struct net *ns, uint32_t index, uint32_t address,
                                  uint32_t mask, uint32_t broadcast);
 /** @brief Atomically apply a validated primary address and its lifetime policy.
  * @param ns Borrowed network, NULL for the initial network.
@@ -241,7 +236,7 @@ int net_interface_configure_ipv4(struct net_namespace *ns, uint32_t index, uint3
  * @return Zero or negative errno. Invalid input preserves all state. Clears legacy
  * DHCP ownership and publishes the completed configuration under execution ownership.
  */
-int net_interface_set_ipv4(struct net_namespace *ns, uint32_t index, uint32_t address,
+int net_interface_set_ipv4(struct net *ns, uint32_t index, uint32_t address,
                            uint32_t mask, uint32_t broadcast,
                            const struct net_ipv4_address_state *policy);
 /** @brief Deprecate or expire primary IPv4 addresses in one borrowed network.
@@ -249,7 +244,7 @@ int net_interface_set_ipv4(struct net_namespace *ns, uint32_t index, uint32_t ad
  * Requires execution ownership. Expiration clears the address and default gateway
  * and publishes scoped notifications without allocating protocol state.
  */
-void net_interface_ipv4_poll(struct net_namespace *ns);
+void net_interface_ipv4_poll(struct net *ns);
 /** @brief Access the first live NIC's compatibility state, or stable fallback. */
 struct reliefos_net_config *net_interface_legacy_config(void);
 /** @brief Access the first live NIC's administrative flag, or stable fallback. */
@@ -262,7 +257,7 @@ bool *net_interface_legacy_up(void);
  * @param out Required selected path output, written only on success.
  * @return Zero or a negative Linux routing errno. No state is retained.
  */
-int net_ipv4_route_lookup(struct net_namespace *ns, uint32_t destination, uint32_t source, uint32_t scope,
+int net_ipv4_route_lookup(struct net *ns, uint32_t destination, uint32_t source, uint32_t scope,
                           struct net_ipv4_path *out);
 /** @brief Add, replace or remove an authorized IPv4 route within one network.
  * @param ns Borrowed network, NULL for the initial network.
@@ -272,27 +267,27 @@ int net_ipv4_route_lookup(struct net_namespace *ns, uint32_t destination, uint32
  * existing routes. The network owns explicit entries until deletion or release.
  * The caller publishes notifications after success.
  */
-int net_ipv4_route_update(struct net_namespace *ns, const struct net_ipv4_route *route, bool remove, bool replace);
+int net_ipv4_route_update(struct net *ns, const struct net_ipv4_route *route, bool remove, bool replace);
 /** @brief Copy connected, default and explicit routes within one network.
  * @param ns Borrowed network, NULL for the initial network.
  * @param out Optional snapshot array. @param capacity Maximum copied entries.
  * @return Total route count, including entries beyond capacity. Allocation-free.
  */
-uint32_t net_ipv4_routes(struct net_namespace *ns, struct net_ipv4_route *out, uint32_t capacity);
+uint32_t net_ipv4_routes(struct net *ns, struct net_ipv4_route *out, uint32_t capacity);
 
 /** @brief Remove every explicit IPv4 route for a detached interface.
  * @param ns Borrowed network, NULL for the initial network.
  * @param index Removed interface index. Execution ownership is required.
  * Frees owned entries before the corresponding interface state is released.
  */
-void net_ipv4_routes_remove_interface(struct net_namespace *ns, uint32_t index);
+void net_ipv4_routes_remove_interface(struct net *ns, uint32_t index);
 /** @brief Replace resolved nexthop data or delete dependent IPv4 routes.
  * @param ns Borrowed network. @param id Existing nexthop ID.
  * @param nexthop Copied replacement, or NULL to remove all dependent routes.
  * Requires execution ownership. The caller publishes notifications after updating
  * both protocol tables. The operation cannot fail or allocate.
  */
-void net_ipv4_nexthop_changed(struct net_namespace *ns, uint32_t id,
+void net_ipv4_nexthop_changed(struct net *ns, uint32_t id,
                               const struct net_nexthop *nexthop);
 
 /** @brief Set/query a bound device with Linux socket permissions and usercopy.
@@ -300,7 +295,7 @@ void net_ipv4_nexthop_changed(struct net_namespace *ns, uint32_t id,
  * @param set Update when true. @param option SO_BINDTODEVICE or SO_BINDTOIFINDEX.
  * @param address User name or native int. @param length Size or socklen pointer.
  * @param index Current/output bound index. @return Zero or negative errno. */
-int net_interface_device_option(struct net_namespace *ns, bool set, uint32_t option,
+int net_interface_device_option(struct net *ns, bool set, uint32_t option,
                                 uint64_t address, uint64_t length, uint32_t *index);
 
 #endif

@@ -53,7 +53,7 @@
 #define SB_RESERVED_GDT 0xCE
 #define SB_LOG_GROUPS_PER_FLEX 0x174
 #define SB_BACKUP_BGS 0x24C
-#define EXT4_SUPER_MAGIC 0xef53u
+#include <uapi/linux/magic.h>
 #define EXT4_EXT_MAGIC 0xf30au
 #define EXT4_MIN_BLOCK_SIZE 1024u
 #define EXT4_MAX_BLOCK_SIZE 4096u

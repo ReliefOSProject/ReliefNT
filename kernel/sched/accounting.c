@@ -1,7 +1,8 @@
+#include <linux/spinlock.h>
 #include "internal.h"
-#include <reliefnt/apic.h>
+#include <asm/apic.h>
 #include <reliefnt/cgroup.h>
-#include <reliefnt/pid_namespace.h>
+#include <linux/pid_namespace.h>
 #include <reliefnt/proc_stats.h>
 
 static uint64_t cpu_accounting_add(uint64_t value, uint64_t delta);
@@ -21,7 +22,7 @@ static uint64_t cpu_accounting_add(uint64_t value, uint64_t delta)
  * @param task Live thread used to access the queue under scheduler_lock.
  * @param signal_number SIGXCPU or SIGKILL.
  */
-static void cpu_accounting_signal_process(struct task *task, int signal_number)
+static void cpu_accounting_signal_process(struct task_struct *task, int signal_number)
 {
     uint64_t bit = 1ULL << (signal_number - 1);
     if (__atomic_load_n(sched_task_process_pending(task), __ATOMIC_RELAXED) & bit) return;
@@ -37,11 +38,22 @@ static void cpu_accounting_signal_process(struct task *task, int signal_number)
  * Caller holds scheduler_lock. Thread tasks share one resource state, so CPU
  * usage across all CPUs and threads contributes to the same limit.
  */
-static void cpu_accounting_rlimit(struct task *task, uint64_t delta)
+static void cpu_accounting_rlimit(struct task_struct *task, uint64_t delta)
 {
     if (task->kind != TASK_KIND_USER || !delta) return;
     struct task_rlimit_state *limits = sched_task_limits(task);
     limits->cpu_ticks = cpu_accounting_add(limits->cpu_ticks, delta);
+    if (rt_task(task) && task->state != TASK_EXITED) {
+        task->rt.timeout = cpu_accounting_add(task->rt.timeout, delta);
+        u64 usec = task->rt.timeout * (1000000ULL / HZ);
+        if (usec > limits->rttime.rlim_max) {
+            cpu_accounting_signal_process(task, LINUX_SIGKILL);
+        } else if (usec > limits->rttime.rlim_cur) {
+            cpu_accounting_signal_process(task, LINUX_SIGXCPU);
+            u64 raised = cpu_accounting_add(limits->rttime.rlim_cur, 1000000);
+            limits->rttime.rlim_cur = raised > limits->rttime.rlim_max ? limits->rttime.rlim_max : raised;
+        }
+    }
     /* Exiting threads can still own a CPU until the final handoff. */
     if (task->state == TASK_EXITED) return;
     uint64_t seconds = limits->cpu_ticks / RELIEFNT_TICK_HZ;
@@ -74,7 +86,7 @@ static void cpu_accounting_settle_at(uint32_t cpu, uint64_t now)
     uint64_t start = cpu_accounting[cpu].last_usec;
     cpu_accounting[cpu].last_tick = scheduler_ticks;
     cpu_accounting[cpu].last_usec = now;
-    struct task *owner = current_task[cpu];
+    struct task_struct *owner = current_task[cpu];
     /* BLOCKED/READY/EXITED can still own the live CPU until its syscall or
      * interrupt handoff retires the reservation. Bill that interval to the
      * owner, not idle time, and settle it before publishing another owner. */
@@ -119,12 +131,12 @@ void sched_cpu_accounting_sync_locked(void)
 bool cpu_accounting_user_return_locked(uint32_t cpu, uint64_t now)
 {
     if (cgroup2_cpu_budget) {
-        struct task *task = current_task[cpu];
+        struct task_struct *task = current_task[cpu];
         uint64_t budget = cgroup2_cpu_budget(task, now, NULL, 0, NULL);
         if (budget != UINT64_MAX) {
             uint32_t cpus = smp_cpu_count();
             if (cpus > SMP_MAX_CPUS) cpus = SMP_MAX_CPUS;
-            struct task *running[SMP_MAX_CPUS];
+            struct task_struct *running[SMP_MAX_CPUS];
             for (uint32_t i = 0; i < cpus; ++i) {
                 cpu_accounting_settle_at(i, now);
                 running[i] = smp_cpu_online(i) && (!cpu_accounting[i].dispatching || i == cpu) ?
@@ -156,9 +168,9 @@ uint64_t sched_tick_count(void)
 void sched_load_averages(uint64_t loads[3])
 {
     uint64_t flags;
-    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    raw_spin_lock_irqsave(&scheduler_lock, flags);
     for (unsigned i = 0; i < 3; ++i) loads[i] = scheduler_loads[i];
-    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
 }
 
 /**
@@ -167,7 +179,7 @@ void sched_load_averages(uint64_t loads[3])
 void sched_cpu_ticks(uint64_t *busy_ticks, uint64_t *idle_ticks)
 {
     uint64_t flags;
-    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    raw_spin_lock_irqsave(&scheduler_lock, flags);
     sched_cpu_accounting_sync_locked();
     uint64_t busy = 0, idle = 0;
     for (uint32_t cpu = 0; cpu < SMP_MAX_CPUS; ++cpu) {
@@ -180,7 +192,7 @@ void sched_cpu_ticks(uint64_t *busy_ticks, uint64_t *idle_ticks)
     if (idle_ticks) {
         *idle_ticks = idle;
     }
-    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
 }
 
 void sched_cpu_ticks_per_cpu(uint64_t *busy_ticks, uint64_t *idle_ticks,
@@ -188,7 +200,7 @@ void sched_cpu_ticks_per_cpu(uint64_t *busy_ticks, uint64_t *idle_ticks,
 {
     uint64_t flags;
     uint32_t count = capacity < SMP_MAX_CPUS ? capacity : SMP_MAX_CPUS;
-    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    raw_spin_lock_irqsave(&scheduler_lock, flags);
     sched_cpu_accounting_sync_locked();
     for (uint32_t i = 0; i < count; ++i) {
         if (busy_ticks) {
@@ -198,7 +210,7 @@ void sched_cpu_ticks_per_cpu(uint64_t *busy_ticks, uint64_t *idle_ticks,
             idle_ticks[i] = cpu_accounting[i].idle_ticks;
         }
     }
-    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
 }
 
 void sched_cpu_runtime_snapshot(uint64_t *busy_ticks, uint64_t *idle_ticks,
@@ -207,7 +219,7 @@ void sched_cpu_runtime_snapshot(uint64_t *busy_ticks, uint64_t *idle_ticks,
 {
     uint64_t flags;
     uint32_t count = capacity < SMP_MAX_CPUS ? capacity : SMP_MAX_CPUS;
-    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    raw_spin_lock_irqsave(&scheduler_lock, flags);
     sched_cpu_accounting_sync_locked();
     for (uint32_t cpu = 0; cpu < count; ++cpu) {
         if (busy_ticks) {
@@ -229,13 +241,13 @@ void sched_cpu_runtime_snapshot(uint64_t *busy_ticks, uint64_t *idle_ticks,
             ready_counts[cpu] = ready;
         }
     }
-    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
 }
 
-uint64_t sched_task_cpu_ticks(const struct task *task, bool process)
+uint64_t sched_task_cpu_ticks(const struct task_struct *task, bool process)
 {
     uint64_t flags, result = 0;
-    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    raw_spin_lock_irqsave(&scheduler_lock, flags);
     sched_cpu_accounting_sync_locked();
     if (task && !process) result = task->cpu_ticks;
     else if (task) {
@@ -244,7 +256,7 @@ uint64_t sched_task_cpu_ticks(const struct task *task, bool process)
             if (sched_task_tgid(tasks[i]) == group)
                 result = cpu_accounting_add(result, tasks[i]->cpu_ticks);
     }
-    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
     return result;
 }
 
@@ -258,7 +270,7 @@ void sched_task_counts(uint32_t *out_task_count, uint32_t *running_tasks,
     uint32_t ready = 0;
     uint32_t sleeping = 0;
     uint64_t flags;
-    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    raw_spin_lock_irqsave(&scheduler_lock, flags);
     for (uint32_t i = 0; i < task_count; ++i) {
         if (tasks[i]->state == TASK_RUNNING) {
             ++running;
@@ -280,7 +292,7 @@ void sched_task_counts(uint32_t *out_task_count, uint32_t *running_tasks,
     if (sleeping_tasks) {
         *sleeping_tasks = sleeping;
     }
-    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
 }
 
 /**
@@ -308,14 +320,14 @@ uint32_t sched_snapshot(struct task_snapshot_info *out, uint32_t capacity, uint6
 {
     uint64_t flags;
     uint32_t result;
-    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    raw_spin_lock_irqsave(&scheduler_lock, flags);
     sched_cpu_accounting_sync_locked();
     if (tick) {
         *tick = scheduler_ticks;
     }
     if (!out || capacity == 0) {
         result = task_count;
-        kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+        raw_spin_unlock_irqrestore(&scheduler_lock, flags);
         return result;
     }
     uint32_t n = task_count < capacity ? task_count : capacity;
@@ -331,7 +343,7 @@ uint32_t sched_snapshot(struct task_snapshot_info *out, uint32_t capacity, uint6
         dst->session_id = tasks[i]->session_id;
         dst->memory_kib = address_space_user_memory_kib(sched_task_as(tasks[i]));
         dst->cpu_ticks = tasks[i]->cpu_ticks;
-        dst->priority = tasks[i]->priority;
+        dst->priority = task_nice(tasks[i]);
         dst->pending_signals = tasks[i]->pending_signals;
         dst->wake_tick = tasks[i]->wake_tick;
         dst->entry = tasks[i]->entry;
@@ -341,7 +353,7 @@ uint32_t sched_snapshot(struct task_snapshot_info *out, uint32_t capacity, uint6
         snapshot_name(dst->username, sizeof(dst->username), tasks[i]->username);
     }
     result = n;
-    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
     return result;
 }
 
@@ -352,11 +364,11 @@ uint32_t sched_snapshot(struct task_snapshot_info *out, uint32_t capacity, uint6
 void sched_proc_snapshot(struct sched_proc_stats *out)
 {
     uint64_t flags;
-    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    raw_spin_lock_irqsave(&scheduler_lock, flags);
     *out = (struct sched_proc_stats){
         .created = proc_created, .switches = proc_switches, .last_pid = proc_last_pid};
     for (uint32_t i = 0; i < task_count; ++i) {
-        struct task *t = tasks[i];
+        struct task_struct *t = tasks[i];
         if (!t || !t->pid)
             continue;
         ++out->tasks;
@@ -364,7 +376,7 @@ void sched_proc_snapshot(struct sched_proc_stats *out)
             ++out->running;
         /* All current waits are interruptible, so none is Linux D state. */
     }
-    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
 }
 
 /** @brief Settle the local CPU before changing syscall privilege attribution.
@@ -374,34 +386,34 @@ void sched_proc_snapshot(struct sched_proc_stats *out)
 void sched_account_mode(bool kernel)
 {
     uint64_t flags;
-    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    raw_spin_lock_irqsave(&scheduler_lock, flags);
     uint32_t cpu = scheduler_cpu_index();
     cpu_accounting_settle(cpu);
     cpu_accounting[cpu].kernel_mode = kernel;
-    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
 }
 
 /** @copydoc sched_account_schedule */
 void sched_account_schedule(void)
 {
     uint64_t flags;
-    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    raw_spin_lock_irqsave(&scheduler_lock, flags);
     uint32_t cpu = scheduler_cpu_index();
     cpu_accounting_settle(cpu);
     cpu_accounting[cpu].kernel_mode = true;
     cpu_accounting[cpu].dispatching = true;
-    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
 }
 
 /** @copydoc sched_account_user_return */
 bool sched_account_user_return(void)
 {
     uint64_t flags;
-    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    raw_spin_lock_irqsave(&scheduler_lock, flags);
     uint32_t cpu = scheduler_cpu_index();
     uint64_t now = cpu_accounting_settle(cpu);
     bool allowed = cpu_accounting_user_return_locked(cpu, now);
-    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
     return allowed;
 }
 /** @brief Snapshot actual user/system/idle scheduler ticks per CPU.
@@ -411,14 +423,14 @@ bool sched_account_user_return(void)
 void sched_cpu_times(uint64_t *user, uint64_t *system, uint64_t *idle, uint32_t capacity)
 {
     uint64_t flags;
-    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    raw_spin_lock_irqsave(&scheduler_lock, flags);
     sched_cpu_accounting_sync_locked();
     for (uint32_t i = 0; i < capacity && i < SMP_MAX_CPUS; ++i) {
         user[i] = cpu_accounting[i].user_ticks;
         system[i] = cpu_accounting[i].system_ticks;
         idle[i] = cpu_accounting[i].idle_ticks;
     }
-    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
 }
 /** @brief Preserve a retired nonleader's CPU time before its slot is recycled.
  * @param task Fully retired task whose counters will be cleared, borrowed.
@@ -426,10 +438,10 @@ void sched_cpu_times(uint64_t *user, uint64_t *system, uint64_t *idle, uint32_t 
  * Transfers and clears CPU counters only while the original leader is still
  * published; no allocation, I/O, locking or ownership transfer occurs.
  */
-void cpu_accounting_retire_thread(struct task *task)
+void cpu_accounting_retire_thread(struct task_struct *task)
 {
     if (!task || !task->pid || task->pid == sched_task_tgid(task)) return;
-    struct task *leader = sched_find(sched_task_tgid(task));
+    struct task_struct *leader = sched_find(sched_task_tgid(task));
     if (!leader) return;
     leader->retired_user_ticks =
         cpu_accounting_add(leader->retired_user_ticks, task->cpu_user_ticks);
@@ -446,12 +458,12 @@ void cpu_accounting_retire_thread(struct task *task)
  * Caller holds scheduler_lock. Settles per-CPU accounting without allocation,
  * additional locking or retaining task references.
  */
-void cpu_accounting_task_times_cached_locked(const struct task *task, bool process,
+void cpu_accounting_task_times_cached_locked(const struct task_struct *task, bool process,
                                              uint64_t *user, uint64_t *system)
 {
     *user = *system = 0;
     for (uint32_t i = 0; task && task->pid && i < task_count; ++i) {
-        const struct task *t = tasks[i];
+        const struct task_struct *t = tasks[i];
         if (t->pid && ((!process && t == task) ||
             (process && sched_task_tgid(t) == sched_task_tgid(task)))) {
             *user = cpu_accounting_add(*user, t->cpu_user_ticks);
@@ -465,7 +477,7 @@ void cpu_accounting_task_times_cached_locked(const struct task *task, bool proce
 }
 
 /** @copydoc cpu_accounting_task_times_locked */
-void cpu_accounting_task_times_locked(const struct task *task, bool process,
+void cpu_accounting_task_times_locked(const struct task_struct *task, bool process,
                                       uint64_t *user, uint64_t *system)
 {
     sched_cpu_accounting_sync_locked();
@@ -480,12 +492,12 @@ void cpu_accounting_task_times_locked(const struct task *task, bool process,
  * Takes the IRQ-safe scheduler lock; callers must not already hold it.
  * No allocation, I/O or ownership transfer occurs.
  */
-void sched_task_cpu_times(const struct task *task, bool process, uint64_t *user, uint64_t *system)
+void sched_task_cpu_times(const struct task_struct *task, bool process, uint64_t *user, uint64_t *system)
 {
     uint64_t flags;
-    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    raw_spin_lock_irqsave(&scheduler_lock, flags);
     cpu_accounting_task_times_locked(task, process, user, system);
-    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
 }
 
 /** @brief Resolve a Linux CPU clock while the scheduler table is locked.
@@ -497,7 +509,7 @@ void sched_task_cpu_times(const struct task *task, bool process, uint64_t *user,
  * @return Borrowed published task, or NULL for an invalid clock/target.
  * No references escape scheduler_lock and no userspace memory is accessed.
  */
-struct task *cpu_clock_task_locked(struct task *caller, int32_t clock, bool resolution,
+struct task_struct *cpu_clock_task_locked(struct task_struct *caller, int32_t clock, bool resolution,
                                    bool *process, unsigned *kind)
 {
     if (!caller || !caller->pid) return NULL;
@@ -512,7 +524,7 @@ struct task *cpu_clock_task_locked(struct task *caller, int32_t clock, bool reso
     *process = !((uint32_t)clock & 4U);
     uint32_t pid = (uint32_t)~clock >> 3;
     if (!pid) return *process ? sched_find(sched_task_tgid(caller)) : caller;
-    struct task *target = caller->pid_ns ? pid_namespace_find_task(caller->pid_ns, pid, true) :
+    struct task_struct *target = caller->pid_ns ? pid_namespace_find_task(caller->pid_ns, pid, true) :
         sched_find(pid);
     if (!target || target->kind != TASK_KIND_USER) return NULL;
     if (!*process)
@@ -532,13 +544,13 @@ struct task *cpu_clock_task_locked(struct task *caller, int32_t clock, bool reso
 int sched_cpu_clock_get(int32_t clock, bool resolution, struct linux_timespec *value)
 {
     uint64_t flags;
-    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    raw_spin_lock_irqsave(&scheduler_lock, flags);
     bool process;
     unsigned kind;
-    const struct task *task = cpu_clock_task_locked(sched_current_task(), clock, resolution,
+    const struct task_struct *task = cpu_clock_task_locked(sched_current_task(), clock, resolution,
                                                     &process, &kind);
     if (!task) {
-        kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+        raw_spin_unlock_irqrestore(&scheduler_lock, flags);
         return -LINUX_EINVAL;
     }
     if (resolution) {
@@ -554,6 +566,6 @@ int sched_cpu_clock_get(int32_t clock, bool resolution, struct linux_timespec *v
         value->tv_nsec = (int64_t)((total % RELIEFNT_TICK_HZ) *
                                   (1000000000ULL / RELIEFNT_TICK_HZ));
     }
-    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
     return 0;
 }

@@ -7,10 +7,10 @@
 uint32_t vmx_command(struct vmx_device *d, uint32_t command)
 {
     uint64_t flags;
-    kernel_spin_lock_irqsave(&d->command_lock, &flags);
+    spin_lock_irqsave(&d->command_lock, flags);
     vmx_io_write(d->bar[1], VMX_COMMAND, command);
     uint32_t result = vmx_io_read(d->bar[1], VMX_COMMAND);
-    kernel_spin_unlock_irqrestore(&d->command_lock, flags);
+    spin_unlock_irqrestore(&d->command_lock, flags);
     return result;
 }
 
@@ -19,21 +19,28 @@ uint32_t vmx_command(struct vmx_device *d, uint32_t command)
  */
 int vmx_hardware_start(struct vmx_device *d)
 {
-    const struct reliefos_driver_pci_device *p = &d->pci;
-    d->original_command = d->api->pci_read16(p->bus, p->slot, p->function, 4);
+    struct pci_dev *pdev = d->pdev;
+    if (pci_read_config_word(pdev, PCI_COMMAND, &d->original_command) ||
+        d->original_command == UINT16_MAX)
+        return -EIO;
     d->command_saved = true;
-    d->api->pci_write16(p->bus, p->slot, p->function, 4, d->original_command & ~7u);
+    u16 command = d->original_command & ~(PCI_COMMAND_MEMORY | PCI_COMMAND_IO | PCI_COMMAND_MASTER);
+    if (pci_write_config_word(pdev, PCI_COMMAND, command)) return -EIO;
+    int err = pci_set_power_state(pdev, PCI_D0);
+    if (err) return err;
+    err = pci_request_regions(pdev, "vmxnet3");
+    if (err) return err;
+    d->regions_requested = true;
     for (unsigned i = 0; i < 2; ++i) {
-        uint32_t raw = d->api->pci_read32(p->bus, p->slot, p->function, (uint8_t)(0x10 + i * 4));
-        /* This interface exposes two consecutive 32-bit memory BARs. */
-        if ((raw & 7u) || !(raw & ~15u) || ((raw & ~15u) & 4095u))
-            return -22;
-        d->bar[i] = d->api->map_mmio(raw & ~15u, VMX_BAR_BYTES);
-        if (!d->bar[i])
-            return -12;
+        struct resource *res = pci_resource_n(pdev, i);
+        if (resource_type(res) != IORESOURCE_MEM || (res->flags & IORESOURCE_MEM_64) ||
+            resource_size(res) < VMX_BAR_BYTES)
+            return -ENODEV;
+        d->bar[i] = pci_iomap(pdev, i, VMX_BAR_BYTES);
+        if (!d->bar[i]) return -ENOMEM;
     }
-    d->api->pci_write16(p->bus, p->slot, p->function, 4,
-                        (d->original_command & ~7u) | 2u | (1u << 10));
+    if (pci_write_config_word(pdev, PCI_COMMAND, command | PCI_COMMAND_INTX_DISABLE |
+                              PCI_COMMAND_MEMORY)) return -EIO;
     vmx_io_write(d->bar[0], VMX_IMR, 1);
     /* Until quiesced, the function may retain a previous owner's DMA state. */
     d->exposed = true;
@@ -74,10 +81,8 @@ int vmx_hardware_stop(struct vmx_device *d)
             failed = 1;
     }
     if (d->command_saved) {
-        const struct reliefos_driver_pci_device *p = &d->pci;
-        uint16_t value = d->api->pci_read16(p->bus, p->slot, p->function, 4);
-        d->api->pci_write16(p->bus, p->slot, p->function, 4, value & ~4u);
-        if (d->api->pci_read16(p->bus, p->slot, p->function, 4) & 4u)
+        pci_clear_master(d->pdev);
+        if (d->pdev->is_busmaster)
             failed = 1;
     }
     if (failed)

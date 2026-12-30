@@ -34,10 +34,10 @@ static int devfs_find_device(const char *parent,uint32_t type,uint64_t device,bo
             if(rc!=-ENXIO && rc!=-ENOENT)return rc;
         }
         if(node.type!=RELIEFOS_FS_TYPE_DEVICE)continue;
-        uint32_t actual=node.flags&STORAGE_NODE_FLAG_DEV_BLOCK ? LINUX_S_IFBLK : LINUX_S_IFCHR;
+        uint32_t actual=node.flags&STORAGE_NODE_FLAG_DEV_BLOCK ? S_IFBLK : S_IFCHR;
         if(actual!=type)continue;
-        struct linux_stat_abi status={.st_mode=actual};devfs_stat_identity(&status,&node);
-        if(status.st_rdev==device){*out=node;return 0;}
+        struct kstat status={.mode=actual};devfs_stat_identity(&status,&node);
+        if(new_encode_dev(status.rdev)==device){*out=node;return 0;}
     }
     return rc<0 ? rc : -ENXIO;
 }
@@ -50,6 +50,9 @@ static int devfs_find_device(const char *parent,uint32_t type,uint64_t device,bo
  */
 int devfs_lookup_rdev(uint32_t type,uint64_t device,struct storage_node *out)
 {
-    if(!out || (type!=LINUX_S_IFCHR && type!=LINUX_S_IFBLK))return -EINVAL;
+    if(!out || (type!=S_IFCHR && type!=S_IFBLK))return -EINVAL;
+    int ret = devtmpfs_lookup_devt(type, device, out);
+    if (ret != -ENOENT) return ret;
+    if (type == S_IFBLK) return -ENXIO;
     return devfs_find_device("/dev",type,device,true,out);
 }

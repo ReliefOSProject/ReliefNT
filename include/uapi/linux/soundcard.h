@@ -25,8 +25,8 @@
 #define _UAPISOUNDCARD_H
 
 /*
- * Source: Linux v6.14 include/uapi/linux/soundcard.h
- * https://raw.githubusercontent.com/torvalds/linux/v6.14/include/uapi/linux/soundcard.h
+ * Source: Linux v6.12 include/uapi/linux/soundcard.h
+ * https://raw.githubusercontent.com/torvalds/linux/v6.12/include/uapi/linux/soundcard.h
  * SHA256: dd8de1b851b7b6115edb33b1d7f03f8887c05a3dcbac637a4784220a6faeaaa4
  * ReliefOS export adjustment: use the local UAPI endian and ioctl definitions.
  */

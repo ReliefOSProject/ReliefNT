@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+#include <linux/spinlock.h>
 #include "internal.h"
 #include <reliefnt/heap.h>
 
@@ -134,7 +135,7 @@ int module_resolve_symbol(const char *name,uint64_t *address,void *context)
             return rc;
         }
     }
-    uint64_t flags; kernel_spin_lock_irqsave(&module_table_lock,&flags);
+    uint64_t flags; raw_spin_lock_irqsave(&module_table_lock, flags);
     struct module *provider=NULL;
     rc=-ENOENT;
     for(struct module_runtime *r=module_list;r && !provider;r=r->next) {
@@ -154,11 +155,11 @@ int module_resolve_symbol(const char *name,uint64_t *address,void *context)
         }
         if(rc!=-ENOENT) break;
     }
-    kernel_spin_unlock_irqrestore(&module_table_lock,flags);
+    raw_spin_unlock_irqrestore(&module_table_lock,flags);
     if(rc) return rc;
     struct module_dependency *dependency=kernel_malloc(sizeof(*dependency));
     if(!dependency) { module_put(provider); return -ENOMEM; }
-    kernel_spin_lock_irqsave(&module_table_lock,&flags);
+    raw_spin_lock_irqsave(&module_table_lock, flags);
     bool exists=false;
     for(struct module_dependency *d=runtime->dependencies;d;d=d->next)
         if(d->owner==provider) { exists=true; break; }
@@ -166,7 +167,7 @@ int module_resolve_symbol(const char *name,uint64_t *address,void *context)
         *dependency=(struct module_dependency){.next=runtime->dependencies,.owner=provider};
         runtime->dependencies=dependency;
     }
-    kernel_spin_unlock_irqrestore(&module_table_lock,flags);
+    raw_spin_unlock_irqrestore(&module_table_lock,flags);
     if(exists) { kernel_free(dependency); module_put(provider); }
     return 0;
 }
@@ -209,7 +210,7 @@ int module_symbols_prepare(const struct module_elf *view,struct module_runtime *
                     if(module_string_equal(symbol->name,runtime->exports[previous].symbols[j].name)) return -ENOEXEC;
         }
     }
-    uint64_t flags; kernel_spin_lock_irqsave(&module_table_lock,&flags);
+    uint64_t flags; raw_spin_lock_irqsave(&module_table_lock, flags);
     int rc=0;
     for(unsigned t=0;t<2 && !rc;++t) for(size_t i=0;i<runtime->exports[t].count && !rc;++i) {
         const char *name=runtime->exports[t].symbols[i].name;
@@ -224,7 +225,7 @@ int module_symbols_prepare(const struct module_elf *view,struct module_runtime *
         }
     }
     if(!rc) runtime->exports_ready=true;
-    kernel_spin_unlock_irqrestore(&module_table_lock,flags);
+    raw_spin_unlock_irqrestore(&module_table_lock,flags);
     return rc;
 }
 
@@ -238,7 +239,7 @@ int module_symbols_prepare(const struct module_elf *view,struct module_runtime *
  * @param symbol Unused export-layout type input; may be NULL.
  * This anchor performs no runtime operation and acquires no lock/reference.
  */
-void module_layout(struct module *owner,const struct module_parameter *parameter,
+void module_layout(struct module *owner,const struct kernel_param *parameter,
                     const struct module_export_symbol *symbol);
 /** @brief Define the native module ABI's exported type-CRC anchor.
  * @param owner Unused module descriptor; may be NULL.
@@ -246,7 +247,7 @@ void module_layout(struct module *owner,const struct module_parameter *parameter
  * @param symbol Unused symbol descriptor; may be NULL.
  * No ownership, locking, allocation or callback effects.
  */
-void module_layout(struct module *owner,const struct module_parameter *parameter,
+void module_layout(struct module *owner,const struct kernel_param *parameter,
                     const struct module_export_symbol *symbol)
 {
     (void)owner; (void)parameter; (void)symbol;

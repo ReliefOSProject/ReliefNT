@@ -1,3 +1,4 @@
+#include <linux/spinlock.h>
 #include <reliefnt/device_mapping.h>
 #ifndef RELIEFNT_KERNEL_SCHED_SCHED_C_INTERNAL_H
 #define RELIEFNT_KERNEL_SCHED_SCHED_C_INTERNAL_H
@@ -7,16 +8,14 @@
  * Selects runnable tasks, handles waits/exits, and switches address spaces.
  */
 #include <reliefnt/console.h>
-#include <reliefnt/audio.h>
 #include <reliefnt/sysv_shm.h>
 #include <reliefnt/bugcheck.h>
 #include <reliefnt/arch.h>
 #include <reliefnt/paging.h>
-#include <reliefnt/pty.h>
 #include <reliefnt/sched.h>
-#include <reliefnt/uts.h>
-#include <reliefnt/net_namespace.h>
-#include <reliefnt/drm.h>
+#include <linux/utsname.h>
+#include <linux/err.h>
+#include <net/net_namespace.h>
 #include <reliefnt/loadavg.h>
 #include <reliefnt/permissions.h>
 #include <reliefnt/storage.h>
@@ -24,14 +23,14 @@
 #include <reliefnt/syscall_internal.h>
 #include <reliefnt/heap.h>
 #include <reliefnt/mm.h>
-#include <reliefnt/lock.h>
 #include <reliefnt/memory_pressure.h>
 #include <reliefnt/memcg.h>
 #include <reliefnt/smp.h>
 #include <reliefnt/fair_group.h>
 #include <reliefnt/usercopy.h>
 #include <linux/sched.h>
-#include <reliefnt/futex.h>
+#include <linux/sched/rt.h>
+#include <linux/futex.h>
 #include <reliefnt/wait.h>
 #include <reliefnt/time.h>
 #include <linux/time.h>
@@ -40,7 +39,7 @@
 #include <linux/fcntl.h>
 
 /* The table grows by moving only pointers; task objects keep stable addresses
- * because wait queues and interrupt paths may retain struct task pointers. */
+ * because wait queues and interrupt paths may retain struct task_struct pointers. */
 
 
 /* A returning task may skip the full scheduler round only when its own CPU
@@ -181,17 +180,17 @@ struct fork_cow_reclaim_state {
     bool active;
 };
 /** @brief Cancel one task's scalar-only suspended fork reclaim state. */
-void sched_fork_reclaim_cancel(struct task *task);
+void sched_fork_reclaim_cancel(struct task_struct *task);
 #endif
 
 /* Keep the scheduler-private tree node next to its task without changing
- * struct task's size or any externally visible task field offset. */
+ * struct task_struct's size or any externally visible task field offset. */
 struct sched_task_object {
-    struct task task;
+    struct task_struct task;
     struct eevdf_node fair_node;
     uint32_t fair_slot; /**< Stable task-table index, including across slot reuse. */
     struct futex_exit_cursor futex_exit;
-    struct task *exec_prepared;
+    struct task_struct *exec_prepared;
     struct socket_send_stage *socket_stage;
     int32_t oom_adjustment, oom_minimum;
     uint64_t oom_victim_epoch;
@@ -215,7 +214,7 @@ _Static_assert(__builtin_offsetof(struct sched_task_object, task) == 0,
  * @param child Unpublished destination. @param parent Borrowed source, nullable.
  * Scheduler serialization pins both private task objects; no references move.
  */
-static inline void sched_oom_policy_inherit(struct task *child, const struct task *parent)
+static inline void sched_oom_policy_inherit(struct task_struct *child, const struct task_struct *parent)
 {
     struct sched_task_object *dst = (struct sched_task_object *)child;
     const struct sched_task_object *src = (const struct sched_task_object *)parent;
@@ -437,7 +436,6 @@ static inline void sched_oom_policy_inherit(struct task *child, const struct tas
 
 
 
-/* Signal delivery is handled by pty_destroy; held endpoint FDs survive detach. */
 
 
 struct cpu_runtime_accounting {
@@ -451,7 +449,7 @@ struct cpu_runtime_accounting {
     bool dispatching;
 };
 
-extern struct task **tasks;
+extern struct task_struct **tasks;
 extern uint32_t task_count;
 extern uint32_t task_capacity;
 /* One bit per task slot, stored after the pointer table under scheduler_lock. */
@@ -461,7 +459,7 @@ extern uint32_t next_pid;
 extern uint64_t proc_created, proc_switches;
 extern uint32_t proc_last_pid;
 extern uint32_t current_pid[SMP_MAX_CPUS];
-extern struct task *current_task[SMP_MAX_CPUS];
+extern struct task_struct *current_task[SMP_MAX_CPUS];
 extern uint32_t next_session_id;
 extern uint64_t scheduler_ticks;
 
@@ -484,10 +482,10 @@ static inline void sched_deadline_include(uint64_t *next, uint64_t deadline)
 }
 extern uint64_t scheduler_loads[3];
 extern struct cpu_runtime_accounting cpu_accounting[SMP_MAX_CPUS];
-extern struct kernel_spinlock scheduler_lock;
+extern raw_spinlock_t scheduler_lock;
 extern struct eevdf_queue fair_queues[SMP_MAX_CPUS];
 extern uint32_t fair_active_tasks[SMP_MAX_CPUS];
-extern struct task *fair_running[SMP_MAX_CPUS];
+extern struct task_struct *fair_running[SMP_MAX_CPUS];
 extern uint64_t fair_started[SMP_MAX_CPUS];
 extern uint64_t fair_clock;
 /* Scheduler-lock-owned extension of the shared ACPI PM clock. */
@@ -506,7 +504,7 @@ extern struct fair_arch_clock_reference fair_arch_reference;
 
 void sched_truncate_file_mappings(const struct storage_node *node, uint64_t size);
 
-bool thread_group_pending(uint32_t tgid, const struct task *except);
+bool thread_group_pending(uint32_t tgid, const struct task_struct *except);
 
 uint32_t scheduler_cpu_index(void);
 
@@ -524,18 +522,35 @@ void sched_request_reschedule_all_online(void);
  * Batch tasks only prompt selection on their own CPU reservation or an idle
  * CPU. Selection still uses the normal affinity and work-stealing rules.
  */
-void sched_request_reschedule_for_wake(const struct task *task);
+void sched_request_reschedule_for_wake(const struct task_struct *task);
 
 /** @brief Inherit the parent's policy, nice value and custom fair slice.
  * @param child Unpublished child with its own run-queue entity.
  * @param parent Stable parent under scheduler_lock.
  * Reset-on-fork also clears a custom fair slice and the child's reset flag.
  */
-static inline void task_inherit_sched(struct task *child, const struct task *parent)
+static inline void task_inherit_sched(struct task_struct *child, const struct task_struct *parent)
 {
-    child->sched_policy = parent->sched_policy;
-    child->priority = parent->sched_reset_on_fork && parent->priority < 0
-        ? 0 : parent->priority;
+    child->policy = parent->policy;
+    child->static_prio = parent->static_prio;
+    child->rt_priority = parent->rt_priority;
+    if (parent->sched_reset_on_fork) {
+        if (rt_policy(child->policy)) {
+            child->policy = SCHED_NORMAL;
+            child->rt_priority = 0;
+            child->static_prio = DEFAULT_PRIO;
+        } else if (task_nice(child) < 0) {
+            child->static_prio = DEFAULT_PRIO;
+        }
+    }
+    child->prio = child->normal_prio = rt_policy(child->policy) ?
+        MAX_RT_PRIO - 1 - (int)child->rt_priority : child->static_prio;
+    child->rt = (struct sched_rt_entity){ .time_slice = sched_rr_timeslice };
+    INIT_LIST_HEAD(&child->rt.run_list);
+    raw_spin_lock_init(&child->pi_lock);
+    child->pi_waiters = RB_ROOT_CACHED;
+    child->pi_top_task = NULL;
+    child->pi_blocked_on = NULL;
     child->fair.slice_ns = parent->sched_reset_on_fork ? 0 : parent->fair.slice_ns;
     child->sched_reset_on_fork = false;
 }
@@ -550,11 +565,11 @@ uint64_t sched_user_task_count(uint32_t uid);
  * @param task Borrowed task under scheduler_lock, nullable.
  * @return True at the soft limit unless the global root UID or an initial namespace capability exempts it.
  */
-bool task_nproc_denied_locked(const struct task *task);
+bool task_nproc_denied_locked(const struct task_struct *task);
 
 uint64_t sched_all_cpu_mask(void);
 
-bool task_cpu_allowed(const struct task *task, uint32_t cpu);
+bool task_cpu_allowed(const struct task_struct *task, uint32_t cpu);
 
 uint32_t scheduler_current_pid(void);
 
@@ -570,8 +585,17 @@ void fair_account_cpu(uint32_t cpu, uint64_t now);
 void fair_stop_cpu(uint32_t cpu);
 
 /** @brief Remove a retiring slot from the fair queues and candidate bitmap. */
-void fair_forget(struct task *task);
-void fair_reweight_task(struct task *task);
+void fair_forget(struct task_struct *task);
+/* The scheduler lock protects run queue membership and priority changes. */
+void init_rt_rq(unsigned int cpu);
+void rt_mutex_adjust_pi_locked(struct task_struct *task);
+void sched_change_prio(struct task_struct *task, int prio);
+void sched_rt_sync_task(struct task_struct *task, bool runnable);
+void sched_rt_account(unsigned int cpu, struct task_struct *task, u64 start, u64 now);
+void dequeue_task_rt(struct task_struct *task);
+void yield_task_rt(struct task_struct *task);
+struct task_struct *pick_next_task_rt(unsigned int cpu, u64 *refill);
+void fair_reweight_task(struct task_struct *task);
 
 /** @brief Settle runtime and reconcile fair candidates in task-table order.
  * @param refill Optional in/out deadline for the next cgroup budget refill.
@@ -584,13 +608,13 @@ void fair_sync(uint64_t *refill);
  * @param refill Optional in/out deadline for the next cgroup budget refill.
  * @return Borrowed eligible task under scheduler_lock, or NULL.
  */
-struct task *fair_select(uint32_t cpu, uint64_t *refill);
+struct task_struct *fair_select(uint32_t cpu, uint64_t *refill);
 
-struct task_vma *sched_task_vma_at(struct task *task, uint32_t index);
+struct task_vma *sched_task_vma_at(struct task_struct *task, uint32_t index);
 
-uint32_t sched_task_vma_capacity(const struct task *task);
+uint32_t sched_task_vma_capacity(const struct task_struct *task);
 
-void sched_task_vma_release(struct task *task);
+void sched_task_vma_release(struct task_struct *task);
 
 /**
  * @brief Share provider-independent device backing with a copied VMA.
@@ -606,28 +630,25 @@ int sched_task_vma_retain_device(struct task_vma *dst,
  * @param task Owner under the execution lock. @param fd Linux fd, not array index.
  * @return Borrowed live slot or NULL. Includes stdio and the grown file table.
  */
-struct task_file *task_descriptor_for_fd(struct task *task, int fd);
+struct task_file *task_file_for_fd(struct task_struct *task, int fd);
 
-struct task_file *sched_task_file_at(struct task *task, uint32_t index);
 
-uint32_t sched_task_file_capacity(const struct task *task);
 
-void sched_task_file_release(struct task *task);
 
 /**
  * @brief Copy name into the task's fixed buffer (bounded, NUL-terminated) and point task->name at it.
  */
-void task_copy_name(struct task *task, const char *name);
+void task_copy_name(struct task_struct *task, const char *name);
 
 /**
  * @brief Copy cwd into the task's fixed buffer, defaulting an empty or NULL value to "/".
  */
-void task_copy_cwd(struct task *task, const char *cwd);
+void task_copy_cwd(struct task_struct *task, const char *cwd);
 
 /**
  * @brief Copy path into the task's fixed buffer, NUL-terminating even for a NULL source.
  */
-void task_copy_path(struct task *task, const char *path);
+void task_copy_path(struct task_struct *task, const char *path);
 
 /**
  * @brief Bounded, always-NUL-terminated copy used for username and home identity strings.
@@ -638,7 +659,7 @@ void task_copy_identity_text(char *dst, size_t cap, const char *src);
  * @brief Clear task identity and capabilities while retaining its owning user namespace.
  * @param task Execution-owned task, nullable. Releases supplemental groups.
  */
-void task_clear_identity(struct task *task);
+void task_clear_identity(struct task_struct *task);
 
 /**
  * @brief Inherit identity and independent held root/cwd paths from a parent.
@@ -647,21 +668,21 @@ void task_clear_identity(struct task *task);
  * Retains groups, the owning user namespace and path references. The destination
  * initially has no owned credential references. Caller serializes publication.
  */
-void task_copy_identity_from_parent(struct task *task, const struct task *parent);
+void task_copy_identity_from_parent(struct task_struct *task, const struct task_struct *parent);
 
 /**
  * @brief Reset the task table, pid/session counters, and tick statistics to their initial state.
  */
 void sched_init(void);
 
-void task_fair_bind(struct task *task);
+void task_fair_bind(struct task_struct *task);
 
-void task_fair_reset(struct task *task);
+void task_fair_reset(struct task_struct *task);
 
 /**
  * @brief Clear every byte of a task struct so it starts from a well-defined zero state.
  */
-void task_zero(struct task *task);
+void task_zero(struct task_struct *task);
 
 /** @brief Settle local CPU usage under scheduler_lock.
  * @param cpu CPU whose previous interval is charged.
@@ -682,7 +703,7 @@ void sched_cpu_accounting_sync_locked(void);
  * Caller holds scheduler_lock and has established group quiescence; performs
  * no allocation, I/O or additional locking.
  */
-void cpu_accounting_retire_thread(struct task *task);
+void cpu_accounting_retire_thread(struct task_struct *task);
 
 /** @brief Read thread or group CPU time without recursively taking its lock.
  * @param task Borrowed published task, or NULL for zero counters.
@@ -692,14 +713,14 @@ void cpu_accounting_retire_thread(struct task *task);
  * Caller holds scheduler_lock; settles per-CPU counters, with no allocation,
  * I/O or reference transfer.
  */
-void cpu_accounting_task_times_locked(const struct task *task, bool process,
+void cpu_accounting_task_times_locked(const struct task_struct *task, bool process,
                                       uint64_t *user, uint64_t *system);
 /** @brief Read settled CPU ticks without resampling the running CPUs.
  * @param task Clock target. @param process True for thread-group CPU time.
  * @param user Output for user ticks. @param system Output for system ticks.
  * Caller holds scheduler_lock and has settled CPU accounting for this sample.
  */
-void cpu_accounting_task_times_cached_locked(const struct task *task, bool process,
+void cpu_accounting_task_times_cached_locked(const struct task_struct *task, bool process,
                                              uint64_t *user, uint64_t *system);
 /** @brief Resolve a native CPU clock to a task under scheduler_lock.
  * @param caller Calling thread. @param clock Fixed or encoded CPU clock ID.
@@ -708,14 +729,14 @@ void cpu_accounting_task_times_cached_locked(const struct task *task, bool proce
  * @param kind Receives PROF (0), VIRT (1), or SCHED (2).
  * @return Borrowed task, or NULL when the clock cannot name the target.
  */
-struct task *cpu_clock_task_locked(struct task *caller, int32_t clock, bool resolution,
+struct task_struct *cpu_clock_task_locked(struct task_struct *caller, int32_t clock, bool resolution,
                                    bool *process, unsigned *kind);
 
 /** @brief Drop the resource-limit reference only when a task is reaped/recycled. */
-void task_release_limits(struct task *task);
+void task_release_limits(struct task_struct *task);
 
 /**
- * @brief Scan forward from next_pid for an unused non-zero pid; 0 when the identifier space is exhausted.
+ * @brief Allocate an unused PID above the initial child reaper, or zero on exhaustion.
  */
 uint32_t task_allocate_pid(void);
 
@@ -726,14 +747,14 @@ uint32_t task_allocate_pid(void);
  * does not perform filesystem/device resource teardown or backend I/O.
  * Recycling releases the retired task's owning user namespace reference.
  */
-struct task *alloc_task_slot(void);
+struct task_struct *alloc_task_slot(void);
 
 /**
  * @brief Allocate a stopped kernel task retaining its supplied stack and CPU.
  * @param name Task name. @param entry Kernel entry. @param low Stack start.
  * @param top Exclusive stack top. @param cpu Bound CPU. @return Task or NULL.
  */
-struct task *sched_create_kernel_task(const char *name,uint64_t entry,uint64_t low,uint64_t top,uint32_t cpu);
+struct task_struct *sched_create_kernel_task(const char *name,uint64_t entry,uint64_t low,uint64_t top,uint32_t cpu);
 
 /**
  * @brief Prepare an unpublished user task and its address space; return PID or negative errno.
@@ -751,12 +772,12 @@ int64_t sched_create_user_task(const char *name, uint64_t entry, uint64_t stack_
  * simply loses the stale child pointer and invalidates OOM snapshots.
  * @param child Execution-owned child, nullable, under scheduler_lock.
  */
-uint32_t vfork_child_done_locked(struct task *child);
+uint32_t vfork_child_done_locked(struct task_struct *child);
 
 /** @brief Drop a dying parent's vfork link and invalidate OOM snapshots.
  * @param parent Execution-owned parent, nullable, under scheduler_lock.
  */
-void vfork_parent_exit_locked(struct task *parent);
+void vfork_parent_exit_locked(struct task_struct *parent);
 
 /**
  * @brief Public non-locking wrapper used by exec/exit lifecycle code.
@@ -766,7 +787,7 @@ void vfork_parent_exit_locked(struct task *parent);
  * died: a later task slot reuse must never observe a stale parent pointer.
  * @param child Execution-owned child, nullable; no ownership is transferred.
  */
-void sched_vfork_child_done(struct task *child);
+void sched_vfork_child_done(struct task_struct *child);
 
 /** @brief Prepare independent paths in a new managed mount namespace.
  * @param task Source task whose filesystem state is borrowed.
@@ -775,7 +796,7 @@ void sched_vfork_child_done(struct task *child);
  * @return Zero or the original VFS error, leaving the source and output intact.
  * Requires execution ownership without scheduler_lock; rollback can put mounts.
  */
-int sched_task_fs_snapshot(const struct task *task, struct user_namespace *owner,
+int sched_task_fs_snapshot(const struct task_struct *task, struct user_namespace *owner,
                            struct task_fs_paths *out);
 
 /** @brief Detach and release owned namespace and path references.
@@ -811,7 +832,7 @@ void sched_set_task_path(uint32_t pid, const char *path);
  * @param data_len Buffer length in bytes.
  * @return Zero, -EINVAL for invalid pointers, -E2BIG, or -ENOMEM.
  */
-int sched_copy_task_exec_params(struct task *task,
+int sched_copy_task_exec_params(struct task_struct *task,
                                 uint32_t argc, char *const argv[],
                                 uint32_t envc, char *const envp[],
                                 const char *data, uint32_t data_len);
@@ -853,11 +874,11 @@ void sched_exit(uint32_t pid, uint64_t code);
  * @brief Release a quiescent task's resources once and invalidate OOM snapshots.
  * @param task Execution-owned task or NULL; no scheduler lock across teardown.
  */
-void sched_release_task_resources(struct task *task);
+void sched_release_task_resources(struct task_struct *task);
 
 void sched_exit_group(uint32_t tgid, uint64_t code);
 
-int sched_prepare_exec_current(struct task *task);
+int sched_prepare_exec_current(struct task_struct *task);
 
 /**
  * @brief Commit exec after its final fallible check and release the old mm/VMA pins.
@@ -868,10 +889,10 @@ int sched_prepare_exec_current(struct task *task);
  * parent and switches to kernel CR3 before dropping the former address space;
  * the resulting MM membership change invalidates OOM snapshots.
  */
-void sched_exec_replace_mm(struct task *task, const struct address_space *replacement);
+void sched_exec_replace_mm(struct task_struct *task, const struct mm_struct *replacement);
 
 /** @brief Wake signalfd readers attached to the mask updater's shared sighand. */
-void sched_signalfd_reconfigure(struct task *updater);
+void sched_signalfd_reconfigure(struct task_struct *updater);
 
 /** @brief Ready eligible blocked group members after queueing a process signal.
  * @param tgid Global thread-group ID. @param bit Bit for the queued signal.
@@ -887,17 +908,17 @@ void sched_wake_child_waiters_locked(uint32_t tgid);
 /** @brief Report a waitable group exit once to its current parent.
  * @param leader Group leader, nullable. Caller holds scheduler_lock.
  */
-void sched_notify_parent_exit_locked(struct task *leader);
+void sched_notify_parent_exit_locked(struct task_struct *leader);
 /** @brief Report group exit after a member finishes cleanup.
  * @param task Retiring member, retained by caller. Takes scheduler_lock.
  */
-void sched_notify_parent_exit(struct task *task);
+void sched_notify_parent_exit(struct task_struct *task);
 
-void sched_itimer_task(struct task *task, const struct linux_itimerval *value, struct linux_itimerval *old);
+void sched_itimer_task(struct task_struct *task, const struct linux_itimerval *value, struct linux_itimerval *old);
 
-uint32_t sched_alarm_task(struct task *task, uint32_t seconds);
+uint32_t sched_alarm_task(struct task_struct *task, uint32_t seconds);
 
-void sched_alarm_rearm(struct task *task);
+void sched_alarm_rearm(struct task_struct *task);
 
 void sched_alarm_expire(void);
 
@@ -906,22 +927,22 @@ void sched_cpu_itimers_expire(void);
 /** @brief Retire the process interval timers when the last thread exits.
  * @param task Last thread, under execution ownership.
  */
-void sched_cpu_itimers_exit(struct task *task);
+void sched_cpu_itimers_exit(struct task_struct *task);
 
-int sched_timer_create(struct task *task, int32_t clockid, int32_t notify,
+int sched_timer_create(struct task_struct *task, int32_t clockid, int32_t notify,
                        int32_t signo, int32_t target_pid, uint64_t value,
                        int32_t *timerid);
 
-int sched_timer_delete(struct task *task, int32_t timerid);
+int sched_timer_delete(struct task_struct *task, int32_t timerid);
 
-int sched_timer_settime(struct task *task, int32_t timerid, uint32_t flags,
+int sched_timer_settime(struct task_struct *task, int32_t timerid, uint32_t flags,
                         const struct linux_itimerspec *value,
                         struct linux_itimerspec *old);
 
-int sched_timer_gettime(struct task *task, int32_t timerid,
+int sched_timer_gettime(struct task_struct *task, int32_t timerid,
                         struct linux_itimerspec *value);
 
-int sched_timer_getoverrun(struct task *task, int32_t timerid);
+int sched_timer_getoverrun(struct task_struct *task, int32_t timerid);
 
 void sched_posix_timer_expire(void);
 
@@ -969,7 +990,7 @@ void sched_cpu_runtime_snapshot(uint64_t *busy_ticks, uint64_t *idle_ticks,
                                 uint32_t *current_pids, uint32_t *ready_counts,
                                 uint32_t capacity);
 
-uint64_t sched_task_cpu_ticks(const struct task *task, bool process);
+uint64_t sched_task_cpu_ticks(const struct task_struct *task, bool process);
 
 /**
  * @brief Count tasks by RUNNING/READY/BLOCKED state and report each plus the total count.
@@ -992,22 +1013,22 @@ int sched_set_task_affinity(uint32_t pid, uint64_t mask);
 /**
  * @brief Look up a PID under task-table lifetime protection, or NULL when absent.
  */
-struct task *sched_find(uint32_t pid);
+struct task_struct *sched_find(uint32_t pid);
 
 /**
  * @brief Return the first task whose name matches, or NULL when none does.
  */
-struct task *sched_find_by_name(const char *name);
+struct task_struct *sched_find_by_name(const char *name);
 
 /**
  * @brief Return the live user task whose path matches exactly, or NULL.
  */
-struct task *sched_find_by_path(const char *path);
+struct task_struct *sched_find_by_path(const char *path);
 
 /**
  * @brief Return the live user task whose path's basename matches, or NULL.
  */
-struct task *sched_find_by_path_basename(const char *basename);
+struct task_struct *sched_find_by_path_basename(const char *basename);
 
 
 /**
@@ -1016,7 +1037,7 @@ struct task *sched_find_by_path_basename(const char *basename);
  * @par Context
  * Caller retains the execution transaction or scheduler lifetime protection through use. No task reference is acquired and the pointer must not survive scheduling or task retirement.
  */
-struct task *sched_current_task(void);
+struct task_struct *sched_current_task(void);
 
 /**
  * Save the interrupted Ring-3 state before its CPU releases the task. The
@@ -1048,22 +1069,22 @@ void sched_quiesce_exited_current(void);
  * a handoff between tasks sharing the exact MM can preserve the loaded root.
  * @return Reserved user task, or NULL after retiring into the kernel CR3.
  */
-struct task *sched_select_next_user(void);
+struct task_struct *sched_select_next_user(void);
 
 /**
  * @brief Retry selection without bypassing EEVDF eligibility or CPU ownership.
  */
-struct task *sched_reclaim_current_user(void);
+struct task_struct *sched_reclaim_current_user(void);
 
 /**
  * @brief Return a pointer to the task's saved trap frame, or NULL for a NULL task.
  */
-struct trap_frame *sched_task_frame(struct task *task);
+struct trap_frame *sched_task_frame(struct task_struct *task);
 
 /**
  * @brief Return the task's address-space CR3, or 0 for a NULL task.
  */
-uint64_t sched_task_cr3(struct task *task);
+uint64_t sched_task_cr3(struct task_struct *task);
 
 /**
  * @brief Wake a non-exited task: clear its wait state and set it READY.
@@ -1080,7 +1101,7 @@ void sched_signal_wait_current(uint64_t deadline);
  * @brief Wake a published interruptible wait without resuming stopped/exited tasks.
  * @param task Task pinned by the kernel execution lock; it may still be retiring on another CPU.
  */
-void sched_wake_interruptible(struct task *task);
+void sched_wake_interruptible(struct task_struct *task);
 
 void sched_mark_ready(uint32_t pid);
 
@@ -1099,7 +1120,7 @@ int sched_kill_user_task(uint32_t pid, uint64_t code);
  */
 int sched_signal_user_task(uint32_t pid, int signal_number);
 
-void sched_signal_discard(struct task *task, int signal_number);
+void sched_signal_discard(struct task_struct *task, int signal_number);
 
 void sched_signal_job_control(uint32_t tgid, int signal_number);
 
@@ -1157,24 +1178,8 @@ int64_t sched_get_process_group(uint32_t pid);
  */
 int64_t sched_create_process_session(uint32_t pid);
 
-/**
- * @brief Count open PTY endpoint descriptors and controlling attachments.
- * @param pty_id PTY identifier.
- * @return Number of live references.
- */
-uint32_t sched_pty_reference_count(uint32_t pty_id);
 
-/**
- * @brief Count master-endpoint references that prevent PTY session teardown.
- * @param pty_id Stable PTY session identifier; zero has no references.
- * @return Number of transfer references and open master aliases.
- */
-uint32_t sched_pty_master_reference_count(uint32_t pty_id);
 
-/**
- * @brief True when some live task in this process group is attached to the given PTY.
- */
-int sched_process_group_has_pty(uint32_t process_group, uint32_t pty_id);
 
 /**
  * @brief Return the process session of pid, or a negative error.
@@ -1186,13 +1191,7 @@ int64_t sched_get_process_session(uint32_t pid);
  */
 int sched_task_priority(uint32_t pid, int priority, int set);
 
-/**
- * @brief Kill every user task (except keep_pid) attached to pty_id and clear its PTY fds.
- */
-int sched_kill_user_tasks_for_pty(uint32_t pty_id, uint32_t keep_pid,
-                                  uint64_t code);
 
-int sched_hangup_user_tasks_for_pty(uint32_t pty_id, uint32_t keep_pid);
 
 /**
  * @brief Kill every non-service user task in this uid/session except keep_pid.
@@ -1247,17 +1246,6 @@ uint32_t sched_next_session_id(void);
  */
 void sched_dump(void);
 
-/**
- * @brief Publish a controlling tty change to the process thread group.
- * @param pid Target thread ID.
- * @param pty_id New tty ID, or zero.
- */
-void sched_set_controlling_pty(uint32_t pid, uint32_t pty_id);
 
-/**
- * @brief Detach all processes when a privileged session steals a tty.
- * @param pty_id Controlling tty ID to clear.
- */
-void sched_clear_controlling_pty(uint32_t pty_id);
 
 #endif

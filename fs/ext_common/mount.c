@@ -213,7 +213,7 @@ int storage_ext4_mount(struct storage_volume *volume)
         goto fail;
     }
     filesystem = ext4_classify(&view);
-    if (volume->fs_type.type && !__builtin_strcmp(volume->fs_type.type->name, "ext3") &&
+    if (volume->fs_type && !__builtin_strcmp(volume->fs_type->name, "ext3") &&
         filesystem != STORAGE_FILESYSTEM_EXT3) {
         ret = -RELIEFOS_EINVAL;
         goto fail;

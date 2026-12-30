@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+obj-$(CONFIG_E1000) += e1000.o
+e1000-y := e1000_main.o
+
+include $(srctree)/scripts/Makefile.module

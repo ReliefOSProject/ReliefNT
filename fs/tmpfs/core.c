@@ -27,7 +27,7 @@ struct tmpfs_entry {
 struct tmpfs_inode {
     struct tmpfs_super *owner;
     struct tmpfs_inode *next, *parent;
-    struct linux_stat_abi stat;
+    struct kstat stat;
     struct tmpfs_page *pages[TMPFS_HASH];
     struct tmpfs_entry *entries;
     uint64_t next_cookie, refs;
@@ -50,21 +50,21 @@ static void tmpfs_changed(struct tmpfs_inode *inode, bool data)
 {
     if(!++inode->owner->lookup_generation)++inode->owner->lookup_generation;
     struct linux_timespec now = tmpfs_now();
-    inode->stat.ctime_sec = now.tv_sec;
-    inode->stat.ctime_nsec = now.tv_nsec;
+    inode->stat.ctime.tv_sec = now.tv_sec;
+    inode->stat.ctime.tv_nsec = now.tv_nsec;
     if (data) {
-        inode->stat.mtime_sec = now.tv_sec;
-        inode->stat.mtime_nsec = now.tv_nsec;
+        inode->stat.mtime.tv_sec = now.tv_sec;
+        inode->stat.mtime.tv_nsec = now.tv_nsec;
     }
 }
 static bool tmpfs_dir(const struct tmpfs_inode *inode)
 {
-    return (inode->stat.st_mode & LINUX_S_IFMT) == LINUX_S_IFDIR;
+    return (inode->stat.mode & S_IFMT) == S_IFDIR;
 }
 static struct tmpfs_inode *tmpfs_inode(struct tmpfs_super *fs, uint32_t ino)
 {
     for (struct tmpfs_inode *n = fs->inodes[ino % TMPFS_HASH]; n; n = n->next)
-        if (n->stat.st_ino == ino)
+        if (n->stat.ino == ino)
             return n;
     return NULL;
 }
@@ -78,19 +78,19 @@ static void tmpfs_node(struct tmpfs_super *fs, struct tmpfs_inode *n, struct sto
 {
     if (!out)
         return;
-    uint32_t mode = n->stat.st_mode & LINUX_S_IFMT;
+    uint32_t mode = n->stat.mode & S_IFMT;
     *out =
         (struct storage_node){.volume_id = fs->volume,
-                              .first_cluster = n->stat.st_ino,
-                              .size = n->stat.st_size,
+                              .first_cluster = n->stat.ino,
+                              .size = n->stat.size,
                               .flags = STORAGE_NODE_FLAG_TMPFS | (n == fs->root ? STORAGE_NODE_FLAG_ROOT : 0),
-                              .type = mode == LINUX_S_IFDIR    ? RELIEFOS_FS_TYPE_DIR
-                                      : mode == LINUX_S_IFCHR || mode == LINUX_S_IFBLK ? RELIEFOS_FS_TYPE_DEVICE
-                                      : mode == LINUX_S_IFLNK  ? RELIEFOS_FS_TYPE_SYMLINK
-                                      : mode == LINUX_S_IFIFO  ? RELIEFOS_FS_TYPE_FIFO
-                                      : mode == LINUX_S_IFSOCK ? RELIEFOS_FS_TYPE_SOCKET
+                              .type = mode == S_IFDIR    ? RELIEFOS_FS_TYPE_DIR
+                                      : mode == S_IFCHR || mode == S_IFBLK ? RELIEFOS_FS_TYPE_DEVICE
+                                      : mode == S_IFLNK  ? RELIEFOS_FS_TYPE_SYMLINK
+                                      : mode == S_IFIFO  ? RELIEFOS_FS_TYPE_FIFO
+                                      : mode == S_IFSOCK ? RELIEFOS_FS_TYPE_SOCKET
                                                                : RELIEFOS_FS_TYPE_FILE};
-    if(mode==LINUX_S_IFCHR || mode==LINUX_S_IFBLK)
+    if(mode==S_IFCHR || mode==S_IFBLK)
         out->flags|=STORAGE_NODE_FLAG_DEV_NODE|STORAGE_NODE_FLAG_RDEV;
 }
 static void tmpfs_free_inode(struct tmpfs_super *fs, struct tmpfs_inode *n)
@@ -115,7 +115,7 @@ static void tmpfs_free_inode(struct tmpfs_super *fs, struct tmpfs_inode *n)
         kernel_free(e);
         e = next;
     }
-    struct tmpfs_inode **link = &fs->inodes[n->stat.st_ino % TMPFS_HASH];
+    struct tmpfs_inode **link = &fs->inodes[n->stat.ino % TMPFS_HASH];
     while (*link != n)
         link = &(*link)->next;
     *link = n->next;
@@ -147,18 +147,18 @@ static int tmpfs_alloc_inode(struct tmpfs_super *fs, uint32_t mode, struct tmpfs
     __builtin_memset(n, 0, sizeof(*n));
     n->owner=fs;
     struct linux_timespec now = tmpfs_now();
-    n->stat = (struct linux_stat_abi){.st_ino = fs->next_ino++,
-                                      .st_dev = tmpfs_device_number(fs->volume),
-                                      .st_mode = mode,
-                                      .st_nlink = (mode & LINUX_S_IFMT) == LINUX_S_IFDIR ? 2 : 1,
-                                      .st_blksize = TMPFS_PAGE,
-                                      .atime_sec = now.tv_sec, .atime_nsec = now.tv_nsec};
-    n->stat.mtime_sec = n->stat.ctime_sec = now.tv_sec;
-    n->stat.mtime_nsec = n->stat.ctime_nsec = now.tv_nsec;
+    n->stat = (struct kstat){.ino = fs->next_ino++,
+                                      .dev = new_decode_dev(tmpfs_device_number(fs->volume)),
+                                      .mode = mode,
+                                      .nlink = (mode & S_IFMT) == S_IFDIR ? 2 : 1,
+                                      .blksize = TMPFS_PAGE,
+                                      .atime.tv_sec = now.tv_sec, .atime.tv_nsec = now.tv_nsec};
+    n->stat.mtime.tv_sec = n->stat.ctime.tv_sec = now.tv_sec;
+    n->stat.mtime.tv_nsec = n->stat.ctime.tv_nsec = now.tv_nsec;
     if (tmpfs_dir(n))
-        n->stat.st_size = 40;
+        n->stat.size = 40;
     n->next_cookie = 2;
-    unsigned hash = n->stat.st_ino % TMPFS_HASH;
+    unsigned hash = n->stat.ino % TMPFS_HASH;
     n->next = fs->inodes[hash];
     fs->inodes[hash] = n;
     ++fs->used_inodes;
@@ -238,11 +238,11 @@ int tmpfs_create_anonymous(struct tmpfs_super *fs, uint32_t uid, uint32_t gid,
 {
     if (!fs || !out) return -22;
     struct tmpfs_inode *inode;
-    int ret = tmpfs_alloc_inode(fs, LINUX_S_IFREG | 0777, &inode);
+    int ret = tmpfs_alloc_inode(fs, S_IFREG | 0777, &inode);
     if (ret < 0) return ret;
-    inode->stat.st_nlink = 0;
-    inode->stat.st_uid = uid;
-    inode->stat.st_gid = gid;
+    inode->stat.nlink = 0;
+    inode->stat.uid.val = uid;
+    inode->stat.gid.val = gid;
     inode->refs = 1;
     tmpfs_node(fs, inode, out);
     return 0;
@@ -251,14 +251,14 @@ int tmpfs_create_anonymous(struct tmpfs_super *fs, uint32_t uid, uint32_t gid,
 int tmpfs_create_tmpfile(struct tmpfs_super *fs,uint32_t mode,
                            const struct reliefos_permissions *value,struct storage_node *out)
 {
-    if(!fs || !value || !out || (mode&LINUX_S_IFMT)!=LINUX_S_IFREG)return -22;
+    if(!fs || !value || !out || (mode&S_IFMT)!=S_IFREG)return -22;
     if(fs->flags&MS_RDONLY)return -30;
     struct tmpfs_inode *inode;
-    int ret=tmpfs_alloc_inode(fs,LINUX_S_IFREG|(mode&07777),&inode);
+    int ret=tmpfs_alloc_inode(fs,S_IFREG|(mode&07777),&inode);
     if(ret)return ret;
-    inode->stat.st_nlink=0;
-    inode->stat.st_uid=value->uid;
-    inode->stat.st_gid=value->gid;
+    inode->stat.nlink=0;
+    inode->stat.uid.val=value->uid;
+    inode->stat.gid.val=value->gid;
     inode->refs=1;
     tmpfs_node(fs,inode,out);
     return 0;
@@ -385,14 +385,14 @@ int tmpfs_new(uint32_t volume, uint64_t flags, const char *options, uint32_t uid
         .volume = volume, .next_ino = 1, .lookup_generation = 1,
         .flags = flags, .max_pages = parsed.max_pages, .max_inodes = parsed.max_inodes
     };
-    ret = tmpfs_alloc_inode(fs, LINUX_S_IFDIR | parsed.mode, &fs->root);
+    ret = tmpfs_alloc_inode(fs, S_IFDIR | parsed.mode, &fs->root);
     if (ret) {
         tmpfs_destroy(fs);
         return ret;
     }
     fs->root->parent = fs->root;
-    fs->root->stat.st_uid = parsed.uid;
-    fs->root->stat.st_gid = parsed.gid;
+    fs->root->stat.uid.val = parsed.uid;
+    fs->root->stat.gid.val = parsed.gid;
     *out = fs;
     return 0;
 }
@@ -521,9 +521,9 @@ static void tmpfs_attach(struct tmpfs_inode *parent, struct tmpfs_entry *e)
         link = &(*link)->next;
     *link = e;
     e->next = NULL;
-    parent->stat.st_size += 20;
+    parent->stat.size += 20;
     if (tmpfs_dir(e->inode)) {
-        ++parent->stat.st_nlink;
+        ++parent->stat.nlink;
         e->inode->parent = parent;
     }
     tmpfs_changed(parent, true);
@@ -551,22 +551,22 @@ int tmpfs_create_child(struct tmpfs_super *fs,uint32_t parent_ino,const char *na
     struct tmpfs_inode *parent=tmpfs_inode(fs,parent_ino),*n;
     if(!parent)return -2;
     if(!tmpfs_dir(parent))return -20;
-    if (!parent->stat.st_nlink)
+    if (!parent->stat.nlink)
         return -2;
     if (*tmpfs_find(parent, name))
         return -17;
-    uint32_t type = mode & LINUX_S_IFMT;
-    if (type != LINUX_S_IFDIR && type != LINUX_S_IFREG && type != LINUX_S_IFLNK && type != LINUX_S_IFSOCK &&
-        type != LINUX_S_IFIFO && type != LINUX_S_IFCHR && type != LINUX_S_IFBLK)
+    uint32_t type = mode & S_IFMT;
+    if (type != S_IFDIR && type != S_IFREG && type != S_IFLNK && type != S_IFSOCK &&
+        type != S_IFIFO && type != S_IFCHR && type != S_IFBLK)
         return -95;
-    if(target && type!=LINUX_S_IFLNK)return -22;
-    if (type == LINUX_S_IFLNK && (!target || !*target))
+    if(target && type!=S_IFLNK)return -22;
+    if (type == S_IFLNK && (!target || !*target))
         return -2;
     ret = tmpfs_alloc_inode(fs, mode, &n);
     if (ret)
         return ret;
     n->parent = parent;
-    if(value){n->stat.st_uid=value->uid;n->stat.st_gid=value->gid;}
+    if(value){n->stat.uid.val=value->uid;n->stat.gid.val=value->gid;}
     if (target) {
         size_t length = __builtin_strlen(target);
         if (length >= LINUX_PATH_MAX) {
@@ -579,7 +579,7 @@ int tmpfs_create_child(struct tmpfs_super *fs,uint32_t parent_ino,const char *na
             return -12;
         }
         __builtin_memcpy(n->target, target, length + 1);
-        n->stat.st_size = length;
+        n->stat.size = length;
     }
     struct tmpfs_entry *e = tmpfs_entry_new(parent, name, n);
     if (!e) {
@@ -602,11 +602,11 @@ int tmpfs_mknod_child(struct tmpfs_super *fs,uint32_t parent_ino,const char *nam
                          uint32_t mode,uint64_t device,const struct reliefos_permissions *value,
                          struct storage_node *out)
 {
-    uint32_t type=mode&LINUX_S_IFMT;
-    if(type!=LINUX_S_IFCHR && type!=LINUX_S_IFBLK)return -22;
+    uint32_t type=mode&S_IFMT;
+    if(type!=S_IFCHR && type!=S_IFBLK)return -22;
     struct storage_node node;int rc=tmpfs_create_child(fs,parent_ino,name,mode,NULL,value,&node);
     if(rc)return rc;
-    tmpfs_inode(fs,node.first_cluster)->stat.st_rdev=device;
+    tmpfs_inode(fs,node.first_cluster)->stat.rdev=new_decode_dev(device);
     if(out)*out=node;return 0;
 }
 /** @brief Replace one unpublished symlink payload without losing hardlink identity.
@@ -621,12 +621,12 @@ int tmpfs_rewrite_symlink(struct tmpfs_super *fs,uint32_t ino,const char *target
     if(!fs || !target || !target[0])return -22;
     if(fs->flags&MS_RDONLY)return -30;
     struct tmpfs_inode *n=tmpfs_inode(fs,ino);if(!n)return -2;
-    if((n->stat.st_mode&LINUX_S_IFMT)!=LINUX_S_IFLNK)return -22;
+    if((n->stat.mode&S_IFMT)!=S_IFLNK)return -22;
     size_t length=0;while(length<LINUX_PATH_MAX && target[length])++length;
     if(length>=LINUX_PATH_MAX)return -36;
     char *copy=kernel_malloc(length+1);if(!copy)return -12;
     __builtin_memcpy(copy,target,length+1);kernel_free(n->target);n->target=copy;
-    n->stat.st_size=length;tmpfs_changed(n,true);return 0;
+    n->stat.size=length;tmpfs_changed(n,true);return 0;
 }
 int tmpfs_create(struct tmpfs_super *fs,const char *path,uint32_t mode,const char *target,
                     struct storage_node *out)
@@ -635,7 +635,7 @@ int tmpfs_create(struct tmpfs_super *fs,const char *path,uint32_t mode,const cha
     if(fs->flags&MS_RDONLY)return -30;
     struct tmpfs_inode *parent;char name[LINUX_NAME_MAX + 1];
     int ret=tmpfs_walk(fs,path,true,&parent,name);if(ret)return ret;
-    return tmpfs_create_child(fs,(uint32_t)parent->stat.st_ino,name,mode,target,NULL,out);
+    return tmpfs_create_child(fs,(uint32_t)parent->stat.ino,name,mode,target,NULL,out);
 }
 
 static struct tmpfs_page *tmpfs_page_find(struct tmpfs_inode *n, uint64_t index)
@@ -652,8 +652,8 @@ static struct tmpfs_page *tmpfs_page_find(struct tmpfs_inode *n, uint64_t index)
 bool tmpfs_page_resident(struct tmpfs_super *fs, uint32_t ino, uint64_t offset)
 {
     struct tmpfs_inode *n = tmpfs_inode(fs, ino);
-    if (!n || offset % TMPFS_PAGE || offset >= (uint64_t)n->stat.st_size ||
-        (n->stat.st_mode & LINUX_S_IFMT) != LINUX_S_IFREG) return false;
+    if (!n || offset % TMPFS_PAGE || offset >= (uint64_t)n->stat.size ||
+        (n->stat.mode & S_IFMT) != S_IFREG) return false;
     struct tmpfs_page *page = tmpfs_page_find(n, offset / TMPFS_PAGE);
     return page && page->backing.physical;
 }
@@ -662,20 +662,20 @@ bool tmpfs_page_resident(struct tmpfs_super *fs, uint32_t ino, uint64_t offset)
 struct shmem_page *tmpfs_shmem_page(struct tmpfs_super *fs, uint32_t ino, uint64_t offset)
 {
     struct tmpfs_inode *n = tmpfs_inode(fs, ino);
-    if (!n || offset % TMPFS_PAGE || offset >= (uint64_t)n->stat.st_size ||
-        (n->stat.st_mode & LINUX_S_IFMT) != LINUX_S_IFREG) return NULL;
+    if (!n || offset % TMPFS_PAGE || offset >= (uint64_t)n->stat.size ||
+        (n->stat.mode & S_IFMT) != S_IFREG) return NULL;
     struct tmpfs_page *page = tmpfs_page_find(n, offset / TMPFS_PAGE);
     return page ? &page->backing : NULL;
 }
 
-static uint64_t tmpfs_swap_alias(const struct shmem_page *page, struct task *task,
+static uint64_t tmpfs_swap_alias(const struct shmem_page *page, struct task_struct *task,
                                 const struct task_vma *vma, uint64_t start)
 {
     (void)task;
     const struct tmpfs_inode *inode = page->owner;
     if (!(vma->flags & TASK_VMA_FLAG_FILE) || !(vma->file_node.flags & STORAGE_NODE_FLAG_TMPFS) ||
         vma->file_node.volume_id != inode->owner->volume ||
-        vma->file_node.first_cluster != inode->stat.st_ino || page->offset < vma->file_offset)
+        vma->file_node.first_cluster != inode->stat.ino || page->offset < vma->file_offset)
         return 0;
     uint64_t delta = page->offset - vma->file_offset;
     if (delta >= vma->end - vma->start || vma->start + delta < start) return 0;
@@ -714,7 +714,7 @@ static int tmpfs_page_allocate(struct tmpfs_super *fs,struct tmpfs_inode *n,uint
     p->index=index;p->next=NULL;
     ++fs->used_pages;
     tmpfs_account_pages(1);
-    n->stat.st_blocks += TMPFS_PAGE / 512;
+    n->stat.blocks += TMPFS_PAGE / 512;
     *out=p;return 0;
 }
 /** @brief Find or publish one quota-accounted file page.
@@ -757,7 +757,7 @@ int tmpfs_fallocate(struct tmpfs_super *fs,uint32_t ino,uint32_t mode,uint64_t o
     if(fs->flags&MS_RDONLY)return -30;
     struct tmpfs_inode *n=tmpfs_inode(fs,ino);
     if(!n)return -2;
-    if((n->stat.st_mode&LINUX_S_IFMT)!=LINUX_S_IFREG)return tmpfs_dir(n) ? -21 : -22;
+    if((n->stat.mode&S_IFMT)!=S_IFREG)return tmpfs_dir(n) ? -21 : -22;
     uint64_t end=offset+length,first=offset/TMPFS_PAGE,last=(end+TMPFS_PAGE-1)/TMPFS_PAGE;
     if(fs->max_pages && last-first>fs->max_pages)return -28;
     struct tmpfs_page *pending=NULL;int rc=0;
@@ -773,13 +773,13 @@ int tmpfs_fallocate(struct tmpfs_super *fs,uint32_t ino,uint32_t mode,uint64_t o
             shmem_page_release(&page->backing);kernel_free(page);
             --fs->used_pages;
             tmpfs_account_pages(-1);
-            n->stat.st_blocks -= TMPFS_PAGE / 512;
+            n->stat.blocks -= TMPFS_PAGE / 512;
         } else {
             page->next=n->pages[page->index%TMPFS_HASH];n->pages[page->index%TMPFS_HASH]=page;
         }
     }
     if(!rc) {
-        if(!mode && end>(uint64_t)n->stat.st_size)n->stat.st_size=end;
+        if(!mode && end>(uint64_t)n->stat.size)n->stat.size=end;
         tmpfs_changed(n,true);
     }
     return rc;
@@ -789,8 +789,8 @@ int tmpfs_get_page(struct tmpfs_super *fs, uint32_t ino, uint64_t offset, uint64
     struct tmpfs_inode *n = tmpfs_inode(fs, ino);
     if (!n)
         return -2;
-    if (!phys || offset % TMPFS_PAGE || offset >= (uint64_t)n->stat.st_size ||
-        (n->stat.st_mode & LINUX_S_IFMT) != LINUX_S_IFREG)
+    if (!phys || offset % TMPFS_PAGE || offset >= (uint64_t)n->stat.size ||
+        (n->stat.mode & S_IFMT) != S_IFREG)
         return -22;
     struct tmpfs_page *p;
     int ret = tmpfs_page_get(fs, n, offset / TMPFS_PAGE, &p);
@@ -812,13 +812,13 @@ static void tmpfs_mark_access(struct tmpfs_inode *inode,uint64_t flags)
     if(flags&(MS_NOATIME|MS_RDONLY))return;
     if(tmpfs_dir(inode) && (flags&MS_NODIRATIME))return;
     struct linux_timespec now=tmpfs_now();
-    struct linux_stat_abi *st=&inode->stat;
-    if(!(flags&MS_RELATIME) || st->atime_sec<st->mtime_sec || st->atime_sec<st->ctime_sec ||
-       (st->atime_sec==st->mtime_sec && st->atime_nsec<=st->mtime_nsec) ||
-       (st->atime_sec==st->ctime_sec && st->atime_nsec<=st->ctime_nsec) ||
-       (now.tv_sec>=st->atime_sec && (uint64_t)now.tv_sec-(uint64_t)st->atime_sec>=86400)) {
-        st->atime_sec=now.tv_sec;
-        st->atime_nsec=now.tv_nsec;
+    struct kstat *st=&inode->stat;
+    if(!(flags&MS_RELATIME) || st->atime.tv_sec<st->mtime.tv_sec || st->atime.tv_sec<st->ctime.tv_sec ||
+       (st->atime.tv_sec==st->mtime.tv_sec && st->atime.tv_nsec<=st->mtime.tv_nsec) ||
+       (st->atime.tv_sec==st->ctime.tv_sec && st->atime.tv_nsec<=st->ctime.tv_nsec) ||
+       (now.tv_sec>=st->atime.tv_sec && (uint64_t)now.tv_sec-(uint64_t)st->atime.tv_sec>=86400)) {
+        st->atime.tv_sec=now.tv_sec;
+        st->atime.tv_nsec=now.tv_nsec;
     }
 }
 
@@ -840,14 +840,14 @@ int tmpfs_read_with_flags(struct tmpfs_super *fs, uint32_t ino, uint64_t offset,
     struct tmpfs_inode *n = tmpfs_inode(fs, ino);
     if (!n)
         return -2;
-    if ((n->stat.st_mode & LINUX_S_IFMT) != LINUX_S_IFREG)
+    if ((n->stat.mode & S_IFMT) != S_IFREG)
         return tmpfs_dir(n) ? -21 : -22;
     if (!buffer && length)
         return -22;
-    if (offset >= (uint64_t)n->stat.st_size)
+    if (offset >= (uint64_t)n->stat.size)
         return 0;
-    if (length > (uint64_t)n->stat.st_size - offset)
-        length = n->stat.st_size - offset;
+    if (length > (uint64_t)n->stat.size - offset)
+        length = n->stat.size - offset;
     int ret = 0;
     while (total < length) {
         uint64_t pos = offset + total;
@@ -890,7 +890,7 @@ int tmpfs_write(struct tmpfs_super *fs, uint32_t ino, uint64_t offset, const voi
     struct tmpfs_inode *n = tmpfs_inode(fs, ino);
     if (!n)
         return -2;
-    if ((n->stat.st_mode & LINUX_S_IFMT) != LINUX_S_IFREG)
+    if ((n->stat.mode & S_IFMT) != S_IFREG)
         return tmpfs_dir(n) ? -21 : -22;
     if (!buffer && length)
         return -22;
@@ -911,8 +911,8 @@ int tmpfs_write(struct tmpfs_super *fs, uint32_t ino, uint64_t offset, const voi
         total += take;
     }
     if (total) {
-        if (offset + total > (uint64_t)n->stat.st_size)
-            n->stat.st_size = offset + total;
+        if (offset + total > (uint64_t)n->stat.size)
+            n->stat.size = offset + total;
         tmpfs_changed(n, true);
     }
     if (done)
@@ -926,11 +926,11 @@ int tmpfs_truncate(struct tmpfs_super *fs, uint32_t ino, uint64_t length)
     struct tmpfs_inode *n = tmpfs_inode(fs, ino);
     if (!n)
         return -2;
-    if ((n->stat.st_mode & LINUX_S_IFMT) != LINUX_S_IFREG)
+    if ((n->stat.mode & S_IFMT) != S_IFREG)
         return tmpfs_dir(n) ? -21 : -22;
     if (length > INT64_MAX)
         return -27;
-    if (length <= (uint64_t)n->stat.st_size) {
+    if (length <= (uint64_t)n->stat.size) {
         struct tmpfs_page *tail = length % TMPFS_PAGE ? tmpfs_page_find(n, length / TMPFS_PAGE) : NULL;
         if (tail) {
             int ret = shmem_page_restore(&tail->backing);
@@ -938,7 +938,7 @@ int tmpfs_truncate(struct tmpfs_super *fs, uint32_t ino, uint64_t length)
         }
         struct storage_node node;
         tmpfs_node(fs, n, &node);
-        n->stat.st_size = length;
+        n->stat.size = length;
         /* Revoke PTEs, including COW copies, before dropping file-page refs. */
         sched_truncate_file_mappings(&node, length);
         for (unsigned i = 0; i < TMPFS_HASH; ++i) {
@@ -951,7 +951,7 @@ int tmpfs_truncate(struct tmpfs_super *fs, uint32_t ino, uint64_t length)
                     shmem_page_release(&p->backing);
                     kernel_free(p);
                     --fs->used_pages;
-                    n->stat.st_blocks -= TMPFS_PAGE / 512;
+                    n->stat.blocks -= TMPFS_PAGE / 512;
                 } else {
                     link = &p->next;
                 }
@@ -961,7 +961,7 @@ int tmpfs_truncate(struct tmpfs_super *fs, uint32_t ino, uint64_t length)
             __builtin_memset((uint8_t *)mm_phys_to_virt(tail->backing.physical) + length % TMPFS_PAGE,
                              0, TMPFS_PAGE - length % TMPFS_PAGE);
     }
-    n->stat.st_size = length;
+    n->stat.size = length;
     tmpfs_changed(n, true);
     return 0;
 }
@@ -979,7 +979,7 @@ void tmpfs_drop(struct tmpfs_super *fs, uint32_t ino)
     if (!n || !n->refs)
         return;
     --n->refs;
-    if (!n->refs && !n->stat.st_nlink)
+    if (!n->refs && !n->stat.nlink)
         tmpfs_free_inode(fs, n);
 }
 static void tmpfs_remove(struct tmpfs_super *fs, struct tmpfs_inode *parent, struct tmpfs_entry **link)
@@ -988,18 +988,18 @@ static void tmpfs_remove(struct tmpfs_super *fs, struct tmpfs_inode *parent, str
     struct tmpfs_inode *n = e->inode;
     *link = e->next;
     kernel_free(e);
-    parent->stat.st_size -= 20;
+    parent->stat.size -= 20;
     if (tmpfs_dir(n)) {
-        --parent->stat.st_nlink;
-        n->stat.st_nlink = 0;
+        --parent->stat.nlink;
+        n->stat.nlink = 0;
     } else {
-        if (n->stat.st_nlink > 1)
+        if (n->stat.nlink > 1)
             --fs->used_inodes;
-        --n->stat.st_nlink;
+        --n->stat.nlink;
     }
     tmpfs_changed(parent, true);
     tmpfs_changed(n, false);
-    if (!n->refs && !n->stat.st_nlink)
+    if (!n->refs && !n->stat.nlink)
         tmpfs_free_inode(fs, n);
 }
 /** @brief Validate one mutation component and select its exact parent inode.
@@ -1015,7 +1015,7 @@ static int tmpfs_mutation_parent(struct tmpfs_super *fs,uint32_t ino,const char 
     int rc = tmpfs_validate_name(name);
     if (rc) return rc;
     struct tmpfs_inode *parent=tmpfs_inode(fs,ino);
-    if(!parent || !parent->stat.st_nlink)return -2;
+    if(!parent || !parent->stat.nlink)return -2;
     if(!tmpfs_dir(parent))return -20;
     *out=parent;return 0;
 }
@@ -1045,7 +1045,7 @@ int tmpfs_unlink(struct tmpfs_super *fs,const char *path,bool directory)
     if(fs->flags&MS_RDONLY)return -30;
     char name[LINUX_NAME_MAX + 1];struct tmpfs_inode *parent;
     int ret=tmpfs_walk(fs,path,true,&parent,name);
-    return ret ? ret : tmpfs_unlink_child(fs,(uint32_t)parent->stat.st_ino,name,directory);
+    return ret ? ret : tmpfs_unlink_child(fs,(uint32_t)parent->stat.ino,name,directory);
 }
 int tmpfs_link_child(struct tmpfs_super *fs,uint32_t ino,uint32_t parent_ino,const char *name)
 {
@@ -1057,12 +1057,12 @@ int tmpfs_link_child(struct tmpfs_super *fs,uint32_t ino,uint32_t parent_ino,con
     if (ret)
         return ret;
     struct tmpfs_inode *n=tmpfs_inode(fs,ino);
-    if(!n || !n->stat.st_nlink)return -2;
+    if(!n || !n->stat.nlink)return -2;
     if (tmpfs_dir(n))
         return -1;
     if (*tmpfs_find(parent, name))
         return -17;
-    if (n->stat.st_nlink >= UINT32_MAX)
+    if (n->stat.nlink >= UINT32_MAX)
         return -31;
     /* tmpfs pins dentries: Linux charges additional hardlinks to nr_inodes. */
     if (fs->max_inodes && fs->used_inodes >= fs->max_inodes)
@@ -1071,7 +1071,7 @@ int tmpfs_link_child(struct tmpfs_super *fs,uint32_t ino,uint32_t parent_ino,con
     if (!e)
         return -12;
     ++fs->used_inodes;
-    ++n->stat.st_nlink;
+    ++n->stat.nlink;
     tmpfs_attach(parent, e);
     tmpfs_changed(n, false);
     return 0;
@@ -1087,13 +1087,13 @@ int tmpfs_link_tmpfile_child(struct tmpfs_super *fs,uint32_t ino,uint32_t parent
     ret=tmpfs_mutation_parent(fs,parent_ino,name,&parent);
     if(ret)return ret;
     struct tmpfs_inode *inode=tmpfs_inode(fs,ino);
-    if(!inode || inode->stat.st_nlink)return -2;
-    if((inode->stat.st_mode&LINUX_S_IFMT)!=LINUX_S_IFREG)return -1;
+    if(!inode || inode->stat.nlink)return -2;
+    if((inode->stat.mode&S_IFMT)!=S_IFREG)return -1;
     if(*tmpfs_find(parent,name))return -17;
-    if(inode->stat.st_nlink>=UINT32_MAX)return -31;
+    if(inode->stat.nlink>=UINT32_MAX)return -31;
     struct tmpfs_entry *entry=tmpfs_entry_new(parent,name,inode);
     if(!entry)return -12;
-    inode->stat.st_nlink=1;
+    inode->stat.nlink=1;
     tmpfs_attach(parent,entry);
     tmpfs_changed(parent,true);
     tmpfs_changed(inode,false);
@@ -1107,7 +1107,7 @@ int tmpfs_link(struct tmpfs_super *fs,const char *old_path,const char *new_path)
     int ret=tmpfs_walk(fs,old_path,false,&node,NULL);
     if(!ret && tmpfs_dir(node))ret=-1;
     if(!ret)ret=tmpfs_walk(fs,new_path,true,&parent,name);
-    return ret ? ret : tmpfs_link_child(fs,(uint32_t)node->stat.st_ino,(uint32_t)parent->stat.st_ino,name);
+    return ret ? ret : tmpfs_link_child(fs,(uint32_t)node->stat.ino,(uint32_t)parent->stat.ino,name);
 }
 int tmpfs_rename_child(struct tmpfs_super *fs,uint32_t old_parent_ino,const char *old_name,
                          uint32_t new_parent_ino,const char *new_name)
@@ -1152,9 +1152,9 @@ int tmpfs_rename_child(struct tmpfs_super *fs,uint32_t old_parent_ino,const char
     struct tmpfs_entry *e = *old;
     *old = e->next;
     kernel_free(e);
-    old_parent->stat.st_size -= 20;
+    old_parent->stat.size -= 20;
     if (tmpfs_dir(n))
-        --old_parent->stat.st_nlink;
+        --old_parent->stat.nlink;
     tmpfs_attach(new_parent, replacement);
     tmpfs_changed(old_parent, true);
     tmpfs_changed(n, false);
@@ -1168,8 +1168,8 @@ int tmpfs_rename(struct tmpfs_super *fs,const char *old_path,const char *new_pat
     struct tmpfs_inode *old_parent,*new_parent;
     int ret=tmpfs_walk(fs,old_path,true,&old_parent,old_name);
     if(!ret)ret=tmpfs_walk(fs,new_path,true,&new_parent,new_name);
-    return ret ? ret : tmpfs_rename_child(fs,(uint32_t)old_parent->stat.st_ino,old_name,
-        (uint32_t)new_parent->stat.st_ino,new_name);
+    return ret ? ret : tmpfs_rename_child(fs,(uint32_t)old_parent->stat.ino,old_name,
+        (uint32_t)new_parent->stat.ino,new_name);
 }
 /** @brief Select a directory entry and advance a local cursor.
  * @param dir Live directory. @param cursor Entry cookie, updated on selection.
@@ -1208,7 +1208,7 @@ static int tmpfs_read_dirent(struct tmpfs_super *fs, uint32_t ino, uint64_t *off
         return -2;
     if (!tmpfs_dir(n))
         return -20;
-    if (!n->stat.st_nlink)
+    if (!n->stat.nlink)
         return -2;
     uint64_t next = *offset;
     for (;;) {
@@ -1265,17 +1265,17 @@ int tmpfs_readlink(struct tmpfs_super *fs, uint32_t ino, void *buffer, uint32_t 
     struct tmpfs_inode *n = tmpfs_inode(fs, ino);
     if (!n)
         return -2;
-    if ((n->stat.st_mode & LINUX_S_IFMT) != LINUX_S_IFLNK)
+    if ((n->stat.mode & S_IFMT) != S_IFLNK)
         return -22;
-    if (length > (uint64_t)n->stat.st_size)
-        length = n->stat.st_size;
+    if (length > (uint64_t)n->stat.size)
+        length = n->stat.size;
     if (length)
         __builtin_memcpy(buffer, n->target, length);
     if (done)
         *done = length;
     return 0;
 }
-int tmpfs_stat(struct tmpfs_super *fs, uint32_t ino, struct linux_stat_abi *out)
+int tmpfs_stat(struct tmpfs_super *fs, uint32_t ino, struct kstat *out)
 {
     struct tmpfs_inode *n = tmpfs_inode(fs, ino);
     if (!n)
@@ -1291,12 +1291,12 @@ int tmpfs_permissions(struct tmpfs_super *fs, uint32_t ino, struct reliefos_perm
     if (write) {
         if (fs->flags & MS_RDONLY)
             return -30;
-        n->stat.st_mode = (n->stat.st_mode & LINUX_S_IFMT) | (value->mode & 07777);
-        n->stat.st_uid = value->uid;
-        n->stat.st_gid = value->gid;
+        n->stat.mode = (n->stat.mode & S_IFMT) | (value->mode & 07777);
+        n->stat.uid.val = value->uid;
+        n->stat.gid.val = value->gid;
         tmpfs_changed(n, false);
     } else
-        *value = (struct reliefos_permissions){n->stat.st_mode & 07777, n->stat.st_uid, n->stat.st_gid};
+        *value = (struct reliefos_permissions){n->stat.mode & 07777, n->stat.uid.val, n->stat.gid.val};
     return 0;
 }
 /** @brief Update timestamps on a live RAM inode.
@@ -1314,12 +1314,12 @@ int tmpfs_utimens(struct tmpfs_super *fs,uint32_t ino,const struct linux_timespe
     if (fs->flags & MS_RDONLY)
         return -30;
     if (atime) {
-        n->stat.atime_sec = atime->tv_sec;
-        n->stat.atime_nsec = atime->tv_nsec;
+        n->stat.atime.tv_sec = atime->tv_sec;
+        n->stat.atime.tv_nsec = atime->tv_nsec;
     }
     if (mtime) {
-        n->stat.mtime_sec = mtime->tv_sec;
-        n->stat.mtime_nsec = mtime->tv_nsec;
+        n->stat.mtime.tv_sec = mtime->tv_sec;
+        n->stat.mtime.tv_nsec = mtime->tv_nsec;
     }
     if (update_ctime && (atime || mtime))
         tmpfs_changed(n, false);
@@ -1328,9 +1328,9 @@ int tmpfs_utimens(struct tmpfs_super *fs,uint32_t ino,const struct linux_timespe
 /** @brief Report tmpfs geometry, quotas and the Linux component limit.
  * @param fs Borrowed live filesystem. @param out Required statfs destination.
  */
-void tmpfs_statfs(struct tmpfs_super *fs, struct linux_statfs_abi *out)
+void tmpfs_statfs(struct tmpfs_super *fs, struct kstatfs *out)
 {
-    *out = (struct linux_statfs_abi){
+    *out = (struct kstatfs){
         .f_type = 0x01021994,
         .f_bsize = TMPFS_PAGE,
         .f_frsize = TMPFS_PAGE,
@@ -1340,10 +1340,10 @@ void tmpfs_statfs(struct tmpfs_super *fs, struct linux_statfs_abi *out)
         .f_files = fs->max_inodes,
         .f_ffree = fs->max_inodes ? fs->max_inodes - fs->used_inodes : 0,
         .f_namelen = LINUX_NAME_MAX,
-        .f_flags = LINUX_ST_VALID |
+        .f_flags = ST_VALID |
                    (fs->flags & (MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_NOATIME | MS_NODIRATIME)) |
-                   ((fs->flags & MS_RELATIME) ? LINUX_ST_RELATIME : 0)};
-    out->f_fsid[0] = fs->volume + 1;
+                   ((fs->flags & MS_RELATIME) ? ST_RELATIME : 0)};
+    out->f_fsid.val[0] = fs->volume + 1;
 }
 void tmpfs_set_flags(struct tmpfs_super *fs, uint64_t flags) { fs->flags = flags; }
 

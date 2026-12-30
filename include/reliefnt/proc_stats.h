@@ -3,9 +3,9 @@
 #define RELIEFNT_PROC_STATS_H
 #include <reliefnt/types.h>
 #include <reliefnt/text_stream.h>
-struct task;
+struct task_struct;
 struct task_file;
-struct net_namespace;
+struct net;
 struct linux_timespec;
 /** @brief Emit specialized eventfd/timerfd/epoll details without consuming events.
  * @param file Borrowed canonical OFD. @param s Required output.
@@ -40,7 +40,7 @@ void sched_cpu_times(uint64_t *user, uint64_t *system, uint64_t *idle, uint32_t 
  * Takes scheduler_lock internally; caller must not hold it. No allocation,
  * I/O or ownership transfer.
  */
-void sched_task_cpu_times(const struct task *task, bool process, uint64_t *user, uint64_t *system);
+void sched_task_cpu_times(const struct task_struct *task, bool process, uint64_t *user, uint64_t *system);
 /** @brief Query a current process/thread CPU clock using scheduler accounting.
  * @param clock CLOCK_PROCESS_CPUTIME_ID or CLOCK_THREAD_CPUTIME_ID.
  * @param resolution Return the accounting tick resolution when true.
@@ -54,13 +54,11 @@ int sched_cpu_clock_get(int32_t clock, bool resolution, struct linux_timespec *v
 /** @brief Count live OFDs independently of descriptor aliases or task tables.
  * @return Allocated canonical/inline descriptions, execution-owned snapshot. */
 uint64_t proc_open_file_count(void);
+/** @brief Test the global open-file limit for an accounted allocation. */
+bool file_max_reached(void);
 /** @brief Account a terminal/temporary OFD ownership change.
  * @param delta Plus/minus one. Execution-owned; no references escape. */
 void proc_account_file(int delta);
-/** @brief Read enforced pipe resource policies without changing them.
- * @param index Zero=max bytes, one=soft pages, two=hard pages.
- * @return Real configured scalar; serialized by execution ownership. */
-uint64_t proc_pipe_policy(unsigned index);
 struct sched_proc_stats {
     uint64_t created, switches;
     uint32_t last_pid, tasks, running, blocked;
@@ -74,23 +72,22 @@ void sched_proc_snapshot(struct sched_proc_stats *out);
  * @return Zero or ENOENT. Caller holds kernel execution ownership.
  */
 int net_proc_emit(struct text_stream *s, const char *leaf);
-struct net_namespace;
 /** @brief Render a borrowed network scope without changing the current task.
  * @param s Output slice. @param leaf Proc/net name. @param ns Retained scope.
  * @return Zero or negative errno. Caller holds execution ownership.
  */
-int net_proc_emit_ns(struct text_stream *s, const char *leaf, struct net_namespace *ns);
+int net_proc_emit_ns(struct text_stream *s, const char *leaf, struct net *ns);
 /** @brief Emit IPv4 UDP rows in the selected network, without pointers.
  * @param ns Borrowed network, NULL for the initial network.
  * @param s Required stream; no references escape or hardware is polled.
  * Caller holds execution ownership.
  */
-void net_udp_proc_emit(struct net_namespace *ns, struct text_stream *s);
+void net_udp_proc_emit(struct net *ns, struct text_stream *s);
 /** @brief Emit successful local UDP delivery counters without polling devices.
  * @param ns Borrowed network, NULL for the initial network.
  * @param s Required output stream; caller holds execution ownership.
  */
-void net_loopback_proc_emit(struct net_namespace *ns, struct text_stream *s);
+void net_loopback_proc_emit(struct net *ns, struct text_stream *s);
 /** @brief Emit UNIX sockets from the caller's network namespace without pointers.
  * @param s Required output stream; abstract names use the Linux @ convention.
  */
@@ -101,10 +98,6 @@ void unix_proc_emit(struct text_stream *s);
  * lock spans device callbacks; no provider address is exposed.
  */
 int block_proc_emit(struct text_stream *s, bool statistics);
-/** @brief Emit per-CPU interrupt vector counts without taking execution locks.
- * @param s Required output stream; atomic approximate IRQ-safe snapshots.
- */
-void irq_proc_emit(struct text_stream *s);
 /** @brief Sum actual delivered external interrupt vectors across all CPUs.
  * @return Monotonic count modulo uint64_t; no allocation, references or locks.
  */
@@ -117,8 +110,8 @@ struct net_proc_counters {
 void net_device_counters(struct net_proc_counters *out);
 /** @brief Emit cached ARP neighbours under execution ownership, without probing.
  * @param s Required output stream. */
-struct net_namespace;
-void net_arp_proc_emit(struct net_namespace *ns, struct text_stream *s);
+struct net;
+void net_arp_proc_emit(struct net *ns, struct text_stream *s);
 struct mm_proc_stats {
     uint64_t allocated, freed, faults;
 };

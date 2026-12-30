@@ -3,7 +3,7 @@
 #include "mount_internal.h"
 
 struct vfs_exec_source {
-    struct vfs_path path;
+    struct path path;
     struct storage_node node;
     struct storage_inode_ref *inode;
 #ifdef CONFIG_FUSE_FS
@@ -13,7 +13,7 @@ struct vfs_exec_source {
     bool denied_write;
 };
 
-int vfs_exec_source_open(const struct vfs_path *path,struct vfs_exec_source **out)
+int vfs_exec_source_open(const struct path *path,struct vfs_exec_source **out)
 {
     if(!out)return -EINVAL;*out=NULL;
     const struct storage_node *node=vfs_path_node(path);
@@ -23,10 +23,10 @@ int vfs_exec_source_open(const struct vfs_path *path,struct vfs_exec_source **ou
     int rc=storage_inode_get(node,&source->inode);
     if(!rc && !source->inode)rc=-EOPNOTSUPP;
     if(!rc){rc=storage_inode_deny_write(source->inode);if(!rc)source->denied_write=true;}
-    struct linux_stat_abi status;
+    struct kstat status;
     if(!rc)rc=vfs_path_stat(path,&status);
-    if(!rc && status.st_size<0)rc=-EIO;
-    if(!rc)source->node.size=(uint64_t)status.st_size;
+    if(!rc && status.size<0)rc=-EIO;
+    if(!rc)source->node.size=(uint64_t)status.size;
 #ifdef CONFIG_FUSE_FS
     if (!rc && (node->flags&STORAGE_NODE_FLAG_FUSE))
         rc=vfs_file_open(path,0,&source->file);
@@ -72,7 +72,7 @@ int vfs_exec_source_read(const struct vfs_exec_source *source,uint64_t offset,
 #ifdef CONFIG_FUSE_FS
     if (source->file) return vfs_file_read(source->file,offset,buffer,capacity,read);
 #endif
-    struct vfs_mount *mount=source->path.mount;
+    struct mount *mount=real_mount(source->path.mnt);
     if(!mount->ops->read)return -EOPNOTSUPP;
     int rc=mount->ops->read(mount->context,&source->node,offset,buffer,capacity,read,vfs_path_mount_flags(&source->path));
     if(*read>capacity){*read=0;return -EIO;}
@@ -81,7 +81,7 @@ int vfs_exec_source_read(const struct vfs_exec_source *source,uint64_t offset,
 
 /** @brief Borrow an immutable executable path without acquiring references.
  * @param source Live retained source or NULL. @return Path valid through source lifetime. */
-const struct vfs_path *vfs_exec_source_path(const struct vfs_exec_source *source)
+const struct path *vfs_exec_source_path(const struct vfs_exec_source *source)
 {
     return source ? &source->path : NULL;
 }

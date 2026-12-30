@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: Apache-2.0
+# Linux exports the USB core methods used by host drivers as GPL-only.
+# Keep the Apache-2.0 hosts built in, with their actual license metadata.
+config USB_XHCI_HCD
+    bool "xHCI HCD (USB 3.0) support"
+    default y
+    help
+      PCI xHCI support. The USB 2 and SuperSpeed root hubs share a controller
+      and support control, bulk and interrupt requests. Isochronous transfers
+      and streams are not supported.
+
+config USB_EHCI_HCD
+    bool "EHCI HCD (USB 2.0) support"
+    default y
+    help
+      High-speed USB 2.0 host controller support. Full- and low-speed root
+      ports use companion controllers. Downstream hubs use split transactions.
+
+config USB_UHCI_HCD
+    bool "UHCI HCD (most Intel and VIA support)"
+    default y
+    help
+      PCI UHCI host controller with USB 1.1 control, bulk and interrupt
+      transfers.

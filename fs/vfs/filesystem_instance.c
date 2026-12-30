@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "../../block/core/storage_internal.h"
 #include "../operations.h"
-#include <reliefnt/fs_type.h>
 #include <reliefnt/storage_context.h>
 #include <reliefnt/export.h>
 
@@ -14,7 +13,7 @@ void storage_destroy_filesystem(struct storage_volume *volume)
 {
     if(!volume)return;
     if(volume->fs_ops && volume->fs_ops->destroy)volume->fs_ops->destroy(volume);
-    volume->fs_ops=NULL;fs_type_put(&volume->fs_type);
+    volume->fs_ops=NULL;put_filesystem(volume->fs_type);volume->fs_type=NULL;
     volume->filesystem=STORAGE_FILESYSTEM_NONE;
     volume->vfs_managed=false;
 }
@@ -42,13 +41,15 @@ void storage_destroy_volume(struct storage_volume *volume)
 int storage_mount_filesystem(struct storage_volume *volume,const char *name)
 {
     if(!volume || !name)return -EINVAL;
-    if(volume->ready || volume->fs_type.type || volume->fs_ops)return -EBUSY;
-    struct fs_type_ref ref={0};int rc=fs_type_get(name,&ref);if(rc)return rc;
-    const struct storage_filesystem_ops *ops=ref.type->storage;
-    if(!ops || !ops->mount || !ops->root || !ops->lookup){fs_type_put(&ref);return -EOPNOTSUPP;}
+    if(volume->ready || volume->fs_type || volume->fs_ops)return -EBUSY;
+    struct file_system_type *ref = get_fs_type(name);
+    if (!ref) return -ENODEV;
+    const struct storage_filesystem_ops *ops = ref->init_fs_context == storage_init_fs_context ?
+        container_of(ref, struct block_filesystem, type)->storage : NULL;
+    if(!ops || !ops->mount || !ops->root || !ops->lookup){put_filesystem(ref);return -EOPNOTSUPP;}
     volume->fs_ops=ops;volume->fs_type=ref;
     struct storage_volume *previous=g_active_volume;g_active_volume=volume;
-    rc=ops->mount(volume);
+    int rc=ops->mount(volume);
     if(rc)storage_destroy_filesystem(volume);
     else volume->vfs_managed=true;
     g_active_volume=previous;return rc;
@@ -64,7 +65,7 @@ int storage_mount_filesystem(struct storage_volume *volume,const char *name)
 int storage_mount_whole_filesystem(struct storage_volume *volume,uint32_t disk,const char *name)
 {
     if(!volume || !name || !name[0] || volume->ready || volume->device_ref.device ||
-       volume->fs_type.type || volume->fs_ops)return -EINVAL;
+       volume->fs_type || volume->fs_ops)return -EINVAL;
     if(disk>=g_install_disk_count || !g_install_disks[disk].present)return -ENODEV;
     int rc=storage_volume_from_install_disk(volume,&g_install_disks[disk]);
     struct block_device_info info;
@@ -95,7 +96,7 @@ int storage_mount_whole_filesystem(struct storage_volume *volume,uint32_t disk,c
  * The caller's retry flags are restored; no pathname or registry callback lock.
  */
 int storage_block_get_tree(const char *name,const struct fs_mount_request *request,
-                             struct vfs_mount **out)
+                             struct mount **out)
 {
     if(!out)return -EINVAL;*out=NULL;
     if(!name || !request || !request->source_node)return -EINVAL;

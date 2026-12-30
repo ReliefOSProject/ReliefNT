@@ -1,5 +1,6 @@
 #include "../../block/core/storage_internal.h"
 #include <reliefnt/mm.h>
+#include <reliefnt/devfs.h>
 #include <reliefnt/paging.h>
 
 /** @brief Retire unpublished discovery instances before a boot-only reset.
@@ -45,33 +46,13 @@ static int storage_path_append_text(char *path, uint32_t capacity, uint32_t *pos
     return 0;
 }
 
-static int storage_append_disk_suffix(char *out, uint32_t capacity, uint32_t *position,
-                                    uint32_t index)
-{
-    char letters[8];
-    uint32_t count = 0;
-    for (;;) {
-        if (count >= sizeof(letters)) return -22;
-        letters[count++] = (char)('a' + (index % 26u));
-        if (index < 26u) break;
-        index = index / 26u - 1u;
-    }
-    while (count) {
-        if (*position + 1u >= capacity) return -22;
-        out[(*position)++] = letters[--count];
-    }
-    out[*position] = 0;
-    return 0;
-}
-
 /** @brief Format a standard name from immutable core disk/optical identity.
  * @param disk_id Reserved disk slot or flagged optical minor.
  * @param partition_index GPT slot, or -1 for a whole device (required for sr).
  * @param out Writable capacity-byte output. @param capacity Nonzero bytes.
  * @return Zero or -ENOENT/-EINVAL. Execution ownership; observes scalar records
  * without allocation, provider callback, hardware access or code reference.
- * Legacy endpoint hints may reuse unused names; USB replug receives a new
- * dynamic name, while old inode dev_t stays unchanged.
+ * The driver assigns the disk name before device_add_disk publishes it.
  */
 int storage_disk_device_name(uint32_t disk_id, int32_t partition_index,
                              char *out, uint32_t capacity)
@@ -89,31 +70,18 @@ int storage_disk_device_name(uint32_t disk_id, int32_t partition_index,
         !g_install_disks[disk_id].present) return -2;
     disk = &g_install_disks[disk_id];
     out[0] = 0;
-    if(disk->transport==STORAGE_TRANSPORT_MAPPER) {
-        if(partition_index!=-1)return -ENOENT;
-        if(storage_path_append_text(out,capacity,&position,"/dev/dm-"))return -EINVAL;
-        return storage_path_append_u32(out,capacity,&position,disk->name_index);
-    }
-    if(disk->transport==STORAGE_TRANSPORT_MEMORY) {
+    if (disk->disk_name[0]) {
+        if (storage_path_append_text(out,capacity,&position,"/dev/") ||
+            storage_path_append_text(out,capacity,&position,disk->disk_name)) return -EINVAL;
+    } else if(disk->transport==STORAGE_TRANSPORT_MEMORY) {
         if(partition_index!=-1)return -2;
         if(storage_path_append_text(out,capacity,&position,"/dev/ram") ||
            storage_path_append_u32(out,capacity,&position,disk->name_index))return -22;
-    } else if (disk->transport == STORAGE_TRANSPORT_NVME) {
-        if (storage_path_append_text(out, capacity, &position, "/dev/nvme") < 0 ||
-            storage_path_append_u32(out, capacity, &position,
-                                    disk->nvme_controller_index) < 0 ||
-            storage_path_append_text(out, capacity, &position, "n") < 0 ||
-            storage_path_append_u32(out, capacity, &position, disk->nvme_nsid) < 0)
-            return -22;
     } else {
-        const char *prefix = disk->transport == STORAGE_TRANSPORT_VIRTIO ? "/dev/vd" : "/dev/sd";
-        if (storage_path_append_text(out, capacity, &position, prefix) < 0 ||
-            storage_append_disk_suffix(out, capacity, &position,
-                                     disk->name_index) < 0)
-            return -22;
+        return -ENOENT;
     }
     if (partition_index >= 0) {
-        if (disk->transport == STORAGE_TRANSPORT_NVME &&
+        if (position && out[position - 1] >= '0' && out[position - 1] <= '9' &&
             storage_path_append_text(out, capacity, &position, "p") < 0)
             return -22;
         if (storage_path_append_u32(out, capacity, &position,
@@ -134,26 +102,17 @@ int storage_disk_device_name(uint32_t disk_id, int32_t partition_index,
 int storage_parse_block_name(const char *name, uint32_t *disk_id,
                              int32_t *partition_index)
 {
-    char candidate[RELIEFOS_FS_PATH_LEN];
-    if (!name || !disk_id || !partition_index) return -22;
-    int refreshed=storage_refresh_disks();
-    for (uint32_t i = 0; i < g_install_disk_count; ++i) {
-        for (int32_t part = -1; part < (int32_t)RELIEFOS_DISK_MAX_PARTITIONS; ++part) {
-            if (storage_disk_device_name(i, part, candidate, sizeof(candidate)) < 0) continue;
-            if (!storage_text_eq(name, candidate + 5)) continue;
-            *disk_id = i;
-            *partition_index = part;
-            return 0;
-        }
-    }
-    uint64_t cursor=0;uint32_t optical;int rc;
-    while((rc=storage_optical_next(&cursor,&optical))>0) {
-        if(!storage_disk_device_name(optical,-1,candidate,sizeof(candidate)) && storage_text_eq(name,candidate+5)) {
-            *disk_id=optical;*partition_index=-1;return 0;
-        }
-    }
-    if(rc<0)return rc;
-    return refreshed ? refreshed : -22;
+    if (!name || !disk_id || !partition_index)
+        return -EINVAL;
+    struct storage_node node;
+    int rc = devtmpfs_lookup_node(name, &node);
+    if (rc)
+        return rc;
+    if (!(node.flags & STORAGE_NODE_FLAG_DEV_BLOCK))
+        return -ENOTBLK;
+    *disk_id = STORAGE_BLOCK_DISK_ID(node.volume_id);
+    *partition_index = STORAGE_BLOCK_PARTITION(node.volume_id);
+    return 0;
 }
 
 /** @brief Select an ext-family root provider from bounded feature metadata.

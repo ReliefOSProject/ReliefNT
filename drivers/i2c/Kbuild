@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+obj-y := i2c-core-base.o i2c-core-smbus.o busses/
+obj-$(CONFIG_I2C_CHARDEV) += i2c-dev.o
+obj-$(CONFIG_ACPI) += i2c-core-acpi.o
+include $(srctree)/scripts/Makefile.module

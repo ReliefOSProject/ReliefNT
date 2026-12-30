@@ -39,7 +39,8 @@ find "$src/include" "$src/scripts" "$src/LICENSES" -type l -print > "$work/symli
 [ ! -s "$work/symlinks" ] || die 'symlink in SDK source inventory'
 rm "$work/symlinks"
 cp -R "$src/include" "$src/scripts" "$src/LICENSES" "$work/"
-cp "$src/LICENSE" "$work/LICENSE"
+cp "$src/LICENSE" "$src/NOTICE" "$work/"
+sh "$src/scripts/install-licenses.sh" "$src" "$work/LICENSES" headers
 cp "$src/scripts/Makefile.module-sdk" "$work/Makefile"
 mkdir -p "$work/include/generated" "$work/include/config" "$work/scripts/basic" "$work/scripts/mod" "$work/scripts/genksyms"
 cp "$out/.config" "$out/Module.symvers" "$work/"

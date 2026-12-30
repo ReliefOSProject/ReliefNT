@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
+config VIRTIO_BLK
+	bool "VirtIO block driver"
+	depends on VIRTIO
+	default y
+	help
+	  Attach VirtIO disks to blk-mq with one or more request queues.
+	  The Apache-2.0 driver uses GPL-only VirtIO exports and is built in.

@@ -3,7 +3,6 @@
 #include "../cluster.h"
 #include "internal.h"
 #include <reliefnt/module.h>
-#include <reliefnt/fs_type.h>
 
 /** @brief Stamp the actual FAT root for a retained VFS attachment.
  * @param volume Borrowed parsed FAT volume. @param out Required metadata output.
@@ -218,7 +217,7 @@ static int fat_native_readdir(struct storage_volume *volume,const struct storage
  * @return Zero or native metadata/I/O errno. Execution ownership required;
  * no graph/module lock spans bitmap/group reads, output unspecified on error.
  */
-static int fat_native_statfs(struct storage_volume *volume,struct linux_statfs_abi *value)
+static int fat_native_statfs(struct storage_volume *volume,struct kstatfs *value)
 {
     int ret=0;
     value->f_type = 0x4d44;
@@ -412,12 +411,12 @@ static int fat_native_create(struct storage_volume *volume,const struct storage_
 {
     (void)value;(void)target;(void)umask;
     if(parent->type!=RELIEFOS_FS_TYPE_DIR)return -ENOTDIR;
-    if((mode&LINUX_S_IFMT)==LINUX_S_IFREG) {
+    if((mode&S_IFMT)==S_IFREG) {
         int rc=fat_native_lookup(volume,parent,name,out);
         if(!rc)return -EEXIST;if(rc!=-ENOENT)return rc;
         return fat_native_new_file(volume,parent,name,out);
     }
-    return (mode&LINUX_S_IFMT)==LINUX_S_IFDIR ? fat32_mkdir_child(parent,name,out) : -EOPNOTSUPP;
+    return (mode&S_IFMT)==S_IFDIR ? fat32_mkdir_child(parent,name,out) : -EOPNOTSUPP;
 }
 /** @brief Remove the exact verified native member, retaining open inode backing.
  * @param volume Borrowed selected/pinned instance. @param parent Actual directory.

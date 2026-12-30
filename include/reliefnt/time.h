@@ -108,9 +108,4 @@ int time_wall_clock(struct reliefos_time_info *info);
  */
 int time_set_wall_clock(uint64_t unix_seconds);
 int time_set_wall_clock_ns(uint64_t unix_seconds, uint32_t nanoseconds);
-/**
- * @brief Busy-sleep the current CPU for ms milliseconds.
- */
-void time_sleep_ms(uint64_t ms);
-
 #endif

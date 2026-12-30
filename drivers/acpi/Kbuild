@@ -1,3 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 ccflags-y += -I$(src)/uacpi/include
-obj-y := osl.o ec.o power_supply.o uacpi/
+obj-y := tables.o
+obj-$(CONFIG_ACPI) += bus.o sysfs.o sleep.o reboot.o scan.o glue.o power.o device_pm.o property.o utils.o opregion.o osl.o pci_root.o pci_irq.o ec.o resource.o acpi_platform.o uacpi/
+obj-$(CONFIG_ACPI_AC) += ac.o
+obj-$(CONFIG_ACPI_BATTERY) += battery.o

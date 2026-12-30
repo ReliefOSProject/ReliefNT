@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: Apache-2.0
+obj-y += dm.o dm-ioctl.o dm-table.o dm-target.o dm-sysfs.o dm-linear.o dm-zero.o
+include $(srctree)/scripts/Makefile.module

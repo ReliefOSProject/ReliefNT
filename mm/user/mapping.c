@@ -1,4 +1,6 @@
 #include "memory_internal.h"
+#include <linux/mm.h>
+#include <linux/file.h>
 #include <reliefnt/fuse.h>
 #include <reliefnt/shmem_page.h>
 
@@ -7,7 +9,7 @@
  * @param task Value supplied by the caller.
  * @return The value or status produced by the operation.
  */
-static uint64_t task_mmap_top(const struct task *task);
+static uint64_t task_mmap_top(const struct task_struct *task);
 
 /** @brief Check whether an interval is free of VMA reservations and backed PTEs.
  * @param task User task whose VMA store and address space are inspected.
@@ -16,14 +18,14 @@ static uint64_t task_mmap_top(const struct task *task);
  * @return 1 when valid, outside the reserved kernel hole, and unoccupied; 0 otherwise.
  * Page-table occupancy is checked through sparse owned-table traversal.
  */
-static int task_user_pages_free(const struct task *task, uint64_t start, uint64_t end);
+static int task_user_pages_free(const struct task_struct *task, uint64_t start, uint64_t end);
 
 /** @brief Find a low-to-high free anonymous mmap interval without scanning VMA spans.
  * @param task User task receiving the reservation.
  * @param len Nonzero page-rounded interval length.
  * @return First free interval base or zero when none fits below the stack.
  */
-static uint64_t task_find_mmap_region(struct task *task, uint64_t len);
+static uint64_t task_find_mmap_region(struct task_struct *task, uint64_t len);
 
 /** @brief Find a high-to-low free file mmap interval without scanning VMA spans.
  * @param task User task receiving the reservation.
@@ -31,7 +33,7 @@ static uint64_t task_find_mmap_region(struct task *task, uint64_t len);
  * @return Highest free interval base or zero when none fits below the stack.
  * File mappings remain near the stack end to leave contiguous room for heap growth.
  */
-static uint64_t task_find_file_mmap_region(struct task *task, uint64_t len);
+static uint64_t task_find_file_mmap_region(struct task_struct *task, uint64_t len);
 
 
 /**
@@ -77,7 +79,7 @@ int align_user_len(uint64_t len, uint64_t *out)
  * @param task Value supplied by the caller.
  * @return The value or status produced by the operation.
  */
-static uint64_t task_mmap_top(const struct task *task)
+static uint64_t task_mmap_top(const struct task_struct *task)
 {
     uint64_t stack_top = (task && task->stack_top) ? task->stack_top : RELIEFNT_USER_TOP - PAGE_SIZE;
     if (task && sched_task_mm(task)->initial_stack_top)
@@ -96,7 +98,7 @@ static uint64_t task_mmap_top(const struct task *task)
  * @param end Value supplied by the caller.
  * @return The value or status produced by the operation.
  */
-static int task_user_pages_free(const struct task *task, uint64_t start, uint64_t end)
+static int task_user_pages_free(const struct task_struct *task, uint64_t start, uint64_t end)
 {
     if (!task || start < RELIEFNT_USER_BASE || start >= end || end > RELIEFNT_USER_TOP) {
         return 0;
@@ -127,7 +129,7 @@ static int task_user_pages_free(const struct task *task, uint64_t start, uint64_
  * placement. Keep the end of an exclusion extending past the window so
  * even a multi-terabyte lazy reservation takes just one jump.
  */
-static uint64_t mmap_blocked_prefix(struct task *task, uint64_t base, uint64_t len, bool down)
+static uint64_t mmap_blocked_prefix(struct task_struct *task, uint64_t base, uint64_t len, bool down)
 {
     uint64_t blocked[MMAP_SEARCH_WORDS] = {0};
     uint64_t skip = 0, end = base + len;
@@ -166,7 +168,7 @@ static uint64_t mmap_blocked_prefix(struct task *task, uint64_t base, uint64_t l
  * @param down Prefer the highest available interval for file mappings.
  * @return First free base or zero. PTEs without reservations remain occupied.
  */
-static uint64_t task_find_mmap_gap(struct task *task, uint64_t len, bool down)
+static uint64_t task_find_mmap_gap(struct task_struct *task, uint64_t len, bool down)
 {
     _Static_assert(RELIEFNT_USER_MMAP_BASE == RELIEFNT_KERNEL_HOLE_START,
                    "mmap placement starts at the reserved kernel hole");
@@ -197,13 +199,13 @@ static uint64_t task_find_mmap_gap(struct task *task, uint64_t len, bool down)
 }
 
 /** @brief Pick the lowest legal start for an anonymous mapping. */
-static uint64_t task_find_mmap_region(struct task *task, uint64_t len)
+static uint64_t task_find_mmap_region(struct task_struct *task, uint64_t len)
 {
     return task_find_mmap_gap(task, len, false);
 }
 
 /** @brief Pick the highest legal start for a file mapping. */
-static uint64_t task_find_file_mmap_region(struct task *task, uint64_t len)
+static uint64_t task_find_file_mmap_region(struct task_struct *task, uint64_t len)
 {
     return task_find_mmap_gap(task, len, true);
 }
@@ -214,7 +216,7 @@ static uint64_t task_find_file_mmap_region(struct task *task, uint64_t len)
  * @return Zero or negative EAGAIN before any existing mapping is removed.
  * A memlock quota override requires initial user namespace CAP_IPC_LOCK.
  */
-static int task_future_lock_mapping(struct task *task, uint64_t start, uint64_t end,
+static int task_future_lock_mapping(struct task_struct *task, uint64_t start, uint64_t end,
                                     uint32_t *vma_flags)
 {
     uint32_t mode = mm_lock_flags(sched_task_as(task));
@@ -257,7 +259,7 @@ static int64_t mm_mmap_internal(uint64_t addr, uint64_t len, uint64_t prot,
                                 uint64_t flags, uint64_t fd, uint64_t offset,
                                 bool populate, bool tag_io_retry, uint64_t retiring)
 {
-    struct task *task = sched_current_task();
+    struct task_struct *task = sched_current_task();
     struct task_file *file = NULL;
     uint64_t mapped_len;
     uint64_t start;
@@ -268,7 +270,6 @@ static int64_t mm_mmap_internal(uint64_t addr, uint64_t len, uint64_t prot,
     int anonymous;
     int device_mapping = 0;
     int character_file_mapping = 0;
-    uint64_t device_phys = 0;
     struct device_mapping *device_backing=NULL;
     int ret;
 
@@ -311,7 +312,7 @@ static int64_t mm_mmap_internal(uint64_t addr, uint64_t len, uint64_t prot,
         if (!file) {
             return -RELIEFOS_EBADF;
         }
-        if (file->character_file) {
+        if (file->character_file || task_file_is_anon(file)) {
             if (!file_can_read(file)) return -RELIEFOS_EACCES;
             if ((flags&LINUX_MAP_SHARED) && !file_can_write(file))max_prot&=~LINUX_PROT_WRITE;
             max_prot&=~LINUX_PROT_EXEC;
@@ -325,13 +326,13 @@ static int64_t mm_mmap_internal(uint64_t addr, uint64_t len, uint64_t prot,
                  * metadata waits and fd reuse. The provider owns identity;
                  * refresh no copied bare node or diagnostic pathname. */
                 storage_set_io_async_context(false);
-                struct linux_stat_abi status;
-                int refresh=vfs_path_stat(&file->path_ref,&status);
+                struct kstat status;
+                int refresh=vfs_path_stat(&file->filp.f_path,&status);
                 if(refresh) return tag_io_retry && refresh == -RELIEFOS_EAGAIN &&
                     !(file->node.flags&STORAGE_NODE_FLAG_FUSE)
                     ? KERNEL_MMAP_FILE_IO_RETRY : refresh;
-                if(status.st_size<0)return -LINUX_EIO;
-                file->node.size=(uint64_t)status.st_size;
+                if(status.size<0)return -LINUX_EIO;
+                file->node.size=(uint64_t)status.size;
             }
             if ((flags & LINUX_MAP_SHARED) && !file_can_write(file)) {
                 max_prot &= ~LINUX_PROT_WRITE;
@@ -339,7 +340,7 @@ static int64_t mm_mmap_internal(uint64_t addr, uint64_t len, uint64_t prot,
             }
         }
         if (!character_file_mapping && !(file->flags&TASK_FILE_FLAG_DEV_NODE)) {
-            uint64_t mount_flags=vfs_path_mount_flags(&file->path_ref);
+            uint64_t mount_flags=vfs_path_mount_flags(&file->filp.f_path);
 #ifdef CONFIG_FUSE_FS
             if (file->node.flags&STORAGE_NODE_FLAG_FUSE) {
                 int rc=fuse_mmap_check(file,(flags&LINUX_MAP_SHARED)!=0);
@@ -365,41 +366,8 @@ static int64_t mm_mmap_internal(uint64_t addr, uint64_t len, uint64_t prot,
             int shm_ret = task_shm_mmap_check(file, (uint32_t)flags, (uint32_t)prot, &max_prot);
             if (shm_ret < 0) return shm_ret;
         }
-        if (!character_file_mapping &&
-            (file->flags & TASK_FILE_FLAG_DEV_NODE)) {
-            uint64_t bytes;
-            if (file->node.first_cluster == STORAGE_DEV_KIND_ZERO) {
-                anonymous = 1;
-                vma_flags = TASK_VMA_FLAG_ANON |
-                    ((flags & LINUX_MAP_SHARED) ? TASK_VMA_FLAG_SHARED : 0);
-            } else if (file->node.first_cluster == STORAGE_DEV_KIND_FB0) {
-                const struct framebuffer *fb = framebuffer_get();
-                if (!fb || !fb->available || !fb->pixels) {
-                    return -RELIEFOS_EINVAL;
-                }
-                /* The reserved VRAM includes the final partial page. */
-                bytes = align_up_page(fb->max_bytes ? fb->max_bytes
-                                                    : (uint64_t)fb->pitch * fb->height);
-                if (offset > bytes || mapped_len > bytes - offset) {
-                    return -RELIEFOS_EINVAL;
-                }
-                device_phys = mm_virt_to_phys(fb->pixels);
-                if (!device_phys || offset > UINT64_MAX - device_phys) {
-                    return -RELIEFOS_EINVAL;
-                }
-                device_phys += offset;
-                if (!paging_kernel_direct_map_range(device_phys, mapped_len) ||
-                    (device_phys & (PAGE_SIZE - 1ULL))) {
-                    return -RELIEFOS_EINVAL;
-                }
-                device_mapping = 1;
-            } else {
-                return -RELIEFOS_EINVAL;
-            }
-            if (device_mapping && !character_file_mapping) vma_flags = TASK_VMA_FLAG_DEVICE;
-        } else if (!character_file_mapping && file->node.type != RELIEFOS_FS_TYPE_FILE) {
-            return -RELIEFOS_EINVAL;
-        }
+        if (!character_file_mapping && file->node.type != RELIEFOS_FS_TYPE_FILE)
+            return -ENODEV;
     }
 
     if (flags & LINUX_MAP_FIXED_NOREPLACE) {
@@ -431,19 +399,62 @@ static int64_t mm_mmap_internal(uint64_t addr, uint64_t len, uint64_t prot,
         return (flags & LINUX_MAP_FIXED) ? -RELIEFOS_EINVAL : -RELIEFOS_ENOMEM;
     }
     if (character_file_mapping) {
-        ret=character_file_mmap(file->character_file,task,file,offset,mapped_len,(uint32_t)prot,flags,&device_backing);
-        if(ret<0)return ret;
+        struct file *filp = &file->filp;
+        if (filp->f_op && filp->f_op->mmap) {
+            static const struct vm_operations_struct empty_vm_ops;
+            struct vm_area_struct vma = {
+                .vm_ops = &empty_vm_ops,
+                .vm_start = start, .vm_end = end, .vm_file = filp,
+                .vm_pgoff = offset >> PAGE_SHIFT,
+                .vm_flags = (prot & (VM_READ | VM_WRITE | VM_EXEC)) | (max_prot << 4),
+            };
+            if (flags & LINUX_MAP_SHARED) {
+                vm_flags_set(&vma, VM_MAYSHARE);
+                if (filp->f_mode & FMODE_WRITE)
+                    vm_flags_set(&vma, VM_SHARED);
+            }
+            if (!get_file(filp)) return -RELIEFOS_EBADF;
+            ret = filp->f_op->mmap(filp, &vma);
+            if (!ret && (vma.vm_start != start || vma.vm_end != end)) {
+                if (!vma.native_mapping && vma.vm_ops && vma.vm_ops->close)
+                    vma.vm_ops->close(&vma);
+                ret = -RELIEFOS_EINVAL;
+            }
+            if (!ret && vma_is_anonymous(&vma) && !vma.native_pages && !vma.native_mapping) {
+                if (vma.vm_file)
+                    fput(vma.vm_file);
+                anonymous = 1;
+                vma_flags = TASK_VMA_FLAG_ANON | TASK_VMA_FLAG_MMAP |
+                    ((flags & LINUX_MAP_SHARED) ? TASK_VMA_FLAG_SHARED : 0);
+                max_prot &= (vma.vm_flags >> 4) & (VM_READ | VM_WRITE | VM_EXEC);
+                if (prot & ~max_prot)
+                    return -EACCES;
+                goto mapping_ready;
+            }
+            ret = device_mmap_finish(&vma, ret);
+            if (vma.vm_file) fput(vma.vm_file);
+            if (ret)
+                return ret;
+            device_backing = vma.native_mapping;
+            if (vma.vm_flags & VM_DONTDUMP) vma_flags |= TASK_VMA_FLAG_DONTDUMP;
+            max_prot &= (vma.vm_flags >> 4) & (VM_READ | VM_WRITE | VM_EXEC);
+        } else {
+            return -RELIEFOS_ENODEV;
+        }
         if(device_mapping_info(device_backing)->length<mapped_len) {
             device_mapping_put(device_backing);return -RELIEFOS_EINVAL;
         }
         max_prot &= device_mapping_info(device_backing)->max_prot;
-        device_phys=device_mapping_physical(device_backing,0);
-        if(!device_phys || (prot&~max_prot)) {
-            device_mapping_put(device_backing);return !device_phys ? -RELIEFOS_EINVAL : -RELIEFOS_EACCES;
+        uint64_t device_phys = device_mapping_physical(device_backing, 0);
+        bool unresolved = !device_phys && !device_mapping_info(device_backing)->faultable;
+        if (unresolved || (prot & ~max_prot)) {
+            device_mapping_put(device_backing);
+            return unresolved ? -RELIEFOS_EINVAL : -RELIEFOS_EACCES;
         }
         device_mapping=1;
     }
 
+mapping_ready: ;
     uint32_t lock_mode = mm_lock_flags(sched_task_as(task));
     if (task_future_lock_mapping(task, start, end, &vma_flags) < 0) {
         device_mapping_put(device_backing);
@@ -481,7 +492,10 @@ static int64_t mm_mmap_internal(uint64_t addr, uint64_t len, uint64_t prot,
         if(ret<0){device_mapping_put(device_backing);return ret;}
         for(uint64_t offset_in_view=0;offset_in_view<mapped_len;offset_in_view+=PAGE_SIZE) {
             uint64_t actual=device_mapping_physical(device_backing,offset_in_view),cache;
-            if(!actual) { device_mapping_put(device_backing);return -RELIEFOS_ENOMEM; }
+            if (!actual && !device_mapping_info(device_backing)->faultable) {
+                device_mapping_put(device_backing);
+                return -RELIEFOS_ENOMEM;
+            }
             ret=device_mapping_cache_page(device_backing,offset_in_view,actual,&cache);
             if(ret<0){device_mapping_put(device_backing);return ret;}
         }
@@ -513,21 +527,18 @@ static int64_t mm_mmap_internal(uint64_t addr, uint64_t len, uint64_t prot,
     if (prot == LINUX_PROT_NONE) page_flags |= RELIEFNT_PAGE_PROTNONE;
     if (vma_flags & TASK_VMA_FLAG_SHARED) page_flags |= RELIEFNT_PAGE_SHARED;
     if (device_mapping) {
-        uint64_t phys = device_phys;
-        bool demand = device_backing && device_mapping_info(device_backing)->access;
-        for (uint64_t page = start; !demand && page < end; page += PAGE_SIZE, phys += PAGE_SIZE) {
-            uint64_t actual=device_backing ? device_mapping_physical(device_backing,page-start) : phys;
-            uint64_t cache=0;
-            /* Typed backing owns the physical policy through all VMA/stage
-             * references. FB0's boot/display policy and backing are permanent. */
-            if(actual && device_backing) {
+        bool demand = device_mapping_info(device_backing)->faultable;
+        for (uint64_t page = start; !demand && page < end; page += PAGE_SIZE) {
+            uint64_t actual = device_mapping_physical(device_backing, page - start);
+            uint64_t cache = 0;
+            if (actual) {
                 ret=device_mapping_cache_page(device_backing,page-start,actual,&cache);
                 if(ret<0) {
                     task_unmap_pages(task,start,page);
                     device_mapping_put(device_backing);
                     return ret;
                 }
-            } else if(actual) (void)paging_kernel_direct_cache_flags(actual,&cache);
+            }
             if (!actual || !address_space_map_user_page(sched_task_as(task), page, actual,
                                              page_flags | RELIEFNT_PAGE_DEVICE | cache)) {
                 task_unmap_pages(task, start, page);
@@ -555,20 +566,11 @@ static int64_t mm_mmap_internal(uint64_t addr, uint64_t len, uint64_t prot,
         device_mapping_put(device_backing);
         return -RELIEFOS_ENOMEM;
     }
-    if (device_mapping) {
-        struct task_vma *device_vma = task_vma_containing(task, start, end);
-        if (!device_vma) {
-            task_unmap_pages(task, start, end);
-            device_mapping_put(device_backing);
-            return -RELIEFOS_ENOMEM;
-        }
-        device_vma->device_physical = device_phys;
-
-    }
     if (device_backing) {
         struct task_vma *vma=task_vma_containing(task,start,end);
         if(!vma){task_unmap_pages(task,start,end);device_mapping_put(device_backing);return -RELIEFOS_ENOMEM;}
         vma->device_mapping=device_backing;vma->device_map_offset=0;device_backing=NULL;
+        device_vma_install(vma);
     }
     if (anonymous && (flags & LINUX_MAP_SHARED) && !device_mapping &&
         mm_shared_create(sched_task_as(task), start, end) < 0) {
@@ -606,7 +608,7 @@ int64_t syscall_mm_mmap_dispatch(uint64_t addr, uint64_t len, uint64_t prot,
 
 int64_t syscall_mm_brk(uint64_t requested)
 {
-    struct task *task = sched_current_task();
+    struct task_struct *task = sched_current_task();
     struct task_address_space_state *mm;
     uint64_t base;
     uint64_t current;
@@ -664,7 +666,7 @@ int64_t syscall_mm_brk(uint64_t requested)
  * @return True when capability or memlock quota admits the final intervals.
  * A memlock quota override requires initial user namespace CAP_IPC_LOCK.
  */
-static bool task_remap_lock_allowed(struct task *task, uint64_t old_len,
+static bool task_remap_lock_allowed(struct task_struct *task, uint64_t old_len,
                                     uint64_t new_len, uint64_t target)
 {
     if (task_initial_capabilities(task) & (1ULL << CAP_IPC_LOCK)) return true;
@@ -692,7 +694,7 @@ static bool task_remap_lock_allowed(struct task *task, uint64_t old_len,
  * @param retiring Separate source bytes already charged with equal permissions.
  * @return Address or negative errno.
  */
-static int64_t task_remap_reserve(struct task *task, uint64_t address, uint64_t length,
+static int64_t task_remap_reserve(struct task_struct *task, uint64_t address, uint64_t length,
                                   uint32_t prot, uint32_t flags, uint64_t retiring)
 {
     uint32_t policy = mm_lock_flags(sched_task_as(task));
@@ -710,7 +712,7 @@ static int64_t task_remap_reserve(struct task *task, uint64_t address, uint64_t 
  * on failure. Source leaves stay untouched, and each destination owns a PMM pin.
  * Absent leaves remain lazy; hardware permissions, PROT_NONE and COW are retained.
  */
-static int task_remap_stage_leaves(struct task *task, uint64_t source,
+static int task_remap_stage_leaves(struct task_struct *task, uint64_t source,
                                    uint64_t target, uint64_t length)
 {
     const uint64_t mask = RELIEFNT_PAGE_WRITABLE | RELIEFNT_PAGE_NOEXEC |
@@ -758,7 +760,7 @@ static int task_remap_stage_leaves(struct task *task, uint64_t source,
 int64_t syscall_mm_mremap(uint64_t old_addr, uint64_t old_len, uint64_t new_len,
                           uint64_t flags, uint64_t new_addr)
 {
-    struct task *task = sched_current_task();
+    struct task_struct *task = sched_current_task();
     struct task_vma *vma;
     uint64_t old_mapped, new_mapped, old_end, new_end;
     uint32_t map_flags;
@@ -847,12 +849,11 @@ int64_t syscall_mm_mremap(uint64_t old_addr, uint64_t old_len, uint64_t new_len,
         if (!vma || !vma->device_mapping)
             return -RELIEFOS_EFAULT;
         struct task_vma moved_vma = *vma;
-        uint64_t physical = vma->device_physical;
         uint64_t page_flags = RELIEFNT_PAGE_DEVICE | RELIEFNT_PAGE_SHARED;
         if (vma->prot & LINUX_PROT_WRITE) page_flags |= RELIEFNT_PAGE_WRITABLE;
         if (!(vma->prot & LINUX_PROT_EXEC)) page_flags |= RELIEFNT_PAGE_NOEXEC;
         if (vma->prot == LINUX_PROT_NONE) page_flags |= RELIEFNT_PAGE_PROTNONE;
-        bool demand = device_mapping_info(vma->device_mapping)->access != NULL;
+        bool demand = device_mapping_info(vma->device_mapping)->faultable;
         for (uint64_t page = 0; !demand && page < new_mapped; page += PAGE_SIZE) {
             uint64_t actual=device_mapping_physical(vma->device_mapping,vma->device_map_offset+page);
             uint64_t cache=address_space_user_page_flags(sched_task_as(task),old_addr+page) &
@@ -878,7 +879,6 @@ int64_t syscall_mm_mremap(uint64_t old_addr, uint64_t old_len, uint64_t new_len,
         moved_vma.used = 1;
         moved_vma.start = new_addr;
         moved_vma.end = destination_end;
-        moved_vma.device_physical = physical;
         struct task_vma *destination = sched_task_vma_at(task, destination_index);
         if (!destination || destination->used) {
             task_unmap_pages(task, new_addr, destination_end);
@@ -889,6 +889,7 @@ int64_t syscall_mm_mremap(uint64_t old_addr, uint64_t old_len, uint64_t new_len,
         }
         mm_context_vma_changed(sched_task_as(task));
         *destination = moved_vma;
+        device_vma_open(destination);
         task_unmap_pages(task, source_start, source_end);
         vma = sched_task_vma_at(task, source_index);
         if (vma) task_vma_clear(vma);
@@ -980,7 +981,7 @@ int64_t syscall_mm_mremap(uint64_t old_addr, uint64_t old_len, uint64_t new_len,
  * @return Address or negative errno. All PTE refs acquired here are rolled back
  * on failure; registry backing and attachment ownership stay with the caller.
  */
-int64_t syscall_mm_map_sysv_shm(struct task *task, uint64_t address, uint64_t length,
+int64_t syscall_mm_map_sysv_shm(struct task_struct *task, uint64_t address, uint64_t length,
     uint32_t prot, uint32_t max_prot, bool remap,
     struct sysv_shm_attachment *attachment, struct shmem_page *const *pages)
 {
@@ -1057,3 +1058,13 @@ int64_t syscall_mm_map_sysv_shm(struct task *task, uint64_t address, uint64_t le
         .sysv_shm_attachment = attachment};
     return (int64_t)start;
 }
+
+/** @brief Transfer the VMA file pin to the final mapping provider. */
+void vma_set_file(struct vm_area_struct *vma, struct file *file)
+{
+    struct file *old = vma->vm_file;
+    if (old == file) return;
+    vma->vm_file = get_file(file);
+    if (old) fput(old);
+}
+EXPORT_SYMBOL(vma_set_file);

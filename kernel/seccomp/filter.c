@@ -44,7 +44,7 @@ static void filter_put(struct seccomp_filter *filter)
  * @param child Unpublished task without an owned filter reference.
  * @param parent Parent whose chain remains pinned throughout inheritance.
  */
-void seccomp_inherit(struct task *child, const struct task *parent)
+void seccomp_inherit(struct task_struct *child, const struct task_struct *parent)
 {
     child->seccomp_filter = parent->seccomp_filter;
     child->seccomp_count = child->seccomp_filter ? child->seccomp_filter->count : 0;
@@ -54,7 +54,7 @@ void seccomp_inherit(struct task *child, const struct task *parent)
 /** @brief Detach the retiring task from its filter chain.
  * @param task Quiescent execution-owned task.
  */
-void seccomp_release(struct task *task)
+void seccomp_release(struct task_struct *task)
 {
     struct seccomp_filter *filter = task->seccomp_filter;
     task->seccomp_filter = NULL;
@@ -67,7 +67,7 @@ void seccomp_release(struct task *task)
  * @return Zero, a private prerequisite retry, or EFAULT for an invalid range.
  * No scheduler or provider lock may span demand paging of the operand.
  */
-static int seccomp_copyin(struct task *task, void *dst, uint64_t src, size_t size)
+static int seccomp_copyin(struct task_struct *task, void *dst, uint64_t src, size_t size)
 {
     int ret = swap_prepare_user_range(task, src, size, false);
     if (ret == SWAP_STORAGE_CONTENDED) return KERNEL_SYSCALL_SWAP_CONTENDED;
@@ -99,7 +99,7 @@ static bool filter_is_ancestor(const struct seccomp_filter *ancestor,
  * @param caller Thread requesting the change. @param candidate Borrowed task slot.
  * @return True for a different thread of the same live thread group.
  */
-static bool filter_sync_target(const struct task *caller, const struct task *candidate)
+static bool filter_sync_target(const struct task_struct *caller, const struct task_struct *candidate)
 {
     return candidate != caller && candidate->pid && candidate->kind == TASK_KIND_USER &&
         candidate->state != TASK_EXITED && sched_task_tgid(candidate) == sched_task_tgid(caller);
@@ -109,9 +109,9 @@ static bool filter_sync_target(const struct task *caller, const struct task *can
  * @param caller Execution-owned caller. @param flags Validated filter flags.
  * @return Zero, the first divergent TID, or -ESRCH when requested. No mutation.
  */
-static int64_t filter_can_sync(struct task *caller, uint32_t flags)
+static int64_t filter_can_sync(struct task_struct *caller, uint32_t flags)
 {
-    struct task *other;
+    struct task_struct *other;
     for (uint32_t i = 0; (other = sched_task_at(i)); ++i) {
         if (!filter_sync_target(caller, other) ||
             filter_is_ancestor(other->seccomp_filter, caller->seccomp_filter))
@@ -129,7 +129,7 @@ static int64_t filter_can_sync(struct task *caller, uint32_t flags)
  * @return Zero, -ENOMEM for the path limit, or the TSYNC error/TID. Failure
  * leaves all tasks and the caller-owned node unchanged.
  */
-static int64_t filter_attach(struct task *caller, struct seccomp_filter *next,
+static int64_t filter_attach(struct task_struct *caller, struct seccomp_filter *next,
                               uint32_t flags)
 {
     struct seccomp_filter *old = caller->seccomp_filter;
@@ -147,7 +147,7 @@ static int64_t filter_attach(struct task *caller, struct seccomp_filter *next,
     caller->seccomp_filter = next;
     caller->seccomp_count = next->count;
     if (flags & SECCOMP_FILTER_FLAG_TSYNC) {
-        struct task *other;
+        struct task_struct *other;
         for (uint32_t i = 0; (other = sched_task_at(i)); ++i) {
             if (!filter_sync_target(caller, other)) continue;
             old = other->seccomp_filter;
@@ -167,7 +167,7 @@ static int64_t filter_attach(struct task *caller, struct seccomp_filter *next,
  * @return Zero, a TSYNC conflicting TID, Linux errno, or a private retry.
  * Nothing points to user memory after validation or publication.
  */
-static int64_t filter_install(struct task *task, uint32_t flags, uint64_t argument)
+static int64_t filter_install(struct task_struct *task, uint32_t flags, uint64_t argument)
 {
     struct sock_fprog user;
     int error = seccomp_copyin(task, &user, argument, sizeof(user));
@@ -217,7 +217,7 @@ static bool filter_action_available(uint32_t action)
  * @return Zero, positive conflicting TID, Linux errno, or an internal
  * prerequisite retry before publication. Unsupported operations fail.
  */
-int64_t seccomp_syscall(struct task *task, uint32_t operation, uint32_t flags,
+int64_t seccomp_syscall(struct task_struct *task, uint32_t operation, uint32_t flags,
                         uint64_t argument)
 {
     if (!task || task->kind != TASK_KIND_USER) return -LINUX_ESRCH;

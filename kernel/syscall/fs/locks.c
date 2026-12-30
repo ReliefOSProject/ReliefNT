@@ -1,9 +1,10 @@
 /* Linux byte-range locking ABI with descriptor-table and OFD ownership. */
+#include <linux/fdtable.h>
 #include <reliefnt/fuse.h>
 #include <reliefnt/syscall_internal.h>
 #include <reliefnt/syscall.h>
 #include <reliefnt/heap.h>
-#include <reliefnt/futex.h>
+#include <linux/futex.h>
 #include <reliefnt/fsnotify.h>
 #include <reliefnt/fsnotify_vfs.h>
 #include <reliefnt/usercopy.h>
@@ -31,7 +32,7 @@ static struct record_lock records[RECORD_LOCK_MAX];
 static struct kernel_wait_queue record_waiters;
 static uint64_t next_lock_owner;
 static struct record_lock_waiter {
-    struct task *task;
+    struct task_struct *task;
     struct record_lock request;
 } *pending;
 static uint32_t pending_count;
@@ -61,7 +62,7 @@ static struct fsnotify_key record_lock_inode(const struct task_file *file)
         inode.node = (struct storage_node){.type = RELIEFOS_FS_TYPE_SOCKET,
             .volume_id = (uint32_t)(file->socket_ino >> 32),
             .first_cluster = (uint32_t)file->socket_ino};
-    } else if (!vfs_notify_key || vfs_notify_key(&file->path_ref, &inode)) {
+    } else if (!vfs_notify_key || vfs_notify_key(&file->filp.f_path, &inode)) {
         inode.node = file->node;
     }
     return inode;
@@ -70,9 +71,9 @@ static struct fsnotify_key record_lock_inode(const struct task_file *file)
 /** @brief Allocate a serial shared by tasks using one descriptor table.
  * @param task Current execution-owned task with a live descriptor table.
  * @return Nonzero lock owner unique among descriptor tables and OFDs. */
-static uint64_t syscall_record_lock_owner(struct task *task)
+static uint64_t syscall_record_lock_owner(struct task_struct *task)
 {
-    struct task_fd_table_state *table = sched_task_fds(task);
+    struct files_struct *table = task->files;
     if (!table->lock_owner) table->lock_owner = __atomic_add_fetch(&next_lock_owner, 1, __ATOMIC_RELAXED);
     return table->lock_owner;
 }
@@ -81,10 +82,10 @@ static uint64_t syscall_record_lock_owner(struct task *task)
  * @param task Execution-owned table owner, nullable.
  * @param descriptor Borrowed closing descriptor or OFD, nullable.
  * OFD locks survive this operation. Wakes waiters after dropping POSIX locks. */
-void syscall_record_locks_close(struct task *task, struct task_file *descriptor)
+void syscall_record_locks_close(struct task_struct *task, struct task_file *descriptor)
 {
-    struct task_file *file = task_file_description(descriptor);
-    uint64_t owner = task ? sched_task_fds(task)->lock_owner : 0;
+    struct task_file *file = descriptor;
+    uint64_t owner = task && task->files ? task->files->lock_owner : 0;
     if (!file || !owner) return;
 #ifdef CONFIG_FUSE_FS
     if (task->fuse_closing!=file) fuse_file_flush_implicit(file,owner);
@@ -129,7 +130,7 @@ static bool conflicts(const struct record_lock *a, const struct record_lock *b)
  * @brief Remove a task's pending record-lock request from deadlock tracking.
  * @param task Task whose blocked request is canceled; null is ignored.
  */
-void syscall_record_lock_cancel(struct task *task)
+void syscall_record_lock_cancel(struct task_struct *task)
 {
     if (!task) return;
     for (uint32_t i = 0; i < pending_count;) {
@@ -270,7 +271,7 @@ static int replace_range(const struct record_lock *request)
  */
 int64_t syscall_record_lock(int fd, uint32_t command, uint64_t pointer)
 {
-    struct task *task = sched_current_task();
+    struct task_struct *task = sched_current_task();
     syscall_record_lock_cancel(task);
     if (task && task->waiting_queue == &record_waiters) kernel_wait_queue_remove(&record_waiters, task);
     struct task_file *file = task_file_for_io(task, fd);
@@ -288,14 +289,14 @@ int64_t syscall_record_lock(int fd, uint32_t command, uint64_t pointer)
         (query && user.type == LINUX_F_UNLCK) || (ofd && user.pid)) return -LINUX_EINVAL;
     int64_t start;
     if (user.whence == 0) start = 0;
-    else if (user.whence == 1) start = file->offset;
+    else if (user.whence == 1) start = file->filp.f_pos;
     else if (user.whence == 2 && (socket || device)) start = 0;
 #ifdef CONFIG_FUSE_FS
     else if (user.whence == 2 && (file->node.flags & STORAGE_NODE_FLAG_FUSE)) {
-        struct linux_stat_abi status;
-        int ret = vfs_path_stat(&file->path_ref, &status);
+        struct kstat status;
+        int ret = vfs_path_stat(&file->filp.f_path, &status);
         if (ret) return ret;
-        start = status.st_size;
+        start = status.size;
     }
 #endif
     else if (user.whence == 2) {

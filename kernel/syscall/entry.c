@@ -1,10 +1,9 @@
-#include <reliefnt/graphics_service.h>
+#include <reliefnt/lock.h>
 #include <reliefnt/lock_profile.h>
 #include "internal.h"
 #include <reliefnt/proc_stats.h>
 #include <reliefnt/module.h>
-#include <reliefnt/pid_namespace.h>
-#include <reliefnt/usb.h>
+#include <linux/pid_namespace.h>
 #include <reliefnt/fsnotify.h>
 #include <reliefnt/fsnotify_vfs.h>
 #include <reliefnt/seccomp.h>
@@ -22,11 +21,11 @@
  * copy_file_range never turns disk waits into nonblocking errors. No callback,
  * allocation, reference transfer or graph/module lock occurs.
  */
-static int syscall_eagain_is_nonblocking_device(struct task *task,
+static int syscall_eagain_is_nonblocking_device(struct task_struct *task,
                                                 uint64_t number, uint64_t fd);
 
 /** @brief Match only explicitly selected executable paths; tracing is disabled by default. */
-static bool syscall_trace_task(const struct task *task);
+static bool syscall_trace_task(const struct task_struct *task);
 
 /** @brief Pin a retryable file operation's description across waits and signals.
  * @param task Calling task under execution ownership, or NULL.
@@ -39,7 +38,7 @@ static bool syscall_trace_task(const struct task *task);
  * @return Zero or negative authorization/validation/allocation errno. A matching
  * retry keeps the same object even if another thread closes/reuses fd; task_release_syscall_file ends ownership.
  */
-static int task_begin_syscall_io(struct task *task, uint64_t number, int32_t fd,
+static int task_begin_syscall_io(struct task_struct *task, uint64_t number, int32_t fd,
                                   uint64_t arg2);
 
 static char syscall_trace_prefix[128];
@@ -52,10 +51,9 @@ static char syscall_trace_prefix[128];
  * copy_file_range never turns disk waits into nonblocking errors. No callback,
  * allocation, reference transfer or graph/module lock occurs.
  */
-static int syscall_eagain_is_nonblocking_device(struct task *task,
+static int syscall_eagain_is_nonblocking_device(struct task_struct *task,
                                                 uint64_t number, uint64_t fd)
 {
-    struct task_pty_fd *endpoint;
     struct task_file *file;
     /* Splice-family handlers retain state for internal storage waits and
      * retire it before returning a userspace-visible nonblocking result. */
@@ -86,19 +84,13 @@ static int syscall_eagain_is_nonblocking_device(struct task *task,
         number != LINUX_SYS_PREADV2 && number != LINUX_SYS_PWRITEV2) {
         return 0;
     }
-    endpoint = task_pty_for_io(task, (int)fd);
-    if (endpoint) {
-        return (task_pty_status(endpoint) & RELIEFOS_O_NONBLOCK) != 0;
-    }
     file = task_file_for_io(task, (int)fd);
-    /* DRM event reads use EAGAIN as the userspace-visible empty-queue result
-     * for O_NONBLOCK. Positional scalar/vector reads enter the same read
-     * operation, so they must escape the storage retry loop as well. Keep
-     * this scoped to reads; DRM ioctl EAGAIN may have other meanings. */
+    /* Device and anonymous files report empty nonblocking reads directly.
+     * Their EAGAIN is not an asynchronous storage retry. */
     if (file && (number == LINUX_SYS_READ || number == LINUX_SYS_READV ||
                  number == LINUX_SYS_PREAD64 || number == LINUX_SYS_PREADV ||
                  number == LINUX_SYS_PREADV2) &&
-        file->drm_file &&
+        (file->character_file || task_file_is_anon(file)) &&
         (file->flags & RELIEFOS_O_NONBLOCK)) {
         return 1;
     }
@@ -114,15 +106,7 @@ static int syscall_eagain_is_nonblocking_device(struct task *task,
             return 1;
         }
         if (file->kind == TASK_FILE_KIND_SIGNALFD || file->kind == TASK_FILE_KIND_INOTIFY) return 1;
-        if ((file->flags & TASK_FILE_FLAG_DEV_NODE) &&
-            (task_device_is_evdev(file) ||
-             task_device_is(file, STORAGE_DEV_KIND_CONSOLE) ||
-             task_device_is(file, STORAGE_DEV_KIND_KMSG) ||
-             task_device_is(file, STORAGE_DEV_KIND_RANDOM) ||
-             task_device_is(file, STORAGE_DEV_KIND_SERIAL) ||
-             task_device_is(file, STORAGE_DEV_KIND_AUDIO) ||
-             (file->node.flags & (STORAGE_NODE_FLAG_AUDIO_CONTROL |
-                                  STORAGE_NODE_FLAG_AUDIO_TIMER)))) {
+        if (file->character_file) {
             return 1;
         }
     }
@@ -148,7 +132,7 @@ void syscall_trace_configure(const char *cmdline)
 }
 
 /** @brief Match only explicitly selected executable paths; tracing is disabled by default. */
-static bool syscall_trace_task(const struct task *task)
+static bool syscall_trace_task(const struct task_struct *task)
 {
     if (!task || !syscall_trace_prefix[0]) return false;
     for (unsigned i = 0; syscall_trace_prefix[i]; ++i)
@@ -166,7 +150,7 @@ static bool syscall_trace_task(const struct task *task)
  * @return Zero or negative authorization/validation/allocation errno. A matching
  * retry keeps the same object even if another thread closes/reuses fd; task_release_syscall_file ends ownership.
  */
-static int task_begin_syscall_io(struct task *task, uint64_t number, int32_t fd,
+static int task_begin_syscall_io(struct task_struct *task, uint64_t number, int32_t fd,
                                   uint64_t arg2)
 {
     uint32_t command = (uint32_t)arg2;
@@ -205,7 +189,7 @@ static int task_begin_syscall_io(struct task *task, uint64_t number, int32_t fd,
     /* Metadata, directory and size operations can also wait for backing I/O.
      * Hold their OFD before the first callback, exactly as scalar data I/O. */
     if (number == LINUX_SYS_RT_SIGRETURN) return 0;
-    if (task && (task->syscall_file || task->syscall_pty.used) &&
+    if (task && (task->syscall_file) &&
         (!file_io || task->syscall_fd != fd || task->syscall_file_number != number))
         task_release_syscall_file(task);
     /* An unrelated suspended call must retire before eligibility is checked:
@@ -215,19 +199,11 @@ static int task_begin_syscall_io(struct task *task, uint64_t number, int32_t fd,
         int rc=syscall_module_file_prepare((uint64_t)(uint32_t)fd,arg2);
         if (rc) return rc;
     }
-    if (!task || !file_io || task->syscall_file || task->syscall_pty.used) return 0;
+    if (!task || !file_io || task->syscall_file) return 0;
     struct task_file *file = task_file_for_fd(task, fd);
     if (file) {
         task->syscall_file = task_file_get(file);
         if (!task->syscall_file) return -RELIEFOS_ENOMEM;
-        task->syscall_fd = fd;
-        task->syscall_file_number = (uint32_t)number;
-    } else if (task_pty_fd_for_fd(task, fd) || task_pty_stream_for_fd(task, fd) >= 0) {
-        struct task_pty_fd *entry;
-        int ret = task_pty_ensure_fd(task, fd, &entry);
-        if (ret) return ret;
-        task->syscall_pty = *entry;
-        ++entry->description->references;
         task->syscall_fd = fd;
         task->syscall_file_number = (uint32_t)number;
     }
@@ -241,7 +217,7 @@ static int task_begin_syscall_io(struct task *task, uint64_t number, int32_t fd,
  * @return True only when every page is already accessible with the needed
  * permission. Missing pages and COW use the ordinary faultable path.
  */
-static bool syscall_buffer_resident(struct task *task, uint64_t address,
+static bool syscall_buffer_resident(struct task_struct *task, uint64_t address,
                                       uint32_t length, bool writable)
 {
     for (uint64_t page = address & ~4095ULL, end = address + length;
@@ -262,7 +238,7 @@ static bool syscall_buffer_resident(struct task *task, uint64_t address,
  * Watched pipefs inodes use the writer to deliver notifications. No user
  * fault, allocation or provider callback is allowed under the reader.
  */
-static bool syscall_try_shared(struct trap_frame *frame, struct task **resume)
+static bool syscall_try_shared(struct trap_frame *frame, struct task_struct **resume)
 {
     bool writing = frame->rax == LINUX_SYS_WRITE;
     bool clock = frame->rax == LINUX_SYS_CLOCK_GETTIME &&
@@ -273,12 +249,12 @@ static bool syscall_try_shared(struct trap_frame *frame, struct task **resume)
     if (!kernel_execution_try_read_lock_scoped_irqsave(&flags,
             lock_profile_syscall_scope(frame->rax))) return false;
     bool completed = false;
-    struct task *task = sched_current_task();
+    struct task_struct *task = sched_current_task();
     if (!task || task->kind != TASK_KIND_USER || task->state != TASK_RUNNING ||
         task->running_cpu != smp_current_cpu() || (task->shared_mm && !identity) ||
         task->ptrace_tracer_pid || task->ptrace_syscall || task->ptrace_stopped ||
         (sched_task_pending(task) & (1ULL << (LINUX_SIGKILL - 1))) ||
-        (task->flags & TASK_FLAG_PENDING_LOAD) || task->syscall_file || task->syscall_pty.used ||
+        (task->flags & TASK_FLAG_PENDING_LOAD) || task->syscall_file ||
         task->restart_syscall || task->fifo_open_file || task->waiting_queue ||
         task->sysv_sem.ops || task->sysv_msg.queue || task->transfer_io || task->vector_io ||
         task->lookup_scope.armed || syscall_trace_task(task)) goto out;
@@ -309,7 +285,7 @@ static bool syscall_try_shared(struct trap_frame *frame, struct task **resume)
         struct task_file *file = task_file_for_fd(task, (int32_t)frame->rdi);
         if (!file || (file->flags & TASK_FILE_FLAG_PATH) || file->character_file) goto out;
         if (file->flags & TASK_FILE_FLAG_PIPE) {
-            if (file->path_ref.mount && (!(file->node.flags & STORAGE_NODE_FLAG_PIPEFS) ||
+            if (file->filp.f_path.mnt && (!(file->node.flags & STORAGE_NODE_FLAG_PIPEFS) ||
                 fsnotify_pipe_io_watched(&file->node))) goto out;
             uint32_t length = count > 32768u ? 32768u : (uint32_t)count;
             int transferred;
@@ -318,10 +294,7 @@ static bool syscall_try_shared(struct trap_frame *frame, struct task **resume)
                 goto out;
             result = transferred;
         } else {
-            if (!writing || !(file->flags & TASK_FILE_FLAG_DEV_NULL) ||
-                !file_can_write(file)) goto out;
-            /* Discard the bytes without accessing the user buffer. */
-            result = (int)(count > LINUX_MAX_RW_COUNT ? LINUX_MAX_RW_COUNT : count);
+            goto out;
         }
         if (writing) {
             task->proc_write_chars += (uint64_t)result;
@@ -350,7 +323,7 @@ out:
  * retire. Preserves OFDs and operand snapshots only for kernel-owned waits.
  * Clone and traced stops capture live GS before it is inherited or exposed.
  */
-static bool syscall_execute_locked(struct task *calling_task, struct trap_frame *frame)
+static bool syscall_execute_locked(struct task_struct *calling_task, struct trap_frame *frame)
 {
     uint64_t number = frame->rax;
     int64_t result;
@@ -397,7 +370,7 @@ static bool syscall_execute_locked(struct task *calling_task, struct trap_frame 
     if (pin_error) {
         result = pin_error;
     } else if (number == LINUX_SYS_RT_SIGRETURN) {
-        struct task *task = sched_current_task();
+        struct task_struct *task = sched_current_task();
         result = task ? kernel_signal_rt_sigreturn(task, frame) : -RELIEFOS_EPERM;
         restored_signal_frame = result >= 0;
     } else if (number == LINUX_SYS_CLONE) {
@@ -577,13 +550,13 @@ static bool syscall_execute_locked(struct task *calling_task, struct trap_frame 
                               number == LINUX_SYS_PREADV2 || number == LINUX_SYS_GETDENTS ||
                               number == LINUX_SYS_GETDENTS64) && result >= 0;
         struct task_file *access_file = calling_task->syscall_file;
-        if (access_file && access_file->path_ref.mount &&
+        if (access_file && access_file->filp.f_path.mnt &&
             !(access_file->flags & TASK_FILE_FLAG_PATH) && vfs_notify_event) {
             if (scalar_access || vector_access)
-                vfs_notify_event(&access_file->path_ref, IN_ACCESS);
+                vfs_notify_event(&access_file->filp.f_path, IN_ACCESS);
             else if (result > 0 && (number == LINUX_SYS_WRITE || number == LINUX_SYS_WRITEV) &&
                      (access_file->flags & TASK_FILE_FLAG_PIPE))
-                vfs_notify_event(&access_file->path_ref, IN_MODIFY);
+                vfs_notify_event(&access_file->filp.f_path, IN_MODIFY);
         }
     }
     if (restored_signal_frame) {
@@ -616,7 +589,7 @@ static bool syscall_execute_locked(struct task *calling_task, struct trap_frame 
  * continuation, not a fresh user frame or an interrupted call in a handler.
  * @return True for a completed frame, false for another wait or terminal exit.
  */
-bool syscall_resume_parked(struct task *task)
+bool syscall_resume_parked(struct task_struct *task)
 {
     /* The marker and rewound frame were published together by the dispatcher.
      * A caught signal clears the marker before user-mode restart is possible.
@@ -636,28 +609,27 @@ bool syscall_resume_parked(struct task *task)
  * @note Device/protocol maintenance remains deferred to scheduler service stacks.
  * A direct return also applies any pending exec reset of GS.
  */
-struct task *syscall_dispatch_frame(struct trap_frame *frame)
+struct task_struct *syscall_dispatch_frame(struct trap_frame *frame)
 {
     uint64_t lock_flags;
     if (!frame) return NULL;
     sched_account_mode(true);
-    struct task *resume = NULL;
+    struct task_struct *resume = NULL;
     if (syscall_try_shared(frame, &resume)) return resume;
     /* Several storage and GUI services still own global scratch buffers. */
     kernel_execution_lock_scoped_irqsave(&lock_flags, lock_profile_syscall_scope(frame->rax));
-    struct task *calling_task = sched_current_task();
+    struct task_struct *calling_task = sched_current_task();
     if (calling_task && (calling_task->state == TASK_EXITED || calling_task->ptrace_stopped ||
         (sched_task_pending(calling_task) & (1ULL << (LINUX_SIGKILL - 1))))) goto unlock;
 #ifdef CONFIG_SWAP
     /* A committed exec belongs to the scheduler; an old image cannot resume. */
-    struct task *committed_task = sched_current_task();
+    struct task_struct *committed_task = sched_current_task();
     if (committed_task && sched_exec_staged(committed_task)) {
         userland_exec_cancel(committed_task);
         sched_exit(committed_task->pid, 127);
         goto unlock;
     }
 #endif
-    input_process_pending();
     if (calling_task && calling_task->state == TASK_EXITED) goto unlock;
 #ifdef CONFIG_SECCOMP_FILTER
     if (seccomp_active(calling_task) && !seccomp_admit_syscall(calling_task, frame)) {
@@ -673,7 +645,6 @@ struct task *syscall_dispatch_frame(struct trap_frame *frame)
      * ownership, affinity and the frame under scheduler_lock. Drain input
      * arriving during the syscall before that check. Rejected returns keep
      * the full signal/retirement/selection path in the architecture entry. */
-    input_process_pending();
     if (sched_try_resume_current_user_frame(frame)) {
         resume = sched_current_task();
         arch_set_user_fs(resume->fs_base);

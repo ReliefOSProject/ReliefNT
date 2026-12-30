@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 struct socket_filter;
-struct task;
+struct task_struct;
 
 /** @brief Import and verify a native classic BPF socket filter.
  * @param task Current task under execution ownership.
@@ -14,7 +14,7 @@ struct task;
  * @param result Receives the owned filter only on success.
  * @return Zero, Linux errno or a private usercopy retry result.
  */
-int socket_filter_import(struct task *task, uint64_t address, uint64_t length,
+int socket_filter_import(struct task_struct *task, uint64_t address, uint64_t length,
                          struct socket_filter **result);
 
 /** @brief Run a verified filter over a complete datagram.

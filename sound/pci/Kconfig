@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: Apache-2.0
+menu "PCI sound devices"
+    depends on SND
+
+config SND_INTEL8X0
+    tristate "Intel ICH AC97 playback"
+    default y
+    help
+      Playback on Intel 8086:2415 AC97 controllers. The module is snd-intel8x0.
+
+config SND_ENS1371
+    tristate "Ensoniq ES1371 AudioPCI playback"
+    default y
+    help
+      Playback on Ensoniq 1274:1371 controllers. The module is snd-ens1371.
+
+source "sound/pci/hda/Kconfig"
+endmenu

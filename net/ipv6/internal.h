@@ -3,7 +3,8 @@
 #define RELIEFNT_NET_IPV6_INTERNAL_H
 
 #include <reliefnt/net_ipv6.h>
-#include <reliefnt/net_namespace.h>
+#include <net/net_namespace.h>
+#include <net/addrconf.h>
 
 #define IPV6_ADDR_MAX 16u
 #define IPV6_ROUTE_MAX 24u
@@ -13,7 +14,9 @@
 #define IPV6_REASM_MAX 4u
 #define IPV6_PMTU_MAX 8u
 
-#define IPV6_CONTROL_DEFAULTS { [NET_IPV6_ACCEPT_RA] = 1, [NET_IPV6_HOP_LIMIT] = 64 }
+#define IPV6_CONTROL_DEFAULTS { .accept_ra = 1, .hop_limit = 64, .autoconf = 1, \
+                                .accept_ra_defrtr = 1, .accept_ra_pinfo = 1, .accept_dad = 1, \
+                                .dad_transmits = 1, .rtr_solicits = 3, .mtu6 = 1280 }
 
 struct ipv6_address_slot {
     struct net_ipv6_address value;
@@ -68,7 +71,7 @@ struct ipv6_link {
     uint64_t reachable_ms, reachable_refresh, rs_at, mld_v1_until;
     uint8_t rs_sent;
     bool up;
-    int controls[NET_IPV6_CONTROL_COUNT];
+    struct ipv6_devconf cnf;
 };
 /** @brief Protocol tables and deferred work owned by one network namespace.
  * Execution ownership serializes the borrowed namespace and maintenance links.
@@ -76,7 +79,7 @@ struct ipv6_link {
  */
 struct net_ipv6_state {
     struct net_ipv6_state *next;
-    struct net_namespace *net_ns;
+    struct net *net_ns;
     struct ipv6_address_slot addresses[IPV6_ADDR_MAX];
     struct ipv6_route_slot routes[IPV6_ROUTE_MAX];
     struct ipv6_neighbor_slot neighbors[IPV6_NEIGH_MAX];
@@ -85,8 +88,7 @@ struct net_ipv6_state {
     struct ipv6_reassembly reassembly[IPV6_REASM_MAX];
     struct ipv6_pmtu pmtu[IPV6_PMTU_MAX];
     struct ipv6_link *links;
-    int all_controls[NET_IPV6_CONTROL_COUNT];
-    int default_controls[NET_IPV6_CONTROL_COUNT];
+    struct ipv6_devconf all, defaults;
     uint64_t error_at;
     uint32_t frag_id;
     uint8_t error_count;
@@ -97,7 +99,7 @@ struct net_ipv6_state {
  * @param ns Live network, NULL for the permanent initial network.
  * @return Borrowed state, valid while the namespace remains retained.
  */
-struct net_ipv6_state *net_ipv6_state_get(struct net_namespace *ns);
+struct net_ipv6_state *net_ipv6_state_get(struct net *ns);
 
 /** @brief Release protocol-owned allocations while preserving identity and list links.
  * @param state Borrowed state under execution ownership, with no callback in flight.

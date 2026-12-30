@@ -4,7 +4,7 @@
 
 #include <reliefnt/types.h>
 
-struct task;
+struct task_struct;
 
 /* Linux x86-64 user_regs_struct and ELF gregset share this layout. */
 struct linux_user_regs {
@@ -18,13 +18,13 @@ struct linux_user_regs {
  * @param task Task with a stable saved frame under execution ownership.
  * @param regs Output in the Linux user-area and core-note layout.
  */
-void x86_user_regs_export(const struct task *task, struct linux_user_regs *regs);
+void x86_user_regs_export(const struct task_struct *task, struct linux_user_regs *regs);
 
 /** @brief Export a Linux FXSAVE or standard XSAVE user register set.
  * @param task Task with a stable saved FPU image under execution ownership.
  * @param image Buffer sized for the selected register set.
  * @param extended True for XSAVE on a machine with XSAVE enabled.
  */
-void x86_user_fpu_export(struct task *task, uint8_t *image, bool extended);
+void x86_user_fpu_export(struct task_struct *task, uint8_t *image, bool extended);
 
 #endif

@@ -126,7 +126,7 @@ int sqfs_readdir_name(struct storage_volume *, const struct storage_node *, uint
 int sqfs_file_read(struct storage_volume *, const struct storage_node *, uint64_t, void *, uint32_t,
                    uint32_t *, struct storage_read_cursor *, uint64_t);
 int sqfs_readlink(struct storage_volume *, const struct storage_node *, char *, uint32_t, uint32_t *);
-int sqfs_stat(struct storage_volume *, const struct storage_node *, struct linux_stat_abi *);
+int sqfs_stat(struct storage_volume *, const struct storage_node *, struct kstat *);
 int sqfs_getxattr(struct storage_volume *, const struct storage_node *, const char *, void *,
                   uint32_t, uint32_t *);
 int sqfs_listxattr(struct storage_volume *, const struct storage_node *, void *, uint32_t,

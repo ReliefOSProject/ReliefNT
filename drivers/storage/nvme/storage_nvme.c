@@ -1,3 +1,5 @@
+#include <linux/spinlock.h>
+#include "../disk.h"
 #include <reliefnt/console.h>
 /*
  * Serialized NVMe 1.x PCI transport with interrupt-driven read continuations.
@@ -10,13 +12,14 @@
  * owner; writes, flushes and boot/reclaim contexts remain synchronous.
  */
 
+#include <reliefnt/storage_request.h>
 #include "storage_nvme.h"
 #include "../../../block/core/storage_core_api.h"
 #include <reliefnt/module.h>
 #include <reliefnt/heap.h>
-#include <reliefnt/mm.h>
-#include <reliefnt/pci.h>
-#include <reliefnt/paging.h>
+#include <linux/dma-mapping.h>
+#include <asm/processor.h>
+#include <linux/pci.h>
 #include <reliefnt/sched.h>
 #include <reliefnt/time.h>
 #include <reliefnt/storage_wait.h>
@@ -73,36 +76,26 @@ static int nvme_release_controller_memory(struct nvme_controller *controller);
 static int nvme_disable_controller(struct nvme_controller *controller);
 
 
-static void nvme_cpu_relax(void)
-{
-    __asm__ volatile("pause");
-}
-
-static void nvme_memory_barrier(void)
-{
-    __asm__ volatile("mfence" ::: "memory");
-}
-
 static uint32_t nvme_read32(const struct nvme_controller *controller, uint32_t offset)
 {
-    return *(volatile uint32_t *)(void *)(controller->mmio + offset);
+    return readl(controller->mmio + offset);
 }
 
 static uint64_t nvme_read64(const struct nvme_controller *controller, uint32_t offset)
 {
-    return *(volatile uint64_t *)(void *)(controller->mmio + offset);
+    return readq(controller->mmio + offset);
 }
 
 static void nvme_write32(const struct nvme_controller *controller, uint32_t offset,
                          uint32_t value)
 {
-    *(volatile uint32_t *)(void *)(controller->mmio + offset) = value;
+    writel(value, controller->mmio + offset);
 }
 
 static void nvme_write64(const struct nvme_controller *controller, uint32_t offset,
                          uint64_t value)
 {
-    *(volatile uint64_t *)(void *)(controller->mmio + offset) = value;
+    writeq(value, controller->mmio + offset);
 }
 
 static int nvme_wait_ready(const struct nvme_controller *controller, uint8_t wanted)
@@ -115,7 +108,7 @@ static int nvme_wait_ready(const struct nvme_controller *controller, uint8_t wan
         if (((status & NVME_CSTS_RDY) != 0) == (wanted != 0)) {
             return 0;
         }
-        nvme_cpu_relax();
+        cpu_relax();
     }
     return -5;
 }
@@ -128,7 +121,7 @@ static void nvme_reset_queue_state(struct nvme_controller *controller)
     if (!controller) {
         return;
     }
-    uint64_t flags;kernel_spin_lock_irqsave(&controller->completion_lock,&flags);
+    uint64_t flags;raw_spin_lock_irqsave(&controller->completion_lock, flags);
     if (controller->admin_sq) {
         storage_memzero(controller->admin_sq,
                         (size_t)controller->queue_depth * sizeof(*controller->admin_sq));
@@ -155,7 +148,7 @@ static void nvme_reset_queue_state(struct nvme_controller *controller)
     controller->completion_active=false;controller->completion_done=false;
     controller->queue_fault=false;controller->pending_read.active=false;
     controller->queues_live=true;
-    kernel_spin_unlock_irqrestore(&controller->completion_lock,flags);
+    raw_spin_unlock_irqrestore(&controller->completion_lock,flags);
 }
 
 /** @brief Disable hardware and await RDY=0 even when CC.EN is already clear.
@@ -166,22 +159,22 @@ static void nvme_reset_queue_state(struct nvme_controller *controller)
 static int nvme_disable_controller(struct nvme_controller *controller)
 {
     if (!controller || !controller->mmio) return -22;
-    uint64_t flags;kernel_spin_lock_irqsave(&controller->completion_lock,&flags);
+    uint64_t flags;raw_spin_lock_irqsave(&controller->completion_lock, flags);
     controller->queues_live=false;
-    kernel_spin_unlock_irqrestore(&controller->completion_lock,flags);
+    raw_spin_unlock_irqrestore(&controller->completion_lock,flags);
     uint32_t cc = nvme_read32(controller, NVME_REG_CC);
     controller->ready = 0;
     if (nvme_read32(controller, NVME_REG_CSTS) & NVME_CSTS_RDY)
         controller->dma_active = 1;
     nvme_write32(controller, NVME_REG_CC, cc & ~NVME_CC_EN);
-    nvme_memory_barrier();
+    mb();
     for (uint32_t i = 0; i < NVME_WAIT_SPINS; ++i) {
         if (!(nvme_read32(controller, NVME_REG_CSTS) & NVME_CSTS_RDY)) {
-            nvme_memory_barrier();
+            mb();
             controller->dma_active = 0;
             return 0;
         }
-        nvme_cpu_relax();
+        cpu_relax();
     }
     return -5;
 }
@@ -194,58 +187,6 @@ static uint32_t nvme_doorbell_offset(const struct nvme_controller *controller,
                controller->doorbell_stride;
 }
 
-static int nvme_allocate_pages(uint32_t pages, uint64_t *out_phys,
-                               uint8_t **out_virtual);
-
-static int nvme_allocate_page(uint64_t *out_phys, uint8_t **out_virtual)
-{
-    return nvme_allocate_pages(1u, out_phys, out_virtual);
-}
-
-static int nvme_allocate_pages(uint32_t pages, uint64_t *out_phys,
-                               uint8_t **out_virtual)
-{
-    uint64_t phys;
-    void *mapping;
-    uint64_t bytes;
-    if (!pages || !out_phys || !out_virtual) {
-        return -22;
-    }
-    bytes = (uint64_t)pages * NVME_PAGE_SIZE;
-    phys = mm_alloc_pages(pages);
-    if (!phys || (phys & (NVME_PAGE_SIZE - 1u)) != 0 ||
-        !paging_kernel_direct_map_range(phys, bytes)) {
-        if (phys) {
-            mm_free_pages(phys, pages);
-        }
-        return -12;
-    }
-    mapping = paging_kernel_direct_map(phys);
-    if (!mapping) {
-        mm_free_pages(phys, pages);
-        return -12;
-    }
-    storage_memzero(mapping, (size_t)bytes);
-    *out_phys = phys;
-    *out_virtual = (uint8_t *)mapping;
-    return 0;
-}
-
-static void nvme_release_pages(uint64_t *phys, uint32_t pages)
-{
-    if (phys && *phys) {
-        mm_free_pages(*phys, pages ? pages : 1u);
-    }
-    if (phys) {
-        *phys = 0;
-    }
-}
-
-static void nvme_release_page(uint64_t *phys)
-{
-    nvme_release_pages(phys, 1u);
-}
-
 /** @brief Reclaim pages only after the hardware DMA ownership bit was retired.
  * @param controller Stable exclusively owned controller, retained on error.
  * @return Zero, -EINVAL for NULL, or -EBUSY while DMA may still run. No I/O.
@@ -254,23 +195,47 @@ static int nvme_release_controller_memory(struct nvme_controller *controller)
 {
     if (!controller) return -22;
     if (controller->dma_active) return -16;
-    nvme_release_page(&controller->admin_sq_phys);
-    nvme_release_page(&controller->admin_cq_phys);
-    nvme_release_page(&controller->io_sq_phys);
-    nvme_release_page(&controller->io_cq_phys);
-    nvme_release_page(&controller->identify_phys);
-    nvme_release_page(&controller->namespace_list_phys);
-    nvme_release_pages(&controller->io_buffer_phys,
-                       controller->io_buffer_pages ? controller->io_buffer_pages : 1u);
-    nvme_release_page(&controller->prp_list_phys);
-    controller->admin_sq = 0;
-    controller->admin_cq = 0;
-    controller->io_sq = 0;
-    controller->io_cq = 0;
-    controller->identify_buffer = 0;
-    controller->namespace_list = 0;
-    controller->io_buffer = 0;
-    controller->prp_list = 0;
+    struct device *dev = &controller->pdev->dev;
+    if (controller->admin_sq) {
+        dma_free_coherent(dev, NVME_PAGE_SIZE, controller->admin_sq, controller->admin_sq_dma);
+        controller->admin_sq = NULL;
+        controller->admin_sq_dma = 0;
+    }
+    if (controller->admin_cq) {
+        dma_free_coherent(dev, NVME_PAGE_SIZE, controller->admin_cq, controller->admin_cq_dma);
+        controller->admin_cq = NULL;
+        controller->admin_cq_dma = 0;
+    }
+    if (controller->io_sq) {
+        dma_free_coherent(dev, NVME_PAGE_SIZE, controller->io_sq, controller->io_sq_dma);
+        controller->io_sq = NULL;
+        controller->io_sq_dma = 0;
+    }
+    if (controller->io_cq) {
+        dma_free_coherent(dev, NVME_PAGE_SIZE, controller->io_cq, controller->io_cq_dma);
+        controller->io_cq = NULL;
+        controller->io_cq_dma = 0;
+    }
+    if (controller->identify_buffer) {
+        dma_free_coherent(dev, NVME_PAGE_SIZE, controller->identify_buffer, controller->identify_dma);
+        controller->identify_buffer = NULL;
+        controller->identify_dma = 0;
+    }
+    if (controller->namespace_list) {
+        dma_free_coherent(dev, NVME_PAGE_SIZE, controller->namespace_list, controller->namespace_list_dma);
+        controller->namespace_list = NULL;
+        controller->namespace_list_dma = 0;
+    }
+    if (controller->io_buffer) {
+        dma_free_coherent(dev, NVME_MAX_IO_BYTES, controller->io_buffer, controller->io_buffer_dma);
+        controller->io_buffer = NULL;
+        controller->io_buffer_dma = 0;
+    }
+    if (controller->prp_list) {
+        dma_free_coherent(dev, NVME_PAGE_SIZE, controller->prp_list, controller->prp_list_dma);
+        controller->prp_list = NULL;
+        controller->prp_list_dma = 0;
+    }
     controller->io_buffer_pages = 0;
     return 0;
 }
@@ -301,7 +266,7 @@ static int nvme_submit_locked(struct nvme_controller *controller, uint8_t admin,
         for(uint32_t i=0;i<NVME_WAIT_SPINS;++i) {
             rc=nvme_queue_poll(controller);
             if(rc!=-11)return rc;
-            nvme_cpu_relax();
+            cpu_relax();
         }
         return -5;
     }
@@ -321,12 +286,12 @@ static int nvme_submit_locked(struct nvme_controller *controller, uint8_t admin,
     }
     command->cdw0 = (command->cdw0 & 0xffu) | ((uint32_t)command_id << 16);
     sq[*sq_tail] = *command;
-    nvme_memory_barrier();
+    mb();
     *sq_tail = (uint16_t)((*sq_tail + 1u) % controller->queue_depth);
     nvme_write32(controller, nvme_doorbell_offset(controller, queue_id, 0), *sq_tail);
 
     for (uint32_t i = 0; i < NVME_WAIT_SPINS; ++i) {
-        nvme_memory_barrier();
+        mb();
         status = cq[*cq_head].status;
         if ((status & 1u) == *cq_phase) {
             if (cq[*cq_head].command_id != command_id) {
@@ -334,7 +299,7 @@ static int nvme_submit_locked(struct nvme_controller *controller, uint8_t admin,
                                cq[*cq_head].command_id, command_id, queue_id);
                 return -5;
             }
-            nvme_memory_barrier();
+            mb();
             *cq_head = (uint16_t)((*cq_head + 1u) % controller->queue_depth);
             if (*cq_head == 0) {
                 *cq_phase ^= 1u;
@@ -352,7 +317,7 @@ static int nvme_submit_locked(struct nvme_controller *controller, uint8_t admin,
         if ((nvme_read32(controller, NVME_REG_CSTS) & NVME_CSTS_CFS) != 0) {
             return -5;
         }
-        nvme_cpu_relax();
+        cpu_relax();
     }
     console_error("[reliefnt] nvme timeout pci=%u:%u.%u qid=%u opcode=0x%x\n",
                    controller->bus, controller->slot, controller->function,
@@ -367,9 +332,9 @@ static int nvme_submit(struct nvme_controller *controller, uint8_t admin,
     if (!controller) {
         return -22;
     }
-    kernel_spin_lock(&controller->lock);
+    raw_spin_lock(&controller->lock);
     ret = nvme_submit_locked(controller, admin, command);
-    kernel_spin_unlock(&controller->lock);
+    raw_spin_unlock(&controller->lock);
     return ret;
 }
 
@@ -421,7 +386,7 @@ static int nvme_create_io_queues_locked(struct nvme_controller *controller)
 
     storage_memzero(&command, sizeof(command));
     command.cdw0 = NVME_ADMIN_CREATE_IO_CQ;
-    command.prp1 = controller->io_cq_phys;
+    command.prp1 = controller->io_cq_dma;
     command.cdw10 = 1u | queue_size;
     /* PC=1, IEN only with an owned vector, IV=0 for MSI/MSI-X entry zero. */
     command.cdw11 = 1u | (controller->irq_handle ? 2u : 0u);
@@ -432,7 +397,7 @@ static int nvme_create_io_queues_locked(struct nvme_controller *controller)
 
     storage_memzero(&command, sizeof(command));
     command.cdw0 = NVME_ADMIN_CREATE_IO_SQ;
-    command.prp1 = controller->io_sq_phys;
+    command.prp1 = controller->io_sq_dma;
     command.cdw10 = 1u | queue_size;
     command.cdw11 = 1u | (1u << 16); /* contiguous, attached to CQ 1 */
     return nvme_submit_locked(controller, 1, &command);
@@ -441,9 +406,9 @@ static int nvme_create_io_queues_locked(struct nvme_controller *controller)
 static int nvme_create_io_queues(struct nvme_controller *controller)
 {
     int ret;
-    kernel_spin_lock(&controller->lock);
+    raw_spin_lock(&controller->lock);
     ret = nvme_create_io_queues_locked(controller);
-    kernel_spin_unlock(&controller->lock);
+    raw_spin_unlock(&controller->lock);
     return ret;
 }
 
@@ -467,16 +432,14 @@ static int nvme_program_controller(struct nvme_controller *controller)
     nvme_write32(controller, NVME_REG_AQA,
                  (uint32_t)(controller->queue_depth - 1u) |
                  ((uint32_t)(controller->queue_depth - 1u) << 16));
-    nvme_write64(controller, NVME_REG_ASQ, controller->admin_sq_phys);
-    nvme_write64(controller, NVME_REG_ACQ, controller->admin_cq_phys);
-    nvme_memory_barrier();
+    nvme_write64(controller, NVME_REG_ASQ, controller->admin_sq_dma);
+    nvme_write64(controller, NVME_REG_ACQ, controller->admin_cq_dma);
+    mb();
     cc = NVME_CC_EN | (6u << NVME_CC_IOSQES_SHIFT) |
          (4u << NVME_CC_IOCQES_SHIFT);
     /* Enable bus mastering only after STOP and complete owned queue setup. */
-    uint16_t pci_command = pci_config_read16(controller->bus, controller->slot,
-                                            controller->function, 0x04);
-    pci_config_write16(controller->bus, controller->slot, controller->function,
-                       0x04, (uint16_t)(pci_command | 0x0006u));
+    pci_set_master(controller->pdev);
+    if (!controller->pdev->is_busmaster) return -EIO;
     controller->dma_active = 1;
     nvme_write32(controller, NVME_REG_CC, cc);
     ret = nvme_wait_ready(controller, 1);
@@ -507,9 +470,9 @@ static int nvme_reinitialize_controller(struct nvme_controller *controller)
         nvme_write32(controller, NVME_REG_AQA,
                      (uint32_t)(controller->queue_depth - 1u) |
                      ((uint32_t)(controller->queue_depth - 1u) << 16));
-        nvme_write64(controller, NVME_REG_ASQ, controller->admin_sq_phys);
-        nvme_write64(controller, NVME_REG_ACQ, controller->admin_cq_phys);
-        nvme_memory_barrier();
+        nvme_write64(controller, NVME_REG_ASQ, controller->admin_sq_dma);
+        nvme_write64(controller, NVME_REG_ACQ, controller->admin_cq_dma);
+        mb();
         controller->dma_active = 1;
         nvme_write32(controller, NVME_REG_CC,
                      NVME_CC_EN | (6u << NVME_CC_IOSQES_SHIFT) |
@@ -598,31 +561,39 @@ static int nvme_initialize_controller(struct nvme_controller *controller)
     ret = nvme_disable_controller(controller);
     if (ret < 0) return ret;
 
-    ret = nvme_allocate_page(&controller->admin_sq_phys, (uint8_t **)(void *)&controller->admin_sq);
-    if (ret < 0) goto fail;
-    ret = nvme_allocate_page(&controller->admin_cq_phys, (uint8_t **)(void *)&controller->admin_cq);
-    if (ret < 0) goto fail;
-    ret = nvme_allocate_page(&controller->io_sq_phys, (uint8_t **)(void *)&controller->io_sq);
-    if (ret < 0) goto fail;
-    ret = nvme_allocate_page(&controller->io_cq_phys, (uint8_t **)(void *)&controller->io_cq);
-    if (ret < 0) goto fail;
-    ret = nvme_allocate_page(&controller->identify_phys, &controller->identify_buffer);
-    if (ret < 0) goto fail;
-    ret = nvme_allocate_page(&controller->namespace_list_phys, &controller->namespace_list);
-    if (ret < 0) goto fail;
-    ret = nvme_allocate_pages(NVME_IO_BUFFER_PAGES, &controller->io_buffer_phys,
-                              &controller->io_buffer);
-    if (ret < 0) goto fail;
+    struct device *dev = &controller->pdev->dev;
+    ret = -ENOMEM;
+    controller->admin_sq = dma_alloc_coherent(dev, NVME_PAGE_SIZE,
+        &controller->admin_sq_dma, GFP_KERNEL);
+    if (!controller->admin_sq) goto fail;
+    controller->admin_cq = dma_alloc_coherent(dev, NVME_PAGE_SIZE,
+        &controller->admin_cq_dma, GFP_KERNEL);
+    if (!controller->admin_cq) goto fail;
+    controller->io_sq = dma_alloc_coherent(dev, NVME_PAGE_SIZE,
+        &controller->io_sq_dma, GFP_KERNEL);
+    if (!controller->io_sq) goto fail;
+    controller->io_cq = dma_alloc_coherent(dev, NVME_PAGE_SIZE,
+        &controller->io_cq_dma, GFP_KERNEL);
+    if (!controller->io_cq) goto fail;
+    controller->identify_buffer = dma_alloc_coherent(dev, NVME_PAGE_SIZE,
+        &controller->identify_dma, GFP_KERNEL);
+    if (!controller->identify_buffer) goto fail;
+    controller->namespace_list = dma_alloc_coherent(dev, NVME_PAGE_SIZE,
+        &controller->namespace_list_dma, GFP_KERNEL);
+    if (!controller->namespace_list) goto fail;
+    controller->io_buffer = dma_alloc_coherent(dev, NVME_MAX_IO_BYTES,
+        &controller->io_buffer_dma, GFP_KERNEL);
+    if (!controller->io_buffer) goto fail;
+    controller->prp_list = dma_alloc_coherent(dev, NVME_PAGE_SIZE,
+        &controller->prp_list_dma, GFP_KERNEL);
+    if (!controller->prp_list) goto fail;
     controller->io_buffer_pages = NVME_IO_BUFFER_PAGES;
-    ret = nvme_allocate_page(&controller->prp_list_phys,
-                             (uint8_t **)(void *)&controller->prp_list);
-    if (ret < 0) goto fail;
     nvme_interrupt_prepare(controller);
 
     ret = nvme_program_controller(controller);
     if (ret < 0) goto fail;
     ret = nvme_identify(controller, 0, NVME_IDENTIFY_CONTROLLER,
-                        controller->identify_buffer, controller->identify_phys);
+                        controller->identify_buffer, controller->identify_dma);
     if (ret < 0) goto fail;
     controller->max_bytes = nvme_transfer_limit(controller->identify_buffer[77u]);
     controller->namespace_count = storage_get_u32(controller->identify_buffer + 516u);
@@ -654,20 +625,20 @@ static int nvme_prepare_prp(struct nvme_controller *controller,
 {
     uint32_t pages;
     uint64_t page_phys;
-    if (!controller || !command || !controller->io_buffer_phys ||
-        !controller->prp_list || !controller->prp_list_phys ||
+    if (!controller || !command || !controller->io_buffer_dma ||
+        !controller->prp_list || !controller->prp_list_dma ||
         !controller->io_buffer_pages || !bytes ||
         bytes > (uint64_t)controller->io_buffer_pages * NVME_PAGE_SIZE) {
         return -22;
     }
     pages = (uint32_t)((bytes + NVME_PAGE_SIZE - 1u) / NVME_PAGE_SIZE);
-    command->prp1 = controller->io_buffer_phys;
+    command->prp1 = controller->io_buffer_dma;
     command->prp2 = 0;
     if (pages <= 1u) {
         return 0;
     }
     if (pages == 2u) {
-        command->prp2 = controller->io_buffer_phys + NVME_PAGE_SIZE;
+        command->prp2 = controller->io_buffer_dma + NVME_PAGE_SIZE;
         return 0;
     }
     if (pages - 1u > NVME_MAX_PRP_ENTRIES) {
@@ -676,12 +647,12 @@ static int nvme_prepare_prp(struct nvme_controller *controller,
     /* The command length determines the exact number of PRPs the device may
      * fetch. Overwrite every live entry; unused entries do not need a 4 KiB
      * clear on each request and are never exposed to caller memory. */
-    page_phys = controller->io_buffer_phys + NVME_PAGE_SIZE;
+    page_phys = controller->io_buffer_dma + NVME_PAGE_SIZE;
     for (uint32_t i = 0; i < pages - 1u; ++i) {
         controller->prp_list[i] = page_phys + (uint64_t)i * NVME_PAGE_SIZE;
     }
-    nvme_memory_barrier();
-    command->prp2 = controller->prp_list_phys;
+    mb();
+    command->prp2 = controller->prp_list_dma;
     return 0;
 }
 
@@ -697,13 +668,13 @@ static int nvme_pending_finish(struct nvme_controller *c,void *destination,bool 
         int rc=nvme_queue_poll(c);
         if(rc!=-11) {
             if(!rc && destination) {
-                nvme_memory_barrier();
+                mb();
                 storage_memcpy(destination,c->io_buffer,c->pending_read.bytes);
             }
             c->pending_read.active=false;
             return rc;
         }
-        nvme_cpu_relax();
+        cpu_relax();
     }
     if(asynchronous && time_ticks()<c->pending_read.deadline) {
         if(c->irq_handle)storage_wait_hint(c->pending_read.deadline);
@@ -716,9 +687,10 @@ static int nvme_pending_finish(struct nvme_controller *c,void *destination,bool 
 }
 
 struct nvme_namespace {
+    struct nvme_namespace *next;
     struct nvme_controller *controller;
     uint32_t nsid;
-    struct block_device_registration registration;
+    struct storage_disk registration;
 };
 
 /** @brief Submit or resume one DMA-owned namespace transfer under controller lock.
@@ -750,7 +722,7 @@ static int nvme_readwrite_once(const struct nvme_namespace *ns, uint64_t lba,
     }
     if (write) {
         storage_memcpy(controller->io_buffer, buffer, (size_t)bytes);
-        nvme_memory_barrier();
+        mb();
     }
     storage_memzero(&command, sizeof(command));
     command.cdw0 = write ? NVME_IO_WRITE : NVME_IO_READ;
@@ -784,7 +756,7 @@ static int nvme_readwrite(const struct nvme_namespace *ns, uint64_t lba,
 {
     struct nvme_controller *controller=ns->controller;
     int ret;
-    kernel_spin_lock(&controller->lock);
+    raw_spin_lock(&controller->lock);
     ret = nvme_readwrite_once(ns, lba, count, buffer, write);
     if (ret < 0 && ret != -11 && controller->ready) {
         /* A timed out command has no safe completion ownership. Rebuild both
@@ -793,7 +765,7 @@ static int nvme_readwrite(const struct nvme_namespace *ns, uint64_t lba,
             ret = nvme_readwrite_once(ns, lba, count, buffer, write);
         }
     }
-    kernel_spin_unlock(&controller->lock);
+    raw_spin_unlock(&controller->lock);
     return ret;
 }
 
@@ -809,13 +781,13 @@ int nvme_flush_cache(struct nvme_controller *controller, uint32_t nsid)
     if (!controller || !controller->ready || !nsid) return -19;
     command.cdw0 = NVME_IO_FLUSH;
     command.nsid = nsid;
-    kernel_spin_lock(&controller->lock);
+    raw_spin_lock(&controller->lock);
     ret=controller->pending_read.active ? nvme_pending_finish(controller,NULL,false) : 0;
     if(!ret)ret = nvme_submit_locked(controller, 0, &command);
     if (ret < 0 && controller->ready && nvme_reinitialize_controller(controller) == 0) {
         ret = nvme_submit_locked(controller, 0, &command);
     }
-    kernel_spin_unlock(&controller->lock);
+    raw_spin_unlock(&controller->lock);
     return ret;
 }
 
@@ -837,7 +809,7 @@ static int nvme_namespace_geometry(struct nvme_controller *controller, uint32_t 
         return -22;
     }
     ret = nvme_identify(controller, nsid, NVME_IDENTIFY_NAMESPACE,
-                        controller->identify_buffer, controller->identify_phys);
+                        controller->identify_buffer, controller->identify_dma);
     if (ret < 0) {
         return ret;
     }
@@ -862,35 +834,30 @@ static int nvme_namespace_geometry(struct nvme_controller *controller, uint32_t 
     return 0;
 }
 
-/** @brief Read a namespace extent through controller-owned PRP/DMA backing.
- * @param context Stable owned namespace. @param first First sector.
- * @param count Validated sectors. @param buffer Current writable kernel bytes.
- * @return Zero or native errno. Caller pins exact block/code and transport;
- * controller lock serializes queues, no registry lock spans native commands.
+/** @brief Dispatch one bounded request while the transport and disk are pinned.
+ * Every attempt completes here. Pending reads retain only device-owned storage.
  */
-static int nvme_block_read(void *context,uint64_t first,uint32_t count,void *buffer)
+static blk_status_t nvme_queue_rq(struct blk_mq_hw_ctx *hctx, const struct blk_mq_queue_data *bd)
 {
-    return nvme_readwrite(context,first,count,buffer,false);
+    struct request *rq = bd->rq;
+    struct nvme_namespace *ns = hctx->queue->queuedata;
+    struct storage_extent x = {0};
+    blk_mq_start_request(rq);
+    int rc = storage_request_extent(rq, &x);
+    if (!rc) {
+        if (req_op(rq) == REQ_OP_FLUSH)
+            rc = nvme_flush_cache(ns->controller, ns->nsid);
+        else
+            rc = nvme_readwrite(ns, x.first, x.count, x.buffer, req_op(rq) == REQ_OP_WRITE);
+    }
+    return storage_end_request(rq, rc);
 }
-/** @brief Write one validated namespace extent from current readable kernel bytes.
- * @param context Stable owned namespace. @param first First sector.
- * @param count Nonzero sectors. @param buffer Readable current extent.
- * @return Zero or native errno; queue/DMA exclusion and exact code are pinned
- * by caller, no registry lock spans hardware, caller memory is never DMA.
- */
-static int nvme_block_write(void *context,uint64_t first,uint32_t count,const void *buffer)
-{
-    return nvme_readwrite(context,first,count,(void *)buffer,true);
-}
-/** @brief Flush one registered namespace after filesystem writeback completes.
- * @param context Stable owned namespace under exact block/code lifetime.
- * @return Zero or native errno; caller owns transport exclusion, no registry
- * lock spans completion. The controller serializes its native queue internally.
- */
-static int nvme_block_flush(void *context)
-{
-    struct nvme_namespace *ns=context;return nvme_flush_cache(ns->controller,ns->nsid);
-}
+
+static const struct blk_mq_ops nvme_mq_ops = { .queue_rq = nvme_queue_rq };
+static const struct block_device_operations nvme_fops = {
+    .owner = THIS_MODULE,
+};
+
 /** @brief Drain/discard this task's retained read without touching its old buffer.
  * @param context Stable namespace. @param pid Exiting owner identity.
  * Caller holds transport exclusion; failed drain resets or retains live DMA.
@@ -898,20 +865,24 @@ static int nvme_block_flush(void *context)
 static void nvme_block_cancel(void *context,uint32_t pid)
 {
     struct nvme_controller *c=((struct nvme_namespace *)context)->controller;
-    kernel_spin_lock(&c->lock);
+    raw_spin_lock(&c->lock);
     if(c->pending_read.active && c->pending_read.pid==pid && nvme_pending_finish(c,NULL,false))
         (void)nvme_reinitialize_controller(c);
-    kernel_spin_unlock(&c->lock);
+    raw_spin_unlock(&c->lock);
 }
-static const struct block_device_operations nvme_operations={
-    .read=nvme_block_read,.write=nvme_block_write,.flush=nvme_block_flush,.cancel=nvme_block_cancel};
+static const struct block_transport_operations nvme_operations = { .cancel = nvme_block_cancel };
 
 /** @brief Release one namespace only after its registration and controller drain.
  * @param context Owned heap namespace, consumed once by owner final release.
  * Execution cleanup task, no native I/O or callback. Controller backing has its
  * own ledger entry and remains valid through all namespace release callbacks.
  */
-static void nvme_namespace_release(void *context) {kernel_free(context);}
+static void nvme_namespace_release(void *context)
+{
+    struct nvme_namespace *ns = context;
+    storage_disk_del(&ns->registration);
+    kernel_free(ns);
+}
 
 /** @brief Identify and register a namespace independently of filesystem presence.
  * @param controller Stable initialized controller with cleanup already owned.
@@ -927,17 +898,21 @@ static int nvme_register_namespace(struct nvme_controller *controller,uint32_t n
     if(nvme_namespace_geometry(controller,nsid,&blocks,&block_size)<0)return 0;
     struct nvme_namespace *ns=kernel_malloc(sizeof(*ns));if(!ns)return -12;
     *ns=(struct nvme_namespace){.controller=controller,.nsid=nsid,.registration={
-        .info={.device=block_device_allocate_number(false),.blocks=blocks,.block_size=block_size,
+        .info={.blocks=blocks,.block_size=block_size,
             .max_blocks=controller->max_bytes/block_size,.flags=BLOCK_DEVICE_SWAP_SAFE,
             .transport=STORAGE_TRANSPORT_NVME,
             .bus=controller->bus,.slot=controller->slot,.function=controller->function,
-            .port=nsid<256 ? nsid : 255,.controller=controller->controller_index,.namespace_id=nsid},
-        .operations=&nvme_operations,.context=ns,.owner=THIS_MODULE}};
+            .port=nsid<256 ? nsid : 255,.controller=controller->controller_index,.namespace_id=nsid}}};
     storage_copy_text(ns->registration.info.model,sizeof(ns->registration.info.model),controller->model);
     int rc=module_add_resource(THIS_MODULE,NULL,nvme_namespace_release,ns);
     if(rc){kernel_free(ns);return rc;}
-    rc=register_block_device(&ns->registration);
+    rc = storage_disk_add(&ns->registration, &controller->pdev->dev, &nvme_fops,
+                          &nvme_mq_ops, ns, &nvme_operations);
     if(rc && !THIS_MODULE)kernel_free(ns);
+    if (!rc) {
+        ns->next = controller->namespaces;
+        controller->namespaces = ns;
+    }
     if(!rc)console_info("[nvme] registered pci=%u:%u.%u nsid=%u blocks=%llu block_size=%u model=%s\n",
         controller->bus,controller->slot,controller->function,nsid,(unsigned long long)blocks,block_size,controller->model);
     return rc;
@@ -951,12 +926,12 @@ static int nvme_register_namespace(struct nvme_controller *controller,uint32_t n
 static int nvme_controller_stop(void *context)
 {
     struct nvme_controller *controller=context;
-    if(!controller->mmio)return 0;
+    if(!controller->mmio || controller->stopped)return 0;
     nvme_interrupt_stop(controller);
     int rc=nvme_disable_controller(controller);
     if(!rc) {
-        uint16_t command=pci_config_read16(controller->bus,controller->slot,controller->function,4);
-        pci_config_write16(controller->bus,controller->slot,controller->function,4,command&~4u);
+        pci_clear_master(controller->pdev);
+        controller->stopped = true;
     }
     return rc;
 }
@@ -970,24 +945,21 @@ static void nvme_controller_release(void *context)
     struct nvme_controller *controller=context;
     if(!controller->mmio)return;
     (void)nvme_release_controller_memory(controller);
-    pci_unmap_mmio((void *)controller->mmio,NVME_MMIO_BYTES);
+    pci_iounmap(controller->pdev, (void *)controller->mmio);
+    pci_release_region(controller->pdev, 0);
     storage_memzero(controller,sizeof(*controller));
 }
 
 /** @brief Probe one PCI controller into a free, nonquarantined native slot.
- * @param bus PCI bus number.
- * @param slot PCI slot number.
- * @param function PCI function number.
+ * @param pdev Bound PCI function and parent of all registered namespaces.
  * @return Zero or native allocation/probe errno; no filesystem callbacks.
  * Caller serializes discovery before tasks/AP I/O. Failed STOP retains its slot;
  * later controllers never overwrite live queue pointers, even after init fails.
  */
-static int nvme_probe_controller(uint8_t bus,uint8_t slot,uint8_t function)
+int nvme_probe_controller(struct pci_dev *pdev)
 {
+    uint8_t bus = pdev->bus->number, slot = PCI_SLOT(pdev->devfn), function = PCI_FUNC(pdev->devfn);
     struct nvme_controller *controller;
-    uint32_t bar0;
-    uint32_t bar1 = 0;
-    uint64_t bar_phys;
     uint16_t pci_command;
     uint32_t start_nsid = 0;
     uint32_t namespace_ids_seen = 0;
@@ -999,38 +971,40 @@ static int nvme_probe_controller(uint8_t bus,uint8_t slot,uint8_t function)
     while (controller_index < NVME_MAX_CONTROLLERS &&
            g_nvme_controllers[controller_index].mmio) ++controller_index;
     if (controller_index == NVME_MAX_CONTROLLERS) return -19;
-    bar0 = pci_config_read32(bus, slot, function, 0x10);
-    if (!bar0 || (bar0 & 1u) != 0) {
-        console_error("[reliefnt] NVMe pci=%u:%u.%u has no memory BAR0\n", bus, slot, function);
-        return -19;
-    }
-    if (((bar0 >> 1) & 3u) == 2u) {
-        bar1 = pci_config_read32(bus, slot, function, 0x14);
-    } else if (((bar0 >> 1) & 3u) != 0u) {
-        return -19;
-    }
-    bar_phys = ((uint64_t)bar1 << 32) | (bar0 & ~0x0fu);
-    if (!bar_phys) return -19;
     controller = &g_nvme_controllers[controller_index];
     storage_memzero(controller, sizeof(*controller));
+    ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(64));
+    if (ret) return ret;
+    controller->pdev = pdev;
     controller->bus = bus;
     controller->slot = slot;
     controller->function = function;
     controller->controller_index = (uint16_t)controller_index;
-    pci_command = pci_config_read16(bus, slot, function, 0x04);
-    pci_config_write16(bus, slot, function, 0x04,
-                       (uint16_t)((pci_command | 0x0002u) & ~0x0004u));
-    controller->mmio = pci_map_mmio(bar_phys, NVME_MMIO_BYTES);
+    if (pci_read_config_word(pdev, PCI_COMMAND, &pci_command) ||
+        pci_write_config_word(pdev, PCI_COMMAND, (pci_command | PCI_COMMAND_MEMORY) & ~PCI_COMMAND_MASTER))
+        return -EIO;
+    if (!(pci_resource_flags(pdev, 0) & IORESOURCE_MEM) ||
+        pci_resource_len(pdev, 0) < NVME_MMIO_BYTES)
+        return -ENODEV;
+    ret = pci_request_region(pdev, 0, "nvme");
+    if (ret) return ret;
+    controller->mmio = pci_iomap(pdev, 0, NVME_MMIO_BYTES);
     if (!controller->mmio) {
         console_error("[reliefnt] NVMe BAR mapping failed pci=%u:%u.%u physical=0x%llx\n",
-                      bus, slot, function, (unsigned long long)bar_phys);
+                      bus, slot, function, (unsigned long long)pci_resource_start(pdev, 0));
+        pci_release_region(pdev, 0);
         storage_memzero(controller, sizeof(*controller));
         return -19;
     }
     ret=module_add_resource(THIS_MODULE,nvme_controller_stop,nvme_controller_release,controller);
-    if(ret){pci_unmap_mmio((void *)controller->mmio,NVME_MMIO_BYTES);storage_memzero(controller,sizeof(*controller));return ret;}
-    kernel_spin_init(&controller->lock);
-    kernel_spin_init(&controller->completion_lock);
+    if (ret) {
+        pci_iounmap(pdev, (void *)controller->mmio);
+        pci_release_region(pdev, 0);
+        storage_memzero(controller, sizeof(*controller));
+        return ret;
+    }
+    raw_spin_lock_init(&controller->lock);
+    raw_spin_lock_init(&controller->completion_lock);
     ret = nvme_initialize_controller(controller);
     if (ret < 0) {
         console_error("[reliefnt] NVMe controller init failed pci=%u:%u.%u ret=%d\n",
@@ -1039,10 +1013,11 @@ static int nvme_probe_controller(uint8_t bus,uint8_t slot,uint8_t function)
         return ret;
     }
     controller->present = 1;
+    pci_set_drvdata(pdev, controller);
 
     for (uint32_t page = 0; page < NVME_MAX_NAMESPACE_SCAN_PAGES && !finished; ++page) {
         ret = nvme_identify(controller, start_nsid, NVME_IDENTIFY_ACTIVE_NAMESPACE_LIST,
-                            controller->namespace_list, controller->namespace_list_phys);
+                            controller->namespace_list, controller->namespace_list_dma);
         if (ret < 0) {
             console_error("[reliefnt] NVMe active namespace list failed pci=%u:%u.%u ret=%d\n",
                            bus, slot, function, ret);
@@ -1061,7 +1036,8 @@ static int nvme_probe_controller(uint8_t bus,uint8_t slot,uint8_t function)
             }
             start_nsid = nsid;
             ++namespace_ids_seen;
-            ret=nvme_register_namespace(controller,nsid);if(ret)return ret;
+            ret = nvme_register_namespace(controller, nsid);
+            if (ret) goto failed_namespace;
         }
         if (start_nsid >= controller->namespace_count) {
             finished = 1;
@@ -1072,26 +1048,33 @@ static int nvme_probe_controller(uint8_t bus,uint8_t slot,uint8_t function)
         console_info("[reliefnt] NVMe using bounded namespace scan pci=%u:%u.%u nn=%u\n",
                        bus, slot, function, controller->namespace_count);
         for (uint32_t nsid = 1; nsid <= limit; ++nsid) {
-            ret=nvme_register_namespace(controller,nsid);if(ret)return ret;
+            ret = nvme_register_namespace(controller, nsid);
+            if (ret) goto failed_namespace;
         }
     }
     return 0;
+
+failed_namespace:
+    if (controller->namespaces) {
+        console_warn("[nvme] %s stopped namespace enumeration (%d)\n", pci_name(pdev), ret);
+        return 0;
+    }
+    nvme_remove_controller(pdev);
+    return ret;
 }
 
-/** @brief Discover/register NVMe devices in early builtin or native module init.
- * @return Zero when absent/successful, or first controller error triggering
- * native owner rollback. Init task after MM/IRQ setup, no root/filesystem code.
- * No registration self-pins its owner; COMING admission remains closed.
- */
-int nvme_probe_all(void)
+/** @brief Revoke namespace admission before detaching queue and DMA storage. */
+void nvme_remove_controller(struct pci_dev *pdev)
 {
-    int first=0;
-    for(unsigned bus=0;bus<256;++bus)for(unsigned slot=0;slot<32;++slot)for(unsigned fn=0;fn<8;++fn) {
-        struct pci_device device;
-        if(pci_read_device(bus,slot,fn,&device)){if(!fn)break;continue;}
-        if(device.class_code==ATA_CLASS_MASS_STORAGE && device.subclass==ATA_SUBCLASS_NVM && device.prog_if==ATA_PROGIF_NVME) {
-            int rc=nvme_probe_controller(bus,slot,fn);if(rc && !first)first=rc;
-        }
+    struct nvme_controller *c = pci_get_drvdata(pdev);
+    pci_set_drvdata(pdev, NULL);
+    for (struct nvme_namespace *ns = c->namespaces; ns; ns = ns->next)
+        storage_disk_del(&ns->registration);
+    if (nvme_controller_stop(c) || THIS_MODULE) return;
+    while (c->namespaces) {
+        struct nvme_namespace *ns = c->namespaces;
+        c->namespaces = ns->next;
+        nvme_namespace_release(ns);
     }
-    return first;
+    nvme_controller_release(c);
 }

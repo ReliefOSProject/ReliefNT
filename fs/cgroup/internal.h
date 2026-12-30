@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #ifndef RELIEFNT_CGROUP_INTERNAL_H
 #define RELIEFNT_CGROUP_INTERNAL_H
+#include <linux/spinlock.h>
 #include <reliefnt/cgroup.h>
 #include <reliefnt/fair_group.h>
-#include <reliefnt/lock.h>
 #include <reliefnt/memcg.h>
 #include <reliefnt/memory_pressure.h>
 #include <reliefnt/storage.h>
@@ -74,8 +74,8 @@ struct cgroup {
     char name[];
 };
 
-extern struct kernel_spinlock scheduler_lock;
-extern struct kernel_spinlock cgroup_account_lock;
+extern raw_spinlock_t scheduler_lock;
+extern raw_spinlock_t cgroup_account_lock;
 extern struct cgroup cgroup_root;
 extern bool cgroup_nsdelegate;
 
@@ -130,7 +130,7 @@ int cgroup_procs_may_write(struct cgroup *group, const struct fs_access_cred *cr
 int cgroup_move_locked(struct cgroup *destination, uint32_t pid, const struct fs_access_cred *cred,
                        const struct cgroup_namespace *ns);
 /** @brief Identify a live, published user thread in the locked task table. */
-bool cgroup_live_task(const struct task *task);
+bool cgroup_live_task(const struct task_struct *task);
 /** @brief Send process-directed SIGKILL to live members of a non-root subtree.
  * @param group Borrowed authorized group. Caller holds the execution writer
  * across membership traversal and signal delivery, with scheduler_lock free.

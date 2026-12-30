@@ -1,5 +1,7 @@
+#include <linux/io.h>
 #include "internal.h"
-#include <reliefnt/graphics_service.h>
+#include <linux/io.h>
+#include <linux/io.h>
 #include "dec_graphics.h"
 
 /**
@@ -110,12 +112,7 @@ void fb_console_buffer_visible(void)
  */
 static void fb_console_copy_pixels(uint8_t *destination, const uint8_t *source, size_t bytes)
 {
-    size_t words = bytes / sizeof(uint64_t);
-    size_t tail = bytes % sizeof(uint64_t);
-    __asm__ volatile("cld; rep movsq"
-                     : "+D"(destination), "+S"(source), "+c"(words) : : "memory", "cc");
-    __asm__ volatile("rep movsb"
-                     : "+D"(destination), "+S"(source), "+c"(tail) : : "memory", "cc");
+    memcpy_toio(destination, source, bytes);
 }
 
 /** @brief Copy logical screen pixels to a linear surface.
@@ -565,7 +562,7 @@ static void fb_console_scalar(uint32_t ch)
         if (fb_console_panic_overlay) {
             if (x < fb->width) {
                 if (width > fb->width - x) width = fb->width - x;
-                graphics_service_panic_damage(x, y, width, RELIEFOS_FONT_H);
+                framebuffer_panic_damage(x, y, width, RELIEFOS_FONT_H);
             }
         }
         else

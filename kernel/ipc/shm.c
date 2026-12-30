@@ -1,4 +1,5 @@
 /* Linux anonymous shmem files. tmpfs owns sparse pages and VMA inode pins. */
+#include <linux/memfd.h>
 #include <reliefnt/heap.h>
 #include <reliefnt/object.h>
 #include <reliefnt/sched.h>
@@ -21,7 +22,7 @@ struct task_shm_path_pin {
     struct task_shm *segment;
     struct storage_inode_ref *inode;
 };
-static struct vfs_mount *task_shm_mount;
+static struct mount *task_shm_mount;
 
 /** @brief Find a generation-checked anonymous inode's shared seal state.
  * @param node Borrowed metadata under execution ownership, nullable.
@@ -103,7 +104,7 @@ static bool task_shm_path_same(void *context,const struct storage_node *left,con
  * @return Zero or backing errno; caller holds execution ownership and has
  * performed authorization. Anonymous labels never become namespace keys.
  */
-static int task_shm_path_permissions(void *context,const struct vfs_path *path,
+static int task_shm_path_permissions(void *context,const struct path *path,
                                        struct reliefos_permissions *value,bool write)
 {
     (void)context;return storage_inode_permissions(vfs_path_node(path),value,write);
@@ -115,7 +116,7 @@ static int task_shm_path_permissions(void *context,const struct vfs_path *path,
  * @param out Required native Linux stat output.
  * @return Zero or backing errno; no label lookup or ownership transfer.
  */
-static int task_shm_path_getattr(void *context,const struct vfs_path *path,struct linux_stat_abi *out)
+static int task_shm_path_getattr(void *context,const struct path *path,struct kstat *out)
 {(void)context;return storage_inode_stat(vfs_path_node(path),out);}
 
 /** @brief Query the anonymous inode's actual tmpfs superblock.
@@ -124,7 +125,7 @@ static int task_shm_path_getattr(void *context,const struct vfs_path *path,struc
  * @param out Required Linux statfs output.
  * @return Zero or backing errno without namespace lookup.
  */
-static int task_shm_path_statfs(void *context,const struct storage_node *node,struct linux_statfs_abi *out)
+static int task_shm_path_statfs(void *context,const struct storage_node *node,struct kstatfs *out)
 {(void)context;return storage_statfs(node,out);}
 
 /** @brief Validate a positional write against the inode-wide seal state.
@@ -278,7 +279,7 @@ static int task_shm_path_utimens(void *context,const struct storage_node *node,
  * @return Zero or negative allocation/backing error; execution ownership
  * serializes lazy mount creation. This mount is never a visible namespace root.
  */
-static int task_shm_path_new(const struct storage_node *node,struct vfs_path *out)
+static int task_shm_path_new(const struct storage_node *node,struct path *out)
 {
     static const struct vfs_backend_ops ops={.lookup=task_shm_path_lookup,.retain=task_shm_path_retain,
         .release=task_shm_path_release,.same_node=task_shm_path_same,.permissions=task_shm_path_permissions,
@@ -351,8 +352,8 @@ int task_shm_attach(struct task_file *file, uint32_t create_flags)
     struct task_shm *segment = kernel_malloc(sizeof(*segment));
     if (!segment) return -RELIEFOS_ENOMEM;
     *segment = (struct task_shm){.refs = 1,
-        .seals = create_flags & LINUX_MFD_ALLOW_SEALING ? 0 : LINUX_F_SEAL_SEAL};
-    const struct task *task = sched_current_task();
+        .seals = create_flags & MFD_ALLOW_SEALING ? 0 : LINUX_F_SEAL_SEAL};
+    const struct task_struct *task = sched_current_task();
     struct storage_inode_ref *inode = NULL;
     int ret = storage_shmem_create(task ? task->euid : 0, task ? task->egid : 0, &segment->node, &inode);
     if (ret < 0) { kernel_free(segment); return ret; }
@@ -369,7 +370,7 @@ int task_shm_attach(struct task_file *file, uint32_t create_flags)
         return -RELIEFOS_ENFILE;
     }
     segment->node.flags|=STORAGE_NODE_FLAG_MEMFD;segment->node.entry_id=handle;
-    struct vfs_path path={0};ret=task_shm_path_new(&segment->node,&path);
+    struct path path={0};ret=task_shm_path_new(&segment->node,&path);
     if(ret) {
         if(writable)storage_inode_write_put(inode);
         (void)storage_inode_put(inode);task_shm_put(segment,handle);return ret;
@@ -379,7 +380,7 @@ int task_shm_attach(struct task_file *file, uint32_t create_flags)
     file->node = segment->node;
     file->inode = inode;
     file->inode_write_access=writable;
-    file->path_ref=path;
+    file->filp.f_path=path;
     return task_shm_set_name(file,"",0);
 }
 
@@ -390,9 +391,9 @@ int task_shm_attach(struct task_file *file, uint32_t create_flags)
  * leaves the fresh description unchanged; caller performs inode access checks.
  * Acquires a per-OFD writer lease before publishing, and shares inode-wide seals.
  */
-int task_shm_reopen(struct task_file *file,const struct vfs_path *path)
+int task_shm_reopen(struct task_file *file,const struct path *path)
 {
-    if(!file || file->inode || file->path_ref.mount || file->flags&TASK_FILE_FLAG_DEV_SHM)return -EINVAL;
+    if(!file || file->inode || file->filp.f_path.mnt || file->flags&TASK_FILE_FLAG_DEV_SHM)return -EINVAL;
     const struct storage_node *node=vfs_path_node(path);
     struct task_shm *segment=task_shm_for_node(node);if(!segment)return -ENOENT;
     struct storage_inode_ref *inode=NULL;int rc=storage_inode_get(node,&inode);if(rc)return rc;
@@ -400,9 +401,9 @@ int task_shm_reopen(struct task_file *file,const struct vfs_path *path)
     if(writable) {
         rc=storage_inode_write_get(inode);if(rc){(void)storage_inode_put(inode);return rc;}
     }
-    struct vfs_path retained={0};vfs_path_get(path,&retained);++segment->refs;
+    struct path retained={0};vfs_path_get(path,&retained);++segment->refs;
     file->node=segment->node;file->inode=inode;file->inode_write_access=writable;
-    file->aux=node->entry_id;file->path_ref=retained;file->offset=0;
+    file->aux=node->entry_id;file->filp.f_path=retained;file->filp.f_pos=0;
     __builtin_memcpy(file->path,segment->label,sizeof(file->path));
     file->flags=(file->flags&~TASK_FILE_FLAG_DEV_NODE)|TASK_FILE_FLAG_DEV_SHM;return 0;
 }
@@ -436,8 +437,8 @@ int task_shm_read(struct task_file *file, void *buffer, uint32_t length)
     if (length && !buffer) return -RELIEFOS_EFAULT;
     if (!length) return 0;
     uint32_t got = 0;
-    int ret = storage_read_node(&segment->node, file->offset, buffer, length, &got);
-    file->offset += got;
+    int ret = storage_read_node(&segment->node, file->filp.f_pos, buffer, length, &got);
+    file->filp.f_pos += got;
     return got ? (int)got : ret;
 }
 
@@ -451,10 +452,10 @@ static int task_shm_write_check(struct task_file *file,uint32_t length)
     if (!segment || !file_can_write(file)) return -RELIEFOS_EBADF;
     if (!length) return 0;
     uint64_t allowed=length;
-    int limited=task_file_limit_write(sched_current_task(),file->offset,&allowed,true);
+    int limited=task_file_limit_write(sched_current_task(),file->filp.f_pos,&allowed,true);
     if(limited)return limited;
     length=(uint32_t)allowed;
-    return task_shm_write_range(segment, file->offset, length);
+    return task_shm_write_range(segment, file->filp.f_pos, length);
 }
 
 #ifdef CONFIG_SWAP
@@ -478,16 +479,16 @@ int task_shm_write(struct task_file *file, const void *buffer, uint32_t length)
     if(!segment || !file_can_write(file))return -RELIEFOS_EBADF;
     if(length && !buffer)return -RELIEFOS_EFAULT;
     uint64_t allowed=length;
-    int limited=task_file_limit_write(sched_current_task(),file->offset,&allowed,true);
+    int limited=task_file_limit_write(sched_current_task(),file->filp.f_pos,&allowed,true);
     if(limited)return limited;
     length=(uint32_t)allowed;
     int check=task_shm_write_check(file,length);if(check)return check;
     if(!length)return 0;
     uint32_t written = 0;
-    int ret = storage_write_held_node(&segment->node, file->offset, buffer, length, &written);
-    file->offset += written;
+    int ret = storage_write_held_node(&segment->node, file->filp.f_pos, buffer, length, &written);
+    file->filp.f_pos += written;
     if (written) {
-        if (file->offset > segment->node.size) segment->node.size = file->offset;
+        if (file->filp.f_pos_bits > segment->node.size) segment->node.size = file->filp.f_pos;
         file->node.size = segment->node.size;
     }
     return written ? (int)written : ret;
@@ -519,7 +520,7 @@ int task_shm_mmap_check(const struct task_file *file, uint32_t flags, uint32_t p
  */
 static int task_shm_writable_mapped(const struct task_shm *segment)
 {
-    struct task *other;
+    struct task_struct *other;
     for (uint32_t s = 0; (other = sched_task_at(s)); ++s) {
         for (uint32_t i = 0; i < sched_task_vma_capacity(other); ++i) {
             const struct task_vma *vma = sched_task_vma_at(other, i);

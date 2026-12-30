@@ -3,9 +3,11 @@
 #include <reliefnt/socket_usercopy.h>
 #include <linux/ipv6_route.h>
 #include <linux/rtnetlink.h>
-#include <reliefnt/net_namespace.h>
+#include <net/net_namespace.h>
 #include <reliefnt/netlink.h>
-#include <reliefnt/user_namespace.h>
+#include <linux/user_namespace.h>
+#include <reliefnt/version.h>
+#include <linux/ethtool.h>
 
 /** @brief Export whole IPv4 ifreq records for a network's configured interfaces.
  * @param ns Borrowed network, NULL for the initial network.
@@ -13,7 +15,7 @@
  * @param address User pointer to the native ifconf record.
  * @return Zero, negative errno or a user-memory prerequisite wait marker.
  */
-static int interface_conf(struct net_namespace *ns, struct task *task, uint64_t address)
+static int interface_conf(struct net *ns, struct task_struct *task, uint64_t address)
 {
     struct ifconf conf;
     int rc = socket_user_import(task, address, &conf, sizeof(conf));
@@ -34,9 +36,9 @@ static int interface_conf(struct net_namespace *ns, struct task *task, uint64_t 
         if (room > count) room = count;
         uint32_t bytes = room * sizeof(struct ifreq);
         if (bytes) {
-            rc = socket_user_prepare(task, conf.ifc_buf, bytes, true);
+            rc = socket_user_prepare(task, (uintptr_t)conf.ifc_buf, bytes, true);
             if (rc) return rc;
-            if (!user_range_writable(conf.ifc_buf, bytes)) return -LINUX_EFAULT;
+            if (!user_range_writable((uintptr_t)conf.ifc_buf, bytes)) return -LINUX_EFAULT;
             uint32_t written = 0;
             for (uint32_t index = net_interface_next(ns, 0); index && written < room;
                  index = net_interface_next(ns, index)) {
@@ -44,9 +46,9 @@ static int interface_conf(struct net_namespace *ns, struct task *task, uint64_t 
                 if (net_interface_get_config(ns, index, &config) || !config.local_ip) continue;
                 struct ifreq result = {0};
                 (void)net_interface_name(ns, index, result.ifr_name);
-                result.data.addr.sa_family = AF_INET;
-                net_put_u32((uint8_t *)&result.data.addr + 4, config.local_ip);
-                net_memcpy((void *)(uintptr_t)(conf.ifc_buf + written * sizeof(result)),
+                result.ifr_addr.sa_family = AF_INET;
+                net_put_u32((uint8_t *)&result.ifr_addr + 4, config.local_ip);
+                net_memcpy((void *)((uintptr_t)conf.ifc_buf + written * sizeof(result)),
                            &result, sizeof(result));
                 ++written;
             }
@@ -62,7 +64,7 @@ static int interface_conf(struct net_namespace *ns, struct task *task, uint64_t 
  * @param gateway Host-order gateway address.
  * @return Matching interface index, or zero when no connected NIC matches.
  */
-static uint32_t interface_for_gateway(struct net_namespace *ns, uint32_t gateway)
+static uint32_t interface_for_gateway(struct net *ns, uint32_t gateway)
 {
     uint32_t selected = 0, best_mask = 0;
     for (uint32_t index = net_interface_next(ns, NET_IF_LOOPBACK); index;
@@ -86,7 +88,7 @@ static uint32_t interface_for_gateway(struct net_namespace *ns, uint32_t gateway
  * @return Zero, negative errno or a user-memory prerequisite wait marker.
  * Success publishes changes to this network's route subscribers.
  */
-static int interface_route(struct net_namespace *ns, struct task *task, uint32_t request, uint64_t address)
+static int interface_route(struct net *ns, struct task_struct *task, uint32_t request, uint64_t address)
 {
     struct rtentry input;
     int rc = socket_user_import(task, address, &input, sizeof(input));
@@ -145,7 +147,7 @@ static int interface_route(struct net_namespace *ns, struct task *task, uint32_t
 }
 
 /** @copydoc net_interface_configure_ipv4 */
-int net_interface_configure_ipv4(struct net_namespace *ns, uint32_t index, uint32_t address,
+int net_interface_configure_ipv4(struct net *ns, uint32_t index, uint32_t address,
                                  uint32_t mask, uint32_t broadcast)
 {
     const struct net_ipv4_address_state policy = {
@@ -156,7 +158,7 @@ int net_interface_configure_ipv4(struct net_namespace *ns, uint32_t index, uint3
 }
 
 /** @copydoc net_interface_set_ipv4 */
-int net_interface_set_ipv4(struct net_namespace *ns, uint32_t index, uint32_t address,
+int net_interface_set_ipv4(struct net *ns, uint32_t index, uint32_t address,
                            uint32_t mask, uint32_t broadcast,
                            const struct net_ipv4_address_state *policy)
 {
@@ -177,7 +179,7 @@ int net_interface_set_ipv4(struct net_namespace *ns, uint32_t index, uint32_t ad
 }
 
 /** @copydoc net_interface_ipv4_poll */
-void net_interface_ipv4_poll(struct net_namespace *ns)
+void net_interface_ipv4_poll(struct net *ns)
 {
     uint64_t now = time_uptime_ms();
     for (uint32_t index = net_interface_next(ns, 0); index;
@@ -195,13 +197,71 @@ void net_interface_ipv4_poll(struct net_namespace *ns)
     }
 }
 
+/** @brief Import only the selected ethtool operand and export its exact size.
+ * @param ns Network retained by the socket. @param task Current caller.
+ * @param iface Resolved interface under network execution ownership.
+ * @param address User pointer from ifr_data. No provider pin spans a page-in.
+ * @return Zero, negative errno or the socket copy prerequisite wait marker.
+ */
+static int interface_ethtool(struct net *ns, struct task_struct *task,
+                             struct net_interface *iface, uint64_t address)
+{
+    uint32_t cmd;
+    int rc = socket_user_import(task, address, &cmd, sizeof(cmd));
+    if (rc) return rc;
+    union {
+        struct ethtool_drvinfo driver;
+        struct ethtool_value link;
+        struct { uint32_t cmd, size; uint8_t data[6]; } mac;
+    } out = {0};
+    uint32_t length;
+    switch (cmd) {
+    case ETHTOOL_GLINK:
+        out.link.cmd = cmd;
+        out.link.data = net_interface_is_ready(ns, iface->index);
+        length = sizeof(out.link);
+        break;
+    case ETHTOOL_GDRVINFO: {
+        out.driver.cmd = cmd;
+        const struct reliefos_system_info *system = reliefnt_system_info();
+        if (system) net_memcpy(out.driver.version, system->kernel_version,
+                               sizeof(out.driver.version) - 1);
+        if (iface->peer) net_memcpy(out.driver.driver, "veth", 5);
+        else {
+            if (!iface->device.present) return -LINUX_EOPNOTSUPP;
+            rc = netdev_get_drvinfo(iface->index, &out.driver);
+            if (rc) return rc;
+        }
+        length = sizeof(out.driver);
+        break;
+    }
+    case ETHTOOL_GPERMADDR: {
+        uint32_t capacity;
+        rc = socket_user_import(task, address + sizeof(cmd), &capacity, sizeof(capacity));
+        if (rc) return rc;
+        if (capacity < sizeof(out.mac.data)) return -525; /* Linux ETOOSMALL */
+        out.mac.cmd = cmd;
+        out.mac.size = sizeof(out.mac.data);
+        net_memcpy(out.mac.data, iface->device.mac, sizeof(out.mac.data));
+        length = sizeof(struct ethtool_perm_addr) + sizeof(out.mac.data);
+        break;
+    }
+    default: return -LINUX_EOPNOTSUPP;
+    }
+    rc = socket_user_prepare(task, address, length, true);
+    if (rc) return rc;
+    if (!user_range_writable(address, length)) return -LINUX_EFAULT;
+    net_memcpy((void *)(uintptr_t)address, &out, length);
+    return 0;
+}
+
 /** @copydoc net_interface_ioctl */
-int net_interface_ioctl(struct net_namespace *ns, uint32_t request, uint64_t address)
+int net_interface_ioctl(struct net *ns, uint32_t request, uint64_t address)
 {
     bool change = request == SIOCSIFFLAGS || request == SIOCSIFNAME || request == SIOCSIFADDR ||
         request == SIOCSIFNETMASK || request == SIOCSIFBRDADDR ||
         request == SIOCSIFMTU || request == SIOCADDRT || request == SIOCDELRT;
-    struct task *task = sched_current_task();
+    struct task_struct *task = sched_current_task();
     if (change && !task_ns_capable(task, ns ? ns->user_ns : NULL, CAP_NET_ADMIN))
         return -LINUX_EPERM;
     if (request == SIOCADDRT || request == SIOCDELRT)
@@ -211,20 +271,20 @@ int net_interface_ioctl(struct net_namespace *ns, uint32_t request, uint64_t add
     case SIOCGIFNAME: case SIOCGIFINDEX: case SIOCGIFHWADDR: case SIOCGIFFLAGS:
     case SIOCSIFFLAGS: case SIOCGIFADDR: case SIOCSIFADDR: case SIOCGIFNETMASK:
     case SIOCSIFNETMASK: case SIOCGIFBRDADDR: case SIOCSIFBRDADDR: case SIOCGIFMTU:
-    case SIOCSIFMTU: case SIOCSIFNAME: case SIOCGIFTXQLEN: break;
+    case SIOCSIFMTU: case SIOCSIFNAME: case SIOCGIFTXQLEN: case SIOCETHTOOL: break;
     default: return -LINUX_ENOTTY;
     }
     struct ifreq req;
     int rc = socket_user_import(task, address, &req, sizeof(req));
     if (rc) return rc;
-    if (!change) {
+    if (!change && request != SIOCETHTOOL) {
         rc = socket_user_prepare(task, address, sizeof(req), true);
         if (rc) return rc;
         if (!user_range_writable(address, sizeof(req))) return -LINUX_EFAULT;
     }
     uint32_t index;
     if (request == SIOCGIFNAME) {
-        index = (uint32_t)req.data.value;
+        index = (uint32_t)req.ifr_ifindex;
         if (!net_interface_name(ns, index, req.ifr_name)) return -LINUX_ENODEV;
         net_memcpy((void *)(uintptr_t)address, &req, sizeof(req));
         return 0;
@@ -235,24 +295,25 @@ int net_interface_ioctl(struct net_namespace *ns, uint32_t request, uint64_t add
     bool loop = index == NET_IF_LOOPBACK;
     struct net_interface *iface = net_interface_get(ns, index);
     switch (request) {
+    case SIOCETHTOOL: return interface_ethtool(ns, task, iface, (uintptr_t)req.ifr_data);
     case SIOCSIFNAME:
-        req.data.pad[IFNAMSIZ - 1] = 0;
-        return net_interface_rename(ns, index, (const char *)req.data.pad);
-    case SIOCGIFINDEX: req.data.value = (int32_t)index; break;
+        req.ifr_newname[IFNAMSIZ - 1] = 0;
+        return net_interface_rename(ns, index, (const char *)req.ifr_newname);
+    case SIOCGIFINDEX: req.ifr_ifindex = (int32_t)index; break;
     case SIOCGIFHWADDR:
         net_memzero(&req.data, sizeof(req.data));
-        req.data.addr.sa_family = loop ? 772 : 1;
-        if (!loop) net_memcpy(req.data.addr.sa_data, net_interface_mac(ns, index), 6);
+        req.ifr_hwaddr.sa_family = loop ? 772 : 1;
+        if (!loop) net_memcpy(req.ifr_hwaddr.sa_data, net_interface_mac(ns, index), 6);
         break;
     case SIOCGIFFLAGS:
-        req.data.flags = (loop ? IFF_LOOPBACK : IFF_BROADCAST | IFF_MULTICAST) |
+        req.ifr_flags = (loop ? IFF_LOOPBACK : IFF_BROADCAST | IFF_MULTICAST) |
             (net_interface_is_up(ns, index) ? IFF_UP : 0) |
             (net_interface_is_ready(ns, index) ? IFF_RUNNING : 0);
         break;
     case SIOCSIFFLAGS: {
         uint32_t allowed = IFF_UP | IFF_RUNNING | (loop ? IFF_LOOPBACK : IFF_BROADCAST | IFF_MULTICAST);
-        if ((uint16_t)req.data.flags & ~allowed) return -LINUX_EOPNOTSUPP;
-        bool up = !!(req.data.flags & IFF_UP);
+        if ((uint16_t)req.ifr_flags & ~allowed) return -LINUX_EOPNOTSUPP;
+        bool up = !!(req.ifr_flags & IFF_UP);
         if (net_interface_is_up(ns, index) != up) {
             rc = net_interface_set_up(ns, index, up);
             if (rc) return rc;
@@ -262,11 +323,11 @@ int net_interface_ioctl(struct net_namespace *ns, uint32_t request, uint64_t add
     }
     /* Frames go directly to the driver's bounded DMA ring. There is no
      * separate software transmit backlog to report through this ioctl. */
-    case SIOCGIFTXQLEN: req.data.value = 0; break;
-    case SIOCGIFMTU: req.data.value = (int32_t)net_interface_mtu(iface); break;
+    case SIOCGIFTXQLEN: req.ifr_qlen = 0; break;
+    case SIOCGIFMTU: req.ifr_mtu = (int32_t)net_interface_mtu(iface); break;
     case SIOCSIFMTU:
-        if (req.data.value < 0) return -LINUX_EINVAL;
-        rc = net_interface_set_mtu(iface, (uint32_t)req.data.value);
+        if (req.ifr_mtu < 0) return -LINUX_EINVAL;
+        rc = net_interface_set_mtu(iface, (uint32_t)req.ifr_mtu);
         if (rc) return rc;
         netlink_network_changed(ns);
         break;
@@ -275,8 +336,8 @@ int net_interface_ioctl(struct net_namespace *ns, uint32_t request, uint64_t add
         rc = net_interface_get_config(ns, index, &config);
         if (rc) return rc;
         if (change) {
-            if (req.data.addr.sa_family != AF_INET) return -LINUX_EAFNOSUPPORT;
-            uint32_t ip = net_get_u32((uint8_t *)&req.data.addr + 4);
+            if (req.ifr_addr.sa_family != AF_INET) return -LINUX_EAFNOSUPPORT;
+            uint32_t ip = net_get_u32((uint8_t *)&req.ifr_addr + 4);
             if (request == SIOCSIFNETMASK && ((~ip) & ((~ip) + 1u))) return -LINUX_EINVAL;
             if (request == SIOCSIFADDR && ip >= 0xe0000000u) return -LINUX_EINVAL;
             uint32_t local = request == SIOCSIFADDR ? ip : iface->config.local_ip;
@@ -289,8 +350,8 @@ int net_interface_ioctl(struct net_namespace *ns, uint32_t request, uint64_t add
             uint32_t value = request == SIOCGIFADDR ? config.local_ip :
                 request == SIOCGIFNETMASK ? config.subnet_mask : loop ? 0 : iface->broadcast;
             net_memzero(&req.data, sizeof(req.data));
-            req.data.addr.sa_family = AF_INET;
-            net_put_u32((uint8_t *)&req.data.addr + 4, value);
+            req.ifr_addr.sa_family = AF_INET;
+            net_put_u32((uint8_t *)&req.ifr_addr + 4, value);
         }
         break;
     }
@@ -302,7 +363,7 @@ int net_interface_ioctl(struct net_namespace *ns, uint32_t request, uint64_t add
 /** @copydoc net_interface_ready */
 bool net_interface_ready(void)
 {
-    struct net_namespace *ns = NULL;
+    struct net *ns = NULL;
     uint32_t index = net_interface_next(ns, NET_IF_LOOPBACK);
     return index && net_interface_is_ready(ns, index);
 }
@@ -310,14 +371,14 @@ bool net_interface_ready(void)
 /** @copydoc net_interface_present */
 bool net_interface_present(void)
 {
-    struct net_namespace *ns = NULL;
+    struct net *ns = NULL;
     return net_interface_next(ns, NET_IF_LOOPBACK) != 0;
 }
 
 /** @copydoc net_interface_admin_up */
 bool net_interface_admin_up(void)
 {
-    struct net_namespace *ns = NULL;
+    struct net *ns = NULL;
     uint32_t index = net_interface_next(ns, NET_IF_LOOPBACK);
     return index && net_interface_is_up(ns, index);
 }

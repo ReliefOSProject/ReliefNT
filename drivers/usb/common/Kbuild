@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+obj-y := usb-common.o
+usb-common-y := common.o
+
+include $(srctree)/scripts/Makefile.module

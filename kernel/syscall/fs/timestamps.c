@@ -14,7 +14,7 @@
  * decoded with memcpy, including unaligned vectors. No graph/module lock
  * spans copying, validation or retained provider updates.
  */
-int64_t syscall_timestamp_object(struct task *task,uint64_t number,uint64_t a0,uint64_t a1,uint64_t a2,uint64_t a3)
+int64_t syscall_timestamp_object(struct task_struct *task,uint64_t number,uint64_t a0,uint64_t a1,uint64_t a2,uint64_t a3)
 {
     if(number!=LINUX_SYS_UTIME && number!=LINUX_SYS_UTIMES &&
        number!=LINUX_SYS_FUTIMESAT && number!=LINUX_SYS_UTIMENSAT)return -RELIEFOS_ENOSYS;

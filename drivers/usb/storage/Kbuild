@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Shared class implementation is built in; host owners retain block registrations.
-obj-y := bulk_only.o scsi.o
+obj-y := usb-storage.o
+usb-storage-y := usb.o bulk_only.o scsi.o
 
 include $(srctree)/scripts/Makefile.module

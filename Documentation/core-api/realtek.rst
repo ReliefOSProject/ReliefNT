@@ -5,9 +5,9 @@ Realtek PCIe 以太网驱动
 设备与配置
 ==========
 
-``drivers/net/r8169/`` 提供 ReliefNT 原生网卡驱动。``CONFIG_R8169`` 为
+``drivers/net/ethernet/realtek/`` 提供 ReliefNT 原生网卡驱动。``CONFIG_R8169`` 为
 tristate，``make defconfig`` 默认选择 ``y``。选择 ``m`` 生成
-``drivers/net/r8169/r8169.ko``，由普通 ``modprobe`` 根据 PCI 别名加载。
+``drivers/net/ethernet/realtek/r8169.ko``，由普通 ``modprobe`` 根据 PCI 别名加载。
 
 设备表包含 ``10ec:8168`` 和 ``10ec:8125``。驱动进一步读取 TxConfig
 中的硬件版本，分别选择初始化、PHY 和固件流程。
@@ -59,8 +59,9 @@ PCI 电源管理使用常规 capability 链请求 D0。原始 MAC 在复位前�
 早期 RTL8168 的控制 BAR 可能只有 256 字节，此时可通过该设备的 I/O BAR
 访问同一寄存器组。PCI 内存映射仍要求完整页面位于有效 BAR 内。
 
-RX/TX 各使用 256 个 16 字节经典描述符和 2048 字节缓冲区。RTL8125
-显式选择经典布局。描述符保留物理 DMA 地址，CPU 通过独立映射访问数据。
+RX/TX 各使用 256 个 16 字节经典描述符和 16 KiB DMA 缓冲区，RX 描述符按
+Linux r8169 使用 ``16 KiB - 1`` 的长度字段。RTL8125 显式选择经典布局。
+描述符保留物理 DMA 地址，CPU 通过独立映射访问数据。
 所有权交接使用 acquire/release 屏障，发送与接收有独立的短临界区。
 当前使用单队列轮询，MTU 为 1500，IP/传输层校验和由现有网络栈计算。
 
@@ -77,8 +78,10 @@ IPv4 ARP、DHCP 与 IPv6 邻居发现使用。
 固件和许可
 ==========
 
-RTL8125 的 MAC/PHY 固件以未经修改的常量寄存器对嵌入内核或模块，启动时
-按芯片版本选择。构建消费仓库内数据。运行时无需网络下载。
+RTL8125 的 MAC/PHY 固件和 RTL8168H-2 PHY 固件以未经修改的常量寄存器对
+嵌入内核或模块，启动时按芯片版本选择。RTL8168H 的启动序列包含 Linux
+r8169 的 EPHY、PHY OCP、MAC OCP、ERI、CSI、PHY 调参和 EEE 配置。构建消费
+仓库内数据。运行时无需网络下载。
 固件在完成写入与握手后才更新版本标记，并回读确认。
 
 硬件初始化改编自 OpenBSD src 提交

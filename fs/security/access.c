@@ -1,3 +1,4 @@
+#include <reliefnt/devfs.h>
 #include <reliefnt/export.h>
 #include <reliefnt/permissions.h>
 #include <reliefnt/storage.h>
@@ -5,24 +6,85 @@
 #include <reliefnt/syscall_internal.h>
 #include <reliefnt/heap.h>
 #include <reliefnt/posix_acl.h>
-#include <reliefnt/pty.h>
 #include <linux/mount.h>
+#include <linux/kdev_t.h>
+#include <drm/drm_ioctl.h>
+#include <linux/cred.h>
 
 /** @brief Find a GID in the sorted immutable supplementary group list.
  * @param groups Borrowed optional group list. @param gid Group to find.
  * @return True if present. Bounded logarithmic search with no locking or I/O.
  */
-static bool group_list_contains(const struct task_groups *groups,uint32_t gid)
+int groups_search(const struct group_info *groups, kgid_t target)
 {
-    uint32_t lo=0,hi=groups ? groups->count : 0;
+    uint32_t gid = __kgid_val(target);
+    uint32_t lo=0,hi=groups ? groups->ngroups : 0;
     while(lo<hi) {
         uint32_t mid=lo+(hi-lo)/2;
-        if(groups->ids[mid]==gid)return true;
-        if(groups->ids[mid]<gid)lo=mid+1;
+        if(groups->gid[mid].val==gid)return true;
+        if(groups->gid[mid].val<gid)lo=mid+1;
         else hi=mid;
     }
     return false;
 }
+
+EXPORT_SYMBOL(groups_search);
+
+/** @brief Allocate an unpublished list of kernel GIDs with one owned reference. */
+struct group_info *groups_alloc(int count)
+{
+    if ((unsigned)count > 65536u) return NULL;
+    struct group_info *groups = kernel_malloc_accounted(sizeof(*groups) + (size_t)count * sizeof(kgid_t));
+    if (!groups) return NULL;
+    refcount_set(&groups->usage, 1);
+    groups->ngroups = count;
+    return groups;
+}
+EXPORT_SYMBOL(groups_alloc);
+
+void groups_free(struct group_info *groups)
+{
+    kernel_free(groups);
+}
+EXPORT_SYMBOL(groups_free);
+
+/** @brief Sort before publication, preserving duplicate supplementary GIDs. */
+void groups_sort(struct group_info *groups)
+{
+    if (groups->ngroups < 2) return;
+    uint32_t count = groups->ngroups;
+    /* Linux exposes the sorted supplementary list, retaining duplicates.
+     * Heapsort bounds work for the full NGROUPS_MAX input. */
+    for (uint32_t i = 1; i < count; ++i) {
+        uint32_t child = i;
+        while (child && groups->gid[(child - 1) / 2].val < groups->gid[child].val) {
+            uint32_t parent = (child - 1) / 2, tmp = groups->gid[parent].val;
+            groups->gid[parent].val = groups->gid[child].val; groups->gid[child].val = tmp;
+            child = parent;
+        }
+    }
+    for (uint32_t end = count - 1; end; --end) {
+        uint32_t tmp = groups->gid[0].val; groups->gid[0].val = groups->gid[end].val; groups->gid[end].val = tmp;
+        uint32_t parent = 0;
+        while (parent * 2 + 1 < end) {
+            uint32_t child = parent * 2 + 1;
+            if (child + 1 < end && groups->gid[child].val < groups->gid[child + 1].val) ++child;
+            if (groups->gid[parent].val >= groups->gid[child].val) break;
+            tmp = groups->gid[parent].val; groups->gid[parent].val = groups->gid[child].val; groups->gid[child].val = tmp;
+            parent = child;
+        }
+    }
+}
+EXPORT_SYMBOL(groups_sort);
+
+/** @brief Replace a prepared or execution-owned group list, retaining before release. */
+void set_groups(struct cred *cred, struct group_info *groups)
+{
+    struct group_info *old = cred->group_info;
+    cred->group_info = get_group_info(groups);
+    put_group_info(old);
+}
+EXPORT_SYMBOL(set_groups);
 
 /**
  * @brief Check filesystem or real primary and supplementary group membership.
@@ -33,82 +95,60 @@ static bool group_list_contains(const struct task_groups *groups,uint32_t gid)
  * @par Context
  * Execution-owned credential snapshot; no reference, allocation, user access or capability override.
  */
-bool task_in_group(const struct task *task, uint32_t gid, bool real_ids)
+bool task_in_group(const struct task_struct *task, uint32_t gid, bool real_ids)
 {
     if (!task) return !gid;
     uint32_t primary = real_ids ? task->gid : task->fsgid;
-    return gid==primary || group_list_contains(task->groups,gid);
+    return gid==primary || groups_search(task->groups, KGIDT_INIT(gid));
 }
 
-void task_groups_retain(struct task_groups *groups)
+void task_groups_retain(struct group_info *groups)
 {
-    if (groups) __atomic_add_fetch(&groups->references, 1, __ATOMIC_RELAXED);
+    (void)get_group_info(groups);
 }
 
 /** @copydoc task_groups_put */
-void task_groups_put(struct task_groups *groups)
+void task_groups_put(struct group_info *groups)
 {
-    if (groups && !__atomic_sub_fetch(&groups->references, 1, __ATOMIC_ACQ_REL)) kernel_free(groups);
+    put_group_info(groups);
 }
 
 /** @brief Clear the task's supplementary group list and drop its reference.
  * @param task Borrowed task whose credentials the caller owns.
  */
-void task_groups_release(struct task *task)
+void task_groups_release(struct task_struct *task)
 {
-    struct task_groups *groups = task->groups;
+    struct group_info *groups = task->groups;
     task->groups = NULL;
     task_groups_put(groups);
 }
 
 /** @copydoc task_groups_set */
-int task_groups_set(struct task *task, const uint32_t *ids, uint32_t count)
+int task_groups_set(struct task_struct *task, const uint32_t *ids, uint32_t count)
 {
     return task_groups_set_mapped(task, NULL, ids, count);
 }
 
 /** @copydoc task_groups_set_mapped */
-int task_groups_set_mapped(struct task *task, const struct user_namespace *ns,
+int task_groups_set_mapped(struct task_struct *task, const struct user_namespace *ns,
                            const uint32_t *ids, uint32_t count)
 {
     if (!task || count > 65536u) return -RELIEFOS_EINVAL;
-    struct task_groups *groups = NULL;
+    struct group_info *groups = NULL;
     if (count) {
-        groups = kernel_malloc(sizeof(*groups) + (size_t)count * sizeof(*ids));
+        groups = groups_alloc((int)count);
         if (!groups) return -RELIEFOS_ENOMEM;
-        groups->references = 1;
-        groups->count = count;
         for (uint32_t i = 0; i < count; ++i) {
             uint32_t id;
             __builtin_memcpy(&id, (const char *)ids + (size_t)i * sizeof(id), sizeof(id));
             id = user_namespace_id_to_kernel(ns, true, id);
-            if (id == UINT32_MAX) { kernel_free(groups); return -RELIEFOS_EINVAL; }
-            groups->ids[i] = id;
+            if (id == UINT32_MAX) { put_group_info(groups); return -RELIEFOS_EINVAL; }
+            groups->gid[i].val = id;
         }
-        /* Linux exposes the sorted supplementary list, retaining duplicates.
-         * Heapsort bounds work for the full NGROUPS_MAX input. */
-        for (uint32_t i = 1; i < count; ++i) {
-            uint32_t child = i;
-            while (child && groups->ids[(child - 1) / 2] < groups->ids[child]) {
-                uint32_t parent = (child - 1) / 2, tmp = groups->ids[parent];
-                groups->ids[parent] = groups->ids[child]; groups->ids[child] = tmp;
-                child = parent;
-            }
-        }
-        for (uint32_t end = count - 1; end; --end) {
-            uint32_t tmp = groups->ids[0]; groups->ids[0] = groups->ids[end]; groups->ids[end] = tmp;
-            uint32_t parent = 0;
-            while (parent * 2 + 1 < end) {
-                uint32_t child = parent * 2 + 1;
-                if (child + 1 < end && groups->ids[child] < groups->ids[child + 1]) ++child;
-                if (groups->ids[parent] >= groups->ids[child]) break;
-                tmp = groups->ids[parent]; groups->ids[parent] = groups->ids[child]; groups->ids[child] = tmp;
-                parent = child;
-            }
-        }
+        groups_sort(groups);
     }
-    task_groups_release(task);
-    task->groups = groups;
+    set_groups(&task->cred_view, groups);
+    put_group_info(groups);
     return 0;
 }
 
@@ -132,14 +172,11 @@ static int device_metadata(const struct storage_node *node,
     }
     if (!write) {
         uint32_t mode = node->type == RELIEFOS_FS_TYPE_DIR ? 0755 : 0666;
-        if ((node->flags & STORAGE_NODE_FLAG_DEV_BLOCK) ||
-            node->first_cluster == STORAGE_DEV_KIND_KMSG) mode = 0600;
+        if ((node->flags & STORAGE_NODE_FLAG_DEV_BLOCK) || node->first_cluster == STORAGE_DEV_KIND_CHARDEV)
+            mode = devtmpfs_node_mode(node);
         uint32_t gid = 0;
-        if (node->first_cluster == STORAGE_DEV_KIND_DRM_CARD0) {
-            mode = 0660;
-            gid = 44; /* Linux video group. */
-        } else if (node->first_cluster ==
-                   STORAGE_DEV_KIND_DRM_RENDERD128) {
+        if (node->first_cluster == STORAGE_DEV_KIND_CHARDEV &&
+            MAJOR(new_decode_dev(node->volume_id)) == DRM_MAJOR) {
             mode = 0660;
             gid = 44; /* Linux video group. */
         }
@@ -158,12 +195,11 @@ int fs_virtual_permissions(const char *intrinsic,const struct storage_node *node
                               struct reliefos_permissions *value,bool write)
 {
     if(!intrinsic || !node || !value)return -RELIEFOS_EINVAL;
-    if(node->flags&STORAGE_NODE_FLAG_PTY)return pty_inode_permissions(node,value,write);
     if(node->flags&STORAGE_NODE_FLAG_DEV_LINK) {
         if(write)return -RELIEFOS_EROFS;
         *value=(struct reliefos_permissions){0777,0,0};return 0;
     }
-    if(node->flags&(STORAGE_NODE_FLAG_DEV_NODE|STORAGE_NODE_FLAG_DEV_DIR|STORAGE_NODE_FLAG_DEV_FB0))
+    if(node->flags&(STORAGE_NODE_FLAG_DEV_NODE|STORAGE_NODE_FLAG_DEV_DIR))
         return device_metadata(node,value,write);
     if(!(node->flags&(STORAGE_NODE_FLAG_PROC|STORAGE_NODE_FLAG_SYSFS)))return -RELIEFOS_EOPNOTSUPP;
     if(write)return -RELIEFOS_EROFS;
@@ -178,7 +214,7 @@ int fs_virtual_permissions(const char *intrinsic,const struct storage_node *node
 }
 
 /** @copydoc fs_access_credentials */
-struct fs_access_cred fs_access_credentials(const struct task *task,bool real_ids)
+struct fs_access_cred fs_access_credentials(const struct task_struct *task,bool real_ids)
 {
     if(!task)return (struct fs_access_cred){.caps=UINT64_MAX};
     return (struct fs_access_cred){.uid=real_ids ? task->uid : task->fsuid,
@@ -201,7 +237,7 @@ int fs_permissions_check_mode(const struct fs_access_cred *cred,bool directory,
                               const struct reliefos_permissions *value,uint32_t access)
 {
     uint32_t shift=cred->uid==value->uid ? 6 :
-        cred->gid==value->gid || group_list_contains(cred->groups,value->gid) ? 3 : 0;
+        cred->gid==value->gid || groups_search(cred->groups, KGIDT_INIT(value->gid)) ? 3 : 0;
     if (((value->mode >> shift) & access) == access ||
         fs_permissions_override(cred,directory,value->mode,access)) return 0;
     return -RELIEFOS_EACCES;
@@ -226,7 +262,7 @@ static int fs_acl_permission(const struct posix_acl_xattr *acl,uint32_t length,
             return ((entry->perm&mask)&access)==access ? 0 : -RELIEFOS_EACCES;
         if(entry->tag==ACL_GROUP_OBJ || entry->tag==ACL_GROUP) {
             uint32_t group=entry->tag==ACL_GROUP_OBJ ? value->gid : entry->id;
-            if(group==cred->gid || group_list_contains(cred->groups,group)) {
+            if(group==cred->gid || groups_search(cred->groups, KGIDT_INIT(group))) {
                 group_found=true;
                 if(((entry->perm&mask)&access)==access)return 0;
             }
@@ -240,7 +276,7 @@ static int fs_acl_permission(const struct posix_acl_xattr *acl,uint32_t length,
 /** @brief Read and check the native access ACL when it can affect DAC.
  * @return Zero or negative errno. ENODATA means to use ordinary mode bits.
  */
-static int fs_check_access_acl(const struct vfs_path *path,const struct fs_access_cred *cred,
+static int fs_check_access_acl(const struct path *path,const struct fs_access_cred *cred,
                               const struct reliefos_permissions *value,uint32_t access)
 {
     uint32_t small[33],length=0;
@@ -261,7 +297,7 @@ static int fs_check_access_acl(const struct vfs_path *path,const struct fs_acces
 }
 
 /** @copydoc fs_permissions_check_path */
-int fs_permissions_check_path(const struct task *task,const struct vfs_path *path,
+int fs_permissions_check_path(const struct task_struct *task,const struct path *path,
                                  uint32_t access,bool real_ids)
 {
     const struct storage_node *node=vfs_path_node(path);
@@ -296,13 +332,13 @@ int fs_permissions_check_path(const struct task *task,const struct vfs_path *pat
  * @return Zero or negative errno. No locks or references are acquired.
  * CAP_FOWNER and CAP_FSETID overrides require initial user namespace authority.
  */
-static int chmod_value(const struct task *task,const struct storage_node *node,
+static int chmod_value(const struct task_struct *task,const struct storage_node *node,
                        struct reliefos_permissions *value,uint32_t mode)
 {
     if (task && task->fsuid != value->uid && !(task_initial_capabilities(task) & (1ULL << CAP_FOWNER)))
         return -RELIEFOS_EPERM;
     if (node->type == RELIEFOS_FS_TYPE_SYMLINK) return -RELIEFOS_EOPNOTSUPP;
-    value->mode = (value->mode & LINUX_S_IFMT) | (mode & 07777u);
+    value->mode = (value->mode & S_IFMT) | (mode & 07777u);
     if (task && !(task_initial_capabilities(task) & (1ULL << CAP_FSETID)) &&
         !task_in_group(task, value->gid, false)) value->mode &= ~02000u;
     return 0;
@@ -317,7 +353,7 @@ static int chmod_value(const struct task *task,const struct storage_node *node,
  * @return Zero or negative errno. No locks or references are acquired.
  * A CAP_CHOWN override requires initial user namespace authority.
  */
-static int chown_value(const struct task *task,const struct storage_node *node,
+static int chown_value(const struct task_struct *task,const struct storage_node *node,
                        struct reliefos_permissions *value,uint32_t uid,uint32_t gid)
 {
     bool drop_sgid = (value->mode & 02000u) &&
@@ -350,7 +386,7 @@ static int chown_value(const struct task *task,const struct storage_node *node,
  * capability and set-ID policy applies; regular disk inodes are unsupported.
  * Execution ownership required; no locks or new inode references are taken.
  */
-int fs_virtual_chmod(const struct task *task,const char *intrinsic,
+int fs_virtual_chmod(const struct task_struct *task,const char *intrinsic,
                          const struct storage_node *node,uint32_t mode)
 {
     struct reliefos_permissions value;
@@ -370,7 +406,7 @@ int fs_virtual_chmod(const struct task *task,const char *intrinsic,
  * capability and set-ID policy applies; no disk/name fallback exists. Caller
  * owns execution and endpoint lifetime; no locks or inode refs are acquired.
  */
-int fs_virtual_chown(const struct task *task,const char *intrinsic,
+int fs_virtual_chown(const struct task_struct *task,const char *intrinsic,
                          const struct storage_node *node,uint32_t uid,uint32_t gid)
 {
     struct reliefos_permissions value;
@@ -380,7 +416,7 @@ int fs_virtual_chown(const struct task *task,const char *intrinsic,
     return rc;
 }
 
-int fs_permissions_chmod_path(const struct task *task,const struct vfs_path *path,uint32_t mode)
+int fs_permissions_chmod_path(const struct task_struct *task,const struct path *path,uint32_t mode)
 {
     if (!vfs_path_node(path)) return -RELIEFOS_EINVAL;
     if (vfs_path_mount_flags(path) & MS_RDONLY) return -RELIEFOS_EROFS;
@@ -391,7 +427,7 @@ int fs_permissions_chmod_path(const struct task *task,const struct vfs_path *pat
     return ret;
 }
 
-int fs_permissions_chown_path(const struct task *task,const struct vfs_path *path,uint32_t uid,uint32_t gid)
+int fs_permissions_chown_path(const struct task_struct *task,const struct path *path,uint32_t uid,uint32_t gid)
 {
     if (!vfs_path_node(path)) return -RELIEFOS_EINVAL;
     if (vfs_path_mount_flags(path) & MS_RDONLY) return -RELIEFOS_EROFS;

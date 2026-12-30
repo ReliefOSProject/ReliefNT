@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "storage_internal.h"
 #include <reliefnt/export.h>
+#include <linux/blkdev.h>
+#include <linux/major.h>
 
 /** @copydoc storage_volume_device_number */
 uint64_t storage_volume_device_number(const struct storage_volume *volume)
@@ -27,19 +29,26 @@ uint64_t storage_volume_device_number(const struct storage_volume *volume)
 
 EXPORT_SYMBOL(storage_volume_device_number);
 
-/** @brief Resolve a stable node/inventory identity without entering native code.
- * @param value Encoded inventory slot/partition, or optical-minor identity.
- * @return Linux dev_t or zero when no identity exists. Caller supplies execution
- * ownership; scalar records persist after removal so stale nodes never relabel.
- */
+/** @copydoc storage_block_rdev */
 uint64_t storage_block_rdev(uint32_t value)
 {
-    uint32_t disk=STORAGE_BLOCK_DISK_ID(value);int32_t part=STORAGE_BLOCK_PARTITION(value);
-    if(disk&STORAGE_BLOCK_OPTICAL_BIT)
-        return part<0 ? block_device_make_number(11,disk&~STORAGE_BLOCK_OPTICAL_BIT) : 0;
-    if(disk>=g_install_disk_count)return 0;
-    uint64_t device=g_install_disks[disk].device;
-    uint32_t major=(device>>8)&4095u,minor=(device&255u)|((device>>12)&0xfffff00u);
-    return device ? block_device_make_number(major,minor+(uint32_t)(part+1)) : 0;
+    uint32_t id = STORAGE_BLOCK_DISK_ID(value);
+    int32_t part = STORAGE_BLOCK_PARTITION(value);
+    if (id & STORAGE_BLOCK_OPTICAL_BIT)
+        return part < 0 ? new_encode_dev(MKDEV(SCSI_CDROM_MAJOR, id & ~STORAGE_BLOCK_OPTICAL_BIT)) : 0;
+    if (id >= g_install_disk_count)
+        return 0;
+    struct install_disk_state *slot = &g_install_disks[id];
+    if (part < 0)
+        return slot->device;
+    struct device *dev = class_find_device_by_devt(&block_class, new_decode_dev(slot->device));
+    if (!dev)
+        return 0;
+    struct gendisk *disk = dev_to_bdev(dev)->bd_disk;
+    struct block_device *bdev = disk->diskseq == slot->diskseq ?
+        xa_load(&disk->part_tbl, part + 1) : NULL;
+    uint64_t result = bdev ? new_encode_dev(bdev->bd_dev) : 0;
+    put_device(dev);
+    return result;
 }
 EXPORT_SYMBOL(storage_block_rdev);

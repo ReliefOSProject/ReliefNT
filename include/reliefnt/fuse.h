@@ -4,21 +4,17 @@
 
 #include <reliefnt/types.h>
 
-struct task;
-struct vfs_mount;
+struct task_struct;
+struct mount;
 struct storage_node;
-struct vfs_path;
+struct path;
 struct task_file;
 struct fuse_connection;
 
-#define FUSE_DEV_MINOR 229u
-#define FUSE_DEV_MAJOR 10u
 
 #ifdef CONFIG_FUSE_FS
-/** @brief Classify a Linux FUSE filesystem type including an optional subtype.
- * @param type NUL-terminated filesystem name.
- * @return 1 for fuse, 2 for fuseblk, or zero for any other name. */
-int fuse_mount_type(const char *type);
+/** @brief Check a single fsconfig parameter without requiring a complete FUSE setup. */
+int fuse_validate_mount_option(const char *text, bool block);
 
 /** @brief Admit a userspace filesystem mount using the caller's open FUSE FD.
  * @param task Borrowed authorized mount caller in the initial user namespace.
@@ -30,9 +26,9 @@ int fuse_mount_type(const char *type);
  * @param out Required owned detached mount output; empty on failure.
  * @return Zero or negative errno. Execution writer required; queues INIT
  * without waiting so the caller can enter the daemon loop after mounting. */
-int fuse_mount(struct task *task,const char *source,const char *type,
+int fuse_mount(struct task_struct *task,const char *source,const char *type,
                const char *options,uint64_t flags,const struct storage_node *block,
-               struct vfs_mount **out);
+               struct mount **out);
 
 /** @brief Test for an active fuseblk claim under execution ownership.
  * @param disk Native disk identity. @param partition Partition index or -1 for whole disk.
@@ -47,18 +43,18 @@ bool fuse_disk_write_allowed(uint32_t disk,int32_t partition);
 /** @brief Serialize a FUSE write and any preceding append-size query.
  * @param path Borrowed path retaining the exact filesystem and inode.
  * @return Zero, internal retry, or negative errno. The syscall releases ownership. */
-int fuse_file_write_lock(const struct vfs_path *path);
+int fuse_file_write_lock(const struct path *path);
 
 /** @brief Get the negotiated data limit for one regular file request.
  * @param path Borrowed path retaining the filesystem under execution ownership.
  * @param writing True for a write request, false for a read request.
  * @return Maximum payload in bytes, or zero if no FUSE limit is available. */
-uint32_t fuse_file_io_limit(const struct vfs_path *path,bool writing);
+uint32_t fuse_file_io_limit(const struct path *path,bool writing);
 
 /** @brief Distinguish a daemon's EAGAIN reply from an internal wait.
  * @param task Borrowed current task under execution ownership, nullable.
  * @return True if this attempt received a daemon EAGAIN reply. */
-bool fuse_daemon_replied_eagain(const struct task *task);
+bool fuse_daemon_replied_eagain(const struct task_struct *task);
 
 /** @brief Drain mapped writes and flush the file after removing its descriptor.
  * @param file Held original file description. @param owner POSIX lock owner token.
@@ -95,49 +91,49 @@ bool fuse_writeback_run(void);
 
 /** @brief Check whether the retained mount has permanently lost its daemon or media.
  * @param path Borrowed mounted path. @return True for a disconnected FUSE mount. */
-bool fuse_mount_disconnected(const struct vfs_path *path);
+bool fuse_mount_disconnected(const struct path *path);
 
 /** @brief Retain the connection across ordinary mount teardown.
  * @param path Actual mount root. @return Owned FUSE connection, or NULL. */
-struct fuse_connection *fuse_unmount_hold(const struct vfs_path *path);
+struct fuse_connection *fuse_unmount_hold(const struct path *path);
 
 /** @brief Transfer a successful detach receipt to the syscall and wait if final.
  * @param task Current syscall owner. @param connection Owned connection or NULL.
  * @param status Detach result. @return Status or internal retry.
  * On retry the caller passes NULL and zero to observe the existing receipt. */
-int fuse_unmount_finish(struct task *task,struct fuse_connection *connection,int status);
+int fuse_unmount_finish(struct task_struct *task,struct fuse_connection *connection,int status);
 
 /** @brief Enable FUSE exchanges for this attempt of a userspace syscall.
  * @param task Borrowed current task, nullable. Preserves recorded replies from
  * a parked attempt; execution ownership required. */
-void fuse_syscall_begin(struct task *task);
+void fuse_syscall_begin(struct task_struct *task);
 
 /** @brief Register a pending FUSE wait after provider call stacks have unwound.
  * @param task Borrowed current task, nullable.
  * @param retry True if the dispatcher returned an internal EAGAIN.
  * @return True if the dispatcher must park/retry the current invocation. */
-bool fuse_syscall_end(struct task *task,bool retry);
+bool fuse_syscall_end(struct task_struct *task,bool retry);
 
 /** @brief Notify the daemon of a caught signal while retaining the syscall.
  * @param task Borrowed signaled task under execution ownership.
  * @return True when delivery must wait for the original syscall result. */
-bool fuse_defer_caught_signal(struct task *task);
+bool fuse_defer_caught_signal(struct task_struct *task);
 
 /** @brief Enter the retry scope of a hardware fault, retaining same-fault replies.
  * @param task Current task. @param address Fault address. @param ip Faulting instruction. */
-void fuse_fault_begin(struct task *task,uint64_t address,uint64_t ip);
+void fuse_fault_begin(struct task_struct *task,uint64_t address,uint64_t ip);
 
 /** @brief Retire a hardware fault scope or park on its outstanding exchange.
  * @param task Current task. @param retry True on a temporary backing error.
  * @return True when scheduling should wait for a FUSE state change. */
-bool fuse_fault_end(struct task *task,bool retry);
+bool fuse_fault_end(struct task_struct *task,bool retry);
 
 /** @brief Release all FUSE exchanges owned by a finishing or interrupted task.
  * @param task Borrowed live task, nullable. Must hold the execution writer. */
-void fuse_task_cancel(struct task *task);
+void fuse_task_cancel(struct task_struct *task);
 #else
 /** @copydoc fuse_daemon_replied_eagain */
-static inline bool fuse_daemon_replied_eagain(const struct task *task)
+static inline bool fuse_daemon_replied_eagain(const struct task_struct *task)
 {
     (void)task;
     return false;

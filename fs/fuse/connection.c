@@ -1,9 +1,10 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+#include <linux/spinlock.h>
 #include "internal.h"
 #include <linux/errno.h>
 #include <linux/fcntl.h>
 #include <linux/poll.h>
-#include <reliefnt/futex.h>
+#include <linux/futex.h>
 #include <reliefnt/heap.h>
 #include <reliefnt/mm.h>
 #include <reliefnt/sched.h>
@@ -12,7 +13,7 @@
 
 #define FUSE_CONNECTION_BUFFER_LIMIT (8u * 1024 * 1024)
 
-static struct kernel_wait_queue fuse_clients = {.lock = KERNEL_SPINLOCK_INIT};
+static struct kernel_wait_queue fuse_clients = {.lock = __RAW_SPIN_LOCK_UNLOCKED(lock)};
 static uint64_t fuse_generation;
 
 /** @copydoc fuse_connection_new */
@@ -76,7 +77,7 @@ static void fuse_interrupt_request(struct fuse_request *request)
 
 /** @brief Enable one execution-owned request attempt after removing an old wait.
  * @param task Current task, nullable. */
-static void fuse_begin(struct task *task)
+static void fuse_begin(struct task_struct *task)
 {
     if (!task) return;
     task->fuse_syscall_active=true;
@@ -86,14 +87,14 @@ static void fuse_begin(struct task *task)
 }
 
 /** @copydoc fuse_syscall_begin */
-void fuse_syscall_begin(struct task *task)
+void fuse_syscall_begin(struct task_struct *task)
 {
     if (task && task->fuse_fault_active) fuse_task_cancel(task);
     fuse_begin(task);
 }
 
 /** @copydoc fuse_syscall_end */
-bool fuse_syscall_end(struct task *task,bool retry)
+bool fuse_syscall_end(struct task_struct *task,bool retry)
 {
     if (!task) return false;
     task->fuse_syscall_active=false;
@@ -103,7 +104,7 @@ bool fuse_syscall_end(struct task *task,bool retry)
 }
 
 /** @copydoc fuse_defer_caught_signal */
-bool fuse_defer_caught_signal(struct task *task)
+bool fuse_defer_caught_signal(struct task_struct *task)
 {
     if (!task->restart_syscall || !task->fuse_waiting || !task->fuse_requests) return false;
     for (struct fuse_request *request=task->fuse_requests; request; request=request->task_next)
@@ -114,7 +115,7 @@ bool fuse_defer_caught_signal(struct task *task)
 }
 
 /** @copydoc fuse_fault_begin */
-void fuse_fault_begin(struct task *task,uint64_t address,uint64_t ip)
+void fuse_fault_begin(struct task_struct *task,uint64_t address,uint64_t ip)
 {
     if (!task) return;
     if (!task->fuse_fault_active || task->fuse_fault_address!=address || task->fuse_fault_ip!=ip)
@@ -126,7 +127,7 @@ void fuse_fault_begin(struct task *task,uint64_t address,uint64_t ip)
 }
 
 /** @copydoc fuse_fault_end */
-bool fuse_fault_end(struct task *task,bool retry)
+bool fuse_fault_end(struct task_struct *task,bool retry)
 {
     if (fuse_syscall_end(task,retry)) return true;
     fuse_task_cancel(task);
@@ -134,7 +135,7 @@ bool fuse_fault_end(struct task *task,bool retry)
 }
 
 /** @copydoc fuse_wait */
-int fuse_wait(struct task *task)
+int fuse_wait(struct task_struct *task)
 {
     if (!task || !task->fuse_syscall_active) return -EIO;
     task->fuse_daemon_eagain=false;
@@ -144,7 +145,7 @@ int fuse_wait(struct task *task)
 }
 
 /** @copydoc fuse_daemon_replied_eagain */
-bool fuse_daemon_replied_eagain(const struct task *task)
+bool fuse_daemon_replied_eagain(const struct task_struct *task)
 {
     return task && task->fuse_daemon_eagain;
 }
@@ -220,7 +221,7 @@ static int fuse_publish(struct fuse_connection *connection,uint32_t opcode,uint6
     if (bytes>FUSE_CONNECTION_BUFFER_LIMIT-connection->buffered) return -ENOMEM;
     struct fuse_request *request=kernel_malloc(bytes);
     if (!request) return -ENOMEM;
-    struct task *task=sched_current_task();
+    struct task_struct *task=sched_current_task();
     connection->unique+=2;
     struct fuse_in_header header={.len=frame_size,.opcode=opcode,.unique=connection->unique,
         .nodeid=nodeid,.uid=task ? task->fsuid : 0,.gid=task ? task->fsgid : 0,
@@ -242,7 +243,7 @@ static int fuse_publish(struct fuse_connection *connection,uint32_t opcode,uint6
 /** @brief Check whether this access syscall uses real filesystem credentials.
  * @param task Borrowed caller with its original syscall operands.
  * @return True for access and faccessat without AT_EACCESS. */
-static bool fuse_real_ids(const struct task *task)
+static bool fuse_real_ids(const struct task_struct *task)
 {
     const struct task_lookup_scope *scope=&task->lookup_scope;
     return scope->armed && (scope->number==LINUX_SYS_ACCESS || scope->number==LINUX_SYS_FACCESSAT ||
@@ -254,7 +255,7 @@ int fuse_call(struct fuse_connection *connection,uint32_t opcode,uint64_t nodeid
               const void *input,uint32_t size,const void *extra,uint32_t extra_size,
               uint32_t capacity,void (*dispose)(struct fuse_request *),struct fuse_request **out)
 {
-    struct task *task=sched_current_task();
+    struct task_struct *task=sched_current_task();
     *out=NULL;
     if (!task || !task->fuse_syscall_active) return -EIO;
     if (fuse_check_media(connection)) return -ENODEV;
@@ -303,7 +304,7 @@ int fuse_call(struct fuse_connection *connection,uint32_t opcode,uint64_t nodeid
 /** @copydoc fuse_drop */
 void fuse_drop(struct fuse_request *request)
 {
-    struct task *task=sched_current_task();
+    struct task_struct *task=sched_current_task();
     struct fuse_request **link=&task->fuse_requests;
     while (*link!=request) link=&(*link)->task_next;
     *link=request->task_next;
@@ -312,7 +313,7 @@ void fuse_drop(struct fuse_request *request)
 }
 
 /** @copydoc fuse_task_cancel */
-void fuse_task_cancel(struct task *task)
+void fuse_task_cancel(struct task_struct *task)
 {
     if (!task) return;
     struct fuse_request *request=task->fuse_requests;
@@ -355,7 +356,7 @@ void fuse_task_cancel(struct task *task)
 /** @copydoc fuse_inode_write_lock */
 int fuse_inode_write_lock(struct fuse_connection *connection,const struct storage_node *node)
 {
-    struct task *task=sched_current_task();
+    struct task_struct *task=sched_current_task();
     if (!task || !task->fuse_syscall_active) return -EIO;
     if (connection->disconnected) return -ENOTCONN;
     if (task->fuse_writer)
@@ -375,7 +376,7 @@ int fuse_inode_write_lock(struct fuse_connection *connection,const struct storag
 }
 
 /** @copydoc fuse_file_write_lock */
-int fuse_file_write_lock(const struct vfs_path *path)
+int fuse_file_write_lock(const struct path *path)
 {
     struct fuse_connection *connection=vfs_path_backend_context(path,&fuse_backend);
     return connection ? fuse_inode_write_lock(connection,vfs_path_node(path)) : -EINVAL;

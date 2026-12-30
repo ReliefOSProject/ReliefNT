@@ -3,7 +3,7 @@
 #include <reliefnt/memory_topology.h>
 #include <reliefnt/multiboot2.h>
 #include <reliefnt/framebuffer.h>
-#include <reliefnt/power.h>
+#include <asm/acpi.h>
 #include <reliefnt/paging.h>
 #include <linux/errno.h>
 
@@ -267,9 +267,9 @@ int paging_direct_map_init(const struct mm_topology *topology)
     for (uint32_t i = 0; !rc && i < boot->module_count; ++i)
         rc = direct_stage_resource(boot->modules[i].start,
             boot->modules[i].end - boot->modules[i].start, wb);
-    for (uint32_t i = 0; !rc && i < power_acpi_resource_count(); ++i) {
+    for (uint32_t i = 0; !rc && i < x86_acpi_reservation_count(); ++i) {
         uint64_t start, bytes;
-        if (!power_acpi_resource(i, &start, &bytes)) return -EINVAL;
+        if (!x86_acpi_reservation(i, &start, &bytes)) return -EINVAL;
         rc = direct_stage_resource(start, bytes, wb);
     }
     if (rc) return rc;
@@ -279,9 +279,9 @@ int paging_direct_map_init(const struct mm_topology *topology)
         if (!direct_boot_data_disjoint(boot, display->reservation_start, display->reservation_bytes) ||
             !direct_boot_data_disjoint(boot, display->auxiliary_reservation_start,
                                        display->auxiliary_reservation_bytes)) return -EINVAL;
-        for (uint32_t i = 0; i < power_acpi_resource_count(); ++i) {
+        for (uint32_t i = 0; i < x86_acpi_reservation_count(); ++i) {
             uint64_t base, bytes;
-            if (!power_acpi_resource(i, &base, &bytes) || bytes > UINT64_MAX - base ||
+            if (!x86_acpi_reservation(i, &base, &bytes) || bytes > UINT64_MAX - base ||
                 base + bytes > UINT64_MAX - (DIRECT_PAGE - 1) ||
                 display->reservation_bytes > UINT64_MAX - display->reservation_start ||
                 display->auxiliary_reservation_bytes > UINT64_MAX - display->auxiliary_reservation_start)
@@ -310,9 +310,9 @@ int paging_direct_map_init(const struct mm_topology *topology)
         uint64_t cache_flags;
         if (!paging_boot_mmio_run(i, &start, &end, &cache_flags)) break;
         if (end < start || !direct_boot_data_disjoint(boot, start, end - start)) return -EINVAL;
-        for (uint32_t j = 0; j < power_acpi_resource_count(); ++j) {
+        for (uint32_t j = 0; j < x86_acpi_reservation_count(); ++j) {
             uint64_t base, bytes;
-            if (!power_acpi_resource(j, &base, &bytes) || bytes > UINT64_MAX - base)
+            if (!x86_acpi_reservation(j, &base, &bytes) || bytes > UINT64_MAX - base)
                 return -EINVAL;
             if (start < base + bytes && end > base) return -EINVAL;
         }

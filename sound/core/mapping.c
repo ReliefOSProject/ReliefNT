@@ -48,21 +48,3 @@ int audio_mapping_adopt(const struct audio_pcm_mmap *backing,struct device_mappi
     int rc=device_mapping_create(THIS_MODULE,&operations,context,&info,out);
     if(rc)kernel_free(context);return rc;
 }
-/** @brief Build a provider-owned mapping for a genuine sound description.
- * @param task Current task. @param file Retained OFD.
- * @param offset PCM selector. @param length Rounded bytes.
- * @param prot Requested protection. @param flags Existing mmap flags.
- * @param out Required empty owned output.
- * @return Zero or backend errno; execution-owned task context. Preserves the
- * existing sound flag policy; allocation/adoption failures release PCM once.
- */
-int audio_character_mmap(struct task *task,struct task_file *file,uint64_t offset,uint64_t length,
-                           uint32_t prot,uint64_t flags,struct device_mapping **out)
-{
-    (void)flags;
-    if(!out)return -EINVAL;*out=NULL;
-    if(file->node.first_cluster!=STORAGE_DEV_KIND_AUDIO)return -EINVAL;
-    struct audio_pcm_mmap backing={0};int rc=audio_device_mmap(task,file,offset,length,prot,&backing);
-    if(!rc){rc=audio_mapping_adopt(&backing,out);if(rc)audio_pcm_mmap_release(backing.pcm,backing.region);}
-    return rc;
-}

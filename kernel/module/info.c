@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+#include <linux/spinlock.h>
 #include "internal.h"
 #include <reliefnt/heap.h>
 #include <reliefnt/text_stream.h>
@@ -109,7 +110,7 @@ int module_proc_read(uint64_t offset,void *buffer,uint32_t capacity,uint32_t *wr
     if(!written || (!buffer && capacity)) return -EINVAL;
     *written=0;
     struct text_stream text={.buffer=buffer,.capacity=capacity,.offset=offset};
-    uint64_t flags; kernel_spin_lock_irqsave(&module_table_lock,&flags);
+    uint64_t flags; raw_spin_lock_irqsave(&module_table_lock, flags);
     for(struct module_runtime *r=module_list;r;r=r->next) {
         text_string(&text,r->name); text_string(&text," "); text_unsigned(&text,r->memory_size);
         text_string(&text," "); text_unsigned(&text,r->users); text_string(&text," ");
@@ -122,7 +123,7 @@ int module_proc_read(uint64_t offset,void *buffer,uint32_t capacity,uint32_t *wr
         text_string(&text,r->state==MODULE_LIVE ? " Live " : r->state==MODULE_COMING ? " Loading " : " Unloading ");
         text_string(&text,"0x0000000000000000\n"); /* No unprivileged kernel-address disclosure. */
     }
-    kernel_spin_unlock_irqrestore(&module_table_lock,flags);
+    raw_spin_unlock_irqrestore(&module_table_lock,flags);
     *written=text.written; return 0;
 }
 /** @brief Copy one current module's status while its runtime is stable.
@@ -133,7 +134,7 @@ int module_proc_read(uint64_t offset,void *buffer,uint32_t capacity,uint32_t *wr
 int module_status_at(size_t index,struct module_status *out)
 {
     if(!out) return -EINVAL;
-    uint64_t flags; kernel_spin_lock_irqsave(&module_table_lock,&flags);
+    uint64_t flags; raw_spin_lock_irqsave(&module_table_lock, flags);
     struct module_runtime *r=module_list;
     while(r && index) { r=r->next; --index; }
     if(r) {
@@ -142,7 +143,7 @@ int module_status_at(size_t index,struct module_status *out)
         out->state=r->state; out->size=r->memory_size; out->references=r->users;
     }
     bool found=r!=NULL;
-    kernel_spin_unlock_irqrestore(&module_table_lock,flags);
+    raw_spin_unlock_irqrestore(&module_table_lock,flags);
     return found ? 0 : -ENOENT;
 }
 /** @brief Copy one dependent name for a provider without retaining temporary runtime pointers.
@@ -154,7 +155,7 @@ int module_status_at(size_t index,struct module_status *out)
 int module_holder_at(const char *name,size_t index,char out[MODULE_NAME_LEN])
 {
     if(!name || !out) return -EINVAL;
-    uint64_t flags; kernel_spin_lock_irqsave(&module_table_lock,&flags);
+    uint64_t flags; raw_spin_lock_irqsave(&module_table_lock, flags);
     struct module_runtime *provider=module_list;
     while(provider && !module_string_equal(provider->name,name)) provider=provider->next;
     bool found=false;
@@ -164,6 +165,6 @@ int module_holder_at(const char *name,size_t index,char out[MODULE_NAME_LEN])
             else --index;
             break;
         }
-    kernel_spin_unlock_irqrestore(&module_table_lock,flags);
+    raw_spin_unlock_irqrestore(&module_table_lock,flags);
     return found ? 0 : -ENOENT;
 }

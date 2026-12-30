@@ -8,7 +8,7 @@
  * @param writing True for output. @return Zero, EFAULT, or private contention.
  * No pending timer state changes until a contention retry can be scheduled.
  */
-static int timerfd_prepare_user(struct task *task, uint64_t address, uint64_t size,
+static int timerfd_prepare_user(struct task_struct *task, uint64_t address, uint64_t size,
                                 bool writing)
 {
     int rc = swap_prepare_user_range(task, address, size, writing);
@@ -19,7 +19,7 @@ static int timerfd_prepare_user(struct task *task, uint64_t address, uint64_t si
 
 int64_t syscall_eventfd_create(uint64_t initial, uint32_t flags)
 {
-    struct task *task = sched_current_task();
+    struct task_struct *task = sched_current_task();
     struct storage_node node = {
         .type = RELIEFOS_FS_TYPE_DEVICE,
         .flags = STORAGE_NODE_FLAG_DEV_NODE,
@@ -43,10 +43,10 @@ int64_t syscall_eventfd_create(uint64_t initial, uint32_t flags)
 }
 
 /** @brief Borrow the timer from a live descriptor or report the Linux fd error. */
-static int timerfd_get(struct task *task, int fd, struct task_timerfd **out)
+static int timerfd_get(struct task_struct *task, int fd, struct task_timerfd **out)
 {
     struct task_file *file = task_file_for_io(task, fd);
-    if (!file) return task_pty_for_io(task, fd) ? -LINUX_EINVAL : -LINUX_EBADF;
+    if (!file) return -LINUX_EBADF;
     if (file->flags & TASK_FILE_FLAG_PATH) return -LINUX_EBADF;
     if (!(file->flags & TASK_FILE_FLAG_TIMERFD)) return -LINUX_EINVAL;
     if (!file->aux) return -LINUX_EBADF;
@@ -179,7 +179,7 @@ uint64_t task_timerfd_info(const struct task_timerfd *timer, struct linux_itimer
  */
 int64_t syscall_timerfd_create(uint64_t clockid, uint32_t flags)
 {
-    struct task *task = sched_current_task();
+    struct task_struct *task = sched_current_task();
     int32_t clock = (int32_t)clockid;
     struct storage_node node = {.type = RELIEFOS_FS_TYPE_DEVICE,
                                 .flags = STORAGE_NODE_FLAG_DEV_NODE,
@@ -213,7 +213,7 @@ int64_t syscall_timerfd_create(uint64_t clockid, uint32_t flags)
 int64_t syscall_timerfd_settime(uint64_t fd_arg, uint32_t flags,
                                        uint64_t value_ptr, uint64_t old_ptr)
 {
-    struct task *task = sched_current_task();
+    struct task_struct *task = sched_current_task();
     struct task_timerfd *timer;
     struct linux_itimerspec value, old;
 #ifdef CONFIG_SWAP
@@ -283,7 +283,7 @@ int64_t syscall_timerfd_settime(uint64_t fd_arg, uint32_t flags,
  */
 int64_t syscall_timerfd_gettime(uint64_t fd_arg, uint64_t value_ptr)
 {
-    struct task *task = sched_current_task();
+    struct task_struct *task = sched_current_task();
     struct task_timerfd *timer;
     struct linux_itimerspec value;
     int error = timerfd_get(task, (int)fd_arg, &timer);
@@ -296,59 +296,4 @@ int64_t syscall_timerfd_gettime(uint64_t fd_arg, uint64_t value_ptr)
     timerfd_remaining(timer, now, &value);
     __builtin_memcpy((void *)(uintptr_t)value_ptr, &value, sizeof(value));
     return 0;
-}
-
-/**
- * @brief Create an anonymous shared file while preserving resource failure errors.
- * @param name_ptr User address of a diagnostic name, empty or at most 249 bytes.
- * @param flags Supported MFD creation flags.
- * @return A new descriptor or negative validation, descriptor or backing-store errno.
- * Failed attachment or sizing releases the unpublished descriptor under execution ownership.
- */
-int64_t syscall_memfd_create(uint64_t name_ptr, uint32_t flags)
-{
-    struct task *task = sched_current_task();
-    struct storage_node node = {
-        .type = RELIEFOS_FS_TYPE_DEVICE,
-        .flags = STORAGE_NODE_FLAG_DEV_NODE,
-        .first_cluster = STORAGE_DEV_KIND_SHM,
-    };
-    struct task_file *file;
-    char name[250];
-    int fd;
-    int ret;
-    if (!task ||
-        (flags & ~(LINUX_MFD_CLOEXEC | LINUX_MFD_ALLOW_SEALING)))
-        return -RELIEFOS_EINVAL;
-#ifdef CONFIG_SWAP
-    if(task->lookup_scope.armed) {
-        struct task_user_text text={0};
-        ret=task_lookup_user_text(task,name_ptr,sizeof(name),false,&text);
-        if(!ret) {
-            size_t i=0;do{name[i]=text.text[i];}while(name[i++] && i<sizeof(name));
-        }
-    } else
-#endif
-        ret = copy_user_path(name, sizeof(name), name_ptr);
-    if (ret) return ret == -RELIEFOS_ENAMETOOLONG ? -RELIEFOS_EINVAL : ret;
-    size_t length = 0;
-    while (name[length]) ++length;
-    fd = alloc_task_fd(task, &node, RELIEFOS_O_RDWR, NULL);
-    if (fd < 0) return fd;
-    file = task_file_for_fd(task, fd);
-    if (!file) return -RELIEFOS_ENOMEM;
-    ret = task_shm_attach(file, flags);
-    if (ret < 0) {
-        task_discard_file_fd(task, fd);
-        return ret;
-    }
-    ret = task_shm_truncate(file, 0);
-    if (ret < 0) {
-        task_discard_file_fd(task, fd);
-        return ret;
-    }
-    if (flags & LINUX_MFD_CLOEXEC) file->fd_flags = RELIEFOS_FD_CLOEXEC;
-    ret=task_shm_set_name(file,name,length);
-    if(ret){task_discard_file_fd(task,fd);return ret;}
-    return fd;
 }

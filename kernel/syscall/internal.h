@@ -11,28 +11,21 @@
 #include <reliefnt/console.h>
 #include <reliefnt/chrdev.h>
 #include <reliefnt/arch.h>
-#include <reliefnt/driver_manager.h>
-#include <reliefnt/driver_manager_phase.h>
-#include <reliefnt/drm.h>
 #include <reliefnt/framebuffer.h>
 #include <reliefnt/lock.h>
-#include <reliefnt/audio.h>
 #include <reliefnt/heap.h>
-#include <reliefnt/input.h>
 #include <reliefnt/mm.h>
-#include <reliefnt/mouse.h>
 #include <reliefnt/net.h>
 #include <reliefnt/permissions.h>
 #include <reliefnt/platform.h>
-#include <reliefnt/power.h>
-#include <reliefnt/pty.h>
 #include <reliefnt/random.h>
 #include <reliefnt/sched.h>
-#include <reliefnt/futex.h>
+#include <linux/futex.h>
 #include <reliefnt/smp.h>
 #include <reliefnt/storage.h>
 #include <reliefnt/syscall.h>
 #include <reliefnt/syscall_internal.h>
+#include <linux/fdtable.h>
 #include <reliefnt/time.h>
 #include <reliefnt/usercopy.h>
 #include <reliefnt/userland.h>
@@ -47,17 +40,13 @@
 
 #include <reliefnt/version.h>
 
-#include <reliefos/device_abi.h>
-#include <reliefos/audio_abi.h>
-#include <reliefos/driver.h>
 #include <reliefos/auth_abi.h>
 #include <reliefos/fs_abi.h>
 #include <reliefos/net_abi.h>
-#include <reliefos/pty_abi.h>
 #include <reliefos/signal_abi.h>
 #include <reliefos/system_abi.h>
 #include <reliefos/text.h>
-#include <linux/tty.h>
+#include <linux/termios.h>
 #include <linux/vt.h>
 #include <linux/kd.h>
 #include <linux/fb.h>
@@ -106,7 +95,7 @@ struct task_timerfd {
  * @return True with a result, or false to continue to legacy device dispatch.
  * O_PATH is rejected before generic requests, which precede provider ioctls.
  */
-bool syscall_ioctl_front(struct task *task, uint32_t fd, uint32_t cmd,
+bool syscall_ioctl_front(struct task_struct *task, uint32_t fd, uint32_t cmd,
                         uint64_t argument, int64_t *result);
 
 /**
@@ -157,8 +146,6 @@ struct task_epoll_watch {
     struct task_epoll_source *source;
     struct task_epoll *epoll;
     struct task_file *file;
-    struct task_pty_description *pty;
-    struct task_pty_fd pty_alias;
     uint32_t slot;
     enum kernel_poll_source_type source_type;
     uintptr_t source_id;
@@ -197,7 +184,12 @@ struct reliefos_flock_entry {
 #include <linux/errno.h>
 #include <linux/dirent.h>
 #include <linux/limits.h>
-_Static_assert(sizeof(struct linux_stat_abi) == 144, "Linux x86-64 stat layout");
+#ifdef __KERNEL__
+#include <asm/stat.h>
+_Static_assert(sizeof(struct stat) == 144, "Linux x86-64 stat layout");
+_Static_assert(sizeof(struct statx) == 256, "Linux x86-64 statx layout");
+_Static_assert(sizeof(struct kstatfs) == sizeof(struct statfs), "Linux x86-64 statfs layout");
+#endif
 
 
 
@@ -561,13 +553,6 @@ extern struct reliefos_flock_entry reliefos_flocks[RELIEFOS_FLOCK_MAX];
  */
 void task_epoll_remove_file_description(struct task_file *description);
 
-/**
- * @brief Remove all epoll registrations borrowing a final-release PTY OFD.
- * @param description Stable PTY description whose total references reached zero.
- * @note The caller invokes this before dropping the terminal transfer reference
- * or freeing the description; probes and final release share the execution lock.
- */
-void task_epoll_remove_pty_description(struct task_pty_description *description);
 
 /**
  * @brief Release an epoll instance and its dynamically allocated watch storage.
@@ -582,14 +567,13 @@ void task_epoll_destroy(struct task_epoll *epoll);
  * alive under execution ownership without graph/module callback locks. No
  * ownership transfer; mounted paths use linux_stat_from_path instead.
  */
-int linux_stat_from_node(struct linux_stat_abi *out,const struct reliefos_stat *st,
+int linux_stat_from_node(struct kstat *out,const struct reliefos_stat *st,
                             const struct storage_node *node);
 
-void linux_stat_fd_type(struct linux_stat_abi *out, const struct task_file *file);
+void linux_stat_fd_type(struct kstat *out, const struct task_file *file);
 
-void linux_statx_from_legacy(struct linux_statx *out,
-                                    const struct linux_stat_abi *st,
-                                    uint32_t mask);
+int cp_new_stat(const struct kstat *stat, struct stat __user *out);
+int cp_statx(const struct kstat *stat, struct statx __user *out);
 
 /**
  * Path append char.
@@ -613,7 +597,7 @@ int text_eq_cstr(const char *a, const char *b);
  * @param task Value supplied by the caller.
  * @return The value or status produced by the operation.
  */
-uint32_t task_effective_role(const struct task *task);
+uint32_t task_effective_role(const struct task_struct *task);
 
 /**
  * Path append text.
@@ -655,28 +639,8 @@ void syscall_flock_release_owner(struct task_file *owner);
  */
 int64_t syscall_flock(uint64_t fd_arg, uint32_t operation);
 
-/**
- * @brief Release a descriptor or canonical open-file description and its resources.
- * @param file Descriptor slot or stable OFD to clear; null and unused entries are ignored.
- * @return Backing inode release result, or zero when no inode release is needed.
- * @note A final canonical release detaches weak epoll watches before releasing
- * OFD-owned resources. SCM queue and in-flight I/O references use this same path.
- */
-int clear_task_file_result(struct task_file *file);
 
-/**
- * @brief Clear a descriptor slot and release its resources.
- * @param file Descriptor or canonical OFD slot; null is ignored.
- */
-void clear_task_file(struct task_file *file);
 
-/**
- * @brief Add a shared descriptor reference to a destination slot.
- * @param destination Unused slot to initialize; must not alias source.
- * @param source Live descriptor or canonical OFD.
- * @return Zero on success, -EBADF for invalid arguments, or -ENOMEM if promotion fails.
- */
-int task_file_reference(struct task_file *destination, struct task_file *source);
 
 /**
  * @brief Retain a transient reference to the source's stable canonical OFD.
@@ -697,18 +661,8 @@ void task_file_put(struct task_file *description);
  * @brief Release a final task's descriptor entries and their backing vectors.
  * @param task Task whose file-table reference is already known to be final; NULL is accepted.
  */
-void syscall_release_task_files(struct task *task);
+void syscall_release_task_files(struct task_struct *task);
 
-/**
- * @brief Retain copied pipe and PTY endpoint references in a fork child's private table.
- * @param parent Source process, required to prevent accidental use on detached task records.
- * @param child Fork child whose copied endpoint entries require new references.
- * @return Zero on success or a negative errno-style allocation/reference error.
- * @note PTY alias slots are reserved before references are copied. If this fails
- * before the copy pass, no child PTY references are published; clone rollback owns
- * and releases any detached child vector.
- */
-int syscall_clone_task_files(const struct task *parent, struct task *child);
 
 /**
  * @brief Detach one task from a shared descriptor table while retaining each open reference.
@@ -716,15 +670,10 @@ int syscall_clone_task_files(const struct task *parent, struct task *child);
  * @return Zero when already private or after a successful copy, otherwise a negative
  * allocation or terminal-reference error with the shared table still installed.
  */
-int syscall_unshare_task_files(struct task *task);
+int syscall_unshare_task_files(struct task_struct *task);
 
-/**
- * @brief Closes file and explicit PTY aliases marked FD_CLOEXEC for execve.
- * @param task Process whose existing descriptor table survives the image replacement.
- */
-void syscall_close_cloexec_files(struct task *task);
 
-struct task_file *task_file_for_fd(struct task *task, int fd);
+struct task_file *task_file_for_fd(struct task_struct *task, int fd);
 
 /**
  * @brief Resolve the stable OFD bound to the current syscall or descriptor.
@@ -733,28 +682,21 @@ struct task_file *task_file_for_fd(struct task *task, int fd);
  * @return Borrowed stable file description, or NULL when the descriptor is not a file.
  * @note Caller serializes with descriptor mutation; the returned pointer is not retained.
  */
-struct task_file *task_file_for_io(struct task *task, int fd);
+struct task_file *task_file_for_io(struct task_struct *task, int fd);
 
 /**
  * @brief Drop the private endpoint of an interrupted FIFO open.
  * @param task Task under the kernel execution lock; NULL is accepted.
  */
-void task_fifo_cancel(struct task *task);
+void task_fifo_cancel(struct task_struct *task);
 
 /** @brief Cancel pending pathname, snapshot, OFD/PTY and subsystem ownership.
  * @param task Calling task under execution ownership, nullable.
  * Detaches ownership first; final backend callbacks may perform I/O, so no
  * scheduler, graph or module-table spinlock may span this cleanup.
  */
-void task_release_syscall_file(struct task *task);
+void task_release_syscall_file(struct task_struct *task);
 
-/**
- * @brief Find the PTY alias corresponding to a Linux descriptor.
- * @param task Descriptor-table owner; NULL is accepted.
- * @param fd Linux descriptor number.
- * @return Borrowed alias entry or NULL when no PTY alias matches.
- */
-struct task_pty_fd *task_pty_fd_for_fd(struct task *task, int fd);
 
 /**
  * @brief Read Linux descriptor flags (FD_CLOEXEC) for any open descriptor.
@@ -771,7 +713,7 @@ struct task_pty_fd *task_pty_fd_for_fd(struct task *task, int fd);
  * @return Non-negative flag bitmask (only RELIEFOS_FD_CLOEXEC is defined),
  *         or -RELIEFOS_EBADF when the descriptor is not open.
  */
-int task_fd_descriptor_flags(struct task *task, int fd);
+int task_fd_descriptor_flags(struct task_struct *task, int fd);
 
 /**
  * @brief Update Linux descriptor flags (FD_CLOEXEC) on exactly one descriptor.
@@ -789,66 +731,14 @@ int task_fd_descriptor_flags(struct task *task, int fd);
  *              is ignored, matching Linux F_SETFD/do_vfs_ioctl().
  * @return Zero on success, or -RELIEFOS_EBADF when the descriptor is not open.
  */
-int task_fd_set_descriptor_flags(struct task *task, int fd, uint32_t flags);
+int task_fd_set_descriptor_flags(struct task_struct *task, int fd, uint32_t flags);
 
-/**
- * @brief Resolve a descriptor to a Unix98 master/slave endpoint alias.
- * @param task Descriptor-table owner; NULL is accepted.
- * @param fd Linux descriptor number.
- * @return Borrowed endpoint alias or NULL for non-endpoint aliases.
- */
-struct task_pty_fd *task_pty_endpoint_for_fd(struct task *task, int fd);
 
-/**
- * @brief Resolve the PTY alias used by the current syscall's I/O path.
- * @param task Current syscall task; NULL is accepted.
- * @param fd Linux descriptor number.
- * @return Borrowed syscall pin or endpoint entry, otherwise NULL.
- */
-struct task_pty_fd *task_pty_for_io(struct task *task, int fd);
 
-/**
- * @brief Read status flags from a PTY open-file description or unpromoted alias.
- * @param entry PTY descriptor alias; caller supplies a live entry.
- * @return Shared Linux status flag word.
- */
-uint32_t task_pty_status(const struct task_pty_fd *entry);
 
-/**
- * @brief Promote one alias to a shared open-file description and retain its PTY.
- * @param entry Live alias whose descriptor reference is promoted in place.
- * @return Zero on success or a negative allocation/session-reference error.
- */
-int task_pty_promote(struct task_pty_fd *entry);
 
-/**
- * @brief Release one PTY alias and its description reference.
- * @param entry Alias entry; null and already released entries are ignored.
- * @note Final total release removes weak epoll watches before dropping terminal
- * ownership or freeing the description.
- */
-void task_pty_release_entry(struct task_pty_fd *entry);
 
-/**
- * @brief Allocate a master or slave PTY endpoint descriptor.
- * @param task Descriptor-table owner; required.
- * @param pty_id Live stable PTY session ID.
- * @param endpoint Master or slave endpoint kind.
- * @param flags Open status and close-on-exec flags.
- * @return New descriptor or negative errno; failure leaves no live alias.
- */
-int task_pty_endpoint_fd(struct task *task, uint32_t pty_id,
-                         uint32_t endpoint, uint32_t flags);
 
-/**
- * @brief Parse a live numeric devpts path or resolve the active-VT alias.
- * @param path NUL-terminated endpoint path; NULL is rejected.
- * @param pty_id Writable result for the recognized active PTY identifier.
- * @return One for a recognized live endpoint path, zero for malformed, inactive,
- * or out-of-range paths.
- * @note Numeric PTY names are bounded by the signed Linux PTY identifier range.
- */
-int task_pty_endpoint_path(const char *path, uint32_t *pty_id);
 
 int64_t syscall_eventfd_create(uint64_t initial, uint32_t flags);
 
@@ -890,39 +780,9 @@ int64_t syscall_timerfd_gettime(uint64_t fd_arg, uint64_t value_ptr);
 
 int64_t syscall_memfd_create(uint64_t name_ptr, uint32_t flags);
 
-/**
- * Task pty stream for fd.
- * @param task Value supplied by the caller.
- * @param fd Value supplied by the caller.
- * @return The value or status produced by the operation.
- */
-int task_pty_stream_for_fd(struct task *task, int fd);
 
-/**
- * @brief Materialize and promote an implicit PTY stream descriptor if needed.
- * @param task Descriptor-table owner; required.
- * @param fd Existing implicit stream or PTY alias descriptor.
- * @param out Receives a borrowed live alias entry; later PTY table growth can invalidate it.
- * @return Zero on success or negative errno without losing descriptor state.
- */
-int task_pty_ensure_fd(struct task *task, int fd, struct task_pty_fd **out);
 
-/**
- * @brief Give implicit boot streams one shared, read/write /dev/console description.
- * @param task Descriptor owner; null and existing PTY streams are left alone.
- * @return Zero on success, negative ENODEV before VT setup, ENOMEM on allocation
- * failure, or the terminal reference error without publishing any descriptors.
- * Existing redirections and explicitly closed descriptors are preserved. Opening
- * /dev/console does not acquire a controlling terminal, matching Linux tty_open.
- */
-int task_console_materialize_stdio(struct task *task);
 
-/**
- * @brief Materialize inherited console or PTY streams before descriptor sharing.
- * @param task Descriptor owner; null is accepted.
- * @return Zero on success or a negative allocation/terminal-reference errno.
- */
-int task_pty_materialize_stdio(struct task *task);
 
 /** @brief Read admitted or live descriptor metadata, retaining Linux FD types.
  * @param task Borrowed task. @param fd Descriptor number. @param live Select the
@@ -930,25 +790,8 @@ int task_pty_materialize_stdio(struct task *task);
  * @return Zero or negative errno. Procfs must authorize access before entry.
  * Execution-owned; no descriptor/graph lock spans provider I/O.
  */
-int linux_stat_from_fd(struct task *task,int fd,bool live,struct linux_stat_abi *out);
-/** @brief Describe an explicit PTY alias or an implicit controlling terminal.
- * @param endpoint Borrowed alias, nullable. @param implicit_id Fallback PTY ID.
- * @param node Required node output. @param path Static intrinsic-name output.
- * @return Zero or EBADF; no allocation, I/O or ownership transfer.
- */
-int task_pty_node_from_endpoint(const struct task_pty_fd *endpoint,uint32_t implicit_id,
-                                  struct storage_node *node,const char **path);
-/** @brief Describe the admitted builtin terminal without namespace lookup.
- * @param task Borrowed current task under execution ownership.
- * @param fd Descriptor number with original PTY admission where applicable.
- * @param node Required caller-owned device identity result.
- * @param path Required output borrowing a static intrinsic metadata label.
- * @return Zero or negative errno; no allocation, I/O or reference transfer.
- */
-int task_pty_node_for_fd(struct task *task, int fd, struct storage_node *node,
-                                 const char **path);
+int linux_stat_from_fd(struct task_struct *task,int fd,bool live,struct kstat *out);
 
-int task_pty_fd_available(struct task *task, int fd);
 
 /**
  * @brief Find the lowest free descriptor below RLIMIT_NOFILE across all backing tables.
@@ -956,9 +799,9 @@ int task_pty_fd_available(struct task *task, int fd);
  * @param minimum Inclusive lower bound.
  * @return Descriptor number or negative errno.
  */
-int task_unused_fd(struct task *task, int minimum);
+int task_unused_fd(struct task_struct *task, int minimum);
 
-int task_can_allocate_fd(const struct task *task);
+int task_can_allocate_fd(const struct task_struct *task);
 
 /**
  * @brief Reserve the lowest free file descriptor, growing backing storage if needed.
@@ -967,54 +810,18 @@ int task_can_allocate_fd(const struct task *task);
  * @param slot Receives the initialized descriptor entry.
  * @return Descriptor number or negative errno without consuming a slot on failure.
  */
-int task_allocate_fd(struct task *task, int minimum, struct task_file **slot);
+int task_allocate_fd(struct task_struct *task, int minimum, struct task_file **slot);
 
 /**
  * @brief Release a file descriptor after a failed multi-fd operation, including stdio slots.
  * @param task Descriptor-table owner.
  * @param fd Reserved file descriptor to roll back.
  */
-void task_discard_file_fd(struct task *task, int fd);
+void task_discard_file_fd(struct task_struct *task, int fd);
 
-/**
- * @brief Duplicate a PTY descriptor at or above a requested minimum.
- * @param task Descriptor-table owner; required.
- * @param old_fd Existing PTY or implicit stream descriptor.
- * @param minimum_fd Inclusive lowest allowed descriptor number.
- * @param flags Per-descriptor flags; FD_CLOEXEC is retained.
- * @return New descriptor or negative errno without altering source ownership.
- */
-int task_pty_duplicate_fd(struct task *task, int old_fd, int minimum_fd,
-                          uint32_t flags);
 
-/**
- * @brief Retain a PTY alias for a Unix-domain SCM_RIGHTS transfer.
- * @param task Descriptor-table owner; required.
- * @param fd Open PTY or implicit PTY stream descriptor.
- * @param out Caller-owned transfer entry receiving one retained reference.
- * @return Zero on success or negative errno without changing output ownership.
- */
-int task_pty_export_fd(struct task *task, int fd, struct task_pty_fd *out);
 
-/**
- * @brief Import a retained PTY transfer entry into a task descriptor table.
- * @param task Receiving descriptor-table owner; required.
- * @param source Caller-owned live transfer entry; it remains owned by caller.
- * @param flags Per-descriptor flags to install on the received alias.
- * @return New descriptor or negative errno; source ownership is unchanged.
- * @note The source is snapshotted before possible table growth. If it points into
- * this same task's alias vector, growth may invalidate the caller's borrowed pointer.
- */
-int task_pty_import_fd(struct task *task, const struct task_pty_fd *source, uint32_t flags);
 
-/**
- * @brief Replace a target descriptor with a retained PTY alias.
- * @param task Descriptor-table owner; required.
- * @param old_fd Existing PTY or implicit stream descriptor.
- * @param new_fd Target descriptor, required to be below RLIMIT_NOFILE.
- * @return Target descriptor or negative errno without losing source ownership.
- */
-int task_pty_dup2_fd(struct task *task, int old_fd, int new_fd);
 
 /**
  * @brief Allocate an opened descriptor and retain its inode or console terminal.
@@ -1025,7 +832,7 @@ int task_pty_dup2_fd(struct task *task, int old_fd, int new_fd);
  * @return Descriptor number or negative errno; failed console setup releases
  * the allocated slot and inode reference. O_PATH does not open a terminal.
  */
-int alloc_task_fd(struct task *task, const struct storage_node *node, uint32_t flags, const char *path);
+int alloc_task_fd(struct task_struct *task, const struct storage_node *node, uint32_t flags, const char *path);
 
 
 
@@ -1038,9 +845,9 @@ int alloc_task_fd(struct task *task, const struct storage_node *node, uint32_t f
  * failure. Replacement releases the old target and clears FD_CLOEXEC unless
  * the source and destination numbers are equal.
  */
-int task_dup2_fd(struct task *task, int old_fd, int new_fd);
+int task_dup2_fd(struct task_struct *task, int old_fd, int new_fd);
 
-int task_duplicate_file_fd(struct task *task, int old_fd, int minimum_fd,
+int task_duplicate_file_fd(struct task_struct *task, int old_fd, int minimum_fd,
                                   uint32_t fd_flags);
 
 /**
@@ -1053,7 +860,7 @@ int task_duplicate_file_fd(struct task *task, int old_fd, int minimum_fd,
  * @return Zero on success or a negative errno; retained PTY aliases are rolled back
  * if the destination table cannot grow.
  */
-int syscall_inherit_task_fds(struct task *parent, struct task *child,
+int syscall_inherit_task_fds(struct task_struct *parent, struct task_struct *child,
                              int stdin_fd, int stdout_fd, int stderr_fd);
 
 /**
@@ -1069,90 +876,6 @@ int file_can_read(const struct task_file *file);
  * @return The value or status produced by the operation.
  */
 int file_can_write(const struct task_file *file);
-
-int task_device_is(const struct task_file *file, uint32_t kind);
-
-/** @brief Identify a file description for a Linux evdev endpoint. */
-static inline bool task_device_is_evdev(const struct task_file *file)
-{
-    return file && (file->flags & TASK_FILE_FLAG_DEV_NODE) &&
-           storage_dev_kind_is_evdev(file->node.first_cluster);
-}
-
-/**
- * @brief Resolve the VT that owns an evdev-opening task.
- * @param task Current task; may be null.
- * @return Fixed VT number, or zero for an unbound raw evdev client.
- *
- * Prefer the controlling terminal, then the launch VT on standard input.
- * A broker's other VT descriptors are unrelated to the input recipient.
- */
-uint32_t task_evdev_vt_hint(const struct task *task);
-
-/**
- * @brief Bind an evdev description once its reader has a controlling or launch VT.
- * @param task Current task; may be null for an invalid syscall context.
- * @param file Evdev open-file description to update.
- * Preserve the cursor for queued hand-off events. An explicit binding is
- * never changed.
- */
-void task_evdev_bind_vt(struct task *task, struct task_file *file);
-
-/**
- * @brief Decode a kernel-created descriptor backed by a genuine block device node.
- * @param file Descriptor to validate; may be null.
- * @param disk_id Optional physical disk ID output.
- * @param partition_index Optional GPT entry index output, or -1 for the whole disk.
- * @return One for a block descriptor, zero for all other descriptors.
- */
-int task_block_device(const struct task_file *file, uint32_t *disk_id,
-                             int32_t *partition_index);
-
-/**
- * @brief Read an opened device; block descriptors use Linux open-time DAC checks.
- * @param task Current task, required for device context.
- * @param file Opened readable device descriptor.
- * @param buffer Validated writable destination of length bytes.
- * @param length Maximum byte count to read.
- * @return Bytes read, negative errno, or KERNEL_SYSCALL_BLOCKED for terminal
- * job control; an empty nonblocking console returns negative EAGAIN.
- */
-int task_device_read(struct task *task, struct task_file *file,
-                            void *buffer, uint32_t length);
-
-/** @brief Bound one device write before narrowing its 64-bit user length.
- * @param file Borrowed description under the execution transaction.
- * @param count Validated user byte count.
- * @return Request bytes; no ownership, allocation, wait or IRQ change occurs.
- * Task context. PCM adapters retain their small internal copy buffers, queue
- * limits, short transfers and interruptible waits. Other devices use the
- * filesystem slice. A 32 KiB PCM request avoids forcing one Doom mixed block
- * through five syscall returns while bounding the execution transaction.
- */
-uint32_t task_device_write_length(const struct task_file *file, uint64_t count);
-
-/**
- * @brief Write a device, applying terminal processing to system-console output.
- * @param task Calling task, used for permissions and terminal job control.
- * @param file Writable opened device description; console aux retains its VT.
- * @param buffer Validated source of length bytes.
- * @param length Bounded device transfer size in bytes.
- * @return Accepted bytes, negative errno, or KERNEL_SYSCALL_BLOCKED for job
- * control. Accepted console bytes are also mirrored to diagnostic serial.
- */
-int task_device_write(struct task *task, struct task_file *file,
-                             const void *buffer, uint32_t length);
-
-/**
- * @brief Write global VT query results after a VT descriptor has been resolved.
- * @param request VT_OPENQRY or VT_GETSTATE.
- * @param user_arg User output address, checked for writable access here.
- * @return Zero on success or a negative errno.
- */
-int task_vt_query_ioctl(uint64_t request, uint64_t user_arg);
-
-int task_evdev_ioctl(struct task_file *file, uint64_t request,
-                            uint64_t user_arg);
 
 /**
  * Copy user path.
@@ -1176,7 +899,7 @@ int copy_user_path(char *dst, uint32_t cap, uint64_t user_ptr);
  * an active syscall scope retains its own checked input and directory objects
  * across EAGAIN. User memory is never retained or reread by a matching retry.
  */
-int resolve_user_object_at_flags(struct vfs_namespace *ns,struct task *task,int32_t dirfd,
+int resolve_user_object_at_flags(struct mnt_namespace *ns,struct task_struct *task,int32_t dirfd,
                                    uint64_t user_ptr,bool allow_empty,bool real_ids,
                                    uint32_t lookup_flags,struct vfs_lookup_result *out);
 
@@ -1193,7 +916,7 @@ int resolve_user_object_at_flags(struct vfs_namespace *ns,struct task *task,int3
  * write checks; no fallible inode-open/VFS allocation follows publication.
  * No diagnostic-name replay or graph/module lock spans provider callbacks.
  */
-int64_t syscall_create_object(struct vfs_namespace *ns,struct task *task,int32_t dirfd,
+int64_t syscall_create_object(struct mnt_namespace *ns,struct task_struct *task,int32_t dirfd,
                                 uint64_t pathname,uint32_t type,uint32_t mode,const char *target);
 /** @brief Create an mknod-compatible inode using the caller's held directory.
  * @param ns Borrowed namespace. @param task Current task and credentials.
@@ -1203,7 +926,7 @@ int64_t syscall_create_object(struct vfs_namespace *ns,struct task *task,int32_t
  * @return Zero or negative errno. Character 0:0 permits unprivileged whiteout
  * creation; other devices require CAP_MKNOD and normal parent authorization.
  */
-int64_t syscall_mknod_object(struct vfs_namespace *ns,struct task *task,int32_t dirfd,
+int64_t syscall_mknod_object(struct mnt_namespace *ns,struct task_struct *task,int32_t dirfd,
                              uint64_t pathname,uint32_t mode,uint32_t device);
 
 
@@ -1217,7 +940,7 @@ int64_t syscall_mknod_object(struct vfs_namespace *ns,struct task *task,int32_t 
  * sticky, mountpoint and readonly checks precede publication. Open inode pins
  * survive removal. No scheduler/module/graph lock spans provider I/O.
  */
-int64_t syscall_remove_object(struct vfs_namespace *ns,struct task *task,int32_t dirfd,
+int64_t syscall_remove_object(struct mnt_namespace *ns,struct task_struct *task,int32_t dirfd,
                                  uint64_t pathname,bool directory);
 /** @brief Rename entries using retained original source/destination parents.
  * @param ns Borrowed shared namespace under execution ownership.
@@ -1231,7 +954,7 @@ int64_t syscall_remove_object(struct vfs_namespace *ns,struct task *task,int32_t
  * precede graph/provider mutation; final symlinks are not followed. Original
  * directories survive retries. No graph/module lock spans provider callbacks.
  */
-int64_t syscall_rename_object(struct vfs_namespace *ns,struct task *task,int32_t oldfd,uint64_t oldname,
+int64_t syscall_rename_object(struct mnt_namespace *ns,struct task_struct *task,int32_t oldfd,uint64_t oldname,
                                  int32_t newfd,uint64_t newname,uint32_t flags);
 /** @brief Link an exact held source inode into the original destination parent.
  * @param ns Borrowed shared namespace under execution ownership.
@@ -1246,7 +969,7 @@ int64_t syscall_rename_object(struct vfs_namespace *ns,struct task *task,int32_t
  * Caller retains both operands until common cancellation; no graph/module
  * lock, pathname-display authority or post-publication allocation occurs.
  */
-int64_t syscall_link_object(struct vfs_namespace *ns,struct task *task,int32_t oldfd,uint64_t oldname,
+int64_t syscall_link_object(struct mnt_namespace *ns,struct task_struct *task,int32_t oldfd,uint64_t oldname,
                                int32_t newfd,uint64_t newname,uint32_t flags);
 
 /** @brief Capture a symlink target once and create its actual directory member.
@@ -1258,7 +981,7 @@ int64_t syscall_link_object(struct vfs_namespace *ns,struct task *task,int32_t o
  * @return Zero or negative errno. The task owns active copies until common
  * cancellation; unscoped temporaries are freed. No locks span metadata I/O.
  */
-int64_t syscall_symlink_object(struct vfs_namespace *ns,struct task *task,uint64_t target,
+int64_t syscall_symlink_object(struct mnt_namespace *ns,struct task_struct *task,uint64_t target,
                                  int32_t dirfd,uint64_t pathname);
 
 /** @brief Dispatch directory operations against retained task root/cwd objects.
@@ -1274,7 +997,7 @@ int64_t syscall_symlink_object(struct vfs_namespace *ns,struct task *task,uint64
  * syscall cleanup retires the retained resolver state. Unknown operations
  * return ENOSYS.
  */
-int64_t syscall_directory(struct vfs_namespace *ns,struct task *task,uint64_t number,
+int64_t syscall_directory(struct mnt_namespace *ns,struct task_struct *task,uint64_t number,
                             uint64_t a0,uint64_t a1);
 
 /** @brief Format the held inode's native stat metadata and device identity.
@@ -1283,7 +1006,7 @@ int64_t syscall_directory(struct vfs_namespace *ns,struct task *task,uint64_t nu
  * @return Zero or negative errno. Caller authorizes traversal and retains the
  * execution transaction without graph/module locks across provider I/O.
  */
-int linux_stat_from_path(struct linux_stat_abi *out,const struct vfs_path *path);
+int linux_stat_from_path(struct kstat *out,const struct path *path);
 
 /** @brief Dispatch Linux extended-attribute syscalls against retained filesystem objects.
  * @param ns Borrowed shared namespace under execution ownership.
@@ -1296,7 +1019,7 @@ int linux_stat_from_path(struct linux_stat_abi *out,const struct vfs_path *path)
  * @param a4 Flags for set operations.
  * @return Byte count for reads and size queries, or negative errno or internal retry.
  */
-int64_t syscall_xattr(struct vfs_namespace *ns,struct task *task,uint64_t number,
+int64_t syscall_xattr(struct mnt_namespace *ns,struct task_struct *task,uint64_t number,
                       uint64_t a0,uint64_t a1,uint64_t a2,uint64_t a3,uint64_t a4);
 /** @brief Dispatch stat/statfs families against retained inode/OFD objects.
  * @param ns Borrowed shared namespace under execution ownership.
@@ -1310,7 +1033,7 @@ int64_t syscall_xattr(struct vfs_namespace *ns,struct task *task,uint64_t number
  * @return Zero or negative errno. Retains original objects across provider
  * waits through the common syscall scope; no graph lock spans callbacks.
  */
-int64_t syscall_metadata(struct vfs_namespace *ns,struct task *task,uint64_t number,
+int64_t syscall_metadata(struct mnt_namespace *ns,struct task_struct *task,uint64_t number,
                            uint64_t a0,uint64_t a1,uint64_t a2,uint64_t a3,uint64_t a4);
 
 /** @brief Dispatch DAC and chmod/chown families using retained inode objects.
@@ -1325,7 +1048,7 @@ int64_t syscall_metadata(struct vfs_namespace *ns,struct task *task,uint64_t num
  * @return Zero or negative errno. Honors the original admitted OFD and the
  * common copy-once path scope; no graph/module lock spans metadata I/O.
  */
-int64_t syscall_permissions(struct vfs_namespace *ns,struct task *task,uint64_t number,
+int64_t syscall_permissions(struct mnt_namespace *ns,struct task_struct *task,uint64_t number,
                               uint64_t a0,uint64_t a1,uint64_t a2,uint64_t a3,uint64_t a4);
 
 /** @brief Read a held symlink without following its final component.
@@ -1339,7 +1062,7 @@ int64_t syscall_permissions(struct vfs_namespace *ns,struct task *task,uint64_t 
  * @return Copied byte count or negative errno. Returned path/temporary memory
  * are released; common retry scope retains original operands without locks.
  */
-int64_t syscall_readlink_object(struct vfs_namespace *ns,struct task *task,int32_t dirfd,
+int64_t syscall_readlink_object(struct mnt_namespace *ns,struct task_struct *task,int32_t dirfd,
                                   uint64_t pathname,uint64_t output,int32_t capacity,bool allow_empty);
 
 /** @brief Truncate an authorized held path or the original admitted OFD.
@@ -1352,7 +1075,7 @@ int64_t syscall_readlink_object(struct vfs_namespace *ns,struct task *task,int32
  * seals/readonly and original OFD access rights, and never resolves a display
  * name. Common scope/admission retains objects across I/O without spinlocks.
  */
-int64_t syscall_truncate_object(struct vfs_namespace *ns,struct task *task,uint64_t number,
+int64_t syscall_truncate_object(struct mnt_namespace *ns,struct task_struct *task,uint64_t number,
                                   uint64_t operand,uint64_t length);
 
 /** @brief Preallocate the original writable OFD's retained inode backing.
@@ -1365,7 +1088,7 @@ int64_t syscall_truncate_object(struct vfs_namespace *ns,struct task *task,uint6
  * allocation guarantees are enforced without replaying diagnostic names;
  * retained paths protect providers across callbacks, without graph locks.
  */
-int64_t syscall_fallocate_object(struct task *task,int32_t fd,uint32_t mode,uint64_t offset,uint64_t length);
+int64_t syscall_fallocate_object(struct task_struct *task,int32_t fd,uint32_t mode,uint64_t offset,uint64_t length);
 /** @brief Flush an actual admitted inode, superblock or shared mount tree.
  * @param ns Borrowed initialized namespace under execution ownership.
  * @param task Borrowed caller with original OFD admission.
@@ -1375,7 +1098,7 @@ int64_t syscall_fallocate_object(struct task *task,int32_t fd,uint32_t mode,uint
  * all providers. Others preserve backing I/O errors; O_PATH supports SYNCFS
  * only. No name lookup, graph lock or unpinned provider callback is used.
  */
-int64_t syscall_sync_object(struct vfs_namespace *ns,struct task *task,uint64_t number,int32_t fd);
+int64_t syscall_sync_object(struct mnt_namespace *ns,struct task_struct *task,uint64_t number,int32_t fd);
 /** @brief Implement mount operations in the one actual referenced namespace.
  * @param ns Borrowed live namespace under execution ownership, required.
  * @param task Calling task with actual root/cwd, required; graph operations
@@ -1393,7 +1116,7 @@ int64_t syscall_sync_object(struct vfs_namespace *ns,struct task *task,uint64_t 
  * Filesystem-context parameters use the writer's identity mapping, with
  * capability admission deferred to CREATE or RECONFIGURE.
  */
-int64_t syscall_mount_control(struct vfs_namespace *ns,struct task *task,uint64_t number,
+int64_t syscall_mount_control(struct mnt_namespace *ns,struct task_struct *task,uint64_t number,
                                  uint64_t a0,uint64_t a1,uint64_t a2,uint64_t a3,uint64_t a4);
 
 /** @brief Copy mount options with caller-local identities converted to global IDs.
@@ -1406,7 +1129,7 @@ int64_t syscall_mount_control(struct vfs_namespace *ns,struct task *task,uint64_
  * Device filesystems and proc gid use the writer mapping. Failure changes no
  * live policy and consumes no input. Caller frees a returned copy.
  */
-int syscall_mount_options(const struct task *task,struct user_namespace *owner,
+int syscall_mount_options(const struct task_struct *task,struct user_namespace *owner,
                             const char *filesystem,const char *options,char **out);
 
 /** @brief Execute an admitted Linux filesystem-context or mount-fd operation.
@@ -1416,14 +1139,12 @@ int syscall_mount_options(const struct task *task,struct user_namespace *owner,
  * @param a3 Fourth ABI argument. @param a4 Fifth ABI argument.
  * @return Descriptor, zero, negative errno or internal retry status.
  */
-int64_t syscall_new_mount_control(struct vfs_namespace *ns,struct task *task,uint64_t number,
+int64_t syscall_new_mount_control(struct mnt_namespace *ns,struct task_struct *task,uint64_t number,
                                   uint64_t a0,uint64_t a1,uint64_t a2,uint64_t a3,uint64_t a4);
 
-/** @brief Release the filesystem context owned by a final open-file description.
- * @param context Owned context, nullable. Releases its retained filesystem root
- * and captured filesystem user namespace after final descriptor teardown.
- */
-void syscall_fs_context_release(void *context);
+int fs_context_mount(const char *name, const char *source, const char *options,
+                     unsigned int flags, struct mount **out);
+
 
 /** @brief Open a pathname against the actual task root/cwd/dirfd objects.
  * @param ns Borrowed system namespace under execution ownership.
@@ -1436,7 +1157,7 @@ void syscall_fs_context_release(void *context);
  * own their actual paths. DAC, exclusive/dangling-link creation, O_PATH and
  * writer admission run without graph/module locks across filesystem I/O.
  */
-int64_t syscall_open_object(struct vfs_namespace *ns,struct task *task,int32_t dirfd,
+int64_t syscall_open_object(struct mnt_namespace *ns,struct task_struct *task,int32_t dirfd,
                                uint64_t pathname,uint32_t flags,uint32_t mode);
 /** @brief Open through the usual descriptor path with additional VFS lookup policy.
  * @param ns Caller namespace. @param task Descriptor and credential owner.
@@ -1444,7 +1165,7 @@ int64_t syscall_open_object(struct vfs_namespace *ns,struct task *task,int32_t d
  * @param flags Open flags. @param mode Creation mode. @param lookup_policy VFS restrictions.
  * @return Descriptor, a retry marker, or negative errno.
  */
-int64_t syscall_open_object_resolve(struct vfs_namespace *ns,struct task *task,int32_t dirfd,
+int64_t syscall_open_object_resolve(struct mnt_namespace *ns,struct task_struct *task,int32_t dirfd,
                                   uint64_t pathname,uint32_t flags,uint32_t mode,
                                   unsigned lookup_policy);
 
@@ -1456,8 +1177,6 @@ int64_t syscall_open_object_resolve(struct vfs_namespace *ns,struct task *task,i
  * @return Descriptor or negative errno with balanced driver/path/PTY ownership.
  * Driver callbacks may perform I/O; no graph/module registry lock spans them.
  */
-int task_open_device_path(struct task *task,const struct vfs_path *path,uint32_t flags,
-                             const char *diagnostic);
 
 /** @brief Translate native filesystem statuses to Linux errno aliases.
  * @param ret Native success/status or negative errno.
@@ -1538,7 +1257,7 @@ int copy_exec_params_from_user(uint64_t argv_ptr, uint64_t envp_ptr, struct exec
  * @param st Value supplied by the caller.
  * @return The value or status produced by the operation.
  */
-int stat_for_fd(int fd, struct task *task, struct reliefos_stat *st);
+int stat_for_fd(int fd, struct task_struct *task, struct reliefos_stat *st);
 
 /**
  * @brief Park the caller until readiness, the one-tick backstop, or timeout.
@@ -1551,7 +1270,7 @@ int stat_for_fd(int fd, struct task *task, struct reliefos_stat *st);
  * check-to-sleep race. The tick deadline remains a conservative backstop for
  * readiness sources that do not publish notifications.
  */
-int64_t syscall_poll_park(struct task *task, int64_t timeout_ms,
+int64_t syscall_poll_park(struct task_struct *task, int64_t timeout_ms,
                           uint64_t generation, uint32_t source_mask, bool periodic);
 
 /**
@@ -1563,7 +1282,7 @@ int64_t syscall_poll_park(struct task *task, int64_t timeout_ms,
  * @param generation Readiness generation captured before scanning descriptors.
  * @return Ready count, zero on timeout, negative errno or a blocked retry token.
  */
-int64_t syscall_poll_impl(struct task *task, struct pollfd *fds,
+int64_t syscall_poll_impl(struct task_struct *task, struct pollfd *fds,
                                  uint32_t nfds, int64_t timeout_ms,
                                  uint64_t generation);
 
@@ -1576,7 +1295,7 @@ int64_t syscall_poll_impl(struct task *task, struct pollfd *fds,
  * @param generation Readiness generation captured before scanning descriptors.
  * @return Ready count, zero on timeout, negative errno or a blocked retry token.
  */
-int64_t syscall_poll_probe(struct task *task, struct pollfd *fds,
+int64_t syscall_poll_probe(struct task_struct *task, struct pollfd *fds,
                            uint32_t nfds, int64_t timeout_ms,
                            uint64_t generation);
 
@@ -1588,7 +1307,7 @@ int64_t syscall_poll_probe(struct task *task, struct pollfd *fds,
  * @note Nested registrations are probed without advancing provider, edge or
  *       one-shot state.
  */
-bool task_epoll_poll_ready(struct task *task, struct task_file *file);
+bool task_epoll_poll_ready(struct task_struct *task, struct task_file *file);
 
 int64_t syscall_poll(uint64_t fds_ptr, uint64_t count, int64_t timeout_ms);
 
@@ -1701,16 +1420,9 @@ int64_t syscall_dispatch(const struct syscall_frame *frame);
  * access, preserving the existing backing timestamp resolution. Common scope
  * owns the exact operand across I/O retries; no graph lock spans callbacks.
  */
-int64_t syscall_update_path_times(struct task *task, int32_t dirfd, uint64_t path_ptr,
+int64_t syscall_update_path_times(struct task_struct *task, int32_t dirfd, uint64_t path_ptr,
                                          const struct linux_timespec times[2], uint32_t flags,
                                          bool times_supplied);
-
-/**
- * @brief Copy, validate, and copy back one fbdev variable-screen request.
- * @param user_info Readable user address of a complete fb_var_screeninfo.
- * @return Zero on success, or a negative Linux errno from validation/copyout.
- */
-int64_t syscall_fbdev_put_var(uint64_t user_info);
 
 /**
  * @brief Run the shared write backend without unrelated legacy syscall locals.
@@ -1729,14 +1441,6 @@ int64_t syscall_io_write(uint64_t a0, uint64_t a1, uint64_t a2);
  * @return Existing byte count, errno, or internal blocking/retry result.
  */
 int64_t syscall_io_read(uint64_t a0, uint64_t a1, uint64_t a2);
-/** @brief Read one vector segment while preserving the PTY packet phase.
- * @param a0 Descriptor number.
- * @param a1 User buffer address.
- * @param a2 Requested number of bytes.
- * @param phase Optional in/out state shared by the segments of one readv call.
- * @return Bytes read, negative errno, or an internal blocking/retry result.
- */
-int64_t syscall_io_read_iter(uint64_t a0, uint64_t a1, uint64_t a2, enum pty_read_phase *phase);
 
 /** @brief Dispatch borrowed raw arguments through the ordinary Linux syscall backends.
  * @param number Linux x86-64 syscall number.
@@ -1752,7 +1456,7 @@ int64_t syscall_dispatch_regs_legacy(uint64_t number, uint64_t a0, uint64_t a1, 
 /** @brief Parse the optional boot syscall-trace=/path/prefix diagnostic filter. */
 void syscall_trace_configure(const char *cmdline);
 
-struct task *syscall_dispatch_frame(struct trap_frame *frame);
+struct task_struct *syscall_dispatch_frame(struct trap_frame *frame);
 
 /**
  * @brief Dispatch normalised registers under the existing execution transaction.
@@ -1766,13 +1470,13 @@ struct task *syscall_dispatch_frame(struct trap_frame *frame);
  * @param a5 Sixth ABI argument.
  * @return Original result, negative errno, or internal blocking status.
  */
-int64_t syscall_dispatch_regs(struct task *task, uint64_t number, uint64_t a0, uint64_t a1,
+int64_t syscall_dispatch_regs(struct task_struct *task, uint64_t number, uint64_t a0, uint64_t a1,
                               uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5);
-int64_t syscall_ptrace(struct task *tracer, uint64_t request, uint64_t pid,
+int64_t syscall_ptrace(struct task_struct *tracer, uint64_t request, uint64_t pid,
                        uint64_t address, uint64_t data);
-bool ptrace_syscall_enter(struct task *task, struct trap_frame *frame);
-bool ptrace_syscall_exit(struct task *task);
-bool ptrace_trap(struct task *task, struct trap_frame *frame);
+bool ptrace_syscall_enter(struct task_struct *task, struct trap_frame *frame);
+bool ptrace_syscall_exit(struct task_struct *task);
+bool ptrace_trap(struct task_struct *task, struct trap_frame *frame);
 
 /** @brief Enumerate one directory using the selected native Linux record ABI.
  * @param task Current execution-owned task with dispatcher-pinned directory OFD.
@@ -1786,7 +1490,7 @@ bool ptrace_trap(struct task *task, struct trap_frame *frame);
  * An entry removed before metadata acquisition is skipped with its next cookie;
  * other provider errors preserve that entry and are returned to the caller.
  */
-int64_t syscall_getdents_object(struct task *task,uint64_t number,int32_t fd,uint64_t buffer,uint32_t capacity);
+int64_t syscall_getdents_object(struct task_struct *task,uint64_t number,int32_t fd,uint64_t buffer,uint32_t capacity);
 
 /** @brief Seek a pinned regular inode or directory through its actual provider.
  * @param task Execution-owned caller retaining the admitted OFD until cleanup.
@@ -1797,7 +1501,7 @@ int64_t syscall_getdents_object(struct task *task,uint64_t number,int32_t fd,uin
  * returned unchanged. Metadata waits preserve the OFD reservation, and common
  * cancellation drains I/O before final provider release. No graph lock spans I/O.
  */
-int64_t syscall_seek_object(struct task *task,int32_t fd,int64_t offset,uint32_t whence);
+int64_t syscall_seek_object(struct task_struct *task,int32_t fd,int64_t offset,uint32_t whence);
 
 /** @brief Decode one Linux timestamp-vector ABI and update a retained inode.
  * @param task Execution-owned caller with optional retry operand scope.
@@ -1811,7 +1515,7 @@ int64_t syscall_seek_object(struct task *task,int32_t fd,int64_t offset,uint32_t
  * reuse. Unscoped snapshots are freed on every outcome. No graph/module lock
  * spans copying or actual provider I/O.
  */
-int64_t syscall_timestamp_object(struct task *task,uint64_t number,uint64_t a0,uint64_t a1,uint64_t a2,uint64_t a3);
+int64_t syscall_timestamp_object(struct task_struct *task,uint64_t number,uint64_t a0,uint64_t a1,uint64_t a2,uint64_t a3);
 
 /** @brief Dispatch one Linux vectored request through the admitted OFD.
  * @param task Borrowed execution-owned caller retaining its original OFD.
@@ -1826,7 +1530,7 @@ int64_t syscall_timestamp_object(struct task *task,uint64_t number,uint64_t a0,u
  * retain imported vectors/progress; specialized devices keep their own APIs.
  * Caller retains the OFD across waits, without graph/module locks across I/O.
  */
-int64_t syscall_vector_io(struct task *task,uint64_t number,uint64_t a0,uint64_t a1,uint64_t a2,
+int64_t syscall_vector_io(struct task_struct *task,uint64_t number,uint64_t a0,uint64_t a1,uint64_t a2,
                             uint64_t a3,uint64_t a4,uint64_t a5);
 
 #endif

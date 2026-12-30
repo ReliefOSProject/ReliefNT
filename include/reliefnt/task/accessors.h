@@ -10,7 +10,7 @@
  * Mode is independent of umask, and the inode starts with zero timestamps.
  * No allocation or reference changes; caller owns kernel execution.
  */
-static inline void task_socket_inode_init(struct task_file *file, const struct task *task,
+static inline void task_socket_inode_init(struct task_file *file, const struct task_struct *task,
                                          uint64_t ino)
 {
     file->socket_ino = ino;
@@ -27,35 +27,35 @@ static inline void task_socket_inode_init(struct task_file *file, const struct t
  * Lazy allocation requires task context without scheduler_lock. The task keeps
  * its own reference until reap/recycle; proc inodes keep independent references.
  */
-int sched_task_identity_get(struct task *task,struct task_identity **out);
+int sched_task_identity_get(struct task_struct *task,struct pid **out);
 /** @brief Retain a borrowed PID object even after its task has been reaped.
  * @param identity Caller-pinned PID object. No allocation or locking.
  * @return Zero with an independent reference, or -ESRCH/-EOVERFLOW.
  */
-int sched_task_identity_retain(struct task_identity *identity);
+int sched_task_identity_retain(struct pid *identity);
 /** @brief Retain an already prepared PID identity without allocating.
  * @param task Execution-owned live task. @param out Empty identity output.
  * @return Zero or -EINVAL/-ESRCH/-EOVERFLOW; success transfers one reference.
  */
-int sched_task_identity_get_existing(struct task *task, struct task_identity **out);
+int sched_task_identity_get_existing(struct task_struct *task, struct pid **out);
 /** @brief Retain one OFD-owned PID reference and its stable anonymous inode.
  * @param identity Borrowed PID object under execution ownership.
  * @param ino Required kernel output receiving the stable inode number.
  * @return Zero, or -EINVAL/-ESRCH/-EOVERFLOW without retaining a reference.
  * Caller serializes identity access; no allocation or lock acquisition.
  */
-int sched_task_pidfd_get(struct task_identity *identity, uint64_t *ino);
+int sched_task_pidfd_get(struct pid *identity, uint64_t *ino);
 /** @brief Release one OFD's watch and retained PID reference on final close.
  * @param identity Owned pidfd reference, or NULL, under execution ownership.
  * Frees only the final reference; no I/O or additional locking.
  */
-void sched_task_pidfd_put(struct task_identity *identity);
+void sched_task_pidfd_put(struct pid *identity);
 /** @brief Check whether any OFD watches this task's current identity.
  * @param task Borrowed task, or NULL, under execution ownership or scheduler_lock.
  * @return True for at least one pidfd OFD; aliases share their OFD's watch.
  * Does not acquire a lock or retain a reference.
  */
-bool sched_task_pidfd_watched(const struct task *task);
+bool sched_task_pidfd_watched(const struct task_struct *task);
 
 enum sched_pidfd_state { SCHED_PIDFD_LIVE, SCHED_PIDFD_EXITED, SCHED_PIDFD_REAPED };
 /** @brief Snapshot exit and reap independently of PID or task-slot reuse.
@@ -65,39 +65,39 @@ enum sched_pidfd_state { SCHED_PIDFD_LIVE, SCHED_PIDFD_EXITED, SCHED_PIDFD_REAPE
  * identity or retired nonleader, independently of the requested scope.
  * Takes scheduler_lock internally; caller must not hold it. No refs escape.
  */
-enum sched_pidfd_state sched_task_pidfd_state(const struct task_identity *identity, bool thread);
+enum sched_pidfd_state sched_task_pidfd_state(const struct pid *identity, bool thread);
 /** @brief Allocate an unbound PID identity before taking scheduler_lock.
  * @return One caller-owned identity, or NULL on allocation failure.
  */
-struct task_identity *sched_task_identity_prepare(void);
+struct pid *sched_task_identity_prepare(void);
 /** @brief Bind a prepared identity to its unpublished task, consuming it.
  * @param task Unpublished task, nullable. @param identity Prepared owned identity,
  * nullable; a valid pair transfers the reference to the task under serialization.
  */
-void sched_task_identity_bind(struct task *task, struct task_identity *identity);
+void sched_task_identity_bind(struct task_struct *task, struct pid *identity);
 /** @brief Borrow the task currently carrying a retained PID identity.
  * @param identity Held identity, nullable, under execution ownership.
  * @return Borrowed task, or NULL after reap/recycle. Never a replacement task.
  */
-struct task *sched_task_identity_task(const struct task_identity *identity);
+struct task_struct *sched_task_identity_task(const struct pid *identity);
 /** @brief Release one retained PID identity without touching task resources.
  * @param identity Owned identity, or NULL. Execution ownership required.
  * Only the last reference frees the identity; no backend I/O or allocation.
  */
-void sched_task_identity_put(struct task_identity *identity);
+void sched_task_identity_put(struct pid *identity);
 /** @brief Invalidate a task's PID identity before reaping or reusing its record.
  * @param task Stable task under execution ownership or scheduler_lock, nullable.
  * Existing proc references become dead and cannot retarget a later task/PID.
  * Drops only the task's reference; no backend I/O or allocation.
  */
-void sched_task_identity_detach(struct task *task);
+void sched_task_identity_detach(struct task_struct *task);
 /** @brief Move retained PID identities together with exec's native PID swap.
  * @param left Stable task exchanging its PID under scheduler_lock.
  * @param right Other stable task exchanging its PID under scheduler_lock.
  * Neither pointer may be NULL. No allocation or reference-count changes;
  * retained proc identities continue to follow their original PID objects.
  */
-void sched_task_identity_swap(struct task *left,struct task *right);
+void sched_task_identity_swap(struct task_struct *left,struct task_struct *right);
 
 /** @brief Prepare current-task state and owned root/cwd paths for image commit.
  * @param task Current task under exclusive execution ownership; required.
@@ -105,31 +105,31 @@ void sched_task_identity_swap(struct task *left,struct task *right);
  * Detaches native shared FS state without losing object pins; no caller-held
  * scheduler_lock. Signal state updates take that lock internally.
  */
-int sched_prepare_exec_current(struct task *task);
-void sched_signalfd_reconfigure(struct task *task);
+int sched_prepare_exec_current(struct task_struct *task);
+void sched_signalfd_reconfigure(struct task_struct *task);
 /** @brief Commit a prepared exec root and release the old MM ownership.
  * @param task Execution-owned current task. @param replacement Prepared root
  * whose ownership transfers to task. Releases a vfork parent and invalidates
  * OOM snapshots; caller holds no scheduler_lock across resource teardown.
  */
-void sched_exec_replace_mm(struct task *task, const struct address_space *replacement);
+void sched_exec_replace_mm(struct task_struct *task, const struct mm_struct *replacement);
 
 /* Inline storage is promoted on first sharing. All users of an ownership
  * domain must resolve through these accessors, including page-fault paths. */
 /** @brief Resolve the process-wide resource limits shared by CLONE_THREAD. */
-static inline struct task_rlimit_state *sched_task_limits(const struct task *task)
+static inline struct task_rlimit_state *sched_task_limits(const struct task_struct *task)
 {
     return task->shared_limits ? task->shared_limits : (struct task_rlimit_state *)&task->limits;
 }
 
 uint64_t sched_user_task_count(uint32_t uid);
 
-static inline struct task_address_space_state *sched_task_mm(const struct task *task)
+static inline struct task_address_space_state *sched_task_mm(const struct task_struct *task)
 {
     return task->shared_mm ? task->shared_mm : (struct task_address_space_state *)&task->address_space;
 }
 
-static inline struct address_space *sched_task_as(const struct task *task)
+static inline struct mm_struct *sched_task_as(const struct task_struct *task)
 {
     return &sched_task_mm(task)->as;
 }
@@ -144,7 +144,7 @@ static inline struct address_space *sched_task_as(const struct task *task)
  * @param permitted Next permitted capability set.
  * Linux commit_creds uses suid_dumpable, whose default is zero.
  */
-static inline void task_credentials_prepare(struct task *task, uint32_t euid, uint32_t egid,
+static inline void task_credentials_prepare(struct task_struct *task, uint32_t euid, uint32_t egid,
                                             uint32_t fsuid, uint32_t fsgid, uint64_t permitted)
 {
     if (task->euid != euid || task->egid != egid || task->fsuid != fsuid ||
@@ -157,53 +157,7 @@ static inline void task_credentials_prepare(struct task *task, uint32_t euid, ui
     }
 }
 
-static inline struct task_fd_table_state *sched_task_fds(const struct task *task)
-{
-    return task->shared_files ? task->shared_files : (struct task_fd_table_state *)&task->fd_table;
-}
-
-/**
- * @brief Return the number of live indexable slots in the task's PTY alias table.
- * @param task Descriptor-table owner; NULL returns zero.
- * @return Slot count, including holes that can be reused by a later alias.
- */
-uint32_t sched_task_pty_capacity(const struct task *task);
-
-/**
- * @brief Resolve an existing PTY alias slot without growing the descriptor table.
- * @param task Descriptor-table owner; NULL is accepted.
- * @param index Zero-based slot in the live alias table.
- * @return Borrowed slot, or NULL when index is outside the current slot count.
- * @note A later PTY table growth can invalidate the returned pointer.
- */
-struct task_pty_fd *sched_task_pty_at(struct task *task, uint32_t index);
-
-/**
- * @brief Reserve PTY alias storage in a detached descriptor-table copy.
- * @param table Descriptor table whose owned PTY vector may be replaced; required.
- * @param wanted Number of slots needed; this call does not change the live count.
- * @return Zero on success or negative EINVAL/ENOMEM without changing table storage.
- * @note Successful growth invalidates pointers borrowed from the previous vector.
- * The caller must serialize table mutation and must not retain entry pointers across growth.
- */
-int sched_task_pty_table_reserve(struct task_fd_table_state *table, uint32_t wanted);
-
-/**
- * @brief Extend the task's PTY alias table by one slot or reuse an empty slot.
- * @param task Descriptor-table owner; required.
- * @param out Receives the empty slot; required.
- * @return Zero on success or negative EINVAL/ENOMEM without publishing a slot.
- * @note The returned pointer is borrowed and may be invalidated by later growth.
- */
-int sched_task_pty_alloc(struct task *task, struct task_pty_fd **out);
-
-/**
- * @brief Free PTY alias storage after descriptor references and table sharing end.
- * @param task Descriptor-table owner whose entries are released and table is final; NULL is accepted.
- */
-void sched_task_pty_release(struct task *task);
-
-static inline char *sched_task_cwd(const struct task *task)
+static inline char *sched_task_cwd(const struct task_struct *task)
 {
     return task->shared_fs ? task->shared_fs->cwd : (char *)task->cwd;
 }
@@ -212,7 +166,7 @@ static inline char *sched_task_cwd(const struct task *task)
  * @param task Stable task under execution ownership; required.
  * @return Mutable owned state; no references are transferred to the caller.
  */
-static inline struct task_fs_paths *sched_task_paths(const struct task *task)
+static inline struct task_fs_paths *sched_task_paths(const struct task_struct *task)
 {
     return task->shared_fs ? &task->shared_fs->paths : (struct task_fs_paths *)&task->fs_paths;
 }
@@ -221,7 +175,7 @@ static inline struct task_fs_paths *sched_task_paths(const struct task *task)
  * @param task Stable task under execution ownership, or NULL.
  * @return Its filesystem state's namespace or NULL, without taking a reference.
  */
-static inline struct vfs_namespace *sched_task_namespace(const struct task *task)
+static inline struct mnt_namespace *sched_task_namespace(const struct task_struct *task)
 {
     return task ? sched_task_paths(task)->ns : NULL;
 }
@@ -233,31 +187,27 @@ static inline struct vfs_namespace *sched_task_namespace(const struct task *task
  * state. Fully initialized inherited state is preserved. No allocation/I/O;
  * may run while the scheduler excludes publication of the new task.
  */
-int sched_task_fs_start(struct task *task,struct vfs_namespace *ns);
+int sched_task_fs_start(struct task_struct *task,struct mnt_namespace *ns);
 
 /** @brief Copy independent graph and path references when creating an unshared task.
  * @param task New task with private filesystem state under execution ownership.
  * @param parent Stable source task whose graph and path references are borrowed.
  * No allocation; new pins are acquired before any old destination pins drop.
  */
-void sched_task_fs_inherit(struct task *task,const struct task *parent);
+void sched_task_fs_inherit(struct task_struct *task,const struct task_struct *parent);
 
 /** @brief Check whether a separate process can change a task's CLONE_FS state.
  * @param task Current task under exclusive execution ownership; required.
  * @return True if any filesystem-state reference is held outside the task's
  * thread group. Borrows the scheduler task entries under execution ownership.
  */
-bool sched_task_fs_shared_outside_group(const struct task *task);
+bool sched_task_fs_shared_outside_group(const struct task_struct *task);
 
-/** @brief Detach the caller's CLONE_FS state, optionally cloning its mount graph.
- * @param task Live calling task under execution ownership; required.
- * @param new_namespace True for CLONE_NEWNS (caller checks CAP_SYS_ADMIN).
- * @param owner Borrowed authority scope for the new graph, ignored for CLONE_FS.
- * @return Zero or the original VFS error with the caller and peers unchanged.
- * Called without scheduler_lock. Installs new path and scalar state before
- * putting old references, which may retire the old mount graph.
- */
-int sched_task_fs_unshare(struct task *task, bool new_namespace, struct user_namespace *owner);
+/** @brief Prepare a new namespace without modifying the task on failure. */
+int sched_task_fs_snapshot(const struct task_struct *task, struct user_namespace *owner,
+                           struct task_fs_paths *out);
+/** @brief Install prepared root/cwd paths or detach shared paths in-place. */
+void sched_task_fs_unshare(struct task_struct *task, struct task_fs_paths *prepared);
 
 /** @brief Install a borrowed mount graph at its current visible root.
  * @param task Live caller under execution ownership, outside scheduler_lock.
@@ -265,54 +215,54 @@ int sched_task_fs_unshare(struct task *task, bool new_namespace, struct user_nam
  * @return Zero, EINVAL if CLONE_FS has multiple holders, or the VFS root error.
  * Root and cwd become the new visible root; umask and descriptors stay intact.
  */
-int sched_task_fs_join_namespace(struct task *task, struct vfs_namespace *ns);
+int sched_task_fs_join_namespace(struct task_struct *task, struct mnt_namespace *ns);
 
 /** @brief Retire task graph/path pins or its one shared CLONE_FS reference.
  * @param task Quiescent task under execution ownership; nullable.
  * Clears ownership before final backend release, which may perform I/O.
  * Only the final shared holder releases the underlying graph, paths and state.
  */
-void sched_task_fs_release(struct task *task);
+void sched_task_fs_release(struct task_struct *task);
 
-static inline uint32_t *sched_task_umask(const struct task *task)
+static inline uint32_t *sched_task_umask(const struct task_struct *task)
 {
     return task->shared_fs ? &task->shared_fs->umask : (uint32_t *)&task->umask;
 }
 
-static inline char *sched_task_root_dir(const struct task *task)
+static inline char *sched_task_root_dir(const struct task_struct *task)
 {
     return task->shared_fs ? task->shared_fs->root_dir : (char *)task->root_dir;
 }
 
-static inline const char *sched_task_root(const struct task *task)
+static inline const char *sched_task_root(const struct task_struct *task)
 {
     const char *root = task ? sched_task_root_dir(task) : NULL;
     return root && root[0] ? root : "/";
 }
 
-static inline struct kernel_signal_action *sched_task_actions(const struct task *task)
+static inline struct kernel_signal_action *sched_task_actions(const struct task_struct *task)
 {
     return task->shared_sighand ? task->shared_sighand->actions :
         (struct kernel_signal_action *)task->signal_actions;
 }
 
-static inline uint32_t sched_task_tgid(const struct task *task)
+static inline uint32_t sched_task_tgid(const struct task_struct *task)
 {
     return task->tgid ? task->tgid : task->pid;
 }
 
-static inline uint64_t *sched_task_process_pending(const struct task *task)
+static inline uint64_t *sched_task_process_pending(const struct task_struct *task)
 {
     return task->shared_process_pending ? task->shared_process_pending :
         (uint64_t *)&task->process_pending_signals;
 }
 
-static inline uint64_t sched_task_pending(const struct task *task)
+static inline uint64_t sched_task_pending(const struct task_struct *task)
 {
     return task->pending_signals | *sched_task_process_pending(task);
 }
 
-static inline struct kernel_sigqueue *sched_task_process_signal_queue(struct task *task)
+static inline struct kernel_sigqueue *sched_task_process_signal_queue(struct task_struct *task)
 {
     return task->shared_process_signal_queue ? task->shared_process_signal_queue :
         &task->process_signal_queue;
@@ -354,7 +304,7 @@ int64_t sched_vfork_current(const struct trap_frame *frame);
  * The link is published and cleared under scheduler_lock. Scheduler selection
  * also checks it, so an unrelated wakeup cannot return the parent to userspace.
  */
-static inline bool sched_vfork_waiting(const struct task *task)
+static inline bool sched_vfork_waiting(const struct task_struct *task)
 {
     return task && task->vfork_child != NULL;
 }

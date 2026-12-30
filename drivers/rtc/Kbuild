@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: Apache-2.0
+# The x86 persistent clock is used before driver registration.
+obj-y := lib.o rtc-mc146818-lib.o
+obj-$(CONFIG_RTC_CLASS) += class.o interface.o
+obj-$(CONFIG_RTC_INTF_DEV) += dev.o
+obj-$(CONFIG_RTC_INTF_SYSFS) += sysfs.o
+obj-$(CONFIG_RTC_DRV_CMOS) += rtc-cmos.o
+
+include $(srctree)/scripts/Makefile.module

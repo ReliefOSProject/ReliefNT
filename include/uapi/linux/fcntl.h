@@ -52,9 +52,6 @@
 /* Sealing ABI without the F_SEAL_EXEC extension (Linux 5.13 and earlier);
  * F_ADD_SEALS rejects any bit outside this set with EINVAL. */
 #define LINUX_F_ALL_SEALS 0x001f
-/* memfd_create(2) flags. */
-#define LINUX_MFD_CLOEXEC 0x0001
-#define LINUX_MFD_ALLOW_SEALING 0x0002
 #define LINUX_F_RDLCK 0
 #define LINUX_F_WRLCK 1
 #define LINUX_F_UNLCK 2
@@ -65,6 +62,9 @@
 #define LINUX_AT_SYMLINK_FOLLOW 0x400
 #define LINUX_AT_EMPTY_PATH 0x1000
 #define LINUX_AT_NO_AUTOMOUNT 0x800
+#ifndef AT_RECURSIVE
+#define AT_RECURSIVE 0x8000
+#endif
 #define LINUX_AT_STATX_SYNC_AS_STAT 0x0000
 #define LINUX_AT_STATX_FORCE_SYNC 0x2000
 #define LINUX_AT_STATX_DONT_SYNC 0x4000

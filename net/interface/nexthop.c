@@ -2,7 +2,7 @@
 #include <reliefnt/heap.h>
 #include <reliefnt/net_interface.h>
 #include <reliefnt/net_ipv6.h>
-#include <reliefnt/net_namespace.h>
+#include <net/net_namespace.h>
 #include <reliefnt/net_nexthop.h>
 #include <reliefnt/netlink.h>
 #include <linux/errno.h>
@@ -13,7 +13,7 @@
 static struct net_nexthop_node *initial_nexthops;
 
 /** @copydoc net_nexthop_get */
-const struct net_nexthop *net_nexthop_get(struct net_namespace *ns, uint32_t id)
+const struct net_nexthop *net_nexthop_get(struct net *ns, uint32_t id)
 {
     for (struct net_nexthop_node *entry = ns ? ns->nexthops : initial_nexthops;
          entry; entry = entry->next) {
@@ -24,7 +24,7 @@ const struct net_nexthop *net_nexthop_get(struct net_namespace *ns, uint32_t id)
 }
 
 /** @copydoc net_nexthop_next */
-const struct net_nexthop *net_nexthop_next(struct net_namespace *ns, uint32_t after)
+const struct net_nexthop *net_nexthop_next(struct net *ns, uint32_t after)
 {
     for (struct net_nexthop_node *entry = ns ? ns->nexthops : initial_nexthops;
          entry; entry = entry->next)
@@ -33,7 +33,7 @@ const struct net_nexthop *net_nexthop_next(struct net_namespace *ns, uint32_t af
 }
 
 /** @copydoc net_nexthop_update */
-int net_nexthop_update(struct net_namespace *ns, const struct net_nexthop *value,
+int net_nexthop_update(struct net *ns, const struct net_nexthop *value,
                        bool remove, bool replace, bool create)
 {
     if (!value || !value->id) return -LINUX_EINVAL;
@@ -78,7 +78,7 @@ int net_nexthop_update(struct net_namespace *ns, const struct net_nexthop *value
 }
 
 /** @copydoc net_nexthops_remove_interface */
-void net_nexthops_remove_interface(struct net_namespace *ns, uint32_t ifindex)
+void net_nexthops_remove_interface(struct net *ns, uint32_t ifindex)
 {
     const struct net_nexthop *value;
     uint32_t after = 0;

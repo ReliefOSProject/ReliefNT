@@ -52,7 +52,7 @@ struct storage_node {
 };
 
 struct storage_inode_ref;
-struct vfs_mount;
+struct mount;
 /** @brief Create an owned detached runtime tmpfs attachment with final policy.
  * @param source Optional kernel diagnostic source label, copied with PATH_MAX bounds.
  * @param flags Final supported mount flags, without operation bits.
@@ -66,7 +66,7 @@ struct vfs_mount;
  * ID once all mount/inode pins retire. Caller holds execution, no graph locks.
  */
 int storage_new_tmpfs_mount(const char *source,uint64_t flags,const char *options,
-                               uint32_t uid,uint32_t gid,struct vfs_mount **out);
+                               uint32_t uid,uint32_t gid,struct mount **out);
 /** @brief Open a GPT-backed filesystem as an owned detached graph attachment.
  * @param disk Block disk ID derived from a retained standard device node.
  * @param partition GPT entry index on that disk.
@@ -79,14 +79,14 @@ int storage_new_tmpfs_mount(const char *source,uint64_t flags,const char *option
  * synchronous metadata I/O without graph/module spinlocks.
  */
 int storage_new_block_mount(uint32_t disk,uint32_t partition,const char *filesystem,
-                               uint64_t flags,struct vfs_mount **out);
+                               uint64_t flags,struct mount **out);
 /** @brief Apply explicit Linux FAT ownership/mask options to a detached mount.
  * @param mount Owned native mount under construction, required.
  * @param options Optional uid/gid/umask/fmask/dmask option string.
  * @return Zero or malformed/type/busy errno. Existing shared instances reject
  * conflicting options. Execution ownership required, no callbacks or I/O.
  */
-int storage_mount_fat_options(struct vfs_mount *mount, const char *options,
+int storage_mount_fat_options(struct mount *mount, const char *options,
                               uint32_t uid, uint32_t gid, uint32_t mask);
 /** @brief Acquire an actual inode lease and its resident cluster timestamps.
  * @param node Required native identity; a cluster generation must remain current.
@@ -213,18 +213,17 @@ int storage_sync_all(void);
  * module or transport locks. Active mounted volumes pin their providers.
  */
 bool storage_writeback_expired(uint64_t now);
-int storage_sync_disk(uint32_t disk_id);
 int storage_write_held_node(struct storage_node *node, uint64_t offset,
                             const void *buffer, uint32_t length, uint32_t *written);
 int storage_truncate_held_node(struct storage_node *node, uint64_t length);
 
 int storage_inode_permissions(const struct storage_node *node,
                               struct reliefos_permissions *value, bool write);
-int storage_inode_stat(const struct storage_node *node, struct linux_stat_abi *value);
+int storage_inode_stat(const struct storage_node *node, struct kstat *value);
 struct linux_timespec;
 int storage_inode_utimensat(const struct storage_node *node,const struct linux_timespec *atime,
                             const struct linux_timespec *mtime,bool update_ctime);
-int storage_statfs(const struct storage_node *node, struct linux_statfs_abi *value);
+int storage_statfs(const struct storage_node *node, struct kstatfs *value);
 
 /**
  * @brief Retain a FAT32 reader's validated cluster and resumable chain walk.
@@ -251,7 +250,6 @@ struct storage_read_cursor {
 
 #define STORAGE_NODE_FLAG_ROOT    0x00000001u
 #define STORAGE_NODE_FLAG_DEV_DIR 0x00000002u
-#define STORAGE_NODE_FLAG_DEV_FB0 0x00000004u
 #define STORAGE_NODE_FLAG_EXT2    0x00000008u
 #define STORAGE_NODE_FLAG_EXT_FAMILY STORAGE_NODE_FLAG_EXT2
 #define STORAGE_NODE_FLAG_EXFAT   0x00000010u
@@ -260,12 +258,7 @@ struct storage_read_cursor {
 #define STORAGE_NODE_FLAG_DEV_BLOCK 0x00000080u
 #define STORAGE_NODE_FLAG_PROC    0x00000100u
 #define STORAGE_NODE_FLAG_SYSFS 0x00000400u
-#define STORAGE_NODE_FLAG_PTY   0x00000800u
 #define STORAGE_NODE_FLAG_TMPFS 0x00001000u
-#define STORAGE_NODE_FLAG_AUDIO_PCM 0x00002000u
-#define STORAGE_NODE_FLAG_AUDIO_CONTROL 0x00004000u
-#define STORAGE_NODE_FLAG_AUDIO_MIXER 0x00008000u
-#define STORAGE_NODE_FLAG_AUDIO_TIMER 0x00010000u
 #define STORAGE_NODE_FLAG_FAT32   0x00020000u
 #define STORAGE_NODE_FLAG_MAGIC_LINK 0x00040000u
 #define STORAGE_NODE_FLAG_MEMFD 0x00080000u
@@ -276,8 +269,6 @@ struct storage_read_cursor {
 #define STORAGE_NODE_FLAG_DEVPTS 0x00400000u
 /* Generated cgroup2 controls, not regular-file data for RLIMIT_FSIZE. */
 #define STORAGE_NODE_FLAG_CGROUP 0x00800000u
-/* Metadata-only nsfs inode. Authority to join comes from the held VFS path. */
-#define STORAGE_NODE_FLAG_NSFS 0x01000000u
 /* Anonymous pipe inode, whose retained backend owns its stream identity. */
 #define STORAGE_NODE_FLAG_PIPEFS 0x02000000u
 #define STORAGE_NODE_FLAG_DOS_READONLY 0x04000000u
@@ -301,14 +292,12 @@ uint64_t storage_volume_device(uint32_t volume_id);
  * whole disk.  Device nodes never use volume_id for mounted-volume lookup. */
 #define STORAGE_BLOCK_DISK_ID(value) ((uint32_t)(value) & 0xffffu)
 #define STORAGE_BLOCK_PARTITION(value) ((int32_t)(((uint32_t)(value) >> 16) & 0xffffu) - 1)
-#define STORAGE_BLOCK_MAJOR 259u
-#define STORAGE_BLOCK_MINOR(value) (STORAGE_BLOCK_DISK_ID(value) * 256u + STORAGE_BLOCK_PARTITION(value) + 1u)
 struct block_device_ref;
 #define STORAGE_BLOCK_OPTICAL_BIT 0x8000u
-/** @brief Resolve the immutable Linux dev_t retained by an inventory/node identity.
+/** @brief Resolve the Linux dev_t for the requested disk or registered partition.
  * @param value Encoded stable disk/partition ID, including optical major-11 IDs.
  * @return Linux dev_t, or zero for an unknown identity. Execution ownership;
- * scalar observation only, no provider callback/I/O/reference acquisition.
+ * no media I/O or provider callback.
  */
 uint64_t storage_block_rdev(uint32_t value);
 /** @brief Pin one exact inventory/optical identity for an OFD or full transaction.
@@ -326,70 +315,12 @@ int storage_disk_block_get(uint32_t disk_id,struct block_device_ref *out);
  * for device nodes; filesystem nodes continue to use that field as their
  * backend cluster/inode identifier. */
 #define STORAGE_DEV_KIND_DIR       1u
-#define STORAGE_DEV_KIND_NULL      2u
-#define STORAGE_DEV_KIND_ZERO      3u
-#define STORAGE_DEV_KIND_FULL      4u
-#define STORAGE_DEV_KIND_RANDOM    5u
-#define STORAGE_DEV_KIND_URANDOM   6u
-#define STORAGE_DEV_KIND_TTY       7u
-#define STORAGE_DEV_KIND_CONSOLE   8u
-#define STORAGE_DEV_KIND_PTMX      9u
-#define STORAGE_DEV_KIND_FB0       10u
-#define STORAGE_DEV_KIND_KEYBOARD  11u
-#define STORAGE_DEV_KIND_MOUSE     12u
-#define STORAGE_DEV_KIND_AUDIO     13u
-#define STORAGE_DEV_KIND_SERIAL    14u
 #define STORAGE_DEV_KIND_DISK      15u
-#define STORAGE_DEV_KIND_INPUT_DIR 16u
 #define STORAGE_DEV_KIND_PTS_DIR   17u
-#define STORAGE_DEV_KIND_NET       18u
-#define STORAGE_DEV_KIND_RTC       19u
-#define STORAGE_DEV_KIND_KMSG      20u
-#define STORAGE_DEV_KIND_GPU         24u
-#define STORAGE_DEV_KIND_SHM         25u
 #define STORAGE_DEV_KIND_DISK_DIR    26u
 #define STORAGE_DEV_KIND_PARTUUID_DIR 27u
-#define STORAGE_DEV_KIND_DRIVERCTL 28u
-#define STORAGE_DEV_KIND_SND_DIR    29u
-#define STORAGE_DEV_KIND_AUDIO_CONTROL 30u
-#define STORAGE_DEV_KIND_AUDIO_MIXER 31u
-#define STORAGE_DEV_KIND_AUDIO_TIMER 32u
-#define STORAGE_DEV_KIND_DRI_DIR      33u
-#define STORAGE_DEV_KIND_DRM_CARD0    34u
-#define STORAGE_DEV_KIND_DRM_RENDERD128 35u
-#define STORAGE_DEV_KIND_MOUSE_ABSOLUTE 36u
-#define STORAGE_DEV_KIND_MAPPER_DIR 37u
-#define STORAGE_DEV_KIND_MAPPER_CONTROL 38u
-#define STORAGE_DEV_KIND_USB_DIR 39u
-#define STORAGE_DEV_KIND_USB_PRINTER 40u
-#define STORAGE_DEV_KIND_FUSE        41u
-#define STORAGE_DEV_KIND_TOUCHPAD    42u
-
-#define STORAGE_EVDEV_MAJOR 13u
-#define STORAGE_EVDEV_FIRST_MINOR 64u
-#define STORAGE_EVDEV_COUNT 4u
-
-/**
- * @brief Map a normalized input endpoint to its event node index.
- * @param kind Device kind stored by devfs.
- * @return Index for eventN and minor 64+N, or STORAGE_EVDEV_COUNT for other kinds.
- */
-static inline uint32_t storage_evdev_index(uint32_t kind)
-{
-    switch (kind) {
-    case STORAGE_DEV_KIND_KEYBOARD: return 0;
-    case STORAGE_DEV_KIND_MOUSE: return 1;
-    case STORAGE_DEV_KIND_MOUSE_ABSOLUTE: return 2;
-    case STORAGE_DEV_KIND_TOUCHPAD: return 3;
-    default: return STORAGE_EVDEV_COUNT;
-    }
-}
-
-/** @brief Identify a synthetic Linux evdev device by its devfs kind. */
-static inline bool storage_dev_kind_is_evdev(uint32_t kind)
-{
-    return storage_evdev_index(kind) < STORAGE_EVDEV_COUNT;
-}
+#define STORAGE_DEV_KIND_CLASS_DIR 39u
+#define STORAGE_DEV_KIND_CHARDEV 40u
 
 struct boot_info;
 
@@ -471,15 +402,12 @@ int storage_disk_block_info(uint32_t disk_id, int32_t partition_index,
 /** Format the canonical Linux block-device path for a discovered disk. */
 int storage_disk_device_name(uint32_t disk_id, int32_t partition_index,
                              char *out, uint32_t capacity);
-/** Reads/writes a block node at a byte offset; partial native blocks are staged. */
 /** @brief Check current mount conflicts for an exclusive whole-disk/partition open. */
 int storage_disk_block_busy(uint32_t disk_id, int32_t partition_index);
-int storage_disk_block_read(uint32_t disk_id, int32_t partition_index,
-                            uint64_t offset, void *buffer, uint32_t length,
-                            uint32_t *out_read);
-int storage_disk_block_write(uint32_t disk_id, int32_t partition_index,
-                             uint64_t offset, const void *buffer, uint32_t length,
-                             uint32_t *out_written);
+struct block_device;
+/** @brief Perform staged I/O against the exact mapping held by an open block file. */
+int storage_disk_block_io(struct block_device *bdev, uint32_t disk_id, uint64_t offset,
+                          void *buffer, uint32_t length, uint32_t *done, bool writing);
 /**
  * @brief Rescan a discovered disk and publish its partition devices.
  * @param disk_id Borrowed registered whole-disk identifier.

@@ -2,17 +2,15 @@
 #ifndef RELIEFNT_PARAMETER_INTERNAL_H
 #define RELIEFNT_PARAMETER_INTERNAL_H
 #include <reliefnt/moduleparam.h>
-struct parameter_string;
 struct parameter_values {
-    const struct module_parameter *records;
+    const struct kernel_param *records;
     size_t count;
-    struct parameter_string *strings;
 };
 /** @brief Determine the storage width of a supported parameter type.
  * @param parameter Stable descriptor retained by the caller.
  * @return Byte width, or zero for an unknown type. No locks or allocation.
  */
-size_t parameter_value_width(const struct module_parameter *parameter);
+size_t parameter_value_width(const struct kernel_param *parameter);
 /** @brief Match Linux parameter names with dash/underscore equivalence.
  * @param left Borrowed terminated input.
  * @param right Borrowed terminated descriptor name.
@@ -20,14 +18,14 @@ size_t parameter_value_width(const struct module_parameter *parameter);
  */
 bool parameter_name_equal(const char *left,const char *right);
 /** @brief Set a scalar or transactionally replace a framework-owned string.
- * @param values Exclusively owned parameter table retaining string allocations.
+ * @param values Exclusively owned parameter table and backing storage.
  * @param parameter Borrowed validated descriptor in that table.
  * @param value Terminated input, NULL only for a bare boolean.
- * @return Zero or negative errno, preserving the old value on error. Task
+ * @return Zero or negative errno, arrays retain a successfully parsed prefix. Task
  * context under execution ownership; no registry lock. Never frees a module's
  * initial literal. String consumers must serialize with runtime writes.
  */
-int parameter_value_set(struct parameter_values *values,const struct module_parameter *parameter,const char *value);
+int parameter_value_set(struct parameter_values *values,const struct kernel_param *parameter,const char *value);
 /** @brief Format a parameter as a newline-terminated sysfs byte stream.
  * @param parameter Validated descriptor with retained backing storage.
  * @param offset Byte position, including EOF and beyond.
@@ -35,9 +33,9 @@ int parameter_value_set(struct parameter_values *values,const struct module_para
  * @param capacity Maximum output bytes.
  * @param written Required result, cleared on entry.
  * @return Zero or negative errno. Execution ownership serializes string
- * replacement; does not allocate, acquire locks or transfer references.
+ * replacement. Non-scalar getters use a temporary page in task context.
  */
-int parameter_value_read(const struct module_parameter *parameter,uint64_t offset,void *buffer,uint32_t capacity,uint32_t *written);
+int parameter_value_read(const struct kernel_param *parameter,uint64_t offset,void *buffer,uint32_t capacity,uint32_t *written);
 /** @brief Free framework-owned strings after module exit and reference drain.
  * @param values Exclusively owned table, nullable; list becomes empty.
  * Task context without registry locks. Initial module literals are not freed.
@@ -55,7 +53,7 @@ int parameter_arguments(struct parameter_values *values,const char *arguments,bo
  * @param name Terminated module name.
  * @return Borrowed first descriptor or NULL; never allocates or pins code.
  */
-const struct module_parameter *parameter_builtin_first(const char *name);
+const struct kernel_param *parameter_builtin_first(const char *name);
 /** @brief Retrieve the permanent builtin parameter table and owned strings.
  * @return Permanent execution-owned table; no ownership transfer or locks.
  */

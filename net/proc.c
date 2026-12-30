@@ -25,7 +25,7 @@ static uint32_t proc_ipv6_scope(uint32_t scope)
 /** @brief Render a snapshot of the currently assigned IPv6 addresses.
  * @param ns Borrowed network, NULL for the initial network.
  * @param s Output stream. @return Zero or a memory allocation error. */
-static int proc_ipv6_addresses(struct net_namespace *ns, struct text_stream *s)
+static int proc_ipv6_addresses(struct net *ns, struct text_stream *s)
 {
     uint32_t count=net_ipv6_addresses(ns, NULL,0);
     if (!count) return 0;
@@ -49,7 +49,7 @@ static int proc_ipv6_addresses(struct net_namespace *ns, struct text_stream *s)
 /** @brief Render the current IPv6 routes in Linux's hexadecimal proc format.
  * @param ns Borrowed network, NULL for the initial network.
  * @param s Output stream. @return Zero or a memory allocation error. */
-static int proc_ipv6_routes(struct net_namespace *ns, struct text_stream *s)
+static int proc_ipv6_routes(struct net *ns, struct text_stream *s)
 {
     uint32_t count=net_ipv6_routes(ns, NULL,0);
     if (!count) return 0;
@@ -83,7 +83,7 @@ static void proc_ip(struct text_stream *s, uint32_t ip)
  * @param ns Borrowed network namespace, NULL for the initial namespace.
  * @return Zero or ENOENT. Execution-owned; no code/reference escapes.
  */
-int net_proc_emit_ns(struct text_stream *s, const char *leaf, struct net_namespace *ns)
+int net_proc_emit_ns(struct text_stream *s, const char *leaf, struct net *ns)
 {
     if (!__builtin_strcmp(leaf, "if_inet6"))
         return proc_ipv6_addresses(ns, s);
@@ -197,6 +197,6 @@ int net_proc_emit_ns(struct text_stream *s, const char *leaf, struct net_namespa
  */
 int net_proc_emit(struct text_stream *s, const char *leaf)
 {
-    struct task *task = sched_current_task();
-    return net_proc_emit_ns(s, leaf, task ? task->net_ns : NULL);
+    struct task_struct *task = sched_current_task();
+    return net_proc_emit_ns(s, leaf, task && task->nsproxy ? task->nsproxy->net_ns : NULL);
 }

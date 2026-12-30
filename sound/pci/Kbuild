@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
+obj-$(CONFIG_SND_INTEL8X0) += snd-intel8x0.o
+snd-intel8x0-y := intel8x0.o
+obj-$(CONFIG_SND_ENS1371) += snd-ens1371.o
+snd-ens1371-y := ens1370.o
+obj-y += hda/
+
+include $(srctree)/scripts/Makefile.module

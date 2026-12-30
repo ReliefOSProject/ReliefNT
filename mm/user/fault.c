@@ -7,7 +7,7 @@
 #include <linux/errno.h>
 
 extern void memory_event_add(enum memory_event, uint64_t) __attribute__((weak));
-extern bool sched_fault_event_major(struct task *) __attribute__((weak));
+extern bool sched_fault_event_major(struct task_struct *) __attribute__((weak));
 
 /** @brief Read a lazy file mapping through its retained executable/OFD source.
  * @param vma Stable file VMA whose source owns the provider callback lifetime.
@@ -29,13 +29,13 @@ static int file_vma_read(const struct task_vma *vma,uint64_t offset,void *buffer
     int result;
     if(vma->exec_source)result=vfs_exec_source_read(vma->exec_source,offset,buffer,capacity,read);
     else {
-        const struct task_file *file=task_file_description(vma->mapping_file);
+        const struct task_file *file=vma->mapping_file;
 #ifdef CONFIG_FUSE_FS
         if(file && (file->node.flags&STORAGE_NODE_FLAG_FUSE) && file->provider_file)
             result=vfs_file_read(file->provider_file,offset,buffer,capacity,read);
         else
 #endif
-        if(file && vfs_path_node(&file->path_ref))result=vfs_path_read(&file->path_ref,offset,buffer,capacity,read);
+        if(file && vfs_path_node(&file->filp.f_path))result=vfs_path_read(&file->filp.f_path,offset,buffer,capacity,read);
         else {*read=0;result=-RELIEFOS_EBADF;}
     }
     storage_kernel_context_leave(&saved);
@@ -45,19 +45,19 @@ static int file_vma_read(const struct task_vma *vma,uint64_t offset,void *buffer
 /** @brief Get the live file size from a mmap's retained file description. */
 static int mmap_source_size(const struct task_vma *vma, uint64_t *size)
 {
-    const struct task_file *file = task_file_description(vma->mapping_file);
-    if (!file || !vfs_path_node(&file->path_ref)) {
+    const struct task_file *file = vma->mapping_file;
+    if (!file || !vfs_path_node(&file->filp.f_path)) {
         *size = vma->file_node.size;
         return 0;
     }
     struct storage_io_context saved;
-    struct linux_stat_abi status;
+    struct kstat status;
     storage_kernel_context_enter(&saved);
-    int rc = vfs_path_stat(&file->path_ref, &status);
+    int rc = vfs_path_stat(&file->filp.f_path, &status);
     storage_kernel_context_leave(&saved);
     if (rc) return rc;
-    if (status.st_size < 0) return -RELIEFOS_EIO;
-    *size = status.st_size;
+    if (status.size < 0) return -RELIEFOS_EIO;
+    *size = status.size;
     return 0;
 }
 
@@ -71,12 +71,12 @@ static void zero_phys_page(uint64_t phys);
  * @param task Execution-owned user task. @param vma Covering anonymous mapping.
  * @param page Aligned user address. @return Zero or a negative errno.
  */
-static int task_map_anonymous_page(struct task *task, struct task_vma *vma,
+static int task_map_anonymous_page(struct task_struct *task, struct task_vma *vma,
                                    uint64_t page);
 
 static int load_file_cache_page(uint64_t phys, void *opaque);
 
-static int task_map_file_vma_page(struct task *task, const struct task_vma *vma,
+static int task_map_file_vma_page(struct task_struct *task, const struct task_vma *vma,
                                   uint64_t page);
 /** @brief Populate a file page and optionally observe completed provider I/O.
  * @param task Execution-owned user task. @param vma File VMA under loader lock.
@@ -85,7 +85,7 @@ static int task_map_file_vma_page(struct task *task, const struct task_vma *vma,
  * after releasing the fault lock; false preserves ordinary cache reclaim.
  * @return Zero or negative errno; no ownership escapes on failure.
  */
-static int task_map_file_vma_page_observed(struct task *task, const struct task_vma *vma,
+static int task_map_file_vma_page_observed(struct task_struct *task, const struct task_vma *vma,
                                            uint64_t page, bool *did_read, bool retry_fault);
 
 /**
@@ -94,14 +94,14 @@ static int task_map_file_vma_page_observed(struct task *task, const struct task_
  * @param page Aligned candidate address. @param error User page-fault flags.
  * @return True when the page lies inside the implicit initial stack window.
  */
-static bool task_stack_fault_candidate(const struct task *task, uint64_t page,
+static bool task_stack_fault_candidate(const struct task_struct *task, uint64_t page,
                                        uint64_t error);
 
 /** @brief Check shared initial-stack limits before growth.
  * @param task Borrowed execution-owned task. @param page Aligned candidate page.
  * @return True for an existing stack page or admitted new low bound.
  */
-static bool task_stack_growth_allowed(const struct task *task, uint64_t page);
+static bool task_stack_growth_allowed(const struct task_struct *task, uint64_t page);
 
 
 /**
@@ -125,7 +125,7 @@ static void zero_phys_page(uint64_t phys)
  * @param page_flags VMA-validated PTE flags, including NX unless EXEC was requested.
  * @return Zero on success or negative ENOMEM after releasing a partial mapping.
  */
-int task_map_anonymous_pages(struct task *task, uint64_t start, uint64_t end,
+int task_map_anonymous_pages(struct task_struct *task, uint64_t start, uint64_t end,
                                     uint64_t page_flags)
 {
     for (uint64_t page = start; page < end; page += PAGE_SIZE) {
@@ -156,7 +156,7 @@ int task_map_anonymous_pages(struct task *task, uint64_t start, uint64_t end,
  * @param task Execution-owned user task. @param vma Covering anonymous mapping.
  * @param page Aligned user address. @return Zero or a negative errno.
  */
-static int task_map_anonymous_page(struct task *task, struct task_vma *vma,
+static int task_map_anonymous_page(struct task_struct *task, struct task_vma *vma,
                                    uint64_t page)
 {
     uint64_t phys;
@@ -223,7 +223,7 @@ static int load_file_cache_page(uint64_t phys, void *opaque)
  * within the prepared leaf table. Map only non-writable VMAs, with their own
  * execute permission. Never issue I/O or replace a PTE or swap slot.
  */
-static void map_cached_file_neighbors(struct task *task, const struct task_vma *vma,
+static void map_cached_file_neighbors(struct task_struct *task, const struct task_vma *vma,
                                       uint64_t page)
 {
     if (!(vma->prot & (LINUX_PROT_READ | LINUX_PROT_EXEC)) || (vma->prot & LINUX_PROT_WRITE) ||
@@ -240,7 +240,7 @@ static void map_cached_file_neighbors(struct task *task, const struct task_vma *
     if (limit <= vma->file_offset) return;
     uint64_t bytes = (limit - vma->file_offset) & ~(PAGE_SIZE - 1ULL);
     if (end - vma->start > bytes) end = vma->start + bytes;
-    struct address_space *as = sched_task_as(task);
+    struct mm_struct *as = sched_task_as(task);
     for (unsigned direction = 0; direction < 2; ++direction) {
         uint64_t va = page;
         while (direction ? va + PAGE_SIZE < end : va > first) {
@@ -269,7 +269,7 @@ static void map_cached_file_neighbors(struct task *task, const struct task_vma *
  * @return Zero after mapping, -ENOMEM for an allocation failure, otherwise
  * a negative ReliefOS errno. Failure retains no newly acquired frame ownership.
  */
-static int task_map_file_vma_page_observed(struct task *task, const struct task_vma *vma,
+static int task_map_file_vma_page_observed(struct task_struct *task, const struct task_vma *vma,
                                            uint64_t page, bool *did_read, bool retry_fault)
 {
     if (did_read) *did_read = false;
@@ -384,7 +384,7 @@ static int task_map_file_vma_page_observed(struct task *task, const struct task_
  * @param task Execution-owned task. @param vma File VMA. @param page Address.
  * @return Zero or negative errno; lock-prefault callers retain prior semantics.
  */
-static int task_map_file_vma_page(struct task *task, const struct task_vma *vma,
+static int task_map_file_vma_page(struct task_struct *task, const struct task_vma *vma,
                                   uint64_t page)
 { return task_map_file_vma_page_observed(task,vma,page,NULL,false); }
 
@@ -395,7 +395,7 @@ static int task_map_file_vma_page(struct task *task, const struct task_vma *vma,
  *         mappings, or an allocator/provider errno. Shared writable file
  *         mappings use the normal cache-grant marking before publication.
  */
-int task_populate_lock_vma_page(struct task *task, struct task_vma *vma, uint64_t page)
+int task_populate_lock_vma_page(struct task_struct *task, struct task_vma *vma, uint64_t page)
 {
     if (!task || !vma || !vma->used || page < vma->start ||
         page >= vma->end || vma->end - page < PAGE_SIZE || vma->prot == LINUX_PROT_NONE)
@@ -432,7 +432,7 @@ int task_populate_lock_vma_page(struct task *task, struct task_vma *vma, uint64_
  * @return Zero or negative errno. Only the implicit initial stack is accepted;
  * a resident private COW page is made exclusive.
  */
-int task_populate_lock_stack_page(struct task *task, uint64_t page)
+int task_populate_lock_stack_page(struct task_struct *task, uint64_t page)
 {
     if (!task) return -RELIEFOS_EFAULT;
     const struct task_address_space_state *mm = sched_task_mm(task);
@@ -455,7 +455,7 @@ int task_populate_lock_stack_page(struct task *task, uint64_t page)
  * This convenience entry searches the VMA store; bounded walkers use the
  * prelocated-VMA and checked implicit-stack entries instead.
  */
-int task_populate_lock_page(struct task *task, uint64_t page)
+int task_populate_lock_page(struct task_struct *task, uint64_t page)
 {
     struct task_vma *vma = task_vma_containing(task, page, page + PAGE_SIZE);
     if (vma) return task_populate_lock_vma_page(task, vma, page);
@@ -468,7 +468,7 @@ int task_populate_lock_page(struct task *task, uint64_t page)
  * @param page Aligned candidate address. @param error User page-fault flags.
  * @return True when the page lies inside the implicit initial stack window.
  */
-static bool task_stack_fault_candidate(const struct task *task, uint64_t page,
+static bool task_stack_fault_candidate(const struct task_struct *task, uint64_t page,
                                        uint64_t error)
 {
     /* A missing user stack PTE can appear as a present protection fault when
@@ -490,7 +490,7 @@ static bool task_stack_fault_candidate(const struct task *task, uint64_t page,
  * @param task Borrowed execution-owned task. @param page Aligned candidate page.
  * @return True for an existing stack page or admitted new low bound.
  */
-static bool task_stack_growth_allowed(const struct task *task, uint64_t page)
+static bool task_stack_growth_allowed(const struct task_struct *task, uint64_t page)
 {
     if (!task) return false;
     const struct task_address_space_state *mm = sched_task_mm(task);
@@ -521,7 +521,7 @@ static bool task_stack_growth_allowed(const struct task *task, uint64_t page)
  * the exclusive upper extent. @return True only for permitted stack growth.
  * The metadata query allocates no page and issues no I/O.
  */
-bool mm_user_stack_readable_extent(struct task *task,uint64_t page,uint64_t *end)
+bool mm_user_stack_readable_extent(struct task_struct *task,uint64_t page,uint64_t *end)
 {
     if (!end || !task_stack_fault_candidate(task,page,4) ||
         !task_stack_growth_allowed(task,page)) return false;
@@ -535,7 +535,7 @@ bool mm_user_stack_readable_extent(struct task *task,uint64_t page,uint64_t *end
  * @param low Lowest required page, aligned to 4 KiB.
  * @return Zero, -E2BIG for RLIMIT_STACK/window exhaustion, or -ENOMEM.
  */
-int syscall_mm_prepare_exec_stack(struct task *task, uint64_t low)
+int syscall_mm_prepare_exec_stack(struct task_struct *task, uint64_t low)
 {
     if (!task || (low & (PAGE_SIZE - 1)) || low >= task->stack_top ||
         low < task->stack_top - (uint64_t)RELIEFNT_USER_STACK_MAX_PAGES * PAGE_SIZE)
@@ -558,7 +558,7 @@ int syscall_mm_prepare_exec_stack(struct task *task, uint64_t low)
 
 
 /** @brief Distinguish a missing mapping from denied access to an existing VMA. */
-int syscall_page_fault_signal_code(struct task *task, uint64_t address)
+int syscall_page_fault_signal_code(struct task_struct *task, uint64_t address)
 {
     if (task->page_fault_signal == LINUX_SIGBUS) return LINUX_BUS_ADRERR;
     struct task_address_space_state *mm = sched_task_mm(task);
@@ -590,7 +590,7 @@ static bool private_anon_vma_allows(const struct task_vma *vma, uint64_t error)
  * The execution gate pins the unshared MM; no allocation, provider I/O,
  * usercopy, scheduling or ownership transfer occurs.
  */
-bool syscall_private_anon_fault_eligible(struct task *task, uint64_t fault_addr, uint64_t error)
+bool syscall_private_anon_fault_eligible(struct task_struct *task, uint64_t fault_addr, uint64_t error)
 {
     if (!task || task->kind != TASK_KIND_USER || task->shared_mm || (error & 0x8ULL))
         return false;
@@ -606,7 +606,7 @@ bool syscall_private_anon_fault_eligible(struct task *task, uint64_t fault_addr,
  * @param task Borrowed task. @param fault_addr Address. @param error x86 flags.
  * @return One only for a resolved page; no I/O or scheduling occurs.
  */
-int syscall_handle_private_anon_fault(struct task *task, uint64_t fault_addr, uint64_t error)
+int syscall_handle_private_anon_fault(struct task_struct *task, uint64_t fault_addr, uint64_t error)
 {
     if (!syscall_private_anon_fault_eligible(task, fault_addr, error)) return 0;
     uint64_t page = align_down_page(fault_addr);
@@ -621,7 +621,7 @@ int syscall_handle_private_anon_fault(struct task *task, uint64_t fault_addr, ui
  * @return One if the existing COW copy succeeds; zero otherwise. Uses the
  * normal physical/cache reference operations without usercopy or callbacks.
  */
-static int task_private_cow_fault(struct task *task, const struct task_vma *vma,
+static int task_private_cow_fault(struct task_struct *task, const struct task_vma *vma,
                                   uint64_t page)
 {
     uint64_t flags = address_space_user_page_flags(sched_task_as(task), page);
@@ -653,7 +653,7 @@ static int task_private_cow_fault(struct task *task, const struct task_vma *vma,
  * The cache lookup retains its frame under the cache lock; failed mapping
  * releases it. No provider/source operation or usercopy runs under the gate.
  */
-static int task_private_exec_cache_fault(struct task *task, const struct task_vma *vma,
+static int task_private_exec_cache_fault(struct task_struct *task, const struct task_vma *vma,
                                         uint64_t page, uint64_t error)
 {
     const uint32_t required = TASK_VMA_FLAG_FILE | TASK_VMA_FLAG_LAZY |
@@ -697,7 +697,7 @@ static int task_private_exec_cache_fault(struct task *task, const struct task_vm
  * usercopy or scheduling; allocator and page-cache locks nest below the gate.
  */
 enum syscall_private_fault_result syscall_handle_private_page_fault(
-    struct task *task, uint64_t fault_addr, uint64_t error, bool exclusive)
+    struct task_struct *task, uint64_t fault_addr, uint64_t error, bool exclusive)
 {
     if (!task || task->kind != TASK_KIND_USER || (task->shared_mm && !exclusive) ||
         !(error & 0x4ULL) || (error & 0x8ULL) || (error & ~0x1fULL))
@@ -706,7 +706,7 @@ enum syscall_private_fault_result syscall_handle_private_page_fault(
     if (page < RELIEFNT_USER_BASE || page >= RELIEFNT_USER_TOP)
         return SYSCALL_PRIVATE_FAULT_UNHANDLED;
     struct task_vma *vma = task_vma_containing(task, page, page + PAGE_SIZE);
-    struct address_space *as = sched_task_as(task);
+    struct mm_struct *as = sched_task_as(task);
     enum paging_user_entry_kind kind = paging_user_entry_kind(as, page);
     if (kind != PAGING_USER_ENTRY_EMPTY) {
         if (kind == PAGING_USER_ENTRY_RESIDENT && (error & 0x3ULL) == 0x3ULL &&
@@ -742,7 +742,7 @@ enum syscall_private_fault_result syscall_handle_private_page_fault(
  * return. The caller holds execution ownership and owns any resulting page
  * mapping; hardware-fault callers also hold the fault lock.
  */
-static int task_page_fault_detailed(struct task *task, uint64_t fault_addr, uint64_t error,
+static int task_page_fault_detailed(struct task_struct *task, uint64_t fault_addr, uint64_t error,
                                     bool defer_oom_diagnostic, bool record_major)
 {
     if (!task || task->kind != TASK_KIND_USER) {
@@ -764,7 +764,7 @@ static int task_page_fault_detailed(struct task *task, uint64_t fault_addr, uint
             if (vma->file_node.flags&STORAGE_NODE_FLAG_FUSE) {
                 uint64_t pte=address_space_user_page_flags(sched_task_as(task),page);
                 if (pte&RELIEFNT_PAGE_WRITE_NOTIFY) {
-                    const struct task_file *file=task_file_description(vma->mapping_file);
+                    const struct task_file *file=vma->mapping_file;
                     int rc=fuse_mmap_dirty(file);
                     if (rc) {
                         task->page_fault_signal=LINUX_SIGBUS;
@@ -808,26 +808,25 @@ static int task_page_fault_detailed(struct task *task, uint64_t fault_addr, uint
     {
         struct task_vma *vma = task_vma_containing(task, page, page + PAGE_SIZE);
         struct device_mapping *mapping = vma ? vma->device_mapping : NULL;
-        if (mapping && device_mapping_info(mapping)->access) {
+        const struct device_mapping_info *info = mapping ? device_mapping_info(mapping) : NULL;
+        if (info && info->faultable) {
             if (vma->prot == LINUX_PROT_NONE || (error & 16) ||
                 ((error & 2) && !(vma->prot & LINUX_PROT_WRITE)))
                 return 0;
             uint64_t offset = vma->device_map_offset + page - vma->start;
-            /* A later mprotect must not grant an untracked writable alias. */
-            bool writable = vma->max_prot & LINUX_PROT_WRITE;
-            int ret = device_mapping_prepare_cpu(mapping, offset, writable);
+            int ret = device_vma_fault(vma, fault_addr, !!(error & 2));
             if (ret) {
+                if (ret == -RELIEFOS_ENOMEM) return ret;
                 task->page_fault_signal = LINUX_SIGBUS;
                 return 0;
             }
             uint64_t page_flags = RELIEFNT_PAGE_DEVICE | RELIEFNT_PAGE_SHARED | RELIEFNT_PAGE_NOEXEC;
             if (vma->prot & LINUX_PROT_WRITE)
                 page_flags |= RELIEFNT_PAGE_WRITABLE;
-            /* Prefault a short run from the same backing after one prepare. */
-            uint64_t end = page + 16 * PAGE_SIZE;
+            uint64_t end = page + PAGE_SIZE;
             if (end > vma->end)
                 end = vma->end;
-            struct address_space *as = sched_task_as(task);
+            struct mm_struct *as = sched_task_as(task);
             for (uint64_t va = page; va < end; va += PAGE_SIZE, offset += PAGE_SIZE) {
                 if (address_space_user_page_phys(as, va))
                     break;
@@ -949,7 +948,7 @@ static int task_page_fault_detailed(struct task *task, uint64_t fault_addr, uint
  * @param task Borrowed task. @param fault_addr Address. @param error x86 flags.
  * @return One only when resolved; all other results retain the old zero.
  */
-int syscall_handle_task_page_fault(struct task *task, uint64_t fault_addr, uint64_t error)
+int syscall_handle_task_page_fault(struct task_struct *task, uint64_t fault_addr, uint64_t error)
 { return task_page_fault_detailed(task, fault_addr, error, false, false) > 0; }
 
 /** @brief Resolve a user fault in the current task's address space. */

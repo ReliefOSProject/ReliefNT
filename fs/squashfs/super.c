@@ -181,7 +181,7 @@ failed:
     return rc;
 }
 
-static int sqfs_statfs(struct storage_volume *volume, struct linux_statfs_abi *value)
+static int sqfs_statfs(struct storage_volume *volume, struct kstatfs *value)
 {
     if (sqfs_image_changed(volume)) return -EIO;
     struct sqfs_super *fs = volume->squashfs;
@@ -190,7 +190,7 @@ static int sqfs_statfs(struct storage_volume *volume, struct linux_statfs_abi *v
     value->f_blocks = (fs->bytes_used - 1) / fs->block_size + 1;
     value->f_files = fs->inodes;
     value->f_namelen = VFS_NAME_MAX;
-    value->f_flags |= LINUX_ST_RDONLY;
+    value->f_flags |= ST_RDONLY;
     return 0;
 }
 

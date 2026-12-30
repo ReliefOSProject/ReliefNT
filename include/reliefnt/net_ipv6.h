@@ -4,7 +4,7 @@
 #include <linux/in6.h>
 #include <reliefnt/types.h>
 struct text_stream;
-struct net_namespace;
+struct net;
 struct net_ipv6_state;
 struct net_nexthop;
 struct sock_extended_err;
@@ -14,7 +14,7 @@ struct sockaddr_storage;
  * @param ns Borrowed, unpublished owning network under execution ownership.
  * @return Owned state, or NULL on allocation failure. Retains no namespace reference.
  */
-struct net_ipv6_state *net_ipv6_state_create(struct net_namespace *ns);
+struct net_ipv6_state *net_ipv6_state_create(struct net *ns);
 
 /** @brief Unlink and release all IPv6 state during final namespace destruction.
  * @param state Owned noninitial state, with no servicing poll reference remaining.
@@ -49,7 +49,7 @@ enum net_ipv6_control {
  * @param control Checked control selector. @param value Required copied output.
  * @return Zero or negative errno. Does not allocate or retain references.
  */
-int net_ipv6_control_get(struct net_namespace *ns, uint32_t ifindex,
+int net_ipv6_control_get(struct net *ns, uint32_t ifindex,
                          enum net_ipv6_control control, int *value);
 /** @brief Apply an authorized IPv6 host control and its protocol side effects.
  * @param ns Borrowed network, NULL for the initial network.
@@ -61,7 +61,7 @@ int net_ipv6_control_get(struct net_namespace *ns, uint32_t ifindex,
  * Allocation or capacity failure preserves visible controls and protocol state.
  * Authorization belongs to the caller and must use the target network owner.
  */
-int net_ipv6_control_set(struct net_namespace *ns, uint32_t ifindex,
+int net_ipv6_control_set(struct net *ns, uint32_t ifindex,
                          enum net_ipv6_control control, int value);
 
 /** @brief Test whether Linux bind uses an address's interface scope ID.
@@ -109,7 +109,7 @@ void net_ipv6_detached(void);
 /** @brief Retire state owned by the specified NIC, including after registry removal.
  * @param ns Borrowed network, NULL for the permanent initial network.
  * @param ifindex Stable interface index. */
-void net_ipv6_detached_on(struct net_namespace *ns, uint32_t ifindex);
+void net_ipv6_detached_on(struct net *ns, uint32_t ifindex);
 /** @brief Apply Ethernet state to the first live NIC or the legacy default.
  * @param up New administrative state. */
 void net_ipv6_link_changed(bool up);
@@ -119,7 +119,7 @@ void net_ipv6_link_changed(bool up);
  * @return Zero, -ENOMEM for link allocation, -ENOBUFS for full loopback tables,
  * or -ENODEV for an invalid interface. Loopback capacity failure preserves both tables.
  * Before initialization, state is applied later by the initialization scan. */
-int net_ipv6_link_changed_on(struct net_namespace *ns, uint32_t ifindex,bool up);
+int net_ipv6_link_changed_on(struct net *ns, uint32_t ifindex,bool up);
 /** @brief Advance protocol timers and deferred loopback work in every live network.
  * @return True if at least one queued loopback packet was processed.
  * Pins the servicing network across transport callbacks under execution ownership.
@@ -135,13 +135,13 @@ void net_ipv6_input(const uint8_t *frame,uint32_t length);
  * @param ns Borrowed network, NULL for the permanent initial network.
  * @param ifindex Stable receiving interface index. @param frame Borrowed Ethernet frame.
  * @param length Available bytes. */
-void net_ipv6_input_on(struct net_namespace *ns, uint32_t ifindex,const uint8_t *frame,uint32_t length);
+void net_ipv6_input_on(struct net *ns, uint32_t ifindex,const uint8_t *frame,uint32_t length);
 /** @brief Select a route and usable source without borrowing mutable state.
  * @param ns Borrowed network, NULL for the permanent initial network.
  * @param destination Required destination. @param scope Explicit interface or zero.
  * @param bound Optional local source, zero-address means automatic. @param out_path Output.
  * @return Zero or negative Linux errno, including ENETUNREACH/EADDRNOTAVAIL. */
-int net_ipv6_route(struct net_namespace *ns, const struct in6_addr *destination,uint32_t scope,
+int net_ipv6_route(struct net *ns, const struct in6_addr *destination,uint32_t scope,
                    const struct in6_addr *bound,struct net_ipv6_path *out_path);
 /** @brief Send or retain a checked transport message for resolved IPv6 output.
  * @param ns Borrowed network, NULL for the permanent initial network.
@@ -151,7 +151,7 @@ int net_ipv6_route(struct net_namespace *ns, const struct in6_addr *destination,
  * @param dont_fragment Reject oversize payload instead of source fragmentation.
  * @param multicast_loop Also deliver locally to joined multicast groups when true.
  * @return Accepted payload bytes or negative Linux errno. Loopback is deferred to poll. */
-int net_ipv6_output(struct net_namespace *ns, const struct net_ipv6_path *path,uint8_t protocol,
+int net_ipv6_output(struct net *ns, const struct net_ipv6_path *path,uint8_t protocol,
                     const void *data,uint32_t length,int hops,uint32_t flowinfo,
                     bool dont_fragment,bool multicast_loop);
 /** @brief Compute an IPv6 upper-layer pseudo-header checksum.
@@ -163,43 +163,43 @@ uint16_t net_ipv6_checksum(const struct in6_addr *source,const struct in6_addr *
 /** @brief Copy address entries and return the total live count.
  * @param ns Borrowed network, NULL for the permanent initial network.
  * @param out Optional output. @param capacity Entry capacity. @return Total count. */
-uint32_t net_ipv6_addresses(struct net_namespace *ns, struct net_ipv6_address *out,uint32_t capacity);
+uint32_t net_ipv6_addresses(struct net *ns, struct net_ipv6_address *out,uint32_t capacity);
 /** @brief Copy routes and return their total live count.
  * @param ns Borrowed network, NULL for the permanent initial network.
  * @param out Optional output. @param capacity Entry capacity. @return Total count. */
-uint32_t net_ipv6_routes(struct net_namespace *ns, struct net_ipv6_route *out,uint32_t capacity);
+uint32_t net_ipv6_routes(struct net *ns, struct net_ipv6_route *out,uint32_t capacity);
 /** @brief Copy neighbor entries and return their total live count.
  * @param ns Borrowed network, NULL for the permanent initial network.
  * @param out Optional output. @param capacity Entry capacity. @return Total count. */
-uint32_t net_ipv6_neighbors(struct net_namespace *ns, struct net_ipv6_neighbor *out,uint32_t capacity);
+uint32_t net_ipv6_neighbors(struct net *ns, struct net_ipv6_neighbor *out,uint32_t capacity);
 /** @brief Add/update or remove an address with DAD and lifetime handling.
  * @param ns Borrowed network, NULL for the permanent initial network.
  * @param address Checked native configuration. @param remove Remove when true.
  * @return Zero or negative Linux errno; authorization belongs to caller. */
-int net_ipv6_address_update(struct net_namespace *ns, const struct net_ipv6_address *address,bool remove);
+int net_ipv6_address_update(struct net *ns, const struct net_ipv6_address *address,bool remove);
 /** @brief Add/update or remove a metric-qualified route in stable insertion order.
  * @param ns Borrowed network, NULL for the permanent initial network.
  * @param route Checked native route, including its identity's metric.
  * @param remove Remove when true.
  * @return Zero or negative Linux errno; authorization belongs to caller. */
-int net_ipv6_route_update(struct net_namespace *ns, const struct net_ipv6_route *route,bool remove);
+int net_ipv6_route_update(struct net *ns, const struct net_ipv6_route *route,bool remove);
 /** @brief Replace resolved nexthop data or retire dependent IPv6 routes.
  * @param ns Borrowed network. @param id Existing nexthop ID.
  * @param nexthop Copied replacement, or NULL to remove dependent routes.
  * Requires execution ownership. Cannot fail or allocate. The caller publishes
  * notifications after completing both protocol tables.
  */
-void net_ipv6_nexthop_changed(struct net_namespace *ns, uint32_t id,
+void net_ipv6_nexthop_changed(struct net *ns, uint32_t id,
                               const struct net_nexthop *nexthop);
 /** @brief Retain/release multicast membership and update MLD host state.
  * @param ns Borrowed network, NULL for the permanent initial network.
  * @param address Multicast group. @param ifindex Selected interface. @param delta +1/-1.
  * @return Zero or negative Linux errno. */
-int net_ipv6_multicast_change(struct net_namespace *ns, const struct in6_addr *address,uint32_t ifindex,int delta);
+int net_ipv6_multicast_change(struct net *ns, const struct in6_addr *address,uint32_t ifindex,int delta);
 /** @brief Apply IPv6 address/route socket ioctls using checked user memory.
  * @param ns Borrowed network, NULL for the permanent initial network.
  * @param request Linux ioctl. @param address User argument. @return Zero/negative errno. */
-int net_ipv6_interface_ioctl(struct net_namespace *ns, uint32_t request,uint64_t address);
+int net_ipv6_interface_ioctl(struct net *ns, uint32_t request,uint64_t address);
 
 /* Transport callbacks consume only validated, reassembled packets under execution ownership. */
 /** @brief Deliver one checksummed UDP payload to matching sockets.
@@ -208,21 +208,21 @@ int net_ipv6_interface_ioctl(struct net_namespace *ns, uint32_t request,uint64_t
  * @param destination_port Local host-order port. @param data Borrowed payload.
  * @param length Payload bytes. @param ifindex Interface. @param hops Received hop limit.
  * @return True when delivered; false permits ICMPv6 port-unreachable. */
-bool net_udp6_input(struct net_namespace *ns, const struct in6_addr *source,const struct in6_addr *destination,
+bool net_udp6_input(struct net *ns, const struct in6_addr *source,const struct in6_addr *destination,
                      uint16_t source_port,uint16_t destination_port,const void *data,
                      uint32_t length,uint32_t ifindex,uint8_t hops);
 /** @brief Deliver a checked TCP segment to the shared TCP engine.
  * @param ns Borrowed network, NULL for the permanent initial network.
  * @param source Peer. @param destination Local. @param data TCP bytes.
  * @param length TCP length. @param ifindex Receiving interface. */
-void net_tcp6_input(struct net_namespace *ns, const struct in6_addr *source,const struct in6_addr *destination,
+void net_tcp6_input(struct net *ns, const struct in6_addr *source,const struct in6_addr *destination,
                      const void *data,uint32_t length,uint32_t ifindex);
 /** @brief Deliver an IPv6 upper-layer message to matching raw sockets.
  * @param ns Borrowed network, NULL for the permanent initial network.
  * @param source Peer. @param destination Local. @param protocol Next header.
  * @param data Borrowed bytes. @param length Length. @param ifindex Interface.
  * @param hops Received hop limit. */
-void net_raw6_input(struct net_namespace *ns, const struct in6_addr *source,const struct in6_addr *destination,
+void net_raw6_input(struct net *ns, const struct in6_addr *source,const struct in6_addr *destination,
                      uint8_t protocol,const void *data,uint32_t length,
                      uint32_t ifindex,uint8_t hops);
 /** @brief Associate a validated ICMPv6 error quote with transport state.
@@ -236,7 +236,7 @@ void net_ipv6_socket_error(const uint8_t *packet,uint32_t length,int error,uint3
  * This compatibility entry constructs SO_EE_ORIGIN_LOCAL metadata without an
  * offender. Wire ICMPv6 uses net_ipv6_socket_extended_error_on() to retain its
  * origin, type, code and sender. Caller holds network execution ownership. */
-void net_ipv6_socket_error_on(struct net_namespace *ns, uint32_t ifindex,const uint8_t *packet,uint32_t length,int error,uint32_t mtu);
+void net_ipv6_socket_error_on(struct net *ns, uint32_t ifindex,const uint8_t *packet,uint32_t length,int error,uint32_t mtu);
 /** @brief Deliver a validated ICMPv6 error with its original wire metadata.
  * @param ns Borrowed ingress network, NULL for the initial network.
  * @param ifindex Ingress link, zero disables link filtering.
@@ -247,7 +247,7 @@ void net_ipv6_socket_error_on(struct net_namespace *ns, uint32_t ifindex,const u
  * quotes must match the echo identifier. TCP receives pending-error notification.
  * Queue allocation failure preserves pending errno. No borrowed storage escapes.
  */
-void net_ipv6_socket_extended_error_on(struct net_namespace *ns, uint32_t ifindex,
+void net_ipv6_socket_extended_error_on(struct net *ns, uint32_t ifindex,
     const uint8_t *packet, uint32_t length, const struct sock_extended_err *error,
     const struct sockaddr_storage *offender);
 /** @brief Render the initial network's tcp6/udp6/raw6 state without driving I/O.
@@ -257,10 +257,10 @@ void net_ipv6_transport_proc_emit(struct text_stream *stream,const char *leaf);
  * @param ns Borrowed network, NULL for the permanent initial network.
  * @param stream Caller-owned output slice. @param leaf Standard proc basename.
  */
-void net_ipv6_transport_proc_emit_on(struct net_namespace *ns, struct text_stream *stream, const char *leaf);
+void net_ipv6_transport_proc_emit_on(struct net *ns, struct text_stream *stream, const char *leaf);
 /** @brief Notify the selected network's route subscribers of protocol state changes.
  * Runs under execution ownership and retains the previous baseline on OOM.
  * @param ns Borrowed network, NULL for the permanent initial network.
  */
-void netlink_ipv6_changed(struct net_namespace *ns);
+void netlink_ipv6_changed(struct net *ns);
 #endif

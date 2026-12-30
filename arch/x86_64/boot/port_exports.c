@@ -1,10 +1,12 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Types/CRCs for the I/O primitives implemented by adjacent boot.S. */
-#include <reliefnt/port.h>
+#include <linux/io.h>
 #include <reliefnt/export.h>
-EXPORT_SYMBOL(x86_64_inb);
-EXPORT_SYMBOL(x86_64_inw);
-EXPORT_SYMBOL(x86_64_outb);
-EXPORT_SYMBOL(x86_64_outw);
-EXPORT_SYMBOL(x86_64_insw);
-EXPORT_SYMBOL(x86_64_outsw);
+EXPORT_SYMBOL(inb);
+EXPORT_SYMBOL(inw);
+EXPORT_SYMBOL(inl);
+EXPORT_SYMBOL(outb);
+EXPORT_SYMBOL(outw);
+EXPORT_SYMBOL(outl);
+EXPORT_SYMBOL(insw);
+EXPORT_SYMBOL(outsw);

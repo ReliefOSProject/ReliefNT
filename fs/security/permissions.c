@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+#include <reliefnt/lock.h>
 #include "../../block/core/storage_internal.h"
 
 /** @brief Query/store authorized ownership and mode through the instance provider.
@@ -27,7 +28,7 @@ int storage_inode_permissions(const struct storage_node *node,struct reliefos_pe
  * execution, restores selection; provider/instance must be pinned by caller.
  * No graph/module lock spans metadata I/O or provider code.
  */
-int storage_inode_stat(const struct storage_node *node,struct linux_stat_abi *value)
+int storage_inode_stat(const struct storage_node *node,struct kstat *value)
 {
     if(!node || !value)return -EINVAL;
     if(!(node->flags&(STORAGE_NODE_FLAG_EXT2|STORAGE_NODE_FLAG_TMPFS|STORAGE_NODE_FLAG_SQUASHFS)))return -EOPNOTSUPP;

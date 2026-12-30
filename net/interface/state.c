@@ -2,26 +2,24 @@
 #include <reliefnt/heap.h>
 #include <reliefnt/net_device.h>
 #include <reliefnt/net_interface.h>
-#include <reliefnt/net_namespace.h>
+#include <net/net_namespace.h>
+#include <net/addrconf.h>
 #include <reliefnt/net_nexthop.h>
 #include <reliefnt/net_ipv6.h>
-#include <reliefnt/net_wlan.h>
+#include <net/cfg80211.h>
+#ifdef CONFIG_CFG80211
+#include "../wireless/core.h"
+#endif
 #include <reliefnt/text_stream.h>
 #include <reliefnt/netlink.h>
 #include <reliefnt/random.h>
 #include <linux/errno.h>
 
 /* All state is serialized by the existing network execution owner. */
-static struct net_interface *interfaces;
 static struct net_veth_frame *veth_head;
 static struct net_veth_frame **veth_tail = &veth_head;
 static struct reliefos_net_config fallback_config;
 static bool fallback_up = true;
-static struct net_interface initial_loopback = {
-    .index = NET_IF_LOOPBACK, .up = true,
-    .config = {.local_ip = 0x7f000001u, .subnet_mask = 0xff000000u},
-};
-
 /** @brief Format the registration-time link name without retained state.
  * @param index Candidate link unit plus two. @param wireless Select a station name.
  * @param out Fixed name output.
@@ -34,9 +32,9 @@ static void interface_default_name(uint32_t index, bool wireless, char out[NET_I
     out[text.written] = 0;
 }
 
-static struct net_interface **interface_slot(struct net_namespace *ns, uint32_t index)
+static struct net_interface **interface_slot(struct net *ns, uint32_t index)
 {
-    struct net_interface **slot = ns ? &ns->interfaces : &interfaces;
+    struct net_interface **slot = &(ns ? ns : &init_net)->interfaces;
     while (*slot && (*slot)->index < index) slot = &(*slot)->next;
     return slot;
 }
@@ -51,22 +49,16 @@ int net_interface_register(uint32_t index)
     if (!iface) return -LINUX_ENOMEM;
     __builtin_memset(iface, 0, sizeof(*iface));
     iface->index = index;
-#ifdef CONFIG_WLAN
-    int rc = net_wlan_attach(iface);
-    if (rc) {
-        kernel_free(iface);
-        return rc;
-    }
-#endif
-    uint32_t candidate = index;
-    do {
-        interface_default_name(candidate, iface->wlan != NULL, iface->name);
-        ++candidate;
-        if (candidate < 2) candidate = 2;
-    } while (net_interface_index(NULL, iface->name));
-    iface->name_assign_type = 1;
-    netdev_get_info(index, &iface->device);
-    iface->up = iface->wlan == NULL;
+    struct net_device *dev = __dev_get_by_index(&init_net, index);
+    if (!dev) { kernel_free(iface); return -ENODEV; }
+    iface->wlan = dev->ieee80211_ptr;
+    iface->up = netif_running(dev);
+    __builtin_memcpy(iface->name, dev->name, sizeof(iface->name));
+    iface->name_assign_type = dev->name_assign_type;
+    iface->mtu = dev->mtu;
+    netdev_describe(dev, &iface->device);
+    int ret = addrconf_sysctl_register(&init_net, iface->name, index, &iface->ipv6_sysctl);
+    if (ret) { kernel_free(iface); return ret; }
     iface->next = *slot;
     *slot = iface;
     return 0;
@@ -75,45 +67,43 @@ int net_interface_register(uint32_t index)
 /** @copydoc net_interface_remove */
 void net_interface_remove(uint32_t index)
 {
-    struct net_interface **slot = &interfaces;
+    struct net_interface **slot = &init_net.interfaces;
     while (*slot && (*slot)->index != index) slot = &(*slot)->next;
     if (!*slot) return;
     struct net_interface *iface = *slot;
+    addrconf_sysctl_unregister(&iface->ipv6_sysctl);
     net_nexthops_remove_interface(NULL, index);
     net_ipv4_routes_remove_interface(NULL, index);
     *slot = iface->next;
-#ifdef CONFIG_WLAN
-    net_wlan_detach(iface);
-#endif
     kernel_free(iface);
 }
 
 /** @copydoc net_interface_get */
-struct net_interface *net_interface_get(struct net_namespace *ns, uint32_t index)
+struct net_interface *net_interface_get(struct net *ns, uint32_t index)
 {
-    if (index == NET_IF_LOOPBACK) return ns ? &ns->loopback : &initial_loopback;
-    for (struct net_interface *iface = ns ? ns->interfaces : interfaces; iface; iface = iface->next)
+    if (index == NET_IF_LOOPBACK) return &(ns ? ns : &init_net)->loopback;
+    for (struct net_interface *iface = (ns ? ns : &init_net)->interfaces; iface; iface = iface->next)
         if (iface->index == index) return iface;
     return NULL;
 }
 
 /** @copydoc net_interface_next */
-uint32_t net_interface_next(struct net_namespace *ns, uint32_t after)
+uint32_t net_interface_next(struct net *ns, uint32_t after)
 {
     if (after < NET_IF_LOOPBACK) return NET_IF_LOOPBACK;
-    for (struct net_interface *iface = ns ? ns->interfaces : interfaces; iface; iface = iface->next)
+    for (struct net_interface *iface = (ns ? ns : &init_net)->interfaces; iface; iface = iface->next)
         if (iface->index > after) return iface->index;
     return 0;
 }
 
 /** @copydoc net_interface_exists */
-bool net_interface_exists(struct net_namespace *ns, uint32_t index)
+bool net_interface_exists(struct net *ns, uint32_t index)
 {
     return index == NET_IF_LOOPBACK || net_interface_get(ns, index) != NULL;
 }
 
 /** @copydoc net_interface_name */
-bool net_interface_name(struct net_namespace *ns, uint32_t index, char out[NET_IF_NAME_LEN])
+bool net_interface_name(struct net *ns, uint32_t index, char out[NET_IF_NAME_LEN])
 {
     struct net_interface *iface = net_interface_get(ns, index);
     if (!out || !iface) return false;
@@ -129,7 +119,7 @@ bool net_interface_name(struct net_namespace *ns, uint32_t index, char out[NET_I
 }
 
 /** @copydoc net_interface_device_path */
-int net_interface_device_path(struct net_namespace *ns,uint32_t index,
+int net_interface_device_path(struct net *ns,uint32_t index,
                                char out[NET_IF_DEVICE_PATH_LEN])
 {
     out[0]=0;
@@ -137,7 +127,7 @@ int net_interface_device_path(struct net_namespace *ns,uint32_t index,
     char name[NET_IF_NAME_LEN];
     if(!iface || !net_interface_name(ns,index,name))return -ENODEV;
     struct text_stream text={.buffer=out,.capacity=NET_IF_DEVICE_PATH_LEN-1};
-    if(!net_interface_has_pci_parent(iface))text_string(&text,"/devices/virtual");
+    if(index==NET_IF_LOOPBACK || !iface->device.present)text_string(&text,"/devices/virtual");
     else {
         text_string(&text,"/devices/pci0000:00/0000:");
         text_hex(&text,iface->device.bus,2);text_string(&text,":");
@@ -152,7 +142,7 @@ int net_interface_device_path(struct net_namespace *ns,uint32_t index,
  * @param ns Borrowed scope. @param index Live interface. @param action Valid action.
  * @param uuid Optional UUID. @param old_path Optional pre-rename canonical path.
  */
-static void interface_uevent(struct net_namespace *ns, uint32_t index,
+static void interface_uevent(struct net *ns, uint32_t index,
                              const char *action, const char *uuid, const char *old_path)
 {
     char path[NET_IF_DEVICE_PATH_LEN],name[NET_IF_NAME_LEN],properties[256];
@@ -175,14 +165,14 @@ static void interface_uevent(struct net_namespace *ns, uint32_t index,
 }
 
 /** @copydoc net_interface_uevent */
-void net_interface_uevent(struct net_namespace *ns, uint32_t index,
+void net_interface_uevent(struct net *ns, uint32_t index,
                           const char *action, const char *uuid)
 {
     interface_uevent(ns, index, action, uuid, NULL);
 }
 
 /** @copydoc net_interface_index */
-uint32_t net_interface_index(struct net_namespace *ns, const char *name)
+uint32_t net_interface_index(struct net *ns, const char *name)
 {
     if (!name) return 0;
     for (uint32_t index = net_interface_next(ns, 0); index;
@@ -195,7 +185,7 @@ uint32_t net_interface_index(struct net_namespace *ns, const char *name)
 }
 
 /** @brief Select an exact or %d interface name before changing the registry. */
-static int interface_choose_name(struct net_namespace *ns, const char *name,
+static int interface_choose_name(struct net *ns, const char *name,
                                  uint32_t ignore, const char *reserved,
                                  char candidate[NET_IF_NAME_LEN])
 {
@@ -238,7 +228,7 @@ static int interface_choose_name(struct net_namespace *ns, const char *name,
 }
 
 /** @copydoc net_interface_rename */
-int net_interface_rename(struct net_namespace *ns, uint32_t index, const char *name)
+int net_interface_rename(struct net *ns, uint32_t index, const char *name)
 {
     struct net_interface *iface = net_interface_get(ns, index);
     if (!iface) return -LINUX_ENODEV;
@@ -247,72 +237,90 @@ int net_interface_rename(struct net_namespace *ns, uint32_t index, const char *n
     if (rc) return rc;
     net_interface_name(ns, index, current);
     if (!__builtin_strcmp(current, candidate)) return 0;
+    struct ctl_table_header *new_header = NULL;
+    rc = addrconf_sysctl_register(ns, candidate, index, &new_header);
+    if (rc) return rc;
+    addrconf_sysctl_unregister(&iface->ipv6_sysctl);
+    iface->ipv6_sysctl = new_header;
     char old_path[NET_IF_DEVICE_PATH_LEN];
     net_interface_device_path(ns, index, old_path);
     __builtin_memcpy(iface->name, candidate, sizeof(iface->name));
-    iface->name_assign_type = 4;
+    iface->name_assign_type = NET_NAME_RENAMED;
+    if (iface->device.present) {
+        struct net_device *dev = __dev_get_by_index(ns, index);
+        if (dev) {
+            __builtin_memcpy(dev->name, candidate, IFNAMSIZ);
+            dev->name_assign_type = NET_NAME_RENAMED;
+        }
+    }
     interface_uevent(ns, index, "move", NULL, old_path);
     netlink_network_changed(ns);
     return 0;
 }
 
 /** @copydoc net_interface_is_up */
-bool net_interface_is_up(struct net_namespace *ns, uint32_t index)
+bool net_interface_is_up(struct net *ns, uint32_t index)
 {
     struct net_interface *iface = net_interface_get(ns, index);
     return iface && iface->up;
 }
 
 /** @copydoc net_interface_set_up */
-int net_interface_set_up(struct net_namespace *ns, uint32_t index, bool up)
+int net_interface_set_up(struct net *ns, uint32_t index, bool up)
 {
     struct net_interface *iface = net_interface_get(ns, index);
     if (!iface) return -LINUX_ENODEV;
+    struct net_device *dev = NULL;
+    if (iface->device.present && iface->up != up) {
+        dev = dev_get_by_index(ns, index);
+        if (!dev) return -ENODEV;
+        int err = up ? dev_open(dev, NULL) : 0;
+        if (err) { dev_put(dev); return err; }
+    }
     int rc = net_ipv6_link_changed_on(ns, index,
-        up && (!iface->wlan || (iface->wlan->association && iface->wlan->authorized)));
-    if (rc) return rc;
+        up && (!iface->wlan || (iface->wlan->connected && !netif_dormant(iface->wlan->netdev))));
+    if (rc) {
+        if (dev && up) dev_close(dev);
+        dev_put(dev);
+        return rc;
+    }
     if (index == NET_IF_LOOPBACK && up && !iface->config.local_ip) {
         iface->config.local_ip = 0x7f000001u;
         iface->config.subnet_mask = 0xff000000u;
     }
-#ifdef CONFIG_WLAN
-    bool enabling = up && !iface->up;
-#endif
     iface->up = up;
-#ifdef CONFIG_WLAN
-    if (!up && iface->wlan) net_wlan_down(iface);
-    if (enabling && iface->wlan) netdev_wlan_enable(index);
-#endif
+    if (dev && !up) dev_close(dev);
+    dev_put(dev);
     if (iface->peer && iface->peer->net_ns != ns)
         netlink_network_changed(iface->peer->net_ns);
     return 0;
 }
 
 /** @copydoc net_interface_is_ready */
-bool net_interface_is_ready(struct net_namespace *ns, uint32_t index)
+bool net_interface_is_ready(struct net *ns, uint32_t index)
 {
     struct net_interface *iface = net_interface_get(ns, index);
-#ifdef CONFIG_WLAN
-    if (iface && iface->wlan && !iface->wlan->authorized) return false;
+#ifdef CONFIG_CFG80211
+    if (iface && iface->wlan && netif_dormant(iface->wlan->netdev)) return false;
 #endif
     return iface && iface->up && net_interface_carrier(ns, index);
 }
 
 /** @copydoc net_interface_for_ipv4 */
-uint32_t net_interface_for_ipv4(struct net_namespace *ns, uint32_t ip)
+uint32_t net_interface_for_ipv4(struct net *ns, uint32_t ip)
 {
     struct net_interface *loopback = net_interface_get(ns, NET_IF_LOOPBACK);
     if ((ip >> 24) == 127 && (loopback->config.local_ip >> 24) == 127)
         return NET_IF_LOOPBACK;
     if (!ip) return 0;
     if (loopback->config.local_ip == ip) return NET_IF_LOOPBACK;
-    for (struct net_interface *iface = ns ? ns->interfaces : interfaces; iface; iface = iface->next)
+    for (struct net_interface *iface = (ns ? ns : &init_net)->interfaces; iface; iface = iface->next)
         if (iface->config.local_ip == ip) return iface->index;
     return 0;
 }
 
 /** @copydoc net_interface_get_config */
-int net_interface_get_config(struct net_namespace *ns, uint32_t index, struct reliefos_net_config *out)
+int net_interface_get_config(struct net *ns, uint32_t index, struct reliefos_net_config *out)
 {
     if (!out) return -LINUX_EINVAL;
     struct net_interface *iface = net_interface_get(ns, index);
@@ -326,7 +334,7 @@ int net_interface_get_config(struct net_namespace *ns, uint32_t index, struct re
         if (net_interface_carrier(ns, index)) out->flags |= RELIEFOS_NET_CONFIG_FLAG_ACTIVE;
         __builtin_memcpy(out->mac, iface->mac, sizeof(out->mac));
     } else {
-        struct e1000_info info = {0};
+        struct netdev_identity info = {0};
         netdev_get_info(index, &info);
         if (info.present) out->flags |= RELIEFOS_NET_CONFIG_FLAG_PRESENT;
         if (info.active && iface->up) out->flags |= RELIEFOS_NET_CONFIG_FLAG_ACTIVE;
@@ -350,23 +358,23 @@ bool *net_interface_legacy_up(void)
     return iface ? &iface->up : &fallback_up;
 }
 
-const uint8_t *net_interface_mac(struct net_namespace *ns, uint32_t index)
+const uint8_t *net_interface_mac(struct net *ns, uint32_t index)
 {
     struct net_interface *iface = net_interface_get(ns, index);
     return iface && iface->peer ? iface->mac : netdev_mac(index);
 }
 
-static bool interface_namespace_alive(const struct net_namespace *ns)
+static bool interface_namespace_alive(const struct net *ns)
 {
-    return !ns || __atomic_load_n(&ns->references, __ATOMIC_ACQUIRE);
+    return !ns || check_net(ns);
 }
 
-bool net_interface_carrier(struct net_namespace *ns, uint32_t index)
+bool net_interface_carrier(struct net *ns, uint32_t index)
 {
     struct net_interface *iface = net_interface_get(ns, index);
     if (iface && iface->peer)
         return iface->up && iface->peer->up && interface_namespace_alive(iface->peer->net_ns);
-    if (iface && iface->wlan) return iface->wlan->association != 0;
+    if (iface && iface->wlan) return iface->wlan->connected;
     return index == NET_IF_LOOPBACK || netdev_is_ready(index);
 }
 
@@ -398,7 +406,7 @@ int net_interface_set_mac(struct net_interface *iface, const uint8_t mac[6])
     return 0;
 }
 
-void net_interface_counters(struct net_namespace *ns, uint32_t index, struct net_proc_counters *out)
+void net_interface_counters(struct net *ns, uint32_t index, struct net_proc_counters *out)
 {
     struct net_interface *iface = net_interface_get(ns, index);
     if (iface && iface->peer) *out = iface->counters;
@@ -408,7 +416,7 @@ void net_interface_counters(struct net_namespace *ns, uint32_t index, struct net
 static int veth_initialize(struct net_interface *iface, const struct net_veth_config *config,
                            const struct net_interface *reserved)
 {
-    struct net_namespace *ns = config->net_ns;
+    struct net *ns = config->net_ns;
     iface->net_ns = ns;
     iface->up = config->up;
     int rc = interface_choose_name(ns, config->name ? config->name : "veth%d", 0,
@@ -427,15 +435,10 @@ static int veth_initialize(struct net_interface *iface, const struct net_veth_co
     uint32_t index = config->index;
     if (index && (net_interface_get(ns, index) || (reserved && reserved->index == index)))
         return -LINUX_EBUSY;
-    if (index && ns) {
-        iface->index = index;
-        return 0;
-    }
     do {
-        rc = netdev_allocate_ifindex(index, &iface->index);
-        if (rc) return rc;
-    } while (net_interface_get(ns, iface->index) || (reserved && reserved->index == iface->index));
-    return 0;
+        iface->index = index ? index : (uint32_t)dev_new_index(ns);
+    } while (reserved && reserved->index == iface->index);
+    return addrconf_sysctl_register(ns, iface->name, iface->index, &iface->ipv6_sysctl);
 }
 
 static void interface_insert(struct net_interface *iface)
@@ -459,6 +462,8 @@ int net_veth_create(const struct net_veth_config *first, const struct net_veth_c
     int rc = veth_initialize(left, first, NULL);
     if (!rc) rc = veth_initialize(right, second, first->net_ns == second->net_ns ? left : NULL);
     if (rc) {
+        addrconf_sysctl_unregister(&left->ipv6_sysctl);
+        addrconf_sysctl_unregister(&right->ipv6_sysctl);
         kernel_free(left);
         kernel_free(right);
         return rc;
@@ -491,8 +496,9 @@ static void veth_discard(struct net_interface *iface)
 
 static void veth_unlink(struct net_interface *iface)
 {
-    struct net_namespace *ns = iface->net_ns;
+    struct net *ns = iface->net_ns;
     uint32_t index = iface->index;
+    addrconf_sysctl_unregister(&iface->ipv6_sysctl);
     veth_discard(iface);
     if (interface_namespace_alive(ns)) {
         net_interface_uevent(ns, index, "remove", NULL);
@@ -508,8 +514,8 @@ int net_veth_delete(struct net_interface *iface)
 {
     if (!iface || !iface->peer) return -LINUX_EOPNOTSUPP;
     struct net_interface *peer = iface->peer;
-    struct net_namespace *ns = iface->net_ns;
-    struct net_namespace *peer_ns = peer->net_ns;
+    struct net *ns = iface->net_ns;
+    struct net *peer_ns = peer->net_ns;
     veth_unlink(iface);
     veth_unlink(peer);
     kernel_free(peer);
@@ -519,27 +525,22 @@ int net_veth_delete(struct net_interface *iface)
     return 0;
 }
 
-int net_veth_move(struct net_interface *iface, struct net_namespace *target, const char *name)
+int net_veth_move(struct net_interface *iface, struct net *target, const char *name)
 {
     if (!iface->peer) return -LINUX_EOPNOTSUPP;
-    struct net_namespace *source = iface->net_ns;
+    struct net *source = iface->net_ns;
     if (source == target) return name ? net_interface_rename(source, iface->index, name) : 0;
     char candidate[NET_IF_NAME_LEN] = {0};
     int rc = interface_choose_name(target, name ? name : iface->name, 0, NULL, candidate);
     if (rc) return rc;
     uint32_t index = iface->index;
-    if (!target) {
-        rc = netdev_allocate_ifindex(net_interface_get(target, index) ? 0 : index, &index);
-        if (rc == -LINUX_EBUSY) rc = netdev_allocate_ifindex(0, &index);
-        if (rc) return rc;
-    } else {
-        while (net_interface_get(target, index)) {
-            rc = netdev_allocate_ifindex(0, &index);
-            if (rc) return rc;
-        }
-    }
+    if (net_interface_get(target, index)) index = dev_new_index(target);
+    struct ctl_table_header *new_header = NULL;
+    rc = addrconf_sysctl_register(target, candidate, index, &new_header);
+    if (rc) return rc;
     veth_discard(iface->peer);
     veth_unlink(iface);
+    iface->ipv6_sysctl = new_header;
     iface->config = (struct reliefos_net_config){0};
     iface->ipv4_address = (struct net_ipv4_address_state){0};
     iface->broadcast = iface->default_metric = 0;
@@ -552,20 +553,20 @@ int net_veth_move(struct net_interface *iface, struct net_namespace *target, con
     net_interface_uevent(target, index, "add", NULL);
     netlink_network_changed(source);
     netlink_network_changed(target);
-    struct net_namespace *peer_ns = iface->peer->net_ns;
+    struct net *peer_ns = iface->peer->net_ns;
     if (peer_ns != source && peer_ns != target && interface_namespace_alive(peer_ns))
         netlink_network_changed(peer_ns);
     return 0;
 }
 
 /** @copydoc net_interface_transmit */
-int net_interface_transmit(struct net_namespace *ns, uint32_t index, const void *data, uint32_t length)
+int net_interface_transmit(struct net *ns, uint32_t index, const void *data, uint32_t length)
 {
     struct net_interface *iface = net_interface_get(ns, index);
-    if (iface && iface->wlan && (!iface->up || !iface->wlan->association))
+    if (iface && iface->wlan && (!iface->up || !iface->wlan->connected))
         return -LINUX_ENETDOWN;
-#ifdef CONFIG_WLAN
-    if (iface && !net_wlan_frame_allowed(iface->wlan, data, length)) return -LINUX_EACCES;
+#ifdef CONFIG_CFG80211
+    if (iface && !cfg80211_frame_allowed(iface->wlan, data, length)) return -LINUX_EACCES;
 #endif
     if (!iface || !iface->peer) return ns ? -LINUX_ENODEV : netdev_send(index, data, length);
     if (!iface->up) return -LINUX_ENETDOWN;

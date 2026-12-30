@@ -4,7 +4,7 @@
 
 #include <reliefnt/types.h>
 
-struct task;
+struct task_struct;
 struct reliefnt_pvclock_time;
 
 /** @brief Prepare vvar for an optionally registered BSP paravirtual clock.
@@ -19,6 +19,6 @@ struct reliefnt_pvclock_time *vdso_prepare_boot_clock(void);
  * success, ehdr receives the ELF header's user address. On failure, the task
  * gains no VMA or physical-page reference and ehdr remains zero.
  */
-int vdso_map_task(struct task *task, uint64_t *ehdr);
+int vdso_map_task(struct task_struct *task, uint64_t *ehdr);
 
 #endif

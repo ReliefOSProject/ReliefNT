@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
+obj-y := core.o syscalls.o waitwake.o requeue.o pi.o
+
+include $(srctree)/scripts/Makefile.module

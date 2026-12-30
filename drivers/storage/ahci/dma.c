@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "ahci.h"
-#include <reliefnt/heap.h>
+#include <linux/slab.h>
 #include <linux/errno.h>
 
 static struct ahci_port_dma *ports;
@@ -28,32 +28,35 @@ struct ahci_port_dma *ahci_dma_first(void) { return ports; }
 
 /** @brief Allocate complete per-port descriptor and payload ownership atomically.
  * @param port Stable stopped hardware-port identity.
- * @param mask Inclusive bus mask for both descriptor and data extents.
+ * @param dev DMA owner with the controller address mask installed.
  * @param out Required borrowed result, NULL on failure.
  * @return Zero or -EINVAL/-EBUSY/allocation errno; no hardware or callback calls.
  * Caller holds transport exclusion; publication occurs only after both allocations.
  */
-int ahci_dma_create(struct ahci_hba_port *port, uint64_t mask,
+int ahci_dma_create(struct ahci_hba_port *port, struct device *dev,
                     struct ahci_port_dma **out)
 {
     if (!out) return -EINVAL;
     *out = NULL;
-    if (!port) return -EINVAL;
+    if (!port || !dev) return -EINVAL;
     struct ahci_port_dma *dma = ahci_dma_find(port);
     if (dma) {
-        if (dma->mask != mask) return -EBUSY;
+        if (dma->dev != dev) return -EBUSY;
         *out = dma;
         return 0;
     }
-    dma = kernel_malloc(sizeof(*dma));
+    dma = kzalloc(sizeof(*dma), GFP_KERNEL);
     if (!dma) return -ENOMEM;
-    *dma = (struct ahci_port_dma){.port = port, .mask = mask};
-    int error = dma_buffer_alloc(&dma->descriptors, 4096, mask);
-    if (!error) error = dma_buffer_alloc(&dma->data, AHCI_DMA_DATA_BYTES, mask);
-    if (error) {
-        (void)dma_buffer_free(&dma->descriptors);
-        kernel_free(dma);
-        return error;
+    dma->dev = dev;
+    dma->port = port;
+    dma->descriptors = dma_alloc_coherent(dev, 4096, &dma->descriptors_dma, GFP_KERNEL);
+    if (dma->descriptors)
+        dma->data = dma_alloc_coherent(dev, AHCI_DMA_DATA_BYTES, &dma->data_dma, GFP_KERNEL);
+    if (!dma->data) {
+        if (dma->descriptors)
+            dma_free_coherent(dev, 4096, dma->descriptors, dma->descriptors_dma);
+        kfree(dma);
+        return -ENOMEM;
     }
     dma->next = ports;
     ports = dma;
@@ -67,7 +70,7 @@ int ahci_dma_create(struct ahci_hba_port *port, uint64_t mask,
  */
 struct ahci_cmd_header *ahci_dma_header(struct ahci_port_dma *dma)
 {
-    return dma ? dma->descriptors.cpu : NULL;
+    return dma ? dma->descriptors : NULL;
 }
 
 /** @brief Translate only the CPU alias of the owned slot-zero command table.
@@ -76,8 +79,8 @@ struct ahci_cmd_header *ahci_dma_header(struct ahci_port_dma *dma)
  */
 struct ahci_cmd_table *ahci_dma_table(struct ahci_port_dma *dma)
 {
-    return dma && dma->descriptors.cpu ?
-        (void *)((unsigned char *)dma->descriptors.cpu + AHCI_DMA_TABLE_OFFSET) : NULL;
+    return dma && dma->descriptors ?
+        (void *)((unsigned char *)dma->descriptors + AHCI_DMA_TABLE_OFFSET) : NULL;
 }
 
 /** @brief Reinitialize command RAM after stopping both command and FIS engines.
@@ -87,13 +90,12 @@ struct ahci_cmd_table *ahci_dma_table(struct ahci_port_dma *dma)
  */
 int ahci_dma_reset(struct ahci_port_dma *dma, bool stopped)
 {
-    if (!dma || !dma->descriptors.cpu) return -EINVAL;
+    if (!dma || !dma->descriptors) return -EINVAL;
     if (!stopped) return -EBUSY;
-    if (dma->data.busy) (void)dma_buffer_end(&dma->data, NULL, true);
-    unsigned char *bytes = dma->descriptors.cpu;
-    for (size_t i = 0; i < dma->descriptors.capacity; ++i) bytes[i] = 0;
+    if (dma->transfer_bytes) (void)ahci_dma_complete(dma, NULL);
+    __builtin_memset(dma->descriptors, 0, 4096);
     struct ahci_cmd_header *header = ahci_dma_header(dma);
-    uint64_t table = dma->descriptors.physical + AHCI_DMA_TABLE_OFFSET;
+    uint64_t table = dma->descriptors_dma + AHCI_DMA_TABLE_OFFSET;
     header->ctba = (uint32_t)table;
     header->ctbau = (uint32_t)(table >> 32);
     header->prdtl = 1;
@@ -110,13 +112,17 @@ int ahci_dma_reset(struct ahci_port_dma *dma, bool stopped)
  * @return Zero or -EINVAL/-EBUSY; failure cannot overwrite a live descriptor.
  */
 int ahci_dma_prepare(struct ahci_port_dma *dma, size_t bytes,
-                     enum dma_direction direction, const void *source,
+                     enum dma_data_direction direction, const void *source,
                      uint16_t flags)
 {
     if (!dma) return -EINVAL;
-    if (dma->quarantined) return -EBUSY;
-    int error = dma_buffer_begin(&dma->data, direction, source, bytes);
-    if (error) return error;
+    if (dma->quarantined || dma->transfer_bytes) return -EBUSY;
+    if (!bytes || bytes > AHCI_DMA_DATA_BYTES ||
+        (direction != DMA_FROM_DEVICE && direction != DMA_TO_DEVICE) ||
+        (direction == DMA_TO_DEVICE) != (source != NULL)) return -EINVAL;
+    if (source) __builtin_memcpy(dma->data, source, bytes);
+    dma->transfer_bytes = bytes;
+    dma->direction = direction;
     struct ahci_cmd_header *header = ahci_dma_header(dma);
     struct ahci_cmd_table *table = ahci_dma_table(dma);
     unsigned char *clear = (void *)table;
@@ -124,9 +130,20 @@ int ahci_dma_prepare(struct ahci_port_dma *dma, size_t bytes,
     header->flags = flags;
     header->prdtl = 1;
     header->prdbc = 0;
-    table->prdt[0].dba = (uint32_t)dma->data.physical;
-    table->prdt[0].dbau = (uint32_t)(dma->data.physical >> 32);
+    table->prdt[0].dba = (uint32_t)dma->data_dma;
+    table->prdt[0].dbau = (uint32_t)(dma->data_dma >> 32);
     table->prdt[0].dbc = (uint32_t)(bytes - 1u);
+    return 0;
+}
+
+int ahci_dma_complete(struct ahci_port_dma *dma, void *destination)
+{
+    if (!dma || !dma->transfer_bytes ||
+        (destination && dma->direction != DMA_FROM_DEVICE)) return -EINVAL;
+    dma_rmb();
+    if (destination) __builtin_memcpy(destination, dma->data, dma->transfer_bytes);
+    dma->transfer_bytes = 0;
+    dma->direction = DMA_NONE;
     return 0;
 }
 
@@ -142,10 +159,10 @@ int ahci_dma_destroy(struct ahci_port_dma *dma, bool stopped)
     struct ahci_port_dma **link = &ports;
     while (*link && *link != dma) link = &(*link)->next;
     if (!*link) return -EINVAL;
-    if (dma->data.busy) (void)dma_buffer_end(&dma->data, NULL, true);
+    if (dma->transfer_bytes) (void)ahci_dma_complete(dma, NULL);
     *link = dma->next;
-    (void)dma_buffer_free(&dma->data);
-    (void)dma_buffer_free(&dma->descriptors);
-    kernel_free(dma);
+    dma_free_coherent(dma->dev, AHCI_DMA_DATA_BYTES, dma->data, dma->data_dma);
+    dma_free_coherent(dma->dev, 4096, dma->descriptors, dma->descriptors_dma);
+    kfree(dma);
     return 0;
 }

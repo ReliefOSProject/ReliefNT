@@ -1,6 +1,7 @@
+#include <reliefnt/lock.h>
 #include "memory_internal.h"
 #include <reliefnt/fuse.h>
-#include <reliefnt/futex.h>
+#include <linux/futex.h>
 #include <reliefnt/heap.h>
 #include <reliefnt/memory_pressure.h>
 #include <reliefnt/memory_stats.h>
@@ -18,7 +19,7 @@ extern void memory_event_add(enum memory_event, uint64_t) __attribute__((weak));
  * @param len Byte count. @param end_out Optional rounded exclusive end.
  * @return Zero or negative EINVAL/ENOMEM without allocating user pages.
  */
-static int mm_validate_range(struct task *task, uint64_t addr, uint64_t len,
+static int mm_validate_range(struct task_struct *task, uint64_t addr, uint64_t len,
                              uint64_t *end_out);
 
 
@@ -29,7 +30,7 @@ static int mm_validate_range(struct task *task, uint64_t addr, uint64_t len,
  * Includes shared and private COW pages. MEMFD describes the anonymous path,
  * not a separate tmpfs inode; volume, inode number and other flags still match.
  */
-void syscall_mm_truncate_file(struct task *task, const struct storage_node *node, uint64_t size)
+void syscall_mm_truncate_file(struct task_struct *task, const struct storage_node *node, uint64_t size)
 {
     uint64_t hole = align_up_page(size);
     for (uint32_t i = 0; i < sched_task_vma_capacity(task); ++i) {
@@ -55,11 +56,11 @@ void syscall_mm_writeprotect_file(uint32_t volume, const struct storage_node *no
 {
     bool changed = false;
     for (uint32_t t = 0; ; ++t) {
-        struct task *task = sched_task_at(t);
+        struct task_struct *task = sched_task_at(t);
         if (!task) break;
         if (task->kind != TASK_KIND_USER || (task->flags & TASK_FLAG_RESOURCES_RELEASED))
             continue;
-        struct address_space *as = sched_task_as(task);
+        struct mm_struct *as = sched_task_as(task);
         for (uint32_t i = 0; i < sched_task_vma_capacity(task); ++i) {
             const struct task_vma *vma = sched_task_vma_at(task, i);
             if (!vma || !vma->used || !(vma->flags & TASK_VMA_FLAG_SHARED_FILE) ||
@@ -84,15 +85,15 @@ void syscall_mm_writeprotect_file(uint32_t volume, const struct storage_node *no
 /* The writer excludes new aliases across both passes. Pins and protected
  * instructions keep their mappings, even when another group owns the page. */
 bool syscall_mm_unmap_file_page(const struct storage_node *node, uint64_t offset,
-    uint64_t physical, bool (*exclude)(const struct address_space *, uint64_t))
+    uint64_t physical, bool (*exclude)(const struct mm_struct *, uint64_t))
 {
     for (unsigned pass = 0; pass < 2; ++pass) {
         for (uint32_t t = 0;; ++t) {
-            struct task *task = sched_task_at(t);
+            struct task_struct *task = sched_task_at(t);
             if (!task) break;
             if (task->kind != TASK_KIND_USER || (task->flags & TASK_FLAG_RESOURCES_RELEASED))
                 continue;
-            struct address_space *as = sched_task_as(task);
+            struct mm_struct *as = sched_task_as(task);
             for (uint32_t i = 0; i < sched_task_vma_capacity(task); ++i) {
                 const struct task_vma *vma = sched_task_vma_at(task, i);
                 if (!vma || vma->used != 1 || !(vma->flags & TASK_VMA_FLAG_FILE) ||
@@ -115,7 +116,7 @@ bool syscall_mm_unmap_file_page(const struct storage_node *node, uint64_t offset
  * @param len Requested bytes. @param end_out Optional exclusive rounded end.
  * @return Zero or negative EINVAL/ENOMEM.
  */
-static int mm_validate_range(struct task *task, uint64_t addr, uint64_t len,
+static int mm_validate_range(struct task_struct *task, uint64_t addr, uint64_t len,
                              uint64_t *end_out)
 {
     if (addr & (PAGE_SIZE - 1ULL)) return -RELIEFOS_EINVAL;
@@ -143,7 +144,7 @@ static int mm_validate_range(struct task *task, uint64_t addr, uint64_t len,
  */
 int64_t syscall_mm_msync(uint64_t addr, uint64_t len, uint64_t flags)
 {
-    struct task *task = sched_current_task();
+    struct task_struct *task = sched_current_task();
     flags = (uint32_t)flags;
     if ((addr & (PAGE_SIZE - 1)) || (flags & ~(uint64_t)(LINUX_MS_ASYNC | LINUX_MS_INVALIDATE |
                                         LINUX_MS_SYNC)) ||
@@ -187,7 +188,7 @@ int64_t syscall_mm_msync(uint64_t addr, uint64_t len, uint64_t flags)
             int rc;
 #ifdef CONFIG_FUSE_FS
             if (vma->file_node.flags&STORAGE_NODE_FLAG_FUSE)
-                rc=fuse_mmap_sync(task_file_description(vma->mapping_file),first,first+(next-page));
+                rc=fuse_mmap_sync(vma->mapping_file,first,first+(next-page));
             else
 #endif
                 rc=storage_sync_file(&vma->file_node,first,first+(next-page));
@@ -211,7 +212,7 @@ struct mincore_progress { uint64_t addr, len, vec, end, next; };
  */
 int64_t syscall_mm_mincore(uint64_t addr, uint64_t len, uint64_t vec)
 {
-    struct task *task = sched_current_task();
+    struct task_struct *task = sched_current_task();
     uint64_t end;
 #ifdef CONFIG_SWAP
     struct mincore_progress local={0},*progress=&local;
@@ -317,7 +318,7 @@ int64_t syscall_mm_mincore(uint64_t addr, uint64_t len, uint64_t vec)
  * blocked marker, or terminal EFAULT. No borrowed MM, PTE or lookup pointer
  * survives this call; the timed wait is published before writer release.
  */
-int64_t syscall_mm_mincore_reclaim(struct task *task, const struct trap_frame *frame)
+int64_t syscall_mm_mincore_reclaim(struct task_struct *task, const struct trap_frame *frame)
 {
     if (!task || task!=sched_current_task() || !frame || frame->rax!=LINUX_SYS_MINCORE ||
         frame->rip<2 || !kernel_execution_is_outermost()) return -RELIEFOS_EFAULT;
@@ -347,7 +348,7 @@ int64_t syscall_mm_mincore_reclaim(struct task *task, const struct trap_frame *f
  * @param omit True for MADV_DONTDUMP, false for MADV_DODUMP.
  * @return Zero or negative errno. Unpublished splits never change the original.
  */
-static int madvise_dump_piece(struct task *task, uint64_t start, uint64_t end,
+static int madvise_dump_piece(struct task_struct *task, uint64_t start, uint64_t end,
                               struct task_vma *vma, bool omit)
 {
     const uint32_t flag = TASK_VMA_FLAG_DONTDUMP;
@@ -411,7 +412,7 @@ static int madvise_dump_piece(struct task *task, uint64_t start, uint64_t end,
         if (slot->flags & TASK_VMA_FLAG_FILE) slot->file_offset += offset;
         if (slot->device_mapping) {
             slot->device_map_offset += offset;
-            slot->device_physical = device_mapping_physical(slot->device_mapping, slot->device_map_offset);
+            device_vma_open(slot);
         }
     }
     for (unsigned i = 0; i < 2; ++i) {
@@ -425,7 +426,6 @@ static int madvise_dump_piece(struct task *task, uint64_t start, uint64_t end,
     if (vma->flags & TASK_VMA_FLAG_FILE) vma->file_offset += offset;
     if (vma->device_mapping) {
         vma->device_map_offset += offset;
-        vma->device_physical = device_mapping_physical(vma->device_mapping, vma->device_map_offset);
     }
     vma->flags = omit ? original.flags | flag : original.flags & ~flag;
     return 0;
@@ -437,9 +437,9 @@ static int madvise_dump_piece(struct task *task, uint64_t start, uint64_t end,
  * @return Zero or a negative errno after retiring any changed translations.
  * Already swapped leaves can release their slots immediately.
  */
-static int madvise_free_piece(struct task *task, uint64_t start, uint64_t end)
+static int madvise_free_piece(struct task_struct *task, uint64_t start, uint64_t end)
 {
-    struct address_space *as = sched_task_as(task);
+    struct mm_struct *as = sched_task_as(task);
     uint64_t marked = 0;
     uint64_t page, phys, flags;
     int result = 0;
@@ -468,9 +468,9 @@ static int madvise_free_piece(struct task *task, uint64_t start, uint64_t end)
     return result;
 }
 
-bool memory_reclaim_lazy_free_page(struct task *task, uint64_t page)
+bool memory_reclaim_lazy_free_page(struct task_struct *task, uint64_t page)
 {
-    struct address_space *as = sched_task_as(task);
+    struct mm_struct *as = sched_task_as(task);
     uint64_t phys = address_space_user_page_phys(as, page);
     if (!mm_page_lazy_free_exclusive || !mm_page_lazy_free_exclusive(phys)) return false;
     struct task_vma *vma = task_vma_containing(task, page, page + PAGE_SIZE);
@@ -495,7 +495,7 @@ bool memory_reclaim_lazy_free_page(struct task *task, uint64_t page)
  */
 int64_t syscall_mm_madvise(uint64_t addr, uint64_t len, uint64_t advice)
 {
-    struct task *task = sched_current_task();
+    struct task_struct *task = sched_current_task();
     uint32_t behavior = (uint32_t)advice;
     switch (behavior) {
     case LINUX_MADV_NORMAL:

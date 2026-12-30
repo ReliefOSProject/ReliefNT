@@ -2,9 +2,10 @@
  * ReliefOS x86_64 interrupt handling: configures the IDT and trap dispatch.
  * Handles faults, system calls, hardware IRQs, and user page faults.
  */
+#include <linux/spinlock.h>
+#include <asm/irq_vectors.h>
 #include <reliefnt/bugcheck.h>
-#include <reliefnt/acpi_platform.h>
-#include <reliefnt/apic.h>
+#include <asm/apic.h>
 #include <reliefnt/arch.h>
 #include <reliefnt/console.h>
 #include <reliefnt/proc_stats.h>
@@ -15,7 +16,6 @@
 #include <reliefnt/memory_stats.h>
 #include <reliefnt/mm.h>
 #include <reliefnt/paging.h>
-#include <reliefnt/pty.h>
 #include <reliefnt/sched.h>
 #include <reliefnt/fuse.h>
 #include <reliefnt/smp.h>
@@ -30,9 +30,9 @@
 
 /* Standalone trap fixtures can omit the reporting and scheduler producers. */
 extern void memory_event_add(enum memory_event, uint64_t) __attribute__((weak));
-extern bool sched_fault_event_begin(struct task *, uint64_t, uint64_t) __attribute__((weak));
-extern bool sched_fault_event_major(struct task *) __attribute__((weak));
-extern void sched_fault_event_end(struct task *) __attribute__((weak));
+extern bool sched_fault_event_begin(struct task_struct *, uint64_t, uint64_t) __attribute__((weak));
+extern bool sched_fault_event_major(struct task_struct *) __attribute__((weak));
+extern void sched_fault_event_end(struct task_struct *) __attribute__((weak));
 
 struct __attribute__((packed)) idt_entry {
     uint16_t offset_low;
@@ -52,7 +52,7 @@ struct __attribute__((packed)) idt_ptr {
 static struct idt_entry idt[256];
 /* Backing-I/O and shared-MM fault handling retain their serialized slow path.
  * Private non-I/O faults can complete under execution ownership alone. */
-static struct kernel_spinlock user_page_fault_lock = KERNEL_SPINLOCK_INIT;
+static DEFINE_RAW_SPINLOCK(user_page_fault_lock);
 
 extern void x86_64_lidt(const struct idt_ptr *ptr);
 extern void isr0_stub(void);
@@ -106,41 +106,10 @@ extern void irq14_stub(void);
 extern void irq15_stub(void);
 extern void irq32_stub(void);
 extern void irq_membarrier_stub(void);
-extern void irq_acpi_sci_stub(void);
-extern void irq_platform_gsi_stub(void);
 extern void irq_reschedule_stub(void);
-/** @brief MSI vector stub; IRQ entry, no arguments/ownership. */
-extern void irq_msi_50_stub(void);
-/** @brief MSI vector stub; IRQ entry, no arguments/ownership. */
-extern void irq_msi_51_stub(void);
-/** @brief MSI vector stub; IRQ entry, no arguments/ownership. */
-extern void irq_msi_52_stub(void);
-/** @brief MSI vector stub; IRQ entry, no arguments/ownership. */
-extern void irq_msi_53_stub(void);
-/** @brief MSI vector stub; IRQ entry, no arguments/ownership. */
-extern void irq_msi_54_stub(void);
-/** @brief MSI vector stub; IRQ entry, no arguments/ownership. */
-extern void irq_msi_55_stub(void);
-/** @brief MSI vector stub; IRQ entry, no arguments/ownership. */
-extern void irq_msi_56_stub(void);
-/** @brief MSI vector stub; IRQ entry, no arguments/ownership. */
-extern void irq_msi_57_stub(void);
-/** @brief MSI vector stub; IRQ entry, no arguments/ownership. */
-extern void irq_msi_58_stub(void);
-/** @brief MSI vector stub; IRQ entry, no arguments/ownership. */
-extern void irq_msi_59_stub(void);
-/** @brief MSI vector stub; IRQ entry, no arguments/ownership. */
-extern void irq_msi_5a_stub(void);
-/** @brief MSI vector stub; IRQ entry, no arguments/ownership. */
-extern void irq_msi_5b_stub(void);
-/** @brief MSI vector stub; IRQ entry, no arguments/ownership. */
-extern void irq_msi_5c_stub(void);
-/** @brief MSI vector stub; IRQ entry, no arguments/ownership. */
-extern void irq_msi_5d_stub(void);
-/** @brief MSI vector stub; IRQ entry, no arguments/ownership. */
-extern void irq_msi_5e_stub(void);
-/** @brief MSI vector stub; IRQ entry, no arguments/ownership. */
-extern void irq_msi_5f_stub(void);
+extern void irq_work_stub(void);
+extern void irq_reboot_stub(void);
+extern const unsigned char irq_entries_start[];
 extern void irqff_stub(void);
 extern uint64_t x86_64_read_cr2(void);
 
@@ -186,7 +155,7 @@ void idt_load(void)
  */
 void idt_init(void)
 {
-    kernel_spin_init(&user_page_fault_lock);
+    raw_spin_lock_init(&user_page_fault_lock);
     idt_set(0, isr0_stub, 0);
     idt_set(1, isr1_stub, 0);
     idt_set(2, isr2_stub, 0);
@@ -249,25 +218,11 @@ void idt_init(void)
      * discards the interrupt; otherwise the CPU raises #GP with an IDT error
      * code of (0xff << 3) | 2. */
     idt_set(0x41, irq_membarrier_stub, 0);
-    idt_set(ACPI_SCI_VECTOR, irq_acpi_sci_stub, 0);
-    idt_set(PLATFORM_GSI_VECTOR, irq_platform_gsi_stub, 0);
     idt_set(SMP_RESCHEDULE_VECTOR, irq_reschedule_stub, 0);
-    idt_set(0x50, irq_msi_50_stub, 0);
-    idt_set(0x51, irq_msi_51_stub, 0);
-    idt_set(0x52, irq_msi_52_stub, 0);
-    idt_set(0x53, irq_msi_53_stub, 0);
-    idt_set(0x54, irq_msi_54_stub, 0);
-    idt_set(0x55, irq_msi_55_stub, 0);
-    idt_set(0x56, irq_msi_56_stub, 0);
-    idt_set(0x57, irq_msi_57_stub, 0);
-    idt_set(0x58, irq_msi_58_stub, 0);
-    idt_set(0x59, irq_msi_59_stub, 0);
-    idt_set(0x5a, irq_msi_5a_stub, 0);
-    idt_set(0x5b, irq_msi_5b_stub, 0);
-    idt_set(0x5c, irq_msi_5c_stub, 0);
-    idt_set(0x5d, irq_msi_5d_stub, 0);
-    idt_set(0x5e, irq_msi_5e_stub, 0);
-    idt_set(0x5f, irq_msi_5f_stub, 0);
+    idt_set(IRQ_WORK_VECTOR, irq_work_stub, 0);
+    idt_set(REBOOT_VECTOR, irq_reboot_stub, 0);
+    for (int v = FIRST_DEVICE_VECTOR; v < FIRST_SYSTEM_VECTOR; ++v)
+        if (v != IA32_SYSCALL_VECTOR) idt_set(v, (void (*)(void))(irq_entries_start + (v - FIRST_DEVICE_VECTOR) * IRQENTRY_ALIGN), 0);
     idt_set(0xff, irqff_stub, 0);
     /* Syscalls may select a different address space before returning. Use an
      * interrupt gate so a local timer cannot nest inside that decision and
@@ -298,9 +253,9 @@ void exception_dispatch(uint64_t vector, uint64_t error, uint64_t rip, uint64_t 
 /** @brief Deliver a user breakpoint from the hardware's post-instruction frame.
  * @param frame Saved vector-3 registers and user iret frame.
  * @return The task selected for user return, or NULL on invalid scheduling. */
-struct task *breakpoint_dispatch(struct trap_frame *frame)
+struct task_struct *breakpoint_dispatch(struct trap_frame *frame)
 {
-    struct task *task = sched_current_task();
+    struct task_struct *task = sched_current_task();
     if (!task || task->kind != TASK_KIND_USER) {
         bugcheck_trap("User Breakpoint without user task", frame, 0);
     }
@@ -310,9 +265,9 @@ struct task *breakpoint_dispatch(struct trap_frame *frame)
 }
 
 /** @brief Deliver a user debug/single-step exception to ptrace or SIGTRAP. */
-struct task *debug_dispatch(struct trap_frame *frame)
+struct task_struct *debug_dispatch(struct trap_frame *frame)
 {
-    struct task *task=sched_current_task();
+    struct task_struct *task=sched_current_task();
     if (!frame || (frame->cs & 3u) != 3u || !task || task->kind != TASK_KIND_USER)
         bugcheck_trap("Kernel Debug Exception",frame,0);
     uint64_t status = arch_user_debug_status ? arch_user_debug_status() : 0;
@@ -327,7 +282,7 @@ struct task *debug_dispatch(struct trap_frame *frame)
  * @param frame Complete trap frame built by the dedicated vector-13 entry stub.
  * @return The task selected by the normal scheduler, or NULL on an invalid scheduler return.
  */
-struct task *general_protection_dispatch(struct trap_frame *frame)
+struct task_struct *general_protection_dispatch(struct trap_frame *frame)
 {
     if (!frame) {
         bugcheck_exception(13, 0, 0, 0, 0, 0, 0, x86_64_read_cr2());
@@ -343,7 +298,7 @@ struct task *general_protection_dispatch(struct trap_frame *frame)
                            frame->rflags, 0, 0);
     }
 
-    struct task *task = sched_current_task();
+    struct task_struct *task = sched_current_task();
     if (!task || task->kind != TASK_KIND_USER) {
         bugcheck_trap("User General Protection Fault without user task", frame,
                       x86_64_read_cr2());
@@ -443,7 +398,7 @@ static void pf_append_u64_hex(char *buf, uint32_t *pos, uint32_t cap, uint64_t v
  * @param cr2 Value supplied by the caller.
  */
 static void format_user_page_fault_report(char *buf, uint32_t cap,
-                                          const struct task *task,
+                                          const struct task_struct *task,
                                           const struct trap_frame *frame,
                                           uint64_t cr2)
 {
@@ -521,7 +476,7 @@ static void format_user_page_fault_report(char *buf, uint32_t cap,
  */
 static void signal_user_page_fault(struct trap_frame *frame, uint64_t cr2)
 {
-    struct task *task = sched_current_task();
+    struct task_struct *task = sched_current_task();
     char report[RELIEFOS_FS_PATH_LEN];
     if (!task || task->kind != TASK_KIND_USER) {
         bugcheck_trap("Unhandled Page Fault", frame, cr2);
@@ -555,7 +510,7 @@ static void user_fault_event_enter(struct trap_frame *frame, uint64_t address)
  * @param address Faulting address. @return Pressure retry/wait result.
  * The scalar exclusion scope ends before execution ownership is released.
  */
-static int user_fault_pressure(struct task *task, struct trap_frame *frame, uint64_t address)
+static int user_fault_pressure(struct task_struct *task, struct trap_frame *frame, uint64_t address)
 {
     if (kernel_signal_fatal_pending(task)) return 1;
     memory_reclaim_fault_scope_begin(task, frame->rip, address);
@@ -579,7 +534,7 @@ static int user_fault_pressure(struct task *task, struct trap_frame *frame, uint
  * A pending private fault with no MM generation may acquire its first one
  * while parked; task teardown and committed exec invalidate its scalar token.
  */
-struct task *page_fault_dispatch(struct trap_frame *frame)
+struct task_struct *page_fault_dispatch(struct trap_frame *frame)
 {
     if (frame && (frame->cs & 3u) == 3u) {
         mm_proc_fault();
@@ -631,12 +586,12 @@ struct task *page_fault_dispatch(struct trap_frame *frame)
      * Signals, affinity, ownership and pending preemption still decide return. */
     if (frame && (frame->cs & 3ULL) == 3ULL) {
         user_fault_event_enter(frame, cr2);
-        struct task *task = sched_current_task();
+        struct task_struct *task = sched_current_task();
         if (cgroup2_memory_fault_begin) cgroup2_memory_fault_begin(task);
 #ifdef CONFIG_SWAP
         if(memory_headroom_needed(task)) {
             struct pressure_headroom_state *state=sched_pressure_headroom_state(task);
-            struct address_space *as=task ? sched_task_as(task) : NULL;
+            struct mm_struct *as=task ? sched_task_as(task) : NULL;
             bool eligible=(frame->error&4ULL) && !(frame->error&~0x1fULL) &&
                 syscall_private_anon_fault_eligible(task,cr2,frame->error);
             uint64_t generation=as ? mm_context_generation_existing(as) : 0;
@@ -694,7 +649,7 @@ struct task *page_fault_dispatch(struct trap_frame *frame)
 #ifdef CONFIG_SWAP
             else {
                 struct pressure_headroom_state *state=sched_pressure_headroom_state(task);
-                struct address_space *as=sched_task_as(task);
+                struct mm_struct *as=sched_task_as(task);
                 if(state && as) {
                     state->fault_pending=true;state->cr3=as->cr3;
                     state->generation=mm_context_generation_existing(as);
@@ -721,7 +676,7 @@ struct task *page_fault_dispatch(struct trap_frame *frame)
                 return userland_schedule_from_frame(frame);
             }
             if (swap_result < 0) {
-                struct task *task = sched_current_task();
+                struct task_struct *task = sched_current_task();
                 /* A validated swapped leaf can fail to obtain an ordinary
                  * frame at the reserve boundary.  Reclaim at this outer
                  * writer boundary, never under the user-fault spinlock. */
@@ -748,29 +703,29 @@ struct task *page_fault_dispatch(struct trap_frame *frame)
 #ifdef CONFIG_FUSE_FS
     if (user_fault) fuse_fault_begin(sched_current_task(),cr2,frame->rip);
 #endif
-    kernel_spin_lock(&user_page_fault_lock);
+    raw_spin_lock(&user_page_fault_lock);
 
     int fault_result = frame ? syscall_handle_user_page_fault_detailed(cr2, frame->error,
                                                                         (frame->cs & 3ULL) == 3ULL) : 0;
 #ifdef CONFIG_FUSE_FS
     if (user_fault) {
-        kernel_spin_unlock(&user_page_fault_lock);
+        raw_spin_unlock(&user_page_fault_lock);
         if (fuse_fault_end(sched_current_task(),fault_result==-EAGAIN)) {
             kernel_execution_unlock_irqrestore(execution_flags);
             return userland_schedule_from_frame(frame);
         }
-        kernel_spin_lock(&user_page_fault_lock);
+        raw_spin_lock(&user_page_fault_lock);
     }
 #endif
     if (fault_result > 0) {
-        kernel_spin_unlock(&user_page_fault_lock);
+        raw_spin_unlock(&user_page_fault_lock);
         /* A kernel-mode usercopy fault must return to its interrupted
          * instruction. For a user fault, validate the live frame before
          * dropping execution ownership instead of taking the writer again
          * just to check whether the same task can continue. */
         bool resume = !user_fault;
         if (user_fault) {
-            struct task *task = sched_current_task();
+            struct task_struct *task = sched_current_task();
             sched_pressure_fault_resolved(task, frame->rip, cr2);
             memory_wait_cancel(task);
             resume = !(frame->error & ~0x1fULL) && sched_try_resume_current_user_frame(frame);
@@ -783,14 +738,14 @@ struct task *page_fault_dispatch(struct trap_frame *frame)
          * even though this fault forces synchronous reads. Let that owner run;
          * never sleep with the fault/loader lock or a newly allocated frame.
          * Re-entering the fault revalidates its VMA, permissions and PTE. */
-        kernel_spin_unlock(&user_page_fault_lock);
+        raw_spin_unlock(&user_page_fault_lock);
         memory_fault_storage_wait(sched_current_task(), storage_generation);
         kernel_execution_unlock_irqrestore(execution_flags);
         return userland_schedule_from_frame(frame);
     }
     if (frame && (frame->cs & 3ULL) == 3ULL && fault_result == -ENOMEM) {
-        struct task *task = sched_current_task();
-        kernel_spin_unlock(&user_page_fault_lock);
+        struct task_struct *task = sched_current_task();
+        raw_spin_unlock(&user_page_fault_lock);
         int pressure = user_fault_pressure(task, frame, cr2);
         if (pressure != 0 && pressure != -EAGAIN) {
             memory_wait_cancel(task);
@@ -800,7 +755,7 @@ struct task *page_fault_dispatch(struct trap_frame *frame)
         return userland_schedule_from_frame(frame);
     }
     if (!frame) {
-        kernel_spin_unlock(&user_page_fault_lock);
+        raw_spin_unlock(&user_page_fault_lock);
         kernel_execution_unlock_irqrestore(execution_flags);
         bugcheck_exception(14, 0, 0, 0, 0, 0, 0, cr2);
     }
@@ -810,13 +765,13 @@ struct task *page_fault_dispatch(struct trap_frame *frame)
                        (unsigned long long)frame->error,
                        (unsigned long long)frame->rip,
                        (unsigned long long)frame->cs);
-        kernel_spin_unlock(&user_page_fault_lock);
+        raw_spin_unlock(&user_page_fault_lock);
         memory_wait_cancel(sched_current_task());
         signal_user_page_fault(frame, cr2);
         kernel_execution_unlock_irqrestore(execution_flags);
         return userland_schedule_from_frame(frame);
     }
-    kernel_spin_unlock(&user_page_fault_lock);
+    raw_spin_unlock(&user_page_fault_lock);
     kernel_execution_unlock_irqrestore(execution_flags);
     bugcheck_trap("Unhandled Page Fault", frame, cr2);
 }
@@ -826,9 +781,9 @@ struct task *page_fault_dispatch(struct trap_frame *frame)
  * @param frame Value supplied by the caller.
  * @return The value or status produced by the operation.
  */
-struct task *int80_dispatch(struct trap_frame *frame)
+struct task_struct *int80_dispatch(struct trap_frame *frame)
 {
-    struct task *resume = syscall_dispatch_frame(frame);
+    struct task_struct *resume = syscall_dispatch_frame(frame);
     return resume ? resume : userland_schedule_from_frame(frame);
 }
 

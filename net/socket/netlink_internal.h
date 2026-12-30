@@ -3,20 +3,22 @@
 #define RELIEFNT_NETLINK_INTERNAL_H
 
 #include <reliefnt/types.h>
+#include <linux/netlink.h>
 #include <linux/genetlink.h>
 
 struct netlink_message;
 struct netlink_socket;
-struct net_namespace;
+struct net;
 struct net_interface;
-struct net_wlan_event;
-struct net_wlan_key_request;
+struct cfg80211_event;
+struct cfg80211_key;
 
 /** @brief Bounded reply datagrams with retained queue reservations and a separate terminator. */
 struct nl_builder {
     struct netlink_message *message, *completion;
     struct netlink_socket *socket;
-    struct net_namespace *net_ns;
+    struct netlink_ext_ack *extack;
+    struct net *net_ns;
     uint32_t used, port, reserved;
 };
 
@@ -44,7 +46,7 @@ int nl_done(struct nl_builder *b, uint32_t seq);
  */
 int nl_next_datagram(struct nl_builder *b);
 
-#ifdef CONFIG_WLAN
+#ifdef CONFIG_CFG80211
 #define NL80211_FAMILY GENL_START_ALLOC
 #define NL80211_SCAN_GROUP 17u
 #define NL80211_MLME_GROUP 18u
@@ -59,7 +61,7 @@ int nl_next_datagram(struct nl_builder *b);
  * interface pointer crosses the asynchronous boundary.
  */
 int nl_wlan_key_submit(struct nl_builder *b, const struct nlmsghdr *h,
-                        struct net_interface *iface, struct net_wlan_key_request *request);
+                        struct net_interface *iface, struct cfg80211_key *request);
 
 /** @brief Parse and authorize Linux station key requests with secret-copy erasure.
  * @param b Socket-backed builder. @param h Checked key-command framing.
@@ -110,10 +112,10 @@ int nl80211_request(struct nl_builder *b, const struct nlmsghdr *h);
 
 /** @brief Encode a station event with Linux commands, IEEE status and timeout attributes.
  * @param b Kernel-originated event builder. @param iface Live interface.
- * @param event Validated station event. @param local True for local disconnection.
+ * @param event Validated station event.
  * @param out_group Receives the scan or MLME group. @return Zero or negative errno.
  */
 int nl80211_event(struct nl_builder *b, const struct net_interface *iface,
-                  const struct net_wlan_event *event, bool local, uint32_t *out_group);
+                  const struct cfg80211_event *event, uint32_t *out_group);
 #endif
 #endif

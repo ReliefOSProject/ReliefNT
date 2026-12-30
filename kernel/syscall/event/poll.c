@@ -1,5 +1,5 @@
-#include <reliefnt/serial.h>
 #include <reliefnt/kmsg.h>
+#include <linux/poll.h>
 #include <reliefnt/netlink.h>
 #include <reliefnt/net_udp.h>
 #include <reliefnt/pidfd.h>
@@ -22,7 +22,7 @@ static bool syscall_select_bit(const uint64_t *set, uint32_t fd);
  * check-to-sleep race. The tick deadline remains a conservative backstop for
  * readiness sources that do not publish notifications.
  */
-int64_t syscall_poll_park(struct task *task, int64_t timeout_ms,
+int64_t syscall_poll_park(struct task_struct *task, int64_t timeout_ms,
                           uint64_t generation, uint32_t source_mask, bool periodic)
 {
     uint64_t now = time_ticks();
@@ -61,7 +61,7 @@ int64_t syscall_poll_park(struct task *task, int64_t timeout_ms,
  * Match scoped sources to their provider identity without changing the
  * periodic fallback for providers whose notifications are incomplete.
  */
-static int64_t syscall_poll_impl_core(struct task *task, struct pollfd *fds,
+static int64_t syscall_poll_impl_core(struct task_struct *task, struct pollfd *fds,
                                       uint32_t nfds, int64_t timeout_ms,
                                       uint64_t generation, bool consume, bool *scanned)
 {
@@ -93,17 +93,6 @@ static int64_t syscall_poll_impl_core(struct task *task, struct pollfd *fds,
             continue;
         }
         file = task_file_for_io(task, fd);
-        {
-            struct task_pty_fd *endpoint = task_pty_for_io(task, fd);
-            if (endpoint) {
-                sources = UINT32_MAX;
-                bool master = endpoint->endpoint == TASK_PTY_ENDPOINT_MASTER;
-                revents = pty_poll_endpoint(endpoint->pty_id, master) & (events | POLLERR | POLLHUP);
-                fds[i].revents = revents;
-                if (revents) ++ready;
-                continue;
-            }
-        }
         if (timeout_ms && sources != UINT32_MAX) {
             if (file && (file->flags & TASK_FILE_FLAG_PIPE))
                 sources |= kernel_poll_source_mask(KERNEL_POLL_SOURCE_PIPE, file->aux);
@@ -135,14 +124,16 @@ static int64_t syscall_poll_impl_core(struct task *task, struct pollfd *fds,
                 task_epoll_poll_ready(task, file))
                 revents |= events & (POLLIN | POLLRDNORM);
         } else if (file && (file->flags & TASK_FILE_FLAG_PIPE)) {
-            revents = task_pipe_poll(file, events);
+            revents = file->filp.f_op->poll(&file->filp, NULL) & (events | POLLERR | POLLHUP);
         } else if (file && (file->flags & TASK_FILE_FLAG_SOCKET_UNIX)) {
             revents = task_socket_poll(file, events);
         } else if (file && (file->flags & TASK_FILE_FLAG_SOCKET_INET)) {
             revents = task_inet_poll(file, events);
         } else if (file && (file->flags & TASK_FILE_FLAG_EVENTFD)) {
-            if ((events & (POLLIN | POLLRDNORM)) && file->aux) revents |= POLLIN | POLLRDNORM;
-            if ((events & (POLLOUT | POLLWRNORM)) && file->aux < UINT64_MAX - 1ULL)
+            uint64_t count = __atomic_load_n(&file->aux, __ATOMIC_ACQUIRE);
+            if (count == UINT64_MAX) revents |= POLLERR;
+            if ((events & (POLLIN | POLLRDNORM)) && count) revents |= POLLIN | POLLRDNORM;
+            if ((events & (POLLOUT | POLLWRNORM)) && count < UINT64_MAX - 1ULL)
                 revents |= POLLOUT | POLLWRNORM;
         } else if (file && (file->flags & TASK_FILE_FLAG_TIMERFD)) {
             struct task_timerfd *timer = (struct task_timerfd *)(uintptr_t)file->aux;
@@ -153,59 +144,11 @@ static int64_t syscall_poll_impl_core(struct task *task, struct pollfd *fds,
         } else if (file && vfs_file_poll(file->provider_file, events, consume,
                                          NULL, &revents)) {
             /* Captured providers supply their own readiness and error bits. */
+        } else if (file && task_file_is_anon(file)) {
+            poll_table pt = { ._key = (unsigned short)events };
+            revents = vfs_poll(&file->filp, &pt) & (events | POLLERR | POLLHUP);
         } else if (file && file->character_file) {
             revents=character_file_poll(file->character_file,file,events);
-        } else if (file && (file->flags & TASK_FILE_FLAG_DEV_NODE)) {
-            if (task_device_is(file, STORAGE_DEV_KIND_KMSG)) {
-                fds[i].revents = kmsg_readiness(file->aux) & (events | POLLERR);
-                if (fds[i].revents) ++ready;
-                continue;
-            } else if (task_device_is(file, STORAGE_DEV_KIND_RANDOM)) {
-                short random_events = kernel_random_ready() ? POLLIN | POLLRDNORM : POLLOUT | POLLWRNORM;
-                revents |= events & random_events;
-                fds[i].revents = revents;
-                if (revents) ++ready;
-                continue;
-            } else if (task_device_is(file, STORAGE_DEV_KIND_SERIAL)) {
-                if (!serial_com1_available()) revents |= POLLERR;
-                else {
-                    /* This diagnostic device has no receive path. A read
-                     * still completes immediately with EOF. */
-                    revents |= events & (POLLIN | POLLRDNORM);
-                    if (file_can_write(file) && serial_tx_writable())
-                        revents |= events & (POLLOUT | POLLWRNORM);
-                }
-            } else if (task_device_is_evdev(file)) {
-                short read_events = events & (POLLIN | POLLRDNORM);
-                if (file->input_revoked) {
-                    revents |= POLLHUP | POLLERR;
-                    if (file->input_revoked_readable) revents |= read_events;
-                } else {
-                    task_evdev_bind_vt(task, file);
-                    if (read_events && input_evdev_available_vt(
-                            file->node.first_cluster, file->aux, file->aux2, file->input_vt))
-                        revents |= read_events;
-                    revents |= events & (POLLOUT | POLLWRNORM);
-                }
-            } else if (task_device_is(file, STORAGE_DEV_KIND_TTY) ||
-                       task_device_is(file, STORAGE_DEV_KIND_CONSOLE)) {
-                uint32_t terminal = task_device_is(file, STORAGE_DEV_KIND_CONSOLE)
-                    ? (uint32_t)file->aux : task->pty_id;
-                revents |= pty_poll_endpoint(terminal, false) &
-                    (events | POLLHUP | POLLERR);
-            } else if (events & POLLIN) {
-                revents |= POLLIN;
-            }
-            if ((events & POLLOUT) && file_can_write(file) &&
-                !task_device_is_evdev(file) &&
-                !task_device_is(file, STORAGE_DEV_KIND_TTY) &&
-                !task_device_is(file, STORAGE_DEV_KIND_CONSOLE) &&
-                !task_device_is(file, STORAGE_DEV_KIND_AUDIO) &&
-                !task_device_is(file, STORAGE_DEV_KIND_SERIAL) &&
-                !(file->node.flags & (STORAGE_NODE_FLAG_AUDIO_CONTROL |
-                                      STORAGE_NODE_FLAG_AUDIO_MIXER))) {
-                revents |= POLLOUT;
-            }
         } else if (file) {
             /* Linux regular files are always ready: readiness is not tied to
              * the current offset or the descriptor's access mode. */
@@ -216,20 +159,7 @@ static int64_t syscall_poll_impl_core(struct task *task, struct pollfd *fds,
                 if ((events & POLLIN) && file_can_read(file)) revents |= POLLIN;
                 if ((events & POLLOUT) && file_can_write(file)) revents |= POLLOUT;
             }
-        } else if (fd >= 0 && fd <= 2 && task_pty_stream_for_fd(task, fd) >= 0) {
-            if (fd == 0) {
-                if (pty_input_ready(task->pty_id)) revents |= POLLIN;
-                if (pty_is_hungup(task->pty_id)) revents |= POLLHUP;
-            } else if (pty_is_hungup(task->pty_id)) {
-                revents |= POLLHUP;
-            } else if (events & POLLOUT) {
-                revents |= pty_poll_endpoint(task->pty_id, false) & POLLOUT;
-            }
-        } else if (!task_pty_fd_for_fd(task, fd)) {
-            revents |= POLLNVAL;
-        } else if (events & POLLOUT) {
-            revents |= POLLOUT;
-        }
+        } else revents |= POLLNVAL;
         fds[i].revents = revents;
         if (revents) ++ready;
     }
@@ -244,14 +174,14 @@ static int64_t syscall_poll_impl_core(struct task *task, struct pollfd *fds,
     return syscall_poll_park(task, timeout_ms, generation, sources ? sources : UINT32_MAX, true);
 }
 
-int64_t syscall_poll_impl(struct task *task, struct pollfd *fds,
+int64_t syscall_poll_impl(struct task_struct *task, struct pollfd *fds,
                           uint32_t nfds, int64_t timeout_ms,
                           uint64_t generation)
 {
     return syscall_poll_impl_core(task, fds, nfds, timeout_ms, generation, true, NULL);
 }
 
-int64_t syscall_poll_probe(struct task *task, struct pollfd *fds,
+int64_t syscall_poll_probe(struct task_struct *task, struct pollfd *fds,
                            uint32_t nfds, int64_t timeout_ms,
                            uint64_t generation)
 {
@@ -277,7 +207,7 @@ struct poll_user_state {
  * Each preparation and copy spans at most 32 KiB, and no user address or page
  * alias is retained across a scheduling boundary.
  */
-static int64_t syscall_poll_staged(struct task *task, uint64_t address,
+static int64_t syscall_poll_staged(struct task_struct *task, uint64_t address,
                                     uint32_t count, int64_t timeout_ms)
 {
     uint64_t bytes = (uint64_t)count * sizeof(struct pollfd);
@@ -345,7 +275,7 @@ poll_out:
 
 int64_t syscall_poll(uint64_t fds_ptr, uint64_t count, int64_t timeout_ms)
 {
-    struct task *task = sched_current_task();
+    struct task_struct *task = sched_current_task();
     uint32_t nfds = (uint32_t)count;
     kernel_poll_wait_remove(task);
     if (!task || nfds > sched_task_limits(task)->nofile.rlim_cur) {
@@ -399,7 +329,7 @@ static uint64_t *select_saved_set(struct select_user_state *state, unsigned inde
  * result bitmaps are merged for overlapping user sets before each bounded
  * output chunk, preserving the original shared-buffer OR semantics.
  */
-static int64_t syscall_select_staged(struct task *task, uint32_t nfds,
+static int64_t syscall_select_staged(struct task_struct *task, uint32_t nfds,
                                      const uint64_t pointers[3], uint64_t timeout_ptr,
                                      bool pselect_timeout)
 {
@@ -583,14 +513,14 @@ int64_t syscall_select_common(uint64_t nfds_arg, uint64_t read_ptr,
                                      uint64_t timeout_ptr, bool pselect_timeout)
 {
 #ifdef CONFIG_SWAP
-    struct task *task = sched_current_task();
+    struct task_struct *task = sched_current_task();
     kernel_poll_wait_remove(task);
     if (!task || nfds_arg > INT32_MAX || nfds_arg > sched_task_limits(task)->nofile.rlim_cur)
         return -RELIEFOS_EINVAL;
     const uint64_t pointers[3] = {read_ptr, write_ptr, except_ptr};
     return syscall_select_staged(task, (uint32_t)nfds_arg, pointers, timeout_ptr, pselect_timeout);
 #else
-    struct task *task = sched_current_task();
+    struct task_struct *task = sched_current_task();
     uint64_t *read_set = NULL;
     uint64_t *write_set = NULL;
     uint64_t *except_set = NULL;
@@ -748,7 +678,7 @@ select_out:
 int64_t syscall_ppoll(uint64_t fds_ptr, uint64_t count, uint64_t timeout_ptr,
                              uint64_t signal_mask_ptr, uint64_t signal_mask_size)
 {
-    struct task *task = sched_current_task();
+    struct task_struct *task = sched_current_task();
     uint64_t requested_mask = 0;
     int64_t timeout_ms = -1;
     int64_t result = -RELIEFOS_EINVAL;

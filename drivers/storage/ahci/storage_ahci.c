@@ -1,11 +1,15 @@
 #include <reliefnt/console.h>
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "ahci.h"
+#include <asm/processor.h>
 #include "../../../block/core/storage_core_api.h"
 #include <reliefnt/sched.h>
 #include <reliefnt/syscall.h>
 #include <reliefnt/time.h>
 #include <reliefnt/storage_wait.h>
+#include <linux/ktime.h>
+#include <linux/delay.h>
+#include <linux/errno.h>
 
 /* The transport lock serializes one command across ports. Pending records keep
  * caller pointers only as identity; DMA always targets independently owned pages. */
@@ -23,12 +27,6 @@ struct ahci_pending_command {
 };
 static struct ahci_pending_command ahci_pending_command;
 
-/** @brief Yield execution resources in a bounded hardware polling loop. */
-static void ahci_cpu_relax(void) { __asm__ volatile("pause"); }
-
-/** @brief Order coherent descriptor/data accesses against AHCI MMIO submission. */
-static void ahci_memory_barrier(void) { __asm__ volatile("mfence" ::: "memory"); }
-
 /** @brief Briefly poll an engine without holding a syscall for a full PIT tick.
  * @param port Stable mapped port under transport exclusion.
  * @return Zero if taskfile idle, otherwise -EAGAIN; never changes hardware.
@@ -37,7 +35,7 @@ static int ahci_async_fast_poll_idle(struct ahci_hba_port *port)
 {
     for (uint32_t i = 0; i < AHCI_ASYNC_FAST_POLL_SPINS; ++i) {
         if (!(port->tfd & (AHCI_PORT_TFD_BSY | AHCI_PORT_TFD_DRQ))) return 0;
-        ahci_cpu_relax();
+        cpu_relax();
     }
     return -RELIEFOS_EAGAIN;
 }
@@ -54,7 +52,7 @@ static int ahci_poll_command(struct ahci_hba_port *port, uint32_t limit)
         if (!(port->ci & 1u)) return 0;
         if ((i & 7u) == 0 && (ahci_interrupt_status(port) & AHCI_PORT_ERROR_MASK))
             return -5;
-        ahci_cpu_relax();
+        cpu_relax();
     }
     return (ahci_interrupt_status(port) & AHCI_PORT_ERROR_MASK) ? -5 : -RELIEFOS_EAGAIN;
 }
@@ -69,7 +67,7 @@ static int ahci_wait_idle(struct ahci_hba_port *port)
     if (storage_async_can_yield()) return ahci_async_fast_poll_idle(port);
     for (uint32_t i = 0; i < AHCI_WAIT_SPINS; ++i) {
         if (!(port->tfd & (AHCI_PORT_TFD_BSY | AHCI_PORT_TFD_DRQ))) return 0;
-        ahci_cpu_relax();
+        cpu_relax();
     }
     return -5;
 }
@@ -84,7 +82,7 @@ static int ahci_wait_cmd_slot(struct ahci_hba_port *port)
     uint32_t limit = storage_async_can_yield() ? AHCI_ASYNC_FAST_POLL_SPINS : AHCI_WAIT_SPINS;
     for (uint32_t i = 0; i < limit; ++i) {
         if (!(port->ci | port->sact)) return 0;
-        ahci_cpu_relax();
+        cpu_relax();
     }
     return storage_async_can_yield() ? -RELIEFOS_EAGAIN : -5;
 }
@@ -95,7 +93,7 @@ static int ahci_wait_cmd_slot(struct ahci_hba_port *port)
  */
 void ahci_pending_clear(void)
 {
-    if (ahci_pending_command.dma && ahci_pending_command.dma->data.busy)
+    if (ahci_pending_command.dma && ahci_pending_command.dma->transfer_bytes)
         ahci_pending_command.dma->quarantined = true;
     ahci_pending_command = (struct ahci_pending_command){0};
 }
@@ -144,9 +142,9 @@ static int ahci_pending_poll(void *destination)
         }
     }
     if (ahci_interrupt_status(port) & AHCI_PORT_ERROR_MASK) goto failed;
-    ahci_memory_barrier();
-    if (dma && dma->data.busy) {
-        int result = dma_buffer_end(&dma->data, destination, true);
+    mb();
+    if (dma && dma->transfer_bytes) {
+        int result = ahci_dma_complete(dma, destination);
         if (result) return result;
     }
     ahci_pending_clear();
@@ -154,8 +152,8 @@ static int ahci_pending_poll(void *destination)
 failed:
     ahci_log_pending_failure(ahci_interrupt_status(port)&AHCI_PORT_IS_TFES ?
                              "task-file error" : "port error", port);
-    if (dma && dma->data.busy && !(port->ci & 1u))
-        (void)dma_buffer_end(&dma->data, NULL, true);
+    if (dma && dma->transfer_bytes && !(port->ci & 1u))
+        (void)ahci_dma_complete(dma, NULL);
     ahci_pending_clear();
     return -5;
 }
@@ -213,33 +211,33 @@ int ahci_stop_port(struct ahci_hba_port *port)
             port->cmd &= ~AHCI_PORT_CMD_FRE;
             for (uint32_t j = 0; j < AHCI_WAIT_SPINS; ++j) {
                 if (!(port->cmd & AHCI_PORT_CMD_FR)) return 0;
-                ahci_cpu_relax();
+                cpu_relax();
             }
             break;
         }
-        ahci_cpu_relax();
+        cpu_relax();
     }
     return -5;
 }
 
-/** @brief Initialize/recover a port with independently owned physical DMA pages.
+/** @brief Prepare owned command/FIS buffers and start only FIS reception.
  * @param port Mapped AHCI port under transport exclusion/BSP boot.
- * @param mask Inclusive controller DMA limit derived from CAP.S64A.
+ * @param dev DMA owner with the controller address mask installed.
  * @return Zero, -EIO for failed STOP, or allocation/argument errno. Failed STOP
- * quarantines and retains old backing; descriptor publication follows reset.
+ * quarantines and retains old backing. The command engine stays stopped.
  */
-int ahci_setup_port(struct ahci_hba_port *port, uint64_t mask)
+static int ahci_prepare_port(struct ahci_hba_port *port, struct device *dev)
 {
     struct ahci_port_dma *dma = ahci_dma_find(port);
     if (ahci_stop_port(port)) {
         if (dma) dma->quarantined = true;
         return -5;
     }
-    int result = ahci_dma_create(port, mask, &dma);
+    int result = ahci_dma_create(port, dev, &dma);
     if (result) return result;
     (void)ahci_dma_reset(dma, true);
     if (ahci_pending_command.port == port) ahci_pending_clear();
-    uint64_t base = dma->descriptors.physical;
+    uint64_t base = dma->descriptors_dma;
     port->clb = (uint32_t)base;
     port->clbu = (uint32_t)(base >> 32);
     base += AHCI_DMA_FIS_OFFSET;
@@ -248,10 +246,83 @@ int ahci_setup_port(struct ahci_hba_port *port, uint64_t mask)
     ahci_interrupt_begin(dma);
     port->ie = dma->irq_enabled ? AHCI_IRQ_MASK : 0;
     port->serr = 0xffffffffu;
-    ahci_memory_barrier();
+    mb();
     port->cmd |= AHCI_PORT_CMD_FRE;
-    port->cmd |= AHCI_PORT_CMD_ST;
     return 0;
+}
+
+/** @brief Reconfigure the buffers and restart an already classified port. */
+int ahci_setup_port(struct ahci_hba_port *port, struct device *dev)
+{
+    int result = ahci_prepare_port(port, dev);
+    if (!result) port->cmd |= AHCI_PORT_CMD_ST;
+    return result;
+}
+
+/** @brief Poll for an initial signature with FRE set and ST clear. */
+static int ahci_wait_signature(struct ahci_hba_port *port, unsigned milliseconds,
+                               bool after_reset, bool *optical)
+{
+    u64 start = ktime_get_ns();
+    u64 timeout = (u64)milliseconds * NSEC_PER_MSEC;
+    for (uint32_t i = 0; i < AHCI_WAIT_SPINS; ++i) {
+        uint32_t status = port->ssts;
+        if ((status & AHCI_PORT_DET_MASK) == AHCI_PORT_DET_PRESENT &&
+            ((status >> 8) & 15u) == AHCI_PORT_IPM_ACTIVE) {
+            /* DIAG.X must be clear for the initial Register FIS to update PxTFD. */
+            if (after_reset) { port->serr = UINT32_MAX; after_reset = false; }
+            uint32_t signature = port->sig;
+            if (signature && signature != UINT32_MAX &&
+                !(port->tfd & (AHCI_PORT_TFD_BSY | AHCI_PORT_TFD_DRQ))) {
+                if (signature != AHCI_PORT_SIG_ATA && signature != AHCI_PORT_SIG_ATAPI)
+                    return -EOPNOTSUPP;
+                *optical = signature == AHCI_PORT_SIG_ATAPI;
+                return 0;
+            }
+        }
+        if (!(i & 31u) && ktime_get_ns() - start >= timeout) break;
+        cpu_relax();
+    }
+    return -ETIMEDOUT;
+}
+
+/** @brief Retrain one attached SATA link with command processing stopped.
+ * Keep owned FRE buffers active for the new signature. Use a reference clock
+ * independent of interrupts to hold COMRESET for at least 1 ms (AHCI §10.4.2).
+ */
+static int ahci_port_comreset(struct ahci_hba_port *port)
+{
+    uint32_t control = port->sctl & ~AHCI_PORT_DET_MASK;
+    port->sctl = control | AHCI_PORT_SCTL_COMRESET;
+    (void)port->sctl;
+    mdelay(1);
+    port->sctl = control;
+    (void)port->sctl;
+    return 0;
+}
+
+/** @brief Receive a signature before classifying a port or starting commands. */
+int ahci_probe_port(struct ahci_hba_port *port, struct device *dev, bool *optical)
+{
+    int result = ahci_prepare_port(port, dev);
+    if (result) return result;
+    /* A PHY can be active even if firmware never enabled FIS reception (for
+     * example when booting USB). Only a ready taskfile and a received signature
+     * prove that we can send commands. Recover once if no initial FIS arrives. */
+    result = ahci_wait_signature(port, 100, false, optical);
+    if (result == -ETIMEDOUT) {
+        result = ahci_port_comreset(port);
+        if (!result) result = ahci_wait_signature(port, 2000, true, optical);
+    }
+    if (!result) {
+        port->cmd |= AHCI_PORT_CMD_ST;
+        return 0;
+    }
+    /* FRE is DMA too: a failed STOP must keep the receive buffer owned. */
+    int stop = ahci_stop_port(port);
+    if (stop) return stop;
+    ahci_release_stopped_port(port);
+    return result;
 }
 
 /** @brief Stop and release idle driver ports, retaining every failed-stop object.
@@ -269,7 +340,7 @@ int ahci_release_ports(void)
             error = -5;
         } else {
             if (ahci_pending_command.port == dma->port) {
-                if (dma->data.busy) (void)dma_buffer_end(&dma->data, NULL, true);
+                if (dma->transfer_bytes) (void)ahci_dma_complete(dma, NULL);
                 ahci_pending_clear();
             }
             dma->port->clb = dma->port->clbu = 0;
@@ -292,7 +363,7 @@ static int ahci_recover_port(struct ahci_hba_port *port, uint32_t attempt)
     if (!dma) return -19;
     console_warn("[reliefnt] ahci recovering port attempt=%u ci=0x%x is=0x%x\n",
                  attempt, port->ci, port->is);
-    return ahci_setup_port(port, dma->mask);
+    return ahci_setup_port(port, dma->dev);
 }
 
 /** @brief Fill an ATA register FIS using a validated 48-bit LBA range.
@@ -332,7 +403,7 @@ static int ahci_prepare_command(struct ahci_port_dma *dma, enum ahci_operation o
             operation == AHCI_WRITE ? buffer : NULL, flags);
         if (result) return result;
     } else {
-        if (dma->data.busy || dma->quarantined) return -16;
+        if (dma->transfer_bytes || dma->quarantined) return -16;
         storage_memzero(ahci_dma_table(dma), sizeof(struct ahci_cmd_table));
         struct ahci_cmd_header *header = ahci_dma_header(dma);
         header->flags = flags; header->prdtl = 0; header->prdbc = 0;
@@ -388,7 +459,7 @@ static int ahci_transfer_once(struct ahci_hba_port *port, enum ahci_operation op
         .operation = operation, .write = operation == AHCI_WRITE || operation == AHCI_FLUSH,
         .active = 1};
     ahci_interrupt_begin(dma);
-    ahci_memory_barrier();
+    mb();
     port->ci = 1u;
     return ahci_pending_poll(operation == AHCI_WRITE || operation == AHCI_FLUSH ? NULL : buffer);
 }
@@ -501,7 +572,7 @@ void ahci_release_stopped_port(struct ahci_hba_port *port)
 {
     struct ahci_port_dma *dma=ahci_dma_find(port);if(!dma)return;
     if(ahci_pending_command.port==port)ahci_pending_clear();
-    if(dma->data.busy)(void)dma_buffer_end(&dma->data,NULL,true);
+    if(dma->transfer_bytes)(void)ahci_dma_complete(dma, NULL);
     port->clb=port->clbu=port->fb=port->fbu=0;
     (void)ahci_dma_destroy(dma,true);
 }

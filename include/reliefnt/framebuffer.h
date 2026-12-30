@@ -13,17 +13,12 @@ struct framebuffer {
     uint32_t width;
     uint32_t height;
     uint32_t pitch;
-    uint32_t max_width;
-    uint32_t max_height;
-    uint32_t max_bytes;
-    uint32_t backend;
     uint64_t reservation_start;
     uint32_t reservation_bytes;
     uint64_t auxiliary_reservation_start;
     uint32_t auxiliary_reservation_bytes;
     uint8_t bpp;
     uint8_t bytes_per_pixel;
-    uint16_t capabilities;
     uint8_t type;
     uint8_t red_field_position;
     uint8_t red_mask_size;
@@ -32,58 +27,6 @@ struct framebuffer {
     uint8_t blue_field_position;
     uint8_t blue_mask_size;
     bool available;
-};
-
-struct framebuffer_info {
-    uint32_t width;
-    uint32_t height;
-    uint32_t pitch;
-    uint8_t bpp;
-};
-
-struct framebuffer_capabilities {
-    uint8_t bytes_per_pixel;
-    uint8_t reserved;
-    uint16_t capabilities;
-    uint32_t max_width;
-    uint32_t max_height;
-    uint32_t max_bytes;
-    uint32_t backend;
-};
-
-#define FRAMEBUFFER_CAP_MODE_SET 0x0001u
-
-#define FRAMEBUFFER_BACKEND_BOOT 0u
-#define FRAMEBUFFER_BACKEND_BOCHS_VBE 1u
-
-struct framebuffer_mode_cmd {
-    uint32_t width;
-    uint32_t height;
-};
-
-struct framebuffer_rect_cmd {
-    uint32_t x;
-    uint32_t y;
-    uint32_t width;
-    uint32_t height;
-    uint32_t color;
-};
-
-struct framebuffer_text_cmd {
-    uint32_t x;
-    uint32_t y;
-    uint32_t fg;
-    uint32_t bg;
-    const char *text;
-};
-
-struct framebuffer_blit_cmd {
-    uint32_t x;
-    uint32_t y;
-    uint32_t width;
-    uint32_t height;
-    uint32_t stride;
-    const uint32_t *pixels;
 };
 
 /**
@@ -104,26 +47,6 @@ void framebuffer_capture_gop(uint64_t system_table_addr);
  * Boot/task/IRQ snapshot context. No ownership is transferred; callers serialize mutable mode fields with the existing display/execution policy.
  */
 const struct framebuffer *framebuffer_get(void);
-struct fb_var_screeninfo;
-struct fb_fix_screeninfo;
-/** @brief Fill Linux fbdev fixed information with the framebuffer's physical PFN.
- * @param fb Active framebuffer whose pixels pointer is a kernel CPU alias.
- * @param info Caller-owned fixed-screen-info output.
- * @return True when the active pixel alias translates to a supported physical
- *         address; false for missing pointers or an invalid direct-map alias.
- */
-bool framebuffer_fbdev_get_fix_info(const struct framebuffer *fb,
-                                    struct fb_fix_screeninfo *info);
-/**
- * @brief Validate and apply one supported Linux fbdev variable-screen request.
- * @param var Input request; on success replaced with the normalized layout.
- * @return Zero on success, or a negative Linux errno without changing var.
- */
-int framebuffer_fbdev_put_var(struct fb_var_screeninfo *var);
-/**
- * @brief Switch the display to width x height; returns 0 on success.
- */
-int framebuffer_set_mode(uint32_t width, uint32_t height);
 /**
  * @brief Fill the whole screen with color.
  */
@@ -212,6 +135,8 @@ bool framebuffer_take_damage(uint64_t *generation, struct framebuffer_damage *da
  * @brief Reclaim fatal scanout without locks after other CPUs have stopped.
  */
 void framebuffer_panic_prepare(void);
+void framebuffer_panic_damage(uint32_t x, uint32_t y, uint32_t width, uint32_t height);
+bool framebuffer_panic_span(uint32_t y, uint32_t *left, uint32_t *right);
 /** @brief Publish fatal pixels through the emergency graphics service. */
 void framebuffer_panic_present(void);
 /**

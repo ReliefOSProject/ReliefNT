@@ -6,10 +6,10 @@
 #ifndef RELIEFNT_WAIT_H
 #define RELIEFNT_WAIT_H
 
-#include <reliefnt/lock.h>
+#include <linux/spinlock.h>
 #include <reliefnt/types.h>
 
-struct task;
+struct task_struct;
 
 /**
  * @brief Intrusive task wait list with an atomic conservative readiness hint.
@@ -18,9 +18,9 @@ struct task;
  *       storage must remain alive until all linked tasks are woken or removed.
  */
 struct kernel_wait_queue {
-    struct kernel_spinlock lock;
-    struct task *head;
-    struct task *tail;
+    raw_spinlock_t lock;
+    struct task_struct *head;
+    struct task_struct *tail;
     uint32_t count;
     /* Atomic hint: high word is count, low word is the minimum task threshold. */
     uint64_t fast_state;
@@ -39,14 +39,14 @@ void kernel_wait_queue_init(struct kernel_wait_queue *queue);
  * task alive through unlink/wake; execution ownership serializes cross-queue
  * moves. Short IRQ-safe queue locks, no scheduling, allocation or code pin transfer.
  */
-int kernel_wait_queue_add(struct kernel_wait_queue *queue, struct task *task);
+int kernel_wait_queue_add(struct kernel_wait_queue *queue, struct task_struct *task);
 
 /** @brief Detach a task only from the queue that still owns its wait link.
  * @param queue Borrowed queue, nullable. @param task Execution-pinned task, nullable.
  * Execution-owned task/IRQ-safe caller context; queue/task storage stays alive
  * through return. Short queue lock, no callback, allocation or ownership transfer.
  */
-void kernel_wait_queue_remove(struct kernel_wait_queue *queue, struct task *task);
+void kernel_wait_queue_remove(struct kernel_wait_queue *queue, struct task_struct *task);
 
 /** @brief Wake one eligible task, returning one when a task was woken. */
 uint32_t kernel_wait_queue_wake_one(struct kernel_wait_queue *queue);
@@ -176,14 +176,14 @@ int kernel_poll_wait_current_masked(uint64_t generation, uint64_t wake_tick, uin
  * @brief Remove a task's poll registration if one is still present.
  * @param task Task whose global poll link should be removed; null is ignored.
  */
-void kernel_poll_wait_remove(struct task *task);
+void kernel_poll_wait_remove(struct task_struct *task);
 
 /**
  * @brief Report whether a task is linked to the global poll wait queue.
  * @param task Task to inspect; null is reported as unregistered.
  * @return True when the task's current queue is the global poll queue.
  */
-bool kernel_poll_wait_registered(const struct task *task);
+bool kernel_poll_wait_registered(const struct task_struct *task);
 
 /**
  * @brief Register and block the current task on a queue without a threshold.

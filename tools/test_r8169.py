@@ -8,7 +8,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 MODEL_SOURCES = ["tools/tests/r8169_test.c", *[
     "drivers/net/r8169/" + name + ".c"
-    for name in ("main", "hardware", "rings", "rtl8168", "rtl8125", "firmware_8125")]]
+    for name in ("main", "hardware", "rings", "rtl8168", "rtl8125", "firmware_8125",
+                 "firmware_8168h_2", "interrupt")]]
 IO_SOURCES = ["tools/tests/r8169_io_test.c", "drivers/net/r8169/io.c"]
 
 

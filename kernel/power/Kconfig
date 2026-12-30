@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+config PM
+    def_bool y
+    help
+      Provide the device power management core, runtime PM and PM domains.

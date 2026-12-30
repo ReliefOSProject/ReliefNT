@@ -2,45 +2,30 @@
 #ifndef RELIEFNT_NET_DEVICE_H
 #define RELIEFNT_NET_DEVICE_H
 
-#include <reliefnt/e1000.h>
+#include <reliefnt/types.h>
 
-/* Private kernel/module contract.  This is independent of the user ABI. */
-#define RELIEFNT_NETDEV_OPS_VERSION 1u
-
+struct net_device;
 struct net_proc_counters;
+struct ethtool_drvinfo;
 
-struct reliefnt_netdev_ops {
-    uint32_t version, struct_size;
-    int (*is_ready)(void *context);
-    const uint8_t *(*mac)(void *context);
-    int (*send)(void *context, const void *frame, uint32_t length);
-    int (*poll)(void *context, void *frame, uint32_t capacity, uint32_t *out_length);
-    void (*get_info)(void *context, struct e1000_info *out);
+/* Immutable snapshot for routes and disconnected interfaces. */
+struct netdev_identity {
+    uint32_t present;
+    uint32_t active;
+    uint16_t vendor_id;
+    uint16_t device_id;
+    uint8_t bus;
+    uint8_t slot;
+    uint8_t function;
+    uint8_t reserved;
+    uint8_t mac[6];
 };
 
-/** @brief Register one NIC owned by the currently initializing driver.
- * @param ops Immutable v1 callbacks retained until the owner is stopped.
- * @param context Driver-owned per-device state retained through callback drain.
- * @param out_ifindex Receives a positive, never-reused interface index.
- * @return Zero, -EINVAL, -ENOMEM or -EOVERFLOW. Init task context; the
- * registration becomes visible only after successful owner initialization.
- */
-int driver_register_netdev(const struct reliefnt_netdev_ops *ops, void *context,
-                           uint32_t *out_ifindex);
-
-/* Hotplug devices use permanently linked callbacks. Their bus owns context
- * until detach succeeds. Calls run in task context outside network execution. */
-int netdev_hotplug_attach(const struct reliefnt_netdev_ops *ops, void *context,
-                          uint32_t *out_ifindex);
-int netdev_hotplug_detach(uint32_t ifindex);
-void netdev_hotplug_carrier_changed(uint32_t ifindex);
-
-/** @brief Reserve a software link index using the hardware registry's allocator.
- * @param requested Exact positive index, or zero for an allocated index.
- * @param out_ifindex Selected index. @return Zero, -EBUSY or -EOVERFLOW.
- * An exact index may be used only if no currently registered hardware claims it.
- */
-int netdev_allocate_ifindex(uint32_t requested, uint32_t *out_ifindex);
+int netdev_link_ready(struct net_device *dev);
+void netdev_describe(struct net_device *dev, struct netdev_identity *out);
+int netdev_driver_info(struct net_device *dev, struct ethtool_drvinfo *out);
+int netdev_transmit_frame(struct net_device *dev, const void *bytes, uint32_t length);
+int netdev_receive_frame(struct net_device *dev, void *frame, uint32_t capacity, uint32_t *out);
 
 /** @brief Return the smallest live NIC index greater than after.
  * @param after Previous index, or zero. @return The next index or zero.
@@ -63,6 +48,11 @@ bool netdev_rx_is_polling(uint32_t ifindex);
  * Task context under network execution; consumers revalidate with netdev_poll.
  */
 uint32_t netdev_rx_take(uint32_t after);
+/** @brief Query one live provider under its owner pin.
+ * @param ifindex Stable network index. @param out Initialized driver information.
+ * @return Zero, -ENODEV or -EOPNOTSUPP. Task context, no reference escapes.
+ */
+int netdev_get_drvinfo(uint32_t ifindex,struct ethtool_drvinfo *out);
 /** @brief Query carrier readiness of the exact NIC.
  * @param ifindex Stable NIC index. @return Nonzero only when ready.
  */
@@ -93,7 +83,7 @@ int netdev_poll_notified(uint32_t ifindex, void *frame, uint32_t capacity, uint3
 /** @brief Copy an exact NIC identity, clearing the output if absent.
  * @param ifindex Stable NIC index. @param out Caller-owned nullable output.
  */
-void netdev_get_info(uint32_t ifindex, struct e1000_info *out);
+void netdev_get_info(uint32_t ifindex, struct netdev_identity *out);
 /** @brief Copy counters observed for the exact NIC, or zeros if absent.
  * @param ifindex Stable NIC index. @param out Caller-owned nullable output.
  */
@@ -102,7 +92,7 @@ void netdev_counters(uint32_t ifindex, struct net_proc_counters *out);
 /** @brief Notify the network stack after a NIC becomes visible.
  * @param ifindex Newly published stable index. Caller owns network execution.
  */
-void net_device_attached(uint32_t ifindex);
+int net_device_attached(uint32_t ifindex);
 /** @brief Notify the network stack after a NIC has been removed.
  * @param ifindex Removed stable index. Caller owns network execution.
  */

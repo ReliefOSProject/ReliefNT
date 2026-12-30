@@ -1,8 +1,0 @@
-# SPDX-License-Identifier: Apache-2.0
-config USB_RTL8153
-	bool "Realtek RTL8153 USB Ethernet"
-	depends on USB_XHCI_HCD
-	default y
-	help
-	  Enable Realtek RTL8153 USB Gigabit Ethernet adapters on xHCI hosts.
-	  The Ethernet provider is builtin and is shared by any xHCI module.

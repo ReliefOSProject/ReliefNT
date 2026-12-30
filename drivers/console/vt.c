@@ -1,5 +1,5 @@
 #include "internal.h"
-#include <reliefnt/workqueue.h>
+#include <linux/workqueue.h>
 
 /**
  * @brief Save the graphical framebuffer before a text VT paints over it.
@@ -249,6 +249,10 @@ static bool console_restore_graphic_frame(uint32_t number)
  */
 static void fb_console_store_output(struct console_vt_text *screen, const char *bytes, size_t length)
 {
+    if (!screen->bytes) {
+        screen->bytes = kernel_malloc(CONSOLE_VT_TEXT_CAP);
+        if (!screen->bytes) return;
+    }
     while (length) {
         if (screen->length == CONSOLE_VT_TEXT_CAP) {
             size_t drop = 4096u;
@@ -275,12 +279,11 @@ static bool console_vt_visible(uint32_t number)
 }
 
 /** @brief Present accumulated scroll damage under workqueue execution ownership.
- * @param work Permanent display work. @param context Unused NULL.
+ * @param work Permanent display work.
  */
-static void console_vt_present_scroll(struct kernel_work *work, void *context)
+static void console_vt_present_scroll(struct work_struct *work)
 {
     (void)work;
-    (void)context;
     scroll_present_queued = false;
     if (console_vt_visible(console_active_vt) && fb_console_scroll_pending()) {
         last_scroll_present_tick = time_ticks();
@@ -288,7 +291,7 @@ static void console_vt_present_scroll(struct kernel_work *work, void *context)
     }
 }
 
-static struct kernel_work scroll_present_work = KERNEL_WORK_INIT(console_vt_present_scroll, NULL);
+static DECLARE_DELAYED_WORK(scroll_present_work, console_vt_present_scroll);
 
 /**
  * @brief Append terminal output and render it without publishing the screen.
@@ -317,7 +320,7 @@ void console_vt_flush(uint32_t number)
          * repeated scrolls, bound framebuffer writes to one per clock tick. */
         if (tick && tick == last_scroll_present_tick) {
             if (!scroll_present_queued)
-                scroll_present_queued = kernel_queue_delayed_work(&scroll_present_work, 1);
+                scroll_present_queued = schedule_delayed_work(&scroll_present_work, 1);
             if (scroll_present_queued) return;
         }
         last_scroll_present_tick = tick;
@@ -358,10 +361,15 @@ void console_vt_activate(uint32_t number, bool graphical)
     if (!console_active_vt) {
         struct console_vt_text *boot_screen = &vt_text[0];
         boot_screen->length = 0;
-        for (size_t index = console_log_replay_start();
-             index < log_len && boot_screen->length < CONSOLE_VT_TEXT_CAP; ++index)
-            boot_screen->bytes[boot_screen->length++] =
-                log_buffer[(log_start + index) % CONSOLE_LOG_CAP];
+        size_t start = console_log_replay_start();
+        if (start < log_len) {
+            size_t offset = (log_start + start) % CONSOLE_LOG_CAP;
+            size_t len = log_len - start;
+            size_t first = CONSOLE_LOG_CAP - offset;
+            if (first > len) first = len;
+            fb_console_store_output(boot_screen, log_buffer + offset, first);
+            if (first < len) fb_console_store_output(boot_screen, log_buffer, len - first);
+        }
     }
     if (console_vt_graphical && !graphical) console_save_graphic_frame();
     fb_console_hide_tty_cursor();
@@ -407,4 +415,23 @@ int console_prepare_vt(bool graphical)
     if (!console_vga_text_mode) return 0;
     if (console_vt_graphical && !graphical) console_save_graphic_frame();
     return vga_console_switch(graphical);
+}
+
+void console_vt_deallocate(uint32_t number)
+{
+    if (!number || number > CONSOLE_VT_COUNT || number == console_active_vt) return;
+    struct console_vt_text *text = &vt_text[number - 1];
+    kernel_free(text->bytes);
+    *text = (struct console_vt_text){0};
+    for (unsigned int i = 0; i < 2; i++) {
+        struct console_vt_surface *surface = &console_vt_surfaces[number - 1][i];
+        kernel_free(surface->frame.pixels);
+        *surface = (struct console_vt_surface){0};
+    }
+}
+
+void console_vt_dimensions(unsigned int *cols, unsigned int *rows)
+{
+    *cols = !console_vga_text_mode && fb_cols ? fb_cols : 80;
+    *rows = !console_vga_text_mode && fb_rows ? fb_rows : 25;
 }

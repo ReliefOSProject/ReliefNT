@@ -1,7 +1,7 @@
 #include <reliefnt/syscall_internal.h>
 #include <reliefnt/syscall.h>
 #include <reliefnt/time.h>
-#include <reliefnt/futex.h>
+#include <linux/futex.h>
 #include <reliefnt/heap.h>
 #include <reliefnt/mm.h>
 #ifdef CONFIG_SWAP
@@ -15,6 +15,8 @@
 #include <reliefnt/usercopy.h>
 #include <reliefos/fs_abi.h>
 #include <linux/errno.h>
+#include <linux/stat.h>
+#include <linux/uio.h>
 #include <reliefnt/file_limits.h>
 #include <reliefnt/fuse.h>
 #include "vector_internal.h"
@@ -37,7 +39,7 @@ struct regular_io_page {
 /** A task owns this stage from admission until provider completion or drain. */
 struct regular_io_stage {
     struct regular_io_stage *next;
-    struct task *task;
+    struct task_struct *task;
     uint64_t address;
     uint32_t length, consumed, pages;
     bool writing;
@@ -52,7 +54,7 @@ static struct regular_io_stage *regular_io_stages;
 /** @brief Find the current task's owned stage under execution ownership.
  * @param task Live task. @return Borrowed stage or NULL.
  */
-static struct regular_io_stage *regular_stage_find(const struct task *task)
+static struct regular_io_stage *regular_stage_find(const struct task_struct *task)
 {
     for (struct regular_io_stage *s = regular_io_stages; s; s = s->next)
         if (s->task == task) return s;
@@ -62,7 +64,7 @@ static struct regular_io_stage *regular_stage_find(const struct task *task)
 /** @brief Retire staged bytes and original frame references after I/O drains.
  * @param task Execution-owned owner, nullable. No provider callback is made.
  */
-void task_regular_io_stage_cancel(struct task *task)
+void task_regular_io_stage_cancel(struct task_struct *task)
 {
     struct regular_io_stage **link = &regular_io_stages;
     while (*link && (*link)->task != task) link = &(*link)->next;
@@ -86,7 +88,7 @@ void task_regular_io_stage_cancel(struct task *task)
  * @return Zero, contention, or negative EFAULT/ENOMEM. No provider request exists on entry.
  * User pages must already be prepared for this outer-writer boundary.
  */
-static int regular_stage_begin(struct task *task, uint64_t address,
+static int regular_stage_begin(struct task_struct *task, uint64_t address,
                                uint32_t length, bool writing)
 {
     if (!length || length > REGULAR_IO_CHUNK || regular_stage_find(task)) return -LINUX_EFAULT;
@@ -189,13 +191,11 @@ static void regular_stage_copy_read(struct regular_io_stage *s, uint32_t count)
 
 /**
  * @brief Transfer regular-file or genuine block-node data, retaining progress across retries.
- * @param task Current task, with dispatcher-owned retry state.
- * @param file Authorized canonical OFD retaining its actual provider path.
+ * @param iocb Operation, current position and optional dispatcher-owned retry state.
+ * @param user_buffer True for an address in the user aperture.
  * @param buffer User buffer already validated by the dispatcher for count bytes.
  * @param count Requested byte count; capped at Linux MAX_RW_COUNT.
- * @param position Byte offset for positional I/O; otherwise use the shared file offset.
  * @param writing Whether to write rather than read.
- * @param positional Whether to preserve the shared file offset.
  * @return Bytes transferred, negative errno, or EAGAIN/BLOCKED with saved
  * retry progress. An ordinary vector owns this element's imported metadata;
  * its parent state separately accounts for earlier completed elements.
@@ -212,18 +212,16 @@ static void regular_stage_copy_read(struct regular_io_stage *s, uint32_t count)
  * Immediately committed proc diagnostic controls need no separate flush.
  * Generated controls, including cgroup commands, do not grow a stored file.
  */
-int64_t syscall_regular_io(struct task *task, struct task_file *file, uint64_t buffer, uint64_t count,
-                           uint64_t position, bool writing, bool positional)
+static ssize_t regular_io_slice(struct kiocb *iocb, uint64_t buffer, uint64_t count,
+                                bool writing, bool user_buffer, struct block_device *block)
 {
+    struct task_struct *task = iocb->native_task;
+    struct task_file *file = task_file_from_filp(iocb->ki_filp);
+    bool positional = !iocb->native_shared_pos;
+    uint64_t position = iocb->ki_pos;
     uint64_t done = 0;
     uint64_t started = time_work_counter_us();
-    bool block = file->flags & TASK_FILE_FLAG_DEV_BLOCK;
-    if (block && (!(file->flags & TASK_FILE_FLAG_DEV_NODE) ||
-                  (file->node.flags & (STORAGE_NODE_FLAG_DEV_NODE | STORAGE_NODE_FLAG_DEV_BLOCK)) !=
-                    (STORAGE_NODE_FLAG_DEV_NODE | STORAGE_NODE_FLAG_DEV_BLOCK) ||
-                  file->node.first_cluster != STORAGE_DEV_KIND_DISK))
-        return -LINUX_EBADF;
-    bool resumable =
+    bool resumable = iocb->native_replay &&
         task->syscall_file == file &&
         (task->syscall_file_number == LINUX_SYS_READ || task->syscall_file_number == LINUX_SYS_WRITE ||
          task->syscall_file_number == LINUX_SYS_PREAD64 || task->syscall_file_number == LINUX_SYS_PWRITE64 ||
@@ -235,7 +233,7 @@ int64_t syscall_regular_io(struct task *task, struct task_file *file, uint64_t b
         return -LINUX_EAGAIN;
 #ifdef CONFIG_FUSE_FS
     if (writing && count && (file->node.flags&STORAGE_NODE_FLAG_FUSE)) {
-        int rc=fuse_file_write_lock(&file->path_ref);
+        int rc=fuse_file_write_lock(&file->filp.f_path);
         if (rc) return rc;
     }
 #endif
@@ -246,14 +244,14 @@ int64_t syscall_regular_io(struct task *task, struct task_file *file, uint64_t b
         done = task->regular_io.done;
     } else {
         if (!positional)
-            position = file->offset;
-        if (!block && writing && (file->flags & RELIEFOS_O_APPEND)) {
-            struct linux_stat_abi status;
-            int ret = vfs_path_stat(&file->path_ref,&status);
+            position = file->filp.f_pos;
+        if (!block && writing && (iocb->ki_flags & IOCB_APPEND)) {
+            struct kstat status;
+            int ret = vfs_path_stat(&file->filp.f_path,&status);
             if (ret < 0)
                 return ret;
-            if(status.st_size<0)return -LINUX_EIO;
-            position = (uint64_t)status.st_size;
+            if(status.size<0)return -LINUX_EIO;
+            position = (uint64_t)status.size;
         }
         if (position > INT64_MAX || count > (uint64_t)INT64_MAX - position)
             return -LINUX_EINVAL;
@@ -281,7 +279,7 @@ int64_t syscall_regular_io(struct task *task, struct task_file *file, uint64_t b
     uint32_t chunk = REGULAR_IO_CHUNK;
 #ifdef CONFIG_FUSE_FS
     if (file->node.flags & STORAGE_NODE_FLAG_FUSE) {
-        uint32_t limit = fuse_file_io_limit(&file->path_ref,writing);
+        uint32_t limit = fuse_file_io_limit(&file->filp.f_path,writing);
         if (limit && limit < chunk) chunk = limit;
     }
 #endif
@@ -290,7 +288,7 @@ int64_t syscall_regular_io(struct task *task, struct task_file *file, uint64_t b
         uint32_t transferred = 0;
         struct regular_io_stage *stage = NULL;
         void *io_buffer = (void *)(uintptr_t)(buffer + done);
-        if (task->kind == TASK_KIND_USER) {
+        if (user_buffer && task->kind == TASK_KIND_USER) {
             stage = regular_stage_find(task);
             if (!stage) {
                 /* The previous provider callback completed before page-in;
@@ -321,16 +319,12 @@ int64_t syscall_regular_io(struct task *task, struct task_file *file, uint64_t b
         int ret;
         if (block) {
             uint32_t disk = STORAGE_BLOCK_DISK_ID(file->node.volume_id);
-            int32_t part = STORAGE_BLOCK_PARTITION(file->node.volume_id);
-            ret = writing ? storage_disk_block_write(disk, part, position + done,
-                                                     io_buffer, length,
-                                                     &transferred)
-                          : storage_disk_block_read(disk, part, position + done,
-                                                    io_buffer, length, &transferred);
+            ret = storage_disk_block_io(block, disk, position + done, io_buffer, length,
+                                        &transferred, writing);
         } else if (writing) {
             file->read_cursor.valid = 0;
             ret = file->provider_file ? vfs_file_write(file->provider_file,position+done,
-                io_buffer,length,&transferred) : vfs_path_write(&file->path_ref,position+done,
+                io_buffer,length,&transferred) : vfs_path_write(&file->filp.f_path,position+done,
                 io_buffer,length,&transferred);
         } else if(file->provider_file) {
             file->read_cursor.valid=0;
@@ -339,7 +333,7 @@ int64_t syscall_regular_io(struct task *task, struct task_file *file, uint64_t b
             bool direct_ext = (file->flags & LINUX_O_DIRECT) &&
                 file->node.flags == STORAGE_NODE_FLAG_EXT_FAMILY;
             struct storage_read_cursor *cursor = direct_ext ? NULL : &file->read_cursor;
-            ret = vfs_path_read_cursor(&file->path_ref, position + done, io_buffer,
+            ret = vfs_path_read_cursor(&file->filp.f_path, position + done, io_buffer,
                                        length, &transferred, cursor);
         }
         if (transferred > length) {
@@ -353,11 +347,12 @@ int64_t syscall_regular_io(struct task *task, struct task_file *file, uint64_t b
         }
         done += transferred;
         if (!positional)
-            file->offset = position + done;
+            file->filp.f_pos = position + done;
         if (!block && writing && transferred) {
-            file->node=*vfs_path_node(&file->path_ref);
+            file->node=*vfs_path_node(&file->filp.f_path);
             if (position + done > file->node.size)
                 file->node.size = position + done;
+            i_size_write(file_inode(iocb->ki_filp), file->node.size);
         }
         if (resumable)
             task->regular_io.done = done;
@@ -390,17 +385,19 @@ int64_t syscall_regular_io(struct task *task, struct task_file *file, uint64_t b
             return -LINUX_EAGAIN;
         }
     }
-    if (writing && done && (file->flags & LINUX_O_DSYNC)) {
-        bool data_only=(file->flags&LINUX_O_SYNC)==LINUX_O_DSYNC;
+    if (writing && done && (iocb->ki_flags & IOCB_DSYNC)) {
+        bool data_only = !(iocb->ki_flags & IOCB_SYNC);
         int sync;
-        if (block) sync=storage_sync_disk(STORAGE_BLOCK_DISK_ID(file->node.volume_id));
+        if (block)
+            sync = iocb->ki_filp->f_op->fsync(iocb->ki_filp, position, position + done - 1,
+                                              data_only);
 #ifdef CONFIG_FUSE_FS
         else if (file->provider_file && (file->node.flags&STORAGE_NODE_FLAG_FUSE)) {
             task->fuse_daemon_eagain=false;
             sync=vfs_file_sync(file->provider_file,data_only);
         }
 #endif
-        else sync=vfs_path_sync_after_write(&file->path_ref,data_only);
+        else sync=vfs_path_sync_after_write(&file->filp.f_path,data_only);
         if (resumable && (sync==KERNEL_SYSCALL_BLOCKED ||
             (sync==-LINUX_EAGAIN && !fuse_daemon_replied_eagain(task)))) {
             task->regular_io.syncing=true;
@@ -412,13 +409,130 @@ int64_t syscall_regular_io(struct task *task, struct task_file *file, uint64_t b
             error=sync;
         }
     }
-    if (!task->vector_io && file->io_owner == task->pid)
+    if (!task->vector_io && iocb->native_replay && file->io_owner == task->pid)
         file->io_owner = 0;
     if (resumable) {
         task->regular_io.active = false;
         task->regular_io.syncing = false;
     }
+    if (done) iocb->ki_pos = position + done;
     return done ? (int64_t)done : error;
+}
+
+/** @brief Consume imported segment metadata only after the provider accepts bytes.
+ * Native replay presents exactly one stable segment. Kernel vectors use their
+ * own address space even when issued on behalf of a userspace task.
+ */
+ssize_t task_file_iter(struct kiocb *iocb, struct iov_iter *iter, bool writing,
+                       struct block_device *bdev)
+{
+    if (!iocb->native_task || iov_iter_rw(iter) != writing) return -EINVAL;
+    if (!iter_is_ubuf(iter) && !iter_is_iovec(iter) && !iov_iter_is_kvec(iter))
+        return -EOPNOTSUPP;
+    ssize_t total = 0;
+    iov_iter_advance(iter, 0);
+    while (iov_iter_count(iter)) {
+        size_t count = iov_iter_single_seg_count(iter);
+        if (!count) return total ? total : -EINVAL;
+        void *base = iter_is_ubuf(iter) ? iter->ubuf : iter_is_iovec(iter) ?
+                     iter_iov(iter)->iov_base : iter->kvec->iov_base;
+        uintptr_t address;
+        if (__builtin_add_overflow((uintptr_t)base, iter->iov_offset, &address) ||
+            count > UINTPTR_MAX - address) return total ? total : -EFAULT;
+        ssize_t done = regular_io_slice(iocb, address, count, writing, user_backed_iter(iter), bdev);
+        if (done <= 0) return total ? total : done;
+        if ((size_t)done > count) return total ? total : -EIO;
+        iov_iter_advance(iter, done);
+        total += done;
+        if ((size_t)done < count) break;
+    }
+    return total;
+}
+
+static ssize_t regular_read_iter(struct kiocb *iocb, struct iov_iter *to)
+{
+    return task_file_iter(iocb, to, false, NULL);
+}
+
+static ssize_t regular_write_iter(struct kiocb *iocb, struct iov_iter *from)
+{
+    return task_file_iter(iocb, from, true, NULL);
+}
+
+/** @brief Use current provider size for END, DATA and HOLE, including unlinked files. */
+static loff_t regular_llseek(struct file *filp, loff_t offset, int whence)
+{
+    struct task_file *file = task_file_from_filp(filp);
+    if (whence < 0 || whence > 4) return -EINVAL;
+    loff_t base = whence == RELIEFOS_SEEK_CUR ? filp->f_pos : 0;
+    if (whence >= RELIEFOS_SEEK_END) {
+        struct kstat status;
+        int rc = vfs_path_stat(&file->filp.f_path, &status);
+        if (rc) return rc;
+        if (status.size < 0) return -EIO;
+        i_size_write(file_inode(filp), status.size);
+        if (whence == RELIEFOS_SEEK_END) base = status.size;
+        else {
+            if (offset < 0) return -EINVAL;
+            if (offset >= status.size) return -ENXIO;
+            if (whence == 4) offset = status.size;
+        }
+    }
+    loff_t position;
+    if (__builtin_add_overflow(base, offset, &position) || position < 0) return -EINVAL;
+    if (filp->f_pos != position) file->read_cursor.valid = 0;
+    filp->f_pos = position;
+    return position;
+}
+
+static const struct file_operations regular_fops = {
+    .read_iter = regular_read_iter, .write_iter = regular_write_iter, .llseek = regular_llseek,
+};
+
+/** @brief Initialize the embedded inode and operations without publishing a second OFD. */
+void task_regular_file_init(struct task_file *file)
+{
+    task_file_init_filp(file);
+    struct file *filp = &file->filp;
+    if (filp->f_op) return;
+    const struct storage_node *node = &file->node;
+    filp->f_inode->i_mode = file->flags & TASK_FILE_FLAG_DEV_BLOCK ? S_IFBLK : S_IFREG;
+    filp->f_inode->i_ino = node->inode_generation ? node->inode_generation :
+        node->entry_id ? node->entry_id : node->first_cluster ? node->first_cluster : 1;
+    i_size_write(filp->f_inode, node->size);
+    filp->f_mode |= FMODE_OPENED;
+    if (filp->f_mode & FMODE_PATH) return;
+    filp->f_mode |= FMODE_ATOMIC_POS | FMODE_CAN_READ | FMODE_CAN_WRITE;
+    filp->f_op = &regular_fops;
+}
+
+/** @brief Bridge one admitted syscall segment into the same synchronous iterator operations. */
+int64_t syscall_regular_io(struct task_struct *task, struct task_file *file, uint64_t buffer, uint64_t count,
+                           uint64_t position, bool writing, bool positional)
+{
+    if (!task || !file || (file->flags & TASK_FILE_FLAG_PATH)) return -EBADF;
+    task_regular_file_init(file);
+    struct file *filp = &file->filp;
+    if (filp->f_op != &regular_fops) {
+        loff_t offset = position;
+        loff_t *pos = positional ? &offset : &filp->f_pos;
+        if (positional && !(filp->f_mode & (writing ? FMODE_PWRITE : FMODE_PREAD))) return -ESPIPE;
+        return writing ? vfs_write(filp, (const char __user *)(uintptr_t)buffer, count, pos) :
+                         vfs_read(filp, (char __user *)(uintptr_t)buffer, count, pos);
+    }
+    struct kiocb iocb = {.ki_filp = filp, .ki_pos = positional ? (loff_t)position : filp->f_pos,
+        .ki_flags = iocb_flags(filp) | (writing ? IOCB_WRITE : 0),
+        .native_task = task, .native_shared_pos = !positional, .native_replay = true};
+    if (task->vector_io) {
+        int rc = kiocb_set_rw_flags(&iocb, (rwf_t)task->vector_io->args[5], writing);
+        if (rc) return rc;
+    }
+    struct iov_iter iter;
+    iov_iter_ubuf(&iter, writing ? ITER_SOURCE : ITER_DEST, (void *)(uintptr_t)buffer,
+                  count < MAX_RW_COUNT ? count : MAX_RW_COUNT);
+    ssize_t (*op)(struct kiocb *, struct iov_iter *) =
+        writing ? filp->f_op->write_iter : filp->f_op->read_iter;
+    return op ? op(&iocb, &iter) : -EINVAL;
 }
 
 #ifdef CONFIG_SWAP
@@ -430,7 +544,7 @@ int64_t syscall_regular_io(struct task *task, struct task_file *file, uint64_t b
  * provider request, graph lock or PMM lock retained. Re-entry revalidates the
  * current slice and preserves the OFD offset and any already copied prefix.
  */
-int64_t syscall_regular_read_reclaim(struct task *task, const struct trap_frame *frame)
+int64_t syscall_regular_read_reclaim(struct task_struct *task, const struct trap_frame *frame)
 {
     if (!task || task != sched_current_task() || !frame ||
         frame->rax != LINUX_SYS_READ || frame->rip < 2 ||

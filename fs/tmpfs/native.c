@@ -82,7 +82,7 @@ static int tmpfs_native_permissions(struct storage_volume *volume,const struct s
  * @param out Required caller-owned stat output, unspecified on error.
  * @return Zero or native inode errno; execution ownership required, no I/O.
  */
-static int tmpfs_native_stat(struct storage_volume *volume,const struct storage_node *node,struct linux_stat_abi *out)
+static int tmpfs_native_stat(struct storage_volume *volume,const struct storage_node *node,struct kstat *out)
 { return tmpfs_stat(volume->tmpfs,node->first_cluster,out); }
 /** @brief Store authorized times of the actual builtin memory inode.
  * @param volume Borrowed pinned instance. @param node Actual retained inode.
@@ -101,7 +101,7 @@ static int tmpfs_native_utimens(struct storage_volume *volume,const struct stora
  * @return Zero or native metadata/I/O errno. Execution ownership required;
  * no graph/module lock spans bitmap/group reads, output unspecified on error.
  */
-static int tmpfs_native_statfs(struct storage_volume *volume,struct linux_statfs_abi *value)
+static int tmpfs_native_statfs(struct storage_volume *volume,struct kstatfs *value)
 {
     tmpfs_statfs(volume->tmpfs,value);return 0;
 }
@@ -193,7 +193,7 @@ static int tmpfs_native_create_tmpfile(struct storage_volume *volume,const struc
 {
     (void)parent;(void)umask;
     *pin=NULL;
-    int rc=tmpfs_create_tmpfile(volume->tmpfs,LINUX_S_IFREG|(value->mode&07777),value,out);
+    int rc=tmpfs_create_tmpfile(volume->tmpfs,S_IFREG|(value->mode&07777),value,out);
     if(rc)return rc;
     struct storage_inode_ref *reference=NULL;
     rc=storage_inode_get(out,&reference);

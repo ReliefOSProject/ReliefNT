@@ -4,8 +4,8 @@
 The golden file records, for every struct/union defined in the exported
 UAPI surface: sizeof, align and every member offset, plus the numeric
 value of the load-bearing constants (ioctl numbers, magics, versions).
-The original golden is immutable. Reviewed driver ABI v2 additions are recorded
-separately, so both the v1 prefix and the exact v2 extension remain checked.
+The historical snapshot is immutable. The baseline explicitly records retired
+driver, GPU, VT and evdev controls and the one retained uname selector.
 
 Layout data comes from clang's record-layout dump of a probe TU that
 instantiates every discovered wire struct, so new structs are picked up
@@ -21,35 +21,29 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 GOLDEN = ROOT / "tools/tests/abi_layout_golden.json"
-DRIVER_V2 = ROOT / "tools/tests/fixtures/driver-api-v2.json"
 
 # Headers that hold user/kernel wire contracts (pre- and post-split).
 WIRE_HEADERS = [
     "uapi/reliefos/auth_user.h", "uapi/reliefos/fs_abi.h",
-    "reliefos/audio.h", "reliefos/auth.h", "reliefos/device.h",
-    "reliefos/driver.h", "reliefos/elf_abi.h", "reliefos/gpu.h", "reliefos/inputm.h",
-    "reliefos/net.h", "reliefos/pty.h", "reliefos/signal.h",
+    "reliefos/audio.h", "reliefos/auth.h",
+    "reliefos/elf_abi.h", "reliefos/inputm.h",
+    "reliefos/net.h", "reliefos/signal.h",
     "reliefos/startup.h", "reliefos/system.h",
     # split targets, once they exist
-    "uapi/reliefos/audio_abi.h", "uapi/reliefos/auth_abi.h", "uapi/reliefos/device_abi.h",
-    "uapi/reliefos/driver_abi.h", "uapi/reliefos/gpu_abi.h", "uapi/reliefos/inputm_abi.h",
+    "uapi/reliefos/audio_abi.h", "uapi/reliefos/auth_abi.h",
+    "uapi/reliefos/inputm_abi.h", "uapi/reliefos/prctl.h",
     "uapi/reliefos/net_abi.h",
     "uapi/reliefos/system_abi.h",
-    "uapi/reliefos/pty_abi.h", "uapi/reliefos/signal_abi.h",
+    "uapi/reliefos/signal_abi.h",
 ]
 
 # Numeric constants whose value is ABI (ioctl/magic/version/enum encodings).
 CONSTANTS = [
-    "RELIEFOS_DRIVER_MODULE_MAGIC", "RELIEFOS_DRIVER_ABI_VERSION",
-    "RELIEFOS_DRIVER_CONTROL_IOCTL",
-    "RELIEFOS_VT_GETGENERATION", "RELIEFOS_EVIOCSVT",
-    "RELIEFOS_IOCTL_GPU_INFO", "RELIEFOS_IOCTL_GPU_CREATE", "RELIEFOS_IOCTL_GPU_DESTROY",
-    "RELIEFOS_IOCTL_GPU_RENDER", "RELIEFOS_IOCTL_GPU_DIAGNOSTICS",
+    "RELIEFOS_PR_SET_UNAME_LINUX",
     "RELIEFOS_AUTH_ROLE_NONE", "RELIEFOS_AUTH_ROLE_USER", "RELIEFOS_AUTH_ROLE_ADMIN",
     "RELIEFOS_AUTH_USER_DISABLED", "RELIEFOS_AUTH_UPDATE_ROLE", "RELIEFOS_AUTH_UPDATE_FLAGS",
     "RELIEFOS_PERF_MAX_CPUS",
     "RELIEFOS_TASK_AFFINITY_GET", "RELIEFOS_TASK_AFFINITY_SET",
-    "RELIEFOS_PTY_NCCS", "RELIEFOS_PTY_PATH_LEN",
     "RELIEFOS_INPUTM_MAX_PROVIDERS", "RELIEFOS_INPUTM_MAX_CANDIDATES",
     "RELIEFOS_FS_TYPE_FILE", "RELIEFOS_FS_TYPE_DIR",
 ]
@@ -175,7 +169,7 @@ def collect(structs):
 
 
 def expected_baseline():
-    """Keep the original wire ABI and append only the reviewed v2 services."""
+    """Keep the retained wire ABI exact across the Linux device migration."""
     baseline = json.loads(GOLDEN.read_text())
     # The private management ioctl was removed after its callers migrated to sockets
     # and procfs. Keep the historical snapshot intact for ABI review.
@@ -185,16 +179,15 @@ def expected_baseline():
             "reliefos_dynamic_launch", "reliefos_elf_abi_note",
         }:
             del baseline["layout"][record]
-    extension = json.loads(DRIVER_V2.read_text())
-    api = baseline["layout"]["reliefos_driver_kernel_api"]
-    assert baseline["consts"]["RELIEFOS_DRIVER_ABI_VERSION"] == 1, "v1 golden changed"
-    assert api["size"] == extension["prefix_size"] == 168, "v1 prefix changed"
-    assert api["align"] == extension["align"], "driver API alignment changed"
-    assert [offset for offset, _ in extension["members"]] == list(
-        range(extension["prefix_size"], extension["size"], 8)), "invalid v2 extension"
-    api["members"].extend(extension["members"])
-    api["size"] = extension["size"]
-    baseline["consts"]["RELIEFOS_DRIVER_ABI_VERSION"] = extension["abi_version"]
+    for name in ("RELIEFOS_PTY_NCCS", "RELIEFOS_PTY_PATH_LEN", "RELIEFOS_DRIVER_MODULE_MAGIC", "RELIEFOS_DRIVER_ABI_VERSION",
+                 "RELIEFOS_DRIVER_CONTROL_IOCTL", "RELIEFOS_EVIOCSVT", "RELIEFOS_VT_GETGENERATION",
+                 "RELIEFOS_IOCTL_GPU_INFO", "RELIEFOS_IOCTL_GPU_CREATE", "RELIEFOS_IOCTL_GPU_RENDER",
+                 "RELIEFOS_IOCTL_GPU_DESTROY", "RELIEFOS_IOCTL_GPU_DIAGNOSTICS"):
+        del baseline["consts"][name]
+    for name in tuple(baseline["layout"]):
+        if name == "reliefos_pty_winsize" or name.startswith(("reliefos_driver_", "reliefos_gpu_", "reliefos_device_")):
+            del baseline["layout"][name]
+    baseline["consts"]["RELIEFOS_PR_SET_UNAME_LINUX"] = 0x52550001
     return baseline
 
 
@@ -235,7 +228,7 @@ def main():
             print("  " + line)
         raise SystemExit(1)
     print(f"PASS ABI layout: {len(current['layout'])} records, "
-          f"{len(current['consts'])} constants; v1 prefix and reviewed driver ABI v2")
+          f"{len(current['consts'])} constants, Linux device interfaces")
 
 
 if __name__ == "__main__":

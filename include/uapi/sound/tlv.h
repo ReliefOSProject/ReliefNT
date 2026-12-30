@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0+ WITH Linux-syscall-note */
 
 /*
- * Source: Linux v6.14 include/uapi/sound/tlv.h
- * https://raw.githubusercontent.com/torvalds/linux/v6.14/include/uapi/sound/tlv.h
- * SHA256: 74b97d2cae70e67fd7bc5750dd46e0b9976d390fb817d98630df6ba9c2d33d61
+ * Source: Linux v6.12 include/uapi/sound/tlv.h
+ * https://raw.githubusercontent.com/torvalds/linux/v6.12/include/uapi/sound/tlv.h
+ * SHA256: cf7dffa99cf38f1459aff4b741e27b298c31f864d3e4bb30b07ce55a33213584
  */
 
 #ifndef __UAPI_SOUND_TLV_H
@@ -23,8 +23,6 @@
 #define SNDRV_CTL_TLVT_CHMAP_FIXED	0x101	/* fixed channel position */
 #define SNDRV_CTL_TLVT_CHMAP_VAR	0x102	/* channels freely swappable */
 #define SNDRV_CTL_TLVT_CHMAP_PAIRED	0x103	/* pair-wise swappable */
-
-#define SNDRV_CTL_TLVT_FCP_CHANNEL_LABELS	0x110	/* channel labels */
 
 /*
  * TLV structure is right behind the struct snd_ctl_tlv:

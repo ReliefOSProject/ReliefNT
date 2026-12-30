@@ -16,7 +16,7 @@
  * this call; restores prior async state without clearing mutation markers.
  * No graph/module lock spans callbacks; all temporary ownership is retired.
  */
-int vfs_kernel_read(struct vfs_namespace *ns,const char *name,uint64_t offset,
+int vfs_kernel_read(struct mnt_namespace *ns,const char *name,uint64_t offset,
                     void *buffer,uint32_t capacity,uint32_t *read);
 
 /** @brief Read the observed size of a trusted regular file into owned pages.
@@ -32,7 +32,7 @@ int vfs_kernel_read(struct vfs_namespace *ns,const char *name,uint64_t offset,
  * async state without clearing an existing/newly admitted mutation marker;
  * path/open/code pins retire after I/O. No graph/module lock spans callbacks.
  */
-int vfs_kernel_read_file(struct vfs_namespace *ns,const char *name,const void **data,size_t *length);
+int vfs_kernel_read_file(struct mnt_namespace *ns,const char *name,const void **data,size_t *length);
 
 /** @brief Read one captured regular file after bounding its observed size.
  * @param ns Borrowed initialized namespace under execution ownership.
@@ -45,7 +45,7 @@ int vfs_kernel_read_file(struct vfs_namespace *ns,const char *name,const void **
  * lifetime rules as vfs_kernel_read_file. Release with vfs_kernel_file_free.
  * Concurrent writers may change content, but cannot increase the read bound.
  */
-int vfs_kernel_read_file_bounded(struct vfs_namespace *ns, const char *name,
+int vfs_kernel_read_file_bounded(struct mnt_namespace *ns, const char *name,
                                  size_t limit, const void **data, size_t *length);
 
 /** @brief Consume a page buffer returned by vfs_kernel_read_file.
@@ -65,7 +65,7 @@ void vfs_kernel_file_free(const void *data,size_t length);
  * any existing/new mutation latch to prevent caller replay. No
  * graph/module lock spans callbacks and every intermediate path is retired.
  */
-int vfs_kernel_lookup(struct vfs_namespace *ns,const char *name,unsigned flags,struct vfs_lookup_result *out);
+int vfs_kernel_lookup(struct mnt_namespace *ns,const char *name,unsigned flags,struct vfs_lookup_result *out);
 
 /** @brief Create a trusted root-owned directory in the visible namespace.
  * @param ns Borrowed initialized namespace. @param name Absolute kernel path.
@@ -76,7 +76,7 @@ int vfs_kernel_lookup(struct vfs_namespace *ns,const char *name,unsigned flags,s
  * clearing the outer mutation latch, paths/providers
  * retained across callbacks without any graph/module lock.
  */
-int vfs_kernel_mkdir(struct vfs_namespace *ns,const char *name,uint32_t mode);
+int vfs_kernel_mkdir(struct mnt_namespace *ns,const char *name,uint32_t mode);
 
 /** @brief Replace a trusted regular file through one retained inode/writer lease.
  * @param ns Borrowed initialized namespace. @param name Absolute kernel path.
@@ -91,7 +91,7 @@ int vfs_kernel_mkdir(struct vfs_namespace *ns,const char *name,uint32_t mode);
  * writer/path/provider pin retires on all exits,
  * with no graph/module lock spanning callbacks.
  */
-int vfs_kernel_write_file(struct vfs_namespace *ns,const char *name,const void *buffer,uint32_t length);
+int vfs_kernel_write_file(struct mnt_namespace *ns,const char *name,const void *buffer,uint32_t length);
 
 /** @brief Unlink the actual trusted directory member, leaving its target alone.
  * @param ns Borrowed initialized namespace. @param name Absolute kernel path.
@@ -100,5 +100,5 @@ int vfs_kernel_write_file(struct vfs_namespace *ns,const char *name,const void *
  * ownership required. Storage context is restored and all paths/providers are
  * retained through callbacks then retired, without graph/module locks.
  */
-int vfs_kernel_unlink(struct vfs_namespace *ns,const char *name);
+int vfs_kernel_unlink(struct mnt_namespace *ns,const char *name);
 #endif

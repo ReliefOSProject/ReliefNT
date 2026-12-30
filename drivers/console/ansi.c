@@ -1,5 +1,5 @@
+#include <linux/vt_kern.h>
 #include "internal.h"
-#include <reliefnt/pty.h>
 
 static uint32_t fb_ansi_param(uint32_t index, uint32_t fallback);
 
@@ -188,7 +188,7 @@ static void fb_ansi_reply(const char *text)
     uint32_t vt = fb_console_render_vt ? fb_console_render_vt : console_active_vt;
     size_t length = 0;
     while (text[length]) ++length;
-    if (vt && vt <= CONSOLE_VT_COUNT) pty_vt_reply(vt, text, length);
+    if (vt && vt <= CONSOLE_VT_COUNT) respond_string(vt, text, length);
 }
 
 static char *fb_ansi_decimal(char *text, uint32_t n)

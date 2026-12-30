@@ -1,3 +1,4 @@
+#include <reliefnt/lock.h>
 #include "../../block/core/storage_internal.h"
 #include <reliefnt/shmem_page.h>
 
@@ -51,8 +52,8 @@ int storage_tmpfs_fallocate(struct storage_node *node,uint32_t mode,uint64_t off
     struct storage_volume *previous=NULL;int rc=storage_select_node_volume(node,&previous);
     if(!rc)rc=g_storage.tmpfs ? tmpfs_fallocate(g_storage.tmpfs,node->first_cluster,mode,offset,length) : -2;
     if(!rc) {
-        struct linux_stat_abi value;rc=tmpfs_stat(g_storage.tmpfs,node->first_cluster,&value);
-        if(!rc)node->size=value.st_size;
+        struct kstat value;rc=tmpfs_stat(g_storage.tmpfs,node->first_cluster,&value);
+        if(!rc)node->size=value.size;
     }
     storage_restore_volume(previous);kernel_execution_unlock_irqrestore(flags);return rc;
 }

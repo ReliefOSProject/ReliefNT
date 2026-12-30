@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-obj-y := interface/ ipv4/ ipv6/ link/ namespace/ socket/ tcp/ core.o input.o utility.o proc.o
-obj-$(CONFIG_WLAN) += wireless/
+obj-y := core/ ethernet/ interface/ ipv4/ ipv6/ link/ socket/ tcp/ core.o input.o utility.o proc.o
+obj-$(CONFIG_PROC_SYSCTL) += sysctl_net.o
+obj-$(CONFIG_CFG80211) += wireless/
 
 include $(srctree)/scripts/Makefile.module
