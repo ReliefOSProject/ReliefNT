@@ -5,9 +5,9 @@ Realtek PCIe 以太网驱动
 设备与配置
 ==========
 
-``drivers/net/r8169/`` 提供 ReliefNT 原生网卡驱动。``CONFIG_R8169`` 为
+``drivers/net/ethernet/realtek/`` 提供 ReliefNT 原生网卡驱动。``CONFIG_R8169`` 为
 tristate，``make defconfig`` 默认选择 ``y``。选择 ``m`` 生成
-``drivers/net/r8169/r8169.ko``，由普通 ``modprobe`` 根据 PCI 别名加载。
+``drivers/net/ethernet/realtek/r8169.ko``，由普通 ``modprobe`` 根据 PCI 别名加载。
 
 设备表包含 ``10ec:8168`` 和 ``10ec:8125``。驱动进一步读取 TxConfig
 中的硬件版本，分别选择初始化、PHY 和固件流程。
