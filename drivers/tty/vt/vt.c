@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <linux/err.h>
+#include <linux/console.h>
+#include "../../console/internal.h"
 #include <linux/compiler.h>
 #include <linux/init.h>
 #include <linux/major.h>
@@ -140,6 +142,25 @@ void vt_sysfs_notify(void)
     if (tty0dev) sysfs_notify(&tty0dev->kobj, NULL, "active");
 }
 
+static struct tty_driver *vt_console_device(struct console *con, int *index)
+{
+    *index = con->index ? con->index - 1 : READ_ONCE(fg_console);
+    return *index < MAX_NR_CONSOLES ? console_driver : NULL;
+}
+
+static void vt_console_print(struct console *con, const char *text, unsigned int count)
+{
+    if (!con->index || con->index == READ_ONCE(fg_console) + 1)
+        console_emit_display(text, count);
+    else if (con->index <= MAX_NR_CONSOLES)
+        console_vt_write(con->index, text, count);
+}
+
+static struct console vt_console_driver = {
+    .name = "tty", .index = -1, .flags = CON_PRINTBUFFER,
+    .write = vt_console_print, .device = vt_console_device,
+};
+
 static int __init vty_init(void)
 {
     struct tty_driver *drv = tty_alloc_driver(MAX_NR_CONSOLES, TTY_DRIVER_REAL_RAW);
@@ -158,7 +179,10 @@ static int __init vty_init(void)
     if (rc) goto fail;
     console_driver = drv;
     rc = tty_register_auxiliary(MKDEV(TTY_MAJOR, 0), "tty0", &tty_fops, tty0_groups, &tty0dev);
-    if (!rc) return 0;
+    if (!rc) {
+        register_console(&vt_console_driver);
+        return 0;
+    }
     console_driver = NULL;
     tty_unregister_driver(drv);
 fail: ;

@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+#include <linux/capability.h>
 #include <linux/jiffies.h>
 #include <linux/uaccess.h>
 #include "tty.h"
@@ -39,6 +40,13 @@ int tty_set_termios(struct tty_struct *tty, struct ktermios *new_termios)
     mutex_lock(&tty->legacy_mutex);
     struct ktermios old = tty->termios;
     tty->termios = *new_termios;
+    const struct ktermios *mask = &tty->termios_locked;
+    tty->termios.c_iflag ^= (tty->termios.c_iflag ^ old.c_iflag) & mask->c_iflag;
+    tty->termios.c_oflag ^= (tty->termios.c_oflag ^ old.c_oflag) & mask->c_oflag;
+    tty->termios.c_cflag ^= (tty->termios.c_cflag ^ old.c_cflag) & mask->c_cflag;
+    tty->termios.c_lflag ^= (tty->termios.c_lflag ^ old.c_lflag) & mask->c_lflag;
+    for (unsigned int i = 0; i < NCCS; ++i)
+        if (mask->c_cc[i]) tty->termios.c_cc[i] = old.c_cc[i];
     tty->termios.c_line = old.c_line;
     tty->termios.c_ospeed = tty_termios_baud_rate(&tty->termios);
     tty->termios.c_ispeed = tty_termios_input_baud_rate(&tty->termios);
@@ -100,6 +108,21 @@ long tty_mode_ioctl(struct tty_struct *tty, unsigned int cmd, unsigned long arg)
     unsigned int val;
     int rc;
     switch (cmd) {
+    case TIOCGLCKTRMIOS: {
+        mutex_lock(&tty->legacy_mutex);
+        struct ktermios mask = tty->termios_locked;
+        mutex_unlock(&tty->legacy_mutex);
+        return copy_to_user(ptr, &mask, sizeof(struct termios)) ? -EFAULT : 0;
+    }
+    case TIOCSLCKTRMIOS: {
+        struct ktermios mask = {0};
+        if (!capable(CAP_SYS_ADMIN)) return -EPERM;
+        if (copy_from_user(&mask, ptr, sizeof(struct termios))) return -EFAULT;
+        mutex_lock(&tty->legacy_mutex);
+        tty->termios_locked = mask;
+        mutex_unlock(&tty->legacy_mutex);
+        return 0;
+    }
     case TCGETS:
     case TCGETS2:
         return copy_to_user(ptr, &tty->termios, cmd == TCGETS ?

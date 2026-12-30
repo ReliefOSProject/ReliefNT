@@ -5,6 +5,7 @@
 #include <reliefnt/export.h>
 #include <reliefnt/kmsg.h>
 #include <linux/console.h>
+#include <linux/vt_kern.h>
 #include <linux/printk.h>
 #include <linux/sprintf.h>
 
@@ -16,7 +17,7 @@ static bool log_screen = true;
 static bool log_serial = true;
 /* Kernel priorities are Linux loglevel values. Only priorities below the
  * console threshold are emitted. FATAL always reaches the emergency sink. */
-static unsigned loglevel = 7;
+int console_printk[4] = {7, 4, 1, 7};
 static uint32_t console_log_owner = UINT32_MAX;
 static uint64_t last_timestamp;
 static bool log_head_fragment;
@@ -207,7 +208,7 @@ static bool token_is(const char *token, size_t length, const char *value)
 
 void console_log_configure(const char *cmdline)
 {
-    loglevel = 7;
+    console_loglevel = 7;
     console_log_color_enabled = true;
     log_screen = log_serial = true;
     while (cmdline && *cmdline) {
@@ -215,10 +216,10 @@ void console_log_configure(const char *cmdline)
         const char *start = cmdline;
         while ((unsigned char)*cmdline > ' ') ++cmdline;
         size_t length = (size_t)(cmdline - start);
-        if (token_is(start, length, "debug")) loglevel = 8;
-        else if (token_is(start, length, "quiet")) loglevel = 4;
+        if (token_is(start, length, "debug")) console_loglevel = 8;
+        else if (token_is(start, length, "quiet")) console_loglevel = 4;
         else if (length == 10 && !__builtin_memcmp(start, "loglevel=", 9) &&
-                 start[9] >= '0' && start[9] <= '8') loglevel = (unsigned)(start[9] - '0');
+                 start[9] >= '0' && start[9] <= '8') console_loglevel = (unsigned)(start[9] - '0');
         else if (token_is(start, length, "logcolor=0")) console_log_color_enabled = false;
         else if (token_is(start, length, "logcolor=1")) console_log_color_enabled = true;
         else if (token_is(start, length, "log=screen")) { log_screen = true; log_serial = false; }
@@ -237,7 +238,7 @@ static enum console_log_level normalize_level(enum console_log_level level)
 bool console_log_enabled(enum console_log_level level)
 {
     level = normalize_level(level);
-    return level == CONSOLE_LOG_FATAL || (priorities[level] < loglevel && (log_screen || log_serial));
+    return level == CONSOLE_LOG_FATAL || (priorities[level] < (unsigned)console_loglevel && (log_screen || log_serial));
 }
 
 static bool has_component(const char *text, size_t length)
@@ -275,9 +276,10 @@ static void publish_line(enum console_log_level level, uint64_t uptime,
     record[line.length] = 0;
     if (owned) {
         log_store_bytes(record, line.length);
-        if (log_screen || level == CONSOLE_LOG_FATAL) console_emit_display(record, line.length);
+        if (!console_driver && (log_screen || level == CONSOLE_LOG_FATAL))
+            console_emit_display(record, line.length);
     }
-    if (level == CONSOLE_LOG_FATAL || log_serial)
+    if (level == CONSOLE_LOG_FATAL || log_serial || (log_screen && console_driver))
         call_console_drivers(record, line.length, !console_service_logs_only || level >= CONSOLE_LOG_WARN);
 }
 
@@ -291,7 +293,7 @@ static void console_publish(enum console_log_level level, const char *text, size
 {
     uint64_t uptime = time_uptime_us();
     bool kernel_record = priority >= 0;
-    bool display = kernel_record ? (!priority || (((unsigned)priority & 7) < loglevel &&
+    bool display = kernel_record ? (!priority || (((unsigned)priority & 7) < (unsigned)console_loglevel &&
                    (log_screen || log_serial))) : console_log_enabled(level);
     if (!display && !kernel_record) return;
     unsigned long flags;

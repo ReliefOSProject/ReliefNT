@@ -19,6 +19,7 @@ enum kernfs_node_type {
     KERNFS_FILE = 0x0002,
     KERNFS_LINK = 0x0004,
 };
+enum kernfs_root_flag { KERNFS_ROOT_EXTRA_OPEN_PERM_CHECK = 0x0002 };
 enum kernfs_node_flag {
     KERNFS_ACTIVATED = 0x0010,
     KERNFS_SUICIDAL = 0x0400,

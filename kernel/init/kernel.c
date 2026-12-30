@@ -216,6 +216,7 @@ static void __init kernel_start(uint32_t magic, uintptr_t multiboot_info)
     }
     boot.bios_identity_4g = boot_via_bios != 0;
     boot.efi_identity_amd64 = !boot.bios_identity_4g && boot.efi_boot_services_active;
+    console_setup_cmdline(boot.cmdline);
     console_log_configure(boot.cmdline);
     const struct reliefos_system_info *system = reliefnt_system_info();
     console_info("%s %s booting\n",

@@ -3,6 +3,7 @@
 #define _LINUX_VT_KERN_H
 #include <linux/console_struct.h>
 
+extern struct tty_driver *console_driver;
 int vc_allocate(unsigned int console);
 int vc_cons_allocated(unsigned int console);
 struct vc_data *vc_deallocate(unsigned int console);

@@ -46,10 +46,69 @@ void console_list_unlock(void)
 }
 EXPORT_SYMBOL(console_list_unlock);
 
+static struct {
+    char name[16], options[64];
+    int index;
+} console_cmdline[8];
+static unsigned int nr_consoles;
+static int preferred_console = -1;
+
+int add_preferred_console(char *name, int idx, char *options)
+{
+    if (!name || !*name || strlen(name) >= sizeof(console_cmdline[0].name)) return -EINVAL;
+    unsigned int i;
+    for (i = 0; i < nr_consoles; ++i)
+        if (!strcmp(name, console_cmdline[i].name) && idx == console_cmdline[i].index) break;
+    if (i >= sizeof(console_cmdline) / sizeof(console_cmdline[0])) return -E2BIG;
+    if (i == nr_consoles) ++nr_consoles;
+    memcpy(console_cmdline[i].name, name, strlen(name) + 1);
+    console_cmdline[i].index = idx;
+    size_t n = options ? strlen(options) : 0;
+    if (n >= sizeof(console_cmdline[i].options)) n = sizeof(console_cmdline[i].options) - 1;
+    if (n) memcpy(console_cmdline[i].options, options, n);
+    console_cmdline[i].options[n] = 0;
+    preferred_console = i;
+    return 0;
+}
+
+void console_setup_cmdline(const char *cmdline)
+{
+    const char *p = cmdline;
+    while (p && *p) {
+        while (*p == ' ' || *p == '\t') ++p;
+        const char *arg = p;
+        while (*p && *p != ' ' && *p != '\t') ++p;
+        if (p - arg <= 8 || memcmp(arg, "console=", 8)) continue;
+        const char *s = arg + 8;
+        char name[16] = {0}, opts[64] = {0};
+        size_t n = 0;
+        while (s < p && (*s < '0' || *s > '9') && *s != ',' && n < sizeof(name) - 1)
+            name[n++] = *s++;
+        int index = 0;
+        while (s < p && *s >= '0' && *s <= '9' && index < 32768) index = index * 10 + *s++ - '0';
+        if (index > 32767 || (s < p && *s != ',')) continue;
+        if (s < p && (size_t)(p - s - 1) < sizeof(opts)) memcpy(opts, s + 1, p - s - 1);
+        add_preferred_console(name, index, opts);
+    }
+}
+
 void register_console(struct console *con)
 {
     if (!con || !con->write || console_is_registered(con)) return;
-    if (con->setup && con->setup(con, NULL)) return;
+    char *options = NULL;
+    bool preferred = !nr_consoles && !strcmp(con->name, "tty");
+    if (!(con->flags & CON_BOOT) && nr_consoles) {
+        unsigned int i;
+        for (i = 0; i < nr_consoles; ++i)
+            if (!strcmp(console_cmdline[i].name, con->name) &&
+                (con->index < 0 || con->index == console_cmdline[i].index)) break;
+        if (i == nr_consoles) return;
+        con->index = console_cmdline[i].index;
+        preferred = (int)i == preferred_console;
+        if (console_cmdline[i].options[0]) options = console_cmdline[i].options;
+    }
+    if (con->index < 0) con->index = 0;
+    if (con->setup && con->setup(con, options)) return;
     unsigned long flags;
     console_list_lock();
     spin_lock_irqsave(&console_lock, flags);
@@ -64,10 +123,13 @@ void register_console(struct console *con)
             cur->flags &= ~(CON_ENABLED | CON_CONSDEV);
         }
     }
-    if (!console_list.first) con->flags |= CON_CONSDEV;
+    if (preferred && console_list.first)
+        hlist_entry(console_list.first, struct console, node)->flags &= ~CON_CONSDEV;
+    if (preferred || !console_list.first) con->flags |= CON_CONSDEV;
     con->flags |= CON_ENABLED;
     con->seq = first_seq;
-    hlist_add_head(&con->node, &console_list);
+    if (con->flags & CON_CONSDEV) hlist_add_head(&con->node, &console_list);
+    else hlist_add_behind(&con->node, console_list.first);
 out:
     spin_unlock_irqrestore(&console_lock, flags);
     console_list_unlock();

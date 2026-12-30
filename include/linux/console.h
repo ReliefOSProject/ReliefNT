@@ -42,6 +42,8 @@ enum con_flush_mode { CONSOLE_FLUSH_PENDING, CONSOLE_REPLAY_ALL };
 void console_sysfs_notify(void);
 void console_list_lock(void);
 void console_list_unlock(void);
+int add_preferred_console(char *name, int idx, char *options);
+void console_setup_cmdline(const char *cmdline);
 void register_console(struct console *con);
 int unregister_console(struct console *con);
 void console_start(struct console *con);

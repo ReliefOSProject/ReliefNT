@@ -13,7 +13,7 @@ static int sysfs_init_root(void)
     int rc = 0;
     mutex_lock(&sysfs_root_mutex);
     if (!sysfs_root_kn) {
-        struct kernfs_root *root = kernfs_create_root(NULL, 0, NULL);
+        struct kernfs_root *root = kernfs_create_root(NULL, KERNFS_ROOT_EXTRA_OPEN_PERM_CHECK, NULL);
         if (IS_ERR(root)) rc = PTR_ERR(root);
         else sysfs_root_kn = kernfs_root_to_node(root);
     }

@@ -8,6 +8,7 @@
 #include <linux/err.h>
 #include <linux/init.h>
 #include <linux/major.h>
+#include <linux/file.h>
 #include <linux/sprintf.h>
 #include "tty.h"
 
@@ -207,10 +208,11 @@ static struct tty_struct *tty_open_by_driver(struct inode *inode, struct file *f
     }
     if (dev == MKDEV(TTYAUX_MAJOR, 1) || dev == MKDEV(TTY_MAJOR, 0)) {
         int index = fg_console;
-        if (!console_driver || index < 0 || (unsigned int)index >= console_driver->num)
+        struct tty_driver *driver = dev == MKDEV(TTY_MAJOR, 0) ? console_driver : console_device(&index);
+        if (!driver || index < 0 || (unsigned int)index >= driver->num)
             return ERR_PTR(-ENODEV);
-        struct tty_struct *tty = console_driver->ttys[index];
-        return tty ? tty_reopen(tty) : tty_init_dev(console_driver, index);
+        struct tty_struct *tty = driver->ttys[index];
+        return tty ? tty_reopen(tty) : tty_init_dev(driver, index);
     }
     struct tty_driver *drv;
     list_for_each_entry(drv, &tty_drivers, tty_drivers) {
@@ -286,9 +288,30 @@ void tty_wakeup(struct tty_struct *tty)
 }
 EXPORT_SYMBOL_GPL(tty_wakeup);
 
+static struct tty_struct *file_tty(struct file *file);
+static DEFINE_SPINLOCK(redirect_lock);
+static struct file *redirect;
+static struct file_operations console_fops;
+
+/* The final fput may re-enter tty_release(). Hangup can hold tty_mutex. */
+static void release_redirect(struct work_struct *work)
+{
+    (void)work;
+    struct file *file = NULL;
+    spin_lock(&redirect_lock);
+    if (redirect && test_bit(TTY_HUPPED, &file_tty(redirect)->flags)) {
+        file = redirect;
+        redirect = NULL;
+    }
+    spin_unlock(&redirect_lock);
+    if (file) fput(file);
+}
+static DECLARE_WORK(redirect_work, release_redirect);
+
 void tty_vhangup(struct tty_struct *tty)
 {
     if (test_and_set_bit(TTY_HUPPED, &tty->flags)) return;
+    schedule_work(&redirect_work);
     tty_hangup_session(tty);
     if (tty->ops->hangup) tty->ops->hangup(tty);
     wake_up_interruptible_all(&tty->read_wait);
@@ -367,6 +390,27 @@ static int send_break(struct tty_struct *tty, unsigned int ms)
     return signal_pending(sched_current_task()) ? -EINTR : rc;
 }
 
+static int tioccons(struct file *file)
+{
+    if (!capable(CAP_SYS_ADMIN)) return -EPERM;
+    if (file->f_op == &console_fops) {
+        spin_lock(&redirect_lock);
+        struct file *old = redirect;
+        redirect = NULL;
+        spin_unlock(&redirect_lock);
+        if (old) fput(old);
+        return 0;
+    }
+    if (file->f_op->write_iter != tty_write) return -ENOTTY;
+    if (!(file->f_mode & FMODE_WRITE)) return -EBADF;
+    if (!(file->f_mode & FMODE_CAN_WRITE)) return -EINVAL;
+    spin_lock(&redirect_lock);
+    int rc = redirect ? -EBUSY : 0;
+    if (!rc) redirect = get_file(file);
+    spin_unlock(&redirect_lock);
+    return rc;
+}
+
 static long tty_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
     struct tty_struct *tty = file_tty(file);
@@ -378,6 +422,7 @@ static long tty_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
     int rc = tty_jobctrl_ioctl(tty, real, file, cmd, arg);
     if (rc != -ENOIOCTLCMD) return rc;
     switch (cmd) {
+    case TIOCCONS: return tioccons(file);
     case TIOCVHANGUP:
         if (!capable(CAP_SYS_ADMIN)) return -EPERM;
         tty_vhangup(tty);
@@ -401,6 +446,7 @@ static long tty_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
         break;
     }
     switch (cmd) {
+    case TIOCGLCKTRMIOS: case TIOCSLCKTRMIOS:
     case TCGETS: case TCGETS2: case TCSETS: case TCSETSW: case TCSETSF:
     case TCSETS2: case TCSETSW2: case TCSETSF2: case TIOCGWINSZ: case TIOCSWINSZ: case TIOCGDEV:
         return tty_mode_ioctl(real, cmd, arg);
@@ -552,21 +598,14 @@ release:
 
 static ssize_t redirected_tty_write(struct kiocb *iocb, struct iov_iter *from)
 {
-    struct iov_iter copy = *from;
-    ssize_t rc = tty_write(iocb, from);
-    if (rc <= 0) return rc;
-    size_t left = rc;
-    while (left) {
-        char bytes[512];
-        size_t n = copy_from_iter(bytes, left < sizeof(bytes) ? left : sizeof(bytes), &copy);
-        if (!n) break;
-        call_console_drivers(bytes, n, false);
-        left -= n;
-    }
+    spin_lock(&redirect_lock);
+    struct file *file = redirect ? get_file(redirect) : NULL;
+    spin_unlock(&redirect_lock);
+    if (!file) return tty_write(iocb, from);
+    ssize_t rc = vfs_iter_write(file, from, &file->f_pos, 0);
+    fput(file);
     return rc;
 }
-
-static struct file_operations console_fops;
 
 static struct device *consdev;
 

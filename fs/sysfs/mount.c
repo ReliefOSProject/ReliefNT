@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <linux/mm_types.h>
+#include <linux/fcntl.h>
 #include <linux/slab.h>
 #include <linux/mount.h>
 #include <linux/poll.h>
@@ -75,11 +76,21 @@ static void sysfs_key_put(void *identity)
 
 static int sysfs_open(const char *name, uint32_t flags, void **state)
 {
-    (void)flags;
     *state = NULL;
     struct kernfs_node *kn = sysfs_find_node(name);
     if (!kn) return 0;
     if (kernfs_type(kn) != KERNFS_FILE) { kernfs_put(kn); return 0; }
+    /* sysfs checks for the requested operation even for privileged opens.
+     * O_PATH only pins the node and must not require a show/store method. */
+    if (!(flags & O_PATH) && (kernfs_root(kn)->flags & KERNFS_ROOT_EXTRA_OPEN_PERM_CHECK)) {
+        const struct kernfs_ops *ops = kn->attr.ops;
+        unsigned int access = flags & O_ACCMODE;
+        if ((access != O_WRONLY && (!(kn->mode & 0444) || !ops->read)) ||
+            (access != O_RDONLY && (!(kn->mode & 0222) || !ops->write))) {
+            kernfs_put(kn);
+            return -EACCES;
+        }
+    }
     struct kernfs_open_file *of = kzalloc(sizeof(*of), GFP_KERNEL);
     if (!of) { kernfs_put(kn); return -ENOMEM; }
     of->kn = kn;
