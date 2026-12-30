@@ -25,5 +25,7 @@ msgstr "write は POSIX のバイト数の動作に従います。長さ 0 の w
 msgid "The implementation does not include USBDEVFS, IEEE 1284.4, alternate-setting selection, status ioctls, or model-specific rendering. Reads are available only for bidirectional interfaces. ReliefOS supplies a CUPS backend for the byte-stream interface. Printing over a USB printer needs a matching CUPS model or PPD. Network IPP Everywhere and DNS-SD discovery are provided by the ReliefOS CUPS and Avahi packages."
 msgstr "USBDEVFS、IEEE 1284.4、代替設定の選択、状態 ioctl、機種別レンダリングはこの実装に含まれません。read は双方向インターフェースでのみ利用できます。ReliefOS はバイトストリーム用の CUPS バックエンドを提供します。USB プリンターで印刷するには、対応する CUPS モデルまたは PPD が必要です。ネットワークの IPP Everywhere と DNS-SD 検出は ReliefOS の CUPS および Avahi パッケージが提供します。"
 
-msgid "Host regressions are in ``tools/test_usb_printer.py`` and the xHCI class and lifecycle suites. No physical printer or VMware USB printer pass-through has been validated."
-msgstr "ホスト回帰テストは ``tools/test_usb_printer.py`` と xHCI のクラス・ライフサイクルテストにあります。実機プリンターまたは VMware USB パススルーでの印刷は検証していません。"
+msgid ""
+"Host regressions are in ``tools/test_usb_printer.py`` and the xHCI class "
+"and lifecycle suites."
+msgstr "ホスト回帰テストは ``tools/test_usb_printer.py`` と xHCI のクラス・ライフサイクルテストにあります。"

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-obj-y := ethernet/ vmxnet3/
+obj-y := ethernet/ vmxnet3/ usb/
 obj-$(CONFIG_WLAN) += wireless/
 
 include $(srctree)/scripts/Makefile.module

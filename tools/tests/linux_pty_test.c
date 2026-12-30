@@ -34,8 +34,9 @@ uint8_t input_num_lock_active(void) { return keyboard_num; }
 void input_set_graphical_vt(uint32_t number) { (void)number; }
 static uint32_t shown_vt;
 static uint32_t shown_graphical;
-static char vt_written[256];
+static char vt_written[2048];
 static size_t vt_written_len;
+static unsigned vt_appends, vt_flushes;
 void console_vt_activate(uint32_t number, bool graphical)
 { shown_vt = number; shown_graphical = graphical; }
 void console_vt_write(uint32_t number, const char *text, size_t count)
@@ -45,6 +46,12 @@ void console_vt_write(uint32_t number, const char *text, size_t count)
     memcpy(vt_written + vt_written_len, text, count);
     vt_written_len += count;
 }
+void console_vt_append(uint32_t number, const char *text, size_t count)
+{
+    ++vt_appends;
+    console_vt_write(number, text, count);
+}
+void console_vt_flush(uint32_t number) { assert(number == 1); ++vt_flushes; }
 void sched_set_controlling_pty(uint32_t pid, uint32_t id)
 { assert(pid == owner.pid); owner.controlling_pty_id = id; }
 void sched_clear_controlling_pty(uint32_t id)
@@ -603,6 +610,17 @@ int main(void)
         vt_written_len = 0;
         assert(pty_write_output(1, "h\ni", 3) == 3);
         assert(vt_written_len == 4 && !memcmp(vt_written, "h\r\ni", 4));
+        assert(vt_appends == 1 && vt_flushes == 1);
+        /* The first translated CR/LF crosses the staging boundary. */
+        char lines[900];
+        memset(lines, 'x', sizeof(lines));
+        lines[511] = lines[899] = '\n';
+        vt_written_len = vt_appends = vt_flushes = 0;
+        assert(pty_write_output(1, lines, sizeof(lines)) == sizeof(lines));
+        assert(vt_appends == 2 && vt_flushes == 1 && vt_written_len == 902);
+        assert(!memcmp(vt_written, lines, 511) && !memcmp(vt_written + 511, "\r\n", 2));
+        assert(!memcmp(vt_written + 513, lines + 512, 387));
+        assert(!memcmp(vt_written + 900, "\r\n", 2));
     }
     test_devpts_binding();
     test_queue_boundaries();

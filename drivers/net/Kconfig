@@ -2,5 +2,6 @@
 menu "Network device drivers"
 source "drivers/net/ethernet/Kconfig"
 source "drivers/net/vmxnet3/Kconfig"
+source "drivers/net/usb/Kconfig"
 source "drivers/net/wireless/Kconfig"
 endmenu

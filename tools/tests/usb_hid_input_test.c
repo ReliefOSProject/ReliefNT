@@ -127,12 +127,29 @@ static void simultaneous_keypad_and_navigation(void)
 static void mouse_motion_wheel_and_disconnect(void)
 {
     struct usb_hid_state state = {0};
-    const uint8_t packet[] = {1, (uint8_t)-17, 23, (uint8_t)-1};
+    static const uint8_t descriptor[] = {
+        0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, // Generic Desktop, Mouse application
+        0x85, 0x07,                          // Report ID 7
+        0x05, 0x09, 0x19, 0x01, 0x29, 0x03, // Three button usages
+        0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x03, 0x81, 0x02,
+        0x75, 0x05, 0x95, 0x01, 0x81, 0x01, // Constant padding
+        0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x38,
+        0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x03, 0x81, 0x06,
+        0xc0
+    };
+    const uint8_t packet[] = {7, 1, (uint8_t)-17, 23, (uint8_t)-1};
+    assert(!usb_hid_mouse_parse(&state, descriptor, sizeof(descriptor) - 1, sizeof(packet)));
+    assert(!usb_hid_mouse_parse(&state, descriptor, sizeof(descriptor), sizeof(packet) - 1));
+    assert(usb_hid_mouse_parse(&state, descriptor, sizeof(descriptor), sizeof(packet)));
     struct input_event events[6];
     input_init();
     uint64_t cursor = input_evdev_cursor_now(), absolute_cursor = cursor;
 
-    usb_hid_boot_mouse(&state, packet, sizeof(packet));
+    const uint8_t other_id[] = {8, 1, 2, 3, 4};
+    usb_hid_mouse(&state, other_id, sizeof(other_id));
+    usb_hid_mouse(&state, packet, sizeof(packet) - 1);
+    assert(!input_evdev_available(STORAGE_DEV_KIND_MOUSE, cursor, 0));
+    usb_hid_mouse(&state, packet, sizeof(packet));
     assert(input_evdev_read(STORAGE_DEV_KIND_MOUSE, &cursor, events, sizeof(events), 0) ==
            sizeof(events));
     assert(events[0].type == EV_REL && events[0].code == REL_X && events[0].value == -17);
@@ -148,6 +165,11 @@ static void mouse_motion_wheel_and_disconnect(void)
     assert(events[0].type == EV_KEY && events[0].code == BTN_LEFT && events[0].value == 0);
     assert(events[1].type == EV_SYN && events[1].code == SYN_REPORT);
     assert(!input_evdev_available(STORAGE_DEV_KIND_MOUSE_ABSOLUTE, absolute_cursor, 0));
+    const uint8_t upward[] = {7, 0, 0, 0, 2};
+    usb_hid_mouse(&state, upward, sizeof(upward));
+    assert(input_evdev_read(STORAGE_DEV_KIND_MOUSE, &cursor, events, sizeof(events), 0) ==
+           2 * (int)sizeof(*events));
+    assert(events[0].type == EV_REL && events[0].code == REL_WHEEL && events[0].value == 2);
     puts("PASS USB HID mouse: relative motion, wheel and button release on disconnect");
 }
 

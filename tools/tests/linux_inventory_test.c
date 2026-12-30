@@ -23,6 +23,36 @@ const void *power_acpi_table(uint32_t index, char signature[4], uint32_t *instan
     (void)index; (void)signature; (void)instance; (void)bytes;
     return NULL;
 }
+/** @brief Keep ACPI sleep controls outside this hardware-inventory fixture. */
+int sysfs_power_walk(sys_visit visit, void *context)
+{
+    (void)visit; (void)context;
+    return 0;
+}
+bool power_sysfs_key(const char *path)
+{
+    (void)path;
+    return false;
+}
+int power_sysfs_read(const char *path, uint64_t offset, void *buffer, uint32_t capacity,
+                      uint32_t *written)
+{
+    (void)path; (void)offset; (void)buffer; (void)capacity;
+    *written = 0;
+    return -ENOENT;
+}
+int power_sysfs_write(const char *path, uint64_t offset, const void *buffer, uint32_t length,
+                       uint32_t *written)
+{
+    (void)path; (void)offset; (void)buffer; (void)length;
+    *written = 0;
+    return -ENOENT;
+}
+int power_sysfs_permissions(const char *path, struct reliefos_permissions *value)
+{
+    (void)path; (void)value;
+    return -ENOENT;
+}
 void net_nexthops_remove_interface(struct net_namespace *ns, uint32_t ifindex)
 {
     (void)ns; (void)ifindex;
@@ -30,7 +60,7 @@ void net_nexthops_remove_interface(struct net_namespace *ns, uint32_t ifindex)
 
 static unsigned network_events;
 static struct net_namespace *event_scope;
-static char event_action[8], event_path[NET_IF_DEVICE_PATH_LEN], event_properties[384];
+static char event_action[8], event_path[NET_IF_DEVICE_PATH_LEN], event_properties[2048];
 static uint32_t event_length;
 static unsigned device_events;
 static char event_subsystem[16];
@@ -68,6 +98,7 @@ void netlink_uevent_network(struct net_namespace *ns, const char *action,
     assert(!strcmp(subsystem, "net") && length <= sizeof(event_properties));
     ++network_events;
     event_scope = ns;
+    snprintf(event_subsystem, sizeof(event_subsystem), "%s", subsystem);
     snprintf(event_action, sizeof(event_action), "%s", action);
     snprintf(event_path, sizeof(event_path), "%s", path);
     memcpy(event_properties, properties, length);
@@ -384,6 +415,88 @@ static void check_block_subsystem(const char *device, const char *expected)
     assert(!vfs_namespace_destroy(&ns));
 }
 
+/** @brief Exercise systemd 263 triggers through live VFS controls with atomic failure.
+ * @param control Writable generated uevent inode. @param native Expected native properties.
+ * @param length Native property bytes. @param scope Expected network scope, or global delivery.
+ */
+static void check_synthetic_uevents(struct vfs_path *control, const char *native,
+                                    uint32_t length, struct net_namespace *scope)
+{
+    const char uuid[] = "12345678-1234-ABCD-1234-123456789abc";
+    const char trigger[] = "add 12345678-1234-ABCD-1234-123456789abc PID=144 PIDFDID=32 "
+        "InvocationID=1234567890abcdef1234567890abcdef Comm=udevadm "
+        "TimestampRealtime=1798236818000000 TimestampMonotonic=133350359 TimestampBoottime=133350359";
+    const char synthetic[] = "SYNTH_UUID=12345678-1234-ABCD-1234-123456789abc\0"
+        "SYNTH_ARG_PID=144\0SYNTH_ARG_PIDFDID=32\0"
+        "SYNTH_ARG_InvocationID=1234567890abcdef1234567890abcdef\0SYNTH_ARG_Comm=udevadm\0"
+        "SYNTH_ARG_TimestampRealtime=1798236818000000\0SYNTH_ARG_TimestampMonotonic=133350359\0"
+        "SYNTH_ARG_TimestampBoottime=133350359\0";
+    unsigned events = network_events + device_events;
+    uint32_t written = 0;
+    for (unsigned ending = 0; ending < 3; ++ending) {
+        char input[sizeof(trigger)];
+        memcpy(input, trigger, sizeof(trigger));
+        uint32_t size = sizeof(trigger) - 1;
+        if (ending) input[size++] = ending == 1 ? '\n' : '\0';
+        assert(!vfs_path_write(control, 0, input, size, &written) && written == size);
+        assert(network_events + device_events == ++events && !strcmp(event_action, "add"));
+        if (scope) assert(event_scope == scope && !strcmp(event_subsystem, "net"));
+        assert(event_length == length + sizeof(synthetic) - 1);
+        assert(!memcmp(event_properties, native, length));
+        assert(!memcmp(event_properties + length, synthetic, sizeof(synthetic) - 1));
+    }
+    const char *invalid[] = {
+        "", " ", "PID=1", "add ", "add 123", "add PID=1",
+        "add 12345678-1234-ABCD-1234-123456789abz PID=1",
+        "add 12345678-1234-ABCD-1234-123456789abcPID=1",
+        "add 12345678-1234-ABCD-1234-123456789abc ",
+        "add 12345678-1234-ABCD-1234-123456789abc  PID=1",
+        "add 12345678-1234-ABCD-1234-123456789abc PID",
+        "add 12345678-1234-ABCD-1234-123456789abc =1",
+        "add 12345678-1234-ABCD-1234-123456789abc PID=",
+        "add 12345678-1234-ABCD-1234-123456789abc PID=1 ",
+        "add 12345678-1234-ABCD-1234-123456789abc PID=1 BAD=x_y",
+        "add 12345678-1234-ABCD-1234-123456789abc P_ID=1",
+        "add 12345678-1234-ABCD-1234-123456789abc PID=1=2",
+        "add 12345678-1234-ABCD-1234-123456789abc PID=1\tComm=udevadm",
+    };
+    for (unsigned i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        assert(vfs_path_write(control, 0, invalid[i], strlen(invalid[i]), &written) == -EINVAL);
+        assert(!written && network_events + device_events == events);
+    }
+    char input[2304];
+    int prefix = snprintf(input, sizeof(input), "add %s VALUE=", uuid);
+    memset(input + prefix, 'a', sizeof(input) - prefix);
+    assert(vfs_path_write(control, 0, input, sizeof(input), &written) == -EINVAL);
+    assert(!written && network_events + device_events == events);
+    unsigned native_variables = 0;
+    for (uint32_t i = 0; i < length; ++i)
+        if (!native[i]) ++native_variables;
+    prefix = snprintf(input, sizeof(input), "add %s", uuid);
+    /* 63 properties include four envelope fields and SYNTH_UUID. */
+    for (unsigned i = native_variables; i < 58; ++i) {
+        memcpy(input + prefix, " K=V", 4);
+        prefix += 4;
+    }
+    assert(!vfs_path_write(control, 0, input, prefix, &written) && written == (uint32_t)prefix);
+    assert(network_events + device_events == ++events);
+    memcpy(input + prefix, " K=V", 4);
+    assert(vfs_path_write(control, 0, input, prefix + 4, &written) == -E2BIG);
+    assert(!written && network_events + device_events == events);
+    prefix = snprintf(input, sizeof(input), "add %s", uuid);
+    for (unsigned i = 0; i < 63; ++i) {
+        memcpy(input + prefix, " K=V", 4);
+        prefix += 4;
+    }
+    assert(vfs_path_write(control, 0, input, prefix, &written) == -EINVAL);
+    assert(!written && network_events + device_events == events);
+    assert(vfs_path_write(control, 0, input, prefix - 4, &written) == -E2BIG);
+    assert(!written && network_events + device_events == events);
+    input[10] = 0;
+    assert(vfs_path_write(control, 0, input, prefix, &written) == -EINVAL);
+    assert(!written && network_events + device_events == events);
+}
+
 /** @brief Exercise retained network views through the real sysfs VFS provider. */
 static void check_network_sysfs(void)
 {
@@ -493,11 +606,14 @@ static void check_network_sysfs(void)
         assert(vfs_path_write(&event, 0, invalid[i], lengths[i], &written) == -EINVAL && !written);
         assert(network_events == 2);
     }
+    const char native[] = "INTERFACE=lo\0IFINDEX=1\0";
+    check_synthetic_uevents(&event, native, sizeof(native) - 1, net);
+    unsigned events = network_events;
     assert(!vfs_path_remount_options(&other, MS_RDONLY, ""));
     assert(vfs_path_write(&event, 0, "add", 3, &written) == -EROFS && !written);
     current.fsuid = saved_fsuid;
     assert(!net_interface_rename(NULL, 2, "enp0s3"));
-    assert(network_events == 3 && !event_scope && !strcmp(event_action, "move"));
+    assert(network_events == events + 1 && !event_scope && !strcmp(event_action, "move"));
     assert(!strcmp(event_path, "/devices/pci0000:00/0000:00:04.0/net/enp0s3"));
     const char renamed[] = "INTERFACE=enp0s3\0IFINDEX=2\0"
         "DEVPATH_OLD=/devices/pci0000:00/0000:00:04.0/net/eth0\0";
@@ -578,6 +694,8 @@ static void check_device_uevent(const char *path, const char *subsystem,
         assert(vfs_path_write(&control, 0, invalid[i], sizes[i], &written) == -EINVAL);
         assert(!written && device_events == events);
     }
+    check_synthetic_uevents(&control, properties, length, NULL);
+    events = device_events;
     assert(!vfs_path_remount_options(&root, MS_RDONLY, ""));
     assert(vfs_path_write(&control, 0, "add", 3, &written) == -EROFS && !written);
     assert(vfs_path_truncate(&control, 0) == -EROFS);

@@ -8,6 +8,7 @@
 #include <reliefnt/proc_stats.h>
 #include <reliefnt/deferred.h>
 #include <reliefnt/net_wlan.h>
+#include <linux/errno.h>
 
 extern void netdev_rx_notify(uint32_t) __attribute__((weak));
 extern uint32_t netdev_rx_take(uint32_t) __attribute__((weak));
@@ -24,6 +25,11 @@ void kernel_spin_lock_irqsave(struct kernel_spinlock *lock, uint64_t *flags)
 { assert(!lock->state); lock->state = 1; *flags = 0; }
 void kernel_spin_unlock_irqrestore(struct kernel_spinlock *lock, uint64_t flags)
 { (void)flags; assert(lock->state); lock->state = 0; }
+static struct kernel_spinlock execution_lock = KERNEL_SPINLOCK_INIT;
+void kernel_execution_lock_irqsave(uint64_t *flags)
+{ kernel_spin_lock_irqsave(&execution_lock, flags); }
+void kernel_execution_unlock_irqrestore(uint64_t flags)
+{ kernel_spin_unlock_irqrestore(&execution_lock, flags); }
 void driver_memcpy(void *out, const void *in, uint64_t size) { memcpy(out, in, size); }
 void driver_memzero(void *out, uint64_t size) { memset(out, 0, size); }
 void *kernel_malloc(size_t size) { return calloc(1, size); }
@@ -39,6 +45,42 @@ static int poll(void *arg, void *frame, uint32_t capacity, uint32_t *length)
 static void info(void *arg, struct e1000_info *out)
 { *out = (struct e1000_info){.present = 1, .active = 1}; memcpy(out->mac, mac(arg), 6); }
 static const struct reliefnt_netdev_ops ops = {1, sizeof(ops), ready, mac, send, poll, info};
+
+static uint32_t closing_ifindex;
+
+static int send_during_removal(void *context, const void *frame, uint32_t length)
+{
+    assert(netdev_hotplug_detach(closing_ifindex) == -EBUSY);
+    assert(!netdev_is_ready(closing_ifindex));
+    netdev_rx_notify(closing_ifindex);
+    assert(!netdev_rx_take(0));
+    return send(context, frame, length);
+}
+
+static void check_hotplug_services(void)
+{
+    struct nic first = {{2, 0, 0, 0, 1, 1}, 0, 1, 0};
+    struct nic second = {{2, 0, 0, 0, 1, 2}, 0, 2, 0};
+    struct reliefnt_netdev_ops removable = ops;
+    removable.send = send_during_removal;
+    uint32_t old, other;
+    unsigned published = attaches, removed = detaches;
+    assert(!netdev_hotplug_attach(&removable, &first, &closing_ifindex));
+    assert(!netdev_hotplug_attach(&ops, &second, &other));
+    old = closing_ifindex;
+    assert(old < other && attached[published] == old && attached[published + 1] == other);
+    netdev_rx_notify(old);
+    uint8_t frame = 0;
+    assert(!netdev_send(old, &frame, 1) && first.tx == 1 && detaches == removed);
+    assert(netdev_send(old, &frame, 1) == -ENODEV);
+    assert(!netdev_hotplug_detach(old) && detached[removed] == old);
+    assert(!netdev_hotplug_detach(old) && detaches == removed + 1);
+    assert(!netdev_send(other, &frame, 1) && second.tx == 1);
+    assert(!netdev_hotplug_attach(&ops, &first, &closing_ifindex) && closing_ifindex > other);
+    assert(!netdev_hotplug_detach(closing_ifindex));
+    assert(!netdev_hotplug_detach(other) && !netdev_next(0));
+    puts("PASS hotplug identities, removal during a pinned callback and stale RX rejection");
+}
 
 #ifdef CONFIG_WLAN
 static struct nic *wireless_context;
@@ -119,7 +161,10 @@ static int wireless_poll_info(void *context, struct net_wlan_event *out, struct 
 static int wireless_capabilities(void *context, struct net_wlan_capabilities *out)
 {
     assert(context == wireless_context);
-    *out = (struct net_wlan_capabilities){.count = 1, .channels = {{2412, 0}}};
+    *out = (struct net_wlan_capabilities){
+        .count = 1, .channels = {{2412, 0}},
+        .bitrates = {{10, 20, 55, 110, 60, 90, 120, 180, 240, 360, 480, 540}},
+    };
     return 0;
 }
 
@@ -255,6 +300,7 @@ int main(void)
 #ifdef CONFIG_WLAN
     check_wireless_services();
 #endif
+    check_hotplug_services();
     puts("PASS netdev owner isolation, context dispatch, publication and stable ifindex");
     return 0;
 }

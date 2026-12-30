@@ -24,7 +24,8 @@ class ProcfsTests(unittest.TestCase):
                                 "kernel/sched/identity.c", "kernel/sched/user_namespace.c",
                                 "kernel/sched/pid_namespace.c", "kernel/sched/task.c", "kernel/init/uts.c",
                                 "fs/security/access.c", "net/namespace/namespace.c",
-                                "net/ipv6/state.c", *network_sources, "-o", executable],
+                                "net/ipv6/state.c", "kernel/printk/policy.c",
+                                *network_sources, "-o", executable],
                                cwd=ROOT, check=True)
                 subprocess.run([executable], check=True, timeout=10)
 

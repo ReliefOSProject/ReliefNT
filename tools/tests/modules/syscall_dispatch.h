@@ -1,7 +1,8 @@
 /* Test-only white-box composition of the separately built production units. */
 #ifndef RELIEFNT_TEST_MODULE_SYSCALL_DISPATCH_H
 #define RELIEFNT_TEST_MODULE_SYSCALL_DISPATCH_H
-#include "../../../drivers/console/kmsg.c"
+#include "../../../kernel/printk/ring.c"
+#include "../../../kernel/printk/policy.c"
 #include "../../../kernel/device/character.c"
 #include "../../../kernel/syscall/event/epoll.c"
 #include "../../../kernel/syscall/fs/stat.c"

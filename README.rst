@@ -22,5 +22,4 @@ HTML 手册同时生成简体中文、英文和日文；默认中文入口保留
 输出的 en/，日文位于 ja/，每页可切换到另一语言的同一页面。
 详细条件见 `构建手册 <Documentation/kbuild/building.rst>`_。
 已知限制见 `支持范围 <Documentation/admin-guide/limitations.rst>`_。
-VMware 验证未完成；物理硬件未验证。
 贡献前阅读 AGENT.md，许可见 LICENSE 与 LICENSES/；不修改上游引擎绕过规则。

@@ -208,7 +208,7 @@ static bool token_is(const char *token, size_t length, const char *value)
 
 void console_log_configure(const char *cmdline)
 {
-    console_loglevel = 7;
+    printk_configure(cmdline);
     console_log_color_enabled = true;
     log_screen = log_serial = true;
     while (cmdline && *cmdline) {
@@ -216,11 +216,7 @@ void console_log_configure(const char *cmdline)
         const char *start = cmdline;
         while ((unsigned char)*cmdline > ' ') ++cmdline;
         size_t length = (size_t)(cmdline - start);
-        if (token_is(start, length, "debug")) console_loglevel = 8;
-        else if (token_is(start, length, "quiet")) console_loglevel = 4;
-        else if (length == 10 && !__builtin_memcmp(start, "loglevel=", 9) &&
-                 start[9] >= '0' && start[9] <= '8') console_loglevel = (unsigned)(start[9] - '0');
-        else if (token_is(start, length, "logcolor=0")) console_log_color_enabled = false;
+        if (token_is(start, length, "logcolor=0")) console_log_color_enabled = false;
         else if (token_is(start, length, "logcolor=1")) console_log_color_enabled = true;
         else if (token_is(start, length, "log=screen")) { log_screen = true; log_serial = false; }
         else if (token_is(start, length, "log=serial")) { log_screen = false; log_serial = true; }
@@ -238,7 +234,7 @@ static enum console_log_level normalize_level(enum console_log_level level)
 bool console_log_enabled(enum console_log_level level)
 {
     level = normalize_level(level);
-    return level == CONSOLE_LOG_FATAL || (priorities[level] < (unsigned)console_loglevel && (log_screen || log_serial));
+    return level == CONSOLE_LOG_FATAL || (printk_console_allowed(priorities[level]) && (log_screen || log_serial));
 }
 
 static bool has_component(const char *text, size_t length)
@@ -262,11 +258,13 @@ static void publish_line(enum console_log_level level, uint64_t uptime,
         if (uptime < last_timestamp) uptime = last_timestamp;
         last_timestamp = uptime;
     }
-    format_char(&line, '[');
-    format_number(&line, uptime / 1000000u, 10, false, 5, false, false);
-    format_char(&line, '.');
-    format_number(&line, uptime % 1000000u, 10, false, 6, true, false);
-    format_string(&line, "] ");
+    if (printk_time_enabled()) {
+        format_char(&line, '[');
+        format_number(&line, uptime / 1000000u, 10, false, 5, false, false);
+        format_char(&line, '.');
+        format_number(&line, uptime % 1000000u, 10, false, 6, true, false);
+        format_string(&line, "] ");
+    }
     if (console_log_color_enabled) format_string(&line, colors[level]);
     format_string(&line, prefixes[level]);
     if (console_log_color_enabled) format_string(&line, "\033[0m");
@@ -293,7 +291,7 @@ static void console_publish(enum console_log_level level, const char *text, size
 {
     uint64_t uptime = time_uptime_us();
     bool kernel_record = priority >= 0;
-    bool display = kernel_record ? (!priority || (((unsigned)priority & 7) < (unsigned)console_loglevel &&
+    bool display = kernel_record ? (!priority || (printk_console_allowed(priority) &&
                    (log_screen || log_serial))) : console_log_enabled(level);
     if (!display && !kernel_record) return;
     unsigned long flags;
@@ -394,7 +392,7 @@ int vprintk_emit(int facility, int level, const struct dev_printk_info *info,
         if (level == LOGLEVEL_DEFAULT && prefix != 'c') level = prefix - '0';
         fmt += 2;
     }
-    if (level < 0 || level > 7) level = LOGLEVEL_WARNING;
+    if (level < 0 || level > 7) level = printk_default_message_level() & 7;
     enum console_log_level severity = level == LOGLEVEL_EMERG ? CONSOLE_LOG_FATAL :
         level <= LOGLEVEL_ERR ? CONSOLE_LOG_ERROR : level == LOGLEVEL_WARNING ? CONSOLE_LOG_WARN :
         level == LOGLEVEL_DEBUG ? CONSOLE_LOG_DEBUG : CONSOLE_LOG_INFO;

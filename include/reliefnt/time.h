@@ -40,6 +40,11 @@ int time_clock_get(int32_t clock, struct linux_timespec *value);
  * @return Sequence incremented on each discontinuous change to realtime.
  */
 uint64_t time_realtime_snapshot(struct linux_timespec *value);
+/** @brief Sample wall time in panic context without waiting for the clock writer.
+ * @param value Writable time, zeroed if realtime is unavailable.
+ * IRQs must already be disabled.
+ */
+void time_panic_realtime(struct linux_timespec *value);
 /**
  * @brief Validate a supported Linux clock and copy its current resolution.
  * @param clock Linux clock selector.

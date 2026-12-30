@@ -12,20 +12,25 @@
  * @brief Set up the kernel console backend before any output is written.
  */
 void console_init(void);
-/**
- * @brief Mirror length-delimited diagnostic input to the console sinks.
- * @param s Bytes to write; need not be NUL-terminated.
- * @param len Number of bytes to write.
- */
-void console_write_len(const char *s, size_t len);
+void console_write_len(const char *text, size_t length);
 /**
  * @brief Mirror system-console output to serial without adding kernel log records.
  * @param s Bytes already accepted by the console terminal; need not be NUL-terminated.
  * @param len Number of bytes to mirror.
  */
 void console_serial_write_len(const char *s, size_t len);
-/** @brief Record text emitted by a VT and paint it only while that VT is visible. */
+/** @brief Record text emitted by a VT and immediately present a visible VT. */
 void console_vt_write(uint32_t number, const char *s, size_t len);
+/** @brief Render a chunk without publishing the display.
+ * @param number One-based destination VT.
+ * @param s Bytes to append, with no required terminator. @param len Byte count.
+ * Caller holds TTY execution ownership through the final console_vt_flush().
+ */
+void console_vt_append(uint32_t number, const char *s, size_t len);
+/** @brief Publish pending output or coalesce repeated buffered scrolls for one tick.
+ * @param number One-based destination VT. Caller holds TTY execution ownership.
+ */
+void console_vt_flush(uint32_t number);
 /** @brief Present the active text VT or yield the framebuffer to graphics. */
 void console_vt_activate(uint32_t number, bool graphical);
 /** @brief Release a text console's backing stores after it becomes unused. */
@@ -85,7 +90,7 @@ void console_printf(const char *fmt, ...);
  * @param cmdline NUL-terminated boot arguments, or NULL for defaults.
  */
 void console_log_configure(const char *cmdline);
-/** @brief Check the immutable boot logging policy without taking a lock.
+/** @brief Check the current logging policy without taking a lock.
  * @param level Severity of the proposed record.
  * @return True when the severity is enabled for console presentation.
  */

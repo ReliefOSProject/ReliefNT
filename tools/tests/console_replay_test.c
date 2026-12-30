@@ -98,7 +98,6 @@ static void initialize_console_state(void)
     console_presenting = false;
     console_log_configure("logcolor=0");
     vga_ansi_state = 0;
-    console_log_owner = UINT32_MAX;
     fb_saved_col = fb_saved_row = 0;
     fb_console_fg_color = fb_console_bg_color = 0;
     fb_console_bold = false;

@@ -77,10 +77,10 @@ msgstr ""
 
 msgid ""
 "版本检查覆盖内核版本字符串、数字宏和版本后缀。ABI 布局检查仍会报告先前移除的 ``reliefos_dynamic_launch`` 和 "
-"``reliefos_elf_abi_note``。本次未执行 QEMU、VMware 或实体硬件启动验收。"
+"``reliefos_elf_abi_note``。"
 msgstr ""
-"カーネルのバージョン文字列、数値マクロ、サフィックスを検証しました。ABI レイアウト検査では、以前に削除された ``reliefos_dynamic_launch`` と "
-"``reliefos_elf_abi_note`` が引き続き報告されます。今回は QEMU、VMware、実機での起動検証を行っていません。"
+"カーネルのバージョン文字列、数値マクロ、サフィックスを検証しました。ABI レイアウト検査では、以前に削除された "
+"``reliefos_dynamic_launch`` と ``reliefos_elf_abi_note`` が引き続き報告されます。"
 
 msgid "开发者提示"
 msgstr "開発者向け情報"

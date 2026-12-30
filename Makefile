@@ -129,8 +129,8 @@ help:
 	@printf '%s\n' \
 	  'ReliefNT standalone kernel build (Linux 6.12 Kbuild)' \
 	  '' \
-	  '  all               kernel.sys, kernel.debug' \
-	  '  kernel            kernel.sys and kernel.debug' \
+	  '  all               rntImage, kernel.debug' \
+	  '  kernel            rntImage and kernel.debug' \
 	  '  modules           build configured native .ko modules (also the default with M=)' \
 	  '  modules_prepare   prepare original modpost/genksyms and native headers' \
 	  '  modules_install   stage modules under INSTALL_MOD_PATH/lib/modules/<release>' \
@@ -264,7 +264,7 @@ kernel: modules_prepare vdso
 	+$(Q)$(call RELIEFNT_KBUILD,obj=. ./built-in.a ./modules.order ./vmlinux.a)
 	+$(Q)$(call RELIEFNT_KBUILD,obj=. RELIEFNT_KBUILD_FILE=scripts/Makefile.vmlinux_o)
 	+$(Q)$(call RELIEFNT_KBUILD,obj=. RELIEFNT_KBUILD_FILE=scripts/Makefile.modpost)
-	+$(Q)$(call RELIEFNT_KBUILD,obj=. ./.vmlinux.export.o ./generated/system/kernel.sys ./generated/system/kernel.debug ./System.map)
+	+$(Q)$(call RELIEFNT_KBUILD,obj=. ./.vmlinux.export.o ./generated/system/rntImage ./generated/system/kernel.debug ./System.map)
 	+$(Q)$(call RELIEFNT_KBUILD,obj=. RELIEFNT_KBUILD_FILE=scripts/Makefile.modfinal)
 	$(Q)sh $(RELIEFNT_SRC)/scripts/modules-clean-stale.sh '$(O)' '$(O)/modules.order'
 	$(Q)sh $(RELIEFNT_SRC)/scripts/modules-manifest.sh '$(O)'
@@ -414,7 +414,7 @@ install: all headers_install modules_install tools
 	$(Q)set -eu; \
 	dest='$(DESTDIR)'; \
 	mkdir -p "$$dest"; \
-	cp $(O)/generated/system/kernel.sys \
+	cp $(O)/generated/system/rntImage \
 	   $(O)/generated/system/kernel.debug "$$dest"/; \
 	{ \
 	  printf 'format_version: 1\n'; \
@@ -430,7 +430,7 @@ install: all headers_install modules_install tools
 	  printf 'config_sha256: %s\n' "$$(sha256sum '$(O)/.config' | cut -d' ' -f1)"; \
 	  printf 'uapi_sha256: %s\n' "$$(sha256sum '$(O)/kernel-export/manifest.txt' | cut -d' ' -f1)"; \
 	  printf 'artifacts:\n'; \
-	  (cd "$$dest" && sha256sum kernel.sys kernel.debug | sed 's/^/  /'); \
+	  (cd "$$dest" && sha256sum rntImage kernel.debug | sed 's/^/  /'); \
 	} > "$$dest/manifest.txt.tmp"; \
 	mv -f "$$dest/manifest.txt.tmp" "$$dest/manifest.txt"
 	$(Q)'$(O)/tools/host/manifest/reliefnt-install-bundle' '$(DESTDIR)' \

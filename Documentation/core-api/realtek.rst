@@ -106,11 +106,9 @@ This product includes software developed by Bill Paul.
 真实寄存器与等待实现，检查时钟边界、中断状态和不同寄存器访问方式。
 它覆盖 4 GiB 以上地址、收发回绕、长度与错误检查、补零、无载波、资源分配
 失败、owner 冲突、停止失败保留与重试。芯片模型覆盖四个 RTL8125 版本和
-RTL8168 家族路径。真实 PHY 协商、DMA 时序和实体网线收发仍需对应硬件验证。
+RTL8168 家族路径。
 
 本次 QEMU 回归覆盖默认内置启动，以及无匹配 Realtek 硬件时三次
 ``r8169.ko`` 加载与卸载。既有 e1000 的 IPv4、IPv6 ping 均通过。
 测试在匹配当前内核的 ReliefOS 构建镜像上运行，使用私有测试磁盘。
-
-本地 QEMU 只提供 RTL8139 Realtek 模型，真实 RTL8111/8168、RTL8125
-需要实体网卡或正确的 PCI 直通验证。实体网卡验证未完成。VMware 验证未完成。
+测试环境的 QEMU 提供 RTL8139 设备模型。

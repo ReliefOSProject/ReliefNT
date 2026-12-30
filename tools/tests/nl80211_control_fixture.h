@@ -61,7 +61,10 @@ bool netdev_wlan_present(uint32_t index) { return index == 2 && wireless_admit; 
 int netdev_wlan_capabilities(uint32_t index, struct net_wlan_capabilities *out)
 {
     (void)index;
-    *out = (struct net_wlan_capabilities){.count = 1, .channels = {{2412, 0}}};
+    *out = (struct net_wlan_capabilities){
+        .count = 1, .channels = {{2412, 0}},
+        .bitrates = {{10, 20, 55, 110, 60, 90, 120, 180, 240, 360, 480, 540}},
+    };
     return 0;
 }
 
@@ -117,6 +120,97 @@ static const struct nlattr *wireless_attribute(const void *data, uint32_t length
         offset += NLA_ALIGN(attr->nla_len);
     }
     return found;
+}
+
+/** @brief Validate Linux's unflagged per-band rate list and 100 kbit/s U32 values.
+ * @param bands Wiphy band attribute. @param band Linux band index.
+ * @param expected Ordered rates. @param count Expected number of entries.
+ */
+static void wireless_check_bitrates(const struct nlattr *bands, uint16_t band,
+                                    const uint16_t *expected, unsigned count)
+{
+    assert(bands);
+    const struct nlattr *entry = wireless_attribute(bands + 1, bands->nla_len - NLA_HDRLEN, band);
+    assert(entry && entry->nla_type == band);
+    const struct nlattr *rates = wireless_attribute(entry + 1, entry->nla_len - NLA_HDRLEN,
+                                                   NL80211_BAND_ATTR_RATES);
+    assert(rates && rates->nla_type == NL80211_BAND_ATTR_RATES);
+    assert(rates->nla_len == NLA_HDRLEN + count * (2 * NLA_HDRLEN + sizeof(uint32_t)));
+    for (unsigned i = 0; i < count; ++i) {
+        const struct nlattr *rate = wireless_attribute(rates + 1, rates->nla_len - NLA_HDRLEN, i);
+        assert(rate && rate->nla_type == i);
+        const struct nlattr *value = wireless_attribute(rate + 1, rate->nla_len - NLA_HDRLEN,
+                                                       NL80211_BITRATE_ATTR_RATE);
+        assert(value && value->nla_len == NLA_HDRLEN + sizeof(uint32_t));
+        uint32_t bitrate;
+        memcpy(&bitrate, value + 1, sizeof(bitrate));
+        assert(bitrate == expected[i]);
+    }
+}
+
+/** @brief Exercise supplicant radio discovery with both bands and a provider rate subset. */
+static void check_wireless_bitrates(void)
+{
+    unsigned baseline = allocations;
+    wireless_admit = true;
+    struct net_interface *iface = net_interface_get(NULL, 2);
+    assert(!net_wlan_attach(iface));
+    struct net_wlan_capabilities *caps = &iface->wlan->capabilities;
+    caps->count = 2;
+    caps->channels[1].frequency = 5180;
+    caps->channels[1].band = NL80211_BAND_5GHZ;
+    static const uint16_t rates24[] = {10, 20, 55, 110, 60, 90, 120, 180, 240, 360, 480, 540};
+    static const uint16_t rates5[] = {60, 90, 120, 180, 240, 360, 480, 540};
+    static const uint16_t subset[] = {60, 120, 240};
+    memcpy(caps->bitrates[NL80211_BAND_5GHZ], rates5, sizeof(rates5));
+    int fd = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK, NETLINK_GENERIC, 0, 0);
+    assert(fd >= 0);
+    struct {
+        struct nlmsghdr header;
+        struct genlmsghdr body;
+        struct nlattr identity;
+        uint32_t index;
+    } query = {
+        .header = {.nlmsg_len = sizeof(query), .nlmsg_type = NL80211_FAMILY,
+                   .nlmsg_flags = NLM_F_REQUEST, .nlmsg_seq = 9475},
+        .body = {.cmd = NL80211_CMD_GET_WIPHY, .version = 1},
+        .identity = {NLA_HDRLEN + 4, NL80211_ATTR_IFINDEX}, .index = 2,
+    };
+    for (unsigned variant = 0; variant < 3; ++variant) {
+        query.header.nlmsg_flags = NLM_F_REQUEST | (variant == 1 ? NLM_F_DUMP : 0);
+        if (variant == 2) {
+            /* Sparse private storage still becomes a compact Linux rate list. */
+            memset(caps->bitrates[NL80211_BAND_5GHZ], 0, sizeof(caps->bitrates[0]));
+            caps->bitrates[NL80211_BAND_5GHZ][2] = 60;
+            caps->bitrates[NL80211_BAND_5GHZ][6] = 120;
+            caps->bitrates[NL80211_BAND_5GHZ][11] = 240;
+        }
+        assert(send_req(fd, &query, sizeof(query)) == sizeof(query));
+        uint8_t output[4096];
+        int size = receive(fd, output, sizeof(output));
+        assert(size > (int)(NLMSG_HDRLEN + GENL_HDRLEN));
+        const struct nlmsghdr *header = (const void *)output;
+        assert(header->nlmsg_type == NL80211_FAMILY && header->nlmsg_seq == query.header.nlmsg_seq);
+        assert(((const struct genlmsghdr *)(const void *)(header + 1))->cmd == NL80211_CMD_NEW_WIPHY);
+        const struct nlattr *bands = wireless_attribute(output + NLMSG_HDRLEN + GENL_HDRLEN,
+            header->nlmsg_len - NLMSG_HDRLEN - GENL_HDRLEN, NL80211_ATTR_WIPHY_BANDS);
+        wireless_check_bitrates(bands, NL80211_BAND_2GHZ, rates24, 12);
+        wireless_check_bitrates(bands, NL80211_BAND_5GHZ,
+                                variant == 2 ? subset : rates5, variant == 2 ? 3 : 8);
+        assert(!wireless_attribute(bands + 1, bands->nla_len - NLA_HDRLEN, NL80211_BAND_6GHZ));
+        if (variant == 1) {
+            assert(header->nlmsg_flags & NLM_F_MULTI);
+            assert(size == (int)header->nlmsg_len);
+            assert(receive(fd, output, sizeof(output)) == NLMSG_HDRLEN + sizeof(int32_t));
+            assert(((const struct nlmsghdr *)(const void *)output)->nlmsg_type == NLMSG_DONE);
+        }
+        assert(receive(fd, output, sizeof(output)) == -LINUX_EAGAIN);
+    }
+    task_netlink_release(&files[fd]); files[fd] = (struct task_file){0};
+    net_wlan_detach(iface);
+    wireless_admit = false;
+    assert(allocations == baseline && !netlink_sockets);
+    puts("PASS nl80211 per-band bitrates, Linux U32 units, GET_WIPHY/dump and provider subsets");
 }
 
 /** @brief Drain and validate an entire scan including raw IEs and its separate terminator.

@@ -73,6 +73,18 @@ GID；内核事件的端口及凭据均为 0。经典 BPF 过滤在入队前执�
 8192 字节；多播接收方超出队列容量时报告 ``ENOBUFS``，单播发送方遇到满
 队列时收到 ``EAGAIN``。
 
+可向设备的 ``uevent`` 属性写入 ``add``、``remove``、``change``、``move``、
+``online``、``offline``、``bind`` 或 ``unbind``，末尾允许一个换行或 NUL。
+Linux 合成事件格式为 ``action UUID KEY=VALUE ...``。UUID 使用带连字符的
+36 字符表示，后续键和值均为非空 ASCII 字母数字串，以单个空格分隔。
+内核生成 ``SYNTH_UUID`` 和 ``SYNTH_ARG_<KEY>`` 属性；省略参数时，
+``SYNTH_UUID=0``。systemd 263 的 ``udevadm trigger`` 默认附加进程、调用和
+时间戳参数，可直接用于根分区、framebuffer、DRM 和网络设备的 coldplug。
+
+所有参数在发布前完整校验，错误返回时不会发送部分事件。事件受 2048 字节
+编码容量和 64 项环境指针的边界约束，其中包含结尾空指针、标准头部和内核生成属性。
+网络设备事件发送到对应 sysfs 挂载保留的网络命名空间。
+
 电池与外接电源
 --------------
 
@@ -96,17 +108,19 @@ GID；内核事件的端口及凭据均为 0。经典 BPF 过滤在入队前执�
 设备名称、标识及能力位与 evdev ioctl 一致。输入设备和事件节点都提供
 ``uevent``，供 udev 在启动时分类并将设备交给 logind 管理的 seat。
 
-Dell G3 3779 的 ``DELL0870`` 触摸板由默认启用的
-``CONFIG_DELL_G3_I2C_TOUCHPAD`` 支持。驱动读取固件的 ``_CRS`` 和
-``_DSM``，使用 Intel Cannon Lake LPSS I²C 控制器收发 HID 报文。
+默认启用的 ``CONFIG_DELL_G3_I2C_TOUCHPAD`` 通过 ACPI ``_HID`` 或 ``_CID``
+中的 ``PNP0C50``、``ACPI0C50`` 发现触摸板，依据 ``_STA`` 判断设备是否存在或
+可工作。驱动读取固件的 ``_CRS`` 和 ``_DSM``，使用 Dell G3 3779 的
+Intel Cannon Lake LPSS I²C1 控制器（PCI ``8086:a369``）收发 HID 报文。
+设备名称及日志采用实际 ``_HID``，例如 ``DELL086F``、``DELL0870``。
+候选设备初始化失败时，驱动报告失败阶段及错误码，安全释放资源后继续发现。
 触摸板初始化成功后，``/dev/input/event3`` 以 ``13:67`` 和
 ``BUS_I2C`` 发布，并发送 ``input`` 子系统的设备添加通知。
 内核从 HID 描述符提取坐标范围及分辨率，使用 Linux Type B 多点触控事件
 上报触点、按钮和设备提供的掌触信息。可用 ``EVIOCGABS``、``EVIOCGPROP``
 及 ``EVIOCGMTSLOTS`` 查询当前设备状态。
 
-协议以及多点槽接口由宿主测试覆盖。Dell G3 3779 的固件资源和触摸板硬件
-需要在实体机验证。
+ACPI 标准标识发现、失败回收、协议以及多点槽接口由宿主测试覆盖。
 
 evdev 支持中断式阻塞读。非阻塞描述在无事件时返回 ``EAGAIN``。
 logind 可用 ``EVIOCREVOKE`` 撤销一个打开描述及其所有副本的设备访问。
@@ -167,11 +181,21 @@ devpts 挂载选项
 读取位置，``dup`` 和 ``fork`` 共享打开描述的游标。每次读取返回一条包含优先级、
 序号和启动后微秒时间的完整记录。缓冲区无新记录时，阻塞读取可被信号中断，
 非阻塞读取返回 ``EAGAIN``。读取落后于日志环时返回 ``EPIPE`` 并定位到最旧
-的可读记录。poll 和 epoll 可等待新记录并报告溢出。
+的可读记录。poll 和 epoll 可等待新记录并报告溢出。记录格式为
+``priority,sequence,timestamp,flags;message``。时间单位为微秒，反斜杠和非可打印字节
+使用 ``\xNN`` 转义，设备记录可以附带缩进的 ``SUBSYSTEM=`` 和 ``DEVICE=`` 行。
 
 ``lseek(fd, 0, SEEK_SET)`` 定位到最旧记录，``SEEK_END`` 定位到当前末尾，
-``SEEK_DATA`` 定位到初始序号。用户态每次 ``write`` 或 ``writev`` 写入一条
-记录，可带 syslog 的 ``<优先级>`` 前缀。用户态记录使用非内核 facility。
+``SEEK_DATA`` 定位到上次用 ``syslog(2)`` 清除时记下的序号。清除独立于日志环
+淘汰和各描述符的游标。用户态每次 ``write`` 或 ``writev`` 写入一条记录，
+可带 syslog 的 ``<优先级>`` 前缀。用户态记录使用非内核 facility。
+
+``syslog(2)`` 支持快照读取、读取后清除、共享顺序读取、缓冲区查询及控制台
+级别控制。``/proc/kmsg`` 与 ``syslog(2)`` 的顺序读取共享游标，打开时检查
+初始用户命名空间中的 ``CAP_SYSLOG``。``kernel.dmesg_restrict`` 默认启用并
+限制日志读取权限。``kernel.printk`` 按顺序显示控制台级别、默认消息级别、
+最小控制台级别和默认控制台级别。``kernel.printk_devkmsg`` 选择
+``ratelimit``、``on`` 或 ``off``。启动参数 ``printk.devkmsg=`` 固定该选择。
 
 前台虚拟终端
 ============
@@ -361,8 +385,7 @@ PID 配额
 调度器的 PID 配额拒绝、创建回滚、退出及回收，双 CPU 用户态与内核态统计、
 迁移结算、退出尾段、空闲 CPU 和已删除子组的历史，以及 ``cpu.max`` 节流和
 ``memory.max`` 页记账。``tools/tests/cgroup_memory_abi_test.c`` 对照 Linux 来宾
-验证迁移、共享页归属、祖先限额和降限时的 OOM 行为。udev 和 systemd 集成
-需要另行验证。
+验证迁移、共享页归属、祖先限额和降限时的 OOM 行为。
 
 ``tools/tests/cgroup_memory_high_abi_test.c`` 对照 Linux 来宾验证
 ``memory.high`` 的页对齐、阻塞和非阻塞写入、文件页回收、分配者节流、

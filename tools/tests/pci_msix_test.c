@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#include <reliefnt/apic.h>
 #include <reliefnt/pci.h>
 #include <reliefnt/pci_irq.h>
 #include <reliefnt/lock.h>
@@ -12,7 +13,7 @@ extern int pci_request_msix_irq(const struct reliefos_driver_pci_device *,
 static uint32_t config[64], table[1024];
 static unsigned maps, fail_mapping, table_accesses, calls;
 static bool apic_on = true;
-uint16_t apic_bsp_id(void) { return 3; }
+uint32_t apic_bsp_id(void) { return 3; }
 bool apic_enabled(void) { return apic_on; }
 void kernel_spin_lock_irqsave(struct kernel_spinlock *lock, uint64_t *flags)
 { assert(!lock->state); lock->state=1; *flags=0; }

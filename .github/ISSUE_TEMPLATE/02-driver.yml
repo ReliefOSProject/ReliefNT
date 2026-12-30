@@ -1,0 +1,84 @@
+name: 设备与驱动 / Hardware and driver
+description: 驱动探测、固件加载、设备行为和硬件支持。
+title: '[Driver] '
+labels:
+- bug
+body:
+- type: markdown
+  attributes:
+    value: |-
+      可用简体中文、English 或日本語填写。先搜索已有议题。
+
+      提交前请移除密码、令牌、Cookie、私钥和可识别个人的信息。
+      截图和日志可以拖入文本框，提供与问题相关的片段即可。
+- type: input
+  id: version
+  attributes:
+    label: 内核构建 / ReliefNT build
+    description: 填写内核提交号或 Release。若由发行版提供，附发行版构建号或来源。
+  validations:
+    required: true
+- type: dropdown
+  id: component
+  attributes:
+    label: 设备类型 / Device type
+    description: 选择设备所属类别。
+    options:
+    - 显示 / Graphics
+    - USB
+    - 网络 / Network
+    - 存储 / Storage
+    - 输入 / Input
+    - 音频 / Audio
+    - 电源与 ACPI / Power and ACPI
+    - 其他 / Other
+  validations:
+    required: true
+- type: textarea
+  id: device
+  attributes:
+    label: 设备信息 / Device details
+    description: 填写机器和设备型号、接口及 PCI/USB ID 或 ACPI HID。可附 lspci -nnk、lsusb 或固件初始化日志。
+  validations:
+    required: true
+- type: textarea
+  id: driver_config
+  attributes:
+    label: 驱动与配置 / Driver configuration
+    description: 填写驱动名、相关 CONFIG 选项、固件或模块版本，以及启动、热插拔或恢复等触发条件。
+- type: textarea
+  id: steps
+  attributes:
+    label: 复现步骤 / Steps to reproduce
+    description: 按顺序列出从启动、安装或打开软件开始的操作。偶发问题请写明出现频率和已知触发条件。
+  validations:
+    required: true
+- type: textarea
+  id: expected
+  attributes:
+    label: 预期行为 / Expected behavior
+    description: 写明这组操作应产生的结果。
+  validations:
+    required: true
+- type: textarea
+  id: actual
+  attributes:
+    label: 实际行为 / Actual behavior
+    description: 写明失败阶段、界面提示、具体错误码或其他观察。
+  validations:
+    required: true
+- type: textarea
+  id: linux_reference
+  attributes:
+    label: 上游或对照 / Reference
+    description: 可选填同设备在 Linux 的结果、对应驱动、ABI 文档或公开硬件规范章节。
+- type: textarea
+  id: regression
+  attributes:
+    label: 回退对照 / Regression range
+    description: 如有对照，填写最后一个正常版本、首个出错版本或相关提交，并写明测试条件。
+- type: textarea
+  id: evidence
+  attributes:
+    label: 诊断信息 / Evidence
+    description: 附脱敏日志、截图、录屏或 Actions 作业链接。日志请保留错误前后的上下文。

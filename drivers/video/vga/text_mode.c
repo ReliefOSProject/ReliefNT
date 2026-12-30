@@ -11,6 +11,10 @@
 static volatile uint16_t *text_memory;
 static volatile uint8_t *font_memory;
 static bool ready, text_active, transitioning;
+static uint16_t text_shadow[2000];
+static bool text_shadow_valid;
+static uint8_t cursor_shape;
+static unsigned cursor_position;
 static uint8_t saved_misc, saved_seq[5], saved_crtc[25], saved_gr[9], saved_ac[21], saved_dac[768];
 
 /** @brief Read one indexed byte register while the caller owns device I/O. */
@@ -43,6 +47,7 @@ static void save_vga(void)
 /** @brief Program VGA mode 3 timing, font planes and a fixed 16-color palette. */
 static void program_text(void)
 {
+    text_shadow_valid = false;
     static const uint8_t seq[5]={3,0,3,0,2};
     static const uint8_t crtc[25]={
         0x5f,0x4f,0x50,0x82,0x55,0x81,0xbf,0x1f,0,0x4f,0x0d,0x0e,0,0,0,0x50,
@@ -123,21 +128,33 @@ int vga_text_hw_init(bool legacy_boot)
     return vga_text_hw_enter();
 }
 
-/** @brief Publish cells without allowing text writes into a GUI-owned aperture. */
+/** @brief Publish updated cells and cursor registers to the text-owned aperture. */
 void vga_text_hw_present(const uint16_t *cells, unsigned x, unsigned y,
                          bool visible, unsigned style, bool reverse)
 {
     if (!ready || !text_active || transitioning || !cells) return;
-    for(unsigned i=0;i<2000;++i) {
-        uint16_t value=cells[i];
-        if (reverse) value=(value&255)|((value&0x0f00)<<4)|((value&0xf000)>>4);
-        text_memory[i]=value;
+    for (unsigned i = 0; i < sizeof(text_shadow) / sizeof(text_shadow[0]); ++i) {
+        uint16_t value = cells[i];
+        if (reverse) value = (value & 255) | ((value & 0x0f00) << 4) | ((value & 0xf000) >> 4);
+        if (!text_shadow_valid || text_shadow[i] != value) {
+            text_memory[i] = value;
+            text_shadow[i] = value;
+        }
     }
-    bool block=style==1 || style==2;
-    reg_write(0x3d4,10,visible? (block?0:14) : 0x20);
-    reg_write(0x3d4,11,15);
-    unsigned position=y<25 && x<80 ? y*80+x : 0;
-    reg_write(0x3d4,14,(uint8_t)(position>>8)); reg_write(0x3d4,15,(uint8_t)position);
+    bool block = style == 1 || style == 2;
+    uint8_t shape = visible ? (block ? 0 : 14) : 0x20;
+    if (!text_shadow_valid || shape != cursor_shape) {
+        reg_write(0x3d4, 10, shape);
+        cursor_shape = shape;
+    }
+    if (!text_shadow_valid) reg_write(0x3d4, 11, 15);
+    unsigned position = y < 25 && x < 80 ? y * 80 + x : 0;
+    if (!text_shadow_valid || position != cursor_position) {
+        reg_write(0x3d4, 14, (uint8_t)(position >> 8));
+        reg_write(0x3d4, 15, (uint8_t)position);
+        cursor_position = position;
+    }
+    text_shadow_valid = true;
 }
 
 /** @brief Force the emergency text scanout with no device-lock dependency. */

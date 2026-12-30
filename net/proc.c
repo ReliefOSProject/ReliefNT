@@ -78,14 +78,13 @@ static void proc_ip(struct text_stream *s, uint32_t ip)
 {
     text_hex(s, __builtin_bswap32(ip), 8);
 }
-/** @brief Render the caller's network state without driving the NIC or timers.
+/** @brief Render a retained network scope without driving the NIC or timers.
  * @param s Required slice. @param leaf Known name inside proc/net.
+ * @param ns Borrowed network namespace, NULL for the initial namespace.
  * @return Zero or ENOENT. Execution-owned; no code/reference escapes.
  */
-int net_proc_emit(struct text_stream *s, const char *leaf)
+int net_proc_emit_ns(struct text_stream *s, const char *leaf, struct net *ns)
 {
-    struct task_struct *task = sched_current_task();
-    struct net *ns = task && task->nsproxy ? task->nsproxy->net_ns : NULL;
     if (!__builtin_strcmp(leaf, "if_inet6"))
         return proc_ipv6_addresses(ns, s);
     if (!__builtin_strcmp(leaf, "ipv6_route"))
@@ -190,4 +189,14 @@ int net_proc_emit(struct text_stream *s, const char *leaf)
     } else
         return -LINUX_ENOENT;
     return 0;
+}
+
+/** @brief Render the calling task's current network namespace.
+ * @param s Required slice. @param leaf Known proc/net name.
+ * @return Zero or negative errno. Execution-owned, without retained references.
+ */
+int net_proc_emit(struct text_stream *s, const char *leaf)
+{
+    struct task_struct *task = sched_current_task();
+    return net_proc_emit_ns(s, leaf, task && task->nsproxy ? task->nsproxy->net_ns : NULL);
 }

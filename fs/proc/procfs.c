@@ -35,6 +35,8 @@
 #include <linux/poll.h>
 #include "internal.h"
 #include <reliefnt/proc_stats.h>
+#include <net/net_namespace.h>
+#include <linux/nsproxy.h>
 
 #define PROCFS_PATH_MAX RELIEFOS_FS_PATH_LEN
 #define PROCFS_CONTENT_MAX 1024u
@@ -447,10 +449,55 @@ struct proc_open_view {
     bool score_valid; int score;
     char *text;
     uint64_t text_size;
+    const char *statistics_key;
+    struct net *statistics_net;
+    bool statistics_read;
 #ifdef CONFIG_LOCK_STAT
     void *lock_stats;
 #endif
 };
+
+/** @brief Resolve refreshable statistics to permanent keys, without retaining a PID.
+ * @param name Authorized intrinsic key. @return Static key or NULL.
+ */
+static const char *proc_statistics_key(const char *name)
+{
+    static const char *const keys[] = {
+        "/proc/stat", "/proc/loadavg", "/proc/diskstats", "/proc/net/dev"
+    };
+    for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i)
+        if (proc_text_eq(name, keys[i])) return keys[i];
+    return NULL;
+}
+
+/** @brief Atomically replace a generated file's bytes after a complete render.
+ * @param state Owned open state, execution-serialized by VFS.
+ * @param name Intrinsic key. @param pid_ns Borrowed PID scope for initial capture.
+ * @return Zero or producer/allocation errno, preserving the previous bytes on failure.
+ */
+static int proc_capture_text(struct proc_open_view *state, const char *name,
+                             const struct pid_namespace *pid_ns)
+{
+    uint32_t capacity = 4096;
+    for (;;) {
+        char *text = kernel_malloc(capacity);
+        if (!text) return -ENOMEM;
+        struct text_stream stream = {.buffer = text, .capacity = capacity};
+        int rc = proc_text_eq(name, "/proc/net/dev") ?
+            net_proc_emit_ns(&stream, "dev", state->statistics_net) :
+            proc_extra_emit_ns(name, &stream, pid_ns);
+        if (rc) { kernel_free(text); return rc; }
+        if (stream.position <= capacity) {
+            kernel_free(state->text);
+            state->text = text;
+            state->text_size = stream.written;
+            return 0;
+        }
+        kernel_free(text);
+        if (stream.position > UINT32_MAX / 2) return -ENOMEM;
+        capacity = (uint32_t)stream.position * 2;
+    }
+}
 
 /** @brief Capture a mount view, generated leaf or diagnostic snapshot at open.
  * @param name Intrinsic authorized proc inode key, independent of attachment.
@@ -469,7 +516,12 @@ struct proc_open_view {
 int proc_file_open_ns(const char *name,uint32_t flags,void **out,
                       const struct pid_namespace *pid_ns)
 {
-    (void)flags;if(!out)return -RELIEFOS_EINVAL;*out=NULL;
+    if (!out) return -EINVAL;
+    *out = NULL;
+    if (proc_text_eq(name, "/proc/kmsg")) {
+        if ((flags & LINUX_O_ACCMODE) != LINUX_O_RDONLY) return -EACCES;
+        return task_ns_capable(sched_current_task(), NULL, CAP_SYSLOG) ? 0 : -EPERM;
+    }
     struct task_struct *namespace_task = NULL;
     int namespace_kind = proc_userns_key(name, &namespace_task, pid_ns);
     if (namespace_kind) {
@@ -523,31 +575,16 @@ int proc_file_open_ns(const char *name,uint32_t flags,void **out,
         if (!state)
             return -RELIEFOS_ENOMEM;
         *state = (struct proc_open_view){0};
-        uint32_t capacity = 4096;
-        for (;;) {
-            state->text = kernel_malloc(capacity);
-            if (!state->text) {
-                kernel_free(state);
-                return -RELIEFOS_ENOMEM;
-            }
-            struct text_stream stream = {.buffer = state->text, .capacity = capacity};
-            int rc = proc_extra_emit_ns(name, &stream, pid_ns);
-            if (rc) {
-                kernel_free(state->text);
-                kernel_free(state);
-                return rc;
-            }
-            if (stream.position <= capacity) {
-                state->text_size = stream.written;
-                break;
-            }
-            kernel_free(state->text);
-            state->text = NULL;
-            if (stream.position > UINT32_MAX / 2) {
-                kernel_free(state);
-                return -RELIEFOS_ENOMEM;
-            }
-            capacity = (uint32_t)stream.position * 2;
+        state->statistics_key = proc_statistics_key(name);
+        if (proc_text_eq(name, "/proc/net/dev")) {
+            struct task_struct *caller = sched_current_task();
+            state->statistics_net = caller && caller->nsproxy ? get_net(caller->nsproxy->net_ns) : NULL;
+        }
+        int rc = proc_capture_text(state, name, pid_ns);
+        if (rc) {
+            if (state->statistics_net) put_net(state->statistics_net);
+            kernel_free(state);
+            return rc;
         }
         *out = state;
         return 0;
@@ -574,7 +611,8 @@ int proc_file_open(const char *name, uint32_t flags, void **out)
  * @param capacity Available output bytes.
  * @param read Required output count, cleared before validation.
  * @return Renderer status or negative EINVAL. Does not look up a PID, change
- * the captured root or diagnostic data, or transfer ownership. Execution-owned,
+ * the captured root or process diagnostic data, or transfer ownership. Global statistics refresh
+ * on a new nonempty read at offset zero, with partial reads sharing one sample. Execution-owned,
  * no graph locks across renderer allocation or filesystem policy callbacks.
  */
 int proc_file_read(void *value,uint64_t offset,void *buffer,uint32_t capacity,uint32_t *read)
@@ -596,6 +634,13 @@ int proc_file_read(void *value,uint64_t offset,void *buffer,uint32_t capacity,ui
     if (state->text) {
         if (!buffer && capacity)
             return -RELIEFOS_EINVAL;
+        if (capacity && state->statistics_key) {
+            if (!offset && state->statistics_read) {
+                int rc = proc_capture_text(state, state->statistics_key, NULL);
+                if (rc) return rc;
+            }
+            state->statistics_read = true;
+        }
         uint64_t n = offset < state->text_size ? state->text_size - offset : 0;
         if (n > capacity)
             n = capacity;
@@ -673,6 +718,7 @@ void proc_file_close(void *value)
     if (state->lock_stats) { lock_profile_view_free(state->lock_stats); kernel_free(state); return; }
 #endif
     kernel_free(state->text);
+    if (state->statistics_net) put_net(state->statistics_net);
     vfs_path_put(&state->root);
     put_mnt_ns(state->ns);kernel_free(state);
 }
@@ -985,6 +1031,11 @@ int proc_lookup_ns(const char *path, struct storage_node *out,
     if (proc_text_eq(path, "/proc/mounts")) {
         if (out) *out = (struct storage_node){.type = RELIEFOS_FS_TYPE_SYMLINK,
             .flags = STORAGE_NODE_FLAG_PROC, .size = 11};
+        return 0;
+    }
+    if (proc_text_eq(path, "/proc/kmsg")) {
+        if (out) *out = (struct storage_node){.type = RELIEFOS_FS_TYPE_FILE,
+            .flags = STORAGE_NODE_FLAG_PROC | STORAGE_NODE_FLAG_PROC_KMSG};
         return 0;
     }
 #ifdef CONFIG_LOCK_STAT
@@ -1387,7 +1438,8 @@ int proc_readdir_ns(const char *path, uint64_t *offset, struct reliefos_dir_entr
                                   "diskstats",
                                   "vmstat",
                                   "swaps",
-                                  "thread-self"
+                                  "thread-self",
+                                  "kmsg"
 #ifdef CONFIG_MODULES
                                   ,
                                   "modules"
@@ -1557,6 +1609,10 @@ int proc_control_permissions_ns(const char *name, const struct storage_node *nod
     int rc = fs_virtual_permissions(name, node, value, write);
 #endif
     if (rc || write) return rc;
+    if (proc_text_eq(name, "/proc/kmsg")) {
+        value->mode = 0400;
+        return 0;
+    }
     struct proc_dir_entry *de = proc_lookup_de(name);
     if (de) {
         umode_t mode;

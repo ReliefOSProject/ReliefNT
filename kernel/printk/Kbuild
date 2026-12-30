@@ -1,4 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-obj-y := printk.o printk_ringbuffer.o console.o
+obj-y := printk.o printk_ringbuffer.o policy.o console.o
 obj-$(CONFIG_PROC_SYSCTL) += sysctl.o
 include $(srctree)/scripts/Makefile.module

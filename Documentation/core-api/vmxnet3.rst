@@ -66,9 +66,8 @@ e1000e，验证 DHCP、IPv4/IPv6、并发 TCP/UDP、真实 MSI-X 计数及模块
 全部 TCP 回显字节和 UDP 数据，供父仓性能编排比较耗时、CPU 统计和
 往返延迟。吞吐按单方向的回显有效载荷计算，不是双向加总或网卡线速。
 
-QEMU 性能、VMware 基础联网、模块生命周期和长时间负载须分别记录，
-不能互相代替。宿主模型和 QEMU 不能代替 VMware 实际环境验证；
-物理硬件也未验证。此内部驱动与调度接口不扩展 Linux/POSIX 用户态 ABI。
+按实际环境记录性能、联网、模块生命周期和负载检查结果。
+此内部驱动与调度接口不扩展 Linux/POSIX 用户态 ABI。
 
 协议字段根据 VMware Linux 驱动定义及 QEMU 的 VMXNET3 设备实现
 核对：`Linux vmxnet3_defs.h <https://github.com/torvalds/linux/blob/master/drivers/net/vmxnet3/vmxnet3_defs.h>`_、

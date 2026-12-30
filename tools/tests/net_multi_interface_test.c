@@ -22,7 +22,8 @@ const uint8_t *netdev_mac(uint32_t index) { return macs[index < 4 ? index : 0]; 
 void netdev_get_info(uint32_t index, struct e1000_info *out)
 {
     *out = (struct e1000_info){.present = index == 2 || index == 3,
-                               .active = index < 4 && carrier[index]};
+        .active = index < 4 && carrier[index],
+        .bus_type = index == 3 ? RELIEFNT_NETDEV_BUS_USB : RELIEFNT_NETDEV_BUS_PCI};
     memcpy(out->mac, netdev_mac(index), 6);
 }
 int net_ipv6_link_changed_on(struct net_namespace *ns, uint32_t index, bool up) { (void)ns; (void)index; (void)up; return 0; }
@@ -95,6 +96,11 @@ int main(void)
     assert(net_interface_ioctl(NULL, SIOCGIFCONF, (uintptr_t)&conf) == 0);
     assert(conf.ifc_len == sizeof(struct ifreq));
     assert(!net_interface_register(2) && !net_interface_register(3));
+    char device_path[NET_IF_DEVICE_PATH_LEN];
+    assert(!net_interface_device_path(NULL, 2, device_path));
+    assert(!strcmp(device_path, "/devices/pci0000:00/0000:00:00.0/net/eth0"));
+    assert(!net_interface_device_path(NULL, 3, device_path));
+    assert(!strcmp(device_path, "/devices/virtual/net/eth1"));
     struct { struct nlmsghdr header; struct ifinfomsg info; } link={
         .header={.nlmsg_len=sizeof(link),.nlmsg_type=RTM_NEWLINK,
                  .nlmsg_flags=NLM_F_REQUEST|NLM_F_ACK},
@@ -213,6 +219,20 @@ int main(void)
     struct netlink_socket listener={.groups=RTMGRP_LINK,.rcvbuf=NL_BUFFER_DEFAULT};
     netlink_sockets=&listener;
     assert(!nl_initial_snapshot(NULL));
+    carrier[3] = false;
+    netlink_network_changed(NULL);
+    assert(listener.head && !listener.head->next);
+    struct nlmsghdr *update = (void *)listener.head->data;
+    struct ifinfomsg *link_status = (void *)(update + 1);
+    assert(update->nlmsg_type == RTM_NEWLINK && link_status->ifi_index == 3);
+    assert(!(link_status->ifi_flags & (IFF_RUNNING | 0x10000u)));
+    const struct rtattr *attrs[IFLA_CARRIER + 1];
+    assert(!nl_parse_attrs((const void *)(link_status + 1),
+                           update->nlmsg_len - sizeof(*update) - sizeof(*link_status),
+                           attrs, IFLA_CARRIER + 1));
+    assert(attrs[IFLA_CARRIER] && *(const uint8_t *)RTA_DATA(attrs[IFLA_CARRIER]) == 0);
+    assert(attrs[IFLA_OPERSTATE] && *(const uint8_t *)RTA_DATA(attrs[IFLA_OPERSTATE]) == 2);
+    kernel_free(listener.head); listener.head=listener.tail=NULL;
     net_interface_remove(3);
     netlink_ipv6_changed(NULL);
     assert(listener.head && ((struct nlmsghdr *)(void *)listener.head->data)->nlmsg_type==RTM_DELLINK);

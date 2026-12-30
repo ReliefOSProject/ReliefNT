@@ -728,6 +728,11 @@ static void key_capabilities(void)
         unsigned expected = variant & 1u ? NET_WLAN_SECURITY_WPA2_PSK : 0;
         if (variant == 3) expected |= NET_WLAN_SECURITY_PMF | NET_WLAN_SECURITY_SAE;
         assert(capabilities.security == expected);
+        static const uint16_t rates[2][NET_WLAN_RATE_MAX] = {
+            {10, 20, 55, 110, 60, 90, 120, 180, 240, 360, 480, 540},
+            {60, 90, 120, 180, 240, 360, 480, 540},
+        };
+        assert(!memcmp(capabilities.bitrates, rates, sizeof(rates)));
         retired();
     }
 }
@@ -747,6 +752,18 @@ static void diagnostics(void)
     assert(transport->ops->trace);
     transport->ops->trace(transport->context, "firmware-upload", -ETIMEDOUT);
     assert(strstr(fixture.logs, "stage=firmware-upload result=-110"));
+    fixture.device.radio.scan.request_version = 8;
+    fixture.device.radio.scan.extended_tail = true;
+    fixture.device.radio.scan.done = true;
+    fixture.device.radio.scan.count = 3;
+    transport->ops->trace(transport->context, "scan-complete", 0);
+    assert(strstr(fixture.logs, "stage=scan-complete result=0"));
+    assert(strstr(fixture.logs,
+        "scan request-version=8 channel-format=2 active=0 aborting=0 done=1 results=3 dropped=0 error=0"));
+    fixture.device.radio.scan.error = -ETIMEDOUT;
+    transport->ops->trace(transport->context, "scan-timeout", -ETIMEDOUT);
+    assert(strstr(fixture.logs, "stage=scan-timeout result=-110"));
+    assert(strstr(fixture.logs, "results=3 dropped=0 error=-110"));
     transport->boot_trace.cpu = 1;
     transport->boot_trace.offset = 16;
     transport->boot_trace.length = 0x18000;
@@ -789,10 +806,33 @@ static void diagnostics(void)
     transport->station_trace.raw_status = 2;
     transport->station_trace.status_mask = IWM_ADD_STA_STATUS_MASK;
     transport->station_trace.expected_status = IWM_ADD_STA_SUCCESS;
+    fixture.device.station.context.phy_version = 2;
+    fixture.device.station.context.channel_version = 2;
     iwl9000_platform_diagnose(&fixture.device, -EIO);
+    assert(strstr(fixture.logs, "context phy=2 channel-format=2"));
     assert(strstr(fixture.logs, "station-cmd opcode=18 group=01 version=10 station-version=10"));
     assert(strstr(fixture.logs, "sta-id=0 type=3 mac-id-color=00000100 tfd-queue-msk=00000080"));
     assert(strstr(fixture.logs, "raw-status=00000002 status-mask=000000ff expected=00000001"));
+    struct iwl9000_context *context = &fixture.device.station.context;
+    context->time_event_action = IWM_FW_CTXT_ACTION_ADD;
+    context->time_event_response_received = true;
+    context->time_event_response.unique_id = 42;
+    context->time_event_response.id_and_color = 0x100;
+    context->time_event_notification_received = true;
+    context->time_event_notification.unique_id = 42;
+    context->time_event_notification.id_and_color = 0x100;
+    context->time_event_notification.action = IWM_TE_V2_NOTIF_HOST_EVENT_START;
+    context->time_event_notification.status = 1;
+    context->time_event_started = true;
+    transport->ops->trace(transport->context, "time-event-response", 0);
+    assert(strstr(fixture.logs, "time-event response action=1 status=00000000 type=0 uid=0000002a mac-id-color=00000100"));
+    assert(strstr(fixture.logs, "time-event notification action=1 status=1 uid=0000002a mac-id-color=00000100"));
+    context->time_event_notification.status = 0;
+    context->time_event_started = false;
+    context->time_event_error = -EBUSY;
+    transport->ops->trace(transport->context, "time-event-notification", -EBUSY);
+    assert(strstr(fixture.logs, "active=0 started=0 ended=0 error=-16"));
+    iwl9000_platform_diagnose(&fixture.device, -EIO);
     retired();
     reset();
     fixture.request_error = -ENOENT;

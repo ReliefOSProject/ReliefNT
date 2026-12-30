@@ -10,6 +10,7 @@
 enum memory_view_kind { MEMORY_VIEW_INFO, MEMORY_VIEW_VMSTAT, MEMORY_VIEW_SWAPS };
 struct proc_memory_view {
     enum memory_view_kind kind;
+    bool read_started;
     struct memory_snapshot memory;
     struct memory_events events;
     struct mm_proc_stats physical;
@@ -88,11 +89,12 @@ static void swap_path(struct text_stream *s, const char *path)
 static uint64_t swap_kib(uint64_t pages)
 { return pages > UINT64_MAX / 4 ? UINT64_MAX : pages * 4; }
 
-/** @brief Render an immutable snapshot through an arbitrary offset slice.
+/** @brief Render a stable sample, refreshing memory counters on a new offset-zero read.
  * @param value Borrowed capture. @param offset Requested byte position.
  * @param buffer Destination, nullable when capacity is zero. @param capacity
  * Maximum bytes. @param read Required actual count. @return Zero or -EINVAL.
- * No producer callback or additional ownership occurs during rendering.
+ * Nonempty reads at offset zero resample meminfo/vmstat after reading has begun.
+ * Fragments and zero-length reads retain the sample. Swap views remain captured.
  */
 int proc_memory_read(void *value, uint64_t offset, void *buffer, uint32_t capacity, uint32_t *read)
 {
@@ -100,6 +102,18 @@ int proc_memory_read(void *value, uint64_t offset, void *buffer, uint32_t capaci
     *read = 0;
     struct proc_memory_view *view = value;
     if (!view || (!buffer && capacity)) return -EINVAL;
+    if (capacity && !offset && view->read_started) {
+        if (view->kind == MEMORY_VIEW_INFO) {
+            memory_snapshot_get(&view->memory);
+            view->shmem_kib = tmpfs_memory_kib();
+        } else if (view->kind == MEMORY_VIEW_VMSTAT) {
+            memory_events_get(&view->events);
+            memory_snapshot_get(&view->memory);
+            mm_proc_snapshot(&view->physical);
+            view->shmem_kib = tmpfs_memory_kib();
+        }
+    }
+    if (capacity) view->read_started = true;
     struct text_stream s = {.offset = offset, .buffer = buffer, .capacity = capacity};
     if (view->kind == MEMORY_VIEW_INFO) {
         const struct memory_snapshot *m = &view->memory;

@@ -211,6 +211,7 @@ module_drm_core_owner tools/test_module_drm_core_owner.py
 smp_barrier tools/test_smp_barrier.py
 
 memory_topology tools/test_memory_topology.py
+pstore tools/test_pstore.py
 swap_backend tools/test_swap_backend.py
 swap_paging tools/test_swap_paging.py
 memory_pressure tools/test_memory_pressure.py
@@ -236,6 +237,7 @@ physical_metadata tools/test_physical_metadata.py
 heap_slab tools/test_heap_slab.py
 vfs_lookup_cache tools/test_vfs_lookup_cache.py
 net_device tools/test_net_device.py
+rtl8153 tools/test_rtl8153.py
 net_multi_interface tools/test_net_multi_interface.py
 net_multinic_data tools/test_net_multinic_data.py
 landlock tools/test_landlock.py

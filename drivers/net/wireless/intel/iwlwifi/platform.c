@@ -7,6 +7,30 @@
 #include <linux/delay.h>
 #include <linux/ktime.h>
 
+/** @brief Record firmware session-protection replies and notifications without frame data.
+ * @param device Retained device with worker-owned context. @param level Log priority.
+ */
+static void platform_time_event_diagnose(const struct iwl9000_device *device, const char *level)
+{
+    const struct iwl9000_context *context = &device->station.context;
+    if (context->time_event_response_received) {
+        const struct iwm_time_event_resp *response = &context->time_event_response;
+        dev_printk(level, &device->pdev->dev,
+            "[iwl9000] time-event response action=%u status=%08x type=%u uid=%08x mac-id-color=%08x\n",
+            context->time_event_action, response->status, response->id,
+            response->unique_id, response->id_and_color);
+    }
+    if (context->time_event_notification_received) {
+        const struct iwm_time_event_notif *notification = &context->time_event_notification;
+        dev_printk(level, &device->pdev->dev,
+            "[iwl9000] time-event notification action=%x status=%u uid=%08x mac-id-color=%08x "
+            "active=%u started=%u ended=%u error=%d\n",
+            notification->action, notification->status, notification->unique_id,
+            notification->id_and_color, context->time_event_active, context->time_event_started,
+            context->time_event_ended, context->time_event_error);
+    }
+}
+
 /** @brief Retain production initialization and recovery stage transitions in dmesg.
  * @param context Exclusively admitted device. @param stage Static stage name.
  * @param result -EINPROGRESS for entry, zero for completion or a negative errno.
@@ -21,6 +45,15 @@ static void platform_trace(void *context, const char *stage, int result)
         "[iwl9000] %02x:%02x.%u stage=%s result=%d phase=%u state=%u image=%u\n",
         device->pdev->bus->number, PCI_SLOT(device->pdev->devfn), PCI_FUNC(device->pdev->devfn), stage, result,
         device->radio.phase, transport->state, transport->image_type);
+    if (!__builtin_strncmp(stage, "time-event-", 11))
+        platform_time_event_diagnose(device, level);
+    if (!__builtin_strncmp(stage, "scan-", 5)) {
+        const struct iwl9000_scan *scan = &device->radio.scan;
+        dev_printk(level, &device->pdev->dev,
+            "[iwl9000] scan request-version=%u channel-format=%u active=%u aborting=%u done=%u results=%u dropped=%u error=%d\n",
+            scan->request_version, scan->extended_tail ? 2u : 1u,
+            scan->active, scan->aborting, scan->done, scan->count, scan->dropped, scan->error);
+    }
     if (device->radio.phase == IWL9000_RADIO_NVM &&
         (!__builtin_strcmp(stage, "nvm-read") || !__builtin_strcmp(stage, "nvm-section")))
         dev_printk(level, &device->pdev->dev,
@@ -53,6 +86,12 @@ void iwl9000_platform_diagnose(const struct iwl9000_device *device, int error)
     dev_warn(&device->pdev->dev,
         "[iwl9000] rx next=%u write=%u published=%u\n",
         transport->rx_next, transport->rx_write, transport->rx_published);
+    const struct iwl9000_context *context = &device->station.context;
+    dev_warn(&device->pdev->dev,
+        "[iwl9000] context phy=%u channel-format=%u mac=%u station=%u binding=%u quota=%u ready=%u\n",
+        context->phy_version, context->channel_version,
+        context->mac_version, context->station_version, context->binding_version,
+        context->quota_version, context->ready);
     if (!transport->alive_received && transport->boot_trace.cpu)
         dev_warn(&device->pdev->dev,
             "[iwl9000] upload cpu=%u section=%u offset=%u bytes=%u completed=%u\n",
@@ -106,6 +145,7 @@ void iwl9000_platform_diagnose(const struct iwl9000_device *device, int error)
             transport->station_trace.station_type, transport->station_trace.mac_id_n_color,
             transport->station_trace.tfd_queue_msk, transport->station_trace.raw_status,
             transport->station_trace.status_mask, transport->station_trace.expected_status);
+    platform_time_event_diagnose(device, KERN_WARNING);
 }
 
 /** @brief Read one aligned UC register from the retained device mapping.

@@ -8,6 +8,8 @@
 #include <linux/slab.h>
 #include <linux/uio.h>
 #include <linux/uaccess.h>
+#include <linux/user_namespace.h>
+#include <reliefnt/sched.h>
 #include <reliefnt/kmsg.h>
 #include <linux/rculist.h>
 #include <linux/spinlock.h>
@@ -63,6 +65,7 @@ void kmsg_dump_desc(enum kmsg_dump_reason reason, const char *desc)
 extern wait_queue_head_t log_wait;
 struct devkmsg_user {
     uint64_t seq;
+    uint64_t write_limit;
     struct mutex lock;
     char buffer[4 * KMSG_MESSAGE_MAX + 65];
 };
@@ -70,6 +73,10 @@ struct devkmsg_user {
 static int devkmsg_open(struct inode *inode, struct file *file)
 {
     (void)inode;
+    if (!kmsg_open_enabled()) return -EPERM;
+    if ((file->f_flags & O_ACCMODE) != O_WRONLY && printk_dmesg_restricted() &&
+        !task_ns_capable(sched_current_task(), NULL, CAP_SYSLOG))
+        return -EPERM;
     struct devkmsg_user *user = kzalloc(sizeof(*user), GFP_KERNEL);
     if (!user)
         return -ENOMEM;
@@ -112,14 +119,14 @@ static ssize_t devkmsg_read(struct file *file, char __user *buf, size_t count, l
 
 static ssize_t devkmsg_write(struct kiocb *iocb, struct iov_iter *from)
 {
-    (void)iocb;
+    struct devkmsg_user *user = iocb->ki_filp->private_data;
     char text[KMSG_MESSAGE_MAX];
     size_t n = iov_iter_count(from);
     if (n > sizeof(text))
         return -EINVAL;
     if (!copy_from_iter_full(text, n, from))
         return -EFAULT;
-    return kmsg_write_record(text, n);
+    return kmsg_write_record(text, n, &user->write_limit);
 }
 
 static loff_t devkmsg_llseek(struct file *file, loff_t offset, int whence)
@@ -132,7 +139,7 @@ static loff_t devkmsg_llseek(struct file *file, loff_t offset, int whence)
     switch (whence) {
     case SEEK_SET: user->seq = kmsg_first_sequence(); break;
     case SEEK_END: user->seq = kmsg_next_sequence(); break;
-    case SEEK_DATA: user->seq = 0; break;
+    case SEEK_DATA: user->seq = kmsg_clear_sequence(); break;
     default: rc = -EINVAL; break;
     }
     mutex_unlock(&user->lock);

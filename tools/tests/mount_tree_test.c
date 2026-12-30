@@ -204,17 +204,17 @@ static void renamed_paths(void)
     size_t before=allocations;
     for(unsigned nth=1;nth<=2;++nth) {
         fail_after=nth;allocation_attempts=0;
-        assert(vfs_rename_prepare(&ns,&directory,&other,"moved",&change)==-ENOMEM);
+        assert(vfs_rename_prepare(&ns,&directory,&other,"moved",false,&change)==-ENOMEM);
         fail_after=0;assert(!change && allocations==before);
         formatted(&ns,&root,&old,"/mnt/old");
     }
-    assert(vfs_rename_prepare(&ns,&directory,&directory,"cycle",&change)==-EINVAL);
-    assert(vfs_rename_prepare(&ns,&directory,&other,"..",&change)==-EINVAL);
-    assert(vfs_rename_prepare(&ns,&root,&other,"base",&change)==-EBUSY);
-    assert(!vfs_rename_prepare(&ns,&directory,&other,"moved",&change));
+    assert(vfs_rename_prepare(&ns,&directory,&directory,"cycle",false,&change)==-EINVAL);
+    assert(vfs_rename_prepare(&ns,&directory,&other,"..",false,&change)==-EINVAL);
+    assert(vfs_rename_prepare(&ns,&root,&other,"base",false,&change)==-EBUSY);
+    assert(!vfs_rename_prepare(&ns,&directory,&other,"moved",false,&change));
     vfs_rename_abort(change);change=NULL;
     formatted(&ns,&root,&old,"/mnt/old");assert(allocations==before);
-    assert(!vfs_rename_prepare(&ns,&directory,&other,"moved",&change));
+    assert(!vfs_rename_prepare(&ns,&directory,&other,"moved",false,&change));
     /* This fixture's backend boundary now commits the persistent rename. */
     a_entries[1].parent=3;a_entries[1].name="moved";
     vfs_rename_commit(change);change=NULL;
@@ -224,7 +224,7 @@ static void renamed_paths(void)
     alias=find(&ns,&root,&directory,"..",3);
     assert(vfs_path_equal(&alias,&other));vfs_path_put(&alias);
     struct vfs_path file=find(&ns,&root,&root,"file",5);
-    assert(!vfs_rename_prepare(&ns,&file,&directory,"old",&change));
+    assert(!vfs_rename_prepare(&ns,&file,&directory,"old",false,&change));
     a_entries[3].parent=0;a_entries[4].parent=2;a_entries[4].name="old";
     vfs_rename_commit(change);change=NULL;
     char buffer[128];assert(vfs_path_format(&ns,&root,&old,buffer,sizeof(buffer))==-ENOENT);
@@ -235,7 +235,7 @@ static void renamed_paths(void)
     assert(vfs_path_equal(&alias,&file));vfs_path_put(&alias);
     formatted(&ns,&root,&file,"/other/moved/old");
     /* Renaming a file to itself is a POSIX no-op. */
-    assert(!vfs_rename_prepare(&ns,&file,&directory,"old",&change));
+    assert(!vfs_rename_prepare(&ns,&file,&directory,"old",false,&change));
     vfs_rename_commit(change);change=NULL;formatted(&ns,&root,&file,"/other/moved/old");
     vfs_path_unlinked(&file);
     assert(vfs_path_format(&ns,&root,&file,buffer,sizeof(buffer))==-ENOENT);
@@ -926,7 +926,7 @@ static void bound_directory_objects(void)
     assert(!vfs_read_mount_table(&ns,&root,true,0,table,sizeof(table)-1,&count));table[count]=0;
     assert(strstr(table," /mnt /other "));
     struct vfs_rename *change=NULL;
-    assert(!vfs_rename_prepare(&ns,&source,&root,"renamed",&change));
+    assert(!vfs_rename_prepare(&ns,&source,&root,"renamed",false,&change));
     a_entries[1].name="renamed";vfs_rename_commit(change);
     backend_formatted(&leaf,"/renamed/old");formatted(&ns,&root,&leaf,"/other/old");
     assert(!vfs_mount_bind(&ns,&bound,&source));

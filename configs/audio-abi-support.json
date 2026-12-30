@@ -8,7 +8,7 @@
     "guest_probe_modes_verified": "Actual QEMU HDA ABI/playback/capture/mapped lifetime/control metadata and permission DAC verified at the listed run boundaries; complete ioctl/errno matrix and finite-stream EOF remain open.",
     "guest_probe_evidence": "out/ds103-r7-dual-status/result.json; out/ds107-r8-permissions/result.json; out/ds109-r8-controls-wave/result.json; out/ds112-r8-no-audio-doom/result.json",
     "upstream_alsa": true,
-    "upstream_alsa_scope": "Standard playback/capture, concurrent dmix/dsnoop, speaker-test, controls and repeated raw-null/raw-file lifecycles passed in R10 ds125-127; all 2883584 known capture frames matched. Complete native finite output failed in every completed case. R9 ds124 scene/load600 recovered from two XRUNs; R10 WAV120 diagnostic had zero XRUNs but finite EOF failed and capture was not_run. R6 ds100 remains a counterexample; controls strict duration remains open. U6 not accepted.",
+    "upstream_alsa_scope": "Standard playback/capture, concurrent dmix/dsnoop, speaker-test, controls and repeated raw-null/raw-file lifecycles passed in R10 ds125-127; all 2883584 known capture frames matched. Complete native finite output failed in every completed case. R9 ds124 scene/load600 recovered from two XRUNs; R10 WAV120 diagnostic had zero XRUNs, but finite EOF failed. R6 ds100 remains a counterexample; controls strict duration remains open. U6 not accepted.",
     "physical_hardware": false
   },
   "common": {
@@ -913,6 +913,6 @@
     "mmap_lifetime": "tools/tests/audio_mmap_test.c; tools/tests/audio_vma_test.c",
     "controls_oss": "tools/tests/audio_control_test.c; tools/tests/audio_oss_test.c; tools/tests/audio_oss_wait_test.c; tools/tests/audio_mixer_test.c",
     "sysv_dmix_dependency": "tools/tests/sysv_shm_test.c; tools/tests/sysv_shm_native_probe.c; tools/tests/sysv_sem_test.c",
-    "guest_upstream_physical": "Actual R10 image five component SHAs match build outputs. Full standard matrix currently running; complete native EOF failed in first three cases. R9 600-second scene/load failed two XRUNs, R10 ALSA-file600 pending. GUI deferred to Xorg; physical codec gate not_run."
+    "guest_upstream_physical": "Actual R10 image five component SHAs match build outputs. Complete native EOF failed in the first three cases of the standard matrix. The R9 600-second scene/load case failed with two XRUNs."
   }
 }

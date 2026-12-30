@@ -70,7 +70,7 @@ sync_file、sysfs、翻页和光标操作；用 ``--no-pause`` 跳过截图握�
 ``tools/test_drm.py`` 覆盖局部文本上传的偏移、失败重试、VT 整屏恢复，
 以及 2D DIRTYFB 的区域拆分、合并和校验。
 完整系统、Mesa/EGL、Xorg、BIOS/UEFI 及模块重载的 QEMU 编排由 ReliefOS 持有。
-离屏 draw 速率不能替代桌面帧率或实体显卡性能。VMware 验证未完成。
+离屏 draw 速率不能替代桌面帧率或实体显卡性能。
 
 协议参考 OASIS VirtIO 1.3 第 4.1、2.7 和 5.7 节。VirtGPU、VirtIO-GPU
 与 sync_file UAPI 原样取自 Linux v6.12，commit

@@ -278,6 +278,7 @@ struct linux_siginfo;
 #define LINUX_SYS_SELECT __NR_select
 #define LINUX_SYS_GETRUSAGE __NR_getrusage
 #define LINUX_SYS_SYSINFO __NR_sysinfo
+#define LINUX_SYS_SYSLOG __NR_syslog
 #define LINUX_SYS_TIMES __NR_times
 #define LINUX_SYS_CLONE __NR_clone
 #define LINUX_SYS_CLONE3 __NR_clone3

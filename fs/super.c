@@ -6,6 +6,7 @@
 #include <linux/file.h>
 #include <linux/fs_context.h>
 #include <linux/init.h>
+#include <reliefnt/pstore.h>
 #include <linux/pid_namespace.h>
 #include <linux/proc_ns.h>
 #include <linux/mm_types.h>
@@ -244,6 +245,16 @@ static int proc_get_tree(struct fs_context *fc)
     return finish_tree(fc, mount, rc);
 }
 
+#ifdef CONFIG_PSTORE
+static int pstore_get_tree(struct fs_context *fc)
+{
+    struct mount_options *opts = fc->fs_private;
+    struct mount *mount = NULL;
+    int rc = pstore_create_mount(fc->source, fc->sb_flags, opts->data, &mount);
+    return finish_tree(fc, mount, rc);
+}
+#endif
+
 static int sysfs_get_tree(struct fs_context *fc)
 {
     struct mount_options *opts = fc->fs_private;
@@ -315,6 +326,9 @@ DEFINE_MOUNT_TYPE(sysfs, FS_USERNS_MOUNT);
 DEFINE_MOUNT_TYPE(cgroup2, FS_USERNS_MOUNT);
 DEFINE_MOUNT_TYPE(devpts, FS_USERNS_MOUNT);
 DEFINE_MOUNT_TYPE(devtmpfs, 0);
+#ifdef CONFIG_PSTORE
+DEFINE_MOUNT_TYPE(pstore, 0);
+#endif
 #ifdef CONFIG_FUSE_FS
 DEFINE_MOUNT_TYPE(fuse, FS_HAS_SUBTYPE | FS_USERNS_MOUNT | FS_ALLOW_IDMAP);
 static int fuseblk_init_fs_context(struct fs_context *fc)
@@ -332,6 +346,9 @@ static int __init register_builtin_filesystems(void)
     struct file_system_type *types[] = {
         &tmpfs_fs_type, &proc_fs_type, &sysfs_fs_type,
         &cgroup2_fs_type, &devpts_fs_type, &devtmpfs_fs_type,
+#ifdef CONFIG_PSTORE
+        &pstore_fs_type,
+#endif
 #ifdef CONFIG_FUSE_FS
         &fuse_fs_type, &fuseblk_fs_type,
 #endif

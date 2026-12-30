@@ -42,15 +42,6 @@ static inline uint32_t iwl9000_get_le32(const void *pointer)
 #define IWL9000_SILICON_C_STEP 2u
 #define IWL9000_AUX_STA_ID 1u
 
-/** @brief Linux v6.12 BSD-licensed SCAN_CONFIG_DB_CMD_API_S_2 layout. */
-struct iwl9000_scan_config_v2 {
-    uint32_t flags, tx_chains, rx_chains, legacy_rates;
-    uint32_t out_of_channel_time[2], suspend_time[2];
-    uint8_t dwell_active, dwell_passive, dwell_fragmented, dwell_extended;
-    uint8_t mac_addr[6], bcast_sta_id, channel_flags;
-    uint8_t channel_array[];
-} __attribute__((packed));
-
 #undef __packed
 #undef IEEE80211_NWID_LEN
 #undef ETHER_ADDR_LEN

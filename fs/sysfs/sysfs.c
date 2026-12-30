@@ -126,6 +126,9 @@ static int sys_walk(struct net *ns, sys_visit visit, void *ctx)
     static const char *dirs[] = {"/sys",
                                  "/sys/fs",
                                  "/sys/fs/cgroup",
+#ifdef CONFIG_PSTORE
+                                 "/sys/fs/pstore",
+#endif
                                  "/sys/dev",
                                  "/sys/dev/char",
                                  "/sys/dev/block",

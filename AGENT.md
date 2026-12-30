@@ -5,7 +5,7 @@
 
 ## 构建与验证
 
-- 根 Makefile 是生产入口；产物为 `kernel.sys` 和 `kernel.debug`。
+- 根 Makefile 是生产入口；产物为 `rntImage` 和 `kernel.debug`。
   ReliefOS 用户态、系统镜像和发行版打包由父仓维护。
 - C/汇编、宿主工具、依赖追踪和配置由 `scripts/kbuild-source.json` 中校验过的
   Linux 6.12 Kbuild/Kconfig 文件提供；适配只放在 `Kbuild`、`scripts/Makefile.reliefnt`
@@ -25,8 +25,8 @@
   持有；不得依赖父仓用户态、应用或构建目录。完整 OS 镜像/SDK/VM 编排由
   ReliefOS 持有并消费本仓探针。`make test-ownership test-host-smoke` 是独立
   快速门禁，`make test-host` 按显式清单运行全部宿主套件并保留每项结果。
-- 编译、打包、QEMU、VMware 和硬件验证分别报告；未运行不是通过。
-  VMware 验证未完成时必须明示。作为父仓子模块工作时，TMPDIR 使用父仓 `out/tmp`。
+- 验证记录只列实际执行的检查、环境和结果。文档、发布说明、报告和交付回复省略未执行项目的占位状态。
+  作为父仓子模块工作时，TMPDIR 使用父仓 `out/tmp`。
 - 仅提交任务文件；不提交 `out/`、`build/`、缓存、密钥和无关产物。
   源码修改后运行 `git diff --check`。
 

@@ -138,6 +138,49 @@ static void scan_display(struct conflict_scan *scan, struct physical_span span,
         scan->skip_to = end;
 }
 
+/** @brief Include all firmware, boot and runtime device reservations in a scan. */
+static int scan_reserved(const struct boot_info *boot, uint64_t limit,
+                         const struct physical_span spans[2], struct conflict_scan *scan)
+{
+    int rc = mm_topology_visit(boot, limit, scan_conflict, scan, NULL);
+    if (rc) return rc;
+    scan_display(scan, spans[0], limit);
+    scan_display(scan, spans[1], limit);
+    for (uint32_t i = 0; i < x86_acpi_reservation_count(); ++i) {
+        uint64_t base, length;
+        if (!x86_acpi_reservation(i, &base, &length) || length > UINT64_MAX - base)
+            return -EINVAL;
+        scan_display(scan, (struct physical_span){base, base + length}, limit);
+    }
+    return 0;
+}
+
+/** @brief Admit only complete, aligned, exclusively usable RAM for a fixed claim. */
+static bool exact_ram_claim(const struct boot_info *boot, uint64_t limit,
+                            const struct physical_span spans[2],
+                            const struct mm_boot_ram_reservation *claim)
+{
+    if (!claim || !claim->bytes || claim->start >= limit ||
+        ((claim->start | claim->bytes) & (MM_TOPOLOGY_PAGE_SIZE - 1)) ||
+        claim->bytes > limit - claim->start) return false;
+    uint64_t end = claim->start + claim->bytes;
+    struct conflict_scan scan = {claim->start, end, claim->start};
+    if (scan_reserved(boot, limit, spans, &scan) || scan.skip_to > claim->start) return false;
+    uint32_t count = boot->efi_mmap_entry_count ? boot->efi_mmap_entry_count : boot->mmap_entry_count;
+    uint64_t covered = claim->start;
+    while (covered < end) {
+        uint64_t previous = covered;
+        for (uint32_t i = 0; i < count; ++i) {
+            uint64_t first, last;
+            int rc = mm_topology_candidate(boot, i, limit, &first, &last);
+            if (rc < 0) return false;
+            if (rc && first <= covered && last > covered) covered = last;
+        }
+        if (covered == previous) return false;
+    }
+    return true;
+}
+
 /**
  * @brief Locate a reachable workspace within the union of raw usable byte ranges.
  * @param boot Borrowed already validated handoff.
@@ -148,7 +191,8 @@ static void scan_display(struct conflict_scan *scan, struct physical_span span,
  * @return 0 or negative errno; no allocation, heap, PMM, or topology build recursion.
  */
 static int find_workspace(const struct boot_info *boot, uint64_t limit, uint64_t bytes,
-                          const struct physical_span spans[2], uint64_t *chosen)
+                          const struct physical_span spans[2], struct physical_span claim,
+                          uint64_t *chosen)
 {
     uint32_t count = boot->efi_mmap_entry_count ? boot->efi_mmap_entry_count : boot->mmap_entry_count;
     uint64_t reachable_end = limit < RELIEFNT_KERNEL_DIRECT_MAP_SIZE ?
@@ -189,16 +233,9 @@ static int find_workspace(const struct boot_info *boot, uint64_t limit, uint64_t
             start = mapped_start;
             if (bytes > mapped_end - start) { start = mapped_end; continue; }
             struct conflict_scan scan = {start, start + bytes, start};
-            int rc = mm_topology_visit(boot, limit, scan_conflict, &scan, NULL);
+            int rc = scan_reserved(boot, limit, spans, &scan);
             if (rc) return rc;
-            scan_display(&scan, spans[0], limit);
-            scan_display(&scan, spans[1], limit);
-            for (uint32_t i = 0; i < x86_acpi_reservation_count(); ++i) {
-                uint64_t base, length;
-                if (!x86_acpi_reservation(i, &base, &length) || length > UINT64_MAX - base)
-                    return -EINVAL;
-                scan_display(&scan, (struct physical_span){base, base + length}, limit);
-            }
+            scan_display(&scan, claim, limit);
             if (scan.skip_to > start) { start = scan.skip_to; continue; }
             *chosen = start;
             return 0;
@@ -216,8 +253,10 @@ static int find_workspace(const struct boot_info *boot, uint64_t limit, uint64_t
  * interrupts disabled, after shared direct map and framebuffer initialization,
  * before PMM or heap initialization. Workspace stays owned after finish.
  */
-int mm_bootstrap_prepare(const struct boot_info *boot, uint8_t physical_bits)
+int mm_bootstrap_prepare_with_reservation(const struct boot_info *boot, uint8_t physical_bits,
+                                          struct mm_boot_ram_reservation *reservation)
 {
+    if (reservation) reservation->accepted = false;
     if (bootstrap.published) return -EBUSY;
     if (physical_bits < 32 || physical_bits > 52) return -EINVAL;
     int rc = inputs_reachable(boot);
@@ -229,6 +268,7 @@ int mm_bootstrap_prepare(const struct boot_info *boot, uint8_t physical_bits)
     /* Reservations can fill existing topology gaps as well as split their
      * boundary ranges; one initial range-capacity bound covers all such gaps. */
     size_t extra_ranges = resource_count ? bytes / sizeof(struct mm_topology_range) + 1u : 0;
+    if (reservation && reservation->bytes) extra_ranges += 2u;
     if (resource_count > (SIZE_MAX - extra_ranges) / 2u) return -EOVERFLOW;
     extra_ranges += resource_count * 2u;
     if (extra_ranges > (SIZE_MAX - bytes) / sizeof(struct mm_topology_range)) return -EOVERFLOW;
@@ -240,8 +280,12 @@ int mm_bootstrap_prepare(const struct boot_info *boot, uint8_t physical_bits)
     struct physical_span spans[2];
     rc = display_spans(spans);
     if (rc) return rc;
+    bool accepted = exact_ram_claim(boot, limit, spans, reservation);
+    struct physical_span claim = {0};
+    if (accepted) claim = (struct physical_span){reservation->start,
+                                                 reservation->start + reservation->bytes};
     uint64_t physical = 0;
-    rc = find_workspace(boot, limit, aligned_bytes, spans, &physical);
+    rc = find_workspace(boot, limit, aligned_bytes, spans, claim, &physical);
     if (rc) return rc;
     void *workspace = paging_kernel_direct_map(physical);
     if (!workspace) return -EFAULT;
@@ -259,13 +303,22 @@ int mm_bootstrap_prepare(const struct boot_info *boot, uint8_t physical_bits)
         rc = mm_topology_reserve(&result, base, base + length, 0);
         if (rc) return rc;
     }
+    rc = mm_topology_reserve(&result, claim.start, claim.end, 0);
+    if (rc) return rc;
     rc = mm_topology_reserve(&result, physical, physical + aligned_bytes, MM_TOPOLOGY_BOOTSTRAP);
     if (rc) return rc;
     bootstrap.topology = result;
     bootstrap.boot = boot;
     bootstrap.published = true;
     bootstrap.finished = false;
+    if (reservation) reservation->accepted = accepted;
     return 0;
+}
+
+/** @copydoc mm_bootstrap_prepare */
+int mm_bootstrap_prepare(const struct boot_info *boot, uint8_t physical_bits)
+{
+    return mm_bootstrap_prepare_with_reservation(boot, physical_bits, NULL);
 }
 
 /**

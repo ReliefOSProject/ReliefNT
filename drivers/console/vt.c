@@ -1,4 +1,5 @@
 #include "internal.h"
+#include <linux/workqueue.h>
 
 /**
  * @brief Save the graphical framebuffer before a text VT paints over it.
@@ -14,6 +15,8 @@ static bool console_restore_graphic_frame(uint32_t number);
 static uint8_t *console_graphic_saved;
 static size_t console_graphic_saved_bytes;
 static uint32_t console_graphic_saved_vt;
+static uint64_t last_scroll_present_tick;
+static bool scroll_present_queued;
 
 struct console_vt_surface {
     struct framebuffer frame;
@@ -50,17 +53,6 @@ static struct console_vt_surface *fb_console_vt_surface(uint32_t number)
     *surface = (struct console_vt_surface){0};
     if (!fb_console_allocate_surface(&surface->frame, active)) return NULL;
     return surface;
-}
-
-/** @brief Copy only visible pixels; framebuffer pitch padding is not screen content. */
-static void fb_console_copy_surface(const struct framebuffer *destination,
-                                     const struct framebuffer *source)
-{
-    if (destination->pixels == source->pixels) return;
-    size_t bytes = (size_t)source->width * source->bytes_per_pixel;
-    for (uint32_t row = 0; row < source->height; ++row)
-        __builtin_memcpy((uint8_t *)destination->pixels + (size_t)row * destination->pitch,
-                         (const uint8_t *)source->pixels + (size_t)row * source->pitch, bytes);
 }
 
 /** @brief Retain both pixel pages and their cursor/rendition state, including
@@ -251,34 +243,96 @@ static bool console_restore_graphic_frame(uint32_t number)
     return true;
 }
 
+/** @brief Retain incoming output in batches, trimming old complete lines.
+ * @param screen Owning VT history. @param bytes Borrowed output. @param length Byte count.
+ * Caller holds TTY execution ownership.
+ */
+static void fb_console_store_output(struct console_vt_text *screen, const char *bytes, size_t length)
+{
+    if (!screen->bytes) {
+        screen->bytes = kernel_malloc(CONSOLE_VT_TEXT_CAP);
+        if (!screen->bytes) return;
+    }
+    while (length) {
+        if (screen->length == CONSOLE_VT_TEXT_CAP) {
+            size_t drop = 4096u;
+            while (drop < screen->length && screen->bytes[drop - 1u] != '\n') ++drop;
+            screen->length -= drop;
+            __builtin_memmove(screen->bytes, screen->bytes + drop, screen->length);
+        }
+        size_t available = CONSOLE_VT_TEXT_CAP - screen->length;
+        size_t chunk = length < available ? length : available;
+        __builtin_memcpy(screen->bytes + screen->length, bytes, chunk);
+        screen->length += chunk;
+        length -= chunk;
+        bytes += chunk;
+    }
+}
+
+/** @brief Check display ownership under the TTY execution transaction.
+ * @param number One-based VT. @return True when its text is visible.
+ */
+static bool console_vt_visible(uint32_t number)
+{
+    return number && number <= CONSOLE_VT_COUNT && number == console_active_vt &&
+        !console_vt_graphical;
+}
+
+/** @brief Present accumulated scroll damage under workqueue execution ownership.
+ * @param work Permanent display work.
+ */
+static void console_vt_present_scroll(struct work_struct *work)
+{
+    (void)work;
+    scroll_present_queued = false;
+    if (console_vt_visible(console_active_vt) && fb_console_scroll_pending()) {
+        last_scroll_present_tick = time_ticks();
+        console_present();
+    }
+}
+
+static DECLARE_DELAYED_WORK(scroll_present_work, console_vt_present_scroll);
+
 /**
- * @brief Append terminal output to its own VT history and paint only the active text VT.
+ * @brief Append terminal output and render it without publishing the screen.
  * @param number Virtual terminal from one through six.
  * @param s Bytes to append; need not be NUL terminated.
  * @param len Number of bytes to append.
  */
+void console_vt_append(uint32_t number, const char *s, size_t len)
+{
+    if (!s || !len || number < 1u || number > CONSOLE_VT_COUNT) return;
+    if (console_vga_text_mode) { vga_console_write(number,s,len); return; }
+    bool visible = console_vt_visible(number);
+    if (visible) fb_console_hide_tty_cursor();
+    else fb_console_write_background(number, s, len);
+    fb_console_store_output(&vt_text[number - 1u], s, len);
+    if (visible)
+        for (size_t i = 0; i < len; ++i) fb_console_ansi_feed(s[i]);
+}
+
+void console_vt_flush(uint32_t number)
+{
+    if (!console_vt_visible(number)) return;
+    if (!console_vga_text_mode && fb_console_scroll_pending()) {
+        uint64_t tick = time_ticks();
+        /* Plain text and cursor updates retain immediate presentation. For
+         * repeated scrolls, bound framebuffer writes to one per clock tick. */
+        if (tick && tick == last_scroll_present_tick) {
+            if (!scroll_present_queued)
+                scroll_present_queued = schedule_delayed_work(&scroll_present_work, 1);
+            if (scroll_present_queued) return;
+        }
+        last_scroll_present_tick = tick;
+    }
+    console_present();
+}
+
 void console_vt_write(uint32_t number, const char *s, size_t len)
 {
-    if (!s || number < 1u || number > CONSOLE_VT_COUNT) return;
-    if (console_vga_text_mode) { vga_console_write(number,s,len); return; }
-    if (number == console_active_vt && !console_vt_graphical)
-        fb_console_hide_tty_cursor();
-    else fb_console_write_background(number, s, len);
-    struct console_vt_text *screen = &vt_text[number - 1u];
-    if (!screen->bytes) screen->bytes = kernel_malloc(CONSOLE_VT_TEXT_CAP);
-    for (size_t i = 0; i < len; ++i) {
-        if (screen->length == CONSOLE_VT_TEXT_CAP) {
-            size_t drop = 4096u;
-            while (drop < screen->length && screen->bytes[drop - 1u] != '\n') ++drop;
-            for (size_t j = 0; j < screen->length - drop; ++j)
-                screen->bytes[j] = screen->bytes[j + drop];
-            screen->length -= drop;
-        }
-        if (screen->bytes) screen->bytes[screen->length++] = s[i];
-        if (number == console_active_vt && !console_vt_graphical)
-            fb_console_ansi_feed(s[i]);
-    }
-    if (number == console_active_vt && !console_vt_graphical) console_present();
+    if (!s) return;
+    console_vt_append(number, s, len);
+    if (console_vt_visible(number)) console_present();
 }
 
 /**
@@ -307,10 +361,15 @@ void console_vt_activate(uint32_t number, bool graphical)
     if (!console_active_vt) {
         struct console_vt_text *boot_screen = &vt_text[0];
         boot_screen->length = 0;
-        for (size_t index = console_log_replay_start();
-             index < log_len && boot_screen->length < CONSOLE_VT_TEXT_CAP; ++index)
-            boot_screen->bytes[boot_screen->length++] =
-                log_buffer[(log_start + index) % CONSOLE_LOG_CAP];
+        size_t start = console_log_replay_start();
+        if (start < log_len) {
+            size_t offset = (log_start + start) % CONSOLE_LOG_CAP;
+            size_t len = log_len - start;
+            size_t first = CONSOLE_LOG_CAP - offset;
+            if (first > len) first = len;
+            fb_console_store_output(boot_screen, log_buffer + offset, first);
+            if (first < len) fb_console_store_output(boot_screen, log_buffer, len - first);
+        }
     }
     if (console_vt_graphical && !graphical) console_save_graphic_frame();
     fb_console_hide_tty_cursor();

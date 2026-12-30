@@ -40,18 +40,29 @@ static void framebuffer_write_native(uint32_t x, uint32_t y, uint32_t color)
 }
 
 /**
- * @brief Store one native-format pixel in an explicit framebuffer target.
- * @param target Framebuffer whose pixel storage receives the pixel.
- * @param x Pixel column.
- * @param y Pixel row.
- * @param color Native-format pixel value.
+ * @brief Expand complete glyph rows into pairs of aligned native pixels.
+ * @param pixel Aligned start of the glyph; each scanline has the same alignment.
+ * @param pitch Bytes between scanlines. @param height Number of visible rows.
+ * @param bits Glyph scanlines. @param columns Number of eight-pixel columns.
+ * @param fg Native foreground. @param bg Native background.
  */
-static void framebuffer_write_native_to(const struct framebuffer *target,
-                                        uint32_t x, uint32_t y, uint32_t color)
+static void framebuffer_draw_glyph32(uint8_t *pixel, uint32_t pitch, uint32_t height,
+                                     const uint8_t *bits, unsigned columns,
+                                     uint64_t fg, uint64_t bg)
 {
-    uint8_t *pixel = (uint8_t *)target->pixels + (uint64_t)y * target->pitch +
-                     (uint64_t)x * target->bytes_per_pixel;
-    framebuffer_store_native(pixel, target->bytes_per_pixel, color);
+    const uint64_t pair[] = {
+        bg | (bg << 32), bg | (fg << 32), fg | (bg << 32), fg | (fg << 32),
+    };
+    for (uint32_t row = 0; row < height; ++row) {
+        volatile uint64_t *dst = (volatile uint64_t *)(pixel + (uint64_t)row * pitch);
+        for (unsigned col = 0; col < columns; ++col, dst += 4) {
+            uint8_t mask = *bits++;
+            dst[0] = pair[mask >> 6];
+            dst[1] = pair[(mask >> 4) & 3u];
+            dst[2] = pair[(mask >> 2) & 3u];
+            dst[3] = pair[mask & 3u];
+        }
+    }
 }
 
 /** @brief Convert both colors once and paint only visible glyph rows. */
@@ -73,9 +84,14 @@ void framebuffer_draw_glyph_to(const struct framebuffer *target, uint32_t x, uin
     bg = framebuffer_native_color_for(target, bg);
 
     uint8_t bytes = target->bytes_per_pixel;
+    uint8_t *start = (uint8_t *)target->pixels + (uint64_t)y * target->pitch + (uint64_t)x * bytes;
+    if (bytes == 4u && width == columns * RELIEFOS_FONT_W &&
+        !(((uintptr_t)start | target->pitch) & 7u)) {
+        framebuffer_draw_glyph32(start, target->pitch, height, bits, columns, fg, bg);
+        return;
+    }
     for (uint32_t row = 0; row < height; ++row) {
-        uint8_t *pixel = (uint8_t *)target->pixels + (uint64_t)(y + row) * target->pitch +
-                         (uint64_t)x * bytes;
+        uint8_t *pixel = start + (uint64_t)row * target->pitch;
         const uint8_t *glyph_row = bits + row * columns;
         for (uint32_t col = 0; col < width; ++col, pixel += bytes) {
             uint32_t color = glyph_row[col / 8u] & (0x80u >> (col % 8u)) ? fg : bg;
@@ -96,21 +112,21 @@ static uint32_t framebuffer_read_native(uint32_t x, uint32_t y)
 
 void framebuffer_clear(uint32_t color)
 {
-    uint32_t native_color;
-    if (!fb.available) {
-        return;
-    }
-    native_color = framebuffer_native_color(color);
-    for (uint32_t y = 0; y < fb.height; ++y) {
-        for (uint32_t x = 0; x < fb.width; ++x) {
-            framebuffer_write_native(x, y, native_color);
-        }
-    }
+    framebuffer_rect_to(&fb, 0, 0, fb.width, fb.height, color);
 }
 
 void framebuffer_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t color)
 {
     framebuffer_rect_to(&fb, x, y, w, h, color);
+}
+
+/** @brief Fill aligned native pixels without touching caller SIMD state.
+ * @param dst Start of a writable 32-bit pixel span. @param count Pixel count.
+ * @param color Already converted native color.
+ */
+static void framebuffer_fill32(uint8_t *dst, size_t count, uint32_t color)
+{
+    __asm__ volatile("cld; rep stosl" : "+D"(dst), "+c"(count) : "a"(color) : "memory", "cc");
 }
 
 /**
@@ -144,10 +160,28 @@ void framebuffer_rect_to(const struct framebuffer *target,
         h = target->height - y;
     }
     native_color = framebuffer_native_color_for(target, color);
-    for (uint32_t yy = y; yy < y + h; ++yy) {
-        for (uint32_t xx = x; xx < x + w; ++xx) {
-            framebuffer_write_native_to(target, xx, yy, native_color);
+    uint8_t bytes = target->bytes_per_pixel;
+    size_t row_bytes = (size_t)w * bytes;
+    uint8_t *start = (uint8_t *)target->pixels + (uint64_t)y * target->pitch + (uint64_t)x * bytes;
+    bool aligned32 = bytes == 4u && !(((uintptr_t)start | target->pitch) & 3u);
+    uint8_t low = (uint8_t)native_color;
+    bool repeated24 = bytes == 3u && (native_color & 0x00ffffffu) == low * 0x010101u;
+    if (row_bytes == target->pitch) {
+        if (aligned32) {
+            framebuffer_fill32(start, (size_t)w * h, native_color);
+            return;
         }
+        if (repeated24) {
+            __builtin_memset(start, low, row_bytes * h);
+            return;
+        }
+    }
+    for (uint32_t row = 0; row < h; ++row) {
+        uint8_t *pixel = start + (uint64_t)row * target->pitch;
+        if (aligned32) framebuffer_fill32(pixel, w, native_color);
+        else if (repeated24) __builtin_memset(pixel, low, row_bytes);
+        else for (uint32_t col = 0; col < w; ++col, pixel += bytes)
+            framebuffer_store_native(pixel, bytes, native_color);
     }
 }
 

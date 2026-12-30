@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+config USB_RTL8152
+    tristate "Realtek RTL8153 USB Ethernet"
+    help
+      Support the RTL8153 and RTL8153B USB Gigabit Ethernet controllers
+      with a vendor-specific interface and bulk IN and OUT endpoints.

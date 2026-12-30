@@ -50,8 +50,11 @@ void xhci_delay(unsigned milliseconds){now+=(uint64_t)milliseconds*RELIEFNT_TICK
 void usb_hid_boot_release(struct usb_hid_state *state){(void)state;++key_releases;}
 void usb_hid_boot_keyboard(struct usb_hid_state *state,const uint8_t *report,uint32_t length)
 {(void)state;(void)report;(void)length;}
-void usb_hid_boot_mouse(struct usb_hid_state *state,const uint8_t *report,uint32_t length)
+void usb_hid_mouse(struct usb_hid_state *state,const uint8_t *report,uint32_t length)
 {(void)state;(void)report;(void)length;}
+bool usb_hid_mouse_parse(struct usb_hid_state *state,const uint8_t *descriptor,
+                         uint32_t length,uint16_t packet_size)
+{(void)state;(void)descriptor;(void)length;(void)packet_size;return false;}
 void xhci_write(struct xhci_controller *c,uint32_t offset,uint32_t value)
 {assert(c->event_lock.state && offset>=c->doorbells && value);}
 

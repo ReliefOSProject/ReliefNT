@@ -758,6 +758,18 @@ uint64_t time_realtime_snapshot(struct linux_timespec *value)
     return sequence;
 }
 
+/** @copydoc time_panic_realtime */
+void time_panic_realtime(struct linux_timespec *value)
+{
+    *value = (struct linux_timespec){0};
+    if (!raw_spin_trylock(&clock_lock)) return;
+    if (wall_clock_valid) {
+        value->tv_sec = (int64_t)wall_unix_seconds;
+        value->tv_nsec = wall_fraction_ns;
+    }
+    raw_spin_unlock(&clock_lock);
+}
+
 /**
  * @brief Validate a supported Linux clock and copy its current resolution.
  * @param clock Linux clock selector.

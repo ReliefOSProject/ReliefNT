@@ -1,3 +1,4 @@
+#include <reliefnt/pstore.h>
 #include <linux/irqflags.h>
 #include <linux/kernel.h>
 #include <linux/export.h>
@@ -41,6 +42,7 @@
 #include <reliefnt/userland.h>
 #include <reliefnt/vdso.h>
 #include <reliefnt/version.h>
+#include <linux/printk.h>
 
 #include "../../arch/x86_64/idt.h"
 
@@ -219,20 +221,14 @@ static void __init kernel_start(uint32_t magic, uintptr_t multiboot_info)
     console_setup_cmdline(boot.cmdline);
     console_log_configure(boot.cmdline);
     const struct reliefos_system_info *system = reliefnt_system_info();
-    console_info("%s %s booting\n",
-                   system->kernel_name,
-                   system->kernel_version);
-    console_info("[boot] architecture=%s build=%s bootstrap_stack_bytes=%u\n",
-                 system->architecture, system->build_time,
-                 (unsigned)sizeof(kernel_ring0_stack));
-
-    console_info("[reliefnt] GRUB handoff ok bootloader=%s cmdline=%s modules=%u\n",
-                 boot.bootloader ? boot.bootloader : "(unknown)",
-                 boot.cmdline ? boot.cmdline : "(none)", boot.module_count);
-    console_info("[boot] firmware=%s acpi_rsdp=%p multiboot_mmap=%u efi_mmap=%u\n",
-                 boot.efi_system_table ? "UEFI" : "legacy",
-                 (void *)(uintptr_t)boot.rsdp_addr,
-                 boot.mmap_entry_count, boot.efi_mmap_entry_count);
+    pr_info("%s version %s (%s, built %s)\n", system->kernel_name,
+            system->kernel_version, system->architecture, system->build_time);
+    pr_notice("Kernel command line: %s\n", boot.cmdline ? boot.cmdline : "");
+    pr_info("reliefnt: GRUB handoff ok bootloader=%s modules=%u\n",
+            boot.bootloader ? boot.bootloader : "(unknown)", boot.module_count);
+    pr_info("boot: firmware=%s acpi_rsdp=0x%llx multiboot_mmap=%u efi_mmap=%u\n",
+            boot.efi_system_table ? "UEFI" : "legacy", (unsigned long long)boot.rsdp_addr,
+            boot.mmap_entry_count, boot.efi_mmap_entry_count);
     for (uint32_t module_index = 0; module_index < boot.module_count; ++module_index) {
         const struct boot_module *module = &boot.modules[module_index];
         uint64_t bytes = module->end >= module->start ? module->end - module->start : 0;
@@ -265,8 +261,7 @@ static void __init kernel_start(uint32_t magic, uintptr_t multiboot_info)
     if (!platform_captured) platform_identity_init(&boot);
     const struct platform_dmi_info *dmi = platform_dmi();
     if (dmi->values[0][0] || dmi->values[4][0]) {
-        console_info("[boot] firmware_vendor=%s firmware_version=%s system_vendor=%s model=%s\n",
-                     dmi->values[0], dmi->values[1], dmi->values[3], dmi->values[4]);
+        pr_info("DMI: %s %s, BIOS %s\n", dmi->values[3], dmi->values[4], dmi->values[1]);
     }
 
     console_debug("[boot] discovering interrupt controllers and CPU topology limit=%u\n", SMP_MAX_CPUS);
@@ -295,12 +290,16 @@ static void __init kernel_start(uint32_t magic, uintptr_t multiboot_info)
     if (!boot_claim_framebuffer(boot_framebuffer, false)) {
         panic("Unable to preserve framebuffer cache policy");
     }
-    int memory_status = mm_bootstrap_prepare(&boot, paging_physical_bits());
+    struct ramoops_config ramoops;
+    pstore_configure(boot.cmdline, &ramoops);
+    int memory_status = mm_bootstrap_prepare_with_reservation(&boot, paging_physical_bits(),
+                                                             &ramoops.memory);
     if (!memory_status) memory_status = paging_direct_map_init(mm_bootstrap_topology());
     if (memory_status) {
         console_fatal("[reliefnt] sparse direct-map initialization failed rc=%d\n", memory_status);
         panic("Unable to construct sparse direct map");
     }
+    pstore_init(&ramoops);
     mm_init(&boot);
     if (!boot_claim_framebuffer(boot_framebuffer, true))
         panic("Unable to retain framebuffer mapping");
@@ -319,9 +318,9 @@ static void __init kernel_start(uint32_t magic, uintptr_t multiboot_info)
     /* Boot strings now use retained aliases. Only this BSP exists and no user
      * roots exist; later APs/users must inherit the same final PAT policy. */
     (void)arch_pat_boot_init(!cmdline_has(&boot,"nopat"));
-    console_info("[memory] total_kib=%llu free_kib=%llu page_bytes=4096\n",
-                 (unsigned long long)mm_total_memory_kib(),
-                 (unsigned long long)mm_free_memory_kib());
+    pr_info("Memory: %lluK/%lluK available\n",
+            (unsigned long long)mm_free_memory_kib(),
+            (unsigned long long)mm_total_memory_kib());
     kernel_heap_init();
     workqueue_init_early();
     async_init();

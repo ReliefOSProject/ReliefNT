@@ -46,7 +46,7 @@ def run_cases(output, cases):
     if "swap-stream" in cases:
         binary = str(output / "memory_reporting_swap")
         sources = ["tools/tests/memory_reporting_swap_test.c", "fs/proc/memory.c",
-                   "mm/swap/area.c", "mm/swap/slot.c", "fs/vfs/mount_tree.c", "kernel/sched/user_namespace.c", "fs/vfs/lookup_cache.c", "fs/vfs/mount_table.c",
+                   "mm/swap/area.c", "mm/swap/slot.c", "kernel/printk/policy.c", "fs/vfs/mount_tree.c", "kernel/sched/user_namespace.c", "fs/vfs/lookup_cache.c", "fs/vfs/mount_table.c",
                    "fs/vfs/path.c", "fs/vfs/dentry.c", "fs/vfs/file.c", "fs/vfs/open.c",
                    "fs/vfs/pseudo.c", "fs/vfs/attributes.c", "kernel/module/lifecycle.c",
                    "kernel/params/value.c", "kernel/module/layout.c", "kernel/module/symbols.c"]
@@ -78,7 +78,7 @@ def run_cases(output, cases):
                         "kernel/sched/identity.c", "kernel/sched/pid_namespace.c", "kernel/sched/task.c",
                         "kernel/sched/user_namespace.c", "kernel/init/uts.c", "net/namespace/namespace.c",
                         "net/ipv6/state.c", "kernel/sched/oom.c", "fs/security/access.c",
-                        "fs/proc/memory.c", "mm/reclaim/stats.c", "mm/reclaim/oom.c"]
+                        "fs/proc/memory.c", "mm/reclaim/stats.c", "mm/reclaim/oom.c", "kernel/printk/policy.c"]
         proc_command = [clang, "-std=c11", "-O1", "-g", "-fsanitize=address,undefined",
                         "-fno-sanitize-recover=all", "-ffunction-sections", "-fdata-sections",
                         "-fno-pie", "-no-pie", "-Wl,--gc-sections", "-Iinclude", "-Iinclude/uapi",

@@ -23,7 +23,7 @@ static void console_panic_store(const char *text, size_t length)
     if (screen && screen->length > CONSOLE_VT_TEXT_CAP) screen->length = 0;
     for (size_t i = 0; i < length; ++i) {
         log_store(text[i]);
-        if (!screen) continue;
+        if (!screen || !screen->bytes) continue;
         if (screen->length == CONSOLE_VT_TEXT_CAP) {
             const size_t drop = 4096u;
             for (size_t j = 0; j < CONSOLE_VT_TEXT_CAP - drop; ++j)

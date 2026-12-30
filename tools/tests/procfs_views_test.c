@@ -89,6 +89,65 @@ static void mounted_pid_namespace(void)
     pid_namespace_put(pid_ns);
 }
 
+/** @brief A rewound CPU statistics descriptor refreshes while fragments stay stable. */
+static void refresh_statistics(void)
+{
+    void *view = NULL;
+    uint32_t got = 0, tail = 0;
+    assert(!proc_file_open("/proc/stat", 0, &view) && view);
+    assert(!proc_file_read(view, 0, output, 5, &got) && got == 5);
+    fixture_cpu_user = 75;
+    assert(!proc_file_read(view, got, output + got, sizeof(output) - got - 1, &tail));
+    output[got + tail] = 0;
+    assert(strstr(output, "cpu 10 0 0 20 "));
+    assert(!proc_file_read(view, 0, NULL, 0, &got) && !got);
+    assert(!proc_file_read(view, 0, output, sizeof(output) - 1, &got));
+    output[got] = 0;
+    assert(strstr(output, "cpu 75 0 0 20 "));
+    fixture_cpu_user = 90;
+    proc_allocation_budget = 0;
+    assert(proc_file_read(view, 0, output, sizeof(output) - 1, &got) == -ENOMEM && !got);
+    proc_allocation_budget = -1;
+    assert(!proc_file_read(view, 1, output, sizeof(output) - 1, &got));
+    output[got] = 0;
+    assert(strstr(output, "pu 75 0 0 20 "));
+    assert(!proc_file_read(view, 0, output, sizeof(output) - 1, &got));
+    output[got] = 0;
+    assert(strstr(output, "cpu 90 0 0 20 "));
+    proc_file_close(view);
+    fixture_cpu_user = 10;
+}
+
+/** @brief Refresh network counters within the descriptor's retained namespace. */
+static void refresh_network_statistics(void)
+{
+    unsigned before = proc_allocations;
+    struct net_namespace *scope = NULL;
+    assert(!current.net_ns && !net_namespace_create(NULL, &scope));
+    current.net_ns = scope;
+    void *view = NULL;
+    uint32_t got = 0;
+    assert(!proc_file_open("/proc/net/dev", 0, &view) && view);
+    assert(scope->references == 2);
+    current.net_ns = NULL;
+    net_namespace_put(scope);
+    char expected[128];
+    snprintf(expected, sizeof(expected), "fixture network snapshot %llu 0\n",
+             (unsigned long long)scope->nsfs_inode);
+    assert(!proc_file_read(view, 0, output, sizeof(output) - 1, &got));
+    output[got] = 0;
+    assert(!strcmp(output, expected));
+    fixture_net_generation = 42;
+    snprintf(expected, sizeof(expected), "fixture network snapshot %llu 42\n",
+             (unsigned long long)scope->nsfs_inode);
+    assert(!proc_file_read(view, 0, output, sizeof(output) - 1, &got));
+    output[got] = 0;
+    assert(!strcmp(output, expected));
+    proc_file_close(view);
+    fixture_net_generation = 0;
+    assert(proc_allocations == before);
+}
+
 static size_t read_all(const char *path)
 {
     uint32_t n = 0;
@@ -484,6 +543,8 @@ static void long_snapshots(void)
 
 int main(void)
 {
+    refresh_statistics();
+    refresh_network_statistics();
     initial_pid_namespace_inode();
     mounted_pid_namespace();
     namespace_status();

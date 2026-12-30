@@ -7,6 +7,7 @@
 #include <reliefnt/framebuffer.h>
 #include <reliefnt/mm.h>
 #include <reliefnt/paging.h>
+#include <reliefnt/smp.h>
 
 #define ARCH_MAX_CPUS 64u
 /* Exception handlers must not depend on the interrupted task's kernel stack.
@@ -187,10 +188,11 @@ static void arch_setup_cpu(uint32_t cpu_index, void *kernel_stack_top)
     write_msr(X86_IA32_SFMASK, 0x700ULL); /* IF, TF and DF */
     write_msr(X86_IA32_KERNEL_GS_BASE,
               (uint64_t)(uintptr_t)&x86_64_syscall_cpu_data[cpu_index]);
-    /* RDTSCP returns this in ECX.  Encode cpu_index + 1 so smp_current_cpu()
-     * can tell a programmed per-CPU id from the reset value 0 and fall back to
-     * the APIC lookup on a CPU that has not run this init yet. */
-    write_msr(X86_IA32_TSC_AUX, (uint64_t)cpu_index + 1u);
+    /* IA32_TSC_AUX requires RDTSCP or RDPID. A write on older CPUs can
+     * fault before the IDT is installed. Reserve zero for the APIC fallback
+     * on CPUs that have not run this initialization yet. */
+    if (smp_cpu_has_tsc_aux())
+        write_msr(X86_IA32_TSC_AUX, (uint64_t)cpu_index + 1u);
 }
 
 /**

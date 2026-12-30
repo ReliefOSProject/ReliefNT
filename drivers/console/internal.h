@@ -262,6 +262,12 @@ const struct framebuffer *fb_console_framebuffer(void);
  */
 bool fb_console_allocate_surface(struct framebuffer *frame, const struct framebuffer *display);
 
+/** @brief Copy a matching surface in logical screen order, excluding pitch padding.
+ * @param destination Writable text surface. @param source Readable text surface.
+ */
+void fb_console_copy_surface(const struct framebuffer *destination,
+                             const struct framebuffer *source);
+
 /** @brief Prepare RAM for a full repaint of the visible text console.
  * Serialized by the console owner. Allocation failure keeps direct rendering.
  */
@@ -271,6 +277,11 @@ void fb_console_buffer_visible(void);
  * No allocation, free, or framebuffer damage locks.
  */
 void fb_console_panic_direct(void);
+
+/** @brief Check accumulated damage under the console owner.
+ * @return True when a scroll is pending on the current buffered display.
+ */
+bool fb_console_scroll_pending(void);
 
 uint32_t console_panel(void);
 
@@ -381,7 +392,6 @@ void console_log_configure(const char *cmdline);
  * @param s Bytes to write; need not be NUL-terminated.
  * @param len Number of bytes to write.
  */
-void console_write_len(const char *s, size_t len);
 
 /**
  * @brief Mirror system-console bytes to serial without creating kernel log records.
@@ -389,14 +399,6 @@ void console_write_len(const char *s, size_t len);
  * @param len Number of bytes to mirror; s need not be NUL-terminated.
  */
 void console_serial_write_len(const char *s, size_t len);
-
-/**
- * @brief Append terminal output to its own VT history and paint only the active text VT.
- * @param number Virtual terminal from one through six.
- * @param s Bytes to append; need not be NUL terminated.
- * @param len Number of bytes to append.
- */
-void console_vt_write(uint32_t number, const char *s, size_t len);
 
 /**
  * @brief Select the framebuffer owner and restore a VT's text state when visible.
@@ -422,7 +424,6 @@ void console_panic_write(const char *text, size_t length, uint32_t foreground);
 /** @brief Submit panic scanout without entering the ordinary display lock. */
 void console_panic_flush(void);
 
-void console_vlog(enum console_log_level level, const char *fmt, va_list arguments);
 
 void console_log(enum console_log_level level, const char *fmt, ...);
 

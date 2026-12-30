@@ -12,9 +12,9 @@ void vga_console_configure(const char *cmdline, bool legacy_boot);
 /** @brief Feed a kernel-log byte to the boot screen before service ownership.
  * @param ch Byte. Caller owns console serialization; no allocation. */
 void vga_console_boot_byte(char ch);
-/** @brief Consume output for one independent text VT, including hidden VTs.
+/** @brief Consume output for one independent text VT without publishing it.
  * @param number 1..6. @param s Bytes. @param len Byte count.
- * Execution-owned TTY path; never paints while the active VT is graphical. */
+ * Caller holds TTY execution ownership. */
 void vga_console_write(uint32_t number, const char *s, size_t len);
 /** @brief Flush the active text grid and its hardware cursor; no-op in graphics. */
 void vga_console_present(void);

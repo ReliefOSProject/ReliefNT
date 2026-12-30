@@ -1,5 +1,10 @@
 #include <reliefnt/types.h>
 #include <reliefnt/kmsg.h>
+short printk_stream_poll(uint64_t *generation)
+{
+    (void)generation;
+    __builtin_trap();
+}
 
 /* The fixture only installs sockets, so device classification is always false. */
 struct task_file;
@@ -14,8 +19,9 @@ int task_device_is(const struct task_file *file, uint32_t kind)
 }
 
 /* Unused fixture dependencies trap if reached. */
-int kmsg_write_record(const char *buffer, size_t length)
+int kmsg_write_record(const char *buffer, size_t length, uint64_t *write_limit)
 {
+    (void)write_limit;
     (void)buffer;
     (void)length;
     __builtin_trap();

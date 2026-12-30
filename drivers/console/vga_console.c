@@ -47,7 +47,7 @@ void vga_console_boot_byte(char ch)
     vga_terminal_feed(&vga_screens[0],(uint8_t)ch);
 }
 
-/** @brief Send query replies directly to the addressed VT's input, without echo. */
+/** @brief Render a chunk and send query replies without echo or a hardware update. */
 void vga_console_write(uint32_t number, const char *s, size_t len)
 {
     if (number<1 || number>CONSOLE_VT_COUNT || !s) return;
@@ -59,7 +59,6 @@ void vga_console_write(uint32_t number, const char *s, size_t len)
             t->reply_length=0;
         }
     }
-    if (number==console_active_vt) vga_console_present();
 }
 
 /** @brief Never touch text memory or cursor registers while graphics owns scanout. */

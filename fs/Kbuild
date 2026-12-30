@@ -11,5 +11,6 @@ obj-$(CONFIG_EXFAT_FS) += exfat/
 obj-$(CONFIG_FUSE_FS) += fuse/
 obj-$(CONFIG_ISO9660_FS) += iso9660/
 obj-$(CONFIG_SQUASHFS) += squashfs/
+obj-$(CONFIG_PSTORE) += pstore/
 
 include $(srctree)/scripts/Makefile.module
